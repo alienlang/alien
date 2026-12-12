@@ -253,18 +253,43 @@
                  (_ nil)))
               (_ nil)))))))
 
-  ;; Collect fixed data-block DwFjStates sequentially when w <= 1 so T=1 == T=W uses the exact same block tree.
-  (def- mp2-run-blks-seq ((ctx Mp2EqCtx) (rgs (list (pair i64 i64))) (ns i64)
-                          (acc (list (? fj/DwFjState)))) -> (list (? fj/DwFjState))
-    (if (null rgs) (reverse acc)
-      (let ((rg (car rgs)))
-        (mp2-run-blks-seq ctx (cdr rgs) ns
-                          (cons (mp2-eq-slice-lp ctx (car rg) (cdr rg) (f64-vec-make ns 0.0) (i64-vec-make ns 0) (u8-vec-make ns 0)) acc)))))
+  ;; Streaming serial fold of fixed data blocks at w <= 1 (holds only 2 live states max; exact same left-to-right fold!).
+  (def- mp2-fold-blks-seq ((ctx Mp2EqCtx) (rgs (list (pair i64 i64))) (ns i64)
+                           (acc (? fj/DwFjState))) -> (pair bool (list fj/DwFjState))
+    (if (null rgs)
+      (cons t (if (null acc) nil (list acc)))
+      (let* ((rg (car rgs))
+             (st (mp2-eq-slice-lp ctx (car rg) (cdr rg) (f64-vec-make ns 0.0) (i64-vec-make ns 0) (u8-vec-make ns 0))))
+        (if (null st) (cons nil nil)
+          (mp2-fold-blks-seq ctx (cdr rgs) ns (if (null acc) st (fj/dw-fj-state-merge (list acc st))))))))
 
-  ;; Unwrap fixed-block DwFjStates in order, returning `(t . states)` or `(nil . nil)` if any block declined.
-  (def- mp2-unwrap-blks ((rs (list (? fj/DwFjState))) (acc (list fj/DwFjState))) -> (pair bool (list fj/DwFjState))
-    (if (null rs) (cons t (reverse acc))
-      (let ((x (car rs))) (if (null x) (cons nil nil) (mp2-unwrap-blks (cdr rs) (cons x acc))))))
+  ;; Take first `k` elements of a range list -> (taken . rest).
+  (def- take-rgs ((xs (list (pair i64 i64))) (k i64) (acc (list (pair i64 i64))))
+                 -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+    (if (or (null xs) (fx<= k 0)) (cons (reverse acc) xs) (take-rgs (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Group fixed data-block ranges into at most `w` contiguous worker batches (respects caller `w` cap strictly!).
+  (def- group-rgs-w ((xs (list (pair i64 i64))) (rem-w i64) (rem-n i64) (acc (list (list (pair i64 i64)))))
+                    -> (list (list (pair i64 i64)))
+    (if (or (null xs) (fx<= rem-w 0)) (reverse acc)
+      (let* ((k (fx/ (fx+ rem-n (fx- rem-w 1)) rem-w))
+             (pr (take-rgs xs k nil)))
+        (group-rgs-w (cdr pr) (fx- rem-w 1) (fx- rem-n k) (cons (car pr) acc)))))
+
+  ;; Evaluate one worker's assigned fixed blocks in order -> (t . block-states) or (nil . nil) if any declined.
+  (def- mp2-run-blk-grp ((ctx Mp2EqCtx) (rgs (list (pair i64 i64))) (ns i64)
+                         (acc (list fj/DwFjState))) -> (pair bool (list fj/DwFjState))
+    (if (null rgs) (cons t (reverse acc))
+      (let* ((rg (car rgs))
+             (st (mp2-eq-slice-lp ctx (car rg) (cdr rg) (f64-vec-make ns 0.0) (i64-vec-make ns 0) (u8-vec-make ns 0))))
+        (if (null st) (cons nil nil) (mp2-run-blk-grp ctx (cdr rgs) ns (cons st acc))))))
+
+  ;; Flatten worker block-state groups left-to-right (preserving exact fixed-block reduction order!).
+  (def- mp2-flatten-grps ((gs (list (pair bool (list fj/DwFjState)))) (acc (list fj/DwFjState)))
+                         -> (pair bool (list fj/DwFjState))
+    (if (null gs) (cons t acc)
+      (let ((g (car gs)))
+        (if (not (car g)) (cons nil nil) (mp2-flatten-grps (cdr gs) (append acc (cdr g)))))))
 
   ;; Deterministic data-only block partition of [0..nw0): min(nw0, cap) blocks (independent of thread count w!).
   (def- data-blk-ranges ((nw0 i64) (cap i64)) -> (list (pair i64 i64))
@@ -322,28 +347,48 @@
                         (if (fx<= nw0 0)
                           (cons t (list (fj/make-dwfjstate (f64-vec-make ns 0.0) (i64-vec-make ns 0) (i64-vec-make ns 0) (u8-vec-make ns 0) ns 1)))
                           (let* ((bcap (if (fx<= ns 256) 64 16))
-                                 (rgs (data-blk-ranges nw0 bcap))
-                                 (rs (if (fx<= w 1)
-                                       (mp2-run-blks-seq ctx rgs ns nil)
-                                       (pmap (lambda ((rg (pair i64 i64)))
-                                               (mp2-eq-slice-lp ctx (car rg) (cdr rg)
-                                                                (f64-vec-make ns 0.0) (i64-vec-make ns 0) (u8-vec-make ns 0)))
-                                             rgs))))
-                            (mp2-unwrap-blks rs nil))))))))))))))
+                                 (rgs (data-blk-ranges nw0 bcap)))
+                            (if (fx<= w 1)
+                              (mp2-fold-blks-seq ctx rgs ns nil)
+                              (let* ((grps (group-rgs-w rgs w (length rgs) nil))
+                                     (rs (pmap (lambda ((gr (list (pair i64 i64)))) (mp2-run-blk-grp ctx gr ns nil)) grps)))
+                                (mp2-flatten-grps rs nil))))))))))))))))
 
-  ;; Run generic dw-fj-mp-slice sequentially over fixed data blocks when w <= 1 (exact T=1 == T=W!).
-  (def- mp-run-blks-seq ((lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
-                         (pixs (pvec sj/DwUniqIdx)) (plks (pvec i64)) (bpv (pvec sj/DwMpBuild))
-                         (post (? fj/DwRowPred)) (faggs (pvec fj/DwFusedAgg))
-                         (g0 i64) (min0 i64) (g1 i64) (min1 i64) (sp1 i64) (ns i64)
-                         (rgs (list (pair i64 i64))) (acc (list fj/DwFjState))) -> (res/Result (list fj/DwFjState) s/DwErr)
+  ;; Streaming serial fold of fixed data blocks for generic dw-fj-mp-slice at w <= 1 (<= 2 live states max!).
+  (def- mp-fold-blks-seq ((lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                          (pixs (pvec sj/DwUniqIdx)) (plks (pvec i64)) (bpv (pvec sj/DwMpBuild))
+                          (post (? fj/DwRowPred)) (faggs (pvec fj/DwFusedAgg))
+                          (g0 i64) (min0 i64) (g1 i64) (min1 i64) (sp1 i64) (ns i64)
+                          (rgs (list (pair i64 i64))) (acc (? fj/DwFjState))) -> (res/Result (list fj/DwFjState) s/DwErr)
+    (if (null rgs) (res/Ok (if (null acc) nil (list acc)))
+      (let ((rg (car rgs)))
+        (match (fj/dw-fj-mp-slice lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (car rg) (cdr rg))
+          ((res/Err e) (res/Err e))
+          ((res/Ok st)
+           (mp-fold-blks-seq lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (cdr rgs)
+                             (if (null acc) st (fj/dw-fj-state-merge (list acc st)))))))))
+
+  ;; Run one worker's assigned fixed blocks for generic dw-fj-mp-slice in ascending block order.
+  (def- mp-run-blk-grp ((lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                        (pixs (pvec sj/DwUniqIdx)) (plks (pvec i64)) (bpv (pvec sj/DwMpBuild))
+                        (post (? fj/DwRowPred)) (faggs (pvec fj/DwFusedAgg))
+                        (g0 i64) (min0 i64) (g1 i64) (min1 i64) (sp1 i64) (ns i64)
+                        (rgs (list (pair i64 i64))) (acc (list fj/DwFjState))) -> (res/Result (list fj/DwFjState) s/DwErr)
     (if (null rgs) (res/Ok (reverse acc))
       (let ((rg (car rgs)))
         (match (fj/dw-fj-mp-slice lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (car rg) (cdr rg))
           ((res/Err e) (res/Err e))
-          ((res/Ok st) (mp-run-blks-seq lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (cdr rgs) (cons st acc)))))))
+          ((res/Ok st) (mp-run-blk-grp lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (cdr rgs) (cons st acc)))))))
 
-  ;; Worker-count-independent, O(1)-memory multi-way join+agg runner over fixed data-only blocks (<= 64 for ns<=256, <= 16 for ns>256).
+  ;; Flatten worker Result block-state lists left-to-right.
+  (def- mp-flatten-res-grps ((rs (list (res/Result (list fj/DwFjState) s/DwErr))) (acc (list fj/DwFjState)))
+                            -> (res/Result (list fj/DwFjState) s/DwErr)
+    (if (null rs) (res/Ok acc)
+      (match (car rs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok xs) (mp-flatten-res-grps (cdr rs) (append acc xs))))))
+
+  ;; Worker-count-independent, w-bounded, O(1)-state multi-way join+agg runner over fixed data-only blocks.
   (def dw-par-mp-chunk-states ((w i64) (lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
                                (pixs (pvec sj/DwUniqIdx)) (plks (pvec i64)) (bpv (pvec sj/DwMpBuild))
                                (post (? fj/DwRowPred)) (faggs (pvec fj/DwFusedAgg))
@@ -357,19 +402,24 @@
         (let* ((bcap (if (fx<= ns 256) 64 16))
                (rgs (data-blk-ranges nw0 bcap)))
           (if (fx<= w 1)
-            (mp-run-blks-seq lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns rgs nil)
-            (fj/dw-fj-unwrap-states
-              (pmap (lambda ((rg (pair i64 i64)))
-                      (fj/dw-fj-mp-slice lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (car rg) (cdr rg)))
-                    rgs)
-              nil))))))
+            (mp-fold-blks-seq lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns rgs nil)
+            (let* ((grps (group-rgs-w rgs w (length rgs) nil))
+                   (rs (pmap (lambda ((gr (list (pair i64 i64))))
+                               (mp-run-blk-grp lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns gr nil))
+                             grps)))
+              (mp-flatten-res-grps rs nil)))))))
 
-  ;; Run Q6 fixed-block partials sequentially when w <= 1 so T=1 == T=W uses the exact same block fold.
+  ;; Run Q6 fixed-block partials for one worker batch in order -> list of `(ok . (sum . cnt))`.
   (def- run-q6-blks-seq ((work (pvec (pair c/DwChunk (? p/DwPred)))) (rgs (list (pair i64 i64))) (q6p sf/Q6Mul2Plan)
                          (acc (list (pair bool (pair f64 i64))))) -> (list (pair bool (pair f64 i64)))
     (if (null rgs) (reverse acc)
       (let ((rg (car rgs)))
         (run-q6-blks-seq work (cdr rgs) q6p (cons (sf/dw-fast-q6-mul2-slice work (car rg) (cdr rg) q6p) acc)))))
+
+  ;; Flatten worker Q6 partial lists left-to-right.
+  (def- flatten-q6-grps ((gs (list (list (pair bool (pair f64 i64))))) (acc (list (pair bool (pair f64 i64)))))
+                        -> (list (pair bool (pair f64 i64)))
+    (if (null gs) acc (flatten-q6-grps (cdr gs) (append acc (car gs)))))
 
   ;; Filtered global scalar aggregation on a base table: runs zero-SelVec Q6 over fixed data blocks (<= 64)
   ;; at BOTH w<=1 and w>1 for exact T=1 == T=W parity and O(1) RAM!
@@ -402,9 +452,10 @@
                          (let* ((rgs (data-blk-ranges nw0 64))
                                 (wres (if (fx<= w 1)
                                         (run-q6-blks-seq work rgs q6p nil)
-                                        (pmap (lambda ((rg (pair i64 i64)))
-                                                (sf/dw-fast-q6-mul2-slice work (car rg) (cdr rg) q6p))
-                                              rgs))))
+                                        (flatten-q6-grps
+                                          (pmap (lambda ((gr (list (pair i64 i64)))) (run-q6-blks-seq work gr q6p nil))
+                                                (group-rgs-w rgs w (length rgs) nil))
+                                          nil))))
                            (sf/dw-fast-fold-q6-partials wres 0.0 0))))
                (m1m (if (or (not (null q6-res)) (fx<= w 1)) nil
                       (match fk0
