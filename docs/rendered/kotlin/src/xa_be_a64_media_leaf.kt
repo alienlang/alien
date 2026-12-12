@@ -1143,6 +1143,7 @@ fun xaBeA64PpGap1Load(xs: Any?, fpOnly: Any?, safeMin: Any?): Any? {
                 !(r0 == r2) &&
                 r0 < 29L &&
                 r2 < 29L &&
+                b < 30L &&
                 !(b == 16L) &&
                 !(b == 17L) &&
                 !(r0 == b) &&
@@ -1199,6 +1200,9 @@ private fun xaBeA64DfpScan(xs: Any?, o1: Any?, o2: Any?, wmask: Any?, seen: Any?
                 val rv = nth(1L, ins)
                 val off = nth(3L, ins)
                 when {
+                    !((off and 7L) == 0L) -> {
+                        return null
+                    }
                     ((off == o1 || off == o2) &&
                         seen[off] == null &&
                         rv < 29L &&
@@ -2068,6 +2072,26 @@ private fun xaBeA64Wave2SelftestA(): Any? {
         null,
         -128L
     )
+    val glLr = xaBeA64PpRePair(
+        listOf(
+            listOf("ldr-x", 1L, 30L, 0L),
+            listOf("add-i", 30L, 30L, 8L),
+            listOf("ldr-x", 2L, 30L, 8L),
+            listOf("ret")
+        ),
+        null,
+        -128L
+    )
+    val gsSp = xaBeA64PpRePair(
+        listOf(
+            listOf("str-x", 1L, 31L, 0L),
+            listOf("ldur-x", 2L, 29L, -32L),
+            listOf("str-x", 2L, 31L, 8L),
+            listOf("ret")
+        ),
+        null,
+        -128L
+    )
     val rmOk = xaBeA64PpCleanRevMov(
         listOf(
             listOf("mov-rr", 1L, 2L),
@@ -2097,6 +2121,47 @@ private fun xaBeA64Wave2SelftestA(): Any? {
         ),
         -128L
     )
+    val dfUa = xaBeA64PpFoldDeadFpSt(
+        listOf(
+            listOf("stp-pre", 29L, 30L, 31L, -2L),
+            listOf("mov-rr", 29L, 31L),
+            listOf("stp-off", 16L, 19L, 29L, -6L),
+            listOf("stur-x", 5L, 29L, -44L),
+            listOf("stur-x", 0L, 29L, -48L),
+            listOf("ret")
+        ),
+        -128L
+    )
+    val fpSp = xaBeA64PpFwdFpReloads(
+        listOf(
+            listOf("lbl", "f"),
+            listOf("stur-x", 1L, 29L, -32L),
+            listOf("str-x", 2L, 31L, 0L),
+            listOf("ldur-x", 3L, 29L, -32L),
+            listOf("ret")
+        ),
+        -128L
+    )
+    val fpSp2 = xaBeA64PpFwdFpReloads(
+        listOf(
+            listOf("lbl", "f"),
+            listOf("stur-x", 1L, 29L, -32L),
+            listOf("stp-off", 2L, 4L, 31L, 0L),
+            listOf("ldur-x", 3L, 29L, -32L),
+            listOf("ret")
+        ),
+        -128L
+    )
+    val fpUa = xaBeA64PpFwdFpReloads(
+        listOf(
+            listOf("lbl", "f"),
+            listOf("stur-x", 1L, 29L, -32L),
+            listOf("stur-x", 2L, 29L, -28L),
+            listOf("ldur-x", 3L, 29L, -32L),
+            listOf("ret")
+        ),
+        -128L
+    )
     return ((xaBeA64IrHasOpP(scOk, "cmp-r-lsl")) != null &&
         !((xaBeA64IrHasOpP(scMi, "cmp-r-lsl")) != null) &&
         !((xaBeA64IrHasOpP(scLv, "cmp-r-lsl")) != null) &&
@@ -2112,9 +2177,15 @@ private fun xaBeA64Wave2SelftestA(): Any? {
         (xaBeA64IrHasExactOpP(glOk, listOf("ldp-off", 1L, 2L, 3L, 0L))) != null &&
         !((xaBeA64IrHasOpP(glMk, "ldp-off")) != null) &&
         !((xaBeA64IrHasOpP(glEq, "ldp-off")) != null) &&
+        !((xaBeA64IrHasOpP(glLr, "ldp-off")) != null) &&
+        !((xaBeA64IrHasOpP(gsSp, "stp-off")) != null) &&
         rmOk == listOf(listOf("mov-rr", 1L, 2L), listOf("ret")) &&
         (xaBeA64IrHasExactOpP(dfOk, listOf("stp-off", 0L, 19L, 29L, -6L))) != null &&
-        (xaBeA64IrHasExactOpP(dfAc, listOf("stp-off", 16L, 2L, 29L, -4L))) != null)
+        (xaBeA64IrHasExactOpP(dfAc, listOf("stp-off", 16L, 2L, 29L, -4L))) != null &&
+        (xaBeA64IrHasExactOpP(dfUa, listOf("stp-off", 16L, 19L, 29L, -6L))) != null &&
+        (xaBeA64IrHasExactOpP(fpSp, listOf("ldur-x", 3L, 29L, -32L))) != null &&
+        (xaBeA64IrHasExactOpP(fpSp2, listOf("ldur-x", 3L, 29L, -32L))) != null &&
+        (xaBeA64IrHasExactOpP(fpUa, listOf("ldur-x", 3L, 29L, -32L))) != null)
 }
 
 // Wave-2 Track B unit selftest part 2: cold-diamond segment and loop base hoisting (positive + hostile-negative).

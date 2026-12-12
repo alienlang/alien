@@ -1675,7 +1675,7 @@ xa_be_a64_pp_gap1_safe(Xs, SafeMin) ->
             end,
             Lb = al_nth(2, I1),
             Lo1 = al_nth(3, I1),
-            DisjA = ((not (B =:= 29)) andalso
+            DisjA = ((B < 29) andalso
                 (Lb =:= 29) andalso
                 (Lo1 >= SafeMin) andalso
                 (Lo1 < -8) andalso
@@ -2801,8 +2801,12 @@ xa_be_a64_pp_fwd_fp_loop(Xs, Refl, SafeMin, Fm, Acc, Chg) ->
                         false -> case (((Op =:= 'stur-x') orelse (Op =:= 'str-x')) andalso (al_nth(2, Ins) =:= 29)) of
                             true -> Rv = al_nth(1, Ins),
                             Off_1 = al_nth(3, Ins),
-                            Fm1_2 = maps:remove(Off_1, Fm),
-                            Fm2 = case ((Off_1 >= SafeMin) andalso
+                            Fm1_2 = case (not ((Off_1 band 7) =:= 0)) of
+                                true -> #{};
+                                false -> maps:remove(Off_1, Fm)
+                            end,
+                            Fm2 = case (((Off_1 band 7) =:= 0) andalso
+                                (Off_1 >= SafeMin) andalso
                                 (Off_1 < -8) andalso
                                 (Rv < 29) andalso
                                 (not (Rv =:= 16)) andalso
@@ -2868,15 +2872,15 @@ end),
                                     end,
                                     xa_be_a64_pp_fwd_fp_loop(R1, Refl, SafeMin, Fm3_1, al_cons(Ins, Acc), Chg);
                                     false -> case ((al_truthy(case Op of
-                                                AlCase_1 when AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'stur-b'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'str-d'; AlCase_1 =:= 'stur-s'; AlCase_1 =:= 'str-s'; AlCase_1 =:= 'stur-q'; AlCase_1 =:= 'str-q'; AlCase_1 =:= 'str-rx'; AlCase_1 =:= 'str-rw'; AlCase_1 =:= 'str-rh'; AlCase_1 =:= 'str-rb'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq'; AlCase_1 =:= 'stlr-x'; AlCase_1 =:= 'stlr-w'; AlCase_1 =:= 'stlr-h'; AlCase_1 =:= 'stlr-b' -> true;
+                                                AlCase_1 when AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-x'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'stur-b'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'str-d'; AlCase_1 =:= 'stur-s'; AlCase_1 =:= 'str-s'; AlCase_1 =:= 'stur-q'; AlCase_1 =:= 'str-q'; AlCase_1 =:= 'str-rx'; AlCase_1 =:= 'str-rw'; AlCase_1 =:= 'str-rh'; AlCase_1 =:= 'str-rb'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq'; AlCase_1 =:= 'stlr-x'; AlCase_1 =:= 'stlr-w'; AlCase_1 =:= 'stlr-h'; AlCase_1 =:= 'stlr-b' -> true;
                                                 _ -> nil
                                             end) andalso
-                                            (al_nth(2, Ins) =:= 29)) orelse
+                                            ((al_nth(2, Ins) =:= 29) orelse (al_nth(2, Ins) =:= 31))) orelse
                                         (al_truthy(case Op of
-                                                AlCase_2 when AlCase_2 =:= 'stp-d-off'; AlCase_2 =:= 'stp-q-off'; AlCase_2 =:= 'stp-pre'; AlCase_2 =:= 'ldp-post' -> true;
+                                                AlCase_2 when AlCase_2 =:= 'stp-off'; AlCase_2 =:= 'stp-d-off'; AlCase_2 =:= 'stp-q-off'; AlCase_2 =:= 'stp-pre'; AlCase_2 =:= 'ldp-post' -> true;
                                                 _ -> nil
                                             end) andalso
-                                            (al_nth(3, Ins) =:= 29)) orelse
+                                            ((al_nth(3, Ins) =:= 29) orelse (al_nth(3, Ins) =:= 31))) orelse
                                         al_truthy(case Op of
                                             AlCase_3 when AlCase_3 =:= 'stlxr-x'; AlCase_3 =:= 'stlxr-w'; AlCase_3 =:= 'stlxr-h'; AlCase_3 =:= 'stlxr-b'; AlCase_3 =:= 'casal-x'; AlCase_3 =:= 'casal-w'; AlCase_3 =:= 'casal-h'; AlCase_3 =:= 'casal-b'; AlCase_3 =:= 'ldaddal-x'; AlCase_3 =:= 'ldaddal-w'; AlCase_3 =:= 'ldaddal-h'; AlCase_3 =:= 'ldaddal-b'; AlCase_3 =:= 'swpal-x'; AlCase_3 =:= 'swpal-w'; AlCase_3 =:= 'swpal-h'; AlCase_3 =:= 'swpal-b'; AlCase_3 =:= 'ldsetal-x'; AlCase_3 =:= 'ldsetal-w'; AlCase_3 =:= 'ldclral-x'; AlCase_3 =:= 'ldclral-w'; AlCase_3 =:= 'adr-str-x' -> true;
                                             _ -> nil

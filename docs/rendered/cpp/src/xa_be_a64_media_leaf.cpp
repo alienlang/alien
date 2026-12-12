@@ -1733,42 +1733,47 @@ template <typename C> inline auto al_reverse(const C& xs) {
                                 (r2 < int64_t{29}),
                                 [&]() -> AlVal {
                                   return al_and(
-                                    (!(b == int64_t{16})),
+                                    (b < int64_t{30}),
                                     [&]() -> AlVal {
                                       return al_and(
-                                        (!(b == int64_t{17})),
+                                        (!(b == int64_t{16})),
                                         [&]() -> AlVal {
                                           return al_and(
-                                            (!(r0 == b)),
+                                            (!(b == int64_t{17})),
                                             [&]() -> AlVal {
                                               return al_and(
-                                                (!(r2 == b)),
+                                                (!(r0 == b)),
                                                 [&]() -> AlVal {
-                                                  return al_or(
-                                                    xa_be_a64_peep_pure_reg_mid_p(i1),
+                                                  return al_and(
+                                                    (!(r2 == b)),
                                                     [&]() -> AlVal {
-                                                      return al_and(
-                                                        (b == int64_t{29}),
+                                                      return al_or(
+                                                        xa_be_a64_peep_pure_reg_mid_p(i1),
                                                         [&]() -> AlVal {
                                                           return al_and(
-                                                            (lo >= safe_min),
+                                                            (b == int64_t{29}),
                                                             [&]() -> AlVal {
                                                               return al_and(
-                                                                (lo < int64_t{-16}),
+                                                                (lo >= safe_min),
                                                                 [&]() -> AlVal {
                                                                   return al_and(
+                                                                    (lo < int64_t{-16}),
                                                                     [&]() -> AlVal {
-                                                                      const auto xar_case_k = al_head(i1);
-                                                                      if (al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-w")) || al_equal(xar_case_k, al_sym("stur-w")) || al_equal(xar_case_k, al_sym("str-h")) || al_equal(xar_case_k, al_sym("stur-h")) || al_equal(xar_case_k, al_sym("str-b")) || al_equal(xar_case_k, al_sym("stur-b"))) {
-                                                                        return true;
-                                                                      } else {
-                                                                        return nullptr;
-                                                                      }
-                                                                    }(),
-                                                                    [&]() -> AlVal {
-                                                                      return ((al_nth(int64_t{2}, i1) < int64_t{29}) &&
-                                                                        (!(al_nth(int64_t{2}, i1) == int64_t{16})) &&
-                                                                        (!(al_nth(int64_t{2}, i1) == int64_t{17})));
+                                                                      return al_and(
+                                                                        [&]() -> AlVal {
+                                                                          const auto xar_case_k = al_head(i1);
+                                                                          if (al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-w")) || al_equal(xar_case_k, al_sym("stur-w")) || al_equal(xar_case_k, al_sym("str-h")) || al_equal(xar_case_k, al_sym("stur-h")) || al_equal(xar_case_k, al_sym("str-b")) || al_equal(xar_case_k, al_sym("stur-b"))) {
+                                                                            return true;
+                                                                          } else {
+                                                                            return nullptr;
+                                                                          }
+                                                                        }(),
+                                                                        [&]() -> AlVal {
+                                                                          return ((al_nth(int64_t{2}, i1) < int64_t{29}) &&
+                                                                            (!(al_nth(int64_t{2}, i1) == int64_t{16})) &&
+                                                                            (!(al_nth(int64_t{2}, i1) == int64_t{17})));
+                                                                        }
+                                                                      );
                                                                     }
                                                                   );
                                                                 }
@@ -1838,7 +1843,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_equal(al_nth(int64_t{2}, ins), int64_t{29})) {
       const auto rv = al_nth(int64_t{1}, ins);
       const auto off = al_nth(int64_t{3}, ins);
-      if (((off == o1) || (off == o2)) &&
+      if (!((off & int64_t{7}) == int64_t{0})) {
+        return nullptr;
+      } else if (((off == o1) || (off == o2)) &&
         al_is_null(al_get(seen, off)) &&
         (rv < int64_t{29}) &&
         (!(rv == int64_t{16})) &&
@@ -3002,6 +3009,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
     nullptr,
     int64_t{-128}
   );
+  const auto gl_lr = xa_be_a64_pp_re_pair(
+    sexp(
+      sexp(al_sym("ldr-x"), int64_t{1}, int64_t{30}, int64_t{0}),
+      sexp(al_sym("add-i"), int64_t{30}, int64_t{30}, int64_t{8}),
+      sexp(al_sym("ldr-x"), int64_t{2}, int64_t{30}, int64_t{8}),
+      sexp(al_sym("ret"))
+    ),
+    nullptr,
+    int64_t{-128}
+  );
+  const auto gs_sp = xa_be_a64_pp_re_pair(
+    sexp(
+      sexp(al_sym("str-x"), int64_t{1}, int64_t{31}, int64_t{0}),
+      sexp(al_sym("ldur-x"), int64_t{2}, int64_t{29}, int64_t{-32}),
+      sexp(al_sym("str-x"), int64_t{2}, int64_t{31}, int64_t{8}),
+      sexp(al_sym("ret"))
+    ),
+    nullptr,
+    int64_t{-128}
+  );
   const auto rm_ok = xa_be_a64_pp_clean_rev_mov(
     sexp(
       sexp(al_sym("mov-rr"), int64_t{1}, int64_t{2}),
@@ -3027,6 +3054,47 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(al_sym("bl"), "rt_b_vec_ref"),
       sexp(al_sym("stp-off"), int64_t{16}, int64_t{2}, int64_t{29}, int64_t{-4}),
       sexp(al_sym("stur-x"), int64_t{3}, int64_t{29}, int64_t{-32}),
+      sexp(al_sym("ret"))
+    ),
+    int64_t{-128}
+  );
+  const auto df_ua = xa_be_a64_pp_fold_dead_fp_st(
+    sexp(
+      sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+      sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+      sexp(al_sym("stp-off"), int64_t{16}, int64_t{19}, int64_t{29}, int64_t{-6}),
+      sexp(al_sym("stur-x"), int64_t{5}, int64_t{29}, int64_t{-44}),
+      sexp(al_sym("stur-x"), int64_t{0}, int64_t{29}, int64_t{-48}),
+      sexp(al_sym("ret"))
+    ),
+    int64_t{-128}
+  );
+  const auto fp_sp = xa_be_a64_pp_fwd_fp_reloads(
+    sexp(
+      sexp(al_sym("lbl"), "f"),
+      sexp(al_sym("stur-x"), int64_t{1}, int64_t{29}, int64_t{-32}),
+      sexp(al_sym("str-x"), int64_t{2}, int64_t{31}, int64_t{0}),
+      sexp(al_sym("ldur-x"), int64_t{3}, int64_t{29}, int64_t{-32}),
+      sexp(al_sym("ret"))
+    ),
+    int64_t{-128}
+  );
+  const auto fp_sp2 = xa_be_a64_pp_fwd_fp_reloads(
+    sexp(
+      sexp(al_sym("lbl"), "f"),
+      sexp(al_sym("stur-x"), int64_t{1}, int64_t{29}, int64_t{-32}),
+      sexp(al_sym("stp-off"), int64_t{2}, int64_t{4}, int64_t{31}, int64_t{0}),
+      sexp(al_sym("ldur-x"), int64_t{3}, int64_t{29}, int64_t{-32}),
+      sexp(al_sym("ret"))
+    ),
+    int64_t{-128}
+  );
+  const auto fp_ua = xa_be_a64_pp_fwd_fp_reloads(
+    sexp(
+      sexp(al_sym("lbl"), "f"),
+      sexp(al_sym("stur-x"), int64_t{1}, int64_t{29}, int64_t{-32}),
+      sexp(al_sym("stur-x"), int64_t{2}, int64_t{29}, int64_t{-28}),
+      sexp(al_sym("ldur-x"), int64_t{3}, int64_t{29}, int64_t{-32}),
       sexp(al_sym("ret"))
     ),
     int64_t{-128}
@@ -3095,17 +3163,59 @@ template <typename C> inline auto al_reverse(const C& xs) {
                                                             (!(al_truthy(xa_be_a64_ir_has_op_p(gl_eq, al_sym("ldp-off"))))),
                                                             [&]() -> AlVal {
                                                               return al_and(
-                                                                al_equal(rm_ok, sexp(sexp(al_sym("mov-rr"), int64_t{1}, int64_t{2}), sexp(al_sym("ret")))),
+                                                                (!(al_truthy(xa_be_a64_ir_has_op_p(gl_lr, al_sym("ldp-off"))))),
                                                                 [&]() -> AlVal {
                                                                   return al_and(
-                                                                    xa_be_a64_ir_has_exact_op_p(
-                                                                      df_ok,
-                                                                      sexp(al_sym("stp-off"), int64_t{0}, int64_t{19}, int64_t{29}, int64_t{-6})
-                                                                    ),
+                                                                    (!(al_truthy(xa_be_a64_ir_has_op_p(gs_sp, al_sym("stp-off"))))),
                                                                     [&]() -> AlVal {
-                                                                      return xa_be_a64_ir_has_exact_op_p(
-                                                                        df_ac,
-                                                                        sexp(al_sym("stp-off"), int64_t{16}, int64_t{2}, int64_t{29}, int64_t{-4})
+                                                                      return al_and(
+                                                                        al_equal(rm_ok, sexp(sexp(al_sym("mov-rr"), int64_t{1}, int64_t{2}), sexp(al_sym("ret")))),
+                                                                        [&]() -> AlVal {
+                                                                          return al_and(
+                                                                            xa_be_a64_ir_has_exact_op_p(
+                                                                              df_ok,
+                                                                              sexp(al_sym("stp-off"), int64_t{0}, int64_t{19}, int64_t{29}, int64_t{-6})
+                                                                            ),
+                                                                            [&]() -> AlVal {
+                                                                              return al_and(
+                                                                                xa_be_a64_ir_has_exact_op_p(
+                                                                                  df_ac,
+                                                                                  sexp(al_sym("stp-off"), int64_t{16}, int64_t{2}, int64_t{29}, int64_t{-4})
+                                                                                ),
+                                                                                [&]() -> AlVal {
+                                                                                  return al_and(
+                                                                                    xa_be_a64_ir_has_exact_op_p(
+                                                                                      df_ua,
+                                                                                      sexp(al_sym("stp-off"), int64_t{16}, int64_t{19}, int64_t{29}, int64_t{-6})
+                                                                                    ),
+                                                                                    [&]() -> AlVal {
+                                                                                      return al_and(
+                                                                                        xa_be_a64_ir_has_exact_op_p(
+                                                                                          fp_sp,
+                                                                                          sexp(al_sym("ldur-x"), int64_t{3}, int64_t{29}, int64_t{-32})
+                                                                                        ),
+                                                                                        [&]() -> AlVal {
+                                                                                          return al_and(
+                                                                                            xa_be_a64_ir_has_exact_op_p(
+                                                                                              fp_sp2,
+                                                                                              sexp(al_sym("ldur-x"), int64_t{3}, int64_t{29}, int64_t{-32})
+                                                                                            ),
+                                                                                            [&]() -> AlVal {
+                                                                                              return xa_be_a64_ir_has_exact_op_p(
+                                                                                                fp_ua,
+                                                                                                sexp(al_sym("ldur-x"), int64_t{3}, int64_t{29}, int64_t{-32})
+                                                                                              );
+                                                                                            }
+                                                                                          );
+                                                                                        }
+                                                                                      );
+                                                                                    }
+                                                                                  );
+                                                                                }
+                                                                              );
+                                                                            }
+                                                                          );
+                                                                        }
                                                                       );
                                                                     }
                                                                   );

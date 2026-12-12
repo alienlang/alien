@@ -1831,7 +1831,7 @@ func xaBeA64PpGap1Safe(xs any, safeMin any) any {
 		q := func() any { if alTruthy(okAlign) { return alDiv(lo, 8) }; return 999 }()
 		lb := nth(2, i1)
 		lo1 := nth(3, i1)
-		disjA := ((!(b == 29)) && (lb == 29) && (lo1 >= safeMin) && (lo1 < -8) && ((!(b == 28)) || (lo >= 232)))
+		disjA := ((b < 29) && (lb == 29) && (lo1 >= safeMin) && (lo1 < -8) && ((!(b == 28)) || (lo >= 232)))
 		disjB := ((b == 29) && (lo >= safeMin) && (lo < -16) && (lb < 29) && (!(lb == 16)) && (!(lb == 17)))
 		okBase := alAnd(
 			okAlign,
@@ -2923,8 +2923,19 @@ func xaBeA64PpFwdFpLoop(xs any, refl any, safeMin any, fm any, acc any, chg any)
 		} else if ((alEq(op, alSym("stur-x")) || alEq(op, alSym("str-x"))) && (nth(2, ins) == 29)) {
 			rv := nth(1, ins)
 			off := nth(3, ins)
-			fm1 := alDel(fm, off)
-			fm2 := func() any { if ((off >= safeMin) && (off < -8) && (rv < 29) && (!(rv == 16)) && (!(rv == 17))) { return alPut(fm1, off, rv) }; return fm1 }()
+			fm1 := func() any { if (!((off & 7) == 0)) { return map[any]any{} }; return alDel(fm, off) }()
+			fm2 := func() any {
+				if (((off & 7) == 0) &&
+					(off >= safeMin) &&
+					(off < -8) &&
+					(rv < 29) &&
+					(!(rv == 16)) &&
+					(!(rv == 17))) {
+					return alPut(fm1, off, rv)
+				} else {
+					return fm1
+				}
+			}()
 			return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm2, alCons(ins, acc), chg)
 		} else if (alEq(op, alSym("stp-off")) && (nth(3, ins) == 29)) {
 			rt1 := nth(1, ins)
@@ -2948,23 +2959,23 @@ func xaBeA64PpFwdFpLoop(xs any, refl any, safeMin any, fm any, acc any, chg any)
 		} else if ((alTruthy(func() any {
 					__xar_case_k := op
 					switch __xar_case_k {
-					case alSym("stur-w"), alSym("str-w"), alSym("stur-h"), alSym("str-h"), alSym("stur-b"), alSym("str-b"), alSym("stur-d"), alSym("str-d"), alSym("stur-s"), alSym("str-s"), alSym("stur-q"), alSym("str-q"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"):
+					case alSym("stur-x"), alSym("str-x"), alSym("stur-w"), alSym("str-w"), alSym("stur-h"), alSym("str-h"), alSym("stur-b"), alSym("str-b"), alSym("stur-d"), alSym("str-d"), alSym("stur-s"), alSym("str-s"), alSym("stur-q"), alSym("str-q"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"):
 						return true
 					default:
 						return nil
 					}
 				}()) &&
-				(nth(2, ins) == 29)) ||
+				((nth(2, ins) == 29) || (nth(2, ins) == 31))) ||
 			(alTruthy(func() any {
 					__xar_case_k := op
 					switch __xar_case_k {
-					case alSym("stp-d-off"), alSym("stp-q-off"), alSym("stp-pre"), alSym("ldp-post"):
+					case alSym("stp-off"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("stp-pre"), alSym("ldp-post"):
 						return true
 					default:
 						return nil
 					}
 				}()) &&
-				(nth(3, ins) == 29)) ||
+				((nth(3, ins) == 29) || (nth(3, ins) == 31))) ||
 			alTruthy(func() any {
 				__xar_case_k := op
 				switch __xar_case_k {

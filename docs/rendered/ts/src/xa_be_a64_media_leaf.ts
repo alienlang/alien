@@ -1172,44 +1172,48 @@ export function xaBeA64PpGap1Load(xs: unknown, fpOnly: unknown, safeMin: unknown
                               ? (
                                 (r2 < 29n)
                                   ? (
-                                    (!(b === 16n))
+                                    (b < 30n)
                                       ? (
-                                        (!(b === 17n))
+                                        (!(b === 16n))
                                           ? (
-                                            (!(r0 === b))
+                                            (!(b === 17n))
                                               ? (
-                                                (!(r2 === b))
-                                                  ? al_or(
-                                                    xaBeA64PeepPureRegMidP(i1),
-                                                    () => (
-                                                      (b === 29n)
-                                                        ? (
-                                                          (lo >= safeMin)
+                                                (!(r0 === b))
+                                                  ? (
+                                                    (!(r2 === b))
+                                                      ? al_or(
+                                                        xaBeA64PeepPureRegMidP(i1),
+                                                        () => (
+                                                          (b === 29n)
                                                             ? (
-                                                              (lo < -16n)
+                                                              (lo >= safeMin)
                                                                 ? (
-                                                                  al_truthy((() => {
-                                                                    switch (head(i1)) {
-                                                                      case sym("str-x"):
-                                                                      case sym("stur-x"):
-                                                                      case sym("str-w"):
-                                                                      case sym("stur-w"):
-                                                                      case sym("str-h"):
-                                                                      case sym("stur-h"):
-                                                                      case sym("str-b"):
-                                                                      case sym("stur-b"):
-                                                                      {
-                                                                        return true;
-                                                                      }
-                                                                      default:
-                                                                      {
-                                                                        return null;
-                                                                      }
-                                                                    }
-                                                                  })())
+                                                                  (lo < -16n)
                                                                     ? (
-                                                                      al_bool((nth(2n, i1) < 29n)) &&
-                                                                      (al_bool((!(nth(2n, i1) === 16n))) && al_bool((!(nth(2n, i1) === 17n))))
+                                                                      al_truthy((() => {
+                                                                        switch (head(i1)) {
+                                                                          case sym("str-x"):
+                                                                          case sym("stur-x"):
+                                                                          case sym("str-w"):
+                                                                          case sym("stur-w"):
+                                                                          case sym("str-h"):
+                                                                          case sym("stur-h"):
+                                                                          case sym("str-b"):
+                                                                          case sym("stur-b"):
+                                                                          {
+                                                                            return true;
+                                                                          }
+                                                                          default:
+                                                                          {
+                                                                            return null;
+                                                                          }
+                                                                        }
+                                                                      })())
+                                                                        ? (
+                                                                          al_bool((nth(2n, i1) < 29n)) &&
+                                                                          (al_bool((!(nth(2n, i1) === 16n))) && al_bool((!(nth(2n, i1) === 17n))))
+                                                                        )
+                                                                        : null
                                                                     )
                                                                     : null
                                                                 )
@@ -1217,8 +1221,8 @@ export function xaBeA64PpGap1Load(xs: unknown, fpOnly: unknown, safeMin: unknown
                                                             )
                                                             : null
                                                         )
-                                                        : null
-                                                    )
+                                                      )
+                                                      : null
                                                   )
                                                   : null
                                               )
@@ -1282,7 +1286,9 @@ function xaBeA64DfpScan(xs: unknown, o1: unknown, o2: unknown, wmask: unknown, s
     if (((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) && al_equal(nth(2n, ins), 29n))) {
       const rv = nth(1n, ins);
       const off = nth(3n, ins);
-      if ((((off === o1) || (off === o2)) &&
+      if ((!((off & 7n) === 0n))) {
+        return null;
+      } else if ((((off === o1) || (off === o2)) &&
         ((seen.get(off) ?? null) === null) &&
         (rv < 29n) &&
         (!(rv === 16n)) &&
@@ -2037,6 +2043,26 @@ function xaBeA64Wave2SelftestA(): unknown {
     null,
     -128n
   );
+  const glLr = xaBeA64PpRePair(
+    [
+      [sym("ldr-x"), 1n, 30n, 0n],
+      [sym("add-i"), 30n, 30n, 8n],
+      [sym("ldr-x"), 2n, 30n, 8n],
+      [sym("ret")]
+    ],
+    null,
+    -128n
+  );
+  const gsSp = xaBeA64PpRePair(
+    [
+      [sym("str-x"), 1n, 31n, 0n],
+      [sym("ldur-x"), 2n, 29n, -32n],
+      [sym("str-x"), 2n, 31n, 8n],
+      [sym("ret")]
+    ],
+    null,
+    -128n
+  );
   const rmOk = xaBeA64PpCleanRevMov([[sym("mov-rr"), 1n, 2n], [sym("mov-rr"), 2n, 1n], [sym("mov-rr"), 3n, 3n], [sym("ret")]]);
   const dfOk = xaBeA64PpFoldDeadFpSt([
     [sym("stp-pre"), 29n, 30n, 31n, -2n],
@@ -2053,6 +2079,44 @@ function xaBeA64Wave2SelftestA(): unknown {
     [sym("stur-x"), 3n, 29n, -32n],
     [sym("ret")]
   ], -128n);
+  const dfUa = xaBeA64PpFoldDeadFpSt([
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("stp-off"), 16n, 19n, 29n, -6n],
+    [sym("stur-x"), 5n, 29n, -44n],
+    [sym("stur-x"), 0n, 29n, -48n],
+    [sym("ret")]
+  ], -128n);
+  const fpSp = xaBeA64PpFwdFpReloads(
+    [
+      [sym("lbl"), "f"],
+      [sym("stur-x"), 1n, 29n, -32n],
+      [sym("str-x"), 2n, 31n, 0n],
+      [sym("ldur-x"), 3n, 29n, -32n],
+      [sym("ret")]
+    ],
+    -128n
+  );
+  const fpSp2 = xaBeA64PpFwdFpReloads(
+    [
+      [sym("lbl"), "f"],
+      [sym("stur-x"), 1n, 29n, -32n],
+      [sym("stp-off"), 2n, 4n, 31n, 0n],
+      [sym("ldur-x"), 3n, 29n, -32n],
+      [sym("ret")]
+    ],
+    -128n
+  );
+  const fpUa = xaBeA64PpFwdFpReloads(
+    [
+      [sym("lbl"), "f"],
+      [sym("stur-x"), 1n, 29n, -32n],
+      [sym("stur-x"), 2n, 29n, -28n],
+      [sym("ldur-x"), 3n, 29n, -32n],
+      [sym("ret")]
+    ],
+    -128n
+  );
   return (
     al_truthy(xaBeA64IrHasOpP(scOk, sym("cmp-r-lsl")))
       ? (
@@ -2084,10 +2148,34 @@ function xaBeA64Wave2SelftestA(): unknown {
                                                           ? (
                                                             (!(al_truthy(xaBeA64IrHasOpP(glEq, sym("ldp-off")))))
                                                               ? (
-                                                                al_equal(rmOk, [[sym("mov-rr"), 1n, 2n], [sym("ret")]])
+                                                                (!(al_truthy(xaBeA64IrHasOpP(glLr, sym("ldp-off")))))
                                                                   ? (
-                                                                    al_truthy(xaBeA64IrHasExactOpP(dfOk, [sym("stp-off"), 0n, 19n, 29n, -6n]))
-                                                                      ? xaBeA64IrHasExactOpP(dfAc, [sym("stp-off"), 16n, 2n, 29n, -4n])
+                                                                    (!(al_truthy(xaBeA64IrHasOpP(gsSp, sym("stp-off")))))
+                                                                      ? (
+                                                                        al_equal(rmOk, [[sym("mov-rr"), 1n, 2n], [sym("ret")]])
+                                                                          ? (
+                                                                            al_truthy(xaBeA64IrHasExactOpP(dfOk, [sym("stp-off"), 0n, 19n, 29n, -6n]))
+                                                                              ? (
+                                                                                al_truthy(xaBeA64IrHasExactOpP(dfAc, [sym("stp-off"), 16n, 2n, 29n, -4n]))
+                                                                                  ? (
+                                                                                    al_truthy(xaBeA64IrHasExactOpP(dfUa, [sym("stp-off"), 16n, 19n, 29n, -6n]))
+                                                                                      ? (
+                                                                                        al_truthy(xaBeA64IrHasExactOpP(fpSp, [sym("ldur-x"), 3n, 29n, -32n]))
+                                                                                          ? (
+                                                                                            al_truthy(xaBeA64IrHasExactOpP(fpSp2, [sym("ldur-x"), 3n, 29n, -32n]))
+                                                                                              ? xaBeA64IrHasExactOpP(fpUa, [sym("ldur-x"), 3n, 29n, -32n])
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
                                                                       : null
                                                                   )
                                                                   : null
