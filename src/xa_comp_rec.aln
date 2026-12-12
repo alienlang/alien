@@ -1864,8 +1864,7 @@
                        (st1 (cond ((null dst) st) ((null rk) (xa-air-pwf-kill st dst)) (t (put st dst rk)))))
                   (xa-air-ptw-xfer-insts insts (fx+ i 1) n st1 cands ro-fns retp))))
              ((has ro-fns cn)
-              (let ((st1 (if (null dst) st (xa-air-pwf-kill st dst))))
-                (xa-air-ptw-xfer-insts insts (fx+ i 1) n st1 cands ro-fns retp)))
+              (xa-air-ptw-xfer-insts insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st) cands ro-fns retp))
              (t (cons nil st)))))
         ((and (equal op "call.rt") (xa-air-ptw-fbip-rt-p (xa-air-v-callee-name args)))
          (let* ((fk (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
@@ -2677,8 +2676,12 @@
     (if (and (fx> nl 5) (equal (substring nm (fx- nl 5) nl) "__pwf") (xa-air-opt-loop-enabled-p fn))
       (let* ((f0 (xa-air-opt-l-fn-core (xa-air-opt-br-select-fn fn)))
              (f1 (xa-air-opt-licm-fn f0))
-             (f2 (xa-air-opt-bw-fn (xa-air-opt-loop-fn f1))))
-        (xa-air-opt-l-o2-post (xa-air-opt-br-select-fn f2)))
+             (f1b (if (eq f1 f0) f1 (xa-air-opt-licm-fn (xa-air-opt-l-fn-core f1))))
+             (f2 (xa-air-opt-bw-fn (xa-air-opt-loop-fn f1b)))
+             (f3 (xa-air-opt-br-select-fn f2))
+             (f4a (if (and (eq f2 f1b) (eq f3 f2)) f3 (xa-air-opt-l-fn-core f3)))
+             (f4 (if (eq f4a f3) f3 (xa-air-opt-licm-fn (xa-air-opt-l-fn-core f4a)))))
+        (xa-air-opt-l-o2-post f4))
       fn)))
 
 ;; True when a dominator of block `b` (up to `n` steps) proves `k <=u len(vr)` via `(br (l.ule (i k2) N) ...)` with `k2 >= k`.
@@ -2768,7 +2771,7 @@
 ;; Module-wide Proven-Writable Fast Twin pass on finalized AIR-L functions.
 (def xa-air-ptw-mod-pass (fns mod-data)
   (let* ((all-names (xa-air-ptw-all-names fns (map)))
-         (ro-fns (xa-air-pwf-ro-fns fns (map)))
+         (ro-fns (xa-air-ptw-collect-leafs fns (xa-air-pwf-ro-fns fns (map))))
          (c0 (xa-air-ptw-collect fns all-names (map))))
     (if (fx= (map-len c0) 0) fns
       (let* ((c1 (xa-air-ptw-prop-kinds c0 6))

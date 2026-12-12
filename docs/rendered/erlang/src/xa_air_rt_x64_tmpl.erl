@@ -393,10 +393,11 @@ xa_air_m4b_tmpl_align_p(Ir) ->
         end
     end.
 
-%% Pad a runtime chunk's stream with NOPs up to the next 16-byte boundary.
+%% Pad a runtime chunk's stream with NOPs up to the next 32-byte boundary (prevents 32B fetch/op-cache splits in
+%% aligned SIMD/AVX2 runtime loops such as `rt_w1x_eq_bytes_avx_val` and preserves 16-byte alignment invariants).
 xa_air_m4b_tmpl_align(Sst) ->
     Pos = al_car(Sst),
-    Pad = xa_align16_pad(Pos),
+    Pad = xa_align32_pad(Pos),
     case (Pad =:= 0) of
         true -> Sst;
         false -> [al_wrap((Pos + Pad)), al_nth(1, Sst), xa_push_nops_raw(Pad, al_nth(2, Sst))]

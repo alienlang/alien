@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4037,18 +4037,35 @@ def xa_air_opt_l_cbr_single_uses_p(names, uses_m):
         )
     )
 
-# True for a static data-section string constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
+# True when an AIR fact list proves a static vector lookup-table kind (`vec` or packed typed vector).
+# local
+def xa_air_opt_licm_vec_kind_p(facts):
+    if (facts is None):
+        return None
+    elif (pairp(head(facts)) and
+        al_equal(head(head(facts)), "kind") and
+        pairp(tail(head(facts))) and
+        al_equal(nth(1, head(facts)), "vec")):
+        return True
+    else:
+        return xa_air_opt_licm_vec_kind_p(tail(facts))
+
+# True for a static data-section string or vector LUT constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
 # never matches boxed `f64` data constants so branchless `fabs` and cold-path box-sinking patterns stay intact.
 def xa_air_opt_licm_dconst_p(ins):
     dsts = xa_air_inst_dsts(ins)
     args = xa_air_inst_args(ins)
+    facts = xa_air_inst_facts(ins)
     return (
         (
             (
                 (
                     (
                         (
-                            xa_air_opt_licm_str_kind_p(xa_air_inst_facts(ins))
+                            al_or(
+                                xa_air_opt_licm_str_kind_p(facts),
+                                lambda: al_or(xa_air_opt_licm_vec_kind_p(facts), lambda: xa_air_opt_licm_pvec_kind_p(facts))
+                            )
                             if al_eq(xa_air_v_op_tag(head(args)), sym("imm-data"))
                             else None
                         )

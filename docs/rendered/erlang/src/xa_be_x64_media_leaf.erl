@@ -1499,40 +1499,22 @@ xa_r4x_vptest_yy(Acc, A, B) ->
     xa_r4x_vex(Acc, 2, 0, 1, 0, 23, A, B, -1).
 
 %% Emit `rt_w1x_eq_bytes_avx_val(rdi=a, rsi=b, rdx=n >= 64) -> rax=rt_val_t/7` (SysV x86-64 `x64-hw-leaf`).
-%% Streams monotonically forward (head 32B, 32B-aligned 256B/iter memory-fused 8x `vpxor` + `vptest`, 32B tail loop,
-%% final overlapping 32B tail last) using only `ymm1..ymm4` and caller-saved GPRs; `vzeroupper` on every exit.
+%% Zero-peel fast entry when `a` is 32B-aligned and `n >= 256` with exact-multiple early exit; otherwise checks head 32B,
+%% aligns `a` to 32B, streams 256B/iter memory-fused 8x `vpxor` + `vptest`, then straight-line 128B/64B/32B + final 32B tail.
 % local
 xa_r4x_eq_bytes_avx_val_ir() ->
     A0 = xa_asm(
         nil,
         align16(),
         label("rt_w1x_eq_bytes_avx_val"),
-        mov_rr(8, 7),
-        add_rr(8, 2),
-        sub_ri(8, 32),
-        mov_rr(9, 6),
-        add_rr(9, 2),
-        sub_ri(9, 32),
-        vmovdqu_ym(1, 7, 0)
-    ),
-    A1 = xa_asm(
-        xa_r4x_vptest_yy(xa_crcx_vpxor_ym(A0, 1, 1, 6, 0), 1, 1),
-        jcc("ne", 5),
-        mov_rr(1, 7),
-        and_ri(1, 31),
-        mov_ri(10, 32),
-        sub_rr(10, 1),
-        add_rr(7, 10),
-        add_rr(6, 10),
-        sub_rr(2, 10),
+        test_ri(7, 31),
+        jcc("ne", 9),
         cmp_ri(2, 256),
-        jcc("b", 3),
+        jcc("b", 9),
         add_ri(7, 128),
-        add_ri(6, 128),
-        align16(),
-        label(1),
-        vmovdqu_ym(1, 7, -128)
+        add_ri(6, 128)
     ),
+    A1 = xa_asm(al_cons([191], A0), label(1), vmovdqu_ym(1, 7, -128)),
     A2 = xa_asm(xa_crcx_vpxor_ym(A1, 1, 1, 6, -128), vmovdqu_ym(2, 7, -96)),
     A3 = xa_asm(xa_crcx_vpxor_ym(A2, 2, 2, 6, -96), vpor_yyy(1, 1, 2), vmovdqu_ym(2, 7, -64)),
     A4 = xa_asm(xa_crcx_vpxor_ym(A3, 2, 2, 6, -64), vmovdqu_ym(3, 7, -32)),
@@ -1545,7 +1527,7 @@ xa_r4x_eq_bytes_avx_val_ir() ->
     A6 = xa_asm(xa_crcx_vpxor_ym(A5, 2, 2, 6, 0), vmovdqu_ym(3, 7, 32)),
     A7 = xa_asm(xa_crcx_vpxor_ym(A6, 3, 3, 6, 32), vpor_yyy(2, 2, 3), vmovdqu_ym(3, 7, 64)),
     A8 = xa_asm(xa_crcx_vpxor_ym(A7, 3, 3, 6, 64), vmovdqu_ym(4, 7, 96)),
-    A9 = xa_asm(
+    A9a = xa_asm(
         xa_r4x_vptest_yy(
             xa_asm(xa_crcx_vpxor_ym(A8, 4, 4, 6, 96), vpor_yyy(3, 3, 4), vpor_yyy(2, 2, 3), vpor_yyy(1, 1, 2)),
             1,
@@ -1557,20 +1539,74 @@ xa_r4x_eq_bytes_avx_val_ir() ->
         sub_ri(2, 256),
         cmp_ri(2, 256),
         jcc("ae", 1),
+        test_rr(2, 2),
+        jcc("e", 6),
         sub_ri(7, 128),
         sub_ri(6, 128),
+        jmp(3),
+        label(9),
+        vmovdqu_ym(1, 7, 0)
+    ),
+    A9 = xa_asm(
+        xa_r4x_vptest_yy(xa_crcx_vpxor_ym(A9a, 1, 1, 6, 0), 1, 1),
+        jcc("ne", 5),
+        mov_rr(1, 7),
+        and_ri(1, 31),
+        mov_ri(10, 32),
+        sub_rr(10, 1),
+        add_rr(7, 10),
+        add_rr(6, 10),
+        sub_rr(2, 10),
+        cmp_ri(2, 256),
+        jcc("b", 3),
+        add_ri(7, 128),
+        add_ri(6, 128),
+        jmp(1),
         label(3),
+        mov_rr(8, 7),
+        add_rr(8, 2),
+        sub_ri(8, 32),
+        mov_rr(9, 6),
+        add_rr(9, 2),
+        sub_ri(9, 32),
+        cmp_ri(2, 128),
+        jcc("b", 7),
+        vmovdqu_ym(1, 7, 0)
+    ),
+    A10 = xa_asm(xa_crcx_vpxor_ym(A9, 1, 1, 6, 0), vmovdqu_ym(2, 7, 32)),
+    A11 = xa_asm(xa_crcx_vpxor_ym(A10, 2, 2, 6, 32), vpor_yyy(1, 1, 2), vmovdqu_ym(2, 7, 64)),
+    A12 = xa_asm(xa_crcx_vpxor_ym(A11, 2, 2, 6, 64), vmovdqu_ym(3, 7, 96)),
+    A13 = xa_asm(
+        xa_r4x_vptest_yy(
+            xa_asm(xa_crcx_vpxor_ym(A12, 3, 3, 6, 96), vpor_yyy(2, 2, 3), vpor_yyy(1, 1, 2)),
+            1,
+            1
+        ),
+        jcc("ne", 5),
+        add_ri(7, 128),
+        add_ri(6, 128),
+        sub_ri(2, 128),
+        label(7),
+        cmp_ri(2, 64),
+        jcc("b", 8),
+        vmovdqu_ym(1, 7, 0)
+    ),
+    A14 = xa_asm(xa_crcx_vpxor_ym(A13, 1, 1, 6, 0), vmovdqu_ym(2, 7, 32)),
+    A15 = xa_asm(
+        xa_r4x_vptest_yy(xa_asm(xa_crcx_vpxor_ym(A14, 2, 2, 6, 32), vpor_yyy(1, 1, 2)), 1, 1),
+        jcc("ne", 5),
+        add_ri(7, 64),
+        add_ri(6, 64),
+        sub_ri(2, 64),
+        label(8),
         cmp_ri(2, 32),
         jcc("b", 4),
         vmovdqu_ym(1, 7, 0)
     ),
     Aa = xa_asm(
-        xa_r4x_vptest_yy(xa_crcx_vpxor_ym(A9, 1, 1, 6, 0), 1, 1),
+        xa_r4x_vptest_yy(xa_crcx_vpxor_ym(A15, 1, 1, 6, 0), 1, 1),
         jcc("ne", 5),
-        add_ri(7, 32),
-        add_ri(6, 32),
         sub_ri(2, 32),
-        jmp(3),
         label(4),
         test_rr(2, 2),
         jcc("e", 6),

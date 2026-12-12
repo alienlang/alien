@@ -1541,7 +1541,7 @@ private fun xaObjX64EmitBundleWithTmpl(codeInsts: Any?, dataInsts: Any?, bssSize
     val ndata = xaNormInsts(dataInsts)
     val cp1 = xaObjX64Pass1(ncode, 0L, emptyMap(), null)
     val textSz0 = nth(0L, cp1)
-    val rtPad = xaAlign16Pad(textSz0)
+    val rtPad = xaAlign32Pad(textSz0)
     val rtBase = textSz0 + rtPad
     val textSz = rtBase + rtPos
     val shifted = xaObjX64ShiftSdefs(reverse(rtSdefs), rtBase, nth(1L, cp1), null)

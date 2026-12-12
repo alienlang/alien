@@ -3216,7 +3216,7 @@ xa_air_m4b_par_fused_chunk(Task) ->
                     xa_air_m4b_any_full_runtime_ref_p(Bclos)
             end,
             Cpos0 = al_car(Csst),
-            Cpad = xa_align16_pad(Cpos0),
+            Cpad = xa_align32_pad(Cpos0),
             Cpos = al_wrap((Cpos0 + Cpad)),
             Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
             Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),

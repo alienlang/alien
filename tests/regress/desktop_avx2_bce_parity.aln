@@ -199,9 +199,50 @@
 (def- inl-const-fold ((k i64) (a i64) (b i64) (c i64)) -> i64
   (if (fx= k 0) 0 (fx+ (fx+ a b) (fx+ c k))))
 
+;; Pure `nogc` leaf helper invoked inside a PTW `!u8-vec` chain (verifies PTW pure-leaf callee tolerance).
+(def- clamp-hi ((a i64) (b i64) (hi i64)) -> i64
+  (let ((s (fx+ a b))) (if (fx> s hi) hi s)))
+
+;; Affine `!u8-vec` loop invoking `clamp-hi` (pure `nogc` leaf) alongside `paint-5px!` (verifies unbroken `__pwf` chain).
+(def- paint-with-leaf! ((row !u8-vec) (i i64) (n i64) (hi i64) (bg i64) (fg i64)) -> !u8-vec
+  (if (fx>= i n)
+    row
+    (let* ((base (clamp-hi (fx* i 96) 0 hi))
+           ((r1 !u8-vec) (paint-5px! row base 0 3 bg fg)))
+      (paint-with-leaf! r1 (fx+ i 1) n hi bg fg))))
+
+;; Exercise `(l.eq/l.ne (l.and (l.shl x 3) (i 8*m)) 0)` on negative, zero, and high-bit values (guards `and-shl3`).
+(def- chk-and-shl3 ((x i64) (m i64) (expect-zero bool)) -> bool
+  (let* ((z1 (fx= (fxand x m) 0))
+         (nz1 (not (fx= (fxand x m) 0))))
+    (and (eq z1 expect-zero) (eq nz1 (not expect-zero)))))
+
+;; Verify 32B-aligned zero-peel `u8-vec-eq-range` exact-multiple (5120B), slow-path (300000B), and GC survival.
+(def- test-aligned-eq-gc () -> i64
+  (let* (((a !u8-vec) (pat-fill (u8-vec-make 5120 0) 0 5120 19))
+         ((b !u8-vec) (pat-fill (u8-vec-make 5120 0) 0 5120 19))
+         (_e0 (chk (u8-vec-eq-range a 0 b 0 5120) "eq-5120-aligned"))
+         ((b1 !u8-vec) (u8-vec-set b 5119 (fxand (fx+ (u8-vec-ref b 5119) 1) 255)))
+         (_e1 (chk (not (u8-vec-eq-range a 0 b1 0 5120)) "eq-5120-last-diff"))
+         ((b2 !u8-vec) (u8-vec-set b1 5119 (u8-vec-ref a 5119)))
+         ((b3 !u8-vec) (u8-vec-set b2 255 (fxand (fx+ (u8-vec-ref b2 255) 1) 255)))
+         (_e2 (chk (not (u8-vec-eq-range a 0 b3 0 5120)) "eq-5120-255-diff"))
+         ;; Large slow-path allocation (>= 256 KiB) + arena/nursery allocations to force GC scans over 32B alignment fillers.
+         ((big1 !u8-vec) (u8-vec-make 300000 77))
+         ((big2 !u8-vec) (u8-vec-make 300000 77))
+         (_g0 (chk (u8-vec-eq-range big1 0 big2 0 300000) "eq-300k-slow"))
+         ((big2m !u8-vec) (u8-vec-set big2 299999 78))
+         (_g1 (chk (not (u8-vec-eq-range big1 0 big2m 0 300000)) "eq-300k-diff"))
+         (_as0 (chk (chk-and-shl3 -1 16 nil) "and-shl3-neg1"))
+         (_as1 (chk (chk-and-shl3 -17 16 t) "and-shl3-neg17"))
+         (_as2 (chk (chk-and-shl3 0 268435455 t) "and-shl3-zero"))
+         (_as3 (chk (chk-and-shl3 268435455 268435455 nil) "and-shl3-max28")))
+    0))
+
 ;; Run exhaustive AVX2 equality/copy/fill/blit2d, error-order, static-vec immutability, UTF-8 BCE, GC64K, and Loop BCE/select checks.
 (def main () -> str !try
-  (let* ((_a (sweep-eq-sizes (list 0 1 31 32 63 64 65 95 96 127 128 129 255 256 257 320 512)))
+  (let* ((_a (sweep-eq-sizes (list 0 1 31 32 63 64 65 95 96 127 128 129 191 192 193 223 224 225
+                                   255 256 257 320 383 384 385 447 448 449 479 480 481 511 512 513)))
          (_b (test-cf-sizes (list 0 1 15 16 31 32 63 64 95 96 127 128 129 255 256 257 384 640)))
          (_bl (test-blit2d))
          ((b0 !u8-vec) (u8-vec-make 600 0))
@@ -238,12 +279,18 @@
          ((v3 !u8-vec) (paint-5px! (u8-vec-make 128 0) 0 0 3 bg fg))
          ((v5 !u8-vec) (paint-5px! (u8-vec-make 256 0) 16 0 5 bg fg))
          ((v32 !u8-vec) (paint-5px! (u8-vec-make 1280 0) 32 0 32 bg fg))
+         ;; Negative base (-4) where `base + 4 == 0`: guards sibling `l.sar(l.add(off, 8*k), 3)` disp folding sign edge.
+         ((vneg !u8-vec) (paint-5px! (u8-vec-make 128 0) -4 0 3 bg fg))
+         (vlf (paint-with-leaf! (u8-vec-make 512 0) 0 4 288 bg fg))
          (_p3 (chk (chk-5px v3 0 0 3 bg fg) "paint5-3"))
          (_p5 (chk (chk-5px v5 16 0 5 bg fg) "paint5-5"))
          (_p32 (chk (chk-5px v32 32 0 32 bg fg) "paint5-32"))
+         (_pneg (chk (chk-5px vneg -4 0 3 bg fg) "paint5-neg-base"))
+         (_plf (chk (and (chk-5px vlf 0 0 3 bg fg) (chk-5px vlf 96 0 3 bg fg) (chk-5px vlf 288 0 3 bg fg)) "paint-with-leaf"))
          (_ob0 (chk (eq (vec-ref (xa-try (lambda () (let (((u !u8-vec) (paint-5px! (u8-vec-make 0 0) 0 0 1 bg fg))) (u8-vec-len u)))) 0) 'err) "paint5-oob0"))
          (_ob2 (chk (eq (vec-ref (xa-try (lambda () (let (((u !u8-vec) (paint-5px! (u8-vec-make 2 0) 0 0 3 bg fg))) (u8-vec-len u)))) 0) 'err) "paint5-oob2"))
          (_ob23 (chk (eq (vec-ref (xa-try (lambda () (let (((u !u8-vec) (paint-5px! (u8-vec-make 23 0) 0 0 1 bg fg))) (u8-vec-len u)))) 0) 'err) "paint5-oob23"))
          (_ob87 (chk (eq (vec-ref (xa-try (lambda () (let (((u !u8-vec) (paint-5px! (u8-vec-make 87 0) 0 0 3 bg fg))) (u8-vec-len u)))) 0) 'err) "paint5-oob87"))
-         (_os (chk (fx= (ovf-select-sum 0 10 0) 1545) "ovf-select-sum")))
+         (_os (chk (fx= (ovf-select-sum 0 10 0) 1545) "ovf-select-sum"))
+         (_ag (test-aligned-eq-gc)))
     "DESKTOP_AVX2_BCE_PARITY_OK"))
