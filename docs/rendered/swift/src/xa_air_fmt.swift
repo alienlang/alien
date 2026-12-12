@@ -4115,6 +4115,7 @@ private func xaAirR2jFind(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ blkidx: An
                 let tps = xaAirBlkParams(tblk)
                 if ((xaAirVHasAttrP(tat, "handler")) != nil ||
                     (xaAirVHasAttrP(tat, "loop-header")) != nil ||
+                    xaAirOptLScStartsPinnedP(xaAirBlkInsts(tblk)) != nil ||
                     (maxBi >= 0 && Int64(xaAirBlkInsts(tblk).count) > maxBi) ||
                     !(xaListLen(tps) == xaListLen(nth(2, bref))) ||
                     !((xaAirR2NoFrefsP(mapKeys(xaAirOptLoopDset(tps, [:])), frefs)) != nil)) {
@@ -4191,6 +4192,7 @@ private func xaAirR2rlPureInstsP(_ insts: [Any], _ i: Int64, _ n: Int64) -> Any?
     } else {
         let op = String(xaAirInstOp(insts[i]))
         if (xaAirVAnyCallOpP(op) != nil ||
+            op == "h.refine" ||
             op == "l.alloc" ||
             op == "l.alloc.clo" ||
             op == "h.arena.enter" ||

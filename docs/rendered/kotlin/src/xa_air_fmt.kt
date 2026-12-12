@@ -4637,6 +4637,7 @@ private fun xaAirR2jFind(blocks: List<Any?>, b: Long, nb: Long, blkidx: Any?, pr
                 val tps = xaAirBlkParams(tblk)
                 if ((xaAirVHasAttrP(tat, "handler")) != null ||
                     (xaAirVHasAttrP(tat, "loop-header")) != null ||
+                    xaAirOptLScStartsPinnedP(xaAirBlkInsts(tblk)) != null ||
                     (maxBi >= 0L && xaAirBlkInsts(tblk).size > maxBi) ||
                     !(xaListLen(tps) == xaListLen(nth(2L, bref))) ||
                     !((xaAirR2NoFrefsP(mapKeys(xaAirOptLoopDset(tps, emptyMap())), frefs)) != null)) {
@@ -4713,6 +4714,7 @@ private fun xaAirR2rlPureInstsP(insts: List<Any?>, i: Long, n: Long): Any? {
     } else {
         val op = xaAirInstOp(insts[i.toInt()]).toString()
         if (xaAirVAnyCallOpP(op) != null ||
+            op == "h.refine" ||
             op == "l.alloc" ||
             op == "l.alloc.clo" ||
             op == "h.arena.enter" ||

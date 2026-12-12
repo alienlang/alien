@@ -4410,6 +4410,7 @@ fn xa_air_r2j_find(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, pred_cnt: Val
                 let tps = xa_air_blk_params(tblk);
                 if (al_truthy(&(xa_air_v_has_attr_p(tat, "handler"))) ||
                     al_truthy(&(xa_air_v_has_attr_p(tat, "loop-header"))) ||
+                    al_truthy(&(xa_air_opt_l_sc_starts_pinned_p(xa_air_blk_insts(tblk)))) ||
                     ((max_bi >= 0) && (xa_air_blk_insts(tblk).len() > max_bi)) ||
                     (!(xa_list_len(tps) == xa_list_len(nth(2, bref)))) ||
                     (!(al_truthy(&(xa_air_r2_no_frefs_p(map_keys(xa_air_opt_loop_dset(tps, HashMap::new())), frefs)))))) {
@@ -4498,6 +4499,7 @@ fn xa_air_r2rl_pure_insts_p(insts: Vec<Val>, i: i64, n: i64) -> Val {
     } else {
         let op = (xa_air_inst_op(al_vec_ref(insts, i))).to_string();
         if (al_truthy(&(xa_air_v_any_call_op_p(op))) ||
+            (op == "h.refine") ||
             (op == "l.alloc") ||
             (op == "l.alloc.clo") ||
             (op == "h.arena.enter") ||
