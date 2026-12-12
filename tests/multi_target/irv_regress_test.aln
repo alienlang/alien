@@ -811,7 +811,28 @@
           (cat "(def- mkg ((n i64) acc) (if (fx<= n 0) acc (mkg (fx- n 1) (cons n acc))))\n"
                "(def- gmc (k) (lambda (x) (values (fx+ x k) (fx* x k) (fx- x k) (fx+ x 10) (fx+ x 20) (fx+ x 30))))\n"
                "(def- cmvc (k x) (catch-return ((gmc k) x)))\n"
-               "(def main () (mv-let (a b c d e f) (cmvc 3 10) (let ((_g (mkg 20 nil))) (list a b c d e f))))\n"))))
+               "(def main () (mv-let (a b c d e f) (cmvc 3 10) (let ((_g (mkg 20 nil))) (list a b c d e f))))\n"))
+    (cons "direct f16-bits->f32 and f32->f16-bits guarded F16C ops (MIR 225/226)"
+          (cat "(def- widen-half ((u i64)) -> f64 (f16-bits->f32 u))\n"
+               "(def- narrow-half ((x f64)) -> i64 (f32->f16-bits x))\n"
+               "(def main () -> i64 (fx+ (narrow-half (widen-half 15360)) (narrow-half (widen-half 16384))))\n"))
+    (cons "post-call i64-clz into vec-ref (bsr+cmove dead-register hygiene)"
+          (cat "(def- touch ((n i64)) -> (vec i64) (vec-make n 1))\n"
+               "(def- pick ((v (vec i64)) (k i64)) -> i64\n"
+               "  (let* ((w (touch (fx+ k 8)))\n"
+               "         (c (if (fx= k 258) 28 (fx- 63 (i64-clz (fx- k 3))))))\n"
+               "    (fx+ (vec-ref w (fxand c 7)) (vec-ref v (fxand c 7)))))\n"
+               "(def main () -> i64 (pick (vec-make 16 3) 42))\n"))
+    (cons "u8-vec copy loop with loop-header l.shl clone + cold branch sink (r1-sbr SSA dominance)"
+          (cat "(def- copy-u32 ((ring !u8-vec) (src i64) (dst i64) (left i64)) -> !u8-vec\n"
+               "  (cond\n"
+               "    ((fx>= left 4) (copy-u32 (u8-vec-set-u32 ring dst (u8-vec-u32-at ring src)) (fx+ src 4) (fx+ dst 4) (fx- left 4)))\n"
+               "    ((fx>= left 2)\n"
+               "     (let (((r0 !u8-vec) (u8-vec-set-u16 ring dst (u8-vec-u16-at ring src))))\n"
+               "       (if (fx= left 3) (u8-vec-set r0 (fx+ dst 2) (u8-vec-ref r0 (fx+ src 2))) r0)))\n"
+               "    ((fx= left 1) (u8-vec-set ring dst (u8-vec-ref ring src)))\n"
+               "    (t ring)))\n"
+               "(def main () -> i64 (u8-vec-ref (copy-u32 (u8-vec-make 32 7) 0 8 11) 18))\n"))))
 
 ;; `alien-ir-verify --file` (plus `--arch aarch64`) accepts each inline source of `cases`, written into `tmp`.
 (def- irvr-src-lane ((cases (list (pair str str))) (tmp str) (i i64)) -> bool (!io !fs !exec)
