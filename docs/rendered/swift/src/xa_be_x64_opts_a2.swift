@@ -4903,7 +4903,7 @@ private func xaBeX64LvZtestOkP(_ x: Any?, _ rBit: Any?) -> Any? {
         }()))
 }
 
-private func xaBeX64LvZtestScan(_ r: Any?, _ rBit: Any?, _ xs: Any?, _ ls: Any?, _ steps: Int64, _ midRev: Any?) -> Any? {
+private func xaBeX64LvZtestScan(_ r: Any?, _ rBit: Any?, _ xs: Any?, _ ls: Any?, _ steps: Int64, _ midRev: Any?, _ lblToBid: Any?, _ liveInM: Any?) -> Any? {
     if (xs == nil || xs.1 == nil) {
         return nil
     } else {
@@ -4914,14 +4914,15 @@ private func xaBeX64LvZtestScan(_ r: Any?, _ rBit: Any?, _ xs: Any?, _ ls: Any?,
             nth(1, x) == r &&
             nth(2, x) == r &&
             (x1.0 == 5 || x1.0 == 6) &&
-            (nth(1, x1) == "ne" || nth(1, x1) == "e") &&
+            (nth(1, x1) == "ne" ||
+                (nth(1, x1) == "e" && (xaBeX64LvTgtFlDeadP(nth(2, x1), lblToBid, liveInM)) != nil)) &&
             (l1 & 65536) == 0) {
             let rep = (nth(1, x1) == "ne" ? midRev : ([7, nth(2, x1)], midRev))
             return [rep, l1, xs.1.1, ls.1.1]
         } else if steps <= 0 {
             return nil
         } else if (xaBeX64LvZtestOkP(x, rBit)) != nil {
-            return xaBeX64LvZtestScan(r, rBit, xs.1, ls.1, steps - 1, (x, midRev))
+            return xaBeX64LvZtestScan(r, rBit, xs.1, ls.1, steps - 1, (x, midRev), lblToBid, liveInM)
         } else {
             return nil
         }
@@ -4933,7 +4934,7 @@ private func xaBeX64LvFoldZeroTest(_ ins: Any?, _ rem: Any?, _ out: Any?, _ outL
     if (r == 4 || r == 5) {
         return nil
     } else {
-        let hit = xaBeX64LvZtestScan(r, 1 << r, out, outLives, 6, nil)
+        let hit = xaBeX64LvZtestScan(r, 1 << r, out, outLives, 6, nil, lblToBid, liveInM)
         if hit == nil {
             return nil
         } else {

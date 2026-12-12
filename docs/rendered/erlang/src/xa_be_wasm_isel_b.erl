@@ -871,7 +871,16 @@ xa_be_wasm_emit_tailcall(Tm, Fx, Mc, Acc) ->
         (not al_truthy(xa_be_wasm_variadic_p(Nm, Mc)))) of
         true ->
             R = xa_be_wasm_ops(al_cdr(Args), xa_be_wasm_info_pvts(Info), Fx, Mc, Acc),
-            al_cons(xa_be_wasm_rcall(al_nth(0, Info), al_cdr(R), xa_be_wasm_epi(Fx, al_cdr(R), al_car(R))), al_cdr(R));
+            case al_truthy(xa_be_wasm_o(al_cdr(R), "no-tail-call")) of
+                true ->
+                    al_cons(begin
+    _Th1 = al_car(R),
+    _Th2 = xa_obj_wasm_call(al_nth(0, Info), _Th1),
+    _Th3 = xa_be_wasm_epi(Fx, al_cdr(R), _Th2),
+    xa_obj_wasm_return(_Th3)
+end, al_cdr(R));
+                false -> al_cons(xa_obj_wasm_return_call(al_nth(0, Info), xa_be_wasm_epi(Fx, al_cdr(R), al_car(R))), al_cdr(R))
+            end;
         false ->
             Cr = xa_be_wasm_emit_call_core(Nm, al_cdr(Args), Fx, Mc, Acc),
             al_cons(xa_be_wasm_guard_ret(
@@ -932,7 +941,8 @@ xa_be_wasm_emit_tailcall_clo(Tm, Fx, Mc, Acc) ->
     Cargs = al_cdr(Args),
     Tg = xa_be_wasm_retguard(xa_air_term_attrs(Tm)),
     Argc = xa_list_len(Cargs),
-    TailP = ((Tg =:= nil orelse Tg =:= []) andalso
+    TailP = ((not al_truthy(xa_be_wasm_o(Mc, "no-tail-call"))) andalso
+        (Tg =:= nil orelse Tg =:= []) andalso
         (Argc =< 1024) andalso
         (maps:get("res", Fx, nil) =:= [126])),
     R1 = case al_truthy(TailP) of

@@ -1353,7 +1353,6 @@ def xa_be_x64_lv_tgt_in(lbl, lbl_to_bid, live_in_m):
             return v
 
 # True when RFLAGS (bit 65536) is dead at jump target `lbl` (local block or external non-local ABI/trap label).
-# local
 def xa_be_x64_lv_tgt_fl_dead_p(lbl, lbl_to_bid, live_in_m):
     tin = xa_be_x64_lv_tgt_in(lbl, lbl_to_bid, live_in_m)
     if (tin >= 0):
@@ -1878,7 +1877,8 @@ def xa_be_x64_lv_rw_setcc(ins, rem, o0, out, out_lives, lbl_to_bid, live_in_m, c
                 return ex
             else:
                 m = xa_be_x64_lv_find_cmov_pre(r, tail(out), tail(out_lives), 2, None)
-                if (m is None):
+                if ((m is None) or
+                    (al_equal(nth(1, nth(2, m)), "e") and (not al_truthy(xa_be_x64_invertible_cc_p(nth(1, ins)))))):
                     return None
                 else:
                     pre_ts = nth(0, m)

@@ -5649,8 +5649,8 @@ xa_be_x64_lv_ztest_ok_p(X, RBit) ->
     end.
 
 % local
-% -spec xa_be_x64_lv_ztest_scan(any(), any(), any(), any(), integer(), any()) -> any().
-xa_be_x64_lv_ztest_scan(R, RBit, Xs, Ls, Steps, MidRev) ->
+% -spec xa_be_x64_lv_ztest_scan(any(), any(), any(), any(), integer(), any(), any(), any()) -> any().
+xa_be_x64_lv_ztest_scan(R, RBit, Xs, Ls, Steps, MidRev, LblToBid, LiveInM) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs))) of
         true -> nil;
         false ->
@@ -5661,7 +5661,9 @@ xa_be_x64_lv_ztest_scan(R, RBit, Xs, Ls, Steps, MidRev) ->
                 (al_nth(1, X) =:= R) andalso
                 (al_nth(2, X) =:= R) andalso
                 ((al_car(X1) =:= 5) orelse (al_car(X1) =:= 6)) andalso
-                ((al_nth(1, X1) =:= "ne") orelse (al_nth(1, X1) =:= "e")) andalso
+                ((al_nth(1, X1) =:= "ne") orelse
+                    ((al_nth(1, X1) =:= "e") andalso
+                        al_truthy(xa_be_x64_lv_tgt_fl_dead_p(al_nth(2, X1), LblToBid, LiveInM)))) andalso
                 ((L1 band 65536) =:= 0)) of
                 true -> Rep = case (al_nth(1, X1) =:= "ne") of
                     true -> MidRev;
@@ -5671,7 +5673,16 @@ xa_be_x64_lv_ztest_scan(R, RBit, Xs, Ls, Steps, MidRev) ->
                 false -> case (Steps =< 0) of
                     true -> nil;
                     false -> case al_truthy(xa_be_x64_lv_ztest_ok_p(X, RBit)) of
-                        true -> xa_be_x64_lv_ztest_scan(R, RBit, al_cdr(Xs), al_cdr(Ls), al_wrap((Steps - 1)), al_cons(X, MidRev));
+                        true -> xa_be_x64_lv_ztest_scan(
+                            R,
+                            RBit,
+                            al_cdr(Xs),
+                            al_cdr(Ls),
+                            al_wrap((Steps - 1)),
+                            al_cons(X, MidRev),
+                            LblToBid,
+                            LiveInM
+                        );
                         false -> nil
                     end
                 end
@@ -5684,7 +5695,7 @@ xa_be_x64_lv_fold_zero_test(Ins, Rem, Out, OutLives, LblToBid, LiveInM, CallArit
     case ((R =:= 4) orelse (R =:= 5)) of
         true -> nil;
         false ->
-            Hit = xa_be_x64_lv_ztest_scan(R, al_wrap((1 bsl (R band 63))), Out, OutLives, 6, nil),
+            Hit = xa_be_x64_lv_ztest_scan(R, al_wrap((1 bsl (R band 63))), Out, OutLives, 6, nil, LblToBid, LiveInM),
             case (Hit =:= nil orelse Hit =:= []) of
                 true -> nil;
                 false ->

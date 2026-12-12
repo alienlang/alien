@@ -1800,7 +1800,7 @@ fun xaBeX64LvTgtIn(lbl: Any?, lblToBid: Any?, liveInM: Any?): Any? {
 }
 
 // True when RFLAGS (bit 65536) is dead at jump target `lbl` (local block or external non-local ABI/trap label).
-private fun xaBeX64LvTgtFlDeadP(lbl: Any?, lblToBid: Any?, liveInM: Any?): Any? {
+fun xaBeX64LvTgtFlDeadP(lbl: Any?, lblToBid: Any?, liveInM: Any?): Any? {
     val tin = xaBeX64LvTgtIn(lbl, lblToBid, liveInM)
     if (tin >= 0L) {
         return (tin and 65536L) == 0L
@@ -2451,7 +2451,7 @@ fun xaBeX64LvRwSetcc(ins: Any?, rem: Any?, o0: Any?, out: Any?, outLives: Any?, 
                     return ex
                 } else {
                     val m = xaBeX64LvFindCmovPre(r, out.second, outLives.second, 2L, null)
-                    if (m == null) {
+                    if (m == null || (nth(1L, nth(2L, m)) == "e" && !((xaBeX64InvertibleCcP(nth(1L, ins))) != null))) {
                         return null
                     } else {
                         val preTs = nth(0L, m)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 99 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3435,10 +3435,55 @@ function xaBeX64NoopTmpsaveSelftest() {
       )
       : null
   );
-  if (al_truthy(ok)) {
+  if ((al_truthy(ok) && al_truthy(xaBeX64LvSetccZtestSelftest()))) {
     return true;
   } else {
     throw new Error("x64 noop-tmpsave selftest failed");
+  }
+}
+
+/**
+ * Verify `xa-be-x64-lv-rw-setcc` skips non-invertible parity `setp`+`cmove` without crashing and
+ * `xa-be-x64-lv-ztest-scan` preserves `test r, r; je L` when target `L` reads RFLAGS.
+ */
+function xaBeX64LvSetccZtestSelftest() {
+  const irSetp = [[0n, "xfn_setp_cmove"], [140n, "p", 8n], [141n, 8n], [28n, 8n, 8n], [76n, "e", 0n, 1n], [21n]];
+  const outSetp = xaBeX64LivenessOpt(irSetp);
+  const irZfl = [
+    [0n, "xfn_ztest_fl"],
+    [4n, 8n, 0n],
+    [11n, 0n, 1n],
+    [28n, 8n, 8n],
+    [5n, "e", 10n],
+    [4n, 0n, 99n],
+    [21n],
+    [0n, 10n],
+    [76n, "e", 0n, 1n],
+    [21n]
+  ];
+  const outZfl = xaBeX64LivenessOpt(irZfl);
+  const irZok = [
+    [0n, "xfn_ztest_ok"],
+    [4n, 8n, 0n],
+    [11n, 0n, 1n],
+    [28n, 8n, 8n],
+    [5n, "e", 10n],
+    [4n, 0n, 99n],
+    [21n],
+    [0n, 10n],
+    [4n, 0n, 7n],
+    [21n]
+  ];
+  const outZok = xaBeX64LivenessOpt(irZok);
+  if ((al_truthy(xaBeX64IrHasExactOpP(outSetp, [140n, "p", 8n])) &&
+    al_truthy(xaBeX64IrHasExactOpP(outSetp, [76n, "e", 0n, 1n])) &&
+    al_truthy(xaBeX64IrHasExactOpP(outZfl, [28n, 8n, 8n])) &&
+    al_truthy(xaBeX64IrHasExactOpP(outZfl, [5n, "e", 10n])) &&
+    (!(al_truthy(xaBeX64IrHasExactOpP(outZok, [28n, 8n, 8n])))) &&
+    al_truthy(xaBeX64IrHasExactOpP(outZok, [7n, 10n])))) {
+    return true;
+  } else {
+    throw new Error("x64 lv setcc-parity / ztest live-flags selftest failed");
   }
 }
 

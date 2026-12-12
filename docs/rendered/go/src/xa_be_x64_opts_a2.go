@@ -5616,7 +5616,7 @@ func xaBeX64LvZtestOkP(x any, rBit any) any {
 }
 
 // local
-func xaBeX64LvZtestScan(r any, rBit any, xs any, ls any, steps int64, midRev any) any {
+func xaBeX64LvZtestScan(r any, rBit any, xs any, ls any, steps int64, midRev any, lblToBid any, liveInM any) any {
 	if ((xs == nil) || (alTail(xs) == nil)) {
 		return nil
 	} else {
@@ -5627,14 +5627,24 @@ func xaBeX64LvZtestScan(r any, rBit any, xs any, ls any, steps int64, midRev any
 			(nth(1, x) == r) &&
 			(nth(2, x) == r) &&
 			((alHead(x1) == 5) || (alHead(x1) == 6)) &&
-			(alEqual(nth(1, x1), "ne") || alEqual(nth(1, x1), "e")) &&
+			(alEqual(nth(1, x1), "ne") ||
+				(alEqual(nth(1, x1), "e") && alTruthy(xaBeX64LvTgtFlDeadP(nth(2, x1), lblToBid, liveInM)))) &&
 			((l1 & 65536) == 0)) {
 			rep := func() any { if alEqual(nth(1, x1), "ne") { return midRev }; return alCons([]any{7, nth(2, x1)}, midRev) }()
 			return []any{rep, l1, alTail(alTail(xs)), alTail(alTail(ls))}
 		} else if (steps <= 0) {
 			return nil
 		} else if alTruthy(xaBeX64LvZtestOkP(x, rBit)) {
-			return xaBeX64LvZtestScan(r, rBit, alTail(xs), alTail(ls), alWrap((steps - 1)), alCons(x, midRev))
+			return xaBeX64LvZtestScan(
+				r,
+				rBit,
+				alTail(xs),
+				alTail(ls),
+				alWrap((steps - 1)),
+				alCons(x, midRev),
+				lblToBid,
+				liveInM,
+			)
 		} else {
 			return nil
 		}
@@ -5647,7 +5657,7 @@ func xaBeX64LvFoldZeroTest(ins any, rem any, out any, outLives any, lblToBid any
 	if ((r == 4) || (r == 5)) {
 		return nil
 	} else {
-		hit := xaBeX64LvZtestScan(r, alWrap(alShl(1, r)), out, outLives, 6, nil)
+		hit := xaBeX64LvZtestScan(r, alWrap(alShl(1, r)), out, outLives, 6, nil, lblToBid, liveInM)
 		if (hit == nil) {
 			return nil
 		} else {
