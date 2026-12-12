@@ -719,8 +719,10 @@ func xafT18EmitBindForm(src any, nd any, hdS any, hn string, args any, trail any
 		restS := xafEmitLinesLoop(src, alTail(alTail(args)), alWrap((col + 2)), nil)
 		if ((xafItemTriv(pIt) == nil) &&
 			(xafItemTriv(eIt) == nil) &&
+			(alLen(xafItemEol(pIt)) == 0) &&
 			(!alTruthy(xafHasNl(pS))) &&
 			(!alTruthy(xafHasNl(eS))) &&
+			(!alTruthy(xafHasTrailingLineCmt(pS))) &&
 			(alWrap((eCol + alLen(eS))) <= 80)) {
 			return xafEmitClose(alCat("(", hdS, " ", pS, " ", eS, "\n", restS), trail, alWrap((col + 2)))
 		} else if ((xafItemTriv(pIt) == nil) &&
@@ -1215,6 +1217,11 @@ func xafStT18FormsAndDiscovery() any {
 			"t18-fold-record-pun-shadows-import-blocked",
 			alCat("(module foo (export bar) (def bar () -> i64 999))\n", "(import foo)\n", "(defmacro match-bar (x b)\n", "  `(match ,x\n", "     ((record (:bar)) ,b)))\n", "(def main (r)\n", "  (match r\n", "    ((record (:bar)) (+ bar 1))))\n"),
 			[]any{true, true, true, true, true, nil},
+		),
+		xafStCmtOk(
+			"t18-if-when-match-pattern-eol-comment-preserved",
+			alCat("(def f1 ((v any)) -> i64\n", "  (if-match (Some x) ; pattern comment\n", "    v\n", "    (let ((a 1)) (let ((b 2)) (+ x a b)))\n", "    0))\n", "(def f2 ((v any)) -> i64\n", "  (when-match (Some x) ; pattern comment\n", "    v\n", "    (let ((a 1)) (let ((b 2)) (+ x a b)))\n", "    99))\n"),
+			all,
 		),
 		xafStT18Bool(
 			"t18-disc-alpha-default-uses-outer-binder",

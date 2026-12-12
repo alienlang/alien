@@ -534,8 +534,10 @@ fun xafT18EmitBindForm(src: Any?, nd: Any?, hdS: Any?, hn: String, args: Any?, t
             when {
                 (xafItemTriv(pIt) == null &&
                     xafItemTriv(eIt) == null &&
+                    xafItemEol(pIt).size == 0L &&
                     !(xafHasNl(pS) != null) &&
                     !(xafHasNl(eS) != null) &&
+                    !(xafHasTrailingLineCmt(pS) != null) &&
                     (eCol + eS.size) <= 80L) -> {
                     return xafEmitClose("(" + hdS + " " + pS + " " + eS + "\n" + restS, trail, col + 2L)
                 }
@@ -1029,6 +1031,11 @@ private fun xafStT18FormsAndDiscovery(): Any? {
             "t18-fold-record-pun-shadows-import-blocked",
             "(module foo (export bar) (def bar () -> i64 999))\n" + "(import foo)\n" + "(defmacro match-bar (x b)\n" + "  `(match ,x\n" + "     ((record (:bar)) ,b)))\n" + "(def main (r)\n" + "  (match r\n" + "    ((record (:bar)) (+ bar 1))))\n",
             listOf(true, true, true, true, true, null)
+        ),
+        xafStCmtOk(
+            "t18-if-when-match-pattern-eol-comment-preserved",
+            "(def f1 ((v any)) -> i64\n" + "  (if-match (Some x) ; pattern comment\n" + "    v\n" + "    (let ((a 1)) (let ((b 2)) (+ x a b)))\n" + "    0))\n" + "(def f2 ((v any)) -> i64\n" + "  (when-match (Some x) ; pattern comment\n" + "    v\n" + "    (let ((a 1)) (let ((b 2)) (+ x a b)))\n" + "    99))\n",
+            all
         ),
         xafStT18Bool(
             "t18-disc-alpha-default-uses-outer-binder",

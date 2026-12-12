@@ -2743,7 +2743,21 @@ func xarStRenderMalformed() -> Any? {
     let cf2 = ["def", sym("x)y;1"), nil, sym("123")]
     let cr1 = tryParseLisp(xarFmtCompactFlat(cf1))
     let cr2 = tryParseLisp(xarFmtCompactFlat(cf2))
-    let cmpOk = (cr1[0] == "ok" && cr1[1].0 == cf1 && cr2[0] == "ok" && cr2[1].0 == cf2)
+    let dpAst = xarCompactParamsListCtx(("a", ("b", "c")), [:], [:], nil, nil)
+    let dpOk = (pairp(dpAst) && dpAst.0 == "a" && pairp(dpAst.1) && cadr(dpAst) == "b" && cddr(dpAst) == "c")
+    let shSrc = "(def f ((x (? i64))) -> i64 (if-some (string-append x) (+ string-append 1) 0))\n" + "(def g ((x (? str))) -> str (if-some (cat x) (string-append cat \"!\") (string-append \"a\" \"b\")))\n" + "(def h ((v any)) -> str (if-match (Some cat) v (string-append cat \"!\") (string-append \"a\" \"b\")))\n" + "(def r ((m any)) -> str (match m ((record (:cat)) (string-append cat \"!\")) (_ \"\")))\n"
+    let shForms = xarParseLisp(shSrc).1
+    let shOut = xarCompactSrcRewrite(shSrc, shForms)
+    let shOk = ((xarStrContainsP(shOut, "(if-some (string-append x)")) != nil &&
+        (xarStrContainsP(shOut, "(if-some (cat x) (string-append cat \"!\") (cat \"a\" \"b\"))")) != nil &&
+        (xarStrContainsP(shOut, "(if-match (Some cat) v (string-append cat \"!\") (cat \"a\" \"b\"))")) != nil &&
+        (xarStrContainsP(shOut, "((record (:cat)) (string-append cat \"!\"))")) != nil)
+    let cmpOk = (cr1[0] == "ok" &&
+        cr1[1].0 == cf1 &&
+        cr2[0] == "ok" &&
+        cr2[1].0 == cf2 &&
+        dpOk != nil &&
+        shOk != nil)
     let ok = (Int64(fail.count) == 0 && cmpOk != nil)
     return xarStReport(
         "render-malformed",

@@ -3548,13 +3548,56 @@ pub fn xar_st_render_malformed() -> Val {
     let cf2 = vec![sym("def"), string_to_symbol("x)y;1"), None, string_to_symbol("123")];
     let cr1 = try_parse_lisp(xar_fmt_compact_flat(cf1));
     let cr2 = try_parse_lisp(xar_fmt_compact_flat(cf2));
-    let cmp_ok = (
-        al_eq(al_at(cr1, 0), sym("ok")) &&
+    let dp_ast = xar_compact_params_list_ctx(
+        cons(sym("a"), cons(sym("b"), sym("c"))),
+        HashMap::new(),
+        HashMap::new(),
+        None,
+        None
+    );
+    let dp_ok = (
+        pairp(dp_ast) &&
         (
-            (head(al_at(cr1, 1)) == cf1) &&
-            (al_eq(al_at(cr2, 0), sym("ok")) && (head(al_at(cr2, 1)) == cf2))
+            al_eq(head(dp_ast), sym("a")) &&
+            (
+                pairp(tail(dp_ast)) &&
+                (al_eq(head(tail(dp_ast)), sym("b")) && al_eq(tail(tail(dp_ast)), sym("c")))
+            )
         )
     );
+    let sh_src = concat("(def f ((x (? i64))) -> i64 (if-some (string-append x) (+ string-append 1) 0))\n", "(def g ((x (? str))) -> str (if-some (cat x) (string-append cat \"!\") (string-append \"a\" \"b\")))\n", "(def h ((v any)) -> str (if-match (Some cat) v (string-append cat \"!\") (string-append \"a\" \"b\")))\n", "(def r ((m any)) -> str (match m ((record (:cat)) (string-append cat \"!\")) (_ \"\")))\n");
+    let sh_forms = tail(xar_parse_lisp(sh_src));
+    let sh_out = xar_compact_src_rewrite(sh_src, sh_forms);
+    let sh_ok = if al_truthy(&(xar_str_contains_p(sh_out, "(if-some (string-append x)"))) {
+        if al_truthy(&(xar_str_contains_p(sh_out, "(if-some (cat x) (string-append cat \"!\") (cat \"a\" \"b\"))"))) {
+            if al_truthy(&(xar_str_contains_p(sh_out, "(if-match (Some cat) v (string-append cat \"!\") (cat \"a\" \"b\"))"))) {
+                xar_str_contains_p(sh_out, "((record (:cat)) (string-append cat \"!\"))")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let cmp_ok = if al_eq(al_at(cr1, 0), sym("ok")) {
+        if (head(al_at(cr1, 1)) == cf1) {
+            if al_eq(al_at(cr2, 0), sym("ok")) {
+                if (head(al_at(cr2, 1)) == cf2) {
+                    (if al_truthy(&(dp_ok)) { sh_ok } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let ok = (if (fail.len() == 0) { cmp_ok } else { None });
     xar_st_report(
         "render-malformed",

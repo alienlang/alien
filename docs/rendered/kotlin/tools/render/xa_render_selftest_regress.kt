@@ -2773,7 +2773,25 @@ fun xarStRenderMalformed(): Any? {
     val cf2 = listOf("def", sym("x)y;1"), null, sym("123"))
     val cr1 = tryParseLisp(xarFmtCompactFlat(cf1))
     val cr2 = tryParseLisp(xarFmtCompactFlat(cf2))
-    val cmpOk = (cr1[0] == "ok" && cr1[1].first == cf1 && cr2[0] == "ok" && cr2[1].first == cf2)
+    val dpAst = xarCompactParamsListCtx(Pair("a", Pair("b", "c")), emptyMap(), emptyMap(), null, null)
+    val dpOk = (pairp(dpAst) &&
+        dpAst.first == "a" &&
+        pairp(dpAst.second) &&
+        cadr(dpAst) == "b" &&
+        cddr(dpAst) == "c")
+    val shSrc = "(def f ((x (? i64))) -> i64 (if-some (string-append x) (+ string-append 1) 0))\n" + "(def g ((x (? str))) -> str (if-some (cat x) (string-append cat \"!\") (string-append \"a\" \"b\")))\n" + "(def h ((v any)) -> str (if-match (Some cat) v (string-append cat \"!\") (string-append \"a\" \"b\")))\n" + "(def r ((m any)) -> str (match m ((record (:cat)) (string-append cat \"!\")) (_ \"\")))\n"
+    val shForms = xarParseLisp(shSrc).second
+    val shOut = xarCompactSrcRewrite(shSrc, shForms)
+    val shOk = ((xarStrContainsP(shOut, "(if-some (string-append x)")) != null &&
+        (xarStrContainsP(shOut, "(if-some (cat x) (string-append cat \"!\") (cat \"a\" \"b\"))")) != null &&
+        (xarStrContainsP(shOut, "(if-match (Some cat) v (string-append cat \"!\") (cat \"a\" \"b\"))")) != null &&
+        (xarStrContainsP(shOut, "((record (:cat)) (string-append cat \"!\"))")) != null)
+    val cmpOk = (cr1[0] == "ok" &&
+        cr1[1].first == cf1 &&
+        cr2[0] == "ok" &&
+        cr2[1].first == cf2 &&
+        dpOk != null &&
+        shOk != null)
     val ok = (fail.size == 0L && cmpOk != null)
     return xarStReport(
         "render-malformed",

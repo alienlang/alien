@@ -180,7 +180,7 @@ private fun xaoOutSymlinkHitLoop(p: String, i: Long, n: Long): Any? {
     }
 }
 
-// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, directories, and non-regular files (e.g. FIFOs).
 // !caps: (!fs-ro !try)
 private fun xaoValidateOutPath(flag: String, outPath: Any?): Any? {
     when {
@@ -197,15 +197,23 @@ private fun xaoValidateOutPath(flag: String, outPath: Any?): Any? {
                 shit != null -> {
                     return "Security error: refusing symlinked " + flag + " path: " + shit
                 }
-                (run {
+                else -> {
                     val sr = xaTry({ sysStat(outPath) })
                     val st = if (vecp(sr) && sr[0] == "ok") sr[1] else null
-                    (st != null && (nth(3L, st)) != null)
-                }) != null -> {
-                    return flag + " path is a directory: " + outPath
-                }
-                else -> {
-                    return null
+                    when {
+                        st == null -> {
+                            return null
+                        }
+                        (nth(3L, st)) != null -> {
+                            return flag + " path is a directory: " + outPath
+                        }
+                        (!((nth(2L, st) and 61440L) == 32768L) && !(outPath == "/dev/null")) -> {
+                            return flag + " path is not a regular file: " + outPath
+                        }
+                        else -> {
+                            return null
+                        }
+                    }
                 }
             }
         }

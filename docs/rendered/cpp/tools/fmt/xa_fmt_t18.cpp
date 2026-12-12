@@ -1080,8 +1080,10 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
     const auto rest_s = xaf_emit_lines_loop(src, al_tail(al_tail(args)), al_fx_add(col, int64_t{2}), nullptr);
     if (al_is_null(xaf_item_triv(p_it)) &&
       al_is_null(xaf_item_triv(e_it)) &&
+      (al_len(xaf_item_eol(p_it)) == int64_t{0}) &&
       (!al_truthy(xaf_has_nl(p_s))) &&
       (!al_truthy(xaf_has_nl(e_s))) &&
+      (!al_truthy(xaf_has_trailing_line_cmt(p_s))) &&
       (al_fx_add(e_col, al_len(e_s)) <= int64_t{80})) {
       return xaf_emit_close(
         al_cat("(", hd_s, " ", p_s, " ", e_s, "\n", rest_s),
@@ -1666,6 +1668,11 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
       "t18-fold-record-pun-shadows-import-blocked",
       al_cat("(module foo (export bar) (def bar () -> i64 999))\n", "(import foo)\n", "(defmacro match-bar (x b)\n", "  `(match ,x\n", "     ((record (:bar)) ,b)))\n", "(def main (r)\n", "  (match r\n", "    ((record (:bar)) (+ bar 1))))\n"),
       std::vector<AlVal>{true, true, true, true, true, nullptr}
+    ),
+    xaf_st_cmt_ok(
+      "t18-if-when-match-pattern-eol-comment-preserved",
+      al_cat("(def f1 ((v any)) -> i64\n", "  (if-match (Some x) ; pattern comment\n", "    v\n", "    (let ((a 1)) (let ((b 2)) (+ x a b)))\n", "    0))\n", "(def f2 ((v any)) -> i64\n", "  (when-match (Some x) ; pattern comment\n", "    v\n", "    (let ((a 1)) (let ((b 2)) (+ x a b)))\n", "    99))\n"),
+      all
     ),
     xaf_st_t18_bool(
       "t18-disc-alpha-default-uses-outer-binder",

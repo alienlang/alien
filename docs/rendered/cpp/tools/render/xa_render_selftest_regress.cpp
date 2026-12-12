@@ -354,6 +354,13 @@ template <typename C> inline auto al_tail(const C& xs) {
     return D(it, xs.end());
   } else { (void)xs; return AlVal{}; }
 }
+template <typename T> inline bool al_is_pair(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }
+  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_vec(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
@@ -4224,10 +4231,64 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
   const auto cf2 = al_list(al_sym("def"), al_sym("x)y;1"), nullptr, al_sym("123"));
   const auto cr1 = al_try_parse_lisp(xar_fmt_compact_flat(cf1));
   const auto cr2 = al_try_parse_lisp(xar_fmt_compact_flat(cf2));
-  const auto cmp_ok = (al_eq(al_at_c<0>(cr1), al_sym("ok")) &&
-    al_equal(al_head(al_at_c<1>(cr1)), cf1) &&
-    al_eq(al_at_c<0>(cr2), al_sym("ok")) &&
-    al_equal(al_head(al_at_c<1>(cr2)), cf2));
+  const auto dp_ast = xar_compact_params_list_ctx(
+    al_cons(al_sym("a"), al_cons(al_sym("b"), al_sym("c"))),
+    AlMap{},
+    AlMap{},
+    nullptr,
+    nullptr
+  );
+  const auto dp_ok = (al_is_pair(dp_ast) &&
+    al_eq(al_head(dp_ast), al_sym("a")) &&
+    al_is_pair(al_tail(dp_ast)) &&
+    al_eq(al_head(al_tail(dp_ast)), al_sym("b")) &&
+    al_eq(al_tail(al_tail(dp_ast)), al_sym("c")));
+  const auto sh_src = al_cat("(def f ((x (? i64))) -> i64 (if-some (string-append x) (+ string-append 1) 0))\n", "(def g ((x (? str))) -> str (if-some (cat x) (string-append cat \"!\") (string-append \"a\" \"b\")))\n", "(def h ((v any)) -> str (if-match (Some cat) v (string-append cat \"!\") (string-append \"a\" \"b\")))\n", "(def r ((m any)) -> str (match m ((record (:cat)) (string-append cat \"!\")) (_ \"\")))\n");
+  const auto sh_forms = al_tail(xar_parse_lisp(sh_src));
+  const auto sh_out = xar_compact_src_rewrite(sh_src, sh_forms);
+  const auto sh_ok = al_and(
+    xar_str_contains_p(sh_out, "(if-some (string-append x)"),
+    [&]() -> AlVal {
+      return al_and(
+        xar_str_contains_p(
+          sh_out,
+          "(if-some (cat x) (string-append cat \"!\") (cat \"a\" \"b\"))"
+        ),
+        [&]() -> AlVal {
+          return al_and(
+            xar_str_contains_p(
+              sh_out,
+              "(if-match (Some cat) v (string-append cat \"!\") (cat \"a\" \"b\"))"
+            ),
+            [&]() -> AlVal {
+              return xar_str_contains_p(sh_out, "((record (:cat)) (string-append cat \"!\"))");
+            }
+          );
+        }
+      );
+    }
+  );
+  const auto cmp_ok = al_and(
+    al_eq(al_at_c<0>(cr1), al_sym("ok")),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(al_head(al_at_c<1>(cr1)), cf1),
+        [&]() -> AlVal {
+          return al_and(
+            al_eq(al_at_c<0>(cr2), al_sym("ok")),
+            [&]() -> AlVal {
+              return al_and(
+                al_equal(al_head(al_at_c<1>(cr2)), cf2),
+                [&]() -> AlVal {
+                  return al_and(dp_ok, [&]() -> AlVal { return sh_ok; });
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
   const auto ok = al_and((al_len(fail) == int64_t{0}), [&]() -> AlVal { return cmp_ok; });
   return xar_st_report(
     "render-malformed",

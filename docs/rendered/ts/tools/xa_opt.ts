@@ -245,7 +245,7 @@ function xaoOutSymlinkHitLoop(p: string, i: bigint, n: bigint): unknown {
   }
 }
 
-/** Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories. */
+/** Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, directories, and non-regular files (e.g. FIFOs). */
 // local
 /** @caps (!fs-ro !try) */
 function xaoValidateOutPath(flag: string, outPath: unknown): unknown {
@@ -258,18 +258,22 @@ function xaoValidateOutPath(flag: string, outPath: unknown): unknown {
     const shit = xaoOutSymlinkHitLoop(p, (((al_len(p) > 0n) && (al_at(p, 0n) === 47n)) ? 1n : 0n), al_len(p));
     if ((!(shit === null))) {
       return ("Security error: refusing symlinked " + flag + " path: " + shit);
-    } else if (al_truthy((() => {
+    } else {
       const sr = xaTry(
         (() => {
           return sysStat(outPath);
         })
       );
       const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
-      return ((!(st === null)) ? nth(3n, st) : null);
-    })())) {
-      return (flag + " path is a directory: " + outPath);
-    } else {
-      return null;
+      if ((st === null)) {
+        return null;
+      } else if (al_truthy(nth(3n, st))) {
+        return (flag + " path is a directory: " + outPath);
+      } else if (((!((nth(2n, st) & 61440n) === 32768n)) && (!(al_equal(outPath, "/dev/null"))))) {
+        return (flag + " path is not a regular file: " + outPath);
+      } else {
+        return null;
+      }
     }
   }
 }
