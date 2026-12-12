@@ -358,16 +358,35 @@
   ;; Holds categorical inputs with an all-positive lower bound; emissions are stored symbol-major.
   (struct DenseHmm (observed i32-vec) (emission f64-vec) (transition f64-vec) (states i64))
 
-  ;; Sums one frame's emission-weighted predictions in state order: z = sum_j pred[j] * e[eo + j].
+  ;; Sums one frame's emission-weighted predictions (4-way unrolled, exact left-to-right order).
   (def- weigh-sum ((pred &f64-vec) (e f64-vec) (eo i64) (j i64) (k i64) (z f64)) -> f64
-    (if (fx>= j k) z
-      (weigh-sum pred e eo (fx+ j 1) k (f64+ z (f64* (f64-vec-ref pred j) (f64-vec-ref e (fx+ eo j)))))))
+    (cond
+      ((fx<= (fx+ j 4) k)
+       (let* ((p (fx+ eo j))
+              (z0 (f64+ z (f64* (f64-vec-ref pred j) (f64-vec-ref e p))))
+              (z1 (f64+ z0 (f64* (f64-vec-ref pred (fx+ j 1)) (f64-vec-ref e (fx+ p 1)))))
+              (z2 (f64+ z1 (f64* (f64-vec-ref pred (fx+ j 2)) (f64-vec-ref e (fx+ p 2)))))
+              (z3 (f64+ z2 (f64* (f64-vec-ref pred (fx+ j 3)) (f64-vec-ref e (fx+ p 3))))))
+         (weigh-sum pred e eo (fx+ j 4) k z3)))
+      ((fx< j k)
+       (weigh-sum pred e eo (fx+ j 1) k (f64+ z (f64* (f64-vec-ref pred j) (f64-vec-ref e (fx+ eo j))))))
+      (t z)))
 
-  ;; Writes the normalized forward row: out[off + j] = (pred[j] * e[eo + j]) / z.
-  (def- weigh-norm! ((pred &f64-vec) (e f64-vec) (eo i64) (z f64) (off i64) (j i64) (k i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= j k) out
-      (weigh-norm! pred e eo z off (fx+ j 1) k
-        (f64-vec-set out (fx+ off j) (f64/ (f64* (f64-vec-ref pred j) (f64-vec-ref e (fx+ eo j))) z)))))
+  ;; Writes normalized forward row out[off+j] = (pred[j] * e[eo+j]) * inv-z (4-way unrolled).
+  (def- weigh-norm! ((pred &f64-vec) (e f64-vec) (eo i64) (inv-z f64) (off i64) (j i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) k)
+       (let* ((p (fx+ eo j)) (q (fx+ off j))
+              (v0 (f64* (f64* (f64-vec-ref pred j) (f64-vec-ref e p)) inv-z))
+              (v1 (f64* (f64* (f64-vec-ref pred (fx+ j 1)) (f64-vec-ref e (fx+ p 1))) inv-z))
+              (v2 (f64* (f64* (f64-vec-ref pred (fx+ j 2)) (f64-vec-ref e (fx+ p 2))) inv-z))
+              (v3 (f64* (f64* (f64-vec-ref pred (fx+ j 3)) (f64-vec-ref e (fx+ p 3))) inv-z))
+              ((o1 !f64-vec) (f64-vec-set (f64-vec-set out q v0) (fx+ q 1) v1)))
+         (weigh-norm! pred e eo inv-z off (fx+ j 4) k (f64-vec-set (f64-vec-set o1 (fx+ q 2) v2) (fx+ q 3) v3))))
+      ((fx< j k)
+       (weigh-norm! pred e eo inv-z off (fx+ j 1) k
+         (f64-vec-set out (fx+ off j) (f64* (f64* (f64-vec-ref pred j) (f64-vec-ref e (fx+ eo j))) inv-z))))
+      (t out)))
 
   ;; Scaled dense forward pass: weighs, normalizes into the lattice, then propagates through the column panel;
   ;; returns -inf if any frame normalizer falls to <= 1e-50 so callers can fall back to log-space safely.
@@ -376,40 +395,77 @@
     (let* ((k (densehmm-states g)) (e (densehmm-emission g)) (eo (fx* k (i32-vec-ref (densehmm-observed g) i)))
            (z (weigh-sum pred e eo 0 k 0.0)))
       (if (not (f64> z 1e-50)) (values (f64/ -1.0 0.0) out)
-        (let* ((y (f64- (m/log z) err)) (next (f64+ ll y)) (off (fx* i k))
-               ((o1 !f64-vec) (weigh-norm! pred e eo z off 0 k out)))
+        (let* ((y (f64- (m/log z) err)) (next (f64+ ll y)) (off (fx* i k)) (inv-z (f64/ 1.0 z))
+               ((o1 !f64-vec) (weigh-norm! pred e eo inv-z off 0 k out)))
           (if (fx>= (fx+ i 1) n) (values next o1)
             (dense-fwd g pf (fx+ i 1) n next (f64- (f64- next ll) y) (tree-mv0! pf o1 off k pred) o1))))))
 
-  ;; Writes gamma for a frame from bounded linear alpha and beta messages.
-  (def- scaled-gamma! ((a f64-vec) (b &f64-vec) (off i64) (k i64) (i i64) (z f64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i k) out
-      (let* ((q (fx+ off i)) (v (f64/ (f64* (f64-vec-ref a q) (f64-vec-ref b i)) z)))
-        (scaled-gamma! a b off k (fx+ i 1) z (f64-vec-set out q v)))))
+  ;; Writes gamma for a frame from bounded linear alpha and beta messages using reciprocal scale inv-z (4-way unrolled).
+  (def- scaled-gamma! ((a f64-vec) (b &f64-vec) (off i64) (k i64) (i i64) (inv-z f64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 4) k)
+       (let* ((q (fx+ off i))
+              (v0 (f64* (f64* (f64-vec-ref a q) (f64-vec-ref b i)) inv-z))
+              (v1 (f64* (f64* (f64-vec-ref a (fx+ q 1)) (f64-vec-ref b (fx+ i 1))) inv-z))
+              (v2 (f64* (f64* (f64-vec-ref a (fx+ q 2)) (f64-vec-ref b (fx+ i 2))) inv-z))
+              (v3 (f64* (f64* (f64-vec-ref a (fx+ q 3)) (f64-vec-ref b (fx+ i 3))) inv-z))
+              ((o1 !f64-vec) (f64-vec-set (f64-vec-set out q v0) (fx+ q 1) v1)))
+         (scaled-gamma! a b off k (fx+ i 4) inv-z (f64-vec-set (f64-vec-set o1 (fx+ q 2) v2) (fx+ q 3) v3))))
+      ((fx< i k)
+       (let* ((q (fx+ off i)) (v (f64* (f64* (f64-vec-ref a q) (f64-vec-ref b i)) inv-z)))
+         (scaled-gamma! a b off k (fx+ i 1) inv-z (f64-vec-set out q v))))
+      (t out)))
 
-  ;; Multiplies a beta row by one frame's emissions into w: w[i] = b[i] * e[eo + i].
+  ;; Multiplies a beta row by one frame's emissions into w: w[i] = b[i] * e[eo + i] (4-way unrolled).
   (def- weigh-in! ((b &f64-vec) (e f64-vec) (eo i64) (i i64) (k i64) (w !f64-vec)) -> !f64-vec
-    (if (fx>= i k) w (weigh-in! b e eo (fx+ i 1) k (f64-vec-set w i (f64* (f64-vec-ref b i) (f64-vec-ref e (fx+ eo i)))))))
+    (cond
+      ((fx<= (fx+ i 4) k)
+       (let* ((p (fx+ eo i))
+              (v0 (f64* (f64-vec-ref b i) (f64-vec-ref e p)))
+              (v1 (f64* (f64-vec-ref b (fx+ i 1)) (f64-vec-ref e (fx+ p 1))))
+              (v2 (f64* (f64-vec-ref b (fx+ i 2)) (f64-vec-ref e (fx+ p 2))))
+              (v3 (f64* (f64-vec-ref b (fx+ i 3)) (f64-vec-ref e (fx+ p 3))))
+              ((w1 !f64-vec) (f64-vec-set (f64-vec-set w i v0) (fx+ i 1) v1)))
+         (weigh-in! b e eo (fx+ i 4) k (f64-vec-set (f64-vec-set w1 (fx+ i 2) v2) (fx+ i 3) v3))))
+      ((fx< i k) (weigh-in! b e eo (fx+ i 1) k (f64-vec-set w i (f64* (f64-vec-ref b i) (f64-vec-ref e (fx+ eo i))))))
+      (t w)))
 
-  ;; Sums a positive scaled row in lane order.
+  ;; Sums a positive scaled row in lane order (4-way unrolled).
   (def- total ((row &f64-vec) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx>= i n) acc (total row (fx+ i 1) n (f64+ acc (f64-vec-ref row i)))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((a0 (f64+ acc (f64-vec-ref row i)))
+              (a1 (f64+ a0 (f64-vec-ref row (fx+ i 1))))
+              (a2 (f64+ a1 (f64-vec-ref row (fx+ i 2))))
+              (a3 (f64+ a2 (f64-vec-ref row (fx+ i 3)))))
+         (total row (fx+ i 4) n a3)))
+      ((fx< i n) (total row (fx+ i 1) n (f64+ acc (f64-vec-ref row i))))
+      (t acc)))
 
-  ;; Divides buf by z in place.
-  (def- divide-in! ((z f64) (i i64) (k i64) (buf !f64-vec)) -> !f64-vec
-    (if (fx>= i k) buf (divide-in! z (fx+ i 1) k (f64-vec-set buf i (f64/ (f64-vec-ref buf i) z)))))
+  ;; Multiplies buf by reciprocal scale inv-z in place (4-way unrolled).
+  (def- scale-in! ((inv-z f64) (i i64) (k i64) (buf !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 4) k)
+       (let* ((v0 (f64* (f64-vec-ref buf i) inv-z))
+              (v1 (f64* (f64-vec-ref buf (fx+ i 1)) inv-z))
+              (v2 (f64* (f64-vec-ref buf (fx+ i 2)) inv-z))
+              (v3 (f64* (f64-vec-ref buf (fx+ i 3)) inv-z))
+              ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf i v0) (fx+ i 1) v1)))
+         (scale-in! inv-z (fx+ i 4) k (f64-vec-set (f64-vec-set b1 (fx+ i 2) v2) (fx+ i 3) v3))))
+      ((fx< i k) (scale-in! inv-z (fx+ i 1) k (f64-vec-set buf i (f64* (f64-vec-ref buf i) inv-z))))
+      (t buf)))
 
   ;; Streams beta in reverse order through the row panel; b, w and dst are reused across frames.
   (def- dense-bwd ((g DenseHmm) (pb f64-vec) (a f64-vec) (i i64) (b !f64-vec) (w !f64-vec) (dst !f64-vec)
                    (out !f64-vec)) -> f64-vec
     (let* ((k (densehmm-states g)) (off (fx* i k)) (z (dot-row b a off 0 k 0.0))
-           ((v !f64-vec) (scaled-gamma! a b off k 0 z out)))
+           ((v !f64-vec) (scaled-gamma! a b off k 0 (f64/ 1.0 z) out)))
       (if (fx<= i 0) v
         (let* ((eo (fx* k (i32-vec-ref (densehmm-observed g) i)))
                ((w1 !f64-vec) (weigh-in! b (densehmm-emission g) eo 0 k w))
                ((d1 !f64-vec) (tree-mv0! pb w1 0 k dst))
                (bz (total d1 0 k 0.0)))
-          (dense-bwd g pb a (fx- i 1) (divide-in! bz 0 k d1) w1 b v)))))
+          (dense-bwd g pb a (fx- i 1) (scale-in! (f64/ 1.0 bz) 0 k d1) w1 b v)))))
 
   ;; Transposes the row-major categorical table into symbol-major order: out[s*k + j] = em[j*d + s].
   (def- by-symbol! ((em f64-vec) (d i64) (k i64) (i i64) (end i64) (out !f64-vec)) -> f64-vec
@@ -500,7 +556,7 @@
                    (pi-cnt (bw-write-pi! (f64-vec-make k 0.0) alpha d1 inv-z nil 0 k))
                    (xi-sum (mul-in! o1 a 0 (fx* k k))))
               (r/Some (make-HmmFitStats ll pi-cnt xi-sum s1)))
-            (dense-bw-bwd g pb alpha ll (fx- i 1) (divide-in! bz 0 k d1) w1 b o1 s1))))))
+            (dense-bw-bwd g pb alpha ll (fx- i 1) (scale-in! (f64/ 1.0 bz) 0 k d1) w1 b o1 s1))))))
 
   ;; Zero-xi-lattice Rabiner-scaled linear Baum-Welch E-step guarded by a 1e-50 per-frame normalizer floor.
   (def dense-bw-estep ((d i64) (ids i32-vec) (em f64-vec) (a f64-vec) (pi f64-vec)

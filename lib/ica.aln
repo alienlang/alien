@@ -53,8 +53,12 @@
                       (fx= (len y) (len z)) (orthonormal? w c 0) (num/finite-vector? u) (num/finite-vector? y))
                (r/Ok (vec info w u y it (icafit-converged f))) (r/Err "ica: invalid fit fields"))))))))
 
-  ;; Shares the transposed whitened observations and stop rule across fixed-point updates.
+  ;; Shares the whitened observations and stop rule across fixed-point updates.
   (struct Config (z f64-vec) (cols (vec f64-vec)) (n i64) (c i64) (contrast sym) (steps i64) (tol f64))
+
+  ;; Inline IEEE finiteness check avoiding cross-module call overhead in inner loops.
+  (defmacro fin-p (x)
+    (if (symbolp x) `(f64= (f64- ,x ,x) 0.0) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0))))
 
   ;; Iteration accounting is separate from the best orthogonal rows found so far.
   (struct FitState (w f64-vec) (steps i64) (converged bool))
@@ -83,27 +87,64 @@
   ;; Subtracts the first observation before scaling to preserve low bits under a large common offset.
   (def- shift-from ((x f64) (first f64) (scale f64)) -> f64
     (let ((delta (f64- x first)))
-      (if (num/finite? delta) (f64/ delta scale)
+      (if (fin-p delta) (f64/ delta scale)
         (f64- (f64/ x scale) (f64/ first scale)))))
 
-  ;; Sums a strided column in normalized units relative to its selected origin.
-  (def- col-sum ((x f64-vec) (i i64) (c i64) (end i64) (scale f64) (first f64) (s f64)) -> f64
-    (if (fx>= i end) s
-      (col-sum x (fx+ i c) c end scale first (f64+ s (shift-from (f64-vec-ref x i) first scale)))))
+  ;; Sums a strided column in normalized units relative to its selected origin (4-way unrolled).
+  (def- col-sum ((x &f64-vec) (i i64) (c i64) (end i64) (scale f64) (first f64) (s f64)) -> f64
+    (let ((c4 (fx* 4 c)))
+      (cond
+        ((fx<= (fx+ i c4) end)
+         (let* ((a0 (shift-from (f64-vec-ref x i) first scale))
+                (a1 (shift-from (f64-vec-ref x (fx+ i c)) first scale))
+                (a2 (shift-from (f64-vec-ref x (fx+ i (fx* 2 c))) first scale))
+                (a3 (shift-from (f64-vec-ref x (fx+ i (fx* 3 c))) first scale)))
+           (col-sum x (fx+ i c4) c end scale first (f64+ s (f64+ (f64+ a0 a1) (f64+ a2 a3))))))
+        ((fx>= i end) s)
+        (t
+         (col-sum x (fx+ i c) c end scale first (f64+ s (shift-from (f64-vec-ref x i) first scale)))))))
+
+  ;; Fast unshifted column sum for already-scaled matrices (4-way unrolled, zero shift-from overhead).
+  (def- col-sum-raw ((x &f64-vec) (i i64) (c i64) (end i64) (s f64)) -> f64
+    (let ((c4 (fx* 4 c)))
+      (cond
+        ((fx<= (fx+ i c4) end)
+         (let* ((a0 (f64-vec-ref x i)) (a1 (f64-vec-ref x (fx+ i c)))
+                (a2 (f64-vec-ref x (fx+ i (fx* 2 c)))) (a3 (f64-vec-ref x (fx+ i (fx* 3 c)))))
+           (col-sum-raw x (fx+ i c4) c end (f64+ s (f64+ (f64+ a0 a1) (f64+ a2 a3))))))
+        ((fx>= i end) s)
+        (t (col-sum-raw x (fx+ i c) c end (f64+ s (f64-vec-ref x i)))))))
 
   ;; Computes shifted means of raw data, or residual means when the matrix is already centered.
-  (def- means ((x f64-vec) (n i64) (c i64) (scale f64) (shift bool) (j i64) (out !f64-vec)) -> f64-vec
+  (def- means ((x &f64-vec) (n i64) (c i64) (scale f64) (shift bool) (j i64) (out !f64-vec)) -> f64-vec
     (if (fx= j c) out
-      (let ((first (if shift (f64-vec-ref x j) 0.0)))
-        (means x n c scale shift (fx+ j 1)
-          (f64-vec-set out j (f64/ (col-sum x j c (fx* n c) scale first 0.0) (f64 n)))))))
+      (let ((tot (if shift (col-sum x j c (fx* n c) scale (f64-vec-ref x j) 0.0)
+                   (col-sum-raw x j c (fx* n c) 0.0))))
+        (means x n c scale shift (fx+ j 1) (f64-vec-set out j (f64/ tot (f64 n)))))))
 
-  ;; Centers a matrix in row-major order, optionally removing each raw starting offset first.
-  (def- centered ((x f64-vec) (mu f64-vec) (scale f64) (shift bool) (c i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i (f64-vec-len x)) out
-      (let* ((first (if shift (f64-vec-ref x j) 0.0))
-             (v (f64- (shift-from (f64-vec-ref x i) first scale) (f64-vec-ref mu j))))
-        (centered x mu scale shift c (fx+ i 1) (if (fx= (fx+ j 1) c) 0 (fx+ j 1)) (f64-vec-set out i v)))))
+  ;; Subtracts column-j residual mean in place across all n rows (stride c).
+  (def- center-col-sub! ((x !f64-vec) (m f64) (i i64) (c i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) x
+      (center-col-sub! (f64-vec-set x i (f64- (f64-vec-ref x i) m)) m (fx+ i c) c end)))
+
+  ;; Subtracts residual means across all c columns in place (zero second-pass allocation).
+  (def- recenter-cols! ((x !f64-vec) (dr f64-vec) (j i64) (c i64) (end i64)) -> f64-vec
+    (if (fx>= j c) x
+      (recenter-cols! (center-col-sub! x (f64-vec-ref dr j) j c end) dr (fx+ j 1) c end)))
+
+  ;; Scales and centers one column j from raw x into out (stride c, zero per-element j modulo).
+  (def- center-col-shift! ((x f64-vec) (first f64) (inv-scale f64) (mj f64) (i i64) (c i64) (end i64)
+                           (out !f64-vec)) -> !f64-vec
+    (if (fx>= i end) out
+      (let* ((delta (f64- (f64-vec-ref x i) first))
+             (q (if (fin-p delta) (f64* delta inv-scale) (f64- (f64* (f64-vec-ref x i) inv-scale) (f64* first inv-scale)))))
+        (center-col-shift! x first inv-scale mj (fx+ i c) c end (f64-vec-set out i (f64- q mj))))))
+
+  ;; Centers all c columns of raw x into a mutable buffer ready for residual recentering.
+  (def- centered-shift! ((x f64-vec) (mu f64-vec) (inv-scale f64) (j i64) (c i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j c) out
+      (centered-shift! x mu inv-scale (fx+ j 1) c end
+        (center-col-shift! x (f64-vec-ref x j) inv-scale (f64-vec-ref mu j) j c end out))))
 
   ;; Accounts for both centering passes when reporting the mean in normalized original coordinates.
   (def- original-mean ((x f64-vec) (m f64-vec) (residual f64-vec) (scale f64) (j i64) (c i64) (out !f64-vec)) -> f64-vec
@@ -120,7 +161,7 @@
   ;; A singular direction amplified by whitening must not resemble a constant source.
   (def- zero-mean? ((z f64-vec) (n i64) (c i64) (j i64)) -> bool
     (or (fx= j c)
-        (and (le-f (num/abs (f64/ (col-sum z j c (len z) 1.0 0.0 0.0) (f64 n))) 1e-10)
+        (and (le-f (num/abs (f64/ (col-sum-raw z j c (len z) 0.0) (f64 n))) 1e-10)
              (zero-mean? z n c (fx+ j 1)))))
 
   ;; Validates centered numerical output in either whitening basis before marking it usable.
@@ -160,9 +201,9 @@
     (let* ((size (fx* n c)) (scale (num/max-abs x)))
       (if (or (f64= scale 0.0) (not (variable-cols? x size c 0))) (r/Err "ica: constant feature")
         (let* ((m (means x n c scale t 0 (f64-vec-make c 0.0)))
-               (a0 (centered x m scale t c 0 0 (f64-vec-make size 0.0)))
+               ((a0 !f64-vec) (centered-shift! x m (f64/ 1.0 scale) 0 c size (f64-vec-make size 0.0)))
                (dr (means a0 n c 1.0 nil 0 (f64-vec-make c 0.0)))
-               (a (centered a0 dr 1.0 nil c 0 0 (f64-vec-make size 0.0)))
+               (a (recenter-cols! a0 dr 0 c size))
                (m0 (original-mean x m dr scale 0 c (f64-vec-make c 0.0))))
           (match (la/svd (la/make-matrix n c a))
             ((r/Err e) (r/Err e))
@@ -203,52 +244,151 @@
   (def- row-copy ((x f64-vec) (off i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (row-copy! x off i n out))
 
-  ;; Extracts contiguous observation columns once for native vector dot products in all iterations.
+  ;; Copies strided column j of row-major z (n x c) directly into a contiguous vector of length n.
+  (def- col-extract! ((z f64-vec) (i i64) (zi i64) (n i64) (c i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (col-extract! z (fx+ i 1) (fx+ zi c) n c (f64-vec-set out i (f64-vec-ref z zi)))))
+
+  ;; Extracts contiguous observation columns directly from row-major z (avoids intermediate transpose allocation).
   (def- feature-cols ((z f64-vec) (n i64) (c i64) (j i64) (out (!vec f64-vec))) -> (vec f64-vec)
     (if (fx= j c) out
-      (feature-cols z n c (fx+ j 1) (put out j (row-copy z (fx* n j) 0 n (f64-vec-make n 0.0))))))
+      (feature-cols z n c (fx+ j 1) (put out j (col-extract! z 0 j n c (f64-vec-make n 0.0))))))
 
-  ;; Packs loop-invariant symmetric-row context so inner contrast loops stay within native register budgets.
-  (struct SymCtx (cfg Config) (old f64-vec) (row i64) (off i64) (step i64))
+  ;; Estrin Padé [11/12] rational tanh(x): < 3.4e-16 for |x| <= 2.5, < 4.9e-15 for |x| <= 3.0 (low latency).
+  (defmacro pade12-tanh (x)
+    `(let* ((x# ,x) (x2# (f64* x# x#)) (x4# (f64* x2# x2#)) (x8# (f64* x4# x4#))
+            (n0# (f64+ 1.0 (f64* 0.14492753623188406 x2#)))
+            (n1# (f64+ 0.004968944099378882 (f64* 5.8116305255893354e-5 x2#)))
+            (n2# (f64+ 2.374032077446624e-7 (f64* 2.466526833710778e-10 x2#)))
+            (d0# (f64+ 1.0 (f64* 0.4782608695652174 x2#)))
+            (d1# (f64+ 0.031055900621118012 (f64* 0.0006102212051868803 x2#)))
+            (d2# (f64+ 4.273257739403923e-6 (f64* 9.496128309786497e-9 x2#)))
+            (num# (f64* x# (f64+ (f64+ n0# (f64* x4# n1#)) (f64* x8# n2#))))
+            (den# (f64+ (f64+ d0# (f64* x4# d1#)) (f64* x8# (f64+ d2# (f64* x4# 3.1622138893727926e-12))))))
+       (f64/ num# den#)))
+
+  ;; Initializes u[i..n) = w0*c0[i] + w1*c1[i] + w2*c2[i] + w3*c3[i] in one contiguous sweep.
+  (def- lin4-init! ((c0 f64-vec) (c1 f64-vec) (c2 f64-vec) (c3 f64-vec)
+                    (w0 f64) (w1 f64) (w2 f64) (w3 f64) (i i64) (n i64) (u !f64-vec)) -> !f64-vec
+    (if (fx>= i n) u
+      (let ((v (f64+ (f64+ (f64* w0 (f64-vec-ref c0 i)) (f64* w1 (f64-vec-ref c1 i)))
+                     (f64+ (f64* w2 (f64-vec-ref c2 i)) (f64* w3 (f64-vec-ref c3 i))))))
+        (lin4-init! c0 c1 c2 c3 w0 w1 w2 w3 (fx+ i 1) n (f64-vec-set u i v)))))
+
+  ;; Accumulates u[i..n) += w0*c0[i] + w1*c1[i] + w2*c2[i] + w3*c3[i] in one contiguous sweep.
+  (def- lin4-add! ((c0 f64-vec) (c1 f64-vec) (c2 f64-vec) (c3 f64-vec)
+                   (w0 f64) (w1 f64) (w2 f64) (w3 f64) (i i64) (n i64) (u !f64-vec)) -> !f64-vec
+    (if (fx>= i n) u
+      (let ((v (f64+ (f64-vec-ref u i)
+                 (f64+ (f64+ (f64* w0 (f64-vec-ref c0 i)) (f64* w1 (f64-vec-ref c1 i)))
+                       (f64+ (f64* w2 (f64-vec-ref c2 i)) (f64* w3 (f64-vec-ref c3 i)))))))
+        (lin4-add! c0 c1 c2 c3 w0 w1 w2 w3 (fx+ i 1) n (f64-vec-set u i v)))))
+
+  ;; Initializes u[i..n) = w0*c0[i] for remaining columns when c < 4.
+  (def- lin1-init! ((c0 f64-vec) (w0 f64) (i i64) (n i64) (u !f64-vec)) -> !f64-vec
+    (if (fx>= i n) u (lin1-init! c0 w0 (fx+ i 1) n (f64-vec-set u i (f64* w0 (f64-vec-ref c0 i))))))
+
+  ;; Accumulates u[i..n) += w0*c0[i] for trailing columns.
+  (def- lin1-add! ((c0 f64-vec) (w0 f64) (i i64) (n i64) (u !f64-vec)) -> !f64-vec
+    (if (fx>= i n) u (lin1-add! c0 w0 (fx+ i 1) n (f64-vec-set u i (f64+ (f64-vec-ref u i) (f64* w0 (f64-vec-ref c0 i)))))))
+
+  ;; Projects all c columns of Z against row old[off..off+c) into reusable L1-hot buffer u[0..n).
+  (def- project-row! ((cols (vec f64-vec)) (old f64-vec) (off i64) (k i64) (c i64) (n i64) (u !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= k c) u)
+      ((fx<= (fx+ k 4) c)
+       (let* ((c0 (at cols k)) (c1 (at cols (fx+ k 1))) (c2 (at cols (fx+ k 2))) (c3 (at cols (fx+ k 3)))
+              (w0 (f64-vec-ref old (fx+ off k))) (w1 (f64-vec-ref old (fx+ off (fx+ k 1))))
+              (w2 (f64-vec-ref old (fx+ off (fx+ k 2)))) (w3 (f64-vec-ref old (fx+ off (fx+ k 3))))
+              ((u1 !f64-vec) (if (fx= k 0) (lin4-init! c0 c1 c2 c3 w0 w1 w2 w3 0 n u)
+                               (lin4-add! c0 c1 c2 c3 w0 w1 w2 w3 0 n u))))
+         (project-row! cols old off (fx+ k 4) c n u1)))
+      (t
+       (let* ((c0 (at cols k)) (w0 (f64-vec-ref old (fx+ off k)))
+              ((u1 !f64-vec) (if (fx= k 0) (lin1-init! c0 w0 0 n u) (lin1-add! c0 w0 0 n u))))
+         (project-row! cols old off (fx+ k 1) c n u1)))))
+
+  ;; Branchless 2-way Estrin Padé [11/12] tanh sweep over u[0..n) -> g[0..n), pipelining 2 divisions per iteration.
+  (def- row-logcosh-fast! ((u &f64-vec) (i i64) (n i64) (g !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((t0 (pade12-tanh (f64-vec-ref u i)))
+              (t1 (pade12-tanh (f64-vec-ref u (fx+ i 1))))
+              ((g1 !f64-vec) (f64-vec-set g i t0)))
+         (row-logcosh-fast! u (fx+ i 2) n (f64-vec-set g1 (fx+ i 1) t1))))
+      ((fx< i n) (row-logcosh-fast! u (fx+ i 1) n (f64-vec-set g i (pade12-tanh (f64-vec-ref u i)))))
+      (t g)))
+
+  ;; Patches any tail elements with |u[i]| >= 3.0 using exact math/tanh (single sum-of-squares guard per 4 lanes).
+  (def- row-logcosh-patch! ((u &f64-vec) (i i64) (n i64) (g !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((x0 (f64-vec-ref u i)) (x1 (f64-vec-ref u (fx+ i 1)))
+              (x2 (f64-vec-ref u (fx+ i 2))) (x3 (f64-vec-ref u (fx+ i 3)))
+              (s4 (f64+ (f64+ (f64* x0 x0) (f64* x1 x1)) (f64+ (f64* x2 x2) (f64* x3 x3)))))
+         (if (f64< s4 9.0)
+           (row-logcosh-patch! u (fx+ i 4) n g)
+           (let* (((g0 !f64-vec) (if (f64< (f64* x0 x0) 9.0) g (f64-vec-set g i (math/tanh x0))))
+                  ((g1 !f64-vec) (if (f64< (f64* x1 x1) 9.0) g0 (f64-vec-set g0 (fx+ i 1) (math/tanh x1))))
+                  ((g2 !f64-vec) (if (f64< (f64* x2 x2) 9.0) g1 (f64-vec-set g1 (fx+ i 2) (math/tanh x2))))
+                  ((g3 !f64-vec) (if (f64< (f64* x3 x3) 9.0) g2 (f64-vec-set g2 (fx+ i 3) (math/tanh x3)))))
+             (row-logcosh-patch! u (fx+ i 4) n g3)))))
+      ((fx< i n)
+       (let ((x (f64-vec-ref u i)))
+         (if (f64< (f64* x x) 9.0)
+           (row-logcosh-patch! u (fx+ i 1) n g)
+           (row-logcosh-patch! u (fx+ i 1) n (f64-vec-set g i (math/tanh x))))))
+      (t g)))
+
+  ;; Full-accuracy logcosh pass: branchless 2-way Estrin Padé [11/12] + rare |u|>=3.0 exact math/tanh patch.
+  (def- row-logcosh! ((u &f64-vec) (i i64) (n i64) (g !f64-vec)) -> !f64-vec
+    (row-logcosh-patch! u i n (row-logcosh-fast! u i n g)))
+
+  ;; 4-way unrolled sum of squares over g[i..end) to compute mean(1 - tanh^2(u)) = 1 - sum(g^2)/n.
+  (def- row-sum-sq ((g &f64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((a (f64-vec-ref g i)) (b (f64-vec-ref g (fx+ i 1)))
+              (c (f64-vec-ref g (fx+ i 2))) (d (f64-vec-ref g (fx+ i 3)))
+              (s (f64+ (f64+ (f64* a a) (f64* b b)) (f64+ (f64* c c) (f64* d d)))))
+         (row-sum-sq g (fx+ i 4) end (f64+ acc s))))
+      ((fx< i end)
+       (let ((a (f64-vec-ref g i))) (row-sum-sq g (fx+ i 1) end (f64+ acc (f64* a a)))))
+      (t acc)))
+
+  ;; Computes exp contrast g[i] = x*exp(-x^2/2) into g[0..n).
+  (def- row-exp! ((u &f64-vec) (i i64) (n i64) (g !f64-vec)) -> !f64-vec
+    (if (fx>= i n) g
+      (let* ((x (f64-vec-ref u i)) (ex (math/exp (f64* -0.5 (f64* x x)))))
+        (row-exp! u (fx+ i 1) n (f64-vec-set g i (f64* x ex))))))
+
+  ;; Sums exp contrast derivative (1 - x^2)*exp(-x^2/2) over u[0..n).
+  (def- row-exp-deriv ((u &f64-vec) (i i64) (n i64) (s f64)) -> f64
+    (if (fx>= i n) s
+      (let* ((x (f64-vec-ref u i)) (sq (f64* x x)))
+        (row-exp-deriv u (fx+ i 1) n (f64+ s (f64* (f64- 1.0 sq) (math/exp (f64* -0.5 sq))))))))
+
+  ;; Computes cube contrast g[i] = x^3 into g[0..n).
+  (def- row-cube! ((u &f64-vec) (i i64) (n i64) (g !f64-vec)) -> !f64-vec
+    (if (fx>= i n) g
+      (let ((x (f64-vec-ref u i)))
+        (row-cube! u (fx+ i 1) n (f64-vec-set g i (f64* x (f64* x x)))))))
 
   ;; Evaluates E[z*g(w*z)] - E[g'(w*z)]*w directly into out[off..off+c) using AVX2 f64-vec-dot (zero row copy).
-  (def- fixed-lanes-at! ((cols (vec f64-vec)) (n i64) (c i64) (w &f64-vec) (g &f64-vec) (deriv f64)
+  (def- fixed-lanes-at! ((cols (vec f64-vec)) (n i64) (c i64) (old f64-vec) (g &f64-vec) (deriv f64)
                          (off i64) (j i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j c) out
       (let* ((s (f64/ (f64-vec-dot (at cols j) g) (f64 n)))
+             (v (f64- s (f64* deriv (f64-vec-ref old (fx+ off j))))))
+        (fixed-lanes-at! cols n c old g deriv off (fx+ j 1) (f64-vec-set out (fx+ off j) v)))))
+
+  ;; Evaluates E[z*g(w*z)] - E[g'(w*z)]*w for a single deflation row w into out[0..c).
+  (def- fixed-lanes-defl! ((cols (vec f64-vec)) (n i64) (c i64) (w &f64-vec) (g &f64-vec) (deriv f64)
+                           (j i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j c) out
+      (let* ((s (f64/ (f64-vec-dot (at cols j) g) (f64 n)))
              (v (f64- s (f64* deriv (f64-vec-ref w j)))))
-        (fixed-lanes-at! cols n c w g deriv off (fx+ j 1) (f64-vec-set out (fx+ off j) v)))))
-
-  ;; Projects observations through logcosh contrast g(u)=tanh(u), g'(u)=1-g^2 into gbuf[0..n) in 10 register params.
-  (def- sym-logcosh! ((ctx SymCtx) (z f64-vec) (wbuf !f64-vec) (n i64) (c i64)
-                      (i i64) (zi i64) (s f64) (gbuf !f64-vec) (out !f64-vec)) -> (r/Result FitState str)
-    (if (fx>= i n)
-      (let* ((cfg (symctx-cfg ctx))
-             ((o1 !f64-vec) (fixed-lanes-at! (config-cols cfg) n c wbuf gbuf (f64/ s (f64 n)) (symctx-off ctx) 0 out)))
-        (fixed-all-reuse cfg (symctx-old ctx) (fx+ (symctx-row ctx) 1) wbuf gbuf o1 (symctx-step ctx)))
-      (let* ((u (dot-range z wbuf zi 0 c 0.0)) (g (math/tanh u)) (d (f64- 1.0 (f64* g g))))
-        (sym-logcosh! ctx z wbuf n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g) out))))
-
-  ;; Projects observations through exp contrast g(u)=u*exp(-u^2/2) into gbuf[0..n) in 10 register params.
-  (def- sym-exp! ((ctx SymCtx) (z f64-vec) (wbuf !f64-vec) (n i64) (c i64)
-                  (i i64) (zi i64) (s f64) (gbuf !f64-vec) (out !f64-vec)) -> (r/Result FitState str)
-    (if (fx>= i n)
-      (let* ((cfg (symctx-cfg ctx))
-             ((o1 !f64-vec) (fixed-lanes-at! (config-cols cfg) n c wbuf gbuf (f64/ s (f64 n)) (symctx-off ctx) 0 out)))
-        (fixed-all-reuse cfg (symctx-old ctx) (fx+ (symctx-row ctx) 1) wbuf gbuf o1 (symctx-step ctx)))
-      (let* ((u (dot-range z wbuf zi 0 c 0.0)) (sq (f64* u u)) (ex (math/exp (f64* -0.5 sq)))
-             (g (f64* u ex)) (d (f64* (f64- 1.0 sq) ex)))
-        (sym-exp! ctx z wbuf n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g) out))))
-
-  ;; Projects observations through cube contrast g(u)=u^3, g'(u)=3*u^2 into gbuf[0..n) in 10 register params.
-  (def- sym-cube! ((ctx SymCtx) (z f64-vec) (wbuf !f64-vec) (n i64) (c i64)
-                   (i i64) (zi i64) (s f64) (gbuf !f64-vec) (out !f64-vec)) -> (r/Result FitState str)
-    (if (fx>= i n)
-      (let* ((cfg (symctx-cfg ctx))
-             ((o1 !f64-vec) (fixed-lanes-at! (config-cols cfg) n c wbuf gbuf (f64/ s (f64 n)) (symctx-off ctx) 0 out)))
-        (fixed-all-reuse cfg (symctx-old ctx) (fx+ (symctx-row ctx) 1) wbuf gbuf o1 (symctx-step ctx)))
-      (let* ((u (dot-range z wbuf zi 0 c 0.0)) (sq (f64* u u)) (g (f64* u sq)) (d (f64* 3.0 sq)))
-        (sym-cube! ctx z wbuf n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g) out))))
+        (fixed-lanes-defl! cols n c w g deriv (fx+ j 1) (f64-vec-set out j v)))))
 
   ;; The thin SVD polar factor UVt equals (WWt)^(-1/2)W without explicitly forming the Gram matrix.
   (def- polar ((w f64-vec) (c i64)) -> (r/Result f64-vec str)
@@ -266,35 +406,46 @@
       (let* ((off (fx* j c)) (q (num/abs (dot-range a b off off c 0.0))))
         (rotation-change a b c (fx+ j 1) (num/max-f worst (num/abs (f64- 1.0 q)))))))
 
-  ;; All symmetric rows updated in place, reusing one gbuf and wbuf across every component and step.
-  (def- fixed-all-reuse ((cfg Config) (old f64-vec) (row i64) (wbuf !f64-vec) (gbuf !f64-vec)
-                          (out !f64-vec) (step i64)) -> (r/Result FitState str)
-    (let ((c (config-c cfg)) (n (config-n cfg)) (z (config-z cfg)))
+  ;; Updates all c symmetric rows in place reusing two L1-hot buffers u[0..n) and g[0..n) across all steps.
+  (def- sym-rows! ((cfg Config) (old f64-vec) (row i64) (step i64) (u !f64-vec) (g !f64-vec)
+                   (out !f64-vec)) -> (r/Result FitState str)
+    (let ((c (config-c cfg)) (n (config-n cfg)) (cols (config-cols cfg)))
       (if (fx= row c)
         (match (polar out c)
           ((r/Err e) (r/Err e))
-          ((r/Ok u)
-           (let ((done (and (f64> (config-tol cfg) 0.0) (le-f (rotation-change old u c 0 0.0) (config-tol cfg)))))
-             (if (or done (fx= step (config-steps cfg))) (r/Ok (make-fitstate u step done))
-               (fixed-all-reuse cfg u 0 wbuf gbuf (f64-vec-make (fx* c c) 0.0) (fx+ step 1))))))
+          ((r/Ok u1)
+           (let ((done (and (f64> (config-tol cfg) 0.0) (le-f (rotation-change old u1 c 0 0.0) (config-tol cfg)))))
+             (if (or done (fx= step (config-steps cfg))) (r/Ok (make-fitstate u1 step done))
+               (sym-rows! cfg u1 0 (fx+ step 1) u g (f64-vec-make (fx* c c) 0.0))))))
         (let* ((off (fx* row c))
-               ((w1 !f64-vec) (row-copy! old off 0 c wbuf))
-               (ctx (make-symctx cfg old row off step)))
+               ((u1 !f64-vec) (project-row! cols old off 0 c n u)))
           (case (config-contrast cfg)
-            (logcosh (sym-logcosh! ctx z w1 n c 0 0 0.0 gbuf out))
-            (exp (sym-exp! ctx z w1 n c 0 0 0.0 gbuf out))
-            (t (sym-cube! ctx z w1 n c 0 0 0.0 gbuf out)))))))
+            (logcosh
+              (let* (((g1 !f64-vec) (row-logcosh! u1 0 n g))
+                     (deriv (f64- 1.0 (f64/ (row-sum-sq g1 0 n 0.0) (f64 n))))
+                     ((o1 !f64-vec) (fixed-lanes-at! cols n c old g1 deriv off 0 out)))
+                (sym-rows! cfg old (fx+ row 1) step u1 g1 o1)))
+            (exp
+              (let* (((g1 !f64-vec) (row-exp! u1 0 n g))
+                     (deriv (f64/ (row-exp-deriv u1 0 n 0.0) (f64 n)))
+                     ((o1 !f64-vec) (fixed-lanes-at! cols n c old g1 deriv off 0 out)))
+                (sym-rows! cfg old (fx+ row 1) step u1 g1 o1)))
+            (t
+              (let* (((g1 !f64-vec) (row-cube! u1 0 n g))
+                     (deriv (f64/ (f64* 3.0 (row-sum-sq u1 0 n 0.0)) (f64 n)))
+                     ((o1 !f64-vec) (fixed-lanes-at! cols n c old g1 deriv off 0 out)))
+                (sym-rows! cfg old (fx+ row 1) step u1 g1 o1))))))))
 
-  ;; Symmetric FastICA alternates fixed-point steps with a joint polar projection, reusing scratch across all iterations.
+  ;; Symmetric FastICA reusing L1-hot u[0..n) and g[0..n) buffers with Padé tanh and AVX2 f64-vec-dot.
   (def- symmetric-fit ((cfg Config) (w f64-vec) (step i64)) -> (r/Result FitState str)
     (let ((c (config-c cfg)) (n (config-n cfg)))
-      (fixed-all-reuse cfg w 0 (f64-vec-make c 0.0) (f64-vec-make n 0.0) (f64-vec-make (fx* c c) 0.0) step)))
+      (sym-rows! cfg w 0 step (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make (fx* c c) 0.0))))
 
   ;; Finishes one deflation step from populated gbuf and mean derivative, looping until convergence.
   (def- defl-finish! ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64) (deriv f64) (gbuf !f64-vec))
       -> (r/Result FitState str)
     (let* ((c (config-c cfg))
-           (raw (fixed-lanes-at! (config-cols cfg) (config-n cfg) c w gbuf deriv 0 0 (f64-vec-make c 0.0)))
+           (raw (fixed-lanes-defl! (config-cols cfg) (config-n cfg) c w gbuf deriv 0 (f64-vec-make c 0.0)))
            (v (project raw base c j)))
       (if (fx= (f64-vec-len v) 0) (r/Err "ica: vanishing deflation update")
         (let ((done (and (f64> (config-tol cfg) 0.0)
@@ -306,7 +457,9 @@
   (def- defl-logcosh! ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64) (z f64-vec) (n i64) (c i64)
                        (i i64) (zi i64) (s f64) (gbuf !f64-vec)) -> (r/Result FitState str)
     (if (fx>= i n) (defl-finish! cfg base j w step (f64/ s (f64 n)) gbuf)
-      (let* ((u (dot-range z w zi 0 c 0.0)) (g (math/tanh u)) (d (f64- 1.0 (f64* g g))))
+      (let* ((u (dot-range z w zi 0 c 0.0)) (u2 (f64* u u))
+             (g (if (f64< u2 9.0) (pade12-tanh u) (math/tanh u)))
+             (d (f64- 1.0 (f64* g g))))
         (defl-logcosh! cfg base j w step z n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g)))))
 
   ;; Deflation exp contrast loop reusing gbuf[0..n).
@@ -407,15 +560,12 @@
 
   ;; Shares preprocessing and output projection between both independent fixed-point schedules.
   (def- run-fit ((info IcaWhitening) (n i64) (c i64) (mode sym) (contrast sym) (steps i64) (tol f64)) -> (r/Result IcaFit str)
-    (let ((z (icawhitening-samples info)))
-      (match (transposed z n c)
-        ((r/Err e) (r/Err e))
-        ((r/Ok zt)
-         (let* ((cfg (make-config z (feature-cols zt n c 0 (vec-make c (f64-vec-make 0 0.0))) n c contrast steps tol))
-                (w (initial c 0 (f64-vec-make (fx* c c) 0.0)))
-                (fit (if (eq mode 'symmetric) (symmetric-fit cfg w 1)
-                       (deflation-fit cfg w (f64-vec-make (fx* c c) 0.0) 0 0 t))))
-           (match fit ((r/Err e) (r/Err e)) ((r/Ok s) (fit-output info s n c))))))))
+    (let* ((z (icawhitening-samples info))
+           (cfg (make-config z (feature-cols z n c 0 (vec-make c (f64-vec-make 0 0.0))) n c contrast steps tol))
+           (w (initial c 0 (f64-vec-make (fx* c c) 0.0)))
+           (fit (if (eq mode 'symmetric) (symmetric-fit cfg w 1)
+                  (deflation-fit cfg w (f64-vec-make (fx* c c) 0.0) 0 0 t))))
+      (match fit ((r/Err e) (r/Err e)) ((r/Ok s) (fit-output info s n c)))))
 
   ;; Fits PCA-whitened observations; tolerance 0 means run exactly the requested iterations.
   (def (ica-fit p) ((x f64-vec) (n int) (c int) (mode sym) (contrast sym) (steps int) (tol f64) (policy p)) -> (r/Result IcaFit str)
