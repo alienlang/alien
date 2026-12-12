@@ -1491,20 +1491,20 @@
 ;; SSA `(l.add (imm-i k) (imm-i 0))` constant definition (valid everywhere in SSA scope).
 (def xa-air-opt-l-op-const-i64-x (opnd ci64-m valtbl blocks)
   (let ((c0 (xa-air-opt-l-op-const-i64 opnd ci64-m)))
-    (if (not (null c0))
-      c0
-      (if (and (eq (xa-air-v-op-tag opnd) 'var) (not (null valtbl)) (not (null blocks)))
-        (let* ((site (xa-air-opt-licm-site (xa-air-v-op-arg1 opnd) valtbl blocks))
-               (dins (if (null site) nil (nth 1 site))))
-          (if (and (not (null dins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op dins)) "l.add"))
-            (let ((da (xa-air-inst-args dins)))
-              (if (and (pairp da) (pairp (cdr da)) (null (cdr (cdr da)))
-                       (eq (xa-air-v-op-tag (nth 0 da)) 'imm-i) (eq (xa-air-v-op-tag (nth 1 da)) 'imm-i)
-                       (= (xa-air-v-op-arg1 (nth 1 da)) 0))
-                (cons t (xa-air-v-op-arg1 (nth 0 da)))
-                nil))
-            nil))
-        nil))))
+    (cond
+      ((not (null c0)) c0)
+      ((and (eq (xa-air-v-op-tag opnd) 'var) (not (null valtbl)) (not (null blocks)))
+       (let* ((site (xa-air-opt-licm-site (xa-air-v-op-arg1 opnd) valtbl blocks))
+              (dins (if (null site) nil (nth 1 site))))
+         (if (and (not (null dins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op dins)) "l.add"))
+           (let ((da (xa-air-inst-args dins)))
+             (if (and (pairp da) (pairp (cdr da)) (null (cdr (cdr da)))
+                      (eq (xa-air-v-op-tag (nth 0 da)) 'imm-i) (eq (xa-air-v-op-tag (nth 1 da)) 'imm-i)
+                      (= (xa-air-v-op-arg1 (nth 1 da)) 0))
+               (cons t (xa-air-v-op-arg1 (nth 0 da)))
+               nil))
+           nil)))
+      (t nil))))
 
 ;; Folds trivial zero-operand `l.{add,sub,mul}.ovf` identities (never overflows) and propagates `tag0`.
 (def xa-air-opt-l-sr-overflow ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst
@@ -1623,12 +1623,13 @@
     (if (null eop)
       nil
       (let* ((kv0 (xa-air-opt-l-hconst-fix eop (vec-ref fx 2) (vec-ref fx 0)))
-             (kv (if (not (null kv0))
-                   kv0
-                   (if (and (eq (xa-air-v-op-tag eop) 'var)
-                            (xa-air-opt-l-val-has-fix-p eop (vec-ref fx 2) (vec-ref fx 0)))
-                     (xa-air-opt-l-range-singleton (xa-air-v-val-facts (xa-air-v-op-arg1 eop) (vec-ref fx 2)))
-                     nil))))
+             (kv
+               (cond
+                 ((not (null kv0)) kv0)
+                 ((and (eq (xa-air-v-op-tag eop) 'var)
+                       (xa-air-opt-l-val-has-fix-p eop (vec-ref fx 2) (vec-ref fx 0)))
+                  (xa-air-opt-l-range-singleton (xa-air-v-val-facts (xa-air-v-op-arg1 eop) (vec-ref fx 2))))
+                 (t nil))))
         (if (null kv) nil (* kv 8))))))
 
 ;; Find the `idx`-th argument on the first `blk-ref` in `ops` targeting `hnm`, else nil.
@@ -1843,24 +1844,6 @@
     ((and (pairp (car ops)) (eq (car (car ops)) 'sw-arm))
      (xa-air-pwf-ptw-ops-hit-blk-p (cons (nth 2 (car ops)) (cdr ops)) b0n))
     (t (xa-air-pwf-ptw-ops-hit-blk-p (cdr ops) b0n))))
-
-;; so `b0 & 7 == 0`), `c == 8`, and the original limit `iv-lim` is `(l.shl _ 3)` (also `lim & 7 == 0`),
-;; `((lim - 1) - b0) & 7 == 7` identically in mod-8 arithmetic, so `xhi` simplifies directly to `lim - 8`.
-(def xa-air-opt-loop-xhi (pval c b0 lim iv-lim s3 fx)
-  (let ((p2 (and (fx> c 1) (fx= (fxand c (fx- c 1)) 0)))
-        (t0-s8 (and pval (fx= c 8)
-                    (equal (xa-air-opt-loop-def-op iv-lim fx) "l.shl")
-                    (let ((la (xa-air-opt-loop-def-args iv-lim fx)))
-                      (and (pairp la) (pairp (cdr la)) (equal (xa-air-opt-loop-imm (nth 1 la)) 3))))))
-    (if t0-s8
-      (xa-air-opt-loop-semit s3 "lv_xh" "i64" "l.sub" (list lim (list 'imm-i 8)) fx)
-      (let* ((lm1 (xa-air-opt-loop-semit s3 "lv_lm1" "i64" "l.sub" (list lim (list 'imm-i 1)) fx))
-             (rd (if p2 (xa-air-opt-loop-semit (cdr lm1) "lv_rd" "i64" "l.sub" (list (car lm1) b0) fx) lm1))
-             (rm (if p2 (xa-air-opt-loop-semit (cdr rd) "lv_rm" "i64" "l.and" (list (car rd) (list 'imm-i (fx- c 1))) fx) rd)))
-        (cond
-          (p2 (xa-air-opt-loop-semit (cdr rm) "lv_xh" "i64" "l.sub" (list (car lm1) (car rm)) fx))
-          (pval (xa-air-opt-loop-semit (cdr lm1) "lv_xh" "i64" "l.and" (list (car lm1) (list 'imm-i -8)) fx))
-          (t lm1))))))
 
 ;; Annotate entry params `ps` of AIR-H function `orig` with `"fix"` + `(range k k)` from whole-module `cam`.
 (def- xa-air-pwf-ptw-tag-cparams (ps idx orig cam acc chg)
