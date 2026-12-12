@@ -507,8 +507,33 @@
         (cv (schema "{'pattern': '^[^a]$'}") "U+D7FF accepted by [^a]" pre-surr t)
         (cv (schema "{'pattern': '^[^a]$'}") "U+E000 accepted by [^a]" post-surr t)))))
 
+;; Verifies JMESPath fused sort_by(a, &k)[0]/[1] step-budget parity and max(a[*].v) error-message parity.
+(def case-jmes-fusion () -> str
+  (let* ((empty-doc (pj "{'a': []}"))
+         (pair-doc (pj "{'a': [{'k': 2}, {'k': 1}]}"))
+         (bad-doc (pj "{'a': [{'v': true}]}"))
+         (o3 (jm/jmopts-with-max-steps (jm/default-jm-opts) 3))
+         (o4 (jm/jmopts-with-max-steps (jm/default-jm-opts) 4))
+         (o9 (jm/jmopts-with-max-steps (jm/default-jm-opts) 9))
+         (o10 (jm/jmopts-with-max-steps (jm/default-jm-opts) 10))
+         (e-max-fused (match (jm/jmes-search "max(a[*].v)" bad-doc) ((res/Err e) e) ((res/Ok _) "")))
+         (e-max-pipe (match (jm/jmes-search "a[*].v | max(@)" bad-doc) ((res/Err e) e) ((res/Ok _) ""))))
+    (verdict "jmes-fusion"
+      (->> nil
+        (ck (err? (jm/jmes-search-opts "sort_by(a, &k)[0]" empty-doc o3)) "sort_by[0] respects 3-step cap")
+        (ck (err? (jm/jmes-search-opts "sort_by(a, &k)[1]" empty-doc o3)) "sort_by[1] respects 3-step cap")
+        (ck (err? (jm/jmes-search-opts "sort_by(a, &k).foo" empty-doc o3)) "sort_by.foo respects 3-step cap")
+        (ck (res/ok-p (jm/jmes-search-opts "sort_by(a, &k)[0]" empty-doc o4)) "sort_by[0] passes at 4 steps")
+        (ck (res/ok-p (jm/jmes-search-opts "sort_by(a, &k)[1]" empty-doc o4)) "sort_by[1] passes at 4 steps")
+        (ck (err? (jm/jmes-search-opts "sort_by(a, &k)[0]" pair-doc o9)) "sort_by[0] 2-elem respects 9-step cap")
+        (ck (err? (jm/jmes-search-opts "sort_by(a, &k)[1]" pair-doc o9)) "sort_by[1] 2-elem respects 9-step cap")
+        (ck (res/ok-p (jm/jmes-search-opts "sort_by(a, &k)[0]" pair-doc o10)) "sort_by[0] 2-elem passes at 10 steps")
+        (ck (res/ok-p (jm/jmes-search-opts "sort_by(a, &k)[1]" pair-doc o10)) "sort_by[1] 2-elem passes at 10 steps")
+        (ck (and (fx> (len e-max-fused) 0) (equal e-max-fused e-max-pipe))
+            "max(a[*].v) error matches a[*].v | max(@)")))))
+
 ;; Runs every group.
 (def main () -> str
   (progn
-    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack)
+    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion)
     "ALL_TESTS_PASSED"))
