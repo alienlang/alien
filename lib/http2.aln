@@ -1060,21 +1060,14 @@
   (def- tail-of ((buf str) (off i64)) -> str
     (if (fx>= off (len buf)) "" (sub buf off (len buf))))
 
-  ;; Server: checks the 24-octet client preface (a mismatching prefix fails at once).
-  (def- feed-preface ((c H2Conn) (buf str) (off i64) (ev (list H2Event)) (out (list str)) (ob i64))
-    -> (values H2Conn (list H2Event) (list str) i64)
+  ;; Server preface classifier: 1 when 24-octet client preface matches at off, 0 when more octets are needed, -1 on mismatch.
+  (def- check-preface ((buf str) (off i64)) -> i64
     (let* ((pre (fr/h2-preface))
            (avail (fx- (len buf) off)))
       (cond
-        ((fx>= avail 24)
-         (if (string-eq-at buf off pre)
-           (feed-loop (h2conn-with-phase c 1) buf (fx+ off 24) ev out ob)
-           (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (fail c 1 "http2: invalid connection preface" ev out)
-             (values c2 ev2 out2 (new-bytes out2 out ob)))))
-        ((not (equal (sub buf off (fx+ off avail)) (sub pre 0 avail)))
-         (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (fail c 1 "http2: invalid connection preface" ev out)
-           (values c2 ev2 out2 (new-bytes out2 out ob))))
-        (t (values (h2conn-with-buf c (make-h2in (tail-of buf off) nil 0 24)) ev out ob)))))
+        ((fx>= avail 24) (if (string-eq-at buf off pre) 1 -1))
+        ((equal (sub buf off (fx+ off avail)) (sub pre 0 avail)) 0)
+        (t -1))))
 
   ;; Kind of a frame for the flood gates: 1 empty (DATA, HEADERS, CONTINUATION or PUSH_PROMISE with no octets and no
   ;; END_STREAM, CVE-2019-9518), 2 a header-block fragment that does not end the block (bounded by
@@ -1182,7 +1175,13 @@
       ((fx= (h2conn-phase c) 3) (values (h2conn-with-buf c (in-empty)) ev out ob))
       ((fx> ob (imin (h2limits-max-reply-bytes (h2conn-limits c)) 33554432))
        (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (reply-flood c ev out) (values (h2conn-with-buf c2 (in-empty)) ev2 out2 ob)))
-      ((fx= (h2conn-phase c) 0) (feed-preface c buf off ev out ob))
+      ((fx= (h2conn-phase c) 0)
+       (let ((pr (check-preface buf off)))
+         (cond
+           ((fx= pr 1) (feed-loop (h2conn-with-phase c 1) buf (fx+ off 24) ev out ob))
+           ((fx= pr 0) (values (h2conn-with-buf c (make-h2in (tail-of buf off) nil 0 24)) ev out ob))
+           (t (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (fail c 1 "http2: invalid connection preface" ev out)
+                (values c2 ev2 out2 (new-bytes out2 out ob)))))))
       (t (match (fr/h2-frame-parse buf off (h2settings-max-frame-size (h2conn-local c)))
            ((fr/H2NeedMore k) (values (h2conn-with-buf c (make-h2in (tail-of buf off) nil 0 k)) ev out ob))
            ((fr/H2ConnErr code msg) (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (fail c code msg ev out)
