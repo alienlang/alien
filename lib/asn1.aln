@@ -907,33 +907,37 @@
       (let* ((b (mod (int n) 128)) (next (cons (bytes-byte (+ b (if (null suffix) 0 128))) suffix)))
         (if (< (int n) 128) (bytes-concat next) (arc-bytes (/ (int n) 128) (fx- left 1) next)))))
 
-  ;; Tail-recursive fixnum arc scanner and encoder: reads digits of one arc starting at start into acc and emits into sb.
+  ;; Self-tail-recursive fixnum arc scanner and encoder: when start < 0 begins a new arc at i, else folds digits into acc.
   (def- encode-arc-fx ((s str) (start i64) (i i64) (n i64) (rem i64) (acc i64) (sb !strbuf)) -> (? str)
-    (if (fx= i n)
-      (strbuf-to-str (push-arc-fx sb acc))
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 46) (encode-arcs-sb s (fx+ i 1) n (push-arc-fx sb acc)))
-          ((not (between? b 48 57)) nil)
-          ((fx= rem 0)
-           (bind (bv (k i64)) (decimal-start s start n)
-             (if (null bv) nil
-               (let ((chunk (arc-bytes bv (arc-limit) nil)))
-                 (if (stringp chunk)
-                   (if (fx= k n)
-                     (strbuf-to-str (strbuf-push-str! sb chunk))
-                     (encode-arcs-sb s (fx+ k 1) n (strbuf-push-str! sb chunk)))
-                   nil)))))
-          (t (encode-arc-fx s start (fx+ i 1) n (fx- rem 1) (fx+ (fx* acc 10) (fx- b 48)) sb))))))
+    (cond
+      ((fx< start 0)
+       (if (fx>= i n) nil
+         (let ((b (byte s i)))
+           (if (or (not (between? b 48 57))
+                   (and (fx= b 48) (fx< (fx+ i 1) n) (not (fx= (byte s (fx+ i 1)) 46))))
+             nil
+             (encode-arc-fx s i (fx+ i 1) n 16 (fx- b 48) sb)))))
+      ((fx= i n)
+       (strbuf-to-str (push-arc-fx sb acc)))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((fx= b 46) (encode-arc-fx s -1 (fx+ i 1) n 0 0 (push-arc-fx sb acc)))
+           ((not (between? b 48 57)) nil)
+           ((fx= rem 0)
+            (bind (bv (k i64)) (decimal-start s start n)
+              (if (null bv) nil
+                (let ((chunk (arc-bytes bv (arc-limit) nil)))
+                  (if (stringp chunk)
+                    (if (fx= k n)
+                      (strbuf-to-str (strbuf-push-str! sb chunk))
+                      (encode-arc-fx s -1 (fx+ k 1) n 0 0 (strbuf-push-str! sb chunk)))
+                    nil)))))
+           (t (encode-arc-fx s start (fx+ i 1) n (fx- rem 1) (fx+ (fx* acc 10) (fx- b 48)) sb)))))))
 
-  ;; Encode remaining decimal arcs starting at index i directly into one buffer without multi-value returns.
+  ;; Encode remaining decimal arcs starting at index i directly into one buffer in O(1) Wasm32 stack.
   (def- encode-arcs-sb ((s str) (i i64) (n i64) (sb !strbuf)) -> (? str)
-    (if (fx>= i n) nil
-      (let ((b (byte s i)))
-        (if (or (not (between? b 48 57))
-                (and (fx= b 48) (fx< (fx+ i 1) n) (not (fx= (byte s (fx+ i 1)) 46))))
-          nil
-          (encode-arc-fx s i (fx+ i 1) n 16 (fx- b 48) sb)))))
+    (encode-arc-fx s -1 i n 0 0 sb))
 
   ;; Scan the second arc starting at index 2 in fixnum arithmetic and fuse with the first arc top.
   (def- encode-first-fx ((s str) (i i64) (n i64) (rem i64) (acc i64) (top i64)) -> (? str)

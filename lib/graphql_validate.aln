@@ -109,35 +109,63 @@
   (def- op-spreads ((ds (list ast/GDef)) (acc (list str))) -> (list str)
     (if (null ds) acc (op-spreads (cdr ds) (match (car ds) ((ast/DOp _ _ _ _ sel) (append (spreads-of sel) acc)) (_ acc)))))
 
-  ;; Variable names used in a value.
-  (def- u-val ((v ast/GVal) (acc (list str))) -> (list str)
-    (match v ((ast/VVar name) (cons name acc)) ((ast/VList items) (u-vals items acc)) ((ast/VObj fields) (u-args fields acc)) (_ acc)))
+  ;; Work item shared by O(1)-stack value walkers in GraphQL validation.
+  (data GValW (GVList (vs (list ast/GVal))) (GVArgs (as (list ast/GArg))))
 
-  ;; Variable names used in values.
-  (def- u-vals ((vs (list ast/GVal)) (acc (list str))) -> (list str)
-    (if (null vs) acc (u-vals (cdr vs) (u-val (car vs) acc))))
+  ;; Collects variable names from values/arguments in O(1) Wasm32 call stack.
+  (def- u-val-work ((stk (list GValW)) (acc (list str))) -> (list str)
+    (if (null stk)
+      acc
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((GVList vs)
+           (if (null vs) (u-val-work rest acc)
+             (let ((s1 (if (null (cdr vs)) rest (cons (GVList (cdr vs)) rest))))
+               (match (car vs)
+                 ((ast/VVar name) (u-val-work s1 (cons name acc)))
+                 ((ast/VList items) (u-val-work (if (null items) s1 (cons (GVList items) s1)) acc))
+                 ((ast/VObj fields) (u-val-work (if (null fields) s1 (cons (GVArgs fields) s1)) acc))
+                 (_ (u-val-work s1 acc))))))
+          ((GVArgs as)
+           (if (null as) (u-val-work rest acc)
+             (let ((s1 (if (null (cdr as)) rest (cons (GVArgs (cdr as)) rest))))
+               (match (ast/garg-value (car as))
+                 ((ast/VVar name) (u-val-work s1 (cons name acc)))
+                 ((ast/VList items) (u-val-work (if (null items) s1 (cons (GVList items) s1)) acc))
+                 ((ast/VObj fields) (u-val-work (if (null fields) s1 (cons (GVArgs fields) s1)) acc))
+                 (_ (u-val-work s1 acc))))))))))
 
-  ;; Variable names used in argument values.
+  ;; Variable names used in argument values in O(1) call stack.
   (def- u-args ((as (list ast/GArg)) (acc (list str))) -> (list str)
-    (if (null as) acc (u-args (cdr as) (u-val (ast/garg-value (car as)) acc))))
+    (if (null as) acc (u-val-work (list (GVArgs as)) acc)))
 
   ;; Variable names used in directive arguments.
   (def- u-dirs ((ds (list ast/GDir)) (acc (list str))) -> (list str)
     (if (null ds) acc (u-dirs (cdr ds) (u-args (ast/gdir-args (car ds)) acc))))
 
-  ;; Variable names used anywhere in selections (depth-first in-order, matching graphql-js NoUndefinedVariables order).
-  (def- u-sels ((sels (list ast/GSel)) (acc (list str))) -> (list str)
+  ;; Self-tail-recursive selection-set variable collector over explicit worklist (O(1) Wasm32 stack).
+  (def- u-sels-work ((sels (list ast/GSel)) (stk (list (list ast/GSel))) (acc (list str))) -> (list str)
     (if (null sels)
-      acc
-      (u-sels (cdr sels)
+      (if (null stk) acc (u-sels-work (car stk) (cdr stk) acc))
+      (let ((rest (cdr sels)))
         (match (car sels)
           ((ast/SField _ _ args dirs sub)
            (let* ((a1 (if (null args) acc (u-args args acc)))
                   (a2 (if (null dirs) a1 (u-dirs dirs a1))))
-             (if (null sub) a2 (u-sels sub a2))))
-          ((ast/SSpread _ dirs) (if (null dirs) acc (u-dirs dirs acc)))
+             (if (null sub)
+               (u-sels-work rest stk a2)
+               (u-sels-work sub (if (null rest) stk (cons rest stk)) a2))))
+          ((ast/SSpread _ dirs)
+           (u-sels-work rest stk (if (null dirs) acc (u-dirs dirs acc))))
           ((ast/SInline _ dirs sub)
-           (u-sels sub (if (null dirs) acc (u-dirs dirs acc))))))))
+           (let ((a1 (if (null dirs) acc (u-dirs dirs acc))))
+             (if (null sub)
+               (u-sels-work rest stk a1)
+               (u-sels-work sub (if (null rest) stk (cons rest stk)) a1))))))))
+
+  ;; Variable names used anywhere in selections (depth-first in-order, matching graphql-js NoUndefinedVariables order).
+  (def- u-sels ((sels (list ast/GSel)) (acc (list str))) -> (list str)
+    (u-sels-work sels nil acc))
 
   ;; Builds FragInfo in place: depth-first variable usages paired with getFragmentSpreads-order spreads.
   (def- frag-info ((ds (list ast/GDef)) (m (!map str (pair (list str) (list str))))) -> FragInfo
@@ -320,29 +348,48 @@
           (obj-dups (cdr fs) seen (cons (verr "UniqueInputFieldNames" (cat "There can be only one input field named " (qn name) ".")) acc))
           (obj-dups (cdr fs) (put seen name t) acc)))))
 
-  ;; Walks a value for object values (fast-paths 2-field objects without allocating a map).
+  ;; Checks one VObj's immediate field names for UniqueInputFieldNames (fast-paths 2-field objects).
+  (def- w-check-obj ((fields (list ast/GArg)) (w Walk)) -> Walk
+    (cond
+      ((or (null fields) (null (cdr fields))) w)
+      ((null (cdr (cdr fields)))
+       (let ((n0 (ast/garg-name (car fields))))
+         (if (equal n0 (ast/garg-name (car (cdr fields))))
+           (walk-with-objerrs w (cons (verr "UniqueInputFieldNames" (cat "There can be only one input field named " (qn n0) ".")) (walk-objerrs w)))
+           w)))
+      (t (walk-with-objerrs w (obj-dups fields (make-map) (walk-objerrs w))))))
+
+  ;; Self-tail-recursive value/object-field walker over explicit GValW stack (O(1) Wasm32 stack).
+  (def- w-val-work ((stk (list GValW)) (w Walk)) -> Walk
+    (if (null stk)
+      w
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((GVList vs)
+           (if (null vs) (w-val-work rest w)
+             (let ((s1 (if (null (cdr vs)) rest (cons (GVList (cdr vs)) rest))))
+               (match (car vs)
+                 ((ast/VList items) (w-val-work (if (null items) s1 (cons (GVList items) s1)) w))
+                 ((ast/VObj fields) (w-val-work (if (null fields) s1 (cons (GVArgs fields) s1)) (w-check-obj fields w)))
+                 (_ (w-val-work s1 w))))))
+          ((GVArgs as)
+           (if (null as) (w-val-work rest w)
+             (let ((s1 (if (null (cdr as)) rest (cons (GVArgs (cdr as)) rest))))
+               (match (ast/garg-value (car as))
+                 ((ast/VList items) (w-val-work (if (null items) s1 (cons (GVList items) s1)) w))
+                 ((ast/VObj fields) (w-val-work (if (null fields) s1 (cons (GVArgs fields) s1)) (w-check-obj fields w)))
+                 (_ (w-val-work s1 w))))))))))
+
+  ;; Walks a value for object values in O(1) call stack.
   (def- w-val ((v ast/GVal) (w Walk)) -> Walk
     (match v
-      ((ast/VList items) (w-vals items w))
-      ((ast/VObj fields)
-       (w-fields fields
-         (cond
-           ((or (null fields) (null (cdr fields))) w)
-           ((null (cdr (cdr fields)))
-            (let ((n0 (ast/garg-name (car fields))))
-              (if (equal n0 (ast/garg-name (car (cdr fields))))
-                (walk-with-objerrs w (cons (verr "UniqueInputFieldNames" (cat "There can be only one input field named " (qn n0) ".")) (walk-objerrs w)))
-                w)))
-           (t (walk-with-objerrs w (obj-dups fields (make-map) (walk-objerrs w)))))))
+      ((ast/VList items) (if (null items) w (w-val-work (list (GVList items)) w)))
+      ((ast/VObj fields) (if (null fields) w (w-val-work (list (GVArgs fields)) (w-check-obj fields w))))
       (_ w)))
 
-  ;; Walks values.
-  (def- w-vals ((vs (list ast/GVal)) (w Walk)) -> Walk
-    (if (null vs) w (w-vals (cdr vs) (w-val (car vs) w))))
-
-  ;; Walks the values of named items.
+  ;; Walks the values of named items in O(1) call stack.
   (def- w-fields ((as (list ast/GArg)) (w Walk)) -> Walk
-    (if (null as) w (w-fields (cdr as) (w-val (ast/garg-value (car as)) w))))
+    (if (null as) w (w-val-work (list (GVArgs as)) w)))
 
   ;; UniqueArgumentNames for a field's or directive's arguments, then their values (fast-paths 2-arg calls).
   (def- w-args ((as (list ast/GArg)) (w Walk)) -> Walk
@@ -382,18 +429,29 @@
           (bind (seen errs) (dir-dups ds custom uniq (if fresh (make-map) (get-or groups key (make-map))) (walk-direrrs w))
             (w-dir-args ds (make-walk (walk-argerrs w) (walk-objerrs w) errs (if fresh groups (put groups key seen)))))))))
 
-  ;; Walks selections.
-  (def- w-sels ((sels (list ast/GSel)) (custom bool) (u (map str bool)) (w Walk)) -> Walk
+  ;; Self-tail-recursive selection-set validator over explicit worklist (O(1) Wasm32 stack).
+  (def- w-sels-work ((sels (list ast/GSel)) (stk (list (list ast/GSel))) (custom bool) (u (map str bool)) (w Walk)) -> Walk
     (if (null sels)
-      w
-      (w-sels (cdr sels) custom u
+      (if (null stk) w (w-sels-work (car stk) (cdr stk) custom u w))
+      (let ((rest (cdr sels)))
         (match (car sels)
           ((ast/SField _ _ args dirs sub)
            (let* ((w1 (if (null args) w (w-args args w)))
                   (w2 (if (null dirs) w1 (w-dirs dirs "" custom u w1))))
-             (if (null sub) w2 (w-sels sub custom u w2))))
-          ((ast/SSpread _ dirs) (if (null dirs) w (w-dirs dirs "" custom u w)))
-          ((ast/SInline _ dirs sub) (w-sels sub custom u (if (null dirs) w (w-dirs dirs "" custom u w))))))))
+             (if (null sub)
+               (w-sels-work rest stk custom u w2)
+               (w-sels-work sub (if (null rest) stk (cons rest stk)) custom u w2))))
+          ((ast/SSpread _ dirs)
+           (w-sels-work rest stk custom u (if (null dirs) w (w-dirs dirs "" custom u w))))
+          ((ast/SInline _ dirs sub)
+           (let ((w1 (if (null dirs) w (w-dirs dirs "" custom u w))))
+             (if (null sub)
+               (w-sels-work rest stk custom u w1)
+               (w-sels-work sub (if (null rest) stk (cons rest stk)) custom u w1))))))))
+
+  ;; Walks selections in O(1) call stack.
+  (def- w-sels ((sels (list ast/GSel)) (custom bool) (u (map str bool)) (w Walk)) -> Walk
+    (w-sels-work sels nil custom u w))
 
   ;; Walks an optional default value.
   (def- w-default ((d (res/Option ast/GVal)) (w Walk)) -> Walk
