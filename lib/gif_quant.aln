@@ -30,22 +30,26 @@
         (if (fx= v 0) (compact-select hist (fx+ i 1) m first)
           (compact-select (i64-vec-set hist m v) (fx+ i 1) (fx+ m 1) first)))))
 
-  ;; Finds the most-populated remaining bucket by count (RGB and ascending bin break ties).
-  (def- popular ((hist !i64-vec) (m i64) (pal !i64-vec) (count i64) (i i64) (best i64) (v i64)) -> i64-vec
+  ;; Finds the most-populated remaining bucket by count (RGB and ascending bin break ties), returning (values best v).
+  (def- popular ((hist &i64-vec) (m i64) (i i64) (best i64) (v i64)) -> (values i64 i64)
     (if (fx= i m)
-      (if (fx= v 0) (pad-palette pal count)
-        (select (i64-vec-set hist best 0) m (i64-vec-set pal count (fxand v 16777215)) (fx+ count 1)))
+      (values best v)
       (let ((x (i64-vec-ref hist i)))
-        (if (fx> x v) (popular hist m pal count (fx+ i 1) i x) (popular hist m pal count (fx+ i 1) best v)))))
+        (if (fx> x v) (popular hist m (fx+ i 1) i x) (popular hist m (fx+ i 1) best v)))))
 
   ;; Duplicates a real opaque entry to pad unused palette entries without introducing colors.
   (def- pad-palette ((pal !i64-vec) (n i64)) -> i64-vec
     (cond ((or (fx= n 0) (fx= n 256)) pal)
           (t (pad-palette (i64-vec-set pal n (i64-vec-ref pal (fx- n 1))) (fx+ n 1)))))
 
-  ;; Fills the palette from the most popular bins, reserving slot zero if transparency occurs.
+  ;; Fills the palette from the most popular bins, reserving slot zero if transparency occurs (O(1) Wasm32 stack).
   (def- select ((hist !i64-vec) (m i64) (pal !i64-vec) (count i64)) -> i64-vec
-    (if (fx= count 256) pal (popular hist m pal count 0 0 0)))
+    (if (fx= count 256)
+      pal
+      (bind ((best i64) (v i64)) (popular hist m 0 0 0)
+        (if (fx= v 0)
+          (pad-palette pal count)
+          (select (i64-vec-set hist best 0) m (i64-vec-set pal count (fxand v 16777215)) (fx+ count 1))))))
 
   ;; Measures squared distance in RGB for the palette lookup.
   (def- d2 ((a i64) (b i64)) -> i64
