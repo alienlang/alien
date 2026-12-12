@@ -172,28 +172,33 @@
       (t nil)))
 
   ;; Verify pure expression entrypoints contain zero STORE_FIELD, EMIT_EFFECT, or LOAD_ARG reachable ops.
-  ;; Threads `visited` map across OP-JMP-IF-FALSE branches for guaranteed O(N) linear time (blocks 2^N diamond CFG DoS!).
-  (def- verify-expr-pure ((code u8-vec) (pc i64) (n i64) (visited (map i64 bool)) (budget i64))
+  ;; Uses an explicit worklist in a strictly self-tail-recursive loop for O(N) time AND O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def- verify-expr-pure-wl ((code u8-vec) (wl (list i64)) (n i64) (visited (map i64 bool)) (budget i64))
       -> (res/Result (map i64 bool) str)
     (cond
+      ((null wl) (res/Ok visited))
       ((<= budget 0) (res/Err "ERR_VM_VERIFY: expr verification budget exceeded"))
-      ((>= pc n) (res/Err "ERR_VM_VERIFY: expr falls off code end"))
-      ((has visited pc) (res/Ok visited))
       (t
-       (let* ((op (at code pc))
-              (sz (instr-size op))
-              (v1 (put visited pc t)))
+       (let ((pc (car wl)) (rest (cdr wl)))
          (cond
-           ((or (= op (ast/OP-STORE-FIELD)) (= op (ast/OP-EMIT-EFFECT)) (= op (ast/OP-LOAD-ARG)))
-            (res/Err "ERR_VM_VERIFY: pure expr contains STORE_FIELD, EMIT_EFFECT, or LOAD_ARG"))
-           ((= op (ast/OP-HALT)) (res/Ok v1))
-           ((= op (ast/OP-JMP))
-            (verify-expr-pure code (aml-vm-u32-le code (+ pc 1)) n v1 (- budget 1)))
-           ((= op (ast/OP-JMP-IF-FALSE))
-            (match (verify-expr-pure code (aml-vm-u32-le code (+ pc 1)) n v1 (- budget 1))
-              ((res/Err e) (res/Err e))
-              ((res/Ok v2) (verify-expr-pure code (+ pc sz) n v2 (- budget 1)))))
-           (t (verify-expr-pure code (+ pc sz) n v1 (- budget 1))))))))
+           ((or (< pc 0) (>= pc n)) (res/Err "ERR_VM_VERIFY: expr falls off code end"))
+           ((has visited pc) (verify-expr-pure-wl code rest n visited (- budget 1)))
+           (t
+            (let* ((op (at code pc))
+                   (sz (instr-size op))
+                   (v1 (put visited pc t)))
+              (cond
+                ((or (= op (ast/OP-STORE-FIELD)) (= op (ast/OP-EMIT-EFFECT)) (= op (ast/OP-LOAD-ARG)))
+                 (res/Err "ERR_VM_VERIFY: pure expr contains STORE_FIELD, EMIT_EFFECT, or LOAD_ARG"))
+                ((= op (ast/OP-HALT)) (verify-expr-pure-wl code rest n v1 (- budget 1)))
+                ((= op (ast/OP-JMP))
+                 (verify-expr-pure-wl code (cons (aml-vm-u32-le code (+ pc 1)) rest) n v1 (- budget 1)))
+                ((= op (ast/OP-JMP-IF-FALSE))
+                 (let ((tgt (aml-vm-u32-le code (+ pc 1))) (nxt (+ pc sz)))
+                   (verify-expr-pure-wl code
+                     (if (= tgt nxt) (cons tgt rest) (cons tgt (cons nxt rest)))
+                     n v1 (- budget 1))))
+                (t (verify-expr-pure-wl code (cons (+ pc sz) rest) n v1 (- budget 1)))))))))))
 
   ;; Return (pair pops pushes) for an AMLV1 opcode (matching Lean 4 amlStackStep).
   (def- instr-pops-pushes ((code u8-vec) (pc i64) (op i64)) -> (pair i64 i64)
@@ -209,39 +214,47 @@
 
   ;; Abstract stack-height dataflow verifier: proves 0 <= depth <= 64 and join-point height agreement
   ;; along every reachable control-flow path (guarantees zero runtime ERR_VM_STACK underflow/overflow!).
-  (def- verify-stack-flow ((code u8-vec) (pc i64) (n i64) (depth i64) (is-expr bool)
-                           (heights (map i64 i64)) (budget i64)) -> (res/Result (map i64 i64) str)
+  ;; Uses an explicit worklist in a strictly self-tail-recursive loop for O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def- verify-stack-flow-wl ((code u8-vec) (wl (list (pair i64 i64))) (n i64) (is-expr bool)
+                              (heights (map i64 i64)) (budget i64)) -> (res/Result (map i64 i64) str)
     (cond
+      ((null wl) (res/Ok heights))
       ((<= budget 0) (res/Err "ERR_VM_VERIFY: stack verification budget exceeded"))
-      ((>= pc n) (res/Err "ERR_VM_VERIFY: control flow falls off end without HALT"))
-      ((has heights pc)
-       (if (= (get heights pc) depth)
-         (res/Ok heights)
-         (res/Err "ERR_VM_VERIFY: inconsistent stack height at control-flow merge")))
       (t
-       (let* ((op (at code pc))
-              (sz (instr-size op))
-              (h1 (put heights pc depth)))
-         (if (= op (ast/OP-HALT))
-           (if (and is-expr (< depth 1))
-             (res/Err "ERR_VM_VERIFY: pure expr HALT with empty stack")
-             (res/Ok h1))
-           (let* ((pp (instr-pops-pushes code pc op))
-                  (pops (car pp))
-                  (pushes (cdr pp)))
-             (cond
-               ((< depth pops) (res/Err "ERR_VM_VERIFY: static stack underflow"))
-               ((> (+ (- depth pops) pushes) 64) (res/Err "ERR_VM_VERIFY: static stack overflow (>64)"))
-               (t
-                (let ((nd (+ (- depth pops) pushes)))
+       (let* ((item (car wl)) (pc (car item)) (depth (cdr item)) (rest (cdr wl)))
+         (cond
+           ((or (< pc 0) (>= pc n)) (res/Err "ERR_VM_VERIFY: control flow falls off end without HALT"))
+           ((has heights pc)
+            (if (= (get heights pc) depth)
+              (verify-stack-flow-wl code rest n is-expr heights (- budget 1))
+              (res/Err "ERR_VM_VERIFY: inconsistent stack height at control-flow merge")))
+           (t
+            (let* ((op (at code pc))
+                   (sz (instr-size op))
+                   (h1 (put heights pc depth)))
+              (if (= op (ast/OP-HALT))
+                (if (and is-expr (< depth 1))
+                  (res/Err "ERR_VM_VERIFY: pure expr HALT with empty stack")
+                  (verify-stack-flow-wl code rest n is-expr h1 (- budget 1)))
+                (let* ((pp (instr-pops-pushes code pc op))
+                       (pops (car pp))
+                       (pushes (cdr pp)))
                   (cond
-                    ((= op (ast/OP-JMP))
-                     (verify-stack-flow code (aml-vm-u32-le code (+ pc 1)) n nd is-expr h1 (- budget 1)))
-                    ((= op (ast/OP-JMP-IF-FALSE))
-                     (match (verify-stack-flow code (aml-vm-u32-le code (+ pc 1)) n nd is-expr h1 (- budget 1))
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok h2) (verify-stack-flow code (+ pc sz) n nd is-expr h2 (- budget 1)))))
-                    (t (verify-stack-flow code (+ pc sz) n nd is-expr h1 (- budget 1)))))))))))))
+                    ((< depth pops) (res/Err "ERR_VM_VERIFY: static stack underflow"))
+                    ((> (+ (- depth pops) pushes) 64) (res/Err "ERR_VM_VERIFY: static stack overflow (>64)"))
+                    (t
+                     (let ((nd (+ (- depth pops) pushes)))
+                       (cond
+                         ((= op (ast/OP-JMP))
+                          (verify-stack-flow-wl code (cons (cons (aml-vm-u32-le code (+ pc 1)) nd) rest) n is-expr h1 (- budget 1)))
+                         ((= op (ast/OP-JMP-IF-FALSE))
+                          (let ((tgt (aml-vm-u32-le code (+ pc 1))) (nxt (+ pc sz)))
+                            (verify-stack-flow-wl code
+                              (if (= tgt nxt)
+                                (cons (cons tgt nd) rest)
+                                (cons (cons tgt nd) (cons (cons nxt nd) rest)))
+                              n is-expr h1 (- budget 1))))
+                         (t (verify-stack-flow-wl code (cons (cons (+ pc sz) nd) rest) n is-expr h1 (- budget 1))))))))))))))))
 
   ;; Verify all handlers have valid entry_pc on instruction boundaries, strictly increasing action_id,
   ;; and sound abstract stack height along every reachable path.
@@ -254,7 +267,7 @@
           ((<= aid prev-id) (res/Err "ERR_VM_VERIFY: handler action_id not strictly increasing"))
           ((not (has bounds epc)) (res/Err "ERR_VM_VERIFY: handler entry_pc not on instruction boundary"))
           (t
-           (match (verify-stack-flow code epc n 0 nil (map) (+ (* n 4) 32))
+           (match (verify-stack-flow-wl code (list (cons epc 0)) n nil (map) (+ (* n 4) 32))
              ((res/Err err) (res/Err err))
              ((res/Ok _) (verify-handlers (cdr hs) aid bounds code n))))))))
 
@@ -268,10 +281,10 @@
           ((<= eid prev-id) (res/Err "ERR_VM_VERIFY: expr_id not strictly increasing"))
           ((not (has bounds epc)) (res/Err "ERR_VM_VERIFY: expr entry_pc not on instruction boundary"))
           (t
-           (match (verify-expr-pure code epc n (map) (+ n 16))
+           (match (verify-expr-pure-wl code (list epc) n (map) (+ (* n 4) 32))
              ((res/Err err) (res/Err err))
              ((res/Ok _)
-              (match (verify-stack-flow code epc n 0 t (map) (+ (* n 4) 32))
+              (match (verify-stack-flow-wl code (list (cons epc 0)) n t (map) (+ (* n 4) 32))
                 ((res/Err err) (res/Err err))
                 ((res/Ok _) (verify-exprs (cdr es) eid bounds code n))))))))))
 
