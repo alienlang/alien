@@ -254,7 +254,7 @@
     (if (fx= j c) out
       (feature-cols z n c (fx+ j 1) (put out j (col-extract! z 0 j n c (f64-vec-make n 0.0))))))
 
-  ;; Estrin Padé [11/12] rational tanh(x): < 3.4e-16 for |x| <= 2.5, < 4.9e-15 for |x| <= 3.0 (low latency).
+  ;; Estrin Padé [11/12] rational tanh(x): <= 3.4e-16 abs vs exact tanh (<= 6 ULP vs math/tanh) for |x| < 2.5.
   (defmacro pade12-tanh (x)
     `(let* ((x# ,x) (x2# (f64* x# x#)) (x4# (f64* x2# x2#)) (x8# (f64* x4# x4#))
             (n0# (f64+ 1.0 (f64* 0.14492753623188406 x2#)))
@@ -319,28 +319,28 @@
       ((fx< i n) (row-logcosh-fast! u (fx+ i 1) n (f64-vec-set g i (pade12-tanh (f64-vec-ref u i)))))
       (t g)))
 
-  ;; Patches any tail elements with |u[i]| >= 3.0 using exact math/tanh (single sum-of-squares guard per 4 lanes).
+  ;; Patches any tail elements with |u[i]| >= 2.5 using exact math/tanh (single sum-of-squares guard per 4 lanes).
   (def- row-logcosh-patch! ((u &f64-vec) (i i64) (n i64) (g !f64-vec)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 4) n)
        (let* ((x0 (f64-vec-ref u i)) (x1 (f64-vec-ref u (fx+ i 1)))
               (x2 (f64-vec-ref u (fx+ i 2))) (x3 (f64-vec-ref u (fx+ i 3)))
               (s4 (f64+ (f64+ (f64* x0 x0) (f64* x1 x1)) (f64+ (f64* x2 x2) (f64* x3 x3)))))
-         (if (f64< s4 9.0)
+         (if (f64< s4 6.25)
            (row-logcosh-patch! u (fx+ i 4) n g)
-           (let* (((g0 !f64-vec) (if (f64< (f64* x0 x0) 9.0) g (f64-vec-set g i (math/tanh x0))))
-                  ((g1 !f64-vec) (if (f64< (f64* x1 x1) 9.0) g0 (f64-vec-set g0 (fx+ i 1) (math/tanh x1))))
-                  ((g2 !f64-vec) (if (f64< (f64* x2 x2) 9.0) g1 (f64-vec-set g1 (fx+ i 2) (math/tanh x2))))
-                  ((g3 !f64-vec) (if (f64< (f64* x3 x3) 9.0) g2 (f64-vec-set g2 (fx+ i 3) (math/tanh x3)))))
+           (let* (((g0 !f64-vec) (if (f64< (f64* x0 x0) 6.25) g (f64-vec-set g i (math/tanh x0))))
+                  ((g1 !f64-vec) (if (f64< (f64* x1 x1) 6.25) g0 (f64-vec-set g0 (fx+ i 1) (math/tanh x1))))
+                  ((g2 !f64-vec) (if (f64< (f64* x2 x2) 6.25) g1 (f64-vec-set g1 (fx+ i 2) (math/tanh x2))))
+                  ((g3 !f64-vec) (if (f64< (f64* x3 x3) 6.25) g2 (f64-vec-set g2 (fx+ i 3) (math/tanh x3)))))
              (row-logcosh-patch! u (fx+ i 4) n g3)))))
       ((fx< i n)
        (let ((x (f64-vec-ref u i)))
-         (if (f64< (f64* x x) 9.0)
+         (if (f64< (f64* x x) 6.25)
            (row-logcosh-patch! u (fx+ i 1) n g)
            (row-logcosh-patch! u (fx+ i 1) n (f64-vec-set g i (math/tanh x))))))
       (t g)))
 
-  ;; Full-accuracy logcosh pass: branchless 2-way Estrin Padé [11/12] + rare |u|>=3.0 exact math/tanh patch.
+  ;; Full-accuracy logcosh pass: branchless 2-way Estrin Padé [11/12] on |u|<2.5 + exact math/tanh patch on |u|>=2.5.
   (def- row-logcosh! ((u &f64-vec) (i i64) (n i64) (g !f64-vec)) -> !f64-vec
     (row-logcosh-patch! u i n (row-logcosh-fast! u i n g)))
 
@@ -458,7 +458,7 @@
                        (i i64) (zi i64) (s f64) (gbuf !f64-vec)) -> (r/Result FitState str)
     (if (fx>= i n) (defl-finish! cfg base j w step (f64/ s (f64 n)) gbuf)
       (let* ((u (dot-range z w zi 0 c 0.0)) (u2 (f64* u u))
-             (g (if (f64< u2 9.0) (pade12-tanh u) (math/tanh u)))
+             (g (if (f64< u2 6.25) (pade12-tanh u) (math/tanh u)))
              (d (f64- 1.0 (f64* g g))))
         (defl-logcosh! cfg base j w step z n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g)))))
 

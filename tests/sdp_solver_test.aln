@@ -511,7 +511,21 @@
     (check (and (eq (admm/sdplyapunov-status ly-b) 'optimal) (near? (admm/sdplyapunov-trace ly-b) 5.0e7 100.0)) "M3b lyap1 admm")
     (check (not (f64< (admm/sdpmaxcut-bound mc-k22) (admm/sdpmaxcut-cut-value mc-k22))) "M4 K22 strict bound")
     (check (not (f64< (admm/sdpmaxcut-bound mc-e1) (admm/sdpmaxcut-cut-value mc-e1))) "M4 edge strict bound")
+    ;; HIGH-1 GC64K regression: n=100 PSD projection must complete cleanly and fast under --gc-size 65536.
+    (let* ((a100 (fill-sym-100! (f64-vec-make 10000 0.0) 0 0 100 7))
+           (p100 (must (sc/sdp-project-psd a100 100 lim))))
+      (check (and (fx= (f64-vec-len (sc/sdppsdproj-pos p100)) 10000)
+                  (f64> (f64-vec-ref (sc/sdppsdproj-values p100) 99) 0.0)) "HIGH-1 n=100 PSD proj"))
     (fx+ (quant (admm/sdpmaxcut-bound mc-k22) 10000.0) (quant (f64- 0.0 (sc/sdpsolution-primal-obj s-lov)) 1000.0))))
+
+;; Deterministic symmetric n x n matrix builder for the n=100 GC64K PSD projection regression.
+(def- fill-sym-100! ((a !f64-vec) (i i64) (j i64) (n i64) (s i64)) -> f64-vec
+  (cond
+    ((fx>= i n) a)
+    ((fx>= j n) (fill-sym-100! a (fx+ i 1) (fx+ i 1) n s))
+    (t (let* ((s1 (fxand (fx+ (fx* (fxand s 2147483647) 1103515245) 12345) 2147483647))
+              (v (f64- (f64/ (f64 s1) 2147483648.0) 0.5)))
+         (fill-sym-100! (f64-vec-set (f64-vec-set a (fx+ (fx* i n) j) v) (fx+ (fx* j n) i) v) i (fx+ j 1) n s1)))))
 
 ;; Runs every exact analytical, duality-certified, and review-regression oracle with deterministic transcript.
 (def main () -> str
