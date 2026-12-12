@@ -4,6 +4,7 @@
 (import sat_dimacs :as d)
 (import sat_gen :as g)
 (import sat_arena :as a)
+(import sat_cdcl_kernel :as kc)
 (import sat_cdcl :as cdcl)
 (import sat_dlx :as dlx)
 (import sat_check :as k)
@@ -520,13 +521,141 @@
 (def- mk-dlx-unit-rows ((i i64) (n i64) (out (!vec i64-vec))) -> (vec i64-vec)
   (if (fx= i n) out (mk-dlx-unit-rows (fx+ i 1) n (put out i (i64-vec-make 1 i)))))
 
-;; HIGH-2, MEDIUM-1, MEDIUM-2, LOW-2, LOW-3.
+;; Builds an UNSAT n-variable FlatCnf embedding PHP(4,3) on vars 1..12 plus active 3-clauses over 13..n
+;; (used to test exact packed boundary n=1918 and unpacked fallback n=1919 with full RUP proof certification).
+(def- mk-boundary-unsat ((n i64)) -> d/FlatCnf
+  (let* ((php3 (pigeon 3)) (tail (mk-chain-3 13 n nil)))
+    (flat n (append php3 tail))))
+
+;; Appends 3-clauses (i, i+1, i+2) covering every variable in [lo..hi] so renumbering preserves all n variables.
+(def- mk-chain-3 ((i i64) (hi i64) (acc (list (list i64)))) -> (list (list i64))
+  (cond
+    ((fx> i hi) (reverse acc))
+    ((fx<= (fx+ i 2) hi) (mk-chain-3 (fx+ i 1) hi (cons (list i (fx+ i 1) (fx+ i 2)) acc)))
+    (t (mk-chain-3 (fx+ i 1) hi (cons (list (fx- hi 2) (fx- hi 1) hi) acc)))))
+
+;; Exercises the 1->0 packed-to-unpacked relayout upgrade on loaded PHP(5,4) (mixed binary + 4/5-clauses) WITH
+;; live long-clause propagation reasons on the trail (exercising unpack-clauses, unpack-watches-fwd, and
+;; forward-trail-reasons), verifies the forwarded reason still points to a valid clause, then solves to UNSAT (20).
+(def- test-packed-to-unpacked-upgrade () -> bool
+  (let* ((cnf (flat 20 (pigeon 4)))
+         (lits (d/flatcnf-lits cnf))
+         (norm (a/arena-normalize lits (len lits) 20))
+         ((m !i32-vec) (kc/cdcl-init norm 20 2000000))
+         (pk0 (i32-vec-ref m (a/h-packed)))
+         ;; Assume -1, -2, -3 (lit 259, 261, 263) so 4-clause (1 2 3 4) propagates +4 with a live long-clause reason.
+         ((m !i32-vec) (kc/cdcl-bcp (kc/cdcl-assume (kc/cdcl-assume (kc/cdcl-assume m 259) 261) 263)))
+         (why0 (i32-vec-ref m (fx+ (a/vrec (i32-vec-ref m (a/h-vb)) 4) 1)))
+         ((m !i32-vec) (a/relayout m 0 262000 0))
+         (pk1 (i32-vec-ref m (a/h-packed)))
+         (oom (i32-vec-ref m (a/h-oom)))
+         (why1 (i32-vec-ref m (fx+ (a/vrec (i32-vec-ref m (a/h-vb)) 4) 1)))
+         (sz1 (if (fx>= why1 0) (fxshr (i32-vec-ref m (fx- why1 1)) 8) 0))
+         (sent (i32-vec-ref m 256))
+         (lim (kc/make-cdcllimits 2000000 2000000 100000000 2000000))
+         ((m !i32-vec) (kc/cdcl-resume-mut m lim (i32-vec-make 0 0)))
+         (st (kc/cdcl-exit-status m)))
+    (and (fx= pk0 1) (fx= pk1 0) (fx= oom 0) (fx>= why0 0) (fx>= why1 0)
+         (fx= sz1 4) (fx= sent -1) (fx= st 20))))
+
+;; Pins forward-trail-reasons: the second PHP(5,4) row (5 6 7 8) is the live reason of +8 and moves from packed
+;; cr = cb+4 to unpacked cr = cb+6 on the 1->0 upgrade, so an unforwarded reason is caught; the forwarded clause
+;; must hold +8 (literal 272) in its watched pair and the resumed search must still refute.
+(def- test-upgrade-forwards-shifted-reason () -> bool
+  (let* ((cnf (flat 20 (pigeon 4)))
+         (lits (d/flatcnf-lits cnf))
+         (norm (a/arena-normalize lits (len lits) 20))
+         ((m !i32-vec) (kc/cdcl-init norm 20 2000000))
+         ((m !i32-vec) (kc/cdcl-bcp (kc/cdcl-assume (kc/cdcl-assume (kc/cdcl-assume m 267) 269) 271)))
+         (why0 (i32-vec-ref m (fx+ (a/vrec (i32-vec-ref m (a/h-vb)) 8) 1)))
+         (cb (i32-vec-ref m (a/h-cb)))
+         ((m !i32-vec) (a/relayout m 0 262000 0))
+         (why1 (i32-vec-ref m (fx+ (a/vrec (i32-vec-ref m (a/h-vb)) 8) 1)))
+         (ok1 (and (fx>= why1 1) (fx= (fxshr (i32-vec-ref m (fx- why1 1)) 8) 4)
+                   (or (fx= (i32-vec-ref m why1) 272) (fx= (i32-vec-ref m (fx+ why1 1)) 272))))
+         (lim (kc/make-cdcllimits 2000000 2000000 100000000 2000000))
+         ((m !i32-vec) (kc/cdcl-resume-mut m lim (i32-vec-make 0 0))))
+    (and (fx= why0 (fx+ cb 4)) (fx= why1 (fx+ cb 6)) ok1 (fx= (i32-vec-ref m (a/h-packed)) 0)
+         (fx= (kc/cdcl-exit-status m) 20))))
+
+;; Watch mode of a fresh mk-boundary-unsat arena with n variables (1 packed, 0 unpacked, -1 no arena).
+(def- packed-at ((n i64)) -> i64
+  (let* ((cnf (mk-boundary-unsat n)) (lits (d/flatcnf-lits cnf)) (norm (a/arena-normalize lits (len lits) n))
+         ((m !i32-vec) (kc/cdcl-init norm n 134217724)))
+    (if (fx= (len m) 0) -1 (i32-vec-ref m (a/h-packed)))))
+
+;; Deterministic LCG step for the near-limit formulas.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* (fxand (fxxor x (fxshr x 29)) 1073741823) 1103515245) 12345) 1152921504606846975))
+
+;; A uniformly random 3-clause over distinct variables 1..nv (rejection on repeats), prepended to acc.
+(def- rand3 ((nv i64) (x i64) (acc (list (list i64)))) -> (list (list i64))
+  (let* ((x1 (lcg x)) (x2 (lcg x1)) (x3 (lcg x2))
+         (a (fx+ 1 (fxmod (fxshr x1 16) nv))) (b (fx+ 1 (fxmod (fxshr x2 16) nv))) (c (fx+ 1 (fxmod (fxshr x3 16) nv))))
+    (if (or (fx= a b) (fx= a c) (fx= b c)) (rand3 nv x3 acc)
+      (cons (list (if (fx= (fxand x1 512) 0) a (fx- 0 a)) (if (fx= (fxand x2 512) 0) b (fx- 0 b))
+                  (if (fx= (fxand x3 512) 0) c (fx- 0 c)))
+            acc))))
+
+;; m uniformly random 3-clauses over 1..nv prepended to acc.
+(def- rand3s ((i i64) (m i64) (nv i64) (x i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= i m) acc (rand3s (fx+ i 1) m nv (lcg (fx+ (fx* x 31) i)) (rand3 nv (fx+ x (fx* i 7919)) acc))))
+
+;; k literals over distinct variables 141 + ((v + j*step) mod 59), signs from the LCG stream, prepended to acc.
+(def- pad-lits ((k i64) (v i64) (step i64) (x i64) (acc (list i64))) -> (list i64)
+  (if (fx= k 0) acc
+    (let* ((x1 (lcg x)) (var (fx+ 141 v)))
+      (pad-lits (fx- k 1) (fxmod (fx+ v step) 59) step x1 (cons (if (fx= (fxand x1 512) 0) var (fx- 0 var)) acc)))))
+
+;; m padding clauses (pure literal -200 first, then 8 distinct literals over 141..199) prepended to acc: 6 packed
+;; words each, they fill the clause region without constraining the core.
+(def- pad-clauses ((i i64) (m i64) (x i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= i m) acc
+    (let ((x1 (lcg (fx+ x (fx* i 7919)))))
+      (pad-clauses (fx+ i 1) m (lcg (fx+ x i))
+        (cons (cons -200 (pad-lits 8 (fxmod (fxshr x1 16) 59) (fx+ 1 (fxmod (fxshr x1 40) 58)) x1 nil)) acc)))))
+
+;; A 200-variable formula whose packed clause region starts exactly 4,096 words below the 262143 cap: a uniform
+;; random 3-SAT core at ratio 4.26 over 1..140 plus padding, so learning crosses the cap and upgrades mid-search.
+(def- mk-near-limit ((seed i64)) -> d/FlatCnf
+  (let* ((core (rand3s 0 596 140 seed nil))
+         (fixed (fx+ 256 (fx+ (fx* 9 402) (fx+ (fx* 13 201) 4))))
+         (npad (fx/ (fx- (fx- (fx- 262143 fixed) 4096) (fx* 596 3)) 6))
+         (pad (pad-clauses 0 npad (fx+ seed 99991) nil)))
+    (flat 200 (append core pad))))
+
+;; Live mid-search 1->0 upgrade: packed at init, unpacked after learning past the cap, expected status st and a
+;; certified answer through the public flat API as well.
+(def- test-near-limit-live-upgrade ((cnf d/FlatCnf) (st i64)) -> bool
+  (let* ((lits (d/flatcnf-lits cnf)) (norm (a/arena-normalize lits (len lits) 200))
+         ((m !i32-vec) (kc/cdcl-init norm 200 134217724))
+         (pk0 (i32-vec-ref m (a/h-packed)))
+         ((m !i32-vec) (kc/cdcl-resume-mut m (kc/make-cdcllimits 2000000 2000000 1000000000 134217724) (i32-vec-make 0 0))))
+    (and (fx= pk0 1) (fx= (i32-vec-ref m (a/h-packed)) 0) (fx= (kc/cdcl-exit-status m) st) (flat-certified cnf st))))
+
+;; Packed boundary/upgrade pins (forwarded reasons, exact n bound, cap clamp, packed odd-length DRAT deletion).
+(def- pin-tests () -> (list str)
+  (let ((f8 (flat 3 (list (list 1 2 3) (list 1 2 -3) (list 1 -2 3) (list 1 -2 -3) (list -1 2 3) (list -1 2 -3)
+                          (list -1 -2 3) (list -1 -2 -3)))))
+    (list (test (test-upgrade-forwards-shifted-reason) "cdcl: 1->0 upgrade forwards a shifted trail reason")
+          (test (and (fx= (packed-at 1918) 1) (fx= (packed-at 1919) 0)) "cdcl: packed iff n <= 1918")
+          (test (flat-certified (mk-boundary-unsat 1920) 20) "cdcl: n=1920 UNSAT certified")
+          (test (flat-certified (flat 1920 (mk-chain-3 1 1920 nil)) 10) "cdcl: n=1920 SAT certified")
+          (test (test-near-limit-live-upgrade (mk-near-limit 1) 20) "cdcl: live mid-search 1->0 upgrade near the cap (UNSAT)")
+          (test (test-near-limit-live-upgrade (mk-near-limit 6) 10) "cdcl: live mid-search 1->0 upgrade near the cap (SAT)")
+          (test (sat/sat-check-drat f8 "1 2 0\n1 0\n2 0\n0\n") "drat: packed 3-clause refutation")
+          (test (not (sat/sat-check-drat f8 "d 3 2 1 0\n1 2 0\n1 0\n2 0\n0\n"))
+                "drat: packed odd-length deletion leaves propagation"))))
+
+;; HIGH-2, MEDIUM-1, MEDIUM-2, LOW-2, LOW-3, plus packed/unpacked boundary (n=1918/1919) and 1->0 upgrade checks.
 (def- review-tests () -> (list str)
   (let* ((php4 (flat 20 (pigeon 4))) (run (sat/sat-solve-flat php4 (sat/sat-budget-default)))
          (logged (sat/sat-solve-flat php4 (full)))
          (good (flat 2 (list (list 1))))
          (grun (sat/sat-solve-flat good (sat/sat-budget-default)))
-         (empty-norm (a/arena-normalize (i32-vec-make 1 0) 1 1)))
+         (empty-norm (a/arena-normalize (i32-vec-make 1 0) 1 1))
+         (b1918 (mk-boundary-unsat 1918))
+         (b1919 (mk-boundary-unsat 1919))
+         (sat1919 (flat 1919 (mk-chain-3 1 1919 nil))))
     (list (test (match (d/drat-parse-flat "4500000 0\n" 5000000) ((r/Err _) t) (_ nil)) "drat: nv above flat-max-vars")
           (test (match (d/drat-parse-flat "1 0\n" -1) ((r/Err _) t) (_ nil)) "drat: negative nv")
           (test (match (d/drat-parse-flat "4000000 -4000000 0\n" 4000000) ((r/Ok v) (equal (len v) 3)) (_ nil)) "drat: nv at flat-max-vars")
@@ -549,6 +678,10 @@
           (test (match (sat/dimacs-parse (cat (str-repeat "c\r" 20000) "p cnf 1 1\r1 0\r"))
                   ((r/Ok c) (and (fx= (sat/cnf-nvars c) 1) (fx= (length (sat/cnf-clauses c)) 1))) (_ nil))
                 "dimacs: 20k CR-only comments parse linearly")
+          (test (flat-certified b1918 20) "cdcl: packed 2-lit/word max boundary n=1918 UNSAT certified")
+          (test (flat-certified b1919 20) "cdcl: unpacked fallback boundary n=1919 UNSAT certified")
+          (test (flat-certified sat1919 10) "cdcl: unpacked fallback boundary n=1919 SAT certified")
+          (test (test-packed-to-unpacked-upgrade) "cdcl: packed 1->0 relayout upgrade preserves validity")
           (test (equal (dlx/sat-dlx-count 2 2045 (mk-dlx-rows '((1 2044) (0) (0 1))) (cdcl/sat-default-limits))
                        (r/Ok 2))
                 "dlx: packed 13-bit column boundary c=2045")
@@ -588,6 +721,7 @@
   (let* ((checks (append (boundary-tests) (certificate-tests) (dimacs-tests) (encoder-tests) (exhaustive 0 nil)
                    (list (bench-php 3) (bench-php 4) (bench-php 5) (bench-php 6) (bench-sudoku))
                    (queens 1 nil) (graph-tests) (ramsey-tests) (random-tests)
-                   (flat-parse-tests) (flat-convert-tests) (flat-solve-tests) (trace-tests) (resource-tests) (review-tests)))
+                   (flat-parse-tests) (flat-convert-tests) (flat-solve-tests) (trace-tests) (resource-tests) (review-tests)
+                   (pin-tests)))
          (fail (failures checks nil)))
     (if (null fail) (cat "ALL_TESTS_PASSED " (str (length checks)) " checks") (cat "FAIL: " (format-sexp fail)))))
