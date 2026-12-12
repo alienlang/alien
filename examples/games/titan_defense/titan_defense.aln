@@ -400,7 +400,7 @@
                          (let* ((t0 (car ts))
                                 (tx (gcore/agtouch-x t0))
                                 (ty (gcore/agtouch-y t0)))
-                           (if (or (f64< tx 18.0) (f64< ty 96.0))
+                           (if (or (f64< tx 18.0) (not (f64< tx 342.0)) (f64< ty 96.0) (not (f64< ty 564.0)))
                              st-base
                              (try-place-turret st-base (f64->int (f64/ (f64- tx 18.0) 36.0))
                                                        (f64->int (f64/ (f64- ty 96.0) 36.0)))))

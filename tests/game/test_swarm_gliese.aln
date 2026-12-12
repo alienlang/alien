@@ -49,7 +49,11 @@
                     (let* (((sb !strbuf) (strbuf-new (len snap)))
                            ((sb !strbuf) (strbuf-push-str! sb (sub snap 0 (fx- (len snap) 1))))
                            ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte snap (fx- (len snap) 1)) 1)))
-                           (bad (strbuf-to-str sb)))
-                      (match (sg/sg-restore bad)
-                        ((r/Err rc) (if (fx= rc -7) 0 9))
-                        ((r/Ok _) 10)))))))))))))))
+                           (bad (strbuf-to-str sb))
+                           (bad-sc (gcore/ag-encode-agst (sg/sg-schema-hash) 0 2147483648 0 0 0 0 (sg/sg-fixed-dt-us) 0 ""
+                                                         (gcore/ag-agst-body snap))))
+                      (if (not (r/err-p (sg/sg-restore bad-sc)))
+                        11
+                        (match (sg/sg-restore bad)
+                          ((r/Err rc) (if (fx= rc -7) 0 9))
+                          ((r/Ok _) 10))))))))))))))))

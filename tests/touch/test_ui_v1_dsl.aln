@@ -6,6 +6,7 @@
 (import touch.codec :as cod)
 (import touch.dsl :as d)
 (import touch.proto_ids :as p)
+(import touch.reconcile_props :as rprops)
 (import touch.ui :as ui)
 (import result :as res)
 
@@ -14,6 +15,27 @@
   (if ok 0 (progn (error (cat "FAIL: " msg)) 1)))
 
 ;; Verify one pinch-translate-delta golden vector across all 7 output fields.
+;; Builds a descending PropI32 list of length n to stress O(1)-stack tail-recursive sorting.
+(def- mk-rev-props-i32 ((i i64) (acc (list ui/PropI32))) -> (list ui/PropI32)
+  (if (fx<= i 0) acc (mk-rev-props-i32 (fx- i 1) (cons (ui/make-propi32 i i) acc))))
+
+;; Verifies reconcile_props preserves earlier-duplicate precedence and stays O(1)-stack on Wasm32.
+(def- check-reconcile-props-o1 () -> i64
+  (let* ((dups (list (ui/make-propi32 5 111) (ui/make-propi32 2 222) (ui/make-propi32 5 999)))
+         (sd (rprops/sort-props-i32 dups))
+         (deep (rprops/sort-props-i32 (mk-rev-props-i32 1000 nil)))
+         (kept (rprops/keep-props-i32 deep))
+         (bdups (list (ui/make-eventbind 3 10) (ui/make-eventbind 1 0) (ui/make-eventbind 3 20)))
+         (sb (rprops/sort-binds bdups)))
+    (check (and (fx= (len sd) 2)
+                (fx= (ui/propi32-prop-id (car sd)) 2)
+                (fx= (ui/propi32-val (car (cdr sd))) 111)
+                (fx= (len deep) 1000)
+                (fx= (len kept) 1000)
+                (fx= (len sb) 1)
+                (fx= (ui/eventbind-handler-id (car sb)) 10))
+           "reconcile_props O(1)-stack sort/keep & earlier-duplicate precedence")))
+
 (def- check-pinch ((name str) (t0x i64) (t0y i64) (s0 i64) (rot0 i64)
                    (scale-q8 i64) (min-s i64) (max-s i64)
                    (f0x i64) (f0y i64) (dfx i64) (dfy i64)
@@ -402,7 +424,8 @@
                   (match (cod/decode-amev-profile (p/AM-PROFILE-WAVE3-V1) wire-ok) ((res/Err _) t) (_ nil))
                   (match (cod/encode-amev-profile (p/AM-PROFILE-UI-V1) p-bad5) ((res/Err _) t) (_ nil))
                   (match (cod/encode-amev-profile (p/AM-PROFILE-UI-V1) p-badtid) ((res/Err _) t) (_ nil)))
-             "w26d pure codec AM_EV_LIFECYCLE parity with C11"))
+             "w26d pure codec AM_EV_LIFECYCLE parity with C11")
+      (check-reconcile-props-o1))
     (print "[PASS] lib/touch/dsl.aln: all 13 pinch_translate_delta, 5 rgba, pinch-fx, pan-v & fluent builders")
     (print "[PASS] pure engine AM_PROFILE_UI_V1 render, sheet height & AM_EFF_NATIVE parity")
     (print "[PASS] pure engine §3.1 FULL_RESET OOM guard & am_rt_mk_str/am_rt_mk_vnode admission precedence")

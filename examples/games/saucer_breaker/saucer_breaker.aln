@@ -187,7 +187,10 @@
           (make-sbstate (i32-vec-set sc 20 (fx+ cnt 1)) fb1 (sbstate-params st) (sbstate-bricks st) (sbstate-pcols st))))))
 
   (def- find-dead-part ((fb f64-vec) (i i64)) -> i64
-    (if (fx>= i 24) -1 (if (not (f64> (f64-vec-ref fb (fx+ 46 (fx* i 6))) 0.0)) i (find-dead-part fb (fx+ i 1)))))
+    (cond
+      ((fx>= i 24) -1)
+      ((not (f64> (f64-vec-ref fb (fx+ 46 (fx* i 6))) 0.0)) i)
+      (t (find-dead-part fb (fx+ i 1)))))
 
   (def- spawn-burst ((st SbState) (x f64) (y f64) (rgba i64) (k i64)) -> SbState
     (if (fx<= k 0) st
@@ -280,7 +283,7 @@
                     (not (f64> (f64- sx half-w) (f64+ dx 10.0)))
                     (not (f64> (f64- dy 10.0) 568.0))
                     (not (f64> 552.0 (f64+ dy 10.0))))
-               (let* ((kint (f64->int kind)) (params (sbstate-params st)) (bspd (f64-vec-ref params 0))
+               (let* ((kint (f64->int (gcore/ag-f64-clamp kind 0.0 4.0))) (params (sbstate-params st)) (bspd (f64-vec-ref params 0))
                       (fb1 (f64-vec-set fb b 0.0))
                       (fb2 (cond
                              ((fx= kint 1) (f64-vec-set fb1 3 (f64-vec-ref params 9)))
@@ -301,34 +304,55 @@
 
   ;; Test orb slot `orb-b` against all 48 bricks; mutates SbState on first hit and stops.
   (def- hit-bricks ((st SbState) (orb-b i64) (i i64) (br f64) (overdrive bool)) -> SbState
-    (if (fx>= i 48) st
+    (if (fx>= i 48)
+      st
       (let ((hp (u8-vec-ref (sbstate-bricks st) i)))
-        (if (fx<= hp 0) (hit-bricks st orb-b (fx+ i 1) br overdrive)
-          (let* ((r (fx/ i 8)) (c (fxmod i 8)) (bx (brick-x c)) (by (brick-y r))
-                 (fb (sbstate-fb st)) (ox (f64-vec-ref fb (fx+ orb-b 1))) (oy (f64-vec-ref fb (fx+ orb-b 2)))
+        (if (fx<= hp 0)
+          (hit-bricks st orb-b (fx+ i 1) br overdrive)
+          (let* ((r (fx/ i 8))
+                 (c (fxmod i 8))
+                 (bx (brick-x c))
+                 (by (brick-y r))
+                 (fb (sbstate-fb st))
+                 (ox (f64-vec-ref fb (fx+ orb-b 1)))
+                 (oy (f64-vec-ref fb (fx+ orb-b 2)))
                  (qx (gcore/ag-f64-clamp ox bx (f64+ bx 38.0)))
                  (qy (gcore/ag-f64-clamp oy by (f64+ by 20.0)))
-                 (dx (f64- ox qx)) (dy (f64- oy qy))
+                 (dx (f64- ox qx))
+                 (dy (f64- oy qy))
                  (d2 (f64+ (f64* dx dx) (f64* dy dy))))
             (if (f64> d2 (f64* br br))
               (hit-bricks st orb-b (fx+ i 1) br overdrive)
               (let* ((d (gcore/ag-safe-sqrt d2))
                      (out-p (f64> d 1.0e-6))
-                     (dl (f64- ox bx)) (dr (f64- (f64+ bx 38.0) ox))
-                     (dtop (f64- oy by)) (db (f64- (f64+ by 20.0) oy))
-                     (mx (if (f64< dl dr) dl dr)) (my (if (f64< dtop db) dtop db))
-                     (nx (if out-p (gcore/ag-clean-f64 (gcore/ag-safe-div dx d))
-                           (if (f64< mx my) (if (f64< dl dr) -1.0 1.0) 0.0)))
-                     (ny (if out-p (gcore/ag-clean-f64 (gcore/ag-safe-div dy d))
-                           (if (f64< mx my) 0.0 (if (f64< dtop db) -1.0 1.0))))
+                     (dl (f64- ox bx))
+                     (dr (f64- (f64+ bx 38.0) ox))
+                     (dtop (f64- oy by))
+                     (db (f64- (f64+ by 20.0) oy))
+                     (mx (if (f64< dl dr) dl dr))
+                     (my (if (f64< dtop db) dtop db))
+                     (nx
+                       (cond
+                         (out-p (gcore/ag-clean-f64 (gcore/ag-safe-div dx d)))
+                         ((f64< mx my) (if (f64< dl dr) -1.0 1.0))
+                         (t 0.0)))
+                     (ny
+                       (cond
+                         (out-p (gcore/ag-clean-f64 (gcore/ag-safe-div dy d)))
+                         ((f64< mx my) 0.0)
+                         ((f64< dtop db) -1.0)
+                         (t 1.0)))
                      (pen (if out-p (gcore/ag-clean-f64 (f64- br d))
                             (gcore/ag-clean-f64 (f64+ br (if (f64< mx my) mx my)))))
-                     (ovx (f64-vec-ref fb (fx+ orb-b 3))) (ovy (f64-vec-ref fb (fx+ orb-b 4)))
+                     (ovx (f64-vec-ref fb (fx+ orb-b 3)))
+                     (ovy (f64-vec-ref fb (fx+ orb-b 4)))
                      (dot (f64+ (f64* ovx nx) (f64* ovy ny)))
                      (rvx (if (f64< dot 0.0) (gcore/ag-clean-f64 (f64- ovx (f64* 2.0 (f64* dot nx)))) (gcore/ag-clean-f64 ovx)))
                      (rvy (if (f64< dot 0.0) (gcore/ag-clean-f64 (f64- ovy (f64* 2.0 (f64* dot ny)))) (gcore/ag-clean-f64 ovy)))
                      (nhp (if overdrive 0 (fx- hp 1)))
-                     (sc (sbstate-sc st)) (params (sbstate-params st)) (wid (i32-vec-ref sc 2))
+                     (sc (sbstate-sc st))
+                     (params (sbstate-params st))
+                     (wid (i32-vec-ref sc 2))
                      (ncb (let ((cb (i32-vec-ref sc 7))) (if (fx< cb 8) (fx+ cb 1) 8)))
                      (nhcb (if (fx> ncb (i32-vec-ref sc 8)) ncb (i32-vec-ref sc 8)))
                      (pts (f64->int (f64* (gcore/ag-i64->f64 (fx* (if (fx= nhp 0) 100 40) ncb)) (f64-vec-ref params 6))))
@@ -340,7 +364,8 @@
                             (fx+ orb-b 5) 1.0) 5 (f64-vec-ref params 14)))
                      (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc
                             1 (u32->i32 (fx+ (u32-at sc 1) pts))) 7 ncb) 8 nhcb) 9 (u32->i32 (fx+ (u32-at sc 9) 1))))
-                     (cx (f64+ bx 19.0)) (cy (f64+ by 10.0))
+                     (cx (f64+ bx 19.0))
+                     (cy (f64+ by 10.0))
                      (st1 (spawn-burst (make-sbstate sc1 fb1 params (u8-vec-set (sbstate-bricks st) i nhp) (sbstate-pcols st))
                                        cx cy (gworld/world-brick-color wid r) (if (fx= nhp 0) 6 3)))
                      (r2 (gcore/ag-rng-next (u32-at (sbstate-sc st1) 4)))
@@ -414,13 +439,16 @@
     (if (fx>= i 4) acc (count-active-orbs fb (fx+ i 1) (if (f64> (f64-vec-ref fb (fx+ 6 (fx* i 6))) 0.0) (fx+ acc 1) acc))))
 
   (def- pointer-target-x ((in gcore/AgInput)) -> f64
-    (let ((vw (gcore/ag-i64->f64 (gcore/aginput-vw in))) (ts (gcore/aginput-touches in)))
-      (if (not (null ts))
-        (let ((t0 (car ts)))
-          (if (fx<= (gcore/agtouch-phase t0) 1)
-            (gcore/ag-f64-clamp (f64* (gcore/ag-safe-div (gcore/agtouch-x t0) vw) 360.0) 0.0 360.0) -1.0))
-        (if (not (fx= (fxand (gcore/aginput-ptr-flags in) 1) 0))
-          (gcore/ag-f64-clamp (f64* (gcore/ag-safe-div (gcore/aginput-ptr-x in) vw) 360.0) 0.0 360.0) -1.0))))
+    (let ((vw (gcore/ag-i64->f64 (gcore/aginput-vw in)))
+          (ts (gcore/aginput-touches in)))
+      (cond
+        ((not (null ts))
+         (let ((t0 (car ts)))
+           (if (fx<= (gcore/agtouch-phase t0) 1)
+             (gcore/ag-f64-clamp (f64* (gcore/ag-safe-div (gcore/agtouch-x t0) vw) 360.0) 0.0 360.0) -1.0)))
+        ((not (fx= (fxand (gcore/aginput-ptr-flags in) 1) 0))
+         (gcore/ag-f64-clamp (f64* (gcore/ag-safe-div (gcore/aginput-ptr-x in) vw) 360.0) 0.0 360.0))
+        (t -1.0))))
 
   (def- touch-action? ((ts (list gcore/AgTouch))) -> bool
     (if (null ts) nil
@@ -524,26 +552,30 @@
       (make-sbstate sc1 (sbstate-fb st) (sbstate-params st) (sbstate-bricks st) (sbstate-pcols st))))
 
   (def- step-with-parsed ((st SbState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride)) (dt-us i64)) -> (pair i64 SbState)
-    (let* ((sc (sbstate-sc st)) (crem (i32-vec-ref sc 14))
+    (let* ((sc (sbstate-sc st))
+           (crem (i32-vec-ref sc 14))
            (single (if (gcore/aginput-single-tick in) 1 0))
-           (fdt (sb-fixed-dt-us)) (msub (gstep/ag-max-substeps)))
-      (if (fx> crem 0)
-        (let ((rc (gstep/ag-step-return-code crem single dt-us 1)))
-          (if (fx< rc 0) (cons rc st)
-            (cons rc (with-sched (step-one-tick st (gcore/ag-agin-continuation in) ov-opt (gcore/aginput-keep-sfx in))
-                                 (i32-vec-ref sc 13) (fx- crem 1) 0 (fxand (fx+ (u32-at sc 16) 1) 4294967295) nil))))
-        (if (not (gstep/ag-valid-dt? dt-us)) (cons (gcore/ag-err-bad-input) st)
-          (let* ((steps (gstep/ag-step-count (i32-vec-ref sc 13) dt-us fdt msub))
-                 (naccum (gstep/ag-next-accum (i32-vec-ref sc 13) dt-us fdt msub))
-                 (rc (gstep/ag-step-return-code 0 single dt-us steps)))
-            (cond
-              ((fx< rc 0) (cons rc st))
-              ((fx= steps 0)
-               (cons 0 (with-sched st naccum 0 (gstep/ag-latch-edges (i32-vec-ref sc 15) (gcore/aginput-keys-pressed in)) (u32-at sc 16) t)))
-              ((fx= single 1)
-               (cons rc (with-sched (step-one-tick st in ov-opt nil) naccum (fx- steps 1) 0 (fxand (fx+ (u32-at sc 16) 1) 4294967295) nil)))
-              (t
-               (cons rc (with-sched (run-multistep st in ov-opt 0 steps) naccum 0 0 (fxand (fx+ (u32-at sc 16) 1) 4294967295) nil)))))))))
+           (fdt (sb-fixed-dt-us))
+           (msub (gstep/ag-max-substeps)))
+      (cond
+        ((fx> crem 0)
+         (let ((rc (gstep/ag-step-return-code crem single dt-us 1)))
+           (if (fx< rc 0) (cons rc st)
+             (cons rc (with-sched (step-one-tick st (gcore/ag-agin-continuation in) ov-opt (gcore/aginput-keep-sfx in))
+                                  (i32-vec-ref sc 13) (fx- crem 1) 0 (fxand (fx+ (u32-at sc 16) 1) 4294967295) nil)))))
+        ((not (gstep/ag-valid-dt? dt-us)) (cons (gcore/ag-err-bad-input) st))
+        (t
+         (let* ((steps (gstep/ag-step-count (i32-vec-ref sc 13) dt-us fdt msub))
+                (naccum (gstep/ag-next-accum (i32-vec-ref sc 13) dt-us fdt msub))
+                (rc (gstep/ag-step-return-code 0 single dt-us steps)))
+           (cond
+             ((fx< rc 0) (cons rc st))
+             ((fx= steps 0)
+              (cons 0 (with-sched st naccum 0 (gstep/ag-latch-edges (i32-vec-ref sc 15) (gcore/aginput-keys-pressed in)) (u32-at sc 16) t)))
+             ((fx= single 1)
+              (cons rc (with-sched (step-one-tick st in ov-opt nil) naccum (fx- steps 1) 0 (fxand (fx+ (u32-at sc 16) 1) 4294967295) nil)))
+             (t
+              (cons rc (with-sched (run-multistep st in ov-opt 0 steps) naccum 0 0 (fxand (fx+ (u32-at sc 16) 1) 4294967295) nil)))))))))
 
   (def sb-step ((st SbState) (in-bytes str) (ovr-bytes str) (dt-us i64)) -> (pair i64 SbState)
     (match (gcore/ag-parse-agin in-bytes)
@@ -574,7 +606,7 @@
 
   (def- emit-drops ((db gdraw/AgDrawBuf) (fb f64-vec) (i i64)) -> gdraw/AgDrawBuf
     (if (fx>= i 4) db
-      (let* ((b (fx+ 30 (fx* i 4))) (k (f64->int (f64-vec-ref fb b))))
+      (let* ((b (fx+ 30 (fx* i 4))) (k (f64->int (gcore/ag-f64-clamp (f64-vec-ref fb b) 0.0 4.0))))
         (if (fx<= k 0) (emit-drops db fb (fx+ i 1))
           (let ((dx (f64-vec-ref fb (fx+ b 1))) (dy (f64-vec-ref fb (fx+ b 2)))
                 (col (cond ((fx= k 1) 769049599) ((fx= k 2) 4121044479) ((fx= k 3) 1592448255) (t 3846012927)))
@@ -745,7 +777,11 @@
                              14 (gcore/agsnapshotheader-catchup-rem hdr)) 15 (gcore/agsnapshotheader-pending-edges hdr))
                              16 (u32->i32 (gcore/agsnapshotheader-commit-seq hdr))) 17 (u32->i32 mgen)) 18 has-agov))
                       (pcols (read-i32-arr body 1032 0 24 0 (i32-vec-make 24 0))))
-                 (if (or (fx> (i32-vec-ref sc1 2) 5) (fx> (i32-vec-ref sc1 5) 99) (fx> (i32-vec-ref sc1 6) 4) (fx> (i32-vec-ref sc1 7) 8) (fx> (i32-vec-ref sc1 10) 600)
+                 (if (or (fx< (i32-vec-ref sc1 2) 0) (fx> (i32-vec-ref sc1 2) 5)
+                         (fx< (i32-vec-ref sc1 5) 0) (fx> (i32-vec-ref sc1 5) 99)
+                         (fx< (i32-vec-ref sc1 6) 0) (fx> (i32-vec-ref sc1 6) 4)
+                         (fx< (i32-vec-ref sc1 7) 0) (fx> (i32-vec-ref sc1 7) 8)
+                         (fx< (i32-vec-ref sc1 10) 0) (fx> (i32-vec-ref sc1 10) 600)
                          (fx<= (i32-vec-ref sc1 11) 0) (fx> (i32-vec-ref sc1 11) 8192) (fx<= (i32-vec-ref sc1 12) 0) (fx> (i32-vec-ref sc1 12) 8192))
                    (r/Err (gcore/ag-err-bad-input))
                    (let ((fb1 (read-f64-into body 40 0 6 0 (f64-vec-make 238 0.0))))
