@@ -262,30 +262,35 @@
                      (emitstate-with-ncaps (emitstate-with-caps es (cons nm (emitstate-caps es))) (fx+ id 1))
                      (put (emitstate-cap-map es) nm id)))))))
 
-  ;; Counts direct rule reference in-degrees across an expression list.
-  (def- count-refs-list ((xs (list syn/PegExpr)) (rmap (map str i64)) (ind i32-vec)) -> i32-vec
-    (if (null xs) ind (count-refs-list (cdr xs) rmap (count-refs-expr (car xs) rmap ind))))
+  ;; Prepends all elements of xs onto wl (order does not affect reference counts).
+  (def- push-exprs ((xs (list syn/PegExpr)) (wl (list syn/PegExpr))) -> (list syn/PegExpr)
+    (if (null xs) wl (push-exprs (cdr xs) (cons (car xs) wl))))
 
-  ;; Counts direct rule references within an expression to identify single-call-site rules.
-  (def- count-refs-expr ((e syn/PegExpr) (rmap (map str i64)) (ind i32-vec)) -> i32-vec
-    (match e
-      ((syn/PRef nm)
-       (let ((idx (map-get-or rmap nm -1)))
-         (if (fx>= idx 0) (i32-vec-set ind idx (fx+ (i32-vec-ref ind idx) 1)) ind)))
-      ((syn/PSeq xs) (count-refs-list xs rmap ind))
-      ((syn/PChoice xs) (count-refs-list xs rmap ind))
-      ((syn/PStar x) (count-refs-expr x rmap ind))
-      ((syn/PPlus x) (count-refs-expr x rmap ind))
-      ((syn/POpt x) (count-refs-expr x rmap ind))
-      ((syn/PAnd x) (count-refs-expr x rmap ind))
-      ((syn/PNot x) (count-refs-expr x rmap ind))
-      ((syn/PCap _ x) (count-refs-expr x rmap ind))
-      (_ ind)))
+  ;; Iteratively counts direct rule references across worklist wl (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- count-refs-wl ((wl (list syn/PegExpr)) (rmap (map str i64)) (ind i32-vec)) -> i32-vec
+    (if (null wl)
+      ind
+      (let ((rest (cdr wl)))
+        (match (car wl)
+          ((syn/PRef nm)
+           (let ((idx (map-get-or rmap nm -1)))
+             (count-refs-wl rest rmap
+               (if (fx>= idx 0) (i32-vec-set ind idx (fx+ (i32-vec-ref ind idx) 1)) ind))))
+          ((syn/PSeq xs) (count-refs-wl (push-exprs xs rest) rmap ind))
+          ((syn/PChoice xs) (count-refs-wl (push-exprs xs rest) rmap ind))
+          ((syn/PStar x) (count-refs-wl (cons x rest) rmap ind))
+          ((syn/PPlus x) (count-refs-wl (cons x rest) rmap ind))
+          ((syn/POpt x) (count-refs-wl (cons x rest) rmap ind))
+          ((syn/PAnd x) (count-refs-wl (cons x rest) rmap ind))
+          ((syn/PNot x) (count-refs-wl (cons x rest) rmap ind))
+          ((syn/PCap _ x) (count-refs-wl (cons x rest) rmap ind))
+          (_ (count-refs-wl rest rmap ind))))))
 
   ;; Accumulates reference counts across all rules in the grammar.
   (def- compute-indeg ((rules (vec syn/PegRule)) (i i64) (n i64) (rmap (map str i64)) (ind i32-vec)) -> i32-vec
     (if (fx>= i n) ind
-      (compute-indeg rules (fx+ i 1) n rmap (count-refs-expr (syn/pegrule-expr (vec-ref rules i)) rmap ind))))
+      (compute-indeg rules (fx+ i 1) n rmap
+        (count-refs-wl (list (syn/pegrule-expr (vec-ref rules i))) rmap ind))))
 
   ;; Marks pure leaf rules (no refs, no cuts) safe to inline at call sites (size <= 8 multi-use or <= 32 single-use).
   (def- compute-inlineable ((rules (vec syn/PegRule)) (lr i32-vec) (indeg i32-vec) (cap-mode sym) (opt bool)
@@ -319,20 +324,26 @@
                   (lp (intern-label (cdr sp) (if (and (fx> (len lbl) 0) (fx<= (len lbl) 256)) lbl (syn/bset-format bits)))))
              (emit-op (cdr lp) (op-set) (car sp) (car lp)))))))
 
-  ;; Emits a Star repetition (optimizing [class]* and 'c'* into single-instruction OP_SPAN).
-  (def- compile-star ((e syn/PegExpr) (ctx CompileCtx) (es EmitState)) -> EmitState
-    (if (compilectx-opt ctx)
-      (match e
-        ((syn/PClass bits _) (let ((sp (intern-set es bits))) (emit-op (cdr sp) (op-span) (car sp) 0)))
-        ((syn/PLit s)
-         (if (fx= (len s) 1)
-           (let ((sp (intern-set es (syn/bset-single (byte s 0))))) (emit-op (cdr sp) (op-span) (car sp) 0))
-           (compile-star-gen e ctx es)))
-        (_ (compile-star-gen e ctx es)))
-      (compile-star-gen e ctx es)))
+  ;; Explicit continuation frames for O(1)-stack iterative PegExpr bytecode lowering on Wasm32 --wasm-no-tail-call.
+  (data CompileTask
+    (CTExpr (e syn/PegExpr))
+    (CTSeq (xs (list syn/PegExpr)))
+    (CTChoiceArm (xs (list syn/PegExpr)) (sufs (list (pair bool i32-vec))) (end-patches (list i64)))
+    (CTChoiceDisjDone (p-pc i64) (xs (list syn/PegExpr)) (sufs (list (pair bool i32-vec))) (end-patches (list i64)))
+    (CTChoiceStdDone (ch-pc i64) (p-pc i64) (xs (list syn/PegExpr)) (sufs (list (pair bool i32-vec))) (end-patches (list i64)))
+    (CTChoiceLastCutDone (ch-pc i64) (end-patches (list i64)))
+    (CTPatchAll (end-patches (list i64)))
+    (CTStar (e syn/PegExpr))
+    (CTStarDone (ch-pc i64) (body-pc i64))
+    (CTStarPeekDone (p1-pc i64) (ch-pc i64) (body-pc i64) (sb i64) (sid i64))
+    (CTOptDone (ch-pc i64) (p-pc i64))
+    (CTAndDone (ch-pc i64))
+    (CTNotDone (ch-pc i64))
+    (CTCloseCap (cid i64)))
 
-  ;; General LPEG Choice + PartialCommit loop for `e*`, with FIRST-set entry and exit peek guards when sound.
-  (def- compile-star-gen ((e syn/PegExpr) (ctx CompileCtx) (es EmitState)) -> EmitState
+  ;; General LPEG Choice + PartialCommit prologue for `e*`, pushing body + completion frame onto rest.
+  (def- step-star-gen ((e syn/PegExpr) (ctx CompileCtx) (es EmitState)
+                       (rest (list CompileTask))) -> (values (list CompileTask) EmitState)
     (let* ((vg (compilectx-vg ctx))
            (nul (syn/validatedgrammar-nullable vg))
            (fsets (syn/validatedgrammar-first-sets vg))
@@ -345,10 +356,8 @@
       (if (not use-peek)
         (let* ((ch-pc (emitstate-pc es))
                (es1 (emit-op es (op-choice) 0 1))
-               (body-pc (emitstate-pc es1))
-               (es2 (compile-expr e ctx es1))
-               (es3 (emit-op es2 (op-partial-commit) body-pc 0)))
-          (patch-a es3 ch-pc (emitstate-pc es3)))
+               (body-pc (emitstate-pc es1)))
+          (values (cons (CTExpr e) (cons (CTStarDone ch-pc body-pc) rest)) es1))
         (let* ((sb (syn/bset-singleton-byte f1))
                (sp (if (fx>= sb 0) (cons -1 es) (intern-set es f1)))
                (sid (car sp)) (es0 (cdr sp))
@@ -356,48 +365,42 @@
                (es1 (if (fx>= sb 0) (emit-op es0 (op-peek-char) sb 0) (emit-op es0 (op-peek-set) sid 0)))
                (ch-pc (emitstate-pc es1))
                (es2 (emit-op es1 (op-choice) 0 1))
-               (body-pc (emitstate-pc es2))
-               (es3 (compile-expr e ctx es2))
-               (p2-pc (emitstate-pc es3))
-               (es4 (if (fx>= sb 0) (emit-op es3 (op-peek-char) sb 0) (emit-op es3 (op-peek-set) sid 0)))
-               (es5 (emit-op es4 (op-partial-commit) body-pc 0))
-               (cm-pc (emitstate-pc es5))
-               (es6 (emit-op es5 (op-commit) 0 0))
-               (done-pc (emitstate-pc es6)))
-          (patch-a (patch-b (patch-a (patch-b es6 p1-pc done-pc) ch-pc done-pc) p2-pc cm-pc) cm-pc done-pc)))))
+               (body-pc (emitstate-pc es2)))
+          (values (cons (CTExpr e) (cons (CTStarPeekDone p1-pc ch-pc body-pc sb sid) rest)) es2)))))
 
-  ;; Emits a Plus repetition (optimizing [class]+ and 'c'+ into single-instruction OP_SPAN_PLUS).
-  (def- compile-plus ((e syn/PegExpr) (ctx CompileCtx) (es EmitState)) -> EmitState
+  ;; Steps a Star repetition (optimizing [class]* and 'c'* into single-instruction OP_SPAN).
+  (def- step-star ((e syn/PegExpr) (ctx CompileCtx) (es EmitState)
+                   (rest (list CompileTask))) -> (values (list CompileTask) EmitState)
+    (if (compilectx-opt ctx)
+      (match e
+        ((syn/PClass bits _) (let ((sp (intern-set es bits))) (values rest (emit-op (cdr sp) (op-span) (car sp) 0))))
+        ((syn/PLit s)
+         (if (fx= (len s) 1)
+           (let ((sp (intern-set es (syn/bset-single (byte s 0))))) (values rest (emit-op (cdr sp) (op-span) (car sp) 0)))
+           (step-star-gen e ctx es rest)))
+        (_ (step-star-gen e ctx es rest)))
+      (step-star-gen e ctx es rest)))
+
+  ;; Steps a Plus repetition (optimizing [class]+ and 'c'+ into OP_SPAN_PLUS; else e followed by e*).
+  (def- step-plus ((e syn/PegExpr) (ctx CompileCtx) (es EmitState)
+                   (rest (list CompileTask))) -> (values (list CompileTask) EmitState)
     (if (compilectx-opt ctx)
       (match e
         ((syn/PClass bits lbl)
          (let* ((sp (intern-set es bits))
                 (lp (intern-label (cdr sp) (if (and (fx> (len lbl) 0) (fx<= (len lbl) 256)) lbl (syn/bset-format bits)))))
-           (emit-op (cdr lp) (op-span-plus) (car sp) (car lp))))
+           (values rest (emit-op (cdr lp) (op-span-plus) (car sp) (car lp)))))
         ((syn/PLit s)
          (if (fx= (len s) 1)
            (let* ((b (byte s 0)) (sp (intern-set es (syn/bset-single b))))
-             (emit-op (cdr sp) (op-span-plus) (car sp) (fx- -2 b)))
-           (compile-star e ctx (compile-expr e ctx es))))
-        (_ (compile-star e ctx (compile-expr e ctx es))))
-      (compile-star e ctx (compile-expr e ctx es))))
+             (values rest (emit-op (cdr sp) (op-span-plus) (car sp) (fx- -2 b))))
+           (values (cons (CTExpr e) (cons (CTStar e) rest)) es)))
+        (_ (values (cons (CTExpr e) (cons (CTStar e) rest)) es)))
+      (values (cons (CTExpr e) (cons (CTStar e) rest)) es)))
 
-  ;; Emits an Optional `e?` (optimizing single byte/class into zero-frame OP_TEST_* and general `e?` with peek guard).
-  (def- compile-opt ((e syn/PegExpr) (ctx CompileCtx) (es EmitState)) -> EmitState
-    (if (compilectx-opt ctx)
-      (match e
-        ((syn/PLit s)
-         (if (fx= (len s) 1)
-           (let ((pc (emitstate-pc es))) (emit-op es (op-test-char) (byte s 0) (fx+ pc 3)))
-           (compile-opt-gen e ctx es)))
-        ((syn/PClass bits _)
-         (let* ((sp (intern-set es bits)) (pc (emitstate-pc (cdr sp))))
-           (emit-op (cdr sp) (op-test-set) (car sp) (fx+ pc 3))))
-        (_ (compile-opt-gen e ctx es)))
-      (compile-opt-gen e ctx es)))
-
-  ;; General Choice + Commit lowering for `e?`, guarded by a FIRST-set peek when statically sound.
-  (def- compile-opt-gen ((e syn/PegExpr) (ctx CompileCtx) (es EmitState)) -> EmitState
+  ;; General Choice + Commit prologue for `e?`, guarded by a FIRST-set peek when statically sound.
+  (def- step-opt-gen ((e syn/PegExpr) (ctx CompileCtx) (es EmitState)
+                      (rest (list CompileTask))) -> (values (list CompileTask) EmitState)
     (let* ((vg (compilectx-vg ctx))
            (nul (syn/validatedgrammar-nullable vg))
            (fsets (syn/validatedgrammar-first-sets vg))
@@ -413,13 +416,23 @@
                   ((fx>= sb 0) (emit-op es (op-peek-char) sb 0))
                   (t (let ((sp (intern-set es f1))) (emit-op (cdr sp) (op-peek-set) (car sp) 0)))))
            (ch-pc (emitstate-pc es0))
-           (es1 (emit-op es0 (op-choice) 0 1))
-           (es2 (compile-expr e ctx es1))
-           (cm-pc (emitstate-pc es2))
-           (es3 (emit-op es2 (op-commit) 0 0))
-           (end-pc (emitstate-pc es3))
-           (es4 (patch-a (patch-a es3 ch-pc end-pc) cm-pc end-pc)))
-      (if use-peek (patch-b es4 p-pc end-pc) es4)))
+           (es1 (emit-op es0 (op-choice) 0 1)))
+      (values (cons (CTExpr e) (cons (CTOptDone ch-pc p-pc) rest)) es1)))
+
+  ;; Steps an Optional `e?` (optimizing single byte/class into zero-frame OP_TEST_*).
+  (def- step-opt ((e syn/PegExpr) (ctx CompileCtx) (es EmitState)
+                  (rest (list CompileTask))) -> (values (list CompileTask) EmitState)
+    (if (compilectx-opt ctx)
+      (match e
+        ((syn/PLit s)
+         (if (fx= (len s) 1)
+           (let ((pc (emitstate-pc es))) (values rest (emit-op es (op-test-char) (byte s 0) (fx+ pc 3))))
+           (step-opt-gen e ctx es rest)))
+        ((syn/PClass bits _)
+         (let* ((sp (intern-set es bits)) (pc (emitstate-pc (cdr sp))))
+           (values rest (emit-op (cdr sp) (op-test-set) (car sp) (fx+ pc 3)))))
+        (_ (step-opt-gen e ctx es rest)))
+      (step-opt-gen e ctx es rest)))
 
   ;; Precomputes per-arm suffix (nullable . first-set) for a PChoice list in one O(K) reverse pass.
   (def- choice-suffix-info ((rev-xs (list syn/PegExpr)) (nul i32-vec) (fsets i32-vec) (rmap (map str i64))
@@ -438,27 +451,21 @@
   (def- patch-all-a ((es EmitState) (pcs (list i64)) (target i64)) -> EmitState
     (if (null pcs) es (patch-all-a (patch-a es (car pcs) target) (cdr pcs) target)))
 
-  ;; Tail-recursively lowers ordered choice arms using precomputed suffix info, O(K) time and O(1) stack.
-  (def- compile-choice-loop ((xs (list syn/PegExpr)) (sufs (list (pair bool i32-vec))) (ctx CompileCtx)
-                             (es EmitState) (end-patches (list i64))) -> EmitState
+  ;; Steps one ordered choice arm using precomputed suffix info, pushing body + completion frame onto rest.
+  (def- step-choice-arm ((xs (list syn/PegExpr)) (sufs (list (pair bool i32-vec))) (end-patches (list i64))
+                         (ctx CompileCtx) (es EmitState)
+                         (rest (list CompileTask))) -> (values (list CompileTask) EmitState)
     (cond
-      ((or (null xs) (not (null (emitstate-err es)))) (patch-all-a es end-patches (emitstate-pc es)))
+      ((null xs) (values rest (patch-all-a es end-patches (emitstate-pc es))))
       ((null (cdr xs))
        (let ((last-e (car xs)))
          (if (syn/expr-has-cut? last-e)
-           ;; Guard last choice arm containing `^` with its own ALT frame so cuts never leak to an enclosing choice.
            (let* ((ch-pc (emitstate-pc es))
-                  (es1 (emit-op es (op-choice) 0 0))
-                  (es2 (compile-expr last-e ctx es1))
-                  (cm-pc (emitstate-pc es2))
-                  (es3 (emit-op es2 (op-commit) 0 0))
-                  (fl-pc (emitstate-pc es3))
-                  (es4 (emit-op es3 (op-fail) -1 0))
-                  (end-pc (emitstate-pc es4)))
-             (patch-all-a (patch-a (patch-a es4 ch-pc fl-pc) cm-pc end-pc) end-patches end-pc))
-           (let ((es1 (compile-expr last-e ctx es))) (patch-all-a es1 end-patches (emitstate-pc es1))))))
+                  (es1 (emit-op es (op-choice) 0 0)))
+             (values (cons (CTExpr last-e) (cons (CTChoiceLastCutDone ch-pc end-patches) rest)) es1))
+           (values (cons (CTExpr last-e) (cons (CTPatchAll end-patches) rest)) es))))
       (t
-       (let* ((e1 (car xs)) (rest (cdr xs)) (suf (car sufs)) (nr (car suf)) (fr (cdr suf))
+       (let* ((e1 (car xs)) (tl (cdr xs)) (suf (car sufs)) (nr (car suf)) (fr (cdr suf))
               (vg (compilectx-vg ctx))
               (nul (syn/validatedgrammar-nullable vg))
               (fsets (syn/validatedgrammar-first-sets vg))
@@ -471,12 +478,8 @@
                   (not has-cut) (syn/bset-disjoint? f1 fr))
            (let* ((sb (syn/bset-singleton-byte f1)) (p-pc (emitstate-pc es))
                   (es1 (if (fx>= sb 0) (emit-op es (op-peek-char) sb 0)
-                         (let ((sp (intern-set es f1))) (emit-op (cdr sp) (op-peek-set) (car sp) 0))))
-                  (es2 (compile-expr e1 ctx es1))
-                  (j-pc (emitstate-pc es2))
-                  (es3 (emit-op es2 (op-jmp) 0 0))
-                  (next-pc (emitstate-pc es3)))
-             (compile-choice-loop rest (cdr sufs) ctx (patch-b es3 p-pc next-pc) (cons j-pc end-patches)))
+                         (let ((sp (intern-set es f1))) (emit-op (cdr sp) (op-peek-set) (car sp) 0)))))
+             (values (cons (CTExpr e1) (cons (CTChoiceDisjDone p-pc tl (cdr sufs) end-patches) rest)) es1))
            (let* ((use-peek (and opt (not n1) (not has-cut) (not (syn/bset-empty? f1)) (not (syn/bset-all? f1))))
                   (sb (if use-peek (syn/bset-singleton-byte f1) -1))
                   (p-pc (if use-peek (emitstate-pc es) -1))
@@ -485,76 +488,129 @@
                          ((fx>= sb 0) (emit-op es (op-peek-char) sb 0))
                          (t (let ((sp (intern-set es f1))) (emit-op (cdr sp) (op-peek-set) (car sp) 0)))))
                   (ch-pc (emitstate-pc es0))
-                  (es1 (emit-op es0 (op-choice) 0 0))
-                  (es2 (compile-expr e1 ctx es1))
+                  (es1 (emit-op es0 (op-choice) 0 0)))
+             (values (cons (CTExpr e1) (cons (CTChoiceStdDone ch-pc p-pc tl (cdr sufs) end-patches) rest)) es1)))))))
+
+  ;; Steps one PegExpr node into emitted instructions and follow-up tasks (non-recursive).
+  (def- step-expr ((e syn/PegExpr) (ctx CompileCtx) (es EmitState)
+                   (rest (list CompileTask))) -> (values (list CompileTask) EmitState)
+    (match e
+      ((syn/PEmpty) (values rest es))
+      ((syn/PCut) (values rest (emit-op es (op-cut) 0 0)))
+      ((syn/PAny) (let ((lp (intern-label es "any character"))) (values rest (emit-op (cdr lp) (op-any) 0 (car lp)))))
+      ((syn/PLit s) (values rest (compile-lit s es)))
+      ((syn/PClass bits lbl) (values rest (compile-class bits lbl es)))
+      ((syn/PSeq xs) (values (if (null xs) rest (cons (CTSeq xs) rest)) es))
+      ((syn/PChoice xs)
+       (cond
+         ((null xs) (values rest es))
+         ((null (cdr xs)) (values (cons (CTExpr (car xs)) rest) es))
+         (t
+          (let* ((vg (compilectx-vg ctx))
+                 (sufs (choice-suffix-info (reverse xs)
+                         (syn/validatedgrammar-nullable vg) (syn/validatedgrammar-first-sets vg)
+                         (syn/validatedgrammar-rule-index vg) (not (compilectx-opt ctx))
+                         (if (compilectx-opt ctx) (syn/bset-empty) (syn/bset-all)) nil)))
+            (values (cons (CTChoiceArm xs sufs nil) rest) es)))))
+      ((syn/PStar x) (step-star x ctx es rest))
+      ((syn/PPlus x) (step-plus x ctx es rest))
+      ((syn/POpt x) (step-opt x ctx es rest))
+      ((syn/PAnd x)
+       (let* ((ch-pc (emitstate-pc es)) (es1 (emit-op es (op-choice) 0 2)))
+         (values (cons (CTExpr x) (cons (CTAndDone ch-pc) rest)) es1)))
+      ((syn/PNot x)
+       (let* ((ch-pc (emitstate-pc es)) (es1 (emit-op es (op-choice) 0 3)))
+         (values (cons (CTExpr x) (cons (CTNotDone ch-pc) rest)) es1)))
+      ((syn/PRef nm)
+       (let* ((vg (compilectx-vg ctx))
+              (idx (map-get-or (syn/validatedgrammar-rule-index vg) nm 0)))
+         (if (not (fx= (i32-vec-ref (compilectx-inlineable ctx) idx) 0))
+           (values (cons (CTExpr (syn/pegrule-expr (vec-ref (syn/validatedgrammar-rules vg) idx))) rest) es)
+           (let* ((lr (not (fx= (i32-vec-ref (syn/validatedgrammar-is-lr vg) idx) 0)))
+                  (ind (i32-vec-ref (compilectx-indeg ctx) idx))
+                  (use-memo (or lr (fx>= ind 2) (fx= idx (syn/validatedgrammar-start-idx vg)))))
+             (values rest (emit-op es (if use-memo (op-memo-call) (op-call)) idx 0))))))
+      ((syn/PCap nm x)
+       (if (eq (compilectx-cap-mode ctx) 'none)
+         (values (cons (CTExpr x) rest) es)
+         (let* ((cp (intern-cap es nm))
+                (es1 (emit-op (cdr cp) (op-open-cap) (car cp) 0)))
+           (values (cons (CTExpr x) (cons (CTCloseCap (car cp)) rest)) es1))))))
+
+  ;; Strictly self-tail-recursive bytecode compiler loop over explicit CompileTask stack (O(1) Wasm32 stack).
+  (def- compile-loop ((tasks (list CompileTask)) (ctx CompileCtx) (es EmitState)) -> EmitState
+    (if (or (null tasks) (not (null (emitstate-err es))))
+      es
+      (let ((rest (cdr tasks)))
+        (match (car tasks)
+          ((CTExpr e)
+           (bind ((t1 (list CompileTask)) (es1 EmitState)) (step-expr e ctx es rest)
+             (compile-loop t1 ctx es1)))
+          ((CTSeq xs)
+           (if (null xs)
+             (compile-loop rest ctx es)
+             (compile-loop (cons (CTExpr (car xs)) (if (null (cdr xs)) rest (cons (CTSeq (cdr xs)) rest))) ctx es)))
+          ((CTChoiceArm xs sufs ep)
+           (bind ((t1 (list CompileTask)) (es1 EmitState)) (step-choice-arm xs sufs ep ctx es rest)
+             (compile-loop t1 ctx es1)))
+          ((CTChoiceDisjDone p-pc tl sufs ep)
+           (let* ((j-pc (emitstate-pc es))
+                  (es1 (emit-op es (op-jmp) 0 0))
+                  (next-pc (emitstate-pc es1)))
+             (compile-loop (cons (CTChoiceArm tl sufs (cons j-pc ep)) rest) ctx (patch-b es1 p-pc next-pc))))
+          ((CTChoiceStdDone ch-pc p-pc tl sufs ep)
+           (let* ((cm-pc (emitstate-pc es))
+                  (es1 (emit-op es (op-commit) 0 0))
+                  (next-pc (emitstate-pc es1))
+                  (es2 (patch-a es1 ch-pc next-pc))
+                  (es3 (if (fx>= p-pc 0) (patch-b es2 p-pc next-pc) es2)))
+             (compile-loop (cons (CTChoiceArm tl sufs (cons cm-pc ep)) rest) ctx es3)))
+          ((CTChoiceLastCutDone ch-pc ep)
+           (let* ((cm-pc (emitstate-pc es))
+                  (es1 (emit-op es (op-commit) 0 0))
+                  (fl-pc (emitstate-pc es1))
+                  (es2 (emit-op es1 (op-fail) -1 0))
+                  (end-pc (emitstate-pc es2)))
+             (compile-loop rest ctx (patch-all-a (patch-a (patch-a es2 ch-pc fl-pc) cm-pc end-pc) ep end-pc))))
+          ((CTPatchAll ep)
+           (compile-loop rest ctx (patch-all-a es ep (emitstate-pc es))))
+          ((CTStar e)
+           (bind ((t1 (list CompileTask)) (es1 EmitState)) (step-star e ctx es rest)
+             (compile-loop t1 ctx es1)))
+          ((CTStarDone ch-pc body-pc)
+           (let ((es1 (emit-op es (op-partial-commit) body-pc 0)))
+             (compile-loop rest ctx (patch-a es1 ch-pc (emitstate-pc es1)))))
+          ((CTStarPeekDone p1-pc ch-pc body-pc sb sid)
+           (let* ((p2-pc (emitstate-pc es))
+                  (es1 (if (fx>= sb 0) (emit-op es (op-peek-char) sb 0) (emit-op es (op-peek-set) sid 0)))
+                  (es2 (emit-op es1 (op-partial-commit) body-pc 0))
                   (cm-pc (emitstate-pc es2))
                   (es3 (emit-op es2 (op-commit) 0 0))
-                  (next-pc (emitstate-pc es3))
-                  (es3b (patch-a es3 ch-pc next-pc))
-                  (es3c (if use-peek (patch-b es3b p-pc next-pc) es3b)))
-             (compile-choice-loop rest (cdr sufs) ctx es3c (cons cm-pc end-patches))))))))
+                  (done-pc (emitstate-pc es3)))
+             (compile-loop rest ctx
+               (patch-a (patch-b (patch-a (patch-b es3 p1-pc done-pc) ch-pc done-pc) p2-pc cm-pc) cm-pc done-pc))))
+          ((CTOptDone ch-pc p-pc)
+           (let* ((cm-pc (emitstate-pc es))
+                  (es1 (emit-op es (op-commit) 0 0))
+                  (end-pc (emitstate-pc es1))
+                  (es2 (patch-a (patch-a es1 ch-pc end-pc) cm-pc end-pc)))
+             (compile-loop rest ctx (if (fx>= p-pc 0) (patch-b es2 p-pc end-pc) es2))))
+          ((CTAndDone ch-pc)
+           (let* ((bc-pc (emitstate-pc es))
+                  (es1 (emit-op es (op-back-commit) 0 0))
+                  (fail-pc (emitstate-pc es1))
+                  (es2 (emit-op es1 (op-fail) -1 0))
+                  (ok-pc (emitstate-pc es2)))
+             (compile-loop rest ctx (patch-a (patch-a es2 ch-pc fail-pc) bc-pc ok-pc))))
+          ((CTNotDone ch-pc)
+           (let ((es1 (emit-op es (op-fail-twice) -1 0)))
+             (compile-loop rest ctx (patch-a es1 ch-pc (emitstate-pc es1)))))
+          ((CTCloseCap cid)
+           (compile-loop rest ctx (emit-op es (op-close-cap) cid 0)))))))
 
-  ;; Lowers an ordered choice list `e1 / e2 / ...` in O(K) time and O(1) stack.
-  (def- compile-choice-chain ((xs (list syn/PegExpr)) (ctx CompileCtx) (es EmitState)) -> EmitState
-    (cond
-      ((null xs) es)
-      ((null (cdr xs)) (compile-expr (car xs) ctx es))
-      (t
-       (let* ((vg (compilectx-vg ctx))
-              (sufs (choice-suffix-info (reverse xs)
-                      (syn/validatedgrammar-nullable vg) (syn/validatedgrammar-first-sets vg)
-                      (syn/validatedgrammar-rule-index vg) (not (compilectx-opt ctx))
-                      (if (compilectx-opt ctx) (syn/bset-empty) (syn/bset-all)) nil)))
-         (compile-choice-loop xs sufs ctx es nil)))))
-
-  ;; Emits a sequence of expressions left to right.
-  (def- compile-seq ((xs (list syn/PegExpr)) (ctx CompileCtx) (es EmitState)) -> EmitState
-    (if (null xs) es (compile-seq (cdr xs) ctx (compile-expr (car xs) ctx es))))
-
-  ;; Emits a rule reference (inlining pure leaf rules, else emitting OP_CALL or OP_MEMO_CALL).
-  (def- compile-ref ((nm str) (ctx CompileCtx) (es EmitState)) -> EmitState
-    (let* ((vg (compilectx-vg ctx))
-           (idx (map-get-or (syn/validatedgrammar-rule-index vg) nm 0)))
-      (if (not (fx= (i32-vec-ref (compilectx-inlineable ctx) idx) 0))
-        (compile-expr (syn/pegrule-expr (vec-ref (syn/validatedgrammar-rules vg) idx)) ctx es)
-        (let* ((lr (not (fx= (i32-vec-ref (syn/validatedgrammar-is-lr vg) idx) 0)))
-               (ind (i32-vec-ref (compilectx-indeg ctx) idx))
-               (use-memo (or lr (fx>= ind 2) (fx= idx (syn/validatedgrammar-start-idx vg)))))
-          (emit-op es (if use-memo (op-memo-call) (op-call)) idx 0)))))
-
-  ;; Lowers one PegExpr AST node into bytecode instructions.
+  ;; Lowers one PegExpr AST node into bytecode instructions in O(1) native/Wasm32 call stack.
   (def- compile-expr ((e syn/PegExpr) (ctx CompileCtx) (es EmitState)) -> EmitState
-    (if (not (null (emitstate-err es)))
-      es
-      (match e
-        ((syn/PEmpty) es)
-        ((syn/PCut) (emit-op es (op-cut) 0 0))
-        ((syn/PAny) (let ((lp (intern-label es "any character"))) (emit-op (cdr lp) (op-any) 0 (car lp))))
-        ((syn/PLit s) (compile-lit s es))
-        ((syn/PClass bits lbl) (compile-class bits lbl es))
-        ((syn/PSeq xs) (compile-seq xs ctx es))
-        ((syn/PChoice xs) (compile-choice-chain xs ctx es))
-        ((syn/PStar x) (compile-star x ctx es))
-        ((syn/PPlus x) (compile-plus x ctx es))
-        ((syn/POpt x) (compile-opt x ctx es))
-        ((syn/PAnd x)
-         (let* ((ch-pc (emitstate-pc es)) (es1 (emit-op es (op-choice) 0 2))
-                (es2 (compile-expr x ctx es1)) (bc-pc (emitstate-pc es2))
-                (es3 (emit-op es2 (op-back-commit) 0 0)) (fail-pc (emitstate-pc es3))
-                (es4 (emit-op es3 (op-fail) -1 0)) (ok-pc (emitstate-pc es4)))
-           (patch-a (patch-a es4 ch-pc fail-pc) bc-pc ok-pc)))
-        ((syn/PNot x)
-         (let* ((ch-pc (emitstate-pc es)) (es1 (emit-op es (op-choice) 0 3))
-                (es2 (compile-expr x ctx es1)) (es3 (emit-op es2 (op-fail-twice) -1 0)))
-           (patch-a es3 ch-pc (emitstate-pc es3))))
-        ((syn/PRef nm) (compile-ref nm ctx es))
-        ((syn/PCap nm x)
-         (if (eq (compilectx-cap-mode ctx) 'none)
-           (compile-expr x ctx es)
-           (let* ((cp (intern-cap es nm))
-                  (es1 (emit-op (cdr cp) (op-open-cap) (car cp) 0))
-                  (es2 (compile-expr x ctx es1)))
-             (emit-op es2 (op-close-cap) (car cp) 0)))))))
+    (compile-loop (list (CTExpr e)) ctx es))
 
   ;; Compiles all rule bodies sequentially and records each rule's entry PC.
   (def- compile-rules-loop ((rules (vec syn/PegRule)) (i i64) (n i64) (ctx CompileCtx)
