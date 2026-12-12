@@ -373,18 +373,25 @@
   (def- bm-owned-map ((bms (map i64 pt/BitmapAsset))) -> (map i64 bool)
     (bm-owned-map-go (map-keys bms) (map)))
 
-  ;; Post-apply whole-tree CSP3 verifier: walks the FINAL post-patch `doc1` tree so multi-op path shifts
-  ;; (e.g. `PRemoveChild` + shifted `PSetText` or `PReplaceSubtree` + `PSetText`) can NEVER bypass CSP3!
-  (def- node-csp-ok? ((nd ast/AmlNode) (cpol csp/CspPolicy) (orig u/Origin)) -> bool
-    (let ((k (ast/amlnode-kind nd)) (txt (ast/amlnode-text nd)))
-      (and (cond
-             ((fx= k (ast/NK-IMG)) (csp/csp-allows-resource? cpol (csp/RES-IMG) orig txt "" ""))
-             ((fx= k (ast/NK-EMBED)) (csp/csp-allows-resource? cpol (csp/RES-FRAME) orig txt "" ""))
-             (t t))
-           (children-csp-ok? (ast/amlnode-children nd) cpol orig))))
+  ;; O(1)-stack iterative whole-tree CSP3 verifier over an explicit node worklist (Wasm32 stack-safe).
+  (def- tree-csp-work-ok? ((work (list ast/AmlNode)) (cpol csp/CspPolicy) (orig u/Origin)) -> bool
+    (if (null work)
+      t
+      (let* ((nd (car work))
+             (k (ast/amlnode-kind nd))
+             (txt (ast/amlnode-text nd))
+             (ok (cond
+                   ((fx= k (ast/NK-IMG)) (csp/csp-allows-resource? cpol (csp/RES-IMG) orig txt "" ""))
+                   ((fx= k (ast/NK-EMBED)) (csp/csp-allows-resource? cpol (csp/RES-FRAME) orig txt "" ""))
+                   (t t))))
+        (if ok
+          (tree-csp-work-ok? (append (ast/amlnode-children nd) (cdr work)) cpol orig)
+          nil))))
 
-  (def- children-csp-ok? ((cs (list ast/AmlNode)) (cpol csp/CspPolicy) (orig u/Origin)) -> bool
-    (if (null cs) t (and (node-csp-ok? (car cs) cpol orig) (children-csp-ok? (cdr cs) cpol orig))))
+  ;; Post-apply whole-tree CSP3 verifier: walks the FINAL post-patch `doc1` tree in O(1) stack so multi-op
+  ;; path shifts (`PRemoveChild` + shifted `PSetText` or `PReplaceSubtree` + `PSetText`) never bypass CSP3.
+  (def- node-csp-ok? ((nd ast/AmlNode) (cpol csp/CspPolicy) (orig u/Origin)) -> bool
+    (tree-csp-work-ok? (list nd) cpol orig))
 
   ;; Apply AMLP1 binary patch on active tab using CSP-attenuated granted caps, order-independent post-apply
   ;; whole-tree CSP3 verification (TOCTOU-free!), strict nav-token check, reader-mode guard, and global monotonic gen!

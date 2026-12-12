@@ -234,8 +234,28 @@
          ;; Duplicate QPACK encoder/decoder uni streams rejected with H3_STREAM_CREATION_ERROR (259)
          (_c9 (check "QPACK duplicate uni stream 0x02/0x03 -> 259"
                 (and (fx= (h3/h3-uni-check (list 0 2) 2) 259)
-                     (fx= (h3/h3-uni-check (list 0 3) 3) 259)))))
-    (fx+ 10 (test-qpack-r2-units))))
+                     (fx= (h3/h3-uni-check (list 0 3) 3) 259))))
+         ;; Split-chunk Huffman encoder-stream literal whose wire length exceeds decoded max-len (e.g. 1-byte "\n" -> 4 Huffman bytes under cap=34).
+         (ht0 (huff/acr-huff-build-table))
+         (st34m (qp/qpack-table-set-cap (qp/qpack-table-new 64 4) 34))
+         (st34 (if (null st34m) t0 st34m))
+         (hnl (huff/acr-huff-encode-with ht0 "\n"))
+         (hinst (cat (qp/qpack-encode-int (fxor 64 32) 5 (len hnl)) hnl (bytes-byte 0)))
+         (hp1 (sub hinst 0 3))
+         (hp2 (sub hinst 3 (len hinst)))
+         (hneed (qp/qpack-enc-stream-need st34 hp1))
+         (hr1 (qp/qpack-apply-encoder-stream st34 hp1))
+         (hr2 (qp/qpack-apply-encoder-stream (qp/qpackstreamres-tbl hr1) (cat (qp/qpackstreamres-rest hr1) hp2)))
+         (hbad-wire (cat (qp/qpack-encode-int (fxor 64 32) 5 12) (rep-byte (bytes-byte 0) 12) (bytes-byte 0)))
+         (hr-bad (qp/qpack-apply-encoder-stream st34 (sub hbad-wire 0 4)))
+         (_c10 (check "QPACK split-chunk Huffman literal waits cleanly and oversized wire still fails 513"
+                 (and (fx= hneed (len hinst))
+                      (fx= (qp/qpackstreamres-err hr1) 0)
+                      (equal (qp/qpackstreamres-rest hr1) hp1)
+                      (fx= (qp/qpackstreamres-err hr2) 0)
+                      (fx= (qp/qpacktable-insert-count (qp/qpackstreamres-tbl hr2)) 1)
+                      (fx= (qp/qpackstreamres-err hr-bad) 513)))))
+    (fx+ 11 (test-qpack-r2-units))))
 
 ;; Pump n acknowledged dynamic inserts across encoder/decoder tables for H1 asymmetric MaxEntries test.
 (def- qpack-pump-acked ((et qp/QpackTable) (dt qp/QpackTable) (i i64) (n i64)) -> (pair qp/QpackTable qp/QpackTable)
