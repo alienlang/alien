@@ -335,10 +335,37 @@
 (def- critical-slowness () -> Report
   (report "critical slowness zero flux" (critical-slowness-loop 0 0.0) 1e-300))
 
+;; Verifies SeisInterface, seis-zoeppritz-iface-into, and seis-ray-direct-into parity and bounds rejection.
+(def- into-apis () -> Report
+  (let ((m (packed 2.0 5.4 2.9 2.4 3.0 5.6 3.05 2.55 4.0 6.4 3.55 2.7 30.0 8.0 4.6 3.25)))
+    (expect ((if0 (ray/seis-interface 6.0 3.2 2.6 9.0 6.5 3.1))
+             (if-same (ray/seis-interface 6.0 3.2 2.6 6.0 3.2 2.6))
+             (zref (ray/seis-zoeppritz 6.0 3.2 2.6 9.0 6.5 3.1 0.85))
+             (rref (ray/seis-ray-traveltime m nil 15.0 8.5 1.2 'direct 0 (ray/seis-default-limits))))
+      (let* ((bad-if (r/err-p (ray/seis-interface 1.0 2.0 2.6 9.0 6.5 3.1)))
+             (o0 (ray/seis-zoeppritz-iface-into if0 (f64-vec-set (f64-vec-make 13 0.0) 12 0.85)))
+             (z-ok (and (f64= (f64-vec-ref o0 12) 0.0) (f64< (gap o0 zref 0 12 0.0) 1e-13)))
+             (o1 (ray/seis-zoeppritz-iface-into if-same (f64-vec-set (f64-vec-make 13 0.0) 12 0.4)))
+             (same-ok (and (f64= (f64-vec-ref o1 12) 0.0) (f64= (f64-vec-ref o1 4) 1.0) (f64= (f64-vec-ref o1 10) 1.0)))
+             (o2 (ray/seis-zoeppritz-iface-into if0 (f64-vec-set (f64-vec-make 13 0.0) 12 -0.1)))
+             (bad-ang (f64= (f64-vec-ref o2 12) 1.0))
+             (o3 (ray/seis-zoeppritz-iface-into if0 (f64-vec-make 5 0.0)))
+             (short-z (fx= (f64-vec-len o3) 5))
+             (off (fx+ (f64-vec-len m) 3))
+             (ws (ray/seis-ray-direct-into m nil (packed 15.0 8.5 1.2) (f64-vec-make (fx+ off 4) 0.0)))
+             (d-ok (and (f64= (f64-vec-ref ws (fx+ off 3)) 0.0)
+                        (f64< (abs (f64- (f64-vec-ref ws off) (f64-vec-ref rref 0))) 1e-14)
+                        (f64< (abs (f64- (f64-vec-ref ws (fx+ off 1)) (f64-vec-ref rref 1))) 1e-14)
+                        (f64< (abs (f64- (f64-vec-ref ws (fx+ off 2)) (f64-vec-ref rref 2))) 1e-14)))
+             (ws-bad (ray/seis-ray-direct-into m nil (packed -1.0 8.5 1.2) (f64-vec-make (fx+ off 4) 0.0)))
+             (bad-d (f64= (f64-vec-ref ws-bad (fx+ off 3)) 1.0)))
+        (cons (and bad-if z-ok same-ok bad-ang short-z d-ok bad-d)
+              "PASS seis-interface / seis-zoeppritz-iface-into / seis-ray-direct-into\n")))))
+
 ;; Run all checked oracles and emit the exact transcript only when all acceptance criteria pass.
 (def main () -> str
   (let* ((base (join (join (join (travel) (spherical))
-                           (join (scattering) (join (scattering-matrix) (join (evanescent-scattering) (critical-slowness)))))
+                           (join (scattering) (join (scattering-matrix) (join (evanescent-scattering) (join (critical-slowness) (into-apis))))))
                      (join (join (love) (rayleigh)) (join (location) (focal)))))
          (dispersion (join (lvz-group t) (join (lvz-group nil) (join (lvz-phase) (steep-basin-group)))))
          (x (join base (join dispersion (join (join (noisy-location nil) (noisy-location t)) (reflection-endpoint))))))
