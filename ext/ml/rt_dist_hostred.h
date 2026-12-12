@@ -396,12 +396,17 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
     if (ok1) {
         char name[64];
         snprintf(name, sizeof(name), "%.*s", (int)(sizeof(all[0].shm_name) - 1), all[0].shm_name);
+        int sflags = O_RDWR;
+#ifdef O_NOFOLLOW
+        sflags |= O_NOFOLLOW;
+#endif
         int fd = (name[0] == '/' && name[1] != '\0' && strchr(name + 1, '/') == NULL)
-                     ? shm_open(name, O_RDWR, 0600)
+                     ? shm_open(name, sflags, 0600)
                      : -1;
         if (fd >= 0) {
             struct stat sb;
-            if (fstat(fd, &sb) == 0 && (size_t)sb.st_size == c->bytes) {
+            if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_uid == geteuid() &&
+                (sb.st_mode & 0077) == 0 && sb.st_size >= 0 && (size_t)sb.st_size == c->bytes) {
                 /* Pin thread + MPOL_BIND before per-rank posix_fallocate so tmpfs pages land on this GPU's NUMA node
                  * AND any small /dev/shm returns ENOSPC cleanly before mmap/memset (zero SIGBUS). */
                 rt_hr_numa_place(NULL, 0, node);

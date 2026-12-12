@@ -20866,8 +20866,18 @@ static void rt_flx_be32(uint8_t *p, uint32_t v) {
 
 /* Builds the PNG image of rgb [h, w, 3] into a malloc'ed buffer (*len bytes). */
 static uint8_t *rt_flx_png_encode(const uint8_t *rgb, uint32_t w, uint32_t h, size_t *len) {
-    size_t raw = (size_t)h * (3u * w + 1u), nblk = (raw + 65534) / 65535;
-    size_t zlen = 2 + raw + nblk * 5 + 4, total = 8 + 25 + (12 + zlen) + 12;
+    if (!rgb || !len || w == 0u || h == 0u) return NULL;
+    size_t row = 0, raw = 0, nblk_hdr = 0, zlen = 0, total = 0;
+    if (__builtin_mul_overflow((size_t)w, (size_t)3u, &row) ||
+        __builtin_add_overflow(row, (size_t)1u, &row) ||
+        __builtin_mul_overflow((size_t)h, row, &raw) ||
+        raw > 0x7ffffff0u) return NULL;
+    size_t nblk = (raw + 65534u) / 65535u;
+    if (__builtin_mul_overflow(nblk, (size_t)5u, &nblk_hdr) ||
+        __builtin_add_overflow(raw, nblk_hdr, &zlen) ||
+        __builtin_add_overflow(zlen, (size_t)6u, &zlen) ||
+        zlen > 0x7fffffffu ||
+        __builtin_add_overflow(zlen, (size_t)57u, &total)) return NULL;
     uint8_t *png = (uint8_t *)malloc(total), *q = png;
     if (!png) return NULL;
     static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
@@ -20880,15 +20890,15 @@ static uint8_t *rt_flx_png_encode(const uint8_t *rgb, uint32_t w, uint32_t h, si
     uint8_t *z = q + 8, *zp = z + 2;
     z[0] = 0x78; z[1] = 0x01;
     uint32_t s1 = 1, s2 = 0;
-    size_t done = 0;
-    for (uint32_t y = 0, x = 0; done < raw;) {
+    size_t done = 0, x = 0, y = 0;
+    while (done < raw) {
         size_t n = raw - done < 65535 ? raw - done : 65535;
         zp[0] = done + n == raw ? 1 : 0;
         zp[1] = (uint8_t)n; zp[2] = (uint8_t)(n >> 8); zp[3] = (uint8_t)~n; zp[4] = (uint8_t)(~n >> 8);
         zp += 5;
         for (size_t i = 0; i < n; ++i, ++done) {
-            uint8_t b = x == 0 ? 0 : rgb[(size_t)y * w * 3 + x - 1];
-            if (++x == 3u * w + 1u) { x = 0; ++y; }
+            uint8_t b = x == 0 ? 0 : rgb[y * (size_t)w * 3u + x - 1u];
+            if (++x == row) { x = 0; ++y; }
             *zp++ = b;
             s1 = (s1 + b) % 65521u;
             s2 = (s2 + s1) % 65521u;
@@ -20930,6 +20940,7 @@ static int rt_flx_save_png(RtState *st, char **a, char *errcode, char *errbuf, s
         size_t off = 0;
         while (fd >= 0 && off < len) {
             ssize_t w = write(fd, png + off, len - off);
+            if (w < 0 && errno == EINTR) continue;
             if (w <= 0) break;
             off += (size_t)w;
         }
