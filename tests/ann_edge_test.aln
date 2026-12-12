@@ -497,6 +497,16 @@
     (and (fx= (len hits) 5)
          (f64= (f64- (ann/annhit-dist (vec-ref hits 0)) (ann/annhit-dist (vec-ref hits 0))) 0.0))))
 
+;; Verifies exact-tiled-chunk respects AnnLimits max-lanes when k and nq are large.
+(def- test-exact-tiled-cap () -> bool
+  (let* ((d1000 (fill-hnsw-stress (f32-vec-make 1000 0.0) 0 1000 13579))
+         (q64 (fill-hnsw-stress (f32-vec-make 64 0.0) 0 64 24680))
+         (tight (ann/ann-limits 4096 64 4096 16 1024 67108864))
+         (batch (must-ok "exact-tiled-cap" (ann/ann-exact-topk-batch d1000 1 q64 1000 'l2 tight))))
+    (and (fx= (len batch) 64)
+         (fx= (len (vec-ref batch 0)) 1000)
+         (fx= (len (vec-ref batch 63)) 1000))))
+
 ;; Executes all crafted wide-int, binary-attack, H2/M5 regression, domain-error, and 60,000 randomized fuzz checks.
 (def main () -> str
   (let* ((lim (ann/default-ann-limits))
@@ -511,5 +521,6 @@
          (_3 (check! (test-domain-errors idx pqi ivf data q8) "domain errors"))
          (_3b (check! (test-scale-and-center-hardening blob) "scale and center hardening"))
          (_3c (check! (test-hnsw-deep-stack q8) "hnsw 600-vec O(1) Wasm32 stack"))
+         (_3d (check! (test-exact-tiled-cap) "exact-tiled-chunk AnnLimits max-lanes cap"))
          (_4 (check! (fuzz-loop 60000 20261206 idx pqi ivf data q8 blob lim) "60000 fuzz trials")))
     "ANN_EDGE_OK 60000_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED"))
