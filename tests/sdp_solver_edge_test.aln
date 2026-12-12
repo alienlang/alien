@@ -234,10 +234,31 @@
          (r/ok-p e3)
          (match e4 ((r/Ok sv) (f64> (f64-vec-ref sv 1) 1.4e308)) ((r/Err _) nil)))))
 
+;; Builds a diagonally dominant n x n SPD tridiagonal matrix for O(1)-stack eigen/Cholesky checks.
+(def- fill-spd-tridiag ((m !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) m
+    (let* (((m1 !f64-vec) (f64-vec-set m (fx+ (fx* i n) i) (f64+ 8.0 (f64 (fxmod i 5)))))
+           ((m2 !f64-vec) (if (fx< (fx+ i 1) n)
+                            (f64-vec-set (f64-vec-set m1 (fx+ (fx* i n) (fx+ i 1)) 0.25)
+                                         (fx+ (fx* (fx+ i 1) n) i) 0.25)
+                            m1)))
+      (fill-spd-tridiag m2 (fx+ i 1) n))))
+
+;; Exercises flattened O(1)-stack DSTERF/Cholesky/congruence/ADMM paths on n=64 SPD matrices.
+(def- flat-stack-ok? ((lim sc/SdpLimits)) -> bool
+  (let ((a (fill-spd-tridiag (f64-vec-make 4096 0.0) 0 64)))
+    (and (match (sc/sdp-sym-eig a 64 lim)
+           ((r/Ok eig) (f64> (f64-vec-ref (sc/sdpeig-values eig) 0) 7.0))
+           ((r/Err _) nil))
+         (match (sc/sdp-chol-factor a 64 lim)
+           ((r/Ok l) (r/ok-p (sc/sdp-cong-inv l a 64 lim)))
+           ((r/Err _) nil)))))
+
 ;; Runs 51,200 hostile, wide-int, forged-struct, and finite-output trials with zero raises.
 (def main () -> str
   (let* ((fx (build-fix))
          (_b (if (prealloc-bombs-ok? (edgefix-lim fx)) t (error "sdp edge: prealloc bomb accepted")))
          (_l (if (large-sym-ok? (edgefix-lim fx)) t (error "sdp edge: 1e308 symmetric matrix failed")))
+         (_s (if (flat-stack-ok? (edgefix-lim fx)) t (error "sdp edge: flat-stack eig/chol/cong failed")))
          (_ (fuzz-loop fx 0 987654321 51200)))
     "SDP_EDGE_OK TRIALS=51200 RAISES=0 ALL_TESTS_PASSED"))
