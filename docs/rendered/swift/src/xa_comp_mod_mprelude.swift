@@ -4056,13 +4056,16 @@ func xaW13StHookChecks(_ bad: Any?) -> Any? {
 }
 
 /// Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
-/// strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+/// strict-drop or ACR preemption slots) drops slot 10 (`acr-preempt`) or slot 11 (`fp-contract=fast`), or grows a default flag list, onto `bad`.
 func xaW13StCflagsChecks(_ bad: Any?) -> Any? {
     let fk = "fp-contract=fast"
     let cf = xaXaoCflagsPut11(nil, 0, fk, nil)
     let mf = xaCmodSetCflags(xaCmodNew(), cf)
+    let ma = xaCmodWithAcrPreempt(xaCmodNew())
     let ok = (xaCmodFpContractKey(xaScanRecordDeclaredRetcnt("f", true, "f64", mf)) == fk &&
         xaCmodFpContractKey(xaScanRecordPendingContract("f", [nil, nil], mf)) == fk &&
+        (xaCmodAcrPreemptP(xaScanRecordDeclaredRetcnt("f", true, "f64", ma))) != nil &&
+        (xaCmodAcrPreemptP(xaScanRecordPendingContract("f", [nil, nil], ma))) != nil &&
         xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, true, nil))) == fk &&
         xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, nil, true))) == fk &&
         xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithMt(cf, [nil]))) == fk &&

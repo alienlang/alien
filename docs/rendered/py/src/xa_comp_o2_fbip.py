@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 134 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2517,8 +2517,66 @@ def xa_air_r1_no_val_args_p(as_, vt):
     else:
         return xa_air_r1_no_val_args_p(tail(as_), vt)
 
+# True when instruction `ins` is a pinned op (such as `h.refine`) that must stay in the leading prefix of its block.
+def xa_air_r1_pinned_inst_p(ins):
+    op = xa_air_inst_op(ins)
+    opstr = (op if stringp(op) else str(op))
+    if al_equal(opstr, "h.refine"):
+        return True
+    else:
+        info = xa_air_op_info(opstr)
+        return (al_bool((not (info is None))) and al_bool((not al_num_eq((nth(5, info) & 4), 0))))
+
+# Strictly tail-recursive check whether variable name `dn` appears in fact S-expression worklist `wl`.
 # local
-def xa_air_r1_sink_scan_blk(insts: list[Any], i: int, b: int, cold_m, um, vt, taken, sink_m, csub_m, kept, chg):
+def xa_air_r1_sexp_has_var_wl(wl, dn):
+    if (wl is None):
+        return None
+    elif pairp(head(wl)):
+        return xa_air_r1_sexp_has_var_wl(cons(head(head(wl)), cons(tail(head(wl)), tail(wl))), dn)
+    elif ((stringp(head(wl)) or symbolp(head(wl))) and al_equal(str(head(wl)), dn)):
+        return True
+    else:
+        return xa_air_r1_sexp_has_var_wl(tail(wl), dn)
+
+# True when any leading pinned instruction in `v` references `dn` in its operands or facts.
+def xa_air_r1_pinned_uses_var_p(v: list[Any], i: int, n: int, dn):
+    if ((i >= n) or (not al_truthy(xa_air_r1_pinned_inst_p(al_vec_ref(v, i))))):
+        return None
+    else:
+        ins = al_vec_ref(v, i)
+        hit = al_or(
+            xa_air_sbb_ops_uses_any_p(xa_air_inst_args(ins), map_put({}, dn, True)),
+            lambda: xa_air_r1_sexp_has_var_wl(xa_air_inst_facts(ins), dn)
+        )
+        if al_truthy(hit):
+            return True
+        else:
+            return xa_air_r1_pinned_uses_var_p(v, al_wrap((i + 1)), n, dn)
+
+# True when block `tid`'s leading pinned-op prefix references variable `dn`.
+def xa_air_r1_blk_pinned_uses_p(blocks: list[Any], tid: int, dn):
+    insts = xa_air_blk_insts(al_vec_ref(blocks, tid))
+    return xa_air_r1_pinned_uses_var_p(insts, 0, al_len(insts), dn)
+
+# Append remaining instructions `v[i..n)` onto reverse accumulator `acc` and return a forward vector.
+# local
+def xa_air_r1_copy_tail(v: list[Any], i: int, n: int, acc):
+    if (i >= n):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        return xa_air_r1_copy_tail(v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), acc))
+
+# Push leading pinned instructions `v[i..p)` in reverse onto `acc`, returning `(cons p acc)`.
+# local
+def xa_air_r1_push_pinned(v: list[Any], i: int, n: int, acc):
+    if ((i >= n) or (not al_truthy(xa_air_r1_pinned_inst_p(al_vec_ref(v, i))))):
+        return cons(i, acc)
+    else:
+        return xa_air_r1_push_pinned(v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), acc))
+
+# local
+def xa_air_r1_sink_scan_blk(blocks: list[Any], insts: list[Any], i: int, b: int, cold_m, um, vt, taken, sink_m, csub_m, kept, chg):
     if (i < 0):
         return [xa_air_list_to_vec(kept), taken, sink_m, csub_m, chg]
     else:
@@ -2543,16 +2601,19 @@ def xa_air_r1_sink_scan_blk(insts: list[Any], i: int, b: int, cold_m, um, vt, ta
         if (al_truthy(can) and
             (tail(tgts) is None) and
             (not al_num_eq(head(tgts), b)) and
-            (head(tgts) in cold_m)):
+            (head(tgts) in cold_m) and
+            (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(tgts), dn)))):
             t0 = head(tgts)
-            return xa_air_r1_sink_scan_blk(insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, map_put(sink_m, t0, cons(ins, sink_m.get(t0))), csub_m, kept, True)
+            return xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, map_put(sink_m, t0, cons(ins, sink_m.get(t0))), csub_m, kept, True)
         elif (al_truthy(can) and
             pairp(tail(tgts)) and
             (tail(tail(tgts)) is None) and
             (not al_num_eq(head(tgts), b)) and
             (not al_num_eq(head(tail(tgts)), b)) and
             (head(tgts) in cold_m) and
-            (head(tail(tgts)) in cold_m)):
+            (head(tail(tgts)) in cold_m) and
+            (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(tgts), dn))) and
+            (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(tail(tgts)), dn)))):
             t0 = head(tgts)
             t1 = head(tail(tgts))
             dn2 = xa_air_opt_loop_fresh_blk(("_r1c_" + dn + "_"), "", t1, vt, taken)
@@ -2568,9 +2629,9 @@ def xa_air_r1_sink_scan_blk(insts: list[Any], i: int, b: int, cold_m, um, vt, ta
             sm1 = map_put(sink_m, t0, cons(ins, sink_m.get(t0)))
             sm2 = map_put(sm1, t1, cons(ins2, sm1.get(t1)))
             cs1 = map_put(csub_m, t1, map_put((csub_m.get(t1) if (t1 in csub_m) else {}), dn, [sym("var"), dn2]))
-            return xa_air_r1_sink_scan_blk(insts, al_wrap((i - 1)), b, cold_m, um, vt, map_put(taken, dn2, True), sm2, cs1, kept, True)
+            return xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, map_put(taken, dn2, True), sm2, cs1, kept, True)
         else:
-            return xa_air_r1_sink_scan_blk(insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, cons(ins, kept), chg)
+            return xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, cons(ins, kept), chg)
 
 # local
 def xa_air_r1_cold_set(blocks: list[Any], b: int, nb: int, m):
@@ -2589,7 +2650,7 @@ def xa_air_r1_sink_blks(blocks: list[Any], b: int, nb: int, cold_m, um, vt, take
     else:
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
-        r = xa_air_r1_sink_scan_blk(insts, al_wrap((al_len(insts) - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, None, None)
+        r = xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((al_len(insts) - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, None, None)
         ed1 = (
             map_put(edits, b, xa_air_mk_blk(
                 b,
@@ -2604,11 +2665,12 @@ def xa_air_r1_sink_blks(blocks: list[Any], b: int, nb: int, cold_m, um, vt, take
         )
         return xa_air_r1_sink_blks(blocks, al_wrap((b + 1)), nb, cold_m, um, vt, nth(1, r), nth(2, r), nth(3, r), ed1, (chg if al_truthy(chg) else nth(4, r)))
 
+# Insert forward-ordered instructions `xs` immediately after the leading pinned-op prefix of `v`.
 def xa_air_r1_prepend_vec(xs, v: list[Any], i: int, n: int, acc):
-    if (i >= n):
-        return xa_air_list_to_vec(reverse(acc))
-    else:
-        return xa_air_r1_prepend_vec(xs, v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), acc))
+    pr = xa_air_r1_push_pinned(v, i, n, None)
+    p = head(pr)
+    a1 = xa_rev_prepend(xs, tail(pr))
+    return xa_air_r1_copy_tail(v, p, n, a1)
 
 # local
 def xa_air_r1_subst_insts(insts: list[Any], i: int, n: int, sm, acc):
@@ -2990,12 +3052,16 @@ def xa_air_r1_bce_scan(blocks: list[Any], b: int, nb: int, blkidx, idom, pred_cn
                                                                                                                 (
                                                                                                                     (
                                                                                                                         (
-                                                                                                                            xa_air_sbb_no_escape_p(
-                                                                                                                                blocks,
-                                                                                                                                0,
-                                                                                                                                nb,
-                                                                                                                                map_put(xa_air_r1_dom_set(blocks, 0, nb, b3id, idom, {}), b2id, True),
-                                                                                                                                map_put({}, v2nm, True)
+                                                                                                                            (
+                                                                                                                                xa_air_sbb_no_escape_p(
+                                                                                                                                    blocks,
+                                                                                                                                    0,
+                                                                                                                                    nb,
+                                                                                                                                    map_put(xa_air_r1_dom_set(blocks, 0, nb, b3id, idom, {}), b2id, True),
+                                                                                                                                    map_put({}, v2nm, True)
+                                                                                                                                )
+                                                                                                                                if (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, b3id, v2nm)))
+                                                                                                                                else None
                                                                                                                             )
                                                                                                                             if (not (b3id in skip_m))
                                                                                                                             else None

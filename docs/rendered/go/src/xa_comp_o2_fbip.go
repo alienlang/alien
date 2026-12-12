@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 134 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3421,8 +3421,80 @@ func xaAirR1NoValArgsP(as any, vt any) any {
 	}
 }
 
+// True when instruction `ins` is a pinned op (such as `h.refine`) that must stay in the leading prefix of its block.
+func xaAirR1PinnedInstP(ins any) any {
+	op := xaAirInstOp(ins)
+	opstr := func() any { if stringp(op) { return op }; return alStr(op) }()
+	if alEqual(opstr, "h.refine") {
+		return true
+	} else {
+		info := xaAirOpInfo(opstr)
+		return ((!(info == nil)) && (!((nth(5, info) & 4) == 0)))
+	}
+}
+
+// Strictly tail-recursive check whether variable name `dn` appears in fact S-expression worklist `wl`.
 // local
-func xaAirR1SinkScanBlk(insts []any, i int64, b int64, coldM any, um any, vt any, taken any, sinkM any, csubM any, kept any, chg any) any {
+func xaAirR1SexpHasVarWl(wl any, dn any) any {
+	if (wl == nil) {
+		return nil
+	} else if pairp(alHead(wl)) {
+		return xaAirR1SexpHasVarWl(alCons(alHead(alHead(wl)), alCons(alTail(alHead(wl)), alTail(wl))), dn)
+	} else if ((stringp(alHead(wl)) || symbolp(alHead(wl))) && alEqual(alStr(alHead(wl)), dn)) {
+		return true
+	} else {
+		return xaAirR1SexpHasVarWl(alTail(wl), dn)
+	}
+}
+
+// True when any leading pinned instruction in `v` references `dn` in its operands or facts.
+func xaAirR1PinnedUsesVarP(v []any, i int64, n int64, dn any) any {
+	if ((i >= n) || (!(alTruthy(xaAirR1PinnedInstP(alVecRef(v, i)))))) {
+		return nil
+	} else {
+		ins := alVecRef(v, i)
+		hit := alOr(
+			xaAirSbbOpsUsesAnyP(xaAirInstArgs(ins), alPut(map[any]any{}, dn, true)),
+			func() any {
+				return xaAirR1SexpHasVarWl(xaAirInstFacts(ins), dn)
+			},
+		)
+		if alTruthy(hit) {
+			return true
+		} else {
+			return xaAirR1PinnedUsesVarP(v, alWrap((i + 1)), n, dn)
+		}
+	}
+}
+
+// True when block `tid`'s leading pinned-op prefix references variable `dn`.
+func xaAirR1BlkPinnedUsesP(blocks []any, tid int64, dn any) any {
+	insts := xaAirBlkInsts(alVecRef(blocks, tid))
+	return xaAirR1PinnedUsesVarP(insts, 0, alLen(insts), dn)
+}
+
+// Append remaining instructions `v[i..n)` onto reverse accumulator `acc` and return a forward vector.
+// local
+func xaAirR1CopyTail(v []any, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAirR1CopyTail(v, alWrap((i + 1)), n, alCons(alVecRef(v, i), acc))
+	}
+}
+
+// Push leading pinned instructions `v[i..p)` in reverse onto `acc`, returning `(cons p acc)`.
+// local
+func xaAirR1PushPinned(v []any, i int64, n int64, acc any) any {
+	if ((i >= n) || (!(alTruthy(xaAirR1PinnedInstP(alVecRef(v, i)))))) {
+		return alCons(i, acc)
+	} else {
+		return xaAirR1PushPinned(v, alWrap((i + 1)), n, alCons(alVecRef(v, i), acc))
+	}
+}
+
+// local
+func xaAirR1SinkScanBlk(blocks []any, insts []any, i int64, b int64, coldM any, um any, vt any, taken any, sinkM any, csubM any, kept any, chg any) any {
 	if (i < 0) {
 		return []any{xaAirListToVec(kept), taken, sinkM, csubM, chg}
 	} else {
@@ -3442,9 +3514,14 @@ func xaAirR1SinkScanBlk(insts []any, i int64, b int64, coldM any, um any, vt any
 				)
 			},
 		)
-		if (alTruthy(can) && (alTail(tgts) == nil) && (!(alHead(tgts) == b)) && alHas(coldM, alHead(tgts))) {
+		if (alTruthy(can) &&
+			(alTail(tgts) == nil) &&
+			(!(alHead(tgts) == b)) &&
+			alHas(coldM, alHead(tgts)) &&
+			(!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, alHead(tgts), dn))))) {
 			t0 := alHead(tgts)
 			return xaAirR1SinkScanBlk(
+				blocks,
 				insts,
 				alWrap((i - 1)),
 				b,
@@ -3463,7 +3540,9 @@ func xaAirR1SinkScanBlk(insts []any, i int64, b int64, coldM any, um any, vt any
 			(!(alHead(tgts) == b)) &&
 			(!(alHead(alTail(tgts)) == b)) &&
 			alHas(coldM, alHead(tgts)) &&
-			alHas(coldM, alHead(alTail(tgts)))) {
+			alHas(coldM, alHead(alTail(tgts))) &&
+			(!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, alHead(tgts), dn)))) &&
+			(!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, alHead(alTail(tgts)), dn))))) {
 			t0 := alHead(tgts)
 			t1 := alHead(alTail(tgts))
 			dn2 := xaAirOptLoopFreshBlk(alCat("_r1c_", dn, "_"), "", t1, vt, taken)
@@ -3480,6 +3559,7 @@ func xaAirR1SinkScanBlk(insts []any, i int64, b int64, coldM any, um any, vt any
 			sm2 := alPut(sm1, t1, alCons(ins2, alGet(sm1, t1)))
 			cs1 := alPut(csubM, t1, alPut(func() any { if alHas(csubM, t1) { return alGet(csubM, t1) }; return map[any]any{} }(), dn, []any{alSym("var"), dn2}))
 			return xaAirR1SinkScanBlk(
+				blocks,
 				insts,
 				alWrap((i - 1)),
 				b,
@@ -3494,6 +3574,7 @@ func xaAirR1SinkScanBlk(insts []any, i int64, b int64, coldM any, um any, vt any
 			)
 		} else {
 			return xaAirR1SinkScanBlk(
+				blocks,
 				insts,
 				alWrap((i - 1)),
 				b,
@@ -3535,6 +3616,7 @@ func xaAirR1SinkBlks(blocks []any, b int64, nb int64, coldM any, um any, vt any,
 		blk := alVecRef(blocks, b)
 		insts := xaAirBlkInsts(blk)
 		r := xaAirR1SinkScanBlk(
+			blocks,
 			insts,
 			alWrap((alLen(insts) - 1)),
 			b,
@@ -3577,12 +3659,12 @@ func xaAirR1SinkBlks(blocks []any, b int64, nb int64, coldM any, um any, vt any,
 	}
 }
 
+// Insert forward-ordered instructions `xs` immediately after the leading pinned-op prefix of `v`.
 func xaAirR1PrependVec(xs any, v []any, i int64, n int64, acc any) any {
-	if (i >= n) {
-		return xaAirListToVec(reverse(acc))
-	} else {
-		return xaAirR1PrependVec(xs, v, alWrap((i + 1)), n, alCons(alVecRef(v, i), acc))
-	}
+	pr := xaAirR1PushPinned(v, i, n, nil)
+	p := alHead(pr)
+	a1 := xaRevPrepend(xs, alTail(pr))
+	return xaAirR1CopyTail(v, p, n, a1)
 }
 
 // local
@@ -4027,12 +4109,17 @@ func xaAirR1BceScan(blocks []any, b int64, nb int64, blkidx any, idom any, predC
 																		return alAnd(
 																			(!(alHas(skipM, b3id))),
 																			func() any {
-																				return xaAirSbbNoEscapeP(
-																					blocks,
-																					0,
-																					nb,
-																					alPut(xaAirR1DomSet(blocks, 0, nb, b3id, idom, map[any]any{}), b2id, true),
-																					alPut(map[any]any{}, v2nm, true),
+																				return alAnd(
+																					(!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, b3id, v2nm)))),
+																					func() any {
+																						return xaAirSbbNoEscapeP(
+																							blocks,
+																							0,
+																							nb,
+																							alPut(xaAirR1DomSet(blocks, 0, nb, b3id, idom, map[any]any{}), b2id, true),
+																							alPut(map[any]any{}, v2nm, true),
+																						)
+																					},
 																				)
 																			},
 																		)

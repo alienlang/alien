@@ -281,13 +281,30 @@ xa_cflags_tc_core(Cflags, NoTc, StrictTc, Pend, Mt, Acr) ->
         end
     end.
 
-%% `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
-%% `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+%% Re-attach slot 10 (`acr-preempt`) and slot 11 (`fp-contract=fast`) from `cf` onto `ncf`, keeping defaults byte-identical.
 xa_cflags_keep11(Ncf, Cf) ->
+    A10 = xa_nth_safe(10, Cf),
+    Ncf1 = case ((not (A10 =:= nil orelse A10 =:= [])) andalso al_null(xa_nth_safe(10, Ncf))) of
+        true ->
+            [
+                xa_nth_safe(0, Ncf),
+                xa_nth_safe(1, Ncf),
+                xa_nth_safe(2, Ncf),
+                xa_nth_safe(3, Ncf),
+                xa_nth_safe(4, Ncf),
+                xa_nth_safe(5, Ncf),
+                xa_nth_safe(6, Ncf),
+                xa_nth_safe(7, Ncf),
+                xa_nth_safe(8, Ncf),
+                xa_nth_safe(9, Ncf),
+                A10
+            ];
+        false -> Ncf
+    end,
     K = xa_nth_safe(11, Cf),
     case (K =:= nil orelse K =:= []) of
-        true -> Ncf;
-        false -> xa_xao_cflags_put11(Ncf, 0, K, nil)
+        true -> Ncf1;
+        false -> xa_xao_cflags_put11(Ncf1, 0, K, nil)
     end.
 
 %% Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).

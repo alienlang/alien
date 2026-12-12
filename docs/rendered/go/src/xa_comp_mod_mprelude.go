@@ -4825,20 +4825,39 @@ func xaW13StHookChecks(bad any) any {
 }
 
 // Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
-// strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+// strict-drop or ACR preemption slots) drops slot 10 (`acr-preempt`) or slot 11 (`fp-contract=fast`), or grows a default flag list, onto `bad`.
 func xaW13StCflagsChecks(bad any) any {
 	fk := "fp-contract=fast"
 	cf := xaXaoCflagsPut11(nil, 0, fk, nil)
 	mf := xaCmodSetCflags(xaCmodNew(), cf)
-	ok := (alEqual(xaCmodFpContractKey(xaScanRecordDeclaredRetcnt("f", true, alSym("f64"), mf)), fk) &&
-		alEqual(xaCmodFpContractKey(xaScanRecordPendingContract("f", []any{nil, nil}, mf)), fk) &&
-		alEqual(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, true, nil))), fk) &&
-		alEqual(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, nil, true))), fk) &&
-		alEqual(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithMt(cf, []any{nil}))), fk) &&
-		alEqual(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsDropStrict(cf))), fk) &&
-		alEqual(xaCmodFpContractKey(xaCmodWithAcrPreempt(mf)), fk) &&
-		(xaListLen(xaCflagsWithTc(nil, true, nil)) == 7) &&
-		(xaListLen(xaCflagsDropStrict([]any{1, 2})) == 8))
+	ma := xaCmodWithAcrPreempt(xaCmodNew())
+	ok := alAnd(
+		alEqual(xaCmodFpContractKey(xaScanRecordDeclaredRetcnt("f", true, alSym("f64"), mf)), fk),
+		func() any {
+			return alAnd(
+				alEqual(xaCmodFpContractKey(xaScanRecordPendingContract("f", []any{nil, nil}, mf)), fk),
+				func() any {
+					return alAnd(
+						xaCmodAcrPreemptP(xaScanRecordDeclaredRetcnt("f", true, alSym("f64"), ma)),
+						func() any {
+							return alAnd(
+								xaCmodAcrPreemptP(xaScanRecordPendingContract("f", []any{nil, nil}, ma)),
+								func() any {
+									return (alEqual(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, true, nil))), fk) &&
+										alEqual(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, nil, true))), fk) &&
+										alEqual(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithMt(cf, []any{nil}))), fk) &&
+										alEqual(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsDropStrict(cf))), fk) &&
+										alEqual(xaCmodFpContractKey(xaCmodWithAcrPreempt(mf)), fk) &&
+										(xaListLen(xaCflagsWithTc(nil, true, nil)) == 7) &&
+										(xaListLen(xaCflagsDropStrict([]any{1, 2})) == 8))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 	if alTruthy(ok) {
 		return bad
 	} else {

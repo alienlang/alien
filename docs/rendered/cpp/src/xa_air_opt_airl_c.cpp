@@ -1530,9 +1530,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_l_sl_caller_fix_map(auto fn, auto blks, auto nb) {
   const auto bi = xa_air_fn_blkidx(fn);
   const auto ic = xa_air_opt_l_ic_incnts(blks, int64_t{0}, nb, bi, AlMap{});
-  const auto fm0 = al_if(((nb > int64_t{0}) && (!(al_truthy(xa_air_opt_has_handler_p(blks, int64_t{0}, nb))))), [&]() { return xa_air_opt_l_sl_entry_fix_walk(int64_t{0}, blks, bi, ic, AlMap{}, int64_t{8}, AlMap{}); }, [&]() { return AlMap{}; });
-  const auto fm1 = xa_air_opt_l_sl_blks_fix(blks, int64_t{0}, nb, fm0);
-  return xa_air_opt_l_sl_blks_fix(blks, int64_t{0}, nb, fm1);
+  [[maybe_unused]] const auto _x_th_1 = al_if(((nb > int64_t{0}) && (!(al_truthy(xa_air_opt_has_handler_p(blks, int64_t{0}, nb))))), [&]() { return xa_air_opt_l_sl_entry_fix_walk(int64_t{0}, blks, bi, ic, AlMap{}, int64_t{8}, AlMap{}); }, [&]() { return AlMap{}; });
+  [[maybe_unused]] const auto _x_th_2 = xa_air_opt_l_sl_blks_fix(blks, int64_t{0}, nb, _x_th_1);
+  return xa_air_opt_l_sl_blks_fix(blks, int64_t{0}, nb, _x_th_2);
 }
 
 /// Check that every guarded or `(fix)`-annotated parameter in `gp-m` receives a caller argument proven `fix` in `caller-vt` or `caller-fm`.
@@ -2829,7 +2829,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_truthy(tok) &&
       al_truthy(al_head(ir)) &&
       al_truthy(xa_air_opt_l_sl_params_fix_only_p(xa_air_blk_params(blk))) &&
-      (!(al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler"))))) {
+      al_truthy([&]() -> AlVal {
+        const auto ba = xa_air_blk_attrs(blk);
+        return (!(al_truthy(xa_air_opt_tags_has_p(ba, "handler")) ||
+          al_truthy(xa_air_opt_tags_has_p(ba, "lv-wfh")) ||
+          al_truthy(xa_air_opt_tags_has_p(ba, "lv-wdisp"))));
+      }())) {
       return xa_air_opt_l_sl_loop_blks_ok_p(
         blks,
         al_fx_add(bi, int64_t{1}),

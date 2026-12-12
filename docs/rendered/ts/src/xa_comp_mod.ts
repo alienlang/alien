@@ -335,16 +335,31 @@ export function xaCflagsTcCore(cflags: unknown, noTc: unknown, strictTc: unknown
   }
 }
 
-/**
- * `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
- * `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
- */
+/** Re-attach slot 10 (`acr-preempt`) and slot 11 (`fp-contract=fast`) from `cf` onto `ncf`, keeping defaults byte-identical. */
 export function xaCflagsKeep11(ncf: unknown, cf: unknown): unknown {
+  const a10 = xaNthSafe(10n, cf);
+  const ncf1 = (
+    ((!(a10 === null)) && (xaNthSafe(10n, ncf) === null))
+      ? [
+        xaNthSafe(0n, ncf),
+        xaNthSafe(1n, ncf),
+        xaNthSafe(2n, ncf),
+        xaNthSafe(3n, ncf),
+        xaNthSafe(4n, ncf),
+        xaNthSafe(5n, ncf),
+        xaNthSafe(6n, ncf),
+        xaNthSafe(7n, ncf),
+        xaNthSafe(8n, ncf),
+        xaNthSafe(9n, ncf),
+        a10
+      ]
+      : ncf
+  );
   const k = xaNthSafe(11n, cf);
   if ((k === null)) {
-    return ncf;
+    return ncf1;
   } else {
-    return xaXaoCflagsPut11(ncf, 0n, k, null);
+    return xaXaoCflagsPut11(ncf1, 0n, k, null);
   }
 }
 

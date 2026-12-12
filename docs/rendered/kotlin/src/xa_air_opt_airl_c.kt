@@ -922,9 +922,9 @@ private fun xaAirOptLSlBlksFix(blks: Any?, b: Any?, nb: Any?, fm: Any?): Any? {
 private fun xaAirOptLSlCallerFixMap(fn: Any?, blks: Any?, nb: Any?): Any? {
     val bi = xaAirFnBlkidx(fn)
     val ic = xaAirOptLIcIncnts(blks, 0L, nb, bi, emptyMap())
-    val fm0 = if (nb > 0L && !((xaAirOptHasHandlerP(blks, 0L, nb)) != null)) xaAirOptLSlEntryFixWalk(0L, blks, bi, ic, emptyMap(), 8L, emptyMap()) else emptyMap()
-    val fm1 = xaAirOptLSlBlksFix(blks, 0L, nb, fm0)
-    return xaAirOptLSlBlksFix(blks, 0L, nb, fm1)
+    val __th_1 = if (nb > 0L && !((xaAirOptHasHandlerP(blks, 0L, nb)) != null)) xaAirOptLSlEntryFixWalk(0L, blks, bi, ic, emptyMap(), 8L, emptyMap()) else emptyMap()
+    val __th_2 = xaAirOptLSlBlksFix(blks, 0L, nb, __th_1)
+    return xaAirOptLSlBlksFix(blks, 0L, nb, __th_2)
 }
 
 // Check that every guarded or `(fix)`-annotated parameter in `gp-m` receives a caller argument proven `fix` in `caller-vt` or `caller-fm`.
@@ -1183,36 +1183,40 @@ private fun xaAirOptLSlBitsLeaf(opnd: Any?, valtbl: Any?, blocks: Any?, domB: An
 // Extract proven `[lo . hi]` untagged fixnum range from a leaf or `l.add`/`l.sub` of two leaf `i64` bits operands.
 private fun xaAirOptLSlBitsRange(opnd: Any?, valtbl: Any?, blocks: Any?, domB: Any?): Any? {
     val r0 = xaAirOptLSlBitsLeaf(opnd, valtbl, blocks, domB)
-    if (pairp(r0)) {
-        return r0
-    } else if (!(xaAirVOpTag(opnd) == "var")) {
-        return null
-    } else {
-        val ve = xaAirVValEntry(xaAirVOpArg1(opnd), valtbl)
-        val b = if (ve == null) -1L else nth(3L, ve)
-        val idx = if (ve == null) -1L else nth(4L, ve)
-        if (!(numberp(b) && b >= 0L && numberp(idx) && idx >= 0L)) {
+    when {
+        pairp(r0) -> {
+            return r0
+        }
+        !(xaAirVOpTag(opnd) == "var") -> {
             return null
-        } else {
-            val ins = xaAirBlkInsts(blocks[b.toInt()])[idx.toInt()]
-            val op = xaAirInstOp(ins).toString()
-            val `as` = xaAirInstArgs(ins)
-            if ((op == "l.add" || op == "l.sub") && xaListLen(`as`) == 2L) {
-                val r1 = xaAirOptLSlBitsLeaf(nth(0L, `as`), valtbl, blocks, domB)
-                val r2 = xaAirOptLSlBitsLeaf(nth(1L, `as`), valtbl, blocks, domB)
-                if (pairp(r1) && pairp(r2)) {
-                    val nlo = if (op == "l.add") r1.first + r2.first else r1.first - r2.second
-                    val nhi = if (op == "l.add") r1.second + r2.second else r1.second - r2.first
-                    if (xaAirOptLAfS60P(nlo) != null && xaAirOptLAfS60P(nhi) != null) {
-                        return Pair(nlo, nhi)
+        }
+        else -> {
+            val ve = xaAirVValEntry(xaAirVOpArg1(opnd), valtbl)
+            val b = if (ve == null) -1L else nth(3L, ve)
+            val idx = if (ve == null) -1L else nth(4L, ve)
+            if (!(numberp(b) && b >= 0L && numberp(idx) && idx >= 0L)) {
+                return null
+            } else {
+                val ins = xaAirBlkInsts(blocks[b.toInt()])[idx.toInt()]
+                val op = xaAirInstOp(ins).toString()
+                val `as` = xaAirInstArgs(ins)
+                if ((op == "l.add" || op == "l.sub") && xaListLen(`as`) == 2L) {
+                    val r1 = xaAirOptLSlBitsLeaf(nth(0L, `as`), valtbl, blocks, domB)
+                    val r2 = xaAirOptLSlBitsLeaf(nth(1L, `as`), valtbl, blocks, domB)
+                    if (pairp(r1) && pairp(r2)) {
+                        val nlo = if (op == "l.add") r1.first + r2.first else r1.first - r2.second
+                        val nhi = if (op == "l.add") r1.second + r2.second else r1.second - r2.first
+                        if (xaAirOptLAfS60P(nlo) != null && xaAirOptLAfS60P(nhi) != null) {
+                            return Pair(nlo, nhi)
+                        } else {
+                            return null
+                        }
                     } else {
                         return null
                     }
                 } else {
                     return null
                 }
-            } else {
-                return null
             }
         }
     }
@@ -1284,29 +1288,33 @@ private fun xaAirOptLSlArgRangeLeaf(a: Any?, valtbl: Any?, blocks: Any?, domB: A
 // Extend `xa-air-opt-l-sl-arg-range-leaf` by one `l.select` join (`min(lo1, lo2) .. max(hi1, hi2)`).
 private fun xaAirOptLSlArgRangeDh(a: Any?, valtbl: Any?, blocks: Any?, domHi: Any?): Any? {
     val r0 = xaAirOptLSlArgRangeLeaf(a, valtbl, blocks, domHi)
-    if (r0 != null) {
-        return r0
-    } else if (!(xaAirVOpTag(a) == "var")) {
-        return null
-    } else {
-        val ve = xaAirVValEntry(xaAirVOpArg1(a), valtbl)
-        val b = if (ve == null) -1L else nth(3L, ve)
-        val idx = if (ve == null) -1L else nth(4L, ve)
-        if (!(numberp(b) && b >= 0L && numberp(idx) && idx >= 0L)) {
+    when {
+        r0 != null -> {
+            return r0
+        }
+        !(xaAirVOpTag(a) == "var") -> {
             return null
-        } else {
-            val ins = xaAirBlkInsts(blocks[b.toInt()])[idx.toInt()]
-            val `as` = xaAirInstArgs(ins)
-            if (xaAirInstOp(ins).toString() == "l.select" && xaListLen(`as`) == 3L) {
-                val r1 = xaAirOptLSlArgRangeLeaf(nth(1L, `as`), valtbl, blocks, domHi)
-                val r2 = xaAirOptLSlArgRangeLeaf(nth(2L, `as`), valtbl, blocks, domHi)
-                if (r1 != null && r2 != null) {
-                    return Pair(if (r1.first < r2.first) r1.first else r2.first, if (r1.second > r2.second) r1.second else r2.second)
+        }
+        else -> {
+            val ve = xaAirVValEntry(xaAirVOpArg1(a), valtbl)
+            val b = if (ve == null) -1L else nth(3L, ve)
+            val idx = if (ve == null) -1L else nth(4L, ve)
+            if (!(numberp(b) && b >= 0L && numberp(idx) && idx >= 0L)) {
+                return null
+            } else {
+                val ins = xaAirBlkInsts(blocks[b.toInt()])[idx.toInt()]
+                val `as` = xaAirInstArgs(ins)
+                if (xaAirInstOp(ins).toString() == "l.select" && xaListLen(`as`) == 3L) {
+                    val r1 = xaAirOptLSlArgRangeLeaf(nth(1L, `as`), valtbl, blocks, domHi)
+                    val r2 = xaAirOptLSlArgRangeLeaf(nth(2L, `as`), valtbl, blocks, domHi)
+                    if (r1 != null && r2 != null) {
+                        return Pair(if (r1.first < r2.first) r1.first else r2.first, if (r1.second > r2.second) r1.second else r2.second)
+                    } else {
+                        return null
+                    }
                 } else {
                     return null
                 }
-            } else {
-                return null
             }
         }
     }
@@ -2121,7 +2129,12 @@ private fun xaAirOptLSlLoopBlksOkP(blks: Any?, bi: Any?, nb: Any?, tot: Any?, ma
         if (tok != null &&
             ir.first != null &&
             xaAirOptLSlParamsFixOnlyP(xaAirBlkParams(blk)) != null &&
-            !((xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")) != null)) {
+            run {
+                val ba = xaAirBlkAttrs(blk)
+                !((xaAirOptTagsHasP(ba, "handler")) != null ||
+                    (xaAirOptTagsHasP(ba, "lv-wfh")) != null ||
+                    (xaAirOptTagsHasP(ba, "lv-wdisp")) != null)
+            }) {
             return xaAirOptLSlLoopBlksOkP(blks, bi + 1L, nb, tot + ni, maxIns, allowMemP, ir.second)
         } else {
             return Pair(null, "bad")
@@ -3765,12 +3778,16 @@ private fun xaAirOptLAfPow2P(m: Any?): Any? {
 
 // Shift non-negative 60-bit mask `m` left by `sh` bits (`0 < sh < 60`), returning nil on overflow past bit 59.
 private fun xaAirOptLAfShlU60(m: Any?, sh: Any?): Any? {
-    if (!(xaAirOptLAfU60P(m) != null) || !numberp(sh) || f64p(sh) || sh <= 0L || sh >= 60L) {
-        return null
-    } else if (m <= (1152921504606846975L shr sh)) {
-        return m shl sh
-    } else {
-        return null
+    when {
+        (!(xaAirOptLAfU60P(m) != null) || !numberp(sh) || f64p(sh) || sh <= 0L || sh >= 60L) -> {
+            return null
+        }
+        m <= (1152921504606846975L shr sh) -> {
+            return m shl sh
+        }
+        else -> {
+            return null
+        }
     }
 }
 
@@ -4026,7 +4043,19 @@ private fun xaAirOptLAfTryShbit(ins: Any?, op: Any?, d0: Any?, fdef: Any?, valtb
                     } else {
                         val fr = xaAirOptLAfFresh("_af_", k, valtbl, used)
                         val src = xaAirInstSrc(ins)
-                        val nop = if (kv == 0L) op else if (op == "l.eq") "l.ne" else "l.eq"
+                        val nop = run {
+                            when {
+                                kv == 0L -> {
+                                    op
+                                }
+                                op == "l.eq" -> {
+                                    "l.ne"
+                                }
+                                else -> {
+                                    "l.eq"
+                                }
+                            }
+                        }
                         val i1 = xaAirMkInst(
                             listOf(listOf(nth(0L, fr), "i64")),
                             "l.and",
@@ -5211,25 +5240,29 @@ private fun xaAirOptLAfEqBr(blk: Any?, b: Any?, fdef: Any?, valtbl: Any?, ublk: 
             }
         }
         val vi = if (cop == "l.eq" || cop == "l.ne") xaAirOptLAfVarImm(xaAirInstArgs(ci)) else null
-        if (vi == null ||
-            !(xaAirOptLAfS60P(vi.second) != null) ||
-            !((xaAirVOpType(listOf("var", vi.first), valtbl)).toString() == "i64") ||
-            (singleInstP != null &&
-                run {
-                    val ds = xaAirInstDsts(ci)
-                    !(pairp(ds) &&
-                        ds.second == null &&
-                        xaAirVDstName(ds.first) == cn &&
-                        run {
-                            val u = ublk[cn]
-                            (u == null || u == b)
-                        })
-                })) {
-            return null
-        } else if (cop == "l.eq") {
-            return listOf(vi.first, vi.second, nth(1L, ta), nth(2L, ta), cn)
-        } else {
-            return listOf(vi.first, vi.second, nth(2L, ta), nth(1L, ta), cn)
+        when {
+            (vi == null ||
+                !(xaAirOptLAfS60P(vi.second) != null) ||
+                !((xaAirVOpType(listOf("var", vi.first), valtbl)).toString() == "i64") ||
+                (singleInstP != null &&
+                    run {
+                        val ds = xaAirInstDsts(ci)
+                        !(pairp(ds) &&
+                            ds.second == null &&
+                            xaAirVDstName(ds.first) == cn &&
+                            run {
+                                val u = ublk[cn]
+                                (u == null || u == b)
+                            })
+                    })) -> {
+                return null
+            }
+            cop == "l.eq" -> {
+                return listOf(vi.first, vi.second, nth(1L, ta), nth(2L, ta), cn)
+            }
+            else -> {
+                return listOf(vi.first, vi.second, nth(2L, ta), nth(1L, ta), cn)
+            }
         }
     }
 }
