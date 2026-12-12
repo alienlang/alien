@@ -729,7 +729,19 @@ pub fn xa_be_wasm_emit_tailcall(tm: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let tg = xa_be_wasm_retguard(xa_air_term_attrs(tm));
     if (al_truthy(&(same)) && tg.is_none() && (!(al_truthy(&(xa_be_wasm_variadic_p(nm, mc)))))) {
         let r = xa_be_wasm_ops(tail(args), xa_be_wasm_info_pvts(info), fx, mc, acc);
-        cons(xa_be_wasm_rcall(nth(0, info), tail(r), xa_be_wasm_epi(fx, tail(r), head(r))), tail(r))
+        if al_truthy(&(xa_be_wasm_o(tail(r), "no-tail-call"))) {
+            cons(
+                {
+                    let __th_1 = head(r);
+                    let __th_2 = xa_obj_wasm_call(nth(0, info), __th_1);
+                    let __th_3 = xa_be_wasm_epi(fx, tail(r), __th_2);
+                    xa_obj_wasm_return(__th_3)
+                },
+                tail(r)
+            )
+        } else {
+            cons(xa_obj_wasm_return_call(nth(0, info), xa_be_wasm_epi(fx, tail(r), head(r))), tail(r))
+        }
     } else {
         let cr = xa_be_wasm_emit_call_core(nm, tail(args), fx, mc, acc);
         cons(
@@ -778,7 +790,10 @@ pub fn xa_be_wasm_emit_tailcall_clo(tm: Val, fx: Val, mc: Val, acc: Val) -> Val 
     let cargs = tail(args);
     let tg = xa_be_wasm_retguard(xa_air_term_attrs(tm));
     let argc = xa_list_len(cargs);
-    let tail_p = (tg.is_none() && ((argc <= 1024) && (fx.get("res") == vec![126])));
+    let tail_p = (
+        (!(al_truthy(&(xa_be_wasm_o(mc, "no-tail-call"))))) &&
+        (tg.is_none() && ((argc <= 1024) && (fx.get("res") == vec![126])))
+    );
     let r1 = if al_truthy(&(tail_p)) {
         xa_be_wasm_stage_tail(cargs, 0, fx, mc, acc)
     } else {

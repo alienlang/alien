@@ -2522,7 +2522,6 @@ function xaBeX64LvTgtIn(lbl, lblToBid, liveInM) {
 }
 
 /** True when RFLAGS (bit 65536) is dead at jump target `lbl` (local block or external non-local ABI/trap label). */
-// local
 function xaBeX64LvTgtFlDeadP(lbl, lblToBid, liveInM) {
   const tin = xaBeX64LvTgtIn(lbl, lblToBid, liveInM);
   if ((tin >= 0n)) {
@@ -3162,7 +3161,8 @@ function xaBeX64LvRwSetcc(ins, rem, o0, out, outLives, lblToBid, liveInM, callAr
         return ex;
       } else {
         const m = xaBeX64LvFindCmovPre(r, tail(out), tail(outLives), 2n, null);
-        if ((m === null)) {
+        if (((m === null) ||
+          (al_equal(nth(1n, nth(2n, m)), "e") && (!(al_truthy(xaBeX64InvertibleCcP(nth(1n, ins)))))))) {
           return null;
         } else {
           const preTs = nth(0n, m);

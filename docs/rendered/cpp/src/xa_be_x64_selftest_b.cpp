@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 99 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -437,6 +437,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_be_x64_tramp_catch_barrier_onto(auto c_sym, auto acc);
 [[nodiscard]] AlVal xa_be_x64_tramp_clear_err_onto(auto l_skip, auto acc);
 [[nodiscard]] AlVal xa_be_x64_st_avx2_bad_go(auto insts, auto valtbl, auto vmap, auto lm, int64_t k, auto acc);
+[[nodiscard]] AlVal xa_be_x64_lv_setcc_ztest_selftest();
 
 /// Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 [[nodiscard]] AlVal xa_be_x64_tramp_nil_slots(auto idx, auto m, auto acc) {
@@ -4643,10 +4644,60 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
     }
   );
-  if (al_truthy(ok)) {
+  if (al_truthy(ok) && al_truthy(xa_be_x64_lv_setcc_ztest_selftest())) {
     return true;
   } else {
     throw std::runtime_error(al_str("x64 noop-tmpsave selftest failed"));
+  }
+}
+
+/// Verify `xa-be-x64-lv-rw-setcc` skips non-invertible parity `setp`+`cmove` without crashing and
+/// `xa-be-x64-lv-ztest-scan` preserves `test r, r; je L` when target `L` reads RFLAGS.
+[[nodiscard]] AlVal xa_be_x64_lv_setcc_ztest_selftest() {
+  const auto ir_setp = al_list(
+    sexp(int64_t{0}, "xfn_setp_cmove"),
+    sexp(int64_t{140}, "p", int64_t{8}),
+    sexp(int64_t{141}, int64_t{8}),
+    sexp(int64_t{28}, int64_t{8}, int64_t{8}),
+    sexp(int64_t{76}, "e", int64_t{0}, int64_t{1}),
+    sexp(int64_t{21})
+  );
+  const auto out_setp = xa_be_x64_liveness_opt(ir_setp);
+  const auto ir_zfl = al_list(
+    sexp(int64_t{0}, "xfn_ztest_fl"),
+    sexp(int64_t{4}, int64_t{8}, int64_t{0}),
+    sexp(int64_t{11}, int64_t{0}, int64_t{1}),
+    sexp(int64_t{28}, int64_t{8}, int64_t{8}),
+    sexp(int64_t{5}, "e", int64_t{10}),
+    sexp(int64_t{4}, int64_t{0}, int64_t{99}),
+    sexp(int64_t{21}),
+    sexp(int64_t{0}, int64_t{10}),
+    sexp(int64_t{76}, "e", int64_t{0}, int64_t{1}),
+    sexp(int64_t{21})
+  );
+  const auto out_zfl = xa_be_x64_liveness_opt(ir_zfl);
+  const auto ir_zok = al_list(
+    sexp(int64_t{0}, "xfn_ztest_ok"),
+    sexp(int64_t{4}, int64_t{8}, int64_t{0}),
+    sexp(int64_t{11}, int64_t{0}, int64_t{1}),
+    sexp(int64_t{28}, int64_t{8}, int64_t{8}),
+    sexp(int64_t{5}, "e", int64_t{10}),
+    sexp(int64_t{4}, int64_t{0}, int64_t{99}),
+    sexp(int64_t{21}),
+    sexp(int64_t{0}, int64_t{10}),
+    sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+    sexp(int64_t{21})
+  );
+  const auto out_zok = xa_be_x64_liveness_opt(ir_zok);
+  if (al_truthy(xa_be_x64_ir_has_exact_op_p(out_setp, sexp(int64_t{140}, "p", int64_t{8}))) &&
+    al_truthy(xa_be_x64_ir_has_exact_op_p(out_setp, sexp(int64_t{76}, "e", int64_t{0}, int64_t{1}))) &&
+    al_truthy(xa_be_x64_ir_has_exact_op_p(out_zfl, sexp(int64_t{28}, int64_t{8}, int64_t{8}))) &&
+    al_truthy(xa_be_x64_ir_has_exact_op_p(out_zfl, sexp(int64_t{5}, "e", int64_t{10}))) &&
+    (!(al_truthy(xa_be_x64_ir_has_exact_op_p(out_zok, sexp(int64_t{28}, int64_t{8}, int64_t{8}))))) &&
+    al_truthy(xa_be_x64_ir_has_exact_op_p(out_zok, sexp(int64_t{7}, int64_t{10})))) {
+    return true;
+  } else {
+    throw std::runtime_error(al_str("x64 lv setcc-parity / ztest live-flags selftest failed"));
   }
 }
 

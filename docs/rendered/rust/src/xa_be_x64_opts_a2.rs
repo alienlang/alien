@@ -5176,7 +5176,7 @@ fn xa_be_x64_lv_ztest_ok_p(x: Val, r_bit: Val) -> Val {
 }
 
 // local
-fn xa_be_x64_lv_ztest_scan(r: Val, r_bit: Val, xs: Val, ls: Val, steps: i64, mid_rev: Val) -> Val {
+fn xa_be_x64_lv_ztest_scan(r: Val, r_bit: Val, xs: Val, ls: Val, steps: i64, mid_rev: Val, lbl_to_bid: Val, live_in_m: Val) -> Val {
     if (xs.is_none() || tail(xs).is_none()) {
         None
     } else {
@@ -5187,14 +5187,16 @@ fn xa_be_x64_lv_ztest_scan(r: Val, r_bit: Val, xs: Val, ls: Val, steps: i64, mid
             (nth(1, x) == r) &&
             (nth(2, x) == r) &&
             ((head(x1) == 5) || (head(x1) == 6)) &&
-            ((nth(1, x1) == "ne") || (nth(1, x1) == "e")) &&
+            ((nth(1, x1) == "ne") ||
+                ((nth(1, x1) == "e") &&
+                    al_truthy(&(xa_be_x64_lv_tgt_fl_dead_p(nth(2, x1), lbl_to_bid, live_in_m))))) &&
             ((l1 & 65536) == 0)) {
             let rep = (if (nth(1, x1) == "ne") { mid_rev } else { cons(vec![7, nth(2, x1)], mid_rev) });
             vec![rep, l1, tail(tail(xs)), tail(tail(ls))]
         } else if (steps <= 0) {
             None
         } else if al_truthy(&(xa_be_x64_lv_ztest_ok_p(x, r_bit))) {
-            xa_be_x64_lv_ztest_scan(r, r_bit, tail(xs), tail(ls), al_wrap((steps - 1)), cons(x, mid_rev))
+            xa_be_x64_lv_ztest_scan(r, r_bit, tail(xs), tail(ls), al_wrap((steps - 1)), cons(x, mid_rev), lbl_to_bid, live_in_m)
         } else {
             None
         }
@@ -5207,7 +5209,7 @@ fn xa_be_x64_lv_fold_zero_test(ins: Val, rem: Val, out: Val, out_lives: Val, lbl
     if ((r == 4) || (r == 5)) {
         None
     } else {
-        let hit = xa_be_x64_lv_ztest_scan(r, al_wrap((1 << (r & 63))), out, out_lives, 6, None);
+        let hit = xa_be_x64_lv_ztest_scan(r, al_wrap((1 << (r & 63))), out, out_lives, 6, None, lbl_to_bid, live_in_m);
         if hit.is_none() {
             None
         } else {

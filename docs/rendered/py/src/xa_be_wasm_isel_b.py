@@ -669,7 +669,19 @@ def xa_be_wasm_emit_tailcall(tm, fx, mc, acc):
     tg = xa_be_wasm_retguard(xa_air_term_attrs(tm))
     if (al_truthy(same) and (tg is None) and (not al_truthy(xa_be_wasm_variadic_p(nm, mc)))):
         r = xa_be_wasm_ops(tail(args), xa_be_wasm_info_pvts(info), fx, mc, acc)
-        return cons(xa_be_wasm_rcall(nth(0, info), tail(r), xa_be_wasm_epi(fx, tail(r), head(r))), tail(r))
+        if al_truthy(xa_be_wasm_o(tail(r), "no-tail-call")):
+            return cons(
+                (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                (lambda __th_3: xa_obj_wasm_return(__th_3))(xa_be_wasm_epi(fx, tail(r), __th_2))
+                        )(xa_obj_wasm_call(nth(0, info), __th_1))
+                )(head(r)),
+                tail(r)
+            )
+        else:
+            return cons(xa_obj_wasm_return_call(nth(0, info), xa_be_wasm_epi(fx, tail(r), head(r))), tail(r))
     else:
         cr = xa_be_wasm_emit_call_core(nm, tail(args), fx, mc, acc)
         return cons(
@@ -716,7 +728,10 @@ def xa_be_wasm_emit_tailcall_clo(tm, fx, mc, acc):
     cargs = tail(args)
     tg = xa_be_wasm_retguard(xa_air_term_attrs(tm))
     argc = xa_list_len(cargs)
-    tail_p = (al_bool((tg is None)) and (al_bool((argc <= 1024)) and al_equal(fx.get("res"), [126])))
+    tail_p = (
+        al_bool((not al_truthy(xa_be_wasm_o(mc, "no-tail-call")))) and
+        (al_bool((tg is None)) and (al_bool((argc <= 1024)) and al_equal(fx.get("res"), [126])))
+    )
     r1 = (
         xa_be_wasm_stage_tail(cargs, 0, fx, mc, acc)
         if al_truthy(tail_p)

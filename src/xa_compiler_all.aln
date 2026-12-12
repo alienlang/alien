@@ -228967,7 +228967,7 @@ RH U2 ^ !RH0 xA8w
       (let ((v (xa-be-x64-lv-get live-in-m tbid))) (if (null v) 0 v)))))
 
 ;; True when RFLAGS (bit 65536) is dead at jump target `lbl` (local block or external non-local ABI/trap label).
-(def- xa-be-x64-lv-tgt-fl-dead-p (lbl lbl-to-bid live-in-m)
+(def xa-be-x64-lv-tgt-fl-dead-p (lbl lbl-to-bid live-in-m)
   (let ((tin (xa-be-x64-lv-tgt-in lbl lbl-to-bid live-in-m)))
     (if (fx>= tin 0) (fx= (fxand tin 65536) 0) (not (xa-be-x64-peep-local-lbl-p lbl)))))
 
@@ -229276,7 +229276,8 @@ RH U2 ^ !RH0 xA8w
            (if (not (null ex))
              ex
              (let ((m (xa-be-x64-lv-find-cmov-pre r (cdr out) (cdr out-lives) 2 nil)))
-               (if (null m)
+               (if (or (null m)
+                       (and (equal (nth 1 (nth 2 m)) "e") (not (xa-be-x64-invertible-cc-p (nth 1 ins)))))
                  nil
                  (let* ((pre-ts (nth 0 m)) (post-ts (nth 1 m)) (cmov (nth 2 m))
                         (l-cmov (nth 3 m)) (tail-o (nth 4 m)) (tail-l (nth 5 m))
@@ -233753,25 +233754,26 @@ RH U2 ^ !RH0 xA8w
          (let ((rw (xa-be-x64-lv-emg-rw-mask x 1)))
            (and (fx>= rw 0) (fx= (fxand rw r-bit) 0))))))
 
-(def- xa-be-x64-lv-ztest-scan (r r-bit xs ls (steps i64) mid-rev)
+(def- xa-be-x64-lv-ztest-scan (r r-bit xs ls (steps i64) mid-rev lbl-to-bid live-in-m)
   (if (or (null xs) (null (cdr xs))) nil
     (let ((x (car xs)) (x1 (cadr xs)) (l1 (cadr ls)))
       (cond
         ((and (fx= (car x) 28) (fx= (nth 1 x) r) (fx= (nth 2 x) r)
               (or (fx= (car x1) 5) (fx= (car x1) 6))
-              (or (equal (nth 1 x1) "ne") (equal (nth 1 x1) "e"))
+              (or (equal (nth 1 x1) "ne")
+                  (and (equal (nth 1 x1) "e") (xa-be-x64-lv-tgt-fl-dead-p (nth 2 x1) lbl-to-bid live-in-m)))
               (fx= (fxand l1 65536) 0))
          (let ((rep (if (equal (nth 1 x1) "ne") mid-rev (cons (list 7 (nth 2 x1)) mid-rev))))
            (list rep l1 (cdr (cdr xs)) (cdr (cdr ls)))))
         ((fx<= steps 0) nil)
         ((xa-be-x64-lv-ztest-ok-p x r-bit)
-         (xa-be-x64-lv-ztest-scan r r-bit (cdr xs) (cdr ls) (fx- steps 1) (cons x mid-rev)))
+         (xa-be-x64-lv-ztest-scan r r-bit (cdr xs) (cdr ls) (fx- steps 1) (cons x mid-rev) lbl-to-bid live-in-m))
         (t nil)))))
 
 (def- xa-be-x64-lv-fold-zero-test (ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((r (nth 1 ins)))
     (if (or (fx= r 4) (fx= r 5)) nil
-      (let ((hit (xa-be-x64-lv-ztest-scan r (fxshl 1 r) out out-lives 6 nil)))
+      (let ((hit (xa-be-x64-lv-ztest-scan r (fxshl 1 r) out out-lives 6 nil lbl-to-bid live-in-m)))
         (if (null hit) nil
           (let* ((res (xa-be-x64-lv-prepend-rewritten (nth 0 hit) (nth 1 hit) (nth 2 hit) (nth 3 hit)
                         lbl-to-bid live-in-m call-arity-m ret-mask))
@@ -245074,7 +245076,27 @@ RH U2 ^ !RH0 xA8w
                   (xa-be-x64-ir-has-exact-op-p out-esc (list 2 1 5 -96))
                   (xa-be-x64-ir-has-exact-op-p out-def (list 3 5 -96 1))
                   (xa-be-x64-ir-has-exact-op-p out-def (list 2 1 5 -96)))))
-    (if ok t (error "x64 noop-tmpsave selftest failed"))))
+    (if (and ok (xa-be-x64-lv-setcc-ztest-selftest)) t (error "x64 noop-tmpsave selftest failed"))))
+
+;; Verify `xa-be-x64-lv-rw-setcc` skips non-invertible parity `setp`+`cmove` without crashing and
+;; `xa-be-x64-lv-ztest-scan` preserves `test r, r; je L` when target `L` reads RFLAGS.
+(def xa-be-x64-lv-setcc-ztest-selftest ()
+  (let* ((ir-setp (list '(0 "xfn_setp_cmove") '(140 "p" 8) '(141 8) '(28 8 8) '(76 "e" 0 1) '(21)))
+         (out-setp (xa-be-x64-liveness-opt ir-setp))
+         (ir-zfl (list '(0 "xfn_ztest_fl") '(4 8 0) '(11 0 1) '(28 8 8) '(5 "e" 10)
+                   '(4 0 99) '(21) '(0 10) '(76 "e" 0 1) '(21)))
+         (out-zfl (xa-be-x64-liveness-opt ir-zfl))
+         (ir-zok (list '(0 "xfn_ztest_ok") '(4 8 0) '(11 0 1) '(28 8 8) '(5 "e" 10)
+                   '(4 0 99) '(21) '(0 10) '(4 0 7) '(21)))
+         (out-zok (xa-be-x64-liveness-opt ir-zok)))
+    (if (and (xa-be-x64-ir-has-exact-op-p out-setp '(140 "p" 8))
+             (xa-be-x64-ir-has-exact-op-p out-setp '(76 "e" 0 1))
+             (xa-be-x64-ir-has-exact-op-p out-zfl '(28 8 8))
+             (xa-be-x64-ir-has-exact-op-p out-zfl '(5 "e" 10))
+             (not (xa-be-x64-ir-has-exact-op-p out-zok '(28 8 8)))
+             (xa-be-x64-ir-has-exact-op-p out-zok '(7 10)))
+      t
+      (error "x64 lv setcc-parity / ztest live-flags selftest failed"))))
 
 ;; Verify `xa-be-x64-avx-exit-live` steps to the exact first backedge in a multi-backedge block and fails closed on mismatch.
 (def xa-be-x64-avx-exit-live-selftest ()
@@ -290544,6 +290566,16 @@ RH U2 ^ !RH0 xA8w
            (vm (if (eq st 'top) (map) st)))
       (xa-be-a64-acse-rw-all bvec (fx+ i 1) nb in-m (xa-be-a64-acse-rw-blk (nth 0 blk) vm acc)))))
 
+;; Seed `in-m` with empty `(map)` for every local label whose address is taken via `adr-lbl`/`adr-lbl-add` (e.g. catch handlers).
+(def- xa-be-a64-acse-seed-adr (xs lbl-m in-m)
+  (if (null xs)
+    in-m
+    (let* ((ins (car xs)) (op (car ins))
+           (in1 (if (and (or (eq op 'adr-lbl) (eq op 'adr-lbl-add)) (has lbl-m (nth 2 ins)))
+                  (put in-m (get lbl-m (nth 2 ins)) (map))
+                  in-m)))
+      (xa-be-a64-acse-seed-adr (cdr xs) lbl-m in1))))
+
 ;; CFG-wide Kildall available-expression CSE (`add-i`/`sub-i`/`movz`/`orr-bm`/`sbfm`/`ubfm`) + bitmask immediate folding.
 ;; Eliminates redundant `add x16, base, #disp` across negative-index cold diamonds and loops, failing closed if unconverged.
 (def xa-be-a64-pp-val-cse (xs)
@@ -290553,7 +290585,8 @@ RH U2 ^ !RH0 xA8w
       (let* ((bvec (car sp)) (lbl-m (cdr sp)) (nb (vec-len bvec)))
         (if (or (fx= nb 0) (fx> nb 800))
           xs
-          (let ((in-m (xa-be-a64-acse-solve bvec nb lbl-m (put (map) 0 (map)) 8)))
+          (let* ((in0 (xa-be-a64-acse-seed-adr xs lbl-m (put (map) 0 (map))))
+                 (in-m (xa-be-a64-acse-solve bvec nb lbl-m in0 8)))
             (if (null in-m) xs (xa-be-a64-acse-rw-all bvec 0 nb in-m nil))))))))
 
 ;; Collect referenced branch/address-target labels into a map, or return `nil` if indirect `br` exists.
@@ -290986,6 +291019,9 @@ RH U2 ^ !RH0 xA8w
                    '((lbl "f") (orr-bm 4 31 61 31) (and-r 5 2 4) (and-r 6 3 4) (add-r 0 5 6) (ret))))
          (cse-br (xa-be-a64-pp-val-cse
                    '((lbl "f") (add-i 16 0 11) (br 1) (lbl ".Lj") (add-i 16 0 11) (ret))))
+         (cse-adr (xa-be-a64-pp-val-cse
+                    '((lbl "f") (adr-lbl 16 10) (movz 19 42 0) (bl "rt_b_error")
+                      (movz 19 7 0) (b 10) (lbl 10) (movz 19 7 0) (mov-rr 0 19) (ret))))
          (fp-ok (xa-be-a64-pp-fwd-fp-reloads
                   '((lbl "f") (stur-x 1 29 -24) (cmp-i 2 0) (bcond "eq" ".Le") (ldur-x 1 29 -24) (lbl ".Le") (ret)) -64))
          (fp-alloca (xa-be-a64-pp-fwd-fp-reloads
@@ -291028,6 +291064,7 @@ RH U2 ^ !RH0 xA8w
          (fx= (xa-list-len cse-loop) 13)
          (equal cse-bm '((lbl "f") (orr-bm 4 31 61 31) (and-bm 5 2 61 31) (and-bm 6 3 61 31) (add-r 0 5 6) (ret)))
          (fx= (xa-list-len cse-br) 6)
+         (fx= (xa-list-len cse-adr) 10)
          (equal fp-ok '((lbl "f") (stur-x 1 29 -24) (cmp-i 2 0) (bcond "eq" ".Le") (lbl ".Le") (ret)))
          (fx= (xa-list-len fp-alloca) 5)
          (fx= (xa-list-len fp-call) 5)
@@ -301883,7 +301920,9 @@ RH U2 ^ !RH0 xA8w
          (tg (xa-be-wasm-retguard (xa-air-term-attrs tm))))
     (if (and same (null tg) (not (xa-be-wasm-variadic-p nm mc)))
       (let ((r (xa-be-wasm-ops (cdr args) (xa-be-wasm-info-pvts info) fx mc acc)))
-        (cons (xa-be-wasm-rcall (nth 0 info) (cdr r) (xa-be-wasm-epi fx (cdr r) (car r))) (cdr r)))
+        (if (xa-be-wasm-o (cdr r) "no-tail-call")
+          (cons (->> (car r) (xa-obj-wasm-call (nth 0 info)) (xa-be-wasm-epi fx (cdr r)) (xa-obj-wasm-return)) (cdr r))
+          (cons (xa-obj-wasm-return-call (nth 0 info) (xa-be-wasm-epi fx (cdr r) (car r))) (cdr r))))
       (let ((cr (xa-be-wasm-emit-call-core nm (cdr args) fx mc acc)))
         (cons (xa-be-wasm-guard-ret tg (nth 2 cr) fx (nth 1 cr) (xa-be-wasm-call-legacy info (nth 0 cr)))
               (nth 1 cr))))))
@@ -301917,7 +301956,7 @@ RH U2 ^ !RH0 xA8w
          (cargs (cdr args))
          (tg (xa-be-wasm-retguard (xa-air-term-attrs tm)))
          (argc (xa-list-len cargs))
-         (tail-p (and (null tg) (fx<= argc 1024) (equal (get fx "res") (list 126))))
+         (tail-p (and (not (xa-be-wasm-o mc "no-tail-call")) (null tg) (fx<= argc 1024) (equal (get fx "res") (list 126))))
          (r1 (if tail-p (xa-be-wasm-stage-tail cargs 0 fx mc acc) (xa-be-wasm-stage cargs 0 fx mc acc)))
          (r2 (xa-be-wasm-clo-callee (car args) argc tail-p fx (cdr r1) (car r1))))
     (if tail-p

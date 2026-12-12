@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 98 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 99 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3617,10 +3617,51 @@ def xa_be_x64_noop_tmpsave_selftest():
         if (not al_truthy(xa_be_x64_ir_has_exact_op_p(out_pos, [3, 5, -96, 1])))
         else None
     )
-    if al_truthy(ok):
+    if (al_truthy(ok) and al_truthy(xa_be_x64_lv_setcc_ztest_selftest())):
         return True
     else:
         raise RuntimeError("x64 noop-tmpsave selftest failed")
+
+# Verify `xa-be-x64-lv-rw-setcc` skips non-invertible parity `setp`+`cmove` without crashing and
+# `xa-be-x64-lv-ztest-scan` preserves `test r, r; je L` when target `L` reads RFLAGS.
+def xa_be_x64_lv_setcc_ztest_selftest():
+    ir_setp = [[0, "xfn_setp_cmove"], [140, "p", 8], [141, 8], [28, 8, 8], [76, "e", 0, 1], [21]]
+    out_setp = xa_be_x64_liveness_opt(ir_setp)
+    ir_zfl = [
+        [0, "xfn_ztest_fl"],
+        [4, 8, 0],
+        [11, 0, 1],
+        [28, 8, 8],
+        [5, "e", 10],
+        [4, 0, 99],
+        [21],
+        [0, 10],
+        [76, "e", 0, 1],
+        [21]
+    ]
+    out_zfl = xa_be_x64_liveness_opt(ir_zfl)
+    ir_zok = [
+        [0, "xfn_ztest_ok"],
+        [4, 8, 0],
+        [11, 0, 1],
+        [28, 8, 8],
+        [5, "e", 10],
+        [4, 0, 99],
+        [21],
+        [0, 10],
+        [4, 0, 7],
+        [21]
+    ]
+    out_zok = xa_be_x64_liveness_opt(ir_zok)
+    if (al_truthy(xa_be_x64_ir_has_exact_op_p(out_setp, [140, "p", 8])) and
+        al_truthy(xa_be_x64_ir_has_exact_op_p(out_setp, [76, "e", 0, 1])) and
+        al_truthy(xa_be_x64_ir_has_exact_op_p(out_zfl, [28, 8, 8])) and
+        al_truthy(xa_be_x64_ir_has_exact_op_p(out_zfl, [5, "e", 10])) and
+        (not al_truthy(xa_be_x64_ir_has_exact_op_p(out_zok, [28, 8, 8]))) and
+        al_truthy(xa_be_x64_ir_has_exact_op_p(out_zok, [7, 10]))):
+        return True
+    else:
+        raise RuntimeError("x64 lv setcc-parity / ztest live-flags selftest failed")
 
 # Verify `xa-be-x64-avx-exit-live` steps to the exact first backedge in a multi-backedge block and fails closed on mismatch.
 def xa_be_x64_avx_exit_live_selftest():

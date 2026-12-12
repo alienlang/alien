@@ -734,7 +734,19 @@ function xaBeWasmEmitTailcall(tm, fx, mc, acc) {
   const tg = xaBeWasmRetguard(xaAirTermAttrs(tm));
   if ((al_truthy(same) && (tg === null) && (!(al_truthy(xaBeWasmVariadicP(nm, mc)))))) {
     const r = xaBeWasmOps(tail(args), xaBeWasmInfoPvts(info), fx, mc, acc);
-    return cons(xaBeWasmRcall(nth(0n, info), tail(r), xaBeWasmEpi(fx, tail(r), head(r))), tail(r));
+    if (al_truthy(xaBeWasmO(tail(r), "no-tail-call"))) {
+      return cons(
+        (() => {
+          const __th_1 = head(r);
+          const __th_2 = xaObjWasmCall(nth(0n, info), __th_1);
+          const __th_3 = xaBeWasmEpi(fx, tail(r), __th_2);
+          return xaObjWasmReturn(__th_3);
+        })(),
+        tail(r)
+      );
+    } else {
+      return cons(xaObjWasmReturnCall(nth(0n, info), xaBeWasmEpi(fx, tail(r), head(r))), tail(r));
+    }
   } else {
     const cr = xaBeWasmEmitCallCore(nm, tail(args), fx, mc, acc);
     return cons(
@@ -784,8 +796,11 @@ function xaBeWasmEmitTailcallClo(tm, fx, mc, acc) {
   const tg = xaBeWasmRetguard(xaAirTermAttrs(tm));
   const argc = xaListLen(cargs);
   const tailP = (
-    al_bool((tg === null)) &&
-    (al_bool((argc <= 1024n)) && al_equal((fx.get("res") ?? null), [126n]))
+    al_bool((!(al_truthy(xaBeWasmO(mc, "no-tail-call"))))) &&
+    (
+      al_bool((tg === null)) &&
+      (al_bool((argc <= 1024n)) && al_equal((fx.get("res") ?? null), [126n]))
+    )
   );
   const r1 = (
     al_truthy(tailP)
