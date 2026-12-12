@@ -254,6 +254,12 @@
                        "(27 0 8) (37 8 10) (187 8 3 1 16) "
                        "(27 0 8) (37 8 10) (187 8 3 1 8) "
                        "(27 0 8) (37 8 10) (187 8 3 1 0)) nil 0 1 1)")) ""))
+         (lf-hoist-add (sh/exec-cmd (list comp "--call" "xa-be-x64-lf-analyze" "--args"
+                         (cat "(((5 \"l\" 9) (10 1 4096) (27 0 8) (11 1 32) "
+                              "(37 8 10) (187 8 3 1 24) "
+                              "(27 0 8) (37 8 10) (187 8 3 1 16) "
+                              "(27 0 8) (37 8 10) (187 8 3 1 8) "
+                              "(27 0 8) (37 8 10) (187 8 3 1 0)) nil 0 1 1)")) ""))
          (g-reg (sh/exec-cmd (list comp "--call" "xa-gas-inst" "--args" "((249 16 1 2))") ""))
          (g-i257 (sh/exec-cmd (list comp "--call" "xa-gas-inst" "--args" "((257 0 1 2 2))") ""))
          (g-i258 (sh/exec-cmd (list comp "--call" "xa-gas-inst" "--args" "((258 0 1 255))") ""))
@@ -267,10 +273,12 @@
                   "IR-unit: Mode 4 lf-analyze never hoists cnt into inv-consts (keeps cnt-add in scalar fold)" (at lf-opus-split 1))
               (fx+ (ck (and (fx= (at lf-ok 0) 0) (s/starts-with (s/trim (at lf-ok 1)) "(jl-i 1 4096 -1 32 3 0 "))
                        "IR-unit: Mode 4 lf-analyze accepts pure step-32 load-prep+fold loop" (at lf-ok 1))
-                   (ck (and (not (fx= (at g-reg 0) 0)) (not (fx= (at g-i257 0) 0)) (not (fx= (at g-i258 0) 0))
-                            (not (fx= (at e-reg 0) 0)) (not (fx= (at e-i257 0) 0)) (not (fx= (at e-i258 0) 0)))
-                       "IR-unit: GAS and direct encoder both fail closed on reg=16, vinserti128 imm=2, vextracti128 imm=255"
-                       (cat (str (at g-reg 0)) (cat "/" (str (at e-reg 0))))))))))
+                   (fx+ (ck (and (fx= (at lf-hoist-add 0) 0) (s/starts-with (s/trim (at lf-hoist-add 1)) "(jl-i 1 4096 -1 32 3 0 "))
+                            "IR-unit: Mode 4 lf-analyze sinks hoisted add-cnt latch past lane-3 scalar fold" (at lf-hoist-add 1))
+                        (ck (and (not (fx= (at g-reg 0) 0)) (not (fx= (at g-i257 0) 0)) (not (fx= (at g-i258 0) 0))
+                                 (not (fx= (at e-reg 0) 0)) (not (fx= (at e-i257 0) 0)) (not (fx= (at e-i258 0) 0)))
+                            "IR-unit: GAS and direct encoder both fail closed on reg=16, vinserti128 imm=2, vextracti128 imm=255"
+                            (cat (str (at g-reg 0)) (cat "/" (str (at e-reg 0)))))))))))
 
 ;; Direct compiler IR unit tests for all 6 latch kinds (`js`/`jl-r`/`jl-m`/`jl-i`/`jg`/`jne1`), negative rejections, & `%r10` mask.
 (def- check-ir-units ((comp str)) -> i64 (!io !exec)
