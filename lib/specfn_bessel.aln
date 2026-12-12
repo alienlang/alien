@@ -198,58 +198,61 @@
       (bind ((pp f64) (qq f64)) (cf2-jy 2.0 cr ci dr di p0 q0 b vv)
         (jy-normalize v x pp qq))))
 
+  ;; Portable table lookup for 1/k (1 <= k <= 64); emit_arms.py lowers calls to INV_K[k] in all comparison languages.
+  (def- inv-k ((k i64)) -> f64
+    (bytes-f64-at (inv-k-tab) (fxshl k 3)))
+
   ;; Sums both Hankel asymptotic halves (P at even k, Q at odd k) in a single 2x-unrolled pass with 0 divsd (table 1/k).
   (def- hankel-pq-into ((out !f64-vec) (mu f64) (ix f64) (k i64) (a f64) (t0 f64) (at0 f64) (p f64) (q f64)) -> !f64-vec
-    (let* ((tab (inv-k-tab))
-           (b (f64* t0 (f64* (f64* (f64- mu (f64* a a)) (bytes-f64-at tab (fxshl k 3))) ix)))
-           (ab (abs-m b)))
-      (if (or (fx> k 64) (f64> ab at0))
-        (f64-vec-set (f64-vec-set out 0 p) 1 q)
-        (let ((qq (f64+ q b)))
-          (if (f64< ab 9e-19)
-            (f64-vec-set (f64-vec-set out 0 p) 1 qq)
-            (let* ((k2 (fx+ k 1)) (a2 (f64+ a 2.0))
-                   (b2 (f64* b (f64* (f64* (f64- mu (f64* a2 a2)) (bytes-f64-at tab (fxshl k2 3))) ix)))
-                   (ab2 (abs-m b2)))
-              (if (or (fx> k2 64) (f64> ab2 ab))
-                (f64-vec-set (f64-vec-set out 0 p) 1 qq)
-                (let* ((w2 (f64- 0.0 b2)) (pp (f64+ p w2)))
-                  (if (f64< ab2 9e-19)
-                    (f64-vec-set (f64-vec-set out 0 pp) 1 qq)
-                    (hankel-pq-into out mu ix (fx+ k 2) (f64+ a 4.0) w2 ab2 pp qq))))))))))
+    (if (fx> k 64)
+      (f64-vec-set (f64-vec-set out 0 p) 1 q)
+      (let* ((tab (inv-k-tab))
+             (b (f64* t0 (f64* (f64* (f64- mu (f64* a a)) (bytes-f64-at tab (fxshl k 3))) ix)))
+             (ab (abs-m b)))
+        (if (f64> ab at0)
+          (f64-vec-set (f64-vec-set out 0 p) 1 q)
+          (let ((qq (f64+ q b)))
+            (if (f64< ab 9e-19)
+              (f64-vec-set (f64-vec-set out 0 p) 1 qq)
+              (let ((k2 (fx+ k 1)))
+                (if (fx> k2 64)
+                  (f64-vec-set (f64-vec-set out 0 p) 1 qq)
+                  (let* ((a2 (f64+ a 2.0))
+                         (b2 (f64* b (f64* (f64* (f64- mu (f64* a2 a2)) (bytes-f64-at tab (fxshl k2 3))) ix)))
+                         (ab2 (abs-m b2)))
+                    (if (f64> ab2 ab)
+                      (f64-vec-set (f64-vec-set out 0 p) 1 qq)
+                      (let* ((w2 (f64- 0.0 b2)) (pp (f64+ p w2)))
+                        (if (f64< ab2 9e-19)
+                          (f64-vec-set (f64-vec-set out 0 pp) 1 qq)
+                          (hankel-pq-into out mu ix (fx+ k 2) (f64+ a 4.0) w2 ab2 pp qq)))))))))))))
 
-  ;; Sums the even-k Hankel series P in 2x-unrolled steps carrying kf as f64 (zero int->f64 conversion per step).
-  (def- hankel-sum-p ((mu f64) (ix f64) (kf f64) (t0 f64) (at0 f64) (p f64)) -> f64
-    (let* ((a (f64- (f64* 2.0 kf) 1.0)) (b (f64* t0 (f64* (f64/ (f64- mu (f64* a a)) kf) ix)))
-           (ab (if (f64< b 0.0) (f64- 0.0 b) b)))
-      (if (or (f64> kf 64.0) (f64> ab at0) (f64< ab 9e-19)) p
-        (let* ((kf2 (f64+ kf 1.0)) (a2 (f64- (f64* 2.0 kf2) 1.0))
-               (b2 (f64* b (f64* (f64/ (f64- mu (f64* a2 a2)) kf2) ix)))
-               (ab2 (if (f64< b2 0.0) (f64- 0.0 b2) b2)))
-          (if (or (f64> kf2 64.0) (f64> ab2 ab)) p
-            (let* ((w2 (f64* -1.0 b2)) (pp (f64+ p w2)))
-              (if (f64< ab2 9e-19) pp (hankel-sum-p mu ix (f64+ kf 2.0) w2 ab2 pp))))))))
+  ;; Single-pass 2x-unrolled Hankel asymptotic evaluator matching hankel-pq-into across all emitted comparison languages.
+  (def- hankel-pq ((mu f64) (ix f64) (k i64) (a f64) (t0 f64) (at0 f64) (p f64) (q f64)) -> (values f64 f64)
+    (if (fx> k 64) (values p q)
+      (let* ((b (f64* t0 (f64* (f64* (f64- mu (f64* a a)) (inv-k k)) ix)))
+             (ab (fabs b)))
+        (if (f64> ab at0) (values p q)
+          (let ((qq (f64+ q b)))
+            (if (f64< ab 9e-19) (values p qq)
+              (let ((k2 (fx+ k 1)))
+                (if (fx> k2 64) (values p qq)
+                  (let* ((a2 (f64+ a 2.0))
+                         (b2 (f64* b (f64* (f64* (f64- mu (f64* a2 a2)) (inv-k k2)) ix)))
+                         (ab2 (fabs b2)))
+                    (if (f64> ab2 ab) (values p qq)
+                      (let* ((w2 (f64- 0.0 b2)) (pp (f64+ p w2)))
+                        (if (f64< ab2 9e-19) (values pp qq)
+                          (hankel-pq mu ix (fx+ k 2) (f64+ a 4.0) w2 ab2 pp qq)))))))))))))
 
-  ;; Sums the odd-k Hankel series Q in 2x-unrolled steps carrying kf as f64 (zero int->f64 conversion per step).
-  (def- hankel-sum-q ((mu f64) (ix f64) (kf f64) (t0 f64) (at0 f64) (q f64)) -> f64
-    (let* ((a (f64- (f64* 2.0 kf) 1.0)) (b (f64* t0 (f64* (f64/ (f64- mu (f64* a a)) kf) ix)))
-           (ab (if (f64< b 0.0) (f64- 0.0 b) b)))
-      (if (or (f64> kf 64.0) (f64> ab at0)) q
-        (let ((qq (f64+ q b)))
-          (if (f64< ab 9e-19) qq
-            (let* ((kf2 (f64+ kf 1.0)) (a2 (f64- (f64* 2.0 kf2) 1.0))
-                   (b2 (f64* b (f64* (f64/ (f64- mu (f64* a2 a2)) kf2) ix)))
-                   (ab2 (if (f64< b2 0.0) (f64- 0.0 b2) b2)))
-              (if (or (f64> kf2 64.0) (f64> ab2 ab) (f64< ab2 9e-19)) qq
-                (hankel-sum-q mu ix (f64+ kf 2.0) (f64* -1.0 b2) ab2 qq))))))))
-
-  ;; Sums positive-sign modified-Bessel K asymptotic coefficients carrying kf as f64 and |t0| (portable emit_arms subset).
-  (def- ik-sum-pos ((mu f64) (ix f64) (kf f64) (t0 f64) (at0 f64) (p f64)) -> f64
-    (let* ((a (f64- (f64* 2.0 kf) 1.0)) (b (f64* t0 (f64* (f64/ (f64- mu (f64* a a)) kf) ix)))
-           (ab (if (f64< b 0.0) (f64- 0.0 b) b)))
-      (if (or (f64> kf 64.0) (f64> ab at0)) p
-        (let ((pp (f64+ p b)))
-          (if (f64< ab 9e-19) pp (ik-sum-pos mu ix (f64+ kf 1.0) b ab pp))))))
+  ;; Sums positive-sign modified-Bessel K asymptotic coefficients with zero divsd via INV_K table (matched across all arms).
+  (def- ik-sum-pos ((mu f64) (ix f64) (k i64) (a f64) (t0 f64) (at0 f64) (p f64)) -> f64
+    (if (fx> k 64) p
+      (let* ((b (f64* t0 (f64* (f64* (f64- mu (f64* a a)) (inv-k k)) ix)))
+             (ab (fabs b)))
+        (if (f64> ab at0) p
+          (let ((pp (f64+ p b)))
+            (if (f64< ab 9e-19) pp (ik-sum-pos mu ix (fx+ k 1) (f64+ a 2.0) b ab pp)))))))
 
   ;; Zero-divsd table-driven K_v asymptotic series used by unboxed kv-one (1/k table + branchless maxsd abs).
   (def- ik-sum-pos-fast ((mu f64) (ix f64) (k i64) (a f64) (t0 f64) (at0 f64) (p f64)) -> f64
@@ -269,25 +272,26 @@
         (let* ((w (f64* -1.0 b)) (pp (f64+ p w)))
           (if (f64< ab 9e-19) pp (ik-sum-neg mu ix (f64+ kf 1.0) w ab pp))))))
 
-  ;; Applies the Hankel correction to a sine and cosine already rotated by the order offset.
-  (def- hankel-order ((v f64) (x f64) (s f64) (c f64)) -> (values f64 f64)
-    (let* ((a (f64/ 0.7978845608028654 (f64sqrt x))) (tv (f64* 2.0 v)) (mu (f64* tv tv)) (ix (f64/ 0.125 x))
-           (p (hankel-sum-p mu ix 1.0 1.0 1.0 1.0)) (q (hankel-sum-q mu ix 1.0 1.0 1.0 0.0)))
-      (values (f64* a (f64- (f64* p c) (f64* q s))) (f64* a (f64+ (f64* p s) (f64* q c))))))
+  ;; Applies the single-pass Hankel correction to a sine and cosine already rotated by the order offset.
+  (def- hankel-order ((v f64) (sc f64) (ix f64) (s f64) (c f64)) -> (values f64 f64)
+    (let* ((tv (f64* 2.0 v)) (mu (f64* tv tv)))
+      (bind ((p f64) (q f64)) (hankel-pq mu ix 1 1.0 1.0 1.0 1.0 0.0)
+        (values (f64* sc (f64- (f64* p c) (f64* q s))) (f64* sc (f64+ (f64* p s) (f64* q c)))))))
 
   ;; Rotates sin(x),cos(x) by the order offset without subtracting nearly equal large angles.
   (def- hankel-phase ((v f64) (sx f64) (cx f64)) -> (values f64 f64)
     (let* ((ph (f64* 3.141592653589793 (f64+ 0.25 (f64* 0.5 v)))) (sp (m/sin ph)) (cp (m/cos ph)))
       (values (f64- (f64* sx cp) (f64* cx sp)) (f64+ (f64* cx cp) (f64* sx sp)))))
 
-  ;; Selects a stable pair at the base order before any order recurrence.
+  ;; Selects a stable pair at the base order before any order recurrence (computes sc and ix once for u and u+1).
   (def- jy-base ((v f64) (x f64)) -> (values f64 f64 f64 f64)
     (cond
       ((or (f64> x 24.0) (f64= x 24.0))
-       (bind ((s f64) (c f64)) (hankel-phase v (m/sin x) (m/cos x))
-         (bind ((j f64) (y f64)) (hankel-order v x s c)
-           (bind ((a f64) (b f64)) (hankel-order (f64+ v 1.0) x (f64* -1.0 c) s)
-             (values j a y b)))))
+       (let ((sc (f64/ 0.7978845608028654 (f64sqrt x))) (ix (f64/ 0.125 x)))
+         (bind ((s f64) (c f64)) (hankel-phase v (m/sin x) (m/cos x))
+           (bind ((j f64) (y f64)) (hankel-order v sc ix s c)
+             (bind ((a f64) (b f64)) (hankel-order (f64+ v 1.0) sc ix (f64* -1.0 c) s)
+               (values j a y b))))))
       ((or (f64< x 2.0) (f64= x 2.0))
        (bind ((a f64) (b f64)) (temme v x nil) (values 0.0 0.0 a b)))
       (t (jy-steed v x))))
@@ -339,15 +343,15 @@
         ((or (f64> k 65536.0) (f64= k 65536.0)) (invalid))
         (t (cf1-val v dx bsgn (f64+ k 1.0) cc dd ff)))))
 
-  ;; Zero-boxing CF1 writing (f, sgn) into out[0..1] (out at param 0, incremental b += dx drops v from loop args).
-  (def- cf1-into ((out !f64-vec) (b f64) (dx f64) (bsgn f64) (ki i64) (c f64) (d f64) (f f64) (sgn f64)) -> !f64-vec
-    (let* ((c0 (f64+ b (f64/ bsgn c))) (cc (if (f64= c0 0.0) 1e-150 c0))
+  ;; Zero-boxing CF1 writing (f, sgn) into out[0..1] (out at param 0, exact dx*(v+k) matching cf1 bit for bit).
+  (def- cf1-into ((out !f64-vec) (v f64) (dx f64) (bsgn f64) (k f64) (c f64) (d f64) (f f64) (sgn f64)) -> !f64-vec
+    (let* ((b (f64* dx (f64+ v k))) (c0 (f64+ b (f64/ bsgn c))) (cc (if (f64= c0 0.0) 1e-150 c0))
            (d0 (f64+ b (f64* bsgn d))) (dd (f64/ 1.0 (if (f64= d0 0.0) 1e-150 d0))) (u (f64* cc dd))
-           (ff (f64* f u)) (s (if (f64< dd 0.0) (f64- 0.0 sgn) sgn)) (du (f64- u 1.0)))
+           (ff (f64* f u)) (s (if (f64< dd 0.0) (f64* -1.0 sgn) sgn)) (du (f64- u 1.0)))
       (cond
         ((f64< (abs-m du) 4.45e-16) (f64-vec-set (f64-vec-set out 0 (f64* bsgn ff)) 1 s))
-        ((fx>= ki 65536) (f64-vec-set (f64-vec-set out 0 (invalid)) 1 s))
-        (t (cf1-into out (f64+ b dx) dx bsgn (fx+ ki 1) cc dd ff s)))))
+        ((or (f64> k 65536.0) (f64= k 65536.0)) (f64-vec-set (f64-vec-set out 0 (invalid)) 1 s))
+        (t (cf1-into out v dx bsgn (f64+ k 1.0) cc dd ff s)))))
 
   ;; Zero-boxing Temme sum writing (g0, h0) into out[0..1].
   (def- temme-sum-into ((k f64) (f f64) (p f64) (q f64) (c f64) (a f64) (b f64)
@@ -376,14 +380,14 @@
            (g0 (f64-vec-ref o1 0)) (h0 (f64-vec-ref o1 1)) (s0 (if modified (m/exp x) -1.0)))
       (f64-vec-set (f64-vec-set o1 0 (f64* s0 g0)) 1 (f64/ (f64* (f64* 2.0 s0) h0) x))))
 
-  ;; Zero-boxing complex Lentz CF2 loop writing (p, q) into out[0..1] (out at param 0, single 1/dn divsd, branchless abs).
+  ;; Zero-boxing complex Lentz CF2 loop writing (p, q) into out[0..1] (out at param 0, exact 2-div matching cf2-jy).
   (def- cf2-jy-into ((out !f64-vec) (ki i64) (cr f64) (ci f64) (dr f64) (di f64) (p f64) (q f64)
                      (bx f64) (v2 f64)) -> !f64-vec
     (let* ((k (f64 ki)) (km (f64- k 0.5)) (a (f64- (f64* km km) v2)) (by (f64* 2.0 k))
            (rr (f64/ a (f64+ (f64* cr cr) (f64* ci ci))))
            (c (f64+ bx (f64* cr rr))) (c0 (f64- by (f64* ci rr)))
            (d (f64+ bx (f64* a dr))) (d0 (f64+ by (f64* a di)))
-           (idn (f64/ 1.0 (f64+ (f64* d d) (f64* d0 d0)))) (dd (f64* d idn)) (dd0 (f64* (f64- 0.0 d0) idn))
+           (dn (f64+ (f64* d d) (f64* d0 d0))) (dd (f64/ d dn)) (dd0 (f64/ (f64* -1.0 d0) dn))
            (u (f64- (f64* c dd) (f64* c0 dd0))) (w (f64+ (f64* c dd0) (f64* c0 dd)))
            (pp (f64- (f64* p u) (f64* q w))) (qq (f64+ (f64* p w) (f64* q u)))
            (du (f64- u 1.0)))
@@ -444,7 +448,7 @@
            ((o1 !f64-vec) (cf2-jy-into out 2 cr ci dr di p0 q0 b vv))
            (pp (f64-vec-ref o1 0)) (qq (f64-vec-ref o1 1))
            (dx (f64/ 2.0 x))
-           ((o2 !f64-vec) (cf1-into o1 (f64* dx (f64+ u 1.0)) dx -1.0 1 1e-150 0.0 1e-150 1.0))
+           ((o2 !f64-vec) (cf1-into o1 u dx -1.0 1.0 1e-150 0.0 1e-150 1.0))
            (f (f64-vec-ref o2 0)) (sg (f64-vec-ref o2 1))
            (d (f64- (f64/ u x) pp)) (g (f64/ (f64- f d) qq))
            (scale (fmax 1.0 (fabs g))) (aa (f64/ 1.0 scale)) (bb (f64/ g scale))
@@ -520,17 +524,18 @@
         (if (and (finite? (f64-vec-ref out 0)) (finite? (f64-vec-ref out 1)))
           (r/Ok out) (r/Err "jy: non-finite value")))))
 
-  ;; Thompson-Barnett CF2 also sums the normalization for the scaled K solution. The integral step index ki is
-  ;; exact as an f64 (k = ki), and the loop-carried terms precede the invariant a0 so most stay raw.
+  ;; Thompson-Barnett CF2 also sums the normalization for the scaled K solution using INV_K[ki] for ki <= 64
+  ;; (matching cf2-ik-kv bit for bit across all emitted comparison languages).
   (def- cf2-ik ((ki i64) (b f64) (d f64) (del f64) (f f64)
                    (q0 f64) (q1 f64) (c f64) (qsum f64) (s f64) (a0 f64)) -> (values f64 f64)
     (let* ((k (f64 ki)) (aa (f64+ a0 (f64* k (f64- 1.0 k)))) (bb (f64+ b 2.0))
            (dd (f64/ 1.0 (f64+ bb (f64* aa d)))) (delta (f64* del (f64- (f64* bb dd) 1.0)))
            (ff (f64+ f delta)) (q (f64/ (f64- q0 (f64* b q1)) aa))
-           (cc (f64* c (f64/ (f64* -1.0 aa) k))) (qs (f64+ qsum (f64* cc q)))
+           (invk (if (fx<= ki 64) (inv-k ki) (f64/ 1.0 k)))
+           (cc (f64* c (f64* (f64- 0.0 aa) invk))) (qs (f64+ qsum (f64* cc q)))
            (u (f64* qs delta)) (ss (f64+ s u)))
       (cond
-        ((f64< (if (f64< u 0.0) (f64- 0.0 u) u) (f64* 2.22e-16 (if (f64< ss 0.0) (f64- 0.0 ss) ss))) (values ff ss))
+        ((f64< (fabs u) (f64* 2.22e-16 (fabs ss))) (values ff ss))
         ((fx>= ki 512) (values (invalid) (invalid)))
         ((and (not (f64= q 0.0)) (f64< q 1e-20) (f64> q -1e-20))
          (cf2-ik (fx+ ki 1) bb dd delta ff (f64/ q1 q) 1.0 (f64* cc q) qs ss a0))
@@ -550,7 +555,7 @@
   ;; Applies the modified-Bessel large-x normalization after evaluating its asymptotic coefficients.
   (def- ik-asym ((v f64) (x f64) (mode i64)) -> f64
     (let* ((tv (f64* 2.0 v)) (mu (f64* tv tv)) (ix (f64/ 0.125 x))
-           (p (if (fx= mode 1) (ik-sum-neg mu ix 1.0 1.0 1.0 1.0) (ik-sum-pos mu ix 1.0 1.0 1.0 1.0))))
+           (p (if (fx= mode 1) (ik-sum-neg mu ix 1.0 1.0 1.0 1.0) (ik-sum-pos mu ix 1 1.0 1.0 1.0 1.0))))
       (f64* p (f64/ (if (fx= mode 1) 0.3989422804014327 1.2533141373155003) (f64sqrt x)))))
 
   ;; Keeps a binary scale and an exponential scale separate until applying their combined exponent (zero rt_b_f64).
@@ -721,8 +726,9 @@
   ;; Evaluates the short-order Airy Bessel pair without a general argument reflection.
   (def- airy-jy ((v f64) (z f64) (ze f64)) -> (values f64 f64)
     (if (or (f64> z 24.0) (f64= z 24.0))
-      (let* ((s (m/sin z)) (c (m/cos z)) (ss (f64+ s (f64* c ze))) (cc (f64- c (f64* s ze))))
-        (bind ((a f64) (b f64)) (hankel-phase v ss cc) (hankel-order v z a b)))
+      (let* ((s (m/sin z)) (c (m/cos z)) (ss (f64+ s (f64* c ze))) (cc (f64- c (f64* s ze)))
+             (sc (f64/ 0.7978845608028654 (f64sqrt z))) (ix (f64/ 0.125 z)))
+        (bind ((a f64) (b f64)) (hankel-phase v ss cc) (hankel-order v sc ix a b)))
       (let* ((k (if (f64> v 0.5) 1 0)) (u (f64- v (f64 k))))
         (bind ((j f64) (j1 f64) (y f64) (y1 f64) (_e i64)) (jy-pos v z u k)
           (let* ((d (f64/ v z)) (jp (f64- (f64* d j) j1)) (yp (f64- (f64* d y) y1)))
