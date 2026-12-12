@@ -60,10 +60,10 @@
 (def- html-hdrs () -> (list (pair str str))
   (list (cons "content-type" "text/html; charset=utf-8")))
 
-;; Look up id in the flat KV table, returning "missing" outside [0, n).
+;; Look up id in the flat 32-byte-stride KV table, returning "missing" outside [0, n).
 (def- kv-get ((kv str) (id i64)) -> str
-  (if (and (fx>= id 0) (fx< id (fx/ (len kv) (kv-rec))))
-    (let ((off (fx* id (kv-rec))))
+  (if (and (fx>= id 0) (fx< id (fxshr (len kv) 5)))
+    (let ((off (fxshl id 5)))
       (sub kv (fx+ off 1) (fx+ (fx+ off 1) (byte kv off))))
     "missing"))
 
