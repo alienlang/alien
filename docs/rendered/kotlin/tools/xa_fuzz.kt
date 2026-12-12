@@ -206,22 +206,27 @@ fun xafMsSince(t0: Any?): Any? {
     }
 }
 
-// Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-fun xafParseUintLoop(s: String, i: Long, n: Long, acc: Any?): Any? {
+// Tail-recursively parse unsigned base-10 ASCII digits in 61-bit fixnum range, returning nil on non-digits or overflow.
+fun xafParseUintLoop(s: String, i: Long, n: Long, acc: Long): Long? {
     if (i >= n) {
         return acc
     } else {
         val c = s[i.toInt()]
         if (c >= 48L && c <= 57L) {
-            return xafParseUintLoop(s, i + 1L, n, (acc * 10L) + (c - 48L))
+            val d = c - 48L
+            if (acc > 115292150460684697L || (acc == 115292150460684697L && d > 5L)) {
+                return null
+            } else {
+                return xafParseUintLoop(s, i + 1L, n, (acc * 10L) + d)
+            }
         } else {
             return null
         }
     }
 }
 
-// Parse a non-empty unsigned decimal integer string for CLI flags and batch counts.
-fun xafParseUint(s: String): Any? {
+// Parse a non-empty unsigned 61-bit decimal integer string for CLI flags and batch counts.
+fun xafParseUint(s: String): Long? {
     val n = s.length
     if (n == 0L) {
         return null
@@ -1782,7 +1787,23 @@ private fun xafIrSummarySelfTest(): Boolean {
         !(xafIrPassSummaryP(malformed, 0L, malformed.length, null)) &&
         !(xafIrOutputHasSkipP(pass, "")) &&
         xafIrOutputHasSkipP(passSkip, "") &&
-        xafIrOutputHasSkipP("[SKIP] encoder: as not found\n", ""))
+        xafIrOutputHasSkipP("[SKIP] encoder: as not found\n", "") &&
+        xafParseUint("1152921504606846975") == 1152921504606846975L &&
+        xafParseUint("1152921504606846976") == null &&
+        xafParseUint("9999999999999999999999999999") == null &&
+        run {
+            val (bok, _bm, _bt, _berr) = xafParseBatchOutLoop(
+                "BATCH_OK 9999999999999999999999999999 0\n",
+                0L,
+                40L,
+                1L,
+                0L,
+                emptyMap(),
+                null,
+                0L
+            )
+            bok == null
+        })
 }
 
 // Run the live alien-ir-verify CFG verifier under a timeout, requiring an IR-VERIFY PASS marker and returning (values err ir-skip-count).

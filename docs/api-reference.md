@@ -1050,15 +1050,15 @@ unused entries `(1e300, -1)`) and the candidate pairs (a min-heap). Every argume
 payload) is checked before use and a bad one traps; the vector a builtin returns is updated in place only when it is a
 uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is returned and the argument is unchanged.
 
-- **[`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2686):**
+- **[`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2691):**
   - **Signature:** `(f32-vec-dot-batch q fl dim stride ids off cnt out)`
   - **Cap:** `pure`
   - **Description:** `out[i]` = dot of `q[0..dim)` with row `ids[off+i]` of `fl`, for `i < cnt` (other lanes kept); returns `out`.
-- **[`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2715):**
+- **[`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2720):**
   - **Signature:** `(f32-vec-dot-rows q fl dim stride start cnt out)`
   - **Cap:** `pure`
   - **Description:** As `f32-vec-dot-batch` over the consecutive rows `start..start+cnt-1`.
-- **[`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2741):**
+- **[`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2746):**
   - **Signature:** `(f32-vec-dot-at a ao b bo dim)`
   - **Cap:** `pure`
   - **Description:** Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`.
@@ -1419,7 +1419,7 @@ Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `byte
   - **Signature:** `(bytes-patch-u32 s idx val)`
   - **Cap:** `pure`
   - **Description:** Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order.
-- **[`bytes-write-file`](../src/xa_air_rt_w1_data_bytes.aln#L1566):**
+- **[`bytes-write-file`](../src/xa_air_rt_w1_data_bytes.aln#L1571):**
   - **Signature:** `(bytes-write-file data path mode)`
   - **Cap:** `!fs`
   - **Description:** Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`).
@@ -1501,15 +1501,15 @@ Unaligned IEEE-754 loads returning an `f64` with exact stored bits (signed zeros
 - Require a string (`Expected string`) and an in-bounds fixnum offset (`Index out of bounds`), never reading past the end.
 - On statically typed `str`, `-O1`/`-O2` lower inline to two bounds compares and an unboxed load (x86-64 `movsd`/`movss`+`cvtss2sd`/`mov`+`bswap`+`movq`; AArch64 `ldr d`/`ldr s`+`fcvt`/`ldr x`+`rev`+`fmov`).
 
-- **[`bytes-f64-at`](../src/xa_air_rt_w1_data_bytes.aln#L2259):**
+- **[`bytes-f64-at`](../src/xa_air_rt_w1_data_bytes.aln#L2264):**
   - **Signature:** `(bytes-f64-at s idx)`
   - **Cap:** `pure`
   - **Description:** Read the little-endian double at `idx` (`0 <= idx <= len - 8`).
-- **[`bytes-f32-at`](../src/xa_air_rt_w1_data_bytes.aln#L2271):**
+- **[`bytes-f32-at`](../src/xa_air_rt_w1_data_bytes.aln#L2276):**
   - **Signature:** `(bytes-f32-at s idx)`
   - **Cap:** `pure`
   - **Description:** Read the little-endian single at `idx` (`0 <= idx <= len - 4`), widened to `f64`.
-- **[`bytes-f64be-at`](../src/xa_air_rt_w1_data_bytes.aln#L2283):**
+- **[`bytes-f64be-at`](../src/xa_air_rt_w1_data_bytes.aln#L2288):**
   - **Signature:** `(bytes-f64be-at s idx)`
   - **Cap:** `pure`
   - **Description:** Read the big-endian double at `idx` (network order, as SQLite and many wire formats store it).
@@ -1518,11 +1518,11 @@ Unaligned IEEE-754 loads returning an `f64` with exact stored bits (signed zeros
 
 Word-at-a-time (8 bytes per step) ASCII case conversion. Only the 26 ASCII letters change; every other byte, including NUL and the bytes of non-ASCII UTF-8 sequences, is copied unchanged. When no byte changes (an empty string included) the argument itself is returned without allocating. A non-string raises `Expected string`.
 
-- **[`bytes-ascii-upcase`](../src/xa_air_rt_w1_data_bytes.aln#L2344):**
+- **[`bytes-ascii-upcase`](../src/xa_air_rt_w1_data_bytes.aln#L2349):**
   - **Signature:** `(bytes-ascii-upcase s)`
   - **Cap:** `pure`
   - **Description:** `s` with `a`..`z` mapped to `A`..`Z`.
-- **[`bytes-ascii-downcase`](../src/xa_air_rt_w1_data_bytes.aln#L2350):**
+- **[`bytes-ascii-downcase`](../src/xa_air_rt_w1_data_bytes.aln#L2355):**
   - **Signature:** `(bytes-ascii-downcase s)`
   - **Cap:** `pure`
   - **Description:** `s` with `A`..`Z` mapped to `a`..`z` (the same result as `string-downcase`).
@@ -1533,15 +1533,15 @@ Upstream xxHash (v0.8) XXH32 and XXH64 over `s[start..end)` bit-for-bit without 
 - Hashes 4 untagged 32-bit/64-bit lanes per stripe (16 or 32 bytes) with zero tagging or allocation inside the loop (portable across x86-64 and AArch64).
 - Validates `str` (`Expected string`), integer `start`/`end`/`seed` (`Expected integer`; BigInt seeds wrap mod `2^32`/`2^64`), and `0 <= start <= end <= (len s)` (`Index out of bounds`); sandboxes charge fuel for the range length.
 
-- **[`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2857):**
+- **[`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2862):**
   - **Signature:** `(bytes-xxh32 s start end seed)`
   - **Cap:** `pure`
   - **Description:** XXH32 with `seed` modulo `2^32`: a fixnum in `[0, 2^32)`.
-- **[`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2862):**
+- **[`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2867):**
   - **Signature:** `(bytes-xxh64 s start end seed)`
   - **Cap:** `pure`
   - **Description:** XXH64 with `seed` modulo `2^64`: the exact unsigned value in `[0, 2^64)`, a BigInt from `2^60` up.
-- **[`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2867):**
+- **[`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2872):**
   - **Signature:** `(bytes-xxh64-low s start end seed)`
   - **Cap:** `pure`
   - **Description:** The low 32 bits of the XXH64 (the Zstandard content checksum): always a fixnum, never an allocation.
@@ -1991,28 +1991,28 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
   - **Signature:** `(pmap f xs)`
   - **Cap:** `!actors`
   - **Description:** Parallel map of pure function `f` over list `xs`. Stock `pmap` borrows read-only inputs (`<= 126` items, no `mmap`/`munmap`); ACR maps with green actors.
-- **[`spawn`](../src/xa_air_rt_w2_par.aln#L1439):**
+- **[`spawn`](../src/xa_air_rt_w2_par.aln#L1523):**
   - **Signature:** `(spawn fn args-list)`
   - **Cap:** `!actors`
   - **Description:** Spawn a new OS-thread (`clone`) actor with a private `2 MiB` nursery running `(apply fn args-list)` and return its `pid` (`args-list` must be a proper list before the actor starts).
   - **Type Checking:** Checks `args-list` against `fn`'s parameters like `apply` (refined-newtype and effect-claiming params reject `any`, bare `list`, or raw base values; pass mixed-type args as a `(list ...)` literal).
-- **[`self`](../src/xa_air_rt_w2_par.aln#L1076):**
+- **[`self`](../src/xa_air_rt_w2_par.aln#L1160):**
   - **Signature:** `(self)`
   - **Cap:** `!actors`
   - **Description:** Return the calling actor's own `pid`.
-- **[`pidp`](../src/xa_air_rt_w2_par.aln#L1069):**
+- **[`pidp`](../src/xa_air_rt_w2_par.aln#L1153):**
   - **Signature:** `(pidp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an actor handle (`pid` or `(pid M)`). Drives flow-sensitive narrowing on `(? (pid M))`, closed unions `(or ...)`, and `any`.
-- **[`send`](../src/xa_air_rt_w2_par.aln#L1548):**
+- **[`send`](../src/xa_air_rt_w2_par.aln#L1632):**
   - **Signature:** `(send p msg)`
   - **Cap:** `!actors`
   - **Description:** Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids. Under `--acr` a uniquely owned `!i64-vec` or `!f64-vec` of `>= 64 KiB` moves to a local receiver without a copy and `send` then returns an empty vector; see [ACR linear moves](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance).)
-- **[`recv`](../src/xa_air_rt_w2_par.aln#L1686):**
+- **[`recv`](../src/xa_air_rt_w2_par.aln#L1770):**
   - **Signature:** `(recv)`
   - **Cap:** `!actors`
   - **Description:** Block (`futex`) until the next mailbox message arrives and return it.
-- **[`recv-timeout`](../src/xa_air_rt_w2_par.aln#L1704):**
+- **[`recv-timeout`](../src/xa_air_rt_w2_par.aln#L1788):**
   - **Signature:** `(recv-timeout ms)`
   - **Cap:** `!actors`
   - **Description:** Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout.
@@ -2020,11 +2020,11 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
   - **Signature:** `(recv-match (pat [:when g] body...) ... ((:after ms) body...))`
   - **Cap:** `!actors`
   - **Description:** Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout.
-- **[`monitor`](../src/xa_air_rt_w2_par.aln#L1789):**
+- **[`monitor`](../src/xa_air_rt_w2_par.aln#L1873):**
   - **Signature:** `(monitor pid)`
   - **Cap:** `!actors`
   - **Description:** Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`.
-- **[`make-pid`](../src/xa_air_rt_w2_par.aln#L1054):**
+- **[`make-pid`](../src/xa_air_rt_w2_par.aln#L1138):**
   - **Signature:** `(make-pid node-id actor-id)`
   - **Cap:** `!net`
   - **Description:** Construct a remote `pid` targeting `actor-id` on connected node `node-id`.
@@ -2164,19 +2164,19 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Cap:** `!exec`
   - **Description:** Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`) feeding `stdin-str` to `argv-list` (non-empty string list; `argv[0]` with `/` runs verbatim, bare names resolve only in `/usr/bin`, `/bin`, `/usr/local/bin`; failed `execve` exits `127`).
   - **Limits:** `> 1,048,576` argv entries or `> 16 MiB` total strings (incl. NULs) raise before spawning; smaller calls hit kernel `E2BIG` (exit `127`).
-- **[`proc-spawn`](../src/xa_air_rt_w1_sys.aln#L654):**
+- **[`proc-spawn`](../src/xa_air_rt_w1_sys.aln#L665):**
   - **Signature:** `(proc-spawn argv-list)`
   - **Cap:** `!exec`
   - **Description:** Spawn a child process with streaming stdin/stdout pipes (`pipe2(O_CLOEXEC)`, stderr inherited) and return a generation-pinned integer handle (64-slot table). Same bare-name resolution (`/usr/bin`, `/bin`, `/usr/local/bin`), no-embedded-NUL validation and `argv-list` limits as `sys-exec`.
-- **[`proc-write`](../src/xa_air_rt_w1_sys.aln#L782):**
+- **[`proc-write`](../src/xa_air_rt_w1_sys.aln#L793):**
   - **Signature:** `(proc-write handle data)`
   - **Cap:** `!exec`
   - **Description:** Write binary-safe string `data` (all bytes, `EINTR`-safe) to the child's stdin pipe, or pass `nil` to close child stdin (sending EOF; idempotent). Returns `t`, or raises `LispError` on stale handle, closed stdin, or write error (`EPIPE`).
-- **[`proc-read-line`](../src/xa_air_rt_w1_sys.aln#L831):**
+- **[`proc-read-line`](../src/xa_air_rt_w1_sys.aln#L842):**
   - **Signature:** `(proc-read-line handle)`
   - **Cap:** `!exec`
   - **Description:** Read one `\n`-terminated line from the child's stdout pipe (stripping `\r\n`, dynamic buffer growth up to 16 MiB, `EINTR`-safe). Returns a string, `nil` on EOF, or raises `LispError` on stale handle or >16 MiB line.
-- **[`proc-wait`](../src/xa_air_rt_w1_sys.aln#L876):**
+- **[`proc-wait`](../src/xa_air_rt_w1_sys.aln#L887):**
   - **Signature:** `(proc-wait handle)`
   - **Cap:** `!exec`
   - **Description:** Close the child's stdin, drain its unread stdout (with no size cap, so a child that is still writing never gets `SIGPIPE`), reap the child via `wait4(2)`, invalidate the generation-pinned handle, and return normalized exit status (`(status >> 8) & 0xFF` if exited, `128 + (status & 0x7F)` if signaled).

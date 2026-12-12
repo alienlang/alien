@@ -216,7 +216,8 @@ func xafCountLeadSpaces(s any, i any, n any) any {
 	return xafCountLeadSpacesLoop(s, i, n, 0)
 }
 
-// Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.
+// Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies
+// and blank/whitespace-only (including CRLF) lines untouched.
 func xafReindentLines(s any, i any, n any, delta any, instr any, acc any) any {
 	if (i >= n) {
 		return bytesConcat(reverse(acc))
@@ -227,7 +228,8 @@ func xafReindentLines(s any, i any, n any, delta any, instr any, acc any) any {
 		line := alSub(s, i, lend)
 		nlS := func() any { if (nl < 0) { return "" }; return "\n" }()
 		instr2 := xafScanMode(s, i, lend, instr, nil)
-		if (alTruthy(xafLitP(instr)) || (alLen(line) == 0)) {
+		hwsEnd := xafSkipHorizWs(s, i, lend)
+		if (alTruthy(xafLitP(instr)) || (hwsEnd >= lend)) {
 			return xafReindentLines(s, nxt, n, delta, instr2, alCons(alCat(line, nlS), acc))
 		} else {
 			lsp := xafCountLeadSpaces(s, i, lend)

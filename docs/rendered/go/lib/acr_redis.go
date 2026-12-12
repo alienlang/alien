@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 98 fns, 12 structs | 44 effectful]
+// [Alien pure view (go) | 97 fns, 12 structs | 43 effectful]
 // effects: spawn=3
 package acr_redis
 
@@ -1506,65 +1506,14 @@ func respNeed(buf string) struct{ Head int64; Tail bool } {
 	}
 }
 
-// Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
-// socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
+// Self-tail-recursive RESP read/decode loop: reads without overshooting exact frame ends or the 16 MiB
+// cap, and attempts decode on exact-length hits, drained reads, buffer cap, or 2x growth (O(1) stack).
 // local
 // !caps: !io
-func respAttempt(fd int64, chunks []string, total int64, last int64, need int64, exact bool, deadline int64, drained bool) Result[struct{ Head RespVal; Tail struct{ Head string; Tail int64 } }, string] {
-	if (((total >= need) && (alTruthy(exact) || alTruthy(drained) || (total >= alWrap((2 * last))))) ||
-		(total >= 16842768)) {
-		joined := joinChunks(chunks)
-		_ = respDecodeAt(joined, 0)
-		if false {
-			return ok(alCons(alHead(p), alCons(joined, alTail(p))))
-		}
-		if false {
-			if alTruthy(errIncompleteP(e)) {
-				if (total >= 16842768) {
-					return err("limit: RESP frame buffer exceeded 16 MiB")
-				} else {
-					np := respNeed(joined)
-					return respFill(fd, []any{joined}, total, total, alHead(np), alTail(np), deadline, true)
-				}
-			} else {
-				return err(e)
-			}
-		}
-		panic("non-exhaustive")
-	} else {
-		return respFill(fd, chunks, total, last, need, exact, deadline, drained)
-	}
-}
-
-// Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
-// frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
-// local
-// !caps: !io
-func respFill(fd int64, chunks []string, total int64, last int64, need int64, exact bool, deadline int64, blocking bool) Result[struct{ Head RespVal; Tail struct{ Head string; Tail int64 } }, string] {
-	tmo := func() any { if alTruthy(blocking) { return remainingMs(deadline) }; return 0 }()
-	remCap := alWrap((16842768 - total))
-	remExact := func() any { if (alTruthy(exact) && (need > total)) { return alWrap((need - total)) }; return remCap }()
-	want0 := func() any { if (remExact < remCap) { return remExact }; return remCap }()
-	want := func() any {
-		if (want0 > 65536) {
-			return 65536
-		} else if (want0 < 1) {
-			return 1
-		} else {
-			return want0
-		}
-	}()
-	if (alTruthy(blocking) && (tmo <= 0)) {
-		return err("io: Redis request deadline exceeded")
-	} else {
-		chunk := net.acrTcpReadOpt(fd, want, tmo)
-		if (chunk == nil) {
-			if alTruthy(blocking) {
-				return err("io: TCP read timeout or error")
-			} else {
-				return respAttempt(fd, chunks, total, last, need, exact, deadline, true)
-			}
-		} else if (alLen(chunk) == 0) {
+func respFill(fd int64, chunks []string, total int64, last int64, need int64, exact bool, deadline int64, blocking bool, tryNow bool) Result[struct{ Head RespVal; Tail struct{ Head string; Tail int64 } }, string] {
+	if alTruthy(tryNow) {
+		if (((total >= need) && (alTruthy(exact) || alTruthy(blocking) || (total >= alWrap((2 * last))))) ||
+			(total >= 16842768)) {
 			joined := joinChunks(chunks)
 			_ = respDecodeAt(joined, 0)
 			if false {
@@ -1572,15 +1521,62 @@ func respFill(fd int64, chunks []string, total int64, last int64, need int64, ex
 			}
 			if false {
 				if alTruthy(errIncompleteP(e)) {
-					return err("io: unexpected EOF from Redis server")
+					if (total >= 16842768) {
+						return err("limit: RESP frame buffer exceeded 16 MiB")
+					} else {
+						np := respNeed(joined)
+						return respFill(fd, []any{joined}, total, total, alHead(np), alTail(np), deadline, true, nil)
+					}
 				} else {
 					return err(e)
 				}
 			}
 			panic("non-exhaustive")
 		} else {
-			nt := alWrap((total + alLen(chunk)))
-			return respAttempt(fd, alCons(chunk, chunks), nt, last, need, exact, deadline, nil)
+			return respFill(fd, chunks, total, last, need, exact, deadline, blocking, nil)
+		}
+	} else {
+		tmo := func() any { if alTruthy(blocking) { return remainingMs(deadline) }; return 0 }()
+		remCap := alWrap((16842768 - total))
+		remExact := func() any { if (alTruthy(exact) && (need > total)) { return alWrap((need - total)) }; return remCap }()
+		want0 := func() any { if (remExact < remCap) { return remExact }; return remCap }()
+		want := func() any {
+			if (want0 > 65536) {
+				return 65536
+			} else if (want0 < 1) {
+				return 1
+			} else {
+				return want0
+			}
+		}()
+		if (alTruthy(blocking) && (tmo <= 0)) {
+			return err("io: Redis request deadline exceeded")
+		} else {
+			chunk := net.acrTcpReadOpt(fd, want, tmo)
+			if (chunk == nil) {
+				if alTruthy(blocking) {
+					return err("io: TCP read timeout or error")
+				} else {
+					return respFill(fd, chunks, total, last, need, exact, deadline, true, true)
+				}
+			} else if (alLen(chunk) == 0) {
+				joined := joinChunks(chunks)
+				_ = respDecodeAt(joined, 0)
+				if false {
+					return ok(alCons(alHead(p), alCons(joined, alTail(p))))
+				}
+				if false {
+					if alTruthy(errIncompleteP(e)) {
+						return err("io: unexpected EOF from Redis server")
+					} else {
+						return err(e)
+					}
+				}
+				panic("non-exhaustive")
+			} else {
+				nt := alWrap((total + alLen(chunk)))
+				return respFill(fd, alCons(chunk, chunks), nt, last, need, exact, deadline, nil, true)
+			}
 		}
 	}
 }
@@ -1600,7 +1596,7 @@ func readOneResp(fd int64, cur struct{ Head string; Tail int64 }, deadline int64
 		if alTruthy(errIncompleteP(e)) {
 			rest := func() any { if (pos == 0) { return buf }; return alSub(buf, pos, alLen(buf)) }()
 			np := respNeed(rest)
-			return respFill(fd, []any{rest}, alLen(rest), alLen(rest), alHead(np), alTail(np), deadline, true)
+			return respFill(fd, []any{rest}, alLen(rest), alLen(rest), alHead(np), alTail(np), deadline, true, nil)
 		} else {
 			return err(e)
 		}

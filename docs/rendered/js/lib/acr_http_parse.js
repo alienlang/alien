@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 147 fns, 4 structs | 37 effectful]
+// [Alien pure view (js) | 149 fns, 4 structs | 39 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m, k, v) { const out = new Map(m); out.set(k, v); return out; }
@@ -1540,9 +1540,46 @@ function acr_http_parse__requestHostOkP(version, method, path, headers) {
   }
 }
 
+/** Gather loop for read-header-range: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n\r\n". */
+// local
+/** @param {bigint} fd @param {readonly string[]} parts @param {bigint} pending @param {string} tail_2 @param {bigint} maxBytes @param {bigint} timeoutMs @caps !io @returns {[string, string, bigint, bigint]} */
+function acr_http_parse__readHeaderRangeGather(fd, parts, pending, tail_2, maxBytes, timeoutMs) {
+  if ((pending >= al_wrap((maxBytes + 4n)))) {
+    return [sym("too-large"), "header too large", 0n, 0n];
+  } else {
+    const rem = al_wrap((al_wrap((maxBytes + 4n)) - pending));
+    const want = ((rem < 4096n) ? rem : 4096n);
+    const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
+    if ((chunk === null)) {
+      return [sym("timeout"), "header read timeout", 0n, 0n];
+    } else if ((al_len(chunk) === 0n)) {
+      if ((pending === 0n)) {
+        return [sym("eof"), "clean eof", 0n, 0n];
+      } else {
+        return [sym("eof-partial"), "unexpected eof in headers", 0n, 0n];
+      }
+    } else {
+      const probe = ((al_len(tail_2) === 0n) ? chunk : (tail_2 + chunk));
+      const k = stringFind(probe, "\r\n\r\n", 0n);
+      const nextParts = cons(chunk, parts);
+      const nextPending = al_wrap((pending + al_len(chunk)));
+      if ((k >= 0n)) {
+        const idx = al_wrap((al_wrap((pending - al_len(tail_2))) + k));
+        if ((idx > maxBytes)) {
+          return [sym("too-large"), "header too large", 0n, 0n];
+        } else {
+          return [sym("ok"), acr_http_parse__dlJoin(nextParts), idx, 0n];
+        }
+      } else {
+        return acr_http_parse__readHeaderRangeGather(fd, nextParts, nextPending, tlsTail(probe, 3n), maxBytes, timeoutMs);
+      }
+    }
+  }
+}
+
 /**
- * Finds the delimiter from a pipeline cursor without copying the head. The returned start belongs
- * to the returned buffer: a split read compacts the unread suffix before appending new bytes.
+ * Finds the delimiter from a pipeline cursor without copying the head. Multi-chunk reads accumulate
+ * linearly via chunk lists and join once when "\r\n\r\n" arrives.
  */
 // local
 /** @param {bigint} fd @param {string} buf @param {bigint} start @param {bigint} maxBytes @param {bigint} timeoutMs @param {bigint} scanFrom @caps !io @returns {[string, string, bigint, bigint]} */
@@ -1558,25 +1595,11 @@ function acr_http_parse__readHeaderRange(fd, buf, start, maxBytes, timeoutMs, sc
     }
   } else if ((pending >= al_wrap((maxBytes + 4n)))) {
     return [sym("too-large"), "header too large", 0n, 0n];
+  } else if ((pending === 0n)) {
+    return acr_http_parse__readHeaderRangeGather(fd, null, 0n, "", maxBytes, timeoutMs);
   } else {
-    const rem = al_wrap((al_wrap((maxBytes + 4n)) - pending));
-    const want = ((rem < 4096n) ? rem : 4096n);
-    const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
-    if ((chunk === null)) {
-      return [sym("timeout"), "header read timeout", 0n, 0n];
-    } else if ((al_len(chunk) === 0n)) {
-      if ((pending === 0n)) {
-        return [sym("eof"), "clean eof", 0n, 0n];
-      } else {
-        return [sym("eof-partial"), "unexpected eof in headers", 0n, 0n];
-      }
-    } else if ((pending === 0n)) {
-      return acr_http_parse__readHeaderRange(fd, chunk, 0n, maxBytes, timeoutMs, 0n);
-    } else {
-      const nextBuf = (((start === 0n) ? buf : al_sub(buf, start, blen)) + chunk);
-      const nextScan = ((pending > 3n) ? al_wrap((pending - 3n)) : 0n);
-      return acr_http_parse__readHeaderRange(fd, nextBuf, 0n, maxBytes, timeoutMs, nextScan);
-    }
+    const head_2 = ((start === 0n) ? buf : al_sub(buf, start, blen));
+    return acr_http_parse__readHeaderRangeGather(fd, [head_2], pending, tlsTail(head_2, 3n), maxBytes, timeoutMs);
   }
 }
 
@@ -1642,6 +1665,38 @@ function acr_http_parse__readExactBody(fd, buf, want, timeoutMs) {
   }
 }
 
+/** Gather loop for read-line-crlf: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n". */
+// local
+/** @param {bigint} fd @param {readonly string[]} parts @param {bigint} total @param {string} tail_2 @param {bigint} maxLine @param {bigint} timeoutMs @caps !io @returns {AcrHttpParse__RdRes} */
+function acr_http_parse__readLineCrlfGather(fd, parts, total, tail_2, maxLine, timeoutMs) {
+  if ((total >= al_wrap((maxLine + 2n)))) {
+    return [sym("err"), "line too long", ""];
+  } else {
+    const rem = al_wrap((al_wrap((maxLine + 2n)) - total));
+    const want = ((rem < 1024n) ? rem : 1024n);
+    const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
+    if (((chunk === null) || (al_len(chunk) === 0n))) {
+      return [sym("err"), "unexpected eof or timeout reading line", ""];
+    } else {
+      const probe = ((al_len(tail_2) === 0n) ? chunk : (tail_2 + chunk));
+      const k = stringFind(probe, "\r\n", 0n);
+      const nextParts = cons(chunk, parts);
+      const nextTotal = al_wrap((total + al_len(chunk)));
+      if ((k >= 0n)) {
+        const idx = al_wrap((al_wrap((total - al_len(tail_2))) + k));
+        if ((idx > maxLine)) {
+          return [sym("err"), "line too long", ""];
+        } else {
+          const joined = acr_http_parse__dlJoin(nextParts);
+          return [sym("ok"), al_sub(joined, 0n, idx), al_sub(joined, al_wrap((idx + 2n)), al_len(joined))];
+        }
+      } else {
+        return acr_http_parse__readLineCrlfGather(fd, nextParts, nextTotal, tlsTail(probe, 1n), maxLine, timeoutMs);
+      }
+    }
+  }
+}
+
 /** Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail ""). */
 // local
 /** @param {bigint} fd @param {string} buf @param {bigint} maxLine @param {bigint} timeoutMs @param {bigint} scanFrom @caps !io @returns {AcrHttpParse__RdRes} */
@@ -1657,17 +1712,10 @@ function acr_http_parse__readLineCrlf(fd, buf, maxLine, timeoutMs, scanFrom) {
     const blen = al_len(buf);
     if ((blen >= al_wrap((maxLine + 2n)))) {
       return [sym("err"), "line too long", ""];
+    } else if ((blen === 0n)) {
+      return acr_http_parse__readLineCrlfGather(fd, null, 0n, "", maxLine, timeoutMs);
     } else {
-      const rem = al_wrap((al_wrap((maxLine + 2n)) - blen));
-      const want = ((rem < 1024n) ? rem : 1024n);
-      const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
-      if (((chunk === null) || (al_len(chunk) === 0n))) {
-        return [sym("err"), "unexpected eof or timeout reading line", ""];
-      } else {
-        const nextBuf = ((blen === 0n) ? chunk : (buf + chunk));
-        const nextScan = ((blen > 1n) ? al_wrap((blen - 1n)) : 0n);
-        return acr_http_parse__readLineCrlf(fd, nextBuf, maxLine, timeoutMs, nextScan);
-      }
+      return acr_http_parse__readLineCrlfGather(fd, [buf], blen, tlsTail(buf, 1n), maxLine, timeoutMs);
     }
   }
 }
@@ -3189,11 +3237,11 @@ function acr_http_parse__formatHttpResponseParts(status0, hdrs, body0, keepAlive
   } else if (((hlen === 1n) && hdrs.has("content-type"))) {
     const ct = (hdrs.get("content-type") ?? null);
     return acr_http_parse__formatSimpleResponse(statusLine, (() => {
-      const __xar_t18_tmp529 = acr_http_parse__canonicalContentTypeLine(ct);
-      if ((__xar_t18_tmp529 === null)) {
+      const __xar_t18_tmp533 = acr_http_parse__canonicalContentTypeLine(ct);
+      if ((__xar_t18_tmp533 === null)) {
         return ("content-type: " + acr_http_parse__sanitizeHdrStr(al_str(ct)) + "\r\n");
       } else {
-        const line = __xar_t18_tmp529;
+        const line = __xar_t18_tmp533;
         return line;
       }
     })(), connHdr, body, al_len(body0), noBody);

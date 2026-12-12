@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 125 fns, 0 structs | 35 effectful]
+# [Alien pure view (python) | 141 fns, 0 structs | 36 effectful]
 # effects: sys-exec=10, spawn=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -287,7 +287,7 @@ def xal_count_cpus_mask(txt: str, i: int, n: int, acc: int) -> int:
         return acc
     else:
         c = al_at(txt, i)
-        if al_num_eq(c, 10):
+        if (al_num_eq(c, 10) or al_num_eq(c, 13)):
             return acc
         elif (al_num_eq(c, 44) or al_num_eq(c, 9) or al_num_eq(c, 32)):
             return xal_count_cpus_mask(txt, al_wrap((i + 1)), n, acc)
@@ -298,33 +298,216 @@ def xal_count_cpus_mask(txt: str, i: int, n: int, acc: int) -> int:
             else:
                 return xal_count_cpus_mask(txt, al_wrap((i + 1)), n, al_wrap((acc + pc)))
 
-# Parse a non-negative ASCII integer from `txt[i..n)` after skipping spaces/tabs, returning -1 if absent.
+# True when ASCII byte `c` is space, tab, LF, or CR.
 # local
-def xal_parse_mem_kb(txt: str, i: int, n: int, acc: int, seen: bool) -> int:
+def xal_cg_ws_p(c: int) -> bool:
+    return (
+        al_bool(al_num_eq(c, 32)) or
+        (al_bool(al_num_eq(c, 9)) or (al_bool(al_num_eq(c, 10)) or al_bool(al_num_eq(c, 13))))
+    )
+
+# Advance `i` past ASCII spaces and tabs in `txt[i..n)`.
+# local
+def xal_cg_skip_hws(txt: str, i: int, n: int) -> int:
+    if ((i < n) and (al_num_eq(al_at(txt, i), 32) or al_num_eq(al_at(txt, i), 9))):
+        return xal_cg_skip_hws(txt, al_wrap((i + 1)), n)
+    else:
+        return i
+
+# Advance `i` past ASCII whitespace (space, tab, LF, CR) in `txt[i..n)`.
+# local
+def xal_cg_skip_ws(txt: str, i: int, n: int) -> int:
+    if ((i < n) and al_truthy(xal_cg_ws_p(al_at(txt, i)))):
+        return xal_cg_skip_ws(txt, al_wrap((i + 1)), n)
+    else:
+        return i
+
+# True when `txt[i..n)` holds only ASCII whitespace (rejecting malformed trailing tokens).
+# local
+def xal_cg_trailing_ws_p(txt: str, i: int, n: int) -> bool:
+    return al_bool((xal_cg_skip_ws(txt, i, n) >= n))
+
+# Overflow-safe non-negative ASCII integer token parser returning `(cons val end-idx)`.
+# Returns `val >= 0` for exact values <= 10^16, `-2` for valid integers > 10^16 (no 61-bit wrap or BigInt), and `-1` if malformed.
+def xal_parse_u60_tok(txt: str, i: int, n: int, acc: int, seen: bool, ov: bool) -> tuple[int, int]:
     if (i >= n):
-        if al_truthy(seen):
-            return acc
-        else:
-            return -1
+        return cons(((-2 if al_truthy(ov) else acc) if al_truthy(seen) else -1), i)
     else:
         c = al_at(txt, i)
-        if ((not al_truthy(seen)) and (al_num_eq(c, 32) or al_num_eq(c, 9))):
-            return xal_parse_mem_kb(txt, al_wrap((i + 1)), n, acc, None)
-        elif ((c >= 48) and (c <= 57)):
-            return xal_parse_mem_kb(txt, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))), True)
-        else:
-            if al_truthy(seen):
-                return acc
+        if ((c >= 48) and (c <= 57)):
+            if (al_truthy(ov) or (acc > 10000000000000000)):
+                return xal_parse_u60_tok(txt, al_wrap((i + 1)), n, acc, True, True)
             else:
-                return -1
+                return xal_parse_u60_tok(txt, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))), True, None)
+        elif al_truthy(xal_cg_ws_p(c)):
+            return cons(((-2 if al_truthy(ov) else acc) if al_truthy(seen) else -1), i)
+        else:
+            return cons(-1, i)
 
-# Read one cgroup v2 limit file (`memory.max`) as a byte count, or -1 for `max`, a missing file or bad text.
+# Parse one cgroup memory limit file (`memory.max` or `memory.limit_in_bytes`) as exact bytes (`>= 0`),
+# `-2` for valid overflow/unlimited values (> 10^16 bytes), or `-1` for `max`, empty, or malformed text.
+def xal_parse_cg_mem_bytes(txt: str) -> int:
+    n = al_len(txt)
+    i0 = xal_cg_skip_ws(txt, 0, n)
+    if (i0 >= n):
+        return -1
+    else:
+        pr = xal_parse_u60_tok(txt, i0, n, 0, None, None)
+        v = head(pr)
+        if ((not al_num_eq(v, -1)) and al_truthy(xal_cg_trailing_ws_p(txt, tail(pr), n))):
+            return v
+        else:
+            return -1
+
+# Parse cgroup v2 `cpu.max` (`"<quota|max> <period>"`) into effective integer CPU count `>= 1`, or `-1` if unlimited/invalid.
+# Clamps zero or fractional (< 1 CPU) quotas to `1` and rejects period `<= 0` without dividing by zero.
+def xal_parse_cg2_cpu_max(txt: str) -> int:
+    n = al_len(txt)
+    i0 = xal_cg_skip_ws(txt, 0, n)
+    if (i0 >= n):
+        return -1
+    elif ((al_wrap((i0 + 3)) <= n) and
+        al_truthy(string_eq_at(txt, i0, "max")) and
+        (al_num_eq(al_wrap((i0 + 3)), n) or al_truthy(xal_cg_ws_p(al_at(txt, al_wrap((i0 + 3))))))):
+        return -1
+    else:
+        qr = xal_parse_u60_tok(txt, i0, n, 0, None, None)
+        qv = head(qr)
+        i1 = tail(qr)
+        i2 = xal_cg_skip_hws(txt, i1, n)
+        if (al_num_eq(qv, -1) or al_num_eq(i2, i1) or (i2 >= n)):
+            return -1
+        else:
+            pr = xal_parse_u60_tok(txt, i2, n, 0, None, None)
+            pv = head(pr)
+            if ((pv <= 0) or (not al_truthy(xal_cg_trailing_ws_p(txt, tail(pr), n)))):
+                return -1
+            elif al_num_eq(qv, -2):
+                return -1
+            else:
+                cpus = al_wrap((qv // pv))
+                if (cpus < 1):
+                    return 1
+                else:
+                    return cpus
+
+# Parse cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us` texts into effective CPU count `>= 1`, or `-1` if unlimited/invalid.
+# Treats negative quotas (e.g. `-1`) and huge overflows as unlimited, clamps `0`/fractional quotas to `1`, and guards `period <= 0`.
+def xal_parse_cg1_cpu_quota(qtxt: str, ptxt: str) -> int:
+    qn = al_len(qtxt)
+    qi = xal_cg_skip_ws(qtxt, 0, qn)
+    pn = al_len(ptxt)
+    pi = xal_cg_skip_ws(ptxt, 0, pn)
+    if ((qi >= qn) or (pi >= pn)):
+        return -1
+    elif al_num_eq(al_at(qtxt, qi), 45):
+        return -1
+    else:
+        qr = xal_parse_u60_tok(qtxt, qi, qn, 0, None, None)
+        qv = head(qr)
+        pr = xal_parse_u60_tok(ptxt, pi, pn, 0, None, None)
+        pv = head(pr)
+        if (al_num_eq(qv, -1) or
+            al_num_eq(qv, -2) or
+            (not al_truthy(xal_cg_trailing_ws_p(qtxt, tail(qr), qn)))):
+            return -1
+        elif ((pv <= 0) or (not al_truthy(xal_cg_trailing_ws_p(ptxt, tail(pr), pn)))):
+            return -1
+        else:
+            cpus = al_wrap((qv // pv))
+            if (cpus < 1):
+                return 1
+            else:
+                return cpus
+
+# Trim trailing CR and `/` bytes from a cgroup relative path slice.
+# local
+def xal_cg_trim_end(s: str, e: int) -> int:
+    if ((e > 0) and
+        (al_num_eq(al_at(s, al_wrap((e - 1))), 13) or al_num_eq(al_at(s, al_wrap((e - 1))), 47))):
+        return xal_cg_trim_end(s, al_wrap((e - 1)))
+    else:
+        return e
+
+# Sanitize a relative cgroup path from `/proc/self/cgroup` into `""` (root) or `"/..."`, returning nil on traversal/NUL.
+def xal_cg_sanitize_path(raw: str) -> str | None:
+    e = xal_cg_trim_end(raw, al_len(raw))
+    p = al_sub(raw, 0, e)
+    if al_num_eq(e, 0):
+        return ""
+    elif (not al_num_eq(al_at(p, 0), 47)):
+        return None
+    elif (bytes_find_byte(p, 0, 0) >= 0):
+        return None
+    elif (al_equal(p, "/..") or
+        (string_find(p, "/../", 0) >= 0) or
+        ((e >= 3) and al_truthy(string_eq_at(p, al_wrap((e - 3)), "/..")))):
+        return None
+    else:
+        return p
+
+# True when comma-separated cgroup v1 controller list `ctrls[i..n)` contains an exact match for `want`.
+# local
+def xal_cg_ctrl_has_p(ctrls: str, i: int, n: int, want: str) -> bool:
+    if (i >= n):
+        return None
+    else:
+        cm = bytes_find_byte(ctrls, i, 44)
+        end = (n if (cm < 0) else cm)
+        if (al_num_eq(al_wrap((end - i)), al_len(want)) and al_truthy(string_eq_at(ctrls, i, want))):
+            return True
+        elif (cm < 0):
+            return None
+        else:
+            return xal_cg_ctrl_has_p(ctrls, al_wrap((cm + 1)), n, want)
+
+# Extract the sanitized cgroup v2 (`0::`) relative path from `/proc/self/cgroup` text, or nil if absent/invalid.
+def xal_cg_find_v2_path(txt: str) -> str | None:
+    pos = (
+        0
+        if al_truthy(string_eq_at(txt, 0, "0::"))
+        else (lambda p: (-1 if (p < 0) else al_wrap((p + 1))))(string_find(txt, "\n0::", 0))
+    )
+    if (pos < 0):
+        return None
+    else:
+        st = al_wrap((pos + 3))
+        nl = bytes_find_byte(txt, st, 10)
+        return xal_cg_sanitize_path(al_sub(txt, st, (al_len(txt) if (nl < 0) else nl)))
+
+# Scan `/proc/self/cgroup` lines `i..n` for a cgroup v1 hierarchy line naming controller `ctrl`, returning its sanitized path or nil.
+def xal_cg_find_v1_path_loop(txt: str, i: int, n: int, ctrl: str) -> str | None:
+    if (i >= n):
+        return None
+    else:
+        nl = bytes_find_byte(txt, i, 10)
+        le = (n if (nl < 0) else nl)
+        nxt = (n if (nl < 0) else al_wrap((nl + 1)))
+        c1 = bytes_find_byte(txt, i, 58)
+        c2 = (bytes_find_byte(txt, al_wrap((c1 + 1)), 58) if ((c1 > i) and (c1 < le)) else -1)
+        if ((c2 > c1) and
+            (c2 < le) and
+            (not (al_num_eq(al_wrap((c1 - i)), 1) and al_num_eq(al_at(txt, i), 48))) and
+            al_truthy(xal_cg_ctrl_has_p(txt, al_wrap((c1 + 1)), c2, ctrl))):
+            return xal_cg_sanitize_path(al_sub(txt, al_wrap((c2 + 1)), le))
+        else:
+            return xal_cg_find_v1_path_loop(txt, nxt, n, ctrl)
+
+# Extract the sanitized cgroup v1 relative path for controller `ctrl` from `/proc/self/cgroup` text, or nil if absent.
+def xal_cg_find_v1_path(txt: str, ctrl: str) -> str | None:
+    return xal_cg_find_v1_path_loop(txt, 0, al_len(txt), ctrl)
+
+# Read one cgroup memory limit file as exact bytes (`>= 0`), or `-1` for `max`, overflow (> 10^16 B), missing, or bad text.
 # local
 # !caps: (!fs-ro !try)
-def xal_cg_read_limit(path: str) -> int:
+def xal_cg_read_mem_limit(path: str) -> int:
     r = xa_try((lambda : read_file(path)))
     if (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1))):
-        return xal_parse_mem_kb(al_at(r, 1), 0, al_len(al_at(r, 1)), 0, None)
+        v = xal_parse_cg_mem_bytes(al_at(r, 1))
+        if (v >= 0):
+            return v
+        else:
+            return -1
     else:
         return -1
 
@@ -337,83 +520,164 @@ def xal_cg_parent(cg: str) -> str:
     else:
         return al_sub(cg, 0, sl)
 
-# Smallest cgroup v2 `memory.max` from `cg` up to the hierarchy root (levels without a limit are skipped), or -1.
+# Smallest finite cgroup memory limit (`base + cg + "/" + fname`) from `cg` up to root, or `-1`.
 # local
 # !caps: (!fs-ro !try)
-def xal_cg_mem_walk(cg: str, best: int) -> int:
-    v = xal_cg_read_limit(("/sys/fs/cgroup" + cg + "/memory.max"))
+def xal_cg_mem_walk(base: str, cg: str, fname: str, best: int) -> int:
+    v = xal_cg_read_mem_limit((base + cg + "/" + fname))
     nb = (v if ((v >= 0) and ((best < 0) or (v < best))) else best)
     if al_equal(cg, ""):
         return nb
     else:
-        return xal_cg_mem_walk(xal_cg_parent(cg), nb)
+        return xal_cg_mem_walk(base, xal_cg_parent(cg), fname, nb)
 
-# Effective cgroup v2 memory limit of this process in KiB (the `0::` line of `/proc/self/cgroup`), or -1 if none.
+# Smallest finite cgroup v2 `cpu.max` CPU count (`>= 1`) from `cg` up to root, or `-1`.
 # local
 # !caps: (!fs-ro !try)
-def xal_cg_mem_limit_kb() -> int:
+def xal_cg2_cpu_walk(cg: str, best: int) -> int:
+    r = xa_try((lambda : read_file(("/sys/fs/cgroup" + cg + "/cpu.max"))))
+    v = (
+        xal_parse_cg2_cpu_max(al_at(r, 1))
+        if (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1)))
+        else -1
+    )
+    nb = (v if ((v >= 1) and ((best < 1) or (v < best))) else best)
+    if al_equal(cg, ""):
+        return nb
+    else:
+        return xal_cg2_cpu_walk(xal_cg_parent(cg), nb)
+
+# Smallest finite cgroup v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us` CPU count (`>= 1`) from `cg` up to root, or `-1`.
+# local
+# !caps: (!fs-ro !try)
+def xal_cg1_cpu_walk(base: str, cg: str, best: int) -> int:
+    rq = xa_try((lambda : read_file((base + cg + "/cpu.cfs_quota_us"))))
+    rp = (
+        xa_try((lambda : read_file((base + cg + "/cpu.cfs_period_us"))))
+        if (al_eq(al_at(rq, 0), sym("ok")) and stringp(al_at(rq, 1)))
+        else [sym("err"), ""]
+    )
+    v = (
+        xal_parse_cg1_cpu_quota(al_at(rq, 1), al_at(rp, 1))
+        if (al_eq(al_at(rq, 0), sym("ok")) and
+            stringp(al_at(rq, 1)) and
+            al_eq(al_at(rp, 0), sym("ok")) and
+            stringp(al_at(rp, 1)))
+        else -1
+    )
+    nb = (v if ((v >= 1) and ((best < 1) or (v < best))) else best)
+    if al_equal(cg, ""):
+        return nb
+    else:
+        return xal_cg1_cpu_walk(base, xal_cg_parent(cg), nb)
+
+# Effective `(cons mem-kb cpu-quota)` from cgroup v2 (`memory.max`, `cpu.max`) with cgroup v1 fallback, or `(-1 . -1)`.
+# local
+# !caps: (!fs-ro !try)
+def xal_cg_limits() -> tuple[int, int]:
     r = xa_try((lambda : read_file("/proc/self/cgroup")))
     if (not (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1)))):
-        return -1
+        return cons(-1, -1)
     else:
         txt = al_at(r, 1)
-        pos = (
-            0
-            if al_truthy(string_eq_at(txt, 0, "0::"))
-            else (lambda p: (-1 if (p < 0) else al_wrap((p + 1))))(string_find(txt, "\n0::", 0))
+        v2 = xal_cg_find_v2_path(txt)
+        m2 = (-1 if (v2 is None) else xal_cg_mem_walk("/sys/fs/cgroup", v2, "memory.max", -1))
+        c2 = (-1 if (v2 is None) else xal_cg2_cpu_walk(v2, -1))
+        m1 = (
+            m2
+            if (m2 >= 0)
+            else (
+                lambda mp:
+                    (
+                        -1
+                        if (mp is None)
+                        else xal_cg_mem_walk("/sys/fs/cgroup/memory", mp, "memory.limit_in_bytes", -1)
+                    )
+            )(xal_cg_find_v1_path(txt, "memory"))
         )
-        if (pos < 0):
+        c1 = (
+            c2
+            if (c2 >= 1)
+            else (
+                lambda cp:
+                    (
+                        -1
+                        if (cp is None)
+                        else (
+                            lambda q0:
+                                (q0 if (q0 >= 1) else xal_cg1_cpu_walk("/sys/fs/cgroup/cpu,cpuacct", cp, -1))
+                        )(xal_cg1_cpu_walk("/sys/fs/cgroup/cpu", cp, -1))
+                    )
+            )(xal_cg_find_v1_path(txt, "cpu"))
+        )
+        return cons((-1 if (m1 < 0) else al_wrap((m1 // 1024))), c1)
+
+# Return the byte offset right after line-anchored `key` in `txt` (at offset 0 or after `\n`), or `-1`.
+# local
+def xal_find_line_val_pos(txt: str, key: str) -> int:
+    if al_truthy(string_eq_at(txt, 0, key)):
+        return al_len(key)
+    else:
+        p = string_find(txt, ("\n" + key), 0)
+        if (p < 0):
             return -1
         else:
-            st = al_wrap((pos + 3))
-            nl = bytes_find_byte(txt, st, 10)
-            raw = al_sub(txt, st, (al_len(txt) if (nl < 0) else nl))
-            lim = xal_cg_mem_walk(("" if al_equal(raw, "/") else raw), -1)
-            if (lim < 0):
-                return -1
-            else:
-                return al_wrap((lim // 1024))
+            return al_wrap((al_wrap((p + 1)) + al_len(key)))
 
-# Return the default worker ceiling from the smaller of `/proc/meminfo` `MemAvailable:` and the cgroup v2
-# `memory.max` limit (12 when >= 16 GiB, else 4), so a memory-capped container never gets more than the old default.
-# local
-# !caps: (!fs-ro !try)
-def xal_default_worker_cap() -> int:
-    r = xa_try((lambda : read_file("/proc/meminfo")))
-    if (not (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1)))):
-        return 4
+# Pure worker-count computation combining CPU affinity (`ncpu`), host `MemAvailable:` KiB (`avail-kb`, `-2` = >10^16, `-1` = unknown),
+# cgroup memory KiB (`cg-mem-kb`, `-1` = none), and cgroup CPU quota (`cg-cpu`, `-1` = none); always returns `1..12`.
+def xal_compute_default_workers(ncpu: int, avail_kb: int, cg_mem_kb: int, cg_cpu: int) -> int:
+    eff_mem = ((
+        cg_mem_kb
+        if (al_num_eq(avail_kb, -1) or al_num_eq(avail_kb, -2) or (cg_mem_kb < avail_kb))
+        else avail_kb
+    ) if (cg_mem_kb >= 0) else avail_kb)
+    cap = (12 if (al_num_eq(eff_mem, -2) or (eff_mem >= 16777216)) else 4)
+    base_cpu = (4 if (ncpu <= 0) else ncpu)
+    eff_cpu = (cg_cpu if ((cg_cpu >= 1) and (cg_cpu < base_cpu)) else base_cpu)
+    res = (cap if (eff_cpu > cap) else eff_cpu)
+    if (res < 1):
+        return 1
     else:
-        txt = al_at(r, 1)
-        pos = string_find(txt, "\nMemAvailable:", 0)
-        avail = (-1 if (pos < 0) else xal_parse_mem_kb(txt, al_wrap((pos + 14)), al_len(txt), 0, None))
-        cg = xal_cg_mem_limit_kb()
-        eff = (cg if ((cg >= 0) and ((avail < 0) or (cg < avail))) else avail)
-        if (eff >= 16777216):
-            return 12
-        else:
-            return 4
+        return res
 
-# Auto-scale default `--workers 0` from Linux `/proc/self/status` `Cpus_allowed:` and the memory ceiling, clamped to
-# `1..12` with >= 16 GiB available (host and cgroup) or `1..4` otherwise (fallback `4`).
+# Auto-scale default `--workers 0` from `/proc/self/status` `Cpus_allowed:`, `/proc/meminfo` `MemAvailable:`,
+# and cgroup v2/v1 CPU & memory limits; always clamped to `1..12` (or `1..4` under < 16 GiB).
 # !caps: (!fs-ro !try)
 def xal_default_workers() -> int:
-    r = xa_try((lambda : read_file("/proc/self/status")))
-    if (not (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1)))):
-        return 4
-    else:
-        txt = al_at(r, 1)
-        pos = string_find(txt, "\nCpus_allowed:\t", 0)
-        if (pos < 0):
-            return 4
-        else:
-            ncpu = xal_count_cpus_mask(txt, al_wrap((pos + 15)), al_len(txt), 0)
-            cap = xal_default_worker_cap()
-            if (ncpu <= 0):
-                return 4
-            elif (ncpu > cap):
-                return cap
-            else:
-                return ncpu
+    rs = xa_try((lambda : read_file("/proc/self/status")))
+    ncpu = (
+        (
+            lambda txt:
+                (
+                    lambda pos:
+                        (0 if (pos < 0) else xal_count_cpus_mask(txt, pos, al_len(txt), 0))
+                )(xal_find_line_val_pos(txt, "Cpus_allowed:"))
+        )(al_at(rs, 1))
+        if (al_eq(al_at(rs, 0), sym("ok")) and stringp(al_at(rs, 1)))
+        else 0
+    )
+    rm = xa_try((lambda : read_file("/proc/meminfo")))
+    avail = (
+        (
+            lambda txt:
+                (
+                    lambda pos:
+                        (
+                            -1
+                            if (pos < 0)
+                            else (
+                                lambda st:
+                                    head(xal_parse_u60_tok(txt, st, al_len(txt), 0, None, None))
+                            )(xal_cg_skip_hws(txt, pos, al_len(txt)))
+                        )
+                )(xal_find_line_val_pos(txt, "MemAvailable:"))
+        )(al_at(rm, 1))
+        if (al_eq(al_at(rm, 0), sym("ok")) and stringp(al_at(rm, 1)))
+        else -1
+    )
+    cg = xal_cg_limits()
+    return xal_compute_default_workers(ncpu, avail, head(cg), tail(cg))
 
 # Deduplicate path list `xs` preserving first-seen order so `/usr/bin/stat` never stats shared ancestors repeatedly.
 # local

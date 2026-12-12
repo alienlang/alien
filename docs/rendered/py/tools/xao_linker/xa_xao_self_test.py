@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 47 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 48 fns, 0 structs | 12 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2068,6 +2068,64 @@ def xal_st_dbg_parity() -> str | None:
         ))) or
         (not al_truthy(xa_xao_ae_worker_kind_ok_p("raw-f64-v2", "x86_64-linux", [sym("f64"), sym("f64")], [sym("f64")])))):
         return "dbg-parity self-test: XIF1 target-aware raw-f64-v2/raw-mv worker-kind check failed"
+    else:
+        return None
+
+# Verify cgroup v1/v2 CPU + memory auto-worker parsing, 61-bit overflow safety, period-0 guard, and path sanitization.
+# !caps: (!fs-ro !try)
+def xal_st_cgroup_workers() -> str | None:
+    huge = "99999999999999999999999999999999999999999999999999"
+    cg1 = "4:cpuset:/cs\n5:cpu,cpuacct:/dock/c1\n6:memory:/dock/m1/\r\n"
+    dw = xal_default_workers()
+    if ((not al_num_eq(xal_parse_cg_mem_bytes("805306368\n"), 805306368)) or
+        (not al_num_eq(xal_parse_cg_mem_bytes("max\n"), -1)) or
+        (not al_num_eq(xal_parse_cg_mem_bytes("2305843009213693952\n"), -2)) or
+        (not al_num_eq(xal_parse_cg_mem_bytes("2305843009213698048\n"), -2)) or
+        (not al_num_eq(xal_parse_cg_mem_bytes("9223372036854771712\n"), -2)) or
+        (not al_num_eq(xal_parse_cg_mem_bytes((huge + "\n")), -2)) or
+        (not al_num_eq(xal_parse_cg_mem_bytes("0abc"), -1)) or
+        (not al_num_eq(xal_parse_cg_mem_bytes("123 456"), -1)) or
+        (not al_num_eq(xal_parse_cg_mem_bytes("  \n"), -1))):
+        return "cgroup-workers self-test: xal-parse-cg-mem-bytes overflow or malformed-input check failed"
+    elif ((not al_num_eq(xal_parse_cg2_cpu_max("max 100000\n"), -1)) or
+        (not al_num_eq(xal_parse_cg2_cpu_max("0 100000\n"), 1)) or
+        (not al_num_eq(xal_parse_cg2_cpu_max("50000 100000\n"), 1)) or
+        (not al_num_eq(xal_parse_cg2_cpu_max("200000 100000\n"), 2)) or
+        (not al_num_eq(xal_parse_cg2_cpu_max("250000 100000\n"), 2)) or
+        (not al_num_eq(xal_parse_cg2_cpu_max("100000 0\n"), -1)) or
+        (not al_num_eq(xal_parse_cg2_cpu_max((huge + " 100000\n")), -1)) or
+        (not al_num_eq(xal_parse_cg2_cpu_max(("100000 " + huge + "\n")), -1)) or
+        (not al_num_eq(xal_parse_cg2_cpu_max("100000\n"), -1)) or
+        (not al_num_eq(xal_parse_cg2_cpu_max("100000 100000 extra\n"), -1)) or
+        (not al_num_eq(xal_parse_cg2_cpu_max("  \n"), -1))):
+        return "cgroup-workers self-test: xal-parse-cg2-cpu-max edge-case check failed"
+    elif ((not al_num_eq(xal_parse_cg1_cpu_quota("-1\n", "100000\n"), -1)) or
+        (not al_num_eq(xal_parse_cg1_cpu_quota("0\n", "100000\n"), 1)) or
+        (not al_num_eq(xal_parse_cg1_cpu_quota("50000\n", "100000\n"), 1)) or
+        (not al_num_eq(xal_parse_cg1_cpu_quota("300000\n", "100000\n"), 3)) or
+        (not al_num_eq(xal_parse_cg1_cpu_quota("100000\n", "0\n"), -1)) or
+        (not al_num_eq(xal_parse_cg1_cpu_quota((huge + "\n"), "100000\n"), -1)) or
+        (not al_num_eq(xal_parse_cg1_cpu_quota("", "100000\n"), -1)) or
+        (not al_num_eq(xal_parse_cg1_cpu_quota("100000\n", ""), -1))):
+        return "cgroup-workers self-test: xal-parse-cg1-cpu-quota edge-case check failed"
+    elif ((not al_equal(xal_cg_sanitize_path("/"), "")) or
+        (not al_equal(xal_cg_sanitize_path("/a/b/\r"), "/a/b")) or
+        (not (xal_cg_sanitize_path("/a/../b") is None)) or
+        (not (xal_cg_sanitize_path("rel/path") is None)) or
+        (not al_equal(xal_cg_find_v2_path("0::/user.slice/x\n"), "/user.slice/x")) or
+        (not al_equal(xal_cg_find_v1_path(cg1, "cpu"), "/dock/c1")) or
+        (not al_equal(xal_cg_find_v1_path(cg1, "memory"), "/dock/m1"))):
+        return "cgroup-workers self-test: cgroup path extraction or sanitization failed"
+    elif ((not al_num_eq(xal_compute_default_workers(166, 158000000, -1, -1), 12)) or
+        (not al_num_eq(xal_compute_default_workers(166, 158000000, 786432, -1), 4)) or
+        (not al_num_eq(xal_compute_default_workers(166, 158000000, -1, 1), 1)) or
+        (not al_num_eq(xal_compute_default_workers(166, 158000000, -1, 2), 2)) or
+        (not al_num_eq(xal_compute_default_workers(0, 158000000, -1, 1), 1)) or
+        (not al_num_eq(xal_compute_default_workers(166, -2, -1, -1), 12)) or
+        (not al_num_eq(xal_compute_default_workers(2, 158000000, -1, 8), 2)) or
+        (dw < 1) or
+        (dw > 12)):
+        return "cgroup-workers self-test: xal-compute-default-workers or live xal-default-workers failed"
     else:
         return None
 

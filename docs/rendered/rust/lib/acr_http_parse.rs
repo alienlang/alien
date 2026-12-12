@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 4 structs | 37 effectful]
+// [Alien pure view (rust) | 149 fns, 4 structs | 39 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1298,8 +1298,45 @@ pub mod acr_http_parse {
         }
     }
 
-    /// Finds the delimiter from a pipeline cursor without copying the head. The returned start belongs
-    /// to the returned buffer: a split read compacts the unread suffix before appending new bytes.
+    /// Gather loop for read-header-range: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n\r\n".
+    // local
+    // !caps: !io
+    fn read_header_range_gather(fd: i64, parts: Vec<String>, pending: i64, tail_2: String, max_bytes: i64, timeout_ms: i64) -> (Symbol, String, i64, i64) {
+        if (pending >= al_wrap((max_bytes + 4))) {
+            vec![sym("too-large"), "header too large", 0, 0]
+        } else {
+            let rem = al_wrap((al_wrap((max_bytes + 4)) - pending));
+            let want = (if (rem < 4096) { rem } else { 4096 });
+            let chunk = net::acr_tcp_read_opt(fd, want, timeout_ms);
+            if chunk.is_none() {
+                vec![sym("timeout"), "header read timeout", 0, 0]
+            } else if (chunk.len() == 0) {
+                if (pending == 0) {
+                    vec![sym("eof"), "clean eof", 0, 0]
+                } else {
+                    vec![sym("eof-partial"), "unexpected eof in headers", 0, 0]
+                }
+            } else {
+                let probe = (if (tail_2.len() == 0) { chunk } else { concat(tail_2, chunk) });
+                let k = string_find(probe, "\r\n\r\n", 0);
+                let next_parts = cons(chunk, parts);
+                let next_pending = al_wrap((pending + chunk.len()));
+                if (k >= 0) {
+                    let idx = al_wrap((al_wrap((pending - tail_2.len())) + k));
+                    if (idx > max_bytes) {
+                        vec![sym("too-large"), "header too large", 0, 0]
+                    } else {
+                        vec![sym("ok"), dl_join(next_parts), idx, 0]
+                    }
+                } else {
+                    read_header_range_gather(fd, next_parts, next_pending, tls_tail(probe, 3), max_bytes, timeout_ms)
+                }
+            }
+        }
+    }
+
+    /// Finds the delimiter from a pipeline cursor without copying the head. Multi-chunk reads accumulate
+    /// linearly via chunk lists and join once when "\r\n\r\n" arrives.
     // local
     // !caps: !io
     fn read_header_range(fd: i64, buf: String, start: i64, max_bytes: i64, timeout_ms: i64, scan_from: i64) -> (Symbol, String, i64, i64) {
@@ -1314,29 +1351,15 @@ pub mod acr_http_parse {
             }
         } else if (pending >= al_wrap((max_bytes + 4))) {
             vec![sym("too-large"), "header too large", 0, 0]
+        } else if (pending == 0) {
+            read_header_range_gather(fd, None, 0, "", max_bytes, timeout_ms)
         } else {
-            let rem = al_wrap((al_wrap((max_bytes + 4)) - pending));
-            let want = (if (rem < 4096) { rem } else { 4096 });
-            let chunk = net::acr_tcp_read_opt(fd, want, timeout_ms);
-            if chunk.is_none() {
-                vec![sym("timeout"), "header read timeout", 0, 0]
-            } else if (chunk.len() == 0) {
-                if (pending == 0) {
-                    vec![sym("eof"), "clean eof", 0, 0]
-                } else {
-                    vec![sym("eof-partial"), "unexpected eof in headers", 0, 0]
-                }
-            } else if (pending == 0) {
-                read_header_range(fd, chunk, 0, max_bytes, timeout_ms, 0)
+            let head_2 = if (start == 0) {
+                buf
             } else {
-                let next_buf = concat(if (start == 0) {
-                    buf
-                } else {
-                    (&buf[start..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                }, chunk);
-                let next_scan = (if (pending > 3) { al_wrap((pending - 3)) } else { 0 });
-                read_header_range(fd, next_buf, 0, max_bytes, timeout_ms, next_scan)
-            }
+                (&buf[start..blen] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            };
+            read_header_range_gather(fd, vec![head_2], pending, tls_tail(head_2, 3), max_bytes, timeout_ms)
         }
     }
 
@@ -1405,6 +1428,42 @@ pub mod acr_http_parse {
         }
     }
 
+    /// Gather loop for read-line-crlf: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n".
+    // local
+    // !caps: !io
+    fn read_line_crlf_gather(fd: i64, parts: Vec<String>, total: i64, tail_2: String, max_line: i64, timeout_ms: i64) -> RdRes {
+        if (total >= al_wrap((max_line + 2))) {
+            vec![sym("err"), "line too long", ""]
+        } else {
+            let rem = al_wrap((al_wrap((max_line + 2)) - total));
+            let want = (if (rem < 1024) { rem } else { 1024 });
+            let chunk = net::acr_tcp_read_opt(fd, want, timeout_ms);
+            if (chunk.is_none() || (chunk.len() == 0)) {
+                vec![sym("err"), "unexpected eof or timeout reading line", ""]
+            } else {
+                let probe = (if (tail_2.len() == 0) { chunk } else { concat(tail_2, chunk) });
+                let k = string_find(probe, "\r\n", 0);
+                let next_parts = cons(chunk, parts);
+                let next_total = al_wrap((total + chunk.len()));
+                if (k >= 0) {
+                    let idx = al_wrap((al_wrap((total - tail_2.len())) + k));
+                    if (idx > max_line) {
+                        vec![sym("err"), "line too long", ""]
+                    } else {
+                        let joined = dl_join(next_parts);
+                        vec![
+                            sym("ok"),
+                            (&joined[0..idx] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                            (&joined[al_wrap((idx + 2))..joined.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                        ]
+                    }
+                } else {
+                    read_line_crlf_gather(fd, next_parts, next_total, tls_tail(probe, 1), max_line, timeout_ms)
+                }
+            }
+        }
+    }
+
     /// Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail "").
     // local
     // !caps: !io
@@ -1424,17 +1483,10 @@ pub mod acr_http_parse {
             let blen = buf.len();
             if (blen >= al_wrap((max_line + 2))) {
                 vec![sym("err"), "line too long", ""]
+            } else if (blen == 0) {
+                read_line_crlf_gather(fd, None, 0, "", max_line, timeout_ms)
             } else {
-                let rem = al_wrap((al_wrap((max_line + 2)) - blen));
-                let want = (if (rem < 1024) { rem } else { 1024 });
-                let chunk = net::acr_tcp_read_opt(fd, want, timeout_ms);
-                if (chunk.is_none() || (chunk.len() == 0)) {
-                    vec![sym("err"), "unexpected eof or timeout reading line", ""]
-                } else {
-                    let next_buf = (if (blen == 0) { chunk } else { concat(buf, chunk) });
-                    let next_scan = (if (blen > 1) { al_wrap((blen - 1)) } else { 0 });
-                    read_line_crlf(fd, next_buf, max_line, timeout_ms, next_scan)
-                }
+                read_line_crlf_gather(fd, vec![buf], blen, tls_tail(buf, 1), max_line, timeout_ms)
             }
         }
     }
@@ -2840,11 +2892,11 @@ pub mod acr_http_parse {
         } else if ((hlen == 1) && hdrs.contains_key("content-type")) {
             let ct = hdrs.get("content-type");
             format_simple_response(status_line, {
-                let __xar_t18_tmp529 = canonical_content_type_line(ct);
-                if (__xar_t18_tmp529).is_none() {
+                let __xar_t18_tmp533 = canonical_content_type_line(ct);
+                if (__xar_t18_tmp533).is_none() {
                     concat("content-type: ", sanitize_hdr_str(ct.to_string()), "\r\n")
                 } else {
-                    let line = __xar_t18_tmp529;
+                    let line = __xar_t18_tmp533;
                     line
                 }
             }, conn_hdr, body, body0.len(), no_body)

@@ -852,7 +852,7 @@ length_ok(Fields, N, Check) ->
         end
     end.
 
-%% Parse a three-digit :status value, or -1.
+%% Parse a three-digit :status value in 100..599, or -1.
 % local
 % -spec parse_status(string()) -> integer().
 parse_status(S) ->
@@ -862,7 +862,7 @@ parse_status(S) ->
             A = al_wrap((al_at(S, 0) - 48)),
             B = al_wrap((al_at(S, 1) - 48)),
             C = al_wrap((al_at(S, 2) - 48)),
-            case ((A < 1) orelse (A > 9) orelse (B < 0) orelse (B > 9) orelse (C < 0) orelse (C > 9)) of
+            case ((A < 1) orelse (A > 5) orelse (B < 0) orelse (B > 9) orelse (C < 0) orelse (C > 9)) of
                 true -> -1;
                 false -> al_wrap((al_wrap((A * 100)) + al_wrap((al_wrap((B * 10)) + C))))
             end

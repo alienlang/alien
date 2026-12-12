@@ -2598,13 +2598,18 @@ private fun xafStIoErrors(): Any? {
     val (okMiss, msgMiss) = xafReadSourceSafe("/tmp/xaf_nonexistent_r440_probe.aln")
     val sp120k = xafStRepeat(12000L, "          ", null)
     val srcSp = "(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" + sp120k + "b))))\n"
+    val srcCrlf = "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n"
     val (okF, _chg, fmtSp) = xafFormatSource(srcSp, listOf(true, true, true, true, null, null))
+    val (okCr, _ccr, fmtCr) = xafFormatSource(srcCrlf, listOf(true, true, true, true, null, null))
     val ok = (okDir == null &&
         stringFind(msgDir, "directory", 0L) >= 0L &&
         okMiss == null &&
         stringFind(msgMiss, "not found", 0L) >= 0L &&
         okF != null &&
-        stringFind(fmtSp, "(let* ((a 1)", 0L) >= 0L)
+        stringFind(fmtSp, "(let* ((a 1)", 0L) >= 0L &&
+        okCr != null &&
+        stringFind(fmtCr, "(list\r\n\r\n", 0L) >= 0L &&
+        stringFind(fmtCr, " \r\n", 0L) < 0L)
     println((if (ok != null) "  [PASS] " else "[FAIL] ") + "io-errors-clean-no-backtrace")
     return ok
 }

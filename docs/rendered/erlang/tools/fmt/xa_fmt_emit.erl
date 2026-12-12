@@ -19,7 +19,8 @@ xaf_count_lead_spaces_loop(S, I, N, Acc) ->
 xaf_count_lead_spaces(S, I, N) ->
     xaf_count_lead_spaces_loop(S, I, N, 0).
 
-%% Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.
+%% Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies
+%% and blank/whitespace-only (including CRLF) lines untouched.
 xaf_reindent_lines(S, I, N, Delta, Instr, Acc) ->
     case (I >= N) of
         true -> bytes_concat(lists:reverse(Acc));
@@ -39,7 +40,8 @@ xaf_reindent_lines(S, I, N, Delta, Instr, Acc) ->
                 false -> "\n"
             end,
             Instr2 = xaf_scan_mode(S, I, Lend, Instr, nil),
-            case (al_truthy(xaf_lit_p(Instr)) orelse (al_len(Line) =:= 0)) of
+            HwsEnd = xaf_skip_horiz_ws(S, I, Lend),
+            case (al_truthy(xaf_lit_p(Instr)) orelse (HwsEnd >= Lend)) of
                 true -> xaf_reindent_lines(S, Nxt, N, Delta, Instr2, al_cons((Line ++ NlS), Acc));
                 false ->
                     Lsp = xaf_count_lead_spaces(S, I, Lend),

@@ -1209,7 +1209,7 @@ func lengthOk(fields []struct{ Head string; Tail string }, n int64, check bool) 
 	}
 }
 
-// Parse a three-digit :status value, or -1.
+// Parse a three-digit :status value in 100..599, or -1.
 // local
 func parseStatus(s string) int64 {
 	if (!(alLen(s) == 3)) {
@@ -1218,7 +1218,7 @@ func parseStatus(s string) int64 {
 		a := alWrap((alAt(s, 0) - 48))
 		b := alWrap((alAt(s, 1) - 48))
 		c := alWrap((alAt(s, 2) - 48))
-		if ((a < 1) || (a > 9) || (b < 0) || (b > 9) || (c < 0) || (c > 9)) {
+		if ((a < 1) || (a > 5) || (b < 0) || (b > 9) || (c < 0) || (c > 9)) {
 			return -1
 		} else {
 			return alWrap((alWrap((a * 100)) + alWrap((alWrap((b * 10)) + c))))
