@@ -180,6 +180,55 @@
   ;; Reorthogonalization (MGS + DGKS) & Deterministic Deflation Vectors
   ;; ---------------------------------------------------------------------------
 
+  ;; 4-way fused 256-bit AVX2+FMA3 update w[i] += c0*q0[i] + c1*q1[i] + c2*q2[i] + c3*q3[i] (4x less traffic on w!).
+  (def- axpy4-loop ((w !f64-vec) (q0 f64-vec) (q1 f64-vec) (q2 f64-vec) (q3 f64-vec)
+                    (c0 f64) (c1 f64) (c2 f64) (c3 f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let* ((v0 (f64+ (f64-vec-ref w i) (f64* c0 (f64-vec-ref q0 i))))
+             (v1 (f64+ v0 (f64* c1 (f64-vec-ref q1 i))))
+             (v2 (f64+ v1 (f64* c2 (f64-vec-ref q2 i))))
+             (v3 (f64+ v2 (f64* c3 (f64-vec-ref q3 i)))))
+        (axpy4-loop (f64-vec-set w i v3) q0 q1 q2 q3 c0 c1 c2 c3 (fx+ i 1) n))))
+
+  ;; 2-way fused 256-bit AVX2+FMA3 update w[i] += c0*q0[i] + c1*q1[i].
+  (def- axpy2-loop ((w !f64-vec) (q0 f64-vec) (q1 f64-vec) (c0 f64) (c1 f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let* ((v0 (f64+ (f64-vec-ref w i) (f64* c0 (f64-vec-ref q0 i))))
+             (v1 (f64+ v0 (f64* c1 (f64-vec-ref q1 i)))))
+        (axpy2-loop (f64-vec-set w i v1) q0 q1 c0 c1 (fx+ i 1) n))))
+
+  ;; Computes CGS projections hs[i] = dot(Q[i], w) for i in [0, cnt) using 4x AVX2 f64-vec-dot.
+  (def- cgs-dots ((q (vec f64-vec)) (w &f64-vec) (hs !f64-vec) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt) hs
+      (cgs-dots q w (f64-vec-set hs i (f64-vec-dot (vec-ref q i) w)) (fx+ i 1) cnt)))
+
+  ;; Subtracts sum_{i=0}^{cnt-1} hs[i] * Q[i] from w in 4-way fused 256-bit AVX2 passes (4x less memory traffic on w).
+  (def- cgs-sub ((q (vec f64-vec)) (hs &f64-vec) (w !f64-vec) (i i64) (cnt i64) (n i64) (thr f64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 4) cnt)
+       (let* ((h0 (f64-vec-ref hs i)) (h1 (f64-vec-ref hs (fx+ i 1)))
+              (h2 (f64-vec-ref hs (fx+ i 2))) (h3 (f64-vec-ref hs (fx+ i 3)))
+              (c0 (if (f64> (absf h0) thr) (f64- 0.0 h0) 0.0))
+              (c1 (if (f64> (absf h1) thr) (f64- 0.0 h1) 0.0))
+              (c2 (if (f64> (absf h2) thr) (f64- 0.0 h2) 0.0))
+              (c3 (if (f64> (absf h3) thr) (f64- 0.0 h3) 0.0)))
+         (if (and (f64= c0 0.0) (f64= c1 0.0) (f64= c2 0.0) (f64= c3 0.0))
+           (cgs-sub q hs w (fx+ i 4) cnt n thr)
+           (cgs-sub q hs (axpy4-loop w (vec-ref q i) (vec-ref q (fx+ i 1))
+                           (vec-ref q (fx+ i 2)) (vec-ref q (fx+ i 3)) c0 c1 c2 c3 0 n)
+             (fx+ i 4) cnt n thr))))
+      ((fx<= (fx+ i 2) cnt)
+       (let* ((h0 (f64-vec-ref hs i)) (h1 (f64-vec-ref hs (fx+ i 1)))
+              (c0 (if (f64> (absf h0) thr) (f64- 0.0 h0) 0.0))
+              (c1 (if (f64> (absf h1) thr) (f64- 0.0 h1) 0.0)))
+         (if (and (f64= c0 0.0) (f64= c1 0.0))
+           (cgs-sub q hs w (fx+ i 2) cnt n thr)
+           (cgs-sub q hs (axpy2-loop w (vec-ref q i) (vec-ref q (fx+ i 1)) c0 c1 0 n) (fx+ i 2) cnt n thr))))
+      ((fx< i cnt)
+       (let ((h0 (f64-vec-ref hs i)))
+         (if (f64> (absf h0) thr) (f64-vec-axpy (f64- 0.0 h0) (vec-ref q i) w) w)))
+      (t w)))
+
   ;; One pass of Modified Gram-Schmidt subtracting Q[i..cnt) components from unique w in place via AVX2.
   (def- mgs-pass ((q (vec f64-vec)) (w !f64-vec) (i i64) (cnt i64)) -> !f64-vec
     (if (fx>= i cnt)
@@ -190,26 +239,22 @@
           (mgs-pass q w (fx+ i 1) cnt)
           (mgs-pass q (f64-vec-axpy (f64- 0.0 h) qi w) (fx+ i 1) cnt)))))
 
-  ;; One pass of Modified Gram-Schmidt subtracting Q[i..cnt) components from unique w in place via AVX2.
-  (def- mgs-pass-thr ((q (vec f64-vec)) (w !f64-vec) (i i64) (cnt i64) (thr f64)) -> !f64-vec
-    (if (fx>= i cnt)
-      w
-      (let* ((qi (vec-ref q i))
-             (h (f64-vec-dot qi w)))
-        (if (not (f64> (absf h) thr))
-          (mgs-pass-thr q w (fx+ i 1) cnt thr)
-          (mgs-pass-thr q (f64-vec-axpy (f64- 0.0 h) qi w) (fx+ i 1) cnt thr)))))
-
-  ;; Full MGS with Daniel-Gragg-Kaufman-Stewart selective second pass (guarantees ||Q^T w|| = O(eps)).
+  ;; Full CGS with Daniel-Gragg-Kaufman-Stewart selective second pass (CGS2: ||Q^T w|| = O(eps), 4x less traffic on w).
+  ;; Uses Pythagorean norm drop ||h||^2 > 0.5 * ||w0||^2 to skip a redundant full-vector norm scan on the 99% path.
   (def- mgs-dgks ((q (vec f64-vec)) (w !f64-vec) (cnt i64)) -> !f64-vec
     (if (fx<= cnt 0)
       w
-      (let* ((nrm0 (norm2-uniq w))
+      (let* ((n (f64-vec-len w))
+             (nrm02 (f64-vec-dot w w))
+             (nrm0 (f64sqrt nrm02))
              (thr (f64* 1.0e-16 nrm0))
-             ((w1 !f64-vec) (mgs-pass-thr q w 0 cnt thr))
-             (nrm1 (norm2-uniq w1)))
-        (if (f64< nrm1 (f64* 0.7071067811865476 nrm0))
-          (mgs-pass-thr q w1 0 cnt (f64* 1.0e-16 nrm1))
+             ((hs !f64-vec) (cgs-dots q w (f64-vec-make cnt 0.0) 0 cnt))
+             ((w1 !f64-vec) (cgs-sub q hs w 0 cnt n thr))
+             (h2 (f64-vec-dot hs hs)))
+        (if (f64> h2 (f64* 0.5 nrm02))
+          (let* ((nrm1 (norm2-uniq w1))
+                 ((hs2 !f64-vec) (cgs-dots q w1 hs 0 cnt)))
+            (cgs-sub q hs2 w1 0 cnt n (f64* 1.0e-16 nrm1)))
           w1))))
 
   ;; Deterministic 32-bit LCG step for portable bit-exact starting and deflation vectors across targets.
@@ -249,14 +294,26 @@
           (f64-vec-scale v2 (f64/ 1.0 nrm))
           (rand-unit-ortho q cnt n (lcg-step s1) (fx- tries 1))))))
 
-  ;; Forms linear combination sum_{j=0}^{m-1} y[j] * Q[j] in place via AVX2 f64-vec-axpy.
+  ;; Forms linear combination sum_{j=0}^{m-1} y[j] * Q[j] in 4-way fused 256-bit AVX2 passes (4x less traffic on acc).
   (def- lin-comb ((q (vec f64-vec)) (y f64-vec) (acc !f64-vec) (j i64) (m i64)) -> !f64-vec
-    (if (fx>= j m)
-      acc
-      (let ((yj (f64-vec-ref y j)))
-        (if (f64= yj 0.0)
-          (lin-comb q y acc (fx+ j 1) m)
-          (lin-comb q y (f64-vec-axpy yj (vec-ref q j) acc) (fx+ j 1) m)))))
+    (let ((n (f64-vec-len acc)))
+      (cond
+        ((fx<= (fx+ j 4) m)
+         (let ((c0 (f64-vec-ref y j)) (c1 (f64-vec-ref y (fx+ j 1)))
+               (c2 (f64-vec-ref y (fx+ j 2))) (c3 (f64-vec-ref y (fx+ j 3))))
+           (if (and (f64= c0 0.0) (f64= c1 0.0) (f64= c2 0.0) (f64= c3 0.0))
+             (lin-comb q y acc (fx+ j 4) m)
+             (lin-comb q y (axpy4-loop acc (vec-ref q j) (vec-ref q (fx+ j 1))
+                             (vec-ref q (fx+ j 2)) (vec-ref q (fx+ j 3)) c0 c1 c2 c3 0 n) (fx+ j 4) m))))
+        ((fx<= (fx+ j 2) m)
+         (let ((c0 (f64-vec-ref y j)) (c1 (f64-vec-ref y (fx+ j 1))))
+           (if (and (f64= c0 0.0) (f64= c1 0.0))
+             (lin-comb q y acc (fx+ j 2) m)
+             (lin-comb q y (axpy2-loop acc (vec-ref q j) (vec-ref q (fx+ j 1)) c0 c1 0 n) (fx+ j 2) m))))
+        ((fx< j m)
+         (let ((yj (f64-vec-ref y j)))
+           (if (f64= yj 0.0) acc (f64-vec-axpy yj (vec-ref q j) acc))))
+        (t acc))))
 
   ;; Orthonormalizes one vector against out[0..i) with scale-safe pre-normalization (subnormal/huge/zero-safe)
   ;; and a selective 3rd MGS pass on near-collinear norm drop so ||V^T V - I||_inf < 1e-14.
@@ -491,6 +548,17 @@
   (def- col-scale-at ((src &f64-vec) (c f64) (dst !f64-vec) (off i64) (i i64) (m i64)) -> !f64-vec
     (if (fx>= i m) dst (col-scale-at src c (f64-vec-set dst (fx+ off i) (f64* (f64-vec-ref src i) c)) off (fx+ i 1) m)))
 
+  ;; Computes dot(pw[0..m), w[off..off+m)) as unboxed f64 without copying column q.
+  (def- col-dot-flat ((w &f64-vec) (pw &f64-vec) (off i64) (i i64) (m i64) (acc f64)) -> f64
+    (if (fx>= i m) acc
+      (col-dot-flat w pw off (fx+ i 1) m (f64+ acc (f64* (f64-vec-ref pw i) (f64-vec-ref w (fx+ off i)))))))
+
+  ;; Computes dot(w[off..off+m), w[off..off+m)) as unboxed f64 without copying column q.
+  (def- col-nrm2-flat ((w &f64-vec) (off i64) (i i64) (m i64) (acc f64)) -> f64
+    (if (fx>= i m) acc
+      (let ((x (f64-vec-ref w (fx+ off i))))
+        (col-nrm2-flat w off (fx+ i 1) m (f64+ acc (f64* x x))))))
+
   ;; One-sided Jacobi sweep state machine (q < 0 starts column p, q >= 0 rotates pair (p, q); pure self-tail, O(1) stack).
   (def- jac-go ((w !f64-vec) (v !f64-vec) (pw !f64-vec) (qw !f64-vec) (tw !f64-vec) (pv !f64-vec) (qv !f64-vec)
                (tv !f64-vec) (app f64) (p i64) (q i64) (m i64) (rot bool) (sw i64)) -> (pair f64-vec f64-vec)
@@ -508,26 +576,28 @@
          (jac-go w1 v1 pw qw tw pv qv tv 0.0 (fx+ p 1) -1 m rot sw)))
       (t
        (let* ((off (fx* q m))
-              ((q1 !f64-vec) (col-load w off qw 0 m))
-              (aqq (f64-vec-dot q1 q1))
-              (apq (f64-vec-dot pw q1))
-              (thresh (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))
-         (if (or (f64= apq 0.0) (not (f64> (absf apq) thresh)))
-           (jac-go w v pw q1 tw pv qv tv app p (fx+ q 1) m rot sw)
-           (let* ((tau (f64/ (f64- aqq app) (f64* 2.0 apq)))
-                  (r (hypotf 1.0 tau))
-                  (tval (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
-                  (c (f64/ 1.0 (hypotf 1.0 tval)))
-                  (s (f64* c tval))
-                  ((t1 !f64-vec) (f64-vec-axpy (f64- 0.0 s) q1 (col-scale-at pw c tw 0 0 m)))
-                  ((q2 !f64-vec) (f64-vec-axpy s pw (vec-scale-inplace q1 c 0 m)))
-                  ((w1 !f64-vec) (col-store q2 w off 0 m))
-                  ((qv1 !f64-vec) (col-load v off qv 0 m))
-                  ((tv1 !f64-vec) (f64-vec-axpy (f64- 0.0 s) qv1 (col-scale-at pv c tv 0 0 m)))
-                  ((qv2 !f64-vec) (f64-vec-axpy s pv (vec-scale-inplace qv1 c 0 m)))
-                  ((v1 !f64-vec) (col-store qv2 v off 0 m))
-                  (app1 (if (fx< (fx+ q 1) m) (f64-vec-dot t1 t1) 0.0)))
-             (jac-go w1 v1 t1 q2 pw tv1 qv2 pv app1 p (fx+ q 1) m t sw)))))))
+              (apq (col-dot-flat w pw off 0 m 0.0)))
+         (if (f64= apq 0.0)
+           (jac-go w v pw qw tw pv qv tv app p (fx+ q 1) m rot sw)
+           (let* ((aqq (col-nrm2-flat w off 0 m 0.0))
+                  (thresh (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))
+             (if (not (f64> (absf apq) thresh))
+               (jac-go w v pw qw tw pv qv tv app p (fx+ q 1) m rot sw)
+               (let* (((q1 !f64-vec) (col-load w off qw 0 m))
+                      (tau (f64/ (f64- aqq app) (f64* 2.0 apq)))
+                      (r (hypotf 1.0 tau))
+                      (tval (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
+                      (c (f64/ 1.0 (hypotf 1.0 tval)))
+                      (s (f64* c tval))
+                      ((t1 !f64-vec) (f64-vec-axpy (f64- 0.0 s) q1 (col-scale-at pw c tw 0 0 m)))
+                      ((q2 !f64-vec) (f64-vec-axpy s pw (vec-scale-inplace q1 c 0 m)))
+                      ((w1 !f64-vec) (col-store q2 w off 0 m))
+                      ((qv1 !f64-vec) (col-load v off qv 0 m))
+                      ((tv1 !f64-vec) (f64-vec-axpy (f64- 0.0 s) qv1 (col-scale-at pv c tv 0 0 m)))
+                      ((qv2 !f64-vec) (f64-vec-axpy s pv (vec-scale-inplace qv1 c 0 m)))
+                      ((v1 !f64-vec) (col-store qv2 v off 0 m))
+                      (app1 (if (fx< (fx+ q 1) m) (f64-vec-dot t1 t1) 0.0)))
+                 (jac-go w1 v1 t1 q2 pw tv1 qv2 pv app1 p (fx+ q 1) m t sw)))))))))
 
   ;; Outer Jacobi sweep entrypoint over columns p = 0..m-2.
   (def- jac-p ((w !f64-vec) (v !f64-vec) (pw !f64-vec) (qw !f64-vec) (tw !f64-vec) (pv !f64-vec) (qv !f64-vec)
@@ -601,7 +671,32 @@
           (build-small-u w s (vec-set u j (f64-vec-scale (vec-ref w j) (f64/ 1.0 sj))) (fx+ j 1) m stol)
           (build-small-u w s (vec-set u j (find-basis-ortho u j m 0)) (fx+ j 1) m stol)))))
 
+  ;; Builds symmetric m x m Gram matrix G = B^T B (row vectors) from column vectors bcols.
+  (def- gram-row ((bcols (vec f64-vec)) (bi f64-vec) (row !f64-vec) (j i64) (m i64)) -> f64-vec
+    (if (fx>= j m) row
+      (gram-row bcols bi (f64-vec-set row j (f64-vec-dot bi (vec-ref bcols j))) (fx+ j 1) m)))
+
+  ;; Mirrors upper-triangle Gram entries G[i, j] into G[j, i] for j = i+1..m-1.
+  (def- gram-mirror ((grows (vec f64-vec)) (ri f64-vec) (i i64) (j i64) (m i64)) -> (vec f64-vec)
+    (if (fx>= j m) grows
+      (gram-mirror (vec-set grows j (f64-vec-set (vec-ref grows j) i (f64-vec-ref ri j))) ri i (fx+ j 1) m)))
+
+  ;; Fills symmetric m x m Gram matrix G = B^T B across rows i = 0..m-1, preserving mirrored lower entries.
+  (def- gram-mat ((bcols (vec f64-vec)) (grows (vec f64-vec)) (i i64) (m i64)) -> (vec f64-vec)
+    (if (fx>= i m) grows
+      (let* ((bi (vec-ref bcols i))
+             (ri (gram-row bcols bi (f64-vec-scale (vec-ref grows i) 1.0) i m))
+             (g1 (vec-set grows i ri)))
+        (gram-mat bcols (gram-mirror g1 ri i (fx+ i 1) m) (fx+ i 1) m))))
+
+  ;; Forms column-major m x m W = B * V directly from column vectors bcols and eigenvector columns vcols.
+  (def- mat-mul-cols ((bcols (vec f64-vec)) (vcols (vec f64-vec)) (w !f64-vec) (j i64) (m i64)) -> !f64-vec
+    (if (fx>= j m) w
+      (let ((col (lin-comb bcols (vec-ref vcols j) (f64-vec-make m 0.0) 0 m)))
+        (mat-mul-cols bcols vcols (col-store col w (fx* j m) 0 m) (fx+ j 1) m))))
+
   ;; Computes thin SVD of small m x m matrix B (given as column vectors) -> #(s u-cols v-cols).
+  ;; Pre-rotates by eig(B^T B) via Householder+QL so one-sided Jacobi converges in 0-1 sweeps with full 53-bit precision!
   (def- small-svd ((bcols (vec f64-vec)) (m i64)) -> (res/Result (tuple f64-vec (vec f64-vec) (vec f64-vec)) str)
     (let ((bmax (mat-rows-max-abs bcols 0 m 0.0)))
       (cond
@@ -609,10 +704,16 @@
         ((f64= bmax 0.0) (res/Ok (vec (f64-vec-make m 0.0) (make-eye-cols m 0 nil) (make-eye-cols m 0 nil))))
         (t
          (let* ((mm (fx* m m))
-                ((wf !f64-vec) (if (f64> bmax 1.0e-300)
-                                 (flat-scale-cols bcols (f64/ 1.0 bmax) (f64-vec-make mm 0.0) 0 m)
-                                 (flat-div-cols bcols bmax (f64-vec-make mm 0.0) 0 m)))
-                (conv (jac-p wf (flat-eye (f64-vec-make mm 0.0) 0 m) (f64-vec-make m 0.0) (f64-vec-make m 0.0)
+                (sc-cols (if (f64> bmax 1.0e-300) (mat-rows-scale bcols (f64/ 1.0 bmax) 0 m) (mat-rows-div bcols bmax 0 m)))
+                (gmat (gram-mat sc-cols (make-col-vec m (f64-vec-make m 0.0) nil) 0 m))
+                (pre (if (fx>= m 4) (small-sym-eig gmat m) (res/Err "")))
+                ((wf !f64-vec) (match pre
+                                 ((res/Ok epr) (mat-mul-cols sc-cols (cdr epr) (f64-vec-make mm 0.0) 0 m))
+                                 ((res/Err _) (flat-pack sc-cols (f64-vec-make mm 0.0) 0 m))))
+                ((vf !f64-vec) (match pre
+                                 ((res/Ok epr) (flat-pack (cdr epr) (f64-vec-make mm 0.0) 0 m))
+                                 ((res/Err _) (flat-eye (f64-vec-make mm 0.0) 0 m))))
+                (conv (jac-p wf vf (f64-vec-make m 0.0) (f64-vec-make m 0.0)
                              (f64-vec-make m 0.0) (f64-vec-make m 0.0) (f64-vec-make m 0.0) (f64-vec-make m 0.0)
                              0 m nil 0))
                 (wcols (flat-cols (car conv) 0 m nil))
@@ -726,27 +827,35 @@
   (defmacro axpy-nz (y qj acc)
     `(let ((yv# ,y)) (if (f64= yv# 0.0) ,acc (f64-vec-axpy yv# ,qj ,acc))))
 
-  ;; Builds thick-restart Ritz vectors i..p-1, four at a time with inline j-accumulation (pure self-tail, O(1) stack).
+  ;; Builds thick-restart Ritz vectors i..p-1, four at a time using 4x4 cache-blocked AVX2 axpy4-loop (pure self-tail, O(1) stack).
   (def- restart-go ((cx RestartCtx) (qnew (vec f64-vec)) (tnew (vec f64-vec)) (i i64) (j i64)
                     (a !f64-vec) (b !f64-vec) (c !f64-vec) (d !f64-vec)) -> (pair (vec f64-vec) (vec f64-vec))
-    (let ((p (restartctx-p cx)) (n (restartctx-n cx)))
+    (let ((p (restartctx-p cx)) (m (restartctx-m cx)) (n (restartctx-n cx)))
       (cond
         ((fx< j 0)
          (cond
            ((fx>= i p) (cons qnew tnew))
            ((fx<= (fx+ i 4) p)
             (restart-go cx qnew tnew i 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
-           (t (let ((pr (restart-finish (lin-comb (restartctx-q cx) (vec-ref (restartctx-ycols cx) i) (f64-vec-make n 0.0) 0
-                                                  (restartctx-m cx))
+           (t (let ((pr (restart-finish (lin-comb (restartctx-q cx) (vec-ref (restartctx-ycols cx) i) (f64-vec-make n 0.0) 0 m)
                                         cx qnew tnew i)))
                 (restart-go cx (car pr) (cdr pr) (fx+ i 1) -1 a b c d)))))
-        ((fx>= j (restartctx-m cx))
+        ((fx>= j m)
          (let* ((p1 (restart-finish a cx qnew tnew i))
                 (p2 (restart-finish b cx (car p1) (cdr p1) (fx+ i 1)))
                 (p3 (restart-finish c cx (car p2) (cdr p2) (fx+ i 2)))
                 (p4 (restart-finish d cx (car p3) (cdr p3) (fx+ i 3))))
            (restart-go cx (car p4) (cdr p4) (fx+ i 4) -1
                        (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))
+        ((fx<= (fx+ j 4) m)
+         (let* ((q (restartctx-q cx)) (ys (restartctx-ycols cx))
+                (q0 (vec-ref q j)) (q1 (vec-ref q (fx+ j 1))) (q2 (vec-ref q (fx+ j 2))) (q3 (vec-ref q (fx+ j 3)))
+                (y0 (vec-ref ys i)) (y1 (vec-ref ys (fx+ i 1))) (y2 (vec-ref ys (fx+ i 2))) (y3 (vec-ref ys (fx+ i 3)))
+                ((a1 !f64-vec) (axpy4-loop a q0 q1 q2 q3 (f64-vec-ref y0 j) (f64-vec-ref y0 (fx+ j 1)) (f64-vec-ref y0 (fx+ j 2)) (f64-vec-ref y0 (fx+ j 3)) 0 n))
+                ((b1 !f64-vec) (axpy4-loop b q0 q1 q2 q3 (f64-vec-ref y1 j) (f64-vec-ref y1 (fx+ j 1)) (f64-vec-ref y1 (fx+ j 2)) (f64-vec-ref y1 (fx+ j 3)) 0 n))
+                ((c1 !f64-vec) (axpy4-loop c q0 q1 q2 q3 (f64-vec-ref y2 j) (f64-vec-ref y2 (fx+ j 1)) (f64-vec-ref y2 (fx+ j 2)) (f64-vec-ref y2 (fx+ j 3)) 0 n))
+                ((d1 !f64-vec) (axpy4-loop d q0 q1 q2 q3 (f64-vec-ref y3 j) (f64-vec-ref y3 (fx+ j 1)) (f64-vec-ref y3 (fx+ j 2)) (f64-vec-ref y3 (fx+ j 3)) 0 n)))
+           (restart-go cx qnew tnew i (fx+ j 4) a1 b1 c1 d1)))
         (t
          (let* ((ys (restartctx-ycols cx)) (qj (vec-ref (restartctx-q cx) j))
                 ((a1 !f64-vec) (axpy-nz (f64-vec-ref (vec-ref ys i) j) qj a))
