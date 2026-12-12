@@ -4526,8 +4526,11 @@ private func xaAcrRtCorePeerWake() -> Any? {
                     "while",
                     ["<", "k", "nw"],
                     [
-                        "let",
-                        [["peer", "i64", ["+", "warr", ["*", "k", 192]]]],
+                        "let*",
+                        [
+                            ["peer", "i64", ["+", "warr", ["*", "k", 192]]],
+                            ["stc", "i64", ["load-acq", "i64", ["i64->ptr", "peer"], 48]]
+                        ],
                         [
                             "if",
                             [
@@ -4536,7 +4539,16 @@ private func xaAcrRtCorePeerWake() -> Any? {
                                 [
                                     "or",
                                     ["!=", ["load-acq", "i64", ["i64->ptr", "peer"], 80], 0],
-                                    ["!=", ["load-acq", "i64", ["i64->ptr", "peer"], 152], 0]
+                                    ["!=", ["load-acq", "i64", ["i64->ptr", "peer"], 152], 0],
+                                    [
+                                        "and",
+                                        ["!=", "stc", 0],
+                                        [
+                                            "<",
+                                            ["load-acq", "i64", ["i64->ptr", ["+", "stc", 127936]], 0],
+                                            ["load-acq", "i64", ["i64->ptr", ["+", "stc", 128000]], 0]
+                                        ]
+                                    ]
                                 ]
                             ],
                             ["ret", 1]

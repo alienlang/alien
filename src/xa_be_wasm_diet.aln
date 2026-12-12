@@ -1816,7 +1816,7 @@
             (xa-be-wasm-exps-fix-p (cdr exps) fns) nil))))))
 
 ;; Find AIR-L function named `nm` in list `fns`, or nil.
-(def- xa-be-wasm-find-fn (nm fns)
+(def xa-be-wasm-find-fn (nm fns)
   (cond ((null fns) nil) ((equal (str (xa-air-fn-name (car fns))) nm) (car fns)) (t (xa-be-wasm-find-fn nm (cdr fns)))))
 
 ;; Build and tree-shake the Wasm runtime with optional MCU zero-pointer-FFI shaking (`allow-mcu`).

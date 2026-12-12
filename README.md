@@ -81,7 +81,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#6-database-aliendb">6. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a> · <a href="docs/ALIEN-DB-MOBILE-GUIDE.md">Mobile</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a> · <a href="docs/assets/alien-db-mobile-showcase.gif">Mobile GIF</a>)<br>
       • An embedded-to-distributed AlienQL database scaling from mobile apps to Raft clusters.<br>
-      • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>3.72x</strong> RocksDB 10M WAL ingest, <strong>82.75 KiB</strong> Wasm (176x faster PK lookups vs sql.js), <strong>434</strong> public Lean proofs.
+      • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>32.6 KiB</strong> lite Wasm (10.09x smaller than sql.js), <strong>1.62x</strong> LMDB 10M mmap load, <strong>434</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -737,23 +737,22 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 ## 6. Database (AlienDB)
 
-**AlienDB (`lib/db/`, 63 modules: 27 core/lite + 36 opt-in)** scales from an **82.75 KiB** gzipped embedded Wasm library to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
+**AlienDB (`lib/db/`, 63 modules: 27 core/lite + 36 opt-in)** scales from a **32.6 KiB** gzipped embedded Wasm library (`10.09x` smaller than `sql.js`; `82.4 KiB` full multimodal) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Transactional, cluster & bulk-ingest throughput ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
   - **14,323 TPS** durable TPCB with `fsync` (**1.6x-1.7x** PostgreSQL 17.2)
-  - **262.9k** async point ops/s on an 8-shard cluster (quiet-window ALNR)
+  - **262.9k** async point ops/s on an 8-shard cluster (quiet-window ALNR; **95.3k** point / **23.2k** 2PC ops/s under shared-host load)
   - **6,330** `fsync` 2PC transfers/s on an 8-shard cluster (**4,604** ops/s on 2x3 quorum)
-  - **3.72x** faster 10M-row WAL-logged load than RocksDB (**2,897** vs `10,770 ms`)
-  - **1.40x** faster 10M-row no-WAL bulk ingest than LMDB (**2,119** vs `2,964 ms`, durable at `fdatasync` checkpoints)
-  - **8.3x-17.2x** faster embedded PK lookups than LMDB/SQLite/RocksDB
-  - **7.7x** faster 1M columnar aggregation than DuckDB
+  - **2.80x** faster 10M-row WAL-logged pool load than RocksDB (**5,197** vs `14,569 ms`)
+  - **1.62x** faster 10M-row no-WAL `mmap` load than LMDB (**2,792** vs `4,526 ms`, `1.24x` faster 1M gets, `574` vs `646 MiB` VmHWM)
+  - **2.9x-9.1x** faster embedded PK lookups than LMDB/SQLite 3.54.1/LevelDB/RocksDB (**55.01 ms** vs `161.59`-`501.83 ms`)
+  - **5.8x** faster 1M columnar aggregation than DuckDB (**1.38** vs `7.96 ms`, `6.9x` faster than LMDB)
   - **55x** faster BM25 full-text search than FTS5
   - **1.39x** faster vector search than `hnswlib`
-  - **2.2x** faster `JSONB` queries than SQLite
-  - **176x** (Node) / **174x** (Bun) faster Wasm PK lookups than `sql.js`
-  - **4.46x** (Node) / **4.42x** (Bun) faster 100-row Wasm WAL commit persist than a `sql.js` export (`44.7x` fewer bytes)
-  - **8.7x-13.2x** faster Wasm WAL cold reloads from `ADBW` v3 binary snapshots
+  - **3/3 sweep** over SQLite 3.54.1 on `JSONB` GIN queries (`537` vs `604 ns` nested, `1,009` vs `3,850 ns` array, `473` vs `604 ns` composite, `61 ns` prepared key)
+  - **8.85x** faster buffered KV WAL (`db.wal_fast`) than LevelDB 1.23 (`0.295` vs `2.612 ms`; `1.41x` faster unbuffered `1.847 ms`, `1.09x` faster single-txn `FastSync` `fdatasync` `5,242.6` vs `5,729.8 ms`)
+  - **3.38x-3.56x** faster 100-row Wasm WAL commit persist than a `sql.js` export (`4.24` / `1.84 ms`), with **4x** faster single-buffer `ADBW` v3 checkpoint codec (`4.89 ms`)
 - **Machine-checked safety & crash resilience:**
   - **434 public machine-checked proofs** (zero unproven gaps):
     - **356** sealed Lean 4.36.0 model theorems ([`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean))
@@ -762,18 +761,18 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer, branch merges, Wasm WAL, live HTAP deltas, online vacuum, distributed joins, change streams, and encrypted backups.
   - **12,100** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults, plus live `kill -9` Raft/2PC/Jepsen runs)
   - **4,000+** fuzz seeds
-  - **62/62** CI test suites (`make test-db`)
+  - **63/63** CI test suites (`make test-db`)
 - **Engine capabilities:**
   - Cost-based `aql_opt` query optimizer, copy-on-write `branch` forks with time travel, and online vacuum (**78.7%** smaller after 80% deletes)
-  - Live Zero-ETL HTAP into AlienDW (**5.04 ms** E2E, **47.4x** faster than full rebuild)
+  - Live Zero-ETL HTAP into AlienDW (**1.46 ms** E2E for 100 mutations, **202.8x** faster than full stock rebuild / **85.5x** faster than dict rebuild)
   - Encrypted backups via ChaCha20-Poly1305 or AES-256-GCM-SIV (**~150 MB/s**)
   - HNSW/SQ8 vector search, BM25 full-text, `JSONB`/GIN indexing, and exactly-once change streams (**51.7k events/s**)
 - **Built for anything from mobile apps to web-scale services:**
   - **Mobile & browser core (27-module lite profile, crash-safe Wasm WAL):**
-    - **82.75 KiB** gzipped `wasm32` (`3.97x` smaller than `sql.js`, `1.0 MiB` startup, zero JS glue)
-    - **200.2 KiB** gzipped arm64 C-ABI
+    - **32.6 KiB** gzipped `wasm32` (`33,341 B`, `10.09x` smaller than `sql.js`, `1.0 MiB` startup, zero JS glue; **82.4 KiB** full multimodal)
+    - **177.4 KiB** gzipped arm64 Darwin / **181.5 KiB** AArch64 Linux C-ABI
   - **Opt-in extensions:** **36** modular extensions (Wasm WAL, online vacuum, HTAP deltas, encrypted backups, distributed joins, change streams, and AI memory)
-  - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, and distributed AQL (**6.1k-6.9k q/s** on 8 shards)
+  - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, and distributed AQL (**2.8k-3.4k q/s** on 8 shards; **52.5k TPS** keep-alive mTLS async pool)
   - **Dogfooded apps:** [`examples/db/`](examples/db/README.md) ships an AlienWeb notes service and an offline-first Wasm ledger for Node and Bun, both run in CI.
 
 <p align="center">
@@ -791,27 +790,28 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
 <details>
 <summary>Full 12-workload AlienQL vs open-source engines breakdown</summary>
 
-- **Core Embedded & Columnar (W1-W3)**
-  - **W1 (500k PK lookups):** AlienDB **17.48 ms** vs LMDB `145.14 ms`, SQLite3 `225.45 ms`, LevelDB `258.52 ms`, Valkey `283.45 ms`, RocksDB `300.74 ms`
-  - **W2 (50k secondary lookups):** AlienDB **5.55 ms** vs LMDB `31.86 ms`, SQLite3 `43.18 ms`, LevelDB `55.59 ms`, RocksDB `70.88 ms`
-  - **W3 (1M-row filtered aggregation):** AlienDB **1.03 ms** vs LMDB `5.53 ms`, DuckDB `7.96 ms`, SQLite3 `32.07 ms`, RocksDB `54.78 ms`
+- **Core Embedded & Columnar (W1-W4a)**
+  - **W1 (500k PK lookups):** AlienDB **55.01 ms** vs LMDB `161.59 ms`, SQLite3 3.54.1 `247.41 ms`, Valkey `283.45 ms`, LevelDB `311.12 ms`, RocksDB `501.83 ms`
+  - **W2 (50k secondary lookups):** AlienDB **11.66 ms** vs LMDB `46.62 ms`, SQLite3 `50.00 ms`, LevelDB `104.78 ms`, RocksDB `113.38 ms`
+  - **W3 (1M-row filtered aggregation):** AlienDB **1.38 ms** vs DuckDB `7.96 ms`, LMDB `9.56 ms`, LevelDB `38.95 ms`, SQLite3 `41.01 ms`, RocksDB `79.74 ms`
+  - **W4a (50k bulk load):** AlienDB **21.16 ms** vs DuckDB `26.15 ms`, Valkey `38.78 ms`, LMDB `39.28 ms`, LevelDB `49.20 ms`, SQLite3 `51.35 ms`, RocksDB `108.62 ms`
 - **Bounded 16 MiB Pager (1M & 10M Rows)**
-  - **Pager 1M rows / 16 MiB (single-row load):** AlienDB **721.8 ms** (write buffer) vs RocksDB `906.5 ms`, LMDB `1,823.5 ms`, SQLite3 `2,173.5 ms`
-  - **Pager 1M rows / 16 MiB (1M gets):** AlienDB **441.5 ms** (batch path) vs LMDB `825.5 ms`, SQLite3 `1,679.3 ms`, RocksDB `3,977.1 ms`
-  - **Pager 1M (200k random updates):** AlienDB **131.0 ms** vs RocksDB `193.1 ms`, LMDB `579.0 ms`, SQLite3 `1,295.6 ms`
-  - **Pager 10M rows / 16 MiB (WAL-logged load):** AlienDB **2,897 ms** vs RocksDB `10,770 ms`
-  - **Pager 10M rows / 16 MiB (no-WAL load):** AlienDB **2,119 ms** (opt-in no-WAL) vs LMDB `2,964 ms` (`MDB_NOSYNC`, 9 paired rounds, all 9 won)
+  - **Pager 1M rows / 16 MiB (single-row load):** AlienDB **1,062.4 ms** (write buffer) / **1,052.0 ms** (`mmap`) vs RocksDB `1,334.8 ms`, SQLite3 `2,917.6 ms`, LMDB `3,328.8 ms`
+  - **Pager 1M rows / 16 MiB (1M gets):** AlienDB **542.0 ms** (`mmap`) / **626.9 ms** (batch) vs LMDB `1,098.4 ms`, SQLite3 `2,058.2 ms`, RocksDB `5,629.4 ms`
+  - **Pager 1M (200k random updates):** AlienDB **308.0 ms** (write buffer) vs RocksDB `309.3 ms`, LMDB `1,906.4 ms`, SQLite3 `2,306.3 ms`
+  - **Pager 10M rows / 16 MiB (WAL-logged pool load):** AlienDB **5,196.8 ms** vs RocksDB `14,568.8 ms` (`2.80x`)
+  - **Pager 10M rows / 16 MiB (no-WAL `mmap` load):** AlienDB **2,791.6 ms** (opt-in no-WAL) vs LMDB `4,526.1 ms` (`1.62x`, `1,379.6` vs `1,714.3 ms` 1M gets, `574` vs `646 MiB` VmHWM)
 - **Vector, Full-Text & JSONB**
   - **HNSW (10k x 128-d top-10):** AlienDB **23,528 QPS** vs `hnswlib` `16,866 QPS`
   - **BM25 (1-term top-10, 20k docs):** AlienDB **312,379 QPS** vs SQLite3 FTS5 `5,682 QPS`
-  - **JSONB GIN `@>` (10k docs, general):** AlienDB **734 ns** vs SQLite3 `1,636 ns` (`json_tree`)
-  - **JSONB GIN `@>` (10k docs, composite):** AlienDB **341 ns** vs SQLite3 `508 ns`
-  - **JSONB path-expression equality (10k docs):** AlienDB **317 ns** vs SQLite3 3.54.1 `705 ns`
+  - **JSONB GIN `@>` (10k docs, nested):** AlienDB **537 ns** vs SQLite3 3.54.1 `604 ns` (covering expr index) / `2,004 ns` (`json_tree`)
+  - **JSONB GIN `@>` (10k docs, array):** AlienDB **1,009 ns** vs SQLite3 3.54.1 `3,850 ns` (`json_tree`)
+  - **JSONB GIN `@>` (10k docs, composite):** AlienDB **473 ns** (`61 ns` prepared key) vs SQLite3 3.54.1 `604 ns`
 - **Distributed RPC & Edge `wasm32`**
   - **`ALNR` RPC TPCB (16 clients, `fdatasync`):** AlienDB **14,323 TPS** vs PostgreSQL 17.2 `8,992` (PL/pgSQL) / `8,358` (SQL)
-  - **`wasm32` 50k PK lookups (Node 24, 16 MiB nursery):** AlienDB **2.83 ms** vs `sql.js` `499.23 ms` (`176x`)
+  - **`wasm32` 10k packed load (16 MiB nursery):** AlienDB lite **9.40 ms** (Node) / **8.54 ms** (Bun), `32.6 KiB` gzipped (`10.09x` smaller than `sql.js`)
 
-*Identical datasets, 3- to 9-run medians. Other honest tradeoffs: the no-WAL mode is durable only at checkpoints (like LMDB with `MDB_NOSYNC`), the inline mmap modes use `618-621 MiB` VmHWM vs `168 MiB` for the pool, and with the 4 MiB Wasm nursery the Node packed build trails `sql.js` (`16.39` vs `9.54 ms`) (see the User Guide).*
+*Identical datasets, 3- to 9-run medians. Verified architectural ceilings: unbuffered single-row 1M load pays WAL-before-page `fdatasync` on dirty eviction (`1,712.4` vs RocksDB `1,334.8 ms`; `pager-open-wb` wins at `1,062.4 ms`), single-txn relational `t2_sync` on shared btrfs is dominated by 2,000 individual `fdatasync` calls (`5,847.2` vs RocksDB `4,830.1` / LevelDB `5,126.2 ms`; 50-txn group commit `gc50` takes `101.7 ms`, while dedicated `db.wal_fast` `FastSync` beats LevelDB `5,242.6` vs `5,729.8 ms`), 10M pool VmHWM reflects Alien's 2-space copying GC (`158` vs RocksDB `47 MiB` for `27.9 MB` live state), Wasm `single_row` commits 10k immutable MVCC snapshots vs 1 SQLite transaction, and Wasm WAL reload validates full CRC32C eagerly vs SQLite deferred page open (see the User Guide).*
 
 </details>
 
@@ -992,7 +992,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - **1.22x** faster NVMe 4K QD1 queue leaf than C11 `-O3` (**38.58 ns**)
     - **1.30x** faster ACPI table walk (**0.30 us**) and **1.08x** faster 64 KiB FDT scan (**11.81 us**)
     - Bare-metal freestanding `T0` ELF64: **7.8 KiB** (`x86-64-none`) / **9.5 KiB** (`aarch64-none`) `.text`, **512 B** data, **256 B** static stack (13/13 Section 10 targets met)
-  - Compact ACR domains use **1.83x-3.39x** less memory than Go (Go still leads 4-worker full-batch sweeps)
+  - Compact ACR domains use **1.84x-3.37x** less memory than Go and lead READY launch on all 4 workloads (ACR leads 3 of 4 sweeps including 4-worker full-batch; Go leads 4-worker matched handoff)
 - **Zero ambient authority, desktop shell, vault & wireless stack:**
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **96.2 KiB** gz (`244.7 KiB` raw, `1 MiB` initial RAM) zero-import Wasm32 kernel

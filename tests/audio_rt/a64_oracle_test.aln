@@ -774,29 +774,61 @@
           (fmt-f32-line "LH_O" (nth 0 (sc/schedout-outs lhr)))
           (fmt-f32-line "ED_O" (nth 0 (sc/schedout-outs edr))))))
 
+;; True when `xs` contains at least one non-zero float sample.
+(def- any-nonzero-f32-p ((xs (list f64))) -> bool
+  (cond
+    ((null xs) nil)
+    ((not (f64= (car xs) 0.0)) t)
+    (t (any-nonzero-f32-p (cdr xs)))))
+
+;; Run 2 full periods on `p` (period 1: `per` frames; period 2: split `7` + `per - 7` frames) and return
+;; the non-zero 2nd-period output channel 0, failing closed if all samples are zero.
+(def- run-opus-2per ((nm str) (p sc/Program) (ins (list (list f64))) (per i64)) -> (list f64)
+  (let* ((st0 (ok-st (sc/sched-init p (sc/sched-empty p) 48000) (cat nm " init")))
+         (r1 (sc/sched-process p st0 ins per))
+         (ins-a (map-slice-ins ins 0 7))
+         (ins-b (map-slice-ins ins 7 (fx- per 7)))
+         (r2a (sc/sched-process p (sc/schedout-state r1) ins-a 7))
+         (r2b (sc/sched-process p (sc/schedout-state r2a) ins-b (fx- per 7)))
+         (out2 (append (nth 0 (sc/schedout-outs r2a)) (nth 0 (sc/schedout-outs r2b)))))
+    (if (any-nonzero-f32-p out2) out2 (error (cat "a64_oracle: " nm " 2nd-period output is all zero")))))
+
+;; Slice each channel list in `ins` to `[off, off + cnt)`.
+(def- map-slice-ins ((ins (list (list f64))) (off i64) (cnt i64)) -> (list (list f64))
+  (if (null ins) nil (cons (slice-list (car ins) off cnt nil) (map-slice-ins (cdr ins) off cnt))))
+
+;; Format 16-bit unsigned integer as 4-char lowercase hex.
+(def- hex16 ((u i64)) -> str
+  (let* ((hx "0123456789abcdef")
+         (d (lambda ((sh i64)) -> str (let ((v (fxand (fxshr u sh) 15))) (sub hx v (fx+ v 1))))))
+    (cat (d 12) (d 8) (d 4) (d 0))))
+
+;; Drop first `n` elements of `xs`.
+(def- drop-list ((xs (list f64)) (n i64)) -> (list f64)
+  (if (or (null xs) (fx<= n 0)) xs (drop-list (cdr xs) (fx- n 1))))
+
+;; Emit 32-sample binary32 hex lines covering all samples of `xs` with `<tag><4-hex-off>`.
+(def- fmt-f32-chunks ((tag str) (xs (list f64)) (off i64) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let* ((chunk (slice-list xs 0 32 nil))
+           (rest (drop-list xs 32))
+           (line (fmt-f32-line (cat tag (hex16 off)) chunk)))
+      (fmt-f32-chunks tag rest (fx+ off 32) (cons line acc)))))
+
 ;; Run the 4 Opus DSP regression kernels (`celt_imdct_960`, `celt_mdct_960`, `silk_resamp_16k`, `pitch_xcorr`)
-;; through `audio_rt.sched` (`fused`) and return expected stdout lines ending with `"A64_NEON_DONE"`.
+;; for 2 full periods (with period 2 split 7 + (period - 7)) through `audio_rt.sched` (`fused`) and return
+;; expected stdout lines covering 100% of all 2nd-period samples ending with `"A64_NEON_DONE"`.
 (def- compute-opus-expected ((p-oi sc/Program) (p-om sc/Program) (p-or sc/Program) (p-opx sc/Program)) -> (list str)
-  (let* ((oir (sc/sched-process p-oi (ok-st (sc/sched-init p-oi (sc/sched-empty p-oi) 48000) "oi init")
-                                (list (clean-sig 960 5 0 nil)) 960))
-         (oio (nth 0 (sc/schedout-outs oir)))
-         (omr (sc/sched-process p-om (ok-st (sc/sched-init p-om (sc/sched-empty p-om) 48000) "om init")
-                                (list (clean-sig 960 7 0 nil)) 960))
-         (omo (nth 0 (sc/schedout-outs omr)))
-         (orr (sc/sched-process p-or (ok-st (sc/sched-init p-or (sc/sched-empty p-or) 48000) "or init")
-                                (list (clean-sig 480 11 0 nil)) 480))
-         (oro (nth 0 (sc/schedout-outs orr)))
-         (opxr (sc/sched-process p-opx (ok-st (sc/sched-init p-opx (sc/sched-empty p-opx) 48000) "opx init")
-                                 (list (clean-sig 256 3 0 nil) (clean-sig 256 13 0 nil)) 256))
-         (opxo (nth 0 (sc/schedout-outs opxr))))
-    (list (fmt-f32-line "OP_I960A" (slice-list oio 0 32 nil))
-          (fmt-f32-line "OP_I960B" (slice-list oio 928 32 nil))
-          (fmt-f32-line "OP_M960A" (slice-list omo 0 32 nil))
-          (fmt-f32-line "OP_M960B" (slice-list omo 928 32 nil))
-          (fmt-f32-line "OP_R16A" (slice-list oro 0 32 nil))
-          (fmt-f32-line "OP_R16B" (slice-list oro 448 32 nil))
-          (fmt-f32-line "OP_PX" (slice-list opxo 0 32 nil))
-          "A64_NEON_DONE")))
+  (let* ((oio (run-opus-2per "oi" p-oi (list (clean-sig 960 5 0 nil)) 960))
+         (omo (run-opus-2per "om" p-om (list (clean-sig 960 7 0 nil)) 960))
+         (oro (run-opus-2per "or" p-or (list (clean-sig 480 11 0 nil)) 480))
+         (opxo (run-opus-2per "opx" p-opx (list (clean-sig 256 3 0 nil) (clean-sig 256 13 0 nil)) 256)))
+    (append (fmt-f32-chunks "OP_I960_" oio 0 nil)
+            (append (fmt-f32-chunks "OP_M960_" omo 0 nil)
+                    (append (fmt-f32-chunks "OP_R16_" oro 0 nil)
+                            (append (fmt-f32-chunks "OP_PX_" opxo 0 nil)
+                                    (list "A64_NEON_DONE")))))))
 
 ;; Emit direct AArch64 ELF64 `.o` bytes, verify Mach-O emission for macOS 14 / iOS 17 / iOS Sim 17, and write C header.
 (def- emit-one-a64 ((tdir str) (p sc/Program)) -> str !fs

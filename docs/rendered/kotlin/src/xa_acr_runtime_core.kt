@@ -5953,8 +5953,11 @@ private fun xaAcrRtCorePeerWake(): Any? {
                     "while",
                     listOf("<", "k", "nw"),
                     listOf(
-                        "let",
-                        listOf(listOf("peer", "i64", listOf("+", "warr", listOf("*", "k", 192L)))),
+                        "let*",
+                        listOf(
+                            listOf("peer", "i64", listOf("+", "warr", listOf("*", "k", 192L))),
+                            listOf("stc", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 48L))
+                        ),
                         listOf(
                             "if",
                             listOf(
@@ -5963,7 +5966,16 @@ private fun xaAcrRtCorePeerWake(): Any? {
                                 listOf(
                                     "or",
                                     listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 80L), 0L),
-                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 152L), 0L)
+                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 152L), 0L),
+                                    listOf(
+                                        "and",
+                                        listOf("!=", "stc", 0L),
+                                        listOf(
+                                            "<",
+                                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 127936L)), 0L),
+                                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 128000L)), 0L)
+                                        )
+                                    )
                                 )
                             ),
                             listOf("ret", 1L)

@@ -12,7 +12,7 @@
 (import ml.recsys_http1_plain :as http)
 (import str :as strx)
 (import ml.recsys_serve_fs :as sh)
-(import ml.bin_codec :as bc)
+(import ml.recsys_serve_codec :as rscod)
 (import ml.recsys_serve_core :as rs)
 (import ml.serve_pool :as sp)
 (import ml.serve_quant :as sq)
@@ -126,18 +126,17 @@
 
 ;; Packs f64 values into little-endian f32 bytes.
 (def- pack-f32-list ((xs (list f64)) (acc (list str))) -> str
-  (if (null xs) (bytes-concat (reverse acc)) (pack-f32-list (cdr xs) (cons (bytes-u32 (bc/f32-rounded-to-bits (car xs))) acc))))
+  (if (null xs) (bytes-concat (reverse acc)) (pack-f32-list (cdr xs) (cons (bytes-u32 (rscod/f32-to-bits-fast (car xs))) acc))))
 
 ;; Packs f64 values into little-endian f64 bytes.
 (def- pack-f64-list ((xs (list f64)) (acc (list str))) -> str
   (if (null xs)
     (bytes-concat (reverse acc))
-    (let ((bits (bc/f64-to-bits (car xs))))
-      (pack-f64-list (cdr xs) (cons (cat (bytes-u32 (car bits)) (bytes-u32 (cdr bits))) acc)))))
+    (pack-f64-list (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))
 
 ;; Decodes n little-endian f32 values.
 (def- unpack-f32-n ((raw str) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0) acc (unpack-f32-n raw (fx- i 1) (cons (bc/bits-to-f32 (bytes-u32-at raw (fx* i 4))) acc))))
+  (if (fx< i 0) acc (unpack-f32-n raw (fx- i 1) (cons (rscod/f32-from-bits-fast (bytes-u32-at raw (fx* i 4))) acc))))
 
 ;; Decodes n little-endian signed i64 values (ANN labels may be -1).
 (def- unpack-i64-n ((raw str) (i i64) (acc (list i64))) -> (list i64)
@@ -311,7 +310,6 @@
     (t
      (valid-labels-loop (cdr labels) (cdr scores) (cons (car labels) ids) (cons (car scores) out)))))
 
-
 ;; retriever-loop, so nothing is signalled here (#230 M1: a reaped PID is never SIGKILLed again).
 (def- restart-retriever! ((proto Retriever) (reg (? pid))) -> (? Retriever) (!io !fs !fs-ro !net !exec !try !actors)
   (let ((r (start-retriever! (retriever-rt-bin proto) (retriever-cfg proto) (retriever-rpc-timeout-ms proto) reg)))
@@ -370,6 +368,7 @@
          (daemon-recovery (get opts "daemon-recovery"))
          (health-opt (get opts "health-interval-ms"))
          (cand-cli (get opts "recommend-candidate-feature"))
+         (root-opt (get opts "bundle-root"))
          (eng-r (rsc/resolve-engine engine-s quant-s backend)))
     (cond
       ((not (null pos-args)) (cons 'err (cat "unexpected positional argument: " (car pos-args))))
@@ -396,6 +395,7 @@
       ((not (rsc/int-in-bounds-p threads-per-worker 0 192)) (cons 'err "--threads-per-worker must be in 0..192"))
       ((not (rsc/int-in-bounds-p health-opt -1 600000)) (cons 'err "--health-interval-ms must be in -1..600000"))
       ((not (rsc/int-in-bounds-p cand-cli -1 255)) (cons 'err "--recommend-candidate-feature must be in -1..255"))
+      ((and (fx> (len root-opt) 0) (not (sh/dir-p root-opt))) (cons 'err "--bundle-root must be an existing directory"))
       (t eng-r))))
 
 ;; Spawns the coordinator actor waiting for worker initialization and enters its main loop.
@@ -452,7 +452,10 @@
 ;; Initializes worker daemons, optional retrieval actor, HTTP listener, and blocks until shutdown.
 (def- run-serve-server! ((opts map) (engine sym) (rt-bin str)) -> i64 (!io !fs !fs-ro !net !actors !exec !try !dyn)
   (let* ((port (get opts "port"))
-         (bundle-dir (get opts "bundle"))
+         (bundle-dir-raw (get opts "bundle"))
+         (bundle-cr (sh/canonical-path bundle-dir-raw))
+         (bundle-dir (if (eq (car bundle-cr) 'ok) (cdr bundle-cr) bundle-dir-raw))
+         (startup-bundle (if (eq (car bundle-cr) 'ok) (cdr bundle-cr) ""))
          (max-batch (get opts "max-batch"))
          (max-wait-ms (get opts "max-wait-ms"))
          (max-queue (get opts "max-queue"))
@@ -469,11 +472,23 @@
          (ann-cli (get opts "ann-index"))
          (cand-cli (get opts "recommend-candidate-feature"))
          (port-file (get opts "port-file"))
+         (cli-tok (get opts "admin-token"))
+         (env-tok (sh/getenv "ALIEN_RECSYS_ADMIN_TOKEN"))
+         (admin-token
+           (cond
+             ((fx> (len cli-tok) 0) cli-tok)
+             ((stringp env-tok) env-tok)
+             (t "")))
+         (admin-enabled (or (if (get opts "enable-admin") t nil) (fx> (len admin-token) 0)))
+         (root-opt (get opts "bundle-root"))
+         (root-raw (if (fx> (len root-opt) 0) root-opt (sh/dirname bundle-dir-raw)))
+         (root-cr (sh/canonical-path root-raw))
+         (bundle-root (if (eq (car root-cr) 'ok) (cdr root-cr) ""))
          (restart-p (equal daemon-recovery "restart"))
          (shm-mode (rsc/select-shm-mode transport-mode num-workers restart-p))
          (health-interval-ms (if (fx< health-opt 0) (if restart-p 2000 0) health-opt))
          (wcfg (rsc/make-workercfg rt-bin backend threads-per-worker engine shm-mode rpc-timeout-ms
-                                   max-batch restart-p))
+                                   max-batch restart-p bundle-root startup-bundle))
          (rinit (rsc/init-daemons-loop! 0 num-workers wcfg bundle-dir nil)))
     (if (eq (car rinit) 'err)
       (progn (print-err (cat "serve_recsys: failed to initialize worker pool: " (str (cdr rinit)))) 1)
@@ -509,7 +524,8 @@
                  (timer-pid (if (fx> health-interval-ms 0)
                               (spawn (lambda () (rsh/health-timer-loop coord health-interval-ms)) nil)
                               nil))
-                 (router (rsh/make-router coord main-pid reload-timeout-ms predict-timeout-ms rv-pid rcfg dim))
+                 (router (rsh/make-router coord main-pid reload-timeout-ms predict-timeout-ms rv-pid rcfg dim
+                                          admin-enabled admin-token bundle-root))
                  (srv (http/http1-start port router
                         (map ':read-timeout-ms 15000 ':write-timeout-ms 15000 ':max-body-bytes 4194304))))
             (if (null srv)

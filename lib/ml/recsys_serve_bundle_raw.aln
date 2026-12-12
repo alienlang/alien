@@ -12,7 +12,8 @@
   (import ml.recsys_serve_codec)
   (export parse-dlrm-config-map-impl check-key-prefixes-loop check-no-extra-keys-loop
           check-sparse-shapes-loop validate-dlrm-raw-shapes-impl
-          decode-safetensors-raw-shard-impl parse-bundle-manifest-meta-impl decode-infer-bundle-raw-impl
+          decode-safetensors-raw-shard-impl decode-safetensors-raw-shard-checked-impl
+          parse-bundle-manifest-meta-impl decode-infer-bundle-raw-impl
           dlrm-param-memory-bytes-impl cfg-pos-int cfg-layer-list parse-emb-fields resolve-model-type
           placeholder-dlrm-config-map check-linear-shape check-exact-shape check-mlp-req-loop finish-shape-check
           emb-ranker-in-dim check-dcn-cross)
@@ -259,14 +260,13 @@
                        (fx= (fxand (byte raw (fx+ i 3)) 127) 127)))
              (raw-f32-finite-loop raw (fx+ i 4) n))))
 
-  ;; Decodes all F32 tensor entries from a safetensors header map into (tensors-or-shapes raw-bytes intervals).
-  (def- decode-st-entries-loop ((hdr (map str any)) (ks (list str)) (w-bytes str)
-                                (data-base i64) (data-len i64) (raw-only bool)
-                                (t-acc (map str any))
-                                (r-acc (map str str))
-                                (iv-acc (list (pair i64 i64)))) -> (pair sym any)
+  ;; Phase 1: validates safetensors header metadata, shapes, and offsets without touching payload bytes.
+  ;; Returns (ok . (list specs intervals)) where each spec is (list key shape s0 s1).
+  (def- parse-st-entries-meta-loop ((hdr (map str any)) (ks (list str)) (data-len i64)
+                                    (sp-acc (list (list any)))
+                                    (iv-acc (list (pair i64 i64)))) -> (pair sym any)
     (if (null ks)
-      (cons 'ok (list t-acc r-acc iv-acc))
+      (cons 'ok (list (reverse sp-acc) iv-acc))
       (let ((k (car ks)))
         (if (equal k "__metadata__")
           (let ((mv (get hdr k)))
@@ -275,7 +275,7 @@
               (let ((rm (validate-st-metadata-loop (map-keys mv) mv)))
                 (if (eq (car rm) 'err)
                   rm
-                  (decode-st-entries-loop hdr (cdr ks) w-bytes data-base data-len raw-only t-acc r-acc iv-acc)))))
+                  (parse-st-entries-meta-loop hdr (cdr ks) data-len sp-acc iv-acc)))))
           (let ((entry (get hdr k)))
             (if (not (mapp entry))
               (cons 'err (cat "safetensors: entry must be an object: " k))
@@ -311,13 +311,26 @@
                             ((not (fx= nbytes (fx* numel 4)))
                              (cons 'err (cat "safetensors: byte size mismatch for " k)))
                             (t
-                             (let ((slice (sub w-bytes (fx+ data-base s0) (fx+ data-base s1))))
-                               (if (not (raw-f32-finite-loop slice 0 nbytes))
-                                 (cons 'err (cat "safetensors: non-finite float weight in " k))
-                                 (decode-st-entries-loop hdr (cdr ks) w-bytes data-base data-len t
-                                                         (put t-acc k sh)
-                                                         (put r-acc k slice)
-                                                         (cons (cons s0 s1) iv-acc)))))))))))))))))))
+                             (parse-st-entries-meta-loop hdr (cdr ks) data-len
+                                                         (cons (list k sh s0 s1) sp-acc)
+                                                         (cons (cons s0 s1) iv-acc)))))))))))))))))
+
+  ;; Phase 2: slices and scans validated disjoint tensor payloads for non-finite F32 values.
+  (def- materialize-st-entries-loop ((specs (list (list any))) (w-bytes str) (data-base i64)
+                                     (t-acc (map str any)) (r-acc (map str str))) -> (pair sym any)
+    (if (null specs)
+      (cons 'ok (cons t-acc r-acc))
+      (let* ((sp (car specs))
+             (k (nth 0 sp))
+             (sh (nth 1 sp))
+             (s0 (nth 2 sp))
+             (s1 (nth 3 sp))
+             (nbytes (fx- s1 s0))
+             (slice (sub w-bytes (fx+ data-base s0) (fx+ data-base s1))))
+        (if (not (raw-f32-finite-loop slice 0 nbytes))
+          (cons 'err (cat "safetensors: non-finite float weight in " k))
+          (materialize-st-entries-loop (cdr specs) w-bytes data-base
+                                       (put t-acc k sh) (put r-acc k slice))))))
 
   ;; Validates sparse table shapes in a raw shape map against DlrmCfg.
   (def check-sparse-shapes-loop ((shapes (map str (list i64))) (names (list str))
@@ -384,8 +397,37 @@
                       (if (eq (car re) 'err) re
                         (cons 'ok (extract-dense-ks-loop (map-keys shapes) nil)))))))))))))
 
-  ;; Validates one safetensors shard's SHA-256 and extracts (shapes-map . raw-bytes-map) without unpacking floats.
-  (def decode-safetensors-raw-shard-impl ((shard-bytes str) (exp-sha str)) -> (pair sym any)
+  ;; Pre-validates Phase-1 safetensors specs against expected sparse/dense shapes, prior keys, and dense byte cap
+  ;; before Phase-2 slices, NaN-scans, or materializes any tensor bytes in the current shard.
+  (def- precheck-st-specs-loop ((specs (list (list any))) (want-sp (map str (list i64)))
+                                (want-dn (map str (list i64))) (seen (map str (list i64)))
+                                (dense-bytes i64) (max-dense-bytes i64)) -> (pair sym any)
+    (if (null specs)
+      (cons 'ok t)
+      (let* ((sp (car specs))
+             (k (nth 0 sp))
+             (sh (nth 1 sp))
+             (nbytes (fx- (nth 3 sp) (nth 2 sp))))
+        (cond
+          ((has seen k) (cons 'err (cat "load-infer-bundle: duplicate tensor across shards: " k)))
+          ((and (strx/starts-with k "dense.") (has want-dn k))
+           (cond
+             ((not (equal sh (get want-dn k)))
+              (cons 'err (cat "bundle dense weight shape mismatch for " k)))
+             ((fx> nbytes (fx- max-dense-bytes dense-bytes))
+              (cons 'err "load-infer-bundle: aggregate dense weights exceed 1 GiB budget"))
+             (t (precheck-st-specs-loop (cdr specs) want-sp want-dn (put seen k sh)
+                                        (fx+ dense-bytes nbytes) max-dense-bytes))))
+          ((and (strx/starts-with k "sparse.") (has want-sp k))
+           (if (equal sh (get want-sp k))
+             (precheck-st-specs-loop (cdr specs) want-sp want-dn (put seen k sh) dense-bytes max-dense-bytes)
+             (cons 'err (cat "bundle sparse weight shape mismatch for " k))))
+          (t (cons 'err (cat "bundle contains unexpected weight key: " k)))))))
+
+  ;; Validates one safetensors shard's SHA-256 and Phase-1 metadata/intervals; when allowlist is non-nil
+  ;; (list want-sp want-dn seen dense-bytes max-dense-bytes), validates keys/shapes/budget BEFORE Phase-2.
+  (def decode-safetensors-raw-shard-checked-impl ((shard-bytes str) (exp-sha str) (allowlist (? (list any))))
+    -> (pair sym any)
     (if (not (equal (strx/bytes-to-hex (sha256 shard-bytes)) exp-sha))
       (cons 'err "load-infer-bundle: weights shard SHA-256 mismatch")
       (let ((rhl (read-u64-le-bounded shard-bytes)))
@@ -403,14 +445,24 @@
                     (if (not (mapp hdr))
                       (cons 'err "safetensors: header must be a JSON object")
                       (let* ((dn (fx- total-len data-base))
-                             (rd (decode-st-entries-loop hdr (map-keys hdr) shard-bytes
-                                                         data-base dn t (map) (map) nil)))
-                        (if (eq (car rd) 'err)
-                          rd
-                          (let* ((res (cdr rd))
-                                 (cover (check-intervals-cover (sort-intervals (nth 2 res)) 0 dn)))
-                            (if (eq (car cover) 'err) cover
-                              (cons 'ok (cons (nth 0 res) (nth 1 res)))))))))))))))))
+                             (rm (parse-st-entries-meta-loop hdr (map-keys hdr) dn nil nil)))
+                        (if (eq (car rm) 'err)
+                          rm
+                          (let* ((res (cdr rm))
+                                 (cover (check-intervals-cover (sort-intervals (nth 1 res)) 0 dn)))
+                            (if (eq (car cover) 'err)
+                              cover
+                              (let ((pc (if (null allowlist)
+                                          (cons 'ok t)
+                                          (precheck-st-specs-loop (nth 0 res) (nth 0 allowlist) (nth 1 allowlist)
+                                                                  (nth 2 allowlist) (nth 3 allowlist) (nth 4 allowlist)))))
+                                (if (eq (car pc) 'err)
+                                  pc
+                                  (materialize-st-entries-loop (nth 0 res) shard-bytes data-base (map) (map))))))))))))))))))
+
+  ;; Validates one safetensors shard's SHA-256 and extracts (shapes-map . raw-bytes-map) without unpacking floats.
+  (def decode-safetensors-raw-shard-impl ((shard-bytes str) (exp-sha str)) -> (pair sym any)
+    (decode-safetensors-raw-shard-checked-impl shard-bytes exp-sha nil))
 
   ;; Parses manifest.json shards array into (ok . (list (file . sha256))) rejecting unsafe or duplicate paths.
   (def- parse-shards-vec-loop ((v (vec any)) (i i64) (n i64) (seen (map str bool))
