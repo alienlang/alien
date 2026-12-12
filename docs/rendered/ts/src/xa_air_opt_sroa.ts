@@ -701,23 +701,27 @@ export function xaAirSroaCvOf(op: unknown, cv: unknown): unknown {
   }
 }
 
-/** 2^k for 0 <= k < 62. */
-export function xaAirSroaPow2(k: bigint, acc: bigint): unknown {
+/** Exact 2^k for k >= 0 (uses BigInt `*` so shifts >= 60 never wrap 61-bit fixnums). */
+export function xaAirSroaPow2(k: bigint, acc: unknown): unknown {
   if ((k <= 0n)) {
     return acc;
   } else {
-    return xaAirSroaPow2(al_wrap((k - 1n)), al_wrap((acc * 2n)));
+    return xaAirSroaPow2(al_wrap((k - 1n)), (acc * 2n));
   }
 }
 
-/** Folds an `l.shr` / `l.and` of a non-negative known i64 by a small immediate, or nil. */
+/** Folds an `l.shr` / `l.and` of a non-negative known 61-bit i64 fixnum by an immediate shift/mask, or nil. */
 export function xaAirSroaFoldI64(op: unknown, args: unknown, ci: unknown): unknown {
   const a = xaAirSroaCiOf(nth(0n, args), ci);
   const k = xaAirSroaImmInt(nth(1n, args));
   if (((a === null) || (k === null) || (a < 0n) || (k < 0n))) {
     return null;
-  } else if ((al_equal(op, "l.shr") && (k < 62n))) {
-    return al_wrap(al_div(a, xaAirSroaPow2(k, 1n)));
+  } else if ((al_equal(op, "l.shr") && (k < 64n))) {
+    if ((k >= 60n)) {
+      return 0n;
+    } else {
+      return (a >> (k & 63n));
+    }
   } else if (al_equal(op, "l.and")) {
     return (a & k);
   } else {

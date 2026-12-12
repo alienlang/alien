@@ -870,23 +870,27 @@ func xaAirSroaCvOf(op any, cv any) any {
 	}
 }
 
-// 2^k for 0 <= k < 62.
-func xaAirSroaPow2(k int64, acc int64) any {
+// Exact 2^k for k >= 0 (uses BigInt `*` so shifts >= 60 never wrap 61-bit fixnums).
+func xaAirSroaPow2(k int64, acc any) any {
 	if (k <= 0) {
 		return acc
 	} else {
-		return xaAirSroaPow2(alWrap((k - 1)), alWrap((acc * 2)))
+		return xaAirSroaPow2(alWrap((k - 1)), (acc * 2))
 	}
 }
 
-// Folds an `l.shr` / `l.and` of a non-negative known i64 by a small immediate, or nil.
+// Folds an `l.shr` / `l.and` of a non-negative known 61-bit i64 fixnum by an immediate shift/mask, or nil.
 func xaAirSroaFoldI64(op any, args any, ci any) any {
 	a := xaAirSroaCiOf(nth(0, args), ci)
 	k := xaAirSroaImmInt(nth(1, args))
 	if ((a == nil) || (k == nil) || (a < 0) || (k < 0)) {
 		return nil
-	} else if (alEqual(op, "l.shr") && (k < 62)) {
-		return alWrap(alDiv(a, xaAirSroaPow2(k, 1)))
+	} else if (alEqual(op, "l.shr") && (k < 64)) {
+		if (k >= 60) {
+			return 0
+		} else {
+			return alShr(a, k)
+		}
 	} else if alEqual(op, "l.and") {
 		return (a & k)
 	} else {

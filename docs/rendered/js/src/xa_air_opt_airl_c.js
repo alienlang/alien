@@ -3686,7 +3686,10 @@ function xaAirOptLC3Selftest() {
       )
     )
   );
-  return xaAirOptLicmStFails([xaAirOptLicmStCheck(ok, "c3-sl-fix-imm-loop-guards")], null);
+  return append(
+    xaAirOptLicmStFails([xaAirOptLicmStCheck(ok, "c3-sl-fix-imm-loop-guards")], null),
+    xaAirOptR2Selftest()
+  );
 }
 
 /** True when `v` is a non-negative 60-bit fixnum safe for `fxand`/`fxor` (bitwise OR) without sign/bignum overflow. */
