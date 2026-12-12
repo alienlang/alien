@@ -1,0 +1,369 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/o2_loop_vec_fma_mv_test.aln -- Multi-target soundness & AIR-L test for f64-fma, 2x-unrolled, and multi-value f64 loop vectorization.
+;;; Verifies:
+;;;   1. 256-bit AVX2+FMA3 (`(v f64 4)` `v.fma` + `lv-avx2`) on deep Horner polynomials (`k-poly14-fma`),
+;;;      dynamic same-vector panel AXPY (`k-panel-fma`), single-latch 2x-unrolled FMA maps (`k-unr2-saxpy-fma`),
+;;;      and two-latch 2x-unrolled FMA maps (`k-twolatch2-fma`).
+;;;   2. Boxed-`f64` loop accumulator unboxing (`k-dot-fma`, `k-unr2-dot-fma`) and `raw-mv` lazy-cache box elimination
+;;;      (`k-mv-minmax`, `k-mv-minmax3`).
+;;;   3. Bit-exact `(v f64 2)` Mode A paired 2x-unrolled reductions (`k-unr2-dot-fma`, `k-unr2-dot-ma`),
+;;;      Mode B multi-value term-SIMD reductions (`k-mv-cdot`, `k-mv-dualrhs`), and multi-acc Family 5 min/max.
+;;;   4. Exact IEEE-754 bit-pattern parity (via `f64->bits`) including exact FMA rounding (`2^-54` cancellation test),
+;;;      `-0.0`/`+0.0`, `NaN`, `+/-Inf`, subnormals, non-associative sums, unequal initial accumulators,
+;;;      same-vector overlapping recurrences (`ioff = koff + 1..4` and constant distance 2/3 `f64`, 5 `f32`/`i32`, 17 `u8`),
+;;;      `eq` box-identity parity (shared-box min/max, no-update cache preservation, 0-trip exit), odd/short lengths `0..64`,
+;;;      and OOB trap parity.
+;;;   5. Cross-target parity across x86-64 (-O1, -O2 AVX2, -O2 ALIEN_NO_AVX2=1, -O2 GC64K), alien-eval,
+;;;      AArch64 (`qemu-aarch64`), Wasm32 (`node`), and standalone `alien-ir-verify --file` (x86-64 & aarch64).
+;;; Usage: [ALIEN=...] [IRV=...] [EVAL=...] ./tests/multi_target/o2_loop_vec_fma_mv_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Returns non-empty environment variable value or fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Joins directory and filename.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Prints a `[PASS]`/`[FAIL]` line and returns 0 on pass or 1 on fail.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
+  (if ok 0 1))
+
+;; Runs argv and returns `(cons ok-p trimmed-output)`.
+(def- run-cmd ((argv (list str))) -> (pair bool str) !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (cons t (s/trim (at r 1))) (cons nil (cat (at r 1) (at r 2))))))
+
+;; Extracts one function's AIR-L text from `air`, or "".
+(def- func-text ((air str) (name str)) -> str
+  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
+    (if (fx< i 0) ""
+      (let ((j (string-find air "\n  (func " (fx+ i 1))))
+        (sub air i (if (fx< j 0) (len air) j))))))
+
+;; Counts occurrences of `pat` in `txt` from index `i`.
+(def- count-of ((txt str) (pat str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find txt pat i)))
+    (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
+
+;; Corpus part 1: f64-fma dot, deep Horner polynomial, dynamic same-vector panel AXPY, and 2x-unrolled FMA maps.
+(def- corpus-part1 () -> str
+  (cat
+    "(def- k-dot-fma ((a f64-vec) (b f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (k-dot-fma a b (fx+ i 1) n (f64-fma (f64-vec-ref a i) (f64-vec-ref b i) acc))))\n"
+    "(def- k-poly14-fma ((out !f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (let* ((v (f64-vec-ref x i)) (v2 (f64* v v))\n"
+    "           (p (f64-fma v2 0.0111 -1.0))\n"
+    "           (p (f64-fma v2 -0.0222 p)) (p (f64-fma v2 0.0333 p))\n"
+    "           (p (f64-fma v2 -0.0444 p)) (p (f64-fma v2 0.0555 p))\n"
+    "           (p (f64-fma v2 -0.0666 p)) (p (f64-fma v2 0.0777 p))\n"
+    "           (p (f64-fma v2 -0.0888 p)) (p (f64-fma v2 0.1111 p))\n"
+    "           (p (f64-fma v2 -0.1428 p)) (p (f64-fma v2 0.2 p))\n"
+    "           (p (f64-fma v2 -0.3333 p)) (p (f64-fma v2 0.5 p))\n"
+    "           (y (f64-fma v p v)))\n"
+    "      (k-poly14-fma (f64-vec-set out i y) x (fx+ i 1) n))))\n"
+    "(def- k-panel-fma ((m !f64-vec) (ioff i64) (koff i64) (alpha f64) (j i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= j n) m\n"
+    "    (let* ((a (f64-vec-ref m (fx+ koff j))) (b (f64-vec-ref m (fx+ ioff j))))\n"
+    "      (k-panel-fma (f64-vec-set m (fx+ ioff j) (f64-fma alpha a b)) ioff koff alpha (fx+ j 1) n))))\n"
+    "(def- k-unr2-saxpy-fma ((out !f64-vec) (a f64-vec) (b f64-vec) (sc f64) (i i64) (n2 i64)) -> !f64-vec\n"
+    "  (if (fx>= i n2) out\n"
+    "    (let ((y0 (f64-fma sc (f64-vec-ref a i) (f64-vec-ref b i)))\n"
+    "          (y1 (f64-fma sc (f64-vec-ref a (fx+ i 1)) (f64-vec-ref b (fx+ i 1)))))\n"
+    "      (k-unr2-saxpy-fma (f64-vec-set (f64-vec-set out i y0) (fx+ i 1) y1) a b sc (fx+ i 2) n2))))\n"
+    "(def- k-twolatch2-fma ((out !f64-vec) (a f64-vec) (b f64-vec) (sc f64) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx<= (fx+ i 2) n)\n"
+    "    (let ((y0 (f64-fma sc (f64-vec-ref a i) (f64-vec-ref b i)))\n"
+    "          (y1 (f64-fma sc (f64-vec-ref a (fx+ i 1)) (f64-vec-ref b (fx+ i 1)))))\n"
+    "      (k-twolatch2-fma (f64-vec-set (f64-vec-set out i y0) (fx+ i 1) y1) a b sc (fx+ i 2) n))\n"
+    "    (if (fx< i n)\n"
+    "      (k-twolatch2-fma (f64-vec-set out i (f64-fma sc (f64-vec-ref a i) (f64-vec-ref b i))) a b sc (fx+ i 1) n)\n"
+    "      out)))\n"
+    "(def- k-rec-d2 ((m !f64-vec) (alpha f64) (j i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= j n) m\n"
+    "    (k-rec-d2 (f64-vec-set m (fx+ j 2) (f64-fma alpha (f64-vec-ref m j) (f64-vec-ref m (fx+ j 2)))) alpha (fx+ j 1) n)))\n"
+    "(def- k-rec-d3 ((m !f64-vec) (j i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= j n) m (k-rec-d3 (f64-vec-set m j (f64+ (f64-vec-ref m (fx- j 3)) (f64-vec-ref m j))) (fx+ j 1) n)))\n"
+    "(def- k-rec-f32-d5 ((m !f32-vec) (j i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= j n) m (k-rec-f32-d5 (f32-vec-set m (fx+ j 5) (f64+ (f32-vec-ref m j) (f32-vec-ref m (fx+ j 5)))) (fx+ j 1) n)))\n"
+    "(def- k-rec-i32-d5 ((m !i32-vec) (j i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= j n) m (k-rec-i32-d5 (i32-vec-set m (fx+ j 5) (fxor (i32-vec-ref m j) (i32-vec-ref m (fx+ j 5)))) (fx+ j 1) n)))\n"
+    "(def- k-rec-u8-d17 ((m !u8-vec) (j i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= j n) m (k-rec-u8-d17 (u8-vec-set m (fx+ j 17) (fxxor (u8-vec-ref m j) (u8-vec-ref m (fx+ j 17)))) (fx+ j 1) n)))\n"))
+
+;; Corpus part 2: 2x-unrolled paired reductions and multi-value `(values f64 ...)` reductions.
+(def- corpus-part2 () -> str
+  (cat
+    "(def- k-unr2-dot-fma ((a f64-vec) (b f64-vec) (i i64) (n2 i64) (s0 f64) (s1 f64)) -> (values f64 f64)\n"
+    "  (if (fx>= i n2) (values s0 s1)\n"
+    "    (k-unr2-dot-fma a b (fx+ i 2) n2\n"
+    "      (f64-fma (f64-vec-ref a i) (f64-vec-ref b i) s0)\n"
+    "      (f64-fma (f64-vec-ref a (fx+ i 1)) (f64-vec-ref b (fx+ i 1)) s1))))\n"
+    "(def- k-unr2-dot-ma ((a f64-vec) (b f64-vec) (i i64) (n2 i64) (s0 f64) (s1 f64)) -> (values f64 f64)\n"
+    "  (if (fx>= i n2) (values s0 s1)\n"
+    "    (k-unr2-dot-ma a b (fx+ i 2) n2\n"
+    "      (f64+ s0 (f64* (f64-vec-ref a i) (f64-vec-ref b i)))\n"
+    "      (f64+ s1 (f64* (f64-vec-ref a (fx+ i 1)) (f64-vec-ref b (fx+ i 1)))))))\n"
+    "(def- k-mv-minmax ((x f64-vec) (i i64) (n i64) (lo f64) (hi f64)) -> (values f64 f64)\n"
+    "  (if (fx>= i n) (values lo hi)\n"
+    "    (let ((v (f64-vec-ref x i)))\n"
+    "      (k-mv-minmax x (fx+ i 1) n (if (f64< v lo) v lo) (if (f64> v hi) v hi)))))\n"
+    "(def- k-mv-minmax-xy ((x f64-vec) (y f64-vec) (i i64) (n i64) (lo f64) (hi f64)) -> (values f64 f64)\n"
+    "  (if (fx>= i n) (values lo hi)\n"
+    "    (let ((vx (f64-vec-ref x i)) (vy (f64-vec-ref y i)))\n"
+    "      (k-mv-minmax-xy x y (fx+ i 1) n (if (f64< vx lo) vx lo) (if (f64> vy hi) vy hi)))))\n"
+    "(def- k-mv-minmax3-xyz ((x f64-vec) (y f64-vec) (z f64-vec) (i i64) (n i64) (lo f64) (hi f64) (zhi f64)) -> (values f64 f64 f64)\n"
+    "  (if (fx>= i n) (values lo hi zhi)\n"
+    "    (let ((vx (f64-vec-ref x i)) (vy (f64-vec-ref y i)) (vz (f64-vec-ref z i)))\n"
+    "      (k-mv-minmax3-xyz x y z (fx+ i 1) n (if (f64< vx lo) vx lo) (if (f64> vy hi) vy hi) (if (f64> vz zhi) vz zhi)))))\n"
+    "(def- k-m1p ((x f64-vec) (i i64) (n i64) (lo f64)) -> (pair f64 f64)\n"
+    "  (if (fx>= i n) (cons lo lo)\n"
+    "    (let ((v (f64-vec-ref x i))) (k-m1p x (fx+ i 1) n (if (f64< v lo) v lo)))))\n"
+    "(def- k-zero-trip-ret ((x f64-vec) (i i64) (n i64) (acc f64))\n"
+    "  (if (fx>= i n) (if (fx> i 3) acc \"small\")\n"
+    "    (k-zero-trip-ret x (fx+ i 1) n (f64-fma (f64-vec-ref x i) 2.0 acc))))\n"
+    "(def- k-mv-cdot ((ar f64-vec) (ai f64-vec) (br f64-vec) (bi f64-vec) (i i64) (n i64) (re f64) (im f64)) -> (values f64 f64)\n"
+    "  (if (fx>= i n) (values re im)\n"
+    "    (let ((a (f64-vec-ref ar i)) (b (f64-vec-ref ai i)) (c (f64-vec-ref br i)) (d (f64-vec-ref bi i)))\n"
+    "      (k-mv-cdot ar ai br bi (fx+ i 1) n (f64+ re (f64- (f64* a c) (f64* b d))) (f64+ im (f64+ (f64* a d) (f64* b c)))))))\n"
+    "(def- k-mv-dualrhs ((mat f64-vec) (x f64-vec) (r0 i64) (r1 i64) (i i64) (n i64) (y0 f64) (y1 f64)) -> (values f64 f64)\n"
+    "  (if (fx>= i n) (values y0 y1)\n"
+    "    (let ((xv (f64-vec-ref x i)))\n"
+    "      (k-mv-dualrhs mat x r0 r1 (fx+ i 1) n\n"
+    "        (f64+ y0 (f64* (f64-vec-ref mat (fx+ r0 i)) xv))\n"
+    "        (f64+ y1 (f64* (f64-vec-ref mat (fx+ r1 i)) xv))))))\n"))
+
+;; Corpus part 3: builders, IEEE-754 exact bit-hash driver, special-value & recurrence matrix, and entrypoint.
+(def- corpus-part3 () -> str
+  (cat
+    "(def- fill-go ((v !f64-vec) (i i64) (n i64) (k f64) (s f64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let* ((fi (f64 (fx- (fxmod i 19) 9)))\n"
+    "           (x (f64+ (f64* fi k) s)))\n"
+    "      (fill-go (f64-vec-set v i x) (fx+ i 1) n k s))))\n"
+    "(def- mk-vec ((n i64) (k f64) (s f64)) -> !f64-vec (fill-go (f64-vec-make n 0.0) 0 n k s))\n"
+    "(def- vec-bits-hash ((v f64-vec) (i i64) (n i64) (h int)) -> int\n"
+    "  (if (fx>= i n) h\n"
+    "    (let ((b (f64->bits (f64-vec-ref v i))))\n"
+    "      (vec-bits-hash v (fx+ i 1) n (u64+ (u64* h 1315423911) (u64-xor b (u64-shr b 17)))))))\n"
+    "(def- f32-hash ((v f32-vec) (i i64) (n i64) (h int)) -> int\n"
+    "  (if (fx>= i n) h (f32-hash v (fx+ i 1) n (u64+ (u64* h 1315423911) (f64->bits (f32-vec-ref v i))))))\n"
+    "(def- i32-hash ((v i32-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h (i32-hash v (fx+ i 1) n (fxand (fx+ (fx* h 31) (i32-vec-ref v i)) 1152921504606846975))))\n"
+    "(def- u8-hash ((v u8-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h (u8-hash v (fx+ i 1) n (fxand (fx+ (fx* h 31) (u8-vec-ref v i)) 1152921504606846975))))\n"
+    "(def- mk-f32-go ((v !f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) v (mk-f32-go (f32-vec-set v i (f64+ 0.5 (f64 (fxmod (fx* i 7) 13)))) (fx+ i 1) n)))\n"
+    "(def- mk-i32-go ((v !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) v (mk-i32-go (i32-vec-set v i (fxand (fx* (fx+ 1 i) 40503) 1073741823)) (fx+ i 1) n)))\n"
+    "(def- mk-u8-go ((v !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v (mk-u8-go (u8-vec-set v i (fxand (fx* (fx+ 1 i) 37) 255)) (fx+ i 1) n)))\n"
+    "(def- mk-f32 ((n i64)) -> !f32-vec (mk-f32-go (f32-vec-make n 0.0) 0 n))\n"
+    "(def- mk-i32 ((n i64)) -> !i32-vec (mk-i32-go (i32-vec-make n 0) 0 n))\n"
+    "(def- mk-u8 ((n i64)) -> !u8-vec (mk-u8-go (u8-vec-make n 0) 0 n))\n"
+    "(def- join-s ((xs (list str)) (acc str)) -> str\n"
+    "  (if (null xs) acc\n"
+    "    (join-s (cdr xs) (if (equal acc \"\") (car xs) (cat acc (cat \",\" (car xs)))))))\n"
+    "(def- sweep-len ((n i64)) -> str\n"
+    "  (let* ((n2 (fx* (fx/ n 2) 2))\n"
+    "         (a (mk-vec n 0.0625 0.125)) (b (mk-vec n -0.03125 0.5))\n"
+    "         (c (mk-vec n 0.125 -0.25)) (d (mk-vec n -0.0625 0.375))\n"
+    "         (df (k-dot-fma a b 0 n -0.25))\n"
+    "         (pout (k-poly14-fma (f64-vec-make n 0.0) a 0 n))\n"
+    "         (uout (k-unr2-saxpy-fma (f64-vec-make n 0.0) a b 1.375 0 n2))\n"
+    "         (tout (k-twolatch2-fma (f64-vec-make n 0.0) a b 1.375 0 n))\n"
+    "         (m2 (fx+ (fx* n 2) 24))\n"
+    "         (mat (mk-vec m2 0.03125 0.25))\n"
+    "         (p0 (k-panel-fma (mk-vec m2 0.03125 0.25) (fx+ n 4) 0 -0.75 0 n))\n"
+    "         (p1 (k-panel-fma (mk-vec m2 0.03125 0.25) 1 0 -0.75 0 n))\n"
+    "         (p2 (k-panel-fma (mk-vec m2 0.03125 0.25) 2 0 -0.75 0 n))\n"
+    "         (p3 (k-panel-fma (mk-vec m2 0.03125 0.25) 3 0 -0.75 0 n))\n"
+    "         (rd2 (k-rec-d2 (mk-vec m2 0.0625 0.125) 0.5 0 n))\n"
+    "         (rd3 (k-rec-d3 (mk-vec m2 0.0625 0.125) 3 (fx+ n 3)))\n"
+    "         (rf5 (k-rec-f32-d5 (mk-f32 m2) 0 n))\n"
+    "         (ri5 (k-rec-i32-d5 (mk-i32 m2) 0 n))\n"
+    "         (ru17 (k-rec-u8-d17 (mk-u8 m2) 0 n)))\n"
+    "    (bind (uf0 uf1) (k-unr2-dot-fma a b 0 n2 0.0 0.0)\n"
+    "      (bind (uq0 uq1) (k-unr2-dot-fma a b 0 n2 1.5 -0.5)\n"
+    "        (bind (um0 um1) (k-unr2-dot-ma a b 0 n2 0.0 0.0)\n"
+    "          (bind (lo hi) (k-mv-minmax a 0 n 1.0e30 -1.0e30)\n"
+    "            (bind (lxy hxy) (k-mv-minmax-xy a b 0 n 1.0e30 -1.0e30)\n"
+    "              (bind (lo3 hi3 zhi3) (k-mv-minmax3-xyz a b c 0 n 1.0e30 -1.0e30 -1.0e30)\n"
+    "                (bind (cr ci) (k-mv-cdot a b c d 0 n 0.25 -0.5)\n"
+    "                  (bind (dr0 dr1) (k-mv-dualrhs mat a 0 n 0 n 0.0 0.0)\n"
+    "                    (join-s (list (str n) (str (f64->bits df))\n"
+    "                      (str (vec-bits-hash pout 0 n 0)) (str (vec-bits-hash uout 0 n 0)) (str (vec-bits-hash tout 0 n 0))\n"
+    "                      (str (vec-bits-hash p0 0 m2 0)) (str (vec-bits-hash p1 0 m2 0))\n"
+    "                      (str (vec-bits-hash p2 0 m2 0)) (str (vec-bits-hash p3 0 m2 0))\n"
+    "                      (str (vec-bits-hash rd2 0 m2 0)) (str (vec-bits-hash rd3 0 m2 0))\n"
+    "                      (str (f32-hash rf5 0 m2 0)) (str (i32-hash ri5 0 m2 0)) (str (u8-hash ru17 0 m2 0))\n"
+    "                      (str (f64->bits uf0)) (str (f64->bits uf1)) (str (f64->bits uq0)) (str (f64->bits uq1))\n"
+    "                      (str (f64->bits um0)) (str (f64->bits um1)) (str (f64->bits lo)) (str (f64->bits hi))\n"
+    "                      (str (f64->bits lxy)) (str (f64->bits hxy))\n"
+    "                      (str (f64->bits lo3)) (str (f64->bits hi3)) (str (f64->bits zhi3))\n"
+    "                      (str (f64->bits cr)) (str (f64->bits ci)) (str (f64->bits dr0)) (str (f64->bits dr1))) \"\")))))))))))\n"
+    "(def- sweep-special () -> str\n"
+    "  (let* ((a (f64-vec-make 16 1.0000000074505806))\n"
+    "         (c (f64-vec-make 16 -1.0000000149011612))\n"
+    "         (exact-u (k-unr2-saxpy-fma (f64-vec-make 16 0.0) a c 1.0000000074505806 0 16))\n"
+    "         (exact-t (k-twolatch2-fma (f64-vec-make 16 0.0) a c 1.0000000074505806 0 16))\n"
+    "         (z0 (f64-vec-make 32 -0.0))\n"
+    "         (z1 (f64-vec-set (f64-vec-make 32 0.0) 7 -0.0))\n"
+    "         (zn (f64-vec-set (f64-vec-set (f64-vec-make 32 1.0) 5 (f64/ 0.0 0.0)) 9 (f64/ -1.0 0.0)))\n"
+    "         (sub (f64-vec-make 32 1.0e-310))\n"
+    "         (nonassoc (f64-vec-set (f64-vec-set (f64-vec-make 32 1.0) 0 1.0e16) 1 -1.0e16))\n"
+    "         (big (f64-vec-make 64 5.0)) (one (f64-vec-make 1 2.5))\n"
+    "         (init (f64+ 1.0 (f64 (fxmod 0 7)))) (hinit (f64+ 9.0 (f64 (fxmod 0 7))))\n"
+    "         (p1n (k-m1p big 0 64 init)) (p1u (k-m1p big 0 64 1.0e300))\n"
+    "         (zt (k-zero-trip-ret big 5 5 init)))\n"
+    "    (bind (zlo0 zhi0) (k-mv-minmax-xy z0 z0 0 32 0.0 -0.0)\n"
+    "      (bind (zlo1 zhi1) (k-mv-minmax-xy z1 z1 0 32 0.0 -0.0)\n"
+    "        (bind (nlo nhi) (k-mv-minmax-xy zn zn 0 32 0.0 0.0)\n"
+    "          (bind (na0 na1) (k-unr2-dot-ma nonassoc (f64-vec-make 32 1.0) 0 32 0.0 0.0)\n"
+    "            (bind (sz0 sz1) (k-unr2-dot-fma sub sub 0 32 0.0 -0.0)\n"
+    "              (bind (e1l e1h) (k-mv-minmax big 0 64 init hinit)\n"
+    "                (bind (e2l e2h) (k-mv-minmax one 0 1 1.0e300 -1.0e300)\n"
+    "                  (bind (e3l e3h) (k-mv-minmax big 0 64 1.0e300 -1.0e300)\n"
+    "                    (bind (e4l e4h) (k-mv-minmax-xy big big 0 64 init hinit)\n"
+    "                      (join-s (list \"SPEC\"\n"
+    "                        (str (f64->bits (f64-vec-ref exact-u 0))) (str (f64->bits (f64-vec-ref exact-t 3)))\n"
+    "                        (str (f64->bits zlo0)) (str (f64->bits zhi0)) (str (f64->bits zlo1)) (str (f64->bits zhi1))\n"
+    "                        (str (f64->bits nlo)) (str (f64->bits nhi)) (str (f64->bits na0)) (str (f64->bits na1))\n"
+    "                        (str (f64->bits sz0)) (str (f64->bits sz1))\n"
+    "                        (str (eq e1l init)) (str (eq e1h hinit)) (str (eq e2l e2h)) (str (eq e3l e3h))\n"
+    "                        (str (eq e4l init)) (str (eq e4h hinit)) (str (eq (car p1n) init))\n"
+    "                        (str (eq (car p1n) (cdr p1n))) (str (eq (car p1u) (cdr p1u))) (str (eq zt init))) \"\"))))))))))))\n"
+    "(def- run-all ((ns (list i64))) -> i64 !io\n"
+    "  (if (null ns) 0 (progn (print (sweep-len (car ns))) (run-all (cdr ns)))))\n"
+    "(def main () -> i64 !io\n"
+    "  (run-all (list 0 1 2 3 4 5 7 8 15 16 17 33 64))\n"
+    "  (print (sweep-special))\n"
+    "  0)\n"))
+
+;; Separate OOB trap test source verifying -O1 and -O2 trap identically when `n` exceeds vector length.
+(def- oob-src () -> str
+  (cat
+    "(def- k-mv-cdot ((ar f64-vec) (ai f64-vec) (br f64-vec) (bi f64-vec) (i i64) (n i64) (re f64) (im f64)) -> (values f64 f64)\n"
+    "  (if (fx>= i n) (values re im)\n"
+    "    (let ((a (f64-vec-ref ar i)) (b (f64-vec-ref ai i)) (c (f64-vec-ref br i)) (d (f64-vec-ref bi i)))\n"
+    "      (k-mv-cdot ar ai br bi (fx+ i 1) n (f64+ re (f64- (f64* a c) (f64* b d))) (f64+ im (f64+ (f64* a d) (f64* b c)))))))\n"
+    "(def main () -> i64\n"
+    "  (let ((v (f64-vec-make 16 1.0)))\n"
+    "    (bind (r i) (k-mv-cdot v v v v 0 32 0.0 0.0) (if (f64> r i) 1 0))))\n"))
+
+;; Checks AIR-L vectorization structure on every kernel in `air`.
+(def- check-ir ((air str)) -> i64 !io
+  (let* ((f-dot (func-text air "k-dot-fma"))
+         (dot-lf0 (let ((i (string-find f-dot "(block body_0_lf0 " 0))) (if (fx< i 0) f-dot (sub f-dot i (len f-dot)))))
+         (f-poly (func-text air "k-poly14-fma"))
+         (f-pan (func-text air "k-panel-fma"))
+         (f-u2s (func-text air "k-unr2-saxpy-fma"))
+         (f-t2 (func-text air "k-twolatch2-fma"))
+         (f-u2df (func-text air "__air_lam_k-unr2-dot-fma_rmv"))
+         (f-u2dm (func-text air "__air_lam_k-unr2-dot-ma_rmv"))
+         (f-mm (func-text air "__air_lam_k-mv-minmax-xy_rmv"))
+         (f-mm3 (func-text air "__air_lam_k-mv-minmax3-xyz_rmv"))
+         (f-cd (func-text air "__air_lam_k-mv-cdot_rmv"))
+         (f-dr (func-text air "__air_lam_k-mv-dualrhs_rmv")))
+    (fx+ (fx+ (fx+ (ck (and (fx> (len dot-lf0) 0) (fx= (count-of dot-lf0 "(l.alloc " 0 0) 0))
+                       "ir: k-dot-fma fast loop unboxed (0 l.alloc)" (str (count-of dot-lf0 "(l.alloc " 0 0)))
+                   (ck (and (fx> (count-of f-poly "(v f64 4)" 0 0) 0) (fx>= (count-of f-poly "(v.fma " 0 0) 28))
+                       "ir: k-poly14-fma 256-bit v.fma" (str (count-of f-poly "(v.fma " 0 0))))
+              (fx+ (ck (and (fx> (count-of f-pan "(v f64 4)" 0 0) 0) (fx>= (count-of f-pan "(v.fma " 0 0) 2))
+                       "ir: k-panel-fma 256-bit v.fma + noov" (str (count-of f-pan "(v.fma " 0 0)))
+                   (ck (and (fx> (count-of f-u2s "(v f64 4)" 0 0) 0) (fx>= (count-of f-u2s "(v.fma " 0 0) 2))
+                       "ir: k-unr2-saxpy-fma 256-bit v.fma" (str (count-of f-u2s "(v.fma " 0 0)))))
+         (fx+ (fx+ (ck (and (fx> (count-of f-t2 "(v f64 4)" 0 0) 0) (fx>= (count-of f-t2 "(v.fma " 0 0) 2))
+                       "ir: k-twolatch2-fma 256-bit v.fma" (str (count-of f-t2 "(v.fma " 0 0)))
+                   (ck (and (fx> (count-of f-u2df "(v f64 2)" 0 0) 0) (fx>= (count-of f-u2df "(v.fma " 0 0) 2))
+                       "ir: k-unr2-dot-fma Mode A v.fma" (str (count-of f-u2df "(v.fma " 0 0))))
+              (fx+ (fx+ (ck (and (fx> (count-of f-u2dm "(v f64 2)" 0 0) 0) (fx>= (count-of f-u2dm "(v.load " 0 0) 2))
+                            "ir: k-unr2-dot-ma Mode A SIMD" (str (count-of f-u2dm "(v.load " 0 0)))
+                        (ck (and (fx> (count-of f-mm "(v.min " 0 0) 0) (fx> (count-of f-mm "(v.max " 0 0) 0))
+                            "ir: k-mv-minmax-xy Family 5 multi-acc v.min+v.max" (str (count-of f-mm "(v.min " 0 0))))
+                   (fx+ (ck (and (fx> (count-of f-mm3 "(v.min " 0 0) 0) (fx>= (count-of f-mm3 "(v.max " 0 0) 2))
+                            "ir: k-mv-minmax3-xyz 3-acc v.min+v.max" (str (count-of f-mm3 "(v.max " 0 0)))
+                        (fx+ (ck (and (fx> (count-of f-cd "(v f64 2)" 0 0) 0) (fx>= (count-of f-cd "(v.mul " 0 0) 4))
+                                 "ir: k-mv-cdot Mode B term SIMD" (str (count-of f-cd "(v.mul " 0 0)))
+                             (ck (and (fx> (count-of f-dr "(v f64 2)" 0 0) 0) (fx>= (count-of f-dr "(v.mul " 0 0) 2))
+                                 "ir: k-mv-dualrhs Mode B offset-load SIMD" (str (count-of f-dr "(v.mul " 0 0))))))))))
+
+;; Checks optional AArch64 (`qemu-aarch64`) and Wasm32 (`node`) parity, reporting `[SKIP]` when absent.
+(def- check-cross ((alien str) (irv str) (src str) (work str) (gold str)) -> i64 (!io !fs !exec)
+  (let* ((a64-bin (join-path work "corpus_a64"))
+         (ba (run-cmd (list alien "-O2" "--target" "aarch64" "--verify-ir" "--file" src "--bin" a64-bin)))
+         (irva (run-cmd (list irv "--file" src "--target" "aarch64-linux")))
+         (f1 (fx+ (ck (car ba) "aarch64 -O2 --verify-ir build" (cdr ba))
+                  (ck (car irva) "alien-ir-verify --file (aarch64)" (cdr irva))))
+         (q (run-cmd (list "sh" "-c" "command -v qemu-aarch64")))
+         (f2 (if (not (car q))
+               (progn (print "[SKIP] aarch64 runtime parity: qemu-aarch64 not found") 0)
+               (let ((rq (run-cmd (list (cdr q) a64-bin "--call" "main"))))
+                 (ck (and (car rq) (equal (cdr rq) gold)) "aarch64 qemu-aarch64 bit-exact parity" (cdr rq)))))
+         (w-out (join-path work "corpus.wasm"))
+         (bw (run-cmd (list alien "-O2" "--target" "wasm32-wasi" "--verify-ir" "--file" src "--out-obj" w-out)))
+         (f3 (ck (car bw) "wasm32 -O2 --verify-ir build" (cdr bw)))
+         (nd (run-cmd (list "sh" "-c" "command -v node")))
+         (f4 (if (not (car nd))
+               (progn (print "[SKIP] wasm32 runtime parity: node not found") 0)
+               (let* ((js (join-path work "run_wasm.mjs"))
+                      (_ (write-file js
+                           "import fs from 'fs';\nconst b=fs.readFileSync(process.argv[2]);\nconst dec=new TextDecoder();\nlet mem,out='';\nconst base={fd_write(fd,iov,cnt,nw){const dv=new DataView(mem.buffer);let t=0;for(let i=0;i<cnt;i++){const p=dv.getUint32(iov+i*8,true),l=dv.getUint32(iov+i*8+4,true);if(fd===1)out+=dec.decode(new Uint8Array(mem.buffer,p,l));t+=l;}dv.setUint32(nw,t,true);return 0;},proc_exit(c){process.stdout.write(out);process.exit(c);}};\nconst wasi=new Proxy(base,{get:(t,k)=>k in t?t[k]:()=>0});\nconst {instance}=await WebAssembly.instantiate(b,{wasi_snapshot_preview1:wasi});\nmem=instance.exports.memory;\ninstance.exports._start();\nprocess.stdout.write(out);\n"))
+                      (rw (run-cmd (list (cdr nd) js w-out))))
+                 (ck (and (car rw) (equal (cat (cdr rw) "\n0") gold)) "wasm32 node bit-exact parity" (cdr rw))))))
+    (fx+ (fx+ f1 f2) (fx+ f3 f4))))
+
+;; Main test runner: builds corpus across modes, checks IR + exact bit-pattern parity + OOB trap + cross targets.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((alien (env-or "ALIEN" "build/alien"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (evl (env-or "EVAL" "build/alien-eval"))
+         (args (sys-argv))
+         (work (if (pairp (cdr args)) (nth 1 args) "/tmp/o2_loop_vec_fma_mv_test"))
+         (_ (sh/exec-cmd (list "mkdir" "-p" work) ""))
+         (src (join-path work "corpus.aln"))
+         (oob (join-path work "oob.aln"))
+         (airp (join-path work "corpus.airl"))
+         (b1 (join-path work "corpus_o1"))
+         (b2 (join-path work "corpus_o2"))
+         (o1b (join-path work "oob_o1"))
+         (o2b (join-path work "oob_o2")))
+    (write-file src (cat (corpus-part1) (cat (corpus-part2) (corpus-part3))))
+    (write-file oob (oob-src))
+    (let* ((ra (run-cmd (list alien "-O2" "--emit-air-l" "--file" src "--out" airp)))
+           (r1 (run-cmd (list alien "-O1" "--verify-ir" "--file" src "--bin" b1)))
+           (r2 (run-cmd (list alien "-O2" "--verify-ir" "--file" src "--bin" b2)))
+           (irvx (run-cmd (list irv "--file" src)))
+           (f-b (fx+ (fx+ (ck (car ra) "emit -O2 AIR-L" (cdr ra)) (ck (car r1) "build x86-64 -O1 --verify-ir" (cdr r1)))
+                     (fx+ (ck (car r2) "build x86-64 -O2 --verify-ir" (cdr r2)) (ck (car irvx) "alien-ir-verify --file (x86-64)" (cdr irvx)))))
+           (f-ir (if (car ra) (check-ir (read-file airp)) 1))
+           (g1 (if (car r1) (run-cmd (list b1 "--call" "main")) (cons nil "no b1")))
+           (g2 (if (car r2) (run-cmd (list b2 "--call" "main")) (cons nil "no b2")))
+           (gna (if (car r2) (run-cmd (list "env" "ALIEN_NO_AVX2=1" b2 "--call" "main")) (cons nil "no b2")))
+           (ggc (if (car r2) (run-cmd (list b2 "--gc-size" "65536" "--call" "main")) (cons nil "no b2")))
+           (gev (run-cmd (list evl "--eval-file" src "--call" "main")))
+           (gold (cdr g1))
+           (f-p (fx+ (fx+ (ck (and (car g1) (fx> (len gold) 40)) "x86-64 -O1 golden non-empty" gold)
+                          (ck (and (car g2) (equal (cdr g2) gold)) "x86-64 -O2 AVX2 bit-exact parity" (cdr g2)))
+                     (fx+ (ck (and (car gna) (equal (cdr gna) gold)) "x86-64 -O2 ALIEN_NO_AVX2=1 bit-exact parity" (cdr gna))
+                          (fx+ (ck (and (car ggc) (equal (cdr ggc) gold)) "x86-64 -O2 GC64K bit-exact parity" (cdr ggc))
+                               (ck (and (car gev) (equal (cdr gev) gold)) "alien-eval bit-exact parity" (cdr gev))))))
+           (bo1 (run-cmd (list alien "-O1" "--file" oob "--bin" o1b)))
+           (bo2 (run-cmd (list alien "-O2" "--verify-ir" "--file" oob "--bin" o2b)))
+           (to1 (if (car bo1) (sh/exec-cmd (list o1b "--call" "main") "") (list 0 "" "")))
+           (to2 (if (car bo2) (sh/exec-cmd (list o2b "--call" "main") "") (list 0 "" "")))
+           (f-oob (ck (and (car bo1) (car bo2) (not (fx= (at to1 0) 0)) (not (fx= (at to2 0) 0)))
+                      "OOB trap parity (-O1 and -O2 both trap)" (cat (str (at to1 0)) (cat " vs " (str (at to2 0))))))
+           (f-x (if (car g1) (check-cross alien irv src work gold) 1))
+           (tot (fx+ (fx+ f-b f-ir) (fx+ (fx+ f-p f-oob) f-x))))
+      (if (fx= tot 0)
+        (progn (print "ALL o2_loop_vec_fma_mv_test CHECKS PASSED") 0)
+        (progn (print (cat "FAILED checks: " (str tot))) 1)))))

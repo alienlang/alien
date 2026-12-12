@@ -1101,26 +1101,32 @@ pub mod acr_quic_wire {
 
     /// Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
     /// trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-    /// held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-    /// buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
-    /// included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
+    /// held (ok nil when an insert would exceed it or off + len(d) would wrap past 2^60-1); empty data
+    /// is a no-op so it never replaces a buffered chunk or spends the chunk cap. The ordered chunk tree
+    /// keeps every frame, duplicates included, at O(log n) plus the chunks it overlaps, never a pass
+    /// over every buffered chunk.
     pub fn reasm_insert(chunks: ChunkTree, rxo: i64, off: i64, d: String, cap: i64) -> RxIns {
-        let end = al_wrap((off + d.len()));
-        if ((d.len() == 0) || (end <= rxo)) {
-            make_rxins(chunks, rxo, None, true)
-        } else if (off <= rxo) {
-            let head_2 = (&d[al_wrap((rxo - off))..d.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let ab = absorb(chunks, end, "");
-            let first = (if (tail(ab).len() == 0) { vec![head_2] } else { vec![tail(ab), head_2] });
-            reasm_drain(head(ab), al_wrap((end + tail(ab).len())), first)
+        let dlen = d.len();
+        if ((off < 0) || (off > al_wrap((vlq_ceiling() - dlen)))) {
+            make_rxins(chunks, rxo, None, None)
         } else {
-            let ps = uncovered_pieces(chunks, off, d);
-            if ps.is_none() {
+            let end = al_wrap((off + dlen));
+            if ((dlen == 0) || (end <= rxo)) {
                 make_rxins(chunks, rxo, None, true)
-            } else if (al_wrap((ck_count(chunks) + ps.len())) > cap) {
-                make_rxins(chunks, rxo, None, None)
+            } else if (off <= rxo) {
+                let head_2 = (&d[al_wrap((rxo - off))..dlen] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let ab = absorb(chunks, end, "");
+                let first = (if (tail(ab).len() == 0) { vec![head_2] } else { vec![tail(ab), head_2] });
+                reasm_drain(head(ab), al_wrap((end + tail(ab).len())), first)
             } else {
-                make_rxins(put_pieces(chunks, ps), rxo, None, true)
+                let ps = uncovered_pieces(chunks, off, d);
+                if ps.is_none() {
+                    make_rxins(chunks, rxo, None, true)
+                } else if (al_wrap((ck_count(chunks) + ps.len())) > cap) {
+                    make_rxins(chunks, rxo, None, None)
+                } else {
+                    make_rxins(put_pieces(chunks, ps), rxo, None, true)
+                }
             }
         }
     }
@@ -1731,9 +1737,10 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
+    /// Time-threshold loss delay: 9/8 of the larger RTT estimate without 61-bit multiply wrap, at least 1 ms.
     pub fn loss_delay(cc: QCong) -> i64 {
-        imax(1000000, al_wrap(al_div(al_wrap((9 * imax(qcong_srtt(cc), qcong_latest(cc)))), 8)))
+        let r = imax(qcong_srtt(cc), qcong_latest(cc));
+        imax(1000000, al_wrap((r + al_wrap(al_div(r, 8)))))
     }
 
     /// Probe timeout period for space i, before exponential backoff.
@@ -1741,21 +1748,20 @@ pub mod acr_quic_wire {
         al_wrap((qcong_srtt(cc) + al_wrap((imax(al_wrap((4 * qcong_rttvar(cc))), 1000000) + (if (i == 2) { 5000000 } else { 0 })))))
     }
 
-    /// Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3).
+    /// Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3) without 61-bit multiply wrap.
     pub fn rtt_update(cc: QCong, sample: i64) -> QCong {
         let s = imax(sample, 1000);
         if (qcong_latest(cc) == 0) {
             qcong_with_latest(qcong_with_rttvar(qcong_with_srtt(cc, s), al_wrap(al_div(s, 2))), s)
         } else {
-            let var = al_wrap((al_wrap(al_div(al_wrap((3 * qcong_rttvar(cc))), 4)) + al_wrap(al_div(imax(al_wrap((qcong_srtt(cc) - s)), al_wrap((s - qcong_srtt(cc)))), 4))));
+            let srtt = qcong_srtt(cc);
+            let rv = qcong_rttvar(cc);
+            let diff = (if (srtt >= s) { al_wrap((srtt - s)) } else { al_wrap((s - srtt)) });
+            let rv34 = al_wrap((al_wrap((al_wrap(al_div(rv, 4)) * 3)) + al_wrap(al_div(al_wrap(((rv & 3) * 3)), 4))));
+            let var = al_wrap((rv34 + al_wrap(al_div(diff, 4))));
+            let sr78 = al_wrap((al_wrap((al_wrap(al_div(srtt, 8)) * 7)) + al_wrap(al_div(al_wrap(((srtt & 7) * 7)), 8))));
             qcong_with_latest(
-                qcong_with_rttvar(
-                    qcong_with_srtt(
-                        cc,
-                        al_wrap((al_wrap(al_div(al_wrap((7 * qcong_srtt(cc))), 8)) + al_wrap(al_div(s, 8))))
-                    ),
-                    var
-                ),
+                qcong_with_rttvar(qcong_with_srtt(cc, al_wrap((sr78 + al_wrap(al_div(s, 8))))), var),
                 s
             )
         }
@@ -2006,7 +2012,7 @@ pub mod acr_quic_wire {
         let win = al_wrap((1 << (imax(1, imin(32, nbits)) & 63)));
         let hwin = (win >> 1);
         let mask = al_wrap((win - 1));
-        let cand = (al_wrap((expected - (expected & mask))) | truncated);
+        let cand = (al_wrap((expected - (expected & mask))) | (truncated & mask));
         if ((cand <= al_wrap((expected - hwin))) && (cand < al_wrap((vlq_ceiling() - win)))) {
             al_wrap((cand + win))
         } else if ((al_wrap((cand - hwin)) > expected) && (cand >= win)) {
@@ -2457,7 +2463,8 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0).
+    /// Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0),
+    /// clamping at max-stream-count without 61-bit overflow.
     pub fn flow_credit_streams(fl: QFlow, w: i64, uni: bool) -> (QFlow, i64) {
         let closed = al_wrap((1 + (if al_truthy(&(uni)) { qflow_peer_uni_closed(fl) } else { qflow_peer_bidi_closed(fl) })));
         let lim = (if al_truthy(&(uni)) { qflow_our_max_uni(fl) } else { qflow_our_max_bidi(fl) });
@@ -2469,26 +2476,36 @@ pub mod acr_quic_wire {
         if (al_wrap((lim - closed)) >= imax(1, al_wrap(al_div(w, 2)))) {
             cons(fl1, 0)
         } else {
-            let nl = al_wrap((closed + w));
-            cons(
-                if al_truthy(&(uni)) {
-                    qflow_with_our_max_uni(fl1, nl)
-                } else {
-                    qflow_with_our_max_bidi(fl1, nl)
-                },
-                nl
-            )
+            let cap = max_stream_count();
+            let wpos = imax(0, w);
+            let nl = if ((closed >= cap) || (wpos > al_wrap((cap - closed)))) {
+                cap
+            } else {
+                al_wrap((closed + wpos))
+            };
+            if (nl <= lim) {
+                cons(fl1, 0)
+            } else {
+                cons(
+                    if al_truthy(&(uni)) {
+                        qflow_with_our_max_uni(fl1, nl)
+                    } else {
+                        qflow_with_our_max_bidi(fl1, nl)
+                    },
+                    nl
+                )
+            }
         }
     }
 
-    /// Open the next local stream in fl if within peer limits, returning (updated-flow . new-stream) or nil.
+    /// Open the next local stream in fl if within peer limits and max-stream-count, returning (updated-flow . new-stream) or nil.
     pub fn flow_open_stream(fl: QFlow, client: bool, bidi: bool, rx_max: i64) -> Option<(QFlow, QStream)> {
         let n = (if al_truthy(&(bidi)) { qflow_next_bidi(fl) } else { qflow_next_uni(fl) });
         let lim = (if al_truthy(&(bidi)) { qflow_peer_max_bidi(fl) } else { qflow_peer_max_uni(fl) });
-        let sid = al_wrap((al_wrap((n * 4)) + al_wrap(((if al_truthy(&(client)) { 0 } else { 1 }) + (if al_truthy(&(bidi)) { 0 } else { 2 })))));
-        if (n >= lim) {
+        if ((n < 0) || (n >= lim) || (n >= max_stream_count())) {
             None
         } else {
+            let sid = al_wrap((al_wrap((n * 4)) + al_wrap(((if al_truthy(&(client)) { 0 } else { 1 }) + (if al_truthy(&(bidi)) { 0 } else { 2 })))));
             cons(
                 if al_truthy(&(bidi)) {
                     qflow_with_next_bidi(fl, al_wrap((n + 1)))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 97 fns, 12 structs | 43 effectful]
+// [Alien pure view (rust) | 99 fns, 13 structs | 43 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -211,145 +211,155 @@ pub mod acr_redis {
         }
     }
 
-    /// Encode a list of RespVal items at depth onto reversed chunk list acc, failing on any item.
+    /// Prepend reversed RespVal items tagged with depth onto worklist rest in wire order (O(1) stack).
     // local
-    fn encode_items_acc(xs: Vec<RespVal>, depth: i64, acc: Vec<String>) -> Result<Vec<String>, String> {
-        if xs.is_none() {
+    fn push_enc_items_rev(rxs: Vec<RespVal>, depth: i64, rest: Vec<(RespVal, i64)>) -> Vec<(RespVal, i64)> {
+        if rxs.is_none() {
+            rest
+        } else {
+            push_enc_items_rev(tail(rxs), depth, cons(cons(head(rxs), depth), rest))
+        }
+    }
+
+    /// Prepend reversed (key . val) RespVal pairs tagged with depth onto worklist rest so keys precede values (O(1) stack).
+    // local
+    fn push_enc_pairs_rev(rxs: Vec<(RespVal, RespVal)>, depth: i64, rest: Vec<(RespVal, i64)>) -> Vec<(RespVal, i64)> {
+        if rxs.is_none() {
+            rest
+        } else {
+            let kv = head(rxs);
+            push_enc_pairs_rev(tail(rxs), depth, cons(cons(head(kv), depth), cons(cons(tail(kv), depth), rest)))
+        }
+    }
+
+    /// Strictly self-tail-recursive explicit-worklist RESP3 encoder (O(1) stack under Wasm32 --wasm-no-tail-call).
+    // local
+    fn encode_stack_loop(work: Vec<(RespVal, i64)>, acc: Vec<String>) -> Result<Vec<String>, String> {
+        if work.is_none() {
             ok(acc)
         } else {
-            let __xar_m = encode_depth_acc(head(xs), depth, acc);
-            if false {
-                err(e)
-            } else if false {
-                encode_items_acc(tail(xs), depth, acc1)
+            let item = head(work);
+            let v = head(item);
+            let depth = tail(item);
+            let tail_2 = tail(work);
+            if (depth > 64) {
+                err("limit: RESP nesting depth exceeds 64")
             } else {
-                None
-            }
-        }
-    }
-
-    /// Encode a list of key-value RespVal pairs at depth onto reversed chunk list acc.
-    // local
-    fn encode_pairs_acc(xs: Vec<(RespVal, RespVal)>, depth: i64, acc: Vec<String>) -> Result<Vec<String>, String> {
-        if xs.is_none() {
-            ok(acc)
-        } else {
-            let kv = head(xs);
-            let __xar_m = encode_depth_acc(head(kv), depth, acc);
-            if false {
-                err(e)
-            } else if false {
-                let __xar_m_2 = encode_depth_acc(tail(kv), depth, acc1);
-                if false {
-                    err(e)
-                } else if false {
-                    encode_pairs_acc(tail(xs), depth, acc2)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Encode an aggregate header (prefix + count) and its items onto reversed chunk list acc.
-    // local
-    fn encode_aggregate_acc(prefix: String, items: Vec<RespVal>, depth: i64, acc: Vec<String>) -> Result<Vec<String>, String> {
-        let cnt = items.len();
-        if (cnt > 65536) {
-            err("limit: RESP aggregate exceeds 65536 elements")
-        } else {
-            encode_items_acc(items, al_wrap((depth + 1)), cons("\r\n", cons(int_str(cnt), cons(prefix, acc))))
-        }
-    }
-
-    /// Encode one RespVal at nesting depth onto reversed chunk list acc, failing closed on CR/LF in
-    /// line types, invalid bignums, non-3-byte verbatim encodings, oversized payloads, or depth > 64.
-    // local
-    fn encode_depth_acc(v: RespVal, depth: i64, acc: Vec<String>) -> Result<Vec<String>, String> {
-        if (depth > 64) {
-            err("limit: RESP nesting depth exceeds 64")
-        } else {
-            match v {
-                acr_redis::RespVal::RespSimple(s) => {
-                    if al_truthy(&(line_safe_p(s))) {
-                        ok(cons("\r\n", cons(s, cons("+", acc))))
-                    } else {
-                        err("protocol: CR/LF in RESP simple string")
-                    }
-                }
-                acr_redis::RespVal::RespError(s) => {
-                    if al_truthy(&(line_safe_p(s))) {
-                        ok(cons("\r\n", cons(s, cons("-", acc))))
-                    } else {
-                        err("protocol: CR/LF in RESP simple error")
-                    }
-                }
-                acr_redis::RespVal::RespInt(n) => {
-                    ok(cons("\r\n", cons(int_str(n), cons(":", acc))))
-                }
-                acr_redis::RespVal::RespBulk(s) => {
-                    push_blob("$", s, acc)
-                }
-                acr_redis::RespVal::RespNull => {
-                    ok(cons("_\r\n", acc))
-                }
-                acr_redis::RespVal::RespBool(b) => {
-                    ok(cons((if al_truthy(&(b)) { "#t\r\n" } else { "#f\r\n" }), acc))
-                }
-                acr_redis::RespVal::RespDouble(d) => {
-                    let s = f64_to_str(d);
-                    let __xar_m = parse_resp_double(s);
-                    if false {
-                        err("protocol: RESP3 double has no valid wire form")
-                    } else if false {
-                        ok(cons("\r\n", cons(s, cons(",", acc))))
-                    } else {
-                        None
-                    }
-                }
-                acr_redis::RespVal::RespBigNum(s) => {
-                    if (al_truthy(&(line_safe_p(s))) && al_truthy(&(valid_bignum_p(s)))) {
-                        ok(cons("\r\n", cons(s, cons("(", acc))))
-                    } else {
-                        err("protocol: invalid RESP3 bignum")
-                    }
-                }
-                acr_redis::RespVal::RespBlobError(s) => {
-                    push_blob("!", s, acc)
-                }
-                acr_redis::RespVal::RespVerbatim(enc, s) => {
-                    if (!(enc.len() == 3)) {
-                        err("protocol: RESP3 verbatim encoding must be 3 bytes")
-                    } else {
-                        let n = al_wrap((4 + s.len()));
-                        if (n > 16777216) {
-                            err("limit: RESP bulk payload exceeds 16 MiB")
+                match v {
+                    acr_redis::RespVal::RespSimple(s) => {
+                        if al_truthy(&(line_safe_p(s))) {
+                            encode_stack_loop(tail_2, cons("\r\n", cons(s, cons("+", acc))))
                         } else {
-                            ok(cons("\r\n", cons(s, cons(":", cons(enc, cons("\r\n", cons(int_str(n), cons("=", acc))))))))
+                            err("protocol: CR/LF in RESP simple string")
+                        }
+                    }
+                    acr_redis::RespVal::RespError(s) => {
+                        if al_truthy(&(line_safe_p(s))) {
+                            encode_stack_loop(tail_2, cons("\r\n", cons(s, cons("-", acc))))
+                        } else {
+                            err("protocol: CR/LF in RESP simple error")
+                        }
+                    }
+                    acr_redis::RespVal::RespInt(n) => {
+                        encode_stack_loop(tail_2, cons("\r\n", cons(int_str(n), cons(":", acc))))
+                    }
+                    acr_redis::RespVal::RespBulk(s) => {
+                        let __xar_m = push_blob("$", s, acc);
+                        if false {
+                            err(e)
+                        } else if false {
+                            encode_stack_loop(tail_2, acc1)
+                        } else {
+                            None
+                        }
+                    }
+                    acr_redis::RespVal::RespNull => {
+                        encode_stack_loop(tail_2, cons("_\r\n", acc))
+                    }
+                    acr_redis::RespVal::RespBool(b) => {
+                        encode_stack_loop(tail_2, cons((if al_truthy(&(b)) { "#t\r\n" } else { "#f\r\n" }), acc))
+                    }
+                    acr_redis::RespVal::RespDouble(d) => {
+                        let s = f64_to_str(d);
+                        let __xar_m = parse_resp_double(s);
+                        if false {
+                            err("protocol: RESP3 double has no valid wire form")
+                        } else if false {
+                            encode_stack_loop(tail_2, cons("\r\n", cons(s, cons(",", acc))))
+                        } else {
+                            None
+                        }
+                    }
+                    acr_redis::RespVal::RespBigNum(s) => {
+                        if (al_truthy(&(line_safe_p(s))) && al_truthy(&(valid_bignum_p(s)))) {
+                            encode_stack_loop(tail_2, cons("\r\n", cons(s, cons("(", acc))))
+                        } else {
+                            err("protocol: invalid RESP3 bignum")
+                        }
+                    }
+                    acr_redis::RespVal::RespBlobError(s) => {
+                        let __xar_m = push_blob("!", s, acc);
+                        if false {
+                            err(e)
+                        } else if false {
+                            encode_stack_loop(tail_2, acc1)
+                        } else {
+                            None
+                        }
+                    }
+                    acr_redis::RespVal::RespVerbatim(enc, s) => {
+                        if (!(enc.len() == 3)) {
+                            err("protocol: RESP3 verbatim encoding must be 3 bytes")
+                        } else {
+                            let n = al_wrap((4 + s.len()));
+                            if (n > 16777216) {
+                                err("limit: RESP bulk payload exceeds 16 MiB")
+                            } else {
+                                encode_stack_loop(tail_2, cons("\r\n", cons(s, cons(":", cons(enc, cons("\r\n", cons(int_str(n), cons("=", acc))))))))
+                            }
+                        }
+                    }
+                    acr_redis::RespVal::RespArray(items) => {
+                        let cnt = items.len();
+                        if (cnt > 65536) {
+                            err("limit: RESP aggregate exceeds 65536 elements")
+                        } else {
+                            encode_stack_loop(push_enc_items_rev(reverse(items), al_wrap((depth + 1)), tail_2), cons("\r\n", cons(int_str(cnt), cons("*", acc))))
+                        }
+                    }
+                    acr_redis::RespVal::RespMap(entries) => {
+                        let cnt = entries.len();
+                        if (cnt > 65536) {
+                            err("limit: RESP aggregate exceeds 65536 elements")
+                        } else {
+                            encode_stack_loop(push_enc_pairs_rev(reverse(entries), al_wrap((depth + 1)), tail_2), cons("\r\n", cons(int_str(cnt), cons("%", acc))))
+                        }
+                    }
+                    acr_redis::RespVal::RespSet(items) => {
+                        let cnt = items.len();
+                        if (cnt > 65536) {
+                            err("limit: RESP aggregate exceeds 65536 elements")
+                        } else {
+                            encode_stack_loop(push_enc_items_rev(reverse(items), al_wrap((depth + 1)), tail_2), cons("\r\n", cons(int_str(cnt), cons("~", acc))))
+                        }
+                    }
+                    acr_redis::RespVal::RespPush(items) => {
+                        let cnt = items.len();
+                        if (cnt > 65536) {
+                            err("limit: RESP aggregate exceeds 65536 elements")
+                        } else {
+                            encode_stack_loop(push_enc_items_rev(reverse(items), al_wrap((depth + 1)), tail_2), cons("\r\n", cons(int_str(cnt), cons(">", acc))))
                         }
                     }
                 }
-                acr_redis::RespVal::RespArray(items) => {
-                    encode_aggregate_acc("*", items, depth, acc)
-                }
-                acr_redis::RespVal::RespMap(entries) => {
-                    let cnt = entries.len();
-                    if (cnt > 65536) {
-                        err("limit: RESP aggregate exceeds 65536 elements")
-                    } else {
-                        encode_pairs_acc(entries, al_wrap((depth + 1)), cons("\r\n", cons(int_str(cnt), cons("%", acc))))
-                    }
-                }
-                acr_redis::RespVal::RespSet(items) => {
-                    encode_aggregate_acc("~", items, depth, acc)
-                }
-                acr_redis::RespVal::RespPush(items) => {
-                    encode_aggregate_acc(">", items, depth, acc)
-                }
             }
         }
+    }
+
+    /// Encode one RespVal at nesting depth onto reversed chunk list acc using O(1) call stack.
+    // local
+    fn encode_depth_acc(v: RespVal, depth: i64, acc: Vec<String>) -> Result<Vec<String>, String> {
+        encode_stack_loop(vec![cons(v, depth)], acc)
     }
 
     /// Encode any RespVal into canonical RESP3 wire bytes in a single pass, or (Err msg) on error.
@@ -726,45 +736,66 @@ pub mod acr_redis {
         ]
     }
 
-    /// Decode a length-bounded RESP collection (Map/Set/Push) of items or pairs and wrap with ctor.
-    // macro
-    pub fn decode_resp_coll(buf: Val, n: Val, lstart: Val, cr: Val, next: Val, depth: Val, label: Val, dec_fn: Val, ctor: Val) -> Val {
-        vec![
-            sym("let-ok"),
-            vec![vec![sym("__cnt"), vec![sym("parse-resp-len-range"), buf, lstart, cr, None]]],
-            vec![
-                sym("if"),
-                vec![sym("or"), vec![sym("fx<"), sym("__cnt"), 0], vec![sym("fx>"), sym("__cnt"), 65536]],
-                vec![sym("err"), concat("limit: ", label, " length out of bounds")],
-                vec![
-                    sym("let-ok"),
-                    vec![vec![sym("__p"), vec![dec_fn, buf, n, next, sym("__cnt"), vec![sym("fx+"), depth, 1], None]]],
-                    vec![
-                        sym("ok"),
-                        vec![sym("cons"), vec![ctor, vec![sym("car"), sym("__p")]], vec![sym("cdr"), sym("__p")]]
-                    ]
-                ]
-            ]
-        ]
+    /// Explicit continuation frame for O(1)-stack RESP3 aggregate decoding under Wasm32 --wasm-no-tail-call.
+    /// DecSeq kind: 0 = RespArray, 1 = RespSet, 2 = RespPush.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum RespDecFrame {
+        DecSeq(i64, i64, Vec<RespVal>),
+        DecMap(i64, Option<RespVal>, Vec<(RespVal, RespVal)>),
+        DecAttr(i64),
     }
 
-    /// Decode count consecutive RESP values at depth+1 into a list.
+    /// Wrap a completed sequence of RESP items according to DecSeq kind (0=Array, 1=Set, 2=Push).
     // local
-    fn decode_n_items(buf: String, n: i64, pos: i64, rem: i64, depth: i64, acc: Vec<RespVal>) -> Result<(Vec<RespVal>, i64), String> {
-        if (rem == 0) {
-            ok(cons(reverse(acc), pos))
+    fn wrap_seq_val(kind: i64, items: Vec<RespVal>) -> RespVal {
+        if (kind == 0) {
+            acr_redis::RespVal::RespArray(items)
+        } else if (kind == 1) {
+            acr_redis::RespVal::RespSet(items)
         } else {
-            let_ok((p(decode_resp_depth(buf, n, pos, depth)))(), decode_n_items(buf, n, tail(p), al_wrap((rem - 1)), depth, cons(head(p), acc)))
+            acr_redis::RespVal::RespPush(items)
         }
     }
 
-    /// Decode count consecutive RESP key-value pairs at depth+1 into a list of pairs.
+    /// Unwind completed aggregate frames after decoding one RespVal; returns (values done? top-val frames depth).
     // local
-    fn decode_n_pairs(buf: String, n: i64, pos: i64, rem: i64, depth: i64, acc: Vec<(RespVal, RespVal)>) -> Result<(Vec<(RespVal, RespVal)>, i64), String> {
-        if (rem == 0) {
-            ok(cons(reverse(acc), pos))
+    fn deliver_resp_frames(val: RespVal, frames: Vec<RespDecFrame>, depth: i64) -> (bool, RespVal, Vec<RespDecFrame>, i64) {
+        if frames.is_none() {
+            (true, val, None, depth)
         } else {
-            let_ok((kp(decode_resp_depth(buf, n, pos, depth)))(vp(decode_resp_depth(buf, n, tail(kp), depth))), decode_n_pairs(buf, n, tail(vp), al_wrap((rem - 1)), depth, cons(cons(head(kp), head(vp)), acc)))
+            let top = head(frames);
+            let rest = tail(frames);
+            match top {
+                acr_redis::RespDecFrame::DecSeq(kind, rem, items) => {
+                    let items1 = cons(val, items);
+                    let rem1 = al_wrap((rem - 1));
+                    if (rem1 == 0) {
+                        deliver_resp_frames(wrap_seq_val(kind, reverse(items1)), rest, al_wrap((depth - 1)))
+                    } else {
+                        (None, val, cons(acr_redis::RespDecFrame::DecSeq(kind, rem1, items1), rest), depth)
+                    }
+                }
+                acr_redis::RespDecFrame::DecMap(rem, key, entries) => {
+                    if key.is_none() {
+                        (None, val, cons(acr_redis::RespDecFrame::DecMap(rem, val, entries), rest), depth)
+                    } else {
+                        let entries1 = cons(cons(key, val), entries);
+                        let rem1 = al_wrap((rem - 1));
+                        if (rem1 == 0) {
+                            deliver_resp_frames(acr_redis::RespVal::RespMap(reverse(entries1)), rest, al_wrap((depth - 1)))
+                        } else {
+                            (None, val, cons(acr_redis::RespDecFrame::DecMap(rem1, None, entries1), rest), depth)
+                        }
+                    }
+                }
+                acr_redis::RespDecFrame::DecAttr(rem_vals) => {
+                    if (rem_vals == 0) {
+                        deliver_resp_frames(val, rest, al_wrap((depth - 1)))
+                    } else {
+                        (None, val, cons(acr_redis::RespDecFrame::DecAttr(al_wrap((rem_vals - 1))), rest), depth)
+                    }
+                }
+            }
         }
     }
 
@@ -801,9 +832,84 @@ pub mod acr_redis {
         }
     }
 
-    /// Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard and zero-copy header parsing.
+    /// Decode one leaf (non-aggregate) RESP3/RESP2 frame whose header line spans buf[lstart..cr).
     // local
-    fn decode_resp_depth(buf: String, n: i64, pos: i64, depth: i64) -> Result<(RespVal, i64), String> {
+    fn decode_leaf_frame(prefix: i64, buf: String, n: i64, lstart: i64, cr: i64, next: i64) -> Result<(RespVal, i64), String> {
+        if (prefix == 43) {
+            ok(
+                cons(
+                    acr_redis::RespVal::RespSimple((&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                    next
+                )
+            )
+        } else if (prefix == 58) {
+            let_ok((v(parse_strict_int_range(buf, lstart, cr)))(), ok(cons(acr_redis::RespVal::RespInt(v), next)))
+        } else if (prefix == 45) {
+            ok(
+                cons(
+                    acr_redis::RespVal::RespError((&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                    next
+                )
+            )
+        } else if (prefix == 95) {
+            if (cr == lstart) {
+                ok(cons(acr_redis::RespVal::RespNull, next))
+            } else {
+                err("protocol: non-empty RESP3 null frame")
+            }
+        } else if (prefix == 35) {
+            if (al_wrap((cr - lstart)) == 1) {
+                let bc = al_at(buf, lstart);
+                if (bc == 116) {
+                    ok(cons(acr_redis::RespVal::RespBool(true), next))
+                } else if (bc == 102) {
+                    ok(cons(acr_redis::RespVal::RespBool(None), next))
+                } else {
+                    err("protocol: invalid RESP3 boolean (expected t or f)")
+                }
+            } else {
+                err("protocol: invalid RESP3 boolean (expected t or f)")
+            }
+        } else if (prefix == 44) {
+            let_ok((d(parse_resp_double((&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))(), ok(cons(acr_redis::RespVal::RespDouble(d), next)))
+        } else if (prefix == 40) {
+            let line = (&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            if al_truthy(&(valid_bignum_p(line))) {
+                ok(cons(acr_redis::RespVal::RespBigNum(line), next))
+            } else {
+                err("protocol: invalid RESP3 bignum")
+            }
+        } else if (prefix == 33) {
+            let_ok((blen(parse_resp_len_range(buf, lstart, cr, None)))(p(decode_bulk_payload(buf, n, next, blen))), ok(cons(acr_redis::RespVal::RespBlobError(head(p)), tail(p))))
+        } else if (prefix == 61) {
+            let_ok((blen(parse_resp_len_range(buf, lstart, cr, None)))(), if (blen < 4) {
+                err("protocol: RESP3 verbatim length < 4")
+            } else {
+                let_ok((p(decode_bulk_payload(buf, n, next, blen)))(), {
+                    let body = head(p);
+                    if (!(al_at(body, 3) == 58)) {
+                        err("protocol: RESP3 verbatim missing ':' separator")
+                    } else {
+                        ok(
+                            cons(
+                                acr_redis::RespVal::RespVerbatim(
+                                    (&body[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                    (&body[4..body.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                                ),
+                                tail(p)
+                            )
+                        )
+                    }
+                })
+            })
+        } else {
+            err("protocol: unknown RESP prefix byte")
+        }
+    }
+
+    /// Strictly self-tail-recursive explicit-stack RESP3/RESP2 decoder (O(1) stack on Wasm32 --wasm-no-tail-call).
+    // local
+    fn decode_resp_loop(buf: String, n: i64, pos: i64, depth: i64, frames: Vec<RespDecFrame>) -> Result<(RespVal, i64), String> {
         if (depth > 64) {
             err("limit: RESP nesting depth exceeds 64")
         } else if (pos >= n) {
@@ -812,97 +918,71 @@ pub mod acr_redis {
             let prefix = al_at(buf, pos);
             let lstart = al_wrap((pos + 1));
             if (prefix == 36) {
-                decode_bulk_fast(buf, n, lstart)
+                let_ok((p(decode_bulk_fast(buf, n, lstart)))(), {
+                    let (done, v, fs, d1): (bool, RespVal, Vec<RespDecFrame>, i64) = deliver_resp_frames(head(p), frames, depth);
+                    if al_truthy(&(done)) {
+                        ok(cons(v, tail(p)))
+                    } else {
+                        decode_resp_loop(buf, n, tail(p), d1, fs)
+                    }
+                })
             } else {
                 with_crlf(cr, buf, n, lstart, {
                     let next = al_wrap((cr + 2));
-                    if (prefix == 42) {
-                        let_ok((cnt(parse_resp_len_range(buf, lstart, cr, true)))(), (if (cnt == -1) { ok(cons(acr_redis::RespVal::RespNull, next)) } else { (if ((cnt < 0) || (cnt > 65536)) { err("limit: RESP array length out of bounds") } else { let_ok((p(decode_n_items(buf, n, next, cnt, al_wrap((depth + 1)), None)))(), ok(cons(acr_redis::RespVal::RespArray(head(p)), tail(p)))) }) }))
-                    } else if (prefix == 43) {
-                        ok(
-                            cons(
-                                acr_redis::RespVal::RespSimple((&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
-                                next
-                            )
-                        )
-                    } else if (prefix == 58) {
-                        let_ok((v(parse_strict_int_range(buf, lstart, cr)))(), ok(cons(acr_redis::RespVal::RespInt(v), next)))
-                    } else if (prefix == 45) {
-                        ok(
-                            cons(
-                                acr_redis::RespVal::RespError((&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
-                                next
-                            )
-                        )
-                    } else if (prefix == 95) {
-                        if (cr == lstart) {
-                            ok(cons(acr_redis::RespVal::RespNull, next))
-                        } else {
-                            err("protocol: non-empty RESP3 null frame")
-                        }
-                    } else if (prefix == 35) {
-                        if (al_wrap((cr - lstart)) == 1) {
-                            let bc = al_at(buf, lstart);
-                            if (bc == 116) {
-                                ok(cons(acr_redis::RespVal::RespBool(true), next))
-                            } else if (bc == 102) {
-                                ok(cons(acr_redis::RespVal::RespBool(None), next))
+                    if ((prefix == 42) || (prefix == 126) || (prefix == 62)) {
+                        let_ok((cnt(parse_resp_len_range(buf, lstart, cr, (prefix == 42))))(), (if ((prefix == 42) && (cnt == -1)) { {
+                            let (done, v, fs, d1): (bool, RespVal, Vec<RespDecFrame>, i64) = deliver_resp_frames(acr_redis::RespVal::RespNull, frames, depth);
+                            if al_truthy(&(done)) {
+                                ok(cons(v, next))
                             } else {
-                                err("protocol: invalid RESP3 boolean (expected t or f)")
+                                decode_resp_loop(buf, n, next, d1, fs)
                             }
-                        } else {
-                            err("protocol: invalid RESP3 boolean (expected t or f)")
-                        }
+                        } } else { (if ((cnt < 0) || (cnt > 65536)) { err((if (prefix == 42) { "limit: RESP array length out of bounds" } else { (if (prefix == 126) { "limit: RESP3 set length out of bounds" } else { "limit: RESP3 push length out of bounds" }) })) } else { (if (cnt == 0) { {
+                            let empty_v = (if (prefix == 42) { acr_redis::RespVal::RespArray(None) } else { (if (prefix == 126) { acr_redis::RespVal::RespSet(None) } else { acr_redis::RespVal::RespPush(None) }) });
+                            let (done, v, fs, d1): (bool, RespVal, Vec<RespDecFrame>, i64) = deliver_resp_frames(empty_v, frames, depth);
+                            if al_truthy(&(done)) {
+                                ok(cons(v, next))
+                            } else {
+                                decode_resp_loop(buf, n, next, d1, fs)
+                            }
+                        } } else { {
+                            let kind = (if (prefix == 42) { 0 } else { (if (prefix == 126) { 1 } else { 2 }) });
+                            decode_resp_loop(buf, n, next, al_wrap((depth + 1)), cons(acr_redis::RespDecFrame::DecSeq(kind, cnt, None), frames))
+                        } }) }) }))
                     } else if (prefix == 37) {
-                        decode_resp_coll(buf, n, lstart, cr, next, depth, "RESP3 map", decode_n_pairs, respmap)
-                    } else if (prefix == 44) {
-                        let_ok((d(parse_resp_double((&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))(), ok(cons(acr_redis::RespVal::RespDouble(d), next)))
-                    } else if (prefix == 40) {
-                        let line = (&buf[lstart..cr] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                        if al_truthy(&(valid_bignum_p(line))) {
-                            ok(cons(acr_redis::RespVal::RespBigNum(line), next))
-                        } else {
-                            err("protocol: invalid RESP3 bignum")
-                        }
-                    } else if (prefix == 33) {
-                        let_ok((blen(parse_resp_len_range(buf, lstart, cr, None)))(p(decode_bulk_payload(buf, n, next, blen))), ok(cons(acr_redis::RespVal::RespBlobError(head(p)), tail(p))))
-                    } else if (prefix == 61) {
-                        let_ok((blen(parse_resp_len_range(buf, lstart, cr, None)))(), if (blen < 4) {
-                            err("protocol: RESP3 verbatim length < 4")
-                        } else {
-                            let_ok((p(decode_bulk_payload(buf, n, next, blen)))(), {
-                                let body = head(p);
-                                if (!(al_at(body, 3) == 58)) {
-                                    err("protocol: RESP3 verbatim missing ':' separator")
-                                } else {
-                                    ok(
-                                        cons(
-                                            acr_redis::RespVal::RespVerbatim(
-                                                (&body[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                                                (&body[4..body.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                                            ),
-                                            tail(p)
-                                        )
-                                    )
-                                }
-                            })
-                        })
-                    } else if (prefix == 126) {
-                        decode_resp_coll(buf, n, lstart, cr, next, depth, "RESP3 set", decode_n_items, respset)
-                    } else if (prefix == 62) {
-                        decode_resp_coll(buf, n, lstart, cr, next, depth, "RESP3 push", decode_n_items, resppush)
+                        let_ok((cnt(parse_resp_len_range(buf, lstart, cr, None)))(), (if ((cnt < 0) || (cnt > 65536)) { err("limit: RESP3 map length out of bounds") } else { (if (cnt == 0) { {
+                            let (done, v, fs, d1): (bool, RespVal, Vec<RespDecFrame>, i64) = deliver_resp_frames(acr_redis::RespVal::RespMap(None), frames, depth);
+                            if al_truthy(&(done)) {
+                                ok(cons(v, next))
+                            } else {
+                                decode_resp_loop(buf, n, next, d1, fs)
+                            }
+                        } } else { decode_resp_loop(buf, n, next, al_wrap((depth + 1)), cons(acr_redis::RespDecFrame::DecMap(cnt, None, None), frames)) }) }))
                     } else if (prefix == 124) {
                         let_ok((cnt(parse_resp_len_range(buf, lstart, cr, None)))(), if ((cnt < 0) || (cnt > 65536)) {
                             err("limit: RESP3 attribute length out of bounds")
                         } else {
-                            let_ok((p(decode_n_pairs(buf, n, next, cnt, al_wrap((depth + 1)), None)))(), decode_resp_depth(buf, n, tail(p), al_wrap((depth + 1))))
+                            decode_resp_loop(buf, n, next, al_wrap((depth + 1)), cons(acr_redis::RespDecFrame::DecAttr(al_wrap((cnt << 1))), frames))
                         })
                     } else {
-                        err("protocol: unknown RESP prefix byte")
+                        let_ok((p(decode_leaf_frame(prefix, buf, n, lstart, cr, next)))(), {
+                            let (done, v, fs, d1): (bool, RespVal, Vec<RespDecFrame>, i64) = deliver_resp_frames(head(p), frames, depth);
+                            if al_truthy(&(done)) {
+                                ok(cons(v, tail(p)))
+                            } else {
+                                decode_resp_loop(buf, n, tail(p), d1, fs)
+                            }
+                        })
                     }
                 })
             }
         }
+    }
+
+    /// Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard in O(1) call stack.
+    // local
+    fn decode_resp_depth(buf: String, n: i64, pos: i64, depth: i64) -> Result<(RespVal, i64), String> {
+        decode_resp_loop(buf, n, pos, depth, None)
     }
 
     /// Decode one RESP3/RESP2 frame starting at pos, returning (Ok (cons RespVal next-pos)).

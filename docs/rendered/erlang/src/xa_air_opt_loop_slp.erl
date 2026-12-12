@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 194 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 217 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_lv_u_rel/2, xa_air_opt_lv_u_xside/3, xa_air_opt_lv_u_guard/2, xa_air_opt_lv_u_disj_p/3, xa_air_opt_lv_u_rec/3, xa_air_opt_lv_u_iv/3, xa_air_opt_lv_u_res/3, xa_air_opt_lv_u_lenld_p/3, xa_air_opt_lv_u_class/3, xa_air_opt_lv_u_ws/3, xa_air_opt_lv_u_inst/4, xa_air_opt_lv_u_insts/5, xa_air_opt_lv_u_chk/3, xa_air_opt_lv_u_next/4, xa_air_opt_lv_u_bind/3, xa_air_opt_lv_u_args/4, xa_air_opt_lv_u_walk/6, xa_air_opt_lv_u_run/5, xa_air_opt_lv_u_hinv/5, xa_air_opt_lv_ev/6, xa_air_opt_lv_ev_var/6, xa_air_opt_lv_ev_ins/6, xa_air_opt_lv_ev_args/10, xa_air_opt_lv_ev_factor/3, xa_air_opt_lv_ev_op/10, xa_air_opt_lv_u_noflags/4, xa_air_opt_lv_sk/3, xa_air_opt_lv_sks/4, xa_air_opt_lv_small/1, xa_air_opt_lv_u_bkey/2, xa_air_opt_lv_u_bgroups/4, xa_air_opt_lv_u_bidx/7, xa_air_opt_lv_u_bconds/8, xa_air_opt_lv_u_ults/5, xa_air_opt_lv_u_wchks/5, xa_air_opt_lv_u_hoist/7, xa_air_opt_lv_cn/3, xa_air_opt_lv_cn_var/3, xa_air_opt_lv_cn_comb/3, xa_air_opt_lv_cn_sar/2, xa_air_opt_lv_m8_p/2, xa_air_opt_lv_bpos/3, xa_air_opt_lv_mem/2, xa_air_opt_lv_vt/5, xa_air_opt_lv_vt_op/5, xa_air_opt_lv_vt_eq/3, xa_air_opt_lv_vt_leaves/3, xa_air_opt_lv_slp_ents/3, xa_air_opt_lv_slp_min/2, xa_air_opt_lv_slp_lanes/6, xa_air_opt_lv_slp_trees/9, xa_air_opt_lv_slp_unwritten_p/3, xa_air_opt_lv_ms_same_p/5, xa_air_opt_lv_pair_plus_/3, xa_air_opt_lv_ms_x/6, xa_air_opt_lv_ms_alias/10, xa_air_opt_lv_ms_gpairs/3, xa_air_opt_lv_ms_trees/2, xa_air_opt_lv_ms_ld_p/2, xa_air_opt_lv_ms_early/3, xa_air_opt_lv_nn_scan/2, xa_air_opt_lv_ms_plan/8, xa_air_opt_lv_slp_idx_key/3, xa_air_opt_lv_slp_chk/4, xa_air_opt_lv_slp_st_chk_p/4, xa_air_opt_lv_mem_op_p/2, xa_air_opt_lv_slp_part/3, xa_air_opt_lv_slp_part_out/3, xa_air_opt_lv_slp_gbuild/5, xa_air_opt_lv_slp_plan/2, xa_air_opt_lv_sv_boff/7, xa_air_opt_lv_sv/8, xa_air_opt_lv_sv_op/8, xa_air_opt_lv_sv_fmsub/8, xa_air_opt_lv_sv_comm_p/5, xa_air_opt_lv_sv_rebc/6, xa_air_opt_lv_slp_keep/3, xa_air_opt_lv_uses_any_p/2, xa_air_opt_lv_put_ds/2, xa_air_opt_lv_slp_pre/8, xa_air_opt_lv_slp_groups/9, xa_air_opt_lv_slp_gk/10, xa_air_opt_lv_slp_stores/5, xa_air_opt_lv_u_addk/1, xa_air_opt_lv_u_fold_idx/5, xa_air_opt_lv_u_items/2, xa_air_opt_lv_u_fold/3, xa_air_opt_lv_u_body/8, xa_air_opt_lv_u_sink/2, xa_air_opt_lv_u_sink_names/2, xa_air_opt_lv_u_sink_scan/4, xa_air_opt_lv_u_sink_op_p/1, xa_air_opt_lv_u_sink_pick/4, xa_air_opt_lv_u_d1/5, xa_air_opt_lv_u_route/5, xa_air_opt_lv_u_routes/7, xa_air_opt_lv_u_rsel/8, xa_air_opt_lv_u_env_plus_/3, xa_air_opt_lv_u_pfx/7, xa_air_opt_lv_u_d2/8, xa_air_opt_lv_u_build/9, xa_air_opt_lv_slp_nn/6, xa_air_opt_lv_u_arm/15, xa_air_opt_lv_u_dual_names/3, xa_air_opt_lv_u_dual/10, xa_air_opt_lv_u_dual_asm/10, xa_air_opt_lv_mark_wfh/1, xa_air_opt_lv_u_has_w_p/1, xa_air_opt_lv_u_slp/9, xa_air_opt_lv_w4_plan/1, xa_air_opt_lv_w4_ety_p/2, xa_air_opt_lv_w4_ops_p/2, xa_air_opt_lv_w4_gs_p/2, xa_air_opt_lv_press_ok_p/6, xa_air_opt_lv_press/4, xa_air_opt_lv_press_gvn/6, xa_air_opt_lv_press_scan/7, xa_air_opt_lv_press_live_p/2, xa_air_opt_lv_press_use/6, xa_air_opt_lv_press_kill/2, xa_air_opt_lv_ps_set/3, xa_air_opt_lv_press_dnames/2, xa_air_opt_lv_press_defs/4, xa_air_opt_lv_press_ds/2, xa_air_opt_lv_press_of/5, xa_air_opt_lv_press_cls/1, xa_air_opt_lv_dv/4, xa_air_opt_lv_dv1/4, xa_air_opt_lv_dv2/4, xa_air_opt_lv_s_gbuild/8, xa_air_opt_lv_s_plan/4, xa_air_opt_lv_s_try/4, xa_air_opt_lv_u_facc_p/4, xa_air_opt_lv_u_try/3, xa_air_opt_lv_st_ptr_src/0, xa_air_opt_lv_st_warm/3, xa_air_opt_lv_st_wrem/0, xa_air_opt_lv_st_w4/0, xa_air_opt_lv_st_ms_fn/2, xa_air_opt_lv_st_bc_fn/3, xa_air_opt_lv_st_mw2/0, xa_air_opt_lv_st_ms_src/0, xa_air_opt_lv_st_bc_scan/6, xa_air_opt_lv_st_comm_n/2, xa_air_opt_lv_st_unforced/2, xa_air_opt_lv_st_stripped/2, xa_air_opt_lv_st_dual_ok/4, xa_air_opt_lv_st_unforce_ok/2, xa_air_opt_lv_selftest/0, xa_air_opt_loop_ffi_cold_p/2, xa_air_opt_loop_ffi_check/4, xa_air_opt_loop_ffi_checks/5, xa_air_opt_loop_ffi_fmap/2, xa_air_opt_loop_ffi_force/4, xa_air_opt_loop_ffi_conds/8, xa_air_opt_lv_id_fwd_p/3, xa_air_opt_lv_any_tramp_p/3, xa_air_opt_lv_id_tramps/8, xa_air_opt_lv_tramp_tgt/4, xa_air_opt_lv_tramp_res/3, xa_air_opt_lv_tramp_rw/5, xa_air_opt_lv_id_tramp_fn/1, xa_air_opt_lv_st_mbce_ok/0]).
+-export([xa_air_opt_lv_u_rel/2, xa_air_opt_lv_u_xside/3, xa_air_opt_lv_u_guard/2, xa_air_opt_lv_u_disj_p/3, xa_air_opt_lv_u_rec/3, xa_air_opt_lv_u_iv/3, xa_air_opt_lv_u_res/3, xa_air_opt_lv_u_lenld_p/3, xa_air_opt_lv_u_class/3, xa_air_opt_lv_u_ws/3, xa_air_opt_lv_u_inst/4, xa_air_opt_lv_u_insts/5, xa_air_opt_lv_u_chk/3, xa_air_opt_lv_u_next/4, xa_air_opt_lv_u_bind/3, xa_air_opt_lv_u_args/4, xa_air_opt_lv_u_walk/6, xa_air_opt_lv_u_run/5, xa_air_opt_lv_u_hinv/5, xa_air_opt_lv_ev/6, xa_air_opt_lv_ev_var/6, xa_air_opt_lv_ev_ins/6, xa_air_opt_lv_ev_args/10, xa_air_opt_lv_ev_factor/3, xa_air_opt_lv_ev_op/10, xa_air_opt_lv_u_noflags/4, xa_air_opt_lv_sk/3, xa_air_opt_lv_sks/4, xa_air_opt_lv_small/1, xa_air_opt_lv_u_bkey/2, xa_air_opt_lv_u_bgroups/4, xa_air_opt_lv_u_bidx/7, xa_air_opt_lv_u_bconds/8, xa_air_opt_lv_u_ults/5, xa_air_opt_lv_u_wchks/5, xa_air_opt_lv_u_hoist/7, xa_air_opt_lv_cn/3, xa_air_opt_lv_cn_var/3, xa_air_opt_lv_cn_comb/3, xa_air_opt_lv_cn_sar/2, xa_air_opt_lv_m8_p/2, xa_air_opt_lv_bpos/3, xa_air_opt_lv_mem/2, xa_air_opt_lv_vt/5, xa_air_opt_lv_vt_op/5, xa_air_opt_lv_vt_eq/3, xa_air_opt_lv_vt_leaves/3, xa_air_opt_lv_slp_ents/3, xa_air_opt_lv_slp_min/2, xa_air_opt_lv_slp_lanes/6, xa_air_opt_lv_slp_trees/9, xa_air_opt_lv_slp_unwritten_p/3, xa_air_opt_lv_ms_same_p/5, xa_air_opt_lv_pair_plus_/3, xa_air_opt_lv_ms_x/7, xa_air_opt_lv_ms_alias/11, xa_air_opt_lv_ms_gpairs/3, xa_air_opt_lv_ms_trees/2, xa_air_opt_lv_ms_ld_p/2, xa_air_opt_lv_ms_early/3, xa_air_opt_lv_nn_scan/2, xa_air_opt_lv_ms_plan/8, xa_air_opt_lv_slp_idx_key/3, xa_air_opt_lv_slp_chk/4, xa_air_opt_lv_slp_st_chk_p/4, xa_air_opt_lv_mem_op_p/2, xa_air_opt_lv_slp_part/3, xa_air_opt_lv_slp_part_out/3, xa_air_opt_lv_slp_gbuild/5, xa_air_opt_lv_slp_plan/2, xa_air_opt_lv_sv_boff/7, xa_air_opt_lv_sv/8, xa_air_opt_lv_sv_op/8, xa_air_opt_lv_sv_fmsub/8, xa_air_opt_lv_sv_comm_p/5, xa_air_opt_lv_sv_rebc/6, xa_air_opt_lv_slp_keep/3, xa_air_opt_lv_uses_any_p/2, xa_air_opt_lv_put_ds/2, xa_air_opt_lv_slp_pre/9, xa_air_opt_lv_slp_groups/9, xa_air_opt_lv_slp_gk/10, xa_air_opt_lv_slp_stores/5, xa_air_opt_lv_u_addk/1, xa_air_opt_lv_u_fold_idx/5, xa_air_opt_lv_u_items/2, xa_air_opt_lv_u_fold/3, xa_air_opt_lv_u_body/8, xa_air_opt_lv_u_sink/2, xa_air_opt_lv_u_sink_names/2, xa_air_opt_lv_u_sink_scan/4, xa_air_opt_lv_u_sink_op_p/1, xa_air_opt_lv_u_sink_pick/4, xa_air_opt_lv_u_d1/5, xa_air_opt_lv_u_route/5, xa_air_opt_lv_u_routes/7, xa_air_opt_lv_u_rsel/8, xa_air_opt_lv_u_env_plus_/3, xa_air_opt_lv_u_pfx/7, xa_air_opt_lv_u_d2/8, xa_air_opt_lv_u_build/9, xa_air_opt_lv_slp_nn/6, xa_air_opt_lv_u_arm/15, xa_air_opt_lv_u_dual_names/3, xa_air_opt_lv_u_dual/10, xa_air_opt_lv_u_dual_asm/10, xa_air_opt_lv_mark_wfh/1, xa_air_opt_lv_u_has_w_p/1, xa_air_opt_lv_u_slp/9, xa_air_opt_lv_w4_plan/1, xa_air_opt_lv_w4_ety_p/2, xa_air_opt_lv_w4_ops_p/2, xa_air_opt_lv_w4_gs_p/2, xa_air_opt_lv_press_ok_p/6, xa_air_opt_lv_press/4, xa_air_opt_lv_press_gvn/6, xa_air_opt_lv_press_scan/7, xa_air_opt_lv_press_live_p/2, xa_air_opt_lv_press_use/6, xa_air_opt_lv_press_kill/2, xa_air_opt_lv_ps_set/3, xa_air_opt_lv_press_dnames/2, xa_air_opt_lv_press_defs/4, xa_air_opt_lv_press_ds/2, xa_air_opt_lv_press_of/5, xa_air_opt_lv_press_cls/1, xa_air_opt_lv_dv/4, xa_air_opt_lv_dv1/4, xa_air_opt_lv_dv2/4, xa_air_opt_lv_s_gbuild/8, xa_air_opt_lv_s_plan/4, xa_air_opt_lv_s_try/4, xa_air_opt_lv_u_facc_p/4, xa_air_opt_lv_u_try/3, xa_air_opt_lv_st_ptr_src/0, xa_air_opt_lv_st_warm/3, xa_air_opt_lv_st_wrem/0, xa_air_opt_lv_st_w4/0, xa_air_opt_lv_st_ms_fn/2, xa_air_opt_lv_st_bc_fn/3, xa_air_opt_lv_st_mw2/0, xa_air_opt_lv_st_ms_src/0, xa_air_opt_lv_st_bc_scan/6, xa_air_opt_lv_st_comm_n/2, xa_air_opt_lv_st_unforced/2, xa_air_opt_lv_st_stripped/2, xa_air_opt_lv_st_dual_ok/4, xa_air_opt_lv_st_unforce_ok/2, xa_air_opt_lv_selftest/0, xa_air_opt_loop_ffi_cold_p/2, xa_air_opt_loop_ffi_check/4, xa_air_opt_loop_ffi_checks/5, xa_air_opt_loop_ffi_fmap/2, xa_air_opt_loop_ffi_force/4, xa_air_opt_loop_ffi_conds/8, xa_air_opt_lv_id_fwd_p/3, xa_air_opt_lv_any_tramp_p/3, xa_air_opt_lv_id_tramps/8, xa_air_opt_lv_tramp_tgt/4, xa_air_opt_lv_tramp_res/3, xa_air_opt_lv_tramp_rw/5, xa_air_opt_lv_id_tramp_fn/1, xa_air_opt_lv_st_mbce_ok/0, xa_air_opt_lv_try_f64_red/4]).
 
 %% Normalized relation (rel . t-on-true) of a header comparison `cop` read as `A rel B` with A its first operand, or
 %% its second when `swapped` (`(l.lt B A)` is `not (A <= B)`); nil for any other opcode.
@@ -31,9 +31,7 @@ xa_air_opt_lv_u_rel(Cop, Swapped) ->
         end
     end.
 
-%% IV side of a guard operand: (pidx pname tagged c x) when `a` is the raw IV X of a header parameter of `h` (the
-%% `l.val.bits` of a `fix` val, or an `i64` parameter itself) that some latch changes, plus a constant 0 <= c < 2^20
-%% (a multiple of 8 when tagged), else nil.
+%% IV side of a guard operand.
 xa_air_opt_lv_u_xside(A, H, Fx) ->
     Op = xa_air_opt_loop_def_op(A, Fx),
     Aa = case (Op =:= "l.add") of
@@ -195,10 +193,7 @@ xa_air_opt_lv_u_disj_p(Bids, H, Other) ->
         end
     end.
 
-%% Virtual canonical loop #(h body bids latch pre hname la pa) of the main arm of two-latch header `h` with guard `g`
-%% (la: the main latch's raw edge arguments until the hot-path walk resolves them): body is `h` plus the blocks that
-%% reach the main latch, which must miss E, share no block but `h` with the remainder arm's body, enter T from `h`
-%% only and head no other loop. Returns 'entry for an entry-block header without a preheader, or nil.
+%% Virtual canonical loop #(h body bids latch pre hname la pa) of the main arm of two-latch header `h` with guard.
 xa_air_opt_lv_u_rec(H, G, Fx) ->
     Blocks = al_at(Fx, 0),
     PredsM = al_at(Fx, 3),
@@ -293,10 +288,7 @@ xa_air_opt_lv_u_rec(H, G, Fx) ->
         end
     end.
 
-%% IV record #(pidx pname pval x l step t-ref e-ref 'add nil nil nil k span) of a two-latch main arm, whose latch must
-%% pass `X + step` for the IV; k = max(step, c, or c + one unit for 'lt) is the distance the vector guard `X <= L - k`
-%% keeps below L, so every vector iteration satisfies the original guard, and span (0 here) the extra IV distance a
-%% vector iteration covers beyond X. Else nil.
+%% IV record #(pidx pname pval x l step t-ref e-ref 'add nil nil nil k span) of a two-latch main arm, whose latch.
 xa_air_opt_lv_u_iv(Lp, G, Fx) ->
     Pidx = al_at(G, 2),
     Pval = al_at(G, 4),
@@ -343,29 +335,38 @@ xa_air_opt_lv_u_res(A, Pb, D) ->
         false -> A
     end.
 
-%% True when `(l.load (type i64) V (i off))` reads the immutable length word of the packed vector (off 3) or string
-%% (off 6) that V names through the hot-path bindings.
-xa_air_opt_lv_u_lenld_p(Args, Pb, Fx) ->
+%% True when `(l.load (type f64|f32) V (i off))` reads an immutable constant datum (`(h.const (data ...))`) at off >= 0.
+% local
+xa_air_opt_lv_u_constld_p(Args, Pb, Fx) ->
     case (xa_list_len(Args) =:= 3) of
         true ->
             case al_pairp(al_nth(0, Args)) of
                 true ->
                     case (al_car(al_nth(0, Args)) =:= 'imm-type') of
                         true ->
-                            case (al_str(al_nth(1, al_nth(0, Args))) =:= "i64") of
+                            case al_truthy(begin
+                                Ty = al_str(al_nth(1, al_nth(0, Args))),
+                                ((Ty =:= "f64") orelse (Ty =:= "f32"))
+                            end) of
                                 true ->
                                     begin
                                         V = xa_air_opt_lv_u_res(al_nth(1, Args), Pb, 0),
-                                        F = case al_truthy(xa_air_opt_licm_var_p(V)) of
-                                            true -> xa_air_opt_licm_facts_of(al_nth(1, V), al_at(Fx, 2));
+                                        Off = xa_air_opt_loop_imm(al_nth(2, Args)),
+                                        Dins = case al_truthy(xa_air_opt_licm_var_p(V)) of
+                                            true -> xa_air_opt_loop_def(al_nth(1, V), Fx);
                                             false -> nil
                                         end,
-                                        Off = xa_air_opt_loop_imm(al_nth(2, Args)),
-                                        case case (Off =:= 3) of true -> xa_air_opt_licm_pvec_kind_p(F); false -> nil end of
-                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                            _ ->
-                                                case (Off =:= 6) of true -> xa_air_opt_loop_kind_p(F, "string"); false -> nil end
-                                        end
+                                        Da = case ((not (Dins =:= nil orelse Dins =:= [])) andalso
+                                            (xa_air_opt_licm_opstr(xa_air_inst_op(Dins)) =:= "h.const")) of
+                                            true -> xa_air_inst_args(Dins);
+                                            false -> nil
+                                        end,
+                                        (is_number(Off) andalso
+                                            (Off >= 0) andalso
+                                            (is_list(Da) andalso Da =/= []) andalso
+                                            al_null(al_cdr(Da)) andalso
+                                            al_pairp(al_car(Da)) andalso
+                                            (al_car(al_car(Da)) =:= 'imm-data'))
                                     end;
                                 false -> nil
                             end;
@@ -376,9 +377,43 @@ xa_air_opt_lv_u_lenld_p(Args, Pb, Fx) ->
         false -> nil
     end.
 
-%% Walk class of a main-arm instruction: 'emit (pure op, comparison or length word), 'ld (`l.loadx`), 'st (`l.storex`
-%% of a raw element), 'wr (`rt_w1d_vec_writable` probe), 'sb (sandbox TC read), or nil (calls, allocations and other
-%% memory or region ops end the walk).
+%% True when `(l.load (type T) V (i off))` reads an immutable packed-vector/string length word or constant float datum.
+xa_air_opt_lv_u_lenld_p(Args, Pb, Fx) ->
+    case xa_air_opt_lv_u_constld_p(Args, Pb, Fx) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (xa_list_len(Args) =:= 3) of
+                true ->
+                    case al_pairp(al_nth(0, Args)) of
+                        true ->
+                            case (al_car(al_nth(0, Args)) =:= 'imm-type') of
+                                true ->
+                                    case (al_str(al_nth(1, al_nth(0, Args))) =:= "i64") of
+                                        true ->
+                                            begin
+                                                V = xa_air_opt_lv_u_res(al_nth(1, Args), Pb, 0),
+                                                F = case al_truthy(xa_air_opt_licm_var_p(V)) of
+                                                    true -> xa_air_opt_licm_facts_of(al_nth(1, V), al_at(Fx, 2));
+                                                    false -> nil
+                                                end,
+                                                Off = xa_air_opt_loop_imm(al_nth(2, Args)),
+                                                case case (Off =:= 3) of true -> xa_air_opt_licm_pvec_kind_p(F); false -> nil end of
+                                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                    _ ->
+                                                        case (Off =:= 6) of true -> xa_air_opt_loop_kind_p(F, "string"); false -> nil end
+                                                end
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Walk class of a main-arm instruction.
 xa_air_opt_lv_u_class(Ins, Pb, Fx) ->
     Op = xa_air_opt_licm_opstr(xa_air_inst_op(Ins)),
     Args = xa_air_inst_args(Ins),
@@ -463,9 +498,7 @@ xa_air_opt_lv_u_ws(Ws, I, V) ->
         end
     ]).
 
-%% Appends main-arm instruction `ins` of class `cls` to the walk state: renamed into the trace items as `(cls . inst)`
-%% (loads and stores also recorded by position), or dropped with its result bound to a passing constant ('wr -> 1,
-%% 'sb -> 0).
+%% Appends main-arm instruction `ins` of class `cls` to the walk state.
 xa_air_opt_lv_u_inst(Ins, Cls, Ws, Fx) ->
     Ds = xa_air_inst_dsts(Ins),
     case ((Cls =:= wr) orelse (Cls =:= sb)) of
@@ -515,7 +548,7 @@ xa_air_opt_lv_u_inst(Ins, Cls, Ws, Fx) ->
         ])
     end.
 
-%% Appends the instructions insts[i..n) of one hot-path block to the walk state: returns it or nil.
+%% Appends the instructions.
 % -spec xa_air_opt_lv_u_insts(any(), integer(), integer(), any(), any()) -> any().
 xa_air_opt_lv_u_insts(Insts, I, N, Ws, Fx) ->
     case (I >= N) of
@@ -620,7 +653,7 @@ xa_air_opt_lv_u_pwf_ok_p(Bid, Fnm, Pb, Fx, Steps) ->
             end
     end.
 
-%% True when every instruction in `insts[i..n)` of a PWF check block is pure, sandbox load, or writability probe.
+%% True when every instruction.
 % local
 % -spec xa_air_opt_lv_u_pwf_insts_p(any(), integer(), integer(), any(), any()) -> any().
 xa_air_opt_lv_u_pwf_insts_p(Insts, I, N, Pb, Fx) ->
@@ -634,9 +667,7 @@ xa_air_opt_lv_u_pwf_insts_p(Insts, I, N, Pb, Fx) ->
             end
     end.
 
-%% Check record of hot-path branch condition `c`: ('b I N) for `(l.ult I N)`, ('w D) for `(l.ne W 0)` with W the
-%% `rt_w1d_vec_writable` probe of `D - 5` raw bits, ('s) for `(l.ne S 2)` with S the sandbox TC slot, ('r32-lo X) /
-%% ('r32-hi X) / ('r8 X) for packed setter value-range guards, or nil.
+%% Check record of hot-path branch condition `c`.
 xa_air_opt_lv_u_chk(C, Pb, Fx) ->
     Cop = xa_air_opt_loop_def_op(C, Fx),
     Ca = xa_air_opt_loop_def_args(C, Fx),
@@ -697,9 +728,7 @@ xa_air_opt_lv_u_chk(C, Pb, Fx) ->
         end
     end.
 
-%% Hot-path successor of main-arm block `blk`: (ref . check) with check nil for a `jump` or a PWF `pwf == 0` guard
-%% (following the check chain so `chks` records its sandbox/writability probes), or the check record of a `br` whose
-%% false arm is a cold block (xa-air-opt-lv-u-chk); nil for any other terminator.
+%% Hot-path successor of main-arm block `blk`.
 xa_air_opt_lv_u_next(Blk, Pb, Pwfm, Fx) ->
     Term = xa_air_blk_term(Blk),
     Op = case (Term =:= nil orelse Term =:= []) of
@@ -799,8 +828,8 @@ xa_air_opt_lv_u_args(As, Ws, Ren, Acc) ->
             )
     end.
 
-%% Walks the hot path of the main arm from block `b` up to the main latch's jump to the header (at most 160 blocks
-%% and 400 instructions): returns the final state carrying the resolved and renamed latch arguments, or nil.
+%% Walks the hot path of the main arm from block `b` up to the main latch's jump to the header (at most 160 blocks and
+%% 400 instructions): returns the final state carrying the resolved and renamed latch arguments, or nil.
 % -spec xa_air_opt_lv_u_walk(integer(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_lv_u_walk(B, Ws, Lp, Pwfm, Fx, Steps) ->
     case ((Steps > 160) orelse
@@ -904,12 +933,7 @@ xa_air_opt_lv_u_hinv(Hps, La, K, Pidx, M) ->
         end
     end.
 
-%% Materializes main-arm operand `a` in the dispatch (context #(lp fx am pb ivname tagged hinv)) with the raw IV bits
-%% `xv` (nil when the IV may not occur): pure ops and length words over invariants are re-emitted, and an op with one
-%% IV-dependent operand is `l.add`/`l.sub` (flagged `.ovf`), `l.sar` by a constant or `l.shl`/`l.mul` by a small
-%% constant (flagged `l.mul.ovf`), so between two flag-free endpoints the value is exact and monotone in the IV.
-%% Results are memoized by name (IV-dependent ones per endpoint, their flags reported once). Returns
-%% (list opnd ms flags dep) or nil.
+%% Materializes main-arm operand `a` in the dispatch (context #(lp fx am pb ivname tagged hinv)) with the raw IV.
 % -spec xa_air_opt_lv_ev(any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_lv_ev(A, Cx, Xv, Ms, Flags, D) ->
     R = xa_air_opt_lv_u_res(A, al_at(Cx, 3), 0),
@@ -919,7 +943,7 @@ xa_air_opt_lv_ev(A, Cx, Xv, Ms, Flags, D) ->
     end,
     case (not al_truthy(xa_air_opt_licm_var_p(R))) of
         true -> [R, Ms, Flags, nil];
-        false -> case (D > 16) of
+        false -> case (D > 20) of
             true -> nil;
             false -> case maps:is_key(al_nth(1, R), al_at(Ms, 2)) of
                 true -> [maps:get(al_nth(1, R), al_at(Ms, 2), nil), Ms, Flags, nil];
@@ -1065,9 +1089,7 @@ xa_air_opt_lv_ev_factor(Op, Ops, Dpos) ->
         end
     end.
 
-%% Emits one evaluated instruction for xa-air-opt-lv-ev: with no IV-dependent operand `op` itself (memoized under
-%% `dn`); with one, `l.add`/`l.sub` as flagged `.ovf` forms, `l.sar` by a constant as is, and a constant `l.shl`/`l.mul`
-%% as a flagged `l.mul.ovf` (memoized under the endpoint key `dkey`). Returns (list opnd ms flags dep) or nil.
+%% Emits one evaluated instruction for xa-air-opt-lv-ev.
 % -spec xa_air_opt_lv_ev_op(any(), any(), any(), any(), any(), any(), integer(), integer(), any(), any()) -> any().
 xa_air_opt_lv_ev_op(Op, Dn, Dty, Ops, Ms, Flags, Ndep, Dpos, Dkey, Fx) ->
     Fac = case (Ndep =:= 1) of
@@ -1138,8 +1160,7 @@ xa_air_opt_lv_u_noflags(Fs, Ms, Fx, Conds) ->
     end.
 
 %% Structural key of main-arm operand `a`: immediates as is, outside values and parameters by name, pure ops and
-%% length words of the main arm as (op keys...), anything else by name. Equal keys compute equal values (the ops are
-%% deterministic functions of equal leaves), unlike the normalized forms of xa-air-opt-lv-cn.
+%% length words of the main arm as (op keys...), anything else by name.
 % -spec xa_air_opt_lv_sk(any(), any(), integer()) -> any().
 xa_air_opt_lv_sk(A, Cx, D) ->
     R = xa_air_opt_lv_u_res(A, al_at(Cx, 3), 0),
@@ -1184,8 +1205,7 @@ xa_air_opt_lv_small(C) ->
         false -> nil
     end.
 
-%% Group record (key base s c n) of bounds check ('b I N): I is `base + c`, `base - c` (|c| < 2^20) or the plain
-%% operand base (c = 0), optionally untagged by `(l.sar _ 3)` (s = t); key joins the structural keys of base and N with s.
+%% Group record (key base s c n) of bounds check ('b I N).
 xa_air_opt_lv_u_bkey(Ck, Cx) ->
     R = xa_air_opt_lv_u_res(al_nth(1, Ck), al_at(Cx, 3), 0),
     Fx = al_at(Cx, 1),
@@ -1227,8 +1247,8 @@ xa_air_opt_lv_u_bkey(Ck, Cx) ->
         al_nth(2, Ck)
     ].
 
-%% Groups the bounds checks of `chks` by key: returns (groups . keys) with groups mapping a key to (base s n cmin cmax)
-%% and keys in first-seen order.
+%% Groups the bounds checks of `chks` by key: returns (groups . keys) with groups mapping a key to (base s n cmin
+%% cmax) and keys in first-seen order.
 xa_air_opt_lv_u_bgroups(Chks, Cx, Gm, Keys) ->
     case (Chks =:= nil orelse Chks =:= []) of
         true -> al_cons(Gm, Keys);
@@ -1269,8 +1289,8 @@ xa_air_opt_lv_u_bgroups(Chks, Cx, Gm, Keys) ->
         end
     end.
 
-%% Index `base + c` (a plain wrapping add, as in the trace), untagged when `s`, at IV bits `xv`: returns
-%% (list opnd ms flags dep) or nil. The base itself is evaluated with flag-checked arithmetic.
+%% Index `base + c` (a plain wrapping add, as in the trace), untagged when `s`, at IV bits `xv`: returns (list opnd ms
+%% flags dep) or nil. The base itself is evaluated with flag-checked arithmetic.
 % -spec xa_air_opt_lv_u_bidx(any(), any(), integer(), any(), any(), any(), any()) -> any().
 xa_air_opt_lv_u_bidx(Base, S, C, Cx, Xv, Ms, Flags) ->
     Fx = al_at(Cx, 1),
@@ -1287,12 +1307,7 @@ xa_air_opt_lv_u_bidx(Base, S, C, Cx, Xv, Ms, Flags) ->
             [al_car(E_1), al_cdr(E_1), al_nth(2, Ra), al_nth(3, Ra)]
     end.
 
-%% Dispatch conditions of the bounds-check groups `keys` of `gm`, each with N invariant and below 2^58: the group's
-%% least and greatest offsets c are applied to its base B, which is evaluated with flag-checked arithmetic at IV bits
-%% `x0` and `xl` (exact and monotone in between). B + c below N (unsigned) at the corners that bound the group (two when
-%% the IV direction of B is known, all four otherwise) proves every member in range at every IV value in between: a
-%% wrapped `B + c` (|c| < 2^20) or its untagging would be at least 2^58 as an unsigned value. Returns
-%% (list conds ms flags) or nil.
+%% Dispatch conditions of the bounds-check groups `keys` of `gm`, each with N invariant and below 2^58.
 xa_air_opt_lv_u_bconds(Keys, Gm, Cx, X0, Xl, Ms, Conds, Flags) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> [Conds, Ms, Flags];
@@ -1442,8 +1457,7 @@ xa_air_opt_lv_u_wchks(Chks, Cx, Ms, Conds, Seen) ->
             end
     end.
 
-%% Tail-recursive worklist proof that every `(opnd tag-p depth)` item in `wl` stays inside signed `i32` (`is-u8 = nil`)
-%% or unsigned `u8` (`is-u8 = t`) once each returned `(inv-op . tag-p)` scalar leaf is range-checked: `(t . scs)` or nil.
+%% Tail-recursive worklist proof that every `(opnd tag-p depth)` item in `wl` stays inside signed `i32`.
 % local
 xa_air_opt_lv_in_range_p(Wl, IsU8, Cx, Lds, Acc) ->
     case (Wl =:= nil orelse Wl =:= []) of
@@ -1595,8 +1609,8 @@ end ++ al_str(Sc)),
             end
     end.
 
-%% Hoist or statically discharge every `'r32-lo`/`'r32-hi`/`'r8` value-range check in `chks` (SLP plans only):
-%% returns `(conds . ms)` or nil.
+%% Hoist or statically discharge every `'r32-lo`/`'r32-hi`/`'r8` value-range check in `chks` (SLP plans only): returns
+%% `(conds . ms)` or nil.
 % local
 xa_air_opt_lv_u_rchks(Chks, Cx, Lds, SlpP, Ms, Conds, Seen) ->
     case (Chks =:= nil orelse Chks =:= []) of
@@ -1623,9 +1637,7 @@ xa_air_opt_lv_u_rchks(Chks, Cx, Lds, SlpP, Ms, Conds, Seen) ->
             end
     end.
 
-%% Hoists every recorded check of a trace into dispatch conditions: writability probes and the sandbox test first,
-%% then value-range checks (for SLP plans), then the grouped bounds checks with their endpoint overflow flags negated.
-%% Returns (conds . ms) or nil.
+%% Hoists every recorded check of a trace into dispatch conditions.
 xa_air_opt_lv_u_hoist(Chks, Cx, X0, Xl, Ms, Lds, SlpP) ->
     Hw = xa_air_opt_lv_u_wchks(Chks, Cx, Ms, nil, #{}),
     Hr = case (Hw =:= nil orelse Hw =:= []) of
@@ -1655,9 +1667,7 @@ xa_air_opt_lv_u_hoist(Chks, Cx, X0, Xl, Ms, Lds, SlpP) ->
         false -> xa_air_opt_lv_u_noflags(al_nth(2, Hb), al_nth(1, Hb), al_at(Cx, 1), al_nth(0, Hb))
     end.
 
-%% Canonical index form (root . c) of main-arm integer operand `a`, its value being root + c: roots are header
-%% parameters ('hp n), outside values ('o n), opaque trace values ('v n), raw bits ('bits r), exact untagging ('sar r)
-%% of a multiple-of-8 root, and sums or differences ('add r r) / ('sub r r); root nil for a constant. Nil on failure.
+%% Canonical index form (root . c) of main-arm integer operand `a`, its value being root + c.
 % -spec xa_air_opt_lv_cn(any(), any(), integer()) -> any().
 xa_air_opt_lv_cn(A, Cx, D) ->
     R = xa_air_opt_lv_u_res(A, al_at(Cx, 3), 0),
@@ -1746,8 +1756,8 @@ xa_air_opt_lv_cn_comb(X, Y, Sgn) ->
         end
     end.
 
-%% Split of an untagging `(l.sar x 3)` of a canonical form: (('sar r) . c/8) when c is a multiple of 8, since
-%% floor((r + 8k) / 8) = floor(r / 8) + k for the overflow-free indices the dispatch proves; else an opaque root.
+%% Split of an untagging `(l.sar x 3)` of a canonical form: (('sar r) . c/8) when c is a multiple of 8, since floor((r
+%% + 8k) / 8) = floor(r / 8) + k for the overflow-free indices the dispatch proves; else an opaque root.
 xa_air_opt_lv_cn_sar(X, Cx) ->
     case (X =:= nil orelse X =:= []) of
         true -> nil;
@@ -1784,9 +1794,7 @@ xa_air_opt_lv_m8_p(Wl, Cx) ->
             end
     end.
 
-%% Byte position (root . c) of an `l.loadx`/`l.storex` address `base + idx * sc` relative to its base: the index's
-%% canonical form for sc = 1, four times it for sc = 4, and eight times it for sc = 8 (`8 * (r >> 3)` folds to r when r
-%% is a multiple of 8).
+%% Byte position (root . c) of an `l.loadx`/`l.storex` address `base + idx * sc` relative to its base.
 % -spec xa_air_opt_lv_bpos(any(), integer(), any()) -> any().
 xa_air_opt_lv_bpos(Idx, Sc, Cx) ->
     X = xa_air_opt_lv_cn(Idx, Cx, 0),
@@ -1813,10 +1821,7 @@ xa_air_opt_lv_bpos(Idx, Sc, Cx) ->
         end
     end.
 
-%% Fields (ety vterm root cb sc off val idx) of a raw packed-vector `l.loadx`/`l.storex` (`f64`, `i64`, `f32`, `i32`,
-%% or `i8`; `val` nil for a load) whose vector operand is a loop-invariant `val` (a hot-invariant header parameter or an
-%% outside value; never a raw `ptr`, which the dispatch could not untag or probe): cb is the constant part of its byte
-%% position plus the displacement and idx its resolved index operand. Else nil.
+%% Fields (ety vterm root cb sc off val idx) of a raw packed-vector `l.loadx`/`l.storex`.
 xa_air_opt_lv_mem(Ins, Cx) ->
     Args = xa_air_inst_args(Ins),
     St = (xa_air_opt_licm_opstr(xa_air_inst_op(Ins)) =:= "l.storex"),
@@ -1874,8 +1879,8 @@ end),
         false -> nil
     end.
 
-%% Build an `'l` trace-load leaf `(list 'l vterm root cb sc off pos idx load-nm)` for load variable `lnm` of type `ety`,
-%% or nil if `lnm` is not a matching trace load.
+%% Build an `'l` trace-load leaf `(list 'l vterm root cb sc off pos idx load-nm)` for load variable `lnm` of type
+%% `ety`, or nil if `lnm` is not a matching trace load.
 % local
 xa_air_opt_lv_vt_ld(Lnm, Cx, Ety, Lds) ->
     case (not maps:is_key(Lnm, Lds)) of
@@ -2025,8 +2030,7 @@ xa_air_opt_lv_vt_f32(A, Cx, Lds) ->
         end
     end.
 
-%% Value tree inside a peeled `i32` (`is-u8 = nil`) or `i8` (`is-u8 = t`) expression of `i64` ops (`tag-p`: shifted << 3):
-%% trace loads, IV-free scalars (`'ii32`/`'ii8`/`'ii8w`), bitwise `xor`/`and`/`or`, and (under `& 255` for `i8`) `l.add`.
+%% Value tree inside a peeled `i32` (`is-u8 = nil`) or `i8` (`is-u8 = t`) expression of `i64` ops.
 % local
 % -spec xa_air_opt_lv_vt_subint(any(), any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_lv_vt_subint(A, IsU8, TagP, WrapP, Cx, Lds, D) ->
@@ -2164,9 +2168,7 @@ xa_air_opt_lv_vt_int(A, Cx, Ety, Lds) ->
         end
     end.
 
-%% Value tree of lane operand `a` for SLP matching over element type `ety`: ('i a) / ('if32 a) / ('ii32 a tag) /
-%% ('ii8 a tag) / ('ii8w a tag) for an IV-free scalar, ('l vterm root cb sc off pos idx lnm) for a trace load,
-%% ('o vop x y) for a binary op, ('u vop x) for square root, ('f vop x y z) for an already fused op, else nil.
+%% Value tree of lane operand `a` for SLP matching over element type `ety`.
 % -spec xa_air_opt_lv_vt(any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_lv_vt(A, Cx, Ety, Lds, D) ->
     case (Ety =:= "f32") of
@@ -2190,10 +2192,10 @@ xa_air_opt_lv_vt(A, Cx, Ety, Lds, D) ->
             end,
             Inv = case (Ty =:= Ety) of
                 true ->
-                    case (D < 10) of true -> xa_air_opt_lv_vt_inv_p(R, Cx); false -> nil end;
+                    case (D < 18) of true -> xa_air_opt_lv_vt_inv_p(R, Cx); false -> nil end;
                 false -> nil
             end,
-            case ((D > 10) orelse (not (Ty =:= Ety))) of
+            case ((D > 18) orelse (not (Ty =:= Ety))) of
                 true -> nil;
                 false -> case al_truthy(Inv) of
                     true -> [i, R];
@@ -2336,8 +2338,8 @@ xa_air_opt_lv_vt_eq(Wl, L, Eb) ->
             end
     end.
 
-%% Load leaves ('l ...) and invariant leaves of the value trees in worklist `wl` (a unary node's missing
-%% second child is nil and skipped): returns (loads . invs).
+%% Load leaves ('l ...) and invariant leaves of the value trees in worklist `wl` (a unary node's missing second child
+%% is nil and skipped): returns (loads . invs).
 xa_air_opt_lv_vt_leaves(Wl, Lds, Invs) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> al_cons(Lds, Invs);
@@ -2360,8 +2362,7 @@ xa_air_opt_lv_vt_leaves(Wl, Lds, Invs) ->
         end
     end.
 
-%% Store entries `(pos inst ety vterm root cb sc off val idx)` of the trace store records `sts` ((pos . inst) pairs in
-%% trace order, fields of xa-air-opt-lv-mem), or nil when one is not a supported packed store over an invariant vector.
+%% Store entries `(pos inst ety vterm root cb sc off val idx)` of the trace store records `sts`.
 xa_air_opt_lv_slp_ents(Sts, Cx, Acc) ->
     case (Sts =:= nil orelse Sts =:= []) of
         true -> lists:reverse(Acc);
@@ -2436,11 +2437,7 @@ xa_air_opt_lv_slp_unwritten_p(Es, Pos, C) ->
         end
     end.
 
-%% Same-vector screen of load leaf `x` against the lane group `gr` (#(g lanes dterm droot trees es c0 early)) whose
-%% vector it reads, every vector load running before every vector store: the load must use the group's root at a byte
-%% position aligned with its stores (c0 modulo eb) and, in a two-latch trace ('u), read an element no earlier store of
-%% the group wrote; in a single-latch trace ('s, `u` iterations per vector step, one store) the element the store of
-%% iteration t writes is read by iteration t + k only for k outside 1..u-1, and for k = 0 the load comes first.
+%% Same-vector screen of load leaf `x` against the lane group `gr` (#(g lanes dterm droot trees es c0 early)).
 % -spec xa_air_opt_lv_ms_same_p(any(), any(), any(), integer(), integer()) -> any().
 xa_air_opt_lv_ms_same_p(X, Gr, Mode, U, Eb) ->
     E = al_car(al_at(Gr, 5)),
@@ -2452,7 +2449,14 @@ xa_air_opt_lv_ms_same_p(X, Gr, Mode, U, Eb) ->
                 true ->
                     case (Mode =:= u) of
                         true -> xa_air_opt_lv_slp_unwritten_p(al_at(Gr, 5), al_nth(6, X), al_nth(3, X));
-                        false -> (not (((K >= 1) andalso (K < U)) orelse ((K =:= 0) andalso (al_nth(6, X) > al_nth(0, E)))))
+                        false -> case (Mode =:= s2) of
+                            true -> case al_truthy(xa_air_opt_lv_slp_unwritten_p(al_at(Gr, 5), al_nth(6, X), al_nth(3, X))) of
+                                true ->
+                                    (not ((K >= 1) andalso (K < al_wrap((2 * U)))));
+                                false -> nil
+                            end;
+                            false -> (not (((K >= 1) andalso (K < U)) orelse ((K =:= 0) andalso (al_nth(6, X) > al_nth(0, E)))))
+                        end
                     end;
                 false -> nil
             end;
@@ -2467,16 +2471,58 @@ xa_air_opt_lv_pair_plus_(A, B, Ps) ->
         false -> al_cons(al_cons(A, B), Ps)
     end.
 
-%% Load leaf `x` against the lane groups `gs`: a group whose vector it reads must pass xa-air-opt-lv-ms-same-p, every
-%% other group's vector is paired with the load's vector for a dispatch inequality test. Returns the pairs or 'no.
-% -spec xa_air_opt_lv_ms_x(any(), any(), any(), integer(), integer(), any()) -> any().
-xa_air_opt_lv_ms_x(X, Gs, Mode, U, Eb, Ps) ->
+%% Same-vector runtime non-overlap guard record `('noov d-idx d-sc d-off l-idx l-sc l-off wbytes lbef)` for a single-latch
+%% `'s` load `x` reading group `gr`'s vector at a distinct root advancing `eb` bytes/iter; nil when unsupported.
+% local
+% -spec xa_air_opt_lv_ms_noov(any(), any(), integer(), integer()) -> any().
+xa_air_opt_lv_ms_noov(X, Gr, Eb, Vf) ->
+    E = al_car(al_at(Gr, 5)),
+    Wbytes = al_wrap((al_wrap((2 * Vf)) * Eb)),
+    case ((Wbytes > 0) andalso (not al_null(al_nth(9, E))) andalso (not al_null(al_nth(7, X)))) of
+        true ->
+            [
+                noov,
+                al_nth(9, E),
+                al_nth(6, E),
+                al_nth(7, E),
+                al_nth(7, X),
+                al_nth(4, X),
+                al_nth(5, X),
+                Wbytes,
+                (al_nth(6, X) < al_nth(0, E))
+            ];
+        false -> nil
+    end.
+
+%% Load leaf `x` against the lane groups `gs`: a group whose vector it reads must pass xa-air-opt-lv-ms-same-p (or emit
+%% a `'noov` runtime offset guard on `'s`), every other group's vector is paired for a dispatch inequality test.
+% -spec xa_air_opt_lv_ms_x(any(), any(), any(), integer(), integer(), integer(), any()) -> any().
+xa_air_opt_lv_ms_x(X, Gs, Mode, U, Eb, Vf, Ps) ->
     case (Gs =:= nil orelse Gs =:= []) of
         true -> Ps;
         false -> case (al_nth(1, X) =:= al_at(al_car(Gs), 2)) of
             true -> case al_truthy(xa_air_opt_lv_ms_same_p(X, al_car(Gs), Mode, U, Eb)) of
-                true -> xa_air_opt_lv_ms_x(X, al_cdr(Gs), Mode, U, Eb, Ps);
-                false -> no
+                true -> xa_air_opt_lv_ms_x(X, al_cdr(Gs), Mode, U, Eb, Vf, Ps);
+                false -> case (Mode =:= s) of
+                    true -> Nv = xa_air_opt_lv_ms_noov(X, al_car(Gs), Eb, Vf),
+                    case (Nv =:= nil orelse Nv =:= []) of
+                        true -> no;
+                        false ->
+                            xa_air_opt_lv_ms_x(
+                                X,
+                                al_cdr(Gs),
+                                Mode,
+                                U,
+                                Eb,
+                                Vf,
+                                case al_truthy(xa_air_opt_lv_mem_op_p(Nv, Ps)) of
+                                    true -> Ps;
+                                    false -> al_cons(Nv, Ps)
+                                end
+                            )
+                    end;
+                    false -> no
+                end
             end;
             false -> xa_air_opt_lv_ms_x(
                 X,
@@ -2484,26 +2530,28 @@ xa_air_opt_lv_ms_x(X, Gs, Mode, U, Eb, Ps) ->
                 Mode,
                 U,
                 Eb,
+                Vf,
                 xa_air_opt_lv_pair_plus_([var, al_nth(1, al_at(al_car(Gs), 2))], [var, al_nth(1, al_nth(1, X))], Ps)
             )
         end
     end.
 
-%% Alias and coverage screen of the load leaves `ls` against the lane groups `gs` (xa-air-opt-lv-ms-x): in a two-latch
-%% trace every load index must be one a hoisted bounds check proves (`chk` holds the checked index keys), in a
-%% single-latch one every load must advance `eb` bytes per iteration (IV raw step `c`). Returns (positions . pairs) or nil.
-% -spec xa_air_opt_lv_ms_alias(any(), any(), any(), any(), integer(), integer(), integer(), any(), any(), any()) -> any().
-xa_air_opt_lv_ms_alias(Ls, Gs, Mode, Cx, C, U, Eb, Chk, Poss, Ps) ->
+%% Alias and coverage screen of the load leaves `ls` against the lane groups `gs` (xa-air-opt-lv-ms-x).
+% -spec xa_air_opt_lv_ms_alias(any(), any(), any(), any(), integer(), integer(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_opt_lv_ms_alias(Ls, Gs, Mode, Cx, C, U, Eb, Vf, Chk, Poss, Ps) ->
     case (Ls =:= nil orelse Ls =:= []) of
         true -> al_cons(Poss, Ps);
         false ->
             X = al_car(Ls),
             Ok = case (Mode =:= u) of
                 true -> maps:is_key(xa_air_opt_lv_slp_idx_key(al_nth(7, X), al_at(Cx, 3), al_at(Cx, 1)), Chk);
-                false -> (xa_air_opt_lv_dv(al_nth(2, X), Cx, C, 0) =:= Eb)
+                false -> case (Mode =:= s2) of
+                    true -> (xa_air_opt_lv_dv(al_nth(2, X), Cx, C, 0) =:= al_wrap((2 * Eb)));
+                    false -> (xa_air_opt_lv_dv(al_nth(2, X), Cx, C, 0) =:= Eb)
+                end
             end,
             P2 = case al_truthy(Ok) of
-                true -> xa_air_opt_lv_ms_x(X, Gs, Mode, U, Eb, Ps);
+                true -> xa_air_opt_lv_ms_x(X, Gs, Mode, U, Eb, Vf, Ps);
                 false -> no
             end,
             case (P2 =:= no) of
@@ -2517,6 +2565,7 @@ xa_air_opt_lv_ms_alias(Ls, Gs, Mode, Cx, C, U, Eb, Chk, Poss, Ps) ->
                         C,
                         U,
                         Eb,
+                        Vf,
                         Chk,
                         al_put(Poss, al_nth(6, X), true),
                         P2
@@ -2570,8 +2619,8 @@ xa_air_opt_lv_ms_ld_p(Ls, Dterm) ->
         end
     end.
 
-%% Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so its
-%% stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
+%% Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so
+%% its stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
 xa_air_opt_lv_ms_early(Gs, Mode, Acc) ->
     case (Gs =:= nil orelse Gs =:= []) of
         true -> lists:reverse(Acc);
@@ -2598,9 +2647,7 @@ xa_air_opt_lv_ms_early(Gs, Mode, Acc) ->
             )
     end.
 
-%% Invariant first operands (deduplicated) of the `v.add`/`v.mul` nodes of the value trees in worklist `wl`: the body
-%% may commute such a node so its hoisted broadcast is the second operand once the dispatch proves the scalar no NaN
-%% (with at most one NaN operand, IEEE-754 `+` and `*` give the same bits in either order).
+%% Invariant first operands (deduplicated) of the `v.add`/`v.mul` nodes of the value trees in worklist `wl`.
 xa_air_opt_lv_nn_scan(Wl, Acc) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> Acc;
@@ -2627,13 +2674,11 @@ xa_air_opt_lv_nn_scan(Wl, Acc) ->
         end
     end.
 
-%% Plan #(ety u groups pairs invs mode nn) of the lane groups `gs` (nil on failure) whose load leaves pass the alias
-%% and coverage screen (xa-air-opt-lv-ms-alias, `lds` the trace loads) and whose vectors are pairwise distinct: `pairs`
-%% are the vector pairs the dispatch proves unequal, `invs` the invariant leaves it broadcasts and `nn` the `f64`/`f32`
-%% scalars a commuted add or mul needs proven NaN-free (xa-air-opt-lv-nn-scan).
+%% Plan #(ety u groups pairs invs mode nn) of the lane groups `gs` (nil on failure) whose load leaves pass the alias.
 % -spec xa_air_opt_lv_ms_plan(any(), any(), integer(), any(), any(), integer(), any(), any()) -> any().
 xa_air_opt_lv_ms_plan(Gs, Ety, U, Mode, Cx, C, Chk, Lds) ->
     Eb = xa_air_opt_lv_eb(Ety),
+    Vf = xa_air_opt_lv_vf(Ety),
     Ts = case ((Gs =:= nil orelse Gs =:= []) orelse (Eb =< 0)) of
         true -> nil;
         false -> xa_air_opt_lv_ms_trees(Gs, nil)
@@ -2648,7 +2693,7 @@ xa_air_opt_lv_ms_plan(Gs, Ety, U, Mode, Cx, C, Chk, Lds) ->
     end,
     Al = case (Gp =:= no) of
         true -> nil;
-        false -> xa_air_opt_lv_ms_alias(al_car(Lv), Gs, Mode, Cx, C, U, Eb, Chk, #{}, Gp)
+        false -> xa_air_opt_lv_ms_alias(al_car(Lv), Gs, Mode, Cx, C, U, Eb, Vf, Chk, #{}, Gp)
     end,
     case ((Al =:= nil orelse Al =:= []) orelse (not (al_len(al_car(Al)) =:= al_len(Lds)))) of
         true -> nil;
@@ -2718,8 +2763,8 @@ xa_air_opt_lv_mem_op_p(A, Xs) ->
         end
     end.
 
-%% Store entries `es` (in trace order) partitioned by element type, vector, root, scale and displacement into lane-group
-%% candidates, in first-seen order (`keys` reversed), entries in trace order.
+%% Store entries `es` (in trace order) partitioned by element type, vector, root, scale and displacement into
+%% lane-group candidates, in first-seen order (`keys` reversed), entries in trace order.
 xa_air_opt_lv_slp_part(Es, Keys, M) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> xa_air_opt_lv_slp_part_out(Keys, M, nil);
@@ -2743,9 +2788,7 @@ xa_air_opt_lv_slp_part_out(Rk, M, Acc) ->
         false -> xa_air_opt_lv_slp_part_out(al_cdr(Rk), M, al_cons(lists:reverse(maps:get(al_car(Rk), M, nil)), Acc))
     end.
 
-%% Lane groups #(g lanes dterm droot trees es c0 early) of the store partitions `ps` of a two-latch trace: each is
-%% a multiple of `vf` contiguous `eb`-byte lanes of element type `ety` (xa-air-opt-lv-slp-lanes) whose value trees are
-%% isomorphic with loads advancing by lane. Returns the groups in order or nil.
+%% Lane groups #(g lanes dterm droot trees es c0 early) of the store partitions `ps` of a two-latch trace.
 xa_air_opt_lv_slp_gbuild(Ps, Cx, Ety, Lds, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -2784,9 +2827,7 @@ xa_air_opt_lv_slp_gbuild(Ps, Cx, Ety, Lds, Acc) ->
             end
     end.
 
-%% SLP plan (xa-air-opt-lv-ms-plan) of a two-latch trace with walk state `ws`: its stores form one to four lane groups
-%% over distinct vectors (one group per stored vector) of one element type, every store and load index is a hoisted
-%% bounds-check index (so the dispatch proved it overflow-free) and every trace load is a leaf of a value tree. Else nil.
+%% SLP plan (xa-air-opt-lv-ms-plan) of a two-latch trace with walk state `ws`.
 xa_air_opt_lv_slp_plan(Ws, Cx) ->
     Es = xa_air_opt_lv_slp_ents(lists:reverse(al_at(Ws, 4)), Cx, nil),
     Chk = xa_air_opt_lv_slp_chk(al_at(Ws, 5), al_at(Ws, 1), al_at(Cx, 1), #{}),
@@ -2818,55 +2859,113 @@ xa_air_opt_lv_sv_boff(Idx, Sc, Off, Env, Pb, Ms, Fx) ->
     end,
     xa_air_opt_loop_emit(al_cdr(Sh), "lv_bo", "i64", "l.add", [al_car(Sh), ['imm-i', Off]], Fx).
 
-%% Vector value of lane operand `a` for the sub-group that starts at its lane: broadcast invariants from `bm`, a
-%% `v.load` at the renamed byte offset for a trace load, `v.<op>` for a binary op (memoized per sub-group in the
-%% state's memo map). Returns (opnd . ms) or nil.
+%% Rematerializable `f64` constant descriptor `('bc imm-i)` or `('dl imm-data off)` for in-body broadcast, else nil.
+% local
+xa_air_opt_lv_kc_info(Op, Fx) ->
+    Ins = case al_truthy(xa_air_opt_licm_var_p(Op)) of
+        true -> xa_air_opt_loop_def(al_nth(1, Op), Fx);
+        false -> nil
+    end,
+    Iop = case (Ins =:= nil orelse Ins =:= []) of
+        true -> "";
+        false -> xa_air_opt_licm_opstr(xa_air_inst_op(Ins))
+    end,
+    Ia = case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(Ins)
+    end,
+    case ((Iop =:= "l.bitcast") andalso
+        (xa_list_len(Ia) =:= 2) andalso
+        al_pairp(al_nth(1, Ia)) andalso
+        (al_car(al_nth(1, Ia)) =:= 'imm-i')) of
+        true -> [bc, al_nth(1, Ia)];
+        false -> case ((Iop =:= "l.load") andalso
+            (xa_list_len(Ia) =:= 3) andalso
+            al_truthy(xa_air_opt_licm_var_p(al_nth(1, Ia))) andalso
+            is_number(xa_air_opt_loop_imm(al_nth(2, Ia)))) of
+            true -> Di = xa_air_opt_loop_def(al_nth(1, al_nth(1, Ia)), Fx),
+            Da = case ((not (Di =:= nil orelse Di =:= [])) andalso
+                (xa_air_opt_licm_opstr(xa_air_inst_op(Di)) =:= "h.const")) of
+                true -> xa_air_inst_args(Di);
+                false -> nil
+            end,
+            case ((is_list(Da) andalso Da =/= []) andalso
+                al_null(al_cdr(Da)) andalso
+                al_pairp(al_car(Da)) andalso
+                (al_car(al_car(Da)) =:= 'imm-data')) of
+                true -> [dl, al_car(Da), al_nth(2, Ia)];
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Emit in-body scalar constant + `v.broadcast` for descriptor `kc` (`('bc imm)` or `('dl data off)`): returns `(op . ms)`.
+% local
+xa_air_opt_lv_sv_kc(Kc, Vty, Ms, Fx) ->
+    Sc = case (al_car(Kc) =:= bc) of
+        true -> xa_air_opt_loop_emit(Ms, "lv_kf", "f64", "l.bitcast", [['imm-type', "f64"], al_nth(1, Kc)], Fx);
+        false ->
+            Dc = xa_air_opt_loop_emit(Ms, "lv_kd", "val", "h.const", [al_nth(1, Kc)], Fx),
+            xa_air_opt_loop_emit(
+                al_cdr(Dc),
+                "lv_kl",
+                "f64",
+                "l.load",
+                [['imm-type', "f64"], al_car(Dc), al_nth(2, Kc)],
+                Fx
+            )
+    end,
+    xa_air_opt_loop_emit(al_cdr(Sc), "lv_kv", Vty, "v.broadcast", [['imm-type', Vty], al_car(Sc)], Fx).
+
+%% Vector value of lane operand `a` for the sub-group that starts at its lane.
 % -spec xa_air_opt_lv_sv(any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_lv_sv(A, Cx, Env, Bm, Lds, Vty, Ms, D) ->
     R = xa_air_opt_lv_u_res(A, al_at(Cx, 3), 0),
     Fx = al_at(Cx, 1),
     Key = al_str(R),
-    case (D > 12) of
+    case (D > 20) of
         true -> nil;
         false -> case maps:is_key(Key, Bm) of
             true -> al_cons(maps:get(Key, Bm, nil), Ms);
-            false -> case (not al_truthy(xa_air_opt_licm_var_p(R))) of
-                true -> nil;
-                false -> case maps:is_key(al_nth(1, R), al_at(Ms, 2)) of
-                    true -> al_cons(maps:get(al_nth(1, R), al_at(Ms, 2), nil), Ms);
-                    false -> E = case maps:is_key(al_nth(1, R), Lds) of
-                        true ->
-                            Args = xa_air_inst_args(al_cdr(maps:get(al_nth(1, R), Lds, nil))),
-                            Bo = xa_air_opt_lv_sv_boff(
-                                al_nth(2, Args),
-                                xa_air_opt_loop_imm(al_nth(3, Args)),
-                                xa_air_opt_loop_imm(al_nth(4, Args)),
-                                Env,
-                                al_at(Cx, 3),
-                                Ms,
-                                Fx
-                            ),
-                            Vb = xa_air_opt_subst_op(xa_air_opt_lv_u_res(al_nth(1, Args), al_at(Cx, 3), 0), Env),
-                            xa_air_opt_loop_emit(al_cdr(Bo), "lv_vl", Vty, "v.load", [['imm-type', Vty], Vb, al_car(Bo)], Fx);
-                        false -> xa_air_opt_lv_sv_op(R, Cx, Env, Bm, Lds, Vty, Ms, D)
-                    end,
-                    case (E =:= nil orelse E =:= []) of
-                        true -> nil;
-                        false ->
-                            al_cons(al_car(E), al_vec([
+            false -> case maps:is_key(("kc:" ++ Key), Bm) of
+                true -> xa_air_opt_lv_sv_kc(maps:get(("kc:" ++ Key), Bm, nil), Vty, Ms, Fx);
+                false -> case (not al_truthy(xa_air_opt_licm_var_p(R))) of
+                    true -> nil;
+                    false -> case maps:is_key(al_nth(1, R), al_at(Ms, 2)) of
+                        true -> al_cons(maps:get(al_nth(1, R), al_at(Ms, 2), nil), Ms);
+                        false -> E = case maps:is_key(al_nth(1, R), Lds) of
+                            true ->
+                                Args = xa_air_inst_args(al_cdr(maps:get(al_nth(1, R), Lds, nil))),
+                                Bo = xa_air_opt_lv_sv_boff(
+                                    al_nth(2, Args),
+                                    xa_air_opt_loop_imm(al_nth(3, Args)),
+                                    xa_air_opt_loop_imm(al_nth(4, Args)),
+                                    Env,
+                                    al_at(Cx, 3),
+                                    Ms,
+                                    Fx
+                                ),
+                                Vb = xa_air_opt_subst_op(xa_air_opt_lv_u_res(al_nth(1, Args), al_at(Cx, 3), 0), Env),
+                                xa_air_opt_loop_emit(al_cdr(Bo), "lv_vl", Vty, "v.load", [['imm-type', Vty], Vb, al_car(Bo)], Fx);
+                            false -> xa_air_opt_lv_sv_op(R, Cx, Env, Bm, Lds, Vty, Ms, D)
+                        end,
+                        case (E =:= nil orelse E =:= []) of
+                            true -> nil;
+                            false ->
+                                al_cons(al_car(E), al_vec([
     al_at(al_cdr(E), 0),
     al_at(al_cdr(E), 1),
     al_put(al_at(al_cdr(E), 2), al_nth(1, R), al_car(E))
 ]))
+                        end
                     end
                 end
             end
         end
     end.
 
-%% Unary- and binary-op case of xa-air-opt-lv-sv (operand order kept, so NaN payload selection matches the scalar
-%% op). A commutable op whose first operand has a hoisted broadcast (xa-air-opt-lv-sv-comm-p) takes it as its second
-%% operand; any other invariant first operand of a binary op is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
+%% Unary-, binary-, and ternary-op case of xa-air-opt-lv-sv (evaluates `v.fma` arg 2 first so Horner chains need <= 4 YMMs).
 % -spec xa_air_opt_lv_sv_op(any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_lv_sv_op(R, Cx, Env, Bm, Lds, Vty, Ms, D) ->
     Ins = xa_air_opt_loop_def(al_nth(1, R), al_at(Cx, 1)),
@@ -2888,64 +2987,61 @@ xa_air_opt_lv_sv_op(R, Cx, Env, Bm, Lds, Vty, Ms, D) ->
                 false -> 2
             end
         end)),
-    Cm = case al_truthy(Ok) of
-        true ->
-            case (not al_truthy(Un)) of
-                true ->
-                    case (not al_truthy(Ternary)) of
-                        true ->
-                            xa_air_opt_lv_sv_comm_p(al_nth(0, Args), Vop, Cx, Bm, Vty);
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end,
-    Rb = case (al_truthy(Ok) andalso
-        (not al_truthy(Un)) andalso
-        (not al_truthy(Ternary)) andalso
-        (not al_truthy(Cm))) of
-        true -> xa_air_opt_lv_sv_rebc(al_nth(0, Args), Cx, Env, Bm, Vty, Ms);
-        false -> nil
-    end,
-    X = case (not al_truthy(Ok)) of
+    case (not al_truthy(Ok)) of
         true -> nil;
-        false -> case al_truthy(Cm) of
-            true -> xa_air_opt_lv_sv(al_nth(1, Args), Cx, Env, Bm, Lds, Vty, Ms, al_wrap((D + 1)));
-            false -> case (not (Rb =:= nil orelse Rb =:= [])) of
-                true -> Rb;
-                false -> xa_air_opt_lv_sv(al_nth(0, Args), Cx, Env, Bm, Lds, Vty, Ms, al_wrap((D + 1)))
+        false -> case al_truthy(Ternary) of
+            true -> Z = xa_air_opt_lv_sv(al_nth(2, Args), Cx, Env, Bm, Lds, Vty, Ms, al_wrap((D + 1))),
+            X = case al_truthy(Z) of
+                true -> xa_air_opt_lv_sv(al_nth(0, Args), Cx, Env, Bm, Lds, Vty, al_cdr(Z), al_wrap((D + 1)));
+                false -> nil
+            end,
+            Y = case al_truthy(X) of
+                true -> xa_air_opt_lv_sv(al_nth(1, Args), Cx, Env, Bm, Lds, Vty, al_cdr(X), al_wrap((D + 1)));
+                false -> nil
+            end,
+            case (Y =:= nil orelse Y =:= []) of
+                true -> nil;
+                false -> xa_air_opt_loop_emit(al_cdr(Y), "lv_vo", Vty, Vop, [al_car(X), al_car(Y), al_car(Z)], al_at(Cx, 1))
+            end;
+            false -> Cm = case (not al_truthy(Un)) of
+                true ->
+                    xa_air_opt_lv_sv_comm_p(al_nth(0, Args), Vop, Cx, Bm, Vty);
+                false -> nil
+            end,
+            Rb = case ((not al_truthy(Un)) andalso (not al_truthy(Cm))) of
+                true -> xa_air_opt_lv_sv_rebc(al_nth(0, Args), Cx, Env, Bm, Vty, Ms);
+                false -> nil
+            end,
+            X_1 = case al_truthy(Cm) of
+                true -> xa_air_opt_lv_sv(al_nth(1, Args), Cx, Env, Bm, Lds, Vty, Ms, al_wrap((D + 1)));
+                false -> case (not (Rb =:= nil orelse Rb =:= [])) of
+                    true -> Rb;
+                    false -> xa_air_opt_lv_sv(al_nth(0, Args), Cx, Env, Bm, Lds, Vty, Ms, al_wrap((D + 1)))
+                end
+            end,
+            Y_1 = case ((X_1 =:= nil orelse X_1 =:= []) orelse al_truthy(Un)) of
+                true -> X_1;
+                false -> case al_truthy(Cm) of
+                    true -> xa_air_opt_lv_sv(al_nth(0, Args), Cx, Env, Bm, Lds, Vty, al_cdr(X_1), al_wrap((D + 1)));
+                    false -> xa_air_opt_lv_sv(al_nth(1, Args), Cx, Env, Bm, Lds, Vty, al_cdr(X_1), al_wrap((D + 1)))
+                end
+            end,
+            case (Y_1 =:= nil orelse Y_1 =:= []) of
+                true -> nil;
+                false ->
+                    xa_air_opt_loop_emit(
+                        al_cdr(Y_1),
+                        "lv_vo",
+                        Vty,
+                        Vop,
+                        case al_truthy(Un) of
+                            true -> [al_car(X_1)];
+                            false -> [al_car(X_1), al_car(Y_1)]
+                        end,
+                        al_at(Cx, 1)
+                    )
             end
         end
-    end,
-    Y = case ((X =:= nil orelse X =:= []) orelse al_truthy(Un)) of
-        true -> X;
-        false -> case al_truthy(Cm) of
-            true -> xa_air_opt_lv_sv(al_nth(0, Args), Cx, Env, Bm, Lds, Vty, al_cdr(X), al_wrap((D + 1)));
-            false -> xa_air_opt_lv_sv(al_nth(1, Args), Cx, Env, Bm, Lds, Vty, al_cdr(X), al_wrap((D + 1)))
-        end
-    end,
-    Z = case (al_truthy(Ternary) andalso al_truthy(Y)) of
-        true -> xa_air_opt_lv_sv(al_nth(2, Args), Cx, Env, Bm, Lds, Vty, al_cdr(Y), al_wrap((D + 1)));
-        false -> Y
-    end,
-    case (Z =:= nil orelse Z =:= []) of
-        true -> nil;
-        false ->
-            xa_air_opt_loop_emit(
-                al_cdr(Z),
-                "lv_vo",
-                Vty,
-                Vop,
-                case al_truthy(Un) of
-                    true -> [al_car(X)];
-                    false -> case al_truthy(Ternary) of
-                        true -> [al_car(X), al_car(Y), al_car(Z)];
-                        false -> [al_car(X), al_car(Y)]
-                    end
-                end,
-                al_at(Cx, 1)
-            )
     end.
 
 %% Pack the three vector inputs of a store-root FMSUB for ordered, fused lane stores.
@@ -2960,9 +3056,7 @@ xa_air_opt_lv_sv_fmsub(Args, Cx, Env, Bm, Lds, Vty, Ms, Acc) ->
             end
     end.
 
-%% True when the body may compute `a vop b` as `b vop a` with the hoisted broadcast of the invariant `a` (in `bm`, whose
-%% "cm" mark enables commuting) as the second operand: wrapping integer add and bitwise ops always commute, `f64`/`f32`
-%% add and mul once the dispatch proved `a` no NaN (its "nn:" mark), since they then give the same bits in either order.
+%% True when the body may compute `a vop b` as `b vop a` with the hoisted broadcast of the invariant.
 xa_air_opt_lv_sv_comm_p(A, Vop, Cx, Bm, Vty) ->
     Key = al_str(xa_air_opt_lv_u_res(A, al_at(Cx, 3), 0)),
     case maps:is_key("cm", Bm) of
@@ -3109,10 +3203,7 @@ xa_air_opt_lv_sv_tree_op(Node, Cx, Env, Bm, Lds, Vty, Ms, D) ->
             end
     end.
 
-%% In-body `v.broadcast` of an invariant first operand `a` that is a header parameter or an outside value: the backend's
-%% two-address float ops refuse a destination tied to the second operand (it would swap the NaN payload order), and a
-%% register allocator gives the destination the dying second operand's register when the first one, a hoisted
-%% broadcast, stays live; a fresh broadcast dies at the op instead. Returns (opnd . ms) or nil.
+%% In-body `v.broadcast` of an invariant first operand `a` that is a header parameter or an outside value.
 xa_air_opt_lv_sv_rebc(A, Cx, Env, Bm, Vty, Ms) ->
     Fx = al_at(Cx, 1),
     R = xa_air_opt_lv_u_res(A, al_at(Cx, 3), 0),
@@ -3141,9 +3232,7 @@ xa_air_opt_lv_sv_rebc(A, Cx, Env, Bm, Vty, Ms) ->
         false -> nil
     end.
 
-%% Trace items kept by an SLP body from the item list `items` in trace order: every `'emit` item none of whose operands
-%% is dropped (loads, stores and anything depending on them, which the vector ops replace), returned reversed. Kept
-%% scalar lane math nothing uses is dead and goes in the cleanup that follows.
+%% Trace items kept by an SLP body from the item list `items` in trace order.
 xa_air_opt_lv_slp_keep(Items, Dropped, Acc) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> Acc;
@@ -3151,7 +3240,12 @@ xa_air_opt_lv_slp_keep(Items, Dropped, Acc) ->
             It = al_car(Items),
             Ins = al_cdr(It),
             Ds = xa_air_inst_dsts(Ins),
+            Iop = xa_air_opt_licm_opstr(xa_air_inst_op(Ins)),
+            Fconst = ((is_list(Ds) andalso Ds =/= []) andalso
+                ((al_nth(1, al_car(Ds)) =:= "f64") orelse (al_nth(1, al_car(Ds)) =:= "f32")) andalso
+                ((Iop =:= "l.bitcast") orelse (Iop =:= "l.load"))),
             Ok = ((al_car(It) =:= emit) andalso
+                (not al_truthy(Fconst)) andalso
                 (not al_truthy(xa_air_opt_lv_uses_any_p(xa_air_inst_args(Ins), Dropped)))),
             case al_truthy(Ok) of
                 true -> xa_air_opt_lv_slp_keep(al_cdr(Items), Dropped, al_cons(Ins, Acc));
@@ -3176,8 +3270,8 @@ xa_air_opt_lv_put_ds(Ds, M) ->
         false -> xa_air_opt_lv_put_ds(al_cdr(Ds), al_put(M, al_nth(0, al_car(Ds)), true))
     end.
 
-%% Materialize and guard one invariant payload of `invs` (`'if32`, `'if32-nz`, `'ii32`, `'ii8`, `'ii8w`, or plain operand):
-%% returns `(list scalar-op conds ms nn-p)` or nil.
+%% Materialize and guard one invariant payload of `invs` (`'if32`, `'if32-nz`, `'ii32`, `'ii8`, `'ii8w`, or plain
+%% operand): returns `(list scalar-op conds ms nn-p)` or nil.
 % local
 xa_air_opt_lv_slp_inv_one(Inv, Cx, Ms, Conds) ->
     Fx = al_at(Cx, 1),
@@ -3284,75 +3378,161 @@ xa_air_opt_lv_slp_inv_prep(Invs, Cx, Ms, Conds, Scmap, Bm) ->
     end.
 
 %% Broadcast each pre-materialized invariant of `invs` (looked up in `scmap`) at vector type `vty`: returns `(ms . bm)`.
+%% Under `ibc` (high-degree `f64` polynomials with > 6 invariants when `cm` is off), rematerializable constants go in-body.
 % local
 xa_air_opt_lv_slp_bcast(Invs, Scmap, Vty, Ms, Bm, Fx) ->
     case (Invs =:= nil orelse Invs =:= []) of
         true -> al_cons(Ms, Bm);
-        false -> case maps:is_key(al_str(al_car(Invs)), Bm) of
+        false -> case (maps:is_key(al_str(al_car(Invs)), Bm) orelse maps:is_key(("kc:" ++ al_str(al_car(Invs))), Bm)) of
             true -> xa_air_opt_lv_slp_bcast(al_cdr(Invs), Scmap, Vty, Ms, Bm, Fx);
             false -> K = al_str(al_car(Invs)),
-            Vb = xa_air_opt_loop_emit(
-                Ms,
-                "lv_vs",
-                Vty,
-                "v.broadcast",
-                [['imm-type', Vty], maps:get(K, Scmap, nil)],
-                Fx
-            ),
-            xa_air_opt_lv_slp_bcast(
-                al_cdr(Invs),
-                Scmap,
-                Vty,
-                al_cdr(Vb),
-                al_put(al_put(Bm, K, al_car(Vb)), ("bc:" ++ al_nth(1, al_car(Vb))), true),
-                Fx
-            )
+            Kc = case (maps:is_key("ibc", Bm) andalso (al_nth(1, Vty) =:= "f64")) of
+                true -> xa_air_opt_lv_kc_info(al_car(Invs), Fx);
+                false -> nil
+            end,
+            case (not (Kc =:= nil orelse Kc =:= [])) of
+                true -> xa_air_opt_lv_slp_bcast(al_cdr(Invs), Scmap, Vty, Ms, al_put(Bm, ("kc:" ++ K), Kc), Fx);
+                false ->
+                    Vb = xa_air_opt_loop_emit(
+                        Ms,
+                        "lv_vs",
+                        Vty,
+                        "v.broadcast",
+                        [['imm-type', Vty], maps:get(K, Scmap, nil)],
+                        Fx
+                    ),
+                    xa_air_opt_lv_slp_bcast(
+                        al_cdr(Invs),
+                        Scmap,
+                        Vty,
+                        al_cdr(Vb),
+                        al_put(al_put(Bm, K, al_car(Vb)), ("bc:" ++ al_nth(1, al_car(Vb))), true),
+                        Fx
+                    )
+            end
         end
     end.
 
-%% SLP dispatch extras after the hoisted checks: a raw-bit inequality test for every vector pair of `pairs`, guarded
-%% materialization + optional `v.broadcast` (`vty` non-nil) per invariant leaf of `invs`, and an ordered self-comparison
-%% per scalar of `nn` proving it no NaN. Returns `(list conds ms bm scmap)` or nil.
-xa_air_opt_lv_slp_pre(Pairs, Invs, Nn, Cx, Vty, Ms, Conds, Bm) ->
+%% Evaluate one byte offset `idx * sc + off` at entry IV `x0`: returns `(list opnd ms flags)` or nil.
+% local
+% -spec xa_air_opt_lv_noov_off(any(), integer(), integer(), any(), any(), any(), any()) -> any().
+xa_air_opt_lv_noov_off(Idx, Sc, Off, Cx, X0, Ms, Flags) ->
+    Ri = xa_air_opt_lv_ev(Idx, Cx, X0, Ms, Flags, 0),
+    case (Ri =:= nil orelse Ri =:= []) of
+        true -> nil;
+        false ->
+            Fx = al_at(Cx, 1),
+            Sh = case (Sc =:= 8) of
+                true -> xa_air_opt_loop_emit(al_nth(1, Ri), "lv_ns", "i64", "l.shl", [al_nth(0, Ri), ['imm-i', 3]], Fx);
+                false -> case (Sc =:= 4) of
+                    true -> xa_air_opt_loop_emit(al_nth(1, Ri), "lv_ns", "i64", "l.shl", [al_nth(0, Ri), ['imm-i', 2]], Fx);
+                    false -> al_cons(al_nth(0, Ri), al_nth(1, Ri))
+                end
+            end,
+            Ad = xa_air_opt_loop_emit(al_cdr(Sh), "lv_no", "i64", "l.add", [al_car(Sh), ['imm-i', Off]], Fx),
+            [al_car(Ad), al_cdr(Ad), al_nth(2, Ri)]
+    end.
+
+%% Emit one same-vector non-overlap guard `('noov d-idx d-sc d-off l-idx l-sc l-off wbytes lbef)` at `x0`: `(conds . ms)` or nil.
+% local
+xa_air_opt_lv_noov_chk(Rec, Cx, X0, Ms, Conds) ->
     Fx = al_at(Cx, 1),
-    case (is_list(Pairs) andalso Pairs =/= []) of
-        true -> Rd = xa_air_opt_lv_ev(al_car(al_car(Pairs)), Cx, nil, Ms, nil, 0),
-        Rs = case ((Rd =:= nil orelse Rd =:= []) orelse al_truthy(al_nth(3, Rd))) of
+    Rd = xa_air_opt_lv_noov_off(al_nth(1, Rec), al_nth(2, Rec), al_nth(3, Rec), Cx, X0, Ms, nil),
+    Rl = case (Rd =:= nil orelse Rd =:= []) of
+        true -> nil;
+        false ->
+            xa_air_opt_lv_noov_off(
+                al_nth(4, Rec),
+                al_nth(5, Rec),
+                al_nth(6, Rec),
+                Cx,
+                X0,
+                al_nth(1, Rd),
+                al_nth(2, Rd)
+            )
+    end,
+    case (Rl =:= nil orelse Rl =:= []) of
+        true -> nil;
+        false ->
+            Nf = xa_air_opt_lv_u_noflags(al_nth(2, Rl), al_nth(1, Rl), Fx, Conds),
+            Df = xa_air_opt_loop_emit(al_cdr(Nf), "lv_nd", "i64", "l.sub", [al_nth(0, Rd), al_nth(0, Rl)], Fx),
+            Wb = al_nth(7, Rec),
+            Ok = case al_truthy(al_nth(8, Rec)) of
+                true ->
+                    Dm = xa_air_opt_loop_emit(al_cdr(Df), "lv_nm", "i64", "l.sub", [al_car(Df), ['imm-i', 1]], Fx),
+                    xa_air_opt_loop_emit(
+                        al_cdr(Dm),
+                        "lv_nk",
+                        "b1",
+                        "l.uge",
+                        [al_car(Dm), ['imm-i', al_wrap((Wb - 1))]],
+                        Fx
+                    );
+                false -> xa_air_opt_loop_emit(al_cdr(Df), "lv_nk", "b1", "l.uge", [al_car(Df), ['imm-i', Wb]], Fx)
+            end,
+            al_cons(al_cons(al_car(Ok), al_car(Nf)), al_cdr(Ok))
+    end.
+
+%% SLP dispatch extras after the hoisted checks: vector disjointness / `'noov` offset guards for `pairs`, guarded
+%% materialization + optional `v.broadcast` (`vty` non-nil) per invariant leaf of `invs`, and NaN tests for `nn`.
+xa_air_opt_lv_slp_pre(Pairs, Invs, Nn, Cx, Vty, X0, Ms, Conds, Bm) ->
+    Fx = al_at(Cx, 1),
+    case ((is_list(Pairs) andalso Pairs =/= []) andalso
+        al_pairp(al_car(Pairs)) andalso
+        (al_car(al_car(Pairs)) =:= noov)) of
+        true -> Nv = xa_air_opt_lv_noov_chk(al_car(Pairs), Cx, X0, Ms, Conds),
+        case (Nv =:= nil orelse Nv =:= []) of
             true -> nil;
-            false -> xa_air_opt_lv_ev(al_cdr(al_car(Pairs)), Cx, nil, al_nth(1, Rd), nil, 0)
-        end,
-        Db = case ((Rs =:= nil orelse Rs =:= []) orelse al_truthy(al_nth(3, Rs))) of
-            true -> nil;
-            false -> xa_air_opt_loop_emit(al_nth(1, Rs), "lv_db", "i64", "l.val.bits", [al_nth(0, Rd)], Fx)
-        end,
-        Sb = case (Db =:= nil orelse Db =:= []) of
-            true -> nil;
-            false -> xa_air_opt_loop_emit(al_cdr(Db), "lv_sb", "i64", "l.val.bits", [al_nth(0, Rs)], Fx)
-        end,
-        Ne = case (Sb =:= nil orelse Sb =:= []) of
-            true -> nil;
-            false -> xa_air_opt_loop_emit(al_cdr(Sb), "lv_dj", "b1", "l.ne", [al_car(Db), al_car(Sb)], Fx)
-        end,
-        case (Ne =:= nil orelse Ne =:= []) of
-            true -> nil;
-            false -> xa_air_opt_lv_slp_pre(al_cdr(Pairs), Invs, Nn, Cx, Vty, al_cdr(Ne), al_cons(al_car(Ne), Conds), Bm)
+            false -> xa_air_opt_lv_slp_pre(al_cdr(Pairs), Invs, Nn, Cx, Vty, X0, al_cdr(Nv), al_car(Nv), Bm)
         end;
-        false -> Ip = xa_air_opt_lv_slp_inv_prep(Invs, Cx, Ms, Conds, #{}, Bm),
-        case (Ip =:= nil orelse Ip =:= []) of
-            true -> nil;
-            false ->
-                Bc = case (Vty =:= nil orelse Vty =:= []) of
-                    true -> al_cons(al_nth(1, Ip), al_nth(3, Ip));
-                    false -> xa_air_opt_lv_slp_bcast(Invs, al_nth(2, Ip), Vty, al_nth(1, Ip), al_nth(3, Ip), Fx)
-                end,
-                Sn = xa_air_opt_lv_slp_nn(Nn, Invs, Cx, al_car(Bc), al_nth(0, Ip), al_cdr(Bc)),
-                [al_nth(0, Sn), al_nth(1, Sn), al_nth(2, Sn), al_nth(2, Ip)]
+        false -> case (is_list(Pairs) andalso Pairs =/= []) of
+            true -> Rd = xa_air_opt_lv_ev(al_car(al_car(Pairs)), Cx, nil, Ms, nil, 0),
+            Rs = case ((Rd =:= nil orelse Rd =:= []) orelse al_truthy(al_nth(3, Rd))) of
+                true -> nil;
+                false -> xa_air_opt_lv_ev(al_cdr(al_car(Pairs)), Cx, nil, al_nth(1, Rd), nil, 0)
+            end,
+            Db = case ((Rs =:= nil orelse Rs =:= []) orelse al_truthy(al_nth(3, Rs))) of
+                true -> nil;
+                false -> xa_air_opt_loop_emit(al_nth(1, Rs), "lv_db", "i64", "l.val.bits", [al_nth(0, Rd)], Fx)
+            end,
+            Sb = case (Db =:= nil orelse Db =:= []) of
+                true -> nil;
+                false -> xa_air_opt_loop_emit(al_cdr(Db), "lv_sb", "i64", "l.val.bits", [al_nth(0, Rs)], Fx)
+            end,
+            Ne = case (Sb =:= nil orelse Sb =:= []) of
+                true -> nil;
+                false -> xa_air_opt_loop_emit(al_cdr(Sb), "lv_dj", "b1", "l.ne", [al_car(Db), al_car(Sb)], Fx)
+            end,
+            case (Ne =:= nil orelse Ne =:= []) of
+                true -> nil;
+                false ->
+                    xa_air_opt_lv_slp_pre(
+                        al_cdr(Pairs),
+                        Invs,
+                        Nn,
+                        Cx,
+                        Vty,
+                        X0,
+                        al_cdr(Ne),
+                        al_cons(al_car(Ne), Conds),
+                        Bm
+                    )
+            end;
+            false -> Ip = xa_air_opt_lv_slp_inv_prep(Invs, Cx, Ms, Conds, #{}, Bm),
+            case (Ip =:= nil orelse Ip =:= []) of
+                true -> nil;
+                false ->
+                    Bc = case (Vty =:= nil orelse Vty =:= []) of
+                        true -> al_cons(al_nth(1, Ip), al_nth(3, Ip));
+                        false -> xa_air_opt_lv_slp_bcast(Invs, al_nth(2, Ip), Vty, al_nth(1, Ip), al_nth(3, Ip), Fx)
+                    end,
+                    Sn = xa_air_opt_lv_slp_nn(Nn, Invs, Cx, al_car(Bc), al_nth(0, Ip), al_cdr(Bc)),
+                    [al_nth(0, Sn), al_nth(1, Sn), al_nth(2, Sn), al_nth(2, Ip)]
+            end
         end
     end.
 
-%% Sub-group vector values (sub-group index k from 0, w = the lane count of `vty`) of every lane group
-%% of the plan with more than wk lanes, the memo map fresh per index and shared by its groups, then the stores no early
-%% group made. Returns ms or nil.
+%% Sub-group vector values (sub-group index k from 0, w = the lane count of `vty`) of every lane group of the plan.
 % -spec xa_air_opt_lv_slp_groups(any(), integer(), any(), any(), any(), any(), any(), any(), any()) -> any().
 xa_air_opt_lv_slp_groups(Plan, K, Cx, Env, Bm, Lds, Vty, Ms, Acc) ->
     R = xa_air_opt_lv_slp_gk(
@@ -3455,8 +3635,8 @@ xa_air_opt_lv_slp_stores(Evs, Cx, Env, Vty, Ms) ->
             xa_air_opt_lv_slp_stores(al_cdr(Evs), Cx, Env, Vty, M2)
     end.
 
-%% Constant addend (y . c) of a trace instruction `(l.add y (i c))`, `(l.add (i c) y)` or `(l.sub y (i c))` with an `i64`
-%% result and |c| < 2^20, or nil.
+%% Constant addend (y . c) of a trace instruction `(l.add y (i c))`, `(l.add (i c) y)` or `(l.sub y (i c))` with an
+%% `i64` result and |c| < 2^20, or nil.
 xa_air_opt_lv_u_addk(Ins) ->
     Op = xa_air_opt_licm_opstr(xa_air_inst_op(Ins)),
     Args = xa_air_inst_args(Ins),
@@ -3495,8 +3675,7 @@ xa_air_opt_lv_u_addk(Ins) ->
         false -> nil
     end.
 
-%% Index operand `idx` and displacement `off` of an access with scale `sc` after folding the constant addends of `adds`
-%% (at most 4 levels) into the displacement: `base + (y + c) * sc + off` is `base + y * sc + (off + c * sc)` modulo 2^64.
+%% Index operand `idx` and displacement `off` of an access with scale `sc` after folding the constant addends.
 % -spec xa_air_opt_lv_u_fold_idx(any(), integer(), integer(), any(), integer()) -> any().
 xa_air_opt_lv_u_fold_idx(Idx, Sc, Off, Adds, D) ->
     A = case (al_truthy(xa_air_opt_licm_var_p(Idx)) andalso (D < 4)) of
@@ -3573,10 +3752,7 @@ xa_air_opt_lv_u_fold(Its, Adds, Acc) ->
             )
     end.
 
-%% Vector-loop body block: the SLP form of the codegen walk `wc` under `plan` at `w` lanes per vector (kept integer
-%% items, sub-group vector values, stores, then the kept items only the latch uses, xa-air-opt-lv-u-sink) or, with no
-%% plan, every renamed trace item; then the jump to the vector header `vh` with the renamed latch arguments, or, for a
-%% single-latch plan ('s), the header values with the IV advanced by `u` steps. Returns (block . taken) or nil.
+%% Vector-loop body block.
 % -spec xa_air_opt_lv_u_body(any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_lv_u_body(VbNm, Vh, Wc, Plan, Cx, Bm, Iv, W) ->
     Fx = al_at(Cx, 1),
@@ -3595,7 +3771,8 @@ xa_air_opt_lv_u_body(VbNm, Vh, Wc, Plan, Cx, Bm, Iv, W) ->
                 nil
             )
     end,
-    Sv = ((not (Ms =:= nil orelse Ms =:= [])) andalso (al_at(Plan, 5) =:= s)),
+    Sv = ((not (Ms =:= nil orelse Ms =:= [])) andalso
+        ((al_at(Plan, 5) =:= s) orelse (al_at(Plan, 5) =:= s2))),
     In = case al_truthy(Sv) of
         true -> xa_air_opt_lv_step_iv(al_nth(4, Vh), Iv, al_at(Plan, 1), Ms, Fx);
         false -> nil
@@ -3631,11 +3808,7 @@ xa_air_opt_lv_u_body(VbNm, Vh, Wc, Plan, Cx, Bm, Iv, W) ->
         end
     end.
 
-%% SLP body instructions `insts` (in order) with every pure integer instruction whose results only the latch jump
-%% arguments `jargs` or other such instructions use (the trace's IV increment and its re-tagging, typically) moved, in
-%% order, behind all the others. The next IV value then becomes live only after the last vector access that reads the
-%% current one, so the allocator updates the IV register in place instead of copying a second register on the back
-%% edge. Moving pure, single-block, trap-free values later keeps every definition before its uses.
+%% SLP body instructions `insts` (in order) with every pure integer instruction whose results only the latch jump.
 xa_air_opt_lv_u_sink(Insts, Jargs) ->
     Lat = xa_air_opt_lv_u_sink_scan(lists:reverse(Insts), xa_air_opt_lv_u_sink_names(Jargs, #{}), #{}, #{}),
     case (al_len(Lat) =:= 0) of
@@ -3653,10 +3826,8 @@ xa_air_opt_lv_u_sink_names(As, M) ->
         end
     end.
 
-%% Backward scan of xa-air-opt-lv-u-sink over the reversed instructions `rv`: `luse` holds the names the latch jump or a
-%% latch-only instruction reads, `nuse` the names any other instruction reads. An instruction is latch-only when it is a
-%% movable integer op (xa-air-opt-lv-u-sink-op-p) whose destinations some latch use reads and no other use does.
-%% Returns the map of the latch-only instructions' first destination names.
+%% Backward scan of xa-air-opt-lv-u-sink over the reversed instructions `rv`: `luse` holds the names the latch jump or
+%% a latch-only instruction reads, `nuse` the names any other instruction reads.
 xa_air_opt_lv_u_sink_scan(Rv, Luse, Nuse, Lat) ->
     case (Rv =:= nil orelse Rv =:= []) of
         true -> Lat;
@@ -3735,10 +3906,7 @@ xa_air_opt_lv_u_sink_pick(Insts, Lat, Moved, Acc) ->
             )
     end.
 
-%% First dispatch stage of a trace or SLP rewrite: X0 (the IV's raw entry bits), L0 (the materialized guard limit),
-%% XL = L0 - k by a flag-free `l.sub.ovf`, and the branch to the second stage when XL did not wrap and at least `m`
-%% vector iterations run (`X0 <= XM` for XM = XL - (m - 1) k, flag-free too), so short trips skip the dispatch.
-%% Returns (list x0 xl cond ms xm) or nil.
+%% First dispatch stage of a trace or SLP rewrite.
 % -spec xa_air_opt_lv_u_d1(any(), any(), any(), any(), integer()) -> any().
 xa_air_opt_lv_u_d1(Iv, Dk, Cx, Fx, M) ->
     B0 = xa_air_opt_loop_b0(Iv, Dk, xa_air_opt_loop_ms(al_at(Dk, 3)), Fx),
@@ -3780,8 +3948,7 @@ xa_air_opt_lv_u_d1(Iv, Dk, Cx, Fx, M) ->
             [al_car(B0), al_nth(0, Xl), al_car(A1), al_cdr(A1), al_nth(0, Xm)]
     end.
 
-%% Adds (name . entry-operand) for the vector operand of trace access `ins` to `acc` (deduplicated) when it resolves to
-%% an outside `val` (entry operand itself) or a hot-invariant `val` header parameter (its dispatch argument in `dps`).
+%% Adds (name . entry-operand) for the vector operand of trace access `ins` to `acc` (deduplicated) when it resolves.
 xa_air_opt_lv_u_route(Ins, Cx, Hps, Dps, Acc) ->
     Fx = al_at(Cx, 1),
     V = xa_air_opt_lv_u_res(al_nth(1, xa_air_inst_args(Ins)), al_at(Cx, 3), 0),
@@ -3838,11 +4005,7 @@ xa_air_opt_lv_u_routes(Ks, Lds, Sts, Cx, Hps, Dps, Acc) ->
         end
     end.
 
-%% Rebinds every routed vector (names `ns` of map `rm`) in the dispatch block as `(l.select c v v)` (c any dispatch b1),
-%% a fresh value whose live range spans only the call-free vector loop, so the backend keeps the base in a register (the
-%% original value usually lives across the scalar loop's calls and is spilled, which forces memory-staged vector
-%% stores). A header parameter's rebinding becomes its vector-header entry argument (the invariant parameter then folds
-%% into it), an outside value's is bound in the codegen environment. Returns (list env vh-args ms).
+%% Rebinds every routed vector (names `ns` of map `rm`) in the dispatch block as `(l.select c v v)`.
 xa_air_opt_lv_u_rsel(Ns, Rm, C, Hps, Ms, Fx, Env, Args) ->
     case (Ns =:= nil orelse Ns =:= []) of
         true -> [Env, Args, Ms];
@@ -3913,9 +4076,7 @@ xa_air_opt_lv_u_pfx(Fx, Iv, Dk, Cx, Wa, SlpP, M) ->
         false -> [D1, Hb]
     end.
 
-%% D2 tail shared by the single- and dual-width builds over the D2 conditions `conds` and state `ms`: their conjunction
-%% (nil when there are none) and the routed vector rebinds (xa-air-opt-lv-u-rsel), selected on that conjunction or on
-%% the D1 condition `c1`. Returns (list a2 rsel dps).
+%% D2 tail shared by the single- and dual-width builds over the D2 conditions `conds` and state `ms`.
 xa_air_opt_lv_u_d2(Fx, Lp, Dk, Cx, Wa, Conds, Ms, C1) ->
     A2 = case (Conds =:= nil orelse Conds =:= []) of
         true -> nil;
@@ -3946,12 +4107,7 @@ xa_air_opt_lv_u_d2(Fx, Lp, Dk, Cx, Wa, Conds, Ms, C1) ->
         Dps
     ].
 
-%% Builds and assembles a trace or SLP rewrite: dispatch stages D1 (trip and limit) and D2 (writability probes,
-%% bounds checks hoisted over IV bits [X0, XL + span], SLP disjointness, NaN tests and broadcasts), the vector header
-%% `X <= XL` and the SLP or trace body. `cm` lets the body commute add/mul over hoisted broadcasts; such a body, and any
-%% body of several lane groups, must fit the register budget (xa-air-opt-lv-press-ok-p). A D2 that hoists a
-%% writability probe is an `lv-wdisp` dispatch of an `lv-wfh` vector header, so ACR revocation sends it to the
-%% checked loop. Returns (new-fn . vhdr-name) or nil.
+%% Builds and assembles a trace or SLP rewrite.
 xa_air_opt_lv_u_build(Fn, Fx, Lp, Iv, Dk, Cx, Plan, Wa, Cm) ->
     W128 = case (Plan =:= nil orelse Plan =:= []) of
         true -> 2;
@@ -3991,11 +4147,15 @@ xa_air_opt_lv_u_build(Fn, Fx, Lp, Iv, Dk, Cx, Plan, Wa, Cm) ->
                 end,
                 Cx,
                 Vty,
+                al_nth(0, D1),
                 al_cdr(Hb),
                 al_car(Hb),
                 case al_truthy(Cm) of
                     true -> al_put(#{}, "cm", true);
-                    false -> #{}
+                    false -> case ((al_at(Plan, 0) =:= "f64") andalso (xa_list_len(al_at(Plan, 4)) > 6)) of
+                        true -> al_put(#{}, "ibc", true);
+                        false -> #{}
+                    end
                 end
             )
         end
@@ -4117,9 +4277,7 @@ xa_air_opt_lv_slp_nn(Nn, Invs, Cx, Ms, Conds, Bm) ->
             end
     end.
 
-%% One arm of a dual-width SLP rewrite at `w` lanes per vector: the vector header `X <= lim` (its exit redirected to
-%% the `v.zeroupper` block `vz-nm` when given), a preheader `pre-nm` broadcasting each pre-materialized invariant leaf
-%% of `plan` (from `scmap`) at that width, and the SLP body. Returns (list vhdr-blk pre-blk body-blk vh-name taken hvars) or nil.
+%% One arm of a dual-width SLP rewrite at `w` lanes per vector.
 % -spec xa_air_opt_lv_u_arm(any(), any(), any(), any(), any(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
 xa_air_opt_lv_u_arm(Fx, Lp, Iv, Cx, Plan, W, Lim, PreNm, VbNm, VzNm, Bm0, Scmap, Rsel, Memo, Taken) ->
     Hps = xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))),
@@ -4198,9 +4356,7 @@ xa_air_opt_lv_u_dual_names(Lp, Fx, Taken) ->
     N6 = xa_air_opt_loop_fresh_blk(H, "_vz", 0, Bi, T5),
     al_vec([N0, N1, N2, N3, N4, N5, N6, al_put(T5, N6, true)]).
 
-%% Dual-width SLP rewrite of `plan` (128-bit, `w128` lanes) and `plan4` (256-bit, `2 * w128` lanes): D1 and D2 with
-%% disjointness, scalar guards, and NaN tests in D2, then an `lv-avx2` select between the 256-bit arm and 128-bit arm.
-%% Returns (new-fn . (vh2-name vh4-name)) or nil.
+%% Dual-width SLP rewrite of `plan` (128-bit, `w128` lanes) and `plan4` (256-bit, `2 * w128` lanes).
 xa_air_opt_lv_u_dual(Fn, Fx, Lp, Iv, Dk, Cx, Plan, Plan4, Wa, Cm) ->
     W128 = xa_air_opt_lv_vf(al_at(Plan, 0)),
     Pf = xa_air_opt_lv_u_pfx(Fx, Iv, Dk, Cx, Wa, true, 2),
@@ -4218,11 +4374,15 @@ xa_air_opt_lv_u_dual(Fn, Fx, Lp, Iv, Dk, Cx, Plan, Plan4, Wa, Cm) ->
                 end,
                 Cx,
                 nil,
+                al_nth(0, D1),
                 al_cdr(Hb),
                 al_car(Hb),
                 case al_truthy(Cm) of
                     true -> al_put(#{}, "cm", true);
-                    false -> #{}
+                    false -> case ((al_at(Plan, 0) =:= "f64") andalso (xa_list_len(al_at(Plan, 4)) > 6)) of
+                        true -> al_put(#{}, "ibc", true);
+                        false -> #{}
+                    end
                 end
             )
     end,
@@ -4250,6 +4410,10 @@ xa_air_opt_lv_u_dual(Fn, Fx, Lp, Iv, Dk, Cx, Plan, Plan4, Wa, Cm) ->
                 al_at(Ms2, 2),
                 al_at(Nm, 7)
             ),
+            Lim4 = case ((al_at(Plan, 5) =:= s) orelse (al_at(Plan4, 5) =:= s2)) of
+                true -> al_nth(4, D1);
+                false -> al_nth(1, D1)
+            end,
             Arm4 = case (Arm2 =:= nil orelse Arm2 =:= []) of
                 true -> nil;
                 false ->
@@ -4260,10 +4424,7 @@ xa_air_opt_lv_u_dual(Fn, Fx, Lp, Iv, Dk, Cx, Plan, Plan4, Wa, Cm) ->
                         Cx,
                         Plan4,
                         al_wrap((2 * W128)),
-                        case (al_at(Plan, 5) =:= s) of
-                            true -> al_nth(4, D1);
-                            false -> al_nth(1, D1)
-                        end,
+                        Lim4,
                         al_at(Nm, 2),
                         al_at(Nm, 4),
                         al_at(Nm, 6),
@@ -4280,10 +4441,7 @@ xa_air_opt_lv_u_dual(Fn, Fx, Lp, Iv, Dk, Cx, Plan, Plan4, Wa, Cm) ->
             end
     end.
 
-%% Blocks of a dual-width rewrite (D2 conjunction, rebinds and dispatch parameters `d2`, names `nm`, arms `arm2` and
-%% `arm4`) assembled into the function: D1, D2 (an `lv-wdisp` dispatch when it probes writability), the select, the
-%% 256-bit preheader, header, body and `v.zeroupper` exit, then the 128-bit preheader, header and body (both headers
-%% `lv-wfh` under a writability dispatch). Returns (new-fn . (vh2-name vh4-name)).
+%% Blocks of a dual-width rewrite.
 xa_air_opt_lv_u_dual_asm(Fn, Fx, Lp, Dk, Wa, D1, D2, Nm, Arm2, Arm4) ->
     A2 = al_nth(0, D2),
     Ms2 = al_nth(2, al_nth(1, D2)),
@@ -4367,10 +4525,7 @@ xa_air_opt_lv_u_has_w_p(Chks) ->
         end
     end.
 
-%% SLP rewrite of `plan`: a dual-width rewrite with the 256-bit `plan4` when given and both bodies fit the register
-%% budget (commuted hoisted broadcasts first), else the 128-bit rewrite with commuted hoisted broadcasts
-%% (xa-air-opt-lv-sv-comm-p) first, then, when that body would exceed the register budget, with in-body re-broadcasts.
-%% Returns (new-fn . vhdr-name), vhdr-name the list of both vector headers for a dual-width rewrite, or nil.
+%% SLP rewrite of `plan`.
 xa_air_opt_lv_u_slp(Fn, Fx, Lp, Iv, Dk, Cx, Plan, Wa, Plan4) ->
     D0 = case (Plan4 =:= nil orelse Plan4 =:= []) of
         true -> nil;
@@ -4455,20 +4610,13 @@ xa_air_opt_lv_w4_gs_p(Gs, W256) ->
         end
     end.
 
-%% True when the vector body `vb` under the vector header `vh` fits the register budget (xa-air-opt-lv-press): once
-%% `strict` (commuted broadcasts) or `multi` (several lane groups), at most 14 XMM values (x86-64 allocates 15), and
-%% with several lane groups at most 11 GPR values (all x86-64 allocates: a spilled vector base would force
-%% memory-staged vector accesses).
+%% True when the vector body `vb` under the vector header `vh` fits the register budget (xa-air-opt-lv-press).
 xa_air_opt_lv_press_ok_p(Vb, Vh, Bm, Fx, Strict, Multi) ->
     P = xa_air_opt_lv_press(Vb, Vh, Bm, Fx),
     (((not (al_truthy(Strict) orelse al_truthy(Multi))) orelse (al_car(P) =< 14)) andalso
         ((not al_truthy(Multi)) orelse (al_cdr(P) =< 11))).
 
-%% Peak register demand (xmm . gpr) of the vector body `vb` under the vector header `vh`, after the repeated pure
-%% computations the cleanup's GVN merges (xa-air-opt-lv-press-gvn, the header's included): every value the body reads
-%% but does not define (hoisted broadcasts, vector bases, header parameters, invariants) counts once as live around the
-%% whole loop, plus the most body values live at once (backward scan from the latch jump, dead values dropped), plus
-%% one GPR for the header's limit; vector and `f64` values count as XMM and every other value as GPR.
+%% Peak register demand (xmm . gpr) of the vector body `vb` under the vector header `vh`, after the repeated pure.
 xa_air_opt_lv_press(Vb, Vh, Bm, Fx) ->
     Hi = xa_air_blk_insts(al_nth(0, Vh)),
     Hg = xa_air_opt_lv_press_gvn(Hi, 0, al_len(Hi), #{}, #{}, nil),
@@ -4487,9 +4635,7 @@ xa_air_opt_lv_press(Vb, Vh, Bm, Fx) ->
     S = xa_air_opt_lv_press_scan(Insts, N, Bt, Pt, Bm, Fx, S0),
     al_cons(al_wrap((al_at(S, 4) + al_len(al_at(S, 2)))), al_wrap((al_wrap((al_at(S, 5) + al_len(al_at(S, 3)))) + 1))).
 
-%% Instructions of insts[i..n) (renamed through `cn`) without the repeats of a pure single-result computation (same
-%% opcode, operands and attributes as an earlier one in `seen`), whose uses go to the first: returns
-%% (list reversed-insts cn seen).
+%% Instructions of insts[i..n) (renamed through `cn`) without the repeats of a pure single-result computation (same.
 % -spec xa_air_opt_lv_press_gvn(any(), integer(), integer(), any(), any(), any()) -> any().
 xa_air_opt_lv_press_gvn(Insts, I, N, Cn, Seen, Acc) ->
     case (I >= N) of
@@ -4531,9 +4677,7 @@ xa_air_opt_lv_press_gvn(Insts, I, N, Cn, Seen, Acc) ->
             end
     end.
 
-%% Backward pressure scan over insts[0..i) from state #(lx lg ox og px pg), skipping instructions whose results are all
-%% dead: at each kept instruction its destinations are live together with every body value live after it (the peaks
-%% px / pg take the counts), then they die above their definition and its operands become live.
+%% Backward pressure scan over insts[0..i) from state #(lx lg ox og px.
 % -spec xa_air_opt_lv_press_scan(any(), integer(), any(), any(), any(), any(), any()) -> any().
 xa_air_opt_lv_press_scan(Insts, I, Bt, Pt, Bm, Fx, S) ->
     case (I =< 0) of
@@ -4679,7 +4823,7 @@ xa_air_opt_lv_press_dnames(Ds, Acc) ->
         false -> xa_air_opt_lv_press_dnames(al_cdr(Ds), al_cons([var, al_nth(0, al_car(Ds))], Acc))
     end.
 
-%% Type map (name -> type) of the destinations of insts[i..n), added to `m`.
+%% Type map (name -> type) of the destinations.
 % -spec xa_air_opt_lv_press_defs(any(), integer(), integer(), any()) -> any().
 xa_air_opt_lv_press_defs(Insts, I, N, M) ->
     case (I >= N) of
@@ -4700,8 +4844,8 @@ xa_air_opt_lv_press_ds(Ds, M) ->
         false -> xa_air_opt_lv_press_ds(al_cdr(Ds), al_put(M, al_nth(0, al_car(Ds)), al_nth(1, al_car(Ds))))
     end.
 
-%% Register class ('x XMM or 'g GPR) of a value the vector body reads: its body type (`bt`), else its
-%% vector-header parameter type (`pt`), a hoisted broadcast (marked "bc:" in `bm`), else its function-wide type.
+%% Register class ('x XMM or 'g GPR) of a value the vector body reads: its body type (`bt`), else its vector-header
+%% parameter type (`pt`), a hoisted broadcast (marked "bc:" in `bm`), else its function-wide type.
 xa_air_opt_lv_press_of(Nm, Bt, Pt, Bm, Fx) ->
     xa_air_opt_lv_press_cls(
         case maps:is_key(Nm, Bt) of
@@ -4726,9 +4870,7 @@ xa_air_opt_lv_press_cls(Ty) ->
         end
     end.
 
-%% Per-iteration change of byte-position root `r` (a canonical form) when the IV's raw bits advance by `c`: c for those
-%% bits (or an untagged IV itself), 0 for IV-free roots, sums and differences of changes, a change of 8k through an
-%% exact untagging, eight times the change through ('x8 r); nil when unknown.
+%% Per-iteration change of byte-position root `r` (a canonical form) when the IV's raw bits advance by `c`.
 % -spec xa_air_opt_lv_dv(any(), any(), integer(), integer()) -> any().
 xa_air_opt_lv_dv(R, Cx, C, D) ->
     case (R =:= nil orelse R =:= []) of
@@ -4805,8 +4947,8 @@ xa_air_opt_lv_dv2(R, Cx, C, D) ->
         false -> nil
     end.
 
-%% One-lane groups #(u lanes dterm droot trees es c0 early) of the single-latch store entries `es`: each stores element
-%% type `ety` at a root advancing `eb` bytes per iteration (IV raw step `c`) and has a value tree. Returns them or nil.
+%% One-lane groups #(u lanes dterm droot trees es c0 early) of the single-latch store entries `es`: each stores
+%% element type `ety` at a root advancing `eb` bytes per iteration (IV raw step `c`) and has a value tree.
 % -spec xa_air_opt_lv_s_gbuild(any(), any(), integer(), integer(), integer(), any(), any(), any()) -> any().
 xa_air_opt_lv_s_gbuild(Es, Cx, C, U, Eb, Ety, Lds, Acc) ->
     case (Es =:= nil orelse Es =:= []) of
@@ -4833,10 +4975,7 @@ xa_air_opt_lv_s_gbuild(Es, Cx, C, U, Eb, Ety, Lds, Acc) ->
             end
     end.
 
-%% SLP plan (xa-air-opt-lv-ms-plan) of a single-latch trace whose lanes are `u` consecutive iterations (IV raw step
-%% `c`): its one to four stores are raw `eb`-byte lanes of one element type over distinct invariant vectors, each a
-%% one-lane group advancing `eb` bytes per iteration whose value tree's loads advance likewise, and every trace load is a
-%% leaf of such a tree. Else nil.
+%% SLP plan (xa-air-opt-lv-ms-plan) of a single-latch trace whose lanes are `u` consecutive iterations.
 % -spec xa_air_opt_lv_s_plan(any(), any(), integer(), integer()) -> any().
 xa_air_opt_lv_s_plan(Ws, Cx, C, U) ->
     Es = xa_air_opt_lv_slp_ents(lists:reverse(al_at(Ws, 4)), Cx, nil),
@@ -4868,12 +5007,104 @@ xa_air_opt_lv_s_ety(Wa) ->
         false -> ""
     end.
 
-%% Attempts the iteration-lane SLP rewrite of a canonical single-latch loop (`lp`, `iv`) the other families miss
-%% (fills, copies, multi-store SLP, offset indices, in-place maps, deeper trees over `f64`, `f32`, `i64`, `i32`, `i8`):
-%% `vf` iterations per 128-bit vector iteration under `X <= L - vf*step`, checks hoisted over `[X0, XL + (vf-1)*step]`;
-%% plans whose ops also fit 256-bit vectors add the dual-width arm (xa-air-opt-lv-u-dual).
+%% Validate/resize 2-lane groups `gs` for `u` iterations (1 -> 2 lanes, 2 -> 4 lanes) advancing `2*eb` bytes per iter.
+% local
+% -spec xa_air_opt_lv_s2_gs(any(), any(), integer(), integer(), integer(), any()) -> any().
+xa_air_opt_lv_s2_gs(Gs, Cx, C, U, Eb, Acc) ->
+    case (Gs =:= nil orelse Gs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Gr = al_car(Gs),
+            case ((al_at(Gr, 0) =:= 2) andalso (xa_air_opt_lv_dv(al_at(Gr, 3), Cx, C, 0) =:= al_wrap((2 * Eb)))) of
+                true ->
+                    xa_air_opt_lv_s2_gs(
+                        al_cdr(Gs),
+                        Cx,
+                        C,
+                        U,
+                        Eb,
+                        al_cons(al_vec([
+                            al_wrap((2 * U)),
+                            al_at(Gr, 1),
+                            al_at(Gr, 2),
+                            al_at(Gr, 3),
+                            al_at(Gr, 4),
+                            al_at(Gr, 5),
+                            al_at(Gr, 6),
+                            nil
+                        ]), Acc)
+                    );
+                false -> nil
+            end
+    end.
+
+%% 2x-unrolled single-latch SLP plan (`mode = 's2`, `u = 1` for 128-bit or `u = 2` for 256-bit) over 2-lane groups.
+% local
+% -spec xa_air_opt_lv_s2_plan(any(), any(), integer(), integer()) -> any().
+xa_air_opt_lv_s2_plan(Ws, Cx, C, U) ->
+    Es = xa_air_opt_lv_slp_ents(lists:reverse(al_at(Ws, 4)), Cx, nil),
+    Ety = case (is_list(Es) andalso Es =/= []) of
+        true -> al_nth(2, al_car(Es));
+        false -> ""
+    end,
+    Eb = xa_air_opt_lv_eb(Ety),
+    Ps = case ((is_list(Es) andalso Es =/= []) andalso (xa_air_opt_lv_vf(Ety) =:= 2)) of
+        true -> xa_air_opt_lv_slp_part(Es, nil, #{});
+        false -> nil
+    end,
+    Gs0 = case ((is_list(Ps) andalso Ps =/= []) andalso (xa_list_len(Ps) =< 4)) of
+        true -> xa_air_opt_lv_slp_gbuild(Ps, Cx, Ety, al_at(Ws, 3), nil);
+        false -> nil
+    end,
+    Gs = case (Gs0 =:= nil orelse Gs0 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_lv_s2_gs(Gs0, Cx, C, U, Eb, nil)
+    end,
+    xa_air_opt_lv_ms_plan(Gs, Ety, U, s2, Cx, C, #{}, al_at(Ws, 3)).
+
+%% 256-bit `s2` plan doubling a 2-lane two-latch `plan` across 2 iterations when `iv.k == iv.step` and ops fit 256-bit.
+% local
+xa_air_opt_lv_w4_s2_plan(Plan, Ws, Cx, Iv) ->
+    Ety = case (Plan =:= nil orelse Plan =:= []) of
+        true -> "";
+        false -> al_at(Plan, 0)
+    end,
+    Eb = xa_air_opt_lv_eb(Ety),
+    C = al_at(Iv, 5),
+    case ((not (Plan =:= nil orelse Plan =:= [])) andalso
+        (xa_air_opt_lv_vf(Ety) =:= 2) andalso
+        (al_at(Iv, 12) =:= C) andalso
+        al_truthy(xa_air_opt_lv_w4_ety_p(Ety, al_at(Plan, 2)))) of
+        true ->
+            Gs = xa_air_opt_lv_s2_gs(al_at(Plan, 2), Cx, C, 2, Eb, nil),
+            case (Gs =:= nil orelse Gs =:= []) of
+                true -> nil;
+                false -> xa_air_opt_lv_ms_plan(Gs, Ety, 2, s2, Cx, C, #{}, al_at(Ws, 3))
+            end;
+        false -> nil
+    end.
+
+%% True when every dispatch pair or `'noov` guard of `ps` is in `qs` (so a 256-bit arm never drops a guard).
+% local
+xa_air_opt_lv_sub_p(Ps, Qs) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case al_truthy(xa_air_opt_lv_mem_op_p(al_car(Ps), Qs)) of
+                true ->
+                    xa_air_opt_lv_sub_p(al_cdr(Ps), Qs);
+                false -> nil
+            end
+    end.
+
+%% Attempts the iteration-lane SLP rewrite of a canonical single-latch loop (`lp`, `iv`, `step = 1` or 2x-unrolled `step = 2`).
 xa_air_opt_lv_s_try(Fn, Fx, Lp, Iv) ->
     C = al_at(Iv, 5),
+    Unit = case al_truthy(al_at(Iv, 2)) of
+        true -> 8;
+        false -> 1
+    end,
+    S2P = (C =:= al_wrap((2 * Unit))),
     Wa = case (al_at(Iv, 8) =:= add) of
         true -> xa_air_opt_lv_u_run(Lp, Iv, Fx, #{}, #{});
         false -> nil
@@ -4882,7 +5113,7 @@ xa_air_opt_lv_s_try(Fn, Fx, Lp, Iv) ->
         true -> 0;
         false -> xa_air_opt_lv_vf(xa_air_opt_lv_s_ety(Wa))
     end,
-    case (Vf =< 0) of
+    case ((Vf =< 0) orelse (al_truthy(S2P) andalso (not (Vf =:= 2)))) of
         true -> nil;
         false ->
             Lp2 = al_vec([
@@ -4908,8 +5139,14 @@ xa_air_opt_lv_s_try(Fn, Fx, Lp, Iv) ->
                 nil,
                 nil,
                 nil,
-                al_wrap((Vf * C)),
-                al_wrap((al_wrap((Vf - 1)) * C))
+                case al_truthy(S2P) of
+                    true -> C;
+                    false -> al_wrap((Vf * C))
+                end,
+                case al_truthy(S2P) of
+                    true -> 0;
+                    false -> al_wrap((al_wrap((Vf - 1)) * C))
+                end
             ]),
             Hblk = al_at(al_at(Fx, 0), al_at(Lp, 0)),
             Hps = xa_air_blk_params(Hblk),
@@ -4918,13 +5155,26 @@ xa_air_opt_lv_s_try(Fn, Fx, Lp, Iv) ->
             Npwf = xa_air_opt_lv_u_pwf_cnt(Hps, al_at(Lp2, 6), 0, al_at(Iv, 0), Pwfm, 0),
             Dk = xa_air_opt_loop_disp(Lp2, Fx, #{}),
             Cx = al_vec([Lp2, Fx, al_at(Dk, 2), al_at(Wa, 1), al_at(Iv, 1), al_at(Iv, 2), Hinv]),
-            Plan = case (al_wrap((al_len(Hinv) + Npwf)) =:= al_wrap((xa_list_len(Hps) - 1))) of
-                true -> xa_air_opt_lv_s_plan(Wa, Cx, C, Vf);
+            InvOk = (al_wrap((al_len(Hinv) + Npwf)) =:= al_wrap((xa_list_len(Hps) - 1))),
+            Plan = case (not al_truthy(InvOk)) of
+                true -> nil;
+                false -> case al_truthy(S2P) of
+                    true -> xa_air_opt_lv_s2_plan(Wa, Cx, C, 1);
+                    false -> xa_air_opt_lv_s_plan(Wa, Cx, C, Vf)
+                end
+            end,
+            P4 = case ((not (Plan =:= nil orelse Plan =:= [])) andalso
+                al_truthy(xa_air_opt_lv_w4_ety_p(al_at(Plan, 0), al_at(Plan, 2)))) of
+                true ->
+                    case al_truthy(S2P) of
+                        true -> xa_air_opt_lv_s2_plan(Wa, Cx, C, 2);
+                        false -> xa_air_opt_lv_s_plan(Wa, Cx, C, al_wrap((2 * Vf)))
+                    end;
                 false -> nil
             end,
-            Plan4 = case ((not (Plan =:= nil orelse Plan =:= [])) andalso
-                al_truthy(xa_air_opt_lv_w4_ety_p(al_at(Plan, 0), al_at(Plan, 2)))) of
-                true -> xa_air_opt_lv_s_plan(Wa, Cx, C, al_wrap((2 * Vf)));
+            Plan4 = case ((not (P4 =:= nil orelse P4 =:= [])) andalso
+                al_truthy(xa_air_opt_lv_sub_p(al_at(P4, 3), al_at(Plan, 3)))) of
+                true -> P4;
                 false -> nil
             end,
             case (Plan =:= nil orelse Plan =:= []) of
@@ -4933,9 +5183,7 @@ xa_air_opt_lv_s_try(Fn, Fx, Lp, Iv) ->
             end
     end.
 
-%% True when a header parameter other than the IV (index `pidx`) is a loop-carried `f64` (not in `hinv`): such a trace
-%% is bound by its floating-point accumulator chains, which removing checks does not shorten, so trace mode would
-%% only add its dispatch to every entry.
+%% True when a header parameter other than the IV (index `pidx`) is a loop-carried `f64` (not in `hinv`).
 % -spec xa_air_opt_lv_u_facc_p(any(), any(), integer(), integer()) -> any().
 xa_air_opt_lv_u_facc_p(Hps, Hinv, Pidx, K) ->
     case (Hps =:= nil orelse Hps =:= []) of
@@ -4948,10 +5196,7 @@ xa_air_opt_lv_u_facc_p(Hps, Hinv, Pidx, K) ->
         end
     end.
 
-%% Attempts the hot-path trace / SLP rewrite of the two-latch loop headed by `h` (skipped under preemptive ACR, whose
-%% header polls are GC safepoints): an SLP plan first, then (unless a single-group plan failed, as before) the scalar
-%% trace when a check is left to remove and no `f64` accumulator binds the loop. Returns (new-fn . vhdr-name), 'entry
-%% when the header first needs a preheader, or nil.
+%% Attempts the hot-path trace / SLP rewrite of the two-latch loop headed by `h`.
 % -spec xa_air_opt_lv_u_try(any(), any(), integer()) -> any().
 xa_air_opt_lv_u_try(Fn, Fx, H) ->
     G = case al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(Fn), "acr-preempt")) of
@@ -4992,9 +5237,19 @@ xa_air_opt_lv_u_try(Fn, Fx, H) ->
                 true -> xa_air_opt_lv_slp_plan(Wa, Cx);
                 false -> nil
             end,
+            P4a = xa_air_opt_lv_w4_plan(Plan),
+            P4b = case (not (P4a =:= nil orelse P4a =:= [])) of
+                true -> P4a;
+                false -> xa_air_opt_lv_w4_s2_plan(Plan, Wa, Cx, Iv)
+            end,
+            P4 = case ((not (P4b =:= nil orelse P4b =:= [])) andalso
+                al_truthy(xa_air_opt_lv_sub_p(al_at(P4b, 3), al_at(Plan, 3)))) of
+                true -> P4b;
+                false -> nil
+            end,
             R = case (Plan =:= nil orelse Plan =:= []) of
                 true -> nil;
-                false -> xa_air_opt_lv_u_slp(Fn, Fx, Lp, Iv, Dk, Cx, Plan, Wa, xa_air_opt_lv_w4_plan(Plan))
+                false -> xa_air_opt_lv_u_slp(Fn, Fx, Lp, Iv, Dk, Cx, Plan, Wa, P4)
             end,
             case (not (R =:= nil orelse R =:= [])) of
                 true -> R;
@@ -5014,9 +5269,7 @@ xa_air_opt_lv_u_try(Fn, Fx, H) ->
 xa_air_opt_lv_st_ptr_src() ->
     ("  (func lv_ptr1 ((p ptr) (q ptr) (n i64)) -> (i64)\n" ++ "    (attrs (effects read write trap div noreturn) loop-opt)\n" ++ "    (block entry ((p ptr) (q ptr) (n i64))\n" ++ "      (jump (hdr (i 0))))\n" ++ "    (block hdr ((i i64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.lt i n))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (x f64) (l.loadx (type f64) p i (i 8) (i 0)))\n" ++ "      (l.storex (type f64) q i (i 8) (i 0) x)\n" ++ "      (= (i2 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i2)))\n" ++ "    (block done ()\n" ++ "      (ret n)))\n" ++ "  (func lv_ptr2 ((p ptr) (q ptr) (n i64) (m i64)) -> (i64)\n" ++ "    (attrs (effects read write trap div noreturn) loop-opt)\n" ++ "    (block entry ((p ptr) (q ptr) (n i64) (m i64))\n" ++ "      (jump (hdr (i 0))))\n" ++ "    (block hdr ((i i64)) (attrs loop-header)\n" ++ "      (= (i2 i64) (l.add i (i 2)))\n" ++ "      (= (c b1) (l.le i2 n))\n" ++ "      (br c m0 rem))\n" ++ "    (block m0 ()\n" ++ "      (= (i1 i64) (l.add i (i 1)))\n" ++ "      (= (k0 b1) (l.ult i m))\n" ++ "      (br k0 m1 oob))\n" ++ "    (block m1 ()\n" ++ "      (= (k1 b1) (l.ult i1 m))\n" ++ "      (br k1 m2 oob))\n" ++ "    (block m2 ()\n" ++ "      (= (x0 f64) (l.loadx (type f64) p i (i 8) (i 0)))\n" ++ "      (= (x1 f64) (l.loadx (type f64) p i1 (i 8) (i 0)))\n" ++ "      (l.storex (type f64) q i (i 8) (i 0) x0)\n" ++ "      (l.storex (type f64) q i1 (i 8) (i 0) x1)\n" ++ "      (jump (hdr i2)))\n" ++ "    (block rem ()\n" ++ "      (= (rc b1) (l.lt i n))\n" ++ "      (br rc r1 done))\n" ++ "    (block r1 ()\n" ++ "      (= (rk b1) (l.ult i m))\n" ++ "      (br rk r2 oob))\n" ++ "    (block r2 ()\n" ++ "      (= (y f64) (l.loadx (type f64) p i (i 8) (i 0)))\n" ++ "      (l.storex (type f64) q i (i 8) (i 0) y)\n" ++ "      (= (i3 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i3)))\n" ++ "    (block oob () (attrs cold)\n" ++ "      (trap (sym bounds)))\n" ++ "    (block done ()\n" ++ "      (ret n)))\n").
 
-%% Main arm of a two-latch fixture `name` over the unique vector `dv` with an ownership probe and four bounds checks;
-%% lane l loads s[i + l] (or s[j - i - l] when `rev`, which only the scalar trace can run) and stores it, or its
-%% `sqrt(x) / x` when `math` (an SLP tree of a unary `v.sqrt` under a binary `v.div`).
+%% Main arm of a two-latch fixture `name` over the unique vector `dv` with an ownership probe and four bounds checks.
 xa_air_opt_lv_st_warm(Name, Rev, Math) ->
     ("  (func " ++ Name ++ " ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n" ++ "    (block entry ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64))\n" ++ "      (jump (hdr (i 0) d)))\n" ++ "    (block hdr ((i i64) (dv val ((kind f64-vec)))) (attrs loop-header)\n" ++ "      (= (i2 i64) (l.add i (i 2)))\n" ++ "      (= (c b1) (l.le i2 n))\n" ++ "      (br c mw rem))\n" ++ "    (block mw ()\n" ++ "      (= (db i64) (l.val.bits dv))\n" ++ "      (= (dp i64) (l.sub db (i 5)))\n" ++ "      (= (w i64) (call.rt (sym rt_w1d_vec_writable) dp))\n" ++ "      (= (wc b1) (l.ne w (i 0)))\n" ++ "      (br wc mb oob))\n" ++ "    (block mb ()\n" ++ "      (= (sl i64) (l.load (type i64) s (i 3)))\n" ++ "      (= (dl i64) (l.load (type i64) dv (i 3)))\n" ++ "      (= (i1 i64) (l.add i (i 1)))\n" ++ case al_truthy(Rev) of
     true -> "      (= (s0 i64) (l.sub j i))\n      (= (s1 i64) (l.sub s0 (i 1)))\n";
@@ -5030,9 +5283,7 @@ end ++ "      (jump (hdr i2 dv)))\n").
 xa_air_opt_lv_st_wrem() ->
     ("    (block rem ()\n" ++ "      (= (rc b1) (l.lt i n))\n" ++ "      (br rc r1 done))\n" ++ "    (block r1 ()\n" ++ "      (= (rl i64) (l.load (type i64) s (i 3)))\n" ++ "      (= (rk b1) (l.ult i rl))\n" ++ "      (br rk r2 oob))\n" ++ "    (block r2 ()\n" ++ "      (= (y f64) (l.loadx (type f64) s i (i 8) (i 11)))\n" ++ "      (= (rd i64) (l.load (type i64) dv (i 3)))\n" ++ "      (= (rk2 b1) (l.ult i rd))\n" ++ "      (br rk2 r3 oob))\n" ++ "    (block r3 ()\n" ++ "      (l.storex (type f64) dv i (i 8) (i 11) y)\n" ++ "      (= (i3 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i3 dv)))\n" ++ "    (block oob () (attrs cold)\n" ++ "      (trap (sym bounds)))\n" ++ "    (block done ()\n" ++ "      (ret dv)))\n").
 
-%% Two-latch fixture `lv_w4`: a 4x main arm probing the unique vector dv and bounds-checking all four lanes of s and dv,
-%% storing dv[i + l] = sqrt(s[i + l]) / s[i + l] - s[i + l] (one 4-lane group: a dual-width `v.sqrt`, `v.div`, `v.sub`
-%% tree) before the one-lane remainder arm of xa-air-opt-lv-st-wrem.
+%% Two-latch fixture `lv_w4`.
 xa_air_opt_lv_st_w4() ->
     ("  (func lv_w4 ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n" ++ "    (block entry ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64))\n      (jump (hdr (i 0) d)))\n" ++ "    (block hdr ((i i64) (dv val ((kind f64-vec)))) (attrs loop-header)\n" ++ "      (= (i4 i64) (l.add i (i 4)))\n      (= (c b1) (l.le i4 n))\n      (br c mw rem))\n" ++ "    (block mw ()\n      (= (db i64) (l.val.bits dv))\n      (= (dp i64) (l.sub db (i 5)))\n" ++ "      (= (w i64) (call.rt (sym rt_w1d_vec_writable) dp))\n      (= (wc b1) (l.ne w (i 0)))\n      (br wc mb oob))\n" ++ "    (block mb ()\n      (= (sl i64) (l.load (type i64) s (i 3)))\n      (= (dl i64) (l.load (type i64) dv (i 3)))\n" ++ "      (= (j1 i64) (l.add i (i 1)))\n      (= (j2 i64) (l.add i (i 2)))\n      (= (j3 i64) (l.add i (i 3)))\n" ++ "      (= (k0 b1) (l.ult i sl))\n      (br k0 m1 oob))\n" ++ "    (block m1 () (= (k1 b1) (l.ult j1 sl)) (br k1 m2 oob))\n    (block m2 () (= (k2 b1) (l.ult j2 sl)) (br k2 m3 oob))\n" ++ "    (block m3 () (= (k3 b1) (l.ult j3 sl)) (br k3 m4 oob))\n    (block m4 () (= (k4 b1) (l.ult i dl)) (br k4 m5 oob))\n" ++ "    (block m5 () (= (k5 b1) (l.ult j1 dl)) (br k5 m6 oob))\n    (block m6 () (= (k6 b1) (l.ult j2 dl)) (br k6 m7 oob))\n" ++ "    (block m7 () (= (k7 b1) (l.ult j3 dl)) (br k7 m8 oob))\n" ++ "    (block m8 ()\n      (= (x0 f64) (l.loadx (type f64) s i (i 8) (i 11)))\n" ++ "      (= (x1 f64) (l.loadx (type f64) s j1 (i 8) (i 11)))\n      (= (x2 f64) (l.loadx (type f64) s j2 (i 8) (i 11)))\n" ++ "      (= (x3 f64) (l.loadx (type f64) s j3 (i 8) (i 11)))\n" ++ "      (= (q0 f64) (l.fsqrt x0))\n      (= (y0 f64) (l.fdiv q0 x0))\n      (= (z0 f64) (l.fsub y0 x0))\n" ++ "      (= (q1 f64) (l.fsqrt x1))\n      (= (y1 f64) (l.fdiv q1 x1))\n      (= (z1 f64) (l.fsub y1 x1))\n" ++ "      (= (q2 f64) (l.fsqrt x2))\n      (= (y2 f64) (l.fdiv q2 x2))\n      (= (z2 f64) (l.fsub y2 x2))\n" ++ "      (= (q3 f64) (l.fsqrt x3))\n      (= (y3 f64) (l.fdiv q3 x3))\n      (= (z3 f64) (l.fsub y3 x3))\n" ++ "      (l.storex (type f64) dv i (i 8) (i 11) z0)\n      (l.storex (type f64) dv j1 (i 8) (i 11) z1)\n" ++ "      (l.storex (type f64) dv j2 (i 8) (i 11) z2)\n      (l.storex (type f64) dv j3 (i 8) (i 11) z3)\n" ++ "      (jump (hdr i4 dv)))\n" ++ xa_air_opt_lv_st_wrem()).
 
@@ -5054,9 +5305,7 @@ end ++ " x1 x0))\n" ++ "      (= (r " ++ Ety ++ ") (" ++ Op ++ " k df))\n" ++ " 
 xa_air_opt_lv_st_mw2() ->
     ("  (func lv_mw2 ((d val ((kind f64-vec))) (e val ((kind f64-vec))) (s val ((kind f64-vec))) (n i64)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n" ++ "    (block entry ((d val ((kind f64-vec))) (e val ((kind f64-vec))) (s val ((kind f64-vec))) (n i64))\n" ++ "      (jump (hdr (i 0) d e)))\n" ++ "    (block hdr ((i i64) (dv val ((kind f64-vec))) (ev val ((kind f64-vec)))) (attrs loop-header)\n" ++ "      (= (i2 i64) (l.add i (i 2)))\n      (= (c b1) (l.le i2 n))\n      (br c mw rem))\n" ++ "    (block mw ()\n      (= (db i64) (l.val.bits dv))\n      (= (dp i64) (l.sub db (i 5)))\n" ++ "      (= (w i64) (call.rt (sym rt_w1d_vec_writable) dp))\n      (= (wc b1) (l.ne w (i 0)))\n      (br wc mx oob))\n" ++ "    (block mx ()\n      (= (eb i64) (l.val.bits ev))\n      (= (ep i64) (l.sub eb (i 5)))\n" ++ "      (= (w2 i64) (call.rt (sym rt_w1d_vec_writable) ep))\n      (= (wc2 b1) (l.ne w2 (i 0)))\n      (br wc2 mb oob))\n" ++ "    (block mb ()\n      (= (sl i64) (l.load (type i64) s (i 3)))\n      (= (dl i64) (l.load (type i64) dv (i 3)))\n" ++ "      (= (el i64) (l.load (type i64) ev (i 3)))\n      (= (i1 i64) (l.add i (i 1)))\n" ++ "      (= (k0 b1) (l.ult i sl))\n      (br k0 m1 oob))\n" ++ "    (block m1 () (= (k1 b1) (l.ult i1 sl)) (br k1 m2 oob))\n    (block m2 () (= (k2 b1) (l.ult i dl)) (br k2 m3 oob))\n" ++ "    (block m3 () (= (k3 b1) (l.ult i1 dl)) (br k3 m4 oob))\n    (block m4 () (= (k4 b1) (l.ult i el)) (br k4 m5 oob))\n" ++ "    (block m5 () (= (k5 b1) (l.ult i1 el)) (br k5 m6 oob))\n" ++ "    (block m6 ()\n      (= (x0 f64) (l.loadx (type f64) s i (i 8) (i 11)))\n" ++ "      (= (x1 f64) (l.loadx (type f64) s i1 (i 8) (i 11)))\n      (= (y0 f64) (l.fmul x0 x0))\n" ++ "      (= (y1 f64) (l.fmul x1 x1))\n      (l.storex (type f64) dv i (i 8) (i 11) x0)\n" ++ "      (l.storex (type f64) dv i1 (i 8) (i 11) x1)\n      (l.storex (type f64) ev i (i 8) (i 11) y0)\n" ++ "      (l.storex (type f64) ev i1 (i 8) (i 11) y1)\n      (jump (hdr i2 dv ev)))\n" ++ "    (block rem ()\n      (= (rc b1) (l.lt i n))\n      (br rc r1 done))\n" ++ "    (block r1 ()\n      (= (rl i64) (l.load (type i64) s (i 3)))\n      (= (rk b1) (l.ult i rl))\n      (br rk r2 oob))\n" ++ "    (block r2 ()\n      (= (y f64) (l.loadx (type f64) s i (i 8) (i 11)))\n      (= (rd i64) (l.load (type i64) dv (i 3)))\n" ++ "      (= (rk2 b1) (l.ult i rd))\n      (br rk2 r3 oob))\n" ++ "    (block r3 ()\n      (l.storex (type f64) dv i (i 8) (i 11) y)\n      (= (i3 i64) (l.add i (i 1)))\n" ++ "      (jump (hdr i3 dv ev)))\n" ++ "    (block oob () (attrs cold)\n      (trap (sym bounds)))\n" ++ "    (block done ()\n      (ret dv)))\n").
 
-%% Multi-store and broadcast fixtures: `lv_ms2` stores a[i] = a[i] * c[i] and b[i] = a[i] + c[i] (two lane groups),
-%% `lv_msraw` reads a[i] back after storing it and `lv_mssame` stores vector a at two roots (both stay scalar), and
-%% `lv_bcf` / `lv_bci` scale or shift by an `f64` / `i64` invariant first operand.
+%% Multi-store and broadcast fixtures.
 xa_air_opt_lv_st_ms_src() ->
     (xa_air_opt_lv_st_ms_fn(
     "lv_ms2",
@@ -5069,8 +5318,7 @@ xa_air_opt_lv_st_ms_src() ->
     ("      (l.storex (type f64) a i (i 8) (i 11) p)\n      (= (q f64) (l.fadd x y))\n" ++ "      (= (j i64) (l.add i n))\n      (l.storex (type f64) a j (i 8) (i 11) q)\n")
 ) ++ xa_air_opt_lv_st_bc_fn("lv_bcf", "f64", "l.fmul") ++ xa_air_opt_lv_st_bc_fn("lv_bci", "i64", "l.add") ++ xa_air_opt_lv_st_mw2()).
 
-%% Over the instructions of blocks bs[b..nb) from instruction i: with `bc` nil the map (in `acc`) of the `v.broadcast`
-%% destinations, else the count (in `acc`) of `v.add` and `v.mul` instructions whose second operand is in the map `bc`.
+%% Over the instructions of blocks.
 % -spec xa_air_opt_lv_st_bc_scan(any(), integer(), integer(), integer(), any(), any()) -> any().
 xa_air_opt_lv_st_bc_scan(Bs, B, Nb, I, Bc, Acc) ->
     case (B >= Nb) of
@@ -5176,14 +5424,7 @@ xa_air_opt_lv_st_unforce_ok(M, Fname) ->
         (xa_air_opt_loop_st_n(Um, Fname, "v.store") =:= 0) andalso
         (not al_null(al_car(xa_air_verify_mod_opts(Um, true))))).
 
-%% Family-4 self-test (part of `xa-air-opt-selftest`): raw-pointer loops are never SLP-vectorized and stay
-%% verifiable, a probed two-latch copy becomes SLP code and a reversed one a scalar trace, both behind an `lv-wdisp`
-%% dispatch of an `lv-wfh` header that ACR revocation removes, a sqrt(x) / x two-latch map becomes one `v.sqrt` and
-%% one `v.div`, two-store loops become two lane groups unless a load reads a stored element back or one vector is
-%% stored at two roots, invariant first operands of add/mul are commuted onto hoisted broadcasts (an `f64` one after a
-%% NaN test), and `f64` plans of 4 lanes (a 4x main arm, single-latch loops) gain the dual-width 256-bit arm whose
-%% stripped form is the 128-bit rewrite; then the window self-test (xa-air-opt-bw-selftest). Returns nil or the
-%% failing check names.
+%% Family-4 self-test (part of `xa-air-opt-selftest`).
 xa_air_opt_lv_selftest() ->
     Src = ("(air-module lv_st (attrs privileged)\n" ++ xa_air_opt_lv_st_ptr_src() ++ xa_air_opt_lv_st_warm("lv_wcp2", nil, nil) ++ xa_air_opt_lv_st_wrem() ++ xa_air_opt_lv_st_warm("lv_wrev2", true, nil) ++ xa_air_opt_lv_st_wrem() ++ xa_air_opt_lv_st_warm("lv_wdiv2", nil, true) ++ xa_air_opt_lv_st_wrem() ++ xa_air_opt_lv_st_w4() ++ xa_air_opt_lv_st_ms_src() ++ ")\n"),
     Pr = xa_air_parse_str(Src),
@@ -5204,17 +5445,17 @@ xa_air_opt_lv_selftest() ->
                         (xa_air_opt_loop_st_n(M, "lv_ptr2", "l.val.bits") =:= 0),
                         "lv-ptr2-no-untag"
                     ),
-                    xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lv_wcp2", "v.store") =:= 1), "lv-wcp2-slp"),
+                    xa_air_opt_licm_st_check(xa_air_opt_lv_st_dual_ok(M, "lv_wcp2", 2, 1), "lv-wcp2-slp"),
                     xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lv_wcp2", 'lv-wdisp') =:= 1), "lv-wcp2-wdisp"),
-                    xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lv_wcp2", 'lv-wfh') =:= 1), "lv-wcp2-wfh"),
+                    xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lv_wcp2", 'lv-wfh') =:= 2), "lv-wcp2-wfh"),
                     xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(M, "lv_wcp2"), "lv-wcp2-unforce"),
                     xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lv_wrev2", 'lv-wfh') =:= 1), "lv-wrev2-wfh"),
                     xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lv_wrev2", "v.store") =:= 0), "lv-wrev2-trace"),
                     xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(M, "lv_wrev2"), "lv-wrev2-unforce"),
                     xa_air_opt_licm_st_check(
-                        ((xa_air_opt_loop_st_n(M, "lv_wdiv2", "v.sqrt") =:= 1) andalso
-                            (xa_air_opt_loop_st_n(M, "lv_wdiv2", "v.div") =:= 1) andalso
-                            (xa_air_opt_loop_st_n(M, "lv_wdiv2", "v.store") =:= 1)),
+                        ((xa_air_opt_loop_st_n(M, "lv_wdiv2", "v.sqrt") =:= 2) andalso
+                            (xa_air_opt_loop_st_n(M, "lv_wdiv2", "v.div") =:= 2) andalso
+                            (xa_air_opt_loop_st_n(M, "lv_wdiv2", "v.store") =:= 2)),
                         "lv-wdiv2-slp"
                     ),
                     xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(M, "lv_wdiv2"), "lv-wdiv2-unforce"),
@@ -5232,7 +5473,7 @@ xa_air_opt_lv_selftest() ->
                         "lv-w4-dual"
                     ),
                     xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(M, "lv_w4"), "lv-w4-unforce"),
-                    xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lv_wdiv2", 'lv-avx2') =:= 0), "lv-wdiv2-no-w4"),
+                    xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lv_wdiv2", 'lv-avx2') =:= 1), "lv-wdiv2-w4"),
                     xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lv_msraw", "v.store") =:= 0), "lv-msraw-scalar"),
                     xa_air_opt_licm_st_check(
                         (xa_air_opt_loop_st_n(M, "lv_mssame", "v.store") =:= 0),
@@ -5256,9 +5497,9 @@ xa_air_opt_lv_selftest() ->
                         "lv-bci-commute"
                     ),
                     xa_air_opt_licm_st_check(
-                        ((xa_air_opt_loop_st_n(M, "lv_mw2", "v.store") =:= 2) andalso
+                        ((xa_air_opt_loop_st_n(M, "lv_mw2", "v.store") =:= 4) andalso
                             (xa_air_opt_loop_st_n(M, "lv_mw2", 'lv-wdisp') =:= 1) andalso
-                            (xa_air_opt_loop_st_n(M, "lv_mw2", 'lv-wfh') =:= 1)),
+                            (xa_air_opt_loop_st_n(M, "lv_mw2", 'lv-wfh') =:= 2)),
                         "lv-mw2-slp"
                     ),
                     xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(M, "lv_mw2"), "lv-mw2-unforce"),
@@ -5364,8 +5605,8 @@ xa_air_opt_loop_ffi_sum_parts(A0, A1, Lp, Iv, Fx) ->
             end
     end.
 
-%% Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns
-%% `(kind bid pass-arm wp-spec extra)` or nil.
+%% Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
+%% wp-spec extra)` or nil.
 xa_air_opt_loop_ffi_check(B, Lp, Iv, Fx) ->
     Blocks = al_at(Fx, 0),
     Blkidx = al_at(Fx, 1),
@@ -5729,8 +5970,7 @@ xa_air_opt_lv_any_tramp_p(Blocks, B, Nb) ->
             end
     end.
 
-%% Map of back-edge identity jump trampolines `B -> T` (`b > 0`, 0 insts, no attrs, not irregular, `T != B`, `T`
-%% strictly dominates `B` so `B` dominates no other block and is never a preheader, and `B` forwards single-use params).
+%% Map of back-edge identity jump trampolines `B -> T`.
 xa_air_opt_lv_id_tramps(Blocks, B, Nb, Idom, Irr, Uses, Blkidx, M) ->
     case (B >= Nb) of
         true -> M;
@@ -5822,8 +6062,7 @@ xa_air_opt_lv_tramp_rw(Blocks, B, Nb, Tm, Acc) ->
             )
     end.
 
-%% Collapses back-edge parameterized identity jump trampolines (merged-latch forwarders left by loop BCE) on `loop-opt`
-%% functions of at most 600 blocks (the loop pass's growth limit) after PWF; keeps preheaders (`T` strictly dominates `B`).
+%% Collapses back-edge parameterized identity jump trampolines (merged-latch forwarders left by loop BCE).
 xa_air_opt_lv_id_tramp_fn(Fn) ->
     B0 = xa_air_fn_blocks(Fn),
     N0 = case (is_tuple(B0) andalso element(1, B0) =:= al_vec) of
@@ -5903,6 +6142,618 @@ xa_air_opt_lv_st_mbce_ok() ->
         (xa_air_opt_loop_st_n(M1, "mbce_ovf", "l.ult") =:= 1) andalso
         (xa_air_opt_loop_st_n(M1, "mbce_ovf", "call.rt") =:= 2) andalso
         (xa_air_opt_loop_st_n(M1, "mbce_sib", 'loop-header') =:= 1)).
+
+%% Emit a `(vec f64 2)` tree `nd` inside the loop body, memoizing loads in `ms[2]`: `(op . ms)`.
+% local
+xa_air_opt_lv_fr_emit_tree(Nd, Off, Lmap, Smap, Vty, Ms, Fx) ->
+    Tg = al_car(Nd),
+    case (Tg =:= sc) of
+        true -> al_cons(maps:get(al_str(al_nth(1, Nd)), Smap, nil), Ms);
+        false -> case (Tg =:= ld) of
+            true -> K = al_str(al_cons(al_nth(1, Nd), al_nth(2, Nd))),
+            case maps:is_key(K, al_at(Ms, 2)) of
+                true -> al_cons(maps:get(K, al_at(Ms, 2), nil), Ms);
+                false ->
+                    Ent = maps:get(K, Lmap, nil),
+                    Bo = case al_null(al_cdr(Ent)) of
+                        true -> al_cons(Off, Ms);
+                        false -> xa_air_opt_loop_emit(Ms, "lv_lo", "i64", "l.add", [Off, al_cdr(Ent)], Fx)
+                    end,
+                    Ld = xa_air_opt_loop_emit(
+                        al_cdr(Bo),
+                        "lv_vl",
+                        Vty,
+                        "v.load",
+                        [['imm-type', Vty], al_car(Ent), al_car(Bo)],
+                        Fx
+                    ),
+                    al_cons(al_car(Ld), al_vec([al_at(al_cdr(Ld), 0), al_at(al_cdr(Ld), 1), al_put(al_at(al_cdr(Ld), 2), K, al_car(Ld))]))
+            end;
+            false -> xa_air_opt_lv_fr_emit_op(Nd, Off, Lmap, Smap, Vty, Ms, Fx)
+        end
+    end.
+
+%% Arithmetic node emitter for `xa-air-opt-lv-fr-emit-tree` (mutual helper, zero non-tail self-recursion).
+% local
+xa_air_opt_lv_fr_emit_op(Nd, Off, Lmap, Smap, Vty, Ms, Fx) ->
+    Tg = al_car(Nd),
+    case (Tg =:= un) of
+        true -> Rx = xa_air_opt_lv_fr_emit_tree(al_nth(2, Nd), Off, Lmap, Smap, Vty, Ms, Fx),
+        xa_air_opt_loop_emit(al_cdr(Rx), "lv_vo", Vty, al_nth(1, Nd), [al_car(Rx)], Fx);
+        false -> case (Tg =:= bin) of
+            true -> Rx_1 = xa_air_opt_lv_fr_emit_tree(al_nth(2, Nd), Off, Lmap, Smap, Vty, Ms, Fx),
+            Ry = xa_air_opt_lv_fr_emit_tree(al_nth(3, Nd), Off, Lmap, Smap, Vty, al_cdr(Rx_1), Fx),
+            xa_air_opt_loop_emit(al_cdr(Ry), "lv_vo", Vty, al_nth(1, Nd), [al_car(Rx_1), al_car(Ry)], Fx);
+            false -> Rx_2 = xa_air_opt_lv_fr_emit_tree(al_nth(1, Nd), Off, Lmap, Smap, Vty, Ms, Fx),
+            Ry_1 = xa_air_opt_lv_fr_emit_tree(al_nth(2, Nd), Off, Lmap, Smap, Vty, al_cdr(Rx_2), Fx),
+            Rz = xa_air_opt_lv_fr_emit_tree(al_nth(3, Nd), Off, Lmap, Smap, Vty, al_cdr(Ry_1), Fx),
+            xa_air_opt_loop_emit(
+                al_cdr(Rz),
+                "lv_vf",
+                Vty,
+                "v.fma",
+                [al_car(Rx_2), al_car(Ry_1), al_car(Rz)],
+                Fx
+            )
+        end
+    end.
+
+%% Preheader init & bit-equality guards for Mode A pairs `prs`: `(list conds vinits ms)`.
+% local
+xa_air_opt_lv_fr_a_inits(Prs, Dps, Vty, Conds, Vinits, Ms, Fx) ->
+    case (Prs =:= nil orelse Prs =:= []) of
+        true -> [Conds, lists:reverse(Vinits), Ms];
+        false ->
+            A0 = al_nth(al_nth(0, al_car(Prs)), Dps),
+            A1 = al_nth(al_nth(1, al_car(Prs)), Dps),
+            B0 = xa_air_opt_loop_emit(Ms, "lv_b0", "i64", "l.bitcast", [['imm-type', "i64"], A0], Fx),
+            B1 = xa_air_opt_loop_emit(al_cdr(B0), "lv_b1", "i64", "l.bitcast", [['imm-type', "i64"], A1], Fx),
+            Eq = xa_air_opt_loop_emit(al_cdr(B1), "lv_eq", "b1", "l.eq", [al_car(B0), al_car(B1)], Fx),
+            Vi = xa_air_opt_loop_emit(al_cdr(Eq), "lv_vi", Vty, "v.broadcast", [['imm-type', Vty], A0], Fx),
+            xa_air_opt_lv_fr_a_inits(
+                al_cdr(Prs),
+                Dps,
+                Vty,
+                al_cons(al_car(Eq), Conds),
+                al_cons(al_car(Vi), Vinits),
+                al_cdr(Vi),
+                Fx
+            )
+    end.
+
+%% Emit Mode A body updates for pairs `prs` over vector acc vars `evars`: `(rev-new-vas . ms)`.
+% local
+xa_air_opt_lv_fr_a_steps(Prs, Evars, Off, Lmap, Smap, Vty, Ms, Fx, Acc) ->
+    case (Prs =:= nil orelse Prs =:= []) of
+        true -> al_cons(lists:reverse(Acc), Ms);
+        false ->
+            U = al_nth(2, al_car(Prs)),
+            Va = al_car(Evars),
+            R = case (al_car(U) =:= ufma) of
+                true ->
+                    Rx = xa_air_opt_lv_fr_emit_tree(al_nth(1, U), Off, Lmap, Smap, Vty, Ms, Fx),
+                    Ry = xa_air_opt_lv_fr_emit_tree(al_nth(2, U), Off, Lmap, Smap, Vty, al_cdr(Rx), Fx),
+                    xa_air_opt_loop_emit(al_cdr(Ry), "lv_va", Vty, "v.fma", [al_car(Rx), al_car(Ry), Va], Fx);
+                false ->
+                    Rt = xa_air_opt_lv_fr_emit_tree(al_nth(3, U), Off, Lmap, Smap, Vty, Ms, Fx),
+                    As = case al_truthy(al_nth(2, U)) of
+                        true -> [Va, al_car(Rt)];
+                        false -> [al_car(Rt), Va]
+                    end,
+                    xa_air_opt_loop_emit(al_cdr(Rt), "lv_va", Vty, al_nth(1, U), As, Fx)
+            end,
+            xa_air_opt_lv_fr_a_steps(
+                al_cdr(Prs),
+                al_cdr(Evars),
+                Off,
+                Lmap,
+                Smap,
+                Vty,
+                al_cdr(R),
+                Fx,
+                al_cons(al_car(R), Acc)
+            )
+    end.
+
+%% Emit Mode B body updates (exact lane 0 then lane 1 fold) for `bspecs`: `(hvars' . ms)`.
+% local
+xa_air_opt_lv_fr_b_steps(Bspecs, Hvars, Off, Lmap, Smap, Vty, Ms, Fx) ->
+    case (Bspecs =:= nil orelse Bspecs =:= []) of
+        true -> al_cons(Hvars, Ms);
+        false ->
+            Sp = al_car(Bspecs),
+            K = al_nth(0, Sp),
+            Sop = al_nth(1, Sp),
+            Af = al_nth(2, Sp),
+            Ak = al_nth(K, Hvars),
+            Rt = xa_air_opt_lv_fr_emit_tree(al_nth(3, Sp), Off, Lmap, Smap, Vty, Ms, Fx),
+            E0 = xa_air_opt_loop_emit(
+                al_cdr(Rt),
+                "lv_e0",
+                "f64",
+                "v.extract",
+                [['imm-type', "f64"], al_car(Rt), ['imm-i', 0]],
+                Fx
+            ),
+            E1 = xa_air_opt_loop_emit(
+                al_cdr(E0),
+                "lv_e1",
+                "f64",
+                "v.extract",
+                [['imm-type', "f64"], al_car(Rt), ['imm-i', 1]],
+                Fx
+            ),
+            A1 = xa_air_opt_loop_emit(
+                al_cdr(E1),
+                "lv_a1",
+                "f64",
+                Sop,
+                case al_truthy(Af) of
+                    true -> [Ak, al_car(E0)];
+                    false -> [al_car(E0), Ak]
+                end,
+                Fx
+            ),
+            A2 = xa_air_opt_loop_emit(
+                al_cdr(A1),
+                "lv_a2",
+                "f64",
+                Sop,
+                case al_truthy(Af) of
+                    true -> [al_car(A1), al_car(E1)];
+                    false -> [al_car(E1), al_car(A1)]
+                end,
+                Fx
+            ),
+            xa_air_opt_lv_fr_b_steps(
+                al_cdr(Bspecs),
+                xa_air_opt_lv_set_nth(Hvars, K, al_car(A2), 0, nil),
+                Off,
+                Lmap,
+                Smap,
+                Vty,
+                al_cdr(A2),
+                Fx
+            )
+    end.
+
+%% Set every cache index in `cidxs` of `hvs` to `nl`.
+% local
+xa_air_opt_lv_fr_zero_caches(Cidxs, Hvs, Nl) ->
+    case (Cidxs =:= nil orelse Cidxs =:= []) of
+        true -> Hvs;
+        false ->
+            xa_air_opt_lv_fr_zero_caches(
+                al_cdr(Cidxs),
+                xa_air_opt_lv_set_nth(Hvs, al_car(Cidxs), Nl, 0, nil),
+                Nl
+            )
+    end.
+
+%% Extract lanes 0 and 1 of each Mode A exit vector acc `evars` into `hvs`: `(hvs' . ms)`.
+% local
+xa_air_opt_lv_fr_a_ex(Prs, Evars, Hvs, Ms, Fx) ->
+    case (Prs =:= nil orelse Prs =:= []) of
+        true -> al_cons(Hvs, Ms);
+        false ->
+            P = al_car(Prs),
+            E0 = xa_air_opt_loop_emit(
+                Ms,
+                "lv_x0",
+                "f64",
+                "v.extract",
+                [['imm-type', "f64"], al_car(Evars), ['imm-i', 0]],
+                Fx
+            ),
+            E1 = xa_air_opt_loop_emit(
+                al_cdr(E0),
+                "lv_x1",
+                "f64",
+                "v.extract",
+                [['imm-type', "f64"], al_car(Evars), ['imm-i', 1]],
+                Fx
+            ),
+            H1 = xa_air_opt_lv_set_nth(
+                xa_air_opt_lv_set_nth(Hvs, al_nth(0, P), al_car(E0), 0, nil),
+                al_nth(1, P),
+                al_car(E1),
+                0,
+                nil
+            ),
+            xa_air_opt_lv_fr_a_ex(al_cdr(Prs), al_cdr(Evars), H1, al_cdr(E1), Fx)
+    end.
+
+%% Allocate fresh `(name (vec f64 2))` header params for Mode A pairs: `(eps . taken)`.
+% local
+xa_air_opt_lv_fr_eps(Prs, Vty, Fx, Taken, Acc) ->
+    case (Prs =:= nil orelse Prs =:= []) of
+        true -> al_cons(lists:reverse(Acc), Taken);
+        false ->
+            Nm = xa_air_opt_licm_fresh("lv_va", "_", 0, al_at(Fx, 2), Taken),
+            xa_air_opt_lv_fr_eps(al_cdr(Prs), Vty, Fx, al_put(Taken, Nm, true), al_cons([Nm, Vty], Acc))
+    end.
+
+%% Emit Mode A or Mode B `(vec f64 2)` reduction loop with D1 trip-count fast filter and optional 2x body unroll (4 elems/iter).
+% local
+% -spec xa_air_opt_lv_fr_emit(any(), any(), any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
+xa_air_opt_lv_fr_emit(Fn, Fx, Lp, Iv, Mode, Specs, Cidxs, Lds, Scs, Nacc) ->
+    Vty = [vec, "f64", 2],
+    Unit = case al_truthy(al_at(Iv, 2)) of
+        true -> 8;
+        false -> 1
+    end,
+    Dk = xa_air_opt_loop_disp(Lp, Fx, #{}),
+    U2 = ((xa_list_len(Lds) =< 4) andalso (Nacc =< 2)),
+    Ve = case al_truthy(U2) of
+        true -> 4;
+        false -> 2
+    end,
+    MinE = case (Mode =:= b) of
+        true -> 32;
+        false -> 16
+    end,
+    Am = al_at(Dk, 2),
+    B0 = xa_air_opt_loop_b0(Iv, Dk, xa_air_opt_loop_ms(al_at(Dk, 3)), Fx),
+    Ml = xa_air_opt_loop_mat(al_at(Iv, 4), Lp, Fx, Am, al_cdr(B0), 0),
+    Vl = case (Ml =:= nil orelse Ml =:= []) of
+        true -> nil;
+        false ->
+            xa_air_opt_loop_emit2(
+                al_cdr(Ml),
+                "lv_vl",
+                "i64",
+                "lv_vo",
+                "b1",
+                "l.sub.ovf",
+                [al_car(Ml), ['imm-i', al_wrap((Ve * Unit))]],
+                Fx
+            )
+    end,
+    Ml2 = case (Vl =:= nil orelse Vl =:= []) of
+        true -> nil;
+        false ->
+            xa_air_opt_loop_emit2(
+                al_nth(2, Vl),
+                "lv_ml",
+                "i64",
+                "lv_mo",
+                "b1",
+                "l.sub.ovf",
+                [al_car(Ml), ['imm-i', al_wrap((MinE * Unit))]],
+                Fx
+            )
+    end,
+    Nf1 = case (Ml2 =:= nil orelse Ml2 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_lv_u_noflags([al_nth(1, Vl), al_nth(1, Ml2)], al_nth(2, Ml2), Fx, nil)
+    end,
+    C1 = case (Nf1 =:= nil orelse Nf1 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_loop_emit(al_cdr(Nf1), "lv_ge", "b1", "l.le", [al_car(B0), al_nth(0, Ml2)], Fx)
+    end,
+    A1 = case (C1 =:= nil orelse C1 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_loop_all(al_cons(al_car(C1), al_car(Nf1)), al_cdr(C1), Fx)
+    end,
+    Hl = case (A1 =:= nil orelse A1 =:= []) of
+        true -> nil;
+        false ->
+            xa_air_opt_loop_emit(
+                xa_air_opt_loop_ms(al_at(al_cdr(A1), 1)),
+                "lv_hl",
+                "i64",
+                "l.add",
+                [al_nth(0, Vl), ['imm-i', al_wrap((al_wrap((Ve - 1)) * Unit))]],
+                Fx
+            )
+    end,
+    Cl = case (Hl =:= nil orelse Hl =:= []) of
+        true -> nil;
+        false -> xa_air_opt_lv_fr_chk_lds(Lds, al_car(B0), al_car(Hl), Iv, Lp, Fx, Am, nil, #{}, al_cdr(Hl))
+    end,
+    Sb = case (Cl =:= nil orelse Cl =:= []) of
+        true -> nil;
+        false -> xa_air_opt_lv_fr_bcast(Scs, Vty, Lp, Fx, Am, #{}, al_nth(2, Cl))
+    end,
+    case (Sb =:= nil orelse Sb =:= []) of
+        true -> nil;
+        false ->
+            Dps = xa_air_opt_loop_param_vars(al_at(Dk, 1), nil),
+            Ai = case (Mode =:= a) of
+                true -> xa_air_opt_lv_fr_a_inits(Specs, Dps, Vty, al_nth(0, Cl), nil, al_cdr(Sb), Fx);
+                false -> [al_nth(0, Cl), nil, al_cdr(Sb)]
+            end,
+            All = xa_air_opt_loop_all(al_nth(0, Ai), al_nth(2, Ai), Fx),
+            Tk0 = al_at(al_cdr(All), 1),
+            NeedEx = ((Mode =:= a) orelse (is_list(Cidxs) andalso Cidxs =/= [])),
+            D2Nm = xa_air_opt_loop_fresh_blk(al_at(Lp, 5), "_lve", 0, al_at(Fx, 1), Tk0),
+            VbNm = xa_air_opt_loop_fresh_blk(al_at(Lp, 5), "_vb", 0, al_at(Fx, 1), al_put(Tk0, D2Nm, true)),
+            VeNm = case al_truthy(NeedEx) of
+                true ->
+                    xa_air_opt_loop_fresh_blk(
+                        al_at(Lp, 5),
+                        "_ve",
+                        0,
+                        al_at(Fx, 1),
+                        al_put(al_put(Tk0, D2Nm, true), VbNm, true)
+                    );
+                false -> nil
+            end,
+            Tk1 = case al_truthy(NeedEx) of
+                true -> al_put(al_put(al_put(Tk0, D2Nm, true), VbNm, true), VeNm, true);
+                false -> al_put(al_put(Tk0, D2Nm, true), VbNm, true)
+            end,
+            Epr = case (Mode =:= a) of
+                true -> xa_air_opt_lv_fr_eps(Specs, Vty, Fx, Tk1, nil);
+                false -> al_cons(nil, Tk1)
+            end,
+            Vh = xa_air_opt_lv_mk_vhdr(Lp, Iv, Fx, al_nth(0, Vl), al_car(Epr), VbNm, VeNm, al_cdr(Epr)),
+            Off = xa_air_opt_lv_byte_off(al_nth(4, Vh), Iv, 8, 11, xa_air_opt_loop_ms(al_nth(5, Vh)), Fx),
+            St1 = case (Mode =:= a) of
+                true ->
+                    xa_air_opt_lv_fr_a_steps(
+                        Specs,
+                        al_nth(3, Vh),
+                        al_car(Off),
+                        al_nth(1, Cl),
+                        al_car(Sb),
+                        Vty,
+                        al_cdr(Off),
+                        Fx,
+                        nil
+                    );
+                false ->
+                    xa_air_opt_lv_fr_b_steps(
+                        Specs,
+                        al_nth(2, Vh),
+                        al_car(Off),
+                        al_nth(1, Cl),
+                        al_car(Sb),
+                        Vty,
+                        al_cdr(Off),
+                        Fx
+                    )
+            end,
+            St = case (not al_truthy(U2)) of
+                true -> St1;
+                false ->
+                    M1 = al_vec([al_at(al_cdr(St1), 0), al_at(al_cdr(St1), 1), #{}]),
+                    O2 = xa_air_opt_loop_emit(M1, "lv_o2", "i64", "l.add", [al_car(Off), ['imm-i', 16]], Fx),
+                    case (Mode =:= a) of
+                        true ->
+                            xa_air_opt_lv_fr_a_steps(
+                                Specs,
+                                al_car(St1),
+                                al_car(O2),
+                                al_nth(1, Cl),
+                                al_car(Sb),
+                                Vty,
+                                al_cdr(O2),
+                                Fx,
+                                nil
+                            );
+                        false ->
+                            xa_air_opt_lv_fr_b_steps(
+                                Specs,
+                                al_car(St1),
+                                al_car(O2),
+                                al_nth(1, Cl),
+                                al_car(Sb),
+                                Vty,
+                                al_cdr(O2),
+                                Fx
+                            )
+                    end
+            end,
+            In = xa_air_opt_lv_step_iv(
+                al_nth(4, Vh),
+                Iv,
+                case (Mode =:= a) of
+                    true -> case al_truthy(U2) of
+                        true -> 2;
+                        false -> 1
+                    end;
+                    false -> case al_truthy(U2) of
+                        true -> 4;
+                        false -> 2
+                    end
+                end,
+                al_cdr(St),
+                Fx
+            ),
+            Jargs = case (Mode =:= a) of
+                true -> (xa_air_opt_lv_set_nth(al_nth(2, Vh), al_at(Iv, 0), al_car(In), 0, nil) ++ al_car(St));
+                false -> xa_air_opt_lv_set_nth(al_car(St), al_at(Iv, 0), al_car(In), 0, nil)
+            end,
+            Vbody = xa_air_mk_blk(
+                -1,
+                VbNm,
+                nil,
+                xa_air_list_to_vec(lists:reverse(al_at(al_cdr(In), 0))),
+                xa_air_opt_loop_jump(['blk-ref', al_nth(1, Vh), Jargs]),
+                nil
+            ),
+            Vexit = case (not al_truthy(NeedEx)) of
+                true -> nil;
+                false -> xa_air_opt_lv_fr_mk_exit(VeNm, Lp, Mode, Specs, Cidxs, Vty, Fx, al_at(al_cdr(In), 1))
+            end,
+            Href = ['blk-ref', al_at(Lp, 5), Dps],
+            Dblk = xa_air_opt_loop_disp_blk(
+                Dk,
+                al_cdr(A1),
+                xa_air_mk_term("br", [al_car(A1), ['blk-ref', D2Nm, nil], Href], nil, nil)
+            ),
+            D2blk = xa_air_mk_blk(
+                -1,
+                D2Nm,
+                nil,
+                xa_air_list_to_vec(lists:reverse(al_at(al_cdr(All), 0))),
+                xa_air_mk_term(
+                    "br",
+                    [al_car(All), ['blk-ref', al_nth(1, Vh), (Dps ++ al_nth(1, Ai))], Href],
+                    nil,
+                    nil
+                ),
+                nil
+            ),
+            Nblks = case al_truthy(NeedEx) of
+                true -> [Dblk, D2blk, al_nth(0, Vh), Vbody, Vexit];
+                false -> [Dblk, D2blk, al_nth(0, Vh), Vbody]
+            end,
+            al_cons(xa_air_opt_loop_assemble(Fn, Fx, Lp, #{}, Nblks, al_at(Dk, 0)), al_nth(1, Vh))
+    end.
+
+%% Build exit block `ve-nm` for Mode A (extract paired lanes) and/or lazy-rebox caches (reset `cidxs` to `nil`).
+% local
+xa_air_opt_lv_fr_mk_exit(VeNm, Lp, Mode, Specs, Cidxs, Vty, Fx, Taken) ->
+    Hps = xa_air_blk_params(al_at(al_at(Fx, 0), al_at(Lp, 0))),
+    Rn = xa_air_opt_loop_name_vals(Hps, Fx, #{}, Taken),
+    Eps0 = xa_air_opt_loop_ren_params(Hps, al_car(Rn), nil),
+    Hvs0 = xa_air_opt_loop_param_vars(Eps0, nil),
+    Epr = case (Mode =:= a) of
+        true -> xa_air_opt_lv_fr_eps(Specs, Vty, Fx, al_cdr(Rn), nil);
+        false -> al_cons(nil, al_cdr(Rn))
+    end,
+    Ms0 = xa_air_opt_loop_ms(al_cdr(Epr)),
+    Ex1 = case (Mode =:= a) of
+        true -> xa_air_opt_lv_fr_a_ex(Specs, xa_air_opt_loop_param_vars(al_car(Epr), nil), Hvs0, Ms0, Fx);
+        false -> al_cons(Hvs0, Ms0)
+    end,
+    Nl = case (is_list(Cidxs) andalso Cidxs =/= []) of
+        true -> xa_air_opt_loop_emit(al_cdr(Ex1), "lv_nl", "val", "h.const", [['imm-nil']], Fx);
+        false -> al_cons(nil, al_cdr(Ex1))
+    end,
+    Hvs2 = case (is_list(Cidxs) andalso Cidxs =/= []) of
+        true -> xa_air_opt_lv_fr_zero_caches(Cidxs, al_car(Ex1), al_car(Nl));
+        false -> al_car(Ex1)
+    end,
+    xa_air_mk_blk(
+        -1,
+        VeNm,
+        (Eps0 ++ al_car(Epr)),
+        xa_air_list_to_vec(lists:reverse(al_at(al_cdr(Nl), 0))),
+        xa_air_opt_loop_jump(['blk-ref', al_at(Lp, 5), Hvs2]),
+        nil
+    ).
+
+%% Collect all expression trees from Mode A pairs or Mode B specs for `xa-air-opt-lv-fr-scan`.
+% local
+xa_air_opt_lv_fr_trees(Mode, Specs, Acc) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> Acc;
+        false -> case (Mode =:= a) of
+            true -> U = al_nth(2, al_car(Specs)),
+            xa_air_opt_lv_fr_trees(
+                Mode,
+                al_cdr(Specs),
+                case (al_car(U) =:= ufma) of
+                    true -> [al_nth(1, U) | al_cons(al_nth(2, U), Acc)];
+                    false -> al_cons(al_nth(3, U), Acc)
+                end
+            );
+            false -> xa_air_opt_lv_fr_trees(Mode, al_cdr(Specs), al_cons(al_nth(3, al_car(Specs)), Acc))
+        end
+    end.
+
+%% Count loads in `lds` carrying non-empty invariant offset addends (`invs`).
+% local
+% -spec xa_air_opt_lv_fr_noffs(any(), integer()) -> any().
+xa_air_opt_lv_fr_noffs(Lds, N) ->
+    case (Lds =:= nil orelse Lds =:= []) of
+        true -> N;
+        false ->
+            xa_air_opt_lv_fr_noffs(
+                al_cdr(Lds),
+                case al_pairp(al_cdr(al_car(Lds))) of
+                    true -> al_wrap((N + 1));
+                    false -> N
+                end
+            )
+    end.
+
+%% Try bit-exact `(vec f64 2)` reduction vectorization (Mode A: 2x-unrolled paired accs; Mode B: `2..4` acc term SIMD).
+xa_air_opt_lv_try_f64_red(Fn, Fx, Lp, Iv) ->
+    Blocks = al_at(Fx, 0),
+    Bids = al_at(Lp, 2),
+    Unit = case al_truthy(al_at(Iv, 2)) of
+        true -> 8;
+        false -> 1
+    end,
+    Mode = case (al_at(Iv, 5) =:= al_wrap((2 * Unit))) of
+        true -> a;
+        false -> case (al_at(Iv, 5) =:= Unit) of
+            true -> b;
+            false -> nil
+        end
+    end,
+    Tbid = maps:get(al_nth(1, al_at(Iv, 6)), al_at(Fx, 1), nil),
+    Tblk = case ((not (Mode =:= nil orelse Mode =:= [])) andalso
+        (xa_list_len(Bids) =:= 2) andalso
+        is_number(Tbid)) of
+        true -> al_at(Blocks, Tbid);
+        false -> nil
+    end,
+    Mc = case ((not (Tblk =:= nil orelse Tblk =:= [])) andalso al_truthy(xa_air_opt_lv_pure_blk_p(Tblk))) of
+        true -> xa_air_opt_lv_mem_counts(xa_air_blk_insts(Tblk), 0, al_len(xa_air_blk_insts(Tblk)), 0, 0);
+        false -> nil
+    end,
+    case (not ((is_list(Mc) andalso Mc =/= []) andalso (al_car(Mc) >= 1) andalso (al_cdr(Mc) =:= 0))) of
+        true -> nil;
+        false ->
+            Hps = xa_air_blk_params(al_at(Blocks, al_at(Lp, 0))),
+            Cmap = xa_air_opt_lv_mv_cache_map(Lp, Iv, Fx),
+            Pr = xa_air_opt_lv_fr_params(Hps, 0, Iv, Lp, Cmap, Fx, nil, nil),
+            Accs = case (Pr =:= nil orelse Pr =:= []) of
+                true -> nil;
+                false -> al_car(Pr)
+            end,
+            Nacc = xa_list_len(Accs),
+            case ((Pr =:= nil orelse Pr =:= []) orelse (Nacc < 2) orelse (Nacc > 4)) of
+                true -> nil;
+                false -> case (Mode =:= a) of
+                    true -> Sp = case ((Nacc =:= 2) orelse (Nacc =:= 4)) of
+                        true -> xa_air_opt_lv_fr_split_a(Accs, Hps, Lp, Iv, Fx, nil, nil);
+                        false -> nil
+                    end,
+                    Prs = case ((is_list(Sp) andalso Sp =/= []) andalso (xa_list_len(al_car(Sp)) =:= xa_list_len(al_cdr(Sp)))) of
+                        true -> xa_air_opt_lv_fr_pair_a(al_car(Sp), al_cdr(Sp), #{}, nil);
+                        false -> nil
+                    end,
+                    Sc = case (is_list(Prs) andalso Prs =/= []) of
+                        true -> xa_air_opt_lv_fr_scan(xa_air_opt_lv_fr_trees(a, Prs, nil), nil, nil, nil, 0);
+                        false -> nil
+                    end,
+                    case ((is_list(Sc) andalso Sc =/= []) andalso
+                        (xa_list_len(al_nth(0, Sc)) >= 1) andalso
+                        (xa_list_len(al_nth(0, Sc)) =< 5) andalso
+                        (xa_list_len(al_nth(1, Sc)) =< 6)) of
+                        true -> xa_air_opt_lv_fr_emit(Fn, Fx, Lp, Iv, a, Prs, al_cdr(Pr), al_nth(0, Sc), al_nth(1, Sc), Nacc);
+                        false -> nil
+                    end;
+                    false -> Bs = xa_air_opt_lv_fr_match_b(Accs, Hps, Lp, Iv, Fx, nil),
+                    Sc_1 = case (is_list(Bs) andalso Bs =/= []) of
+                        true -> xa_air_opt_lv_fr_scan(xa_air_opt_lv_fr_trees(b, Bs, nil), nil, nil, nil, 0);
+                        false -> nil
+                    end,
+                    Nlds = case (is_list(Sc_1) andalso Sc_1 =/= []) of
+                        true -> xa_list_len(al_nth(0, Sc_1));
+                        false -> 0
+                    end,
+                    Noffs = case (is_list(Sc_1) andalso Sc_1 =/= []) of
+                        true -> xa_air_opt_lv_fr_noffs(al_nth(0, Sc_1), 0);
+                        false -> 0
+                    end,
+                    case ((is_list(Sc_1) andalso Sc_1 =/= []) andalso
+                        (al_wrap((Nlds + al_nth(3, Sc_1))) > al_wrap((Noffs + Nacc))) andalso
+                        (Nlds >= 1) andalso
+                        (Nlds =< 5) andalso
+                        (xa_list_len(al_nth(1, Sc_1)) =< 4)) of
+                        true -> xa_air_opt_lv_fr_emit(Fn, Fx, Lp, Iv, b, Bs, al_cdr(Pr), al_nth(0, Sc_1), al_nth(1, Sc_1), Nacc);
+                        false -> nil
+                    end
+                end
+            end
+    end.
 
 %% Alien semantics helpers
 

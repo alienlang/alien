@@ -1633,26 +1633,32 @@ template <typename F = AlVal>
 
 /// Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
 /// trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-/// held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-/// buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
-/// included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
+/// held (ok nil when an insert would exceed it or off + len(d) would wrap past 2^60-1); empty data
+/// is a no-op so it never replaces a buffered chunk or spends the chunk cap. The ordered chunk tree
+/// keeps every frame, duplicates included, at O(log n) plus the chunks it overlaps, never a pass
+/// over every buffered chunk.
 [[nodiscard]] RxIns reasm_insert(ChunkTree chunks, int64_t rxo, int64_t off, std::string d, int64_t cap) {
-  const auto end = al_fx_add(off, al_len(d));
-  if ((al_len(d) == int64_t{0}) || (end <= rxo)) {
-    return make_rxins(chunks, rxo, nullptr, true);
-  } else if (off <= rxo) {
-    const auto head = al_sub(d, al_fx_sub(rxo, off), al_len(d));
-    const auto ab = absorb(chunks, end, "");
-    const auto first = al_if((al_len(al_tail(ab)) == int64_t{0}), [&]() { return al_list(head); }, [&]() { return al_list(al_tail(ab), head); });
-    return reasm_drain(al_head(ab), al_fx_add(end, al_len(al_tail(ab))), first);
+  const auto dlen = al_len(d);
+  if ((off < int64_t{0}) || (off > al_fx_sub(vlq_ceiling(), dlen))) {
+    return make_rxins(chunks, rxo, nullptr, nullptr);
   } else {
-    const auto ps = uncovered_pieces(chunks, off, d);
-    if (al_list_empty(ps)) {
+    const auto end = al_fx_add(off, dlen);
+    if ((dlen == int64_t{0}) || (end <= rxo)) {
       return make_rxins(chunks, rxo, nullptr, true);
-    } else if (al_fx_add(ck_count(chunks), al_len(ps)) > cap) {
-      return make_rxins(chunks, rxo, nullptr, nullptr);
+    } else if (off <= rxo) {
+      const auto head = al_sub(d, al_fx_sub(rxo, off), dlen);
+      const auto ab = absorb(chunks, end, "");
+      const auto first = al_if((al_len(al_tail(ab)) == int64_t{0}), [&]() { return al_list(head); }, [&]() { return al_list(al_tail(ab), head); });
+      return reasm_drain(al_head(ab), al_fx_add(end, al_len(al_tail(ab))), first);
     } else {
-      return make_rxins(put_pieces(chunks, ps), rxo, nullptr, true);
+      const auto ps = uncovered_pieces(chunks, off, d);
+      if (al_list_empty(ps)) {
+        return make_rxins(chunks, rxo, nullptr, true);
+      } else if (al_fx_add(ck_count(chunks), al_len(ps)) > cap) {
+        return make_rxins(chunks, rxo, nullptr, nullptr);
+      } else {
+        return make_rxins(put_pieces(chunks, ps), rxo, nullptr, true);
+      }
     }
   }
 }
@@ -2242,12 +2248,10 @@ template <typename F = AlVal>
   return acc;
 }
 
-/// Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
+/// Time-threshold loss delay: 9/8 of the larger RTT estimate without 61-bit multiply wrap, at least 1 ms.
 [[nodiscard]] int64_t loss_delay(QCong cc) {
-  return imax(
-    int64_t{1000000},
-    al_fx_div(al_fx_mul(int64_t{9}, imax(cc.srtt, cc.latest)), int64_t{8})
-  );
+  const auto r = imax(cc.srtt, cc.latest);
+  return imax(int64_t{1000000}, al_fx_add(r, al_fx_div(r, int64_t{8})));
 }
 
 /// Probe timeout period for space i, before exponential backoff.
@@ -2255,7 +2259,7 @@ template <typename F = AlVal>
   return al_fx_add(cc.srtt, al_fx_add(imax(al_fx_mul(int64_t{4}, cc.rttvar), int64_t{1000000}), ((i == int64_t{2}) ? int64_t{5000000} : int64_t{0})));
 }
 
-/// Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3).
+/// Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3) without 61-bit multiply wrap.
 [[nodiscard]] QCong rtt_update(QCong cc, int64_t sample) {
   const auto s = imax(sample, int64_t{1000});
   if (cc.latest == int64_t{0}) {
@@ -2264,15 +2268,14 @@ template <typename F = AlVal>
       s
     );
   } else {
-    const auto var = al_fx_add(al_fx_div(al_fx_mul(int64_t{3}, cc.rttvar), int64_t{4}), al_fx_div(imax(al_fx_sub(cc.srtt, s), al_fx_sub(s, cc.srtt)), int64_t{4}));
+    const auto srtt = cc.srtt;
+    const auto rv = cc.rttvar;
+    const auto diff = al_if((srtt >= s), [&]() { return al_fx_sub(srtt, s); }, [&]() { return al_fx_sub(s, srtt); });
+    const auto rv34 = al_fx_add(al_fx_mul(al_fx_div(rv, int64_t{4}), int64_t{3}), al_fx_div(al_fx_mul((rv & int64_t{3}), int64_t{3}), int64_t{4}));
+    const auto var = al_fx_add(rv34, al_fx_div(diff, int64_t{4}));
+    const auto sr78 = al_fx_add(al_fx_mul(al_fx_div(srtt, int64_t{8}), int64_t{7}), al_fx_div(al_fx_mul((srtt & int64_t{7}), int64_t{7}), int64_t{8}));
     return qcong_with_latest(
-      qcong_with_rttvar(
-        qcong_with_srtt(
-          cc,
-          al_fx_add(al_fx_div(al_fx_mul(int64_t{7}, cc.srtt), int64_t{8}), al_fx_div(s, int64_t{8}))
-        ),
-        var
-      ),
+      qcong_with_rttvar(qcong_with_srtt(cc, al_fx_add(sr78, al_fx_div(s, int64_t{8}))), var),
       s
     );
   }
@@ -2544,7 +2547,7 @@ template <typename F = AlVal>
   const auto win = al_shl(int64_t{1}, imax(int64_t{1}, imin(int64_t{32}, nbits)));
   const auto hwin = al_shr(win, int64_t{1});
   const auto mask = al_fx_sub(win, int64_t{1});
-  const auto cand = (al_fx_sub(expected, (expected & mask)) | truncated);
+  const auto cand = (al_fx_sub(expected, (expected & mask)) | (truncated & mask));
   if ((cand <= al_fx_sub(expected, hwin)) && (cand < al_fx_sub(vlq_ceiling(), win))) {
     return al_fx_add(cand, win);
   } else if ((al_fx_sub(cand, hwin) > expected) && (cand >= win)) {
@@ -2971,7 +2974,8 @@ template <typename V = AlVal>
   }
 }
 
-/// Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0).
+/// Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0),
+/// clamping at max-stream-count without 61-bit overflow.
 [[nodiscard]] std::pair<QFlow, int64_t> flow_credit_streams(QFlow fl, int64_t w, bool uni) {
   const auto closed = al_fx_add(int64_t{1}, al_if(uni, [&]() { return fl.peer_uni_closed; }, [&]() { return fl.peer_bidi_closed; }));
   const auto lim = al_if(uni, [&]() { return fl.our_max_uni; }, [&]() { return fl.our_max_bidi; });
@@ -2979,19 +2983,25 @@ template <typename V = AlVal>
   if (al_fx_sub(lim, closed) >= imax(int64_t{1}, al_fx_div(w, int64_t{2}))) {
     return std::pair<QFlow, int64_t>{fl1, int64_t{0}};
   } else {
-    const auto nl = al_fx_add(closed, w);
-    return std::pair<QFlow, int64_t>{al_if(uni, [&]() { return qflow_with_our_max_uni(fl1, nl); }, [&]() { return qflow_with_our_max_bidi(fl1, nl); }), nl};
+    const auto cap = max_stream_count();
+    const auto wpos = imax(int64_t{0}, w);
+    const auto nl = al_if(((closed >= cap) || (wpos > al_fx_sub(cap, closed))), [&]() { return cap; }, [&]() { return al_fx_add(closed, wpos); });
+    if (nl <= lim) {
+      return std::pair<QFlow, int64_t>{fl1, int64_t{0}};
+    } else {
+      return std::pair<QFlow, int64_t>{al_if(uni, [&]() { return qflow_with_our_max_uni(fl1, nl); }, [&]() { return qflow_with_our_max_bidi(fl1, nl); }), nl};
+    }
   }
 }
 
-/// Open the next local stream in fl if within peer limits, returning (updated-flow . new-stream) or nil.
+/// Open the next local stream in fl if within peer limits and max-stream-count, returning (updated-flow . new-stream) or nil.
 [[nodiscard]] std::optional<std::pair<QFlow, QStream>> flow_open_stream(QFlow fl, bool client, bool bidi, int64_t rx_max) {
   const auto n = al_if(bidi, [&]() { return fl.next_bidi; }, [&]() { return fl.next_uni; });
   const auto lim = al_if(bidi, [&]() { return fl.peer_max_bidi; }, [&]() { return fl.peer_max_uni; });
-  const auto sid = al_fx_add(al_fx_mul(n, int64_t{4}), al_fx_add((client ? int64_t{0} : int64_t{1}), (bidi ? int64_t{0} : int64_t{2})));
-  if (n >= lim) {
+  if ((n < int64_t{0}) || (n >= lim) || (n >= max_stream_count())) {
     return std::nullopt;
   } else {
+    const auto sid = al_fx_add(al_fx_mul(n, int64_t{4}), al_fx_add((client ? int64_t{0} : int64_t{1}), (bidi ? int64_t{0} : int64_t{2})));
     return al_cons(al_if(bidi, [&]() { return qflow_with_next_bidi(fl, al_fx_add(n, int64_t{1})); }, [&]() { return qflow_with_next_uni(fl, al_fx_add(n, int64_t{1})); }), new_stream(
       sid,
       al_if(bidi, [&]() { return fl.peer_sd_br; }, [&]() { return fl.peer_sd_uni; }),

@@ -2033,7 +2033,7 @@ func lossDeadline(c QConn, i int64) int64 {
 // local
 func ptoDeadline(c QConn, i int64) int64 {
 	sp := cspace(c, i)
-	return qtx.ptoDeadlineVal(snTmax(qspaceSent(sp)), keysOk(qspaceTx(sp)), qconnCc(c), i)
+	return qtx.ptoDeadlineVal(snTmax(qspaceSent(sp)), spaceTxOk(c, i), qconnCc(c), i)
 }
 
 // Earliest PTO deadline across spaces.
@@ -2047,7 +2047,7 @@ func ptoAny(c QConn) int64 {
 func probeSpace(c QConn, i int64) QConn {
 	sp := cspace(c, i)
 	p := snMin(qspaceSent(sp))
-	if ((p == nil) || (!alTruthy(keysOk(qspaceTx(sp))))) {
+	if ((p == nil) || (!(alTruthy(spaceTxOk(c, i))))) {
 		return c
 	} else {
 		c1 := cset(c, i, qspaceWithSent(sp, snDropMin(qspaceSent(sp))))
@@ -3071,6 +3071,7 @@ func quicDebugAcks(cfg QuicConfig, n int64, step int64, fs []QFrame, now int64, 
 	c := debugPtos(framesLoop(c1, 2, fs, now), ptos)
 	sp2 := cspace(c, 2)
 	left := snAll(qspaceSent(sp2), nil)
+	ptoDl := ptoDeadline(c, 2)
 	_w := qtx.skuWipeBang(qconnKu(c))
 	return []any{
 		qconnErrCode(c),
@@ -3082,7 +3083,7 @@ func quicDebugAcks(cfg QuicConfig, n int64, step int64, fs []QFrame, now int64, 
 		alLen(qspacePending(sp2)),
 		pnSum(left, 0),
 		lossDeadline(c, 2),
-		ptoDeadline(c, 2),
+		ptoDl,
 		pendingDigest(qspacePending(sp2), 0, 0),
 	}
 }

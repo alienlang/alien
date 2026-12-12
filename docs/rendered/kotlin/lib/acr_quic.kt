@@ -1224,7 +1224,7 @@ object AcrQuic {
     // PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight.
     private fun ptoDeadline(c: QConn, i: Long): Long {
         val sp = cspace(c, i)
-        return Qtx.ptoDeadlineVal(snTmax(sp.sent), keysOk(sp.tx), c.cc, i)
+        return Qtx.ptoDeadlineVal(snTmax(sp.sent), spaceTxOk(c, i), c.cc, i)
     }
 
     // Earliest PTO deadline across spaces.
@@ -1236,7 +1236,7 @@ object AcrQuic {
     private fun probeSpace(c: QConn, i: Long): QConn {
         val sp = cspace(c, i)
         val p = snMin(sp.sent)
-        if (p == null || !keysOk(sp.tx)) {
+        if (p == null || !(spaceTxOk(c, i))) {
             return c
         } else {
             val c1 = cset(c, i, sp.copy(sent = snDropMin(sp.sent)))
@@ -2156,6 +2156,7 @@ object AcrQuic {
         val c = debugPtos(framesLoop(c1, 2L, fs, now), ptos)
         val sp2 = cspace(c, 2L)
         val left = snAll(sp2.sent, null)
+        val ptoDl = ptoDeadline(c, 2L)
         val _w = Qtx.skuWipeBang(c.ku)
         return listOf(
             c.errCode,
@@ -2167,7 +2168,7 @@ object AcrQuic {
             sp2.pending.size,
             pnSum(left, 0L),
             lossDeadline(c, 2L),
-            ptoDeadline(c, 2L),
+            ptoDl,
             pendingDigest(sp2.pending, 0L, 0L)
         )
     }

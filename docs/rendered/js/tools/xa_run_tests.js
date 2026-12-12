@@ -3279,6 +3279,13 @@ function xrtWave1CoreTailJobs(repo, needCd, envS) {
       xrtAlnScript(repo, "tests/multi_target/x64_avx2_u64_loop_vec_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "o2-loop-vec-fma-mv", "", [
+      repo,
+      needCd,
+      "o2lvfmamv",
+      xrtAlnScript(repo, "tests/multi_target/o2_loop_vec_fma_mv_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "r434-frontend-soundness-hygiene", "", [
       repo,
       needCd,
