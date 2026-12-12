@@ -2008,15 +2008,27 @@
                        (fx= (car (sys-exec (list pyb "-m" "py_compile" pyf) "")) 0)))
              (js-syn (if (or (null nodeb) (fx= (len nodeb) 0)) t
                        (fx= (car (sys-exec (list nodeb "--check" jsf) "")) 0)))
-             (ok (and rs-ok py-ok js-ok cpp-ok other-ok py-syn js-syn)))
+             (el-a (xar-path-join td "esc_eloop_a.aln"))
+             (el-b (xar-path-join td "esc_eloop_b.aln"))
+             (ff (xar-path-join td "esc_fifo.aln"))
+             (_la (sys-exec (list "/bin/ln" "-s" el-b el-a) ""))
+             (_lb (sys-exec (list "/bin/ln" "-s" el-a el-b) ""))
+             (mkf (sys-exec (list "/usr/bin/mkfifo" ff) ""))
+             (fs-ok (and (xar-try-regular-file-p pyf)
+                         (not (xar-try-regular-file-p el-a))
+                         (not (xar-try-regular-file-p "/dev/null"))
+                         (or (not (fx= (car mkf) 0)) (not (xar-try-regular-file-p ff)))))
+             (ok (and rs-ok py-ok js-ok cpp-ok other-ok py-syn js-syn fs-ok)))
+        (sys-exec (list "/bin/rm" "-f" "--" el-a el-b ff) "")
         (xar-safe-unlink pyf)
         (xar-safe-unlink jsf)
         (xar-st-report "render-esc-inject" ok
           (if ok
-            "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok"
+            "FFI/JSDoc/comment injection, bidi, trigraph, C++ splice & ELOOP/FIFO guards ok"
             (cat "rs=" (xar-st-m-tf rs-ok) " py=" (xar-st-m-tf py-ok) " js=" (xar-st-m-tf js-ok)
                  " cpp=" (xar-st-m-tf cpp-ok) " other=" (xar-st-m-tf other-ok)
-                 " pysyn=" (xar-st-m-tf py-syn) " jssyn=" (xar-st-m-tf js-syn))))))))
+                 " pysyn=" (xar-st-m-tf py-syn) " jssyn=" (xar-st-m-tf js-syn)
+                 " fs=" (xar-st-m-tf fs-ok))))))))
 
 ;; Render every malformed/dotted AST probe across `langs` under `xa-try`, returning `""` on full pass or the first failure label.
 (def- xar-st-malformed-loop (cases langs) (!try)
@@ -2069,9 +2081,20 @@
                   (cons "dot-while" "(def f () (while t . 1))\n")
                   (cons "dot-progn" "(def f () (progn 1 . 2))\n")))
          (fail (xar-st-malformed-loop cases langs))
-         (ok (fx= (len fail) 0)))
-    (xar-st-report "render-malformed" ok
-      (if ok "malformed & dotted AST forms render cleanly across all 10 targets" fail))))
+         (cf1 (list 'def (sym "a b") nil (cat (bytes-byte 1) "hi")))
+         (cf2 (list 'def (sym "x)y;1") nil (sym "123")))
+         (cr1 (try-parse-lisp (xar-fmt-compact-flat cf1)))
+         (cr2 (try-parse-lisp (xar-fmt-compact-flat cf2)))
+         (cmp-ok (and (eq (at cr1 0) 'ok) (equal (car (at cr1 1)) cf1)
+                      (eq (at cr2 0) 'ok) (equal (car (at cr2 1)) cf2)))
+         (ok (and (fx= (len fail) 0) cmp-ok)))
+    (xar-st-report "render-malformed"
+      ok
+      (cond
+        (ok
+         "malformed, dotted & compact bar-sym/ctrl-str round-trip clean across all 10 targets")
+        ((fx> (len fail) 0) fail)
+        (t "compact flat bar-symbol or ctrl-char string round-trip mismatch")))))
 
 ;; Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
 ;; declarations and their `!io` applications, plus all six length-indexed vector annotations.
