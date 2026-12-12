@@ -18,7 +18,7 @@
           CscMatrix cscmatrix-p cscmatrix-nrows cscmatrix-ncols cscmatrix-indptr cscmatrix-indices cscmatrix-data
           csr-nnz csr-check csr-validate csr-from-coo csr-from-dense csr-to-dense csr-identity csr-poisson-2d
           csr-get csr-diagonal csr-transpose csr-to-csc csc-to-csr
-          csr-spmv csr-spmv-par csr-spmm csr-add csr-axpby csr-scale csr-norm
+          csr-spmv csr-spmv-par csr-spmv-into csr-spmv-par-into csr-spmm csr-add csr-axpby csr-scale csr-norm
           SolveOpts solveopts-p solveopts-rtol solveopts-atol solveopts-maxiter solveopts-restart
           SolveResult solveresult-p solveresult-x solveresult-iterations solveresult-residual solveresult-status
           solve-opts solve-status-name sparse-cg sparse-pcg sparse-bicgstab sparse-gmres)
@@ -123,6 +123,12 @@
 
   ;; y = A x over pmap-vec row strips, bit-identical to csr-spmv.
   (def csr-spmv-par ((a sc/CsrMatrix) (x f64-vec)) -> (res/Result f64-vec str) (sc/csr-spmv-par a x))
+
+  ;; y = A x in place into reusable unique buffer y (length nrows); mismatched length signals error.
+  (def csr-spmv-into ((a sc/CsrMatrix) (x &f64-vec) (y !f64-vec)) -> !f64-vec (sc/csr-spmv-into a x y))
+
+  ;; y = A x over 8 pmap-vec row strips in place into reusable unique y (length nrows); mismatched length signals error.
+  (def csr-spmv-par-into ((a sc/CsrMatrix) (x f64-vec) (y !f64-vec)) -> !f64-vec (sc/csr-spmv-par-into a x y))
 
   ;; C = A B by Gustavson's algorithm (canonical output).
   (def csr-spmm ((a sc/CsrMatrix) (b sc/CsrMatrix)) -> (res/Result sc/CsrMatrix str) (sc/csr-spmm a b))

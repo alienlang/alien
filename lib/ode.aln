@@ -20,7 +20,8 @@
           oderesult-nlu oderesult-naccept oderesult-nreject
           VerletResult verletresult-p verletresult-t verletresult-q verletresult-v verletresult-dim verletresult-status
           verletresult-nfev
-          ode-opts ode-opts-full ode-status-name ode-rk45 ode-rosenbrock ode-rosenbrock-jac ode-verlet)
+          ode-opts ode-opts-full ode-status-name ode-rk45 ode-rosenbrock ode-rosenbrock-jac ode-verlet
+          define-rk45-3d define-rosenbrock-jac-2d)
 
   (import result :as res)
   (import ode_core :as oc)
@@ -133,4 +134,12 @@
   ;; Symplectic velocity Verlet for q'' = a(q).
   (def ode-verlet ((acc oc/AccelFn) (q0 f64-vec) (v0 f64-vec) (t0 f64) (h f64) (nsteps i64) (every i64))
       -> (res/Result rk/VerletResult str)
-    (rk/verlet acc q0 v0 t0 h nsteps every)))
+    (rk/verlet acc q0 v0 t0 h nsteps every))
+
+  ;; Compile-time specialized 3D Dormand-Prince RK45 generator over `(t y0 y1 y2)` and `(e0 e1 e2)`.
+  (defmacro define-rk45-3d (name vars rhs-exprs)
+    `(rk/define-rk45-3d ,name ,vars ,rhs-exprs))
+
+  ;; Compile-time specialized 2D RODAS3 generator with analytic Jacobian over `(t y0 y1)`, `(f0 f1)`, `(j00 j01 j10 j11)`.
+  (defmacro define-rosenbrock-jac-2d (name vars rhs-exprs jac-exprs)
+    `(st/define-rosenbrock-jac-2d ,name ,vars ,rhs-exprs ,jac-exprs)))
