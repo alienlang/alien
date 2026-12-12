@@ -2590,6 +2590,74 @@ xa_air_rt_w1s_los_routines() ->
                     ]
                 ]
             ]
+        ],
+        [
+            routine,
+            "rt_w1s_los_drop",
+            [[m, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            ['if', ['!=', [xadd, i64, ['i64->ptr', m], 8, -1], 1], [ret]],
+            [
+                'let',
+                [[bytes, i64, [load, i64, ['i64->ptr', m], 0]]],
+                [
+                    impl,
+                    [apple, ['call-void', "rt_pal_munmap_raw", m, bytes]],
+                    [portable, ['sys-void', munmap, m, bytes]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_los_release_all_tc",
+            [[tc, i64], [unmap_tab, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [store, i64, ['i64->ptr', ['+', tc, 69704]], 0, 0],
+            [store, i64, ['i64->ptr', ['+', tc, 69712]], 0, 0],
+            [
+                'let',
+                [[tab, i64, [load, i64, ['i64->ptr', ['+', tc, 69648]], 0]]],
+                ['if', ['==', tab, 0], [ret]],
+                [
+                    'let',
+                    [
+                        [len, i64, [load, i64, ['i64->ptr', tab], 8]],
+                        [cap, i64, [load, i64, ['i64->ptr', tab], 0]],
+                        [ep, i64, ['+', tab, 16]],
+                        [i, i64, 0]
+                    ],
+                    [
+                        while,
+                        ['<', i, len],
+                        [
+                            'let',
+                            [[m, i64, ['and', [loadx, i64, ['i64->ptr', ep], i, 8, 0], -2]]],
+                            ['call-void', "rt_w1s_los_drop", m]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ],
+                    [store, i64, ['i64->ptr', tab], 8, 0],
+                    [
+                        'if',
+                        ['!=', unmap_tab, 0],
+                        [
+                            'let',
+                            [[bytes, i64, [call, "rt_w1s_sbin_bytes", cap]]],
+                            [store, i64, ['i64->ptr', ['+', tc, 69648]], 0, 0],
+                            [
+                                impl,
+                                [apple, ['call-void', "rt_pal_munmap_raw", tab, bytes]],
+                                [portable, ['sys-void', munmap, tab, bytes]]
+                            ]
+                        ],
+                        ['if', ['!=', len, 0], ['call-void', "rt_w1s_sbin_reindex", tab, 0]]
+                    ]
+                ]
+            ]
         ]
     ].
 

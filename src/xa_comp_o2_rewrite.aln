@@ -2401,6 +2401,17 @@
     (let ((is-lh (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks b)) "loop-header")))
       (xa-air-r1-lh-set blocks (fx+ b 1) nb (if is-lh (put m b t) m)))))
 
+;; True when an instruction of block `tb` (`insts[i..n)`) reads a var of `dset` and is itself a sink candidate whose result's
+;; use LCA (`lm`) lies outside `tb`: it may move out of `tb` this round, past the clone the `l.shl` rule substitutes in `tb`.
+(def- xa-air-r1-sbr-user-moves-p ((insts vec) (i i64) (n i64) (tb i64) dset lm vt)
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
+           (l (if (and (pairp ds) (null (cdr ds))) (get lm (xa-air-v-dst-name (car ds))) nil)))
+      (if (and (not (null l)) (not (fx= l tb)) (xa-air-sbb-ops-uses-any-p as dset)
+               (xa-air-r1-pure-sink-op-p (str (xa-air-inst-op ins))) (xa-air-r1-no-val-args-p as vt))
+        t
+        (xa-air-r1-sbr-user-moves-p insts (fx+ i 1) n tb dset lm vt)))))
+
 ;; Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
 ;; non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
 (def- xa-air-r1-sbr-scan ((blocks vec) (insts vec) (i i64) (b i64) lm um idom lh-m vt (nb i64) taken sink-m csub-m sunk-from kept chg)
@@ -2425,7 +2436,9 @@
                      (xa-air-r1-dom-p b (car us) idom nb) (xa-air-r1-dom-p b (cadr us) idom nb)
                      (xa-air-r1-no-lh-path-p (car us) b idom lh-m nb) (xa-air-r1-no-lh-path-p (cadr us) b idom lh-m nb)
                      (not (xa-air-r1-blk-pinned-uses-p blocks (car us) dn))
-                     (not (xa-air-r1-blk-pinned-uses-p blocks (cadr us) dn)))))
+                     (not (xa-air-r1-blk-pinned-uses-p blocks (cadr us) dn))
+                     (let ((ti (xa-air-blk-insts (vec-ref blocks (cadr us)))))
+                       (not (xa-air-r1-sbr-user-moves-p ti 0 (vec-len ti) (cadr us) (put (map) dn t) lm vt))))))
          (let* ((us (get um dn)) (t0 (car us)) (t1 (cadr us))
                 (dn2 (xa-air-opt-loop-fresh-blk (cat "_r1h_" dn "_") "" t1 vt taken))
                 (ins2 (xa-air-mk-inst (list (list dn2 (xa-air-v-dst-type (car ds)))) op (xa-air-inst-args ins)

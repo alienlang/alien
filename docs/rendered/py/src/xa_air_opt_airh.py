@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 188 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1998,7 +1998,19 @@ def xa_air_opt_h_dce(fn):
     return xa_air_opt_dce_fn(xa_air_opt_prune_unreachable(fn))
 
 # Bounded Leaf Inliner at AIR-H
-# Rejects AIR-H candidates with instrumentation, a special entry ABI, or dynamic return arity.
+# True when `fn` carries a wproof-pinned or finalized attribute that inlining must never inline or mutate.
+# local
+def xa_air_opt_h_inline_pinned_p(fn):
+    attrs = xa_air_fn_attrs(fn)
+    return al_or(
+        xa_air_v_has_attr_p(attrs, "wproof"),
+        lambda: al_or(
+            xa_air_v_has_attr_p(attrs, "wproof-body"),
+            lambda: al_or(xa_air_v_has_attr_p(attrs, "wproof-calls"), lambda: xa_air_v_has_attr_p(attrs, "h-final"))
+        )
+    )
+
+# Rejects AIR-H candidates with instrumentation, special entry/wproof ABI, or dynamic return arity.
 def xa_air_opt_h_inline_fn_forbidden_attr_p(fn):
     attrs = xa_air_fn_attrs(fn)
     return al_or(
@@ -2011,7 +2023,10 @@ def xa_air_opt_h_inline_fn_forbidden_attr_p(fn):
                     xa_air_v_has_attr_p(attrs, "prof-fid"),
                     lambda: al_or(
                         xa_air_v_has_attr_p(attrs, "trace"),
-                        lambda: al_or(xa_air_v_has_attr_p(attrs, "noreturn"), lambda: xa_air_v_has_attr_p(attrs, "var-results"))
+                        lambda: al_or(
+                            xa_air_v_has_attr_p(attrs, "noreturn"),
+                            lambda: al_or(xa_air_v_has_attr_p(attrs, "var-results"), lambda: xa_air_opt_h_inline_pinned_p(fn))
+                        )
                     )
                 )
             )
@@ -2238,8 +2253,64 @@ def xa_air_opt_h_inline_dir_call_ok_p(opstr, callee_name, valtbl, data_kinds, ar
         else None
     )
 
-# True when a `call.rt` is to a whitelisted leaf runtime (`xa-air-opt-sroa-inl-rt-p`) safe to clone in an inline (no
-# `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
+# Zero-alloc pure non-reentrant string/bytes/len runtime leaves safe to clone inside `-O2` multi-value (`mv-rt`) callees.
+# local
+def xa_air_opt_h_inline_o2_rt_p(rt_name, data_kinds):
+    return (
+        al_bool((not (data_kinds.get(sym("rt-ok")) is None))) and
+        (
+            al_bool((not (data_kinds.get(sym("mv-rt")) is None))) and
+            (
+                al_equal(rt_name, "rt_b_len") or
+                (
+                    al_equal(rt_name, "rt_b_string_length") or
+                    (
+                        al_equal(rt_name, "rt_b_vec_len") or
+                        (
+                            al_equal(rt_name, "rt_b_i64_vec_len") or
+                            (
+                                al_equal(rt_name, "rt_b_i32_vec_len") or
+                                (
+                                    al_equal(rt_name, "rt_b_u8_vec_len") or
+                                    (
+                                        al_equal(rt_name, "rt_b_f64_vec_len") or
+                                        (
+                                            al_equal(rt_name, "rt_b_f32_vec_len") or
+                                            (
+                                                al_equal(rt_name, "rt_b_bytes_find_byte") or
+                                                (
+                                                    al_equal(rt_name, "rt_b_bytes_find_byte_in") or
+                                                    (
+                                                        al_equal(rt_name, "rt_b_bytes_skip_ws") or
+                                                        (
+                                                            al_equal(rt_name, "rt_b_bytes_find_json_special") or
+                                                            (
+                                                                al_equal(rt_name, "rt_b_bytes_byte") or
+                                                                (
+                                                                    al_equal(rt_name, "rt_b_bytes_scan_atom") or
+                                                                    (
+                                                                        al_equal(rt_name, "rt_b_char_code_at") or
+                                                                        (al_equal(rt_name, "rt_b_string_eq_at") or al_equal(rt_name, "rt_b_string_find"))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when a `call.rt` is to a whitelisted leaf runtime safe to clone in an inline (no `unique`/`ret-guard`/
+# `handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
 def xa_air_opt_h_inline_call_rt_ok_p(ins, valtbl, data_kinds, args, attrs, facts, dsts):
     return (
         (
@@ -2280,7 +2351,13 @@ def xa_air_opt_h_inline_call_rt_ok_p(ins, valtbl, data_kinds, args, attrs, facts
                     if (not al_truthy(xa_air_v_has_attr_p(attrs, "ret-guard")))
                     else None
                 )
-                if al_truthy(xa_air_opt_sroa_inl_rt_p(str(xa_air_v_op_arg1(head(args))), data_kinds))
+                if al_truthy((
+                    lambda rtn:
+                        al_or(
+                            xa_air_opt_sroa_inl_rt_p(rtn, data_kinds),
+                            lambda: xa_air_opt_h_inline_o2_rt_p(rtn, data_kinds)
+                        )
+                )(str(xa_air_v_op_arg1(head(args)))))
                 else None
             )
             if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
@@ -2564,13 +2641,34 @@ def xa_air_opt_h_inline_multi_blks_ok_p(blocks, b, nb, nrets, valtbl, blkidx, da
         else:
             return None
 
-# Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
-# `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
-# with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees get `<= 180` whole-callee inst
-# and `<= 36`-block windows (so `!ffi` helpers whose `(ffi-* ...)` ops each expand to one inline `l.tc.load` +
-# `l.i64.to.ptr` + `l.load`/`l.store` + cold `call.rt` block pair at AIR-H still fit), subject to the existing
-# cap-subset check (`xa-air-cap-allowed-p`) at the call site. Multi-value DAGs have their own 12-block, 64-instruction
-# ceiling (pure) or 28-block, 160-instruction ceiling (impure).
+# True when `insts[i..n)` has no heavy generic BigInt/box op (`h.div`, `h.mod`, `h.f64.box`).
+# local
+def xa_air_opt_h_mv_no_heavy_insts_p(insts, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    else:
+        op = str(xa_air_inst_op(al_vec_ref(insts, i)))
+        if (al_equal(op, "h.div") or al_equal(op, "h.mod") or al_equal(op, "h.f64.box")):
+            return None
+        else:
+            return xa_air_opt_h_mv_no_heavy_insts_p(insts, al_wrap((i + 1)), n)
+
+# True when `blocks[b..nb)` has no heavy generic BigInt/box op (admits >12-block pure multi-value DAGs).
+# local
+def xa_air_opt_h_mv_no_heavy_p(blocks, b: int, nb: int) -> bool:
+    if (b >= nb):
+        return True
+    else:
+        is_ = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return (
+            xa_air_opt_h_mv_no_heavy_p(blocks, al_wrap((b + 1)), nb)
+            if al_truthy(xa_air_opt_h_mv_no_heavy_insts_p(is_, 0, al_len(is_)))
+            else None
+        )
+
+# Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. Pure
+# (`caps == 0`) fast multi-value (`2..4` returns) DAGs get `<= 96` insts / `<= 28` blocks (other pure MV: `64` / `12`;
+# impure MV: `160` / `28`), keeping `--opt-size`, `--wasm-compact`, and code size tightly bounded.
 def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
     if al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn)):
         return None
@@ -2582,25 +2680,33 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         pure_p = al_equal(xa_air_fn_caps(fn), 0)
         compact_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact")
         size_p = (compact_p if al_truthy(compact_p) else xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size"))
-        max_insts = (10 if al_truthy(compact_p) else (12 if al_truthy(size_p) else ((64 if (nrets > 1) else 720) if al_truthy(pure_p) else (160 if (nrets > 1) else 180))))
+        mv_fast = (
+            (xa_air_opt_h_mv_no_heavy_p(blocks, 0, nb) if (nrets > 1) else None)
+            if al_truthy(pure_p)
+            else None
+        )
+        max_insts = (10 if al_truthy(compact_p) else (12 if al_truthy(size_p) else (((96 if al_truthy(mv_fast) else 64) if (nrets > 1) else 720) if al_truthy(pure_p) else (160 if (nrets > 1) else 180))))
+        dk_fn = (
+            lambda d0:
+                (map_put(d0, sym("mv-rt"), True) if (nrets > 1) else d0)
+        )(xa_air_opt_sroa_inl_kinds(fn, data_kinds))
         if al_num_eq(nb, 1):
             blk0 = blocks[0]
             insts = xa_air_blk_insts(blk0)
             term = xa_air_blk_term(blk0)
-            dk1 = xa_air_opt_sroa_inl_kinds(fn, data_kinds)
             return (
                 (
                     (
                         (
                             (
-                                xa_air_opt_h_inline_insts_ok_p(insts, 0, al_len(insts), valtbl, dk1, None, xa_air_fn_name(fn))
+                                xa_air_opt_h_inline_insts_ok_p(insts, 0, al_len(insts), valtbl, dk_fn, None, xa_air_fn_name(fn))
                                 if al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(fn), valtbl))
                                 else None
                             )
                             if al_num_eq(xa_list_len(xa_air_blk_params(blk0)), xa_list_len(xa_air_fn_params(fn)))
                             else None
                         )
-                        if al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, dk1, None, xa_air_fn_name(fn)))
+                        if al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, dk_fn, None, xa_air_fn_name(fn)))
                         else None
                     )
                     if (al_len(insts) <= (10 if al_truthy(compact_p) else (12 if al_truthy(size_p) else (120 if al_truthy(pure_p) else 40))))
@@ -2612,13 +2718,13 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         elif ((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size"))) and
             (nb >= 2) and
             (nrets <= 4) and
-            al_truthy((al_bool((nb <= 3)) if al_truthy(compact_p) else (al_bool((nb <= (12 if (nrets > 1) else 360))) if al_truthy(pure_p) else al_bool((nb <= (28 if (nrets > 1) else 36))))))):
+            al_truthy((al_bool((nb <= 3)) if al_truthy(compact_p) else (al_bool((nb <= ((28 if al_truthy(mv_fast) else 12) if (nrets > 1) else 360))) if al_truthy(pure_p) else al_bool((nb <= (28 if (nrets > 1) else 36))))))):
             blk0 = blocks[0]
             blkidx = xa_air_fn_blkidx(fn)
             return (
                 (
                     xa_air_opt_h_inline_acyclic_p(blocks, blkidx)
-                    if al_truthy(xa_air_opt_h_inline_multi_blks_ok_p(blocks, 0, nb, nrets, valtbl, blkidx, xa_air_opt_sroa_inl_kinds(fn, data_kinds), 0, 0, max_insts, xa_air_fn_name(fn)))
+                    if al_truthy(xa_air_opt_h_inline_multi_blks_ok_p(blocks, 0, nb, nrets, valtbl, blkidx, dk_fn, 0, 0, max_insts, xa_air_fn_name(fn)))
                     else None
                 )
                 if al_num_eq(xa_list_len(xa_air_blk_params(blk0)), xa_list_len(xa_air_fn_params(fn)))
@@ -2759,14 +2865,10 @@ def xa_air_opt_h_inline_bind_params(cparams, cargs, src, used_names, cur_vt, cnt
         elif al_equal(str(pty), "val"):
             fr = xa_air_opt_fresh_var((pname + "_i"), cnt, used_names)
             tname = head(fr)
-            ncnt = tail(fr)
-            nused = map_put(used_names, tname, True)
             pf = xa_air_opt_h_def_proven_fact("h.const", [carg])
             nfacts = (None if (pf is None) else [pf])
             cins = xa_air_mk_inst([[tname, "val"]], "h.const", [carg], nfacts, src, None)
-            ncur_vt = map_put(cur_vt, tname, [-1, "val", nfacts, -1, -1, "h.const"])
-            nsubst = map_put(inl_subst, pname, [sym("var"), tname])
-            return xa_air_opt_h_inline_bind_params(tail(cparams), tail(cargs), src, nused, ncur_vt, ncnt, nsubst, cons(cins, acc), al_wrap((emitted + 1)))
+            return xa_air_opt_h_inline_bind_params(tail(cparams), tail(cargs), src, map_put(used_names, tname, True), map_put(cur_vt, tname, [-1, "val", nfacts, -1, -1, "h.const"]), tail(fr), map_put(inl_subst, pname, [sym("var"), tname]), cons(cins, acc), al_wrap((emitted + 1)))
         else:
             return xa_air_opt_h_inline_bind_params(tail(cparams), tail(cargs), src, used_names, cur_vt, cnt, map_put(inl_subst, pname, carg), acc, emitted)
 
@@ -3203,12 +3305,21 @@ def xa_air_opt_h_fn_slot_fix_fp(funcs, prev, iter, maxi):
 def xa_air_opt_h_fn_slot_fix_build(funcs):
     return xa_air_opt_h_fn_slot_fix_fp(funcs, xa_air_opt_h_fn_slot_fix_init(funcs, {}), 0, 8)
 
-# Translates per-slot fix booleans into a list of facts lists; each slot is `("fix")` when proven, else nil.
+# Translates per-slot fix booleans into a list of facts lists; only `val`-typed slots get `("fix")` when proven.
 def xa_air_opt_h_inline_mv_slot_facts(fix_bs, dsts, acc):
     if (dsts is None):
         return reverse(acc)
     else:
-        return xa_air_opt_h_inline_mv_slot_facts((tail(fix_bs) if pairp(fix_bs) else None), tail(dsts), cons((["fix"] if (pairp(fix_bs) and al_truthy(head(fix_bs))) else None), acc))
+        return xa_air_opt_h_inline_mv_slot_facts((tail(fix_bs) if pairp(fix_bs) else None), tail(dsts), cons(
+            (
+                ["fix"]
+                if (pairp(fix_bs) and
+                    al_truthy(head(fix_bs)) and
+                    al_equal(str(xa_air_v_dst_type(head(dsts))), "val"))
+                else None
+            ),
+            acc
+        ))
 
 # Per-slot facts list for continuation params: scalar calls keep instr facts on the single dst;
 # multi-value calls consult `fn-fix-m` so proven-fix return slots retain their refinement across inlining.
@@ -3452,6 +3563,7 @@ def xa_air_opt_h_inline_fn(fn, cand_map, fn_fix_m):
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
     if ((nb <= 0) or
+        al_truthy(xa_air_opt_h_inline_pinned_p(fn)) or
         (not al_truthy(xa_air_opt_h_inline_has_site_p(blocks, 0, nb, cand_map, xa_air_fn_name(fn))))):
         return fn
     else:
@@ -3541,18 +3653,15 @@ def xa_air_opt_h_fn_leaf_only_blks(blocks, b, nb):
 def xa_air_opt_h_fn_leaf_only_p(fn):
     return xa_air_opt_h_fn_leaf_only_blks(xa_air_fn_blocks(fn), 0, al_len(xa_air_fn_blocks(fn)))
 
-# True when `callee` is a pure, single-return, non-forbidden acyclic LEAF callee whose tailcall we may
-# devirtualize into a plain `call` + `ret` sequence (so the existing inliner can splice it into the
-# caller's block). Multi-block pure DAG LEAF callees are allowed since `cand-map` already validates
-# acyclicity and `<= 320` insts (within the 360-inst pure caller budget). Callsite additionally
-# requires `(null attrs)` to preserve `ret-guard`.
+# True when `callee` is a pure/ffi, non-forbidden acyclic LEAF callee (1..4 returns) whose tailcall may be
+# devirtualized into `call` + `ret` so the inliner can splice it. Callsite still requires `(null attrs)` for guards.
 def xa_air_opt_h_tc_devirt_ok_p(callee, caller_caps):
     return (
         (
             (
                 (
                     xa_air_opt_h_fn_leaf_only_p(callee)
-                    if al_num_eq(xa_list_len(xa_air_fn_rets(callee)), 1)
+                    if al_truthy((lambda nr: (al_bool((nr >= 1)) and al_bool((nr <= 4))))(xa_list_len(xa_air_fn_rets(callee))))
                     else None
                 )
                 if al_truthy((
@@ -3568,9 +3677,18 @@ def xa_air_opt_h_tc_devirt_ok_p(callee, caller_caps):
         else None
     )
 
-# Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a
-# trailing `(= tcd_N val (call (sym <leaf>) args...))` instruction and a `(ret (var tcd_N))` terminator.
-# Returns `(blk used-names cnt)`; unchanged when no eligible tailcall.
+# Allocates fresh `tcd_N` destinations and `(var tcd_N)` operands matching `rets` for tailcall devirtualization.
+# local
+def xa_air_opt_h_tc_devirt_dsts(rets, used_names, cnt, dsts_acc, vars_acc):
+    if (rets is None):
+        return [reverse(dsts_acc), reverse(vars_acc), used_names, cnt]
+    else:
+        fr = xa_air_opt_fresh_var("tcd_", cnt, used_names)
+        nm = head(fr)
+        return xa_air_opt_h_tc_devirt_dsts(tail(rets), map_put(used_names, nm, True), tail(fr), cons([nm, head(rets), None], dsts_acc), cons([sym("var"), nm], vars_acc))
+
+# Rewrites one eligible `(tailcall (sym <leaf>) args...)` (1..4 exact-matching returns) into a trailing `call`
+# (carrying `(attr mv-exact t)` for 2..4 returns) plus `(ret tcd_0 ...)`. Returns `(blk used-names cnt)`.
 def xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_caps, caller_rets, cand_map, used_names, cnt):
     term = xa_air_blk_term(blk)
     if (term is None):
@@ -3586,13 +3704,11 @@ def xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_caps, caller_rets, cand_
             else None
         )
         callee = (None if ((cnm is None) or al_equal(cnm, caller_name)) else cand_map.get(cnm))
+        nr = xa_list_len(caller_rets)
         ok = (
             (
                 (
-                    (
-                        al_equal(xa_list_len(caller_rets), 1) and
-                        al_equal(head(caller_rets), head(xa_air_fn_rets(callee)))
-                    )
+                    (al_bool((nr >= 1)) and (al_bool((nr <= 4)) and al_equal(caller_rets, xa_air_fn_rets(callee))))
                     if al_truthy(xa_air_opt_h_tc_devirt_ok_p(callee, caller_caps))
                     else None
                 )
@@ -3605,18 +3721,13 @@ def xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_caps, caller_rets, cand_
         if (not al_truthy(ok)):
             return [blk, used_names, cnt]
         else:
-            dty = head(caller_rets)
             tsrc = xa_air_term_src(term)
-            fr = xa_air_opt_fresh_var("tcd_", cnt, used_names)
-            dname = head(fr)
-            ncnt = tail(fr)
-            nused = map_put(used_names, dname, True)
-            dst = [dname, dty, None]
-            call_ins = xa_air_mk_inst([dst], "call", targs, None, tsrc, None)
+            dr = xa_air_opt_h_tc_devirt_dsts(caller_rets, used_names, cnt, None, None)
+            cattrs = ([["mv-exact", True]] if (nr >= 2) else None)
+            call_ins = xa_air_mk_inst(nth(0, dr), "call", targs, None, tsrc, cattrs)
             old_insts = xa_air_blk_insts(blk)
-            ni = al_len(old_insts)
-            new_insts = xa_air_list_to_vec(reverse(cons(call_ins, xa_air_opt_vec_to_rev_list(old_insts, 0, ni, None))))
-            new_term = xa_air_mk_term("ret", [[sym("var"), dname]], tsrc, None)
+            new_insts = xa_air_list_to_vec(reverse(cons(call_ins, xa_air_opt_vec_to_rev_list(old_insts, 0, al_len(old_insts), None))))
+            new_term = xa_air_mk_term("ret", nth(1, dr), tsrc, None)
             new_blk = xa_air_mk_blk(
                 xa_air_blk_id(blk),
                 xa_air_blk_name(blk),
@@ -3625,7 +3736,7 @@ def xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_caps, caller_rets, cand_
                 new_term,
                 xa_air_blk_attrs(blk)
             )
-            return [new_blk, nused, ncnt]
+            return [new_blk, nth(2, dr), nth(3, dr)]
 
 # Walk every block of `fn` running `xa-air-opt-h-tc-devirt-blk`; if any changed, rebuild the function.
 def xa_air_opt_h_tc_devirt_fn_loop(blocks, i, n, caller_name, caller_caps, caller_rets, cand_map, used_names, cnt, acc, chg):
@@ -3635,21 +3746,23 @@ def xa_air_opt_h_tc_devirt_fn_loop(blocks, i, n, caller_name, caller_caps, calle
         blk = al_vec_ref(blocks, i)
         dr = xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_caps, caller_rets, cand_map, used_names, cnt)
         nb = nth(0, dr)
-        nused = nth(1, dr)
-        ncnt = nth(2, dr)
-        return xa_air_opt_h_tc_devirt_fn_loop(blocks, al_wrap((i + 1)), n, caller_name, caller_caps, caller_rets, cand_map, nused, ncnt, cons(nb, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nb, blk)))))
+        return xa_air_opt_h_tc_devirt_fn_loop(blocks, al_wrap((i + 1)), n, caller_name, caller_caps, caller_rets, cand_map, nth(1, dr), nth(2, dr), cons(nb, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nb, blk)))))
 
 # Apply the tailcall-to-call+ret devirtualization across one caller's blocks and rebuild metadata if changed.
 def xa_air_opt_h_tc_devirt_fn(fn, cand_map):
-    blocks = xa_air_fn_blocks(fn)
-    nb = al_len(blocks)
-    cc = (lambda c: (c if numberp(c) else 0))(xa_air_fn_caps(fn))
-    used = (lambda v: (v if mapp(v) else {}))(xa_air_fn_valtbl(fn))
-    dr = xa_air_opt_h_tc_devirt_fn_loop(blocks, 0, nb, xa_air_fn_name(fn), cc, xa_air_fn_rets(fn), cand_map, used, 0, None, None)
-    if (nth(1, dr) is None):
+    if (al_truthy(xa_air_opt_h_inline_pinned_p(fn)) or
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "var-results"))):
         return fn
     else:
-        return xa_air_opt_rebuild_fn(fn, nth(0, dr))
+        blocks = xa_air_fn_blocks(fn)
+        nb = al_len(blocks)
+        cc = (lambda c: (c if numberp(c) else 0))(xa_air_fn_caps(fn))
+        used = (lambda v: (v if mapp(v) else {}))(xa_air_fn_valtbl(fn))
+        dr = xa_air_opt_h_tc_devirt_fn_loop(blocks, 0, nb, xa_air_fn_name(fn), cc, xa_air_fn_rets(fn), cand_map, used, 0, None, None)
+        if (nth(1, dr) is None):
+            return fn
+        else:
+            return xa_air_opt_rebuild_fn(fn, nth(0, dr))
 
 # Devirt every function in the module list before the main inliner runs, preserving list identity when unchanged.
 def xa_air_opt_h_tc_devirt_fns_loop(fns, orig, cand_map, acc, chg):
@@ -3942,14 +4055,52 @@ def xa_air_opt_h_known_clo_local(funcs):
     else:
         return xa_air_opt_par_known_clo_fns(funcs, targets)
 
-# Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
-# This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
-# Pass `data-kinds` into `xa-air-ipa-plist-mod` so module-data symbol escapes are respected.
+# Collects 2..4-return multi-value inline candidates for the post-IPA-ret-SROA inlining round.
+# local
+def xa_air_opt_h_inline_mv_cands(fns, data_kinds, rets_map, acc):
+    if (fns is None):
+        return acc
+    else:
+        fn = head(fns)
+        nr = xa_list_len(xa_air_fn_rets(fn))
+        blks = xa_air_fn_blocks(fn)
+        ok = (
+            (
+                (
+                    xa_air_opt_h_inline_tc_rets_match_p(blks, 0, al_len(blks), xa_air_fn_rets(fn), rets_map)
+                    if al_truthy(xa_air_opt_h_inline_callee_ok_p(fn, data_kinds))
+                    else None
+                )
+                if (nr <= 4)
+                else None
+            )
+            if (nr >= 2)
+            else None
+        )
+        return xa_air_opt_h_inline_mv_cands(tail(fns), data_kinds, rets_map, (map_put(acc, xa_air_fn_name(fn), fn) if al_truthy(ok) else acc))
+
+# Post-IPA-ret-SROA `-O2` pass: inlines newly created/eligible 2..4-return multi-value helpers before ABI promotion,
+# under `keep-frames` (a ret-SROA clone calling its recursive owner must keep that frame in runtime backtraces).
+# local
+def xa_air_opt_h_inline_mv_post_fns(funcs, data_kinds):
+    if (not al_truthy(xa_air_opt_par_any_loop_opt_p(funcs))):
+        return funcs
+    else:
+        dk = map_put(data_kinds, sym("keep-frames"), True)
+        rets_map = xa_air_opt_h_inline_build_rets_map(funcs, {})
+        cand_map = xa_air_opt_h_inline_mv_cands(funcs, dk, rets_map, {})
+        if al_num_eq(al_len(cand_map), 0):
+            return funcs
+        else:
+            return xa_air_opt_h_inline_pass_loop(funcs, dk, rets_map, cand_map, 2)
+
+# Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, post-SROA MV inlining,
+# and W13-B ABI promotion (x86-64 `-O2` M4b path; may clone non-tail direct calls).
 def xa_air_opt_h_inline_m4b_fns(funcs, data_kinds):
     return xa_air_ipa_plist_mod(
         xa_air_opt_h_mv_stamp_fns_dk(
             xa_air_w13b_promote_mod(
-                xa_air_ipa_ret_sroa(
+                xa_air_opt_h_inline_mv_post_fns(xa_air_ipa_ret_sroa(
                     xa_air_opt_h_inline_leaf_loops_fns(
                         xa_air_ipa_spec_fixnum(
                             xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
@@ -3960,7 +4111,7 @@ def xa_air_opt_h_inline_m4b_fns(funcs, data_kinds):
                         data_kinds
                     ),
                     data_kinds
-                ),
+                ), data_kinds),
                 data_kinds
             ),
             data_kinds
@@ -3968,9 +4119,6 @@ def xa_air_opt_h_inline_m4b_fns(funcs, data_kinds):
         data_kinds
     )
 
-# Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
-# sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
-# inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
 # True when any function in `fns` carries the `wasm-compact` attribute.
 # local
 def xa_air_opt_h_any_compact_p(fns):
@@ -3981,7 +4129,7 @@ def xa_air_opt_h_any_compact_p(fns):
     else:
         return xa_air_opt_h_any_compact_p(tail(fns))
 
-# Public AIR-H module inline entry (`--wasm-compact` skips code-bloating IPA/inline passes).
+# Public AIR-H module inline entry (`keep-frames` preserves non-tail backtrace frames; `--wasm-compact` skips bloat).
 def xa_air_opt_h_inline_mod(hmod):
     if (not (pairp(hmod) and al_eq(head(hmod), sym("air-mod")))):
         return hmod
@@ -3995,13 +4143,13 @@ def xa_air_opt_h_inline_mod(hmod):
             else xa_air_ipa_plist_mod(
                 xa_air_opt_h_mv_stamp_fns_dk(
                     xa_air_w13b_promote_mod(
-                        xa_air_ipa_ret_sroa(
+                        xa_air_opt_h_inline_mv_post_fns(xa_air_ipa_ret_sroa(
                             xa_air_opt_h_inline_leaf_loops_fns(
                                 xa_air_ipa_spec_fixnum(xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds)),
                                 data_kinds
                             ),
                             data_kinds
-                        ),
+                        ), data_kinds),
                         data_kinds
                     ),
                     data_kinds

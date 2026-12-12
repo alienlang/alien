@@ -2910,6 +2910,8 @@ func xavT2StepStoreX64(ins any, idx int64, mkind int64, base int64, disp int64, 
 			} else if (alEqual(op, 96) && (width == 8) && (xavListLen(ins) >= 4) && alTruthy(fixnump(nth(3, ins)))) {
 				sk := alCat("f:", alStr(nth(3, ins)))
 				return alPut(td, alCat("m:", alStr(lo)), func() any { if alHas(tmap, sk) { return alGet(tmap, sk) }; return alCat("inst:", alStr(idx)) }())
+			} else if (alEqual(op, 142) && (width == 8) && (xavListLen(ins) >= 4) && alTruthy(fixnump(nth(3, ins)))) {
+				return alPut(td, alCat("m:", alStr(lo)), alCat("imm:", alStr(nth(3, ins))))
 			} else {
 				return td
 			}

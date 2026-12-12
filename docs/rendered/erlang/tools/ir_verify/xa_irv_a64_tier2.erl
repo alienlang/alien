@@ -3106,7 +3106,13 @@ end);
     true -> maps:get(Sk_1, Tmap, nil);
     false -> ("inst:" ++ al_str(Idx))
 end);
-                    false -> Td
+                    false -> case ((Op =:= 142) andalso
+                        (Width =:= 8) andalso
+                        (xav_list_len(Ins) >= 4) andalso
+                        al_truthy(fixnump(al_nth(3, Ins)))) of
+                        true -> al_put(Td, ("m:" ++ al_str(Lo)), ("imm:" ++ al_str(al_nth(3, Ins))));
+                        false -> Td
+                    end
                 end
             end;
             false -> case ((not (Mkind =:= 7)) andalso ((Base =:= 4) orelse (Base =:= 5))) of

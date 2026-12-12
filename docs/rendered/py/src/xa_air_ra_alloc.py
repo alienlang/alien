@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 256 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 262 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -135,12 +135,7 @@ def xa_air_ra_parcopy_filter_self(copies, acc):
         return reverse(acc)
     else:
         p = head(copies)
-        d = head(p)
-        s = tail(p)
-        if al_equal(d, s):
-            return xa_air_ra_parcopy_filter_self(tail(copies), acc)
-        else:
-            return xa_air_ra_parcopy_filter_self(tail(copies), cons(p, acc))
+        return xa_air_ra_parcopy_filter_self(tail(copies), (acc if al_equal(head(p), tail(p)) else cons(p, acc)))
 
 # Classifies any location belonging to the unified FP/SIMD register-and-slot partition: SIMD slots and the register
 # names `xmm*`/`ymm*`/`zmm*` and `d`/`q`/`v` followed by a digit (`simd-loc-p` or `fp-reg-p`, dispatched on the
@@ -235,8 +230,7 @@ def xa_air_ra_parcopy_src_counts(rem, counts):
     else:
         s = tail(head(rem))
         c0 = counts.get(s)
-        c = (0 if (c0 is None) else c0)
-        return xa_air_ra_parcopy_src_counts(tail(rem), map_put(counts, s, al_wrap((c + 1))))
+        return xa_air_ra_parcopy_src_counts(tail(rem), map_put(counts, s, al_wrap(((0 if (c0 is None) else c0) + 1))))
 
 # Finds a pending copy whose destination has zero remaining readers so it can be emitted without clobbering live inputs.
 def xa_air_ra_parcopy_find_ready(rem, counts, prev_rev):
@@ -244,10 +238,8 @@ def xa_air_ra_parcopy_find_ready(rem, counts, prev_rev):
         return None
     else:
         p = head(rem)
-        d = head(p)
-        c0 = counts.get(d)
-        c = (0 if (c0 is None) else c0)
-        if al_num_eq(c, 0):
+        c0 = counts.get(head(p))
+        if al_num_eq((0 if (c0 is None) else c0), 0):
             return cons(p, xa_rev_prepend(prev_rev, tail(rem)))
         else:
             return xa_air_ra_parcopy_find_ready(tail(rem), counts, cons(p, prev_rev))
@@ -288,10 +280,7 @@ def xa_air_ra_parcopy_rewrite_src(rem, old_src, new_src, acc):
         return reverse(acc)
     else:
         p = head(rem)
-        if al_equal(tail(p), old_src):
-            return xa_air_ra_parcopy_rewrite_src(tail(rem), old_src, new_src, cons(cons(head(p), new_src), acc))
-        else:
-            return xa_air_ra_parcopy_rewrite_src(tail(rem), old_src, new_src, cons(p, acc))
+        return xa_air_ra_parcopy_rewrite_src(tail(rem), old_src, new_src, cons((cons(head(p), new_src) if al_equal(tail(p), old_src) else p), acc))
 
 # Emit move lowering mem-to-mem via `mem-tmp` (never emitting mem-to-mem directly!)
 def xa_air_ra_parcopy_emit_mov(dst, src, mem_tmp, acc):
@@ -908,27 +897,134 @@ def xa_air_ra_lx_pick_free(cands, active, rs, s, cm, softv, vid):
         else:
             return i
 
-# Moves stack slots whose active intervals ended strictly before `s` from the active min-heap to the free-slot heap.
-def xa_air_ra_expire_slots(act_heap, free_heap, s):
-    if ((act_heap is None) or (xa_air_ra_heap_min_key(act_heap) >= s)):
-        return cons(act_heap, free_heap)
+# Lazy-deletion expiration for a hole-aware spill bank `#(act free nx end-m occ-m arid-m)`: moves slots whose
+# current `end-m` ended strictly before `s` to `free` (marking `end-m = -2` and clearing `occ-m`/`arid-m`).
+# local
+def xa_air_ra_sb_expire(act, free, nx: int, end_m, occ_m, arid_m, s: int):
+    if ((act is None) or (xa_air_ra_heap_min_key(act) >= s)):
+        return [act, free, nx, end_m, occ_m, arid_m]
     else:
-        slot = xa_air_ra_heap_min_val(act_heap)
-        return xa_air_ra_expire_slots(xa_air_ra_heap_pop(act_heap), xa_air_ra_heap_push(free_heap, slot, slot), s)
+        k = xa_air_ra_heap_min_key(act)
+        slot = xa_air_ra_heap_min_val(act)
+        act1 = xa_air_ra_heap_pop(act)
+        cur = end_m.get(slot)
+        if (numberp(cur) and al_num_eq(cur, k)):
+            return xa_air_ra_sb_expire(act1, xa_air_ra_heap_push(free, slot, slot), nx, map_put(end_m, slot, -2), map_del(occ_m, slot), map_del(arid_m, slot), s)
+        else:
+            return xa_air_ra_sb_expire(act1, free, nx, end_m, occ_m, arid_m, s)
 
-# Allocates the lowest-indexed recycled stack slot available at `s`, or allocates a fresh slot index.
-def xa_air_ra_alloc_slot(act_heap, free_heap, next_idx, s, e):
-    exp = xa_air_ra_expire_slots(act_heap, free_heap, s)
-    act1 = head(exp)
-    free1 = tail(exp)
-    if (not (free1 is None)):
-        slot = xa_air_ra_heap_min_val(free1)
-        free2 = xa_air_ra_heap_pop(free1)
-        act2 = xa_air_ra_heap_push(act1, e, slot)
-        return [slot, act2, free2, next_idx]
+# Pops the lowest-index still-free (`end-m == -2`) slot from `free`, skipping entries already taken by coalescing.
+# local
+def xa_air_ra_sb_pop_free(free, end_m):
+    if (free is None):
+        return cons(-1, None)
     else:
-        act2 = xa_air_ra_heap_push(act1, e, next_idx)
-        return [next_idx, act2, free1, al_wrap((next_idx + 1))]
+        slot = xa_air_ra_heap_min_val(free)
+        f1 = xa_air_ra_heap_pop(free)
+        if al_equal(end_m.get(slot), -2):
+            return cons(slot, f1)
+        else:
+            return xa_air_ra_sb_pop_free(f1, end_m)
+
+# Commits spilled interval `iv` (ranges `rs`, `[s, e]`, arena-born `arid-p`) into `slot` of bank `bk`; returns `(slot . bk1)`.
+# local
+def xa_air_ra_sb_commit(bk, slot: int, iv, rs, s: int, e: int, arid_p):
+    act = bk[0]
+    free = bk[1]
+    nx = bk[2]
+    end_m = bk[3]
+    occ_m = bk[4]
+    arid_m = bk[5]
+    oe0 = end_m.get(slot)
+    oe = (oe0 if numberp(oe0) else -2)
+    ne = (e if (al_num_eq(oe, -2) or (e > oe)) else oe)
+    act1 = (xa_air_ra_heap_push(act, ne, slot) if (al_num_eq(oe, -2) or (ne > oe)) else act)
+    occ0 = (None if (al_num_eq(oe, -2) or (s < 0)) else xa_air_ra_occ_live(occ_m.get(slot), s, None))
+    occ1 = (occ_m if (s < 0) else map_put(occ_m, slot, cons(cons(e, cons(rs, iv)), occ0)))
+    return cons(
+        slot,
+        [
+            act1,
+            free,
+            (al_wrap((slot + 1)) if (slot >= nx) else nx),
+            map_put(end_m, slot, ne),
+            occ1,
+            (map_put(arid_m, slot, True) if al_truthy(arid_p) else arid_m)
+        ]
+    )
+
+# Finds an already-assigned same-bank spill slot among edge-copy partners `ps` whose ranges do not meet `rs`, or -1.
+# local
+def xa_air_ra_sb_partner(ps, locs, gc_p, rs, s: int, end_m, occ_m, arid_m) -> int:
+    if (ps is None):
+        return -1
+    else:
+        pl = locs.get(head(ps))
+        same = (xa_air_ra_gc_slot_p(pl) if al_truthy(gc_p) else xa_air_ra_raw_slot_p(pl))
+        slot = (nth(1, pl) if al_truthy(same) else -1)
+        oe = (end_m.get(slot) if (slot >= 0) else None)
+        ok = (
+            (
+                True
+                if al_equal(oe, -2)
+                else (
+                    (xa_air_ra_lx_fits_p(occ_m.get(slot), rs, s) if (not (slot in arid_m)) else None)
+                    if al_truthy(gc_p)
+                    else None
+                )
+            )
+            if (slot >= 0)
+            else None
+        )
+        if al_truthy(ok):
+            return slot
+        else:
+            return xa_air_ra_sb_partner(tail(ps), locs, gc_p, rs, s, end_m, occ_m, arid_m)
+
+# Scans active GC slots `[i, lim)` for a dead-interval lifetime-hole fit (disjoint ranges), or -1.
+# local
+def xa_air_ra_sb_hole(i: int, lim: int, gc_p, rs, s: int, occ_m, arid_m) -> int:
+    if ((not al_truthy(gc_p)) or (i >= lim)):
+        return -1
+    elif ((not (i in arid_m)) and al_truthy(xa_air_ra_lx_fits_p(occ_m.get(i), rs, s))):
+        return i
+    else:
+        return xa_air_ra_sb_hole(al_wrap((i + 1)), lim, gc_p, rs, s, occ_m, arid_m)
+
+# Allocates a same-bank spill slot: optional partner coalescing, expired-slot reuse, optional bounded hole reuse, or fresh.
+# local
+def xa_air_ra_sb_alloc(bk, iv, rs, s: int, e: int, gc_p, locs, hole_ok):
+    arid_p = ((al_bool((al_len(iv) > 8)) and al_bool((not (iv[8] is None)))) if al_truthy(gc_p) else None)
+    bk1 = xa_air_ra_sb_expire(bk[0], bk[1], bk[2], bk[3], bk[4], bk[5], s)
+    nx = bk1[2]
+    end_m = bk1[3]
+    occ_m = bk1[4]
+    arid_m = bk1[5]
+    p0 = (
+        -1
+        if ((not al_truthy(hole_ok)) or (s < 0) or al_truthy(arid_p))
+        else xa_air_ra_sb_partner(xa_air_ra_iv_ein(iv), locs, gc_p, rs, s, end_m, occ_m, arid_m)
+    )
+    ps = (
+        p0
+        if ((not al_truthy(hole_ok)) or (p0 >= 0) or (s < 0) or al_truthy(arid_p))
+        else xa_air_ra_sb_partner(xa_air_ra_iv_eout(iv), locs, gc_p, rs, s, end_m, occ_m, arid_m)
+    )
+    if (ps >= 0):
+        return xa_air_ra_sb_commit(bk1, ps, iv, rs, s, e, arid_p)
+    else:
+        pf = xa_air_ra_sb_pop_free(bk1[1], end_m)
+        fs = head(pf)
+        bk2 = [bk1[0], tail(pf), nx, end_m, occ_m, arid_m]
+        if (fs >= 0):
+            return xa_air_ra_sb_commit(bk2, fs, iv, rs, s, e, arid_p)
+        else:
+            hs = (
+                -1
+                if ((not al_truthy(hole_ok)) or (s < 0) or al_truthy(arid_p) or (nx <= 0))
+                else xa_air_ra_sb_hole(0, xa_air_ra_min2(nx, 32), gc_p, rs, s, occ_m, arid_m)
+            )
+            return xa_air_ra_sb_commit(bk2, (hs if (hs >= 0) else nx), iv, rs, s, e, arid_p)
 
 # Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
 # (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
@@ -946,7 +1042,8 @@ def xa_air_ra_spill_cc_key(iv, allow_gc_p):
             (sym("gc") if (al_truthy(allow_gc_p) and al_eq(rk, sym("val"))) else sym("raw"))
         )
 
-# Precompute latest spill end per `(cls . bank)` so the first spilled member reserves the slot for the whole class.
+# Precompute `(max-end . multi-p)` per `(cls . bank)` so multi-member copy classes reserve their full `[s, e_cls]`
+# span while single-member intervals keep their exact hole-aware live ranges for dead-interval slot reuse.
 # local
 def xa_air_ra_spill_cc_ends(ivs, allow_gc_p, acc):
     if (ivs is None):
@@ -956,37 +1053,39 @@ def xa_air_ra_spill_cc_ends(ivs, allow_gc_p, acc):
         k = xa_air_ra_spill_cc_key(iv, allow_gc_p)
         e = iv[3]
         cur = (None if (k is None) else acc.get(k))
-        return xa_air_ra_spill_cc_ends(tail(ivs), allow_gc_p, (map_put(acc, k, e) if ((not (k is None)) and ((cur is None) or (e > cur))) else acc))
+        return xa_air_ra_spill_cc_ends(tail(ivs), allow_gc_p, (acc if (k is None) else (map_put(acc, k, cons(e, None)) if (cur is None) else map_put(acc, k, cons((e if (e > head(cur)) else head(cur)), True)))))
 
-# Pack spill homes by closed intervals, never reusing a slot at a touching boundary, while sharing one stack slot
-# across co-spilled pure-copy class members in the same bank (`cends` / `cslots`).
-def xa_air_ra_pack_spill_slots(ivs, allow_gc_p, locs, ga, gf, gn, ra, rf, rn, sizes, cends, cslots):
+# Pack spill homes by strictly separated GC/raw banks with optional partner/hole reuse, expired reuse, and copy-class sharing.
+def xa_air_ra_pack_spill_slots(ivs, allow_gc_p, locs, gbk, rbk, sizes, cends, cslots, hole_ok):
     if (ivs is None):
-        return [locs, gn, rn, sizes]
+        return [locs, gbk[2], rbk[2], sizes]
     else:
         iv = head(ivs)
         vid = iv[0]
         rk = xa_air_ra_rep_kind(iv[1])
         s = iv[2]
-        ck = xa_air_ra_spill_cc_key(iv, allow_gc_p)
+        ck0 = xa_air_ra_spill_cc_key(iv, allow_gc_p)
+        ce = (None if (ck0 is None) else cends.get(ck0))
+        ck = (ck0 if (pairp(ce) and al_truthy(tail(ce))) else None)
         hit = (None if (ck is None) else cslots.get(ck))
         if (not (hit is None)):
-            return xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, hit), ga, gf, gn, ra, rf, rn, sizes, cends, cslots)
+            return xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, hit), gbk, rbk, sizes, cends, cslots, hole_ok)
         else:
             e0 = iv[3]
-            e = (cends.get(ck) if ((not (ck is None)) and (ck in cends)) else e0)
+            e = (e0 if (ck is None) else head(ce))
+            rs = (xa_air_ra_iv_ranges(iv) if (ck is None) else [cons(s, e)])
             if (al_truthy(allow_gc_p) and al_eq(rk, sym("val"))):
-                a = xa_air_ra_alloc_slot(ga, gf, gn, s, e)
+                a = xa_air_ra_sb_alloc(gbk, iv, rs, s, e, True, locs, hole_ok)
                 loc = [sym("gc-slot"), head(a)]
-                return xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, loc), nth(1, a), nth(2, a), nth(3, a), ra, rf, rn, sizes, cends, (cslots if (ck is None) else map_put(cslots, ck, loc)))
+                return xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, loc), tail(a), rbk, sizes, cends, (cslots if (ck is None) else map_put(cslots, ck, loc)), hole_ok)
             else:
-                a = xa_air_ra_alloc_slot(ra, rf, rn, s, e)
+                a = xa_air_ra_sb_alloc(rbk, iv, rs, s, e, None, locs, hole_ok)
                 slot = head(a)
                 loc = [sym("raw-slot"), slot]
-                return xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, loc), ga, gf, gn, nth(1, a), nth(2, a), nth(3, a), (map_put(sizes, slot, 16) if al_eq(rk, sym("simd")) else sizes), cends, (cslots if (ck is None) else map_put(cslots, ck, loc)))
+                return xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, loc), gbk, tail(a), (map_put(sizes, slot, 16) if al_eq(rk, sym("simd")) else sizes), cends, (cslots if (ck is None) else map_put(cslots, ck, loc)), hole_ok)
 
-# Build the final spill map only after register choices are fixed; keep the no-spill path allocation-free.
-def xa_air_ra_lx_spill_homes(st, allow_gc_p):
+# Build the final spill map with optional hole/partner reuse (`hole-ok = nil` on AArch64 to preserve `[A-CSP]` anchor proofs).
+def xa_air_ra_lx_spill_homes_opt(st, allow_gc_p, hole_ok):
     spills = st[2]
     locs = st[0]
     if (spills is None):
@@ -994,7 +1093,101 @@ def xa_air_ra_lx_spill_homes(st, allow_gc_p):
     else:
         sorted = xa_air_ra_sort(spills, sym("iv-start"))
         cends = xa_air_ra_spill_cc_ends(sorted, allow_gc_p, {})
-        return xa_air_ra_pack_spill_slots(sorted, allow_gc_p, locs, None, None, 0, None, None, 0, {}, cends, {})
+        ebk = [None, None, 0, {}, {}, {}]
+        return xa_air_ra_pack_spill_slots(sorted, allow_gc_p, locs, ebk, ebk, {}, cends, {}, hole_ok)
+
+# Build the final spill map with hole/partner reuse enabled (default x86-64/Wasm32 and selftests).
+def xa_air_ra_lx_spill_homes(st, allow_gc_p):
+    return xa_air_ra_lx_spill_homes_opt(st, allow_gc_p, True)
+
+# Unit selftest for hole-aware GC spill reuse, GC/raw isolation, copy-class hull guard, cold eviction, and bucket verifier.
+def xa_air_ra_spill_reuse_selftest():
+    h0 = [
+        0,
+        "val",
+        0,
+        50,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        [cons(0, 10), cons(40, 50)],
+        None
+    ]
+    h1 = [1, "val", 15, 30, None, None, None, None, None, None, None, None, None, None, [cons(15, 30)], None]
+    h2 = [2, "i64", 15, 30, None, None, None, None, None, None, None, None, None, None, [cons(15, 30)], None]
+    r1 = xa_air_ra_lx_spill_homes([{}, None, [h0, h1, h2], None, 0], True)
+    c1 = [1, "val", 20, 30, None, None, None, None, None, None, None, None, None, None, [cons(20, 30)], 0]
+    c2 = [2, "val", 15, 35, None, None, None, None, None, None, None, None, None, None, [cons(15, 35)], None]
+    r2 = xa_air_ra_lx_spill_homes([{}, None, [h0, c1, c2], None, 0], True)
+    wm90 = map_put({}, 0, 90)
+    wm100 = map_put({}, 0, 100)
+    e_sh = cons(29, cons([cons(10, 29)], [0, "i64", 10, 29, None]))
+    e_lg = cons(209, cons([cons(10, 209)], [0, "i64", 10, 209, None]))
+    e_ptr = cons(29, cons([cons(10, 29)], [0, "ptr", 10, 29, None]))
+    d_sh = xa_air_ra_evict_one_w(e_sh, 10, 500, 200, 1000, 200, wm90)
+    d_lg = xa_air_ra_evict_one_w(e_lg, 10, 500, 200, 1000, 200, wm90)
+    d_no = xa_air_ra_evict_one_w(e_sh, 10, 500, 200, 1000, 200, wm100)
+    d_pt = xa_air_ra_evict_one_w(e_ptr, 10, 500, 200, 1000, 200, wm90)
+    ov = [3, "i64", 35, 45, None, None, None, None, None, None, None, None, None, None, [cons(35, 45)], None]
+    tc = [4, "i64", 50, 60, None, None, None, None, None, None, None, None, None, None, [cons(50, 60)], None]
+    return [
+        (
+            al_bool(al_num_eq(r1[1], 1)) and
+            (
+                al_bool(al_num_eq(r1[2], 1)) and
+                (
+                    al_equal(r1[0].get(0), [sym("gc-slot"), 0]) and
+                    (al_equal(r1[0].get(1), [sym("gc-slot"), 0]) and al_equal(r1[0].get(2), [sym("raw-slot"), 0]))
+                )
+            )
+        ),
+        (
+            al_bool(al_num_eq(r2[1], 2)) and
+            (
+                al_bool(al_num_eq(r2[2], 0)) and
+                (
+                    al_equal(r2[0].get(0), [sym("gc-slot"), 0]) and
+                    (al_equal(r2[0].get(1), [sym("gc-slot"), 0]) and al_equal(r2[0].get(2), [sym("gc-slot"), 1]))
+                )
+            )
+        ),
+        (
+            al_bool((d_lg > 0)) and
+            (
+                al_bool((d_sh > d_lg)) and
+                (
+                    al_bool(al_num_eq(d_no, -1)) and
+                    (
+                        al_bool(al_num_eq(d_pt, -1)) and
+                        (
+                            al_bool((xa_air_ra_chk_bucket_sorted([h0, h1], None, [sym("raw-slot"), 0], {}, None, None) is None)) and
+                            (
+                                pairp(xa_air_ra_chk_bucket_sorted([h0, ov], None, [sym("raw-slot"), 0], {}, None, None)) and
+                                (
+                                    pairp(xa_air_ra_chk_bucket_sorted([h0, tc], None, [sym("raw-slot"), 0], {}, None, None)) and
+                                    al_bool((xa_air_ra_chk_bucket_sorted(
+                                        [h0, tc],
+                                        None,
+                                        [sym("raw-slot"), 0],
+                                        map_put({}, cons(4, 0), True),
+                                        None,
+                                        None
+                                    ) is None))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    ]
 
 # Adds `delta` to `vid`'s accumulated spill weight in `wm`.
 def xa_air_ra_w_add(vid, delta, wm):
@@ -1080,8 +1273,7 @@ def xa_air_ra_w_blks(ord, blks, dv, wm):
         __th_4 = xa_air_ra_w_ecs(blk[6], bw, __th_3)
         return xa_air_ra_w_blks(tail(ord), blks, dv, __th_4)
 
-# Dense twin of xa-air-ra-w-add on a unique vid-indexed weight vector, updated in place. A vid outside the vector
-# names no vreg record (the length covers every vreg id), so it owns no interval and its weight is never read.
+# Dense twin of xa-air-ra-w-add on a unique vid-indexed weight vector, updated in place.
 # local
 # !unique: wm: !i64-vec, -> !i64-vec
 def xa_air_ra_wv_add(vid, delta, wm: list[int]) -> list[int]:
@@ -1098,10 +1290,11 @@ def xa_air_ra_wv_opnds(opnds, delta, wm: list[int]) -> list[int]:
         return wm
     else:
         vid = head(opnds)[1]
-        if (numberp(vid) and (vid >= 0) and (vid < al_len(wm))):
-            return xa_air_ra_wv_opnds(tail(opnds), delta, i64_vec_set(wm, vid, al_wrap((al_vec_ref(wm, vid) + delta))))
-        else:
-            return xa_air_ra_wv_opnds(tail(opnds), delta, wm)
+        return xa_air_ra_wv_opnds(tail(opnds), delta, (
+            i64_vec_set(wm, vid, al_wrap((al_vec_ref(wm, vid) + delta)))
+            if (numberp(vid) and (vid >= 0) and (vid < al_len(wm)))
+            else wm
+        ))
 
 # Dense twin of xa-air-ra-w-vids.
 # local
@@ -3201,7 +3394,7 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
             al_bool((not al_truthy(xa_air_ra_mfn_may_stage_p(mfn))))
         )
         st = xa_air_ra_ls_run(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, True, None, sorted_ivs), target, None)
-        homes = xa_air_ra_lx_spill_homes(st, allow_gc_p)
+        homes = xa_air_ra_lx_spill_homes_opt(st, allow_gc_p, al_bool((not al_equal(xa_air_ra_tgt_name(target), "aarch64"))))
         return xa_air_ra_finalize_frame_and_res_used(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], True, need_moves_p, st[4])
     else:
         order = xa_air_ra_lin_order(mfn)
@@ -3230,7 +3423,7 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
                 al_len(mfn[2]),
                 sorted_ivs
             ), target, [sym("lazy"), order, mfn[3], mfn[2]])
-            homes = xa_air_ra_lx_spill_homes(st, allow_gc_p)
+            homes = xa_air_ra_lx_spill_homes_opt(st, allow_gc_p, al_bool((not al_equal(xa_air_ra_tgt_name(target), "aarch64"))))
             return xa_air_ra_finalize_frame_and_res_live(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], None, need_moves_p, st[4], live_in)
 
 # Full linear-scan register allocator entry point with move-list generation enabled.

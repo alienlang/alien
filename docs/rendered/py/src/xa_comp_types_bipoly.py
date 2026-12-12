@@ -1197,6 +1197,8 @@ def xa_gtyp_mk_nils(n: int, acc: list[Any]) -> list[Any]:
 def xa_gtyp_bi_ret_type(hn, argc):
     if (al_equal(argc, 3) and al_equal(hn, "ffi-f64-dot-norm-ptr")):
         return ["values", ["f64", "f64"], True]
+    elif (al_equal(argc, 2) and al_equal(hn, "mod")):
+        return "int"
     else:
         return xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc))
 

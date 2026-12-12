@@ -1,0 +1,37 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R1-E branch sink: the loop-header `l.shl` clone rule (one copy per use block) must not fire while a user in its clone block
+;; is itself sunk out of that block in the same round (-O2 left it reading the copy moved into the loop exit).
+(def- mv-a ((x i64) (s str)) -> (values i64 f64)
+  (values (fxshr x 3) (f64 (fxand x 1023))))
+
+(def- mv-b ((q i64)) -> (values i64 f64)
+  (let ((w (fxand (fx+ q 91) 1048575)))
+    (cond ((fx= (fxand q 7) 0) (values (fxand (fx+ w 88) 1048575) (f64 (fxand q 1023))))
+          ((fx= (fxand q 7) 1) (values (fx- q w) (f64 (fxand w 1023))))
+          ((fx= (fxand q 7) 2) (values (fx- w q) (f64 (fxand q 1023))))
+          ((fx= (fxand q 7) 3) (values (fxand (fx+ q 62) 1048575) (f64 (fxand w 1023))))
+          ((fx= (fxand q 7) 4) (mv-a w "ab,c"))
+          ((fx= (fxand q 7) 5) (values (fxand (fx+ w 25) 1048575) (f64 (fxand w 1023))))
+          (t (mv-a w "ab,c")))))
+
+(def- mv-c ((q i64) v) -> (values i64 f64)
+  (values (fxxor q 613) (f64 (fxand q 1023))))
+
+(def- mv-d ((q i64) (f f64)) -> (values i64 f64)
+  (values (fxand (fx+ (fxand (fx* q 5) 1048575) 24) 1048575) (f64 (fxand q 1023))))
+
+(def- drv ((i i64) (n i64) (s str) (l0 i64) (l1 i64) (l2 i64) (l3 i64)) -> i64
+  (if (fx>= i n)
+    (fxand (fx+ (fx* (fxand (fx+ (fx* (fxand (fx+ (fx* l0 31) l1) 1048575) 31) l2) 1048575) 31) l3) 1048575)
+    (bind (o1 o2) (mv-b l3)
+      (bind (o3 o4) (mv-d l2 o2)
+        (bind (o5 o6) (mv-b o3)
+          (bind (o11 o12) (mv-c l1 (list 1 2))
+            (bind (o15 o16) (mv-b l0)
+              (drv (fx+ i 1) n s
+                   (fx+ l0 (fx+ (fxand (f64->int o16) 1048575) (fx+ (len s) (fxand (f64->int o12) 1048575))))
+                   (fxand (fx+ l1 (fx+ (fxand (f64->int o16) 1048575) (fxand (f64->int o6) 1048575))) 1048575)
+                   (fxand (fx+ l2 (fx+ o11 (fx+ o1 l1))) 1048575)
+                   (fxand (f64->int o12) 1048575)))))))))
+
+(def main () -> i64 (drv 0 12 "tab,x" 395 456 277 603))

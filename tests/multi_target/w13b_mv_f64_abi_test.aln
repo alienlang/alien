@@ -1095,6 +1095,77 @@
                    (cat (vec-ref cw1 2) (vec-ref cw2 2) (vec-ref cwin 2)))
               (check-r10e-twin alien irv comp qemu work))))))))
 
+;; Multi-value `(values ...)` callee inlining fixture: 2..4-return leaves, >12-block DAG, `-O2` string/bytes leaf
+;; runtimes, MV tailcall devirt, exact evaluation order, trap semantics, and `--strict-types` + `--verify-ir`.
+(def- mv-inline-fixture-src () -> str
+  (cat "(def- mv2-leaf ((a i64) (b i64)) -> (values i64 i64) (values (fx+ a b) (fx- a b)))\n"
+       "(def- mv2-tail ((a i64) (b i64)) -> (values i64 i64)\n"
+       "  (if (fx> a b) (mv2-leaf a b) (mv2-leaf b a)))\n"
+       "(def- mv3-rt ((s str) (i i64)) -> (values i64 i64 i64)\n"
+       "  (let* ((n (len s)) (pos (bytes-find-byte s i 44)))\n"
+       "    (if (fx< pos 0) (values (fx- n i) n 0) (values (fx- pos i) (fx+ pos 1) 1))))\n"
+       "(def- mv4-dag ((k i64) (x i64)) -> (values i64 i64 i64 i64)\n"
+       "  (cond ((fx= k 0) (values x 1 2 3)) ((fx= k 1) (values (fx+ x 1) 2 3 4))\n"
+       "        ((fx= k 2) (values (fx+ x 2) 3 4 5)) ((fx= k 3) (values (fx+ x 3) 4 5 6))\n"
+       "        ((fx= k 4) (values (fx+ x 4) 5 6 7)) ((fx= k 5) (values (fx+ x 5) 6 7 8))\n"
+       "        ((fx= k 6) (values (fx+ x 6) 7 8 9)) ((fx= k 7) (values (fx+ x 7) 8 9 10))\n"
+       "        (t (values (fx+ x 8) 9 10 11))))\n"
+       "(def- mv-trap ((k i64)) -> (values i64 i64)\n"
+       "  (if (fx< k 0) (error \"neg-mv\") (values (fx* k 2) (fx+ k 1))))\n"
+       "(def mv-driver ((s str) (i i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i (len s)) acc\n"
+       "    (bind (tlen nxt more) (mv3-rt s i)\n"
+       "      (bind (u v) (mv2-tail tlen acc)\n"
+       "        (bind (a b c d) (mv4-dag (fxand u 7) v)\n"
+       "          (mv-driver s nxt (fx+ (fx+ a b) (fx+ c (fx+ d more)))))))))\n"
+       "(def main () -> i64 (!io !try)\n"
+       "  (let* ((r1 (mv-driver \"alpha,beta,gamma,delta,eps\" 0 7))\n"
+       "         (t1 (xa-try (lambda () -> i64 (bind (p q) (mv-trap -1) (fx+ p q)))))\n"
+       "         (t2 (bind (p q) (mv-trap 9) (fx+ p q))))\n"
+       "    (print (cat (str r1) \"|\" (if (eq (at t1 0) 'ok) \"BAD\" (str (at t1 1))) \"|\" (str t2))) 0))\n"
+       "(main)\n"))
+
+;; Verifies Track A multi-value callee inlining: IR inline elimination, strict-types, --verify-ir, x64/a64 parity, GC64K.
+(def- check-mv-inline-regressions ((alien str) (irv str) (comp str) (qemu str) (work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((msrc (join-path work "mv_inl.aln"))
+         (mair (join-path work "mv_inl.airl"))
+         (mx1 (join-path work "mv_inl_x64_o1"))
+         (mx2 (join-path work "mv_inl_x64_o2"))
+         (ma2 (join-path work "mv_inl_a64_o2"))
+         (_w (write-file msrc (mv-inline-fixture-src)))
+         (ca (sh/exec-cmd (list alien "--compiler" comp "-O2" "--strict-types" "--emit-air-l" "--file" msrc "--out" mair) ""))
+         (airt (if (fx= (vec-ref ca 0) 0) (read-file mair) ""))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--strict-types" "--verify-ir" "--file" msrc "--out-elf" mx1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--strict-types" "--verify-ir" "--file" msrc "--out-elf" mx2) ""))
+         (r1 (if (fx= (vec-ref c1 0) 0) (sh/exec-cmd (list mx1) "") (vec 1 "" "o1 fail")))
+         (r2 (if (fx= (vec-ref c2 0) 0) (sh/exec-cmd (list mx2) "") (vec 1 "" "o2 fail")))
+         (rg (if (fx= (vec-ref c2 0) 0) (sh/exec-cmd (list mx2 "--gc-size" "65536") "") (vec 1 "" "gc fail")))
+         (vx (sh/exec-cmd (list irv "--compiler" comp "--arch" "x86-64" "--file" msrc) ""))
+         (va (sh/exec-cmd (list irv "--compiler" comp "--arch" "aarch64" "--file" msrc) ""))
+         (ca2 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "-O2" "--strict-types" "--verify-ir" "--file" msrc "--out-elf" ma2) ""))
+         (fa64 (if (fx= (len qemu) 0)
+                 (progn (print "[SKIP] MV-inline AArch64 parity: qemu-aarch64 not found")
+                        (ck (and (fx= (vec-ref vx 0) 0) (fx= (vec-ref va 0) 0) (fx= (vec-ref ca2 0) 0))
+                            "MV-inline: standalone alien-ir-verify (x64 & a64) + AArch64 build"
+                            (cat (vec-ref vx 1) (vec-ref vx 2) (vec-ref va 1) (vec-ref va 2) (vec-ref ca2 2))))
+                 (let ((ra2 (if (fx= (vec-ref ca2 0) 0) (sh/exec-cmd (list qemu ma2) "") (vec 1 "" "a64 build fail"))))
+                   (ck (and (fx= (vec-ref vx 0) 0) (fx= (vec-ref va 0) 0) (fx= (vec-ref ca2 0) 0)
+                            (fx= (vec-ref ra2 0) 0) (equal (vec-ref ra2 1) (vec-ref r1 1)))
+                       "MV-inline: standalone alien-ir-verify (x64 & a64) + AArch64 parity"
+                       (cat (vec-ref vx 1) (vec-ref vx 2) (vec-ref va 1) (vec-ref va 2) (vec-ref ca2 2) (vec-ref ra2 1)))))))
+    (fx+ (ck (and (fx= (vec-ref ca 0) 0) (not (s/contains airt "(call (sym __air_lam_mv2-leaf_rmv"))
+                  (not (s/contains airt "(call (sym __air_lam_mv2-tail_rmv"))
+                  (not (s/contains airt "(call (sym __air_lam_mv3-rt_rmv"))
+                  (not (s/contains airt "(call (sym __air_lam_mv4-dag_rmv")))
+             "MV-inline: 2..4-ret leaf, >12-blk DAG, -O2 string/bytes leaf & MV tailcall all inline at -O2"
+             (cat (vec-ref ca 1) (vec-ref ca 2)))
+         (fx+ (ck (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0) (fx= (vec-ref r1 0) 0)
+                       (fx= (vec-ref r2 0) 0) (fx= (vec-ref rg 0) 0) (s/contains (vec-ref r1 1) "|neg-mv|28")
+                       (equal (vec-ref r1 1) (vec-ref r2 1)) (equal (vec-ref r1 1) (vec-ref rg 1)))
+                  "MV-inline: x86-64 -O1 == -O2 == GC64K parity + strict-types + --verify-ir + trap semantics"
+                  (cat (vec-ref c1 2) (vec-ref c2 2) (vec-ref r1 1) (vec-ref r2 1) (vec-ref rg 1)))
+              fa64))))
+
 ;; Section 6.7 byte-identity check against wave base compiler for call.rt, call.clo & boxed public 12-f64 entry.
 (def- check-base-byte-identity ((alien str) (comp str) (work str)) -> i64 (!io !exec !fs)
   (let* ((base (env-or "ALIEN_BASE_COMPILER" ""))
@@ -1238,6 +1309,7 @@
          (f15 (check-r8-regressions irv comp work))
          (f16 (check-r9-regressions irv comp work))
          (f17 (check-r10-regressions alien irv comp qemu work))
-         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f3d (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 f17))))))))))))))))))))))
+         (f18 (check-mv-inline-regressions alien irv comp qemu work))
+         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f3d (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 f18)))))))))))))))))))))))
     (print (if (fx= fails 0) "w13b_mv_f64_abi_test: PASS" (cat "w13b_mv_f64_abi_test: FAIL (" (cat (str fails) ")"))))
     (if (fx= fails 0) 0 1)))

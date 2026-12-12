@@ -1755,6 +1755,8 @@ func xaGtypApcvBiSlow(hn any, args_orig any, arg_vals any, env any, state any, d
 			} else if alTruthy(xaStrIn(hn, "+", "-", "*", "/")) {
 				dyn2 := xaGtypChkNumOps(hn, arg_vals, state, dyn1)
 				return alCons(func() any { if (argc > 0) { return xaGtypNumResType(arg_vals, alHead(dyn2), "i64") }; return "i64" }(), dyn2)
+			} else if (alEqual(hn, "mod") && alEqual(argc, 2)) {
+				return alCons(xaGtypNumResType(arg_vals, alHead(dyn1), "i64"), dyn1)
 			} else if alTruthy(xaStrIn(hn, "<", "<=", ">", ">=", "=")) {
 				dyn2 := xaGtypChkNumOps(hn, arg_vals, state, dyn1)
 				return alCons("bool", dyn2)
