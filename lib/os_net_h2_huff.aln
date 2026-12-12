@@ -792,10 +792,11 @@
       (8 "200") (9 "204") (10 "206") (11 "304") (12 "400") (13 "404") (14 "500")
       (16 "gzip, deflate") (t "")))
 
-  ;; Closed-world literal-without-indexing value decode & continue (returns nil to fall back to general dynamic-table decoder).
-  (def- fast-dec-lit-val ((block str) (pos i64) (n i64) (uc i64) (nm str) (acc (list (pair str str)))) -> (? (list (pair str str)))
+  ;; Decode literal-without-indexing value for known name nm at pos, returning (values next-pos next-uc val)
+  ;; with next-pos < 0 on fallback/error so fast-dec-loop stays strictly self-tail-recursive (O(1) stack).
+  (def- fast-dec-lit-val ((block str) (pos i64) (n i64) (uc i64) (nm str)) -> (values i64 i64 str)
     (if (fx>= pos n)
-      nil
+      (values -1 0 "")
       (let* ((b0 (byte block pos))
              (v0 (fxand b0 127))
              (p1 (fx+ pos 1))
@@ -804,18 +805,18 @@
              (cnt (fxshr uc 16))
              (vbud (fx- (fx- 16352 used) (len nm))))
         (if (or (fx>= v0 127) (fx> p2 n) (fx< vbud 0))
-          nil
+          (values -1 0 "")
           (let ((vl (if (fx= (fxand b0 128) 0)
                       (if (fx> v0 vbud) nil (sub block p1 p2))
                       (huff-decode-range-inner block p1 p2 vbud))))
             (if (null vl)
-              nil
+              (values -1 0 "")
               (let ((used2 (fx+ used (fx+ (fx+ (len nm) (len vl)) 32))))
                 (if (fx> used2 16384)
-                  nil
-                  (fast-dec-loop block p2 n (fxor used2 (fxshl (fx+ cnt 1) 16)) (cons (cons nm vl) acc))))))))))
+                  (values -1 0 "")
+                  (values p2 (fxor used2 (fxshl (fx+ cnt 1) 16)) vl)))))))))
 
-  ;; Closed-world static-only + literal-without-indexing HPACK block decoder (returns reversed list or nil to fall back).
+  ;; Closed-world static-only + literal-without-indexing HPACK block decoder (strictly self-tail-recursive O(1) stack).
   (def- fast-dec-loop ((block str) (pos i64) (n i64) (uc i64) (acc (list (pair str str)))) -> (? (list (pair str str)))
     (if (fx>= pos n)
       (reverse acc)
@@ -851,10 +852,18 @@
                         (let ((nm (if (fx= (fxand b1 128) 0)
                                     (if (fx> nl nbud) nil (sub block p2 p3))
                                     (huff-decode-range-inner block p2 p3 nbud))))
-                          (if (null nm) nil (fast-dec-lit-val block p3 n uc nm acc))))))))
-               ((fx< ni0 15) (fast-dec-lit-val block (fx+ pos 1) n uc (fast-static-name ni0) acc))
+                          (if (null nm)
+                            nil
+                            (bind ((np i64) (nuc i64) (vl str)) (fast-dec-lit-val block p3 n uc nm)
+                              (if (fx< np 0) nil (fast-dec-loop block np n nuc (cons (cons nm vl) acc)))))))))))
+               ((fx< ni0 15)
+                (let ((nm (fast-static-name ni0)))
+                  (bind ((np i64) (nuc i64) (vl str)) (fast-dec-lit-val block (fx+ pos 1) n uc nm)
+                    (if (fx< np 0) nil (fast-dec-loop block np n nuc (cons (cons nm vl) acc))))))
                ((and (fx< (fx+ pos 1) n) (fx< (byte block (fx+ pos 1)) 47))
-                (fast-dec-lit-val block (fx+ pos 2) n uc (fast-static-name (fx+ 15 (byte block (fx+ pos 1)))) acc))
+                (let ((nm (fast-static-name (fx+ 15 (byte block (fx+ pos 1))))))
+                  (bind ((np i64) (nuc i64) (vl str)) (fast-dec-lit-val block (fx+ pos 2) n uc nm)
+                    (if (fx< np 0) nil (fast-dec-loop block np n nuc (cons (cons nm vl) acc))))))
                (t nil))))
           (t nil)))))
 
