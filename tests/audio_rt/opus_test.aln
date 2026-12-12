@@ -658,12 +658,22 @@
               (match (opus/opus-decode-packet dec hpkt)
                 ((res/Ok dp) (fx= (opus/opusdecodedpacket-frames dp) 480))
                 (_ nil)))))
-         ;; Defensive range-coder guards: out-of-bounds slice, ft=0, bits=30, logp=31, uint ft=0.
+         ;; Defensive range-coder guards: out-of-bounds slice, ft=0, bits=30, logp=31, uint ft=0, and EcDecFast/EcEncFast parity.
          (d-oob (rc/ec-dec-init-slice "ab" 10 50))
          (d-ft0 (bind (_s d1) (rc/ec-decode (rc/ec-dec-init "abcd") 0) (rc/ecdec-error d1)))
          (d-bin30 (bind (_s d1) (rc/ec-decode-bin (rc/ec-dec-init "abcd") 30) (rc/ecdec-error d1)))
          (d-lp31 (bind (_s d1) (rc/ec-dec-bit-logp (rc/ec-dec-init "abcd") 31) (rc/ecdec-error d1)))
          (d-u0 (bind (_s d1) (rc/ec-dec-uint (rc/ec-dec-init "abcd") 0) (rc/ecdec-error d1)))
+         (ff4 (bytes-concat (list (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255))))
+         (bad-icdf (i64-vec-from-list (list 200 100 50)))
+         (df-unterm (fx= (i64-vec-ref (rc/ec-decf-icdf ff4 (rc/ec-decf-from-dec (rc/ec-dec-init ff4) 0) bad-icdf 0 8) 12) 1))
+         (df-oob (fx= (i64-vec-ref (rc/ec-decf-icdf ff4 (rc/ec-decf-from-dec (rc/ec-dec-init ff4) 0) bad-icdf 5 8) 12) 1))
+         (df-bin2-bad (fx= (i64-vec-ref (rc/ec-decf-icdf-bin2 ff4 (rc/ec-decf-from-dec (rc/ec-dec-init ff4) 0) 300) 12) 1))
+         (ef-bits-bad (rc/ec-encf-error (rc/ec-encf-bits (rc/ec-encf-from-enc (rc/ec-enc-init 32)) 0 26)))
+         (ef-icdf-bad (rc/ec-encf-error (rc/ec-encf-icdf (rc/ec-encf-from-enc (rc/ec-enc-init 32)) 5 bad-icdf 0 8)))
+         (ef-bin-bad (rc/ec-encf-error (rc/ec-encf-encode-bin (rc/ec-encf-from-enc (rc/ec-enc-init 32)) 0 1 31)))
+         (ef-lp-bad (rc/ec-encf-error (rc/ec-encf-bit-logp (rc/ec-encf-from-enc (rc/ec-enc-init 32)) 0 31)))
+         (ef-u0-bad (rc/ec-encf-error (rc/ec-encf-uint (rc/ec-encf-from-enc (rc/ec-enc-init 32)) 0 0)))
          ;; Multi-page Ogg Opus decode (20 pages, 19200 frames) verifies O(N) chunk reassembly + exact trim.
          (multi-ogg-ok
            (match (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 64000)
@@ -679,6 +689,7 @@
     (and hyb-oob-ok
          (fx= (rc/ecdec-storage d-oob) 0)
          d-ft0 d-bin30 d-lp31 d-u0
+         df-unterm df-oob df-bin2-bad ef-bits-bad ef-icdf-bad ef-bin-bad ef-lp-bad ef-u0-bad
          (check-enc-nonfinite (toc/ModeCelt) (toc/BwFb) 2 960)
          (check-enc-nonfinite (toc/ModeSilk) (toc/BwWb) 1 960)
          (check-enc-nonfinite (toc/ModeHybrid) (toc/BwFb) 2 960)

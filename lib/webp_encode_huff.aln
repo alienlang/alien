@@ -697,60 +697,33 @@
           (emit-tok-s1 out wr cap bb nb tok-a tok-b ntok gt rt bt at0 dt i))
         "")))
 
-  ;; Stage-2 bounded bit-buffer emitter for single-group tokens: appends (v3, k3 <= 15) and (v4, k4 <= 18),
-  ;; flushing 32 bits after each field so peak buffered bits <= 31 + 18 = 49 < 60 (never overflows 61-bit fixnum).
-  (def- emit-s1-pair2 ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
-                       (v3 i64) (k3 i64) (v4 i64) (k4 i64)
-                       (tok-a i32-vec) (tok-b i32-vec) (ntok i64)
-                       (gt i32-vec) (rt i32-vec) (bt i32-vec) (at0 i32-vec) (dt i32-vec) (i i64)) -> str
-    (let ((w3 (fxor bb (fxshl v3 nb)))
-          (n3 (fx+ nb k3)))
-      (if (fx>= n3 32)
-        (if (fx> (fx+ wr 4) cap)
-          ""
-          (let* (((o1 !strbuf) (strbuf-push-u32! out (fxand w3 4294967295)))
-                 (w4 (fxor (fxshr w3 32) (fxshl v4 (fx- n3 32))))
-                 (n4 (fx+ (fx- n3 32) k4)))
-            (if (fx>= n4 32)
-              (if (fx> (fx+ wr 8) cap)
-                ""
-                (emit-tok-s1 (strbuf-push-u32! o1 (fxand w4 4294967295)) (fx+ wr 8) cap
-                             (fxshr w4 32) (fx- n4 32) tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))
-              (emit-tok-s1 o1 (fx+ wr 4) cap w4 n4 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))))
-        (let ((w4 (fxor w3 (fxshl v4 n3)))
-              (n4 (fx+ n3 k4)))
-          (if (fx>= n4 32)
-            (if (fx> (fx+ wr 4) cap)
-              ""
-              (emit-tok-s1 (strbuf-push-u32! out (fxand w4 4294967295)) (fx+ wr 4) cap
-                           (fxshr w4 32) (fx- n4 32) tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))
-            (emit-tok-s1 out wr cap w4 n4 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))))))
-
-  ;; Stage-1 bounded bit-buffer emitter for single-group tokens: appends (v1, k1 <= 15) and (v2, k2 <= 15),
-  ;; flushing 32 bits after each field (peak <= 46 < 60), then tail-calls emit-s1-pair2.
-  (def- emit-s1-pair1 ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
-                       (v1 i64) (k1 i64) (v2 i64) (k2 i64) (v3 i64) (k3 i64) (v4 i64) (k4 i64)
-                       (tok-a i32-vec) (tok-b i32-vec) (ntok i64)
-                       (gt i32-vec) (rt i32-vec) (bt i32-vec) (at0 i32-vec) (dt i32-vec) (i i64)) -> str
-    (let ((w1 (fxor bb (fxshl v1 nb)))
-          (n1 (fx+ nb k1)))
-      (if (fx>= n1 32)
-        (if (fx> (fx+ wr 4) cap)
-          ""
-          (let* (((o1 !strbuf) (strbuf-push-u32! out (fxand w1 4294967295)))
-                 (w2 (fxor (fxshr w1 32) (fxshl v2 (fx- n1 32))))
-                 (n2 (fx+ (fx- n1 32) k2)))
-            (emit-s1-pair2 o1 (fx+ wr 4) cap w2 n2 v3 k3 v4 k4 tok-a tok-b ntok gt rt bt at0 dt i)))
-        (let ((w2 (fxor w1 (fxshl v2 n1)))
-              (n2 (fx+ n1 k2)))
-          (if (fx>= n2 32)
-            (if (fx> (fx+ wr 4) cap)
-              ""
-              (emit-s1-pair2 (strbuf-push-u32! out (fxand w2 4294967295)) (fx+ wr 4) cap
-                             (fxshr w2 32) (fx- n2 32) v3 k3 v4 k4 tok-a tok-b ntok gt rt bt at0 dt i))
-            (emit-s1-pair2 out wr cap w2 n2 v3 k3 v4 k4 tok-a tok-b ntok gt rt bt at0 dt i))))))
+  ;; Inline bounded 4-field bit-buffer emitter: appends (v1,k1)..(v4,k4) flushing 32 bits after each field
+  ;; (peak buffered bits <= 49 < 60), then tail-calls `(fn o4 wr4 cap b4 m4 . tail-args)` (O(1) stack on Wasm32).
+  (defmacro emit-4fields-sb! (out wr cap bb nb v1 k1 v2 k2 v3 k3 v4 k4 fn tail-args)
+    `(let* ((w1# (fxor ,bb (fxshl ,v1 ,nb))) (n1# (fx+ ,nb ,k1)) (f1# (fx>= n1# 32)))
+       (if (and f1# (fx> (fx+ ,wr 4) ,cap))
+         ""
+         (let* (((o1# !strbuf) (if f1# (strbuf-push-u32! ,out (fxand w1# 4294967295)) ,out))
+                (wr1# (if f1# (fx+ ,wr 4) ,wr)) (b1# (if f1# (fxshr w1# 32) w1#)) (m1# (if f1# (fx- n1# 32) n1#))
+                (w2# (fxor b1# (fxshl ,v2 m1#))) (n2# (fx+ m1# ,k2)) (f2# (fx>= n2# 32)))
+           (if (and f2# (fx> (fx+ wr1# 4) ,cap))
+             ""
+             (let* (((o2# !strbuf) (if f2# (strbuf-push-u32! o1# (fxand w2# 4294967295)) o1#))
+                    (wr2# (if f2# (fx+ wr1# 4) wr1#)) (b2# (if f2# (fxshr w2# 32) w2#)) (m2# (if f2# (fx- n2# 32) n2#))
+                    (w3# (fxor b2# (fxshl ,v3 m2#))) (n3# (fx+ m2# ,k3)) (f3# (fx>= n3# 32)))
+               (if (and f3# (fx> (fx+ wr2# 4) ,cap))
+                 ""
+                 (let* (((o3# !strbuf) (if f3# (strbuf-push-u32! o2# (fxand w3# 4294967295)) o2#))
+                        (wr3# (if f3# (fx+ wr2# 4) wr2#)) (b3# (if f3# (fxshr w3# 32) w3#)) (m3# (if f3# (fx- n3# 32) n3#))
+                        (w4# (fxor b3# (fxshl ,v4 m3#))) (n4# (fx+ m3# ,k4)) (f4# (fx>= n4# 32)))
+                   (if (and f4# (fx> (fx+ wr3# 4) ,cap))
+                     ""
+                     (let* (((o4# !strbuf) (if f4# (strbuf-push-u32! o3# (fxand w4# 4294967295)) o3#))
+                            (wr4# (if f4# (fx+ wr3# 4) wr3#)) (b4# (if f4# (fxshr w4# 32) w4#)) (m4# (if f4# (fx- n4# 32) n4#)))
+                       (,fn o4# wr4# ,cap b4# m4# ,@tail-args)))))))))))
 
   ;; Inner loop of emit-tokens-single-sb with all five canonical code tables pre-unpacked and inlined fast-path flushing.
+  ;; Strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call at both -O1 and -O2).
   (def- emit-tok-s1 ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
                      (tok-a i32-vec) (tok-b i32-vec) (ntok i64)
                      (gt i32-vec) (rt i32-vec) (bt i32-vec) (at0 i32-vec) (dt i32-vec) (i i64)) -> str
@@ -770,10 +743,10 @@
                   (al (fxand ae 15))
                   (tot (fx+ (fx+ gl rl) (fx+ bl al))))
              (if (or (fx> (fx+ wr 16) cap) (fx> (fx+ nb tot) 60))
-               (emit-s1-pair1 out wr cap bb nb
-                              (fxshr ge 4) gl (fxshr re 4) rl
-                              (fxshr be 4) bl (fxshr ae 4) al
-                              tok-a tok-b ntok gt rt bt at0 dt i)
+               (emit-4fields-sb! out wr cap bb nb
+                                 (fxshr ge 4) gl (fxshr re 4) rl
+                                 (fxshr be 4) bl (fxshr ae 4) al
+                                 emit-tok-s1 (tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))
                (let* ((grl (fx+ gl rl))
                       (grbl (fx+ grl bl))
                       (grb (fxor (fxshr ge 4) (fxor (fxshl (fxshr re 4) gl) (fxshl (fxshr be 4) grl))))
@@ -803,10 +776,10 @@
                     (de (i32-vec-ref dt (fxshr dp 24)))
                     (deb (fxand (fxshr dp 19) 31))
                     (dev (fxand dp 524287)))
-               (emit-s1-pair1 out wr cap bb nb
-                              (fxshr ge 4) (fxand ge 15) lev leb
-                              (fxshr de 4) (fxand de 15) dev deb
-                              tok-a tok-b ntok gt rt bt at0 dt i))
+               (emit-4fields-sb! out wr cap bb nb
+                                 (fxshr ge 4) (fxand ge 15) lev leb
+                                 (fxshr de 4) (fxand de 15) dev deb
+                                 emit-tok-s1 (tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1))))
              (let* ((lp (prefix-encode tb))
                     (ge (i32-vec-ref gt (fx+ 256 (fxshr lp 24))))
                     (gl (fxand ge 15))
@@ -846,58 +819,8 @@
         (let ((dy (fx/ nx w)))
           (fxor (fxshl (fx+ y dy) 16) (fx- nx (fx* dy w)))))))
 
-  ;; Stage-2 bounded bit-buffer emitter for Meta-Huffman tokens (peak buffered bits <= 49 < 60).
-  (def- emit-meta-pair2 ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
-                         (v3 i64) (k3 i64) (v4 i64) (k4 i64)
-                         (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (tw i64) (hbits i64)
-                         (meta i32-vec) (groups (vec GroupCodes)) (ni i64) (nx i64) (ny i64)) -> str
-    (let ((w3 (fxor bb (fxshl v3 nb)))
-          (n3 (fx+ nb k3)))
-      (if (fx>= n3 32)
-        (if (fx> (fx+ wr 4) cap)
-          ""
-          (let* (((o1 !strbuf) (strbuf-push-u32! out (fxand w3 4294967295)))
-                 (w4 (fxor (fxshr w3 32) (fxshl v4 (fx- n3 32))))
-                 (n4 (fx+ (fx- n3 32) k4)))
-            (if (fx>= n4 32)
-              (if (fx> (fx+ wr 8) cap)
-                ""
-                (emit-tokens-meta-hb-sb (strbuf-push-u32! o1 (fxand w4 4294967295)) (fx+ wr 8) cap
-                                        (fxshr w4 32) (fx- n4 32) tok-a tok-b ntok w tw hbits meta groups ni nx ny))
-              (emit-tokens-meta-hb-sb o1 (fx+ wr 4) cap w4 n4 tok-a tok-b ntok w tw hbits meta groups ni nx ny))))
-        (let ((w4 (fxor w3 (fxshl v4 n3)))
-              (n4 (fx+ n3 k4)))
-          (if (fx>= n4 32)
-            (if (fx> (fx+ wr 4) cap)
-              ""
-              (emit-tokens-meta-hb-sb (strbuf-push-u32! out (fxand w4 4294967295)) (fx+ wr 4) cap
-                                      (fxshr w4 32) (fx- n4 32) tok-a tok-b ntok w tw hbits meta groups ni nx ny))
-            (emit-tokens-meta-hb-sb out wr cap w4 n4 tok-a tok-b ntok w tw hbits meta groups ni nx ny))))))
-
-  ;; Stage-1 bounded bit-buffer emitter for Meta-Huffman tokens (peak buffered bits <= 46 < 60).
-  (def- emit-meta-pair1 ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
-                         (v1 i64) (k1 i64) (v2 i64) (k2 i64) (v3 i64) (k3 i64) (v4 i64) (k4 i64)
-                         (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (tw i64) (hbits i64)
-                         (meta i32-vec) (groups (vec GroupCodes)) (ni i64) (nx i64) (ny i64)) -> str
-    (let ((w1 (fxor bb (fxshl v1 nb)))
-          (n1 (fx+ nb k1)))
-      (if (fx>= n1 32)
-        (if (fx> (fx+ wr 4) cap)
-          ""
-          (let* (((o1 !strbuf) (strbuf-push-u32! out (fxand w1 4294967295)))
-                 (w2 (fxor (fxshr w1 32) (fxshl v2 (fx- n1 32))))
-                 (n2 (fx+ (fx- n1 32) k2)))
-            (emit-meta-pair2 o1 (fx+ wr 4) cap w2 n2 v3 k3 v4 k4 tok-a tok-b ntok w tw hbits meta groups ni nx ny)))
-        (let ((w2 (fxor w1 (fxshl v2 n1)))
-              (n2 (fx+ n1 k2)))
-          (if (fx>= n2 32)
-            (if (fx> (fx+ wr 4) cap)
-              ""
-              (emit-meta-pair2 (strbuf-push-u32! out (fxand w2 4294967295)) (fx+ wr 4) cap
-                               (fxshr w2 32) (fx- n2 32) v3 k3 v4 k4 tok-a tok-b ntok w tw hbits meta groups ni nx ny))
-            (emit-meta-pair2 out wr cap w2 n2 v3 k3 v4 k4 tok-a tok-b ntok w tw hbits meta groups ni nx ny))))))
-
   ;; Multi-group token emitter for Meta-Huffman with configurable tile shift hbits (5 or 6) and inlined fast-path flushing.
+  ;; Strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call at both -O1 and -O2).
   (def emit-tokens-meta-hb-sb ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
                                (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (tw i64) (hbits i64)
                                (meta i32-vec) (groups (vec GroupCodes)) (i i64) (x i64) (y i64)) -> str
@@ -919,10 +842,10 @@
                   (be (i32-vec-ref (groupcodes-b gc) (fxand px 255)))
                   (ae (i32-vec-ref (groupcodes-a gc) (fxand (fxshr px 24) 255))))
              (if (fx> (fx+ wr 16) cap)
-               (emit-meta-pair1 out wr cap bb nb
-                                (fxshr ge 4) (fxand ge 15) (fxshr re 4) (fxand re 15)
-                                (fxshr be 4) (fxand be 15) (fxshr ae 4) (fxand ae 15)
-                                tok-a tok-b ntok w tw hbits meta groups ni nx ny)
+               (emit-4fields-sb! out wr cap bb nb
+                                 (fxshr ge 4) (fxand ge 15) (fxshr re 4) (fxand re 15)
+                                 (fxshr be 4) (fxand be 15) (fxshr ae 4) (fxand ae 15)
+                                 emit-tokens-meta-hb-sb (tok-a tok-b ntok w tw hbits meta groups ni nx ny))
                (let* ((w1 (fxor bb (fxshl (fxshr ge 4) nb)))
                       (n1 (fx+ nb (fxand ge 15)))
                       (f1 (fx>= n1 32))
@@ -970,10 +893,10 @@
                   (de (i32-vec-ref (groupcodes-d gc) (fxshr dp 24)))
                   (deb (fxand (fxshr dp 19) 31))
                   (dev (fxand dp 524287)))
-             (emit-meta-pair1 out wr cap bb nb
-                              (fxshr ge 4) (fxand ge 15) lev leb
-                              (fxshr de 4) (fxand de 15) dev deb
-                              tok-a tok-b ntok w tw hbits meta groups ni nx ny)))))))
+             (emit-4fields-sb! out wr cap bb nb
+                               (fxshr ge 4) (fxand ge 15) lev leb
+                               (fxshr de 4) (fxand de 15) dev deb
+                               emit-tokens-meta-hb-sb (tok-a tok-b ntok w tw hbits meta groups ni nx ny))))))))
 
   ;; Multi-group token emitter for Meta-Huffman (32x32 tiles, hbits = 5).
   (def emit-tokens-meta-sb ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
