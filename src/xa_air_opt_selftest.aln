@@ -2962,7 +2962,9 @@
                      (fx>= (vec-len (xa-air-blk-insts p1-blk)) 4)
                      (xa-air-opt-r496-inst-lenof-ok-p (vec p1-blk) 0 1 (xa-air-fn-valtbl f-pw) "vj1")
                      (not (null vr-pw)) (not (null (car vr-pw))))))
-    (xa-air-opt-licm-st-fails
-      (list (xa-air-opt-licm-st-check dp-ok "r496-dp-raw-vec-set-no-vl-cse")
-            (xa-air-opt-licm-st-check pw-ok "r496-pwf-chain-lenof-fact-subst"))
-      nil)))
+    (append
+      (xa-air-opt-licm-st-fails
+        (list (xa-air-opt-licm-st-check dp-ok "r496-dp-raw-vec-set-no-vl-cse")
+              (xa-air-opt-licm-st-check pw-ok "r496-pwf-chain-lenof-fact-subst"))
+        nil)
+      (xa-air-opt-l-c3-selftest))))
