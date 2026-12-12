@@ -28,6 +28,7 @@
     dw-fast-band-merge-topn-cs
     dw-fast-direct1-cnt-slice
     dw-fast-direct1-cs-slice
+    Q6Mul2Plan
     dw-fast-match-q6-mul2
     dw-fast-q6-mul2-slice
     dw-fast-fold-q6-partials
@@ -922,11 +923,11 @@
               (q6-mul2-row v0 vb v2 va lo0 hi0 dlo dhi qhi (fx+ i 1) n acc cnt)))
           (q6-mul2-row v0 vb v2 va lo0 hi0 dlo dhi qhi (fx+ i 1) n acc cnt)))))
 
-  ;; Collect per-chunk `(sum . cnt)` partials over `work[lo-i..hi-i)` (starting each chunk at 0.0 for exact T=1 == T=W parity;
-  ;; returns `nil` on any unexpected chunk layout so the caller falls back cleanly).
-  (def- q6-mul2-lp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo-i i64) (hi-i i64) (qp Q6Mul2Plan)
-                    (acc (list (pair f64 i64)))) -> (? (list (pair f64 i64)))
-    (if (fx>= lo-i hi-i) (reverse acc)
+  ;; Evaluate zero-SelVec Q6 over `work[lo-i..hi-i)`, returning `(t . (sum . cnt))` or `(nil . (0.0 . 0))` on layout mismatch.
+  ;; Reduces each chunk from 0.0 and folds left-to-right within the data block so T=1 == T=W is 100% worker-independent and O(1) RAM!
+  (def- q6-mul2-blk-lp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo-i i64) (hi-i i64) (qp Q6Mul2Plan)
+                        (acc f64) (cnt i64)) -> (pair bool (pair f64 i64))
+    (if (fx>= lo-i hi-i) (cons t (cons acc cnt))
       (let* ((ch (car (pvec-ref work lo-i))) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch)))
         (match (pvec-ref cols (q6mul2plan-c0 qp))
           ((c/ChunkI32 v0 nil)
@@ -939,32 +940,26 @@
                     (bind ((cs f64) (cc i64))
                       (q6-mul2-row v0 vb v2 va (q6mul2plan-lo0 qp) (q6mul2plan-hi0 qp)
                                    (q6mul2plan-dlo qp) (q6mul2plan-dhi qp) (q6mul2plan-qhi qp) 0 nr 0.0 0)
-                      (q6-mul2-lp work (fx+ lo-i 1) hi-i qp (cons (cons cs cc) acc))))
-                   (_ nil)))
-                (_ nil)))
-             (_ nil)))
-          (_ nil)))))
+                      (q6-mul2-blk-lp work (fx+ lo-i 1) hi-i qp (if (fx<= cc 0) acc (f64+ acc cs)) (fx+ cnt cc))))
+                   (_ (cons nil (cons 0.0 0)))))
+                (_ (cons nil (cons 0.0 0)))))
+             (_ (cons nil (cons 0.0 0)))))
+          (_ (cons nil (cons 0.0 0)))))))
 
-  ;; Evaluate zero-SelVec Q6 over `work[lo-i..hi-i)`, returning per-chunk `(sum . cnt)` partials in chunk order (or nil).
+  ;; Evaluate zero-SelVec Q6 over fixed data block `work[lo-i..hi-i)`; returns `(ok . (sum . cnt))`.
   (def dw-fast-q6-mul2-slice ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo-i i64) (hi-i i64) (qp Q6Mul2Plan))
-                             -> (? (list (pair f64 i64)))
-    (q6-mul2-lp work lo-i hi-i qp nil))
+                             -> (pair bool (pair f64 i64))
+    (q6-mul2-blk-lp work lo-i hi-i qp 0.0 0))
 
-  ;; Fold one worker's per-chunk `(sum . cnt)` list left-to-right into `(acc . cnt)`.
-  (def- fold-q6-chunk-list ((ps (list (pair f64 i64))) (acc f64) (cnt i64)) -> (pair f64 i64)
-    (if (null ps) (cons acc cnt)
-      (let ((p0 (car ps)))
-        (if (fx<= (cdr p0) 0)
-          (fold-q6-chunk-list (cdr ps) acc cnt)
-          (fold-q6-chunk-list (cdr ps) (f64+ acc (car p0)) (fx+ cnt (cdr p0)))))))
-
-  ;; Fold worker per-chunk Q6 partial lists left-to-right (100% worker-count-independent T=1 == T=W!), or nil if any declined.
-  (def dw-fast-fold-q6-partials ((wres (list (? (list (pair f64 i64))))) (acc f64) (cnt i64)) -> (? (pair f64 i64))
+  ;; Fold data-block Q6 `(ok . (sum . cnt))` partials left-to-right (distinguishes empty 0-match from declined!).
+  (def dw-fast-fold-q6-partials ((wres (list (pair bool (pair f64 i64)))) (acc f64) (cnt i64)) -> (? (pair f64 i64))
     (if (null wres) (cons acc cnt)
-      (let ((ps (car wres)))
-        (if (null ps) nil
-          (let ((pr (fold-q6-chunk-list ps acc cnt)))
-            (dw-fast-fold-q6-partials (cdr wres) (car pr) (cdr pr)))))))
+      (let ((r (car wres)))
+        (if (not (car r)) nil
+          (let ((pr (cdr r)))
+            (if (fx<= (cdr pr) 0)
+              (dw-fast-fold-q6-partials (cdr wres) acc cnt)
+              (dw-fast-fold-q6-partials (cdr wres) (f64+ acc (car pr)) (fx+ cnt (cdr pr)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Zero-SelVec Dict-LUT Filter + Count/Group & Identity-Dict Group-By (W8A)

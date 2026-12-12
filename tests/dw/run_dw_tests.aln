@@ -3801,12 +3801,35 @@
          (tabs-es2 (map-put tabs "s2" empty-s2))
          (q5-cnat "(query :from li :join ((inner co :on (= li.ok co.o_ok)) (inner s2 :on (= li.sk s2.s_sk))) :where (= co.c_nat s2.s_nat) :group (c_nat) :select ((as (sum (* ep (- 1.0 disc))) rev)) :order ((desc rev)))")
          (q5-glob "(query :from li :join ((inner co :on (= li.ok co.o_ok)) (inner s2 :on (= li.sk s2.s_sk))) :where (= co.c_nat s2.s_nat) :select ((as (sum (* ep (- 1.0 disc))) rev)))")
+         (empty-glob-ok (lambda ((r (result/Result (list (pvec dw.schema/DwVal)) dw.schema/DwErr))) -> bool
+                          (match r
+                            ((result/Ok (cons row nil)) (match (pvec-ref row 0) ((dw.schema/DwValNull) t) (_ nil)))
+                            (_ nil))))
          (e1-ok (and (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-es2 q5-cnat) (result/Ok nil))
                      (equal (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-es2 q5-cnat) (result/Ok nil))
                      (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-eco q5) (result/Ok nil))
                      (equal (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-eco q5) (result/Ok nil))
-                     (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-es2 q5-glob)
-                            (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-es2 q5-glob))))
+                     (funcall empty-glob-ok (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-es2 q5-glob))
+                     (funcall empty-glob-ok (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-es2 q5-glob))
+                     (funcall empty-glob-ok (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-eco q5-glob))
+                     (funcall empty-glob-ok (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-eco q5-glob))))
+         ;; R2 H1 (Neon+Codex): multi-chunk global COUNT(*) & SUM(i64) over 2-way INNER join must NOT return 0!
+         ;; R2 H2 (Codex): SUM(ep * cast(qty f64)) over 2-way INNER join must NOT be silently dropped!
+         (q5-gcnt "(query :from li :join ((inner co :on (= li.ok co.o_ok)) (inner s2 :on (= li.sk s2.s_sk))) :where (= co.c_nat s2.s_nat) :select ((count *)))")
+         (q5-gsum "(query :from li :join ((inner co :on (= li.ok co.o_ok)) (inner s2 :on (= li.sk s2.s_sk))) :where (= co.c_nat s2.s_nat) :select ((sum ok)))")
+         (q5-mcast "(query :from li :join ((inner co :on (= li.ok co.o_ok)) (inner s2 :on (= li.sk s2.s_sk))) :where (= co.c_nat s2.s_nat) :select ((sum (* ep (cast qty f64)))))")
+         (gcnt-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q5-gcnt))
+         (gcnt-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q5-gcnt))
+         (gsum-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q5-gsum))
+         (gsum-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q5-gsum))
+         (mc-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q5-mcast))
+         (mc-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q5-mcast))
+         (h12-ok (and (equal gcnt-1 gcnt-8)
+                      (match gcnt-8 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValI64 v) (fx= v 2)) (_ nil))) (_ nil))
+                      (equal gsum-1 gsum-8)
+                      (match gsum-8 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValI64 v) (fx= v 12)) (_ nil))) (_ nil))
+                      (equal mc-1 mc-8)
+                      (match mc-8 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValF64 v) (f64= v 2000.0)) (_ nil))) (_ nil))))
          ;; M1 + M3 regression: floating-point cancellation [1e16, 0] and [-1e16, 1] across chunks -> exact T=1 == T=8 == bypassed!
          (mk-cancel-st (lambda ((e0 f64) (e1 f64) (k0 i64) (k1 i64)) -> dw.column/DwStripe
                          (let* ((ok (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 k0) 1 k1))
@@ -3821,10 +3844,9 @@
                                               (dw.column/ChunkI32 sd nil) (dw.column/ChunkI32 qt nil)
                                               (dw.column/ChunkF64 ep nil) (dw.column/ChunkF64 ds nil))))))
                            (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-li (pvec-push (pvec-empty) ch) 0))))
-         (zst (mk-cancel-st 0.0 0.0 99 99))
          (st-a (mk-cancel-st 1e16 0.0 1 1))
          (st-b (mk-cancel-st -1e16 1.0 1 1))
-         ;; 9 chunks for Q6 (7 zero + [1e16, 0] + [-1e16, 1]) with disc=1.0 -> exact match T=1 == T=8 == bypassed!
+         ;; 9 UNPRUNED chunks for Q6 (7 zero-ep chunks with disc=1.0 so zone maps keep ALL 9 chunks! + [1e16, 0] + [-1e16, 1])
          (mk-q6c-st (lambda ((e0 f64) (e1 f64) (d0 f64)) -> dw.column/DwStripe
                       (let* ((ok (i64-vec-make 2 1)) (sk (i64-vec-make 2 10))
                              (sd (i32-vec-make 2 800)) (qt (i32-vec-make 2 10))
@@ -3836,7 +3858,7 @@
                                            (dw.column/ChunkI32 sd nil) (dw.column/ChunkI32 qt nil)
                                            (dw.column/ChunkF64 ep nil) (dw.column/ChunkF64 ds nil))))))
                         (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-li (pvec-push (pvec-empty) ch) 0))))
-         (zq6 (mk-q6c-st 0.0 0.0 0.0))
+         (zq6 (mk-q6c-st 0.0 0.0 1.0))
          (s9 (dw.schema/dw-pvec-from-list (list zq6 zq6 zq6 zq6 zq6 zq6 zq6 (mk-q6c-st 1e16 0.0 1.0) (mk-q6c-st -1e16 1.0 1.0))))
          (tbl-q6c (dw.column/dw-table-from-stripes sc-li s9))
          (tabs-q6c (map-put tabs "li" tbl-q6c))
@@ -3845,18 +3867,40 @@
          (c6-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q6c q6c-fast))
          (c6-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q6c q6c-fast))
          (c6-b (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q6c q6c-byp))
-         ;; 2 chunks for Q5 cancellation (both fast path and redundant-conjunct fallback path!)
+         ;; Opus M1: 1-chunk 8-row full-match Q6 with non-dyadic ep=0.1..0.8 -> T=1 == T=8 bit-exact!
+         (ep8 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 8 0.0) 0 0.1) 1 0.2) 2 0.3) 3 0.4) 4 0.5) 5 0.6) 6 0.7) 7 0.8))
+         (ch8 (dw.column/make-dwchunk 8 (dw.schema/dw-pvec-from-list
+                                          (list (dw.column/ChunkI64 (i64-vec-make 8 1) nil) (dw.column/ChunkI64 (i64-vec-make 8 10) nil)
+                                                (dw.column/ChunkI32 (i32-vec-make 8 800) nil) (dw.column/ChunkI32 (i32-vec-make 8 10) nil)
+                                                (dw.column/ChunkF64 ep8 nil) (dw.column/ChunkF64 (f64-vec-make 8 0.06) nil)))))
+         (tbl-q6-8 (dw.column/dw-table-from-stripes sc-li (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-li (pvec-push (pvec-empty) ch8) 0))))
+         (q6-8row-ok (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg (map-put tabs "li" tbl-q6-8) q6)
+                            (dw.aql_exec_par/dw-aql-exec-par 8 cfg (map-put tabs "li" tbl-q6-8) q6)))
+         ;; 2 chunks for Q5 cancellation: direct, CTE-wrapped (PlanWith), redundant-conjunct fallback, AND wide ns=300 (>256)!
          (tbl-q5c (dw.column/dw-table-from-stripes sc-li (pvec-push (pvec-push (pvec-empty) st-a) st-b)))
          (tabs-q5c (map-put tabs "li" tbl-q5c))
+         (s2w-ch (dw.column/make-dwchunk 2
+                   (dw.schema/dw-pvec-from-list
+                     (list (dw.column/ChunkI64 (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 10) 1 20) nil)
+                           (dw.column/ChunkI32 (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 5) 1 300) nil)))))
+         (tbl-s2w (dw.column/dw-table-from-stripes sc-s2 (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-s2 (pvec-push (pvec-empty) s2w-ch) 0))))
+         (tabs-q5w (map-put tabs-q5c "s2" tbl-s2w))
          (q5-red "(query :from li :join ((inner co :on (= li.ok co.o_ok)) (inner s2 :on (= li.sk s2.s_sk))) :where (and (= co.c_nat s2.s_nat) (= s2.s_nat co.c_nat)) :group (s_nat) :select ((as (sum (* ep (- 1.0 disc))) rev)) :order ((desc rev)))")
+         (q5-cte "(with ((co2 (query :from co :select (o_ok c_nat)))) (query :from li :join ((inner co2 :on (= li.ok co2.o_ok)) (inner s2 :on (= li.sk s2.s_sk))) :where (= co2.c_nat s2.s_nat) :group (s_nat) :select ((as (sum (* ep (- 1.0 disc))) rev)) :order ((desc rev))))")
          (c5-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5c q5))
          (c5-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5c q5))
          (c5r-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5c q5-red))
          (c5r-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5c q5-red))
+         (c5cte-ok (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5c q5-cte)
+                          (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5c q5-cte)))
+         (c5w-ok (and (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5w q5)
+                             (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5w q5))
+                      (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5w q5-red)
+                             (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5w q5-red))))
          ;; L5 regression: dw-topn-f64-scan / dw-topn-i64-scan kcap=0 does not OOB!
          (top0-ok (and (fx= (cdr (au/dw-topn-f64-scan (u8-vec-make 1 1) (f64-vec-make 1 1.0) (i64-vec-make 1 1) nil 0 t 0 0 0 (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0)) 0)
                        (fx= (cdr (au/dw-topn-i64-scan (u8-vec-make 1 1) (i64-vec-make 1 1) (i64-vec-make 1 1) nil 0 t 0 0 0 (i64-vec-make 0 0) (i64-vec-make 0 0) 0)) 0)))
-         ;; Explicit matcher non-nil check + contradictory & NaN-literal fallback parity
+         ;; Explicit matcher non-nil check + contradictory fallback parity
          (q6-match-ok (match (dw.aql/dw-aql-parse-plan tabs q6)
                         ((result/Ok bnd)
                          (match (dw.aql/dwaqlbound-plan bnd)
@@ -3868,8 +3912,8 @@
          (contra-ok (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q6-contra)
                            (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q6-contra))))
     (and (equal r6-1 r6-8) (equal r6e-1 r6e-8) (equal r5-1 r5-8)
-         e1-ok (equal c6-1 c6-8) (equal c6-8 c6-b)
-         (equal c5-1 c5-8) (equal c5-8 c5r-1) (equal c5r-1 c5r-8)
+         e1-ok h12-ok (equal c6-1 c6-8) (equal c6-8 c6-b) q6-8row-ok
+         (equal c5-1 c5-8) (equal c5-8 c5r-1) (equal c5r-1 c5r-8) c5cte-ok c5w-ok
          top0-ok q6-match-ok contra-ok
          (match r6-8 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValF64 v) (f64= v 12.0)) (_ nil))) (_ nil))
          (match r5-8 ((result/Ok (cons r nil)) (match (pvec-ref r 1) ((dw.schema/DwValF64 v) (f64= v 188.0)) (_ nil))) (_ nil)))))
