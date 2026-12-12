@@ -14,6 +14,7 @@
     dw-par-direct1-having
     dw-par-mp2-eq-m1m
     dw-par-mp-chunk-states
+    dw-par-base-blk-state
     dw-par-glob-filt-agg)
 
   (import result :as res)
@@ -408,6 +409,48 @@
                                (mp-run-blk-grp lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns gr nil))
                              grps)))
               (mp-flatten-res-grps rs nil)))))))
+
+  ;; Streaming serial fold of fixed data blocks for dw-fj-base-slice at w <= 1 (O(1) states: <= 3 live during merge).
+  (def- base-fold-blks-seq ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                            (faggs (pvec fj/DwFusedAgg)) (gcol i64) (gmin i64) (span i64)
+                            (rgs (list (pair i64 i64))) (acc (? fj/DwFjState))) -> (res/Result fj/DwFjState s/DwErr)
+    (if (null rgs)
+      (res/Ok (if (null acc) (fj/dw-fj-state-merge nil) acc))
+      (let ((rg (car rgs)))
+        (match (fj/dw-fj-base-slice sc work faggs gcol gmin span (car rg) (cdr rg))
+          ((res/Err e) (res/Err e))
+          ((res/Ok st)
+           (base-fold-blks-seq sc work faggs gcol gmin span (cdr rgs)
+                               (if (null acc) st (fj/dw-fj-state-merge (list acc st)))))))))
+
+  ;; Run one worker's assigned fixed blocks for dw-fj-base-slice in ascending block order.
+  (def- base-run-blk-grp ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                          (faggs (pvec fj/DwFusedAgg)) (gcol i64) (gmin i64) (span i64)
+                          (rgs (list (pair i64 i64))) (acc (list fj/DwFjState))) -> (res/Result (list fj/DwFjState) s/DwErr)
+    (if (null rgs) (res/Ok (reverse acc))
+      (let ((rg (car rgs)))
+        (match (fj/dw-fj-base-slice sc work faggs gcol gmin span (car rg) (cdr rg))
+          ((res/Err e) (res/Err e))
+          ((res/Ok st) (base-run-blk-grp sc work faggs gcol gmin span (cdr rgs) (cons st acc)))))))
+
+  ;; Worker-count-independent, w-bounded fixed-block runner for dw-fj-base-slice (exact T=1 == T=W for aggregate CTEs!).
+  (def dw-par-base-blk-state ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                              (faggs (pvec fj/DwFusedAgg)) (gcol i64) (gmin i64) (span i64))
+                             -> (res/Result fj/DwFjState s/DwErr) !actors
+    (let ((nw0 (pvec-len work)))
+      (if (fx<= nw0 0)
+        (res/Ok (fj/dw-fj-state-merge nil))
+        (let* ((bcap (cond ((fx<= span 256) 64) ((fx<= span 8192) 16) ((fx<= nw0 32) 1) (t 8)))
+               (rgs (data-blk-ranges nw0 bcap)))
+          (if (or (fx<= w 1) (fx<= bcap 1))
+            (base-fold-blks-seq sc work faggs gcol gmin span rgs nil)
+            (let* ((grps (group-rgs-w rgs w (length rgs) nil))
+                   (rs (pmap (lambda ((gr (list (pair i64 i64))))
+                               (base-run-blk-grp sc work faggs gcol gmin span gr nil))
+                             grps)))
+              (match (mp-flatten-res-grps rs nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok sts) (res/Ok (fj/dw-fj-state-merge sts))))))))))
 
   ;; Run Q6 fixed-block partials for one worker batch in order -> list of `(ok . (sum . cnt))`.
   (def- run-q6-blks-seq ((work (pvec (pair c/DwChunk (? p/DwPred)))) (rgs (list (pair i64 i64))) (q6p sf/Q6Mul2Plan)
