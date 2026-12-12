@@ -621,6 +621,13 @@
 
   ;; --- DNS-Rebind IP Pinning & Absolute-Deadline `'eof`-Safe `acr_tls` Transport ---
 
+  ;; Clamp caller timeout-ms into [min-ms, 86400000] (defaulting when < min-ms) so `tmo * 1000000` never wraps 61-bit i64.
+  (def- clamp-tmo-ms ((timeout-ms i64) (min-ms i64) (def-ms i64)) -> i64
+    (cond
+      ((fx< timeout-ms min-ms) def-ms)
+      ((fx> timeout-ms 86400000) 86400000)
+      (t timeout-ms)))
+
   (def- deadline-rem-ms ((deadline-ns i64)) -> i64 !io
     (let ((rem (fx/ (fx- deadline-ns (anet/acr-monotonic-ns)) 1000000)))
       (if (fx< rem 0) 0 rem)))
@@ -713,7 +720,7 @@
           (let* ((orig (u/safeurl-origin su))
                  (host (u/origin-host orig))
                  (port (u/origin-port orig))
-                 (tmo (if (fx< timeout-ms 100) 5000 timeout-ms))
+                 (tmo (clamp-tmo-ms timeout-ms 100 5000))
                  (deadline-ns (fx+ (anet/acr-monotonic-ns) (fx* tmo 1000000))))
             (match (resolve-and-pin host port tmo)
               ((res/Err e) (res/Err e))
@@ -784,7 +791,7 @@
       -> (res/Result (pair WsFrameV18 WsConnV18) (pair WsConnV18 str)) !io
     (if (wsconnv18-closed c)
       (res/Err (cons c "ERR_CLOSED: WebSocket already closed"))
-      (let* ((tmo (if (fx< timeout-ms 50) 2000 timeout-ms))
+      (let* ((tmo (clamp-tmo-ms timeout-ms 50 2000))
              (deadline-ns (fx+ (anet/acr-monotonic-ns) (fx* tmo 1000000))))
         (ws-recv-loop! (wsconnv18-tls c) (wsconnv18-origin c) (wsconnv18-host c)
           (wsconnv18-rx-bytes c) (wsconnv18-rx-buf c) (wsconnv18-frag-op c) (wsconnv18-frag-buf c)
@@ -828,7 +835,7 @@
                  (tgt-orig (u/origin-to-str orig))
                  (host (u/origin-host orig))
                  (port (u/origin-port orig))
-                 (tmo (if (fx< timeout-ms 100) 5000 timeout-ms))
+                 (tmo (clamp-tmo-ms timeout-ms 100 5000))
                  (deadline-ns (fx+ (anet/acr-monotonic-ns) (fx* tmo 1000000)))
                  (host-hdr (if (fx= port 443) host (cat host ":" (str port))))
                  (path (extract-path su))
