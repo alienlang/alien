@@ -1036,7 +1036,9 @@ pub fn xa_typ_eval_call(hn0: Val, args: Val, env: Val, kstk: Val, state: Val) ->
             xa_typ_eval(head(args), env, cons(vec![15, (nth(1, nth(1, args))).to_string()], kstk), state)
         } else if ((hn == "int") && (argc == 1)) {
             xa_typ_eval(head(args), env, cons(vec![8], kstk), state)
-        } else if ((argc == 2) && ((hn == "+") || (hn == "-") || (hn == "*") || (hn == "/") || (hn == "mod"))) {
+        } else if ((hn == "mod") && (argc == 2)) {
+            xa_typ_eval(nth(1, args), env, cons(vec![8], kstk), state)
+        } else if ((argc == 2) && ((hn == "+") || (hn == "-") || (hn == "*") || (hn == "/"))) {
             xa_typ_eval(head(args), env, cons(vec![9, nth(1, args), env], kstk), state)
         } else if al_truthy(&(xa_vlu_bi_p(hn, argc))) {
             xa_typ_eval(head(args), env, cons(vec![16, (if ((hn == "vec-append") && (argc == 2)) { nth(1, args) } else { None }), env], kstk), state)

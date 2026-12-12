@@ -903,12 +903,10 @@ def xa_typ_eval_call(hn0, args, env, kstk, state):
             return xa_typ_eval(head(args), env, cons([15, str(nth(1, nth(1, args)))], kstk), state)
         elif (al_equal(hn, "int") and al_equal(argc, 1)):
             return xa_typ_eval(head(args), env, cons([8], kstk), state)
+        elif (al_equal(hn, "mod") and al_equal(argc, 2)):
+            return xa_typ_eval(nth(1, args), env, cons([8], kstk), state)
         elif (al_equal(argc, 2) and
-            (al_equal(hn, "+") or
-                al_equal(hn, "-") or
-                al_equal(hn, "*") or
-                al_equal(hn, "/") or
-                al_equal(hn, "mod"))):
+            (al_equal(hn, "+") or al_equal(hn, "-") or al_equal(hn, "*") or al_equal(hn, "/"))):
             return xa_typ_eval(head(args), env, cons([9, nth(1, args), env], kstk), state)
         elif al_truthy(xa_vlu_bi_p(hn, argc)):
             return xa_typ_eval(head(args), env, cons(

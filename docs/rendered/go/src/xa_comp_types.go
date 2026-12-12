@@ -1242,12 +1242,10 @@ func xaTypEvalCall(hn0 any, args any, env any, kstk any, state any) any {
 			return xaTypEval(alHead(args), env, alCons([]any{15, alStr(nth(1, nth(1, args)))}, kstk), state)
 		} else if (alEqual(hn, "int") && alEqual(argc, 1)) {
 			return xaTypEval(alHead(args), env, alCons([]any{8}, kstk), state)
+		} else if (alEqual(hn, "mod") && alEqual(argc, 2)) {
+			return xaTypEval(nth(1, args), env, alCons([]any{8}, kstk), state)
 		} else if (alEqual(argc, 2) &&
-			(alEqual(hn, "+") ||
-				alEqual(hn, "-") ||
-				alEqual(hn, "*") ||
-				alEqual(hn, "/") ||
-				alEqual(hn, "mod"))) {
+			(alEqual(hn, "+") || alEqual(hn, "-") || alEqual(hn, "*") || alEqual(hn, "/"))) {
 			return xaTypEval(alHead(args), env, alCons([]any{9, nth(1, args), env}, kstk), state)
 		} else if alTruthy(xaVluBiP(hn, argc)) {
 			return xaTypEval(
