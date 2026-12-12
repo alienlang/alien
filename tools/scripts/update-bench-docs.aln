@@ -182,12 +182,27 @@
                   ((fs/symlink-p target)
                    (cons 'err (cat "Refusing to overwrite symlink: " target)))
                   (t
-                   (let* ((lst (sys-lstat target))
+                   (let* ((lst (try-lstat target))
                           (mode (if (null lst) 420 (fxand (nth 2 lst) 511)))
                           (wrote (sh/write-atomic target content mode)))
                      (if wrote
                        (cons 'ok t)
                        (cons 'err (cat "Failed to atomically write: " target))))))))))))))
+
+;; Probes sys-lstat under xa-try so EACCES/ELOOP return nil instead of raising.
+(def- try-lstat ((p str)) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-lstat p)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Probes sys-stat under xa-try, returning the stat record, nil if absent, or 'err on EACCES/ELOOP.
+(def- try-stat-or-err ((p str)) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-stat p)))))
+    (if (eq (at r 0) 'ok) (at r 1) 'err)))
+
+;; Tests whether path is a regular file via guarded sys-stat (failing closed on EACCES/ELOOP).
+(def- try-file-p ((p str)) -> bool (!fs-ro !try)
+  (let ((st (try-stat-or-err p)))
+    (and (not (null st)) (not (eq st 'err)) (fx= (fxand (nth 2 st) 61440) 32768))))
 
 ;; Searches up to max-ahead lines in vec v starting at idx for a line equal to needle; returns offset or -1.
 (def- find-resync-offset (v idx n needle off max-ahead)
@@ -252,17 +267,17 @@
 ;; ===========================================================================
 
 ;; Tests whether dir looks like the Alien repository root containing benchmark inputs or target docs.
-(def- repo-root-p (dir) !fs-ro
-  (or (sh/file-p (sh/path-join dir "bench/results.json"))
-      (and (sh/file-p (sh/path-join dir "README.md"))
-           (sh/file-p (sh/path-join dir "docs/benchmarks.md")))))
+(def- repo-root-p (dir) (!fs-ro !try)
+  (or (try-file-p (sh/path-join dir "bench/results.json"))
+      (and (try-file-p (sh/path-join dir "README.md"))
+           (try-file-p (sh/path-join dir "docs/benchmarks.md")))))
 
 ;; Tests whether dir contains bench/results.json (preferred repository root marker).
-(def- repo-results-root-p (dir) !fs-ro
-  (sh/file-p (sh/path-join dir "bench/results.json")))
+(def- repo-results-root-p (dir) (!fs-ro !try)
+  (try-file-p (sh/path-join dir "bench/results.json")))
 
 ;; Walks upward from dir looking for bench/results.json first, or nil if none found.
-(def- walk-up-results-root (dir) !fs-ro
+(def- walk-up-results-root (dir) (!fs-ro !try)
   (cond
     ((or (null dir) (fx= (len dir) 0)) nil)
     ((repo-results-root-p dir) dir)
@@ -271,7 +286,7 @@
        (if (equal par dir) nil (walk-up-results-root par))))))
 
 ;; Walks upward from dir to locate the nearest enclosing repository root, or nil if none found.
-(def- walk-up-repo (dir) !fs-ro
+(def- walk-up-repo (dir) (!fs-ro !try)
   (cond
     ((or (null dir) (fx= (len dir) 0)) nil)
     ((repo-root-p dir) dir)
@@ -362,7 +377,7 @@
     (let* ((tentry (car targets))
            (mpath (car tentry))
            (bnames (cdr tentry)))
-      (if (not (sh/file-p mpath))
+      (if (not (try-file-p mpath))
         (cons 'err (cat "ERROR: target Markdown file missing: " mpath))
         (let ((raw (sh/read-file-or mpath '__read-err)))
           (if (not (stringp raw))
@@ -381,7 +396,7 @@
            (path (car e))
            (expected (cdr e))
            (rel (let ((r (rel-to-root path root))) (if (null r) path r))))
-      (if (not (sh/file-p path))
+      (if (not (try-file-p path))
         (progn
           (if (not quiet) (print-err (cat "[STALE] missing file: " rel)) nil)
           (run-check-loop (cdr outputs) root quiet (fx+ stale-cnt 1)))
@@ -407,7 +422,7 @@
            (safe-r (ensure-safe-output-path path root)))
       (if (not (eq (car safe-r) 'ok))
         safe-r
-        (let ((cur (if (sh/file-p path) (sh/read-file-or path '__read-err) nil)))
+        (let ((cur (if (try-file-p path) (sh/read-file-or path '__read-err) nil)))
           (if (and (stringp cur) (equal cur expected))
             (progn
               (if (not quiet) (print (cat "[OK] " rel " (unchanged)")) nil)
@@ -443,13 +458,15 @@
         r
         (preflight-safe-outputs (cdr outputs) root)))))
 
-;; Loads an optional JSON input file with fail-closed semantics when required or non-regular on disk.
+;; Loads an optional JSON input file with fail-closed semantics when required, non-regular, or unreadable on stat.
 (def- load-optional-json (path required label) (!fs-ro !try)
-  (cond
-    ((sh/file-p path) (load-json-object path label))
-    ((or required (sys-stat path))
-     (cons 'err (cat "ERROR: " label " not found or not a regular file: " path)))
-    (t (cons 'ok (map)))))
+  (let ((st (try-stat-or-err path)))
+    (cond
+      ((and (not (null st)) (not (eq st 'err)) (fx= (fxand (nth 2 st) 61440) 32768))
+       (load-json-object path label))
+      ((or required (not (null st)))
+       (cons 'err (cat "ERROR: " label " not found or not a regular file: " path)))
+      (t (cons 'ok (map))))))
 
 ;; Resolves a list of (key path required label) optional JSON inputs into a map of decoded objects, or first error.
 (def- load-optional-inputs (specs acc) (!fs-ro !try)
@@ -577,17 +594,17 @@
         (h10-p (sh/path-join root "bench/ml/results_msl_2xh100_sm90a_oss.json"))
         (b30-p (sh/path-join root "bench/ml/results_msl_4xgb300_blackwell_oss.json"))
         (scr-p (sh/path-join root "tools/scripts/gen-recsys-svgs.aln")))
-    (if (not (and (or (sh/file-p rec-p) (sh/file-p tab-p) (sh/file-p crs-p)
-                      (sh/file-p gbd-p) (sh/file-p glw-p) (sh/file-p gmt-p)
-                      (sh/file-p los-p) (sh/file-p att-p) (sh/file-p e2e-p)
-                      (sh/file-p emb-p) (sh/file-p mmo-p) (sh/file-p fsk-p)
-                      (sh/file-p fs2-p) (sh/file-p fp8-p) (sh/file-p fln-p)
-                      (sh/file-p hst-p) (sh/file-p adw-p) (sh/file-p swg-p)
-                      (sh/file-p qkv-p) (sh/file-p h10-p) (sh/file-p b30-p))
-                  (sh/file-p scr-p)))
+    (if (not (and (or (try-file-p rec-p) (try-file-p tab-p) (try-file-p crs-p)
+                      (try-file-p gbd-p) (try-file-p glw-p) (try-file-p gmt-p)
+                      (try-file-p los-p) (try-file-p att-p) (try-file-p e2e-p)
+                      (try-file-p emb-p) (try-file-p mmo-p) (try-file-p fsk-p)
+                      (try-file-p fs2-p) (try-file-p fp8-p) (try-file-p fln-p)
+                      (try-file-p hst-p) (try-file-p adw-p) (try-file-p swg-p)
+                      (try-file-p qkv-p) (try-file-p h10-p) (try-file-p b30-p))
+                  (try-file-p scr-p)))
       0
       (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (sh/file-p local-ar) local-ar "alien-run"))
+             (ar (if (try-file-p local-ar) local-ar "alien-run"))
              (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
              (cmd (if check-mode (append base (list "--check")) base))
              (res (sh/exec-cmd cmd ""))
@@ -608,14 +625,14 @@
   (let ((scr-p (sh/path-join root "bench/audio_rt/gen_charts.aln"))
         (mac-p (sh/path-join root "bench/audio_rt/results_mac_a64.json"))
         (w45-p (sh/path-join root "bench/audio_rt/results_w45.json")))
-    (if (not (and (sh/file-p scr-p) (sh/file-p mac-p) (sh/file-p w45-p)))
+    (if (not (and (try-file-p scr-p) (try-file-p mac-p) (try-file-p w45-p)))
       (progn
         (if (not quiet)
           (print "[SKIP] audio_rt SVG sync: missing gen_charts.aln or results_{mac_a64,w45}.json under --root")
           nil)
         0)
       (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (sh/file-p local-ar) local-ar "alien-run"))
+             (ar (if (try-file-p local-ar) local-ar "alien-run"))
              (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
              (cmd (if check-mode (append base (list "--check")) base))
              (res (sh/exec-cmd cmd ""))
@@ -635,14 +652,14 @@
 (def- sync-awfy-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
   (let ((scr-p (sh/path-join root "bench/awfy/gen_charts.aln"))
         (res-p (sh/path-join root "bench/awfy/results.json")))
-    (if (not (and (sh/file-p scr-p) (sh/file-p res-p)))
+    (if (not (and (try-file-p scr-p) (try-file-p res-p)))
       (progn
         (if (not quiet)
           (print "[SKIP] awfy SVG sync: missing gen_charts.aln or results.json under --root")
           nil)
         0)
       (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (sh/file-p local-ar) local-ar "alien-run"))
+             (ar (if (try-file-p local-ar) local-ar "alien-run"))
              (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
              (cmd (if check-mode (append base (list "--check")) base))
              (res (sh/exec-cmd cmd ""))
@@ -662,14 +679,14 @@
 (def- sync-embedded-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
   (let ((scr-p (sh/path-join root "bench/embedded/gen_charts.aln"))
         (res-p (sh/path-join root "bench/embedded/results.json")))
-    (if (not (and (sh/file-p scr-p) (sh/file-p res-p)))
+    (if (not (and (try-file-p scr-p) (try-file-p res-p)))
       (progn
         (if (not quiet)
           (print "[SKIP] embedded SVG sync: missing gen_charts.aln or results.json under --root")
           nil)
         0)
       (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (sh/file-p local-ar) local-ar "alien-run"))
+             (ar (if (try-file-p local-ar) local-ar "alien-run"))
              (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
              (cmd (if check-mode (append base (list "--check")) base))
              (res (sh/exec-cmd cmd ""))
@@ -687,7 +704,7 @@
 
 ;; Executes the full benchmark doc/chart generation, validation, and check/write workflow.
 (def- run-update (root results-path opt-specs check-mode quiet) (!io !fs !exec !try)
-  (if (not (sh/file-p results-path))
+  (if (not (try-file-p results-path))
     (progn
       (print-err (cat "ERROR: benchmark results not found: " results-path))
       1)

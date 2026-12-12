@@ -11,15 +11,17 @@
       (xal-dispatch-init (cdr pids) (cdr jobs) (fx+ pending 1)))))
 
 ;;; 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
-;; Read a source file under xa-try, returning nil on I/O error.
+;; Read a regular source file under xa-try, returning nil on missing, non-regular (dir/FIFO/device), or I/O error.
 (def xal-read-input ((path str)) (!fs-ro !try)
-  (let ((result (xa-try (lambda () (read-file path)))))
-    (if (eq (at result 0) 'ok) (at result 1) nil)))
+  (if (not (xal-reg-stat-p (xal-stat-quiet path)))
+    nil
+    (let ((result (xa-try (lambda () (read-file path)))))
+      (if (eq (at result 0) 'ok) (at result 1) nil))))
 
-;; Stat and read a non-directory file without !try for worker actor contexts.
+;; Stat and read a regular file without !try for worker actor contexts (rejecting directories, FIFOs, and devices).
 (def xal-read-input-notry ((path str)) !fs-ro
   (let ((st (sys-stat path)))
-    (if (or (null st) (nth 3 st))
+    (if (not (xal-reg-stat-p st))
       nil
       (read-file path))))
 
@@ -31,8 +33,8 @@
            (idx (car it))
            (p (cdr it))
            (st (xal-stat-quiet p)))
-      (if (null st)
-        (vec 'err (cat "Source file not found or inaccessible: " p))
+      (if (not (xal-reg-stat-p st))
+        (vec 'err (cat "Source file not found or not a regular file: " p))
         (let* ((sz (car st))
                (mt (cadr st))
                (src (xal-read-input p)))
@@ -97,8 +99,8 @@
     (values (reverse acc) src-map nil)
     (let* ((p (car paths))
            (st (xal-stat-quiet p)))
-      (if (null st)
-        (values nil nil (cat "Source file not found or inaccessible: " p))
+      (if (not (xal-reg-stat-p st))
+        (values nil nil (cat "Source file not found or not a regular file: " p))
         (let* ((sz (car st))
                (mt (cadr st))
                (src (xal-read-input p)))
@@ -121,7 +123,7 @@
       (if (null src)
         (values nil nil (cat "Cannot read source file: " p))
         (let ((st (if (fx= (len src) (car st0)) st0 (xal-stat-quiet p))))
-          (if (null st)
+          (if (not (xal-reg-stat-p st))
             (values nil nil (cat "Cannot stat source file: " p))
             (let* ((sz (car st))
                    (mt (cadr st))
@@ -137,7 +139,7 @@
     (reverse acc)
     (let* ((p (car paths))
            (st (xal-stat-quiet p)))
-      (if (or (null st) (>= (car st) remaining))
+      (if (or (not (xal-reg-stat-p st)) (>= (car st) remaining))
         nil
         (xal-source-work-collect (cdr paths) (fx- remaining (car st)) (cons (cons p st) acc))))))
 
