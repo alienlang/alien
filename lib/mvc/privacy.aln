@@ -44,6 +44,13 @@
         dft
         (match (at vals idx) ((dbt/DbInt v) v) (_ dft)))))
 
+  ;; Extract str column from a DbRow (returns default on type/index mismatch).
+  (def- dbrow-text-or ((r dbt/DbRow) (idx i64) (dft str)) -> str
+    (let ((vals (dbt/dbrow-vals r)))
+      (if (or (fx< idx 0) (fx>= idx (len vals)))
+        dft
+        (match (at vals idx) ((dbt/DbText s) s) (_ dft)))))
+
   ;; Find a column ordinal by name in a TableSchema (-1 if absent).
   (def- find-col-idx ((cols (list dbt/ColDef)) (name str) (idx i64)) -> i64
     (cond
@@ -117,9 +124,9 @@
            (res/Err "mvc-privacy: cleanup journal intent not found")
            (let* ((r (car rows))
                   (sid (dbrow-i64-or r 1 0))
-                  (kind (match (at (dbt/dbrow-vals r) 2) ((dbt/DbText s) s) (_ "")))
+                  (kind (dbrow-text-or r 2 ""))
                   (ep (dbrow-i64-or r 3 0))
-                  (tjson (match (at (dbt/dbrow-vals r) 5) ((dbt/DbText s) s) (_ "")))
+                  (tjson (dbrow-text-or r 5 ""))
                   (parsed (json/parse-unique tjson)))
              (if (and (equal kind "erasure")
                       (car parsed) (vecp (cdr parsed))

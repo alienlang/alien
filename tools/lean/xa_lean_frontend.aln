@@ -241,17 +241,19 @@
          (frac (mod tenths 10)))
     (cat (str whole) "." (str frac))))
 
-;; Checks via sys-stat that a path exists and is not a directory.
-(def xal-regular-file-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
+;; Checks via guarded sys-stat that a path exists and is a regular file (S_IFREG), failing closed on EACCES/ELOOP/FIFO.
+(def xal-regular-file-p ((path str)) -> bool (!fs-ro !try)
+  (let* ((sr (xa-try (lambda () (sys-stat path))))
+         (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
     (and (not (null st))
-         (not (nth 3 st)))))
+         (fx= (fxand (nth 2 st) 61440) 32768))))
 
-;; Checks that a path is a regular file with any POSIX execute permission bit (0o111) set.
-(def xal-executable-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
+;; Checks via guarded sys-stat that a path is a regular file (S_IFREG) with any POSIX execute permission bit (0o111) set.
+(def xal-executable-p ((path str)) -> bool (!fs-ro !try)
+  (let* ((sr (xa-try (lambda () (sys-stat path))))
+         (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
     (and (not (null st))
-         (not (nth 3 st))
+         (fx= (fxand (nth 2 st) 61440) 32768)
          (not (fx= (fxand (nth 2 st) 73) 0)))))
 
 ;; Scans backwards to strip trailing ASCII space, tab, CR, and LF bytes from a string.
