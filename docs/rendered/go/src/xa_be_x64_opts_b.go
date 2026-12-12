@@ -2619,76 +2619,82 @@ func xaBeX64SwRewritePfx(xs any, pro any, rem any, airLFn any, fr any, spillM an
 // straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible
 // single-value 1-call fast-return continuations with a minimal zero-callee-save counted GC frame.
 func xaBeX64ShrinkWrapEx(ir any, airLFn any, fr any, fnLbl any, noguardP any, svM any, useCntM any, cmod any) any {
-	if ((ir == nil) ||
-		alTruthy(xaBeX64FrFramelessP(fr)) ||
-		(!(xaBeX64FrProfFid(fr) == nil)) ||
-		(xaBeX64FrAllocaBase(fr) < 0) ||
-		alTruthy(xaCmodSandboxP(cmod))) {
-		return alCons(ir, cmod)
-	} else {
-		sp := xaBeX64SwSplitPro(ir, 0, nil, nil, 0, 0)
-		if (sp == nil) {
-			return alCons(ir, cmod)
-		} else {
-			prePro := nth(0, sp)
-			pro := nth(1, sp)
-			rest := nth(2, sp)
-			spillM := nth(3, sp)
-			forbidWm := (61496 | spillM)
-			candM := xaBeX64SwPrefixCands(rest, map[any]any{}, forbidWm, 0, nil)
-			if ((candM == nil) || ((!(cmod == nil)) && alTruthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod))))) {
-				return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
+	return xaBeX64Avx2VecWrap(
+		func() any {
+			if ((ir == nil) ||
+				alTruthy(xaBeX64FrFramelessP(fr)) ||
+				(!(xaBeX64FrProfFid(fr) == nil)) ||
+				(xaBeX64FrAllocaBase(fr) < 0) ||
+				alTruthy(xaCmodSandboxP(cmod))) {
+				return alCons(ir, cmod)
 			} else {
-				allowEt := alAnd(
-					noguardP,
-					func() any {
-						return (stringp(fnLbl) &&
-							(alLen(fnLbl) >= 3) &&
-							(alAt(fnLbl, 0) == 114) &&
-							(alAt(fnLbl, 1) == 116) &&
-							(alAt(fnLbl, 2) == 95))
-					},
-				)
-				allowSplit := (xaListLen(pro) <= 16)
-				cleanExits := xaBeX64SwCollectExits(rest, rest, candM, allowEt, allowSplit, nil, map[any]any{})
-				if (alLen(cleanExits) == 0) {
-					return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
+				sp := xaBeX64SwSplitPro(ir, 0, nil, nil, 0, 0)
+				if (sp == nil) {
+					return alCons(ir, cmod)
 				} else {
-					cut := xaBeX64SwScanPrefix(rest, cleanExits, map[any]any{}, nil, forbidWm, 0, allowEt, nil, nil)
-					if (cut == nil) {
+					prePro := nth(0, sp)
+					pro := nth(1, sp)
+					rest := nth(2, sp)
+					spillM := nth(3, sp)
+					forbidWm := (61496 | spillM)
+					candM := xaBeX64SwPrefixCands(rest, map[any]any{}, forbidWm, 0, nil)
+					if ((candM == nil) || ((!(cmod == nil)) && alTruthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod))))) {
 						return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
 					} else {
-						rem := nth(1, cut)
-						sunkMovs := nth(2, cut)
-						rw := xaBeX64SwRewritePfx(
-							reverse(nth(0, cut)),
-							pro,
-							rem,
-							airLFn,
-							fr,
-							spillM,
-							svM,
-							useCntM,
-							map[any]any{},
-							map[any]any{},
-							cmod,
-							nil,
-							nil,
+						allowEt := alAnd(
+							noguardP,
+							func() any {
+								return (stringp(fnLbl) &&
+									(alLen(fnLbl) >= 3) &&
+									(alAt(fnLbl, 0) == 114) &&
+									(alAt(fnLbl, 1) == 116) &&
+									(alAt(fnLbl, 2) == 95))
+							},
 						)
-						pfxRw := nth(0, rw)
-						stubs := nth(1, rw)
-						injM := nth(2, rw)
-						cmod1 := nth(3, rw)
-						rem1 := func() any { if (alLen(injM) == 0) { return rem }; return xaBeX64SwInjectLbls(rem, 0, injM, nil) }()
-						bodyTail := func() any { if (stubs == nil) { return rem1 }; return xaAppendFast(rem1, stubs) }()
-						proTail := func() any { if (sunkMovs == nil) { return bodyTail }; return xaAppendFast(sunkMovs, bodyTail) }()
-						ir1 := xaAppendFast(prePro, xaAppendFast(pfxRw, xaAppendFast(pro, proTail)))
-						return alCons(ir1, cmod1)
+						allowSplit := (xaListLen(pro) <= 16)
+						cleanExits := xaBeX64SwCollectExits(rest, rest, candM, allowEt, allowSplit, nil, map[any]any{})
+						if (alLen(cleanExits) == 0) {
+							return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
+						} else {
+							cut := xaBeX64SwScanPrefix(rest, cleanExits, map[any]any{}, nil, forbidWm, 0, allowEt, nil, nil)
+							if (cut == nil) {
+								return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
+							} else {
+								rem := nth(1, cut)
+								sunkMovs := nth(2, cut)
+								rw := xaBeX64SwRewritePfx(
+									reverse(nth(0, cut)),
+									pro,
+									rem,
+									airLFn,
+									fr,
+									spillM,
+									svM,
+									useCntM,
+									map[any]any{},
+									map[any]any{},
+									cmod,
+									nil,
+									nil,
+								)
+								pfxRw := nth(0, rw)
+								stubs := nth(1, rw)
+								injM := nth(2, rw)
+								cmod1 := nth(3, rw)
+								rem1 := func() any { if (alLen(injM) == 0) { return rem }; return xaBeX64SwInjectLbls(rem, 0, injM, nil) }()
+								bodyTail := func() any { if (stubs == nil) { return rem1 }; return xaAppendFast(rem1, stubs) }()
+								proTail := func() any { if (sunkMovs == nil) { return bodyTail }; return xaAppendFast(sunkMovs, bodyTail) }()
+								ir1 := xaAppendFast(prePro, xaAppendFast(pfxRw, xaAppendFast(pro, proTail)))
+								return alCons(ir1, cmod1)
+							}
+						}
 					}
 				}
 			}
-		}
-	}
+		}(),
+		airLFn,
+		fr,
+	)
 }
 
 // Backwards-compatible 5-argument entry point for early-exit prologue shrink-wrapping.

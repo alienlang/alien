@@ -27,7 +27,7 @@
         "bench/verify/ml/RecSysProofs.lean"))
 
 ;; Minimum number of theorems across the proof modules.
-(def- min-total-theorems () -> i64 366)
+(def- min-total-theorems () -> i64 416)
 
 ;; Minimum number of theorems per module, so no module is a stub.
 (def- min-file-theorems () -> i64 42)

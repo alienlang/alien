@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 49 effectful]
+// [Alien pure view (go) | 136 fns, 0 structs | 49 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1366,8 +1366,17 @@ func xalPrePushList(xs any, stk []any) []any {
 	}
 }
 
-// Return true if AST worklist `stk` calls `sym`/`string-to-symbol` (or passes either to `apply`/`funcall`),
-// ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
+// True when lowercased call head `hn` can dynamically synthesize symbols from strings at macro-expand time.
+// local
+func xalPreDynSymFnP(hn string) bool {
+	return (alEqual(hn, "sym") ||
+		alEqual(hn, "string-to-symbol") ||
+		alEqual(hn, "parse-lisp") ||
+		alEqual(hn, "try-parse-lisp"))
+}
+
+// Return true if AST worklist `stk` calls `sym`/`string-to-symbol`/`parse-lisp`/`try-parse-lisp`
+// (or passes any of them to `apply`/`funcall`), ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
 // local
 func xalPreAstCallsSymP(stk []any) bool {
 	if (stk == nil) {
@@ -1379,16 +1388,13 @@ func xalPreAstCallsSymP(stk []any) bool {
 			hd := alHead(x)
 			if (symbolp(hd) && (!(hd == nil))) {
 				hn := stringDowncase(alStr(hd))
-				if (alEqual(hn, "sym") || alEqual(hn, "string-to-symbol")) {
+				if alTruthy(xalPreDynSymFnP(hn)) {
 					return true
 				} else if (alEqual(hn, "funcall") || alEqual(hn, "apply")) {
 					if (pairp(alTail(x)) &&
 						symbolp(alHead(alTail(x))) &&
 						(!(alHead(alTail(x)) == nil)) &&
-						alTruthy(func() any {
-							fn := stringDowncase(alStr(alHead(alTail(x))))
-							return (alEqual(fn, "sym") || alEqual(fn, "string-to-symbol"))
-						}())) {
+						alTruthy(xalPreDynSymFnP(stringDowncase(alStr(alHead(alTail(x))))))) {
 						return true
 					} else {
 						return xalPreAstCallsSymP(xalPrePushList(alTail(x), rem))
@@ -1407,7 +1413,7 @@ func xalPreAstCallsSymP(stk []any) bool {
 	}
 }
 
-// Verify a macro-bearing unit has no macro-generating `defmacro` and no private macro paired with dynamic `(sym ...)`/`(intern ...)`.
+// Verify a macro-bearing unit has no macro-generating `defmacro` and track `(has-priv . has-sym)` across top-level & `(module ...)` forms.
 // local
 func xalPreFormsSafeP(forms any, expSet any, inMod bool, hasPriv bool, hasSym bool) struct{ Head bool; Tail struct{ Head bool; Tail bool } } {
 	if (!pairp(forms)) {
@@ -1427,48 +1433,58 @@ func xalPreFormsSafeP(forms any, expSet any, inMod bool, hasPriv bool, hasSym bo
 			if (alEqual(hn, "module") && pairp(alTail(f))) {
 				es := xalPreModExpSet(alTail(alTail(f)), map[any]any{})
 				sub := xalPreFormsSafeP(alTail(alTail(f)), es, true, nil, nil)
-				if (!alTruthy(alHead(sub))) {
+				hp2 := alOr(hasPriv, func() any { return alHead(alTail(sub)) })
+				hs2 := alOr(hasSym, func() any { return alTail(alTail(sub)) })
+				if ((!alTruthy(alHead(sub))) || (alTruthy(hp2) && alTruthy(hs2))) {
 					return struct{ Head bool; Tail struct{ Head bool; Tail bool } }{Head: nil, Tail: alCons(true, true)}
 				} else {
-					return xalPreFormsSafeP(alTail(forms), expSet, inMod, hasPriv, hasSym)
+					return xalPreFormsSafeP(alTail(forms), expSet, inMod, hp2, hs2)
 				}
 			} else if alEqual(hn, "defmacro") {
 				body := func() any { if (pairp(alTail(f)) && pairp(alTail(alTail(f)))) { return alTail(alTail(alTail(f))) }; return nil }()
 				mn := func() any { if (pairp(alTail(f)) && symbolp(alHead(alTail(f))) && (!(alHead(alTail(f)) == nil))) { return stringDowncase(alStr(alHead(alTail(f)))) }; return "" }()
 				isPriv := alAnd(inMod, func() any { return ((!(alEq(expSet, alSym("star")))) && (!(alHas(expSet, mn)))) })
-				if alTruthy(xalPreAstHasSymP([]any{body}, "defmacro")) {
+				hp2 := alOr(hasPriv, func() any { return isPriv })
+				hs2 := alOr(hasSym, func() any { return xalPreAstCallsSymP([]any{body}) })
+				if (alTruthy(xalPreAstHasSymP([]any{body}, "defmacro")) || (alTruthy(hp2) && alTruthy(hs2))) {
 					return struct{ Head bool; Tail struct{ Head bool; Tail bool } }{Head: nil, Tail: alCons(true, true)}
 				} else {
-					return xalPreFormsSafeP(
-						alTail(forms),
-						expSet,
-						inMod,
-						alOr(hasPriv, func() any { return isPriv }),
-						alOr(hasSym, func() any { return xalPreAstCallsSymP([]any{body}) }),
-					)
+					return xalPreFormsSafeP(alTail(forms), expSet, inMod, hp2, hs2)
 				}
 			} else {
-				return xalPreFormsSafeP(
-					alTail(forms),
-					expSet,
-					inMod,
-					hasPriv,
-					alOr(hasSym, func() any { return xalPreAstCallsSymP([]any{f}) }),
-				)
+				hs2 := alOr(hasSym, func() any { return xalPreAstCallsSymP([]any{f}) })
+				if (alTruthy(hasPriv) && alTruthy(hs2)) {
+					return struct{ Head bool; Tail struct{ Head bool; Tail bool } }{Head: nil, Tail: alCons(true, true)}
+				} else {
+					return xalPreFormsSafeP(alTail(forms), expSet, inMod, hasPriv, hs2)
+				}
 			}
 		}
 	}
 }
 
-// True when unit source `src` is safe for filtered macro-prelude extraction.
+// Classify unit source `src` for filtered prelude extraction: returns `(cons safe-p (cons has-priv has-sym))`.
 // local
-func xalUnitSafeForFilteredPreP(src string) bool {
-	if (!alTruthy(xalMayHaveDefmacroP(src))) {
-		return true
-	} else {
+func xalUnitPreSafety(src string) struct{ Head bool; Tail struct{ Head bool; Tail bool } } {
+	if alTruthy(xalMayHaveDefmacroP(src)) {
 		pr := tryParseLisp(src)
-		return (alEq(alAt(pr, 0), alSym("ok")) &&
-			alTruthy(alHead(xalPreFormsSafeP(alAt(pr, 1), alSym("star"), nil, nil, nil))))
+		if alEq(alAt(pr, 0), alSym("ok")) {
+			return xalPreFormsSafeP(alAt(pr, 1), alSym("star"), nil, nil, nil)
+		} else {
+			return struct{ Head bool; Tail struct{ Head bool; Tail bool } }{Head: nil, Tail: alCons(true, true)}
+		}
+	} else {
+		low := stringDowncase(src)
+		if ((stringFind(low, "sym", 0) < 0) && (stringFind(low, "parse-lisp", 0) < 0)) {
+			return struct{ Head bool; Tail struct{ Head bool; Tail bool } }{Head: true, Tail: alCons(nil, nil)}
+		} else {
+			pr := tryParseLisp(src)
+			if alEq(alAt(pr, 0), alSym("ok")) {
+				return struct{ Head bool; Tail struct{ Head bool; Tail bool } }{Head: true, Tail: alCons(nil, xalPreAstCallsSymP(alAt(pr, 1)))}
+			} else {
+				return struct{ Head bool; Tail struct{ Head bool; Tail bool } }{Head: nil, Tail: alCons(true, true)}
+			}
+		}
 	}
 }
 
@@ -1631,22 +1647,25 @@ func xalPreAddSrcImps(s string, tokSet XalStrset) XalStrset {
 	}
 }
 
-// Scan tokens of every unit index in `wl` into `tok-set` and check safety of each macro-bearing unit.
+// Scan tokens of every unit index in `wl` into `tok-set` and check cross-unit filtered-prelude safety `(has-priv, has-sym)`.
 // Units with a complete `.xpu` slice (`need-full = nil`) contribute their exact compiler-computed `ext-refs`
 // plus their imported module names instead of blindly scanning quoted datums (e.g. HTML5 tag lists containing `'main`).
 // local
-func xalPreScanWl(wl XalIntlist, umap map[int64]any, tokSet XalStrset, seedP bool) struct{ Head bool; Tail XalStrset } {
+func xalPreScanWl(wl XalIntlist, umap map[int64]any, tokSet XalStrset, seedP bool, hasPriv bool, hasSym bool) []any {
 	if (wl == nil) {
-		return struct{ Head bool; Tail XalStrset }{Head: true, Tail: tokSet}
+		return []any{true, tokSet, hasPriv, hasSym}
 	} else {
 		ent := umap[alHead(wl)]
 		s := alHead(ent)
 		u := alTail(ent)
-		if (!alTruthy(xalUnitSafeForFilteredPreP(s))) {
-			return struct{ Head bool; Tail XalStrset }{Head: nil, Tail: tokSet}
+		sf := xalUnitPreSafety(s)
+		hp2 := alOr(hasPriv, func() any { return alHead(alTail(sf)) })
+		hs2 := alOr(hasSym, func() any { return alTail(alTail(sf)) })
+		if ((!alTruthy(alHead(sf))) || (alTruthy(hp2) && alTruthy(hs2))) {
+			return []any{nil, tokSet, true, true}
 		} else {
 			ts1 := func() any { if (alTruthy(seedP) && (nth(5, u) == nil)) { return xalPreAddSrcImps(s, xalPreAddExtRefs(nth(7, u), tokSet)) }; return xalPreScanToks(s, xalSkipShebang(s, alLen(s)), alLen(s), tokSet) }()
-			return xalPreScanWl(alTail(wl), umap, ts1, seedP)
+			return xalPreScanWl(alTail(wl), umap, ts1, seedP, hp2, hs2)
 		}
 	}
 }
@@ -1668,9 +1687,9 @@ func xalPrePullDeps(i int64, n int64, umap map[int64]any, tokSet XalStrset, rset
 	}
 }
 
-// Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator is present.
+// Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator/dynamic-sym is present.
 // local
-func xalPreClosureLoop(wl XalIntlist, n int64, umap map[int64]any, tokSet XalStrset, rset map[int64]bool, seedP bool) any {
+func xalPreClosureLoop(wl XalIntlist, n int64, umap map[int64]any, tokSet XalStrset, rset map[int64]bool, seedP bool, hasPriv bool, hasSym bool) any {
 	if (wl == nil) {
 		if (alLen(rset) < n) {
 			return rset
@@ -1678,12 +1697,12 @@ func xalPreClosureLoop(wl XalIntlist, n int64, umap map[int64]any, tokSet XalStr
 			return nil
 		}
 	} else {
-		sc := xalPreScanWl(wl, umap, tokSet, seedP)
-		if (!alTruthy(alHead(sc))) {
+		sc := xalPreScanWl(wl, umap, tokSet, seedP, hasPriv, hasSym)
+		if (!(alTruthy(alAt(sc, 0)))) {
 			return nil
 		} else {
-			pr := xalPrePullDeps(0, n, umap, alTail(sc), rset, nil)
-			return xalPreClosureLoop(alTail(pr), n, umap, alTail(sc), alHead(pr), nil)
+			pr := xalPrePullDeps(0, n, umap, alAt(sc, 1), rset, nil)
+			return xalPreClosureLoop(alTail(pr), n, umap, alAt(sc, 1), alHead(pr), nil, alAt(sc, 2), alAt(sc, 3))
 		}
 	}
 }
@@ -1716,8 +1735,18 @@ func xalPreSkipBalanced(s string, i int64, n int64, depth int64) int64 {
 			} else {
 				return xalPreSkipBalanced(s, alWrap((i + 1)), n, alWrap((depth - 1)))
 			}
-		} else {
+		} else if ((c == 44) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 64)) {
+			return xalPreSkipBalanced(s, alWrap((i + 2)), n, depth)
+		} else if alTruthy(xalIsLispDelim(c)) {
 			return xalPreSkipBalanced(s, alWrap((i + 1)), n, depth)
+		} else {
+			e, _ := xalScanLispAtom(s, i, n, nil)
+			return xalPreSkipBalanced(
+				s,
+				func() any { if (e > i) { return e }; return alWrap((i + 1)) }(),
+				n,
+				depth,
+			)
 		}
 	}
 }
@@ -1956,6 +1985,8 @@ func xalPrepareMacroFstatsWith(userPaths any, fstats any, srcMap any, compKey an
 								map[any]any{},
 								alAt(seed, 1),
 								true,
+								nil,
+								nil,
 							)
 						} else {
 							return nil

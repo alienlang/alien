@@ -942,6 +942,9 @@
                          (list 11 11 8208) (list 5 "b" "rt_sb_stack_err")
                          (list 22 4 11) (list 5 "be" "rt_sb_stack_err") (list 0 ".Lsg_0") (list 21))
                    nil 0 nil 8208))
+         (ok-al16 (xa-be-x64-check-ir-full (list (list 51) (list 0 "rt_al16") (list 21)) nil 0 t 0))
+         (ok-al32 (xa-be-x64-check-ir-full (list (list 191) (list 0 "rt_al32") (list 21)) nil 0 t 0))
+         (bad-al (xa-be-x64-check-ir-full (list (list 51) (list 21)) nil 0 t 0))
          (ok (and (not (xa-air-err-p cr))
                   (pairp big-ir)
                   (xa-be-x64-chk-guard-at-p (cdr big-ir) 8208)
@@ -954,7 +957,10 @@
                   (null (car bad-fast))
                   (null (car bad-small))
                   (null (car bad-skip))
-                  (car ok-big))))
+                  (car ok-big)
+                  (car ok-al16)
+                  (car ok-al32)
+                  (null (car bad-al)))))
     (if ok
       t
       (list 'cr (not (xa-air-err-p cr))

@@ -3094,13 +3094,12 @@ fn xa_be_a64_lower_inst_op_low(ins: Val, ipos: Val, ctx: Val, st: Val, opstr: Va
                 let op_f = nth(2, args);
                 let dg = xa_be_a64_op_gpr_id(d0_xloc);
                 let dx = xa_be_a64_op_fpr_id(d0_xloc);
-                let kt = (if (dg >= 0) { xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr) } else { None });
-                let kf = (if (dg >= 0) { xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr) } else { None });
+                let gpr_ok = (!al_truthy(&(xa_be_a64_rep_fp_simd_p(xa_air_ra_norm_rep(d0_ty)))));
+                let kt = (if al_truthy(&(gpr_ok)) { xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr) } else { None });
+                let kf = (if al_truthy(&(gpr_ok)) { xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr) } else { None });
                 if (op_t == op_f) {
                     xa_be_a64_move_op_to_xloc(d0_xloc, op_t, loc_map, vmap, fr, None, data_map, st)
-                } else if ((dg >= 0) &&
-                    (!al_truthy(&(xa_air_v_float_type_p(d0_ty)))) &&
-                    (!(al_eq(head(kt), sym("mem")) && al_eq(head(kf), sym("mem"))))) {
+                } else if (al_truthy(&(gpr_ok)) && (!(al_eq(head(kt), sym("mem")) && al_eq(head(kf), sym("mem"))))) {
                     let cg = if al_eq(xa_air_v_op_tag(op_c), sym("var")) {
                         xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_c), loc_map, vmap, fr))
                     } else {
@@ -3115,7 +3114,13 @@ fn xa_be_a64_lower_inst_op_low(ins: Val, ipos: Val, ctx: Val, st: Val, opstr: Va
                             xa_be_a64_emit(vec![sym("cmp-i"), 16, 0], __th_2)
                         }
                     };
-                    xa_be_a64_emit_select_csel(dg, "ne", kt, kf, op_t, op_f, loc_map, vmap, fr, data_map, st1)
+                    let r_d = (if (dg >= 0) { dg } else { 16 });
+                    let st2 = xa_be_a64_emit_select_csel(r_d, "ne", kt, kf, op_t, op_f, loc_map, vmap, fr, data_map, st1);
+                    if (dg >= 0) {
+                        st2
+                    } else {
+                        xa_be_a64_store_gpr(d0_xloc, 16, st2)
+                    }
                 } else if ((dx >= 0) && (d0_ty.to_string() == "f64")) {
                     let cg = if al_eq(xa_air_v_op_tag(op_c), sym("var")) {
                         xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_c), loc_map, vmap, fr))

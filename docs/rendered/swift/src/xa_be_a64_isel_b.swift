@@ -3272,11 +3272,12 @@ private func xaBeA64LowerInstOpLow(_ ins: Any?, _ ipos: Any?, _ ctx: Any?, _ st:
             let opF = nth(2, args)
             let dg = xaBeA64OpGprId(d0Xloc)
             let dx = xaBeA64OpFprId(d0Xloc)
-            let kt = (dg >= 0 ? xaBeA64SelArmKind(opT, locMap, vmap, fr) : nil)
-            let kf = (dg >= 0 ? xaBeA64SelArmKind(opF, locMap, vmap, fr) : nil)
+            let gprOk = !(xaBeA64RepFpSimdP(xaAirRaNormRep(d0Ty)) != nil)
+            let kt = (gprOk != nil ? xaBeA64SelArmKind(opT, locMap, vmap, fr) : nil)
+            let kf = (gprOk != nil ? xaBeA64SelArmKind(opF, locMap, vmap, fr) : nil)
             if opT == opF {
                 return xaBeA64MoveOpToXloc(d0Xloc, opT, locMap, vmap, fr, nil, dataMap, st)
-            } else if (dg >= 0 && !(xaAirVFloatTypeP(d0Ty) != nil) && !(kt.0 == "mem" && kf.0 == "mem")) {
+            } else if (gprOk != nil && !(kt.0 == "mem" && kf.0 == "mem")) {
                 let cg = (xaAirVOpTag(opC) == "var" ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opC), locMap, vmap, fr)) : -1)
                 let st1 = ({
                     if cg >= 0 {
@@ -3287,7 +3288,13 @@ private func xaBeA64LowerInstOpLow(_ ins: Any?, _ ipos: Any?, _ ctx: Any?, _ st:
                         return xaBeA64Emit(["cmp-i", 16, 0], __th_2)
                     }
                 }())
-                return xaBeA64EmitSelectCsel(dg, "ne", kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1)
+                let rD = (dg >= 0 ? dg : 16)
+                let st2 = xaBeA64EmitSelectCsel(rD, "ne", kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1)
+                if dg >= 0 {
+                    return st2
+                } else {
+                    return xaBeA64StoreGpr(d0Xloc, 16, st2)
+                }
             } else if (dx >= 0 && String(d0Ty) == "f64") {
                 let cg = (xaAirVOpTag(opC) == "var" ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opC), locMap, vmap, fr)) : -1)
                 let st1 = ({

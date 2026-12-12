@@ -3879,11 +3879,16 @@ xa_air_opt_loop_bce_apply(Fn, Fx, Lp, Iv, Cks, Fcks, Rm, Dk, Cr, Rids, Wf) ->
                 Fh
             )
     end,
-    Cb3 = xa_air_opt_loop_tag_bce_fh(
-        xa_air_opt_loop_fold_iv_sar(Cb3a, Fh, Iv, Fn, Fx, Rids, Bmap, al_at(Cl, 3)),
+    Cb3b = xa_air_opt_loop_fold_iv_sar(Cb3a, Fh, Iv, Fn, Fx, Rids, Bmap, al_at(Cl, 3)),
+    Cb3c = xa_air_opt_loop_fold_cks_sar(
+        Cb3b,
         Fh,
-        nil
+        maps:get(al_nth(1, al_at(Iv, 6)), Bmap, nil),
+        Cks,
+        al_at(Cl, 2),
+        Fx
     ),
+    Cb3 = xa_air_opt_loop_tag_bce_fh(Cb3c, Fh, nil),
     Dps = xa_air_opt_loop_param_vars(al_at(Dk, 1), nil),
     Sp = xa_air_opt_loop_split(lists:reverse(al_at(Ms, 0)), al_at(Cr, 2), nil),
     Tn = xa_air_opt_loop_fresh_blk(al_at(Dk, 0), "_t", 0, al_at(Fx, 1), al_at(Cl, 3)),

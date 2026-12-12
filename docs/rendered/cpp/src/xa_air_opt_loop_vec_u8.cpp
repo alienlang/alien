@@ -1565,7 +1565,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
 // local
-[[nodiscard]] AlVal xa_air_opt_l_idx_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto valtbl, auto add_m, auto sar3_m, auto bsar_m, auto acc, auto chg) {
+[[nodiscard]] AlVal xa_air_opt_l_idx_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto valtbl, auto add_m, auto sar3_m, auto bsar_m, auto safe_m, auto acc, auto chg) {
   if (i >= n) {
     return al_cons(al_if(al_truthy(chg), [&]() { return xa_air_list_to_vec(al_reverse(acc)); }, [&]() { return insts; }), chg);
   } else {
@@ -1589,7 +1589,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       if (al_is_null(rw0) &&
         (al_len(sar3_m) > int64_t{0}) &&
         (al_equal(op, "l.loadx") || al_equal(op, "l.storex"))) {
-        return xa_air_opt_l_idx_fold_sar3(ins, op, args, sar3_m, bsar_m);
+        return xa_air_opt_l_idx_fold_sar3(ins, op, args, sar3_m, bsar_m, safe_m, valtbl);
       } else {
         return al_cons(nullptr, bsar_m);
       }
@@ -1674,6 +1674,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return sar3_m;
       }
     }();
+    const auto nsafe = xa_air_opt_l_idx_safe_track(op, args, dsts, safe_m, valtbl);
     const auto nbsar = al_if(al_truthy(is_bar), [&]() { return AlMap{}; }, [&]() { return bsar1; });
     return xa_air_opt_l_idx_insts(
       insts,
@@ -1683,6 +1684,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       nadd,
       nsar3,
       nbsar,
+      nsafe,
       nacc,
       chg1
     );
@@ -1702,6 +1704,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       int64_t{0},
       al_len(insts),
       valtbl,
+      AlMap{},
       AlMap{},
       AlMap{},
       AlMap{},

@@ -1624,7 +1624,8 @@
         ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 76) (fx= op 140) (fx= op 29) (fx= op 30)) nil)
         ((or (fx= op 0) (fx= op 1) (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 14) (fx= op 38) (fx= op 39)
              (fx= op 40) (fx= op 41) (fx= op 42) (fx= op 43) (fx= op 44) (fx= op 45) (fx= op 51) (fx= op 186) (fx= op 191)
-             (fx= op 135) (fx= op 136) (fx= op 142) (fx= op 143) (fx= op 144) (fx= op 148) (fx= op 187) (fx= op 188) (fx= op 245) (fx= op 246) (fx= op 247) (fx= op 248))
+             (fx= op 135) (fx= op 136) (fx= op 137) (fx= op 142) (fx= op 143) (fx= op 144) (fx= op 148) (fx= op 183)
+             (fx= op 187) (fx= op 188) (fx= op 245) (fx= op 246) (fx= op 247) (fx= op 248))
          (xa-be-x64-pp-flags-dead-p (cdr xs) (fx- fuel 1)))
         (t nil)))))
 

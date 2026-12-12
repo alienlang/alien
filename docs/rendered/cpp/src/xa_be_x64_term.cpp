@@ -6085,13 +6085,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Run post-emission structural verification on a compiled x86-64 IR function with an explicit minimum guard size.
 [[nodiscard]] AlVal xa_be_x64_check_ir_full(auto x86_ir_list, auto counted_p, auto n_gc_slots, auto noguard_p, auto min_frame) {
-  if (al_is_null(x86_ir_list) ||
-    (!al_is_pair(al_head(x86_ir_list))) ||
-    (!(al_equal(al_head(al_head(x86_ir_list)), int64_t{0})))) {
+  const auto body = [&]() -> AlVal {
+    if (al_is_pair(x86_ir_list) &&
+      al_is_pair(al_head(x86_ir_list)) &&
+      (al_equal(al_head(al_head(x86_ir_list)), int64_t{51}) ||
+        al_equal(al_head(al_head(x86_ir_list)), int64_t{191}))) {
+      return al_tail(x86_ir_list);
+    } else {
+      return x86_ir_list;
+    }
+  }();
+  if (al_is_null(body) ||
+    (!al_is_pair(al_head(body))) ||
+    (!(al_equal(al_head(al_head(body)), int64_t{0})))) {
     return al_cons(nullptr, al_list("x86-ir-list must start with (0 fn-lbl)"));
   } else {
     const auto sr = xa_be_x64_chk_scan_loop(
-      x86_ir_list,
+      body,
       int64_t{0},
       nullptr,
       nullptr,

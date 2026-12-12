@@ -858,27 +858,33 @@
 
   ;; Fast in-place `ec_encode_bin` on `EcEncFast`.
   (def ec-encf-encode-bin ((st !i64-vec) (fl i64) (fh i64) (bits i64)) -> !i64-vec
-    (let* ((rng (i64-vec-ref st 6)) (val (i64-vec-ref st 7))
-           (ft (fxshl 1 bits)) (r (fxshr rng bits)))
-      (if (fx> fl 0)
-        (encf-set-vr st (fx+ val (fx- rng (fx* r (fx- ft fl)))) (fx* r (fx- fh fl)))
-        (encf-set-vr st val (fx- rng (fx* r (fx- ft fh)))))))
+    (let ((rng (i64-vec-ref st 6)) (val (i64-vec-ref st 7)))
+      (if (or (fx<= rng 0) (fx< bits 0) (fx> bits 30))
+        (i64-vec-set st 10 1)
+        (let ((ft (fxshl 1 bits)) (r (fxshr rng bits)))
+          (if (fx> fl 0)
+            (encf-set-vr st (fx+ val (fx- rng (fx* r (fx- ft fl)))) (fx* r (fx- fh fl)))
+            (encf-set-vr st val (fx- rng (fx* r (fx- ft fh)))))))))
 
   ;; Fast in-place `ec_enc_bit_logp` on `EcEncFast`.
   (def ec-encf-bit-logp ((st !i64-vec) (b i64) (logp i64)) -> !i64-vec
-    (let* ((r0 (i64-vec-ref st 6)) (l (i64-vec-ref st 7))
-           (s (fxshr r0 logp)) (r (fx- r0 s)))
-      (if (not (fx= b 0)) (encf-set-vr st (fx+ l r) s) (encf-set-vr st l r))))
+    (let ((r0 (i64-vec-ref st 6)) (l (i64-vec-ref st 7)))
+      (if (or (fx<= r0 0) (fx< logp 0) (fx> logp 30))
+        (i64-vec-set st 10 1)
+        (let* ((s (fxshr r0 logp)) (r (fx- r0 s)))
+          (if (not (fx= b 0)) (encf-set-vr st (fx+ l r) s) (encf-set-vr st l r))))))
 
   ;; Fast in-place `ec_enc_icdf` on `EcEncFast`.
   (def ec-encf-icdf ((st !i64-vec) (s i64) (icdf i64-vec) (base-idx i64) (ftb i64)) -> !i64-vec
-    (let* ((rng (i64-vec-ref st 6)) (val (i64-vec-ref st 7))
-           (r (fxshr rng ftb))
-           (cur (i64-vec-ref icdf (fx+ base-idx s))))
-      (if (fx> s 0)
-        (let ((prev (i64-vec-ref icdf (fx+ base-idx (fx- s 1)))))
-          (encf-set-vr st (fx+ val (fx- rng (fx* r prev))) (fx* r (fx- prev cur))))
-        (encf-set-vr st val (fx- rng (fx* r cur))))))
+    (let ((rng (i64-vec-ref st 6)) (val (i64-vec-ref st 7)) (n (i64-vec-len icdf)))
+      (if (or (fx<= rng 0) (fx< ftb 0) (fx> ftb 30) (fx< s 0) (fx< base-idx 0) (fx>= (fx+ base-idx s) n))
+        (i64-vec-set st 10 1)
+        (let* ((r (fxshr rng ftb))
+               (cur (i64-vec-ref icdf (fx+ base-idx s))))
+          (if (fx> s 0)
+            (let ((prev (i64-vec-ref icdf (fx+ base-idx (fx- s 1)))))
+              (encf-set-vr st (fx+ val (fx- rng (fx* r prev))) (fx* r (fx- prev cur))))
+            (encf-set-vr st val (fx- rng (fx* r cur))))))))
 
   ;; Flush full bytes from `end-window` to the tail of `EcEncFast` in-place.
   (def- encf-flush-tail ((st !i64-vec) (stor i64) (offs i64) (eo i64) (win i64) (used i64)) -> !i64-vec
@@ -893,34 +899,38 @@
 
   ;; Fast in-place `ec_enc_bits` on `EcEncFast`.
   (def ec-encf-bits ((st !i64-vec) (fl i64) (bits i64)) -> !i64-vec
-    (if (fx<= bits 0)
-      st
-      (let* ((used0 (i64-vec-ref st 3))
-             (stor0 (i64-vec-ref st 0))
-             (offs0 (i64-vec-ref st 5))
-             (eo0 (i64-vec-ref st 1))
-             (win0 (i64-vec-ref st 2))
-             ((s1 !i64-vec)
-               (if (fx> (fx+ used0 bits) 32)
-                 (encf-flush-tail st stor0 offs0 eo0 win0 used0)
-                 st))
-             (win1 (i64-vec-ref s1 2))
-             (used1 (i64-vec-ref s1 3))
-             (nwin (fxand (fxor win1 (fxshl (fxand fl (U32-MASK)) used1)) (U32-MASK)))
-             (nbits (fx+ (i64-vec-ref s1 4) bits)))
-        (i64-vec-set (i64-vec-set (i64-vec-set s1 2 nwin) 3 (fx+ used1 bits)) 4 nbits))))
+    (cond
+      ((fx<= bits 0) st)
+      ((fx> bits 25) (i64-vec-set st 10 1))
+      (t
+       (let* ((used0 (i64-vec-ref st 3))
+              (stor0 (i64-vec-ref st 0))
+              (offs0 (i64-vec-ref st 5))
+              (eo0 (i64-vec-ref st 1))
+              (win0 (i64-vec-ref st 2))
+              ((s1 !i64-vec)
+                (if (fx> (fx+ used0 bits) 32)
+                  (encf-flush-tail st stor0 offs0 eo0 win0 used0)
+                  st))
+              (win1 (i64-vec-ref s1 2))
+              (used1 (i64-vec-ref s1 3))
+              (nwin (fxand (fxor win1 (fxshl (fxand fl (U32-MASK)) used1)) (U32-MASK)))
+              (nbits (fx+ (i64-vec-ref s1 4) bits)))
+         (i64-vec-set (i64-vec-set (i64-vec-set s1 2 nwin) 3 (fx+ used1 bits)) 4 nbits)))))
 
   ;; Fast in-place `ec_enc_uint` on `EcEncFast`.
   (def ec-encf-uint ((st !i64-vec) (fl i64) (ft-in i64)) -> !i64-vec
-    (let* ((ft1 (fx- ft-in 1))
-           (ftb0 (ec-ilog ft1)))
-      (if (fx> ftb0 (EC-UINT-BITS))
-        (let* ((ftb (fx- ftb0 (EC-UINT-BITS)))
-               (ft (fx+ (fxshr ft1 ftb) 1))
-               (hi (fxshr fl ftb))
-               (mask (fx- (fxshl 1 ftb) 1)))
-          (ec-encf-bits (ec-encf-encode st hi (fx+ hi 1) ft) (fxand fl mask) ftb))
-        (ec-encf-encode st fl (fx+ fl 1) ft-in))))
+    (if (fx<= ft-in 0)
+      (i64-vec-set st 10 1)
+      (let* ((ft1 (fx- ft-in 1))
+             (ftb0 (ec-ilog ft1)))
+        (if (fx> ftb0 (EC-UINT-BITS))
+          (let* ((ftb (fx- ftb0 (EC-UINT-BITS)))
+                 (ft (fx+ (fxshr ft1 ftb) 1))
+                 (hi (fxshr fl ftb))
+                 (mask (fx- (fxshl 1 ftb) 1)))
+            (ec-encf-bits (ec-encf-encode st hi (fx+ hi 1) ft) (fxand fl mask) ftb))
+          (ec-encf-encode st fl (fx+ fl 1) ft-in)))))
 
   ;; ===========================================================================
   ;; Zero-Alloc Mutable `!i64-vec` Fast Range Decoder (`EcDecFast`)
@@ -972,29 +982,38 @@
            (decf-norm buf s1 base stor nb offs nrng nval rem))))))
 
   ;; Inner search loop for `ec-decf-icdf` returning updated `EcDecFast` with decoded symbol in slot `11`.
-  (def- decf-icdf-loop ((buf str) (st !i64-vec) (icdf i64-vec) (base-idx i64) (s i64) (r i64)
+  ;; Bounds-checked against `n = (i64-vec-len icdf)` so unterminated tables fail closed instead of trapping OOB.
+  (def- decf-icdf-loop ((buf str) (st !i64-vec) (icdf i64-vec) (base-idx i64) (n i64) (s i64) (r i64)
                         (rng i64) (val i64) (u i64)) -> !i64-vec
-    (let* ((v (fxand (fx* r (i64-vec-ref icdf (fx+ base-idx s))) (U32-MASK)))
-           (done (or (fx>= val v) (fx= v 0))))
-      (if done
-        (let* ((nval (fxand (fx- val v) (U32-MASK)))
-               (nrng (fxand (fx- u v) (U32-MASK))))
-          (decf-set-vrs buf st nrng nval s))
-        (decf-icdf-loop buf st icdf base-idx (fx+ s 1) r rng val v))))
+    (let ((idx (fx+ base-idx s)))
+      (if (fx>= idx n)
+        (i64-vec-set (i64-vec-set st 11 0) 12 1)
+        (let* ((v (fxand (fx* r (i64-vec-ref icdf idx)) (U32-MASK)))
+               (done (or (fx>= val v) (fx= v 0))))
+          (if done
+            (let* ((nval (fxand (fx- val v) (U32-MASK)))
+                   (nrng (fxand (fx- u v) (U32-MASK))))
+              (decf-set-vrs buf st nrng nval s))
+            (decf-icdf-loop buf st icdf base-idx n (fx+ s 1) r rng val v))))))
 
   ;; Fast in-place `ec_dec_icdf` on `EcDecFast` (writes decoded symbol to `st[11]`, zero heap allocations).
   (def ec-decf-icdf ((buf str) (st !i64-vec) (icdf i64-vec) (base-idx i64) (ftb i64)) -> !i64-vec
-    (let* ((rng (i64-vec-ref st 7))
-           (val (i64-vec-ref st 8))
-           (r (fxshr rng ftb)))
-      (decf-icdf-loop buf st icdf base-idx 0 r rng val rng)))
+    (let ((rng (i64-vec-ref st 7))
+          (n (i64-vec-len icdf)))
+      (if (or (fx<= rng 0) (fx< ftb 0) (fx> ftb 30) (fx< base-idx 0) (fx>= base-idx n))
+        (i64-vec-set (i64-vec-set st 11 0) 12 1)
+        (let* ((val (i64-vec-ref st 8))
+               (r (fxshr rng ftb)))
+          (decf-icdf-loop buf st icdf base-idx n 0 r rng val rng)))))
 
   ;; Fast in-place binary 8-bit iCDF decode (`icdf = [p0, 0]`, writes `0` or `1` to `st[11]`, zero allocations).
   (def ec-decf-icdf-bin2 ((buf str) (st !i64-vec) (p0 i64)) -> !i64-vec
-    (let* ((rng (i64-vec-ref st 7))
-           (val (i64-vec-ref st 8))
-           (r (fxshr rng 8))
-           (v (fxand (fx* r p0) (U32-MASK))))
-      (if (or (fx>= val v) (fx= v 0))
-        (decf-set-vrs buf st (fxand (fx- rng v) (U32-MASK)) (fxand (fx- val v) (U32-MASK)) 0)
-        (decf-set-vrs buf st v val 1)))))
+    (let ((rng (i64-vec-ref st 7)))
+      (if (or (fx<= rng 0) (fx< p0 0) (fx> p0 256))
+        (i64-vec-set (i64-vec-set st 11 0) 12 1)
+        (let* ((val (i64-vec-ref st 8))
+               (r (fxshr rng 8))
+               (v (fxand (fx* r p0) (U32-MASK))))
+          (if (or (fx>= val v) (fx= v 0))
+            (decf-set-vrs buf st (fxand (fx- rng v) (U32-MASK)) (fxand (fx- val v) (U32-MASK)) 0)
+            (decf-set-vrs buf st v val 1)))))))

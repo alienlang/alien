@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 215 fns, 0 structs | 89 effectful]
+// [Alien pure view (ts) | 216 fns, 0 structs | 89 effectful]
 // effects: sys-exec=5, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4632,6 +4632,17 @@ function xacMacCommitWave(jobs: readonly (readonly unknown[])[], resM: ReadonlyM
   }
 }
 
+/** Populate any remaining stalled wave items with their raw `(path . src)` pairs so `out-m` never has missing indices. */
+// local
+function xacMacFillRaw(rem: readonly [bigint, unknown][], outM: ReadonlyMap<bigint, XacStrpair>): ReadonlyMap<bigint, XacStrpair> {
+  if ((rem === null)) {
+    return outM;
+  } else {
+    const ip = head(rem);
+    return xacMacFillRaw(tail(rem), mapPut(outM, ip[0], al_at(ip[1], 0n)));
+  }
+}
+
 /** Execute Tier-1 private-macro pre-expansion in parallel topological waves while preserving exact bundle order. */
 // local
 /** @caps (!fs !exec !try) */
@@ -4644,7 +4655,7 @@ function xacMacroModulesWaves(runner: unknown, ctx: unknown, rem: readonly [bigi
     const later = al_at(ws, 5n);
     if ((jobs === null)) {
       if (((later === null) || (al_len(later) === al_len(rem)))) {
-        return al_at(ws, 0n);
+        return xacMacFillRaw(later, al_at(ws, 0n));
       } else {
         return xacMacroModulesWaves(runner, ctx, later, amb, al_at(ws, 0n), al_at(ws, 1n), al_at(ws, 2n), al_at(ws, 3n));
       }

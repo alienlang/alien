@@ -3927,10 +3927,12 @@ export function xaBeX64PpFlagsDeadP(xs: unknown, fuel: bigint): unknown {
       (op === 191n) ||
       (op === 135n) ||
       (op === 136n) ||
+      (op === 137n) ||
       (op === 142n) ||
       (op === 143n) ||
       (op === 144n) ||
       (op === 148n) ||
+      (op === 183n) ||
       (op === 187n) ||
       (op === 188n) ||
       (op === 245n) ||

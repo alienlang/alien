@@ -159,6 +159,9 @@
       ((gcol/circleaabbhit-hit (gcol/circle-aabb-test 0.0 0.0 1.0e200 2.0e200 0.0 10.0 10.0)) 630)
       ;; draw.aln out-of-i32 header dimensions must fail closed to "" on finish without trapping in begin
       ((not (fx= (len (gdraw/agdl-finish (gdraw/agdl-begin 4294967296 640 0 1 1 0 1024))) 0)) 631)
+      ;; soa.aln pairwise step with 2,500 entities must stay O(1) stack on Wasm32 --wasm-no-tail-call
+      ((not (fx= (at (gsoa/soa-collide-step! (f64-vec-make 2500 10.0) (f64-vec-make 2500 10.0)
+                                             (f64-vec-make 2500 0.0) (f64-vec-make 2500 0.0) 0.016 9.8 5.0 2500) 4) 0)) 632)
       (t 0))))
 
 (def main () -> i64
