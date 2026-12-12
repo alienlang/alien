@@ -663,20 +663,32 @@
           (gpheap-up (i64-vec-set buf (fx+ h0 (fx+ idx 1)) pkv) h0 par kv)
           (i64-vec-set buf (fx+ h0 (fx+ idx 1)) kv)))))
 
-  ;; Tight 5-GPR leaf 4-ary sift-down on packed 1-word (f << 22) | p grid heap at buf[h0..].
+  ;; Zero-spill 4-ary sift-down: splits full-4 interior fast path (c0+3 < sz, zero per-child bounds branches)
+  ;; from cold partial-leaf tail (inline comparisons preserve -O1 == -O2 exact parity).
   (def- gpheap-dn ((buf !i64-vec) (h0 i64) (idx i64) (sz i64) (kv i64)) -> !i64-vec
     (let ((c0 (fx+ (fxshl idx 2) 1)))
-      (if (fx>= c0 sz) (i64-vec-set buf (fx+ h0 (fx+ idx 1)) kv)
-        (let* ((b0 (fx+ h0 (fx+ c0 1))) (k0 (i64-vec-ref buf b0))
-               (c1 (fx+ c0 1)) (k1 (if (fx< c1 sz) (i64-vec-ref buf (fx+ b0 1)) k0))
-               (b01 (if (fx< k1 k0) c1 c0)) (m01 (if (fx< k1 k0) k1 k0))
-               (c2 (fx+ c0 2)) (k2 (if (fx< c2 sz) (i64-vec-ref buf (fx+ b0 2)) m01))
-               (c3 (fx+ c0 3)) (k3 (if (fx< c3 sz) (i64-vec-ref buf (fx+ b0 3)) k2))
-               (b23 (if (fx< k3 k2) c3 c2)) (m23 (if (fx< k3 k2) k3 k2))
-               (bc (if (fx< m23 m01) b23 b01)) (bk (if (fx< m23 m01) m23 m01)))
-          (if (fx< bk kv)
-            (gpheap-dn (i64-vec-set buf (fx+ h0 (fx+ idx 1)) bk) h0 bc sz kv)
-            (i64-vec-set buf (fx+ h0 (fx+ idx 1)) kv))))))
+      (cond
+        ((fx< (fx+ c0 3) sz)
+         (let* ((b0 (fx+ h0 (fx+ c0 1)))
+                (k0 (i64-vec-ref buf b0)) (k1 (i64-vec-ref buf (fx+ b0 1)))
+                (m1 (if (fx< k1 k0) k1 k0)) (i1 (if (fx< k1 k0) (fx+ c0 1) c0))
+                (k2 (i64-vec-ref buf (fx+ b0 2)))
+                (m2 (if (fx< k2 m1) k2 m1)) (i2 (if (fx< k2 m1) (fx+ c0 2) i1))
+                (k3 (i64-vec-ref buf (fx+ b0 3)))
+                (bk (if (fx< k3 m2) k3 m2)) (bc (if (fx< k3 m2) (fx+ c0 3) i2)))
+           (if (fx< bk kv)
+             (gpheap-dn (i64-vec-set buf (fx+ h0 (fx+ idx 1)) bk) h0 bc sz kv)
+             (i64-vec-set buf (fx+ h0 (fx+ idx 1)) kv))))
+        ((fx>= c0 sz) (i64-vec-set buf (fx+ h0 (fx+ idx 1)) kv))
+        (t
+         (let* ((b0 (fx+ h0 (fx+ c0 1))) (k0 (i64-vec-ref buf b0))
+                (c1 (fx+ c0 1)) (k1 (if (fx< c1 sz) (i64-vec-ref buf (fx+ b0 1)) k0))
+                (m1 (if (fx< k1 k0) k1 k0)) (i1 (if (fx< k1 k0) c1 c0))
+                (c2 (fx+ c0 2)) (k2 (if (fx< c2 sz) (i64-vec-ref buf (fx+ b0 2)) m1))
+                (bk (if (fx< k2 m1) k2 m1)) (bc (if (fx< k2 m1) c2 i1)))
+           (if (fx< bk kv)
+             (gpheap-dn (i64-vec-set buf (fx+ h0 (fx+ idx 1)) bk) h0 bc sz kv)
+             (i64-vec-set buf (fx+ h0 (fx+ idx 1)) kv)))))))
 
   ;; Pushes an already-verified improved A* neighbor (nv, ng) into buf's packed 1-word 4-ary heap.
   (def- astar-i64-push ((buf !i64-vec) (nv i64) (ng i64) (vx i64) (vy i64) (gx i64) (gy i64)
