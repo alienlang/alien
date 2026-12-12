@@ -85,7 +85,22 @@
       (if (if (fx< id 27) (bad id i s x) (good id s x)) (cases (fx+ i 1) s x)
         (error (cat "nonfinite Ok in trial " (str i)))))))
 
+;; Fills n monotonically increasing valid bias points in [0.0 .. 0.16V].
+(def- fill-sweep-volts ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (fill-sweep-volts (f64-vec-set v i (f64* 0.0025 (f64 i))) (fx+ i 1) n)))
+
+;; Verifies O(1)-stack self-tail-recursive bias sweep over 64 points produces finite metrics.
+(def- sweep-flat-ok? ((dev d/SemiDiode) (lim d/SemiLimits)) -> bool
+  (let ((vs (fill-sweep-volts (f64-vec-make 64 0.0) 0 64)))
+    (match (d/semi-pn-iv-sweep dev 11 vs 'newton lim)
+      ((r/Ok out) (and (fx= (f64-vec-len out) 320) (num/finite-vector? out)))
+      ((r/Err _) nil))))
+
 ;; Returns a marker only after every valid and hostile trial finished.
 (def main () -> str
-  (cases 0 125765 (make-fixtures (ok (d/semi-pn-device 300.0 1e16 1e16 1e10 1e-4 1350.0 450.0 1e-5 1e-5 0.0))
-    (ok (m/semi-mos-silicon 300.0 1e16 1e10 5e-7 -0.1)) (d/semi-default-limits))))
+  (let ((dev (ok (d/semi-pn-device 300.0 1e16 1e16 1e10 1e-4 1350.0 450.0 1e-5 1e-5 0.0)))
+        (mos (ok (m/semi-mos-silicon 300.0 1e16 1e10 5e-7 -0.1)))
+        (lim (d/semi-default-limits)))
+    (if (not (sweep-flat-ok? dev lim))
+      (error "semi DD: 64-point flat sweep regression failed")
+      (cases 0 125765 (make-fixtures dev mos lim)))))
