@@ -2,15 +2,15 @@
   "schema_version": 1,
   "meta": {
     "source": "bench/web/README.md",
-    "commit": "b3ab3be7ea",
+    "commit": "83265b919b",
     "platform": "Linux x86-64",
     "workers": 4,
     "runs": 5,
     "checksum_parity_verified": true,
     "versions": {
-      "c": "gcc 11.5 -O3",
+      "c": "gcc 11.5.0 -O3",
       "go": "1.27.3",
-      "node": "v24.19"
+      "node": "v24.19.0"
     }
   },
   "workloads": {
@@ -20,28 +20,28 @@
       "checksum": "9d384daea609491a",
       "results": {
         "alien": {
-          "rate_per_sec": 567042,
-          "p50_us": 92.3,
-          "p99_us": 329.5,
-          "vmhwm_mb": 7.55
+          "rate_per_sec": 444534,
+          "p50_us": 119.6,
+          "p99_us": 513.0,
+          "vmhwm_mb": 12.79
         },
         "c": {
-          "rate_per_sec": 548108,
-          "p50_us": 76.9,
-          "p99_us": 283.3,
-          "vmhwm_mb": 2.72
+          "rate_per_sec": 423450,
+          "p50_us": 105.5,
+          "p99_us": 369.4,
+          "vmhwm_mb": 2.75
         },
         "go": {
-          "rate_per_sec": 216575,
-          "p50_us": 223.2,
-          "p99_us": 1151.1,
-          "vmhwm_mb": 22.22
+          "rate_per_sec": 167883,
+          "p50_us": 288.8,
+          "p99_us": 1594.4,
+          "vmhwm_mb": 21.54
         },
         "node": {
-          "rate_per_sec": 113203,
-          "p50_us": 376.9,
-          "p99_us": 1503.2,
-          "vmhwm_mb": 395.73
+          "rate_per_sec": 116397,
+          "p50_us": 360.7,
+          "p99_us": 2278.4,
+          "vmhwm_mb": 390.52
         }
       }
     },
@@ -51,28 +51,28 @@
       "checksum": "5b902f80",
       "results": {
         "alien": {
-          "rate_per_sec": 623076,
-          "p50_us": 42.0,
-          "p99_us": 134.6,
-          "vmhwm_mb": 3.75
+          "rate_per_sec": 454885,
+          "p50_us": 58.6,
+          "p99_us": 172.8,
+          "vmhwm_mb": 7.35
         },
         "c": {
-          "rate_per_sec": 562569,
-          "p50_us": 39.7,
-          "p99_us": 117.7,
-          "vmhwm_mb": 2.50
+          "rate_per_sec": 439709,
+          "p50_us": 52.8,
+          "p99_us": 156.8,
+          "vmhwm_mb": 2.53
         },
         "go": {
-          "rate_per_sec": 489876,
-          "p50_us": 57.1,
-          "p99_us": 153.6,
-          "vmhwm_mb": 13.67
+          "rate_per_sec": 352923,
+          "p50_us": 82.2,
+          "p99_us": 207.4,
+          "vmhwm_mb": 12.03
         },
         "node": {
-          "rate_per_sec": 320411,
-          "p50_us": 74.0,
-          "p99_us": 321.8,
-          "vmhwm_mb": 353.08
+          "rate_per_sec": 255328,
+          "p50_us": 98.5,
+          "p99_us": 413.2,
+          "vmhwm_mb": 352.35
         }
       }
     },
@@ -80,39 +80,39 @@
       "label": "W4: Escaped SSR HTML",
       "unit": "pages/s",
       "checksum": "7eb03ff397c1fd40",
-      "go_checksum": "3f4ec3b52cc7f440",
       "results": {
         "alien": {
-          "rate_per_sec": 103106,
-          "p50_us": 228.4,
-          "p99_us": 617.3,
-          "vmhwm_mb": 5.95
+          "rate_per_sec": 89141,
+          "p50_us": 287.7,
+          "p99_us": 774.4,
+          "vmhwm_mb": 9.63
         },
         "alien_n64": {
-          "rate_per_sec": 123803,
-          "p50_us": 195.4,
-          "p99_us": 405.2,
-          "vmhwm_mb": 7.30
+          "rate_per_sec": 104326,
+          "p50_us": 234.5,
+          "p99_us": 771.0,
+          "vmhwm_mb": 7.82
         },
         "c": {
-          "rate_per_sec": 88135,
-          "p50_us": 169.5,
-          "p99_us": 644.7,
-          "vmhwm_mb": 2.63
+          "rate_per_sec": 71033,
+          "p50_us": 266.3,
+          "p99_us": 795.6,
+          "vmhwm_mb": 2.65
         },
         "go": {
-          "rate_per_sec": 6471,
-          "p50_us": 4207.8,
-          "p99_us": 14537.5,
-          "vmhwm_mb": 22.35
+          "rate_per_sec": 5841,
+          "p50_us": 4655.6,
+          "p99_us": 15471.5,
+          "vmhwm_mb": 21.05
         },
         "node": {
-          "rate_per_sec": 17622,
-          "p50_us": 1233.4,
-          "p99_us": 4727.9,
-          "vmhwm_mb": 396.43
+          "rate_per_sec": 14349,
+          "p50_us": 1701.4,
+          "p99_us": 5548.4,
+          "vmhwm_mb": 393.71
         }
-      }
+      },
+      "go_checksum": "3f4ec3b52cc7f440"
     },
     "w8a_http_kv": {
       "label": "W8a: HTTP + 10k KV",
@@ -120,52 +120,76 @@
       "checksum": "23199743cb0209d8",
       "results": {
         "alien": {
-          "rate_per_sec": 580660,
-          "p50_us": 91.8,
-          "p99_us": 285.1,
-          "vmhwm_mb": 9.05
+          "rate_per_sec": 457208,
+          "p50_us": 110.1,
+          "p99_us": 404.9,
+          "vmhwm_mb": 13.84
         },
         "c": {
-          "rate_per_sec": 509848,
-          "p50_us": 81.8,
-          "p99_us": 269.1,
-          "vmhwm_mb": 2.69
+          "rate_per_sec": 454685,
+          "p50_us": 99.6,
+          "p99_us": 304.9,
+          "vmhwm_mb": 2.74
         },
         "go": {
-          "rate_per_sec": 237012,
-          "p50_us": 205.0,
-          "p99_us": 1065.7,
-          "vmhwm_mb": 21.99
+          "rate_per_sec": 183075,
+          "p50_us": 270.3,
+          "p99_us": 1457.9,
+          "vmhwm_mb": 21.59
         },
         "node": {
-          "rate_per_sec": 147487,
-          "p50_us": 304.2,
-          "p99_us": 1404.7,
-          "vmhwm_mb": 398.64
+          "rate_per_sec": 123735,
+          "p50_us": 360.1,
+          "p99_us": 1742.8,
+          "vmhwm_mb": 400.11
         }
       }
     }
   },
   "sustained_320k_ab": {
-    "commit": "b3ab3be7ea",
-    "protocol": "3-round interleaved loadgen <mode> <port> 64 5000 (320,000 reqs/run, W=4, checksum-verified)",
+    "commit": "83265b919b",
+    "protocol": "5-round interleaved loadgen <mode> <port> 64 5000 (320,000 reqs/run, W=4, checksum-verified)",
     "w1": {
       "checksum": "24c23cda91722e17",
-      "alien_runs_rps": [572311.2, 601587.9, 616267.6],
-      "alien_median_rps": 601588,
-      "alien_median_p50_us": 94.3,
-      "c_runs_rps": [587493.0, 678691.4, 521303.9],
-      "c_median_rps": 587493,
-      "c_median_p50_us": 79.0
+      "alien_runs_rps": [
+        455938.3,
+        481648.2,
+        500832.4,
+        488003.5,
+        485961.6
+      ],
+      "alien_median_rps": 485962,
+      "alien_median_p50_us": 115.0,
+      "c_runs_rps": [
+        410569.8,
+        455222.3,
+        474480.1,
+        493299.7,
+        429281.1
+      ],
+      "c_median_rps": 455222,
+      "c_median_p50_us": 105.0
     },
     "w8a": {
       "checksum": "cf3d1d683c3a5440",
-      "alien_runs_rps": [630410.3, 637685.4, 615324.2],
-      "alien_median_rps": 630410,
-      "alien_median_p50_us": 91.9,
-      "c_runs_rps": [653299.5, 630790.7, 669773.7],
-      "c_median_rps": 653300,
-      "c_median_p50_us": 74.6
+      "alien_runs_rps": [
+        460288.3,
+        499076.2,
+        489488.2,
+        425137.0,
+        502090.3
+      ],
+      "alien_median_rps": 489488,
+      "alien_median_p50_us": 113.7,
+      "c_runs_rps": [
+        366215.6,
+        459932.5,
+        478233.0,
+        455590.0,
+        440707.6
+      ],
+      "c_median_rps": 455590,
+      "c_median_p50_us": 110.8
     }
   }
 }
