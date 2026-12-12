@@ -369,31 +369,34 @@
              (pref (if plain (cat (if (fx= i 0) "{\"" ",\"") key "\":") ""))
              ((kv1 (!vec str)) (put kv i key))
              ((pv1 (!vec str)) (if plain (put pv i pref) pv)))
-        (fill-shape-keys (cdr ks) (fx+ i 1) plain kv1 pv1 (fx+ kbytes (fx+ (len key) 4))))))
+        (fill-shape-keys (cdr ks) (fx+ i 1) plain kv1 pv1
+          (let ((nk (fx+ kbytes (fx+ (len key) 4)))) (if (fx> nk 65537) 65537 nk))))))
 
-  ;; Builds aligned child shapes (vec sh) and accumulates estimated byte length for map m's keys.
+  ;; Builds aligned child shapes (vec sh) and accumulates saturated estimated byte length for map m's keys.
   (def- (fill-kid-shapes v sh) ((m (map str v)) (kv (vec str)) (i i64) (n i64) (depth i64) (levels i64)
                                 (budget i64) (est i64) (cv (!vec sh))) -> (values (vec sh) i64 i64)
     (if (fx>= i n)
       (values cv est budget)
       (bind (kid (eb i64) (rest i64)) (shape-of (get m (vec-ref kv i)) depth levels budget)
-        (fill-kid-shapes m kv (fx+ i 1) n depth levels rest (fx+ est eb) (put cv i kid)))))
+        (let ((ns (fx+ est eb)))
+          (fill-kid-shapes m kv (fx+ i 1) n depth levels rest (if (fx> ns 65537) 65537 ns) (put cv i kid))))))
 
-  ;; Bounded shape summary and compact byte-size estimate so same-shaped siblings reuse sorted keys and pre-size strbuf.
+  ;; Bounded shape summary and saturated byte-size estimate (capped at 65537 so nested DAGs never wrap 61-bit fixnums).
   (def- (shape-of a sh) ((raw a) (depth i64) (levels i64) (budget i64)) -> (values sh i64 i64)
     (let ((v (sjson-node raw)))
       (cond
-        ((stringp v) (values (sjson-node nil) (fx+ (len v) 2) (fx- budget 1)))
+        ((stringp v)
+         (let ((sl (fx+ (len v) 2))) (values (sjson-node nil) (if (fx> sl 65537) 65537 sl) (fx- budget 1))))
         ((numberp v) (values (sjson-node nil) 8 (fx- budget 1)))
         ((or (fx>= depth 128) (fx<= levels 0) (fx<= budget 0)) (values (sjson-node nil) 8 budget))
         ((mapp v)
          (let ((k (len v)))
            (if (or (fx= k 0) (fx> k budget))
-             (values (sjson-node nil) (if (fx= k 0) 2 (fx* k 16)) (fx- budget 1))
+             (values (sjson-node nil) (cond ((fx= k 0) 2) ((fx> k 4096) 65537) (t (fx* k 16))) (fx- budget 1))
              (let* ((ks (map-keys v))
                     (cls (keys-class ks 0)))
                (if (fx= cls 2)
-                 (values (sjson-node nil) (fx* k 16) (fx- budget k))
+                 (values (sjson-node nil) (if (fx> k 4096) 65537 (fx* k 16)) (fx- budget k))
                  (let ((plain (fx= cls 0)))
                    (bind ((kvec (vec str)) (pvec (vec str)) (kbytes i64))
                          (fill-shape-keys ks 0 plain (vec-make k "") (vec-make (if plain k 0) "") 2)
@@ -403,7 +406,11 @@
                        (values (sjson-node (vec 0 cls k kvec pvec cvec)) vbytes rest)))))))))
         ((and (vecp v) (fx> (len v) 0))
          (bind (e (eb i64) (rest i64)) (shape-of (at v 0) (fx+ depth 1) (fx- levels 1) (fx- budget 1))
-           (values (sjson-node (vec 1 e)) (fx+ 2 (fx* (len v) (fx+ eb 1))) rest)))
+           (let* ((vn (len v))
+                  (ve (if (or (fx> eb 65536) (fx> vn 65536))
+                        65537
+                        (let ((x (fx+ 2 (fx* vn (fx+ eb 1))))) (if (fx> x 65537) 65537 x)))))
+             (values (sjson-node (vec 1 e)) ve rest))))
         (t (values (sjson-node nil) 5 (fx- budget 1))))))
 
   ;; Inline check that m matches a map shape's key count (write-members-shaped confirms every key as it emits).
