@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 167 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -732,7 +732,7 @@ def xa_be_x64_dss_intra_rev(rxs, gc_floor, safe_slot_min, pin_m, dead_m, acc, ch
                 else dead_m
             )
             return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
-        elif al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 238):
+        elif al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 238) or al_equal(__xar_case_k, 243) or al_equal(__xar_case_k, 244):
             return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (dead_m if al_num_eq(al_len(dead_m), 0) else {}), cons(ins, acc), chg)
         else:
             return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, dead_m, cons(ins, acc), chg)
@@ -949,7 +949,43 @@ def xa_be_x64_dss_rebuild(blks: list[Any], sum_2: list[Any], b: int, sm, all_m: 
         r = xa_be_x64_dss_filt_blk((al_vec_ref(blks, b))[0], sm, all_m, lo, acc, chg)
         return xa_be_x64_dss_rebuild(blks, sum_2, al_wrap((b - 1)), sm, all_m, lin, head(r), tail(r))
 
-# Run cross-block backward spill-slot DSE when <= 60 tracked slots exist, else fall back to intra-block DSE.
+# True when any string operand of `args` is a local label defined in `lbl-m`.
+# local
+def xa_be_x64_dss_args_ref_lbl_p(args, lbl_m):
+    if (args is None):
+        return None
+    elif (stringp(head(args)) and (head(args) in lbl_m)):
+        return True
+    else:
+        return xa_be_x64_dss_args_ref_lbl_p(tail(args), lbl_m)
+
+# True when any non-label/non-branch instruction in `xs` references a local label in `lbl-m`
+# (e.g. `h.catch.enter` taking a handler label via `op 15` or local continuations; indirect jump tables use `op 60`)
+# or updates the catch stack (`op 71` `mov gs:[208], r`).
+# local
+def xa_be_x64_dss_has_addr_lbl_p(xs, lbl_m):
+    if (xs is None):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 0) or
+            al_num_eq(op, 5) or
+            al_num_eq(op, 6) or
+            al_num_eq(op, 7) or
+            al_num_eq(op, 8)):
+            return xa_be_x64_dss_has_addr_lbl_p(tail(xs), lbl_m)
+        elif ((al_num_eq(op, 71) and al_num_eq(nth(1, ins), 208)) or
+            ((al_num_eq(op, 15) or al_num_eq(op, 16)) and (nth(2, ins) in lbl_m)) or
+            ((al_num_eq(op, 17) or al_num_eq(op, 47)) and
+                ((nth(1, ins) in lbl_m) or (nth(2, ins) in lbl_m))) or
+            al_truthy(xa_be_x64_dss_args_ref_lbl_p(tail(ins), lbl_m))):
+            return True
+        else:
+            return xa_be_x64_dss_has_addr_lbl_p(tail(xs), lbl_m)
+
+# Run cross-block backward spill-slot DSE when <= 58 tracked slots exist and no local label has its address taken
+# (failing closed to intra-block DSE on catch handlers / jump tables / non-convergent CFGs).
 # local
 def xa_be_x64_dss_cfg(ir, gc_floor, safe_slot_min, used_m, pin_m):
     sb = xa_be_x64_dss_slot_bits(map_keys(used_m), gc_floor, safe_slot_min, pin_m, 0, {})
@@ -967,23 +1003,30 @@ def xa_be_x64_dss_cfg(ir, gc_floor, safe_slot_min, used_m, pin_m):
         blks = head(sp)
         lbl_m = tail(sp)
         nb = al_len(blks)
-        sum_2 = xa_be_x64_dss_prep(blks, 0, nb, lbl_m, sm, all_m, None)
-        lin = xa_be_x64_dss_fp(sum_2, nb, all_m, 32, ([0] * nb))
-        if (lin is None):
+        if al_truthy(xa_be_x64_dss_has_addr_lbl_p(ir, lbl_m)):
             r = xa_be_x64_dss_intra_rev(reverse(ir), gc_floor, safe_slot_min, pin_m, {}, None, None)
             if al_truthy(tail(r)):
                 return head(r)
             else:
                 return ir
         else:
-            res = xa_be_x64_dss_rebuild(blks, sum_2, al_wrap((nb - 1)), sm, all_m, lin, None, None)
-            if al_truthy(tail(res)):
-                return head(res)
+            sum_2 = xa_be_x64_dss_prep(blks, 0, nb, lbl_m, sm, all_m, None)
+            lin = xa_be_x64_dss_fp(sum_2, nb, all_m, 32, ([0] * nb))
+            if (lin is None):
+                r = xa_be_x64_dss_intra_rev(reverse(ir), gc_floor, safe_slot_min, pin_m, {}, None, None)
+                if al_truthy(tail(r)):
+                    return head(r)
+                else:
+                    return ir
             else:
-                return ir
+                res = xa_be_x64_dss_rebuild(blks, sum_2, al_wrap((nb - 1)), sm, all_m, lin, None, None)
+                if al_truthy(tail(res)):
+                    return head(res)
+                else:
+                    return ir
 
 # Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
-# globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 60 spill slots).
+# globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 58 spill slots or catch/addr label).
 def xa_be_x64_dead_slot_stores(ir, fr, safe_slot_min, has_fp_get_p):
     gc_floor = (
         al_wrap((-8 - al_wrap((8 * xa_be_x64_fr_n_tot(fr)))))
