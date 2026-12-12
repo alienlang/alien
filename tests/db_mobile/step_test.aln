@@ -10,6 +10,7 @@
 (import db_mobile.proto :as pr)
 (import db_mobile.log :as lg)
 (import db_mobile.segment :as sg)
+(import db_mobile.admit :as ad)
 (import db_mobile.engine :as en)
 (import db_mobile.registers :as rg)
 (import db_mobile.sync :as sy)
@@ -1150,7 +1151,7 @@
          (big-neg -576460752303423480)
          (big-pos 1125899906842625)
          (st3 (l-commit-ops st2 (vec (iit-op-mv 5 big-neg "neg-hi") (iit-op-mv 6 big-pos "pos-hi")) 2))
-         ;; Batch 3: sparse rows in chunk 3 (pk=192, 195) — not in delta-chunks or packed-chunks!
+         ;; Batch 3: sparse rows in chunk 3 (pk=192, 195)  -  not in delta-chunks or packed-chunks!
          (st4 (l-commit-ops st3 (vec (iit-op-mv 192 -1 "sp1") (iit-op-mv 195 281474976710656 "sp2")) 3))
          (eng4 (ss/corestate-eng st4))
          (ts4 (if (null eng4) nil (get (en/dbsnap-tables (en/engine-pub-snap eng4)) 1)))
@@ -1244,7 +1245,83 @@
   (chk "encode-write-ok-resp incremental CRC32C parity across edge lengths 0..64 KiB"
        (check-write-ok-crc-lens (list 0 1 2 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129 4096 65536))))
 
-;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..14.
+;; Return HeapLedger.sync-bytes from CoreState, or -1 if uninitialized.
+(def- state-sync-bytes ((st core/CoreState)) -> i64
+  (let ((e (ss/corestate-eng st)))
+    (if (null e) -1 (ad/heapledger-sync-bytes (en/engine-heap-ledger e)))))
+
+;; Group 15: Clamped non-growing synced writes preserve exact HeapLedger.sync-bytes on publish (zero ledger bypass).
+(def- test-sync-heap-clamp-accounting () -> bool
+  (let* ((s200a (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                     (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                          (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                               "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))))
+         (s200b (cat "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                     (cat "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                          (cat "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                               "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))))
+         (s195 (sub s200b 0 195))
+         (cr (c-call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
+                     (create-body 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 401 "saltC001" 15)))
+         (gp (c-call (car cr) (pr/OP-SYNC-CREATE-GROUP) (pr/MvList (vec (pr/MvInt 888) (pr/MvInt 67108864)))))
+         (p0 (persist-sync-stage (car gp) (list-bytes (cdr cr) 1) (list-int (cdr gp) 1) (list-bytes (cdr gp) 2)))
+         (w1 (c-call (car p0) (pr/OP-WRITE)
+                     (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 1 s200a 1)))
+                                                     (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 2 s200a 1)))
+                                                     (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 3 s200a 1)))
+                                                     (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 4 s200a 1)))
+                                                     (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 5 s200a 1)))))
+                                     (pr/MvInt 67108864) (pr/MvInt 1000)))))
+         (p1 (persist-sync-stage (car w1) (cdr p0) (list-int (cdr w1) 0) (list-bytes (cdr w1) 1)))
+         (st1 (car p1))
+         (eng1 (ss/corestate-eng st1)))
+    (if (null eng1)
+      nil
+      (let* ((hl1 (en/engine-heap-ledger eng1))
+             (non-sync (fx+ (fx+ (ad/heapledger-live-bytes hl1) (ad/heapledger-retained-snap-bytes hl1))
+                            (fx+ (ad/heapledger-shard-peak-bytes hl1)
+                                 (fx+ (ad/heapledger-query-transient-bytes hl1)
+                                      (ad/heapledger-exchange-bytes hl1)))))
+             (cap (fx- (fx- (ad/heapledger-budget hl1) (ad/heapledger-gc-headroom hl1)) non-sync))
+             ;; Leave 8 KiB headroom (> open-pk) while 5-row rewrite has ret-b > 11 KiB (> 8 KiB -> clamped!).
+             (base-sb (fx- cap 8192))
+             (st-tight (ss/core-state-with-eng st1 (en/eng-with-sync-bytes eng1 base-sb)))
+             ;; Same-length 5x200B rewrite (live-d == 0, ret-b > 11 KiB > 8 KiB): succeeds & retains exact base-sb!
+             (w2 (c-call st-tight (pr/OP-WRITE)
+                         (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv 1 s200b 1)))
+                                                         (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv 2 s200b 1)))
+                                                         (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv 3 s200b 1)))
+                                                         (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv 4 s200b 1)))
+                                                         (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv 5 s200b 1)))))
+                                         (pr/MvInt 67108864) (pr/MvInt 2000)))))
+             (p2 (persist-sync-stage (car w2) (cdr p1) (list-int (cdr w2) 0) (list-bytes (cdr w2) 1)))
+             (sb-after-same (state-sync-bytes (car p2)))
+             ;; 5-row x -5B shrinking rewrite (live-d == -25, ret-b > 11 KiB): drops sync-bytes by exactly 25!
+             (w3 (c-call (car p2) (pr/OP-WRITE)
+                         (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv 1 s195 1)))
+                                                         (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv 2 s195 1)))
+                                                         (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv 3 s195 1)))
+                                                         (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv 4 s195 1)))
+                                                         (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv 5 s195 1)))))
+                                         (pr/MvInt 67108864) (pr/MvInt 3000)))))
+             (p3 (persist-sync-stage (car w3) (cdr p2) (list-int (cdr w3) 0) (list-bytes (cdr w3) 1)))
+             (sb-after-shrink (state-sync-bytes (car p3)))
+             ;; Growing 5-row insert (live-d > 0, ret-b > 11 KiB > 8 KiB) must be rejected with EngAdmitCapacityExceeded!
+             (w4 (c-call (car p3) (pr/OP-WRITE)
+                         (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 6 s200a 1)))
+                                                         (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 7 s200a 1)))
+                                                         (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 8 s200a 1)))
+                                                         (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 9 s200a 1)))
+                                                         (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 10 s200a 1)))))
+                                         (pr/MvInt 67108864) (pr/MvInt 4000))))))
+        (and (chk "clamped 0-delta synced write succeeds" (fx= (pr/msg-code (cdr w2)) (sc/STATUS-OK)))
+             (chk "clamped 0-delta synced write retains exact sync-bytes" (fx= sb-after-same base-sb))
+             (chk "clamped -25B shrinking synced write succeeds" (fx= (pr/msg-code (cdr w3)) (sc/STATUS-OK)))
+             (chk "clamped -25B shrinking synced write drops sync-bytes by exactly 25" (fx= sb-after-shrink (fx- base-sb 25)))
+             (chk "subsequent growing synced write still enforces EngAdmitCapacityExceeded"
+                  (fx= (pr/msg-code (cdr w4)) (sc/status-from-eng (en/EngAdmitCapacityExceeded)))))))))
+
+;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..15.
 (def main () -> i64
   (cond
     ((not (test-ffi-slot)) 1)
@@ -1261,4 +1338,5 @@
     ((not (test-wave-a-audit-regressions)) 12)
     ((not (test-chunk-range-and-iit-parity)) 13)
     ((not (test-write-ok-crc-edge-lengths)) 14)
+    ((not (test-sync-heap-clamp-accounting)) 15)
     (t 0)))
