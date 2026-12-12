@@ -1020,11 +1020,23 @@
 (def- rep-sb ((s str) (n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (rep-sb s (fx- n 1) (strbuf-push-str! sb s))))
 
-;; Wasm32 --wasm-no-tail-call stack safety (JSON escapes, wide objects, read-source) and UTF-8 column overflow clamp.
+;; Builds n flat (def fI ((x i64)) -> i64 (+ x I)) definitions for Wasm32 --wasm-no-tail-call O(1)-stack testing.
+(def- build-flat-defs ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (build-flat-defs (fx+ i 1) n
+      (strbuf-push-str! sb (cat "(def f" (str i) " ((x i64)) -> i64 (+ x " (str i) "))\n")))))
+
+;; Wasm32 --wasm-no-tail-call stack safety (JSON escapes, wide objects, read-source, try-parse-lisp, index-source) and UTF-8 column overflow clamp.
 (def- test-wasm-stack-and-utf8-overflow () -> bool
   (let* ((esc-js (cat "\"" (rep-sb "\\n" 6000 (strbuf-new 13000)) "\""))
          (obj-js (build-wide-json-obj 0 6000 (strbuf-push-str! (strbuf-new 65536) "{")))
          (rd-src (rep-sb "(a) " 5000 (strbuf-new 25000)))
+         (defs-src (build-flat-defs 0 2500 (strbuf-new 131072)))
+         (delim-src (rep-sb "\"a\" |b| " 2500 (strbuf-new 25000)))
+         (idx (lsp/index-source defs-src))
+         (tp-delim (try-parse-lisp delim-src))
+         (tp-esc (try-parse-lisp esc-js))
          (s "hello\nworld")
          (ls (lsp/line-starts s)))
     (and
@@ -1035,6 +1047,12 @@
       (check-int "5000-form read-source parses in O(1) stack" 5000 (length (lsp/rd-forms (lsp/read-source rd-src))))
       (check-int "5000-form tpl-count (try-parse-lisp) parses in O(1) stack" 5000 (car (lsp/tpl-count rd-src)))
       (check-int "uppercase DEF indexed like lowercase def" 1 (length (lsp/index-defs (lsp/index-source "(DEF Foo (X) X)"))))
+      (check-int "2500-def index-source/try-parse-lisp parses in O(1) stack" 2500 (lsp/index-nforms idx))
+      (check-eq "2500-def index-source agrees with try-parse-lisp" "" (lsp/index-agree idx))
+      (check "5000 delimited strings/bar-symbols parse in O(1) stack"
+        (and (eq (vec-ref tp-delim 0) 'ok) (fx= (length (vec-ref tp-delim 1)) 5000)))
+      (check "6000-escape Alien string parses in O(1) stack"
+        (and (eq (vec-ref tp-esc 0) 'ok) (fx= (len (car (vec-ref tp-esc 1))) 6000)))
       (check-int "pos-to-offset enc=8 clamps max-fixnum col to line end" 11
                  (lsp/pos-to-offset s ls 1 1152921504606846975 8)))))
 
