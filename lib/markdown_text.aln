@@ -53,19 +53,30 @@
   ;; Static 256-byte HTML-escapable byte lookup table.
   (def- html-esc-lut () -> str (make-html-esc-lut))
 
-  ;; Scalar tail for scan-html-clean-lut4.
+  ;; Broadcasts an 8-bit byte constant across all seven lanes of a 56-bit fixnum SWAR mask (zero BigInt).
+  (defmacro swar7 (b)
+    (* b 282578800148737))
+
+  ;; Scalar tail for SWAR7 HTML-escapable scan (< 7 bytes remaining).
   (def- scan-html-clean1 ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (and (fx< i n) (fx= (byte lut (byte s i)) 0))
       (scan-html-clean1 s (fx+ i 1) n lut)
       i))
 
-  ;; Scans forward in s from i four bytes per iteration using html-esc-lut until hitting & < > " ' or n.
+  ;; Branchless UTF-8-safe borrow-free 7-byte SWAR7 + i64-ctz scan for HTML specials (& < > " ').
   (def- scan-html-clean4 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (fx<= (fx+ i 4) n)
-      (if (fx= (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
-                     (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))) 0)
-        (scan-html-clean4 s (fx+ i 4) n lut)
-        (scan-html-clean1 s i n lut))
+    (if (fx<= (fx+ i 7) n)
+      (let* ((w (bytes-u56-at s i))
+             (lo (fxand w (swar7 127)))
+             (hi (fxor lo (swar7 2)))
+             (t0 (fx+ (fxxor lo (swar7 34)) (swar7 127)))
+             (t1 (fx+ (fxxor lo (swar7 38)) (swar7 127)))
+             (t2 (fx+ (fxxor lo (swar7 39)) (swar7 127)))
+             (t3 (fx+ (fxxor hi (swar7 62)) (swar7 127)))
+             (m (fxand (fxxor (fxand (fxand t0 t1) (fxand t2 t3)) -1) (fxand (fxxor w -1) (swar7 128)))))
+        (if (fx= m 0)
+          (scan-html-clean4 s (fx+ i 7) n lut)
+          (fx+ i (fxshr (i64-ctz m) 3))))
       (scan-html-clean1 s i n lut)))
 
   ;; Scans forward in s from i until hitting an HTML-escapable byte (& < > " ') or end.
