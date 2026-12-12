@@ -1501,11 +1501,11 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 ## 9. Additional A/B Harnesses
 
 - **Freestanding Typed Alien-S (`--target x86-64-none -O2 --verify-ir` vs GCC 11.5 / Clang 23.1 / Rust 1.99 `#![no_std]` `-O3`, 15 interleaved rounds on AMD EPYC Genoa, 5/5 bit-exact parity; [`results.json`](../bench/alien_s/results.json), [`bench/alien_s/README.md`](../bench/alien_s/README.md)):**
-  - `eq_bytes` (256 B): **11.43 ns** (`22.40 GB/s`; **1.35x** faster than Clang `15.37 ns`, **1.42x** faster than GCC `16.30 ns`, **1.80x** faster than Rust `20.62 ns`).
-  - `find_byte` (256 B): **23.01 ns** (`11.13 GB/s`; **1.26x** faster than GCC `28.91 ns`, **1.26x** faster than Clang `29.75 ns`, **1.36x** faster than Rust `31.36 ns`).
-  - `cmp_bytes` (256 B): **14.02 ns** (`18.26 GB/s`; **1.13x** faster than GCC `15.84 ns`, **1.02x** faster than Clang `16.75 ns`, **1.44x** faster than Rust `20.22 ns`).
-  - `scan_dec_exp` (10 B batch): **5.48 ns** (`182.42 Mcalls/s`; **1.10x** faster than GCC `6.04 ns`, **1.21x** faster than Clang `6.80 ns`, **1.34x** faster than Rust `7.32 ns`).
-  - `crc32c_sw` (256 B, zero LUT): **1,313.38 ns** (`194.92 MB/s`; **1.14x** faster than Rust `1,497.19 ns`, **1.21x** faster than Clang `1,616.85 ns`, **2.27x** faster than GCC `2,986.60 ns`).
+  - `eq_bytes` (256 B): **10.17 ns** (`25.16 GB/s`; **1.37x** faster than Clang `13.95 ns`, **1.53x** faster than GCC `15.89 ns`, **2.02x** faster than Rust `20.58 ns`).
+  - `find_byte` (256 B): **22.20 ns** (`11.53 GB/s`; **1.16x** faster than Clang `26.79 ns`, **1.21x** faster than GCC `26.92 ns`, **1.31x** faster than Rust `28.97 ns`).
+  - `cmp_bytes` (256 B): **13.95 ns** (`18.35 GB/s`; **1.07x** faster than Clang `14.94 ns`, **1.10x** faster than GCC `16.06 ns`, **1.49x** faster than Rust `20.74 ns`).
+  - `scan_dec_exp` (10 B batch): **5.94 ns** (`168.24 Mcalls/s`; **1.05x** faster than Clang `6.33 ns`, **1.14x** faster than Rust `6.75 ns`, within 0.27 ns of GCC `5.68 ns`).
+  - `crc32c_sw` (256 B, zero LUT): **1,271.98 ns** (`201.26 MB/s`; **1.16x** faster than Rust `1,476.73 ns`, **1.24x** faster than Clang `1,583.94 ns`, **2.35x** faster than GCC `2,994.74 ns`).
   - Compiled `.text` footprint: **1,295 B** on `x86-64-none -O2` (`0` undefined symbols, smaller than Rust `1,355 B` with `2` panic relocations) and **1,340 B** on `aarch64-none -O2` (GCC `1,243 B`, Clang `995 B`).
 
 - **Live Multi-Pillar Wasm32 Playground ([`bench/playground/results.json`](../bench/playground/results.json), [Live Playground](https://alienlang.github.io/alien/playground/)):** 7 zero-import `--verify-ir` Wasm32 binaries totaling **1.04 MiB** gz9 (`2.81 MiB` raw, `10.75 MiB` total init RAM; eager cold shell **528.1 KiB** gz9 / `3.31 MiB` RAM, `alienpic_ml.wasm` **108.2 KiB**, `alienpic_llm.wasm` **151.4 KiB**, `alienpic_warehouse.wasm` **379.4 KiB**), 40K star join **8.34 / 8.79 ms** warm, 40K CTE+Window **6.55 / 7.78 ms** warm, 48-row DCNv2+MLP AdamW step **2.49 / 3.36 ms**, Mini-GPT INT8 **602.4 / 596.1 tok/s** warm, Node v24 + Bun 1.3.11 E2E pass, **30** Playground Lean 4.36.0 proofs, and iOS 27.0 Mobile Safari / Apple WebKit zero-error verification.
