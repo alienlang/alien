@@ -407,7 +407,7 @@ All tables, primary key HAMTs, secondary hash/ordered indexes, schema versions, 
 (import result :as res)
 (import db.store :as st)
 
-(let* ((eng0 (st/db-engine-new "0123456789abcdef" 100000))
+(let* ((eng0 (st/db-empty-engine "0123456789abcdef" 100000))
        (res1 (st/db-exec-txn eng0
                (lambda ((tx st/DbTxn))
                  (match (st/db-txn-create-table tx (account-schema))
