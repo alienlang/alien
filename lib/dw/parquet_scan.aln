@@ -654,8 +654,8 @@
                         (acc (pvec (pvec c/DwZoneMap)))) -> (pvec (pvec c/DwZoneMap))
     (if (fx>= i n) acc (collect-wk-zms sc pf rgs (fx+ i 1) n (pvec-push acc (cpq/dw-parquet-rg-zones sc pf (pvec-ref rgs i))))))
 
-  ;; Build 1-RG tasks for DirectQ1Plan / DirectGlobPlan so pmap dynamically work-steals AND resets each worker's
-  ;; 16 MiB scratch nursery after every RG (eliminating GC stalls on 58-RG Q1 scans!).
+  ;; Build 1-RG tasks: DirectQ1Plan executes them in bounded w-RG waves (resetting each worker's 16 MiB nursery per RG),
+  ;; while DirectGlobPlan groups them (or half-RG Q6 page tasks) into <= w contiguous worker batches in RG order.
   (def- make-rg-1tasks ((sc s/DwSchema) (pf pq/File) (rv (pvec i64)) (cv (pvec i64)) (n-cols i64) (bufs (vec u8-vec))
                         (ri i64) (n-surv i64) (acc (list WkTask))) -> (list WkTask)
     (if (fx>= ri n-surv) (reverse acc)
