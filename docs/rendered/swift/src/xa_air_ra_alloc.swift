@@ -1107,13 +1107,13 @@ func xaAirRaAllocSlot(_ actHeap: Any?, _ freeHeap: Any?, _ nextIdx: Any?, _ s: A
 }
 
 /// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-/// (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
-/// in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
+/// (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
+/// and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 private func xaAirRaSpillCcKey(_ iv: Any?, _ allowGcP: Any?) -> Any? {
     let rk = xaAirRaRepKind(iv[1])
     if (rk == "simd" || Int64(iv.count) < 6) {
         return nil
-    } else if (allowGcP != nil && (iv[4] != nil || xaAirRaIvXp(iv) == "csp")) {
+    } else if (iv[4] != nil || xaAirRaIvXp(iv) == "csp") {
         return nil
     } else {
         return (xaAirRaIvClass(iv), ((allowGcP != nil && rk == "val") ? "gc" : "raw"))

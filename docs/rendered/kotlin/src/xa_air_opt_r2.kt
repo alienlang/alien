@@ -483,22 +483,25 @@ private fun xaAirR2usDset(blocks: List<Any?>, b: Long, nb: Long, dset: Any?, bse
     }
 }
 
-// Check whether `pop == "l.eq"` or (`pop == "l.ge"` and `pvar` came from `l.val.bits` with `(range _ hi)` where `pval == hi * 8`),
+// Check whether `pvar` is `i64` and (`pop == "l.eq"` or `pop == "l.ge"` with `(range _ hi)` where `pval == hi * 8`),
 // proving `pvar == pval` identically on the true arm!
 private fun xaAirR2usExactConstP(pop: Any?, pvar: Any?, pval: Long, b0: Any?, vt: Any?): Any? {
-    when {
-        pop == "l.eq" -> {
-            return true
-        }
-        pop == "l.ge" -> {
-            val iv = xaAirBlkInsts(b0)
-            val n = iv.size
-            return xaAirR2usHiMatchP(iv, 0L, n, pvar, pval, vt)
-        }
-        else -> {
-            return null
-        }
-    }
+    return ((xaAirVValType(pvar, vt)).toString() == "i64" &&
+        (run {
+            when {
+                pop == "l.eq" -> {
+                    true
+                }
+                pop == "l.ge" -> {
+                    val iv = xaAirBlkInsts(b0)
+                    val n = iv.size
+                    xaAirR2usHiMatchP(iv, 0L, n, pvar, pval, vt)
+                }
+                else -> {
+                    null
+                }
+            }
+        }) != null)
 }
 
 private fun xaAirR2usHiMatchP(insts: List<Any?>, i: Long, n: Long, pvar: Any?, pval: Long, vt: Any?): Any? {

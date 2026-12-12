@@ -3446,9 +3446,11 @@ def xa_be_x64_cold_call_wrap(ir, air_l_fn, fr, gcd_cold_m, clo_self_vids, has_jt
                     if ((hs is None) or al_num_eq(al_len(nth(2, hs)), 0)):
                         return cons(ir, cmod)
                     else:
-                        used_m = nth(0, hs)
+                        used_m0 = nth(0, hs)
                         raw_m = nth(1, hs)
                         hc_m = nth(2, hs)
+                        rg = (0 if (air_l_fn is None) else xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0))
+                        used_m = (used_m0 | (262 if (rg >= 4) else (6 if al_num_eq(rg, 3) else (4 if al_num_eq(rg, 2) else 0))))
                         entry_arg_m = xa_be_x64_ccw_entry_mask(gcnt)
                         ca = xa_be_x64_ccw_assign_cs(cs_offs, entry_copy_m, used_m, entry_arg_m, 0, {})
                         if (ca is None):
@@ -4433,6 +4435,7 @@ def xa_be_x64_pp_lead_lbl_p(xs, tgt):
 def xa_be_x64_pp_try_r2(ins, r1, lt_m, single_ret_p):
     op = head(ins)
     if (al_num_eq(op, 5) and
+        al_truthy(xa_be_x64_invertible_cc_p(nth(1, ins))) and
         pairp(r1) and
         al_num_eq(head(head(r1)), 7) and
         al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, head(r1)))) and
@@ -4515,16 +4518,21 @@ def xa_be_x64_pp_try_r2(ins, r1, lt_m, single_ret_p):
                         else None
                     ),
                     lambda: (
-                        xa_be_x64_pp_overwrites_soon_sr_p(nth(1, ins), tail(tail(tail(r1))), lt_m, 8, single_ret_p)
+                        (
+                            xa_be_x64_pp_overwrites_soon_sr_p(nth(1, ins), tail(tail(tail(r1))), lt_m, 8, single_ret_p)
+                            if al_truthy(xa_be_x64_pp_flags_dead_p(tail(tail(tail(r1))), 16))
+                            else None
+                        )
                         if al_equal(cc, "e")
                         else None
                     )
                 )
         )(nth(1, head(tail(tail(r1))))))):
         return cons([ins], tail(r1))
-    elif (al_num_eq(op, 77) and
+    elif (al_num_eq(op, 140) and
+        al_truthy(xa_be_x64_invertible_cc_p(nth(1, ins))) and
         pairp(r1) and
-        al_equal(head(r1), [141, nth(2, ins), nth(2, ins)]) and
+        al_equal(head(r1), [141, nth(2, ins)]) and
         pairp(tail(r1)) and
         al_equal(head(tail(r1)), [28, nth(2, ins), nth(2, ins)])):
         return xa_be_x64_pp_try_setcc_cmov(nth(1, ins), nth(2, ins), tail(tail(r1)), lt_m, single_ret_p)
@@ -4555,7 +4563,7 @@ def xa_be_x64_pp_r2_pass(ir):
         else:
             return ir
 
-# Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(77 cc c) (141 c c) (28 c c)` when `c` and
+# Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(140 cc c) (141 c) (28 c c)` when `c` and
 # post-cmov flags are dead; returns `(cons rev-emitted rest)` or nil.
 # local
 def xa_be_x64_pp_try_setcc_cmov(cc, c: int, xs, lt_m, single_ret_p):

@@ -4531,9 +4531,23 @@ xa_be_x64_cold_call_wrap(Ir, AirLFn, Fr, GcdColdM, CloSelfVids, HasJtblP, HasFpG
                                     case ((Hs =:= nil orelse Hs =:= []) orelse (al_len(al_nth(2, Hs)) =:= 0)) of
                                         true -> al_cons(Ir, Cmod);
                                         false ->
-                                            UsedM = al_nth(0, Hs),
+                                            UsedM0 = al_nth(0, Hs),
                                             RawM = al_nth(1, Hs),
                                             HcM = al_nth(2, Hs),
+                                            Rg_1 = case (AirLFn =:= nil orelse AirLFn =:= []) of
+                                                true -> 0;
+                                                false -> xa_be_x64_ret_gpr_count(xa_air_fn_rets(AirLFn), 0)
+                                            end,
+                                            UsedM = (UsedM0 bor case (Rg_1 >= 4) of
+    true -> 262;
+    false -> case (Rg_1 =:= 3) of
+        true -> 6;
+        false -> case (Rg_1 =:= 2) of
+            true -> 4;
+            false -> 0
+        end
+    end
+end),
                                             EntryArgM = xa_be_x64_ccw_entry_mask(Gcnt),
                                             Ca = xa_be_x64_ccw_assign_cs(CsOffs, EntryCopyM, UsedM, EntryArgM, 0, #{}),
                                             case (Ca =:= nil orelse Ca =:= []) of
@@ -5815,6 +5829,7 @@ xa_be_x64_pp_lead_lbl_p(Xs, Tgt) ->
 xa_be_x64_pp_try_r2(Ins, R1, LtM, SingleRetP) ->
     Op = al_car(Ins),
     case ((Op =:= 5) andalso
+        al_truthy(xa_be_x64_invertible_cc_p(al_nth(1, Ins))) andalso
         (is_list(R1) andalso R1 =/= []) andalso
         (al_car(al_car(R1)) =:= 7) andalso
         al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, al_car(R1)))) andalso
@@ -5891,15 +5906,20 @@ xa_be_x64_pp_try_r2(Ins, R1, LtM, SingleRetP) ->
                                 _ ->
                                     case (Cc =:= "e") of
                                         true ->
-                                            xa_be_x64_pp_overwrites_soon_sr_p(al_nth(1, Ins), al_cdr(al_cdr(al_cdr(R1))), LtM, 8, SingleRetP);
+                                            case al_truthy(xa_be_x64_pp_flags_dead_p(al_cdr(al_cdr(al_cdr(R1))), 16)) of
+                                                true ->
+                                                    xa_be_x64_pp_overwrites_soon_sr_p(al_nth(1, Ins), al_cdr(al_cdr(al_cdr(R1))), LtM, 8, SingleRetP);
+                                                false -> nil
+                                            end;
                                         false -> nil
                                     end
                             end
                         end)) of
                         true -> al_cons([Ins], al_cdr(R1));
-                        false -> case ((Op =:= 77) andalso
+                        false -> case ((Op =:= 140) andalso
+                            al_truthy(xa_be_x64_invertible_cc_p(al_nth(1, Ins))) andalso
                             (is_list(R1) andalso R1 =/= []) andalso
-                            (al_car(R1) =:= [141, al_nth(2, Ins), al_nth(2, Ins)]) andalso
+                            (al_car(R1) =:= [141, al_nth(2, Ins)]) andalso
                             al_pairp(al_cdr(R1)) andalso
                             (al_car(al_cdr(R1)) =:= [28, al_nth(2, Ins), al_nth(2, Ins)])) of
                             true -> xa_be_x64_pp_try_setcc_cmov(al_nth(1, Ins), al_nth(2, Ins), al_cdr(al_cdr(R1)), LtM, SingleRetP);
@@ -5941,7 +5961,7 @@ xa_be_x64_pp_r2_pass(Ir) ->
             end
     end.
 
-%% Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(77 cc c) (141 c c) (28 c c)` when `c` and
+%% Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(140 cc c) (141 c) (28 c c)` when `c` and
 %% post-cmov flags are dead; returns `(cons rev-emitted rest)` or nil.
 % local
 % -spec xa_be_x64_pp_try_setcc_cmov(any(), integer(), any(), any(), any()) -> any().

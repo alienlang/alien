@@ -5144,6 +5144,7 @@ private func xaAirR2tcMatch(_ fn: Any?) -> Any? {
         let tm0 = xaAirBlkTerm(b0)
         if (tm0 == nil ||
             !(String(xaAirTermOp(tm0)) == "br") ||
+            xaAirTermAttrs(tm0) != nil ||
             n0 < 2 ||
             n0 > 4 ||
             !((xaAirR2tcPurePrefixP(iv0, 0, n0 - 1)) != nil)) {
@@ -5170,6 +5171,8 @@ private func xaAirR2tcMatch(_ fn: Any?) -> Any? {
             let pset = xaAirOptLoopDset(xaAirBlkParams(b0), [:])
             let tcOk = (bb != nil &&
                 Int64(xaAirBlkInsts(bb).count) == 0 &&
+                !((xaAirVHasAttrP(xaAirBlkAttrs(bb), "handler")) != nil) &&
+                !((xaAirVHasAttrP(xaAirBlkAttrs(bb), "loop-header")) != nil) &&
                 (tcop == "tailcall" || tcop == "tailcall.u") &&
                 pairp(xaAirTermArgs(tmb)) &&
                 xaAirVOpTag(xaAirTermArgs(tmb).0) == "imm-sym" &&
@@ -5192,18 +5195,24 @@ private func xaAirR2tcMatch(_ fn: Any?) -> Any? {
     }
 }
 
-private func xaAirR2tcFindCall(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ fname: Any?, _ np: Int64, _ nret: Int64, _ skipB: Int64) -> Any? {
+private func xaAirR2tcFindCall(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ fname: Any?, _ np: Int64, _ nret: Int64, _ skipB: Int64, _ instTgts: Any?) -> Any? {
     if b >= nb {
         return nil
-    } else if (b == skipB || (xaAirVHasAttrP(xaAirBlkAttrs(blocks[b]), "handler")) != nil) {
-        return xaAirR2tcFindCall(blocks, b + 1, nb, fname, np, nret, skipB)
     } else {
-        let iv = xaAirBlkInsts(blocks[b])
-        let hit = xaAirR2tcFindInst(iv, 0, Int64(iv.count), fname, np, nret)
-        if hit == nil {
-            return xaAirR2tcFindCall(blocks, b + 1, nb, fname, np, nret, skipB)
+        let blk = blocks[b]
+        if (b == skipB ||
+            (xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != nil ||
+            (instTgts.index(forKey: String(xaAirBlkName(blk))) != nil) ||
+            !((xaAirR2rlNoRegP(xaAirBlkInsts(blk), 0, Int64(xaAirBlkInsts(blk).count))) != nil)) {
+            return xaAirR2tcFindCall(blocks, b + 1, nb, fname, np, nret, skipB, instTgts)
         } else {
-            return (b, hit)
+            let iv = xaAirBlkInsts(blk)
+            let hit = xaAirR2tcFindInst(iv, 0, Int64(iv.count), fname, np, nret)
+            if hit == nil {
+                return xaAirR2tcFindCall(blocks, b + 1, nb, fname, np, nret, skipB, instTgts)
+            } else {
+                return (b, hit)
+            }
         }
     }
 }
@@ -5218,6 +5227,7 @@ private func xaAirR2tcFindInst(_ insts: [Any], _ i: Int64, _ n: Int64, _ fname: 
         let `as` = xaAirInstArgs(ins)
         if ((op == "call" || op == "call.u") &&
             xaListLen(ds) == nret &&
+            xaAirInstFacts(ins) == nil &&
             pairp(`as`) &&
             xaAirVOpTag(`as`.0) == "imm-sym" &&
             String(xaAirVOpArg1(`as`.0)) == fname &&
@@ -5256,6 +5266,7 @@ func xaAirOptR2RecTcPeelFn(_ fn: Any?) -> Any? {
         let nb = Int64(blocks.count)
         let vt = xaAirFnValtbl(fn)
         let bi = xaAirFnBlkidx(fn)
+        let instTgts = xaAirDbpInstTgtsBlks(blocks, 0, nb, [:])
         let site = xaAirR2tcFindCall(
             blocks,
             1,
@@ -5263,9 +5274,10 @@ func xaAirOptR2RecTcPeelFn(_ fn: Any?) -> Any? {
             String(xaAirFnName(fn)),
             xaListLen(xaAirFnParams(fn)),
             xaListLen(xaAirFnRets(fn)),
-            nth(4, sp)
+            nth(4, sp),
+            instTgts
         )
-        if site == nil {
+        if (site == nil || (instTgts.index(forKey: String(xaAirBlkName(blocks[nth(4, sp)]))) != nil)) {
             return fn
         } else {
             let pidx = nth(0, sp)
@@ -5282,87 +5294,91 @@ func xaAirOptR2RecTcPeelFn(_ fn: Any?) -> Any? {
             let ni = Int64(iv.count)
             let ps0 = xaAirBlkParams(blocks[0])
             let pmap = xaAirR2jBindParams(ps0, cargs, [:])
-            let argk = nth(pidx, cargs)
-            let isVal = String(xaAirVParamType(nth(pidx, ps0))) == "val"
-            let vb = xaAirOptLoopFreshBlk("_tcb_", "", 0, vt, [:])
-            let cm = xaAirOptLoopFreshBlk("_tcc_", "", 0, vt, [:].merging([vb: true]) { _, new in new })
-            let tk0 = ([:].merging([vb: true]) { _, new in new }).merging([cm: true]) { _, new in new }
-            let df = xaAirR2tcFreshDsts(cds, "_tcf_", 0, vt, tk0, nil, nil)
-            let ds = xaAirR2tcFreshDsts(cds, "_tcs_", 0, vt, nth(2, df), nil, nil)
-            let fnm = xaAirOptLoopFreshBlk("tc_fast_", "", 0, bi, [:])
-            let snm = xaAirOptLoopFreshBlk("tc_slow_", "", 0, bi, [:].merging([fnm: true]) { _, new in new })
-            let cnm = xaAirOptLoopFreshBlk(
-                "tc_cont_",
-                "",
-                0,
-                bi,
-                ([:].merging([fnm: true]) { _, new in new }).merging([snm: true]) { _, new in new }
-            )
-            let preIs = reverse(xaAirOptGvnPrefix(iv, 0, idx, nil))
-            let chkIs = ({
-                if isVal != nil {
-                    return [
-                        xaAirMkInst([[vb, "i64"]], "l.val.bits", [argk], nil, nil, nil),
-                        xaAirMkInst([[cm, "b1"]], "l.eq", [["var", vb], ["imm-i", kval]], nil, nil, nil)
-                    ]
-                } else {
-                    return [xaAirMkInst([[cm, "b1"]], "l.eq", [argk, ["imm-i", kval]], nil, nil, nil)]
-                }
-            }())
-            let nbHd = xaAirMkBlk(
-                bid,
-                xaAirBlkName(blk),
-                xaAirBlkParams(blk),
-                xaAirListToVec(xaAppendFast(preIs, chkIs)),
-                xaAirMkTerm("br", [["var", cm], ["blk-ref", fnm, nil], ["blk-ref", snm, nil]], nil, nil),
-                xaAirBlkAttrs(blk)
-            )
-            let fArgs = (tcArgs.0, xaAirOptSubstOps(tcArgs.1, pmap, nil))
-            let fAttrs = ({
-                let mva = xaAirVGetAttr(xaAirInstAttrs(cins), "mv-exact")
-                if mva == nil {
-                    return tcAttrs
-                } else {
-                    return (["mv-exact", mva], tcAttrs)
-                }
-            }())
-            let nbF = xaAirMkBlk(
-                -1,
-                fnm,
-                nil,
-                xaAirListToVec([xaAirMkInst(nth(0, df), nth(5, sp), fArgs, nil, xaAirInstSrc(cins), fAttrs)]),
-                xaAirMkTerm("jump", [["blk-ref", cnm, nth(1, df)]], nil, nil),
-                nil
-            )
-            let nbS = xaAirMkBlk(
-                -1,
-                snm,
-                nil,
-                xaAirListToVec(
-                    [
-                        xaAirMkInst(
-                            nth(0, ds),
-                            xaAirInstOp(cins),
-                            xaAirInstArgs(cins),
-                            xaAirInstFacts(cins),
-                            xaAirInstSrc(cins),
-                            xaAirInstAttrs(cins)
-                        )
-                    ]
-                ),
-                xaAirMkTerm("jump", [["blk-ref", cnm, nth(1, ds)]], nil, nil),
-                nil
-            )
-            let nbC = xaAirMkBlk(
-                -1,
-                cnm,
-                cds,
-                xaAirR1VecSlice(iv, idx + 1, ni, nil),
-                xaAirBlkTerm(blk),
-                xaAirR2uStripLh(xaAirBlkAttrs(blk), nil)
-            )
-            let blks1 = xaAirR2ApplyEdits(blocks, 0, nb, [:].merging([bid: nbHd]) { _, new in new }, nil)
-            return xaAirOptLFnCore(xaAirOptRebuildFn(fn, xaAirOptLAppendBlks(blks1, 0, nb, [nbF, nbS, nbC], nil)))
+            if !((xaAirR2uFactsCleanP(fn, blocks, pmap)) != nil) {
+                return fn
+            } else {
+                let argk = nth(pidx, cargs)
+                let isVal = String(xaAirVParamType(nth(pidx, ps0))) == "val"
+                let vb = xaAirOptLoopFreshBlk("_tcb_", "", 0, vt, [:])
+                let cm = xaAirOptLoopFreshBlk("_tcc_", "", 0, vt, [:].merging([vb: true]) { _, new in new })
+                let tk0 = ([:].merging([vb: true]) { _, new in new }).merging([cm: true]) { _, new in new }
+                let df = xaAirR2tcFreshDsts(cds, "_tcf_", 0, vt, tk0, nil, nil)
+                let ds = xaAirR2tcFreshDsts(cds, "_tcs_", 0, vt, nth(2, df), nil, nil)
+                let fnm = xaAirOptLoopFreshBlk("tc_fast_", "", 0, bi, [:])
+                let snm = xaAirOptLoopFreshBlk("tc_slow_", "", 0, bi, [:].merging([fnm: true]) { _, new in new })
+                let cnm = xaAirOptLoopFreshBlk(
+                    "tc_cont_",
+                    "",
+                    0,
+                    bi,
+                    ([:].merging([fnm: true]) { _, new in new }).merging([snm: true]) { _, new in new }
+                )
+                let preIs = reverse(xaAirOptGvnPrefix(iv, 0, idx, nil))
+                let chkIs = ({
+                    if isVal != nil {
+                        return [
+                            xaAirMkInst([[vb, "i64"]], "l.val.bits", [argk], nil, nil, nil),
+                            xaAirMkInst([[cm, "b1"]], "l.eq", [["var", vb], ["imm-i", kval]], nil, nil, nil)
+                        ]
+                    } else {
+                        return [xaAirMkInst([[cm, "b1"]], "l.eq", [argk, ["imm-i", kval]], nil, nil, nil)]
+                    }
+                }())
+                let nbHd = xaAirMkBlk(
+                    bid,
+                    xaAirBlkName(blk),
+                    xaAirBlkParams(blk),
+                    xaAirListToVec(xaAppendFast(preIs, chkIs)),
+                    xaAirMkTerm("br", [["var", cm], ["blk-ref", fnm, nil], ["blk-ref", snm, nil]], nil, nil),
+                    xaAirBlkAttrs(blk)
+                )
+                let fArgs = (tcArgs.0, xaAirOptSubstOps(tcArgs.1, pmap, nil))
+                let fAttrs = ({
+                    let mva = xaAirVGetAttr(xaAirInstAttrs(cins), "mv-exact")
+                    if (mva == nil || (xaAirVGetAttr(tcAttrs, "mv-exact")) != nil) {
+                        return tcAttrs
+                    } else {
+                        return (["mv-exact", mva], tcAttrs)
+                    }
+                }())
+                let nbF = xaAirMkBlk(
+                    -1,
+                    fnm,
+                    nil,
+                    xaAirListToVec([xaAirMkInst(nth(0, df), nth(5, sp), fArgs, nil, xaAirInstSrc(cins), fAttrs)]),
+                    xaAirMkTerm("jump", [["blk-ref", cnm, nth(1, df)]], nil, nil),
+                    nil
+                )
+                let nbS = xaAirMkBlk(
+                    -1,
+                    snm,
+                    nil,
+                    xaAirListToVec(
+                        [
+                            xaAirMkInst(
+                                nth(0, ds),
+                                xaAirInstOp(cins),
+                                xaAirInstArgs(cins),
+                                xaAirInstFacts(cins),
+                                xaAirInstSrc(cins),
+                                xaAirInstAttrs(cins)
+                            )
+                        ]
+                    ),
+                    xaAirMkTerm("jump", [["blk-ref", cnm, nth(1, ds)]], nil, nil),
+                    nil
+                )
+                let nbC = xaAirMkBlk(
+                    -1,
+                    cnm,
+                    cds,
+                    xaAirR1VecSlice(iv, idx + 1, ni, nil),
+                    xaAirBlkTerm(blk),
+                    xaAirR2uStripLh(xaAirBlkAttrs(blk), nil)
+                )
+                let blks1 = xaAirR2ApplyEdits(blocks, 0, nb, [:].merging([bid: nbHd]) { _, new in new }, nil)
+                return xaAirOptLFnCore(xaAirOptRebuildFn(fn, xaAirOptLAppendBlks(blks1, 0, nb, [nbF, nbS, nbC], nil)))
+            }
         }
     }
 }

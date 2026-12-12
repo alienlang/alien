@@ -4910,6 +4910,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto hc_nm = al_if(al_truthy(need_hc), [&]() { return xa_air_opt_loop_fresh_blk("_r2u_c", "", hbid, vt, AlMap{}); }, [&]() { return nullptr; });
   const auto pinsts = [&]() -> AlVal {
     if (al_truthy(need_hc)) {
+      const auto kv = al_shr(al_tail(ic), int64_t{3});
       return xa_air_list_to_vec(
         xa_append_fast(
           al_reverse(xa_air_opt_gvn_prefix(
@@ -4922,8 +4923,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             xa_air_mk_inst(
               al_list(al_list(hc_nm, "val")),
               "h.const",
-              al_list(al_list(al_sym("imm-i"), al_shr(al_tail(ic), int64_t{3}))),
-              al_list("fix"),
+              al_list(al_list(al_sym("imm-i"), kv)),
+              al_list("fix", al_list("range", kv, kv)),
               nullptr,
               nullptr
             )
@@ -5766,7 +5767,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-// local
 [[nodiscard]] AlVal xa_air_r2rl_no_reg_p(std::vector<AlVal> iv, int64_t i, int64_t n) {
   if (i >= n) {
     return true;
@@ -5793,6 +5793,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if ((al_equal(op, "call") || al_equal(op, "call.u")) &&
       al_is_pair(ds) &&
       al_is_null(al_tail(ds)) &&
+      al_is_null(xa_air_inst_facts(ins)) &&
       al_is_pair(as) &&
       al_eq(xa_air_v_op_tag(al_head(as)), al_sym("imm-sym")) &&
       al_equal(al_str(xa_air_v_op_arg1(al_head(as))), fname) &&
@@ -6567,7 +6568,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto db = xa_air_r2eq_dset(rbids, blocks, AlMap{}, AlMap{});
       if ((!(al_equal(al_str(xa_air_v_val_type(v, vt)), "i64"))) ||
         (!(al_truthy(xa_air_r2eq_no_tgts_p(al_map_keys(al_tail(db)), inst_tgts)))) ||
-        (!(al_truthy(xa_air_r2u_facts_clean_p(fn, blocks, al_head(db)))))) {
+        (!(al_truthy(xa_air_r2u_facts_clean_p(fn, blocks, al_put(al_head(db), v, true)))))) {
         return fn;
       } else {
         const auto sfx = xa_air_r2_pick_sfx(
