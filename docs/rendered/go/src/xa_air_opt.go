@@ -2856,7 +2856,15 @@ func xaAirOptDpKeepVl(ks any, addM any, out any) any {
 		return xaAirOptDpKeepVl(
 			alTail(ks),
 			addM,
-			func() any { if (stringp(k) && (alLen(k) >= 3) && alTruthy(stringEqAt(k, 0, "vl:"))) { return alPut(out, k, alGet(addM, k)) }; return out }(),
+			func() any {
+				if (stringp(k) &&
+					(alLen(k) >= 3) &&
+					(alTruthy(stringEqAt(k, 0, "vl:")) || alTruthy(stringEqAt(k, 0, "vb:")))) {
+					return alPut(out, k, alGet(addM, k))
+				} else {
+					return out
+				}
+			}(),
 		)
 	}
 }

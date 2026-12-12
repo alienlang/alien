@@ -3630,8 +3630,8 @@ fn xa_be_leaf_ut_rw_inst(ins: Val, sc_m: Val, b01_m: Val, sar_m: Val, ub_m: Val,
             (xa_list_len(as_) == 2) &&
             al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) &&
             al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) &&
-            (!(sar_m.get(xa_air_v_op_arg1(nth(0, as_)))).is_none()) &&
-            (!(xa_be_leaf_ut_div8(xa_air_v_op_arg1(nth(1, as_)))).is_none())) {
+            (!((sar_m.get(xa_air_v_op_arg1(nth(0, as_)))).is_none())) &&
+            (!((xa_be_leaf_ut_div8(xa_air_v_op_arg1(nth(1, as_)))).is_none()))) {
             let sv = xa_air_v_op_arg1(nth(0, as_));
             let sr = sar_m.get(sv);
             let q = xa_be_leaf_ut_div8(xa_air_v_op_arg1(nth(1, as_)));

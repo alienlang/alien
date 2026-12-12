@@ -1889,60 +1889,77 @@ function acr_h3_qpack__qpackEncodeFieldSectionStatic(fields) {
   return (bytesByte(0n) + bytesByte(0n) + acr_h3_qpack__encFieldsStatic(fields, null));
 }
 
-/** Decode one static-only field line at off (rejecting dynamic refs and Huffman literals). */
+/** Decode one static-only field line at off (rejecting dynamic refs and Huffman literals), bounded by rem bytes. */
 // local
-/** @param {string} s @param {bigint} off @returns {([[string, string], bigint] | null)} */
-function acr_h3_qpack__decFieldStatic(s, off) {
-  const b = al_at(s, off);
-  if (((b & 192n) === 192n)) {
-    const r = acr_h3_qpack__qpackDecodeInt(s, off, 6n);
-    if (((r === null) || (head(r) < 0n) || (head(r) >= 99n))) {
-      return null;
-    } else {
-      return cons(cons(acr_h3_qpack__qpackStaticName(head(r)), acr_h3_qpack__qpackStaticVal(head(r))), tail(r));
-    }
-  } else if (((b & 208n) === 80n)) {
-    const r = acr_h3_qpack__qpackDecodeInt(s, off, 4n);
-    if (((r === null) || (head(r) < 0n) || (head(r) >= 99n))) {
-      return null;
-    } else {
-      const v = acr_h3_qpack__qpackDecodeStr(s, tail(r), 7n, null, null, acr_h3_qpack__maxFieldSectionSize());
-      if ((v === null)) {
-        return null;
-      } else {
-        return cons(cons(acr_h3_qpack__qpackStaticName(head(r)), head(v)), tail(v));
-      }
-    }
-  } else if (((b & 224n) === 32n)) {
-    const nm = acr_h3_qpack__qpackDecodeStr(s, off, 3n, null, null, acr_h3_qpack__maxFieldSectionSize());
-    if ((nm === null)) {
-      return null;
-    } else {
-      const v = acr_h3_qpack__qpackDecodeStr(s, tail(nm), 7n, null, null, acr_h3_qpack__maxFieldSectionSize());
-      if ((v === null)) {
-        return null;
-      } else {
-        return cons(cons(head(nm), head(v)), tail(v));
-      }
-    }
-  } else {
+/** @param {string} s @param {bigint} off @param {bigint} rem @returns {([[string, string], bigint] | null)} */
+function acr_h3_qpack__decFieldStatic(s, off, rem) {
+  if ((rem < 0n)) {
     return null;
+  } else {
+    const b = al_at(s, off);
+    if (((b & 192n) === 192n)) {
+      const r = acr_h3_qpack__qpackDecodeInt(s, off, 6n);
+      if (((r === null) || (head(r) < 0n) || (head(r) >= 99n))) {
+        return null;
+      } else {
+        return cons(cons(acr_h3_qpack__qpackStaticName(head(r)), acr_h3_qpack__qpackStaticVal(head(r))), tail(r));
+      }
+    } else if (((b & 208n) === 80n)) {
+      const r = acr_h3_qpack__qpackDecodeInt(s, off, 4n);
+      if (((r === null) || (head(r) < 0n) || (head(r) >= 99n))) {
+        return null;
+      } else {
+        const nm = acr_h3_qpack__qpackStaticName(head(r));
+        const vbud = al_wrap((rem - al_len(nm)));
+        if ((vbud < 0n)) {
+          return null;
+        } else {
+          const v = acr_h3_qpack__qpackDecodeStr(s, tail(r), 7n, null, null, vbud);
+          if ((v === null)) {
+            return null;
+          } else {
+            return cons(cons(nm, head(v)), tail(v));
+          }
+        }
+      }
+    } else if (((b & 224n) === 32n)) {
+      const nm = acr_h3_qpack__qpackDecodeStr(s, off, 3n, null, null, rem);
+      if ((nm === null)) {
+        return null;
+      } else {
+        const vbud = al_wrap((rem - al_len(head(nm))));
+        if ((vbud < 0n)) {
+          return null;
+        } else {
+          const v = acr_h3_qpack__qpackDecodeStr(s, tail(nm), 7n, null, null, vbud);
+          if ((v === null)) {
+            return null;
+          } else {
+            return cons(cons(head(nm), head(v)), tail(v));
+          }
+        }
+      }
+    } else {
+      return null;
+    }
   }
 }
 
-/** Decode static-only field lines enforcing RFC 9114 field section size and line limits. */
+/** Decode static-only field lines enforcing RFC 9114 field section size and line limits before allocating literals. */
 // local
 /** @param {string} s @param {bigint} off @param {bigint} size @param {bigint} n @param {readonly [string, string][]} acc @returns {(readonly [string, string][] | null)} */
 function acr_h3_qpack__decFieldsStatic(s, off, size, n, acc) {
   if ((off >= al_len(s))) {
     return reverse(acc);
+  } else if ((n >= acr_h3_qpack__maxFieldLines())) {
+    return null;
   } else {
-    const r = acr_h3_qpack__decFieldStatic(s, off);
+    const r = acr_h3_qpack__decFieldStatic(s, off, al_wrap((al_wrap((acr_h3_qpack__maxFieldSectionSize() - size)) - 32n)));
     if ((r === null)) {
       return null;
     } else {
       const sz = al_wrap((size + al_wrap((32n + al_wrap((al_len(head(head(r))) + al_len(tail(head(r)))))))));
-      if (((sz > acr_h3_qpack__maxFieldSectionSize()) || (n >= acr_h3_qpack__maxFieldLines()))) {
+      if ((sz > acr_h3_qpack__maxFieldSectionSize())) {
         return null;
       } else {
         return acr_h3_qpack__decFieldsStatic(s, tail(r), sz, al_wrap((n + 1n)), cons(head(r), acc));
@@ -2238,115 +2255,140 @@ function acr_h3_qpack__dynChecked(tbl, abs_2, ric) {
   }
 }
 
-/** Decode one dynamic-capable RFC 9204 Section 4.5 field line at off. */
+/** Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first. */
 // local
-/** @param {AcrH3Qpack__QpackTable} tbl @param {bigint} base @param {bigint} ric @param {string} s @param {bigint} off @returns {([[string, string], bigint] | null)} */
-function acr_h3_qpack__decFieldDyn(tbl, base, ric, s, off) {
-  const b = al_at(s, off);
-  const ht = acr_h3_qpack__qpacktableHuff(tbl);
-  const lim = acr_h3_qpack__maxFieldSectionSize();
-  if (((b & 128n) === 128n)) {
-    const isSt = al_bool(((b & 64n) === 64n));
-    const r = acr_h3_qpack__qpackDecodeInt(s, off, 6n);
-    if ((r === null)) {
-      return null;
-    } else if (al_truthy(isSt)) {
-      if (((head(r) < 0n) || (head(r) >= 99n))) {
-        return null;
-      } else {
-        return cons(cons(acr_h3_qpack__qpackStaticName(head(r)), acr_h3_qpack__qpackStaticVal(head(r))), tail(r));
-      }
-    } else {
-      const e = acr_h3_qpack__dynChecked(tbl, al_wrap((al_wrap((base - 1n)) - head(r))), ric);
-      if ((e === null)) {
-        return null;
-      } else {
-        return cons(cons(acr_h3_qpack__qpackentryName(e), acr_h3_qpack__qpackentryValue(e)), tail(r));
-      }
-    }
-  } else if (((b & 240n) === 16n)) {
-    const r = acr_h3_qpack__qpackDecodeInt(s, off, 4n);
-    if ((r === null)) {
-      return null;
-    } else {
-      const e = acr_h3_qpack__dynChecked(tbl, al_wrap((base + head(r))), ric);
-      if ((e === null)) {
-        return null;
-      } else {
-        return cons(cons(acr_h3_qpack__qpackentryName(e), acr_h3_qpack__qpackentryValue(e)), tail(r));
-      }
-    }
-  } else if (((b & 192n) === 64n)) {
-    const isSt = al_bool(((b & 16n) === 16n));
-    const r = acr_h3_qpack__qpackDecodeInt(s, off, 4n);
-    if ((r === null)) {
-      return null;
-    } else {
-      const v = acr_h3_qpack__qpackDecodeStr(s, tail(r), 7n, true, ht, lim);
-      if ((v === null)) {
+/** @param {AcrH3Qpack__QpackTable} tbl @param {bigint} base @param {bigint} ric @param {string} s @param {bigint} off @param {bigint} rem @returns {([[string, string], bigint] | null)} */
+function acr_h3_qpack__decFieldDyn(tbl, base, ric, s, off, rem) {
+  if ((rem < 0n)) {
+    return null;
+  } else {
+    const b = al_at(s, off);
+    const ht = acr_h3_qpack__qpacktableHuff(tbl);
+    if (((b & 128n) === 128n)) {
+      const isSt = al_bool(((b & 64n) === 64n));
+      const r = acr_h3_qpack__qpackDecodeInt(s, off, 6n);
+      if ((r === null)) {
         return null;
       } else if (al_truthy(isSt)) {
         if (((head(r) < 0n) || (head(r) >= 99n))) {
           return null;
         } else {
-          return cons(cons(acr_h3_qpack__qpackStaticName(head(r)), head(v)), tail(v));
+          return cons(cons(acr_h3_qpack__qpackStaticName(head(r)), acr_h3_qpack__qpackStaticVal(head(r))), tail(r));
         }
       } else {
         const e = acr_h3_qpack__dynChecked(tbl, al_wrap((al_wrap((base - 1n)) - head(r))), ric);
         if ((e === null)) {
           return null;
         } else {
-          return cons(cons(acr_h3_qpack__qpackentryName(e), head(v)), tail(v));
+          return cons(cons(acr_h3_qpack__qpackentryName(e), acr_h3_qpack__qpackentryValue(e)), tail(r));
         }
       }
-    }
-  } else if (((b & 224n) === 32n)) {
-    const nm = acr_h3_qpack__qpackDecodeStr(s, off, 3n, true, ht, lim);
-    if ((nm === null)) {
-      return null;
-    } else {
-      const v = acr_h3_qpack__qpackDecodeStr(s, tail(nm), 7n, true, ht, lim);
-      if ((v === null)) {
+    } else if (((b & 240n) === 16n)) {
+      const r = acr_h3_qpack__qpackDecodeInt(s, off, 4n);
+      if ((r === null)) {
         return null;
       } else {
-        return cons(cons(head(nm), head(v)), tail(v));
-      }
-    }
-  } else if (((b & 240n) === 0n)) {
-    const r = acr_h3_qpack__qpackDecodeInt(s, off, 3n);
-    if ((r === null)) {
-      return null;
-    } else {
-      const e = acr_h3_qpack__dynChecked(tbl, al_wrap((base + head(r))), ric);
-      if ((e === null)) {
-        return null;
-      } else {
-        const v = acr_h3_qpack__qpackDecodeStr(s, tail(r), 7n, true, ht, lim);
-        if ((v === null)) {
+        const e = acr_h3_qpack__dynChecked(tbl, al_wrap((base + head(r))), ric);
+        if ((e === null)) {
           return null;
         } else {
-          return cons(cons(acr_h3_qpack__qpackentryName(e), head(v)), tail(v));
+          return cons(cons(acr_h3_qpack__qpackentryName(e), acr_h3_qpack__qpackentryValue(e)), tail(r));
         }
       }
+    } else if (((b & 192n) === 64n)) {
+      const isSt = al_bool(((b & 16n) === 16n));
+      const r = acr_h3_qpack__qpackDecodeInt(s, off, 4n);
+      if ((r === null)) {
+        return null;
+      } else {
+        const nm = (
+          al_truthy(isSt)
+            ? (((head(r) < 0n) || (head(r) >= 99n)) ? null : acr_h3_qpack__qpackStaticName(head(r)))
+            : (() => {
+              const e = acr_h3_qpack__dynChecked(tbl, al_wrap((al_wrap((base - 1n)) - head(r))), ric);
+              if ((e === null)) {
+                return null;
+              } else {
+                return acr_h3_qpack__qpackentryName(e);
+              }
+            })()
+        );
+        if ((nm === null)) {
+          return null;
+        } else {
+          const vbud = al_wrap((rem - al_len(nm)));
+          if ((vbud < 0n)) {
+            return null;
+          } else {
+            const v = acr_h3_qpack__qpackDecodeStr(s, tail(r), 7n, true, ht, vbud);
+            if ((v === null)) {
+              return null;
+            } else {
+              return cons(cons(nm, head(v)), tail(v));
+            }
+          }
+        }
+      }
+    } else if (((b & 224n) === 32n)) {
+      const nm = acr_h3_qpack__qpackDecodeStr(s, off, 3n, true, ht, rem);
+      if ((nm === null)) {
+        return null;
+      } else {
+        const vbud = al_wrap((rem - al_len(head(nm))));
+        if ((vbud < 0n)) {
+          return null;
+        } else {
+          const v = acr_h3_qpack__qpackDecodeStr(s, tail(nm), 7n, true, ht, vbud);
+          if ((v === null)) {
+            return null;
+          } else {
+            return cons(cons(head(nm), head(v)), tail(v));
+          }
+        }
+      }
+    } else if (((b & 240n) === 0n)) {
+      const r = acr_h3_qpack__qpackDecodeInt(s, off, 3n);
+      if ((r === null)) {
+        return null;
+      } else {
+        const e = acr_h3_qpack__dynChecked(tbl, al_wrap((base + head(r))), ric);
+        if ((e === null)) {
+          return null;
+        } else {
+          const vbud = al_wrap((rem - al_len(acr_h3_qpack__qpackentryName(e))));
+          if ((vbud < 0n)) {
+            return null;
+          } else {
+            const v = acr_h3_qpack__qpackDecodeStr(s, tail(r), 7n, true, ht, vbud);
+            if ((v === null)) {
+              return null;
+            } else {
+              return cons(cons(acr_h3_qpack__qpackentryName(e), head(v)), tail(v));
+            }
+          }
+        }
+      }
+    } else {
+      return null;
     }
-  } else {
-    return null;
   }
 }
 
-/** Decode dynamic field lines until end of section, enforcing size and line-count limits. */
+/** Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals. */
 // local
 /** @param {AcrH3Qpack__QpackTable} tbl @param {bigint} base @param {bigint} ric @param {string} s @param {bigint} off @param {bigint} size @param {bigint} n @param {readonly [string, string][]} acc @returns {AcrH3Qpack__QpackDecRes} */
 function acr_h3_qpack__decFieldsDynLoop(tbl, base, ric, s, off, size, n, acc) {
   if ((off >= al_len(s))) {
     return acr_h3_qpack__makeQpackdecres(0n, reverse(acc), ric, 0n);
+  } else if ((n >= acr_h3_qpack__maxFieldLines())) {
+    return acr_h3_qpack__makeQpackdecres(2n, null, 0n, 512n);
   } else {
-    const r = acr_h3_qpack__decFieldDyn(tbl, base, ric, s, off);
+    const r = acr_h3_qpack__decFieldDyn(tbl, base, ric, s, off, al_wrap((al_wrap((acr_h3_qpack__maxFieldSectionSize() - size)) - 32n)));
     if ((r === null)) {
       return acr_h3_qpack__makeQpackdecres(2n, null, 0n, 512n);
     } else {
       const sz = al_wrap((size + al_wrap((32n + al_wrap((al_len(head(head(r))) + al_len(tail(head(r)))))))));
-      if (((sz > acr_h3_qpack__maxFieldSectionSize()) || (n >= acr_h3_qpack__maxFieldLines()))) {
+      if ((sz > acr_h3_qpack__maxFieldSectionSize())) {
         return acr_h3_qpack__makeQpackdecres(2n, null, 0n, 512n);
       } else {
         return acr_h3_qpack__decFieldsDynLoop(tbl, base, ric, s, tail(r), sz, al_wrap((n + 1n)), cons(head(r), acc));

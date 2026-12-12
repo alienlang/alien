@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 75 fns, 8 structs | 0 effectful]
+// [Alien pure view (rust) | 73 fns, 8 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -831,7 +831,7 @@ pub mod acr_h2_hpack {
         }
     }
 
-    /// Encode full words without a temporary per input byte; the accumulator holds at most 61 bits.
+    /// Encode full words without a temporary per input byte; keeps nbits <= 23 so nb1 <= 53 << 60 (never touches bit 60).
     // local
     fn huff_encode_loop(s: String, i: i64, n: i64, codes: Vec<i64>, lens: Vec<i64>, acc: i64, nbits: i64, out: Vec<String>) -> String {
         if (i >= n) {
@@ -848,12 +848,16 @@ pub mod acr_h2_hpack {
             let bl = al_at(lens, b);
             let acc1 = (al_wrap((acc << (bl & 63))) | al_vec_ref(codes, b));
             let nb1 = al_wrap((nbits + bl));
-            if (nb1 < 32) {
-                huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, acc1, nb1, out)
-            } else {
+            if (nb1 >= 32) {
                 let rem = al_wrap((nb1 - 32));
                 let word = ((acc1 >> (rem & 63)) & 4294967295);
-                huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, (acc1 & al_wrap((al_wrap((1 << (rem & 63))) - 1))), rem, cons(u32_be(word), out))
+                huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, (if (rem == 0) { 0 } else { (acc1 & al_wrap((al_wrap((1 << (rem & 63))) - 1))) }), rem, cons(u32_be(word), out))
+            } else if (nb1 >= 24) {
+                let rem = al_wrap((nb1 - 16));
+                let w16 = ((acc1 >> (rem & 63)) & 65535);
+                huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, (acc1 & al_wrap((al_wrap((1 << (rem & 63))) - 1))), rem, cons(concat(bytes_byte((w16 >> 8)), bytes_byte((w16 & 255))), out))
+            } else {
+                huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, acc1, nb1, out)
             }
         }
     }
@@ -1228,58 +1232,48 @@ pub mod acr_h2_hpack {
         al_wrap((al_wrap((acr_h2_max_header_list() - used)) - 32))
     }
 
-    /// Decode literal header field name+value (incremental, without-indexing, or never-indexed).
+    /// Decode one literal header field name+value step without recursing back into hpack-decode-loop.
+    /// Returns (values err-or-nil name val next-pos).
     // local
-    fn hpack_decode_literal(ctx: HpackCtx, block: String, pos: i64, prefix_bits: i64, do_index: bool, acc: Vec<(String, String)>, used: i64) -> HpDecRes {
+    fn hpack_decode_literal_step(ctx: HpackCtx, block: String, pos: i64, prefix_bits: i64, used: i64) -> (Option<String>, String, String, i64) {
         let ht = hpackctx_huff(ctx);
         match hpack_int_decode(block, pos, prefix_bits) {
             acr_h2_hpack::HpIntRes::HpIntErr(detail) => {
-                acr_h2_hpack::HpDecRes::HpDecErr(detail)
+                (detail, "", "", pos)
             }
             acr_h2_hpack::HpIntRes::HpIntOk(name_idx, p1) => {
                 if (name_idx > 0) {
                     let entry = hpack_table_get(ctx, name_idx);
                     if entry.is_none() {
-                        acr_h2_hpack::HpDecRes::HpDecErr("HPACK literal name index out of bounds")
+                        ("HPACK literal name index out of bounds", "", "", p1)
                     } else {
                         match hpack_decode_str(ht, block, p1, al_wrap((hpack_field_budget(used) - head(entry).len()))) {
                             acr_h2_hpack::HpackStrRes::HpackStrErr(detail) => {
-                                acr_h2_hpack::HpDecRes::HpDecErr(detail)
+                                (detail, "", "", p1)
                             }
                             acr_h2_hpack::HpackStrRes::HpackStrOk(val, p2) => {
-                                hpack_decode_insert_emit(ctx, block, p2, head(entry), val, do_index, acc, used)
+                                (None, head(entry), val, p2)
                             }
                         }
                     }
                 } else {
                     match hpack_decode_str(ht, block, p1, hpack_field_budget(used)) {
                         acr_h2_hpack::HpackStrRes::HpackStrErr(detail) => {
-                            acr_h2_hpack::HpDecRes::HpDecErr(detail)
+                            (detail, "", "", p1)
                         }
                         acr_h2_hpack::HpackStrRes::HpackStrOk(name, p2) => {
                             match hpack_decode_str(ht, block, p2, al_wrap((hpack_field_budget(used) - name.len()))) {
                                 acr_h2_hpack::HpackStrRes::HpackStrErr(detail) => {
-                                    acr_h2_hpack::HpDecRes::HpDecErr(detail)
+                                    (detail, "", "", p2)
                                 }
                                 acr_h2_hpack::HpackStrRes::HpackStrOk(val, p3) => {
-                                    hpack_decode_insert_emit(ctx, block, p3, name, val, do_index, acc, used)
+                                    (None, name, val, p3)
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-    }
-
-    /// Check one decoded literal against the header list bound before any dynamic table insertion,
-    /// then index it (when do-index) and append it.
-    // local
-    fn hpack_decode_insert_emit(ctx: HpackCtx, block: String, pos: i64, name: String, val: String, do_index: bool, acc: Vec<(String, String)>, used: i64) -> HpDecRes {
-        if (al_wrap((used + hpack_entry_size(name, val))) > acr_h2_max_header_list()) {
-            acr_h2_hpack::HpDecRes::HpDecErr(hpack_list_err())
-        } else {
-            hpack_decode_emit((if al_truthy(&(do_index)) { hpack_insert(ctx, name, val) } else { ctx }), block, pos, block.len(), name, val, acc, used)
         }
     }
 
@@ -1290,20 +1284,9 @@ pub mod acr_h2_hpack {
         65536
     }
 
-    /// Append one decoded field, failing closed once the decoded header list exceeds its bound.
-    // local
-    fn hpack_decode_emit(ctx: HpackCtx, block: String, pos: i64, blen: i64, name: String, val: String, acc: Vec<(String, String)>, used: i64) -> HpDecRes {
-        let used1 = al_wrap((used + hpack_entry_size(name, val)));
-        if (used1 > acr_h2_max_header_list()) {
-            acr_h2_hpack::HpDecRes::HpDecErr(hpack_list_err())
-        } else {
-            hpack_decode_loop(ctx, block, pos, blen, -1, cons(cons(name, val), acc), used1)
-        }
-    }
-
-    /// Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, a bound
-    /// on consecutive leading dynamic table size updates (upds-left: -1 after any field), and the
-    /// acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+    /// Decode an HPACK header block byte-by-byte in a single self-tail-recursive loop (O(1) Wasm32 stack), enforcing
+    /// RFC 7541 rules, size update placement, a bound on consecutive leading dynamic table size updates (upds-left: -1
+    /// after any field), and the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
     // local
     fn hpack_decode_loop(ctx: HpackCtx, block: String, pos: i64, blen: i64, upds_left: i64, acc: Vec<(String, String)>, used: i64) -> HpDecRes {
         if (pos >= blen) {
@@ -1320,13 +1303,16 @@ pub mod acr_h2_hpack {
                         if entry.is_none() {
                             acr_h2_hpack::HpDecRes::HpDecErr("HPACK indexed field out of bounds")
                         } else {
-                            hpack_decode_emit(ctx, block, p1, blen, head(entry), tail(entry), acc, used)
+                            let used1 = al_wrap((used + hpack_entry_size(head(entry), tail(entry))));
+                            if (used1 > acr_h2_max_header_list()) {
+                                acr_h2_hpack::HpDecRes::HpDecErr(hpack_list_err())
+                            } else {
+                                hpack_decode_loop(ctx, block, p1, blen, -1, cons(entry, acc), used1)
+                            }
                         }
                     }
                 }
-            } else if (!((b & 64) == 0)) {
-                hpack_decode_literal(ctx, block, pos, 6, true, acc, used)
-            } else if (!((b & 32) == 0)) {
+            } else if (((b & 64) == 0) && (!((b & 32) == 0))) {
                 if (upds_left < 0) {
                     acr_h2_hpack::HpDecRes::HpDecErr("HPACK dynamic table size update after header field")
                 } else if (upds_left == 0) {
@@ -1346,7 +1332,19 @@ pub mod acr_h2_hpack {
                     }
                 }
             } else {
-                hpack_decode_literal(ctx, block, pos, 4, None, acc, used)
+                let do_index = (!((b & 64) == 0));
+                let pbits = (if (!((b & 64) == 0)) { 6 } else { 4 });
+                let (err, name, val, p2): (Option<String>, String, String, i64) = hpack_decode_literal_step(ctx, block, pos, pbits, used);
+                if (!err.is_none()) {
+                    acr_h2_hpack::HpDecRes::HpDecErr(err)
+                } else {
+                    let used1 = al_wrap((used + hpack_entry_size(name, val)));
+                    if (used1 > acr_h2_max_header_list()) {
+                        acr_h2_hpack::HpDecRes::HpDecErr(hpack_list_err())
+                    } else {
+                        hpack_decode_loop((if al_truthy(&(do_index)) { hpack_insert(ctx, name, val) } else { ctx }), block, p2, blen, -1, cons(cons(name, val), acc), used1)
+                    }
+                }
             }
         }
     }

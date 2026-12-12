@@ -2482,7 +2482,15 @@ func xaAirOptDpKeepVl(_ ks: Any?, _ addM: Any?, _ out: Any?) -> Any? {
         return xaAirOptDpKeepVl(
             ks.1,
             addM,
-            ((stringp(k) && Int64(k.count) >= 3 && (stringEqAt(k, 0, "vl:")) != nil) ? out.merging([k: addM[k]]) { _, new in new } : out)
+            ({
+                if (stringp(k) &&
+                    Int64(k.count) >= 3 &&
+                    ((stringEqAt(k, 0, "vl:")) != nil || (stringEqAt(k, 0, "vb:")) != nil)) {
+                    return out.merging([k: addM[k]]) { _, new in new }
+                } else {
+                    return out
+                }
+            }())
         )
     }
 }

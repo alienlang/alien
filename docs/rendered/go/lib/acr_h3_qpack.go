@@ -1626,58 +1626,75 @@ func qpackEncodeFieldSectionStatic(fields []struct{ Head string; Tail string }) 
 	return alCat(bytesByte(0), bytesByte(0), encFieldsStatic(fields, nil))
 }
 
-// Decode one static-only field line at off (rejecting dynamic refs and Huffman literals).
+// Decode one static-only field line at off (rejecting dynamic refs and Huffman literals), bounded by rem bytes.
 // local
-func decFieldStatic(s string, off int64) *struct{ Head struct{ Head string; Tail string }; Tail int64 } {
-	b := alAt(s, off)
-	if ((b & 192) == 192) {
-		r := qpackDecodeInt(s, off, 6)
-		if ((r == nil) || (alHead(r) < 0) || (alHead(r) >= 99)) {
-			return nil
-		} else {
-			return alCons(alCons(qpackStaticName(alHead(r)), qpackStaticVal(alHead(r))), alTail(r))
-		}
-	} else if ((b & 208) == 80) {
-		r := qpackDecodeInt(s, off, 4)
-		if ((r == nil) || (alHead(r) < 0) || (alHead(r) >= 99)) {
-			return nil
-		} else {
-			v := qpackDecodeStr(s, alTail(r), 7, nil, nil, maxFieldSectionSize())
-			if (v == nil) {
-				return nil
-			} else {
-				return alCons(alCons(qpackStaticName(alHead(r)), alHead(v)), alTail(v))
-			}
-		}
-	} else if ((b & 224) == 32) {
-		nm := qpackDecodeStr(s, off, 3, nil, nil, maxFieldSectionSize())
-		if (nm == nil) {
-			return nil
-		} else {
-			v := qpackDecodeStr(s, alTail(nm), 7, nil, nil, maxFieldSectionSize())
-			if (v == nil) {
-				return nil
-			} else {
-				return alCons(alCons(alHead(nm), alHead(v)), alTail(v))
-			}
-		}
-	} else {
+func decFieldStatic(s string, off int64, rem int64) *struct{ Head struct{ Head string; Tail string }; Tail int64 } {
+	if (rem < 0) {
 		return nil
+	} else {
+		b := alAt(s, off)
+		if ((b & 192) == 192) {
+			r := qpackDecodeInt(s, off, 6)
+			if ((r == nil) || (alHead(r) < 0) || (alHead(r) >= 99)) {
+				return nil
+			} else {
+				return alCons(alCons(qpackStaticName(alHead(r)), qpackStaticVal(alHead(r))), alTail(r))
+			}
+		} else if ((b & 208) == 80) {
+			r := qpackDecodeInt(s, off, 4)
+			if ((r == nil) || (alHead(r) < 0) || (alHead(r) >= 99)) {
+				return nil
+			} else {
+				nm := qpackStaticName(alHead(r))
+				vbud := alWrap((rem - alLen(nm)))
+				if (vbud < 0) {
+					return nil
+				} else {
+					v := qpackDecodeStr(s, alTail(r), 7, nil, nil, vbud)
+					if (v == nil) {
+						return nil
+					} else {
+						return alCons(alCons(nm, alHead(v)), alTail(v))
+					}
+				}
+			}
+		} else if ((b & 224) == 32) {
+			nm := qpackDecodeStr(s, off, 3, nil, nil, rem)
+			if (nm == nil) {
+				return nil
+			} else {
+				vbud := alWrap((rem - alLen(alHead(nm))))
+				if (vbud < 0) {
+					return nil
+				} else {
+					v := qpackDecodeStr(s, alTail(nm), 7, nil, nil, vbud)
+					if (v == nil) {
+						return nil
+					} else {
+						return alCons(alCons(alHead(nm), alHead(v)), alTail(v))
+					}
+				}
+			}
+		} else {
+			return nil
+		}
 	}
 }
 
-// Decode static-only field lines enforcing RFC 9114 field section size and line limits.
+// Decode static-only field lines enforcing RFC 9114 field section size and line limits before allocating literals.
 // local
 func decFieldsStatic(s string, off int64, size int64, n int64, acc []struct{ Head string; Tail string }) *[]struct{ Head string; Tail string } {
 	if (off >= alLen(s)) {
 		return reverse(acc)
+	} else if (n >= maxFieldLines()) {
+		return nil
 	} else {
-		r := decFieldStatic(s, off)
+		r := decFieldStatic(s, off, alWrap((alWrap((maxFieldSectionSize() - size)) - 32)))
 		if (r == nil) {
 			return nil
 		} else {
 			sz := alWrap((size + alWrap((32 + alWrap((alLen(alHead(alHead(r))) + alLen(alTail(alHead(r)))))))))
-			if ((sz > maxFieldSectionSize()) || (n >= maxFieldLines())) {
+			if (sz > maxFieldSectionSize()) {
 				return nil
 			} else {
 				return decFieldsStatic(s, alTail(r), sz, alWrap((n + 1)), alCons(alHead(r), acc))
@@ -2000,113 +2017,142 @@ func dynChecked(tbl QpackTable, abs int64, ric int64) *QpackEntry {
 	}
 }
 
-// Decode one dynamic-capable RFC 9204 Section 4.5 field line at off.
+// Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
 // local
-func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64) *struct{ Head struct{ Head string; Tail string }; Tail int64 } {
-	b := alAt(s, off)
-	ht := qpacktableHuff(tbl)
-	lim := maxFieldSectionSize()
-	if ((b & 128) == 128) {
-		isSt := ((b & 64) == 64)
-		r := qpackDecodeInt(s, off, 6)
-		if (r == nil) {
-			return nil
-		} else if alTruthy(isSt) {
-			if ((alHead(r) < 0) || (alHead(r) >= 99)) {
-				return nil
-			} else {
-				return alCons(alCons(qpackStaticName(alHead(r)), qpackStaticVal(alHead(r))), alTail(r))
-			}
-		} else {
-			e := dynChecked(tbl, alWrap((alWrap((base - 1)) - alHead(r))), ric)
-			if (e == nil) {
-				return nil
-			} else {
-				return alCons(alCons(qpackentryName(e), qpackentryValue(e)), alTail(r))
-			}
-		}
-	} else if ((b & 240) == 16) {
-		r := qpackDecodeInt(s, off, 4)
-		if (r == nil) {
-			return nil
-		} else {
-			e := dynChecked(tbl, alWrap((base + alHead(r))), ric)
-			if (e == nil) {
-				return nil
-			} else {
-				return alCons(alCons(qpackentryName(e), qpackentryValue(e)), alTail(r))
-			}
-		}
-	} else if ((b & 192) == 64) {
-		isSt := ((b & 16) == 16)
-		r := qpackDecodeInt(s, off, 4)
-		if (r == nil) {
-			return nil
-		} else {
-			v := qpackDecodeStr(s, alTail(r), 7, true, ht, lim)
-			if (v == nil) {
+func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64, rem int64) *struct{ Head struct{ Head string; Tail string }; Tail int64 } {
+	if (rem < 0) {
+		return nil
+	} else {
+		b := alAt(s, off)
+		ht := qpacktableHuff(tbl)
+		if ((b & 128) == 128) {
+			isSt := ((b & 64) == 64)
+			r := qpackDecodeInt(s, off, 6)
+			if (r == nil) {
 				return nil
 			} else if alTruthy(isSt) {
 				if ((alHead(r) < 0) || (alHead(r) >= 99)) {
 					return nil
 				} else {
-					return alCons(alCons(qpackStaticName(alHead(r)), alHead(v)), alTail(v))
+					return alCons(alCons(qpackStaticName(alHead(r)), qpackStaticVal(alHead(r))), alTail(r))
 				}
 			} else {
 				e := dynChecked(tbl, alWrap((alWrap((base - 1)) - alHead(r))), ric)
 				if (e == nil) {
 					return nil
 				} else {
-					return alCons(alCons(qpackentryName(e), alHead(v)), alTail(v))
+					return alCons(alCons(qpackentryName(e), qpackentryValue(e)), alTail(r))
 				}
 			}
-		}
-	} else if ((b & 224) == 32) {
-		nm := qpackDecodeStr(s, off, 3, true, ht, lim)
-		if (nm == nil) {
-			return nil
-		} else {
-			v := qpackDecodeStr(s, alTail(nm), 7, true, ht, lim)
-			if (v == nil) {
+		} else if ((b & 240) == 16) {
+			r := qpackDecodeInt(s, off, 4)
+			if (r == nil) {
 				return nil
 			} else {
-				return alCons(alCons(alHead(nm), alHead(v)), alTail(v))
-			}
-		}
-	} else if ((b & 240) == 0) {
-		r := qpackDecodeInt(s, off, 3)
-		if (r == nil) {
-			return nil
-		} else {
-			e := dynChecked(tbl, alWrap((base + alHead(r))), ric)
-			if (e == nil) {
-				return nil
-			} else {
-				v := qpackDecodeStr(s, alTail(r), 7, true, ht, lim)
-				if (v == nil) {
+				e := dynChecked(tbl, alWrap((base + alHead(r))), ric)
+				if (e == nil) {
 					return nil
 				} else {
-					return alCons(alCons(qpackentryName(e), alHead(v)), alTail(v))
+					return alCons(alCons(qpackentryName(e), qpackentryValue(e)), alTail(r))
 				}
 			}
+		} else if ((b & 192) == 64) {
+			isSt := ((b & 16) == 16)
+			r := qpackDecodeInt(s, off, 4)
+			if (r == nil) {
+				return nil
+			} else {
+				nm := func() any {
+					if alTruthy(isSt) {
+						if ((alHead(r) < 0) || (alHead(r) >= 99)) {
+							return nil
+						} else {
+							return qpackStaticName(alHead(r))
+						}
+					} else {
+						e := dynChecked(tbl, alWrap((alWrap((base - 1)) - alHead(r))), ric)
+						if (e == nil) {
+							return nil
+						} else {
+							return qpackentryName(e)
+						}
+					}
+				}()
+				if (nm == nil) {
+					return nil
+				} else {
+					vbud := alWrap((rem - alLen(nm)))
+					if (vbud < 0) {
+						return nil
+					} else {
+						v := qpackDecodeStr(s, alTail(r), 7, true, ht, vbud)
+						if (v == nil) {
+							return nil
+						} else {
+							return alCons(alCons(nm, alHead(v)), alTail(v))
+						}
+					}
+				}
+			}
+		} else if ((b & 224) == 32) {
+			nm := qpackDecodeStr(s, off, 3, true, ht, rem)
+			if (nm == nil) {
+				return nil
+			} else {
+				vbud := alWrap((rem - alLen(alHead(nm))))
+				if (vbud < 0) {
+					return nil
+				} else {
+					v := qpackDecodeStr(s, alTail(nm), 7, true, ht, vbud)
+					if (v == nil) {
+						return nil
+					} else {
+						return alCons(alCons(alHead(nm), alHead(v)), alTail(v))
+					}
+				}
+			}
+		} else if ((b & 240) == 0) {
+			r := qpackDecodeInt(s, off, 3)
+			if (r == nil) {
+				return nil
+			} else {
+				e := dynChecked(tbl, alWrap((base + alHead(r))), ric)
+				if (e == nil) {
+					return nil
+				} else {
+					vbud := alWrap((rem - alLen(qpackentryName(e))))
+					if (vbud < 0) {
+						return nil
+					} else {
+						v := qpackDecodeStr(s, alTail(r), 7, true, ht, vbud)
+						if (v == nil) {
+							return nil
+						} else {
+							return alCons(alCons(qpackentryName(e), alHead(v)), alTail(v))
+						}
+					}
+				}
+			}
+		} else {
+			return nil
 		}
-	} else {
-		return nil
 	}
 }
 
-// Decode dynamic field lines until end of section, enforcing size and line-count limits.
+// Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals.
 // local
 func decFieldsDynLoop(tbl QpackTable, base int64, ric int64, s string, off int64, size int64, n int64, acc []struct{ Head string; Tail string }) QpackDecRes {
 	if (off >= alLen(s)) {
 		return makeQpackdecres(0, reverse(acc), ric, 0)
+	} else if (n >= maxFieldLines()) {
+		return makeQpackdecres(2, nil, 0, 512)
 	} else {
-		r := decFieldDyn(tbl, base, ric, s, off)
+		r := decFieldDyn(tbl, base, ric, s, off, alWrap((alWrap((maxFieldSectionSize() - size)) - 32)))
 		if (r == nil) {
 			return makeQpackdecres(2, nil, 0, 512)
 		} else {
 			sz := alWrap((size + alWrap((32 + alWrap((alLen(alHead(alHead(r))) + alLen(alTail(alHead(r)))))))))
-			if ((sz > maxFieldSectionSize()) || (n >= maxFieldLines())) {
+			if (sz > maxFieldSectionSize()) {
 				return makeQpackdecres(2, nil, 0, 512)
 			} else {
 				return decFieldsDynLoop(tbl, base, ric, s, alTail(r), sz, alWrap((n + 1)), alCons(alHead(r), acc))

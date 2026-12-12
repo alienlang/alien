@@ -1279,56 +1279,73 @@ enum AcrH3Qpack {
         return bytesByte(0) + bytesByte(0) + encFieldsStatic(fields, nil)
     }
 
-    /// Decode one static-only field line at off (rejecting dynamic refs and Huffman literals).
-    private static func decFieldStatic(_ s: String, _ off: Int64) -> ((String, String), Int64)? {
-        let b = byte(s, off)
-        if (b & 192) == 192 {
-            let r = qpackDecodeInt(s, off, 6)
-            if (r == nil || r.0 < 0 || r.0 >= 99) {
-                return nil
-            } else {
-                return ((qpackStaticName(r.0), qpackStaticVal(r.0)), r.1)
-            }
-        } else if (b & 208) == 80 {
-            let r = qpackDecodeInt(s, off, 4)
-            if (r == nil || r.0 < 0 || r.0 >= 99) {
-                return nil
-            } else {
-                let v = qpackDecodeStr(s, r.1, 7, nil, nil, maxFieldSectionSize())
-                if v == nil {
-                    return nil
-                } else {
-                    return ((qpackStaticName(r.0), v.0), v.1)
-                }
-            }
-        } else if (b & 224) == 32 {
-            let nm = qpackDecodeStr(s, off, 3, nil, nil, maxFieldSectionSize())
-            if nm == nil {
-                return nil
-            } else {
-                let v = qpackDecodeStr(s, nm.1, 7, nil, nil, maxFieldSectionSize())
-                if v == nil {
-                    return nil
-                } else {
-                    return ((nm.0, v.0), v.1)
-                }
-            }
-        } else {
+    /// Decode one static-only field line at off (rejecting dynamic refs and Huffman literals), bounded by rem bytes.
+    private static func decFieldStatic(_ s: String, _ off: Int64, _ rem: Int64) -> ((String, String), Int64)? {
+        if rem < 0 {
             return nil
+        } else {
+            let b = byte(s, off)
+            if (b & 192) == 192 {
+                let r = qpackDecodeInt(s, off, 6)
+                if (r == nil || r.0 < 0 || r.0 >= 99) {
+                    return nil
+                } else {
+                    return ((qpackStaticName(r.0), qpackStaticVal(r.0)), r.1)
+                }
+            } else if (b & 208) == 80 {
+                let r = qpackDecodeInt(s, off, 4)
+                if (r == nil || r.0 < 0 || r.0 >= 99) {
+                    return nil
+                } else {
+                    let nm = qpackStaticName(r.0)
+                    let vbud = rem - Int64(nm.count)
+                    if vbud < 0 {
+                        return nil
+                    } else {
+                        let v = qpackDecodeStr(s, r.1, 7, nil, nil, vbud)
+                        if v == nil {
+                            return nil
+                        } else {
+                            return ((nm, v.0), v.1)
+                        }
+                    }
+                }
+            } else if (b & 224) == 32 {
+                let nm = qpackDecodeStr(s, off, 3, nil, nil, rem)
+                if nm == nil {
+                    return nil
+                } else {
+                    let vbud = rem - Int64(nm.0.count)
+                    if vbud < 0 {
+                        return nil
+                    } else {
+                        let v = qpackDecodeStr(s, nm.1, 7, nil, nil, vbud)
+                        if v == nil {
+                            return nil
+                        } else {
+                            return ((nm.0, v.0), v.1)
+                        }
+                    }
+                }
+            } else {
+                return nil
+            }
         }
     }
 
-    /// Decode static-only field lines enforcing RFC 9114 field section size and line limits.
+    /// Decode static-only field lines enforcing RFC 9114 field section size and line limits before allocating literals.
     private static func decFieldsStatic(_ s: String, _ off: Int64, _ size: Int64, _ n: Int64, _ acc: [(String, String)]) -> [(String, String)]? {
         if off >= Int64(s.count) {
             return reverse(acc)
+        } else if n >= maxFieldLines() {
+            return nil
         } else {
-            let r = decFieldStatic(s, off)
+            let r = decFieldStatic(s, off, (maxFieldSectionSize() - size) - 32)
             if r == nil {
                 return nil
             } else {
                 let sz = size + (32 + (Int64(r.0.0.count) + Int64(r.0.1.count)))
-                if (sz > maxFieldSectionSize() || n >= maxFieldLines()) {
+                if sz > maxFieldSectionSize() {
                     return nil
                 } else {
                     return decFieldsStatic(s, r.1, sz, n + 1, (r.0, acc))
@@ -1589,111 +1606,140 @@ enum AcrH3Qpack {
         }
     }
 
-    /// Decode one dynamic-capable RFC 9204 Section 4.5 field line at off.
-    private static func decFieldDyn(_ tbl: QpackTable, _ base: Int64, _ ric: Int64, _ s: String, _ off: Int64) -> ((String, String), Int64)? {
-        let b = byte(s, off)
-        let ht = tbl.huff
-        let lim = maxFieldSectionSize()
-        if (b & 128) == 128 {
-            let isSt = (b & 64) == 64
-            let r = qpackDecodeInt(s, off, 6)
-            if r == nil {
-                return nil
-            } else if isSt != nil {
-                if (r.0 < 0 || r.0 >= 99) {
-                    return nil
-                } else {
-                    return ((qpackStaticName(r.0), qpackStaticVal(r.0)), r.1)
-                }
-            } else {
-                let e = dynChecked(tbl, (base - 1) - r.0, ric)
-                if e == nil {
-                    return nil
-                } else {
-                    return ((e.name, e.value), r.1)
-                }
-            }
-        } else if (b & 240) == 16 {
-            let r = qpackDecodeInt(s, off, 4)
-            if r == nil {
-                return nil
-            } else {
-                let e = dynChecked(tbl, base + r.0, ric)
-                if e == nil {
-                    return nil
-                } else {
-                    return ((e.name, e.value), r.1)
-                }
-            }
-        } else if (b & 192) == 64 {
-            let isSt = (b & 16) == 16
-            let r = qpackDecodeInt(s, off, 4)
-            if r == nil {
-                return nil
-            } else {
-                let v = qpackDecodeStr(s, r.1, 7, true, ht, lim)
-                if v == nil {
+    /// Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
+    private static func decFieldDyn(_ tbl: QpackTable, _ base: Int64, _ ric: Int64, _ s: String, _ off: Int64, _ rem: Int64) -> ((String, String), Int64)? {
+        if rem < 0 {
+            return nil
+        } else {
+            let b = byte(s, off)
+            let ht = tbl.huff
+            if (b & 128) == 128 {
+                let isSt = (b & 64) == 64
+                let r = qpackDecodeInt(s, off, 6)
+                if r == nil {
                     return nil
                 } else if isSt != nil {
                     if (r.0 < 0 || r.0 >= 99) {
                         return nil
                     } else {
-                        return ((qpackStaticName(r.0), v.0), v.1)
+                        return ((qpackStaticName(r.0), qpackStaticVal(r.0)), r.1)
                     }
                 } else {
                     let e = dynChecked(tbl, (base - 1) - r.0, ric)
                     if e == nil {
                         return nil
                     } else {
-                        return ((e.name, v.0), v.1)
+                        return ((e.name, e.value), r.1)
                     }
                 }
-            }
-        } else if (b & 224) == 32 {
-            let nm = qpackDecodeStr(s, off, 3, true, ht, lim)
-            if nm == nil {
-                return nil
-            } else {
-                let v = qpackDecodeStr(s, nm.1, 7, true, ht, lim)
-                if v == nil {
+            } else if (b & 240) == 16 {
+                let r = qpackDecodeInt(s, off, 4)
+                if r == nil {
                     return nil
                 } else {
-                    return ((nm.0, v.0), v.1)
-                }
-            }
-        } else if (b & 240) == 0 {
-            let r = qpackDecodeInt(s, off, 3)
-            if r == nil {
-                return nil
-            } else {
-                let e = dynChecked(tbl, base + r.0, ric)
-                if e == nil {
-                    return nil
-                } else {
-                    let v = qpackDecodeStr(s, r.1, 7, true, ht, lim)
-                    if v == nil {
+                    let e = dynChecked(tbl, base + r.0, ric)
+                    if e == nil {
                         return nil
                     } else {
-                        return ((e.name, v.0), v.1)
+                        return ((e.name, e.value), r.1)
                     }
                 }
+            } else if (b & 192) == 64 {
+                let isSt = (b & 16) == 16
+                let r = qpackDecodeInt(s, off, 4)
+                if r == nil {
+                    return nil
+                } else {
+                    let nm = ({
+                        if isSt != nil {
+                            if (r.0 < 0 || r.0 >= 99) {
+                                return nil
+                            } else {
+                                return qpackStaticName(r.0)
+                            }
+                        } else {
+                            let e = dynChecked(tbl, (base - 1) - r.0, ric)
+                            if e == nil {
+                                return nil
+                            } else {
+                                return e.name
+                            }
+                        }
+                    }())
+                    if nm == nil {
+                        return nil
+                    } else {
+                        let vbud = rem - Int64(nm.count)
+                        if vbud < 0 {
+                            return nil
+                        } else {
+                            let v = qpackDecodeStr(s, r.1, 7, true, ht, vbud)
+                            if v == nil {
+                                return nil
+                            } else {
+                                return ((nm, v.0), v.1)
+                            }
+                        }
+                    }
+                }
+            } else if (b & 224) == 32 {
+                let nm = qpackDecodeStr(s, off, 3, true, ht, rem)
+                if nm == nil {
+                    return nil
+                } else {
+                    let vbud = rem - Int64(nm.0.count)
+                    if vbud < 0 {
+                        return nil
+                    } else {
+                        let v = qpackDecodeStr(s, nm.1, 7, true, ht, vbud)
+                        if v == nil {
+                            return nil
+                        } else {
+                            return ((nm.0, v.0), v.1)
+                        }
+                    }
+                }
+            } else if (b & 240) == 0 {
+                let r = qpackDecodeInt(s, off, 3)
+                if r == nil {
+                    return nil
+                } else {
+                    let e = dynChecked(tbl, base + r.0, ric)
+                    if e == nil {
+                        return nil
+                    } else {
+                        let vbud = rem - Int64(e.name.count)
+                        if vbud < 0 {
+                            return nil
+                        } else {
+                            let v = qpackDecodeStr(s, r.1, 7, true, ht, vbud)
+                            if v == nil {
+                                return nil
+                            } else {
+                                return ((e.name, v.0), v.1)
+                            }
+                        }
+                    }
+                }
+            } else {
+                return nil
             }
-        } else {
-            return nil
         }
     }
 
-    /// Decode dynamic field lines until end of section, enforcing size and line-count limits.
+    /// Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals.
     private static func decFieldsDynLoop(_ tbl: QpackTable, _ base: Int64, _ ric: Int64, _ s: String, _ off: Int64, _ size: Int64, _ n: Int64, _ acc: [(String, String)]) -> QpackDecRes {
         if off >= Int64(s.count) {
             return QpackDecRes(status: 0, fields: reverse(acc), ric: ric, err: 0)
+        } else if n >= maxFieldLines() {
+            return QpackDecRes(status: 2, fields: nil, ric: 0, err: 512)
         } else {
-            let r = decFieldDyn(tbl, base, ric, s, off)
+            let r = decFieldDyn(tbl, base, ric, s, off, (maxFieldSectionSize() - size) - 32)
             if r == nil {
                 return QpackDecRes(status: 2, fields: nil, ric: 0, err: 512)
             } else {
                 let sz = size + (32 + (Int64(r.0.0.count) + Int64(r.0.1.count)))
-                if (sz > maxFieldSectionSize() || n >= maxFieldLines()) {
+                if sz > maxFieldSectionSize() {
                     return QpackDecRes(status: 2, fields: nil, ric: 0, err: 512)
                 } else {
                     return decFieldsDynLoop(tbl, base, ric, s, r.1, sz, n + 1, (r.0, acc))

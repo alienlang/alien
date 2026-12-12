@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 18 fns, 2 structs | 0 effectful]
+// [Alien pure view (ts) | 17 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -433,27 +433,18 @@ export namespace acr_huff {
   }
 
   /**
-   * Drain complete 8-bit octets from (acc, nbits) directly into !strbuf, then continue encoding s[i..n).
-   * Keeps nbits strictly in 0..7 before every codeword append (max nb1 <= 37 << 60 -> zero overflow!).
+   * Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (self-tail-recursive for O(1)
+   * Wasm32 stack; drains bytes before each codeword so nbits stays strictly in 0..7 and nb1 <= 37 << 60).
    */
   // local
   /** @unique sb: !strbuf */
-  function huffDrainAndCont(s: string, i: bigint, n: bigint, codes: bigint[], lens: readonly bigint[], acc: bigint, nbits: bigint, sb: Strbuf): string {
-    if ((nbits < 8n)) {
-      return huffEncodeLoop(s, i, n, codes, lens, acc, nbits, sb);
-    } else {
+  function huffEncodeLoop(s: string, i: bigint, n: bigint, codes: bigint[], lens: readonly bigint[], acc: bigint, nbits: bigint, sb: Strbuf): string {
+    if ((nbits >= 8n)) {
       const rem = al_wrap((nbits - 8n));
       const oct = ((acc >> (rem & 63n)) & 255n);
       const acc1 = ((rem === 0n) ? 0n : (acc & al_wrap((al_wrap((1n << (rem & 63n))) - 1n))));
-      return huffDrainAndCont(s, i, n, codes, lens, acc1, rem, strbufPushByteBang(sb, oct));
-    }
-  }
-
-  /** Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (nbits strictly < 8 per byte). */
-  // local
-  /** @unique sb: !strbuf */
-  function huffEncodeLoop(s: string, i: bigint, n: bigint, codes: bigint[], lens: readonly bigint[], acc: bigint, nbits: bigint, sb: Strbuf): string {
-    if ((i >= n)) {
+      return huffEncodeLoop(s, i, n, codes, lens, acc1, rem, strbufPushByteBang(sb, oct));
+    } else if ((i >= n)) {
       if ((nbits === 0n)) {
         return strbufToStr(sb);
       } else {
@@ -466,7 +457,7 @@ export namespace acr_huff {
       const bl = al_at(lens, b);
       const acc1 = (al_wrap((acc << (bl & 63n))) | al_vec_ref(codes, b));
       const nb1 = al_wrap((nbits + bl));
-      return huffDrainAndCont(s, al_wrap((i + 1n)), n, codes, lens, acc1, nb1, sb);
+      return huffEncodeLoop(s, al_wrap((i + 1n)), n, codes, lens, acc1, nb1, sb);
     }
   }
 

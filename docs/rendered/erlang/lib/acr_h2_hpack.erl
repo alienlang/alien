@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 75 fns, 8 structs | 0 effectful]
+% [Alien pure view (erlang) | 73 fns, 8 structs | 0 effectful]
 -module(acr_h2_hpack).
 -export([acr_h2_preface/0, read_u24_be/2, read_u32_be/2, read_u31_be/2, parse_dec/1, fx_min/2, fx_max/2, acr_h2_encode_frame/4, validate_h2_frame/1, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, strip_data_padding/2, strip_headers_envelope/2, parse_settings_loop/4, acr_h2_hpack_int_encode/3, hpack_int_decode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, hpack_decode_block/2, acr_h2_default_max_body/0, acr_h2_max_conn_buffer/0, acr_h2_max_pending_ctl/0, acr_h2_max_ctl_frames/0, acr_h2_reader_window/0]).
 
@@ -891,7 +891,7 @@ huff_finish(Word, N, Out) ->
         false -> huff_finish((Word bsr 8), al_wrap((N - 1)), al_cons(bytes_byte(Word), Out))
     end.
 
-%% Encode full words without a temporary per input byte; the accumulator holds at most 61 bits.
+%% Encode full words without a temporary per input byte; keeps nbits <= 23 so nb1 <= 53 << 60 (never touches bit 60).
 % local
 % -spec huff_encode_loop(string(), integer(), integer(), list(integer()), list(integer()), integer(), integer(), list(string())) -> string().
 huff_encode_loop(S, I, N, Codes, Lens, Acc, Nbits, Out) ->
@@ -909,21 +909,37 @@ huff_encode_loop(S, I, N, Codes, Lens, Acc, Nbits, Out) ->
             Bl = al_at(Lens, B),
             Acc1 = (al_wrap((Acc bsl (Bl band 63))) bor al_at(Codes, B)),
             Nb1 = al_wrap((Nbits + Bl)),
-            case (Nb1 < 32) of
-                true -> huff_encode_loop(S, al_wrap((I + 1)), N, Codes, Lens, Acc1, Nb1, Out);
-                false ->
-                    Rem = al_wrap((Nb1 - 32)),
-                    Word = ((Acc1 bsr (Rem band 63)) band 4294967295),
+            case (Nb1 >= 32) of
+                true -> Rem = al_wrap((Nb1 - 32)),
+                Word = ((Acc1 bsr (Rem band 63)) band 4294967295),
+                huff_encode_loop(
+                    S,
+                    al_wrap((I + 1)),
+                    N,
+                    Codes,
+                    Lens,
+                    case (Rem =:= 0) of
+                        true -> 0;
+                        false -> (Acc1 band al_wrap((al_wrap((1 bsl (Rem band 63))) - 1)))
+                    end,
+                    Rem,
+                    al_cons(u32_be(Word), Out)
+                );
+                false -> case (Nb1 >= 24) of
+                    true -> Rem_1 = al_wrap((Nb1 - 16)),
+                    W16 = ((Acc1 bsr (Rem_1 band 63)) band 65535),
                     huff_encode_loop(
                         S,
                         al_wrap((I + 1)),
                         N,
                         Codes,
                         Lens,
-                        (Acc1 band al_wrap((al_wrap((1 bsl (Rem band 63))) - 1))),
-                        Rem,
-                        al_cons(u32_be(Word), Out)
-                    )
+                        (Acc1 band al_wrap((al_wrap((1 bsl (Rem_1 band 63))) - 1))),
+                        Rem_1,
+                        al_cons((bytes_byte((W16 bsr 8)) ++ bytes_byte((W16 band 255))), Out)
+                    );
+                    false -> huff_encode_loop(S, al_wrap((I + 1)), N, Codes, Lens, Acc1, Nb1, Out)
+                end
             end
     end.
 
@@ -1453,60 +1469,38 @@ hpack_decode_str(Ht, Block, Pos, Budget) ->
 hpack_field_budget(Used) ->
     al_wrap((al_wrap((acr_h2_max_header_list() - Used)) - 32)).
 
-%% Decode literal header field name+value (incremental, without-indexing, or never-indexed).
+%% Decode one literal header field name+value step without recursing back into hpack-decode-loop.
+%% Returns (values err-or-nil name val next-pos).
 % local
-% -spec hpack_decode_literal(hpackctx(), string(), integer(), integer(), boolean(), list({string(), string()}), integer()) -> hpdecres().
-hpack_decode_literal(Ctx, Block, Pos, PrefixBits, DoIndex, Acc, Used) ->
+% -spec hpack_decode_literal_step(hpackctx(), string(), integer(), integer(), integer()) -> {string() | nil, string(), string(), integer()}.
+hpack_decode_literal_step(Ctx, Block, Pos, PrefixBits, Used) ->
     Ht = hpackctx_huff(Ctx),
     case hpack_int_decode(Block, Pos, PrefixBits) of
-        {hpinterr, Detail} -> {hpdecerr, Detail};
+        {hpinterr, Detail} -> {values, Detail, "", "", Pos};
         {hpintok, NameIdx, P1} -> case (NameIdx > 0) of
             true ->
                 Entry = hpack_table_get(Ctx, NameIdx),
                 case (Entry =:= nil orelse Entry =:= []) of
-                    true -> {hpdecerr, "HPACK literal name index out of bounds"};
+                    true -> {values, "HPACK literal name index out of bounds", "", "", P1};
                     false ->
                         case hpack_decode_str(Ht, Block, P1, al_wrap((hpack_field_budget(Used) - al_len(al_car(Entry))))) of
-                            {hpackstrerr, Detail_1} -> {hpdecerr, Detail_1};
-                            {hpackstrok, Val, P2} -> hpack_decode_insert_emit(Ctx, Block, P2, al_car(Entry), Val, DoIndex, Acc, Used);
+                            {hpackstrerr, Detail_1} -> {values, Detail_1, "", "", P1};
+                            {hpackstrok, Val, P2} -> {values, nil, al_car(Entry), Val, P2};
                             _ -> nil
                         end
                 end;
             false ->
                 case hpack_decode_str(Ht, Block, P1, hpack_field_budget(Used)) of
-                    {hpackstrerr, Detail_2} -> {hpdecerr, Detail_2};
+                    {hpackstrerr, Detail_2} -> {values, Detail_2, "", "", P1};
                     {hpackstrok, Name, P2_1} -> case hpack_decode_str(Ht, Block, P2_1, al_wrap((hpack_field_budget(Used) - al_len(Name)))) of
-                        {hpackstrerr, Detail_3} -> {hpdecerr, Detail_3};
-                        {hpackstrok, Val_1, P3} -> hpack_decode_insert_emit(Ctx, Block, P3, Name, Val_1, DoIndex, Acc, Used);
+                        {hpackstrerr, Detail_3} -> {values, Detail_3, "", "", P2_1};
+                        {hpackstrok, Val_1, P3} -> {values, nil, Name, Val_1, P3};
                         _ -> nil
                     end;
                     _ -> nil
                 end
         end;
         _ -> nil
-    end.
-
-%% Check one decoded literal against the header list bound before any dynamic table insertion,
-%% then index it (when do-index) and append it.
-% local
-% -spec hpack_decode_insert_emit(hpackctx(), string(), integer(), string(), string(), boolean(), list({string(), string()}), integer()) -> hpdecres().
-hpack_decode_insert_emit(Ctx, Block, Pos, Name, Val, DoIndex, Acc, Used) ->
-    case (al_wrap((Used + hpack_entry_size(Name, Val))) > acr_h2_max_header_list()) of
-        true -> {hpdecerr, hpack_list_err()};
-        false ->
-            hpack_decode_emit(
-                case al_truthy(DoIndex) of
-                    true -> hpack_insert(Ctx, Name, Val);
-                    false -> Ctx
-                end,
-                Block,
-                Pos,
-                al_len(Block),
-                Name,
-                Val,
-                Acc,
-                Used
-            )
     end.
 
 %% Decoded header list bound (RFC 7541 Section 4.1 sizes: name + value + 32 per field). Indexed
@@ -1516,19 +1510,9 @@ hpack_decode_insert_emit(Ctx, Block, Pos, Name, Val, DoIndex, Acc, Used) ->
 acr_h2_max_header_list() ->
     65536.
 
-%% Append one decoded field, failing closed once the decoded header list exceeds its bound.
-% local
-% -spec hpack_decode_emit(hpackctx(), string(), integer(), integer(), string(), string(), list({string(), string()}), integer()) -> hpdecres().
-hpack_decode_emit(Ctx, Block, Pos, Blen, Name, Val, Acc, Used) ->
-    Used1 = al_wrap((Used + hpack_entry_size(Name, Val))),
-    case (Used1 > acr_h2_max_header_list()) of
-        true -> {hpdecerr, hpack_list_err()};
-        false -> hpack_decode_loop(Ctx, Block, Pos, Blen, -1, al_cons(al_cons(Name, Val), Acc), Used1)
-    end.
-
-%% Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, a bound
-%% on consecutive leading dynamic table size updates (upds-left: -1 after any field), and the
-%% acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+%% Decode an HPACK header block byte-by-byte in a single self-tail-recursive loop (O(1) Wasm32 stack), enforcing
+%% RFC 7541 rules, size update placement, a bound on consecutive leading dynamic table size updates (upds-left: -1
+%% after any field), and the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
 % local
 % -spec hpack_decode_loop(hpackctx(), string(), integer(), integer(), integer(), list({string(), string()}), integer()) -> hpdecres().
 hpack_decode_loop(Ctx, Block, Pos, Blen, UpdsLeft, Acc, Used) ->
@@ -1542,37 +1526,65 @@ hpack_decode_loop(Ctx, Block, Pos, Blen, UpdsLeft, Acc, Used) ->
                     {hpintok, Idx, P1} -> Entry = hpack_table_get(Ctx, Idx),
                     case (Entry =:= nil orelse Entry =:= []) of
                         true -> {hpdecerr, "HPACK indexed field out of bounds"};
-                        false -> hpack_decode_emit(Ctx, Block, P1, Blen, al_car(Entry), al_cdr(Entry), Acc, Used)
+                        false ->
+                            Used1 = al_wrap((Used + hpack_entry_size(al_car(Entry), al_cdr(Entry)))),
+                            case (Used1 > acr_h2_max_header_list()) of
+                                true -> {hpdecerr, hpack_list_err()};
+                                false -> hpack_decode_loop(Ctx, Block, P1, Blen, -1, al_cons(Entry, Acc), Used1)
+                            end
                     end;
                     _ -> nil
                 end;
-                false -> case (not ((B band 64) =:= 0)) of
-                    true -> hpack_decode_literal(Ctx, Block, Pos, 6, true, Acc, Used);
-                    false -> case (not ((B band 32) =:= 0)) of
-                        true -> case (UpdsLeft < 0) of
-                            true -> {hpdecerr, "HPACK dynamic table size update after header field"};
-                            false -> case (UpdsLeft =:= 0) of
-                                true -> {hpdecerr, "too many HPACK dynamic table size updates"};
-                                false -> case hpack_int_decode(Block, Pos, 5) of
-                                    {hpinterr, Detail_1} -> {hpdecerr, Detail_1};
-                                    {hpintok, Nsz, P1_1} -> case (Nsz > hpackctx_proto_max_size(Ctx)) of
-                                        true -> {hpdecerr, "HPACK dynamic table size update exceeds protocol max"};
-                                        false ->
-                                            hpack_decode_loop(
-                                                acr_h2_hpack_set_max_size(Ctx, Nsz),
-                                                Block,
-                                                P1_1,
-                                                Blen,
-                                                al_wrap((UpdsLeft - 1)),
-                                                Acc,
-                                                Used
-                                            )
-                                    end;
-                                    _ -> nil
-                                end
+                false -> case (((B band 64) =:= 0) andalso (not ((B band 32) =:= 0))) of
+                    true -> case (UpdsLeft < 0) of
+                        true -> {hpdecerr, "HPACK dynamic table size update after header field"};
+                        false -> case (UpdsLeft =:= 0) of
+                            true -> {hpdecerr, "too many HPACK dynamic table size updates"};
+                            false -> case hpack_int_decode(Block, Pos, 5) of
+                                {hpinterr, Detail_1} -> {hpdecerr, Detail_1};
+                                {hpintok, Nsz, P1_1} -> case (Nsz > hpackctx_proto_max_size(Ctx)) of
+                                    true -> {hpdecerr, "HPACK dynamic table size update exceeds protocol max"};
+                                    false ->
+                                        hpack_decode_loop(
+                                            acr_h2_hpack_set_max_size(Ctx, Nsz),
+                                            Block,
+                                            P1_1,
+                                            Blen,
+                                            al_wrap((UpdsLeft - 1)),
+                                            Acc,
+                                            Used
+                                        )
+                                end;
+                                _ -> nil
                             end
-                        end;
-                        false -> hpack_decode_literal(Ctx, Block, Pos, 4, nil, Acc, Used)
+                        end
+                    end;
+                    false -> DoIndex = (not ((B band 64) =:= 0)),
+                    Pbits = case (not ((B band 64) =:= 0)) of
+                        true -> 6;
+                        false -> 4
+                    end,
+                    {values, Err, Name, Val, P2} = hpack_decode_literal_step(Ctx, Block, Pos, Pbits, Used),
+                    case (not (Err =:= nil orelse Err =:= [])) of
+                        true -> {hpdecerr, Err};
+                        false ->
+                            Used1_1 = al_wrap((Used + hpack_entry_size(Name, Val))),
+                            case (Used1_1 > acr_h2_max_header_list()) of
+                                true -> {hpdecerr, hpack_list_err()};
+                                false ->
+                                    hpack_decode_loop(
+                                        case al_truthy(DoIndex) of
+                                            true -> hpack_insert(Ctx, Name, Val);
+                                            false -> Ctx
+                                        end,
+                                        Block,
+                                        P2,
+                                        Blen,
+                                        -1,
+                                        al_cons(al_cons(Name, Val), Acc),
+                                        Used1_1
+                                    )
+                            end
                     end
                 end
             end

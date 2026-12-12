@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4362,13 +4362,12 @@ fn xa_be_x64_lv_sext_store_sub(w: Val, dst: Val, src: Val, o0: Val) -> Val {
     }
 }
 
-/// Drop `(145 w dst src)` (`movsx` with `dst != src`) right before a narrow store consuming `dst` when `dst` dies.
+/// Drop `(145 w dst src)` (`movsx`, including `dst == src`) right before a narrow store consuming `dst` when `dst` dies.
 pub fn xa_be_x64_lv_fold_sext_store(ins: Val, rem: Val, o0: Val, l0: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
     let w = nth(1, ins);
     let dst = nth(2, ins);
     let src = nth(3, ins);
     if (((w == 8) || (w == 16) || (w == 32)) &&
-        (!(dst == src)) &&
         (!(dst == 4)) &&
         (!(dst == 5)) &&
         (!(src == 4)) &&
@@ -5152,8 +5151,93 @@ pub fn xa_be_x64_lv_sink_setcc_cold(ir_list: Val, cold_first: Val, lbl_to_bid: V
     }
 }
 
+/// Scan up to `steps` non-flag-reading ops past a zeroed reg `r` (`mov r, 0` / `xor r, r`) for `(28 r r); (5 "e"/"ne" L)`
+/// when `r` is unmodified in between and flags die after the branch. Returns `(list rev-mid post-live tail-out tail-lives)`.
+// local
+fn xa_be_x64_lv_ztest_ok_p(x: Val, r_bit: Val) -> Val {
+    let op = head(x);
+    if al_truthy(&({
+            match op {
+                1 | 2 | 3 | 4 | 11 | 12 | 14 | 27 | 34 | 35 | 36 => {
+                    true
+                }
+                _ => {
+                    None
+                }
+            }
+        })) {
+        {
+            let rw = xa_be_x64_lv_emg_rw_mask(x, 1);
+            ((rw >= 0) && ((rw & r_bit) == 0))
+        }
+    } else {
+        None
+    }
+}
+
+// local
+fn xa_be_x64_lv_ztest_scan(r: Val, r_bit: Val, xs: Val, ls: Val, steps: i64, mid_rev: Val) -> Val {
+    if (xs.is_none() || tail(xs).is_none()) {
+        None
+    } else {
+        let x = head(xs);
+        let x1 = head(tail(xs));
+        let l1 = head(tail(ls));
+        if ((head(x) == 28) &&
+            (nth(1, x) == r) &&
+            (nth(2, x) == r) &&
+            ((head(x1) == 5) || (head(x1) == 6)) &&
+            ((nth(1, x1) == "ne") || (nth(1, x1) == "e")) &&
+            ((l1 & 65536) == 0)) {
+            let rep = (if (nth(1, x1) == "ne") { mid_rev } else { cons(vec![7, nth(2, x1)], mid_rev) });
+            vec![rep, l1, tail(tail(xs)), tail(tail(ls))]
+        } else if (steps <= 0) {
+            None
+        } else if al_truthy(&(xa_be_x64_lv_ztest_ok_p(x, r_bit))) {
+            xa_be_x64_lv_ztest_scan(r, r_bit, tail(xs), tail(ls), al_wrap((steps - 1)), cons(x, mid_rev))
+        } else {
+            None
+        }
+    }
+}
+
+// local
+fn xa_be_x64_lv_fold_zero_test(ins: Val, rem: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
+    let r = nth(1, ins);
+    if ((r == 4) || (r == 5)) {
+        None
+    } else {
+        let hit = xa_be_x64_lv_ztest_scan(r, al_wrap((1 << (r & 63))), out, out_lives, 6, None);
+        if hit.is_none() {
+            None
+        } else {
+            let res = xa_be_x64_lv_prepend_rewritten(
+                nth(0, hit),
+                nth(1, hit),
+                nth(2, hit),
+                nth(3, hit),
+                lbl_to_bid,
+                live_in_m,
+                call_arity_m,
+                ret_mask
+            );
+            let nlive = nth(0, res);
+            let nout = nth(1, res);
+            let nlives = nth(2, res);
+            let r_live = (!((nlive & al_wrap((1 << (r & 63)))) == 0));
+            let drop_ok = ((!al_truthy(&(r_live))) && ((head(ins) == 4) || ((nlive & 65536) == 0)));
+            if (!al_truthy(&(drop_ok))) {
+                let nl2 = xa_be_x64_lv_step(ins, nlive, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
+                vec![rem, nl2, cons(ins, nout), cons(nlive, nlives)]
+            } else {
+                vec![rem, nlive, nout, nlives]
+            }
+        }
+    }
+}
+
 /// Dispatch extra per-opcode backward liveness folds (emergency-scratch elimination, block-local raw slot promotion,
-/// imm ALU/store, narrow unscaling, distributive `shl`, and dead `movsx` before narrow store).
+/// imm ALU/store, zero-reg test-branch fold, narrow unscaling, distributive `shl`, and dead `movsx` before narrow store).
 pub fn xa_be_x64_lv_rw_extra(ins: Val, op: Val, rem: Val, o0: Val, o0_op: Val, l0: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val, local_slot_m: Val) -> Val {
     match op {
         3 => {
@@ -5170,7 +5254,23 @@ pub fn xa_be_x64_lv_rw_extra(ins: Val, op: Val, rem: Val, o0: Val, o0_op: Val, l
             }
         }
         4 => {
-            xa_be_x64_lv_fold_imm_alu(ins, rem, o0, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+            let zt = if (nth(2, ins) == 0) {
+                xa_be_x64_lv_fold_zero_test(ins, rem, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+            } else {
+                None
+            };
+            if (!zt.is_none()) {
+                zt
+            } else {
+                xa_be_x64_lv_fold_imm_alu(ins, rem, o0, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+            }
+        }
+        27 | 163 => {
+            if (nth(1, ins) == nth(2, ins)) {
+                xa_be_x64_lv_fold_zero_test(ins, rem, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+            } else {
+                None
+            }
         }
         38 | 40 | 42 | 120 | 135 | 245 | 246 | 247 => {
             xa_be_x64_lv_unscale_narrow(ins, rem, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)

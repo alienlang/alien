@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 75 fns, 8 structs | 0 effectful]
+// [Alien pure view (ts) | 73 fns, 8 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -840,7 +840,7 @@ export namespace acr_h2_hpack {
     }
   }
 
-  /** Encode full words without a temporary per input byte; the accumulator holds at most 61 bits. */
+  /** Encode full words without a temporary per input byte; keeps nbits <= 23 so nb1 <= 53 << 60 (never touches bit 60). */
   // local
   function huffEncodeLoop(s: string, i: bigint, n: bigint, codes: bigint[], lens: readonly bigint[], acc: bigint, nbits: bigint, out: readonly string[]): string {
     if ((i >= n)) {
@@ -857,12 +857,16 @@ export namespace acr_h2_hpack {
       const bl = al_at(lens, b);
       const acc1 = (al_wrap((acc << (bl & 63n))) | al_vec_ref(codes, b));
       const nb1 = al_wrap((nbits + bl));
-      if ((nb1 < 32n)) {
-        return huffEncodeLoop(s, al_wrap((i + 1n)), n, codes, lens, acc1, nb1, out);
-      } else {
+      if ((nb1 >= 32n)) {
         const rem = al_wrap((nb1 - 32n));
         const word = ((acc1 >> (rem & 63n)) & 4294967295n);
-        return huffEncodeLoop(s, al_wrap((i + 1n)), n, codes, lens, (acc1 & al_wrap((al_wrap((1n << (rem & 63n))) - 1n))), rem, cons(u32Be(word), out));
+        return huffEncodeLoop(s, al_wrap((i + 1n)), n, codes, lens, ((rem === 0n) ? 0n : (acc1 & al_wrap((al_wrap((1n << (rem & 63n))) - 1n)))), rem, cons(u32Be(word), out));
+      } else if ((nb1 >= 24n)) {
+        const rem = al_wrap((nb1 - 16n));
+        const w16 = ((acc1 >> (rem & 63n)) & 65535n);
+        return huffEncodeLoop(s, al_wrap((i + 1n)), n, codes, lens, (acc1 & al_wrap((al_wrap((1n << (rem & 63n))) - 1n))), rem, cons((bytesByte((w16 >> 8n)) + bytesByte((w16 & 255n))), out));
+      } else {
+        return huffEncodeLoop(s, al_wrap((i + 1n)), n, codes, lens, acc1, nb1, out);
       }
     }
   }
@@ -1238,14 +1242,17 @@ export namespace acr_h2_hpack {
     return al_wrap((al_wrap((acrH2MaxHeaderList() - used)) - 32n));
   }
 
-  /** Decode literal header field name+value (incremental, without-indexing, or never-indexed). */
+  /**
+   * Decode one literal header field name+value step without recursing back into hpack-decode-loop.
+   * Returns (values err-or-nil name val next-pos).
+   */
   // local
-  function hpackDecodeLiteral(ctx: HpackCtx, block: string, pos: bigint, prefixBits: bigint, doIndex: boolean, acc: readonly [string, string][], used: bigint): HpDecRes {
+  function hpackDecodeLiteralStep(ctx: HpackCtx, block: string, pos: bigint, prefixBits: bigint, used: bigint): [string | null, string, string, bigint] {
     const ht = hpackctxHuff(ctx);
     const __xar_m = hpackIntDecode(block, pos, prefixBits);
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HpIntErr")) {
       const detail = __xar_m.detail;
-      return HpDecErr(detail);
+      return [detail, "", "", pos];
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HpIntOk")) {
       const nameIdx = __xar_m.val;
@@ -1253,17 +1260,17 @@ export namespace acr_h2_hpack {
       if ((nameIdx > 0n)) {
         const entry = hpackTableGet(ctx, nameIdx);
         if ((entry === null)) {
-          return HpDecErr("HPACK literal name index out of bounds");
+          return ["HPACK literal name index out of bounds", "", "", p1];
         } else {
           const __xar_m_2 = hpackDecodeStr(ht, block, p1, al_wrap((hpackFieldBudget(used) - al_len(head(entry)))));
           if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "HpackStrErr")) {
             const detail = __xar_m_2.detail;
-            return HpDecErr(detail);
+            return [detail, "", "", p1];
           }
           if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "HpackStrOk")) {
             const val = __xar_m_2.val;
             const p2 = __xar_m_2.nextPos;
-            return hpackDecodeInsertEmit(ctx, block, p2, head(entry), val, doIndex, acc, used);
+            return [null, head(entry), val, p2];
           }
           return null;
         }
@@ -1271,7 +1278,7 @@ export namespace acr_h2_hpack {
         const __xar_m_2 = hpackDecodeStr(ht, block, p1, hpackFieldBudget(used));
         if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "HpackStrErr")) {
           const detail = __xar_m_2.detail;
-          return HpDecErr(detail);
+          return [detail, "", "", p1];
         }
         if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "HpackStrOk")) {
           const name = __xar_m_2.val;
@@ -1279,12 +1286,12 @@ export namespace acr_h2_hpack {
           const __xar_m_3 = hpackDecodeStr(ht, block, p2, al_wrap((hpackFieldBudget(used) - al_len(name))));
           if ((__xar_m_3 !== null && typeof __xar_m_3 === "object" && __xar_m_3.tag === "HpackStrErr")) {
             const detail = __xar_m_3.detail;
-            return HpDecErr(detail);
+            return [detail, "", "", p2];
           }
           if ((__xar_m_3 !== null && typeof __xar_m_3 === "object" && __xar_m_3.tag === "HpackStrOk")) {
             const val = __xar_m_3.val;
             const p3 = __xar_m_3.nextPos;
-            return hpackDecodeInsertEmit(ctx, block, p3, name, val, doIndex, acc, used);
+            return [null, name, val, p3];
           }
           return null;
         }
@@ -1292,19 +1299,6 @@ export namespace acr_h2_hpack {
       }
     }
     return null;
-  }
-
-  /**
-   * Check one decoded literal against the header list bound before any dynamic table insertion,
-   * then index it (when do-index) and append it.
-   */
-  // local
-  function hpackDecodeInsertEmit(ctx: HpackCtx, block: string, pos: bigint, name: string, val: string, doIndex: boolean, acc: readonly [string, string][], used: bigint): HpDecRes {
-    if ((al_wrap((used + hpackEntrySize(name, val))) > acrH2MaxHeaderList())) {
-      return HpDecErr(hpackListErr());
-    } else {
-      return hpackDecodeEmit((al_truthy(doIndex) ? hpackInsert(ctx, name, val) : ctx), block, pos, al_len(block), name, val, acc, used);
-    }
   }
 
   /**
@@ -1316,21 +1310,10 @@ export namespace acr_h2_hpack {
     return 65536n;
   }
 
-  /** Append one decoded field, failing closed once the decoded header list exceeds its bound. */
-  // local
-  function hpackDecodeEmit(ctx: HpackCtx, block: string, pos: bigint, blen: bigint, name: string, val: string, acc: readonly [string, string][], used: bigint): HpDecRes {
-    const used1 = al_wrap((used + hpackEntrySize(name, val)));
-    if ((used1 > acrH2MaxHeaderList())) {
-      return HpDecErr(hpackListErr());
-    } else {
-      return hpackDecodeLoop(ctx, block, pos, blen, -1n, cons(cons(name, val), acc), used1);
-    }
-  }
-
   /**
-   * Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, a bound
-   * on consecutive leading dynamic table size updates (upds-left: -1 after any field), and the
-   * acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+   * Decode an HPACK header block byte-by-byte in a single self-tail-recursive loop (O(1) Wasm32 stack), enforcing
+   * RFC 7541 rules, size update placement, a bound on consecutive leading dynamic table size updates (upds-left: -1
+   * after any field), and the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
    */
   // local
   function hpackDecodeLoop(ctx: HpackCtx, block: string, pos: bigint, blen: bigint, updsLeft: bigint, acc: readonly [string, string][], used: bigint): HpDecRes {
@@ -1351,13 +1334,16 @@ export namespace acr_h2_hpack {
           if ((entry === null)) {
             return HpDecErr("HPACK indexed field out of bounds");
           } else {
-            return hpackDecodeEmit(ctx, block, p1, blen, head(entry), tail(entry), acc, used);
+            const used1 = al_wrap((used + hpackEntrySize(head(entry), tail(entry))));
+            if ((used1 > acrH2MaxHeaderList())) {
+              return HpDecErr(hpackListErr());
+            } else {
+              return hpackDecodeLoop(ctx, block, p1, blen, -1n, cons(entry, acc), used1);
+            }
           }
         }
         return null;
-      } else if ((!((b & 64n) === 0n))) {
-        return hpackDecodeLiteral(ctx, block, pos, 6n, true, acc, used);
-      } else if ((!((b & 32n) === 0n))) {
+      } else if ((((b & 64n) === 0n) && (!((b & 32n) === 0n)))) {
         if ((updsLeft < 0n)) {
           return HpDecErr("HPACK dynamic table size update after header field");
         } else if ((updsLeft === 0n)) {
@@ -1380,7 +1366,19 @@ export namespace acr_h2_hpack {
           return null;
         }
       } else {
-        return hpackDecodeLiteral(ctx, block, pos, 4n, null, acc, used);
+        const doIndex = al_bool((!((b & 64n) === 0n)));
+        const pbits = ((!((b & 64n) === 0n)) ? 6n : 4n);
+        const [err, name, val, p2]: [string | null, string, string, bigint] = hpackDecodeLiteralStep(ctx, block, pos, pbits, used);
+        if ((!(err === null))) {
+          return HpDecErr(err);
+        } else {
+          const used1 = al_wrap((used + hpackEntrySize(name, val)));
+          if ((used1 > acrH2MaxHeaderList())) {
+            return HpDecErr(hpackListErr());
+          } else {
+            return hpackDecodeLoop((al_truthy(doIndex) ? hpackInsert(ctx, name, val) : ctx), block, p2, blen, -1n, cons(cons(name, val), acc), used1);
+          }
+        }
       }
     }
   }
