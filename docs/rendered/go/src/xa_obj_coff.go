@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 154 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 156 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2988,8 +2988,9 @@ func xaBeX64LeafR11DeadP(xs any, r any, tails any, seen any) any {
 	return xaBeX64LeafR11DeadWl([]any{xs}, r, tails, seen)
 }
 
-// Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
-func xaBeX64LeafCompileClone(lfn any, flbl any, cSym any, params any, retTy any, win64P any, td any) any {
+// Compile an unboxed, untagged, or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+// When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `test r, 7`).
+func xaBeX64LeafCompileCloneOpts(lfn any, flbl any, cSym any, params any, retTy any, win64P any, td any, untagP any) any {
 	raTgt := func() any { if alTruthy(win64P) { return xaBeX64LeafRaTgtWin64() }; return xaBeX64LeafRaTgtSysv() }()
 	fm := alPut(map[any]any{}, xaAirFnName(lfn), []any{flbl, ""})
 	cr := xaBeX64CompileFnRaSvTdNhr(
@@ -3019,17 +3020,28 @@ func xaBeX64LeafCompileClone(lfn any, flbl any, cSym any, params any, retTy any,
 				flbl,
 				alCat(".Lleaf_", cSym),
 				alCat(".Llf_", alCat(cSym, "_")),
-				xaBeX64LeafFixRegsTd(
-					params,
-					func() any { if alTruthy(win64P) { return []any{1, 2, 8, 9} }; return []any{7, 6, 2, 1, 8, 9} }(),
-					0,
-					nil,
-				),
+				func() any {
+					if alTruthy(untagP) {
+						return nil
+					} else {
+						return xaBeX64LeafFixRegsTd(
+							params,
+							func() any { if alTruthy(win64P) { return []any{1, 2, 8, 9} }; return []any{7, 6, 2, 1, 8, 9} }(),
+							0,
+							nil,
+						)
+					}
+				}(),
 				retTy,
 				win64P,
 			)
 		}
 	}
+}
+
+// Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+func xaBeX64LeafCompileClone(lfn any, flbl any, cSym any, params any, retTy any, win64P any, td any) any {
+	return xaBeX64LeafCompileCloneOpts(lfn, flbl, cSym, params, retTy, win64P, td, nil)
 }
 
 // AAPCS64 volatile-only RA target for compiling register-only `f64` leaf clones (zero x18..x30 or d8..d15).
@@ -3112,8 +3124,9 @@ func xaBeA64LeafRaTgt() any {
 	)
 }
 
-// Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
-func xaBeA64LeafCompileClone(lfn any, flbl any, cSym any, ps any, rt any) any {
+// Compile an unboxed or untagged AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+// When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `tst xN, #7`).
+func xaBeA64LeafCompileCloneOpts(lfn any, flbl any, cSym any, ps any, rt any, untagP any) any {
 	fm := alPut(map[any]any{}, xaAirFnName(lfn), []any{flbl, ""})
 	cr := xaBeA64CompileFnWithTgtSvNhr(
 		lfn,
@@ -3136,9 +3149,22 @@ func xaBeA64LeafCompileClone(lfn any, flbl any, cSym any, ps any, rt any) any {
 		if (!(xaCmodXcmdata(cmOut) == nil)) {
 			return nil
 		} else {
-			return xaBeA64LeafCloneFp(ir, flbl, cSym, xaBeA64LeafFixRegs(ps, 0, nil), alHead(rc), alTail(rc), rt)
+			return xaBeA64LeafCloneFp(
+				ir,
+				flbl,
+				cSym,
+				func() any { if alTruthy(untagP) { return nil }; return xaBeA64LeafFixRegs(ps, 0, nil) }(),
+				alHead(rc),
+				alTail(rc),
+				rt,
+			)
 		}
 	}
+}
+
+// Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+func xaBeA64LeafCompileClone(lfn any, flbl any, cSym any, ps any, rt any) any {
+	return xaBeA64LeafCompileCloneOpts(lfn, flbl, cSym, ps, rt, nil)
 }
 
 // True when every FFI parameter in `params` is a 61-bit range-checked `i64`/`int`.
@@ -3400,18 +3426,16 @@ func xaBeLeafUtCmpBound(cn any, wantT any, fdef any, pAl any) any {
 			rx := xaBeLeafUtRoot(xaAirVOpArg1(nth(0, as)), fdef, pAl, 12)
 			if ((q == nil) || (q < -1000000000) || (q > 1000000000)) {
 				return nil
+			} else if ((alTruthy(wantT) && alEqual(op, "l.lt")) || ((!alTruthy(wantT)) && alEqual(op, "l.ge"))) {
+				return []any{rx, alSym("hi"), (q - 1)}
+			} else if ((alTruthy(wantT) && alEqual(op, "l.le")) || ((!alTruthy(wantT)) && alEqual(op, "l.gt"))) {
+				return []any{rx, alSym("hi"), q}
+			} else if ((alTruthy(wantT) && alEqual(op, "l.gt")) || ((!alTruthy(wantT)) && alEqual(op, "l.le"))) {
+				return []any{rx, alSym("lo"), (q + 1)}
+			} else if ((alTruthy(wantT) && alEqual(op, "l.ge")) || ((!alTruthy(wantT)) && alEqual(op, "l.lt"))) {
+				return []any{rx, alSym("lo"), q}
 			} else {
-				if ((alTruthy(wantT) && alEqual(op, "l.lt")) || ((!alTruthy(wantT)) && alEqual(op, "l.ge"))) {
-					return []any{rx, alSym("hi"), (q - 1)}
-				} else if ((alTruthy(wantT) && alEqual(op, "l.le")) || ((!alTruthy(wantT)) && alEqual(op, "l.gt"))) {
-					return []any{rx, alSym("hi"), q}
-				} else if ((alTruthy(wantT) && alEqual(op, "l.gt")) || ((!alTruthy(wantT)) && alEqual(op, "l.le"))) {
-					return []any{rx, alSym("lo"), (q + 1)}
-				} else if ((alTruthy(wantT) && alEqual(op, "l.ge")) || ((!alTruthy(wantT)) && alEqual(op, "l.lt"))) {
-					return []any{rx, alSym("lo"), q}
-				} else {
-					return nil
-				}
+				return nil
 			}
 		}
 	}
@@ -4450,7 +4474,7 @@ func xaBeX64LeafUntagCloneTry(d any, flbl any, idx any, td any) any {
 		if (lfn == nil) {
 			return nil
 		} else {
-			return xaBeX64LeafCompileClone(lfn, flbl, cSym, params, "void", nil, td)
+			return xaBeX64LeafCompileCloneOpts(lfn, flbl, cSym, params, "void", nil, td, true)
 		}
 	} else {
 		return nil
@@ -4470,7 +4494,7 @@ func xaBeA64LeafUntagCloneTry(d any, flbl any, idx any) any {
 		if (lfn == nil) {
 			return nil
 		} else {
-			return xaBeA64LeafCompileClone(lfn, flbl, cSym, params, "void")
+			return xaBeA64LeafCompileCloneOpts(lfn, flbl, cSym, params, "void", true)
 		}
 	} else {
 		return nil

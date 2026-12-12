@@ -10613,8 +10613,9 @@
 (def xa-be-x64-leaf-r11-dead-p (xs r tails seen)
   (xa-be-x64-leaf-r11-dead-wl (list xs) r tails seen))
 
-;; Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
-(def xa-be-x64-leaf-compile-clone (lfn flbl c-sym params ret-ty win64-p td)
+;; Compile an unboxed, untagged, or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+;; When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `test r, 7`).
+(def xa-be-x64-leaf-compile-clone-opts (lfn flbl c-sym params ret-ty win64-p td untag-p)
   (let* ((ra-tgt (if win64-p (xa-be-x64-leaf-ra-tgt-win64) (xa-be-x64-leaf-ra-tgt-sysv)))
          (fm (put (map) (xa-air-fn-name lfn) (list flbl "")))
          (cr (xa-be-x64-compile-fn-ra-sv-td-nhr lfn fm (map) (xa-cmod-new) nil t ra-tgt (map) td nil nil)))
@@ -10626,8 +10627,12 @@
         (if (not (null (xa-cmod-xcmdata cm-out)))
           nil
           (xa-be-x64-leaf-clone-ir-opts ir flbl (cat ".Lleaf_" c-sym) (cat ".Llf_" (cat c-sym "_"))
-            (xa-be-x64-leaf-fix-regs-td params (if win64-p '(1 2 8 9) '(7 6 2 1 8 9)) 0 nil)
+            (if untag-p nil (xa-be-x64-leaf-fix-regs-td params (if win64-p '(1 2 8 9) '(7 6 2 1 8 9)) 0 nil))
             ret-ty win64-p))))))
+
+;; Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+(def xa-be-x64-leaf-compile-clone (lfn flbl c-sym params ret-ty win64-p td)
+  (xa-be-x64-leaf-compile-clone-opts lfn flbl c-sym params ret-ty win64-p td nil))
 
 ;; AAPCS64 volatile-only RA target for compiling register-only `f64` leaf clones (zero x18..x30 or d8..d15).
 (def xa-be-a64-leaf-ra-tgt ()
@@ -10645,8 +10650,9 @@
     (list "x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7")
     (list "x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7")))
 
-;; Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
-(def xa-be-a64-leaf-compile-clone (lfn flbl c-sym ps rt)
+;; Compile an unboxed or untagged AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+;; When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `tst xN, #7`).
+(def xa-be-a64-leaf-compile-clone-opts (lfn flbl c-sym ps rt untag-p)
   (let* ((fm (put (map) (xa-air-fn-name lfn) (list flbl "")))
          (cr (xa-be-a64-compile-fn-with-tgt-sv-nhr lfn fm (map) (xa-cmod-new) nil t (xa-be-a64-leaf-ra-tgt) (map) nil)))
     (if (xa-air-err-p cr)
@@ -10657,7 +10663,11 @@
              (rc (xa-be-leaf-count-regs ps 0 0)))
         (if (not (null (xa-cmod-xcmdata cm-out)))
           nil
-          (xa-be-a64-leaf-clone-fp ir flbl c-sym (xa-be-a64-leaf-fix-regs ps 0 nil) (car rc) (cdr rc) rt))))))
+          (xa-be-a64-leaf-clone-fp ir flbl c-sym (if untag-p nil (xa-be-a64-leaf-fix-regs ps 0 nil)) (car rc) (cdr rc) rt))))))
+
+;; Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+(def xa-be-a64-leaf-compile-clone (lfn flbl c-sym ps rt)
+  (xa-be-a64-leaf-compile-clone-opts lfn flbl c-sym ps rt nil))
 
 ;;; ============================================================================
 ;;; Untagged Pure-Fixnum Scalar Leaf Specialization (`xa-be-leaf-untag-air`)
@@ -10794,19 +10804,19 @@
   (let ((ci (get fdef cn)))
     (if (null ci)
       nil
-      (let* ((op (str (xa-air-inst-op ci))) (as (xa-air-inst-args ci)))
+      (let* ((op (str (xa-air-inst-op ci)))
+             (as (xa-air-inst-args ci)))
         (if (not (and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)))
           nil
           (let ((q (xa-be-leaf-ut-div8 (xa-air-v-op-arg1 (nth 1 as))))
                 (rx (xa-be-leaf-ut-root (xa-air-v-op-arg1 (nth 0 as)) fdef p-al 12)))
-            (if (or (null q) (< q -1000000000) (> q 1000000000))
-              nil
-              (cond
-                ((or (and want-t (equal op "l.lt")) (and (not want-t) (equal op "l.ge"))) (list rx 'hi (- q 1)))
-                ((or (and want-t (equal op "l.le")) (and (not want-t) (equal op "l.gt"))) (list rx 'hi q))
-                ((or (and want-t (equal op "l.gt")) (and (not want-t) (equal op "l.le"))) (list rx 'lo (+ q 1)))
-                ((or (and want-t (equal op "l.ge")) (and (not want-t) (equal op "l.lt"))) (list rx 'lo q))
-                (t nil)))))))))
+            (cond
+              ((or (null q) (< q -1000000000) (> q 1000000000)) nil)
+              ((or (and want-t (equal op "l.lt")) (and (not want-t) (equal op "l.ge"))) (list rx 'hi (- q 1)))
+              ((or (and want-t (equal op "l.le")) (and (not want-t) (equal op "l.gt"))) (list rx 'hi q))
+              ((or (and want-t (equal op "l.gt")) (and (not want-t) (equal op "l.le"))) (list rx 'lo (+ q 1)))
+              ((or (and want-t (equal op "l.ge")) (and (not want-t) (equal op "l.lt"))) (list rx 'lo q))
+              (t nil))))))))
 
 ;; Evaluate interval `[lo, hi]` for single-block pure linear DAG rooted at `root-v` with `rx in [xlo, xhi]`.
 ;; Verifies every node has zero uses outside the DAG + `root-v` and stays in `[-10^15, 10^15]`. Returns node-map or nil.
@@ -11283,7 +11293,7 @@
              (equal (string-downcase (str (xa-air-fn-name (car hit))))
                (string-downcase (str (xa-ffi-exp-alien-fn d)))))
       (let ((lfn (xa-be-leaf-untag-air (car hit) params ret-ty)))
-        (if (null lfn) nil (xa-be-x64-leaf-compile-clone lfn flbl c-sym params "void" nil td)))
+        (if (null lfn) nil (xa-be-x64-leaf-compile-clone-opts lfn flbl c-sym params "void" nil td t)))
       nil)))
 
 ;; Try compiling an untagged AArch64 leaf clone (no `lsl #3` on args, no `asr #3` on return); returns MIR or nil.
@@ -11294,7 +11304,7 @@
              (equal (string-downcase (str (xa-air-fn-name (car hit))))
                (string-downcase (str (xa-ffi-exp-alien-fn d)))))
       (let ((lfn (xa-be-leaf-untag-air (car hit) params ret-ty)))
-        (if (null lfn) nil (xa-be-a64-leaf-compile-clone lfn flbl c-sym params "void")))
+        (if (null lfn) nil (xa-be-a64-leaf-compile-clone-opts lfn flbl c-sym params "void" t)))
       nil)))
 
 

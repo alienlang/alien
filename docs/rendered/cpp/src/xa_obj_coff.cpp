@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 154 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 156 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3867,8 +3867,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   return xa_be_x64_leaf_r11_dead_wl(al_list(xs), r, tails, seen);
 }
 
-/// Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
-[[nodiscard]] AlVal xa_be_x64_leaf_compile_clone(auto lfn, auto flbl, auto c_sym, auto params, auto ret_ty, auto win64_p, auto td) {
+/// Compile an unboxed, untagged, or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+/// When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `test r, 7`).
+[[nodiscard]] AlVal xa_be_x64_leaf_compile_clone_opts(auto lfn, auto flbl, auto c_sym, auto params, auto ret_ty, auto win64_p, auto td, auto untag_p) {
   const auto ra_tgt = al_if(al_truthy(win64_p), [&]() { return xa_be_x64_leaf_ra_tgt_win64(); }, [&]() { return xa_be_x64_leaf_ra_tgt_sysv(); });
   const auto fm = al_put(AlMap{}, xa_air_fn_name(lfn), al_list(flbl, ""));
   const auto cr = xa_be_x64_compile_fn_ra_sv_td_nhr(
@@ -3898,17 +3899,37 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         flbl,
         al_cat(".Lleaf_", c_sym),
         al_cat(".Llf_", al_cat(c_sym, "_")),
-        xa_be_x64_leaf_fix_regs_td(
-          params,
-          al_if(al_truthy(win64_p), [&]() { return sexp(int64_t{1}, int64_t{2}, int64_t{8}, int64_t{9}); }, [&]() { return sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9}); }),
-          int64_t{0},
-          nullptr
-        ),
+        [&]() -> AlVal {
+          if (al_truthy(untag_p)) {
+            return nullptr;
+          } else {
+            return xa_be_x64_leaf_fix_regs_td(
+              params,
+              al_if(al_truthy(win64_p), [&]() { return sexp(int64_t{1}, int64_t{2}, int64_t{8}, int64_t{9}); }, [&]() { return sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9}); }),
+              int64_t{0},
+              nullptr
+            );
+          }
+        }(),
         ret_ty,
         win64_p
       );
     }
   }
+}
+
+/// Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+[[nodiscard]] AlVal xa_be_x64_leaf_compile_clone(auto lfn, auto flbl, auto c_sym, auto params, auto ret_ty, auto win64_p, auto td) {
+  return xa_be_x64_leaf_compile_clone_opts(
+    lfn,
+    flbl,
+    c_sym,
+    params,
+    ret_ty,
+    win64_p,
+    td,
+    nullptr
+  );
 }
 
 /// AAPCS64 volatile-only RA target for compiling register-only `f64` leaf clones (zero x18..x30 or d8..d15).
@@ -3991,8 +4012,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
-[[nodiscard]] AlVal xa_be_a64_leaf_compile_clone(auto lfn, auto flbl, auto c_sym, auto ps, auto rt) {
+/// Compile an unboxed or untagged AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+/// When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `tst xN, #7`).
+[[nodiscard]] AlVal xa_be_a64_leaf_compile_clone_opts(auto lfn, auto flbl, auto c_sym, auto ps, auto rt, auto untag_p) {
   const auto fm = al_put(AlMap{}, xa_air_fn_name(lfn), al_list(flbl, ""));
   const auto cr = xa_be_a64_compile_fn_with_tgt_sv_nhr(
     lfn,
@@ -4019,13 +4041,18 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         ir,
         flbl,
         c_sym,
-        xa_be_a64_leaf_fix_regs(ps, int64_t{0}, nullptr),
+        al_if(al_truthy(untag_p), [&]() { return nullptr; }, [&]() { return xa_be_a64_leaf_fix_regs(ps, int64_t{0}, nullptr); }),
         al_head(rc),
         al_tail(rc),
         rt
       );
     }
   }
+}
+
+/// Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+[[nodiscard]] AlVal xa_be_a64_leaf_compile_clone(auto lfn, auto flbl, auto c_sym, auto ps, auto rt) {
+  return xa_be_a64_leaf_compile_clone_opts(lfn, flbl, c_sym, ps, rt, nullptr);
 }
 
 /// True when every FFI parameter in `params` is a 61-bit range-checked `i64`/`int`.
@@ -4301,22 +4328,20 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       const auto rx = xa_be_leaf_ut_root(xa_air_v_op_arg1(al_nth(int64_t{0}, as)), fdef, p_al, int64_t{12});
       if (al_is_null(q) || (q < int64_t{-1000000000}) || (q > int64_t{1000000000})) {
         return nullptr;
+      } else if ((al_truthy(want_t) && al_equal(op, "l.lt")) ||
+        ((!al_truthy(want_t)) && al_equal(op, "l.ge"))) {
+        return al_list(rx, al_sym("hi"), (q - int64_t{1}));
+      } else if ((al_truthy(want_t) && al_equal(op, "l.le")) ||
+        ((!al_truthy(want_t)) && al_equal(op, "l.gt"))) {
+        return al_list(rx, al_sym("hi"), q);
+      } else if ((al_truthy(want_t) && al_equal(op, "l.gt")) ||
+        ((!al_truthy(want_t)) && al_equal(op, "l.le"))) {
+        return al_list(rx, al_sym("lo"), (q + int64_t{1}));
+      } else if ((al_truthy(want_t) && al_equal(op, "l.ge")) ||
+        ((!al_truthy(want_t)) && al_equal(op, "l.lt"))) {
+        return al_list(rx, al_sym("lo"), q);
       } else {
-        if ((al_truthy(want_t) && al_equal(op, "l.lt")) ||
-          ((!al_truthy(want_t)) && al_equal(op, "l.ge"))) {
-          return al_list(rx, al_sym("hi"), (q - int64_t{1}));
-        } else if ((al_truthy(want_t) && al_equal(op, "l.le")) ||
-          ((!al_truthy(want_t)) && al_equal(op, "l.gt"))) {
-          return al_list(rx, al_sym("hi"), q);
-        } else if ((al_truthy(want_t) && al_equal(op, "l.gt")) ||
-          ((!al_truthy(want_t)) && al_equal(op, "l.le"))) {
-          return al_list(rx, al_sym("lo"), (q + int64_t{1}));
-        } else if ((al_truthy(want_t) && al_equal(op, "l.ge")) ||
-          ((!al_truthy(want_t)) && al_equal(op, "l.lt"))) {
-          return al_list(rx, al_sym("lo"), q);
-        } else {
-          return nullptr;
-        }
+        return nullptr;
       }
     }
   }
@@ -5616,7 +5641,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     if (al_is_null(lfn)) {
       return nullptr;
     } else {
-      return xa_be_x64_leaf_compile_clone(lfn, flbl, c_sym, params, "void", nullptr, td);
+      return xa_be_x64_leaf_compile_clone_opts(lfn, flbl, c_sym, params, "void", nullptr, td, true);
     }
   } else {
     return nullptr;
@@ -5636,7 +5661,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     if (al_is_null(lfn)) {
       return nullptr;
     } else {
-      return xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, params, "void");
+      return xa_be_a64_leaf_compile_clone_opts(lfn, flbl, c_sym, params, "void", true);
     }
   } else {
     return nullptr;
