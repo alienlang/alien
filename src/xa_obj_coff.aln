@@ -1801,3 +1801,641 @@
           nil
           (xa-be-a64-leaf-clone-fp ir flbl c-sym (xa-be-a64-leaf-fix-regs ps 0 nil) (car rc) (cdr rc) rt))))))
 
+;;; ============================================================================
+;;; Untagged Pure-Fixnum Scalar Leaf Specialization (`xa-be-leaf-untag-air`)
+;;; ============================================================================
+
+;; True when every FFI parameter in `params` is a 61-bit range-checked `i64`/`int`.
+(def- xa-be-leaf-ut-params-i64-p (params)
+  (cond
+    ((null params) t)
+    ((let ((fty (xa-be-x64-param-fty (car params)))) (or (equal fty "i64") (equal fty "int")))
+     (xa-be-leaf-ut-params-i64-p (cdr params)))
+    (t nil)))
+
+;; Divide tagged multiple-of-8 integer constant `k` by 8 if `k` is a multiple of 8 and `k/8` fits in signed 60 bits.
+(def- xa-be-leaf-ut-div8 (k)
+  (if (and (numberp k) (not (f64p k)) (= (mod k 8) 0))
+    (let ((q (/ k 8)))
+      (if (and (>= q -1152921504606846976) (<= q 1152921504606846975)) q nil))
+    nil))
+
+;; Peel linear single-pred entry fixnum guards from `bid`; returns `(list body-bid rev-alias-pairs)`.
+(def xa-be-leaf-ut-peel (bid blks blkidx ic seen left aliases)
+  (if (or (fx<= left 0) (has seen bid))
+    (list bid aliases)
+    (let ((g (xa-air-opt-l-sl-fix-guard (vec-ref blks bid) blks blkidx)))
+      (if (null g)
+        (list bid aliases)
+        (let ((nid (nth 1 g)) (bi (nth 2 g)))
+          (if (or (fx= nid 0) (not (fx= (get ic nid) 1)))
+            (list bid aliases)
+            (let ((dn (xa-air-v-dst-name (car (xa-air-inst-dsts bi)))))
+              (xa-be-leaf-ut-peel nid blks blkidx ic (put seen bid t) (fx- left 1)
+                (cons (cons dn (nth 0 g)) aliases)))))))))
+
+;; Collect target block IDs from terminator `tm` onto `wl`.
+(def- xa-be-leaf-ut-term-succs (tm blkidx wl)
+  (if (null tm)
+    wl
+    (xa-be-leaf-ut-ops-succs (xa-air-term-args tm) blkidx wl)))
+
+(def- xa-be-leaf-ut-ops-succs (ops blkidx wl)
+  (if (null ops)
+    wl
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
+      (cond
+        ((eq tg 'blk-ref)
+         (let ((id (get blkidx (nth 1 o))))
+           (xa-be-leaf-ut-ops-succs (cdr ops) blkidx (if (null id) wl (cons id wl)))))
+        ((and (eq tg 'sw-arm) (pairp (nth 2 o)) (eq (car (nth 2 o)) 'blk-ref))
+         (let ((id (get blkidx (nth 1 (nth 2 o)))))
+           (xa-be-leaf-ut-ops-succs (cdr ops) blkidx (if (null id) wl (cons id wl)))))
+        (t (xa-be-leaf-ut-ops-succs (cdr ops) blkidx wl))))))
+
+;; BFS/DFS reachability from `body-bid`, returning `(cons reach-map order-fwd)`.
+(def xa-be-leaf-ut-reach (wl blks blkidx seen ord)
+  (if (null wl)
+    (cons seen (reverse ord))
+    (let ((b (car wl)) (rest (cdr wl)))
+      (if (has seen b)
+        (xa-be-leaf-ut-reach rest blks blkidx seen ord)
+        (let ((tm (xa-air-blk-term (vec-ref blks b))))
+          (xa-be-leaf-ut-reach (xa-be-leaf-ut-term-succs tm blkidx rest) blks blkidx (put seen b t) (cons b ord)))))))
+
+;; True when no terminator operand in `ops` targets block name `bnm`.
+(def- xa-be-leaf-ut-ops-no-tgt-p (ops bnm)
+  (if (null ops)
+    t
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
+      (cond
+        ((and (eq tg 'blk-ref) (equal (nth 1 o) bnm)) nil)
+        ((and (eq tg 'sw-arm) (pairp (nth 2 o)) (eq (car (nth 2 o)) 'blk-ref) (equal (nth 1 (nth 2 o)) bnm)) nil)
+        (t (xa-be-leaf-ut-ops-no-tgt-p (cdr ops) bnm))))))
+
+;; Verify reachable blocks have no non-entry block params, no `trap`/`switch` terminators, and no back-edges to `body-bid`.
+(def xa-be-leaf-ut-cfg-ok-p (ord body-bid blks)
+  (if (null ord)
+    t
+    (let* ((b (car ord)) (blk (vec-ref blks b)) (tm (xa-air-blk-term blk))
+           (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (body-nm (xa-air-blk-name (vec-ref blks body-bid))))
+      (if (or (and (not (fx= b 0)) (not (null (xa-air-blk-params blk))))
+              (equal top "trap") (equal top "switch")
+              (and (not (null tm)) (not (xa-be-leaf-ut-ops-no-tgt-p (xa-air-term-args tm) body-nm))))
+        nil
+        (xa-be-leaf-ut-cfg-ok-p (cdr ord) body-bid blks)))))
+
+;; Build per-var total use count map `uc` and single-dst def map `fdef` across reachable blocks `ord`.
+(def- xa-be-leaf-ut-add-uc (ops uc)
+  (if (null ops)
+    uc
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
+      (cond
+        ((eq tg 'var)
+         (let* ((vn (xa-air-v-op-arg1 o)) (c (get uc vn)))
+           (xa-be-leaf-ut-add-uc (cdr ops) (put uc vn (if (null c) 1 (fx+ c 1))))))
+        ((eq tg 'blk-ref) (xa-be-leaf-ut-add-uc (xa-append-fast (nth 2 o) (cdr ops)) uc))
+        (t (xa-be-leaf-ut-add-uc (cdr ops) uc))))))
+
+(def- xa-be-leaf-ut-scan-insts (insts i n fdef uc)
+  (if (fx>= i n)
+    (cons fdef uc)
+    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins))
+           (f1 (if (and (pairp ds) (null (cdr ds))) (put fdef (xa-air-v-dst-name (car ds)) ins) fdef)))
+      (xa-be-leaf-ut-scan-insts insts (fx+ i 1) n f1 (xa-be-leaf-ut-add-uc (xa-air-inst-args ins) uc)))))
+
+(def- xa-be-leaf-ut-scan-ord (ord blks fdef uc)
+  (if (null ord)
+    (cons fdef uc)
+    (let* ((blk (vec-ref blks (car ord))) (insts (xa-air-blk-insts blk))
+           (r (xa-be-leaf-ut-scan-insts insts 0 (vec-len insts) fdef uc))
+           (tm (xa-air-blk-term blk))
+           (uc1 (if (null tm) (cdr r) (xa-be-leaf-ut-add-uc (xa-air-term-args tm) (cdr r)))))
+      (xa-be-leaf-ut-scan-ord (cdr ord) blks (car r) uc1))))
+
+;; Resolve SSA alias through `l.val.bits`, `l.fix.word`, `h.refine`, `l.copy`, and peeled entry aliases.
+(def- xa-be-leaf-ut-root (vn fdef p-al left)
+  (if (fx<= left 0)
+    vn
+    (let ((pa (get p-al vn)))
+      (if (not (null pa))
+        pa
+        (let ((di (get fdef vn)))
+          (if (null di)
+            vn
+            (let* ((op (str (xa-air-inst-op di))) (as (xa-air-inst-args di)))
+              (if (and (or (equal op "l.val.bits") (equal op "l.fix.word") (equal op "h.refine") (equal op "l.copy"))
+                       (pairp as) (eq (xa-air-v-op-tag (car as)) 'var))
+                (xa-be-leaf-ut-root (xa-air-v-op-arg1 (car as)) fdef p-al (fx- left 1))
+                vn))))))))
+
+;; Extract upper/lower bound on unscaled `x` when condition `cn` has truth value `want-t`:
+;; returns `(list root-x kind bound-val)` where `kind` is `'lo` (`x >= bound`) or `'hi` (`x <= bound`), or nil.
+(def- xa-be-leaf-ut-cmp-bound (cn want-t fdef p-al)
+  (let ((ci (get fdef cn)))
+    (if (null ci)
+      nil
+      (let* ((op (str (xa-air-inst-op ci))) (as (xa-air-inst-args ci)))
+        (if (not (and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)))
+          nil
+          (let ((q (xa-be-leaf-ut-div8 (xa-air-v-op-arg1 (nth 1 as))))
+                (rx (xa-be-leaf-ut-root (xa-air-v-op-arg1 (nth 0 as)) fdef p-al 12)))
+            (if (or (null q) (< q -1000000000) (> q 1000000000))
+              nil
+              (cond
+                ((or (and want-t (equal op "l.lt")) (and (not want-t) (equal op "l.ge"))) (list rx 'hi (- q 1)))
+                ((or (and want-t (equal op "l.le")) (and (not want-t) (equal op "l.gt"))) (list rx 'hi q))
+                ((or (and want-t (equal op "l.gt")) (and (not want-t) (equal op "l.le"))) (list rx 'lo (+ q 1)))
+                ((or (and want-t (equal op "l.ge")) (and (not want-t) (equal op "l.lt"))) (list rx 'lo q))
+                (t nil)))))))))
+
+;; Evaluate interval `[lo, hi]` for single-block pure linear DAG rooted at `root-v` with `rx in [xlo, xhi]`.
+;; Verifies every node has zero uses outside the DAG + `root-v` and stays in `[-10^15, 10^15]`. Returns node-map or nil.
+(def- xa-be-leaf-ut-dag-collect (wl rx bdef fdef p-al seen ord)
+  (if (null wl)
+    (cons seen ord)
+    (let ((v (car wl)) (rest (cdr wl)))
+      (cond
+        ((or (equal (xa-be-leaf-ut-root v fdef p-al 12) rx) (has seen v))
+         (xa-be-leaf-ut-dag-collect rest rx bdef fdef p-al seen ord))
+        (t
+         (let ((di (get bdef v)))
+           (if (null di)
+             nil
+             (let* ((op (str (xa-air-inst-op di))) (as (xa-air-inst-args di)))
+               (cond
+                 ((and (or (equal op "l.val.bits") (equal op "l.fix.word") (equal op "h.refine") (equal op "l.copy"))
+                       (pairp as) (eq (xa-air-v-op-tag (car as)) 'var))
+                  (xa-be-leaf-ut-dag-collect (cons (xa-air-v-op-arg1 (car as)) rest) rx bdef fdef p-al (put seen v t) (cons v ord)))
+                 ((and (or (equal op "l.add") (equal op "l.sub")) (fx= (xa-list-len as) 2))
+                  (let* ((w1 (if (eq (xa-air-v-op-tag (nth 0 as)) 'var) (cons (xa-air-v-op-arg1 (nth 0 as)) rest) rest))
+                         (w2 (if (eq (xa-air-v-op-tag (nth 1 as)) 'var) (cons (xa-air-v-op-arg1 (nth 1 as)) w1) w1)))
+                    (xa-be-leaf-ut-dag-collect w2 rx bdef fdef p-al (put seen v t) (cons v ord))))
+                 ((and (or (equal op "l.shl") (equal op "l.sar") (equal op "l.and"))
+                       (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
+                  (xa-be-leaf-ut-dag-collect (cons (xa-air-v-op-arg1 (nth 0 as)) rest) rx bdef fdef p-al (put seen v t) (cons v ord)))
+                 (t nil))))))))))
+
+;; Count internal uses of nodes in `seen` across `ord` (plus 1 for `root-v`) and verify exact match with global `uc`.
+(def- xa-be-leaf-ut-dag-iuc (ord bdef seen iuc)
+  (if (null ord)
+    iuc
+    (let ((di (get bdef (car ord))))
+      (xa-be-leaf-ut-dag-iuc (cdr ord) bdef seen (xa-be-leaf-ut-add-uc (xa-air-inst-args di) iuc)))))
+
+(def- xa-be-leaf-ut-dag-closed-p (ord uc iuc)
+  (if (null ord)
+    t
+    (let ((v (car ord)))
+      (if (equal (get uc v) (get iuc v))
+        (xa-be-leaf-ut-dag-closed-p (cdr ord) uc iuc)
+        nil))))
+
+;; Evaluate exact intervals `[lo, hi]` across `insts[i..n-1]` for DAG nodes in `seen` (order matches SSA def order!).
+(def- xa-be-leaf-ut-iv-op (o rx xlo xhi ivm fdef p-al)
+  (let ((tg (xa-air-v-op-tag o)))
+    (cond
+      ((eq tg 'imm-i)
+       (let ((q (xa-be-leaf-ut-div8 (xa-air-v-op-arg1 o)))) (if (null q) nil (cons q q))))
+      ((eq tg 'var)
+       (let ((vn (xa-air-v-op-arg1 o)))
+         (if (equal (xa-be-leaf-ut-root vn fdef p-al 12) rx)
+           (cons xlo xhi)
+           (get ivm vn))))
+      (t nil))))
+
+(def- xa-be-leaf-ut-iv-ok (lo hi)
+  (and (>= lo -1000000000000000) (<= hi 1000000000000000)))
+
+(def- xa-be-leaf-ut-dag-eval (insts i n seen rx xlo xhi fdef p-al ivm)
+  (if (fx>= i n)
+    t
+    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins))
+           (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)))
+      (if (or (null dn) (not (has seen dn)))
+        (xa-be-leaf-ut-dag-eval insts (fx+ i 1) n seen rx xlo xhi fdef p-al ivm)
+        (let* ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+               (iv (cond
+                     ((or (equal op "l.val.bits") (equal op "l.fix.word") (equal op "h.refine") (equal op "l.copy"))
+                      (xa-be-leaf-ut-iv-op (nth 0 as) rx xlo xhi ivm fdef p-al))
+                     ((equal op "l.add")
+                      (let ((a (xa-be-leaf-ut-iv-op (nth 0 as) rx xlo xhi ivm fdef p-al))
+                            (b (xa-be-leaf-ut-iv-op (nth 1 as) rx xlo xhi ivm fdef p-al)))
+                        (if (or (null a) (null b)) nil (cons (+ (car a) (car b)) (+ (cdr a) (cdr b))))))
+                     ((equal op "l.sub")
+                      (let ((a (xa-be-leaf-ut-iv-op (nth 0 as) rx xlo xhi ivm fdef p-al))
+                            (b (xa-be-leaf-ut-iv-op (nth 1 as) rx xlo xhi ivm fdef p-al)))
+                        (if (or (null a) (null b)) nil (cons (- (car a) (cdr b)) (- (cdr a) (car b))))))
+                     ((equal op "l.shl")
+                      (let ((a (xa-be-leaf-ut-iv-op (nth 0 as) rx xlo xhi ivm fdef p-al))
+                            (sh (xa-air-v-op-arg1 (nth 1 as))))
+                        (if (or (null a) (< sh 1) (> sh 16))
+                          nil
+                          (let ((lim (fxshr 1000000000000000 sh)))
+                            (if (and (>= (car a) (- 0 lim)) (<= (cdr a) lim))
+                              (cons (fxshl (car a) sh) (fxshl (cdr a) sh))
+                              nil)))))
+                     ((equal op "l.sar")
+                      (let ((a (xa-be-leaf-ut-iv-op (nth 0 as) rx xlo xhi ivm fdef p-al))
+                            (sh (xa-air-v-op-arg1 (nth 1 as))))
+                        (if (or (null a) (< sh 1) (> sh 16))
+                          nil
+                          (let ((d (fxshl 1 sh)))
+                            (cons (- (/ (car a) d) 1) (+ (/ (cdr a) d) 1))))))
+                     ((and (equal op "l.and") (equal (nth 1 as) (list 'imm-i -8)))
+                      (let* ((sv (xa-air-v-op-arg1 (nth 0 as))) (si (get fdef sv)))
+                        (if (and (not (null si)) (equal (str (xa-air-inst-op si)) "l.sar"))
+                          (get ivm sv) nil)))
+                     (t nil))))
+          (if (and (not (null iv)) (xa-be-leaf-ut-iv-ok (car iv) (cdr iv)))
+            (xa-be-leaf-ut-dag-eval insts (fx+ i 1) n seen rx xlo xhi fdef p-al (put ivm dn iv))
+            nil))))))
+
+(def- xa-be-leaf-ut-mark-set (ks m)
+  (if (null ks) m (xa-be-leaf-ut-mark-set (cdr ks) (put m (car ks) t))))
+
+;; Rule 6a: scan `l.select` pairs in block `insts[i..n-1]` for window-clamped linear DAGs.
+(def- xa-be-leaf-ut-try-clamp-arm (c2 wt2 s1-var insts n bdef fdef p-al uc aok)
+  (let* ((s1 (get bdef s1-var)) (s1-op (if (null s1) "" (str (xa-air-inst-op s1))))
+         (s1-as (if (null s1) nil (xa-air-inst-args s1))))
+    (if (not (and (equal s1-op "l.select") (fx= (xa-list-len s1-as) 3)
+                  (equal (get uc s1-var) 1) (eq (xa-air-v-op-tag (nth 0 s1-as)) 'var)))
+      aok
+      (let ((b2 (xa-be-leaf-ut-cmp-bound c2 wt2 fdef p-al)))
+        (if (null b2)
+          aok
+          (let* ((c1 (xa-air-v-op-arg1 (nth 0 s1-as)))
+                 (aok1 (xa-be-leaf-ut-try-clamp-ev b2 c1 nil (nth 2 s1-as) insts n bdef fdef p-al uc aok)))
+            (xa-be-leaf-ut-try-clamp-ev b2 c1 t (nth 1 s1-as) insts n bdef fdef p-al uc aok1)))))))
+
+(def- xa-be-leaf-ut-try-clamp-ev (b2 c1 wt1 ev-op insts n bdef fdef p-al uc aok)
+  (if (not (eq (xa-air-v-op-tag ev-op) 'var))
+    aok
+    (let ((b1 (xa-be-leaf-ut-cmp-bound c1 wt1 fdef p-al)))
+      (if (or (null b1) (not (equal (nth 0 b1) (nth 0 b2))) (eq (nth 1 b1) (nth 1 b2)))
+        aok
+        (let* ((rx (nth 0 b1))
+               (lo (if (eq (nth 1 b1) 'lo) (nth 2 b1) (nth 2 b2)))
+               (hi (if (eq (nth 1 b1) 'hi) (nth 2 b1) (nth 2 b2)))
+               (ev (xa-air-v-op-arg1 ev-op)))
+          (if (> lo hi)
+            aok
+            (let ((dc (xa-be-leaf-ut-dag-collect (list ev) rx bdef fdef p-al (map) nil)))
+              (if (or (null dc) (fx= (map-len (car dc)) 0))
+                aok
+                (let* ((seen (car dc)) (ord (cdr dc))
+                       (iuc (xa-be-leaf-ut-dag-iuc ord bdef seen (put (map) ev 1))))
+                  (if (and (xa-be-leaf-ut-dag-closed-p ord uc iuc)
+                           (xa-be-leaf-ut-dag-eval insts 0 n seen rx lo hi fdef p-al (map)))
+                    (xa-be-leaf-ut-mark-set ord aok)
+                    aok))))))))))
+
+(def- xa-be-leaf-ut-scan-clamps (insts i n bdef fdef p-al uc aok)
+  (if (fx>= i n)
+    aok
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+      (if (and (equal op "l.select") (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (nth 0 as)) 'var))
+        (let* ((c2 (xa-air-v-op-arg1 (nth 0 as)))
+               (a1 (if (eq (xa-air-v-op-tag (nth 2 as)) 'var)
+                     (xa-be-leaf-ut-try-clamp-arm c2 nil (xa-air-v-op-arg1 (nth 2 as)) insts n bdef fdef p-al uc aok) aok))
+               (a2 (if (eq (xa-air-v-op-tag (nth 1 as)) 'var)
+                     (xa-be-leaf-ut-try-clamp-arm c2 t (xa-air-v-op-arg1 (nth 1 as)) insts n bdef fdef p-al uc a1) a1)))
+          (xa-be-leaf-ut-scan-clamps insts (fx+ i 1) n bdef fdef p-al uc a2))
+        (xa-be-leaf-ut-scan-clamps insts (fx+ i 1) n bdef fdef p-al uc aok)))))
+
+;; Rule 6b: collect `b1` conditions AND-ed exclusively into conjunction root `root-v` (requiring `uc == 1` on every
+;; interior `l.and`, `l.zext`, and `b1` comparison below `root-v` so no branch/select can observe them outside the guards).
+(def- xa-be-leaf-ut-and-cs (wl root-v bdef uc cs)
+  (if (null wl)
+    cs
+    (let* ((v (car wl)) (rest (cdr wl)) (di (get bdef v))
+           (ok-u (or (equal v root-v) (equal (get uc v) 1))))
+      (if (or (null di) (not ok-u))
+        (xa-be-leaf-ut-and-cs rest root-v bdef uc cs)
+        (let ((op (str (xa-air-inst-op di))) (as (xa-air-inst-args di)))
+          (cond
+            ((and (equal op "l.and") (fx= (xa-list-len as) 2)
+                  (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'var))
+             (xa-be-leaf-ut-and-cs (cons (xa-air-v-op-arg1 (nth 0 as)) (cons (xa-air-v-op-arg1 (nth 1 as)) rest))
+               root-v bdef uc cs))
+            ((and (equal op "l.zext") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'var))
+             (let ((cn (xa-air-v-op-arg1 (nth 1 as))))
+               (xa-be-leaf-ut-and-cs rest root-v bdef uc (if (equal (get uc cn) 1) (put cs cn t) cs))))
+            (t (xa-be-leaf-ut-and-cs rest root-v bdef uc cs))))))))
+
+;; Collect root vars in an `l.or` tree `wl` known `>= 0` (when `(l.ge root 0)` holds).
+(def- xa-be-leaf-ut-or-roots (wl bdef fdef p-al acc)
+  (if (null wl)
+    acc
+    (let* ((v (car wl)) (rest (cdr wl)) (di (get bdef v)))
+      (if (and (not (null di)) (equal (str (xa-air-inst-op di)) "l.or") (fx= (xa-list-len (xa-air-inst-args di)) 2)
+               (eq (xa-air-v-op-tag (nth 0 (xa-air-inst-args di))) 'var)
+               (eq (xa-air-v-op-tag (nth 1 (xa-air-inst-args di))) 'var))
+        (xa-be-leaf-ut-or-roots
+          (cons (xa-air-v-op-arg1 (nth 0 (xa-air-inst-args di)))
+            (cons (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args di))) rest))
+          bdef fdef p-al acc)
+        (xa-be-leaf-ut-or-roots rest bdef fdef p-al (put acc (xa-be-leaf-ut-root v fdef p-al 12) t))))))
+
+;; Build non-negative root-var set and `b <= a` pair-key set `"b|a"` from AND-ed conditions `cs`.
+(def- xa-be-leaf-ut-cs-facts (ks bdef fdef p-al nn le-m)
+  (if (null ks)
+    (cons nn le-m)
+    (let ((ci (get bdef (car ks))))
+      (if (null ci)
+        (xa-be-leaf-ut-cs-facts (cdr ks) bdef fdef p-al nn le-m)
+        (let ((op (str (xa-air-inst-op ci))) (as (xa-air-inst-args ci)))
+          (cond
+            ((and (equal op "l.ge") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
+                  (equal (nth 1 as) (list 'imm-i 0)))
+             (xa-be-leaf-ut-cs-facts (cdr ks) bdef fdef p-al
+               (xa-be-leaf-ut-or-roots (list (xa-air-v-op-arg1 (nth 0 as))) bdef fdef p-al nn) le-m))
+            ((and (equal op "l.le") (fx= (xa-list-len as) 2)
+                  (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'var))
+             (let ((rb (xa-be-leaf-ut-root (xa-air-v-op-arg1 (nth 0 as)) fdef p-al 12))
+                   (ra (xa-be-leaf-ut-root (xa-air-v-op-arg1 (nth 1 as)) fdef p-al 12)))
+               (xa-be-leaf-ut-cs-facts (cdr ks) bdef fdef p-al nn (put le-m (cat rb (cat "|" ra)) t))))
+            ((and (equal op "l.ge") (fx= (xa-list-len as) 2)
+                  (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'var))
+             (let ((ra (xa-be-leaf-ut-root (xa-air-v-op-arg1 (nth 0 as)) fdef p-al 12))
+                   (rb (xa-be-leaf-ut-root (xa-air-v-op-arg1 (nth 1 as)) fdef p-al 12)))
+               (xa-be-leaf-ut-cs-facts (cdr ks) bdef fdef p-al nn (put le-m (cat rb (cat "|" ra)) t))))
+            (t (xa-be-leaf-ut-cs-facts (cdr ks) bdef fdef p-al nn le-m))))))))
+
+;; Walk single-use alias chain `l.fix.word`/`l.val.bits` to check if `sub-var` is ONLY used by one cmp in `cs`.
+(def- xa-be-leaf-ut-sub-only-in-cs-p (sub-v insts i n uc cs)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (ds (xa-air-inst-dsts ins)) (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)))
+      (cond
+        ((and (not (null dn)) (equal (get uc sub-v) 1)
+              (or (equal op "l.fix.word") (equal op "l.val.bits") (equal op "h.refine") (equal op "l.copy"))
+              (pairp as) (equal (car as) (list 'var sub-v)))
+         (xa-be-leaf-ut-sub-only-in-cs-p dn insts (fx+ i 1) n uc cs))
+        ((and (not (null dn)) (equal (get uc sub-v) 1) (has cs dn)
+              (or (equal op "l.le") (equal op "l.lt") (equal op "l.ge") (equal op "l.gt") (equal op "l.eq") (equal op "l.ne"))
+              (fx= (xa-list-len as) 2)
+              (or (equal (nth 0 as) (list 'var sub-v)) (equal (nth 1 as) (list 'var sub-v))))
+         t)
+        (t (xa-be-leaf-ut-sub-only-in-cs-p sub-v insts (fx+ i 1) n uc cs))))))
+
+(def- xa-be-leaf-ut-scan-conj-subs (insts i n bdef fdef p-al uc cs nn le-m aok)
+  (if (fx>= i n)
+    aok
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (ds (xa-air-inst-dsts ins)) (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)))
+      (if (and (not (null dn)) (equal op "l.sub") (fx= (xa-list-len as) 2)
+               (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'var))
+        (let ((ra (xa-be-leaf-ut-root (xa-air-v-op-arg1 (nth 0 as)) fdef p-al 12))
+              (rb (xa-be-leaf-ut-root (xa-air-v-op-arg1 (nth 1 as)) fdef p-al 12)))
+          (if (and (has nn ra) (has nn rb) (has le-m (cat rb (cat "|" ra)))
+                   (xa-be-leaf-ut-sub-only-in-cs-p dn insts (fx+ i 1) n uc cs))
+            (xa-be-leaf-ut-scan-conj-subs insts (fx+ i 1) n bdef fdef p-al uc cs nn le-m (put aok dn t))
+            (xa-be-leaf-ut-scan-conj-subs insts (fx+ i 1) n bdef fdef p-al uc cs nn le-m aok)))
+        (xa-be-leaf-ut-scan-conj-subs insts (fx+ i 1) n bdef fdef p-al uc cs nn le-m aok)))))
+
+;; Collect Rule 6a + Rule 6b arith-ok vars across block `insts`.
+(def- xa-be-leaf-ut-blk-aok (insts n fdef p-al uc aok)
+  (let* ((bdef (car (xa-be-leaf-ut-scan-insts insts 0 n (map) (map))))
+         (aok1 (xa-be-leaf-ut-scan-clamps insts 0 n bdef fdef p-al uc aok)))
+    (xa-be-leaf-ut-scan-conj-roots insts 0 n bdef fdef p-al uc aok1)))
+
+(def- xa-be-leaf-ut-scan-conj-roots (insts i n bdef fdef p-al uc aok)
+  (if (fx>= i n)
+    aok
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (ds (xa-air-inst-dsts ins)) (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)))
+      (if (and (not (null dn)) (equal op "l.and") (fx= (xa-list-len as) 2))
+        (let* ((cs (xa-be-leaf-ut-and-cs (list dn) dn bdef uc (map)))
+               (facts (if (fx>= (map-len cs) 3) (xa-be-leaf-ut-cs-facts (map-keys cs) bdef fdef p-al (map) (map)) nil))
+               (aok1 (if (null facts) aok
+                       (xa-be-leaf-ut-scan-conj-subs insts 0 n bdef fdef p-al uc cs (car facts) (cdr facts) aok))))
+          (xa-be-leaf-ut-scan-conj-roots insts (fx+ i 1) n bdef fdef p-al uc aok1))
+        (xa-be-leaf-ut-scan-conj-roots insts (fx+ i 1) n bdef fdef p-al uc aok)))))
+
+(def- xa-be-leaf-ut-ord-aok (ord blks fdef p-al uc aok)
+  (if (null ord)
+    aok
+    (let ((insts (xa-air-blk-insts (vec-ref blks (car ord)))))
+      (xa-be-leaf-ut-ord-aok (cdr ord) blks fdef p-al uc
+        (xa-be-leaf-ut-blk-aok insts (vec-len insts) fdef p-al uc aok)))))
+
+;; Rewrite a scaled operand (`var` in `sc-m` as `'scaled`, or multiple-of-8 `imm-i`); returns new operand or nil.
+(def- xa-be-leaf-ut-sc-op (o sc-m)
+  (let ((tg (xa-air-v-op-tag o)))
+    (cond
+      ((and (eq tg 'var) (eq (get sc-m (xa-air-v-op-arg1 o)) 'scaled)) o)
+      ((eq tg 'imm-i)
+       (let ((q (xa-be-leaf-ut-div8 (xa-air-v-op-arg1 o)))) (if (null q) nil (list 'imm-i q))))
+      (t nil))))
+
+(def- xa-be-leaf-ut-raw-op-p (o sc-m)
+  (let ((tg (xa-air-v-op-tag o)))
+    (or (eq tg 'imm-i) (and (eq tg 'var) (eq (get sc-m (xa-air-v-op-arg1 o)) 'raw)))))
+
+;; Safe non-negative upper bound of a scaled operand from `ub-m`, or nil.
+(def- xa-be-leaf-ut-op-ub (o ub-m)
+  (let ((tg (xa-air-v-op-tag o)))
+    (cond
+      ((eq tg 'imm-i) (let ((q (xa-be-leaf-ut-div8 (xa-air-v-op-arg1 o)))) (if (and (not (null q)) (>= q 0) (<= q 1000000000000000)) q nil)))
+      ((eq tg 'var) (get ub-m (xa-air-v-op-arg1 o)))
+      (t nil))))
+
+(def- xa-be-leaf-ut-ub-cap (v) (if (and (not (null v)) (>= v 0) (<= v 1000000000000000)) v nil))
+
+;; Rewrite one instruction for untagged `i64` execution; returns `(list new-inst sc-m b01-m sar-m ub-m)` or nil.
+(def- xa-be-leaf-ut-rw-inst (ins sc-m b01-m sar-m ub-m aok)
+  (let ((ds (xa-air-inst-dsts ins)))
+    (if (not (and (pairp ds) (null (cdr ds))))
+      nil
+      (let* ((d0 (car ds)) (dn (xa-air-v-dst-name d0)) (op (str (xa-air-inst-op ins)))
+             (as (xa-air-inst-args ins)) (src (xa-air-inst-src ins)) (d-i64 (list (list dn "i64"))))
+        (cond
+          ((or (equal op "l.val.bits") (equal op "l.fix.word") (equal op "h.refine") (equal op "l.copy"))
+           (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var))
+             (let* ((sv (xa-air-v-op-arg1 (car as))) (sk (get sc-m sv)) (su (get ub-m sv)))
+               (if (or (eq sk 'scaled) (eq sk 'raw))
+                 (list (xa-air-mk-inst d-i64 "l.or" (list (car as) (list 'imm-i 0)) nil src nil)
+                   (put sc-m dn sk) b01-m sar-m (if (null su) ub-m (put ub-m dn su)))
+                 nil))
+             nil))
+          ((equal op "h.const")
+           (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-i)
+                    (xa-air-opt-l-af-s60-p (xa-air-v-op-arg1 (car as))))
+             (let* ((cv (xa-air-v-op-arg1 (car as))) (ub1 (if (and (>= cv 0) (<= cv 1000000000000000)) (put ub-m dn cv) ub-m)))
+               (list (xa-air-mk-inst d-i64 "l.or" (list (car as) (list 'imm-i 0)) nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub1))
+             nil))
+          ((and (equal op "l.zext") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
+                (eq (get sc-m (xa-air-v-op-arg1 (nth 1 as))) 'b1))
+           (list ins (put sc-m dn 'raw) (put b01-m dn t) sar-m ub-m))
+          ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
+                (equal (nth 1 as) (list 'imm-i 3)) (has b01-m (xa-air-v-op-arg1 (nth 0 as))))
+           (list (xa-air-mk-inst d-i64 "l.or" (list (nth 0 as) (list 'imm-i 0)) nil src nil) (put sc-m dn 'scaled) b01-m sar-m (put ub-m dn 1)))
+          ((and (equal op "l.and") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
+                (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (not (null (get sar-m (xa-air-v-op-arg1 (nth 0 as)))))
+                (not (null (xa-be-leaf-ut-div8 (xa-air-v-op-arg1 (nth 1 as))))))
+           (let* ((sv (xa-air-v-op-arg1 (nth 0 as))) (sr (get sar-m sv)) (q (xa-be-leaf-ut-div8 (xa-air-v-op-arg1 (nth 1 as))))
+                  (u0 (xa-be-leaf-ut-op-ub (car sr) ub-m))
+                  (nu (cond ((and (>= q 0) (<= q 1000000000000000)) (if (and (not (null u0)) (< u0 q)) u0 q))
+                            (t u0)))
+                  (ub1 (if (null nu) ub-m (put ub-m dn nu)))
+                  (ni (if (= q -1)
+                        (xa-air-mk-inst d-i64 "l.or" (list (list 'var sv) (list 'imm-i 0)) nil src nil)
+                        (xa-air-mk-inst d-i64 "l.and" (list (list 'var sv) (list 'imm-i q)) nil src nil))))
+             (list ni (put sc-m dn 'scaled) b01-m sar-m ub1)))
+          ((and (or (equal op "l.and") (equal op "l.or") (equal op "l.xor")) (fx= (xa-list-len as) 2))
+           (let ((s0 (xa-be-leaf-ut-sc-op (nth 0 as) sc-m)) (s1 (xa-be-leaf-ut-sc-op (nth 1 as) sc-m)))
+             (cond
+               ((and (not (null s0)) (not (null s1)))
+                (let* ((u0 (xa-be-leaf-ut-op-ub (nth 0 as) ub-m)) (u1 (xa-be-leaf-ut-op-ub (nth 1 as) ub-m))
+                       (nu (cond ((equal op "l.and") (cond ((and (not (null u0)) (not (null u1))) (if (< u0 u1) u0 u1))
+                                                           ((not (null u0)) u0) ((not (null u1)) u1) (t nil)))
+                                 ((and (not (null u0)) (not (null u1))) (xa-be-leaf-ut-ub-cap (+ u0 u1)))
+                                 (t nil)))
+                       (ub1 (if (null nu) ub-m (put ub-m dn nu))))
+                  (list (xa-air-mk-inst d-i64 op (list s0 s1) nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub1)))
+               ((and (xa-be-leaf-ut-raw-op-p (nth 0 as) sc-m) (xa-be-leaf-ut-raw-op-p (nth 1 as) sc-m))
+                (let ((b01 (and (equal op "l.and") (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
+                                (has b01-m (xa-air-v-op-arg1 (nth 0 as))) (has b01-m (xa-air-v-op-arg1 (nth 1 as))))))
+                  (list ins (put sc-m dn 'raw) (if b01 (put b01-m dn t) b01-m) sar-m ub-m)))
+               (t nil))))
+          ((and (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge"))
+                (fx= (xa-list-len as) 2))
+           (let ((s0 (xa-be-leaf-ut-sc-op (nth 0 as) sc-m)) (s1 (xa-be-leaf-ut-sc-op (nth 1 as) sc-m)))
+             (cond
+               ((and (not (null s0)) (not (null s1)))
+                (list (xa-air-mk-inst ds op (list s0 s1) nil src nil) (put sc-m dn 'b1) b01-m sar-m ub-m))
+               ((and (xa-be-leaf-ut-raw-op-p (nth 0 as) sc-m) (xa-be-leaf-ut-raw-op-p (nth 1 as) sc-m))
+                (list ins (put sc-m dn 'b1) b01-m sar-m ub-m))
+               (t nil))))
+          ((and (equal op "l.select") (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
+                (eq (get sc-m (xa-air-v-op-arg1 (nth 0 as))) 'b1))
+           (let ((s1 (xa-be-leaf-ut-sc-op (nth 1 as) sc-m)) (s2 (xa-be-leaf-ut-sc-op (nth 2 as) sc-m)))
+             (cond
+               ((and (not (null s1)) (not (null s2)))
+                (let* ((u1 (xa-be-leaf-ut-op-ub (nth 1 as) ub-m)) (u2 (xa-be-leaf-ut-op-ub (nth 2 as) ub-m))
+                       (ub1 (if (and (not (null u1)) (not (null u2))) (put ub-m dn (if (> u1 u2) u1 u2)) ub-m)))
+                  (list (xa-air-mk-inst d-i64 "l.select" (list (nth 0 as) s1 s2) nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub1)))
+               ((and (xa-be-leaf-ut-raw-op-p (nth 1 as) sc-m) (xa-be-leaf-ut-raw-op-p (nth 2 as) sc-m))
+                (list ins (put sc-m dn 'raw) b01-m sar-m ub-m))
+               (t nil))))
+          ((and (has aok dn) (or (equal op "l.add") (equal op "l.sub")) (fx= (xa-list-len as) 2))
+           (let ((s0 (xa-be-leaf-ut-sc-op (nth 0 as) sc-m)) (s1 (xa-be-leaf-ut-sc-op (nth 1 as) sc-m)))
+             (if (and (not (null s0)) (not (null s1)))
+               (list (xa-air-mk-inst d-i64 op (list s0 s1) nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub-m) nil)))
+          ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
+           (let* ((s0 (xa-be-leaf-ut-sc-op (nth 0 as) sc-m)) (sh (xa-air-v-op-arg1 (nth 1 as)))
+                  (u0 (xa-be-leaf-ut-op-ub (nth 0 as) ub-m))
+                  (ub-ok (and (not (null u0)) (>= sh 1) (<= sh 30) (<= u0 (fxshr 1000000000000000 sh)))))
+             (if (and (not (null s0)) (or (has aok dn) ub-ok))
+               (list (xa-air-mk-inst d-i64 "l.shl" (list s0 (nth 1 as)) nil src nil)
+                 (put sc-m dn 'scaled) b01-m sar-m (if ub-ok (put ub-m dn (fxshl u0 sh)) ub-m))
+               nil)))
+          ((and (equal op "l.sar") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
+           (let* ((s0 (xa-be-leaf-ut-sc-op (nth 0 as) sc-m)) (sh (xa-air-v-op-arg1 (nth 1 as))))
+             (if (and (not (null s0)) (>= sh 1) (<= sh 60))
+               (list (xa-air-mk-inst d-i64 "l.sar" (list s0 (nth 1 as)) nil src nil)
+                 (put sc-m dn 'sar-tmp) b01-m (put sar-m dn (cons s0 sh)) ub-m)
+               nil)))
+          (t nil))))))
+
+(def- xa-be-leaf-ut-rw-insts (insts i n sc-m b01-m sar-m ub-m aok acc)
+  (if (fx>= i n)
+    (list (reverse acc) sc-m b01-m sar-m ub-m)
+    (let ((r (xa-be-leaf-ut-rw-inst (vec-ref insts i) sc-m b01-m sar-m ub-m aok)))
+      (if (null r) nil
+        (xa-be-leaf-ut-rw-insts insts (fx+ i 1) n (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) aok (cons (nth 0 r) acc))))))
+
+;; Emit initial `l.or x 0` alias instructions for peeled guard `l.val.bits` vars onto `acc`.
+(def- xa-be-leaf-ut-alias-insts (aliases sc-m acc)
+  (if (null aliases)
+    (cons (reverse acc) sc-m)
+    (let* ((a (car aliases)) (dn (car a)) (pn (cdr a))
+           (ins (xa-air-mk-inst (list (list dn "i64")) "l.or" (list (list 'var pn) (list 'imm-i 0)) nil nil nil)))
+      (xa-be-leaf-ut-alias-insts (cdr aliases) (put sc-m dn 'scaled) (cons ins acc)))))
+
+;; Retype entry parameters `val -> i64` and seed `sc-m` with `'scaled`.
+(def- xa-be-leaf-ut-retype-params (fps sc-m acc)
+  (if (null fps)
+    (cons (reverse acc) sc-m)
+    (let ((pn (xa-air-v-param-name (car fps))))
+      (xa-be-leaf-ut-retype-params (cdr fps) (put sc-m pn 'scaled) (cons (list pn "i64" nil) acc)))))
+
+(def- xa-be-leaf-ut-rw-blks (ord idx blks body-bid nfps al-insts sc-m b01-m sar-m ub-m aok acc)
+  (if (null ord)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((b (car ord)) (blk (vec-ref blks b)) (insts (xa-air-blk-insts blk))
+           (r (xa-be-leaf-ut-rw-insts insts 0 (vec-len insts) sc-m b01-m sar-m ub-m aok nil)))
+      (if (null r)
+        nil
+        (let* ((tm (xa-air-blk-term blk)) (top (str (xa-air-term-op tm))) (ta (xa-air-term-args tm))
+               (ret-ok (if (equal top "ret")
+                         (and (fx= (xa-list-len ta) 1) (eq (xa-air-v-op-tag (car ta)) 'var)
+                              (eq (get (nth 1 r) (xa-air-v-op-arg1 (car ta))) 'scaled))
+                         t)))
+          (if (not ret-ok)
+            nil
+            (let* ((is-e (fx= b body-bid))
+                   (ni (if is-e (xa-air-list-to-vec (xa-append-fast al-insts (nth 0 r))) (xa-air-list-to-vec (nth 0 r))))
+                   (nb (xa-air-mk-blk idx (xa-air-blk-name blk) (if is-e nfps nil) ni tm (xa-air-blk-attrs blk))))
+              (xa-be-leaf-ut-rw-blks (cdr ord) (fx+ idx 1) blks body-bid nfps nil
+                (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) aok (cons nb acc)))))))))
+
+(def- xa-be-leaf-ut-al-map (aliases m)
+  (if (null aliases) m (xa-be-leaf-ut-al-map (cdr aliases) (put m (car (car aliases)) (cdr (car aliases))))))
+
+;; Sound untagged `i64 -> i64` AIR-L specialization for pure-scalar `i64`/`int` leaf exports.
+;; Eliminates entry fixnum guards, `shl 3`, `sar 3`, and `and -8` when bit-exactness is proven for all 61-bit inputs.
+(def xa-be-leaf-untag-air (fn params ret-ty)
+  (if (not (and (or (equal ret-ty "i64") (equal ret-ty "int"))
+                (xa-be-leaf-ut-params-i64-p params)
+                (xa-be-x64-leaf-air-ok-p fn params ret-ty)))
+    nil
+    (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+           (bi (xa-air-fn-blkidx fn))
+           (ic (xa-air-opt-l-ic-incnts blks 0 nb bi (map)))
+           (pl (xa-be-leaf-ut-peel 0 blks bi ic (map) 8 nil))
+           (body-bid (nth 0 pl)) (aliases (reverse (nth 1 pl)))
+           (rc (xa-be-leaf-ut-reach (list body-bid) blks bi (map) nil))
+           (ord (cdr rc)))
+      (if (not (xa-be-leaf-ut-cfg-ok-p ord body-bid blks))
+        nil
+        (let* ((p-al (xa-be-leaf-ut-al-map aliases (map)))
+               (sc (xa-be-leaf-ut-scan-ord ord blks (map) (map)))
+               (aok (xa-be-leaf-ut-ord-aok ord blks (car sc) p-al (cdr sc) (map)))
+               (pr (xa-be-leaf-ut-retype-params (xa-air-fn-params fn) (map) nil))
+               (ar (xa-be-leaf-ut-alias-insts aliases (cdr pr) nil))
+               (nblks (xa-be-leaf-ut-rw-blks ord 0 blks body-bid (car pr) (car ar) (cdr ar) (map) (map) (map) aok nil)))
+          (if (null nblks)
+            nil
+            (let* ((fn0 (xa-air-mk-fn (xa-air-fn-name fn) (car pr) '("i64") 0 0 nblks nil nil nil (list "noguard" "loop-opt")))
+                   (fn1 (xa-air-opt-dce-fn (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn0 nblks))))
+                   (chk (xa-air-verify-mod-opts (xa-air-mk-mod "untag_chk" nil (list fn1) (list "privileged")) t)))
+              (if (car chk) fn1 nil))))))))
+
+;; Try compiling an untagged x86-64 leaf clone (no `shl 3` on args, no `sar 3` on return); returns MIR or nil.
+(def xa-be-x64-leaf-untag-clone-try (d flbl idx td)
+  (let* ((params (xa-ffi-exp-params d)) (ret-ty (str (xa-ffi-exp-ret d))) (c-sym (xa-ffi-exp-c-sym d))
+         (win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
+         (hit (get idx flbl)))
+    (if (and (pairp hit) (not win64-p)
+             (xa-be-x64-leaf-sig-ok-td-p params ret-ty nil 0 0)
+             (equal (string-downcase (str (xa-air-fn-name (car hit))))
+               (string-downcase (str (xa-ffi-exp-alien-fn d)))))
+      (let ((lfn (xa-be-leaf-untag-air (car hit) params ret-ty)))
+        (if (null lfn) nil (xa-be-x64-leaf-compile-clone lfn flbl c-sym params "void" nil td)))
+      nil)))
+
+;; Try compiling an untagged AArch64 leaf clone (no `lsl #3` on args, no `asr #3` on return); returns MIR or nil.
+(def xa-be-a64-leaf-untag-clone-try (d flbl idx)
+  (let* ((params (xa-ffi-exp-params d)) (ret-ty (str (xa-ffi-exp-ret d))) (c-sym (xa-ffi-exp-c-sym d))
+         (hit (if (null idx) nil (get idx flbl))))
+    (if (and (pairp hit) (xa-be-a64-leaf-sig-ok-p params ret-ty 0)
+             (equal (string-downcase (str (xa-air-fn-name (car hit))))
+               (string-downcase (str (xa-ffi-exp-alien-fn d)))))
+      (let ((lfn (xa-be-leaf-untag-air (car hit) params ret-ty)))
+        (if (null lfn) nil (xa-be-a64-leaf-compile-clone lfn flbl c-sym params "void")))
+      nil)))
+
