@@ -3738,13 +3738,30 @@ xa_be_a64_peep_run_r6_g4(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                         (D_1 < 31) andalso
                         (Rn_1 < 31) andalso
                         (is_list(R1) andalso R1 =/= []) andalso
-                        ((al_car(al_car(R1)) =:= sbfm) orelse (al_car(al_car(R1)) =:= ubfm)) andalso
+                        (al_car(al_car(R1)) =:= 'and-bm') andalso
                         (al_nth(1, al_car(R1)) =:= D_1) andalso
                         (al_nth(2, al_car(R1)) =:= D_1) andalso
-                        (al_nth(3, al_car(R1)) >= LslK) andalso
-                        (al_nth(4, al_car(R1)) =:= 63)) of
-                        true -> xa_be_a64_peep_run_r6(
-                            al_cons([al_car(al_car(R1)), D_1, Rn_1, al_wrap((al_nth(3, al_car(R1)) - LslK)), al_wrap((63 - LslK))], al_cdr(R1)),
+                        al_truthy(begin
+                            Ir1 = al_nth(3, al_car(R1)),
+                            Lo = case (Ir1 =:= 0) of
+                                true -> 0;
+                                false -> al_wrap((64 - Ir1))
+                            end,
+                            Hi = al_wrap((Lo + al_nth(4, al_car(R1)))),
+                            ((Lo =< LslK) andalso (Hi < 63))
+                        end)) of
+                        true -> Ir1_1 = al_nth(3, al_car(R1)),
+                        Lo_1 = case (Ir1_1 =:= 0) of
+                            true -> 0;
+                            false -> al_wrap((64 - Ir1_1))
+                        end,
+                        Hi_1 = al_wrap((Lo_1 + al_nth(4, al_car(R1)))),
+                        Repl = case (Hi_1 < LslK) of
+                            true -> [movz, D_1, 0, 0];
+                            false -> [ubfm, D_1, Rn_1, Immr, al_wrap((Hi_1 - LslK))]
+                        end,
+                        xa_be_a64_peep_run_r6(
+                            al_cons(Repl, al_cdr(R1)),
                             Cfg,
                             SafeSlotMin,
                             FpdEnv,
@@ -3760,18 +3777,17 @@ xa_be_a64_peep_run_r6_g4(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                             EdgeM,
                             Acc
                         );
-                        false -> case ((Op =:= sbfm) andalso
-                            (Imms =:= 63) andalso
+                        false -> case (al_truthy(IsLsl) andalso
                             (D_1 < 31) andalso
                             (Rn_1 < 31) andalso
                             (is_list(R1) andalso R1 =/= []) andalso
-                            (al_car(al_car(R1)) =:= sbfm) andalso
+                            ((al_car(al_car(R1)) =:= sbfm) orelse (al_car(al_car(R1)) =:= ubfm)) andalso
                             (al_nth(1, al_car(R1)) =:= D_1) andalso
                             (al_nth(2, al_car(R1)) =:= D_1) andalso
-                            (al_nth(3, al_car(R1)) =:= 0) andalso
-                            (al_wrap((Immr + al_nth(4, al_car(R1)))) =< 63)) of
+                            (al_nth(3, al_car(R1)) >= LslK) andalso
+                            (al_nth(4, al_car(R1)) =:= 63)) of
                             true -> xa_be_a64_peep_run_r6(
-                                al_cons([sbfm, D_1, Rn_1, Immr, al_wrap((Immr + al_nth(4, al_car(R1))))], al_cdr(R1)),
+                                al_cons([al_car(al_car(R1)), D_1, Rn_1, al_wrap((al_nth(3, al_car(R1)) - LslK)), al_wrap((63 - LslK))], al_cdr(R1)),
                                 Cfg,
                                 SafeSlotMin,
                                 FpdEnv,
@@ -3787,18 +3803,18 @@ xa_be_a64_peep_run_r6_g4(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                                 EdgeM,
                                 Acc
                             );
-                            false -> case (((Op =:= ubfm) orelse (Op =:= sbfm)) andalso
+                            false -> case ((Op =:= sbfm) andalso
                                 (Imms =:= 63) andalso
                                 (D_1 < 31) andalso
                                 (Rn_1 < 31) andalso
                                 (is_list(R1) andalso R1 =/= []) andalso
-                                (al_car(al_car(R1)) =:= 'and-bm') andalso
+                                (al_car(al_car(R1)) =:= sbfm) andalso
                                 (al_nth(1, al_car(R1)) =:= D_1) andalso
                                 (al_nth(2, al_car(R1)) =:= D_1) andalso
                                 (al_nth(3, al_car(R1)) =:= 0) andalso
                                 (al_wrap((Immr + al_nth(4, al_car(R1)))) =< 63)) of
                                 true -> xa_be_a64_peep_run_r6(
-                                    al_cons([ubfm, D_1, Rn_1, Immr, al_wrap((Immr + al_nth(4, al_car(R1))))], al_cdr(R1)),
+                                    al_cons([sbfm, D_1, Rn_1, Immr, al_wrap((Immr + al_nth(4, al_car(R1))))], al_cdr(R1)),
                                     Cfg,
                                     SafeSlotMin,
                                     FpdEnv,
@@ -3814,9 +3830,18 @@ xa_be_a64_peep_run_r6_g4(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                                     EdgeM,
                                     Acc
                                 );
-                                false -> case (not (ShAlu =:= nil orelse ShAlu =:= [])) of
+                                false -> case (((Op =:= ubfm) orelse (Op =:= sbfm)) andalso
+                                    (Imms =:= 63) andalso
+                                    (D_1 < 31) andalso
+                                    (Rn_1 < 31) andalso
+                                    (is_list(R1) andalso R1 =/= []) andalso
+                                    (al_car(al_car(R1)) =:= 'and-bm') andalso
+                                    (al_nth(1, al_car(R1)) =:= D_1) andalso
+                                    (al_nth(2, al_car(R1)) =:= D_1) andalso
+                                    (al_nth(3, al_car(R1)) =:= 0) andalso
+                                    (al_wrap((Immr + al_nth(4, al_car(R1)))) =< 63)) of
                                     true -> xa_be_a64_peep_run_r6(
-                                        al_cons(ShAlu, al_cdr(R1)),
+                                        al_cons([ubfm, D_1, Rn_1, Immr, al_wrap((Immr + al_nth(4, al_car(R1))))], al_cdr(R1)),
                                         Cfg,
                                         SafeSlotMin,
                                         FpdEnv,
@@ -3832,52 +3857,71 @@ xa_be_a64_peep_run_r6_g4(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                                         EdgeM,
                                         Acc
                                     );
-                                    false -> Cm1_1 = case ((D_1 < 31) andalso (not (CopyM =:= nil orelse CopyM =:= []))) of
-                                        true -> xa_be_a64_peep_al_del_copy(D_1, CopyM, nil);
-                                        false -> CopyM
-                                    end,
-                                    Am1_1 = case ((D_1 < 31) andalso (not (AndM =:= nil orelse AndM =:= []))) of
-                                        true -> xa_be_a64_peep_al_del_and(D_1, AndM, nil);
-                                        false -> AndM
-                                    end,
-                                    Sm1_1 = case ((D_1 < 31) andalso (not (SlotM =:= nil orelse SlotM =:= []))) of
-                                        true -> xa_be_a64_peep_al_del_slot_reg(D_1, SlotM, nil);
-                                        false -> SlotM
-                                    end,
-                                    Em0 = case ((D_1 < 31) andalso (not (ExtM =:= nil orelse ExtM =:= []))) of
-                                        true -> xa_be_a64_peep_al_del_ext(D_1, ExtM, nil);
-                                        false -> ExtM
-                                    end,
-                                    Em1_1 = case ((D_1 < 31) andalso (Imms >= Immr)) of
-                                        true ->
-                                            al_cons([D_1 | al_cons(case (Op =:= sbfm) of
+                                    false -> case (not (ShAlu =:= nil orelse ShAlu =:= [])) of
+                                        true -> xa_be_a64_peep_run_r6(
+                                            al_cons(ShAlu, al_cdr(R1)),
+                                            Cfg,
+                                            SafeSlotMin,
+                                            FpdEnv,
+                                            Fpd1,
+                                            CopyM,
+                                            AndM,
+                                            SlotM,
+                                            QslotM,
+                                            ExtM,
+                                            Kt,
+                                            CmpSig,
+                                            MvclrP,
+                                            EdgeM,
+                                            Acc
+                                        );
+                                        false -> Cm1_1 = case ((D_1 < 31) andalso (not (CopyM =:= nil orelse CopyM =:= []))) of
+                                            true -> xa_be_a64_peep_al_del_copy(D_1, CopyM, nil);
+                                            false -> CopyM
+                                        end,
+                                        Am1_1 = case ((D_1 < 31) andalso (not (AndM =:= nil orelse AndM =:= []))) of
+                                            true -> xa_be_a64_peep_al_del_and(D_1, AndM, nil);
+                                            false -> AndM
+                                        end,
+                                        Sm1_1 = case ((D_1 < 31) andalso (not (SlotM =:= nil orelse SlotM =:= []))) of
+                                            true -> xa_be_a64_peep_al_del_slot_reg(D_1, SlotM, nil);
+                                            false -> SlotM
+                                        end,
+                                        Em0 = case ((D_1 < 31) andalso (not (ExtM =:= nil orelse ExtM =:= []))) of
+                                            true -> xa_be_a64_peep_al_del_ext(D_1, ExtM, nil);
+                                            false -> ExtM
+                                        end,
+                                        Em1_1 = case ((D_1 < 31) andalso (Imms >= Immr)) of
+                                            true ->
+                                                al_cons([D_1 | al_cons(case (Op =:= sbfm) of
     true -> sext;
     false -> zext
 end, al_wrap((Imms - Immr)))], Em0);
-                                        false -> Em0
-                                    end,
-                                    Kt1_1 = case (al_truthy(IsLsl) andalso (LslK >= 3)) of
-                                        true -> xa_be_a64_peep_kt_set(D_1, nil, 0, Kt);
-                                        false -> xa_be_a64_peep_kt_kill(D_1, Kt)
-                                    end,
-                                    Cs1_1 = xa_be_a64_peep_csig_kill(D_1, CmpSig),
-                                    xa_be_a64_peep_run_r6(
-                                        R1,
-                                        Cfg,
-                                        SafeSlotMin,
-                                        FpdEnv,
-                                        Fpd1,
-                                        Cm1_1,
-                                        Am1_1,
-                                        Sm1_1,
-                                        QslotM,
-                                        Em1_1,
-                                        Kt1_1,
-                                        Cs1_1,
-                                        MvclrP,
-                                        EdgeM,
-                                        al_cons(Ins, Acc)
-                                    )
+                                            false -> Em0
+                                        end,
+                                        Kt1_1 = case (al_truthy(IsLsl) andalso (LslK >= 3)) of
+                                            true -> xa_be_a64_peep_kt_set(D_1, nil, 0, Kt);
+                                            false -> xa_be_a64_peep_kt_kill(D_1, Kt)
+                                        end,
+                                        Cs1_1 = xa_be_a64_peep_csig_kill(D_1, CmpSig),
+                                        xa_be_a64_peep_run_r6(
+                                            R1,
+                                            Cfg,
+                                            SafeSlotMin,
+                                            FpdEnv,
+                                            Fpd1,
+                                            Cm1_1,
+                                            Am1_1,
+                                            Sm1_1,
+                                            QslotM,
+                                            Em1_1,
+                                            Kt1_1,
+                                            Cs1_1,
+                                            MvclrP,
+                                            EdgeM,
+                                            al_cons(Ins, Acc)
+                                        )
+                                    end
                                 end
                             end
                         end
@@ -7701,9 +7745,10 @@ xa_be_a64_tramp_rest_tc_x9(Specs, Acc) ->
 %% Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
 xa_be_a64_tramp_shared_helpers() ->
     Specs = xa_be_a64_tramp_tc_specs(),
-    A1 = xa_be_a64_tramp_save_tc_x9(Specs, [[lbl, "__xa_a64_tramp_tc_save"]]),
-    A2 = xa_be_a64_tramp_rest_tc_x9(Specs, al_cons([lbl, "__xa_a64_tramp_tc_rest"], A1)),
-    lists:reverse(A2).
+    _Th1 = xa_be_a64_tramp_save_tc_x9(Specs, [[lbl, "__xa_a64_tramp_tc_save"]]),
+    _Th2 = al_cons([lbl, "__xa_a64_tramp_tc_rest"], _Th1),
+    _Th3 = xa_be_a64_tramp_rest_tc_x9(Specs, _Th2),
+    lists:reverse(_Th3).
 
 %% Emit inline or outlined AArch64 15-slot TC save onto `acc`.
 xa_be_a64_tramp_save_tc_opt(TcSpecs, Base, OutP, Acc) ->

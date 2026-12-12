@@ -2208,11 +2208,7 @@ def acr_http_pool__http_pool_new(opts: AcrHttpPool__HttpPoolOpts) -> AcrHttpPool
 # !caps: (!io !fs-ro !actors !try)
 def acr_http_pool__pool_dispatch(pool: AcrHttpPool__HttpPool, scheme: str, origin: str, host: str, auth: str, port: int, method: str, path: str, headers: dict[str, str], body: str, timeout_ms: int, topts: dict[str, str], cap: int) -> AcrHttpPool__HttpPoolResp | None:
     req_path = (path if (al_len(path) > 0) else "/")
-    tmo = (
-        timeout_ms
-        if (timeout_ms > 0)
-        else acr_http_pool__httppoolopts_request_timeout_ms(acr_http_pool__httppool_opts(pool))
-    )
+    tmo = acr_http_pool__clamp_pos(timeout_ms, acr_http_pool__httppoolopts_request_timeout_ms(acr_http_pool__httppool_opts(pool)), 1, 86400000)
     deadline_ns = al_wrap((net.acr_monotonic_ns() + al_wrap((tmo * 1000000))))
     if (not (al_truthy(hp.http_token_range_p(method, 0, al_len(method))) and
         al_truthy(hp.wire_atom_p(req_path)) and
@@ -2462,11 +2458,12 @@ class AcrHttpPool__PoolErrClosed:
 
 AcrHttpPool__HttpPoolErr = AcrHttpPool__PoolErrInvalid | AcrHttpPool__PoolErrTrust | AcrHttpPool__PoolErrConnect | AcrHttpPool__PoolErrTlsOrConnect | AcrHttpPool__PoolErrReset0 | AcrHttpPool__PoolErrReset | AcrHttpPool__PoolErrTimeout | AcrHttpPool__PoolErrHeadTooLarge | AcrHttpPool__PoolErrBodyTooLarge | AcrHttpPool__PoolErrProtocol | AcrHttpPool__PoolErrBusy | AcrHttpPool__PoolErrClosed
 
-# Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed.
+# Default pinned-ex options: deadline timeout-ms from now (clamped to 1..86400000 ms), 64 KiB head cap,
+# 16 MiB body cap, reuse allowed.
 # !caps: !io
 def acr_http_pool__http_pool_req_opts_default(timeout_ms: int) -> AcrHttpPool__HttpPoolReqOpts:
     return acr_http_pool__make_httppoolreqopts(
-        al_wrap((net.acr_monotonic_ns() + al_wrap(((timeout_ms if (timeout_ms > 0) else 10000) * 1000000)))),
+        al_wrap((net.acr_monotonic_ns() + al_wrap((acr_http_pool__clamp_pos(timeout_ms, 10000, 1, 86400000) * 1000000)))),
         65536,
         16777216,
         None

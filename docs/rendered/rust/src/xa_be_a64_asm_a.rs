@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 163 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1728,7 +1728,7 @@ pub fn xa_be_a64_peep_copy_prop_fpd(ins: Val, copy_m: Val, fpd: Val) -> Val {
             let a = nth(1, ins);
             let b = nth(2, ins);
             let fp_base = al_or(xa_be_a64_peep_fpd_src_p(b, fpd), || (b == 17));
-            let na = (if al_truthy(&(fp_base)) { a } else { xa_be_a64_peep_cp_reg(a, copy_m) });
+            let na = (if (al_truthy(&(fp_base)) && (!(a == 17))) { a } else { xa_be_a64_peep_cp_reg(a, copy_m) });
             let nb = xa_be_a64_peep_cp_reg(b, copy_m);
             if ((na == a) && (nb == b)) {
                 ins
@@ -1761,8 +1761,8 @@ pub fn xa_be_a64_peep_copy_prop_fpd(ins: Val, copy_m: Val, fpd: Val) -> Val {
             let b = nth(2, ins);
             let c = nth(3, ins);
             let fp_base = al_or(xa_be_a64_peep_fpd_src_p(c, fpd), || (c == 17));
-            let na = (if al_truthy(&(fp_base)) { a } else { xa_be_a64_peep_cp_reg(a, copy_m) });
-            let nb = (if al_truthy(&(fp_base)) { b } else { xa_be_a64_peep_cp_reg(b, copy_m) });
+            let na = (if (al_truthy(&(fp_base)) && (!(a == 17))) { a } else { xa_be_a64_peep_cp_reg(a, copy_m) });
+            let nb = (if (al_truthy(&(fp_base)) && (!(b == 17))) { b } else { xa_be_a64_peep_cp_reg(b, copy_m) });
             let nc = xa_be_a64_peep_cp_reg(c, copy_m);
             if ((na == a) && (nb == b) && (nc == c)) {
                 ins
@@ -2891,9 +2891,34 @@ fn xa_be_a64_peep_epi_term_p(ins: Val) -> Val {
     )
 }
 
+/// True when `lbl` names an immutable non-quote `.data` constant safe for `(adr-ldr-x 0 lbl) (ret)` tail merging (excludes `xq_`).
+// local
+fn xa_be_a64_peep_epi_const_lbl_p(lbl: Val) -> Val {
+    if stringp(lbl) {
+        if (lbl == "rt_val_t") {
+            true
+        } else {
+            if (lbl == "rt_val_empty_str") {
+                true
+            } else {
+                if (lbl.len() >= 5) {
+                    {
+                        let p5 = (&lbl[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                        ((p5 == "xsym_") || ((p5 == "xstr_") || (p5 == "xbig_")))
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    }
+}
+
 /// Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 /// returns `(list n has-clr key)` where `key` is `(cons term core-seq)` (`n >= 2` framed core insns ending in
-/// `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or the `rt_val_t` return tail.
+/// `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or an `adr-ldr-x 0` return tail.
 // local
 fn xa_be_a64_peep_epi_match(term: Val, rev_pref: Val) -> Val {
     if (pairp(rev_pref) && (head(rev_pref) == vec![sym("ldp-post"), 29, 30, 31, 2])) {
@@ -2911,8 +2936,16 @@ fn xa_be_a64_peep_epi_match(term: Val, rev_pref: Val) -> Val {
         pairp(rev_pref) &&
         (head(rev_pref) == vec![sym("str-x"), 31, 28, 224]) &&
         pairp(tail(rev_pref)) &&
-        (head(tail(rev_pref)) == vec![sym("adr-ldr-x"), 0, "rt_val_t"])) {
-        vec![2, None, vec![term, vec![sym("adr-ldr-x"), 0, "rt_val_t"], vec![sym("str-x"), 31, 28, 224]]]
+        al_eq(head(head(tail(rev_pref))), sym("adr-ldr-x")) &&
+        (nth(1, head(tail(rev_pref))) == 0) &&
+        al_truthy(&(xa_be_a64_peep_epi_const_lbl_p(nth(2, head(tail(rev_pref))))))) {
+        vec![2, None, vec![term, head(tail(rev_pref)), vec![sym("str-x"), 31, 28, 224]]]
+    } else if (al_eq(head(term), sym("ret")) &&
+        pairp(rev_pref) &&
+        al_eq(head(head(rev_pref)), sym("adr-ldr-x")) &&
+        (nth(1, head(rev_pref)) == 0) &&
+        al_truthy(&(xa_be_a64_peep_epi_const_lbl_p(nth(2, head(rev_pref)))))) {
+        vec![1, None, vec![term, head(rev_pref)]]
     } else {
         None
     }

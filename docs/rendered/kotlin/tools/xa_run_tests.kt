@@ -2982,6 +2982,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             300L
         ),
         xrtCmdJob(
+            "a64-branch-mulovf-pairing",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", null),
+            env,
+            wd,
+            300L
+        ),
+        xrtCmdJob(
             "r1-u8-vec-word-copy-fill",
             "",
             xrtAlnScript(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", null),

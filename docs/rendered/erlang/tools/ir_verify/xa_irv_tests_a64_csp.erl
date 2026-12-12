@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 50 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 52 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_t_ev/1, xav_a64_csp_real_cases/2]).
 
@@ -314,6 +314,256 @@ xav_a64_csp_pos_cases() ->
                     [ret]
                 ]
             )
+        ],
+        ["a64-csp-pos-lit-i64", nil, xav_a64_csp_lit_i64_dump("xfn_liti64_ok", 40, true)],
+        ["a64-r14-pos-air-phi-fixret", nil, xav_a64_r14_phi_dump("xfn_phip", ok)]
+    ].
+
+%% Build an AIR-bound AArch64 MIR dump testing two-predecessor `(jump join b)` vs `(jump join (i 40))` with optional reload.
+% local
+% -spec xav_a64_csp_lit_i64_dump(string(), integer(), boolean()) -> list().
+xav_a64_csp_lit_i64_dump(Fname, W, ReloadP) ->
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-liti64",
+        nil,
+        [
+            'air-module',
+            m,
+            [
+                func,
+                al_sym(Fname),
+                [[a, val], [b, i64], [c, b1]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [block, entry, [[a, val], [b, i64], [c, b1]], [br, c, b1, b2]],
+                [block, b1, nil, [jump, join, b]],
+                [block, b2, nil, [jump, join, [i, 40]]],
+                [
+                    block,
+                    join,
+                    [[p, i64]],
+                    [attrs, cold],
+                    ['=', [v, val], ['l.fix.word', p], [attr, tag0, true]],
+                    ['=', [r, val], ['call.rt', [sym, rt_b_cons], a, a]],
+                    [ret, v]
+                ]
+            ]
+        ],
+        [
+            [
+                Fname,
+                2,
+                32,
+                true,
+                [
+                    [lbl, Fname],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [cbnz, 2, ".Lb1"],
+                    [lbl, ".Lb2"],
+                    [movz, 3, W, 0],
+                    [b, ".Ljoin"],
+                    [lbl, ".Lb1"],
+                    ['mov-rr', 3, 1],
+                    [lbl, ".Ljoin"],
+                    ['stur-x', 3, 29, -24],
+                    ['mov-rr', 1, 0],
+                    [bl, "rt_b_cons"],
+                    case al_truthy(ReloadP) of
+                        true -> ['ldur-x', 3, 29, -24];
+                        false -> [movz, 3, 0, 0]
+                    end,
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['mov-rr', 0, 3],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        2,
+                        7,
+                        [
+                            imap,
+                            [fn, Fname],
+                            [0, 0, main, 8, 9],
+                            [2, 0, main, 9, 12],
+                            [1, 0, main, 12, 14],
+                            [3, 0, main, 14, 14],
+                            [3, 1, main, 14, 21],
+                            [3, 2, main, 21, 26]
+                        ],
+                        [
+                            def,
+                            ["a", [[main, -2, 0]], "x0"],
+                            ["b", [[main, -2, 0]], "x1"],
+                            ["c", [[main, -2, 0]], "x2"],
+                            ["p", [[main, -2, 0]], "x3"],
+                            ["v", [[main, -1, 0]], "=p"],
+                            ["r", [[main, 17, 0]], "x0"]
+                        ],
+                        [use],
+                        [calls, [17, [air, 3, 1, main], 1]],
+                        [site, 17, [plan, ["x3", val, -24]]]
+                    ],
+                    ['air-fn', Fname],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, i64, b1], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, i64, gpr, 1], [2, b1, gpr, 2]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Build a 2-function AArch64 R1-R4 dump where caller adds 8 to `h`'s return and stores into a GC slot.
+%% `mode`: `'ok` (fixnum join), `'nonfix` (mixed edge), `'handler` (`(attrs handler)`), `'entry` (entry backedge), `'switch`.
+% local
+% -spec xav_a64_r14_phi_dump(string(), atom()) -> list().
+xav_a64_r14_phi_dump(Prefix, Mode) ->
+    Hnm = (Prefix ++ "_h"),
+    Cnm = (Prefix ++ "_c"),
+    Hsym = al_sym(Hnm),
+    HAir = case (Mode =:= entry) of
+        true -> [
+            func,
+            Hsym,
+            [[x, val], [c, b1]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                block,
+                entry,
+                [[x, val], [c, b1]],
+                ['=', [z, val], ['h.const', [i, 0]]],
+                [br, c, [done], [entry, z, c]]
+            ],
+            [block, done, nil, [ret, x]]
+        ];
+        false -> case (Mode =:= switch) of
+            true -> [
+                func,
+                Hsym,
+                [[x, val, [fix]], [y, val], [k, i64], [c, b1]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [block, entry, [[x, val, [fix]], [y, val], [k, i64], [c, b1]], [br, c, [join, x], swb]],
+                [block, swb, nil, [switch, k, [[[i, 1], [join, y]]], [default, [join, x]]]],
+                [block, join, [[p, val]], [ret, p]]
+            ];
+            false -> [
+                func,
+                Hsym,
+                case (Mode =:= nonfix) of
+                    true -> [[x, val, [fix]], [y, val], [c, b1]];
+                    false -> [[x, val, [fix]], [y, val, [fix]], [c, b1]]
+                end,
+                '->',
+                [val],
+                [attrs, noguard],
+                [block, entry, [[x, val], [y, val], [c, b1]], [br, c, [join, x], [join, y]]],
+                case (Mode =:= handler) of
+                    true -> [block, join, [[p, val]], [attrs, handler], [ret, p]];
+                    false -> [block, join, [[p, val]], [ret, p]]
+                end
+            ]
+        end
+    end,
+    CAir = case (Mode =:= entry) of
+        true -> [
+            func,
+            al_sym(Cnm),
+            [[x, val], [c, b1]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [block, entry, [[x, val], [c, b1]], ['=', [r, val], [call, [sym, Hsym], x, c]], [ret, r]]
+        ];
+        false -> case (Mode =:= switch) of
+            true -> [
+                func,
+                al_sym(Cnm),
+                [[x, val, [fix]], [y, val], [k, i64], [c, b1]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [
+                    block,
+                    entry,
+                    [[x, val, [fix]], [y, val], [k, i64], [c, b1]],
+                    ['=', [r, val], [call, [sym, Hsym], x, y, k, c]],
+                    [ret, r]
+                ]
+            ];
+            false -> [
+                func,
+                al_sym(Cnm),
+                [[x, val, [fix]], [y, val], [c, b1]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [
+                    block,
+                    entry,
+                    [[x, val, [fix]], [y, val], [c, b1]],
+                    ['=', [r, val], [call, [sym, Hsym], x, y, c]],
+                    [ret, r]
+                ]
+            ]
+        end
+    end,
+    [
+        'xa-air-a64-mir-dump',
+        "a64-r14-phi",
+        nil,
+        ['air-module', m, HAir, CAir],
+        [
+            [Hnm, 0, 16, true, [[lbl, Hnm], [ret]], nil],
+            [
+                Cnm,
+                2,
+                32,
+                true,
+                [
+                    [lbl, Cnm],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [bl, Hnm],
+                    ['add-i', 1, 0, 8],
+                    ['stur-x', 1, 29, -24],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil
+            ]
         ]
     ].
 
@@ -2150,6 +2400,36 @@ xav_a64_neg_gc_r14_cases_b() ->
                     [ret]
                 ]
             ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-csp-neg-lit-i64-drop-reload",
+            nil,
+            xav_a64_csp_lit_i64_dump("xfn_liti64_bad", 40, nil),
+            "differs from the machine saves"
+        ],
+        [
+            "a64-r14-neg-air-phi-nonfix",
+            nil,
+            xav_a64_r14_phi_dump("xfn_phin1", nonfix),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-air-phi-handler",
+            nil,
+            xav_a64_r14_phi_dump("xfn_phin2", handler),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-air-entry-backedge",
+            nil,
+            xav_a64_r14_phi_dump("xfn_phin3", entry),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-air-switch-nonfix",
+            nil,
+            xav_a64_r14_phi_dump("xfn_phin4", switch),
             "R1 violation: raw/uninit value live in GC-root slot"
         ]
     ].

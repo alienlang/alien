@@ -2402,11 +2402,7 @@ pub mod acr_http_pool {
     // !caps: (!io !fs-ro !actors !try)
     fn pool_dispatch(pool: HttpPool, scheme: String, origin: String, host: String, auth: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, timeout_ms: i64, topts: HashMap<Symbol, String>, cap: i64) -> Option<HttpPoolResp> {
         let req_path = (if (path.len() > 0) { path } else { "/" });
-        let tmo = if (timeout_ms > 0) {
-            timeout_ms
-        } else {
-            httppoolopts_request_timeout_ms(httppool_opts(pool))
-        };
+        let tmo = clamp_pos(timeout_ms, httppoolopts_request_timeout_ms(httppool_opts(pool)), 1, 86400000);
         let deadline_ns = al_wrap((net::acr_monotonic_ns() + al_wrap((tmo * 1000000))));
         if (!(al_truthy(&(hp::http_token_range_p(method, 0, method.len()))) &&
             al_truthy(&(hp::wire_atom_p(req_path))) &&
@@ -2651,11 +2647,12 @@ pub mod acr_http_pool {
         PoolErrClosed,
     }
 
-    /// Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed.
+    /// Default pinned-ex options: deadline timeout-ms from now (clamped to 1..86400000 ms), 64 KiB head cap,
+    /// 16 MiB body cap, reuse allowed.
     // !caps: !io
     pub fn http_pool_req_opts_default(timeout_ms: i64) -> HttpPoolReqOpts {
         make_httppoolreqopts(
-            al_wrap((net::acr_monotonic_ns() + al_wrap(((if (timeout_ms > 0) { timeout_ms } else { 10000 }) * 1000000)))),
+            al_wrap((net::acr_monotonic_ns() + al_wrap((clamp_pos(timeout_ms, 10000, 1, 86400000) * 1000000)))),
             65536,
             16777216,
             None

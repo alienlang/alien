@@ -360,81 +360,82 @@ def xav_a64_csp_arg_ren(as_: Any, ps: list[Any], acc: list[Any], ax: list[Any], 
     if ((not pairp(as_)) or (ps is None)):
         return acc
     else:
-        return xav_a64_csp_arg_ren(tail(as_), tail(ps), (
-            (
-                lambda al:
-                    (
-                        lambda fa:
-                            (
-                                lambda tp:
-                                    (
-                                        lambda sl:
-                                            (
-                                                lambda kw:
-                                                    (
-                                                        lambda acc0:
-                                                            ((
-                                                                lambda a1:
-                                                                    (
-                                                                        cons(
-                                                                            cons(cons(sym("v"), fa), cons(sym("v"), tp)),
-                                                                            cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), a1)
-                                                                        )
-                                                                        if al_truthy(uniq)
-                                                                        else a1
-                                                                    )
-                                                            )(cons(
-                                                                    cons(sl, cons(cons(sym("c"), al_at(ax, 8)), cons(sym("w"), tp))),
-                                                                    cons(
-                                                                        cons(sl, cons(cons(sym("v"), fa), cons(sym("v"), tp))),
-                                                                        cons(cons(sl, cons(cons(sym("w"), fa), cons(sym("w"), tp))), acc0)
-                                                                    )
-                                                                )) if ((not al_num_eq(sl, -1)) and (tp in al_at(ax, 8))) else ((
-                                                                lambda a1:
-                                                                    (
-                                                                        cons(
-                                                                            cons(cons(sym("v"), fa), cons(sym("v"), tp)),
-                                                                            cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), a1)
-                                                                        )
-                                                                        if al_truthy(uniq)
-                                                                        else a1
-                                                                    )
-                                                            )(cons(
-                                                                    cons(sl, cons(cons(sym("v"), fa), cons(sym("v"), tp))),
-                                                                    cons(cons(sl, cons(cons(sym("w"), fa), cons(sym("w"), tp))), acc0)
-                                                                )) if (not al_num_eq(sl, -1)) else cons(
-                                                                cons(cons(sym("v"), fa), cons(sym("v"), tp)),
-                                                                cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), acc0)
-                                                            )))
-                                                    )((cons(cons(cons(sym("k"), kw), cons(sym("w"), tp)), acc) if al_truthy(fixnump(kw)) else acc))
-                                            )(al_map_get_or(al_at(ax, 9), fa, None))
-                                    )(al_map_get_or(al_at(ax, 6), head(head(ps)), -1))
-                            )(xav_a64_csp_root(al, head(head(ps)), 16))
-                    )(xav_a64_csp_root(al, str(head(as_)), 16))
-            )(al_at(ax, 3))
-            if symbolp(head(as_))
-            else (
+        return xav_a64_csp_arg_ren(tail(as_), tail(ps), ((
+            lambda al:
                 (
-                    lambda al:
+                    lambda fa:
                         (
                             lambda tp:
                                 (
                                     lambda sl:
                                         (
-                                            cons(cons(sl, cons(cons(sym("k"), head(tail(head(as_)))), cons(sym("v"), tp))), acc)
-                                            if (not al_num_eq(sl, -1))
-                                            else acc
-                                        )
+                                            lambda kw:
+                                                (
+                                                    lambda acc0:
+                                                        ((
+                                                            lambda a1:
+                                                                (
+                                                                    cons(
+                                                                        cons(cons(sym("v"), fa), cons(sym("v"), tp)),
+                                                                        cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), a1)
+                                                                    )
+                                                                    if al_truthy(uniq)
+                                                                    else a1
+                                                                )
+                                                        )(cons(
+                                                                cons(sl, cons(cons(sym("c"), al_at(ax, 8)), cons(sym("w"), tp))),
+                                                                cons(
+                                                                    cons(sl, cons(cons(sym("v"), fa), cons(sym("v"), tp))),
+                                                                    cons(cons(sl, cons(cons(sym("w"), fa), cons(sym("w"), tp))), acc0)
+                                                                )
+                                                            )) if ((not al_num_eq(sl, -1)) and (tp in al_at(ax, 8))) else ((
+                                                            lambda a1:
+                                                                (
+                                                                    cons(
+                                                                        cons(cons(sym("v"), fa), cons(sym("v"), tp)),
+                                                                        cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), a1)
+                                                                    )
+                                                                    if al_truthy(uniq)
+                                                                    else a1
+                                                                )
+                                                        )(cons(
+                                                                cons(sl, cons(cons(sym("v"), fa), cons(sym("v"), tp))),
+                                                                cons(cons(sl, cons(cons(sym("w"), fa), cons(sym("w"), tp))), acc0)
+                                                            )) if (not al_num_eq(sl, -1)) else cons(
+                                                            cons(cons(sym("v"), fa), cons(sym("v"), tp)),
+                                                            cons(cons(cons(sym("w"), fa), cons(sym("w"), tp)), acc0)
+                                                        )))
+                                                )((cons(cons(cons(sym("k"), kw), cons(sym("w"), tp)), acc) if al_truthy(fixnump(kw)) else acc))
+                                        )(al_map_get_or(al_at(ax, 9), fa, None))
                                 )(al_map_get_or(al_at(ax, 6), head(head(ps)), -1))
                         )(xav_a64_csp_root(al, head(head(ps)), 16))
-                )(al_at(ax, 3))
-                if (pairp(head(as_)) and
-                    al_eq(head(head(as_)), sym("i")) and
-                    pairp(tail(head(as_))) and
-                    al_truthy(fixnump(head(tail(head(as_))))))
-                else acc
-            )
-        ), ax, uniq)
+                )(xav_a64_csp_root(al, str(head(as_)), 16))
+        )(al_at(ax, 3)) if symbolp(head(as_)) else ((
+            lambda al:
+                (
+                    lambda pty:
+                        (
+                            lambda n:
+                                (
+                                    lambda kw:
+                                        (
+                                            lambda tp:
+                                                (
+                                                    lambda sl:
+                                                        (
+                                                            cons(cons(sl, cons(cons(sym("k"), kw), cons(sym("v"), tp))), acc)
+                                                            if ((not al_num_eq(sl, -1)) and al_truthy(fixnump(kw)))
+                                                            else acc
+                                                        )
+                                                )(al_map_get_or(al_at(ax, 6), head(head(ps)), -1))
+                                        )(xav_a64_csp_root(al, head(head(ps)), 16))
+                                )(((lambda s: (s if al_num_eq((s >> 3), n) else None))(al_wrap((n << 3))) if al_equal(pty, "val") else (n if al_truthy(member(pty, ["i64", "i32", "i16", "i8", "b1"])) else None)))
+                        )(head(tail(head(as_))))
+                )(tail(head(ps)))
+        )(al_at(ax, 3)) if (pairp(head(as_)) and
+            al_eq(head(head(as_)), sym("i")) and
+            pairp(tail(head(as_))) and
+            al_truthy(fixnump(head(tail(head(as_)))))) else acc)), ax, uniq)
 
 # Entry rename of the function parameters `fparams`: GPR-class parameters arrive in `x0..x7`, `f64`/`f32` ones in
 # `d0..d7` (0..7) and `d16..d23` (8..15, raw-f64-v2 ABI), in order (others stay unbound or on the caller stack).

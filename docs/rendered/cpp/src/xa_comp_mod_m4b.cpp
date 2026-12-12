@@ -2023,10 +2023,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
-/// codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
+/// Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
+/// codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
 // local
-[[nodiscard]] AlVal xa_air_m4b_par_fused_stream_loop(auto hfuncs, auto data_kinds, auto fn_lbl_map, auto data_map, auto bclo_tbl, auto mod, auto sst, auto sdefs, auto target, auto nhr_ctx, auto jit_p, auto bclo_seen, auto bclo_acc, auto rt_seen, auto rt_acc, auto pctx, auto kd_ctx) {
+[[nodiscard]] AlVal xa_air_m4b_par_fused_stream_loop(auto hfuncs, auto data_kinds, auto fn_lbl_map, auto data_map, auto bclo_tbl, auto mod, auto sst, auto sdefs, auto target, auto ptw_nogc, auto nhr_ctx, auto jit_p, auto bclo_seen, auto bclo_acc, auto rt_seen, auto rt_acc, auto pctx, auto kd_ctx) {
   if (al_is_null(hfuncs)) {
     return al_list(mod, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc);
   } else {
@@ -2076,7 +2076,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nullptr,
       target,
       nullptr,
-      nullptr,
+      ptw_nogc,
       nhr_ctx
     );
     if (al_truthy(xa_air_err_p(res))) {
@@ -2101,6 +2101,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         nsst,
         nsdefs,
         target,
+        ptw_nogc,
         nhr_ctx,
         jit1,
         nb_seen,
@@ -2162,6 +2163,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       sst,
       sdefs,
       target,
+      ptw_nogc,
       al_if(al_is_null(ptw_nhr), [&]() { return al_cons(al_sym("local"), xa_air_ra_target_x64_for_nhr(target)); }, [&]() { return al_cons(ptw_nhr, xa_air_ra_target_x64_for_nhr(target)); }),
       jit_p,
       bclo_seen,

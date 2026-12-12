@@ -1295,7 +1295,9 @@
                       (t 'mul-ovf)))
               (res (xa-be-a64-emit-alu-ovf-core kind d0-xloc nil nil
                      (nth 0 largs) (nth 1 largs) loc-map vmap fr data-map st)))
-         (xa-be-a64-emit-cc-br (car res) bid tbref fbref next-bid air-fn ctx (cdr res)))))))
+         (if (equal (car res) "never")
+           (xa-be-a64-emit-jump-to-bref bid fbref next-bid air-fn ctx (cdr res))
+           (xa-be-a64-emit-cc-br (car res) bid tbref fbref next-bid air-fn ctx (cdr res))))))))
 
 ;; Emit an inline trap call on AArch64, setting up an x29/x30 frame first when the enclosing function is frameless.
 (def xa-be-a64-emit-trap-call (lbl fr st)
