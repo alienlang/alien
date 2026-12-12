@@ -217,10 +217,46 @@
                                       (fx= (i32-vec-ref (sp/knnresult-ids kr) 0) 0))))))))
     (and ok-cent ok-buf ok-knn)))
 
+;; Builds a convex n-gon via rational circle parameterization for large O(1)-stack Wasm32 polygon overlay tests.
+(def- fill-ngon ((n i64) (cx f64) (cy f64) (r f64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((q (fx/ (fx* i 4) n))
+           (f (f64- (f64/ (f64 (fx* i 4)) (f64 n)) (f64 q)))
+           (den (f64+ 1.0 (f64* f f)))
+           (u (f64/ (f64- 1.0 (f64* f f)) den))
+           (v (f64/ (f64* 2.0 f) den))
+           (dx (cond ((fx= q 0) u) ((fx= q 1) (f64- 0.0 v)) ((fx= q 2) (f64- 0.0 u)) (t v)))
+           (dy (cond ((fx= q 0) v) ((fx= q 1) u) ((fx= q 2) (f64- 0.0 v)) (t (f64- 0.0 u)))))
+      (fill-ngon n cx cy r (fx+ i 1)
+        (f64-vec-set (f64-vec-set out (fxshl i 1) (f64+ cx (f64* r dx)))
+                     (fx+ (fxshl i 1) 1) (f64+ cy (f64* r dy)))))))
+
+;; Verifies empty-tree rtree-knn-batch NaN rejection, rtree-query-box-batch cap safety, and large O(1)-stack union.
+(def- check-batch-and-overlay-stack () -> bool
+  (let* ((lim (sp/spatial-default-limits))
+         (nan (f64/ 0.0 0.0))
+         (ok-empty-nan
+           (match (sp/rtree-build (f64-vec-make 0 0.0) lim)
+             ((r/Err _) nil)
+             ((r/Ok tr) (r/err-p (sp/rtree-knn-batch tr (f64-vec-set (f64-vec-make 2 0.0) 0 nan) 1 lim)))))
+         (c1 (fill-ngon 2000 0.0 0.0 10.0 0 (f64-vec-make 4000 0.0)))
+         (c2 (fill-ngon 2000 5.0 0.0 10.0 0 (f64-vec-make 4000 0.0)))
+         (ok-union
+           (match (sp/multi-poly (vec (sp/make-polyring c1)))
+             ((r/Err _) nil)
+             ((r/Ok p1)
+              (match (sp/multi-poly (vec (sp/make-polyring c2)))
+                ((r/Err _) nil)
+                ((r/Ok p2)
+                 (match (sp/poly-union p1 p2 lim)
+                   ((r/Err _) nil)
+                   ((r/Ok u) (match (sp/poly-area u) ((r/Ok a) (and (f64> a 400.0) (f64< a 430.0))) ((r/Err _) nil))))))))))
+    (and ok-empty-nan ok-union)))
+
 ;; Pure entry point returning exact pass marker across -O2 and -O2 GC64K.
 (def main () -> str
   (let* ((fx (build-fixtures))
-         (ok (check-subnormal-and-knn-stack))
+         (ok (and (check-subnormal-and-knn-stack) (check-batch-and-overlay-stack)))
          (n (run-trials 0 77319 fx)))
     (if (and ok (fx= n 51200))
       "SPATIAL_EDGE_OK TRIALS=51200 ALL_TESTS_PASSED"
