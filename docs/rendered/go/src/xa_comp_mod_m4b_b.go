@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1441,9 +1441,8 @@ func xaAirM4bCmodBclosTbl(cmod any, bcloTbl any) any {
 }
 
 // Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus optional runtime preparation task `prep`
-// and deferred type check `chk`. When `prep` is nil, no heavy runtime index or data graph crosses the worker
-// transfer buffer (`rt_w2p_xfer_pack_opt`), and an unchecked wave dispatches `pmap-vec` directly without tagging.
-// Returns (chunk-results . preparation).
+// and deferred type check `chk`. Places `tychk` (and `rtprep` when present) at the head of the task vector so
+// long validation runs overlap from t=0 instead of forming a wave-end straggler. Returns (chunk-results . preparation).
 func xaAirM4bPmapFused(tasks any, tag any, chk any, prep any) any {
 	n := alLen(tasks)
 	if ((prep == nil) && (chk == nil)) {
@@ -1452,18 +1451,17 @@ func xaAirM4bPmapFused(tasks any, tag any, chk any, prep any) any {
 			tasks,
 		), nil)
 	} else if (prep == nil) {
-		rv := pmapVec(
-			xaAirM4bChkWaveWorker,
-			xaAirListToVec(xaAirM4bTagTasksLoop(tasks, tag, alWrap((n - 1)), []any{alCons(alSym("tychk"), chk)})),
-		)
-		return alCons(xaAirVecFromLoop(rv, 0, n, nil), nil)
+		tlist := alCons(alCons(alSym("tychk"), chk), xaAirM4bTagTasksLoop(tasks, tag, alWrap((n - 1)), nil))
+		rv := pmapVec(xaAirM4bChkWaveWorker, xaAirListToVec(tlist))
+		return alCons(xaAirVecFromLoop(rv, 1, alWrap((n + 1)), nil), nil)
+	} else if (chk == nil) {
+		tlist := alCons(alCons(alSym("rtprep"), prep), xaAirM4bTagTasksLoop(tasks, tag, alWrap((n - 1)), nil))
+		rv := pmapVec(xaAirM4bChkWaveWorker, xaAirListToVec(tlist))
+		return alCons(xaAirVecFromLoop(rv, 1, alWrap((n + 1)), nil), alAt(rv, 0))
 	} else {
-		tail := alCons(alCons(alSym("rtprep"), prep), func() any { if (chk == nil) { return nil }; return []any{alCons(alSym("tychk"), chk)} }())
-		rv := pmapVec(
-			xaAirM4bChkWaveWorker,
-			xaAirListToVec(xaAirM4bTagTasksLoop(tasks, tag, alWrap((n - 1)), tail)),
-		)
-		return alCons(xaAirVecFromLoop(rv, 0, n, nil), alAt(rv, n))
+		tlist := alCons(alCons(alSym("tychk"), chk), alCons(alCons(alSym("rtprep"), prep), xaAirM4bTagTasksLoop(tasks, tag, alWrap((n - 1)), nil)))
+		rv := pmapVec(xaAirM4bChkWaveWorker, xaAirListToVec(tlist))
+		return alCons(xaAirVecFromLoop(rv, 2, alWrap((n + 2)), nil), alAt(rv, 1))
 	}
 }
 
@@ -1478,7 +1476,7 @@ func xaAirM4bTagTasksLoop(tasks any, tag any, i any, acc any) any {
 
 // Execute User chunks, optional Top chunk, and the single full RT worker in ONE `pmap-vec` wave for full-JIT builds,
 // hiding all RT loading, template indexing, and linking completely behind user codegen, then emit the deterministic ELF64.
-// A pending deferred type check `chk` rides the same wave as its last task (see `xa-air-m4b-pmap-fused`).
+// A pending deferred type check `chk` runs at task index 0 so it never becomes a tail straggler after user chunks.
 func xaAirM4bFinishUnifiedJit(cmodp any, topFn any, userTasks any, topTask any, kUser any, idBase any, chk any) any {
 	hasTop := (!(topTask == nil))
 	rtOff := func() any { if alTruthy(hasTop) { return alWrap((kUser + 1)) }; return kUser }()
@@ -1491,11 +1489,8 @@ func xaAirM4bFinishUnifiedJit(cmodp any, topFn any, userTasks any, topTask any, 
 		if (chk == nil) {
 			return pmapVec(xaAirM4bUnifiedWorker, xaAirListToVec(allList))
 		} else {
-			rv := pmapVec(
-				xaAirM4bUnifiedWorker,
-				xaAirListToVec(xaAppendFast(allList, []any{alCons(alSym("tychk"), chk)})),
-			)
-			return xaAirVecFromLoop(rv, 0, alWrap((alLen(rv) - 1)), nil)
+			rv := pmapVec(xaAirM4bUnifiedWorker, xaAirListToVec(alCons(alCons(alSym("tychk"), chk), allList)))
+			return xaAirVecFromLoop(rv, 1, alLen(rv), nil)
 		}
 	}()
 	jitNoteP := xaAirM4bJitNoteP(true, cmodp)
@@ -1860,6 +1855,320 @@ func xaAirM4bThinPass(fns any, tc any, thin any, loops any, room any, changed an
 	}
 }
 
+// Index each function name to its declared AIR return-type list (mirrors `xa-air-opt-h-inline-build-rets-map`).
+// local
+// !unique: acc: !map, -> !map
+func xaAirM4bInlRetsMap(fns any, acc map[any]any) map[any]any {
+	if (fns == nil) {
+		return acc
+	} else {
+		fn := alHead(fns)
+		return xaAirM4bInlRetsMap(alTail(fns), alPut(acc, xaAirFnName(fn), xaAirFnRets(fn)))
+	}
+}
+
+// Post-inline fold + single-pred CFG simplification on one changed `-O2` `loop-opt` function.
+// local
+func xaAirM4bInlFoldOne(fn any) any {
+	f1 := xaAirOptHFnWithLiterals(fn, nil)
+	bs := xaAirFnBlocks(f1)
+	nb := alLen(bs)
+	if ((nb <= 1) || alTruthy(xaAirOptHasHandlerP(bs, 0, nb))) {
+		return f1
+	} else {
+		sc := xaAirOptLSimpCfgCore(bs, bs, xaAirFnBlkidx(f1), xaAirFnValtbl(f1), nil, nil, true)
+		if (nth(2, sc) == nil) {
+			return f1
+		} else {
+			return xaAirOptHFnWithLiterals(xaAirOptRebuildFnBi(f1, nth(0, sc), nth(1, sc)), nil)
+		}
+	}
+}
+
+// Tag each function of `fns` as `(weight . (idx . fn))` for LPT-balanced parallel local inlining.
+// local
+func xaAirM4bInlWeightIdx(fns any, idx int64, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(fns)
+		return xaAirM4bInlWeightIdx(
+			alTail(fns),
+			alWrap((idx + 1)),
+			alCons(alCons(xaAirHfnWeight(fn), alCons(idx, fn)), acc),
+		)
+	}
+}
+
+// Pack LPT buckets of `(idx . fn)` pairs into `pmap-vec` tasks sharing `cand-map`, `fix-m`, and `fold-p`.
+// local
+func xaAirM4bInlMkTasks(buckets any, candMap any, fixM any, foldP any, acc any) any {
+	if (buckets == nil) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAirM4bInlMkTasks(
+			alTail(buckets),
+			candMap,
+			fixM,
+			foldP,
+			alCons([]any{alHead(buckets), candMap, fixM, foldP}, acc),
+		)
+	}
+}
+
+// Worker inner loop running `xa-air-opt-h-inline-fn` and optional inter-pass `-O2` fold on one LPT bucket,
+// returning only `(idx . new-fn)` entries for functions that actually changed (zero transfer for unchanged functions).
+// local
+func xaAirM4bInlChunkLoop(items any, candMap any, fixM any, foldP any, edits any) any {
+	if (items == nil) {
+		return edits
+	} else {
+		it := alHead(items)
+		idx := alHead(it)
+		fn := alTail(it)
+		f1 := xaAirOptHInlineFn(fn, candMap, fixM)
+		if alEq(f1, fn) {
+			return xaAirM4bInlChunkLoop(alTail(items), candMap, fixM, foldP, edits)
+		} else {
+			f2 := func() any { if (alTruthy(foldP) && alTruthy(xaAirIpaLoopOptP(f1))) { return xaAirM4bInlFoldOne(f1) }; return f1 }()
+			return xaAirM4bInlChunkLoop(alTail(items), candMap, fixM, foldP, alCons(alCons(idx, f2), edits))
+		}
+	}
+}
+
+// `pmap-vec` worker for one parallel AIR-H local-inlining LPT bucket.
+// local
+func xaAirM4bInlChunkWorker(task any) any {
+	return xaAirM4bInlChunkLoop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nil)
+}
+
+// Insert one bucket's `(idx . new-fn)` edits into `!map` `emap`.
+// local
+// !unique: emap: !map, -> !map
+func xaAirM4bInlPutEdits(edits any, emap map[any]any) map[any]any {
+	if (edits == nil) {
+		return emap
+	} else {
+		e := alHead(edits)
+		return xaAirM4bInlPutEdits(alTail(edits), alPut(emap, alHead(e), alTail(e)))
+	}
+}
+
+// Merge all parallel local-inlining worker edit lists in `rv[i..n)` into one `!map`.
+// local
+// !unique: emap: !map, -> !map
+func xaAirM4bInlCollectEdits(rv any, i int64, n int64, emap map[any]any) map[any]any {
+	if (i >= n) {
+		return emap
+	} else {
+		return xaAirM4bInlCollectEdits(rv, alWrap((i + 1)), n, xaAirM4bInlPutEdits(alAt(rv, i), emap))
+	}
+}
+
+// Splice changed functions from `emap` back into `fns` in exact module order, keeping `eq` identity on unchanged entries.
+// local
+func xaAirM4bInlSplice(fns any, idx int64, emap any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		hit := alGet(emap, idx)
+		return xaAirM4bInlSplice(
+			alTail(fns),
+			alWrap((idx + 1)),
+			emap,
+			alCons(func() any { if (hit == nil) { return alHead(fns) }; return hit }(), acc),
+		)
+	}
+}
+
+// Parallel bit-identical round of `xa-air-opt-h-inline-local-fns` (fusing `inline-fn` and inter-pass `-O2` fold).
+// local
+func xaAirM4bInlPassLoop(funcs any, dataKinds any, retsMap any, candMap any, rem int64) any {
+	if ((rem <= 0) || (alLen(candMap) == 0)) {
+		return funcs
+	} else {
+		devirtFns := xaAirOptParTcDevirtFns(funcs, funcs, candMap)
+		candMap2 := func() any { if alEq(devirtFns, funcs) { return candMap }; return xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap) }()
+		fixM := func() any { if alTruthy(xaAirOptHMvCandsP(mapKeys(candMap2), candMap2)) { return xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, nil)) }; return map[any]any{} }()
+		foldP := (rem > 1)
+		bks := xaAirLptPartition(xaAirM4bInlWeightIdx(devirtFns, 0, nil), 16)
+		rv := pmapVec(xaAirM4bInlChunkWorker, xaAirM4bInlMkTasks(bks, candMap2, fixM, foldP, nil))
+		emap := xaAirM4bInlCollectEdits(rv, 0, alLen(rv), map[any]any{})
+		if (alLen(emap) == 0) {
+			return devirtFns
+		} else {
+			pass1b := xaAirM4bInlSplice(devirtFns, 0, emap, nil)
+			if (!alTruthy(foldP)) {
+				return pass1b
+			} else {
+				candNext := xaAirOptHInlineUpdateCands(devirtFns, pass1b, dataKinds, retsMap, candMap2)
+				return xaAirM4bInlPassLoop(pass1b, dataKinds, retsMap, candNext, alWrap((rem - 1)))
+			}
+		}
+	}
+}
+
+// Split `funcs` into `k` contiguous chunks of size `q` (+1 for the first `r`) for parallel candidate screening.
+// local
+func xaAirM4bInlCandsTasks(funcs any, i int64, k int64, q int64, r int64, dataKinds any, retsMap any, acc any) any {
+	if (i >= k) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		sz := func() any { if (i < r) { return alWrap((q + 1)) }; return q }()
+		pr := xaTakeDrop(funcs, sz, nil)
+		return xaAirM4bInlCandsTasks(
+			alTail(pr),
+			alWrap((i + 1)),
+			k,
+			q,
+			r,
+			dataKinds,
+			retsMap,
+			alCons([]any{alHead(pr), dataKinds, retsMap}, acc),
+		)
+	}
+}
+
+// `pmap-vec` worker returning only the eligible `(name . fn)` pairs for one candidate-screening slice.
+// local
+func xaAirM4bInlCandsWorker(task any) any {
+	cm := xaAirOptHInlineBuildCandsLoop(nth(0, task), nth(1, task), nth(2, task), map[any]any{})
+	return xaAirM4bInlMapToPairs(mapKeys(cm), cm, nil)
+}
+
+// Convert a small map `m` into `(key . val)` pairs for lightweight `pmap-vec` return.
+// local
+func xaAirM4bInlMapToPairs(ks any, m any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xaAirM4bInlMapToPairs(alTail(ks), m, alCons(alCons(alHead(ks), alGet(m, alHead(ks))), acc))
+	}
+}
+
+// Merge worker candidate pair lists `rv[i..n)` into one `!map`.
+// local
+// !unique: acc: !map, -> !map
+func xaAirM4bInlMergeCands(rv any, i int64, n int64, acc map[any]any) map[any]any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirM4bInlMergeCands(rv, alWrap((i + 1)), n, xaAirM4bInlPutEdits(alAt(rv, i), acc))
+	}
+}
+
+// Parallel bit-identical twin of `xa-air-opt-h-inline-local-fns` for large M4b modules (`>= 64` functions).
+// local
+func xaAirM4bInlineLocalPar(funcs any, dataKinds any) any {
+	n := xaListLen(funcs)
+	if (n < 64) {
+		return xaAirOptHInlineLocalFns(funcs, dataKinds)
+	} else {
+		retsMap := xaAirM4bInlRetsMap(funcs, map[any]any{})
+		candMap := func() any {
+			if (n < 256) {
+				return xaAirOptHInlineBuildCandsLoop(funcs, dataKinds, retsMap, map[any]any{})
+			} else {
+				k := 8
+				q := alWrap(alDiv(n, k))
+				r := alWrap((n - alWrap((q * k))))
+				rv := pmapVec(
+					xaAirM4bInlCandsWorker,
+					xaAirM4bInlCandsTasks(funcs, 0, k, q, r, dataKinds, retsMap, nil),
+				)
+				return xaAirM4bInlMergeCands(rv, 0, alLen(rv), map[any]any{})
+			}
+		}()
+		return xaAirM4bInlPassLoop(
+			funcs,
+			dataKinds,
+			retsMap,
+			candMap,
+			func() any { if alTruthy(xaAirOptParAnyLoopOptP(funcs)) { return 4 }; return 2 }(),
+		)
+	}
+}
+
+// Worker rewriting one bucket of `(idx . fn)` pairs with `xa-air-m4b-inline-air-one`, returning only changed entries.
+// local
+func xaAirM4bAirInlChunkLoop(items any, cands any, thin any, edits any) any {
+	if (items == nil) {
+		return edits
+	} else {
+		it := alHead(items)
+		fn := alTail(it)
+		nf := xaAirM4bInlineAirOne(fn, cands, thin)
+		return xaAirM4bAirInlChunkLoop(
+			alTail(items),
+			cands,
+			thin,
+			func() any { if alEq(nf, fn) { return edits }; return alCons(alCons(alHead(it), nf), edits) }(),
+		)
+	}
+}
+
+// `pmap-vec` worker for parallel `xa-air-m4b-inline-air-fns`.
+// local
+func xaAirM4bAirInlWorker(task any) any {
+	return xaAirM4bAirInlChunkLoop(nth(0, task), nth(1, task), nth(2, task), nil)
+}
+
+// Pack LPT buckets for `xa-air-m4b-air-inl-worker`.
+// local
+func xaAirM4bAirInlTasks(buckets any, cands any, thin any, acc any) any {
+	if (buckets == nil) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAirM4bAirInlTasks(
+			alTail(buckets),
+			cands,
+			thin,
+			alCons([]any{alHead(buckets), cands, thin}, acc),
+		)
+	}
+}
+
+// Parallel bit-identical twin of `xa-air-m4b-inline-air-fns`, returning `fns` unchanged when no site matched.
+// local
+func xaAirM4bInlineAirFnsPar(fns any, cands any, thin any) any {
+	if (xaListLen(fns) < 64) {
+		return xaAirM4bInlineAirFns(fns, cands, thin, nil)
+	} else {
+		bks := xaAirLptPartition(xaAirM4bInlWeightIdx(fns, 0, nil), 16)
+		rv := pmapVec(xaAirM4bAirInlWorker, xaAirM4bAirInlTasks(bks, cands, thin, nil))
+		emap := xaAirM4bInlCollectEdits(rv, 0, alLen(rv), map[any]any{})
+		if (alLen(emap) == 0) {
+			return fns
+		} else {
+			return xaAirM4bInlSplice(fns, 0, emap, nil)
+		}
+	}
+}
+
+// Deterministic greedy thin-phase selector over precomputed per-function rewrites `emap`, preserving exact `room` order.
+// local
+func xaAirM4bThinPick(fns any, idx int64, emap any, loops any, room int64, changed any, acc any) any {
+	if (fns == nil) {
+		return []any{reverse(acc), room, changed}
+	} else {
+		fn := alHead(fns)
+		nf := func() any { if (room > 0) { return alGet(emap, idx) }; return nil }()
+		bs := func() any { if (nf == nil) { return nil }; return xaAirFnBlocks(fn) }()
+		take := ((!(nf == nil)) && alEq(loops, xaAirM4bBlksLoopP(bs, 0, alLen(bs))))
+		d := func() any { if alTruthy(take) { return alWrap((xaAirM4bFnInsts(nf) - xaAirM4bFnInsts(fn))) }; return 0 }()
+		ok := alAnd(take, func() any { return (d <= room) })
+		return xaAirM4bThinPick(
+			alTail(fns),
+			alWrap((idx + 1)),
+			emap,
+			loops,
+			func() any { if alTruthy(ok) { return alWrap((room - d)) }; return room }(),
+			alOr(changed, func() any { return ok }),
+			alCons(func() any { if alTruthy(ok) { return nf }; return fn }(), acc),
+		)
+	}
+}
+
 // Thin phase: inline the thin callees `tc` (thin set `thin`) outside cold blocks, loop-carrying functions first, while the
 // summed AIR-H instruction growth stays within 6% of the module's instructions plus the runtime estimate (thin sites
 // mostly fold away: each replaces a call, and with it the boxes of its `f64` arguments and result). Returns the
@@ -1870,21 +2179,53 @@ func xaAirM4bInlineThinPhase(fns any, tc any, thin any, rtEst any) any {
 		return nil
 	} else {
 		room := alWrap(alDiv(alWrap((6 * alWrap((xaAirM4bFnsInsts(fns, 0) + rtEst)))), 100))
-		p1 := xaAirM4bThinPass(fns, tc, thin, true, room, nil, nil)
-		p2 := xaAirM4bThinPass(nth(0, p1), tc, thin, nil, nth(1, p1), nth(2, p1), nil)
-		if alTruthy(nth(2, p2)) {
-			return nth(0, p2)
+		if (xaListLen(fns) < 64) {
+			p1 := xaAirM4bThinPass(fns, tc, thin, true, room, nil, nil)
+			p2 := xaAirM4bThinPass(nth(0, p1), tc, thin, nil, nth(1, p1), nth(2, p1), nil)
+			if alTruthy(nth(2, p2)) {
+				return nth(0, p2)
+			} else {
+				return nil
+			}
 		} else {
-			return nil
+			bks := xaAirLptPartition(xaAirM4bInlWeightIdx(fns, 0, nil), 16)
+			rv := pmapVec(xaAirM4bAirInlWorker, xaAirM4bAirInlTasks(bks, tc, thin, nil))
+			emap := xaAirM4bInlCollectEdits(rv, 0, alLen(rv), map[any]any{})
+			if (alLen(emap) == 0) {
+				return nil
+			} else {
+				p1 := xaAirM4bThinPick(fns, 0, emap, true, room, nil, nil)
+				p2 := xaAirM4bThinPick(nth(0, p1), 0, emap, nil, nth(1, p1), nth(2, p1), nil)
+				if alTruthy(nth(2, p2)) {
+					return nth(0, p2)
+				} else {
+					return nil
+				}
+			}
 		}
 	}
 }
 
-// Rewrite `fns` with the private candidates `pc` (at most 3 sites per caller), drop the names of `shk` left
-// unreferenced and run the generic AIR-H inliner. Returns `(cmod . fns)`.
+// Pre-plist stages of `xa-air-opt-h-inline-m4b-fns` using parallel local inlining: everything through `mv-stamp`,
+// stopping before `xa-air-ipa-plist-mod` (which only stamps `(kind list)` facts and never changes AIR instruction count).
 // local
-func xaAirM4bInlineApply(cmod any, fns any, pc any, shk any, kinds any) any {
-	rw := func() any { if (alLen(pc) == 0) { return fns }; return xaAirM4bInlineAirFns(fns, pc, map[any]any{}, nil) }()
+func xaAirM4bOptHPrePlist(funcs any, dataKinds any) any {
+	pre := xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds)
+	loc := xaAirM4bInlineLocalPar(pre, dataKinds)
+	return xaAirOptHMvStampFnsDk(
+		xaAirW13bPromoteMod(
+			xaAirIpaRetSroa(xaAirOptHInlineLeafLoopsFns(xaAirIpaSpecFixnum(loc), dataKinds), dataKinds),
+			dataKinds,
+		),
+		dataKinds,
+	)
+}
+
+// Rewrite `fns` with the private candidates `pc` (at most 3 sites per caller), drop unreferenced `shk` names, and run
+// the generic AIR-H inliner up through `mv-stamp` (deferring count-invariant `xa-air-ipa-plist-mod` to the winning branch).
+// local
+func xaAirM4bInlineApplyPrePlist(cmod any, fns any, pc any, shk any, kinds any) any {
+	rw := func() any { if (alLen(pc) == 0) { return fns }; return xaAirM4bInlineAirFnsPar(fns, pc, map[any]any{}) }()
 	shaken := xaAirM4bInlineShakeFns(
 		rw,
 		shk,
@@ -1892,12 +2233,12 @@ func xaAirM4bInlineApply(cmod any, fns any, pc any, shk any, kinds any) any {
 		map[any]any{},
 		nil,
 	)
-	return alCons(xaCmodUpd(cmod, _funord, xaAirM4bInlineKeepOrd(xaCmodXcmfunord(cmod), alTail(shaken), nil)), xaAirOptHInlineM4bFns(alHead(shaken), kinds))
+	return alCons(xaCmodUpd(cmod, _funord, xaAirM4bInlineKeepOrd(xaCmodXcmfunord(cmod), alTail(shaken), nil)), xaAirM4bOptHPrePlist(alHead(shaken), kinds))
 }
 
-// Inline the candidates of `ct` `(cands . thin)` into `fns`: the budgeted thin phase first, then the private picks at
-// their remaining sites under the original 1% guard measured from the thin result, so thin inlining never costs the
-// private picks their place; private names left unreferenced are dropped. Returns `(cmod . fns)`.
+// Inline the candidates of `ct` `(cands . thin)` into `fns`: budgeted thin phase first, then private picks under the
+// exact 1% AIR-H size guard; `xa-air-ipa-plist-mod` (which only stamps `(kind list)` facts and never alters instruction
+// counts) runs once on the winning branch instead of redundantly on a rejected private-pick attempt. Returns `(cmod . fns)`.
 // local
 func xaAirM4bInlinePhases(cmod any, fns any, ct any, plan any, kinds any) any {
 	cands := alHead(ct)
@@ -1915,19 +2256,22 @@ func xaAirM4bInlinePhases(cmod any, fns any, ct any, plan any, kinds any) any {
 	tshk := func() any { if alTruthy(thinOk) { return xaAirM4bInlineShakeable(mapKeys(thin), plan, map[any]any{}) }; return map[any]any{} }()
 	shk := xaAirM4bInlineShakeable(mapKeys(pc), plan, tshk)
 	base := xaAirM4bCountFnsInsts(fns1, 0)
-	r := func() any { if (alLen(pc) == 0) { return nil }; return xaAirM4bInlineApply(cmod, fns1, pc, shk, kinds) }()
+	r := func() any { if (alLen(pc) == 0) { return nil }; return xaAirM4bInlineApplyPrePlist(cmod, fns1, pc, shk, kinds) }()
 	delta := func() any { if (r == nil) { return 0 }; return alWrap((xaAirM4bCountFnsInsts(alTail(r), 0) - base)) }()
-	if ((!(r == nil)) && ((delta <= 0) || ((delta * 100) <= alWrap((base + rtEst))))) {
-		return r
-	} else if alTruthy(thinOk) {
-		return xaAirM4bInlineApply(cmod, fnsT, map[any]any{}, tshk, kinds)
-	} else {
-		return alCons(cmod, xaAirOptHInlineM4bFns(fns, kinds))
-	}
+	win := func() any {
+		if ((!(r == nil)) && ((delta <= 0) || ((delta * 100) <= alWrap((base + rtEst))))) {
+			return r
+		} else if alTruthy(thinOk) {
+			return xaAirM4bInlineApplyPrePlist(cmod, fnsT, map[any]any{}, tshk, kinds)
+		} else {
+			return alCons(cmod, xaAirM4bOptHPrePlist(fns, kinds))
+		}
+	}()
+	return alCons(alHead(win), xaAirIpaPlistMod(alTail(win), kinds))
 }
 
 // Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
-// (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
+// (a pending deferred type check `chk` rides zero-copy at index 0 of the parallel codegen wave, else runs before sequential codegen).
 func xaAirM4bO2InlineSinglePass(cmod any, plan0 any, chk any) any {
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
 	pk := xaAirM4bO2InlinePick(cmod, plan0, topFn)
@@ -1972,7 +2316,7 @@ func xaAirM4bO2InlinePick(cmod any, plan0 any, topFn any) any {
 		),
 		plan,
 	)
-	picked := func() any { if (alLen(alHead(ct)) == 0) { return alCons(cmod, xaAirOptHInlineM4bFns(fns, kinds)) }; return xaAirM4bInlinePhases(cmod, fns, ct, plan, kinds) }()
+	picked := func() any { if (alLen(alHead(ct)) == 0) { return alCons(cmod, xaAirIpaPlistMod(xaAirM4bOptHPrePlist(fns, kinds), kinds)) }; return xaAirM4bInlinePhases(cmod, fns, ct, plan, kinds) }()
 	return []any{alHead(picked), alTail(picked), data}
 }
 
@@ -2104,8 +2448,8 @@ func xaCompileAirM4bCmodElfChk(cmod any, prof any, chk any) any {
 }
 
 // Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
-// pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen. Only the sandbox
-// selects the sequential uninlined path; a `--caps` grant changes no code generation.
+// pending deferred type check `chk` rides at index 0 of the codegen wave, else runs before sequential codegen. Only
+// the sandbox selects the sequential uninlined path; a `--caps` grant changes no code generation.
 // !caps: (!jit !try)
 func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
@@ -3350,6 +3694,7 @@ func xaAirPwfPtwCfixBlks(blks any, b any, nb any, cfix any) any {
 }
 
 // Scan all module `hfuncs` building `(esc-map . const-arg-map)` for sound whole-module PTW entry `(range k k)` facts.
+// Skips the redundant `cfix` pre-pass on single-block functions where forward SSA order already defines every `h.const` first.
 func xaAirPwfPtwScanCargs(fns any, esc any, cam any) any {
 	if (fns == nil) {
 		return alCons(esc, cam)
@@ -3368,7 +3713,7 @@ func xaAirPwfPtwScanCargs(fns any, esc any, cam any) any {
 				return esc
 			}
 		}()
-		cf0 := xaAirPwfPtwCfixBlks(bs, 0, nb, map[any]any{})
+		cf0 := func() any { if (nb <= 1) { return map[any]any{} }; return xaAirPwfPtwCfixBlks(bs, 0, nb, map[any]any{}) }()
 		r := xaAirPwfPtwCaBlks(bs, 0, nb, nm, cf0, e0, cam)
 		return xaAirPwfPtwScanCargs(alTail(fns), alHead(r), alTail(r))
 	}
@@ -3882,7 +4227,8 @@ func xaAirPwfPtwParPrep(hfuncs any, dataKinds any, modData any, flm0 any) any {
 				if ((nth(1, tg) < 16) || (nth(2, tg) < 200)) {
 					return xaAirOptHlFnsLoop(pfns, dataKinds, nil, nil)
 				} else {
-					bks := xaAirOptParLptBuckets(nth(0, tg), xaAirChooseNchunks(nth(1, tg), nil))
+					nBks := func() any { if (nth(1, tg) >= 128) { return 32 }; return xaAirChooseNchunks(nth(1, tg), nil) }()
+					bks := xaAirOptParLptBuckets(nth(0, tg), nBks)
 					ts := xaAirOptParMkTasks(bks, alCons(dataKinds, nil), nil)
 					m := xaAirOptParMergeRes(pmapVec(xaAirOptHlParChunk, ts))
 					return xaAirOptParStripIdx(alTail(m), nil)

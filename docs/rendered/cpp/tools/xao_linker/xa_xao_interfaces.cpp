@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 127 fns, 0 structs | 40 effectful]
+// [Alien pure view (cpp) | 128 fns, 0 structs | 41 effectful]
 // effects: sys-exec=5, spawn=3
 
 #include <any>
@@ -799,18 +799,57 @@ template <typename A = AlVal>
   }
 }
 
-/// Estimate source work without reading bytes; an inconclusive stat keeps the existing parallel path.
+/// Hash manifest sources sequentially reusing already-probed `(path . stat)` tuples (re-statting on any size change).
 // local
 // effects: (!fs-ro !try)
-[[nodiscard]] bool xal_source_work_at_least_p(XalStrlist paths, int64_t remaining) {
-  if (al_is_null(paths)) {
-    return false;
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_hash_seq_fstats_pre(std::vector<AlVal> psts, int64_t idx, XalVeclist acc, auto src_map, int64_t tot_sz) {
+  if (al_list_empty(psts)) {
+    return std::make_tuple(al_reverse(acc), src_map, nullptr);
   } else {
-    const auto st = xal_stat_quiet(al_head(paths));
-    if (al_is_null(st) || (al_head(st) >= remaining)) {
-      return true;
+    const auto ps = al_head(psts);
+    const auto p = al_head(ps);
+    const auto st0 = al_tail(ps);
+    const auto src = xal_read_input(p);
+    if (al_is_null(src)) {
+      return std::make_tuple(nullptr, nullptr, al_cat("Cannot read source file: ", p));
     } else {
-      return xal_source_work_at_least_p(al_tail(paths), al_fx_sub(remaining, al_head(st)));
+      const auto st = al_if((al_len(src) == al_head(st0)), [&]() { return st0; }, [&]() { return xal_stat_quiet(p); });
+      if (al_is_null(st)) {
+        return std::make_tuple(nullptr, nullptr, al_cat("Cannot stat source file: ", p));
+      } else {
+        const auto sz = al_head(st);
+        const auto mt = al_head(al_tail(st));
+        const auto ntot = al_fx_add(tot_sz, al_len(src));
+        const auto nsmap = al_if(((!al_is_null(src_map)) && (ntot <= int64_t{4194304})), [&]() { return al_put(src_map, idx, src); }, [&]() { return nullptr; });
+        return xal_hash_seq_fstats_pre(
+          al_tail(psts),
+          al_fx_add(idx, int64_t{1}),
+          al_cons(std::vector<AlVal>{idx, p, sz, mt, xal_hash16(src)}, acc),
+          nsmap,
+          ntot
+        );
+      }
+    }
+  }
+}
+
+/// Collect `(path . stat)` tuples while total size stays below `remaining`; returns reversed list or nil when exceeded/missing.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xal_source_work_collect(XalStrlist paths, int64_t remaining, auto acc) {
+  if (al_is_null(paths)) {
+    return al_reverse(acc);
+  } else {
+    const auto p = al_head(paths);
+    const auto st = xal_stat_quiet(p);
+    if (al_is_null(st) || (al_head(st) >= remaining)) {
+      return nullptr;
+    } else {
+      return xal_source_work_collect(
+        al_tail(paths),
+        al_fx_sub(remaining, al_head(st)),
+        al_cons(al_cons(p, st), acc)
+      );
     }
   }
 }
@@ -819,10 +858,23 @@ template <typename A = AlVal>
 // effects: (!fs-ro !actors !try)
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_hash_all_sources_with_srcs(XalStrlist paths, int64_t workers) {
   const auto n = xal_list_len(paths);
-  if ((workers <= int64_t{1}) ||
-    (n < int64_t{16}) ||
-    ((n <= int64_t{64}) && (!(xal_source_work_at_least_p(paths, int64_t{1048576}))))) {
+  if ((workers <= int64_t{1}) || (n < int64_t{16})) {
     return xal_hash_seq_fstats_srcs(paths, int64_t{0}, nullptr, AlMap{}, int64_t{0});
+  } else if (n <= int64_t{64}) {
+    const auto psts = xal_source_work_collect(paths, int64_t{1048576}, nullptr);
+    if (!al_is_null(psts)) {
+      return xal_hash_seq_fstats_pre(psts, int64_t{0}, nullptr, AlMap{}, int64_t{0});
+    } else {
+      const auto nw = xal_min2(workers, n);
+      const auto bvec = xal_split_batches_loop(paths, int64_t{0}, nw, xal_make_nil_vec_loop(nw, {}));
+      (void)(xal_spawn_hash_batches(bvec, int64_t{0}, nw, al_self()));
+      const auto [hmap, err] = xal_recv_hash_batches(nw, AlMap{}, nullptr);
+      if (al_truthy(err)) {
+        return std::make_tuple(nullptr, nullptr, err);
+      } else {
+        return std::make_tuple(xal_collect_ordered_fstats(hmap, int64_t{0}, n, nullptr), nullptr, nullptr);
+      }
+    }
   } else {
     const auto nw = xal_min2(workers, n);
     const auto bvec = xal_split_batches_loop(paths, int64_t{0}, nw, xal_make_nil_vec_loop(nw, {}));

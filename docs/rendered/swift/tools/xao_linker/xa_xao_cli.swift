@@ -47,9 +47,9 @@ private func xalTcGetPrefix(_ cur: String) -> String {
     }
 }
 
-/// Construct the default CLI options vector expected by xal-parse-cli.
+/// Construct the default CLI options vector expected by xal-parse-cli (slot 4 = 0 selects auto-scaled workers).
 private func xalDefaultCliOpts() -> [Any] {
-    return ["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, "", "", ""]
+    return ["", "", "", "", 0, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, "", "", ""]
 }
 
 /// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.

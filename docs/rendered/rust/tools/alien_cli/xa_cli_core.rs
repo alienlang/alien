@@ -1603,12 +1603,15 @@ pub fn xac_resolve_tool(opts: XacOpts, key: String, self_dir: String, names: Xac
     if (!explicit.is_none()) {
         if (explicit.len() == 0) {
             cons(None, concat(label, " binary path cannot be empty"))
-        } else if (!al_truthy(&(xac_regular_file_p(explicit)))) {
-            cons(None, concat(label, " binary not found: ", explicit))
-        } else if (!(al_truthy(&(xac_executable_p(explicit))) && al_truthy(&(xac_exec_ok_p(explicit))))) {
-            cons(None, concat(label, " binary is not executable: ", explicit))
         } else {
-            cons(true, explicit)
+            let st = xac_try_stat(explicit);
+            if (!al_truthy(&(xac_stat_regular_p(st)))) {
+                cons(None, concat(label, " binary not found: ", explicit))
+            } else if (!(al_truthy(&(xac_stat_regular_exec_p(st))) && al_truthy(&(xac_exec_ok_p(explicit))))) {
+                cons(None, concat(label, " binary is not executable: ", explicit))
+            } else {
+                cons(true, explicit)
+            }
         }
     } else {
         let hit = xac_find_tool(self_dir, names);

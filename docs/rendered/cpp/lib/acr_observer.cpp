@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 112 fns, 15 structs | 60 effectful]
-// effects: spawn=2
+// [Alien pure view (cpp) | 111 fns, 16 structs | 62 effectful]
+// effects: spawn=3
 
 #include <any>
 #include <cstddef>
@@ -455,7 +455,6 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
     else return AlVal{};
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
-template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
@@ -644,9 +643,10 @@ struct ObsWsDetach;
 struct ObsShutdown;
 struct ObsEngineUp;
 struct ObsPushHttpPort;
+struct ObsTargetDown;
 struct ObsGetEngine;
 struct ObsRouterStop;
-using ObsCmd = std::variant<ObsSetHttpPort, ObsGetHttpPort, ObsReg, ObsUnreg, ObsMetric, ObsRecordEvent, ObsGetProcesses, ObsGetProcessInfo, ObsGetSummary, ObsGetInternals, ObsRegSup, ObsUnregSup, ObsRecordRestart, ObsGetTree, ObsGetEvents, ObsGetSnapshotJson, ObsGetSummaryJson, ObsGetProcessesJson, ObsGetTreeJson, ObsGetEventsJson, ObsKillById, ObsWsAttach, ObsWsAck, ObsWsDetach, ObsShutdown, ObsEngineUp, ObsPushHttpPort, ObsGetEngine, ObsRouterStop>;
+using ObsCmd = std::variant<ObsSetHttpPort, ObsGetHttpPort, ObsReg, ObsUnreg, ObsMetric, ObsRecordEvent, ObsGetProcesses, ObsGetProcessInfo, ObsGetSummary, ObsGetInternals, ObsRegSup, ObsUnregSup, ObsRecordRestart, ObsGetTree, ObsGetEvents, ObsGetSnapshotJson, ObsGetSummaryJson, ObsGetProcessesJson, ObsGetTreeJson, ObsGetEventsJson, ObsKillById, ObsWsAttach, ObsWsAck, ObsWsDetach, ObsShutdown, ObsEngineUp, ObsPushHttpPort, ObsTargetDown, ObsGetEngine, ObsRouterStop>;
 struct ObsAck;
 struct ObsIdReply;
 struct ObsProcessesReply;
@@ -660,7 +660,7 @@ struct ObsKillReply;
 struct ObsEngineReply;
 using ObsReply = std::variant<ObsAck, ObsIdReply, ObsProcessesReply, ObsProcInfoReply, ObsSummaryReply, ObsInternalsReply, ObsTreeReply, ObsEventsReply, ObsJsonReply, ObsKillReply, ObsEngineReply>;
 
-// export: observer, obsopts, obsprocess, obsevent, obssummary, obssupnode, obsinternals, obscmd, obsreply, wssubcmd, obswsattach, obswsdetach, obsshutdown, obsack, obsidreply, make-obsopts, obsopts-event-cap, obsopts-allow-kill, obsopts-node-name, obsopts-ws-enabled, obsopts-read-timeout-ms, observer-default-opts, observer-port, observer-ws-port, observer-pid, observer-kill-token, obsprocess-id, obsprocess-pid, obsprocess-name, obsprocess-status, obsprocess-role, obsprocess-tags, obsprocess-msg-count, obsprocess-latency-us, obsprocess-registered-ms, obsprocess-exited-ms, obsprocess-exit-reason, obsevent-seq, obsevent-ts-ms, obsevent-kind, obsevent-pid-id, obsevent-name, obsevent-detail, obsevent-latency-us, obssummary-live, obssummary-dead, obssummary-crashes, obssummary-total-registered, obssummary-total-messages, obssummary-total-events, obssummary-event-count, obssummary-event-cap, obssummary-uptime-ms, obssummary-throughput-per-sec, obssummary-supervisors, obssummary-ws-clients, obssupnode-id, obssupnode-pid, obssupnode-name, obssupnode-strategy, obssupnode-parent-id, obssupnode-children, obssupnode-restarts, obssupnode-health, obsinternals-dead-queue-len, obsinternals-sup-dead-count, obsinternals-sup-dead-queue-len, obsinternals-monitored-count, observer-start, observer-start-opts, observer-start-opts-with-token, observer-stop, observer-register, observer-unregister, observer-record-metric, observer-record-event, observer-processes, observer-process-info, observer-summary, observer-internals, observer-register-supervisor, observer-unregister-supervisor, observer-record-restart, observer-tree, observer-events, obs-json-escape, obs-html-escape
+// export: observer, obsopts, obsprocess, obsevent, obssummary, obssupnode, obsinternals, obscmd, obsreply, wssubcmd, obswsattach, obswsdetach, obsshutdown, obstargetdown, obsack, obsidreply, make-obsopts, obsopts-event-cap, obsopts-allow-kill, obsopts-node-name, obsopts-ws-enabled, obsopts-read-timeout-ms, observer-default-opts, observer-port, observer-ws-port, observer-pid, observer-kill-token, obsprocess-id, obsprocess-pid, obsprocess-name, obsprocess-status, obsprocess-role, obsprocess-tags, obsprocess-msg-count, obsprocess-latency-us, obsprocess-registered-ms, obsprocess-exited-ms, obsprocess-exit-reason, obsevent-seq, obsevent-ts-ms, obsevent-kind, obsevent-pid-id, obsevent-name, obsevent-detail, obsevent-latency-us, obssummary-live, obssummary-dead, obssummary-crashes, obssummary-total-registered, obssummary-total-messages, obssummary-total-events, obssummary-event-count, obssummary-event-cap, obssummary-uptime-ms, obssummary-throughput-per-sec, obssummary-supervisors, obssummary-ws-clients, obssupnode-id, obssupnode-pid, obssupnode-name, obssupnode-strategy, obssupnode-parent-id, obssupnode-children, obssupnode-restarts, obssupnode-health, obsinternals-dead-queue-len, obsinternals-sup-dead-count, obsinternals-sup-dead-queue-len, obsinternals-monitored-count, observer-start, observer-start-opts, observer-start-opts-with-token, observer-stop, observer-register, observer-unregister, observer-record-metric, observer-record-event, observer-processes, observer-process-info, observer-summary, observer-internals, observer-register-supervisor, observer-unregister-supervisor, observer-record-restart, observer-tree, observer-events, obs-json-escape, obs-html-escape
 
 // namespace http = acr_http  (import acr_http)
 // namespace ws = acr_ws  (import acr_ws)
@@ -681,19 +681,31 @@ struct ObsOpts {
   return ObsOpts{std::move(event_cap), std::move(allow_kill), std::move(node_name), std::move(ws_enabled), std::move(read_timeout_ms)};
 }
 
-/// Opaque message marker for user-registered actors: the observer only monitors
-/// and optionally sends exit signals to observed handles, never mailbox messages.
-struct ObsTargetOpaque {};
+/// Canonical string identity "#<pid:<node>.<local>>" for observed actors and supervisors.
+using ObsPidKey = std::string;
 
-using ObsTargetMsg = std::variant<ObsTargetOpaque>;
+/// Control messages sent from the observer engine to a typed per-target watch/kill proxy actor.
+struct ObsProxyArm {
+  AlPid<AlBox<ObsCmd>> engine;
+};
 
-/// Typed actor handle stored for observed actors and supervisors.
-using ObsTargetPid = AlPid<ObsTargetMsg>;
+struct ObsProxyKill {};
+
+struct ObsProxyStop {};
+
+using ObsProxyCmd = std::variant<ObsProxyArm, ObsProxyKill, ObsProxyStop>;
+
+/// One-shot readiness ack sent by a newly spawned proxy once its monitor on target is installed.
+struct ObsProxyReady {
+  AlPid<ObsProxyCmd> proxy;
+};
+
+using ObsProxyAck = std::variant<ObsProxyReady>;
 
 /// Snapshot record for a tracked actor in the observer registry.
 struct ObsProcess {
   int64_t id;
-  ObsTargetPid pid;
+  ObsPidKey pid;
   std::string name;
   AlSym status;
   std::string role;
@@ -705,7 +717,7 @@ struct ObsProcess {
   std::string exit_reason;
 };
 
-[[nodiscard]] inline ObsProcess make_obsprocess(int64_t id, ObsTargetPid pid, std::string name, AlSym status, std::string role, std::vector<std::string> tags, int64_t msg_count, int64_t latency_us, int64_t registered_ms, int64_t exited_ms, std::string exit_reason) {
+[[nodiscard]] inline ObsProcess make_obsprocess(int64_t id, ObsPidKey pid, std::string name, AlSym status, std::string role, std::vector<std::string> tags, int64_t msg_count, int64_t latency_us, int64_t registered_ms, int64_t exited_ms, std::string exit_reason) {
   return ObsProcess{std::move(id), std::move(pid), std::move(name), std::move(status), std::move(role), std::move(tags), std::move(msg_count), std::move(latency_us), std::move(registered_ms), std::move(exited_ms), std::move(exit_reason)};
 }
 
@@ -747,7 +759,7 @@ struct ObsSummary {
 /// Tracked supervisor node in the application topology tree.
 struct ObsSupNode {
   int64_t id;
-  ObsTargetPid pid;
+  ObsPidKey pid;
   std::string name;
   std::string strategy;
   int64_t parent_id;
@@ -756,7 +768,7 @@ struct ObsSupNode {
   std::string health;
 };
 
-[[nodiscard]] inline ObsSupNode make_obssupnode(int64_t id, ObsTargetPid pid, std::string name, std::string strategy, int64_t parent_id, std::vector<int64_t> children, int64_t restarts, std::string health) {
+[[nodiscard]] inline ObsSupNode make_obssupnode(int64_t id, ObsPidKey pid, std::string name, std::string strategy, int64_t parent_id, std::vector<int64_t> children, int64_t restarts, std::string health) {
   return ObsSupNode{std::move(id), std::move(pid), std::move(name), std::move(strategy), std::move(parent_id), std::move(children), std::move(restarts), std::move(health)};
 }
 
@@ -802,28 +814,28 @@ struct EventRing {
 /// Result of evicting or compacting dead process records from the bounded dead-actor FIFO queue.
 struct DeadQueue {
   std::unordered_map<int64_t, ObsProcess> procs;
-  std::unordered_map<ObsTargetPid, int64_t> p2id;
+  std::unordered_map<ObsPidKey, int64_t> p2id;
   std::vector<int64_t> head;
   std::vector<int64_t> tail;
   int64_t count;
   int64_t q_len;
 };
 
-[[nodiscard]] inline DeadQueue make_deadqueue(std::unordered_map<int64_t, ObsProcess> procs, std::unordered_map<ObsTargetPid, int64_t> p2id, std::vector<int64_t> head, std::vector<int64_t> tail, int64_t count, int64_t q_len) {
+[[nodiscard]] inline DeadQueue make_deadqueue(std::unordered_map<int64_t, ObsProcess> procs, std::unordered_map<ObsPidKey, int64_t> p2id, std::vector<int64_t> head, std::vector<int64_t> tail, int64_t count, int64_t q_len) {
   return DeadQueue{std::move(procs), std::move(p2id), std::move(head), std::move(tail), std::move(count), std::move(q_len)};
 }
 
 /// Result of evicting or compacting dead supervisor records from the bounded supervisor FIFO queue.
 struct SupDeadQueue {
   std::unordered_map<int64_t, ObsSupNode> sups;
-  std::unordered_map<ObsTargetPid, int64_t> sp2id;
+  std::unordered_map<ObsPidKey, int64_t> sp2id;
   std::vector<int64_t> head;
   std::vector<int64_t> tail;
   int64_t count;
   int64_t q_len;
 };
 
-[[nodiscard]] inline SupDeadQueue make_supdeadqueue(std::unordered_map<int64_t, ObsSupNode> sups, std::unordered_map<ObsTargetPid, int64_t> sp2id, std::vector<int64_t> head, std::vector<int64_t> tail, int64_t count, int64_t q_len) {
+[[nodiscard]] inline SupDeadQueue make_supdeadqueue(std::unordered_map<int64_t, ObsSupNode> sups, std::unordered_map<ObsPidKey, int64_t> sp2id, std::vector<int64_t> head, std::vector<int64_t> tail, int64_t count, int64_t q_len) {
   return SupDeadQueue{std::move(sups), std::move(sp2id), std::move(head), std::move(tail), std::move(count), std::move(q_len)};
 }
 
@@ -836,15 +848,15 @@ struct ObsState {
   int64_t next_id;
   int64_t next_sup_id;
   std::unordered_map<int64_t, ObsProcess> procs;
-  std::unordered_map<ObsTargetPid, int64_t> pid_to_id;
-  std::unordered_map<ObsTargetPid, int64_t> monitored;
+  std::unordered_map<ObsPidKey, int64_t> pid_to_id;
+  std::unordered_map<ObsPidKey, AlPid<ObsProxyCmd>> monitored;
   std::vector<int64_t> dead_head;
   std::vector<int64_t> dead_tail;
   int64_t dead_count;
   int64_t dead_q_len;
   int64_t max_dead;
   std::unordered_map<int64_t, ObsSupNode> sups;
-  std::unordered_map<ObsTargetPid, int64_t> sup_pid_to_id;
+  std::unordered_map<ObsPidKey, int64_t> sup_pid_to_id;
   std::vector<int64_t> sup_dead_head;
   std::vector<int64_t> sup_dead_tail;
   int64_t sup_dead_count;
@@ -853,10 +865,10 @@ struct ObsState {
   EventRing ring;
   int64_t total_messages;
   int64_t crashes;
-  std::unordered_map<AlPid<WsSubCmd>, int64_t> ws_subs;
+  std::unordered_map<ObsPidKey, std::pair<AlPid<WsSubCmd>, int64_t>> ws_subs;
 };
 
-[[nodiscard]] inline ObsState make_obsstate(int64_t start_ns, ObsOpts opts, int64_t http_port, int64_t my_node, int64_t next_id, int64_t next_sup_id, std::unordered_map<int64_t, ObsProcess> procs, std::unordered_map<ObsTargetPid, int64_t> pid_to_id, std::unordered_map<ObsTargetPid, int64_t> monitored, std::vector<int64_t> dead_head, std::vector<int64_t> dead_tail, int64_t dead_count, int64_t dead_q_len, int64_t max_dead, std::unordered_map<int64_t, ObsSupNode> sups, std::unordered_map<ObsTargetPid, int64_t> sup_pid_to_id, std::vector<int64_t> sup_dead_head, std::vector<int64_t> sup_dead_tail, int64_t sup_dead_count, int64_t sup_dead_q_len, int64_t max_dead_sups, EventRing ring, int64_t total_messages, int64_t crashes, std::unordered_map<AlPid<WsSubCmd>, int64_t> ws_subs) {
+[[nodiscard]] inline ObsState make_obsstate(int64_t start_ns, ObsOpts opts, int64_t http_port, int64_t my_node, int64_t next_id, int64_t next_sup_id, std::unordered_map<int64_t, ObsProcess> procs, std::unordered_map<ObsPidKey, int64_t> pid_to_id, std::unordered_map<ObsPidKey, AlPid<ObsProxyCmd>> monitored, std::vector<int64_t> dead_head, std::vector<int64_t> dead_tail, int64_t dead_count, int64_t dead_q_len, int64_t max_dead, std::unordered_map<int64_t, ObsSupNode> sups, std::unordered_map<ObsPidKey, int64_t> sup_pid_to_id, std::vector<int64_t> sup_dead_head, std::vector<int64_t> sup_dead_tail, int64_t sup_dead_count, int64_t sup_dead_q_len, int64_t max_dead_sups, EventRing ring, int64_t total_messages, int64_t crashes, std::unordered_map<ObsPidKey, std::pair<AlPid<WsSubCmd>, int64_t>> ws_subs) {
   return ObsState{std::move(start_ns), std::move(opts), std::move(http_port), std::move(my_node), std::move(next_id), std::move(next_sup_id), std::move(procs), std::move(pid_to_id), std::move(monitored), std::move(dead_head), std::move(dead_tail), std::move(dead_count), std::move(dead_q_len), std::move(max_dead), std::move(sups), std::move(sup_pid_to_id), std::move(sup_dead_head), std::move(sup_dead_tail), std::move(sup_dead_count), std::move(sup_dead_q_len), std::move(max_dead_sups), std::move(ring), std::move(total_messages), std::move(crashes), std::move(ws_subs)};
 }
 
@@ -883,7 +895,8 @@ struct ObsGetHttpPort {
 struct ObsReg {
   AlPid<AlBox<ObsReply>> reply_to;
   int64_t ref;
-  ObsTargetPid target;
+  ObsPidKey target;
+  AlPid<ObsProxyCmd> proxy;
   std::string name;
   std::string role;
   std::vector<std::string> tags;
@@ -892,13 +905,13 @@ struct ObsReg {
 struct ObsUnreg {
   AlPid<AlBox<ObsReply>> reply_to;
   int64_t ref;
-  ObsTargetPid target;
+  ObsPidKey target;
 };
 
 struct ObsMetric {
   AlPid<AlBox<ObsReply>> reply_to;
   int64_t ref;
-  ObsTargetPid target;
+  ObsPidKey target;
   int64_t msg_delta;
   int64_t latency_us;
 };
@@ -921,7 +934,7 @@ struct ObsGetProcesses {
 struct ObsGetProcessInfo {
   AlPid<AlBox<ObsReply>> reply_to;
   int64_t ref;
-  ObsTargetPid target;
+  ObsPidKey target;
 };
 
 struct ObsGetSummary {
@@ -937,7 +950,8 @@ struct ObsGetInternals {
 struct ObsRegSup {
   AlPid<AlBox<ObsReply>> reply_to;
   int64_t ref;
-  ObsTargetPid sup_pid;
+  ObsPidKey sup_pid;
+  AlPid<ObsProxyCmd> proxy;
   std::string name;
   std::string strategy;
   int64_t parent_id;
@@ -949,7 +963,7 @@ struct ObsRegSup {
 struct ObsUnregSup {
   AlPid<AlBox<ObsReply>> reply_to;
   int64_t ref;
-  ObsTargetPid sup_pid;
+  ObsPidKey sup_pid;
 };
 
 struct ObsRecordRestart {
@@ -1026,6 +1040,11 @@ struct ObsEngineUp {
 
 struct ObsPushHttpPort {
   int64_t port;
+};
+
+struct ObsTargetDown {
+  ObsPidKey target;
+  AlSym reason;
 };
 
 struct ObsGetEngine {
@@ -1107,6 +1126,7 @@ struct DeadQueue;
 struct SupDeadQueue;
 struct ObsState;
 [[nodiscard]] std::string sup_list_to_json(std::vector<ObsSupNode> nodes, std::vector<ObsSupNode> all_sups, std::unordered_map<int64_t, ObsProcess> procs, int64_t depth, std::vector<std::string> acc);
+[[nodiscard]] bool _x_acr_rt_demonitor(int64_t ref);
 [[nodiscard]] AlSym router_loop(AlPid<sup::Supctl> eng_sup, int64_t port, AlPid<ObsCmd> engine);
 
 /// Escape string s for safe embedding inside double-quoted RFC 8259 JSON strings.
@@ -1178,8 +1198,7 @@ struct ObsState;
 
 /// Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
 // local
-[[nodiscard]] std::pair<int64_t, int64_t> parse_pid_parts(ObsTargetPid p) {
-  const auto s = al_str(p);
+[[nodiscard]] std::pair<int64_t, int64_t> parse_pid_parts(ObsPidKey s) {
   const auto n = al_len(s);
   if ((n < int64_t{10}) ||
     (!(al_equal(al_sub(s, int64_t{0}, int64_t{6}), "#<pid:"))) ||
@@ -1282,7 +1301,7 @@ struct ObsState;
 
 /// Compact dead-queue FIFO lists when stale unregistered IDs exceed 2 * max-dead or dead-count reaches 0.
 // local
-[[nodiscard]] DeadQueue compact_dead_queue(std::unordered_map<int64_t, ObsProcess> procs, std::unordered_map<ObsTargetPid, int64_t> p2id, std::vector<int64_t> head, std::vector<int64_t> tail, int64_t cnt, int64_t q_len, int64_t max_dead) {
+[[nodiscard]] DeadQueue compact_dead_queue(std::unordered_map<int64_t, ObsProcess> procs, std::unordered_map<ObsPidKey, int64_t> p2id, std::vector<int64_t> head, std::vector<int64_t> tail, int64_t cnt, int64_t q_len, int64_t max_dead) {
   if (cnt <= int64_t{0}) {
     return make_deadqueue(procs, p2id, nullptr, nullptr, int64_t{0}, int64_t{0});
   } else if (q_len <= al_fx_mul(int64_t{2}, max_dead)) {
@@ -1296,7 +1315,7 @@ struct ObsState;
 
 /// Evict oldest dead process records from the FIFO dead queue until dead-count <= max-dead, then compact.
 // local
-[[nodiscard]] DeadQueue evict_dead_loop(std::unordered_map<int64_t, ObsProcess> procs, std::unordered_map<ObsTargetPid, int64_t> p2id, std::vector<int64_t> head, std::vector<int64_t> tail, int64_t cnt, int64_t q_len, int64_t max_dead) {
+[[nodiscard]] DeadQueue evict_dead_loop(std::unordered_map<int64_t, ObsProcess> procs, std::unordered_map<ObsPidKey, int64_t> p2id, std::vector<int64_t> head, std::vector<int64_t> tail, int64_t cnt, int64_t q_len, int64_t max_dead) {
   if (cnt <= max_dead) {
     return compact_dead_queue(procs, p2id, head, tail, cnt, q_len, max_dead);
   } else if (!al_list_empty(head)) {
@@ -1341,7 +1360,7 @@ struct ObsState;
 
 /// Compact dead-supervisor FIFO lists when stale unregistered IDs exceed 2 * max-dead-sups or count reaches 0.
 // local
-[[nodiscard]] SupDeadQueue compact_dead_sup_queue(std::unordered_map<int64_t, ObsSupNode> sups, std::unordered_map<ObsTargetPid, int64_t> sp2id, std::vector<int64_t> head, std::vector<int64_t> tail, int64_t cnt, int64_t q_len, int64_t max_dead) {
+[[nodiscard]] SupDeadQueue compact_dead_sup_queue(std::unordered_map<int64_t, ObsSupNode> sups, std::unordered_map<ObsPidKey, int64_t> sp2id, std::vector<int64_t> head, std::vector<int64_t> tail, int64_t cnt, int64_t q_len, int64_t max_dead) {
   if (cnt <= int64_t{0}) {
     return make_supdeadqueue(sups, sp2id, nullptr, nullptr, int64_t{0}, int64_t{0});
   } else if (q_len <= al_fx_mul(int64_t{2}, max_dead)) {
@@ -1355,7 +1374,7 @@ struct ObsState;
 
 /// Evict oldest dead supervisor records from the FIFO dead queue until sup-dead-count <= max-dead-sups.
 // local
-[[nodiscard]] SupDeadQueue evict_dead_sups_loop(std::unordered_map<int64_t, ObsSupNode> sups, std::unordered_map<ObsTargetPid, int64_t> sp2id, std::vector<int64_t> head, std::vector<int64_t> tail, int64_t cnt, int64_t q_len, int64_t max_dead) {
+[[nodiscard]] SupDeadQueue evict_dead_sups_loop(std::unordered_map<int64_t, ObsSupNode> sups, std::unordered_map<ObsPidKey, int64_t> sp2id, std::vector<int64_t> head, std::vector<int64_t> tail, int64_t cnt, int64_t q_len, int64_t max_dead) {
   if (cnt <= max_dead) {
     return compact_dead_sup_queue(sups, sp2id, head, tail, cnt, q_len, max_dead);
   } else if (!al_list_empty(head)) {
@@ -1778,22 +1797,28 @@ struct ObsState;
 /// Non-blocking bounded broadcast to WS subscribers: drops past 64 in-flight and auto-detaches failed sends.
 // local
 // effects: (!actors !try)
-[[nodiscard]] std::unordered_map<AlPid<WsSubCmd>, int64_t> ws_broadcast_loop(std::vector<AlPid<WsSubCmd>> keys, std::unordered_map<AlPid<WsSubCmd>, int64_t> subs, std::string payload) {
+[[nodiscard]] std::unordered_map<ObsPidKey, std::pair<AlPid<WsSubCmd>, int64_t>> ws_broadcast_loop(std::vector<ObsPidKey> keys, std::unordered_map<ObsPidKey, std::pair<AlPid<WsSubCmd>, int64_t>> subs, std::string payload) {
   if (al_list_empty(keys)) {
     return subs;
   } else {
-    const auto sub = al_head(keys);
-    const auto inflight = al_map_get_or(subs, sub, int64_t{0});
-    if (inflight >= int64_t{64}) {
+    const auto k = al_head(keys);
+    if (!(al_has(subs, k))) {
       return ws_broadcast_loop(al_tail(keys), subs, payload);
-    } else if (try_send_ws(sub, WsPushJson{payload})) {
-      return ws_broadcast_loop(
-        al_tail(keys),
-        al_put(subs, sub, al_fx_add(inflight, int64_t{1})),
-        payload
-      );
     } else {
-      return ws_broadcast_loop(al_tail(keys), al_del(subs, sub), payload);
+      const auto ent = al_get(subs, k);
+      const auto sub = al_head(ent);
+      const auto inflight = al_tail(ent);
+      if (inflight >= int64_t{64}) {
+        return ws_broadcast_loop(al_tail(keys), subs, payload);
+      } else if (try_send_ws(sub, WsPushJson{payload})) {
+        return ws_broadcast_loop(
+          al_tail(keys),
+          al_put(subs, k, al_cons(sub, al_fx_add(inflight, int64_t{1}))),
+          payload
+        );
+      } else {
+        return ws_broadcast_loop(al_tail(keys), al_del(subs, k), payload);
+      }
     }
   }
 }
@@ -1818,28 +1843,150 @@ struct ObsState;
 /// Send WsSubStop to all attached WebSocket subscriber actors during observer shutdown.
 // local
 // effects: (!actors !try)
-[[nodiscard]] bool ws_stop_all_loop(std::vector<AlPid<WsSubCmd>> subs) {
-  if (al_list_empty(subs)) {
+[[nodiscard]] bool ws_stop_all_loop(std::vector<ObsPidKey> keys, std::unordered_map<ObsPidKey, std::pair<AlPid<WsSubCmd>, int64_t>> subs) {
+  if (al_list_empty(keys)) {
     return true;
   } else {
-    (void)(try_send_ws(al_head(subs), WsSubStop{}));
-    return ws_stop_all_loop(al_tail(subs));
+    if (al_has(subs, al_head(keys))) {
+      (void)(try_send_ws(al_head(al_get(subs, al_head(keys))), WsSubStop{}));
+    }
+    return ws_stop_all_loop(al_tail(keys), subs);
   }
 }
 
-/// Erase a caller's actor protocol parameter into ObsTargetPid for monitor-only storage.
+/// Safely send a control message to a per-target watch/kill proxy actor without crashing the engine.
 // local
-template <typename M = AlVal>
-[[nodiscard]] ObsTargetPid as_target_pid(AlPid<M> p) {
-  const auto k = int64_t{1};
-  return al_vec_ref(std::vector<AlVal>{int64_t{0}, p}, k);
+// effects: (!actors !try)
+[[nodiscard]] bool try_send_proxy(AlPid<ObsProxyCmd> px, ObsProxyCmd cmd) {
+  const auto r = al_try([=]() -> bool {
+    (void)(al_send(px, cmd));
+    return true;
+  });
+  return (al_is_vec(r) && al_eq(al_at_c<0>(r), al_sym("ok")));
 }
 
-/// Reinterpret an observed handle as a WsSubCmd key solely for map membership cleanup on DOWN.
+/// Active typed watcher/kill proxy loop: relays target DOWN/exit notices to engine and 'kill on request.
 // local
-[[nodiscard]] AlPid<WsSubCmd> as_ws_sub_key(ObsTargetPid p) {
-  const auto k = int64_t{1};
-  return al_vec_ref(std::vector<AlVal>{int64_t{0}, p}, k);
+// effects: !actors
+template <typename M = AlVal>
+[[nodiscard]] AlSym obs_proxy_armed(AlPid<M> target, AlPid<ObsCmd> engine, ObsPidKey key, int64_t mref) {
+  const auto xar_msg = al_recv(); // recv-match
+  if (const auto* xar_v = al_get_if<ObsProxyKill>(xar_msg)) {
+    (void)xar_v;
+    (void)(sup::exit_actor(target, al_sym("kill")));
+    return obs_proxy_armed(target, engine, key, mref);
+  }
+  if (const auto* xar_v = al_get_if<ObsProxyStop>(xar_msg)) {
+    (void)xar_v;
+    if (mref > int64_t{0}) {
+      (void)(_x_acr_rt_demonitor(mref));
+    }
+    return al_sym("stopped");
+  }
+  if (al_is_pair(xar_msg) &&
+    al_eq(al_head(xar_msg), al_sym("down")) &&
+    (al_is_pair(al_tail(xar_msg)) &&
+      (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
+    const auto p = al_head(al_tail(xar_msg));
+    const auto reason = al_head(al_tail(al_tail(xar_msg)));
+    if (al_equal(p, target) && al_is_sym(reason)) {
+      (void)(al_send(engine, ObsTargetDown{key, reason}));
+      return al_sym("target-down");
+    }
+  }
+  if (al_is_pair(xar_msg) &&
+    al_eq(al_head(xar_msg), al_sym("exit")) &&
+    (al_is_pair(al_tail(xar_msg)) &&
+      (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
+    const auto p = al_head(al_tail(xar_msg));
+    const auto reason = al_head(al_tail(al_tail(xar_msg)));
+    if (al_equal(p, target) && al_is_sym(reason)) {
+      (void)(al_send(engine, ObsTargetDown{key, reason}));
+      return al_sym("target-down");
+    }
+  }
+  if (al_is_pair(xar_msg) &&
+    al_eq(al_head(xar_msg), al_sym(":down")) &&
+    (al_is_pair(al_tail(xar_msg)) &&
+      (al_is_pair(al_tail(al_tail(xar_msg))) &&
+        (al_is_pair(al_tail(al_tail(al_tail(xar_msg)))) &&
+          al_is_null(al_tail(al_tail(al_tail(al_tail(xar_msg))))))))) {
+    [[maybe_unused]] const auto _ref = al_head(al_tail(xar_msg));
+    const auto p = al_head(al_tail(al_tail(xar_msg)));
+    const auto reason = al_head(al_tail(al_tail(al_tail(xar_msg))));
+    if (al_equal(p, target) && al_is_sym(reason)) {
+      (void)(al_send(engine, ObsTargetDown{key, reason}));
+      return al_sym("target-down");
+    }
+  }
+  if (al_is_pair(xar_msg) &&
+    al_eq(al_head(xar_msg), al_sym("down")) &&
+    (al_is_pair(al_tail(xar_msg)) &&
+      (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
+    const auto p = al_head(al_tail(xar_msg));
+    if (al_equal(p, engine)) {
+      if (mref > int64_t{0}) {
+        (void)(_x_acr_rt_demonitor(mref));
+      }
+      return al_sym("engine-down");
+    }
+  }
+  return {};
+}
+
+/// Spawn a typed watcher/kill proxy for caller actor target: installs (monitor target) synchronously before
+/// returning (preventing 'noproc races on fast exits), then waits selectively for ObsProxyArm/ObsProxyStop so
+/// any early 'down notice stays queued in the proxy until the engine commits registration.
+// local
+// effects: !actors
+template <typename M = AlVal>
+[[nodiscard]] AlPid<ObsProxyCmd> spawn_target_proxy(AlPid<M> target, AlPid<ObsCmd> router, ObsPidKey key) {
+  const AlPid<ObsProxyAck> caller = al_self();
+  const AlPid<ObsProxyCmd> px = al_spawn([=]() -> AlSym {
+    const auto mr = al_monitor(target);
+    (void)(al_monitor(router));
+    (void)(al_send(caller, ObsProxyReady{al_self()}));
+    const auto mref = al_if(al_is_int(mr), [&]() { return al_fx_add(mr, int64_t{0}); }, [&]() { return int64_t{0}; });
+    const auto xar_msg = al_recv(); // recv-match
+    if (const auto* xar_v = al_get_if<ObsProxyArm>(xar_msg)) {
+      const auto engine = xar_v->engine;
+      (void)(al_monitor(engine));
+      return obs_proxy_armed(target, engine, key, mref);
+    }
+    if (const auto* xar_v = al_get_if<ObsProxyStop>(xar_msg)) {
+      (void)xar_v;
+      if (mref > int64_t{0}) {
+        (void)(_x_acr_rt_demonitor(mref));
+      }
+      return al_sym("stopped");
+    }
+    if (al_is_pair(xar_msg) &&
+      al_eq(al_head(xar_msg), al_sym("down")) &&
+      (al_is_pair(al_tail(xar_msg)) &&
+        (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
+      const auto p = al_head(al_tail(xar_msg));
+      if (al_equal(p, router)) {
+        if (mref > int64_t{0}) {
+          (void)(_x_acr_rt_demonitor(mref));
+        }
+        return al_sym("router-down");
+      }
+    }
+    return {};
+  }, nullptr);
+  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
+  if (al_is_null(xar_msg)) {
+    return px;
+  } else {
+    const auto xar_m = al_at_c<1>(xar_msg);
+    if (const auto* xar_v = al_get_if<ObsProxyReady>(xar_m)) {
+      const auto p = xar_v->proxy;
+      if (al_equal(p, px)) {
+        return px;
+      }
+    }
+    return {};
+  }
 }
 
 /// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
@@ -1857,7 +2004,7 @@ template <typename M = AlVal>
 
 /// Return t iff target belongs to a remote cluster node rather than my-node.
 // local
-[[nodiscard]] bool is_remote_pid_p(ObsTargetPid target, int64_t my_node) {
+[[nodiscard]] bool is_remote_pid_p(ObsPidKey target, int64_t my_node) {
   const auto parts = parse_pid_parts(target);
   const auto dst_node = al_head(parts);
   return ((dst_node > int64_t{0}) && (!(dst_node == my_node)));
@@ -1865,88 +2012,62 @@ template <typename M = AlVal>
 
 /// Return t iff target is still referenced by processes, supervisors, or active WS subscribers.
 // local
-[[nodiscard]] bool target_still_tracked_p(ObsState st, ObsTargetPid target) {
+[[nodiscard]] bool target_still_tracked_p(ObsState st, ObsPidKey target) {
   return (al_has(st.pid_to_id, target) ||
     al_has(st.sup_pid_to_id, target) ||
-    al_has(st.ws_subs, as_ws_sub_key(target)));
+    al_has(st.ws_subs, target));
 }
 
-/// Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
-/// target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
-/// a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
+/// Install at most one active watch proxy for target; duplicate proxies are stopped immediately without monitoring.
 // local
-// effects: !actors
-[[nodiscard]] std::unordered_map<ObsTargetPid, int64_t> ensure_monitored(std::unordered_map<ObsTargetPid, int64_t> mon, ObsTargetPid target, int64_t my_node) {
+// effects: (!actors !try)
+[[nodiscard]] std::unordered_map<ObsPidKey, AlPid<ObsProxyCmd>> ensure_monitored(std::unordered_map<ObsPidKey, AlPid<ObsProxyCmd>> mon, ObsPidKey target, AlPid<ObsProxyCmd> proxy, AlPid<ObsCmd> engine) {
   if (al_has(mon, target)) {
-    if (al_get(mon, target) < int64_t{0}) {
-      return al_put(mon, target, int64_t{0});
-    } else {
-      return mon;
-    }
-  } else if (is_remote_pid_p(target, my_node)) {
-    const auto mref = al_monitor(target);
-    return al_put(mon, target, al_if(al_is_int(mref), [&]() { return al_fx_add(mref, int64_t{0}); }, [&]() { return int64_t{0}; }));
+    (void)(try_send_proxy(proxy, ObsProxyStop{}));
+    return mon;
   } else {
-    (void)(al_monitor(target));
-    return al_put(mon, target, int64_t{0});
+    (void)(try_send_proxy(proxy, ObsProxyArm{engine}));
+    return al_put(mon, target, proxy);
   }
 }
 
-/// Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
-/// it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
+/// Release the watch proxy for target cleanly (stops the proxy and removes its map entry).
 // local
-// effects: !actors
-[[nodiscard]] std::unordered_map<ObsTargetPid, int64_t> unwatch_target(std::unordered_map<ObsTargetPid, int64_t> mon, ObsTargetPid target) {
+// effects: (!actors !try)
+[[nodiscard]] std::unordered_map<ObsPidKey, AlPid<ObsProxyCmd>> unwatch_target(std::unordered_map<ObsPidKey, AlPid<ObsProxyCmd>> mon, ObsPidKey target) {
   if (!(al_has(mon, target))) {
     return mon;
-  } else if (al_get(mon, target) <= int64_t{0}) {
-    return al_put(mon, target, int64_t{-1});
   } else {
-    (void)(_x_acr_rt_demonitor(al_narrow<int64_t>(al_get(mon, target))));
+    (void)(try_send_proxy(al_narrow<AlPid<ObsProxyCmd>>(al_get(mon, target)), ObsProxyStop{}));
     return al_del(mon, target);
   }
 }
 
-/// Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself).
+/// Stop all active watch proxies on observer engine shutdown.
 // local
-// effects: !actors
-[[nodiscard]] bool unwatch_all_loop(std::vector<ObsTargetPid> ks, std::unordered_map<ObsTargetPid, int64_t> mon) {
+// effects: (!actors !try)
+[[nodiscard]] bool unwatch_all_loop(std::vector<ObsPidKey> ks, std::unordered_map<ObsPidKey, AlPid<ObsProxyCmd>> mon) {
   if (al_list_empty(ks)) {
     return true;
   } else {
-    if (al_has(mon, al_head(ks)) && (al_get(mon, al_head(ks)) > int64_t{0})) {
-      (void)(_x_acr_rt_demonitor(al_narrow<int64_t>(al_get(mon, al_head(ks)))));
+    if (al_has(mon, al_head(ks))) {
+      (void)(try_send_proxy(al_narrow<AlPid<ObsProxyCmd>>(al_get(mon, al_head(ks))), ObsProxyStop{}));
     }
     return unwatch_all_loop(al_tail(ks), mon);
   }
 }
 
-/// Count active watches (ref >= 0), excluding retained released local monitors (ref -1).
-// local
-[[nodiscard]] int64_t active_watch_count(std::vector<ObsTargetPid> ks, std::unordered_map<ObsTargetPid, int64_t> mon, int64_t acc) {
-  if (al_list_empty(ks)) {
-    return acc;
-  } else {
-    return active_watch_count(
-      al_tail(ks),
-      mon,
-      al_if((al_get(mon, al_head(ks)) >= int64_t{0}), [&]() { return al_fx_add(acc, int64_t{1}); }, [&]() { return acc; })
-    );
-  }
-}
-
-/// Handle a local (exit/down p reason) or remote (:DOWN ref p reason) notice for actors, supervisors, or WS subs.
+/// Handle a local/proxy/remote DOWN or exit notice for actors, supervisors, or WS subs.
 // local
 // effects: (!io !actors !try)
-[[nodiscard]] ObsState handle_down_notice(ObsState st, ObsTargetPid dead_pid, AlSym reason) {
+[[nodiscard]] ObsState handle_down_notice(ObsState st, ObsPidKey dead_pid, AlSym reason) {
   const auto now_ms = elapsed_ms(st.start_ns);
   const auto rstr = reason_to_str(reason);
   const auto is_crash = ((!(al_eq(reason, al_sym("normal")))) && (!(al_eq(reason, al_sym("shutdown")))));
   const auto mon0 = st.monitored;
-  const auto mon1 = al_if(al_has(mon0, dead_pid), [&]() { return al_del(mon0, dead_pid); }, [&]() { return mon0; });
+  const auto mon1 = unwatch_target(mon0, dead_pid);
   const auto subs0 = st.ws_subs;
-  const auto sub_key = as_ws_sub_key(dead_pid);
-  const auto subs1 = al_if(al_has(subs0, sub_key), [&]() { return al_del(subs0, sub_key); }, [&]() { return subs0; });
+  const auto subs1 = al_if(al_has(subs0, dead_pid), [&]() { return al_del(subs0, dead_pid); }, [&]() { return subs0; });
   const auto st0 = obsstate_with_monitored(obsstate_with_ws_subs(st, subs1), mon1);
   const auto p2id = st0.pid_to_id;
   const auto procs0 = st0.procs;
@@ -2088,7 +2209,7 @@ template <typename M = AlVal>
 /// Handle ObsReg: assign/update process entry, deduplicate watches, preserve dead status on re-reg.
 // local
 // effects: (!io !actors !try)
-[[nodiscard]] ObsState handle_reg(ObsState st, AlPid<ObsReply> reply_to, int64_t ref, ObsTargetPid target, std::string name, std::string role, std::vector<std::string> tags) {
+[[nodiscard]] ObsState handle_reg(ObsState st, AlPid<ObsReply> reply_to, int64_t ref, ObsPidKey target, AlPid<ObsProxyCmd> proxy, std::string name, std::string role, std::vector<std::string> tags) {
   const auto now_ms = elapsed_ms(st.start_ns);
   const auto p2id = st.pid_to_id;
   const auto procs0 = st.procs;
@@ -2128,7 +2249,14 @@ template <typename M = AlVal>
       );
     }
   }();
-  const auto mon1 = al_if(al_truthy(was_dead), [&]() { return st.monitored; }, [&]() { return ensure_monitored(st.monitored, target, st.my_node); });
+  const auto mon1 = [&]() -> AlVal {
+    if (al_truthy(was_dead)) {
+      (void)(try_send_proxy(proxy, ObsProxyStop{}));
+      return st.monitored;
+    } else {
+      return ensure_monitored(st.monitored, target, proxy, al_self());
+    }
+  }();
   const auto pr = ring_push(st.ring, now_ms, "register", id, name, role, int64_t{0});
   const auto st1 = make_obsstate(
     st.start_ns,
@@ -2165,7 +2293,7 @@ template <typename M = AlVal>
 /// Handle ObsUnreg: remove target from registry, compact dead queue, and release runtime watch if unused.
 // local
 // effects: (!io !actors !try)
-[[nodiscard]] ObsState handle_unreg(ObsState st, AlPid<ObsReply> reply_to, int64_t ref, ObsTargetPid target) {
+[[nodiscard]] ObsState handle_unreg(ObsState st, AlPid<ObsReply> reply_to, int64_t ref, ObsPidKey target) {
   const auto p2id = st.pid_to_id;
   if (!(al_has(p2id, target))) {
     (void)(try_send_reply(reply_to, ObsAck{ref, false}));
@@ -2190,7 +2318,7 @@ template <typename M = AlVal>
       st.dead_q_len,
       st.max_dead
     );
-    const auto still_tracked = (al_has(st.sup_pid_to_id, target) || al_has(st.ws_subs, as_ws_sub_key(target)));
+    const auto still_tracked = (al_has(st.sup_pid_to_id, target) || al_has(st.ws_subs, target));
     const auto mon1 = al_if(al_truthy(still_tracked), [&]() { return st.monitored; }, [&]() { return unwatch_target(st.monitored, target); });
     const auto pr = ring_push(st.ring, now_ms, "unregister", id, pname, "unregistered", int64_t{0});
     const auto st1 = make_obsstate(
@@ -2229,7 +2357,7 @@ template <typename M = AlVal>
 /// Handle ObsMetric: update message count and latency sample for target actor and global counter.
 // local
 // effects: (!io !actors !try)
-[[nodiscard]] ObsState handle_metric(ObsState st, AlPid<ObsReply> reply_to, int64_t ref, ObsTargetPid target, int64_t msg_delta, int64_t latency_us) {
+[[nodiscard]] ObsState handle_metric(ObsState st, AlPid<ObsReply> reply_to, int64_t ref, ObsPidKey target, int64_t msg_delta, int64_t latency_us) {
   const auto p2id = st.pid_to_id;
   if (!(al_has(p2id, target))) {
     (void)(try_send_reply(reply_to, ObsAck{ref, false}));
@@ -2281,7 +2409,7 @@ template <typename M = AlVal>
 /// Handle ObsRegSup: register or update a supervisor node, deduplicate watches, preserve dead status on re-reg.
 // local
 // effects: (!io !actors !try)
-[[nodiscard]] ObsState handle_reg_sup(ObsState st, AlPid<ObsReply> reply_to, int64_t ref, ObsTargetPid sup_pid, std::string name, std::string strategy, int64_t parent_id, std::vector<int64_t> children, int64_t restarts, std::string health) {
+[[nodiscard]] ObsState handle_reg_sup(ObsState st, AlPid<ObsReply> reply_to, int64_t ref, ObsPidKey sup_pid, AlPid<ObsProxyCmd> proxy, std::string name, std::string strategy, int64_t parent_id, std::vector<int64_t> children, int64_t restarts, std::string health) {
   const auto now_ms = elapsed_ms(st.start_ns);
   const auto sp2id = st.sup_pid_to_id;
   const auto sups0 = st.sups;
@@ -2300,7 +2428,14 @@ template <typename M = AlVal>
     restarts,
     al_if(al_truthy(was_dead), [&]() { return "dead"; }, [&]() { return health; })
   );
-  const auto mon1 = al_if(al_truthy(was_dead), [&]() { return st.monitored; }, [&]() { return ensure_monitored(st.monitored, sup_pid, st.my_node); });
+  const auto mon1 = [&]() -> AlVal {
+    if (al_truthy(was_dead)) {
+      (void)(try_send_proxy(proxy, ObsProxyStop{}));
+      return st.monitored;
+    } else {
+      return ensure_monitored(st.monitored, sup_pid, proxy, al_self());
+    }
+  }();
   const auto pr = ring_push(st.ring, now_ms, "supervisor", sid, name, strategy, int64_t{0});
   const auto st1 = make_obsstate(
     st.start_ns,
@@ -2337,7 +2472,7 @@ template <typename M = AlVal>
 /// Handle ObsUnregSup: remove a supervisor node, compact dead-sup queue, and release runtime watch if unused.
 // local
 // effects: (!io !actors !try)
-[[nodiscard]] ObsState handle_unreg_sup(ObsState st, AlPid<ObsReply> reply_to, int64_t ref, ObsTargetPid sup_pid) {
+[[nodiscard]] ObsState handle_unreg_sup(ObsState st, AlPid<ObsReply> reply_to, int64_t ref, ObsPidKey sup_pid) {
   const auto sp2id = st.sup_pid_to_id;
   if (!(al_has(sp2id, sup_pid))) {
     (void)(try_send_reply(reply_to, ObsAck{ref, false}));
@@ -2362,7 +2497,7 @@ template <typename M = AlVal>
       st.sup_dead_q_len,
       st.max_dead_sups
     );
-    const auto still_tracked = (al_has(st.pid_to_id, sup_pid) || al_has(st.ws_subs, as_ws_sub_key(sup_pid)));
+    const auto still_tracked = (al_has(st.pid_to_id, sup_pid) || al_has(st.ws_subs, sup_pid));
     const auto mon1 = al_if(al_truthy(still_tracked), [&]() { return st.monitored; }, [&]() { return unwatch_target(st.monitored, sup_pid); });
     const auto pr = ring_push(
       st.ring,
@@ -2473,7 +2608,7 @@ template <typename M = AlVal>
         ObsKillReply{ref, int64_t{403}, "{\"ok\":false,\"error\":\"cannot_kill_main\"}"}
       ));
       return st;
-    } else if (al_equal(target, as_target_pid(al_self()))) {
+    } else if (al_equal(target, al_str(al_self()))) {
       (void)(try_send_reply(
         reply_to,
         ObsKillReply{ref, int64_t{403}, "{\"ok\":false,\"error\":\"cannot_kill_observer\"}"}
@@ -2481,7 +2616,8 @@ template <typename M = AlVal>
       return st;
     } else {
       const auto now_ms = elapsed_ms(st.start_ns);
-      [[maybe_unused]] const auto _k = sup::exit_actor(target, al_sym("kill"));
+      const auto mon = st.monitored;
+      [[maybe_unused]] const auto _k = al_if(al_has(mon, target), [&]() { return try_send_proxy(al_narrow<AlPid<ObsProxyCmd>>(al_get(mon, target)), ObsProxyKill{}); }, [&]() { return nullptr; });
       const auto pr = ring_push(st.ring, now_ms, "kill", id, p.name, "api_kill", int64_t{0});
       const auto next_st = broadcast_event(obsstate_with_ring(st, al_head(pr)), al_tail(pr));
       (void)(try_send_reply(
@@ -2505,7 +2641,7 @@ template <typename M = AlVal>
     const auto p = al_head(al_tail(xar_msg));
     const auto reason = al_head(al_tail(al_tail(xar_msg)));
     if (al_is_pid(p) && al_is_sym(reason)) {
-      return obs_engine_loop(handle_down_notice(st, p, reason));
+      return obs_engine_loop(handle_down_notice(st, al_str(p), reason));
     } else {
       return obs_engine_loop(st);
     }
@@ -2517,7 +2653,7 @@ template <typename M = AlVal>
     const auto p = al_head(al_tail(xar_msg));
     const auto reason = al_head(al_tail(al_tail(xar_msg)));
     if (al_is_pid(p) && al_is_sym(reason)) {
-      return obs_engine_loop(handle_down_notice(st, p, reason));
+      return obs_engine_loop(handle_down_notice(st, al_str(p), reason));
     } else {
       return obs_engine_loop(st);
     }
@@ -2532,10 +2668,15 @@ template <typename M = AlVal>
     const auto p = al_head(al_tail(al_tail(xar_msg)));
     const auto reason = al_head(al_tail(al_tail(al_tail(xar_msg))));
     if (al_is_pid(p) && al_is_sym(reason)) {
-      return obs_engine_loop(handle_down_notice(st, p, reason));
+      return obs_engine_loop(handle_down_notice(st, al_str(p), reason));
     } else {
       return obs_engine_loop(st);
     }
+  }
+  if (const auto* xar_v = al_get_if<ObsTargetDown>(xar_msg)) {
+    const auto target = xar_v->target;
+    const auto reason = xar_v->reason;
+    return obs_engine_loop(handle_down_notice(st, target, reason));
   }
   if (const auto* xar_v = al_get_if<ObsSetHttpPort>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
@@ -2554,10 +2695,11 @@ template <typename M = AlVal>
     const auto reply_to = xar_v->reply_to;
     const auto ref = xar_v->ref;
     const auto target = xar_v->target;
+    const auto proxy = xar_v->proxy;
     const auto name = xar_v->name;
     const auto role = xar_v->role;
     const auto tags = xar_v->tags;
-    return obs_engine_loop(handle_reg(st, reply_to, ref, target, name, role, tags));
+    return obs_engine_loop(handle_reg(st, reply_to, ref, target, proxy, name, role, tags));
   }
   if (const auto* xar_v = al_get_if<ObsUnreg>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
@@ -2625,7 +2767,7 @@ template <typename M = AlVal>
         st.dead_q_len,
         st.sup_dead_count,
         st.sup_dead_q_len,
-        active_watch_count(al_map_keys(st.monitored), st.monitored, int64_t{0})
+        al_len(st.monitored)
       )}
     ));
     return obs_engine_loop(st);
@@ -2634,6 +2776,7 @@ template <typename M = AlVal>
     const auto reply_to = xar_v->reply_to;
     const auto ref = xar_v->ref;
     const auto sup_pid = xar_v->sup_pid;
+    const auto proxy = xar_v->proxy;
     const auto name = xar_v->name;
     const auto strategy = xar_v->strategy;
     const auto parent_id = xar_v->parent_id;
@@ -2646,6 +2789,7 @@ template <typename M = AlVal>
         reply_to,
         ref,
         sup_pid,
+        proxy,
         name,
         strategy,
         parent_id,
@@ -2741,9 +2885,10 @@ template <typename M = AlVal>
     const auto ref = xar_v->ref;
     const auto sub = xar_v->sub;
     const auto subs0 = st.ws_subs;
-    const auto already = al_has(subs0, sub);
-    const auto mon1 = al_if(al_truthy(already), [&]() { return st.monitored; }, [&]() { return ensure_monitored(st.monitored, as_target_pid(sub), st.my_node); });
-    const auto subs1 = al_if(al_truthy(already), [&]() { return subs0; }, [&]() { return al_put(subs0, sub, int64_t{0}); });
+    const auto sk = al_str(sub);
+    const auto already = al_has(subs0, sk);
+    const auto mon1 = al_if(al_truthy(already), [&]() { return st.monitored; }, [&]() { return ensure_monitored(st.monitored, sk, spawn_target_proxy(sub, al_self(), sk), al_self()); });
+    const auto subs1 = al_if(al_truthy(already), [&]() { return subs0; }, [&]() { return al_put(subs0, sk, al_cons(sub, int64_t{0})); });
     const auto next_st = obsstate_with_monitored(obsstate_with_ws_subs(st, subs1), mon1);
     (void)(try_send_reply(reply_to, ObsAck{ref, true}));
     return obs_engine_loop(next_st);
@@ -2751,12 +2896,14 @@ template <typename M = AlVal>
   if (const auto* xar_v = al_get_if<ObsWsAck>(xar_msg)) {
     const auto sub = xar_v->sub;
     const auto subs0 = st.ws_subs;
-    if (al_has(subs0, sub)) {
-      const auto n = al_get(subs0, sub);
+    const auto sk = al_str(sub);
+    if (al_has(subs0, sk)) {
+      const auto ent = al_get(subs0, sk);
+      const auto n = al_tail(ent);
       return obs_engine_loop(
         obsstate_with_ws_subs(
           st,
-          al_put(subs0, sub, al_if((n > int64_t{0}), [&]() { return al_fx_sub(n, int64_t{1}); }, [&]() { return int64_t{0}; }))
+          al_put(subs0, sk, al_cons(al_head(ent), al_if((n > int64_t{0}), [&]() { return al_fx_sub(n, int64_t{1}); }, [&]() { return int64_t{0}; })))
         )
       );
     } else {
@@ -2766,10 +2913,10 @@ template <typename M = AlVal>
   if (const auto* xar_v = al_get_if<ObsWsDetach>(xar_msg)) {
     const auto sub = xar_v->sub;
     const auto subs0 = st.ws_subs;
-    const auto subs1 = al_if(al_has(subs0, sub), [&]() { return al_del(subs0, sub); }, [&]() { return subs0; });
+    const auto sk = al_str(sub);
+    const auto subs1 = al_if(al_has(subs0, sk), [&]() { return al_del(subs0, sk); }, [&]() { return subs0; });
     const auto st1 = obsstate_with_ws_subs(st, subs1);
-    const auto tpid = as_target_pid(sub);
-    const auto mon1 = al_if(target_still_tracked_p(st1, tpid), [&]() { return st1.monitored; }, [&]() { return unwatch_target(st1.monitored, tpid); });
+    const auto mon1 = al_if(target_still_tracked_p(st1, sk), [&]() { return st1.monitored; }, [&]() { return unwatch_target(st1.monitored, sk); });
     return obs_engine_loop(obsstate_with_monitored(st1, mon1));
   }
   if (const auto* xar_v = al_get_if<ObsPushHttpPort>(xar_msg)) {
@@ -2795,7 +2942,7 @@ template <typename M = AlVal>
   if (const auto* xar_v = al_get_if<ObsShutdown>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
     const auto ref = xar_v->ref;
-    (void)(ws_stop_all_loop(al_map_keys(st.ws_subs)));
+    (void)(ws_stop_all_loop(al_map_keys(st.ws_subs), st.ws_subs));
     (void)(unwatch_all_loop(al_map_keys(st.monitored), st.monitored));
     (void)(try_send_reply(reply_to, ObsAck{ref, true}));
     return al_sym("shutdown");
@@ -2809,7 +2956,7 @@ template <typename M = AlVal>
 // effects: (!io !actors !try)
 [[nodiscard]] AlSym obs_engine_entry(AlPid<ObsCmd> router, int64_t start_ns, ObsOpts opts) {
   [[maybe_unused]] const auto _trap = sup::trap_exit(true);
-  const auto parts = parse_pid_parts(as_target_pid(al_self()));
+  const auto parts = parse_pid_parts(al_str(al_self()));
   const auto my_node = al_if((al_head(parts) >= int64_t{0}), [&]() { return al_head(parts); }, [&]() { return int64_t{0}; });
   (void)(al_send(router, ObsEngineUp{al_self()}));
   return obs_engine_loop(
@@ -2841,24 +2988,6 @@ template <typename M = AlVal>
       AlMap{}
     )
   );
-}
-
-/// Forward one client command to the live engine. List-shaped messages (stale DOWN notices for an old
-/// engine, supervisor notices) are dropped so only ObsCmd values ever reach the engine mailbox.
-// local
-// effects: !actors
-template <typename M = AlVal>
-[[nodiscard]] bool router_forward(AlPid<ObsCmd> engine, M msg) {
-  const auto erased = [&]() -> AlVal {
-    const auto k_x_ = int64_t{1};
-    return al_vec_ref(std::vector<AlVal>{int64_t{0}, msg}, k_x_);
-  }();
-  if (al_is_pair(erased)) {
-    return false;
-  } else {
-    (void)(al_send(engine, erased));
-    return true;
-  }
 }
 
 /// Stop the engine supervisor (killing any live engine), acknowledge the caller, and end the router.
@@ -2952,7 +3081,7 @@ template <typename M = AlVal>
 }
 
 /// Live engine: answer router-level requests, track the bound HTTP port, fall back to waiting when the
-/// engine dies, and forward every other command (replies flow straight from the engine to the caller).
+/// engine dies, and forward every client ObsCmd with full static type safety (replies flow straight to caller).
 // local
 // effects: (!io !actors !try)
 [[nodiscard]] AlSym router_loop(AlPid<sup::Supctl> eng_sup, int64_t port, AlPid<ObsCmd> engine) {
@@ -2996,9 +3125,216 @@ template <typename M = AlVal>
           al_is_null(al_tail(al_tail(al_tail(al_tail(xar_msg))))))))) {
     return al_sym("engine-gone");
   }
-  const auto msg = xar_msg;
-  (void)(router_forward(engine, msg));
-  return router_loop(eng_sup, port, engine);
+  if (al_is_pair(xar_msg) &&
+    al_eq(al_head(xar_msg), al_sym("down")) &&
+    (al_is_pair(al_tail(xar_msg)) &&
+      (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
+    return router_loop(eng_sup, port, engine);
+  }
+  if (al_is_pair(xar_msg) &&
+    al_eq(al_head(xar_msg), al_sym("sup-ready")) &&
+    (al_is_pair(al_tail(xar_msg)) &&
+      (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
+    return router_loop(eng_sup, port, engine);
+  }
+  if (al_is_pair(xar_msg) &&
+    al_eq(al_head(xar_msg), al_sym("child-done")) &&
+    (al_is_pair(al_tail(xar_msg)) &&
+      (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
+    return router_loop(eng_sup, port, engine);
+  }
+  if (al_is_pair(xar_msg) &&
+    al_eq(al_head(xar_msg), al_sym("child-restarted")) &&
+    (al_is_pair(al_tail(xar_msg)) &&
+      (al_is_pair(al_tail(al_tail(xar_msg))) &&
+        (al_is_pair(al_tail(al_tail(al_tail(xar_msg)))) &&
+          (al_is_pair(al_tail(al_tail(al_tail(al_tail(xar_msg))))) &&
+            al_is_null(al_tail(al_tail(al_tail(al_tail(al_tail(xar_msg))))))))))) {
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsGetHttpPort>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    (void)(try_send_engine(engine, ObsGetHttpPort{rt, r}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsReg>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    const auto pk = xar_v->target;
+    const auto px = xar_v->proxy;
+    const auto nm = xar_v->name;
+    const auto ro = xar_v->role;
+    const auto tg = xar_v->tags;
+    (void)(try_send_engine(engine, ObsReg{rt, r, pk, px, nm, ro, tg}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsUnreg>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    const auto pk = xar_v->target;
+    (void)(try_send_engine(engine, ObsUnreg{rt, r, pk}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsMetric>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    const auto pk = xar_v->target;
+    const auto d = xar_v->msg_delta;
+    const auto l = xar_v->latency_us;
+    (void)(try_send_engine(engine, ObsMetric{rt, r, pk, d, l}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsRecordEvent>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    const auto k = xar_v->kind;
+    const auto pid = xar_v->pid_id;
+    const auto nm = xar_v->name;
+    const auto det = xar_v->detail;
+    const auto l = xar_v->latency_us;
+    (void)(try_send_engine(engine, ObsRecordEvent{rt, r, k, pid, nm, det, l}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsGetProcesses>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    (void)(try_send_engine(engine, ObsGetProcesses{rt, r}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsGetProcessInfo>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    const auto pk = xar_v->target;
+    (void)(try_send_engine(engine, ObsGetProcessInfo{rt, r, pk}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsGetSummary>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    (void)(try_send_engine(engine, ObsGetSummary{rt, r}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsGetInternals>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    (void)(try_send_engine(engine, ObsGetInternals{rt, r}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsRegSup>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    const auto pk = xar_v->sup_pid;
+    const auto px = xar_v->proxy;
+    const auto nm = xar_v->name;
+    const auto st = xar_v->strategy;
+    const auto pid = xar_v->parent_id;
+    const auto ch = xar_v->children;
+    const auto rs = xar_v->restarts;
+    const auto hl = xar_v->health;
+    (void)(try_send_engine(engine, ObsRegSup{rt, r, pk, px, nm, st, pid, ch, rs, hl}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsUnregSup>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    const auto pk = xar_v->sup_pid;
+    (void)(try_send_engine(engine, ObsUnregSup{rt, r, pk}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsRecordRestart>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    const auto sid = xar_v->sup_id;
+    const auto det = xar_v->detail;
+    (void)(try_send_engine(engine, ObsRecordRestart{rt, r, sid, det}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsGetTree>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    (void)(try_send_engine(engine, ObsGetTree{rt, r}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsGetEvents>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    (void)(try_send_engine(engine, ObsGetEvents{rt, r}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsGetSnapshotJson>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    (void)(try_send_engine(engine, ObsGetSnapshotJson{rt, r}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsGetSummaryJson>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    (void)(try_send_engine(engine, ObsGetSummaryJson{rt, r}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsGetProcessesJson>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    (void)(try_send_engine(engine, ObsGetProcessesJson{rt, r}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsGetTreeJson>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    (void)(try_send_engine(engine, ObsGetTreeJson{rt, r}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsGetEventsJson>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    (void)(try_send_engine(engine, ObsGetEventsJson{rt, r}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsKillById>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    const auto id = xar_v->id;
+    const auto orig = xar_v->origin;
+    (void)(try_send_engine(engine, ObsKillById{rt, r, id, orig}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsWsAttach>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    const auto sub = xar_v->sub;
+    (void)(try_send_engine(engine, ObsWsAttach{rt, r, sub}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsWsAck>(xar_msg)) {
+    const auto sub = xar_v->sub;
+    (void)(try_send_engine(engine, ObsWsAck{sub}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsWsDetach>(xar_msg)) {
+    const auto sub = xar_v->sub;
+    (void)(try_send_engine(engine, ObsWsDetach{sub}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsShutdown>(xar_msg)) {
+    const auto rt = xar_v->reply_to;
+    const auto r = xar_v->ref;
+    (void)(try_send_engine(engine, ObsShutdown{rt, r}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsPushHttpPort>(xar_msg)) {
+    const auto p = xar_v->port;
+    (void)(try_send_engine(engine, ObsPushHttpPort{p}));
+    return router_loop(eng_sup, port, engine);
+  }
+  if (const auto* xar_v = al_get_if<ObsTargetDown>(xar_msg)) {
+    const auto pk = xar_v->target;
+    const auto why = xar_v->reason;
+    (void)(try_send_engine(engine, ObsTargetDown{pk, why}));
+    return router_loop(eng_sup, port, engine);
+  }
+  return {};
 }
 
 /// Router actor entry: owns the engine supervisor, so its ready/restart notices and every engine restart
@@ -3122,11 +3458,11 @@ template <typename M = AlVal>
 // local
 // effects: !actors
 [[nodiscard]] ObsReply await_obs_reply(int64_t ref) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp738 = await_obs_reply_opt(ref, int64_t{5000});
-  if (al_is_null(_x_xar_t18_tmp738)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp757 = await_obs_reply_opt(ref, int64_t{5000});
+  if (al_is_null(_x_xar_t18_tmp757)) {
     throw std::runtime_error(al_str("acr_observer: engine rpc timeout"));
   } else {
-    const auto rep = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+    const auto rep = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
     return rep;
   }
 }
@@ -3138,11 +3474,11 @@ template <typename M = AlVal>
   if (!(try_send_engine(engine, cmd))) {
     return std::nullopt;
   } else {
-    [[maybe_unused]] const auto _x_xar_t18_tmp738 = await_obs_reply_opt(ref, timeout_ms);
-    if (al_is_null(_x_xar_t18_tmp738)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp757 = await_obs_reply_opt(ref, timeout_ms);
+    if (al_is_null(_x_xar_t18_tmp757)) {
       return std::nullopt;
     } else {
-      const auto rep = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+      const auto rep = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
       const auto xar_m = rep;
       if (const auto* xar_v = al_get_if<ObsJsonReply>(xar_m)) {
         const auto j = xar_v->json;
@@ -3301,15 +3637,15 @@ template <typename M = AlVal>
 /// Extract lowercase HTTP header hname from request record req, returning "" if absent.
 // local
 [[nodiscard]] std::string req_header(http::Httpreq req, std::string hname) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp738 = req;
-  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp738)) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":headers")))) {
-    const auto hdrs = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":headers")));
-    [[maybe_unused]] const auto _x_xar_t18_tmp738_2 = al_get(hdrs, hname);
-    if (al_is_null(_x_xar_t18_tmp738_2)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp757 = req;
+  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp757)) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":headers")))) {
+    const auto hdrs = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":headers")));
+    [[maybe_unused]] const auto _x_xar_t18_tmp757_2 = al_get(hdrs, hname);
+    if (al_is_null(_x_xar_t18_tmp757_2)) {
       return "";
     } else {
-      const auto val = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738_2);
+      const auto val = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757_2);
       if (al_is_str(val)) {
         return val;
       } else {
@@ -3324,10 +3660,10 @@ template <typename M = AlVal>
 /// Report whether request record req carries header hname at all, so an empty value is told apart from absence.
 // local
 [[nodiscard]] bool req_has_header(http::Httpreq req, std::string hname) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp738 = req;
-  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp738)) &&
-    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":headers")))) {
-    const auto hdrs = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":headers")));
+  [[maybe_unused]] const auto _x_xar_t18_tmp757 = req;
+  if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp757)) &&
+    ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":headers")))) {
+    const auto hdrs = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":headers")));
     return al_has(hdrs, hname);
   } else {
     throw std::runtime_error(al_str("Match failure"));
@@ -3338,11 +3674,11 @@ template <typename M = AlVal>
 // local
 // effects: (!actors !try)
 [[nodiscard]] http::Httpresp http_json_rpc_resp(AlPid<ObsCmd> engine, int64_t ref, ObsCmd cmd) {
-  [[maybe_unused]] const auto _x_xar_t18_tmp738 = rpc_json_opt(engine, ref, cmd, int64_t{1500});
-  if (al_is_null(_x_xar_t18_tmp738)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp757 = rpc_json_opt(engine, ref, cmd, int64_t{1500});
+  if (al_is_null(_x_xar_t18_tmp757)) {
     return http_json_resp(int64_t{503}, "{\"ok\":false,\"error\":\"engine_unavailable\"}");
   } else {
-    const auto body = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+    const auto body = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
     return http_json_resp(int64_t{200}, body);
   }
 }
@@ -3374,11 +3710,11 @@ template <typename M = AlVal>
         if (!(try_send_engine(engine, ObsKillById{al_self(), ref, id, origin}))) {
           return http_json_resp(int64_t{503}, "{\"ok\":false,\"error\":\"engine_unavailable\"}");
         } else {
-          [[maybe_unused]] const auto _x_xar_t18_tmp738 = await_obs_reply_opt(ref, int64_t{1500});
-          if (al_is_null(_x_xar_t18_tmp738)) {
+          [[maybe_unused]] const auto _x_xar_t18_tmp757 = await_obs_reply_opt(ref, int64_t{1500});
+          if (al_is_null(_x_xar_t18_tmp757)) {
             return http_json_resp(int64_t{503}, "{\"ok\":false,\"error\":\"engine_unavailable\"}");
           } else {
-            const auto rep = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+            const auto rep = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
             const auto xar_m_2 = rep;
             if (const auto* xar_v = al_get_if<ObsKillReply>(xar_m_2)) {
               const auto st = xar_v->status;
@@ -3402,48 +3738,48 @@ template <typename M = AlVal>
   if (!(al_truthy(host_header_ok_p(req_has_header(req, "host"), req_header(req, "host"))))) {
     return http_json_resp(int64_t{403}, "{\"ok\":false,\"error\":\"forbidden_host\"}");
   } else {
-    [[maybe_unused]] const auto _x_xar_t18_tmp738 = req;
-    if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp738)) &&
-      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":method"))) &&
-        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":method"))), "GET")) &&
-      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":path"))) &&
-        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":path"))), "/"))) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp757 = req;
+    if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp757)) &&
+      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":method"))) &&
+        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":method"))), "GET")) &&
+      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":path"))) &&
+        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":path"))), "/"))) {
       return http_html_resp(int64_t{200}, html_body);
-    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp738)) &&
-      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":method"))) &&
-        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":method"))), "GET")) &&
-      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":path"))) &&
-        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":path"))), "/api/summary"))) {
+    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp757)) &&
+      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":method"))) &&
+        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":method"))), "GET")) &&
+      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":path"))) &&
+        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":path"))), "/api/summary"))) {
       const auto ref = next_rpc_ref();
       return http_json_rpc_resp(engine, ref, ObsGetSummaryJson{al_self(), ref});
-    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp738)) &&
-      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":method"))) &&
-        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":method"))), "GET")) &&
-      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":path"))) &&
-        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":path"))), "/api/processes"))) {
+    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp757)) &&
+      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":method"))) &&
+        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":method"))), "GET")) &&
+      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":path"))) &&
+        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":path"))), "/api/processes"))) {
       const auto ref = next_rpc_ref();
       return http_json_rpc_resp(engine, ref, ObsGetProcessesJson{al_self(), ref});
-    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp738)) &&
-      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":method"))) &&
-        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":method"))), "GET")) &&
-      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":path"))) &&
-        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":path"))), "/api/tree"))) {
+    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp757)) &&
+      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":method"))) &&
+        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":method"))), "GET")) &&
+      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":path"))) &&
+        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":path"))), "/api/tree"))) {
       const auto ref = next_rpc_ref();
       return http_json_rpc_resp(engine, ref, ObsGetTreeJson{al_self(), ref});
-    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp738)) &&
-      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":method"))) &&
-        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":method"))), "GET")) &&
-      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":path"))) &&
-        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":path"))), "/api/events"))) {
+    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp757)) &&
+      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":method"))) &&
+        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":method"))), "GET")) &&
+      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":path"))) &&
+        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":path"))), "/api/events"))) {
       const auto ref = next_rpc_ref();
       return http_json_rpc_resp(engine, ref, ObsGetEventsJson{al_self(), ref});
-    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp738)) &&
-      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":method"))) &&
-        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":method"))), "POST")) &&
-      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":path"))) &&
-        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":path"))), "/api/kill")) &&
-      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp738, al_sym(":query")))) {
-      const auto query = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp738, al_sym(":query")));
+    } else if (([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; using _E = std::decay_t<decltype(*_x)>; if constexpr (requires { typename _E::mapped_type; }) return true; else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; else return false; } else { (void)_x; return false; } }(_x_xar_t18_tmp757)) &&
+      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":method"))) &&
+        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":method"))), "POST")) &&
+      (([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":path"))) &&
+        al_equal(([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":path"))), "/api/kill")) &&
+      ([&](const auto& _m, const auto& _k) -> bool { if constexpr (requires { _m.has_value(); *_m; }) return _m.has_value() && al_has(*_m, _k); else return al_has(_m, _k); }(_x_xar_t18_tmp757, al_sym(":query")))) {
+      const auto query = ([&](const auto& _m, const auto& _k) -> AlVal { if constexpr (requires { _m.has_value(); *_m; }) return (_m.has_value() && al_has(*_m, _k)) ? AlVal(al_get(*_m, _k)) : AlVal{}; else return al_has(_m, _k) ? AlVal(al_get(_m, _k)) : AlVal{}; }(_x_xar_t18_tmp757, al_sym(":query")));
       return handle_http_kill(
         engine,
         opts,
@@ -3490,11 +3826,11 @@ template <typename M = AlVal>
     if (al_equal(ws::wsmessage_data(msg), "snapshot") ||
       al_equal(ws::wsmessage_data(msg), "refresh")) {
       const auto ref = next_rpc_ref();
-      [[maybe_unused]] const auto _x_xar_t18_tmp738 = rpc_json_opt(engine, ref, ObsGetSnapshotJson{al_self(), ref}, int64_t{1500});
-      if (al_is_null(_x_xar_t18_tmp738)) {
+      [[maybe_unused]] const auto _x_xar_t18_tmp757 = rpc_json_opt(engine, ref, ObsGetSnapshotJson{al_self(), ref}, int64_t{1500});
+      if (al_is_null(_x_xar_t18_tmp757)) {
         return false;
       } else {
-        const auto snap = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+        const auto snap = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
         return al_truthy(ws::acr_ws_send_text(conn, snap));
       }
     } else {
@@ -3530,20 +3866,20 @@ template <typename M = AlVal>
   if (al_truthy(pusher_dead)) {
     return al_sym("pusher-dead");
   } else {
-    [[maybe_unused]] const auto _x_xar_t18_tmp738 = ws::acr_ws_recv_timeout(conn, int64_t{2000});
-    if (al_is_null(_x_xar_t18_tmp738)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp757 = ws::acr_ws_recv_timeout(conn, int64_t{2000});
+    if (al_is_null(_x_xar_t18_tmp757)) {
       const auto t0 = al_sys_time_ns();
       const auto probe = ws::acr_ws_recv_timeout(conn, int64_t{60});
       const auto dt_ms = al_div((al_sys_time_ns() - t0), int64_t{1000000});
-      [[maybe_unused]] const auto _x_xar_t18_tmp738_2 = probe;
-      if (al_is_null(_x_xar_t18_tmp738_2)) {
+      [[maybe_unused]] const auto _x_xar_t18_tmp757_2 = probe;
+      if (al_is_null(_x_xar_t18_tmp757_2)) {
         if (dt_ms < int64_t{25}) {
           return al_sym("eof");
         } else {
           return ws_recv_loop(conn, engine, pusher);
         }
       } else {
-        const auto pmsg = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738_2);
+        const auto pmsg = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757_2);
         if (ws_handle_incoming(conn, engine, pmsg)) {
           return ws_recv_loop(conn, engine, pusher);
         } else {
@@ -3551,7 +3887,7 @@ template <typename M = AlVal>
         }
       }
     } else {
-      const auto msg = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+      const auto msg = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
       if (ws_handle_incoming(conn, engine, msg)) {
         return ws_recv_loop(conn, engine, pusher);
       } else {
@@ -3569,11 +3905,11 @@ template <typename M = AlVal>
   if (!(try_send_engine(engine, ObsGetHttpPort{al_self(), ref}))) {
     return int64_t{-1};
   } else {
-    [[maybe_unused]] const auto _x_xar_t18_tmp738 = await_obs_reply_opt(ref, int64_t{1500});
-    if (al_is_null(_x_xar_t18_tmp738)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp757 = await_obs_reply_opt(ref, int64_t{1500});
+    if (al_is_null(_x_xar_t18_tmp757)) {
       return int64_t{-1};
     } else {
-      const auto rep = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+      const auto rep = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
       const auto xar_m = rep;
       if (const auto* xar_v = al_get_if<ObsIdReply>(xar_m)) {
         const auto p = xar_v->id;
@@ -3611,11 +3947,11 @@ template <typename M = AlVal>
     if (try_send_engine(engine, ObsWsAttach{al_self(), aref, pusher}) &&
       (!(al_is_null(await_obs_reply_opt(aref, int64_t{1500}))))) {
       const auto sref = next_rpc_ref();
-      [[maybe_unused]] const auto _x_xar_t18_tmp738 = rpc_json_opt(engine, sref, ObsGetSnapshotJson{al_self(), sref}, int64_t{1500});
-      if (al_is_null(_x_xar_t18_tmp738)) {
+      [[maybe_unused]] const auto _x_xar_t18_tmp757 = rpc_json_opt(engine, sref, ObsGetSnapshotJson{al_self(), sref}, int64_t{1500});
+      if (al_is_null(_x_xar_t18_tmp757)) {
         (void)(nullptr);
       } else {
-        const auto snap = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+        const auto snap = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
         if (al_truthy(ws::acr_ws_send_text(conn, snap))) {
           (void)(ws_recv_loop(conn, engine, pusher));
         }
@@ -3665,11 +4001,11 @@ template <typename M = AlVal>
   const auto router = o.router;
   const auto ref = next_rpc_ref();
   (void)(al_send(router, ObsGetEngine{al_self(), ref}));
-  [[maybe_unused]] const auto _x_xar_t18_tmp738 = await_obs_reply_opt(ref, int64_t{2000});
-  if (al_is_null(_x_xar_t18_tmp738)) {
+  [[maybe_unused]] const auto _x_xar_t18_tmp757 = await_obs_reply_opt(ref, int64_t{2000});
+  if (al_is_null(_x_xar_t18_tmp757)) {
     return router;
   } else {
-    const auto rep = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+    const auto rep = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
     const auto xar_m = rep;
     if (const auto* xar_v = al_get_if<ObsEngineReply>(xar_m)) {
       const auto e = xar_v->engine;
@@ -3687,11 +4023,11 @@ template <typename M = AlVal>
   if (!(try_send_engine(router, ObsRouterStop{al_self(), ref}))) {
     return false;
   } else {
-    [[maybe_unused]] const auto _x_xar_t18_tmp738 = await_obs_reply_opt(ref, int64_t{6000});
-    if (al_is_null(_x_xar_t18_tmp738)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp757 = await_obs_reply_opt(ref, int64_t{6000});
+    if (al_is_null(_x_xar_t18_tmp757)) {
       return false;
     } else {
-      const auto rep = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+      const auto rep = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
       const auto xar_m = rep;
       if (const auto* xar_v = al_get_if<ObsAck>(xar_m)) {
         const auto ok = xar_v->ok;
@@ -3738,11 +4074,11 @@ template <typename M = AlVal>
         }
       }();
       const auto wport = [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_xar_t18_tmp738 = ws_srv;
-        if (al_is_null(_x_xar_t18_tmp738)) {
+        [[maybe_unused]] const auto _x_xar_t18_tmp757 = ws_srv;
+        if (al_is_null(_x_xar_t18_tmp757)) {
           return int64_t{0};
         } else {
-          const auto w = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+          const auto w = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
           return ws::acr_ws_port(w);
         }
       }();
@@ -3757,15 +4093,15 @@ template <typename M = AlVal>
           return hopts;
         }()
       );
-      [[maybe_unused]] const auto _x_xar_t18_tmp738 = http_srv;
-      if (al_is_null(_x_xar_t18_tmp738)) {
+      [[maybe_unused]] const auto _x_xar_t18_tmp757 = http_srv;
+      if (al_is_null(_x_xar_t18_tmp757)) {
         const auto sref = next_rpc_ref();
         {
-          [[maybe_unused]] const auto _x_xar_t18_tmp738_2 = ws_srv;
-          if (al_is_null(_x_xar_t18_tmp738_2)) {
+          [[maybe_unused]] const auto _x_xar_t18_tmp757_2 = ws_srv;
+          if (al_is_null(_x_xar_t18_tmp757_2)) {
             (void)(nullptr);
           } else {
-            const auto w = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738_2);
+            const auto w = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757_2);
             (void)(ws::acr_ws_stop(w));
           }
         }
@@ -3774,7 +4110,7 @@ template <typename M = AlVal>
         (void)(stop_router(router));
         return std::nullopt;
       } else {
-        const auto srv = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+        const auto srv = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
         const auto bound_port = http::acr_http_port(srv);
         const auto pref = next_rpc_ref();
         (void)(al_send(router, ObsSetHttpPort{me, pref, bound_port}));
@@ -3811,11 +4147,11 @@ template <typename M = AlVal>
   const auto sref = next_rpc_ref();
   (void)(http::acr_http_stop(o.http_srv));
   {
-    [[maybe_unused]] const auto _x_xar_t18_tmp738 = ws_srv;
-    if (al_is_null(_x_xar_t18_tmp738)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp757 = ws_srv;
+    if (al_is_null(_x_xar_t18_tmp757)) {
       (void)(nullptr);
     } else {
-      const auto w = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp738);
+      const auto w = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp757);
       (void)(ws::acr_ws_stop(w));
     }
   }
@@ -3849,33 +4185,24 @@ template <typename M = AlVal>
 // effects: (!io !actors)
 template <typename M = AlVal>
 [[nodiscard]] int64_t observer_register(Observer o, AlPid<M> target, std::string name, std::string role, std::vector<std::string> tags) {
-  return obs_call(
-    o.router,
-    obsreg,
-    as_target_pid(target)(name, role, tags),
-    obsidreply,
-    int64_t{0}
-  );
+  const auto router = o.router;
+  const auto key = al_str(target);
+  const auto proxy = spawn_target_proxy(target, router, key);
+  return obs_call(router, obsreg, key(proxy, name, role, tags), obsidreply, int64_t{0});
 }
 
 /// Remove actor target from the observer registry and log an unregister event.
 // effects: (!io !actors)
 template <typename M = AlVal>
 [[nodiscard]] bool observer_unregister(Observer o, AlPid<M> target) {
-  return al_truthy(obs_call(o.router, obsunreg, as_target_pid(target)(), obsack, nullptr));
+  return al_truthy(obs_call(o.router, obsunreg, al_str(target)(), obsack, nullptr));
 }
 
 /// Record message count delta and optional latency sample (microseconds) for target actor.
 // effects: (!io !actors)
 template <typename M = AlVal>
 [[nodiscard]] bool observer_record_metric(Observer o, AlPid<M> target, int64_t msg_delta, int64_t latency_us) {
-  return al_truthy(obs_call(
-    o.router,
-    obsmetric,
-    as_target_pid(target)(msg_delta, latency_us),
-    obsack,
-    nullptr
-  ));
+  return al_truthy(obs_call(o.router, obsmetric, al_str(target)(msg_delta, latency_us), obsack, nullptr));
 }
 
 /// Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
@@ -3900,13 +4227,7 @@ template <typename M = AlVal>
 // effects: (!io !actors)
 template <typename M = AlVal>
 [[nodiscard]] std::optional<ObsProcess> observer_process_info(Observer o, AlPid<M> target) {
-  return obs_call(
-    o.router,
-    obsgetprocessinfo,
-    as_target_pid(target)(),
-    obsprocinforeply,
-    nullptr
-  );
+  return obs_call(o.router, obsgetprocessinfo, al_str(target)(), obsprocinforeply, nullptr);
 }
 
 /// Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
@@ -3951,10 +4272,13 @@ template <typename M = AlVal>
 // effects: (!io !actors)
 template <typename M = AlVal>
 [[nodiscard]] int64_t observer_register_supervisor(Observer o, AlPid<M> sup_pid, std::string name, std::string strategy, int64_t parent_id, std::vector<int64_t> children, int64_t restarts, std::string health) {
+  const auto router = o.router;
+  const auto key = al_str(sup_pid);
+  const auto proxy = spawn_target_proxy(sup_pid, router, key);
   return obs_call(
-    o.router,
+    router,
     obsregsup,
-    as_target_pid(sup_pid)(name, strategy, parent_id, children, restarts, health),
+    key(proxy, name, strategy, parent_id, children, restarts, health),
     obsidreply,
     int64_t{0}
   );
@@ -3964,7 +4288,7 @@ template <typename M = AlVal>
 // effects: (!io !actors)
 template <typename M = AlVal>
 [[nodiscard]] bool observer_unregister_supervisor(Observer o, AlPid<M> sup_pid) {
-  return al_truthy(obs_call(o.router, obsunregsup, as_target_pid(sup_pid)(), obsack, nullptr));
+  return al_truthy(obs_call(o.router, obsunregsup, al_str(sup_pid)(), obsack, nullptr));
 }
 
 /// Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.

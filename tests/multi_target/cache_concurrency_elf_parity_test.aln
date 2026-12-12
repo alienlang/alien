@@ -411,6 +411,101 @@
                      (cat "r2=" (str (vec-ref r2 0)) " o2=" (vec-ref rr2 1)))))
     (fx+ f1 f2)))
 
+;; Verify XAO header-only prelude fast path and auto-scaled default workers (`--workers 0`) preserve exact bit-identical
+;; ELFs across macro-free units, aliased macro calls, `(->> ...)` macro threading, and `|...|` / `#|...|#` reader forms.
+(def- check-xao-hdr-prelude-and-workers ((linker str) (compiler str) (tdir str)) -> i64 (!io !fs !exec !try)
+  (let* ((hdir (sh/path-join tdir "xao_hdr_fast"))
+         (xc1 (sh/path-join hdir "cache_auto"))
+         (xc2 (sh/path-join hdir "cache_w1"))
+         (_d0 (mk-priv-dir hdir))
+         (_d1 (mk-priv-dir xc1))
+         (_d2 (mk-priv-dir xc2))
+         (u-mac (sh/path-join hdir "u_mac.aln"))
+         (u-free (sh/path-join hdir "u_free.aln"))
+         (u-thr (sh/path-join hdir "u_thr.aln"))
+         (u-bar (sh/path-join hdir "u_bar.aln"))
+         (u-progn (sh/path-join hdir "u_progn.aln"))
+         (u-main (sh/path-join hdir "u_main.aln"))
+         (man (sh/path-join hdir "hdr.manifest"))
+         (b-auto (sh/path-join hdir "b_auto"))
+         (b-w1 (sh/path-join hdir "b_w1"))
+         (_w0 (write-file u-mac
+                (string-join
+                  (list
+                    "(module HdrMac"
+                    "  (export -> add-ten)"
+                    "  (defmacro -> (x f) (list f x))"
+                    "  (defmacro add-ten (x) (list 'fx+ x 10)))")
+                  "\n")))
+         (_w1 (write-file u-free
+                (string-join
+                  (list
+                    "(module HdrFree"
+                    "  (export double-id)"
+                    "  (def double-id ((x i64)) -> i64 (->> x (fx+ x))))")
+                  "\n")))
+         (_w2 (write-file u-thr
+                (string-join
+                  (list
+                    "(module HdrThr"
+                    "  (import HdrMac :as hm)"
+                    "  (export via-thr via-alias)"
+                    "  (def- inc1 ((x i64)) -> i64 (fx+ x 1))"
+                    "  (def via-thr ((x i64)) -> i64 (hm/-> x inc1))"
+                    "  (def via-alias ((x i64)) -> i64 (hm/add-ten x)))")
+                  "\n")))
+         (_w3 (write-file u-bar
+                (string-join
+                  (list
+                    "(module HdrBar"
+                    "  (import HdrMac)"
+                    "  (export via-bar)"
+                    "  (def via-bar ((x i64)) -> i64 (let ((|a b| 0)) (fx+ |a b| (|add-ten| x)))))")
+                  "\n")))
+         (_w3p (write-file u-progn
+                 (string-join
+                   (list
+                     "(module HdrPrognStub (export stub-zero) (def stub-zero () -> i64 0))"
+                     "(progn (def via-progn ((x i64)) -> i64 (let ((_s 'hdrmac/add-ten)) (fx+ x 0))))")
+                   "\n")))
+         (_w4 (write-file u-main
+                (string-join
+                  (list
+                    "(import HdrFree :as hf)"
+                    "(import HdrThr :as ht)"
+                    "(import HdrBar :as hb)"
+                    "(def xa-cli-main () -> i64 !io"
+                    "  (print (str (fx+ (via-progn (hf/double-id 3)) (fx+ (ht/via-thr 4) (fx+ (ht/via-alias 5) (hb/via-bar 6))))))"
+                    "  0)")
+                  "\n")))
+         (_wm (write-file man (cat u-mac "\n" u-free "\n" u-thr "\n" u-bar "\n" u-progn "\n" u-main "\n")))
+         (r-auto (sh/exec-cmd (list linker "--manifest" man "--out-elf" b-auto "--compiler" compiler "--cache-dir" xc1) ""))
+         (r-w1 (sh/exec-cmd (list linker "--workers" "1" "--manifest" man "--out-elf" b-w1 "--compiler" compiler "--cache-dir" xc2) ""))
+         (rr-a (run-and-read b-auto))
+         (rr-1 (run-and-read b-w1))
+         (f1 (report (and (fx= (vec-ref r-auto 0) 0) (fx= (vec-ref r-w1 0) 0)
+                          (fx= (vec-ref rr-a 0) 0) (equal (vec-ref rr-a 1) "42")
+                          (fx= (vec-ref rr-1 0) 0) (equal (vec-ref rr-1 1) "42")
+                          (files-identical-p b-auto b-w1))
+                     "XAO header-only prelude + auto-workers match --workers 1 bit-identically across ->, ->>, alias, |...|"
+                     (cat "auto=" (str (vec-ref r-auto 0)) "/" (vec-ref rr-a 1) " w1=" (str (vec-ref r-w1 0)) "/" (vec-ref rr-1 1))))
+         ;; Edit unrelated macro in HdrMac (add-ten: +10 -> +20) and verify HdrThr/HdrBar update while HdrFree stays sound.
+         (_w0b (write-file u-mac
+                 (string-join
+                   (list
+                     "(module HdrMac"
+                     "  (export -> add-ten)"
+                     "  (defmacro -> (x f) (list f x))"
+                     "  (defmacro add-ten (x) (list 'fx+ x 20)))")
+                   "\n")))
+         (b-auto2 (sh/path-join hdir "b_auto2"))
+         (r-auto2 (sh/exec-cmd (list linker "--manifest" man "--out-elf" b-auto2 "--compiler" compiler "--cache-dir" xc1) ""))
+         (rr-a2 (run-and-read b-auto2))
+         (f2 (report (and (fx= (vec-ref r-auto2 0) 0) (fx= (vec-ref rr-a2 0) 0) (equal (vec-ref rr-a2 1) "62"))
+                     "XAO header-only prelude invalidates macro callers on macro body edit while keeping macro-free units sound"
+                     (cat "r2=" (str (vec-ref r-auto2 0)) " o2=" (vec-ref rr-a2 1)))))
+    (fx+ f1 f2)))
+
 ;; Main test entrypoint creating an isolated temp workspace and running all parity, invalidation, and concurrency checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cwd (sys-getcwd))
@@ -431,10 +526,11 @@
          (f2 (check-cache-invalidation alien arun tdir src-dir))
          (f3 (check-xao-filtered-memo-soundness alien tdir))
          (f3b (check-xao-filtered-dynsym-soundness linker compiler tdir))
+         (f3c (check-xao-hdr-prelude-and-workers linker compiler tdir))
          (f4 (check-flag-and-compfp-invalidation alien tdir app))
          (f5 (check-parallel-concurrency alien tdir app))
          (_rm (sh/exec-cmd (list "/bin/rm" "-rf" "--" tdir) ""))
-         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f4 f5)))))))
+         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f4 f5))))))))
     (if (fx= fails 0)
       (progn (print "ALL cache_concurrency_elf_parity_test CHECKS PASSED!") 0)
       (progn (print (cat "FAILED: " (str fails) " check(s)")) 1))))
