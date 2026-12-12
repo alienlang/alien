@@ -416,5 +416,14 @@
            (ok (if (nth 2 c) (at r 0) (and (not (at r 0)) (xcl-errs-has (at r 1) (nth 3 c))))))
       (if ok (xcl-selftest-loop (cdr cases) (fx+ n 1)) (cons nil (cat (nth 0 c) " " (nth 1 c)))))))
 
-;; Leaf auditor self-test entry used by `alien-ir-verify --self-test`.
-(def xcl-selftest () (xcl-selftest-loop (xcl-unit-cases) 0))
+;; Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
+(def xcl-selftest ()
+  (let ((jtbl-ok (and (equal (xcb-digits "1152921504606846975" 0 0) 1152921504606846975)
+                      (null (xcb-digits "1152921504606846976" 0 0))
+                      (null (xcb-digits "2305843009213693953" 0 0))
+                      (eq (xcb-jtbl-idxs (put (put (map) "lmap" (put (map) 1 10))
+                                              "jtbls" (list (cons "t" (list "2305843009213693953")))))
+                          'bad))))
+    (if (not jtbl-ok)
+      (cons nil "xcb-digits 61-bit overflow wraparound regression")
+      (xcl-selftest-loop (xcl-unit-cases) 0))))
