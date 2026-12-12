@@ -305,13 +305,17 @@
         ((fx= k lc) (clen-scan buf (bytes-find-byte buf (fx+ k 1) 99) uc))
         (t (clen-scan buf lc (bytes-find-byte buf (fx+ k 1) 67))))))
 
-  ;; True when "content-length:" (any case) starts at offset k of buf.
+  ;; True when "content-length:" (any case) starts at offset k of buf without 61-bit wraparound.
   (def clen-at-p ((buf str) (k i64)) -> bool
-    (and (fx>= k 0) (fx<= (fx+ k 15) (len buf)) (equal (string-downcase (sub buf k (fx+ k 15))) "content-length:")))
+    (let ((n (len buf)))
+      (and (fx>= k 0) (fx<= k n) (fx<= 15 (fx- n k))
+           (equal (string-downcase (sub buf k (fx+ k 15))) "content-length:"))))
 
-  ;; True when "content-type:" (any case) starts at offset k of buf.
+  ;; True when "content-type:" (any case) starts at offset k of buf without 61-bit wraparound.
   (def ctype-at-p ((buf str) (k i64)) -> bool
-    (and (fx>= k 0) (fx<= (fx+ k 13) (len buf)) (equal (string-downcase (sub buf k (fx+ k 13))) "content-type:")))
+    (let ((n (len buf)))
+      (and (fx>= k 0) (fx<= k n) (fx<= 13 (fx- n k))
+           (equal (string-downcase (sub buf k (fx+ k 13))) "content-type:"))))
 
   ;; Declared Content-Length of an oversized block after one more of its Content-Length lines: the first value when
   ;; equal (no length yet is -1, or -2 for a block already rejected), else ambiguous (-3). A line holding a control
@@ -620,10 +624,15 @@
     (let ((n (len p)))
       (and (fx> n 0) (fx= (byte p 0) 47) (not (ctl-in-p p 0 n)) (no-dot-segs-loop p 1 n))))
 
-  ;; Splices nt into text[lo..hi) unless the result would exceed body-cap (32 MiB), in which case text stays unchanged.
+  ;; Splices nt into text[lo..hi) unless bounds are invalid or the result exceeds body-cap (32 MiB).
   (def splice-bounded ((text str) (lo i64) (hi i64) (nt str)) -> str
-    (let ((new-len (fx+ (fx- (len text) (fx- hi lo)) (len nt))))
-      (if (fx> new-len (body-cap)) text (cat (sub text 0 lo) nt (sub text hi (len text))))))
+    (let ((n (len text)))
+      (if (or (fx< lo 0) (fx< hi lo) (fx> hi n))
+        text
+        (let ((base (fx- n (fx- hi lo))))
+          (if (fx> (len nt) (fx- (body-cap) base))
+            text
+            (cat (sub text 0 lo) nt (sub text hi n)))))))
 
   ;; Capability list option kept only when it is a plain comma list of capability names starting with a letter.
   (def safe-caps ((s str)) -> str
