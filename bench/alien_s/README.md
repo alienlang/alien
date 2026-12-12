@@ -48,30 +48,30 @@ Measured with `15` interleaved rounds pinned to one CPU (`taskset -c 0`), `5/5` 
 ### Live Execution Latency and Throughput (x86-64)
 
 - **`cmp_bytes` (256 B SWAR unsigned lexicographic compare, differing at tail byte):**
-  - **Alien-S `-O2`:** **15.93 ns/call** (`16.07 GB/s`, `62.78 Mcalls/s`; fastest of all 4 arms)
-  - **Clang `-O3`:** `16.54 ns/call` (`15.48 GB/s`; Alien-S **1.04x** faster paired)
-  - **GCC `-O3`:** `17.97 ns/call` (`14.24 GB/s`; Alien-S **1.12x** faster paired)
-  - **Rust `no_std -O3`:** `21.71 ns/call` (`11.79 GB/s`; Alien-S **1.36x** faster)
+  - **Alien-S `-O2`:** **14.02 ns/call** (`18.26 GB/s`, `71.32 Mcalls/s`; fastest of all 4 arms)
+  - **GCC `-O3`:** `15.84 ns/call` (`16.16 GB/s`; Alien-S **1.13x** faster paired)
+  - **Clang `-O3`:** `16.75 ns/call` (`15.29 GB/s`; Alien-S **1.02x** faster paired)
+  - **Rust `no_std -O3`:** `20.22 ns/call` (`12.66 GB/s`; Alien-S **1.44x** faster)
 - **`eq_bytes` (256 B 8-byte word equality scan):**
-  - **Alien-S `-O2`:** **11.08 ns/call** (`23.11 GB/s`, `90.27 Mcalls/s`; fastest of all 4 arms)
-  - **Clang `-O3`:** `15.31 ns/call` (`16.72 GB/s`; Alien-S **1.37x** faster paired)
-  - **GCC `-O3`:** `15.84 ns/call` (`16.16 GB/s`; Alien-S **1.43x** faster paired)
-  - **Rust `no_std -O3`:** `20.13 ns/call` (`12.72 GB/s`; Alien-S **1.82x** faster)
+  - **Alien-S `-O2`:** **11.43 ns/call** (`22.40 GB/s`, `87.51 Mcalls/s`; fastest of all 4 arms)
+  - **Clang `-O3`:** `15.37 ns/call` (`16.65 GB/s`; Alien-S **1.35x** faster paired)
+  - **GCC `-O3`:** `16.30 ns/call` (`15.71 GB/s`; Alien-S **1.42x** faster paired)
+  - **Rust `no_std -O3`:** `20.62 ns/call` (`12.42 GB/s`; Alien-S **1.80x** faster)
 - **`find_byte` (256 B SWAR byte scan + `ctz` hit at offset 253):**
-  - **Alien-S `-O2`:** **22.34 ns/call** (`11.46 GB/s`, `44.77 Mcalls/s`; fastest of all 4 arms)
-  - **Clang `-O3`:** `27.68 ns/call` (`9.25 GB/s`; Alien-S **1.24x** faster paired)
-  - **GCC `-O3`:** `27.77 ns/call` (`9.22 GB/s`; Alien-S **1.19x** faster paired)
-  - **Rust `no_std -O3`:** `29.30 ns/call` (`8.74 GB/s`; Alien-S **1.31x** faster)
+  - **Alien-S `-O2`:** **23.01 ns/call** (`11.13 GB/s`, `43.47 Mcalls/s`; fastest of all 4 arms)
+  - **GCC `-O3`:** `28.91 ns/call` (`8.86 GB/s`; Alien-S **1.26x** faster paired)
+  - **Clang `-O3`:** `29.75 ns/call` (`8.61 GB/s`; Alien-S **1.26x** faster paired)
+  - **Rust `no_std -O3`:** `31.36 ns/call` (`8.16 GB/s`; Alien-S **1.36x** faster)
 - **`scan_dec_exp` (8-case decimal exponent scanner batch, ~10 B/call):**
-  - **Alien-S `-O2`:** **5.44 ns/call** (`183.89 Mcalls/s`; fastest of all 4 arms)
-  - **GCC `-O3`:** `6.04 ns/call` (`165.56 Mcalls/s`; Alien-S **1.11x** faster paired)
-  - **Clang `-O3`:** `6.96 ns/call` (`143.66 Mcalls/s`; Alien-S **1.22x** faster paired)
-  - **Rust `no_std -O3`:** `6.97 ns/call` (`143.55 Mcalls/s`; Alien-S **1.28x** faster)
+  - **Alien-S `-O2`:** **5.48 ns/call** (`182.42 Mcalls/s`; fastest of all 4 arms)
+  - **GCC `-O3`:** `6.04 ns/call` (`165.62 Mcalls/s`; Alien-S **1.10x** faster paired)
+  - **Clang `-O3`:** `6.80 ns/call` (`147.08 Mcalls/s`; Alien-S **1.21x** faster paired)
+  - **Rust `no_std -O3`:** `7.32 ns/call` (`136.61 Mcalls/s`; Alien-S **1.34x** faster)
 - **`crc32c_sw` (256 B branchless software Castagnoli CRC-32C, zero lookup table):**
-  - **Alien-S `-O2`:** **1,302.56 ns/call** (`196.54 MB/s`; fastest of all 4 arms via GF(2) parallel 8-bit unroll)
-  - **Rust `no_std -O3`:** `1,480.98 ns/call` (`172.86 MB/s`; Alien-S **1.14x** faster)
-  - **Clang `-O3`:** `1,580.30 ns/call` (`162.00 MB/s`; Alien-S **1.21x** faster paired)
-  - **GCC `-O3`:** `2,969.79 ns/call` (`86.20 MB/s`; Alien-S **2.24x** faster paired)
+  - **Alien-S `-O2`:** **1,313.38 ns/call** (`194.92 MB/s`; fastest of all 4 arms via GF(2) parallel 8-bit unroll)
+  - **Rust `no_std -O3`:** `1,497.19 ns/call` (`170.99 MB/s`; Alien-S **1.14x** faster)
+  - **Clang `-O3`:** `1,616.85 ns/call` (`158.33 MB/s`; Alien-S **1.21x** faster paired)
+  - **GCC `-O3`:** `2,986.60 ns/call` (`85.72 MB/s`; Alien-S **2.27x** faster paired)
 
 ### Audited Bare-Metal Fixtures and Layer-1 T0 Footprint
 
