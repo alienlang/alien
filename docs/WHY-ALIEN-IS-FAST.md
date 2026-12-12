@@ -288,11 +288,11 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 ### AlienDB and AlienDB Mobile ([`ALIEN-DB-GUIDE.md`](ALIEN-DB-GUIDE.md), [`ALIEN-DB-MOBILE-GUIDE.md`](ALIEN-DB-MOBILE-GUIDE.md))
 
 - **AlienDB:**
-  - Pure immutable MVCC/SI with cache-line B+Trees, snapshot-keyed SIMD `ColSegment`, **7.4 ns** O(1) CoW branching, 4 KiB inline-leaf verified `mmap` pager ([`pager_inline.aln`](../lib/db/pager_inline.aln), [`pager_mmap.aln`](../lib/db/pager_mmap.aln)), and binary `ALNR` v1 group commit.
-  - `500k` PK lookup: **17.48 ms** (**8.3x** LMDB, **12.9x** SQLite, **17.2x** RocksDB).
-  - `1M` columnar agg: **1.03 ms** (**7.7x** DuckDB, **31.1x** SQLite).
+  - Pure immutable MVCC/SI with cache-line B+Trees, snapshot-keyed SIMD `ColSegment`, **7.4 ns** O(1) CoW branching, 4 KiB inline-leaf verified `mmap` pager ([`pager_inline.aln`](../lib/db/pager_inline.aln), [`pager_mmap.aln`](../lib/db/pager_mmap.aln)), binary `ALNR` v1 group commit, and **434** public proofs.
+  - `500k` PK lookup: **55.01 ms** (**2.9x** LMDB, **4.5x** SQLite 3.54.1, **5.7x** LevelDB, **9.1x** RocksDB).
+  - `1M` columnar agg: **1.38 ms** (**5.8x** DuckDB, **6.9x** LMDB, **29.7x** SQLite).
   - `ALNR` v1 TCP `fsync` (16 clients): **14,323 TPS** (**1.59x-1.71x** PostgreSQL 17).
-  - `embed_lite_wasm`: **82.75 KiB** gz (**176x** faster 50k PK batch than `sql.js`).
+  - `embed_lite_wasm`: **32.6 KiB** gz (**10.09x** smaller than `sql.js`, **52.7x-149.0x** faster 50k PK batch on Node).
 - **AlienDB Mobile:**
   - Zero-copy `ADRS v2` `RowSegView`/`SearchSegView` over POSIX `mmap` + `ext-bytes`: constant **O(1) 940 KiB** dirty anon RAM across 10k-100k rows (**23.5x** lower than heap-backed).
   - 100k warm reopen: **4.16 ms** full-CRC32C (**6.28x** faster than heap-backed, powered by 256-bit VPCLMULQDQ at 22 GB/s) and **0.58 ms** with `ADMS v2` 64 KiB block-CRC lazy reopen (**5.41 MiB** VmHWM, **676 KiB** anon RAM; **4.22 ms** evicted open, **7.29 ms** evicted `open+q1+q100` = **2.99x** faster than SQLite3 `mmap=0`, and **13.04x** faster evicted `q100` `1.51` vs `19.63 ms`).
