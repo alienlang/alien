@@ -1279,14 +1279,70 @@
          (xa-mty-open-or-inf-p (xa-append-fast (xa-mty-members d subst) rem) subst (+ n 1)))
         (t (xa-mty-open-or-inf-p rem subst (+ n 1)))))))
 
-;; Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
-;; must keep every obligation the member owes (`xa-mty-chk-widen`).
+;; Clips each candidate member to the pattern type: a member already a subtype keeps its type, an opaque `"__unk__"`
+;; keeps unknown payloads on bare containers/callables/pids, else the type must keep every obligation the member owes.
 (def xa-mty-clip (idxs ms term cx acc)
   (if (null idxs)
     (reverse acc)
     (let ((m (nth (car idxs) ms)))
       (xa-mty-clip (cdr idxs) ms term cx
-        (cons (if (or (xa-mty-sub-p m term cx) (xa-mty-same-adt-p m term cx)) m (xa-mty-chk-widen m term cx)) acc)))))
+        (cons
+          (cond
+            ((or (xa-mty-sub-p m term cx) (xa-mty-same-adt-p m term cx)) m)
+            ((equal m "__unk__") (xa-mty-clip-unk-eval term (nth 0 cx) nil))
+            (t (xa-mty-chk-widen m term cx)))
+          acc)))))
+
+;; Explicit-stack specialization of pattern type `t0` when clipping opaque `"__unk__"`: preserves `"__unk__"` inside
+;; bare containers (`vec`/`tuple`/`pair`/`list`/`map`/`pvec`/`future`), record `any` fields, `fn`, and `pid`.
+(def xa-mty-clip-unk-eval (t0 subst kstk)
+  (let ((d (xa-gtyp-deref t0 subst)))
+    (cond
+      ((null d) (xa-mty-clip-unk-cont "__unk__" subst kstk))
+      ((xa-str-in d "vec" "tuple") (xa-mty-clip-unk-cont (list "g" "vec" (list "__unk__")) subst kstk))
+      ((equal d "pair") (xa-mty-clip-unk-cont (list "g" "pair" (list "__unk__" "__unk__")) subst kstk))
+      ((equal d "list") (xa-mty-clip-unk-cont (list "g" "list" (list "__unk__")) subst kstk))
+      ((equal d "map") (xa-mty-clip-unk-cont (list "g" "map" (list "__unk__" "__unk__")) subst kstk))
+      ((equal d "pvec") (xa-mty-clip-unk-cont (list "g" "pvec" (list "__unk__")) subst kstk))
+      ((equal d "future") (xa-mty-clip-unk-cont (list "g" "future" (list "__unk__")) subst kstk))
+      ((xa-str-in d "fn" "pid") (xa-mty-clip-unk-cont "__unk__" subst kstk))
+      ((and (pairp d) (equal (car d) "?") (pairp (cdr d)))
+       (xa-mty-clip-unk-eval (nth 1 d) subst (cons (list 'opt) kstk)))
+      ((and (pairp d) (equal (car d) "or") (pairp (cdr d)) (pairp (nth 1 d)))
+       (let ((ms (nth 1 d)))
+         (xa-mty-clip-unk-eval (car ms) subst (cons (list 'or nil (cdr ms)) kstk))))
+      ((xa-gtrec-term-p d)
+       (let* ((fv (xa-gtrec-flat d subst))
+              (fs (xa-gtrec-f-fields fv)))
+         (if (null fs)
+           (xa-mty-clip-unk-cont d subst kstk)
+           (xa-mty-clip-unk-eval (nth 2 (car fs)) subst (cons (list 'rec (car fs) nil (cdr fs) fv) kstk)))))
+      (t (xa-mty-clip-unk-cont d subst kstk)))))
+
+;; Continuation for `xa-mty-clip-unk-eval` rebuilding optional, union, and record pattern types over `"__unk__"`.
+(def xa-mty-clip-unk-cont (val subst kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (kind (car fr)))
+      (cond
+        ((eq kind 'opt) (xa-mty-clip-unk-cont (xa-gtyp-mk-opt val) subst rem))
+        ((eq kind 'or)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-mty-clip-unk-cont (xa-gtyp-mk-or (reverse ndone)) subst rem)
+             (xa-mty-clip-unk-eval (car todo) subst (cons (list 'or ndone (cdr todo)) rem)))))
+        (t
+         (let* ((f0 (nth 1 fr))
+                (nf (list (nth 0 f0) (nth 1 f0) val))
+                (ndone (cons nf (nth 2 fr)))
+                (todo (nth 3 fr))
+                (fv (nth 4 fr)))
+           (if (null todo)
+             (xa-mty-clip-unk-cont (xa-gtrec-mk (reverse ndone) (nth 1 fv) (nth 2 fv) (nth 3 fv)) subst rem)
+             (xa-mty-clip-unk-eval (nth 2 (car todo)) subst (cons (list 'rec (car todo) ndone (cdr todo) fv) rem)))))))))
 
 ;; Pattern type `term` bound for a known member `m` it does not contain. An exact pattern (`fn`, `vec`, `list`, `map`,
 ;; `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
@@ -1369,6 +1425,7 @@
 (def xa-mty-member-field (m k mode cx)
   (cond
     ((null m) nil)
+    ((equal m "__unk__") (if (equal mode "opt") (xa-gtyp-mk-opt "__unk__") "__unk__"))
     ((and (pairp m) (equal (car m) "g") (xa-gtrec-name-p (nth 1 m)))
      (let* ((fv (xa-gtrec-flat m (nth 0 cx)))
             (rf (xa-gtrec-field (xa-gtrec-f-fields fv) k)))
