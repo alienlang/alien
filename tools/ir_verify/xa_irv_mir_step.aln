@@ -2173,7 +2173,12 @@
            (cat fn-name ": AIR MIR function must start with (0 fn-lbl)"))
           ((and (null (nth 3 fent)) (not (xav-amir-has-guard-p insts req-frame)))
            (cat fn-name ": missing entry stack guard (gs:[504])"))
-          (t (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p bopts)))))))
+          (t
+           (let ((berr (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p bopts)))
+             (cond
+               ((not (null berr)) berr)
+               ((xav-bopts-fpx-p bopts) nil)
+               (t (xav-amir-fpx-guard-err insts fn-name (if (fx= flen 6) (nth 5 fent) nil)))))))))))
 
 ;; Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
 ;; maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard
