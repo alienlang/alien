@@ -1,0 +1,273 @@
+{
+  "cpu": "72",
+  "reps": 5,
+  "uptime_start": "23:31:25 up 2 days, 12:24,  0 users,  load average: 14.98, 19.38, 20.45",
+  "uptime_end": "23:31:28 up 2 days, 12:24,  0 users,  load average: 14.42, 19.19, 20.38",
+  "versions": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "node": "v24.19.0"
+  },
+  "workloads": {
+    "mix": {
+      "checksum": "1564134674",
+      "arms": {
+        "alien-after": {
+          "wall_ns": 63364764,
+          "cpu_us": 62728,
+          "rss_kib": 0,
+          "inside_ns": 62695426,
+          "wall_min_ns": 63052474,
+          "wall_max_ns": 63579027
+        },
+        "node-v8": {
+          "wall_ns": 43301141,
+          "cpu_us": 42692,
+          "rss_kib": 56404,
+          "inside_ns": 7212369,
+          "wall_min_ns": 42224599,
+          "wall_max_ns": 45548839
+        },
+        "native-c": {
+          "wall_ns": 2728410,
+          "cpu_us": 2597,
+          "rss_kib": 1384,
+          "inside_ns": 2081947,
+          "wall_min_ns": 2693970,
+          "wall_max_ns": 2764887
+        },
+        "native-rust": {
+          "wall_ns": 3458382,
+          "cpu_us": 3311,
+          "rss_kib": 1368,
+          "inside_ns": 2607500,
+          "wall_min_ns": 3406544,
+          "wall_max_ns": 3470009
+        }
+      }
+    },
+    "memory": {
+      "checksum": "4026040320",
+      "arms": {
+        "alien-after": {
+          "wall_ns": 31471395,
+          "cpu_us": 31019,
+          "rss_kib": 1328,
+          "inside_ns": 30762095,
+          "wall_min_ns": 31449952,
+          "wall_max_ns": 31497173
+        },
+        "node-v8": {
+          "wall_ns": 36944712,
+          "cpu_us": 36391,
+          "rss_kib": 56372,
+          "inside_ns": 1673842,
+          "wall_min_ns": 36668216,
+          "wall_max_ns": 38000494
+        },
+        "native-c": {
+          "wall_ns": 787538,
+          "cpu_us": 661,
+          "rss_kib": 1384,
+          "inside_ns": 121763,
+          "wall_min_ns": 748698,
+          "wall_max_ns": 799825
+        },
+        "native-rust": {
+          "wall_ns": 927437,
+          "cpu_us": 820,
+          "rss_kib": 1348,
+          "inside_ns": 102394,
+          "wall_min_ns": 919525,
+          "wall_max_ns": 1003963
+        }
+      }
+    },
+    "recursive": {
+      "checksum": "589254",
+      "arms": {
+        "alien-after": {
+          "wall_ns": 76397513,
+          "cpu_us": 75560,
+          "rss_kib": 0,
+          "inside_ns": 75746563,
+          "wall_min_ns": 76167779,
+          "wall_max_ns": 76683265
+        },
+        "node-v8": {
+          "wall_ns": 40919202,
+          "cpu_us": 40301,
+          "rss_kib": 56404,
+          "inside_ns": 5229209,
+          "wall_min_ns": 39613414,
+          "wall_max_ns": 42343117
+        },
+        "native-c": {
+          "wall_ns": 2680329,
+          "cpu_us": 2540,
+          "rss_kib": 1384,
+          "inside_ns": 2020745,
+          "wall_min_ns": 2646357,
+          "wall_max_ns": 2972840
+        },
+        "native-rust": {
+          "wall_ns": 3870383,
+          "cpu_us": 3735,
+          "rss_kib": 1364,
+          "inside_ns": 3027813,
+          "wall_min_ns": 3822680,
+          "wall_max_ns": 3896882
+        }
+      }
+    },
+    "tail-recursive": {
+      "checksum": "1410165408",
+      "arms": {
+        "alien-after": {
+          "wall_ns": 7505208,
+          "cpu_us": 7270,
+          "rss_kib": 0,
+          "inside_ns": 6965055,
+          "wall_min_ns": 7449616,
+          "wall_max_ns": 7603278
+        },
+        "node-v8": {
+          "wall_ns": 36240361,
+          "cpu_us": 35264,
+          "rss_kib": 56404,
+          "inside_ns": 1234750,
+          "wall_min_ns": 35026482,
+          "wall_max_ns": 37703755
+        },
+        "native-c": {
+          "wall_ns": 652794,
+          "cpu_us": 540,
+          "rss_kib": 1384,
+          "inside_ns": 17196,
+          "wall_min_ns": 647205,
+          "wall_max_ns": 663810
+        },
+        "native-rust": {
+          "wall_ns": 837843,
+          "cpu_us": 716,
+          "rss_kib": 1356,
+          "inside_ns": 260,
+          "wall_min_ns": 835729,
+          "wall_max_ns": 854107
+        }
+      }
+    },
+    "float": {
+      "checksum": "2189426684",
+      "arms": {
+        "alien-after": {
+          "wall_ns": 54790744,
+          "cpu_us": 54134,
+          "rss_kib": 0,
+          "inside_ns": 54147376,
+          "wall_min_ns": 54504203,
+          "wall_max_ns": 54970415
+        },
+        "node-v8": {
+          "wall_ns": 38070189,
+          "cpu_us": 37051,
+          "rss_kib": 56404,
+          "inside_ns": 2903054,
+          "wall_min_ns": 37365887,
+          "wall_max_ns": 38905627
+        },
+        "native-c": {
+          "wall_ns": 1688193,
+          "cpu_us": 1567,
+          "rss_kib": 1384,
+          "inside_ns": 1041900,
+          "wall_min_ns": 1678840,
+          "wall_max_ns": 1716917
+        },
+        "native-rust": {
+          "wall_ns": 1885381,
+          "cpu_us": 1777,
+          "rss_kib": 1368,
+          "inside_ns": 1044254,
+          "wall_min_ns": 1860564,
+          "wall_max_ns": 1913313
+        }
+      }
+    },
+    "cold-rpc": {
+      "checksum": "126",
+      "arms": {
+        "alien-after": {
+          "wall_ns": 588737,
+          "cpu_us": 494,
+          "rss_kib": 0,
+          "inside_ns": 65720,
+          "wall_min_ns": 537640,
+          "wall_max_ns": 629459
+        },
+        "node-v8": {
+          "wall_ns": 34711939,
+          "cpu_us": 34030,
+          "rss_kib": 52376,
+          "inside_ns": 181834,
+          "wall_min_ns": 34181649,
+          "wall_max_ns": 36226219
+        },
+        "native-c": {
+          "wall_ns": 636970,
+          "cpu_us": 524,
+          "rss_kib": 1384,
+          "inside_ns": 150,
+          "wall_min_ns": 617191,
+          "wall_max_ns": 652153
+        },
+        "native-rust": {
+          "wall_ns": 812625,
+          "cpu_us": 706,
+          "rss_kib": 1364,
+          "inside_ns": 160,
+          "wall_min_ns": 762709,
+          "wall_max_ns": 839355
+        }
+      }
+    },
+    "reused-rpc": {
+      "checksum": "630000",
+      "arms": {
+        "alien-after": {
+          "wall_ns": 1515414,
+          "cpu_us": 1397,
+          "rss_kib": 0,
+          "inside_ns": 933597,
+          "wall_min_ns": 1482645,
+          "wall_max_ns": 1534021
+        },
+        "node-v8": {
+          "wall_ns": 35700057,
+          "cpu_us": 35024,
+          "rss_kib": 55060,
+          "inside_ns": 727656,
+          "wall_min_ns": 34205545,
+          "wall_max_ns": 37731277
+        },
+        "native-c": {
+          "wall_ns": 634235,
+          "cpu_us": 530,
+          "rss_kib": 1384,
+          "inside_ns": 8664,
+          "wall_min_ns": 632913,
+          "wall_max_ns": 780707
+        },
+        "native-rust": {
+          "wall_ns": 828539,
+          "cpu_us": 724,
+          "rss_kib": 1352,
+          "inside_ns": 8673,
+          "wall_min_ns": 793607,
+          "wall_max_ns": 846446
+        }
+      }
+    }
+  }
+}

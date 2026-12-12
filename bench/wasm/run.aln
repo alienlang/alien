@@ -138,7 +138,9 @@
 
 ;; Uses the OS affinity and wait4 tools, never interpreter wrappers for Node.
 (def- run ((src str) (dir str) (core str) (before str) (wazero str) (n i64)) -> i64 (!io !exec !fs-ro)
-  (let* ((cc (sh/which "cc")) (taskset (sh/which "taskset")) (limit (sh/which "timeout"))
+  (let* ((cc-env (sh/getenv-or "ALIEN_CC" ""))
+         (cc (if (and (fx> (len cc-env) 0) (sh/exec-p cc-env)) cc-env (sh/which "cc")))
+         (taskset (sh/which "taskset")) (limit (sh/which "timeout"))
          (uptime (sh/which "uptime")) (root (sh/dirname (sh/dirname src))) (node "/usr/bin/node"))
     (cond
       ((not (stringp cc)) (print "[SKIP] wasm benchmark: cc not found") 77)
