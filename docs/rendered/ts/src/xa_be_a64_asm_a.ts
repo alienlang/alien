@@ -3837,6 +3837,8 @@ function xaBeA64PeepPairAt(xs: unknown, fpOnly: unknown, x16Ok: unknown, x17Ok: 
         return cons(r2, [p]);
       } else if (((!al_truthy(fpOnly)) && al_truthy(xaBeA64PeepPairCopy16(xs, x16Ok, x17Ok)))) {
         return xaBeA64PeepPairCopy16(xs, x16Ok, x17Ok);
+      } else if (((!al_truthy(fpOnly)) && al_truthy(xaBeA64PairGap1Store(xs, x17Ok)))) {
+        return xaBeA64PairGap1Store(xs, x17Ok);
       } else if ((pairp(r2) && al_truthy(xaBeA64PeepMidCandP(m0, i1)))) {
         return al_or(
           xaBeA64PeepPairOverOne(i0, m0, r1),

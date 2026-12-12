@@ -1,0 +1,264 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/a64_wasm32_codegen_opt_test.aln -- Multi-target regression test for Wasm32 -O2 compact/speed
+;;; codegen (single-level biased stubs, unsigned byte-load folding, 2-arg/void prologues, ssp-only runtime frames,
+;;; compact tag/shl3/vec_wr stubs, if-br -> brif0-br cascade, copy-fwd, pcp-ext) and AArch64 -O2 backend codegen
+;;; (gap-1 stp pairing, Kildall CFG avail-CSE across cold diamonds, multi-use bitmask propagation, non-adjacent
+;;; cset-csel fold, ubfx/ror/madd/tbz CFG folds, FP reload forwarding, and call-free loop base-offset hoisting).
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] ./tests/multi_target/a64_wasm32_codegen_opt_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Non-empty environment variable value or the fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Directory and file name joined.
+(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
+
+;; Prints one PASS/FAIL line and returns its failure count.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
+  (if ok 0 1))
+
+;; Locate a JS runtime (node or bun) via env/PATH/$HOME/bin/$HOME/.local/bin.
+(def- find-js-rt ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
+  (let ((ov (sh/getenv env-name)))
+    (if (and (stringp ov) (fx> (len ov) 0) (sh/exec-p ov))
+      ov
+      (let ((w (sh/which bin-name)))
+        (if (not (null w))
+          w
+          (let ((home (sh/getenv "HOME")))
+            (if (not (stringp home))
+              nil
+              (let ((p1 (cat home (cat "/bin/" bin-name)))
+                    (p2 (cat home (cat "/.local/bin/" bin-name))))
+                (cond
+                  ((sh/exec-p p1) p1)
+                  ((sh/exec-p p2) p2)
+                  (t nil))))))))))
+
+;; Locate qemu-aarch64 via QEMU_AARCH64, sh/find-qemu-aarch64, PATH, or $HOME/bin.
+(def- find-qemu () -> (? str) (!fs-ro !exec)
+  (let ((ov (sh/getenv "QEMU_AARCH64")))
+    (if (and (stringp ov) (fx> (len ov) 0) (sh/exec-p ov))
+      ov
+      (let ((q0 (sh/find-qemu-aarch64)))
+        (if (not (null q0))
+          q0
+          (let ((w (sh/which "qemu-aarch64")))
+            (if (not (null w))
+              w
+              (let ((home (sh/getenv "HOME")))
+                (if (and (stringp home) (sh/exec-p (cat home "/bin/qemu-aarch64")))
+                  (cat home "/bin/qemu-aarch64")
+                  nil)))))))))
+
+;; Minimal pure JS WASI runner compatible with both Node v22 and Bun 1.3+.
+(def- wasi-runner-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "let mem = null; const out = [];\n"
+       "const wasi = {\n"
+       "  args_sizes_get(a,b){ const dv=new DataView(mem.buffer); dv.setUint32(a,0,true); dv.setUint32(b,0,true); return 0; },\n"
+       "  args_get(){ return 0; },\n"
+       "  environ_sizes_get(a,b){ const dv=new DataView(mem.buffer); dv.setUint32(a,0,true); dv.setUint32(b,0,true); return 0; },\n"
+       "  environ_get(){ return 0; },\n"
+       "  fd_write(fd,iovs,len,nwr){\n"
+       "    const dv=new DataView(mem.buffer); let tot=0;\n"
+       "    for(let i=0;i<len;i++){\n"
+       "      const p=dv.getUint32(iovs+i*8,true), l=dv.getUint32(iovs+i*8+4,true);\n"
+       "      if(fd===1) out.push(Buffer.from(mem.buffer,p,l).toString('utf8'));\n"
+       "      tot+=l;\n"
+       "    }\n"
+       "    dv.setUint32(nwr,tot,true); return 0;\n"
+       "  },\n"
+       "  fd_read(){ return 8; }, fd_close(){ return 0; }, fd_fdstat_get(){ return 8; }, fd_seek(){ return 0; },\n"
+       "  fd_prestat_get(){ return 8; }, fd_prestat_dir_name(){ return 8; },\n"
+       "  clock_time_get(id,p,outp){ new DataView(mem.buffer).setBigUint64(outp,1000000n,true); return 0; },\n"
+       "  random_get(buf,len){ new Uint8Array(mem.buffer,buf,len).fill(7); return 0; },\n"
+       "  proc_exit(code){ process.stdout.write(out.join('')); process.exit(code); },\n"
+       "};\n"
+       "const inst = await WebAssembly.instantiate(await WebAssembly.compile(bytes), { wasi_snapshot_preview1: wasi });\n"
+       "mem = inst.exports.memory;\n"
+       "inst.exports._start();\n"
+       "process.stdout.write(out.join(''));\n"))
+
+;; Shared parity workload exercising Wasm32 + AArch64 optimizations: u8/i32/i64/f64 indexed loads/stores,
+;; negative indexing, bitmask multi-use masks, rotations, mul-add/sub, tag checks, strbuf pushes, and GC64K churn.
+(def- corpus-src () -> str
+  (cat "(def- make-u8 ((n i64) (i i64) (v u8-vec)) -> u8-vec\n"
+       "  (if (fx>= i n) v\n"
+       "    (make-u8 n (fx+ i 1) (u8-vec-set v i (fxand (fx+ (fx* i 37) 129) 255)))))\n"
+       "(def- scan-u8 ((v u8-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let* ((a (u8-vec-ref v i))\n"
+       "           (b (u8-vec-ref v (fx- (fx- n 1) i)))\n"
+       "           (c (u8-vec-ref v (fx- -1 (mod i 4)))))\n"
+       "      (scan-u8 v (fx+ i 1) n (fx+ acc (fx+ a (fx+ (fx* b 3) c)))))))\n"
+       "(def- bitmask-mix ((n i64) (i i64) (x i64) (y i64)) -> i64\n"
+       "  (if (fx>= i n) (fx+ x y)\n"
+       "    (let* ((m 34359738360)\n"
+       "           (a (fxand (fx+ x (fx* i 17)) m))\n"
+       "           (b (fxand (fx+ y (fx* a 3)) m))\n"
+       "           (r (fxor (fxshr a 7) (fxshl a 57)))\n"
+       "           (u (fxand (fxshr b 5) 1023))\n"
+       "           (z (fx- (fx+ (fx* a 5) b) (fx* u 3))))\n"
+       "      (bitmask-mix n (fx+ i 1) (fxand (fxxor a r) m) (fxand (fx+ b z) m)))))\n"
+       "(def- vec-diamond ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let* ((x0 (i32-vec-ref v i))\n"
+       "           (x1 (i32-vec-ref v (if (fx= (fxand i 1) 0) i (fx- i n))))\n"
+       "           (x2 (i32-vec-ref v (if (fx= (fxand i 3) 0) -1 i)))\n"
+       "           (s (fx+ x0 (fx+ x1 x2))))\n"
+       "      (vec-diamond v (fx+ i 1) n (fx+ acc s)))))\n"
+       "(def- make-i32 ((n i64) (i i64) (v i32-vec)) -> i32-vec\n"
+       "  (if (fx>= i n) v\n"
+       "    (make-i32 n (fx+ i 1) (i32-vec-set v i (fx- (fx* i 13) 500)))))\n"
+       "(def- strbuf-churn ((n i64) (i i64) (sb !strbuf)) -> str\n"
+       "  (if (fx>= i n) (strbuf-to-str sb)\n"
+       "    (strbuf-churn n (fx+ i 1) (strbuf-push-byte! sb (fx+ 65 (mod i 26))))))\n"
+       "(def- tag-list-sum ((xs list) (acc int)) -> int\n"
+       "  (if (null xs) acc\n"
+       "    (let ((h (car xs)))\n"
+       "      (tag-list-sum (cdr xs) (+ acc (if (numberp h) (+ h 1) (if (pairp h) 7 3)))))))\n"
+       "(def- mk-mix-list ((n i64) (i i64) (acc list)) -> list\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let ((el (cond ((fx= (mod i 3) 0) (cons i i)) ((fx= (mod i 3) 1) \"s\") (t (* i 11)))))\n"
+       "      (mk-mix-list n (fx+ i 1) (cons el acc)))))\n"
+       "(def- ovf-check ((x int) (y int)) -> int\n"
+       "  (+ (+ x y) (- x y)))\n"
+       "(def- jt-pick ((m i64) (x i64)) -> i64\n"
+       "  (let ((y (fx- x 3)))\n"
+       "    (case m (0 (if (fx= y 0) 10 11)) (1 (if (fx> y 0) 20 21)) (2 (if (fx< y 0) 30 31)) (3 40)\n"
+       "      (4 (if (fx= (fxand y 1) 0) 50 51)) (else 60))))\n"
+       "(def- jt-loop ((i i64) (acc i64)) -> i64\n"
+       "  (if (fx> i 40) acc (jt-loop (fx+ i 1) (fxand (fx+ (fx* acc 3) (jt-pick (fxmod i 6) i)) 1048575))))\n"
+       "(def- csel-u64 ((i i64) (n i64) (acc int)) -> int\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let* ((c (if (fx< (fxand i 3) 2) (u64 1) (u64 0)))\n"
+       "           (q (u64* acc (u64 3)))\n"
+       "           (r (if (u64= c (u64 0)) q c)))\n"
+       "      (csel-u64 (fx+ i 1) n (u64+ r q)))))\n"
+       "(def- hoist-loop ((sh i64-vec) (i i64) (end i64) (n int) (cap i64)) -> int\n"
+       "  (if (fx>= i end) n\n"
+       "    (let ((v (at sh i)))\n"
+       "      (if (fx<= (fxand i 1023) cap) (hoist-loop sh (fx+ i 1) end (+ n v) cap) -1))))\n"
+       "(def- mk-big ((n i64) (i i64) (v i64-vec)) -> i64-vec\n"
+       "  (if (fx>= i n) v\n"
+       "    (mk-big n (fx+ i 1) (i64-vec-set v i (if (fx= (fxand i 3) 1) (* 3 1152921504606846976) (fx+ (fx* i 7) 1))))))\n"
+       "(def run-all () -> i64 !io\n"
+       "  (let* ((u8v (make-u8 256 0 (u8-vec-make 256 0)))\n"
+       "         (s1 (scan-u8 u8v 0 256 0))\n"
+       "         (s2 (bitmask-mix 200 0 123456789 987654321))\n"
+       "         (iv (make-i32 128 0 (i32-vec-make 128 0)))\n"
+       "         (s3 (vec-diamond iv 0 128 0))\n"
+       "         (st (strbuf-churn 4000 0 (strbuf-new 64)))\n"
+       "         (s4 (fx+ (len st) (fx+ (byte st 0) (byte st 3999))))\n"
+       "         (s5 (tag-list-sum (mk-mix-list 300 0 nil) 0))\n"
+       "         (s6 (ovf-check 1152921504606846970 100))\n"
+       "         (bv (mk-big 13 0 (i64-vec-make 13 0)))\n"
+       "         (s7 (+ (jt-loop 0 0) (+ (u64-and (csel-u64 0 20 1) (u64 1048575)) (hoist-loop bv 0 (len bv) 0 1000000000)))))\n"
+       "    (print (cat \"OPT:\" (cat (str s1) (cat \":\" (cat (str s2) (cat \":\" (cat (str s3)\n"
+       "           (cat \":\" (cat (str s4) (cat \":\" (cat (str s5) (cat \":\" (cat (str s6) (cat \":\" (str s7)))))))))))))))\n"
+       "    0))\n"
+       "(run-all)\n"))
+
+;; Compile and run native/AArch64 binary, returning `(ok . output)`.
+(def- build-run-bin ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))) -> (pair bool str) !exec
+  (let* ((cr (sh/exec-cmd (append (list alien "--file" src "--bin" bin) flags) "")))
+    (if (not (fx= (vec-ref cr 0) 0))
+      (cons nil (cat "compile failed: " (cat (vec-ref cr 1) (vec-ref cr 2))))
+      (let ((rr (sh/exec-cmd (if (null runner) (list bin) (append runner (list bin))) "")))
+        (if (fx= (vec-ref rr 0) 0)
+          (cons t (s/trim (vec-ref rr 1)))
+          (cons nil (cat "run failed rc=" (cat (str (vec-ref rr 0)) (cat ": " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))))
+
+;; Compile Wasm32 binary with flags and run under JS runtime(s), returning failure count.
+(def- check-wasm-mode ((alien str) (src str) (wasm str) (flags (list str)) (runner-js str)
+                       (node (? str)) (bun (? str)) (want str) (lbl str)) -> i64 (!io !exec)
+  (let* ((cr (sh/exec-cmd (append (list alien "--target" "wasm32-wasip1" "--file" src "--out-obj" wasm) flags) ""))
+         (f0 (ck (fx= (vec-ref cr 0) 0) (cat "compile " lbl) (cat (vec-ref cr 1) (vec-ref cr 2)))))
+    (if (fx> f0 0)
+      f0
+      (let* ((f1 (if (null node)
+                   (progn (print (cat "[SKIP] node parity " lbl ": node not found")) 0)
+                   (let ((r (sh/exec-cmd (list node runner-js wasm) "")))
+                     (ck (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) want))
+                         (cat "node parity " lbl)
+                         (cat "got=" (cat (s/trim (vec-ref r 1)) (cat " err=" (vec-ref r 2))))))))
+             (f2 (if (null bun)
+                   (progn (print (cat "[SKIP] bun parity " lbl ": bun not found")) 0)
+                   (let ((r (sh/exec-cmd (list bun runner-js wasm) "")))
+                     (ck (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) want))
+                         (cat "bun parity " lbl)
+                         (cat "got=" (cat (s/trim (vec-ref r 1)) (cat " err=" (vec-ref r 2)))))))))
+        (fx+ f1 f2)))))
+
+;; Run full Wasm32 + AArch64 Track A/B verification suite inside workspace `work`.
+(def- run-suite ((alien str) (comp str) (irv str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src (join-path work "corpus.aln"))
+         (rjs (join-path work "run_wasi.mjs"))
+         (_w1 (write-file src (corpus-src)))
+         (_w2 (write-file rjs (wasi-runner-js)))
+         (node (find-js-rt "NODE" "node"))
+         (bun (find-js-rt "BUN" "bun"))
+         (qemu (find-qemu))
+         ;; 1. Compiler unit selftest for Track B positive & hostile-negative AArch64 IR cases
+         (ut (sh/exec-cmd (list comp "--call" "xa-be-a64-opt-trackb-selftest") ""))
+         (f-ut (ck (and (fx= (vec-ref ut 0) 0) (equal (s/trim (vec-ref ut 1)) "t"))
+                   "xa-be-a64-opt-trackb-selftest (positive + hostile-negative IR)"
+                   (cat (vec-ref ut 1) (vec-ref ut 2))))
+         ;; 2. Native x86-64 -O1 == -O2 baseline
+         (n1 (build-run-bin alien src (join-path work "nat_o1") (list "-O1") nil))
+         (want (cdr n1))
+         (f-n1 (ck (and (car n1) (string-eq-at want 0 "OPT:")) (cat "x86-64 -O1 baseline: " want) want))
+         (n2 (build-run-bin alien src (join-path work "nat_o2") (list "-O2" "--verify-ir") nil))
+         (f-n2 (ck (and (car n2) (equal (cdr n2) want)) "x86-64 -O2 --verify-ir == -O1" (cdr n2)))
+         ;; 3. Wasm32 -O2 --verify-ir on default, compact+strip, no-tail-call, embedded, GC64K (Node + Bun)
+         (fw1 (check-wasm-mode alien src (join-path work "w_o2.wasm") (list "-O2" "--verify-ir") rjs node bun want "wasm32 -O2"))
+         (fw2 (check-wasm-mode alien src (join-path work "w_cmp.wasm") (list "-O2" "--verify-ir" "--wasm-strip" "--wasm-compact")
+                               rjs node bun want "wasm32 -O2 --wasm-strip --wasm-compact"))
+         (fw3 (check-wasm-mode alien src (join-path work "w_ntc.wasm") (list "-O2" "--verify-ir" "--wasm-strip" "--wasm-compact" "--wasm-no-tail-call")
+                               rjs node bun want "wasm32 -O2 compact --wasm-no-tail-call"))
+         (fw4 (check-wasm-mode alien src (join-path work "w_emb.wasm") (list "-O2" "--verify-ir" "--wasm-embedded")
+                               rjs node bun want "wasm32 -O2 --wasm-embedded"))
+         (fw5 (check-wasm-mode alien src (join-path work "w_gc64k.wasm") (list "-O2" "--verify-ir" "--wasm-strip" "--wasm-compact" "--gc-size" "65536")
+                               rjs node bun want "wasm32 -O2 compact GC64K"))
+         ;; 4. Wasm32 -O2 --verify-ir on stdlib unicode.aln (ptw_hd -5 offset regression guard)
+         (uc (sh/exec-cmd (list alien "-O2" "--target" "wasm32-wasip1" "--verify-ir" "--caps" "none" "--lib-dir" "lib"
+                                "--file" "lib/unicode.aln" "--out-obj" (join-path work "unicode_lib.wasm")) ""))
+         (f-uc (ck (fx= (vec-ref uc 0) 0) "wasm32 -O2 --verify-ir lib/unicode.aln" (cat (vec-ref uc 1) (vec-ref uc 2))))
+         ;; 5. AArch64 -O1/-O2/GC64K parity + alien-ir-verify --arch aarch64
+         (a2-bin (join-path work "a64_o2"))
+         (f-a64 (if (null qemu)
+                  (let ((b2 (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src "--bin" a2-bin) "")))
+                    (print "[SKIP] qemu-aarch64 live parity: qemu-aarch64 not found")
+                    (ck (fx= (vec-ref b2 0) 0) "aarch64-linux -O2 --verify-ir compile" (cat (vec-ref b2 1) (vec-ref b2 2))))
+                  (let* ((a1 (build-run-bin alien src (join-path work "a64_o1") (list "--target" "aarch64-linux" "-O1") (list qemu)))
+                         (a2 (build-run-bin alien src a2-bin (list "--target" "aarch64-linux" "-O2" "--verify-ir") (list qemu)))
+                         (ag (sh/exec-cmd (list qemu a2-bin "--gc-size" "65536") "")))
+                    (fx+ (ck (and (car a1) (equal (cdr a1) want)) "aarch64-linux -O1 parity" (cdr a1))
+                         (fx+ (ck (and (car a2) (equal (cdr a2) want)) "aarch64-linux -O2 --verify-ir parity" (cdr a2))
+                              (ck (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) want))
+                                  "aarch64-linux -O2 GC64K parity" (cat (vec-ref ag 1) (vec-ref ag 2))))))))
+         (ir-v (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) ""))
+         (f-irv (ck (fx= (vec-ref ir-v 0) 0)
+                    "alien-ir-verify --arch aarch64 (-O1/-O2 AIR + MIR)"
+                    (cat (vec-ref ir-v 1) (vec-ref ir-v 2)))))
+    (fx+ f-ut (fx+ f-n1 (fx+ f-n2 (fx+ fw1 (fx+ fw2 (fx+ fw3 (fx+ fw4 (fx+ fw5 (fx+ f-uc (fx+ f-a64 f-irv))))))))))))
+
+;; Entrypoint creating an isolated workspace and running all Wasm32 + AArch64 codegen regression checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (fail (if (pairp args)
+                 (progn (sh/mkdir-p (car (reverse args))) (run-suite alien comp irv (car (reverse args))))
+                 (sh/with-temp-dir "a64-wasm32-opt-" (lambda ((d str)) (run-suite alien comp irv d))))))
+    (print (if (fx= fail 0) "a64_wasm32_codegen_opt_test: PASS" (cat "a64_wasm32_codegen_opt_test: FAIL (" (cat (str fail) ")"))))
+    (if (fx= fail 0) 0 1)))

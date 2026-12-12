@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3276,6 +3276,8 @@ func xaBeA64PpDeadAfterP(r any, xs any, lblM any, linM any, callUseM any, single
 			}
 		case alSym("brk"):
 			return true
+		case alSym("br"):
+			return nil
 		case alSym("b"), alSym("b-far"):
 			return xaBeA64PpDeadAtLblP(r, alHead(alTail(ins)), lblM, linM)
 		case alSym("lbl"):
@@ -3747,6 +3749,48 @@ func xaBeA64PostPeepLoop(xs any, lblM any, linM any, flagM any, callUseM any, si
 				rawMvP,
 				alCons(alHead(rw), acc),
 			)
+		} else if (alTruthy(func() any {
+				__xar_case_k := op
+				switch __xar_case_k {
+				case alSym("orr-bm"), alSym("orr-bm0"), alSym("movz"), alSym("movn"), alSym("add-i"), alSym("sub-i"), alSym("sbfm"), alSym("ubfm"):
+					return true
+				default:
+					return nil
+				}
+			}()) &&
+			(nth(1, ins) < 29) &&
+			alTruthy(xaBeA64PpDeadAfterP(nth(1, ins), r1, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 160))) {
+			return xaBeA64PostPeepLoop(r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP, acc)
+		} else if alTruthy(func() any {
+			cg := xaBeA64PpTryCsetGap(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP)
+			return (!(cg == nil))
+		}()) {
+			cg := xaBeA64PpTryCsetGap(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP)
+			return xaBeA64PostPeepLoop(
+				alTail(cg),
+				lblM,
+				linM,
+				flagM,
+				callUseM,
+				singleRetP,
+				rawMvP,
+				xaRevPrepend(alHead(cg), acc),
+			)
+		} else if alTruthy(func() any {
+			ex := xaBeA64PpExtRule(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP)
+			return (!(ex == nil))
+		}()) {
+			ex := xaBeA64PpExtRule(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP)
+			return xaBeA64PostPeepLoop(
+				alCons(alHead(ex), alTail(ex)),
+				lblM,
+				linM,
+				flagM,
+				callUseM,
+				singleRetP,
+				rawMvP,
+				acc,
+			)
 		} else {
 			return xaBeA64PostPeepLoop(r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP, alCons(ins, acc))
 		}
@@ -3920,10 +3964,11 @@ func xaBeA64PpFixRetLive(rblks any, acc any) any {
 	}
 }
 
-// Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`, `and+cmp0`, and loop rotation).
+// Run AArch64 post-peepholes (`val-cse`, `bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`,
+// `and+cmp0`, CFG bitmask/shift/madd/tbz/retarget extensions, fp reload forwarding, adjacent re-pairing, rotation, and loop base hoist).
 // local
-func xaBeA64PostPeep(ir any, callUseM any, singleRetP any, rawMvP any) any {
-	sp := xaBeA64PeepSplitBlksEx(
+func xaBeA64PostPeepEx(ir any, callUseM any, singleRetP any, rawMvP any, safeMin any, fpOnly any) any {
+	sp0 := xaBeA64PeepSplitBlksEx(
 		ir,
 		0,
 		nil,
@@ -3939,34 +3984,117 @@ func xaBeA64PostPeep(ir any, callUseM any, singleRetP any, rawMvP any) any {
 		map[any]any{},
 		nil,
 	)
-	revBlks0 := nth(0, sp)
-	revBlks := func() any { if alTruthy(singleRetP) { return xaBeA64PpFixRetLive(revBlks0, nil) }; return revBlks0 }()
-	lblM := nth(1, sp)
-	ladrP := nth(2, sp)
-	linM := func() any { if alTruthy(ladrP) { return map[any]any{} }; return xaBeA64PeepLiveSolve(revBlks, lblM, map[any]any{}, 477626369, callUseM, 8) }()
-	flagM := func() any {
-		if alTruthy(ladrP) {
-			return nil
-		} else {
-			return nth(
-				1,
-				xaBeA64PeepLabelInfoEx(
-					ir,
-					map[any]any{},
-					map[any]any{},
-					map[any]any{},
-					map[any]any{},
-					map[any]any{},
-				),
-			)
-		}
-	}()
-	ir1 := func() any { if alTruthy(ladrP) { return ir }; return xaBeA64PostPeepLoop(ir, lblM, linM, flagM, callUseM, singleRetP, rawMvP, nil) }()
+	ladrP := nth(2, sp0)
 	if alTruthy(ladrP) {
-		return ir1
+		return ir
 	} else {
-		return xaBeA64RotRun(ir1)
+		ir0 := xaBeA64PpValCse(ir)
+		sp := func() any {
+			if alEq(ir0, ir) {
+				return sp0
+			} else {
+				return xaBeA64PeepSplitBlksEx(
+					ir0,
+					0,
+					nil,
+					nil,
+					nil,
+					0,
+					0,
+					477630463,
+					477626369,
+					callUseM,
+					rawMvP,
+					nil,
+					map[any]any{},
+					nil,
+				)
+			}
+		}()
+		revBlks0 := nth(0, sp)
+		revBlks := func() any { if alTruthy(singleRetP) { return xaBeA64PpFixRetLive(revBlks0, nil) }; return revBlks0 }()
+		lblM := nth(1, sp)
+		linM := xaBeA64PeepLiveSolve(revBlks, lblM, map[any]any{}, 477626369, callUseM, 8)
+		flagM := nth(
+			1,
+			xaBeA64PeepLabelInfoEx(
+				ir0,
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+			),
+		)
+		ir1 := xaBeA64PostPeepLoop(ir0, lblM, linM, flagM, callUseM, singleRetP, rawMvP, nil)
+		ir2 := xaBeA64PpFwdFpReloads(ir1, safeMin)
+		ir3 := xaBeA64PpRePair(ir2, fpOnly, safeMin)
+		ir4 := xaBeA64RotRun(ir3)
+		sp2 := xaBeA64PeepSplitBlksEx(
+			ir4,
+			0,
+			nil,
+			nil,
+			nil,
+			0,
+			0,
+			477630463,
+			477626369,
+			callUseM,
+			rawMvP,
+			nil,
+			map[any]any{},
+			nil,
+		)
+		rb2 := func() any { if alTruthy(singleRetP) { return xaBeA64PpFixRetLive(nth(0, sp2), nil) }; return nth(0, sp2) }()
+		lm2 := nth(1, sp2)
+		li2 := xaBeA64PeepLiveSolve(rb2, lm2, map[any]any{}, 477626369, callUseM, 8)
+		ir5 := xaBeA64PpHoistBaseOff(ir4, lm2, li2, callUseM, singleRetP, rawMvP)
+		sp3 := func() any {
+			if alEq(ir5, ir4) {
+				return sp2
+			} else {
+				return xaBeA64PeepSplitBlksEx(
+					ir5,
+					0,
+					nil,
+					nil,
+					nil,
+					0,
+					0,
+					477630463,
+					477626369,
+					callUseM,
+					rawMvP,
+					nil,
+					map[any]any{},
+					nil,
+				)
+			}
+		}()
+		lm3 := func() any { if alEq(ir5, ir4) { return lm2 }; return nth(1, sp3) }()
+		li3 := func() any {
+			if alEq(ir5, ir4) {
+				return li2
+			} else {
+				return xaBeA64PeepLiveSolve(
+					func() any { if alTruthy(singleRetP) { return xaBeA64PpFixRetLive(nth(0, sp3), nil) }; return nth(0, sp3) }(),
+					lm3,
+					map[any]any{},
+					477626369,
+					callUseM,
+					8,
+				)
+			}
+		}()
+		return xaBeA64PpHoistArgBase(ir5, lm3, li3, callUseM, singleRetP, rawMvP)
 	}
+}
+
+// Selftest-compatible 4-arg wrapper for `xa-be-a64-post-peep-ex`.
+// local
+func xaBeA64PostPeep(ir any, callUseM any, singleRetP any, rawMvP any) any {
+	return xaBeA64PostPeepEx(ir, callUseM, singleRetP, rawMvP, 0, nil)
 }
 
 // Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape.
@@ -4505,7 +4633,23 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 				)
 			},
 		)
-		irPp := func() any { if alTruthy(isrP) { return irRelo }; return xaBeA64StripSvNomv(xaBeA64PostPeep(irRelo, callUseM, singleRetP, rawMvP), airLFn) }()
+		irPp := func() any {
+			if alTruthy(isrP) {
+				return irRelo
+			} else {
+				return xaBeA64StripSvNomv(
+					xaBeA64PostPeepEx(
+						irRelo,
+						callUseM,
+						singleRetP,
+						rawMvP,
+						safeSlotMin,
+						alOr(hasVol, func() any { return isrP }),
+					),
+					airLFn,
+				)
+			}
+		}()
 		newCmod := alTail(swRes)
 		nGcSlots := xaBeA64FrNTot(fr)
 		totBytes := xaBeA64FrTotBelow(fr)

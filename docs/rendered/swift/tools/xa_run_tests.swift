@@ -2755,6 +2755,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             300
         ),
         xrtCmdJob(
+            "a64-wasm32-codegen-opt",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/a64_wasm32_codegen_opt_test.aln", nil),
+            env,
+            wd,
+            300
+        ),
+        xrtCmdJob(
             "r1-u8-vec-word-copy-fill",
             "",
             xrtAlnScript(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", nil),

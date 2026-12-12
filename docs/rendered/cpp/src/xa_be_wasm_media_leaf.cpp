@@ -7757,24 +7757,25 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk`.
+/// Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk` (omitted for `__wasm_w<k>`).
 [[nodiscard]] AlVal xa_be_wasm_slot_pre(auto sk, auto fx, auto acc) {
-  if (al_is_null(sk)) {
+  if (al_is_null(sk) || (!(al_is_null(xa_be_wasm_wslot_id(sk, fx))))) {
     return acc;
   } else {
     return xa_obj_wasm_local_get(al_get(fx, "tsb"), acc);
   }
 }
 
-/// Store the top-of-stack value (valtype `from`) directly into pre-pushed slot `sk` or into its Wasm local.
+/// Store the top-of-stack value (valtype `from`) directly into slot `sk` (`__wasm_w<k>` or pre-pushed `$tsb`) or its local.
 [[nodiscard]] AlVal xa_be_wasm_set_pre(auto name, auto sk, auto from, auto fx, auto acc) {
   if (!al_is_null(sk)) {
-    return xa_obj_wasm_mem(
-      int64_t{55},
-      int64_t{3},
-      al_fx_mul(int64_t{8}, sk),
-      xa_be_wasm_conv(from, int64_t{126}, acc)
-    );
+    const auto wf = xa_be_wasm_wslot_id(sk, fx);
+    const auto a1 = xa_be_wasm_conv(from, int64_t{126}, acc);
+    if (!al_is_null(wf)) {
+      return xa_obj_wasm_call(wf, a1);
+    } else {
+      return xa_obj_wasm_mem(int64_t{55}, int64_t{3}, al_fx_mul(int64_t{8}, sk), a1);
+    }
   } else {
     return xa_obj_wasm_local_set(
       xa_be_wasm_loc(name, fx),
@@ -7786,7 +7787,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 /// Store i64 value already held in Wasm local `src-loc` into destination `name` (direct slot store when slot-resident).
 [[nodiscard]] AlVal xa_be_wasm_set_from_local(auto name, auto src_loc, auto fx, auto acc) {
   const auto sk = xa_be_wasm_slot_of(name, fx);
-  if (!al_is_null(sk)) {
+  const auto wf = xa_be_wasm_wslot_id(sk, fx);
+  if (!al_is_null(wf)) {
+    return xa_obj_wasm_call(wf, xa_obj_wasm_local_get(src_loc, acc));
+  } else if (!al_is_null(sk)) {
     return xa_obj_wasm_mem(
       int64_t{55},
       int64_t{3},
@@ -8113,8 +8117,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Match `if 64; br L; end` -> `br_if (L - 1)` when `L >= 1` or `drop` when `L == 0`, preserving `(dbg src)` markers.
-[[nodiscard]] AlVal xa_be_wasm_peep_if_br(auto rest, auto acc) {
+/// Match `if 64; br L; end` -> splice `br_if 0` back onto input when `L == 1` (enabling `brif0-br` fusion),
+/// else `br_if (L - 1)` when `L >= 2` or `drop` when `L == 0`, preserving `(dbg src)` markers.
+[[nodiscard]] AlVal xa_be_wasm_peep_if_br(auto rest, auto prev_op, auto acc) {
   if (!(al_is_pair(rest) && (!al_is_pair(al_head(rest))) && (al_head(rest) == int64_t{64}))) {
     return nullptr;
   } else {
@@ -8129,9 +8134,15 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       const auto r2 = al_head(sk2);
       if (al_is_pair(r2) && (!al_is_pair(al_head(r2))) && (al_head(r2) == int64_t{11})) {
         if (lvl == int64_t{0}) {
-          return al_cons(al_tail(r2), al_cons(int64_t{26}, al_tail(sk2)));
+          return al_list(al_tail(r2), nullptr, al_cons(int64_t{26}, al_tail(sk2)));
+        } else if (lvl == int64_t{1}) {
+          return al_list(al_cons(int64_t{13}, al_cons(int64_t{0}, al_tail(r2))), prev_op, al_tail(sk2));
         } else {
-          return al_cons(al_tail(r2), xa_obj_wasm_br_if(al_fx_sub(lvl, int64_t{1}), al_tail(sk2)));
+          return al_list(
+            al_tail(r2),
+            nullptr,
+            xa_obj_wasm_br_if(al_fx_sub(lvl, int64_t{1}), al_tail(sk2))
+          );
         }
       } else {
         return nullptr;

@@ -2796,6 +2796,7 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
         xrt_cmd_job("a64-neon-autovec", "", xrt_aln_script(repo, "tests/multi_target/a64_neon_autovec_test.aln", None), env, wd, 300),
         xrt_cmd_job("a64-scalar-codegen", "", xrt_aln_script(repo, "tests/multi_target/a64_scalar_codegen_test.aln", None), env, wd, 300),
         xrt_cmd_job("a64-branch-mulovf-pairing", "", xrt_aln_script(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", None), env, wd, 300),
+        xrt_cmd_job("a64-wasm32-codegen-opt", "", xrt_aln_script(repo, "tests/multi_target/a64_wasm32_codegen_opt_test.aln", None), env, wd, 300),
         xrt_cmd_job("r1-u8-vec-word-copy-fill", "", xrt_aln_script(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", None), env, wd, 180),
         xrt_cmd_job("gc-los-nonmoving", "", xrt_aln_script(repo, "tests/multi_target/gc_los_nonmoving_test.aln", None), env, wd, 180),
         xrt_cmd_job("rt-hamt-str-perf", "", xrt_aln_script(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", None), env, wd, 180),

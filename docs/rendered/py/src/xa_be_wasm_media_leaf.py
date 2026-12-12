@@ -5602,17 +5602,22 @@ def xa_be_wasm_slot_of(name, fx):
     else:
         return srm.get(name)
 
-# Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk`.
+# Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk` (omitted for `__wasm_w<k>`).
 def xa_be_wasm_slot_pre(sk, fx, acc):
-    if (sk is None):
+    if ((sk is None) or (not (xa_be_wasm_wslot_id(sk, fx) is None))):
         return acc
     else:
         return xa_obj_wasm_local_get(fx.get("tsb"), acc)
 
-# Store the top-of-stack value (valtype `from`) directly into pre-pushed slot `sk` or into its Wasm local.
+# Store the top-of-stack value (valtype `from`) directly into slot `sk` (`__wasm_w<k>` or pre-pushed `$tsb`) or its local.
 def xa_be_wasm_set_pre(name, sk, from_, fx, acc):
     if (not (sk is None)):
-        return xa_obj_wasm_mem(55, 3, al_wrap((8 * sk)), xa_be_wasm_conv(from_, 126, acc))
+        wf = xa_be_wasm_wslot_id(sk, fx)
+        a1 = xa_be_wasm_conv(from_, 126, acc)
+        if (not (wf is None)):
+            return xa_obj_wasm_call(wf, a1)
+        else:
+            return xa_obj_wasm_mem(55, 3, al_wrap((8 * sk)), a1)
     else:
         return xa_obj_wasm_local_set(
             xa_be_wasm_loc(name, fx),
@@ -5622,7 +5627,10 @@ def xa_be_wasm_set_pre(name, sk, from_, fx, acc):
 # Store i64 value already held in Wasm local `src-loc` into destination `name` (direct slot store when slot-resident).
 def xa_be_wasm_set_from_local(name, src_loc, fx, acc):
     sk = xa_be_wasm_slot_of(name, fx)
-    if (not (sk is None)):
+    wf = xa_be_wasm_wslot_id(sk, fx)
+    if (not (wf is None)):
+        return xa_obj_wasm_call(wf, xa_obj_wasm_local_get(src_loc, acc))
+    elif (not (sk is None)):
         return xa_obj_wasm_mem(
             55,
             3,
@@ -5877,8 +5885,9 @@ def xa_be_wasm_peep_ext_z(rest, acc):
     else:
         return None
 
-# Match `if 64; br L; end` -> `br_if (L - 1)` when `L >= 1` or `drop` when `L == 0`, preserving `(dbg src)` markers.
-def xa_be_wasm_peep_if_br(rest, acc):
+# Match `if 64; br L; end` -> splice `br_if 0` back onto input when `L == 1` (enabling `brif0-br` fusion),
+# else `br_if (L - 1)` when `L >= 2` or `drop` when `L == 0`, preserving `(dbg src)` markers.
+def xa_be_wasm_peep_if_br(rest, prev_op, acc):
     if (not (pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 64))):
         return None
     else:
@@ -5893,9 +5902,11 @@ def xa_be_wasm_peep_if_br(rest, acc):
             r2 = head(sk2)
             if (pairp(r2) and (not pairp(head(r2))) and al_num_eq(head(r2), 11)):
                 if al_num_eq(lvl, 0):
-                    return cons(tail(r2), cons(26, tail(sk2)))
+                    return [tail(r2), None, cons(26, tail(sk2))]
+                elif al_num_eq(lvl, 1):
+                    return [cons(13, cons(0, tail(r2))), prev_op, tail(sk2)]
                 else:
-                    return cons(tail(r2), xa_obj_wasm_br_if(al_wrap((lvl - 1)), tail(sk2)))
+                    return [tail(r2), None, xa_obj_wasm_br_if(al_wrap((lvl - 1)), tail(sk2))]
             else:
                 return None
 

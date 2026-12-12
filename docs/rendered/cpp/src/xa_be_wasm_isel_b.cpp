@@ -955,7 +955,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       );
     } else if (al_truthy(out_p)) {
       const auto pinfo = xa_be_wasm_fn_info((al_truthy(ng) ? "__wasm_pro_ng" : "__wasm_pro"), mc);
-      const auto a0 = xa_be_wasm_asm(acc, i32(tot), i32(rb), i32(n), call(al_nth(int64_t{0}, pinfo)));
+      const auto a0 = xa_be_wasm_asm(acc, i32(rb), i32(n), call(al_nth(int64_t{0}, pinfo)));
       if ((rb > int64_t{0}) && (al_len(al_get(fx, "alloca")) > int64_t{0})) {
         return xa_be_wasm_asm(
           a0,
@@ -2781,8 +2781,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   const auto ssp_only = al_and(
     framed,
     [&]() -> AlVal {
-      return ((!al_truthy(rt_p)) &&
-        (!al_truthy(has_hnd)) &&
+      return ((!al_truthy(has_hnd)) &&
         (!(al_truthy(al_nth(int64_t{3}, scan)))) &&
         (al_fx_add(k, s) == int64_t{0}) &&
         (r == int64_t{0}) &&
@@ -2933,7 +2932,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         (!(al_is_null(xa_be_wasm_fn_info("__wasm_epi1", mc)))) &&
         (!(al_is_null(xa_be_wasm_fn_info((al_truthy(ng_2) ? "__wasm_pro_ng" : "__wasm_pro"), mc)))) &&
         (!(al_is_null(xa_be_wasm_fn_info((al_truthy(ng_2) ? "__wasm_pro0_ng" : "__wasm_pro0"), mc))))) {
-        return xa_be_wasm_slot_fidx_map("__wasm_w", int64_t{0}, int64_t{12}, mc, AlMap{});
+        return xa_be_wasm_slot_fidx_map("__wasm_w", int64_t{0}, int64_t{16}, mc, AlMap{});
       } else {
         return nullptr;
       }
@@ -4705,7 +4704,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i64(fp - 8)`),
+/// Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i32(fp - 8)`),
 /// using i32 scratch local `tmp` so unwind/host-return/reset paths never leave `$g_tsb` pointing at an unwound frame.
 [[nodiscard]] AlVal xa_be_wasm_sync_tsb_from_fp(auto tmp, auto acc) {
   return xa_be_wasm_asm(
@@ -4717,11 +4716,9 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     lget(tmp),
     i32(int64_t{8}),
     op(int64_t{107}),
+    ltee(tmp),
     lget(tmp),
-    i32(int64_t{8}),
-    op(int64_t{107}),
-    mem(int64_t{41}, int64_t{3}, int64_t{0}),
-    op(int64_t{167}),
+    mem(int64_t{40}, int64_t{2}, int64_t{0}),
     i32(int64_t{3}),
     op(int64_t{116}),
     op(int64_t{107}),
@@ -5095,16 +5092,16 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     }();
     return al_list(al_sym("ssp"), nat, int64_t{0}, int64_t{0}, pf, ef, nullptr);
   } else if (al_truthy(xa_be_wasm_o(mc, "compact"))) {
-    const auto n = al_get(fx, "N");
     const auto rb0 = al_get(fx, "rb-alloca");
     const auto pf = al_nth(int64_t{0}, xa_be_wasm_fn_info((al_truthy(ng) ? "__wasm_pro_ng" : "__wasm_pro"), mc));
+    const auto pvi = xa_be_wasm_fn_info((al_truthy(ng) ? "__wasm_pro_v_ng" : "__wasm_pro_v"), mc);
     return al_list(
       al_sym("pro"),
       nat,
-      al_fx_add(al_fx_mul(int64_t{8}, al_fx_add(n, int64_t{2})), rb0),
+      int64_t{0},
       rb0,
       pf,
-      nullptr,
+      al_if(al_is_null(pvi), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{0}, pvi); }),
       (al_len(al_get(fx, "alloca")) > int64_t{0})
     );
   } else {
@@ -5248,109 +5245,68 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Patch `'pro` prologue `i32.const old-tot; i32.const old-rb; i32.const n; call pro` (+ alloca sub if `has-al`).
+/// Patch `'pro` prologue `i32.const old-rb; i32.const n; call (pf|pfv)` (+ alloca sub if `has-al`).
 // local
-[[nodiscard]] AlVal xa_be_wasm_pn_pro(auto xs, auto old_tot, auto old_rb, auto new_tot, auto new_rb, auto pf, auto has_al, auto acc) {
+[[nodiscard]] AlVal xa_be_wasm_pn_pro(auto xs, auto old_rb, auto new_rb, auto pf, auto pfv, auto has_al, auto acc) {
   if (al_is_null(xs)) {
     return nullptr;
   } else if (al_is_pair(al_head(xs))) {
     return xa_be_wasm_pn_pro(
       al_tail(xs),
-      old_tot,
       old_rb,
-      new_tot,
       new_rb,
       pf,
+      pfv,
       has_al,
       al_cons(al_head(xs), acc)
     );
   } else if (al_head(xs) == int64_t{65}) {
-    const auto m1 = xa_be_wasm_pn_i32(xs, old_tot, nullptr);
-    if (al_is_null(m1)) {
+    const auto m2 = xa_be_wasm_pn_i32(xs, old_rb, nullptr);
+    if (al_is_null(m2)) {
       const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{65}, al_tail(xs), al_cons(int64_t{65}, acc));
-      return xa_be_wasm_pn_pro(
-        al_head(cp),
-        old_tot,
-        old_rb,
-        new_tot,
-        new_rb,
-        pf,
-        has_al,
-        al_tail(cp)
-      );
+      return xa_be_wasm_pn_pro(al_head(cp), old_rb, new_rb, pf, pfv, has_al, al_tail(cp));
     } else {
-      const auto m2 = xa_be_wasm_pn_i32(al_head(m1), old_rb, nullptr);
-      if (al_is_null(m2)) {
+      const auto sk3 = xa_be_wasm_pn_dbg(al_head(m2), nullptr);
+      const auto r3 = al_head(sk3);
+      const auto sl3 = al_if((al_is_pair(r3) && (!al_is_pair(al_head(r3))) && (al_head(r3) == int64_t{65})), [&]() { return xa_be_wasm_peep_sleb(al_tail(r3), int64_t{0}, int64_t{1}); }, [&]() { return nullptr; });
+      const auto m4a = al_if(al_is_null(sl3), [&]() { return nullptr; }, [&]() { return xa_be_wasm_pn_call(al_tail(sl3), pf, nullptr); });
+      const auto m4b = al_if(((!al_is_null(m4a)) || al_is_null(sl3) || al_is_null(pfv)), [&]() { return nullptr; }, [&]() { return xa_be_wasm_pn_call(al_tail(sl3), pfv, nullptr); });
+      const auto m4 = al_if((!al_is_null(m4a)), [&]() { return m4a; }, [&]() { return m4b; });
+      const auto cf = al_if((!al_is_null(m4a)), [&]() { return pf; }, [&]() { return pfv; });
+      if (al_is_null(m4)) {
         const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{65}, al_tail(xs), al_cons(int64_t{65}, acc));
-        return xa_be_wasm_pn_pro(
-          al_head(cp),
-          old_tot,
-          old_rb,
-          new_tot,
-          new_rb,
-          pf,
-          has_al,
-          al_tail(cp)
-        );
+        return xa_be_wasm_pn_pro(al_head(cp), old_rb, new_rb, pf, pfv, has_al, al_tail(cp));
       } else {
-        const auto sk3 = xa_be_wasm_pn_dbg(al_head(m2), nullptr);
-        const auto r3 = al_head(sk3);
-        const auto sl3 = al_if((al_is_pair(r3) && (!al_is_pair(al_head(r3))) && (al_head(r3) == int64_t{65})), [&]() { return xa_be_wasm_peep_sleb(al_tail(r3), int64_t{0}, int64_t{1}); }, [&]() { return nullptr; });
-        const auto m4 = al_if(al_is_null(sl3), [&]() { return nullptr; }, [&]() { return xa_be_wasm_pn_call(al_tail(sl3), pf, nullptr); });
-        if (al_is_null(m4)) {
-          const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{65}, al_tail(xs), al_cons(int64_t{65}, acc));
-          return xa_be_wasm_pn_pro(
-            al_head(cp),
-            old_tot,
-            old_rb,
-            new_tot,
-            new_rb,
-            pf,
-            has_al,
-            al_tail(cp)
-          );
+        const auto a2 = xa_obj_wasm_i32_const(new_rb, xa_be_wasm_pcp_emit_dbg(al_reverse(al_tail(m2)), acc));
+        const auto a3 = xa_obj_wasm_i32_const(
+          al_head(sl3),
+          xa_be_wasm_pcp_emit_dbg(al_reverse(al_tail(sk3)), a2)
+        );
+        const auto a4 = al_cons(al_list(al_sym("call"), int64_t{16}, cf), xa_be_wasm_pcp_emit_dbg(al_reverse(al_tail(m4)), a3));
+        if (!al_truthy(has_al)) {
+          return xa_rev_prepend(al_head(m4), a4);
         } else {
-          const auto a1 = xa_obj_wasm_i32_const(new_tot, xa_be_wasm_pcp_emit_dbg(al_reverse(al_tail(m1)), acc));
-          const auto a2 = xa_obj_wasm_i32_const(new_rb, xa_be_wasm_pcp_emit_dbg(al_reverse(al_tail(m2)), a1));
-          const auto a3 = xa_obj_wasm_i32_const(
-            al_head(sl3),
-            xa_be_wasm_pcp_emit_dbg(al_reverse(al_tail(sk3)), a2)
-          );
-          const auto a4 = al_cons(al_list(al_sym("call"), int64_t{16}, pf), xa_be_wasm_pcp_emit_dbg(al_reverse(al_tail(m4)), a3));
-          if (!al_truthy(has_al)) {
-            return xa_rev_prepend(al_head(m4), a4);
-          } else {
-            const auto sk5 = xa_be_wasm_pn_dbg(al_head(m4), a4);
-            const auto r5 = al_head(sk5);
-            if (al_is_pair(r5) &&
-              al_is_pair(al_head(r5)) &&
-              al_eq(al_head(al_head(r5)), al_sym("loc")) &&
-              (al_nth(int64_t{1}, al_head(r5)) == int64_t{34})) {
-              const auto m6 = xa_be_wasm_pn_i32(al_tail(r5), old_rb, al_cons(al_head(r5), al_tail(sk5)));
-              if (al_is_null(m6)) {
-                return nullptr;
-              } else {
-                return xa_rev_prepend(al_head(m6), xa_obj_wasm_i32_const(new_rb, al_tail(m6)));
-              }
-            } else {
+          const auto sk5 = xa_be_wasm_pn_dbg(al_head(m4), a4);
+          const auto r5 = al_head(sk5);
+          if (al_is_pair(r5) &&
+            al_is_pair(al_head(r5)) &&
+            al_eq(al_head(al_head(r5)), al_sym("loc")) &&
+            (al_nth(int64_t{1}, al_head(r5)) == int64_t{34})) {
+            const auto m6 = xa_be_wasm_pn_i32(al_tail(r5), old_rb, al_cons(al_head(r5), al_tail(sk5)));
+            if (al_is_null(m6)) {
               return nullptr;
+            } else {
+              return xa_rev_prepend(al_head(m6), xa_obj_wasm_i32_const(new_rb, al_tail(m6)));
             }
+          } else {
+            return nullptr;
           }
         }
       }
     }
   } else {
     const auto cp = xa_obj_wasm_pp_copy_imm(al_head(xs), al_tail(xs), al_cons(al_head(xs), acc));
-    return xa_be_wasm_pn_pro(
-      al_head(cp),
-      old_tot,
-      old_rb,
-      new_tot,
-      new_rb,
-      pf,
-      has_al,
-      al_tail(cp)
-    );
+    return xa_be_wasm_pn_pro(al_head(cp), old_rb, new_rb, pf, pfv, has_al, al_tail(cp));
   }
 }
 
@@ -5379,11 +5335,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         } else {
           return xa_be_wasm_pn_pro(
             al_reverse(crev),
-            al_fx_add(al_nth(int64_t{2}, spec), old_nat),
             al_fx_add(al_nth(int64_t{3}, spec), old_nat),
-            al_fx_add(al_nth(int64_t{2}, spec), exact_nat),
             al_fx_add(al_nth(int64_t{3}, spec), exact_nat),
             al_nth(int64_t{4}, spec),
+            al_nth(int64_t{5}, spec),
             al_nth(int64_t{6}, spec),
             nullptr
           );

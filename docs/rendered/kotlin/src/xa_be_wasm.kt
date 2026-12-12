@@ -2411,20 +2411,10 @@ fun xaBeWasmCompactSpecs(): Any? {
                     listOf(126L, 126L),
                     listOf(127L)
                 ),
-                listOf(
-                    "__wasm_pro",
-                    listOf("i32", "i32", "i32"),
-                    listOf("i32"),
-                    listOf(127L, 127L, 127L),
-                    listOf(127L)
-                ),
-                listOf(
-                    "__wasm_pro_ng",
-                    listOf("i32", "i32", "i32"),
-                    listOf("i32"),
-                    listOf(127L, 127L, 127L),
-                    listOf(127L)
-                ),
+                listOf("__wasm_pro", listOf("i32", "i32"), listOf("i32"), listOf(127L, 127L), listOf(127L)),
+                listOf("__wasm_pro_ng", listOf("i32", "i32"), listOf("i32"), listOf(127L, 127L), listOf(127L)),
+                listOf("__wasm_pro_v", listOf("i32", "i32"), null, listOf(127L, 127L), null),
+                listOf("__wasm_pro_v_ng", listOf("i32", "i32"), null, listOf(127L, 127L), null),
                 listOf("__wasm_pro0", null, null, null, null),
                 listOf("__wasm_pro0_ng", null, null, null, null),
                 listOf("__wasm_epi", null, null, null, null),
@@ -3014,51 +3004,52 @@ fun xaBeWasmSt64KBody(off: Any?, mc: Any?): Any? {
     )
 }
 
-// Body of an outlined shadow-stack frame prologue `(tot: i32, rb: i32, n: i32) -> i32` returning `tsb`.
-fun xaBeWasmProBody(ng: Any?, mc: Any?): Any? {
+// Body of an outlined shadow-stack frame prologue `(rb: i32, n: i32) -> i32` (or void when `void-p`) computing `tot = rb + 8*(n+2)`.
+fun xaBeWasmProBody(ng: Any?, voidP: Any?, mc: Any?): Any? {
     val lim = if (ng != null) xaBeWasmShadowLoMc(mc) else xaBeWasmShadowSoftMc(mc)
     val err = if (ng != null || (xaBeWasmFnInfo("rt_sb_stack_err", mc)) == null) "rt_wasm_stack_trap" else "rt_sb_stack_err"
-    return listOf(
-        listOf(126L, 127L, 127L, 127L),
-        xaBeWasmAsm(
-            null,
-            gget(xaBeWasmGSsp()),
-            lget(0L),
-            op(173L),
-            op(125L),
-            ltee(3L),
-            i64(lim),
-            op(83L),
-            trapIf(err, mc),
-            lget(3L),
-            op(167L),
-            lget(1L),
-            op(106L),
-            ltee(4L),
-            lget(2L),
-            i32(3L),
-            op(116L),
-            ltee(5L),
-            op(106L),
-            ltee(6L),
-            gget(xaBeWasmGFp()),
-            mem(55L, 3L, 8L),
-            lget(6L),
-            lget(2L),
-            op(173L),
-            mem(55L, 3L, 0L),
-            xaBeWasmProZeroSlots(4L, 2L, 5L),
-            lget(6L),
-            i32(8L),
-            op(106L),
-            op(173L),
-            gset(xaBeWasmGFp()),
-            lget(3L),
-            gset(xaBeWasmGSsp()),
-            xaBeWasmSetTsbOpt(4L, mc),
-            lget(4L)
-        )
+    val core = xaBeWasmAsm(
+        null,
+        gget(xaBeWasmGSsp()),
+        lget(1L),
+        i32(3L),
+        op(116L),
+        ltee(4L),
+        lget(0L),
+        op(106L),
+        i32(16L),
+        op(106L),
+        op(173L),
+        op(125L),
+        ltee(2L),
+        i64(lim),
+        op(83L),
+        trapIf(err, mc),
+        lget(2L),
+        op(167L),
+        lget(0L),
+        op(106L),
+        ltee(3L),
+        lget(4L),
+        op(106L),
+        ltee(5L),
+        gget(xaBeWasmGFp()),
+        mem(55L, 3L, 8L),
+        lget(5L),
+        lget(1L),
+        op(173L),
+        mem(55L, 3L, 0L),
+        xaBeWasmProZeroSlots(3L, 1L, 4L),
+        lget(5L),
+        i32(8L),
+        op(106L),
+        op(173L),
+        gset(xaBeWasmGFp()),
+        lget(2L),
+        gset(xaBeWasmGSsp()),
+        xaBeWasmSetTsbOpt(3L, mc)
     )
+    return listOf(listOf(126L, 127L, 127L, 127L), if (voidP != null) core else xaObjWasmLocalGet(3L, core))
 }
 
 // Body of an outlined 16-byte shadow-stack frame prologue `() -> ()` (strictly for framed N=0, R=0, tot=16 fns).
@@ -3100,12 +3091,7 @@ fun xaBeWasmCompactStubBody(nm: Any?, mc: Any?): Any? {
     return xaBeWasmStrCase(
         nm,
         "__wasm_ld64"(xaBeWasmLd64KBody(0L, mc)),
-        "__wasm_ld64_o"(
-            listOf(
-                null,
-                xaBeWasmAsm(null, lget(0L), lget(1L), op(124L), rcall(xaBeWasmFidx("__wasm_ld64", mc), mc))
-            )
-        ),
+        "__wasm_ld64_o"(xaBeWasmLdOBody(8L, 41L, 3L, mc)),
         "__wasm_ld64_m5"(xaBeWasmLd64KBody(-5L, mc)),
         "__wasm_ld64_3"(xaBeWasmLd64KBody(3L, mc)),
         "__wasm_ld64_6"(xaBeWasmLd64KBody(6L, mc)),
@@ -3118,42 +3104,12 @@ fun xaBeWasmCompactStubBody(nm: Any?, mc: Any?): Any? {
         "__wasm_ld64_19"(xaBeWasmLd64KBody(19L, mc)),
         "__wasm_ld64_24"(xaBeWasmLd64KBody(24L, mc)),
         "__wasm_ld64_27"(xaBeWasmLd64KBody(27L, mc)),
-        "__wasm_ld8"(listOf(null, xaBeWasmAsm(null, lget(0L), callFn("__wasm_chk1", mc), mem(48L, 0L, 0L)))),
-        "__wasm_ld8_o"(
-            listOf(
-                null,
-                xaBeWasmAsm(null, lget(0L), lget(1L), op(124L), callFn("__wasm_chk1", mc), mem(48L, 0L, 0L))
-            )
-        ),
-        "__wasm_st8"(listOf(null, xaBeWasmAsm(null, lget(0L), callFn("__wasm_chk1", mc), lget(1L), mem(60L, 0L, 0L)))),
-        "__wasm_st8_o"(
-            listOf(
-                null,
-                xaBeWasmAsm(
-                    null,
-                    lget(0L),
-                    lget(1L),
-                    op(124L),
-                    callFn("__wasm_chk1", mc),
-                    lget(2L),
-                    mem(60L, 0L, 0L)
-                )
-            )
-        ),
+        "__wasm_ld8"(xaBeWasmLdKBody(0L, 1L, 48L, 0L, mc)),
+        "__wasm_ld8_o"(xaBeWasmLdOBody(1L, 48L, 0L, mc)),
+        "__wasm_st8"(xaBeWasmStKBody(0L, 1L, 60L, 0L, mc)),
+        "__wasm_st8_o"(xaBeWasmStOBody(1L, 60L, 0L, mc)),
         "__wasm_st64"(xaBeWasmSt64KBody(0L, mc)),
-        "__wasm_st64_o"(
-            listOf(
-                null,
-                xaBeWasmAsm(
-                    null,
-                    lget(0L),
-                    lget(1L),
-                    op(124L),
-                    lget(2L),
-                    rcall(xaBeWasmFidx("__wasm_st64", mc), mc)
-                )
-            )
-        ),
+        "__wasm_st64_o"(xaBeWasmStOBody(8L, 55L, 3L, mc)),
         "__wasm_st64_8"(xaBeWasmSt64KBody(8L, mc)),
         "__wasm_st64_16"(xaBeWasmSt64KBody(16L, mc)),
         "__wasm_st64_24"(xaBeWasmSt64KBody(24L, mc)),
@@ -3179,8 +3135,10 @@ fun xaBeWasmCompactStubBody(nm: Any?, mc: Any?): Any? {
                 )
             )
         ),
-        "__wasm_pro"(xaBeWasmProBody(null, mc)),
-        "__wasm_pro_ng"(xaBeWasmProBody(true, mc)),
+        "__wasm_pro"(xaBeWasmProBody(null, null, mc)),
+        "__wasm_pro_ng"(xaBeWasmProBody(true, null, mc)),
+        "__wasm_pro_v"(xaBeWasmProBody(null, true, mc)),
+        "__wasm_pro_v_ng"(xaBeWasmProBody(true, true, mc)),
         "__wasm_pro0"(xaBeWasmPro0Body(null, mc)),
         "__wasm_pro0_ng"(xaBeWasmPro0Body(true, mc)),
         "__wasm_epi"(
