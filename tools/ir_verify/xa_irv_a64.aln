@@ -1907,10 +1907,13 @@
          (clo0 (fxand (at st 11) keep))
          (clofn0 (fxand (at st 12) keep)))
     (values
-      (if (and (eq op 'mov-rr) (fx> rbit 0) (fx< (xav-i2 ins) 31)
-               (not (fx= (fxand (at st 11) (xav-bit (xav-i2 ins))) 0)))
-        (fxor clo0 rbit)
-        clo0)
+      (cond
+        ((and (eq op 'mov-rr) (fx> rbit 0) (fx< (xav-i2 ins) 31)
+              (not (fx= (fxand (at st 11) (xav-bit (xav-i2 ins))) 0)))
+         (fxor clo0 rbit))
+        ((and (eq op 'adr-lbl-add) (fx> rbit 0) (xav-a64-clo-lbl-p (xav-i2 ins)) (fx= (xav-i3 ins) 4))
+         (fxor clo0 rbit))
+        (t clo0))
       (if (and (eq op 'ldur-x) (fx> rbit 0) (fx= (xav-i3 ins) 4)
                (not (fx= (fxand (at st 11) (xav-bit (xav-i2 ins))) 0))
                (fx= (fxand (fxor (xav-a64-all-ptr-mask st) (at st 33)) (xav-bit (xav-i2 ins))) 0))
