@@ -73,9 +73,28 @@
         ((trial i seed l w p) (campaign (fx+ i 1) (fxand (fx+ (fx* seed 1664525) 1013904223) 2147483647) l w p))
         (else (error (cat "bad geotech result in class " (str (fxand i 31)) " on input " (str i))))))
 
+;; Subnormal circle radius r < 1e-300 and subnormal total-w < 1e-300 must match direct circle solvers without 1.0/x Inf/NaN.
+(def- subnormal-search-ok? ((l c/GeotechLimits) (w s/GeotechWater)) -> bool
+  (let* ((sc 1.0e-310)
+         (x1 (fv ((f64* -8.0 sc) 0.0 (f64* 20.0 sc) (f64* 32.0 sc))))
+         (y1 (fv ((f64* 10.0 sc) (f64* 10.0 sc) 0.0 0.0)))
+         (b1 (fv ((f64* -5.0 sc) (f64* -5.0 sc) (f64* 23.0 sc) (f64* 23.0 sc) (f64* 4.0 sc) (f64* 4.0 sc))))
+         (d1 (s/geotechequilibrium-factor (ok (s/geotech-slope-bishop
+               (ok (s/geotech-slope-circle x1 y1 (f64* -5.0 sc) (f64* 23.0 sc) (f64* 4.0 sc) 8 10.0 0.4487989505128276 1.0e307 w l)) 0.0 l))))
+         (s1 (s/geotechequilibrium-factor (s/geotechcritical-equilibrium
+               (ok (s/geotech-slope-search x1 y1 b1 1 1 1 0 8 10.0 0.4487989505128276 1.0e307 w 0.0 'bishop 'constant l)))))
+         (e1 (let ((df (f64- s1 d1))) (f64< (if (f64< df 0.0) (f64- 0.0 df) df) (f64* 1e-12 d1))))
+         (x2 (fv (-8.0 0.0 20.0 32.0))) (y2 (fv (10.0 10.0 0.0 0.0))) (b2 (fv (-5.0 -5.0 23.0 23.0 4.0 4.0)))
+         (d2 (s/geotechequilibrium-factor (ok (s/geotech-slope-mp
+               (ok (s/geotech-slope-circle x2 y2 -5.0 23.0 4.0 8 5.0e-313 0.4487989505128276 1.0e-312 w l)) 0.0 'constant l))))
+         (s2 (s/geotechequilibrium-factor (s/geotechcritical-equilibrium
+               (ok (s/geotech-slope-search x2 y2 b2 1 1 1 0 8 5.0e-313 0.4487989505128276 1.0e-312 w 0.0 'mp 'constant l)))))
+         (e2 (let ((df (f64- s2 d2))) (f64< (if (f64< df 0.0) (f64- 0.0 df) df) (f64* 1e-11 d2)))))
+    (and e1 e2)))
+
 ;; Run without a handler so an unexpected raise is never counted as a rejection.
 (def main () -> str
   (let* ((l (c/geotech-default-limits)) (w (ok (s/geotech-slope-water 0.15 0.0 0.0 0.0)))
          (p (ok (s/geotech-slope-circle (fv (-8.0 0.0 20.0 32.0)) (fv (10.0 10.0 0.0 0.0)) -4.0 24.0 6.0 30 10.0 0.48 20.0 w l)))
-         (n (campaign 0 1 l w p)))
+         (n (if (subnormal-search-ok? l w) (campaign 0 1 l w p) (error "subnormal geotech search regression failed"))))
     (cat "GEOTECH_EDGE_OK trials=" (str n) " accepted=6400 rejected=44800 raises=0 nonfinite_ok=0")))
