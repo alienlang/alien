@@ -1296,6 +1296,7 @@
                   (_ -1))))
         (if (and (fx>= fc 0) (fx< fc (s/dw-schema-col-count sc))
                  (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) fc)) (s/DwStrDict t) (_ nil))
+                 (sf/dw-fast-col-is-strdict-p sts fc 0 (pvec-len sts))
                  (col-nonnull-stripes-p sts fc 0 (pvec-len sts)))
           fc -1))))
 
@@ -1372,6 +1373,7 @@
                 ;; Fast path 1: ChunkStrDict DirectArray (0 hashing, 0 string alloc per row!).
                 ((and (fx= (pvec-len gcs) 1) (fx>= cs-fcol 0)
                       (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (pvec-ref gcs 0))) (s/DwStrDict t) (_ nil))
+                      (sf/dw-fast-col-is-strdict-p sts (pvec-ref gcs 0) 0 (pvec-len sts))
                       (col-nonnull-stripes-p sts (pvec-ref gcs 0) 0 (pvec-len sts))
                       (col-nonnull-stripes-p sts cs-fcol 0 (pvec-len sts)))
                  (let ((work (dw-vec-collect-stripe-work tbl pred)))
