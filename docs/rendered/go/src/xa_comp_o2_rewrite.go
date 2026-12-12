@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 177 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2581,7 +2581,7 @@ func xaO2F64abiBindParams(params any, ptypes any, kenv any, tenv any) any {
 	}
 }
 
-// Returns the field count (1–6) if a concrete struct uses unboxed raw-f64 layout, else `0`.
+// Returns the field count (1-6) if a concrete struct uses unboxed raw-f64 layout, else `0`.
 func xaO2F64abiStRawF64Nf(st any, stypes any) any {
 	if alTruthy(xaTypStypesGenericP(st, stypes)) {
 		return 0
@@ -3422,7 +3422,7 @@ func xaO2F64abiFnOkP(fn any, ftypes any, stypes any, funs any, curset any, hasra
 	)
 }
 
-// Optimistically seeds unmutated, uncaptured `f64`-returning functions (1–6 params, 1–4 `f64` params) for
+// Optimistically seeds unmutated, uncaptured `f64`-returning functions (1-6 params, 1-4 `f64` params) for
 // `$f64` ABI fixpoint.
 func xaO2F64abiSeed(names any, funs any, ftypes any, cands any, candlist any) any {
 	if (names == nil) {
@@ -4513,10 +4513,12 @@ func xaAirR1LhUnboxBargs(bargs any, i int64, rmap any, pmap any, defM any, pfx a
 	}
 }
 
+// Rewrite `tas` for `hnm`; on conditional `br`, split any arm needing unboxing `ex` into a dedicated edge block
+// so exit-only unboxing never bloats or runs inside a hot loop header.
 // local
-func xaAirR1LhRwTasG(tas any, hnm any, rmap any, pmap any, defM any, pfx any, ei int64, vt any, taken any, exAcc any, tAcc any) any {
+func xaAirR1LhRwTasG(tas any, hnm any, rmap any, pmap any, defM any, pfx any, ei int64, isBr any, vt any, taken any, blkidx any, tb any, nid int64, exAcc any, tAcc any, ebAcc any) any {
 	if (tas == nil) {
-		return []any{reverse(tAcc), exAcc, taken}
+		return []any{reverse(tAcc), exAcc, taken, tb, nid, ebAcc}
 	} else {
 		a := alHead(tas)
 		if (alEq(xaAirVOpTag(a), alSym("blk-ref")) && alEqual(xaAirVOpArg1(a), hnm)) {
@@ -4529,23 +4531,59 @@ func xaAirR1LhRwTasG(tas any, hnm any, rmap any, pmap any, defM any, pfx any, ei
 				alCat(pfx, alStr(ei)),
 				vt,
 				taken,
-				exAcc,
+				func() any { if alTruthy(isBr) { return nil }; return exAcc }(),
 				nil,
 			)
 			nb := []any{alSym("blk-ref"), hnm, nth(0, r)}
-			return xaAirR1LhRwTasG(
-				alTail(tas),
-				hnm,
-				rmap,
-				pmap,
-				defM,
-				pfx,
-				alWrap((ei + 1)),
-				vt,
-				nth(2, r),
-				nth(1, r),
-				alCons(nb, tAcc),
-			)
+			rex := nth(1, r)
+			if (alTruthy(isBr) && pairp(rex)) {
+				enm := xaAirOptLoopFreshBlk(alCat(pfx, "e"), "", ei, blkidx, tb)
+				eb := xaAirMkBlk(
+					nid,
+					enm,
+					nil,
+					xaAirListToVec(reverse(rex)),
+					xaAirMkTerm("jump", []any{nb}, nil, nil),
+					nil,
+				)
+				return xaAirR1LhRwTasG(
+					alTail(tas),
+					hnm,
+					rmap,
+					pmap,
+					defM,
+					pfx,
+					alWrap((ei + 1)),
+					isBr,
+					vt,
+					nth(2, r),
+					blkidx,
+					alPut(tb, enm, true),
+					alWrap((nid + 1)),
+					exAcc,
+					alCons([]any{alSym("blk-ref"), enm, nil}, tAcc),
+					alCons(eb, ebAcc),
+				)
+			} else {
+				return xaAirR1LhRwTasG(
+					alTail(tas),
+					hnm,
+					rmap,
+					pmap,
+					defM,
+					pfx,
+					alWrap((ei + 1)),
+					isBr,
+					vt,
+					nth(2, r),
+					blkidx,
+					tb,
+					nid,
+					func() any { if alTruthy(isBr) { return exAcc }; return rex }(),
+					alCons(nb, tAcc),
+					ebAcc,
+				)
+			}
 		} else {
 			return xaAirR1LhRwTasG(
 				alTail(tas),
@@ -4555,10 +4593,15 @@ func xaAirR1LhRwTasG(tas any, hnm any, rmap any, pmap any, defM any, pfx any, ei
 				defM,
 				pfx,
 				alWrap((ei + 1)),
+				isBr,
 				vt,
 				taken,
+				blkidx,
+				tb,
+				nid,
 				exAcc,
 				alCons(a, tAcc),
+				ebAcc,
 			)
 		}
 	}
@@ -4614,54 +4657,20 @@ func xaAirR1LhRepPs(ps any, i int64, rmap any, acc any) any {
 	}
 }
 
-// Splice `ex` right BEFORE the trailing `b1` compare of a `br` block (when `ex` doesn't reference that compare's dst),
-// preserving x86-64 `cmp + jcc` macro-fusion (never emits `setcc + movzx + test + jcc`)!
 // local
-func xaAirR1LhSpliceEx(il0 any, ex any, tm any) any {
-	if ((ex == nil) || (il0 == nil) || (tm == nil) || (!(alEqual(alStr(xaAirTermOp(tm)), "br")))) {
-		if (ex == nil) {
-			return il0
-		} else {
-			return xaAppendFast(il0, ex)
-		}
-	} else {
-		rev0 := reverse(il0)
-		last := alHead(rev0)
-		lds := xaAirInstDsts(last)
-		tas := xaAirTermArgs(tm)
-		if (pairp(lds) &&
-			(alTail(lds) == nil) &&
-			alEqual(alStr(xaAirVDstType(alHead(lds))), "b1") &&
-			(!alTruthy(xaAirR1PinnedInstP(last))) &&
-			pairp(tas) &&
-			alEq(xaAirVOpTag(alHead(tas)), alSym("var")) &&
-			alEqual(xaAirVOpArg1(alHead(tas)), xaAirVDstName(alHead(lds))) &&
-			(!(alTruthy(xaAirSbbInstsUsesAnyP(
-				xaAirListToVec(ex),
-				0,
-				xaListLen(ex),
-				alPut(map[any]any{}, xaAirVDstName(alHead(lds)), true),
-			))))) {
-			return xaAppendFast(reverse(alTail(rev0)), xaAppendFast(ex, []any{last}))
-		} else {
-			return xaAppendFast(il0, ex)
-		}
-	}
-}
-
-// local
-func xaAirR1LhApplyG(blocks []any, b int64, nb int64, hid int64, hnm any, rmap any, pmap any, defM any, vt any, taken any, acc any) any {
+func xaAirR1LhApplyG(blocks []any, b int64, nb int64, hid int64, hnm any, rmap any, pmap any, defM any, vt any, taken any, blkidx any, tb any, nid int64, acc any, ebAcc any) any {
 	if (b >= nb) {
-		return xaAirListToVec(reverse(acc))
+		return xaAirListToVec(xaAppendFast(reverse(acc), reverse(ebAcc)))
 	} else {
 		blk := alVecRef(blocks, b)
 		insts := xaAirBlkInsts(blk)
 		tm0 := xaAirBlkTerm(blk)
+		isBr := ((!(tm0 == nil)) && alEqual(alStr(xaAirTermOp(tm0)), "br"))
 		ps1 := func() any { if (b == hid) { return xaAirR1LhRepPs(xaAirBlkParams(blk), 0, rmap, nil) }; return xaAirBlkParams(blk) }()
 		il0 := xaAirR1LhRwInstsG(insts, 0, alLen(insts), pmap, nil)
 		tr := func() any {
 			if (tm0 == nil) {
-				return []any{nil, nil, taken}
+				return []any{nil, nil, taken, tb, nid, ebAcc}
 			} else {
 				return xaAirR1LhRwTasG(
 					xaAirTermArgs(tm0),
@@ -4671,16 +4680,21 @@ func xaAirR1LhApplyG(blocks []any, b int64, nb int64, hid int64, hnm any, rmap a
 					defM,
 					alCat("_r1u_", alStr(b), "_"),
 					0,
+					isBr,
 					vt,
 					taken,
+					blkidx,
+					tb,
+					nid,
 					nil,
 					nil,
+					ebAcc,
 				)
 			}
 		}()
 		tm1 := func() any { if (tm0 == nil) { return nil }; return xaAirMkTerm(xaAirTermOp(tm0), nth(0, tr), xaAirTermSrc(tm0), xaAirTermAttrs(tm0)) }()
 		ex := reverse(nth(1, tr))
-		i1 := xaAirListToVec(xaAirR1LhSpliceEx(il0, ex, tm1))
+		i1 := xaAirListToVec(func() any { if (ex == nil) { return il0 }; return xaAppendFast(il0, ex) }())
 		nblk := xaAirMkBlk(b, xaAirBlkName(blk), ps1, i1, tm1, xaAirBlkAttrs(blk))
 		return xaAirR1LhApplyG(
 			blocks,
@@ -4693,7 +4707,11 @@ func xaAirR1LhApplyG(blocks []any, b int64, nb int64, hid int64, hnm any, rmap a
 			defM,
 			vt,
 			nth(2, tr),
+			blkidx,
+			nth(3, tr),
+			nth(4, tr),
 			alCons(nblk, acc),
+			nth(5, tr),
 		)
 	}
 }
@@ -4856,6 +4874,10 @@ func xaAirR1LhLoop(fn any, rounds int64) any {
 					defM,
 					vt,
 					map[any]any{},
+					blkidx,
+					map[any]any{},
+					nb,
+					nil,
 					nil,
 				),
 			)
