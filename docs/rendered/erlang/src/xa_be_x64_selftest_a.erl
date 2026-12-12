@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 57 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 58 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xa_be_x64_check_all_fns_ir/2, xa_be_x64_ir_has_pushi_p/1, xa_be_x64_ir_has_op_p/2, xa_be_x64_ir_has_exact_op_p/2, xa_be_x64_ir_index_exact/3, xa_be_x64_ir_has_r10_copy_p/1, xa_be_x64_ir_has_lbl_ref_p/2, xa_be_x64_ir_has_lbl_def_p/2, xa_be_x64_ir_has_mov_reg_p/2, xa_be_x64_ir_has_src_reg_p/2, xa_be_x64_ir_count_op/3, xa_be_x64_tail_frame_test_loop/4, xa_be_x64_jtbl_arms_text/4, xa_be_x64_ir_has_cmp_imm_p/2, xa_be_x64_adj_evict_selftest/0, xa_be_x64_jtbl_mask_selftest/0, xa_be_x64_tail_frame_selftest/1, xa_be_x64_norm_succs_loop/3, xa_be_x64_arena_edge_refusal/1, xa_be_x64_ir_fuel_tick_tgts/2, xa_be_x64_ir_has_fuel_stub_p/2, xa_be_x64_fuel_loop_tgts_ok_p/3, xa_be_x64_fuel_ticks_ok_p/3, xa_be_x64_ir_refs_fuel_p/1, xa_be_x64_jit_selftest/1, xa_be_x64_simd_selftest/0, xa_be_x64_simd_st_nonnil/2, xa_be_x64_r2_selftest/0, xa_be_x64_ir_has_op_at_p/4, xa_be_x64_cg3_selftest/0, xa_be_x64_all_pairs_t/1, xa_be_x64_steady_selftest/1, xa_be_x64_steady_selftest_fx/2, xa_be_x64_guard_selftest/1, xa_be_x64_selftest/0, xa_be_x64_selftest_c2/1, xa_be_x64_selftest_c3/1, xa_be_x64_selftest_c4/1, xa_be_x64_selftest_c5/1, xa_be_x64_selftest_c6/1, xa_be_x64_selftest_c7/1, xa_be_x64_selftest_c8/1, xa_be_x64_selftest_c9/1, xa_be_x64_selftest_c10/1, xa_be_x64_selftest_c11/1, xa_be_x64_selftest_c12/1, xa_be_x64_selftest_c13/1, xa_be_x64_selftest_c14/1, xa_be_x64_selftest_c15/1, xa_be_x64_selftest_c16/1, xa_be_x64_selftest_c17/1, xa_be_x64_selftest_c18/1, xa_be_x64_selftest_c19/1, xa_be_x64_selftest_air_src_a/0, xa_be_x64_selftest_air_src_b/0, xa_be_x64_selftest_air_src/0, xa_be_x64_air_elf_cli/0]).
 
@@ -1379,7 +1379,10 @@ xa_be_x64_steady_selftest(Cmod0) ->
                                                                     true -> 'stub-hoist-sete-narrow';
                                                                     false -> case (not al_truthy(XtOk)) of
                                                                         true -> 'fix-ext-jcc-stripped-frame';
-                                                                        false -> true
+                                                                        false -> case (not al_truthy(xa_be_x64_steady_ovf_r11_ok_p())) of
+                                                                            true -> 'tc-ovf-r11-dead-cfg';
+                                                                            false -> true
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -1396,6 +1399,58 @@ xa_be_x64_steady_selftest(Cmod0) ->
                 end
             end
         end
+    end.
+
+%% Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
+%% and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
+% local
+xa_be_x64_steady_ovf_r11_ok_p() ->
+    IrDead = [
+        [0, "xfn_d"],
+        [70, 11, 600],
+        [3, 5, -96, 11],
+        [150, 200, 0],
+        [29, 7, 7],
+        [5, "ne", ".Lt"],
+        [2, 0, 5, -96],
+        [21],
+        [0, ".Lt"],
+        [1, 6, 7],
+        [9, "rt_err_i64_val"]
+    ],
+    OutDead = xa_be_x64_tc_ovf_leaf_fwd(IrDead),
+    IrLive = [
+        [0, "xfn_l"],
+        [70, 11, 600],
+        [3, 5, -96, 11],
+        [150, 200, 0],
+        [29, 7, 7],
+        [5, "ne", ".Lt"],
+        [2, 0, 5, -96],
+        [21],
+        [0, ".Lt"],
+        [1, 0, 11],
+        [21]
+    ],
+    OutLive = xa_be_x64_tc_ovf_leaf_fwd(IrLive),
+    IrBsr = [[0, "xfn_b"], [70, 11, 600], [3, 5, -96, 11], [78, 11, 7], [1, 0, 11], [21]],
+    OutBsr = xa_be_x64_tc_ovf_leaf_fwd(IrBsr),
+    case (not al_truthy(xa_be_x64_ir_has_exact_op_p(OutDead, [70, 11, 600]))) of
+        true ->
+            case al_truthy(xa_be_x64_ir_has_exact_op_p(OutDead, [70, 0, 600])) of
+                true ->
+                    case al_truthy(xa_be_x64_ir_has_exact_op_p(OutLive, [70, 11, 600])) of
+                        true ->
+                            case al_truthy(xa_be_x64_ir_has_exact_op_p(OutLive, [70, 0, 600])) of
+                                true ->
+                                    xa_be_x64_ir_has_exact_op_p(OutBsr, [70, 11, 600]);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
     end.
 
 %% Fixnum-guard R1 preservation, sete-narrow refusal, and `xa-be-x64-fix-ext-jcc` stripped-frame xt tests; returns

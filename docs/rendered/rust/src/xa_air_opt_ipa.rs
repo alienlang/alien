@@ -4080,8 +4080,7 @@ fn xa_be_x64_ovf_collect_defs(xs: Val, defs: Val) -> Val {
 }
 
 /// True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
-// local
-fn xa_be_x64_r11_ext_clobber_p(tgt: Val, defs: Val) -> Val {
+pub fn xa_be_x64_r11_ext_clobber_p(tgt: Val, defs: Val) -> Val {
     (
         stringp(tgt) &&
         (
@@ -4611,7 +4610,7 @@ fn xa_be_x64_tc_ovf_find_slots(xs: Val, ref_lbls: Val, wr_cnt: Val, bad_slot: Va
 
 /// Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
 // local
-fn xa_be_x64_tc_ovf_rewrite(xs: Val, slot_m: Val, defs: Val, acc: Val) -> Val {
+fn xa_be_x64_tc_ovf_rewrite(xs: Val, slot_m: Val, lbl_m: Val, defs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -4629,14 +4628,15 @@ fn xa_be_x64_tc_ovf_rewrite(xs: Val, slot_m: Val, defs: Val, acc: Val) -> Val {
                     ((nth(1, n1) == 5) && ((nth(3, n1) == 11) && slot_m.contains_key(nth(2, n1))))
                 )
             })) &&
-            al_truthy(&(xa_be_x64_r11_dead_at_p(tail(r1), defs)))) {
-            xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, defs, acc)
+            (al_truthy(&(xa_be_x64_r11_dead_at_p(tail(r1), defs))) ||
+                al_truthy(&(xa_be_x64_r11_dead_cfg_p(tail(r1), lbl_m, defs))))) {
+            xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, lbl_m, defs, acc)
         } else if ((op == 3) && (nth(1, ins) == 5) && slot_m.contains_key(nth(2, ins))) {
-            xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, acc)
+            xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, acc)
         } else if ((op == 2) && (nth(2, ins) == 5) && slot_m.contains_key(nth(3, ins))) {
-            xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, cons(vec![70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
+            xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, cons(vec![70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
         } else {
-            xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, cons(ins, acc))
+            xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, cons(ins, acc))
         }
     }
 }
@@ -4659,7 +4659,7 @@ pub fn xa_be_x64_tc_ovf_leaf_fwd(ir: Val) -> Val {
                 if (slot_m.len() == 0) {
                     ir
                 } else {
-                    xa_be_x64_tc_ovf_rewrite(ir, slot_m, defs, None)
+                    xa_be_x64_tc_ovf_rewrite(ir, slot_m, xa_be_x64_tc_ovf_lbl_tails(ir), defs, None)
                 }
             }
         }
