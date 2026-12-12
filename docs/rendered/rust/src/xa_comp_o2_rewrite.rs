@@ -3090,15 +3090,20 @@ fn xa_air_r1_find_k(k: i64, np: i64, j: i64, edges: Val, def_m: Val) -> Val {
 }
 
 // local
-fn xa_air_r1_find_phi_pair(j: i64, np: i64, edges: Val, def_m: Val) -> Val {
+fn xa_air_r1_find_phi_pair(j: i64, np: i64, ps: Val, insts: Vec<Val>, edges: Val, def_m: Val) -> Val {
     if (j >= np) {
         None
     } else {
-        let hit = xa_air_r1_find_k(0, np, j, edges, def_m);
+        let pjn = xa_air_v_dst_name(nth(j, ps));
+        let hit = if al_truthy(&(xa_air_r1_pinned_uses_var_p(insts, 0, insts.len(), pjn))) {
+            None
+        } else {
+            xa_air_r1_find_k(0, np, j, edges, def_m)
+        };
         if (!hit.is_none()) {
             vec![j, head(hit), tail(hit)]
         } else {
-            xa_air_r1_find_phi_pair(al_wrap((j + 1)), np, edges, def_m)
+            xa_air_r1_find_phi_pair(al_wrap((j + 1)), np, ps, insts, edges, def_m)
         }
     }
 }
@@ -3166,7 +3171,7 @@ fn xa_air_r1_dedup_scan(blocks: Vec<Val>, b: i64, nb: i64, in_m: Val, def_m: Val
             al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "loop-header")))) {
             xa_air_r1_dedup_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt)
         } else {
-            let hit = xa_air_r1_find_phi_pair(0, np, es, def_m);
+            let hit = xa_air_r1_find_phi_pair(0, np, ps, xa_air_blk_insts(blk), es, def_m);
             if hit.is_none() {
                 xa_air_r1_dedup_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt)
             } else {
@@ -3449,17 +3454,15 @@ fn xa_air_r1_lh_buse_insts(insts: Vec<Val>, i: i64, n: i64, bmap: Val, is_cold: 
         let hit = xa_air_sbb_ops_uses_any_p(as_, bmap);
         if (!al_truthy(&(hit))) {
             xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, bc)
+        } else if ((op == "l.sar") &&
+            (xa_list_len(as_) == 2) &&
+            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) &&
+            (xa_air_v_op_arg1(nth(1, as_)) == 3)) {
+            xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, al_wrap((sc + 1)), bc)
+        } else if (al_truthy(&(xa_air_s3_cmp_op_p(op))) || (op == "l.and") || al_truthy(&(is_cold))) {
+            xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, bc)
         } else {
-            if ((op == "l.sar") &&
-                (xa_list_len(as_) == 2) &&
-                al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) &&
-                (xa_air_v_op_arg1(nth(1, as_)) == 3)) {
-                xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, al_wrap((sc + 1)), bc)
-            } else if (al_truthy(&(xa_air_s3_cmp_op_p(op))) || (op == "l.and") || al_truthy(&(is_cold))) {
-                xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, bc)
-            } else {
-                xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, al_wrap((bc + 1)))
-            }
+            xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, al_wrap((bc + 1)))
         }
     }
 }
@@ -3644,6 +3647,7 @@ fn xa_air_r1_lh_splice_ex(il0: Val, ex: Val, tm: Val) -> Val {
         if (pairp(lds) &&
             tail(lds).is_none() &&
             (xa_air_v_dst_type(head(lds)).to_string() == "b1") &&
+            (!al_truthy(&(xa_air_r1_pinned_inst_p(last)))) &&
             pairp(tas) &&
             al_eq(xa_air_v_op_tag(head(tas)), sym("var")) &&
             (xa_air_v_op_arg1(head(tas)) == xa_air_v_dst_name(head(lds))) &&
@@ -3953,7 +3957,7 @@ fn xa_air_r1_lh_set(blocks: Vec<Val>, b: i64, nb: i64, m: Val) -> Val {
 /// Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
 /// non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
 // local
-fn xa_air_r1_sbr_scan(insts: Vec<Val>, i: i64, b: i64, lm: Val, um: Val, idom: Val, lh_m: Val, vt: Val, nb: i64, taken: Val, sink_m: Val, csub_m: Val, kept: Val, chg: Val) -> Val {
+fn xa_air_r1_sbr_scan(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, lm: Val, um: Val, idom: Val, lh_m: Val, vt: Val, nb: i64, taken: Val, sink_m: Val, csub_m: Val, kept: Val, chg: Val) -> Val {
     if (i < 0) {
         vec![xa_air_list_to_vec(kept), taken, sink_m, csub_m, chg]
     } else {
@@ -3975,8 +3979,9 @@ fn xa_air_r1_sbr_scan(insts: Vec<Val>, i: i64, b: i64, lm: Val, um: Val, idom: V
             (!lca.is_none()) &&
             (!(lca == b)) &&
             al_truthy(&(xa_air_r1_dom_p(b, lca, idom, nb))) &&
-            al_truthy(&(xa_air_r1_no_lh_path_p(lca, b, idom, lh_m, nb)))) {
-            xa_air_r1_sbr_scan(insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, map_put(sink_m, lca, cons(ins, sink_m.get(lca))), csub_m, kept, true)
+            al_truthy(&(xa_air_r1_no_lh_path_p(lca, b, idom, lh_m, nb))) &&
+            (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, lca, dn)))))) {
+            xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, map_put(sink_m, lca, cons(ins, sink_m.get(lca))), csub_m, kept, true)
         } else if (al_truthy(&(can)) &&
             lh_m.contains_key(b) &&
             (op == "l.shl") &&
@@ -3991,7 +3996,14 @@ fn xa_air_r1_sbr_scan(insts: Vec<Val>, i: i64, b: i64, lm: Val, um: Val, idom: V
                                         if al_truthy(&(xa_air_r1_dom_p(b, head(us), idom, nb))) {
                                             if al_truthy(&(xa_air_r1_dom_p(b, head(tail(us)), idom, nb))) {
                                                 if al_truthy(&(xa_air_r1_no_lh_path_p(head(us), b, idom, lh_m, nb))) {
-                                                    xa_air_r1_no_lh_path_p(head(tail(us)), b, idom, lh_m, nb)
+                                                    if al_truthy(&(xa_air_r1_no_lh_path_p(head(tail(us)), b, idom, lh_m, nb))) {
+                                                        (
+                                                            (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, head(us), dn))))) &&
+                                                            (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, head(tail(us)), dn)))))
+                                                        )
+                                                    } else {
+                                                        None
+                                                    }
                                                 } else {
                                                     None
                                                 }
@@ -4035,9 +4047,9 @@ fn xa_air_r1_sbr_scan(insts: Vec<Val>, i: i64, b: i64, lm: Val, um: Val, idom: V
             let sm1 = map_put(sink_m, t0, cons(ins, sink_m.get(t0)));
             let sm2 = map_put(sm1, t1, cons(ins2, sm1.get(t1)));
             let cs1 = map_put(csub_m, t1, map_put((if csub_m.contains_key(t1) { csub_m.get(t1) } else { HashMap::new() }), dn, vec![sym("var"), dn2]));
-            xa_air_r1_sbr_scan(insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, map_put(taken, dn2, true), sm2, cs1, kept, true)
+            xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, map_put(taken, dn2, true), sm2, cs1, kept, true)
         } else {
-            xa_air_r1_sbr_scan(insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, cons(ins, kept), chg)
+            xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, cons(ins, kept), chg)
         }
     }
 }
@@ -4049,7 +4061,7 @@ fn xa_air_r1_sbr_blks(blocks: Vec<Val>, b: i64, nb: i64, lm: Val, um: Val, idom:
     } else {
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
-        let r = xa_air_r1_sbr_scan(insts, al_wrap((insts.len() - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, None, None);
+        let r = xa_air_r1_sbr_scan(blocks, insts, al_wrap((insts.len() - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, None, None);
         let ed1 = if al_truthy(&(nth(4, r))) {
             map_put(edits, b, xa_air_mk_blk(
                 b,

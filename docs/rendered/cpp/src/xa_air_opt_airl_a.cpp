@@ -6596,7 +6596,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto r0 = xa_air_uiv_emit_pre(
     al_cons(al_sym("pre-val"), init_op),
     al_cat("uivi_", iv),
-    al_reverse(xa_air_opt_gvn_prefix(pinsts, int64_t{0}, al_len(pinsts), nullptr))
+    xa_air_opt_gvn_prefix(pinsts, int64_t{0}, al_len(pinsts), nullptr)
   );
   const auto init_u = al_head(r0);
   const auto r1 = xa_air_uiv_emit_pre(step_src, al_cat("uivs_", iv), al_tail(r0));
