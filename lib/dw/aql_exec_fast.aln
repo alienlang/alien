@@ -33,6 +33,7 @@
     dw-fast-q6-mul2-slice
     dw-fast-fold-q6-partials
     dw-fast-direct-stripes-cs
+    dw-fast-col-is-strdict-p
     dw-fast-f64-range-m1m-slice
     dw-fast-col-nonnull-p
     D2Q1Plan D2Q1Acc d2q1acc-cnt d2q1acc-stax
@@ -1425,6 +1426,22 @@
   ;; Shared NULL-freedom check (zone maps and validity bitmaps) for the vec and par executors' non-NULL fast paths.
   (def dw-fast-col-nonnull-p ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64)) -> bool
     (col-nonnull-all-st sts ci si ns))
+
+  ;; Shared physical ChunkStrDict check across every chunk of every stripe (guards against ChunkStrView produced by
+  ;; join projection while retaining logical DwStrDict schema type).
+  (def- chunks-is-strdict-p ((chs (pvec c/DwChunk)) (ci i64) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((match (pvec-ref (c/dwchunk-cols (pvec-ref chs i)) ci) ((c/ChunkStrDict _ _ _) t) (_ nil))
+       (chunks-is-strdict-p chs ci (fx+ i 1) n))
+      (t nil)))
+
+  (def dw-fast-col-is-strdict-p ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64)) -> bool
+    (cond
+      ((fx>= si ns) t)
+      ((let ((chs (c/dwstripe-chunks (pvec-ref sts si)))) (chunks-is-strdict-p chs ci 0 (pvec-len chs)))
+       (dw-fast-col-is-strdict-p sts ci (fx+ si 1) ns))
+      (t nil)))
 
   (def- col-is-int-nn ((tbl c/DwTable) (ci i64)) -> bool
     (let ((sc (c/dwtable-schema tbl)))
