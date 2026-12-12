@@ -5965,7 +5965,17 @@ function xaAirOptLvUnbox1aParam(fn, fx, lp, hps, k) {
     const rbOk = (
       (rb < 0n)
         ? true
-        : xaAirOptLicmTagP(xaAirBlkAttrs(al_vec_ref(blocks, al_vec_ref(lp, 0n))), "lv-bce-fh")
+        : (
+          al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(al_vec_ref(blocks, al_vec_ref(lp, 0n))), "lv-bce-fh"))
+            ? xaAirOptLvClosedOrTrapP(
+              al_vec_ref(lp, 2n),
+              al_vec_ref(lp, 0n),
+              al_vec_ref(lp, 1n),
+              blocks,
+              al_vec_ref(fx, 1n)
+            )
+            : null
+        )
     );
     const ok = (
       (!(lds === null))
@@ -6054,23 +6064,23 @@ function xaAirOptLvUnbox1aBlks(blocks, b, nb, info, acc) {
   }
 }
 
-/** Count `(l.select _ rnm cnm)` / `(l.select _ cnm rnm)` uses of `rnm` feeding proven caches in `cmap` inside `lp`. */
+/** Count `(l.select c rnm cnm)` uses of `rnm = box(fv)` matching `unm`'s update in `lset`. */
 // local
 /** @param {bigint} b @param {bigint} nb @param {bigint} cnt */
-function xaAirOptLv1bSelCnt(blocks, b, nb, rnm, cset, lset, cnt) {
+function xaAirOptLv1bSelCnt(blocks, b, nb, rnm, fv, lset, fx, cnt) {
   if ((b >= nb)) {
     return cnt;
   } else {
     const iv = xaAirBlkInsts(al_vec_ref(blocks, b));
-    const c1 = xaAirOptLv1bSelI(iv, 0n, al_len(iv), rnm, cset, lset, cnt);
-    return xaAirOptLv1bSelCnt(blocks, al_wrap((b + 1n)), nb, rnm, cset, lset, c1);
+    const c1 = xaAirOptLv1bSelI(iv, 0n, al_len(iv), rnm, fv, lset, fx, cnt);
+    return xaAirOptLv1bSelCnt(blocks, al_wrap((b + 1n)), nb, rnm, fv, lset, fx, c1);
   }
 }
 
-/** Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and arms are `(rnm, c in cset)`. */
+/** Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and whose condition/value match `unm`'s latch arg. */
 // local
 /** @param {bigint} i @param {bigint} n @param {bigint} cnt */
-function xaAirOptLv1bSelI(iv, i, n, rnm, cset, lset, cnt) {
+function xaAirOptLv1bSelI(iv, i, n, rnm, fv, lset, fx, cnt) {
   if ((i >= n)) {
     return cnt;
   } else {
@@ -6078,72 +6088,64 @@ function xaAirOptLv1bSelI(iv, i, n, rnm, cset, lset, cnt) {
     const ds = xaAirInstDsts(ins);
     const as = xaAirInstArgs(ins);
     const dn = ((pairp(ds) && (tail(ds) === null)) ? nth(0n, head(ds)) : null);
-    const hit = (
-      (!(dn === null))
-        ? (
-          lset.has(dn)
-            ? (
-              al_equal(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.select")
-                ? (
-                  (xaListLen(as) === 3n)
-                    ? (
-                      (!(al_equal(nth(1n, as), nth(2n, as))))
-                        ? al_or(
-                          (
-                            al_equal(nth(1n, as), [sym("var"), rnm])
-                              ? (al_truthy(xaAirOptLicmVarP(nth(2n, as))) ? al_bool(cset.has(nth(1n, nth(2n, as)))) : null)
-                              : null
-                          ),
-                          () => (
-                            al_equal(nth(2n, as), [sym("var"), rnm])
-                              ? (al_truthy(xaAirOptLicmVarP(nth(1n, as))) ? al_bool(cset.has(nth(1n, nth(1n, as)))) : null)
-                              : null
-                          )
-                        )
-                        : null
-                    )
-                    : null
-                )
-                : null
-            )
-            : null
-        )
+    const ent = (
+      ((!(dn === null)) &&
+        lset.has(dn) &&
+        al_equal(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.select") &&
+        (xaListLen(as) === 3n))
+        ? (lset.get(dn) ?? null)
         : null
     );
-    return xaAirOptLv1bSelI(iv, al_wrap((i + 1n)), n, rnm, cset, lset, (al_truthy(hit) ? al_wrap((cnt + 1n)) : cnt));
+    const rt = (
+      pairp(ent) &&
+      (al_equal(nth(1n, as), [sym("var"), rnm]) && al_equal(nth(2n, as), [sym("var"), nth(0n, ent)]))
+    );
+    const rf = (
+      pairp(ent) &&
+      (al_equal(nth(2n, as), [sym("var"), rnm]) && al_equal(nth(1n, as), [sym("var"), nth(0n, ent)]))
+    );
+    const hit = (
+      al_truthy((al_truthy(rt) ? rt : rf))
+        ? xaAirOptLvCacheSelMatchP(nth(0n, as), rt, fv, nth(1n, ent), nth(2n, ent), fx)
+        : null
+    );
+    return xaAirOptLv1bSelI(iv, al_wrap((i + 1n)), n, rnm, fv, lset, fx, (al_truthy(hit) ? al_wrap((cnt + 1n)) : cnt));
   }
 }
 
-/** Build `(cset . lset)` of proven cache param names and their latch arg var names (when single-use). */
+/** Build map `lnm -> (cnm unm ula)` of single-use cache latch vars whose cache param `cnm` has only 3 total uses. */
 // local
-function xaAirOptLv1bSets(cks, hps, lp, blocks, nb, cset, lset) {
+function xaAirOptLv1bSets(cks, cm, hps, lp, blocks, nb, lset) {
   if ((cks === null)) {
-    return cons(cset, lset);
+    return lset;
   } else {
     const ci = head(cks);
     const cnm = nth(0n, nth(ci, hps));
+    const ui = (cm.get(ci) ?? null);
     const la = nth(ci, al_vec_ref(lp, 6n));
     const lnm = (al_truthy(xaAirOptLicmVarP(la)) ? nth(1n, la) : null);
     const l1 = (
-      ((!(lnm === null)) && (xaAirOptLvVarUses(blocks, 0n, nb, la, 0n) === 1n))
-        ? mapPut(lset, lnm, true)
+      ((!(lnm === null)) &&
+        (xaAirOptLvVarUses(blocks, 0n, nb, la, 0n) === 1n) &&
+        (xaAirOptLvVarUses(blocks, 0n, nb, [sym("var"), cnm], 0n) === 3n))
+        ? mapPut(lset, lnm, [cnm, nth(0n, nth(ui, hps)), nth(ui, al_vec_ref(lp, 6n))])
         : lset
     );
-    return xaAirOptLv1bSets(tail(cks), hps, lp, blocks, nb, mapPut(cset, cnm, true), l1);
+    return xaAirOptLv1bSets(tail(cks), cm, hps, lp, blocks, nb, l1);
   }
 }
 
 /** Try Pattern 1B lazy-cache `l.alloc` elimination on body blocks `bids` of loop `lp`: returns rewritten `fn` or nil. */
 // local
-function xaAirOptLvUnbox1bBids(bids, fn, fx, lp, cset, lset) {
+function xaAirOptLvUnbox1bBids(bids, fn, fx, lp, lset) {
   if ((bids === null)) {
     return null;
   } else {
     const bid = head(bids);
     const blk = al_vec_ref(al_vec_ref(fx, 0n), bid);
-    const hit = xaAirOptLvUnbox1bScan(xaAirBlkInsts(blk), 0n, al_len(xaAirBlkInsts(blk)), lp, fx, cset, lset);
+    const hit = xaAirOptLvUnbox1bScan(xaAirBlkInsts(blk), 0n, al_len(xaAirBlkInsts(blk)), lp, fx, lset);
     if ((hit === null)) {
-      return xaAirOptLvUnbox1bBids(tail(bids), fn, fx, lp, cset, lset);
+      return xaAirOptLvUnbox1bBids(tail(bids), fn, fx, lp, lset);
     } else {
       const pnm = nth(0n, hit);
       const rnm = nth(1n, hit);
@@ -6163,10 +6165,10 @@ function xaAirOptLvUnbox1bBids(bids, fn, fx, lp, cset, lset) {
   }
 }
 
-/** Find a fresh `f64` box `rnm` in `iv[i..n)` used only in cache-update `l.select`s: `(list pnm rnm)` or nil. */
+/** Find a fresh `f64` box `rnm` in `iv[i..n)` used only in a matching cache-update `l.select`: `(list pnm rnm)` or nil. */
 // local
 /** @param {bigint} i @param {bigint} n */
-function xaAirOptLvUnbox1bScan(iv, i, n, lp, fx, cset, lset) {
+function xaAirOptLvUnbox1bScan(iv, i, n, lp, fx, lset) {
   if ((i >= n)) {
     return null;
   } else {
@@ -6181,13 +6183,13 @@ function xaAirOptLvUnbox1bScan(iv, i, n, lp, fx, cset, lset) {
     const blocks = al_vec_ref(fx, 0n);
     const nb = al_len(blocks);
     const tu = ((bt === null) ? 0n : xaAirOptLvVarUses(blocks, 0n, nb, [sym("var"), rnm], 0n));
-    const su = ((tu > 0n) ? xaAirOptLv1bSelCnt(blocks, 0n, nb, rnm, cset, lset, 0n) : -1n);
+    const su = ((tu === 1n) ? xaAirOptLv1bSelCnt(blocks, 0n, nb, rnm, nth(1n, bt), lset, fx, 0n) : -1n);
     if (((tu === 1n) &&
       (tu === su) &&
       al_truthy(xaAirOptLvFactsCleanP(blocks, 0n, nb, mapPut(mapPut(new Map(), nth(0n, bt), true), rnm, true))))) {
       return [nth(0n, bt), rnm];
     } else {
-      return xaAirOptLvUnbox1bScan(iv, al_wrap((i + 1n)), n, lp, fx, cset, lset);
+      return xaAirOptLvUnbox1bScan(iv, al_wrap((i + 1n)), n, lp, fx, lset);
     }
   }
 }
@@ -6243,15 +6245,15 @@ function xaAirOptLvUnboxHdrs(hdrs, fn, fx) {
       return r1;
     } else {
       const cm = ((lp === null) ? new Map() : xaAirOptLvMvCacheMap(lp, iv, fx));
-      const cs = (
+      const lset = (
         (al_len(cm) === 0n)
           ? null
-          : xaAirOptLv1bSets(mapKeys(cm), hps, lp, al_vec_ref(fx, 0n), al_len(al_vec_ref(fx, 0n)), new Map(), new Map())
+          : xaAirOptLv1bSets(mapKeys(cm), cm, hps, lp, al_vec_ref(fx, 0n), al_len(al_vec_ref(fx, 0n)), new Map())
       );
       const r2 = (
-        (cs === null)
+        ((lset === null) || (al_len(lset) === 0n))
           ? null
-          : xaAirOptLvUnbox1bBids(al_vec_ref(lp, 2n), fn, fx, lp, head(cs), tail(cs))
+          : xaAirOptLvUnbox1bBids(al_vec_ref(lp, 2n), fn, fx, lp, lset)
       );
       if ((!(r2 === null))) {
         return r2;

@@ -6037,7 +6037,11 @@ fn xa_air_opt_lv_unbox_1a_param(fn_: Val, fx: Val, lp: Val, hps: Val, k: i64) ->
         let rb_ok = if (rb < 0) {
             true
         } else {
-            xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, lp[0])), "lv-bce-fh")
+            if al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, lp[0])), "lv-bce-fh"))) {
+                xa_air_opt_lv_closed_or_trap_p(lp[2], lp[0], lp[1], blocks, fx[1])
+            } else {
+                None
+            }
         };
         let ok = if (!lds.is_none()) {
             if (lds.len() > 0) {
@@ -6109,21 +6113,21 @@ fn xa_air_opt_lv_unbox_1a_blks(blocks: Val, b: i64, nb: i64, info: Val, acc: Val
     }
 }
 
-/// Count `(l.select _ rnm cnm)` / `(l.select _ cnm rnm)` uses of `rnm` feeding proven caches in `cmap` inside `lp`.
+/// Count `(l.select c rnm cnm)` uses of `rnm = box(fv)` matching `unm`'s update in `lset`.
 // local
-fn xa_air_opt_lv_1b_sel_cnt(blocks: Val, b: i64, nb: i64, rnm: Val, cset: Val, lset: Val, cnt: i64) -> Val {
+fn xa_air_opt_lv_1b_sel_cnt(blocks: Val, b: i64, nb: i64, rnm: Val, fv: Val, lset: Val, fx: Val, cnt: i64) -> Val {
     if (b >= nb) {
         cnt
     } else {
         let iv = xa_air_blk_insts(al_vec_ref(blocks, b));
-        let c1 = xa_air_opt_lv_1b_sel_i(iv, 0, iv.len(), rnm, cset, lset, cnt);
-        xa_air_opt_lv_1b_sel_cnt(blocks, al_wrap((b + 1)), nb, rnm, cset, lset, c1)
+        let c1 = xa_air_opt_lv_1b_sel_i(iv, 0, iv.len(), rnm, fv, lset, fx, cnt);
+        xa_air_opt_lv_1b_sel_cnt(blocks, al_wrap((b + 1)), nb, rnm, fv, lset, fx, c1)
     }
 }
 
-/// Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and arms are `(rnm, c in cset)`.
+/// Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and whose condition/value match `unm`'s latch arg.
 // local
-fn xa_air_opt_lv_1b_sel_i(iv: Val, i: i64, n: i64, rnm: Val, cset: Val, lset: Val, cnt: i64) -> Val {
+fn xa_air_opt_lv_1b_sel_i(iv: Val, i: i64, n: i64, rnm: Val, fv: Val, lset: Val, fx: Val, cnt: i64) -> Val {
     if (i >= n) {
         cnt
     } else {
@@ -6131,80 +6135,64 @@ fn xa_air_opt_lv_1b_sel_i(iv: Val, i: i64, n: i64, rnm: Val, cset: Val, lset: Va
         let ds = xa_air_inst_dsts(ins);
         let as_ = xa_air_inst_args(ins);
         let dn = (if (pairp(ds) && tail(ds).is_none()) { nth(0, head(ds)) } else { None });
-        let hit = if (!dn.is_none()) {
-            if lset.contains_key(dn) {
-                if (xa_air_opt_licm_opstr(xa_air_inst_op(ins)) == "l.select") {
-                    if (xa_list_len(as_) == 3) {
-                        if (!(nth(1, as_) == nth(2, as_))) {
-                            al_or(
-                                if (nth(1, as_) == vec![sym("var"), rnm]) {
-                                    if al_truthy(&(xa_air_opt_licm_var_p(nth(2, as_)))) {
-                                        cset.contains_key(nth(1, nth(2, as_)))
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                },
-                                || if (nth(2, as_) == vec![sym("var"), rnm]) {
-                                    if al_truthy(&(xa_air_opt_licm_var_p(nth(1, as_)))) {
-                                        cset.contains_key(nth(1, nth(1, as_)))
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            )
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+        let ent = if ((!dn.is_none()) &&
+                lset.contains_key(dn) &&
+                (xa_air_opt_licm_opstr(xa_air_inst_op(ins)) == "l.select") &&
+                (xa_list_len(as_) == 3)) {
+            lset.get(dn)
         } else {
             None
         };
-        xa_air_opt_lv_1b_sel_i(iv, al_wrap((i + 1)), n, rnm, cset, lset, (if al_truthy(&(hit)) { al_wrap((cnt + 1)) } else { cnt }))
+        let rt = (
+            pairp(ent) &&
+            ((nth(1, as_) == vec![sym("var"), rnm]) && (nth(2, as_) == vec![sym("var"), nth(0, ent)]))
+        );
+        let rf = (
+            pairp(ent) &&
+            ((nth(2, as_) == vec![sym("var"), rnm]) && (nth(1, as_) == vec![sym("var"), nth(0, ent)]))
+        );
+        let hit = if al_truthy(&((if al_truthy(&(rt)) { rt } else { rf }))) {
+            xa_air_opt_lv_cache_sel_match_p(nth(0, as_), rt, fv, nth(1, ent), nth(2, ent), fx)
+        } else {
+            None
+        };
+        xa_air_opt_lv_1b_sel_i(iv, al_wrap((i + 1)), n, rnm, fv, lset, fx, (if al_truthy(&(hit)) { al_wrap((cnt + 1)) } else { cnt }))
     }
 }
 
-/// Build `(cset . lset)` of proven cache param names and their latch arg var names (when single-use).
+/// Build map `lnm -> (cnm unm ula)` of single-use cache latch vars whose cache param `cnm` has only 3 total uses.
 // local
-fn xa_air_opt_lv_1b_sets(cks: Val, hps: Val, lp: Val, blocks: Val, nb: Val, cset: Val, lset: Val) -> Val {
+fn xa_air_opt_lv_1b_sets(cks: Val, cm: Val, hps: Val, lp: Val, blocks: Val, nb: Val, lset: Val) -> Val {
     if cks.is_none() {
-        cons(cset, lset)
+        lset
     } else {
         let ci = head(cks);
         let cnm = nth(0, nth(ci, hps));
+        let ui = cm.get(ci);
         let la = nth(ci, lp[6]);
         let lnm = (if al_truthy(&(xa_air_opt_licm_var_p(la))) { nth(1, la) } else { None });
-        let l1 = if ((!lnm.is_none()) && (xa_air_opt_lv_var_uses(blocks, 0, nb, la, 0) == 1)) {
-            map_put(lset, lnm, true)
+        let l1 = if ((!lnm.is_none()) &&
+                (xa_air_opt_lv_var_uses(blocks, 0, nb, la, 0) == 1) &&
+                (xa_air_opt_lv_var_uses(blocks, 0, nb, vec![sym("var"), cnm], 0) == 3)) {
+            map_put(lset, lnm, vec![cnm, nth(0, nth(ui, hps)), nth(ui, lp[6])])
         } else {
             lset
         };
-        xa_air_opt_lv_1b_sets(tail(cks), hps, lp, blocks, nb, map_put(cset, cnm, true), l1)
+        xa_air_opt_lv_1b_sets(tail(cks), cm, hps, lp, blocks, nb, l1)
     }
 }
 
 /// Try Pattern 1B lazy-cache `l.alloc` elimination on body blocks `bids` of loop `lp`: returns rewritten `fn` or nil.
 // local
-fn xa_air_opt_lv_unbox_1b_bids(bids: Val, fn_: Val, fx: Val, lp: Val, cset: Val, lset: Val) -> Val {
+fn xa_air_opt_lv_unbox_1b_bids(bids: Val, fn_: Val, fx: Val, lp: Val, lset: Val) -> Val {
     if bids.is_none() {
         None
     } else {
         let bid = head(bids);
         let blk = al_vec_ref(fx[0], bid);
-        let hit = xa_air_opt_lv_unbox_1b_scan(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), lp, fx, cset, lset);
+        let hit = xa_air_opt_lv_unbox_1b_scan(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), lp, fx, lset);
         if hit.is_none() {
-            xa_air_opt_lv_unbox_1b_bids(tail(bids), fn_, fx, lp, cset, lset)
+            xa_air_opt_lv_unbox_1b_bids(tail(bids), fn_, fx, lp, lset)
         } else {
             let pnm = nth(0, hit);
             let rnm = nth(1, hit);
@@ -6224,9 +6212,9 @@ fn xa_air_opt_lv_unbox_1b_bids(bids: Val, fn_: Val, fx: Val, lp: Val, cset: Val,
     }
 }
 
-/// Find a fresh `f64` box `rnm` in `iv[i..n)` used only in cache-update `l.select`s: `(list pnm rnm)` or nil.
+/// Find a fresh `f64` box `rnm` in `iv[i..n)` used only in a matching cache-update `l.select`: `(list pnm rnm)` or nil.
 // local
-fn xa_air_opt_lv_unbox_1b_scan(iv: Val, i: i64, n: i64, lp: Val, fx: Val, cset: Val, lset: Val) -> Val {
+fn xa_air_opt_lv_unbox_1b_scan(iv: Val, i: i64, n: i64, lp: Val, fx: Val, lset: Val) -> Val {
     if (i >= n) {
         None
     } else {
@@ -6241,13 +6229,17 @@ fn xa_air_opt_lv_unbox_1b_scan(iv: Val, i: i64, n: i64, lp: Val, fx: Val, cset: 
         let blocks = fx[0];
         let nb = blocks.len();
         let tu = (if bt.is_none() { 0 } else { xa_air_opt_lv_var_uses(blocks, 0, nb, vec![sym("var"), rnm], 0) });
-        let su = (if (tu > 0) { xa_air_opt_lv_1b_sel_cnt(blocks, 0, nb, rnm, cset, lset, 0) } else { -1 });
+        let su = if (tu == 1) {
+            xa_air_opt_lv_1b_sel_cnt(blocks, 0, nb, rnm, nth(1, bt), lset, fx, 0)
+        } else {
+            -1
+        };
         if ((tu == 1) &&
             (tu == su) &&
             al_truthy(&(xa_air_opt_lv_facts_clean_p(blocks, 0, nb, map_put(map_put(HashMap::new(), nth(0, bt), true), rnm, true))))) {
             vec![nth(0, bt), rnm]
         } else {
-            xa_air_opt_lv_unbox_1b_scan(iv, al_wrap((i + 1)), n, lp, fx, cset, lset)
+            xa_air_opt_lv_unbox_1b_scan(iv, al_wrap((i + 1)), n, lp, fx, lset)
         }
     }
 }
@@ -6308,15 +6300,15 @@ fn xa_air_opt_lv_unbox_hdrs(hdrs: Val, fn_: Val, fx: Val) -> Val {
             r1
         } else {
             let cm = (if lp.is_none() { HashMap::new() } else { xa_air_opt_lv_mv_cache_map(lp, iv, fx) });
-            let cs = if (cm.len() == 0) {
+            let lset = if (cm.len() == 0) {
                 None
             } else {
-                xa_air_opt_lv_1b_sets(map_keys(cm), hps, lp, fx[0], fx[0].len(), HashMap::new(), HashMap::new())
+                xa_air_opt_lv_1b_sets(map_keys(cm), cm, hps, lp, fx[0], fx[0].len(), HashMap::new())
             };
-            let r2 = if cs.is_none() {
+            let r2 = if (lset.is_none() || (lset.len() == 0)) {
                 None
             } else {
-                xa_air_opt_lv_unbox_1b_bids(lp[2], fn_, fx, lp, head(cs), tail(cs))
+                xa_air_opt_lv_unbox_1b_bids(lp[2], fn_, fx, lp, lset)
             };
             if (!r2.is_none()) {
                 r2

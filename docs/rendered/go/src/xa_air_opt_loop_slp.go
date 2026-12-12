@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5294,6 +5294,7 @@ func xaAirOptLvSelftest() any {
 				),
 				xaAirOptLicmStCheck(xaAirOptLvStUnforceOk(m, "lv_mw2"), "lv-mw2-unforce"),
 				xaAirOptLicmStCheck(xaAirOptLvStMbceOk(), "lv-mbce-merged-latch-ovf-tramp"),
+				xaAirOptLicmStCheck(xaAirOptLvStCacheOk(), "lv-cache-cond-soundness"),
 			},
 			xaAirOptBwSelftest(),
 		)
@@ -6421,5 +6422,110 @@ func xaAirOptLvTryF64Red(fn any, fx any, lp any, iv any) any {
 			}
 		}
 	}
+}
+
+// True when a cache `l.select` with condition `cond-op` and new/nil on true arm iff `arm-t` matches `ula` of `unm`.
+func xaAirOptLvCacheSelMatchP(condOp any, armT any, fvOrNil any, unm any, ula any, fx any) any {
+	uop := xaAirOptLoopDefOp(ula, fx)
+	uas := xaAirOptLoopDefArgs(ula, fx)
+	uv := []any{alSym("var"), unm}
+	if (alEqual(uop, "l.select") && (xaListLen(uas) == 3) && alEqual(nth(0, uas), condOp)) {
+		if alTruthy(armT) {
+			return (alEqual(nth(2, uas), uv) && ((fvOrNil == nil) || alEqual(nth(1, uas), fvOrNil)))
+		} else {
+			return (alEqual(nth(1, uas), uv) && ((fvOrNil == nil) || alEqual(nth(2, uas), fvOrNil)))
+		}
+	} else if ((alEqual(uop, "l.fmin") || alEqual(uop, "l.fmax")) &&
+		(xaListLen(uas) == 2) &&
+		alEqual(nth(1, uas), uv) &&
+		((fvOrNil == nil) || alEqual(nth(0, uas), fvOrNil)) &&
+		alEqual(xaAirOptLoopDefOp(condOp, fx), "l.fcmp")) {
+		fa := xaAirOptLoopDefArgs(condOp, fx)
+		cc := func() any { if ((xaListLen(fa) == 3) && pairp(nth(0, fa)) && alEq(alHead(nth(0, fa)), alSym("imm-sym"))) { return alStr(nth(1, nth(0, fa))) }; return nil }()
+		vop := func() any { if alEqual(uop, "l.fmin") { return "v.min" }; return "v.max" }()
+		return ((alEqual(cc, "olt") || alEqual(cc, "ogt")) &&
+			alEqual(xaAirOptLvMmDir(cc, nth(1, fa), nth(2, fa), nth(0, uas), uv, armT), alCons(vop, nil)))
+	} else {
+		return nil
+	}
+}
+
+// True when `la` resets cache `cnm` (3 total uses) to `nil` on the exact min/max update condition of `uidx`.
+func xaAirOptLvFmmCacheLaOkP(la any, cnm any, uidx int64, lp any, fx any) any {
+	blocks := alVecRef(fx, 0)
+	hps := xaAirBlkParams(alVecRef(blocks, alVecRef(lp, 0)))
+	as := func() any { if alEqual(xaAirOptLoopDefOp(la, fx), "l.select") { return xaAirOptLoopDefArgs(la, fx) }; return nil }()
+	cv := []any{alSym("var"), cnm}
+	nlT := ((xaListLen(as) == 3) &&
+		alEqual(nth(2, as), cv) &&
+		alEqual(xaAirOptLoopDefOp(nth(1, as), fx), "h.const") &&
+		alEqual(xaAirOptLoopDefArgs(nth(1, as), fx), []any{[]any{alSym("imm-nil")}}))
+	nlF := ((xaListLen(as) == 3) &&
+		alEqual(nth(1, as), cv) &&
+		alEqual(xaAirOptLoopDefOp(nth(2, as), fx), "h.const") &&
+		alEqual(xaAirOptLoopDefArgs(nth(2, as), fx), []any{[]any{alSym("imm-nil")}}))
+	return alAnd(
+		alOr(nlT, func() any { return nlF }),
+		func() any {
+			return alAnd(
+				(xaAirOptLvVarUses(blocks, 0, alLen(blocks), cv, 0) == 3),
+				func() any {
+					return xaAirOptLvCacheSelMatchP(
+						nth(0, as),
+						nlT,
+						nil,
+						nth(0, nth(uidx, hps)),
+						nth(uidx, alVecRef(lp, 6)),
+						fx,
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when every `(cidx . uidx)` pair in `cidxs` targets a matched accumulator `uidx` in `items`.
+func xaAirOptLvFmmCidxsOkP(cidxs any, items any) any {
+	return alOr(
+		(cidxs == nil),
+		func() any {
+			return alAnd(
+				xaAirOptLvFmmHasUidxP(alTail(alHead(cidxs)), items),
+				func() any {
+					return xaAirOptLvFmmCidxsOkP(alTail(cidxs), items)
+				},
+			)
+		},
+	)
+}
+
+// True when accumulator index `uidx` appears in Family 5 `items`.
+// local
+func xaAirOptLvFmmHasUidxP(uidx int64, items any) any {
+	return alAnd(
+		pairp(items),
+		func() any {
+			return alOr(
+				(nth(2, alHead(items)) == uidx),
+				func() any {
+					return xaAirOptLvFmmHasUidxP(uidx, alTail(items))
+				},
+			)
+		},
+	)
+}
+
+// Regression pin: mismatched nullable-val `l.select` updates must not be dropped by Pattern 1B or vectorized by Mode B / Family 5.
+// local
+func xaAirOptLvStCacheOk() any {
+	ex := "(block ex () (= (cb i64) (l.val.bits c)) (= (zn b1) (l.eq cb (i 7))) (br zn bx rt))(block bx () (= (bp ptr) (l.alloc (i 16) (i 4312))) (l.store (type f64) bp (i 8) u) (= (bt val) (l.tag bp (i 5))) (ret bt))(block rt () (ret c)))\n"
+	src := alCat("(air-module lv_cc (attrs privileged)\n", "  (func c1a ((v val ((kind f64-vec))) (n i64)) -> (val) (attrs (effects read write alloc move hp div) loop-opt) (block e ((v val ((kind f64-vec))) (n i64)) (= (u0 f64) (l.bitcast (type f64) (i 0))) (= (c0 val) (h.const nil)) (jump h (i 0) u0 c0)) (block h ((i i64) (u f64) (c val)) (attrs loop-header) (= (k b1) (l.lt i n)) (br k b ex)) (block b () (= (x f64) (l.loadx (type f64) v i (i 8) (i 11))) (= (k1 f64) (l.bitcast (type f64) (i 4636737291354636288))) (= (xp f64) (l.fadd x k1)) (= (p ptr) (l.alloc (i 16) (i 4312))) (l.store (type f64) p (i 8) xp) (= (bx val) (l.tag p (i 5))) (= (z0 f64) (l.bitcast (type f64) (i 0))) (= (ng b1) (l.fcmp (sym olt) x z0)) (= (c1 val) (l.select ng bx c)) (= (u1 f64) (l.fadd u x)) (= (i1 i64) (l.add i (i 1))) (jump h i1 u1 c1)) ", ex, "  (func c1b ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) -> (val) (attrs (effects read write alloc move hp div) loop-opt) (block e ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) (= (u0 f64) (l.load (type f64) a0 (i 3))) (= (w0 f64) (l.bitcast (type f64) (i 0))) (jump h (i 0) u0 w0 a0)) (block h ((i i64) (u f64) (w f64) (c val)) (attrs loop-header) (= (k b1) (l.lt i n)) (br k b ex)) (block b () (= (x f64) (l.loadx (type f64) a i (i 8) (i 11))) (= (y f64) (l.loadx (type f64) b i (i 8) (i 11))) (= (xy f64) (l.fmul x y)) (= (xx f64) (l.fmul x x)) (= (yy f64) (l.fmul y y)) (= (df f64) (l.fsub xx yy)) (= (u1 f64) (l.fadd u xy)) (= (w1 f64) (l.fadd w df)) (= (km f64) (l.bitcast (type f64) (i -4571364728013586432))) (= (cd b1) (l.fcmp (sym olt) x km)) (= (nl val) (h.const nil)) (= (c1 val) (l.select cd nl c)) (= (i1 i64) (l.add i (i 1))) (jump h i1 u1 w1 c1)) ", ex, "  (func c1c ((v val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) -> (val) (attrs (effects read write alloc move hp div) loop-opt) (block e ((v val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) (= (u0 f64) (l.load (type f64) a0 (i 3))) (jump h (i 0) u0 a0)) (block h ((i i64) (u f64) (c val)) (attrs loop-header) (= (k b1) (l.lt i n)) (br k b ex)) (block b () (= (x f64) (l.loadx (type f64) v i (i 8) (i 11))) (= (u1 f64) (l.fmin x u)) (= (km f64) (l.bitcast (type f64) (i -4571364728013586432))) (= (cd b1) (l.fcmp (sym olt) x km)) (= (nl val) (h.const nil)) (= (c1 val) (l.select cd nl c)) (= (i1 i64) (l.add i (i 1))) (jump h i1 u1 c1)) ", ex, ")\n")
+	pr := xaAirParseStr(src)
+	m := func() any { if alTruthy(xaAirErrP(pr)) { return nil }; return xaAirOptLoopMod(alTail(pr)) }()
+	return ((!(m == nil)) &&
+		(!(alHead(xaAirVerifyModOpts(m, true)) == nil)) &&
+		(xaAirOptLoopStN(m, "c1a", "l.alloc") >= 2) &&
+		(xaAirOptLoopStN(m, "c1b", "v.load") == 0) &&
+		(xaAirOptLoopStN(m, "c1c", "v.min") == 0))
 }
 

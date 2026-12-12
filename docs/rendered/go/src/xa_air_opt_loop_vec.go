@@ -4713,7 +4713,7 @@ func xaAirOptLvFmm2S2(la any, pn any, lp any, iv any, fx any) any {
 // local
 func xaAirOptLvFindFmm2All(hps any, k int64, step2P any, cmap any, lp any, iv any, fx any, ety any, items any, cidxs any) any {
 	if (hps == nil) {
-		if (pairp(items) && (xaListLen(items) <= 4)) {
+		if (pairp(items) && (xaListLen(items) <= 4) && alTruthy(xaAirOptLvFmmCidxsOkP(cidxs, items))) {
 			return []any{
 				ety,
 				reverse(items),
@@ -4737,7 +4737,7 @@ func xaAirOptLvFindFmm2All(hps any, k int64, step2P any, cmap any, lp any, iv an
 		la := nth(k, alVecRef(lp, 6))
 		if ((k == alVecRef(iv, 0)) || alEqual(la, []any{alSym("var"), pn})) {
 			return xaAirOptLvFindFmm2All(alTail(hps), alWrap((k + 1)), step2P, cmap, lp, iv, fx, ety, items, cidxs)
-		} else if (alHas(cmap, k) && alTruthy(xaAirOptLvFrCacheLaOkP(la, pn, fx))) {
+		} else if (alHas(cmap, k) && alTruthy(xaAirOptLvFmmCacheLaOkP(la, pn, alGet(cmap, k), lp, fx))) {
 			return xaAirOptLvFindFmm2All(
 				alTail(hps),
 				alWrap((k + 1)),
@@ -6765,21 +6765,12 @@ func xaAirOptLvFrScan(wl any, lds any, scs any, hasLd any, nops int64) any {
 	}
 }
 
-// True when latch arg `la` of cache param `cnm` only keeps `cnm` or resets it to `nil` (directly or via `l.select`).
+// True when latch arg `la` unconditionally resets cache param `cnm` to `nil` and `cnm` has no in-loop uses (2 exit uses).
 func xaAirOptLvFrCacheLaOkP(la any, cnm any, fx any) any {
-	op := xaAirOptLoopDefOp(la, fx)
-	as := xaAirOptLoopDefArgs(la, fx)
-	cv := []any{alSym("var"), cnm}
-	return (alEqual(la, cv) ||
-		(alEqual(op, "h.const") && alEqual(as, []any{[]any{alSym("imm-nil")}})) ||
-		(alEqual(op, "l.select") &&
-			(xaListLen(as) == 3) &&
-			((alEqual(nth(2, as), cv) &&
-					alEqual(xaAirOptLoopDefOp(nth(1, as), fx), "h.const") &&
-					alEqual(xaAirOptLoopDefArgs(nth(1, as), fx), []any{[]any{alSym("imm-nil")}})) ||
-				(alEqual(nth(1, as), cv) &&
-					alEqual(xaAirOptLoopDefOp(nth(2, as), fx), "h.const") &&
-					alEqual(xaAirOptLoopDefArgs(nth(2, as), fx), []any{[]any{alSym("imm-nil")}})))))
+	blocks := alVecRef(fx, 0)
+	return (alEqual(xaAirOptLoopDefOp(la, fx), "h.const") &&
+		alEqual(xaAirOptLoopDefArgs(la, fx), []any{[]any{alSym("imm-nil")}}) &&
+		(xaAirOptLvVarUses(blocks, 0, alLen(blocks), []any{alSym("var"), cnm}, 0) == 2))
 }
 
 // Classify header params `hps[k..]`: returns `(accs . cidxs)` when every param is IV, invariant, proven cache, or `f64` acc.
