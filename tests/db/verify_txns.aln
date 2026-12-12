@@ -68,7 +68,7 @@
 
 ;; Pure AlienGraph edge count transition proving O(1) edge_count stays non-negative without fix61 overflow.
 (def graph-edge-count-step ((cnt i64 (and (>= cnt 0) (<= cnt 1000000000000000000)))
-                            (is-add i64) (already-present i64)) -> (i64 (and (>= result 0) (<= result (+ cnt 1))))
+                            (is-add i64) (already-present i64)) -> (i64 (and (>= result 0) (>= (+ cnt 1) result)))
   (cond
     ((= is-add 1) (if (= already-present 1) cnt (+ cnt 1)))
     ((and (= already-present 1) (> cnt 0)) (- cnt 1))
