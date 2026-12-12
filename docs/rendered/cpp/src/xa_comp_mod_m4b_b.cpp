@@ -4602,10 +4602,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       (nb >= int64_t{1}),
       [&]() -> AlVal {
         return al_and(
-          xa_air_pwf_ptw_no_self_call_p(blks, int64_t{0}, nb, nm),
+          (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "h-final")))),
           [&]() -> AlVal {
-            return ((!(al_has(xa_air_fn_blkidx(fn), "ptwc_pre0"))) &&
-              (!al_truthy(xa_air_pwf_ptw_has_ptwc_p(al_map_keys(xa_air_fn_valtbl(fn))))));
+            return al_and(
+              xa_air_pwf_ptw_no_self_call_p(blks, int64_t{0}, nb, nm),
+              [&]() -> AlVal {
+                return ((!(al_has(xa_air_fn_blkidx(fn), "ptwc_pre0"))) &&
+                  (!al_truthy(xa_air_pwf_ptw_has_ptwc_p(al_map_keys(xa_air_fn_valtbl(fn))))));
+              }
+            );
           }
         );
       }
