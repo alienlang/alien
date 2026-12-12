@@ -2297,8 +2297,10 @@ function xaBeWasmCompactSpecs() {
         ["__wasm_chk8", ["i64"], ["i32"], [126n], [127n]],
         ["__wasm_chk16", ["i64"], ["i32"], [126n], [127n]],
         ["__wasm_chk16_off", ["i64", "i64"], ["i32"], [126n, 126n], [127n]],
-        ["__wasm_pro", ["i32", "i32", "i32"], ["i32"], [127n, 127n, 127n], [127n]],
-        ["__wasm_pro_ng", ["i32", "i32", "i32"], ["i32"], [127n, 127n, 127n], [127n]],
+        ["__wasm_pro", ["i32", "i32"], ["i32"], [127n, 127n], [127n]],
+        ["__wasm_pro_ng", ["i32", "i32"], ["i32"], [127n, 127n], [127n]],
+        ["__wasm_pro_v", ["i32", "i32"], null, [127n, 127n], null],
+        ["__wasm_pro_v_ng", ["i32", "i32"], null, [127n, 127n], null],
         ["__wasm_pro0", null, null, null, null],
         ["__wasm_pro0_ng", null, null, null, null],
         ["__wasm_epi", null, null, null, null],
@@ -2503,18 +2505,16 @@ function xaBeWasmSt64KBody(off, mc) {
   ];
 }
 
-/** Body of an outlined shadow-stack frame prologue `(tot: i32, rb: i32, n: i32) -> i32` returning `tsb`. */
-function xaBeWasmProBody(ng, mc) {
+/** Body of an outlined shadow-stack frame prologue `(rb: i32, n: i32) -> i32` (or void when `void-p`) computing `tot = rb + 8*(n+2)`. */
+function xaBeWasmProBody(ng, voidP, mc) {
   const lim = (al_truthy(ng) ? xaBeWasmShadowLoMc(mc) : xaBeWasmShadowSoftMc(mc));
   const err = (
     (al_truthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) === null))
       ? "rt_wasm_stack_trap"
       : "rt_sb_stack_err"
   );
-  return [
-    [126n, 127n, 127n, 127n],
-    xaBeWasmAsm(null, gget(xaBeWasmGSsp()), lget(0n), op(173n), op(125n), ltee(3n), i64(lim), op(83n), trapIf(err, mc), lget(3n), op(167n), lget(1n), op(106n), ltee(4n), lget(2n), i32(3n), op(116n), ltee(5n), op(106n), ltee(6n), gget(xaBeWasmGFp()), mem(55n, 3n, 8n), lget(6n), lget(2n), op(173n), mem(55n, 3n, 0n), xaBeWasmProZeroSlots(4n, 2n, 5n), lget(6n), i32(8n), op(106n), op(173n), gset(xaBeWasmGFp()), lget(3n), gset(xaBeWasmGSsp()), xaBeWasmSetTsbOpt(4n, mc), lget(4n))
-  ];
+  const core = xaBeWasmAsm(null, gget(xaBeWasmGSsp()), lget(1n), i32(3n), op(116n), ltee(4n), lget(0n), op(106n), i32(16n), op(106n), op(173n), op(125n), ltee(2n), i64(lim), op(83n), trapIf(err, mc), lget(2n), op(167n), lget(0n), op(106n), ltee(3n), lget(4n), op(106n), ltee(5n), gget(xaBeWasmGFp()), mem(55n, 3n, 8n), lget(5n), lget(1n), op(173n), mem(55n, 3n, 0n), xaBeWasmProZeroSlots(3n, 1n, 4n), lget(5n), i32(8n), op(106n), op(173n), gset(xaBeWasmGFp()), lget(2n), gset(xaBeWasmGSsp()), xaBeWasmSetTsbOpt(3n, mc));
+  return [[126n, 127n, 127n, 127n], (al_truthy(voidP) ? core : xaObjWasmLocalGet(3n, core))];
 }
 
 /** Body of an outlined 16-byte shadow-stack frame prologue `() -> ()` (strictly for framed N=0, R=0, tot=16 fns). */
@@ -2533,22 +2533,12 @@ function xaBeWasmPro0Body(ng, mc) {
 
 /** Bodies of outlined memory, shadow-frame, and bump-allocator helper stubs. */
 function xaBeWasmCompactStubBody(nm, mc) {
-  return xaBeWasmStrCase(nm, "__wasm_ld64"(xaBeWasmLd64KBody(0n, mc)), "__wasm_ld64_o"([null, xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), rcall(xaBeWasmFidx("__wasm_ld64", mc), mc))]), "__wasm_ld64_m5"(xaBeWasmLd64KBody(-5n, mc)), "__wasm_ld64_3"(xaBeWasmLd64KBody(3n, mc)), "__wasm_ld64_6"(xaBeWasmLd64KBody(6n, mc)), "__wasm_ld64_7"(xaBeWasmLd64KBody(7n, mc)), "__wasm_ld64_8"(xaBeWasmLd64KBody(8n, mc)), "__wasm_ld64_11"(xaBeWasmLd64KBody(11n, mc)), "__wasm_ld64_14"(xaBeWasmLd64KBody(14n, mc)), "__wasm_ld64_15"(xaBeWasmLd64KBody(15n, mc)), "__wasm_ld64_16"(xaBeWasmLd64KBody(16n, mc)), "__wasm_ld64_19"(xaBeWasmLd64KBody(19n, mc)), "__wasm_ld64_24"(xaBeWasmLd64KBody(24n, mc)), "__wasm_ld64_27"(xaBeWasmLd64KBody(27n, mc)), "__wasm_ld8"([null, xaBeWasmAsm(null, lget(0n), callFn("__wasm_chk1", mc), mem(48n, 0n, 0n))]), "__wasm_ld8_o"([null, xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), callFn("__wasm_chk1", mc), mem(48n, 0n, 0n))]), "__wasm_st8"([null, xaBeWasmAsm(null, lget(0n), callFn("__wasm_chk1", mc), lget(1n), mem(60n, 0n, 0n))]), "__wasm_st8_o"(
-    [
-      null,
-      xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), callFn("__wasm_chk1", mc), lget(2n), mem(60n, 0n, 0n))
-    ]
-  ), "__wasm_st64"(xaBeWasmSt64KBody(0n, mc)), "__wasm_st64_o"(
-    [
-      null,
-      xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), lget(2n), rcall(xaBeWasmFidx("__wasm_st64", mc), mc))
-    ]
-  ), "__wasm_st64_8"(xaBeWasmSt64KBody(8n, mc)), "__wasm_st64_16"(xaBeWasmSt64KBody(16n, mc)), "__wasm_st64_24"(xaBeWasmSt64KBody(24n, mc)), "__wasm_st64_32"(xaBeWasmSt64KBody(32n, mc)), "__wasm_chk1"(xaBeWasmChkBody(1n, mc)), "__wasm_chk2"(xaBeWasmChkBody(2n, mc)), "__wasm_chk4"(xaBeWasmChkBody(4n, mc)), "__wasm_chk8"(xaBeWasmChkBody(8n, mc)), "__wasm_chk16"(xaBeWasmChkBody(16n, mc)), "__wasm_chk16_off"(
+  return xaBeWasmStrCase(nm, "__wasm_ld64"(xaBeWasmLd64KBody(0n, mc)), "__wasm_ld64_o"(xaBeWasmLdOBody(8n, 41n, 3n, mc)), "__wasm_ld64_m5"(xaBeWasmLd64KBody(-5n, mc)), "__wasm_ld64_3"(xaBeWasmLd64KBody(3n, mc)), "__wasm_ld64_6"(xaBeWasmLd64KBody(6n, mc)), "__wasm_ld64_7"(xaBeWasmLd64KBody(7n, mc)), "__wasm_ld64_8"(xaBeWasmLd64KBody(8n, mc)), "__wasm_ld64_11"(xaBeWasmLd64KBody(11n, mc)), "__wasm_ld64_14"(xaBeWasmLd64KBody(14n, mc)), "__wasm_ld64_15"(xaBeWasmLd64KBody(15n, mc)), "__wasm_ld64_16"(xaBeWasmLd64KBody(16n, mc)), "__wasm_ld64_19"(xaBeWasmLd64KBody(19n, mc)), "__wasm_ld64_24"(xaBeWasmLd64KBody(24n, mc)), "__wasm_ld64_27"(xaBeWasmLd64KBody(27n, mc)), "__wasm_ld8"(xaBeWasmLdKBody(0n, 1n, 48n, 0n, mc)), "__wasm_ld8_o"(xaBeWasmLdOBody(1n, 48n, 0n, mc)), "__wasm_st8"(xaBeWasmStKBody(0n, 1n, 60n, 0n, mc)), "__wasm_st8_o"(xaBeWasmStOBody(1n, 60n, 0n, mc)), "__wasm_st64"(xaBeWasmSt64KBody(0n, mc)), "__wasm_st64_o"(xaBeWasmStOBody(8n, 55n, 3n, mc)), "__wasm_st64_8"(xaBeWasmSt64KBody(8n, mc)), "__wasm_st64_16"(xaBeWasmSt64KBody(16n, mc)), "__wasm_st64_24"(xaBeWasmSt64KBody(24n, mc)), "__wasm_st64_32"(xaBeWasmSt64KBody(32n, mc)), "__wasm_chk1"(xaBeWasmChkBody(1n, mc)), "__wasm_chk2"(xaBeWasmChkBody(2n, mc)), "__wasm_chk4"(xaBeWasmChkBody(4n, mc)), "__wasm_chk8"(xaBeWasmChkBody(8n, mc)), "__wasm_chk16"(xaBeWasmChkBody(16n, mc)), "__wasm_chk16_off"(
     [
       null,
       xaBeWasmAsm(null, lget(0n), lget(1n), op(125n), gget(xaBeWasmGLim(16n)), op(86n), trapIf("rt_wasm_oob_trap", mc), lget(0n), op(167n))
     ]
-  ), "__wasm_pro"(xaBeWasmProBody(null, mc)), "__wasm_pro_ng"(xaBeWasmProBody(true, mc)), "__wasm_pro0"(xaBeWasmPro0Body(null, mc)), "__wasm_pro0_ng"(xaBeWasmPro0Body(true, mc)), "__wasm_epi"(
+  ), "__wasm_pro"(xaBeWasmProBody(null, null, mc)), "__wasm_pro_ng"(xaBeWasmProBody(true, null, mc)), "__wasm_pro_v"(xaBeWasmProBody(null, true, mc)), "__wasm_pro_v_ng"(xaBeWasmProBody(true, true, mc)), "__wasm_pro0"(xaBeWasmPro0Body(null, mc)), "__wasm_pro0_ng"(xaBeWasmPro0Body(true, mc)), "__wasm_epi"(
     [
       [126n, 127n],
       xaBeWasmAsm(null, gget(xaBeWasmGFp()), ltee(0n), op(167n), mem(41n, 3n, 0n), gset(xaBeWasmGFp()), lget(0n), i64(8n), op(124n), gset(xaBeWasmGSsp()), xaBeWasmSyncTsbOpt(1n, mc))

@@ -2350,6 +2350,8 @@ private func xaBeA64PeepPairAt(_ xs: Any?, _ fpOnly: Any?, _ x16Ok: Any?, _ x17O
                 return (r2, [p])
             } else if (!(fpOnly != nil) && (xaBeA64PeepPairCopy16(xs, x16Ok, x17Ok)) != nil) {
                 return xaBeA64PeepPairCopy16(xs, x16Ok, x17Ok)
+            } else if (!(fpOnly != nil) && (xaBeA64PairGap1Store(xs, x17Ok)) != nil) {
+                return xaBeA64PairGap1Store(xs, x17Ok)
             } else if (pairp(r2) && (xaBeA64PeepMidCandP(m0, i1)) != nil) {
                 return ((xaBeA64PeepPairOverOne(i0, m0, r1)) != nil ||
                     (pairp(r2.1) &&

@@ -439,8 +439,29 @@ pub fn xa_be_wasm_diet_stub_specs() -> Val {
         vec!["__wasm_st32_o", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
         vec!["__wasm_ld64_x8", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
         vec!["__wasm_st64_x8", vec!["i64", "i64", "i64", "i64"], None, vec![126, 126, 126, 126], None],
+        vec!["__wasm_ld64_x8_11", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
+        vec!["__wasm_st64_x8_11", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
         vec!["__wasm_ld32_x4", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
         vec!["__wasm_st32_x4", vec!["i64", "i64", "i64", "i64"], None, vec![126, 126, 126, 126], None],
+        vec!["__wasm_ld32_x4_11", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
+        vec!["__wasm_st32_x4_11", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
+        vec!["__wasm_ld8u", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_ld8u_o", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
+        vec!["__wasm_ld8_x1_14", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
+        vec!["__wasm_ld8u_x1_14", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
+        vec!["__wasm_ld8_x1_11", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
+        vec!["__wasm_ld8u_x1_11", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
+        vec!["__wasm_st8_x1_11", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
+        vec!["__wasm_st8_x1_19", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
+        vec!["__wasm_tag1_ne", vec!["i64"], vec!["i32"], vec![126], vec![127]],
+        vec!["__wasm_tag1_eq", vec!["i64"], vec!["i32"], vec![126], vec![127]],
+        vec!["__wasm_tag5_ne", vec!["i64"], vec!["i32"], vec![126], vec![127]],
+        vec!["__wasm_tag5_eq", vec!["i64"], vec!["i32"], vec![126], vec![127]],
+        vec!["__wasm_tag2_ne", vec!["i64"], vec!["i32"], vec![126], vec![127]],
+        vec!["__wasm_tag2_eq", vec!["i64"], vec!["i32"], vec![126], vec![127]],
+        vec!["__wasm_vec_wr", vec!["i64"], vec!["i64"], vec![126], vec![126]],
+        vec!["__wasm_shl3_ovf", vec!["i64"], vec!["i32", "i64"], vec![126], vec![127, 126]],
+        vec!["__wasm_shl3_ok", vec!["i64"], vec!["i32", "i64"], vec![126], vec![127, 126]],
         vec!["__wasm_sdiv", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
         vec!["__wasm_udiv", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
         vec!["__wasm_srem", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
@@ -484,7 +505,11 @@ pub fn xa_be_wasm_diet_stub_specs() -> Val {
         vec!["__wasm_w8", vec!["i64"], None, vec![126], None],
         vec!["__wasm_w9", vec!["i64"], None, vec![126], None],
         vec!["__wasm_w10", vec!["i64"], None, vec![126], None],
-        vec!["__wasm_w11", vec!["i64"], None, vec![126], None]
+        vec!["__wasm_w11", vec!["i64"], None, vec![126], None],
+        vec!["__wasm_w12", vec!["i64"], None, vec![126], None],
+        vec!["__wasm_w13", vec!["i64"], None, vec![126], None],
+        vec!["__wasm_w14", vec!["i64"], None, vec![126], None],
+        vec!["__wasm_w15", vec!["i64"], None, vec![126], None]
     ]
 }
 
@@ -596,6 +621,10 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
         "__wasm_w9"(xa_be_wasm_wslot_body(9)),
         "__wasm_w10"(xa_be_wasm_wslot_body(10)),
         "__wasm_w11"(xa_be_wasm_wslot_body(11)),
+        "__wasm_w12"(xa_be_wasm_wslot_body(12)),
+        "__wasm_w13"(xa_be_wasm_wslot_body(13)),
+        "__wasm_w14"(xa_be_wasm_wslot_body(14)),
+        "__wasm_w15"(xa_be_wasm_wslot_body(15)),
         "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(None, mc)),
         "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(true, mc)),
         "__wasm_epi_ssp"(
@@ -612,86 +641,35 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
                 xa_be_wasm_asm(None, gget(xa_be_wasm_g_ssp()), i64(384), op(124), gset(xa_be_wasm_g_ssp()))
             ]
         ),
-        "__wasm_ld32"(vec![None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk4", mc), mem(52, 2, 0))]),
-        "__wasm_ld32_o"(
-            vec![
-                None,
-                xa_be_wasm_asm(None, lget(0), lget(1), op(124), call_fn("__wasm_chk4", mc), mem(52, 2, 0))
-            ]
-        ),
-        "__wasm_st32"(vec![None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk4", mc), lget(1), mem(62, 2, 0))]),
-        "__wasm_st32_o"(
-            vec![
-                None,
-                xa_be_wasm_asm(None, lget(0), lget(1), op(124), call_fn("__wasm_chk4", mc), lget(2), mem(62, 2, 0))
-            ]
-        ),
-        "__wasm_ld64_x8"(
-            vec![
-                None,
-                xa_be_wasm_asm(
-                    None,
-                    lget(0),
-                    lget(1),
-                    i64(3),
-                    op(134),
-                    op(124),
-                    lget(2),
-                    op(124),
-                    rcall(xa_be_wasm_fidx("__wasm_ld64", mc), mc)
-                )
-            ]
-        ),
-        "__wasm_st64_x8"(
-            vec![
-                None,
-                xa_be_wasm_asm(
-                    None,
-                    lget(0),
-                    lget(1),
-                    i64(3),
-                    op(134),
-                    op(124),
-                    lget(2),
-                    op(124),
-                    lget(3),
-                    rcall(xa_be_wasm_fidx("__wasm_st64", mc), mc)
-                )
-            ]
-        ),
-        "__wasm_ld32_x4"(
-            vec![
-                None,
-                xa_be_wasm_asm(
-                    None,
-                    lget(0),
-                    lget(1),
-                    i64(2),
-                    op(134),
-                    op(124),
-                    lget(2),
-                    op(124),
-                    rcall(xa_be_wasm_fidx("__wasm_ld32", mc), mc)
-                )
-            ]
-        ),
-        "__wasm_st32_x4"(
-            vec![
-                None,
-                xa_be_wasm_asm(
-                    None,
-                    lget(0),
-                    lget(1),
-                    i64(2),
-                    op(134),
-                    op(124),
-                    lget(2),
-                    op(124),
-                    lget(3),
-                    rcall(xa_be_wasm_fidx("__wasm_st32", mc), mc)
-                )
-            ]
-        ),
+        "__wasm_ld32"(xa_be_wasm_ld_k_body(0, 4, 52, 2, mc)),
+        "__wasm_ld32_o"(xa_be_wasm_ld_o_body(4, 52, 2, mc)),
+        "__wasm_st32"(xa_be_wasm_st_k_body(0, 4, 62, 2, mc)),
+        "__wasm_st32_o"(xa_be_wasm_st_o_body(4, 62, 2, mc)),
+        "__wasm_ld64_x8"(xa_be_wasm_ldx_o_body(3, 8, 41, 3, mc)),
+        "__wasm_st64_x8"(xa_be_wasm_stx_o_body(3, 8, 55, 3, mc)),
+        "__wasm_ld64_x8_11"(xa_be_wasm_ldx_k_body(3, 11, 8, 41, 3, mc)),
+        "__wasm_st64_x8_11"(xa_be_wasm_stx_k_body(3, 11, 8, 55, 3, mc)),
+        "__wasm_ld32_x4"(xa_be_wasm_ldx_o_body(2, 4, 52, 2, mc)),
+        "__wasm_st32_x4"(xa_be_wasm_stx_o_body(2, 4, 62, 2, mc)),
+        "__wasm_ld32_x4_11"(xa_be_wasm_ldx_k_body(2, 11, 4, 52, 2, mc)),
+        "__wasm_st32_x4_11"(xa_be_wasm_stx_k_body(2, 11, 4, 62, 2, mc)),
+        "__wasm_ld8u"(xa_be_wasm_ld_k_body(0, 1, 49, 0, mc)),
+        "__wasm_ld8u_o"(xa_be_wasm_ld_o_body(1, 49, 0, mc)),
+        "__wasm_ld8_x1_14"(xa_be_wasm_ldx_k_body(0, 14, 1, 48, 0, mc)),
+        "__wasm_ld8u_x1_14"(xa_be_wasm_ldx_k_body(0, 14, 1, 49, 0, mc)),
+        "__wasm_ld8_x1_11"(xa_be_wasm_ldx_k_body(0, 11, 1, 48, 0, mc)),
+        "__wasm_ld8u_x1_11"(xa_be_wasm_ldx_k_body(0, 11, 1, 49, 0, mc)),
+        "__wasm_st8_x1_11"(xa_be_wasm_stx_k_body(0, 11, 1, 60, 0, mc)),
+        "__wasm_st8_x1_19"(xa_be_wasm_stx_k_body(0, 19, 1, 60, 0, mc)),
+        "__wasm_tag1_ne"(xa_be_wasm_tag_chk_body(1, 82)),
+        "__wasm_tag1_eq"(xa_be_wasm_tag_chk_body(1, 81)),
+        "__wasm_tag5_ne"(xa_be_wasm_tag_chk_body(5, 82)),
+        "__wasm_tag5_eq"(xa_be_wasm_tag_chk_body(5, 81)),
+        "__wasm_tag2_ne"(xa_be_wasm_tag_chk_body(2, 82)),
+        "__wasm_tag2_eq"(xa_be_wasm_tag_chk_body(2, 81)),
+        "__wasm_vec_wr"(xa_be_wasm_vec_wr_body(mc)),
+        "__wasm_shl3_ovf"(xa_be_wasm_shl3_chk_body(82)),
+        "__wasm_shl3_ok"(xa_be_wasm_shl3_chk_body(81)),
         "__wasm_udiv"(
             vec![
                 None,
@@ -956,7 +934,7 @@ pub fn xa_be_wasm_divrem_diet(ins: Val, kind: Val, fx: Val, mc: Val, acc: Val) -
     }
 }
 
-/// Compact `l.loadx` lowering using outlined `__wasm_ld64_x8` / `__wasm_ld32_x4` when scale matches 8 / 4.
+/// Compact `l.loadx` lowering using outlined single-level indexed stubs (`_11`/`_14` fixed-offset and general).
 pub fn xa_be_wasm_emit_loadx_diet(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let args = xa_air_inst_args(ins);
     let ty = xa_be_wasm_imm_type(args);
@@ -969,39 +947,36 @@ pub fn xa_be_wasm_emit_loadx_diet(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let scale = nth(2, rest);
     let off = (if (xa_list_len(rest) >= 4) { nth(3, rest) } else { vec![sym("imm-i"), 0] });
     let sk = (if al_eq(xa_air_v_op_tag(scale), sym("imm-i")) { xa_air_v_op_arg1(scale) } else { 0 });
-    let x8_info = if ((sk == 8) && (xa_be_wasm_mem_vt(mty) == 126) && (xa_be_wasm_mem_width(mty) == 8)) {
-        xa_be_wasm_fn_info("__wasm_ld64_x8", mc)
-    } else {
-        None
-    };
-    let x4_info = (if ((sk == 4) && (mty == "i32")) { xa_be_wasm_fn_info("__wasm_ld32_x4", mc) } else { None });
-    let stub = (if (!x8_info.is_none()) { x8_info } else { x4_info });
-    if (!stub.is_none()) {
+    let ok = (if al_eq(xa_air_v_op_tag(off), sym("imm-i")) { xa_air_v_op_arg1(off) } else { None });
+    let spec = xa_be_wasm_ldx_spec_stub(mty, sk, ok, mc);
+    let stub = (if (!spec.is_none()) { None } else { xa_be_wasm_ldx_gen_stub(mty, sk, mc) });
+    if (!spec.is_none()) {
+        let r0 = xa_be_wasm_op(nth(0, rest), 126, None, fx, mc, a0);
+        let r1 = xa_be_wasm_op(nth(1, rest), 126, None, fx, tail(r0), head(r0));
+        cons(xa_be_wasm_set_pre(dn, dsk, 126, fx, xa_obj_wasm_call(nth(0, spec), head(r1))), tail(r1))
+    } else if (!stub.is_none()) {
         let r0 = xa_be_wasm_op(nth(0, rest), 126, None, fx, mc, a0);
         let r1 = xa_be_wasm_op(nth(1, rest), 126, None, fx, tail(r0), head(r0));
         let r2 = xa_be_wasm_op(off, 126, None, fx, tail(r1), head(r1));
         cons(xa_be_wasm_set_pre(dn, dsk, 126, fx, xa_obj_wasm_call(nth(0, stub), head(r2))), tail(r2))
+    } else if (!((xa_be_wasm_fn_info("__wasm_chk8", mc)).is_none())) {
+        let r = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, a0);
+        cons(
+            xa_be_wasm_set_pre(dn, dsk, xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty(mty, head(r))),
+            tail(r)
+        )
     } else {
-        let chk_p = (!((xa_be_wasm_fn_info("__wasm_chk8", mc)).is_none()));
-        if al_truthy(&(chk_p)) {
-            let r = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, a0);
-            cons(
-                xa_be_wasm_set_pre(dn, dsk, xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty(mty, head(r))),
-                tail(r)
-            )
-        } else {
-            let r = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, a0);
-            cons(
-                xa_be_wasm_set_pre(
-                    dn,
-                    dsk,
-                    xa_be_wasm_mem_vt(mty),
-                    fx,
-                    xa_be_wasm_load_ty_o(mty, xa_be_wasm_moff(off), head(r))
-                ),
-                tail(r)
-            )
-        }
+        let r = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, a0);
+        cons(
+            xa_be_wasm_set_pre(
+                dn,
+                dsk,
+                xa_be_wasm_mem_vt(mty),
+                fx,
+                xa_be_wasm_load_ty_o(mty, xa_be_wasm_moff(off), head(r))
+            ),
+            tail(r)
+        )
     }
 }
 
@@ -1100,7 +1075,7 @@ pub fn xa_be_wasm_fcmp_diet(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     }
 }
 
-/// Compact `l.storex` lowering using outlined `__wasm_st64_x8` / `__wasm_st32_x4` when scale matches 8 / 4.
+/// Compact `l.storex` lowering using outlined single-level indexed stubs (`_11`/`_19` fixed-offset and general).
 pub fn xa_be_wasm_emit_storex_diet(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let args = xa_air_inst_args(ins);
     let ty = xa_be_wasm_imm_type(args);
@@ -1111,30 +1086,28 @@ pub fn xa_be_wasm_emit_storex_diet(ins: Val, fx: Val, mc: Val, acc: Val) -> Val 
     let off = (if (n >= 5) { nth(3, rest) } else { vec![sym("imm-i"), 0] });
     let mty = (if ty.is_none() { xa_be_wasm_opty(vop, fx) } else { ty });
     let sk = (if al_eq(xa_air_v_op_tag(scale), sym("imm-i")) { xa_air_v_op_arg1(scale) } else { 0 });
-    let x8_info = if ((sk == 8) && (xa_be_wasm_mem_vt(mty) == 126) && (xa_be_wasm_mem_width(mty) == 8)) {
-        xa_be_wasm_fn_info("__wasm_st64_x8", mc)
-    } else {
-        None
-    };
-    let x4_info = (if ((sk == 4) && (mty == "i32")) { xa_be_wasm_fn_info("__wasm_st32_x4", mc) } else { None });
-    let stub = (if (!x8_info.is_none()) { x8_info } else { x4_info });
-    if (!stub.is_none()) {
+    let ok = (if al_eq(xa_air_v_op_tag(off), sym("imm-i")) { xa_air_v_op_arg1(off) } else { None });
+    let spec = xa_be_wasm_stx_spec_stub(mty, sk, ok, mc);
+    let stub = (if (!spec.is_none()) { None } else { xa_be_wasm_stx_gen_stub(mty, sk, mc) });
+    if (!spec.is_none()) {
+        let r0 = xa_be_wasm_op(nth(0, rest), 126, None, fx, mc, acc);
+        let r1 = xa_be_wasm_op(nth(1, rest), 126, None, fx, tail(r0), head(r0));
+        let r2 = xa_be_wasm_op(vop, 126, None, fx, tail(r1), head(r1));
+        cons(xa_obj_wasm_call(nth(0, spec), head(r2)), tail(r2))
+    } else if (!stub.is_none()) {
         let r0 = xa_be_wasm_op(nth(0, rest), 126, None, fx, mc, acc);
         let r1 = xa_be_wasm_op(nth(1, rest), 126, None, fx, tail(r0), head(r0));
         let r2 = xa_be_wasm_op(off, 126, None, fx, tail(r1), head(r1));
         let r3 = xa_be_wasm_op(vop, 126, None, fx, tail(r2), head(r2));
         cons(xa_obj_wasm_call(nth(0, stub), head(r3)), tail(r3))
+    } else if (!((xa_be_wasm_fn_info("__wasm_chk8", mc)).is_none())) {
+        let r0 = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, acc);
+        let r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0));
+        cons(xa_be_wasm_store_ty(mty, head(r1)), tail(r1))
     } else {
-        let chk_p = (!((xa_be_wasm_fn_info("__wasm_chk8", mc)).is_none()));
-        if al_truthy(&(chk_p)) {
-            let r0 = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, acc);
-            let r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0));
-            cons(xa_be_wasm_store_ty(mty, head(r1)), tail(r1))
-        } else {
-            let r0 = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, acc);
-            let r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0));
-            cons(xa_be_wasm_store_ty_o(mty, xa_be_wasm_moff(off), head(r1)), tail(r1))
-        }
+        let r0 = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, acc);
+        let r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0));
+        cons(xa_be_wasm_store_ty_o(mty, xa_be_wasm_moff(off), head(r1)), tail(r1))
     }
 }
 

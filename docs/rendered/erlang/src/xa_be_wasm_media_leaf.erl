@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 152 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_be_wasm_media_leaf_rec/2, xa_be_wasm_diet_neg_selftest_cli/0, xa_be_wasm_gd_adt_slow_ok_p/13, xa_be_wasm_gd_pred_counts/4, xa_be_wasm_dm_load_jump/2, xa_be_wasm_dm_rt_jump/2, xa_be_wasm_gd_match2_blks/10, xa_be_wasm_diet_diamonds_fns/2, xa_be_wasm_gd_prune_merge/10, xa_be_wasm_lh_innermost_p/3, xa_be_wasm_lh_match_vpair/14, xa_be_wasm_lh_collect_all_blks/12, xa_be_wasm_lh_commit_v/9, xa_be_wasm_lh_plan_loop/24, xa_be_wasm_lh_merge_map/3, xa_be_wasm_ghoist_emit_guard/4, xa_be_wasm_scfg_emit_guarded_loop/13, xa_be_wasm_airl_fixture_cli/0, xa_be_wasm_slot_of/2, xa_be_wasm_slot_pre/3, xa_be_wasm_set_pre/5, xa_be_wasm_set_from_local/4, xa_be_wasm_edge_copy_opt/5, xa_be_wasm_post_color_peep/1, xa_be_wasm_peep_sleb/3, xa_be_wasm_peep_i64and_ne0/2, xa_be_wasm_peep_ext_z/2, xa_be_wasm_peep_if_br/2, xa_be_wasm_peep_brif0_br/4, xa_be_wasm_peep_dead_blocks/1, xa_be_wasm_mul_ovf_fast/4, xa_be_wasm_ovf_fast/5, xa_be_wasm_vlh_i64_ty_p/1, xa_be_wasm_vlh_plan/6, xa_be_wasm_vlh_emit_guard/4, xa_be_wasm_vmem_addr_unck/6, xa_be_wasm_vlh_merge_skip/3, xa_be_wasm_emit_vmem/7, xa_be_wasm_emit_slot_op/6, xa_be_wasm_f32_exact_bits/1]).
+-export([xa_be_wasm_media_leaf_rec/2, xa_be_wasm_diet_neg_selftest_cli/0, xa_be_wasm_gd_adt_slow_ok_p/13, xa_be_wasm_gd_pred_counts/4, xa_be_wasm_dm_load_jump/2, xa_be_wasm_dm_rt_jump/2, xa_be_wasm_gd_match2_blks/10, xa_be_wasm_diet_diamonds_fns/2, xa_be_wasm_gd_prune_merge/10, xa_be_wasm_lh_innermost_p/3, xa_be_wasm_lh_match_vpair/14, xa_be_wasm_lh_collect_all_blks/12, xa_be_wasm_lh_commit_v/9, xa_be_wasm_lh_plan_loop/24, xa_be_wasm_lh_merge_map/3, xa_be_wasm_ghoist_emit_guard/4, xa_be_wasm_scfg_emit_guarded_loop/13, xa_be_wasm_airl_fixture_cli/0, xa_be_wasm_slot_of/2, xa_be_wasm_slot_pre/3, xa_be_wasm_set_pre/5, xa_be_wasm_set_from_local/4, xa_be_wasm_edge_copy_opt/5, xa_be_wasm_post_color_peep/1, xa_be_wasm_peep_sleb/3, xa_be_wasm_peep_i64and_ne0/2, xa_be_wasm_peep_ext_z/2, xa_be_wasm_peep_if_br/3, xa_be_wasm_peep_brif0_br/4, xa_be_wasm_peep_dead_blocks/1, xa_be_wasm_mul_ovf_fast/4, xa_be_wasm_ovf_fast/5, xa_be_wasm_vlh_i64_ty_p/1, xa_be_wasm_vlh_plan/6, xa_be_wasm_vlh_emit_guard/4, xa_be_wasm_vmem_addr_unck/6, xa_be_wasm_vlh_merge_skip/3, xa_be_wasm_emit_vmem/7, xa_be_wasm_emit_slot_op/6, xa_be_wasm_f32_exact_bits/1]).
 
 %% Emit a 0xFD-prefixed SIMD128 memory instruction with `(align, offset)` memarg.
 % local
@@ -5193,17 +5193,23 @@ xa_be_wasm_slot_of(Name, Fx) ->
         false -> maps:get(Name, Srm, nil)
     end.
 
-%% Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk`.
+%% Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk` (omitted for `__wasm_w<k>`).
 xa_be_wasm_slot_pre(Sk, Fx, Acc) ->
-    case (Sk =:= nil orelse Sk =:= []) of
+    case ((Sk =:= nil orelse Sk =:= []) orelse (not al_null(xa_be_wasm_wslot_id(Sk, Fx)))) of
         true -> Acc;
         false -> xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), Acc)
     end.
 
-%% Store the top-of-stack value (valtype `from`) directly into pre-pushed slot `sk` or into its Wasm local.
+%% Store the top-of-stack value (valtype `from`) directly into slot `sk` (`__wasm_w<k>` or pre-pushed `$tsb`) or its local.
 xa_be_wasm_set_pre(Name, Sk, From, Fx, Acc) ->
     case (not (Sk =:= nil orelse Sk =:= [])) of
-        true -> xa_obj_wasm_mem(55, 3, al_wrap((8 * Sk)), xa_be_wasm_conv(From, 126, Acc));
+        true ->
+            Wf = xa_be_wasm_wslot_id(Sk, Fx),
+            A1 = xa_be_wasm_conv(From, 126, Acc),
+            case (not (Wf =:= nil orelse Wf =:= [])) of
+                true -> xa_obj_wasm_call(Wf, A1);
+                false -> xa_obj_wasm_mem(55, 3, al_wrap((8 * Sk)), A1)
+            end;
         false ->
             xa_obj_wasm_local_set(
                 xa_be_wasm_loc(Name, Fx),
@@ -5214,19 +5220,21 @@ xa_be_wasm_set_pre(Name, Sk, From, Fx, Acc) ->
 %% Store i64 value already held in Wasm local `src-loc` into destination `name` (direct slot store when slot-resident).
 xa_be_wasm_set_from_local(Name, SrcLoc, Fx, Acc) ->
     Sk = xa_be_wasm_slot_of(Name, Fx),
-    case (not (Sk =:= nil orelse Sk =:= [])) of
-        true ->
-            xa_obj_wasm_mem(
+    Wf = xa_be_wasm_wslot_id(Sk, Fx),
+    case (not (Wf =:= nil orelse Wf =:= [])) of
+        true -> xa_obj_wasm_call(Wf, xa_obj_wasm_local_get(SrcLoc, Acc));
+        false -> case (not (Sk =:= nil orelse Sk =:= [])) of
+            true -> xa_obj_wasm_mem(
                 55,
                 3,
                 al_wrap((8 * Sk)),
                 xa_obj_wasm_local_get(SrcLoc, xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), Acc))
             );
-        false ->
-            xa_obj_wasm_local_set(
+            false -> xa_obj_wasm_local_set(
                 xa_be_wasm_loc(Name, Fx),
                 xa_be_wasm_conv(126, xa_be_wasm_lvt(Name, Fx), xa_obj_wasm_local_get(SrcLoc, Acc))
             )
+        end
     end.
 
 %% Build set map `param-name -> t` of edge destination parameters.
@@ -5553,8 +5561,9 @@ xa_be_wasm_peep_ext_z(Rest, Acc) ->
         end
     end.
 
-%% Match `if 64; br L; end` -> `br_if (L - 1)` when `L >= 1` or `drop` when `L == 0`, preserving `(dbg src)` markers.
-xa_be_wasm_peep_if_br(Rest, Acc) ->
+%% Match `if 64; br L; end` -> splice `br_if 0` back onto input when `L == 1` (enabling `brif0-br` fusion),
+%% else `br_if (L - 1)` when `L >= 2` or `drop` when `L == 0`, preserving `(dbg src)` markers.
+xa_be_wasm_peep_if_br(Rest, PrevOp, Acc) ->
     case (not ((is_list(Rest) andalso Rest =/= []) andalso
         (not al_pairp(al_car(Rest))) andalso
         (al_car(Rest) =:= 64))) of
@@ -5572,8 +5581,11 @@ xa_be_wasm_peep_if_br(Rest, Acc) ->
                     case ((is_list(R2) andalso R2 =/= []) andalso (not al_pairp(al_car(R2))) andalso (al_car(R2) =:= 11)) of
                         true ->
                             case (Lvl =:= 0) of
-                                true -> [al_cdr(R2) | al_cons(26, al_cdr(Sk2))];
-                                false -> al_cons(al_cdr(R2), xa_obj_wasm_br_if(al_wrap((Lvl - 1)), al_cdr(Sk2)))
+                                true -> [al_cdr(R2), nil, al_cons(26, al_cdr(Sk2))];
+                                false -> case (Lvl =:= 1) of
+                                    true -> [[13 | al_cons(0, al_cdr(R2))], PrevOp, al_cdr(Sk2)];
+                                    false -> [al_cdr(R2), nil, xa_obj_wasm_br_if(al_wrap((Lvl - 1)), al_cdr(Sk2))]
+                                end
                             end;
                         false -> nil
                     end
