@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 152 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4811,6 +4811,36 @@ fn xav_a64_gc_step_gpr_alu(ins: Vec<Val>, st0: Vec<Val>) -> Vec<Val> {
     }
 }
 
+/// Step `csinc`/`csinv` for AArch64 R1-R4 GC-root verification: proves a GC-safe tagged result only when `r2` holds an
+/// exact tracked 48-bit constant whose transformed value (`v2 + 1` or `~v2`) passes `xav-a64-gc-const-tag-p` alongside tagged `r1`.
+// local
+fn xav_a64_gc_step_csop(op: Symbol, ins: Vec<Val>, st0: Vec<Val>) -> Vec<Val> {
+    let rd = xav_i1(ins);
+    let r1 = xav_i2(ins);
+    let r2 = xav_i3(ins);
+    if (!(al_truthy(&(fixnump(rd))) && al_truthy(&(fixnump(r1))) && al_truthy(&(fixnump(r2))))) {
+        st0
+    } else {
+        let cs = al_at(st0, 9);
+        let v2 = (if (r2 == 31) { 0 } else { (if cs.contains_key(r2) { cs.get(r2) } else { None }) });
+        let v2p = if (al_truthy(&(fixnump(v2))) && (v2 >= -140737488355328) && (v2 < 140737488355327)) {
+            (if al_eq(op, sym("csinc")) { al_wrap((v2 + 1)) } else { (v2 ^ -1) })
+        } else {
+            None
+        };
+        let r2_tag = (if al_truthy(&(fixnump(v2p))) { xav_a64_gc_const_tag_p(v2p) } else { None });
+        let r2_fx = (if al_truthy(&(fixnump(v2p))) { ((v2p & 7) == 0) } else { None });
+        let is_tag = (if al_truthy(&(xav_a64_gc_reg_tag_p(r1, al_at(st0, 4)))) { r2_tag } else { None });
+        let is_pf = (if al_truthy(&(xav_a64_gc_reg_pfix_p(r1, al_at(st0, 14)))) { r2_fx } else { None });
+        let is_nfx = if al_truthy(&(is_tag)) {
+            al_or(xav_a64_gc_reg_nfx_p(r1, al_at(st0, 5)), || (!al_truthy(&(r2_fx))))
+        } else {
+            None
+        };
+        xav_a64_gc_upd_gpr(st0, rd, is_tag, is_nfx, is_pf, None, None, 0, -2)
+    }
+}
+
 /// Step constant/move/select/immediate GPR updates for AArch64 R1-R4 value-kind verification.
 // local
 fn xav_a64_gc_step_gpr(ins: Vec<Val>, st0: Vec<Val>) -> Vec<Val> {
@@ -4954,6 +4984,8 @@ fn xav_a64_gc_step_gpr(ins: Vec<Val>, st0: Vec<Val>) -> Vec<Val> {
             };
             xav_a64_gc_upd_gpr(st0, rd, is_pf, None, is_pf, None, None, 0, -2)
         }
+    } else if (al_eq(op, sym("csinc")) || al_eq(op, sym("csinv"))) {
+        xav_a64_gc_step_csop(op, ins, st0)
     } else if al_eq(op, sym("adr-ldr-x")) {
         if al_truthy(&(fixnump(xav_i1(ins)))) {
             xav_a64_gc_upd_gpr(st0, xav_i1(ins), true, None, None, None, None, 0, -2)

@@ -3329,6 +3329,25 @@ function xavA64CspStepRaw(st: readonly unknown[], ins: readonly unknown[], j: bi
         return xavA64CspStepMem(st, ins, j, cx);
       }
     }
+    case sym("csinc"):
+    case sym("csinv"):
+    {
+      const a = xavA64CspGtok(st, xavI2(ins), null);
+      const b = xavA64CspGtok(st, xavI3(ins), null);
+      if ((pairp(b) &&
+        al_eq(head(b), sym("k")) &&
+        al_truthy(fixnump(tail(b))) &&
+        (tail(b) >= -140737488355328n) &&
+        (tail(b) < 140737488355327n))) {
+        return xavA64CspGset(st, d, xavA64CspCselTok(
+          a,
+          cons(sym("k"), (al_eq(op, sym("csinc")) ? al_wrap((tail(b) + 1n)) : (tail(b) ^ -1n))),
+          al_at(cx, 6n)
+        ));
+      } else {
+        return xavA64CspStepMem(st, ins, j, cx);
+      }
+    }
     case sym("orr-r-lsl"):
     case sym("add-r-lsl"):
     case sym("sub-r-lsl"):
