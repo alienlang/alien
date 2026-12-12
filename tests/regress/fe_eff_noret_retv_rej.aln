@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k
+;; `return-val` unwinds to a dynamic `catch-return` (`any`) and must not count as return position for `!e` escapes.
+
+;; Effectful callback with `!io`.
+(def do-io ((x i64)) -> i64 !io
+  (print x)
+  x)
+
+;; Attempts to escape effect-polymorphic `f` via `return-val` without `!dyn`.
+(def (leak !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) !e
+  (progn
+    (return-val f)
+    f))
+
+;; Entry calling `leak` inside `catch-return`.
+(def main () -> i64 !io
+  (let ((stolen (catch-return (leak do-io))))
+    (if (functionp stolen) 1 0)))
