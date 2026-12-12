@@ -3105,6 +3105,14 @@ xrt_mt_ml_jobs(Cfg) ->
             180
         ),
         xrt_cmd_job(
+            "leaf-cabi",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/leaf_cabi_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
             "export-c-zerocopy-cstr",
             "",
             xrt_aln_script(Repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", nil),
@@ -4243,6 +4251,48 @@ xrt_wave1_tool_jobs(Cfg, Repo, NeedCd, Wd, AugPath, ScriptPath, EnvS, IrvLog, Fm
             "alien-ir-verify --self-test",
             IrvLog,
             ["build/alien-ir-verify", "--self-test", "--jobs", "4"],
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "loop-bce-eq-ct-o2 (x64)",
+            "",
+            [
+                "build/alien-ir-verify",
+                "--compiler",
+                "build/alien-compiler",
+                "--file",
+                "tests/regress/loop_bce_eq_ct_o2.aln",
+                "--ct-check",
+                "ct-load-fold:0s",
+                "--ct-check",
+                "ct-load-fold-ne:0s",
+                "--ct-check",
+                "ct-load-fold-swap:0s"
+            ],
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "loop-bce-eq-ct-o2 (a64)",
+            "",
+            [
+                "build/alien-ir-verify",
+                "--arch",
+                "aarch64",
+                "--compiler",
+                "build/alien-compiler",
+                "--file",
+                "tests/regress/loop_bce_eq_ct_o2.aln",
+                "--ct-check",
+                "ct-load-fold:0s",
+                "--ct-check",
+                "ct-load-fold-ne:0s",
+                "--ct-check",
+                "ct-load-fold-swap:0s"
+            ],
             EnvS,
             Wd,
             nil

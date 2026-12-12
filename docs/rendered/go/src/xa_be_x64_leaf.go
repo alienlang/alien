@@ -1479,29 +1479,7 @@ func xaBeX64EmitExportCTrampsLoopOpt(exps any, libPfx any, td any, fnLblMap any,
 		d := alHead(exps)
 		flbl := xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap)
 		lir := func() any { if (idx == nil) { return nil }; return xaFfiCstrLeafOrScalar(d, flbl, fnLblMap, idx, td) }()
-		r15Gen := alAnd(
-			(lir == nil),
-			func() any {
-				return alAnd(
-					(!(td == nil)),
-					func() any {
-						return alAnd(xaTgtTcR15P(td), func() any { return (!alTruthy(xaTgtWin64AbiP(td))) })
-					},
-				)
-			},
-		)
-		tir := func() any {
-			if (lir == nil) {
-				g := xaBeX64EmitExportCTrampLblTdOpt(d, libPfx, flbl, td, outP)
-				if alTruthy(r15Gen) {
-					return xaBeX64LeafPatchR15Err(g, xaFfiExpCSym(d), 0, nil)
-				} else {
-					return g
-				}
-			} else {
-				return lir
-			}
-		}()
+		tir := func() any { if (lir == nil) { return xaBeX64EmitExportCTrampLblTdOpt(d, libPfx, flbl, td, outP) }; return lir }()
 		return xaBeX64EmitExportCTrampsLoopOpt(alTail(exps), libPfx, td, fnLblMap, idx, outP, alCons(tir, acc))
 	}
 }
