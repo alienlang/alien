@@ -69,9 +69,10 @@
 
 ;; Only execute located tools, including fixed paths that bypass interpreter wrappers.
 (def- locate ((tool str)) -> str (!fs-ro !exec)
-  (if (= (byte tool 0) 47)
-      (if (sh/exec-p tool) tool "")
-      (let ((p (sh/which tool))) (if (stringp p) p ""))))
+  (cond
+    ((equal tool "") "")
+    ((= (byte tool 0) 47) (if (sh/exec-p tool) tool ""))
+    (t (let ((p (sh/which tool))) (if (stringp p) p "")))))
 
 ;; List tools needed by the runner even if some optional comparison arms are absent.
 (def- needs ((tools (list str)) (ok bool)) -> bool (!io !fs-ro !exec)
@@ -114,9 +115,11 @@
           (t
            (let* ((common (list erl "+S" "1:1" "+SDcpu" "1" "+SDio" "1" "-noshell"))
                   (probe (s/split-ws (checked (append common (list "-eval" "io:format(\"~s ~p\", [erlang:system_info(otp_release), code:ensure_loaded(json) =:= {module,json}]), halt().")) "OTP probe")))
-                  (available (if (equal (cadr probe) "true") works (cdr works))))
+                  (otp-rel (if (pairp probe) (car probe) "unknown"))
+                  (has-json (and (pairp probe) (pairp (cdr probe)) (equal (cadr probe) "true")))
+                  (available (if has-json works (cdr works))))
              (checked (list "/usr/bin/env" "ERL_FLAGS=+S 1:1 +SDcpu 1 +SDio 1" erlc "-Werror" "-o" dir src) "Erlang build")
-             (make-arm "erlang" (append common (list "-pa" dir "-s" "baseline" "main" "-extra")) available "" (cat "OTP " (car probe))))))))
+             (make-arm "erlang" (append common (list "-pa" dir "-s" "baseline" "main" "-extra")) available "" (cat "OTP " otp-rel)))))))
 
 ;; Probe one optional library separately; a missing library is not a failed codec call.
 (def- c-codec-arm ((kind str) (works (list str)) (bin str)) -> Arm !exec
@@ -255,10 +258,13 @@
 
 ;; Parse GNU time's exact two-decimal seconds without binary-float rounding.
 (def- centiseconds ((text str)) -> i64
-  (let* ((p (s/split-char text 46)) (whole (s/parse-uint (car p))) (frac (s/parse-uint (cadr p))))
-    (if (and (= (len p) 2) (= (len (cadr p)) 2) (numberp whole) (numberp frac))
-        (+ (* 100 whole) frac)
-        (error (cat "invalid GNU time seconds: " text)))))
+  (let ((p (s/split-char text 46)))
+    (if (not (= (len p) 2))
+      (error (cat "invalid GNU time seconds: " text))
+      (let* ((whole (s/parse-uint (car p))) (frac-s (cadr p)) (frac (s/parse-uint frac-s)))
+        (if (and (= (len frac-s) 2) (numberp whole) (numberp frac))
+          (+ (* 100 whole) frac)
+          (error (cat "invalid GNU time seconds: " text)))))))
 
 ;; Use the libc adapter for microsecond CPU counters; keep GNU time as a no-compiler fallback.
 (def- timing-tool ((src str) (dir str)) -> str (!io !fs-ro !exec)
@@ -277,16 +283,18 @@
          (cmd (limit (append prefix (arm-argv a) (list w input))))
          (start (sys-time-ns)) (out (checked cmd (cat (arm-name a) "/" w " sample")))
          (elapsed (- (sys-time-ns) start))
-         (words (s/split-ws out)) (fields (s/split-ws (read-file stats)))
-         (wall (if gnu elapsed (s/parse-uint (car fields))))
-         (user (if gnu (* 10000 (centiseconds (cadr fields))) (s/parse-uint (cadr fields))))
-         (sys (if gnu (* 10000 (centiseconds (nth 2 fields))) (s/parse-uint (nth 2 fields))))
-         (rss (s/parse-uint (nth 3 fields))) (packed (s/parse-uint (cadr words))))
-    (if (and (= (length fields) 4) (= (length words) 2) (equal (car words) sig)
-             (numberp wall) (> wall 0) (numberp user) (numberp sys) (numberp rss) (> rss 0)
-             (numberp packed) (if (equal w "deflate") (> packed 0) (= packed 0)))
-        (make-sample wall (+ user sys) rss packed)
-        (error (cat (arm-name a) "/" w " invalid timing or checksum: " out " [" (s/trim (read-file stats)) "]")))))
+         (words (s/split-ws out)) (raw-stats (read-file stats)) (fields (s/split-ws raw-stats)))
+    (if (or (not (= (length fields) 4)) (not (= (length words) 2)))
+      (error (cat (arm-name a) "/" w " invalid timing or checksum: " out " [" (s/trim raw-stats) "]"))
+      (let* ((wall (if gnu elapsed (s/parse-uint (car fields))))
+             (user (if gnu (* 10000 (centiseconds (cadr fields))) (s/parse-uint (cadr fields))))
+             (sys (if gnu (* 10000 (centiseconds (nth 2 fields))) (s/parse-uint (nth 2 fields))))
+             (rss (s/parse-uint (nth 3 fields))) (packed (s/parse-uint (cadr words))))
+        (if (and (equal (car words) sig)
+                 (numberp wall) (> wall 0) (numberp user) (numberp sys) (numberp rss) (> rss 0)
+                 (numberp packed) (if (equal w "deflate") (> packed 0) (= packed 0)))
+          (make-sample wall (+ user sys) rss packed)
+          (error (cat (arm-name a) "/" w " invalid timing or checksum: " out " [" (s/trim raw-stats) "]")))))))
 
 ;; Gather timings without overlapping any measured programs.
 (def- round ((as (list Arm)) (w str) (input str) (stats str) (sig str) (timer str) (rows (map str any))) -> (map str any) (!io !fs-ro !exec)
@@ -371,7 +379,8 @@
   (cond
     ((null lines) "unknown")
     ((s/starts-with (car lines) key)
-     (s/trim (cadr (s/split-char (car lines) 58))))
+     (let ((parts (s/split-char (car lines) 58)))
+       (if (pairp (cdr parts)) (s/trim (cadr parts)) "unknown")))
     (t (proc-field (cdr lines) key))))
 
 ;; Run the prepared matrix serially and atomically publish only complete results.

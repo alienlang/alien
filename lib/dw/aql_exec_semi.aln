@@ -104,9 +104,11 @@
   ;; 1. Dense Key Bitsets (32 bits per fixnum word, shift + mask only)
   ;; ---------------------------------------------------------------------------
 
-  ;; Words needed for a span of keys (always >= 1 so empty sets stay indexable).
+  ;; Words needed for a span of keys (1 when empty, -1 on 61-bit fixnum wrap).
   (def- bs-words ((bmin i64) (bmax i64)) -> i64
-    (if (fx< bmax bmin) 1 (fx+ (fxshr (fx- bmax bmin) 5) 1)))
+    (if (fx< bmax bmin) 1
+      (let ((d (fx- bmax bmin)))
+        (if (fx< d 0) -1 (fx+ (fxshr d 5) 1)))))
 
   ;; True iff bit pos is set.
   (def- bs-hit ((ws i64-vec) (pos i64)) -> bool
@@ -189,19 +191,24 @@
       ((c/ChunkI32 d bm) (if (null bm) (put-bits-i32 d idx bmin bmax 0 n ws) (put-bits-gen col idx bmin bmax 0 n ws)))
       (_ (put-bits-gen col idx bmin bmax 0 n ws))))
 
-  ;; A common integer column comparison can set the build bits without an intermediate selection vector.
-  (def- put-cmp-i32 ((a i32-vec) (b i32-vec) (keys i64-vec) (lo i64) (hi i64)
-                     (i i64) (n i64) (nr i64) (last i64) (ws !i64-vec)
-                     (ctx (tuple s/DwSchema (pvec (pair c/DwChunk (? p/DwPred))) i64 i64 i64 bool))) -> (res/Result ext/DwBitSetJoin s/DwErr)
+  ;; Count rows where a[i] < b[i] (self-tail leaf, zero mutual recursion).
+  (def- cnt-cmp-i32 ((a i32-vec) (b i32-vec) (i i64) (n i64) (nr i64)) -> i64
     (cond
-      ((fx>= i n)
-       (bits-work-lp (vec-ref ctx 0) (vec-ref ctx 1) (vec-ref ctx 2) lo hi (vec-ref ctx 3) (vec-ref ctx 4) nr (vec-ref ctx 5) ws))
+      ((fx>= i n) nr)
+      ((fx< (i32-vec-ref a i) (i32-vec-ref b i)) (cnt-cmp-i32 a b (fx+ i 1) n (fx+ nr 1)))
+      (t (cnt-cmp-i32 a b (fx+ i 1) n nr))))
+
+  ;; Set build bits for rows where a[i] < b[i] without an intermediate selection vector (self-tail, wrap-safe last).
+  (def- put-cmp-i32 ((a i32-vec) (b i32-vec) (keys i64-vec) (lo i64) (hi i64)
+                     (i i64) (n i64) (has-last bool) (last i64) (ws !i64-vec)) -> !i64-vec
+    (cond
+      ((fx>= i n) ws)
       ((fx< (i32-vec-ref a i) (i32-vec-ref b i))
        (let ((k (i64-vec-ref keys i)))
-         (if (and (not (fx= k last)) (fx>= k lo) (fx<= k hi))
-           (put-cmp-i32 a b keys lo hi (fx+ i 1) n (fx+ nr 1) k (bs-put ws (fx- k lo)) ctx)
-           (put-cmp-i32 a b keys lo hi (fx+ i 1) n (fx+ nr 1) last ws ctx))))
-      (t (put-cmp-i32 a b keys lo hi (fx+ i 1) n nr last ws ctx))))
+         (if (and (or (not has-last) (not (fx= k last))) (fx>= k lo) (fx<= k hi))
+           (put-cmp-i32 a b keys lo hi (fx+ i 1) n t k (bs-put ws (fx- k lo)))
+           (put-cmp-i32 a b keys lo hi (fx+ i 1) n has-last last ws))))
+      (t (put-cmp-i32 a b keys lo hi (fx+ i 1) n has-last last ws))))
 
   ;; Recognize strict two-column comparisons with no NULL lanes; other filters use the standard evaluator.
   (def- cmp-i32-cols ((cols (pvec c/DwColChunk)) (pred p/DwPred)) -> (? (pair i32-vec i32-vec))
@@ -216,39 +223,46 @@
            (_ nil))))
       (_ nil)))
 
-  ;; Fold filtered work items [lo..hi) into a partial bitset (rows and NULL keys counted on the filtered rows).
+  ;; Fold filtered work items [lo..hi) into a partial bitset (self-tail, O(1) Wasm32 stack).
   (def- bits-work-lp ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (kc i64) (bmin i64) (bmax i64)
                       (lo i64) (hi i64) (nr i64) (hn bool) (ws !i64-vec)) -> (res/Result ext/DwBitSetJoin s/DwErr)
     (if (fx>= lo hi)
       (res/Ok (ext/make-dwbitsetjoin nr bmin bmax hn ws))
       (let* ((it (pvec-ref work lo)) (ch (car it)) (spred (cdr it)) (cols (c/dwchunk-cols ch))
              (col (pvec-ref cols kc)) (cmp (if (null spred) nil (cmp-i32-cols cols spred))))
-        (match col
-          ((c/ChunkI64 keys nil)
-           (if (null cmp) (bits-work-filter sc work kc bmin bmax lo hi nr hn ws ch col spred)
-             (put-cmp-i32 (car cmp) (cdr cmp) keys bmin bmax 0 (c/dwchunk-rows ch) nr (fx- bmin 1) ws
-                          (vec sc work kc (fx+ lo 1) hi hn))))
-          (_ (bits-work-filter sc work kc bmin bmax lo hi nr hn ws ch col spred))))))
-
-  ;; Fall back to the complete three-valued predicate and nullable-key kernels for a build chunk.
-  (def- bits-work-filter ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (kc i64) (bmin i64) (bmax i64)
-                          (lo i64) (hi i64) (nr i64) (hn bool) (ws !i64-vec) (ch c/DwChunk) (col c/DwColChunk)
-                          (spred (? p/DwPred))) -> (res/Result ext/DwBitSetJoin s/DwErr)
-    (if (null spred)
-      (let ((n (c/dwchunk-rows ch)))
-        (bits-work-lp sc work kc bmin bmax (fx+ lo 1) hi (fx+ nr n) (or hn (sel-has-null-p col nil 0 n))
-                      (put-bits-col col nil bmin bmax n ws)))
-      (match (es/dw-filter-chunk-all sc ch spred)
-        ((res/Err e) (res/Err e))
-        ((res/Ok sel)
-         (let ((n (c/dwselvec-len sel)) (idx (c/dwselvec-idx sel)))
-           (bits-work-lp sc work kc bmin bmax (fx+ lo 1) hi (fx+ nr n) (or hn (sel-has-null-p col idx 0 n))
-                         (put-bits-col col idx bmin bmax n ws)))))))
+        (cond
+          ((null spred)
+           (let ((n (c/dwchunk-rows ch)))
+             (bits-work-lp sc work kc bmin bmax (fx+ lo 1) hi (fx+ nr n) (or hn (sel-has-null-p col nil 0 n))
+                           (put-bits-col col nil bmin bmax n ws))))
+          ((not (null cmp))
+           (match col
+             ((c/ChunkI64 keys nil)
+              (let ((n (c/dwchunk-rows ch)) (a (car cmp)) (b (cdr cmp)))
+                (bits-work-lp sc work kc bmin bmax (fx+ lo 1) hi (cnt-cmp-i32 a b 0 n nr) hn
+                              (put-cmp-i32 a b keys bmin bmax 0 n nil 0 ws))))
+             (_
+              (match (es/dw-filter-chunk-all sc ch spred)
+                ((res/Err e) (res/Err e))
+                ((res/Ok sel)
+                 (let ((n (c/dwselvec-len sel)) (idx (c/dwselvec-idx sel)))
+                   (bits-work-lp sc work kc bmin bmax (fx+ lo 1) hi (fx+ nr n) (or hn (sel-has-null-p col idx 0 n))
+                                 (put-bits-col col idx bmin bmax n ws))))))))
+          (t
+           (match (es/dw-filter-chunk-all sc ch spred)
+             ((res/Err e) (res/Err e))
+             ((res/Ok sel)
+              (let ((n (c/dwselvec-len sel)) (idx (c/dwselvec-idx sel)))
+                (bits-work-lp sc work kc bmin bmax (fx+ lo 1) hi (fx+ nr n) (or hn (sel-has-null-p col idx 0 n))
+                              (put-bits-col col idx bmin bmax n ws))))))))))
 
   ;; Streaming partial bitset of key column kc over filtered build work[lo..hi), clipped to [bmin..bmax].
   (def dw-semi-bits-slice ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (kc i64)
                            (bmin i64) (bmax i64) (lo i64) (hi i64)) -> (res/Result ext/DwBitSetJoin s/DwErr)
-    (bits-work-lp sc work kc bmin bmax lo hi 0 nil (i64-vec-make (bs-words bmin bmax) 0)))
+    (let ((nw (bs-words bmin bmax)))
+      (if (fx<= nw 0)
+        (res/Err (s/DwErrOverflow "semi-join bitset key span exceeds 61-bit range"))
+        (bits-work-lp sc work kc bmin bmax lo hi 0 nil (i64-vec-make nw 0)))))
 
   ;; dst |= src over words [i..n).
   (def- or-words-lp ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
@@ -265,11 +279,11 @@
 
   ;; Merge per-worker partial bitsets (all built over the same [bmin..bmax]) into one ext/DwBitSetJoin.
   (def dw-semi-bits-merge ((bs (list ext/DwBitSetJoin)) (bmin i64) (bmax i64)) -> ext/DwBitSetJoin
-    (cond
-      ((null bs) (ext/make-dwbitsetjoin 0 bmin bmax nil (i64-vec-make (bs-words bmin bmax) 0)))
-      ((null (cdr bs)) (car bs))
-      (t (let ((nw (bs-words bmin bmax)))
-           (merge-bits-lp bs 0 nil nw (i64-vec-make nw 0) bmin bmax)))))
+    (let* ((nw0 (bs-words bmin bmax)) (nw (if (fx<= nw0 0) 1 nw0)))
+      (cond
+        ((null bs) (ext/make-dwbitsetjoin 0 bmin bmax nil (i64-vec-make nw 0)))
+        ((null (cdr bs)) (car bs))
+        (t (merge-bits-lp bs 0 nil nw (i64-vec-make nw 0) bmin bmax)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Zero-Gather SEMI / ANTI / NULL-AWARE ANTI Narrowing (mode 0 / 1 / 2)
