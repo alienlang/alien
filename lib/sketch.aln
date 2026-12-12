@@ -458,45 +458,47 @@
     (if (fx= i m) dst
       (hll-from-u8 (put dst (fx+ 5 i) (u8-vec-ref src i)) src (fx+ i 1) m)))
 
-  ;; Inline one p=14 dense HLL register update on an L1D-resident 16 KiB !u8-vec.
-  (defmacro hll-u8-step14! (u h)
-    `(let* ((hs--j (u64->fx (u64-shr ,h 50))) (hs--r (u64-shl ,h 14))
-            (hs--rk (if (u64= hs--r 0) 51 (fx+ (i64-clz hs--r) 1)))
+  ;; Inline one dense HLL register update for any precision p (4..18) on a compact L1D-resident !u8-vec.
+  (defmacro hll-u8-step! (u h p w)
+    `(let* ((hs--j (u64->fx (u64-and (u64-shr ,h ,w) 262143))) (hs--r (u64-shl ,h ,p))
+            (hs--rk (if (u64= hs--r 0) (fx+ ,w 1) (fx+ (i64-clz hs--r) 1)))
             (hs--o (u8-vec-ref ,u hs--j)))
        (if (fx> hs--rk hs--o) (put ,u hs--j hs--rk) ,u)))
 
-  ;; 4x-ILP p=14 dense range loop over a 16 KiB L1D-resident !u8-vec (hides MurmurHash64A imul latency).
-  (def- hll-u8-p14-4x ((u !u8-vec) (i i64) (end i64) (sl i64) (sh i64)) -> !u8-vec
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (let* ((sd (u64-xor (u64-or (u64 sl) (u64-shl (u64 sh) 32)) 3829533694005038248))
-              (a0 (u64* (u64 i) 14313749767032793493)) (b0 (u64* (u64 (fx+ i 1)) 14313749767032793493))
-              (c0 (u64* (u64 (fx+ i 2)) 14313749767032793493)) (d0 (u64* (u64 (fx+ i 3)) 14313749767032793493))
-              (a1 (u64* (u64-xor a0 (u64-shr a0 47)) 14313749767032793493))
-              (b1 (u64* (u64-xor b0 (u64-shr b0 47)) 14313749767032793493))
-              (c1 (u64* (u64-xor c0 (u64-shr c0 47)) 14313749767032793493))
-              (d1 (u64* (u64-xor d0 (u64-shr d0 47)) 14313749767032793493))
-              (a2 (u64* (u64-xor sd a1) 14313749767032793493)) (b2 (u64* (u64-xor sd b1) 14313749767032793493))
-              (c2 (u64* (u64-xor sd c1) 14313749767032793493)) (d2 (u64* (u64-xor sd d1) 14313749767032793493))
-              (a3 (u64* (u64-xor a2 (u64-shr a2 47)) 14313749767032793493))
-              (b3 (u64* (u64-xor b2 (u64-shr b2 47)) 14313749767032793493))
-              (c3 (u64* (u64-xor c2 (u64-shr c2 47)) 14313749767032793493))
-              (d3 (u64* (u64-xor d2 (u64-shr d2 47)) 14313749767032793493))
-              (h0 (u64-xor a3 (u64-shr a3 47))) (h1 (u64-xor b3 (u64-shr b3 47)))
-              (h2 (u64-xor c3 (u64-shr c3 47))) (h3 (u64-xor d3 (u64-shr d3 47)))
-              ((u !u8-vec) (hll-u8-step14! u h0)) ((u !u8-vec) (hll-u8-step14! u h1))
-              ((u !u8-vec) (hll-u8-step14! u h2)) ((u !u8-vec) (hll-u8-step14! u h3)))
-         (hll-u8-p14-4x u (fx+ i 4) end sl sh)))
-      ((fx= i end) u)
-      (t (with-mm-u64 i sl sh h (hll-u8-p14-4x (hll-u8-step14! u h) (fx+ i 1) end sl sh)))))
+  ;; 4x-ILP dense HLL range loop for any valid precision p (4..18) over a compact !u8-vec (hides MurmurHash64A latency).
+  (def- hll-u8-dense-4x ((u !u8-vec) (i i64) (end i64) (sl i64) (sh i64) (p i64)) -> !u8-vec
+    (let ((w (fx- 64 p)))
+      (cond
+        ((fx<= (fx+ i 4) end)
+         (let* ((sd (u64-xor (u64-or (u64 sl) (u64-shl (u64 sh) 32)) 3829533694005038248))
+                (a0 (u64* (u64 i) 14313749767032793493)) (b0 (u64* (u64 (fx+ i 1)) 14313749767032793493))
+                (c0 (u64* (u64 (fx+ i 2)) 14313749767032793493)) (d0 (u64* (u64 (fx+ i 3)) 14313749767032793493))
+                (a1 (u64* (u64-xor a0 (u64-shr a0 47)) 14313749767032793493))
+                (b1 (u64* (u64-xor b0 (u64-shr b0 47)) 14313749767032793493))
+                (c1 (u64* (u64-xor c0 (u64-shr c0 47)) 14313749767032793493))
+                (d1 (u64* (u64-xor d0 (u64-shr d0 47)) 14313749767032793493))
+                (a2 (u64* (u64-xor sd a1) 14313749767032793493)) (b2 (u64* (u64-xor sd b1) 14313749767032793493))
+                (c2 (u64* (u64-xor sd c1) 14313749767032793493)) (d2 (u64* (u64-xor sd d1) 14313749767032793493))
+                (a3 (u64* (u64-xor a2 (u64-shr a2 47)) 14313749767032793493))
+                (b3 (u64* (u64-xor b2 (u64-shr b2 47)) 14313749767032793493))
+                (c3 (u64* (u64-xor c2 (u64-shr c2 47)) 14313749767032793493))
+                (d3 (u64* (u64-xor d2 (u64-shr d2 47)) 14313749767032793493))
+                (h0 (u64-xor a3 (u64-shr a3 47))) (h1 (u64-xor b3 (u64-shr b3 47)))
+                (h2 (u64-xor c3 (u64-shr c3 47))) (h3 (u64-xor d3 (u64-shr d3 47)))
+                ((u !u8-vec) (hll-u8-step! u h0 p w)) ((u !u8-vec) (hll-u8-step! u h1 p w))
+                ((u !u8-vec) (hll-u8-step! u h2 p w)) ((u !u8-vec) (hll-u8-step! u h3 p w)))
+           (hll-u8-dense-4x u (fx+ i 4) end sl sh p)))
+        ((fx= i end) u)
+        (t (with-mm-u64 i sl sh h (hll-u8-dense-4x (hll-u8-step! u h p w) (fx+ i 1) end sl sh p))))))
 
-  ;; Tight affine loop over a dense table after validation; uses L1D-resident 16 KiB !u8-vec for large p=14 runs.
+  ;; Tight affine loop over a dense table after validation; uses compact !u8-vec for any valid precision p (4..18).
   (def- hll-dense-range ((v !i64-vec) (i i64) (end i64) (sl i64) (sh i64) (p i64)) -> !i64-vec
-    (if (and (fx= p 14) (fx>= (fx- end i) 4096))
-      (let* (((u !u8-vec) (hll-to-u8 (u8-vec-make 16384 0) v 0 16384))
-             (u2 (hll-u8-p14-4x u i end sl sh)))
-        (hll-from-u8 (make-state (hll-tag) 14 -1 sl sh 16384) u2 0 16384))
-      (hll-dense-pos v i end sl sh p)))
+    (let ((m (fxshl 1 p)))
+      (if (fx>= (fx- end i) (if (fx< m 4096) 512 (fxshr m 2)))
+        (let* (((u !u8-vec) (hll-to-u8 (u8-vec-make m 0) v 0 m))
+               (u2 (hll-u8-dense-4x u i end sl sh p)))
+          (hll-from-u8 (make-state (hll-tag) p -1 sl sh m) u2 0 m))
+        (hll-dense-pos v i end sl sh p))))
 
   ;; Probe an owned sparse table already validated by hll-valid?, skipping redundant per-slot re-validation.
   (def- sparse-fast-probe ((v !i64-vec) (entry i64) (p i64) (n i64) (slot i64) (mask i64) (step i64) (left i64)) -> !i64-vec
@@ -917,6 +919,21 @@
                ((v !i64-vec) (cms-bump1 v 6 cells w lo step)))
           (cms-range v (fx+ i 1) end cells w sl sh)))))
 
+  ;; Arbitrary-row unit increment on a compact L1D-resident !i32-vec CMS table.
+  (def- cms-i32-bump ((v !i32-vec) (row i64) (end i64) (w i64) (h i64) (step i64)) -> !i32-vec
+    (if (fx= row end) v
+      (let* ((cell (fx+ row (cms-col! h w))) (v0 (fx+ (i32-vec-ref v cell) 1)))
+        (cms-i32-bump (put v cell v0) (fx+ row w) end w (u32! (fx+ h step)) step))))
+
+  ;; Arbitrary-row CMS range update on a compact L1D-resident !i32-vec for any d >= 1 and any 64-bit seed.
+  (def- cms-add-i32-gen ((v !i32-vec) (i i64) (end i64) (w i64) (sl i64) (sh i64)) -> !i32-vec
+    (if (fx= i end) v
+      (let ((nv (len v)))
+        (with-mm-u64 i sl sh h
+          (let* ((lo (u64->fx (u64-and h 4294967295))) (st (fxor (u64->fx (u64-shr h 32)) 1))
+                 ((v !i32-vec) (cms-i32-bump v 0 nv w lo st)))
+            (cms-add-i32-gen v (fx+ i 1) end w sl sh))))))
+
   ;; Batch-add a half-open range of fixnum keys without allocating a counter table per key.
   (def (cms-add-range a b c) ((raw a) (start b) (count c)) -> (res/Result i64-vec str)
     (let ((v (checked-packed raw)) (i (bounded start -1125899906842624 1125899906842624))
@@ -925,33 +942,16 @@
                (fx<= (fx+ (at v 5) n) (count-limit)) (cms-valid-table? v))
         (let* ((w (at v 1)) (d (at v 2)) (sl (at v 3)) (sh (at v 4)) (tot (fx+ (at v 5) n))
                ((out !i64-vec)
-                (if (and (fx= d 3) (fx<= tot 2147483647))
-                  (let* ((nc (fx* 3 w))
+                (if (fx<= tot 2147483647)
+                  (let* ((nc (fx* d w))
                          ((c32 !i32-vec) (cms-to-i32 (i32-vec-make nc 0) v 0 nc))
-                         (c32b (cms-add3-i32-4x c32 i (fx+ i n) w sl sh)))
+                         (c32b (if (fx= d 3)
+                                 (cms-add3-i32-4x c32 i (fx+ i n) w sl sh)
+                                 (cms-add-i32-gen c32 i (fx+ i n) w sl sh))))
                     (cms-from-i32 (make-state (cms-tag) w d sl sh (fx+ 1 nc)) c32b 0 nc))
                   (cms-range (packed-copy v) i (fx+ i n) (len v) w sl sh))))
           (res/Ok (put out 5 tot)))
         (res/Err "cms: invalid state, range or total overflow"))))
-
-  ;; Fast packed-integer batch insert into a validated 3-row Count-Min table with native u64 MurmurHash64A.
-  (def- cms-keys3-i64 ((v !i64-vec) (keys i64-vec) (i i64) (n i64) (w i64) (sl i64) (sh i64)) -> !i64-vec
-    (if (fx= i n) v
-      (let ((raw-k (i64-vec-ref keys i)))
-        (if (fixnump raw-k)
-          (let (((kn i64) (cast raw-k)))
-            (with-mm-u64 kn sl sh h
-              (let* ((lo (u64->fx (u64-and h 4294967295)))
-                     (step (fxor (u64->fx (u64-shr h 32)) 1))
-                     (c0 (fx+ 6 (cms-col! lo w)))
-                     (h2 (u32! (fx+ lo step))) (c1 (fx+ (fx+ 6 w) (cms-col! h2 w)))
-                     (h3 (u32! (fx+ h2 step))) (c2 (fx+ (fx+ 6 (fxshl w 1)) (cms-col! h3 w)))
-                     (v0 (fx+ (i64-vec-ref v c0) 1)) (v1 (fx+ (i64-vec-ref v c1) 1)) (v2 (fx+ (i64-vec-ref v c2) 1)))
-                (cms-keys3-i64 (put (put (put v c0 v0) c1 v1) c2 v2) keys (fx+ i 1) n w sl sh))))
-          (bind ((lo i64) (hi i64)) (hash-key raw-k sl sh)
-            (if (fx< lo 0) (bad-state)
-              (let ((cells (len v)))
-                (cms-keys3-i64 (cms-bump1 v 6 cells w lo (fxor hi 1)) keys (fx+ i 1) n w sl sh))))))))
 
   ;; Add unit weights from arbitrary byte/string or integer key vectors in one affine pass.
   (def- (cms-keys a) ((keys (or (vec a) i64-vec)) (v !i64-vec) (i i64) (n i64) (cells i64) (w i64)
@@ -966,11 +966,7 @@
     (let ((v (checked-packed raw)) (keys (key-batch raw-keys)))
       (if (and (not (null v)) (not (null keys)) (cms-header? v)
                (fx<= (fx+ (len keys) (at v 5)) (count-limit)) (cms-valid-table? v))
-        (let* ((w (at v 1)) (d (at v 2)) (sl (at v 3)) (sh (at v 4))
-               ((out !i64-vec)
-                (if (and (fx= d 3) (i64-vecp keys))
-                  (cms-keys3-i64 (packed-copy v) (cast keys) 0 (len keys) w sl sh)
-                  (cms-keys keys (packed-copy v) 0 (len keys) (len v) w sl sh))))
+        (let ((out (cms-keys keys (packed-copy v) 0 (len keys) (len v) (at v 1) (at v 3) (at v 4))))
           (if (fx= (len out) 0) (res/Err "cms: invalid batch key") (res/Ok (put out 5 (fx+ (at v 5) (len keys))))))
         (res/Err "cms: invalid state or key vector, or total overflow"))))
 
@@ -1004,25 +1000,42 @@
         (res/Err "cms: invalid state"))
       (res/Err "cms: invalid state")))
 
-  ;; Tight 2x-ILP 3-row CMS range sum on a validated L1D-resident i32-vec (6 params, zero u64_to_val calls).
-  (def- cms-sum3-i32-4x ((v i32-vec) (i i64) (end i64) (w i64) (sl i64) (acc i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 2) end)
-       (let* ((sd (u64-xor (u64 sl) 3829533694005038248)) (uw (u64 w)) (w2 (fxshl w 1))
-              (a0 (u64* (u64 i) 14313749767032793493)) (b0 (u64* (u64 (fx+ i 1)) 14313749767032793493))
-              (a1 (u64* (u64-xor a0 (u64-shr a0 47)) 14313749767032793493))
-              (b1 (u64* (u64-xor b0 (u64-shr b0 47)) 14313749767032793493))
-              (a2 (u64* (u64-xor sd a1) 14313749767032793493)) (b2 (u64* (u64-xor sd b1) 14313749767032793493))
-              (a3 (u64* (u64-xor a2 (u64-shr a2 47)) 14313749767032793493))
-              (b3 (u64* (u64-xor b2 (u64-shr b2 47)) 14313749767032793493))
-              (h0 (u64-xor a3 (u64-shr a3 47))) (h1 (u64-xor b3 (u64-shr b3 47)))
-              (s01 (fx+ (cms-i32-q1! v h0 uw w w2) (cms-i32-q1! v h1 uw w w2))))
-         (cms-sum3-i32-4x v (fx+ i 2) end w sl (fx+ acc s01))))
-      ((fx= i end) acc)
-      (t (with-mm-u64 i sl 0 h
-           (cms-sum3-i32-4x v (fx+ i 1) end w sl (fx+ acc (cms-i32-q1! v h (u64 w) w (fxshl w 1))))))))
+  ;; Branchless arbitrary-row minimum lookup on a validated L1D-resident i32-vec CMS table.
+  (def- cms-i32-min ((v i32-vec) (row i64) (end i64) (w i64) (h i64) (step i64) (best i64)) -> i64
+    (if (fx= row end) best
+      (let ((c (i32-vec-ref v (fx+ row (cms-col! h w)))))
+        (cms-i32-min v (fx+ row w) end w (u32! (fx+ h step)) step (fx-min-bl! c best)))))
 
-  ;; General fallback CMS range sum for arbitrary row counts, high seeds, or >2^31-1 totals.
+  ;; Tight 2x-ILP 3-row CMS range sum on a validated L1D-resident i32-vec for any 64-bit seed (6 params: wsl=(sl<<18)|w).
+  (def- cms-sum3-i32-4x ((v i32-vec) (i i64) (end i64) (wsl i64) (sh i64) (acc i64)) -> i64
+    (let ((w (fxand wsl 262143)) (sl (fxshr wsl 18)))
+      (cond
+        ((fx<= (fx+ i 2) end)
+         (let* ((sd (u64-xor (u64-or (u64 sl) (u64-shl (u64 sh) 32)) 3829533694005038248))
+                (uw (u64 w)) (w2 (fxshl w 1))
+                (a0 (u64* (u64 i) 14313749767032793493)) (b0 (u64* (u64 (fx+ i 1)) 14313749767032793493))
+                (a1 (u64* (u64-xor a0 (u64-shr a0 47)) 14313749767032793493))
+                (b1 (u64* (u64-xor b0 (u64-shr b0 47)) 14313749767032793493))
+                (a2 (u64* (u64-xor sd a1) 14313749767032793493)) (b2 (u64* (u64-xor sd b1) 14313749767032793493))
+                (a3 (u64* (u64-xor a2 (u64-shr a2 47)) 14313749767032793493))
+                (b3 (u64* (u64-xor b2 (u64-shr b2 47)) 14313749767032793493))
+                (h0 (u64-xor a3 (u64-shr a3 47))) (h1 (u64-xor b3 (u64-shr b3 47)))
+                (s01 (fx+ (cms-i32-q1! v h0 uw w w2) (cms-i32-q1! v h1 uw w w2))))
+           (cms-sum3-i32-4x v (fx+ i 2) end wsl sh (fx+ acc s01))))
+        ((fx= i end) acc)
+        (t (with-mm-u64 i sl sh h
+             (cms-sum3-i32-4x v (fx+ i 1) end wsl sh (fx+ acc (cms-i32-q1! v h (u64 w) w (fxshl w 1)))))))))
+
+  ;; Arbitrary-row branchless CMS range sum on a validated L1D-resident i32-vec for any d >= 1 and any 64-bit seed.
+  (def- cms-sum-i32-gen ((v i32-vec) (i i64) (end i64) (wsl i64) (sh i64) (acc i64)) -> i64
+    (if (fx= i end) acc
+      (let ((w (fxand wsl 262143)) (sl (fxshr wsl 18)))
+        (with-mm-u64 i sl sh h
+          (let* ((lo (u64->fx (u64-and h 4294967295))) (st (fxor (u64->fx (u64-shr h 32)) 1))
+                 (est (cms-i32-min v 0 (len v) w lo st 2147483647)))
+            (cms-sum-i32-gen v (fx+ i 1) end wsl sh (fx+ acc est)))))))
+
+  ;; General fallback CMS range sum for tables whose total exceeds 2^31-1.
   (def- cms-sum-gen ((v i64-vec) (i i64) (end i64) (w i64) (sl i64) (sh i64) (total i64) (acc i64)) -> i64
     (if (fx= i end) acc
       (with-mm-u64 i sl sh h
@@ -1036,9 +1049,11 @@
           (n (bounded count 0 16777216)))
       (if (and (not (null v)) (fx>= i -1125899906842624) (fx>= n 0) (cms-header? v) (cms-valid-table? v))
         (let* ((w (at v 1)) (d (at v 2)) (sl (at v 3)) (sh (at v 4)) (tot (at v 5)))
-          (if (and (fx= d 3) (fx= sh 0) (fx<= tot 2147483647))
-            (let* ((nc (fx* 3 w)) (c32 (cms-to-i32 (i32-vec-make nc 0) v 0 nc)))
-              (res/Ok (cms-sum3-i32-4x c32 i (fx+ i n) w sl 0)))
+          (if (fx<= tot 2147483647)
+            (let* ((nc (fx* d w)) (c32 (cms-to-i32 (i32-vec-make nc 0) v 0 nc)) (wsl (fxor (fxshl sl 18) w)))
+              (res/Ok (if (fx= d 3)
+                        (cms-sum3-i32-4x c32 i (fx+ i n) wsl sh 0)
+                        (cms-sum-i32-gen c32 i (fx+ i n) wsl sh 0))))
             (let ((s (cms-sum-gen v i (fx+ i n) w sl sh tot 0)))
               (if (fx< s 0) (res/Err "cms: invalid counters") (res/Ok s)))))
         (res/Err "cms: invalid state or range"))))
@@ -1205,14 +1220,22 @@
                          (fxshl (u8-vec-ref src (fx+ b 3)) 24))))))
         (bloom-from-u8 (put dst (fx+ 5 i) word) src (fx+ i 1) w))))
 
-  ;; 2x-ILP 7-probe Bloom batch insert on a compact !u8-vec (6 params with packed msl = (sl<<25)|m, zero TLS spills).
-  (def- bloom-keys7-u8-lo ((u !u8-vec) (keys i64-vec) (i i64) (n i64) (msl i64) (r i64)) -> !u8-vec
-    (let ((m (fxand msl 33554431)) (sl (fxshr msl 25)))
+  ;; Set k probes in a compact !u8-vec Bloom bitset for arbitrary probe count k >= 1.
+  (def- bloom-u8-set ((u !u8-vec) (p i64) (step i64) (m i64) (k i64)) -> !u8-vec
+    (if (fx<= k 0) u (bloom-u8-set (bloom-u8-set1! u p) (bloom-next! p step m) step m (fx- k 1))))
+
+  ;; Probe k bits in a compact u8-vec Bloom bitset for arbitrary probe count k >= 1, returning 0 or 1.
+  (def- bloom-u8-probe ((u u8-vec) (p i64) (step i64) (m i64) (k i64)) -> i64
+    (cond ((fx<= k 0) 1) ((fx= (bloom-u8-bit! u p) 0) 0) (t (bloom-u8-probe u (bloom-next! p step m) step m (fx- k 1)))))
+
+  ;; 2x-ILP 7-probe Bloom batch insert on a compact !u8-vec for any 64-bit seed (sl, sh) (mn=(n<<25)|m).
+  (def- bloom-keys7-u8 ((u !u8-vec) (keys i64-vec) (i i64) (mn i64) (r i64) (sl i64) (sh i64)) -> !u8-vec
+    (let ((m (fxand mn 33554431)) (n (fxshr mn 25)))
       (cond
         ((fx<= (fx+ i 2) n)
          (let* ((rk0 (i64-vec-ref keys i)) (k0 (if (fixnump rk0) rk0 0))
                 (rk1 (i64-vec-ref keys (fx+ i 1))) (k1 (if (fixnump rk1) rk1 0))
-                (sd (u64-xor (u64 sl) 3829533694005038248))
+                (sd (u64-xor (u64-or (u64 sl) (u64-shl (u64 sh) 32)) 3829533694005038248))
                 (a0 (u64* (u64 k0) 14313749767032793493)) (b0 (u64* (u64 k1) 14313749767032793493))
                 (a1 (u64* (u64-xor a0 (u64-shr a0 47)) 14313749767032793493))
                 (b1 (u64* (u64-xor b0 (u64-shr b0 47)) 14313749767032793493))
@@ -1237,20 +1260,23 @@
                 ((u !u8-vec) (bloom-u8-set1! u p5)) ((u !u8-vec) (bloom-u8-set1! u q5))
                 (p6 (bloom-next! p5 s0 m)) (q6 (bloom-next! q5 s1 m))
                 ((u !u8-vec) (bloom-u8-set1! u p6)) ((u !u8-vec) (bloom-u8-set1! u q6)))
-           (bloom-keys7-u8-lo u keys (fx+ i 2) n msl r)))
+           (bloom-keys7-u8 u keys (fx+ i 2) mn r sl sh)))
         ((fx= i n) u)
         (t (let* ((rk (i64-vec-ref keys i)) (key (if (fixnump rk) rk 0)))
-             (with-mm-u64 key sl 0 h
+             (with-mm-u64 key sl sh h
                (let* ((p0 (bloom-mod! (u64->fx (u64-and h 4294967295)) m r))
-                      (st (bloom-mod! (fxor (u64->fx (u64-shr h 32)) 1) m r))
-                      ((u !u8-vec) (bloom-u8-set1! u p0))
-                      (p1 (bloom-next! p0 st m)) ((u !u8-vec) (bloom-u8-set1! u p1))
-                      (p2 (bloom-next! p1 st m)) ((u !u8-vec) (bloom-u8-set1! u p2))
-                      (p3 (bloom-next! p2 st m)) ((u !u8-vec) (bloom-u8-set1! u p3))
-                      (p4 (bloom-next! p3 st m)) ((u !u8-vec) (bloom-u8-set1! u p4))
-                      (p5 (bloom-next! p4 st m)) ((u !u8-vec) (bloom-u8-set1! u p5))
-                      (p6 (bloom-next! p5 st m)) ((u !u8-vec) (bloom-u8-set1! u p6)))
-                 (bloom-keys7-u8-lo u keys (fx+ i 1) n msl r))))))))
+                      (st (bloom-mod! (fxor (u64->fx (u64-shr h 32)) 1) m r)))
+                 (bloom-keys7-u8 (bloom-u8-set u p0 st m 7) keys (fx+ i 1) mn r sl sh))))))))
+
+  ;; Arbitrary-k Bloom batch insert on a compact !u8-vec for any k >= 1 and any 64-bit seed (sl, sh).
+  (def- bloom-keys-u8-gen ((u !u8-vec) (keys i64-vec) (i i64) (n i64) (mk i64) (r i64) (sl i64) (sh i64)) -> !u8-vec
+    (if (fx= i n) u
+      (let* ((m (fxand mk 33554431)) (k (fxshr mk 25))
+             (rk (i64-vec-ref keys i)) (key (if (fixnump rk) rk 0)))
+        (with-mm-u64 key sl sh h
+          (let* ((p0 (bloom-mod! (u64->fx (u64-and h 4294967295)) m r))
+                 (st (bloom-mod! (fxor (u64->fx (u64-shr h 32)) 1) m r)))
+            (bloom-keys-u8-gen (bloom-u8-set u p0 st m k) keys (fx+ i 1) n mk r sl sh))))))
 
   ;; Fast packed-integer batch insert with native u64 MurmurHash64A and Barrett mod (param 0 is v).
   (def- bloom-keys-i64 ((v !i64-vec) (keys i64-vec) (i i64) (n i64) (m i64) (k i64) (r i64) (sl i64) (sh i64)) -> !i64-vec
@@ -1280,20 +1306,18 @@
   ;; Add all keys in a bounded flat vector, discarding partial work on a malformed key or word.
   (def (bloom-add-batch a b) ((raw a) (raw-keys b)) -> (res/Result i64-vec str)
     (if (and (i64-vecp raw) (bloom-header? raw))
-      (let* ((w (at raw 1))
-             (m (fxshl w 5))
-             (k (at raw 2))
-             (sl (at raw 3))
-             (sh (at raw 4))
+      (let* ((w (at raw 1)) (m (fxshl w 5)) (k (at raw 2)) (sl (at raw 3)) (sh (at raw 4))
              (r (fx+ (fx/ 576460752303423488 m) 1)))
         (cond
           ((and (i64-vecp raw-keys) (fx<= (i64-vec-len raw-keys) 16777216))
            (let ((kn (i64-vec-len raw-keys)))
              (cond
-               ((and (fx= k 7) (fx= sh 0) (fx>= kn 4096) (all-fixnum-lanes? raw-keys 0 kn))
+               ((and (fx>= kn 512) (all-fixnum-lanes? raw-keys 0 kn))
                 (let (((u !u8-vec) (bloom-to-u8 (u8-vec-make (fxshl w 2) 0) raw 0 w)))
                   (if (fx= (len u) 0) (res/Err "bloom: invalid state or key vector")
-                    (let ((u2 (bloom-keys7-u8-lo u raw-keys 0 kn (fxor (fxshl sl 25) m) r)))
+                    (let ((u2 (if (fx= k 7)
+                                (bloom-keys7-u8 u raw-keys 0 (fxor (fxshl kn 25) m) r sl sh)
+                                (bloom-keys-u8-gen u raw-keys 0 kn (fxor (fxshl k 25) m) r sl sh))))
                       (res/Ok (bloom-from-u8 (make-state (bloom-tag) w k sl sh w) u2 0 w))))))
                ((not (bounded-cells? raw 5 4294967295))
                 (res/Err "bloom: invalid state or key vector"))
@@ -1307,23 +1331,33 @@
           (t (res/Err "bloom: invalid state or key vector"))))
       (res/Err "bloom: invalid state or key vector")))
 
-  ;; 3-then-4 branchless MLP 7-probe Bloom range hit counter on u8-vec (6 params with packed msl = (sl<<25)|m).
-  (def- bloom-qry7-u8-lo ((u u8-vec) (i i64) (end i64) (msl i64) (r i64) (acc i64)) -> i64
-    (if (fx= i end) acc
-      (let ((m (fxand msl 33554431)) (sl (fxshr msl 25)))
-        (with-mm-u64 i sl 0 h
-          (let* ((p0 (bloom-mod! (u64->fx (u64-and h 4294967295)) m r))
-                 (st (bloom-mod! (fxor (u64->fx (u64-shr h 32)) 1) m r))
-                 (p1 (bloom-next! p0 st m)) (p2 (bloom-next! p1 st m))
-                 (ok3 (fxand (fxand (bloom-u8-bit! u p0) (bloom-u8-bit! u p1)) (bloom-u8-bit! u p2))))
-            (if (fx= ok3 0) (bloom-qry7-u8-lo u (fx+ i 1) end msl r acc)
-              (let* ((p3 (bloom-next! p2 st m)) (p4 (bloom-next! p3 st m))
-                     (p5 (bloom-next! p4 st m)) (p6 (bloom-next! p5 st m))
-                     (ok4 (fxand (fxand (bloom-u8-bit! u p3) (bloom-u8-bit! u p4))
-                            (fxand (bloom-u8-bit! u p5) (bloom-u8-bit! u p6)))))
-                (bloom-qry7-u8-lo u (fx+ i 1) end msl r (fx+ acc ok4)))))))))
+  ;; 3-then-4 branchless MLP 7-probe Bloom range hit counter on u8-vec for any 64-bit seed (rm=(rem<<25)|m).
+  (def- bloom-qry7-u8 ((u u8-vec) (i i64) (rm i64) (r i64) (sl i64) (sh i64) (acc i64)) -> i64
+    (let ((rem (fxshr rm 25)))
+      (if (fx= rem 0) acc
+        (let ((m (fxand rm 33554431)) (next-rm (fx- rm 33554432)))
+          (with-mm-u64 i sl sh h
+            (let* ((p0 (bloom-mod! (u64->fx (u64-and h 4294967295)) m r))
+                   (st (bloom-mod! (fxor (u64->fx (u64-shr h 32)) 1) m r))
+                   (p1 (bloom-next! p0 st m)) (p2 (bloom-next! p1 st m))
+                   (ok3 (fxand (fxand (bloom-u8-bit! u p0) (bloom-u8-bit! u p1)) (bloom-u8-bit! u p2))))
+              (if (fx= ok3 0) (bloom-qry7-u8 u (fx+ i 1) next-rm r sl sh acc)
+                (let* ((p3 (bloom-next! p2 st m)) (p4 (bloom-next! p3 st m))
+                       (p5 (bloom-next! p4 st m)) (p6 (bloom-next! p5 st m))
+                       (ok4 (fxand (fxand (bloom-u8-bit! u p3) (bloom-u8-bit! u p4))
+                              (fxand (bloom-u8-bit! u p5) (bloom-u8-bit! u p6)))))
+                  (bloom-qry7-u8 u (fx+ i 1) next-rm r sl sh (fx+ acc ok4))))))))))
 
-  ;; General fallback Bloom range hit counter for arbitrary probe counts k.
+  ;; Arbitrary-k Bloom range hit counter on a compact u8-vec for any k >= 1 and any 64-bit seed (sl, sh).
+  (def- bloom-qry-u8-gen ((u u8-vec) (i i64) (end i64) (mk i64) (r i64) (sl i64) (sh i64) (acc i64)) -> i64
+    (if (fx= i end) acc
+      (let ((m (fxand mk 33554431)) (k (fxshr mk 25)))
+        (with-mm-u64 i sl sh h
+          (let* ((p0 (bloom-mod! (u64->fx (u64-and h 4294967295)) m r))
+                 (st (bloom-mod! (fxor (u64->fx (u64-shr h 32)) 1) m r)))
+            (bloom-qry-u8-gen u (fx+ i 1) end mk r sl sh (fx+ acc (bloom-u8-probe u p0 st m k))))))))
+
+  ;; General Bloom range hit counter directly on i64-vec for small ranges where u8 unpack is unnecessary.
   (def- bloom-qry-gen ((v i64-vec) (i i64) (end i64) (m i64) (k i64) (r i64) (sl i64) (sh i64) (acc i64)) -> i64
     (if (fx= i end) acc
       (with-mm-u64 i sl sh h
@@ -1334,21 +1368,18 @@
 
   ;; Count Bloom membership hits over a half-open fixnum range, validating the filter once.
   (def (bloom-count-range a b c) ((raw a) (start b) (count c)) -> (res/Result i64 str)
-    (let ((v (checked-packed raw))
-          (i (bounded start -1125899906842624 1125899906842624))
+    (let ((v (checked-packed raw)) (i (bounded start -1125899906842624 1125899906842624))
           (n (bounded count 0 16777216)))
       (if (and (not (null v)) (fx>= i -1125899906842624) (fx>= n 0) (bloom-header? v))
-        (let* ((w (at v 1))
-               (m (fxshl w 5))
-               (k (at v 2))
-               (sl (at v 3))
-               (sh (at v 4))
+        (let* ((w (at v 1)) (m (fxshl w 5)) (k (at v 2)) (sl (at v 3)) (sh (at v 4))
                (r (fx+ (fx/ 576460752303423488 m) 1)))
           (cond
-            ((and (fx= k 7) (fx= sh 0) (fx>= n 4096))
+            ((fx>= n 512)
              (let ((u (bloom-to-u8 (u8-vec-make (fxshl w 2) 0) v 0 w)))
                (if (fx= (len u) 0) (res/Err "bloom: invalid words")
-                 (res/Ok (bloom-qry7-u8-lo u i (fx+ i n) (fxor (fxshl sl 25) m) r 0)))))
+                 (res/Ok (if (fx= k 7)
+                           (bloom-qry7-u8 u i (fxor (fxshl n 25) m) r sl sh 0)
+                           (bloom-qry-u8-gen u i (fx+ i n) (fxor (fxshl k 25) m) r sl sh 0))))))
             ((not (bounded-cells? v 5 4294967295))
              (res/Err "bloom: invalid words"))
             (t
