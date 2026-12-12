@@ -3354,20 +3354,28 @@ private func xaBeWasmMvnFnIds(_ fns: Any?, _ m: Any?) -> Any? {
     }
 }
 
-/// Seed any operand whose symbol/label resolves to a function in `l2n`.
+/// Seed any operand whose symbol/label resolves to a function in `l2n` (recursing into `blk-ref`/`sw-arm`).
 private func xaBeWasmMvnSeedOps(_ ops: Any?, _ l2n: Any?, _ seeds: Any?) -> Any? {
     if ops == nil {
         return seeds
     } else {
         let o = ops.0
         let tg = xaAirVOpTag(o)
-        let a1 = ((tg == "sym" || tg == "lbl" || tg == "imm-s") ? xaAirVOpArg1(o) : nil)
-        let hit = ((a1 != nil && (stringp(a1) || symbolp(a1))) ? l2n[String(a1)] : nil)
-        return xaBeWasmMvnSeedOps(
-            ops.1,
-            l2n,
-            (hit == nil ? seeds : seeds.merging([hit: true]) { _, new in new })
-        )
+        if (tg == "imm-sym" || tg == "imm-str" || tg == "sym" || tg == "lbl" || tg == "imm-s") {
+            let a1 = xaAirVOpArg1(o)
+            let hit = ((a1 != nil && (stringp(a1) || symbolp(a1))) ? l2n[String(a1)] : nil)
+            return xaBeWasmMvnSeedOps(
+                ops.1,
+                l2n,
+                (hit == nil ? seeds : seeds.merging([hit: true]) { _, new in new })
+            )
+        } else if tg == "blk-ref" {
+            return xaBeWasmMvnSeedOps(xaAppendFast(xaAirVOpArg2(o), ops.1), l2n, seeds)
+        } else if tg == "sw-arm" {
+            return xaBeWasmMvnSeedOps((xaAirVOpArg2(o), ops.1), l2n, seeds)
+        } else {
+            return xaBeWasmMvnSeedOps(ops.1, l2n, seeds)
+        }
     }
 }
 
@@ -3383,14 +3391,15 @@ private func xaBeWasmMvnScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ l2n: An
             if op == "h.clo.new" {
                 let cn = xaAirVCalleeName(args)
                 let hit = (stringp(cn) ? l2n[cn] : nil)
+                let s0 = xaBeWasmMvnSeedOps(args.1, l2n, seeds)
                 if hit == nil {
                     if stringp(cn) {
-                        return seeds.merging([cn: true]) { _, new in new }
+                        return s0.merging([cn: true]) { _, new in new }
                     } else {
-                        return seeds
+                        return s0
                     }
                 } else {
-                    return seeds.merging([hit: true]) { _, new in new }
+                    return s0.merging([hit: true]) { _, new in new }
                 }
             } else if (op == "call" || op == "call.u" || op == "call.rt") {
                 let ds = xaAirInstDsts(ins)
@@ -3430,7 +3439,19 @@ private func xaBeWasmMvnScanBlks(_ nm: Any?, _ blks: Any?, _ i: Any?, _ n: Any?,
         let top = (tm == nil ? "" : String(xaAirTermOp(tm)))
         if (top == "tailcall" || top == "tailcall.u" || top == "tailcall.rt") {
             let targs = xaAirTermArgs(tm)
-            let cal = xaAirVCalleeName(targs)
+            let cal0 = xaAirVCalleeName(targs)
+            let cal = ({
+                if stringp(cal0) {
+                    let h = l2n[cal0]
+                    if h == nil {
+                        return cal0
+                    } else {
+                        return h
+                    }
+                } else {
+                    return nil
+                }
+            }())
             let s2 = xaBeWasmMvnSeedOps(targs.1, l2n, s1)
             let ta2 = (stringp(cal) ? tadj.merging([nm: (cal, tadj[nm])]) { _, new in new } : tadj)
             return xaBeWasmMvnScanBlks(nm, blks, i + 1, n, l2n, s2, ta2)
@@ -3441,14 +3462,14 @@ private func xaBeWasmMvnScanBlks(_ nm: Any?, _ blks: Any?, _ i: Any?, _ n: Any?,
     }
 }
 
-/// Scan all functions in `fns` for `var-results`, closure address-taken seeds, and forward tail-call edges.
+/// Scan all functions in `fns` for `var-results`/multi-result, closure address-taken seeds, and forward tail-call edges.
 private func xaBeWasmMvnScanFns(_ fns: Any?, _ l2n: Any?, _ seeds: Any?, _ tadj: Any?) -> Any? {
     if fns == nil {
         return (seeds, tadj)
     } else {
         let f = fns.0
         let nm = xaAirFnName(f)
-        let s0 = (xaAirVHasAttrP(xaAirFnAttrs(f), "var-results") != nil ? seeds.merging([nm: true]) { _, new in new } : seeds)
+        let s0 = ((xaAirVHasAttrP(xaAirFnAttrs(f), "var-results") != nil || pairp(xaAirFnRets(f).1)) ? seeds.merging([nm: true]) { _, new in new } : seeds)
         let blks = xaAirFnBlocks(f)
         let r = xaBeWasmMvnScanBlks(nm, blks, 0, xaAirVNblks(blks), l2n, s0, tadj)
         return xaBeWasmMvnScanFns(fns.1, l2n, r.0, r.1)

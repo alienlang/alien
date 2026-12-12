@@ -1139,7 +1139,7 @@ function xaBeWasmEmitCall(ins, bi, ii, fx, mc, acc) {
     const a1 = ((!(dsk === null)) ? xaObjWasmMem(55n, 3n, al_wrap((8n * dsk)), xaBeWasmConv(nth(2n, cr), 126n, nth(0n, cr))) : (al_truthy(nth(4n, info)) ? (() => {
       const p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, null);
       return xaBeWasmNativePad(tail(p), xaBeWasmInfoNres(info), fx, xaBeWasmNativeRecv(head(p), fx, nth(0n, cr)));
-    })() : xaBeWasmRecv(ds, nth(2n, cr), xaBeWasmInfoNres(info), fx, nth(0n, cr))));
+    })() : xaBeWasmRecv(ds, nth(2n, cr), null, fx, nth(0n, cr))));
     return cons(xaBeWasmReloadAt(bi, ii, xs, fx, a1), nth(1n, cr));
   }
 }

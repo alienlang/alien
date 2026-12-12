@@ -1118,7 +1118,7 @@ func xaBeWasmEmitCall(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: Any
                 let p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, nil)
                 return xaBeWasmNativePad(p.1, xaBeWasmInfoNres(info), fx, xaBeWasmNativeRecv(p.0, fx, nth(0, cr)))
             } else {
-                return xaBeWasmRecv(ds, nth(2, cr), xaBeWasmInfoNres(info), fx, nth(0, cr))
+                return xaBeWasmRecv(ds, nth(2, cr), nil, fx, nth(0, cr))
             }
         }())
         return (xaBeWasmReloadAt(bi, ii, xs, fx, a1), nth(1, cr))
