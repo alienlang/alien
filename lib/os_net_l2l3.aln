@@ -1287,6 +1287,7 @@
   (def l2l3-eth-parse-v2 ((frame str) (facts LinkFacts)) -> (res/Result EthFrame str)
     (let ((n (len frame)))
       (cond
+        ((not (l2l3-mac-valid-p (linkfacts-mac facts))) (res/Err "eth_ifc_mac"))
         ((or (fx< n (ETH-MIN-RX-LEN)) (fx> n (ETH-MAX-FRAME-LEN))) (res/Err "eth_len"))
         (t
           (let ((dst (sub frame 0 6))

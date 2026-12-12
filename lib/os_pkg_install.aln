@@ -161,11 +161,17 @@
       ((fx= (byte a i) (byte b i)) (str-lt-at a b (fx+ i 1)))
       (t (fx< (byte a i) (byte b i)))))
 
-  (def- insert-sorted-str ((x str) (xs (list str))) -> (list str)
-    (if (or (null xs) (str-lt-at x (car xs) 0)) (cons x xs) (cons (car xs) (insert-sorted-str x (cdr xs)))))
+  ;; Reverse rev onto tail in O(1) stack.
+  (def- rev-append-strs ((rev (list str)) (tail (list str))) -> (list str)
+    (if (null rev) tail (rev-append-strs (cdr rev) (cons (car rev) tail))))
+
+  (def- insert-sorted-str ((x str) (xs (list str)) (rev (list str))) -> (list str)
+    (if (or (null xs) (str-lt-at x (car xs) 0))
+      (rev-append-strs rev (cons x xs))
+      (insert-sorted-str x (cdr xs) (cons (car xs) rev))))
 
   (def- sort-strs ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) acc (sort-strs (cdr xs) (insert-sorted-str (car xs) acc))))
+    (if (null xs) acc (sort-strs (cdr xs) (insert-sorted-str (car xs) acc nil))))
 
   (def- unique-sorted-p ((xs (list str))) -> bool
     (or (null xs) (null (cdr xs)) (and (not (equal (car xs) (car (cdr xs)))) (unique-sorted-p (cdr xs)))))
@@ -263,19 +269,21 @@
   (def pkg-reg-lookup ((reg PkgRegistry) (app-id str)) -> (? PkgRegRow)
     (if (has (pkgregistry-rows reg) app-id) (get (pkgregistry-rows reg) app-id) nil))
 
-  (def- hash-rows ((ks (list str)) (rs (map str PkgRegRow)) (acc str)) -> str
-    (if (null ks) (c/sha256 acc)
-      (let* ((k (car ks)) (r (get rs k)))
-        (hash-rows (cdr ks) rs
-                   (cat acc (bc/bpk-u32 (len k)) k (bc/bpk-u64 (pkgregrow-dom-id r))
-                        (bytes-byte (pkgregrow-state r)) (bytes-byte (pkgregrow-class r))
-                        (bc/bpk-u32 (pkgregrow-app-svn r)) (pkgregrow-pub-pin r)
-                        (bc/bpk-u64 (pkgregrow-rot-seq r)) (pkgregrow-aosa1-dig r))))))
+  (def- hash-rows ((ks (list str)) (rs (map str PkgRegRow)) (sb !strbuf)) -> str
+    (if (null ks) (c/sha256 (strbuf-to-str sb))
+      (let* ((k (car ks)) (r (get rs k))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb (bc/bpk-u32 (len k))) k))
+             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! s1 (bc/bpk-u64 (pkgregrow-dom-id r)))
+                                                                 (pkgregrow-state r)) (pkgregrow-class r)))
+             ((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! s2 (bc/bpk-u32 (pkgregrow-app-svn r))) (pkgregrow-pub-pin r))))
+        (hash-rows (cdr ks) rs (strbuf-push-str! (strbuf-push-str! s3 (bc/bpk-u64 (pkgregrow-rot-seq r)))
+                                                 (pkgregrow-aosa1-dig r))))))
 
   (def pkg-reg-digest ((reg PkgRegistry)) -> str
-    (hash-rows (sort-strs (map-keys (pkgregistry-rows reg)) nil) (pkgregistry-rows reg)
-               (cat "AOSREG1" (bytes-byte 0) (pkgregistry-store-uuid reg)
-                    (bc/bpk-u64 (pkgregistry-gen reg)) (bc/bpk-u64 (pkgregistry-dom-hwm reg)))))
+    (let* ((hdr (cat "AOSREG1" (bytes-byte 0) (pkgregistry-store-uuid reg)
+                     (bc/bpk-u64 (pkgregistry-gen reg)) (bc/bpk-u64 (pkgregistry-dom-hwm reg))))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-new (len hdr)) hdr)))
+      (hash-rows (sort-strs (map-keys (pkgregistry-rows reg)) nil) (pkgregistry-rows reg) sb)))
 
   ;; Verify PkgRegistry matches reconciled hardware-anchored AOSHF-AGG1 agg.c_pkg (C2 anti-rollback / stale-reg guard!).
   (def pkg-reg-matches-agg-p ((reg PkgRegistry) (agg ku/AggFreshCoord)) -> bool
