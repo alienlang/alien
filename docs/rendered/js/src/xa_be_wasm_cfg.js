@@ -4563,14 +4563,7 @@ function xaBeWasmPeepBytes(xs, prevOp, cstk, acc) {
           return xaBeWasmPeepNarrowUnscale(rest, cons(op, acc));
         }
       }
-    })() : (((op >= 48n) && (op <= 53n)) ? xaBeWasmPeepNarrowLoad(op, rest, acc) : (((op >= 194n) && (op <= 196n)) ? xaBeWasmPeepExtDup(op, rest, acc) : (((op === 91n) || (op === 92n) || (op === 97n) || (op === 98n)) ? xaBeWasmPeepFeqEqz(op, rest, acc) : ((op === 4n) ? (() => {
-      const m0 = xaBeWasmPeepIfBr(rest, acc);
-      if ((m0 === null)) {
-        return null;
-      } else {
-        return [head(m0), null, tail(m0)];
-      }
-    })() : ((op === 13n) ? (() => {
+    })() : (((op >= 48n) && (op <= 53n)) ? xaBeWasmPeepNarrowLoad(op, rest, acc) : (((op >= 194n) && (op <= 196n)) ? xaBeWasmPeepExtDup(op, rest, acc) : (((op === 91n) || (op === 92n) || (op === 97n) || (op === 98n)) ? xaBeWasmPeepFeqEqz(op, rest, acc) : ((op === 4n) ? xaBeWasmPeepIfBr(rest, prevOp, acc) : ((op === 13n) ? (() => {
       const m0 = xaBeWasmPeepBrif0Br(rest, cstk, prevOp, acc);
       if ((m0 === null)) {
         return null;
@@ -4596,8 +4589,13 @@ function xaBeWasmPeepBytes(xs, prevOp, cstk, acc) {
       const after = head(xaObjWasmPpCopyImm(op, rest, null));
       const sk = xaObjWasmPpSkipDbg(after, acc);
       const r = head(sk);
-      if ((pairp(r) && (!pairp(head(r))) && (head(r) === 26n))) {
-        return xaBeWasmPeepBytes(tail(r), null, cstk, tail(sk));
+      const pd = (
+        (pairp(r) && (!pairp(head(r))) && (head(r) === 26n))
+          ? cons(tail(r), tail(sk))
+          : xaBeWasmPeepPushDrop(after, acc)
+      );
+      if ((!(pd === null))) {
+        return xaBeWasmPeepBytes(head(pd), null, cstk, tail(pd));
       } else {
         const cp = xaObjWasmPpCopyImm(op, rest, cons(op, acc));
         return xaBeWasmPeepBytes(head(cp), null, cstk, tail(cp));
@@ -4612,8 +4610,9 @@ function xaBeWasmPeepBytes(xs, prevOp, cstk, acc) {
 
 /** Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body. */
 function xaBeWasmPeepOpt(body, np) {
-  const cnt = xaBeWasmPeepCount(body, new Map(), new Map(), new Map());
-  const b1 = xaBeWasmPeepDeadRw(body, np, nth(0n, cnt), nth(1n, cnt), nth(2n, cnt), null);
+  const b0 = xaBeWasmPeepCopyFwd(body, np);
+  const cnt = xaBeWasmPeepCount(b0, new Map(), new Map(), new Map());
+  const b1 = xaBeWasmPeepDeadRw(b0, np, nth(0n, cnt), nth(1n, cnt), nth(2n, cnt), null);
   const b2 = xaBeWasmPeepBytes(b1, null, null, null);
   return xaBeWasmPeepDeadBlocks(b2);
 }
@@ -4968,15 +4967,24 @@ function xaBeWasmClrComposeLmap(ks, cmap, lmap, np) {
   }
 }
 
-/** Finish one live function record through resolve, peepholes, `pp-body-rw`, local coloring, and relocal. */
+/** Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal. */
 // local
-function xaBeWasmFinishOne(r, tidx, amap, thunks, trapFn) {
+function xaBeWasmFinishOne(r, tidx, amap, thunks, trapFn, stubM) {
   const np = xaObjWasmLen(nth(1n, r));
-  const res0 = xaBeWasmResolveBody(nth(4n, r), amap, thunks, null);
-  const res1 = xaBeWasmPeepOpt(res0, np);
+  const res0 = xaBeWasmPeepOpt(xaBeWasmResolveBody(nth(4n, r), amap, thunks, null), np);
+  const fnm = nth(0n, r);
+  const res1 = (
+    (stringp(fnm) && al_truthy(stringEqAt(fnm, 0n, "__wasm_")))
+      ? res0
+      : xaBeWasmPeepStubLoads(
+        res0,
+        stubM,
+        al_bool((!(stringp(fnm) && al_truthy(stringEqAt(fnm, 0n, "rt_")))))
+      )
+  );
   const rw = xaObjWasmPpBodyRw(res1, np, nth(3n, r), nth(2n, r), trapFn);
   const cp = xaBeWasmColorLocalsMap(head(rw), np, nth(1n, r), nth(3n, r));
-  const crev = xaBeWasmPostColorPeep(head(cp));
+  const crev = xaBeWasmPcpExt(xaBeWasmPostColorPeep(head(cp)), np, stubM);
   const cmap = tail(cp);
   const lr = xaObjWasmPpRelocal(crev, np, nth(3n, r));
   const nspec = (pairp(tail(tail(tail(tail(tail(r)))))) ? nth(5n, r) : null);
@@ -5004,19 +5012,22 @@ function xaBeWasmFinishPrep(recs, idx, thunkBase, liveSeen, mc, pos, witems, liv
 
 /** Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items. */
 // local
-function xaBeWasmFinishLoop(items, amap, thunks, trapFn, acc) {
+function xaBeWasmFinishLoop(items, amap, thunks, trapFn, stubM, acc) {
   if ((items === null)) {
     return reverse(acc);
   } else {
     const it = head(items);
-    return xaBeWasmFinishLoop(tail(items), amap, thunks, trapFn, cons(cons(nth(0n, it), xaBeWasmFinishOne(nth(2n, it), nth(1n, it), amap, thunks, trapFn)), acc));
+    return xaBeWasmFinishLoop(tail(items), amap, thunks, trapFn, stubM, cons(
+      cons(nth(0n, it), xaBeWasmFinishOne(nth(2n, it), nth(1n, it), amap, thunks, trapFn, stubM)),
+      acc
+    ));
   }
 }
 
 /** `pmap-vec` worker finishing one LPT chunk of live Wasm functions. */
 function xaBeWasmFinishChunk(task) {
   const sh = tail(task);
-  return xaBeWasmFinishLoop(head(task), nth(0n, sh), nth(1n, sh), nth(2n, sh), null);
+  return xaBeWasmFinishLoop(head(task), nth(0n, sh), nth(1n, sh), nth(2n, sh), nth(3n, sh), null);
 }
 
 /** Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order. */
@@ -5033,7 +5044,9 @@ function xaBeWasmFinishAssemble(pos, total, livePairs, acc) {
 
 /** Finish live Wasm records in parallel LPT waves (or sequentially when small / `ALIEN_PAR_WORKERS=1`). */
 function xaBeWasmFinishFuncsLivePar(recs, idx, thunkBase, liveSeen, amap, mc) {
-  const prep = xaBeWasmFinishPrep(recs, idx, thunkBase, liveSeen, mc, 0n, null, 0n, null);
+  const stubM = xaBeWasmStubPeepMap(mc);
+  const seen2 = xaBeWasmStubPeepLive(stubM, liveSeen);
+  const prep = xaBeWasmFinishPrep(recs, idx, thunkBase, seen2, mc, 0n, null, 0n, null);
   const mc2 = nth(0n, prep);
   const names = nth(1n, prep);
   const witems = nth(2n, prep);
@@ -5044,10 +5057,10 @@ function xaBeWasmFinishFuncsLivePar(recs, idx, thunkBase, liveSeen, amap, mc) {
   const nw = xaBeWasmChooseWorkers(liveCnt, mc2);
   const livePairs = (
     ((liveCnt < 16n) || (nw <= 1n))
-      ? xaBeWasmFinishLoop(xaBeWasmStripWeights(witems, null), amap, thunks, trapFn, null)
+      ? xaBeWasmFinishLoop(xaBeWasmStripWeights(witems, null), amap, thunks, trapFn, stubM, null)
       : (() => {
         const buckets = xaAirOptParLptBuckets(witems, nw);
-        const tasks = xaAirOptParMkTasks(buckets, [amap, thunks, trapFn], null);
+        const tasks = xaAirOptParMkTasks(buckets, [amap, thunks, trapFn, stubM], null);
         const resVec = pmapVec(xaBeWasmFinishChunk, tasks);
         return xaAirOptParMergeRunsIdx(xaBeWasmParCollectRuns(resVec, 0n, al_len(resVec), null));
       })()

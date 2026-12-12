@@ -438,8 +438,29 @@ def xa_be_wasm_diet_stub_specs():
         ["__wasm_st32_o", ["i64", "i64", "i64"], None, [126, 126, 126], None],
         ["__wasm_ld64_x8", ["i64", "i64", "i64"], ["i64"], [126, 126, 126], [126]],
         ["__wasm_st64_x8", ["i64", "i64", "i64", "i64"], None, [126, 126, 126, 126], None],
+        ["__wasm_ld64_x8_11", ["i64", "i64"], ["i64"], [126, 126], [126]],
+        ["__wasm_st64_x8_11", ["i64", "i64", "i64"], None, [126, 126, 126], None],
         ["__wasm_ld32_x4", ["i64", "i64", "i64"], ["i64"], [126, 126, 126], [126]],
         ["__wasm_st32_x4", ["i64", "i64", "i64", "i64"], None, [126, 126, 126, 126], None],
+        ["__wasm_ld32_x4_11", ["i64", "i64"], ["i64"], [126, 126], [126]],
+        ["__wasm_st32_x4_11", ["i64", "i64", "i64"], None, [126, 126, 126], None],
+        ["__wasm_ld8u", ["i64"], ["i64"], [126], [126]],
+        ["__wasm_ld8u_o", ["i64", "i64"], ["i64"], [126, 126], [126]],
+        ["__wasm_ld8_x1_14", ["i64", "i64"], ["i64"], [126, 126], [126]],
+        ["__wasm_ld8u_x1_14", ["i64", "i64"], ["i64"], [126, 126], [126]],
+        ["__wasm_ld8_x1_11", ["i64", "i64"], ["i64"], [126, 126], [126]],
+        ["__wasm_ld8u_x1_11", ["i64", "i64"], ["i64"], [126, 126], [126]],
+        ["__wasm_st8_x1_11", ["i64", "i64", "i64"], None, [126, 126, 126], None],
+        ["__wasm_st8_x1_19", ["i64", "i64", "i64"], None, [126, 126, 126], None],
+        ["__wasm_tag1_ne", ["i64"], ["i32"], [126], [127]],
+        ["__wasm_tag1_eq", ["i64"], ["i32"], [126], [127]],
+        ["__wasm_tag5_ne", ["i64"], ["i32"], [126], [127]],
+        ["__wasm_tag5_eq", ["i64"], ["i32"], [126], [127]],
+        ["__wasm_tag2_ne", ["i64"], ["i32"], [126], [127]],
+        ["__wasm_tag2_eq", ["i64"], ["i32"], [126], [127]],
+        ["__wasm_vec_wr", ["i64"], ["i64"], [126], [126]],
+        ["__wasm_shl3_ovf", ["i64"], ["i32", "i64"], [126], [127, 126]],
+        ["__wasm_shl3_ok", ["i64"], ["i32", "i64"], [126], [127, 126]],
         ["__wasm_sdiv", ["i64", "i64"], ["i64"], [126, 126], [126]],
         ["__wasm_udiv", ["i64", "i64"], ["i64"], [126, 126], [126]],
         ["__wasm_srem", ["i64", "i64"], ["i64"], [126, 126], [126]],
@@ -483,7 +504,11 @@ def xa_be_wasm_diet_stub_specs():
         ["__wasm_w8", ["i64"], None, [126], None],
         ["__wasm_w9", ["i64"], None, [126], None],
         ["__wasm_w10", ["i64"], None, [126], None],
-        ["__wasm_w11", ["i64"], None, [126], None]
+        ["__wasm_w11", ["i64"], None, [126], None],
+        ["__wasm_w12", ["i64"], None, [126], None],
+        ["__wasm_w13", ["i64"], None, [126], None],
+        ["__wasm_w14", ["i64"], None, [126], None],
+        ["__wasm_w15", ["i64"], None, [126], None]
     ]
 
 # Body of outlined shadow-stack root load `__wasm_r<k>` `() -> (i64)`: loads `[$g_tsb + 8*k]`.
@@ -588,6 +613,10 @@ def xa_be_wasm_diet_stub_body(nm, mc):
         "__wasm_w9"(xa_be_wasm_wslot_body(9)),
         "__wasm_w10"(xa_be_wasm_wslot_body(10)),
         "__wasm_w11"(xa_be_wasm_wslot_body(11)),
+        "__wasm_w12"(xa_be_wasm_wslot_body(12)),
+        "__wasm_w13"(xa_be_wasm_wslot_body(13)),
+        "__wasm_w14"(xa_be_wasm_wslot_body(14)),
+        "__wasm_w15"(xa_be_wasm_wslot_body(15)),
         "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(None, mc)),
         "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(True, mc)),
         "__wasm_epi_ssp"(
@@ -599,81 +628,35 @@ def xa_be_wasm_diet_stub_body(nm, mc):
         "__wasm_pro_ssp384"(xa_be_wasm_pro_ssp384_body(None, mc)),
         "__wasm_pro_ssp384_ng"(xa_be_wasm_pro_ssp384_body(True, mc)),
         "__wasm_epi_ssp384"([None, xa_be_wasm_asm(None, gget(xa_be_wasm_g_ssp()), i64(384), op(124), gset(xa_be_wasm_g_ssp()))]),
-        "__wasm_ld32"([None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk4", mc), mem(52, 2, 0))]),
-        "__wasm_ld32_o"([None, xa_be_wasm_asm(None, lget(0), lget(1), op(124), call_fn("__wasm_chk4", mc), mem(52, 2, 0))]),
-        "__wasm_st32"([None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk4", mc), lget(1), mem(62, 2, 0))]),
-        "__wasm_st32_o"(
-            [
-                None,
-                xa_be_wasm_asm(None, lget(0), lget(1), op(124), call_fn("__wasm_chk4", mc), lget(2), mem(62, 2, 0))
-            ]
-        ),
-        "__wasm_ld64_x8"(
-            [
-                None,
-                xa_be_wasm_asm(
-                    None,
-                    lget(0),
-                    lget(1),
-                    i64(3),
-                    op(134),
-                    op(124),
-                    lget(2),
-                    op(124),
-                    rcall(xa_be_wasm_fidx("__wasm_ld64", mc), mc)
-                )
-            ]
-        ),
-        "__wasm_st64_x8"(
-            [
-                None,
-                xa_be_wasm_asm(
-                    None,
-                    lget(0),
-                    lget(1),
-                    i64(3),
-                    op(134),
-                    op(124),
-                    lget(2),
-                    op(124),
-                    lget(3),
-                    rcall(xa_be_wasm_fidx("__wasm_st64", mc), mc)
-                )
-            ]
-        ),
-        "__wasm_ld32_x4"(
-            [
-                None,
-                xa_be_wasm_asm(
-                    None,
-                    lget(0),
-                    lget(1),
-                    i64(2),
-                    op(134),
-                    op(124),
-                    lget(2),
-                    op(124),
-                    rcall(xa_be_wasm_fidx("__wasm_ld32", mc), mc)
-                )
-            ]
-        ),
-        "__wasm_st32_x4"(
-            [
-                None,
-                xa_be_wasm_asm(
-                    None,
-                    lget(0),
-                    lget(1),
-                    i64(2),
-                    op(134),
-                    op(124),
-                    lget(2),
-                    op(124),
-                    lget(3),
-                    rcall(xa_be_wasm_fidx("__wasm_st32", mc), mc)
-                )
-            ]
-        ),
+        "__wasm_ld32"(xa_be_wasm_ld_k_body(0, 4, 52, 2, mc)),
+        "__wasm_ld32_o"(xa_be_wasm_ld_o_body(4, 52, 2, mc)),
+        "__wasm_st32"(xa_be_wasm_st_k_body(0, 4, 62, 2, mc)),
+        "__wasm_st32_o"(xa_be_wasm_st_o_body(4, 62, 2, mc)),
+        "__wasm_ld64_x8"(xa_be_wasm_ldx_o_body(3, 8, 41, 3, mc)),
+        "__wasm_st64_x8"(xa_be_wasm_stx_o_body(3, 8, 55, 3, mc)),
+        "__wasm_ld64_x8_11"(xa_be_wasm_ldx_k_body(3, 11, 8, 41, 3, mc)),
+        "__wasm_st64_x8_11"(xa_be_wasm_stx_k_body(3, 11, 8, 55, 3, mc)),
+        "__wasm_ld32_x4"(xa_be_wasm_ldx_o_body(2, 4, 52, 2, mc)),
+        "__wasm_st32_x4"(xa_be_wasm_stx_o_body(2, 4, 62, 2, mc)),
+        "__wasm_ld32_x4_11"(xa_be_wasm_ldx_k_body(2, 11, 4, 52, 2, mc)),
+        "__wasm_st32_x4_11"(xa_be_wasm_stx_k_body(2, 11, 4, 62, 2, mc)),
+        "__wasm_ld8u"(xa_be_wasm_ld_k_body(0, 1, 49, 0, mc)),
+        "__wasm_ld8u_o"(xa_be_wasm_ld_o_body(1, 49, 0, mc)),
+        "__wasm_ld8_x1_14"(xa_be_wasm_ldx_k_body(0, 14, 1, 48, 0, mc)),
+        "__wasm_ld8u_x1_14"(xa_be_wasm_ldx_k_body(0, 14, 1, 49, 0, mc)),
+        "__wasm_ld8_x1_11"(xa_be_wasm_ldx_k_body(0, 11, 1, 48, 0, mc)),
+        "__wasm_ld8u_x1_11"(xa_be_wasm_ldx_k_body(0, 11, 1, 49, 0, mc)),
+        "__wasm_st8_x1_11"(xa_be_wasm_stx_k_body(0, 11, 1, 60, 0, mc)),
+        "__wasm_st8_x1_19"(xa_be_wasm_stx_k_body(0, 19, 1, 60, 0, mc)),
+        "__wasm_tag1_ne"(xa_be_wasm_tag_chk_body(1, 82)),
+        "__wasm_tag1_eq"(xa_be_wasm_tag_chk_body(1, 81)),
+        "__wasm_tag5_ne"(xa_be_wasm_tag_chk_body(5, 82)),
+        "__wasm_tag5_eq"(xa_be_wasm_tag_chk_body(5, 81)),
+        "__wasm_tag2_ne"(xa_be_wasm_tag_chk_body(2, 82)),
+        "__wasm_tag2_eq"(xa_be_wasm_tag_chk_body(2, 81)),
+        "__wasm_vec_wr"(xa_be_wasm_vec_wr_body(mc)),
+        "__wasm_shl3_ovf"(xa_be_wasm_shl3_chk_body(82)),
+        "__wasm_shl3_ok"(xa_be_wasm_shl3_chk_body(81)),
         "__wasm_udiv"([None, xa_be_wasm_asm(None, lget(1), op(80), trap_if("rt_div_zero", mc), lget(0), lget(1), op(128))]),
         "__wasm_urem"([None, xa_be_wasm_asm(None, lget(1), op(80), trap_if("rt_div_zero", mc), lget(0), lget(1), op(130))]),
         "__wasm_sdiv"(
@@ -922,7 +905,7 @@ def xa_be_wasm_divrem_diet(ins, kind, fx, mc, acc):
     else:
         return xa_be_wasm_divrem_fallback(ins, kind, fx, mc, acc)
 
-# Compact `l.loadx` lowering using outlined `__wasm_ld64_x8` / `__wasm_ld32_x4` when scale matches 8 / 4.
+# Compact `l.loadx` lowering using outlined single-level indexed stubs (`_11`/`_14` fixed-offset and general).
 def xa_be_wasm_emit_loadx_diet(ins, fx, mc, acc):
     args = xa_air_inst_args(ins)
     ty = xa_be_wasm_imm_type(args)
@@ -935,44 +918,36 @@ def xa_be_wasm_emit_loadx_diet(ins, fx, mc, acc):
     scale = nth(2, rest)
     off = (nth(3, rest) if (xa_list_len(rest) >= 4) else [sym("imm-i"), 0])
     sk = (xa_air_v_op_arg1(scale) if al_eq(xa_air_v_op_tag(scale), sym("imm-i")) else 0)
-    x8_info = (
-        xa_be_wasm_fn_info("__wasm_ld64_x8", mc)
-        if (al_num_eq(sk, 8) and
-            al_num_eq(xa_be_wasm_mem_vt(mty), 126) and
-            al_num_eq(xa_be_wasm_mem_width(mty), 8))
-        else None
-    )
-    x4_info = (
-        xa_be_wasm_fn_info("__wasm_ld32_x4", mc)
-        if (al_num_eq(sk, 4) and al_equal(mty, "i32"))
-        else None
-    )
-    stub = (x8_info if (not (x8_info is None)) else x4_info)
-    if (not (stub is None)):
+    ok = (xa_air_v_op_arg1(off) if al_eq(xa_air_v_op_tag(off), sym("imm-i")) else None)
+    spec = xa_be_wasm_ldx_spec_stub(mty, sk, ok, mc)
+    stub = (None if (not (spec is None)) else xa_be_wasm_ldx_gen_stub(mty, sk, mc))
+    if (not (spec is None)):
+        r0 = xa_be_wasm_op(nth(0, rest), 126, None, fx, mc, a0)
+        r1 = xa_be_wasm_op(nth(1, rest), 126, None, fx, tail(r0), head(r0))
+        return cons(xa_be_wasm_set_pre(dn, dsk, 126, fx, xa_obj_wasm_call(nth(0, spec), head(r1))), tail(r1))
+    elif (not (stub is None)):
         r0 = xa_be_wasm_op(nth(0, rest), 126, None, fx, mc, a0)
         r1 = xa_be_wasm_op(nth(1, rest), 126, None, fx, tail(r0), head(r0))
         r2 = xa_be_wasm_op(off, 126, None, fx, tail(r1), head(r1))
         return cons(xa_be_wasm_set_pre(dn, dsk, 126, fx, xa_obj_wasm_call(nth(0, stub), head(r2))), tail(r2))
+    elif (not (xa_be_wasm_fn_info("__wasm_chk8", mc) is None)):
+        r = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, a0)
+        return cons(
+            xa_be_wasm_set_pre(dn, dsk, xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty(mty, head(r))),
+            tail(r)
+        )
     else:
-        chk_p = al_bool((not (xa_be_wasm_fn_info("__wasm_chk8", mc) is None)))
-        if al_truthy(chk_p):
-            r = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, a0)
-            return cons(
-                xa_be_wasm_set_pre(dn, dsk, xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty(mty, head(r))),
-                tail(r)
-            )
-        else:
-            r = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, a0)
-            return cons(
-                xa_be_wasm_set_pre(
-                    dn,
-                    dsk,
-                    xa_be_wasm_mem_vt(mty),
-                    fx,
-                    xa_be_wasm_load_ty_o(mty, xa_be_wasm_moff(off), head(r))
-                ),
-                tail(r)
-            )
+        r = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, a0)
+        return cons(
+            xa_be_wasm_set_pre(
+                dn,
+                dsk,
+                xa_be_wasm_mem_vt(mty),
+                fx,
+                xa_be_wasm_load_ty_o(mty, xa_be_wasm_moff(off), head(r))
+            ),
+            tail(r)
+        )
 
 # Lower l.fcmp (pred a b) producing b1, directly on the stack for simple IEEE predicates and `ord x x`.
 def xa_be_wasm_fcmp_diet(ins, fx, mc, acc):
@@ -1070,7 +1045,7 @@ def xa_be_wasm_fcmp_diet(ins, fx, mc, acc):
         )
         return cons(xa_be_wasm_set(dn, 127, fx, a2), tail(r1))
 
-# Compact `l.storex` lowering using outlined `__wasm_st64_x8` / `__wasm_st32_x4` when scale matches 8 / 4.
+# Compact `l.storex` lowering using outlined single-level indexed stubs (`_11`/`_19` fixed-offset and general).
 def xa_be_wasm_emit_storex_diet(ins, fx, mc, acc):
     args = xa_air_inst_args(ins)
     ty = xa_be_wasm_imm_type(args)
@@ -1081,35 +1056,28 @@ def xa_be_wasm_emit_storex_diet(ins, fx, mc, acc):
     off = (nth(3, rest) if (n >= 5) else [sym("imm-i"), 0])
     mty = (xa_be_wasm_opty(vop, fx) if (ty is None) else ty)
     sk = (xa_air_v_op_arg1(scale) if al_eq(xa_air_v_op_tag(scale), sym("imm-i")) else 0)
-    x8_info = (
-        xa_be_wasm_fn_info("__wasm_st64_x8", mc)
-        if (al_num_eq(sk, 8) and
-            al_num_eq(xa_be_wasm_mem_vt(mty), 126) and
-            al_num_eq(xa_be_wasm_mem_width(mty), 8))
-        else None
-    )
-    x4_info = (
-        xa_be_wasm_fn_info("__wasm_st32_x4", mc)
-        if (al_num_eq(sk, 4) and al_equal(mty, "i32"))
-        else None
-    )
-    stub = (x8_info if (not (x8_info is None)) else x4_info)
-    if (not (stub is None)):
+    ok = (xa_air_v_op_arg1(off) if al_eq(xa_air_v_op_tag(off), sym("imm-i")) else None)
+    spec = xa_be_wasm_stx_spec_stub(mty, sk, ok, mc)
+    stub = (None if (not (spec is None)) else xa_be_wasm_stx_gen_stub(mty, sk, mc))
+    if (not (spec is None)):
+        r0 = xa_be_wasm_op(nth(0, rest), 126, None, fx, mc, acc)
+        r1 = xa_be_wasm_op(nth(1, rest), 126, None, fx, tail(r0), head(r0))
+        r2 = xa_be_wasm_op(vop, 126, None, fx, tail(r1), head(r1))
+        return cons(xa_obj_wasm_call(nth(0, spec), head(r2)), tail(r2))
+    elif (not (stub is None)):
         r0 = xa_be_wasm_op(nth(0, rest), 126, None, fx, mc, acc)
         r1 = xa_be_wasm_op(nth(1, rest), 126, None, fx, tail(r0), head(r0))
         r2 = xa_be_wasm_op(off, 126, None, fx, tail(r1), head(r1))
         r3 = xa_be_wasm_op(vop, 126, None, fx, tail(r2), head(r2))
         return cons(xa_obj_wasm_call(nth(0, stub), head(r3)), tail(r3))
+    elif (not (xa_be_wasm_fn_info("__wasm_chk8", mc) is None)):
+        r0 = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, acc)
+        r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0))
+        return cons(xa_be_wasm_store_ty(mty, head(r1)), tail(r1))
     else:
-        chk_p = al_bool((not (xa_be_wasm_fn_info("__wasm_chk8", mc) is None)))
-        if al_truthy(chk_p):
-            r0 = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, acc)
-            r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0))
-            return cons(xa_be_wasm_store_ty(mty, head(r1)), tail(r1))
-        else:
-            r0 = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, acc)
-            r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0))
-            return cons(xa_be_wasm_store_ty_o(mty, xa_be_wasm_moff(off), head(r1)), tail(r1))
+        r0 = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), scale, off, xa_be_wasm_mem_width(mty), fx, mc, acc)
+        r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0))
+        return cons(xa_be_wasm_store_ty_o(mty, xa_be_wasm_moff(off), head(r1)), tail(r1))
 
 # True when a wide vector instruction `ins` uses only ops Wasm32 SIMD128 can lower after 2x128-bit splitting.
 # local

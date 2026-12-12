@@ -5483,12 +5483,7 @@ func xaBeWasmPeepBytes(xs any, prevOp any, cstk any, acc any) any {
 			} else if ((op == 91) || (op == 92) || (op == 97) || (op == 98)) {
 				return xaBeWasmPeepFeqEqz(op, rest, acc)
 			} else if (op == 4) {
-				m0 := xaBeWasmPeepIfBr(rest, acc)
-				if (m0 == nil) {
-					return nil
-				} else {
-					return []any{alHead(m0), nil, alTail(m0)}
-				}
+				return xaBeWasmPeepIfBr(rest, prevOp, acc)
 			} else if (op == 13) {
 				m0 := xaBeWasmPeepBrif0Br(rest, cstk, prevOp, acc)
 				if (m0 == nil) {
@@ -5518,8 +5513,9 @@ func xaBeWasmPeepBytes(xs any, prevOp any, cstk any, acc any) any {
 			after := alHead(xaObjWasmPpCopyImm(op, rest, nil))
 			sk := xaObjWasmPpSkipDbg(after, acc)
 			r := alHead(sk)
-			if (pairp(r) && (!pairp(alHead(r))) && (alHead(r) == 26)) {
-				return xaBeWasmPeepBytes(alTail(r), nil, cstk, alTail(sk))
+			pd := func() any { if (pairp(r) && (!pairp(alHead(r))) && (alHead(r) == 26)) { return alCons(alTail(r), alTail(sk)) }; return xaBeWasmPeepPushDrop(after, acc) }()
+			if (!(pd == nil)) {
+				return xaBeWasmPeepBytes(alHead(pd), nil, cstk, alTail(pd))
 			} else {
 				cp := xaObjWasmPpCopyImm(op, rest, alCons(op, acc))
 				return xaBeWasmPeepBytes(alHead(cp), nil, cstk, alTail(cp))
@@ -5550,8 +5546,9 @@ func xaBeWasmPeepBytes(xs any, prevOp any, cstk any, acc any) any {
 
 // Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body.
 func xaBeWasmPeepOpt(body any, np any) any {
-	cnt := xaBeWasmPeepCount(body, map[any]any{}, map[any]any{}, map[any]any{})
-	b1 := xaBeWasmPeepDeadRw(body, np, nth(0, cnt), nth(1, cnt), nth(2, cnt), nil)
+	b0 := xaBeWasmPeepCopyFwd(body, np)
+	cnt := xaBeWasmPeepCount(b0, map[any]any{}, map[any]any{}, map[any]any{})
+	b1 := xaBeWasmPeepDeadRw(b0, np, nth(0, cnt), nth(1, cnt), nth(2, cnt), nil)
 	b2 := xaBeWasmPeepBytes(b1, nil, nil, nil)
 	return xaBeWasmPeepDeadBlocks(b2)
 }
@@ -6009,15 +6006,16 @@ func xaBeWasmClrComposeLmap(ks any, cmap any, lmap any, np any) any {
 	}
 }
 
-// Finish one live function record through resolve, peepholes, `pp-body-rw`, local coloring, and relocal.
+// Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
 // local
-func xaBeWasmFinishOne(r any, tidx any, amap any, thunks any, trapFn any) any {
+func xaBeWasmFinishOne(r any, tidx any, amap any, thunks any, trapFn any, stubM any) any {
 	np := xaObjWasmLen(nth(1, r))
-	res0 := xaBeWasmResolveBody(nth(4, r), amap, thunks, nil)
-	res1 := xaBeWasmPeepOpt(res0, np)
+	res0 := xaBeWasmPeepOpt(xaBeWasmResolveBody(nth(4, r), amap, thunks, nil), np)
+	fnm := nth(0, r)
+	res1 := func() any { if (stringp(fnm) && alTruthy(stringEqAt(fnm, 0, "__wasm_"))) { return res0 }; return xaBeWasmPeepStubLoads(res0, stubM, (!(stringp(fnm) && alTruthy(stringEqAt(fnm, 0, "rt_"))))) }()
 	rw := xaObjWasmPpBodyRw(res1, np, nth(3, r), nth(2, r), trapFn)
 	cp := xaBeWasmColorLocalsMap(alHead(rw), np, nth(1, r), nth(3, r))
-	crev := xaBeWasmPostColorPeep(alHead(cp))
+	crev := xaBeWasmPcpExt(xaBeWasmPostColorPeep(alHead(cp)), np, stubM)
 	cmap := alTail(cp)
 	lr := xaObjWasmPpRelocal(crev, np, nth(3, r))
 	nspec := func() any { if pairp(alTail(alTail(alTail(alTail(alTail(r)))))) { return nth(5, r) }; return nil }()
@@ -6065,7 +6063,7 @@ func xaBeWasmFinishPrep(recs any, idx any, thunkBase any, liveSeen any, mc any, 
 
 // Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
 // local
-func xaBeWasmFinishLoop(items any, amap any, thunks any, trapFn any, acc any) any {
+func xaBeWasmFinishLoop(items any, amap any, thunks any, trapFn any, stubM any, acc any) any {
 	if (items == nil) {
 		return reverse(acc)
 	} else {
@@ -6075,7 +6073,8 @@ func xaBeWasmFinishLoop(items any, amap any, thunks any, trapFn any, acc any) an
 			amap,
 			thunks,
 			trapFn,
-			alCons(alCons(nth(0, it), xaBeWasmFinishOne(nth(2, it), nth(1, it), amap, thunks, trapFn)), acc),
+			stubM,
+			alCons(alCons(nth(0, it), xaBeWasmFinishOne(nth(2, it), nth(1, it), amap, thunks, trapFn, stubM)), acc),
 		)
 	}
 }
@@ -6083,7 +6082,7 @@ func xaBeWasmFinishLoop(items any, amap any, thunks any, trapFn any, acc any) an
 // `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
 func xaBeWasmFinishChunk(task any) any {
 	sh := alTail(task)
-	return xaBeWasmFinishLoop(alHead(task), nth(0, sh), nth(1, sh), nth(2, sh), nil)
+	return xaBeWasmFinishLoop(alHead(task), nth(0, sh), nth(1, sh), nth(2, sh), nth(3, sh), nil)
 }
 
 // Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order.
@@ -6110,7 +6109,9 @@ func xaBeWasmFinishAssemble(pos any, total any, livePairs any, acc any) any {
 
 // Finish live Wasm records in parallel LPT waves (or sequentially when small / `ALIEN_PAR_WORKERS=1`).
 func xaBeWasmFinishFuncsLivePar(recs any, idx any, thunkBase any, liveSeen any, amap any, mc any) any {
-	prep := xaBeWasmFinishPrep(recs, idx, thunkBase, liveSeen, mc, 0, nil, 0, nil)
+	stubM := xaBeWasmStubPeepMap(mc)
+	seen2 := xaBeWasmStubPeepLive(stubM, liveSeen)
+	prep := xaBeWasmFinishPrep(recs, idx, thunkBase, seen2, mc, 0, nil, 0, nil)
 	mc2 := nth(0, prep)
 	names := nth(1, prep)
 	witems := nth(2, prep)
@@ -6121,10 +6122,10 @@ func xaBeWasmFinishFuncsLivePar(recs any, idx any, thunkBase any, liveSeen any, 
 	nw := xaBeWasmChooseWorkers(liveCnt, mc2)
 	livePairs := func() any {
 		if ((liveCnt < 16) || (nw <= 1)) {
-			return xaBeWasmFinishLoop(xaBeWasmStripWeights(witems, nil), amap, thunks, trapFn, nil)
+			return xaBeWasmFinishLoop(xaBeWasmStripWeights(witems, nil), amap, thunks, trapFn, stubM, nil)
 		} else {
 			buckets := xaAirOptParLptBuckets(witems, nw)
-			tasks := xaAirOptParMkTasks(buckets, []any{amap, thunks, trapFn}, nil)
+			tasks := xaAirOptParMkTasks(buckets, []any{amap, thunks, trapFn, stubM}, nil)
 			resVec := pmapVec(xaBeWasmFinishChunk, tasks)
 			return xaAirOptParMergeRunsIdx(xaBeWasmParCollectRuns(resVec, 0, alLen(resVec), nil))
 		}

@@ -2709,6 +2709,8 @@ func xaBeA64PeepPairAt(xs any, fpOnly any, x16Ok any, x17Ok any) any {
 				return alCons(r2, []any{p})
 			} else if ((!alTruthy(fpOnly)) && alTruthy(xaBeA64PeepPairCopy16(xs, x16Ok, x17Ok))) {
 				return xaBeA64PeepPairCopy16(xs, x16Ok, x17Ok)
+			} else if ((!alTruthy(fpOnly)) && alTruthy(xaBeA64PairGap1Store(xs, x17Ok))) {
+				return xaBeA64PairGap1Store(xs, x17Ok)
 			} else if (pairp(r2) && alTruthy(xaBeA64PeepMidCandP(m0, i1))) {
 				return alOr(
 					xaBeA64PeepPairOverOne(i0, m0, r1),

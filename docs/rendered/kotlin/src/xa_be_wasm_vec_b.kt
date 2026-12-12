@@ -477,6 +477,14 @@ fun xaBeWasmDietStubSpecs(): Any? {
             null
         ),
         listOf(
+            "__wasm_ld64_x8_11",
+            listOf("i64", "i64"),
+            listOf("i64"),
+            listOf(126L, 126L),
+            listOf(126L)
+        ),
+        listOf("__wasm_st64_x8_11", listOf("i64", "i64", "i64"), null, listOf(126L, 126L, 126L), null),
+        listOf(
             "__wasm_ld32_x4",
             listOf("i64", "i64", "i64"),
             listOf("i64"),
@@ -490,6 +498,55 @@ fun xaBeWasmDietStubSpecs(): Any? {
             listOf(126L, 126L, 126L, 126L),
             null
         ),
+        listOf(
+            "__wasm_ld32_x4_11",
+            listOf("i64", "i64"),
+            listOf("i64"),
+            listOf(126L, 126L),
+            listOf(126L)
+        ),
+        listOf("__wasm_st32_x4_11", listOf("i64", "i64", "i64"), null, listOf(126L, 126L, 126L), null),
+        listOf("__wasm_ld8u", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
+        listOf("__wasm_ld8u_o", listOf("i64", "i64"), listOf("i64"), listOf(126L, 126L), listOf(126L)),
+        listOf(
+            "__wasm_ld8_x1_14",
+            listOf("i64", "i64"),
+            listOf("i64"),
+            listOf(126L, 126L),
+            listOf(126L)
+        ),
+        listOf(
+            "__wasm_ld8u_x1_14",
+            listOf("i64", "i64"),
+            listOf("i64"),
+            listOf(126L, 126L),
+            listOf(126L)
+        ),
+        listOf(
+            "__wasm_ld8_x1_11",
+            listOf("i64", "i64"),
+            listOf("i64"),
+            listOf(126L, 126L),
+            listOf(126L)
+        ),
+        listOf(
+            "__wasm_ld8u_x1_11",
+            listOf("i64", "i64"),
+            listOf("i64"),
+            listOf(126L, 126L),
+            listOf(126L)
+        ),
+        listOf("__wasm_st8_x1_11", listOf("i64", "i64", "i64"), null, listOf(126L, 126L, 126L), null),
+        listOf("__wasm_st8_x1_19", listOf("i64", "i64", "i64"), null, listOf(126L, 126L, 126L), null),
+        listOf("__wasm_tag1_ne", listOf("i64"), listOf("i32"), listOf(126L), listOf(127L)),
+        listOf("__wasm_tag1_eq", listOf("i64"), listOf("i32"), listOf(126L), listOf(127L)),
+        listOf("__wasm_tag5_ne", listOf("i64"), listOf("i32"), listOf(126L), listOf(127L)),
+        listOf("__wasm_tag5_eq", listOf("i64"), listOf("i32"), listOf(126L), listOf(127L)),
+        listOf("__wasm_tag2_ne", listOf("i64"), listOf("i32"), listOf(126L), listOf(127L)),
+        listOf("__wasm_tag2_eq", listOf("i64"), listOf("i32"), listOf(126L), listOf(127L)),
+        listOf("__wasm_vec_wr", listOf("i64"), listOf("i64"), listOf(126L), listOf(126L)),
+        listOf("__wasm_shl3_ovf", listOf("i64"), listOf("i32", "i64"), listOf(126L), listOf(127L, 126L)),
+        listOf("__wasm_shl3_ok", listOf("i64"), listOf("i32", "i64"), listOf(126L), listOf(127L, 126L)),
         listOf("__wasm_sdiv", listOf("i64", "i64"), listOf("i64"), listOf(126L, 126L), listOf(126L)),
         listOf("__wasm_udiv", listOf("i64", "i64"), listOf("i64"), listOf(126L, 126L), listOf(126L)),
         listOf("__wasm_srem", listOf("i64", "i64"), listOf("i64"), listOf(126L, 126L), listOf(126L)),
@@ -539,7 +596,11 @@ fun xaBeWasmDietStubSpecs(): Any? {
         listOf("__wasm_w8", listOf("i64"), null, listOf(126L), null),
         listOf("__wasm_w9", listOf("i64"), null, listOf(126L), null),
         listOf("__wasm_w10", listOf("i64"), null, listOf(126L), null),
-        listOf("__wasm_w11", listOf("i64"), null, listOf(126L), null)
+        listOf("__wasm_w11", listOf("i64"), null, listOf(126L), null),
+        listOf("__wasm_w12", listOf("i64"), null, listOf(126L), null),
+        listOf("__wasm_w13", listOf("i64"), null, listOf(126L), null),
+        listOf("__wasm_w14", listOf("i64"), null, listOf(126L), null),
+        listOf("__wasm_w15", listOf("i64"), null, listOf(126L), null)
     )
 }
 
@@ -639,6 +700,10 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
         "__wasm_w9"(xaBeWasmWslotBody(9L)),
         "__wasm_w10"(xaBeWasmWslotBody(10L)),
         "__wasm_w11"(xaBeWasmWslotBody(11L)),
+        "__wasm_w12"(xaBeWasmWslotBody(12L)),
+        "__wasm_w13"(xaBeWasmWslotBody(13L)),
+        "__wasm_w14"(xaBeWasmWslotBody(14L)),
+        "__wasm_w15"(xaBeWasmWslotBody(15L)),
         "__wasm_pro_nat"(xaBeWasmProNatBody(null, mc)),
         "__wasm_pro_nat_ng"(xaBeWasmProNatBody(true, mc)),
         "__wasm_epi_ssp"(
@@ -650,94 +715,35 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
         "__wasm_pro_ssp384"(xaBeWasmProSsp384Body(null, mc)),
         "__wasm_pro_ssp384_ng"(xaBeWasmProSsp384Body(true, mc)),
         "__wasm_epi_ssp384"(listOf(null, xaBeWasmAsm(null, gget(xaBeWasmGSsp()), i64(384L), op(124L), gset(xaBeWasmGSsp())))),
-        "__wasm_ld32"(listOf(null, xaBeWasmAsm(null, lget(0L), callFn("__wasm_chk4", mc), mem(52L, 2L, 0L)))),
-        "__wasm_ld32_o"(
-            listOf(
-                null,
-                xaBeWasmAsm(null, lget(0L), lget(1L), op(124L), callFn("__wasm_chk4", mc), mem(52L, 2L, 0L))
-            )
-        ),
-        "__wasm_st32"(listOf(null, xaBeWasmAsm(null, lget(0L), callFn("__wasm_chk4", mc), lget(1L), mem(62L, 2L, 0L)))),
-        "__wasm_st32_o"(
-            listOf(
-                null,
-                xaBeWasmAsm(
-                    null,
-                    lget(0L),
-                    lget(1L),
-                    op(124L),
-                    callFn("__wasm_chk4", mc),
-                    lget(2L),
-                    mem(62L, 2L, 0L)
-                )
-            )
-        ),
-        "__wasm_ld64_x8"(
-            listOf(
-                null,
-                xaBeWasmAsm(
-                    null,
-                    lget(0L),
-                    lget(1L),
-                    i64(3L),
-                    op(134L),
-                    op(124L),
-                    lget(2L),
-                    op(124L),
-                    rcall(xaBeWasmFidx("__wasm_ld64", mc), mc)
-                )
-            )
-        ),
-        "__wasm_st64_x8"(
-            listOf(
-                null,
-                xaBeWasmAsm(
-                    null,
-                    lget(0L),
-                    lget(1L),
-                    i64(3L),
-                    op(134L),
-                    op(124L),
-                    lget(2L),
-                    op(124L),
-                    lget(3L),
-                    rcall(xaBeWasmFidx("__wasm_st64", mc), mc)
-                )
-            )
-        ),
-        "__wasm_ld32_x4"(
-            listOf(
-                null,
-                xaBeWasmAsm(
-                    null,
-                    lget(0L),
-                    lget(1L),
-                    i64(2L),
-                    op(134L),
-                    op(124L),
-                    lget(2L),
-                    op(124L),
-                    rcall(xaBeWasmFidx("__wasm_ld32", mc), mc)
-                )
-            )
-        ),
-        "__wasm_st32_x4"(
-            listOf(
-                null,
-                xaBeWasmAsm(
-                    null,
-                    lget(0L),
-                    lget(1L),
-                    i64(2L),
-                    op(134L),
-                    op(124L),
-                    lget(2L),
-                    op(124L),
-                    lget(3L),
-                    rcall(xaBeWasmFidx("__wasm_st32", mc), mc)
-                )
-            )
-        ),
+        "__wasm_ld32"(xaBeWasmLdKBody(0L, 4L, 52L, 2L, mc)),
+        "__wasm_ld32_o"(xaBeWasmLdOBody(4L, 52L, 2L, mc)),
+        "__wasm_st32"(xaBeWasmStKBody(0L, 4L, 62L, 2L, mc)),
+        "__wasm_st32_o"(xaBeWasmStOBody(4L, 62L, 2L, mc)),
+        "__wasm_ld64_x8"(xaBeWasmLdxOBody(3L, 8L, 41L, 3L, mc)),
+        "__wasm_st64_x8"(xaBeWasmStxOBody(3L, 8L, 55L, 3L, mc)),
+        "__wasm_ld64_x8_11"(xaBeWasmLdxKBody(3L, 11L, 8L, 41L, 3L, mc)),
+        "__wasm_st64_x8_11"(xaBeWasmStxKBody(3L, 11L, 8L, 55L, 3L, mc)),
+        "__wasm_ld32_x4"(xaBeWasmLdxOBody(2L, 4L, 52L, 2L, mc)),
+        "__wasm_st32_x4"(xaBeWasmStxOBody(2L, 4L, 62L, 2L, mc)),
+        "__wasm_ld32_x4_11"(xaBeWasmLdxKBody(2L, 11L, 4L, 52L, 2L, mc)),
+        "__wasm_st32_x4_11"(xaBeWasmStxKBody(2L, 11L, 4L, 62L, 2L, mc)),
+        "__wasm_ld8u"(xaBeWasmLdKBody(0L, 1L, 49L, 0L, mc)),
+        "__wasm_ld8u_o"(xaBeWasmLdOBody(1L, 49L, 0L, mc)),
+        "__wasm_ld8_x1_14"(xaBeWasmLdxKBody(0L, 14L, 1L, 48L, 0L, mc)),
+        "__wasm_ld8u_x1_14"(xaBeWasmLdxKBody(0L, 14L, 1L, 49L, 0L, mc)),
+        "__wasm_ld8_x1_11"(xaBeWasmLdxKBody(0L, 11L, 1L, 48L, 0L, mc)),
+        "__wasm_ld8u_x1_11"(xaBeWasmLdxKBody(0L, 11L, 1L, 49L, 0L, mc)),
+        "__wasm_st8_x1_11"(xaBeWasmStxKBody(0L, 11L, 1L, 60L, 0L, mc)),
+        "__wasm_st8_x1_19"(xaBeWasmStxKBody(0L, 19L, 1L, 60L, 0L, mc)),
+        "__wasm_tag1_ne"(xaBeWasmTagChkBody(1L, 82L)),
+        "__wasm_tag1_eq"(xaBeWasmTagChkBody(1L, 81L)),
+        "__wasm_tag5_ne"(xaBeWasmTagChkBody(5L, 82L)),
+        "__wasm_tag5_eq"(xaBeWasmTagChkBody(5L, 81L)),
+        "__wasm_tag2_ne"(xaBeWasmTagChkBody(2L, 82L)),
+        "__wasm_tag2_eq"(xaBeWasmTagChkBody(2L, 81L)),
+        "__wasm_vec_wr"(xaBeWasmVecWrBody(mc)),
+        "__wasm_shl3_ovf"(xaBeWasmShl3ChkBody(82L)),
+        "__wasm_shl3_ok"(xaBeWasmShl3ChkBody(81L)),
         "__wasm_udiv"(
             listOf(
                 null,
@@ -1006,7 +1012,7 @@ fun xaBeWasmDivremDiet(ins: Any?, kind: Any?, fx: Any?, mc: Any?, acc: Any?): An
     }
 }
 
-// Compact `l.loadx` lowering using outlined `__wasm_ld64_x8` / `__wasm_ld32_x4` when scale matches 8 / 4.
+// Compact `l.loadx` lowering using outlined single-level indexed stubs (`_11`/`_14` fixed-offset and general).
 fun xaBeWasmEmitLoadxDiet(ins: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     val args = xaAirInstArgs(ins)
     val ty = xaBeWasmImmType(args)
@@ -1019,20 +1025,26 @@ fun xaBeWasmEmitLoadxDiet(ins: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     val scale = nth(2L, rest)
     val off = if (xaListLen(rest) >= 4L) nth(3L, rest) else listOf("imm-i", 0L)
     val sk = if (xaAirVOpTag(scale) == "imm-i") xaAirVOpArg1(scale) else 0L
-    val x8Info = if (sk == 8L && xaBeWasmMemVt(mty) == 126L && xaBeWasmMemWidth(mty) == 8L) xaBeWasmFnInfo("__wasm_ld64_x8", mc) else null
-    val x4Info = if (sk == 4L && mty == "i32") xaBeWasmFnInfo("__wasm_ld32_x4", mc) else null
-    val stub = if (x8Info != null) x8Info else x4Info
-    if (stub != null) {
-        val r0 = xaBeWasmOp(nth(0L, rest), 126L, null, fx, mc, a0)
-        val r1 = xaBeWasmOp(nth(1L, rest), 126L, null, fx, r0.second, r0.first)
-        val r2 = xaBeWasmOp(off, 126L, null, fx, r1.second, r1.first)
-        return Pair(xaBeWasmSetPre(dn, dsk, 126L, fx, xaObjWasmCall(nth(0L, stub), r2.first)), r2.second)
-    } else {
-        val chkP = (xaBeWasmFnInfo("__wasm_chk8", mc)) != null
-        if (chkP != null) {
+    val ok = if (xaAirVOpTag(off) == "imm-i") xaAirVOpArg1(off) else null
+    val spec = xaBeWasmLdxSpecStub(mty, sk, ok, mc)
+    val stub = if (spec != null) null else xaBeWasmLdxGenStub(mty, sk, mc)
+    when {
+        spec != null -> {
+            val r0 = xaBeWasmOp(nth(0L, rest), 126L, null, fx, mc, a0)
+            val r1 = xaBeWasmOp(nth(1L, rest), 126L, null, fx, r0.second, r0.first)
+            return Pair(xaBeWasmSetPre(dn, dsk, 126L, fx, xaObjWasmCall(nth(0L, spec), r1.first)), r1.second)
+        }
+        stub != null -> {
+            val r0 = xaBeWasmOp(nth(0L, rest), 126L, null, fx, mc, a0)
+            val r1 = xaBeWasmOp(nth(1L, rest), 126L, null, fx, r0.second, r0.first)
+            val r2 = xaBeWasmOp(off, 126L, null, fx, r1.second, r1.first)
+            return Pair(xaBeWasmSetPre(dn, dsk, 126L, fx, xaObjWasmCall(nth(0L, stub), r2.first)), r2.second)
+        }
+        (xaBeWasmFnInfo("__wasm_chk8", mc)) != null -> {
             val r = xaBeWasmAddrx(nth(0L, rest), nth(1L, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0)
             return Pair(xaBeWasmSetPre(dn, dsk, xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, r.first)), r.second)
-        } else {
+        }
+        else -> {
             val r = xaBeWasmAddrxB(nth(0L, rest), nth(1L, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0)
             return Pair(xaBeWasmSetPre(
                 dn,
@@ -1144,7 +1156,7 @@ fun xaBeWasmFcmpDiet(ins: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     }
 }
 
-// Compact `l.storex` lowering using outlined `__wasm_st64_x8` / `__wasm_st32_x4` when scale matches 8 / 4.
+// Compact `l.storex` lowering using outlined single-level indexed stubs (`_11`/`_19` fixed-offset and general).
 fun xaBeWasmEmitStorexDiet(ins: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     val args = xaAirInstArgs(ins)
     val ty = xaBeWasmImmType(args)
@@ -1155,22 +1167,29 @@ fun xaBeWasmEmitStorexDiet(ins: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     val off = if (n >= 5L) nth(3L, rest) else listOf("imm-i", 0L)
     val mty = if (ty == null) xaBeWasmOpty(vop, fx) else ty
     val sk = if (xaAirVOpTag(scale) == "imm-i") xaAirVOpArg1(scale) else 0L
-    val x8Info = if (sk == 8L && xaBeWasmMemVt(mty) == 126L && xaBeWasmMemWidth(mty) == 8L) xaBeWasmFnInfo("__wasm_st64_x8", mc) else null
-    val x4Info = if (sk == 4L && mty == "i32") xaBeWasmFnInfo("__wasm_st32_x4", mc) else null
-    val stub = if (x8Info != null) x8Info else x4Info
-    if (stub != null) {
-        val r0 = xaBeWasmOp(nth(0L, rest), 126L, null, fx, mc, acc)
-        val r1 = xaBeWasmOp(nth(1L, rest), 126L, null, fx, r0.second, r0.first)
-        val r2 = xaBeWasmOp(off, 126L, null, fx, r1.second, r1.first)
-        val r3 = xaBeWasmOp(vop, 126L, null, fx, r2.second, r2.first)
-        return Pair(xaObjWasmCall(nth(0L, stub), r3.first), r3.second)
-    } else {
-        val chkP = (xaBeWasmFnInfo("__wasm_chk8", mc)) != null
-        if (chkP != null) {
+    val ok = if (xaAirVOpTag(off) == "imm-i") xaAirVOpArg1(off) else null
+    val spec = xaBeWasmStxSpecStub(mty, sk, ok, mc)
+    val stub = if (spec != null) null else xaBeWasmStxGenStub(mty, sk, mc)
+    when {
+        spec != null -> {
+            val r0 = xaBeWasmOp(nth(0L, rest), 126L, null, fx, mc, acc)
+            val r1 = xaBeWasmOp(nth(1L, rest), 126L, null, fx, r0.second, r0.first)
+            val r2 = xaBeWasmOp(vop, 126L, null, fx, r1.second, r1.first)
+            return Pair(xaObjWasmCall(nth(0L, spec), r2.first), r2.second)
+        }
+        stub != null -> {
+            val r0 = xaBeWasmOp(nth(0L, rest), 126L, null, fx, mc, acc)
+            val r1 = xaBeWasmOp(nth(1L, rest), 126L, null, fx, r0.second, r0.first)
+            val r2 = xaBeWasmOp(off, 126L, null, fx, r1.second, r1.first)
+            val r3 = xaBeWasmOp(vop, 126L, null, fx, r2.second, r2.first)
+            return Pair(xaObjWasmCall(nth(0L, stub), r3.first), r3.second)
+        }
+        (xaBeWasmFnInfo("__wasm_chk8", mc)) != null -> {
             val r0 = xaBeWasmAddrx(nth(0L, rest), nth(1L, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc)
             val r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx, r0.second, r0.first)
             return Pair(xaBeWasmStoreTy(mty, r1.first), r1.second)
-        } else {
+        }
+        else -> {
             val r0 = xaBeWasmAddrxB(nth(0L, rest), nth(1L, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc)
             val r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx, r0.second, r0.first)
             return Pair(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), r1.first), r1.second)
