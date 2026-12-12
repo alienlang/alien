@@ -9,27 +9,11 @@
 (import os_sys :as sys)
 (import os_access :as acc)
 
-;; Static root SpaceCap for owner domain 3 on Space 1 (all ops, public..sensitive, no flags).
-(def- static-root-cap () -> acc/CapRecord
-  (acc/make-caprecord
-    1 (acc/CAP-KIND-SPACE) 0 0 0 1 1 0 1 1 "" 3 1 1 1
-    63 4095 63 7 0 (acc/CLS-SENSITIVE) "" 0 t))
+;; Shared static CapRecord builder for root, scoped-object, and view capability literals.
+(def- mk-cap ((id i64) (kind i64) (par i64) (oid i64) (own i64) (ops i64) (ty i64) (sinks i64) (fl i64) (mcls i64) (lexp i64)) -> acc/CapRecord
+  (acc/make-caprecord id kind par (if (fx= par 0) 0 1) (if (fx= par 0) 0 1) 1 1 oid (if (fx= par 0) 1 3) 1 "" own 1 1 1 ops ty sinks (if (fx= par 0) 7 0) fl mcls "" lexp t))
 
-;; Static owner-granted SCOPED-OBJ read cap for domain 5 on object 42 in Space 1 (class 2).
-(def- static-scoped-obj-cap () -> acc/CapRecord
-  (acc/make-caprecord
-    2 (acc/CAP-KIND-OBJECT) 1 1 1 1 1 42 3 1 "" 5 1 1 1
-    (acc/OP-READ) (acc/TYPE-PHOTO) (fxor (acc/SINK-LOCAL) (acc/SINK-UI-RENDER))
-    0 (acc/CAP-FLAG-SCOPED-OBJ) (acc/CLS-SPACE-PRIVATE) "" 5000 t))
-
-;; Static UI-only cap (no SINK-LOCAL bit) to verify read/visibility denial on non-local sinks.
-(def- static-ui-only-cap () -> acc/CapRecord
-  (acc/make-caprecord
-    3 (acc/CAP-KIND-VIEW) 1 1 1 1 1 0 3 1 "" 5 1 1 1
-    (fxor (acc/OP-READ) (acc/OP-QUERY)) (acc/TYPE-PHOTO) (acc/SINK-UI-RENDER)
-    0 0 (acc/CLS-SHARED) "" 0 t))
-
-;; Verify os_sys counter, rights, principal, and error-registry helpers.
+;; Verify os_sys counter, rights, error-code, and principal ABI helpers.
 (def- check-sys-abi () -> i64
   (let* ((p (sys/make-principal 1 "sensor" 1))
          (c0 (sys/os-ctr-next 41))
@@ -40,7 +24,8 @@
       ((not (fx= cmax -1)) 3)
       ((not (sys/os-rights-p (fxor (sys/os-right-r) (sys/os-right-w)))) 4)
       ((sys/os-rights-p 256) 5)
-      ((not (sys/os-err-known-p (sys/os-err "ERR_RIGHTS" "denied"))) 6)
+      ((not (sys/os-err-known-p "ERR_RIGHTS")) 6)
+      ((sys/os-err-known-p "ERR_ARG|ERR_PATH: spoofed") 8)
       ((not (fx= (sys/principal-boot-id p) 1)) 7)
       (t 0))))
 
@@ -71,9 +56,12 @@
       ((not (fx= p3 -1)) 23)
       (t 0))))
 
-;; Zero-allocation monomorphic string equality avoiding polymorphic `rt_b_equal` dispatch.
+;; Zero-allocation bytewise string equality avoiding polymorphic `rt_b_equal` and `rt_b_nth`.
+(def- bytes-eq-loop ((a str) (b str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((not (fx= (byte a i) (byte b i))) nil) (t (bytes-eq-loop a b (fx+ i 1) n))))
+
 (def- str-eq ((a str) (b str)) -> bool
-  (and (fx= (len a) (len b)) (string-eq-at a 0 b)))
+  (let ((n (len a))) (and (fx= n (len b)) (bytes-eq-loop a b 0 n))))
 
 ;; Invoke Root 13 (os-acc-entry-visible-core) once against a static CapRecord without repeating field reads.
 (def- vis-ok ((c acc/CapRecord) (dom i64) (obj-id i64) (cls i64) (sinks i64)) -> bool
@@ -125,21 +113,22 @@
 ;; Minimal pure T0 OsDriver trap handler supporting `clock_ns` and `yield` over an i64 tick counter.
 (def- min-driver-trap ((kst any) (p sys/Principal) (op str) (args (vec any))) -> (vec any)
   (cond
-    ((not (fx= (sys/principal-boot-id p) 1))
-     (sys/os-fail kst "ERR_PRINCIPAL" "boot_id mismatch"))
-    ((str-eq op "clock_ns")
-     (sys/os-ok kst (fx* kst 1000)))
+    ((not (fx= (sys/principal-boot-id p) 1)) (sys/os-fail kst "ERR_PRINCIPAL" "boot mismatch"))
+    ((str-eq op "clock_ns") (sys/os-ok kst (fx* kst 1000)))
     ((str-eq op "yield")
      (let ((ticks (if (fx> (vec-len args) 0) (vec-ref args 0) 0)))
        (if (and (fixnump ticks) (fx>= ticks 0))
-         (let ((next-st (fx+ kst ticks)))
-           (sys/os-ok next-st next-st))
-         (sys/os-fail kst "ERR_ARG" "invalid yield ticks"))))
+         (let ((next-st (fx+ kst ticks))) (sys/os-ok next-st next-st))
+         (sys/os-fail kst "ERR_ARG" "ticks must be non-negative i64"))))
     (t (sys/os-fail kst "ERR_NOSYS" op))))
 
 ;; Minimal pure T0 OsDriver effect drain returning an empty effect vector.
 (def- min-driver-drain ((kst any)) -> (vec any)
   (vec kst (vec)))
+
+;; Verify a successful trap result vector #(next-st t val).
+(def- trap-ok-p ((r (vec any)) (st i64) (val i64)) -> bool
+  (and (not (null (vec-ref r 1))) (fx= (vec-ref r 0) st) (fx= (vec-ref r 2) val)))
 
 ;; Exercise minimal pure OsDriver creation, `os-trap` dispatch, state transitions, and `os-drain`.
 (def- check-min-driver () -> i64
@@ -150,8 +139,8 @@
          (r3 (sys/os-trap drv (vec-ref r2 0) p "unknown_op" (vec)))
          (dr (sys/os-drain drv (vec-ref r3 0))))
     (cond
-      ((or (null (vec-ref r1 1)) (not (fx= (vec-ref r1 0) 15)) (not (fx= (vec-ref r1 2) 15))) 50)
-      ((or (null (vec-ref r2 1)) (not (fx= (vec-ref r2 0) 15)) (not (fx= (vec-ref r2 2) 15000))) 51)
+      ((not (trap-ok-p r1 15 15)) 50)
+      ((not (trap-ok-p r2 15 15000)) 51)
       ((or (not (null (vec-ref r3 1))) (not (fx= (vec-ref r3 0) 15))
            (not (str-eq (sys/os-err-code (vec-ref r3 2)) "ERR_NOSYS"))) 52)
       ((or (not (fx= (vec-ref dr 0) 15)) (not (fx= (vec-len (vec-ref dr 1)) 0))) 53)
@@ -159,9 +148,12 @@
 
 ;; Pure --caps none entry point; returns 0 iff all T0 embedded-min checks pass.
 (def xa-cli-main () -> i64
-  (let* ((rc (static-root-cap))
-         (sc (static-scoped-obj-cap))
-         (uc (static-ui-only-cap))
+  (let* ((rc (mk-cap 1 (acc/CAP-KIND-SPACE) 0 0 3 63 4095 63 0 (acc/CLS-SENSITIVE) 0))
+         (sc (mk-cap 2 (acc/CAP-KIND-OBJECT) 1 42 5 (acc/OP-READ) (acc/TYPE-PHOTO)
+                     (fxor (acc/SINK-LOCAL) (acc/SINK-UI-RENDER)) (acc/CAP-FLAG-SCOPED-OBJ)
+                     (acc/CLS-SPACE-PRIVATE) 5000))
+         (uc (mk-cap 3 (acc/CAP-KIND-VIEW) 1 0 5 (fxor (acc/OP-READ) (acc/OP-QUERY))
+                     (acc/TYPE-PHOTO) (acc/SINK-UI-RENDER) 0 (acc/CLS-SHARED) 0))
          (e1 (check-sys-abi))
          (e2 (if (fx= e1 0) (check-min-driver) e1))
          (e3 (if (fx= e2 0) (check-chain-alive) e2))

@@ -19,25 +19,10 @@
 (import os_fs_core)
 
 ;; Build a deterministic 16-byte store UUID without external helpers.
-(def- embedded-uuid16 () -> str
-  (strbuf-to-str
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte!
-          (strbuf-push-byte!
-            (strbuf-push-byte!
-              (strbuf-push-byte!
-                (strbuf-push-byte!
-                  (strbuf-push-byte!
-                    (strbuf-push-byte!
-                      (strbuf-push-byte!
-                        (strbuf-push-byte!
-                          (strbuf-push-byte!
-                            (strbuf-push-byte!
-                              (strbuf-push-byte!
-                                (strbuf-push-byte!
-                                  (strbuf-push-byte! (strbuf-new 16) 17)
-                                  18) 19) 20) 21) 22) 23) 24) 25) 26) 27) 28) 29) 30) 31) 32)))
+(def- uuid-loop ((sb !strbuf) (b i64)) -> str
+  (if (fx> b 32) (strbuf-to-str sb) (uuid-loop (strbuf-push-byte! sb b) (fx+ b 1))))
+
+(def- embedded-uuid16 () -> str (uuid-loop (strbuf-new 16) 17))
 
 ;; Exercise format, Space creation, root cap minting, create, read, update, and snapshot on NOR flash.
 (def- run-crud-and-snap ((be FsBackend)) -> (res/Result (vec any) i64)
@@ -119,12 +104,7 @@
 
 ;; Build literal expected framed log wire bytes: u32-LE(10) + "t=1,v=21.5" + u32-LE(10) + "t=2,v=22.0".
 (def- expected-log-wire-bytes () -> str
-  (let* (((b0 !strbuf) (strbuf-new 28))
-         ((b1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! b0 10) 0) 0) 0))
-         ((b2 !strbuf) (strbuf-push-str! b1 "t=1,v=21.5"))
-         ((b3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! b2 10) 0) 0) 0))
-         ((b4 !strbuf) (strbuf-push-str! b3 "t=2,v=22.0")))
-    (strbuf-to-str b4)))
+  (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u32! (strbuf-new 28) 10) "t=1,v=21.5") 10) "t=2,v=22.0")))
 
 ;; Minimal pure T1 OsDriver trap handler binding FsStore, cap slot, domain, Space, and clock in
 ;; trusted driver state and servicing the public `sys/svc-fs-read` `(slot-name, path)` ABI.

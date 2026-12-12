@@ -654,7 +654,7 @@
           (res/Err (res/err-err r))
           (let* ((t1 (car (res/ok-val r))) (o1 (cdr (res/ok-val r))))
             (if (and (not (null prev)) (not (str-lt prev t1)))
-              (res/Err "ERR_CORRUPT: unsorted or duplicate tag in ObjectMeta")
+              (res/Err "ERR_CORRUPT: invalid")
               (dec-tags b o1 end (fx- cnt 1) t1 (cons t1 acc))))))))
 
   ;; Decode strictly ascending unique attr map of length cnt.
@@ -667,7 +667,7 @@
           (res/Err (res/err-err rk))
           (let* ((k (car (res/ok-val rk))) (o1 (cdr (res/ok-val rk))))
             (if (and (not (null prev)) (not (str-lt prev k)))
-              (res/Err "ERR_CORRUPT: unsorted or duplicate attr key in ObjectMeta")
+              (res/Err "ERR_CORRUPT: invalid")
               (let ((rv (rd-str b o1 end)))
                 (if (res/err-p rv)
                   (res/Err (res/err-err rv))
@@ -677,7 +677,7 @@
   ;; Decode canon_ObjectMeta starting at off within [0..end), returning (pair ObjectMeta next-off).
   (def os-fs-decode-obj-meta ((b str) (off i64) (end i64)) -> (res/Result (pair ObjectMeta i64) str)
     (if (fx> (fx+ off 94) end)
-      (res/Err "ERR_CORRUPT: truncated ObjectMeta header")
+      (res/Err "ERR_CORRUPT: invalid")
       (let* ((r-oid (rd-u64-le-checked b off))
              (cid (sub b (fx+ off 8) (fx+ off 40)))
              (ty (rd-u16-le b (fx+ off 40)))
@@ -701,15 +701,15 @@
                (not (acc/os-acc-valid-id-p (res/ok-val r-oid)))
                (not (acc/os-acc-valid-id-p (res/ok-val r-pep)))
                (not (acc/os-acc-valid-id-p (res/ok-val r-own))) (not (acc/os-acc-valid-id-p (res/ok-val r-rev))))
-           (res/Err "ERR_CORRUPT: invalid ObjectMeta field range"))
+           (res/Err "ERR_CORRUPT: invalid"))
           (t
            (let ((rl (rd-str b (fx+ off 94) end)))
              (if (res/err-p rl)
                (res/Err (res/err-err rl))
                (let* ((lbl (car (res/ok-val rl))) (o1 (cdr (res/ok-val rl))))
                  (cond
-                   ((not (os-fs-valid-label-p lbl)) (res/Err "ERR_PATH: invalid ObjectMeta label"))
-                   ((fx> (fx+ o1 2) end) (res/Err "ERR_CORRUPT: truncated tag count"))
+                   ((not (os-fs-valid-label-p lbl)) (res/Err "ERR_PATH: invalid"))
+                   ((fx> (fx+ o1 2) end) (res/Err "ERR_CORRUPT: invalid"))
                    (t
                     (let* ((nt (rd-u16-le b o1))
                            (rt (dec-tags b (fx+ o1 2) end nt nil nil)))
@@ -717,7 +717,7 @@
                         (res/Err (res/err-err rt))
                         (let* ((tags (car (res/ok-val rt))) (o2 (cdr (res/ok-val rt))))
                           (if (fx> (fx+ o2 2) end)
-                            (res/Err "ERR_CORRUPT: truncated attr count")
+                            (res/Err "ERR_CORRUPT: invalid")
                             (let* ((na (rd-u16-le b o2))
                                    (ra (dec-attrs b (fx+ o2 2) end na nil (map))))
                               (if (res/err-p ra)
@@ -752,7 +752,7 @@
                 (fx> fgn 1) (fx> esld 1)
                 (not (acc/os-acc-valid-id-p (res/ok-val r-oid)))
                 (not (acc/os-acc-valid-id-p (res/ok-val r-mep))))
-          (res/Err "ERR_CORRUPT: invalid PolicyFloor")
+          (res/Err "ERR_CORRUPT: invalid")
           (res/Ok (cons (make-policyfloor (res/ok-val r-oid) mcls msks fgn esld (res/ok-val r-mep))
                         (fx+ off 20)))))))
 
@@ -783,7 +783,7 @@
                (fx< (res/ok-val r-sid) 1) (fx< (res/ok-val r-tid) 1))
            (res/Err "ERR_CORRUPT: invalid FenceEntry fields"))
           ((not (equal rcid (os-fs-fence-receipt-cid fk (res/ok-val r-sid) (res/ok-val r-tid) (res/ok-val r-ep) ecid)))
-           (res/Err "ERR_CORRUPT: FenceEntry receipt_cid mismatch"))
+           (res/Err "ERR_CORRUPT: invalid"))
           (t (res/Ok (cons (make-fenceentry fk (res/ok-val r-sid) (res/ok-val r-tid) (res/ok-val r-ep) ecid rcid)
                            (fx+ off 89))))))))
 
@@ -841,7 +841,7 @@
   ;; Decode SpaceState_hdr (empty maps; body populated by checkpoint decoder).
   (def os-fs-decode-space-hdr ((b str) (off i64) (end i64)) -> (res/Result (pair SpaceState i64) str)
     (if (fx> (fx+ off 10) end)
-      (res/Err "ERR_CORRUPT: truncated SpaceState_hdr")
+      (res/Err "ERR_CORRUPT: invalid")
       (let* ((r-sid (rd-u64-le-checked b off))
              (rn (rd-str b (fx+ off 8) end)))
         (cond
@@ -850,7 +850,7 @@
           (t
            (let* ((nm (car (res/ok-val rn))) (o1 (cdr (res/ok-val rn))))
              (if (fx> (fx+ o1 169) end)
-               (res/Err "ERR_CORRUPT: truncated SpaceState_hdr body")
+               (res/Err "ERR_CORRUPT: invalid")
                (let* ((r-own (rd-u64-le-checked b o1))
                       (mcls (rd-u8 b (fx+ o1 8)))
                       (csz (rd-u32-le b (fx+ o1 9)))
@@ -883,7 +883,7 @@
                          (res/err-p r-mb) (res/err-p r-ub) (res/err-p r-msb) (res/err-p r-sb)
                          (fx> mcls 3) (fx> oprev 1) (fx> enc 1) (fx> syne 1) (fx> sync 1) (fx> evsy 1)
                          (fx< (res/ok-val r-own) 1) (fx< (res/ok-val r-oep) 1) (fx> rop 63) (fx> rty 4095) (fx> rsk 63) (fx> rme 7) (fx> rmc 3) (fx> rra 1))
-                   (res/Err "ERR_CORRUPT: invalid SpaceState_hdr fields")
+                   (res/Err "ERR_CORRUPT: invalid")
                    (res/Ok
                      (cons (make-spacestate (res/ok-val r-sid) nm (res/ok-val r-own) mcls csz
                                             (res/ok-val r-sg) (res/ok-val r-soq) (res/ok-val r-noid)
@@ -960,7 +960,7 @@
           (rebuild-labels (cdr ids) entries lbls)
           (let ((k (os-fs-label-key (objectmeta-owner-dom om) lbl)))
             (if (has lbls k)
-              (res/Err "ERR_CORRUPT: duplicate scoped label in SpaceState")
+              (res/Err "ERR_CORRUPT: invalid")
               (rebuild-labels (cdr ids) entries (put lbls k oid))))))))
 
   (def- dec-floors ((b str) (off i64) (end i64) (cnt i64) (prev-id i64) (m (map i64 PolicyFloor)))
@@ -984,7 +984,7 @@
           (res/Err (res/err-err r))
           (let* ((sr (car (res/ok-val r))) (o1 (cdr (res/ok-val r))) (sid (snapshotrecord-snap-id sr)))
             (if (fx<= sid prev-id)
-              (res/Err "ERR_CORRUPT: unsorted or duplicate SnapshotRecord")
+              (res/Err "ERR_CORRUPT: invalid")
               (dec-snaps b o1 end (fx- cnt 1) sid (put m sid sr))))))))
 
   (def- dec-fences ((b str) (off i64) (end i64) (cnt i64) (prev-k (? str)) (m (map str FenceEntry)))
@@ -1046,7 +1046,7 @@
         (res/Err (res/err-err rh))
         (let* ((sp0 (car (res/ok-val rh))) (o1 (cdr (res/ok-val rh))))
           (if (fx> (fx+ o1 4) end)
-            (res/Err "ERR_CORRUPT: truncated entries count")
+            (res/Err "ERR_CORRUPT: invalid")
             (let ((re (dec-obj-map b (fx+ o1 4) end (rd-u32-le b o1) 0 (map))))
               (if (res/err-p re)
                 (res/Err (res/err-err re))
@@ -1108,7 +1108,7 @@
       (t
        (let ((r (rd-u64-le-checked b off)))
          (if (or (res/err-p r) (fx<= (res/ok-val r) prev))
-           (res/Err "ERR_CORRUPT: invalid or unsorted u64 list")
+           (res/Err "ERR_CORRUPT: invalid")
            (dec-u64-list b (fx+ off 8) end (fx- cnt 1) (res/ok-val r) (cons (res/ok-val r) acc)))))))
 
   (def- dec-ckpt-spaces ((b str) (off i64) (end i64) (cnt i64) (prev-sid i64) (tier i64)
@@ -1122,7 +1122,7 @@
           (let* ((hdr (car (res/ok-val rh))) (o1 (cdr (res/ok-val rh))) (sid (spacestate-space-id hdr)))
             (cond
               ((fx<= sid prev-sid) (res/Err "ERR_CORRUPT: unsorted or duplicate Space in Checkpoint"))
-              ((fx> (fx+ o1 4) end) (res/Err "ERR_CORRUPT: truncated Space body_len in Checkpoint"))
+              ((fx> (fx+ o1 4) end) (res/Err "ERR_CORRUPT: invalid"))
               (t
                (let* ((blen (rd-u32-le b o1))
                       (b0 (fx+ o1 4))
@@ -1152,8 +1152,8 @@
       -> (res/Result (pair (pair i64 (list i64)) (pair (map i64 SpaceState) (map i64 str))) str)
     (let ((n (len b)))
       (cond
-        ((fx> n (os-fs-profile-max-ckpt tier)) (res/Err "ERR_CORRUPT: Checkpoint exceeds profile_max_ckpt_bytes"))
-        ((fx< n 16) (res/Err "ERR_CORRUPT: truncated Checkpoint header"))
+        ((fx> n (os-fs-profile-max-ckpt tier)) (res/Err "ERR_CORRUPT: invalid"))
+        ((fx< n 16) (res/Err "ERR_CORRUPT: invalid"))
         (t
          (let* ((r-nsid (rd-u64-le-checked b 0))
                 (wcnt (rd-u32-le b 8)))
@@ -1166,7 +1166,7 @@
                   (res/Err (res/err-err rw))
                   (let* ((ws (car (res/ok-val rw))) (o1 (cdr (res/ok-val rw))))
                     (if (fx> (fx+ o1 4) n)
-                      (res/Err "ERR_CORRUPT: truncated space_count")
+                      (res/Err "ERR_CORRUPT: invalid")
                       (let* ((scnt (rd-u32-le b o1))
                              (rs (dec-ckpt-spaces b (fx+ o1 4) n scnt 0 tier (map) (map))))
                         (cond
@@ -1187,10 +1187,10 @@
   ;; Decode 100-byte AOSB Superblock at offset off: distinguishes pre-CRC TORN vs post-CRC INVALID_HEADER.
   (def os-fs-decode-superblock-at ((raw str) (off i64)) -> (res/Result Superblock str)
     (cond
-      ((fx> (fx+ off 100) (len raw)) (res/Err "ERR_TORN: truncated AOSB"))
-      ((not (string-eq-at raw off "AOSB")) (res/Err "ERR_TORN: bad AOSB magic"))
-      ((not (fx= (rd-u16-le raw (fx+ off 4)) 1)) (res/Err "ERR_TORN: bad AOSB version"))
-      ((not (fx= (rd-u32-le raw (fx+ off 96)) (crc32c-str 0 raw off 96))) (res/Err "ERR_TORN: AOSB crc32c mismatch"))
+      ((fx> (fx+ off 100) (len raw)) (res/Err "ERR_TORN: torn"))
+      ((not (string-eq-at raw off "AOSB")) (res/Err "ERR_TORN: torn"))
+      ((not (fx= (rd-u16-le raw (fx+ off 4)) 1)) (res/Err "ERR_TORN: torn"))
+      ((not (fx= (rd-u32-le raw (fx+ off 96)) (crc32c-str 0 raw off 96))) (res/Err "ERR_TORN: torn"))
       (t (let ((fl (rd-u16-le raw (fx+ off 6))) (sbs (rd-u64-le-52 raw (fx+ off 8))) (dseq (rd-u64-le-52 raw (fx+ off 16)))
                (cseq (rd-u64-le-52 raw (fx+ off 24))) (ls (rd-u64-le-52 raw (fx+ off 32))) (rc (rd-u64-le-52 raw (fx+ off 40)))
                (rh (rd-u64-le-52 raw (fx+ off 48))) (rt (rd-u64-le-52 raw (fx+ off 56))))
@@ -1231,9 +1231,9 @@
   ;; Decode 84-byte KeySlot.
   (def os-fs-decode-keyslot ((b str) (off i64) (end i64)) -> (res/Result (pair KeySlot i64) str)
     (cond
-      ((fx> (fx+ off 84) end) (res/Err "ERR_CORRUPT: truncated KeySlot"))
+      ((fx> (fx+ off 84) end) (res/Err "ERR_CORRUPT: invalid"))
       ((not (fx= (rd-u32-le b (fx+ off 80)) (os-fs-crc32c (sub b off (fx+ off 80)))))
-       (res/Err "ERR_CORRUPT: KeySlot crc32c mismatch"))
+       (res/Err "ERR_CORRUPT: invalid"))
       (t
        (let* ((r-sid (rd-u64-le-checked b off))
               (sg (rd-u32-le b (fx+ off 8)))
@@ -1245,7 +1245,7 @@
               (r-mvg (rd-u64-le-checked b (fx+ off 24)))
               (wdek (sub b (fx+ off 32) (fx+ off 80))))
          (if (or (res/err-p r-sid) (res/err-p r-mvg) (fx> st 3) (fx> rv 1) (not (fx= pad 0)))
-           (res/Err "ERR_CORRUPT: invalid KeySlot fields")
+           (res/Err "ERR_CORRUPT: invalid")
            (res/Ok (cons (make-keyslot (res/ok-val r-sid) sg masg wke st rv (res/ok-val r-mvg) wdek)
                          (fx+ off 84))))))))
 
@@ -1280,7 +1280,7 @@
           (res/Err (res/err-err r))
           (let ((ks (car (res/ok-val r))))
             (if (and (not (null prev)) (not (keyslot-lt prev ks)))
-              (res/Err "ERR_CORRUPT: unsorted or duplicate (space_id, slot_gen) in AOSK")
+              (res/Err "ERR_CORRUPT: invalid")
               (dec-keyslots b (cdr (res/ok-val r)) end (fx- cnt 1) ks (cons ks acc))))))))
 
   ;; Decode AOSK KeySlotTable (verifies outer magic, version, slot/retired bounds, slot CRCs & table_crc32c;
@@ -1288,9 +1288,9 @@
   (def os-fs-decode-keytable ((raw str)) -> (res/Result KeySlotTable str)
     (let ((n (len raw)))
       (cond
-        ((fx< n 52) (res/Err "ERR_CORRUPT: truncated AOSK"))
-        ((not (string-eq-at raw 0 "AOSK")) (res/Err "ERR_CORRUPT: bad AOSK magic"))
-        ((not (fx= (rd-u16-le raw 4) 1)) (res/Err "ERR_CORRUPT: bad AOSK version"))
+        ((fx< n 52) (res/Err "ERR_CORRUPT: invalid"))
+        ((not (string-eq-at raw 0 "AOSK")) (res/Err "ERR_CORRUPT: invalid"))
+        ((not (fx= (rd-u16-le raw 4) 1)) (res/Err "ERR_CORRUPT: invalid"))
         (t
          (let* ((scnt (rd-u16-le raw 6))
                 (r-tg (rd-u64-le-checked raw 8))
@@ -1299,7 +1299,7 @@
                 (rc-off (fx+ 28 (fx* scnt 84))))
            (cond
              ((or (fx> scnt 32) (res/err-p r-tg) (res/err-p r-hwm) (fx> (fx+ rc-off 24) n))
-              (res/Err "ERR_CORRUPT: invalid AOSK header"))
+              (res/Err "ERR_CORRUPT: invalid"))
              (t
               (let* ((rcnt (rd-u32-le raw rc-off))
                      (tag-off (fx+ (fx+ rc-off 4) (fx* rcnt 8)))
@@ -1307,7 +1307,7 @@
                 (cond
                   ((or (fx> rcnt 128) (fx> tot-len n)) (res/Err "ERR_CORRUPT: invalid AOSK retired_count"))
                   ((not (fx= (rd-u32-le raw (fx+ tag-off 16)) (os-fs-crc32c (sub raw 0 (fx+ tag-off 16)))))
-                   (res/Err "ERR_CORRUPT: AOSK table_crc32c mismatch"))
+                   (res/Err "ERR_CORRUPT: invalid"))
                   (t
                    (let ((rsl (dec-keyslots raw 28 rc-off scnt nil nil))
                          (rri (dec-u64-list raw (fx+ rc-off 4) tag-off rcnt 0 nil)))
@@ -1334,8 +1334,8 @@
       -> (res/Result (pair LogRecord i64) str)
     (cond
       ((fx> (fx+ off 32) end) (res/Err "ERR_CORRUPT: truncated AOSLOG1 header"))
-      ((not (string-eq-at raw off "AOSL")) (res/Err "ERR_CORRUPT: bad AOSLOG1 magic"))
-      ((not (fx= (rd-u8 raw (fx+ off 4)) 1)) (res/Err "ERR_CORRUPT: bad AOSLOG1 version"))
+      ((not (string-eq-at raw off "AOSL")) (res/Err "ERR_CORRUPT: invalid"))
+      ((not (fx= (rd-u8 raw (fx+ off 4)) 1)) (res/Err "ERR_CORRUPT: invalid"))
       (t
        (let* ((rt (rd-u8 raw (fx+ off 5))) (fl (rd-u16-le raw (fx+ off 6)))
               (seq (rd-u64-le-52 raw (fx+ off 8))) (sid (rd-u64-le-52 raw (fx+ off 16)))
@@ -1364,12 +1364,12 @@
   (def os-fs-decode-blob-payload ((pl str)) -> (res/Result (pair str (pair i64 str)) str)
     (let ((n (len pl)))
       (if (fx< n 37)
-        (res/Err "ERR_CORRUPT: truncated 1:BLOB payload")
+        (res/Err "ERR_CORRUPT: invalid")
         (let* ((cid (sub pl 0 32))
                (kind (rd-u8 pl 32))
                (blen (rd-u32-le pl 33)))
           (cond
-            ((or (fx> kind 1) (not (fx= (fx+ 37 blen) n))) (res/Err "ERR_CORRUPT: invalid 1:BLOB length/kind"))
+            ((or (fx> kind 1) (not (fx= (fx+ 37 blen) n))) (res/Err "ERR_CORRUPT: invalid"))
             (t
              (let* ((bb (sub pl 37 n))
                     (exp-cid (if (fx= kind 0) (os-fs-leaf-cid bb) (os-fs-merkle-node-cid bb))))
@@ -1380,7 +1380,7 @@
                              (or (fx< kc 2) (fx> kc 64) (not (fx= blen (fx+ 4 (fx* kc 32))))))))
                   (res/Err "ERR_CORRUPT: invalid Merkle internal node child count or body length"))
                  ((not (equal cid exp-cid))
-                  (res/Err "ERR_CORRUPT: 1:BLOB sha256 cid mismatch"))
+                  (res/Err "ERR_CORRUPT: invalid"))
                  (t (res/Ok (cons cid (cons kind bb))))))))))))
 
   ;; Encode & decode 2:COMMIT payload (unencrypted; encrypted wrapper handled in os_fs_crypto).
@@ -1425,7 +1425,7 @@
       -> (res/Result (pair (list CommitOp) i64) str)
     (cond
       ((fx<= cnt 0) (res/Ok (cons (reverse acc) off)))
-      ((fx>= off end) (res/Err "ERR_CORRUPT: truncated commit op"))
+      ((fx>= off end) (res/Err "ERR_CORRUPT: invalid"))
       (t
        (let ((tag (rd-u8 b off)))
          (cond
@@ -1435,33 +1435,33 @@
                 (res/Err (res/err-err rm))
                 (let* ((om (car (res/ok-val rm))) (o1 (cdr (res/ok-val rm))))
                   (if (fx>= o1 end)
-                    (res/Err "ERR_CORRUPT: truncated has_inline")
+                    (res/Err "ERR_CORRUPT: invalid")
                     (let ((hi (rd-u8 b o1)))
                       (cond
                         ((fx= hi 0)
                          (dec-commit-ops b (fx+ o1 1) end (fx- cnt 1) (cons (make-commitop 1 om 0 "" 0) acc)))
                         ((fx= hi 1)
                          (if (fx> (fx+ o1 3) end)
-                           (res/Err "ERR_CORRUPT: truncated inline_len")
+                           (res/Err "ERR_CORRUPT: invalid")
                            (let* ((ilen (rd-u16-le b (fx+ o1 1))) (i0 (fx+ o1 3)) (i1 (fx+ i0 ilen)))
                              (cond
-                               ((or (fx> ilen 4096) (fx> i1 end)) (res/Err "ERR_CORRUPT: invalid inline_len"))
+                               ((or (fx> ilen 4096) (fx> i1 end)) (res/Err "ERR_CORRUPT: invalid"))
                                ((not (fx= ilen (objectmeta-size om)))
                                 (res/Err "ERR_CORRUPT: inline_len != meta.size"))
                                ((not (equal (os-fs-leaf-cid (sub b i0 i1)) (objectmeta-cid om)))
-                                (res/Err "ERR_CORRUPT: inline_bytes sha256 != meta.cid"))
+                                (res/Err "ERR_CORRUPT: invalid"))
                                (t (dec-commit-ops b i1 end (fx- cnt 1)
                                                   (cons (make-commitop 1 om 1 (sub b i0 i1) 0) acc)))))))
-                        (t (res/Err "ERR_CORRUPT: invalid has_inline")))))))))
+                        (t (res/Err "ERR_CORRUPT: invalid")))))))))
            ((fx= tag 2)
             (if (fx> (fx+ off 9) end)
-              (res/Err "ERR_CORRUPT: truncated DEL op")
+              (res/Err "ERR_CORRUPT: invalid")
               (let ((rd (rd-u64-le-checked b (fx+ off 1))))
                 (cond
                   ((res/err-p rd) (res/Err (res/err-err rd)))
                   ((fx< (res/ok-val rd) 1) (res/Err "ERR_CORRUPT: DEL obj_id must be >= 1"))
                   (t (dec-commit-ops b (fx+ off 9) end (fx- cnt 1) (cons (make-commitop 2 nil 0 "" (res/ok-val rd)) acc)))))))
-           (t (res/Err "ERR_CORRUPT: unknown commit op_tag")))))))
+           (t (res/Err "ERR_CORRUPT: invalid")))))))
 
   (def- dec-fence-list ((b str) (off i64) (end i64) (cnt i64) (acc (list FenceEntry)))
       -> (res/Result (pair (list FenceEntry) i64) str)
@@ -1476,11 +1476,11 @@
       -> (res/Result (pair (list (pair i64 i64)) i64) str)
     (cond
       ((fx<= cnt 0) (res/Ok (cons (reverse acc) off)))
-      ((fx> (fx+ off 16) end) (res/Err "ERR_CORRUPT: truncated pair list"))
+      ((fx> (fx+ off 16) end) (res/Err "ERR_CORRUPT: invalid"))
       (t
        (let ((ra (rd-u64-le-checked b off)) (rb (rd-u64-le-checked b (fx+ off 8))))
          (if (or (res/err-p ra) (res/err-p rb))
-           (res/Err "ERR_CORRUPT: invalid pair list")
+           (res/Err "ERR_CORRUPT: invalid")
            (dec-pair-list b (fx+ off 16) end (fx- cnt 1) (cons (cons (res/ok-val ra) (res/ok-val rb)) acc)))))))
 
   (def- dec-sync-deltas ((b str) (off i64) (end i64) (cnt i64) (acc (list SyncDelta)))
@@ -1514,7 +1514,7 @@
   (def os-fs-decode-commit-payload ((pl str)) -> (res/Result CommitPayload str)
     (let ((n (len pl)))
       (if (fx< n 102)
-        (res/Err "ERR_CORRUPT: truncated 2:COMMIT payload")
+        (res/Err "ERR_CORRUPT: invalid")
         (let* ((r-sg (rd-u64-le-checked pl 0))
                (prcid (sub pl 8 40))
                (rcid (sub pl 40 72))
@@ -1526,19 +1526,19 @@
                (ocnt (rd-u32-le pl 98)))
           (if (or (res/err-p r-sg) (res/err-p r-noid) (res/err-p r-oep) (res/err-p r-lsoq)
                   (fx> mcls 3) (fx> syne 1))
-            (res/Err "ERR_CORRUPT: invalid 2:COMMIT header")
+            (res/Err "ERR_CORRUPT: invalid")
             (let ((rops (dec-commit-ops pl 102 n ocnt nil)))
               (if (or (res/err-p rops) (fx> (fx+ (cdr (res/ok-val rops)) 4) n))
-                (res/Err (if (res/err-p rops) (res/err-err rops) "ERR_CORRUPT: invalid 2:COMMIT ops"))
+                (res/Err (if (res/err-p rops) (res/err-err rops) "ERR_CORRUPT: invalid"))
                 (let* ((o1 (cdr (res/ok-val rops)))
                        (rfns (dec-fence-list pl (fx+ o1 4) n (rd-u32-le pl o1) nil)))
                   (if (or (res/err-p rfns) (fx> (fx+ (cdr (res/ok-val rfns)) 4) n))
-                    (res/Err (if (res/err-p rfns) (res/err-err rfns) "ERR_CORRUPT: invalid 2:COMMIT fences"))
+                    (res/Err (if (res/err-p rfns) (res/err-err rfns) "ERR_CORRUPT: invalid"))
                     (let* ((o2 (cdr (res/ok-val rfns)))
                            (rsd (dec-sync-deltas pl (fx+ o2 4) n (rd-u32-le pl o2) nil)))
                       (cond
                         ((res/err-p rsd) (res/Err (res/err-err rsd)))
-                        ((not (fx= (cdr (res/ok-val rsd)) n)) (res/Err "ERR_CORRUPT: trailing bytes in 2:COMMIT"))
+                        ((not (fx= (cdr (res/ok-val rsd)) n)) (res/Err "ERR_CORRUPT: invalid"))
                         (t (res/Ok (make-commitpayload (res/ok-val r-sg) prcid rcid (res/ok-val r-noid)
                                                        (res/ok-val r-oep) mcls syne (res/ok-val r-lsoq)
                                                        (car (res/ok-val rops)) (car (res/ok-val rfns))
@@ -1553,14 +1553,14 @@
 
   (def os-fs-decode-fence-payload ((pl str)) -> (res/Result (pair (pair i64 (pair str str)) FenceEntry) str)
     (if (not (fx= (len pl) 161))
-      (res/Err "ERR_CORRUPT: standalone 3:FENCE payload must be 161 bytes")
+      (res/Err "ERR_CORRUPT: invalid")
       (let ((r-sg (rd-u64-le-checked pl 0))
             (r-fe (os-fs-decode-fence-entry pl 72 161)))
         (cond
           ((res/err-p r-sg) (res/Err (res/err-err r-sg)))
           ((res/err-p r-fe) (res/Err (res/err-err r-fe)))
           ((fx= (fenceentry-fence-kind (car (res/ok-val r-fe))) 1)
-           (res/Err "ERR_CORRUPT: standalone 3:FENCE forbids ERASE_OBJ (kind=1)"))
+           (res/Err "ERR_CORRUPT: invalid"))
           (t (res/Ok (cons (cons (res/ok-val r-sg) (cons (sub pl 8 40) (sub pl 40 72)))
                            (car (res/ok-val r-fe)))))))))
 
@@ -1573,12 +1573,12 @@
 
   (def os-fs-decode-ckpt-part-payload ((pl str)) -> (res/Result (pair (pair i64 (pair i64 i64)) str) str)
     (if (fx< (len pl) 16)
-      (res/Err "ERR_CORRUPT: truncated 4:CKPT_PART payload")
+      (res/Err "ERR_CORRUPT: invalid")
       (let* ((r-id (rd-u64-le-checked pl 0))
              (pi (rd-u32-le pl 8))
              (pt (rd-u32-le pl 12)))
         (if (or (res/err-p r-id) (fx< pt 1) (fx>= pi pt))
-          (res/Err "ERR_CORRUPT: invalid 4:CKPT_PART header")
+          (res/Err "ERR_CORRUPT: invalid")
           (res/Ok (cons (cons (res/ok-val r-id) (cons pi pt)) (sub pl 16 (len pl))))))))
 
   ;; Encode & decode 5:SPACE_CREATE payload (53 + len(name) bytes).
@@ -1590,7 +1590,7 @@
   (def os-fs-decode-space-create-payload ((pl str)) -> (res/Result SpaceCreatePayload str)
     (let ((n (len pl)))
       (if (fx< n 53)
-        (res/Err "ERR_CORRUPT: truncated 5:SPACE_CREATE payload")
+        (res/Err "ERR_CORRUPT: invalid")
         (let* ((r-own (rd-u64-le-checked pl 0))
                (mcls (rd-u8 pl 8)) (enc (rd-u8 pl 9)) (syne (rd-u8 pl 10)) (sync (rd-u8 pl 11))
                (rop (rd-u16-le pl 12)) (rty (rd-u16-le pl 14)) (rsk (rd-u16-le pl 16))
@@ -1603,7 +1603,7 @@
             ((or (res/err-p r-own) (res/err-p r-mb) (res/err-p r-msb) (res/err-p rn) (fx< (res/ok-val r-own) 1) (fx> rop 63) (fx> rty 4095) (fx> rsk 63)
                  (fx> mcls 3) (fx> enc 1) (fx> syne 1) (fx> sync 1) (fx> rme 7) (fx> rmc 3) (fx> rra 1)
                  (not (fx= (cdr (res/ok-val rn)) n)))
-             (res/Err "ERR_CORRUPT: invalid 5:SPACE_CREATE fields"))
+             (res/Err "ERR_CORRUPT: invalid"))
             (t (res/Ok (make-spacecreatepayload (res/ok-val r-own) mcls enc syne sync
                                                 rop rty rsk rme rmc rra (res/ok-val r-mb) (res/ok-val r-msb)
                                                 mobjs msnaps mckpt csz (car (res/ok-val rn))))))))))
@@ -1616,7 +1616,7 @@
   (def os-fs-decode-snap-op-payload ((pl str)) -> (res/Result SnapOpPayload str)
     (let ((n (len pl)))
       (if (fx< n 59)
-        (res/Err "ERR_CORRUPT: truncated 6:SNAP_OP payload")
+        (res/Err "ERR_CORRUPT: invalid")
         (let* ((sop (rd-u8 pl 0))
                (r-sid (rd-u64-le-checked pl 1))
                (r-soq (rd-u64-le-checked pl 9))
@@ -1626,7 +1626,7 @@
           (if (or (and (not (fx= sop 1)) (not (fx= sop 2)))
                   (res/err-p r-sid) (res/err-p r-soq) (res/err-p r-sg) (res/err-p rn)
                   (not (fx= (cdr (res/ok-val rn)) n)))
-            (res/Err "ERR_CORRUPT: invalid 6:SNAP_OP payload")
+            (res/Err "ERR_CORRUPT: invalid")
             (res/Ok (make-snapoppayload sop (res/ok-val r-sid) (res/ok-val r-soq) (res/ok-val r-sg)
                                         rcid (car (res/ok-val rn)))))))))
 
@@ -1777,7 +1777,7 @@
     (if (null ids) (res/Ok t)
       (let ((oid (car ids)))
         (if (not (has flrs oid))
-          (res/Err "ERR_CORRUPT: live object missing PolicyFloor")
+          (res/Err "ERR_CORRUPT: invalid")
           (let ((om (get ents oid)) (pf (get flrs oid)))
             (cond
               ((not (os-fs-obj-meta-t1-ok om tier)) (res/Err "ERR_CORRUPT: live ObjectMeta exceeds tier limits"))
@@ -1792,7 +1792,7 @@
   (def- check-snap-entries-floors ((ids (list i64)) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (tier i64)) -> (res/Result bool str)
     (cond
       ((null ids) (res/Ok t))
-      ((not (has flrs (car ids))) (res/Err "ERR_CORRUPT: snapshot entry missing PolicyFloor"))
+      ((not (has flrs (car ids))) (res/Err "ERR_CORRUPT: invalid"))
       ((not (os-fs-obj-meta-t1-ok (get ents (car ids)) tier)) (res/Err "ERR_CORRUPT: snapshot ObjectMeta exceeds tier limits"))
       (t (check-snap-entries-floors (cdr ids) ents flrs tier))))
 
@@ -1800,7 +1800,7 @@
                           (flrs (map i64 PolicyFloor)) (tier i64)) -> (res/Result bool str)
     (if (null sids) (res/Ok t)
       (let* ((sr (get snps (car sids))) (eids (map-keys (snapshotrecord-entries sr))))
-        (if (and (fx= tier 1) (fx> (len eids) 64)) (res/Err "ERR_QUOTA: T1 snapshot exceeds 64 objects")
+        (if (and (fx= tier 1) (fx> (len eids) 64)) (res/Err "ERR_QUOTA: exceeded")
           (let ((r (check-snap-entries-floors eids (snapshotrecord-entries sr) flrs tier)))
             (if (res/err-p r) r (check-snaps-loop (cdr sids) snps flrs tier)))))))
 
@@ -1822,9 +1822,9 @@
     (map-fold (lambda ((r (res/Result bool str)) (k i64) (sr SnapshotRecord)) -> (res/Result bool str)
                 (if (res/err-p r) r
                   (let ((es (snapshotrecord-entries sr)))
-                    (cond ((and (fx= tier 1) (fx> (len es) 64)) (res/Err "ERR_QUOTA: T1 snapshot exceeds 64 objects"))
+                    (cond ((and (fx= tier 1) (fx> (len es) 64)) (res/Err "ERR_QUOTA: exceeded"))
                           ((or (eq es live-es) (and flrs-eq (not (null prev-snps)) (has prev-snps k) (eq sr (get prev-snps k)))) r)
-                          ((not (map-fold (lambda ((ok bool) (oid i64) (om ObjectMeta)) -> bool (and ok (has flrs oid))) t es)) (res/Err "ERR_CORRUPT: snapshot entry missing PolicyFloor"))
+                          ((not (map-fold (lambda ((ok bool) (oid i64) (om ObjectMeta)) -> bool (and ok (has flrs oid))) t es)) (res/Err "ERR_CORRUPT: invalid"))
                           (t r))))) (res/Ok t) snps))
   ;; Shared Space budget validator (reuses prev-spaces pointer identity & updates wcache entries-wire-len).
   (def- check-spaces-budgets-ex ((sids (list i64)) (spaces (map i64 SpaceState)) (prev-spaces (? (map i64 SpaceState)))
@@ -1846,16 +1846,16 @@
                  (live-same (and flrs-eq (eq es (spacestate-entries psp)) (fx= (spacestate-min-cls sp) (spacestate-min-cls psp)))))
             (cond
               ((or (fx< csz 64) (fx> csz (os-fs-profile-max-chunk tier)) (not (os-fs-pow2-p csz))) (res/Err "ERR_CORRUPT: invalid Space chunk_size for tier"))
-              ((and (spacestate-sync-enabled sp) (not (spacestate-sync-ceiling sp))) (res/Err "ERR_CORRUPT: sync_enabled without sync_ceiling"))
-              ((and (spacestate-sync-enabled sp) (not (spacestate-ever-synced sp))) (res/Err "ERR_CORRUPT: sync_enabled without ever_synced"))
+              ((and (spacestate-sync-enabled sp) (not (spacestate-sync-ceiling sp))) (res/Err "ERR_CORRUPT: invalid"))
+              ((and (spacestate-sync-enabled sp) (not (spacestate-ever-synced sp))) (res/Err "ERR_CORRUPT: invalid"))
               ((and (spacestate-encrypted sp) (or (spacestate-sync-enabled sp) (spacestate-sync-ceiling sp))) (res/Err "ERR_CORRUPT: encrypted Space cannot enable sync"))
-              ((or (fx> (spacestate-max-snapshots sp) max-sn) (fx> n-sn (spacestate-max-snapshots sp))) (res/Err "ERR_QUOTA: Space snapshots exceed max_snapshots"))
-              ((and (fx= tier 1) (or (fx> (spacestate-max-objs sp) 240) (fx> n-en 240))) (res/Err "ERR_QUOTA: T1 Space exceeds 240 max_objs"))
-              ((fx> n-en (spacestate-max-objs sp)) (res/Err "ERR_QUOTA: Space exceeds max_objs"))
-              ((fx> ord (spacestate-max-ckpt-bytes sp)) (res/Err "ERR_QUOTA: Space ordinary_bytes exceeds max_ckpt_bytes"))
-              ((and (fx= tier 1) (spacestate-encrypted sp) (fx> (fx+ (spacestate-max-ckpt-bytes sp) (fx+ sec-res 28)) 4224)) (res/Err "ERR_QUOTA: T1-Enc Space exceeds 4224B encrypted checkpoint slice limit"))
-              ((fx> (spacestate-used-bytes sp) (spacestate-max-bytes sp)) (res/Err "ERR_QUOTA: Space used_bytes exceeds max_bytes"))
-              ((fx> (spacestate-snap-bytes sp) (spacestate-max-snap-bytes sp)) (res/Err "ERR_QUOTA: Space snap_bytes exceeds max_snap_bytes"))
+              ((or (fx> (spacestate-max-snapshots sp) max-sn) (fx> n-sn (spacestate-max-snapshots sp))) (res/Err "ERR_QUOTA: exceeded"))
+              ((and (fx= tier 1) (or (fx> (spacestate-max-objs sp) 240) (fx> n-en 240))) (res/Err "ERR_QUOTA: exceeded"))
+              ((fx> n-en (spacestate-max-objs sp)) (res/Err "ERR_QUOTA: exceeded"))
+              ((fx> ord (spacestate-max-ckpt-bytes sp)) (res/Err "ERR_QUOTA: exceeded"))
+              ((and (fx= tier 1) (spacestate-encrypted sp) (fx> (fx+ (spacestate-max-ckpt-bytes sp) (fx+ sec-res 28)) 4224)) (res/Err "ERR_QUOTA: exceeded"))
+              ((fx> (spacestate-used-bytes sp) (spacestate-max-bytes sp)) (res/Err "ERR_QUOTA: exceeded"))
+              ((fx> (spacestate-snap-bytes sp) (spacestate-max-snap-bytes sp)) (res/Err "ERR_QUOTA: exceeded"))
               (full-utf8
                (let ((rf (check-live-floors (map-keys es) es flrs (spacestate-min-cls sp) tier))
                      (rs (check-snaps-loop (map-keys (spacestate-snapshots sp)) (spacestate-snapshots sp) flrs tier)))
@@ -1871,13 +1871,13 @@
                             (wcache (map i64 (vec any))) (wiped-spaces (list i64)) (tier i64) (full-utf8 bool)) -> (res/Result (map i64 (vec any)) str)
     (let* ((max-sp (os-fs-profile-max-spaces tier)) (sec-res (os-fs-security-reserve-min max-sp)) (gsec (os-fs-global-security-bytes wiped-spaces spaces)))
       (cond
-        ((fx> (len wiped-spaces) 31) (res/Err "ERR_QUOTA: wiped_spaces exceeds 31"))
-        ((wiped-active-overlap-p wiped-spaces spaces) (res/Err "ERR_CORRUPT: wiped_spaces overlaps active Space"))
-        ((fx> (len spaces) max-sp) (res/Err "ERR_LIMIT: active Spaces exceed max_spaces"))
-        ((fx> gsec sec-res) (res/Err "ERR_QUOTA: global_security_bytes exceeds ckpt_security_reserve"))
+        ((fx> (len wiped-spaces) 31) (res/Err "ERR_QUOTA: exceeded"))
+        ((wiped-active-overlap-p wiped-spaces spaces) (res/Err "ERR_CORRUPT: invalid"))
+        ((fx> (len spaces) max-sp) (res/Err "ERR_LIMIT: exceeded"))
+        ((fx> gsec sec-res) (res/Err "ERR_QUOTA: exceeded"))
         (t (let ((rs (check-spaces-budgets-ex (if full-utf8 (sort-i64 (map-keys spaces)) (map-keys spaces)) spaces prev-spaces wcache tier 0 full-utf8)))
              (cond ((res/err-p rs) (res/Err (res/err-err rs)))
-                   ((fx> (fx+ (car (res/ok-val rs)) sec-res) (os-fs-profile-max-ckpt tier)) (res/Err "ERR_QUOTA: sum(max_ckpt_bytes) + ckpt_security_reserve exceeds profile_max_ckpt_bytes"))
+                   ((fx> (fx+ (car (res/ok-val rs)) sec-res) (os-fs-profile-max-ckpt tier)) (res/Err "ERR_QUOTA: exceeded"))
                    (t (res/Ok (cdr (res/ok-val rs))))))))))
   ;; Live-publish budget gate returning updated wire-len cache on success.
   (def os-fs-check-live-pub-budgets-fast ((spaces (map i64 SpaceState)) (prev-spaces (map i64 SpaceState))
@@ -1939,7 +1939,7 @@
          (if (res/err-p rb) rb
            (let ((bb (res/ok-val rb)))
              (if (or (not (equal cid (os-fs-leaf-cid bb))) (not (fx= (len bb) rem-size)))
-               (res/Err "ERR_CORRUPT: BlobRef leaf sha256 or size mismatch")
+               (res/Err "ERR_CORRUPT: invalid")
                (let* ((s0 (if (fx> want-start rem-size) rem-size want-start))
                       (s1 (if (fx> want-end rem-size) rem-size want-end)))
                  (res/Ok (sub bb s0 s1))))))))
@@ -1952,10 +1952,10 @@
              (if (res/err-p rb) rb
                (let ((bb (res/ok-val rb)))
                  (if (or (fx< (len bb) 4) (not (equal cid (os-fs-merkle-node-cid bb))))
-                   (res/Err "ERR_CORRUPT: BlobRef internal node sha256 mismatch")
+                   (res/Err "ERR_CORRUPT: invalid")
                    (let ((k (rd-u32-le bb 0)))
                      (if (or (not (fx= k exp-k)) (fx< k 2) (fx> k 64) (not (fx= (fx+ 4 (fx* k 32)) (len bb))))
-                       (res/Err "ERR_CORRUPT: malformed or non-canonical Merkle node")
+                       (res/Err "ERR_CORRUPT: invalid")
                        (let* ((i0 (fx/ want-start child-span)) (i1 (fx/ (fx- want-end 1) child-span)))
                          (read-range-children-lvl bb i0 i1 k child-span rem-size get-node cs (fx- level 1) want-start want-end "")))))))))))))
 
@@ -1980,7 +1980,7 @@
     (cond
       ((or (fx< off 0) (fx< max-len 0) (fx< total-size 0) (fx< cs 64) (fx> cs 65536))
        (res/Err "ERR_ARG: invalid range or chunk_size"))
-      ((fx> total-size (fx* 16777216 cs)) (res/Err "ERR_CORRUPT: object exceeds max 64^4 Merkle chunks"))
+      ((fx> total-size (fx* 16777216 cs)) (res/Err "ERR_CORRUPT: invalid"))
       ((or (fx= max-len 0) (fx= total-size 0) (fx>= off total-size))
        (if (and (fx= total-size 0) (not (equal cid (os-fs-leaf-cid ""))))
          (res/Err "ERR_CORRUPT: non-empty CID for zero-length object") (res/Ok "")))
@@ -1993,5 +1993,5 @@
   (def os-fs-read-blob-range ((cid str) (blobs (map str str)) (cs i64) (total-size i64)
                               (off i64) (max-len i64)) -> (res/Result str str)
     (os-fs-read-blob-range-with cid
-      (lambda ((c str)) -> (res/Result str str) (if (has blobs c) (res/Ok (get blobs c)) (res/Err "ERR_CORRUPT: missing BlobRef chunk")))
+      (lambda ((c str)) -> (res/Result str str) (if (has blobs c) (res/Ok (get blobs c)) (res/Err "ERR_CORRUPT: invalid")))
       cs total-size off max-len)))
