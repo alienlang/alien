@@ -211,6 +211,10 @@
   (def- jrefill-lt ((data str) (end i64) (pos i64) (bb i64) (bc i64) (mk i64) (need i64)) -> (values i64 i64 i64 i64)
     (jrefill-lt data end pos bb bc mk need))
 
+  ;; Typed 5-value wrapper over jrefill-work for --strict-types mvlet checking (refills when bc < need and mk == 0).
+  (def- jrefill-work-lt ((data str) (end i64) (pos i64) (bb i64) (bc i64) (mk i64) (rw i64) (need i64)) -> (values i64 i64 i64 i64 i64)
+    (jrefill-work-lt data end pos bb bc mk rw need))
+
   ;; Typed 4-value wrapper over jrefill-fast when mk == 0 regardless of bc.
   (def- jrefill-nomk ((data str) (end i64) (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64)
     (jrefill-nomk data end pos bb bc mk))
@@ -1619,7 +1623,7 @@
         ((not (mg/jpeg-ac-step-ok k r 63 nil)) (save-bits-rw (i64-vec-set st 13 nw) pos bb bc mk 2 rw))
         (t (let ((nk (fx+ k r)))
              (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64) (rw3 i64))
-                   (if (and (fx< bc sz) (fx= mk 0)) (jrefill-work data end pos bb bc rw) (values pos bb bc mk rw))
+                   (jrefill-work-lt data end pos bb bc mk rw sz)
                (cond
                  ((fx= m3 -2) (save-bits-rw (i64-vec-set st 13 nw) p3 b3 c3 0 5 0))
                  ((fx< c3 sz) (save-bits-rw (i64-vec-set st 13 nw) p3 b3 c3 m3 1 rw3))
@@ -1641,7 +1645,7 @@
     (if (fx>= k 64)
       (save-bits-rw (i64-vec-set (i64-vec-set st 12 max-k) 13 nw) pos bb bc mk 0 rw)
       (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64) (rw1 i64))
-        (if (and (fx< bc 16) (fx= mk 0)) (jrefill-work data end pos bb bc rw) (values pos bb bc mk rw))
+        (jrefill-work-lt data end pos bb bc mk rw 16)
         (cond
           ((fx= m1 -2) (save-bits-rw (i64-vec-set st 13 nw) p1 b1 c1 0 5 0))
           ((fx<= c1 0) (save-bits-rw (i64-vec-set st 13 nw) p1 b1 c1 m1 1 rw1))
@@ -1690,7 +1694,7 @@
       ((fx> cat 11) (save-bits-rw st0 pos bb bc mk 2 rw))
       ((fx= cat 0) (row-after-dc data end ac-tab qzz ci skip-idct? 0 pos bb bc mk rw st0))
       (t (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64) (rw3 i64))
-               (if (and (fx< bc cat) (fx= mk 0)) (jrefill-work data end pos bb bc rw) (values pos bb bc mk rw))
+               (jrefill-work-lt data end pos bb bc mk rw cat)
            (cond
              ((fx= m3 -2) (save-bits-rw st0 p3 b3 c3 0 5 0))
              ((fx< c3 cat) (save-bits-rw st0 p3 b3 c3 m3 1 rw3))
@@ -1707,7 +1711,7 @@
            (pos0 (i64-vec-ref st0 0)) (bb0 (i64-vec-ref st0 1))
            (bc0 (i64-vec-ref st0 2)) (mk0 (i64-vec-ref st0 3)) (rw0 (i64-vec-ref st0 4)))
       (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64) (rw1 i64))
-        (if (and (fx< bc0 16) (fx= mk0 0)) (jrefill-work data end pos0 bb0 bc0 rw0) (values pos0 bb0 bc0 mk0 rw0))
+        (jrefill-work-lt data end pos0 bb0 bc0 mk0 rw0 16)
         (cond
           ((fx= m1 -2) (save-bits-rw st0 p1 b1 c1 0 5 0))
           ((fx<= c1 0) (save-bits-rw st0 p1 b1 c1 m1 1 rw1))
