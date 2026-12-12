@@ -200,18 +200,17 @@
            ((fx> ba bb) 1)
            (t (cmp-bytes-loop a b (fx+ i 1) la lb)))))))
 
-  ;; Compare two IEEE-754 doubles under canonical DbVal total order (-0.0 == +0.0).
+  ;; Compare two IEEE-754 doubles under canonical DbVal total order (-inf < finite < +inf < NaN, -0.0 == +0.0).
   (def- cmp-real ((ra f64) (rb f64)) -> i64
-    (let ((fa (db-f64-finite-p ra))
-          (fb (db-f64-finite-p rb)))
+    (let ((an (not (f64= ra ra)))
+          (bn (not (f64= rb rb))))
       (cond
-        ((and (not fa) (not fb)) 0)
-        ((not fa) -1)
-        ((not fb) 1)
-        (t
-         (let ((na (if (f64= ra 0.0) 0.0 ra))
-               (nb (if (f64= rb 0.0) 0.0 rb)))
-           (cond ((f64< na nb) -1) ((f64> na nb) 1) (t 0)))))))
+        ((and an bn) 0)
+        (an 1)
+        (bn -1)
+        ((f64< ra rb) -1)
+        ((f64> ra rb) 1)
+        (t 0))))
 
   ;; Deterministic total order over DbVal (-0.0 normalizes to +0.0 for key ordering).
   (def dbval-compare ((a DbVal) (b DbVal)) -> i64
@@ -257,7 +256,7 @@
       (DbNull "N:")
       ((DbBool b) (if b "B:1" "B:0"))
       ((DbInt n) (cat "I:" (str n)))
-      ((DbReal r) (cat "R:" (str (if (f64= r 0.0) 0.0 r))))
+      ((DbReal r) (if (f64= r r) (cat "R:" (str (if (f64= r 0.0) 0.0 r))) "R:nan"))
       ((DbText s) (cat "T:" s))
       ((DbBytes bs) (cat "X:" bs))))
 

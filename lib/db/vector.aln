@@ -671,12 +671,12 @@
     (if (or (fx<= k 0) (fx= (hnswindex-n idx) 0)) nil
       (hnsw-beam idx q k (imax k ef-search) (lambda ((u i64)) t))))
 
-  ;; Filtered HNSW search: 4x wider beam, then keep live slots accepted by pred.
+  ;; Filtered HNSW search: 4x wider beam, then keep live slots accepted by pred (guards negative ef-search wrap).
   (def hnsw-search-filtered ((idx HnswIndex) (q f32-vec) (k i64)
                              (ef-search i64) (pred (fn (i64) bool))) -> (list (pair i64 f64))
     (let* ((n (hnswindex-n idx)))
       (if (or (fx<= k 0) (fx= n 0)) nil
-        (hnsw-beam idx q k (imax k (fx* (imin ef-search n) 4)) pred))))
+        (hnsw-beam idx q k (imax k (fx* (imax 0 (imin ef-search n)) 4)) pred))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5b. Selectivity-aware filtered HNSW (pre-filter SIMD, ACORN 2-hop, adaptive beam)
@@ -1595,17 +1595,14 @@
                           (let ((row (get rows nid)))
                             (if (null row) nil (pred row)))))
                (results (hnsw-search-filtered-adaptive hnsw-idx q k ef-search pk-pred)))
-          (hybrid-map-results results rows)))))
+          (hybrid-map-results results rows nil)))))
 
-  ;; Map HNSW results to list of (DbRow . distance).
+  ;; Map HNSW results to list of (DbRow . distance) in O(1) stack (strictly tail-recursive).
   (def- hybrid-map-results ((results (list (pair i64 f64)))
-                            (rows (map i64 dbt/DbRow)))
+                            (rows (map i64 dbt/DbRow))
+                            (acc (list (pair dbt/DbRow f64))))
       -> (list (pair dbt/DbRow f64))
-    (if (null results) nil
+    (if (null results) (reverse acc)
       (let* ((h (car results))
-             (id (car h))
-             (d (cdr h))
-             (row (get rows id)))
-        (if (null row)
-          (hybrid-map-results (cdr results) rows)
-          (cons (cons row d) (hybrid-map-results (cdr results) rows))))))) ;; end module db.vector
+             (row (get rows (car h))))
+        (hybrid-map-results (cdr results) rows (if (null row) acc (cons (cons row (cdr h)) acc))))))) ;; end module db.vector
