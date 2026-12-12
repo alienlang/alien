@@ -224,8 +224,14 @@ enum AcrH2Hpack {
                 return nil
             }
         } else if ftype == 5 {
+            let padded = !((flags & 8) == 0)
+            let hdr = (padded != nil ? 5 : 4)
             if sid == 0 {
                 return (1, "PUSH_PROMISE frame on stream 0")
+            } else if plen < hdr {
+                return (6, "PUSH_PROMISE frame too short")
+            } else if (padded != nil && (hdr + byte(payload, 0)) > plen) {
+                return (1, "PUSH_PROMISE padding exceeds payload")
             } else {
                 return nil
             }
@@ -414,11 +420,13 @@ enum AcrH2Hpack {
         }
     }
 
-    /// Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos.
+    /// Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos (1 <= n <= 8, 0 <= pos < len s).
     static func hpackIntDecode(_ s: String, _ pos: Int64, _ n: Int64) -> HpIntRes {
         let end = Int64(s.count)
-        if pos >= end {
+        if (pos < 0 || pos >= end) {
             return HpIntRes.hpinterr("empty input for HPACK integer")
+        } else if (n < 1 || n > 8) {
+            return HpIntRes.hpinterr("invalid HPACK integer prefix bits")
         } else {
             let maxP = (1 << n) - 1
             let val = byte(s, pos) & maxP
@@ -1068,10 +1076,11 @@ enum AcrH2Hpack {
         }
     }
 
-    /// Update the HPACK context's active max dynamic table size, evicting entries as needed.
+    /// Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
     static func acrH2HpackSetMaxSize(_ ctx: HpackCtx, _ newMax: Int64) -> HpackCtx {
-        let ev = hpackEvict(ctx.entries, ctx.size, newMax)
-        return HpackCtx(entries: ev.0, size: ev.1, maxSize: newMax, protoMaxSize: ctx.protoMaxSize, huff: ctx.huff, pendingUpd: ctx.pendingUpd, staticNames: ctx.staticNames)
+        let nm = (newMax < 0 ? 0 : newMax)
+        let ev = hpackEvict(ctx.entries, ctx.size, nm)
+        return HpackCtx(entries: ev.0, size: ev.1, maxSize: nm, protoMaxSize: ctx.protoMaxSize, huff: ctx.huff, pendingUpd: ctx.pendingUpd, staticNames: ctx.staticNames)
     }
 
     /// Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context; a shrink evicts entries and

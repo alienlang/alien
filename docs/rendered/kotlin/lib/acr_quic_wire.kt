@@ -967,32 +967,38 @@ object AcrQuicWire {
 
     // Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
     // trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-    // held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-    // buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
-    // included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
+    // held (ok nil when an insert would exceed it or off + len(d) would wrap past 2^60-1); empty data
+    // is a no-op so it never replaces a buffered chunk or spends the chunk cap. The ordered chunk tree
+    // keeps every frame, duplicates included, at O(log n) plus the chunks it overlaps, never a pass
+    // over every buffered chunk.
     fun reasmInsert(chunks: ChunkTree, rxo: Long, off: Long, d: String, cap: Long): RxIns {
-        val end = off + d.length
-        when {
-            (d.length == 0L || end <= rxo) -> {
-                return RxIns(chunks, rxo, null, true)
-            }
-            off <= rxo -> {
-                val head = sub(d, rxo - off, d.length)
-                val ab = absorb(chunks, end, "")
-                val first = if (ab.second.size == 0L) listOf(head) else listOf(ab.second, head)
-                return reasmDrain(ab.first, end + ab.second.size, first)
-            }
-            else -> {
-                val ps = uncoveredPieces(chunks, off, d)
-                when {
-                    ps == null -> {
-                        return RxIns(chunks, rxo, null, true)
-                    }
-                    (ckCount(chunks) + ps.size) > cap -> {
-                        return RxIns(chunks, rxo, null, null)
-                    }
-                    else -> {
-                        return RxIns(putPieces(chunks, ps), rxo, null, true)
+        val dlen = d.length
+        if (off < 0L || off > (vlqCeiling() - dlen)) {
+            return RxIns(chunks, rxo, null, null)
+        } else {
+            val end = off + dlen
+            when {
+                (dlen == 0L || end <= rxo) -> {
+                    return RxIns(chunks, rxo, null, true)
+                }
+                off <= rxo -> {
+                    val head = sub(d, rxo - off, dlen)
+                    val ab = absorb(chunks, end, "")
+                    val first = if (ab.second.size == 0L) listOf(head) else listOf(ab.second, head)
+                    return reasmDrain(ab.first, end + ab.second.size, first)
+                }
+                else -> {
+                    val ps = uncoveredPieces(chunks, off, d)
+                    when {
+                        ps == null -> {
+                            return RxIns(chunks, rxo, null, true)
+                        }
+                        (ckCount(chunks) + ps.size) > cap -> {
+                            return RxIns(chunks, rxo, null, null)
+                        }
+                        else -> {
+                            return RxIns(putPieces(chunks, ps), rxo, null, true)
+                        }
                     }
                 }
             }
@@ -1604,9 +1610,10 @@ object AcrQuicWire {
         }
     }
 
-    // Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
+    // Time-threshold loss delay: 9/8 of the larger RTT estimate without 61-bit multiply wrap, at least 1 ms.
     fun lossDelay(cc: QCong): Long {
-        return imax(1000000L, (9L * imax(cc.srtt, cc.latest)) / 8L)
+        val r = imax(cc.srtt, cc.latest)
+        return imax(1000000L, r + (r / 8L))
     }
 
     // Probe timeout period for space i, before exponential backoff.
@@ -1614,14 +1621,19 @@ object AcrQuicWire {
         return cc.srtt + (imax(4L * cc.rttvar, 1000000L) + (if (i == 2L) 5000000L else 0L))
     }
 
-    // Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3).
+    // Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3) without 61-bit multiply wrap.
     fun rttUpdate(cc: QCong, sample: Long): QCong {
         val s = imax(sample, 1000L)
         if (cc.latest == 0L) {
             return ((cc.copy(srtt = s)).copy(rttvar = s / 2L)).copy(latest = s)
         } else {
-            val `var` = ((3L * cc.rttvar) / 4L) + (imax(cc.srtt - s, s - cc.srtt) / 4L)
-            return ((cc.copy(srtt = ((7L * cc.srtt) / 8L) + (s / 8L))).copy(rttvar = `var`)).copy(latest = s)
+            val srtt = cc.srtt
+            val rv = cc.rttvar
+            val diff = if (srtt >= s) srtt - s else s - srtt
+            val rv34 = ((rv / 4L) * 3L) + (((rv and 3L) * 3L) / 4L)
+            val `var` = rv34 + (diff / 4L)
+            val sr78 = ((srtt / 8L) * 7L) + (((srtt and 7L) * 7L) / 8L)
+            return ((cc.copy(srtt = sr78 + (s / 8L))).copy(rttvar = `var`)).copy(latest = s)
         }
     }
 
@@ -1901,7 +1913,7 @@ object AcrQuicWire {
         val win = 1L shl imax(1L, imin(32L, nbits))
         val hwin = win shr 1L
         val mask = win - 1L
-        val cand = (expected - (expected and mask)) or truncated
+        val cand = (expected - (expected and mask)) or (truncated and mask)
         when {
             (cand <= (expected - hwin) && cand < (vlqCeiling() - win)) -> {
                 return cand + win
@@ -2270,7 +2282,8 @@ object AcrQuicWire {
         }
     }
 
-    // Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0).
+    // Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0),
+    // clamping at max-stream-count without 61-bit overflow.
     fun flowCreditStreams(fl: QFlow, w: Long, uni: Boolean): Pair<QFlow, Long> {
         val closed = 1L + (if (uni) fl.peerUniClosed else fl.peerBidiClosed)
         val lim = if (uni) fl.ourMaxUni else fl.ourMaxBidi
@@ -2278,19 +2291,25 @@ object AcrQuicWire {
         if ((lim - closed) >= imax(1L, w / 2L)) {
             return Pair(fl1, 0L)
         } else {
-            val nl = closed + w
-            return Pair(if (uni) fl1.copy(ourMaxUni = nl) else fl1.copy(ourMaxBidi = nl), nl)
+            val cap = maxStreamCount()
+            val wpos = imax(0L, w)
+            val nl = if (closed >= cap || wpos > (cap - closed)) cap else closed + wpos
+            if (nl <= lim) {
+                return Pair(fl1, 0L)
+            } else {
+                return Pair(if (uni) fl1.copy(ourMaxUni = nl) else fl1.copy(ourMaxBidi = nl), nl)
+            }
         }
     }
 
-    // Open the next local stream in fl if within peer limits, returning (updated-flow . new-stream) or nil.
+    // Open the next local stream in fl if within peer limits and max-stream-count, returning (updated-flow . new-stream) or nil.
     fun flowOpenStream(fl: QFlow, client: Boolean, bidi: Boolean, rxMax: Long): Pair<QFlow, QStream>? {
         val n = if (bidi) fl.nextBidi else fl.nextUni
         val lim = if (bidi) fl.peerMaxBidi else fl.peerMaxUni
-        val sid = (n * 4L) + ((if (client) 0L else 1L) + (if (bidi) 0L else 2L))
-        if (n >= lim) {
+        if (n < 0L || n >= lim || n >= maxStreamCount()) {
             return null
         } else {
+            val sid = (n * 4L) + ((if (client) 0L else 1L) + (if (bidi) 0L else 2L))
             return Pair(if (bidi) fl.copy(nextBidi = n + 1L) else fl.copy(nextUni = n + 1L), newStream(sid, if (bidi) fl.peerSdBr else fl.peerSdUni, if (bidi) rxMax else 0L))
         }
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 77 fns, 10 structs | 9 effectful]
+// [Alien pure view (cpp) | 78 fns, 10 structs | 9 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2066,6 +2066,12 @@ template <typename M = AlVal>
   }
 }
 
+/// Convert idle-ms to nanoseconds, clamped to [0, 57646075230] ms (~1.8 yr) so 61-bit ns math never wraps.
+// local
+[[nodiscard]] int64_t idle_timeout_ns(int64_t idle_ms) {
+  return al_fx_mul(w::imax(int64_t{0}, w::imin(idle_ms, int64_t{57646075230LL})), int64_t{1000000});
+}
+
 /// Compute earliest connection timer deadline across calls, close, handshake, idle, PTO, and loss.
 [[nodiscard]] int64_t ku_next_deadline(int64_t state, bool client, int64_t calls, int64_t crd, int64_t linger, int64_t born, int64_t hs_tmo, int64_t last_rx, int64_t idle_ms, int64_t pto, int64_t l0, int64_t l1, int64_t l2) {
   if (state >= int64_t{2}) {
@@ -2076,7 +2082,7 @@ template <typename M = AlVal>
       w::dl_min(
         al_if((client || (!(state == int64_t{0}))), [&]() { return int64_t{-1}; }, [&]() { return al_fx_add(born, hs_tmo); }),
         w::dl_min(
-          al_fx_add(last_rx, al_fx_mul(idle_ms, int64_t{1000000})),
+          al_fx_add(last_rx, idle_timeout_ns(idle_ms)),
           w::dl_min(pto, w::dl_min(l0, w::dl_min(l1, l2)))
         )
       )
@@ -2170,7 +2176,7 @@ template <typename M = AlVal>
 
 /// True when a connection has hit its idle timeout or unestablished server handshake timeout.
 [[nodiscard]] bool conn_idle_expired(int64_t now, int64_t last_rx, int64_t idle_ms, bool client, int64_t state, int64_t born, int64_t hs_tmo) {
-  return ((al_fx_sub(now, last_rx) >= al_fx_mul(idle_ms, int64_t{1000000})) ||
+  return ((al_fx_sub(now, last_rx) >= idle_timeout_ns(idle_ms)) ||
     ((!client) && (state == int64_t{0}) && (al_fx_sub(now, born) >= hs_tmo)));
 }
 

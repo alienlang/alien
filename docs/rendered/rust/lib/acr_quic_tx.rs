@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 77 fns, 10 structs | 9 effectful]
+// [Alien pure view (rust) | 78 fns, 10 structs | 9 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1519,6 +1519,12 @@ pub mod acr_quic_tx {
         }
     }
 
+    /// Convert idle-ms to nanoseconds, clamped to [0, 57646075230] ms (~1.8 yr) so 61-bit ns math never wraps.
+    // local
+    fn idle_timeout_ns(idle_ms: i64) -> i64 {
+        al_wrap((w::imax(0, w::imin(idle_ms, 57646075230)) * 1000000))
+    }
+
     /// Compute earliest connection timer deadline across calls, close, handshake, idle, PTO, and loss.
     pub fn ku_next_deadline(state: i64, client: bool, calls: i64, crd: i64, linger: i64, born: i64, hs_tmo: i64, last_rx: i64, idle_ms: i64, pto: i64, l0: i64, l1: i64, l2: i64) -> i64 {
         if (state >= 2) {
@@ -1529,7 +1535,7 @@ pub mod acr_quic_tx {
                 w::dl_min(
                     (if (al_truthy(&(client)) || (!(state == 0))) { -1 } else { al_wrap((born + hs_tmo)) }),
                     w::dl_min(
-                        al_wrap((last_rx + al_wrap((idle_ms * 1000000)))),
+                        al_wrap((last_rx + idle_timeout_ns(idle_ms))),
                         w::dl_min(pto, w::dl_min(l0, w::dl_min(l1, l2)))
                     )
                 )
@@ -1612,7 +1618,7 @@ pub mod acr_quic_tx {
     /// True when a connection has hit its idle timeout or unestablished server handshake timeout.
     pub fn conn_idle_expired(now: i64, last_rx: i64, idle_ms: i64, client: bool, state: i64, born: i64, hs_tmo: i64) -> bool {
         (
-            (al_wrap((now - last_rx)) >= al_wrap((idle_ms * 1000000))) ||
+            (al_wrap((now - last_rx)) >= idle_timeout_ns(idle_ms)) ||
             ((!al_truthy(&(client))) && ((state == 0) && (al_wrap((now - born)) >= hs_tmo)))
         )
     }

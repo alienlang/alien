@@ -3851,6 +3851,18 @@ private func xrtWave1CoreTailJobs(_ repo: Any?, _ needCd: Any?, _ envS: Any?) ->
         ),
         xrtMkJob(
             "temp-cmd",
+            "o2-loop-vec-fma-mv",
+            "",
+            [
+                repo,
+                needCd,
+                "o2lvfmamv",
+                xrtAlnScript(repo, "tests/multi_target/o2_loop_vec_fma_mv_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "r434-frontend-soundness-hygiene",
             "",
             [

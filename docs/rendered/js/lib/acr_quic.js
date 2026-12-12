@@ -1624,7 +1624,7 @@ function acr_quic__ptoDeadline(c, i) {
   const sp = acr_quic__cspace(c, i);
   return qtx.ptoDeadlineVal(
     snTmax(acr_quic__qspaceSent(sp)),
-    acr_quic__keysOk(acr_quic__qspaceTx(sp)),
+    acr_quic__spaceTxOk(c, i),
     acr_quic__qconnCc(c),
     i
   );
@@ -1646,7 +1646,7 @@ function acr_quic__ptoAny(c) {
 function acr_quic__probeSpace(c, i) {
   const sp = acr_quic__cspace(c, i);
   const p = snMin(acr_quic__qspaceSent(sp));
-  if (((p === null) || (!al_truthy(acr_quic__keysOk(acr_quic__qspaceTx(sp)))))) {
+  if (((p === null) || (!(al_truthy(acr_quic__spaceTxOk(c, i)))))) {
     return c;
   } else {
     const c1 = acr_quic__cset(c, i, acr_quic__qspaceWithSent(sp, snDropMin(acr_quic__qspaceSent(sp))));
@@ -2707,6 +2707,7 @@ function acr_quic__quicDebugAcks(cfg, n, step, fs, now, ptos) {
   const c = acr_quic__debugPtos(acr_quic__framesLoop(c1, 2n, fs, now), ptos);
   const sp2 = acr_quic__cspace(c, 2n);
   const left = snAll(acr_quic__qspaceSent(sp2), null);
+  const ptoDl = acr_quic__ptoDeadline(c, 2n);
   const _w = qtx.skuWipeBang(acr_quic__qconnKu(c));
   return [
     acr_quic__qconnErrCode(c),
@@ -2718,7 +2719,7 @@ function acr_quic__quicDebugAcks(cfg, n, step, fs, now, ptos) {
     al_len(acr_quic__qspacePending(sp2)),
     pnSum(left, 0n),
     acr_quic__lossDeadline(c, 2n),
-    acr_quic__ptoDeadline(c, 2n),
+    ptoDl,
     acr_quic__pendingDigest(acr_quic__qspacePending(sp2), 0n, 0n)
   ];
 }

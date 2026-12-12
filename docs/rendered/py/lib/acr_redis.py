@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 97 fns, 12 structs | 43 effectful]
+# [Alien pure view (python) | 99 fns, 13 structs | 43 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -311,118 +311,124 @@ def acr_redis__push_blob(prefix: str, s: str, acc: list[str]) -> Result[list[str
     else:
         return ok(cons("\r\n", cons(s, cons("\r\n", cons(acr_redis__int_str(n), cons(prefix, acc))))))
 
-# Encode a list of RespVal items at depth onto reversed chunk list acc, failing on any item.
+# Prepend reversed RespVal items tagged with depth onto worklist rest in wire order (O(1) stack).
 # local
-def acr_redis__encode_items_acc(xs: list[AcrRedis__RespVal], depth: int, acc: list[str]) -> Result[list[str], str]:
-    if (xs is None):
+def acr_redis__push_enc_items_rev(rxs: list[AcrRedis__RespVal], depth: int, rest: list[tuple[AcrRedis__RespVal, int]]) -> list[tuple[AcrRedis__RespVal, int]]:
+    if (rxs is None):
+        return rest
+    else:
+        return acr_redis__push_enc_items_rev(tail(rxs), depth, cons(cons(head(rxs), depth), rest))
+
+# Prepend reversed (key . val) RespVal pairs tagged with depth onto worklist rest so keys precede values (O(1) stack).
+# local
+def acr_redis__push_enc_pairs_rev(rxs: list[tuple[AcrRedis__RespVal, AcrRedis__RespVal]], depth: int, rest: list[tuple[AcrRedis__RespVal, int]]) -> list[tuple[AcrRedis__RespVal, int]]:
+    if (rxs is None):
+        return rest
+    else:
+        kv = head(rxs)
+        return acr_redis__push_enc_pairs_rev(tail(rxs), depth, cons(cons(head(kv), depth), cons(cons(tail(kv), depth), rest)))
+
+# Strictly self-tail-recursive explicit-worklist RESP3 encoder (O(1) stack under Wasm32 --wasm-no-tail-call).
+# local
+def acr_redis__encode_stack_loop(work: list[tuple[AcrRedis__RespVal, int]], acc: list[str]) -> Result[list[str], str]:
+    if (work is None):
         return ok(acc)
     else:
-        __xar_m = acr_redis__encode_depth_acc(head(xs), depth, acc)
-        if False:
-            return err(e)
-        elif False:
-            return acr_redis__encode_items_acc(tail(xs), depth, acc1)
+        item = head(work)
+        v = head(item)
+        depth = tail(item)
+        tail_2 = tail(work)
+        if (depth > 64):
+            return err("limit: RESP nesting depth exceeds 64")
         else:
-            return None
-
-# Encode a list of key-value RespVal pairs at depth onto reversed chunk list acc.
-# local
-def acr_redis__encode_pairs_acc(xs: list[tuple[AcrRedis__RespVal, AcrRedis__RespVal]], depth: int, acc: list[str]) -> Result[list[str], str]:
-    if (xs is None):
-        return ok(acc)
-    else:
-        kv = head(xs)
-        __xar_m = acr_redis__encode_depth_acc(head(kv), depth, acc)
-        if False:
-            return err(e)
-        elif False:
-            __xar_m_2 = acr_redis__encode_depth_acc(tail(kv), depth, acc1)
-            if False:
-                return err(e)
-            elif False:
-                return acr_redis__encode_pairs_acc(tail(xs), depth, acc2)
-            else:
-                return None
-        else:
-            return None
-
-# Encode an aggregate header (prefix + count) and its items onto reversed chunk list acc.
-# local
-def acr_redis__encode_aggregate_acc(prefix: str, items: list[AcrRedis__RespVal], depth: int, acc: list[str]) -> Result[list[str], str]:
-    cnt = al_len(items)
-    if (cnt > 65536):
-        return err("limit: RESP aggregate exceeds 65536 elements")
-    else:
-        return acr_redis__encode_items_acc(items, al_wrap((depth + 1)), cons("\r\n", cons(acr_redis__int_str(cnt), cons(prefix, acc))))
-
-# Encode one RespVal at nesting depth onto reversed chunk list acc, failing closed on CR/LF in
-# line types, invalid bignums, non-3-byte verbatim encodings, oversized payloads, or depth > 64.
-# local
-def acr_redis__encode_depth_acc(v: AcrRedis__RespVal, depth: int, acc: list[str]) -> Result[list[str], str]:
-    if (depth > 64):
-        return err("limit: RESP nesting depth exceeds 64")
-    else:
-        match v:
-            case AcrRedis__RespSimple(s):
-                if al_truthy(acr_redis__line_safe_p(s)):
-                    return ok(cons("\r\n", cons(s, cons("+", acc))))
-                else:
-                    return err("protocol: CR/LF in RESP simple string")
-            case AcrRedis__RespError(s):
-                if al_truthy(acr_redis__line_safe_p(s)):
-                    return ok(cons("\r\n", cons(s, cons("-", acc))))
-                else:
-                    return err("protocol: CR/LF in RESP simple error")
-            case AcrRedis__RespInt(n):
-                return ok(cons("\r\n", cons(acr_redis__int_str(n), cons(":", acc))))
-            case AcrRedis__RespBulk(s):
-                return acr_redis__push_blob("$", s, acc)
-            case AcrRedis__RespNull():
-                return ok(cons("_\r\n", acc))
-            case AcrRedis__RespBool(b):
-                return ok(cons(("#t\r\n" if al_truthy(b) else "#f\r\n"), acc))
-            case AcrRedis__RespDouble(d):
-                s = f64_to_str(d)
-                __xar_m = acr_redis__parse_resp_double(s)
-                if False:
-                    return err("protocol: RESP3 double has no valid wire form")
-                elif False:
-                    return ok(cons("\r\n", cons(s, cons(",", acc))))
-                else:
-                    return None
-            case AcrRedis__RespBigNum(s):
-                if (al_truthy(acr_redis__line_safe_p(s)) and al_truthy(acr_redis__valid_bignum_p(s))):
-                    return ok(cons("\r\n", cons(s, cons("(", acc))))
-                else:
-                    return err("protocol: invalid RESP3 bignum")
-            case AcrRedis__RespBlobError(s):
-                return acr_redis__push_blob("!", s, acc)
-            case AcrRedis__RespVerbatim(enc, s):
-                if (not al_num_eq(al_len(enc), 3)):
-                    return err("protocol: RESP3 verbatim encoding must be 3 bytes")
-                else:
-                    n = al_wrap((4 + al_len(s)))
-                    if (n > 16777216):
-                        return err("limit: RESP bulk payload exceeds 16 MiB")
+            match v:
+                case AcrRedis__RespSimple(s):
+                    if al_truthy(acr_redis__line_safe_p(s)):
+                        return acr_redis__encode_stack_loop(tail_2, cons("\r\n", cons(s, cons("+", acc))))
                     else:
-                        return ok(
-                            cons(
+                        return err("protocol: CR/LF in RESP simple string")
+                case AcrRedis__RespError(s):
+                    if al_truthy(acr_redis__line_safe_p(s)):
+                        return acr_redis__encode_stack_loop(tail_2, cons("\r\n", cons(s, cons("-", acc))))
+                    else:
+                        return err("protocol: CR/LF in RESP simple error")
+                case AcrRedis__RespInt(n):
+                    return acr_redis__encode_stack_loop(tail_2, cons("\r\n", cons(acr_redis__int_str(n), cons(":", acc))))
+                case AcrRedis__RespBulk(s):
+                    __xar_m = acr_redis__push_blob("$", s, acc)
+                    if False:
+                        return err(e)
+                    elif False:
+                        return acr_redis__encode_stack_loop(tail_2, acc1)
+                    else:
+                        return None
+                case AcrRedis__RespNull():
+                    return acr_redis__encode_stack_loop(tail_2, cons("_\r\n", acc))
+                case AcrRedis__RespBool(b):
+                    return acr_redis__encode_stack_loop(tail_2, cons(("#t\r\n" if al_truthy(b) else "#f\r\n"), acc))
+                case AcrRedis__RespDouble(d):
+                    s = f64_to_str(d)
+                    __xar_m = acr_redis__parse_resp_double(s)
+                    if False:
+                        return err("protocol: RESP3 double has no valid wire form")
+                    elif False:
+                        return acr_redis__encode_stack_loop(tail_2, cons("\r\n", cons(s, cons(",", acc))))
+                    else:
+                        return None
+                case AcrRedis__RespBigNum(s):
+                    if (al_truthy(acr_redis__line_safe_p(s)) and al_truthy(acr_redis__valid_bignum_p(s))):
+                        return acr_redis__encode_stack_loop(tail_2, cons("\r\n", cons(s, cons("(", acc))))
+                    else:
+                        return err("protocol: invalid RESP3 bignum")
+                case AcrRedis__RespBlobError(s):
+                    __xar_m = acr_redis__push_blob("!", s, acc)
+                    if False:
+                        return err(e)
+                    elif False:
+                        return acr_redis__encode_stack_loop(tail_2, acc1)
+                    else:
+                        return None
+                case AcrRedis__RespVerbatim(enc, s):
+                    if (not al_num_eq(al_len(enc), 3)):
+                        return err("protocol: RESP3 verbatim encoding must be 3 bytes")
+                    else:
+                        n = al_wrap((4 + al_len(s)))
+                        if (n > 16777216):
+                            return err("limit: RESP bulk payload exceeds 16 MiB")
+                        else:
+                            return acr_redis__encode_stack_loop(tail_2, cons(
                                 "\r\n",
                                 cons(s, cons(":", cons(enc, cons("\r\n", cons(acr_redis__int_str(n), cons("=", acc))))))
-                            )
-                        )
-            case AcrRedis__RespArray(items):
-                return acr_redis__encode_aggregate_acc("*", items, depth, acc)
-            case AcrRedis__RespMap(entries):
-                cnt = al_len(entries)
-                if (cnt > 65536):
-                    return err("limit: RESP aggregate exceeds 65536 elements")
-                else:
-                    return acr_redis__encode_pairs_acc(entries, al_wrap((depth + 1)), cons("\r\n", cons(acr_redis__int_str(cnt), cons("%", acc))))
-            case AcrRedis__RespSet(items):
-                return acr_redis__encode_aggregate_acc("~", items, depth, acc)
-            case AcrRedis__RespPush(items):
-                return acr_redis__encode_aggregate_acc(">", items, depth, acc)
+                            ))
+                case AcrRedis__RespArray(items):
+                    cnt = al_len(items)
+                    if (cnt > 65536):
+                        return err("limit: RESP aggregate exceeds 65536 elements")
+                    else:
+                        return acr_redis__encode_stack_loop(acr_redis__push_enc_items_rev(reverse(items), al_wrap((depth + 1)), tail_2), cons("\r\n", cons(acr_redis__int_str(cnt), cons("*", acc))))
+                case AcrRedis__RespMap(entries):
+                    cnt = al_len(entries)
+                    if (cnt > 65536):
+                        return err("limit: RESP aggregate exceeds 65536 elements")
+                    else:
+                        return acr_redis__encode_stack_loop(acr_redis__push_enc_pairs_rev(reverse(entries), al_wrap((depth + 1)), tail_2), cons("\r\n", cons(acr_redis__int_str(cnt), cons("%", acc))))
+                case AcrRedis__RespSet(items):
+                    cnt = al_len(items)
+                    if (cnt > 65536):
+                        return err("limit: RESP aggregate exceeds 65536 elements")
+                    else:
+                        return acr_redis__encode_stack_loop(acr_redis__push_enc_items_rev(reverse(items), al_wrap((depth + 1)), tail_2), cons("\r\n", cons(acr_redis__int_str(cnt), cons("~", acc))))
+                case AcrRedis__RespPush(items):
+                    cnt = al_len(items)
+                    if (cnt > 65536):
+                        return err("limit: RESP aggregate exceeds 65536 elements")
+                    else:
+                        return acr_redis__encode_stack_loop(acr_redis__push_enc_items_rev(reverse(items), al_wrap((depth + 1)), tail_2), cons("\r\n", cons(acr_redis__int_str(cnt), cons(">", acc))))
+
+# Encode one RespVal at nesting depth onto reversed chunk list acc using O(1) call stack.
+# local
+def acr_redis__encode_depth_acc(v: AcrRedis__RespVal, depth: int, acc: list[str]) -> Result[list[str], str]:
+    return acr_redis__encode_stack_loop([cons(v, depth)], acc)
 
 # Encode any RespVal into canonical RESP3 wire bytes in a single pass, or (Err msg) on error.
 def acr_redis__resp_encode(v: AcrRedis__RespVal) -> Result[str, str]:
@@ -727,39 +733,67 @@ def acr_redis__decode_bulk_slice(buf, n, bstart, blen):
         ]
     ]
 
-# Decode a length-bounded RESP collection (Map/Set/Push) of items or pairs and wrap with ctor.
-# macro
-def acr_redis__decode_resp_coll(buf, n, lstart, cr, next, depth, label, dec_fn, ctor):
-    return [
-        sym("let-ok"),
-        [[sym("__cnt"), [sym("parse-resp-len-range"), buf, lstart, cr, None]]],
-        [
-            sym("if"),
-            [sym("or"), [sym("fx<"), sym("__cnt"), 0], [sym("fx>"), sym("__cnt"), 65536]],
-            [sym("err"), ("limit: " + label + " length out of bounds")],
-            [
-                sym("let-ok"),
-                [[sym("__p"), [dec_fn, buf, n, next, sym("__cnt"), [sym("fx+"), depth, 1], None]]],
-                [sym("ok"), [sym("cons"), [ctor, [sym("car"), sym("__p")]], [sym("cdr"), sym("__p")]]]
-            ]
-        ]
-    ]
+# Explicit continuation frame for O(1)-stack RESP3 aggregate decoding under Wasm32 --wasm-no-tail-call.
+# DecSeq kind: 0 = RespArray, 1 = RespSet, 2 = RespPush.
+@dataclass(frozen=True)
+class AcrRedis__DecSeq:
+    kind: int
+    rem: int
+    items: list[AcrRedis__RespVal]
 
-# Decode count consecutive RESP values at depth+1 into a list.
-# local
-def acr_redis__decode_n_items(buf: str, n: int, pos: int, rem: int, depth: int, acc: list[AcrRedis__RespVal]) -> Result[tuple[list[AcrRedis__RespVal], int], str]:
-    if al_num_eq(rem, 0):
-        return ok(cons(reverse(acc), pos))
-    else:
-        return acr_redis__let_ok((p(acr_redis__decode_resp_depth(buf, n, pos, depth)))(), acr_redis__decode_n_items(buf, n, tail(p), al_wrap((rem - 1)), depth, cons(head(p), acc)))
+@dataclass(frozen=True)
+class AcrRedis__DecMap:
+    rem: int
+    key: AcrRedis__RespVal | None
+    entries: list[tuple[AcrRedis__RespVal, AcrRedis__RespVal]]
 
-# Decode count consecutive RESP key-value pairs at depth+1 into a list of pairs.
+@dataclass(frozen=True)
+class AcrRedis__DecAttr:
+    rem_vals: int
+
+AcrRedis__RespDecFrame = AcrRedis__DecSeq | AcrRedis__DecMap | AcrRedis__DecAttr
+
+# Wrap a completed sequence of RESP items according to DecSeq kind (0=Array, 1=Set, 2=Push).
 # local
-def acr_redis__decode_n_pairs(buf: str, n: int, pos: int, rem: int, depth: int, acc: list[tuple[AcrRedis__RespVal, AcrRedis__RespVal]]) -> Result[tuple[list[tuple[AcrRedis__RespVal, AcrRedis__RespVal]], int], str]:
-    if al_num_eq(rem, 0):
-        return ok(cons(reverse(acc), pos))
+def acr_redis__wrap_seq_val(kind: int, items: list[AcrRedis__RespVal]) -> AcrRedis__RespVal:
+    if al_num_eq(kind, 0):
+        return AcrRedis__RespArray(items)
+    elif al_num_eq(kind, 1):
+        return AcrRedis__RespSet(items)
     else:
-        return acr_redis__let_ok((kp(acr_redis__decode_resp_depth(buf, n, pos, depth)))(vp(acr_redis__decode_resp_depth(buf, n, tail(kp), depth))), acr_redis__decode_n_pairs(buf, n, tail(vp), al_wrap((rem - 1)), depth, cons(cons(head(kp), head(vp)), acc)))
+        return AcrRedis__RespPush(items)
+
+# Unwind completed aggregate frames after decoding one RespVal; returns (values done? top-val frames depth).
+# local
+def acr_redis__deliver_resp_frames(val: AcrRedis__RespVal, frames: list[AcrRedis__RespDecFrame], depth: int) -> tuple[bool, AcrRedis__RespVal, list[AcrRedis__RespDecFrame], int]:
+    if (frames is None):
+        return (True, val, None, depth)
+    else:
+        top = head(frames)
+        rest = tail(frames)
+        match top:
+            case AcrRedis__DecSeq(kind, rem, items):
+                items1 = cons(val, items)
+                rem1 = al_wrap((rem - 1))
+                if al_num_eq(rem1, 0):
+                    return acr_redis__deliver_resp_frames(acr_redis__wrap_seq_val(kind, reverse(items1)), rest, al_wrap((depth - 1)))
+                else:
+                    return (None, val, cons(AcrRedis__DecSeq(kind, rem1, items1), rest), depth)
+            case AcrRedis__DecMap(rem, key, entries):
+                if (key is None):
+                    return (None, val, cons(AcrRedis__DecMap(rem, val, entries), rest), depth)
+                else:
+                    entries1 = cons(cons(key, val), entries)
+                    rem1 = al_wrap((rem - 1))
+                    if al_num_eq(rem1, 0):
+                        return acr_redis__deliver_resp_frames(AcrRedis__RespMap(reverse(entries1)), rest, al_wrap((depth - 1)))
+                    else:
+                        return (None, val, cons(AcrRedis__DecMap(rem1, None, entries1), rest), depth)
+            case AcrRedis__DecAttr(rem_vals):
+                if al_num_eq(rem_vals, 0):
+                    return acr_redis__deliver_resp_frames(val, rest, al_wrap((depth - 1)))
+                else:
+                    return (None, val, cons(AcrRedis__DecAttr(al_wrap((rem_vals - 1))), rest), depth)
 
 # General bulk string decoder fallback after prefix '$' when length is not 1-2 ASCII digits.
 # local
@@ -790,9 +824,60 @@ def acr_redis__decode_bulk_fast(buf: str, n: int, lstart: int) -> Result[tuple[A
     else:
         return acr_redis__decode_bulk_slow(buf, n, lstart)
 
-# Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard and zero-copy header parsing.
+# Decode one leaf (non-aggregate) RESP3/RESP2 frame whose header line spans buf[lstart..cr).
 # local
-def acr_redis__decode_resp_depth(buf: str, n: int, pos: int, depth: int) -> Result[tuple[AcrRedis__RespVal, int], str]:
+def acr_redis__decode_leaf_frame(prefix: int, buf: str, n: int, lstart: int, cr: int, next: int) -> Result[tuple[AcrRedis__RespVal, int], str]:
+    if al_num_eq(prefix, 43):
+        return ok(cons(AcrRedis__RespSimple(al_sub(buf, lstart, cr)), next))
+    elif al_num_eq(prefix, 58):
+        return acr_redis__let_ok((v(acr_redis__parse_strict_int_range(buf, lstart, cr)))(), ok(cons(AcrRedis__RespInt(v), next)))
+    elif al_num_eq(prefix, 45):
+        return ok(cons(AcrRedis__RespError(al_sub(buf, lstart, cr)), next))
+    elif al_num_eq(prefix, 95):
+        if al_num_eq(cr, lstart):
+            return ok(cons(AcrRedis__RespNull(), next))
+        else:
+            return err("protocol: non-empty RESP3 null frame")
+    elif al_num_eq(prefix, 35):
+        if al_num_eq(al_wrap((cr - lstart)), 1):
+            bc = al_at(buf, lstart)
+            if al_num_eq(bc, 116):
+                return ok(cons(AcrRedis__RespBool(True), next))
+            elif al_num_eq(bc, 102):
+                return ok(cons(AcrRedis__RespBool(None), next))
+            else:
+                return err("protocol: invalid RESP3 boolean (expected t or f)")
+        else:
+            return err("protocol: invalid RESP3 boolean (expected t or f)")
+    elif al_num_eq(prefix, 44):
+        return acr_redis__let_ok((d(acr_redis__parse_resp_double(al_sub(buf, lstart, cr))))(), ok(cons(AcrRedis__RespDouble(d), next)))
+    elif al_num_eq(prefix, 40):
+        line = al_sub(buf, lstart, cr)
+        if al_truthy(acr_redis__valid_bignum_p(line)):
+            return ok(cons(AcrRedis__RespBigNum(line), next))
+        else:
+            return err("protocol: invalid RESP3 bignum")
+    elif al_num_eq(prefix, 33):
+        return acr_redis__let_ok((blen(acr_redis__parse_resp_len_range(buf, lstart, cr, None)))(p(acr_redis__decode_bulk_payload(buf, n, next, blen))), ok(cons(AcrRedis__RespBlobError(head(p)), tail(p))))
+    elif al_num_eq(prefix, 61):
+        return acr_redis__let_ok((blen(acr_redis__parse_resp_len_range(buf, lstart, cr, None)))(), (
+            err("protocol: RESP3 verbatim length < 4")
+            if (blen < 4)
+            else acr_redis__let_ok((p(acr_redis__decode_bulk_payload(buf, n, next, blen)))(), (
+                lambda body:
+                    (
+                        err("protocol: RESP3 verbatim missing ':' separator")
+                        if (not al_num_eq(al_at(body, 3), 58))
+                        else ok(cons(AcrRedis__RespVerbatim(al_sub(body, 0, 3), al_sub(body, 4, al_len(body))), tail(p)))
+                    )
+            )(head(p)))
+        ))
+    else:
+        return err("protocol: unknown RESP prefix byte")
+
+# Strictly self-tail-recursive explicit-stack RESP3/RESP2 decoder (O(1) stack on Wasm32 --wasm-no-tail-call).
+# local
+def acr_redis__decode_resp_loop(buf: str, n: int, pos: int, depth: int, frames: list[AcrRedis__RespDecFrame]) -> Result[tuple[AcrRedis__RespVal, int], str]:
     if (depth > 64):
         return err("limit: RESP nesting depth exceeds 64")
     elif (pos >= n):
@@ -801,45 +886,50 @@ def acr_redis__decode_resp_depth(buf: str, n: int, pos: int, depth: int) -> Resu
         prefix = al_at(buf, pos)
         lstart = al_wrap((pos + 1))
         if al_num_eq(prefix, 36):
-            return acr_redis__decode_bulk_fast(buf, n, lstart)
+            return acr_redis__let_ok((p(acr_redis__decode_bulk_fast(buf, n, lstart)))(), (
+                lambda done, v, fs, d1:
+                    (
+                        ok(cons(v, tail(p)))
+                        if al_truthy(done)
+                        else acr_redis__decode_resp_loop(buf, n, tail(p), d1, fs)
+                    )
+            )(*(acr_redis__deliver_resp_frames(head(p), frames, depth))))
         else:
             return acr_redis__with_crlf(cr, buf, n, lstart, (
                 lambda next:
-                    (acr_redis__let_ok((cnt(acr_redis__parse_resp_len_range(buf, lstart, cr, True)))(), (ok(cons(AcrRedis__RespNull(), next)) if al_num_eq(cnt, -1) else (err("limit: RESP array length out of bounds") if ((cnt < 0) or (cnt > 65536)) else acr_redis__let_ok((p(acr_redis__decode_n_items(buf, n, next, cnt, al_wrap((depth + 1)), None)))(), ok(cons(AcrRedis__RespArray(head(p)), tail(p))))))) if al_num_eq(prefix, 42) else (ok(cons(AcrRedis__RespSimple(al_sub(buf, lstart, cr)), next)) if al_num_eq(prefix, 43) else (acr_redis__let_ok((v(acr_redis__parse_strict_int_range(buf, lstart, cr)))(), ok(cons(AcrRedis__RespInt(v), next))) if al_num_eq(prefix, 58) else (ok(cons(AcrRedis__RespError(al_sub(buf, lstart, cr)), next)) if al_num_eq(prefix, 45) else ((
-                        ok(cons(AcrRedis__RespNull(), next))
-                        if al_num_eq(cr, lstart)
-                        else err("protocol: non-empty RESP3 null frame")
-                    ) if al_num_eq(prefix, 95) else ((
-                        (
-                            lambda bc:
-                                (ok(cons(AcrRedis__RespBool(True), next)) if al_num_eq(bc, 116) else (ok(cons(AcrRedis__RespBool(None), next)) if al_num_eq(bc, 102) else err("protocol: invalid RESP3 boolean (expected t or f)")))
-                        )(al_at(buf, lstart))
-                        if al_num_eq(al_wrap((cr - lstart)), 1)
-                        else err("protocol: invalid RESP3 boolean (expected t or f)")
-                    ) if al_num_eq(prefix, 35) else (acr_redis__decode_resp_coll(buf, n, lstart, cr, next, depth, "RESP3 map", acr_redis__decode_n_pairs, acr_redis__respmap) if al_num_eq(prefix, 37) else (acr_redis__let_ok((d(acr_redis__parse_resp_double(al_sub(buf, lstart, cr))))(), ok(cons(AcrRedis__RespDouble(d), next))) if al_num_eq(prefix, 44) else ((
-                        lambda line:
+                    (acr_redis__let_ok((cnt(acr_redis__parse_resp_len_range(buf, lstart, cr, al_bool(al_num_eq(prefix, 42)))))(), ((
+                        lambda done, v, fs, d1:
+                            (ok(cons(v, next)) if al_truthy(done) else acr_redis__decode_resp_loop(buf, n, next, d1, fs))
+                    )(*(acr_redis__deliver_resp_frames(AcrRedis__RespNull(), frames, depth))) if (al_num_eq(prefix, 42) and al_num_eq(cnt, -1)) else (err(("limit: RESP array length out of bounds" if al_num_eq(prefix, 42) else ("limit: RESP3 set length out of bounds" if al_num_eq(prefix, 126) else "limit: RESP3 push length out of bounds"))) if ((cnt < 0) or (cnt > 65536)) else ((
+                        lambda empty_v:
                             (
-                                ok(cons(AcrRedis__RespBigNum(line), next))
-                                if al_truthy(acr_redis__valid_bignum_p(line))
-                                else err("protocol: invalid RESP3 bignum")
-                            )
-                    )(al_sub(buf, lstart, cr)) if al_num_eq(prefix, 40) else (acr_redis__let_ok((blen(acr_redis__parse_resp_len_range(buf, lstart, cr, None)))(p(acr_redis__decode_bulk_payload(buf, n, next, blen))), ok(cons(AcrRedis__RespBlobError(head(p)), tail(p)))) if al_num_eq(prefix, 33) else (acr_redis__let_ok((blen(acr_redis__parse_resp_len_range(buf, lstart, cr, None)))(), (
-                        err("protocol: RESP3 verbatim length < 4")
-                        if (blen < 4)
-                        else acr_redis__let_ok((p(acr_redis__decode_bulk_payload(buf, n, next, blen)))(), (
-                            lambda body:
-                                (
-                                    err("protocol: RESP3 verbatim missing ':' separator")
-                                    if (not al_num_eq(al_at(body, 3), 58))
-                                    else ok(cons(AcrRedis__RespVerbatim(al_sub(body, 0, 3), al_sub(body, 4, al_len(body))), tail(p)))
-                                )
-                        )(head(p)))
-                    )) if al_num_eq(prefix, 61) else (acr_redis__decode_resp_coll(buf, n, lstart, cr, next, depth, "RESP3 set", acr_redis__decode_n_items, acr_redis__respset) if al_num_eq(prefix, 126) else (acr_redis__decode_resp_coll(buf, n, lstart, cr, next, depth, "RESP3 push", acr_redis__decode_n_items, acr_redis__resppush) if al_num_eq(prefix, 62) else (acr_redis__let_ok((cnt(acr_redis__parse_resp_len_range(buf, lstart, cr, None)))(), (
+                                lambda done, v, fs, d1:
+                                    (ok(cons(v, next)) if al_truthy(done) else acr_redis__decode_resp_loop(buf, n, next, d1, fs))
+                            )(*(acr_redis__deliver_resp_frames(empty_v, frames, depth)))
+                    )((AcrRedis__RespArray(None) if al_num_eq(prefix, 42) else (AcrRedis__RespSet(None) if al_num_eq(prefix, 126) else AcrRedis__RespPush(None)))) if al_num_eq(cnt, 0) else (
+                        lambda kind:
+                            acr_redis__decode_resp_loop(buf, n, next, al_wrap((depth + 1)), cons(AcrRedis__DecSeq(kind, cnt, None), frames))
+                    )((0 if al_num_eq(prefix, 42) else (1 if al_num_eq(prefix, 126) else 2))))))) if (al_num_eq(prefix, 42) or al_num_eq(prefix, 126) or al_num_eq(prefix, 62)) else (acr_redis__let_ok((cnt(acr_redis__parse_resp_len_range(buf, lstart, cr, None)))(), (err("limit: RESP3 map length out of bounds") if ((cnt < 0) or (cnt > 65536)) else ((
+                        lambda done, v, fs, d1:
+                            (ok(cons(v, next)) if al_truthy(done) else acr_redis__decode_resp_loop(buf, n, next, d1, fs))
+                    )(*(acr_redis__deliver_resp_frames(AcrRedis__RespMap(None), frames, depth))) if al_num_eq(cnt, 0) else acr_redis__decode_resp_loop(buf, n, next, al_wrap((depth + 1)), cons(AcrRedis__DecMap(cnt, None, None), frames))))) if al_num_eq(prefix, 37) else (acr_redis__let_ok((cnt(acr_redis__parse_resp_len_range(buf, lstart, cr, None)))(), (
                         err("limit: RESP3 attribute length out of bounds")
                         if ((cnt < 0) or (cnt > 65536))
-                        else acr_redis__let_ok((p(acr_redis__decode_n_pairs(buf, n, next, cnt, al_wrap((depth + 1)), None)))(), acr_redis__decode_resp_depth(buf, n, tail(p), al_wrap((depth + 1))))
-                    )) if al_num_eq(prefix, 124) else err("protocol: unknown RESP prefix byte")))))))))))))))
+                        else acr_redis__decode_resp_loop(buf, n, next, al_wrap((depth + 1)), cons(AcrRedis__DecAttr(al_wrap((cnt << 1))), frames))
+                    )) if al_num_eq(prefix, 124) else acr_redis__let_ok((p(acr_redis__decode_leaf_frame(prefix, buf, n, lstart, cr, next)))(), (
+                        lambda done, v, fs, d1:
+                            (
+                                ok(cons(v, tail(p)))
+                                if al_truthy(done)
+                                else acr_redis__decode_resp_loop(buf, n, tail(p), d1, fs)
+                            )
+                    )(*(acr_redis__deliver_resp_frames(head(p), frames, depth)))))))
             )(al_wrap((cr + 2))))
+
+# Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard in O(1) call stack.
+# local
+def acr_redis__decode_resp_depth(buf: str, n: int, pos: int, depth: int) -> Result[tuple[AcrRedis__RespVal, int], str]:
+    return acr_redis__decode_resp_loop(buf, n, pos, depth, None)
 
 # Decode one RESP3/RESP2 frame starting at pos, returning (Ok (cons RespVal next-pos)).
 def acr_redis__resp_decode_at(buf: str, pos: int) -> Result[tuple[AcrRedis__RespVal, int], str]:

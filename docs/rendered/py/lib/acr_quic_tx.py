@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 77 fns, 10 structs | 9 effectful]
+# [Alien pure view (python) | 78 fns, 10 structs | 9 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -1418,6 +1418,11 @@ def acr_quic_tx__app_frame_room(max_dgram: int, peer_max_udp: int) -> int:
     else:
         return w.imax(1140, al_wrap((lim - 48)))
 
+# Convert idle-ms to nanoseconds, clamped to [0, 57646075230] ms (~1.8 yr) so 61-bit ns math never wraps.
+# local
+def acr_quic_tx__idle_timeout_ns(idle_ms: int) -> int:
+    return al_wrap((w.imax(0, w.imin(idle_ms, 57646075230)) * 1000000))
+
 # Compute earliest connection timer deadline across calls, close, handshake, idle, PTO, and loss.
 def acr_quic_tx__ku_next_deadline(state: int, client: bool, calls: int, crd: int, linger: int, born: int, hs_tmo: int, last_rx: int, idle_ms: int, pto: int, l0: int, l1: int, l2: int) -> int:
     if (state >= 2):
@@ -1428,7 +1433,7 @@ def acr_quic_tx__ku_next_deadline(state: int, client: bool, calls: int, crd: int
             w.dl_min(
                 (-1 if (al_truthy(client) or (not al_num_eq(state, 0))) else al_wrap((born + hs_tmo))),
                 w.dl_min(
-                    al_wrap((last_rx + al_wrap((idle_ms * 1000000)))),
+                    al_wrap((last_rx + acr_quic_tx__idle_timeout_ns(idle_ms))),
                     w.dl_min(pto, w.dl_min(l0, w.dl_min(l1, l2)))
                 )
             )
@@ -1494,7 +1499,7 @@ def acr_quic_tx__initial_secrets_raw(odcid: str) -> tuple[str, str]:
 # True when a connection has hit its idle timeout or unestablished server handshake timeout.
 def acr_quic_tx__conn_idle_expired(now: int, last_rx: int, idle_ms: int, client: bool, state: int, born: int, hs_tmo: int) -> bool:
     return (
-        al_bool((al_wrap((now - last_rx)) >= al_wrap((idle_ms * 1000000)))) or
+        al_bool((al_wrap((now - last_rx)) >= acr_quic_tx__idle_timeout_ns(idle_ms))) or
         (
             al_bool((not al_truthy(client))) and
             (al_bool(al_num_eq(state, 0)) and al_bool((al_wrap((now - born)) >= hs_tmo)))

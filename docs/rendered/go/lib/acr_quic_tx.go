@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 77 fns, 10 structs | 9 effectful]
+// [Alien pure view (go) | 78 fns, 10 structs | 9 effectful]
 package acr_quic_tx
 
 // Alien semantics helpers used below
@@ -1592,6 +1592,12 @@ func appFrameRoom(maxDgram int64, peerMaxUdp int64) int64 {
 	}
 }
 
+// Convert idle-ms to nanoseconds, clamped to [0, 57646075230] ms (~1.8 yr) so 61-bit ns math never wraps.
+// local
+func idleTimeoutNs(idleMs int64) int64 {
+	return alWrap((w.imax(0, w.imin(idleMs, 57646075230)) * 1000000))
+}
+
 // Compute earliest connection timer deadline across calls, close, handshake, idle, PTO, and loss.
 func kuNextDeadline(state int64, client bool, calls int64, crd int64, linger int64, born int64, hsTmo int64, lastRx int64, idleMs int64, pto int64, l0 int64, l1 int64, l2 int64) int64 {
 	if (state >= 2) {
@@ -1601,10 +1607,7 @@ func kuNextDeadline(state int64, client bool, calls int64, crd int64, linger int
 			w.dlMin(calls, crd),
 			w.dlMin(
 				func() any { if (alTruthy(client) || (!(state == 0))) { return -1 }; return alWrap((born + hsTmo)) }(),
-				w.dlMin(
-					alWrap((lastRx + alWrap((idleMs * 1000000)))),
-					w.dlMin(pto, w.dlMin(l0, w.dlMin(l1, l2))),
-				),
+				w.dlMin(alWrap((lastRx + idleTimeoutNs(idleMs))), w.dlMin(pto, w.dlMin(l0, w.dlMin(l1, l2)))),
 			),
 		)
 	}
@@ -1685,7 +1688,7 @@ func initialSecretsRaw(odcid string) struct{ Head string; Tail string } {
 
 // True when a connection has hit its idle timeout or unestablished server handshake timeout.
 func connIdleExpired(now int64, lastRx int64, idleMs int64, client bool, state int64, born int64, hsTmo int64) bool {
-	return ((alWrap((now - lastRx)) >= alWrap((idleMs * 1000000))) ||
+	return ((alWrap((now - lastRx)) >= idleTimeoutNs(idleMs)) ||
 		((!alTruthy(client)) && (state == 0) && (alWrap((now - born)) >= hsTmo)))
 }
 

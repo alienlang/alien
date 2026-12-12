@@ -1942,21 +1942,24 @@ struct H3Budget;
   );
 }
 
-/// Drop pseudo-headers, content-length and connection-specific fields from application headers so
-/// the library-generated message stays well formed.
+/// Drop pseudo-headers, content-length, connection-specific, and invalid/CTL-bearing fields so
+/// the library-generated message stays well formed and immune to header injection.
 // local
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> user_headers(std::vector<std::pair<std::string, std::string>> hs, std::vector<std::pair<std::string, std::string>> acc) {
   if (al_list_empty(hs)) {
     return al_reverse(acc);
   } else {
     const auto n = al_head(al_head(hs));
+    const auto v = al_tail(al_head(hs));
     return user_headers(
       al_tail(hs),
       [&]() -> AlVal {
         if (pseudo_p(n) ||
+          (!name_ok(n)) ||
+          has_ctl(v) ||
           al_equal(n, "content-length") ||
           al_equal(n, "te") ||
-          conn_specific(n, al_tail(al_head(hs)))) {
+          conn_specific(n, v)) {
           return acc;
         } else {
           return al_cons(al_head(hs), acc);

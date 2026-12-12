@@ -1174,8 +1174,8 @@ h3_parse_response_with(Wire, Head, Decode) ->
         Head
     ).
 
-%% Drop pseudo-headers, content-length and connection-specific fields from application headers so
-%% the library-generated message stays well formed.
+%% Drop pseudo-headers, content-length, connection-specific, and invalid/CTL-bearing fields so
+%% the library-generated message stays well formed and immune to header injection.
 % local
 % -spec user_headers(list({string(), string()}), list({string(), string()})) -> list({string(), string()}).
 user_headers(Hs, Acc) ->
@@ -1183,12 +1183,15 @@ user_headers(Hs, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             N = al_car(al_car(Hs)),
+            V = al_cdr(al_car(Hs)),
             user_headers(
                 al_cdr(Hs),
                 case (al_truthy(pseudo_p(N)) orelse
+                    (not al_truthy(name_ok(N))) orelse
+                    al_truthy(has_ctl(V)) orelse
                     (N =:= "content-length") orelse
                     (N =:= "te") orelse
-                    al_truthy(conn_specific(N, al_cdr(al_car(Hs))))) of
+                    al_truthy(conn_specific(N, V))) of
                     true -> Acc;
                     false -> al_cons(al_car(Hs), Acc)
                 end

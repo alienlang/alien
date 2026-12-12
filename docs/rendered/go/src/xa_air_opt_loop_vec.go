@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 174 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 195 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -161,8 +161,8 @@ func alPut(m any, k, v any) any {
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
-// True when indexed memory op scale `isc` and index `idx` access unit-strided lane `u` of stride `sc`:
-// either untagged IV `u` with scale `sc`, or (for 8-byte lanes on a tagged IV) raw tagged bits `X` with scale 1.
+// True when indexed memory op scale `isc` and index `idx` access unit-strided lane `u` of stride `sc`: either
+// untagged IV `u` with scale `sc`, or (for 8-byte lanes on a tagged IV) raw tagged bits `X` with scale 1.
 func xaAirOptLvIdxOkP(idx any, isc any, sc int64, iv any, fx any) any {
 	return alOr(
 		alAnd(
@@ -218,8 +218,8 @@ func xaAirOptLvLoadxOp(a any, ety any, sc int64, off int64, kind any, lp any, iv
 	}
 }
 
-// True when `a` is an `i64` zero-extension of a contiguous `i8` load from `kind` at offset `off`: returns (base . nil)
-// for untagged `(l.zext i64 b)` or (base . t) for tagged `(l.shl (l.zext i64 b) 3)`, else nil.
+// True when `a` is an `i64` zero-extension of a contiguous `i8` load from `kind` at offset `off`: returns (base .
+// nil) for untagged `(l.zext i64 b)` or (base . t) for tagged `(l.shl (l.zext i64 b) 3)`, else nil.
 func xaAirOptLvByteOp(a any, kind any, off int64, lp any, iv any, fx any) any {
 	op := xaAirOptLoopDefOp(a, fx)
 	args := xaAirOptLoopDefArgs(a, fx)
@@ -378,8 +378,8 @@ func xaAirOptLvMkVhdr(lp any, iv any, fx any, limV any, extraPs any, vbodyName a
 	return []any{blk, vn, hvars, evars, alHead(xv), alVecRef(alTail(cv), 1)}
 }
 
-// Emits the common vector preheader range checks (`b0 >= 0`, `lim_v = L - W*step`, `lim_v < L`, `b0 <= lim_v`,
-// `L + step > L`, and `u_hi = untag(L - 1)`): returns `#(conds lim_v ml uhi ms)` or nil.
+// Emits the common vector preheader range checks (`b0 >= 0`, `lim_v = L - W*step`, `lim_v < L`, `b0 <= lim_v`, `L +
+// step > L`, and `u_hi = untag(L - 1)`): returns `#(conds lim_v ml uhi ms)` or nil.
 func xaAirOptLvPreRange(lp any, iv any, fx any, dk any, w int64) any {
 	am := alVecRef(dk, 2)
 	pval := alVecRef(iv, 2)
@@ -449,8 +449,8 @@ func xaAirOptLvPreRange(lp any, iv any, fx any, dk any, w int64) any {
 	}
 }
 
-// Emits a bounds check `uhi < len(v)` for vector/string `v` (length offset `loff`: 3 for pvec, 6 for string):
-// returns `(cond . state)`.
+// Emits a bounds check `uhi < len(v)` for vector/string `v` (length offset `loff`: 3 for pvec, 6 for string): returns
+// `(cond . state)`.
 func xaAirOptLvChkLen(v any, loff int64, uhi any, ms any, fx any) any {
 	ln := xaAirOptLoopEmit(
 		ms,
@@ -771,10 +771,10 @@ func xaAirOptLvAvx2Unsel(blocks any, b int64, nb int64, acc any) any {
 	}
 }
 
-// Function `fn` with every dual-width select statically sent to its 128-bit arm: the 256-bit loops become
-// unreachable and are removed, and so is the dead CPU test. Run by every backend without 256-bit vectors (AArch64,
-// wasm32) before lowering, and by x86-64 when a 256-bit value would not stay in a register. A 256-bit arm still
-// reachable afterwards is a compiler error (fail closed).
+// Function `fn` with every dual-width select statically sent to its 128-bit arm: the 256-bit loops become unreachable
+// and are removed, and so is the dead CPU test. Run by every backend without 256-bit vectors (AArch64, wasm32) before
+// lowering, and by x86-64 when a 256-bit value would not stay in a register. A 256-bit arm still reachable afterwards
+// is a compiler error (fail closed).
 func xaAirOptLvAvx2StripFn(fn any) any {
 	if (!alTruthy(xaAirOptLvAvx2P(fn))) {
 		return fn
@@ -812,8 +812,8 @@ func xaAirOptLvAvx2Names(blocks any, b int64, nb int64, m any) any {
 	}
 }
 
-// Matches an accumulator increment block `iblk`: computes `acc + step` (8 for tagged `val`, 1 for `i64`) and jumps
-// to `jname` with that single result. Returns `acc-val-p` (t or nil) or 'no.
+// Matches an accumulator increment block `iblk`: computes `acc + step` (8 for tagged `val`, 1 for `i64`) and jumps to
+// `jname` with that single result. Returns `acc-val-p` (t or nil) or 'no.
 func xaAirOptLvBeqIncP(iblk any, jname any, accNm any, accVal any, fx any) any {
 	term := xaAirBlkTerm(iblk)
 	args := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
@@ -1108,8 +1108,8 @@ func xaAirOptLvRedVop(op any) any {
 	}
 }
 
-// Matches `acc OP elem` (or `elem OP acc`) for a direct reduction where `elem` is either `ld` (`i64`) or
-// `(l.shl ld 3)` (tagged `val`): returns `(rop src acc-idx acc-val)` or nil.
+// Matches `acc OP elem` (or `elem OP acc`) for a direct reduction where `elem` is either `ld` (`i64`) or `(l.shl ld
+// 3)` (tagged `val`): returns `(rop src acc-idx acc-val)` or nil.
 func xaAirOptLvMatchRedDirect(lp any, iv any, fx any) any {
 	blocks := alVecRef(fx, 0)
 	bids := alVecRef(lp, 2)
@@ -1396,7 +1396,7 @@ func xaAirOptLvTrapBlkP(bid any, blocks any) any {
 	}
 }
 
-// Finds `(l.val.bits vn)` in `insts[i..n)` and returns its `(var dst)` operand, or nil.
+// Finds `(l.val.bits vn)`.
 func xaAirOptLvFindValBits(insts any, i int64, n int64, vn any) any {
 	if (i >= n) {
 		return nil
@@ -1889,8 +1889,8 @@ func xaAirOptLvMatchU8Add(op any, args any, tagP any, lp any, iv any, fx any) an
 	}
 }
 
-// Matches an elementwise map expression tree: a binary op, unfused axpy, or an already fused ternary op.
-// A fused op comes from an explicit builtin or fast H2L contraction, never from an unfused vector expression.
+// Matches an elementwise map expression tree: a binary op, unfused axpy, or an already fused ternary op. A fused op
+// comes from an explicit builtin or fast H2L contraction, never from an unfused vector expression.
 func xaAirOptLvMapExpr(val any, ety any, kind any, sc int64, lp any, iv any, fx any) any {
 	v1 := xaAirOptLvFollow1pred(val, lp, fx)
 	cvP := (alEqual(ety, "f32") && alEqual(xaAirOptLoopDefOp(v1, fx), "l.cvt.f32.f64"))
@@ -1965,8 +1965,8 @@ func xaAirOptLvMapFused(op any, args any, ety any, kind any, sc int64, lp any, i
 	}
 }
 
-// Load base under the exact H2L f32 operand chain `f32(f64(l.loadx f32))`, or nil.
-// A peeled lane must still quiet a signaling NaN before FMA's operand selection.
+// Load base under the exact H2L f32 operand chain `f32(f64(l.loadx f32))`, or nil. A peeled lane must still quiet a
+// signaling NaN before FMA's operand selection.
 func xaAirOptLvF32FusedLoad(a any, kind any, sc int64, lp any, iv any, fx any) any {
 	w0 := xaAirOptLvCvtArg(a, "l.cvt.f32.f64", "f32", fx)
 	w := func() any { if alTruthy(w0) { return xaAirOptLvFollow1pred(w0, lp, fx) }; return nil }()
@@ -2105,8 +2105,8 @@ func xaAirOptLvFindStorexInsts(insts any, i int64, n int64, bid any, found any) 
 }
 
 // Recognizes an elementwise map loop (`f64-vec`, `f32-vec`, `i64-vec`, `i32-vec`, or `u8-vec`, either 1-block pure
-// store or `pwf`-guarded FBIP loop) whose single store runs on every iteration: returns
-// `#(ety kind sc lanes dst-op dst-idx pwf-idx expr)` or nil.
+// store or `pwf`-guarded FBIP loop) whose single store runs on every iteration: returns `#(ety kind sc lanes dst-op
+// dst-idx pwf-idx expr)` or nil.
 func xaAirOptLvMatchMap(lp any, iv any, fx any) any {
 	blocks := alVecRef(fx, 0)
 	bids := alVecRef(lp, 2)
@@ -2283,9 +2283,9 @@ func xaAirOptLvPwfStoreOkP(sbid any, dnm any, didx int64, dead any, lp any, fx a
 }
 
 // True when every path from the header to the latch that avoids the proven-dead setter slow paths `dead` runs through
-// store block `sbid`, so the store executes on every vector iteration and a conditional store such as
-// `(if c (f64-vec-set v i x) v)` stays scalar. Any other cold block (a generic `vec-ref`, `at` or `vec-len` slow path
-// that rejoins the body) is walked like a hot one, and xa-air-opt-lv-body-safe-map-p rejects its call.
+// store block `sbid`, so the store executes on every vector iteration and a conditional store such as `(if c
+// (f64-vec-set v i x) v)` stays scalar. Any other cold block (a generic `vec-ref`, `at` or `vec-len` slow path that
+// rejoins the body) is walked like a hot one, and xa-air-opt-lv-body-safe-map-p rejects its call.
 func xaAirOptLvStoreEachIterP(sbid any, dead any, lp any, fx any) any {
 	h := alVecRef(lp, 0)
 	return xaAirOptLvNoBypassP(xaAirOptLvSuccIds(h, fx), alPut(dead, h, true), sbid, lp, fx)
@@ -2335,8 +2335,8 @@ func xaAirOptLvRefIds(refs any, blkidx any, acc any) any {
 
 // True when every block in `bids` outside `dead` (the proven-dead setter slow paths, xa-air-opt-lv-slow-blks), cold
 // ones included, has no calls other than `rt_w1d_vec_writable` and no allocations: the vector loop runs none of the
-// scalar body's blocks, so a cold block that calls a raising runtime routine (a generic `vec-ref` slow path) must keep
-// the loop scalar.
+// scalar body's blocks, so a cold block that calls a raising runtime routine (a generic `vec-ref` slow path) must
+// keep the loop scalar.
 func xaAirOptLvBodySafeMapP(bids any, blocks any, dead any) any {
 	if (bids == nil) {
 		return true
@@ -2352,10 +2352,10 @@ func xaAirOptLvBodySafeMapP(bids any, blocks any, dead any) any {
 	}
 }
 
-// Map of the blocks among `bids` that are the in-place setter's own slow path for map store `st` (`(sbid .
-// storex)`): a cold `rt_fbip_<k>_vec_set` / `rt_b_<k>_vec_set` call on the stored container, after at most a boxing
-// of the value, that rejoins the store block's successor and is entered only on the failure arm of guards the vector
-// loop proves (xa-air-opt-lv-slow-guard-p). Such a block never runs in the vector range; no other block is exempt.
+// Map of the blocks among `bids` that are the in-place setter's own slow path for map store `st` (`(sbid . storex)`):
+// a cold `rt_fbip_<k>_vec_set` / `rt_b_<k>_vec_set` call on the stored container, after at most a boxing of the
+// value, that rejoins the store block's successor and is entered only on the failure arm of guards the vector loop
+// proves (xa-air-opt-lv-slow-guard-p). Such a block never runs in the vector range; no other block is exempt.
 func xaAirOptLvSlowBlks(bids any, st any, lp any, fx any, acc any) any {
 	if (bids == nil) {
 		return acc
@@ -2457,7 +2457,7 @@ func xaAirOptLvSetterRtP(cn any) any {
 		alEqual(cn, "rt_b_u8_vec_set"))
 }
 
-// True when insts[i..n) only box the stored value (`l.alloc`, `l.store`, `l.tag`) for the setter call that follows.
+// True when insts[i..n) only box the stored value (`l.alloc`, `l.store`.
 func xaAirOptLvBoxInstsP(insts any, i int64, n int64) any {
 	if (i >= n) {
 		return true
@@ -2471,8 +2471,8 @@ func xaAirOptLvBoxInstsP(insts any, i int64, n int64) any {
 	}
 }
 
-// True when every predecessor (ids `ps`) of the block named `bn` is a loop block ending in `(br c T bn)` with `bn` only
-// on the failure arm (passing no values) of a guard `c` the vector loop proves for map store `st`.
+// True when every predecessor (ids `ps`) of the block named `bn` is a loop block ending in `(br c T bn)` with `bn`
+// only on the failure arm (passing no values) of a guard `c` the vector loop proves for map store `st`.
 func xaAirOptLvGuardedPredsP(ps any, bn any, st any, lp any, fx any) any {
 	if (ps == nil) {
 		return true
@@ -2597,8 +2597,8 @@ func xaAirOptLvMmtBases(vs any, acc any) any {
 	}
 }
 
-// Materializes all source vectors and emits bounds + pointer-disjointness (`dst != src`) checks: returns
-// `(list mat-vecs conds state)` or nil.
+// Materializes all source vectors and emits bounds + pointer-disjointness (`dst != src`) checks: returns `(list
+// mat-vecs conds state)` or nil.
 func xaAirOptLvMatSrcs(srcs any, dstBits any, uhi any, lp any, fx any, am any, ms any, mvs any, conds any) any {
 	if (srcs == nil) {
 		return []any{reverse(mvs), conds, ms}
@@ -2766,8 +2766,8 @@ func xaAirOptLvMapPrepSc(ety any, vty any, expr any, lp any, fx any, am any, con
 // The loop-invariant scalar operand of map expression `expr` (an axpy multiplier or a `('sc op tag-p)` leaf)
 // materialized in the preheader as the lane value every width broadcasts: an `f32` lane takes the scalar narrowed to
 // `f32` (guarded by an exact round trip, so the scalar op is the lane op), an `i32` lane the untagged scalar (guarded
-// to the `i32` range, or to 16 bits for a multiply), any other lane the scalar itself. Returns
-// `(list scalar-or-nil conds state)`, the guards consed onto `conds`, or nil when it cannot be materialized.
+// to the `i32` range, or to 16 bits for a multiply), any other lane the scalar itself. Returns `(list scalar-or-nil
+// conds state)`, the guards consed onto `conds`, or nil when it cannot be materialized.
 func xaAirOptLvMapScVal(ety any, expr any, lp any, fx any, am any, conds any, ms any) any {
 	scInfo := func() any {
 		if alEq(alHead(expr), alSym("axpy")) {
@@ -2962,8 +2962,8 @@ func xaAirOptLvMapOvfExit(veNm any, lp any, dps any, ovfKind any, fx any, taken 
 }
 
 // Second half of xa-air-opt-lv-emit-map: a map that also runs on 256-bit vectors (xa-air-opt-lv-map-wide) goes to
-// xa-air-opt-lv-emit-map-dual; otherwise broadcasts any scalar operand and builds `vhdr`, `vbody`, optional `vexit`, and
-// `dblk`.
+// xa-air-opt-lv-emit-map-dual; otherwise broadcasts any scalar operand and builds `vhdr`, `vbody`, optional `vexit`,
+// and `dblk`.
 func xaAirOptLvEmitMapBuild(fn any, fx any, lp any, iv any, spec any, dk any, pr any, mdst any, msrcs any, conds any, ms any) any {
 	if (xaAirOptLvMapWide(spec) > 0) {
 		return xaAirOptLvEmitMapDual(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms)
@@ -2972,12 +2972,12 @@ func xaAirOptLvEmitMapBuild(fn any, fx any, lp any, iv any, spec any, dk any, pr
 	}
 }
 
-// Lanes of the 256-bit arm of a family 3 map, or 0 for a 128-bit-only map: every lane of the vector op must be exactly
-// the scalar op and have a register-resident AVX2 form (xa-be-x64-v-binop-opc). `f64` takes 4 lanes for an add, sub,
-// mul, div, axpy or fused FMA (`l.fmsub` and `min`/`max` keep the 2-lane form), `f32` 8 lanes for an add or mul
-// (vaddps / vmulps, each lane correctly rounded like the scalar op it replaces), `i64` 4 lanes for a wrapping add, xor
-// or or, and `i32` 8 or `i8` 32 lanes for an xor or or. An `i32` add, sub or mul, whose overflow tracking needs
-// per-lane AND and SUB forms, keeps the 128-bit loop.
+// Lanes of the 256-bit arm of a family 3 map, or 0 for a 128-bit-only map: every lane of the vector op must be
+// exactly the scalar op and have a register-resident AVX2 form (xa-be-x64-v-binop-opc). `f64` takes 4 lanes for an
+// add, sub, mul, div, axpy or fused FMA (`l.fmsub` and `min`/`max` keep the 2-lane form), `f32` 8 lanes for an add or
+// mul (vaddps / vmulps, each lane correctly rounded like the scalar op it replaces), `i64` 4 lanes for a wrapping
+// add, xor or or, and `i32` 8 or `i8` 32 lanes for an xor or or. An `i32` add, sub or mul, whose overflow tracking
+// needs per-lane AND and SUB forms, keeps the 128-bit loop.
 func xaAirOptLvMapWide(spec any) any {
 	ety := alVecRef(spec, 0)
 	expr := alVecRef(spec, 7)
@@ -3128,11 +3128,11 @@ func xaAirOptLvMapArm(fx any, lp any, iv any, spec any, w int64, lim any, msc an
 }
 
 // Dual-width elementwise map: the dispatch of xa-air-opt-lv-emit-map (bounds, writability and disjointness) also
-// prepares the scalar operand once (xa-air-opt-lv-map-sc-val, its guards joining the dispatch conditions) and the wide
-// limit L - W step for the W = xa-air-opt-lv-map-wide lanes (exact: the 128-bit conditions give L >= W/2 step >= 0),
-// then an `lv-avx2` select (xa-air-opt-lv-avx2-sel) picks the W-lane loop (its broadcast in its own preheader, exit
-// through `v.zeroupper`) or the 128-bit loop; both leave fewer than one vector of iterations to the original scalar
-// loop. Returns (new-fn . (vh2-name vh4-name)) or nil.
+// prepares the scalar operand once (xa-air-opt-lv-map-sc-val, its guards joining the dispatch conditions) and the
+// wide limit L - W step for the W = xa-air-opt-lv-map-wide lanes (exact: the 128-bit conditions give L >= W/2 step >=
+// 0), then an `lv-avx2` select (xa-air-opt-lv-avx2-sel) picks the W-lane loop (its broadcast in its own preheader,
+// exit through `v.zeroupper`) or the 128-bit loop; both leave fewer than one vector of iterations to the original
+// scalar loop. Returns (new-fn . (vh2-name vh4-name)) or nil.
 func xaAirOptLvEmitMapDual(fn any, fx any, lp any, iv any, spec any, dk any, pr any, mdst any, msrcs any, conds any, ms any) any {
 	expr := alVecRef(spec, 7)
 	scv := func() any {
@@ -3821,9 +3821,7 @@ func xaAirOptLvEmitI32Sumdot(fn any, fx any, lp any, iv any, spec any) any {
 	}
 }
 
-// Builds the 4-wide `v4i32` sum/dot body block with overflow and range tracking: returns `(blk . taken)`. A dot
-// product tracks its operands' 16-bit range (each product within +-2^30) and each lane's incoming accumulator
-// `acc + 2^30` (sign bit set iff `acc` leaves `[-2^30, 2^30)`): with both clean every lane add is exact in 32 bits.
+// Builds the 4-wide `v4i32` sum/dot body block with overflow and range tracking.
 func xaAirOptLvI32SdBody(vbNm any, vhNm any, hvars any, evars any, xv any, msa any, msb any, vk any, iv any, dotP any, fx any, taken any) any {
 	vty := []any{alSym("vec"), "i32", 4}
 	v32k := alHead(vk)
@@ -4590,78 +4588,251 @@ func xaAirOptLvIntMmExit(veNm any, lp any, dps any, spec any, vty any, fx any, t
 	}
 }
 
-// Recognizes an element-first `f64-vec` or `f32-vec` `min`/`max` reduction (2-block `l.fmin`/`l.fmax` or 3-block
-// `br l.fcmp`): returns `#(ety vop src aidx cidx)` or nil. Accumulator-first forms are refused because a NaN element
-// can overwrite `acc` and later be washed out by a subsequent element, making reduction order observable.
+// Match one element-first `f64`/`f32` `min`/`max` op on `(var pn)`: `(list vop xop)` for `l.fmin`/`l.fmax` or `l.select`.
+// local
+func xaAirOptLvFmm2Op(la any, pn any, fx any) any {
+	op := xaAirOptLoopDefOp(la, fx)
+	args := xaAirOptLoopDefArgs(la, fx)
+	av := []any{alSym("var"), pn}
+	if ((alEqual(op, "l.fmin") || alEqual(op, "l.fmax")) &&
+		(xaListLen(args) == 2) &&
+		alEqual(nth(1, args), av)) {
+		return []any{
+			func() any { if alEqual(op, "l.fmin") { return "v.min" }; return "v.max" }(),
+			nth(0, args),
+		}
+	} else if (alEqual(op, "l.select") &&
+		(xaListLen(args) == 3) &&
+		alEqual(xaAirOptLoopDefOp(nth(0, args), fx), "l.fcmp")) {
+		fa := xaAirOptLoopDefArgs(nth(0, args), fx)
+		cc := func() any { if ((xaListLen(fa) == 3) && pairp(nth(0, fa)) && alEq(alHead(nth(0, fa)), alSym("imm-sym"))) { return alStr(nth(1, nth(0, fa))) }; return nil }()
+		tIsA := alEqual(nth(1, args), av)
+		fIsA := alEqual(nth(2, args), av)
+		xop := func() any {
+			if (alTruthy(fIsA) && (!alTruthy(tIsA))) {
+				return nth(1, args)
+			} else if (alTruthy(tIsA) && (!alTruthy(fIsA))) {
+				return nth(2, args)
+			} else {
+				return nil
+			}
+		}()
+		dir := func() any { if ((alEqual(cc, "olt") || alEqual(cc, "ogt")) && (!(xop == nil))) { return xaAirOptLvMmDir(cc, nth(1, fa), nth(2, fa), xop, av, fIsA) }; return nil }()
+		if ((!(dir == nil)) && (!alTruthy(alTail(dir)))) {
+			return []any{alHead(dir), xop}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Match `(l.loadx (type f64) base idx sc 11|19)` at lane `delta` (0 or 1) for unit-stride or 2x-unrolled `min`/`max`.
+// local
+func xaAirOptLvFmm2Ld(xop any, delta int64, lp any, iv any, fx any) any {
+	ins := func() any { if alTruthy(xaAirOptLicmVarP(xop)) { return xaAirOptLoopDef(nth(1, xop), fx) }; return nil }()
+	as := func() any { if ((!(ins == nil)) && alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.loadx")) { return xaAirInstArgs(ins) }; return nil }()
+	pval := alVecRef(iv, 2)
+	unit := func() any { if alTruthy(pval) { return 8 }; return 1 }()
+	sc := func() any { if (xaListLen(as) == 5) { return xaAirOptLoopImm(nth(3, as)) }; return nil }()
+	disp := func() any { if (xaListLen(as) == 5) { return xaAirOptLoopImm(nth(4, as)) }; return nil }()
+	idx := func() any { if (xaListLen(as) == 5) { return nth(2, as) }; return nil }()
+	idxOk := func() any {
+		if (delta == 0) {
+			return alAnd(alEqual(disp, 11), func() any { return xaAirOptLvIdxOkP(idx, sc, 8, iv, fx) })
+		} else if (alEqual(disp, 19) && alTruthy(xaAirOptLvIdxOkP(idx, sc, 8, iv, fx))) {
+			return true
+		} else if (alEqual(disp, 11) &&
+			alEqual(sc, func() any { if alTruthy(pval) { return 1 }; return 8 }()) &&
+			alEqual(xaAirOptLoopDefOp(idx, fx), "l.add")) {
+			ia := xaAirOptLoopDefArgs(idx, fx)
+			return alAnd(
+				(xaListLen(ia) == 2),
+				func() any {
+					return alOr(
+						alAnd(
+							alEqual(xaAirOptLoopImm(nth(1, ia)), unit),
+							func() any {
+								return xaAirOptLvIdxOkP(nth(0, ia), sc, 8, iv, fx)
+							},
+						),
+						func() any {
+							return alAnd(
+								alEqual(xaAirOptLoopImm(nth(0, ia)), unit),
+								func() any {
+									return xaAirOptLvIdxOkP(nth(1, ia), sc, 8, iv, fx)
+								},
+							)
+						},
+					)
+				},
+			)
+		} else {
+			return nil
+		}
+	}()
+	if (alTruthy(idxOk) &&
+		pairp(nth(0, as)) &&
+		alEq(alHead(nth(0, as)), alSym("imm-type")) &&
+		alEqual(alStr(nth(1, nth(0, as))), "f64") &&
+		alTruthy(xaAirOptLicmVarP(nth(1, as))) &&
+		alTruthy(xaAirOptLoopKindP(xaAirOptLicmFactsOf(nth(1, nth(1, as)), alVecRef(fx, 2)), "f64-vec")) &&
+		alTruthy(xaAirOptLoopInvP(nth(1, as), lp, fx))) {
+		return nth(1, as)
+	} else {
+		return nil
+	}
+}
+
+// Match 2x-unrolled same-acc `min(x[i+1], min(x[i], acc))` (or `max`) returning `(list "f64" vop src)` or nil.
+// local
+func xaAirOptLvFmm2S2(la any, pn any, lp any, iv any, fx any) any {
+	op := xaAirOptLoopDefOp(la, fx)
+	args := xaAirOptLoopDefArgs(la, fx)
+	vop := func() any {
+		if alEqual(op, "l.fmin") {
+			return "v.min"
+		} else if alEqual(op, "l.fmax") {
+			return "v.max"
+		} else {
+			return nil
+		}
+	}()
+	s1 := func() any { if ((!(vop == nil)) && (xaListLen(args) == 2)) { return xaAirOptLvFmm2Ld(nth(0, args), 1, lp, iv, fx) }; return nil }()
+	m0 := func() any { if (s1 == nil) { return nil }; return xaAirOptLvFmm2Op(nth(1, args), pn, fx) }()
+	s0 := func() any { if ((!(m0 == nil)) && alEqual(alHead(m0), vop)) { return xaAirOptLvFmm2Ld(nth(1, m0), 0, lp, iv, fx) }; return nil }()
+	if ((!(s0 == nil)) && alEqual(s0, s1)) {
+		return []any{"f64", vop, s0}
+	} else {
+		return nil
+	}
+}
+
+// Scan 2-block header params for 1..4 element-first `f64`/`f32` `min`/`max` accumulators (and proven caches): spec or nil.
+// local
+func xaAirOptLvFindFmm2All(hps any, k int64, step2P any, cmap any, lp any, iv any, fx any, ety any, items any, cidxs any) any {
+	if (hps == nil) {
+		if (pairp(items) && (xaListLen(items) <= 4)) {
+			return []any{
+				ety,
+				reverse(items),
+				reverse(cidxs),
+				func() any {
+					if alTruthy(step2P) {
+						return 1
+					} else if alEqual(ety, "f32") {
+						return 4
+					} else {
+						return 2
+					}
+				}(),
+			}
+		} else {
+			return nil
+		}
+	} else {
+		p := alHead(hps)
+		pn := nth(0, p)
+		la := nth(k, alVecRef(lp, 6))
+		if ((k == alVecRef(iv, 0)) || alEqual(la, []any{alSym("var"), pn})) {
+			return xaAirOptLvFindFmm2All(alTail(hps), alWrap((k + 1)), step2P, cmap, lp, iv, fx, ety, items, cidxs)
+		} else if (alHas(cmap, k) && alTruthy(xaAirOptLvFrCacheLaOkP(la, pn, fx))) {
+			return xaAirOptLvFindFmm2All(
+				alTail(hps),
+				alWrap((k + 1)),
+				step2P,
+				cmap,
+				lp,
+				iv,
+				fx,
+				ety,
+				items,
+				alCons(alCons(k, alGet(cmap, k)), cidxs),
+			)
+		} else if (!(alEqual(nth(1, p), "f64"))) {
+			return nil
+		} else if alTruthy(step2P) {
+			m2 := xaAirOptLvFmm2S2(la, pn, lp, iv, fx)
+			if ((m2 == nil) || ((!(ety == nil)) && (!(alEqual(ety, "f64"))))) {
+				return nil
+			} else {
+				return xaAirOptLvFindFmm2All(
+					alTail(hps),
+					alWrap((k + 1)),
+					step2P,
+					cmap,
+					lp,
+					iv,
+					fx,
+					"f64",
+					alCons([]any{nth(1, m2), nth(2, m2), k}, items),
+					cidxs,
+				)
+			}
+		} else {
+			m1 := xaAirOptLvFmm2Op(la, pn, fx)
+			s64 := func() any { if (m1 == nil) { return nil }; return xaAirOptLvLoadxOp(nth(1, m1), "f64", 8, 11, "f64-vec", lp, iv, fx) }()
+			s32 := func() any { if ((m1 == nil) || (!(s64 == nil))) { return nil }; return xaAirOptLvF32Load(nth(1, m1), lp, iv, fx) }()
+			nt := func() any {
+				if (!(s64 == nil)) {
+					return "f64"
+				} else if (!(s32 == nil)) {
+					return "f32"
+				} else {
+					return nil
+				}
+			}()
+			src := func() any { if (!(s64 == nil)) { return s64 }; return s32 }()
+			if ((nt == nil) || ((!(ety == nil)) && (!(alEqual(ety, nt))))) {
+				return nil
+			} else {
+				return xaAirOptLvFindFmm2All(
+					alTail(hps),
+					alWrap((k + 1)),
+					step2P,
+					cmap,
+					lp,
+					iv,
+					fx,
+					nt,
+					alCons([]any{alHead(m1), src, k}, items),
+					cidxs,
+				)
+			}
+		}
+	}
+}
+
+// Recognizes 1..4 element-first `f64-vec`/`f32-vec` `min`/`max` reductions (2-block `l.fmin`/`l.fmax`/`l.select`,
+// including 2x-unrolled `step=2` and multi-value `(values lo hi ...)`, or 3-block `br l.fcmp`): `#(ety items cidxs step-k)`.
 func xaAirOptLvMatchFltMm(lp any, iv any, fx any) any {
 	blocks := alVecRef(fx, 0)
 	blkidx := alVecRef(fx, 1)
 	bids := alVecRef(lp, 2)
 	nb := xaListLen(bids)
+	unit := func() any { if alTruthy(alVecRef(iv, 2)) { return 8 }; return 1 }()
+	step2P := (alVecRef(iv, 5) == alWrap((2 * unit)))
 	tbid := alGet(blkidx, nth(1, alVecRef(iv, 6)))
 	tblk := func() any { if numberp(tbid) { return alVecRef(blocks, tbid) }; return nil }()
-	if (!(((nb == 2) || (nb == 3)) &&
-		(!(tblk == nil)) &&
-		alTruthy(xaAirOptLvPureBlkP(tblk)) &&
-		alEqual(xaAirOptLvMemCounts(xaAirBlkInsts(tblk), 0, alLen(xaAirBlkInsts(tblk)), 0, 0), alCons(1, 0)))) {
+	mc := func() any { if ((!(tblk == nil)) && alTruthy(xaAirOptLvPureBlkP(tblk))) { return xaAirOptLvMemCounts(xaAirBlkInsts(tblk), 0, alLen(xaAirBlkInsts(tblk)), 0, 0) }; return nil }()
+	if (!(((nb == 2) || ((nb == 3) && (!alTruthy(step2P)))) &&
+		pairp(mc) &&
+		(alHead(mc) >= 1) &&
+		(alTail(mc) == 0))) {
 		return nil
 	} else if (nb == 2) {
-		return xaAirOptLvMatchFltMm2b(lp, iv, fx)
-	} else {
-		return xaAirOptLvMatchFltMm3b(tblk, lp, iv, fx)
-	}
-}
-
-// Matches a 2-block `l.fmin`/`l.fmax` float reduction loop.
-func xaAirOptLvMatchFltMm2b(lp any, iv any, fx any) any {
-	hps := xaAirBlkParams(alVecRef(alVecRef(fx, 0), alVecRef(lp, 0)))
-	return xaAirOptLvFindFmm2Param(hps, 0, lp, iv, fx)
-}
-
-// Scans header params for a 2-block element-first `f64` `l.fmin`/`l.fmax` accumulator (`l.fmin x acc`).
-func xaAirOptLvFindFmm2Param(hps any, k int64, lp any, iv any, fx any) any {
-	if (hps == nil) {
-		return nil
-	} else {
-		p := alHead(hps)
-		pn := nth(0, p)
-		la := nth(k, alVecRef(lp, 6))
-		if ((k == alVecRef(iv, 0)) ||
-			(!(alEqual(nth(1, p), "f64"))) ||
-			alEqual(la, []any{alSym("var"), pn})) {
-			return xaAirOptLvFindFmm2Param(alTail(hps), alWrap((k + 1)), lp, iv, fx)
+		if (alHead(mc) > 4) {
+			return nil
 		} else {
-			op := xaAirOptLoopDefOp(la, fx)
-			args := xaAirOptLoopDefArgs(la, fx)
-			vop := func() any {
-				if alEqual(op, "l.fmin") {
-					return "v.min"
-				} else if alEqual(op, "l.fmax") {
-					return "v.max"
-				} else {
-					return nil
-				}
-			}()
-			hps0 := xaAirBlkParams(alVecRef(alVecRef(fx, 0), alVecRef(lp, 0)))
-			if ((vop == nil) ||
-				(!(xaListLen(args) == 2)) ||
-				(!(alTruthy(xaAirOptLvOtherInvP(hps0, 0, alVecRef(iv, 0), []any{k}, lp, fx))))) {
-				return nil
-			} else {
-				a0 := nth(0, args)
-				a1 := nth(1, args)
-				xop := func() any { if alEqual(a1, []any{alSym("var"), pn}) { return a0 }; return nil }()
-				s64 := func() any { if (xop == nil) { return nil }; return xaAirOptLvLoadxOp(xop, "f64", 8, 11, "f64-vec", lp, iv, fx) }()
-				s32 := func() any { if ((xop == nil) || (!(s64 == nil))) { return nil }; return xaAirOptLvF32Load(xop, lp, iv, fx) }()
-				if (!(s64 == nil)) {
-					return []any{"f64", vop, s64, k, -1}
-				} else if (!(s32 == nil)) {
-					return []any{"f32", vop, s32, k, -1}
-				} else {
-					return nil
-				}
-			}
+			hps := xaAirBlkParams(alVecRef(blocks, alVecRef(lp, 0)))
+			cmap := xaAirOptLvMvCacheMap(lp, iv, fx)
+			return xaAirOptLvFindFmm2All(hps, 0, step2P, cmap, lp, iv, fx, nil, nil, nil)
 		}
+	} else if (alHead(mc) == 1) {
+		return xaAirOptLvMatchFltMm3b(tblk, lp, iv, fx)
+	} else {
+		return nil
 	}
 }
 
@@ -4722,9 +4893,19 @@ func xaAirOptLvMatchFltMm3b(tblk any, lp any, iv any, fx any) any {
 			} else if ((cidx >= 0) && (!(alTruthy(xaAirOptLvFmmCacheP(cidx, aidx, fIsA, tAs, fAs, lp, iv, fx))))) {
 				return nil
 			} else if (!(s64 == nil)) {
-				return []any{"f64", alHead(dir), s64, aidx, cidx}
+				return []any{
+					"f64",
+					[]any{[]any{alHead(dir), s64, aidx}},
+					func() any { if (cidx >= 0) { return []any{alCons(cidx, aidx)} }; return nil }(),
+					2,
+				}
 			} else {
-				return []any{"f32", alHead(dir), s32, aidx, cidx}
+				return []any{
+					"f32",
+					[]any{[]any{alHead(dir), s32, aidx}},
+					func() any { if (cidx >= 0) { return []any{alCons(cidx, aidx)} }; return nil }(),
+					4,
+				}
 			}
 		}
 	}
@@ -4972,7 +5153,7 @@ func xaAirOptLvVarUses(blocks any, b int64, nb int64, cv any, acc int64) any {
 	}
 }
 
-// Adds the operands equal to `cv` in the arguments of insts[i..n) to a count.
+// Adds the operands equal to `cv` in the arguments.
 func xaAirOptLvInstUses(insts any, i int64, n int64, cv any, acc int64) any {
 	if (i >= n) {
 		return acc
@@ -5017,78 +5198,151 @@ func xaAirOptLvFlatUses(as any, cv any, acc int64) any {
 	}
 }
 
-// Emits the 2-wide `v2f64` or 4-wide `v4f32` `min`/`max` reduction loop with bit-exact NaN and -0.0/+0.0 exit guard.
+// Materialize & length-check each unique source vector of `items` into `smap` (`(str src) -> msrc`): `(list smap conds ms)` or nil.
+// local
+func xaAirOptLvFmmSrcs(items any, hi any, lp any, fx any, am any, smap any, conds any, ms any) any {
+	if (items == nil) {
+		return []any{smap, conds, ms}
+	} else {
+		src := nth(1, alHead(items))
+		k := alStr(src)
+		if alHas(smap, k) {
+			return xaAirOptLvFmmSrcs(alTail(items), hi, lp, fx, am, smap, conds, ms)
+		} else {
+			msrc := xaAirOptLoopMat(src, lp, fx, am, ms, 0)
+			if (msrc == nil) {
+				return nil
+			} else {
+				cl := xaAirOptLvChkLen(alHead(msrc), 3, hi, alTail(msrc), fx)
+				return xaAirOptLvFmmSrcs(
+					alTail(items),
+					hi,
+					lp,
+					fx,
+					am,
+					alPut(smap, k, alHead(msrc)),
+					alCons(alHead(cl), conds),
+					alTail(cl),
+				)
+			}
+		}
+	}
+}
+
+// Broadcast initial accumulators for `items` (with exact-`f32` guard when `f32-p`): `(list vinits conds ms)`.
+// local
+func xaAirOptLvFmmInits(items any, dps any, f32P any, vty any, fx any, vinits any, conds any, ms any) any {
+	if (items == nil) {
+		return []any{reverse(vinits), conds, ms}
+	} else {
+		a0 := nth(nth(2, alHead(items)), dps)
+		if alTruthy(f32P) {
+			sf := xaAirOptLoopEmit(ms, "lv_sf", "f32", "l.cvt.f32.f64", []any{a0}, fx)
+			sb := xaAirOptLoopEmit(alTail(sf), "lv_sb", "f64", "l.cvt.f64.f32", []any{alHead(sf)}, fx)
+			ce := xaAirOptLoopEmit(
+				alTail(sb),
+				"lv_se",
+				"b1",
+				"l.fcmp",
+				[]any{[]any{alSym("imm-sym"), "oeq"}, alHead(sb), a0},
+				fx,
+			)
+			va := xaAirOptLoopEmit(
+				alTail(ce),
+				"lv_vi",
+				vty,
+				"v.broadcast",
+				[]any{[]any{alSym("imm-type"), vty}, alHead(sf)},
+				fx,
+			)
+			return xaAirOptLvFmmInits(
+				alTail(items),
+				dps,
+				f32P,
+				vty,
+				fx,
+				alCons(alHead(va), vinits),
+				alCons(alHead(ce), conds),
+				alTail(va),
+			)
+		} else {
+			va := xaAirOptLoopEmit(ms, "lv_vi", vty, "v.broadcast", []any{[]any{alSym("imm-type"), vty}, a0}, fx)
+			return xaAirOptLvFmmInits(
+				alTail(items),
+				dps,
+				f32P,
+				vty,
+				fx,
+				alCons(alHead(va), vinits),
+				conds,
+				alTail(va),
+			)
+		}
+	}
+}
+
+// Allocate fresh `(name vty)` params for `items`: `(eps . taken)`.
+// local
+func xaAirOptLvFmmEps(items any, vty any, fx any, taken any, acc any) any {
+	if (items == nil) {
+		return alCons(reverse(acc), taken)
+	} else {
+		nm := xaAirOptLicmFresh("lv_va", "_", 0, alVecRef(fx, 2), taken)
+		return xaAirOptLvFmmEps(alTail(items), vty, fx, alPut(taken, nm, true), alCons([]any{nm, vty}, acc))
+	}
+}
+
+// Emits the 2-wide `v2f64` or 4-wide `v4f32` `min`/`max` reduction loop for 1..4 accumulators with D1 trip filter and exact exit guard.
 func xaAirOptLvEmitFltMm(fn any, fx any, lp any, iv any, spec any) any {
 	ety := alVecRef(spec, 0)
+	items := alVecRef(spec, 1)
+	stepK := alVecRef(spec, 3)
 	f32P := alEqual(ety, "f32")
 	lanes := func() any { if alTruthy(f32P) { return 4 }; return 2 }()
 	vty := []any{alSym("vec"), ety, lanes}
 	dk := xaAirOptLoopDisp(lp, fx, map[any]any{})
 	am := alVecRef(dk, 2)
-	pr := xaAirOptLvPreRange(lp, iv, fx, dk, lanes)
-	msrc := func() any { if (pr == nil) { return nil }; return xaAirOptLoopMat(alVecRef(spec, 2), lp, fx, am, alVecRef(pr, 4), 0) }()
-	if (msrc == nil) {
+	pr := xaAirOptLvPreRange(lp, iv, fx, dk, stepK)
+	unit := func() any { if alTruthy(alVecRef(iv, 2)) { return 8 }; return 1 }()
+	minD := alWrap((16 * unit))
+	b0 := func() any { if (pr == nil) { return nil }; return xaAirOptLoopB0(iv, dk, alVecRef(pr, 4), fx) }()
+	mt := func() any {
+		if (b0 == nil) {
+			return nil
+		} else {
+			return xaAirOptLoopEmit2(
+				alTail(b0),
+				"lv_mt",
+				"i64",
+				"lv_mo",
+				"b1",
+				"l.sub.ovf",
+				[]any{alVecRef(pr, 2), []any{alSym("imm-i"), minD}},
+				fx,
+			)
+		}
+	}()
+	mc := func() any { if (mt == nil) { return nil }; return xaAirOptLoopEmit(nth(2, mt), "lv_mc", "b1", "l.le", []any{alHead(b0), nth(0, mt)}, fx) }()
+	nf := func() any { if (mc == nil) { return nil }; return xaAirOptLvUNoflags([]any{nth(1, mt)}, alTail(mc), fx, alCons(alHead(mc), alVecRef(pr, 0))) }()
+	sr := func() any { if (nf == nil) { return nil }; return xaAirOptLvFmmSrcs(items, alVecRef(pr, 3), lp, fx, am, map[any]any{}, alHead(nf), alTail(nf)) }()
+	if (sr == nil) {
 		return nil
 	} else {
-		cl := xaAirOptLvChkLen(alHead(msrc), 3, alVecRef(pr, 3), alTail(msrc), fx)
 		dps := xaAirOptLoopParamVars(alVecRef(dk, 1), nil)
-		a0 := nth(alVecRef(spec, 3), dps)
-		prep := func() any {
-			if alTruthy(f32P) {
-				sf := xaAirOptLoopEmit(alTail(cl), "lv_sf", "f32", "l.cvt.f32.f64", []any{a0}, fx)
-				sb := xaAirOptLoopEmit(alTail(sf), "lv_sb", "f64", "l.cvt.f64.f32", []any{alHead(sf)}, fx)
-				ce := xaAirOptLoopEmit(
-					alTail(sb),
-					"lv_se",
-					"b1",
-					"l.fcmp",
-					[]any{[]any{alSym("imm-sym"), "oeq"}, alHead(sb), a0},
-					fx,
-				)
-				va := xaAirOptLoopEmit(
-					alTail(ce),
-					"lv_vi",
-					vty,
-					"v.broadcast",
-					[]any{[]any{alSym("imm-type"), vty}, alHead(sf)},
-					fx,
-				)
-				return []any{alHead(va), alCons(alHead(ce), alCons(alHead(cl), alVecRef(pr, 0))), alTail(va)}
-			} else {
-				va := xaAirOptLoopEmit(
-					alTail(cl),
-					"lv_vi",
-					vty,
-					"v.broadcast",
-					[]any{[]any{alSym("imm-type"), vty}, a0},
-					fx,
-				)
-				return []any{alHead(va), alCons(alHead(cl), alVecRef(pr, 0)), alTail(va)}
-			}
-		}()
+		prep := xaAirOptLvFmmInits(items, dps, f32P, vty, fx, nil, nth(1, sr), nth(2, sr))
 		all := xaAirOptLoopAll(nth(1, prep), nth(2, prep), fx)
 		tk0 := alVecRef(alTail(all), 1)
 		vbNm := xaAirOptLoopFreshBlk(alVecRef(lp, 5), "_vb", 0, alVecRef(fx, 1), tk0)
 		veNm := xaAirOptLoopFreshBlk(alVecRef(lp, 5), "_ve", 0, alVecRef(fx, 1), alPut(tk0, vbNm, true))
-		tk1 := alPut(alPut(tk0, vbNm, true), veNm, true)
-		vaN := xaAirOptLicmFresh("lv_va", "_", 0, alVecRef(fx, 2), tk1)
-		vh := xaAirOptLvMkVhdr(
-			lp,
-			iv,
-			fx,
-			alVecRef(pr, 1),
-			[]any{[]any{vaN, vty}},
-			vbNm,
-			veNm,
-			alPut(tk1, vaN, true),
-		)
+		epr := xaAirOptLvFmmEps(items, vty, fx, alPut(alPut(tk0, vbNm, true), veNm, true), nil)
+		vh := xaAirOptLvMkVhdr(lp, iv, fx, alVecRef(pr, 1), alHead(epr), vbNm, veNm, alTail(epr))
 		vbody := xaAirOptLvFltMmBody(
 			vbNm,
 			nth(1, vh),
 			nth(2, vh),
 			nth(3, vh),
 			nth(4, vh),
-			alHead(msrc),
+			nth(0, sr),
 			iv,
 			spec,
 			vty,
@@ -5101,7 +5355,7 @@ func xaAirOptLvEmitFltMm(fn any, fx any, lp any, iv any, spec any) any {
 			"br",
 			[]any{
 				alHead(all),
-				[]any{alSym("blk-ref"), nth(1, vh), append(dps, []any{nth(0, prep)})},
+				[]any{alSym("blk-ref"), nth(1, vh), append(dps, nth(0, prep))},
 				[]any{alSym("blk-ref"), alVecRef(lp, 5), dps},
 			},
 			nil,
@@ -5119,35 +5373,61 @@ func xaAirOptLvEmitFltMm(fn any, fx any, lp any, iv any, spec any) any {
 	}
 }
 
-// Builds the element-first `f32`/`f64` `min`/`max` reduction loop body (`v.min`/`v.max ld acc`): returns `(blk . taken)`.
-func xaAirOptLvFltMmBody(vbNm any, vhNm any, hvars any, evars any, xv any, msrc any, iv any, spec any, vty any, lanes int64, fx any, taken any) any {
+// Emit shared `v.load`s and element-first `v.min`/`v.max` updates for `items`: `(new-vas . ms)`.
+// local
+func xaAirOptLvFmmSteps(items any, evars any, smap any, off any, vty any, ms any, fx any, acc any) any {
+	if (items == nil) {
+		return alCons(reverse(acc), ms)
+	} else {
+		it := alHead(items)
+		k := alStr(nth(1, it))
+		ld := func() any {
+			if alHas(alVecRef(ms, 2), k) {
+				return alCons(alGet(alVecRef(ms, 2), k), ms)
+			} else {
+				r := xaAirOptLoopEmit(
+					ms,
+					"lv_ld",
+					vty,
+					"v.load",
+					[]any{[]any{alSym("imm-type"), vty}, alGet(smap, k), off},
+					fx,
+				)
+				return alCons(alHead(r), []any{
+					alVecRef(alTail(r), 0),
+					alVecRef(alTail(r), 1),
+					alPut(alVecRef(alTail(r), 2), k, alHead(r)),
+				})
+			}
+		}()
+		va2 := xaAirOptLoopEmit(alTail(ld), "lv_va", vty, nth(0, it), []any{alHead(ld), alHead(evars)}, fx)
+		return xaAirOptLvFmmSteps(
+			alTail(items),
+			alTail(evars),
+			smap,
+			off,
+			vty,
+			alTail(va2),
+			fx,
+			alCons(alHead(va2), acc),
+		)
+	}
+}
+
+// Builds the element-first `f32`/`f64` `min`/`max` reduction loop body for 1..4 accumulators: returns `(blk . taken)`.
+func xaAirOptLvFltMmBody(vbNm any, vhNm any, hvars any, evars any, xv any, smap any, iv any, spec any, vty any, lanes int64, fx any, taken any) any {
 	sc := func() any { if (lanes == 4) { return 4 }; return 8 }()
 	ms0 := xaAirOptLoopMs(taken)
 	off := xaAirOptLvByteOff(xv, iv, sc, 11, ms0, fx)
-	ld := xaAirOptLoopEmit(
-		alTail(off),
-		"lv_ld",
-		vty,
-		"v.load",
-		[]any{[]any{alSym("imm-type"), vty}, msrc, alHead(off)},
-		fx,
-	)
-	va2 := xaAirOptLoopEmit(
-		alTail(ld),
-		"lv_va",
-		vty,
-		alVecRef(spec, 1),
-		[]any{alHead(ld), nth(0, evars)},
-		fx,
-	)
-	in := xaAirOptLvStepIv(xv, iv, lanes, alTail(va2), fx)
+	st := xaAirOptLvFmmSteps(alVecRef(spec, 1), evars, smap, alHead(off), vty, alTail(off), fx, nil)
+	in := xaAirOptLvStepIv(xv, iv, alVecRef(spec, 3), alTail(st), fx)
 	args1 := xaAirOptLvSetNth(hvars, alVecRef(iv, 0), alHead(in), 0, nil)
 	blk := xaAirMkBlk(
 		-1,
 		vbNm,
 		nil,
 		xaAirListToVec(reverse(alVecRef(alTail(in), 0))),
-		xaAirOptLoopJump([]any{alSym("blk-ref"), vhNm, append(args1, []any{alHead(va2)})}),
+		xaAirOptLoopJump([]any{alSym("blk-ref"), vhNm, append(args1, alHead(st))}),
 		nil,
 	)
 	return alCons(blk, alVecRef(alTail(in), 1))
@@ -5171,51 +5451,137 @@ func xaAirOptLvFltMmLane(vop any, k int64, f32P any, sop any, acc any, ms any, f
 	return xaAirOptLoopEmit(alTail(ef), "lv_rd", "f64", sop, []any{alHead(ef), acc}, fx)
 }
 
-// Builds the `f32`/`f64` `min`/`max` horizontal reduction + zero fallback exit block.
+// Horizontally reduce each accumulator in `items` and collect reduced float results `rfs`: `(list hvs rfs ms)`.
+// local
+func xaAirOptLvFmmExAll(items any, evars any, f32P any, hvs any, rfs any, ms any, fx any) any {
+	if (items == nil) {
+		return []any{hvs, rfs, ms}
+	} else {
+		it := alHead(items)
+		sop := func() any { if alEqual(nth(0, it), "v.min") { return "l.fmin" }; return "l.fmax" }()
+		aidx := nth(2, it)
+		vop := alHead(evars)
+		r0 := xaAirOptLvFltMmLane(vop, 0, f32P, sop, nth(aidx, hvs), ms, fx)
+		r1 := xaAirOptLvFltMmLane(vop, 1, f32P, sop, alHead(r0), alTail(r0), fx)
+		rf := func() any {
+			if alTruthy(f32P) {
+				r2 := xaAirOptLvFltMmLane(vop, 2, true, sop, alHead(r1), alTail(r1), fx)
+				return xaAirOptLvFltMmLane(vop, 3, true, sop, alHead(r2), alTail(r2), fx)
+			} else {
+				return r1
+			}
+		}()
+		return xaAirOptLvFmmExAll(
+			alTail(items),
+			alTail(evars),
+			f32P,
+			xaAirOptLvSetNth(hvs, aidx, alHead(rf), 0, nil),
+			alCons(alHead(rf), rfs),
+			alTail(rf),
+			fx,
+		)
+	}
+}
+
+// For each `(cidx . uidx)` pair in `cprs`, keep entry cache box when `uidx` is bit-identical to entry, else `nl`: `(hvs . ms)`.
+// local
+func xaAirOptLvFmmUpdCs(cprs any, hvs0 any, hvs1 any, nl any, ms any, fx any) any {
+	if (cprs == nil) {
+		return alCons(hvs1, ms)
+	} else {
+		ci := alHead(alHead(cprs))
+		ui := alTail(alHead(cprs))
+		b0 := xaAirOptLoopEmit(
+			ms,
+			"lv_c0",
+			"i64",
+			"l.bitcast",
+			[]any{[]any{alSym("imm-type"), "i64"}, nth(ui, hvs0)},
+			fx,
+		)
+		b1 := xaAirOptLoopEmit(
+			alTail(b0),
+			"lv_c1",
+			"i64",
+			"l.bitcast",
+			[]any{[]any{alSym("imm-type"), "i64"}, nth(ui, hvs1)},
+			fx,
+		)
+		eq := xaAirOptLoopEmit(alTail(b1), "lv_ce", "b1", "l.eq", []any{alHead(b0), alHead(b1)}, fx)
+		sv := xaAirOptLoopEmit(
+			alTail(eq),
+			"lv_cs",
+			"val",
+			"l.select",
+			[]any{alHead(eq), nth(ci, hvs0), nl},
+			fx,
+		)
+		return xaAirOptLvFmmUpdCs(
+			alTail(cprs),
+			hvs0,
+			xaAirOptLvSetNth(hvs1, ci, alHead(sv), 0, nil),
+			nl,
+			alTail(sv),
+			fx,
+		)
+	}
+}
+
+// Builds the `f32`/`f64` `min`/`max` horizontal reduction + signed-zero fallback exit block for 1..4 accumulators.
 func xaAirOptLvFltMmExit(veNm any, lp any, dps any, spec any, vty any, fx any, taken any) any {
 	f32P := alEqual(alVecRef(spec, 0), "f32")
-	sop := func() any { if alEqual(alVecRef(spec, 1), "v.min") { return "l.fmin" }; return "l.fmax" }()
-	aidx := alVecRef(spec, 3)
-	cidx := alVecRef(spec, 4)
+	items := alVecRef(spec, 1)
+	cprs := alVecRef(spec, 2)
 	hps := xaAirBlkParams(alVecRef(alVecRef(fx, 0), alVecRef(lp, 0)))
 	r := xaAirOptLoopNameVals(hps, fx, map[any]any{}, taken)
 	eps0 := xaAirOptLoopRenParams(hps, alHead(r), nil)
 	hvs := xaAirOptLoopParamVars(eps0, nil)
-	vaN := xaAirOptLicmFresh("lv_ea", "_", 0, alVecRef(fx, 2), alTail(r))
-	ms0 := xaAirOptLoopMs(alPut(alTail(r), vaN, true))
-	vop := []any{alSym("var"), vaN}
-	r0 := xaAirOptLvFltMmLane(vop, 0, f32P, sop, nth(aidx, hvs), ms0, fx)
-	r1 := xaAirOptLvFltMmLane(vop, 1, f32P, sop, alHead(r0), alTail(r0), fx)
-	rf := func() any {
-		if alTruthy(f32P) {
-			r2 := xaAirOptLvFltMmLane(vop, 2, true, sop, alHead(r1), alTail(r1), fx)
-			return xaAirOptLvFltMmLane(vop, 3, true, sop, alHead(r2), alTail(r2), fx)
-		} else {
-			return r1
-		}
-	}()
-	cz := xaAirOptLoopEmit(
-		alTail(rf),
-		"lv_cz",
-		"b1",
-		"l.fcmp",
-		[]any{[]any{alSym("imm-sym"), "oeq"}, alHead(rf), []any{alSym("imm-f"), "0.0"}},
+	epr := xaAirOptLvFmmEps(items, vty, fx, alTail(r), nil)
+	ex := xaAirOptLvFmmExAll(
+		items,
+		xaAirOptLoopParamVars(alHead(epr), nil),
+		f32P,
+		hvs,
+		nil,
+		xaAirOptLoopMs(alTail(epr)),
 		fx,
 	)
-	cnil := func() any { if (cidx >= 0) { return xaAirOptLoopEmit(alTail(cz), "lv_nl", "val", "h.const", []any{[]any{alSym("imm-nil")}}, fx) }; return alCons(nil, alTail(cz)) }()
-	rem1 := xaAirOptLvSetNth(hvs, aidx, alHead(rf), 0, nil)
-	rem2 := func() any { if (cidx >= 0) { return xaAirOptLvSetNth(rem1, cidx, alHead(cnil), 0, nil) }; return rem1 }()
+	cnil := func() any { if pairp(cprs) { return xaAirOptLoopEmit(nth(2, ex), "lv_nl", "val", "h.const", []any{[]any{alSym("imm-nil")}}, fx) }; return alCons(nil, nth(2, ex)) }()
+	cu := func() any { if pairp(cprs) { return xaAirOptLvFmmUpdCs(cprs, hvs, nth(0, ex), alHead(cnil), alTail(cnil), fx) }; return alCons(nth(0, ex), alTail(cnil)) }()
+	cz := func() any {
+		if (alTail(nth(1, ex)) == nil) {
+			return xaAirOptLoopEmit(
+				alTail(cu),
+				"lv_cz",
+				"b1",
+				"l.fcmp",
+				[]any{[]any{alSym("imm-sym"), "oeq"}, alHead(nth(1, ex)), []any{alSym("imm-f"), "0.0"}},
+				fx,
+			)
+		} else {
+			zs := xaAirOptLvFmmCzAll(nth(1, ex), nil, alTail(cu), fx)
+			o := xaAirOptLoopFold("l.or", alHead(zs), alTail(zs), fx)
+			return xaAirOptLoopEmit(
+				alTail(o),
+				"lv_az",
+				"b1",
+				"l.ne",
+				[]any{alHead(o), []any{alSym("imm-i"), 0}},
+				fx,
+			)
+		}
+	}()
 	return xaAirMkBlk(
 		-1,
 		veNm,
-		append(eps0, []any{[]any{vaN, vty}}),
-		xaAirListToVec(reverse(alVecRef(alTail(cnil), 0))),
+		append(eps0, alHead(epr)),
+		xaAirListToVec(reverse(alVecRef(alTail(cz), 0))),
 		xaAirMkTerm(
 			"br",
 			[]any{
 				alHead(cz),
 				[]any{alSym("blk-ref"), alVecRef(lp, 5), dps},
-				[]any{alSym("blk-ref"), alVecRef(lp, 5), rem2},
+				[]any{alSym("blk-ref"), alVecRef(lp, 5), alHead(cu)},
 			},
 			nil,
 			nil,
@@ -5224,8 +5590,26 @@ func xaAirOptLvFltMmExit(veNm any, lp any, dps any, spec any, vty any, fx any, t
 	)
 }
 
-// Whether operand c is the compare-side form of phi argument arg: c itself (float diamonds), `(l.val.bits arg)`,
-// the word of `(l.fix.word c)`, or the tagged immediate `8k` of a forwarded fixnum constant `('kconst k)`.
+// Emit `(l.fcmp (sym oeq) rf 0.0)` for every reduced float value in `rfs`: `(czs . ms)`.
+// local
+func xaAirOptLvFmmCzAll(rfs any, acc any, ms any, fx any) any {
+	if (rfs == nil) {
+		return alCons(acc, ms)
+	} else {
+		cz := xaAirOptLoopEmit(
+			ms,
+			"lv_cz",
+			"b1",
+			"l.fcmp",
+			[]any{[]any{alSym("imm-sym"), "oeq"}, alHead(rfs), []any{alSym("imm-f"), "0.0"}},
+			fx,
+		)
+		return xaAirOptLvFmmCzAll(alTail(rfs), alCons(alHead(cz), acc), alTail(cz), fx)
+	}
+}
+
+// Whether operand c is the compare-side form of phi argument arg: c itself (float diamonds), `(l.val.bits arg)`, the
+// word of `(l.fix.word c)`, or the tagged immediate `8k` of a forwarded fixnum constant `('kconst k)`.
 func xaAirOptLvMmtSameP(arg any, c any, fx any) any {
 	if (pairp(arg) && alEq(alHead(arg), alSym("kconst"))) {
 		return alEqual(c, []any{alSym("imm-i"), (8 * nth(1, arg))})
@@ -5277,8 +5661,8 @@ func xaAirOptLvMmtRefP(refs any, jn any) any {
 	}
 }
 
-// Phi argument that branch target ref delivers to join jn: its one argument when ref targets jn, `('kconst k)` when it
-// targets a forwarding block holding only `(h.const (i k))` and a jump to jn with that value, else nil.
+// Phi argument that branch target ref delivers to join jn: its one argument when ref targets jn, `('kconst k)` when
+// it targets a forwarding block holding only `(h.const (i k))` and a jump to jn with that value, else nil.
 func xaAirOptLvMmtEdgeArg(ref any, jn any, fx any) any {
 	if alEqual(nth(1, ref), jn) {
 		if (xaListLen(nth(2, ref)) == 1) {
@@ -5337,8 +5721,8 @@ func xaAirOptLvMmtCmp(c any, fx any) any {
 	}
 }
 
-// The `(cop c0 c1 t-arg f-arg)` of join block jn (one parameter) whose loop predecessors are one block ending in
-// `(br (cmp c0 c1) T F)` (T, F reaching jn directly or through a constant forwarding block), or nil.
+// The `(cop c0 c1 t-arg f-arg)` of join block jn (one parameter) whose loop predecessors are one block ending in `(br
+// (cmp c0 c1) T F)` (T, F reaching jn directly or through a constant forwarding block), or nil.
 func xaAirOptLvMmtDmd(jn any, lp any, fx any) any {
 	blocks := alVecRef(fx, 0)
 	jb := alGet(alVecRef(fx, 1), jn)
@@ -5374,8 +5758,8 @@ func xaAirOptLvMmtDmd(jn any, lp any, fx any) any {
 	}
 }
 
-// Whether every forwarding block of branch args ta (a target other than jn) has the branch block as its only
-// loop predecessor.
+// Whether every forwarding block of branch args ta (a target other than jn) has the branch block as its only loop
+// predecessor.
 func xaAirOptLvMmtFwdOkP(ta any, jn any, lp any, fx any) any {
 	r1 := nth(1, ta)
 	r2 := nth(2, ta)
@@ -5385,9 +5769,9 @@ func xaAirOptLvMmtFwdOkP(ta any, jn any, lp any, fx any) any {
 			(xaListLen(xaAirOptLvMmtPreds(alVecRef(lp, 2), alVecRef(fx, 0), nth(1, r2), nil)) == 1)))
 }
 
-// Resolves a float operand: `l.fmin`/`l.fmax`, or a diamond join on `olt`/`ogt` (`(T < F) ? T : F` is exactly
-// `v.min T F`), becomes `('mm vop A B)` (depth d left), else a float map leaf. An `f32` node needs a load or node
-// first and an (exact-f32, so non-NaN) scalar second, so no NaN lane is ever selected.
+// Resolves a float operand: `l.fmin`/`l.fmax`, or a diamond join on `olt`/`ogt` (`(T < F) ? T : F` is exactly `v.min
+// T F`), becomes `('mm vop A B)` (depth d left), else a float map leaf. An `f32` node needs a load or node first and
+// an (exact-f32, so non-NaN) scalar second, so no NaN lane is ever selected.
 func xaAirOptLvMmtFlt(a any, ety any, kind any, sc int64, d int64, lp any, iv any, fx any) any {
 	op := xaAirOptLoopDefOp(a, fx)
 	mmP := (alEqual(op, "l.fmin") || alEqual(op, "l.fmax"))
@@ -5537,8 +5921,8 @@ func xaAirOptLvMmtBcast(scs any, ety any, vty any, lp any, fx any, am any, conds
 	}
 }
 
-// Emits tree node in the vector body (loads of `msrcs` and broadcasts `vscs` consumed in leaf order): returns
-// `(list vec-op msrcs vscs state)`.
+// Emits tree node in the vector body (loads of `msrcs` and broadcasts `vscs` consumed in leaf order): returns `(list
+// vec-op msrcs vscs state)`.
 func xaAirOptLvMmtEmit(node any, vty any, msrcs any, vscs any, off any, ms any, fx any) any {
 	if alEq(alHead(node), alSym("vec")) {
 		l := xaAirOptLoopEmit(
@@ -5591,8 +5975,8 @@ func xaAirOptLvMmtBody(vbNm any, vhNm any, hvars any, xv any, mdst any, msrcs an
 	return alCons(blk, alVecRef(alTail(in), 1))
 }
 
-// Family 6 counterpart of xa-air-opt-lv-emit-map-build: broadcasts the tree's scalars, then builds `dblk`, `vhdr`
-// and the body (no exit block: the vector header leaves to the untouched scalar loop).
+// Family 6 counterpart of xa-air-opt-lv-emit-map-build: broadcasts the tree's scalars, then builds `dblk`, `vhdr` and
+// the body (no exit block: the vector header leaves to the untouched scalar loop).
 func xaAirOptLvEmitMmtBuild(fn any, fx any, lp any, iv any, spec any, dk any, pr any, mdst any, msrcs any, conds any, ms any) any {
 	ety := alVecRef(spec, 0)
 	vty := []any{alSym("vec"), ety, alVecRef(spec, 3)}
@@ -5684,9 +6068,11 @@ func xaAirOptLvRefsInOrTrapP(refs any, body any, blocks any, blkidx any) any {
 	}
 }
 
-// Attempts 128-bit SIMD auto-vectorization on one canonical unit-stride loop `lp`: returns `(new-fn . vhdr-name)` or nil.
+// Attempts SIMD auto-vectorization on one canonical unit-stride or 2x-unrolled loop `lp`: `(new-fn . vhdr-name)` or nil.
 func xaAirOptLvTryLoop(fn any, fx any, lp any, iv any) any {
 	step := func() any { if alTruthy(alVecRef(iv, 2)) { return 8 }; return 1 }()
+	s1P := (alVecRef(iv, 5) == step)
+	s2P := (alVecRef(iv, 5) == alWrap((2 * step)))
 	hblk := alVecRef(alVecRef(fx, 0), alVecRef(lp, 0))
 	closed := xaAirOptLoopClosedP(
 		alVecRef(lp, 2),
@@ -5709,9 +6095,23 @@ func xaAirOptLvTryLoop(fn any, fx any, lp any, iv any) any {
 	)
 	noMap := xaAirOptLicmTagP(xaAirFnAttrs(fn), "acr-preempt")
 	if (!(alEq(alVecRef(iv, 8), alSym("add")) &&
-		(alVecRef(iv, 5) == step) &&
+		(alTruthy(s1P) || alTruthy(s2P)) &&
 		alTruthy(xaAirOptLvPureBlkP(hblk)))) {
 		return nil
+	} else if alTruthy(s2P) {
+		mm2 := func() any { if alTruthy(closed) { return xaAirOptLvMatchFltMm(lp, iv, fx) }; return nil }()
+		if (!(mm2 == nil)) {
+			return xaAirOptLvEmitFltMm(fn, fx, lp, iv, mm2)
+		} else {
+			fr2 := func() any { if alTruthy(closed) { return xaAirOptLvTryF64Red(fn, fx, lp, iv) }; return nil }()
+			if (!(fr2 == nil)) {
+				return fr2
+			} else if alTruthy(noMap) {
+				return nil
+			} else {
+				return xaAirOptLvSTry(fn, fx, lp, iv)
+			}
+		}
 	} else {
 		s1 := func() any { if alTruthy(closed) { return xaAirOptLvMatchBeq(lp, iv, fx) }; return nil }()
 		if (!(s1 == nil)) {
@@ -5744,13 +6144,18 @@ func xaAirOptLvTryLoop(fn any, fx any, lp any, iv any) any {
 							if (!(s6 == nil)) {
 								return xaAirOptLvEmitFltMm(fn, fx, lp, iv, s6)
 							} else {
-								s7 := func() any { if (alTruthy(closed) && (!alTruthy(noMap))) { return xaAirOptLvMatchMap(lp, iv, fx) }; return nil }()
-								if (!(s7 == nil)) {
-									return xaAirOptLvEmitMap(fn, fx, lp, iv, s7)
-								} else if alTruthy(noMap) {
-									return nil
+								s6b := func() any { if alTruthy(closed) { return xaAirOptLvTryF64Red(fn, fx, lp, iv) }; return nil }()
+								if (!(s6b == nil)) {
+									return s6b
 								} else {
-									return xaAirOptLvSTry(fn, fx, lp, iv)
+									s7 := func() any { if (alTruthy(closed) && (!alTruthy(noMap))) { return xaAirOptLvMatchMap(lp, iv, fx) }; return nil }()
+									if (!(s7 == nil)) {
+										return xaAirOptLvEmitMap(fn, fx, lp, iv, s7)
+									} else if alTruthy(noMap) {
+										return nil
+									} else {
+										return xaAirOptLvSTry(fn, fx, lp, iv)
+									}
 								}
 							}
 						}
@@ -5816,21 +6221,25 @@ func xaAirOptLvDoneVhs(done any, vhs any) any {
 	}
 }
 
-// Runs the 128-bit SIMD auto-vectorization phase until no candidate loop remains or budget `left` is spent:
-// returns `(fn done count)`.
-func xaAirOptLoopVecPhase(fn any, done any, cnt int64, left int64) any {
+// Runs loop `f64` box unboxing once, then SIMD auto-vectorization until no candidate remains or `left` is spent.
+func xaAirOptLoopVecPhase(fn0 any, done0 any, cnt int64, left int64) any {
+	ubP := (!(alHas(done0, "ubx")))
+	fn1 := func() any { if alTruthy(ubP) { return xaAirOptLvUnboxF64Fn(fn0, 8) }; return fn0 }()
+	fn := func() any { if alEq(fn1, fn0) { return fn0 }; return xaAirOptLFnCore(fn1) }()
+	cnt1 := func() any { if alEq(fn1, fn0) { return cnt }; return alWrap((cnt + 1)) }()
+	done := func() any { if alTruthy(ubP) { return alPut(done0, "ubx", true) }; return done0 }()
 	fx := func() any { if ((left <= 0) || (alLen(xaAirFnBlocks(fn)) > 600)) { return nil }; return xaAirOptLoopFcx(fn) }()
 	if (fx == nil) {
-		return []any{fn, done, cnt}
+		return []any{fn, done, cnt1}
 	} else {
 		r := xaAirOptLvTryHdrs(xaAirOptLicmHeaders(alVecRef(fx, 4), alVecRef(fx, 6), nil), fn, fx, done)
 		if (r == nil) {
-			return []any{fn, done, cnt}
+			return []any{fn, done, cnt1}
 		} else {
 			return xaAirOptLoopVecPhase(
 				nth(0, r),
 				nth(1, r),
-				func() any { if alTruthy(nth(2, r)) { return alWrap((cnt + 1)) }; return cnt }(),
+				func() any { if alTruthy(nth(2, r)) { return alWrap((cnt1 + 1)) }; return cnt1 }(),
 				alWrap((left - 1)),
 			)
 		}
@@ -5855,21 +6264,23 @@ func xaAirOptLvStSrc() any {
 	))
 }
 
-// One 3-block `f64` minimum fixture named `name` whose winning edge is the block reference text `win` (the other
-// edge keeps the accumulator and the second value `cv`, entered as the box `b` the accumulator loads) and whose exit
-// block `done` holds the text `exit`.
+// One 3-block `f64` minimum fixture named `name` whose winning edge is the block reference text `win` (the other edge
+// keeps the accumulator and the second value `cv`, entered as the box `b` the accumulator loads) and whose exit block
+// `done` holds the text `exit`.
 func xaAirOptLvStFmm(name any, win any, exit any) any {
 	return alCat("  (func ", name, " ((a val ((kind f64-vec))) (n i64) (b val ((kind f64)))) -> (val)\n", "    (attrs (effects read write alloc move hp trap div) loop-opt)\n", "    (block entry ((a val ((kind f64-vec))) (n i64) (b val ((kind f64))))\n", "      (= (b0 f64) (l.load (type f64) b (i 3)))\n", "      (jump (hdr (i 0) b0 b)))\n", "    (block hdr ((i i64) (acc f64) (cv val)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (x f64) (l.loadx (type f64) a i (i 8) (i 11)))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (= (lt b1) (l.fcmp (sym olt) x acc))\n", "      (= (nl val) (h.const nil))\n", "      (br lt ", win, " (lat acc cv)))\n", "    (block lat ((m f64) (cc val))\n", "      (jump (hdr i2 m cc)))\n", "    (block done ()\n", exit)
 }
 
-// One `dst[i] = a[i] * k` fixture named `name` (with a spare generic vector `e`): the `body` block text runs after the
-// header guard, block `st` stores and jumps to the latch `lat`, whose back edge is the block reference text `back`.
+// One `dst[i] = a[i] * k` fixture named `name` (with a spare generic vector `e`): the `body` block text runs after
+// the header guard, block `st` stores and jumps to the latch `lat`, whose back edge is the block reference text
+// `back`.
 func xaAirOptLvStFn(name any, body any, back any) any {
 	return alCat("  (func ", name, " ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64))\n", "      (jump (hdr d (i 0))))\n", "    (block hdr ((dv val ((kind f64-vec))) (i i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", body, "    (block st ()\n", "      (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n", "      (= (xm f64) (l.fmul xa k))\n", "      (l.storex (type f64) dv i (i 8) (i 11) xm)\n", "      (jump (lat dv)))\n", "    (block lat ((mv val ((kind f64-vec))))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump ", back, "))\n", "    (block done ()\n", "      (ret dv)))\n")
 }
 
 // Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map, second-value
-// min/max, and soundness guard checks over the transformed loop self-test module `m`: nil when all pass, else failures.
+// min/max, and soundness guard checks over the transformed loop self-test module `m`: nil when all pass, else
+// failures.
 func xaAirOptLvStChecks(m any) any {
 	return xaAirOptLicmStFails(
 		[]any{
@@ -5915,7 +6326,8 @@ func xaAirOptLvStVsumDomOkP() any {
 }
 
 // Top-level `'u` linear form `(1 nil nil q+c)` for `(l.sar (l.add|l.sub X (8*q)) 3)` or that shift plus/minus a small
-// constant `|c| <= 2^20` (no invariant terms or negative scale, so `0 <= u + q + c < len` guarantees `X + 8*q` never wraps).
+// constant `|c| <= 2^20` (no invariant terms or negative scale, so `0 <= u + q + c < len` guarantees `X + 8*q` never
+// wraps).
 func xaAirOptLoopIdxSarU(i any, iv any, fx any) any {
 	op := xaAirOptLoopDefOp(i, fx)
 	as := xaAirOptLoopDefArgs(i, fx)
@@ -6166,6 +6578,350 @@ func xaAirS3AndShl3(v any, defM any) any {
 					return nil
 				}
 			}
+		}
+	}
+}
+
+// Peel up to `d` invariant `l.add` addends and optional +1 lane step from `idx` down to the IV: `(invs . delta)` or nil.
+func xaAirOptLvFrPeelIdx(idx any, iv any, lp any, fx any, invs any, delta int64, d int64) any {
+	pn := alVecRef(iv, 1)
+	pval := alVecRef(iv, 2)
+	unit := func() any { if alTruthy(pval) { return 8 }; return 1 }()
+	if ((alTruthy(pval) && alTruthy(xaAirOptLoopXP(idx, pn, true, fx))) ||
+		((!alTruthy(pval)) && alTruthy(xaAirOptLoopUP(idx, pn, nil, fx)))) {
+		if ((delta == 0) || (delta == 1)) {
+			return alCons(reverse(invs), delta)
+		} else {
+			return nil
+		}
+	} else if (d <= 0) {
+		return nil
+	} else if (alEqual(xaAirOptLoopDefOp(idx, fx), "l.add") && (xaListLen(xaAirOptLoopDefArgs(idx, fx)) == 2)) {
+		as := xaAirOptLoopDefArgs(idx, fx)
+		a0 := nth(0, as)
+		a1 := nth(1, as)
+		k0 := xaAirOptLoopImm(a0)
+		k1 := xaAirOptLoopImm(a1)
+		if alEqual(k1, unit) {
+			return xaAirOptLvFrPeelIdx(a0, iv, lp, fx, invs, alWrap((delta + 1)), alWrap((d - 1)))
+		} else if alEqual(k0, unit) {
+			return xaAirOptLvFrPeelIdx(a1, iv, lp, fx, invs, alWrap((delta + 1)), alWrap((d - 1)))
+		} else if alTruthy(xaAirOptLoopInvI64P(a1, lp, fx)) {
+			return xaAirOptLvFrPeelIdx(a0, iv, lp, fx, alCons(a1, invs), delta, alWrap((d - 1)))
+		} else if alTruthy(xaAirOptLoopInvI64P(a0, lp, fx)) {
+			return xaAirOptLvFrPeelIdx(a1, iv, lp, fx, alCons(a0, invs), delta, alWrap((d - 1)))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Match `(l.loadx (type f64) base idx sc 11|19)` from invariant `f64-vec`: `(list base invs delta)` or nil.
+func xaAirOptLvFrLd(op any, lp any, iv any, fx any) any {
+	ins := func() any { if alTruthy(xaAirOptLicmVarP(op)) { return xaAirOptLoopDef(nth(1, op), fx) }; return nil }()
+	as := func() any { if ((!(ins == nil)) && alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.loadx")) { return xaAirInstArgs(ins) }; return nil }()
+	sc := func() any { if (xaListLen(as) == 5) { return xaAirOptLoopImm(nth(3, as)) }; return nil }()
+	disp := func() any { if (xaListLen(as) == 5) { return xaAirOptLoopImm(nth(4, as)) }; return nil }()
+	wantSc := func() any { if alTruthy(alVecRef(iv, 2)) { return 1 }; return 8 }()
+	d0 := func() any {
+		if alEqual(disp, 11) {
+			return 0
+		} else if alEqual(disp, 19) {
+			return 1
+		} else {
+			return -1
+		}
+	}()
+	if ((d0 >= 0) &&
+		alEqual(sc, wantSc) &&
+		pairp(nth(0, as)) &&
+		alEq(alHead(nth(0, as)), alSym("imm-type")) &&
+		alEqual(alStr(nth(1, nth(0, as))), "f64") &&
+		alTruthy(xaAirOptLicmVarP(nth(1, as))) &&
+		alTruthy(xaAirOptLoopKindP(xaAirOptLicmFactsOf(nth(1, nth(1, as)), alVecRef(fx, 2)), "f64-vec")) &&
+		alTruthy(xaAirOptLoopInvP(nth(1, as), lp, fx))) {
+		p := xaAirOptLvFrPeelIdx(nth(2, as), iv, lp, fx, nil, d0, 4)
+		if (p == nil) {
+			return nil
+		} else {
+			return []any{nth(1, as), alHead(p), alTail(p)}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Match a pure `f64` per-lane expression tree at lane `delta` (depth <= 6): `'ld`, `'sc`, `'un`, `'bin`, or `'fma`.
+func xaAirOptLvFrTree(op any, delta int64, lp any, iv any, fx any, d int64) any {
+	if ((d > 6) ||
+		(!alTruthy(xaAirOptLicmVarP(op))) ||
+		(!(alEqual(xaAirOptLicmTypeOf(nth(1, op), alVecRef(fx, 2)), "f64")))) {
+		return nil
+	} else if alTruthy(func() any {
+		ld := xaAirOptLvFrLd(op, lp, iv, fx)
+		return ((!(ld == nil)) && (nth(2, ld) == delta))
+	}()) {
+		ld := xaAirOptLvFrLd(op, lp, iv, fx)
+		return []any{alSym("ld"), nth(0, ld), nth(1, ld)}
+	} else if (alTruthy(xaAirOptLoopInvP(op, lp, fx)) ||
+		(alEqual(xaAirOptLoopDefOp(op, fx), "l.bitcast") &&
+			(xaListLen(xaAirOptLoopDefArgs(op, fx)) == 2) &&
+			numberp(xaAirOptLoopImm(nth(1, xaAirOptLoopDefArgs(op, fx)))))) {
+		return []any{alSym("sc"), op}
+	} else {
+		return xaAirOptLvFrTreeOp(op, delta, lp, iv, fx, d)
+	}
+}
+
+// Arithmetic node case of `xa-air-opt-lv-fr-tree` (mutual helper, zero non-tail self-recursion).
+func xaAirOptLvFrTreeOp(op any, delta int64, lp any, iv any, fx any, d int64) any {
+	iop := xaAirOptLoopDefOp(op, fx)
+	as := xaAirOptLoopDefArgs(op, fx)
+	vop := xaAirOptLvMapVop(iop, "f64")
+	site := xaAirOptLicmSite(nth(1, op), alVecRef(fx, 2), alVecRef(fx, 0))
+	if ((vop == nil) ||
+		alEqual(vop, "v.min") ||
+		alEqual(vop, "v.max") ||
+		(site == nil) ||
+		(!(alHas(alVecRef(lp, 1), nth(0, site))))) {
+		return nil
+	} else if (alEqual(vop, "v.sqrt") && (xaListLen(as) == 1)) {
+		tx := xaAirOptLvFrTree(nth(0, as), delta, lp, iv, fx, alWrap((d + 1)))
+		if alTruthy(tx) {
+			return []any{alSym("un"), vop, tx}
+		} else {
+			return nil
+		}
+	} else if (alEqual(vop, "v.fma") && (xaListLen(as) == 3)) {
+		tx := xaAirOptLvFrTree(nth(0, as), delta, lp, iv, fx, alWrap((d + 1)))
+		ty := func() any { if alTruthy(tx) { return xaAirOptLvFrTree(nth(1, as), delta, lp, iv, fx, alWrap((d + 1))) }; return nil }()
+		tz := func() any { if alTruthy(ty) { return xaAirOptLvFrTree(nth(2, as), delta, lp, iv, fx, alWrap((d + 1))) }; return nil }()
+		if alTruthy(tz) {
+			return []any{alSym("fma"), tx, ty, tz}
+		} else {
+			return nil
+		}
+	} else if (xaListLen(as) == 2) {
+		tx := xaAirOptLvFrTree(nth(0, as), delta, lp, iv, fx, alWrap((d + 1)))
+		ty := func() any { if alTruthy(tx) { return xaAirOptLvFrTree(nth(1, as), delta, lp, iv, fx, alWrap((d + 1))) }; return nil }()
+		if alTruthy(ty) {
+			return []any{alSym("bin"), vop, tx, ty}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Collect `(list lds scs has-ld nops)` from tree worklist `wl` (deduplicated).
+func xaAirOptLvFrScan(wl any, lds any, scs any, hasLd any, nops int64) any {
+	if (wl == nil) {
+		return []any{lds, scs, hasLd, nops}
+	} else {
+		nd := alHead(wl)
+		tg := func() any { if pairp(nd) { return alHead(nd) }; return nil }()
+		if alEq(tg, alSym("ld")) {
+			lk := alCons(nth(1, nd), nth(2, nd))
+			return xaAirOptLvFrScan(
+				alTail(wl),
+				func() any { if alTruthy(xaAirOptLvMemOpP(lk, lds)) { return lds }; return alCons(lk, lds) }(),
+				scs,
+				true,
+				nops,
+			)
+		} else if alEq(tg, alSym("sc")) {
+			s := nth(1, nd)
+			return xaAirOptLvFrScan(
+				alTail(wl),
+				lds,
+				func() any { if alTruthy(xaAirOptLvMemOpP(s, scs)) { return scs }; return alCons(s, scs) }(),
+				hasLd,
+				nops,
+			)
+		} else if alEq(tg, alSym("un")) {
+			return xaAirOptLvFrScan(alCons(nth(2, nd), alTail(wl)), lds, scs, hasLd, alWrap((nops + 1)))
+		} else if alEq(tg, alSym("bin")) {
+			return xaAirOptLvFrScan(
+				alCons(nth(2, nd), alCons(nth(3, nd), alTail(wl))),
+				lds,
+				scs,
+				hasLd,
+				alWrap((nops + 1)),
+			)
+		} else if alEq(tg, alSym("fma")) {
+			return xaAirOptLvFrScan(
+				alCons(nth(1, nd), alCons(nth(2, nd), alCons(nth(3, nd), alTail(wl)))),
+				lds,
+				scs,
+				hasLd,
+				alWrap((nops + 1)),
+			)
+		} else {
+			return xaAirOptLvFrScan(alTail(wl), lds, scs, hasLd, nops)
+		}
+	}
+}
+
+// True when latch arg `la` of cache param `cnm` only keeps `cnm` or resets it to `nil` (directly or via `l.select`).
+func xaAirOptLvFrCacheLaOkP(la any, cnm any, fx any) any {
+	op := xaAirOptLoopDefOp(la, fx)
+	as := xaAirOptLoopDefArgs(la, fx)
+	cv := []any{alSym("var"), cnm}
+	return (alEqual(la, cv) ||
+		(alEqual(op, "h.const") && alEqual(as, []any{[]any{alSym("imm-nil")}})) ||
+		(alEqual(op, "l.select") &&
+			(xaListLen(as) == 3) &&
+			((alEqual(nth(2, as), cv) &&
+					alEqual(xaAirOptLoopDefOp(nth(1, as), fx), "h.const") &&
+					alEqual(xaAirOptLoopDefArgs(nth(1, as), fx), []any{[]any{alSym("imm-nil")}})) ||
+				(alEqual(nth(1, as), cv) &&
+					alEqual(xaAirOptLoopDefOp(nth(2, as), fx), "h.const") &&
+					alEqual(xaAirOptLoopDefArgs(nth(2, as), fx), []any{[]any{alSym("imm-nil")}})))))
+}
+
+// Classify header params `hps[k..]`: returns `(accs . cidxs)` when every param is IV, invariant, proven cache, or `f64` acc.
+func xaAirOptLvFrParams(hps any, k int64, iv any, lp any, cmap any, fx any, accs any, cidxs any) any {
+	if (hps == nil) {
+		return alCons(reverse(accs), reverse(cidxs))
+	} else {
+		p := alHead(hps)
+		pn := nth(0, p)
+		la := nth(k, alVecRef(lp, 6))
+		if ((k == alVecRef(iv, 0)) || alEqual(la, []any{alSym("var"), pn})) {
+			return xaAirOptLvFrParams(alTail(hps), alWrap((k + 1)), iv, lp, cmap, fx, accs, cidxs)
+		} else if (alHas(cmap, k) && alTruthy(xaAirOptLvFrCacheLaOkP(la, pn, fx))) {
+			return xaAirOptLvFrParams(alTail(hps), alWrap((k + 1)), iv, lp, cmap, fx, accs, alCons(k, cidxs))
+		} else if alEqual(nth(1, p), "f64") {
+			return xaAirOptLvFrParams(alTail(hps), alWrap((k + 1)), iv, lp, cmap, fx, alCons(k, accs), cidxs)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Match Mode A update of `f64` acc `(k, pn)` at lane `delta`: `('ufma tx ty)` or `('ubin vop af t)` or nil.
+func xaAirOptLvFrUpdA(la any, pn any, delta int64, lp any, iv any, fx any) any {
+	op := xaAirOptLoopDefOp(la, fx)
+	as := xaAirOptLoopDefArgs(la, fx)
+	av := []any{alSym("var"), pn}
+	if (alEqual(op, "l.fma") && (xaListLen(as) == 3) && alEqual(nth(2, as), av)) {
+		tx := xaAirOptLvFrTree(nth(0, as), delta, lp, iv, fx, 0)
+		ty := func() any { if alTruthy(tx) { return xaAirOptLvFrTree(nth(1, as), delta, lp, iv, fx, 0) }; return nil }()
+		if (alTruthy(tx) &&
+			alTruthy(ty) &&
+			alTruthy(nth(2, xaAirOptLvFrScan([]any{tx, ty}, nil, nil, nil, 0)))) {
+			return []any{alSym("ufma"), tx, ty}
+		} else {
+			return nil
+		}
+	} else if ((xaListLen(as) == 2) &&
+		(alEqual(op, "l.fadd") || alEqual(op, "l.fsub") || alEqual(op, "l.fmul"))) {
+		vop := xaAirOptLvMapVop(op, "f64")
+		af := alEqual(nth(0, as), av)
+		bs := alEqual(nth(1, as), av)
+		t0 := func() any {
+			if (alTruthy(af) && (!alTruthy(bs))) {
+				return xaAirOptLvFrTree(nth(1, as), delta, lp, iv, fx, 0)
+			} else if (alTruthy(bs) && (!alTruthy(af))) {
+				return xaAirOptLvFrTree(nth(0, as), delta, lp, iv, fx, 0)
+			} else {
+				return nil
+			}
+		}()
+		if (alTruthy(t0) && alTruthy(nth(2, xaAirOptLvFrScan([]any{t0}, nil, nil, nil, 0)))) {
+			return []any{alSym("ubin"), vop, af, t0}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Partition `accs` into `(d0-list . d1-list)` of `(k . upd)` for Mode A, or nil.
+func xaAirOptLvFrSplitA(accs any, hps any, lp any, iv any, fx any, d0 any, d1 any) any {
+	if (accs == nil) {
+		return alCons(reverse(d0), reverse(d1))
+	} else {
+		k := alHead(accs)
+		pn := nth(0, nth(k, hps))
+		la := nth(k, alVecRef(lp, 6))
+		u0 := xaAirOptLvFrUpdA(la, pn, 0, lp, iv, fx)
+		u1 := func() any { if alTruthy(u0) { return nil }; return xaAirOptLvFrUpdA(la, pn, 1, lp, iv, fx) }()
+		if (!(u0 == nil)) {
+			return xaAirOptLvFrSplitA(alTail(accs), hps, lp, iv, fx, alCons(alCons(k, u0), d0), d1)
+		} else if (!(u1 == nil)) {
+			return xaAirOptLvFrSplitA(alTail(accs), hps, lp, iv, fx, d0, alCons(alCons(k, u1), d1))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Pair every `(k0 . upd)` in `d0` with an unused matching `(k1 . upd)` in `d1`: list of `(list k0 k1 upd)` or nil.
+func xaAirOptLvFrPairA(d0 any, d1 any, used any, acc any) any {
+	if (d0 == nil) {
+		if (alLen(used) == xaListLen(d1)) {
+			return reverse(acc)
+		} else {
+			return nil
+		}
+	} else {
+		m := xaAirOptLvFrFindA(alTail(alHead(d0)), d1, used)
+		if (m == nil) {
+			return nil
+		} else {
+			return xaAirOptLvFrPairA(
+				alTail(d0),
+				d1,
+				alPut(used, m, true),
+				alCons([]any{alHead(alHead(d0)), m, alTail(alHead(d0))}, acc),
+			)
+		}
+	}
+}
+
+// Find first unused `(k1 . u1)` in `d1` with `u1 == want`, returning `k1` or nil.
+func xaAirOptLvFrFindA(want any, d1 any, used any) any {
+	if (d1 == nil) {
+		return nil
+	} else if ((!(alHas(used, alHead(alHead(d1))))) && alEqual(alTail(alHead(d1)), want)) {
+		return alHead(alHead(d1))
+	} else {
+		return xaAirOptLvFrFindA(want, alTail(d1), used)
+	}
+}
+
+// Match Mode B updates for `accs` (`step = 1`, `2..4` accs): list of `(list k sop af tree)` or nil.
+func xaAirOptLvFrMatchB(accs any, hps any, lp any, iv any, fx any, out any) any {
+	if (accs == nil) {
+		return reverse(out)
+	} else {
+		k := alHead(accs)
+		pn := nth(0, nth(k, hps))
+		av := []any{alSym("var"), pn}
+		la := nth(k, alVecRef(lp, 6))
+		op := xaAirOptLoopDefOp(la, fx)
+		as := xaAirOptLoopDefArgs(la, fx)
+		ok := ((xaListLen(as) == 2) && (alEqual(op, "l.fadd") || alEqual(op, "l.fsub")))
+		af := alAnd(ok, func() any { return alEqual(nth(0, as), av) })
+		bs := alAnd(ok, func() any { return (alEqual(op, "l.fadd") && alEqual(nth(1, as), av)) })
+		t0 := func() any {
+			if (alTruthy(af) && (!alTruthy(bs))) {
+				return xaAirOptLvFrTree(nth(1, as), 0, lp, iv, fx, 0)
+			} else if (alTruthy(bs) && (!alTruthy(af))) {
+				return xaAirOptLvFrTree(nth(0, as), 0, lp, iv, fx, 0)
+			} else {
+				return nil
+			}
+		}()
+		if (alTruthy(t0) && alTruthy(nth(2, xaAirOptLvFrScan([]any{t0}, nil, nil, nil, 0)))) {
+			return xaAirOptLvFrMatchB(alTail(accs), hps, lp, iv, fx, alCons([]any{k, op, af, t0}, out))
+		} else {
+			return nil
 		}
 	}
 }

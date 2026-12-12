@@ -269,8 +269,14 @@ pub mod acr_h2_hpack {
                 None
             }
         } else if (ftype == 5) {
+            let padded = (!((flags & 8) == 0));
+            let hdr = (if al_truthy(&(padded)) { 5 } else { 4 });
             if (sid == 0) {
                 cons(1, "PUSH_PROMISE frame on stream 0")
+            } else if (plen < hdr) {
+                cons(6, "PUSH_PROMISE frame too short")
+            } else if (al_truthy(&(padded)) && (al_wrap((hdr + al_at(payload, 0))) > plen)) {
+                cons(1, "PUSH_PROMISE padding exceeds payload")
             } else {
                 None
             }
@@ -454,11 +460,13 @@ pub mod acr_h2_hpack {
         }
     }
 
-    /// Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos.
+    /// Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos (1 <= n <= 8, 0 <= pos < len s).
     pub fn hpack_int_decode(s: String, pos: i64, n: i64) -> HpIntRes {
         let end = s.len();
-        if (pos >= end) {
+        if ((pos < 0) || (pos >= end)) {
             acr_h2_hpack::HpIntRes::HpIntErr("empty input for HPACK integer")
+        } else if ((n < 1) || (n > 8)) {
+            acr_h2_hpack::HpIntRes::HpIntErr("invalid HPACK integer prefix bits")
         } else {
             let max_p = al_wrap((al_wrap((1 << (n & 63))) - 1));
             let val = (al_at(s, pos) & max_p);
@@ -997,13 +1005,14 @@ pub mod acr_h2_hpack {
         }
     }
 
-    /// Update the HPACK context's active max dynamic table size, evicting entries as needed.
+    /// Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
     pub fn acr_h2_hpack_set_max_size(ctx: HpackCtx, new_max: i64) -> HpackCtx {
-        let ev = hpack_evict(hpackctx_entries(ctx), hpackctx_size(ctx), new_max);
+        let nm = (if (new_max < 0) { 0 } else { new_max });
+        let ev = hpack_evict(hpackctx_entries(ctx), hpackctx_size(ctx), nm);
         make_hpackctx(
             head(ev),
             tail(ev),
-            new_max,
+            nm,
             hpackctx_proto_max_size(ctx),
             hpackctx_huff(ctx),
             hpackctx_pending_upd(ctx),

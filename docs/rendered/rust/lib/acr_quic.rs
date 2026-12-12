@@ -1405,7 +1405,7 @@ pub mod acr_quic {
     // local
     fn pto_deadline(c: QConn, i: i64) -> i64 {
         let sp = cspace(c, i);
-        qtx::pto_deadline_val(sn_tmax(qspace_sent(sp)), keys_ok(qspace_tx(sp)), qconn_cc(c), i)
+        qtx::pto_deadline_val(sn_tmax(qspace_sent(sp)), space_tx_ok(c, i), qconn_cc(c), i)
     }
 
     /// Earliest PTO deadline across spaces.
@@ -1419,7 +1419,7 @@ pub mod acr_quic {
     fn probe_space(c: QConn, i: i64) -> QConn {
         let sp = cspace(c, i);
         let p = sn_min(qspace_sent(sp));
-        if (p.is_none() || (!al_truthy(&(keys_ok(qspace_tx(sp)))))) {
+        if (p.is_none() || (!(al_truthy(&(space_tx_ok(c, i)))))) {
             c
         } else {
             let c1 = cset(c, i, qspace_with_sent(sp, sn_drop_min(qspace_sent(sp))));
@@ -2368,6 +2368,7 @@ pub mod acr_quic {
         let c = debug_ptos(frames_loop(c1, 2, fs, now), ptos);
         let sp2 = cspace(c, 2);
         let left = sn_all(qspace_sent(sp2), None);
+        let pto_dl = pto_deadline(c, 2);
         let _w = qtx::sku_wipe_bang(qconn_ku(c));
         vec![
             qconn_err_code(c),
@@ -2379,7 +2380,7 @@ pub mod acr_quic {
             qspace_pending(sp2).len(),
             pn_sum(left, 0),
             loss_deadline(c, 2),
-            pto_deadline(c, 2),
+            pto_dl,
             pending_digest(qspace_pending(sp2), 0, 0)
         ]
     }

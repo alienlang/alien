@@ -1110,20 +1110,23 @@ def acr_h3__h3_parse_response(wire: str, head_2: bool) -> AcrH3__H3Response | No
 def acr_h3__h3_parse_response_with(wire: str, head_2: bool, decode: Callable[[str], list[tuple[str, str]] | None]) -> AcrH3__H3Response | None:
     return acr_h3__parsed_response(acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, True, (lambda blk: cons(decode(blk), None)), None, 0, strbuf_new(0), None), head_2)
 
-# Drop pseudo-headers, content-length and connection-specific fields from application headers so
-# the library-generated message stays well formed.
+# Drop pseudo-headers, content-length, connection-specific, and invalid/CTL-bearing fields so
+# the library-generated message stays well formed and immune to header injection.
 # local
 def acr_h3__user_headers(hs: list[tuple[str, str]], acc: list[tuple[str, str]]) -> list[tuple[str, str]]:
     if (hs is None):
         return reverse(acc)
     else:
         n = head(head(hs))
+        v = tail(head(hs))
         return acr_h3__user_headers(tail(hs), (
             acc
             if (al_truthy(acr_h3__pseudo_p(n)) or
+                (not al_truthy(acr_h3__name_ok(n))) or
+                al_truthy(acr_h3__has_ctl(v)) or
                 al_equal(n, "content-length") or
                 al_equal(n, "te") or
-                al_truthy(acr_h3__conn_specific(n, tail(head(hs)))))
+                al_truthy(acr_h3__conn_specific(n, v)))
             else cons(head(hs), acc)
         ))
 
