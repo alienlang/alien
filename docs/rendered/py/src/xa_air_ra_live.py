@@ -3601,7 +3601,7 @@ def xa_air_ra_lx_reloc_fixed(fi: int, rs, s: int, cx, active, pm, used: int):
         return None
     else:
         v = tail(tail(ent))
-        if ((v[2] < 0) or
+        if ((v[2] <= 0) or
             (not (v[6] is None)) or
             (not (xa_air_ra_iv_ein(v) is None)) or
             (not (xa_air_ra_iv_eout(v) is None)) or

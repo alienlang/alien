@@ -390,7 +390,7 @@ function xaBeWasmPro(fx, mc, acc) {
       }
     } else {
       const ta = (fx.get("ta") ?? null);
-      const lim = (al_truthy(ng) ? xaBeWasmShadowLo() : xaBeWasmShadowSoft());
+      const lim = (al_truthy(ng) ? xaBeWasmShadowLoMc(mc) : xaBeWasmShadowSoftMc(mc));
       const err = xaBeWasmFidx((al_truthy(ng) ? "rt_wasm_stack_trap" : "rt_sb_stack_err"), mc);
       const a0 = xaBeWasmAsm(
         acc,

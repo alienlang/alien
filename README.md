@@ -284,12 +284,11 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - **665 TFLOP/s** BF16 FlashAttention-3 (**1.06x-1.07x** PyTorch SDPA at `S=16384`; PyTorch leads `S=2048` at `0.96x-0.97x`)
     - **751 TFLOP/s** FP8 FlashAttention-3 (**1.19x-1.26x** PyTorch SDPA at `S=16384`)
   - **4xB300 Blackwell (`sm_103` + Grace, vs PyTorch `2.9` Inductor + cuDNN `9.12` · [results](bench/ml/results_msl_4xgb300_blackwell_oss.json)):**
-    - **1.96x-2.02x** faster TP4 70B `BF16` decode (**3,135 tok/s** `B=32`)
-    - **1.35x-1.37x** faster TP4 405B `BF16` decode
-    - **1.46x** faster 8B DP4 training (**187.4** vs `274.1 ms`, `111` vs `175 GiB` VRAM)
-    - **1.73x-2.79x** faster 70B single-GPU NVFP4 serving
-    - **1.28x-2.16x** faster 405B single-GPU NVFP4 serving (`405B` resident on one GPU; up to **7,908 TFLOP/s** MXFP4 GEMM, **1.03x-1.08x** PyTorch cuBLASLt)
-    - *Honest tradeoffs:* closed-source cuDNN `9.12` still leads standalone BF16 FA4 (`0.81x-0.85x`), ring-CP4 training (`0.77x-0.98x`), and some standalone GEMM/all-reduce shapes (details in [benchmarks](docs/benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards))
+    - **1.97x-2.01x** faster TP4 70B `BF16` decode (**3,114 tok/s** `B=32`) and **1.36x-1.37x** faster TP4 405B `BF16` decode
+    - **1.20x-1.42x** faster NVLink-5 `16-512 KiB` `multimem` all-reduce vs fast `22-24 us` NCCL (**15.1-18.4 us**; **1.34x-2.10x** in the committed snapshot where NCCL measured `24.6-32.9 us`, **4/4** wins in both regimes)
+    - **1.36x** faster 8B DP4 training (**204.1** vs `276.7 ms`, `111` vs `175 GiB` VRAM)
+    - **1.69x-2.79x** faster 70B and **1.27x-2.17x** faster 405B single-GPU NVFP4 serving (`405B` resident on one GPU; parity to **1.05x** across all 5 NVFP4/MXFP4 GEMMs up to **7,993 TFLOP/s** NVFP4 and **7,778 TFLOP/s** MXFP4; **1.28x** raw geomean across 38 scored cells or **~1.24x** normalized to `22-24 us` NCCL, **29/38** wins incl. `1.00x` parity cells, **15/15** serving wins)
+    - *Honest tradeoffs:* PyTorch `CUDNN_ATTENTION` still leads standalone BF16 FA4 (`0.83x-0.85x`) and ring-CP4 training (`0.77x-0.98x`), plus 3 standalone GEMM shapes (`0.96x-0.99x`, 2 of 3 within `0.7%` of parity; details in [benchmarks](docs/benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards))
   - **4xA100 live HTTP/SSE serving vs vLLM & SGLang ([70B AWQ](bench/ml/results_msl_4gpu_live_serving_oss.json) · [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):**
     - **4.52x-6.03x** faster 70B cold start (**20.6 s**, `49.3 GiB/GPU` vs `70.3-71.4 GiB`)
     - **3.95x-4.62x** faster 235B MoE cold start (**41.2 s**, `38.1 GiB/GPU` vs `71.0-71.3 GiB`)

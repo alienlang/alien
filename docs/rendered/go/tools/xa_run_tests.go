@@ -1848,6 +1848,7 @@ func xrtCompilerModules() any {
 		"src/xa_air_opt_loop_slp.aln",
 		"src/xa_air_opt_loop_bw.aln",
 		"src/xa_air_opt_kb.aln",
+		"src/xa_air_opt_airl_c.aln",
 		"src/xa_air_opt_airl_b.aln",
 		"src/xa_air_opt_pwf.aln",
 		"src/xa_air_opt_selftest.aln",
