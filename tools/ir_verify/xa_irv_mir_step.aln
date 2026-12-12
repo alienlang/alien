@@ -989,7 +989,12 @@
              (wcall (fxor gset gclr))
              (keep (fxand (fxxor wcall 65535) 65535))
              (naux-fx (let ((cs-fx (fxand (fxshr aux1 16) 49160)))
-                        (if (xav-rt-fx-ret-p tgt) (fxor cs-fx 1) cs-fx)))
+                        (if (or (xav-rt-fx-ret-p tgt)
+                                (and writes-rax (not is-f64abi-tgt) (stringp tgt)
+                                     (let ((fxm (xav-rt-tbl rt-tbls 22 nil)))
+                                       (and (not (null fxm)) (has fxm (xav-norm-callee-fn tgt))))))
+                          (fxor cs-fx 1)
+                          cs-fx)))
              (naux (xav-amir-pack-aux 0 naux-fx 0))
              (nnfx0 (fxand nfx keep))
              (nnfx (if writes-rax (xav-nfx-put nnfx0 0 (xav-rt-nonfx-ret-p tgt)) nnfx0))
@@ -1851,8 +1856,19 @@
   (bind (succs is-jtbl err disp _jlidx) (xav-amir-block-succs-site b nb bmap imap llist l2b fn-name has-jtbl-meta jtbl-map)
     (values succs is-jtbl err disp)))
 
+;; Refine each rbp slot offset in `slots` to `'fx` when it currently holds a tagged Alien value (`nil`, `'nfx`, `'nfx-nil`, `'fx`).
+(def- xav-amir-refine-fx-slots ((slots xai-int-list) (rs xai-rslots-map)) -> xai-rslots-map
+  (if (null slots)
+    rs
+    (let* ((off (car slots))
+           (rtag (xav-rs-get rs off))
+           (rs1 (if (or (null rtag) (eq rtag 'nfx) (eq rtag 'nfx-nil) (eq rtag 'fx))
+                  (xav-rs-put rs off 'fx)
+                  rs)))
+      (xav-amir-refine-fx-slots (cdr slots) rs1))))
+
 ;; Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance, `nfx`, value kinds and the re-tested frame
-;; slot `fx-slot` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
+;; slots `fx-slots` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
 ;; / `mv-marker-ok` (4096) along `fall-blk`.
 (def xav-amir-make-edges-fx ((succs xai-int-list) (st xai-amir-st) (fall-blk i64) (fx-blk i64) (fx-mask i64) fx-slot (z-blk i64) (z-mask i64) (catch-fall-p bool) (mv-fall-p bool) (acc xai-edge-list)) -> xai-edge-list
   (if (null succs)
@@ -1878,10 +1894,8 @@
                                  aux))
                          (nnfx (if do-fx (fxand (at st 9) nfxm) (at st 9)))
                          (nvk (if do-fx (xav-vk-fx-mask-loop (at st 5) fvm 0) (at st 5)))
-                         (rtag (if (and do-fx1 (not (fx= fvm 0)) (not (null fx-slot))) (xav-rs-get (at st 6) fx-slot) t))
-                         (nrs (if (and do-fx1 (not (fx= fvm 0)) (not (null fx-slot)) (xav-flag-pm fl0 1)
-                                       (or (null rtag) (eq rtag 'nfx) (eq rtag 'nfx-nil) (eq rtag 'fx)))
-                                (xav-rs-put (at st 6) fx-slot 'fx)
+                         (nrs (if (and do-fx1 (not (fx= fvm 0)) (not (null fx-slot)) (xav-flag-pm fl0 1))
+                                (xav-amir-refine-fx-slots (if (pairp fx-slot) fx-slot (list fx-slot)) (at st 6))
                                 (at st 6)))
                          (ncd0 (let ((cd (at st 13)))
                                  (if (and do-mv (not (fx= (fxand cd 262) 0))) (fxand cd (fxxor 262 -1)) cd)))
@@ -2214,7 +2228,7 @@
 ;; runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
 ;; with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
 ;; (xav-cfe-en-p; only a reader's self transfers consult it).
-;; Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 22-slot vec `rt-tbls`.
+;; Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 23-slot vec `rt-tbls` (slot 22 = `fn-fxret`).
 (def- xav-amir-fn-rt-tbls ((rt-tbls any) (fn-name str)) -> vec
   (let* ((mnhr (xav-rt-tbl rt-tbls 5 nil))
          (in-nhr (and (not (null mnhr)) (has mnhr fn-name)))
@@ -2223,18 +2237,19 @@
          (t2m (xav-rt-tbl rt-tbls 15 nil))
          (t2b (if (and (not (null t2m)) (has t2m fn-name)) (get t2m fn-name) 0))
          (mip (xav-rt-tbl rt-tbls 13 nil))
-         (in-ip (and (not (null mip)) (has mip fn-name))))
+         (in-ip (and (not (null mip)) (has mip fn-name)))
+         (fxr (xav-rt-tbl rt-tbls 22 nil)))
     (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 22))
       (vec (at rt-tbls 0) (at rt-tbls 1) (at rt-tbls 2) (at rt-tbls 3) (at rt-tbls 4)
            mnhr (at rt-tbls 6) (at rt-tbls 7) (at rt-tbls 8) (at rt-tbls 9)
            (at rt-tbls 10) (at rt-tbls 11) (at rt-tbls 12) mip (at rt-tbls 14)
-           t2m rm (at rt-tbls 17) in-nhr in-rm t2b in-ip)
+           t2m rm (at rt-tbls 17) in-nhr in-rm t2b in-ip fxr)
       (vec (xav-rt-tbl rt-tbls 0 (map)) (xav-rt-tbl rt-tbls 1 (map)) (xav-rt-tbl rt-tbls 2 (map))
            (xav-rt-tbl rt-tbls 3 (map)) (xav-rt-tbl rt-tbls 4 (map)) mnhr (xav-rt-tbl rt-tbls 6 nil)
            (xav-rt-tbl rt-tbls 7 nil) (xav-rt-tbl rt-tbls 8 nil) (xav-rt-tbl rt-tbls 9 nil)
            (xav-rt-tbl rt-tbls 10 nil) (xav-rt-tbl rt-tbls 11 nil) (xav-rt-tbl rt-tbls 12 nil)
            mip (xav-rt-tbl rt-tbls 14 nil) t2m rm (xav-rt-tbl rt-tbls 17 nil)
-           in-nhr in-rm t2b in-ip))))
+           in-nhr in-rm t2b in-ip fxr))))
 
 ;; Verify one x86-64 AIR MIR function entry (stack balance, R1-R4, jump tables, CFI, and closure-environment roots).
 (def xav-amir-verify-fn (fent (fn-entries xai-str-set) (rt-tbls any) (code-lbls xai-str-set))
@@ -2491,6 +2506,9 @@
                               (mir-ipra (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                           (xav-amir-compute-ipra mir-fns mir-nhr icache)
                                           (map)))
+                              (fn-fxret (if (and (not (null mir-fns)) (null dup-err) (null b-err))
+                                          (xav-amir-compute-fxret mir-fns icache)
+                                          (map)))
                               (dump-no-tc (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                             (xav-amir-dump-no-tc-p mir-fns)
                                             nil))
@@ -2499,7 +2517,7 @@
                                          (xav-rt-tbl rt-tbls 4 (map)) mir-nhr strict-p fn-amasks fn-mvmin1
                                          icache env-callers env-roots env-ext mir-ipra dump-no-tc
                                          (xav-t2-in-bytes-map (nth 4 form) lmod (map))
-                                         (xav-t2-raw-mv-set (nth 4 form) lmod) nil nil nil 0 nil)))
+                                         (xav-t2-raw-mv-set (nth 4 form) lmod) nil nil nil 0 nil fn-fxret)))
                         (bind (ok-m msg-m m-fns m-insts)
                           (cond
                             ((null mir-fns) (values t "OK" 0 0))
@@ -2576,3 +2594,283 @@
       (if (null ok-d)
         (values nil msg-d 0 0 0)
         (xav-verify-air-file-rt ap rt-tbls)))))
+
+;;; ============================================================================
+;;; Inter-Procedural Proven Fixnum-Return Summary (`fn-fx-ret`)
+;;; ============================================================================
+;;; Coinductive greatest-fixed-point MUST-analysis proving which non-$f64 x86-64 user functions in a dump always
+;;; return a value with low 3 bits == 0 in rax on every reachable non-trapping exit (ret or tail-call). Combined with
+;;; xav-amir-verify-fn verifying every function's return is a valid tagged Alien value, membership proves rax is a
+;;; tagged 61-bit fixnum, setting aux.fx bit 0 at direct call sites alongside xav-rt-fx-ret-p.
+
+;; True when `v` is an exact integer (never f64) whose low 3 bits are zero (a tagged fixnum / 8-byte aligned offset).
+(def- xav-fxret-imm8-p (v) -> bool
+  (and (numberp v) (not (f64p v)) (equal (mod v 8) 0)))
+
+;; True when GPR `r` (0..15) is marked proven low-3-bits-zero in 16-bit mask `fxm`.
+(def- xav-fxret-has-p ((fxm i64) r) -> bool
+  (and (fixnump r) (fx>= r 0) (fx< r 16) (not (fx= (fxand fxm (xav-bitm r)) 0))))
+
+;; Set GPR `r`'s bit in `fxm`, never marking rsp (4) or rbp (5) as fixnums.
+(def- xav-fxret-set ((fxm i64) r) -> i64
+  (if (and (fixnump r) (fx>= r 0) (fx< r 16) (not (fx= r 4)) (not (fx= r 5)))
+    (fxor fxm (xav-bitm r))
+    fxm))
+
+;; Step `fxm` across one non-call MIR instruction (fail closed via xav-gpr-write-superset on every unmodeled opcode).
+(def- xav-fxret-step-noncall ((ins list) (fxm i64)) -> i64
+  (let* ((op (car ins))
+         (base (fxand fxm (fxand (fxxor (xav-gpr-write-superset ins) 65535) 65535))))
+    (case op
+      (1 (if (xav-fxret-has-p fxm (xav-i2 ins)) (xav-fxret-set base (xav-i1 ins)) base))
+      (4 (if (xav-fxret-imm8-p (xav-i2 ins)) (xav-fxret-set base (xav-i1 ins)) base))
+      (163
+       (let ((d (xav-i1 ins)) (s (xav-i2 ins)))
+         (if (or (equal d s) (and (xav-fxret-has-p fxm d) (xav-fxret-has-p fxm s))) (xav-fxret-set base d) base)))
+      ((23 24 25)
+       (if (and (xav-fxret-has-p fxm (xav-i1 ins)) (xav-fxret-has-p fxm (xav-i2 ins)))
+         (xav-fxret-set base (xav-i1 ins)) base))
+      (26
+       (if (or (xav-fxret-has-p fxm (xav-i1 ins)) (xav-fxret-has-p fxm (xav-i2 ins)))
+         (xav-fxret-set base (xav-i1 ins)) base))
+      ((11 12 32 33)
+       (if (and (xav-fxret-has-p fxm (xav-i1 ins)) (xav-fxret-imm8-p (xav-i2 ins)))
+         (xav-fxret-set base (xav-i1 ins)) base))
+      (31
+       (if (or (xav-fxret-has-p fxm (xav-i1 ins)) (xav-fxret-imm8-p (xav-i2 ins)))
+         (xav-fxret-set base (xav-i1 ins)) base))
+      (34
+       (let ((sh (xav-i2 ins)))
+         (if (or (xav-fxret-has-p fxm (xav-i1 ins)) (and (fixnump sh) (fx>= (fxand sh 63) 3)))
+           (xav-fxret-set base (xav-i1 ins)) base)))
+      (56 (if (xav-fxret-has-p fxm (xav-i1 ins)) (xav-fxret-set base (xav-i1 ins)) base))
+      (76
+       (if (and (xav-fxret-has-p fxm (xav-i2 ins)) (xav-fxret-has-p fxm (xav-i3 ins)))
+         (xav-fxret-set base (xav-i2 ins)) base))
+      (77
+       (if (or (xav-fxret-has-p fxm (xav-i2 ins)) (xav-fxret-imm8-p (xav-i3 ins)))
+         (xav-fxret-set base (xav-i1 ins)) base))
+      (14
+       (if (and (xav-fxret-has-p fxm (xav-i2 ins)) (xav-fxret-imm8-p (xav-i3 ins)))
+         (xav-fxret-set base (xav-i1 ins)) base))
+      (148
+       (let ((sc (xav-i4 ins)))
+         (if (and (xav-fxret-has-p fxm (xav-i2 ins)) (xav-fxret-imm8-p (xav-i5 ins))
+                  (fixnump sc) (or (fx>= sc 3) (xav-fxret-has-p fxm (xav-i3 ins))))
+           (xav-fxret-set base (xav-i1 ins)) base)))
+      (else base))))
+
+;; Execute basic block `[i, e)` under candidate fixnum-return set `fxset`: `(values trap-p fxm-out deps)`.
+(def- xav-fxret-exec-blk ((i i64) (e i64) (imap xai-inst-vec) (fxm i64) (fxset xai-str-set) (deps list))
+  -> (values bool i64 list)
+  (if (fx>= i e)
+    (values nil fxm deps)
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((fx= op 9)
+         (let ((tgt (xav-i1 ins)))
+           (cond
+             ((xav-trap-label-p tgt) (values t 0 deps))
+             ((xav-rt-fx-ret-p tgt) (xav-fxret-exec-blk (fx+ i 1) e imap (fxor (fxand fxm 49160) 1) fxset deps))
+             ((and (stringp tgt) (not (xav-str-ends-with-p tgt "$f64")) (not (xav-str-starts-with-p tgt "rt_"))
+                   (has fxset (xav-norm-callee-fn tgt)))
+              (let ((nt (xav-norm-callee-fn tgt)))
+                (xav-fxret-exec-blk (fx+ i 1) e imap (fxor (fxand fxm 49160) 1) fxset (cons nt deps))))
+             (t (xav-fxret-exec-blk (fx+ i 1) e imap (fxand fxm 49160) fxset deps)))))
+        ((fx= op 59)
+         (xav-fxret-exec-blk (fx+ i 1) e imap (fxand fxm 49160) fxset deps))
+        (t (xav-fxret-exec-blk (fx+ i 1) e imap (xav-fxret-step-noncall ins fxm) fxset deps))))))
+
+;; Detect `[(25 r r2)] (13|31 r 7) [(140 cc f) (141 f)] (5|6 "e"|"ne" tgt)` at end of `[s, e)`: `(values zf-blk add-m)`.
+(def- xav-fxret-guard-edge ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall i64) (nb i64))
+  -> (values i64 i64)
+  (let ((i0 (fx- e 1)))
+    (if (fx<= i0 s)
+      (values -1 0)
+      (let* ((last (at imap i0))
+             (lop (car last)))
+        (if (not (or (fx= lop 5) (fx= lop 6)))
+          (values -1 0)
+          (let* ((cc (xav-i1 last))
+                 (tgt (xav-i2 last))
+                 (zf-blk (cond
+                           ((equal cc "e") (get-or l2b (xav-lbl-key tgt) -1))
+                           ((equal cc "ne") (if (fx< fall nb) fall -1))
+                           (t -1))))
+            (if (fx< zf-blk 0)
+              (values -1 0)
+              (bind (k kill-m) (xav-fx-guard-pre-jcc imap s i0)
+                (if (fx< k s)
+                  (values -1 0)
+                  (let* ((ins1 (at imap k))
+                         (op1 (car ins1))
+                         (r (if (and (or (fx= op1 13) (fx= op1 31)) (equal (xav-i2 ins1) 7)) (xav-i1 ins1) -1)))
+                    (if (fx< r 0)
+                      (values -1 0)
+                      (let* ((m0 (xav-fxret-set 0 r))
+                             (m1 (if (and (fx> k s) (let ((p (at imap (fx- k 1))))
+                                                      (and (fx= (car p) 25) (equal (xav-i1 p) r))))
+                                   (xav-fxret-set m0 (xav-i2 (at imap (fx- k 1))))
+                                   m0)))
+                        (values zf-blk (fxand m1 (fxand (fxxor kill-m 65535) 65535)))))))))))))))
+
+;; Join outgoing mask `fm` into block `sb` of `inm`, enqueueing `sb` onto `wl` when its MUST-mask changes.
+(def- xav-fxret-push ((sb i64) (fm i64) (inm vec) (wl xai-int-list)) -> (values vec xai-int-list)
+  (let ((old (at inm sb)))
+    (cond
+      ((null old) (values (put inm sb fm) (cons sb wl)))
+      (t (let ((j (fxand old fm)))
+           (if (fx= j old) (values inm wl) (values (put inm sb j) (cons sb wl))))))))
+
+;; Enqueue all local jump-table successors `succs` with mask `fm`.
+(def- xav-fxret-push-all ((succs xai-int-list) (fm i64) (inm vec) (wl xai-int-list)) -> (values vec xai-int-list)
+  (if (null succs)
+    (values inm wl)
+    (bind (inm1 wl1) (xav-fxret-push (car succs) fm inm wl)
+      (xav-fxret-push-all (cdr succs) fm inm1 wl1))))
+
+;; Check whether a non-local tail transfer target `tgt` is a trap, proven fx runtime helper, or user fn in `fxset`.
+(def- xav-fxret-tail-ok (tgt (fxset xai-str-set) (deps list)) -> (values bool list)
+  (cond
+    ((or (xav-trap-label-p tgt) (xav-rt-fx-ret-p tgt)) (values t deps))
+    ((and (stringp tgt) (not (xav-str-ends-with-p tgt "$f64")) (not (xav-str-starts-with-p tgt "rt_"))
+          (has fxset (xav-norm-callee-fn tgt)))
+     (values t (cons (xav-norm-callee-fn tgt) deps)))
+    (t (values nil deps))))
+
+;; Bounded forward MUST-dataflow worklist proving every reachable return/tail-call of one function returns a fixnum.
+(def- xav-fxret-wl ((wl xai-int-list) (nb i64) (bmap xai-blk-vec) (imap xai-inst-vec) (llist list)
+                    (l2b xai-str-int-map) (fn-name str) (has-jt bool) (jmap xai-jtbl-map)
+                    (fxset xai-str-set) (inm vec) (deps list) (steps i64)) -> (values bool list)
+  (cond
+    ((null wl) (values t deps))
+    ((fx<= steps 0) (values nil nil))
+    (t
+     (let* ((b (car wl))
+            (rem (cdr wl))
+            (rng (at bmap b))
+            (s (car rng))
+            (e (cdr rng))
+            (fm0 (at inm b)))
+       (if (fx>= s e)
+         (if (fx>= (fx+ b 1) nb)
+           (values nil nil)
+           (bind (inm1 wl1) (xav-fxret-push (fx+ b 1) fm0 inm rem)
+             (xav-fxret-wl wl1 nb bmap imap llist l2b fn-name has-jt jmap fxset inm1 deps (fx- steps 1))))
+         (bind (trap-p fm deps1) (xav-fxret-exec-blk s e imap fm0 fxset deps)
+           (if trap-p
+             (xav-fxret-wl rem nb bmap imap llist l2b fn-name has-jt jmap fxset inm deps1 (fx- steps 1))
+             (let* ((last (at imap (fx- e 1)))
+                    (lop (car last)))
+               (cond
+                 ((fx= lop 21)
+                  (if (xav-fxret-has-p fm 0)
+                    (xav-fxret-wl rem nb bmap imap llist l2b fn-name has-jt jmap fxset inm deps1 (fx- steps 1))
+                    (values nil nil)))
+                 ((or (fx= lop 7) (fx= lop 8))
+                  (let* ((tgt (xav-i1 last))
+                         (tk (xav-lbl-key tgt)))
+                    (if (has l2b tk)
+                      (bind (inm1 wl1) (xav-fxret-push (get l2b tk) fm inm rem)
+                        (xav-fxret-wl wl1 nb bmap imap llist l2b fn-name has-jt jmap fxset inm1 deps1 (fx- steps 1)))
+                      (bind (tok deps2) (xav-fxret-tail-ok tgt fxset deps1)
+                        (if tok
+                          (xav-fxret-wl rem nb bmap imap llist l2b fn-name has-jt jmap fxset inm deps2 (fx- steps 1))
+                          (values nil nil))))))
+                 ((or (fx= lop 5) (fx= lop 6))
+                  (let* ((tgt (xav-i2 last))
+                         (tk (xav-lbl-key tgt))
+                         (fall (fx+ b 1)))
+                    (if (fx>= fall nb)
+                      (values nil nil)
+                      (bind (zf-blk add-m) (xav-fxret-guard-edge imap s e l2b fall nb)
+                        (let ((fm-fall (if (fx= fall zf-blk) (fxor fm add-m) fm)))
+                          (bind (inm1 wl1) (xav-fxret-push fall fm-fall inm rem)
+                            (if (has l2b tk)
+                              (let* ((tb (get l2b tk))
+                                     (fm-t (if (fx= tb zf-blk) (fxor fm add-m) fm)))
+                                (bind (inm2 wl2) (xav-fxret-push tb fm-t inm1 wl1)
+                                  (xav-fxret-wl wl2 nb bmap imap llist l2b fn-name has-jt jmap fxset inm2 deps1 (fx- steps 1))))
+                              (bind (tok deps2) (xav-fxret-tail-ok tgt fxset deps1)
+                                (if tok
+                                  (xav-fxret-wl wl1 nb bmap imap llist l2b fn-name has-jt jmap fxset inm1 deps2 (fx- steps 1))
+                                  (values nil nil))))))))))
+                 ((fx= lop 60)
+                  (bind (succs is-jt jerr _d) (xav-amir-block-succs b nb bmap imap llist l2b fn-name has-jt jmap)
+                    (if (and is-jt (null jerr))
+                      (bind (inm1 wl1) (xav-fxret-push-all succs fm inm rem)
+                        (xav-fxret-wl wl1 nb bmap imap llist l2b fn-name has-jt jmap fxset inm1 deps1 (fx- steps 1)))
+                      (values nil nil))))
+                 (t
+                  (if (fx>= (fx+ b 1) nb)
+                    (values nil nil)
+                    (bind (inm1 wl1) (xav-fxret-push (fx+ b 1) fm inm rem)
+                      (xav-fxret-wl wl1 nb bmap imap llist l2b fn-name has-jt jmap fxset inm1 deps1 (fx- steps 1))))))))))))))
+
+;; Seed worklist root blocks `ks` (entry block 0 and all address-taken handler blocks) with conservative mask 0.
+(def- xav-fxret-seed-roots ((ks xai-int-list) (inm vec)) -> vec
+  (if (null ks) inm (xav-fxret-seed-roots (cdr ks) (put inm (car ks) 0))))
+
+;; Verify whether one MIR function entry `fe` always returns a fixnum under `fxset`: `(values ok deps)`.
+(def- xav-fxret-check-fn (fe (icache map) (fxset xai-str-set)) -> (values bool list)
+  (let* ((fn-name (str (nth 0 fe)))
+         (idx-res (if (has icache fn-name) (get icache fn-name) (xav-index-fn (nth 4 fe))))
+         (n (nth 0 idx-res))
+         (imap (nth 1 idx-res))
+         (bmap (nth 2 idx-res))
+         (nb (nth 3 idx-res))
+         (l2b (nth 4 idx-res))
+         (llist (nth 5 idx-res)))
+    (if (or (fx<= nb 0) (xav-str-ends-with-p fn-name "$f64"))
+      (values nil nil)
+      (let* ((has-jt (fx= (xav-list-len fe) 6))
+             (jmap (if has-jt
+                     (bind (jok _je jm _cl) (xav-amir-build-jtbl-map (nth 5 fe) l2b fn-name (map) (map)) (if jok jm (map)))
+                     (map)))
+             (roots (cons 0 (map-keys (xav-eq-addr-blks imap 0 n l2b (map)))))
+             (inm (xav-fxret-seed-roots roots (vec-make nb nil))))
+        (xav-fxret-wl roots nb bmap imap llist l2b fn-name has-jt jmap fxset inm nil (fx+ 1000 (fx* 64 nb)))))))
+
+;; Seed the initial greatest-fixed-point candidate set with every non-$f64 user function entry in `fents`.
+(def- xav-fxret-init-set ((fents list) (acc xai-str-set)) -> xai-str-set
+  (cond
+    ((not (pairp fents)) acc)
+    ((not (pairp (car fents))) (xav-fxret-init-set (cdr fents) acc))
+    (t (let ((nm (str (nth 0 (car fents)))))
+         (xav-fxret-init-set (cdr fents)
+           (if (or (xav-str-ends-with-p nm "$f64") (xav-str-starts-with-p nm "rt_")) acc (put acc nm t)))))))
+
+;; True when every callee recorded in `deps` remains in `fxset`.
+(def- xav-fxret-deps-ok-p ((deps list) (fxset xai-str-set)) -> bool
+  (cond
+    ((null deps) t)
+    ((not (has fxset (car deps))) nil)
+    (t (xav-fxret-deps-ok-p (cdr deps) fxset))))
+
+;; One pruning pass of `fn-fx-ret`, re-checking only functions on pass 1 or whose recorded callee deps shrank.
+(def- xav-fxret-pass ((fents list) (icache map) (fxset xai-str-set) (depm map) (first-p bool) (chg bool))
+  -> (values xai-str-set map bool)
+  (if (not (pairp fents))
+    (values fxset depm chg)
+    (let* ((fe (car fents))
+           (nm (if (pairp fe) (str (nth 0 fe)) "")))
+      (if (or (not (pairp fe)) (not (has fxset nm))
+              (and (not first-p) (xav-fxret-deps-ok-p (get-or depm nm nil) fxset)))
+        (xav-fxret-pass (cdr fents) icache fxset depm first-p chg)
+        (bind (ok deps) (xav-fxret-check-fn fe icache fxset)
+          (if ok
+            (xav-fxret-pass (cdr fents) icache fxset (put depm nm deps) first-p chg)
+            (xav-fxret-pass (cdr fents) icache (del fxset nm) (del depm nm) first-p t)))))))
+
+;; Iterate greatest-fixed-point `fn-fx-ret` pruning to convergence (fail closed to empty map if unconverged).
+(def- xav-fxret-fix ((fents list) (icache map) (fxset xai-str-set) (depm map) (first-p bool) (steps i64)) -> xai-str-set
+  (if (fx<= steps 0)
+    (map)
+    (bind (fx1 dm1 chg) (xav-fxret-pass fents icache fxset depm first-p nil)
+      (if chg (xav-fxret-fix fents icache fx1 dm1 nil (fx- steps 1)) fx1))))
+
+;; Compute the sound greatest-fixed-point map of user functions in `fents` proven to always return a tagged fixnum.
+(def xav-amir-compute-fxret ((fents list) (icache map)) -> xai-str-set
+  (let ((s0 (xav-fxret-init-set fents (map))))
+    (if (fx= (map-len s0) 0) s0 (xav-fxret-fix fents icache s0 (map) t 32))))
