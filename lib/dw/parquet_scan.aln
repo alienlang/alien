@@ -654,6 +654,27 @@
                         (acc (pvec (pvec c/DwZoneMap)))) -> (pvec (pvec c/DwZoneMap))
     (if (fx>= i n) acc (collect-wk-zms sc pf rgs (fx+ i 1) n (pvec-push acc (cpq/dw-parquet-rg-zones sc pf (pvec-ref rgs i))))))
 
+  ;; Stride-sliced helpers for round-robin DirectGlobPlan worker balance (pairs light left/right boundary RGs!).
+  (def- rr-pvec-i64 ((v (pvec i64)) (i i64) (step i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx>= i n) acc (rr-pvec-i64 v (fx+ i step) step n (pvec-push acc (pvec-ref v i)))))
+
+  (def- rr-bufs-lp ((bufs (vec u8-vec)) (ri i64) (step i64) (n-surv i64) (n-cols i64) (cj i64) (acc (list u8-vec))) -> (vec u8-vec)
+    (cond
+      ((fx>= ri n-surv) (apply vec (reverse acc)))
+      ((fx>= cj n-cols) (rr-bufs-lp bufs (fx+ ri step) step n-surv n-cols 0 acc))
+      (t (rr-bufs-lp bufs ri step n-surv n-cols (fx+ cj 1) (cons (at bufs (fx+ (fx* ri n-cols) cj)) acc)))))
+
+  (def- make-rg-rr-tasks ((sc s/DwSchema) (pf pq/File) (rv (pvec i64)) (cv (pvec i64)) (n-cols i64) (bufs (vec u8-vec))
+                          (w i64) (nw i64) (n-surv i64) (acc (list WkTask))) -> (list WkTask)
+    (if (fx>= w nw) (reverse acc)
+      (let* ((sub-rgs (rr-pvec-i64 rv w nw n-surv (pvec-empty))) (nr (pvec-len sub-rgs)))
+        (if (fx= nr 0) (make-rg-rr-tasks sc pf rv cv n-cols bufs (fx+ w 1) nw n-surv acc)
+          (let ((wt (make-wktask sub-rgs (collect-wk-rows pf sub-rgs 0 nr (i64-vec-make nr 0))
+                                 (collect-wk-chunks pf sub-rgs cv 0 nr 0 n-cols nil)
+                                 (collect-wk-zms sc pf sub-rgs 0 nr (pvec-empty))
+                                 (rr-bufs-lp bufs w nw n-surv n-cols 0 nil))))
+            (make-rg-rr-tasks sc pf rv cv n-cols bufs (fx+ w 1) nw n-surv (cons wt acc)))))))
+
   (def- make-rg-worker-tasks ((sc s/DwSchema) (pf pq/File) (rv (pvec i64)) (cv (pvec i64)) (n-cols i64) (bufs (vec u8-vec))
                               (w i64) (nw i64) (n-surv i64) (acc (list WkTask))) -> (list WkTask)
     (if (fx>= w nw) (reverse acc)
@@ -1452,7 +1473,10 @@
         ((p/PlanHashAgg (p/PlanScan _ _ pp) gcs aggs)
          (if (and (fx= (pvec-len gcs) 0) (av/dw-vec-agg-can-fast-p sc aggs))
            (let* ((dg (match-direct-glob-plan sc pp aggs))
-                  (drs (if (null dg) nil (run-direct-glob-rows w sc dg pos-map n-cols tasks))))
+                  (dtasks (if (and (not (null dg)) (fx> n-surv w) (fx<= n-surv (fxshl w 1)))
+                            (make-rg-rr-tasks sc pf rv cv n-cols bufs 0 w n-surv nil)
+                            tasks))
+                  (drs (if (null dg) nil (run-direct-glob-rows w sc dg pos-map n-cols dtasks))))
              (if (not (null drs))
                (res/Ok drs)
                (let ((wres (if (fx<= w 1)
