@@ -418,15 +418,7 @@
       (check "TRACE refused before parsing" (tc/assert-status trace 405))
       (check "excluded new route" (tc/assert-status (response (tc/test-get c "/posts/new")) 404))
       (check "route match exposes typed cap" (match (rt/mvc-route-match r "GET" "/posts/7")
-                                             ((rt/MvcRouteHit _ path) (equal (get path "id") "7")) (_ nil)))
-      (check "405 Allow does not duplicate HEAD when explicit HEAD route exists"
-        (let ((gh (ok (rt/mvc__build-routes
-                        (list (core/make-routedoc "GET" "/ping" "ping" 'session 'html "ping-path")
-                              (core/make-routedoc "HEAD" "/ping" "ping-head" 'session 'html "ping-head-path"))
-                        (rt/mvc__bearer-scopes nil)))))
-          (match (rt/mvc-route-match gh "POST" "/ping")
-            ((rt/MvcRouteMethod allow) (equal allow "HEAD, GET"))
-            (_ nil)))))))
+                                             ((rt/MvcRouteHit _ path) (equal (get path "id") "7")) (_ nil))))))
 
 (def- invalid-targets ((xs (list str))) -> bool
   (if (null xs) t

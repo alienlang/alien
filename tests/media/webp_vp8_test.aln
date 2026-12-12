@@ -428,9 +428,9 @@
     (fill-yuv-pat (u8-vec-set v i (fxand (fx+ (fx* i mul) add) 255)) (fx+ i 1) n mul add)))
 
 ;; Tests vp8-yuv-to-rgba-nearest across widths ws for a fixed height h (both opaque and with alpha).
-(def- check-nearest-widths ((ws (list i64)) (h i64) (y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (al u8-vec) (emp u8-vec) (acc i64)) -> i64 (!io)
+(def- check-nearest-widths ((ws (list i64)) (h i64) (y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (al u8-vec) (emp u8-vec)) -> i64 (!io)
   (if (null ws)
-    acc
+    0
     (let* ((w (car ws))
            (g0 (vy/vp8-yuv-to-rgba-nearest y-pl u-pl v-pl emp w h 64 32))
            (g1 (vy/vp8-yuv-to-rgba-nearest y-pl u-pl v-pl al w h 64 32))
@@ -438,15 +438,15 @@
                      (check-nearest-all g0 y-pl u-pl v-pl emp nil w h 64 32 0)))
            (ok1 (and (fx= (u8-vec-len g1) (fxshl (fx* w h) 2))
                      (check-nearest-all g1 y-pl u-pl v-pl al t w h 64 32 0))))
-      (check-nearest-widths (cdr ws) h y-pl u-pl v-pl al emp
-        (fx+ acc (check (and ok0 ok1) (cat "vp8-yuv-to-rgba-nearest R4 SIMD parity " (str w) "x" (str h))))))))
+      (fx+ (check (and ok0 ok1) (cat "vp8-yuv-to-rgba-nearest R4 SIMD parity " (str w) "x" (str h)))
+           (check-nearest-widths (cdr ws) h y-pl u-pl v-pl al emp)))))
 
 ;; Tests vp8-yuv-to-rgba-nearest across heights hs.
-(def- check-nearest-heights ((hs (list i64)) (ws (list i64)) (y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (al u8-vec) (emp u8-vec) (acc i64)) -> i64 (!io)
+(def- check-nearest-heights ((hs (list i64)) (ws (list i64)) (y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (al u8-vec) (emp u8-vec)) -> i64 (!io)
   (if (null hs)
-    acc
-    (check-nearest-heights (cdr hs) ws y-pl u-pl v-pl al emp
-      (check-nearest-widths ws (car hs) y-pl u-pl v-pl al emp acc))))
+    0
+    (fx+ (check-nearest-widths ws (car hs) y-pl u-pl v-pl al emp)
+         (check-nearest-heights (cdr hs) ws y-pl u-pl v-pl al emp))))
 
 ;; Clones 7 Boolean state slots from an affine !i64-vec into a fresh !i64-vec using read-only borrows.
 (def- clone-st7 ((st i64-vec) (i i64) (dst !i64-vec)) -> !i64-vec
@@ -454,9 +454,9 @@
 
 ;; Exhaustive step-down sweep verifying bool-get-sign and bool-st-sign! across range 255..128:
 ;; step 0 (range=255, bit=0) transitions to libwebp's rng=256 (bits-1); steps 1..129 (range=254..128) match get_bit(128).
-(def- check-sign-range-sweep ((src str) (bd bd/BoolDec) (st i64-vec) (norm u8-vec) (step i64) (acc i64)) -> i64 (!io)
+(def- check-sign-range-sweep ((src str) (bd bd/BoolDec) (st i64-vec) (norm u8-vec) (step i64)) -> i64 (!io)
   (if (fx>= step 130)
-    acc
+    0
     (let* ((ref (bd/bool-get-bit bd 128 norm))
            (got (bd/bool-get-sign bd 7))
            (ref-n (bd/bool-get-bit (cdr ref) 129 norm))
@@ -479,8 +479,8 @@
            ;; Advance both readers by prob=255 (bit=0 steps range down by 1 from 255 -> 254 -> ... -> 128).
            (nxt-bd (cdr (bd/bool-get-bit bd 255 norm)))
            (nxt-st (bd/bool-st-bit! src (clone-st7 st 0 (i64-vec-make 7 0)) 255 norm)))
-      (check-sign-range-sweep src nxt-bd nxt-st norm (fx+ step 1)
-        (fx+ acc (check ok (cat "VP8GetSigned range sweep step=" (str step))))))))
+      (fx+ (check ok (cat "VP8GetSigned range sweep step=" (str step)))
+           (check-sign-range-sweep src nxt-bd nxt-st norm (fx+ step 1))))))
 
 ;; Regression test: VP8GetSigned range==255 exact upstream libwebp 1.6.0 parity (bit_reader_inl_utils.h:143).
 (def- test-vp8-get-signed-range255 () -> i64 (!io)
@@ -527,7 +527,7 @@
          (zeros (bytes-from-tvec (u8-vec-make 64 0) 0 64))
          (f2 (match (bd/bool-init zeros 0 64)
                ((res/Err _) 1)
-               ((res/Ok b0) (check-sign-range-sweep zeros b0 (bd/bool-st-make 0 64) norm 0 0)))))
+               ((res/Ok b0) (check-sign-range-sweep zeros b0 (bd/bool-st-make 0 64) norm 0)))))
     (fx+ f0 (fx+ f1 f2))))
 
 ;; Group 3: YUV420 -> RGBA odd/even upsampling (3x3, 3x4, 4x3) and R4 SIMD nearest mode parity.
@@ -550,7 +550,7 @@
                      (fx= (u8-vec-len rn33) 36)) "yuv odd/even sizes")
          (fx+ (check (and (fx= (u8-vec-ref r33 3) 255) (fx= (u8-vec-ref r33 35) 255)
                           (not (fx= (u8-vec-ref r33 0) (u8-vec-ref r33 24)))) "yuv 3x3 bottom row distinct")
-              (check-nearest-heights hs ws yp up vp ap emp 0)))))
+              (check-nearest-heights hs ws yp up vp ap emp)))))
 
 ;; Group 4: VP8X, ALPH (raw, preproc=1, preproc=2/3 reject, comp=2/3 reject, VP8L), key-frame bypass,
 ;; copy-on-yield snapshot, single-frame animated decode, and H1 media_decode integration.

@@ -473,8 +473,8 @@ func xaGtypJoinStrs(d1 any, d2 any) any {
 		return xaGtypNumJoinBase(s1, s2)
 	} else if ((alEqual(s1, "pair") && alEqual(s2, "list")) || (alEqual(s2, "pair") && alEqual(s1, "list"))) {
 		return "list"
-	} else if ((alEqual(s1, "vec") && alTruthy(xaTypIsStructP(s2)) && (xaTrdynCtyName(s2) == nil)) ||
-		(alEqual(s2, "vec") && alTruthy(xaTypIsStructP(s1)) && (xaTrdynCtyName(s1) == nil))) {
+	} else if ((alEqual(s1, "vec") && alTruthy(xaTypIsStructP(s2))) ||
+		(alEqual(s2, "vec") && alTruthy(xaTypIsStructP(s1)))) {
 		return "vec"
 	} else {
 		return nil

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 210 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -187,13 +187,6 @@ template <typename T> inline bool al_is_null(const T& x) {
   else if constexpr (requires { x.has_value(); }) return !x.has_value();
   else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
   else { (void)x; return false; }
-}
-template <typename T> inline bool al_list_empty(const T& x) {
-  using D = std::decay_t<T>;
-  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);
-  else if constexpr (!std::is_same_v<D, std::string> &&
-                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();
-  else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
@@ -458,16 +451,14 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_rt_s_atomic_form(auto x, auto env, auto fs);
 [[nodiscard]] AlVal xa_air_rt_s_mmio_form(auto x, auto env, auto fs, auto write_p);
 [[nodiscard]] AlVal xa_air_rt_s_stmt(auto x, auto env, auto fs, auto brk);
-[[nodiscard]] AlVal xa_air_rt_s_bl_cond_p(auto c, auto env);
 [[nodiscard]] AlVal xa_air_rt_s_bl_fold(auto op, auto acc, auto xs);
 [[nodiscard]] AlVal xa_air_rt_s_bl_bits_args(auto xs, auto pol, auto env, auto fs, auto acc);
 [[nodiscard]] AlVal xa_air_rt_s_bl_if(auto c, auto a, auto b, auto env, auto fs);
 [[nodiscard]] AlVal xa_air_rt_s_bl_ret_pair(auto xs, auto env);
 [[nodiscard]] AlVal xa_air_rt_s_fold_and(auto c, auto env, auto fs);
 [[nodiscard]] AlVal xa_air_rt_s_fold_and_loop(auto xs, auto env, auto fs, auto acc);
+[[nodiscard]] AlVal xa_air_rt_s_lens_test_loop(auto lens, auto acc);
 [[nodiscard]] AlVal xa_air_rt_s_inv_args(auto xs, auto assigned, auto pfx, auto st, auto acc);
-[[nodiscard]] AlVal xa_air_rt_s_split_last(auto xs, auto acc);
-[[nodiscard]] AlVal xa_air_rt_s_binds_sym_p(auto bs, auto v);
 [[nodiscard]] AlVal xa_air_rt_s_tag_form(auto xs, int64_t keep, auto acc);
 [[nodiscard]] AlVal xa_air_rt_s_push_tagged_rev(auto rxs, auto rest);
 [[nodiscard]] AlVal xa_air_rt_s_push_binds_rev(auto rbs, auto rest);
@@ -483,7 +474,6 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_rt_s_fold_or_loop(auto cs, auto env, auto fs, auto acc);
 [[nodiscard]] AlVal xa_air_rt_s_emit_if_fused(auto c, auto then_s, auto else_s, auto has_else);
 [[nodiscard]] AlVal xa_air_rt_s_has_continue_p(auto wl);
-[[nodiscard]] AlVal xa_air_rt_s_sym_eq_p(auto a, auto b, auto fs);
 [[nodiscard]] AlVal xa_air_rt_s_emit_versioned(auto lens, auto slow, auto fast, auto fs, auto depth, auto assigned);
 [[nodiscard]] AlVal xa_air_rt_s_isa_expr_p(auto op);
 [[nodiscard]] AlVal xa_air_rt_s_isa_stmt_p(auto op);
@@ -1280,45 +1270,9 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// Returns `(list v)` if `while` form `f` has a constant-bound `(while (<|<= v HI) ... (set! v (+ v STEP)))` shape.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_const_loop_var(auto f) {
-  const auto c = al_nth(int64_t{1}, f);
-  const auto body = al_tail(al_tail(f));
-  if (al_truthy(xa_air_rt_s_form_p(c, int64_t{3})) &&
-    (al_eq(al_head(c), al_sym("<")) || al_eq(al_head(c), al_sym("<="))) &&
-    al_is_sym(al_nth(int64_t{1}, c)) &&
-    al_is_pair(body) &&
-    al_is_pair(al_tail(body)) &&
-    al_truthy([&]() -> AlVal {
-      const auto hi = al_nth(int64_t{2}, c);
-      return ((al_is_int(hi) && (!al_is_f64(hi))) ||
-        (al_is_pair(hi) &&
-          (al_eq(al_head(hi), al_sym("sizeof")) || al_eq(al_head(hi), al_sym("offsetof")))));
-    }())) {
-    const auto v = al_nth(int64_t{1}, c);
-    const auto last = al_tail(xa_air_rt_s_split_last(body, nullptr));
-    if (al_truthy(xa_air_rt_s_form_p(last, int64_t{3})) &&
-      al_eq(al_head(last), al_sym("set!")) &&
-      al_eq(al_nth(int64_t{1}, last), v) &&
-      al_truthy(xa_air_rt_s_form_p(al_nth(int64_t{2}, last), int64_t{3})) &&
-      al_eq(al_head(al_nth(int64_t{2}, last)), al_sym("+")) &&
-      al_eq(al_nth(int64_t{1}, al_nth(int64_t{2}, last)), v) &&
-      al_is_int(al_nth(int64_t{2}, al_nth(int64_t{2}, last))) &&
-      (!(al_is_f64(al_nth(int64_t{2}, al_nth(int64_t{2}, last))))) &&
-      (al_nth(int64_t{2}, al_nth(int64_t{2}, last)) >= int64_t{1})) {
-      return al_list(v);
-    } else {
-      return nullptr;
-    }
-  } else {
-    return nullptr;
-  }
-}
-
 /// One relevance pass over a worklist of source forms: index operands of slice/field loads and stores are relevant;
 /// relevance flows both ways across assignments and bindings and to every symbol of a comparison that mentions a
-/// relevant one, plus counters of constant-bound loops eligible for unrolling. Returns (changed . rel).
+/// relevant one. Returns (changed . rel).
 [[nodiscard]] AlVal xa_air_rt_s_rel_pass(auto stk, auto rel, auto changed) {
   if (al_is_null(stk)) {
     return al_cons(changed, rel);
@@ -1371,13 +1325,6 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
           return xa_air_rt_s_rel_flow(al_nth(int64_t{1}, f), al_nth(int64_t{2}, f), rel, changed);
         } else if ((al_eq(op, al_sym("let")) || al_eq(op, al_sym("let*"))) && (n >= int64_t{2})) {
           return xa_air_rt_s_rel_binds(al_nth(int64_t{1}, f), rel, changed);
-        } else if (al_eq(op, al_sym("while")) && (n >= int64_t{3})) {
-          const auto cv = xa_air_rt_s_const_loop_var(f);
-          if (al_is_null(cv)) {
-            return al_cons(changed, rel);
-          } else {
-            return xa_air_rt_s_rel_add(cv, rel, changed);
-          }
         } else if ((n == int64_t{3}) &&
           al_truthy(xa_air_rt_in_list_p(
             op,
@@ -1704,13 +1651,10 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     const auto strict = (al_eq(op, al_sym("u<")) ? int64_t{-1} : int64_t{0});
     if (al_truthy(pol) && al_truthy(xa_air_rt_s_nonneg_p(fs_2, lb))) {
       return xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, z, la, int64_t{0}), la, lb, strict);
-    } else if ((!al_truthy(pol)) && al_truthy(xa_air_rt_s_nonneg_p(fs_2, la))) {
-      return xa_air_rt_s_fact_lin(
-        xa_air_rt_s_fact_lin(fs_2, z, lb, int64_t{0}),
-        lb,
-        la,
-        (int64_t{-1} - strict)
-      );
+    } else if ((!al_truthy(pol)) &&
+      al_truthy(xa_air_rt_s_nonneg_p(fs_2, la)) &&
+      al_truthy(xa_air_rt_s_nonneg_p(fs_2, lb))) {
+      return xa_air_rt_s_fact_lin(fs_2, lb, la, (int64_t{-1} - strict));
     } else {
       return fs_2;
     }
@@ -2438,24 +2382,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         env,
         xa_air_rt_s_cond_facts(al_nth(int64_t{1}, x), nullptr, env, fs)
       );
-      return al_cons(al_sym("i64"), [&]() -> AlVal {
-        if ((!(al_is_null(xa_sb_get("xa-s-fns", env)))) &&
-          al_truthy(xa_air_rt_s_bl_cond_p(al_nth(int64_t{1}, x), env)) &&
-          ((al_truthy(xa_air_rt_s_form_p(al_nth(int64_t{2}, x), int64_t{3})) &&
-              al_eq(al_head(al_nth(int64_t{2}, x)), al_sym("-")) &&
-              al_equal(al_nth(int64_t{1}, al_nth(int64_t{2}, x)), int64_t{0}) &&
-              al_is_sym(al_nth(int64_t{3}, x)) &&
-              al_eq(al_nth(int64_t{2}, al_nth(int64_t{2}, x)), al_nth(int64_t{3}, x))) ||
-            (al_truthy(xa_air_rt_s_form_p(al_nth(int64_t{3}, x), int64_t{3})) &&
-              al_eq(al_head(al_nth(int64_t{3}, x)), al_sym("-")) &&
-              al_equal(al_nth(int64_t{1}, al_nth(int64_t{3}, x)), int64_t{0}) &&
-              al_is_sym(al_nth(int64_t{2}, x)) &&
-              al_eq(al_nth(int64_t{2}, al_nth(int64_t{3}, x)), al_nth(int64_t{2}, x))))) {
-          return al_list(al_sym("select"), c, a, b);
-        } else {
-          return xa_air_rt_s_if_value(c, a, b);
-        }
-      }());
+      return al_cons(al_sym("i64"), xa_air_rt_s_if_value(c, a, b));
     } else if ((al_eq(op, al_sym("and")) || al_eq(op, al_sym("or"))) && (xa_list_len(x) >= int64_t{2})) {
       return al_cons(al_sym("bool"), al_cons(op, xa_air_rt_s_bool_args(al_tail(x), al_eq(op, al_sym("and")), env, fs, nullptr)));
     } else if (al_eq(op, al_sym("not")) && al_truthy(xa_air_rt_s_form_p(x, int64_t{2}))) {
@@ -3204,96 +3131,15 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   );
 }
 
-/// Returns `(i-sym k bound-form bound-atom)` when `c` is `(<=|< (+ i K) bound)` (or `(+ K i)`) with `1 <= K <= 4096`
-/// and loop-invariant `i64` `bound` (local symbol or `(len s)`), else `nil`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_match_add_cmp(auto c, auto env, auto assigned) {
-  if (!(al_truthy(xa_air_rt_s_form_p(c, int64_t{3})) &&
-    (al_eq(al_head(c), al_sym("<=")) || al_eq(al_head(c), al_sym("<"))) &&
-    al_truthy(xa_air_rt_s_form_p(al_nth(int64_t{1}, c), int64_t{3})) &&
-    al_eq(al_head(al_nth(int64_t{1}, c)), al_sym("+")))) {
-    return nullptr;
-  } else {
-    const auto lhs = al_nth(int64_t{1}, c);
-    const auto rhs = al_nth(int64_t{2}, c);
-    const auto a = al_nth(int64_t{1}, lhs);
-    const auto b = al_nth(int64_t{2}, lhs);
-    const auto ik = [&]() -> AlVal {
-      if (al_is_sym(a) &&
-        al_eq(xa_air_rt_s_binding(a, env), al_sym("i64")) &&
-        al_is_int(b) &&
-        (!al_is_f64(b)) &&
-        (b >= int64_t{1}) &&
-        (b <= int64_t{4096})) {
-        return al_cons(a, b);
-      } else if (al_is_sym(b) &&
-        al_eq(xa_air_rt_s_binding(b, env), al_sym("i64")) &&
-        al_is_int(a) &&
-        (!al_is_f64(a)) &&
-        (a >= int64_t{1}) &&
-        (a <= int64_t{4096})) {
-        return al_cons(b, a);
-      } else {
-        return nullptr;
-      }
-    }();
-    if (al_is_null(ik)) {
-      return nullptr;
-    } else {
-      const auto bat = [&]() -> AlVal {
-        if (al_is_sym(rhs) &&
-          al_eq(xa_air_rt_s_binding(rhs, env), al_sym("i64")) &&
-          (!(al_truthy(xa_air_rt_in_list_p(al_str(rhs), assigned))))) {
-          return al_str(rhs);
-        } else if (al_truthy(xa_air_rt_s_form_p(rhs, int64_t{2})) &&
-          al_eq(al_head(rhs), al_sym("len")) &&
-          al_is_sym(al_nth(int64_t{1}, rhs))) {
-          const auto e = xa_sb_get(al_str(al_nth(int64_t{1}, rhs)), env);
-          if ((!al_is_null(e)) && al_is_pair(al_tail(e))) {
-            return al_str(al_nth(int64_t{1}, al_tail(e)));
-          } else {
-            return nullptr;
-          }
-        } else {
-          return nullptr;
-        }
-      }();
-      if (al_is_null(bat)) {
-        return nullptr;
-      } else {
-        return al_list(al_head(ik), al_tail(ik), rhs, bat);
-      }
-    }
-  }
-}
-
-/// Rewrites `(<=|< (+ i K) bound)` to `(<=|< i (- bound K))` when `fs` proves neither `i + K` nor `bound - K` wraps.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_rewrite_add_cmp(auto c, auto env, auto fs, auto assigned) {
-  const auto m = xa_air_rt_s_match_add_cmp(c, env, assigned);
-  if ((!al_is_null(m)) &&
-    al_truthy(xa_air_rt_s_room_p(fs, al_str(al_nth(int64_t{0}, m)), al_nth(int64_t{1}, m))) &&
-    al_truthy(xa_air_rt_s_room_p(fs, al_nth(int64_t{3}, m), (int64_t{0} - al_nth(int64_t{1}, m))))) {
-    return al_list(
-      al_head(c),
-      al_nth(int64_t{0}, m),
-      al_list(al_sym("-"), al_nth(int64_t{2}, m), al_nth(int64_t{1}, m))
-    );
-  } else {
-    return c;
-  }
-}
-
 /// Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
-[[nodiscard]] AlVal xa_air_rt_s_while_fix(auto x, auto env, auto base, auto cands, auto brk, auto assigned) {
+[[nodiscard]] AlVal xa_air_rt_s_while_fix(auto x, auto env, auto base, auto cands, auto brk) {
   const auto head = xa_air_rt_s_fact_add_all(base, cands);
-  const auto c0 = xa_air_rt_s_rewrite_add_cmp(
+  const auto c = xa_air_rt_s_expr(
     xa_air_rt_s_fold_and(al_nth(int64_t{1}, x), env, head),
+    al_sym("bool"),
     env,
-    head,
-    assigned
+    head
   );
-  const auto c = xa_air_rt_s_expr(c0, al_sym("bool"), env, head);
   const auto r = xa_air_rt_s_stmts(
     al_tail(al_tail(x)),
     env,
@@ -3304,7 +3150,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   );
   const auto kept = al_if(al_truthy(al_nth(int64_t{2}, r)), [&]() { return cands; }, [&]() { return xa_air_rt_s_provable(al_nth(int64_t{1}, r), cands, nullptr); });
   if (xa_list_len(kept) < xa_list_len(cands)) {
-    return xa_air_rt_s_while_fix(x, env, base, kept, brk, assigned);
+    return xa_air_rt_s_while_fix(x, env, base, kept, brk);
   } else {
     return al_list(
       al_cons(al_sym("while"), al_cons(c, al_nth(int64_t{0}, r))),
@@ -3897,30 +3743,16 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// Branch-free `(if c a b)` for eager `c`: handles `{0, 2^k}` on all leaves, and `{-1, 1}` / 3-way `(-1, 1, 0)` on module leaves.
+/// Branch-free `(if c a b)` for integer literals a/b with one of them 0 and the other 1 or a power of two, when c is
+/// eager (xa-air-rt-s-bl-cond-p); nil otherwise.
 [[nodiscard]] AlVal xa_air_rt_s_bl_if(auto c, auto a, auto b, auto env, auto fs) {
-  if (!(al_truthy(xa_air_rt_s_bl_cond_p(c, env)))) {
+  if (!(al_truthy(xa_air_rt_s_i64_lit_p(a)) &&
+    al_truthy(xa_air_rt_s_i64_lit_p(b)) &&
+    ((a == int64_t{0}) || (b == int64_t{0})) &&
+    (!(a == b)) &&
+    al_truthy(xa_air_rt_s_bl_cond_p(c, env)))) {
     return nullptr;
-  } else if ((!(al_is_null(xa_sb_get("xa-s-fns", env)))) &&
-    al_equal(a, int64_t{-1}) &&
-    al_truthy(xa_air_rt_s_form_p(c, int64_t{3})) &&
-    al_eq(al_head(c), al_sym("<")) &&
-    al_truthy(xa_air_rt_s_form_p(b, int64_t{4})) &&
-    al_eq(al_head(b), al_sym("if")) &&
-    al_equal(al_nth(int64_t{2}, b), int64_t{1}) &&
-    al_equal(al_nth(int64_t{3}, b), int64_t{0}) &&
-    al_truthy(xa_air_rt_s_form_p(al_nth(int64_t{1}, b), int64_t{3})) &&
-    al_eq(al_head(al_nth(int64_t{1}, b)), al_sym(">")) &&
-    al_equal(al_nth(int64_t{1}, c), al_nth(int64_t{1}, al_nth(int64_t{1}, b))) &&
-    al_equal(al_nth(int64_t{2}, c), al_nth(int64_t{2}, al_nth(int64_t{1}, b)))) {
-    return al_list(
-      al_sym("-"),
-      xa_air_rt_s_bl_bits(al_nth(int64_t{1}, b), true, env, fs),
-      xa_air_rt_s_bl_bits(c, true, env, fs)
-    );
-  } else if (!(al_truthy(xa_air_rt_s_i64_lit_p(a)) && al_truthy(xa_air_rt_s_i64_lit_p(b)) && (!(a == b)))) {
-    return nullptr;
-  } else if ((a == int64_t{0}) || (b == int64_t{0})) {
+  } else {
     const auto pol = (!(a == int64_t{0}));
     const auto bit = al_if(al_truthy(pol), [&]() { return a; }, [&]() { return b; });
     const auto k = xa_air_opt_u64_pow2_exp(xa_air_opt_u64_wrap(bit));
@@ -3931,15 +3763,6 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     } else {
       return nullptr;
     }
-  } else if ((!(al_is_null(xa_sb_get("xa-s-fns", env)))) &&
-    (((a == int64_t{-1}) && (b == int64_t{1})) || ((a == int64_t{1}) && (b == int64_t{-1})))) {
-    return al_list(
-      al_sym("-"),
-      al_list(al_sym("shl"), xa_air_rt_s_bl_bits(c, (a == int64_t{1}), env, fs), int64_t{1}),
-      int64_t{1}
-    );
-  } else {
-    return nullptr;
   }
 }
 
@@ -4059,30 +3882,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// True when `sym` is proven equal to any symbol in `xs` under bounds facts `fs`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_sym_eq_any_p(auto sym, auto xs, auto fs) {
-  if (al_is_null(xs)) {
-    return nullptr;
-  } else if (al_truthy(xa_air_rt_s_sym_eq_p(sym, al_head(xs), fs))) {
-    return true;
-  } else {
-    return xa_air_rt_s_sym_eq_any_p(sym, al_tail(xs), fs);
-  }
-}
-
-/// True when atom `nm` is already proven to lie in `[0, 2^62 - 1]` under `fs`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_len_in_range_p(auto fs, auto nm) {
-  return al_and(
-    xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), nm, int64_t{0}),
-    [&]() -> AlVal {
-      return xa_air_rt_s_prove(fs, nm, xa_air_rt_s_zero(), int64_t{4611686018427387903LL});
-    }
-  );
-}
-
-/// Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove in `[0, 2^62 - 1]`.
+/// Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove nonnegative.
 [[nodiscard]] AlVal xa_air_rt_s_loop_lens(auto syms, auto env, auto fs, auto acc) {
   if (al_is_null(syms)) {
     return acc;
@@ -4095,8 +3895,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       fs,
       [&]() -> AlVal {
         if (al_is_null(ln) ||
-          al_truthy(xa_air_rt_s_sym_eq_any_p(ln, acc, fs)) ||
-          al_truthy(xa_air_rt_s_len_in_range_p(fs, al_str(ln)))) {
+          al_truthy(xa_air_rt_in_list_p(ln, acc)) ||
+          al_truthy(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), al_str(ln), int64_t{0}))) {
           return acc;
         } else {
           return al_cons(ln, acc);
@@ -4106,179 +3906,37 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// Also appends loop-invariant `bound` symbol of `(<=|< (+ i K) bound)` to `lens` when not proven in `[0, 2^62 - 1]`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_add_cond_bound(auto c, auto env, auto fs, auto assigned, auto lens) {
-  const auto m = xa_air_rt_s_match_add_cmp(c, env, assigned);
-  if ((!al_is_null(m)) &&
-    al_is_sym(al_nth(int64_t{2}, m)) &&
-    (!(al_truthy(xa_air_rt_s_sym_eq_any_p(al_nth(int64_t{2}, m), lens, fs)))) &&
-    (!(al_truthy(xa_air_rt_s_len_in_range_p(fs, al_nth(int64_t{3}, m)))))) {
-    return al_cons(al_nth(int64_t{2}, m), lens);
-  } else {
-    return lens;
-  }
-}
-
-/// Adds `0 <= s <= 2^62 - 1` (`4611686018427387903`) for every symbol in `lens` to `fs`.
+/// Adds `len >= 0` for every length atom in lens to fs.
 [[nodiscard]] AlVal xa_air_rt_s_nonneg_lens(auto lens, auto fs) {
   if (al_is_null(lens)) {
     return fs;
   } else {
-    const auto nm = al_str(al_head(lens));
-    const auto z = xa_air_rt_s_zero();
-    const auto fs1 = xa_air_rt_s_fact_add(fs, z, nm, int64_t{0});
-    const auto fs2 = xa_air_rt_s_fact_add(fs1, nm, z, int64_t{4611686018427387903LL});
-    return xa_air_rt_s_nonneg_lens(al_tail(lens), fs2);
+    return xa_air_rt_s_nonneg_lens(
+      al_tail(lens),
+      xa_air_rt_s_fact_add(fs, xa_air_rt_s_zero(), al_str(al_head(lens)), int64_t{0})
+    );
   }
 }
 
-/// Folds a non-empty symbol list into nested routine-DSL bitwise `(or ...)` expressions.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_or_syms(auto xs, auto acc) {
-  if (al_is_null(xs)) {
-    return acc;
-  } else {
-    return xa_air_rt_s_or_syms(al_tail(xs), al_list(al_sym("or"), acc, al_head(xs)));
-  }
-}
-
-/// Routine-DSL test that some symbol in `lens` lies outside `[0, 2^62 - 1]` (`(!= (shr (or l1 ...) 62) 0)`).
+/// Routine-DSL test that some length in lens is negative (the slow copy's branch, so the fast copy falls through).
 [[nodiscard]] AlVal xa_air_rt_s_lens_test(auto lens) {
-  return al_list(
-    al_sym("!="),
-    al_list(al_sym("shr"), xa_air_rt_s_or_syms(al_tail(lens), al_head(lens)), int64_t{62}),
-    int64_t{0}
-  );
-}
-
-/// True when `rhs` is `(+ v step)` or `(+ step v)` matching `k` (`k == 0` accepts any literal `1..4096`; `k > 0` requires exact `k`).
-// local
-[[nodiscard]] AlVal xa_air_rt_s_step_rhs_p(auto v, auto rhs, auto k) {
-  return al_and(
-    xa_air_rt_s_form_p(rhs, int64_t{3}),
-    [&]() -> AlVal {
-      return al_and(
-        al_eq(al_head(rhs), al_sym("+")),
-        [&]() -> AlVal {
-          return [&]() -> AlVal {
-            const auto c = [&]() -> AlVal {
-              if (al_eq(al_nth(int64_t{1}, rhs), v)) {
-                return al_nth(int64_t{2}, rhs);
-              } else if (al_eq(al_nth(int64_t{2}, rhs), v)) {
-                return al_nth(int64_t{1}, rhs);
-              } else {
-                return nullptr;
-              }
-            }();
-            return al_and(
-              al_is_int(c),
-              [&]() -> AlVal {
-                return al_and(
-                  (!al_is_f64(c)),
-                  [&]() -> AlVal {
-                    return ((k == int64_t{0}) ? ((c >= int64_t{1}) && (c <= int64_t{4096})) : al_equal(c, k));
-                  }
-                );
-              }
-            );
-          }();
-        }
-      );
-    }
-  );
-}
-
-/// Worklist check: returns `t` when `v` has >= 1 `set!` in `stk` and every `set!` matches `xa-air-rt-s-step-rhs-p` with `k`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_step_walk(auto stk, auto v, auto k, auto seen) {
-  if (al_is_null(stk)) {
-    return seen;
-  } else if (!al_is_pair(al_head(stk))) {
-    return xa_air_rt_s_step_walk(al_tail(stk), v, k, seen);
+  if (al_is_null(al_tail(lens))) {
+    return al_list(al_sym("<"), al_head(lens), int64_t{0});
   } else {
-    const auto f = al_head(stk);
-    if (al_eq(al_head(f), al_sym("set!")) &&
-      al_is_pair(al_tail(f)) &&
-      al_eq(al_nth(int64_t{1}, f), v)) {
-      if (al_truthy(xa_air_rt_s_form_p(f, int64_t{3})) &&
-        al_truthy(xa_air_rt_s_step_rhs_p(v, al_nth(int64_t{2}, f), k))) {
-        return xa_air_rt_s_step_walk(al_tail(stk), v, k, true);
-      } else {
-        return nullptr;
-      }
-    } else if ((al_eq(al_head(f), al_sym("let")) || al_eq(al_head(f), al_sym("let*"))) &&
-      al_is_pair(al_tail(f)) &&
-      al_truthy(xa_air_rt_s_binds_sym_p(al_nth(int64_t{1}, f), v))) {
-      return nullptr;
-    } else {
-      return xa_air_rt_s_step_walk(
-        al_cons(al_head(f), al_cons(al_tail(f), al_tail(stk))),
-        v,
-        k,
-        seen
-      );
-    }
+    return al_cons(al_sym("or"), xa_air_rt_s_lens_test_loop(lens, nullptr));
   }
 }
 
-/// Collects relevant monotonically-incremented `i64` IVs in `assigned` not yet proven `>= 0` in `fs`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_mono_ivs(auto assigned, auto body, auto env, auto fs, auto acc) {
-  if (al_is_null(assigned)) {
+/// Collects `(< len 0)` for each length in lens.
+[[nodiscard]] AlVal xa_air_rt_s_lens_test_loop(auto lens, auto acc) {
+  if (al_is_null(lens)) {
     return al_reverse(acc);
   } else {
-    const auto nm = al_head(assigned);
-    const auto sym = al_sym(nm);
-    const auto e = xa_sb_get(nm, env);
-    const auto ok = al_and(
-      (!al_is_null(e)),
-      [&]() -> AlVal {
-        return al_and(
-          al_eq(al_tail(e), al_sym("i64")),
-          [&]() -> AlVal {
-            return al_and(
-              xa_air_rt_s_rel_p(nm, env),
-              [&]() -> AlVal {
-                return al_and(
-                  (!(al_truthy(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), nm, int64_t{0})))),
-                  [&]() -> AlVal {
-                    return xa_air_rt_s_step_walk(body, sym, int64_t{0}, nullptr);
-                  }
-                );
-              }
-            );
-          }
-        );
-      }
-    );
-    return xa_air_rt_s_mono_ivs(
-      al_tail(assigned),
-      body,
-      env,
-      fs,
-      al_if(al_truthy(ok), [&]() { return al_cons(sym, acc); }, [&]() { return acc; })
+    return xa_air_rt_s_lens_test_loop(
+      al_tail(lens),
+      al_cons(al_list(al_sym("<"), al_head(lens), int64_t{0}), acc)
     );
   }
-}
-
-/// Adds `0 <= v` for each IV symbol in `ivs` to `fs`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_nonneg_ivs(auto ivs, auto fs) {
-  if (al_is_null(ivs)) {
-    return fs;
-  } else {
-    return xa_air_rt_s_nonneg_ivs(
-      al_tail(ivs),
-      xa_air_rt_s_fact_add(fs, xa_air_rt_s_zero(), al_str(al_head(ivs)), int64_t{0})
-    );
-  }
-}
-
-/// Routine-DSL test that some IV in `ivs` is negative (`(< (or v1 ...) 0)`).
-// local
-[[nodiscard]] AlVal xa_air_rt_s_ivs_test(auto ivs) {
-  return al_list(al_sym("<"), xa_air_rt_s_or_syms(al_tail(ivs), al_head(ivs)), int64_t{0});
 }
 
 /// True when x is an integer literal or a symbol the loop never assigns (names in assigned).
@@ -4536,14 +4194,10 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
             al_sym("load-u16"),
             al_sym("load-u32"),
             al_sym("load-u64"),
-            al_sym("put!"),
+            al_sym("put-u8!"),
             al_sym("put-u16!"),
             al_sym("put-u32!"),
-            al_sym("put-u64!"),
-            al_sym("atomic-load-acq-u64"),
-            al_sym("atomic-store-rel-u64!"),
-            al_sym("atomic-xadd-u64!"),
-            al_sym("atomic-cas-u64!")
+            al_sym("put-u64!")
           )
         )) &&
         al_is_pair(al_tail(f)) &&
@@ -4582,14 +4236,10 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       al_sym("load-u16"),
       al_sym("load-u32"),
       al_sym("load-u64"),
-      al_sym("put!"),
+      al_sym("put-u8!"),
       al_sym("put-u16!"),
       al_sym("put-u32!"),
-      al_sym("put-u64!"),
-      al_sym("atomic-load-acq-u64"),
-      al_sym("atomic-store-rel-u64!"),
-      al_sym("atomic-xadd-u64!"),
-      al_sym("atomic-cas-u64!")
+      al_sym("put-u64!")
     )
   ))) {
     return int64_t{2};
@@ -4628,7 +4278,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
+/// Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
 // local
 [[nodiscard]] AlVal xa_air_rt_s_push_binds(auto binds, auto rest) {
   return xa_air_rt_s_push_binds_rev(
@@ -4648,11 +4298,10 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       al_tail(rbs),
       [&]() -> AlVal {
         if (al_is_pair(b) && al_is_pair(al_tail(b))) {
-          const auto n = xa_list_len(b);
           return xa_air_rt_s_push_form(
             b,
-            ((n >= int64_t{3}) ? int64_t{2} : int64_t{1}),
-            al_cons(al_cons(al_sym("up"), n), rest)
+            int64_t{1},
+            al_cons(al_cons(al_sym("up"), xa_list_len(b)), rest)
           );
         } else {
           return al_cons(al_cons(al_sym("lit"), b), rest);
@@ -4733,215 +4382,6 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// Computes `f^n(u)` over GF(2) where `f(x) = (x >> 1) ^ (if (x & 1) == 1 then c else 0)` for non-negative `u, c`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_gf2_pow(auto u, auto c, int64_t n) {
-  if (n <= int64_t{0}) {
-    return u;
-  } else {
-    const auto odd = (al_mod(u, int64_t{2}) == int64_t{1});
-    const auto h = al_div(u, int64_t{2});
-    return xa_air_rt_s_gf2_pow(
-      al_if(al_truthy(odd), [&]() { return (h ^ c); }, [&]() { return h; }),
-      c,
-      al_fx_sub(n, int64_t{1})
-    );
-  }
-}
-
-/// Builds the list of bit-masked GF(2) terms `(bit-and (sar (shl acc (63 - b)) 63) f^n(2^b))` for `b = 0..n-1`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_gf2_terms(auto acc, auto c, int64_t b, int64_t n, auto out) {
-  if (b >= n) {
-    return al_reverse(out);
-  } else {
-    const auto mb = xa_air_rt_s_gf2_pow(xa_air_opt_pow2_val(b, int64_t{1}), c, n);
-    const auto term = [&]() -> AlVal {
-      if (mb == int64_t{0}) {
-        return nullptr;
-      } else {
-        return al_list(
-          al_sym("bit-and"),
-          al_list(
-            al_sym("sar"),
-            al_list(al_sym("shl"), acc, al_fx_sub(int64_t{63}, b)),
-            int64_t{63}
-          ),
-          mb
-        );
-      }
-    }();
-    return xa_air_rt_s_gf2_terms(
-      acc,
-      c,
-      al_fx_add(b, int64_t{1}),
-      n,
-      al_if(al_list_empty(term), [&]() { return out; }, [&]() { return al_cons(term, out); })
-    );
-  }
-}
-
-/// Folds expression list `xs` into a left-associative `bit-xor` chain onto `acc`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_xor_chain(auto xs, auto acc) {
-  if (al_is_null(xs)) {
-    return acc;
-  } else {
-    return xa_air_rt_s_xor_chain(al_tail(xs), al_list(al_sym("bit-xor"), acc, al_head(xs)));
-  }
-}
-
-/// Splits `xs` into alternating even/odd lists `(evens . odds)` for low-register 2-accumulator XOR reduction.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_split_eo(auto xs, auto ev, auto od) {
-  if (al_is_null(xs)) {
-    return al_cons(al_reverse(ev), al_reverse(od));
-  } else if (al_is_null(al_tail(xs))) {
-    return al_cons(al_reverse(al_cons(al_head(xs), ev)), al_reverse(od));
-  } else {
-    return xa_air_rt_s_split_eo(
-      al_tail(al_tail(xs)),
-      al_cons(al_head(xs), ev),
-      al_cons(al_nth(int64_t{1}, xs), od)
-    );
-  }
-}
-
-/// Reduces `xs` into a 2-accumulator `bit-xor` tree (halves serial depth while keeping at most 2 live temps).
-// local
-[[nodiscard]] AlVal xa_air_rt_s_xor_tree(auto xs) {
-  const auto sp = xa_air_rt_s_split_eo(xs, nullptr, nullptr);
-  const auto ev = al_head(sp);
-  const auto od = al_tail(sp);
-  if (al_is_null(od)) {
-    return xa_air_rt_s_xor_chain(al_tail(ev), al_head(ev));
-  } else {
-    return al_list(
-      al_sym("bit-xor"),
-      xa_air_rt_s_xor_chain(al_tail(ev), al_head(ev)),
-      xa_air_rt_s_xor_chain(al_tail(od), al_head(od))
-    );
-  }
-}
-
-/// True when `e` matches `(- 0 (bit-and acc 1))` or `(- 0 (bit-and 1 acc))`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_bit0_mask_p(auto e, auto acc) {
-  return al_and(
-    xa_air_rt_s_form_p(e, int64_t{3}),
-    [&]() -> AlVal {
-      return al_and(
-        al_eq(al_head(e), al_sym("-")),
-        [&]() -> AlVal {
-          return al_and(
-            al_equal(al_nth(int64_t{1}, e), int64_t{0}),
-            [&]() -> AlVal {
-              return al_and(
-                xa_air_rt_s_form_p(al_nth(int64_t{2}, e), int64_t{3}),
-                [&]() -> AlVal {
-                  return (al_eq(al_head(al_nth(int64_t{2}, e)), al_sym("bit-and")) &&
-                    ((al_eq(al_nth(int64_t{1}, al_nth(int64_t{2}, e)), acc) &&
-                        al_equal(al_nth(int64_t{2}, al_nth(int64_t{2}, e)), int64_t{1})) ||
-                      (al_equal(al_nth(int64_t{1}, al_nth(int64_t{2}, e)), int64_t{1}) &&
-                        al_eq(al_nth(int64_t{2}, al_nth(int64_t{2}, e)), acc))));
-                }
-              );
-            }
-          );
-        }
-      );
-    }
-  );
-}
-
-/// Matches `(bit-and C (- 0 (bit-and acc 1)))` (either operand order) for non-negative constant `C < 2^60`; returns `C` or `nil`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_lfsr_poly(auto e, auto acc) {
-  if (!(al_truthy(xa_air_rt_s_form_p(e, int64_t{3})) && al_eq(al_head(e), al_sym("bit-and")))) {
-    return nullptr;
-  } else {
-    const auto a = al_nth(int64_t{1}, e);
-    const auto b = al_nth(int64_t{2}, e);
-    if (al_is_int(a) &&
-      (!al_is_f64(a)) &&
-      (a >= int64_t{1}) &&
-      (a <= int64_t{1152921504606846975LL}) &&
-      al_truthy(xa_air_rt_s_bit0_mask_p(b, acc))) {
-      return a;
-    } else if (al_is_int(b) &&
-      (!al_is_f64(b)) &&
-      (b >= int64_t{1}) &&
-      (b <= int64_t{1152921504606846975LL}) &&
-      al_truthy(xa_air_rt_s_bit0_mask_p(a, acc))) {
-      return b;
-    } else {
-      return nullptr;
-    }
-  }
-}
-
-/// Matches a 1-bit shift-xor LFSR/CRC step `(set! acc (bit-xor (shr acc 1) (bit-and C (- 0 (bit-and acc 1)))))`
-/// (either `bit-xor` operand order) where `acc != v` and `1 <= C < 2^60`; returns `(acc . C)` or `nil`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_match_lfsr(auto prefix, auto v) {
-  if (al_is_null(prefix) || (!al_is_null(al_tail(prefix)))) {
-    return nullptr;
-  } else {
-    const auto s = al_head(prefix);
-    if (!(al_truthy(xa_air_rt_s_form_p(s, int64_t{3})) &&
-      al_eq(al_head(s), al_sym("set!")) &&
-      al_is_sym(al_nth(int64_t{1}, s)) &&
-      (!(al_eq(al_nth(int64_t{1}, s), v))) &&
-      al_truthy(xa_air_rt_s_form_p(al_nth(int64_t{2}, s), int64_t{3})) &&
-      al_eq(al_head(al_nth(int64_t{2}, s)), al_sym("bit-xor")))) {
-      return nullptr;
-    } else {
-      const auto acc = al_nth(int64_t{1}, s);
-      const auto x = al_nth(int64_t{2}, s);
-      const auto a = al_nth(int64_t{1}, x);
-      const auto b = al_nth(int64_t{2}, x);
-      const auto sa = al_and(
-        xa_air_rt_s_form_p(a, int64_t{3}),
-        [&]() -> AlVal {
-          return (al_eq(al_head(a), al_sym("shr")) &&
-            al_eq(al_nth(int64_t{1}, a), acc) &&
-            al_equal(al_nth(int64_t{2}, a), int64_t{1}));
-        }
-      );
-      const auto sb = al_and(
-        xa_air_rt_s_form_p(b, int64_t{3}),
-        [&]() -> AlVal {
-          return (al_eq(al_head(b), al_sym("shr")) &&
-            al_eq(al_nth(int64_t{1}, b), acc) &&
-            al_equal(al_nth(int64_t{2}, b), int64_t{1}));
-        }
-      );
-      const auto poly = [&]() -> AlVal {
-        if (al_truthy(sa)) {
-          return xa_air_rt_s_lfsr_poly(b, acc);
-        } else if (al_truthy(sb)) {
-          return xa_air_rt_s_lfsr_poly(a, acc);
-        } else {
-          return nullptr;
-        }
-      }();
-      if (al_is_null(poly)) {
-        return nullptr;
-      } else {
-        return al_cons(acc, poly);
-      }
-    }
-  }
-}
-
-/// Builds a single parallel GF(2) `n`-bit (`2 <= n <= 8`) linear-composed LFSR/CRC step followed by `(set! v endv)`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_lfsr_unroll(auto acc, auto c, int64_t ntrips, auto v, auto endv) {
-  const auto terms = al_cons(al_list(al_sym("shr"), acc, ntrips), xa_air_rt_s_gf2_terms(acc, c, int64_t{0}, ntrips, nullptr));
-  const auto step = al_list(al_sym("set!"), acc, xa_air_rt_s_xor_tree(terms));
-  return al_list(step, al_list(al_sym("set!"), v, endv));
-}
-
 /// Builds the `N`-iteration unrolled statement list for `v = lo, lo+step, ..., lo+(n-1)*step` followed by `(set! v end)`.
 // local
 [[nodiscard]] AlVal xa_air_rt_s_unroll_build(auto prefix, auto v, int64_t cur, int64_t step, int64_t rem, auto acc) {
@@ -5020,8 +4460,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
           xa_air_rt_s_assigned(body, nullptr)
         )))) &&
         al_truthy(xa_air_rt_s_unroll_body_ok_p(prefix, v, int64_t{80}))) {
-        const auto lfsr = xa_air_rt_s_match_lfsr(prefix, v);
-        const auto unrolled = al_if(al_is_null(lfsr), [&]() { return xa_air_rt_s_unroll_build(prefix, v, lo, step, ntrips, nullptr); }, [&]() { return xa_air_rt_s_lfsr_unroll(al_head(lfsr), al_tail(lfsr), ntrips, v, endv); });
+        const auto unrolled = xa_air_rt_s_unroll_build(prefix, v, lo, step, ntrips, nullptr);
         const auto r = xa_air_rt_s_stmts(unrolled, env, fs, brk, nullptr, nullptr);
         return al_list(
           al_cons(al_sym("progn"), al_nth(int64_t{0}, r)),
@@ -5036,745 +4475,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// True when expression worklist `stk` strictly evaluates a checked slice access at index `iv` with span >= `min-w`
-/// (never descending into short-circuit/conditional `if`/`and`/`or` subexpressions).
-// local
-[[nodiscard]] AlVal xa_air_rt_s_expr_strict_hit_p(auto stk, auto iv, auto min_w, auto env) {
-  if (al_is_null(stk)) {
-    return nullptr;
-  } else {
-    const auto e = al_head(stk);
-    const auto rest = al_tail(stk);
-    const auto sp = xa_air_rt_s_read_span(e, env);
-    if ((!al_is_null(sp)) &&
-      al_eq(al_nth(int64_t{1}, sp), iv) &&
-      (al_nth(int64_t{2}, sp) >= min_w)) {
-      return true;
-    } else if (!al_is_null(sp)) {
-      return xa_air_rt_s_expr_strict_hit_p(al_cons(al_nth(int64_t{1}, sp), rest), iv, min_w, env);
-    } else if (al_is_pair(e) && al_truthy(xa_air_proper_list_p(e))) {
-      const auto op = al_head(e);
-      const auto n = xa_list_len(e);
-      if ((n == int64_t{2}) && al_truthy(xa_air_rt_s_unop_p(op))) {
-        return xa_air_rt_s_expr_strict_hit_p(al_cons(al_nth(int64_t{1}, e), rest), iv, min_w, env);
-      } else if ((n == int64_t{3}) &&
-        (al_truthy(xa_air_rt_s_binop_p(op)) || al_truthy(xa_air_rt_s_shift_p(op)))) {
-        return xa_air_rt_s_expr_strict_hit_p(
-          al_cons(al_nth(int64_t{1}, e), al_cons(al_nth(int64_t{2}, e), rest)),
-          iv,
-          min_w,
-          env
-        );
-      } else {
-        return xa_air_rt_s_expr_strict_hit_p(rest, iv, min_w, env);
-      }
-    } else {
-      return xa_air_rt_s_expr_strict_hit_p(rest, iv, min_w, env);
-    }
-  }
-}
-
-/// True when expression worklist `wl` has <= `lim` nodes and uses ONLY the strict positive allowlist of pure
-/// side-effect-free Typed Alien-S operators (no calls, writes, MMIO, atomics, fences, or ISA intrinsics).
-// local
-[[nodiscard]] AlVal xa_air_rt_s_ro_small_p(auto wl, int64_t lim) {
-  if (lim < int64_t{0}) {
-    return nullptr;
-  } else if (al_is_null(wl)) {
-    return true;
-  } else if (!al_is_pair(al_head(wl))) {
-    return xa_air_rt_s_ro_small_p(al_tail(wl), al_fx_sub(lim, int64_t{1}));
-  } else {
-    const auto hd = al_head(al_head(wl));
-    if (al_is_sym(hd) &&
-      al_truthy(xa_air_rt_in_list_p(
-        hd,
-        sexp(
-          al_sym("+"),
-          al_sym("-"),
-          al_sym("*"),
-          al_sym("umulh"),
-          al_sym("mulh"),
-          al_sym("bit-and"),
-          al_sym("bit-or"),
-          al_sym("bit-xor"),
-          al_sym("shl"),
-          al_sym("shr"),
-          al_sym("sar"),
-          al_sym("ctz"),
-          al_sym("clz"),
-          al_sym("popcnt"),
-          al_sym("popcnt-swar"),
-          al_sym("bswap64"),
-          al_sym("neg"),
-          al_sym("bit-not"),
-          al_sym("="),
-          al_sym("!="),
-          al_sym("<"),
-          al_sym("<="),
-          al_sym(">"),
-          al_sym(">="),
-          al_sym("u<"),
-          al_sym("u<="),
-          al_sym("u>"),
-          al_sym("u>="),
-          al_sym("and"),
-          al_sym("or"),
-          al_sym("not"),
-          al_sym("if"),
-          al_sym("len"),
-          al_sym("at"),
-          al_sym("at-unchecked"),
-          al_sym("load-u16"),
-          al_sym("load-u32"),
-          al_sym("load-u64"),
-          al_sym("field-get"),
-          al_sym("sizeof"),
-          al_sym("offsetof")
-        )
-      ))) {
-      return xa_air_rt_s_ro_small_p(
-        xa_append_fast(al_tail(al_head(wl)), al_tail(wl)),
-        al_fx_sub(lim, int64_t{1})
-      );
-    } else {
-      return nullptr;
-    }
-  }
-}
-
-/// True when every `(name ty init)` binding in `bs` does not shadow `iv` and has a pure `init` within `lim` nodes.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_ro_binds_p(auto bs, auto iv, int64_t lim) {
-  if (al_is_null(bs)) {
-    return true;
-  } else if (al_is_pair(bs) &&
-    al_truthy(xa_air_rt_s_form_p(al_head(bs), int64_t{3})) &&
-    al_is_sym(al_head(al_head(bs))) &&
-    (!(al_eq(al_head(al_head(bs)), iv))) &&
-    al_truthy(xa_air_rt_s_ro_small_p(al_list(al_nth(int64_t{2}, al_head(bs))), lim))) {
-    return xa_air_rt_s_ro_binds_p(al_tail(bs), iv, lim);
-  } else {
-    return nullptr;
-  }
-}
-
-/// Checks `let`/`let*` binding initializers strictly for a checked access at `iv` (`span >= min-w`), stopping
-/// immediately if any initializer is not strictly pure or shadows `iv`. Returns `'hit`, `'stop`, or `'cont`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_binds_strict_hit(auto bs, auto iv, auto min_w, auto env) {
-  if (!al_is_pair(bs)) {
-    return al_sym("cont");
-  } else if (al_truthy(xa_air_rt_s_form_p(al_head(bs), int64_t{3})) && al_is_sym(al_head(al_head(bs)))) {
-    const auto init = al_nth(int64_t{2}, al_head(bs));
-    if (!(al_truthy(xa_air_rt_s_ro_small_p(al_list(init), int64_t{64})))) {
-      return al_sym("stop");
-    } else if (al_truthy(xa_air_rt_s_expr_strict_hit_p(al_list(init), iv, min_w, env))) {
-      return al_sym("hit");
-    } else if (al_eq(al_head(al_head(bs)), iv)) {
-      return al_sym("stop");
-    } else {
-      return xa_air_rt_s_binds_strict_hit(al_tail(bs), iv, min_w, env);
-    }
-  } else {
-    return al_sym("stop");
-  }
-}
-
-/// True when statement list `xs` unconditionally evaluates a checked slice access at `iv` (`span >= min-w`)
-/// before any observable side effect (writes, calls, MMIO, atomics, ISA), control-flow branch/exit, or `iv` mutation.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_strict_access_p(auto xs, auto iv, auto min_w, auto env) {
-  if (!al_is_pair(xs)) {
-    return nullptr;
-  } else {
-    const auto s = al_head(xs);
-    if (!(al_is_pair(s) && al_truthy(xa_air_proper_list_p(s)))) {
-      return nullptr;
-    } else {
-      const auto op = al_head(s);
-      const auto n = xa_list_len(s);
-      if ((al_eq(op, al_sym("let")) || al_eq(op, al_sym("let*"))) && (n >= int64_t{3})) {
-        const auto br = xa_air_rt_s_binds_strict_hit(al_nth(int64_t{1}, s), iv, min_w, env);
-        if (al_eq(br, al_sym("hit"))) {
-          return true;
-        } else if (al_eq(br, al_sym("stop"))) {
-          return nullptr;
-        } else {
-          return xa_air_rt_s_strict_access_p(al_tail(al_tail(s)), iv, min_w, env);
-        }
-      } else if (al_eq(op, al_sym("set!")) && (n == int64_t{3})) {
-        const auto rhs = al_nth(int64_t{2}, s);
-        if (!(al_truthy(xa_air_rt_s_ro_small_p(al_list(rhs), int64_t{64})))) {
-          return nullptr;
-        } else if (al_truthy(xa_air_rt_s_expr_strict_hit_p(al_list(rhs), iv, min_w, env))) {
-          return true;
-        } else if (al_eq(al_nth(int64_t{1}, s), iv)) {
-          return nullptr;
-        } else {
-          return xa_air_rt_s_strict_access_p(al_tail(xs), iv, min_w, env);
-        }
-      } else if (al_eq(op, al_sym("if")) && ((n == int64_t{3}) || (n == int64_t{4}))) {
-        return al_and(
-          xa_air_rt_s_ro_small_p(al_list(al_nth(int64_t{1}, s)), int64_t{64}),
-          [&]() -> AlVal {
-            return xa_air_rt_s_expr_strict_hit_p(al_list(al_nth(int64_t{1}, s)), iv, min_w, env);
-          }
-        );
-      } else if (al_eq(op, al_sym("return")) && (n == int64_t{2})) {
-        return al_and(
-          xa_air_rt_s_ro_small_p(al_list(al_nth(int64_t{1}, s)), int64_t{64}),
-          [&]() -> AlVal {
-            return xa_air_rt_s_expr_strict_hit_p(al_list(al_nth(int64_t{1}, s)), iv, min_w, env);
-          }
-        );
-      } else if (al_truthy(xa_air_rt_in_list_p(
-          op,
-          sexp(al_sym("put!"), al_sym("put-u16!"), al_sym("put-u32!"), al_sym("put-u64!"))
-        )) &&
-        (n == int64_t{4})) {
-        const auto w = [&]() -> AlVal {
-          if (al_eq(op, al_sym("put!"))) {
-            return int64_t{1};
-          } else if (al_eq(op, al_sym("put-u16!"))) {
-            return int64_t{2};
-          } else if (al_eq(op, al_sym("put-u32!"))) {
-            return int64_t{4};
-          } else {
-            return int64_t{8};
-          }
-        }();
-        return al_and(
-          xa_air_rt_s_ro_small_p(
-            al_list(al_nth(int64_t{2}, s), al_nth(int64_t{3}, s)),
-            int64_t{64}
-          ),
-          [&]() -> AlVal {
-            return al_or(
-              (al_eq(al_nth(int64_t{2}, s), iv) && (w >= min_w)),
-              [&]() -> AlVal {
-                return xa_air_rt_s_expr_strict_hit_p(
-                  al_list(al_nth(int64_t{2}, s), al_nth(int64_t{3}, s)),
-                  iv,
-                  min_w,
-                  env
-                );
-              }
-            );
-          }
-        );
-      } else if (al_eq(op, al_sym("progn"))) {
-        return xa_air_rt_s_strict_access_p(xa_append_fast(al_tail(s), al_tail(xs)), iv, min_w, env);
-      } else {
-        return nullptr;
-      }
-    }
-  }
-}
-
-/// Shared 2x stride-`2*k` bottom-tested loop builder; returns `(cons inv2 bot2)` when zero guards remain, else `nil`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_u2_build(auto i_sym, auto k, auto b_form, auto b_atom, auto brk_step, auto env2, auto fs, auto assigned, auto depth) {
-  const auto k2 = al_fx_mul(k, int64_t{2});
-  const auto step1 = xa_air_rt_s_subst_sym_stk(brk_step, i_sym, al_list(al_sym("+"), i_sym, k));
-  const auto u2_body = xa_append_fast(
-    brk_step,
-    xa_append_fast(
-      step1,
-      al_list(al_list(al_sym("set!"), i_sym, al_list(al_sym("+"), i_sym, k2)))
-    )
-  );
-  const auto x_u2 = al_cons(al_sym("while"), al_cons(al_list(al_sym("<="), i_sym, al_list(al_sym("-"), b_form, k2)), u2_body));
-  const auto fs_u2 = xa_air_rt_s_fact_add(fs, xa_air_rt_s_zero(), b_atom, (int64_t{0} - k2));
-  const auto r_u2 = xa_air_rt_s_while_fix(
-    x_u2,
-    env2,
-    xa_air_rt_s_elim_all(fs_u2, assigned),
-    xa_air_rt_s_loop_cands(assigned, fs_u2, assigned, nullptr),
-    nullptr,
-    assigned
-  );
-  if (!(xa_air_rt_s_guard_count(al_list(al_head(r_u2)), int64_t{0}) == int64_t{0})) {
-    return nullptr;
-  } else {
-    const auto inv2 = al_sym(al_cat("xa-s-inv2-", al_str(depth), "-0"));
-    return al_cons(inv2, al_cons(al_sym("while"), al_cons(sexp(al_sym("=="), int64_t{1}, int64_t{1}), al_append(al_tail(al_tail(al_head(r_u2))), al_list(al_list(al_sym("if"), al_list(al_sym(">"), i_sym, inv2), sexp(al_sym("break"))))))));
-  }
-}
-
-/// True when statement `s` unconditionally exits via `return` or `break` (directly or as the tail of `let`/`let*`/`progn`).
-// local
-[[nodiscard]] AlVal xa_air_rt_s_exit_stmt_p(auto s) {
-  if (!(al_is_pair(s) && al_truthy(xa_air_proper_list_p(s)))) {
-    return nullptr;
-  } else if (al_eq(al_head(s), al_sym("return")) || al_eq(al_head(s), al_sym("break"))) {
-    return true;
-  } else if ((al_eq(al_head(s), al_sym("let")) || al_eq(al_head(s), al_sym("let*"))) &&
-    (xa_list_len(s) >= int64_t{3})) {
-    return xa_air_rt_s_exit_stmt_p(al_tail(xa_air_rt_s_split_last(al_tail(al_tail(s)), nullptr)));
-  } else if (al_eq(al_head(s), al_sym("progn")) && al_is_pair(al_tail(s))) {
-    return xa_air_rt_s_exit_stmt_p(al_tail(xa_air_rt_s_split_last(al_tail(s), nullptr)));
-  } else {
-    return nullptr;
-  }
-}
-
-/// Rewrites a read-only single-statement early-exit scan `body` ending literally in `(set! i (+ i k))` (or `(+ k i)`)
-/// into `(cons direct-p rewritten-step)`, or `nil` when ineligible.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_scan_to_break(auto body, auto i_sym, auto k) {
-  const auto sp = xa_air_rt_s_split_last(body, nullptr);
-  const auto prefix = al_head(sp);
-  const auto last = al_tail(sp);
-  const auto step_ok = al_and(
-    xa_air_rt_s_form_p(last, int64_t{3}),
-    [&]() -> AlVal {
-      return al_and(
-        al_eq(al_head(last), al_sym("set!")),
-        [&]() -> AlVal {
-          return al_and(
-            al_eq(al_nth(int64_t{1}, last), i_sym),
-            [&]() -> AlVal {
-              return al_and(
-                xa_air_rt_s_form_p(al_nth(int64_t{2}, last), int64_t{3}),
-                [&]() -> AlVal {
-                  return (al_eq(al_head(al_nth(int64_t{2}, last)), al_sym("+")) &&
-                    ((al_eq(al_nth(int64_t{1}, al_nth(int64_t{2}, last)), i_sym) &&
-                        al_equal(al_nth(int64_t{2}, al_nth(int64_t{2}, last)), k)) ||
-                      (al_equal(al_nth(int64_t{1}, al_nth(int64_t{2}, last)), k) &&
-                        al_eq(al_nth(int64_t{2}, al_nth(int64_t{2}, last)), i_sym))));
-                }
-              );
-            }
-          );
-        }
-      );
-    }
-  );
-  if ((!al_truthy(step_ok)) || al_is_null(prefix) || (!al_is_null(al_tail(prefix)))) {
-    return nullptr;
-  } else {
-    const auto s = al_head(prefix);
-    if (al_truthy(xa_air_rt_s_form_p(s, int64_t{3})) &&
-      al_eq(al_head(s), al_sym("if")) &&
-      al_truthy(xa_air_rt_s_exit_stmt_p(al_nth(int64_t{2}, s))) &&
-      al_truthy(xa_air_rt_s_ro_small_p(al_list(al_nth(int64_t{1}, s)), int64_t{30}))) {
-      const auto lit_ret = al_and(
-        xa_air_rt_s_form_p(al_nth(int64_t{2}, s), int64_t{2}),
-        [&]() -> AlVal {
-          return al_and(
-            al_eq(al_head(al_nth(int64_t{2}, s)), al_sym("return")),
-            [&]() -> AlVal {
-              return xa_air_rt_s_i64_lit_p(al_nth(int64_t{1}, al_nth(int64_t{2}, s)));
-            }
-          );
-        }
-      );
-      return al_cons(lit_ret, al_list(
-        al_list(
-          al_sym("if"),
-          al_nth(int64_t{1}, s),
-          al_if(al_truthy(lit_ret), [&]() { return al_nth(int64_t{2}, s); }, [&]() { return sexp(al_sym("break")); })
-        )
-      ));
-    } else if (al_is_pair(s) &&
-      (al_eq(al_head(s), al_sym("let*")) || al_eq(al_head(s), al_sym("let"))) &&
-      (xa_list_len(s) == int64_t{3}) &&
-      al_truthy(xa_air_rt_s_form_p(al_nth(int64_t{2}, s), int64_t{3})) &&
-      al_eq(al_head(al_nth(int64_t{2}, s)), al_sym("if")) &&
-      al_truthy(xa_air_rt_s_exit_stmt_p(al_nth(int64_t{2}, al_nth(int64_t{2}, s)))) &&
-      al_truthy(xa_air_rt_s_ro_binds_p(al_nth(int64_t{1}, s), i_sym, int64_t{30})) &&
-      al_truthy(xa_air_rt_s_ro_small_p(al_list(al_nth(int64_t{1}, al_nth(int64_t{2}, s))), int64_t{25}))) {
-      return al_cons(nullptr, al_list(
-        al_list(
-          al_head(s),
-          al_nth(int64_t{1}, s),
-          al_list(al_sym("if"), al_nth(int64_t{1}, al_nth(int64_t{2}, s)), sexp(al_sym("break")))
-        )
-      ));
-    } else {
-      return nullptr;
-    }
-  }
-}
-
-/// Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `body` is a small read-only early-exit scan
-/// ending strictly in `(set! i (+ i k))` and `i` is the sole loop-mutated local, else `nil`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_try_unroll_2x(auto i_sym, auto k, auto b_form, auto b_exp, auto b_atom, auto body, auto env, auto env2, auto fs, auto assigned, auto depth, auto r1) {
-  const auto sb = [&]() -> AlVal {
-    if ((!(al_is_null(xa_sb_get("xa-s-fns", env)))) &&
-      al_equal(assigned, al_list(al_str(i_sym))) &&
-      al_is_pair(body) &&
-      al_is_pair(al_tail(body))) {
-      return xa_air_rt_s_scan_to_break(body, i_sym, k);
-    } else {
-      return nullptr;
-    }
-  }();
-  if (al_is_null(sb)) {
-    return nullptr;
-  } else {
-    const auto ub = xa_air_rt_s_u2_build(i_sym, k, b_form, b_atom, al_tail(sb), env2, fs, assigned, depth);
-    if (al_is_null(ub)) {
-      return nullptr;
-    } else {
-      const auto inv2 = al_head(ub);
-      const auto bot2 = al_tail(ub);
-      const auto k2 = al_fx_mul(k, int64_t{2});
-      const auto inv1 = al_sym(al_cat("xa-s-inv-", al_str(depth), "-0"));
-      const auto wrap_e = al_if(((k & al_fx_sub(k, int64_t{1})) == int64_t{0}), [&]() { return al_list(al_sym("+"), b_exp, k); }, [&]() { return al_list(al_sym("+"), i_sym, k); });
-      const auto r1_body = al_tail(al_tail(al_head(r1)));
-      const auto tail1 = [&]() -> AlVal {
-        if (al_truthy(al_head(sb))) {
-          return al_list(
-            al_sym("if"),
-            al_list(al_sym("<="), i_sym, inv1),
-            al_cons(al_sym("progn"), r1_body)
-          );
-        } else {
-          return al_cons(al_sym("while"), al_cons(al_list(al_sym("<="), i_sym, inv1), r1_body));
-        }
-      }();
-      const auto u2_if = al_list(
-        al_sym("if"),
-        al_list(al_sym(">="), b_exp, k2),
-        al_list(
-          al_sym("let"),
-          al_list(al_list(inv2, al_sym("i64"), al_list(al_sym("-"), inv1, k))),
-          bot2
-        )
-      );
-      return al_list(
-        al_sym("if"),
-        al_list(al_sym(">="), b_exp, k),
-        al_list(
-          al_sym("let"),
-          al_list(al_list(inv1, al_sym("i64"), al_list(al_sym("-"), b_exp, k))),
-          u2_if,
-          tail1,
-          al_list(
-            al_sym("if"),
-            al_list(
-              al_sym("and"),
-              al_list(al_sym(">"), i_sym, inv1),
-              al_list(al_sym("<"), wrap_e, int64_t{0})
-            ),
-            sexp(al_sym("trap"), al_sym("bounds"))
-          )
-        )
-      );
-    }
-  }
-}
-
-/// Theorem 1: zero-slow-loop lowering for `(while (<= (+ i K) bound) body...)` when `i == 0` on entry, exact step `K`,
-/// no `continue`, strict checked slice access of span >= `K` at `i`, and `fs + (K <= bound)` elides every guard.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_try_zero_slow_add(auto x, auto env, auto env2, auto fs, auto assigned, auto depth, auto brk) {
-  const auto c = al_nth(int64_t{1}, x);
-  const auto body = al_tail(al_tail(x));
-  if (!((!(al_is_null(xa_sb_get("xa-s-fns", env)))) &&
-    al_truthy(xa_air_rt_s_form_p(c, int64_t{3})) &&
-    al_eq(al_head(c), al_sym("<=")) &&
-    (!al_truthy(xa_air_rt_s_has_continue_p(body))))) {
-    return nullptr;
-  } else {
-    const auto m = xa_air_rt_s_match_add_cmp(c, env, assigned);
-    if (al_is_null(m)) {
-      return nullptr;
-    } else {
-      const auto i_sym = al_nth(int64_t{0}, m);
-      const auto k = al_nth(int64_t{1}, m);
-      const auto b_form = al_nth(int64_t{2}, m);
-      const auto b_atom = al_nth(int64_t{3}, m);
-      const auto i_nm = al_str(i_sym);
-      const auto z = xa_air_rt_s_zero();
-      if (!(al_truthy(xa_air_rt_s_prove(fs, z, i_nm, int64_t{0})) &&
-        al_truthy(xa_air_rt_s_prove(fs, i_nm, z, int64_t{0})) &&
-        al_truthy(xa_air_rt_s_step_walk(body, i_sym, k, nullptr)) &&
-        al_truthy(xa_air_rt_s_strict_access_p(body, i_sym, k, env)))) {
-        return nullptr;
-      } else {
-        const auto fs_f = xa_air_rt_s_fact_add(fs, z, b_atom, (int64_t{0} - k));
-        const auto x_inv = al_cons(al_sym("while"), al_cons(al_list(al_sym("<="), i_sym, al_list(al_sym("-"), b_form, k)), body));
-        const auto cands = xa_air_rt_s_loop_cands(assigned, fs_f, assigned, nullptr);
-        const auto base = xa_air_rt_s_elim_all(fs_f, assigned);
-        const auto r2 = xa_air_rt_s_while_fix(x_inv, env2, base, cands, brk, assigned);
-        if (!(xa_air_rt_s_guard_count(al_list(al_head(r2)), int64_t{0}) == int64_t{0})) {
-          return nullptr;
-        } else {
-          const auto b_exp = xa_air_rt_s_expr(b_form, al_sym("i64"), env, fs);
-          const auto u2 = xa_air_rt_s_try_unroll_2x(
-            i_sym,
-            k,
-            b_form,
-            b_exp,
-            b_atom,
-            body,
-            env,
-            env2,
-            fs,
-            assigned,
-            depth,
-            r2
-          );
-          if (!al_is_null(u2)) {
-            return al_list(u2, xa_air_rt_s_join(fs, al_nth(int64_t{1}, r2)), nullptr, brk);
-          } else {
-            const auto inv_sym = al_sym(al_cat("xa-s-inv-", al_str(depth), "-0"));
-            const auto pow2_p = ((k & al_fx_sub(k, int64_t{1})) == int64_t{0});
-            const auto wrap_e = al_if(al_truthy(pow2_p), [&]() { return al_list(al_sym("+"), b_exp, k); }, [&]() { return al_list(al_sym("+"), i_sym, k); });
-            const auto exit_chk = al_list(
-              al_sym("if"),
-              al_list(al_sym(">"), i_sym, inv_sym),
-              al_list(
-                al_sym("progn"),
-                al_list(
-                  al_sym("if"),
-                  al_list(al_sym("<"), wrap_e, int64_t{0}),
-                  sexp(al_sym("trap"), al_sym("bounds"))
-                ),
-                sexp(al_sym("break"))
-              )
-            );
-            const auto bot_loop = al_cons(al_sym("while"), al_cons(sexp(al_sym("=="), int64_t{1}, int64_t{1}), al_append(al_tail(al_tail(al_head(r2))), al_list(exit_chk))));
-            const auto stmt = al_list(
-              al_sym("if"),
-              al_list(al_sym(">="), b_exp, k),
-              al_list(
-                al_sym("let"),
-                al_list(al_list(inv_sym, al_sym("i64"), al_list(al_sym("-"), b_exp, k))),
-                bot_loop
-              )
-            );
-            return al_list(stmt, xa_air_rt_s_join(fs, al_nth(int64_t{1}, r2)), nullptr, brk);
-          }
-        }
-      }
-    }
-  }
-}
-
-/// Theorem 2: zero-slow-loop lowering for `(while (<|<= i bound) body...)` with single monotonic IV `i` not proven `>= 0`
-/// on entry, no `continue`, strict checked slice access at `i`, and `fs + (0 <= i)` eliding every guard in `body`.
-/// Emits `(if (<|<= i bound) (progn (if (< i 0) (trap bounds)) (while 1 fast-body (if (not-op i bound) (break)))))`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_try_zero_slow_iv(auto x, auto env, auto fs, auto ivs, auto r2, [[maybe_unused]] auto depth, [[maybe_unused]] auto assigned, auto brk) {
-  const auto c = al_nth(int64_t{1}, x);
-  const auto body = al_tail(al_tail(x));
-  if (!((!(al_is_null(xa_sb_get("xa-s-fns", env)))) &&
-    al_is_pair(ivs) &&
-    al_is_null(al_tail(ivs)) &&
-    al_truthy(xa_air_rt_s_form_p(c, int64_t{3})) &&
-    (al_eq(al_head(c), al_sym("<")) || al_eq(al_head(c), al_sym("<="))) &&
-    al_eq(al_nth(int64_t{1}, c), al_head(ivs)) &&
-    (!al_truthy(xa_air_rt_s_has_continue_p(body))) &&
-    al_truthy(xa_air_rt_s_strict_access_p(body, al_head(ivs), int64_t{1}, env)))) {
-    return nullptr;
-  } else {
-    const auto i_sym = al_head(ivs);
-    const auto b_exp = xa_air_rt_s_expr(al_nth(int64_t{2}, c), al_sym("i64"), env, fs);
-    const auto c_exp = al_list(al_head(c), i_sym, b_exp);
-    const auto neg_c = al_list((al_eq(al_head(c), al_sym("<")) ? al_sym(">=") : al_sym(">")), i_sym, b_exp);
-    const auto bot_loop = al_cons(al_sym("while"), al_cons(sexp(al_sym("=="), int64_t{1}, int64_t{1}), al_append(al_tail(al_tail(al_head(r2))), al_list(al_list(al_sym("if"), neg_c, sexp(al_sym("break")))))));
-    const auto stmt = al_list(
-      al_sym("if"),
-      c_exp,
-      al_list(
-        al_sym("progn"),
-        al_list(
-          al_sym("if"),
-          al_list(al_sym("<"), i_sym, int64_t{0}),
-          sexp(al_sym("trap"), al_sym("bounds"))
-        ),
-        bot_loop
-      )
-    );
-    return al_list(
-      stmt,
-      xa_air_rt_s_join(xa_air_rt_s_cond_facts(c, nullptr, env, fs), al_nth(int64_t{1}, r2)),
-      nullptr,
-      brk
-    );
-  }
-}
-
-/// Tries one versioning fact set `fs-cand` for loop `x`; returns `(list r-cand guard-count)`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_try_ver(auto x, auto env2, auto fs_cand, auto assigned, auto brk) {
-  const auto rc = xa_air_rt_s_while_fix(
-    x,
-    env2,
-    xa_air_rt_s_elim_all(fs_cand, assigned),
-    xa_air_rt_s_loop_cands(assigned, fs_cand, assigned, nullptr),
-    brk,
-    assigned
-  );
-  return al_list(rc, xa_air_rt_s_guard_count(al_list(al_head(rc)), int64_t{0}));
-}
-
-/// Selects and emits the cleanest versioned loop (preferring zero-slow-loop, IV-only, lens-only, then combined) or `r1`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_while_version(auto x, auto env, auto env2, auto fs, auto assigned, auto depth, auto brk, auto r1, auto g1, auto lens, auto ivs) {
-  const auto zs_add = xa_air_rt_s_try_zero_slow_add(x, env, env2, fs, assigned, depth, brk);
-  if (!al_is_null(zs_add)) {
-    return zs_add;
-  } else {
-    const auto try_iv = al_if(al_is_null(ivs), [&]() { return nullptr; }, [&]() { return xa_air_rt_s_try_ver(x, env2, xa_air_rt_s_nonneg_ivs(ivs, fs), assigned, brk); });
-    const auto g_iv = al_if(al_is_null(try_iv), [&]() { return g1; }, [&]() { return al_nth(int64_t{1}, try_iv); });
-    const auto zs_iv = [&]() -> AlVal {
-      if ((!al_is_null(try_iv)) && (g_iv == int64_t{0})) {
-        return xa_air_rt_s_try_zero_slow_iv(
-          x,
-          env,
-          fs,
-          ivs,
-          al_nth(int64_t{0}, try_iv),
-          depth,
-          assigned,
-          brk
-        );
-      } else {
-        return nullptr;
-      }
-    }();
-    if (!al_is_null(zs_iv)) {
-      return zs_iv;
-    } else {
-      const auto try_ln = al_if(((g_iv == int64_t{0}) || al_is_null(lens)), [&]() { return nullptr; }, [&]() { return xa_air_rt_s_try_ver(x, env2, xa_air_rt_s_nonneg_lens(lens, fs), assigned, brk); });
-      const auto g_ln = al_if(al_is_null(try_ln), [&]() { return g1; }, [&]() { return al_nth(int64_t{1}, try_ln); });
-      const auto try_b = [&]() -> AlVal {
-        if ((g_iv == int64_t{0}) || (g_ln == int64_t{0}) || al_is_null(ivs) || al_is_null(lens)) {
-          return nullptr;
-        } else {
-          return xa_air_rt_s_try_ver(
-            x,
-            env2,
-            xa_air_rt_s_nonneg_ivs(ivs, xa_air_rt_s_nonneg_lens(lens, fs)),
-            assigned,
-            brk
-          );
-        }
-      }();
-      const auto g_b = al_if(al_is_null(try_b), [&]() { return g1; }, [&]() { return al_nth(int64_t{1}, try_b); });
-      if ((!al_is_null(try_iv)) && (g_iv < g1) && (g_iv <= g_ln) && (g_iv <= g_b)) {
-        const auto r2 = al_nth(int64_t{0}, try_iv);
-        return al_list(
-          al_list(
-            al_sym("if"),
-            xa_air_rt_s_ivs_test(ivs),
-            xa_air_rt_s_hoist_while(al_head(r1), assigned, depth),
-            xa_air_rt_s_hoist_while(al_head(r2), assigned, depth)
-          ),
-          xa_air_rt_s_join(al_nth(int64_t{1}, r2), al_nth(int64_t{1}, r1)),
-          nullptr,
-          brk
-        );
-      } else if ((!al_is_null(try_ln)) && (g_ln < g1) && (g_ln <= g_b)) {
-        const auto r2 = al_nth(int64_t{0}, try_ln);
-        return al_list(
-          xa_air_rt_s_emit_versioned(lens, al_head(r1), al_head(r2), fs, depth, assigned),
-          xa_air_rt_s_join(al_nth(int64_t{1}, r2), al_nth(int64_t{1}, r1)),
-          nullptr,
-          brk
-        );
-      } else if ((!al_is_null(try_b)) && (g_b < g1)) {
-        const auto r2 = al_nth(int64_t{0}, try_b);
-        return al_list(
-          al_list(
-            al_sym("if"),
-            al_list(al_sym("or"), xa_air_rt_s_lens_test(lens), xa_air_rt_s_ivs_test(ivs)),
-            xa_air_rt_s_hoist_while(al_head(r1), assigned, depth),
-            xa_air_rt_s_hoist_while(al_head(r2), assigned, depth)
-          ),
-          xa_air_rt_s_join(al_nth(int64_t{1}, r2), al_nth(int64_t{1}, r1)),
-          nullptr,
-          brk
-        );
-      } else {
-        return al_list(
-          xa_air_rt_s_hoist_and_invert(
-            al_head(r1),
-            al_nth(int64_t{1}, x),
-            env,
-            fs,
-            assigned,
-            depth
-          ),
-          al_nth(int64_t{1}, r1),
-          al_nth(int64_t{2}, r1),
-          al_nth(int64_t{3}, r1)
-        );
-      }
-    }
-  }
-}
-
-/// 2x-unrolls an already-proven zero-guard counted stride-8 scan `(while (<|<= i bound) ... (set! i (+ i 8)))`
-/// on module leaves using `inv2 = bound - 16` (`bound >= 16`, so `i + 16 <= bound` never wraps even at `INT64_MAX`).
-// local
-[[nodiscard]] AlVal xa_air_rt_s_try_unroll_2x_g0(auto x, auto env, auto env2, auto fs, auto assigned, auto depth, auto r1) {
-  const auto c = al_nth(int64_t{1}, x);
-  const auto body = al_tail(al_tail(x));
-  const auto sb = [&]() -> AlVal {
-    if ((!(al_is_null(xa_sb_get("xa-s-fns", env)))) &&
-      al_is_null(xa_sb_get("xa-s-nover", env)) &&
-      al_truthy(xa_air_rt_s_form_p(c, int64_t{3})) &&
-      (al_eq(al_head(c), al_sym("<")) || al_eq(al_head(c), al_sym("<="))) &&
-      al_is_sym(al_nth(int64_t{1}, c)) &&
-      al_is_sym(al_nth(int64_t{2}, c)) &&
-      al_equal(assigned, al_list(al_str(al_nth(int64_t{1}, c)))) &&
-      (!(al_truthy(xa_air_rt_in_list_p(al_str(al_nth(int64_t{2}, c)), assigned)))) &&
-      al_eq(xa_air_rt_s_binding(al_nth(int64_t{1}, c), env), al_sym("i64")) &&
-      al_eq(xa_air_rt_s_binding(al_nth(int64_t{2}, c), env), al_sym("i64")) &&
-      al_truthy(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), al_str(al_nth(int64_t{1}, c)), int64_t{0})) &&
-      (!al_truthy(xa_air_rt_s_has_continue_p(body))) &&
-      al_is_pair(body) &&
-      al_is_pair(al_tail(body)) &&
-      al_truthy(xa_air_rt_s_step_walk(body, al_nth(int64_t{1}, c), int64_t{8}, nullptr))) {
-      return xa_air_rt_s_scan_to_break(body, al_nth(int64_t{1}, c), int64_t{8});
-    } else {
-      return nullptr;
-    }
-  }();
-  if (al_is_null(sb)) {
-    return nullptr;
-  } else {
-    const auto i_sym = al_nth(int64_t{1}, c);
-    const auto b_sym = al_nth(int64_t{2}, c);
-    const auto ub = xa_air_rt_s_u2_build(
-      i_sym,
-      int64_t{8},
-      b_sym,
-      al_str(b_sym),
-      al_tail(sb),
-      env2,
-      fs,
-      assigned,
-      depth
-    );
-    if (al_is_null(ub)) {
-      return nullptr;
-    } else {
-      return al_list(
-        al_sym("progn"),
-        al_list(
-          al_sym("if"),
-          al_list(al_sym(">="), b_sym, int64_t{16}),
-          al_list(
-            al_sym("let"),
-            al_list(al_list(al_head(ub), al_sym("i64"), al_list(al_sym("-"), b_sym, int64_t{16}))),
-            al_list(al_sym("if"), al_list(al_sym("<="), i_sym, al_head(ub)), al_tail(ub))
-          )
-        ),
-        xa_air_rt_s_hoist_while(al_head(r1), assigned, depth)
-      );
-    }
-  }
-}
-
-/// Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths/IVs.
+/// Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths.
 [[nodiscard]] AlVal xa_air_rt_s_while(auto x, auto env, auto fs, auto brk) {
   const auto ur = xa_air_rt_s_try_unroll_const(x, env, fs, brk);
   if (!al_is_null(ur)) {
@@ -5793,19 +4494,41 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       env2,
       xa_air_rt_s_elim_all(fs, assigned),
       xa_air_rt_s_loop_cands(assigned, fs, assigned, nullptr),
-      brk,
-      assigned
+      brk
     );
     const auto g1 = xa_air_rt_s_guard_count(al_list(al_head(r1)), int64_t{0});
-    const auto u2g0 = al_if((g1 == int64_t{0}), [&]() { return xa_air_rt_s_try_unroll_2x_g0(x, env, env2, fs, assigned, depth, r1); }, [&]() { return nullptr; });
-    if (!al_is_null(u2g0)) {
-      return al_list(u2g0, al_nth(int64_t{1}, r1), al_nth(int64_t{2}, r1), al_nth(int64_t{3}, r1));
+    const auto lens = al_if(((g1 == int64_t{0}) || (!(al_is_null(xa_sb_get("xa-s-nover", env))))), [&]() { return nullptr; }, [&]() { return xa_air_rt_s_loop_lens(xa_air_rt_s_syms(al_list(x), nullptr), env, fs, nullptr); });
+    if (al_is_null(lens)) {
+      return al_list(
+        xa_air_rt_s_hoist_and_invert(
+          al_head(r1),
+          al_nth(int64_t{1}, x),
+          env,
+          fs,
+          assigned,
+          depth
+        ),
+        al_nth(int64_t{1}, r1),
+        al_nth(int64_t{2}, r1),
+        al_nth(int64_t{3}, r1)
+      );
     } else {
-      const auto can_ver = ((g1 > int64_t{0}) && al_is_null(xa_sb_get("xa-s-nover", env)));
-      const auto lens0 = al_if(al_truthy(can_ver), [&]() { return xa_air_rt_s_loop_lens(xa_air_rt_s_syms(al_list(x), nullptr), env, fs, nullptr); }, [&]() { return nullptr; });
-      const auto lens = al_if(al_is_null(lens0), [&]() { return nullptr; }, [&]() { return xa_air_rt_s_add_cond_bound(al_nth(int64_t{1}, x), env, fs, assigned, lens0); });
-      const auto ivs = al_if(al_truthy(can_ver), [&]() { return xa_air_rt_s_mono_ivs(assigned, al_tail(al_tail(x)), env, fs, nullptr); }, [&]() { return nullptr; });
-      if (al_is_null(lens) && al_is_null(ivs)) {
+      const auto fs2 = xa_air_rt_s_nonneg_lens(lens, fs);
+      const auto r2 = xa_air_rt_s_while_fix(
+        x,
+        env2,
+        xa_air_rt_s_elim_all(fs2, assigned),
+        xa_air_rt_s_loop_cands(assigned, fs2, assigned, nullptr),
+        brk
+      );
+      if (xa_air_rt_s_guard_count(al_list(al_head(r2)), int64_t{0}) < g1) {
+        return al_list(
+          xa_air_rt_s_emit_versioned(lens, al_head(r1), al_head(r2), fs, depth, assigned),
+          xa_air_rt_s_join(al_nth(int64_t{1}, r2), al_nth(int64_t{1}, r1)),
+          nullptr,
+          brk
+        );
+      } else {
         return al_list(
           xa_air_rt_s_hoist_and_invert(
             al_head(r1),
@@ -5819,8 +4542,6 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
           al_nth(int64_t{2}, r1),
           al_nth(int64_t{3}, r1)
         );
-      } else {
-        return xa_air_rt_s_while_version(x, env, env2, fs, assigned, depth, brk, r1, g1, lens, ivs);
       }
     }
   }
@@ -6459,164 +5180,13 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   return xa_air_rt_s_expand_defs(defs, stbl, ftbl, syncs, nullptr);
 }
 
-/// Returns `(e . K)` (`0 <= K <= 2147483647`) matching signed upper-bound on `i64` local `e` (`hi-p` = `t`: `>`/`>=`; `nil`: `<=`/`<`).
-// local
-[[nodiscard]] AlVal xa_air_rt_s_urange_k(auto c, auto env, auto hi_p) {
-  if (!(al_truthy(xa_air_rt_s_form_p(c, int64_t{3})))) {
-    return nullptr;
-  } else {
-    const auto op = al_head(c);
-    const auto a = al_nth(int64_t{1}, c);
-    const auto b = al_nth(int64_t{2}, c);
-    const auto s1 = (al_truthy(hi_p) ? al_sym(">") : al_sym("<="));
-    const auto s2 = (al_truthy(hi_p) ? al_sym("<") : al_sym(">="));
-    const auto w1 = (al_truthy(hi_p) ? al_sym(">=") : al_sym("<"));
-    const auto w2 = (al_truthy(hi_p) ? al_sym("<=") : al_sym(">"));
-    const auto p = [&]() -> AlVal {
-      if (al_eq(op, s1) || al_eq(op, w1)) {
-        return al_cons(a, b);
-      } else if (al_eq(op, s2) || al_eq(op, w2)) {
-        return al_cons(b, a);
-      } else {
-        return nullptr;
-      }
-    }();
-    const auto adj = ((al_eq(op, w1) || al_eq(op, w2)) ? int64_t{1} : int64_t{0});
-    if ((!al_is_null(p)) &&
-      al_is_sym(al_head(p)) &&
-      al_is_int(al_tail(p)) &&
-      (!al_is_f64(al_tail(p))) &&
-      (al_tail(p) >= adj) &&
-      (al_tail(p) <= (int64_t{2147483647} + adj)) &&
-      al_eq(xa_air_rt_s_binding(al_head(p), env), al_sym("i64"))) {
-      return al_cons(al_head(p), (al_tail(p) - adj));
-    } else {
-      return nullptr;
-    }
-  }
-}
-
-/// Returns local `i64` symbol `e` when `c` is `(< e 0)`/`(> 0 e)` (`or-p` true) or `(>= e 0)`/`(<= 0 e)` (`or-p` nil).
-// local
-[[nodiscard]] AlVal xa_air_rt_s_zero_cmp_sym(auto c, auto env, auto or_p) {
-  const auto o1 = (al_truthy(or_p) ? al_sym("<") : al_sym(">="));
-  const auto o2 = (al_truthy(or_p) ? al_sym(">") : al_sym("<="));
-  if (!(al_truthy(xa_air_rt_s_form_p(c, int64_t{3})))) {
-    return nullptr;
-  } else {
-    const auto s = [&]() -> AlVal {
-      if (al_eq(al_head(c), o1) && al_equal(al_nth(int64_t{2}, c), int64_t{0})) {
-        return al_nth(int64_t{1}, c);
-      } else if (al_eq(al_head(c), o2) && al_equal(al_nth(int64_t{1}, c), int64_t{0})) {
-        return al_nth(int64_t{2}, c);
-      } else {
-        return nullptr;
-      }
-    }();
-    if (al_is_sym(s) && al_eq(xa_air_rt_s_binding(s, env), al_sym("i64"))) {
-      return s;
-    } else {
-      return nullptr;
-    }
-  }
-}
-
-/// Fuses adjacent 1-bit-differing `(!= e C1)`+`(!= e C2)` (`and`) or `(= e C1)`+`(= e C2)` (`or`) on `i64` local `e`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_fuse_1bit(auto c1, auto c2, auto env, auto or_p) {
-  const auto op = (al_truthy(or_p) ? al_sym("=") : al_sym("!="));
-  if (al_truthy(xa_air_rt_s_form_p(c1, int64_t{3})) &&
-    al_truthy(xa_air_rt_s_form_p(c2, int64_t{3})) &&
-    al_eq(al_head(c1), op) &&
-    al_eq(al_head(c2), op) &&
-    al_is_sym(al_nth(int64_t{1}, c1)) &&
-    al_eq(al_nth(int64_t{1}, c1), al_nth(int64_t{1}, c2)) &&
-    al_eq(xa_air_rt_s_binding(al_nth(int64_t{1}, c1), env), al_sym("i64")) &&
-    al_is_int(al_nth(int64_t{2}, c1)) &&
-    (!(al_is_f64(al_nth(int64_t{2}, c1)))) &&
-    al_is_int(al_nth(int64_t{2}, c2)) &&
-    (!(al_is_f64(al_nth(int64_t{2}, c2)))) &&
-    (al_nth(int64_t{2}, c1) >= int64_t{0}) &&
-    (al_nth(int64_t{2}, c1) <= int64_t{2147483647}) &&
-    (al_nth(int64_t{2}, c2) >= int64_t{0}) &&
-    (al_nth(int64_t{2}, c2) <= int64_t{2147483647})) {
-    const auto d = (al_nth(int64_t{2}, c1) ^ al_nth(int64_t{2}, c2));
-    if ((d > int64_t{0}) && ((d & al_fx_sub(d, int64_t{1})) == int64_t{0})) {
-      return al_list(
-        op,
-        al_list(al_sym("bit-and"), al_nth(int64_t{1}, c1), al_list(al_sym("bit-not"), d)),
-        (al_nth(int64_t{2}, c1) & al_nth(int64_t{2}, c2))
-      );
-    } else {
-      return nullptr;
-    }
-  } else {
-    return nullptr;
-  }
-}
-
-/// Fuses adjacent signed zero+bound comparisons or 1-bit-differing constant equalities in `or`/`and`.
-/// Bit-exact for all 64-bit signed `e` (including `INT64_MIN` and `-1`) when `0 <= K <= 2^31 - 1`.
-// local
-[[nodiscard]] AlVal xa_air_rt_s_fuse_urange(auto cs, auto env, auto or_p, auto acc) {
-  const auto join_op = (al_truthy(or_p) ? al_sym("or") : al_sym("and"));
-  const auto uop = (al_truthy(or_p) ? al_sym("u>") : al_sym("u<="));
-  if (al_is_null(cs)) {
-    const auto r = al_reverse(acc);
-    if (al_is_null(al_tail(r))) {
-      return al_head(r);
-    } else {
-      return al_cons(join_op, r);
-    }
-  } else if (al_is_null(al_tail(cs))) {
-    return xa_air_rt_s_fuse_urange(nullptr, env, or_p, al_cons(al_head(cs), acc));
-  } else {
-    const auto c1 = al_head(cs);
-    const auto c2 = al_head(al_tail(cs));
-    const auto b1 = xa_air_rt_s_fuse_1bit(c1, c2, env, or_p);
-    const auto s1 = al_if(al_is_null(b1), [&]() { return xa_air_rt_s_zero_cmp_sym(c1, env, or_p); }, [&]() { return nullptr; });
-    const auto p2 = al_if(al_is_null(s1), [&]() { return nullptr; }, [&]() { return xa_air_rt_s_urange_k(c2, env, or_p); });
-    const auto s2 = al_if((al_is_null(b1) && al_is_null(p2)), [&]() { return xa_air_rt_s_zero_cmp_sym(c2, env, or_p); }, [&]() { return nullptr; });
-    const auto p1 = al_if(al_is_null(s2), [&]() { return nullptr; }, [&]() { return xa_air_rt_s_urange_k(c1, env, or_p); });
-    if (!al_is_null(b1)) {
-      return xa_air_rt_s_fuse_urange(al_tail(al_tail(cs)), env, or_p, al_cons(b1, acc));
-    } else if ((!al_is_null(s1)) && (!al_is_null(p2)) && al_eq(s1, al_head(p2))) {
-      return xa_air_rt_s_fuse_urange(
-        al_tail(al_tail(cs)),
-        env,
-        or_p,
-        al_cons(al_list(uop, s1, al_tail(p2)), acc)
-      );
-    } else if ((!al_is_null(s2)) && (!al_is_null(p1)) && al_eq(s2, al_head(p1))) {
-      return xa_air_rt_s_fuse_urange(
-        al_tail(al_tail(cs)),
-        env,
-        or_p,
-        al_cons(al_list(uop, s2, al_tail(p1)), acc)
-      );
-    } else {
-      return xa_air_rt_s_fuse_urange(al_tail(cs), env, or_p, al_cons(c1, acc));
-    }
-  }
-}
-
-/// Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, fuses signed range checks on pure
-/// `i64` locals into unsigned `(u> e K)` / `(u<= e K)`, and simplifies `(>=|< a (+ b 1))` when `b + 1` cannot overflow.
+/// Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, and simplifies `(>= a (+ b 1))`
+/// to `(> a b)` (and `(< a (+ b 1))` to `(<= a b)`) whenever `fs` proves `b` cannot overflow `b + 1`.
 [[nodiscard]] AlVal xa_air_rt_s_fold_cond(auto c, auto env, auto fs) {
   if (al_is_pair(c) && al_eq(al_head(c), al_sym("and")) && al_is_pair(al_tail(c))) {
-    const auto c1 = xa_air_rt_s_fold_and(c, env, fs);
-    if (al_is_pair(c1) && al_eq(al_head(c1), al_sym("and")) && al_is_pair(al_tail(c1))) {
-      return xa_air_rt_s_fuse_urange(al_tail(c1), env, nullptr, nullptr);
-    } else {
-      return c1;
-    }
+    return xa_air_rt_s_fold_and(c, env, fs);
   } else if (al_is_pair(c) && al_eq(al_head(c), al_sym("or")) && al_is_pair(al_tail(c))) {
-    const auto c1 = xa_air_rt_s_fold_or_loop(al_tail(c), env, fs, nullptr);
-    if (al_is_pair(c1) && al_eq(al_head(c1), al_sym("or")) && al_is_pair(al_tail(c1))) {
-      return xa_air_rt_s_fuse_urange(al_tail(c1), env, true, nullptr);
-    } else {
-      return c1;
-    }
+    return xa_air_rt_s_fold_or_loop(al_tail(c), env, fs, nullptr);
   } else if (al_truthy(xa_air_rt_s_form_p(c, int64_t{3})) &&
     (al_eq(al_head(c), al_sym(">=")) || al_eq(al_head(c), al_sym("<"))) &&
     al_truthy(xa_air_rt_s_form_p(al_nth(int64_t{2}, c), int64_t{3})) &&
@@ -6778,15 +5348,17 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   );
 }
 
-/// Inverts a versioned fast loop `(while (<= v (- bound K)) body...)` into a single range guard plus bottom-tested loop
-/// `(if (lens-test lens) slow (if (>= bound K) (let ((inv (- bound K))) (while 1 body... (if (> v inv) (break))))))`
-/// whenever `v` is proven 0 on entry, `1 <= K <= 4096`, `bound` is invariant and non-wrapping for `bound - K`, and `body` has no `continue`.
+/// Inverts a versioned single-length fast loop `(while (<= v (- len K)) body...)` into a single entry guard
+/// `(if (< len K) (if (< len 0) slow) (let ((inv (- len K))) (while 1 body... (if (> v inv) (break)))))`
+/// whenever `v` is proven 0 on entry, `1 <= K <= 4096`, and `body` has no `continue`. Otherwise returns nil.
 [[nodiscard]] AlVal xa_air_rt_s_try_invert_versioned(auto lens, auto slow_hoisted, auto fast_stmt, auto fs, auto depth, auto assigned) {
   if (al_is_null(lens) ||
+    (!al_is_null(al_tail(lens))) ||
     (!al_is_pair(fast_stmt)) ||
     (!(al_eq(al_head(fast_stmt), al_sym("while"))))) {
     return nullptr;
   } else {
+    const auto len_sym = al_head(lens);
     const auto cond_e = al_nth(int64_t{1}, fast_stmt);
     const auto body = al_tail(al_tail(fast_stmt));
     if (al_truthy(xa_air_rt_s_form_p(cond_e, int64_t{3})) &&
@@ -6795,36 +5367,12 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       al_truthy(xa_air_rt_s_form_p(al_nth(int64_t{2}, cond_e), int64_t{3})) &&
       al_eq(al_head(al_nth(int64_t{2}, cond_e)), al_sym("-")) &&
       al_is_sym(al_nth(int64_t{1}, al_nth(int64_t{2}, cond_e))) &&
+      al_truthy(xa_air_rt_s_sym_eq_p(al_nth(int64_t{1}, al_nth(int64_t{2}, cond_e)), len_sym, fs)) &&
       (!(al_truthy(xa_air_rt_in_list_p(al_str(al_nth(int64_t{1}, al_nth(int64_t{2}, cond_e))), assigned)))) &&
+      (!(al_truthy(xa_air_rt_in_list_p(al_str(len_sym), assigned)))) &&
       al_truthy([&]() -> AlVal {
         const auto k = al_nth(int64_t{2}, al_nth(int64_t{2}, cond_e));
-        const auto bs = al_nth(int64_t{1}, al_nth(int64_t{2}, cond_e));
-        return al_and(
-          al_is_int(k),
-          [&]() -> AlVal {
-            return al_and(
-              (!al_is_f64(k)),
-              [&]() -> AlVal {
-                return al_and(
-                  (k >= int64_t{1}),
-                  [&]() -> AlVal {
-                    return al_and(
-                      (k <= int64_t{4096}),
-                      [&]() -> AlVal {
-                        return al_or(
-                          xa_air_rt_s_sym_eq_any_p(bs, lens, fs),
-                          [&]() -> AlVal {
-                            return xa_air_rt_s_room_p(fs, al_str(bs), (int64_t{0} - k));
-                          }
-                        );
-                      }
-                    );
-                  }
-                );
-              }
-            );
-          }
-        );
+        return (al_is_int(k) && (!al_is_f64(k)) && (k >= int64_t{1}) && (k <= int64_t{4096}));
       }()) &&
       al_truthy([&]() -> AlVal {
         const auto vn = al_str(al_nth(int64_t{1}, cond_e));
@@ -6837,22 +5385,17 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       }()) &&
       (!al_truthy(xa_air_rt_s_has_continue_p(body)))) {
       const auto v_sym = al_nth(int64_t{1}, cond_e);
-      const auto bound_sym = al_nth(int64_t{1}, al_nth(int64_t{2}, cond_e));
       const auto k = al_nth(int64_t{2}, al_nth(int64_t{2}, cond_e));
       const auto inv_sym = al_sym(al_cat("xa-s-inv-", al_str(depth), "-0"));
       const auto bot_loop = al_cons(al_sym("while"), al_cons(sexp(al_sym("=="), int64_t{1}, int64_t{1}), al_append(body, al_list(al_list(al_sym("if"), al_list(al_sym(">"), v_sym, inv_sym), sexp(al_sym("break")))))));
       return al_list(
         al_sym("if"),
-        xa_air_rt_s_lens_test(lens),
-        slow_hoisted,
+        al_list(al_sym("<"), len_sym, k),
+        al_list(al_sym("if"), xa_air_rt_s_lens_test(lens), slow_hoisted),
         al_list(
-          al_sym("if"),
-          al_list(al_sym(">="), bound_sym, k),
-          al_list(
-            al_sym("let"),
-            al_list(al_list(inv_sym, al_sym("i64"), al_list(al_sym("-"), bound_sym, k))),
-            bot_loop
-          )
+          al_sym("let"),
+          al_list(al_list(inv_sym, al_sym("i64"), al_list(al_sym("-"), len_sym, k))),
+          bot_loop
         )
       );
     } else {

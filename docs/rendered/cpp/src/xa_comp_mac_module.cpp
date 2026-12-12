@@ -716,10 +716,9 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Qualifies ADT variant constructor names with the current module prefix, auto-promotes bare 0-arity type
-/// fields in the module's scope before qualifying each variant's field types, and keeps malformed variants
-/// and an improper variant tail verbatim for the post-expansion `data` validator.
-[[nodiscard]] AlVal xa_mod_rw_data_vars(auto vars, auto curmod, auto alltyps, auto tpset, auto env, auto acc) {
+/// Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
+/// keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
+[[nodiscard]] AlVal xa_mod_rw_data_vars(auto vars, auto curmod, auto tpset, auto env, auto acc) {
   if (al_is_null(vars)) {
     return al_reverse(acc);
   } else if (!al_is_pair(vars)) {
@@ -729,22 +728,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     if (al_is_sym(v)) {
       const auto vn = al_string_downcase(al_str(v));
       const auto nv = al_if(al_is_null(curmod), [&]() { return v; }, [&]() { return al_sym(al_cat(curmod, al_cat("/", vn))); });
-      return xa_mod_rw_data_vars(al_tail(vars), curmod, alltyps, tpset, env, al_cons(nv, acc));
+      return xa_mod_rw_data_vars(al_tail(vars), curmod, tpset, env, al_cons(nv, acc));
     } else if (al_is_pair(v)) {
       const auto vn = al_string_downcase(al_str(al_head(v)));
       const auto nv = al_if(al_is_null(curmod), [&]() { return al_head(v); }, [&]() { return al_sym(al_cat(curmod, al_cat("/", vn))); });
-      const auto fspecs = xa_mac_rewrite_fields_type_promote(al_tail(v), alltyps, tpset, nullptr);
-      const auto rfs = xa_mod_rw_struct_fields(fspecs, tpset, env, nullptr);
-      return xa_mod_rw_data_vars(
-        al_tail(vars),
-        curmod,
-        alltyps,
-        tpset,
-        env,
-        al_cons(al_cons(nv, rfs), acc)
-      );
+      const auto rfs = xa_mod_rw_struct_fields(al_tail(v), tpset, env, nullptr);
+      return xa_mod_rw_data_vars(al_tail(vars), curmod, tpset, env, al_cons(al_cons(nv, rfs), acc));
     } else {
-      return xa_mod_rw_data_vars(al_tail(vars), curmod, alltyps, tpset, env, al_cons(v, acc));
+      return xa_mod_rw_data_vars(al_tail(vars), curmod, tpset, env, al_cons(v, acc));
     }
   }
 }
@@ -1614,8 +1605,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
           alltypmap,
           xa_avl_put("__all_tparams", tpset, global_decls)
         );
-        const auto fields0 = xa_mac_struct_fields_in_with(f, alltyps, tpset);
-        const auto fields = xa_mac_rewrite_fields_type_promote(fields0, alltyps, tpset, nullptr);
+        const auto fields = xa_mac_struct_fields_in_with(f, alltyps, tpset);
         const auto qname = al_if(al_is_null(curmod), [&]() { return al_nth(int64_t{0}, hinfo); }, [&]() { return al_cat(curmod, al_cat("/", al_nth(int64_t{0}, hinfo))); });
         [[maybe_unused]] const auto _fchk = xa_mac_validate_fields(fields, "Struct error", qname, nullptr);
         const auto nhdr = xa_mod_rw_top_hdr(al_nth(int64_t{1}, f), curmod);
@@ -1631,14 +1621,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       } else if (al_equal(hn, "data")) {
         const auto hinfo = xa_parse_type_hdr(al_nth(int64_t{1}, f), "Data error");
         const auto tpset = xa_str_list_to_avl(al_nth(int64_t{2}, hinfo), nullptr);
-        const auto alltypmap = xa_mod_all_types_env(env);
-        const auto alltyps = xa_mod_put_tdecls(
-          xa_avl_keys_stk(al_list(alltypmap), nullptr),
-          alltypmap,
-          xa_avl_put("__all_tparams", tpset, global_decls)
-        );
         const auto nhdr = xa_mod_rw_top_hdr(al_nth(int64_t{1}, f), curmod);
-        const auto nvs = xa_mod_rw_data_vars(al_tail(al_tail(f)), curmod, alltyps, tpset, env, nullptr);
+        const auto nvs = xa_mod_rw_data_vars(al_tail(al_tail(f)), curmod, tpset, env, nullptr);
         return xa_mod_rw_top_list_u(
           global_decls,
           partial,
@@ -2524,7 +2508,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     } else {
       const auto nm = al_string_downcase(al_nth(int64_t{1}, m));
       const auto arity = [&]() -> AlVal {
-        if (al_equal(hn, al_sym("__xa_type_meta")) || al_equal(hn, al_sym("__xa_newtype_meta"))) {
+        if (al_equal(hn, al_sym("__xa_type_meta"))) {
           return al_nth(int64_t{2}, m);
         } else if (al_is_pair(al_tail(al_tail(al_tail(al_tail(m))))) && al_is_int(al_nth(int64_t{4}, m))) {
           return al_nth(int64_t{4}, m);
@@ -5678,9 +5662,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Expands type aliases across all variant field lists of a `data` declaration, auto-promoting bare 0-arity
-/// declared/alias/builtin/type-param fields first (an improper variant or field tail is kept verbatim).
-[[nodiscard]] AlVal xa_ta_rw_data_vars(auto vars, auto declstbl, auto tpset, auto submap, auto sdmap, auto tamap, auto tlim, auto acc) {
+/// Expands type aliases across all variant field lists of a `data` declaration (an improper variant tail is kept).
+[[nodiscard]] AlVal xa_ta_rw_data_vars(auto vars, auto submap, auto sdmap, auto tamap, auto tlim, auto acc) {
   if (al_is_null(vars)) {
     return al_reverse(acc);
   } else if (!al_is_pair(vars)) {
@@ -5688,28 +5671,16 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   } else {
     const auto v = al_head(vars);
     if (al_is_pair(v)) {
-      const auto fspecs = xa_mac_rewrite_fields_type_promote(al_tail(v), declstbl, tpset, nullptr);
       return xa_ta_rw_data_vars(
         al_tail(vars),
-        declstbl,
-        tpset,
         submap,
         sdmap,
         tamap,
         tlim,
-        al_cons(al_cons(al_head(v), xa_ta_rw_struct_fields(fspecs, submap, sdmap, tamap, tlim, nullptr)), acc)
+        al_cons(al_cons(al_head(v), xa_ta_rw_struct_fields(al_tail(v), submap, sdmap, tamap, tlim, nullptr)), acc)
       );
     } else {
-      return xa_ta_rw_data_vars(
-        al_tail(vars),
-        declstbl,
-        tpset,
-        submap,
-        sdmap,
-        tamap,
-        tlim,
-        al_cons(v, acc)
-      );
+      return xa_ta_rw_data_vars(al_tail(vars), submap, sdmap, tamap, tlim, al_cons(v, acc));
     }
   }
 }
@@ -5768,8 +5739,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         const auto tps = al_nth(int64_t{2}, hinfo);
         const auto tpset = xa_str_list_to_avl(tps, nullptr);
         const auto sub0 = xa_ta_tpset_submap(tps, nullptr);
-        const auto fields0 = xa_mac_struct_fields_in_with(f, declstbl, tpset);
-        const auto fields = xa_mac_rewrite_fields_type_promote(fields0, declstbl, tpset, nullptr);
+        const auto fields = xa_mac_struct_fields_in_with(f, declstbl, tpset);
         const auto nfields = xa_ta_rw_struct_fields(fields, sub0, sdmap, tamap, tlim, nullptr);
         return xa_ta_rw_top_loop(
           al_tail(forms),
@@ -5782,19 +5752,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       } else if (al_equal(hn, "data")) {
         const auto hdr = al_nth(int64_t{1}, f);
         const auto hinfo = xa_parse_type_hdr(hdr, "Data error");
-        const auto tps = al_nth(int64_t{2}, hinfo);
-        const auto tpset = xa_str_list_to_avl(tps, nullptr);
-        const auto sub0 = xa_ta_tpset_submap(tps, nullptr);
-        const auto nvs = xa_ta_rw_data_vars(
-          al_tail(al_tail(f)),
-          declstbl,
-          tpset,
-          sub0,
-          sdmap,
-          tamap,
-          tlim,
-          nullptr
-        );
+        const auto sub0 = xa_ta_tpset_submap(al_nth(int64_t{2}, hinfo), nullptr);
+        const auto nvs = xa_ta_rw_data_vars(al_tail(al_tail(f)), sub0, sdmap, tamap, tlim, nullptr);
         return xa_ta_rw_top_loop(
           al_tail(forms),
           sdmap,

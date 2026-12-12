@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 58 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 57 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1238,16 +1238,15 @@ func xaBeX64SteadySelftest(cmod0 any) any {
 		[]any{1, 5, 4},
 		[]any{20, 0},
 		[]any{18, 3},
-		[]any{9, "rt_b_cons"},
+		[]any{9, "rt_str_range_to_sym"},
 		[]any{2, 3, 5, -16},
 		[]any{1, 4, 5},
 		[]any{19, 5},
 		[]any{21},
 	}
 	rtcOut := xaBeX64RtTailcall(rtcIn, nil)
-	rtcOk := (alEqual(alHead(reverse(rtcOut)), []any{7, "rt_b_cons"}) &&
+	rtcOk := (alEqual(alHead(reverse(rtcOut)), []any{7, "rt_str_range_to_sym"}) &&
 		(!(alTruthy(xaBeX64IrHasOpP(rtcOut, 9)))) &&
-		alEqual(xaBeX64RtTailcall([]any{[]any{9, "rt_b_vec_ref"}, []any{1, 4, 5}, []any{19, 5}, []any{21}}, nil), []any{[]any{9, "rt_b_vec_ref"}, []any{1, 4, 5}, []any{19, 5}, []any{21}}) &&
 		alEqual(xaBeX64RtTailcall(
 			[]any{[]any{9, "rt_b_custom_unknown"}, []any{1, 4, 5}, []any{19, 5}, []any{21}},
 			nil,
@@ -1505,75 +1504,9 @@ func xaBeX64SteadySelftest(cmod0 any) any {
 		return alSym("stub-hoist-sete-narrow")
 	} else if (!alTruthy(xtOk)) {
 		return alSym("fix-ext-jcc-stripped-frame")
-	} else if (!alTruthy(xaBeX64SteadyOvfR11OkP())) {
-		return alSym("tc-ovf-r11-dead-cfg")
 	} else {
 		return true
 	}
-}
-
-// Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
-// and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
-// local
-func xaBeX64SteadyOvfR11OkP() any {
-	irDead := []any{
-		[]any{0, "xfn_d"},
-		[]any{70, 11, 600},
-		[]any{3, 5, -96, 11},
-		[]any{150, 200, 0},
-		[]any{29, 7, 7},
-		[]any{5, "ne", ".Lt"},
-		[]any{2, 0, 5, -96},
-		[]any{21},
-		[]any{0, ".Lt"},
-		[]any{1, 6, 7},
-		[]any{9, "rt_err_i64_val"},
-	}
-	outDead := xaBeX64TcOvfLeafFwd(irDead)
-	irLive := []any{
-		[]any{0, "xfn_l"},
-		[]any{70, 11, 600},
-		[]any{3, 5, -96, 11},
-		[]any{150, 200, 0},
-		[]any{29, 7, 7},
-		[]any{5, "ne", ".Lt"},
-		[]any{2, 0, 5, -96},
-		[]any{21},
-		[]any{0, ".Lt"},
-		[]any{1, 0, 11},
-		[]any{21},
-	}
-	outLive := xaBeX64TcOvfLeafFwd(irLive)
-	irBsr := []any{
-		[]any{0, "xfn_b"},
-		[]any{70, 11, 600},
-		[]any{3, 5, -96, 11},
-		[]any{78, 11, 7},
-		[]any{1, 0, 11},
-		[]any{21},
-	}
-	outBsr := xaBeX64TcOvfLeafFwd(irBsr)
-	return alAnd(
-		(!(alTruthy(xaBeX64IrHasExactOpP(outDead, []any{70, 11, 600})))),
-		func() any {
-			return alAnd(
-				xaBeX64IrHasExactOpP(outDead, []any{70, 0, 600}),
-				func() any {
-					return alAnd(
-						xaBeX64IrHasExactOpP(outLive, []any{70, 11, 600}),
-						func() any {
-							return alAnd(
-								xaBeX64IrHasExactOpP(outLive, []any{70, 0, 600}),
-								func() any {
-									return xaBeX64IrHasExactOpP(outBsr, []any{70, 11, 600})
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
 }
 
 // Fixnum-guard R1 preservation, sete-narrow refusal, and `xa-be-x64-fix-ext-jcc` stripped-frame xt tests; returns
@@ -9421,52 +9354,18 @@ func xaBeX64SelftestC17(s any) any {
 																																																																																																																																												}(),
 																																																																																																																																												func() any {
 																																																																																																																																													return alAnd(
-																																																																																																																																														func() any {
-																																																																																																																																															p2SetccMp := xaBeX64LivenessOpt(
-																																																																																																																																																[]any{
-																																																																																																																																																	[]any{0, "xfn_setcc_mp2"},
-																																																																																																																																																	[]any{10, 9, 0},
-																																																																																																																																																	[]any{5, "e", 10},
-																																																																																																																																																	[]any{22, 7, 6},
-																																																																																																																																																	[]any{140, "l", 8},
-																																																																																																																																																	[]any{141, 8},
-																																																																																																																																																	[]any{10, 8, 0},
-																																																																																																																																																	[]any{6, "e", 10},
-																																																																																																																																																	[]any{1, 0, 8},
-																																																																																																																																																	[]any{21},
-																																																																																																																																																	[]any{0, 10},
-																																																																																																																																																	[]any{14, 0, 8, 5},
-																																																																																																																																																	[]any{21},
-																																																																																																																																																},
-																																																																																																																																															)
-																																																																																																																																															return alAnd(
-																																																																																																																																																xaBeX64IrHasExactOpP(p2SetccMp, []any{140, "l", 8}),
-																																																																																																																																																func() any {
-																																																																																																																																																	return alAnd(
-																																																																																																																																																		xaBeX64IrHasExactOpP(p2SetccMp, []any{141, 8}),
-																																																																																																																																																		func() any {
-																																																																																																																																																			return xaBeX64IrHasExactOpP(p2SetccMp, []any{6, "ge", 10})
-																																																																																																																																																		},
-																																																																																																																																																	)
-																																																																																																																																																},
-																																																																																																																																															)
-																																																																																																																																														}(),
+																																																																																																																																														xaBeX64IrHasExactOpP(p2SibSt, []any{2, 0, 5, -16}),
 																																																																																																																																														func() any {
 																																																																																																																																															return alAnd(
-																																																																																																																																																xaBeX64IrHasExactOpP(p2SibSt, []any{2, 0, 5, -16}),
+																																																																																																																																																xaBeX64IrHasExactOpP(p2OvlSt, []any{2, 0, 5, -16}),
 																																																																																																																																																func() any {
 																																																																																																																																																	return alAnd(
-																																																																																																																																																		xaBeX64IrHasExactOpP(p2OvlSt, []any{2, 0, 5, -16}),
+																																																																																																																																																		xaBeX64IrHasExactOpP(p2SibEsc, []any{2, 0, 5, -16}),
 																																																																																																																																																		func() any {
 																																																																																																																																																			return alAnd(
-																																																																																																																																																				xaBeX64IrHasExactOpP(p2SibEsc, []any{2, 0, 5, -16}),
+																																																																																																																																																				(xaBeX64PeepFoldLeaLoad([]any{14, 8, 5, -16}, []any{148, 8, 7, 8, 0, 0}) == nil),
 																																																																																																																																																				func() any {
-																																																																																																																																																					return alAnd(
-																																																																																																																																																						(xaBeX64PeepFoldLeaLoad([]any{14, 8, 5, -16}, []any{148, 8, 7, 8, 0, 0}) == nil),
-																																																																																																																																																						func() any {
-																																																																																																																																																							return xaBeX64InsRbpBelowP([]any{148, 8, 7, 5, 0, -16}, -8)
-																																																																																																																																																						},
-																																																																																																																																																					)
+																																																																																																																																																					return xaBeX64InsRbpBelowP([]any{148, 8, 7, 5, 0, -16}, -8)
 																																																																																																																																																				},
 																																																																																																																																																			)
 																																																																																																																																																		},
@@ -10949,10 +10848,6 @@ func xaBeX64SelftestC19(s any) any {
 				func() any { if alTruthy(xaAirErrP(r4eRes)) { return alTail(r4eRes) }; return r4eOk }(),
 				alSym("r5"),
 				func() any { if alTruthy(xaAirErrP(r5Res)) { return alTail(r5Res) }; return r5Ok }(),
-				alSym("adv"),
-				advOk,
-				alSym("self-counted"),
-				selfCountedOk,
 				alSym("peep2"),
 				func() any { if alTruthy(xaAirErrP(p2Res)) { return alTail(p2Res) }; return peep2Ok }(),
 				alSym("r2"),

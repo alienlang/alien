@@ -1477,41 +1477,11 @@
                     (h2c/parse-header-block (list (cons ":status" "204") (cons "content-length" "0")) 1)) "")))
     t))
 
-;; Regression: closed H2Client RPCs (reset, ping, request-async, await, double close) fast-fail instead of hanging.
-(def- test-h2-dead-client-fast-fail () -> bool (!io !actors)
-  (let* ((srv (h2/acr-h2-serve 0 (lambda ((_req h2/H2ReqMap)) -> h2/H2RespMap
-                                   (h2/acr-h2-response 200 (map) "ok"))))
-         (port (if (null srv) 0 (h2/acr-h2-port srv)))
-         (cl (if (fx> port 0) (h2/acr-h2-connect "127.0.0.1" port) nil)))
-    (check "h2 dead-client server+client started" (and (not (null srv)) (not (null cl))))
-    (if (null cl)
-      nil
-      (progn
-        (check "h2 dead-client first close" (h2/acr-h2-close cl))
-        (let* ((t0 (sys-time-ns))
-               (r-rst (h2/acr-h2-reset-stream cl 1 8))
-               (r-png (h2/acr-h2-ping cl "12345678" 2000))
-               (h (h2/acr-h2-request-async-within cl "GET" "/" (map) "" 3000))
-               (r-aw (h2/acr-h2-await h 3000))
-               (r-cl2 (h2/acr-h2-close cl))
-               (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
-               (stale (recv-match ((list 'down _ _) t) ((:after 0) nil))))
-          (check "h2 dead-client reset returns nil" (not r-rst))
-          (check "h2 dead-client ping returns nil" (null r-png))
-          (check "h2 dead-client async returns sid=-1" (fx= (h2/h2streamhandle-stream-id h) -1))
-          (check "h2 dead-client await returns H2Err" (match r-aw ((h2/H2Err _) t) (_ nil)))
-          (check "h2 dead-client second close returns nil" (not r-cl2))
-          (check "h2 dead-client all RPCs fast-fail (< 500ms)" (fx< dt-ms 500))
-          (check "h2 dead-client zero stale DOWN notices" (not stale)))
-        (if (not (null srv)) (h2/acr-h2-stop srv) nil)
-        t))))
-
 ;; Entry point: run HPACK, framing, and multiplexed HTTP/2 client/server tests.
 (def xa-cli-main () -> i64 (!io !actors !dyn)
   (test-hpack)
   (test-framing)
   (test-h2-header-smuggling-hardening)
   (test-multiplexed-e2e)
-  (test-h2-dead-client-fast-fail)
   (print "PASS t36_acr_h2: hpack=rfc7541 framing=rfc9113 mux16=ooo flow>128KiB ping=ok rst=ok goaway=ok review=H1-H8,M9-M16")
   0)

@@ -3357,14 +3357,7 @@ def xa_be_x64_neg_err_stub_p(blk):
 def xa_be_x64_base_cold_p(bid, blk, bjoin_m):
     return (
         al_or(
-            (
-                al_or(
-                    xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold"),
-                    lambda: xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "pwf-cold")
-                )
-                if pairp(xa_air_blk_attrs(blk))
-                else None
-            ),
+            (xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold") if pairp(xa_air_blk_attrs(blk)) else None),
             lambda: (
                 True
                 if ((not (bjoin_m is None)) and (xa_air_blk_name(blk) in bjoin_m))

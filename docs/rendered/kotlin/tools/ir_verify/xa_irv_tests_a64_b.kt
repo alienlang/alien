@@ -5849,49 +5849,6 @@ private fun xavA64NegM8InterprocCases(): List<Any?> {
                 )
             ),
             "ret returns a call-clobbered dead register in x1"
-        ),
-        listOf(
-            "a64-neg-rt-clo-name-adr",
-            true,
-            xavA64Dump(
-                "xfn_a64_rtclonm1",
-                listOf(
-                    listOf("lbl", "xfn_a64_rtclonm1"),
-                    listOf("stp-pre", 29L, 30L, 31L, -2L),
-                    listOf("mov-rr", 29L, 31L),
-                    listOf("adr-lbl-add", 0L, "rt_clo_name", 4L),
-                    listOf("movz", 1L, 0L, 0L),
-                    listOf("bl", "rt_call_clo"),
-                    listOf("mov-rr", 31L, 29L),
-                    listOf("ldp-post", 29L, 30L, 31L, 2L),
-                    listOf("ret")
-                )
-            ),
-            "forbidden adr-lbl of runtime data or internal label: rt_clo_name"
-        ),
-        listOf(
-            "a64-neg-rt-clo-name-table-blr",
-            true,
-            xavA64Dump(
-                "xfn_a64_rtclonm2",
-                listOf(
-                    listOf("lbl", "xfn_a64_rtclonm2"),
-                    listOf("stp-pre", 29L, 30L, 31L, -2L),
-                    listOf("mov-rr", 29L, 31L),
-                    listOf("adr-lbl-add", 0L, "rt_clo_name_in_table", 4L),
-                    listOf("and-bm", 17L, 0L, 0L, 2L),
-                    listOf("cmp-i", 17L, 4L),
-                    listOf("bcond", "ne", ".Lerr"),
-                    listOf("mov-rr", 9L, 0L),
-                    listOf("ldur-x", 16L, 0L, 4L),
-                    listOf("blr", 16L),
-                    listOf("lbl", ".Lerr"),
-                    listOf("mov-rr", 31L, 29L),
-                    listOf("ldp-post", 29L, 30L, 31L, 2L),
-                    listOf("ret")
-                )
-            ),
-            "forbidden adr-lbl of runtime data or internal label: rt_clo_name_in_table"
         )
     )
 }

@@ -290,34 +290,15 @@
         (trail (and (fx>= hl-len sub-len) (string-eq-at hl 0 subp)))
         (t (equal hl subp)))))
 
-  ;; Continuation frame for O(1)-stack iterative DbPred evaluation (prevents Wasm32 overflow on wide and/or chains).
-  (data PredCont
-    (PCAnd (rhs DbPred))
-    (PCOr (rhs DbPred))
-    (PCNot))
-
-  ;; Unified self-tail-recursive evaluator for DbPred: mode 0 evaluates cur, mode 1 applies val to conts.
-  (def- eval-db-pred-go ((mode i64) (cur DbPred) (val bool) (row (vec dbt/DbVal)) (conts (list PredCont))) -> bool
-    (if (fx= mode 1)
-      (if (null conts)
-        val
-        (let ((rest (cdr conts)))
-          (match (car conts)
-            ((PCAnd rhs) (if val (eval-db-pred-go 0 rhs nil row rest) (eval-db-pred-go 1 cur nil row rest)))
-            ((PCOr rhs) (if val (eval-db-pred-go 1 cur t row rest) (eval-db-pred-go 0 rhs nil row rest)))
-            ((PCNot) (eval-db-pred-go 1 cur (not val) row rest)))))
-      (match cur
-        ((PBase ap) (eval-db-pred-go 1 cur (fx= (aql/aql-pred-eval ap row) 1) row conts))
-        ((PLike ci pat)
-         (let ((ok (if (or (fx< ci 0) (fx>= ci (len row))) nil (like-match-p (dbval-str (at row ci)) pat))))
-           (eval-db-pred-go 1 cur ok row conts)))
-        ((PAnd a b) (eval-db-pred-go 0 a nil row (cons (PCAnd b) conts)))
-        ((POr a b) (eval-db-pred-go 0 a nil row (cons (PCOr b) conts)))
-        ((PNot a) (eval-db-pred-go 0 a nil row (cons (PCNot) conts))))))
-
-  ;; Evaluate a DbPred over one value vector using db.aql/aql-pred-eval in O(1) call stack.
+  ;; Evaluate a DbPred over one value vector using db.aql/aql-pred-eval.
   (def- eval-db-pred ((p DbPred) (row (vec dbt/DbVal))) -> bool
-    (eval-db-pred-go 0 p nil row nil))
+    (match p
+      ((PBase ap) (fx= (aql/aql-pred-eval ap row) 1))
+      ((PLike ci pat)
+       (if (or (fx< ci 0) (fx>= ci (len row))) nil (like-match-p (dbval-str (at row ci)) pat)))
+      ((PAnd a b) (and (eval-db-pred a row) (eval-db-pred b row)))
+      ((POr a b) (or (eval-db-pred a row) (eval-db-pred b row)))
+      ((PNot a) (not (eval-db-pred a row)))))
 
   ;; Filter value vectors by DbPred.
   (def- filter-val-rows ((rows (list (vec dbt/DbVal))) (p DbPred) (acc (list (vec dbt/DbVal))))

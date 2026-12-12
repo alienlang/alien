@@ -1684,12 +1684,10 @@ private fun xaAirRtW1dAeadAesDispatch(): Any? {
                         listOf("!=", listOf("and", "fl", 2L), 0L),
                         listOf(
                             "let",
-                            listOf(listOf("ctx", "ptr", listOf("alloca", 40L))),
+                            listOf(listOf("ctx", "ptr", listOf("alloca", 24L))),
                             listOf("store", "i64", "ctx", 0L, "kp"),
                             listOf("store", "i64", "ctx", 8L, "bp"),
                             listOf("store", "i64", "ctx", 16L, "op"),
-                            listOf("store", "i64", "ctx", 24L, 0L),
-                            listOf("store", "i64", "ctx", 32L, 0L),
                             listOf(
                                 "let",
                                 listOf(listOf("rc", "i64", listOf("call", "rt_aead_aes128_ecb_hw", listOf("ptr->i64", "ctx")))),

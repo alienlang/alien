@@ -3714,12 +3714,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(al_sym("!="), sexp(al_sym("and"), al_sym("fl"), int64_t{2}), int64_t{0}),
             sexp(
               al_sym("let"),
-              sexp(sexp(al_sym("ctx"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{40}))),
+              sexp(sexp(al_sym("ctx"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{24}))),
               sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{0}, al_sym("kp")),
               sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{8}, al_sym("bp")),
               sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{16}, al_sym("op")),
-              sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{24}, int64_t{0}),
-              sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{32}, int64_t{0}),
               sexp(
                 al_sym("let"),
                 sexp(

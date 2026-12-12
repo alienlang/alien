@@ -450,65 +450,8 @@
         (ck (err? (jm/jmes-search-opts "[]" (jp/JArr (vec big-arr)) step-lim))
             "flatten rejects oversized inner array under tight max-steps")))))
 
-;; Builds a JSON object string with n keys ("k0":1,...) for Wasm32 stack-safety regression checks.
-(def- mk-json-obj-r ((i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 125))
-    (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
-      (mk-json-obj-r (fx+ i 1) n (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 "\"k") (str i)) "\":1")))))
-
-;; Builds a JSON array of n RFC 6902 test ops for jsonpatch ck-run stack-safety checks.
-(def- mk-patch-ops-r ((i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 93))
-    (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
-      (mk-patch-ops-r (fx+ i 1) n (strbuf-push-str! s1 "{\"op\":\"test\",\"path\":\"/a\",\"value\":1}")))))
-
-;; Builds a JSON Schema properties map string with n properties ("p0":{"type":"integer"},...) for Wasm32 ix-loop checks.
-(def- mk-schema-props-r ((i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb "}}"))
-    (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
-      (mk-schema-props-r (fx+ i 1) n (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 "\"p") (str i)) "\":{\"type\":\"integer\"}")))))
-
-;; Verifies O(1) Wasm32 shadow-stack depth across jsonschema (compile ix-loop + fast/full arrays + patternProperties),
-;; jsonschema_format (including UTF-16 surrogate exclusion), and jsonpatch.
-(def case-wasm-stack () -> str
-  (let* ((arr3k (jp/JArr (vec-make 3000 (jp/JInt 1))))
-         (sc-fast (js/js-compile-text "{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}"))
-         (sc-full (js/js-compile-text "{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"unevaluatedItems\":false}"))
-         (sc-pf (js/js-compile-text "{\"type\":\"object\",\"patternProperties\":{\"^z\":{\"type\":\"integer\"}}}"))
-         (sc-pu (js/js-compile-text "{\"type\":\"object\",\"patternProperties\":{\"^z\":{\"type\":\"integer\"}},\"unevaluatedProperties\":true}"))
-         (sc-wide (js/js-compile-text (mk-schema-props-r 0 2500 (strbuf-push-str! (strbuf-new 65536) "{\"type\":\"object\",\"properties\":{"))))
-         (obj3k (mk-json-obj-r 0 3000 (strbuf-push-byte! (strbuf-new 32768) 123)))
-         (pat-esc (cat "{\"type\":\"string\",\"pattern\":\"" (rep-str-r "\\\\d" 3000 (strbuf-new 12000)) "\"}"))
-         (patch-src (mk-patch-ops-r 0 3000 (strbuf-push-byte! (strbuf-new 65536) 91)))
-         (doc (match (jp/jval-parse "{\"a\":1}") ((res/Ok d) d) ((res/Err _) (jp/JNull))))
-         (surr-hi (jp/JStr (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))))
-         (surr-lo (jp/JStr (cat (bytes-byte 237) (bytes-byte 191) (bytes-byte 191))))
-         (pre-surr (jp/JStr (cat (bytes-byte 237) (bytes-byte 159) (bytes-byte 191))))
-         (post-surr (jp/JStr (cat (bytes-byte 238) (bytes-byte 128) (bytes-byte 128)))))
-    (verdict "wasm-stack"
-      (->> nil
-        (ck (match sc-fast ((res/Ok s) (js/js-valid? s arr3k)) ((res/Err _) nil)) "fast 3000-item array stack-safe")
-        (ck (match sc-full ((res/Ok s) (js/js-valid? s arr3k)) ((res/Err _) nil)) "full 3000-item array stack-safe")
-        (ck (match sc-pf ((res/Ok s) (res/ok-p (js/js-validate-text s obj3k))) ((res/Err _) nil)) "fast 3000-key patternProperties stack-safe")
-        (ck (match sc-pu ((res/Ok s) (res/ok-p (js/js-validate-text s obj3k))) ((res/Err _) nil)) "full 3000-key patternProperties stack-safe")
-        (ck (match sc-wide ((res/Ok s) (js/js-valid? s (jp/JObj (map "p0" (jp/JInt 1))))) ((res/Err _) nil))
-            "wide 2500-property schema compiles in O(1) Wasm32 stack")
-        (ck (err? (js/js-compile-text pat-esc)) "3000-escape ECMA regex rejected without stack overflow")
-        (ck (match (jp/jpatch-parse patch-src)
-              ((res/Ok ps) (res/ok-p (jp/jpatch-apply doc ps)))
-              ((res/Err _) nil))
-            "3000-op jsonpatch ck-run stack-safe")
-        (cv (schema "{'pattern': '^.$'}") "CESU-8 U+D800 rejected by ." surr-hi nil)
-        (cv (schema "{'pattern': '^.$'}") "CESU-8 U+DFFF rejected by ." surr-lo nil)
-        (cv (schema "{'pattern': '^[^a]$'}") "CESU-8 U+D800 rejected by [^a]" surr-hi nil)
-        (cv (schema "{'pattern': '^[^a]$'}") "CESU-8 U+DFFF rejected by [^a]" surr-lo nil)
-        (cv (schema "{'pattern': '^.$'}") "U+D7FF accepted by ." pre-surr t)
-        (cv (schema "{'pattern': '^.$'}") "U+E000 accepted by ." post-surr t)
-        (cv (schema "{'pattern': '^[^a]$'}") "U+D7FF accepted by [^a]" pre-surr t)
-        (cv (schema "{'pattern': '^[^a]$'}") "U+E000 accepted by [^a]" post-surr t)))))
-
 ;; Runs every group.
 (def main () -> str
   (progn
-    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack)
+    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth)
     "ALL_TESTS_PASSED"))

@@ -4964,7 +4964,7 @@ func xaAirOptLKindGuardFold(_ fn: Any?) -> Any? {
 /// FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 /// W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 func xaAirOptLFnPre(_ fn0: Any?) -> Any? {
-    let f0 = xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))))
+    let f0 = xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))))
     let f1 = xaAirOptLicmFn(xaAirOptLicmVsumFn(f0))
     let caps1 = xaAirFnCaps(f1)
     let f2 = ({
@@ -5114,7 +5114,7 @@ func xaAirOptLFnCore(_ fn0: Any?) -> Any? {
         dr.1 != nil ||
         nth(2, pc) != nil) {
         let nfn = xaAirOptRebuildFnBi(fn, cr.0, nth(1, pc))
-        if (o2P != nil && (srChg != nil || nth(2, gv) != nil || nth(2, pc) != nil)) {
+        if (o2P != nil && (nth(2, gv) != nil || nth(2, pc) != nil)) {
             let dfn = xaAirOptLDomPropFn(nfn)
             if dfn == nfn {
                 return nfn

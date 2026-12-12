@@ -471,25 +471,20 @@ func xaGtypEffEraseArgsBadP(name any, mode any, args any, idx any, subst any) an
 	}
 }
 
-// Wrapper testing whether collapsing `t1` (`("g"/"m" name args)` or `("vn" ...)`) to a bare type string discards an
-// invariant or contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
-// (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`, `(vec pure-g 1)` as `vec`).
+// Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
+// contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+// (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
 func xaGtypEffEraseBadP(t1 any, subst any) any {
-	return alOr(
-		alAnd(xaGtypVnP(t1), func() any { return xaGtypEffClaimNegP(nth(2, t1), subst) }),
+	return alAnd(
+		pairp(t1),
 		func() any {
 			return alAnd(
-				pairp(t1),
+				(alEqual(alHead(t1), "g") || alEqual(alHead(t1), "m")),
 				func() any {
-					return alAnd(
-						(alEqual(alHead(t1), "g") || alEqual(alHead(t1), "m")),
+					return alOr(
+						xaGtypEffEraseArgsBadP(nth(1, t1), xaGtypInvMode(nth(1, t1)), nth(2, t1), 0, subst),
 						func() any {
-							return alOr(
-								xaGtypEffEraseArgsBadP(nth(1, t1), xaGtypInvMode(nth(1, t1)), nth(2, t1), 0, subst),
-								func() any {
-									return xaGtypEraseNegP(t1, subst)
-								},
-							)
+							return xaGtypEraseNegP(t1, subst)
 						},
 					)
 				},

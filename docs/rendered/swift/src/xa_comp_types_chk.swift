@@ -2087,25 +2087,22 @@ func xaGtypCheckModLim(_ names: Any?, _ funs: Any?, _ tops: Any?, _ ft2: Any?, _
     let midx = (gidx == nil ? nil : xaGtypBuildMono(mapKeys(gidx), gidx, tpidx, efidx, alltp, st1, [:]))
     let fnidx = (ft2 == nil ? nil : xaGtypBuildFt2Norm(mapKeys(ft2), ft2, gidx, hasGen, st1, [:]))
     let st0a = ((((((st1.merging([" ?gfn-index": gidx]) { _, new in new }).merging([" ?gfntp-index": tpidx]) { _, new in new }).merging([" ?gfneff-index": efidx]) { _, new in new }).merging([" ?gfn-mono": midx]) { _, new in new }).merging([" ?ft2-norm": fnidx]) { _, new in new }).merging([" ?has-user-std": hasUstd]) { _, new in new }).merging([" ?has-struct-data": hasSd]) { _, new in new }
-    let st0b = xaGtypWithNtNoms(
-        keys,
-        ({
-            if hasGen != nil {
-                return xaGtypWithFnNoms(
+    let st0b = ({
+        if hasGen != nil {
+            return xaGtypWithFnNoms(
+                keys,
+                xaGtypWithPidNoms(
                     keys,
-                    xaGtypWithPidNoms(
+                    xaGtypWithClaimNoms(
                         keys,
-                        xaGtypWithClaimNoms(
-                            keys,
-                            xaGtypWithTvarNoms(keys, st0a.merging([" ?gtyp-msets": msets]) { _, new in new })
-                        )
+                        xaGtypWithTvarNoms(keys, st0a.merging([" ?gtyp-msets": msets]) { _, new in new })
                     )
                 )
-            } else {
-                return st0a
-            }
-        }())
-    )
+            )
+        } else {
+            return st0a
+        }
+    }())
     let evtbl = (hasGen != nil ? xaGtypEffvarTbl(keys, st0b) : nil)
     let st0_2 = (evtbl == nil ? st0b : st0b.merging([" ?effcov": evtbl]) { _, new in new })
     let eligible = xaGtypInferNames(names, funs, st0_2, hasGen, nil)
@@ -3322,8 +3319,7 @@ func xaInferTypesModChkSubset(_ mod: Any?, _ chkNames: Any?) -> Any? {
                     (strictP != nil ||
                         xaSbHasP(" ?has_gen", st0) != nil ||
                         xaSbHasP(" ?has_ho", st0) != nil ||
-                        xaSbHasP(" ?has_ho_strong", st0) != nil ||
-                        (xaNteNeededP(st0) != nil && (xaSbHasP(" ?nt_erased", st0)) == nil)) &&
+                        xaSbHasP(" ?has_ho_strong", st0) != nil) &&
                     (st0 == nil || (xaSbHasP(" ?o2_transformed", st0)) == nil))))
         let ut0 = xaCmodUtbl(mod)
         let msets = ({
@@ -3596,25 +3592,22 @@ func xaGtypCheckModLimSub(_ names: Any?, _ chkNames: Any?, _ funs: Any?, _ tops:
     let midx = (gidx == nil ? nil : xaGtypBuildMono(mapKeys(gidx), gidx, tpidx, efidx, alltp, st1, [:]))
     let fnidx = (ft2 == nil ? nil : xaGtypBuildFt2Norm(mapKeys(ft2), ft2, gidx, hasGen, st1, [:]))
     let st0a = ((((((st1.merging([" ?gfn-index": gidx]) { _, new in new }).merging([" ?gfntp-index": tpidx]) { _, new in new }).merging([" ?gfneff-index": efidx]) { _, new in new }).merging([" ?gfn-mono": midx]) { _, new in new }).merging([" ?ft2-norm": fnidx]) { _, new in new }).merging([" ?has-user-std": hasUstd]) { _, new in new }).merging([" ?has-struct-data": hasSd]) { _, new in new }
-    let st0b = xaGtypWithNtNoms(
-        keys,
-        ({
-            if hasGen != nil {
-                return xaGtypWithFnNoms(
+    let st0b = ({
+        if hasGen != nil {
+            return xaGtypWithFnNoms(
+                keys,
+                xaGtypWithPidNoms(
                     keys,
-                    xaGtypWithPidNoms(
+                    xaGtypWithClaimNoms(
                         keys,
-                        xaGtypWithClaimNoms(
-                            keys,
-                            xaGtypWithTvarNoms(keys, st0a.merging([" ?gtyp-msets": msets]) { _, new in new })
-                        )
+                        xaGtypWithTvarNoms(keys, st0a.merging([" ?gtyp-msets": msets]) { _, new in new })
                     )
                 )
-            } else {
-                return st0a
-            }
-        }())
-    )
+            )
+        } else {
+            return st0a
+        }
+    }())
     let evtbl = (hasGen != nil ? xaGtypEffvarTbl(keys, st0b) : nil)
     let st0_2 = (evtbl == nil ? st0b : st0b.merging([" ?effcov": evtbl]) { _, new in new })
     let eligible = xaGtypInferNames(names, funs, st0_2, hasGen, nil)

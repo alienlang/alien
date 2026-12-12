@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 156 fns, 0 structs | 9 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 9 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3847,8 +3847,9 @@ func xaBeA64LeafIndex(funcs any, irs any, idx any) any {
 	}
 }
 
-// Build the verified AArch64 register-only leaf body clone of export d (target label flbl) from idx, or nil.
-func xaBeA64LeafCloneTry(d any, flbl any, idx any) any {
+// Keep the ordinary trampoline unless both independent proofs pass. Only
+// --lib object callers supply an index; static callbacks never use this path.
+func xaBeA64LeafTramp(d any, flbl any, idx any, general any) any {
 	hit := func() any { if (idx == nil) { return nil }; return alGet(idx, flbl) }()
 	cSym := xaFfiExpCSym(d)
 	ps := xaFfiExpParams(d)
@@ -3858,36 +3859,38 @@ func xaBeA64LeafCloneTry(d any, flbl any, idx any) any {
 		pairp(hit),
 		func() any {
 			return alAnd(
-				xaBeA64LeafSigOkP(ps, rt, 0),
+				alEqual(alHead(general), []any{alSym("lbl"), cSym}),
 				func() any {
-					return alEqual(stringDowncase(alStr(xaAirFnName(alHead(hit)))), stringDowncase(alStr(xaFfiExpAlienFn(d))))
+					return alAnd(
+						xaBeA64LeafSigOkP(ps, rt, 0),
+						func() any {
+							return alEqual(stringDowncase(alStr(xaAirFnName(alHead(hit)))), stringDowncase(alStr(xaFfiExpAlienFn(d))))
+						},
+					)
 				},
 			)
 		},
 	)
-	if (!alTruthy(okHdr)) {
-		return nil
-	} else if alTruthy(hasF64) {
-		lfn := xaBeLeafUnboxAir(alHead(hit), ps, rt)
-		if (lfn == nil) {
+	clone := func() any {
+		if (!alTruthy(okHdr)) {
 			return nil
+		} else if alTruthy(hasF64) {
+			lfn := xaBeLeafUnboxAir(alHead(hit), ps, rt)
+			if (lfn == nil) {
+				return nil
+			} else {
+				return xaBeA64LeafCompileClone(lfn, flbl, cSym, ps, rt)
+			}
+		} else if alTruthy(xaBeX64LeafAirOkP(alHead(hit), ps, rt)) {
+			return xaBeA64LeafClone(alTail(hit), flbl, cSym, xaBeA64LeafFixRegs(ps, 0, nil), xaListLen(ps), rt)
 		} else {
-			return xaBeA64LeafCompileClone(lfn, flbl, cSym, ps, rt)
+			return nil
 		}
-	} else if alTruthy(xaBeX64LeafAirOkP(alHead(hit), ps, rt)) {
-		return xaBeA64LeafClone(alTail(hit), flbl, cSym, xaBeA64LeafFixRegs(ps, 0, nil), xaListLen(ps), rt)
-	} else {
-		return nil
-	}
-}
-
-// Keep the ordinary trampoline unless both independent proofs pass.
-func xaBeA64LeafTramp(d any, flbl any, idx any, general any) any {
-	clone := func() any { if (pairp(general) && alEqual(alHead(general), []any{alSym("lbl"), xaFfiExpCSym(d)})) { return xaBeA64LeafCloneTry(d, flbl, idx) }; return nil }()
+	}()
 	if (clone == nil) {
 		return general
 	} else {
-		return xaBeA64LeafEntry(xaFfiExpCSym(d), xaFfiExpParams(d), clone, general)
+		return xaBeA64LeafEntry(cSym, ps, clone, general)
 	}
 }
 
@@ -4365,6 +4368,383 @@ func xaBeA64LeafSelftest() any {
 		0,
 	)
 	return alCat("OK ", alStr(alWrap((nm + na))))
+}
+
+// Emit an AArch64 C-ABI entry trampoline using target-default LSE (Darwin/iOS-sim on, else LL/SC).
+func xaBeA64EmitCTrampCore(cSym any, alienFn any, params any, retTy any, libP any, tgtDesc any) any {
+	lseP := ((!(tgtDesc == nil)) &&
+		(alEqual(xaTgtOs(tgtDesc), "darwin") || alEqual(xaTgtOs(tgtDesc), "ios-sim")))
+	return xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP)
+}
+
+// Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR label, LSE toggle, and outlining toggle.
+func xaBeA64EmitExportCTrampLblOptsLseOut(exportDecl any, libPfx any, tgtDesc any, alienFnLbl any, libP any, lseP any, outP any) any {
+	cSym := xaFfiExpCSym(exportDecl)
+	alienFn := func() any { if stringp(alienFnLbl) { return alienFnLbl }; return alStr(xaFfiExpAlienFn(exportDecl)) }()
+	params := xaFfiExpParams(exportDecl)
+	retTy := xaFfiExpRet(exportDecl)
+	onErr := xaFfiExpOnError(exportDecl)
+	return xaBeA64EmitCTrampCoreLseErrOpt(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, onErr, outP)
+}
+
+// Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle.
+func xaBeA64EmitExportCTrampLblOptsLse(exportDecl any, libPfx any, tgtDesc any, alienFnLbl any, libP any, lseP any) any {
+	return xaBeA64EmitExportCTrampLblOptsLseOut(exportDecl, libPfx, tgtDesc, alienFnLbl, libP, lseP, nil)
+}
+
+// Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
+func xaBeA64EmitExportCTrampLblOpts(exportDecl any, libPfx any, tgtDesc any, alienFnLbl any, libP any) any {
+	lseP := ((!(tgtDesc == nil)) &&
+		(alEqual(xaTgtOs(tgtDesc), "darwin") || alEqual(xaTgtOs(tgtDesc), "ios-sim")))
+	return xaBeA64EmitExportCTrampLblOptsLse(exportDecl, libPfx, tgtDesc, alienFnLbl, libP, lseP)
+}
+
+// Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl (defaults to --lib mode).
+func xaBeA64EmitExportCTrampLbl(exportDecl any, libPfx any, tgtDesc any, alienFnLbl any) any {
+	return xaBeA64EmitExportCTrampLblOpts(exportDecl, libPfx, tgtDesc, alienFnLbl, true)
+}
+
+// Tail-recursively emit AArch64 internal-linkage C-ABI trampolines for static ffi-callback descriptors.
+func xaBeA64EmitCallbackTrampsLoop(cbs any, libP any, tgtDesc any, fnLblMap any, lseP any, acc any) any {
+	if (cbs == nil) {
+		return reverse(acc)
+	} else {
+		cb := alHead(cbs)
+		cbLbl := nth(0, cb)
+		afn := nth(1, cb)
+		params := nth(2, cb)
+		retTy := nth(3, cb)
+		k := stringDowncase(alStr(afn))
+		hit := func() any { if (fnLblMap == nil) { return nil }; return xaSbGet(k, fnLblMap) }()
+		flbl := func() any { if (hit == nil) { return xaBeA64FnLbl(k, fnLblMap) }; return alHead(alTail(hit)) }()
+		tir := xaBeA64EmitCTrampCoreLse(cbLbl, flbl, params, retTy, libP, tgtDesc, lseP)
+		return xaBeA64EmitCallbackTrampsLoop(
+			alTail(cbs),
+			libP,
+			tgtDesc,
+			fnLblMap,
+			lseP,
+			xaRevPrepend(tir, acc),
+		)
+	}
+}
+
+// Emit AArch64 static internal-linkage C-ABI callback trampolines with explicit LSE toggle.
+func xaBeA64EmitCallbackTrampsLse(cbs any, libP any, tgtDesc any, fnLblMap any, lseP any) any {
+	return xaBeA64EmitCallbackTrampsLoop(cbs, libP, tgtDesc, fnLblMap, lseP, nil)
+}
+
+// Emit AArch64 static internal-linkage C-ABI callback trampolines for all ffi-callback descriptors.
+func xaBeA64EmitCallbackTramps(cbs any, libP any, tgtDesc any, fnLblMap any) any {
+	lseP := ((!(tgtDesc == nil)) &&
+		(alEqual(xaTgtOs(tgtDesc), "darwin") || alEqual(xaTgtOs(tgtDesc), "ios-sim")))
+	return xaBeA64EmitCallbackTrampsLoop(cbs, libP, tgtDesc, fnLblMap, lseP, nil)
+}
+
+// Emit an AArch64 C-ABI export trampoline using the export-decl's alien-fn name directly.
+func xaBeA64EmitExportCTramp(exportDecl any, libPfx any, tgtDesc any) any {
+	return xaBeA64EmitExportCTrampLbl(exportDecl, libPfx, tgtDesc, alStr(xaFfiExpAlienFn(exportDecl)))
+}
+
+// Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+func xaBeA64EmitLibLifecycleWrappersOpt(libPfx any, ebP any) any {
+	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
+	savedRegs := xaAppendFast([]any{alCons(29, 32), alCons(30, 40)}, xaBeA64TrampRegPairs(19, 28, 48, nil))
+	frameSz := 128
+	a0 := []any{[]any{alSym("lbl"), "rt_lib_run_init_on_tc"}}
+	a1 := func() any {
+		__th_1 := a0
+		__th_2 := xaBeA64EmitAddOffOnto(31, 31, alWrap((0 - frameSz)), 17, __th_1)
+		__th_3 := xaBeA64TrampSaveRegs(alSym("x"), savedRegs, __th_2)
+		__th_4 := alCons([]any{alSym("mov-rr"), 28, 0}, __th_3)
+		__th_5 := xaBeA64EmitLoadOffOnto(alSym("x"), 27, 28, 70016, 17, __th_4)
+		__th_6 := xaBeA64EmitLoadOffOnto(alSym("x"), 26, 28, 70024, 17, __th_5)
+		__th_7 := alCons([]any{alSym("movz"), 19, 7, 0}, __th_6)
+		__th_8 := alCons([]any{alSym("movz"), 20, 7, 0}, __th_7)
+		__th_9 := alCons([]any{alSym("movz"), 21, 7, 0}, __th_8)
+		__th_10 := alCons([]any{alSym("movz"), 22, 7, 0}, __th_9)
+		__th_11 := xaBeA64EmitAddOffOnto(29, 31, 16, 17, __th_10)
+		__th_12 := alCons([]any{alSym("str-x"), 31, 29, 0}, __th_11)
+		__th_13 := alCons([]any{alSym("stur-x"), 31, 29, -8}, __th_12)
+		__th_14 := xaBeA64EmitStoreOffOnto(alSym("x"), 29, 28, 344, 17, __th_13)
+		__th_15 := alCons([]any{alSym("add-i"), 16, 31, 0}, __th_14)
+		__th_16 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, 352, 17, __th_15)
+		__th_17 := alCons([]any{alSym("adr-lbl"), 16, ".Lrt_a64_init_catch"}, __th_16)
+		__th_18 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, 360, 17, __th_17)
+		__th_19 := alCons([]any{alSym("movz"), 16, 3, 0}, __th_18)
+		__th_20 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, 320, 17, __th_19)
+		__th_21 := alCons([]any{alSym("bl"), "rt_lib_init_globals_on_tc"}, __th_20)
+		__th_22 := xaBeA64EmitStoreOffOnto(alSym("x"), 27, 28, 70016, 17, __th_21)
+		__th_23 := xaBeA64EmitStoreOffOnto(alSym("x"), 26, 28, 70024, 17, __th_22)
+		__th_24 := alCons([]any{alSym("movz"), 0, 0, 0}, __th_23)
+		__th_25 := alCons([]any{alSym("b"), ".Lrt_a64_init_done"}, __th_24)
+		__th_26 := alCons([]any{alSym("lbl"), ".Lrt_a64_init_catch"}, __th_25)
+		__th_27 := alCons([]any{alSym("movz"), 19, 7, 0}, __th_26)
+		__th_28 := alCons([]any{alSym("movz"), 20, 7, 0}, __th_27)
+		__th_29 := alCons([]any{alSym("movz"), 21, 7, 0}, __th_28)
+		__th_30 := alCons([]any{alSym("movz"), 22, 7, 0}, __th_29)
+		__th_31 := xaBeA64EmitLoadOffOnto(alSym("x"), 29, 28, 344, 17, __th_30)
+		__th_32 := xaBeA64EmitLoadOffOnto(alSym("x"), 16, 28, 352, 17, __th_31)
+		__th_33 := alCons([]any{alSym("add-i"), 31, 16, 0}, __th_32)
+		__th_34 := alCons([]any{alSym("bl"), "rt_ffi_set_last_err_val"}, __th_33)
+		__th_35 := alCons([]any{alSym("movz"), 0, 0, 0}, __th_34)
+		__th_36 := alCons([]any{alSym("bl"), "rt_ffi_cleanup_unwind"}, __th_35)
+		__th_37 := xaBeA64EmitStoreOffOnto(alSym("x"), 27, 28, 70016, 17, __th_36)
+		__th_38 := xaBeA64EmitStoreOffOnto(alSym("x"), 26, 28, 70024, 17, __th_37)
+		__th_39 := alCons([]any{alSym("movn"), 0, 0, 0}, __th_38)
+		__th_40 := alCons([]any{alSym("lbl"), ".Lrt_a64_init_done"}, __th_39)
+		__th_41 := xaBeA64TrampLoadRegs(alSym("x"), savedRegs, __th_40)
+		__th_42 := xaBeA64EmitAddOffOnto(31, 31, frameSz, 17, __th_41)
+		return alCons([]any{alSym("ret")}, __th_42)
+	}()
+	return xaAppendFast(
+		[]any{
+			[]any{alSym("lbl"), alCat(pfx, "alien_abi_version")},
+			[]any{alSym("movz"), 0, 1, 0},
+			[]any{alSym("ret")},
+			[]any{alSym("lbl"), alCat(pfx, "alien_lib_init")},
+			[]any{alSym("b"), "rt_lib_init"},
+			[]any{alSym("lbl"), alCat(pfx, "alien_lib_thread_detach")},
+			[]any{alSym("b"), "rt_lib_thread_detach"},
+			[]any{alSym("lbl"), alCat(pfx, "alien_lib_shutdown")},
+			[]any{alSym("b"), "rt_lib_shutdown"},
+			[]any{alSym("lbl"), alCat(pfx, "alien_last_error")},
+			[]any{alSym("b"), "rt_lib_last_error"},
+		},
+		xaAppendFast(
+			func() any {
+				if alTruthy(ebP) {
+					return []any{
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_registry_init")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_registry_init"},
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_bind_registry")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_bind_registry"},
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_disable_host_reg")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_disable_host_reg"},
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_set_va_cap")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_set_va_cap"},
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_va_reserve")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_va_reserve"},
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_va_release")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_va_release"},
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_va_quarantine_raw")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_va_quarantine_raw"},
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_register")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_register"},
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_pin")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_pin"},
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_unpin")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_unpin"},
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_revoke")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_revoke"},
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_force_revoke_tag")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_force_revoke_tag"},
+						[]any{alSym("lbl"), alCat(pfx, "alien_ext_bytes_force_revoke_thread")},
+						[]any{alSym("b"), "rt_lib_ext_bytes_force_revoke_thread"},
+					}
+				} else {
+					return nil
+				}
+			}(),
+			reverse(a1),
+		),
+	)
+}
+
+// Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+func xaBeA64EmitLibLifecycleWrappers(libPfx any) any {
+	return xaBeA64EmitLibLifecycleWrappersOpt(libPfx, true)
+}
+
+// Emit the C-ABI `rt_thr_pthread_start(desc)` start routine for Linux --lib/.o runtime threads created with
+// pthread_create: desc is the {entry, arg, tc, 0} block from rt_pal_spawn_thread. Saves x19..x30 and d8..d15, installs
+// x28 = tc (TPIDR_EL0 stays glibc's thread pointer), loads hp/hl, defaults the stack guard, scrubs the root registers,
+// runs entry(arg) with x29 = 0, restores, and returns NULL so the thread exits through glibc and stays joinable.
+func xaBeA64EmitPthreadStartTramp() any {
+	gprs := xaAppendFast([]any{alCons(29, 0), alCons(30, 8)}, xaBeA64TrampRegPairs(19, 28, 16, nil))
+	fprs := xaBeA64TrampRegPairs(8, 15, 96, nil)
+	a0 := []any{[]any{alSym("lbl"), "rt_thr_pthread_start"}}
+	a1 := func() any {
+		__th_1 := a0
+		__th_2 := xaBeA64EmitAddOffOnto(31, 31, -176, 17, __th_1)
+		__th_3 := xaBeA64TrampSaveRegs(alSym("x"), gprs, __th_2)
+		__th_4 := xaBeA64TrampSaveRegs(alSym("d"), fprs, __th_3)
+		__th_5 := alCons([]any{alSym("str-x"), 0, 31, 160}, __th_4)
+		__th_6 := alCons([]any{alSym("ldr-x"), 28, 0, 16}, __th_5)
+		__th_7 := alCons([]any{alSym("str-x"), 28, 28, 0}, __th_6)
+		__th_8 := alCons([]any{alSym("ldr-x"), 27, 28, 16}, __th_7)
+		__th_9 := alCons([]any{alSym("ldr-x"), 26, 28, 24}, __th_8)
+		__th_10 := alCons([]any{alSym("ldr-x"), 16, 28, 504}, __th_9)
+		__th_11 := alCons([]any{alSym("cmp-i"), 16, 0}, __th_10)
+		__th_12 := alCons([]any{alSym("bcond"), "ne", ".La_thr_start_sg_ok"}, __th_11)
+		__th_13 := alCons([]any{alSym("sub-i12"), 16, 31, 64}, __th_12)
+		__th_14 := alCons([]any{alSym("str-x"), 16, 28, 504}, __th_13)
+		__th_15 := alCons([]any{alSym("lbl"), ".La_thr_start_sg_ok"}, __th_14)
+		__th_16 := alCons([]any{alSym("ldr-x"), 9, 0, 0}, __th_15)
+		__th_17 := alCons([]any{alSym("ldr-x"), 0, 0, 8}, __th_16)
+		__th_18 := alCons([]any{alSym("movz"), 29, 0, 0}, __th_17)
+		__th_19 := alCons([]any{alSym("movz"), 19, 7, 0}, __th_18)
+		__th_20 := alCons([]any{alSym("movz"), 20, 7, 0}, __th_19)
+		__th_21 := alCons([]any{alSym("movz"), 21, 7, 0}, __th_20)
+		__th_22 := alCons([]any{alSym("movz"), 22, 7, 0}, __th_21)
+		__th_23 := alCons([]any{alSym("blr"), 9}, __th_22)
+		__th_24 := xaBeA64TrampLoadRegs(alSym("d"), fprs, __th_23)
+		__th_25 := xaBeA64TrampLoadRegs(alSym("x"), gprs, __th_24)
+		__th_26 := xaBeA64EmitAddOffOnto(31, 31, 176, 17, __th_25)
+		__th_27 := alCons([]any{alSym("movz"), 0, 0, 0}, __th_26)
+		return alCons([]any{alSym("ret")}, __th_27)
+	}()
+	return reverse(a1)
+}
+
+// Emit the Darwin standalone C-ABI `_main(argc, argv)` entrypoint using public libSystem APIs (zero `svc`, x18 preserved).
+func xaBeA64EmitDarwinMainSized(entryFnLbl any, tgtDesc any, nurseryBytes any) any {
+	_chk := func() any { if ((!(tgtDesc == nil)) && alTruthy(xaTgtDarwinP(tgtDesc))) { return true }; return func() any { panic("xa-be-a64-emit-darwin-main requires aarch64-apple-darwin target") }() }()
+	savedRegs := xaAppendFast([]any{alCons(29, 32), alCons(30, 40)}, xaBeA64TrampRegPairs(19, 28, 48, nil))
+	frameSz := 128
+	failLbl := ".Ldarwin_main_fail"
+	doneLbl := ".Ldarwin_main_done"
+	a0 := []any{[]any{alSym("lbl"), "main"}}
+	a1 := func() any {
+		__th_1 := a0
+		__th_2 := xaBeA64EmitAddOffOnto(31, 31, alWrap((0 - frameSz)), 17, __th_1)
+		__th_3 := xaBeA64TrampSaveRegs(alSym("x"), savedRegs, __th_2)
+		__th_4 := alCons([]any{alSym("mov-rr"), 19, 0}, __th_3)
+		return alCons([]any{alSym("mov-rr"), 20, 1}, __th_4)
+	}()
+	a2 := func() any {
+		__th_1 := a1
+		__th_2 := alCons([]any{alSym("bl"), "rt_pal_futex_table_init"}, __th_1)
+		__th_3 := alCons([]any{alSym("cmp-i"), 0, 0}, __th_2)
+		return alCons([]any{alSym("bcond"), "lt", failLbl}, __th_3)
+	}()
+	a3 := func() any {
+		__th_1 := a2
+		__th_2 := alCons([]any{alSym("movz"), 0, 0, 0}, __th_1)
+		__th_3 := xaBeA64EmitImm64Onto(1, 131072, __th_2)
+		__th_4 := alCons([]any{alSym("movz"), 2, 3, 0}, __th_3)
+		__th_5 := alCons([]any{alSym("movz"), 3, 4098, 0}, __th_4)
+		__th_6 := alCons([]any{alSym("movn"), 4, 0, 0}, __th_5)
+		__th_7 := alCons([]any{alSym("movz"), 5, 0, 0}, __th_6)
+		__th_8 := alCons([]any{alSym("bl"), "mmap"}, __th_7)
+		__th_9 := alCons([]any{alSym("cmn-i"), 0, 1}, __th_8)
+		__th_10 := alCons([]any{alSym("bcond"), "eq", failLbl}, __th_9)
+		__th_11 := alCons([]any{alSym("mov-rr"), 28, 0}, __th_10)
+		return alCons([]any{alSym("str-x"), 28, 28, 0}, __th_11)
+	}()
+	a4 := func() any {
+		__th_1 := a3
+		__th_2 := alCons([]any{alSym("bl"), "pthread_self"}, __th_1)
+		__th_3 := alCons([]any{alSym("mov-rr"), 21, 0}, __th_2)
+		__th_4 := alCons([]any{alSym("mov-rr"), 0, 21}, __th_3)
+		__th_5 := alCons([]any{alSym("bl"), "pthread_get_stackaddr_np"}, __th_4)
+		__th_6 := alCons([]any{alSym("mov-rr"), 22, 0}, __th_5)
+		__th_7 := alCons([]any{alSym("mov-rr"), 0, 21}, __th_6)
+		__th_8 := alCons([]any{alSym("bl"), "pthread_get_stacksize_np"}, __th_7)
+		__th_9 := alCons([]any{alSym("sub-r"), 22, 22, 0}, __th_8)
+		__th_10 := xaBeA64EmitAddOffOnto(22, 22, 65536, 17, __th_9)
+		return xaBeA64EmitStoreOffOnto(alSym("x"), 22, 28, 504, 17, __th_10)
+	}()
+	a5 := func() any {
+		__th_1 := a4
+		__th_2 := alCons([]any{alSym("mov-rr"), 0, 19}, __th_1)
+		__th_3 := alCons([]any{alSym("mov-rr"), 1, 20}, __th_2)
+		__th_4 := xaBeA64EmitImm64Onto(2, nurseryBytes, __th_3)
+		__th_5 := alCons([]any{alSym("bl"), "rt_init_main_tc"}, __th_4)
+		__th_6 := xaBeA64EmitLoadOffOnto(alSym("x"), 27, 28, 70016, 17, __th_5)
+		__th_7 := xaBeA64EmitLoadOffOnto(alSym("x"), 26, 28, 70024, 17, __th_6)
+		__th_8 := alCons([]any{alSym("movz"), 19, 7, 0}, __th_7)
+		__th_9 := alCons([]any{alSym("movz"), 20, 7, 0}, __th_8)
+		__th_10 := alCons([]any{alSym("movz"), 21, 7, 0}, __th_9)
+		__th_11 := alCons([]any{alSym("movz"), 22, 7, 0}, __th_10)
+		__th_12 := xaBeA64EmitAddOffOnto(29, 31, 16, 17, __th_11)
+		__th_13 := alCons([]any{alSym("str-x"), 31, 29, 0}, __th_12)
+		__th_14 := alCons([]any{alSym("stur-x"), 31, 29, -8}, __th_13)
+		__th_15 := alCons([]any{alSym("bl"), "rt_sigaction_ign_pipe"}, __th_14)
+		__th_16 := alCons([]any{alSym("bl"), "xa_init_program"}, __th_15)
+		return alCons([]any{alSym("bl"), "rt_freeze_const_globals"}, __th_16)
+	}()
+	a5b := func() any { if (stringp(entryFnLbl) && (alLen(entryFnLbl) > 0)) { return alCons([]any{alSym("bl"), entryFnLbl}, a5) }; return alCons([]any{alSym("movz"), 0, 0, 0}, a5) }()
+	a5c := func() any {
+		__th_1 := a5b
+		__th_2 := alCons([]any{alSym("tst-bm"), 0, 0, 2}, __th_1)
+		__th_3 := alCons([]any{alSym("sbfm"), 16, 0, 3, 63}, __th_2)
+		__th_4 := alCons([]any{alSym("movz"), 17, 0, 0}, __th_3)
+		__th_5 := alCons([]any{alSym("csel"), 0, 16, 17, "eq"}, __th_4)
+		return alCons([]any{alSym("b"), doneLbl}, __th_5)
+	}()
+	a6 := func() any {
+		__th_1 := a5c
+		__th_2 := alCons([]any{alSym("lbl"), failLbl}, __th_1)
+		__th_3 := alCons([]any{alSym("movz"), 0, 1, 0}, __th_2)
+		__th_4 := alCons([]any{alSym("lbl"), doneLbl}, __th_3)
+		__th_5 := xaBeA64TrampLoadRegs(alSym("x"), savedRegs, __th_4)
+		__th_6 := xaBeA64EmitAddOffOnto(31, 31, frameSz, 17, __th_5)
+		return alCons([]any{alSym("ret")}, __th_6)
+	}()
+	return reverse(a6)
+}
+
+// Preserve the default nursery size for callers that emit a Darwin entrypoint directly.
+func xaBeA64EmitDarwinMain(entryFnLbl any, tgtDesc any) any {
+	return xaBeA64EmitDarwinMainSized(entryFnLbl, tgtDesc, 4194304)
+}
+
+// Emit C-ABI main(argc, argv) wrapper for aarch64-linux --out-obj standalone (non---lib) executables.
+func xaBeA64EmitLinuxCMain(entryFnLbl any, nurseryBytes any) any {
+	savedRegs := xaAppendFast([]any{alCons(29, 32), alCons(30, 40)}, xaBeA64TrampRegPairs(19, 28, 48, nil))
+	frameSz := 128
+	failLbl := ".La64_cmain_fail"
+	doneLbl := ".La64_cmain_done"
+	a0 := []any{[]any{alSym("lbl"), "main"}}
+	a1 := func() any {
+		__th_1 := a0
+		__th_2 := xaBeA64EmitAddOffOnto(31, 31, alWrap((0 - frameSz)), 17, __th_1)
+		__th_3 := xaBeA64TrampSaveRegs(alSym("x"), savedRegs, __th_2)
+		__th_4 := alCons([]any{alSym("mov-rr"), 19, 0}, __th_3)
+		__th_5 := alCons([]any{alSym("mov-rr"), 20, 1}, __th_4)
+		__th_6 := alCons([]any{alSym("mov-rr"), 0, 2}, __th_5)
+		__th_7 := alCons([]any{alSym("bl"), "a64_detect_cpu_features"}, __th_6)
+		__th_8 := xaBeA64EmitImm64Onto(0, 131072, __th_7)
+		__th_9 := alCons([]any{alSym("bl"), "rt_pal_mmap_anon_raw"}, __th_8)
+		__th_10 := alCons([]any{alSym("cmp-i"), 0, 0}, __th_9)
+		__th_11 := alCons([]any{alSym("bcond"), "le", failLbl}, __th_10)
+		__th_12 := alCons([]any{alSym("mov-rr"), 28, 0}, __th_11)
+		__th_13 := alCons([]any{alSym("str-x"), 28, 28, 0}, __th_12)
+		__th_14 := alCons([]any{alSym("bl"), "rt_pal_stack_limit_raw"}, __th_13)
+		__th_15 := xaBeA64EmitStoreOffOnto(alSym("x"), 0, 28, 504, 17, __th_14)
+		__th_16 := alCons([]any{alSym("mov-rr"), 0, 19}, __th_15)
+		__th_17 := alCons([]any{alSym("mov-rr"), 1, 20}, __th_16)
+		__th_18 := xaBeA64EmitImm64Onto(2, nurseryBytes, __th_17)
+		__th_19 := alCons([]any{alSym("bl"), "rt_init_main_tc"}, __th_18)
+		__th_20 := xaBeA64EmitLoadOffOnto(alSym("x"), 27, 28, 70016, 17, __th_19)
+		__th_21 := xaBeA64EmitLoadOffOnto(alSym("x"), 26, 28, 70024, 17, __th_20)
+		__th_22 := alCons([]any{alSym("movz"), 19, 7, 0}, __th_21)
+		__th_23 := alCons([]any{alSym("movz"), 20, 7, 0}, __th_22)
+		__th_24 := alCons([]any{alSym("movz"), 21, 7, 0}, __th_23)
+		__th_25 := alCons([]any{alSym("movz"), 22, 7, 0}, __th_24)
+		__th_26 := xaBeA64EmitAddOffOnto(29, 31, 16, 17, __th_25)
+		__th_27 := alCons([]any{alSym("str-x"), 31, 29, 0}, __th_26)
+		__th_28 := alCons([]any{alSym("stur-x"), 31, 29, -8}, __th_27)
+		__th_29 := alCons([]any{alSym("bl"), "xa_init_program"}, __th_28)
+		return alCons([]any{alSym("bl"), "rt_freeze_const_globals"}, __th_29)
+	}()
+	a2 := func() any { if (stringp(entryFnLbl) && (alLen(entryFnLbl) > 0)) { return alCons([]any{alSym("bl"), entryFnLbl}, a1) }; return alCons([]any{alSym("movz"), 0, 0, 0}, a1) }()
+	a3 := func() any {
+		__th_1 := a2
+		__th_2 := alCons([]any{alSym("tst-bm"), 0, 0, 2}, __th_1)
+		__th_3 := alCons([]any{alSym("sbfm"), 16, 0, 3, 63}, __th_2)
+		__th_4 := alCons([]any{alSym("movz"), 17, 0, 0}, __th_3)
+		__th_5 := alCons([]any{alSym("csel"), 0, 16, 17, "eq"}, __th_4)
+		__th_6 := alCons([]any{alSym("b"), doneLbl}, __th_5)
+		__th_7 := alCons([]any{alSym("lbl"), failLbl}, __th_6)
+		__th_8 := alCons([]any{alSym("movz"), 0, 1, 0}, __th_7)
+		__th_9 := alCons([]any{alSym("lbl"), doneLbl}, __th_8)
+		__th_10 := xaBeA64TrampLoadRegs(alSym("x"), savedRegs, __th_9)
+		__th_11 := xaBeA64EmitAddOffOnto(31, 31, frameSz, 17, __th_10)
+		return alCons([]any{alSym("ret")}, __th_11)
+	}()
+	return reverse(a3)
 }
 
 // Load a 128-bit constant `{lo, hi}` into vector register `vd` using scratch `x9`, `x10`, `v23`.

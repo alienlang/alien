@@ -134,8 +134,6 @@ func xavA64PosCases() []any {
 					[]any{alSym("stp-pre"), 29, 30, 31, -2},
 					[]any{alSym("mov-rr"), 29, 31},
 					[]any{alSym("sub-i"), 31, 31, 32},
-					[]any{alSym("movz"), 16, 2, 0},
-					[]any{alSym("stur-x"), 16, 29, -8},
 					[]any{alSym("stp-off"), 20, 19, 29, -3},
 					[]any{alSym("mov-rr"), 19, 0},
 					[]any{alSym("mov-rr"), 20, 1},

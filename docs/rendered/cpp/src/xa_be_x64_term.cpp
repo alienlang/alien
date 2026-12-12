@@ -4938,12 +4938,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_and(
           al_is_pair(xa_air_blk_attrs(blk)),
           [&]() -> AlVal {
-            return al_or(
-              xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold"),
-              [&]() -> AlVal {
-                return xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "pwf-cold");
-              }
-            );
+            return xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold");
           }
         ),
         [&]() -> AlVal {

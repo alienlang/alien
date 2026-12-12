@@ -4669,16 +4669,14 @@ xa_gtyp_apply_vec_elem(ArgsOrig, ArgVals, Env, State, Subst) ->
     end.
 
 %% Result type of `(get m k)`: `any`, as for every map lookup, except that a value type `vt` making a definite effect
-%% claim (`xa-gtyp-eff-claim-p`), owing one (`xa-gtyp-eff-claim-neg-p`), or under `--strict-types` carrying a typed
-%% `(pid M)` protocol (`xa-gtyp-type-has-typed-pid-p`) is kept. A missing key yields `nil`, through which no callback
-%% or `send` can forge the protocol, so typed-map lookups stay usable while preserving effect and actor contracts.
+%% claim (`xa-gtyp-eff-claim-p`) or owing one (`xa-gtyp-eff-claim-neg-p`) is kept. A missing key yields `nil`, through
+%% which no callback can run, so a lookup in a typed `(map str (Router !pure))` stays usable although no value of
+%% unknown type may pass for that type, and one in a `(map str (fn ((fn (i64) i64 !pure)) i64))` keeps its contract.
 xa_gtyp_get_claim_val(Vt, Subst) ->
     R = xa_gtyp_resolve_eval(Vt, Subst, nil),
     case ((not (R =:= nil orelse R =:= [])) andalso
         (al_truthy(xa_gtyp_eff_claim_p([R], Subst, 0)) orelse
-            al_truthy(xa_gtyp_eff_claim_neg_p(R, Subst)) orelse
-            (al_truthy(xa_gtyp_subst_strict_p(Subst)) andalso
-                al_truthy(xa_gtyp_type_has_typed_pid_p(R, Subst))))) of
+            al_truthy(xa_gtyp_eff_claim_neg_p(R, Subst)))) of
         true -> R;
         false -> nil
     end.

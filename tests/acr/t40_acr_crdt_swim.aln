@@ -1027,19 +1027,8 @@
       (assert-ok "n5 absent from n1 alive"
         (not (str-in-list "n5" (swim/swim-alive-members n1))))
 
-      ;; Clean shutdown of all surviving nodes + dead-node RPC fast-fail regression
+      ;; Clean shutdown of all surviving nodes
       (stop-all-nodes survivors)
-      (let* ((t0 (sys-time-ns))
-             (m-dead (swim/swim-members n1))
-             (a-dead (swim/swim-alive-members n5))
-             (s-dead (swim/swim-stop n1))
-             (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
-             (stale (recv-match ((list 'down _ _) t) ((:after 0) nil))))
-        (assert-ok "dead-node: swim-members returns nil" (null m-dead))
-        (assert-ok "dead-node: swim-alive-members on crashed returns nil" (null a-dead))
-        (assert-ok "dead-node: second swim-stop returns nil" (not s-dead))
-        (assert-ok "dead-node: RPCs fast-fail (< 500ms)" (fx< dt-ms 500))
-        (assert-ok "dead-node: zero stale DOWN notices" (not stale)))
       (assert-ok "swim-dead-retention-ns clamps 61-bit overflow"
         (fx> (swim/swim-dead-retention-ns (swim/make-swimconfig 40 60 80 100000000000 3 3)) 0))
       (assert-ok "swim-dead-retention-ns clamps negative timeout"

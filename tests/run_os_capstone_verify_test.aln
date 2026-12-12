@@ -700,7 +700,7 @@
            (progn (print (cat "[PASS] strict-unpriv MIR (" arch ", 5/5 C11..C14 leaves): " out)) t)
            (progn (print-err (cat "[FAIL] strict-unpriv MIR (" arch "): rc=" (str (at res 0)) " " out (at res 2))) nil)))))))
 
-;; Emit & verify all 4 `xa-cap-v21-audit-leaves-src` leaves under `--strict-unpriv` on x86-64 and AArch64.
+;; Emit & verify all 5 `xa-cap-v21-audit-leaves-src` leaves under `--strict-unpriv` on x86-64 and AArch64.
 (def- check-audit-leaves-strict-mir () -> bool (!io !fs !exec !try)
   (let ((comp (sh/abs-path "build/alien-compiler"))
         (verifier (sh/abs-path "build/alien-ir-verify")))
@@ -722,13 +722,13 @@
                         (list comp "--call" "xa-compile-air-m4b-elf-packed"
                               "--aln-file-arg" src-p "--out-elf" drv-p) "")))
              (if (not (fx= (at br 0) 0))
-               (progn (print-err (cat "[FAIL] compile C11..C13 MIR driver: " (at br 1) (at br 2))) nil)
+               (progn (print-err (cat "[FAIL] compile C11..C14 MIR driver: " (at br 1) (at br 2))) nil)
                (let* ((dr (sh/exec-timeout 60 nil
                             (list drv-p "--call" "xa-cap-v21-audit-dump-mirs"
                                   "--args" (cat "(" (format-sexp tmp) ")")) ""))
                       (dout (s/rstrip-nl (at dr 1))))
                  (if (not (and (fx= (at dr 0) 0) (equal dout "\"ok\"")))
-                   (progn (print-err (cat "[FAIL] dump C11..C13 MIRs: " (at dr 1) (at dr 2))) nil)
+                   (progn (print-err (cat "[FAIL] dump C11..C14 MIRs: " (at dr 1) (at dr 2))) nil)
                    (and (verify-one-strict-mir verifier (sh/path-join tmp "cap_v21_audit_x64.mir") "x86-64" 5)
                         (verify-one-strict-mir verifier (sh/path-join tmp "cap_v21_audit_a64.mir") "aarch64" 5))))))))))))
 

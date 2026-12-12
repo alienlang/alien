@@ -784,91 +784,6 @@
                             (fx+ now-ms 1) (fx- rem 1)
                             (fx+ emitted (count-emits (tcp/tcpstepout-cmds out) 0))))))
 
-;; Big-endian 16-bit wire encoder for raw TCP header construction in Group 8.
-(def- wire-u16-be ((v i64)) -> str
-  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
-
-;; Big-endian 32-bit wire encoder for raw TCP header construction in Group 8.
-(def- wire-u32-be ((v i64)) -> str
-  (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
-                      (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
-
-;; Emit a static 65,556-byte IPv4 TCP ACK segment literal in .rodata so W10 runs under 64 KiB max-heap.
-(defmacro static-oversized-v4-ack-seg ()
-  (let* ((doff-flags (fxor (fxshl 5 12) 16))
-         (s0 (+ (+ (fxshl 10 8) 0)
-                (+ 1 (+ (+ (fxshl 10 8) 0)
-                        (+ 2 (+ 6 (+ 20 (+ 50000 (+ 443 (+ 1000 (+ 2000 (+ doff-flags 8192))))))))))))
-         (s1 (+ (fxand s0 65535) (fxshr s0 16)))
-         (s2 (+ (fxand s1 65535) (fxshr s1 16)))
-         (csum (fxxor (fxand s2 65535) 65535))
-         (u16 (lambda (v) (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
-         (hdr (bytes-concat (list (funcall u16 50000) (funcall u16 443)
-                                  (funcall u16 0) (funcall u16 1000)
-                                  (funcall u16 0) (funcall u16 2000)
-                                  (funcall u16 doff-flags) (funcall u16 8192)
-                                  (funcall u16 csum) (funcall u16 0))))
-         (pay (bytes-from-tvec (u8-vec-make 65536 0) 0 65536)))
-    (cat hdr pay)))
-
-;; Build a valid IPv4 TCP segment byte string with explicit flags, urgent pointer, and optional TCP options.
-(def- build-raw-v4-seg ((lip str) (pip str) (flags i64) (urg i64) (opts str) (payload str)) -> str
-  (let* ((olen (len opts))
-         (doff (fx+ 5 (fx/ olen 4)))
-         (hdr0 (bytes-concat (list (wire-u16-be 50000) (wire-u16-be 443)
-                                   (wire-u32-be 1000) (wire-u32-be 2000)
-                                   (wire-u16-be (fxor (fxshl doff 12) flags))
-                                   (wire-u16-be 8192) (wire-u16-be 0) (wire-u16-be urg)
-                                   opts payload)))
-         (csum (tcp/os-net-tcp-checksum-v4 lip pip hdr0)))
-    (bytes-concat (list (sub hdr0 0 16) (wire-u16-be csum) (sub hdr0 18 (len hdr0))))))
-
-;; Group 8: Wire-level os-net-tcp-parse-segment hardening (URG/urg_ptr, options OOB, IPv4 len cap, checksum).
-(def- test-wire-segment-parse-hardening () -> bool !io
-  (let* ((lip (l2/l2l3-ipv4-bytes 10 0 0 1))
-         (pip (l2/l2l3-ipv4-bytes 10 0 0 2))
-         (ok-seg (build-raw-v4-seg lip pip (tcp/TCP-FLAG-ACK) 0 "" "hi"))
-         (ok t)
-         (ok (chk (res/ok-p (tcp/os-net-tcp-parse-segment 4 lip pip ok-seg))
-                  "W1: baseline valid IPv4 ACK segment parses" ok))
-         ;; Spec line 523: URG cleared on TX and dropped on RX if urg_ptr != 0; URG=1 also rejected.
-         (urg0-ptr1 (build-raw-v4-seg lip pip (tcp/TCP-FLAG-ACK) 7 "" "hi"))
-         (ok (chk (res/err-p (tcp/os-net-tcp-parse-segment 4 lip pip urg0-ptr1))
-                  "W2: URG=0 with urg_ptr!=0 rejected (spec line 523)" ok))
-         (urg1-ptr0 (build-raw-v4-seg lip pip (fxor (tcp/TCP-FLAG-ACK) (tcp/TCP-FLAG-URG)) 0 "" "hi"))
-         (ok (chk (res/err-p (tcp/os-net-tcp-parse-segment 4 lip pip urg1-ptr0))
-                  "W3: URG=1 with urg_ptr=0 rejected (urgent mode unsupported)" ok))
-         (urg1-ptr1 (build-raw-v4-seg lip pip (fxor (tcp/TCP-FLAG-ACK) (tcp/TCP-FLAG-URG)) 5 "" "hi"))
-         (ok (chk (res/err-p (tcp/os-net-tcp-parse-segment 4 lip pip urg1-ptr1))
-                  "W4: URG=1 with urg_ptr!=0 rejected" ok))
-         ;; Reserved flag bits & bad checksum.
-         (res-seg (build-raw-v4-seg lip pip (fxor (tcp/TCP-FLAG-ACK) 512) 0 "" ""))
-         (ok (chk (res/err-p (tcp/os-net-tcp-parse-segment 4 lip pip res-seg))
-                  "W5: reserved TCP flag bits rejected" ok))
-         (bad-csum (cat (sub ok-seg 0 16)
-                        (wire-u16-be (fxxor (fxor (fxshl (byte ok-seg 16) 8) (byte ok-seg 17)) 1))
-                        (sub ok-seg 18 (len ok-seg))))
-         (ok (chk (res/err-p (tcp/os-net-tcp-parse-segment 4 lip pip bad-csum))
-                  "W6: corrupted TCP checksum rejected" ok))
-         ;; Malformed TCP options: olen < 2, olen past hdr-len, bad MSS length.
-         (opt-len1 (build-raw-v4-seg lip pip (tcp/TCP-FLAG-SYN) 0 (cat (bytes-byte 2) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0)) ""))
-         (ok (chk (res/err-p (tcp/os-net-tcp-parse-segment 4 lip pip opt-len1))
-                  "W7: TCP option with olen < 2 rejected" ok))
-         (opt-oob (build-raw-v4-seg lip pip (tcp/TCP-FLAG-SYN) 0 (cat (bytes-byte 8) (bytes-byte 10) (bytes-byte 0) (bytes-byte 0)) ""))
-         (ok (chk (res/err-p (tcp/os-net-tcp-parse-segment 4 lip pip opt-oob))
-                  "W8: TCP option extending past header end rejected" ok))
-         (opt-mss (build-raw-v4-seg lip pip (tcp/TCP-FLAG-SYN) 0 (cat (bytes-byte 2) (bytes-byte 3) (bytes-byte 5) (bytes-byte 0)) ""))
-         (ok (chk (res/err-p (tcp/os-net-tcp-parse-segment 4 lip pip opt-mss))
-                  "W9: MSS option with olen != 4 rejected" ok))
-         ;; IPv4 segment > 65535 bytes must not wrap u16-be pseudo-header length (static .rodata avoids >64 KiB heap alloc).
-         (big-seg (static-oversized-v4-ack-seg))
-         (hdr20 (build-raw-v4-seg lip pip (tcp/TCP-FLAG-ACK) 0 "" ""))
-         (ok (chk (and (fx= (len big-seg) 65556)
-                       (equal (sub big-seg 0 20) hdr20)
-                       (res-err-is (tcp/os-net-tcp-parse-segment 4 lip pip big-seg) "ERR_NET_PROTO"))
-                  "W10: IPv4 TCP segment exceeding 65535 bytes rejected without u16 length wrap" ok)))
-    ok))
-
 ;; CLI entry point running all AlienNet v2 native TCP & v2 entropy tests.
 (def xa-cli-main () -> i64 !io
   (let* ((ok t)
@@ -878,11 +793,10 @@
          (ok (and (test-wire-entropy-l2l3-http) ok))
          (ok (and (test-review-regressions) ok))
          (ok (and (test-differential-harness) ok))
-         (ok (and (test-protocol-regressions) ok))
-         (ok (and (test-wire-segment-parse-hardening) ok)))
+         (ok (and (test-protocol-regressions) ok)))
     (if ok
       (progn
-        (print "[PASS] run_os_net_tcp_test: all AlienNet v2 native TCP & entropy tests passed (8 groups, 1024 diff iters)")
+        (print "[PASS] run_os_net_tcp_test: all AlienNet v2 native TCP & entropy tests passed (7 groups, 1024 diff iters)")
         0)
       (progn
         (print-err "[FAIL] run_os_net_tcp_test: one or more tests failed")

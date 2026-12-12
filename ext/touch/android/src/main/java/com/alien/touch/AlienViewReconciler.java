@@ -1505,9 +1505,6 @@ public final class AlienViewReconciler {
         pass2LazyRowFrameOps.clear();
         pass2DeferredDestroys.clear();
         AlienReconcilerSupport.ParsedOp deferredPresent = null;
-        boolean batchOpen = true;
-        Throwable primaryFailure = null;
-        backend.beginApplyBatch();
 
         try {
             AlienReconcilerSupport.ParsedOp[] opsArr = patch.ops;
@@ -1656,10 +1653,6 @@ public final class AlienViewReconciler {
                 }
             }
 
-            /* Flush coalesced prop/background mutations before Step 6 presentation/overlay capture. */
-            batchOpen = false;
-            backend.endApplyBatch();
-
             /* Step 6: Apply deferred OP_PRESENT_STACK after screen children are mounted. */
             if (deferredPresent != null) {
                 AlienViewBackend.PresentationEntry[] entries =
@@ -1689,21 +1682,7 @@ public final class AlienViewReconciler {
             for (int i = 0, n = pass2DeferredDestroys.size(); i < n; i++) {
                 backend.destroyView(pass2DeferredDestroys.get(i).a);
             }
-        } catch (RuntimeException | Error ex) {
-            primaryFailure = ex;
-            throw ex;
         } finally {
-            if (batchOpen) {
-                try {
-                    backend.endApplyBatch();
-                } catch (RuntimeException | Error cleanup) {
-                    if (primaryFailure != null) {
-                        primaryFailure.addSuppressed(cleanup);
-                    } else {
-                        throw cleanup;
-                    }
-                }
-            }
             pass2FrameOps.clear();
             pass2ScrollOps.clear();
             pass2LazyRowFrameOps.clear();

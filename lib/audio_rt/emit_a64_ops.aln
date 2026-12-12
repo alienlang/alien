@@ -8,10 +8,10 @@
   (export
     R-SCR-G0 R-SCR-G1 R-SCR-G2 R-SCR-G3
     R-SCR-V0 R-SCR-V1 R-SCR-V2 R-SCR-V3
-    emit-safe-f32 emit-fbin emit-fma emit-fmsub emit-fun emit-guard emit-fcmp
+    emit-safe-f32 emit-fbin emit-fma emit-fun emit-guard emit-fcmp
     emit-pmax-denan emit-pmin-denan
     emit-ibin emit-iun emit-icmp emit-select emit-select-fcmp emit-select-icmp emit-denan emit-cvt
-    emit-splat emit-extract emit-insert emit-hadd const-icmp-val)
+    emit-splat emit-extract emit-insert emit-hadd)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.a64_enc :as enc)
@@ -176,20 +176,6 @@
        (let ((v0 (R-SCR-V0)))
          (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b v0 rc rc))
                                      (enc/enc-vfmla-4s v0 ra rb))
-                       (enc/enc-vorr-16b dst v0 v0))))))
-
-  ;; Emit hardware single-rounding negated FMA `rc - ra * rb -> dst` (`fmsub.s` / `vfmls.4s`). Hazard-free!
-  (def emit-fmsub ((b buf/A64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (rc i64)) -> buf/A64Buf
-    (cond
-      ((equal ty (ir/TF32)) (buf/buf-emit b (enc/enc-fmsub-s dst ra rb rc)))
-      ((and (fx= rc dst) (not (fx= ra dst)) (not (fx= rb dst)))
-       (buf/buf-emit b (enc/enc-vfmls-4s dst ra rb)))
-      ((and (not (fx= ra dst)) (not (fx= rb dst)))
-       (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b dst rc rc)) (enc/enc-vfmls-4s dst ra rb)))
-      (t
-       (let ((v0 (R-SCR-V0)))
-         (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b v0 rc rc))
-                                     (enc/enc-vfmls-4s v0 ra rb))
                        (enc/enc-vorr-16b dst v0 v0))))))
 
   ;; Emit float unary op `op` (`ra` -> `dst`). Uses only `v28..v30` and `x8` as scratch.
@@ -393,44 +379,6 @@
                 (b4 (buf/buf-emit b3 (enc/enc-subs-reg 0 (enc/REG-ZR) g0 g1))))
            (buf/buf-emit b4 (enc/enc-csel 0 dst g1 g0 (enc/CC-GT))))))))
 
-  ;; Constant-fold `(XICmp op (TI32|TI64) (XInt _ a) (XInt _ b))` -> `1` (true), `0` (false), or `-1` (dynamic).
-  (def const-icmp-val ((e ir/Expr)) -> i64
-    (match e
-      ((ir/XICmp op ty (ir/XInt _ a) (ir/XInt _ b))
-        (if (and (or (equal ty (ir/TI32)) (equal ty (ir/TI64))) (fixnump a) (fixnump b))
-          (let ((ua (if (equal ty (ir/TI32)) (fxand a 4294967295) a))
-                (ub (if (equal ty (ir/TI32)) (fxand b 4294967295) b))
-                (sa
-                  (cond
-                    ((and (equal ty (ir/TI32)) (fx>= (fxand a 4294967295) 2147483648))
-                     (fx- (fxand a 4294967295) 4294967296))
-                    ((equal ty (ir/TI32)) (fxand a 4294967295))
-                    (t a)))
-                (sb
-                  (cond
-                    ((and (equal ty (ir/TI32)) (fx>= (fxand b 4294967295) 2147483648))
-                     (fx- (fxand b 4294967295) 4294967296))
-                    ((equal ty (ir/TI32)) (fxand b 4294967295))
-                    (t b))))
-            (if (match op
-                  ((ir/IEqI) (fx= ua ub))
-                  ((ir/ILtS) (fx< sa sb))
-                  ((ir/ILeS) (fx<= sa sb))
-                  ((ir/ILtU)
-                    (cond
-                      ((equal ty (ir/TI32)) (fx< ua ub))
-                      ((fx< (fxxor a b) 0) (fx>= a 0))
-                      (t (fx< a b))))
-                  ((ir/ILeU)
-                    (cond
-                      ((equal ty (ir/TI32)) (fx<= ua ub))
-                      ((fx< (fxxor a b) 0) (fx>= a 0))
-                      (t (fx<= a b)))))
-              1
-              0))
-          -1))
-      (_ -1)))
-
   ;; Emit integer comparison `op` on `ra` and `rb` -> `w[dst]`.
   (def emit-icmp ((b buf/A64Buf) (op ir/ICmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
     (let ((sf (if (equal ty (ir/TI64)) 1 0))
@@ -439,7 +387,6 @@
       (buf/buf-emit (buf/buf-emit b (enc/enc-subs-reg sf (enc/REG-ZR) ra rb)) (enc/enc-cset 0 dst cc))))
 
   ;; Emit `XSelect ty m a b` (`rm`, `ra`, `rb` -> `dst`) using 1-insn `bsl`/`bit`/`bif` whenever `dst` matches a source!
-  ;; Never clobbers GPR scratch `x8` (`R-SCR-G0`) or `x15` (`R-SCR-G1`), which `mat-op` may use as operand reload regs.
   (def emit-select ((b buf/A64Buf) (ty ir/Ty) (dst i64) (rm i64) (ra i64) (rb i64)) -> buf/A64Buf
     (if (ir/ty-vector-p ty)
       (cond

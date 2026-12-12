@@ -134,14 +134,14 @@
            (ok (wla4/os-wl-v4-failover-route-ok 1 1 1 unauth-zone tm 1 0 0 1 1 1 0 0)))
       (bench-wl4-r5-loop unauth-zone (fx- n 1) (if ok (fx+ acc 1) acc)))))
 
-;; Run n iterations of self-contained zero-alloc AOSWL1 v2 encode-canon-buf! + validate-wire-buf.
-(def- bench-v2-codec-loop ((rec &u8-vec) (out !u8-vec) (n i64) (acc i64)) -> !u8-vec
+;; Run n iterations of self-contained zero-alloc AOSWL1 v2 encode-buf! + validate-wire-buf.
+(def- bench-v2-codec-loop ((p wlp2/WlPolicyV2) (out !u8-vec) (n i64) (acc i64)) -> !u8-vec
   (if (fx<= n 0)
     (u8-vec-set-u56 out 512 acc)
-    (let* (((out !u8-vec) (wlp2/os-wl-policy-v2-encode-canon-buf! rec out))
+    (let* (((out !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! p out))
            (wl (u8-vec-u16-at out 510))
            (oklen (wlp2/os-wl-policy-v2-validate-wire-buf out wl)))
-      (bench-v2-codec-loop rec out (fx- n 1) (fx+ acc oklen)))))
+      (bench-v2-codec-loop p out (fx- n 1) (fx+ acc oklen)))))
 
 ;; Read handle-epoch of slot idx.
 (def- slot-ep ((p bv4/BleV4Pool) (idx i64)) -> i64
@@ -202,25 +202,19 @@
          (ns (v4abi/make-wlv4netsummary 7 t 0
                (list (v4abi/make-wlv4netifcsummary 1 1 t t nil nil nil nil t 1500)
                      (v4abi/make-wlv4netifcsummary 2 2 t nil nil t nil nil nil 1400))))
-         ;; Pre-validate exact 3-way byte-for-byte parity between immutable, buf, and canonical record codecs
+         ;; Pre-validate exact byte-for-byte parity between immutable AOSWL1 v2 codec and self-contained buf codec
          (ref-w (res/ok-val (wlp2/os-wl-policy-v2-encode pfo)))
          (_ref-d (res/ok-val (wlp2/os-wl-policy-v2-decode-and-validate ref-w (wlp1/WL-PROF-T3-HW) afo nil vp0 ns)))
          (ref-uv (str-to-uv ref-w))
          ((v2-out0 !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! pfo (u8-vec-make 528 0)))
          (v2-len0 (u8-vec-u16-at v2-out0 510))
          (v2-val0 (wlp2/os-wl-policy-v2-validate-wire-buf v2-out0 v2-len0))
-         (canon-rec (res/ok-val (wlp2/os-wl-policy-v2-pack-canon pfo)))
-         ((v2-out1 !u8-vec) (wlp2/os-wl-policy-v2-encode-canon-buf! canon-rec (u8-vec-make 528 0)))
-         (v2-len1 (u8-vec-u16-at v2-out1 510))
-         (v2-val1 (wlp2/os-wl-policy-v2-validate-wire-buf v2-out1 v2-len1))
          (_ (if (not (and (fx= v2-len0 (len ref-w)) (fx= v2-val0 (len ref-w))
-                          (fx= v2-len1 (len ref-w)) (fx= v2-val1 (len ref-w))
-                          (u8-vec-eq-range v2-out0 0 ref-uv 0 (len ref-w))
-                          (u8-vec-eq-range v2-out1 0 ref-uv 0 (len ref-w))))
-              (error "aoswl1 v2 immutable vs buf vs canon codec parity mismatch")))
-         ((v2-w !u8-vec) (bench-v2-codec-loop canon-rec v2-out1 500 0))
+                          (u8-vec-eq-range v2-out0 0 ref-uv 0 (len ref-w))))
+              (error "aoswl1 v2 immutable vs buf codec parity mismatch")))
+         ((v2-w !u8-vec) (bench-v2-codec-loop pfo v2-out0 500 0))
          (t6 (sys-time-ns))
-         ((v2-r !u8-vec) (bench-v2-codec-loop canon-rec v2-w 5000 0))
+         ((v2-r !u8-vec) (bench-v2-codec-loop pfo v2-w 5000 0))
          (t7 (sys-time-ns))
          (c-v2 (u8-vec-u56-at v2-r 512))
          (v2-ns (round2 (f64/ (f64 (fx- t7 t6)) 5000.0))))

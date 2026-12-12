@@ -4383,7 +4383,7 @@ export function xaAirOptLKindGuardFold(fn: unknown): unknown {
  * W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
  */
 export function xaAirOptLFnPre(fn0: unknown): unknown {
-  const f0 = xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))));
+  const f0 = xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))));
   const f1 = xaAirOptLicmFn(xaAirOptLicmVsumFn(f0));
   const caps1 = xaAirFnCaps(f1);
   const f2 = (
@@ -4549,7 +4549,7 @@ export function xaAirOptLFnCore(fn0: unknown): unknown {
     al_truthy(tail(dr)) ||
     al_truthy(nth(2n, pc)))) {
     const nfn = xaAirOptRebuildFnBi(fn, head(cr), nth(1n, pc));
-    if ((al_truthy(o2P) && (al_truthy(srChg) || al_truthy(nth(2n, gv)) || al_truthy(nth(2n, pc))))) {
+    if ((al_truthy(o2P) && (al_truthy(nth(2n, gv)) || al_truthy(nth(2n, pc))))) {
       const dfn = xaAirOptLDomPropFn(nfn);
       if (al_eq(dfn, nfn)) {
         return nfn;

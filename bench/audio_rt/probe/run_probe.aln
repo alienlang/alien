@@ -17,9 +17,9 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; Extract the disassembled body of symbol `<sym>:` from `objdump -dr` output.
-(def- fn-section ((dis str) (sym str)) -> str
-  (let ((i (string-find dis (cat "<" sym ">:") 0)))
+;; Extract the disassembled body of symbol `<probe_gain>:` from `objdump -dr` output.
+(def- trampoline-section ((dis str)) -> str
+  (let ((i (string-find dis "<probe_gain>:" 0)))
     (if (fx< i 0)
       ""
       (let* ((rest (sub dis i (len dis)))
@@ -31,14 +31,12 @@
   (if (null objdump)
     (cons t "objdump=unavailable")
     (let* ((rd (sh/exec-cmd (list objdump "-dr" obj) ""))
-           (dis (if (fx= (at rd 0) 0) (at rd 1) ""))
-           (tr (fn-section dis "probe_gain"))
-           (tr-all (if (s/contains tr "<rt_lib_enter>") (cat tr "\n" (fn-section dis "rt_lib_enter")) tr)))
+           (tr (if (fx= (at rd 0) 0) (trampoline-section (at rd 1)) "")))
       (cond
         ((not (fx= (at rd 0) 0)) (cons nil (cat "objdump -dr failed:\n" (at rd 1) (at rd 2))))
         ((equal tr "") (cons nil "objdump -dr output missing <probe_gain>: symbol"))
-        (t (let ((has-box (s/contains tr-all "rt_ffi_box_f64"))
-                 (has-sys (s/contains tr-all "syscall")))
+        (t (let ((has-box (s/contains tr "rt_ffi_box_f64"))
+                 (has-sys (s/contains tr "syscall")))
              (cons t (cat "trampoline_rt_ffi_box_f64=" (if has-box "yes" "no")
                           " trampoline_syscall=" (if has-sys "yes" "no")))))))))
 

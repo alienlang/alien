@@ -77,8 +77,6 @@ func xacFsFlagName(_ opts: XacOpts, _ k: String) -> String {
         return "--debug-prefix-map"
     } else if k == "target-set" {
         return "--target"
-    } else if k == "freestanding" {
-        return "--freestanding"
     } else {
         return xacFlagForKey(opts, k)
     }

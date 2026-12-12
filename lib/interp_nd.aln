@@ -219,31 +219,29 @@
     (or (fx= i d) (let ((k (i64-vec-ref order i)))
                     (and (fixnump k) (fx>= k 0) (fx<= k degree) (orders-valid? order (fx+ i 1) d degree)))))
 
-  ;; Localizes and evaluates single or batch queries in one pure self-tail loop (O(1) Wasm32 stack).
+  ;; Localizes each dimension once into reusable workspaces: `br[i]` holds axis i's integer bracket (no (f64 b)
+  ;; Wasm32 bloat or f64->int round trip), `wk[4i..4i+4)` holds its four Hermite weights, and `br[d]` = 1 iff valid.
   (def- locate ((axes (vec f64-vec)) (points f64-vec) (start i64) (derivs i64-vec) (degree i64) (p sym) (i i64)
                 (br !i64-vec) (wk !f64-vec) (g InterpGrid) (steps i64-vec) (q-idx i64) (q-n i64) (out !f64-vec)) -> f64-vec
     (let ((d (len axes)))
-      (cond
-        ((and (fx>= q-idx 0) (fx>= q-idx q-n)) out)
-        ((fx= i d)
-         (let ((v (if (fx= d 0) (f64-vec-ref (at (interpgrid-fields g) 0) 0)
-                    (contract (interpgrid-fields g) br wk steps degree 0 0 0))))
-           (if (fx< q-idx 0) (f64-vec-set out 0 v)
-             (locate axes points (fx+ start d) derivs degree p 0 br wk g steps (fx+ q-idx 1) q-n (f64-vec-set out q-idx v)))))
-        (t
-         (let ((q (f64-vec-ref points (fx+ start i))) (k (i64-vec-ref derivs i)))
-           (if (not (and (finite? q) (fixnump k)))
-             (let ((nan (f64/ 0.0 0.0)))
-               (if (fx< q-idx 0) (f64-vec-set out 0 nan)
-                 (locate axes points (fx+ start d) derivs degree p 0 br wk g steps (fx+ q-idx 1) q-n (f64-vec-set out q-idx nan))))
-             (with-cell (at axes i) q p b z h clip
-               (if (fx< b 0)
-                 (let ((nan (f64/ 0.0 0.0)))
-                   (if (fx< q-idx 0) (f64-vec-set out 0 nan)
-                     (locate axes points (fx+ start d) derivs degree p 0 br wk g steps (fx+ q-idx 1) q-n (f64-vec-set out q-idx nan))))
-                 (locate axes points start derivs degree p (fx+ i 1)
-                         (i64-vec-set br i b) (put-weights wk (fxshl i 2) z h degree (fx+ k 0) clip)
-                         g steps q-idx q-n out)))))))))
+      (if (fx= i d)
+        (let ((v (if (fx= d 0) (f64-vec-ref (at (interpgrid-fields g) 0) 0)
+                   (contract (interpgrid-fields g) br wk steps degree 0 0 0))))
+          (if (fx< q-idx 0) (f64-vec-set out 0 v)
+            (query-batch g points derivs steps degree (fx+ q-idx 1) q-n br wk (f64-vec-set out q-idx v))))
+        (let ((q (f64-vec-ref points (fx+ start i))) (k (i64-vec-ref derivs i)))
+          (if (not (and (finite? q) (fixnump k)))
+            (let ((nan (f64/ 0.0 0.0)))
+              (if (fx< q-idx 0) (f64-vec-set out 0 nan)
+                (query-batch g points derivs steps degree (fx+ q-idx 1) q-n br wk (f64-vec-set out q-idx nan))))
+            (with-cell (at axes i) q p b z h clip
+              (if (fx< b 0)
+                (let ((nan (f64/ 0.0 0.0)))
+                  (if (fx< q-idx 0) (f64-vec-set out 0 nan)
+                    (query-batch g points derivs steps degree (fx+ q-idx 1) q-n br wk (f64-vec-set out q-idx nan))))
+                (locate axes points start derivs degree p (fx+ i 1)
+                        (i64-vec-set br i b) (put-weights wk (fxshl i 2) z h degree (fx+ k 0) clip)
+                        g steps q-idx q-n out))))))))
 
   ;; Row-major index step of each axis (the stride after dividing out axes [0, i]), computed once per call.
   (def- axis-steps ((axes (vec f64-vec)) (i i64) (stride i64) (out !i64-vec)) -> i64-vec

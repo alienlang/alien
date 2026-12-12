@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 221 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 220 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1006,8 +1006,8 @@ def xa_be_x64_leaf_index(funcs, irs, m):
         lbl = (nth(1, i0) if (pairp(i0) and al_equal(head(i0), 0)) else None)
         return xa_be_x64_leaf_index(tail(funcs), tail(irs), (map_put(m, lbl, cons(head(funcs), ir)) if stringp(lbl) else m))
 
-# Build the verified register-only leaf body clone of export d (target label flbl) from idx for td, or nil.
-def xa_be_x64_leaf_clone_try(d, flbl, idx, td):
+# Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline.
+def xa_be_x64_leaf_tramp_try(d, flbl, idx, td):
     params = xa_ffi_exp_params(d)
     ret_ty = str(xa_ffi_exp_ret(d))
     c_sym = xa_ffi_exp_c_sym(d)
@@ -1023,34 +1023,18 @@ def xa_be_x64_leaf_clone_try(d, flbl, idx, td):
         if pairp(hit)
         else None
     )
-    if (not al_truthy(name_ok)):
-        return None
-    elif (al_truthy(has_f64) or al_truthy(win64_p)):
-        lfn = (xa_be_leaf_unbox_air(head(hit), params, ret_ty) if al_truthy(has_f64) else (head(hit) if al_truthy(xa_be_x64_leaf_air_ok_p(head(hit), params, ret_ty)) else None))
-        if (lfn is None):
-            return None
-        else:
-            return xa_be_x64_leaf_compile_clone(lfn, flbl, c_sym, params, ret_ty, win64_p, td)
-    elif al_truthy(xa_be_x64_leaf_air_ok_p(head(hit), params, ret_ty)):
-        return xa_be_x64_leaf_clone_ir_opts(tail(hit), flbl, (".Lleaf_" + c_sym), (".Llf_" + (c_sym + "_")), xa_be_x64_leaf_fix_regs(params, 0, None), ret_ty, None)
-    else:
-        return None
-
-# Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline.
-def xa_be_x64_leaf_tramp_try(d, flbl, idx, td):
-    clone = xa_be_x64_leaf_clone_try(d, flbl, idx, td)
+    clone = (None if (not al_truthy(name_ok)) else ((
+        lambda lfn:
+            (
+                None
+                if (lfn is None)
+                else xa_be_x64_leaf_compile_clone(lfn, flbl, c_sym, params, ret_ty, win64_p, td)
+            )
+    )((xa_be_leaf_unbox_air(head(hit), params, ret_ty) if al_truthy(has_f64) else (head(hit) if al_truthy(xa_be_x64_leaf_air_ok_p(head(hit), params, ret_ty)) else None))) if (al_truthy(has_f64) or al_truthy(win64_p)) else (xa_be_x64_leaf_clone_ir_opts(tail(hit), flbl, (".Lleaf_" + c_sym), (".Llf_" + (c_sym + "_")), xa_be_x64_leaf_fix_regs(params, 0, None), ret_ty, None) if al_truthy(xa_be_x64_leaf_air_ok_p(head(hit), params, ret_ty)) else None)))
     if (clone is None):
         return None
     else:
-        return xa_be_x64_leaf_emit_tramp_td(
-            xa_ffi_exp_c_sym(d),
-            flbl,
-            xa_ffi_exp_params(d),
-            str(xa_ffi_exp_ret(d)),
-            xa_ffi_exp_on_error(d),
-            clone,
-            td
-        )
+        return xa_be_x64_leaf_emit_tramp_td(c_sym, flbl, params, ret_ty, xa_ffi_exp_on_error(d), clone, td)
 
 # Tail-recursively emit each export's trampoline (with shared cold TC/gs helper outlining when `out-p`).
 def xa_be_x64_emit_export_c_tramps_loop_opt(exps, lib_pfx, td, fn_lbl_map, idx, out_p, acc):

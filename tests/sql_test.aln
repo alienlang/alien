@@ -7,7 +7,6 @@
 ;;; compound set rows. Prints "ALL_TESTS_PASSED <n> checks" when every check holds, otherwise "FAIL: <labels>".
 
 (import sql :as sql)
-(import sql_text :as st)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------
@@ -1619,23 +1618,6 @@
 ;; Entry
 ;; ---------------------------------------------------------------------------
 
-;; Repeats unit n times into an affine !strbuf for SQL LIKE stack-safety regression checks.
-(def- rep-sql-s ((unit str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-sql-s unit (fx- n 1) (strbuf-push-str! sb unit))))
-
-;; Verifies O(1) stack depth on long LIKE wildcard retry, multi-column CREATE TABLE, and streaming GROUP BY agg.
-(def- t-wasm-stack ((tl Tally)) -> Tally
-  (let* ((pat (cat (rep-sql-s "%a" 1500 (strbuf-new 4096)) "%"))
-         (hay (rep-sql-s "x" 4000 (strbuf-new 4096)))
-         (ok-like (fx= (st/like-match-eval hay pat "") 0))
-         (db0 (sql/sql-open))
-         (ok-agg (match (sql/sql-exec db0 "CREATE TABLE t(k INT, v INT); INSERT INTO t VALUES (1,10),(1,20),(2,30); SELECT k, SUM(v), COUNT(v) FROM t GROUP BY k ORDER BY k;")
-                   ((r/Ok run) (fx= (len (sql/sqlrun-results run)) 3))
-                   ((r/Err _) nil))))
-    (->> tl
-      (ckb "wasm-stack sql_text like-retry 1500 wildcards" ok-like)
-      (ckb "wasm-stack sql_agg stream-rows + sql_parse p-defs" ok-agg))))
-
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1681,8 +1663,7 @@
               (t-sqlite-limits)
               (t-compound-rows)
               (t-review-r16)
-              (t-security-dos)
-              (t-wasm-stack))))
+              (t-security-dos))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

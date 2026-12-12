@@ -1,6 +1,5 @@
 import {packVel,capUtf8,cl,nf} from "./am_web_codec.mjs";
-const TAP=2,LONG=3,TEXT=4,TOGGLE=5,PINCH=15,PAN=16,DTAP=17;
-const OA=Object.assign,FZ=Object.freeze,G=globalThis,M=Math;
+const TAP=2,LONG=3,TEXT=4,TOGGLE=5,PINCH=15,PAN=16,DTAP=17,OA=Object.assign,FZ=Object.freeze,G=globalThis,M=Math;
 export const touchActionFor=(pinch,pan)=>(pan?"none":"pan-y");
 export class ActivationPermit{#l=1;tryConsume(){return!!(this.#l&&!(this.#l=0));}revoke(){this.#l=0;}}
 export const issuePermit=(ev,nav=G.navigator)=>(ev?.isTrusted===true&&/^(click|pointerup|touchend|keydown)$/.test(ev.type)&&ev.eventPhase!==0&&nav?.userActivation?.isActive!==false?new ActivationPermit():null);

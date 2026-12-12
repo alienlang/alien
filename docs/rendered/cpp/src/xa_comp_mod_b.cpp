@@ -537,7 +537,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 [[nodiscard]] AlVal xa_jit_aln_overlap(auto uforms, auto embed, auto symalist, auto jitvbase, auto entry, auto pm);
 [[nodiscard]] AlVal xa_fev_clo_p(auto v);
 [[nodiscard]] AlVal xa_fev_apply_bi(auto hn, auto args, auto fuel, auto mem);
-[[nodiscard]] AlVal xa_umac_push_vec_q(auto v, int64_t i, int64_t n, auto stk);
+[[nodiscard]] AlVal xa_umac_push_vec_q(auto v, int64_t i, int64_t n, auto in_q, auto stk);
 [[nodiscard]] AlVal xa_umac_syms_in_next(auto forms, auto cmap, auto dups, AlMap csym, auto out);
 
 /// Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
@@ -3833,13 +3833,13 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Inspect symbol `x` and update fused prescan flags (bit 2: `__*`, bit 32: `__mg_*`).
+/// Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`).
 // local
-[[nodiscard]] int64_t xa_umac_ps_sym(auto x, int64_t fl) {
+[[nodiscard]] int64_t xa_umac_ps_sym(auto x, auto in_q, int64_t fl) {
   const auto s = al_str(x);
   const auto n = al_len(s);
   if ((n >= int64_t{2}) && (al_at_c<0>(s) == int64_t{95}) && (al_at_c<1>(s) == int64_t{95})) {
-    const auto fl1 = (fl | int64_t{2});
+    const auto fl1 = al_if(al_truthy(in_q), [&]() { return fl; }, [&]() { return (fl | int64_t{2}); });
     if ((n >= int64_t{7}) &&
       (al_at_c<4>(s) == int64_t{95}) &&
       al_truthy([&]() -> AlVal {
@@ -3858,20 +3858,24 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 }
 
 /// Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
-/// (bit 1: vecp or f64p, bit 2: `__*`, bit 4: nested decl head, bit 32: `__mg_*`). Over-approximates across `quote`
-/// heads so `case`/`match`/`let` clauses headed by `quote` never bypass `xa-nt-desugar-forms` or `xa-mod-chk-nested-modimp`.
+/// (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
+/// `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
+/// atoms from masking subsequent elements.
 // local
-[[nodiscard]] int64_t xa_umac_ps_walk(auto x, auto is_hd, auto stk, int64_t fl) {
+[[nodiscard]] int64_t xa_umac_ps_walk(auto x, auto in_q, auto is_hd, auto stk, int64_t fl) {
   if (al_is_pair(x)) {
     const auto hd = al_head(x);
     const auto tl = al_tail(x);
-    if (al_is_pair(hd)) {
+    if (al_truthy(is_hd) && (!al_truthy(in_q)) && al_eq(hd, al_sym("quote"))) {
+      return xa_umac_ps_walk(tl, true, nullptr, stk, fl);
+    } else if (al_is_pair(hd)) {
       const auto hd0 = al_head(hd);
+      const auto is_q = ((!al_truthy(in_q)) && al_eq(hd0, al_sym("quote")));
       const auto fl1 = [&]() -> AlVal {
-        if (al_is_sym(hd0) && (!al_is_null(hd0))) {
+        if ((!al_truthy(in_q)) && (!al_truthy(is_q)) && al_is_sym(hd0) && (!al_is_null(hd0))) {
           const auto s = al_str(hd0);
           const auto n = al_len(s);
-          const auto fl0 = xa_umac_ps_sym(hd0, fl);
+          const auto fl0 = xa_umac_ps_sym(hd0, nullptr, fl);
           if (xa_umac_decl_cand_p(s, n)) {
             return (fl0 | int64_t{4});
           } else {
@@ -3881,44 +3885,76 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           return fl;
         }
       }();
-      return xa_umac_ps_walk(
-        al_if(al_is_sym(hd0), [&]() { return al_tail(hd); }, [&]() { return hd; }),
-        (!al_is_sym(hd0)),
-        al_if(al_is_null(tl), [&]() { return stk; }, [&]() { return al_cons(al_cons(tl, nullptr), stk); }),
-        fl1
-      );
+      if (al_truthy(is_q)) {
+        return xa_umac_ps_walk(
+          al_tail(hd),
+          true,
+          nullptr,
+          al_if(al_is_null(tl), [&]() { return stk; }, [&]() { return al_cons(al_list(tl, nullptr, nullptr), stk); }),
+          fl1
+        );
+      } else {
+        return xa_umac_ps_walk(
+          al_if(((!al_truthy(in_q)) && al_is_sym(hd0)), [&]() { return al_tail(hd); }, [&]() { return hd; }),
+          in_q,
+          (!((!al_truthy(in_q)) && al_is_sym(hd0))),
+          al_if(al_is_null(tl), [&]() { return stk; }, [&]() { return al_cons(al_list(tl, in_q, nullptr), stk); }),
+          fl1
+        );
+      }
     } else if (al_is_sym(hd) && (!al_is_null(hd))) {
-      const auto fl0 = xa_umac_ps_sym(hd, fl);
-      const auto fl1 = al_if((al_truthy(is_hd) && xa_umac_decl_cand_p(al_str(hd), al_len(al_str(hd)))), [&]() { return (fl0 | int64_t{4}); }, [&]() { return fl0; });
-      return xa_umac_ps_walk(tl, nullptr, stk, fl1);
+      const auto fl0 = xa_umac_ps_sym(hd, in_q, fl);
+      const auto fl1 = [&]() -> AlVal {
+        if (al_truthy(is_hd) &&
+          (!al_truthy(in_q)) &&
+          xa_umac_decl_cand_p(al_str(hd), al_len(al_str(hd)))) {
+          return (fl0 | int64_t{4});
+        } else {
+          return fl0;
+        }
+      }();
+      return xa_umac_ps_walk(tl, in_q, nullptr, stk, fl1);
     } else if (al_is_vec(hd)) {
       return xa_umac_ps_walk(
         tl,
+        in_q,
         nullptr,
-        xa_umac_push_vec_q(hd, int64_t{0}, al_len(hd), stk),
+        xa_umac_push_vec_q(hd, int64_t{0}, al_len(hd), in_q, stk),
         (fl | int64_t{1})
       );
     } else if (al_is_f64(hd)) {
-      return xa_umac_ps_walk(tl, nullptr, stk, (fl | int64_t{1}));
+      return xa_umac_ps_walk(tl, in_q, nullptr, stk, (fl | int64_t{1}));
     } else {
-      return xa_umac_ps_walk(tl, nullptr, stk, fl);
+      return xa_umac_ps_walk(tl, in_q, nullptr, stk, fl);
     }
   } else if (al_is_sym(x) && (!al_is_null(x))) {
-    const auto fl1 = xa_umac_ps_sym(x, fl);
+    const auto fl1 = xa_umac_ps_sym(x, in_q, fl);
     if (al_is_null(stk)) {
       return fl1;
     } else {
       const auto it = al_head(stk);
-      return xa_umac_ps_walk(al_head(it), al_tail(it), al_tail(stk), fl1);
+      return xa_umac_ps_walk(
+        al_nth(int64_t{0}, it),
+        al_nth(int64_t{1}, it),
+        al_nth(int64_t{2}, it),
+        al_tail(stk),
+        fl1
+      );
     }
   } else if (al_is_vec(x)) {
-    const auto s1 = xa_umac_push_vec_q(x, int64_t{0}, al_len(x), stk);
+    const auto s1 = xa_umac_push_vec_q(x, int64_t{0}, al_len(x), in_q, stk);
     const auto fl1 = (fl | int64_t{1});
     if (al_is_null(s1)) {
       return fl1;
     } else {
       const auto it = al_head(s1);
-      return xa_umac_ps_walk(al_head(it), al_tail(it), al_tail(s1), fl1);
+      return xa_umac_ps_walk(
+        al_nth(int64_t{0}, it),
+        al_nth(int64_t{1}, it),
+        al_nth(int64_t{2}, it),
+        al_tail(s1),
+        fl1
+      );
     }
   } else if (al_is_f64(x)) {
     const auto fl1 = (fl | int64_t{1});
@@ -3926,19 +3962,31 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       return fl1;
     } else {
       const auto it = al_head(stk);
-      return xa_umac_ps_walk(al_head(it), al_tail(it), al_tail(stk), fl1);
+      return xa_umac_ps_walk(
+        al_nth(int64_t{0}, it),
+        al_nth(int64_t{1}, it),
+        al_nth(int64_t{2}, it),
+        al_tail(stk),
+        fl1
+      );
     }
   } else if (al_is_null(stk)) {
     return fl;
   } else {
     const auto it = al_head(stk);
-    return xa_umac_ps_walk(al_head(it), al_tail(it), al_tail(stk), fl);
+    return xa_umac_ps_walk(
+      al_nth(int64_t{0}, it),
+      al_nth(int64_t{1}, it),
+      al_nth(int64_t{2}, it),
+      al_tail(stk),
+      fl
+    );
   }
 }
 
-/// Push elements of vector `v[i..n)` (`is-hd` true per element) onto prescan stack `stk`.
+/// Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`.
 // local
-[[nodiscard]] AlVal xa_umac_push_vec_q(auto v, int64_t i, int64_t n, auto stk) {
+[[nodiscard]] AlVal xa_umac_push_vec_q(auto v, int64_t i, int64_t n, auto in_q, auto stk) {
   if (i >= n) {
     return stk;
   } else {
@@ -3946,7 +3994,8 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       v,
       al_fx_add(i, int64_t{1}),
       n,
-      al_cons(al_cons(al_at(v, i), true), stk)
+      in_q,
+      al_cons(al_list(al_at(v, i), in_q, true), stk)
     );
   }
 }
@@ -3955,7 +4004,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 // local
 [[nodiscard]] int64_t xa_umac_prescan_top_stk(auto forms, auto in_mod, auto stk, int64_t fl) {
   if (!al_is_pair(forms)) {
-    const auto fl1 = al_if(al_is_null(forms), [&]() { return fl; }, [&]() { return xa_umac_ps_walk(forms, true, nullptr, fl); });
+    const auto fl1 = al_if(al_is_null(forms), [&]() { return fl; }, [&]() { return xa_umac_ps_walk(forms, nullptr, true, nullptr, fl); });
     if (al_is_null(stk)) {
       return fl1;
     } else {
@@ -3968,8 +4017,15 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       const auto hd = al_head(f);
       const auto s = al_str(hd);
       const auto n = al_len(s);
-      const auto fl0 = xa_umac_ps_sym(hd, fl);
-      if ((n == int64_t{6}) &&
+      const auto fl0 = xa_umac_ps_sym(hd, nullptr, fl);
+      if (al_eq(hd, al_sym("quote"))) {
+        return xa_umac_prescan_top_stk(
+          rem,
+          in_mod,
+          stk,
+          xa_umac_ps_walk(al_tail(f), true, nullptr, nullptr, fl0)
+        );
+      } else if ((n == int64_t{6}) &&
         al_truthy([&]() -> AlVal {
           const auto c0 = al_at_c<0>(s);
           return ((c0 == int64_t{109}) || (c0 == int64_t{77}));
@@ -3981,14 +4037,14 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
             al_tail(al_tail(f)),
             true,
             al_cons(al_cons(rem, nullptr), stk),
-            xa_umac_ps_walk(al_head(al_tail(f)), true, nullptr, fl1)
+            xa_umac_ps_walk(al_head(al_tail(f)), nullptr, true, nullptr, fl1)
           );
         } else {
           return xa_umac_prescan_top_stk(
             rem,
             in_mod,
             stk,
-            xa_umac_ps_walk(al_tail(f), nullptr, nullptr, fl1)
+            xa_umac_ps_walk(al_tail(f), nullptr, nullptr, nullptr, fl1)
           );
         }
       } else if ((n == int64_t{6}) &&
@@ -4001,7 +4057,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           rem,
           in_mod,
           stk,
-          xa_umac_ps_walk(al_tail(f), nullptr, nullptr, (fl0 | int64_t{8}))
+          xa_umac_ps_walk(al_tail(f), nullptr, nullptr, nullptr, (fl0 | int64_t{8}))
         );
       } else if (xa_umac_decl_cand_p(s, n)) {
         const auto low = al_string_downcase(s);
@@ -4010,18 +4066,23 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           rem,
           in_mod,
           stk,
-          xa_umac_ps_walk(al_tail(f), nullptr, nullptr, fl1)
+          xa_umac_ps_walk(al_tail(f), nullptr, nullptr, nullptr, fl1)
         );
       } else {
         return xa_umac_prescan_top_stk(
           rem,
           in_mod,
           stk,
-          xa_umac_ps_walk(al_tail(f), nullptr, nullptr, fl0)
+          xa_umac_ps_walk(al_tail(f), nullptr, nullptr, nullptr, fl0)
         );
       }
     } else {
-      return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(f, true, nullptr, fl));
+      return xa_umac_prescan_top_stk(
+        rem,
+        in_mod,
+        stk,
+        xa_umac_ps_walk(f, nullptr, true, nullptr, fl)
+      );
     }
   }
 }

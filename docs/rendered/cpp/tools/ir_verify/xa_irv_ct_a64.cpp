@@ -887,7 +887,7 @@ template <typename M> inline auto al_map_keys(const M& m) {
   if (al_eq(op, al_sym("subs-r"))) {
     const auto va0 = al_if(((n == int64_t{31}) || (d == n)), [&]() { return nullptr; }, [&]() { return xcb_vn(st, n); });
     const auto need_vn = ((!(n == int64_t{31})) && (!(d == n)) && al_is_null(va0));
-    const auto va = al_if(al_truthy(need_vn), [&]() { return al_cat("n", al_str(idx)); }, [&]() { return va0; });
+    const auto va = al_if(al_truthy(need_vn), [&]() { return xcb_fresh(idx); }, [&]() { return va0; });
     const auto st2 = al_if(al_truthy(need_vn), [&]() { return xcb_set_vn(st1, n, a, va); }, [&]() { return st1; });
     return std::make_tuple(c, xcb_set_flags_xk(
       st2,
@@ -945,7 +945,7 @@ template <typename M> inline auto al_map_keys(const M& m) {
         return ((!(rn == int64_t{31})) && (!(d == rn)) && al_is_null(va0));
       }
     );
-    const auto va = al_if(al_truthy(need_vn), [&]() { return al_cat("n", al_str(idx)); }, [&]() { return va0; });
+    const auto va = al_if(al_truthy(need_vn), [&]() { return xcb_fresh(idx); }, [&]() { return va0; });
     const auto st2 = al_if(al_truthy(need_vn), [&]() { return xcb_set_vn(st1, rn, a, va); }, [&]() { return st1; });
     return std::make_tuple(c, xcb_set_flags_xk(
       st2,
@@ -987,7 +987,7 @@ template <typename M> inline auto al_map_keys(const M& m) {
   const auto immr = al_nth(int64_t{3}, ins);
   const auto imms = al_nth(int64_t{4}, ins);
   const auto a = xca_rz(st, al_nth(int64_t{2}, ins));
-  const auto vn = al_if((al_nth(int64_t{2}, ins) == int64_t{31}), [&]() { return nullptr; }, [&]() { return xcb_vn(st, al_nth(int64_t{2}, ins)); });
+  const auto vn = xcb_vn(st, al_nth(int64_t{2}, ins));
   const auto lsl_k = al_if(((!al_truthy(sg)) && (imms < int64_t{63}) && (al_fx_add(imms, int64_t{1}) == immr)), [&]() { return al_fx_sub(int64_t{64}, immr); }, [&]() { return int64_t{-1}; });
   const auto orig = al_if((al_truthy(sg) && (imms == int64_t{63}) && (immr == int64_t{3}) && (!al_is_null(vn))), [&]() { return al_get(al_at_c<3>(st), al_cat("h", al_str(vn))); }, [&]() { return nullptr; });
   const auto nvn = al_if(al_is_null(orig), [&]() { return xcb_fresh(idx); }, [&]() { return orig; });
@@ -1133,8 +1133,6 @@ template <typename M> inline auto al_map_keys(const M& m) {
         a,
         (xct_ko(b) & (al_eq(op, al_sym("rorv32")) ? int64_t{31} : int64_t{63}))
       );
-    } else if (al_eq(op, al_sym("asrv")) && al_truthy(xct_fx(a))) {
-      return al_put(xct_data(al_list(a, b)), int64_t{4}, true);
     } else if (al_eq(op, al_sym("udiv32")) ||
       al_eq(op, al_sym("rorv32")) ||
       al_truthy(xav_str_starts_with_p(al_str(op), "crc32c"))) {

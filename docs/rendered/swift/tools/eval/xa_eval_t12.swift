@@ -3099,7 +3099,7 @@ func xaeT12HyChkVars(_ vs: Any?, _ smap: Any?, _ tpset: Any?, _ ctx: String) -> 
     if !pairp(vs) {
         return true
     } else if pairp(vs.0) {
-        xaeT12HyChkFields(xaeRewriteFieldsTypePromote(vs.0.1, smap, tpset, nil), smap, tpset, ctx)
+        xaeT12HyChkFields(vs.0.1, smap, tpset, ctx)
         return xaeT12HyChkVars(vs.1, smap, tpset, ctx)
     } else {
         return xaeT12HyChkVars(vs.1, smap, tpset, ctx)
@@ -3789,12 +3789,7 @@ func xaeT12ScPushVars(_ vs: Any?, _ env: Any?, _ stk: Any?, _ smap: Any?) -> Any
     if !pairp(vs) {
         return stk
     } else if pairp(vs.0) {
-        return xaeT12ScPushVars(
-            vs.1,
-            env,
-            xaeT12ScPushFields(xaeRewriteFieldsTypePromote(vs.0.1, smap, env.1, nil), env, stk, smap),
-            smap
-        )
+        return xaeT12ScPushVars(vs.1, env, xaeT12ScPushFields(vs.0.1, env, stk, smap), smap)
     } else {
         return xaeT12ScPushVars(vs.1, env, stk, smap)
     }
@@ -3940,7 +3935,7 @@ func xaeT12ScChkVariants(_ vs: Any?, _ smap: Any?, _ tps: Any?) -> Any? {
     if !pairp(vs) {
         return true
     } else if pairp(vs.0) {
-        xaeT12ScChkFields(xaeRewriteFieldsTypePromote(vs.0.1, smap, tps, nil), smap, tps)
+        xaeT12ScChkFields(vs.0.1, smap, tps)
         return xaeT12ScChkVariants(vs.1, smap, tps)
     } else {
         return xaeT12ScChkVariants(vs.1, smap, tps)

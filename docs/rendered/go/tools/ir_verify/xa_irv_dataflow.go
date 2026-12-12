@@ -2024,12 +2024,10 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 177, 183, 235, 236, 245, 246, 247:
+	case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 183, 235, 236, 245, 246, 247:
 		d := xavI1(ins)
 		return alValues(xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
-	case 53:
-		return alValues(xavVkSet(xavVkSet(xavVkSet(vk, 0, 2), 1, 2), 11, 2), rslots, xavNfxClr(xavNfxClr(xavNfxClr(nfx, 0), 1), 11))
-	case 227, 228, 229:
+	case 53, 227, 228, 229:
 		return alValues(xavVkSet(vk, 0, 2), rslots, xavNfxClr(nfx, 0))
 	case 35, 36:
 		dst := xavI1(ins)
@@ -2131,19 +2129,9 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 			isStaticTag,
 			func() any {
 				return alOr(
-					((base == 12) && numberp(disp) && (disp >= 1) && (disp <= 6)),
+					((base == 12) && (!(lo == 0))),
 					func() any {
-						return alAnd(
-							(base == 10),
-							func() any {
-								return alAnd(
-									numberp(disp),
-									func() any {
-										return alAnd((disp >= 1), func() any { return alAnd((disp <= 6), func() any { return r10Alloc }) })
-									},
-								)
-							},
-						)
+						return alAnd((base == 10), func() any { return alAnd((!(lo == 0)), func() any { return r10Alloc }) })
 					},
 				)
 			},
@@ -2589,10 +2577,6 @@ func xavUpdateVkindAlu(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp 
 		d := nth(2, ins)
 		s := nth(3, ins)
 		return alValues(xavVkSet(vk, d, xavVkJoin1(xavVkGet(vk, d), xavVkGet(vk, s))), rslots, xavNfxPut(nfx, d, alOr(xavNfxP(nfx, d), func() any { return xavNfxP(nfx, s) })))
-	case 54, 55:
-		return alValues(xavVkSet(xavVkSet(xavVkSet(vk, 1, 2), 6, 2), 7, 2), rslots, xavNfxClr(xavNfxClr(xavNfxClr(nfx, 1), 6), 7))
-	case 243, 244:
-		return alValues(xavVkSet(xavVkSet(vk, 1, 2), 7, 2), rslots, xavNfxClr(xavNfxClr(nfx, 1), 7))
 	case 63, 64:
 		r := nth(1, ins)
 		k := func() any {
@@ -2605,7 +2589,7 @@ func xavUpdateVkindAlu(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp 
 				return 3
 			}
 		}()
-		return alValues(xavVkSet(xavVkSet(vk, 0, k), 2, 2), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
+		return alValues(xavVkSet(xavVkSet(vk, 0, k), 2, k), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
 	case 104:
 		return alValues(xavVkSet(xavVkSet(vk, 0, 2), 2, 2), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
 	case 103:

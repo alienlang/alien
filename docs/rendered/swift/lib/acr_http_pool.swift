@@ -2012,7 +2012,7 @@ enum AcrHttpPool {
     // !caps: (!io !fs-ro !actors !try)
     private static func poolDispatch(_ pool: HttpPool, _ scheme: String, _ origin: String, _ host: String, _ auth: String, _ port: Int64, _ method: String, _ path: String, _ headers: [String: String], _ body: String, _ timeoutMs: Int64, _ topts: [String: String], _ cap: Int64) -> HttpPoolResp? {
         let reqPath = (Int64(path.count) > 0 ? path : "/")
-        let tmo = clampPos(timeoutMs, pool.opts.requestTimeoutMs, 1, 86400000)
+        let tmo = (timeoutMs > 0 ? timeoutMs : pool.opts.requestTimeoutMs)
         let deadlineNs = Net.acrMonotonicNs() + (tmo * 1000000)
         if !(Hp.httpTokenRangeP(method, 0, Int64(method.count)) != nil &&
             Hp.wireAtomP(reqPath) != nil &&
@@ -2291,11 +2291,10 @@ enum AcrHttpPool {
         case poolerrclosed
     }
 
-    /// Default pinned-ex options: deadline timeout-ms from now (clamped to 1..86400000 ms), 64 KiB head cap,
-    /// 16 MiB body cap, reuse allowed.
+    /// Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed.
     // !caps: !io
     static func httpPoolReqOptsDefault(_ timeoutMs: Int64) -> HttpPoolReqOpts {
-        return HttpPoolReqOpts(deadlineNs: Net.acrMonotonicNs() + (clampPos(timeoutMs, 10000, 1, 86400000) * 1000000), maxHeaderBytes: 65536, maxResponseBytes: 16777216, noReuse: nil)
+        return HttpPoolReqOpts(deadlineNs: Net.acrMonotonicNs() + (((timeoutMs > 0 ? timeoutMs : 10000)) * 1000000), maxHeaderBytes: 65536, maxResponseBytes: 16777216, noReuse: nil)
     }
 
     /// HttpPoolErr of a failed -ex read outcome.

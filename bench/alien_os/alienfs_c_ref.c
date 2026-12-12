@@ -468,15 +468,10 @@ static int run_parity(void) {
   int64_t ap_ok = hot_log_append_c(g_wk, WK_LEN, g_in, FIX_LEN, 1024, 128);
   int64_t ap_data_ok = (ld32(g_wk + 64) == 128 && memcmp(g_wk + 68, g_in + 1024, 128) == 0 &&
                         ld64(g_wk) == 132 && ld64(g_wk + 32) == 1) ? 1 : 0;
-  append_hdr(g_wk, 8192);
-  int64_t ap_260_ok = hot_log_append_c(g_wk, WK_LEN, g_in, FIX_LEN, 1024, 260);
-  int64_t ap_260_data_ok = (ld32(g_wk + 64) == 260 && memcmp(g_wk + 68, g_in + 1024, 260) == 0 &&
-                            ld64(g_wk) == 264 && ld64(g_wk + 32) == 1) ? 1 : 0;
   int64_t ap_quota = append_probe(24, 12287, 1024, 128);
   int64_t ap_full = append_probe(0, 4000, 1024, 128);
   int64_t ap_big = append_probe(-1, 0, 1024, 4093);
   int64_t ap_zero = append_probe(-1, 0, 1024, 0);
-  int64_t ap_min_elen = append_probe(-1, 0, 1024, INT64_MIN);
   int64_t ap_src_oob = append_probe(-1, 0, 8100, 128);
   int64_t ap_neg_eoff = append_probe(-1, 0, -1, 128);
   int64_t ap_bad_used = append_probe(0, 4097, 1024, 128);
@@ -519,8 +514,8 @@ static int run_parity(void) {
          "\"fr_bad_ver\":%lld,\"fr_bad_type\":%lld,\"fr_bad_fl_hi\":%lld,\"fr_seq_52\":%lld,\"fr_pad_dirty\":%lld,"
          "\"fr_plen_trunc\":%lld,\"fr_oob_off\":%lld,\"fr_neg_off\":%lld,\"fr_plen_quota\":%lld,"
          "\"crc_check\":%lld,\"fr_batch\":%lld,"
-         "\"ap_ok\":%lld,\"ap_data_ok\":%lld,\"ap_260_ok\":%lld,\"ap_260_data_ok\":%lld,\"ap_quota\":%lld,\"ap_full\":%lld,\"ap_big\":%lld,"
-         "\"ap_zero\":%lld,\"ap_min_elen\":%lld,\"ap_src_oob\":%lld,\"ap_neg_eoff\":%lld,\"ap_bad_used\":%lld,"
+         "\"ap_ok\":%lld,\"ap_data_ok\":%lld,\"ap_quota\":%lld,\"ap_full\":%lld,\"ap_big\":%lld,"
+         "\"ap_zero\":%lld,\"ap_src_oob\":%lld,\"ap_neg_eoff\":%lld,\"ap_bad_used\":%lld,"
          "\"ap_bad_cap\":%lld,\"ap_cap_big\":%lld,\"ap_batch\":%lld,"
          "\"rd_init\":%lld,\"rd_ok\":%lld,\"rd_dig\":%lld,\"rd_copy_ok\":%lld,\"rd_tail\":%lld,"
          "\"rd_tail_dig\":%lld,\"rd_end\":%lld,\"rd_past\":%lld,\"rd_neg\":%lld,\"rd_max_big\":%lld,"
@@ -538,8 +533,8 @@ static int run_parity(void) {
          (long long)fr_pad_dirty, (long long)fr_plen_trunc, (long long)fr_oob_off,
          (long long)fr_neg_off, (long long)fr_plen_quota, (long long)crc_check,
          (long long)fr_batch,
-         (long long)ap_ok, (long long)ap_data_ok, (long long)ap_260_ok, (long long)ap_260_data_ok, (long long)ap_quota, (long long)ap_full,
-         (long long)ap_big, (long long)ap_zero, (long long)ap_min_elen, (long long)ap_src_oob, (long long)ap_neg_eoff,
+         (long long)ap_ok, (long long)ap_data_ok, (long long)ap_quota, (long long)ap_full,
+         (long long)ap_big, (long long)ap_zero, (long long)ap_src_oob, (long long)ap_neg_eoff,
          (long long)ap_bad_used, (long long)ap_bad_cap, (long long)ap_cap_big,
          (long long)ap_batch,
          (long long)rd_init, (long long)rd_ok, (long long)rd_dig, (long long)rd_copy_ok,

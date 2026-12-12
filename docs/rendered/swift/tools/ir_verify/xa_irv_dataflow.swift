@@ -1783,12 +1783,10 @@ func xavRtNonfxRetP(_ tgt: Any?) -> Any? {
 func xavUpdateVkind(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ prevNfx: Int64, _ rsp: Int64, _ framed: Bool, _ nslots: Int64, _ vk: Int64, _ rslots: XaiRslotsMap, _ r10Alloc: Bool, _ nfx: Int64, _ codeLbls: XaiStrSet, _ fpm: XaiFpMap) -> Any? {
     let op = ins.0
     switch op {
-    case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 177, 183, 235, 236, 245, 246, 247:
+    case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 183, 235, 236, 245, 246, 247:
         let d = xavI1(ins)
         return (xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
-    case 53:
-        return (xavVkSet(xavVkSet(xavVkSet(vk, 0, 2), 1, 2), 11, 2), rslots, xavNfxClr(xavNfxClr(xavNfxClr(nfx, 0), 1), 11))
-    case 227, 228, 229:
+    case 53, 227, 228, 229:
         return (xavVkSet(vk, 0, 2), rslots, xavNfxClr(nfx, 0))
     case 35, 36:
         let dst = xavI1(ins)
@@ -1874,9 +1872,7 @@ func xavUpdateVkind(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ prevNfx: I
             prevIns.0 == 15 &&
             xavI1(prevIns) == base &&
             xavStaticDataTagP(xavI2(prevIns), disp, codeLbls))
-        let isPtrTag = (isStaticTag != nil ||
-            (base == 12 && numberp(disp) && disp >= 1 && disp <= 6) ||
-            (base == 10 && numberp(disp) && disp >= 1 && disp <= 6 && r10Alloc))
+        let isPtrTag = (isStaticTag != nil || (base == 12 && !(lo == 0)) || (base == 10 && !(lo == 0) && r10Alloc))
         let k = ({
             if isPtrTag != nil {
                 return 1
@@ -2246,10 +2242,6 @@ private func xavUpdateVkindAlu(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _
         let d = nth(2, ins)
         let s = nth(3, ins)
         return (xavVkSet(vk, d, xavVkJoin1(xavVkGet(vk, d), xavVkGet(vk, s))), rslots, xavNfxPut(nfx, d, (xavNfxP(nfx, d) != nil || xavNfxP(nfx, s) != nil)))
-    case 54, 55:
-        return (xavVkSet(xavVkSet(xavVkSet(vk, 1, 2), 6, 2), 7, 2), rslots, xavNfxClr(xavNfxClr(xavNfxClr(nfx, 1), 6), 7))
-    case 243, 244:
-        return (xavVkSet(xavVkSet(vk, 1, 2), 7, 2), rslots, xavNfxClr(xavNfxClr(nfx, 1), 7))
     case 63, 64:
         let r = nth(1, ins)
         let k = ({
@@ -2262,7 +2254,7 @@ private func xavUpdateVkindAlu(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _
                 return 3
             }
         }())
-        return (xavVkSet(xavVkSet(vk, 0, k), 2, 2), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
+        return (xavVkSet(xavVkSet(vk, 0, k), 2, k), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
     case 104:
         return (xavVkSet(xavVkSet(vk, 0, 2), 2, 2), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
     case 103:

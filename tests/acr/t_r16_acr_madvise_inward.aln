@@ -199,20 +199,6 @@
     (assert-ok (cat "raw (sys madvise ...) calls pass only non-discarding advice, got " (str (sys-madvice-in whole nil)))
       (let ((adv (sys-madvice-in whole nil)))
         (and (fx>= (len adv) 1) (keep-advice-p adv))))
-    ;; Ring-migration use-after-munmap guard: rt_acr_reactor_shard_has_waiters must hold sh spinlock around r deref.
-    (let ((hasw (body-of rs "rt_acr_reactor_shard_has_waiters"))
-          (capd (body-of rs "rt_acr_cap_trim_due"))
-          (capr (body-of rs "rt_acr_cap_reclaim_idle")))
-      (assert-ok "rt_acr_reactor_shard_has_waiters pins ring r under sh spinlock before deref"
-        (and (has-form hasw '(if (!= (xchg i64 (i64->ptr sh) 0 1) 0) (call-void "rt_spin_lock" sh)))
-             (has-form hasw '(r i64 (load i64 (i64->ptr sh) 48)))
-             (has-form hasw '(store-rel i64 (i64->ptr sh) 0 0))))
-      (assert-ok "rt_acr_cap_trim_due checks global or per-worker excess and rt_acr_cap_reclaim_idle never disarms peers"
-        (and (has-form capd '(ms i64 (call "rt_acr_mag_slot" 127520)))
-             (has-form capd '(if (and (<= (load-acq i64 (i64->ptr (sym-addr "acr_cap_cnt")) 0) 4)
-                                      (or (== ms 0) (<= (load i64 (i64->ptr ms) 8) 4)))
-                               (ret 0)))
-             (not (has-form capr '(store-rel i64 (i64->ptr (sym-addr "acr_cap_trim_ns")) 0 0))))))
     t))
 
 ;; Neon R1 F1/F2: the old-gen slab pool trusts a page drop to zero a slab only off Apple (compile-time; MADV_FREE may

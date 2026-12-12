@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 246 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2316,29 +2316,6 @@ export function xaRefRwDef(f: unknown, rtab: unknown, tnames: unknown): unknown 
 }
 
 /**
- * Auto-promotes bare-symbol field specs naming a 0-arity declared type, in-scope value type parameter, or
- * nullary builtin value type before refinement hygiene and binder rewriting, preserving improper tails verbatim.
- */
-export function xaRefPromoteFields(fs: unknown, tnames: unknown, tpset: unknown, acc: unknown): unknown {
-  if ((fs === null)) {
-    return reverse(acc);
-  } else if ((!pairp(fs))) {
-    return xaRevPrepend(acc, fs);
-  } else {
-    const sp = head(fs);
-    const bare = (symbolp(sp) && (al_bool((!(sp === null))) && al_bool((!(al_eq(sp, true))))));
-    if ((bare === null)) {
-      return xaRefPromoteFields(tail(fs), tnames, tpset, cons(sp, acc));
-    } else {
-      const fnm = xaRefLow(sp);
-      const ar = xaSbGetVal(fnm, tnames);
-      const prom = (numberp(ar) ? al_equal(ar, 0n) : (((!(xaSbHasP(fnm, tpset) === null)) && (al_len(fnm) > 0n) && (!(al_equal(al_at(fnm, 0n), 33n)))) ? true : xaMacPromotableBuiltinP(fnm)));
-      return xaRefPromoteFields(tail(fs), tnames, tpset, cons((al_truthy(prom) ? [stringToSymbol(fnm), sp] : sp), acc));
-    }
-  }
-}
-
-/**
  * Rewrites a `struct` / `defstruct` declaration's field specs, giving every refined field the third-element
  * predicate the generated constructor, updater and accessor read. The old grouped field list
  * `(defstruct Rec ((len i64) (name Str)))` is spliced into one spec per field first, as module expansion does, so
@@ -2348,8 +2325,7 @@ export function xaRefRwStruct(f: unknown, rtab: unknown, tnames: unknown): unkno
   const hdr = nth(1n, f);
   const tpset = xaRefHdrTpset(hdr);
   const ctx = ("struct " + nth(0n, xaParseTypeHdr(hdr, "Struct error")));
-  const fs0 = (al_truthy(xaRefStructGroupedP(f, tnames, tpset)) ? nth(2n, f) : tail(tail(f)));
-  const fs = xaRefPromoteFields(fs0, tnames, tpset, null);
+  const fs = (al_truthy(xaRefStructGroupedP(f, tnames, tpset)) ? nth(2n, f) : tail(tail(f)));
   const _hy = xaRefHyChkFields(fs, rtab, tnames, tpset, ctx);
   return cons(head(f), cons(hdr, xaRefRwBinders(fs, rtab, tnames, tpset, ctx, null)));
 }
@@ -2412,9 +2388,8 @@ export function xaRefRwVariant(v: unknown, rtab: unknown, tnames: unknown, tpset
   if ((pairp(v) === null)) {
     return v;
   } else {
-    const fs = xaRefPromoteFields(tail(v), tnames, tpset, null);
-    const _hy = xaRefHyChkFields(fs, rtab, tnames, tpset, ctx);
-    return cons(head(v), xaRefRwBinders(fs, rtab, tnames, tpset, ctx, null));
+    const _hy = xaRefHyChkFields(tail(v), rtab, tnames, tpset, ctx);
+    return cons(head(v), xaRefRwBinders(tail(v), rtab, tnames, tpset, ctx, null));
   }
 }
 

@@ -3257,12 +3257,12 @@ private fun xaUmacDeclCandP(s: Any?, n: Long): Boolean {
     }
 }
 
-// Inspect symbol `x` and update fused prescan flags (bit 2: `__*`, bit 32: `__mg_*`).
-private fun xaUmacPsSym(x: Any?, fl: Long): Long {
+// Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`).
+private fun xaUmacPsSym(x: Any?, inQ: Any?, fl: Long): Long {
     val s = x.toString()
     val n = s.length
     if (n >= 2L && s[0] == 95L && s[1] == 95L) {
-        val fl1 = fl or 2L
+        val fl1 = if (inQ != null) fl else fl or 2L
         if (n >= 7L &&
             s[4] == 95L &&
             run {
@@ -3280,21 +3280,26 @@ private fun xaUmacPsSym(x: Any?, fl: Long): Long {
 }
 
 // Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
-// (bit 1: vecp or f64p, bit 2: `__*`, bit 4: nested decl head, bit 32: `__mg_*`). Over-approximates across `quote`
-// heads so `case`/`match`/`let` clauses headed by `quote` never bypass `xa-nt-desugar-forms` or `xa-mod-chk-nested-modimp`.
-private fun xaUmacPsWalk(x: Any?, isHd: Any?, stk: Any?, fl: Long): Long {
+// (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
+// `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
+// atoms from masking subsequent elements.
+private fun xaUmacPsWalk(x: Any?, inQ: Any?, isHd: Any?, stk: Any?, fl: Long): Long {
     when {
         pairp(x) -> {
             val hd = x.first
             val tl = x.second
             when {
+                (isHd != null && !(inQ != null) && hd == "quote") -> {
+                    return xaUmacPsWalk(tl, true, null, stk, fl)
+                }
                 pairp(hd) -> {
                     val hd0 = hd.first
+                    val isQ = (!(inQ != null) && hd0 == "quote")
                     val fl1 = run {
-                        if (symbolp(hd0) && hd0 != null) {
+                        if (!(inQ != null) && !(isQ != null) && symbolp(hd0) && hd0 != null) {
                             val s = hd0.toString()
                             val n = s.length
-                            val fl0 = xaUmacPsSym(hd0, fl)
+                            val fl0 = xaUmacPsSym(hd0, null, fl)
                             if (xaUmacDeclCandP(s, n)) {
                                 fl0 or 4L
                             } else {
@@ -3304,46 +3309,57 @@ private fun xaUmacPsWalk(x: Any?, isHd: Any?, stk: Any?, fl: Long): Long {
                             fl
                         }
                     }
-                    return xaUmacPsWalk(
-                        if (symbolp(hd0)) hd.second else hd,
-                        !symbolp(hd0),
-                        if (tl == null) stk else Pair(Pair(tl, null), stk),
-                        fl1
-                    )
+                    if (isQ != null) {
+                        return xaUmacPsWalk(
+                            hd.second,
+                            true,
+                            null,
+                            if (tl == null) stk else Pair(listOf(tl, null, null), stk),
+                            fl1
+                        )
+                    } else {
+                        return xaUmacPsWalk(
+                            if (!(inQ != null) && symbolp(hd0)) hd.second else hd,
+                            inQ,
+                            !(!(inQ != null) && symbolp(hd0)),
+                            if (tl == null) stk else Pair(listOf(tl, inQ, null), stk),
+                            fl1
+                        )
+                    }
                 }
                 (symbolp(hd) && hd != null) -> {
-                    val fl0 = xaUmacPsSym(hd, fl)
-                    val fl1 = if (isHd != null && xaUmacDeclCandP(hd.toString(), hd.toString().length)) fl0 or 4L else fl0
-                    return xaUmacPsWalk(tl, null, stk, fl1)
+                    val fl0 = xaUmacPsSym(hd, inQ, fl)
+                    val fl1 = if (isHd != null && !(inQ != null) && xaUmacDeclCandP(hd.toString(), hd.toString().length)) fl0 or 4L else fl0
+                    return xaUmacPsWalk(tl, inQ, null, stk, fl1)
                 }
                 vecp(hd) -> {
-                    return xaUmacPsWalk(tl, null, xaUmacPushVecQ(hd, 0L, hd.size, stk), fl or 1L)
+                    return xaUmacPsWalk(tl, inQ, null, xaUmacPushVecQ(hd, 0L, hd.size, inQ, stk), fl or 1L)
                 }
                 f64p(hd) -> {
-                    return xaUmacPsWalk(tl, null, stk, fl or 1L)
+                    return xaUmacPsWalk(tl, inQ, null, stk, fl or 1L)
                 }
                 else -> {
-                    return xaUmacPsWalk(tl, null, stk, fl)
+                    return xaUmacPsWalk(tl, inQ, null, stk, fl)
                 }
             }
         }
         (symbolp(x) && x != null) -> {
-            val fl1 = xaUmacPsSym(x, fl)
+            val fl1 = xaUmacPsSym(x, inQ, fl)
             if (stk == null) {
                 return fl1
             } else {
                 val it = stk.first
-                return xaUmacPsWalk(it.first, it.second, stk.second, fl1)
+                return xaUmacPsWalk(nth(0L, it), nth(1L, it), nth(2L, it), stk.second, fl1)
             }
         }
         vecp(x) -> {
-            val s1 = xaUmacPushVecQ(x, 0L, x.size, stk)
+            val s1 = xaUmacPushVecQ(x, 0L, x.size, inQ, stk)
             val fl1 = fl or 1L
             if (s1 == null) {
                 return fl1
             } else {
                 val it = s1.first
-                return xaUmacPsWalk(it.first, it.second, s1.second, fl1)
+                return xaUmacPsWalk(nth(0L, it), nth(1L, it), nth(2L, it), s1.second, fl1)
             }
         }
         f64p(x) -> {
@@ -3352,7 +3368,7 @@ private fun xaUmacPsWalk(x: Any?, isHd: Any?, stk: Any?, fl: Long): Long {
                 return fl1
             } else {
                 val it = stk.first
-                return xaUmacPsWalk(it.first, it.second, stk.second, fl1)
+                return xaUmacPsWalk(nth(0L, it), nth(1L, it), nth(2L, it), stk.second, fl1)
             }
         }
         stk == null -> {
@@ -3360,24 +3376,24 @@ private fun xaUmacPsWalk(x: Any?, isHd: Any?, stk: Any?, fl: Long): Long {
         }
         else -> {
             val it = stk.first
-            return xaUmacPsWalk(it.first, it.second, stk.second, fl)
+            return xaUmacPsWalk(nth(0L, it), nth(1L, it), nth(2L, it), stk.second, fl)
         }
     }
 }
 
-// Push elements of vector `v[i..n)` (`is-hd` true per element) onto prescan stack `stk`.
-private fun xaUmacPushVecQ(v: Any?, i: Long, n: Long, stk: Any?): Any? {
+// Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`.
+private fun xaUmacPushVecQ(v: Any?, i: Long, n: Long, inQ: Any?, stk: Any?): Any? {
     if (i >= n) {
         return stk
     } else {
-        return xaUmacPushVecQ(v, i + 1L, n, Pair(Pair(v[i.toInt()], true), stk))
+        return xaUmacPushVecQ(v, i + 1L, n, inQ, Pair(listOf(v[i.toInt()], inQ, true), stk))
     }
 }
 
 // Tail-recursive worker for `xa-umac-prescan-top` using explicit continuation stack `stk` for top-level `(module ...)` bodies.
 private fun xaUmacPrescanTopStk(forms: Any?, inMod: Any?, stk: Any?, fl: Long): Long {
     if (!pairp(forms)) {
-        val fl1 = if (forms == null) fl else xaUmacPsWalk(forms, true, null, fl)
+        val fl1 = if (forms == null) fl else xaUmacPsWalk(forms, null, true, null, fl)
         if (stk == null) {
             return fl1
         } else {
@@ -3390,8 +3406,11 @@ private fun xaUmacPrescanTopStk(forms: Any?, inMod: Any?, stk: Any?, fl: Long): 
             val hd = f.first
             val s = hd.toString()
             val n = s.length
-            val fl0 = xaUmacPsSym(hd, fl)
+            val fl0 = xaUmacPsSym(hd, null, fl)
             when {
+                hd == "quote" -> {
+                    return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.second, true, null, null, fl0))
+                }
                 (n == 6L &&
                     run {
                         val c0 = s[0]
@@ -3404,10 +3423,10 @@ private fun xaUmacPrescanTopStk(forms: Any?, inMod: Any?, stk: Any?, fl: Long): 
                             f.second.second,
                             true,
                             Pair(Pair(rem, null), stk),
-                            xaUmacPsWalk(f.second.first, true, null, fl1)
+                            xaUmacPsWalk(f.second.first, null, true, null, fl1)
                         )
                     } else {
-                        return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.second, null, null, fl1))
+                        return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.second, null, null, null, fl1))
                     }
                 }
                 (n == 6L &&
@@ -3416,19 +3435,19 @@ private fun xaUmacPrescanTopStk(forms: Any?, inMod: Any?, stk: Any?, fl: Long): 
                         (c0 == 105L || c0 == 73L)
                     } &&
                     stringDowncase(s) == "import") -> {
-                    return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.second, null, null, fl0 or 8L))
+                    return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.second, null, null, null, fl0 or 8L))
                 }
                 xaUmacDeclCandP(s, n) -> {
                     val low = stringDowncase(s)
                     val fl1 = if (xaNtHeadAnyP(low) != null) fl0 or 16L else fl0
-                    return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.second, null, null, fl1))
+                    return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.second, null, null, null, fl1))
                 }
                 else -> {
-                    return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.second, null, null, fl0))
+                    return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f.second, null, null, null, fl0))
                 }
             }
         } else {
-            return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f, true, null, fl))
+            return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f, null, true, null, fl))
         }
     }
 }

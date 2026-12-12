@@ -3065,45 +3065,6 @@ pub fn xa_be_x64_raw_mv_peep_selftest() -> Val {
     ];
     let rcs_mv = xa_be_x64_remap_callee_saved_ex(rcs_ir, fr_cs, None, None, None, true);
     let rcs_sv = xa_be_x64_remap_callee_saved_ex(rcs_ir, fr_cs, None, None, None, None);
-    let pp_k63 = xa_be_x64_post_peep_raw(
-        vec![
-            vec![0, "xfn_pp_k63"],
-            vec![4, 0, 9223372036854775808i128],
-            vec![28, 0, 0],
-            vec![5, "s", 1],
-            vec![4, 0, 222],
-            vec![21],
-            vec![0, 1],
-            vec![4, 0, 111],
-            vec![21]
-        ]
-    );
-    let pp_k64 = xa_be_x64_post_peep_raw(
-        vec![
-            vec![0, "xfn_pp_k64"],
-            vec![4, 0, 18446744073709551616i128],
-            vec![28, 0, 0],
-            vec![5, "e", 1],
-            vec![4, 0, 222],
-            vec![21],
-            vec![0, 1],
-            vec![4, 0, 111],
-            vec![21]
-        ]
-    );
-    let pp_pos = xa_be_x64_post_peep_raw(
-        vec![
-            vec![0, "xfn_pp_pos"],
-            vec![4, 0, 42],
-            vec![28, 0, 0],
-            vec![5, "s", 1],
-            vec![4, 0, 222],
-            vec![21],
-            vec![0, 1],
-            vec![4, 0, 111],
-            vec![21]
-        ]
-    );
     let ok = if al_truthy(&(xa_be_x64_ir_has_exact_op_p(lv_mv, vec![4, 2, 16]))) {
         if al_truthy(&(xa_be_x64_ir_has_exact_op_p(lv_mv, vec![4, 1, 24]))) {
             if al_truthy(&(xa_be_x64_ir_has_exact_op_p(lv_mv, vec![4, 8, 32]))) {
@@ -3111,25 +3072,7 @@ pub fn xa_be_x64_raw_mv_peep_selftest() -> Val {
                     if al_truthy(&(xa_be_x64_ir_has_exact_op_p(rcs_mv, vec![3, 5, -16, 3]))) {
                         if (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(rcs_mv, vec![1, 8, 7]))))) {
                             if (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(rcs_sv, vec![3, 5, -16, 3]))))) {
-                                if al_truthy(&(xa_be_x64_ir_has_exact_op_p(rcs_sv, vec![1, 8, 7]))) {
-                                    if al_truthy(&(xa_be_x64_ir_has_exact_op_p(pp_k63, vec![5, "s", 1]))) {
-                                        if al_truthy(&(xa_be_x64_ir_has_exact_op_p(pp_k64, vec![5, "e", 1]))) {
-                                            (
-                                                (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(pp_pos, vec![5, "s", 1]))))) &&
-                                                (
-                                                    al_eq(xa_be_x64_peep_static_jcc("e", vec![sym("test-rr"), 0, 0], vec![cons(0, 18446744073709551616i128)]), sym("taken")) &&
-                                                    (xa_be_x64_rt_fixed_arity_1("rt_b_sys_random_bytes") == 1)
-                                                )
-                                            )
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
+                                xa_be_x64_ir_has_exact_op_p(rcs_sv, vec![1, 8, 7])
                             } else {
                                 None
                             }

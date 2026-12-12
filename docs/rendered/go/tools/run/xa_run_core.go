@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 174 fns, 0 structs | 53 effectful]
+// [Alien pure view (go) | 168 fns, 0 structs | 49 effectful]
 // effects: sys-exec=7, io=6
 package alien
 
@@ -1708,18 +1708,7 @@ func xarJoinAbsAll(dir string, names XarStrList, acc XarStrList) XarStrList {
 	}
 }
 
-// Return true when `p` is an absolute path without `/.`, `/..`, or `//` components (already canonical if symlink-free).
-// local
-func xarAbsCleanP(p string) bool {
-	return (alTruthy(xarAbsPathP(p)) &&
-		(stringFind(p, "//", 0) < 0) &&
-		(stringFind(p, "/./", 0) < 0) &&
-		(stringFind(p, "/../", 0) < 0) &&
-		(!((alLen(p) >= 2) && alEqual(alSub(p, alWrap((alLen(p) - 2)), alLen(p)), "/."))) &&
-		(!((alLen(p) >= 3) && alEqual(alSub(p, alWrap((alLen(p) - 3)), alLen(p)), "/.."))))
-}
-
-// Return the first regular, executable path from a candidate list, skipping `xar-realpath` when already canonical under `self-dir`.
+// Return the first regular, executable path from a candidate list, canonicalizing hits via zero-fork xar-realpath.
 // !caps: (!fs-ro !exec !try)
 func xarProbeExec(paths XarStrList, mnts any) any {
 	if (paths == nil) {
@@ -1727,15 +1716,11 @@ func xarProbeExec(paths XarStrList, mnts any) any {
 	} else {
 		p := alHead(paths)
 		if ((!(p == nil)) && (alLen(p) > 0) && alTruthy(xarExecOkP(p, mnts))) {
-			if (alTruthy(xarAbsCleanP(p)) && alTruthy(xarRegStatP(xarTryLstat(p)))) {
-				return p
+			rp := xarRealpath(p)
+			if (!(rp == nil)) {
+				return rp
 			} else {
-				rp := xarRealpath(p)
-				if (!(rp == nil)) {
-					return rp
-				} else {
-					return p
-				}
+				return p
 			}
 		} else {
 			return xarProbeExec(alTail(paths), mnts)
@@ -2215,14 +2200,11 @@ func xarProbeModSegsLoop(cur string, segs XarStrList) XarTagResult {
 	}
 }
 
-// Pre-validate a module search root once (control chars, symlink-free prefix, and directory check) for repeated DFS lookups.
-// local
+// Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
 // !caps: (!fs-ro !try)
-func xarPrepModRoot(root any) XarTagResult {
+func xarProbeOneModRoot(root any, segs XarStrList) XarTagResult {
 	if ((root == nil) || (alLen(root) == 0)) {
 		return alCons(alSym("missing"), nil)
-	} else if alTruthy(xarHasBadCtrlP(root)) {
-		return alCons(alSym("sec"), alCat("Security error: invalid search root: ", root))
 	} else {
 		clean := xarStripTrailingSlashes(root, alLen(root))
 		shit := xarModPathSymlinkHit(clean)
@@ -2233,80 +2215,49 @@ func xarPrepModRoot(root any) XarTagResult {
 			if (!alTruthy(xarDirStatP(st))) {
 				return alCons(alSym("missing"), nil)
 			} else {
-				return alCons(alSym("ok"), clean)
+				return xarProbeModSegsLoop(clean, segs)
 			}
 		}
 	}
-}
-
-// Probe a module under an already-validated search root descriptor without repeating ancestor lstat walks.
-// local
-// !caps: (!fs-ro !try)
-func xarProbePreppedRoot(prep XarTagResult, segs XarStrList) XarTagResult {
-	if alEq(alHead(prep), alSym("ok")) {
-		return xarProbeModSegsLoop(alTail(prep), segs)
-	} else {
-		return prep
-	}
-}
-
-// Locate an imported module file using pre-validated entry-dir and lib-dir descriptors.
-// local
-// !caps: (!fs-ro !try)
-func xarFindModFilePrepped(modName string, entryR XarTagResult, libR XarTagResult, entryDir string, libDir any) XarTagResult {
-	if (!alTruthy(xarValidModNameP(modName))) {
-		return alCons(alSym("err"), alCat("Security error: invalid module name: ", modName))
-	} else {
-		segs := xarSplitModSegs(modName)
-		r1 := xarProbePreppedRoot(entryR, segs)
-		if alEq(alHead(r1), alSym("ok")) {
-			return r1
-		} else if alEq(alHead(r1), alSym("sec")) {
-			return alCons(alSym("err"), alTail(r1))
-		} else if (!(libDir == nil)) {
-			r2 := xarProbePreppedRoot(libR, segs)
-			if alEq(alHead(r2), alSym("ok")) {
-				return r2
-			} else if alEq(alHead(r2), alSym("sec")) {
-				return alCons(alSym("err"), alTail(r2))
-			} else {
-				return alCons(alSym("err"), alCat("Module error: module '", modName, "' not found in ", entryDir, " or ", libDir))
-			}
-		} else {
-			return alCons(alSym("err"), alCat("Module error: module '", modName, "' not found in ", entryDir))
-		}
-	}
-}
-
-// Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
-// !caps: (!fs-ro !try)
-func xarProbeOneModRoot(root any, segs XarStrList) XarTagResult {
-	return xarProbePreppedRoot(xarPrepModRoot(root), segs)
 }
 
 // Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
 // !caps: (!fs-ro !try)
 func xarProbeModRoots(entryDir string, libDir any, segs XarStrList) XarTagResult {
-	r1 := xarProbeOneModRoot(entryDir, segs)
-	if (!(alEq(alHead(r1), alSym("missing")))) {
-		return r1
-	} else if (!(libDir == nil)) {
-		return xarProbeOneModRoot(libDir, segs)
+	if alTruthy(xarHasBadCtrlP(entryDir)) {
+		return alCons(alSym("sec"), alCat("Security error: invalid search root: ", entryDir))
+	} else if ((!(libDir == nil)) && alTruthy(xarHasBadCtrlP(libDir))) {
+		return alCons(alSym("sec"), alCat("Security error: invalid search root: ", libDir))
 	} else {
-		return alCons(alSym("missing"), nil)
+		r1 := xarProbeOneModRoot(entryDir, segs)
+		if (!(alEq(alHead(r1), alSym("missing")))) {
+			return r1
+		} else if (!(libDir == nil)) {
+			return xarProbeOneModRoot(libDir, segs)
+		} else {
+			return alCons(alSym("missing"), nil)
+		}
 	}
 }
 
 // Locate an imported module file by probing the script's directory first and --lib-dir second.
 // !caps: (!fs-ro !try)
 func xarFindModFile(modName string, entryDir string, libDir any) XarTagResult {
-	return xarFindModFilePrepped(
-		modName,
-		xarPrepModRoot(entryDir),
-		xarPrepModRoot(libDir),
-		entryDir,
-		libDir,
-	)
+	if (!alTruthy(xarValidModNameP(modName))) {
+		return alCons(alSym("err"), alCat("Security error: invalid module name: ", modName))
+	} else {
+		segs := xarSplitModSegs(modName)
+		r := xarProbeModRoots(entryDir, libDir, segs)
+		if alEq(alHead(r), alSym("ok")) {
+			return r
+		} else if alEq(alHead(r), alSym("sec")) {
+			return alCons(alSym("err"), alTail(r))
+		} else if (!(libDir == nil)) {
+			return alCons(alSym("err"), alCat("Module error: module '", modName, "' not found in ", entryDir, " or ", libDir))
+		} else {
+			return alCons(alSym("err"), alCat("Module error: module '", modName, "' not found in ", entryDir))
+		}
+	}
 }
 
 // Format a non-symbol (import ...) argument for error diagnostics.
@@ -2873,10 +2824,9 @@ func xarScanFileImports(path string, txt string) XarResult {
 	}
 }
 
-// Iteratively resolve transitive external (import ...) dependencies using pre-validated search roots.
-// local
+// Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
 // !caps: (!fs-ro !try)
-func xarResolveDfsPrepped(stack []any, visiting XarStrSet, active XarStrList, visited XarStrSet, cnt int64, orderedRev []XarVecRes, entryDir string, libDir any, entryR XarTagResult, libR XarTagResult) XarResult {
+func xarResolveDfsLoop(stack []any, visiting XarStrSet, active XarStrList, visited XarStrSet, cnt int64, orderedRev []XarVecRes, entryDir string, libDir any) XarResult {
 	if (stack == nil) {
 		return alCons(true, reverse(orderedRev))
 	} else {
@@ -2887,7 +2837,7 @@ func xarResolveDfsPrepped(stack []any, visiting XarStrSet, active XarStrList, vi
 		if alEq(tag, alSym("finish")) {
 			mpath := nth(2, fr)
 			mtxt := nth(3, fr)
-			return xarResolveDfsPrepped(
+			return xarResolveDfsLoop(
 				rem,
 				alDel(visiting, mname),
 				alTail(active),
@@ -2896,24 +2846,11 @@ func xarResolveDfsPrepped(stack []any, visiting XarStrSet, active XarStrList, vi
 				alCons([]any{mname, mpath, mtxt}, orderedRev),
 				entryDir,
 				libDir,
-				entryR,
-				libR,
 			)
 		} else {
 			depth := nth(2, fr)
 			if alHas(visited, mname) {
-				return xarResolveDfsPrepped(
-					rem,
-					visiting,
-					active,
-					visited,
-					cnt,
-					orderedRev,
-					entryDir,
-					libDir,
-					entryR,
-					libR,
-				)
+				return xarResolveDfsLoop(rem, visiting, active, visited, cnt, orderedRev, entryDir, libDir)
 			} else if alHas(visiting, mname) {
 				return alCons(nil, alCat("Module error: circular import detected: ", xarFormatCycleLoop(active, mname, []any{mname})))
 			} else if (depth > 64) {
@@ -2923,7 +2860,7 @@ func xarResolveDfsPrepped(stack []any, visiting XarStrSet, active XarStrList, vi
 			} else {
 				return xarLetErrWith(
 					e(alCons(nil, e)),
-					(mpath(xarFindModFilePrepped(mname, entryR, libR, entryDir, libDir)))(),
+					(mpath(xarFindModFile(mname, entryDir, libDir)))(),
 					xarLetOk(
 						mtxt(xarTryReadFile(mpath))(info(xarScanFileImports(mpath, mtxt))),
 						func() any {
@@ -2937,7 +2874,7 @@ func xarResolveDfsPrepped(stack []any, visiting XarStrSet, active XarStrList, vi
 								extImps := xarFilterExtImportsLoop(imps, inlines, nil)
 								st1 := alCons([]any{alSym("finish"), mname, mpath, mtxt}, rem)
 								st2 := xarPushVisitFrames(reverse(extImps), alWrap((depth + 1)), st1)
-								return xarResolveDfsPrepped(
+								return xarResolveDfsLoop(
 									st2,
 									alPut(visiting, mname, true),
 									alCons(mname, active),
@@ -2946,8 +2883,6 @@ func xarResolveDfsPrepped(stack []any, visiting XarStrSet, active XarStrList, vi
 									orderedRev,
 									entryDir,
 									libDir,
-									entryR,
-									libR,
 								)
 							}
 						}(),
@@ -2956,23 +2891,6 @@ func xarResolveDfsPrepped(stack []any, visiting XarStrSet, active XarStrList, vi
 			}
 		}
 	}
-}
-
-// Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
-// !caps: (!fs-ro !try)
-func xarResolveDfsLoop(stack []any, visiting XarStrSet, active XarStrList, visited XarStrSet, cnt int64, orderedRev []XarVecRes, entryDir string, libDir any) XarResult {
-	return xarResolveDfsPrepped(
-		stack,
-		visiting,
-		active,
-		visited,
-		cnt,
-		orderedRev,
-		entryDir,
-		libDir,
-		xarPrepModRoot(entryDir),
-		xarPrepModRoot(libDir),
-	)
 }
 
 // Read the script source and resolve all transitive imported modules into (t . #(src mods)).
@@ -3236,15 +3154,9 @@ func xarBuildKeyBodyBlob(src string, mods []XarVecRes) string {
 	return bytesConcat(reverse(xarKeyPushModsRev(mods, acc0)))
 }
 
-// Pre-hash the shared `"script:<len>:<src>\n" + mods` payload once into a 64-hex SHA-256 digest so hint and real keys never hash sources twice.
+// Compute an untrusted zero-fork speculative hint key reusing a pre-built script+mods payload blob.
 // local
-func xarBuildKeyBodySha(src string, mods []XarVecRes) string {
-	return xarSha256Hex(xarBuildKeyBodyBlob(src, mods))
-}
-
-// Compute an untrusted zero-fork speculative hint key reusing a precomputed 64-hex `body-sha`.
-// local
-func xarComputeHintKeySha(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any, bodySha string) string {
+func xarComputeHintKeyBlob(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any, bodyBlob string) string {
 	fastFp := alCat(rp1, ":", alStr(nth(0, st1)), ":", alStr(nth(1, st1)), ":", alStr(nth(2, st1)), "\n", rp2, ":", alStr(nth(0, st2)), ":", alStr(nth(1, st2)), ":", alStr(nth(2, st2)))
 	tier := func() any { if alTruthy(alMapGetOr(opts, "o2", nil)) { return "O2" }; return "O1" }()
 	tc := func() any {
@@ -3262,7 +3174,7 @@ func xarComputeHintKeySha(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any
 	fastK := func() any { if alTruthy(alMapGetOr(opts, "fast", nil)) { return "1" }; return "0" }()
 	shakeK := func() any { if alTruthy(alMapGetOr(opts, "shake", nil)) { return "1" }; return "0" }()
 	parts := []any{
-		"alien-run-hint-v2\n",
+		"alien-run-hint-v1\n",
 		"tier:",
 		alStr(alLen(tier)),
 		":",
@@ -3298,21 +3210,20 @@ func xarComputeHintKeySha(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any
 		":",
 		fastFp,
 		"\n",
-		"body:",
-		bodySha,
-		"\n",
+		bodyBlob,
 	}
 	return xarSha256Hex(bytesConcat(parts))
 }
 
 // Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
 func xarComputeHintKey(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any, src string, mods []XarVecRes) string {
-	return xarComputeHintKeySha(opts, rp1, st1, rp2, st2, xarBuildKeyBodySha(src, mods))
+	return xarComputeHintKeyBlob(opts, rp1, st1, rp2, st2, xarBuildKeyBodyBlob(src, mods))
 }
 
-// Compute the alien-run-v4 SHA-256 hex cache key reusing a precomputed 64-hex `body-sha` (eliminating duplicate source hashing on warm hits).
+// Compute the alien-run-v3 SHA-256 hex cache key reusing a pre-built script+mods payload blob (v3 retires v2
+// entries, which predate the entrypoint check and could cache a silently no-op entrypoint-less binary).
 // local
-func xarComputeCacheKeySha(opts XarOpts, toolFp string, bodySha string) string {
+func xarComputeCacheKeyBlob(opts XarOpts, toolFp string, bodyBlob string) string {
 	tier := func() any { if alTruthy(alMapGetOr(opts, "o2", nil)) { return "O2" }; return "O1" }()
 	tc := func() any {
 		if alTruthy(alMapGetOr(opts, "no-typecheck", nil)) {
@@ -3329,7 +3240,7 @@ func xarComputeCacheKeySha(opts XarOpts, toolFp string, bodySha string) string {
 	fastK := func() any { if alTruthy(alMapGetOr(opts, "fast", nil)) { return "1" }; return "0" }()
 	shakeK := func() any { if alTruthy(alMapGetOr(opts, "shake", nil)) { return "1" }; return "0" }()
 	parts := []any{
-		"alien-run-v4\n",
+		"alien-run-v3\n",
 		"tier:",
 		alStr(alLen(tier)),
 		":",
@@ -3365,15 +3276,13 @@ func xarComputeCacheKeySha(opts XarOpts, toolFp string, bodySha string) string {
 		":",
 		toolFp,
 		"\n",
-		"body:",
-		bodySha,
-		"\n",
+		bodyBlob,
 	}
 	return xarSha256Hex(bytesConcat(parts))
 }
 
-// Compute the alien-run-v4 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+// Compute the alien-run-v3 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
 func xarComputeCacheKey(opts XarOpts, toolFp string, src string, mods []XarVecRes) string {
-	return xarComputeCacheKeySha(opts, toolFp, xarBuildKeyBodySha(src, mods))
+	return xarComputeCacheKeyBlob(opts, toolFp, xarBuildKeyBodyBlob(src, mods))
 }
 

@@ -1214,30 +1214,24 @@
         (table-to-partchunks stripes (fx+ si 1) ns key-c amt-c
                              (table-to-partchunks-chunks chs 0 (pvec-len chs) key-c amt-c acc)))))
 
-  ;; Find sorted Top-K insertion index for (k, v) in borrowed (tk, tv) (self-tail, O(1) Wasm32 stack).
-  (def- topk-find-pos ((tk &i64-vec) (tv &f64-vec) (pos i64) (k i64) (v f64)) -> i64
+  ;; Insert (k, v) into sorted Top-K array and tail-call back to ht-topn-scan (zero cons boxing, 100% affine!).
+  (def- topk-insert-at ((keys i64-vec) (sums f64-vec) (used u8-vec) (next-i i64) (n i64) (k-lim i64) (next-sz i64)
+                        (tk !i64-vec) (tv !f64-vec) (pos i64) (k i64) (v f64)) -> (list (pair i64 f64))
     (if (fx<= pos 0)
-      0
-      (let ((p (fx- pos 1)))
-        (if (topn-kv-better-p (cons k v) (cons (i64-vec-ref tk p) (f64-vec-ref tv p)))
-          (topk-find-pos tk tv p k v)
-          pos))))
-
-  ;; Shift i64-vec elements [dst..pos) right by 1 and write val at dst (self-tail, affine FBIP).
-  (def- topk-shift-i64! ((a !i64-vec) (pos i64) (dst i64) (val i64)) -> !i64-vec
-    (if (fx<= pos dst) (i64-vec-set a dst val)
-      (topk-shift-i64! (i64-vec-set a pos (i64-vec-ref a (fx- pos 1))) (fx- pos 1) dst val)))
-
-  ;; Shift f64-vec elements [dst..pos) right by 1 and write val at dst (self-tail, affine FBIP).
-  (def- topk-shift-f64! ((a !f64-vec) (pos i64) (dst i64) (val f64)) -> !f64-vec
-    (if (fx<= pos dst) (f64-vec-set a dst val)
-      (topk-shift-f64! (f64-vec-set a pos (f64-vec-ref a (fx- pos 1))) (fx- pos 1) dst val)))
+      (ht-topn-scan keys sums used next-i n k-lim next-sz (i64-vec-set tk 0 k) (f64-vec-set tv 0 v))
+      (let* ((p (fx- pos 1))
+             (pk (i64-vec-ref tk p))
+             (pv (f64-vec-ref tv p)))
+        (if (topn-kv-better-p (cons k v) (cons pk pv))
+          (topk-insert-at keys sums used next-i n k-lim next-sz
+                          (i64-vec-set tk pos pk) (f64-vec-set tv pos pv) p k v)
+          (ht-topn-scan keys sums used next-i n k-lim next-sz (i64-vec-set tk pos k) (f64-vec-set tv pos v))))))
 
   ;; Convert Top-K arrays [i..sz) into list of (key . sum) pairs.
   (def- topk-to-list ((tk i64-vec) (tv f64-vec) (i i64) (sz i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (fx>= i sz) (reverse acc) (topk-to-list tk tv (fx+ i 1) sz (cons (cons (i64-vec-ref tk i) (f64-vec-ref tv i)) acc))))
 
-  ;; Direct O(N) scan of flat open-addressed HT extracting exact Top-K (pure self-tail, O(1) Wasm32 stack).
+  ;; Direct O(N) scan of flat open-addressed HT (keys, sums, used) extracting exact Top-K without sorting all N!
   (def- ht-topn-scan ((keys i64-vec) (sums f64-vec) (used u8-vec) (i i64) (n i64) (k-lim i64)
                       (sz i64) (tk !i64-vec) (tv !f64-vec)) -> (list (pair i64 f64))
     (cond
@@ -1245,18 +1239,16 @@
       ((fx= (u8-vec-ref used i) 0)
        (ht-topn-scan keys sums used (fx+ i 1) n k-lim sz tk tv))
       (t
-       (let ((kv (i64-vec-ref keys i)) (sv (f64-vec-ref sums i)))
+       (let ((kv (i64-vec-ref keys i))
+             (sv (f64-vec-ref sums i)))
          (cond
            ((fx< sz k-lim)
-            (let ((dst (topk-find-pos tk tv sz kv sv)))
-              (ht-topn-scan keys sums used (fx+ i 1) n k-lim (fx+ sz 1)
-                            (topk-shift-i64! tk sz dst kv) (topk-shift-f64! tv sz dst sv))))
+            (topk-insert-at keys sums used (fx+ i 1) n k-lim (fx+ sz 1) tk tv sz kv sv))
+           ;; Fast-reject 99.98% of entries with a single unboxed f64 comparison (falls through on NaN/tie!).
            ((f64< sv (f64-vec-ref tv (fx- k-lim 1)))
             (ht-topn-scan keys sums used (fx+ i 1) n k-lim sz tk tv))
            ((topn-kv-better-p (cons kv sv) (cons (i64-vec-ref tk (fx- k-lim 1)) (f64-vec-ref tv (fx- k-lim 1))))
-            (let* ((last (fx- k-lim 1)) (dst (topk-find-pos tk tv last kv sv)))
-              (ht-topn-scan keys sums used (fx+ i 1) n k-lim sz
-                            (topk-shift-i64! tk last dst kv) (topk-shift-f64! tv last dst sv))))
+            (topk-insert-at keys sums used (fx+ i 1) n k-lim sz tk tv (fx- k-lim 1) kv sv))
            (t (ht-topn-scan keys sums used (fx+ i 1) n k-lim sz tk tv)))))))
 
   ;; Public O(N) Top-K extractor directly over flat open-addressed HT arrays (zero full sort!).
@@ -1353,7 +1345,20 @@
       cur
       (q3-direct-slots tot budget (fxshl cur 1))))
 
-  ;; Direct O(N) scan of dense PerfectHashAggregate arrays [i..hi) (pure self-tail, O(1) Wasm32 stack).
+  ;; Insert (k, v) into sorted Top-K array and tail-call back to dense-topn-scan (zero cons boxing!).
+  (def- dense-topk-insert ((sums f64-vec) (seen u8-vec) (base-k i64) (next-i i64) (hi i64) (k-lim i64) (next-sz i64)
+                           (tk !i64-vec) (tv !f64-vec) (pos i64) (k i64) (v f64)) -> (list (pair i64 f64))
+    (if (fx<= pos 0)
+      (dense-topn-scan sums seen base-k next-i hi k-lim next-sz (i64-vec-set tk 0 k) (f64-vec-set tv 0 v))
+      (let* ((p (fx- pos 1))
+             (pk (i64-vec-ref tk p))
+             (pv (f64-vec-ref tv p)))
+        (if (topn-kv-better-p (cons k v) (cons pk pv))
+          (dense-topk-insert sums seen base-k next-i hi k-lim next-sz
+                             (i64-vec-set tk pos pk) (f64-vec-set tv pos pv) p k v)
+          (dense-topn-scan sums seen base-k next-i hi k-lim next-sz (i64-vec-set tk pos k) (f64-vec-set tv pos v))))))
+
+  ;; Direct O(N) scan of dense PerfectHashAggregate arrays [i..hi) where slot j represents key (base-k + j)!
   (def- dense-topn-scan ((sums f64-vec) (seen u8-vec) (base-k i64) (i i64) (hi i64) (k-lim i64)
                          (sz i64) (tk !i64-vec) (tv !f64-vec)) -> (list (pair i64 f64))
     (cond
@@ -1361,18 +1366,14 @@
       ((fx= (u8-vec-ref seen i) 0)
        (dense-topn-scan sums seen base-k (fx+ i 1) hi k-lim sz tk tv))
       (t
-       (let ((sv (f64-vec-ref sums i)) (kv (fx+ base-k i)))
+       (let ((sv (f64-vec-ref sums i)))
          (cond
            ((fx< sz k-lim)
-            (let ((dst (topk-find-pos tk tv sz kv sv)))
-              (dense-topn-scan sums seen base-k (fx+ i 1) hi k-lim (fx+ sz 1)
-                               (topk-shift-i64! tk sz dst kv) (topk-shift-f64! tv sz dst sv))))
+            (dense-topk-insert sums seen base-k (fx+ i 1) hi k-lim (fx+ sz 1) tk tv sz (fx+ base-k i) sv))
            ((f64< sv (f64-vec-ref tv (fx- k-lim 1)))
             (dense-topn-scan sums seen base-k (fx+ i 1) hi k-lim sz tk tv))
-           ((topn-kv-better-p (cons kv sv) (cons (i64-vec-ref tk (fx- k-lim 1)) (f64-vec-ref tv (fx- k-lim 1))))
-            (let* ((last (fx- k-lim 1)) (dst (topk-find-pos tk tv last kv sv)))
-              (dense-topn-scan sums seen base-k (fx+ i 1) hi k-lim sz
-                               (topk-shift-i64! tk last dst kv) (topk-shift-f64! tv last dst sv))))
+           ((topn-kv-better-p (cons (fx+ base-k i) sv) (cons (i64-vec-ref tk (fx- k-lim 1)) (f64-vec-ref tv (fx- k-lim 1))))
+            (dense-topk-insert sums seen base-k (fx+ i 1) hi k-lim sz tk tv (fx- k-lim 1) (fx+ base-k i) sv))
            (t (dense-topn-scan sums seen base-k (fx+ i 1) hi k-lim sz tk tv)))))))
 
   ;; Public O(N) Top-K extractor over dense PerfectHashAggregate slice [lo..hi) where slot j has key (base-k + j).
@@ -1383,16 +1384,26 @@
         (let ((kl (if (fx> k n) n k)))
           (dense-topn-scan sums seen base-k lo hi kl 0 (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0))))))
 
-  ;; Find sorted Top-K insertion index for finite positive (k, v) in borrowed (tk, tv) (self-tail, O(1) stack).
-  (def- topk-pos-find ((tk &i64-vec) (tv &f64-vec) (pos i64) (k i64) (v f64)) -> i64
+  ;; Insert finite positive (k, v) into sorted Top-K array and tail-call back to dense-topn-pos-scan.
+  (def- dense-topk-pos-ins ((sums f64-vec) (base-k i64) (next-i i64) (hi i64) (k-lim i64) (next-sz i64)
+                            (tk !i64-vec) (tv !f64-vec) (pos i64) (k i64) (v f64)) -> (list (pair i64 f64))
     (if (fx<= pos 0)
-      0
-      (let* ((p (fx- pos 1)) (pv (f64-vec-ref tv p)))
-        (if (or (f64> v pv) (and (f64= v pv) (< k (i64-vec-ref tk p))))
-          (topk-pos-find tk tv p k v)
-          pos))))
+      (let* (((tk1 !i64-vec) (i64-vec-set tk 0 k))
+             ((tv1 !f64-vec) (f64-vec-set tv 0 v))
+             (kth (if (fx= next-sz k-lim) (f64-vec-ref tv1 (fx- k-lim 1)) -1.0)))
+        (dense-topn-pos-scan sums base-k next-i hi k-lim next-sz kth tk1 tv1))
+      (let* ((p (fx- pos 1))
+             (pk (i64-vec-ref tk p))
+             (pv (f64-vec-ref tv p)))
+        (if (or (f64> v pv) (and (f64= v pv) (< k pk)))
+          (dense-topk-pos-ins sums base-k next-i hi k-lim next-sz
+                              (i64-vec-set tk pos pk) (f64-vec-set tv pos pv) p k v)
+          (let* (((tk1 !i64-vec) (i64-vec-set tk pos k))
+                 ((tv1 !f64-vec) (f64-vec-set tv pos v))
+                 (kth (if (fx= next-sz k-lim) (f64-vec-ref tv1 (fx- k-lim 1)) -1.0)))
+            (dense-topn-pos-scan sums base-k next-i hi k-lim next-sz kth tk1 tv1))))))
 
-  ;; Positive-only O(N) Top-K scan over dense sums [i..hi) (pure self-tail, O(1) Wasm32 stack).
+  ;; Positive-only O(N) Top-K scan over dense sums [i..hi) (zero seen u8-vec!).
   (def- dense-topn-pos-scan ((sums f64-vec) (base-k i64) (i i64) (hi i64) (k-lim i64)
                              (sz i64) (kth f64) (tk !i64-vec) (tv !f64-vec)) -> (list (pair i64 f64))
     (if (fx>= i hi)
@@ -1403,21 +1414,10 @@
            (dense-topn-pos-scan sums base-k (fx+ i 1) hi k-lim sz kth tk tv))
           ((fx< sz k-lim)
            (if (f64> sv 0.0)
-             (let* ((kv (fx+ base-k i))
-                    (dst (topk-pos-find tk tv sz kv sv))
-                    (nsz (fx+ sz 1))
-                    ((tk1 !i64-vec) (topk-shift-i64! tk sz dst kv))
-                    ((tv1 !f64-vec) (topk-shift-f64! tv sz dst sv))
-                    (nkth (if (fx= nsz k-lim) (f64-vec-ref tv1 (fx- k-lim 1)) -1.0)))
-               (dense-topn-pos-scan sums base-k (fx+ i 1) hi k-lim nsz nkth tk1 tv1))
+             (dense-topk-pos-ins sums base-k (fx+ i 1) hi k-lim (fx+ sz 1) tk tv sz (fx+ base-k i) sv)
              (dense-topn-pos-scan sums base-k (fx+ i 1) hi k-lim sz kth tk tv)))
           (t
-           (let* ((kv (fx+ base-k i))
-                  (last (fx- k-lim 1))
-                  (dst (topk-pos-find tk tv last kv sv))
-                  ((tk1 !i64-vec) (topk-shift-i64! tk last dst kv))
-                  ((tv1 !f64-vec) (topk-shift-f64! tv last dst sv)))
-             (dense-topn-pos-scan sums base-k (fx+ i 1) hi k-lim sz (f64-vec-ref tv1 last) tk1 tv1)))))))
+           (dense-topk-pos-ins sums base-k (fx+ i 1) hi k-lim sz tk tv (fx- k-lim 1) (fx+ base-k i) sv))))))
 
   ;; Compute global integer zone-map bounds [mn, mx] across stripes [si..ns); returns (vec mn mx ok pos-only).
   (def- q3-dense-bounds ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (key-c i64) (amt-c i64)

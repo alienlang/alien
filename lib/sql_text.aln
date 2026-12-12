@@ -96,38 +96,38 @@
         (fx= (if (upper-p a) (fx+ a 32) a) (if (upper-p b) (fx+ b 32) b)))
       (and (fx= li lj) (equal (sub s i (fx+ i li)) (sub p j (fx+ j lj))))))
 
-  ;; Inline LIKE retry expansion: the last % absorbs one more character via self-tail-call, or returns fail.
-  (defmacro like-retry-m (self s ns p np esc sp ss fail . extra)
-    `(if (and (fx>= ,sp 0) (fx< ,ss ,ns))
-       (let ((ss2# (fx+ ,ss (char-len ,s ,ss ,ns))))
-         (,self ,s ,ns ,p ,np ,esc ss2# ,sp ,sp ss2# ,@extra))
-       ,fail))
+  ;; Resumes LIKE matching after a mismatch: the last % absorbs one more character, or the match fails.
+  (def- like-retry ((s str) (ns i64) (p str) (np i64) (esc str) (sp i64) (ss i64)) -> bool
+    (if (and (fx>= sp 0) (fx< ss ns))
+      (let ((ss2 (fx+ ss (char-len s ss ns))))
+        (like-match s ns p np esc ss2 sp sp ss2))
+      nil))
 
   ;; LIKE matcher with % / _ wildcards and an optional escape character (backtracking to the last %).
   (def like-match ((s str) (ns i64) (p str) (np i64) (esc str) (si i64) (pj i64) (sp i64) (ss i64)) -> bool
     (cond
-      ((fx>= pj np) (if (fx>= si ns) t (like-retry-m like-match s ns p np esc sp ss nil)))
+      ((fx>= pj np) (if (fx>= si ns) t (like-retry s ns p np esc sp ss)))
       ((and (fx> (len esc) 0) (string-eq-at p pj esc))
        (let ((j2 (fx+ pj (len esc))))
          (cond
            ((fx>= j2 np) nil)
-           ((fx>= si ns) (like-retry-m like-match s ns p np esc sp ss nil))
+           ((fx>= si ns) (like-retry s ns p np esc sp ss))
            (t (let ((lj (char-len p j2 np))
                     (li (char-len s si ns)))
                 (if (like-char-eq s si li p j2 lj)
                   (like-match s ns p np esc (fx+ si li) (fx+ j2 lj) sp ss)
-                  (like-retry-m like-match s ns p np esc sp ss nil)))))))
+                  (like-retry s ns p np esc sp ss)))))))
       ((fx= (byte p pj) 37) (like-match s ns p np esc si (fx+ pj 1) (fx+ pj 1) si))
       ((fx= (byte p pj) 95)
        (if (fx< si ns)
          (like-match s ns p np esc (fx+ si (char-len s si ns)) (fx+ pj 1) sp ss)
-         (like-retry-m like-match s ns p np esc sp ss nil)))
-      ((fx>= si ns) (like-retry-m like-match s ns p np esc sp ss nil))
+         (like-retry s ns p np esc sp ss)))
+      ((fx>= si ns) (like-retry s ns p np esc sp ss))
       (t (let ((lj (char-len p pj np))
                (li (char-len s si ns)))
            (if (like-char-eq s si li p pj lj)
              (like-match s ns p np esc (fx+ si li) (fx+ pj lj) sp ss)
-             (like-retry-m like-match s ns p np esc sp ss nil))))))
+             (like-retry s ns p np esc sp ss))))))
 
   ;; Scans LIKE pattern for unescaped '_' and validates no trailing dangling escape; returns (values has-us valid).
   (def- like-scan-pat ((p str) (i i64) (np i64) (esc str) (elen i64) (has-us bool)) -> (values bool bool)
@@ -210,30 +210,37 @@
                          nil
                          (like-find-mids lo p0 (fx- ns ll) mids)))))))))))))
 
+  ;; Resumes budgeted LIKE matching after a mismatch: returns 1 match, 0 mismatch, -1 step limit exceeded.
+  (def- like-retry-lim ((s str) (ns i64) (p str) (np i64) (esc str) (sp i64) (ss i64) (rem i64)) -> i64
+    (if (and (fx>= sp 0) (fx< ss ns))
+      (let ((ss2 (fx+ ss (char-len s ss ns))))
+        (like-match-lim s ns p np esc ss2 sp sp ss2 (fx- rem 1)))
+      0))
+
   ;; Step-budgeted LIKE matcher for '_' patterns: returns 1 match, 0 mismatch, or -1 if step budget exhausted.
   (def- like-match-lim ((s str) (ns i64) (p str) (np i64) (esc str) (si i64) (pj i64) (sp i64) (ss i64) (rem i64)) -> i64
     (cond
       ((fx<= rem 0) -1)
-      ((fx>= pj np) (if (fx>= si ns) 1 (like-retry-m like-match-lim s ns p np esc sp ss 0 (fx- rem 1))))
+      ((fx>= pj np) (if (fx>= si ns) 1 (like-retry-lim s ns p np esc sp ss rem)))
       ((and (fx> (len esc) 0) (string-eq-at p pj esc))
        (let ((j2 (fx+ pj (len esc))))
          (cond
            ((fx>= j2 np) 0)
-           ((fx>= si ns) (like-retry-m like-match-lim s ns p np esc sp ss 0 (fx- rem 1)))
+           ((fx>= si ns) (like-retry-lim s ns p np esc sp ss rem))
            (t (let ((lj (char-len p j2 np)) (li (char-len s si ns)))
                 (if (like-char-eq s si li p j2 lj)
                   (like-match-lim s ns p np esc (fx+ si li) (fx+ j2 lj) sp ss (fx- rem 1))
-                  (like-retry-m like-match-lim s ns p np esc sp ss 0 (fx- rem 1))))))))
+                  (like-retry-lim s ns p np esc sp ss rem)))))))
       ((fx= (byte p pj) 37) (like-match-lim s ns p np esc si (fx+ pj 1) (fx+ pj 1) si (fx- rem 1)))
       ((fx= (byte p pj) 95)
        (if (fx< si ns)
          (like-match-lim s ns p np esc (fx+ si (char-len s si ns)) (fx+ pj 1) sp ss (fx- rem 1))
-         (like-retry-m like-match-lim s ns p np esc sp ss 0 (fx- rem 1))))
-      ((fx>= si ns) (like-retry-m like-match-lim s ns p np esc sp ss 0 (fx- rem 1)))
+         (like-retry-lim s ns p np esc sp ss rem)))
+      ((fx>= si ns) (like-retry-lim s ns p np esc sp ss rem))
       (t (let ((lj (char-len p pj np)) (li (char-len s si ns)))
            (if (like-char-eq s si li p pj lj)
              (like-match-lim s ns p np esc (fx+ si li) (fx+ pj lj) sp ss (fx- rem 1))
-             (like-retry-m like-match-lim s ns p np esc sp ss 0 (fx- rem 1)))))))
+             (like-retry-lim s ns p np esc sp ss rem))))))
 
   ;; Evaluates SQL LIKE with O(N + M) linear matching for '%'-only patterns and a 32M-step cap for '_' patterns.
   (def like-match-eval ((s str) (p str) (esc str)) -> i64

@@ -29,7 +29,6 @@
   (import browser.web_style :as ws)
   (import browser.verify_sec :as vs)
   (import browser.web_v17 :as w17)
-  (import browser.limits :as lim)
   (import browser.legacy_parse :as lh)
 
   ;; Extra V11 layout properties extracted from inline/resolved declarations without modifying web_style.
@@ -88,20 +87,14 @@
   ;; --- Bounded CSS calc()/length resolution (consolidated onto canonical browser.web_v17 `#74`) ---
   (def- cskip ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (css/css-ws? (byte s i))) (cskip s (fx+ i 1) n) i))
-  (def- parse-fr-int ((s str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
+  (def- parse-dec-int ((s str) (i i64) (n i64) (acc f64)) -> (pair f64 i64)
     (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
-      (let* ((d (fx- (byte s i) 48))
-             (nxt (if (fx> acc 1000) 1001 (fx+ (fx* acc 10) d))))
-        (parse-fr-int s (fx+ i 1) n nxt))
+      (parse-dec-int s (fx+ i 1) n (f64+ (f64* acc 10.0) (f64 (fx- (byte s i) 48))))
       (cons acc i)))
-  (def- parse-fr-frac ((s str) (i i64) (n i64) (scale i64) (acc i64) (rd i64) (nz bool)) -> (pair i64 i64)
+  (def- parse-dec-frac ((s str) (i i64) (n i64) (scale f64) (acc f64)) -> (pair f64 i64)
     (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
-      (let* ((d (fx- (byte s i) 48))
-             (acc1 (if (fx> scale 0) (fx+ acc (fx* d scale)) acc))
-             (rd1 (if (fx= scale 0) (if (fx< rd 0) d rd) rd)))
-        (parse-fr-frac s (fx+ i 1) n (fx/ scale 10) acc1 rd1 (or nz (fx> d 0))))
-      (let ((v0 (if (fx>= rd 5) (fx+ acc 1) acc)))
-        (cons (if (and (fx= v0 0) nz) 1 v0) i))))
+      (parse-dec-frac s (fx+ i 1) n (f64* scale 0.1) (f64+ acc (f64* (f64 (fx- (byte s i) 48)) scale)))
+      (cons acc i)))
   (def- parse-unit-end ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n)
              (let ((b (byte s i)))
@@ -142,24 +135,22 @@
           (t (scan-grid-tok-end s (fx+ i 1) n depth))))))
 
   ;; Parse milli-fr value from "<num>fr" (e.g. "1.5fr" -> 1500), or -1 if not a valid positive fr token.
-  ;; Pure integer milli-fr parser (zero f64 / boxed runtime pull-in; rejects trailing junk and 0fr).
   (def- parse-fr-milli ((tok str)) -> i64
     (let ((n (len tok)))
       (if (or (fx< n 3) (not (equal (bytes-ascii-downcase (sub tok (fx- n 2) n)) "fr")))
         -1
         (let* ((num-s (sub tok 0 (fx- n 2)))
-               (nl (len num-s))
-               (ip (parse-fr-int num-s 0 nl 0))
-               (iv (car ip))
+               (nn (len num-s))
+               (ip (parse-dec-int num-s 0 nn 0.0))
                (j0 (cdr ip))
-               (has-dot (and (fx< j0 nl) (fx= (byte num-s j0) 46)))
-               (fp (if has-dot (parse-fr-frac num-s (fx+ j0 1) nl 100 0 -1 nil) (cons 0 j0)))
-               (fv (car fp))
-               (j1 (cdr fp)))
-          (cond
-            ((or (fx= j1 0) (not (fx= j1 nl)) (and (fx= iv 0) (fx= fv 0))) -1)
-            ((fx> iv 1000) 1000000)
-            (t (ws/clampi (fx+ (fx* iv 1000) fv) 1 1000000)))))))
+               (fp (if (and (fx< j0 nn) (fx= (byte num-s j0) 46))
+                     (parse-dec-frac num-s (fx+ j0 1) nn 0.1 0.0)
+                     (cons 0.0 j0)))
+               (v (f64+ (car ip) (car fp))))
+          (if (or (fx= (cdr fp) 0) (not (fx= (cdr fp) nn)) (not (f64= v v)) (not (f64> v 0.0)))
+            -1
+            (let ((vc (cond ((f64< v 0.0) 0.0) ((f64> v 1000.0) 1000.0) (t v))))
+              (ws/clampi (f64->int (f64+ (f64* vc 1000.0) 0.5)) 1 1000000)))))))
 
   ;; Parse a single non-repeat track token (`1fr`, `200px`, `25%`, `calc(...)`, `minmax(a, b)`, `auto`), depth-bounded.
   (def- parse-one-track ((tok0 str) (vars (map str str)) (fs i64) (cw i64) (dep i64)) -> GridTrack
@@ -634,9 +625,9 @@
           (let* ((attrs (lh/legacynode-attrs nd)) (nid (lh/legacynode-dom-id nd))
                  (idv (ws/trim (get-or attrs "id" "")))
                  (oc? (and has-oc? (not (equal (raw-attr hdoc nid "onclick") ""))))
-                 (key (cond ((fx>= cnt 4000) "") ((not (equal idv "")) idv) ((equal tg "body") "__body")
-                            ((or oc? (equal tg "button") (equal tg "input") (has attrs "class")) (cat "__n" (lim/lim-i64->str nid))) (t "")))
-                 (k1 (if (equal key "") keys (put keys nid key))) (c1 (if (equal key "") cnt (fx+ cnt 1)))
+                 (key (cond ((>= cnt 4000) "") ((not (equal idv "")) idv) ((equal tg "body") "__body")
+                            ((or oc? (equal tg "button") (equal tg "input") (has attrs "class")) (cat "__n" (str nid))) (t "")))
+                 (k1 (if (equal key "") keys (put keys nid key))) (c1 (if (equal key "") cnt (+ cnt 1)))
                  (subr (if (ws/skip-tag? tg) (cons k1 c1) (walk-dom-keys-nojs hdoc has-oc? (lh/legacynode-children nd) k1 c1))))
             (walk-dom-keys-nojs hdoc has-oc? (cdr ns) (car subr) (cdr subr)))))))
 
@@ -648,4 +639,4 @@
   (def state-click-keys ((ks (list str)) (acc (list str))) -> (list str)
     (if (null ks) acc
       (let ((k (car ks)))
-        (state-click-keys (cdr ks) (if (and (fx> (len k) 2) (equal (sub k 0 2) "c:")) (cons (sub k 2 (len k)) acc) acc))))))
+        (state-click-keys (cdr ks) (if (and (> (len k) 2) (equal (sub k 0 2) "c:")) (cons (sub k 2 (len k)) acc) acc))))))

@@ -424,67 +424,64 @@
           (eval-loop x c y mode xs (f64-vec-set out i (interval-value x c y mode q j order))
                      (fx+ i 1) order j)))))
 
+  ;; Value-only batch for an aperiodic spline, entered at a query that needs an interval search: spline-find
+  ;; (hint first) picks the interval, then a run loop evaluates every following query inside that interval.
+  (def- eval-values ((x f64-vec) (c f64-vec) (y f64-vec) (pchip bool) (ext bool) (xs f64-vec) (out !f64-vec)
+                     (i i64) (hint i64)) -> f64-vec
+    (if (fx= i (f64-vec-len xs)) out
+      (let* ((v (f64-vec-ref xs i)) (j (spline-find x v hint ext)))
+        (if (fx< j 0)
+          (eval-values x c y pchip ext xs (f64-vec-set out i (f64/ 0.0 0.0)) (fx+ i 1) hint)
+          (let* ((k (fx* 4 j)) (lo (f64-vec-ref x j)) (hi (f64-vec-ref x (fx+ j 1)))
+                 (a0 (f64-vec-ref c k)) (a1 (f64-vec-ref c (fx+ k 1))) (a2 (f64-vec-ref c (fx+ k 2)))
+                 (a3 (f64-vec-ref c (fx+ k 3))))
+            (if pchip
+              (run-pchip x c y ext xs (f64-vec-set out i (pchip-clip x c y j v lo)) (fx+ i 1) j lo hi a0 a1 a2 a3)
+              (run-cubic x c ext xs (f64-vec-set out i (cubic-at c j (f64- v lo))) (fx+ i 1) j lo hi a0 a1 a2 a3)))))))
+
   ;; Horner value of the interval cubic with scalar coefficients, the operation order of cubic-at.
   (defmacro horner3 (a0 a1 a2 a3 s)
     `(let ((s# ,s)) (f64+ (f64* (f64+ (f64* (f64+ (f64* ,a0 s#) ,a1) s#) ,a2) s#) ,a3)))
 
-  ;; Pure self-tail-recursive value-only batch loop for aperiodic cubic splines (O(1) Wasm32 stack).
-  (def- eval-cubic-values ((x f64-vec) (c f64-vec) (ext bool) (xs f64-vec) (out !f64-vec) (i i64) (j i64)
-                           (has-seg bool) (lo f64) (hi f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> f64-vec
+  ;; Evaluates sorted queries across consecutive intervals in one self-tail-recursive loop (merging cubic-next inline
+  ;; and dropping unused `y`, eliminating 14-arg cross-function TLS spills on every interval transition).
+  (def- run-cubic ((x f64-vec) (c f64-vec) (ext bool) (xs f64-vec) (out !f64-vec) (i i64) (j i64)
+                   (lo f64) (hi f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> f64-vec
     (if (fx= i (f64-vec-len xs)) out
       (let ((v (f64-vec-ref xs i)))
-        (cond
-          ((and has-seg (not (f64< v lo)) (f64< v hi))
-           (eval-cubic-values x c ext xs (f64-vec-set out i (horner3 a0 a1 a2 a3 (f64- v lo))) (fx+ i 1) j t lo hi a0 a1 a2 a3))
-          ((and has-seg (not (f64< v hi)) (fx< (fx+ j 2) (f64-vec-len x)) (f64< v (f64-vec-ref x (fx+ j 2))))
-           (let* ((j1 (fx+ j 1)) (k (fxshl j1 2))
-                  (b0 (f64-vec-ref c k)) (b1 (f64-vec-ref c (fx+ k 1)))
-                  (b2 (f64-vec-ref c (fx+ k 2))) (b3 (f64-vec-ref c (fx+ k 3))))
-             (eval-cubic-values x c ext xs (f64-vec-set out i (horner3 b0 b1 b2 b3 (f64- v hi))) (fx+ i 1) j1
-                                t hi (f64-vec-ref x (fx+ j 2)) b0 b1 b2 b3)))
-          (t
-           (let ((nj (spline-find x v j ext)))
-             (if (fx< nj 0)
-               (eval-cubic-values x c ext xs (f64-vec-set out i (f64/ 0.0 0.0)) (fx+ i 1) j nil 0.0 0.0 0.0 0.0 0.0 0.0)
-               (let* ((k (fxshl nj 2)) (nlo (f64-vec-ref x nj)) (nhi (f64-vec-ref x (fx+ nj 1)))
-                      (b0 (f64-vec-ref c k)) (b1 (f64-vec-ref c (fx+ k 1)))
-                      (b2 (f64-vec-ref c (fx+ k 2))) (b3 (f64-vec-ref c (fx+ k 3))))
-                 (eval-cubic-values x c ext xs (f64-vec-set out i (cubic-at c nj (f64- v nlo))) (fx+ i 1) nj
-                                    t nlo nhi b0 b1 b2 b3)))))))))
+        (if (and (not (f64< v lo)) (f64< v hi))
+          (run-cubic x c ext xs (f64-vec-set out i (horner3 a0 a1 a2 a3 (f64- v lo))) (fx+ i 1) j lo hi a0 a1 a2 a3)
+          (let ((j1 (fx+ j 1)) (j2 (fx+ j 2)))
+            (if (and (not (f64< v hi)) (fx< j2 (f64-vec-len x)) (f64< v (f64-vec-ref x j2)))
+              (let* ((k (fxshl j1 2)) (b0 (f64-vec-ref c k)) (b1 (f64-vec-ref c (fx+ k 1)))
+                     (b2 (f64-vec-ref c (fx+ k 2))) (b3 (f64-vec-ref c (fx+ k 3))))
+                (run-cubic x c ext xs (f64-vec-set out i (horner3 b0 b1 b2 b3 (f64- v hi))) (fx+ i 1) j1
+                           hi (f64-vec-ref x j2) b0 b1 b2 b3))
+              (eval-values x c (f64-vec-make 0 0.0) nil ext xs out i j)))))))
 
-  ;; Pure self-tail-recursive value-only batch loop for aperiodic PCHIP splines (O(1) Wasm32 stack).
-  (def- eval-pchip-values ((x f64-vec) (c f64-vec) (y f64-vec) (ext bool) (xs f64-vec) (out !f64-vec) (i i64) (j i64)
-                           (has-seg bool) (lo f64) (hi f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> f64-vec
+  ;; The PCHIP run loop with next-interval step merged inline (zero cross-function spills on sorted queries).
+  (def- run-pchip ((x f64-vec) (c f64-vec) (y f64-vec) (ext bool) (xs f64-vec) (out !f64-vec) (i i64) (j i64)
+                   (lo f64) (hi f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> f64-vec
     (if (fx= i (f64-vec-len xs)) out
       (let ((v (f64-vec-ref xs i)))
-        (cond
-          ((and has-seg (not (f64< v lo)) (f64< v hi))
-           (let* ((r (horner3 a0 a1 a2 a3 (f64- v lo)))
-                  (ya (f64-vec-ref y j)) (yb (f64-vec-ref y (fx+ j 1))) (up (f64< ya yb))
-                  (ymin (if up ya yb)) (ymax (if up yb ya))
-                  (w (cond ((not (finite-p r)) r) ((f64= v lo) ya) ((f64= v hi) yb) ((f64< r ymin) ymin)
-                           ((f64> r ymax) ymax) (t r))))
-             (eval-pchip-values x c y ext xs (f64-vec-set out i w) (fx+ i 1) j t lo hi a0 a1 a2 a3)))
-          ((and has-seg (not (f64< v hi)) (fx< (fx+ j 2) (f64-vec-len x)) (f64< v (f64-vec-ref x (fx+ j 2))))
-           (let* ((j1 (fx+ j 1)) (k (fxshl j1 2)))
-             (eval-pchip-values x c y ext xs (f64-vec-set out i (pchip-clip x c y j1 v hi)) (fx+ i 1) j1
-                                t hi (f64-vec-ref x (fx+ j 2))
-                                (f64-vec-ref c k) (f64-vec-ref c (fx+ k 1)) (f64-vec-ref c (fx+ k 2)) (f64-vec-ref c (fx+ k 3)))))
-          (t
-           (let ((nj (spline-find x v j ext)))
-             (if (fx< nj 0)
-               (eval-pchip-values x c y ext xs (f64-vec-set out i (f64/ 0.0 0.0)) (fx+ i 1) j nil 0.0 0.0 0.0 0.0 0.0 0.0)
-               (let* ((k (fxshl nj 2)) (nlo (f64-vec-ref x nj)) (nhi (f64-vec-ref x (fx+ nj 1))))
-                 (eval-pchip-values x c y ext xs (f64-vec-set out i (pchip-clip x c y nj v nlo)) (fx+ i 1) nj
-                                    t nlo nhi
-                                    (f64-vec-ref c k) (f64-vec-ref c (fx+ k 1)) (f64-vec-ref c (fx+ k 2)) (f64-vec-ref c (fx+ k 3)))))))))))
+        (if (and (not (f64< v lo)) (f64< v hi))
+          (let* ((r (horner3 a0 a1 a2 a3 (f64- v lo)))
+                 (ya (f64-vec-ref y j)) (yb (f64-vec-ref y (fx+ j 1))) (up (f64< ya yb))
+                 (ymin (if up ya yb)) (ymax (if up yb ya))
+                 (w (cond ((not (finite-p r)) r) ((f64= v lo) ya) ((f64= v hi) yb) ((f64< r ymin) ymin)
+                          ((f64> r ymax) ymax) (t r))))
+            (run-pchip x c y ext xs (f64-vec-set out i w) (fx+ i 1) j lo hi a0 a1 a2 a3))
+          (let ((j1 (fx+ j 1)) (j2 (fx+ j 2)))
+            (if (and (not (f64< v hi)) (fx< j2 (f64-vec-len x)) (f64< v (f64-vec-ref x j2)))
+              (let ((k (fxshl j1 2)))
+                (run-pchip x c y ext xs (f64-vec-set out i (pchip-clip x c y j1 v hi)) (fx+ i 1) j1 hi (f64-vec-ref x j2)
+                           (f64-vec-ref c k) (f64-vec-ref c (fx+ k 1)) (f64-vec-ref c (fx+ k 2)) (f64-vec-ref c (fx+ k 3))))
+              (eval-values x c y t ext xs out i j)))))))
 
   ;; Chooses the value-only loop for aperiodic splines; derivatives and periodic wrapping use eval-loop.
   (def- eval-batch ((x f64-vec) (c f64-vec) (y f64-vec) (mode sym) (xs f64-vec) (out !f64-vec) (order i64)) -> f64-vec
     (if (and (fx= order 0) (not (eq mode 'periodic)))
-      (if (eq mode 'pchip)
-        (eval-pchip-values x c y (extrapolates? mode) xs out 0 0 nil 0.0 0.0 0.0 0.0 0.0 0.0)
-        (eval-cubic-values x c (extrapolates? mode) xs out 0 0 nil 0.0 0.0 0.0 0.0 0.0 0.0))
+      (eval-values x c y (eq mode 'pchip) (extrapolates? mode) xs out 0 0)
       (eval-loop x c y mode xs out 0 order 0)))
 
   ;; Validates the spline once for a contiguous batch and rejects a nonfinite result atomically.

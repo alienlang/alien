@@ -2320,8 +2320,7 @@ pub fn xav_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls:
                                 al_truthy(&(xav_str_ends_with_p(lbl, "_body"))) ||
                                 al_truthy(&(xav_str_ends_with_p(lbl, "_ret"))) ||
                                 al_truthy(&(xav_is_tg_sublabel_p(lbl)))) &&
-                            (!((lbl == fn_name) ||
-                                (lbl == concat(fn_name, "$u")) ||
+                            (!((lbl == concat(fn_name, "$u")) ||
                                 (lbl == concat(fn_name, "_body")) ||
                                 (lbl == concat(fn_name, "_ret")) ||
                                 al_truthy(&(xav_str_starts_with_p(lbl, concat(fn_name, "_tg"))))))) {

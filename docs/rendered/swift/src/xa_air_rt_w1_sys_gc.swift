@@ -1895,7 +1895,6 @@ private func xaAirRtW1sGcArenaRoutinesPart07() -> Any? {
                     ["tc", "i64", ["tc-load", "base"]],
                     ["arr", "i64", ["+", "tc", 63424]],
                     ["max_need", "i64", ["-", "cur_hp", "saved_hp"]],
-                    ["mcap", "i64", ["call", "rt_w1s_max_heap_cap"]],
                     ["os", "i64", ["tc-load", "old-start"]]
                 ],
                 [
@@ -1922,121 +1921,108 @@ private func xaAirRtW1sGcArenaRoutinesPart07() -> Any? {
                         [
                             "let*",
                             [
-                                [
-                                    "init_need",
-                                    "i64",
-                                    ["if", ["and", [">", "mcap", 0], ["u>", "max_need", "mcap"]], "mcap", "max_need"]
-                                ],
-                                ["isz", "i64", ["call", "rt_w1s_old_init_sz", "init_need", ["tc-load", "nursery-size"]]]
+                                ["nsz", "i64", ["tc-load", "nursery-size"]],
+                                ["base_sz", "i64", ["if", ["u>", "nsz", 1048576], "nsz", 1048576]],
+                                ["need_sz", "i64", ["and", ["+", "max_need", 4095], -4096]],
+                                ["isz", "i64", ["if", ["u<", "base_sz", "need_sz"], "need_sz", "base_sz"]],
+                                ["m", "i64", ["sys", "mmap", 0, "isz", 3, 34, -1, 0]]
                             ],
                             [
                                 "if",
-                                ["==", ["call", "rt_w1s_old_try_init", "isz"], 0],
+                                ["or", ["<=", "m", 0], ["u>", "m", -4096]],
                                 ["progn", ["call-void", "rt_gc_oom"], ["ret", "v"]]
-                            ]
+                            ],
+                            ["call-void", "rt_w1s_thp_hint", "m", "isz", 2097152],
+                            ["tc-store", "old-start", "m"],
+                            ["tc-store", "old-bump", "m"],
+                            ["tc-store", "old-end", ["+", "m", "isz"]],
+                            ["if", ["==", ["tc-load", "semi-size"], 0], ["tc-store", "semi-size", "isz"]]
                         ]
                     ]
                 ],
                 [
-                    "let*",
-                    [
-                        ["os2", "i64", ["tc-load", "old-start"]],
-                        ["oe2", "i64", ["tc-load", "old-end"]],
-                        [
-                            "lim_oe",
-                            "i64",
-                            [
-                                "if",
-                                ["and", [">", "mcap", 0], ["u>", ["-", "oe2", "os2"], "mcap"]],
-                                ["+", "os2", "mcap"],
-                                "oe2"
-                            ]
-                        ]
-                    ],
-                    [
-                        "if",
-                        ["u>", ["+", ["tc-load", "old-bump"], "max_need"], "lim_oe"],
-                        [
-                            "let",
-                            [["kept", "val", "v"]],
-                            [
-                                "if",
-                                ["==", ["tc-load", "sandbox"], 2],
-                                [
-                                    "let",
-                                    [["sbhp", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 408]], 0]]],
-                                    [
-                                        "if",
-                                        ["u>", "cur_hp", "sbhp"],
-                                        [
-                                            "let",
-                                            [
-                                                ["recl", "i64", ["-", "cur_hp", "sbhp"]],
-                                                ["mlft", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 336]], 0]]
-                                            ],
-                                            [
-                                                "if",
-                                                ["u>", "recl", "mlft"],
-                                                [
-                                                    "progn",
-                                                    ["store", "i64", ["i64->ptr", ["+", "tc", 336]], 0, 0],
-                                                    ["call-void", "rt_w1s_fatal_sb_mem"],
-                                                    ["ret", "kept"]
-                                                ]
-                                            ],
-                                            ["store", "i64", ["i64->ptr", ["+", "tc", 336]], 0, ["-", "mlft", "recl"]],
-                                            ["store", "i64", ["i64->ptr", ["+", "tc", 408]], 0, "cur_hp"]
-                                        ]
-                                    ],
-                                    [
-                                        "let",
-                                        [["orig_hl", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 368]], 0]]],
-                                        ["if", ["!=", "orig_hl", 0], ["hl-set", "orig_hl"]]
-                                    ]
-                                ]
-                            ],
-                            ["tc-store", "is-major", 1],
-                            ["call-void", "rt_gc_entry"],
-                            [
-                                "if",
-                                ["==", ["tc-load", "sandbox"], 2],
-                                [
-                                    "let*",
-                                    [
-                                        ["nhp", "i64", ["hp-get"]],
-                                        ["nhl", "i64", ["hl-get"]],
-                                        ["mlft2", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 336]], 0]],
-                                        ["avail2", "i64", ["if", ["u>=", "nhl", "nhp"], ["-", "nhl", "nhp"], 0]]
-                                    ],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc", 368]], 0, "nhl"],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc", 408]], 0, "nhp"],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc", 416]], 0, "nhp"],
-                                    ["if", ["u<", "mlft2", "avail2"], ["hl-set", ["+", "nhp", "mlft2"]]]
-                                ]
-                            ],
-                            ["ret", "kept"]
-                        ]
-                    ],
+                    "if",
+                    ["u>", ["+", ["tc-load", "old-bump"], "max_need"], ["tc-load", "old-end"]],
                     [
                         "let",
-                        [["evac_v", "i64", ["call", "rt_w1s_arena_evac_val", ["val->i64", "v"], "saved_hp", "cur_hp"]]],
+                        [["kept", "val", "v"]],
                         [
                             "if",
-                            [">", "new_depth", 0],
+                            ["==", ["tc-load", "sandbox"], 2],
                             [
                                 "let",
-                                [["outer", "i64", ["+", "arr", ["shl", ["-", "new_depth", 1], 5]]]],
+                                [["sbhp", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 408]], 0]]],
                                 [
-                                    "store",
-                                    "i64",
-                                    ["i64->ptr", "outer"],
-                                    16,
-                                    ["or", ["load", "i64", ["i64->ptr", "outer"], 16], 1]
+                                    "if",
+                                    ["u>", "cur_hp", "sbhp"],
+                                    [
+                                        "let",
+                                        [
+                                            ["recl", "i64", ["-", "cur_hp", "sbhp"]],
+                                            ["mlft", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 336]], 0]]
+                                        ],
+                                        [
+                                            "if",
+                                            ["u>", "recl", "mlft"],
+                                            [
+                                                "progn",
+                                                ["store", "i64", ["i64->ptr", ["+", "tc", 336]], 0, 0],
+                                                ["call-void", "rt_w1s_fatal_sb_mem"],
+                                                ["ret", "kept"]
+                                            ]
+                                        ],
+                                        ["store", "i64", ["i64->ptr", ["+", "tc", 336]], 0, ["-", "mlft", "recl"]],
+                                        ["store", "i64", ["i64->ptr", ["+", "tc", 408]], 0, "cur_hp"]
+                                    ]
+                                ],
+                                [
+                                    "let",
+                                    [["orig_hl", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 368]], 0]]],
+                                    ["if", ["!=", "orig_hl", 0], ["hl-set", "orig_hl"]]
                                 ]
                             ]
                         ],
-                        ["ret", ["i64->val", "evac_v"]]
+                        ["tc-store", "is-major", 1],
+                        ["call-void", "rt_gc_entry"],
+                        [
+                            "if",
+                            ["==", ["tc-load", "sandbox"], 2],
+                            [
+                                "let*",
+                                [
+                                    ["nhp", "i64", ["hp-get"]],
+                                    ["nhl", "i64", ["hl-get"]],
+                                    ["mlft2", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 336]], 0]],
+                                    ["avail2", "i64", ["if", ["u>=", "nhl", "nhp"], ["-", "nhl", "nhp"], 0]]
+                                ],
+                                ["store", "i64", ["i64->ptr", ["+", "tc", 368]], 0, "nhl"],
+                                ["store", "i64", ["i64->ptr", ["+", "tc", 408]], 0, "nhp"],
+                                ["store", "i64", ["i64->ptr", ["+", "tc", 416]], 0, "nhp"],
+                                ["if", ["u<", "mlft2", "avail2"], ["hl-set", ["+", "nhp", "mlft2"]]]
+                            ]
+                        ],
+                        ["ret", "kept"]
                     ]
+                ],
+                [
+                    "let",
+                    [["evac_v", "i64", ["call", "rt_w1s_arena_evac_val", ["val->i64", "v"], "saved_hp", "cur_hp"]]],
+                    [
+                        "if",
+                        [">", "new_depth", 0],
+                        [
+                            "let",
+                            [["outer", "i64", ["+", "arr", ["shl", ["-", "new_depth", 1], 5]]]],
+                            [
+                                "store",
+                                "i64",
+                                ["i64->ptr", "outer"],
+                                16,
+                                ["or", ["load", "i64", ["i64->ptr", "outer"], 16], 1]
+                            ]
+                        ]
+                    ],
+                    ["ret", ["i64->val", "evac_v"]]
                 ]
             ]
         ],

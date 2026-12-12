@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 107 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 106 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1619,7 +1619,7 @@ def xa_fev_tchk_uargs_p(atys, ptys):
     else:
         return None
 
-# Join two branch static types conservatively, preserving `"lam-p"` polymorphism taint as `"unk"` when mixed.
+# Join two branch static types conservatively.
 # local
 def xa_fev_ty_join(t1, t2):
     if al_equal(t1, "bot"):
@@ -1628,7 +1628,7 @@ def xa_fev_ty_join(t1, t2):
         return t1
     elif al_equal(t1, t2):
         return t1
-    elif (al_equal(t1, "unk") or al_equal(t2, "unk") or al_equal(t1, "lam-p") or al_equal(t2, "lam-p")):
+    elif (al_equal(t1, "unk") or al_equal(t2, "unk")):
         return "unk"
     elif ((al_equal(t1, "pair") or
             al_equal(t1, "list") or
@@ -1680,43 +1680,6 @@ def xa_fev_tchk_all_p(atys, exp):
     else:
         return None
 
-# Static result type for list/pair accessors (`car`/`cdr`/`caar`/`cadr`/`cdar`/`cddr`) preserving `(list T)` element types
-# and tainting unannotated lambda parameters (`"lam-p"`) as `"unk"` so polymorphic dead-branch mismatches fall back.
-# local
-def xa_fev_bi_list_acc(hn, ty):
-    if al_equal(ty, "lam-p"):
-        return "unk"
-    elif al_equal(ty, "unk"):
-        return "unk"
-    elif (pairp(ty) and al_eq(head(ty), sym("list-of"))):
-        el = tail(ty)
-        if (al_equal(hn, "car") or al_equal(hn, "cadr")):
-            return el
-        elif (al_equal(hn, "cdr") or al_equal(hn, "cddr")):
-            return ty
-        elif al_equal(hn, "caar"):
-            if (pairp(el) and al_eq(head(el), sym("list-of"))):
-                return tail(el)
-            elif (al_equal(el, "any") or al_equal(el, "list") or al_equal(el, "pair") or al_equal(el, "bot")):
-                return "any"
-            else:
-                return None
-        else:
-            if (pairp(el) and al_eq(head(el), sym("list-of"))):
-                return el
-            elif (al_equal(el, "any") or al_equal(el, "list") or al_equal(el, "pair") or al_equal(el, "bot")):
-                return "any"
-            else:
-                return None
-    elif (al_equal(ty, "any") or
-        al_equal(ty, "list") or
-        al_equal(ty, "pair") or
-        al_equal(ty, "nil") or
-        al_equal(ty, "bot")):
-        return "any"
-    else:
-        return None
-
 # Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch.
 # local
 def xa_fev_bi_tchk(hn, atys):
@@ -1760,12 +1723,9 @@ def xa_fev_bi_tchk(hn, atys):
     elif al_equal(hn, "at"):
         if ((not al_truthy(xa_fev_fn_ty_p(head(atys)))) and
             al_truthy(xa_fev_ty_compat_p(nth(1, atys), "i64"))):
-            a0 = head(atys)
-            if al_equal(a0, "str"):
+            if al_equal(head(atys), "str"):
                 return "i64"
-            elif (pairp(a0) and al_eq(head(a0), sym("list-of"))):
-                return tail(a0)
-            elif (al_equal(a0, "unk") or al_equal(a0, "lam-p")):
+            elif al_equal(head(atys), "unk"):
                 return "unk"
             else:
                 return "any"
@@ -1822,17 +1782,9 @@ def xa_fev_bi_tchk(hn, atys):
         return "bool"
     elif al_equal(hn, "nth"):
         if al_truthy(xa_fev_ty_compat_p(head(atys), "i64")):
-            a1 = nth(1, atys)
-            if (pairp(a1) and al_eq(head(a1), sym("list-of"))):
-                return tail(a1)
-            elif (al_equal(a1, "unk") or al_equal(a1, "lam-p")):
-                return "unk"
-            else:
-                return "any"
+            return "any"
         else:
             return None
-    elif al_truthy(xa_str_in(hn, "car", "cdr", "caar", "cadr", "cdar", "cddr")):
-        return xa_fev_bi_list_acc(hn, head(atys))
     elif al_equal(hn, "__xam_mg"):
         if al_truthy(xa_fev_tchk_args_p(atys, ["i64", "str"])):
             return "sym"
@@ -1848,13 +1800,7 @@ def xa_fev_bi_tchk(hn, atys):
             return "any"
         else:
             return None
-    elif al_equal(hn, "reverse"):
-        a0 = head(atys)
-        if (pairp(a0) and al_eq(head(a0), sym("list-of"))):
-            return a0
-        else:
-            return "list"
-    elif al_equal(hn, "list"):
+    elif al_truthy(xa_str_in(hn, "list", "reverse")):
         return "list"
     elif al_equal(hn, "cons"):
         return "pair"
@@ -1924,8 +1870,7 @@ def xa_fev_tchk_ev(e, tenv, fn_map, req, kstk):
                 else:
                     return xa_fev_tchk_list(args, tenv, fn_map, cons([13, "any", req], kstk))
             elif (pairp(tv) and al_eq(head(tv), sym("fn")) and al_num_eq(head(tail(tv)), xa_fev_plen(args, 0))):
-                rt0 = tail(tail(tv))
-                rt = ("unk" if al_equal(rt0, "lam-p") else rt0)
+                rt = tail(tail(tv))
                 if (args is None):
                     return xa_fev_tchk_co(rt, fn_map, req, kstk)
                 else:
