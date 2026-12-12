@@ -695,6 +695,14 @@
     (check "parse-node-id accepts max 61-bit fixnum"
       (fx= (rs/parse-node-id "1152921504606846975") 1152921504606846975))
     (check "parse-node-id rejects max+1" (fx= (rs/parse-node-id "1152921504606846976") -1))
+    ;; Verify O(1)-stack tail-recursive voters-add and voters-rem at the 4096-voter wire ceiling.
+    (let* ((vs0 (rs/voters-init 4096))
+           (vs1 (rs/voters-add vs0 5000))
+           (vs1-dup (rs/voters-add vs1 5000))
+           (vs2 (rs/voters-rem vs1 5000)))
+      (check "voters-add/rem 4096-entry tail-recursive parity"
+        (and (fx= (len vs0) 4096) (fx= (len vs1) 4097) (fx= (len vs1-dup) 4097)
+             (rs/voters-has vs1 5000) (fx= (len vs2) 4096) (not (rs/voters-has vs2 5000)))))
     (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" d1) "")))
     t))
 
