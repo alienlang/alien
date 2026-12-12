@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 92 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 93 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2592,22 +2592,162 @@ def xa_be_a64_td_x1617_selftest():
         [i_st, [sym("ldur-x"), 1, 21, 35], [sym("ldur-x"), 2, 21, 43], i_b]
     )
     return (
-        al_bool((xa_be_a64_peep_fold_tail_diamond(br, td_x16, 10, ref, bm) is None)) and
         (
-            al_bool((xa_be_a64_peep_fold_tail_diamond(br, td_x17, 10, ref, bm) is None)) and
             (
-                al_bool((xa_be_a64_peep_fold_tail_diamond(br, td_movk, 10, ref, bm) is None)) and
                 (
-                    pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16, 10, ref, bm)) and
                     (
-                        pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16k, 10, ref, bm)) and
                         (
-                            pairp(xa_be_a64_peep_fold_tail_diamond(br, td_ok, 10, ref, bm)) and
                             (
-                                al_equal(nth(1, own_res), o6) and
                                 (
-                                    al_equal(nth(2, own_res), o8) and
-                                    (al_equal(nth(1, ld_res), o56) and al_equal(nth(2, ld_res), o57))
+                                    (
+                                        (xa_be_a64_cold_stub_csel_selftest() if al_equal(nth(2, ld_res), o57) else None)
+                                        if al_equal(nth(1, ld_res), o56)
+                                        else None
+                                    )
+                                    if al_equal(nth(2, own_res), o8)
+                                    else None
+                                )
+                                if al_equal(nth(1, own_res), o6)
+                                else None
+                            )
+                            if pairp(xa_be_a64_peep_fold_tail_diamond(br, td_ok, 10, ref, bm))
+                            else None
+                        )
+                        if pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16k, 10, ref, bm))
+                        else None
+                    )
+                    if pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16, 10, ref, bm))
+                    else None
+                )
+                if (xa_be_a64_peep_fold_tail_diamond(br, td_movk, 10, ref, bm) is None)
+                else None
+            )
+            if (xa_be_a64_peep_fold_tail_diamond(br, td_x17, 10, ref, bm) is None)
+            else None
+        )
+        if (xa_be_a64_peep_fold_tail_diamond(br, td_x16, 10, ref, bm) is None)
+        else None
+    )
+
+# Verify A-CSP cold-range isolation across shrink-wrap early-ret + cold rt_div_zero stubs and 3/4-insn csneg/csinv folding.
+def xa_be_a64_cold_stub_csel_selftest():
+    ir_cs = [
+        [sym("lbl"), "f"],
+        [sym("cmp-i"), 3, 0],
+        [sym("bcond"), "le", 13],
+        [sym("sbfm"), 2, 3, 3, 63],
+        [sym("cbz"), 2, 14],
+        [sym("sdiv"), 5, 4, 2],
+        [sym("ret")],
+        [sym("lbl"), 11],
+        [sym("bl"), "rt_err_not_num"],
+        [sym("brk"), 0],
+        [sym("lbl"), 13],
+        [sym("mov-rr"), 0, 2],
+        [sym("str-x"), 31, 28, 224],
+        [sym("ret")],
+        [sym("lbl"), 14],
+        [sym("stp-pre"), 29, 30, 31, -2],
+        [sym("mov-rr"), 29, 31],
+        [sym("bl"), "rt_div_zero"],
+        [sym("brk"), 0]
+    ]
+    v_cs = xa_air_list_to_vec(ir_cs)
+    o02 = [0, 2, None]
+    o41 = [4, 1, None]
+    o42 = [4, 2, None]
+    o80 = [8, 0, None]
+    o42c = [4, 2, True]
+    os_cs = [
+        sym("pro"),
+        o02,
+        o02,
+        o41,
+        None,
+        o42,
+        o42,
+        o80,
+        o80,
+        o80,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        o42c,
+        o42c
+    ]
+    pos_cs = map_put(map_put(map_put({}, 0, 0), 4, 1), 8, 2)
+    fin = xa_be_a64_ev_final_owners(v_cs, ir_cs, os_cs, pos_cs)
+    ir_rt = [
+        [sym("lbl"), "f"],
+        [sym("cbz"), 0, 10],
+        [sym("cbz"), 1, 13],
+        [sym("ret")],
+        [sym("lbl"), 10],
+        [sym("bl"), "rt_div_zero"],
+        [sym("brk"), 0],
+        [sym("lbl"), 13],
+        [sym("mov-rr"), 0, 2],
+        [sym("ret")]
+    ]
+    os_rt = [sym("pro"), o02, o41, o42, o42c, o42c, o42c, None, None, None]
+    st_rt = xa_be_a64_ev_stubs(ir_rt, os_rt, None, None, None, xa_be_a64_ev_br_owners(ir_rt, os_rt, {}))
+    f_neg = xa_be_a64_peep_fold_csel_fuse3(
+        [sym("neg-r"), 6, 1],
+        [[sym("cmp-i"), 5, 0], [sym("csel"), 5, 1, 6, "eq"], [sym("ret")]],
+        [64, 0, 0]
+    )
+    f_imm4 = xa_be_a64_peep_fold_csel_fuse3(
+        [sym("movz"), 4, 56, 0],
+        [[sym("movn"), 5, 55, 0], [sym("cmp-r"), 0, 1], [sym("csel"), 4, 4, 5, "eq"], [sym("ret")]],
+        [48, 48, 16, 0]
+    )
+    f_inv3 = xa_be_a64_peep_fold_csel_fuse3(
+        [sym("movz"), 4, 42, 0],
+        [[sym("movn"), 5, 42, 0], [sym("csel"), 4, 4, 5, "gt"], [sym("ret")]],
+        [48, 16, 0]
+    )
+    return (
+        al_equal(al_at(fin, 10), o80) and
+        (
+            al_equal(al_at(fin, 13), o80) and
+            (
+                al_equal(al_at(fin, 14), [4, 1, True]) and
+                (
+                    al_equal(al_at(fin, 18), [4, 1, True]) and
+                    (
+                        al_equal(nth(7, st_rt), [-1, -1, True]) and
+                        (
+                            al_equal(nth(9, st_rt), [-1, -1, True]) and
+                            (
+                                pairp(f_neg) and
+                                (
+                                    al_equal(nth(1, f_neg), [sym("cmp-i"), 5, 0]) and
+                                    (
+                                        al_equal(nth(2, f_neg), [sym("csneg"), 5, 1, 1, "eq"]) and
+                                        (
+                                            pairp(f_imm4) and
+                                            (
+                                                al_equal(nth(1, f_imm4), [sym("movz"), 4, 56, 0]) and
+                                                (
+                                                    al_equal(nth(2, f_imm4), [sym("cmp-r"), 0, 1]) and
+                                                    (
+                                                        al_equal(head(nth(3, f_imm4)), [sym("csneg"), 4, 4, 4, "eq"]) and
+                                                        (
+                                                            pairp(f_inv3) and
+                                                            (
+                                                                al_equal(nth(1, f_inv3), [sym("movz"), 4, 42, 0]) and
+                                                                al_equal(nth(2, f_inv3), [sym("csinv"), 4, 4, 4, "gt"])
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
                                 )
                             )
                         )

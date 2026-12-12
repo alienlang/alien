@@ -1533,6 +1533,9 @@ fun xaBeA64PeepBwdFuse3(ins: Any?, out: Any?, lout: Any?, flagM: Any?, ftFdead: 
                     }
                 }
             }
+            (op == "neg-r" || op == "mvn-r" || op == "add-i" || op == "movz" || op == "movn") -> {
+                return xaBeA64PeepFoldCselFuse3(ins, out, lout)
+            }
             else -> {
                 return null
             }
@@ -1639,7 +1642,7 @@ private fun xaBeA64PeepBwdBlkFast(revInsns: Any?, live: Any?, out: Any?, lout: A
                             val f3 = run {
                                 if ((run {
                                     when (op) {
-                                        "add-r", "add-r-lsl", "mul", "ubfm", "sbfm", "ldr-b", "ldur-b", "ldr-rb", "ldr-h", "ldur-h", "ldr-rh", "ldr-w", "ldur-w", "ldr-rw" -> {
+                                        "add-r", "add-r-lsl", "mul", "ubfm", "sbfm", "ldr-b", "ldur-b", "ldr-rb", "ldr-h", "ldur-h", "ldr-rh", "ldr-w", "ldur-w", "ldr-rw", "neg-r", "mvn-r", "add-i", "movz", "movn" -> {
                                             true
                                         }
                                         else -> {

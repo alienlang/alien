@@ -1367,7 +1367,14 @@ xa_be_a64_peep_bwd_fuse3(Ins, Out, Lout, FlagM, FtFdead) ->
                                     false -> nil
                                 end
                             end;
-                            false -> nil
+                            false -> case ((Op =:= 'neg-r') orelse
+                                (Op =:= 'mvn-r') orelse
+                                (Op =:= 'add-i') orelse
+                                (Op =:= movz) orelse
+                                (Op =:= movn)) of
+                                true -> xa_be_a64_peep_fold_csel_fuse3(Ins, Out, Lout);
+                                false -> nil
+                            end
                         end
                     end
                 end
@@ -1473,7 +1480,7 @@ xa_be_a64_peep_bwd_blk_fast(RevInsns, Live, Out, Lout, Dmov, Bcfg) ->
                                     );
                                 false ->
                                     F3 = case al_truthy(case Op of
-                                        AlCase_2 when AlCase_2 =:= 'add-r'; AlCase_2 =:= 'add-r-lsl'; AlCase_2 =:= mul; AlCase_2 =:= ubfm; AlCase_2 =:= sbfm; AlCase_2 =:= 'ldr-b'; AlCase_2 =:= 'ldur-b'; AlCase_2 =:= 'ldr-rb'; AlCase_2 =:= 'ldr-h'; AlCase_2 =:= 'ldur-h'; AlCase_2 =:= 'ldr-rh'; AlCase_2 =:= 'ldr-w'; AlCase_2 =:= 'ldur-w'; AlCase_2 =:= 'ldr-rw' -> true;
+                                        AlCase_2 when AlCase_2 =:= 'add-r'; AlCase_2 =:= 'add-r-lsl'; AlCase_2 =:= mul; AlCase_2 =:= ubfm; AlCase_2 =:= sbfm; AlCase_2 =:= 'ldr-b'; AlCase_2 =:= 'ldur-b'; AlCase_2 =:= 'ldr-rb'; AlCase_2 =:= 'ldr-h'; AlCase_2 =:= 'ldur-h'; AlCase_2 =:= 'ldr-rh'; AlCase_2 =:= 'ldr-w'; AlCase_2 =:= 'ldur-w'; AlCase_2 =:= 'ldr-rw'; AlCase_2 =:= 'neg-r'; AlCase_2 =:= 'mvn-r'; AlCase_2 =:= 'add-i'; AlCase_2 =:= movz; AlCase_2 =:= movn -> true;
                                         _ -> nil
                                     end) of
                                         true -> xa_be_a64_peep_bwd_fuse3(Ins, Out, Lout, FlagM, FtFdead);

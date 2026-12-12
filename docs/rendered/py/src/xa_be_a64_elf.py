@@ -1228,6 +1228,12 @@ def xa_be_a64_peep_bwd_fuse3(ins, out, lout, flag_m, ft_fdead):
                 ]
             else:
                 return None
+        elif (al_eq(op, sym("neg-r")) or
+            al_eq(op, sym("mvn-r")) or
+            al_eq(op, sym("add-i")) or
+            al_eq(op, sym("movz")) or
+            al_eq(op, sym("movn"))):
+            return xa_be_a64_peep_fold_csel_fuse3(ins, out, lout)
         else:
             return None
 
@@ -1302,7 +1308,7 @@ def xa_be_a64_peep_bwd_blk_fast(rev_insns, live, out, lout, dmov, bcfg):
                 else:
                     f3 = (
                         xa_be_a64_peep_bwd_fuse3(ins, out, lout, flag_m, ft_fdead)
-                        if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("add-r")) or al_equal(__xar_k, sym("add-r-lsl")) or al_equal(__xar_k, sym("mul")) or al_equal(__xar_k, sym("ubfm")) or al_equal(__xar_k, sym("sbfm")) or al_equal(__xar_k, sym("ldr-b")) or al_equal(__xar_k, sym("ldur-b")) or al_equal(__xar_k, sym("ldr-rb")) or al_equal(__xar_k, sym("ldr-h")) or al_equal(__xar_k, sym("ldur-h")) or al_equal(__xar_k, sym("ldr-rh")) or al_equal(__xar_k, sym("ldr-w")) or al_equal(__xar_k, sym("ldur-w")) or al_equal(__xar_k, sym("ldr-rw")) else None))(op))
+                        if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("add-r")) or al_equal(__xar_k, sym("add-r-lsl")) or al_equal(__xar_k, sym("mul")) or al_equal(__xar_k, sym("ubfm")) or al_equal(__xar_k, sym("sbfm")) or al_equal(__xar_k, sym("ldr-b")) or al_equal(__xar_k, sym("ldur-b")) or al_equal(__xar_k, sym("ldr-rb")) or al_equal(__xar_k, sym("ldr-h")) or al_equal(__xar_k, sym("ldur-h")) or al_equal(__xar_k, sym("ldr-rh")) or al_equal(__xar_k, sym("ldr-w")) or al_equal(__xar_k, sym("ldur-w")) or al_equal(__xar_k, sym("ldr-rw")) or al_equal(__xar_k, sym("neg-r")) or al_equal(__xar_k, sym("mvn-r")) or al_equal(__xar_k, sym("add-i")) or al_equal(__xar_k, sym("movz")) or al_equal(__xar_k, sym("movn")) else None))(op))
                         else None
                     )
                     if (not (f3 is None)):
