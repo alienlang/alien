@@ -263,7 +263,36 @@
              (equal (ip-class-bucket (c/ip-classify a6)) "test-only")
              (equal (ip-class-bucket (c/ip-classify (ip "2001::1"))) "special"))))))
 
+;; Exercises zero-alloc cidr-parse-span-into! and compiled LpmFlat IPv4/IPv6 lookups.
+(def- flat-lpm-tests ((fails (list str))) -> (list str)
+  (let* (((buf !i64-vec) (i64-vec-make 10 0))
+         ((b1 !i64-vec) (c/cidr-parse-span-into! buf "x10.20.30.40/24y" 1 15))
+         (ok4 (and (fx= (at b1 0) 32) (fx= (at b1 5) 24) (fx= (at b1 1) 169090600) (fx= (at b1 6) 169090560)))
+         ((b2 !i64-vec) (c/cidr-parse-span-into! b1 "[2001:db8::/32]" 1 14))
+         (ok6 (and (fx= (at b2 0) 128) (fx= (at b2 5) 32) (fx= (at b2 1) 536939960)))
+         ((b3 !i64-vec) (c/cidr-parse-span-into! b2 "bad/99" 0 6))
+         (bad-ok (fx= (at b3 0) -1))
+         (t0 (c/lpm-empty))
+         (t1 (c/lpm-insert (c/lpm-insert (c/lpm-insert t0 (net "10.0.0.0/8") 10) (net "10.20.0.0/16") 20)
+               (net "2001:db8::/32") 60))
+         (flat (c/lpm-compile-i64 t1 -1))
+         (a1 (ip "10.20.1.5"))
+         (a2 (ip "10.99.1.5"))
+         (a3 (ip "192.0.2.1"))
+         (a6 (ip "2001:db8::9"))
+         (a6m (ip "2001:db9::1")))
+    (->> fails
+      (check "cidr-parse-span-into! v4/v6/err" (and ok4 ok6 bad-ok))
+      (check "lpm-flat-lookup-v4 exact/parent/miss"
+        (and (fx= (c/lpm-flat-lookup-v4 flat (c/ipaddr-w0 a1)) 20)
+             (fx= (c/lpm-flat-lookup-v4 flat (c/ipaddr-w0 a2)) 10)
+             (fx= (c/lpm-flat-lookup-v4 flat (c/ipaddr-w0 a3)) -1)))
+      (check "lpm-flat-lookup-v6 hit/miss"
+        (and (fx= (c/lpm-flat-lookup-v6 flat (c/ipaddr-w0 a6) (c/ipaddr-w1 a6) (c/ipaddr-w2 a6) (c/ipaddr-w3 a6)) 60)
+             (fx= (c/lpm-flat-lookup-v6 flat (c/ipaddr-w0 a6m) (c/ipaddr-w1 a6m) (c/ipaddr-w2 a6m) (c/ipaddr-w3 a6m)) -1))))))
+
 ;; Return a unique success marker or all failing assertion labels to the runner.
 (def main () -> str
-  (let ((failures (->> nil (address-tests) (numeric-tests) (prefix-tests) (trie-tests) (policy-tests) (t12-type-tests))))
+  (let ((failures (->> nil (address-tests) (numeric-tests) (prefix-tests) (trie-tests) (policy-tests)
+                    (t12-type-tests) (flat-lpm-tests))))
     (if (null failures) "ALL_TESTS_PASSED" (string-join (reverse failures) "\n"))))

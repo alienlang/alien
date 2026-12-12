@@ -178,28 +178,12 @@
           (strbuf-push-byte! (strbuf-push-u16! o1# dr#) 10)))
        (t (strbuf-push-u16! o1# (fxor (fx+ dy# 48) (fxshl 10 8)))))))
 
-;; Strictly read-only byte-loop newline scan from p..n (fallback for non-standard line lengths).
-(def- scan-nl-byte ((s str) (p i64) (n i64)) -> i64
-  (cond
-    ((fx>= p n) n)
-    ((fx= (byte s p) 10) p)
-    (t (scan-nl-byte s (fx+ p 1) n))))
-
 ;; Iterate over all 200,000 RFC 3339 lines using zero-alloc inline datetime macros with hoisted strbuf writable proof.
 (def- work-datetime-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
   (if (fx>= i n)
     (strbuf-to-str out)
-    (let* ((p (fx+ i 20))
-           (eol
-             (cond
-               ((fx= (byte s i) 10) i)
-               ((fx< p n)
-                (cond ((fx= (byte s p) 10) p)
-                      ((and (fx< (fx+ p 4) n) (fx= (byte s (fx+ p 4)) 10)) (fx+ p 4))
-                      ((and (fx< (fx+ p 5) n) (fx= (byte s (fx+ p 5)) 10)) (fx+ p 5))
-                      ((and (fx< (fx+ p 9) n) (fx= (byte s (fx+ p 9)) 10)) (fx+ p 9))
-                      (t (scan-nl-byte s p n))))
-               (t (scan-nl-byte s i n)))))
+    (let* ((nl (bytes-find-byte s i 10))
+           (eol (if (fx< nl 0) n nl)))
       (if (fx= i eol)
         (work-datetime-loop s (fx+ eol 1) n out)
         (bind (epoch days pd) (dt/datetime-parse-span-packed-m s i eol)

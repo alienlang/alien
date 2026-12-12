@@ -238,8 +238,38 @@
               ((res/ok-p (dt/datetime-parse-span buf 10 5)) "span accepts inverted range")
               (t "")))))))))
 
+;; Exercises packed 23-bit civil date APIs, span-packed parser, and inline RFC 3339 append.
+(def- packed-api-cases () -> str
+  (let* ((pd (dt/date-pack 2024 2 29))
+         (bad-pd (dt/date-pack 2023 2 29))
+         (padd (dt/date-packed-add-months (dt/date-pack 2024 1 31) 1))
+         (psub (dt/date-packed-add-days pd 1))
+         (buf "xx2024-02-29T23:59:59+05:30yy"))
+    (bind (y m d) (dt/date-unpack pd)
+      (bind (dow doy) (dt/date-packed-dow-doy pd)
+        (bind (ep days ppd) (dt/datetime-parse-span-packed buf 2 27)
+          (bind (_ep2 _d2 bad-p) (dt/datetime-parse-span-packed "bad" 0 3)
+            (let* (((sb0 !strbuf) (dt/date-packed-append! (strbuf-new 32) pd))
+                   (s-pd (strbuf-to-str sb0))
+                   ((sb1 !strbuf) (dt/epoch-secs-append-rfc3339! (strbuf-new 32) ep -18000))
+                   (s-rfc (strbuf-to-str sb1))
+                   ((sb2 !strbuf) (dt/epoch-secs-append-rfc3339! (strbuf-push-str! (strbuf-new 32) "KEEP") ep 99999))
+                   (s-oob (strbuf-to-str sb2)))
+              (cond
+                ((not (and (fx= y 2024) (fx= m 2) (fx= d 29))) "date-unpack mismatch")
+                ((not (fx= bad-pd -1)) "date-pack accepted 2023-02-29")
+                ((not (fx= padd pd)) "date-packed-add-months clamp mismatch")
+                ((not (fx= psub (dt/date-pack 2024 3 1))) "date-packed-add-days mismatch")
+                ((not (and (fx= dow 4) (fx= doy 60))) "date-packed-dow-doy mismatch")
+                ((not (and (fx= ppd pd) (fx= days 19782) (fx= ep 1709231399))) "datetime-parse-span-packed mismatch")
+                ((not (fx= bad-p -1)) "datetime-parse-span-packed accepted bad input")
+                ((not (equal s-pd "2024-02-29")) "date-packed-append! mismatch")
+                ((not (equal s-rfc "2024-02-29T13:29:59-05:00")) "epoch-secs-append-rfc3339! mismatch")
+                ((not (equal s-oob "KEEP")) "epoch-secs-append-rfc3339! mutated out on invalid offset")
+                (t "")))))))))
+
 ;; Returns the runner's success marker or the first nonempty diagnostic.
 (def main () -> str
   (let ((msg (cat (calendar-cases) (calendar-cycle -719528) (codec-cases) (overflow-cases) (cron-cases)
-                  (span-append-cases))))
+                  (span-append-cases) (packed-api-cases))))
     (if (equal msg "") "ALL_TESTS_PASSED" (cat "FAIL: " msg))))
