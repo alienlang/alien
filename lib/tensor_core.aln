@@ -649,38 +649,49 @@
       (let ((d (gs-proj-dot 0.0 u e want c 0 m)))
         (gs-sweep u done want m (fx+ c 1) (gs-sub d u want c 0 m e)))))
 
-  ;; Orthogonalizes trial vector e against columns 0..done-1 of row-major U using 2-pass MGS for machine precision.
-  (def- gs-orth ((u !f64-vec) (done i64) (want i64) (m i64) (pass i64) (e !f64-vec) (j i64) (cand i64)
-                 (w f64-vec) (s f64-vec) (perm i64-vec) (tol f64) (smax f64)) -> f64-vec
+  ;; Orthogonalizes trial vector e against columns 0..done-1 of borrowed U using 2-pass MGS, returning (e1 norm).
+  (def- gs-orth-vec ((u &f64-vec) (done i64) (want i64) (m i64) (pass i64) (e !f64-vec)) -> (values f64-vec f64)
     (let* (((e1 !f64-vec) (gs-sweep u done want m 0 e))
            (nrm (f64sqrt (f64-vec-dot e1 e1))))
       (cond
-        ((not (f64> nrm 1.0e-7)) (complete-u-col u j want m (fx+ cand 1) w s perm tol smax))
-        ((and (fx= pass 0) (fx> done 0)) (gs-orth u done want m 1 e1 j cand w s perm tol smax))
-        (t (build-u-cols w s perm m want (fx+ j 1) tol smax (fill-u-col e1 0 (f64/ 1.0 nrm) j want 0 m u))))))
+        ((not (f64> nrm 1.0e-7)) (values e1 0.0))
+        ((and (fx= pass 0) (fx> done 0)) (gs-orth-vec u done want m 1 e1))
+        (t (values e1 nrm)))))
 
-  ;; Completes a zero or numerically rank-deficient column j of U with an orthogonal unit basis vector e_cand.
-  (def- complete-u-col ((u !f64-vec) (j i64) (want i64) (m i64) (cand i64)
-                        (w f64-vec) (s f64-vec) (perm i64-vec) (tol f64) (smax f64)) -> f64-vec
-    (if (fx>= cand m) (build-u-cols w s perm m want (fx+ j 1) tol smax u)
-      (gs-orth u j want m 0 (f64-vec-set (f64-vec-make m 0.0) cand 1.0) j cand w s perm tol smax)))
+  ;; Searches standard basis vectors e_cand for a unit direction orthogonal to columns 0..j-1 of borrowed U (pure self-tail).
+  (def- find-ortho-u-col ((u &f64-vec) (j i64) (want i64) (m i64) (cand i64)) -> (values f64-vec f64 bool)
+    (if (fx>= cand m)
+      (values (f64-vec-make 0 0.0) 0.0 nil)
+      (bind ((e1 f64-vec) (nrm f64)) (gs-orth-vec u j want m 0 (f64-vec-set (f64-vec-make m 0.0) cand 1.0))
+        (if (f64> nrm 1.0e-7)
+          (values e1 nrm t)
+          (find-ortho-u-col u j want m (fx+ cand 1))))))
 
   ;; Copies normalized column w[co..co+m) / sj into a fresh affine scratch vector for reorthogonalization.
   (def- norm-col-vec ((w f64-vec) (co i64) (inv-s f64) (i i64) (m i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i m) out
       (norm-col-vec w co inv-s (fx+ i 1) m (f64-vec-set out i (f64* (f64-vec-ref w (fx+ co i)) inv-s)))))
 
-  ;; Packs sorted, normalized left singular columns U (m x want), completing rank-deficient directions orthogonally.
+  ;; Packs sorted, normalized left singular columns U (m x want), completing rank-deficient directions orthogonally (pure self-tail).
   (def- build-u-cols ((w f64-vec) (s f64-vec) (perm i64-vec) (m i64) (want i64) (j i64)
                       (tol f64) (smax f64) (u !f64-vec)) -> f64-vec
     (if (fx>= j want) u
       (let* ((src (at perm j)) (sj (f64-vec-ref s src)))
         (cond
-          ((not (f64> sj tol)) (complete-u-col u j want m 0 w s perm tol smax))
+          ((not (f64> sj tol))
+           (bind ((e1 f64-vec) (nrm f64) (ok bool)) (find-ortho-u-col u j want m 0)
+             (build-u-cols w s perm m want (fx+ j 1) tol smax
+               (if ok (fill-u-col e1 0 (f64/ 1.0 nrm) j want 0 m u) u))))
           ((or (fx= j 0) (not (f64< sj (f64* 1.0e-7 smax))))
            (build-u-cols w s perm m want (fx+ j 1) tol smax (fill-u-col w (fx* src m) (f64/ 1.0 sj) j want 0 m u)))
-          (t (gs-orth u j want m 0 (norm-col-vec w (fx* src m) (f64/ 1.0 sj) 0 m (f64-vec-make m 0.0))
-               j -1 w s perm tol smax))))))
+          (t
+           (bind ((e1 f64-vec) (nrm f64))
+             (gs-orth-vec u j want m 0 (norm-col-vec w (fx* src m) (f64/ 1.0 sj) 0 m (f64-vec-make m 0.0)))
+             (if (f64> nrm 1.0e-7)
+               (build-u-cols w s perm m want (fx+ j 1) tol smax (fill-u-col e1 0 (f64/ 1.0 nrm) j want 0 m u))
+               (bind ((e2 f64-vec) (nrm2 f64) (ok bool)) (find-ortho-u-col u j want m 0)
+                 (build-u-cols w s perm m want (fx+ j 1) tol smax
+                   (if ok (fill-u-col e2 0 (f64/ 1.0 nrm2) j want 0 m u) u))))))))))
 
   ;; Packs sorted singular values rescaled back by sf2, sf3 and sorted rows of V^T (n x n).
   (def- pack-sv-vt ((s f64-vec) (v f64-vec) (perm i64-vec) (sf2 f64) (sf3 f64) (n i64) (j i64)
