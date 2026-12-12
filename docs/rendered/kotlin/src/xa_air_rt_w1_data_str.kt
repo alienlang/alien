@@ -8005,7 +8005,7 @@ fun xaAirRtW1dStrbufFreezeRoutines(): Any? {
             listOf(
                 "let*",
                 listOf(
-                    listOf("p", "i64", listOf("call", "rt_alloc", "size")),
+                    listOf("p", "i64", listOf("call", "rt_w1s_pfree_large_alloc", "size")),
                     listOf("pp", "ptr", listOf("i64->ptr", "p"))
                 ),
                 listOf("store", "i64", "pp", 0L, listOf("or", listOf("shl", "size", 8L), 208L)),

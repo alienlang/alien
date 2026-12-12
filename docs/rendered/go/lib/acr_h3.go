@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 162 fns, 16 structs | 59 effectful]
+// [Alien pure view (go) | 167 fns, 16 structs | 62 effectful]
 // effects: spawn=9
 package acr_h3
 
@@ -2754,6 +2754,40 @@ func probeOwnerLoop(delayMs int64, n int64) bool {
 	}
 }
 
+// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// local
+// !caps: !actors
+func __acr_rt_pid_alive[M any](p AlPid[M]) bool {
+	_s := self()
+	if alEq(p, _s) {
+		return true
+	} else {
+		return pidp(p)
+	}
+}
+
+// Clamp a non-negative timeout in ms to [0, 86400000] so ms->ns conversion never overflows 61-bit fixnums.
+// local
+func h3ClampMs(ms int64) int64 {
+	if (ms <= 0) {
+		return 0
+	} else if (ms > 86400000) {
+		return 86400000
+	} else {
+		return ms
+	}
+}
+
+// Clamp a positive microsecond deadline to [1, 86400000000] so us->ns conversion never overflows 61-bit fixnums.
+// local
+func h3ClampUs(us int64) int64 {
+	if (us > 86400000000) {
+		return 86400000000
+	} else {
+		return us
+	}
+}
+
 // Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
 // every field section after delay-ms, under a deadline dl-us microseconds from now (0 for none); returns
 // (Result H3Response sym . decodes answered), matching finish-response's 'timeout vs 'invalid-response classification.
@@ -2765,7 +2799,7 @@ func h3QpackParseProbe(wire string, delayMs int64, dlUs int64) struct{ Head res.
 		},
 		nil,
 	)
-	dl := func() any { if (dlUs <= 0) { return 0 }; return alWrap((sysTimeNs() + alWrap((dlUs * 1000)))) }()
+	dl := func() any { if (dlUs <= 0) { return 0 }; return alWrap((sysTimeNs() + alWrap((h3ClampUs(dlUs) * 1000)))) }()
 	parsed := parseMessageOpt(wire, 0, owner, true, true, dl)
 	code := h3parsedCode(parsed)
 	pr := parsedResponse(parsed, nil)
@@ -4073,75 +4107,171 @@ func acrH3ClientWithAuthority(cl H3Client, authority string) H3Client {
 	return h3clientWithHost(cl, authority)
 }
 
-// Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.
-// !caps: (!io !actors)
-func acrH3QpackStats(cl H3Client) struct{ Head int64; Tail int64 } {
-	tag := sysTimeNs()
-	send(h3clientCtl(cl), H3QpackStats{Reply: self(), Tag: tag})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
-		return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
-	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(H3Pair); ok {
-			tg := __xar_v.Tag
-			_ = tg
-			a := __xar_v.A
-			_ = a
-			b := __xar_v.B
-			_ = b
-			if (tg == tag) {
-				return struct{ Head int64; Tail int64 }{Head: a, Tail: b}
-			}
+// Wait up to rem-ms for H3Pair(tag) from ctl, fast-failing if ctl exits (zero leaked monitors).
+// local
+// !caps: !actors
+func h3AwaitPair(ctl AlPid[H3Ctl], tag int64, slice int64, rem int64) struct{ Head int64; Tail int64 } {
+	w := func() any {
+		if (rem <= 0) {
+			return 0
+		} else if (rem < slice) {
+			return rem
+		} else {
+			return slice
 		}
-		panic("non-exhaustive")
+	}()
+	got := func() any {
+		__xar_msg := alRecvTimeout(w) // recv-match
+		if __xar_msg == nil {
+			return alCons(nil, alCons(0, 0))
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(H3Pair); ok {
+				tg := __xar_v.Tag
+				_ = tg
+				a := __xar_v.A
+				_ = a
+				b := __xar_v.B
+				_ = b
+				if (tg == tag) {
+					return alCons(true, alCons(a, b))
+				}
+			}
+			return nil
+		}
+	}()
+	if alTruthy(alHead(got)) {
+		return alTail(got)
+	} else if (alWrap((rem - w)) <= 0) {
+		return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+	} else if alTruthy(__acr_rt_pid_alive(ctl)) {
+		return h3AwaitPair(
+			ctl,
+			tag,
+			func() any { if (slice < 250) { return alWrap((slice * 2)) }; return 500 }(),
+			alWrap((rem - w)),
+		)
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(H3Pair); ok {
+				tg := __xar_v.Tag
+				_ = tg
+				a := __xar_v.A
+				_ = a
+				b := __xar_v.B
+				_ = b
+				if (tg == tag) {
+					return struct{ Head int64; Tail int64 }{Head: a, Tail: b}
+				}
+			}
+			panic("non-exhaustive")
+		}
 	}
 }
 
-// GOAWAY stream id received from the server, or -1 when none arrived yet.
+// Wait up to rem-ms for H3Ok(tag) from ctl, fast-failing if ctl exits (zero leaked monitors).
+// local
+// !caps: !actors
+func h3AwaitOk(ctl AlPid[H3Ctl], tag int64, slice int64, rem int64) int64 {
+	w := func() any {
+		if (rem <= 0) {
+			return 0
+		} else if (rem < slice) {
+			return rem
+		} else {
+			return slice
+		}
+	}()
+	got := func() any {
+		__xar_msg := alRecvTimeout(w) // recv-match
+		if __xar_msg == nil {
+			return alCons(nil, -1)
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(H3Ok); ok {
+				tg := __xar_v.Tag
+				_ = tg
+				v := __xar_v.V
+				_ = v
+				if (tg == tag) {
+					return alCons(true, v)
+				}
+			}
+			return nil
+		}
+	}()
+	if alTruthy(alHead(got)) {
+		return alTail(got)
+	} else if (alWrap((rem - w)) <= 0) {
+		return -1
+	} else if alTruthy(__acr_rt_pid_alive(ctl)) {
+		return h3AwaitOk(
+			ctl,
+			tag,
+			func() any { if (slice < 250) { return alWrap((slice * 2)) }; return 500 }(),
+			alWrap((rem - w)),
+		)
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return -1
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(H3Ok); ok {
+				tg := __xar_v.Tag
+				_ = tg
+				v := __xar_v.V
+				_ = v
+				if (tg == tag) {
+					return v
+				}
+			}
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection (fast-fails if closed).
+// !caps: (!io !actors)
+func acrH3QpackStats(cl H3Client) struct{ Head int64; Tail int64 } {
+	ctl := h3clientCtl(cl)
+	if (!alTruthy(__acr_rt_pid_alive(ctl))) {
+		return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+	} else {
+		tag := sysTimeNs()
+		send(ctl, H3QpackStats{Reply: self(), Tag: tag})
+		return h3AwaitPair(ctl, tag, 25, 5000)
+	}
+}
+
+// GOAWAY stream id received from the server, or -1 when none arrived yet or the client is closed.
 // !caps: (!io !actors)
 func acrH3Goaway(cl H3Client) int64 {
-	tag := sysTimeNs()
-	send(h3clientCtl(cl), H3Query{Reply: self(), Tag: tag})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
+	ctl := h3clientCtl(cl)
+	if (!alTruthy(__acr_rt_pid_alive(ctl))) {
 		return -1
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(H3Ok); ok {
-			tg := __xar_v.Tag
-			_ = tg
-			v := __xar_v.V
-			_ = v
-			if (tg == tag) {
-				return v
-			}
-		}
-		panic("non-exhaustive")
+		tag := sysTimeNs()
+		send(ctl, H3Query{Reply: self(), Tag: tag})
+		return h3AwaitOk(ctl, tag, 25, 5000)
 	}
 }
 
 // Diagnostic hook: 1 while the client helper still polls the QUIC connection for peer streams, 0
-// once it noticed the connection is gone, -1 when the helper does not answer.
+// once it noticed the connection is gone, -1 when the helper does not answer or is closed.
 // !caps: (!io !actors)
 func acrH3ClientPolling(cl H3Client) int64 {
-	tag := sysTimeNs()
-	send(h3clientCtl(cl), H3Polling{Reply: self(), Tag: tag})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
+	ctl := h3clientCtl(cl)
+	if (!alTruthy(__acr_rt_pid_alive(ctl))) {
 		return -1
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(H3Ok); ok {
-			tg := __xar_v.Tag
-			_ = tg
-			v := __xar_v.V
-			_ = v
-			if (tg == tag) {
-				return v
-			}
-		}
-		panic("non-exhaustive")
+		tag := sysTimeNs()
+		send(ctl, H3Polling{Reply: self(), Tag: tag})
+		return h3AwaitOk(ctl, tag, 25, 5000)
 	}
 }
 
@@ -4181,11 +4311,12 @@ func acrH3RequestCapResult(cl H3Client, method string, path string, headers []st
 	}
 	tail := func() any { if (alLen(body) > 0) { return []any{alCons("content-length", alStr(alLen(body)))} }; return nil }()
 	fields := func() any { if (headers == nil) { return func() any { if (tail == nil) { return base }; return append(base, tail) }() }; return append(base, userHeaders(lowerHeaders(headers, nil), nil), tail) }()
-	deadline := alWrap((sysTimeNs() + alWrap((tmo * 1000000))))
+	tmoC := h3ClampMs(tmo)
+	deadline := alWrap((sysTimeNs() + alWrap((tmoC * 1000000))))
 	sc0 := makeH3scan(-1, 0, 0, "", ignorableFrameLimit(), 0, 0)
 	if (!alTruthy(qon)) {
 		wire := h3EncodeFrames(alCons(H3Headers{Block: qpackEncodeFieldSection(fields)}, dataFrames(body, 0, nil)))
-		r0 := q.quicStreamRpc(c, wire, tmo)
+		r0 := q.quicStreamRpc(c, wire, tmoC)
 		if (r0 == nil) {
 			return res.err(alSym("transport"))
 		} else {
@@ -4270,14 +4401,16 @@ func finishResponse(cl H3Client, sid int64, rr struct{ Head AlSym; Tail string }
 	}
 }
 
-// Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR.
+// Close the client: GOAWAY on the control stream, stop the helper (consuming its DOWN), then close QUIC.
 // !caps: (!io !actors)
 func acrH3Close(cl H3Client) bool {
 	c := h3clientConn(cl)
-	tag := sysTimeNs()
-	q.quicStreamSend(c, h3clientCtlSid(cl), h3EncodeFrame(H3Goaway{Id: 0}), nil)
-	send(h3clientCtl(cl), H3Stop{Reply: self(), Tag: tag})
-	{
+	ctl := h3clientCtl(cl)
+	if alTruthy(__acr_rt_pid_alive(ctl)) {
+		tag := sysTimeNs()
+		q.quicStreamSend(c, h3clientCtlSid(cl), h3EncodeFrame(H3Goaway{Id: 0}), nil)
+		monitor(ctl)
+		send(ctl, H3Stop{Reply: self(), Tag: tag})
 		__xar_msg := alRecvTimeout(2000) // recv-match
 		if __xar_msg == nil {
 			_ = nil
@@ -4287,6 +4420,31 @@ func acrH3Close(cl H3Client) bool {
 				func() bool { tg := __xar_m.(H3Ok).Tag; _ = tg; return (tg == tag) }()) {
 				tg := __xar_m.(H3Ok).Tag
 				_ = tg
+				{
+					__xar_msg_2 := alRecvTimeout(2000) // recv-match
+					if __xar_msg_2 == nil {
+						_ = nil
+					} else {
+						__xar_m_2 := alAt(__xar_msg_2, 1)
+						if ((alIsPair(__xar_m_2) &&
+								(alHead(__xar_m_2) == alSym("down")) &&
+								(alIsPair(alTail(__xar_m_2)) &&
+									(alIsPair(alTail(alTail(__xar_m_2))) && (alTail(alTail(alTail(__xar_m_2))) == nil)))) &&
+							func() bool { p := alHead(alTail(__xar_m_2)); _ = p; return alEqual(p, ctl) }()) {
+							p := alHead(alTail(__xar_m_2))
+							_ = p
+							_ = true
+						}
+					}
+				}
+				_ = true
+			} else if ((alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("down")) &&
+					(alIsPair(alTail(__xar_m)) &&
+						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) &&
+				func() bool { p := alHead(alTail(__xar_m)); _ = p; return alEqual(p, ctl) }()) {
+				p := alHead(alTail(__xar_m))
+				_ = p
 				_ = true
 			}
 		}

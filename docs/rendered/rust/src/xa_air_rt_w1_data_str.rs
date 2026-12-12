@@ -9882,7 +9882,7 @@ pub fn xa_air_rt_w1d_strbuf_freeze_routines() -> Val {
             vec![
                 sym("let*"),
                 vec![
-                    vec![sym("p"), sym("i64"), vec![sym("call"), "rt_alloc", sym("size")]],
+                    vec![sym("p"), sym("i64"), vec![sym("call"), "rt_w1s_pfree_large_alloc", sym("size")]],
                     vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), sym("p")]]
                 ],
                 vec![sym("store"), sym("i64"), sym("pp"), 0, vec![sym("or"), vec![sym("shl"), sym("size"), 8], 208]],

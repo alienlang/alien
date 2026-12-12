@@ -4590,13 +4590,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Apply sound whole-module constant-fixnum entry facts to non-escaping `mod-local` AIR-H functions in `pfns`
 /// BEFORE H-to-L + Loop BCE so `xa-air-opt-loop-b0-lp` folds `lv_b0` to `(imm-i (* k 8))` on the first pass.
 /// When block 0 is a loop header, prepends `ptwc_pre0` materializing `(h.const (i k))` so backedges stay un-narrowed.
-[[nodiscard]] AlVal xa_air_pwf_ptw_apply_cargs(auto fns, auto esc, auto cam, auto acc) {
+[[nodiscard]] AlVal xa_air_pwf_ptw_apply_cargs(auto fns, auto esc, auto cam, auto wtbl, auto acc) {
   if (al_is_null(fns)) {
     return al_reverse(acc);
   } else {
     const auto fn = al_head(fns);
     const auto nm = xa_air_fn_name(fn);
-    const auto blks = al_if((!(al_has(esc, nm))), [&]() { return xa_air_fn_blocks(fn); }, [&]() { return nullptr; });
+    const auto wp_pin = al_and(
+      (!al_is_null(wtbl)),
+      [&]() -> AlVal {
+        return [&]() -> AlVal {
+          const auto we = xa_sb_get_val(nm, wtbl);
+          return ((!al_is_null(we)) && al_is_str(al_at_c<1>(we)));
+        }();
+      }
+    );
+    const auto blks = al_if((al_has(esc, nm) || al_truthy(wp_pin)), [&]() { return nullptr; }, [&]() { return xa_air_fn_blocks(fn); });
     const auto nb = (al_is_vec(blks) ? al_len(blks) : int64_t{0});
     const auto ok = al_and(
       (nb >= int64_t{1}),
@@ -4616,14 +4625,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     );
     if (!al_truthy(ok)) {
-      return xa_air_pwf_ptw_apply_cargs(al_tail(fns), esc, cam, al_cons(fn, acc));
+      return xa_air_pwf_ptw_apply_cargs(al_tail(fns), esc, cam, wtbl, al_cons(fn, acc));
     } else {
       const auto b0 = al_at_c<0>(blks);
       const auto b0n = xa_air_blk_name(b0);
       if (!(al_truthy(xa_air_pwf_ptw_b0_reentered_p(blks, int64_t{0}, nb, b0n)))) {
         const auto pr = xa_air_pwf_ptw_tag_cparams(xa_air_blk_params(b0), int64_t{0}, nm, cam, nullptr, nullptr);
         if (!al_truthy(al_tail(pr))) {
-          return xa_air_pwf_ptw_apply_cargs(al_tail(fns), esc, cam, al_cons(fn, acc));
+          return xa_air_pwf_ptw_apply_cargs(al_tail(fns), esc, cam, wtbl, al_cons(fn, acc));
         } else {
           const auto nb0 = xa_air_mk_blk(
             xa_air_blk_id(b0),
@@ -4650,6 +4659,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             al_tail(fns),
             esc,
             cam,
+            wtbl,
             al_cons(xa_air_opt_rebuild_fn(fn1, nblks), acc)
           );
         }
@@ -4665,7 +4675,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           nullptr
         );
         if (!(al_truthy(al_nth(int64_t{3}, cp)))) {
-          return xa_air_pwf_ptw_apply_cargs(al_tail(fns), esc, cam, al_cons(fn, acc));
+          return xa_air_pwf_ptw_apply_cargs(al_tail(fns), esc, cam, wtbl, al_cons(fn, acc));
         } else {
           const auto pre = xa_air_mk_blk(
             int64_t{0},
@@ -4697,6 +4707,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             al_tail(fns),
             esc,
             cam,
+            wtbl,
             al_cons(xa_air_opt_rebuild_fn(fn1, nblks), acc)
           );
         }
@@ -4907,7 +4918,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     } else {
       const auto pt = xa_air_pwf_ptw_part(hfuncs, sel, nullptr, nullptr);
       const auto ca = xa_air_pwf_ptw_scan_cargs(hfuncs, AlMap{}, AlMap{});
-      const auto pfns = xa_air_pwf_ptw_apply_cargs(al_head(pt), al_head(ca), al_tail(ca), nullptr);
+      const auto pfns = xa_air_pwf_ptw_apply_cargs(
+        al_head(pt),
+        al_head(ca),
+        al_tail(ca),
+        xa_air_wproof_tbl(data_kinds),
+        nullptr
+      );
       const auto tg = xa_air_opt_par_tag_all(pfns, int64_t{0}, nullptr, int64_t{0});
       const auto pre = [&]() -> AlVal {
         if ((al_nth(int64_t{1}, tg) < int64_t{16}) || (al_nth(int64_t{2}, tg) < int64_t{200})) {

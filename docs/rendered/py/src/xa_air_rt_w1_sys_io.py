@@ -949,77 +949,7 @@ def xa_air_rt_w1s_os_io_routines_part_01():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [[sym("nsz"), sym("i64"), [sym("tc-load"), sym("nursery-size")]]],
-                [
-                    sym("if"),
-                    [
-                        sym("or"),
-                        [sym("u<"), sym("sz"), 65536],
-                        [sym("u<"), sym("nsz"), 4194304],
-                        [sym("u>"), sym("sz"), sym("nsz")],
-                        [sym("!="), [sym("tc-load"), sym("sandbox")], 0],
-                        [sym("!="), [sym("tc-load"), sym("arena-depth")], 0],
-                        [sym("!="), [sym("tc-load"), sym("gc-major-cnt")], 0],
-                        [sym("!="), [sym("tc-load"), sym("old-alt-start")], 0],
-                        [sym("=="), [sym("call"), "rt_w1s_ring_ok", [sym("tc-load"), sym("nursery-start")]], 0]
-                    ],
-                    [sym("tailcall"), "rt_alloc", sym("sz")]
-                ],
-                [
-                    sym("if"),
-                    [sym("=="), [sym("tc-load"), sym("old-start")], 0],
-                    [
-                        sym("let"),
-                        [
-                            [
-                                sym("isz"),
-                                sym("i64"),
-                                [sym("if"), [sym("u<="), sym("nsz"), 33554432], [sym("shl"), sym("nsz"), 1], 67108864]
-                            ]
-                        ],
-                        [
-                            sym("if"),
-                            [sym("=="), [sym("call"), "rt_w1s_old_try_init", sym("isz")], 0],
-                            [sym("tailcall"), "rt_alloc", sym("sz")]
-                        ]
-                    ]
-                ],
-                [
-                    sym("let*"),
-                    [
-                        [sym("ob"), sym("i64"), [sym("tc-load"), sym("old-bump")]],
-                        [sym("next"), sym("i64"), [sym("+"), sym("ob"), sym("sz")]],
-                        [
-                            sym("budget"),
-                            sym("i64"),
-                            [
-                                sym("if"),
-                                [sym("u<="), sym("nsz"), 33554432],
-                                [sym("+"), sym("nsz"), [sym("shr"), sym("nsz"), 1]],
-                                50331648
-                            ]
-                        ]
-                    ],
-                    [
-                        sym("if"),
-                        [
-                            sym("or"),
-                            [sym("u>"), [sym("-"), sym("next"), [sym("tc-load"), sym("old-start")]], sym("budget")],
-                            [sym("u>"), sym("next"), [sym("tc-load"), sym("old-end")]]
-                        ],
-                        [sym("tailcall"), "rt_alloc", sym("sz")]
-                    ],
-                    [sym("tc-store"), sym("old-bump"), sym("next")],
-                    [
-                        sym("tc-store"),
-                        sym("gc-bytes-alloc"),
-                        [sym("+"), [sym("tc-load"), sym("gc-bytes-alloc")], sym("sz")]
-                    ],
-                    [sym("ret"), sym("ob")]
-                ]
-            ]
+            [sym("tailcall"), "rt_w1s_pfree_large_alloc", sym("sz")]
         ],
         [
             sym("routine"),

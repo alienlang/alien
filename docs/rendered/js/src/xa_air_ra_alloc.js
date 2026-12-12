@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 255 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1161,14 +1161,15 @@ function xaAirRaAllocSlot(actHeap, freeHeap, nextIdx, s, e) {
 
 /**
  * Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
- * (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
+ * (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
+ * in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
  */
 // local
 function xaAirRaSpillCcKey(iv, allowGcP) {
   const rk = xaAirRaRepKind(al_vec_ref(iv, 1n));
   if ((al_eq(rk, sym("simd")) || (al_len(iv) < 6n))) {
     return null;
-  } else if ((al_truthy(al_vec_ref(iv, 4n)) || al_eq(xaAirRaIvXp(iv), sym("csp")))) {
+  } else if ((al_truthy(allowGcP) && (al_truthy(al_vec_ref(iv, 4n)) || al_eq(xaAirRaIvXp(iv), sym("csp"))))) {
     return null;
   } else {
     return cons(xaAirRaIvClass(iv), ((al_truthy(allowGcP) && al_eq(rk, sym("val"))) ? sym("gc") : sym("raw")));
@@ -1330,7 +1331,7 @@ function xaAirRaWBlks(ord, blks, dv, wm) {
     const bw = xaAirRaWBlkBw(blk, bid, dv);
     const minsts = al_vec_ref(blk, 4n);
     const __th_1 = wm;
-    const __th_2 = xaAirRaWVids(al_vec_ref(blk, 3n), bw, __th_1);
+    const __th_2 = xaAirRaWVids(al_vec_ref(blk, 3n), ((bw >= 100n) ? al_wrap((bw * 4n)) : bw), __th_1);
     const __th_3 = xaAirRaWInsts(minsts, 0n, al_len(minsts), bw, __th_2);
     const __th_4 = xaAirRaWEcs(al_vec_ref(blk, 6n), bw, __th_3);
     return xaAirRaWBlks(tail(ord), blks, dv, __th_4);
@@ -1424,7 +1425,7 @@ function xaAirRaWvBlks(ord, blks, dv, wm) {
     const blk = al_vec_ref(blks, bid);
     const bw = xaAirRaWBlkBw(blk, bid, dv);
     const minsts = al_vec_ref(blk, 4n);
-    return xaAirRaWvBlks(tail(ord), blks, dv, xaAirRaWvEcs(al_vec_ref(blk, 6n), bw, xaAirRaWvInsts(minsts, 0n, al_len(minsts), bw, xaAirRaWvVids(al_vec_ref(blk, 3n), bw, wm))));
+    return xaAirRaWvBlks(tail(ord), blks, dv, xaAirRaWvEcs(al_vec_ref(blk, 6n), bw, xaAirRaWvInsts(minsts, 0n, al_len(minsts), bw, xaAirRaWvVids(al_vec_ref(blk, 3n), ((bw >= 100n) ? al_wrap((bw * 4n)) : bw), wm))));
   }
 }
 
@@ -1449,17 +1450,40 @@ function xaAirRaWDenseLen(vregs, i, n, hi) {
   }
 }
 
-/**
- * Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction (natural-loop depths,
- * xa-air-ra-loop-depths): a dense vid-indexed vector when the vreg ids of `vregs` allow it (the normal case), else a map.
- */
+/** Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs. */
+// local
+/** @param {bigint} i @param {bigint} n @param {bigint[]} wm @unique wm: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaWvDepriPwf(vregs, i, n, wm) {
+  if ((i >= n)) {
+    return wm;
+  } else {
+    const vr = al_vec_ref(vregs, i);
+    const vid = al_vec_ref(vr, 0n);
+    const nm = al_vec_ref(vr, 1n);
+    return xaAirRaWvDepriPwf(vregs, al_wrap((i + 1n)), n, (
+      (stringp(nm) &&
+        (al_len(nm) >= 4n) &&
+        al_truthy(stringEqAt(nm, 0n, "pwf_")) &&
+        numberp(vid) &&
+        (vid >= 0n) &&
+        (vid < al_len(wm)))
+        ? (() => {
+          const cur = al_vec_ref(wm, vid);
+          return i64VecSet(wm, vid, ((cur > 8n) ? (cur >> 3n) : ((cur > 0n) ? 1n : 0n)));
+        })()
+        : wm
+    ));
+  }
+}
+
+/** Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map). */
 function xaAirRaComputeWeights(order, blks, vregs) {
   const dv = xaAirRaLoopDepths(order, blks);
   const n = (vecp(vregs) ? xaAirRaWDenseLen(vregs, 0n, al_len(vregs), 0n) : -1n);
   if ((n < 0n)) {
     return xaAirRaWBlks(order, blks, dv, new Map());
   } else {
-    return xaAirRaWvBlks(order, blks, dv, new Array(al_idx(n)).fill(0n));
+    return xaAirRaWvDepriPwf(vregs, 0n, al_len(vregs), xaAirRaWvBlks(order, blks, dv, new Array(al_idx(n)).fill(0n)));
   }
 }
 

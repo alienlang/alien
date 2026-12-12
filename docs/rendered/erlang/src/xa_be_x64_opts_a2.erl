@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 150 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 167 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/7, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan_ex/4, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_drop_noop_tmpsave/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/4, xa_be_x64_pp_const_ret_p/4, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/4, xa_be_x64_emit_pool_v16_load/5, xa_be_x64_emit_f64_bits_xmm/3, xa_be_x64_load_op_xmm_pooled/8, xa_be_x64_lv_dup_cold_load/3, xa_be_x64_lv_local_slot_dead_p/2, xa_be_x64_lv_local_slots/2, xa_be_x64_lv_elim_emg_sc/8, xa_be_x64_lv_fold_imm_alu/10, xa_be_x64_lv_fold_sext_store/10, xa_be_x64_lv_unscale_narrow/8, xa_be_x64_lv_fold_shl_dist/8, xa_be_x64_lv_fold_mov_rmw_st/10, xa_be_x64_lv_rw_setcc_extra/9, xa_be_x64_lv_sink_setcc_cold/4, xa_be_x64_lv_rw_extra/13]).
 
@@ -895,7 +895,455 @@ xa_be_x64_dss_filter(Xs, GcFloor, SafeSlotMin, UsedM, Acc) ->
             end
     end.
 
-%% Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`) with zero reads.
+%% Collect `nhr` `r12`/`r13` pinned save slots from op `20` (`push-i 0x5A5A5A..`) so intra-block DSE never drops them.
+% local
+xa_be_x64_dss_pin_scan(Xs, PinM) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> PinM;
+        false ->
+            Ins = al_car(Xs),
+            xa_be_x64_dss_pin_scan(
+                al_cdr(Xs),
+                case (al_car(Ins) =:= 20) of
+                    true -> xa_be_x64_dss_nhr_mark(al_nth(1, Ins), PinM);
+                    false -> PinM
+                end
+            )
+    end.
+
+%% Remove slots in `[off .. off + n - 8]` from `dead-m` (an intervening load of any slot in the span keeps earlier stores live).
+% local
+xa_be_x64_dss_del_span(Off, N, DeadM) ->
+    case (N =< 0) of
+        true -> DeadM;
+        false ->
+            xa_be_x64_dss_del_span(
+                al_wrap((Off + 8)),
+                al_wrap((N - 8)),
+                case maps:is_key(Off, DeadM) of
+                    true -> maps:remove(Off, DeadM);
+                    false -> DeadM
+                end
+            )
+    end.
+
+%% Backward straight-line intra-block DSE over safe non-GC spill slots `[safe-slot-min, gc-floor)` (caller already
+%% verified via `xa-be-x64-dss-scan-ex` != `'bail` that no `rbp` address escapes or unaligned negative-rbp access exists).
+%% Resets `dead-m` at every control-flow/call/trap/div boundary and excludes `pin-m` (`nhr` trap-reload slots).
+% local
+xa_be_x64_dss_intra_rev(Rxs, GcFloor, SafeSlotMin, PinM, DeadM, Acc, Chg) ->
+    case (Rxs =:= nil orelse Rxs =:= []) of
+        true -> al_cons(Acc, Chg);
+        false ->
+            Ins = al_car(Rxs),
+            Op = al_car(Ins),
+            Rest = al_cdr(Rxs),
+            case Op of
+                AlCase_1 when AlCase_1 =:= 3; AlCase_1 =:= 142 -> case (al_nth(1, Ins) =:= 5) of
+                    true ->
+                        Off = al_nth(2, Ins),
+                        case ((Off < GcFloor) andalso (Off >= SafeSlotMin) andalso (not maps:is_key(Off, PinM))) of
+                            true ->
+                                case maps:is_key(Off, DeadM) of
+                                    true -> xa_be_x64_dss_intra_rev(Rest, GcFloor, SafeSlotMin, PinM, DeadM, Acc, true);
+                                    false ->
+                                        xa_be_x64_dss_intra_rev(
+                                            Rest,
+                                            GcFloor,
+                                            SafeSlotMin,
+                                            PinM,
+                                            al_put(DeadM, Off, true),
+                                            al_cons(Ins, Acc),
+                                            Chg
+                                        )
+                                end;
+                            false -> xa_be_x64_dss_intra_rev(Rest, GcFloor, SafeSlotMin, PinM, DeadM, al_cons(Ins, Acc), Chg)
+                        end;
+                    false -> xa_be_x64_dss_intra_rev(Rest, GcFloor, SafeSlotMin, PinM, DeadM, al_cons(Ins, Acc), Chg)
+                end;
+                AlCase_2 when AlCase_2 =:= 2; AlCase_2 =:= 38; AlCase_2 =:= 135; AlCase_2 =:= 143; AlCase_2 =:= 245; AlCase_2 =:= 95; AlCase_2 =:= 114 -> D1 = case ((al_nth(2, Ins) =:= 5) andalso maps:is_key(al_nth(3, Ins), DeadM)) of
+                    true -> maps:remove(al_nth(3, Ins), DeadM);
+                    false -> DeadM
+                end,
+                xa_be_x64_dss_intra_rev(Rest, GcFloor, SafeSlotMin, PinM, D1, al_cons(Ins, Acc), Chg);
+                AlCase_3 when AlCase_3 =:= 81; AlCase_3 =:= 97; AlCase_3 =:= 111; AlCase_3 =:= 126; AlCase_3 =:= 134; AlCase_3 =:= 171 -> D1_1 = case (al_nth(2, Ins) =:= 5) of
+                    true -> xa_be_x64_dss_del_span(al_nth(3, Ins), 16, DeadM);
+                    false -> DeadM
+                end,
+                xa_be_x64_dss_intra_rev(Rest, GcFloor, SafeSlotMin, PinM, D1_1, al_cons(Ins, Acc), Chg);
+                AlCase_4 when AlCase_4 =:= 106; AlCase_4 =:= 121; AlCase_4 =:= 127 -> D1_2 = case (al_nth(2, Ins) =:= 5) of
+                    true -> xa_be_x64_dss_del_span(al_nth(3, Ins), 32, DeadM);
+                    false -> DeadM
+                end,
+                xa_be_x64_dss_intra_rev(Rest, GcFloor, SafeSlotMin, PinM, D1_2, al_cons(Ins, Acc), Chg);
+                AlCase_5 when AlCase_5 =:= 98; AlCase_5 =:= 151 -> D1_3 = case (al_nth(1, Ins) =:= 5) of
+                    true -> xa_be_x64_dss_del_span(al_nth(2, Ins), 16, DeadM);
+                    false -> DeadM
+                end,
+                xa_be_x64_dss_intra_rev(Rest, GcFloor, SafeSlotMin, PinM, D1_3, al_cons(Ins, Acc), Chg);
+                AlCase_6 when AlCase_6 =:= 107; AlCase_6 =:= 122; AlCase_6 =:= 128 -> D1_4 = case (al_nth(1, Ins) =:= 5) of
+                    true -> xa_be_x64_dss_del_span(al_nth(2, Ins), 32, DeadM);
+                    false -> DeadM
+                end,
+                xa_be_x64_dss_intra_rev(Rest, GcFloor, SafeSlotMin, PinM, D1_4, al_cons(Ins, Acc), Chg);
+                AlCase_7 when AlCase_7 =:= 39; AlCase_7 =:= 136; AlCase_7 =:= 144; AlCase_7 =:= 96; AlCase_7 =:= 115 -> D1_5 = case ((al_nth(1, Ins) =:= 5) andalso maps:is_key(al_nth(2, Ins), DeadM)) of
+                    true -> maps:remove(al_nth(2, Ins), DeadM);
+                    false -> DeadM
+                end,
+                xa_be_x64_dss_intra_rev(Rest, GcFloor, SafeSlotMin, PinM, D1_5, al_cons(Ins, Acc), Chg);
+                AlCase_8 when AlCase_8 =:= 0; AlCase_8 =:= 5; AlCase_8 =:= 6; AlCase_8 =:= 7; AlCase_8 =:= 8; AlCase_8 =:= 9; AlCase_8 =:= 20; AlCase_8 =:= 21; AlCase_8 =:= 51; AlCase_8 =:= 59; AlCase_8 =:= 60; AlCase_8 =:= 63; AlCase_8 =:= 64; AlCase_8 =:= 65; AlCase_8 =:= 66; AlCase_8 =:= 67; AlCase_8 =:= 68; AlCase_8 =:= 72; AlCase_8 =:= 73; AlCase_8 =:= 74; AlCase_8 =:= 75; AlCase_8 =:= 186; AlCase_8 =:= 191; AlCase_8 =:= 238 -> xa_be_x64_dss_intra_rev(
+                    Rest,
+                    GcFloor,
+                    SafeSlotMin,
+                    PinM,
+                    case (al_len(DeadM) =:= 0) of
+                        true -> DeadM;
+                        false -> #{}
+                    end,
+                    al_cons(Ins, Acc),
+                    Chg
+                );
+                _ -> xa_be_x64_dss_intra_rev(Rest, GcFloor, SafeSlotMin, PinM, DeadM, al_cons(Ins, Acc), Chg)
+            end
+    end.
+
+%% Assigns bit indices `0..k-1` (`k <= 58`, strictly within signed 61-bit fixnum) to all safe, non-pinned, read spill slots.
+% local
+xa_be_x64_dss_slot_bits(Ks, GcFloor, SafeSlotMin, PinM, Idx, M) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> al_cons(Idx, M);
+        false -> case (Idx >= 58) of
+            true -> al_cons(-1, M);
+            false -> Off = al_car(Ks),
+            case ((Off < GcFloor) andalso (Off >= SafeSlotMin) andalso (not maps:is_key(Off, PinM))) of
+                true ->
+                    xa_be_x64_dss_slot_bits(
+                        al_cdr(Ks),
+                        GcFloor,
+                        SafeSlotMin,
+                        PinM,
+                        al_wrap((Idx + 1)),
+                        al_put(M, Off, Idx)
+                    );
+                false -> xa_be_x64_dss_slot_bits(al_cdr(Ks), GcFloor, SafeSlotMin, PinM, Idx, M)
+            end
+        end
+    end.
+
+%% Bitmask of tracked slots in `sm` overlapping `[off .. off + n - 8]`.
+% local
+% -spec xa_be_x64_dss_span_mask(any(), any(), any(), integer()) -> integer().
+xa_be_x64_dss_span_mask(Off, N, Sm, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false ->
+            B = maps:get(Off, Sm, nil),
+            xa_be_x64_dss_span_mask(
+                al_wrap((Off + 8)),
+                al_wrap((N - 8)),
+                Sm,
+                case (B =:= nil orelse B =:= []) of
+                    true -> Acc;
+                    false -> (Acc bor al_wrap((1 bsl (B band 63))))
+                end
+            )
+    end.
+
+%% Bitmask of tracked spill slots READ by instruction `ins` (0 for non-rbp/non-read ops, -1 for `op 60` indirect jmp).
+% local
+% -spec xa_be_x64_dss_ins_read_mask(any(), any()) -> integer().
+xa_be_x64_dss_ins_read_mask(Ins, Sm) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 38; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 245; AlCase_1 =:= 95; AlCase_1 =:= 114 -> case (al_nth(2, Ins) =:= 5) of
+            true ->
+                B = maps:get(al_nth(3, Ins), Sm, nil),
+                case (B =:= nil orelse B =:= []) of
+                    true -> 0;
+                    false -> al_wrap((1 bsl (B band 63)))
+                end;
+            false -> 0
+        end;
+        AlCase_2 when AlCase_2 =:= 81; AlCase_2 =:= 97; AlCase_2 =:= 111; AlCase_2 =:= 126; AlCase_2 =:= 134; AlCase_2 =:= 171 -> case (al_nth(2, Ins) =:= 5) of
+            true -> xa_be_x64_dss_span_mask(al_nth(3, Ins), 16, Sm, 0);
+            false -> 0
+        end;
+        AlCase_3 when AlCase_3 =:= 106; AlCase_3 =:= 121; AlCase_3 =:= 127 -> case (al_nth(2, Ins) =:= 5) of
+            true -> xa_be_x64_dss_span_mask(al_nth(3, Ins), 32, Sm, 0);
+            false -> 0
+        end;
+        AlCase_4 when AlCase_4 =:= 98; AlCase_4 =:= 151 -> case (al_nth(1, Ins) =:= 5) of
+            true -> xa_be_x64_dss_span_mask(al_nth(2, Ins), 16, Sm, 0);
+            false -> 0
+        end;
+        AlCase_5 when AlCase_5 =:= 107; AlCase_5 =:= 122; AlCase_5 =:= 128 -> case (al_nth(1, Ins) =:= 5) of
+            true -> xa_be_x64_dss_span_mask(al_nth(2, Ins), 32, Sm, 0);
+            false -> 0
+        end;
+        AlCase_6 when AlCase_6 =:= 39; AlCase_6 =:= 136; AlCase_6 =:= 144; AlCase_6 =:= 96; AlCase_6 =:= 115 -> case (al_nth(1, Ins) =:= 5) of
+            true ->
+                B_1 = maps:get(al_nth(2, Ins), Sm, nil),
+                case (B_1 =:= nil orelse B_1 =:= []) of
+                    true -> 0;
+                    false -> al_wrap((1 bsl (B_1 band 63)))
+                end;
+            false -> 0
+        end;
+        60 -> -1;
+        _ -> 0
+    end.
+
+%% Tracked spill-slot bit WRITTEN (killed) by `(3|142 5 off ...)`, or -1.
+% local
+% -spec xa_be_x64_dss_ins_kill_bit(any(), any()) -> integer().
+xa_be_x64_dss_ins_kill_bit(Ins, Sm) ->
+    Op = al_car(Ins),
+    case (((Op =:= 3) orelse (Op =:= 142)) andalso (al_nth(1, Ins) =:= 5)) of
+        true ->
+            B = maps:get(al_nth(2, Ins), Sm, nil),
+            case (B =:= nil orelse B =:= []) of
+                true -> -1;
+                false -> B
+            end;
+        false -> -1
+    end.
+
+%% Split flat MIR `xs` into basic blocks `(vec rev-insts succ-lbls fall-p)` and map `lbl -> bid`.
+% local
+% -spec xa_be_x64_dss_split(any(), integer(), any(), any(), any()) -> any().
+xa_be_x64_dss_split(Xs, Bid, CurRev, LblM, Blks) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true ->
+            Blks1 = case (CurRev =:= nil orelse CurRev =:= []) of
+                true -> Blks;
+                false -> al_cons(al_vec([CurRev, nil, nil]), Blks)
+            end,
+            al_cons(xa_air_list_to_vec(lists:reverse(Blks1)), LblM);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            R1 = al_cdr(Xs),
+            case (Op =:= 0) of
+                true -> Blks1_1 = case (CurRev =:= nil orelse CurRev =:= []) of
+                    true -> Blks;
+                    false -> al_cons(al_vec([CurRev, nil, true]), Blks)
+                end,
+                Nbid = case (CurRev =:= nil orelse CurRev =:= []) of
+                    true -> Bid;
+                    false -> al_wrap((Bid + 1))
+                end,
+                xa_be_x64_dss_split(R1, Nbid, [Ins], al_put(LblM, al_nth(1, Ins), Nbid), Blks1_1);
+                false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                    true -> xa_be_x64_dss_split(
+                        R1,
+                        al_wrap((Bid + 1)),
+                        nil,
+                        LblM,
+                        al_cons(al_vec([al_cons(Ins, CurRev), [al_nth(2, Ins)], true]), Blks)
+                    );
+                    false -> case ((Op =:= 7) orelse (Op =:= 8)) of
+                        true -> xa_be_x64_dss_split(
+                            R1,
+                            al_wrap((Bid + 1)),
+                            nil,
+                            LblM,
+                            al_cons(al_vec([al_cons(Ins, CurRev), [al_nth(1, Ins)], nil]), Blks)
+                        );
+                        false -> case ((Op =:= 21) orelse (Op =:= 60)) of
+                            true -> xa_be_x64_dss_split(
+                                R1,
+                                al_wrap((Bid + 1)),
+                                nil,
+                                LblM,
+                                al_cons(al_vec([al_cons(Ins, CurRev), nil, nil]), Blks)
+                            );
+                            false -> xa_be_x64_dss_split(R1, Bid, al_cons(Ins, CurRev), LblM, Blks)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Summarize reversed block instructions into `(cons use-mask kill-mask)` (`all-m` on indirect jmp `op 60`).
+% local
+% -spec xa_be_x64_dss_blk_uk(any(), any(), integer(), integer(), integer()) -> any().
+xa_be_x64_dss_blk_uk(Rins, Sm, AllM, U, K) ->
+    case (Rins =:= nil orelse Rins =:= []) of
+        true -> al_cons(U, K);
+        false ->
+            Ins = al_car(Rins),
+            Rm = xa_be_x64_dss_ins_read_mask(Ins, Sm),
+            Kb = xa_be_x64_dss_ins_kill_bit(Ins, Sm),
+            case (Rm < 0) of
+                true -> xa_be_x64_dss_blk_uk(al_cdr(Rins), Sm, AllM, AllM, 0);
+                false -> case (Kb >= 0) of
+                    true -> Bm = al_wrap((1 bsl (Kb band 63))),
+                    xa_be_x64_dss_blk_uk(al_cdr(Rins), Sm, AllM, (U band (AllM bxor Bm)), (K bor Bm));
+                    false -> case (not (Rm =:= 0)) of
+                        true -> xa_be_x64_dss_blk_uk(al_cdr(Rins), Sm, AllM, (U bor Rm), (K band (AllM bxor Rm)));
+                        false -> xa_be_x64_dss_blk_uk(al_cdr(Rins), Sm, AllM, U, K)
+                    end
+                end
+            end
+    end.
+
+%% Compute block summary vector `#(use kill succ-bids)` for every block `0..nb-1`.
+% local
+% -spec xa_be_x64_dss_prep(list(), integer(), integer(), any(), any(), integer(), any()) -> any().
+xa_be_x64_dss_prep(Blks, B, Nb, LblM, Sm, AllM, Acc) ->
+    case (B >= Nb) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            Bk = al_at(Blks, B),
+            Uk = xa_be_x64_dss_blk_uk(al_at(Bk, 0), Sm, AllM, 0, 0),
+            Sb0 = case (al_truthy(al_at(Bk, 2)) andalso (al_wrap((B + 1)) < Nb)) of
+                true -> [al_wrap((B + 1))];
+                false -> nil
+            end,
+            Sbs = xa_be_x64_dss_map_succs(al_at(Bk, 1), LblM, Sb0),
+            xa_be_x64_dss_prep(
+                Blks,
+                al_wrap((B + 1)),
+                Nb,
+                LblM,
+                Sm,
+                AllM,
+                al_cons(al_vec([al_car(Uk), al_cdr(Uk), Sbs]), Acc)
+            )
+    end.
+
+% local
+xa_be_x64_dss_map_succs(Lbls, LblM, Acc) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> Acc;
+        false ->
+            Id = maps:get(al_car(Lbls), LblM, nil),
+            xa_be_x64_dss_map_succs(
+                al_cdr(Lbls),
+                LblM,
+                case (Id =:= nil orelse Id =:= []) of
+                    true -> Acc;
+                    false -> al_cons(Id, Acc)
+                end
+            )
+    end.
+
+%% Union live-in masks of successor block ids `sbs`.
+% local
+% -spec xa_be_x64_dss_succ_live(any(), any(), integer()) -> integer().
+xa_be_x64_dss_succ_live(Sbs, Lin, Acc) ->
+    case (Sbs =:= nil orelse Sbs =:= []) of
+        true -> Acc;
+        false -> xa_be_x64_dss_succ_live(al_cdr(Sbs), Lin, (Acc bor al_at(Lin, al_car(Sbs))))
+    end.
+
+%% One backward liveness sweep over `nb-1..0`; returns `(cons lin chg)`.
+% local
+% -spec xa_be_x64_dss_fp_sweep(list(), integer(), integer(), any(), any()) -> any().
+xa_be_x64_dss_fp_sweep(Sum, B, AllM, Lin, Chg) ->
+    case (B < 0) of
+        true -> al_cons(Lin, Chg);
+        false ->
+            Sb = al_at(Sum, B),
+            Lo = xa_be_x64_dss_succ_live(al_at(Sb, 2), Lin, 0),
+            Nv = (al_at(Sb, 0) bor (Lo band (AllM bxor al_at(Sb, 1)))),
+            Ov = al_at(Lin, B),
+            case (Nv =:= Ov) of
+                true -> xa_be_x64_dss_fp_sweep(Sum, al_wrap((B - 1)), AllM, Lin, Chg);
+                false -> xa_be_x64_dss_fp_sweep(Sum, al_wrap((B - 1)), AllM, i64_vec_set(Lin, B, Nv), true)
+            end
+    end.
+
+%% Fail closed (`nil`) if backward liveness has not converged within `rounds` iterations.
+% local
+% -spec xa_be_x64_dss_fp(list(), integer(), integer(), integer(), any()) -> any().
+xa_be_x64_dss_fp(Sum, Nb, AllM, Rounds, Lin) ->
+    case (Rounds =< 0) of
+        true -> nil;
+        false ->
+            R = xa_be_x64_dss_fp_sweep(Sum, al_wrap((Nb - 1)), AllM, Lin, nil),
+            case al_truthy(al_cdr(R)) of
+                true -> xa_be_x64_dss_fp(Sum, Nb, AllM, al_wrap((Rounds - 1)), al_car(R));
+                false -> al_car(R)
+            end
+    end.
+
+%% Filter one block backward using exact `live` bitmask; returns `(cons fwd-insts chg)`.
+% local
+% -spec xa_be_x64_dss_filt_blk(any(), any(), integer(), integer(), any(), any()) -> any().
+xa_be_x64_dss_filt_blk(Rins, Sm, AllM, Live, Acc, Chg) ->
+    case (Rins =:= nil orelse Rins =:= []) of
+        true -> al_cons(Acc, Chg);
+        false ->
+            Ins = al_car(Rins),
+            Rm = xa_be_x64_dss_ins_read_mask(Ins, Sm),
+            Kb = xa_be_x64_dss_ins_kill_bit(Ins, Sm),
+            case (Rm < 0) of
+                true -> xa_be_x64_dss_filt_blk(al_cdr(Rins), Sm, AllM, AllM, al_cons(Ins, Acc), Chg);
+                false -> case (Kb >= 0) of
+                    true -> Bm = al_wrap((1 bsl (Kb band 63))),
+                    case ((Live band Bm) =:= 0) of
+                        true -> xa_be_x64_dss_filt_blk(al_cdr(Rins), Sm, AllM, Live, Acc, true);
+                        false -> xa_be_x64_dss_filt_blk(al_cdr(Rins), Sm, AllM, (Live band (AllM bxor Bm)), al_cons(Ins, Acc), Chg)
+                    end;
+                    false -> case (not (Rm =:= 0)) of
+                        true -> xa_be_x64_dss_filt_blk(al_cdr(Rins), Sm, AllM, (Live bor Rm), al_cons(Ins, Acc), Chg);
+                        false -> xa_be_x64_dss_filt_blk(al_cdr(Rins), Sm, AllM, Live, al_cons(Ins, Acc), Chg)
+                    end
+                end
+            end
+    end.
+
+% local
+% -spec xa_be_x64_dss_rebuild(list(), list(), integer(), any(), integer(), any(), any(), any()) -> any().
+xa_be_x64_dss_rebuild(Blks, Sum, B, Sm, AllM, Lin, Acc, Chg) ->
+    case (B < 0) of
+        true -> al_cons(Acc, Chg);
+        false ->
+            Lo = xa_be_x64_dss_succ_live(al_at(al_at(Sum, B), 2), Lin, 0),
+            R = xa_be_x64_dss_filt_blk(al_at(al_at(Blks, B), 0), Sm, AllM, Lo, Acc, Chg),
+            xa_be_x64_dss_rebuild(Blks, Sum, al_wrap((B - 1)), Sm, AllM, Lin, al_car(R), al_cdr(R))
+    end.
+
+%% Run cross-block backward spill-slot DSE when <= 60 tracked slots exist, else fall back to intra-block DSE.
+% local
+xa_be_x64_dss_cfg(Ir, GcFloor, SafeSlotMin, UsedM, PinM) ->
+    Sb = xa_be_x64_dss_slot_bits(maps:keys(UsedM), GcFloor, SafeSlotMin, PinM, 0, #{}),
+    K = al_car(Sb),
+    Sm = al_cdr(Sb),
+    case (K =< 0) of
+        true ->
+            R = xa_be_x64_dss_intra_rev(lists:reverse(Ir), GcFloor, SafeSlotMin, PinM, #{}, nil, nil),
+            case al_truthy(al_cdr(R)) of
+                true -> al_car(R);
+                false -> Ir
+            end;
+        false ->
+            AllM = al_wrap((al_wrap((1 bsl (K band 63))) - 1)),
+            Sp = xa_be_x64_dss_split(Ir, 0, nil, #{}, nil),
+            Blks = al_car(Sp),
+            LblM = al_cdr(Sp),
+            Nb = al_len(Blks),
+            Sum = xa_be_x64_dss_prep(Blks, 0, Nb, LblM, Sm, AllM, nil),
+            Lin = xa_be_x64_dss_fp(Sum, Nb, AllM, 32, al_vec(lists:duplicate(Nb, 0))),
+            case (Lin =:= nil orelse Lin =:= []) of
+                true ->
+                    R_1 = xa_be_x64_dss_intra_rev(lists:reverse(Ir), GcFloor, SafeSlotMin, PinM, #{}, nil, nil),
+                    case al_truthy(al_cdr(R_1)) of
+                        true -> al_car(R_1);
+                        false -> Ir
+                    end;
+                false ->
+                    Res = xa_be_x64_dss_rebuild(Blks, Sum, al_wrap((Nb - 1)), Sm, AllM, Lin, nil, nil),
+                    case al_truthy(al_cdr(Res)) of
+                        true -> al_car(Res);
+                        false -> Ir
+                    end
+            end
+    end.
+
+%% Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
+%% globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 60 spill slots).
 xa_be_x64_dead_slot_stores(Ir, Fr, SafeSlotMin, HasFpGetP) ->
     GcFloor = case al_truthy(xa_be_x64_fr_counted_p(Fr)) of
         true -> al_wrap((-8 - al_wrap((8 * xa_be_x64_fr_n_tot(Fr)))));
@@ -908,10 +1356,15 @@ xa_be_x64_dead_slot_stores(Ir, Fr, SafeSlotMin, HasFpGetP) ->
         true -> Ir;
         false ->
             UsedM = xa_be_x64_dss_scan_ex(Ir, GcFloor, SafeSlotMin, #{}),
-            case ((UsedM =:= bail) orelse
-                (not al_truthy(xa_be_x64_dss_any_dead_p(Ir, GcFloor, SafeSlotMin, UsedM)))) of
+            case (UsedM =:= bail) of
                 true -> Ir;
-                false -> xa_be_x64_dss_filter(Ir, GcFloor, SafeSlotMin, UsedM, nil)
+                false ->
+                    Ir1 = case al_truthy(xa_be_x64_dss_any_dead_p(Ir, GcFloor, SafeSlotMin, UsedM)) of
+                        true -> xa_be_x64_dss_filter(Ir, GcFloor, SafeSlotMin, UsedM, nil);
+                        false -> Ir
+                    end,
+                    PinM = xa_be_x64_dss_pin_scan(Ir1, #{}),
+                    xa_be_x64_dss_cfg(Ir1, GcFloor, SafeSlotMin, UsedM, PinM)
             end
     end.
 

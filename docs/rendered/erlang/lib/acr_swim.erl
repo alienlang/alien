@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 86 fns, 8 structs | 29 effectful]
+% [Alien pure view (erlang) | 89 fns, 8 structs | 32 effectful]
 % effects: spawn=1
 -module(acr_swim).
 -export([swim_incarnation_max/0, swim_dead_cap/0, swim_relay_cap/0, swim_dead_retention_ns/1, swim_default_config/0, swim_state_tick/2, swim_state_handle/3, swim_state_new/4, swim_state_members/1, swim_state_member/2, swim_state_incarnation/1, swim_state_probe_phase/1, swim_state_probe_target/1, swim_state_probe_seq/1, swim_state_relay_count/1, swim_state_next_tick_ns/1, swim_start_opts/2, swim_start/1, swim_join/2, swim_members/1, swim_alive_members/1, swim_gossip_state/3, swim_get_state/2, swim_inject_suspect/3, swim_crash_node/1, swim_stop/1]).
@@ -1227,6 +1227,75 @@ swim_loop(St) ->
         swim_loop(St0)
     end.
 
+%% Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+% local
+% !caps: !actors
+% -spec a___acr_rt_pid_alive(pid()) -> boolean().
+a___acr_rt_pid_alive(P) ->
+    _S = self(),
+    case (P =:= _S) of
+        true -> true;
+        false -> is_pid(P)
+    end.
+
+%% Wait up to rem-ms for any SwimReply from node, probing node liveness on short slices (zero leaked monitors).
+% local
+% !caps: !actors
+% -spec swim_await_reply(swimpid(), integer(), integer()) -> swimreply() | nil.
+swim_await_reply(Node, Slice, Rem) ->
+    W = case (Rem < Slice) of
+        true -> Rem;
+        false -> Slice
+    end,
+    Got = receive
+        {swimok, From} when (From =:= Node) -> {swimok, From};
+        {swimrejected, From_1, Why} when (From_1 =:= Node) -> {swimrejected, From_1, Why};
+        {swimmembersans, From_2, Ms} when (From_2 =:= Node) -> {swimmembersans, From_2, Ms};
+        {swimaliveans, From_3, Ids} when (From_3 =:= Node) -> {swimaliveans, From_3, Ids};
+        {swimstateans, From_4, V} when (From_4 =:= Node) -> {swimstateans, From_4, V};
+        {swimstopped, From_5} when (From_5 =:= Node) -> {swimstopped, From_5}
+    after W ->
+        nil
+    end,
+    case (not (Got =:= nil orelse Got =:= [])) of
+        true -> Got;
+        false -> case (al_wrap((Rem - W)) =< 0) of
+            true -> nil;
+            false -> case al_truthy(a___acr_rt_pid_alive(Node)) of
+                true -> swim_await_reply(
+                    Node,
+                    case (Slice < 250) of
+                        true -> al_wrap((Slice * 2));
+                        false -> 500
+                    end,
+                    al_wrap((Rem - W))
+                );
+                false -> receive
+                    {swimok, From_6} when (From_6 =:= Node) -> {swimok, From_6};
+                    {swimrejected, From_7, Why_1} when (From_7 =:= Node) -> {swimrejected, From_7, Why_1};
+                    {swimmembersans, From_8, Ms_1} when (From_8 =:= Node) -> {swimmembersans, From_8, Ms_1};
+                    {swimaliveans, From_9, Ids_1} when (From_9 =:= Node) -> {swimaliveans, From_9, Ids_1};
+                    {swimstateans, From_10, V_1} when (From_10 =:= Node) -> {swimstateans, From_10, V_1};
+                    {swimstopped, From_11} when (From_11 =:= Node) -> {swimstopped, From_11}
+                after 0 ->
+                    nil
+                end
+            end
+        end
+    end.
+
+%% Send one RPC to node if alive and await its SwimReply (fast-failing immediately on a dead node).
+% local
+% !caps: !actors
+% -spec swim_rpc(swimpid(), swimmsg()) -> swimreply() | nil.
+swim_rpc(Node, Msg) ->
+    case (not al_truthy(a___acr_rt_pid_alive(Node))) of
+        true -> nil;
+        false ->
+            (Node ! Msg),
+            swim_await_reply(Node, 25, 5000)
+    end.
+
 %% Start a new SWIM node actor with custom SwimConfig timings.
 % !caps: (!io !actors)
 % -spec swim_start_opts(string(), swimconfig()) -> swimpid().
@@ -1243,36 +1312,42 @@ swim_start(Id) ->
 % !caps: !actors
 % -spec swim_join(swimpid(), swimpid()) -> boolean().
 swim_join(Node, Seed) ->
-    Me = self(),
-    (Node ! {swimjoinreq, Seed, Me}),
-    receive
-        {swimok, From} when (From =:= Node) -> true
-    after 5000 ->
-        nil
+    Rep = swim_rpc(Node, {swimjoinreq, Seed, self()}),
+    case (Rep =:= nil orelse Rep =:= []) of
+        true -> nil;
+        false ->
+            case Rep of
+                {swimok, _} -> true;
+                _ -> nil
+            end
     end.
 
 %% Query all known membership records (ALIVE, SUSPECT, DEAD) on node.
 % !caps: !actors
 % -spec swim_members(swimpid()) -> list(swimmember()).
 swim_members(Node) ->
-    Me = self(),
-    (Node ! {swimmembersreq, Me}),
-    receive
-        {swimmembersans, From, Ms} when (From =:= Node) -> Ms
-    after 5000 ->
-        nil
+    Rep = swim_rpc(Node, {swimmembersreq, self()}),
+    case (Rep =:= nil orelse Rep =:= []) of
+        true -> nil;
+        false ->
+            case Rep of
+                {swimmembersans, _, Ms} -> Ms;
+                _ -> nil
+            end
     end.
 
 %% Query the ids of all members currently considered ALIVE by node.
 % !caps: !actors
 % -spec swim_alive_members(swimpid()) -> list(string()).
 swim_alive_members(Node) ->
-    Me = self(),
-    (Node ! {swimalivereq, Me}),
-    receive
-        {swimaliveans, From, Ids} when (From =:= Node) -> Ids
-    after 5000 ->
-        nil
+    Rep = swim_rpc(Node, {swimalivereq, self()}),
+    case (Rep =:= nil orelse Rep =:= []) of
+        true -> nil;
+        false ->
+            case Rep of
+                {swimaliveans, _, Ids} -> Ids;
+                _ -> nil
+            end
     end.
 
 %% Merge a local CRDT update under key on node and disseminate it; nil when the key already holds a
@@ -1280,61 +1355,88 @@ swim_alive_members(Node) ->
 % !caps: !actors
 % -spec swim_gossip_state(swimpid(), string(), acr_crdt:crdtval()) -> boolean().
 swim_gossip_state(Node, Key, Val) ->
-    Me = self(),
-    (Node ! {swimupdatecrdt, Key, Val, Me}),
-    receive
-        {swimok, From} when (From =:= Node) -> true;
-        {swimrejected, From_1, Why} when (From_1 =:= Node) -> nil
-    after 5000 ->
-        nil
+    Rep = swim_rpc(Node, {swimupdatecrdt, Key, Val, self()}),
+    case (Rep =:= nil orelse Rep =:= []) of
+        true -> nil;
+        false ->
+            case Rep of
+                {swimok, _} -> true;
+                _ -> nil
+            end
     end.
 
 %% Retrieve the current merged CRDT value for key on node, or nil if absent.
 % !caps: !actors
 % -spec swim_get_state(swimpid(), string()) -> acr_crdt:crdtval() | nil.
 swim_get_state(Node, Key) ->
-    Me = self(),
-    (Node ! {swimgetcrdt, Key, Me}),
-    receive
-        {swimstateans, From, V} when (From =:= Node) -> V
-    after 5000 ->
-        nil
+    Rep = swim_rpc(Node, {swimgetcrdt, Key, self()}),
+    case (Rep =:= nil orelse Rep =:= []) of
+        true -> nil;
+        false ->
+            case Rep of
+                {swimstateans, _, V} -> V;
+                _ -> nil
+            end
     end.
 
 %% Inject a false SUSPECT rumor for target-id at incarnation via observer node to test refutation.
 % !caps: !actors
 % -spec swim_inject_suspect(swimpid(), string(), integer()) -> boolean().
 swim_inject_suspect(Node, TargetId, Incarnation) ->
-    Me = self(),
-    (Node ! {swiminjectsuspect, TargetId, Incarnation, Me}),
-    receive
-        {swimok, From} when (From =:= Node) -> true
-    after 5000 ->
-        nil
+    Rep = swim_rpc(Node, {swiminjectsuspect, TargetId, Incarnation, self()}),
+    case (Rep =:= nil orelse Rep =:= []) of
+        true -> nil;
+        false ->
+            case Rep of
+                {swimok, _} -> true;
+                _ -> nil
+            end
     end.
 
-%% Simulate an abrupt crash of node (exits immediately without leave notice so SWIM detects it).
+%% Simulate an abrupt crash of node (exits immediately without leave notice) and await its DOWN notice.
 % !caps: !actors
 % -spec swim_crash_node(swimpid()) -> boolean().
 swim_crash_node(Node) ->
-    Me = self(),
-    (Node ! {swimcrash, Me}),
-    receive
-        {swimok, From} when (From =:= Node) -> true
-    after 5000 ->
-        nil
+    case (not al_truthy(a___acr_rt_pid_alive(Node))) of
+        true -> nil;
+        false ->
+            Me = self(),
+            erlang:monitor(process, Node),
+            (Node ! {swimcrash, Me}),
+            receive
+                {swimok, From} when (From =:= Node) -> receive
+                    [down, P, _] when (P =:= Node) -> true
+                after 2000 ->
+                    nil
+                end,
+                true;
+                [down, P_1, _] when (P_1 =:= Node) -> nil
+            after 5000 ->
+                nil
+            end
     end.
 
-%% Gracefully shut down a SWIM node actor and wait for confirmation.
+%% Gracefully shut down a SWIM node actor, waiting for confirmation and its DOWN notice (zero stale mail).
 % !caps: !actors
 % -spec swim_stop(swimpid()) -> boolean().
 swim_stop(Node) ->
-    Me = self(),
-    (Node ! {swimstop, Me}),
-    receive
-        {swimstopped, From} when (From =:= Node) -> true
-    after 5000 ->
-        nil
+    case (not al_truthy(a___acr_rt_pid_alive(Node))) of
+        true -> nil;
+        false ->
+            Me = self(),
+            erlang:monitor(process, Node),
+            (Node ! {swimstop, Me}),
+            receive
+                {swimstopped, From} when (From =:= Node) -> receive
+                    [down, P, _] when (P =:= Node) -> true
+                after 2000 ->
+                    nil
+                end,
+                true;
+                [down, P_1, _] when (P_1 =:= Node) -> nil
+            after 5000 ->
+                nil
+            end
     end.
 
 %% Alien semantics helpers

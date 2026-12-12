@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 25 fns, 7 structs | 11 effectful]
+// [Alien pure view (ts) | 30 fns, 7 structs | 16 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -7,6 +7,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
   if (b === null || typeof b !== "object") return null;
@@ -318,6 +319,18 @@ export namespace acr_grpc_health {
     readonly message: string;
   }
 
+  /** Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p). */
+  // local
+  /** @caps !actors */
+  function __acr_rt_pid_alive<M>(p: Pid<M>): boolean {
+    const _s = self();
+    if (al_eq(p, _s)) {
+      return true;
+    } else {
+      return pidp(p);
+    }
+  }
+
   /** Monotonic token counter loop; exits when the registry actor stops or HTokStop arrives. */
   // local
   /** @caps !actors */
@@ -340,22 +353,152 @@ export namespace acr_grpc_health {
     return null;
   }
 
-  /** Allocate the next monotonic correlation token for health registry h, or -1 if stopped. */
+  /** Wait up to rem-ms for an HTokVal reply, checking tok-gen liveness on short slices so a stopped registry never stalls. */
+  // local
+  /** @caps !actors */
+  function awaitHtok(tg: Pid<HTokCmd>, slice: bigint, rem: bigint): bigint {
+    const w = ((rem < slice) ? rem : slice);
+    const got = (() => {
+      const __xar_msg = recvTimeout(w); // recv-match
+      if (__xar_msg === null) {
+        return -1n;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HTokVal")) {
+          const t0 = __xar_m.tok;
+          return t0;
+        }
+        return null;
+      }
+    })();
+    if ((got >= 0n)) {
+      return got;
+    } else if ((al_wrap((rem - w)) <= 0n)) {
+      return -1n;
+    } else if (al_truthy(__acr_rt_pid_alive(tg))) {
+      return awaitHtok(tg, ((slice < 250n) ? al_wrap((slice * 2n)) : 500n), al_wrap((rem - w)));
+    } else {
+      const __xar_msg = recvTimeout(0n); // recv-match
+      if (__xar_msg === null) {
+        return -1n;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HTokVal")) {
+          const t0 = __xar_m.tok;
+          return t0;
+        }
+        return null;
+      }
+    }
+  }
+
+  /** Allocate the next monotonic correlation token for health registry h, or -1 immediately if stopped. */
   // local
   /** @caps !actors */
   function nextHealthTok(h: GrpcHealth): bigint {
-    const me: Pid<HTokReply> = self();
-    send(grpchealthTokGen(h), HTokNext(me));
-    const __xar_msg = recvTimeout(2000n); // recv-match
-    if (__xar_msg === null) {
+    const tg = grpchealthTokGen(h);
+    if ((!al_truthy(__acr_rt_pid_alive(tg)))) {
       return -1n;
     } else {
-      const __xar_m = __xar_msg[1];
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HTokVal")) {
-        const t0 = __xar_m.tok;
-        return t0;
+      const me: Pid<HTokReply> = self();
+      send(tg, HTokNext(me));
+      return awaitHtok(tg, 25n, 2000n);
+    }
+  }
+
+  /** Wait up to rem-ms for HealthAck(tok), fast-failing if hp dies mid-request (zero leaked monitors). */
+  // local
+  /** @caps !actors */
+  function awaitHealthAck(hp: Pid<HealthCmd>, tok: bigint, slice: bigint, rem: bigint): boolean {
+    const w = ((rem < slice) ? rem : slice);
+    const got = (() => {
+      const __xar_msg = recvTimeout(w); // recv-match
+      if (__xar_msg === null) {
+        return cons(null, null);
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HealthAck")) {
+          const t0 = __xar_m.tok;
+          const ok = __xar_m.ok;
+          if ((t0 === tok)) {
+            return cons(true, ok);
+          }
+        }
+        return null;
       }
+    })();
+    if (al_truthy(head(got))) {
+      return tail(got);
+    } else if ((al_wrap((rem - w)) <= 0n)) {
       return null;
+    } else if (al_truthy(__acr_rt_pid_alive(hp))) {
+      return awaitHealthAck(hp, tok, ((slice < 250n) ? al_wrap((slice * 2n)) : 500n), al_wrap((rem - w)));
+    } else {
+      const __xar_msg = recvTimeout(0n); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HealthAck")) {
+          const t0 = __xar_m.tok;
+          const ok = __xar_m.ok;
+          if ((t0 === tok)) {
+            return ok;
+          }
+        }
+        return null;
+      }
+    }
+  }
+
+  /** Wait up to rem-ms for HealthVal(tok), fast-failing if hp dies mid-request (zero leaked monitors). */
+  // local
+  /** @caps !actors */
+  function awaitHealthVal(hp: Pid<HealthCmd>, tok: bigint, slice: bigint, rem: bigint): HealthLookupRes {
+    const w = ((rem < slice) ? rem : slice);
+    const got = (() => {
+      const __xar_msg = recvTimeout(w); // recv-match
+      if (__xar_msg === null) {
+        return cons(null, HealthUnavailable());
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HealthVal")) {
+          const t0 = __xar_m.tok;
+          const found = __xar_m.found;
+          const st = __xar_m.status;
+          if ((t0 === tok)) {
+            return cons(true, (al_truthy(found) ? HealthFound(st) : HealthNotFound()));
+          }
+        }
+        return null;
+      }
+    })();
+    if (al_truthy(head(got))) {
+      return tail(got);
+    } else if ((al_wrap((rem - w)) <= 0n)) {
+      return HealthUnavailable();
+    } else if (al_truthy(__acr_rt_pid_alive(hp))) {
+      return awaitHealthVal(hp, tok, ((slice < 250n) ? al_wrap((slice * 2n)) : 500n), al_wrap((rem - w)));
+    } else {
+      const __xar_msg = recvTimeout(0n); // recv-match
+      if (__xar_msg === null) {
+        return HealthUnavailable();
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HealthVal")) {
+          const t0 = __xar_m.tok;
+          const found = __xar_m.found;
+          const st = __xar_m.status;
+          if ((t0 === tok)) {
+            if (al_truthy(found)) {
+              return HealthFound(st);
+            } else {
+              return HealthNotFound();
+            }
+          }
+        }
+        return null;
+      }
     }
   }
 
@@ -416,25 +559,17 @@ export namespace acr_grpc_health {
   /** Set the serving status for service ("" for overall server health); returns t on acknowledgement. */
   /** @caps !actors */
   export function grpcHealthSet(h: GrpcHealth, service: string, status: bigint): boolean {
-    const me: Pid<HealthReply> = self();
-    const tok = nextHealthTok(h);
-    if ((tok < 0n)) {
+    const hp = grpchealthPid(h);
+    if ((!al_truthy(__acr_rt_pid_alive(hp)))) {
       return null;
     } else {
-      send(grpchealthPid(h), HealthSet(tok, service, status, me));
-      const __xar_msg = recvTimeout(5000n); // recv-match
-      if (__xar_msg === null) {
+      const me: Pid<HealthReply> = self();
+      const tok = nextHealthTok(h);
+      if ((tok < 0n)) {
         return null;
       } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HealthAck")) {
-          const t0 = __xar_m.tok;
-          const ok = __xar_m.ok;
-          if ((t0 === tok)) {
-            return ok;
-          }
-        }
-        return null;
+        send(hp, HealthSet(tok, service, status, me));
+        return awaitHealthAck(hp, tok, 25n, 5000n);
       }
     }
   }
@@ -442,25 +577,17 @@ export namespace acr_grpc_health {
   /** Remove service from the health registry (subsequent checks report unknown service). */
   /** @caps !actors */
   export function grpcHealthDel(h: GrpcHealth, service: string): boolean {
-    const me: Pid<HealthReply> = self();
-    const tok = nextHealthTok(h);
-    if ((tok < 0n)) {
+    const hp = grpchealthPid(h);
+    if ((!al_truthy(__acr_rt_pid_alive(hp)))) {
       return null;
     } else {
-      send(grpchealthPid(h), HealthDel(tok, service, me));
-      const __xar_msg = recvTimeout(5000n); // recv-match
-      if (__xar_msg === null) {
+      const me: Pid<HealthReply> = self();
+      const tok = nextHealthTok(h);
+      if ((tok < 0n)) {
         return null;
       } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HealthAck")) {
-          const t0 = __xar_m.tok;
-          const ok = __xar_m.ok;
-          if ((t0 === tok)) {
-            return ok;
-          }
-        }
-        return null;
+        send(hp, HealthDel(tok, service, me));
+        return awaitHealthAck(hp, tok, 25n, 5000n);
       }
     }
   }
@@ -469,30 +596,17 @@ export namespace acr_grpc_health {
   // local
   /** @caps !actors */
   function healthLookup(h: GrpcHealth, service: string): HealthLookupRes {
-    const me: Pid<HealthReply> = self();
-    const tok = nextHealthTok(h);
-    if ((tok < 0n)) {
+    const hp = grpchealthPid(h);
+    if ((!al_truthy(__acr_rt_pid_alive(hp)))) {
       return HealthUnavailable();
     } else {
-      send(grpchealthPid(h), HealthLookup(tok, service, me));
-      const __xar_msg = recvTimeout(5000n); // recv-match
-      if (__xar_msg === null) {
+      const me: Pid<HealthReply> = self();
+      const tok = nextHealthTok(h);
+      if ((tok < 0n)) {
         return HealthUnavailable();
       } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "HealthVal")) {
-          const t0 = __xar_m.tok;
-          const found = __xar_m.found;
-          const st = __xar_m.status;
-          if ((t0 === tok)) {
-            if (al_truthy(found)) {
-              return HealthFound(st);
-            } else {
-              return HealthNotFound();
-            }
-          }
-        }
-        return null;
+        send(hp, HealthLookup(tok, service, me));
+        return awaitHealthVal(hp, tok, 25n, 5000n);
       }
     }
   }
@@ -514,16 +628,44 @@ export namespace acr_grpc_health {
     return null;
   }
 
-  /** Stop the health registry actor cleanly. */
+  /** Stop the token generator actor synchronously if still alive, consuming its DOWN notice. */
+  // local
+  /** @caps !actors */
+  function stopHtok(tg: Pid<HTokCmd>): boolean {
+    if ((!al_truthy(__acr_rt_pid_alive(tg)))) {
+      return true;
+    } else {
+      monitor(tg);
+      send(tg, HTokStop());
+      const __xar_msg = recvTimeout(2000n); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+          const p = head(tail(__xar_m));
+          if (al_equal(p, tg)) {
+            return true;
+          }
+        }
+        return null;
+      }
+    }
+  }
+
+  /** Stop the health registry actor cleanly and idempotently, consuming all DOWN notices with zero stale mail. */
   /** @caps !actors */
   export function grpcHealthStop(h: GrpcHealth): boolean {
     const me: Pid<HealthReply> = self();
     const hp = grpchealthPid(h);
-    const tok = nextHealthTok(h);
-    monitor(hp);
-    if ((tok < 0n)) {
+    const tg = grpchealthTokGen(h);
+    if ((!al_truthy(__acr_rt_pid_alive(hp)))) {
+      stopHtok(tg);
       return true;
     } else {
+      const tok0 = nextHealthTok(h);
+      const tok = ((tok0 < 0n) ? 0n : tok0);
+      monitor(hp);
       send(hp, HealthStop(tok, me));
       const ok = (() => {
         const __xar_msg = recvTimeout(5000n); // recv-match
@@ -560,7 +702,7 @@ export namespace acr_grpc_health {
           return null;
         }
       })();
-      send(grpchealthTokGen(h), HTokStop());
+      stopHtok(tg);
       return ok;
     }
   }

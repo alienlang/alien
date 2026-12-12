@@ -216,6 +216,15 @@ private fun xaBeWasmDietGcHooks(usesSyms: Any?, rtSet: Any?, compactP: Any?): An
         ),
         listOf(
             "routine",
+            "rt_w1s_pfree_large_alloc",
+            listOf(listOf("sz", "i64")),
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard"),
+            listOf("tailcall", "rt_alloc", "sz")
+        ),
+        listOf(
+            "routine",
             "rt_w1s_ring_leave",
             listOf(listOf("os", "i64"), listOf("oe", "i64")),
             "->",

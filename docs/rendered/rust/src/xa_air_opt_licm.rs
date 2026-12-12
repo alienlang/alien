@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 231 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -848,9 +848,19 @@ pub fn xa_air_opt_licm_cand_op(ins: Val, dsts: Val, dty: Val, op: Val, cx: Val, 
     } else {
         None
     };
-    let vl_p = if (!al_truthy(&(cx[11]))) {
-        if (op == "l.load") {
-            (if (dty == "i64") { xa_air_opt_licm_vec_len_args_p(args, cx[3]) } else { None })
+    let vl_p = if (op == "l.load") {
+        if (dty == "i64") {
+            if al_truthy(&(xa_air_opt_licm_vec_len_args_p(args, cx[3]))) {
+                (
+                    (!al_truthy(&(cx[11]))) ||
+                    (
+                        (xa_list_len(args) == 3) &&
+                        (al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) && (xa_air_v_op_arg1(nth(2, args)) == 6))
+                    )
+                )
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -1969,55 +1979,36 @@ pub fn xa_air_opt_licm_small_p(bids: Val, bm: Val, nb: i64, ni: i64) -> Val {
     }
 }
 
-/// The moved list without its optional instructions and every later instruction reading a dropped value.
+/// The moved list without optional instructions (retaining immutable `(kind string)` length loads) and their dependents.
 pub fn xa_air_opt_licm_drop_opt(us: Val, opt: Val, dropped: Val, acc: Val) -> Val {
     if us.is_none() {
         reverse(acc)
     } else {
         let ins = head(us);
         let dn = nth(0, head(xa_air_inst_dsts(ins)));
-        let drop = (if opt.contains_key(dn) { true } else { xa_air_opt_licm_uses_dropped_p(ins, dropped) });
-        xa_air_opt_licm_drop_opt(tail(us), opt, (if al_truthy(&(drop)) { map_put(dropped, dn, true) } else { dropped }), (if al_truthy(&(drop)) { acc } else { cons(ins, acc) }))
-    }
-}
-
-/// True when `us` contains at most 2 optional `dconst` LUTs (prevents spilling all 5 callee-saved root regs in GC loops
-/// like 4-table decoders while keeping 1-2 LUT loops like Base64 encode & pair-find hoisted).
-// local
-fn xa_air_opt_licm_cnt_opt_dconst(us: Val, opt: Val, acc: i64) -> i64 {
-    if us.is_none() {
-        acc
-    } else {
-        let ins = head(us);
-        let ds = xa_air_inst_dsts(ins);
-        let dn = (if pairp(ds) { nth(0, head(ds)) } else { None });
-        xa_air_opt_licm_cnt_opt_dconst(tail(us), opt, if ((!dn.is_none()) && opt.contains_key(dn) && al_truthy(&(xa_air_opt_licm_dconst_p(ins)))) {
-            al_wrap((acc + 1))
+        let slen_p = if (xa_air_opt_licm_opstr(xa_air_inst_op(ins)) == "l.load") {
+            {
+                let as_ = xa_air_inst_args(ins);
+                (
+                    (xa_list_len(as_) == 3) &&
+                    (al_eq(xa_air_v_op_tag(nth(2, as_)), sym("imm-i")) && (xa_air_v_op_arg1(nth(2, as_)) == 6))
+                )
+            }
         } else {
-            acc
-        })
-    }
-}
-
-/// Drop optional `dconst` instructions from `us` when a safepoint-bearing loop has > 2 optional LUTs.
-// local
-fn xa_air_opt_licm_drop_opt_dconst(us: Val, opt: Val, dropped: Val, acc: Val) -> Val {
-    if us.is_none() {
-        reverse(acc)
-    } else {
-        let ins = head(us);
-        let dn = nth(0, head(xa_air_inst_dsts(ins)));
-        let drop = al_or(
-            (if opt.contains_key(dn) { xa_air_opt_licm_dconst_p(ins) } else { None }),
-            || xa_air_opt_licm_uses_dropped_p(ins, dropped)
-        );
-        xa_air_opt_licm_drop_opt_dconst(tail(us), opt, (if al_truthy(&(drop)) { map_put(dropped, dn, true) } else { dropped }), (if al_truthy(&(drop)) { acc } else { cons(ins, acc) }))
+            None
+        };
+        let drop = if (opt.contains_key(dn) && (!al_truthy(&(slen_p)))) {
+            true
+        } else {
+            xa_air_opt_licm_uses_dropped_p(ins, dropped)
+        };
+        xa_air_opt_licm_drop_opt(tail(us), opt, (if al_truthy(&(drop)) { map_put(dropped, dn, true) } else { dropped }), (if al_truthy(&(drop)) { acc } else { cons(ins, acc) }))
     }
 }
 
 /// Measuring half of xa-air-opt-licm-budget for a small loop.
 pub fn xa_air_opt_licm_budget_measure(us: Val, groups: Val, subst: Val, opt: Val, bids: Val, bm: Val, cx: Val) -> Val {
-    let us0 = if (al_truthy(&(cx[5])) && (xa_air_opt_licm_cnt_opt_dconst(us, opt, 0) > 2)) {
+    let us0 = if (al_truthy(&(cx[5])) && (xa_air_opt_licm_cnt_opt_dconst(us, opt, HashMap::new()) > 2)) {
         xa_air_opt_licm_drop_opt_dconst(us, opt, HashMap::new(), None)
     } else {
         us
