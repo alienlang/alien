@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 54 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3636,6 +3636,124 @@ func xavA64NegR672Cases() []any {
 	}
 }
 
+// Negative AArch64 GC-root & indirect-call fixtures for `orr-bm0`, fixnum-guarded `csel`, and static-closure `adr-lbl-add`.
+// local
+func xavA64NegGcBm0CselCases() []any {
+	return []any{
+		[]any{
+			"a64-r14-neg-r1-orrbm0-bad-tag",
+			nil,
+			xavA64R14V1(
+				"xfn_bm0n1",
+				2,
+				[]any{
+					[]any{alSym("lbl"), "xfn_bm0n1"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("orr-bm0"), 19, 31, 0, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"R1 violation: raw unboxed value in callee-saved GC root reg x19",
+		},
+		[]any{
+			"a64-r14-neg-r1-csel-wrong-cc",
+			nil,
+			xavA64R14V1(
+				"xfn_csfxn1",
+				2,
+				[]any{
+					[]any{alSym("lbl"), "xfn_csfxn1"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("tst-bm"), 0, 0, 2},
+					[]any{alSym("csel"), 1, 31, 0, "eq"},
+					[]any{alSym("add-i"), 19, 1, 8},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"R1 violation: raw unboxed value in callee-saved GC root reg x19",
+		},
+		[]any{
+			"a64-r14-neg-r1-csel-untested-reg",
+			nil,
+			xavA64R14V1(
+				"xfn_csfxn2",
+				2,
+				[]any{
+					[]any{alSym("lbl"), "xfn_csfxn2"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("tst-bm"), 0, 0, 2},
+					[]any{alSym("csel"), 1, 31, 2, "ne"},
+					[]any{alSym("add-i"), 19, 1, 8},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"R1 violation: raw unboxed value in callee-saved GC root reg x19",
+		},
+		[]any{
+			"a64-neg-adr-lbl-add-nonclo-blr",
+			nil,
+			xavA64R14V1(
+				"xfn_adrcn1",
+				0,
+				[]any{
+					[]any{alSym("lbl"), "xfn_adrcn1"},
+					[]any{alSym("adr-lbl-add"), 9, "xstr_1", 4},
+					[]any{alSym("ldur-x"), 16, 9, 4},
+					[]any{alSym("blr"), 16},
+					[]any{alSym("ret")},
+				},
+			),
+			"unvalidated indirect call blr x16",
+		},
+		[]any{
+			"a64-neg-adr-lbl-add-wrong-tag-blr",
+			nil,
+			xavA64R14V1(
+				"xfn_adrcn2",
+				0,
+				[]any{
+					[]any{alSym("lbl"), "xfn_adrcn2"},
+					[]any{alSym("adr-lbl-add"), 9, "xclo_lam_1", 2},
+					[]any{alSym("ldur-x"), 16, 9, 4},
+					[]any{alSym("blr"), 16},
+					[]any{alSym("ret")},
+				},
+			),
+			"unvalidated indirect call blr x16",
+		},
+	}
+}
+
 // All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 func xavA64NegCspCases() []any {
@@ -3651,7 +3769,10 @@ func xavA64NegCspCases() []any {
 						xavA64NegGcR14CasesB(),
 						append(
 							xavA64NegGcCsopCases(),
-							append(xavA64NegR672Cases(), append(xavA64NegL2Cases(), xavA64NegX27PinCases())),
+							append(
+								xavA64NegR672Cases(),
+								append(xavA64NegGcBm0CselCases(), append(xavA64NegL2Cases(), xavA64NegX27PinCases())),
+							),
 						),
 					),
 				),

@@ -5147,14 +5147,13 @@ function xavA64StepClo(ins, st, wmask, nconsts) {
   const rbit = (((rd >= 0n) && (rd < 31n) && (!((wmask & xavBit(rd)) === 0n))) ? xavBit(rd) : 0n);
   const clo0 = (al_at(st, 11n) & keep);
   const clofn0 = (al_at(st, 12n) & keep);
-  return [(
-    (al_eq(op, sym("mov-rr")) &&
-      (rbit > 0n) &&
-      (xavI2(ins) < 31n) &&
-      (!((al_at(st, 11n) & xavBit(xavI2(ins))) === 0n)))
-      ? (clo0 | rbit)
-      : clo0
-  ), (
+  return [((al_eq(op, sym("mov-rr")) &&
+    (rbit > 0n) &&
+    (xavI2(ins) < 31n) &&
+    (!((al_at(st, 11n) & xavBit(xavI2(ins))) === 0n))) ? (clo0 | rbit) : ((al_eq(op, sym("adr-lbl-add")) &&
+    (rbit > 0n) &&
+    al_truthy(xavA64CloLblP(xavI2(ins))) &&
+    (xavI3(ins) === 4n)) ? (clo0 | rbit) : clo0)), (
     (al_eq(op, sym("ldur-x")) &&
       (rbit > 0n) &&
       (xavI3(ins) === 4n) &&

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 239 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5167,12 +5167,20 @@ pub fn xa_be_a64_ev_recv_csel(v: Val, s: Val, e: Val, k: Val) -> Val {
     }
 }
 
-/// `(def ...)` texts on `acc` of the results `dsts` (positions from `i`) of a multi-result AIR call whose hot machine
-/// call is `hc` = `(j . path)` in the hot run `h`: the receive `csel` selecting its ABI register (xa-be-a64-ev-recv-csel),
-/// else the last write of the result's RA register (its ABI result register
-/// when it has none, a spilled result) after the call in the run (a receive `csel`, a capture move), else the first
-/// write of its ABI result register after the call (the receive `csel` of the count check), else the call itself for an
-/// ABI result register (`x<g>` / `d<f>`, the GPR and FP result counts so far).
+/// True when `ins` is a multi-value receive `csel` selecting a different ABI result register (`rn != k`).
+// local
+fn xa_be_a64_ev_other_mv_csel_p(ins: Val, k: Val) -> Val {
+    (
+        pairp(ins) &&
+        (
+            al_eq(head(ins), sym("csel")) &&
+            ((nth(3, ins) == 16) && ((nth(4, ins) == "gt") && (!(nth(2, ins) == k))))
+        )
+    )
+}
+
+/// Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
+/// receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
 pub fn xa_be_a64_ev_mv_defs(h: Val, v: Val, dsts: Val, hc: Val, bind: Val, i: Val, g: Val, f: Val, acc: Val, claimed: Val) -> Val {
     if (dsts.is_none() || (head(hc) < 0)) {
         cons(acc, claimed)
@@ -5189,11 +5197,21 @@ pub fn xa_be_a64_ev_mv_defs(h: Val, v: Val, dsts: Val, hc: Val, bind: Val, i: Va
         } else {
             xa_be_a64_ev_recv_csel(v, al_wrap((cj + 1)), nth(2, h), k)
         };
-        let j1 = (if (jc >= 0) { jc } else { (if (rl == "") { -1 } else { xa_be_a64_ev_last_def(v, al_wrap((cj + 1)), nth(2, h), rl) }) });
-        let j = if ((j1 >= 0) || (k >= 8)) {
+        let j1a = (if (jc >= 0) { jc } else { (if (rl == "") { -1 } else { xa_be_a64_ev_last_def(v, al_wrap((cj + 1)), nth(2, h), rl) }) });
+        let j1 = if ((jc < 0) && (j1a >= 0) && al_truthy(&(xa_be_a64_ev_other_mv_csel_p(al_at(v, j1a), k)))) {
+            -1
+        } else {
+            j1a
+        };
+        let ja = if ((j1 >= 0) || (k >= 8)) {
             j1
         } else {
             xa_be_a64_ev_first_def(v, al_wrap((cj + 1)), nth(2, h), abi)
+        };
+        let j = if ((jc < 0) && (ja >= 0) && al_truthy(&(xa_be_a64_ev_other_mv_csel_p(al_at(v, ja), k)))) {
+            -1
+        } else {
+            ja
         };
         let rl_2 = (if (jc >= 0) { concat("x", (nth(1, al_at(v, jc))).to_string()) } else { (if (j == j1) { rl } else { abi }) });
         let txt = (if (j >= 0) { xa_cat4(j.to_string(), concat(" ", i.to_string()), ")) ", xa_ir_sexp_esc(rl_2)) } else { (if (k < 8) { xa_cat4(cj.to_string(), concat(" ", i.to_string()), ")) ", xa_ir_sexp_esc(abi)) } else { None }) });

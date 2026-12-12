@@ -3768,6 +3768,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
       (xav_i2(ins) < int64_t{31}) &&
       (!((al_at_c<11>(st) & xav_bit(xav_i2(ins))) == int64_t{0}))) {
       return (clo0 | rbit);
+    } else if (al_eq(op, al_sym("adr-lbl-add")) &&
+      (rbit > int64_t{0}) &&
+      xav_a64_clo_lbl_p(xav_i2(ins)) &&
+      (xav_i3(ins) == int64_t{4})) {
+      return (clo0 | rbit);
     } else {
       return clo0;
     }

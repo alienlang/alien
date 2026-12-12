@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 239 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5976,12 +5976,18 @@ func xaBeA64EvRecvCsel(v any, s any, e any, k any) any {
 	}
 }
 
-// `(def ...)` texts on `acc` of the results `dsts` (positions from `i`) of a multi-result AIR call whose hot machine
-// call is `hc` = `(j . path)` in the hot run `h`: the receive `csel` selecting its ABI register (xa-be-a64-ev-recv-csel),
-// else the last write of the result's RA register (its ABI result register
-// when it has none, a spilled result) after the call in the run (a receive `csel`, a capture move), else the first
-// write of its ABI result register after the call (the receive `csel` of the count check), else the call itself for an
-// ABI result register (`x<g>` / `d<f>`, the GPR and FP result counts so far).
+// True when `ins` is a multi-value receive `csel` selecting a different ABI result register (`rn != k`).
+// local
+func xaBeA64EvOtherMvCselP(ins any, k any) any {
+	return (pairp(ins) &&
+		alEq(alHead(ins), alSym("csel")) &&
+		alEqual(nth(3, ins), 16) &&
+		alEqual(nth(4, ins), "gt") &&
+		(!(alEqual(nth(2, ins), k))))
+}
+
+// Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
+// receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
 func xaBeA64EvMvDefs(h any, v any, dsts any, hc any, bind any, i any, g any, f any, acc any, claimed any) any {
 	if ((dsts == nil) || (alHead(hc) < 0)) {
 		return alCons(acc, claimed)
@@ -5994,7 +6000,7 @@ func xaBeA64EvMvDefs(h any, v any, dsts any, hc any, bind any, i any, g any, f a
 		rloc := xaBeA64EvRaReg(bind, xaAirVDstName(d))
 		rl := func() any { if alEqual(rloc, "") { return func() any { if (k < 8) { return abi }; return "" }() }; return rloc }()
 		jc := func() any { if (alTruthy(fpP) || (k >= 8)) { return -1 }; return xaBeA64EvRecvCsel(v, alWrap((cj + 1)), nth(2, h), k) }()
-		j1 := func() any {
+		j1a := func() any {
 			if (jc >= 0) {
 				return jc
 			} else if alEqual(rl, "") {
@@ -6003,7 +6009,9 @@ func xaBeA64EvMvDefs(h any, v any, dsts any, hc any, bind any, i any, g any, f a
 				return xaBeA64EvLastDef(v, alWrap((cj + 1)), nth(2, h), rl)
 			}
 		}()
-		j := func() any { if ((j1 >= 0) || (k >= 8)) { return j1 }; return xaBeA64EvFirstDef(v, alWrap((cj + 1)), nth(2, h), abi) }()
+		j1 := func() any { if ((jc < 0) && (j1a >= 0) && alTruthy(xaBeA64EvOtherMvCselP(alAt(v, j1a), k))) { return -1 }; return j1a }()
+		ja := func() any { if ((j1 >= 0) || (k >= 8)) { return j1 }; return xaBeA64EvFirstDef(v, alWrap((cj + 1)), nth(2, h), abi) }()
+		j := func() any { if ((jc < 0) && (ja >= 0) && alTruthy(xaBeA64EvOtherMvCselP(alAt(v, ja), k))) { return -1 }; return ja }()
 		rl_2 := func() any {
 			if (jc >= 0) {
 				return alCat("x", alStr(nth(1, alAt(v, jc))))

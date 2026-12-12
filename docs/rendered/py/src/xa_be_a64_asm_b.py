@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 114 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 115 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2425,6 +2425,34 @@ def xa_be_a64_peep_run_r6_g5(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, 
     else:
         return xa_be_a64_peep_run_r6_g6(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc, ins, r1, op, slot_m, qslot_m, fpd1)
 
+# True when `(bl "rt_alloc_clo")` follows within `k` straight-line setup instructions (before any label, branch, or other call).
+# local
+def xa_be_a64_peep_near_alloc_clo_p(xs, k):
+    if ((xs is None) or (k <= 0)):
+        return None
+    elif al_equal(head(xs), [sym("bl"), "rt_alloc_clo"]):
+        return True
+    elif al_truthy(member(
+        head(head(xs)),
+        [
+            sym("lbl"),
+            sym("b"),
+            sym("bcond"),
+            sym("cbz"),
+            sym("cbnz"),
+            sym("tbz"),
+            sym("tbnz"),
+            sym("bl"),
+            sym("blr"),
+            sym("br"),
+            sym("ret"),
+            sym("brk")
+        ]
+    )):
+        return None
+    else:
+        return xa_be_a64_peep_near_alloc_clo_p(tail(xs), al_wrap((k - 1)))
+
 # Dispatch group 6 of `xa-be-a64-peep-run-r6` covering the `bcond-far cbz-far cbnz-far tbz-far tb...` through `add-r add-r-lsl` arms, split out to
 # respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g7`.
 # local
@@ -2536,6 +2564,9 @@ def xa_be_a64_peep_run_r6_g6(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, 
                     al_num_eq(d, 0) and
                     pairp(r1) and
                     al_equal(head(r1), [sym("bl"), "rt_alloc"]))) and
+                (not (al_eq(op, sym("movz")) and
+                    (al_num_eq(d, 1) or al_num_eq(d, 2)) and
+                    al_truthy(xa_be_a64_peep_near_alloc_clo_p(r1, 4)))) and
                 (((not (sig is None)) and al_equal(cur, sig)) or
                     ((not al_truthy(has_movk)) and
                         (not (cval is None)) and

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 152 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4047,6 +4047,31 @@ function xavA64GcAndbmFixP(immr, imms) {
   );
 }
 
+/** True when a 64-bit `N=0` repeating bitmask immediate `(immr, imms)` has low 3 bits `000` (32/16/8/4-bit elements). */
+// local
+/** @param {bigint} immr @param {bigint} imms @returns {boolean} */
+function xavA64GcBm0FixP(immr, imms) {
+  return (
+    (
+      al_bool((immr >= 1n)) &&
+      (al_bool((immr <= 29n)) && (al_bool((imms >= 0n)) && al_bool((imms < immr))))
+    ) ||
+    (
+      (
+        al_bool((immr >= 1n)) &&
+        (al_bool((immr <= 13n)) && (al_bool((imms >= 32n)) && al_bool((al_wrap((imms - 32n)) < immr))))
+      ) ||
+      (
+        (
+          al_bool((immr >= 1n)) &&
+          (al_bool((immr <= 5n)) && (al_bool((imms >= 48n)) && al_bool((al_wrap((imms - 48n)) < immr))))
+        ) ||
+        (al_bool((immr === 1n)) && al_bool((imms === 56n)))
+      )
+    )
+  );
+}
+
 /** True when `(ubfm rd rn immr imms)` is a `ubfiz`/`lsl` left-inserting by `64 - immr >= 3` bits (`1 <= immr <= 61`, `0 <= imms < immr`). */
 // local
 /** @param {bigint} immr @param {bigint} imms @returns {boolean} */
@@ -4896,9 +4921,11 @@ function xavA64GcStepGprAlu(ins, st0) {
       return st0;
     } else {
       const isPf = (al_truthy(xavA64GcRegPfixP(r1, pfix)) ? xavA64GcRegPfixP(r2, pfix) : null);
+      const inm0 = ((((r1 >= 0n) && (r1 < 31n)) ? (xavBit(r1) | al_map_get_or(om, r1, 0n)) : 0n) | (((r2 >= 0n) && (r2 < 31n)) ? (xavBit(r2) | al_map_get_or(om, r2, 0n)) : 0n));
+      const inm1 = ((inm0 === 0n) ? 0n : xavA64GcExpandCopies(mapKeys(om), om, inm0, inm0));
+      const inm = (((rd >= 0n) && (rd < 31n)) ? (inm1 & (xavBit(rd) ^ -1n)) : inm1);
       const s1 = xavA64GcUpdGpr(st0, rd, isPf, null, isPf, null, null, 0n, -2n);
-      const inm = ((((r1 >= 0n) && (r1 < 31n)) ? (xavBit(r1) | al_map_get_or(om, r1, 0n)) : 0n) | (((r2 >= 0n) && (r2 < 31n)) ? (xavBit(r2) | al_map_get_or(om, r2, 0n)) : 0n));
-      if (((rd >= 0n) && (rd < 31n) && (!(inm === 0n)) && ((inm & xavBit(rd)) === 0n))) {
+      if (((rd >= 0n) && (rd < 31n) && (!(inm === 0n)))) {
         return mapPut(s1, 15n, mapPut(al_at(s1, 15n), rd, inm));
       } else {
         return s1;
@@ -4919,42 +4946,23 @@ function xavA64GcStepGprAlu(ins, st0) {
       const isPf = (al_truthy(m8) ? xavA64GcRegPfixP(rn, pfix) : null);
       return xavA64GcUpdGpr(st0, rd, isPf, null, isPf, null, null, 0n, -2n);
     }
-  } else if ((al_eq(op, sym("add-r-lsl")) ||
-    al_eq(op, sym("sub-r-lsl")) ||
-    al_eq(op, sym("orr-r-lsl")) ||
-    al_eq(op, sym("eor-r-lsl")) ||
-    al_eq(op, sym("and-r-lsl")))) {
-    const rd = xavI1(ins);
-    const r1 = xavI2(ins);
-    const r2 = xavI3(ins);
-    const sh = xavI4(ins);
-    if ((!(al_truthy(fixnump(rd)) &&
-      al_truthy(fixnump(r1)) &&
-      al_truthy(fixnump(r2)) &&
-      al_truthy(fixnump(sh))))) {
-      return st0;
-    } else {
-      const r2Pf = ((sh >= 3n) ? true : xavA64GcRegPfixP(r2, pfix));
-      const isPf = (
-        al_eq(op, sym("and-r-lsl"))
-          ? al_or(xavA64GcRegPfixP(r1, pfix), () => r2Pf)
-          : (al_truthy(xavA64GcRegPfixP(r1, pfix)) ? r2Pf : null)
-      );
-      return xavA64GcUpdGpr(st0, rd, isPf, null, isPf, null, null, 0n, -2n);
-    }
-  } else if ((al_eq(op, sym("madd")) || al_eq(op, sym("msub")))) {
+  } else if ((al_eq(op, sym("orr-bm0")) || al_eq(op, sym("eor-bm0")) || al_eq(op, sym("and-bm0")))) {
     const rd = xavI1(ins);
     const rn = xavI2(ins);
-    const rm = xavI3(ins);
-    const ra = xavI4(ins);
+    const ir = xavI3(ins);
+    const is = xavI4(ins);
     if ((!(al_truthy(fixnump(rd)) &&
       al_truthy(fixnump(rn)) &&
-      al_truthy(fixnump(rm)) &&
-      al_truthy(fixnump(ra))))) {
+      al_truthy(fixnump(ir)) &&
+      al_truthy(fixnump(is))))) {
       return st0;
     } else {
-      const prodPf = al_or(xavA64GcRegPfixP(rn, pfix), () => xavA64GcRegPfixP(rm, pfix));
-      const isPf = (al_truthy(prodPf) ? xavA64GcRegPfixP(ra, pfix) : null);
+      const m8 = xavA64GcBm0FixP(ir, is);
+      const isPf = (
+        al_eq(op, sym("and-bm0"))
+          ? (al_truthy(m8) ? m8 : xavA64GcRegPfixP(rn, pfix))
+          : (al_truthy(m8) ? xavA64GcRegPfixP(rn, pfix) : null)
+      );
       return xavA64GcUpdGpr(st0, rd, isPf, null, isPf, null, null, 0n, -2n);
     }
   } else if ((al_eq(op, sym("add-r")) ||
@@ -5245,11 +5253,12 @@ function xavA64GcStepGpr(ins, st0) {
       const keepCi = (al_bool((!(rd === al_at(st0, 13n)))) && al_bool(((al_at(st0, 12n) & xavBit(rd)) === 0n)));
       const ncfxm = (al_truthy(keepCi) ? al_at(st0, 12n) : 0n);
       const ncinv = (al_truthy(keepCi) ? al_at(st0, 13n) : -2n);
-      const orig = (
+      const orig0 = (
         ((rs >= 0n) && (rs < 31n) && om.has(al_wrap((rs + 256n))))
           ? (om.get(al_wrap((rs + 256n))) ?? null)
           : rs
       );
+      const orig = ((orig0 === rd) ? rs : orig0);
       const s1 = xavA64GcUpdGpr(st0, rd, xavA64GcRegTagP(rs, rr), xavA64GcRegNfxP(rs, nfx), xavA64GcRegPfixP(rs, pfix), (al_bool((rs >= 0n)) && (al_bool((rs < 31n)) && al_bool((!((am & xavBit(rs)) === 0n))))), ((rs === 31n) ? 0n : (cs.has(rs) ? (cs.get(rs) ?? null) : null)), ncfxm, ncinv);
       const s2 = (
         ((rd >= 0n) && (rd < 31n) && (rs >= 0n) && (rs < 31n) && om.has(al_wrap((600n + rs))))
@@ -5294,33 +5303,18 @@ function xavA64GcStepGpr(ins, st0) {
           )
           : null
       );
-      const ci = al_at(st0, 13n);
-      const cf = al_at(st0, 12n);
+      const fxm = (
+        ((al_at(st0, 13n) === -1n) && (!(al_at(st0, 12n) === 0n)))
+          ? (xavA64GcExpandCopies(mapKeys(om), om, al_at(st0, 12n), al_at(st0, 12n)) & ((am | 2080374784n) ^ -1n))
+          : 0n
+      );
       const r1Fx = (
-        al_bool((ci === -1n)) &&
-        (
-          (al_equal(cc, "eq") || al_equal(cc, "e")) &&
-          (
-            al_bool((r1 >= 0n)) &&
-            (
-              al_bool((r1 < 26n)) &&
-              (al_bool(((am & xavBit(r1)) === 0n)) && al_bool((!((cf & xavBit(r1)) === 0n))))
-            )
-          )
-        )
+        (al_equal(cc, "eq") || al_equal(cc, "e")) &&
+        (al_bool((r1 >= 0n)) && (al_bool((r1 < 26n)) && al_bool((!((fxm & xavBit(r1)) === 0n)))))
       );
       const r2Fx = (
-        al_bool((ci === -1n)) &&
-        (
-          al_equal(cc, "ne") &&
-          (
-            al_bool((r2 >= 0n)) &&
-            (
-              al_bool((r2 < 26n)) &&
-              (al_bool(((am & xavBit(r2)) === 0n)) && al_bool((!((cf & xavBit(r2)) === 0n))))
-            )
-          )
-        )
+        al_equal(cc, "ne") &&
+        (al_bool((r2 >= 0n)) && (al_bool((r2 < 26n)) && al_bool((!((fxm & xavBit(r2)) === 0n)))))
       );
       const isPf = (
         al_truthy(mvKeep)

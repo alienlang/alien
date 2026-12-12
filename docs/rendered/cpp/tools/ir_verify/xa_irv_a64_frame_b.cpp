@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 152 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -531,6 +531,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] bool xav_a64_gc_any_nonentry_bparams_p(auto blks, bool seen_entry);
 [[nodiscard]] XaiIntIntMap xav_a64_gc_orrm_kill_stk(std::vector<AlVal> ks, XaiIntIntMap om, int64_t lo, int64_t hi);
 [[nodiscard]] XaiIntIntMap xav_a64_gc_del_mask(std::vector<AlVal> ks, XaiIntIntMap cs, int64_t wm);
+[[nodiscard]] int64_t xav_a64_gc_expand_copies(std::vector<AlVal> ks, XaiIntIntMap om, int64_t rm, int64_t acc);
 [[nodiscard]] std::tuple<std::vector<AlVal>, AlMap> xav_a64_gc_push_lbls(std::vector<AlVal> lbls, std::vector<AlVal> st, XaiStrIntMap l2b, std::vector<AlVal> wl, AlMap in_m);
 [[nodiscard]] std::tuple<bool, std::string> xav_a64_gc_verify_mod_loop(std::vector<AlVal> fents, auto lmod, AlMap cfgm, XaiStrSet sn, XaiStrSet ln, XaiStrIntMap lf);
 
@@ -5989,6 +5990,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return ((immr >= int64_t{1}) && (immr <= int64_t{61}) && (imms >= int64_t{0}) && (imms < immr));
 }
 
+/// True when a 64-bit `N=0` repeating bitmask immediate `(immr, imms)` has low 3 bits `000` (32/16/8/4-bit elements).
+// local
+[[nodiscard]] bool xav_a64_gc_bm0_fix_p(int64_t immr, int64_t imms) {
+  return (((immr >= int64_t{1}) && (immr <= int64_t{29}) && (imms >= int64_t{0}) && (imms < immr)) ||
+    ((immr >= int64_t{1}) &&
+      (immr <= int64_t{13}) &&
+      (imms >= int64_t{32}) &&
+      (al_fx_sub(imms, int64_t{32}) < immr)) ||
+    ((immr >= int64_t{1}) &&
+      (immr <= int64_t{5}) &&
+      (imms >= int64_t{48}) &&
+      (al_fx_sub(imms, int64_t{48}) < immr)) ||
+    ((immr == int64_t{1}) && (imms == int64_t{56})));
+}
+
 /// True when `(ubfm rd rn immr imms)` is a `ubfiz`/`lsl` left-inserting by `64 - immr >= 3` bits (`1 <= immr <= 61`, `0 <= imms < immr`).
 // local
 [[nodiscard]] bool xav_a64_gc_ubfm_fix_p(int64_t immr, int64_t imms) {
@@ -7073,6 +7089,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return st0;
     } else {
       const auto is_pf = (xav_a64_gc_reg_pfix_p(r1, pfix) && xav_a64_gc_reg_pfix_p(r2, pfix));
+      const auto inm0 = (al_if(((r1 >= int64_t{0}) && (r1 < int64_t{31})), [&]() { return (xav_bit(r1) | al_map_get_or(om, r1, int64_t{0})); }, [&]() { return int64_t{0}; }) | al_if(((r2 >= int64_t{0}) && (r2 < int64_t{31})), [&]() { return (xav_bit(r2) | al_map_get_or(om, r2, int64_t{0})); }, [&]() { return int64_t{0}; }));
+      const auto inm1 = al_if((inm0 == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return xav_a64_gc_expand_copies(al_map_keys(om), om, inm0, inm0); });
+      const auto inm = al_if(((rd >= int64_t{0}) && (rd < int64_t{31})), [&]() { return (inm1 & (xav_bit(rd) ^ int64_t{-1})); }, [&]() { return inm1; });
       const auto s1 = xav_a64_gc_upd_gpr(
         st0,
         rd,
@@ -7084,11 +7103,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{0},
         int64_t{-2}
       );
-      const auto inm = (al_if(((r1 >= int64_t{0}) && (r1 < int64_t{31})), [&]() { return (xav_bit(r1) | al_map_get_or(om, r1, int64_t{0})); }, [&]() { return int64_t{0}; }) | al_if(((r2 >= int64_t{0}) && (r2 < int64_t{31})), [&]() { return (xav_bit(r2) | al_map_get_or(om, r2, int64_t{0})); }, [&]() { return int64_t{0}; }));
-      if ((rd >= int64_t{0}) &&
-        (rd < int64_t{31}) &&
-        (!(inm == int64_t{0})) &&
-        ((inm & xav_bit(rd)) == int64_t{0})) {
+      if ((rd >= int64_t{0}) && (rd < int64_t{31}) && (!(inm == int64_t{0}))) {
         return al_put(s1, int64_t{15}, al_put(al_at_c<15>(s1), rd, inm));
       } else {
         return s1;
@@ -7119,48 +7134,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{-2}
       );
     }
-  } else if (al_eq(op, al_sym("add-r-lsl")) ||
-    al_eq(op, al_sym("sub-r-lsl")) ||
-    al_eq(op, al_sym("orr-r-lsl")) ||
-    al_eq(op, al_sym("eor-r-lsl")) ||
-    al_eq(op, al_sym("and-r-lsl"))) {
-    const auto rd = xav_i1(ins);
-    const auto r1 = xav_i2(ins);
-    const auto r2 = xav_i3(ins);
-    const auto sh = xav_i4(ins);
-    if (!(al_truthy(fixnump(rd)) &&
-      al_truthy(fixnump(r1)) &&
-      al_truthy(fixnump(r2)) &&
-      al_truthy(fixnump(sh)))) {
-      return st0;
-    } else {
-      const auto r2_pf = ((sh >= int64_t{3}) || xav_a64_gc_reg_pfix_p(r2, pfix));
-      const auto is_pf = al_if(al_eq(op, al_sym("and-r-lsl")), [&]() { return al_or(xav_a64_gc_reg_pfix_p(r1, pfix), [&]() -> AlVal { return r2_pf; }); }, [&]() { return al_and(xav_a64_gc_reg_pfix_p(r1, pfix), [&]() -> AlVal { return r2_pf; }); });
-      return xav_a64_gc_upd_gpr(
-        st0,
-        rd,
-        al_truthy(is_pf),
-        false,
-        al_truthy(is_pf),
-        false,
-        nullptr,
-        int64_t{0},
-        int64_t{-2}
-      );
-    }
-  } else if (al_eq(op, al_sym("madd")) || al_eq(op, al_sym("msub"))) {
+  } else if (al_eq(op, al_sym("orr-bm0")) ||
+    al_eq(op, al_sym("eor-bm0")) ||
+    al_eq(op, al_sym("and-bm0"))) {
     const auto rd = xav_i1(ins);
     const auto rn = xav_i2(ins);
-    const auto rm = xav_i3(ins);
-    const auto ra = xav_i4(ins);
+    const auto ir = xav_i3(ins);
+    const auto is = xav_i4(ins);
     if (!(al_truthy(fixnump(rd)) &&
       al_truthy(fixnump(rn)) &&
-      al_truthy(fixnump(rm)) &&
-      al_truthy(fixnump(ra)))) {
+      al_truthy(fixnump(ir)) &&
+      al_truthy(fixnump(is)))) {
       return st0;
     } else {
-      const auto prod_pf = (xav_a64_gc_reg_pfix_p(rn, pfix) || xav_a64_gc_reg_pfix_p(rm, pfix));
-      const auto is_pf = al_and(prod_pf, [&]() -> AlVal { return xav_a64_gc_reg_pfix_p(ra, pfix); });
+      const auto m8 = xav_a64_gc_bm0_fix_p(ir, is);
+      const auto is_pf = al_if(al_eq(op, al_sym("and-bm0")), [&]() { return al_or(m8, [&]() -> AlVal { return xav_a64_gc_reg_pfix_p(rn, pfix); }); }, [&]() { return al_and(m8, [&]() -> AlVal { return xav_a64_gc_reg_pfix_p(rn, pfix); }); });
       return xav_a64_gc_upd_gpr(
         st0,
         rd,
@@ -7655,7 +7643,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto keep_ci = ((!(rd == al_at_c<13>(st0))) && ((al_at_c<12>(st0) & xav_bit(rd)) == int64_t{0}));
       const auto ncfxm = al_if(al_truthy(keep_ci), [&]() { return al_at_c<12>(st0); }, [&]() { return int64_t{0}; });
       const auto ncinv = al_if(al_truthy(keep_ci), [&]() { return al_at_c<13>(st0); }, [&]() { return int64_t{-2}; });
-      const auto orig = al_if(((rs >= int64_t{0}) && (rs < int64_t{31}) && al_has(om, al_fx_add(rs, int64_t{256}))), [&]() { return al_get(om, al_fx_add(rs, int64_t{256})); }, [&]() { return rs; });
+      const auto orig0 = al_if(((rs >= int64_t{0}) && (rs < int64_t{31}) && al_has(om, al_fx_add(rs, int64_t{256}))), [&]() { return al_get(om, al_fx_add(rs, int64_t{256})); }, [&]() { return rs; });
+      const auto orig = al_if((orig0 == rd), [&]() { return rs; }, [&]() { return orig0; });
       const auto s1 = xav_a64_gc_upd_gpr(
         st0,
         rd,
@@ -7720,20 +7709,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
         (al_map_get_or(om, int64_t{131}, int64_t{-1}) == rd) &&
         (!((al_map_get_or(om, int64_t{129}, int64_t{0}) & xav_bit(rd)) == int64_t{0})) &&
         xav_a64_gc_reg_pfix_p(r1, pfix));
-      const auto ci = al_at_c<13>(st0);
-      const auto cf = al_at_c<12>(st0);
-      const auto r1_fx = ((ci == int64_t{-1}) &&
-        (al_equal(cc, "eq") || al_equal(cc, "e")) &&
+      const auto fxm = al_if(((al_at_c<13>(st0) == int64_t{-1}) && (!(al_at_c<12>(st0) == int64_t{0}))), [&]() { return (xav_a64_gc_expand_copies(al_map_keys(om), om, al_at_c<12>(st0), al_at_c<12>(st0)) & ((am | int64_t{2080374784}) ^ int64_t{-1})); }, [&]() { return int64_t{0}; });
+      const auto r1_fx = ((al_equal(cc, "eq") || al_equal(cc, "e")) &&
         (r1 >= int64_t{0}) &&
         (r1 < int64_t{26}) &&
-        ((am & xav_bit(r1)) == int64_t{0}) &&
-        (!((cf & xav_bit(r1)) == int64_t{0})));
-      const auto r2_fx = ((ci == int64_t{-1}) &&
-        al_equal(cc, "ne") &&
+        (!((fxm & xav_bit(r1)) == int64_t{0})));
+      const auto r2_fx = (al_equal(cc, "ne") &&
         (r2 >= int64_t{0}) &&
         (r2 < int64_t{26}) &&
-        ((am & xav_bit(r2)) == int64_t{0}) &&
-        (!((cf & xav_bit(r2)) == int64_t{0})));
+        (!((fxm & xav_bit(r2)) == int64_t{0})));
       const auto is_pf = al_or(
         mv_keep,
         [&]() -> AlVal {

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 163 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 164 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_peep_nop_p/1, xa_be_a64_peep_al_get/2, xa_be_a64_peep_al_has_copy_p/2, xa_be_a64_peep_al_del_copy_loop/4, xa_be_a64_peep_al_del_copy/3, xa_be_a64_peep_al_has_and_p/2, xa_be_a64_peep_al_del_and_loop/3, xa_be_a64_peep_al_del_and/3, xa_be_a64_peep_al_has_slot_reg_p/2, xa_be_a64_peep_al_del_slot_reg_loop/3, xa_be_a64_peep_al_del_slot_reg/3, xa_be_a64_peep_al_has_slot_off_p/2, xa_be_a64_peep_al_del_slot_off_loop/3, xa_be_a64_peep_al_del_slot_off/3, xa_be_a64_peep_al_del_slot_overlap/4, xa_be_a64_peep_local_lbl_p/1, xa_be_a64_peep_count_refs/2, xa_be_a64_peep_first_nonlbl_tail/1, xa_be_a64_peep_first_nonlbl/1, xa_be_a64_peep_build_jmp_map_ex/4, xa_be_a64_peep_build_jmp_map/3, xa_be_a64_peep_resolve_jmp/3, xa_be_a64_peep_rewrite_jmps_ex/4, xa_be_a64_peep_rewrite_jmps/3, xa_be_a64_peep_thread_jmps/1, xa_be_a64_peep_strip_unref_lbls_loop/3, xa_be_a64_peep_has_unref_lbl_p/2, xa_be_a64_peep_strip_unref_lbls/2, xa_be_a64_peep_skip_unref_lbls/2, xa_be_a64_peep_flag_sink_p/1, xa_be_a64_peep_flag_reader_p/1, xa_be_a64_peep_flags_dead_next_p/3, xa_be_a64_peep_flags_dead_blk_p/3, xa_be_a64_peep_flags_dead_both_p/3, xa_be_a64_peep_ret1_body_p/3, xa_be_a64_peep_bump_ref/2, xa_be_a64_peep_label_info_ex/6, xa_be_a64_peep_label_info/4, xa_be_a64_peep_load_rx_info/1, xa_be_a64_peep_store_rx_info/1, xa_be_a64_peep_fp_rx_op_p/1, xa_be_a64_peep_load_wk/1, xa_be_a64_peep_fold_add_load/2, xa_be_a64_peep_invert_br/2, xa_be_a64_peep_br_tgt/1, xa_be_a64_peep_leading_lbl_p/2, xa_be_a64_peep_kills_gpr_p/2, xa_be_a64_peep_fold_mov_op/3, xa_be_a64_peep_not_reads_gpr_p/2, xa_be_a64_peep_gpr_dead_in_p/3, xa_be_a64_peep_fold_mov_mem/4, xa_be_a64_peep_try_retarget/2, xa_be_a64_peep_kills_fpr_p/2, xa_be_a64_peep_try_fp_retarget/2, xa_be_a64_peep_fold_add_add/2, xa_be_a64_peep_fold_mul_add_ex/3, xa_be_a64_peep_fold_mul_add/2, xa_be_a64_peep_sh_op/2, xa_be_a64_peep_sh_cmp_op/2, xa_be_a64_peep_fold_shift_alu_core/3, xa_be_a64_peep_fold_shift_alu_ex/3, xa_be_a64_peep_fold_shift_alu/2, xa_be_a64_peep_al_has_ext_p/2, xa_be_a64_peep_al_del_ext_loop/3, xa_be_a64_peep_al_del_ext/3, xa_be_a64_peep_movz_ext/2, xa_be_a64_peep_movn_ext/2, xa_be_a64_peep_cp_reg/2, xa_be_a64_peep_copy_prop/2, xa_be_a64_peep_copy_prop_fpd/3, xa_be_a64_peep_join_ext/2, xa_be_a64_peep_reg_ext/2, xa_be_a64_peep_op_ext/1, xa_be_a64_peep_ext_redundant_p/3, xa_be_a64_peep_mem_info/1, xa_be_a64_peep_try_pair_ldst/2, xa_be_a64_peep_pure_reg_mid_p/1, xa_be_a64_peep_mid_reads_p/2, xa_be_a64_peep_pair_ldst_ex/3, xa_be_a64_peep_pair_ldst/2, xa_be_a64_peep_single_gpr_def_p/1, xa_be_a64_peep_trim_acc_lbl/2, xa_be_a64_peep_fold_addr_rx/3, xa_be_a64_peep_fold_mov_cmp_br/4, xa_be_a64_peep_rt_sv_p/1, xa_be_a64_peep_csig_kill/2, xa_be_a64_peep_fpd_set/3, xa_be_a64_peep_fpd_src_p/2, xa_be_a64_peep_fpd_alu1_p/4, xa_be_a64_peep_fpd_lbl_in/2, xa_be_a64_peep_fpd_step/4, xa_be_a64_peep_fpd_store_hit_p/2, xa_be_a64_peep_fpd_esc_data_p/3, xa_be_a64_peep_fpd_escape_p/2, xa_be_a64_peep_fpd_addr_lbls/2, xa_be_a64_peep_fpd_join/3, xa_be_a64_peep_fpd_scan/5, xa_be_a64_peep_fpd_fix/4, xa_be_a64_peep_fpd_env/2, xa_be_a64_peep_fold_cset_bitop/4, xa_be_a64_peep_fold_cmp_1bit/6, xa_be_a64_peep_fold_tail_diamond/5, xa_be_a64_post_share_idx11_blk/4, xa_be_a64_post_b1_solve/4, xa_be_a64_post_rw_blk_tail_ex/6]).
 
@@ -2842,11 +2842,30 @@ xa_be_a64_peep_epi_const_lbl_p(Lbl) ->
         false -> nil
     end.
 
+%% True when instruction list `xs` publishes a multi-value return count to `[x28 + 216]`.
+% local
+xa_be_a64_peep_has_mv_store_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Ins = al_car(Xs),
+            ((is_list(Ins) andalso Ins =/= []) andalso
+                ((al_car(Ins) =:= 'str-x') orelse (al_car(Ins) =:= 'stur-x')) andalso
+                (al_nth(2, Ins) =:= 28) andalso
+                (al_nth(3, Ins) =:= 216))
+        end) of
+            true -> true;
+            false -> xa_be_a64_peep_has_mv_store_p(al_cdr(Xs))
+        end
+    end.
+
 %% Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 %% returns `(list n has-clr key)` where `key` is `(cons term core-seq)` (`n >= 2` framed core insns ending in
-%% `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or an `adr-ldr-x 0` return tail.
+%% `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`, or split from MV-publish
+%% epilogues preceded by `(str-x r 28 224)` (`r != 31`) when `has-mv` is true so single-value returns never merge into
+%% multi-value `(ret)` epilogues).
 % local
-xa_be_a64_peep_epi_match(Term, RevPref) ->
+xa_be_a64_peep_epi_match(Term, RevPref, HasMv) ->
     case ((is_list(RevPref) andalso RevPref =/= []) andalso
         (al_car(RevPref) =:= ['ldp-post', 29, 30, 31, 2])) of
         true -> Tk = xa_be_a64_peep_epi_take(RevPref, nil, 0),
@@ -2854,9 +2873,21 @@ xa_be_a64_peep_epi_match(Term, RevPref) ->
         Core = al_nth(1, Tk),
         Rem = al_nth(2, Tk),
         HasClr = ((is_list(Rem) andalso Rem =/= []) andalso (al_car(Rem) =:= ['str-x', 31, 28, 224])),
-        case (N >= 2) of
-            true -> [N, HasClr, al_cons(Term, Core)];
+        IsMvPub = case al_truthy(HasMv) of
+            true ->
+                ((is_list(Rem) andalso Rem =/= []) andalso
+                    (al_car(al_car(Rem)) =:= 'str-x') andalso
+                    (al_nth(2, al_car(Rem)) =:= 28) andalso
+                    (al_nth(3, al_car(Rem)) =:= 224) andalso
+                    (not (al_nth(1, al_car(Rem)) =:= 31)));
             false -> nil
+        end,
+        case (N < 2) of
+            true -> nil;
+            false -> case al_truthy(IsMvPub) of
+                true -> nil;
+                false -> [N, HasClr, al_cons(Term, Core)]
+            end
         end;
         false -> case ((al_car(Term) =:= ret) andalso
             (is_list(RevPref) andalso RevPref =/= []) andalso
@@ -2879,18 +2910,18 @@ xa_be_a64_peep_epi_match(Term, RevPref) ->
 
 %% Scan `xs` to collect existing label names, per-core `(tot . clr)` occurrence counts, and deterministic key order.
 % local
-xa_be_a64_peep_epi_scan(Xs, RevPref, LblsM, CntM, Order) ->
+xa_be_a64_peep_epi_scan(Xs, RevPref, LblsM, CntM, Order, HasMv) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> [LblsM, CntM, lists:reverse(Order)];
         false ->
             Ins = al_car(Xs),
             Op = al_car(Ins),
             case (Op =:= lbl) of
-                true -> xa_be_a64_peep_epi_scan(al_cdr(Xs), nil, al_put(LblsM, al_nth(1, Ins), true), CntM, Order);
+                true -> xa_be_a64_peep_epi_scan(al_cdr(Xs), nil, al_put(LblsM, al_nth(1, Ins), true), CntM, Order, HasMv);
                 false -> case al_truthy(xa_be_a64_peep_epi_term_p(Ins)) of
-                    true -> Mt = xa_be_a64_peep_epi_match(Ins, RevPref),
+                    true -> Mt = xa_be_a64_peep_epi_match(Ins, RevPref, HasMv),
                     case (Mt =:= nil orelse Mt =:= []) of
-                        true -> xa_be_a64_peep_epi_scan(al_cdr(Xs), nil, LblsM, CntM, Order);
+                        true -> xa_be_a64_peep_epi_scan(al_cdr(Xs), nil, LblsM, CntM, Order, HasMv);
                         false ->
                             HasClr = al_nth(1, Mt),
                             Key = al_nth(2, Mt),
@@ -2910,9 +2941,9 @@ end)),
                                 true -> al_cons(Key, Order);
                                 false -> Order
                             end,
-                            xa_be_a64_peep_epi_scan(al_cdr(Xs), nil, LblsM, al_put(CntM, Key, al_cons(Tot, Clr)), Ord1)
+                            xa_be_a64_peep_epi_scan(al_cdr(Xs), nil, LblsM, al_put(CntM, Key, al_cons(Tot, Clr)), Ord1, HasMv)
                     end;
-                    false -> xa_be_a64_peep_epi_scan(al_cdr(Xs), al_cons(Ins, RevPref), LblsM, CntM, Order)
+                    false -> xa_be_a64_peep_epi_scan(al_cdr(Xs), al_cons(Ins, RevPref), LblsM, CntM, Order, HasMv)
                 end
             end
     end.
@@ -2976,20 +3007,20 @@ xa_be_a64_peep_drop_n(Xs, N) ->
 %% Rewrite duplicate framed return/tail-call epilogues (including mixed `str xzr, [x28, #224]` + elided sites)
 %% and `rt_val_t` return tails using pre-assigned `plan-m`.
 % local
-xa_be_a64_peep_epi_rw(Xs, PlanM, EmittedM, Acc, Chg) ->
+xa_be_a64_peep_epi_rw(Xs, PlanM, EmittedM, Acc, Chg, HasMv) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_cons(Chg, lists:reverse(Acc));
         false ->
             Ins = al_car(Xs),
             case al_truthy(xa_be_a64_peep_epi_term_p(Ins)) of
                 true ->
-                    Mt = xa_be_a64_peep_epi_match(Ins, Acc),
+                    Mt = xa_be_a64_peep_epi_match(Ins, Acc, HasMv),
                     Plan = case (Mt =:= nil orelse Mt =:= []) of
                         true -> nil;
                         false -> maps:get(al_nth(2, Mt), PlanM, nil)
                     end,
                     case (Plan =:= nil orelse Plan =:= []) of
-                        true -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons(Ins, Acc), Chg);
+                        true -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons(Ins, Acc), Chg, HasMv);
                         false ->
                             N = al_nth(0, Mt),
                             HasClr = al_nth(1, Mt),
@@ -3005,39 +3036,39 @@ xa_be_a64_peep_epi_rw(Xs, PlanM, EmittedM, Acc, Chg) ->
                             Done = maps:is_key(Key, EmittedM),
                             case (Pk =:= 'clr-only') of
                                 true -> case al_truthy(Done) of
-                                    true -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons([b, L0], BaseClr), true);
+                                    true -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons([b, L0], BaseClr), true, HasMv);
                                     false ->
                                         Acc1 = al_cons(Ins, xa_rev_prepend(Seq, [['str-x', 31, 28, 224] | al_cons([lbl, L0], BaseClr)])),
-                                        xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, al_put(EmittedM, Key, true), Acc1, true)
+                                        xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, al_put(EmittedM, Key, true), Acc1, true, HasMv)
                                 end;
                                 false -> case (Pk =:= 'core-only') of
                                     true -> case al_truthy(Done) of
-                                        true -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons([b, L0], BaseCore), true);
+                                        true -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons([b, L0], BaseCore), true, HasMv);
                                         false ->
                                             Acc1_1 = al_cons(Ins, xa_rev_prepend(Seq, al_cons([lbl, L0], BaseCore))),
-                                            xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, al_put(EmittedM, Key, true), Acc1_1, true)
+                                            xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, al_put(EmittedM, Key, true), Acc1_1, true, HasMv)
                                     end;
                                     false -> case (Pk =:= 'one-clr') of
                                         true -> case al_truthy(HasClr) of
                                             true ->
                                                 Acc1_2 = al_cons(Ins, xa_rev_prepend(Seq, al_cons([lbl, L0], BaseCore))),
-                                                xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, Acc1_2, true);
-                                            false -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons([b, L0], BaseCore), true)
+                                                xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, Acc1_2, true, HasMv);
+                                            false -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons([b, L0], BaseCore), true, HasMv)
                                         end;
                                         false -> L1 = al_nth(2, Plan),
                                         case (not al_truthy(HasClr)) of
-                                            true -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons([b, L1], BaseCore), true);
+                                            true -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons([b, L1], BaseCore), true, HasMv);
                                             false -> case al_truthy(Done) of
-                                                true -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons([b, L0], BaseClr), true);
+                                                true -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons([b, L0], BaseClr), true, HasMv);
                                                 false -> Acc1_3 = al_cons(Ins, xa_rev_prepend(Seq, [[lbl, L1] | [['str-x', 31, 28, 224] | al_cons([lbl, L0], BaseClr)]])),
-                                                xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, al_put(EmittedM, Key, true), Acc1_3, true)
+                                                xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, al_put(EmittedM, Key, true), Acc1_3, true, HasMv)
                                             end
                                         end
                                     end
                                 end
                             end
                     end;
-                false -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons(Ins, Acc), Chg)
+                false -> xa_be_a64_peep_epi_rw(al_cdr(Xs), PlanM, EmittedM, al_cons(Ins, Acc), Chg, HasMv)
             end
     end.
 
@@ -3051,7 +3082,8 @@ xa_be_a64_peep_merge_epilogues(Xs) ->
         al_truthy(xa_be_a64_str_pfx_p(al_car(al_cdr(al_car(Xs))), "__xat_"))) of
         true -> Xs;
         false ->
-            Sc = xa_be_a64_peep_epi_scan(Xs, nil, #{}, #{}, nil),
+            HasMv = xa_be_a64_peep_has_mv_store_p(Xs),
+            Sc = xa_be_a64_peep_epi_scan(Xs, nil, #{}, #{}, nil, HasMv),
             LblsM = al_nth(0, Sc),
             CntM = al_nth(1, Sc),
             Order = al_nth(2, Sc),
@@ -3063,7 +3095,7 @@ xa_be_a64_peep_merge_epilogues(Xs) ->
                     case (al_len(PlanM) =:= 0) of
                         true -> Xs;
                         false ->
-                            Rw = xa_be_a64_peep_epi_rw(Xs, PlanM, #{}, nil, nil),
+                            Rw = xa_be_a64_peep_epi_rw(Xs, PlanM, #{}, nil, nil, HasMv),
                             case al_truthy(al_car(Rw)) of
                                 true -> xa_be_a64_peep_strip_dead_blks(xa_be_a64_peep_thread_jmps(al_cdr(Rw)));
                                 false -> Xs

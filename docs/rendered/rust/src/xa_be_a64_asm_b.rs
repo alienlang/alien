@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 115 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2749,6 +2749,36 @@ fn xa_be_a64_peep_run_r6_g5(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
     }
 }
 
+/// True when `(bl "rt_alloc_clo")` follows within `k` straight-line setup instructions (before any label, branch, or other call).
+// local
+fn xa_be_a64_peep_near_alloc_clo_p(xs: Val, k: Val) -> Val {
+    if (xs.is_none() || (k <= 0)) {
+        None
+    } else if (head(xs) == vec![sym("bl"), "rt_alloc_clo"]) {
+        true
+    } else if al_truthy(&(member(
+        head(head(xs)),
+        vec![
+            sym("lbl"),
+            sym("b"),
+            sym("bcond"),
+            sym("cbz"),
+            sym("cbnz"),
+            sym("tbz"),
+            sym("tbnz"),
+            sym("bl"),
+            sym("blr"),
+            sym("br"),
+            sym("ret"),
+            sym("brk")
+        ]
+    ))) {
+        None
+    } else {
+        xa_be_a64_peep_near_alloc_clo_p(tail(xs), al_wrap((k - 1)))
+    }
+}
+
 /// Dispatch group 6 of `xa-be-a64-peep-run-r6` covering the `bcond-far cbz-far cbnz-far tbz-far tb...` through `add-r add-r-lsl` arms, split out to
 /// respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g7`.
 // local
@@ -2894,6 +2924,9 @@ fn xa_be_a64_peep_run_r6_g6(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             let sig = (if ((d < 31) && (!(d == 29))) { vec![-1, op, imm, hw] } else { None });
             let cur = (if (sig.is_none() || and_m.is_none()) { None } else { xa_be_a64_peep_al_get(d, and_m) });
             if ((!(al_eq(op, sym("movz")) && (d == 0) && pairp(r1) && (head(r1) == vec![sym("bl"), "rt_alloc"]))) &&
+                (!(al_eq(op, sym("movz")) &&
+                    ((d == 1) || (d == 2)) &&
+                    al_truthy(&(xa_be_a64_peep_near_alloc_clo_p(r1, 4))))) &&
                 (((!sig.is_none()) && (cur == sig)) ||
                     ((!al_truthy(&(has_movk))) && (!cval.is_none()) && numberp(cur_c) && (cur_c == cval)))) {
                 xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)

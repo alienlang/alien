@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 54 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 55 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2725,6 +2725,103 @@ def xav_a64_neg_r672_cases() -> list[Any]:
         ]
     ]
 
+# Negative AArch64 GC-root & indirect-call fixtures for `orr-bm0`, fixnum-guarded `csel`, and static-closure `adr-lbl-add`.
+# local
+def xav_a64_neg_gc_bm0_csel_cases() -> list[Any]:
+    return [
+        [
+            "a64-r14-neg-r1-orrbm0-bad-tag",
+            None,
+            xav_a64_r14_v1("xfn_bm0n1", 2, [
+                [sym("lbl"), "xfn_bm0n1"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("orr-bm0"), 19, 31, 0, 0],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-r14-neg-r1-csel-wrong-cc",
+            None,
+            xav_a64_r14_v1("xfn_csfxn1", 2, [
+                [sym("lbl"), "xfn_csfxn1"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("tst-bm"), 0, 0, 2],
+                [sym("csel"), 1, 31, 0, "eq"],
+                [sym("add-i"), 19, 1, 8],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-r14-neg-r1-csel-untested-reg",
+            None,
+            xav_a64_r14_v1("xfn_csfxn2", 2, [
+                [sym("lbl"), "xfn_csfxn2"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("tst-bm"), 0, 0, 2],
+                [sym("csel"), 1, 31, 2, "ne"],
+                [sym("add-i"), 19, 1, 8],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-neg-adr-lbl-add-nonclo-blr",
+            None,
+            xav_a64_r14_v1("xfn_adrcn1", 0, [
+                [sym("lbl"), "xfn_adrcn1"],
+                [sym("adr-lbl-add"), 9, "xstr_1", 4],
+                [sym("ldur-x"), 16, 9, 4],
+                [sym("blr"), 16],
+                [sym("ret")]
+            ]),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-adr-lbl-add-wrong-tag-blr",
+            None,
+            xav_a64_r14_v1("xfn_adrcn2", 0, [
+                [sym("lbl"), "xfn_adrcn2"],
+                [sym("adr-lbl-add"), 9, "xclo_lam_1", 2],
+                [sym("ldur-x"), 16, 9, 4],
+                [sym("blr"), 16],
+                [sym("ret")]
+            ]),
+            "unvalidated indirect call blr x16"
+        ]
+    ]
+
 # All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 # local
 def xav_a64_neg_csp_cases() -> list[Any]:
@@ -2740,7 +2837,10 @@ def xav_a64_neg_csp_cases() -> list[Any]:
                         xav_a64_neg_gc_r14_cases_b(),
                         append(
                             xav_a64_neg_gc_csop_cases(),
-                            append(xav_a64_neg_r672_cases(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+                            append(
+                                xav_a64_neg_r672_cases(),
+                                append(xav_a64_neg_gc_bm0_csel_cases(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+                            )
                         )
                     )
                 )

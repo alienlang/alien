@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 239 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5665,13 +5665,24 @@ function xaBeA64EvRecvCsel(v, s, e, k) {
   }
 }
 
+/** True when `ins` is a multi-value receive `csel` selecting a different ABI result register (`rn != k`). */
+// local
+function xaBeA64EvOtherMvCselP(ins, k) {
+  return (
+    pairp(ins) &&
+    (
+      al_eq(head(ins), sym("csel")) &&
+      (
+        al_equal(nth(3n, ins), 16n) &&
+        (al_equal(nth(4n, ins), "gt") && al_bool((!(al_equal(nth(2n, ins), k)))))
+      )
+    )
+  );
+}
+
 /**
- * `(def ...)` texts on `acc` of the results `dsts` (positions from `i`) of a multi-result AIR call whose hot machine
- * call is `hc` = `(j . path)` in the hot run `h`: the receive `csel` selecting its ABI register (xa-be-a64-ev-recv-csel),
- * else the last write of the result's RA register (its ABI result register
- * when it has none, a spilled result) after the call in the run (a receive `csel`, a capture move), else the first
- * write of its ABI result register after the call (the receive `csel` of the count check), else the call itself for an
- * ABI result register (`x<g>` / `d<f>`, the GPR and FP result counts so far).
+ * Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
+ * receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
  */
 function xaBeA64EvMvDefs(h, v, dsts, hc, bind, i, g, f, acc, claimed) {
   if (((dsts === null) || (head(hc) < 0n))) {
@@ -5685,8 +5696,10 @@ function xaBeA64EvMvDefs(h, v, dsts, hc, bind, i, g, f, acc, claimed) {
     const rloc = xaBeA64EvRaReg(bind, xaAirVDstName(d));
     const rl = (al_equal(rloc, "") ? ((k < 8n) ? abi : "") : rloc);
     const jc = ((al_truthy(fpP) || (k >= 8n)) ? -1n : xaBeA64EvRecvCsel(v, al_wrap((cj + 1n)), nth(2n, h), k));
-    const j1 = ((jc >= 0n) ? jc : (al_equal(rl, "") ? -1n : xaBeA64EvLastDef(v, al_wrap((cj + 1n)), nth(2n, h), rl)));
-    const j = (((j1 >= 0n) || (k >= 8n)) ? j1 : xaBeA64EvFirstDef(v, al_wrap((cj + 1n)), nth(2n, h), abi));
+    const j1a = ((jc >= 0n) ? jc : (al_equal(rl, "") ? -1n : xaBeA64EvLastDef(v, al_wrap((cj + 1n)), nth(2n, h), rl)));
+    const j1 = (((jc < 0n) && (j1a >= 0n) && al_truthy(xaBeA64EvOtherMvCselP(al_at(v, j1a), k))) ? -1n : j1a);
+    const ja = (((j1 >= 0n) || (k >= 8n)) ? j1 : xaBeA64EvFirstDef(v, al_wrap((cj + 1n)), nth(2n, h), abi));
+    const j = (((jc < 0n) && (ja >= 0n) && al_truthy(xaBeA64EvOtherMvCselP(al_at(v, ja), k))) ? -1n : ja);
     const rl_2 = ((jc >= 0n) ? ("x" + al_str(nth(1n, al_at(v, jc)))) : ((j === j1) ? rl : abi));
     const txt = ((j >= 0n) ? xaCat4(al_str(j), (" " + al_str(i)), ")) ", xaIrSexpEsc(rl_2)) : ((k < 8n) ? xaCat4(al_str(cj), (" " + al_str(i)), ")) ", xaIrSexpEsc(abi)) : null));
     const c1 = ((j >= 0n) ? mapPut(claimed, xaBeA64EvClaimKey(v, j, rl_2), true) : claimed);

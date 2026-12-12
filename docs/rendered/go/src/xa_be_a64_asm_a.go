@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 164 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3180,21 +3180,53 @@ func xaBeA64PeepEpiConstLblP(lbl any) any {
 	)
 }
 
+// True when instruction list `xs` publishes a multi-value return count to `[x28 + 216]`.
+// local
+func xaBeA64PeepHasMvStoreP(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		ins := alHead(xs)
+		return (pairp(ins) &&
+			(alEq(alHead(ins), alSym("str-x")) || alEq(alHead(ins), alSym("stur-x"))) &&
+			alEqual(nth(2, ins), 28) &&
+			alEqual(nth(3, ins), 216))
+	}()) {
+		return true
+	} else {
+		return xaBeA64PeepHasMvStoreP(alTail(xs))
+	}
+}
+
 // Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 // returns `(list n has-clr key)` where `key` is `(cons term core-seq)` (`n >= 2` framed core insns ending in
-// `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or an `adr-ldr-x 0` return tail.
+// `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`, or split from MV-publish
+// epilogues preceded by `(str-x r 28 224)` (`r != 31`) when `has-mv` is true so single-value returns never merge into
+// multi-value `(ret)` epilogues).
 // local
-func xaBeA64PeepEpiMatch(term any, revPref any) any {
+func xaBeA64PeepEpiMatch(term any, revPref any, hasMv any) any {
 	if (pairp(revPref) && alEqual(alHead(revPref), []any{alSym("ldp-post"), 29, 30, 31, 2})) {
 		tk := xaBeA64PeepEpiTake(revPref, nil, 0)
 		n := nth(0, tk)
 		core := nth(1, tk)
 		rem := nth(2, tk)
 		hasClr := (pairp(rem) && alEqual(alHead(rem), []any{alSym("str-x"), 31, 28, 224}))
-		if (n >= 2) {
-			return []any{n, hasClr, alCons(term, core)}
-		} else {
+		isMvPub := alAnd(
+			hasMv,
+			func() any {
+				return (pairp(rem) &&
+					alEq(alHead(alHead(rem)), alSym("str-x")) &&
+					alEqual(nth(2, alHead(rem)), 28) &&
+					alEqual(nth(3, alHead(rem)), 224) &&
+					(!(alEqual(nth(1, alHead(rem)), 31))))
+			},
+		)
+		if (n < 2) {
 			return nil
+		} else if alTruthy(isMvPub) {
+			return nil
+		} else {
+			return []any{n, hasClr, alCons(term, core)}
 		}
 	} else if (alEq(alHead(term), alSym("ret")) &&
 		pairp(revPref) &&
@@ -3217,18 +3249,18 @@ func xaBeA64PeepEpiMatch(term any, revPref any) any {
 
 // Scan `xs` to collect existing label names, per-core `(tot . clr)` occurrence counts, and deterministic key order.
 // local
-func xaBeA64PeepEpiScan(xs any, revPref any, lblsM any, cntM any, order any) any {
+func xaBeA64PeepEpiScan(xs any, revPref any, lblsM any, cntM any, order any, hasMv any) any {
 	if (xs == nil) {
 		return []any{lblsM, cntM, reverse(order)}
 	} else {
 		ins := alHead(xs)
 		op := alHead(ins)
 		if alEq(op, alSym("lbl")) {
-			return xaBeA64PeepEpiScan(alTail(xs), nil, alPut(lblsM, nth(1, ins), true), cntM, order)
+			return xaBeA64PeepEpiScan(alTail(xs), nil, alPut(lblsM, nth(1, ins), true), cntM, order, hasMv)
 		} else if alTruthy(xaBeA64PeepEpiTermP(ins)) {
-			mt := xaBeA64PeepEpiMatch(ins, revPref)
+			mt := xaBeA64PeepEpiMatch(ins, revPref, hasMv)
 			if (mt == nil) {
-				return xaBeA64PeepEpiScan(alTail(xs), nil, lblsM, cntM, order)
+				return xaBeA64PeepEpiScan(alTail(xs), nil, lblsM, cntM, order, hasMv)
 			} else {
 				hasClr := nth(1, mt)
 				key := nth(2, mt)
@@ -3236,10 +3268,10 @@ func xaBeA64PeepEpiScan(xs any, revPref any, lblsM any, cntM any, order any) any
 				tot := alWrap((func() any { if (prev == nil) { return 0 }; return alHead(prev) }() + 1))
 				clr := alWrap((func() any { if (prev == nil) { return 0 }; return alTail(prev) }() + func() any { if alTruthy(hasClr) { return 1 }; return 0 }()))
 				ord1 := func() any { if (prev == nil) { return alCons(key, order) }; return order }()
-				return xaBeA64PeepEpiScan(alTail(xs), nil, lblsM, alPut(cntM, key, alCons(tot, clr)), ord1)
+				return xaBeA64PeepEpiScan(alTail(xs), nil, lblsM, alPut(cntM, key, alCons(tot, clr)), ord1, hasMv)
 			}
 		} else {
-			return xaBeA64PeepEpiScan(alTail(xs), alCons(ins, revPref), lblsM, cntM, order)
+			return xaBeA64PeepEpiScan(alTail(xs), alCons(ins, revPref), lblsM, cntM, order, hasMv)
 		}
 	}
 }
@@ -3328,16 +3360,16 @@ func xaBeA64PeepDropN(xs any, n any) any {
 // Rewrite duplicate framed return/tail-call epilogues (including mixed `str xzr, [x28, #224]` + elided sites)
 // and `rt_val_t` return tails using pre-assigned `plan-m`.
 // local
-func xaBeA64PeepEpiRw(xs any, planM any, emittedM any, acc any, chg any) any {
+func xaBeA64PeepEpiRw(xs any, planM any, emittedM any, acc any, chg any, hasMv any) any {
 	if (xs == nil) {
 		return alCons(chg, reverse(acc))
 	} else {
 		ins := alHead(xs)
 		if alTruthy(xaBeA64PeepEpiTermP(ins)) {
-			mt := xaBeA64PeepEpiMatch(ins, acc)
+			mt := xaBeA64PeepEpiMatch(ins, acc, hasMv)
 			plan := func() any { if (mt == nil) { return nil }; return alGet(planM, nth(2, mt)) }()
 			if (plan == nil) {
-				return xaBeA64PeepEpiRw(alTail(xs), planM, emittedM, alCons(ins, acc), chg)
+				return xaBeA64PeepEpiRw(alTail(xs), planM, emittedM, alCons(ins, acc), chg, hasMv)
 			} else {
 				n := nth(0, mt)
 				hasClr := nth(1, mt)
@@ -3350,45 +3382,80 @@ func xaBeA64PeepEpiRw(xs any, planM any, emittedM any, acc any, chg any) any {
 				done := alHas(emittedM, key)
 				if alEq(pk, alSym("clr-only")) {
 					if alTruthy(done) {
-						return xaBeA64PeepEpiRw(alTail(xs), planM, emittedM, alCons([]any{alSym("b"), l0}, baseClr), true)
+						return xaBeA64PeepEpiRw(
+							alTail(xs),
+							planM,
+							emittedM,
+							alCons([]any{alSym("b"), l0}, baseClr),
+							true,
+							hasMv,
+						)
 					} else {
 						acc1 := alCons(ins, xaRevPrepend(
 							seq,
 							alCons([]any{alSym("str-x"), 31, 28, 224}, alCons([]any{alSym("lbl"), l0}, baseClr)),
 						))
-						return xaBeA64PeepEpiRw(alTail(xs), planM, alPut(emittedM, key, true), acc1, true)
+						return xaBeA64PeepEpiRw(alTail(xs), planM, alPut(emittedM, key, true), acc1, true, hasMv)
 					}
 				} else if alEq(pk, alSym("core-only")) {
 					if alTruthy(done) {
-						return xaBeA64PeepEpiRw(alTail(xs), planM, emittedM, alCons([]any{alSym("b"), l0}, baseCore), true)
+						return xaBeA64PeepEpiRw(
+							alTail(xs),
+							planM,
+							emittedM,
+							alCons([]any{alSym("b"), l0}, baseCore),
+							true,
+							hasMv,
+						)
 					} else {
 						acc1 := alCons(ins, xaRevPrepend(seq, alCons([]any{alSym("lbl"), l0}, baseCore)))
-						return xaBeA64PeepEpiRw(alTail(xs), planM, alPut(emittedM, key, true), acc1, true)
+						return xaBeA64PeepEpiRw(alTail(xs), planM, alPut(emittedM, key, true), acc1, true, hasMv)
 					}
 				} else if alEq(pk, alSym("one-clr")) {
 					if alTruthy(hasClr) {
 						acc1 := alCons(ins, xaRevPrepend(seq, alCons([]any{alSym("lbl"), l0}, baseCore)))
-						return xaBeA64PeepEpiRw(alTail(xs), planM, emittedM, acc1, true)
+						return xaBeA64PeepEpiRw(alTail(xs), planM, emittedM, acc1, true, hasMv)
 					} else {
-						return xaBeA64PeepEpiRw(alTail(xs), planM, emittedM, alCons([]any{alSym("b"), l0}, baseCore), true)
+						return xaBeA64PeepEpiRw(
+							alTail(xs),
+							planM,
+							emittedM,
+							alCons([]any{alSym("b"), l0}, baseCore),
+							true,
+							hasMv,
+						)
 					}
 				} else {
 					l1 := nth(2, plan)
 					if (!alTruthy(hasClr)) {
-						return xaBeA64PeepEpiRw(alTail(xs), planM, emittedM, alCons([]any{alSym("b"), l1}, baseCore), true)
+						return xaBeA64PeepEpiRw(
+							alTail(xs),
+							planM,
+							emittedM,
+							alCons([]any{alSym("b"), l1}, baseCore),
+							true,
+							hasMv,
+						)
 					} else if alTruthy(done) {
-						return xaBeA64PeepEpiRw(alTail(xs), planM, emittedM, alCons([]any{alSym("b"), l0}, baseClr), true)
+						return xaBeA64PeepEpiRw(
+							alTail(xs),
+							planM,
+							emittedM,
+							alCons([]any{alSym("b"), l0}, baseClr),
+							true,
+							hasMv,
+						)
 					} else {
 						acc1 := alCons(ins, xaRevPrepend(
 							seq,
 							alCons([]any{alSym("lbl"), l1}, alCons([]any{alSym("str-x"), 31, 28, 224}, alCons([]any{alSym("lbl"), l0}, baseClr))),
 						))
-						return xaBeA64PeepEpiRw(alTail(xs), planM, alPut(emittedM, key, true), acc1, true)
+						return xaBeA64PeepEpiRw(alTail(xs), planM, alPut(emittedM, key, true), acc1, true, hasMv)
 					}
 				}
 			}
 		} else {
-			return xaBeA64PeepEpiRw(alTail(xs), planM, emittedM, alCons(ins, acc), chg)
+			return xaBeA64PeepEpiRw(alTail(xs), planM, emittedM, alCons(ins, acc), chg, hasMv)
 		}
 	}
 }
@@ -3401,7 +3468,8 @@ func xaBeA64PeepMergeEpilogues(xs any) any {
 		alTruthy(xaBeA64StrPfxP(alHead(alTail(alHead(xs))), "__xat_"))) {
 		return xs
 	} else {
-		sc := xaBeA64PeepEpiScan(xs, nil, map[any]any{}, map[any]any{}, nil)
+		hasMv := xaBeA64PeepHasMvStoreP(xs)
+		sc := xaBeA64PeepEpiScan(xs, nil, map[any]any{}, map[any]any{}, nil, hasMv)
 		lblsM := nth(0, sc)
 		cntM := nth(1, sc)
 		order := nth(2, sc)
@@ -3413,7 +3481,7 @@ func xaBeA64PeepMergeEpilogues(xs any) any {
 			if (alLen(planM) == 0) {
 				return xs
 			} else {
-				rw := xaBeA64PeepEpiRw(xs, planM, map[any]any{}, nil, nil)
+				rw := xaBeA64PeepEpiRw(xs, planM, map[any]any{}, nil, nil, hasMv)
 				if alTruthy(alHead(rw)) {
 					return xaBeA64PeepStripDeadBlks(xaBeA64PeepThreadJmps(alTail(rw)))
 				} else {

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 238 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 239 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4481,12 +4481,22 @@ def xa_be_a64_ev_recv_csel(v, s, e, k):
     else:
         return xa_be_a64_ev_recv_csel(v, al_wrap((s + 1)), e, k)
 
-# `(def ...)` texts on `acc` of the results `dsts` (positions from `i`) of a multi-result AIR call whose hot machine
-# call is `hc` = `(j . path)` in the hot run `h`: the receive `csel` selecting its ABI register (xa-be-a64-ev-recv-csel),
-# else the last write of the result's RA register (its ABI result register
-# when it has none, a spilled result) after the call in the run (a receive `csel`, a capture move), else the first
-# write of its ABI result register after the call (the receive `csel` of the count check), else the call itself for an
-# ABI result register (`x<g>` / `d<f>`, the GPR and FP result counts so far).
+# True when `ins` is a multi-value receive `csel` selecting a different ABI result register (`rn != k`).
+# local
+def xa_be_a64_ev_other_mv_csel_p(ins, k):
+    return (
+        pairp(ins) and
+        (
+            al_eq(head(ins), sym("csel")) and
+            (
+                al_equal(nth(3, ins), 16) and
+                (al_equal(nth(4, ins), "gt") and al_bool((not al_equal(nth(2, ins), k))))
+            )
+        )
+    )
+
+# Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
+# receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
 def xa_be_a64_ev_mv_defs(h, v, dsts, hc, bind, i, g, f, acc, claimed):
     if ((dsts is None) or (head(hc) < 0)):
         return cons(acc, claimed)
@@ -4503,11 +4513,21 @@ def xa_be_a64_ev_mv_defs(h, v, dsts, hc, bind, i, g, f, acc, claimed):
             if (al_truthy(fp_p) or (k >= 8))
             else xa_be_a64_ev_recv_csel(v, al_wrap((cj + 1)), nth(2, h), k)
         )
-        j1 = (jc if (jc >= 0) else (-1 if al_equal(rl, "") else xa_be_a64_ev_last_def(v, al_wrap((cj + 1)), nth(2, h), rl)))
-        j = (
+        j1a = (jc if (jc >= 0) else (-1 if al_equal(rl, "") else xa_be_a64_ev_last_def(v, al_wrap((cj + 1)), nth(2, h), rl)))
+        j1 = (
+            -1
+            if ((jc < 0) and (j1a >= 0) and al_truthy(xa_be_a64_ev_other_mv_csel_p(al_at(v, j1a), k)))
+            else j1a
+        )
+        ja = (
             j1
             if ((j1 >= 0) or (k >= 8))
             else xa_be_a64_ev_first_def(v, al_wrap((cj + 1)), nth(2, h), abi)
+        )
+        j = (
+            -1
+            if ((jc < 0) and (ja >= 0) and al_truthy(xa_be_a64_ev_other_mv_csel_p(al_at(v, ja), k)))
+            else ja
         )
         rl_2 = (("x" + str(nth(1, al_at(v, jc)))) if (jc >= 0) else (rl if al_num_eq(j, j1) else abi))
         txt = (xa_cat4(str(j), (" " + str(i)), ")) ", xa_ir_sexp_esc(rl_2)) if (j >= 0) else (xa_cat4(str(cj), (" " + str(i)), ")) ", xa_ir_sexp_esc(abi)) if (k < 8) else None))

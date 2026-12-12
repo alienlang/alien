@@ -2854,7 +2854,15 @@ private func xavA64StepClo(_ ins: [Any], _ st: [Any], _ wmask: Int64, _ nconsts:
     let rbit = ((rd >= 0 && rd < 31 && !((wmask & xavBit(rd)) == 0)) ? xavBit(rd) : 0)
     let clo0 = st[11] & keep
     let clofn0 = st[12] & keep
-    return (((op == "mov-rr" && rbit > 0 && xavI2(ins) < 31 && !((st[11] & xavBit(xavI2(ins))) == 0)) ? clo0 | rbit : clo0), ({
+    return (({
+        if (op == "mov-rr" && rbit > 0 && xavI2(ins) < 31 && !((st[11] & xavBit(xavI2(ins))) == 0)) {
+            return clo0 | rbit
+        } else if (op == "adr-lbl-add" && rbit > 0 && xavA64CloLblP(xavI2(ins)) && xavI3(ins) == 4) {
+            return clo0 | rbit
+        } else {
+            return clo0
+        }
+    }()), ({
         if (op == "ldur-x" &&
             rbit > 0 &&
             xavI3(ins) == 4 &&
