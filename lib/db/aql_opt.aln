@@ -165,21 +165,56 @@
           (if (and (fx= (aq/aql-val-cmp (bucket-low b) v) 0) (fx= (aq/aql-val-cmp (bucket-high b) v) 0))
             (f64+ acc (f64 (bucket-rows b))) acc)))))
 
-  ;; Estimate Boolean filters with independence as the default correlation model.
-  (def- selectivity ((s AqlStats) (p aq/AqlPred)) -> f64
+  ;; Worklist items for O(1)-stack iterative selectivity estimation over arbitrary-depth AqlPred trees.
+  (data SelWork
+    (SwEval (p aq/AqlPred))
+    (SwAnd)
+    (SwOr)
+    (SwNot))
+
+  ;; Estimate selectivity of one non-compound predicate leaf.
+  (def- selectivity-leaf ((s AqlStats) (p aq/AqlPred)) -> f64
     (match p
       ((aq/AqlTrue) 1.0)
-      ((aq/AqlAnd a b) (f64* (selectivity s a) (selectivity s b)))
-      ((aq/AqlOr a b) (let ((x (selectivity s a)) (y (selectivity s b))) (f64- (f64+ x y) (f64* x y))))
-      ((aq/AqlNot a) (f64- 1.0 (selectivity s a)))
       ((aq/AqlIsNull c) (let ((x (get (aqlstats-columns s) c)))
         (if (null x) 1.0 (f64/ (f64 (columnstats-nulls x)) (f64 (if (fx= 0 (aqlstats-rows s)) 1 (aqlstats-rows s)))))))
       (_ (let ((b (bound p))) (if (null b) 0.5 (bound-selectivity s b))))))
 
+  ;; Strictly self-tail-recursive selectivity evaluator (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- selectivity-loop ((s AqlStats) (work (list SelWork)) (vals (list f64))) -> f64
+    (if (null work)
+      (if (null vals) 1.0 (car vals))
+      (match (car work)
+        ((SwEval p)
+         (match p
+           ((aq/AqlAnd a b) (selectivity-loop s (cons (SwEval a) (cons (SwEval b) (cons (SwAnd) (cdr work)))) vals))
+           ((aq/AqlOr a b) (selectivity-loop s (cons (SwEval a) (cons (SwEval b) (cons (SwOr) (cdr work)))) vals))
+           ((aq/AqlNot a) (selectivity-loop s (cons (SwEval a) (cons (SwNot) (cdr work))) vals))
+           (_ (selectivity-loop s (cdr work) (cons (selectivity-leaf s p) vals)))))
+        ((SwAnd)
+         (let ((y (car vals)) (x (car (cdr vals))))
+           (selectivity-loop s (cdr work) (cons (f64* x y) (cdr (cdr vals))))))
+        ((SwOr)
+         (let ((y (car vals)) (x (car (cdr vals))))
+           (selectivity-loop s (cdr work) (cons (f64- (f64+ x y) (f64* x y)) (cdr (cdr vals))))))
+        ((SwNot)
+         (selectivity-loop s (cdr work) (cons (f64- 1.0 (car vals)) (cdr vals)))))))
+
+  ;; Estimate Boolean filters with independence as the default correlation model (O(1)-stack iterative).
+  (def- selectivity ((s AqlStats) (p aq/AqlPred)) -> f64
+    (selectivity-loop s (list (SwEval p)) nil))
+
+  ;; Strictly self-tail-recursive worklist collecting conjunct bounds in exact left-to-right order (O(1) stack).
+  (def- bounds-loop ((work (list aq/AqlPred)) (acc (list Bound))) -> (list Bound)
+    (if (null work)
+      acc
+      (match (car work)
+        ((aq/AqlAnd a b) (bounds-loop (cons b (cons a (cdr work))) acc))
+        (p (let ((b (bound p))) (bounds-loop (cdr work) (if (null b) acc (cons b acc))))))))
+
   ;; Expose only conjuncts as access constraints, never predicates under OR/NOT.
   (def- bounds ((p aq/AqlPred) (acc (list Bound))) -> (list Bound)
-    (match p ((aq/AqlAnd a b) (bounds a (bounds b acc)))
-      (_ (let ((b (bound p))) (if (null b) acc (cons b acc))))))
+    (bounds-loop (list p) acc))
 
   ;; Pair split lower/upper comparisons on the same column for ordered range probes.
   (def- paired-bounds ((bs (list Bound)) (all (list Bound)) (acc (list Bound))) -> (list Bound)
@@ -453,11 +488,31 @@
               (reverse (positions 0 (node-width b) (positions (node-width b) (node-width a) nil)))))
       (t (aq/aql-hash-join (aq/AqlInner) ls rs lk rk (node-width b)))))
 
-  ;; Execute the physical tree against the root used to plan it.
+  ;; Worklist items for O(1)-stack iterative execution of arbitrary-depth physical join trees.
+  (data ExecWork
+    (EwEval (n Node))
+    (EwJoin (a Node) (b Node) (lk (list i64)) (rk (list i64)) (merge bool) (swap bool)))
+
+  ;; Strictly self-tail-recursive physical tree executor (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- execute-loop ((snap st/DbSnap) (work (list ExecWork)) (vals (list (list (vec dbt/DbVal)))))
+      -> (list (vec dbt/DbVal))
+    (if (null work)
+      (if (null vals) nil (car vals))
+      (match (car work)
+        ((EwEval n)
+         (match (node-physical n)
+           ((Leaf r a)
+            (execute-loop snap (cdr work)
+              (cons (aq/aql-filter (access-rows snap (relation-table r) a) (relation-where r)) vals)))
+           ((Join a b lk rk merge swap)
+            (execute-loop snap (cons (EwEval a) (cons (EwEval b) (cons (EwJoin a b lk rk merge swap) (cdr work)))) vals))))
+        ((EwJoin a b lk rk merge swap)
+         (let ((rs (car vals)) (ls (car (cdr vals))))
+           (execute-loop snap (cdr work) (cons (join-rows a b ls rs lk rk merge swap) (cdr (cdr vals)))))))))
+
+  ;; Execute the physical tree against the root used to plan it (O(1)-stack iterative worklist).
   (def- execute ((snap st/DbSnap) (n Node)) -> (list (vec dbt/DbVal))
-    (match (node-physical n)
-      ((Leaf r a) (aq/aql-filter (access-rows snap (relation-table r) a) (relation-where r)))
-      ((Join a b lk rk merge swap) (join-rows a b (execute snap a) (execute snap b) lk rk merge swap))))
+    (execute-loop snap (list (EwEval n)) nil))
 
   ;; Execute a plan and project in logical column order via AQL.
   (def aql-opt-execute ((p Planned)) -> (list (vec dbt/DbVal))
