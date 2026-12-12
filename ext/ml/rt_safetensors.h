@@ -3429,11 +3429,20 @@ RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, const char *ver
         if (i < 0) { RT_ST_ERR("ERR_NOT_FOUND", "tensor not found"); return -1; }
         const RtStTensor *t = &f->tensors[i];
         int m = snprintf(payload, psz, "%d %s %u ", i, rt_st_dtypes[t->dtype].name, t->rank);
-        for (uint8_t d = 0; d < t->rank; ++d)
-            m += snprintf(payload + m, psz - (size_t)m, "%s%" PRIu64, d ? "x" : "", t->shape[d]);
-        if (t->rank == 0) m += snprintf(payload + m, psz - (size_t)m, "s");
-        snprintf(payload + m, psz - (size_t)m, " %" PRIu64 " %" PRIu64, t->end - t->begin,
-                 f->shards[t->shard].data_off + t->begin);
+        size_t pos = (m > 0 && psz > 0) ? ((size_t)m < psz ? (size_t)m : psz - 1) : 0;
+        for (uint8_t d = 0; d < t->rank && pos + 1 < psz; ++d) {
+            int w = snprintf(payload + pos, psz - pos, "%s%" PRIu64, d ? "x" : "", t->shape[d]);
+            if (w <= 0) break;
+            pos = ((size_t)w < psz - pos) ? (pos + (size_t)w) : (psz - 1);
+        }
+        if (t->rank == 0 && pos + 1 < psz) {
+            int w = snprintf(payload + pos, psz - pos, "s");
+            if (w > 0) pos = ((size_t)w < psz - pos) ? (pos + (size_t)w) : (psz - 1);
+        }
+        if (pos + 1 < psz) {
+            (void)snprintf(payload + pos, psz - pos, " %" PRIu64 " %" PRIu64, t->end - t->begin,
+                           f->shards[t->shard].data_off + t->begin);
+        }
         return 1;
     }
     if (strcmp(op, "LOAD") == 0 || strcmp(op, "LOAD_INTO") == 0) {

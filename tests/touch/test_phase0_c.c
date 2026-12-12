@@ -128,7 +128,12 @@ static void test_lazy_and_wire(void) {
     assert(s_phys == INT64_C(67108864));
     assert(am_lazy_max_rows(16, 16) == 256);
     assert(am_lazy_max_rows(128, 65536) == 64);
+    assert(am_lazy_max_rows(0, 16) == 0);
+    assert(am_lazy_max_rows(16, 0) == 0);
+    assert(am_lazy_max_rows(-16, 16) == 0);
     assert(am_lazy_worst_vis_rows(1000, 0, 16) == 0);
+    assert(am_lazy_worst_vis_rows(1000, 100, 0) == 0);
+    assert(am_lazy_worst_vis_rows(1000, 100, -16) == 0);
     assert(am_lazy_worst_vis_rows(257, 512 * 16, 2 * 16) == 257);
     assert(am_lazy_is_viewport_covered(INT64_C(1) << 27, INT64_C(16) << 24, 0, 0, s_phys, 0, 0));
     /* Out-of-range restore offset rejected */
