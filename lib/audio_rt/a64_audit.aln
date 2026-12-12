@@ -137,8 +137,9 @@
     (cond ((null ws) nil) ((equal (oe/objsym-name (car ws)) nm) (car ws)) (t (find-want-ro (cdr ws) nm))))
 
   ;; Audit `.rodata`/`__TEXT,__const` bytes, alignment, and local constant-table symbols against `rt/ro-pack-runtime-tables`.
-  ;; Returns `(pair ro-sym-size-map errs)`.
-  (def- audit-rodata ((p sc/Program) (obj od/DecObj) (is-elf bool)) -> (pair (map str i64) (list str))
+  ;; Returns `(pair ro-sym-size-map (pair ro-sym-idx-map errs))`.
+  (def- audit-rodata ((p sc/Program) (obj od/DecObj) (is-elf bool))
+      -> (pair (map str i64) (pair (map i64 str) (list str)))
     (let* ((rp (rt/ro-pack-runtime-tables p))
            (want-bs (buf/ro-bytes rp))
            (want-al (buf/ro-align rp))
@@ -149,49 +150,67 @@
            (e0 (if (equal got-bs want-bs) nil (list "a64_audit: .rodata/__const bytes differ from certified tables")))
            (e1 (if (and (fx>= got-al want-al) (fx>= got-al 16)) nil
                  (list (cat "a64_audit: .rodata/__const section alignment " (str got-al) " < certified " (str want-al)))))
-           (r (audit-ro-syms p (od/decobj-syms obj) ro-sec is-elf got-al want-syms (map) nil))
+           (r (audit-ro-syms p (od/decobj-syms obj) ro-sec is-elf got-al want-syms (map) (map) nil))
            (seen (car r))
-           (e2 (cdr r))
-           (e3 (check-missing-ro want-syms seen nil)))
-      (cons seen (append e0 (append e1 (append e2 e3))))))
+           (ro-idx (car (cdr r)))
+           (e2 (cdr (cdr r)))
+           (e3 (check-missing-ro want-syms seen nil))
+           (e4 (check-ro-name-collisions (od/decobj-syms obj) ro-sec is-elf seen nil)))
+      (cons seen (cons ro-idx (append e0 (append e1 (append e2 (append e3 e4))))))))
+
+  ;; Verify no non-rodata symbol's normalized name collides with any certified `.rodata` symbol name.
+  (def- check-ro-name-collisions ((syms (list od/DecSym)) (ro-sec str) (is-elf bool)
+                                  (ro-syms (map str i64)) (errs (list str))) -> (list str)
+    (if (null syms) (reverse errs)
+      (let* ((s (car syms))
+             (sn (od/decsym-sec-name s)))
+        (if (equal sn ro-sec)
+          (check-ro-name-collisions (cdr syms) ro-sec is-elf ro-syms errs)
+          (let ((nm (strip-sym (od/decsym-name s) is-elf)))
+            (if (and (not (equal nm "")) (not (null (map-get ro-syms nm))))
+              (check-ro-name-collisions (cdr syms) ro-sec is-elf ro-syms
+                                        (cons (cat "a64_audit: non-rodata symbol collides with .rodata symbol name: " nm) errs))
+              (check-ro-name-collisions (cdr syms) ro-sec is-elf ro-syms errs)))))))
 
   ;; Check every decoded `.rodata` symbol is local, matches certified offset/size, and satisfies guaranteed alignment.
+  ;; Returns `(pair ro-sym-size-map (pair ro-sym-idx-map errs))`.
   (def- audit-ro-syms ((p sc/Program) (syms (list od/DecSym)) (ro-sec str) (is-elf bool) (sec-al i64)
-                       (want (list oe/ObjSym)) (seen (map str i64)) (errs (list str)))
-      -> (pair (map str i64) (list str))
-    (if (null syms) (cons seen (reverse errs))
+                       (want (list oe/ObjSym)) (seen (map str i64)) (ro-idx (map i64 str)) (errs (list str)))
+      -> (pair (map str i64) (pair (map i64 str) (list str)))
+    (if (null syms) (cons seen (cons ro-idx (reverse errs)))
       (let ((s (car syms)))
         (if (not (equal (od/decsym-sec-name s) ro-sec))
-          (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen errs)
+          (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx errs)
           (let ((raw (od/decsym-name s)))
             (if (and is-elf (equal raw "$d") (fx= (od/decsym-bind s) 0) (fx= (od/decsym-offset s) 0) (fx= (od/decsym-size s) 0))
-              (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen errs)
+              (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx errs)
               (let* ((nm (strip-sym raw is-elf))
                      (w (find-want-ro want nm))
                      (req-al (sym-req-align p nm))
                      (gal (guaranteed-align sec-al (od/decsym-offset s))))
                 (cond
                   ((not (fx= (od/decsym-bind s) 0))
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen
+                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
                                   (cons (cat "a64_audit: constant-table symbol must be local: " raw) errs)))
                   ((null w)
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen
+                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
                                   (cons (cat "a64_audit: unexpected .rodata symbol: " raw) errs)))
                   ((not (null (map-get seen nm)))
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen
+                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
                                   (cons (cat "a64_audit: duplicate .rodata symbol: " nm) errs)))
                   ((not (fx= (od/decsym-offset s) (oe/objsym-offset w)))
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen
+                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
                                   (cons (cat "a64_audit: .rodata symbol offset mismatch for " nm) errs)))
                   ((and is-elf (not (fx= (od/decsym-size s) (oe/objsym-size w))))
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen
+                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
                                   (cons (cat "a64_audit: .rodata symbol size mismatch for " nm) errs)))
                   ((fx< gal req-al)
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen
+                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
                                   (cons (cat "a64_audit: over-aligned .rodata table " nm " (guaranteed " (str gal)
                                              " < required " (str req-al) ")") errs)))
                   (t (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want
-                                    (map-put seen nm (oe/objsym-size w)) errs))))))))))
+                                    (map-put seen nm (oe/objsym-size w))
+                                    (map-put ro-idx (od/decsym-idx s) nm) errs))))))))))
 
   ;; Verify every certified `.rodata` symbol appeared in the decoded symbol table.
   (def- check-missing-ro ((ws (list oe/ObjSym)) (seen (map str i64)) (errs (list str))) -> (list str)
@@ -230,7 +249,8 @@
                   (let* ((cnt (ir/region-count r))
                          (nbytes (fx* cnt 4))
                          (off (od/decsym-offset s))
-                         (ok-span (and (fx> cnt 0) (fx>= off 0) (fx<= (fx+ off nbytes) (len got-bs))
+                         (ok-span (and (fx> cnt 0) (fx>= off 0) (fx= (fxand off 3) 0)
+                                       (fx<= (fx+ off nbytes) (len got-bs))
                                        (or (not is-elf) (fx= (od/decsym-size s) nbytes))))
                          (rg (if ok-span (scan-ro-i32-range got-bs off cnt 0 0 0) nil))
                          (acc1 (if (and (not (null rg)) (fx>= (car rg) 0) (fx< (cdr rg) 1073741824))
@@ -240,15 +260,17 @@
                   (decode-ro-i32-ranges p (cdr syms) ro-sec is-elf got-bs acc)))
               (decode-ro-i32-ranges p (cdr syms) ro-sec is-elf got-bs acc)))))))
 
-  ;; Verify all relocations in `rels` target `.text`/`__TEXT,__text`, use closed types/flags, and reference known rodata syms.
-  (def- audit-reloc-table ((rels (list od/DecReloc)) (is-elf bool) (tlen i64) (ro-syms (map str i64))
+  ;; Verify all relocations in `rels` target `.text`/`__TEXT,__text`, use closed types/flags, and reference verified rodata symbol indices.
+  (def- audit-reloc-table ((rels (list od/DecReloc)) (is-elf bool) (tlen i64) (ro-idx (map i64 str))
                            (errs (list str))) -> (list str)
     (if (null rels) (reverse errs)
       (let* ((r (car rels))
              (sec (od/decreloc-sec-name r))
              (off (od/decreloc-offset r))
              (rt (od/decreloc-rtype r))
+             (si (od/decreloc-sym-idx r))
              (sn (strip-sym (od/decreloc-sym-name r) is-elf))
+             (rnm (map-get ro-idx si))
              (want-sec (if is-elf ".text" "__TEXT,__text"))
              (ok-rt (if is-elf
                       (and (fx= (od/decreloc-addend r) 0) (or (fx= rt 275) (fx= rt 277)))
@@ -260,10 +282,10 @@
                   ((or (fx< off 0) (fx> off (fx- tlen 4)) (not (fx= (fxand off 3) 0)))
                    (cat "a64_audit: relocation offset out of text bounds: " (str off)))
                   ((not ok-rt) (cat "a64_audit: disallowed relocation type/flags at " (str off)))
-                  ((null (map-get ro-syms sn))
-                   (cat "a64_audit: relocation targets non-rodata or unknown symbol '" sn "' at " (str off)))
+                  ((or (null rnm) (not (equal rnm sn)))
+                   (cat "a64_audit: relocation targets non-rodata or unknown symbol index #" (str si) " ('" sn "') at " (str off)))
                   (t ""))))
-        (audit-reloc-table (cdr rels) is-elf tlen ro-syms (if (equal e "") errs (cons e errs))))))
+        (audit-reloc-table (cdr rels) is-elf tlen ro-idx (if (equal e "") errs (cons e errs))))))
 
   ;; ---- Symbol Scope, Function Spans & Exact Entry Binding ----
 
@@ -456,7 +478,8 @@
 
   ;; Audit all 18 decoded ABI functions (`audit-fn-cfg` + getter body check or `audit-fn-flow` + role check).
   (def- audit-all-fns ((spans (list FnSpan)) (obj od/DecObj) (is-elf bool) (ro-syms (map str i64))
-                       (ro-i32 (map str (pair i64 i64))) (p sc/Program) (errs (list str))) -> (list str)
+                       (ro-idx (map i64 str)) (ro-i32 (map str (pair i64 i64))) (p sc/Program)
+                       (errs (list str))) -> (list str)
     (if (null spans)
       errs
       (let* ((sp (car spans))
@@ -465,7 +488,7 @@
              (off (FnSpan-offset sp))
              (sz (FnSpan-size sp))
              (fb (sub (od/decobj-text obj) off (fx+ off sz)))
-             (ci (cfg/audit-fn-cfg nm role fb off is-elf (od/decobj-rels obj) ro-syms p))
+             (ci (cfg/audit-fn-cfg nm role fb off is-elf (od/decobj-rels obj) ro-idx p))
              (gs (getter-spec p role))
              (fe
                (cond
@@ -478,20 +501,21 @@
                  (t
                   (let ((fr (af/audit-fn-flow nm role ci ro-syms ro-i32 p)))
                     (append (av/a64flowres-errs fr) (audit-entry-role nm role fr p ro-syms)))))))
-        (audit-all-fns (cdr spans) obj is-elf ro-syms ro-i32 p (append errs (append (cfg/cfginfo-errs ci) fe))))))
+        (audit-all-fns (cdr spans) obj is-elf ro-syms ro-idx ro-i32 p (append errs (append (cfg/cfginfo-errs ci) fe))))))
 
   ;; Shared direct-object audit body after format-specific decoding and shell verification.
   (def- audit-direct-obj ((p sc/Program) (obj od/DecObj) (is-elf bool) (shell-errs (list str))) -> (list str)
     (let* ((ra (audit-rodata p obj is-elf))
            (ro-syms (car ra))
-           (e-ro (cdr ra))
+           (ro-idx (car (cdr ra)))
+           (e-ro (cdr (cdr ra)))
            (ro-sec (if is-elf ".rodata" "__TEXT,__const"))
            (ro-i32 (decode-ro-i32-ranges p (od/decobj-syms obj) ro-sec is-elf (od/decobj-rodata obj) (map)))
-           (e-rel (audit-reloc-table (od/decobj-rels obj) is-elf (len (od/decobj-text obj)) ro-syms nil))
+           (e-rel (audit-reloc-table (od/decobj-rels obj) is-elf (len (od/decobj-text obj)) ro-idx nil))
            (ts (audit-text-syms p obj is-elf))
            (spans (car ts))
            (e-sym (cdr ts))
-           (e-fns (if (not (null e-sym)) nil (audit-all-fns spans obj is-elf ro-syms ro-i32 p nil))))
+           (e-fns (if (not (null e-sym)) nil (audit-all-fns spans obj is-elf ro-syms ro-idx ro-i32 p nil))))
       (append shell-errs (append e-ro (append e-rel (append e-sym e-fns))))))
 
   ;; Run the full decoded section 6.5 and section 6.6 audit on a direct AArch64 ELF64 (`ET_REL`) object.
