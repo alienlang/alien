@@ -293,24 +293,16 @@
          ((r/Err e) (r/Err e))
          ((r/Ok s) (r/Ok (cons (nfiltimmstate-states (car s)) (convert (nfiltimmstate-logs (car s)) nil))))))))
 
-  ;; Integer square root of a validated perfect square length (returns -1 if not a positive square <= cap).
-  (def- sq-dim ((n i64) (k i64) (cap i64)) -> i64
-    (cond ((fx> k cap) -1) ((fx= (fx* k k) n) k) ((fx> (fx* k k) n) -1) (t (sq-dim n (fx+ k 1) cap))))
-  ;; Binds an EKF model to the IMM mode adapter, pre-validating constant limits, Q and R once outside the step loop.
+  ;; Binds an EKF model to the IMM mode adapter, pre-validating constant limits, Q and R once via nfilt-ekf-prepare.
   (def (nfilt-imm-ekf z) ((q f64-vec) (r0 f64-vec) (f g/NfiltMap) (h g/NfiltMap) (df (? g/NfiltMap)) (dh (? g/NfiltMap))
                           (dx g/NfiltDiff) (dy g/NfiltDiff) (limits z)) -> NfiltImmMode
-    (match (g/nfilt-budget limits)
+    (match (g/nfilt-ekf-prepare q r0 limits)
       ((r/Err _)
        (lambda ((_mode int) (s g/NfiltState) (y f64-vec)) -> (r/Result g/NfiltFrame str)
          (g/nfilt-ekf-step s y q r0 f h df dh dx dy limits)))
-      ((r/Ok budget)
-       (let* ((ord (at budget 1))
-              (nq (sq-dim (len q) 1 ord)) (mr (sq-dim (len r0) 1 ord)))
-         (if (and (fx> nq 0) (fx> mr 0) (g/nfilt-spd-ok? q nq) (g/nfilt-spd-ok? r0 mr))
-           (lambda ((_mode int) (s g/NfiltState) (y f64-vec)) -> (r/Result g/NfiltFrame str)
-             (g/nfilt-ekf-step-pre s y q r0 nq mr f h df dh dx dy budget))
-           (lambda ((_mode int) (s g/NfiltState) (y f64-vec)) -> (r/Result g/NfiltFrame str)
-             (g/nfilt-ekf-step s y q r0 f h df dh dx dy limits)))))))
+      ((r/Ok model)
+       (lambda ((_mode int) (s g/NfiltState) (y f64-vec)) -> (r/Result g/NfiltFrame str)
+         (g/nfilt-ekf-step-model s y model f h df dh dx dy)))))
   ;; Binds a square-root unscented model to the same IMM mode adapter.
   (def (nfilt-imm-srukf a z) ((q f64-vec) (r0 f64-vec) (f g/NfiltMap) (h g/NfiltMap) (dx g/NfiltDiff) (dy g/NfiltDiff)
                               (sigma a) (limits z)) -> NfiltImmMode
