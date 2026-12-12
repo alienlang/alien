@@ -151,6 +151,23 @@
     nil
     (list (cat label ": want " pre "..." post " got " got))))
 
+;; Module whose exported f(n) runs n iterations of i32.load8_u + i32.store8 (exercises run-load/run-store O(1) stack).
+(def- narrow-load-loop-module () -> str
+  (bstr (list 0 97 115 109 1 0 0 0
+              1 6 1 96 1 127 1 127
+              3 2 1 0
+              5 3 1 0 1
+              7 5 1 1 102 0 0
+              10 37 1 35
+                1 1 127
+                3 64
+                  65 0  32 0  58 0 0
+                  32 1  65 0  45 0 0  106  33 1
+                  32 0  65 1  107  34 0  13 0
+                11
+                32 1
+                11)))
+
 ;; Regression entry.
 (def main () -> str !io
   (let* ((bytes (many-locals-module 10000))
@@ -158,6 +175,7 @@
          (ms (fx/ (at res 0) 1000000))
          (fails (append (expect "mixed runs" "i64:211232" (call-f (mixed-module) (list (w/wasm-i32 5) (w/wasm-i64 10) (w/wasm-f64 2.25))))
                         (expect "alternating runs" "i64:54321" (call-f (alt-module nil) nil))
+                        (expect "narrow load/store loop 20000" "i32:2546448" (call-f (narrow-load-loop-module) (list (w/wasm-i32 20000))))
                         (expect-around "unknown local past the last run" "wasm: invalid: unknown local 2000 (offset " ") in function 0"
                           (validity (alt-module (append (lget 2000) (list 26)))))
                         (expect "too many locals across runs" "wasm: malformed: too many locals in function 0"

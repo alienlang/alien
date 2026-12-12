@@ -1042,6 +1042,29 @@
                         (res/err-p (pz/zlib-inflate-direct-stream zst sl (len zst) 1000000000 1000000000 3)))))
     (and ok-r5 ok-st bad-dims)))
 
+;; Emits k repeated fixed-Huffman LZ77 match tokens (len=258, dist=1) for chunked inflate stack-safety testing.
+(def- emit-lz-matches ((sb !strbuf) (bb i64) (bc i64) (k i64)) -> !strbuf
+  (if (fx<= k 0)
+    (let* ((nb (fxor bb (fxshl 0 bc))) (nc (fx+ bc 7))
+           ((s1 !strbuf) (if (fx> nc 0) (strbuf-push-byte! sb (fxand nb 255)) sb)))
+      (strbuf-push-u32! s1 0))
+    (let ((nb (fxor bb (fxshl 163 bc))) (nc (fx+ bc 13)))
+      (cond
+        ((fx>= nc 16)
+         (emit-lz-matches (strbuf-push-byte! (strbuf-push-byte! sb (fxand nb 255)) (fxand (fxshr nb 8) 255))
+                          (fxshr nb 16) (fx- nc 16) (fx- k 1)))
+        ((fx>= nc 8)
+         (emit-lz-matches (strbuf-push-byte! sb (fxand nb 255)) (fxshr nb 8) (fx- nc 8) (fx- k 1)))
+        (t (emit-lz-matches sb nb nc (fx- k 1)))))))
+
+;; Verifies chunked zlib-inflate-png handles >260k LZ77 matches in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- test-chunked-inflate-stack-safe () -> bool
+  (let* (((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 460000) 120) 1))
+         (z (strbuf-to-str (emit-lz-matches sb0 99 11 260112))))
+    (match (pz/zlib-inflate-png z 0 (len z) 67108865)
+      ((res/Err m) (equal m "deflate: output exceeds limit"))
+      ((res/Ok _) nil))))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
@@ -1058,4 +1081,5 @@
     ((not (test-wide-row-64k)) "FAIL: test-wide-row-64k")
     ((not (test-pal8-fast-path)) "FAIL: test-pal8-fast-path")
     ((not (test-r5-zlib-stack-and-bounds)) "FAIL: test-r5-zlib-stack-and-bounds")
+    ((not (test-chunked-inflate-stack-safe)) "FAIL: test-chunked-inflate-stack-safe")
     (t "ALL_TESTS_PASSED")))
