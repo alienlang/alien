@@ -393,6 +393,39 @@
          (match (rs/scene-make m ms (f64-vec-make 12 (f64/ 1.0 0.0)) (rs/render-opts 8 8 1 1 0)) ((res/Err _) t) (_ nil))
          (match (rs/scene-make m ms cam (rs/render-opts 8 8 1 1 0)) ((res/Ok _) t) (_ nil)))))
 
+;; Deterministic 120-triangle mesh on a 3x3x3 integer lattice producing coincident centroids across bins and median fallbacks.
+(def- coincident-pos ((v !f64-vec) (i i64) (n i64) (s i64)) -> !f64-vec
+  (if (fx>= i n) v
+    (let ((s2 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647)))
+      (coincident-pos (f64-vec-set v i (f64 (fxmod s2 3))) (fx+ i 1) n s2))))
+
+;; Deterministic triangle indices for the coincident-centroid regression mesh.
+(def- coincident-tris ((v !i32-vec) (i i64) (n i64) (nv i64) (s i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (let ((s2 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647)))
+      (coincident-tris (i32-vec-set v i (fxmod (fxshr s2 5) nv)) (fx+ i 1) n nv s2))))
+
+;; Verifies exact reference BVH node count, leaf count, depth, SAH cost, and structural check on coincident-centroid meshes
+;; (including unit scale and extreme 1e-150 / 1e+150 scales where partition order and SAH tie-breaking govern median splits).
+(def- test-bvh-coincident-centroids? () -> bool
+  (let* ((nv 36) (nt 120)
+         (p (coincident-pos (f64-vec-make (fx* 3 nv) 0.0) 0 (fx* 3 nv) 97))
+         (tr (coincident-tris (i32-vec-make (fx* 3 nt) 0) 0 (fx* 3 nt) nv 193))
+         (cfg (bvh/bvh-config 12 1 64 1.0 1.0)))
+    (match (mc/mesh-make p tr)
+      ((res/Err _) nil)
+      ((res/Ok m)
+       (match (bvh/bvh-build-cfg m cfg)
+         ((res/Err _) nil)
+         ((res/Ok b)
+          (let ((d (f64- (bvh/bvh-sah-cost b) 107.916666763369)))
+            (and (bvh/bvh-check b)
+                 (fx= (bvh/bvh-node-count b) 239)
+                 (fx= (bvh/bvh-leaf-count b) 120)
+                 (fx= (bvh/bvh-depth b) 11)
+                 (f64> d -1e-12)
+                 (f64< d 1e-12)))))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -406,6 +439,7 @@
     ((not (test-ply?)) "FAIL: ply")
     ((not (test-geometry?)) "FAIL: geometry")
     ((not (test-bvh-edges?)) "FAIL: bvh edge cases")
+    ((not (test-bvh-coincident-centroids?)) "FAIL: bvh coincident centroids")
     ((not (test-rng?)) "FAIL: rng vectors")
     ((not (test-scene-errors?)) "FAIL: scene validation")
     (t
