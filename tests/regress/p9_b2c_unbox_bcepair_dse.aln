@@ -1,0 +1,115 @@
+;; regress: modes=o1,o2,gc64k,eval
+;;; Regression test for Wave 2C general-purpose compiler & runtime passes:
+;;; - Pure l.umulh exact non-pow2 strided Loop-BCE & post-DCE raw-IV unboxing (xa-air-opt-unbox-sar-fn)
+;;; - Same-trap consecutive-offset BCE pair merge (xa-air-opt-bce-pair-fn) incl. len<K, x=len-K, x=-1 OOB
+;;; - Cross-block sar3 / cmp-shl3 / and-shl3 / l.ctz / safe l.add cancellation
+;;; - Cross-block backward spill-slot liveness DSE (xa-be-x64-dss-cfg)
+;;; - Pointer-free large-object pretenuring (>= 256 KiB strbuf + bytes-ascii-downcase) & rt_core_fmt_u64
+
+;; Pure non-pow2 strided (stride 28) bytes-u32-at loop exercising pure l.umulh BCE + raw-IV lv_s0 unbox.
+(def stride28-sum ((s str) (i i64) (lim i64) (acc i64)) -> i64
+  (if (fx>= i lim) acc
+    (let* ((w0 (bytes-u32-at s i))
+           (w1 (bytes-u32-at s (fx+ i 4)))
+           (w2 (bytes-u32-at s (fx+ i 8)))
+           (w3 (bytes-u32-at s (fx+ i 12)))
+           (w4 (bytes-u32-at s (fx+ i 16)))
+           (w5 (bytes-u32-at s (fx+ i 20)))
+           (w6 (bytes-u32-at s (fx+ i 24)))
+           (e0 (fxor w0 (fxor w1 w2)))
+           (e1 (fxor e0 (fxor w3 (fxor w4 (fxor w5 w6))))))
+      (if (fx>= e1 2147483648) -1
+        (stride28-sum s (fx+ i 28) lim
+          (fx+ acc (fxand (fx+ (fx+ w0 w1) (fx+ (fx+ w2 w3) (fx+ (fx+ w4 w5) w6))) 65535)))))))
+
+;; Consecutive-offset u56/u32 BCE-pair boundary probe (len < K, len == K, x == len - K, x == -1).
+(def try-u56 ((s str) (i i64)) -> int !try
+  (let ((r (xa-try (lambda () (fxand (bytes-u56-at s i) 255)))))
+    (if (eq (at r 0) 'ok) (at r 1) -9)))
+
+(def try-u32 ((s str) (i i64)) -> int !try
+  (let ((r (xa-try (lambda () (fxand (bytes-u32-at s i) 255)))))
+    (if (eq (at r 0) 'ok) (at r 1) -7)))
+
+;; Cross-block ctz + l.add/l.sub sar3 + and-shl3 + cmp-shl3 edge-case kernel.
+(def ctz-and-mask ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= (fx+ i 4) (fx+ n 1)) acc
+    (let* ((w (bytes-u32-at s i))
+           (m0 (fx= (fxand w 128) 0))
+           (m1 (fx= (fxand w 2155905152) 0))
+           (tz (i64-ctz (fxor w 1)))
+           (sh (fx- tz 7))
+           (v (if (and m0 m1) (fx+ sh 13) (fx+ sh 5))))
+      (ctz-and-mask s (fx+ i 4) n (fx+ acc v)))))
+
+;; High-pressure multi-branch function exercising cross-block backward spill-slot liveness DSE.
+(def spill-cfg ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (n i64)) -> i64
+  (if (fx<= n 0) (fx+ (fx+ a b) (fx+ (fx+ c d) (fx+ e f)))
+    (let* ((x0 (fx+ a (fx* b 3))) (x1 (fxxor c (fxshl d 1)))
+           (x2 (fx- e (fxand f 255))) (x3 (fx+ x0 x1))
+           (x4 (fx+ x1 x2)) (x5 (fxxor x0 x2))
+           (x6 (fx+ x3 x4)) (x7 (fx- x4 x5))
+           (x8 (fx+ x5 x6)) (x9 (fxxor x6 x7))
+           (x10 (fx+ x7 x8)) (x11 (fx+ x8 x9)))
+      (if (fx= (fxand n 1) 0)
+        (spill-cfg (fxand x10 65535) (fxand x11 65535) (fxand x3 65535) (fxand x4 65535)
+          (fxand x5 65535) (fxand x6 65535) (fx- n 1))
+        (spill-cfg (fxand x9 65535) (fxand x8 65535) (fxand x7 65535) (fxand x2 65535)
+          (fxand x1 65535) (fxand x0 65535) (fx- n 1))))))
+
+;; Raw i64 + raw f64 values live only into a catch-return / xa-try handler across a throwing call
+;; (verifies xa-be-x64-dss-cfg fails closed when any local label has its address taken by h.catch.enter).
+(def risky-throw ((x i64)) -> i64 !try
+  (if (fx= x 0) (error "boom") (fx+ x 1)))
+
+(def catch-only-raw ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g f64) (flag i64)) !try
+  (let* ((k0 (fx+ (fx* a 7) (fx* b 11)))
+         (k1 (fx+ (fx* c 13) (fx* d 17)))
+         (k2 (fx+ (fx* e 19) (fx* f 23)))
+         (k3 (fxxor k0 k1))
+         (k4 (fx+ k1 k2))
+         (k5 (fx- k2 k0))
+         (k6 (fx+ k3 k4))
+         (k7 (fxxor k4 k5))
+         (fk (f64+ (f64* g 3.0) 1.5))
+         (r (xa-try (lambda () (risky-throw flag)))))
+    (if (eq (at r 0) 'ok)
+      (list (fx+ (at r 1) 1000) 0.0)
+      (list (fx+ (fx+ (fx+ k0 k1) (fx+ k2 k3)) (fx+ (fx+ k4 k5) (fx+ k6 k7))) fk))))
+
+;; Equality/inequality counted-loop BCE -> unsigned guard (`l.eq -> l.uge`, `l.ne -> l.ult`) edge cases:
+;; inverted `fx=`, swapped `fx!=` (`lim` on left), negative `b0` (must route to slow path), stride 2 (`c=16`),
+;; and secondary use of the compare boolean `done`.
+(def eq-loop-s1 ((s str) (i i64) (lim i64) (acc i64)) -> i64
+  (let ((done (fx= i lim)))
+    (if done
+      (if done acc -1)
+      (eq-loop-s1 s (fx+ i 1) lim (fx+ acc (if (fx>= i 0) (byte s i) (fx- 0 i)))))))
+
+(def ne-swap-s2 ((s str) (i i64) (lim i64) (acc i64)) -> i64
+  (if (not (fx= lim i))
+    (ne-swap-s2 s (fx+ i 2) lim (fx+ acc (byte s i)))
+    acc))
+
+;; Build a string of `n` repeating ASCII bytes starting at `base` using an affine `!strbuf`.
+(def fill-str ((out !strbuf) (i i64) (n i64) (base i64)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (fill-str (strbuf-push-byte! out (fx+ base (fxmod i 26))) (fx+ i 1) n base)))
+
+(def main () !try
+  (let* ((s280 (fill-str (strbuf-new 280) 0 280 65))
+         (r1 (stride28-sum s280 0 280 0))
+         (r2 (list (try-u56 "" 0) (try-u56 "123456" 0) (try-u56 "1234567" 0)
+                   (try-u56 "1234567" 1) (try-u56 "1234567" -1)
+                   (try-u32 "123" 0) (try-u32 "1234" 0) (try-u32 "1234" 1) (try-u32 "1234" -1)))
+         (r3 (ctz-and-mask s280 0 280 0))
+         (r4 (spill-cfg 1 2 3 4 5 6 12))
+         ;; Large >= 256 KiB strbuf + bytes-ascii-downcase exercising rt_w1s_pfree_large_alloc + old-gen freeze.
+         (big (fill-str (strbuf-new 300000) 0 300000 65))
+         (low (bytes-ascii-downcase big))
+         (r5 (list (len low) (byte low 0) (byte low 25) (byte low 299999)))
+         (r6 (list (catch-only-raw 1 2 3 4 5 6 4.0 1) (catch-only-raw 1 2 3 4 5 6 4.0 0)))
+         ;; eq->uge / ne->ult fast-clone & negative-b0 / empty / swapped-operand slow-path parity.
+         (r7 (list (eq-loop-s1 s280 0 16 0) (eq-loop-s1 s280 -4 12 0) (eq-loop-s1 s280 12 12 7)
+                   (ne-swap-s2 s280 0 20 0) (ne-swap-s2 s280 20 20 5))))
+    (list r1 r2 r3 r4 r5 r6 r7)))

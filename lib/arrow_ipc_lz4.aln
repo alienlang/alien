@@ -71,9 +71,9 @@
          ((7) (strbuf-push-u16! (strbuf-push-u56! (strbuf-push-byte! ,out t#) (bytes-u56-at ,s p#)) o#))
          (else (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-byte! ,out t#) (bytes-u32-at ,s p#)) (bytes-u32-at ,s (fx+ p# 4))) o#)))))
 
-  ;; Cold continuation when a match needs backward extension, >= 11-byte match length, > 8-byte literal, or tail check;
-  ;; exits via tail call back to scan so scan's hot self-loop contains zero calls and zero GC safepoints.
-  (def- scan-cold ((s str) (n i64) (mflimit i64) (ip i64) (ref i64) (anchor i64) (tab !i32-vec) (out !strbuf)) -> !strbuf
+  ;; Computes (start, end) bounds for a cold match (backward extension, >= 11-byte match, > 8-byte literal, or tail check)
+  ;; as a pure non-recursive leaf so scan stays strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- scan-cold-bounds ((s str) (n i64) (ip i64) (ref i64) (anchor i64)) -> (values i64 i64)
     (let* ((start (if (and (fx> ip anchor) (fx> ref 0) (fx= (byte s (fx- ip 1)) (byte s (fx- ref 1))))
                     (back s (fx- ip 1) (fx- ref 1) anchor)
                     ip))
@@ -85,13 +85,8 @@
                     (if (fx= d 0)
                       (fwd-long s (fx+ a4 7) (fx+ b4 7) (fx- lim 7) lim)
                       (fx+ a4 (ctz-bytes56 d))))
-                  (fwd-tail s a4 b4 lim)))
-           ((o2 !strbuf) (emit-seq-slow! s anchor start (fx- ip ref) (fx- end start) out)))
-      (if (fx>= end mflimit)
-        (finish! s n end o2)
-        (let* ((e2 (fx- end 2))
-               ((t3 !i32-vec) (i32-vec-set tab (hash4-13 (bytes-u32-at s e2)) e2)))
-          (scan s n mflimit end end 64 t3 o2)))))
+                  (fwd-tail s a4 b4 lim))))
+      (values start end)))
 
   ;; Call-free, strbuf-free miss scanner entered after 4 consecutive misses (incompressible spans): AIR hoists tab's
   ;; writability check across the entire scan with zero safepoints; stores hit-ip in tab[8192] and hit-ref in tab[8193].
@@ -106,6 +101,16 @@
           (i32-vec-set (i32-vec-set t2 8192 ip) 8193 ref)
           (probe-miss s mflimit (fx+ ip (fxshr search 6)) (fx+ search 1) t2)))))
 
+  ;; Emits a cold match and continues the self-tail-recursive scan loop.
+  (defmacro scan-emit-cold (s n mflimit ip ref anchor t2 out)
+    `(bind ((st# i64) (en# i64)) (scan-cold-bounds ,s ,n ,ip ,ref ,anchor)
+       (let (((o2# !strbuf) (emit-seq-slow! ,s ,anchor st# (fx- ,ip ,ref) (fx- en# st#) ,out)))
+         (if (fx>= en# ,mflimit)
+           (finish! ,s ,n en# o2#)
+           (let* ((e2# (fx- en# 2))
+                  ((t3# !i32-vec) (i32-vec-set ,t2 (hash4-13 (bytes-u32-at ,s e2#)) e2#)))
+             (scan ,s ,n ,mflimit en# en# 64 t3# o2#))))))
+
   ;; Call-free match-handling hot loop: handles frequent matches inline with zero calls and delegates long miss streaks
   ;; (search >= 68) to safepoint-free probe-miss so incompressible spans skip per-probe writability checks.
   (def- scan ((s str) (n i64) (mflimit i64) (ip i64) (anchor i64) (search i64) (tab !i32-vec) (out !strbuf)) -> !strbuf
@@ -117,7 +122,7 @@
               (ref (i32-vec-ref t2 8193)))
          (if (fx< ref 0)
            (finish! s n anchor out)
-           (scan-cold s n mflimit hip ref anchor t2 out))))
+           (scan-emit-cold s n mflimit hip ref anchor t2 out))))
       (t
        (let* ((v (bytes-u32-at s ip))
               (h (hash4-13 v))
@@ -129,10 +134,10 @@
              (if (or (fx> lit 8)
                      (fx> (fx+ a4 7) (fx- n 5))
                      (and (fx> lit 0) (fx> ref 0) (fx= (byte s (fx- ip 1)) (byte s (fx- ref 1)))))
-               (scan-cold s n mflimit ip ref anchor t2 out)
+               (scan-emit-cold s n mflimit ip ref anchor t2 out)
                (let ((d (fxxor (bytes-u56-at s a4) (bytes-u56-at s (fx+ ref 4)))))
                  (if (fx= d 0)
-                   (scan-cold s n mflimit ip ref anchor t2 out)
+                   (scan-emit-cold s n mflimit ip ref anchor t2 out)
                    (let* ((extra (ctz-bytes56 d))
                           (end (fx+ a4 extra))
                           ((o2 !strbuf) (push-seq8! out (fxor (fxshl lit 4) extra) s anchor lit (fx- ip ref))))

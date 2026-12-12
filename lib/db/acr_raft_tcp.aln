@@ -466,9 +466,10 @@
               nil
               (read-exact-loop h (cons c chunks) (fx+ have (len c)) want dl-ns)))))))
 
-  ;; Read exactly want bytes from socket h within timeout-ms.
+  ;; Read exactly want bytes from socket h within timeout-ms (clamped against 61-bit fixnum overflow).
   (def- read-exact ((h i64) (want i64) (tmo-ms i64)) -> (? str) !io
-    (read-exact-loop h nil 0 want (fx+ (net/acr-monotonic-ns) (fx* tmo-ms 1000000))))
+    (let ((ms (cond ((fx<= tmo-ms 0) 0) ((fx> tmo-ms 86400000) 86400000) (t tmo-ms))))
+      (read-exact-loop h nil 0 want (fx+ (net/acr-monotonic-ns) (fx* ms 1000000)))))
 
   ;; Write all bytes of s to TCP socket h within timeout-ms.
   (def- write-all ((h i64) (s str) (tmo-ms i64)) -> bool !io

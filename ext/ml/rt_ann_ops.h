@@ -2985,7 +2985,9 @@ typedef struct {
     int64_t iters;
 } RtAnnFileHdr;
 
-static bool rt_ann_save(RtAnnIndex *ix, const char *path, uint64_t *out_bytes,
+static _Atomic uint64_t g_rt_ann_save_seq = 0;
+
+static bool rt_ann_save(const RtState *st, RtAnnIndex *ix, const char *path, uint64_t *out_bytes,
                         char *errcode, char *errbuf, size_t errsz) {
     if (!path || path[0] != '/') {
         return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN_SAVE path must be absolute");
@@ -2994,10 +2996,18 @@ static bool rt_ann_save(RtAnnIndex *ix, const char *path, uint64_t *out_bytes,
         return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN_SAVE path too long");
     }
     if (!ix->trained) return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "cannot save an untrained index");
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
-    int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_SAVE cannot create temp file");
+    RtPathRef ref;
+    const char *pcode = NULL, *pmsg = NULL;
+    if (!rt_pg_resolve(st, path, true, &ref, &pcode, &pmsg)) {
+        return rt_ann_err(errcode, errbuf, errsz, pcode, pmsg);
+    }
+    char tmp[NAME_MAX + 1];
+    unsigned long long seq = (unsigned long long)atomic_fetch_add_explicit(&g_rt_ann_save_seq, 1u, memory_order_relaxed) + 1u;
+    int fd = rt_pg_create_tmp(&ref, seq, tmp, sizeof(tmp));
+    if (fd < 0) {
+        rt_pg_release(&ref);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_SAVE cannot create temp file");
+    }
     RtAnnWriter w;
     w.fd = fd; w.crc = 0xFFFFFFFFu; w.off = 0; w.ok = true;
     uint8_t hb[RT_ANN_FILE_HDR];
@@ -3072,10 +3082,17 @@ static bool rt_ann_save(RtAnnIndex *ix, const char *path, uint64_t *out_bytes,
     if (w.ok && !rt_write_file_all(fd, tr, sizeof(tr))) w.ok = false;
     if (w.ok && fsync(fd) != 0) w.ok = false;
     if (close(fd) != 0) w.ok = false;
-    if (!w.ok || rename(tmp, path) != 0) {
-        unlink(tmp);
+    if (!w.ok) {
+        (void)unlinkat(ref.dirfd, tmp, 0);
+        rt_pg_release(&ref);
         return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_SAVE write failed");
     }
+    const char *cmsg = NULL;
+    if (!rt_pg_commit_tmp(&ref, tmp, &cmsg)) {
+        rt_pg_release(&ref);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", cmsg ? cmsg : "ANN_SAVE write failed");
+    }
+    rt_pg_release(&ref);
     *out_bytes = total;
     return true;
 }
@@ -3120,45 +3137,131 @@ static void *rt_ann_dup_cap(const void *src, size_t n, size_t cap) {
     return p;
 }
 
+typedef struct {
+    const uint8_t *b;
+    size_t fsz;
+    uint64_t total;
+    uint32_t crc;
+    uint32_t endtag;
+    uint32_t calc_crc;
+    RtAnnFileHdr h;
+} RtAnnHdrProbe;
+
+static bool rt_ann_read_hdr_crc_guarded(RtAnnHdrProbe *volatile vp) {
+    rt_sigbus_init();
+    volatile bool ok = false;
+    RT_SIGBUS_TRY_BEGIN()
+        RtAnnHdrProbe *p = vp;
+        const uint8_t *b = p->b;
+        size_t fsz = p->fsz;
+        memcpy(&p->total, b + fsz - 16, 8);
+        memcpy(&p->crc, b + fsz - 8, 4);
+        memcpy(&p->endtag, b + fsz - 4, 4);
+        memcpy(&p->h, b, sizeof(p->h));
+        p->calc_crc = rt_ann_crc_update(0xFFFFFFFFu, b, fsz - RT_ANN_TRAILER) ^ 0xFFFFFFFFu;
+        ok = true;
+    RT_SIGBUS_CATCH()
+        ok = false;
+    RT_SIGBUS_TRY_END()
+    return ok;
+}
+
 static bool rt_ann_load(RtState *st, const char *path, bool use_mmap, uint64_t *out_h,
                         char *errcode, char *errbuf, size_t errsz) {
     if (!path || path[0] != '/') return rt_ann_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "ANN_LOAD path must be absolute");
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    RtPathRef ref;
+    const char *pcode = NULL, *pmsg = NULL;
+    if (!rt_pg_resolve(st, path, false, &ref, &pcode, &pmsg)) {
+        return rt_ann_err(errcode, errbuf, errsz, pcode, pmsg);
+    }
+    int fd = rt_pg_open_read(&ref);
+    rt_pg_release(&ref);
     if (fd < 0) return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_LOAD cannot open file");
     struct stat sb;
-    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < RT_ANN_FILE_HDR + RT_ANN_TRAILER) {
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < RT_ANN_FILE_HDR + RT_ANN_TRAILER ||
+        (uint64_t)sb.st_size > RT_MAX_SLOT_BYTES) {
         close(fd);
-        return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_LOAD file too small or not regular");
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_LOAD file too small, too large, or not regular");
     }
     size_t fsz = (size_t)sb.st_size;
-    void *map = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (map == MAP_FAILED) return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_LOAD mmap failed");
-    const uint8_t *b = (const uint8_t *)map;
+    void *map = NULL;
+    uint8_t *hbuf = NULL;
+    const uint8_t *b = NULL;
+    if (use_mmap) {
+        map = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (map == MAP_FAILED) return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_LOAD mmap failed");
+        b = (const uint8_t *)map;
+    } else {
+        hbuf = (uint8_t *)malloc(fsz);
+        if (!hbuf) { close(fd); return rt_ann_err(errcode, errbuf, errsz, "ERR_OOM", "OOM"); }
+        size_t got = 0;
+        while (got < fsz) {
+            ssize_t nr = read(fd, hbuf + got, fsz - got);
+            if (nr < 0) {
+                if (errno == EINTR) continue;
+                free(hbuf);
+                close(fd);
+                return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "ANN_LOAD read failed");
+            }
+            if (nr == 0) break;
+            got += (size_t)nr;
+        }
+        close(fd);
+        if (got != fsz) {
+            free(hbuf);
+            return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", "bad trailer or truncated file");
+        }
+        b = hbuf;
+    }
     const char *why = NULL;
-    uint64_t total;
-    uint32_t crc, endtag;
-    memcpy(&total, b + fsz - 16, 8);
-    memcpy(&crc, b + fsz - 8, 4);
-    memcpy(&endtag, b + fsz - 4, 4);
+    uint64_t total = 0;
+    uint32_t crc = 0, endtag = 0, calc_crc = 0;
     RtAnnFileHdr h;
-    memcpy(&h, b, sizeof(h));
-    if (endtag != RT_ANN_TAG('A', 'E', 'N', 'D') || total != (uint64_t)fsz) why = "bad trailer or truncated file";
-    else if ((rt_ann_crc_update(0xFFFFFFFFu, b, fsz - RT_ANN_TRAILER) ^ 0xFFFFFFFFu) != crc) why = "checksum mismatch";
+    memset(&h, 0, sizeof(h));
+    if (use_mmap) {
+        RtAnnHdrProbe pr;
+        memset(&pr, 0, sizeof(pr));
+        pr.b = b;
+        pr.fsz = fsz;
+        if (!rt_ann_read_hdr_crc_guarded(&pr)) {
+            why = "ANN_LOAD mmap I/O error (SIGBUS: backing file truncated)";
+        } else {
+            total = pr.total;
+            crc = pr.crc;
+            endtag = pr.endtag;
+            h = pr.h;
+            calc_crc = pr.calc_crc;
+        }
+    } else {
+        memcpy(&total, b + fsz - 16, 8);
+        memcpy(&crc, b + fsz - 8, 4);
+        memcpy(&endtag, b + fsz - 4, 4);
+        memcpy(&h, b, sizeof(h));
+        calc_crc = rt_ann_crc_update(0xFFFFFFFFu, b, fsz - RT_ANN_TRAILER) ^ 0xFFFFFFFFu;
+    }
+    if (why) {}
+    else if (endtag != RT_ANN_TAG('A', 'E', 'N', 'D') || total != (uint64_t)fsz) why = "bad trailer or truncated file";
+    else if (calc_crc != crc) why = "checksum mismatch";
     else if (memcmp(h.magic, "ALIENANN", 8) != 0 || h.version != 1) why = "bad magic or version";
     else if (h.type > RT_ANN_HNSW || h.metric > RT_ANN_IP || h.flags > 1u) why = "bad type, metric or flags";
     else if (h.d < 1 || h.d > RT_ANN_MAX_D || h.ntotal < 0 || h.ntotal > RT_ANN_MAX_NTOTAL) why = "bad d or ntotal";
     else if (h.iters < 0 || h.iters > RT_ANN_MAX_ITERS) why = "bad iters";
     if (why) {
-        munmap(map, fsz);
+        if (map) munmap(map, fsz);
+        free(hbuf);
         return rt_ann_err(errcode, errbuf, errsz, "ERR_IO", why);
     }
     int slot = rt_ann_alloc_index(st);
-    if (slot < 0) { munmap(map, fsz); return rt_ann_err(errcode, errbuf, errsz, "ERR_LIMIT", "ANN index table full"); }
+    if (slot < 0) {
+        if (map) munmap(map, fsz);
+        free(hbuf);
+        return rt_ann_err(errcode, errbuf, errsz, "ERR_LIMIT", "ANN index table full");
+    }
     RtAnnIndex *ix = &g_rt_ann[slot];
     /* Own the mapping from here on: rt_ann_release() skips borrowed pointers and unmaps it. */
     ix->map_base = map;
-    ix->map_len = fsz;
+    ix->map_len = map ? fsz : 0u;
     ix->type = (int)h.type; ix->metric = (int)h.metric; ix->d = h.d; ix->seed = h.seed; ix->iters = (int)h.iters;
     ix->store_raw = h.flags == 1u; ix->trained = true;
     RtAnnReader r;
@@ -3341,13 +3444,15 @@ static bool rt_ann_load(RtState *st, const char *path, bool use_mmap, uint64_t *
     if (keep_map) {
         ix->readonly = true;
     } else {
-        munmap(map, fsz);
+        if (map) munmap(map, fsz);
         ix->map_base = NULL;
         ix->map_len = 0;
     }
+    free(hbuf);
     *out_h = rt_ann_make_handle(slot, ix->gen);
     return true;
 fail:
+    free(hbuf);
     ix->in_use = false;
     rt_ann_release(ix);
     return rt_ann_err(errcode, errbuf, errsz, strcmp(why, "OOM") == 0 ? "ERR_OOM" : "ERR_IO", why);
@@ -3661,7 +3766,7 @@ static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int 
     if (op == ANN_SAVE) {
         if (ntoks != 5) { rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "ANN_SAVE expects index path"); return -1; }
         uint64_t bytes = 0;
-        if (!rt_ann_save(ix, toks[4], &bytes, errcode, errbuf, errsz)) return -1;
+        if (!rt_ann_save(st, ix, toks[4], &bytes, errcode, errbuf, errsz)) return -1;
         snprintf(payload, psz, "%" PRIu64, bytes);
         return 1;
     }

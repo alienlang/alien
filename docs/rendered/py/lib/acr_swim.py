@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 86 fns, 8 structs | 29 effectful]
+# [Alien pure view (python) | 89 fns, 8 structs | 32 effectful]
 # effects: spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -1209,6 +1209,92 @@ def acr_swim__swim_loop(st: AcrSwim__SwimState) -> str:
                 send(reply_to, AcrSwim__SwimStopped(acr_swim__swimstate_me(st0)))
                 return sym("stopped")
 
+# Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+# local
+# !caps: !actors
+def acr_swim____acr_rt_pid_alive[M](p: Pid[M]) -> bool:
+    _s = self()
+    if al_eq(p, _s):
+        return True
+    else:
+        return pidp(p)
+
+# Wait up to rem-ms for any SwimReply from node, probing node liveness on short slices (zero leaked monitors).
+# local
+# !caps: !actors
+def acr_swim__swim_await_reply(node: AcrSwim__SwimPid, slice: int, rem: int) -> AcrSwim__SwimReply | None:
+    w = (rem if (rem < slice) else slice)
+    got = (
+        lambda __xar_msg:
+            (
+                None
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda from_: AcrSwim__SwimOk(from_))(__xar_m.from_)
+                            if (isinstance(__xar_m, AcrSwim__SwimOk) and (lambda from_: al_equal(from_, node))(__xar_m.from_))
+                            else (
+                                (lambda from_, why: AcrSwim__SwimRejected(from_, why))(__xar_m.from_, __xar_m.reason)
+                                if (isinstance(__xar_m, AcrSwim__SwimRejected) and (lambda from_, why: al_equal(from_, node))(__xar_m.from_, __xar_m.reason))
+                                else (
+                                    (lambda from_, ms: AcrSwim__SwimMembersAns(from_, ms))(__xar_m.from_, __xar_m.members)
+                                    if (isinstance(__xar_m, AcrSwim__SwimMembersAns) and (lambda from_, ms: al_equal(from_, node))(__xar_m.from_, __xar_m.members))
+                                    else (
+                                        (lambda from_, ids: AcrSwim__SwimAliveAns(from_, ids))(__xar_m.from_, __xar_m.alive)
+                                        if (isinstance(__xar_m, AcrSwim__SwimAliveAns) and (lambda from_, ids: al_equal(from_, node))(__xar_m.from_, __xar_m.alive))
+                                        else (
+                                            (lambda from_, v: AcrSwim__SwimStateAns(from_, v))(__xar_m.from_, __xar_m.val)
+                                            if (isinstance(__xar_m, AcrSwim__SwimStateAns) and (lambda from_, v: al_equal(from_, node))(__xar_m.from_, __xar_m.val))
+                                            else (
+                                                (lambda from_: AcrSwim__SwimStopped(from_))(__xar_m.from_)
+                                                if (isinstance(__xar_m, AcrSwim__SwimStopped) and (lambda from_: al_equal(from_, node))(__xar_m.from_))
+                                                else None
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(w))
+    if (not (got is None)):
+        return got
+    elif (al_wrap((rem - w)) <= 0):
+        return None
+    elif al_truthy(acr_swim____acr_rt_pid_alive(node)):
+        return acr_swim__swim_await_reply(node, (al_wrap((slice * 2)) if (slice < 250) else 500), al_wrap((rem - w)))
+    else:
+        __xar_msg = recv_timeout(0)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrSwim__SwimOk(from_) if al_equal(from_, node):
+                    return AcrSwim__SwimOk(from_)
+                case AcrSwim__SwimRejected(from_, why) if al_equal(from_, node):
+                    return AcrSwim__SwimRejected(from_, why)
+                case AcrSwim__SwimMembersAns(from_, ms) if al_equal(from_, node):
+                    return AcrSwim__SwimMembersAns(from_, ms)
+                case AcrSwim__SwimAliveAns(from_, ids) if al_equal(from_, node):
+                    return AcrSwim__SwimAliveAns(from_, ids)
+                case AcrSwim__SwimStateAns(from_, v) if al_equal(from_, node):
+                    return AcrSwim__SwimStateAns(from_, v)
+                case AcrSwim__SwimStopped(from_) if al_equal(from_, node):
+                    return AcrSwim__SwimStopped(from_)
+
+# Send one RPC to node if alive and await its SwimReply (fast-failing immediately on a dead node).
+# local
+# !caps: !actors
+def acr_swim__swim_rpc(node: AcrSwim__SwimPid, msg: AcrSwim__SwimMsg) -> AcrSwim__SwimReply | None:
+    if (not al_truthy(acr_swim____acr_rt_pid_alive(node))):
+        return None
+    else:
+        send(node, msg)
+        return acr_swim__swim_await_reply(node, 25, 5000)
+
 # Start a new SWIM node actor with custom SwimConfig timings.
 # !caps: (!io !actors)
 def acr_swim__swim_start_opts(id: str, cfg: AcrSwim__SwimConfig) -> AcrSwim__SwimPid:
@@ -1225,115 +1311,135 @@ def acr_swim__swim_start(id: str) -> AcrSwim__SwimPid:
 # Ask node to send its hello to seed, returning t once node has sent it (not a seed acknowledgement).
 # !caps: !actors
 def acr_swim__swim_join(node: AcrSwim__SwimPid, seed: AcrSwim__SwimPid) -> bool:
-    me = self()
-    send(node, AcrSwim__SwimJoinReq(seed, me))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
+    rep = acr_swim__swim_rpc(node, AcrSwim__SwimJoinReq(seed, self()))
+    if (rep is None):
         return None
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrSwim__SwimOk(from_) if al_equal(from_, node):
+        match rep:
+            case AcrSwim__SwimOk(_):
                 return True
+            case _:
+                return None
 
 # Query all known membership records (ALIVE, SUSPECT, DEAD) on node.
 # !caps: !actors
 def acr_swim__swim_members(node: AcrSwim__SwimPid) -> list[AcrSwim__SwimMember]:
-    me = self()
-    send(node, AcrSwim__SwimMembersReq(me))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
+    rep = acr_swim__swim_rpc(node, AcrSwim__SwimMembersReq(self()))
+    if (rep is None):
         return None
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrSwim__SwimMembersAns(from_, ms) if al_equal(from_, node):
+        match rep:
+            case AcrSwim__SwimMembersAns(_, ms):
                 return ms
+            case _:
+                return None
 
 # Query the ids of all members currently considered ALIVE by node.
 # !caps: !actors
 def acr_swim__swim_alive_members(node: AcrSwim__SwimPid) -> list[str]:
-    me = self()
-    send(node, AcrSwim__SwimAliveReq(me))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
+    rep = acr_swim__swim_rpc(node, AcrSwim__SwimAliveReq(self()))
+    if (rep is None):
         return None
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrSwim__SwimAliveAns(from_, ids) if al_equal(from_, node):
+        match rep:
+            case AcrSwim__SwimAliveAns(_, ids):
                 return ids
+            case _:
+                return None
 
 # Merge a local CRDT update under key on node and disseminate it; nil when the key already holds a
 # different CRDT variant (the update is rejected) or the node does not answer.
 # !caps: !actors
 def acr_swim__swim_gossip_state(node: AcrSwim__SwimPid, key: str, val: crdt.Crdtval) -> bool:
-    me = self()
-    send(node, AcrSwim__SwimUpdateCrdt(key, val, me))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
+    rep = acr_swim__swim_rpc(node, AcrSwim__SwimUpdateCrdt(key, val, self()))
+    if (rep is None):
         return None
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrSwim__SwimOk(from_) if al_equal(from_, node):
+        match rep:
+            case AcrSwim__SwimOk(_):
                 return True
-            case AcrSwim__SwimRejected(from_, why) if al_equal(from_, node):
+            case _:
                 return None
 
 # Retrieve the current merged CRDT value for key on node, or nil if absent.
 # !caps: !actors
 def acr_swim__swim_get_state(node: AcrSwim__SwimPid, key: str) -> crdt.Crdtval | None:
-    me = self()
-    send(node, AcrSwim__SwimGetCrdt(key, me))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
+    rep = acr_swim__swim_rpc(node, AcrSwim__SwimGetCrdt(key, self()))
+    if (rep is None):
         return None
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrSwim__SwimStateAns(from_, v) if al_equal(from_, node):
+        match rep:
+            case AcrSwim__SwimStateAns(_, v):
                 return v
+            case _:
+                return None
 
 # Inject a false SUSPECT rumor for target-id at incarnation via observer node to test refutation.
 # !caps: !actors
 def acr_swim__swim_inject_suspect(node: AcrSwim__SwimPid, target_id: str, incarnation: int) -> bool:
-    me = self()
-    send(node, AcrSwim__SwimInjectSuspect(target_id, incarnation, me))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
+    rep = acr_swim__swim_rpc(node, AcrSwim__SwimInjectSuspect(target_id, incarnation, self()))
+    if (rep is None):
         return None
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrSwim__SwimOk(from_) if al_equal(from_, node):
+        match rep:
+            case AcrSwim__SwimOk(_):
                 return True
+            case _:
+                return None
 
-# Simulate an abrupt crash of node (exits immediately without leave notice so SWIM detects it).
+# Simulate an abrupt crash of node (exits immediately without leave notice) and await its DOWN notice.
 # !caps: !actors
 def acr_swim__swim_crash_node(node: AcrSwim__SwimPid) -> bool:
-    me = self()
-    send(node, AcrSwim__SwimCrash(me))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
+    if (not al_truthy(acr_swim____acr_rt_pid_alive(node))):
         return None
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrSwim__SwimOk(from_) if al_equal(from_, node):
-                return True
+        me = self()
+        monitor(node)
+        send(node, AcrSwim__SwimCrash(me))
+        __xar_msg = recv_timeout(5000)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrSwim__SwimOk(from_) if al_equal(from_, node):
+                    __xar_msg_2 = recv_timeout(2000)  # recv-match
+                    if __xar_msg_2 is None:
+                        None
+                    else:
+                        __xar_m_2 = __xar_msg_2[1]
+                        match __xar_m_2:
+                            case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, node)):
+                                True
+                    return True
+                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, node)):
+                    return None
 
-# Gracefully shut down a SWIM node actor and wait for confirmation.
+# Gracefully shut down a SWIM node actor, waiting for confirmation and its DOWN notice (zero stale mail).
 # !caps: !actors
 def acr_swim__swim_stop(node: AcrSwim__SwimPid) -> bool:
-    me = self()
-    send(node, AcrSwim__SwimStop(me))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
+    if (not al_truthy(acr_swim____acr_rt_pid_alive(node))):
         return None
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrSwim__SwimStopped(from_) if al_equal(from_, node):
-                return True
+        me = self()
+        monitor(node)
+        send(node, AcrSwim__SwimStop(me))
+        __xar_msg = recv_timeout(5000)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrSwim__SwimStopped(from_) if al_equal(from_, node):
+                    __xar_msg_2 = recv_timeout(2000)  # recv-match
+                    if __xar_msg_2 is None:
+                        None
+                    else:
+                        __xar_m_2 = __xar_msg_2[1]
+                        match __xar_m_2:
+                            case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, node)):
+                                True
+                    return True
+                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, node)):
+                    return None
 

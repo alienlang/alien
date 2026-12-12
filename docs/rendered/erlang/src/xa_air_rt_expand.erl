@@ -3444,10 +3444,14 @@ xa_air_rt_s_unroll_body_ok_p(Wl, V, Lim) ->
                                                     'load-u16',
                                                     'load-u32',
                                                     'load-u64',
-                                                    'put-u8!',
+                                                    'put!',
                                                     'put-u16!',
                                                     'put-u32!',
-                                                    'put-u64!'
+                                                    'put-u64!',
+                                                    'atomic-load-acq-u64',
+                                                    'atomic-store-rel-u64!',
+                                                    'atomic-xadd-u64!',
+                                                    'atomic-cas-u64!'
                                                 ]
                                             )) andalso
                                             al_pairp(al_cdr(F)) andalso
@@ -3488,10 +3492,14 @@ xa_air_rt_s_subst_keep_n(Hd) ->
                     'load-u16',
                     'load-u32',
                     'load-u64',
-                    'put-u8!',
+                    'put!',
                     'put-u16!',
                     'put-u32!',
-                    'put-u64!'
+                    'put-u64!',
+                    'atomic-load-acq-u64',
+                    'atomic-store-rel-u64!',
+                    'atomic-xadd-u64!',
+                    'atomic-cas-u64!'
                 ]
             )) of
                 true -> 2;
@@ -3531,7 +3539,7 @@ xa_air_rt_s_push_tagged_rev(Rxs, Rest) ->
         false -> xa_air_rt_s_push_tagged_rev(al_cdr(Rxs), al_cons(al_car(Rxs), Rest))
     end.
 
-%% Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+%% Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
 % local
 xa_air_rt_s_push_binds(Binds, Rest) ->
     xa_air_rt_s_push_binds_rev(lists:reverse(Binds), al_cons(al_cons(up, xa_list_len(Binds)), Rest)).
@@ -3546,7 +3554,16 @@ xa_air_rt_s_push_binds_rev(Rbs, Rest) ->
             xa_air_rt_s_push_binds_rev(
                 al_cdr(Rbs),
                 case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
-                    true -> xa_air_rt_s_push_form(B, 1, al_cons(al_cons(up, xa_list_len(B)), Rest));
+                    true ->
+                        N = xa_list_len(B),
+                        xa_air_rt_s_push_form(
+                            B,
+                            case (N >= 3) of
+                                true -> 2;
+                                false -> 1
+                            end,
+                            al_cons(al_cons(up, N), Rest)
+                        );
                     false -> al_cons(al_cons(lit, B), Rest)
                 end
             )
@@ -4234,10 +4251,7 @@ xa_air_rt_s_try_unroll_2x(ISym, K, BForm, BExp, BAtom, Body, Env, Env2, Fs, Assi
                     Bot2 = al_cdr(Ub),
                     K2 = al_wrap((K * 2)),
                     Inv1 = al_sym(("xa-s-inv-" ++ al_str(Depth) ++ "-0")),
-                    WrapE = case ((K band al_wrap((K - 1))) =:= 0) of
-                        true -> ['+', BExp, K];
-                        false -> ['+', ISym, K]
-                    end,
+                    WrapE = ['+', ISym, K],
                     R1Body = al_cdr(al_cdr(al_car(R1))),
                     Tail1 = case al_truthy(al_car(Sb)) of
                         true -> ['if', ['<=', ISym, Inv1], al_cons(progn, R1Body)];
@@ -4300,11 +4314,7 @@ xa_air_rt_s_try_zero_slow_add(X, Env, Env2, Fs, Assigned, Depth, Brk) ->
                                         true -> [U2, xa_air_rt_s_join(Fs, al_nth(1, R2)), nil, Brk];
                                         false ->
                                             InvSym = al_sym(("xa-s-inv-" ++ al_str(Depth) ++ "-0")),
-                                            Pow2P = ((K band al_wrap((K - 1))) =:= 0),
-                                            WrapE = case al_truthy(Pow2P) of
-                                                true -> ['+', BExp, K];
-                                                false -> ['+', ISym, K]
-                                            end,
+                                            WrapE = ['+', ISym, K],
                                             ExitChk = ['if', ['>', ISym, InvSym], [progn, ['if', ['<', WrapE, 0], [trap, bounds]], [break]]],
                                             BotLoop = [while | al_cons(['==', 1, 1], (al_cdr(al_cdr(al_car(R2))) ++ [ExitChk]))],
                                             Stmt = ['if', ['>=', BExp, K], ['let', [[InvSym, i64, ['-', BExp, K]]], BotLoop]],

@@ -8902,7 +8902,7 @@ function xaAirRtW1dStrbufFreezeRoutines() {
       [
         sym("let*"),
         [
-          [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("size")]],
+          [sym("p"), sym("i64"), [sym("call"), "rt_w1s_pfree_large_alloc", sym("size")]],
           [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
         ],
         [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("size"), 8n], 208n]],

@@ -638,8 +638,13 @@
     ((pairp xs) (xal-pre-push-list (cdr xs) (cons (car xs) stk)))
     (t (cons xs stk))))
 
-;; Return true if AST worklist `stk` calls `sym`/`string-to-symbol` (or passes either to `apply`/`funcall`),
-;; ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
+;; True when lowercased call head `hn` can dynamically synthesize symbols from strings at macro-expand time.
+(def- xal-pre-dyn-sym-fn-p ((hn str)) -> bool
+  (or (equal hn "sym") (equal hn "string-to-symbol")
+      (equal hn "parse-lisp") (equal hn "try-parse-lisp")))
+
+;; Return true if AST worklist `stk` calls `sym`/`string-to-symbol`/`parse-lisp`/`try-parse-lisp`
+;; (or passes any of them to `apply`/`funcall`), ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
 (def- xal-pre-ast-calls-sym-p ((stk list)) -> bool
   (if (null stk)
     nil
@@ -651,11 +656,10 @@
            (if (and (symbolp hd) (not (null hd)))
              (let ((hn (string-downcase (str hd))))
                (cond
-                 ((or (equal hn "sym") (equal hn "string-to-symbol")) t)
+                 ((xal-pre-dyn-sym-fn-p hn) t)
                  ((or (equal hn "funcall") (equal hn "apply"))
                   (if (and (pairp (cdr x)) (symbolp (cadr x)) (not (null (cadr x)))
-                           (let ((fn (string-downcase (str (cadr x)))))
-                             (or (equal fn "sym") (equal fn "string-to-symbol"))))
+                           (xal-pre-dyn-sym-fn-p (string-downcase (str (cadr x)))))
                     t
                     (xal-pre-ast-calls-sym-p (xal-pre-push-list (cdr x) rem))))
                  (t (xal-pre-ast-calls-sym-p (xal-pre-push-list (cdr x) rem)))))
@@ -663,7 +667,7 @@
         ((vecp x) (xal-pre-ast-calls-sym-p (xal-pre-push-vec x 0 (vec-len x) rem)))
         (t (xal-pre-ast-calls-sym-p rem))))))
 
-;; Verify a macro-bearing unit has no macro-generating `defmacro` and no private macro paired with dynamic `(sym ...)`/`(intern ...)`.
+;; Verify a macro-bearing unit has no macro-generating `defmacro` and track `(has-priv . has-sym)` across top-level & `(module ...)` forms.
 (def- xal-pre-forms-safe-p (forms exp-set (in-mod bool) (has-priv bool) (has-sym bool)) -> (pair bool (pair bool bool))
   (if (not (pairp forms))
     (cons (not (and has-priv has-sym)) (cons has-priv has-sym))
@@ -675,28 +679,41 @@
           (cond
             ((and (equal hn "module") (pairp (cdr f)))
              (let* ((es (xal-pre-mod-exp-set (cddr f) (map)))
-                    (sub (xal-pre-forms-safe-p (cddr f) es t nil nil)))
-               (if (not (car sub))
+                    (sub (xal-pre-forms-safe-p (cddr f) es t nil nil))
+                    (hp2 (or has-priv (car (cdr sub))))
+                    (hs2 (or has-sym (cdr (cdr sub)))))
+               (if (or (not (car sub)) (and hp2 hs2))
                  (cons nil (cons t t))
-                 (xal-pre-forms-safe-p (cdr forms) exp-set in-mod has-priv has-sym))))
+                 (xal-pre-forms-safe-p (cdr forms) exp-set in-mod hp2 hs2))))
             ((equal hn "defmacro")
              (let* ((body (if (and (pairp (cdr f)) (pairp (cddr f))) (cdr (cddr f)) nil))
                     (mn (if (and (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f)))) (string-downcase (str (cadr f))) ""))
-                    (is-priv (and in-mod (not (eq exp-set 'star)) (not (has exp-set mn)))))
-               (if (xal-pre-ast-has-sym-p (list body) "defmacro")
+                    (is-priv (and in-mod (not (eq exp-set 'star)) (not (has exp-set mn))))
+                    (hp2 (or has-priv is-priv))
+                    (hs2 (or has-sym (xal-pre-ast-calls-sym-p (list body)))))
+               (if (or (xal-pre-ast-has-sym-p (list body) "defmacro") (and hp2 hs2))
                  (cons nil (cons t t))
-                 (xal-pre-forms-safe-p (cdr forms) exp-set in-mod (or has-priv is-priv)
-                   (or has-sym (xal-pre-ast-calls-sym-p (list body)))))))
+                 (xal-pre-forms-safe-p (cdr forms) exp-set in-mod hp2 hs2))))
             (t
-             (xal-pre-forms-safe-p (cdr forms) exp-set in-mod has-priv
-               (or has-sym (xal-pre-ast-calls-sym-p (list f)))))))))))
+             (let ((hs2 (or has-sym (xal-pre-ast-calls-sym-p (list f)))))
+               (if (and has-priv hs2)
+                 (cons nil (cons t t))
+                 (xal-pre-forms-safe-p (cdr forms) exp-set in-mod has-priv hs2))))))))))
 
-;; True when unit source `src` is safe for filtered macro-prelude extraction.
-(def- xal-unit-safe-for-filtered-pre-p ((src str)) -> bool
-  (if (not (xal-may-have-defmacro-p src))
-    t
+;; Classify unit source `src` for filtered prelude extraction: returns `(cons safe-p (cons has-priv has-sym))`.
+(def- xal-unit-pre-safety ((src str)) -> (pair bool (pair bool bool))
+  (if (xal-may-have-defmacro-p src)
     (let ((pr (try-parse-lisp src)))
-      (and (eq (at pr 0) 'ok) (car (xal-pre-forms-safe-p (at pr 1) 'star nil nil nil))))))
+      (if (eq (at pr 0) 'ok)
+        (xal-pre-forms-safe-p (at pr 1) 'star nil nil nil)
+        (cons nil (cons t t))))
+    (let ((low (string-downcase src)))
+      (if (and (fx< (string-find low "sym" 0) 0) (fx< (string-find low "parse-lisp" 0) 0))
+        (cons t (cons nil nil))
+        (let ((pr (try-parse-lisp src)))
+          (if (eq (at pr 0) 'ok)
+            (cons t (cons nil (xal-pre-ast-calls-sym-p (at pr 1))))
+            (cons nil (cons t t))))))))
 
 ;; True when any `(name arity)` pair in `types` matches `tok-set`.
 (def- xal-pre-types-hit-p (ts (tok-set xal-StrSet)) -> bool
@@ -798,21 +815,24 @@
   (let ((pr (try-parse-lisp s)))
     (if (eq (at pr 0) 'ok) (xal-pre-add-form-imps-macs (at pr 1) tok-set) tok-set)))
 
-;; Scan tokens of every unit index in `wl` into `tok-set` and check safety of each macro-bearing unit.
+;; Scan tokens of every unit index in `wl` into `tok-set` and check cross-unit filtered-prelude safety `(has-priv, has-sym)`.
 ;; Units with a complete `.xpu` slice (`need-full = nil`) contribute their exact compiler-computed `ext-refs`
 ;; plus their imported module names instead of blindly scanning quoted datums (e.g. HTML5 tag lists containing `'main`).
-(def- xal-pre-scan-wl ((wl xal-IntList) (umap (map i64 any)) (tok-set xal-StrSet) (seed-p bool)) -> (pair bool xal-StrSet)
+(def- xal-pre-scan-wl ((wl xal-IntList) (umap (map i64 any)) (tok-set xal-StrSet) (seed-p bool) (has-priv bool) (has-sym bool)) -> vec
   (if (null wl)
-    (cons t tok-set)
+    (vec t tok-set has-priv has-sym)
     (let* ((ent (get umap (car wl)))
            (s (car ent))
-           (u (cdr ent)))
-      (if (not (xal-unit-safe-for-filtered-pre-p s))
-        (cons nil tok-set)
+           (u (cdr ent))
+           (sf (xal-unit-pre-safety s))
+           (hp2 (or has-priv (car (cdr sf))))
+           (hs2 (or has-sym (cdr (cdr sf)))))
+      (if (or (not (car sf)) (and hp2 hs2))
+        (vec nil tok-set t t)
         (let ((ts1 (if (and seed-p (null (nth 5 u)))
                      (xal-pre-add-src-imps s (xal-pre-add-ext-refs (nth 7 u) tok-set))
                      (xal-pre-scan-toks s (xal-skip-shebang s (len s)) (len s) tok-set))))
-          (xal-pre-scan-wl (cdr wl) umap ts1 seed-p))))))
+          (xal-pre-scan-wl (cdr wl) umap ts1 seed-p hp2 hs2))))))
 
 ;; Pull any non-`rset` unit `i..n-1` whose `.xpu` intersects `tok-set` into `rset` and `new-wl`.
 (def- xal-pre-pull-deps ((i i64) (n i64) (umap (map i64 any)) (tok-set xal-StrSet) (rset (map i64 bool)) (new-wl xal-IntList)) -> (pair (map i64 bool) xal-IntList)
@@ -825,15 +845,15 @@
          (xal-pre-pull-deps (fx+ i 1) n umap tok-set (put rset i t) (cons i new-wl))
          (xal-pre-pull-deps (fx+ i 1) n umap tok-set rset new-wl))))))
 
-;; Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator is present.
-(def- xal-pre-closure-loop ((wl xal-IntList) (n i64) (umap (map i64 any)) (tok-set xal-StrSet) (rset (map i64 bool)) (seed-p bool)) -> any
+;; Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator/dynamic-sym is present.
+(def- xal-pre-closure-loop ((wl xal-IntList) (n i64) (umap (map i64 any)) (tok-set xal-StrSet) (rset (map i64 bool)) (seed-p bool) (has-priv bool) (has-sym bool)) -> any
   (if (null wl)
     (if (fx< (map-len rset) n) rset nil)
-    (let ((sc (xal-pre-scan-wl wl umap tok-set seed-p)))
-      (if (not (car sc))
+    (let ((sc (xal-pre-scan-wl wl umap tok-set seed-p has-priv has-sym)))
+      (if (not (at sc 0))
         nil
-        (let ((pr (xal-pre-pull-deps 0 n umap (cdr sc) rset nil)))
-          (xal-pre-closure-loop (cdr pr) n umap (cdr sc) (car pr) nil))))))
+        (let ((pr (xal-pre-pull-deps 0 n umap (at sc 1) rset nil)))
+          (xal-pre-closure-loop (cdr pr) n umap (at sc 1) (car pr) nil (at sc 2) (at sc 3)))))))
 
 ;; Skip one balanced S-expression starting at `(` at index `i`, returning index after matching `)` or -1.
 (def- xal-pre-skip-balanced ((s str) (i i64) (n i64) (depth i64)) -> i64
@@ -850,7 +870,12 @@
         ((fx= c 40) (xal-pre-skip-balanced s (fx+ i 1) n (fx+ depth 1)))
         ((fx= c 41)
          (if (fx<= depth 1) (fx+ i 1) (xal-pre-skip-balanced s (fx+ i 1) n (fx- depth 1))))
-        (t (xal-pre-skip-balanced s (fx+ i 1) n depth))))))
+        ((and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64))
+         (xal-pre-skip-balanced s (fx+ i 2) n depth))
+        ((xal-is-lisp-delim c) (xal-pre-skip-balanced s (fx+ i 1) n depth))
+        (t
+         (bind (e _up) (xal-scan-lisp-atom s i n nil)
+           (xal-pre-skip-balanced s (if (fx> e i) e (fx+ i 1)) n depth)))))))
 
 ;; Strip leading `(xao-pre-types ...)` and `(xao-pre-mods ...)` forms from `raw-pre`, returning remaining `items0` text or nil on parse issue.
 (def- xal-pre-strip-hdrs ((s str) (i i64) (n i64)) -> any
@@ -942,7 +967,7 @@
                            (values eff-p eff-f nil pt xme-m xme-i err)))
                         (t
                          (let* ((seed (if uinfo (xal-pre-seed-active srcs (at uinfo 0) 0 (map) (map) nil) nil))
-                                (rset (if seed (xal-pre-closure-loop (at seed 2) (at seed 3) (at seed 0) (map) (at seed 1) t) nil)))
+                                (rset (if seed (xal-pre-closure-loop (at seed 2) (at seed 3) (at seed 0) (map) (at seed 1) t nil nil) nil)))
                            (bind (eff-p eff-f pt xme-m xme-i err)
                                (if rset
                                  (xal-prepare-macro-fstats-filtered rset (at uinfo 1) (at uinfo 2)

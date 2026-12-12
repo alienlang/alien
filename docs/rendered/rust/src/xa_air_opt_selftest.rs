@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 129 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1175,7 +1175,13 @@ fn xa_air_opt_st_l_strength_checks(lver: Val, fn_ls: Val, fn_lc: Val, fn_lb: Val
             )
         ), "l-bypass-mod64-shift-count-only"),
         xa_air_opt_st_check(((!fn_lvc.is_none()) && (xa_air_fn_blocks(fn_lvc).len() == 1)), "l-valbits-nil-prune"),
-        xa_air_opt_st_check(((!fn_sum2.is_none()) && (xa_air_opt_st_count_op(fn_sum2, "l.val.bits") == 2)), "e2e-sum2-const-valbits"),
+        xa_air_opt_st_check((
+            (!fn_sum2.is_none()) &&
+            (
+                (xa_air_opt_st_count_op(fn_sum2, "l.val.bits") == 1) &&
+                (xa_air_opt_st_count_op(fn_sum2, "l.add.ovf") == 0)
+            )
+        ), "e2e-sum2-const-valbits"),
         xa_air_opt_st_check((
             (!fn_lud.is_none()) &&
             (
@@ -1785,7 +1791,7 @@ fn xa_air_opt_st_w9a_unknown_no_fold_p() -> Val {
 }
 
 /// W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
-/// passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+/// passes a fixnum constant folds the join param's redundant fixnum tag check to true and collapses to 1 block (0 l.eq).
 // local
 fn xa_air_opt_st_w10b_join_diamond_p() -> Val {
     let src = concat("(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) ", "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) ", "(= (isx b1) (l.eq xa (i 0))) (br isx (join x) armf)) ", "(block armf () (= (c0 val) (h.const (i 42))) (jump (join c0))) ", "(block join ((p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) ", "(= (tg b1) (l.eq pa (i 0))) (br tg ok cold)) ", "(block ok () (ret (i 1))) (block cold () (ret (i 0)))))");
@@ -1793,8 +1799,12 @@ fn xa_air_opt_st_w10b_join_diamond_p() -> Val {
     let r = (if al_truthy(&(xa_air_err_p(p))) { p } else { xa_air_opt_l_mod(tail(p)) });
     let fn_ = (if al_truthy(&(xa_air_err_p(r))) { None } else { xa_air_opt_st_find_fn(tail(r), "f") });
     if al_truthy(&(fn_)) {
-        if (xa_air_opt_st_count_op(fn_, "l.eq") == 1) {
-            head(xa_air_verify_mod_opts(tail(r), true))
+        if (xa_air_opt_st_count_op(fn_, "l.eq") == 0) {
+            if (xa_air_fn_blocks(fn_).len() == 1) {
+                head(xa_air_verify_mod_opts(tail(r), true))
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -2374,7 +2384,8 @@ fn xa_air_opt_st_w6c_checks() -> Val {
             (xa_air_opt_st_br_arm_target(fn_ok, "pa", 2) == "pos")
         } else {
             None
-        }, "w6c-jt-param-ok-threaded")
+        }, "w6c-jt-param-ok-threaded"),
+        xa_air_opt_st_r1_brs_check()
     ]
 }
 
@@ -2839,64 +2850,6 @@ fn xa_air_sbb_chain_sets(ch: Val, blocks: Val, blkidx: Val, bset: Val, dset: Val
     }
 }
 
-/// True when no block outside `bset` uses any variable in `dset`.
-// local
-fn xa_air_sbb_no_escape_p(blocks: Vec<Val>, b: i64, nb: i64, bset: Val, dset: Val) -> Val {
-    if (b >= nb) {
-        true
-    } else if bset.contains_key(b) {
-        xa_air_sbb_no_escape_p(blocks, al_wrap((b + 1)), nb, bset, dset)
-    } else {
-        let blk = al_vec_ref(blocks, b);
-        let insts = xa_air_blk_insts(blk);
-        let tm = xa_air_blk_term(blk);
-        if (al_truthy(&(xa_air_sbb_insts_uses_any_p(insts, 0, insts.len(), dset))) ||
-            ((!tm.is_none()) && al_truthy(&(xa_air_sbb_ops_uses_any_p(xa_air_term_args(tm), dset))))) {
-            None
-        } else {
-            xa_air_sbb_no_escape_p(blocks, al_wrap((b + 1)), nb, bset, dset)
-        }
-    }
-}
-
-// local
-fn xa_air_sbb_bref_uses_any_p(as_: Val, dset: Val) -> Val {
-    if as_.is_none() {
-        None
-    } else if (al_eq(xa_air_v_op_tag(head(as_)), sym("var")) &&
-        dset.contains_key(xa_air_v_op_arg1(head(as_)))) {
-        true
-    } else {
-        xa_air_sbb_bref_uses_any_p(tail(as_), dset)
-    }
-}
-
-// local
-fn xa_air_sbb_ops_uses_any_p(as_: Val, dset: Val) -> Val {
-    if as_.is_none() {
-        None
-    } else if (al_eq(xa_air_v_op_tag(head(as_)), sym("var")) &&
-        dset.contains_key(xa_air_v_op_arg1(head(as_)))) {
-        true
-    } else if (al_eq(xa_air_v_op_tag(head(as_)), sym("blk-ref")) &&
-        al_truthy(&(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(head(as_)), dset)))) {
-        true
-    } else {
-        xa_air_sbb_ops_uses_any_p(tail(as_), dset)
-    }
-}
-
-// local
-fn xa_air_sbb_insts_uses_any_p(insts: Vec<Val>, i: i64, n: i64, dset: Val) -> Val {
-    if (i >= n) {
-        None
-    } else if al_truthy(&(xa_air_sbb_ops_uses_any_p(xa_air_inst_args(al_vec_ref(insts, i)), dset))) {
-        true
-    } else {
-        xa_air_sbb_insts_uses_any_p(insts, al_wrap((i + 1)), n, dset)
-    }
-}
-
 /// Clone instruction list `is` with fresh `valtbl`-checked destination names and operand map `vm`; returns `(list rev-insts vm1 taken1)`.
 // local
 fn xa_air_sbb_clone_insts(is: Val, pfx: Val, vm: Val, valtbl: Val, taken: Val, acc: Val) -> Val {
@@ -3261,12 +3214,15 @@ pub fn xa_air_opt_r496_selftest() -> Val {
     } else {
         None
     };
-    xa_air_opt_licm_st_fails(
-        vec![
-            xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
-            xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
-        ],
-        None
+    append(
+        xa_air_opt_licm_st_fails(
+            vec![
+                xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
+                xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
+            ],
+            None
+        ),
+        xa_air_opt_l_c3_selftest()
     )
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 174 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5385,35 +5385,6 @@ func xaAirOptLvMmtFwdOkP(ta any, jn any, lp any, fx any) any {
 			(xaListLen(xaAirOptLvMmtPreds(alVecRef(lp, 2), alVecRef(fx, 0), nth(1, r2), nil)) == 1)))
 }
 
-// Resolves tagged `i32` operand b: `(l.val.bits P)` of a diamond join parameter P becomes `('mm vop A B)` over the
-// tagged compare operands (depth d left; integer min/max is exact in either operand order), else an i32 map leaf.
-func xaAirOptLvMmtI32(b any, d int64, lp any, iv any, fx any) any {
-	pa := func() any { if alEqual(xaAirOptLoopDefOp(b, fx), "l.val.bits") { return alHead(xaAirOptLoopDefArgs(b, fx)) }; return nil }()
-	hit := func() any { if ((d > 0) && alTruthy(xaAirOptLicmVarP(pa))) { return xaAirOptLvFindBparam(alVecRef(lp, 2), alVecRef(lp, 0), alVecRef(fx, 0), nth(1, pa)) }; return nil }()
-	dm := func() any { if (hit == nil) { return nil }; return xaAirOptLvMmtDmd(alHead(hit), lp, fx) }()
-	if (hit == nil) {
-		return xaAirOptLvMapLeaf(b, "i32", "i32-vec", 4, true, lp, iv, fx)
-	} else if (dm == nil) {
-		return nil
-	} else {
-		return xaAirOptLvMmtI32Dm(dm, d, lp, iv, fx)
-	}
-}
-
-// `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil.
-func xaAirOptLvMmtI32Dm(dm any, d int64, lp any, iv any, fx any) any {
-	ct := xaAirOptLvMmtCorr(nth(3, dm), nth(1, dm), nth(2, dm), fx)
-	cf := xaAirOptLvMmtCorr(nth(4, dm), nth(1, dm), nth(2, dm), fx)
-	dir := func() any { if ((ct == nil) || (cf == nil) || alEqual(ct, cf)) { return nil }; return xaAirOptLvMmDir(nth(0, dm), nth(1, dm), nth(2, dm), ct, cf, true) }()
-	na := func() any { if (dir == nil) { return nil }; return xaAirOptLvMmtI32(ct, alWrap((d - 1)), lp, iv, fx) }()
-	nb := func() any { if (na == nil) { return nil }; return xaAirOptLvMmtI32(cf, alWrap((d - 1)), lp, iv, fx) }()
-	if (nb == nil) {
-		return nil
-	} else {
-		return []any{alSym("mm"), alHead(dir), na, nb}
-	}
-}
-
 // Resolves a float operand: `l.fmin`/`l.fmax`, or a diamond join on `olt`/`ogt` (`(T < F) ? T : F` is exactly
 // `v.min T F`), becomes `('mm vop A B)` (depth d left), else a float map leaf. An `f32` node needs a load or node
 // first and an (exact-f32, so non-NaN) scalar second, so no NaN lane is ever selected.
@@ -5504,10 +5475,12 @@ func xaAirOptLvMmtExpr(val any, ety any, kind any, sc int64, lp any, iv any, fx 
 	}()
 	tree := func() any {
 		if alEqual(ety, "i32") {
-			if (tb == nil) {
-				return nil
+			if (!(tb == nil)) {
+				return xaAirOptLvMmtI32(tb, 2, true, lp, iv, fx)
+			} else if (!(tr == nil)) {
+				return xaAirOptLvMmtI32(tr, 2, nil, lp, iv, fx)
 			} else {
-				return xaAirOptLvMmtI32(tb, 2, lp, iv, fx)
+				return nil
 			}
 		} else if alEqual(ety, "f32") {
 			if alTruthy(cvP) {
@@ -6019,6 +5992,174 @@ func xaAirOptLoopLinSarU(x any, iv any, fx any) any {
 			}
 		} else {
 			return nil
+		}
+	}
+}
+
+// Collect all single-result `i64` SSA instruction defs across every block in the function (excluding block params).
+func xaAirS3CollectDefs(blocks []any, b int64, nb int64, defM any) any {
+	if (b >= nb) {
+		return defM
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirS3CollectDefs(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			xaAirS3CollectInsts(insts, 0, alLen(insts), defM),
+		)
+	}
+}
+
+// local
+func xaAirS3CollectInsts(insts []any, i int64, n int64, defM any) any {
+	if (i >= n) {
+		return defM
+	} else {
+		ins := alVecRef(insts, i)
+		ds := xaAirInstDsts(ins)
+		return xaAirS3CollectInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			func() any { if (pairp(ds) && (alTail(ds) == nil) && alEqual(alStr(xaAirVDstType(alHead(ds))), "i64")) { return alPut(defM, xaAirVDstName(alHead(ds)), ins) }; return defM }(),
+		)
+	}
+}
+
+// Bounded 3-round unsigned bit-width propagation over function-wide `def-m` (monotone, no phi cycles).
+func xaAirS3PropUw(blocks []any, rounds int64, uwM any, valtbl any) any {
+	if (rounds <= 0) {
+		return uwM
+	} else {
+		return xaAirS3PropUw(
+			blocks,
+			alWrap((rounds - 1)),
+			xaAirS3UwBlks(blocks, 0, alLen(blocks), uwM, valtbl),
+			valtbl,
+		)
+	}
+}
+
+// local
+func xaAirS3UwBlks(blocks []any, b int64, nb int64, uwM any, valtbl any) any {
+	if (b >= nb) {
+		return uwM
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirS3UwBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			xaAirS3UwInsts(insts, 0, alLen(insts), uwM, valtbl),
+			valtbl,
+		)
+	}
+}
+
+// local
+func xaAirS3UwInsts(insts []any, i int64, n int64, uwM any, valtbl any) any {
+	if (i >= n) {
+		return uwM
+	} else {
+		ins := alVecRef(insts, i)
+		ds := xaAirInstDsts(ins)
+		if (pairp(ds) && (alTail(ds) == nil) && alEqual(alStr(xaAirVDstType(alHead(ds))), "i64")) {
+			d0 := xaAirVDstName(alHead(ds))
+			nw := xaAirS3InstUw(alStr(xaAirInstOp(ins)), xaAirInstArgs(ins), uwM, valtbl)
+			cur := alGet(uwM, d0)
+			return xaAirS3UwInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				func() any { if ((nw >= 0) && (nw < 64) && ((cur == nil) || (nw < cur))) { return alPut(uwM, d0, nw) }; return uwM }(),
+				valtbl,
+			)
+		} else {
+			return xaAirS3UwInsts(insts, alWrap((i + 1)), n, uwM, valtbl)
+		}
+	}
+}
+
+// True when `op` is a signed/equality 64-bit integer comparison safe for `shl 3` cancellation under `fits60`.
+func xaAirS3CmpOpP(op any) any {
+	return (alEqual(op, "l.eq") ||
+		alEqual(op, "l.ne") ||
+		alEqual(op, "l.lt") ||
+		alEqual(op, "l.le") ||
+		alEqual(op, "l.gt") ||
+		alEqual(op, "l.ge"))
+}
+
+// Match `(l.shl x (i 3))` with `fits60(x)` -> `x`, else nil.
+func xaAirS3Shl3Fit(v any, defM any, uwM any, valtbl any) any {
+	ins := alGet(defM, v)
+	if (ins == nil) {
+		return nil
+	} else {
+		op := alStr(xaAirInstOp(ins))
+		as := xaAirInstArgs(ins)
+		if (alEqual(op, "l.shl") &&
+			pairp(as) &&
+			pairp(alTail(as)) &&
+			(alTail(alTail(as)) == nil) &&
+			alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
+			alEq(xaAirVOpTag(nth(1, as)), alSym("imm-i")) &&
+			alEqual(xaAirVOpArg1(nth(1, as)), 3) &&
+			alTruthy(xaAirS3Fits60P(xaAirVOpArg1(nth(0, as)), defM, uwM, valtbl))) {
+			return xaAirVOpArg1(nth(0, as))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Match `(l.and (l.shl x (i 3)) (i M))` (either order) with `M >= 0` and `(M & 7) == 0` -> `(cons x (fxshr M 3))`.
+func xaAirS3AndShl3(v any, defM any) any {
+	ins := alGet(defM, v)
+	if (ins == nil) {
+		return nil
+	} else {
+		op := alStr(xaAirInstOp(ins))
+		as := xaAirInstArgs(ins)
+		if (!(alEqual(op, "l.and") && pairp(as) && pairp(alTail(as)) && (alTail(alTail(as)) == nil))) {
+			return nil
+		} else {
+			t0 := xaAirVOpTag(nth(0, as))
+			t1 := xaAirVOpTag(nth(1, as))
+			vp := func() any {
+				if (alEq(t0, alSym("var")) && alEq(t1, alSym("imm-i"))) {
+					return alCons(xaAirVOpArg1(nth(0, as)), xaAirVOpArg1(nth(1, as)))
+				} else if (alEq(t1, alSym("var")) && alEq(t0, alSym("imm-i"))) {
+					return alCons(xaAirVOpArg1(nth(1, as)), xaAirVOpArg1(nth(0, as)))
+				} else {
+					return nil
+				}
+			}()
+			if (vp == nil) {
+				return nil
+			} else {
+				m := alTail(vp)
+				sins := alGet(defM, alHead(vp))
+				if (alTruthy(xaAirS3FixnumP(m)) &&
+					(m >= 0) &&
+					((m & 7) == 0) &&
+					(!(sins == nil)) &&
+					alEqual(alStr(xaAirInstOp(sins)), "l.shl") &&
+					alTruthy(func() any {
+						sas := xaAirInstArgs(sins)
+						return (pairp(sas) &&
+							pairp(alTail(sas)) &&
+							(alTail(alTail(sas)) == nil) &&
+							alEq(xaAirVOpTag(nth(0, sas)), alSym("var")) &&
+							alEq(xaAirVOpTag(nth(1, sas)), alSym("imm-i")) &&
+							alEqual(xaAirVOpArg1(nth(1, sas)), 3))
+					}())) {
+					return alCons(xaAirVOpArg1(nth(0, xaAirInstArgs(sins))), alShr(m, 3))
+				} else {
+					return nil
+				}
+			}
 		}
 	}
 }

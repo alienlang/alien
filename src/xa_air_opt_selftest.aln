@@ -1392,7 +1392,7 @@
                                        (equal (nth 1 (xa-air-inst-args (xa-air-opt-st-find-inst fn-lms "l.sar"))) '(var "n")))
                                   "l-bypass-mod64-shift-count-only")
              (xa-air-opt-st-check (and (not (null fn-lvc)) (fx= (vec-len (xa-air-fn-blocks fn-lvc)) 1)) "l-valbits-nil-prune")
-             (xa-air-opt-st-check (and (not (null fn-sum2)) (fx= (xa-air-opt-st-count-op fn-sum2 "l.val.bits") 2)) "e2e-sum2-const-valbits")
+             (xa-air-opt-st-check (and (not (null fn-sum2)) (fx= (xa-air-opt-st-count-op fn-sum2 "l.val.bits") 1) (fx= (xa-air-opt-st-count-op fn-sum2 "l.add.ovf") 0)) "e2e-sum2-const-valbits")
              (xa-air-opt-st-check (and (not (null fn-lud))
                                        (fx= (xa-air-opt-st-count-op fn-lud "l.udiv") 2)
                                        (fx= (xa-air-opt-st-count-op fn-lud "l.urem") 0)
@@ -1819,7 +1819,7 @@
          (car (xa-air-verify-mod-opts (cdr r) t)))))
 
 ;; W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
-;; passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+;; passes a fixnum constant folds the join param's redundant fixnum tag check to true and collapses to 1 block (0 l.eq).
 (def- xa-air-opt-st-w10b-join-diamond-p ()
   (let* ((src (cat "(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) "
                    "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) "
@@ -1831,7 +1831,8 @@
          (p (xa-air-parse-str src))
          (r (if (xa-air-err-p p) p (xa-air-opt-l-mod (cdr p))))
          (fn (if (xa-air-err-p r) nil (xa-air-opt-st-find-fn (cdr r) "f"))))
-    (and fn (fx= (xa-air-opt-st-count-op fn "l.eq") 1)
+    (and fn (fx= (xa-air-opt-st-count-op fn "l.eq") 0)
+         (fx= (vec-len (xa-air-fn-blocks fn)) 1)
          (car (xa-air-verify-mod-opts (cdr r) t)))))
 
 ;; W10B positive: loop header whose preheader passes a fixnum and whose backedges pass self-param or l.fix.word
@@ -2538,7 +2539,8 @@
                                     (equal (xa-air-opt-st-br-arm-target fn-tr "pa" 2) "j")) "w6c-jt-trap-no-bypass")
           (xa-air-opt-st-check (and fn-pu (equal (xa-air-opt-st-br-arm-target fn-pu "pa" 2) "j")) "w6c-jt-param-use-no-bypass")
           (xa-air-opt-st-check (and fn-ok (equal (xa-air-opt-st-br-arm-target fn-ok "pa" 2) "pos"))
-            "w6c-jt-param-ok-threaded"))))
+            "w6c-jt-param-ok-threaded")
+          (xa-air-opt-st-r1-brs-check))))
 
 ;;; ============================================================================
 ;;; f64 box forwarding self-test (xa-air-sroa-bx-selftest, run first by xa-air-sroa-selftest)
@@ -2773,37 +2775,6 @@
                (d2 (xa-air-sbb-add-defs (nth 2 jn) (if (null peq) d1c (put d1c peq t)))))
           (xa-air-sbb-chain-sets (cdr ch) blocks blkidx b4 d2 nil))))))
 
-;; True when no block outside `bset` uses any variable in `dset`.
-(def- xa-air-sbb-no-escape-p ((blocks vec) (b i64) (nb i64) bset dset)
-  (cond
-    ((fx>= b nb) t)
-    ((has bset b) (xa-air-sbb-no-escape-p blocks (fx+ b 1) nb bset dset))
-    (t
-     (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
-       (if (or (xa-air-sbb-insts-uses-any-p insts 0 (vec-len insts) dset)
-               (and (not (null tm)) (xa-air-sbb-ops-uses-any-p (xa-air-term-args tm) dset)))
-         nil
-         (xa-air-sbb-no-escape-p blocks (fx+ b 1) nb bset dset))))))
-
-(def- xa-air-sbb-bref-uses-any-p (as dset)
-  (cond
-    ((null as) nil)
-    ((and (eq (xa-air-v-op-tag (car as)) 'var) (has dset (xa-air-v-op-arg1 (car as)))) t)
-    (t (xa-air-sbb-bref-uses-any-p (cdr as) dset))))
-
-(def- xa-air-sbb-ops-uses-any-p (as dset)
-  (cond
-    ((null as) nil)
-    ((and (eq (xa-air-v-op-tag (car as)) 'var) (has dset (xa-air-v-op-arg1 (car as)))) t)
-    ((and (eq (xa-air-v-op-tag (car as)) 'blk-ref) (xa-air-sbb-bref-uses-any-p (xa-air-v-op-arg2 (car as)) dset)) t)
-    (t (xa-air-sbb-ops-uses-any-p (cdr as) dset))))
-
-(def- xa-air-sbb-insts-uses-any-p ((insts vec) (i i64) (n i64) dset)
-  (cond
-    ((fx>= i n) nil)
-    ((xa-air-sbb-ops-uses-any-p (xa-air-inst-args (vec-ref insts i)) dset) t)
-    (t (xa-air-sbb-insts-uses-any-p insts (fx+ i 1) n dset))))
-
 ;; Clone instruction list `is` with fresh `valtbl`-checked destination names and operand map `vm`; returns `(list rev-insts vm1 taken1)`.
 (def- xa-air-sbb-clone-insts (is pfx vm valtbl taken acc)
   (if (null is) (list acc vm taken)
@@ -2991,7 +2962,9 @@
                      (fx>= (vec-len (xa-air-blk-insts p1-blk)) 4)
                      (xa-air-opt-r496-inst-lenof-ok-p (vec p1-blk) 0 1 (xa-air-fn-valtbl f-pw) "vj1")
                      (not (null vr-pw)) (not (null (car vr-pw))))))
-    (xa-air-opt-licm-st-fails
-      (list (xa-air-opt-licm-st-check dp-ok "r496-dp-raw-vec-set-no-vl-cse")
-            (xa-air-opt-licm-st-check pw-ok "r496-pwf-chain-lenof-fact-subst"))
-      nil)))
+    (append
+      (xa-air-opt-licm-st-fails
+        (list (xa-air-opt-licm-st-check dp-ok "r496-dp-raw-vec-set-no-vl-cse")
+              (xa-air-opt-licm-st-check pw-ok "r496-pwf-chain-lenof-fact-subst"))
+        nil)
+      (xa-air-opt-l-c3-selftest))))

@@ -227,8 +227,8 @@ fn xa_gtyp_join_strs(d1: Val, d2: Val) -> Val {
         xa_gtyp_num_join_base(s1, s2)
     } else if (((s1 == "pair") && (s2 == "list")) || ((s2 == "pair") && (s1 == "list"))) {
         "list"
-    } else if (((s1 == "vec") && al_truthy(&(xa_typ_is_struct_p(s2)))) ||
-        ((s2 == "vec") && al_truthy(&(xa_typ_is_struct_p(s1))))) {
+    } else if (((s1 == "vec") && al_truthy(&(xa_typ_is_struct_p(s2))) && xa_trdyn_cty_name(s2).is_none()) ||
+        ((s2 == "vec") && al_truthy(&(xa_typ_is_struct_p(s1))) && xa_trdyn_cty_name(s1).is_none())) {
         "vec"
     } else {
         None

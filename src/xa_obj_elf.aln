@@ -1116,7 +1116,7 @@
                (is-ext (or (eq skind 'ext) (equal skind "ext")))
                (lr (if is-ext nil (xa-obj-elf-resolve-local-fast skind sname local-m)))
                (sidx (if is-ext (xa-obj-elf-resolve-ext sname ext-idx-m) (car lr)))
-               (ra (if is-ext (fx- addend delta) (fx- (+ (cdr lr) addend) delta)))
+               (ra (if is-ext (- addend delta) (- (+ (cdr lr) addend) delta)))
                (_chk (xa-obj-elf-chk-pic-addend ra sname))
                (flush (fx>= nblk 512))
                (done1 (if flush (xa-obj-elf-close-blk blk done) done))
@@ -1276,7 +1276,11 @@
          (shstr-str (nth 0 shs))
          (shstr-sz (len shstr-str))
          ;; Compute exact file offsets
-         (text-off 64)
+         (_achk (if (fx= (fxand text-align (fx- text-align 1)) 0)
+                  t
+                  (error (cat "xa-obj-elf-emit: text section alignment must be a power of two: " (str text-align)))))
+         (text-off (xa-obj-elf-align 64 text-align))
+         (pad-ehdr (fx- text-off 64))
          (data-off (xa-obj-elf-align (fx+ text-off text-sz) 16))
          (pad-text (fx- data-off (fx+ text-off text-sz)))
          (after-data (fx+ data-off data-sz))
@@ -1316,6 +1320,7 @@
          (shdr-str (xa-obj-elf-blist-str-loop (reverse shdr-rev) nil 0 nil)))
     (bytes-concat
       (list ehdr-str
+            (xa-obj-elf-zeros-str pad-ehdr)
             text-str
             (xa-obj-elf-zeros-str pad-text)
             data-str

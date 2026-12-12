@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 57 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 58 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -454,6 +454,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] AlVal xa_be_x64_ir_has_pushi_p(auto ir);
 [[nodiscard]] AlVal xa_be_x64_simd_st_nonnil(auto xs, auto acc);
 [[nodiscard]] AlVal xa_be_x64_all_pairs_t(auto xs);
+[[nodiscard]] AlVal xa_be_x64_steady_ovf_r11_ok_p();
 [[nodiscard]] AlVal xa_be_x64_steady_selftest_fx(auto cmod0, auto gc_pro);
 [[nodiscard]] AlVal xa_be_x64_selftest_c2(auto s);
 [[nodiscard]] AlVal xa_be_x64_selftest_c3(auto s);
@@ -2038,9 +2039,75 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return al_sym("stub-hoist-sete-narrow");
   } else if (!al_truthy(xt_ok)) {
     return al_sym("fix-ext-jcc-stripped-frame");
+  } else if (!al_truthy(xa_be_x64_steady_ovf_r11_ok_p())) {
+    return al_sym("tc-ovf-r11-dead-cfg");
   } else {
     return true;
   }
+}
+
+/// Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
+/// and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
+// local
+[[nodiscard]] AlVal xa_be_x64_steady_ovf_r11_ok_p() {
+  const auto ir_dead = al_list(
+    sexp(int64_t{0}, "xfn_d"),
+    sexp(int64_t{70}, int64_t{11}, int64_t{600}),
+    sexp(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{11}),
+    sexp(int64_t{150}, int64_t{200}, int64_t{0}),
+    sexp(int64_t{29}, int64_t{7}, int64_t{7}),
+    sexp(int64_t{5}, "ne", ".Lt"),
+    sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-96}),
+    sexp(int64_t{21}),
+    sexp(int64_t{0}, ".Lt"),
+    sexp(int64_t{1}, int64_t{6}, int64_t{7}),
+    sexp(int64_t{9}, "rt_err_i64_val")
+  );
+  const auto out_dead = xa_be_x64_tc_ovf_leaf_fwd(ir_dead);
+  const auto ir_live = al_list(
+    sexp(int64_t{0}, "xfn_l"),
+    sexp(int64_t{70}, int64_t{11}, int64_t{600}),
+    sexp(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{11}),
+    sexp(int64_t{150}, int64_t{200}, int64_t{0}),
+    sexp(int64_t{29}, int64_t{7}, int64_t{7}),
+    sexp(int64_t{5}, "ne", ".Lt"),
+    sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-96}),
+    sexp(int64_t{21}),
+    sexp(int64_t{0}, ".Lt"),
+    sexp(int64_t{1}, int64_t{0}, int64_t{11}),
+    sexp(int64_t{21})
+  );
+  const auto out_live = xa_be_x64_tc_ovf_leaf_fwd(ir_live);
+  const auto ir_bsr = al_list(
+    sexp(int64_t{0}, "xfn_b"),
+    sexp(int64_t{70}, int64_t{11}, int64_t{600}),
+    sexp(int64_t{3}, int64_t{5}, int64_t{-96}, int64_t{11}),
+    sexp(int64_t{78}, int64_t{11}, int64_t{7}),
+    sexp(int64_t{1}, int64_t{0}, int64_t{11}),
+    sexp(int64_t{21})
+  );
+  const auto out_bsr = xa_be_x64_tc_ovf_leaf_fwd(ir_bsr);
+  return al_and(
+    (!(al_truthy(xa_be_x64_ir_has_exact_op_p(out_dead, sexp(int64_t{70}, int64_t{11}, int64_t{600}))))),
+    [&]() -> AlVal {
+      return al_and(
+        xa_be_x64_ir_has_exact_op_p(out_dead, sexp(int64_t{70}, int64_t{0}, int64_t{600})),
+        [&]() -> AlVal {
+          return al_and(
+            xa_be_x64_ir_has_exact_op_p(out_live, sexp(int64_t{70}, int64_t{11}, int64_t{600})),
+            [&]() -> AlVal {
+              return al_and(
+                xa_be_x64_ir_has_exact_op_p(out_live, sexp(int64_t{70}, int64_t{0}, int64_t{600})),
+                [&]() -> AlVal {
+                  return xa_be_x64_ir_has_exact_op_p(out_bsr, sexp(int64_t{70}, int64_t{11}, int64_t{600}));
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Fixnum-guard R1 preservation, sete-narrow refusal, and `xa-be-x64-fix-ext-jcc` stripped-frame xt tests; returns
@@ -2478,6 +2545,27 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     nullptr,
     int64_t{8208}
   );
+  const auto ok_al16 = xa_be_x64_check_ir_full(
+    al_list(al_list(int64_t{51}), al_list(int64_t{0}, "rt_al16"), al_list(int64_t{21})),
+    nullptr,
+    int64_t{0},
+    true,
+    int64_t{0}
+  );
+  const auto ok_al32 = xa_be_x64_check_ir_full(
+    al_list(al_list(int64_t{191}), al_list(int64_t{0}, "rt_al32"), al_list(int64_t{21})),
+    nullptr,
+    int64_t{0},
+    true,
+    int64_t{0}
+  );
+  const auto bad_al = xa_be_x64_check_ir_full(
+    al_list(al_list(int64_t{51}), al_list(int64_t{21})),
+    nullptr,
+    int64_t{0},
+    true,
+    int64_t{0}
+  );
   const auto ok = al_and(
     (!al_truthy(xa_air_err_p(cr))),
     [&]() -> AlVal {
@@ -2511,7 +2599,22 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
                                           return al_and(
                                             al_is_null(al_head(bad_small)),
                                             [&]() -> AlVal {
-                                              return al_and(al_is_null(al_head(bad_skip)), [&]() -> AlVal { return al_head(ok_big); });
+                                              return al_and(
+                                                al_is_null(al_head(bad_skip)),
+                                                [&]() -> AlVal {
+                                                  return al_and(
+                                                    al_head(ok_big),
+                                                    [&]() -> AlVal {
+                                                      return al_and(
+                                                        al_head(ok_al16),
+                                                        [&]() -> AlVal {
+                                                          return al_and(al_head(ok_al32), [&]() -> AlVal { return al_is_null(al_head(bad_al)); });
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
+                                              );
                                             }
                                           );
                                         }

@@ -4129,6 +4129,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "x64-avx2-u64-loop-vec",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "x64avx2u64",
+                xrt_aln_script(Repo, "tests/multi_target/x64_avx2_u64_loop_vec_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "r434-frontend-soundness-hygiene",
             "",
             al_vec([

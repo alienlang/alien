@@ -1962,7 +1962,7 @@ func xaObjElfEmitX64TrelocsFast(trelocs any, textSz any, localM any, extIdxM any
 			isExt := (alEq(skind, alSym("ext")) || alEqual(skind, "ext"))
 			lr := func() any { if alTruthy(isExt) { return nil }; return xaObjElfResolveLocalFast(skind, sname, localM) }()
 			sidx := func() any { if alTruthy(isExt) { return xaObjElfResolveExt(sname, extIdxM) }; return alHead(lr) }()
-			ra := func() any { if alTruthy(isExt) { return alWrap((addend - delta)) }; return alWrap(((alTail(lr) + addend) - delta)) }()
+			ra := func() any { if alTruthy(isExt) { return (addend - delta) }; return ((alTail(lr) + addend) - delta) }()
 			_chk := xaObjElfChkPicAddend(ra, sname)
 			flush := (nblk >= 512)
 			done1 := func() any { if alTruthy(flush) { return xaObjElfCloseBlk(blk, done) }; return done }()
@@ -2230,7 +2230,9 @@ func xaObjElfEmit(bundle0 any) any {
 	shs := xaObjElfBuildShstr(textSecName)
 	shstrStr := nth(0, shs)
 	shstrSz := alLen(shstrStr)
-	textOff := 64
+	_achk := func() any { if ((textAlign & alWrap((textAlign - 1))) == 0) { return true }; return func() any { panic(alCat("xa-obj-elf-emit: text section alignment must be a power of two: ", alStr(textAlign))) }() }()
+	textOff := xaObjElfAlign(64, textAlign)
+	padEhdr := alWrap((textOff - 64))
 	dataOff := xaObjElfAlign(alWrap((textOff + textSz)), 16)
 	padText := alWrap((dataOff - alWrap((textOff + textSz))))
 	afterData := alWrap((dataOff + dataSz))
@@ -2262,6 +2264,7 @@ func xaObjElfEmit(bundle0 any) any {
 	return bytesConcat(
 		[]any{
 			ehdrStr,
+			xaObjElfZerosStr(padEhdr),
 			textStr,
 			xaObjElfZerosStr(padText),
 			dataStr,

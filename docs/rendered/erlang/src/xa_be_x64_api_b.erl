@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 129 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 133 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_deps_ok_p/2, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_arg_mask/1, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat/5, xa_be_x64_ra_remat_ipra/6, xa_be_x64_ra_remat_core/6, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_fpx_label_map/1, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_legalized/12, xa_be_x64_final_ir_err/3, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts_ex/8, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_nogc_fixture_cli/0, xa_be_x64_emit_air_raw_elf/1, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4, xa_be_x64_dedup_lea_r11/1]).
+-export([xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_deps_ok_p/2, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_arg_mask/1, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat/5, xa_be_x64_ra_remat_ipra/6, xa_be_x64_ra_remat_core/6, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_fpx_label_map/1, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_legalized/12, xa_be_x64_final_ir_err/3, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts_ex/8, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_nogc_fixture_cli/0, xa_be_x64_emit_air_raw_elf/1, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4, xa_be_x64_dedup_lea_r11/1, xa_be_x64_r11_dead_cfg_p/3, xa_be_x64_tc_ovf_lbl_tails/1]).
 
 %% Scan one AIR-L function's block terminators for single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
 xa_be_x64_sv_scan_blks(Blks, I, N, FnLblMap, Deps) ->
@@ -2591,6 +2591,109 @@ xa_be_x64_dedup_lea_r11(Ir) ->
         true -> xa_be_x64_dedup_lea11_loop(Ir, nil, nil);
         false -> Ir
     end.
+
+%% Build a map from each local label `(0 lbl)` to its instruction-list tail in `xs`.
+% local
+xa_be_x64_lbl_tail_map(Xs, M) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> M;
+        false ->
+            Ins = al_car(Xs),
+            xa_be_x64_lbl_tail_map(
+                al_cdr(Xs),
+                case (al_car(Ins) =:= 0) of
+                    true -> al_put(M, al_nth(1, Ins), al_cdr(Xs));
+                    false -> M
+                end
+            )
+    end.
+
+%% Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
+% local
+% -spec xa_be_x64_r11_dead_wl(any(), any(), any(), any(), any(), integer()) -> any().
+xa_be_x64_r11_dead_wl(Cur, Wl, LblM, Defs, Seen, Budget) ->
+    case (Budget =< 0) of
+        true -> nil;
+        false -> case (Cur =:= nil orelse Cur =:= []) of
+            true -> case (Wl =:= nil orelse Wl =:= []) of
+                true -> true;
+                false -> xa_be_x64_r11_dead_wl(al_car(Wl), al_cdr(Wl), LblM, Defs, Seen, al_wrap((Budget - 1)))
+            end;
+            false -> Ins = al_car(Cur),
+            Op = al_car(Ins),
+            B1 = al_wrap((Budget - 1)),
+            case (Op =:= 0) of
+                true -> Lbl = al_nth(1, Ins),
+                case maps:is_key(Lbl, Seen) of
+                    true -> xa_be_x64_r11_dead_wl(nil, Wl, LblM, Defs, Seen, B1);
+                    false -> xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl, LblM, Defs, al_put(Seen, Lbl, true), B1)
+                end;
+                false -> case (Op =:= 21) of
+                    true -> xa_be_x64_r11_dead_wl(nil, Wl, LblM, Defs, Seen, B1);
+                    false -> case ((Op =:= 7) orelse (Op =:= 8)) of
+                        true -> Tgt = al_nth(1, Ins),
+                        case maps:is_key(Tgt, LblM) of
+                            true -> case maps:is_key(Tgt, Seen) of
+                                true -> xa_be_x64_r11_dead_wl(nil, Wl, LblM, Defs, Seen, B1);
+                                false -> xa_be_x64_r11_dead_wl(maps:get(Tgt, LblM, nil), Wl, LblM, Defs, al_put(Seen, Tgt, true), B1)
+                            end;
+                            false -> case al_truthy(xa_be_x64_r11_ext_clobber_p(Tgt, Defs)) of
+                                true -> xa_be_x64_r11_dead_wl(nil, Wl, LblM, Defs, Seen, B1);
+                                false -> nil
+                            end
+                        end;
+                        false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                            true -> Tgt_1 = al_nth(2, Ins),
+                            case maps:is_key(Tgt_1, LblM) of
+                                true -> Wl1 = case maps:is_key(Tgt_1, Seen) of
+                                    true -> Wl;
+                                    false -> al_cons(maps:get(Tgt_1, LblM, nil), Wl)
+                                end,
+                                S1 = case maps:is_key(Tgt_1, Seen) of
+                                    true -> Seen;
+                                    false -> al_put(Seen, Tgt_1, true)
+                                end,
+                                xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl1, LblM, Defs, S1, B1);
+                                false -> case al_truthy(xa_be_x64_r11_ext_clobber_p(Tgt_1, Defs)) of
+                                    true -> xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl, LblM, Defs, Seen, B1);
+                                    false -> nil
+                                end
+                            end;
+                            false -> case (Op =:= 9) of
+                                true -> case al_truthy(xa_be_x64_r11_ext_clobber_p(al_nth(1, Ins), Defs)) of
+                                    true -> xa_be_x64_r11_dead_wl(nil, Wl, LblM, Defs, Seen, B1);
+                                    false -> nil
+                                end;
+                                false -> case ((Op =:= 78) orelse (Op =:= 139)) of
+                                    true -> case (al_nth(2, Ins) =:= 11) of
+                                        true -> nil;
+                                        false -> xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl, LblM, Defs, Seen, B1)
+                                    end;
+                                    false -> U = xa_be_x64_lv_step(Ins, 0, nil, nil, nil, 61759),
+                                    A = xa_be_x64_lv_step(Ins, 131071, nil, nil, nil, 61759),
+                                    case (not ((U band 2048) =:= 0)) of
+                                        true -> nil;
+                                        false -> case ((A band 2048) =:= 0) of
+                                            true -> xa_be_x64_r11_dead_wl(nil, Wl, LblM, Defs, Seen, B1);
+                                            false -> xa_be_x64_r11_dead_wl(al_cdr(Cur), Wl, LblM, Defs, Seen, B1)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when `r11` is provably dead on every path forward from `xs` in acyclic function IR `ir` (fails closed).
+xa_be_x64_r11_dead_cfg_p(Xs, LblM, Defs) ->
+    xa_be_x64_r11_dead_wl(Xs, nil, LblM, Defs, #{}, 96).
+
+%% Build local label-to-tail lookup map for `xa-be-x64-r11-dead-cfg-p`.
+xa_be_x64_tc_ovf_lbl_tails(Ir) ->
+    xa_be_x64_lbl_tail_map(Ir, #{}).
 
 %% Alien semantics helpers
 

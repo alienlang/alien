@@ -3518,6 +3518,61 @@
       (ck "fuzz-inputd-rr-wm-resync-48-steps" (fuzz-inputd id0 777 1000 1 48))
       (ck "fuzz-sensor-revoked-tickets-48-steps" (fuzz-sensor-permits st-on nil 9001 200 48)))))
 
+;; Admit, issue, and complete n single-LBA NVMe writes in O(1) stack to exercise pending-list recursion safety.
+(def- nvme-write-stress-loop ((st nvme/NvmeFsState) (q nvme/NvmeQueueState) (plan nvme/NvmePrpPlan)
+                              (n i64)) -> (pair nvme/NvmeFsState nvme/NvmeQueueState)
+  (if (fx<= n 0)
+    (cons st q)
+    (let* ((r (nvme/nvme-fs-admit-write st q 0 1 plan nil))
+           (st1 (nvme/nvmefsiores-state r))
+           (q1 (nvme/nvmefsiores-q r))
+           (v (nvme/nvmefsiores-val r))
+           (seq (at v 0)) (cid (at v 3)) (spos (at v 4))
+           (st2 (nvme/nvme-fs-mark-write-issued st1 seq))
+           (m (nvme/nvme-q-match-cqe q1 (nvme/make-nvmecqe 0 (fxmod (fx+ spos 1) 64) 1 cid
+                                                           (nvme/nvmequeuestate-cq-phase q1) 0)))
+           (st3 (nvme/nvmefsres-state (nvme/nvme-fs-complete-write st2 seq 1 (nvme/nvmematchres-proof m) nil nil))))
+      (nvme-write-stress-loop st3 (nvme/nvmematchres-q m) plan (fx- n 1)))))
+
+;; Build a 25-byte boot-HID configuration descriptor with custom endpoint address, MPS bytes, and bInterval.
+(def- mk-xhci-hid-cfg-ep ((ep-addr i64) (mps-lo i64) (mps-hi i64) (bint i64)) -> str
+  (bytes-of (list 9 2 25 0 1 1 0 128 50
+                  9 4 0 0 1 3 1 1 0
+                  7 5 ep-addr 3 mps-lo mps-hi bint)))
+
+;; Verify xHCI rejects hostile USB Endpoint Descriptors and NVMe pending-write lists stay O(1) stack on 3000 writes.
+(def- test-xhci-ep-and-nvme-stack-regressions () -> (list (pair str bool))
+  (let* ((ep0 (mk-xhci-hid-cfg-ep 128 8 0 10))
+         (ep-rsv (mk-xhci-hid-cfg-ep 145 8 0 10))
+         (mps-zero-hi (mk-xhci-hid-cfg-ep 129 0 8 10))
+         (mps-rsv (mk-xhci-hid-cfg-ep 129 8 224 10))
+         (mps-add3 (mk-xhci-hid-cfg-ep 129 8 24 10))
+         (int-zero (mk-xhci-hid-cfg-ep 129 8 0 0))
+         (qual (nvme/make-nvmequal t "" (nvme/NVME-VER-1-4) 512 4096 8 64 8 nil 0 0 nil
+                                   (nvme/NVME-EVIDENCE-TWO-PHASE) 0 1000 1000))
+         (st0 (nvme/nvme-fs-init qual 1 1 1 2))
+         (ro (nvme/nvmefsres-state (nvme/nvme-fs-open-ro st0 10)))
+         (rw (nvme/nvmefsres-state (nvme/nvme-fs-promote-rw ro 10 1)))
+         (st-b (nvme/nvmefsres-state (nvme/nvme-fs-mark-blank-verified rw 0 (sim/sim-fill-bytes 4096 255))))
+         (qa (nvme/nvme-fs-create-queue (nvme/nvme-q-alloc-init) st-b 1 64))
+         (plan (res/ok-val (nvme/nvme-build-prp 65536 512 4096 1048576 131072 32768)))
+         (rp (nvme-write-stress-loop (nvme/nvme-q-alloc-state qa) (nvme/nvme-q-alloc-queue qa) plan 3000))
+         (st-end (nvme/nvme-fs-end-generation (car rp)))
+         (st-ret (nvme/nvme-fs-retire-queue-writes st-end 1))
+         (st-rea (nvme/nvme-fs-reattach st-ret 2 3 4)))
+    (list
+      (ck "xhci-ep-rejects-ep0-reserved-zero-mps-and-zero-interval"
+          (and (match (xhci/xhci-parse-config-desc ep0 25) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
+               (match (xhci/xhci-parse-config-desc ep-rsv 25) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
+               (match (xhci/xhci-parse-config-desc mps-zero-hi 25) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
+               (match (xhci/xhci-parse-config-desc mps-rsv 25) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
+               (match (xhci/xhci-parse-config-desc mps-add3 25) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
+               (match (xhci/xhci-parse-config-desc int-zero 25) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))))
+      (ck "nvme-3000-writes-pending-list-o1-stack"
+          (and (fx= (length (nvme/nvmefsstate-pending st-end)) 3000)
+               (fx= (length (nvme/nvmefsstate-pending st-ret)) 3000)
+               (null (nvme/nvmefsstate-pending st-rea)))))))
+
 ;; Self-contained USB/HID/inputd/Sensor test entrypoint (unions cleanly with ahal-6-nvme).
 (def run-usb-sensor-tests () -> (vec i64) !io
   (let* ((s1 (run-section "xhci-bringup" (test-xhci-bringup)))
@@ -3536,14 +3591,15 @@
          (s14 (run-section "xhci-1seg-contract" (test-xhci-1seg-contract-regression)))
          (s15 (run-section "drivers-fuzz" (test-drivers-fuzz)))
          (s16 (run-section "r429-nvme-inputd" (test-r429-nvme-inputd-regressions)))
+         (s17 (run-section "xhci-ep-nvme-stack" (test-xhci-ep-and-nvme-stack-regressions)))
          (tot (fx+ (fx+ (fx+ (fx+ (at s1 0) (at s2 0)) (fx+ (at s3 0) (at s4 0)))
                         (fx+ (fx+ (at s5 0) (at s6 0)) (fx+ (at s7 0) (at s8 0))))
                    (fx+ (fx+ (fx+ (at s9 0) (at s10 0)) (fx+ (at s11 0) (at s12 0)))
-                        (fx+ (fx+ (at s13 0) (at s14 0)) (fx+ (at s15 0) (at s16 0))))))
+                        (fx+ (fx+ (at s13 0) (at s14 0)) (fx+ (fx+ (at s15 0) (at s16 0)) (at s17 0))))))
          (fls (fx+ (fx+ (fx+ (fx+ (at s1 1) (at s2 1)) (fx+ (at s3 1) (at s4 1)))
                         (fx+ (fx+ (at s5 1) (at s6 1)) (fx+ (at s7 1) (at s8 1))))
                    (fx+ (fx+ (fx+ (at s9 1) (at s10 1)) (fx+ (at s11 1) (at s12 1)))
-                        (fx+ (fx+ (at s13 1) (at s14 1)) (fx+ (at s15 1) (at s16 1)))))))
+                        (fx+ (fx+ (at s13 1) (at s14 1)) (fx+ (fx+ (at s15 1) (at s16 1)) (at s17 1)))))))
     (vec tot fls)))
 
 ;; Run both NVMe/FsBackend/NIC and xHCI/HID/inputd/Sensor driver suites.

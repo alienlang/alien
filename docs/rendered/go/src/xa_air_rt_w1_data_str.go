@@ -11857,7 +11857,7 @@ func xaAirRtW1dStrbufFreezeRoutines() any {
 			[]any{
 				alSym("let*"),
 				[]any{
-					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_alloc", alSym("size")}},
+					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_w1s_pfree_large_alloc", alSym("size")}},
 					[]any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("p")}},
 				},
 				[]any{

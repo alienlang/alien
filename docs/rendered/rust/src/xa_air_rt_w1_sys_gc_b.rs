@@ -6047,6 +6047,85 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_09() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_w1s_pfree_large_alloc",
+            vec![vec![sym("sz"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("nsz"), sym("i64"), vec![sym("tc-load"), sym("nursery-size")]]],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("u<"), sym("sz"), 65536],
+                        vec![sym("u<"), sym("nsz"), 4194304],
+                        vec![sym("u>"), sym("sz"), vec![sym("shl"), sym("nsz"), 1]],
+                        vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 0],
+                        vec![sym("!="), vec![sym("tc-load"), sym("arena-depth")], 0],
+                        vec![sym("!="), vec![sym("tc-load"), sym("gc-major-cnt")], 0],
+                        vec![sym("!="), vec![sym("tc-load"), sym("old-alt-start")], 0],
+                        vec![sym("=="), vec![sym("call"), "rt_w1s_ring_ok", vec![sym("tc-load"), sym("nursery-start")]], 0]
+                    ],
+                    vec![sym("tailcall"), "rt_alloc", sym("sz")]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("old-start")], 0],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("isz"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("u<="), sym("nsz"), 12582912],
+                                    vec![sym("+"), vec![sym("shl"), sym("nsz"), 2], sym("nsz")],
+                                    67108864
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), vec![sym("call"), "rt_w1s_old_try_init", sym("isz")], 0],
+                            vec![sym("tailcall"), "rt_alloc", sym("sz")]
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("ob"), sym("i64"), vec![sym("tc-load"), sym("old-bump")]],
+                        vec![sym("next"), sym("i64"), vec![sym("+"), sym("ob"), sym("sz")]],
+                        vec![
+                            sym("budget"),
+                            sym("i64"),
+                            vec![sym("if"), vec![sym("u<="), sym("nsz"), 12582912], vec![sym("shl"), sym("nsz"), 2], 50331648]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("or"),
+                            vec![sym("u>"), vec![sym("-"), sym("next"), vec![sym("tc-load"), sym("old-start")]], sym("budget")],
+                            vec![sym("u>"), sym("next"), vec![sym("tc-load"), sym("old-end")]]
+                        ],
+                        vec![sym("tailcall"), "rt_alloc", sym("sz")]
+                    ],
+                    vec![sym("tc-store"), sym("old-bump"), sym("next")],
+                    vec![
+                        sym("tc-store"),
+                        sym("gc-bytes-alloc"),
+                        vec![sym("+"), vec![sym("tc-load"), sym("gc-bytes-alloc")], sym("sz")]
+                    ],
+                    vec![sym("ret"), sym("ob")]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_w1s_ring_leave",
             vec![vec![sym("os"), sym("i64")], vec![sym("oe"), sym("i64")]],
             sym("->"),

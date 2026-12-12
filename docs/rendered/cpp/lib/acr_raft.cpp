@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 156 fns, 15 structs | 89 effectful]
+// [Alien pure view (cpp) | 157 fns, 15 structs | 90 effectful]
 // effects: spawn=11
 
 #include <any>
@@ -352,6 +352,14 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_int(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
+  else if constexpr (requires { x.is_int(); }) return x.is_int();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_pid(const T& x) { return al_is_int(x); }
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -487,6 +495,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 inline AlPid<> al_self() { return 0; }
 template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }
 inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
+inline AlVal al_monitor(const AlVal&) { return nullptr; }
 template <template <typename...> class V, typename T> struct al_is_spec_of : std::false_type {};
 template <template <typename...> class V, typename... Args> struct al_is_spec_of<V, V<Args...>> : std::true_type {};
 template <template <typename...> class V, typename... Alts> struct al_find_spec { using type = void; };
@@ -3705,6 +3714,19 @@ struct RaftRouterSt;
   }
 }
 
+/// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// local
+// effects: !actors
+template <typename M = AlVal>
+[[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p) {
+  [[maybe_unused]] const auto _s = al_self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return al_is_pid(p);
+  }
+}
+
 /// Use a process-local reference on ACR; stock retains the router allocation protocol.
 // local
 // effects: !actors
@@ -3713,17 +3735,22 @@ struct RaftRouterSt;
   if (!al_is_null(r)) {
     return r;
   } else {
-    (void)(al_send(cluster.router, RouterNewRef{al_self()}));
-    const auto xar_msg = al_recv_timeout(int64_t{2000}); // recv-match
-    if (al_is_null(xar_msg)) {
+    const auto rt = cluster.router;
+    if (!_x_acr_rt_pid_alive(rt)) {
       return int64_t{-1};
     } else {
-      const auto xar_m = al_at_c<1>(xar_msg);
-      if (const auto* xar_v = al_get_if<RaftRefReply>(xar_m)) {
-        const auto fallback = xar_v->ref;
-        return fallback;
+      (void)(al_send(rt, RouterNewRef{al_self()}));
+      const auto xar_msg = al_recv_timeout(int64_t{2000}); // recv-match
+      if (al_is_null(xar_msg)) {
+        return int64_t{-1};
+      } else {
+        const auto xar_m = al_at_c<1>(xar_msg);
+        if (const auto* xar_v = al_get_if<RaftRefReply>(xar_m)) {
+          const auto fallback = xar_v->ref;
+          return fallback;
+        }
+        return {};
       }
-      return {};
     }
   }
 }
@@ -3753,43 +3780,87 @@ struct RaftRouterSt;
   }
 }
 
-/// Wait at most timeout-ms for the reply carrying exactly ref; nil on timeout.
+/// Wait at most rem-ms for the reply carrying ref, probing router liveness on short slices (zero leaked monitors).
 // local
 // effects: !actors
-[[nodiscard]] std::optional<RaftResult> await_reply(int64_t ref, int64_t timeout_ms) {
-  const auto ms = ((timeout_ms > int64_t{0}) ? timeout_ms : int64_t{0});
-  const auto xar_msg = al_recv_timeout(ms); // recv-match
-  if (al_is_null(xar_msg)) {
+[[nodiscard]] std::optional<RaftResult> await_reply(AlPid<RaftRouterMsg> router, int64_t ref, int64_t slice, int64_t rem) {
+  const auto w = [&]() -> AlVal {
+    if (rem <= int64_t{0}) {
+      return int64_t{0};
+    } else if (rem < slice) {
+      return rem;
+    } else {
+      return slice;
+    }
+  }();
+  const auto got = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(w); // recv-match
+    if (al_is_null(xar_msg)) {
+      return nullptr;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (al_is_pair(xar_m) && al_eq(al_head(xar_m), al_sym("raft-write-ok")) && true) {
+        const auto r = al_tail(xar_m);
+        if (al_truthy(fixnump(r)) && (r == ref)) {
+          return ResBool{true};
+        }
+      }
+      if (const auto* xar_v = al_get_if<RaftReply>(xar_m)) {
+        const auto r = xar_v->ref;
+        const auto res = xar_v->res;
+        if (r == ref) {
+          return res;
+        }
+      }
+      return nullptr;
+    }
+  }();
+  if (!al_is_null(got)) {
+    return got;
+  } else if (al_fx_sub(rem, w) <= int64_t{0}) {
     return std::nullopt;
+  } else if (_x_acr_rt_pid_alive(router)) {
+    return await_reply(
+      router,
+      ref,
+      al_if((slice < int64_t{250}), [&]() { return al_fx_mul(slice, int64_t{2}); }, [&]() { return int64_t{500}; }),
+      al_fx_sub(rem, w)
+    );
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (al_is_pair(xar_m) && al_eq(al_head(xar_m), al_sym("raft-write-ok")) && true) {
-      const auto r = al_tail(xar_m);
-      if (al_truthy(fixnump(r)) && (r == ref)) {
-        return ResBool{true};
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return std::nullopt;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (al_is_pair(xar_m) && al_eq(al_head(xar_m), al_sym("raft-write-ok")) && true) {
+        const auto r = al_tail(xar_m);
+        if (al_truthy(fixnump(r)) && (r == ref)) {
+          return ResBool{true};
+        }
       }
-    }
-    if (const auto* xar_v = al_get_if<RaftReply>(xar_m)) {
-      const auto r = xar_v->ref;
-      const auto res = xar_v->res;
-      if (r == ref) {
-        return res;
+      if (const auto* xar_v = al_get_if<RaftReply>(xar_m)) {
+        const auto r = xar_v->ref;
+        const auto res = xar_v->res;
+        if (r == ref) {
+          return res;
+        }
       }
+      return std::nullopt;
     }
-    return std::nullopt;
   }
 }
 
-/// Send one correlated control request to the router and await its typed result.
+/// Send one correlated control request to the router and await its typed result; fast-fails if router is dead.
 // local
 // effects: !actors
 [[nodiscard]] std::optional<RaftResult> router_call(RaftCluster cluster, int64_t ref, RaftRouterMsg msg, int64_t timeout_ms) {
-  if (ref < int64_t{0}) {
+  const auto rt = cluster.router;
+  if ((ref < int64_t{0}) || (!_x_acr_rt_pid_alive(rt))) {
     return std::nullopt;
   } else {
     (void)(drain_stale(ref));
-    (void)(al_send(cluster.router, msg));
-    return await_reply(ref, timeout_ms);
+    (void)(al_send(rt, msg));
+    return await_reply(rt, ref, int64_t{25}, ((timeout_ms > int64_t{0}) ? timeout_ms : int64_t{0}));
   }
 }
 
@@ -3805,37 +3876,41 @@ struct RaftRouterSt;
   }
 }
 
-/// Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
-/// remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
+/// Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; fast-fails if router died.
 // local
 // effects: !actors
 [[nodiscard]] std::optional<RaftResult> client_call(RaftCluster cluster, int64_t target, RaftClientReq req, int64_t budget) {
-  const auto ref_2 = new_ref(cluster);
-  if (ref_2 < int64_t{0}) {
+  const auto rt = cluster.router;
+  if (!_x_acr_rt_pid_alive(rt)) {
     return std::nullopt;
   } else {
-    (void)(drain_stale(ref_2));
-    (void)(al_send(cluster.router, RouterClient{al_self(), ref_2, target, req}));
-    const auto res = await_reply(ref_2, budget);
-    if (al_is_null(res)) {
+    const auto ref_2 = new_ref(cluster);
+    if (ref_2 < int64_t{0}) {
       return std::nullopt;
-    } else if ((budget > int64_t{20}) &&
-      al_truthy([&]() -> AlVal {
-        const auto xar_m = res;
-        if (const auto* xar_v = al_get_if<ResNotLeader>(xar_m)) {
-          (void)xar_v;
-          return (target < int64_t{0});
-        }
-        if (const auto* xar_v = al_get_if<ResNotReady>(xar_m)) {
-          (void)xar_v;
-          return true;
-        }
-        return nullptr;
-      }())) {
-      (void)(sleep_ms(int64_t{15}));
-      return client_call(cluster, target, req, al_fx_sub(budget, int64_t{20}));
     } else {
-      return al_narrow<std::optional<RaftResult>>(res);
+      (void)(drain_stale(ref_2));
+      (void)(al_send(rt, RouterClient{al_self(), ref_2, target, req}));
+      const auto res = await_reply(rt, ref_2, int64_t{25}, ((budget > int64_t{0}) ? budget : int64_t{0}));
+      if (al_is_null(res)) {
+        return std::nullopt;
+      } else if ((budget > int64_t{20}) &&
+        al_truthy([&]() -> AlVal {
+          const auto xar_m = res;
+          if (const auto* xar_v = al_get_if<ResNotLeader>(xar_m)) {
+            (void)xar_v;
+            return (target < int64_t{0});
+          }
+          if (const auto* xar_v = al_get_if<ResNotReady>(xar_m)) {
+            (void)xar_v;
+            return true;
+          }
+          return nullptr;
+        }())) {
+        (void)(sleep_ms(int64_t{15}));
+        return client_call(cluster, target, req, al_fx_sub(budget, int64_t{20}));
+      } else {
+        return al_narrow<std::optional<RaftResult>>(res);
+      }
     }
   }
 }
@@ -4115,15 +4190,21 @@ struct RaftRouterSt;
   return rcall_as(cluster, routerleader, nullptr, int64_t{-1}, ResLeader{id}, id);
 }
 
-/// Poll for a majority-backed leader for up to timeout-ms, returning its id or -1.
+/// Poll for a majority-backed leader for up to timeout-ms, returning -1 immediately if the router stopped.
 // effects: !actors
 [[nodiscard]] int64_t raft_await_leader(RaftCluster cluster, int64_t timeout_ms) {
-  const auto lid = raft_leader(cluster);
-  if ((lid >= int64_t{0}) || (timeout_ms <= int64_t{0})) {
-    return lid;
+  if (!_x_acr_rt_pid_alive(cluster.router)) {
+    return int64_t{-1};
   } else {
-    (void)(sleep_ms(int64_t{10}));
-    return raft_await_leader(cluster, al_fx_sub(timeout_ms, int64_t{10}));
+    const auto lid = raft_leader(cluster);
+    if ((lid >= int64_t{0}) ||
+      (timeout_ms <= int64_t{0}) ||
+      (!_x_acr_rt_pid_alive(cluster.router))) {
+      return lid;
+    } else {
+      (void)(sleep_ms(int64_t{10}));
+      return raft_await_leader(cluster, al_fx_sub(timeout_ms, int64_t{10}));
+    }
   }
 }
 
@@ -4139,10 +4220,64 @@ struct RaftRouterSt;
   return result_bool(rcall(cluster, routersnapshot));
 }
 
-/// Stop the router and every replica actor.
+/// Stop the router and every replica actor, consuming router's DOWN notice so follow-up calls see it dead at once.
 // effects: !actors
 [[nodiscard]] bool raft_cluster_stop(RaftCluster cluster) {
-  return result_bool(rcall(cluster, routerstop));
+  const auto rt = cluster.router;
+  if (!_x_acr_rt_pid_alive(rt)) {
+    return false;
+  } else {
+    const auto ref_2 = new_ref(cluster);
+    if (ref_2 < int64_t{0}) {
+      return false;
+    } else {
+      (void)(drain_stale(ref_2));
+      (void)(al_monitor(rt));
+      (void)(al_send(rt, RouterStop{al_self(), ref_2}));
+      const auto xar_msg = al_recv_timeout(int64_t{2000}); // recv-match
+      if (al_is_null(xar_msg)) {
+        return false;
+      } else {
+        const auto xar_m = al_at_c<1>(xar_msg);
+        if (const auto* xar_v = al_get_if<RaftReply>(xar_m)) {
+          const auto r = xar_v->ref;
+          const auto res = xar_v->res;
+          if (r == ref_2) {
+            {
+              const auto xar_msg_2 = al_recv_timeout(int64_t{2000}); // recv-match
+              if (al_is_null(xar_msg_2)) {
+                (void)(nullptr);
+              } else {
+                const auto xar_m_2 = al_at_c<1>(xar_msg_2);
+                bool xar_mdone = false;
+                if (!xar_mdone && ((al_is_pair(xar_m_2) &&
+                  al_eq(al_head(xar_m_2), al_sym("down")) &&
+                  (al_is_pair(al_tail(xar_m_2)) &&
+                    (al_is_pair(al_tail(al_tail(xar_m_2))) && al_is_null(al_tail(al_tail(al_tail(xar_m_2))))))))) {
+                  const auto p = al_head(al_tail(xar_m_2));
+                  if (al_equal(p, rt)) {
+                    xar_mdone = true;
+                    (void)(true);
+                  }
+                }
+              }
+            }
+            return result_bool(res);
+          }
+        }
+        if (al_is_pair(xar_m) &&
+          al_eq(al_head(xar_m), al_sym("down")) &&
+          (al_is_pair(al_tail(xar_m)) &&
+            (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+          const auto p = al_head(al_tail(xar_m));
+          if (al_equal(p, rt)) {
+            return false;
+          }
+        }
+        return false;
+      }
+    }
+  }
 }
 
 }  // namespace acr_raft

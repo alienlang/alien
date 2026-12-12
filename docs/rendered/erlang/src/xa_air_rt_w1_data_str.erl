@@ -5406,7 +5406,7 @@ xa_air_rt_w1d_strbuf_freeze_routines() ->
             [attrs, noguard],
             [
                 'let*',
-                [[p, i64, [call, "rt_alloc", size]], [pp, ptr, ['i64->ptr', p]]],
+                [[p, i64, [call, "rt_w1s_pfree_large_alloc", size]], [pp, ptr, ['i64->ptr', p]]],
                 [store, i64, pp, 0, ['or', [shl, size, 8], 208]],
                 [store, i64, pp, 8, n],
                 [store, i64, pp, 16, cap],

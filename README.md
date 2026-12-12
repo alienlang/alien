@@ -99,7 +99,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#8-operating-system-alienos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-icon.svg"><img src="docs/assets/alien-os-icon.svg" alt="8. Operating System (AlienOS)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-DESKTOP-GUIDE.md">Desktop Guide</a> · <a href="docs/ALIEN-OS-WIRELESS-GUIDE.md">Wireless Guide</a> · <a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a> · <a href="docs/assets/alien-os-wireless-showcase.gif">Wireless GIF</a>)<br>
+      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-DESKTOP-GUIDE.md">Desktop Guide</a> · <a href="docs/ALIEN-OS-WIRELESS-GUIDE.md">Wireless Guide</a> · <a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a> · <a href="docs/assets/alien-os-wireless-showcase.gif">Wireless GIF</a> · <a href="docs/assets/alien-os-bpk-showcase.gif">Boot/Pkg GIF</a>)<br>
       • An early-stage capability OS spanning microkernels, mobile, and desktop, aiming to be the fastest, most secure OS.<br>
       • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.21x</strong> C11 NVMe HAL leaf, <strong>3,235</strong> public Lean proofs.
     </td>
@@ -987,10 +987,11 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - **203.5 us** warm KVM reset (**1.96x** `posix_spawn`, **7.40x** `unshare`)
   - Hardware-isolated CR3+PCID IPC **10.1x** faster than Linux
   - Ring-0 `/dev/kvm` syscalls and SMP/`virtio-net` paths up to **8.4%** faster than bare-metal GCC `-O3`
-  - **Typed Alien-S HW-HAL leaves ([HAL results](bench/alien_os/alienhal_results.json)):**
-    - **1.21x** faster NVMe 4K QD1 queue leaf than C11 `-O3` (**38.69 ns**)
-    - **1.10x** faster ACPI table walk (**0.30 us**)
-    - **1.09x** faster 64 KiB FDT scan (**11.75 us**; TimePage within 2% of C11 at `2.08` vs `2.04 ns`)
+  - **Typed Alien-S HW-HAL leaves & bare-metal `T0` ([HAL results](bench/alien_os/alienhal_results.json)):**
+    - **1.21x** faster `TimePage` seqlock read than inlined C11 `-O3` (**1.41 ns** vs `1.70 ns`)
+    - **1.22x** faster NVMe 4K QD1 queue leaf than C11 `-O3` (**38.58 ns**)
+    - **1.30x** faster ACPI table walk (**0.30 us**) and **1.08x** faster 64 KiB FDT scan (**11.81 us**)
+    - Bare-metal freestanding `T0` ELF64: **7.8 KiB** (`x86-64-none`) / **9.5 KiB** (`aarch64-none`) `.text`, **512 B** data, **256 B** static stack (13/13 Section 10 targets met)
   - Compact ACR domains use **1.83x-3.39x** less memory than Go (Go still leads 4-worker full-batch sweeps)
 - **Zero ambient authority, desktop shell, vault & wireless stack:**
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
@@ -1012,9 +1013,9 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - **184** public (**225** total) machine-checked Lean 4 proofs across 15 files
   - **AlienOS Wireless Networking ([Guide](docs/ALIEN-OS-WIRELESS-GUIDE.md) · [v3 Spec](docs/ALIEN-OS-WIRELESS-DESIGN.md) · [v4 Spec](docs/ALIEN-OS-WIRELESS-V4-DESIGN.md) · [Wasm32 Lab](examples/alien_os/wireless_lab/wireless_lab_wasm.aln) · [Bridge](examples/alien_os/desktop/web/desktop_wireless_bridge.mjs) · [results](bench/alien_os/aliennet_wireless_results.json)):**
     - Modern-only FullMAC Wi-Fi (WPA3-SAE-H2E, AKM 24 GCMP-256, 802.11r FT-SAE, OWE, PMF), BLE 5.x, 802.15.4/6LoWPAN, and LTE/5G WWAN MBIM with sticky one-way RFKILL
-    - **#1** across every v3+v4 decision kernel (**0.68-1.65 ns** vs GCC `-O3` `1.77-4.16 ns`, Rust `-O3` `1.70-2.09 ns`)
-    - **11.22 ns** WPA3 EAPOL-M3 parse+classify (beating C11 `17.02 ns` and Rust `12.92 ns`) and **38.13 ns** canonical `AOSWL1 v2` encode+validate (C11 `38.55 ns`, Rust `53.99 ns`)
-    - **33.45 ns** BLE 10-frag (**1.83x** faster than C11 `61.09 ns`, **2.65x** Rust `88.63 ns`) and **209.62 ns** v4 4-slot 40-frag BLE (C11 `294.85 ns`, Rust `238.48 ns`)
+    - **#1** across every v3+v4 decision kernel (**1.02-1.65 ns** vs GCC `-O3` `1.77-4.23 ns`, Rust `-O3` `1.73-2.09 ns`)
+    - **11.22 ns** WPA3 EAPOL-M3 parse+classify (beating C11 `17.02 ns` and Rust `12.92 ns`) and **38.73 ns** canonical `AOSWL1 v2` encode+validate (C11 `38.97 ns`, Rust `54.67 ns`)
+    - **33.45 ns** BLE 10-frag (**1.83x** faster than C11 `61.09 ns`, **2.65x** Rust `88.63 ns`) and **221.74 ns** v4 4-slot 40-frag BLE (C11 `299.84 ns`, Rust `241.74 ns`)
     - **133.20 / 135.90 ns** 6LoWPAN 12-frag reassembly (C11 `186.58 / 185.98 ns`, Rust `162.06 / 200.80 ns`) and **85.13 / 86.53 ns** 4x1500 B WWAN NTB16/32 (C11 `107.26 / 103.76 ns`, Rust `99.85 / 101.76 ns`)
     - **1.52x** faster constant-time `HMAC-SHA-384` (**1.29 us** vs OpenSSL `3.5.9` `1.96 us`, **40/40** x86-64 + AArch64 `--ct-check-all` PASS)
     - **47.6 KiB** gz9 (`127.5 KiB` raw) zero-import lazy Wasm32 wireless lab
@@ -1036,6 +1037,10 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
 ![AlienOS Wireless v3+v4 Lab: Zero-Import Wasm32 Showcase](docs/assets/alien-os-wireless-showcase.gif)
 
 *Pure-Alien Wasm32 capture (`640x400`, [`render_showcase_gif.aln`](examples/alien_os/wireless_lab/render_showcase_gif.aln)) exercising Wi-Fi WPA3/OWE, BLE 5.x, 6LoWPAN, WWAN MBIM failover, and sticky one-way RFKILL.*
+
+![AlienOS Verified Boot, Packages & Keystore: Live Showcase](docs/assets/alien-os-bpk-showcase.gif)
+
+*Pure-Alien capture (`640x400`, [`render_showcase_gif.aln`](examples/alien_os/bpk_lab/render_showcase_gif.aln)) exercising hybrid Ed25519 + ML-DSA-65 Stage-1 boot, zero-copy `BlobRef` Merkle verification, `os_init` 64-service Kahn DAG planning, `KeystoreCap` `AOSUF1`/`AOSKW1`, `/dev/kvm` + `libtpms` CRB MMIO, and the zero-import Wasm32 inspector ([`examples/alien_os/bpk_lab/`](examples/alien_os/bpk_lab/README.md)).*
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-kvm-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-kvm-1-light.svg"><img src="docs/assets/bench/os-kvm-1-light.svg" alt="AlienOS KVM HW-MMU: CR3+PCID IPC" width="390"></picture>

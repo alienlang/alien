@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 25 fns, 7 structs | 11 effectful]
+% [Alien pure view (erlang) | 30 fns, 7 structs | 16 effectful]
 % effects: spawn=2
 -module(acr_grpc_health).
 -export([grpc_health_unknown/0, grpc_health_serving/0, grpc_health_not_serving/0, grpc_health_service_unknown/0, grpc_health_status_name/1, grpc_health_encode_req/1, grpc_health_decode_req/1, grpc_health_encode_resp/1, grpc_health_decode_resp/1, grpc_health_new/0, grpc_health_set/3, grpc_health_del/2, grpc_health_get/2, grpc_health_stop/1, grpc_health_mount/2, grpc_health_check/3]).
@@ -271,6 +271,17 @@ grpchealthcheckres_with_serving_status(Rec, Val) -> Rec#grpchealthcheckres{servi
 grpchealthcheckres_message(#grpchealthcheckres{message = Val}) -> Val.
 grpchealthcheckres_with_message(Rec, Val) -> Rec#grpchealthcheckres{message = Val}.
 
+%% Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+% local
+% !caps: !actors
+% -spec a___acr_rt_pid_alive(pid()) -> boolean().
+a___acr_rt_pid_alive(P) ->
+    _S = self(),
+    case (P =:= _S) of
+        true -> true;
+        false -> is_pid(P)
+    end.
+
 %% Monotonic token counter loop; exits when the registry actor stops or HTokStop arrives.
 % local
 % !caps: !actors
@@ -283,17 +294,134 @@ htok_loop(Seq, Hp) ->
         [down, P, _] when (P =:= Hp) -> stopped
     end.
 
-%% Allocate the next monotonic correlation token for health registry h, or -1 if stopped.
+%% Wait up to rem-ms for an HTokVal reply, checking tok-gen liveness on short slices so a stopped registry never stalls.
+% local
+% !caps: !actors
+% -spec await_htok(pid(), integer(), integer()) -> integer().
+await_htok(Tg, Slice, Rem) ->
+    W = case (Rem < Slice) of
+        true -> Rem;
+        false -> Slice
+    end,
+    Got = receive
+        {htokval, T0} -> T0
+    after W ->
+        -1
+    end,
+    case (Got >= 0) of
+        true -> Got;
+        false -> case (al_wrap((Rem - W)) =< 0) of
+            true -> -1;
+            false -> case al_truthy(a___acr_rt_pid_alive(Tg)) of
+                true -> await_htok(
+                    Tg,
+                    case (Slice < 250) of
+                        true -> al_wrap((Slice * 2));
+                        false -> 500
+                    end,
+                    al_wrap((Rem - W))
+                );
+                false -> receive
+                    {htokval, T0_1} -> T0_1
+                after 0 ->
+                    -1
+                end
+            end
+        end
+    end.
+
+%% Allocate the next monotonic correlation token for health registry h, or -1 immediately if stopped.
 % local
 % !caps: !actors
 % -spec next_health_tok(grpchealth()) -> integer().
 next_health_tok(H) ->
-    Me = self(),
-    (grpchealth_tok_gen(H) ! {htoknext, Me}),
-    receive
-        {htokval, T0} -> T0
-    after 2000 ->
-        -1
+    Tg = grpchealth_tok_gen(H),
+    case (not al_truthy(a___acr_rt_pid_alive(Tg))) of
+        true -> -1;
+        false ->
+            Me = self(),
+            (Tg ! {htoknext, Me}),
+            await_htok(Tg, 25, 2000)
+    end.
+
+%% Wait up to rem-ms for HealthAck(tok), fast-failing if hp dies mid-request (zero leaked monitors).
+% local
+% !caps: !actors
+% -spec await_health_ack(pid(), integer(), integer(), integer()) -> boolean().
+await_health_ack(Hp, Tok, Slice, Rem) ->
+    W = case (Rem < Slice) of
+        true -> Rem;
+        false -> Slice
+    end,
+    Got = receive
+        {healthack, T0, Ok} when (T0 =:= Tok) -> al_cons(true, Ok)
+    after W ->
+        [nil]
+    end,
+    case al_truthy(al_car(Got)) of
+        true -> al_cdr(Got);
+        false -> case (al_wrap((Rem - W)) =< 0) of
+            true -> nil;
+            false -> case al_truthy(a___acr_rt_pid_alive(Hp)) of
+                true -> await_health_ack(
+                    Hp,
+                    Tok,
+                    case (Slice < 250) of
+                        true -> al_wrap((Slice * 2));
+                        false -> 500
+                    end,
+                    al_wrap((Rem - W))
+                );
+                false -> receive
+                    {healthack, T0_1, Ok_1} when (T0_1 =:= Tok) -> Ok_1
+                after 0 ->
+                    nil
+                end
+            end
+        end
+    end.
+
+%% Wait up to rem-ms for HealthVal(tok), fast-failing if hp dies mid-request (zero leaked monitors).
+% local
+% !caps: !actors
+% -spec await_health_val(pid(), integer(), integer(), integer()) -> healthlookupres().
+await_health_val(Hp, Tok, Slice, Rem) ->
+    W = case (Rem < Slice) of
+        true -> Rem;
+        false -> Slice
+    end,
+    Got = receive
+        {healthval, T0, Found, St} when (T0 =:= Tok) -> al_cons(true, case al_truthy(Found) of
+    true -> {healthfound, St};
+    false -> {healthnotfound}
+end)
+    after W ->
+        al_cons(nil, {healthunavailable})
+    end,
+    case al_truthy(al_car(Got)) of
+        true -> al_cdr(Got);
+        false -> case (al_wrap((Rem - W)) =< 0) of
+            true -> {healthunavailable};
+            false -> case al_truthy(a___acr_rt_pid_alive(Hp)) of
+                true -> await_health_val(
+                    Hp,
+                    Tok,
+                    case (Slice < 250) of
+                        true -> al_wrap((Slice * 2));
+                        false -> 500
+                    end,
+                    al_wrap((Rem - W))
+                );
+                false -> receive
+                    {healthval, T0_1, Found_1, St_1} when (T0_1 =:= Tok) -> case al_truthy(Found_1) of
+                        true -> {healthfound, St_1};
+                        false -> {healthnotfound}
+                    end
+                after 0 ->
+                    {healthunavailable}
+                end
+            end
+        end
     end.
 
 %% Registry actor loop owning the service -> ServingStatus map.
@@ -328,16 +456,17 @@ grpc_health_new() ->
 % !caps: !actors
 % -spec grpc_health_set(grpchealth(), string(), integer()) -> boolean().
 grpc_health_set(H, Service, Status) ->
-    Me = self(),
-    Tok = next_health_tok(H),
-    case (Tok < 0) of
+    Hp = grpchealth_pid(H),
+    case (not al_truthy(a___acr_rt_pid_alive(Hp))) of
         true -> nil;
         false ->
-            (grpchealth_pid(H) ! {healthset, Tok, Service, Status, Me}),
-            receive
-                {healthack, T0, Ok} when (T0 =:= Tok) -> Ok
-            after 5000 ->
-                nil
+            Me = self(),
+            Tok = next_health_tok(H),
+            case (Tok < 0) of
+                true -> nil;
+                false ->
+                    (Hp ! {healthset, Tok, Service, Status, Me}),
+                    await_health_ack(Hp, Tok, 25, 5000)
             end
     end.
 
@@ -345,16 +474,17 @@ grpc_health_set(H, Service, Status) ->
 % !caps: !actors
 % -spec grpc_health_del(grpchealth(), string()) -> boolean().
 grpc_health_del(H, Service) ->
-    Me = self(),
-    Tok = next_health_tok(H),
-    case (Tok < 0) of
+    Hp = grpchealth_pid(H),
+    case (not al_truthy(a___acr_rt_pid_alive(Hp))) of
         true -> nil;
         false ->
-            (grpchealth_pid(H) ! {healthdel, Tok, Service, Me}),
-            receive
-                {healthack, T0, Ok} when (T0 =:= Tok) -> Ok
-            after 5000 ->
-                nil
+            Me = self(),
+            Tok = next_health_tok(H),
+            case (Tok < 0) of
+                true -> nil;
+                false ->
+                    (Hp ! {healthdel, Tok, Service, Me}),
+                    await_health_ack(Hp, Tok, 25, 5000)
             end
     end.
 
@@ -363,19 +493,17 @@ grpc_health_del(H, Service) ->
 % !caps: !actors
 % -spec health_lookup(grpchealth(), string()) -> healthlookupres().
 health_lookup(H, Service) ->
-    Me = self(),
-    Tok = next_health_tok(H),
-    case (Tok < 0) of
+    Hp = grpchealth_pid(H),
+    case (not al_truthy(a___acr_rt_pid_alive(Hp))) of
         true -> {healthunavailable};
         false ->
-            (grpchealth_pid(H) ! {healthlookup, Tok, Service, Me}),
-            receive
-                {healthval, T0, Found, St} when (T0 =:= Tok) -> case al_truthy(Found) of
-                    true -> {healthfound, St};
-                    false -> {healthnotfound}
-                end
-            after 5000 ->
-                {healthunavailable}
+            Me = self(),
+            Tok = next_health_tok(H),
+            case (Tok < 0) of
+                true -> {healthunavailable};
+                false ->
+                    (Hp ! {healthlookup, Tok, Service, Me}),
+                    await_health_val(Hp, Tok, 25, 5000)
             end
     end.
 
@@ -390,17 +518,41 @@ grpc_health_get(H, Service) ->
         _ -> nil
     end.
 
-%% Stop the health registry actor cleanly.
+%% Stop the token generator actor synchronously if still alive, consuming its DOWN notice.
+% local
+% !caps: !actors
+% -spec stop_htok(pid()) -> boolean().
+stop_htok(Tg) ->
+    case (not al_truthy(a___acr_rt_pid_alive(Tg))) of
+        true -> true;
+        false ->
+            erlang:monitor(process, Tg),
+            (Tg ! {htokstop}),
+            receive
+                [down, P, _] when (P =:= Tg) -> true
+            after 2000 ->
+                nil
+            end
+    end.
+
+%% Stop the health registry actor cleanly and idempotently, consuming all DOWN notices with zero stale mail.
 % !caps: !actors
 % -spec grpc_health_stop(grpchealth()) -> boolean().
 grpc_health_stop(H) ->
     Me = self(),
     Hp = grpchealth_pid(H),
-    Tok = next_health_tok(H),
-    erlang:monitor(process, Hp),
-    case (Tok < 0) of
-        true -> true;
+    Tg = grpchealth_tok_gen(H),
+    case (not al_truthy(a___acr_rt_pid_alive(Hp))) of
+        true ->
+            stop_htok(Tg),
+            true;
         false ->
+            Tok0 = next_health_tok(H),
+            Tok = case (Tok0 < 0) of
+                true -> 0;
+                false -> Tok0
+            end,
+            erlang:monitor(process, Hp),
             (Hp ! {healthstop, Tok, Me}),
             Ok = receive
                 {healthack, T0, Ok0} when (T0 =:= Tok) -> receive
@@ -413,7 +565,7 @@ grpc_health_stop(H) ->
             after 5000 ->
                 nil
             end,
-            (grpchealth_tok_gen(H) ! {htokstop}),
+            stop_htok(Tg),
             Ok
     end.
 
@@ -506,6 +658,9 @@ al_len(B) when is_binary(B) -> byte_size(B).
 
 al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
 al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

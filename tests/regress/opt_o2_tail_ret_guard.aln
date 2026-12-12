@@ -1,0 +1,31 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression: -O2 straight-line and multi-block loop AIR-L tailcall inliners must preserve `(attr ret-guard ...)`.
+
+;; Erases static types so runtime return-type guards execute on both good and bad values.
+(def id (x) x)
+
+;; Closed-world pure-scalar multi-block loop returning its accumulator unchanged.
+(def- pure-loop ((n i64) acc)
+  (if (fx<= n 0)
+    acc
+    (pure-loop (fx- n 1) acc)))
+
+;; Typed def tail-calling a 1-block pure helper with a wrong runtime return value.
+(def d-sl-bad () -> i64 (id "bad"))
+
+;; Typed def tail-calling a 1-block pure helper with a valid i64 return value.
+(def d-sl-ok () -> i64 (id 42))
+
+;; Typed def tail-calling a pure-scalar multi-block loop with a wrong runtime return value.
+(def d-loop-bad () -> i64 (pure-loop 4 "bad"))
+
+;; Typed def tail-calling a pure-scalar multi-block loop with a valid i64 return value.
+(def d-loop-ok () -> i64 (pure-loop 4 42))
+
+;; Verify runtime i64 return guards fire on both straight-line and loop tailcalls at -O1 and -O2.
+(def main () !try
+  (list
+    (xa-try (lambda () (funcall (id d-sl-bad))))
+    (xa-try (lambda () (funcall (id d-sl-ok))))
+    (xa-try (lambda () (funcall (id d-loop-bad))))
+    (xa-try (lambda () (funcall (id d-loop-ok))))))

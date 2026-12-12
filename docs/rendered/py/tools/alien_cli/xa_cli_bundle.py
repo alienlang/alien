@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 215 fns, 0 structs | 89 effectful]
+# [Alien pure view (python) | 216 fns, 0 structs | 89 effectful]
 # effects: sys-exec=5, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4027,6 +4027,15 @@ def xac_mac_commit_wave(jobs: list[list[Any]], res_m: dict[int, str], amb_typs: 
         st = xac_mac_record_done(idx, part, txt, None, amb_typs, out_m, clean_deps, conflict_deps, done_set)
         return xac_mac_commit_wave(tail(jobs), res_m, amb_typs, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3))
 
+# Populate any remaining stalled wave items with their raw `(path . src)` pairs so `out-m` never has missing indices.
+# local
+def xac_mac_fill_raw(rem: list[tuple[int, Any]], out_m: dict[int, XacStrpair]) -> dict[int, XacStrpair]:
+    if (rem is None):
+        return out_m
+    else:
+        ip = head(rem)
+        return xac_mac_fill_raw(tail(rem), map_put(out_m, head(ip), al_at(tail(ip), 0)))
+
 # Execute Tier-1 private-macro pre-expansion in parallel topological waves while preserving exact bundle order.
 # local
 # !caps: (!fs !exec !try)
@@ -4039,7 +4048,7 @@ def xac_macro_modules_waves(runner: Any, ctx: Any, rem: list[tuple[int, Any]], a
         later = al_at(ws, 5)
         if (jobs is None):
             if ((later is None) or al_num_eq(al_len(later), al_len(rem))):
-                return al_at(ws, 0)
+                return xac_mac_fill_raw(later, al_at(ws, 0))
             else:
                 return xac_macro_modules_waves(runner, ctx, later, amb, al_at(ws, 0), al_at(ws, 1), al_at(ws, 2), al_at(ws, 3))
         else:

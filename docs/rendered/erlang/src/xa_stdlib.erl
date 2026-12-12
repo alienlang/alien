@@ -868,7 +868,7 @@ xa_std_parse_end(Items, Pfx, Parents) ->
         false -> al_vec([ok, xa_std_fix_dots(Items, nil)])
     end.
 
-%% Wraps pending prefixes and adds a non-dot value to the current frame.
+%% Wraps pending prefixes and adds a non-dot value to the current frame (kept for bootstrap stdlib parity).
 % -spec xa_std_attach(any(), string(), integer(), integer(), any(), any(), integer(), any()) -> {atom(), any()}.
 xa_std_attach(Val, S, Idx, N, Items, Pfx, Kind, Parents) ->
     V = case (Pfx =:= nil orelse Pfx =:= []) of
@@ -877,7 +877,7 @@ xa_std_attach(Val, S, Idx, N, Items, Pfx, Kind, Parents) ->
     end,
     xa_std_parse_loop(S, Idx, N, al_cons(V, Items), nil, Kind, Parents).
 
-%% Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+%% Closes the active frame (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 % -spec xa_std_parse_rparen(string(), integer(), integer(), any(), any(), integer(), any()) -> {atom(), any()}.
 xa_std_parse_rparen(S, Idx, N, Items, Pfx, Kind, Parents) ->
     case (Parents =:= nil orelse Parents =:= []) of
@@ -894,7 +894,7 @@ xa_std_parse_rparen(S, Idx, N, Items, Pfx, Kind, Parents) ->
         end
     end.
 
-%% Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+%% Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 % -spec xa_std_parse_delimited(string(), integer(), integer(), any(), any(), integer(), any(), integer()) -> {atom(), any()}.
 xa_std_parse_delimited(S, Idx, N, Items, Pfx, Kind, Parents, Cc) ->
     {values, Nidx, Sv} = xa_std_read_delimited(S, Idx, N, Cc),
@@ -917,6 +917,7 @@ xa_std_parse_delimited(S, Idx, N, Items, Pfx, Kind, Parents, Cc) ->
     end.
 
 %% Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
+%% Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
 % -spec xa_std_parse_loop(string(), integer(), integer(), any(), any(), integer(), any()) -> {atom(), any()}.
 xa_std_parse_loop(S, Idx, N, Items, Pfx, Kind, Parents) ->
     Idx_1 = xa_std_skip_ws(S, Idx, N),
@@ -934,7 +935,24 @@ xa_std_parse_loop(S, Idx, N, Items, Pfx, Kind, Parents) ->
             case (Cc =:= 40) of
                 true -> xa_std_parse_loop(S, Next, N, nil, nil, 1, al_cons(al_cons(al_cons(Kind, Items), Pfx), Parents));
                 false -> case (Cc =:= 41) of
-                    true -> xa_std_parse_rparen(S, Next, N, Items, Pfx, Kind, Parents);
+                    true -> case (Parents =:= nil orelse Parents =:= []) of
+                        true -> xa_std_tok_loop(S, Next, N, "Unexpected ')'");
+                        false -> case (not (Pfx =:= nil orelse Pfx =:= [])) of
+                            true -> xa_std_tok_loop(S, Next, N, "Dangling quote before ')'");
+                            false -> case ((Kind =:= 6) andalso al_truthy(xa_std_dot_penult_p(Items))) of
+                                true -> xa_std_tok_loop(S, Next, N, "Dotted pair syntax not allowed inside vector literal");
+                                false -> Val = xa_std_close_frame(Kind, Items),
+                                Parent = al_car(Parents),
+                                Head = al_car(Parent),
+                                Ppfx = al_cdr(Parent),
+                                V = case (Ppfx =:= nil orelse Ppfx =:= []) of
+                                    true -> Val;
+                                    false -> xa_std_wrap_quotes(Val, Ppfx)
+                                end,
+                                xa_std_parse_loop(S, Next, N, al_cons(V, al_cdr(Head)), nil, al_car(Head), al_cdr(Parents))
+                            end
+                        end
+                    end;
                     false -> case (Cc =:= 59) of
                         true -> xa_std_parse_loop(S, xa_std_skip_comment(S, Next, N), N, Items, Pfx, Kind, Parents);
                         false -> case ((Cc =:= 35) andalso (Next < N) andalso (al_at(S, Next) =:= 40)) of
@@ -957,7 +975,20 @@ xa_std_parse_loop(S, Idx, N, Items, Pfx, Kind, Parents) ->
                                             false -> xa_std_parse_loop(S, Next, N, Items, al_cons(unquote, Pfx), Kind, Parents)
                                         end;
                                         false -> case ((Cc =:= 34) orelse (Cc =:= 124)) of
-                                            true -> xa_std_parse_delimited(S, Next, N, Items, Pfx, Kind, Parents, Cc);
+                                            true -> {values, Nidx, Sv} = xa_std_read_delimited(S, Next, N, Cc),
+                                            case (Nidx =:= nil orelse Nidx =:= []) of
+                                                true -> al_vec([err, Sv]);
+                                                false ->
+                                                    Val_1 = case (Cc =:= 124) of
+                                                        true -> al_sym(Sv);
+                                                        false -> Sv
+                                                    end,
+                                                    V_1 = case (Pfx =:= nil orelse Pfx =:= []) of
+                                                        true -> Val_1;
+                                                        false -> xa_std_wrap_quotes(Val_1, Pfx)
+                                                    end,
+                                                    xa_std_parse_loop(S, Nidx, N, al_cons(V_1, Items), nil, Kind, Parents)
+                                            end;
                                             false -> End = xa_std_scan_atom(S, Next, N),
                                             case ((End =:= Next) andalso (Cc =:= 46)) of
                                                 true ->
@@ -966,12 +997,12 @@ xa_std_parse_loop(S, Idx, N, Items, Pfx, Kind, Parents) ->
                                                         false -> xa_std_parse_loop(S, End, N, al_cons(xa_std_wrap_quotes('.', Pfx), Items), nil, Kind, Parents)
                                                     end;
                                                 false ->
-                                                    Val = xa_std_parse_atom(S, Idx_1, End, Cc),
-                                                    V = case (Pfx =:= nil orelse Pfx =:= []) of
-                                                        true -> Val;
-                                                        false -> xa_std_wrap_quotes(Val, Pfx)
+                                                    Val_2 = xa_std_parse_atom(S, Idx_1, End, Cc),
+                                                    V_2 = case (Pfx =:= nil orelse Pfx =:= []) of
+                                                        true -> Val_2;
+                                                        false -> xa_std_wrap_quotes(Val_2, Pfx)
                                                     end,
-                                                    xa_std_parse_loop(S, End, N, al_cons(V, Items), nil, Kind, Parents)
+                                                    xa_std_parse_loop(S, End, N, al_cons(V_2, Items), nil, Kind, Parents)
                                             end
                                         end
                                     end

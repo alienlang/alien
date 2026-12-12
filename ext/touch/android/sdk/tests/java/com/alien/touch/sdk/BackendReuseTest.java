@@ -278,19 +278,42 @@ public final class BackendReuseTest extends Instrumentation {
         check(box2.getBackground() == grad1, "GradientDrawable pooled and reused across nodes");
         backend.destroyView(501);
 
-        /* 2. RoundRectOutlineProvider pooling across rounded ImageViews. */
+        /* 2. RoundRectOutlineProvider pooling across rounded ImageViews & radius-clear recycle. */
         backend.createView(502, AmProtocol.VIEW_IMAGE);
         ImageView img1 = (ImageView) backend.getMountedView(502);
         backend.setPropInt(502, AmProtocol.PROP_RADIUS_Q4, 96);
         ViewOutlineProvider op1 = img1.getOutlineProvider();
         check(op1 instanceof AndroidViewTypes.RoundRectOutlineProvider, "rounded image gets RoundRectOutlineProvider");
-        backend.destroyView(502);
+        /* Clearing radius on a no-bg ImageView detaches/recycles RoundRectOutlineProvider and disables clipToOutline. */
+        backend.setPropInt(502, AmProtocol.PROP_RADIUS_Q4, 0);
+        check(!img1.getClipToOutline() && img1.getOutlineProvider() == ViewOutlineProvider.BACKGROUND,
+            "clearing radius on no-bg ImageView detaches RoundRectOutlineProvider and disables clipToOutline");
         backend.createView(503, AmProtocol.VIEW_IMAGE);
         ImageView img2 = (ImageView) backend.getMountedView(503);
         backend.setPropInt(503, AmProtocol.PROP_RADIUS_Q4, 160);
         check(img2.getOutlineProvider() == op1 && img2.getClipToOutline(),
-            "RoundRectOutlineProvider pooled and reused across rounded views");
+            "RoundRectOutlineProvider recycled on radius clear and reused across rounded views");
+        /* Clearing radius on a bg-colored ImageView also detaches and recycles RoundRectOutlineProvider. */
+        backend.setPropInt(503, AmProtocol.PROP_BG_RGBA, 0x112233ff);
+        backend.unsetProp(503, AmProtocol.PROP_RADIUS_Q4);
+        check(!img2.getClipToOutline() && img2.getOutlineProvider() == ViewOutlineProvider.BACKGROUND,
+            "unsetting radius on bg-colored ImageView detaches RoundRectOutlineProvider");
+        backend.destroyView(502);
         backend.destroyView(503);
+
+        /* 2b. Leaving chrome:card on a clipped box detaches RoundRectOutlineProvider and preserves BOUNDS clip. */
+        backend.createView(511, AmProtocol.VIEW_BOX);
+        View cardBox = backend.getMountedView(511);
+        backend.beginApplyBatch();
+        backend.setPropString(511, AmProtocol.PROP_A11Y_ROLE, "chrome:card");
+        backend.setPropInt(511, AmProtocol.PROP_CLIP, 1);
+        backend.endApplyBatch();
+        check(cardBox.getOutlineProvider() instanceof AndroidViewTypes.RoundRectOutlineProvider
+            && cardBox.getClipToOutline(), "chrome:card gets rounded outline");
+        backend.setPropString(511, AmProtocol.PROP_A11Y_ROLE, "");
+        check(cardBox.getOutlineProvider() == ViewOutlineProvider.BOUNDS && cardBox.getClipToOutline(),
+            "leaving chrome:card restores BOUNDS clipToOutline when PROP_CLIP=1");
+        backend.destroyView(511);
 
         /* 3. Coalesced dirty-background batch flush defers until endApplyBatch(). */
         backend.createView(504, AmProtocol.VIEW_BOX);

@@ -2902,34 +2902,39 @@ xa_air_h2l_emit_f64_to_int(Rtn, XOp, Kf, Dst, St) ->
     xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St4).
 
 %% Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
-%% conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
+%% conversion + cold `rt_b_f64_i64` (preserving `eq` on existing `f64` boxes with zero string-parser pull-in),
+%% delegating to unboxed lowering when `elidebox` hits.
 xa_air_h2l_emit_f64_num(NumOp, Dst, Facts, Attrs, St) ->
-    Src = xa_air_h2l_st_src(St),
-    Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [NumOp], St),
-    W = al_car(Wr),
-    Tgr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, W], ['imm-i', 7]], al_cdr(Wr)),
-    Ifr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Tgr)], ['imm-i', 0]], al_cdr(Tgr)),
-    Brf = xa_air_h2l_fresh_blk(al_cdr(Ifr)),
-    Fblk = al_car(Brf),
-    Brs = xa_air_h2l_fresh_blk(al_cdr(Brf)),
-    Sblk = al_car(Brs),
-    Brj = xa_air_h2l_fresh_blk(al_cdr(Brs)),
-    Jblk = al_car(Brj),
-    Fvr = xa_air_h2l_fresh_val(al_cdr(Brj)),
-    FRes = al_car(Fvr),
-    St1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Ifr), Fblk, nil, Sblk, nil, Src), al_cdr(Fvr)),
-    St2 = xa_air_h2l_open_blk(Fblk, nil, nil, St1),
-    Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, W], ['imm-i', 3]], St2),
-    Cvr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.i64", [[var, al_car(Sr)]], al_cdr(Sr)),
-    St3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Cvr)], Src), al_cdr(Cvr)),
-    St4 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St3),
-    Uvr = xa_air_h2l_emit_fresh("f64", "call.rt", [['imm-sym', "rt_f64_unbox"], NumOp], St4),
-    St5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Uvr)], Src), al_cdr(Uvr)),
-    St6 = xa_air_h2l_open_blk(Jblk, [[FRes, "f64", nil]], nil, St5),
     case ((not (Dst =:= nil orelse Dst =:= [])) andalso
-        al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_elidebox(St6)))) of
-        true -> xa_air_h2l_st_set_f64map(St6, xa_sb_put(Dst, FRes, xa_air_h2l_st_f64map(St6)));
-        false -> al_cdr(xa_air_h2l_box_f64_to(FRes, Dst, Facts, Attrs, St6))
+        al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_elidebox(St)))) of
+        true -> xa_air_h2l_emit_f64_dyn_unboxed_ex(NumOp, Dst, true, St);
+        false ->
+            Src = xa_air_h2l_st_src(St),
+            Wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [NumOp], St),
+            W = al_car(Wr),
+            Tgr = xa_air_h2l_emit_fresh("i64", "l.and", [[var, W], ['imm-i', 7]], al_cdr(Wr)),
+            Ifr = xa_air_h2l_emit_fresh("b1", "l.eq", [[var, al_car(Tgr)], ['imm-i', 0]], al_cdr(Tgr)),
+            Brf = xa_air_h2l_fresh_blk(al_cdr(Ifr)),
+            Fblk = al_car(Brf),
+            Brs = xa_air_h2l_fresh_blk(al_cdr(Brf)),
+            Sblk = al_car(Brs),
+            Brj = xa_air_h2l_fresh_blk(al_cdr(Brs)),
+            Jblk = al_car(Brj),
+            Rvr = case (Dst =:= nil orelse Dst =:= []) of
+                true -> xa_air_h2l_fresh_val(al_cdr(Brj));
+                false -> al_cons(Dst, al_cdr(Brj))
+            end,
+            RDst = al_car(Rvr),
+            St1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(Ifr), Fblk, nil, Sblk, nil, Src), al_cdr(Rvr)),
+            St2 = xa_air_h2l_open_blk(Fblk, nil, nil, St1),
+            Sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[var, W], ['imm-i', 3]], St2),
+            Cvr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.i64", [[var, al_car(Sr)]], al_cdr(Sr)),
+            Bxr = xa_air_h2l_box_f64_to(al_car(Cvr), nil, nil, nil, al_cdr(Cvr)),
+            St3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Bxr)], Src), al_cdr(Bxr)),
+            St4 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St3),
+            Cr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', "rt_b_f64_i64"], NumOp], St4),
+            St5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Cr)], Src), al_cdr(Cr)),
+            xa_air_h2l_open_blk(Jblk, [[RDst, "val", nil]], nil, St5)
     end.
 
 %% Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
@@ -4821,8 +4826,33 @@ xa_air_h2l_lower_rt_number(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                         case al_truthy(Kfix1) of
                             true -> xa_air_h2l_emit_f64_from_fix(al_nth(1, Args), BConst, Dst, Facts, Attrs, St0);
                             false -> case al_truthy(Kf64) of
-                                true -> Fr = xa_air_h2l_unbox_f64_chk(al_nth(1, Args), true, nil, Src, St0),
-                                al_cdr(xa_air_h2l_box_f64_to(al_car(Fr), Dst, Facts, Attrs, al_cdr(Fr)));
+                                true -> A1 = al_nth(1, Args),
+                                ElideD = case (not (Dst =:= nil orelse Dst =:= [])) of
+                                    true ->
+                                        xa_sb_has_p(Dst, xa_air_h2l_st_elidebox(St0));
+                                    false -> nil
+                                end,
+                                IsVar = (xa_air_v_op_tag(A1) =:= var),
+                                ElideS = case al_truthy(IsVar) of
+                                    true ->
+                                        xa_sb_has_p(xa_air_v_op_arg1(A1), xa_air_h2l_st_elidebox(St0));
+                                    false -> nil
+                                end,
+                                case (Dst =:= nil orelse Dst =:= []) of
+                                    true -> St0;
+                                    false -> case (al_truthy(IsVar) andalso (not al_truthy(ElideD)) andalso (not al_truthy(ElideS))) of
+                                        true -> Brj = xa_air_h2l_fresh_blk(St0),
+                                        Jblk = al_car(Brj),
+                                        St1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [xa_air_v_op_arg1(A1)], Src), al_cdr(Brj)),
+                                        St2 = xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St1),
+                                        case (Uvf =:= nil orelse Uvf =:= []) of
+                                            true -> St2;
+                                            false -> xa_air_h2l_st_set_f64map(St2, xa_sb_put(Dst, Uvf, xa_air_h2l_st_f64map(St2)))
+                                        end;
+                                        false -> Fr = xa_air_h2l_unbox_f64_chk(A1, true, nil, Src, St0),
+                                        al_cdr(xa_air_h2l_box_f64_to(al_car(Fr), Dst, Facts, Attrs, al_cdr(Fr)))
+                                    end
+                                end;
                                 false -> case ((not (Dst =:= nil orelse Dst =:= [])) andalso
                                     al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_elidebox(St0)))) of
                                     true -> xa_air_h2l_emit_f64_dyn_unboxed_ex(al_nth(1, Args), Dst, NumP, St0);

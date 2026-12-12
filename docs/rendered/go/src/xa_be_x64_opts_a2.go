@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 167 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -988,7 +988,442 @@ func xaBeX64DssFilter(xs any, gcFloor any, safeSlotMin any, usedM any, acc any) 
 	}
 }
 
-// Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`) with zero reads.
+// Collect `nhr` `r12`/`r13` pinned save slots from op `20` (`push-i 0x5A5A5A..`) so intra-block DSE never drops them.
+// local
+func xaBeX64DssPinScan(xs any, pinM any) any {
+	if (xs == nil) {
+		return pinM
+	} else {
+		ins := alHead(xs)
+		return xaBeX64DssPinScan(
+			alTail(xs),
+			func() any { if (alHead(ins) == 20) { return xaBeX64DssNhrMark(nth(1, ins), pinM) }; return pinM }(),
+		)
+	}
+}
+
+// Remove slots in `[off .. off + n - 8]` from `dead-m` (an intervening load of any slot in the span keeps earlier stores live).
+// local
+func xaBeX64DssDelSpan(off any, n any, deadM any) any {
+	if (n <= 0) {
+		return deadM
+	} else {
+		return xaBeX64DssDelSpan(
+			alWrap((off + 8)),
+			alWrap((n - 8)),
+			func() any { if alHas(deadM, off) { return alDel(deadM, off) }; return deadM }(),
+		)
+	}
+}
+
+// Backward straight-line intra-block DSE over safe non-GC spill slots `[safe-slot-min, gc-floor)` (caller already
+// verified via `xa-be-x64-dss-scan-ex` != `'bail` that no `rbp` address escapes or unaligned negative-rbp access exists).
+// Resets `dead-m` at every control-flow/call/trap/div boundary and excludes `pin-m` (`nhr` trap-reload slots).
+// local
+func xaBeX64DssIntraRev(rxs any, gcFloor any, safeSlotMin any, pinM any, deadM any, acc any, chg any) any {
+	if (rxs == nil) {
+		return alCons(acc, chg)
+	} else {
+		ins := alHead(rxs)
+		op := alHead(ins)
+		rest := alTail(rxs)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 3, 142:
+			if (nth(1, ins) == 5) {
+				off := nth(2, ins)
+				if ((off < gcFloor) && (off >= safeSlotMin) && (!(alHas(pinM, off)))) {
+					if alHas(deadM, off) {
+						return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, deadM, acc, true)
+					} else {
+						return xaBeX64DssIntraRev(
+							rest,
+							gcFloor,
+							safeSlotMin,
+							pinM,
+							alPut(deadM, off, true),
+							alCons(ins, acc),
+							chg,
+						)
+					}
+				} else {
+					return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, deadM, alCons(ins, acc), chg)
+				}
+			} else {
+				return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, deadM, alCons(ins, acc), chg)
+			}
+		case 2, 38, 135, 143, 245, 95, 114:
+			d1 := func() any { if ((nth(2, ins) == 5) && alHas(deadM, nth(3, ins))) { return alDel(deadM, nth(3, ins)) }; return deadM }()
+			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
+		case 81, 97, 111, 126, 134, 171:
+			d1 := func() any { if (nth(2, ins) == 5) { return xaBeX64DssDelSpan(nth(3, ins), 16, deadM) }; return deadM }()
+			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
+		case 106, 121, 127:
+			d1 := func() any { if (nth(2, ins) == 5) { return xaBeX64DssDelSpan(nth(3, ins), 32, deadM) }; return deadM }()
+			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
+		case 98, 151:
+			d1 := func() any { if (nth(1, ins) == 5) { return xaBeX64DssDelSpan(nth(2, ins), 16, deadM) }; return deadM }()
+			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
+		case 107, 122, 128:
+			d1 := func() any { if (nth(1, ins) == 5) { return xaBeX64DssDelSpan(nth(2, ins), 32, deadM) }; return deadM }()
+			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
+		case 39, 136, 144, 96, 115:
+			d1 := func() any { if ((nth(1, ins) == 5) && alHas(deadM, nth(2, ins))) { return alDel(deadM, nth(2, ins)) }; return deadM }()
+			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
+		case 0, 5, 6, 7, 8, 9, 20, 21, 51, 59, 60, 63, 64, 65, 66, 67, 68, 72, 73, 74, 75, 186, 191, 238:
+			return xaBeX64DssIntraRev(
+				rest,
+				gcFloor,
+				safeSlotMin,
+				pinM,
+				func() any { if (alLen(deadM) == 0) { return deadM }; return map[any]any{} }(),
+				alCons(ins, acc),
+				chg,
+			)
+		default:
+			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, deadM, alCons(ins, acc), chg)
+		}
+	}
+}
+
+// Assigns bit indices `0..k-1` (`k <= 58`, strictly within signed 61-bit fixnum) to all safe, non-pinned, read spill slots.
+// local
+func xaBeX64DssSlotBits(ks any, gcFloor any, safeSlotMin any, pinM any, idx any, m any) any {
+	if (ks == nil) {
+		return alCons(idx, m)
+	} else if (idx >= 58) {
+		return alCons(-1, m)
+	} else {
+		off := alHead(ks)
+		if ((off < gcFloor) && (off >= safeSlotMin) && (!(alHas(pinM, off)))) {
+			return xaBeX64DssSlotBits(
+				alTail(ks),
+				gcFloor,
+				safeSlotMin,
+				pinM,
+				alWrap((idx + 1)),
+				alPut(m, off, idx),
+			)
+		} else {
+			return xaBeX64DssSlotBits(alTail(ks), gcFloor, safeSlotMin, pinM, idx, m)
+		}
+	}
+}
+
+// Bitmask of tracked slots in `sm` overlapping `[off .. off + n - 8]`.
+// local
+func xaBeX64DssSpanMask(off any, n any, sm any, acc int64) int64 {
+	if (n <= 0) {
+		return acc
+	} else {
+		b := alGet(sm, off)
+		return xaBeX64DssSpanMask(
+			alWrap((off + 8)),
+			alWrap((n - 8)),
+			sm,
+			func() any { if (b == nil) { return acc }; return (acc | alWrap(alShl(1, b))) }(),
+		)
+	}
+}
+
+// Bitmask of tracked spill slots READ by instruction `ins` (0 for non-rbp/non-read ops, -1 for `op 60` indirect jmp).
+// local
+func xaBeX64DssInsReadMask(ins any, sm any) int64 {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 2, 38, 135, 143, 245, 95, 114:
+		if (nth(2, ins) == 5) {
+			b := alGet(sm, nth(3, ins))
+			if (b == nil) {
+				return 0
+			} else {
+				return alWrap(alShl(1, b))
+			}
+		} else {
+			return 0
+		}
+	case 81, 97, 111, 126, 134, 171:
+		if (nth(2, ins) == 5) {
+			return xaBeX64DssSpanMask(nth(3, ins), 16, sm, 0)
+		} else {
+			return 0
+		}
+	case 106, 121, 127:
+		if (nth(2, ins) == 5) {
+			return xaBeX64DssSpanMask(nth(3, ins), 32, sm, 0)
+		} else {
+			return 0
+		}
+	case 98, 151:
+		if (nth(1, ins) == 5) {
+			return xaBeX64DssSpanMask(nth(2, ins), 16, sm, 0)
+		} else {
+			return 0
+		}
+	case 107, 122, 128:
+		if (nth(1, ins) == 5) {
+			return xaBeX64DssSpanMask(nth(2, ins), 32, sm, 0)
+		} else {
+			return 0
+		}
+	case 39, 136, 144, 96, 115:
+		if (nth(1, ins) == 5) {
+			b := alGet(sm, nth(2, ins))
+			if (b == nil) {
+				return 0
+			} else {
+				return alWrap(alShl(1, b))
+			}
+		} else {
+			return 0
+		}
+	case 60:
+		return -1
+	default:
+		return 0
+	}
+}
+
+// Tracked spill-slot bit WRITTEN (killed) by `(3|142 5 off ...)`, or -1.
+// local
+func xaBeX64DssInsKillBit(ins any, sm any) int64 {
+	op := alHead(ins)
+	if (((op == 3) || (op == 142)) && (nth(1, ins) == 5)) {
+		b := alGet(sm, nth(2, ins))
+		if (b == nil) {
+			return -1
+		} else {
+			return b
+		}
+	} else {
+		return -1
+	}
+}
+
+// Split flat MIR `xs` into basic blocks `(vec rev-insts succ-lbls fall-p)` and map `lbl -> bid`.
+// local
+func xaBeX64DssSplit(xs any, bid int64, curRev any, lblM any, blks any) any {
+	if (xs == nil) {
+		blks1 := func() any { if (curRev == nil) { return blks }; return alCons([]any{curRev, nil, nil}, blks) }()
+		return alCons(xaAirListToVec(reverse(blks1)), lblM)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if (op == 0) {
+			blks1 := func() any { if (curRev == nil) { return blks }; return alCons([]any{curRev, nil, true}, blks) }()
+			nbid := func() any { if (curRev == nil) { return bid }; return alWrap((bid + 1)) }()
+			return xaBeX64DssSplit(r1, nbid, []any{ins}, alPut(lblM, nth(1, ins), nbid), blks1)
+		} else if ((op == 5) || (op == 6)) {
+			return xaBeX64DssSplit(
+				r1,
+				alWrap((bid + 1)),
+				nil,
+				lblM,
+				alCons([]any{alCons(ins, curRev), []any{nth(2, ins)}, true}, blks),
+			)
+		} else if ((op == 7) || (op == 8)) {
+			return xaBeX64DssSplit(
+				r1,
+				alWrap((bid + 1)),
+				nil,
+				lblM,
+				alCons([]any{alCons(ins, curRev), []any{nth(1, ins)}, nil}, blks),
+			)
+		} else if ((op == 21) || (op == 60)) {
+			return xaBeX64DssSplit(
+				r1,
+				alWrap((bid + 1)),
+				nil,
+				lblM,
+				alCons([]any{alCons(ins, curRev), nil, nil}, blks),
+			)
+		} else {
+			return xaBeX64DssSplit(r1, bid, alCons(ins, curRev), lblM, blks)
+		}
+	}
+}
+
+// Summarize reversed block instructions into `(cons use-mask kill-mask)` (`all-m` on indirect jmp `op 60`).
+// local
+func xaBeX64DssBlkUk(rins any, sm any, allM int64, u int64, k int64) any {
+	if (rins == nil) {
+		return alCons(u, k)
+	} else {
+		ins := alHead(rins)
+		rm := xaBeX64DssInsReadMask(ins, sm)
+		kb := xaBeX64DssInsKillBit(ins, sm)
+		if (rm < 0) {
+			return xaBeX64DssBlkUk(alTail(rins), sm, allM, allM, 0)
+		} else if (kb >= 0) {
+			bm := alWrap(alShl(1, kb))
+			return xaBeX64DssBlkUk(alTail(rins), sm, allM, (u & (allM ^ bm)), (k | bm))
+		} else if (!(rm == 0)) {
+			return xaBeX64DssBlkUk(alTail(rins), sm, allM, (u | rm), (k & (allM ^ rm)))
+		} else {
+			return xaBeX64DssBlkUk(alTail(rins), sm, allM, u, k)
+		}
+	}
+}
+
+// Compute block summary vector `#(use kill succ-bids)` for every block `0..nb-1`.
+// local
+func xaBeX64DssPrep(blks []any, b int64, nb int64, lblM any, sm any, allM int64, acc any) any {
+	if (b >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		bk := alVecRef(blks, b)
+		uk := xaBeX64DssBlkUk(alVecRef(bk, 0), sm, allM, 0, 0)
+		sb0 := func() any { if (alTruthy(alVecRef(bk, 2)) && (alWrap((b + 1)) < nb)) { return []any{alWrap((b + 1))} }; return nil }()
+		sbs := xaBeX64DssMapSuccs(alVecRef(bk, 1), lblM, sb0)
+		return xaBeX64DssPrep(
+			blks,
+			alWrap((b + 1)),
+			nb,
+			lblM,
+			sm,
+			allM,
+			alCons([]any{alHead(uk), alTail(uk), sbs}, acc),
+		)
+	}
+}
+
+// local
+func xaBeX64DssMapSuccs(lbls any, lblM any, acc any) any {
+	if (lbls == nil) {
+		return acc
+	} else {
+		id := alGet(lblM, alHead(lbls))
+		return xaBeX64DssMapSuccs(
+			alTail(lbls),
+			lblM,
+			func() any { if (id == nil) { return acc }; return alCons(id, acc) }(),
+		)
+	}
+}
+
+// Union live-in masks of successor block ids `sbs`.
+// local
+func xaBeX64DssSuccLive(sbs any, lin any, acc int64) int64 {
+	if (sbs == nil) {
+		return acc
+	} else {
+		return xaBeX64DssSuccLive(alTail(sbs), lin, (acc | alVecRef(lin, alHead(sbs))))
+	}
+}
+
+// One backward liveness sweep over `nb-1..0`; returns `(cons lin chg)`.
+// local
+func xaBeX64DssFpSweep(sum []any, b int64, allM int64, lin any, chg any) any {
+	if (b < 0) {
+		return alCons(lin, chg)
+	} else {
+		sb := alVecRef(sum, b)
+		lo := xaBeX64DssSuccLive(alVecRef(sb, 2), lin, 0)
+		nv := (alVecRef(sb, 0) | (lo & (allM ^ alVecRef(sb, 1))))
+		ov := alVecRef(lin, b)
+		if (nv == ov) {
+			return xaBeX64DssFpSweep(sum, alWrap((b - 1)), allM, lin, chg)
+		} else {
+			return xaBeX64DssFpSweep(sum, alWrap((b - 1)), allM, i64VecSet(lin, b, nv), true)
+		}
+	}
+}
+
+// Fail closed (`nil`) if backward liveness has not converged within `rounds` iterations.
+// local
+func xaBeX64DssFp(sum []any, nb int64, allM int64, rounds int64, lin any) any {
+	if (rounds <= 0) {
+		return nil
+	} else {
+		r := xaBeX64DssFpSweep(sum, alWrap((nb - 1)), allM, lin, nil)
+		if alTruthy(alTail(r)) {
+			return xaBeX64DssFp(sum, nb, allM, alWrap((rounds - 1)), alHead(r))
+		} else {
+			return alHead(r)
+		}
+	}
+}
+
+// Filter one block backward using exact `live` bitmask; returns `(cons fwd-insts chg)`.
+// local
+func xaBeX64DssFiltBlk(rins any, sm any, allM int64, live int64, acc any, chg any) any {
+	if (rins == nil) {
+		return alCons(acc, chg)
+	} else {
+		ins := alHead(rins)
+		rm := xaBeX64DssInsReadMask(ins, sm)
+		kb := xaBeX64DssInsKillBit(ins, sm)
+		if (rm < 0) {
+			return xaBeX64DssFiltBlk(alTail(rins), sm, allM, allM, alCons(ins, acc), chg)
+		} else if (kb >= 0) {
+			bm := alWrap(alShl(1, kb))
+			if ((live & bm) == 0) {
+				return xaBeX64DssFiltBlk(alTail(rins), sm, allM, live, acc, true)
+			} else {
+				return xaBeX64DssFiltBlk(alTail(rins), sm, allM, (live & (allM ^ bm)), alCons(ins, acc), chg)
+			}
+		} else if (!(rm == 0)) {
+			return xaBeX64DssFiltBlk(alTail(rins), sm, allM, (live | rm), alCons(ins, acc), chg)
+		} else {
+			return xaBeX64DssFiltBlk(alTail(rins), sm, allM, live, alCons(ins, acc), chg)
+		}
+	}
+}
+
+// local
+func xaBeX64DssRebuild(blks []any, sum []any, b int64, sm any, allM int64, lin any, acc any, chg any) any {
+	if (b < 0) {
+		return alCons(acc, chg)
+	} else {
+		lo := xaBeX64DssSuccLive(alVecRef(alVecRef(sum, b), 2), lin, 0)
+		r := xaBeX64DssFiltBlk(alVecRef(alVecRef(blks, b), 0), sm, allM, lo, acc, chg)
+		return xaBeX64DssRebuild(blks, sum, alWrap((b - 1)), sm, allM, lin, alHead(r), alTail(r))
+	}
+}
+
+// Run cross-block backward spill-slot DSE when <= 60 tracked slots exist, else fall back to intra-block DSE.
+// local
+func xaBeX64DssCfg(ir any, gcFloor any, safeSlotMin any, usedM any, pinM any) any {
+	sb := xaBeX64DssSlotBits(mapKeys(usedM), gcFloor, safeSlotMin, pinM, 0, map[any]any{})
+	k := alHead(sb)
+	sm := alTail(sb)
+	if (k <= 0) {
+		r := xaBeX64DssIntraRev(reverse(ir), gcFloor, safeSlotMin, pinM, map[any]any{}, nil, nil)
+		if alTruthy(alTail(r)) {
+			return alHead(r)
+		} else {
+			return ir
+		}
+	} else {
+		allM := alWrap((alWrap(alShl(1, k)) - 1))
+		sp := xaBeX64DssSplit(ir, 0, nil, map[any]any{}, nil)
+		blks := alHead(sp)
+		lblM := alTail(sp)
+		nb := alLen(blks)
+		sum := xaBeX64DssPrep(blks, 0, nb, lblM, sm, allM, nil)
+		lin := xaBeX64DssFp(sum, nb, allM, 32, i64VecMake(nb, 0))
+		if (lin == nil) {
+			r := xaBeX64DssIntraRev(reverse(ir), gcFloor, safeSlotMin, pinM, map[any]any{}, nil, nil)
+			if alTruthy(alTail(r)) {
+				return alHead(r)
+			} else {
+				return ir
+			}
+		} else {
+			res := xaBeX64DssRebuild(blks, sum, alWrap((nb - 1)), sm, allM, lin, nil, nil)
+			if alTruthy(alTail(res)) {
+				return alHead(res)
+			} else {
+				return ir
+			}
+		}
+	}
+}
+
+// Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
+// globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 60 spill slots).
 func xaBeX64DeadSlotStores(ir any, fr any, safeSlotMin any, hasFpGetP any) any {
 	gcFloor := func() any { if alTruthy(xaBeX64FrCountedP(fr)) { return alWrap((-8 - alWrap((8 * xaBeX64FrNTot(fr))))) }; return -8 }()
 	if (alTruthy(hasFpGetP) ||
@@ -998,11 +1433,12 @@ func xaBeX64DeadSlotStores(ir any, fr any, safeSlotMin any, hasFpGetP any) any {
 		return ir
 	} else {
 		usedM := xaBeX64DssScanEx(ir, gcFloor, safeSlotMin, map[any]any{})
-		if (alEq(usedM, alSym("bail")) ||
-			(!(alTruthy(xaBeX64DssAnyDeadP(ir, gcFloor, safeSlotMin, usedM))))) {
+		if alEq(usedM, alSym("bail")) {
 			return ir
 		} else {
-			return xaBeX64DssFilter(ir, gcFloor, safeSlotMin, usedM, nil)
+			ir1 := func() any { if alTruthy(xaBeX64DssAnyDeadP(ir, gcFloor, safeSlotMin, usedM)) { return xaBeX64DssFilter(ir, gcFloor, safeSlotMin, usedM, nil) }; return ir }()
+			pinM := xaBeX64DssPinScan(ir1, map[any]any{})
+			return xaBeX64DssCfg(ir1, gcFloor, safeSlotMin, usedM, pinM)
 		}
 	}
 }
@@ -2821,10 +3257,12 @@ func xaBeX64PpFlagsDeadP(xs any, fuel int64) any {
 			(op == 191) ||
 			(op == 135) ||
 			(op == 136) ||
+			(op == 137) ||
 			(op == 142) ||
 			(op == 143) ||
 			(op == 144) ||
 			(op == 148) ||
+			(op == 183) ||
 			(op == 187) ||
 			(op == 188) ||
 			(op == 245) ||

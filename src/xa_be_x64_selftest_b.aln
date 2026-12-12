@@ -1975,7 +1975,23 @@
          (dss-gc-lea (xa-be-x64-dss-scan-ex
                        (list (list 14 6 5 -24) (list 3 5 -48 1) (list 21)) -24 -1000000000 (map)))
          (dss-raw-lea (xa-be-x64-dss-scan-ex
-                        (list (list 14 6 5 -48) (list 3 5 -48 1) (list 21)) -24 -1000000000 (map))))
+                        (list (list 14 6 5 -48) (list 3 5 -48 1) (list 21)) -24 -1000000000 (map)))
+         (dss-fr (vec 'x64-frame t nil 4 0 5 0 nil nil (map)
+                   -80 -96 -112 -128 144 144 (map) nil (map) nil 0 0 (map) 0 0 (map) nil 0 t))
+         (dss-catch-str (xa-be-x64-dead-slot-stores
+                          (list (list 0 "f_dss_catch_s") (list 3 5 -56 3) (list 15 0 ".Lh")
+                                (list 9 "xfn_risky") (list 7 ".Lok")
+                                (list 0 ".Lok") (list 21) (list 0 ".Lh") (list 2 0 5 -56) (list 21))
+                          dss-fr -1000000000 nil))
+         (dss-catch-int (xa-be-x64-dead-slot-stores
+                          (list (list 0 "f_dss_catch_i") (list 3 5 -56 3) (list 15 0 7)
+                                (list 9 "xfn_risky") (list 7 8)
+                                (list 0 8) (list 21) (list 0 7) (list 2 0 5 -56) (list 21))
+                          dss-fr -1000000000 nil))
+         (dss-cfg-dead (xa-be-x64-dead-slot-stores
+                         (list (list 0 "f_dss_cfg_dead") (list 3 5 -56 3) (list 7 ".Lb1")
+                               (list 0 ".Lb1") (list 3 5 -56 1) (list 2 0 5 -56) (list 21))
+                         dss-fr -1000000000 nil)))
     (if (and (equal (xa-be-x64-st-dss-nhr-kept 1515870806) (list t t nil))
              (equal (xa-be-x64-st-dss-nhr-kept 1515870800) (list t nil nil))
              (equal (xa-be-x64-st-dss-nhr-kept 1515870726) (list nil t nil))
@@ -1983,7 +1999,11 @@
              (not (xa-be-x64-ir-has-exact-op-p emg-out (list 3 5 -48 1)))
              (not (xa-be-x64-ir-has-exact-op-p emg-out (list 2 1 5 -48)))
              (not (eq dss-gc-lea 'bail))
-             (eq dss-raw-lea 'bail))
+             (eq dss-raw-lea 'bail)
+             (xa-be-x64-ir-has-exact-op-p dss-catch-str (list 3 5 -56 3))
+             (xa-be-x64-ir-has-exact-op-p dss-catch-int (list 3 5 -56 3))
+             (not (xa-be-x64-ir-has-exact-op-p dss-cfg-dead (list 3 5 -56 3)))
+             (xa-be-x64-ir-has-exact-op-p dss-cfg-dead (list 3 5 -56 1)))
       t
       (error "x64 selftest: dead-slot-store / emergency-scratch liveness regression failed"))))
 

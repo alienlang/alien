@@ -1039,7 +1039,7 @@
                        (call-p
                         (cond
                           ((eq rk 'fp)
-                           (if (fx< fidx 8)
+                           (if (and (fx< fidx 8) (fx< fidx (xa-list-len tfp)))
                              (list 'fixed (nth fidx tfp))
                              'fp))
                           ((eq rk 'simd) 'fp)
@@ -1081,7 +1081,7 @@
                ((or call-p ret-p)
                 (cond
                   ((eq rk 'fp)
-                   (if (fx< fidx 8) (list 'fixed (nth fidx tfp)) 'fp))
+                   (if (and (fx< fidx 8) (fx< fidx (xa-list-len tfp))) (list 'fixed (nth fidx tfp)) 'fp))
                   ((eq rk 'simd) 'fp)
                   (t
                    (if (fx< gidx (xa-list-len trets)) (list 'fixed (nth gidx trets)) 'any))))
@@ -1257,8 +1257,11 @@
          (xa-air-ra-bridge-catch-step-insts
            insts (fx+ i 1) n bmap (if (pairp cstk) (cdr cstk) nil) abn-acc htargets-acc nil))
         (t
-         (let ((call-p (xa-air-v-any-call-op-p opstr)))
-           (if (and call-p (pairp cstk))
+         (let ((throw-p (or (xa-air-v-any-call-op-p opstr)
+                            (xa-air-ra-bridge-is-h-gc-op-p opstr)
+                            (equal opstr "h.arena.enter")
+                            (equal opstr "h.arena.exit"))))
+           (if (and throw-p (pairp cstk))
              (if pushed-full
                (xa-air-ra-bridge-catch-step-insts
                  insts (fx+ i 1) n bmap cstk abn-acc htargets-acc t)
@@ -1313,7 +1316,7 @@
            (stk1 (nth 0 sr))
            (abn0 (nth 1 sr))
            (htargets (nth 2 sr))
-           (abn2 (if (and (pairp stk1) (equal tm-op "h.catch-ret"))
+           (abn2 (if (and (pairp stk1) (or (equal tm-op "h.catch-ret") (equal tm-op "trap")))
                    (xa-append-fast stk1 abn0)
                    abn0))
            (abn-m1 (if (null abn2) abn-edges-m (put abn-edges-m bid (xa-air-ra-iset-from-list abn2))))

@@ -188,9 +188,11 @@
 
   ;; Convert a row-list CTE result + column names into a typed columnar DwTable!
   (def dw-rows->table ((name str) (col-names (pvec str)) (rows (list (pvec s/DwVal)))) -> c/DwTable
-    (let* ((nc (if (fx> (pvec-len col-names) 0)
-                 (pvec-len col-names)
-                 (if (null rows) 0 (pvec-len (car rows)))))
+    (let* ((nc
+             (cond
+               ((fx> (pvec-len col-names) 0) (pvec-len col-names))
+               ((null rows) 0)
+               (t (pvec-len (car rows)))))
            (cols (build-inferred-cols rows col-names 0 nc (pvec-empty)))
            (sc (s/make-dwschema name cols (pvec-empty) 0))
            (rpv (rows-list->pvec cols rows (pvec-empty))))
@@ -198,7 +200,19 @@
         (c/dw-table-from-stripes sc (pvec-empty))
         (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc rpv 0))))
 
-  ;; Canonical exact value key for DISTINCT / UNION / INTERSECT / EXCEPT (exact 61-bit I64 + integral F64 parity).
+  ;; Scale factor 10^sc as f64 for decimal-to-double conversion (matches dw.schema/dw-val-num-f64).
+  (def- dec-pow10-f64 ((sc i64) (acc f64)) -> f64
+    (if (fx<= sc 0) acc (dec-pow10-f64 (fx- sc 1) (f64* acc 10.0))))
+
+  ;; Canonicalize DwValDec64 by stripping trailing fractional zeros so numerically equal scales share one key.
+  (def- dec-canon-key ((m i64) (sc i64)) -> str
+    (cond
+      ((fx= m 0) "I0")
+      ((and (fx> sc 0) (fx= (fxmod m 10) 0)) (dec-canon-key (fx/ m 10) (fx- sc 1)))
+      ((fx<= sc 0) (cat "I" (str m)))
+      (t (cat "D" (str sc) ":" (str m)))))
+
+  ;; Canonical exact value key for DISTINCT / UNION / INTERSECT / EXCEPT (exact 61-bit I64, Dec64 & integral F64 parity).
   (def- val-canon-key ((v s/DwVal)) -> str
     (match v
       (s/DwValNull "N")
@@ -208,18 +222,18 @@
       ((s/DwValF32 x)
        (let ((c (s/dw-f64-canon x)))
          (if (and (f64= c c)
-                  (not (f64< c -4503599627370496.0)) (not (f64> c 4503599627370496.0))
+                  (not (f64< c -9007199254740992.0)) (not (f64> c 9007199254740992.0))
                   (f64= (f64 (f64->int c)) c))
            (cat "I" (str (f64->int c)))
            (cat "F" (str c)))))
       ((s/DwValF64 x)
        (let ((c (s/dw-f64-canon x)))
          (if (and (f64= c c)
-                  (not (f64< c -4503599627370496.0)) (not (f64> c 4503599627370496.0))
+                  (not (f64< c -9007199254740992.0)) (not (f64> c 9007199254740992.0))
                   (f64= (f64 (f64->int c)) c))
            (cat "I" (str (f64->int c)))
            (cat "F" (str c)))))
-      ((s/DwValDec64 m sc) (cat "D" (str sc) ":" (str m)))
+      ((s/DwValDec64 m sc) (dec-canon-key m sc))
       ((s/DwValStr st) (cat "S" (str (len st)) ":" st))
       ((s/DwValBytes bs) (cat "X" (str (len bs)) ":" bs))))
 
@@ -275,11 +289,18 @@
   (def- rows-peer-eq-p ((a (pvec s/DwVal)) (b (pvec s/DwVal)) (oks (pvec p/DwSortKey)) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      (t (let* ((ci (p/dwsortkey-col (pvec-ref oks i)))
-                (va (pvec-ref a ci)) (vb (pvec-ref b ci))
-                (na (s/dw-val-null-p va)) (nb (s/dw-val-null-p vb))
-                (eq-p (if (and na nb) t (if (or na nb) nil (fx= (s/dw-val-cmp va vb) 0)))))
-           (if (not eq-p) nil (rows-peer-eq-p a b oks (fx+ i 1) n))))))
+      (t
+       (let* ((ci (p/dwsortkey-col (pvec-ref oks i)))
+              (va (pvec-ref a ci))
+              (vb (pvec-ref b ci))
+              (na (s/dw-val-null-p va))
+              (nb (s/dw-val-null-p vb))
+              (eq-p
+                (cond
+                  ((and na nb) t)
+                  ((or na nb) nil)
+                  (t (fx= (s/dw-val-cmp va vb) 0)))))
+         (if (not eq-p) nil (rows-peer-eq-p a b oks (fx+ i 1) n))))))
 
   (def- val-as-f64 ((v s/DwVal)) -> (? f64)
     (match v
@@ -287,24 +308,24 @@
       ((s/DwValI64 x) (f64 x))
       ((s/DwValF32 x) x)
       ((s/DwValF64 x) x)
-      ((s/DwValDec64 m _) (f64 m))
+      ((s/DwValDec64 m sc) (f64/ (f64 m) (dec-pow10-f64 sc 1.0)))
       (_ nil)))
 
   ;; Checked window frame aggregation: exact IntSum117 with overflow check for integer WinSum, f64 for floats/Avg!
   (def- eval-frame-agg ((op p/DwWinOp) (part (pvec (pvec s/DwVal))) (col i64) (lo i64) (hi i64)
-                        (i i64) (cnt i64) (all-int bool) (isum s/IntSum117) (acc-f f64) (best s/DwVal))
-                       -> (res/Result s/DwVal s/DwErr)
+                        (i i64) (cnt i64) (all-int bool) (isum s/IntSum117) (acc-f f64) (best s/DwVal)) -> (res/Result s/DwVal s/DwErr)
     (if (fx> i hi)
       (match op
         (p/WinSum
-         (if (fx= cnt 0) (res/Ok (s/DwValNull))
-           (if all-int
+          (cond
+            ((fx= cnt 0) (res/Ok (s/DwValNull)))
+            (all-int
              (let ((mv (s/dw-isum-finalize isum)))
                (cond
                  ((null mv) (res/Ok (s/DwValNull)))
                  ((fixnump mv) (res/Ok (s/DwValI64 (fx+ mv 0))))
-                 (t (res/Err (s/DwErrOverflow "window integer SUM exceeds 61-bit fixnum range")))))
-             (res/Ok (s/DwValF64 (s/dw-f64-canon acc-f))))))
+                 (t (res/Err (s/DwErrOverflow "window integer SUM exceeds 61-bit fixnum range"))))))
+            (t (res/Ok (s/DwValF64 (s/dw-f64-canon acc-f))))))
         (p/WinAvg (res/Ok (if (fx= cnt 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (f64/ acc-f (f64 cnt)))))))
         (_ (res/Ok best)))
       (let ((v (pvec-ref (pvec-ref part i) col)))
@@ -333,12 +354,21 @@
 
   (def- eval-win-part ((sp p/DwWinSpec) (part (pvec (pvec s/DwVal))) (i i64) (n i64)
                        (rk i64) (drk i64) (acc (list (pvec s/DwVal)))) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
-    (if (fx>= i n) (res/Ok (reverse acc))
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
       (let* ((row (pvec-ref part i))
              (oks (p/dwwinspec-order-keys sp))
              (same-peer (and (fx> i 0) (rows-peer-eq-p (pvec-ref part (fx- i 1)) row oks 0 (pvec-len oks))))
-             (rk1 (if (fx= i 0) 1 (if same-peer rk (fx+ i 1))))
-             (drk1 (if (fx= i 0) 1 (if same-peer drk (fx+ drk 1))))
+             (rk1
+               (cond
+                 ((fx= i 0) 1)
+                 (same-peer rk)
+                 (t (fx+ i 1))))
+             (drk1
+               (cond
+                 ((fx= i 0) 1)
+                 (same-peer drk)
+                 (t (fx+ drk 1))))
              (op (p/dwwinspec-op sp))
              (col (p/dwwinspec-col sp))
              (wres (match op

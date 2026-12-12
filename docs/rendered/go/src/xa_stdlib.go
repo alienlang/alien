@@ -1051,13 +1051,13 @@ func xaStdParseEnd(items any, pfx any, parents any) []any {
 	}
 }
 
-// Wraps pending prefixes and adds a non-dot value to the current frame.
+// Wraps pending prefixes and adds a non-dot value to the current frame (kept for bootstrap stdlib parity).
 func xaStdAttach(val any, s string, idx int64, n int64, items any, pfx any, kind int64, parents any) []any {
 	v := func() any { if (pfx == nil) { return val }; return xaStdWrapQuotes(val, pfx) }()
 	return xaStdParseLoop(s, idx, n, alCons(v, items), nil, kind, parents)
 }
 
-// Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+// Closes the active frame (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 func xaStdParseRparen(s string, idx int64, n int64, items any, pfx any, kind int64, parents any) []any {
 	if (parents == nil) {
 		return xaStdTokLoop(s, idx, n, "Unexpected ')'")
@@ -1073,7 +1073,7 @@ func xaStdParseRparen(s string, idx int64, n int64, items any, pfx any, kind int
 	}
 }
 
-// Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+// Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 func xaStdParseDelimited(s string, idx int64, n int64, items any, pfx any, kind int64, parents any, cc int64) []any {
 	nidx, sv := xaStdReadDelimited(s, idx, n, cc)
 	if (nidx == nil) {
@@ -1093,6 +1093,7 @@ func xaStdParseDelimited(s string, idx int64, n int64, items any, pfx any, kind 
 }
 
 // Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
+// Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
 func xaStdParseLoop(s string, idx int64, n int64, items any, pfx any, kind int64, parents any) []any {
 	idx_2 := xaStdSkipWs(s, idx, n)
 	if (idx_2 >= n) {
@@ -1107,7 +1108,20 @@ func xaStdParseLoop(s string, idx int64, n int64, items any, pfx any, kind int64
 		if (cc == 40) {
 			return xaStdParseLoop(s, next, n, nil, nil, 1, alCons(alCons(alCons(kind, items), pfx), parents))
 		} else if (cc == 41) {
-			return xaStdParseRparen(s, next, n, items, pfx, kind, parents)
+			if (parents == nil) {
+				return xaStdTokLoop(s, next, n, "Unexpected ')'")
+			} else if (!(pfx == nil)) {
+				return xaStdTokLoop(s, next, n, "Dangling quote before ')'")
+			} else if ((kind == 6) && alTruthy(xaStdDotPenultP(items))) {
+				return xaStdTokLoop(s, next, n, "Dotted pair syntax not allowed inside vector literal")
+			} else {
+				val := xaStdCloseFrame(kind, items)
+				parent := alHead(parents)
+				head := alHead(parent)
+				ppfx := alTail(parent)
+				v := func() any { if (ppfx == nil) { return val }; return xaStdWrapQuotes(val, ppfx) }()
+				return xaStdParseLoop(s, next, n, alCons(v, alTail(head)), nil, alHead(head), alTail(parents))
+			}
 		} else if (cc == 59) {
 			return xaStdParseLoop(s, xaStdSkipComment(s, next, n), n, items, pfx, kind, parents)
 		} else if ((cc == 35) && (next < n) && (alAt(s, next) == 40)) {
@@ -1139,7 +1153,14 @@ func xaStdParseLoop(s string, idx int64, n int64, items any, pfx any, kind int64
 				return xaStdParseLoop(s, next, n, items, alCons(alSym("unquote"), pfx), kind, parents)
 			}
 		} else if ((cc == 34) || (cc == 124)) {
-			return xaStdParseDelimited(s, next, n, items, pfx, kind, parents, cc)
+			nidx, sv := xaStdReadDelimited(s, next, n, cc)
+			if (nidx == nil) {
+				return []any{alSym("err"), sv}
+			} else {
+				val := func() any { if (cc == 124) { return alSym(sv) }; return sv }()
+				v := func() any { if (pfx == nil) { return val }; return xaStdWrapQuotes(val, pfx) }()
+				return xaStdParseLoop(s, nidx, n, alCons(v, items), nil, kind, parents)
+			}
 		} else {
 			end := xaStdScanAtom(s, next, n)
 			if ((end == next) && (cc == 46)) {

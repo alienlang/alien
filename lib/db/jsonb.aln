@@ -315,9 +315,15 @@
         ((fx= tag 5) (fx+ 5 (bytes-u32-at s (fx+ off 1))))
         (t (bytes-u32-at s (fx+ off 1))))))
 
-  ;; Lexicographic byte comparison of two strings: -1 if a < b, 0 if a == b, 1 if a > b.
+  ;; Lexicographic byte comparison of two slices, comparing four bytes at a time via big-endian u32.
   (def- str-cmp-loop ((a str) (ai i64) (al i64) (b str) (bi i64) (bl i64)) -> i64
     (cond
+      ((and (fx<= (fx+ ai 4) al) (fx<= (fx+ bi 4) bl))
+       (let ((wa (bytes-u32be-at a ai)) (wb (bytes-u32be-at b bi)))
+         (cond
+           ((fx< wa wb) -1)
+           ((fx> wa wb) 1)
+           (t (str-cmp-loop a (fx+ ai 4) al b (fx+ bi 4) bl)))))
       ((and (fx>= ai al) (fx>= bi bl)) 0)
       ((fx>= ai al) -1)
       ((fx>= bi bl) 1)
@@ -1071,21 +1077,57 @@
       ((not (jsonb-has-key? j (car keys))) nil)
       (t (jsonb-has-all-keys? j (cdr keys)))))
 
-  ;; Check whether every key/value in needle object at noff is contained in haystack object at hoff.
-  (def- obj-contains-loop ((hs str) (hoff i64) (ns str) (noff i64) (i i64) (ncnt i64)) -> bool
+  ;; Binary search sorted object key table at hoff for slice ns[ks..ke); returns value offset or -1.
+  (def- obj-bsearch-slice ((hs str) (hoff i64) (lo i64) (hi i64) (ns str) (ks i64) (ke i64)) -> i64
+    (if (fx>= lo hi)
+      -1
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (eptr (fx+ (fx+ hoff 9) (fxshl mid 3)))
+             (koff (fx+ hoff (bytes-u32-at hs eptr)))
+             (klen (bytes-u32-at hs koff))
+             (c (str-cmp-loop hs (fx+ koff 4) (fx+ (fx+ koff 4) klen) ns ks ke)))
+        (cond
+          ((fx= c 0) (fx+ hoff (bytes-u32-at hs (fx+ eptr 4))))
+          ((fx< c 0) (obj-bsearch-slice hs hoff (fx+ mid 1) hi ns ks ke))
+          (t (obj-bsearch-slice hs hoff lo mid ns ks ke))))))
+
+  ;; Check whether every key/value in needle object at noff is contained in haystack object at hoff (zero-alloc).
+  (def- obj-contains-loop ((hs str) (hoff i64) (hcnt i64) (ns str) (noff i64) (i i64) (ncnt i64)) -> bool
     (if (fx>= i ncnt)
       t
       (let* ((eptr (fx+ (fx+ noff 9) (fxshl i 3)))
              (koff (fx+ noff (bytes-u32-at ns eptr)))
-             (klen (bytes-u32-at ns koff))
-             (key (sub ns (fx+ koff 4) (fx+ (fx+ koff 4) klen)))
-             (hvoff (node-obj-get hs hoff key)))
+             (ks (fx+ koff 4))
+             (ke (fx+ ks (bytes-u32-at ns koff)))
+             (hvoff (obj-bsearch-slice hs hoff 0 hcnt ns ks ke)))
         (if (fx< hvoff 0)
           nil
           (let ((nvoff (fx+ noff (bytes-u32-at ns (fx+ eptr 4)))))
             (if (node-contains? hs hvoff ns nvoff)
-              (obj-contains-loop hs hoff ns noff (fx+ i 1) ncnt)
+              (obj-contains-loop hs hoff hcnt ns noff (fx+ i 1) ncnt)
               nil))))))
+
+  ;; Sorted-merge containment walk for small/dense objects, avoiding binary search per key.
+  (def- obj-contains-merge ((hs str) (hoff i64) (hi i64) (hcnt i64)
+                            (ns str) (noff i64) (ni i64) (ncnt i64)) -> bool
+    (cond
+      ((fx>= ni ncnt) t)
+      ((fx>= hi hcnt) nil)
+      (t
+       (let* ((he (fx+ (fx+ hoff 9) (fxshl hi 3)))
+              (ne (fx+ (fx+ noff 9) (fxshl ni 3)))
+              (hk (fx+ hoff (bytes-u32-at hs he)))
+              (nk (fx+ noff (bytes-u32-at ns ne)))
+              (hks (fx+ hk 4))
+              (nks (fx+ nk 4))
+              (c (str-cmp-loop hs hks (fx+ hks (bytes-u32-at hs hk))
+                               ns nks (fx+ nks (bytes-u32-at ns nk)))))
+         (cond
+           ((fx< c 0) (obj-contains-merge hs hoff (fx+ hi 1) hcnt ns noff ni ncnt))
+           ((fx> c 0) nil)
+           (t (and (node-contains? hs (fx+ hoff (bytes-u32-at hs (fx+ he 4)))
+                                   ns (fx+ noff (bytes-u32-at ns (fx+ ne 4))))
+                   (obj-contains-merge hs hoff (fx+ hi 1) hcnt ns noff (fx+ ni 1) ncnt))))))))
 
   ;; True when any element of haystack array at hoff contains needle element at neoff.
   (def- arr-any-contains? ((hs str) (hoff i64) (hi i64) (hcnt i64) (ns str) (neoff i64)) -> bool
@@ -1128,7 +1170,11 @@
     (let ((ht (byte hs hoff)) (nt (byte ns noff)))
       (cond
         ((and (fx= ht 7) (fx= nt 7))
-         (obj-contains-loop hs hoff ns noff 0 (bytes-u32-at ns (fx+ noff 5))))
+         (let ((hc (bytes-u32-at hs (fx+ hoff 5)))
+               (nc (bytes-u32-at ns (fx+ noff 5))))
+           (if (or (fx<= hc 16) (fx<= hc (fx* nc 4)))
+             (obj-contains-merge hs hoff 0 hc ns noff 0 nc)
+             (obj-contains-loop hs hoff hc ns noff 0 nc))))
         ((and (fx= ht 6) (fx= nt 6))
          (arr-contains-loop hs hoff (bytes-u32-at hs (fx+ hoff 5)) ns noff 0 (bytes-u32-at ns (fx+ noff 5))))
         ((and (fx= ht 5) (fx= nt 5))

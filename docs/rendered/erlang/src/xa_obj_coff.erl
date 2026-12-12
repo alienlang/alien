@@ -528,16 +528,21 @@ xa_obj_coff_proc_trelocs(Trelocs, TextSz, LocalM, ExtM, PatchM, Acc) ->
                                 true -> error(("xa-obj-coff-emit: undefined local symbol: " ++ Sname));
                                 false ->
                                     Sidx_1 = al_car(Hit),
-                                    Inl = xa_obj_coff_chk_rel32((al_cdr(Hit) + Addend), Sname),
-                                    Pm1_1 = xa_obj_coff_patch_u32(PatchM, Off, Inl),
-                                    xa_obj_coff_proc_trelocs(
-                                        al_cdr(Trelocs),
-                                        TextSz,
-                                        LocalM,
-                                        ExtM,
-                                        Pm1_1,
-                                        al_cons([Off, Sidx_1, Rtype], Acc)
-                                    )
+                                    Want = xa_obj_coff_sec_sym_idx(Skind),
+                                    case (not (Sidx_1 =:= Want)) of
+                                        true -> error(("xa-obj-coff-emit: section mismatch for local symbol: " ++ Sname));
+                                        false ->
+                                            Inl = xa_obj_coff_chk_rel32((al_cdr(Hit) + Addend), Sname),
+                                            Pm1_1 = xa_obj_coff_patch_u32(PatchM, Off, Inl),
+                                            xa_obj_coff_proc_trelocs(
+                                                al_cdr(Trelocs),
+                                                TextSz,
+                                                LocalM,
+                                                ExtM,
+                                                Pm1_1,
+                                                al_cons([Off, Sidx_1, Rtype], Acc)
+                                            )
+                                    end
                             end
                     end
                 end
@@ -569,16 +574,21 @@ xa_obj_coff_proc_drelocs(Drelocs, DataSz, LocalM, ExtM, PatchM, Acc) ->
                         true -> error(("xa-obj-coff-emit: undefined local .data symbol: " ++ Sname));
                         false ->
                             Sidx_1 = al_car(Hit),
-                            Inl = (al_cdr(Hit) + Addend),
-                            Pm1_1 = xa_obj_coff_patch_u64(PatchM, Off, Inl),
-                            xa_obj_coff_proc_drelocs(
-                                al_cdr(Drelocs),
-                                DataSz,
-                                LocalM,
-                                ExtM,
-                                Pm1_1,
-                                al_cons([Off, Sidx_1, 1], Acc)
-                            )
+                            Want = xa_obj_coff_sec_sym_idx(Skind),
+                            case (not (Sidx_1 =:= Want)) of
+                                true -> error(("xa-obj-coff-emit: section mismatch for local .data symbol: " ++ Sname));
+                                false ->
+                                    Inl = (al_cdr(Hit) + Addend),
+                                    Pm1_1 = xa_obj_coff_patch_u64(PatchM, Off, Inl),
+                                    xa_obj_coff_proc_drelocs(
+                                        al_cdr(Drelocs),
+                                        DataSz,
+                                        LocalM,
+                                        ExtM,
+                                        Pm1_1,
+                                        al_cons([Off, Sidx_1, 1], Acc)
+                                    )
+                            end
                     end
                 end
             end

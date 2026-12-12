@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 129 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -449,8 +449,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_sbb_has_kind_p(auto fs, auto k);
 [[nodiscard]] AlVal xa_air_sbb_pure_slice_p(std::vector<AlVal> insts, int64_t i, int64_t n, auto forbid, auto valtbl);
 [[nodiscard]] AlVal xa_air_sbb_add_cold_refs(auto tas, auto blkidx, auto bset, int64_t depth);
-[[nodiscard]] AlVal xa_air_sbb_ops_uses_any_p(auto as, auto dset);
-[[nodiscard]] AlVal xa_air_sbb_insts_uses_any_p(std::vector<AlVal> insts, int64_t i, int64_t n, auto dset);
 [[nodiscard]] AlVal xa_air_sbb_mark_chain(auto ch, auto m);
 [[nodiscard]] AlVal xa_air_opt_r496_insts_lenof_ok_p(auto insts, auto i, auto n, auto vt, auto bad);
 [[nodiscard]] AlVal xa_air_opt_r496_facts_ok_p(auto fs, auto vt, auto bad);
@@ -1754,7 +1752,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       "l-valbits-nil-prune"
     ),
     xa_air_opt_st_check(
-      ((!al_is_null(fn_sum2)) && (xa_air_opt_st_count_op(fn_sum2, "l.val.bits") == int64_t{2})),
+      ((!al_is_null(fn_sum2)) &&
+        (xa_air_opt_st_count_op(fn_sum2, "l.val.bits") == int64_t{1}) &&
+        (xa_air_opt_st_count_op(fn_sum2, "l.add.ovf") == int64_t{0})),
       "e2e-sum2-const-valbits"
     ),
     xa_air_opt_st_check(
@@ -2507,7 +2507,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
-/// passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+/// passes a fixnum constant folds the join param's redundant fixnum tag check to true and collapses to 1 block (0 l.eq).
 // local
 [[nodiscard]] AlVal xa_air_opt_st_w10b_join_diamond_p() {
   const auto src = al_cat("(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) ", "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) ", "(= (isx b1) (l.eq xa (i 0))) (br isx (join x) armf)) ", "(block armf () (= (c0 val) (h.const (i 42))) (jump (join c0))) ", "(block join ((p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) ", "(= (tg b1) (l.eq pa (i 0))) (br tg ok cold)) ", "(block ok () (ret (i 1))) (block cold () (ret (i 0)))))");
@@ -2518,9 +2518,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     fn,
     [&]() -> AlVal {
       return al_and(
-        (xa_air_opt_st_count_op(fn, "l.eq") == int64_t{1}),
+        (xa_air_opt_st_count_op(fn, "l.eq") == int64_t{0}),
         [&]() -> AlVal {
-          return al_head(xa_air_verify_mod_opts(al_tail(r), true));
+          return al_and(
+            (al_len(xa_air_fn_blocks(fn)) == int64_t{1}),
+            [&]() -> AlVal {
+              return al_head(xa_air_verify_mod_opts(al_tail(r), true));
+            }
+          );
         }
       );
     }
@@ -3224,7 +3229,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
       ),
       "w6c-jt-param-ok-threaded"
-    )
+    ),
+    xa_air_opt_st_r1_brs_check()
   );
 }
 
@@ -3709,64 +3715,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
       return xa_air_sbb_chain_sets(al_tail(ch), blocks, blkidx, b4, d2, nullptr);
     }
-  }
-}
-
-/// True when no block outside `bset` uses any variable in `dset`.
-// local
-[[nodiscard]] AlVal xa_air_sbb_no_escape_p(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto bset, auto dset) {
-  if (b >= nb) {
-    return true;
-  } else if (al_has(bset, b)) {
-    return xa_air_sbb_no_escape_p(blocks, al_fx_add(b, int64_t{1}), nb, bset, dset);
-  } else {
-    const auto blk = al_vec_ref(blocks, b);
-    const auto insts = xa_air_blk_insts(blk);
-    const auto tm = xa_air_blk_term(blk);
-    if (al_truthy(xa_air_sbb_insts_uses_any_p(insts, int64_t{0}, al_len(insts), dset)) ||
-      ((!al_is_null(tm)) && al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_term_args(tm), dset)))) {
-      return nullptr;
-    } else {
-      return xa_air_sbb_no_escape_p(blocks, al_fx_add(b, int64_t{1}), nb, bset, dset);
-    }
-  }
-}
-
-// local
-[[nodiscard]] AlVal xa_air_sbb_bref_uses_any_p(auto as, auto dset) {
-  if (al_is_null(as)) {
-    return nullptr;
-  } else if (al_eq(xa_air_v_op_tag(al_head(as)), al_sym("var")) &&
-    al_has(dset, xa_air_v_op_arg1(al_head(as)))) {
-    return true;
-  } else {
-    return xa_air_sbb_bref_uses_any_p(al_tail(as), dset);
-  }
-}
-
-// local
-[[nodiscard]] AlVal xa_air_sbb_ops_uses_any_p(auto as, auto dset) {
-  if (al_is_null(as)) {
-    return nullptr;
-  } else if (al_eq(xa_air_v_op_tag(al_head(as)), al_sym("var")) &&
-    al_has(dset, xa_air_v_op_arg1(al_head(as)))) {
-    return true;
-  } else if (al_eq(xa_air_v_op_tag(al_head(as)), al_sym("blk-ref")) &&
-    al_truthy(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(al_head(as)), dset))) {
-    return true;
-  } else {
-    return xa_air_sbb_ops_uses_any_p(al_tail(as), dset);
-  }
-}
-
-// local
-[[nodiscard]] AlVal xa_air_sbb_insts_uses_any_p(std::vector<AlVal> insts, int64_t i, int64_t n, auto dset) {
-  if (i >= n) {
-    return nullptr;
-  } else if (al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_inst_args(al_vec_ref(insts, i)), dset))) {
-    return true;
-  } else {
-    return xa_air_sbb_insts_uses_any_p(insts, al_fx_add(i, int64_t{1}), n, dset);
   }
 }
 
@@ -4261,12 +4209,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   );
-  return xa_air_opt_licm_st_fails(
+  return al_append(xa_air_opt_licm_st_fails(
     al_list(
       xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
       xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
     ),
     nullptr
-  );
+  ), xa_air_opt_l_c3_selftest());
 }
 

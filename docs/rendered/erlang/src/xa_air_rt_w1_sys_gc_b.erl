@@ -3369,6 +3369,58 @@ xa_air_rt_w1s_gc_arena_routines_b_part_09() ->
         ],
         [
             routine,
+            "rt_w1s_pfree_large_alloc",
+            [[sz, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[nsz, i64, ['tc-load', 'nursery-size']]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['u<', sz, 65536],
+                        ['u<', nsz, 4194304],
+                        ['u>', sz, [shl, nsz, 1]],
+                        ['!=', ['tc-load', sandbox], 0],
+                        ['!=', ['tc-load', 'arena-depth'], 0],
+                        ['!=', ['tc-load', 'gc-major-cnt'], 0],
+                        ['!=', ['tc-load', 'old-alt-start'], 0],
+                        ['==', [call, "rt_w1s_ring_ok", ['tc-load', 'nursery-start']], 0]
+                    ],
+                    [tailcall, "rt_alloc", sz]
+                ],
+                [
+                    'if',
+                    ['==', ['tc-load', 'old-start'], 0],
+                    [
+                        'let',
+                        [[isz, i64, ['if', ['u<=', nsz, 12582912], ['+', [shl, nsz, 2], nsz], 67108864]]],
+                        ['if', ['==', [call, "rt_w1s_old_try_init", isz], 0], [tailcall, "rt_alloc", sz]]
+                    ]
+                ],
+                [
+                    'let*',
+                    [
+                        [ob, i64, ['tc-load', 'old-bump']],
+                        [next, i64, ['+', ob, sz]],
+                        [budget, i64, ['if', ['u<=', nsz, 12582912], [shl, nsz, 2], 50331648]]
+                    ],
+                    [
+                        'if',
+                        ['or', ['u>', ['-', next, ['tc-load', 'old-start']], budget], ['u>', next, ['tc-load', 'old-end']]],
+                        [tailcall, "rt_alloc", sz]
+                    ],
+                    ['tc-store', 'old-bump', next],
+                    ['tc-store', 'gc-bytes-alloc', ['+', ['tc-load', 'gc-bytes-alloc'], sz]],
+                    [ret, ob]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_w1s_ring_leave",
             [[os, i64], [oe, i64]],
             '->',

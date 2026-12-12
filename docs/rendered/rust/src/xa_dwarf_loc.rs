@@ -2390,14 +2390,14 @@ pub fn xa_dwl_fn_vars(recs: Val, fstarts: Val, flo: Val, fhi: Val, img: Val, vb:
 }
 
 /// Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-pub fn xa_dwl_param_loc_rels(rs: Val, pos: Val, rel1: Val, ptr_p: Val, acc: Val) -> Val {
+pub fn xa_dwl_param_loc_rels(rs: Val, pos: Val, rel1: Val, a64: Val, ptr_p: Val, acc: Val) -> Val {
     if (rs.is_none() || rel1.is_none()) {
         acc
     } else {
         let r = head(rs);
-        let e = xa_dwl_home_expr(nth(2, r), true, ptr_p);
+        let e = xa_dwl_home_expr(nth(2, r), a64, ptr_p);
         let esz = al_wrap((18 + e.len()));
-        xa_dwl_param_loc_rels(tail(rs), al_wrap((pos + esz)), rel1, ptr_p, cons(cons(al_wrap((pos + 8)), rel1), cons(cons(pos, rel1), acc)))
+        xa_dwl_param_loc_rels(tail(rs), al_wrap((pos + esz)), rel1, a64, ptr_p, cons(cons(al_wrap((pos + 8)), rel1), cons(cons(pos, rel1), acc)))
     }
 }
 
@@ -2443,7 +2443,7 @@ pub fn xa_dwl_fn_params_rel(names: Val, ptys: Val, ranges: Val, base: Val, pos: 
         } else {
             let ptr_p = xa_dwl_ptr_type_p(tk);
             let ll = xa_dwl_loclist(rs, base, None, a64, ptr_p);
-            let pr = xa_dwl_param_loc_rels(rs, pos, rel1, ptr_p, rels);
+            let pr = xa_dwl_param_loc_rels(rs, pos, rel1, a64, ptr_p, rels);
             xa_dwl_fn_params_rel(tail(names), pt1, tail(ranges), base, al_wrap((pos + ll.len())), cons(ll, loc), pr, cons(vec![head(names), pos, tk], acc), a64, rel1)
         }
     }

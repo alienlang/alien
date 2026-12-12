@@ -2807,10 +2807,14 @@ def xa_air_rt_s_unroll_body_ok_p(wl, v, lim: int):
                         sym("load-u16"),
                         sym("load-u32"),
                         sym("load-u64"),
-                        sym("put-u8!"),
+                        sym("put!"),
                         sym("put-u16!"),
                         sym("put-u32!"),
-                        sym("put-u64!")
+                        sym("put-u64!"),
+                        sym("atomic-load-acq-u64"),
+                        sym("atomic-store-rel-u64!"),
+                        sym("atomic-xadd-u64!"),
+                        sym("atomic-cas-u64!")
                     ]
                 )) and
                 pairp(tail(f)) and
@@ -2837,10 +2841,14 @@ def xa_air_rt_s_subst_keep_n(hd):
             sym("load-u16"),
             sym("load-u32"),
             sym("load-u64"),
-            sym("put-u8!"),
+            sym("put!"),
             sym("put-u16!"),
             sym("put-u32!"),
-            sym("put-u64!")
+            sym("put-u64!"),
+            sym("atomic-load-acq-u64"),
+            sym("atomic-store-rel-u64!"),
+            sym("atomic-xadd-u64!"),
+            sym("atomic-cas-u64!")
         ]
     )):
         return 2
@@ -2868,7 +2876,7 @@ def xa_air_rt_s_push_tagged_rev(rxs, rest):
     else:
         return xa_air_rt_s_push_tagged_rev(tail(rxs), cons(head(rxs), rest))
 
-# Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+# Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
 # local
 def xa_air_rt_s_push_binds(binds, rest):
     return xa_air_rt_s_push_binds_rev(reverse(binds), cons(cons(sym("up"), xa_list_len(binds)), rest))
@@ -2881,7 +2889,10 @@ def xa_air_rt_s_push_binds_rev(rbs, rest):
     else:
         b = head(rbs)
         return xa_air_rt_s_push_binds_rev(tail(rbs), (
-            xa_air_rt_s_push_form(b, 1, cons(cons(sym("up"), xa_list_len(b)), rest))
+            (
+                lambda n:
+                    xa_air_rt_s_push_form(b, (2 if (n >= 3) else 1), cons(cons(sym("up"), n), rest))
+            )(xa_list_len(b))
             if (pairp(b) and pairp(tail(b)))
             else cons(cons(sym("lit"), b), rest)
         ))
@@ -3463,7 +3474,7 @@ def xa_air_rt_s_try_unroll_2x(i_sym, k, b_form, b_exp, b_atom, body, env, env2, 
             bot2 = tail(ub)
             k2 = al_wrap((k * 2))
             inv1 = string_to_symbol(("xa-s-inv-" + str(depth) + "-0"))
-            wrap_e = ([sym("+"), b_exp, k] if al_num_eq((k & al_wrap((k - 1))), 0) else [sym("+"), i_sym, k])
+            wrap_e = [sym("+"), i_sym, k]
             r1_body = tail(tail(head(r1)))
             tail1 = (
                 [sym("if"), [sym("<="), i_sym, inv1], cons(sym("progn"), r1_body)]
@@ -3529,8 +3540,7 @@ def xa_air_rt_s_try_zero_slow_add(x, env, env2, fs, assigned, depth, brk):
                         return [u2, xa_air_rt_s_join(fs, nth(1, r2)), None, brk]
                     else:
                         inv_sym = string_to_symbol(("xa-s-inv-" + str(depth) + "-0"))
-                        pow2_p = al_bool(al_num_eq((k & al_wrap((k - 1))), 0))
-                        wrap_e = ([sym("+"), b_exp, k] if al_truthy(pow2_p) else [sym("+"), i_sym, k])
+                        wrap_e = [sym("+"), i_sym, k]
                         exit_chk = [
                             sym("if"),
                             [sym(">"), i_sym, inv_sym],

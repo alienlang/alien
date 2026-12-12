@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 150 fns, 0 structs | 17 effectful]
+// [Alien pure view (ts) | 151 fns, 0 structs | 17 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1546,7 +1546,7 @@ function xaObjFsX64RetErr(retTy: unknown, onErr: unknown, acc: unknown): unknown
   if (al_equal(retTy, "void")) {
     return cons([21n], acc);
   } else if ((al_equal(retTy, "f64") || al_equal(retTy, "f32"))) {
-    return cons([21n], cons([85n, 0n, 0n], acc));
+    return cons([21n], cons([168n, 0n, 0n], acc));
   } else if ((v === 0n)) {
     return cons([21n], cons([27n, 0n, 0n], acc));
   } else {
@@ -1687,39 +1687,37 @@ function xaObjFsAirBlksCallees(blks: unknown, b: unknown, nb: unknown, fnLblMap:
     const targs = ((tm === null) ? null : xaAirTermArgs(tm));
     if ((head(ir) === null)) {
       return cons(null, null);
-    } else {
-      if ((al_equal(top, "ret") && pairp(targs) && (tail(targs) === null))) {
-        const rv = head(targs);
-        const rvOk = (
-          (reqFix === null)
-            ? true
-            : al_or(
-              (al_eq(xaAirVOpTag(rv), sym("imm-i")) ? xaAirLFixnumFits(xaAirVOpArg1(rv)) : null),
-              () => (
-                al_eq(xaAirVOpTag(rv), sym("var"))
-                  ? xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(rv), vt), "fix")
-                  : null
-              )
+    } else if ((al_equal(top, "ret") && pairp(targs) && (tail(targs) === null))) {
+      const rv = head(targs);
+      const rvOk = (
+        (reqFix === null)
+          ? true
+          : al_or(
+            (al_eq(xaAirVOpTag(rv), sym("imm-i")) ? xaAirLFixnumFits(xaAirVOpArg1(rv)) : null),
+            () => (
+              al_eq(xaAirVOpTag(rv), sym("var"))
+                ? xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(rv), vt), "fix")
+                : null
             )
-        );
-        if (al_truthy(rvOk)) {
-          return xaObjFsAirBlksCallees(blks, al_wrap((b + 1n)), nb, fnLblMap, vt, reqFix, tail(ir));
-        } else {
-          return cons(null, null);
-        }
-      } else if ((al_equal(top, "jump") || al_equal(top, "br"))) {
+          )
+      );
+      if (al_truthy(rvOk)) {
         return xaObjFsAirBlksCallees(blks, al_wrap((b + 1n)), nb, fnLblMap, vt, reqFix, tail(ir));
-      } else if ((al_equal(top, "tailcall") || al_equal(top, "tailcall.u"))) {
-        const cnm = xaAirVCalleeName(targs);
-        const clbl = (stringp(cnm) ? xaObjResolveFnLbl(cnm, fnLblMap) : null);
-        if (stringp(clbl)) {
-          return xaObjFsAirBlksCallees(blks, al_wrap((b + 1n)), nb, fnLblMap, vt, reqFix, cons(cons(clbl, reqFix), tail(ir)));
-        } else {
-          return cons(null, null);
-        }
       } else {
         return cons(null, null);
       }
+    } else if ((al_equal(top, "jump") || al_equal(top, "br"))) {
+      return xaObjFsAirBlksCallees(blks, al_wrap((b + 1n)), nb, fnLblMap, vt, reqFix, tail(ir));
+    } else if ((al_equal(top, "tailcall") || al_equal(top, "tailcall.u"))) {
+      const cnm = xaAirVCalleeName(targs);
+      const clbl = (stringp(cnm) ? xaObjResolveFnLbl(cnm, fnLblMap) : null);
+      if (stringp(clbl)) {
+        return xaObjFsAirBlksCallees(blks, al_wrap((b + 1n)), nb, fnLblMap, vt, reqFix, cons(cons(clbl, reqFix), tail(ir)));
+      } else {
+        return cons(null, null);
+      }
+    } else {
+      return cons(null, null);
     }
   }
 }
@@ -1778,7 +1776,7 @@ function xaObjFsCallSigOkP(params: unknown, retTy: unknown): unknown {
   );
 }
 
-/** Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap stores `41/43/45`, no `%gs:`, no syscall, no indirect call/jmp). */
+/** Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap loads/stores `40..45/190`, no XMM `220`, no `%gs:`, no syscall, no indirect call/jmp). */
 // local
 function xaObjFsX64OpOkP(op: unknown): unknown {
   switch (op) {
@@ -1799,7 +1797,6 @@ function xaObjFsX64OpOkP(op: unknown): unknown {
     case 14n:
     case 15n:
     case 16n:
-    case 17n:
     case 18n:
     case 19n:
     case 20n:
@@ -1822,9 +1819,6 @@ function xaObjFsX64OpOkP(op: unknown): unknown {
     case 37n:
     case 38n:
     case 39n:
-    case 40n:
-    case 42n:
-    case 44n:
     case 51n:
     case 52n:
     case 56n:
@@ -1841,22 +1835,21 @@ function xaObjFsX64OpOkP(op: unknown): unknown {
     case 76n:
     case 77n:
     case 78n:
+    case 137n:
+    case 138n:
+    case 139n:
     case 140n:
     case 141n:
     case 142n:
     case 143n:
     case 144n:
     case 145n:
-    case 146n:
-    case 147n:
     case 148n:
-    case 149n:
     case 163n:
     case 183n:
-    case 190n:
+    case 189n:
     case 191n:
     case 207n:
-    case 220n:
     {
       return true;
     }
@@ -1939,9 +1932,6 @@ function xaObjFsX64DstReg(ins: unknown): unknown {
     (op === 36n) ||
     (op === 37n) ||
     (op === 38n) ||
-    (op === 40n) ||
-    (op === 42n) ||
-    (op === 44n) ||
     (op === 56n) ||
     (op === 57n) ||
     (op === 58n) ||
@@ -1953,14 +1943,16 @@ function xaObjFsX64DstReg(ins: unknown): unknown {
     (op === 69n) ||
     (op === 77n) ||
     (op === 78n) ||
+    (op === 137n) ||
+    (op === 138n) ||
+    (op === 139n) ||
     (op === 141n) ||
     (op === 143n) ||
     (op === 148n) ||
-    (op === 149n) ||
     (op === 163n) ||
     (op === 183n) ||
-    (op === 207n) ||
-    (op === 220n))) {
+    (op === 189n) ||
+    (op === 207n))) {
     return nth(1n, ins);
   } else if (((op === 76n) || (op === 140n) || (op === 145n))) {
     return nth(2n, ins);
@@ -2142,6 +2134,10 @@ function xaObjFsX64BlkStep(xs: unknown, st: unknown, slotM: unknown, sOffs: unkn
           )
           : null
       );
+      const isEpilMovRsp = (
+        al_eq(st, sym("framed")) &&
+        (al_equal(ins, [1n, 4n, 5n]) && (pairp(tail(xs)) && al_equal(head(tail(xs)), [19n, 5n])))
+      );
       const isEpilPop = (
         al_eq(st, sym("framed"))
           ? (
@@ -2186,8 +2182,8 @@ function xaObjFsX64BlkStep(xs: unknown, st: unknown, slotM: unknown, sOffs: unkn
               : null
           )
       );
-      const err = ((!al_truthy(xaObjFsX64OpOkP(op))) ? ("disallowed opcode " + al_str(op)) : ((al_truthy(isCall) && ((!stringp(ctl)) || (!need.has(ctl)))) ? "call target outside audited helpers" : (((!al_truthy(isCall)) && stringp(ctl) && (!codeOk.has(ctl))) ? ("disallowed ctl target " + ctl) : ((stringp(dat) && (!((op === 16n) && al_equal(dat, "rt_val_t")))) ? ("disallowed data target " + dat) : ((al_eq(st, sym("pre")) && ((op === 18n) || (op === 19n) || (op === 20n) || al_truthy(isCall))) ? "stack/call before prologue" : ((al_eq(st, sym("pre")) && al_truthy(xaObjFsX64CsaveP(dst))) ? ("pre-frame csave write " + al_str(dst)) : ((al_eq(st, sym("framed")) &&
-        ((op === 18n) || (op === 20n) || ((op === 19n) && (!al_truthy(isEpilPop))))) ? "unbalanced push/pop" : ((al_eq(st, sym("framed")) && al_equal(dst, 5n)) ? "clobbered rbp" : (al_truthy(badStore) ? "store outside framed local spill slots" : ((al_eq(st, sym("framed")) && al_truthy(xaObjFsX64CsaveP(dst)) && (!slotM.has(dst))) ? ("unsaved csave reg " + al_str(dst)) : ((!al_truthy(epilOk)) ? "missing/mismatched epilogue restore" : null)))))))))));
+      const err = ((!al_truthy(xaObjFsX64OpOkP(op))) ? ("disallowed opcode " + al_str(op)) : ((al_truthy(isCall) && ((!stringp(ctl)) || (!need.has(ctl)))) ? "call target outside audited helpers" : (((!al_truthy(isCall)) && stringp(ctl) && (!codeOk.has(ctl))) ? ("disallowed ctl target " + ctl) : ((stringp(dat) && (!((op === 16n) && al_equal(dat, "rt_val_t")))) ? ("disallowed data target " + dat) : ((al_eq(st, sym("pre")) && ((op === 18n) || (op === 19n) || (op === 20n) || al_truthy(isCall))) ? "stack/call before prologue" : ((al_eq(st, sym("pre")) && al_equal(dst, 4n)) ? "clobbered rsp before prologue" : ((al_eq(st, sym("pre")) && al_truthy(xaObjFsX64CsaveP(dst))) ? ("pre-frame csave write " + al_str(dst)) : ((al_eq(st, sym("framed")) &&
+        ((op === 18n) || (op === 20n) || ((op === 19n) && (!al_truthy(isEpilPop))))) ? "unbalanced push/pop" : ((al_eq(st, sym("framed")) && al_equal(dst, 5n)) ? "clobbered rbp" : ((al_eq(st, sym("framed")) && al_equal(dst, 4n) && (!al_truthy(isEpilMovRsp))) ? "clobbered rsp" : (al_truthy(badStore) ? "store outside framed local spill slots" : ((al_eq(st, sym("framed")) && al_truthy(xaObjFsX64CsaveP(dst)) && (!slotM.has(dst))) ? ("unsaved csave reg " + al_str(dst)) : ((!al_truthy(epilOk)) ? "missing/mismatched epilogue restore" : null)))))))))))));
       if ((!(err === null))) {
         return [null, (err + " in " + al_str(ins))];
       } else if (al_truthy(isExit)) {
@@ -2307,26 +2303,18 @@ function xaObjFsX64Tramp(d: unknown, flbl: unknown, idx: unknown, fnLblMap: unkn
   const retTy = al_str(xaFfiExpRet(d));
   const onErr = xaFfiExpOnError(d);
   const clone0 = xaBeX64LeafCloneTry(d, flbl, idx, td);
-  const clRes = (
-    (!(clone0 === null))
-      ? cons(clone0, need)
-      : (
-        (!(al_truthy(xaObjFsCallSigOkP(params, retTy))))
-          ? null
-          : (() => {
-            const reqFx = (al_equal(retTy, "i64") || al_equal(retTy, "int"));
-            const cl = xaObjFsAirClosure([cons(flbl, reqFx)], idx, fnLblMap, new Map());
-            if ((cl === null)) {
-              return null;
-            } else {
-              return cons(
-                xaAppendFast([[18n, 5n], [9n, flbl], [19n, 5n]], xaAppendFast(xaBeX64LeafRetConv(retTy), [[21n]])),
-                xaObjFsMergeKeys(mapKeys(cl), need)
-              );
-            }
-          })()
-      )
-  );
+  const clRes = ((!(clone0 === null)) ? cons(clone0, need) : ((!(al_truthy(xaObjFsCallSigOkP(params, retTy)))) ? null : (() => {
+    const reqFx = (al_equal(retTy, "i64") || al_equal(retTy, "int"));
+    const cl = xaObjFsAirClosure([cons(flbl, reqFx)], idx, fnLblMap, new Map());
+    if ((cl === null)) {
+      return null;
+    } else {
+      return cons(
+        xaAppendFast([[18n, 5n], [9n, flbl], [19n, 5n]], xaAppendFast(xaBeX64LeafRetConv(retTy), [[21n]])),
+        xaObjFsMergeKeys(mapKeys(cl), need)
+      );
+    }
+  })()));
   if ((clRes === null)) {
     throw new Error(("--freestanding requires zero-GC pure-scalar exports (failed on " + cSym + ")"));
   } else {
@@ -2460,12 +2448,8 @@ function xaObjFsA64RetErr(retTy: unknown, onErr: unknown, acc: unknown): unknown
     return cons([sym("ret")], acc);
   } else if ((al_equal(retTy, "f64") || al_equal(retTy, "f32"))) {
     return cons([sym("ret")], cons([sym("fmov-dx"), 0n, 0n], cons([sym("movz"), 0n, 0n, 0n], acc)));
-  } else if (((v >= 0n) && (v <= 65535n))) {
-    return cons([sym("ret")], cons([sym("movz"), 0n, v, 0n], acc));
-  } else if (((v < 0n) && (v >= -65536n))) {
-    return cons([sym("ret")], cons([sym("movn"), 0n, al_wrap((-1n - v)), 0n], acc));
   } else {
-    return cons([sym("ret")], xaBeA64JitEmitMov64Onto(0n, v, acc));
+    return cons([sym("ret")], xaBeA64EmitImm64Onto(0n, v, acc));
   }
 }
 
@@ -3080,6 +3064,13 @@ function xaObjFsA64BlkStep(xs: unknown, st: unknown, slotM: unknown, sOffs: unkn
             : null
         )
       );
+      const isEpilMovSp = (
+        al_eq(st, sym("framed")) &&
+        (
+          al_equal(ins, [sym("mov-rr"), 31n, 29n]) &&
+          (pairp(tail(xs)) && al_equal(head(tail(xs)), [sym("ldp-post"), 29n, 30n, 31n, 2n]))
+        )
+      );
       const isEpilLdp = (
         al_eq(st, sym("framed"))
           ? (
@@ -3123,22 +3114,35 @@ function xaObjFsA64BlkStep(xs: unknown, st: unknown, slotM: unknown, sOffs: unkn
       );
       const wrOk = (
         al_eq(st, sym("pre"))
-          ? (al_bool((!al_truthy(xaObjFsA64CsaveP(wr1)))) && al_bool((!al_truthy(xaObjFsA64CsaveP(wr2)))))
-          : (
-            al_bool((!(al_equal(wr1, 29n)))) &&
+          ? (
+            al_bool((!(al_equal(wr1, 31n)))) &&
             (
-              al_bool((!(al_equal(wr1, 30n)))) &&
-              (
-                al_bool((!(al_equal(wr2, 29n)))) &&
+              al_bool((!(al_equal(wr2, 31n)))) &&
+              (al_bool((!al_truthy(xaObjFsA64CsaveP(wr1)))) && al_bool((!al_truthy(xaObjFsA64CsaveP(wr2)))))
+            )
+          )
+          : (
+            al_truthy(((!(al_equal(wr1, 31n))) ? true : isEpilMovSp))
+              ? (
+                al_bool((!(al_equal(wr2, 31n)))) &&
                 (
-                  al_bool((!(al_equal(wr2, 30n)))) &&
+                  al_bool((!(al_equal(wr1, 29n)))) &&
                   (
-                    (al_bool((!al_truthy(xaObjFsA64CsaveP(wr1)))) || al_bool(slotM.has(wr1))) &&
-                    (al_bool((!al_truthy(xaObjFsA64CsaveP(wr2)))) || al_bool(slotM.has(wr2)))
+                    al_bool((!(al_equal(wr1, 30n)))) &&
+                    (
+                      al_bool((!(al_equal(wr2, 29n)))) &&
+                      (
+                        al_bool((!(al_equal(wr2, 30n)))) &&
+                        (
+                          (al_bool((!al_truthy(xaObjFsA64CsaveP(wr1)))) || al_bool(slotM.has(wr1))) &&
+                          (al_bool((!al_truthy(xaObjFsA64CsaveP(wr2)))) || al_bool(slotM.has(wr2)))
+                        )
+                      )
+                    )
                   )
                 )
               )
-            )
+              : null
           )
       );
       const ok = (
@@ -3283,30 +3287,22 @@ function xaObjFsA64Tramp(d: unknown, flbl: unknown, idx: unknown, fnLblMap: unkn
   const retTy = al_str(xaFfiExpRet(d));
   const onErr = xaFfiExpOnError(d);
   const clone0 = xaBeA64LeafCloneTry(d, flbl, idx);
-  const clRes = (
-    (!(clone0 === null))
-      ? cons(clone0, need)
-      : (
-        (!(al_truthy(xaObjFsCallSigOkP(params, retTy))))
-          ? null
-          : (() => {
-            const reqFx = (al_equal(retTy, "i64") || al_equal(retTy, "int"));
-            const cl = xaObjFsAirClosure([cons(flbl, reqFx)], idx, fnLblMap, new Map());
-            const rc = ((al_equal(retTy, "i64") || al_equal(retTy, "int")) ? [[sym("sbfm"), 0n, 0n, 3n, 63n], [sym("ret")]] : (al_equal(retTy, "bool") ? [[sym("cmp-i"), 0n, 7n], [sym("cset"), 0n, "ne"], [sym("ret")]] : [[sym("ret")]]));
-            if ((cl === null)) {
-              return null;
-            } else {
-              return cons(
-                xaAppendFast(
-                  [[sym("stp-pre"), 29n, 30n, 31n, -2n], [sym("bl"), flbl], [sym("ldp-post"), 29n, 30n, 31n, 2n]],
-                  rc
-                ),
-                xaObjFsMergeKeys(mapKeys(cl), need)
-              );
-            }
-          })()
-      )
-  );
+  const clRes = ((!(clone0 === null)) ? cons(clone0, need) : ((!(al_truthy(xaObjFsCallSigOkP(params, retTy)))) ? null : (() => {
+    const reqFx = (al_equal(retTy, "i64") || al_equal(retTy, "int"));
+    const cl = xaObjFsAirClosure([cons(flbl, reqFx)], idx, fnLblMap, new Map());
+    const rc = ((al_equal(retTy, "i64") || al_equal(retTy, "int")) ? [[sym("sbfm"), 0n, 0n, 3n, 63n], [sym("ret")]] : (al_equal(retTy, "bool") ? [[sym("cmp-i"), 0n, 7n], [sym("cset"), 0n, "ne"], [sym("ret")]] : [[sym("ret")]]));
+    if ((cl === null)) {
+      return null;
+    } else {
+      return cons(
+        xaAppendFast(
+          [[sym("stp-pre"), 29n, 30n, 31n, -2n], [sym("bl"), flbl], [sym("ldp-post"), 29n, 30n, 31n, 2n]],
+          rc
+        ),
+        xaObjFsMergeKeys(mapKeys(cl), need)
+      );
+    }
+  })()));
   if ((clRes === null)) {
     throw new Error(("--freestanding requires zero-GC pure-scalar exports (failed on " + cSym + ")"));
   } else {
@@ -3408,6 +3404,20 @@ function xaObjFsA64TrampsLoop(exps: unknown, fnLblMap: unknown, idx: unknown, ne
   }
 }
 
+/** Collect any control/data label referenced in AArch64 freestanding IR that is missing from `def-m`. */
+// local
+function xaObjFsA64ExtRefs(insts: unknown, defM: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return acc;
+  } else {
+    const ins = head(insts);
+    const c = xaObjFsA64CtlTarget(ins);
+    const d = xaObjFsA64DataTarget(ins);
+    const lbl = (stringp(c) ? c : d);
+    return xaObjFsA64ExtRefs(tail(insts), defM, ((stringp(lbl) && ((defM.get(lbl) ?? null) === null)) ? cons(lbl, acc) : acc));
+  }
+}
+
 /** Build freestanding zero-GC, zero-libc, `0`-undefined-symbol AArch64 IR payload for `xa-obj-a64-build-bundle`. */
 export function xaObjBuildA64FreestandingIr(lmod1: unknown, cmod0: unknown, topFn: unknown, exps: unknown, exts: unknown, cbs: unknown, libPfx: unknown, fnLblMap: unknown, uIrs: unknown): unknown {
   const _v = xaObjFsValidate(lmod1, cmod0, topFn, exps, exts, cbs);
@@ -3416,6 +3426,13 @@ export function xaObjBuildA64FreestandingIr(lmod1: unknown, cmod0: unknown, topF
   const helpIr = xaObjFsA64EmitHelpers(uIrs, tail(tr), null);
   const codeAll = xaAppendFast(xaObjFsA64Lifecycle(libPfx), xaAppendFast(head(tr), helpIr));
   const dataAll = xaBeA64X86dataToA64Loop(xaObjFsDataX64(), null);
+  const defM = xaObjFsA64LocalDefs(dataAll, xaObjFsA64LocalDefs(codeAll, new Map()));
+  const extSyms = xaObjFsA64ExtRefs(codeAll, defM, null);
+  const _z = (
+    (extSyms === null)
+      ? true
+      : (() => { throw new Error(("--freestanding internal error: unresolved AArch64 external symbols: " + al_str(extSyms))); })()
+  );
   const gdefs = xaAppendFast(xaObjLifeNamesOpt(libPfx, null), xaObjExportCSyms(exps, null));
   return [codeAll, dataAll, 0n, gdefs, null, xaCmodXcmdbg(cmod0)];
 }

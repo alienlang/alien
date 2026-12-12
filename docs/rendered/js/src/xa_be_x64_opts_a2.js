@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 167 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -875,7 +875,488 @@ function xaBeX64DssFilter(xs, gcFloor, safeSlotMin, usedM, acc) {
   }
 }
 
-/** Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`) with zero reads. */
+/** Collect `nhr` `r12`/`r13` pinned save slots from op `20` (`push-i 0x5A5A5A..`) so intra-block DSE never drops them. */
+// local
+function xaBeX64DssPinScan(xs, pinM) {
+  if ((xs === null)) {
+    return pinM;
+  } else {
+    const ins = head(xs);
+    return xaBeX64DssPinScan(tail(xs), ((head(ins) === 20n) ? xaBeX64DssNhrMark(nth(1n, ins), pinM) : pinM));
+  }
+}
+
+/** Remove slots in `[off .. off + n - 8]` from `dead-m` (an intervening load of any slot in the span keeps earlier stores live). */
+// local
+function xaBeX64DssDelSpan(off, n, deadM) {
+  if ((n <= 0n)) {
+    return deadM;
+  } else {
+    return xaBeX64DssDelSpan(al_wrap((off + 8n)), al_wrap((n - 8n)), (deadM.has(off) ? mapDel(deadM, off) : deadM));
+  }
+}
+
+/**
+ * Backward straight-line intra-block DSE over safe non-GC spill slots `[safe-slot-min, gc-floor)` (caller already
+ * verified via `xa-be-x64-dss-scan-ex` != `'bail` that no `rbp` address escapes or unaligned negative-rbp access exists).
+ * Resets `dead-m` at every control-flow/call/trap/div boundary and excludes `pin-m` (`nhr` trap-reload slots).
+ */
+// local
+function xaBeX64DssIntraRev(rxs, gcFloor, safeSlotMin, pinM, deadM, acc, chg) {
+  if ((rxs === null)) {
+    return cons(acc, chg);
+  } else {
+    const ins = head(rxs);
+    const op = head(ins);
+    const rest = tail(rxs);
+    switch (op) {
+      case 3n:
+      case 142n:
+      {
+        if ((nth(1n, ins) === 5n)) {
+          const off = nth(2n, ins);
+          if (((off < gcFloor) && (off >= safeSlotMin) && (!pinM.has(off)))) {
+            if (deadM.has(off)) {
+              return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, deadM, acc, true);
+            } else {
+              return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, mapPut(deadM, off, true), cons(ins, acc), chg);
+            }
+          } else {
+            return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, deadM, cons(ins, acc), chg);
+          }
+        } else {
+          return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, deadM, cons(ins, acc), chg);
+        }
+      }
+      case 2n:
+      case 38n:
+      case 135n:
+      case 143n:
+      case 245n:
+      case 95n:
+      case 114n:
+      {
+        const d1 = (((nth(2n, ins) === 5n) && deadM.has(nth(3n, ins))) ? mapDel(deadM, nth(3n, ins)) : deadM);
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, cons(ins, acc), chg);
+      }
+      case 81n:
+      case 97n:
+      case 111n:
+      case 126n:
+      case 134n:
+      case 171n:
+      {
+        const d1 = ((nth(2n, ins) === 5n) ? xaBeX64DssDelSpan(nth(3n, ins), 16n, deadM) : deadM);
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, cons(ins, acc), chg);
+      }
+      case 106n:
+      case 121n:
+      case 127n:
+      {
+        const d1 = ((nth(2n, ins) === 5n) ? xaBeX64DssDelSpan(nth(3n, ins), 32n, deadM) : deadM);
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, cons(ins, acc), chg);
+      }
+      case 98n:
+      case 151n:
+      {
+        const d1 = ((nth(1n, ins) === 5n) ? xaBeX64DssDelSpan(nth(2n, ins), 16n, deadM) : deadM);
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, cons(ins, acc), chg);
+      }
+      case 107n:
+      case 122n:
+      case 128n:
+      {
+        const d1 = ((nth(1n, ins) === 5n) ? xaBeX64DssDelSpan(nth(2n, ins), 32n, deadM) : deadM);
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, cons(ins, acc), chg);
+      }
+      case 39n:
+      case 136n:
+      case 144n:
+      case 96n:
+      case 115n:
+      {
+        const d1 = (((nth(1n, ins) === 5n) && deadM.has(nth(2n, ins))) ? mapDel(deadM, nth(2n, ins)) : deadM);
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, cons(ins, acc), chg);
+      }
+      case 0n:
+      case 5n:
+      case 6n:
+      case 7n:
+      case 8n:
+      case 9n:
+      case 20n:
+      case 21n:
+      case 51n:
+      case 59n:
+      case 60n:
+      case 63n:
+      case 64n:
+      case 65n:
+      case 66n:
+      case 67n:
+      case 68n:
+      case 72n:
+      case 73n:
+      case 74n:
+      case 75n:
+      case 186n:
+      case 191n:
+      case 238n:
+      {
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, ((al_len(deadM) === 0n) ? deadM : new Map()), cons(ins, acc), chg);
+      }
+      default:
+      {
+        return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, deadM, cons(ins, acc), chg);
+      }
+    }
+  }
+}
+
+/** Assigns bit indices `0..k-1` (`k <= 58`, strictly within signed 61-bit fixnum) to all safe, non-pinned, read spill slots. */
+// local
+function xaBeX64DssSlotBits(ks, gcFloor, safeSlotMin, pinM, idx, m) {
+  if ((ks === null)) {
+    return cons(idx, m);
+  } else if ((idx >= 58n)) {
+    return cons(-1n, m);
+  } else {
+    const off = head(ks);
+    if (((off < gcFloor) && (off >= safeSlotMin) && (!pinM.has(off)))) {
+      return xaBeX64DssSlotBits(tail(ks), gcFloor, safeSlotMin, pinM, al_wrap((idx + 1n)), mapPut(m, off, idx));
+    } else {
+      return xaBeX64DssSlotBits(tail(ks), gcFloor, safeSlotMin, pinM, idx, m);
+    }
+  }
+}
+
+/** Bitmask of tracked slots in `sm` overlapping `[off .. off + n - 8]`. */
+// local
+/** @param {bigint} acc @returns {bigint} */
+function xaBeX64DssSpanMask(off, n, sm, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    const b = (sm.get(off) ?? null);
+    return xaBeX64DssSpanMask(al_wrap((off + 8n)), al_wrap((n - 8n)), sm, ((b === null) ? acc : (acc | al_wrap((1n << (b & 63n))))));
+  }
+}
+
+/** Bitmask of tracked spill slots READ by instruction `ins` (0 for non-rbp/non-read ops, -1 for `op 60` indirect jmp). */
+// local
+/** @returns {bigint} */
+function xaBeX64DssInsReadMask(ins, sm) {
+  const op = head(ins);
+  switch (op) {
+    case 2n:
+    case 38n:
+    case 135n:
+    case 143n:
+    case 245n:
+    case 95n:
+    case 114n:
+    {
+      if ((nth(2n, ins) === 5n)) {
+        const b = (sm.get(nth(3n, ins)) ?? null);
+        if ((b === null)) {
+          return 0n;
+        } else {
+          return al_wrap((1n << (b & 63n)));
+        }
+      } else {
+        return 0n;
+      }
+    }
+    case 81n:
+    case 97n:
+    case 111n:
+    case 126n:
+    case 134n:
+    case 171n:
+    {
+      if ((nth(2n, ins) === 5n)) {
+        return xaBeX64DssSpanMask(nth(3n, ins), 16n, sm, 0n);
+      } else {
+        return 0n;
+      }
+    }
+    case 106n:
+    case 121n:
+    case 127n:
+    {
+      if ((nth(2n, ins) === 5n)) {
+        return xaBeX64DssSpanMask(nth(3n, ins), 32n, sm, 0n);
+      } else {
+        return 0n;
+      }
+    }
+    case 98n:
+    case 151n:
+    {
+      if ((nth(1n, ins) === 5n)) {
+        return xaBeX64DssSpanMask(nth(2n, ins), 16n, sm, 0n);
+      } else {
+        return 0n;
+      }
+    }
+    case 107n:
+    case 122n:
+    case 128n:
+    {
+      if ((nth(1n, ins) === 5n)) {
+        return xaBeX64DssSpanMask(nth(2n, ins), 32n, sm, 0n);
+      } else {
+        return 0n;
+      }
+    }
+    case 39n:
+    case 136n:
+    case 144n:
+    case 96n:
+    case 115n:
+    {
+      if ((nth(1n, ins) === 5n)) {
+        const b = (sm.get(nth(2n, ins)) ?? null);
+        if ((b === null)) {
+          return 0n;
+        } else {
+          return al_wrap((1n << (b & 63n)));
+        }
+      } else {
+        return 0n;
+      }
+    }
+    case 60n:
+    {
+      return -1n;
+    }
+    default:
+    {
+      return 0n;
+    }
+  }
+}
+
+/** Tracked spill-slot bit WRITTEN (killed) by `(3|142 5 off ...)`, or -1. */
+// local
+/** @returns {bigint} */
+function xaBeX64DssInsKillBit(ins, sm) {
+  const op = head(ins);
+  if ((((op === 3n) || (op === 142n)) && (nth(1n, ins) === 5n))) {
+    const b = (sm.get(nth(2n, ins)) ?? null);
+    if ((b === null)) {
+      return -1n;
+    } else {
+      return b;
+    }
+  } else {
+    return -1n;
+  }
+}
+
+/** Split flat MIR `xs` into basic blocks `(vec rev-insts succ-lbls fall-p)` and map `lbl -> bid`. */
+// local
+/** @param {bigint} bid */
+function xaBeX64DssSplit(xs, bid, curRev, lblM, blks) {
+  if ((xs === null)) {
+    const blks1 = ((curRev === null) ? blks : cons([curRev, null, null], blks));
+    return cons(xaAirListToVec(reverse(blks1)), lblM);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if ((op === 0n)) {
+      const blks1 = ((curRev === null) ? blks : cons([curRev, null, true], blks));
+      const nbid = ((curRev === null) ? bid : al_wrap((bid + 1n)));
+      return xaBeX64DssSplit(r1, nbid, [ins], mapPut(lblM, nth(1n, ins), nbid), blks1);
+    } else if (((op === 5n) || (op === 6n))) {
+      return xaBeX64DssSplit(r1, al_wrap((bid + 1n)), null, lblM, cons([cons(ins, curRev), [nth(2n, ins)], true], blks));
+    } else if (((op === 7n) || (op === 8n))) {
+      return xaBeX64DssSplit(r1, al_wrap((bid + 1n)), null, lblM, cons([cons(ins, curRev), [nth(1n, ins)], null], blks));
+    } else if (((op === 21n) || (op === 60n))) {
+      return xaBeX64DssSplit(r1, al_wrap((bid + 1n)), null, lblM, cons([cons(ins, curRev), null, null], blks));
+    } else {
+      return xaBeX64DssSplit(r1, bid, cons(ins, curRev), lblM, blks);
+    }
+  }
+}
+
+/** Summarize reversed block instructions into `(cons use-mask kill-mask)` (`all-m` on indirect jmp `op 60`). */
+// local
+/** @param {bigint} allM @param {bigint} u @param {bigint} k */
+function xaBeX64DssBlkUk(rins, sm, allM, u, k) {
+  if ((rins === null)) {
+    return cons(u, k);
+  } else {
+    const ins = head(rins);
+    const rm = xaBeX64DssInsReadMask(ins, sm);
+    const kb = xaBeX64DssInsKillBit(ins, sm);
+    if ((rm < 0n)) {
+      return xaBeX64DssBlkUk(tail(rins), sm, allM, allM, 0n);
+    } else if ((kb >= 0n)) {
+      const bm = al_wrap((1n << (kb & 63n)));
+      return xaBeX64DssBlkUk(tail(rins), sm, allM, (u & (allM ^ bm)), (k | bm));
+    } else if ((!(rm === 0n))) {
+      return xaBeX64DssBlkUk(tail(rins), sm, allM, (u | rm), (k & (allM ^ rm)));
+    } else {
+      return xaBeX64DssBlkUk(tail(rins), sm, allM, u, k);
+    }
+  }
+}
+
+/** Compute block summary vector `#(use kill succ-bids)` for every block `0..nb-1`. */
+// local
+/** @param {readonly unknown[]} blks @param {bigint} b @param {bigint} nb @param {bigint} allM */
+function xaBeX64DssPrep(blks, b, nb, lblM, sm, allM, acc) {
+  if ((b >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const bk = al_vec_ref(blks, b);
+    const uk = xaBeX64DssBlkUk(al_vec_ref(bk, 0n), sm, allM, 0n, 0n);
+    const sb0 = ((al_truthy(al_vec_ref(bk, 2n)) && (al_wrap((b + 1n)) < nb)) ? [al_wrap((b + 1n))] : null);
+    const sbs = xaBeX64DssMapSuccs(al_vec_ref(bk, 1n), lblM, sb0);
+    return xaBeX64DssPrep(blks, al_wrap((b + 1n)), nb, lblM, sm, allM, cons([head(uk), tail(uk), sbs], acc));
+  }
+}
+
+// local
+function xaBeX64DssMapSuccs(lbls, lblM, acc) {
+  if ((lbls === null)) {
+    return acc;
+  } else {
+    const id = (lblM.get(head(lbls)) ?? null);
+    return xaBeX64DssMapSuccs(tail(lbls), lblM, ((id === null) ? acc : cons(id, acc)));
+  }
+}
+
+/** Union live-in masks of successor block ids `sbs`. */
+// local
+/** @param {bigint} acc @returns {bigint} */
+function xaBeX64DssSuccLive(sbs, lin, acc) {
+  if ((sbs === null)) {
+    return acc;
+  } else {
+    return xaBeX64DssSuccLive(tail(sbs), lin, (acc | al_vec_ref(lin, head(sbs))));
+  }
+}
+
+/** One backward liveness sweep over `nb-1..0`; returns `(cons lin chg)`. */
+// local
+/** @param {readonly unknown[]} sum_2 @param {bigint} b @param {bigint} allM */
+function xaBeX64DssFpSweep(sum_2, b, allM, lin, chg) {
+  if ((b < 0n)) {
+    return cons(lin, chg);
+  } else {
+    const sb = al_vec_ref(sum_2, b);
+    const lo = xaBeX64DssSuccLive(al_vec_ref(sb, 2n), lin, 0n);
+    const nv = (al_vec_ref(sb, 0n) | (lo & (allM ^ al_vec_ref(sb, 1n))));
+    const ov = al_vec_ref(lin, b);
+    if ((nv === ov)) {
+      return xaBeX64DssFpSweep(sum_2, al_wrap((b - 1n)), allM, lin, chg);
+    } else {
+      return xaBeX64DssFpSweep(sum_2, al_wrap((b - 1n)), allM, i64VecSet(lin, b, nv), true);
+    }
+  }
+}
+
+/** Fail closed (`nil`) if backward liveness has not converged within `rounds` iterations. */
+// local
+/** @param {readonly unknown[]} sum_2 @param {bigint} nb @param {bigint} allM @param {bigint} rounds */
+function xaBeX64DssFp(sum_2, nb, allM, rounds, lin) {
+  if ((rounds <= 0n)) {
+    return null;
+  } else {
+    const r = xaBeX64DssFpSweep(sum_2, al_wrap((nb - 1n)), allM, lin, null);
+    if (al_truthy(tail(r))) {
+      return xaBeX64DssFp(sum_2, nb, allM, al_wrap((rounds - 1n)), head(r));
+    } else {
+      return head(r);
+    }
+  }
+}
+
+/** Filter one block backward using exact `live` bitmask; returns `(cons fwd-insts chg)`. */
+// local
+/** @param {bigint} allM @param {bigint} live */
+function xaBeX64DssFiltBlk(rins, sm, allM, live, acc, chg) {
+  if ((rins === null)) {
+    return cons(acc, chg);
+  } else {
+    const ins = head(rins);
+    const rm = xaBeX64DssInsReadMask(ins, sm);
+    const kb = xaBeX64DssInsKillBit(ins, sm);
+    if ((rm < 0n)) {
+      return xaBeX64DssFiltBlk(tail(rins), sm, allM, allM, cons(ins, acc), chg);
+    } else if ((kb >= 0n)) {
+      const bm = al_wrap((1n << (kb & 63n)));
+      if (((live & bm) === 0n)) {
+        return xaBeX64DssFiltBlk(tail(rins), sm, allM, live, acc, true);
+      } else {
+        return xaBeX64DssFiltBlk(tail(rins), sm, allM, (live & (allM ^ bm)), cons(ins, acc), chg);
+      }
+    } else if ((!(rm === 0n))) {
+      return xaBeX64DssFiltBlk(tail(rins), sm, allM, (live | rm), cons(ins, acc), chg);
+    } else {
+      return xaBeX64DssFiltBlk(tail(rins), sm, allM, live, cons(ins, acc), chg);
+    }
+  }
+}
+
+// local
+/** @param {readonly unknown[]} blks @param {readonly unknown[]} sum_2 @param {bigint} b @param {bigint} allM */
+function xaBeX64DssRebuild(blks, sum_2, b, sm, allM, lin, acc, chg) {
+  if ((b < 0n)) {
+    return cons(acc, chg);
+  } else {
+    const lo = xaBeX64DssSuccLive(al_vec_ref(al_vec_ref(sum_2, b), 2n), lin, 0n);
+    const r = xaBeX64DssFiltBlk(al_vec_ref(al_vec_ref(blks, b), 0n), sm, allM, lo, acc, chg);
+    return xaBeX64DssRebuild(blks, sum_2, al_wrap((b - 1n)), sm, allM, lin, head(r), tail(r));
+  }
+}
+
+/** Run cross-block backward spill-slot DSE when <= 60 tracked slots exist, else fall back to intra-block DSE. */
+// local
+function xaBeX64DssCfg(ir, gcFloor, safeSlotMin, usedM, pinM) {
+  const sb = xaBeX64DssSlotBits(mapKeys(usedM), gcFloor, safeSlotMin, pinM, 0n, new Map());
+  const k = head(sb);
+  const sm = tail(sb);
+  if ((k <= 0n)) {
+    const r = xaBeX64DssIntraRev(reverse(ir), gcFloor, safeSlotMin, pinM, new Map(), null, null);
+    if (al_truthy(tail(r))) {
+      return head(r);
+    } else {
+      return ir;
+    }
+  } else {
+    const allM = al_wrap((al_wrap((1n << (k & 63n))) - 1n));
+    const sp = xaBeX64DssSplit(ir, 0n, null, new Map(), null);
+    const blks = head(sp);
+    const lblM = tail(sp);
+    const nb = al_len(blks);
+    const sum_2 = xaBeX64DssPrep(blks, 0n, nb, lblM, sm, allM, null);
+    const lin = xaBeX64DssFp(sum_2, nb, allM, 32n, new Array(al_idx(nb)).fill(0n));
+    if ((lin === null)) {
+      const r = xaBeX64DssIntraRev(reverse(ir), gcFloor, safeSlotMin, pinM, new Map(), null, null);
+      if (al_truthy(tail(r))) {
+        return head(r);
+      } else {
+        return ir;
+      }
+    } else {
+      const res = xaBeX64DssRebuild(blks, sum_2, al_wrap((nb - 1n)), sm, allM, lin, null, null);
+      if (al_truthy(tail(res))) {
+        return head(res);
+      } else {
+        return ir;
+      }
+    }
+  }
+}
+
+/**
+ * Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
+ * globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 60 spill slots).
+ */
 function xaBeX64DeadSlotStores(ir, fr, safeSlotMin, hasFpGetP) {
   const gcFloor = (al_truthy(xaBeX64FrCountedP(fr)) ? al_wrap((-8n - al_wrap((8n * xaBeX64FrNTot(fr))))) : -8n);
   if ((al_truthy(hasFpGetP) ||
@@ -885,11 +1366,16 @@ function xaBeX64DeadSlotStores(ir, fr, safeSlotMin, hasFpGetP) {
     return ir;
   } else {
     const usedM = xaBeX64DssScanEx(ir, gcFloor, safeSlotMin, new Map());
-    if ((al_eq(usedM, sym("bail")) ||
-      (!(al_truthy(xaBeX64DssAnyDeadP(ir, gcFloor, safeSlotMin, usedM)))))) {
+    if (al_eq(usedM, sym("bail"))) {
       return ir;
     } else {
-      return xaBeX64DssFilter(ir, gcFloor, safeSlotMin, usedM, null);
+      const ir1 = (
+        al_truthy(xaBeX64DssAnyDeadP(ir, gcFloor, safeSlotMin, usedM))
+          ? xaBeX64DssFilter(ir, gcFloor, safeSlotMin, usedM, null)
+          : ir
+      );
+      const pinM = xaBeX64DssPinScan(ir1, new Map());
+      return xaBeX64DssCfg(ir1, gcFloor, safeSlotMin, usedM, pinM);
     }
   }
 }
@@ -3452,10 +3938,12 @@ function xaBeX64PpFlagsDeadP(xs, fuel) {
       (op === 191n) ||
       (op === 135n) ||
       (op === 136n) ||
+      (op === 137n) ||
       (op === 142n) ||
       (op === 143n) ||
       (op === 144n) ||
       (op === 148n) ||
+      (op === 183n) ||
       (op === 187n) ||
       (op === 188n) ||
       (op === 245n) ||

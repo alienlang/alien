@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1371,13 +1371,15 @@ func xaTrefSpecParts(g any, effenv any) any {
 }
 
 // Substitutes determined effects inside a body's type positions only: lambda headers (parameter types, result
-// type and effect clause) and typed `let` / `let*` binders. Expressions are walked but never rewritten, so a
-// variable that happens to be spelled `!e` keeps its name.
+// type and effect clause), `pack-dyn` specs, and typed `let`/`let*`/`par-let`/`bind`/`mv-let` binders.
+// Expressions are walked but never rewritten, so a variable that happens to be spelled `!e` keeps its name.
 func xaTrefSubstBody(x any, sigma any) any {
 	if ((sigma == nil) || (pairp(x) == nil)) {
 		return x
 	} else if alTruthy(xaTrdynHeadP(x, "quote")) {
 		return x
+	} else if (alTruthy(xaTrdynHeadP(x, "pack-dyn")) && pairp(alTail(x)) && alTruthy(xaProperListP(x))) {
+		return alCons(alHead(x), alCons(xaTrefSubst(nth(1, x), sigma), xaTrefSubstBodyElems(alTail(alTail(x)), sigma, nil)))
 	} else if (alTruthy(xaTrdynHeadP(x, "lambda")) && pairp(alTail(x)) && alTruthy(xaProperListP(x))) {
 		body := nth(4, xaParseLambdaHdr(alTail(x)))
 		nh := (xaListLen(x) - xaListLen(body))
@@ -1385,12 +1387,32 @@ func xaTrefSubstBody(x any, sigma any) any {
 			xaAppendFast(xaTrefSubst(xaTrefTake(x, nh, nil), sigma), xaTrefSubstBodyElems(body, sigma, nil)),
 			nil,
 		)
-	} else if ((alTruthy(xaTrdynHeadP(x, "let")) || alTruthy(xaTrdynHeadP(x, "let*"))) &&
+	} else if ((alTruthy(xaTrdynHeadP(x, "let")) ||
+			alTruthy(xaTrdynHeadP(x, "let*")) ||
+			alTruthy(xaTrdynHeadP(x, "par-let"))) &&
 		pairp(alTail(x)) &&
 		alTruthy(xaProperListP(nth(1, x)))) {
 		return alCons(alHead(x), alCons(xaTrefSubstBnds(nth(1, x), sigma, nil), xaTrefSubstBodyElems(alTail(alTail(x)), sigma, nil)))
+	} else if ((alTruthy(xaTrdynHeadP(x, "bind")) || alTruthy(xaTrdynHeadP(x, "mv-let"))) &&
+		pairp(alTail(x)) &&
+		alTruthy(xaProperListP(nth(1, x)))) {
+		return alCons(alHead(x), alCons(xaTrefSubstParams(nth(1, x), sigma, nil), xaTrefSubstBodyElems(alTail(alTail(x)), sigma, nil)))
 	} else {
 		return xaTrefSubstBodyElems(x, sigma, nil)
+	}
+}
+
+// Typed `bind` / `mv-let` parameter entries `(name T ...)` with `T` substituted and refinement predicates walked.
+func xaTrefSubstParams(ps any, sigma any, acc any) any {
+	if (pairp(ps) == nil) {
+		return xaRevPrepend(acc, ps)
+	} else {
+		p := alHead(ps)
+		return xaTrefSubstParams(
+			alTail(ps),
+			sigma,
+			alCons(func() any { if (pairp(p) && pairp(alTail(p))) { return alCons(alHead(p), alCons(xaTrefSubst(nth(1, p), sigma), xaTrefSubstBodyElems(alTail(alTail(p)), sigma, nil))) }; return p }(), acc),
+		)
 	}
 }
 

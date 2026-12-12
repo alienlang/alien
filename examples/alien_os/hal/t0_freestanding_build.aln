@@ -1,0 +1,1071 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/hal/t0_freestanding_build.aln -- Freestanding bare-metal T0 HW-HAL builder and auditor.
+;;;
+;;; Builds, MIR-verifies, links, and mechanically audits bare-metal T0 (embedded-min) ELF64 images
+;;; for both x86-64-none and aarch64-none (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3.1 and 10):
+;;;   - .text <= 24 KiB, .rodata + .data + .bss <= 8 KiB, static stack <= 4 KiB
+;;;   - 0 undefined symbols (nm -u == 0), 0 DYNAMIC/INTERP headers, 0 forbidden T0-excluded symbols
+;;;   - Strict positive allowlist over every FUNC symbol in .symtab + expanded denylist
+;;;   - 100% MIR verified (--strict-unpriv for unpriv leaves; --allow-priv-isa for D4a priv leaves)
+;;;   - Byte-for-byte SHA-256 provenance from linked .text back to --emit-symmap manifests.
+;;; Usage: examples/alien_os/hal/t0_freestanding_build.aln [--json] [--out-dir DIR] [--require-a64] [--require-tools]
+;;;        examples/alien_os/hal/t0_freestanding_build.aln --audit-elf ELF --arch x64|a64
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import os_hal_leaf :as hl)
+
+;; ---------------------------------------------------------------------------
+;; 1. Constants & Path / Tool Discovery
+;; ---------------------------------------------------------------------------
+
+;; T0 Section 10 maximum linked .text footprint in bytes (24 KiB).
+(def- T0-TEXT-MAX () -> i64 24576)
+;; T0 Section 10 maximum linked .rodata + .data + .bss footprint in bytes (8 KiB).
+(def- T0-DATA-MAX () -> i64 8192)
+;; T0 Section 10 maximum worst-case static stack depth in bytes (4 KiB).
+(def- T0-STACK-MAX () -> i64 4096)
+;; Anti-stub minimum .text size in bytes to refuse stripped or empty builds.
+(def- T0-TEXT-MIN () -> i64 2000)
+;; Minimum global leaf function count expected in the linked T0 image.
+(def- T0-MIN-LEAVES () -> i64 60)
+
+;; Return a non-empty environment variable value or fallback.
+(def- env-or ((k str) (fb str)) -> str !exec
+  (let ((v (sh/getenv k)))
+    (if (and (stringp v) (fx> (len v) 0)) v fb)))
+
+;; Locate an objdump capable of disassembling AArch64 (prefers aarch64-linux-gnu-objdump, /usr/local/bin/objdump).
+(def- find-a64-objdump () -> str (!fs-ro !exec)
+  (let ((c1 (find-tool "aarch64-linux-gnu-objdump")))
+    (cond
+      ((fx> (len c1) 0) c1)
+      ((sh/exists-p "/usr/local/bin/objdump") "/usr/local/bin/objdump")
+      (t (find-tool "objdump")))))
+
+;; Locate a host executable via PATH or $HOME/.local/bin.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((p (sh/which name)))
+    (if (and (stringp p) (fx> (len p) 0))
+      p
+      (let* ((home (env-or "HOME" ""))
+             (cand (if (fx> (len home) 0) (cat home "/.local/bin/" name) "")))
+        (if (and (fx> (len cand) 0) (sh/exists-p cand)) cand "")))))
+
+;; Compute lowercase SHA-256 hex digest of a file on disk.
+(def- file-sha256 ((path str)) -> str !fs-ro
+  (s/bytes-to-hex (sha256 (read-file path))))
+
+;; Parse an unsigned decimal integer string, returning -1 on invalid input.
+(def- parse-dec-loop ((st str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte st i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-dec-loop st (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        -1))))
+
+;; Parse an unsigned hexadecimal integer string (without 0x prefix), returning -1 on invalid input.
+(def- parse-hex-loop ((st str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((c (byte st i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t -1))))
+      (if (fx< d 0) -1 (parse-hex-loop st (fx+ i 1) n (fx+ (fx* acc 16) d))))))
+
+;; Parse a non-negative integer literal (0x... hex or decimal), returning -1 on error.
+(def- parse-imm ((tok str)) -> i64
+  (let ((t1 (s/trim tok)))
+    (cond
+      ((fx= (len t1) 0) -1)
+      ((or (s/starts-with t1 "0x") (s/starts-with t1 "0X"))
+       (if (fx<= (len t1) 2) -1 (parse-hex-loop t1 2 (len t1) 0)))
+      (t (parse-dec-loop t1 0 (len t1) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Source Emission & MIR Verification
+;; ---------------------------------------------------------------------------
+
+;; Serialize a list of quoted Typed Alien-S S-expression forms into newline-delimited source.
+(def- forms-to-src-loop ((xs list) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (forms-to-src-loop (cdr xs) (strbuf-push-str! sb (cat (str (car xs)) "\n")))))
+
+;; Convert a list of quoted Typed Alien-S forms to a source string.
+(def- forms-to-src ((xs list)) -> str
+  (forms-to-src-loop xs (strbuf-new 8192)))
+
+;; Tail-recursive helper scanning whitespace tokens for mir_fns=<N>.
+(def- parse-mir-fns-loop ((ts (list str))) -> i64
+  (cond
+    ((null ts) -1)
+    ((s/starts-with (car ts) "mir_fns=")
+     (parse-imm (sub (car ts) 8 (len (car ts)))))
+    (t (parse-mir-fns-loop (cdr ts)))))
+
+;; Parse mir_fns=<N> from alien-ir-verify stdout, returning -1 if missing or malformed.
+(def- parse-mir-fns ((out str)) -> i64
+  (parse-mir-fns-loop (s/split-ws out)))
+
+;; Compile one Typed Alien-S source file for freestanding target tgt and verify its post-RA MIR.
+;; Returns (vec ok err-msg mir-fns) and writes out-bin, out-symmap, and out-mir.
+(def- compile-and-verify-blob ((alien-bin str) (irv-bin str) (tgt str) (src-path str)
+                               (out-bin str) (out-sym str) (out-mir str) (allow-priv bool)) -> (vec any) (!fs !exec)
+  (let* ((base-argv (list alien-bin "--target" tgt "-O2" "--leaf-align" "16"
+                          "--file" src-path "--out-bin" out-bin
+                          "--emit-symmap" out-sym "--emit-mir" out-mir "--verify-ir"))
+         (argv (if allow-priv (append base-argv (list "--allow-priv-isa")) base-argv))
+         (r (sh/exec-timeout 60 nil argv "")))
+    (if (not (fx= (at r 0) 0))
+      (vec nil (cat "compile failed (" tgt "): " (at r 1) " " (at r 2)) 0)
+      (let* ((vargv0 (list irv-bin "--target" tgt "--strict-unpriv" "--air-file" out-mir))
+             (vargv (if allow-priv (append vargv0 (list "--allow-priv-isa")) vargv0))
+             (vr (sh/exec-timeout 30 nil vargv ""))
+             (mfns (parse-mir-fns (at vr 1))))
+        (cond
+          ((or (not (fx= (at vr 0) 0)) (fx<= mfns 0))
+           (vec nil (cat "alien-ir-verify failed (" tgt "): " (at vr 1) " " (at vr 2)) 0))
+          (allow-priv
+           (let ((nr (sh/exec-timeout 30 nil vargv0 "")))
+             (if (fx= (at nr 0) 0)
+               (vec nil (cat "priv MIR unexpectedly passed --strict-unpriv (" tgt ")") 0)
+               (vec t "" mfns))))
+          (t (vec t "" mfns)))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Assembly Wrapper & Bare-Metal Linker Script Generation
+;; ---------------------------------------------------------------------------
+
+;; Convert a vector to a list preserving element order.
+(def- v2l-loop ((v vec) (i i64) (acc list)) -> list
+  (if (fx< i 0) acc (v2l-loop v (fx- i 1) (cons (at v i) acc))))
+
+;; Convert a vector to a list.
+(def- v2l ((v vec)) -> list
+  (v2l-loop v (fx- (len v) 1) nil))
+
+;; Return true iff objdump binary supports AArch64 disassembly.
+(def- objdump-supports-a64-p ((od str)) -> bool (!fs-ro !exec)
+  (if (fx= (len od) 0)
+    nil
+    (let ((r (sh/exec-timeout 10 nil (list od "-i") "")))
+      (and (fx= (at r 0) 0) (s/contains (at r 1) "aarch64")))))
+
+;; Drop any top-level (def <name> ...) form matching nm from a Typed Alien-S form list.
+(def- drop-def-by-name ((xs list) (nm str)) -> list
+  (cond
+    ((null xs) nil)
+    ((and (pairp (car xs)) (pairp (cdr (car xs)))
+          (equal (str (car (cdr (car xs)))) nm))
+     (drop-def-by-name (cdr xs) nm))
+    (t (cons (car xs) (drop-def-by-name (cdr xs) nm)))))
+
+;; Build a map of symbol names from a symmap JSON leaves array.
+(def- symmap-name-set-loop ((leaves list) (m (map str bool))) -> (map str bool)
+  (if (null leaves)
+    m
+    (let* ((lf (car leaves))
+           (nm (map-get-or lf "symbol" "")))
+      (symmap-name-set-loop (cdr leaves) (put m nm t)))))
+
+;; Append symbol directives for every leaf in leaves relative to blob-lbl.
+;; Fails closed by returning (cons "" nil) if any leaf collides with skip-set.
+(def- emit-blob-syms-loop ((leaves list) (blob-lbl str) (skip-set (map str bool))
+                           (sb !strbuf) (gnames (list str))) -> (pair str (list str))
+  (if (null leaves)
+    (cons (strbuf-to-str sb) (reverse gnames))
+    (let* ((lf (car leaves))
+           (nm (map-get-or lf "symbol" ""))
+           (off (map-get-or lf "offset" 0))
+           (sz (map-get-or lf "size" 0)))
+      (if (map-get-or skip-set nm nil)
+        (cons "" nil)
+        (let ((line (cat ".globl " nm "\n"
+                         ".type " nm ", %function\n"
+                         ".set " nm ", " blob-lbl " + " (str off) "\n"
+                         ".size " nm ", " (str sz) "\n")))
+          (emit-blob-syms-loop (cdr leaves) blob-lbl skip-set
+            (strbuf-push-str! sb line) (cons nm gnames)))))))
+
+;; Append .quad entries for every global T0 leaf symbol into the dispatch table.
+(def- emit-dispatch-quads ((names (list str)) (sb !strbuf)) -> str
+  (if (null names)
+    (strbuf-to-str sb)
+    (emit-dispatch-quads (cdr names) (strbuf-push-str! sb (cat "  .quad " (car names) "\n")))))
+
+;; Generate the freestanding assembly wrapper embedding both verified .bin blobs and _start.
+;; On AArch64, emits explicit $x mapping symbols right before .incbin so objdump disassembles code.
+(def- gen-t0-asm ((arch str) (unpriv-bin str) (unpriv-leaves list)
+                  (priv-bin str) (priv-leaves list)) -> (pair str i64)
+  (let* ((u-set (symmap-name-set-loop unpriv-leaves (map)))
+         (u-res (emit-blob-syms-loop unpriv-leaves "t0_unpriv_blob_start" (map) (strbuf-new 4096) nil))
+         (p-res (emit-blob-syms-loop priv-leaves "t0_priv_blob_start" u-set (strbuf-new 2048) nil))
+         (all-globals (append (cdr u-res) (cdr p-res)))
+         (is-a64 (equal arch "a64"))
+         (balign (if is-a64 ".balign 4\n" ".p2align 4\n"))
+         (u-map (if is-a64 "$x.t0_unpriv:\n" ""))
+         (p-map (if is-a64 "$x.t0_priv:\n" ""))
+         (start-body (if is-a64
+                       "  adrp x0, t0_hal_dispatch_table\n  add x0, x0, :lo12:t0_hal_dispatch_table\n  ldr x0, [x0]\n  ret\n"
+                       "  lea t0_hal_dispatch_table(%rip), %rax\n  mov (%rax), %rax\n  ret\n"))
+         (asm (if (and (fx> (len priv-leaves) 0) (fx= (len (car p-res)) 0))
+                ""
+                (cat ".section .text.t0_unpriv,\"ax\",%progbits\n"
+                     balign
+                     ".globl t0_unpriv_blob_start\n"
+                     u-map
+                     "t0_unpriv_blob_start:\n"
+                     "  .incbin \"" unpriv-bin "\"\n"
+                     ".globl t0_unpriv_blob_end\n"
+                     "t0_unpriv_blob_end:\n"
+                     (car u-res)
+                     ".section .text.t0_priv,\"ax\",%progbits\n"
+                     balign
+                     ".globl t0_priv_blob_start\n"
+                     p-map
+                     "t0_priv_blob_start:\n"
+                     "  .incbin \"" priv-bin "\"\n"
+                     ".globl t0_priv_blob_end\n"
+                     "t0_priv_blob_end:\n"
+                     (car p-res)
+                     ".section .text._start,\"ax\",%progbits\n"
+                     balign
+                     ".globl _start\n"
+                     ".type _start, %function\n"
+                     "_start:\n"
+                     start-body
+                     ".size _start, . - _start\n"
+                     ".section .rodata.t0_dispatch,\"a\",%progbits\n"
+                     ".p2align 3\n"
+                     ".globl t0_hal_dispatch_table\n"
+                     "t0_hal_dispatch_table:\n"
+                     (emit-dispatch-quads all-globals (strbuf-new 2048))))))
+    (cons asm (length all-globals))))
+
+;; Return the bare-metal T0 linker script with 4 KiB pages and strict section placement.
+(def- t0-linker-script () -> str
+  (cat "ENTRY(_start)\n"
+       "SECTIONS {\n"
+       "  . = 0x200000;\n"
+       "  .text : ALIGN(16) { *(.text._start) *(.text.t0_unpriv) *(.text.t0_priv) *(.text.t0_hal) *(.text .text.*) }\n"
+       "  .rodata : ALIGN(16) { *(.rodata.t0_dispatch) *(.rodata .rodata.*) }\n"
+       "  .data : ALIGN(16) { *(.data .data.*) }\n"
+       "  .bss : ALIGN(16) { *(.bss .bss.* COMMON) }\n"
+       "  /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.ARM.*) }\n"
+       "}\n"))
+
+;; ---------------------------------------------------------------------------
+;; 4. ELF Section, Symbol & Forbidden-Symbol Auditors
+;; ---------------------------------------------------------------------------
+
+;; Parse section [name -> (vec addr off size)] and total SHF_ALLOC bytes from `readelf -SW` output.
+(def- parse-readelf-sections-loop ((lines (list str)) (m (map str (vec i64))) (alloc-sum i64)) -> (pair (map str (vec i64)) i64)
+  (if (null lines)
+    (cons m alloc-sum)
+    (let* ((ln (s/trim (car lines)))
+           (rb (string-find ln "]" 0)))
+      (if (or (fx< rb 0) (not (s/starts-with ln "[")))
+        (parse-readelf-sections-loop (cdr lines) m alloc-sum)
+        (let* ((rest (s/split-ws (sub ln (fx+ rb 1) (len ln)))))
+          (if (fx< (length rest) 5)
+            (parse-readelf-sections-loop (cdr lines) m alloc-sum)
+            (let* ((nm (nth 0 rest))
+                   (addr (parse-hex-loop (nth 2 rest) 0 (len (nth 2 rest)) 0))
+                   (off (parse-hex-loop (nth 3 rest) 0 (len (nth 3 rest)) 0))
+                   (sz (parse-hex-loop (nth 4 rest) 0 (len (nth 4 rest)) 0))
+                   (is-alloc (and (fx>= (length rest) 10) (s/contains (nth 6 rest) "A")))
+                   (alloc1 (if (and is-alloc (fx>= sz 0)) (fx+ alloc-sum sz) alloc-sum)))
+              (if (and (s/starts-with nm ".") (fx>= addr 0) (fx>= off 0) (fx>= sz 0))
+                (parse-readelf-sections-loop (cdr lines) (put m nm (vec addr off sz)) alloc1)
+                (parse-readelf-sections-loop (cdr lines) m alloc1)))))))))
+
+;; Strip '_', '-' and '.' separators from a lowercased symbol for normalized denylist matching.
+(def- norm-sym ((sym str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all (string-downcase sym) "_" "") "-" "") "." ""))
+
+;; Check whether a symbol name matches any forbidden T0-excluded subsystem pattern.
+(def- sym-forbidden-p ((sym str)) -> bool
+  (let ((lo (string-downcase sym))
+        (ns (norm-sym sym)))
+    (or (and (s/contains ns "flash")
+             (or (s/contains ns "erase") (s/contains ns "prog") (s/contains ns "write")
+                 (s/contains ns "wr") (s/contains ns "mut") (s/contains ns "unlock")
+                 (s/contains ns "wren")))
+        (and (or (s/contains ns "spinor") (s/contains ns "spinand"))
+             (or (s/contains ns "prog") (s/contains ns "erase") (s/contains ns "write")
+                 (s/contains ns "wr") (s/contains ns "mut") (s/contains ns "unlock")
+                 (s/contains ns "wren")))
+        (s/contains lo "i2c")
+        (s/contains lo "dma_eng")
+        (s/contains lo "rng")
+        (s/contains lo "time_auth")
+        (s/contains lo "fdt")
+        (s/contains lo "acpi")
+        (s/contains lo "pci")
+        (s/contains lo "iommu")
+        (s/contains lo "gic")
+        (s/contains lo "nvme")
+        (s/contains lo "xhci")
+        (s/contains lo "hid")
+        (s/contains lo "input")
+        (s/contains lo "tpm")
+        (s/contains lo "otp")
+        (s/contains lo "sensor")
+        (s/contains lo "sim_")
+        (s/contains lo "crypto")
+        (s/contains lo "tls")
+        (s/contains lo "browser")
+        (s/contains lo "touch"))))
+
+;; Parse `readelf -sW` output into (vec sym-addr-map func-count forbidden-list all-func-names).
+(def- parse-readelf-syms-loop ((lines (list str)) (addrs (map str i64)) (nfns i64)
+                               (bad (list str)) (all-fns (list str))) -> (vec any)
+  (if (null lines)
+    (vec addrs nfns (reverse bad) (reverse all-fns))
+    (let ((toks (s/split-ws (s/trim (car lines)))))
+      (if (fx< (length toks) 8)
+        (parse-readelf-syms-loop (cdr lines) addrs nfns bad all-fns)
+        (let* ((val-s (nth 1 toks))
+               (typ (nth 3 toks))
+               (bind (nth 4 toks))
+               (ndx (nth 6 toks))
+               (nm (nth 7 toks))
+               (val (parse-hex-loop val-s 0 (len val-s) 0))
+               (is-def (not (equal ndx "UND")))
+               (is-any-fn (and is-def (equal typ "FUNC") (fx> (len nm) 0)))
+               (is-fn (and is-any-fn (equal bind "GLOBAL") (not (equal nm "_start"))))
+               (addrs1 (if (and is-def (fx>= val 0) (fx> (len nm) 0)) (put addrs nm val) addrs))
+               (bad1 (if (and (fx> (len nm) 0) (sym-forbidden-p nm)) (cons nm bad) bad))
+               (all1 (if is-any-fn (cons nm all-fns) all-fns)))
+          (parse-readelf-syms-loop (cdr lines) addrs1 (if is-fn (fx+ nfns 1) nfns) bad1 all1))))))
+
+;; Collect any FUNC symbol names not present in allow-set.
+(def- find-outside-allowlist ((fns (list str)) (allow (map str bool)) (acc (list str))) -> (list str)
+  (if (null fns)
+    (reverse acc)
+    (let ((nm (car fns)))
+      (find-outside-allowlist (cdr fns) allow
+        (if (map-get-or allow nm nil) acc (cons nm acc))))))
+
+;; Tail-recursive scan of readelf -lW lines for DYNAMIC or INTERP program headers.
+(def- has-dyn-or-interp-loop ((ls (list str))) -> bool
+  (if (null ls)
+    nil
+    (let ((ts (s/split-ws (s/trim (car ls)))))
+      (if (and (pairp ts) (or (equal (car ts) "DYNAMIC") (equal (car ts) "INTERP")))
+        t
+        (has-dyn-or-interp-loop (cdr ls))))))
+
+;; Check `readelf -lW` output for forbidden DYNAMIC or INTERP program headers.
+(def- has-dyn-or-interp-p ((phdr-out str)) -> bool
+  (has-dyn-or-interp-loop (s/split-lines phdr-out)))
+
+;; ---------------------------------------------------------------------------
+;; 5. Mechanical Static Worst-Case Stack Analyzer (x86-64 & AArch64 objdump -d)
+;; ---------------------------------------------------------------------------
+
+;; Extract the `<target>` symbol name from an objdump call/bl operand string, or "".
+(def- extract-angle-sym ((st str)) -> str
+  (let ((lt (string-find st "<" 0)))
+    (if (fx< lt 0)
+      ""
+      (let ((gt (string-find st ">" (fx+ lt 1))))
+        (if (fx<= gt lt)
+          ""
+          (let* ((raw (sub st (fx+ lt 1) gt))
+                 (pl (string-find raw "+" 0)))
+            (if (fx>= pl 0) (sub raw 0 pl) raw)))))))
+
+;; Strip trailing objdump comment (`# ...` on x64, `// ...` on a64) from an operand string.
+(def- strip-op-comment ((ops str) (arch str)) -> str
+  (if (equal arch "x64")
+    (let ((p1 (string-find ops "#" 0)))
+      (s/trim (if (fx>= p1 0) (sub ops 0 p1) ops)))
+    (let ((p2 (string-find ops "//" 0)))
+      (s/trim (if (fx>= p2 0) (sub ops 0 p2) ops)))))
+
+;; Return the last comma-separated token of ops (AT&T x86-64 destination operand).
+(def- last-comma-tok-loop ((st str) (i i64)) -> str
+  (cond
+    ((fx< i 0) (s/trim st))
+    ((fx= (byte st i) 44) (s/trim (sub st (fx+ i 1) (len st))))
+    (t (last-comma-tok-loop st (fx- i 1)))))
+
+;; Return true iff the AT&T x86-64 operand list writes to %rsp or %esp.
+(def- x64-dest-is-sp-p ((ops str)) -> bool
+  (let* ((clean (strip-op-comment ops "x64"))
+         (dst (last-comma-tok-loop clean (fx- (len clean) 1))))
+    (or (equal dst "%rsp") (equal dst "%esp"))))
+
+;; Return the first comma-separated token of ops (AArch64 destination operand).
+(def- a64-first-operand ((ops str)) -> str
+  (let* ((clean (strip-op-comment ops "a64"))
+         (cm (string-find clean "," 0)))
+    (s/trim (if (fx< cm 0) clean (sub clean 0 cm)))))
+
+;; Return true iff mnem is an unmodelled data/invalid disassembly directive.
+(def- bad-disasm-mnem-p ((mnem str)) -> bool
+  (or (equal mnem ".word") (equal mnem ".inst") (equal mnem ".byte")
+      (equal mnem ".short") (equal mnem ".long") (equal mnem ".quad")
+      (equal mnem "(bad)")))
+
+;; Parse the positive byte magnitude of a negative %rbp/%ebp displacement (e.g. "-0x2000(%rbp" -> 8192),
+;; returning 0 if no negative %rbp displacement is present, or -1 if unparseable.
+(def- x64-neg-rbp-disp ((clean str)) -> i64
+  (let ((d1 (x64-neg-disp-val clean "(%rbp" 0 0))
+        (d2 (x64-neg-disp-val clean "(%ebp" 0 0)))
+    (cond ((or (fx< d1 0) (fx< d2 0)) -1)
+          ((fx> d1 d2) d1)
+          (t d2))))
+
+;; Scan clean for negative displacements before needle and return maximum magnitude (or -1 on error).
+(def- x64-neg-disp-val ((s str) (needle str) (from i64) (best i64)) -> i64
+  (let ((pos (string-find s needle from)))
+    (if (fx< pos 0)
+      best
+      (let ((mpos (x64-minus-pos-before s (fx- pos 1))))
+        (if (fx< mpos 0)
+          (x64-neg-disp-val s needle (fx+ pos 1) best)
+          (let ((v (parse-imm (sub s (fx+ mpos 1) pos))))
+            (if (fx< v 0)
+              -1
+              (x64-neg-disp-val s needle (fx+ pos 1) (if (fx> v best) v best)))))))))
+
+;; Walk backward over hex/dec/x digits before '(' and return index of '-', or -1.
+(def- x64-minus-pos-before ((s str) (i i64)) -> i64
+  (if (fx< i 0)
+    -1
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 45) i)
+        ((or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))
+             (and (fx>= c 65) (fx<= c 70)) (fx= c 120) (fx= c 88))
+         (x64-minus-pos-before s (fx- i 1)))
+        (t -1)))))
+
+;; Return true iff AT&T x86-64 operand list contains a negative displacement off %rsp or %esp (red-zone access).
+(def- x64-neg-sp-ref-p ((clean str)) -> bool
+  (or (x64-neg-disp-before-p clean "(%rsp") (x64-neg-disp-before-p clean "(%esp")))
+
+;; Scan clean for a '-' immediately preceding hex/dec digits before needle (e.g. "-0x2000(%rsp").
+(def- x64-neg-disp-before-p ((s str) (needle str)) -> bool
+  (x64-neg-disp-scan s needle 0))
+
+;; Recursive scan helper for x64-neg-disp-before-p.
+(def- x64-neg-disp-scan ((s str) (needle str) (from i64)) -> bool
+  (let ((pos (string-find s needle from)))
+    (cond
+      ((fx< pos 0) nil)
+      ((x64-has-minus-before s (fx- pos 1)) t)
+      (t (x64-neg-disp-scan s needle (fx+ pos 1))))))
+
+;; Walk backward over hex/dec/x digits before '(' and return true iff preceded by '-'.
+(def- x64-has-minus-before ((s str) (i i64)) -> bool
+  (if (fx< i 0)
+    nil
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 45) t)
+        ((or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))
+             (and (fx>= c 65) (fx<= c 70)) (fx= c 120) (fx= c 88))
+         (x64-has-minus-before s (fx- i 1)))
+        (t nil)))))
+
+;; Return true iff mnem is an x86-64 conditional jump mnemonic (je/jne/jl/jg/ja/jb/js/jns/jcc...).
+(def- x64-cond-jmp-p ((mnem str)) -> bool
+  (and (s/starts-with mnem "j") (not (equal mnem "jmp")) (not (equal mnem "jmpq"))))
+
+;; Return true iff mnem is an AArch64 conditional branch mnemonic (b.eq/b.ne/cbz/cbnz/tbz/tbnz).
+(def- a64-cond-br-p ((mnem str)) -> bool
+  (or (s/starts-with mnem "b.") (equal mnem "cbz") (equal mnem "cbnz")
+      (equal mnem "tbz") (equal mnem "tbnz")))
+
+;; Parse one x86-64 objdump instruction line into (vec ok err-msg delta-bytes callee-or-nil is-tail).
+(def- analyze-x64-insn ((mnem str) (ops str) (cur str)) -> (vec any)
+  (let ((clean (strip-op-comment ops "x64")))
+    (cond
+      ((bad-disasm-mnem-p mnem)
+       (vec nil (cat "disassembly data/bad directive in .text: " mnem " " ops) 0 nil nil))
+      ((or (equal mnem "enter") (equal mnem "enterq"))
+       (vec nil (cat "forbidden x86-64 enter instruction: " mnem " " ops) 0 nil nil))
+      ((x64-neg-sp-ref-p clean)
+       (vec nil (cat "forbidden below-%rsp red-zone access: " mnem " " ops) 0 nil nil))
+      ((s/starts-with mnem "push")
+       (vec t "" 8 nil nil))
+      ((or (s/starts-with mnem "pop") (equal mnem "leave") (equal mnem "leaveq"))
+       (vec t "" 0 nil nil))
+      ((and (or (equal mnem "sub") (equal mnem "subq")) (s/ends-with clean ",%rsp"))
+       (if (not (s/starts-with clean "$"))
+         (vec nil (cat "dynamic x86-64 stack adjustment: " mnem " " ops) 0 nil nil)
+         (let* ((cm (string-find clean "," 0))
+                (imm (parse-imm (sub clean 1 cm))))
+           (if (or (fx< imm 0) (fx>= imm 2147483648))
+             (vec nil (cat "unparseable/negative x86-64 sub imm: " ops) 0 nil nil)
+             (vec t "" imm nil nil)))))
+      ((and (or (equal mnem "add") (equal mnem "addq")) (s/ends-with clean ",%rsp"))
+       (if (not (s/starts-with clean "$"))
+         (vec nil (cat "dynamic x86-64 stack add: " mnem " " ops) 0 nil nil)
+         (let* ((cm (string-find clean "," 0))
+                (imm (parse-imm (sub clean 1 cm))))
+           (if (or (fx< imm 0) (fx>= imm 2147483648))
+             (vec nil (cat "negative/unmodelled x86-64 add imm to %rsp: " ops) 0 nil nil)
+             (vec t "" 0 nil nil)))))
+      ((and (or (equal mnem "mov") (equal mnem "movq")) (equal clean "%rbp,%rsp"))
+       (vec t "" 0 nil nil))
+      ((or (equal mnem "call") (equal mnem "callq"))
+       (if (s/starts-with clean "*")
+         (vec nil (cat "indirect x86-64 call forbidden: " mnem " " ops) 0 nil nil)
+         (let ((tgt (extract-angle-sym ops)))
+           (if (fx= (len tgt) 0)
+             (vec nil (cat "unresolved x86-64 call target: " ops) 0 nil nil)
+             (vec t "" 0 tgt nil)))))
+      ((or (equal mnem "jmp") (equal mnem "jmpq"))
+       (if (s/starts-with clean "*")
+         (vec nil (cat "indirect x86-64 jump forbidden: " mnem " " ops) 0 nil nil)
+         (let ((tgt (extract-angle-sym ops)))
+           (cond
+             ((fx= (len tgt) 0) (vec nil (cat "unresolved x86-64 jump target: " ops) 0 nil nil))
+             ((not (equal tgt cur)) (vec t "" 0 tgt t))
+             (t (vec t "" 0 nil nil))))))
+      ((x64-cond-jmp-p mnem)
+       (let ((tgt (extract-angle-sym ops)))
+         (if (and (fx> (len tgt) 0) (not (equal tgt cur)))
+           (vec t "" 0 tgt t)
+           (vec t "" 0 nil nil))))
+      ((and (x64-dest-is-sp-p ops)
+            (not (or (equal mnem "cmp") (equal mnem "cmpq") (equal mnem "test") (equal mnem "testq"))))
+       (vec nil (cat "unmodelled x86-64 stack write: " mnem " " ops) 0 nil nil))
+      ((and (or (equal mnem "xchg") (equal mnem "xchgq"))
+            (or (s/contains clean "%rsp") (s/contains clean "%esp")))
+       (vec nil (cat "unmodelled x86-64 stack xchg: " mnem " " ops) 0 nil nil))
+      (t (vec t "" 0 nil nil)))))
+
+;; Parse one AArch64 objdump instruction line into (vec ok err-msg delta-bytes callee-or-nil is-tail).
+(def- analyze-a64-insn ((mnem str) (ops str) (cur str)) -> (vec any)
+  (let ((clean (strip-op-comment ops "a64"))
+        (dst (a64-first-operand ops)))
+    (cond
+      ((bad-disasm-mnem-p mnem)
+       (vec nil (cat "disassembly data/bad directive in .text: " mnem " " ops) 0 nil nil))
+      ((and (s/contains clean "[sp, #-") (not (s/contains clean "]!")))
+       (vec nil (cat "forbidden below-sp negative-offset memory access: " mnem " " ops) 0 nil nil))
+      ((and (equal mnem "sub") (s/starts-with clean "sp, sp, "))
+       (let ((arg (s/trim (sub clean 8 (len clean)))))
+         (if (not (s/starts-with arg "#"))
+           (vec nil (cat "dynamic AArch64 stack adjustment: " mnem " " ops) 0 nil nil)
+           (let* ((sp (string-find arg " " 1))
+                  (cm (string-find arg "," 1))
+                  (end (cond ((and (fx>= sp 0) (fx>= cm 0)) (if (fx< sp cm) sp cm))
+                             ((fx>= sp 0) sp)
+                             ((fx>= cm 0) cm)
+                             (t (len arg))))
+                  (imm (parse-imm (sub arg 1 end)))
+                  (rest (if (fx< end (len arg)) (s/trim (sub arg end (len arg))) "")))
+             (cond
+               ((fx< imm 0) (vec nil (cat "unparseable AArch64 sub sp imm: " ops) 0 nil nil))
+               ((s/contains rest "lsl #12") (vec t "" (fxshl imm 12) nil nil))
+               ((s/contains rest "lsl #") (vec nil (cat "unsupported AArch64 sub sp shift: " ops) 0 nil nil))
+               (t (vec t "" imm nil nil)))))))
+      ((and (equal mnem "add") (s/starts-with clean "sp, sp, #"))
+       (let* ((arg (s/trim (sub clean 9 (len clean))))
+              (cm (string-find arg "," 0))
+              (sp (string-find arg " " 0))
+              (end (cond ((and (fx>= sp 0) (fx>= cm 0)) (if (fx< sp cm) sp cm))
+                         ((fx>= sp 0) sp) ((fx>= cm 0) cm) (t (len arg))))
+              (imm (parse-imm (sub arg 0 end))))
+         (if (fx< imm 0)
+           (vec nil (cat "negative/unparseable AArch64 add sp imm: " ops) 0 nil nil)
+           (vec t "" 0 nil nil))))
+      ((and (equal mnem "mov") (equal clean "sp, x29"))
+       (vec t "" 0 nil nil))
+      ((and (or (equal mnem "stp") (equal mnem "str")) (s/contains clean "[sp, #-") (s/contains clean "]!"))
+       (let* ((p0 (string-find clean "[sp, #-" 0))
+              (p1 (string-find clean "]!" (fx+ p0 7)))
+              (imm (if (fx> p1 (fx+ p0 7)) (parse-imm (sub clean (fx+ p0 7) p1)) -1)))
+         (if (fx< imm 0)
+           (vec nil (cat "unparseable AArch64 pre-index sp imm: " ops) 0 nil nil)
+           (vec t "" imm nil nil))))
+      ((s/contains clean "[sp], #-")
+       (vec nil (cat "forbidden negative AArch64 post-index sp writeback: " mnem " " ops) 0 nil nil))
+      ((and (or (equal mnem "ldp") (equal mnem "ldr")) (s/contains clean "[sp], #"))
+       (let* ((p0 (string-find clean "[sp], #" 0))
+              (imm (parse-imm (s/trim (sub clean (fx+ p0 7) (len clean))))))
+         (if (fx< imm 0)
+           (vec nil (cat "unparseable/negative AArch64 post-index sp imm: " ops) 0 nil nil)
+           (vec t "" 0 nil nil))))
+      ((s/contains clean "[sp],")
+       (vec nil (cat "unmodelled AArch64 post-index sp writeback: " mnem " " ops) 0 nil nil))
+      ((or (equal mnem "blr") (equal mnem "br") (equal mnem "blraa")
+           (equal mnem "blrab") (equal mnem "braa") (equal mnem "brab"))
+       (vec nil (cat "indirect AArch64 call/branch forbidden: " mnem " " ops) 0 nil nil))
+      ((equal mnem "bl")
+       (let ((tgt (extract-angle-sym ops)))
+         (if (fx= (len tgt) 0)
+           (vec nil (cat "unresolved AArch64 bl target: " ops) 0 nil nil)
+           (vec t "" 0 tgt nil))))
+      ((equal mnem "b")
+       (let ((tgt (extract-angle-sym ops)))
+         (cond
+           ((fx= (len tgt) 0) (vec nil (cat "unresolved AArch64 b target: " ops) 0 nil nil))
+           ((not (equal tgt cur)) (vec t "" 0 tgt t))
+           (t (vec t "" 0 nil nil)))))
+      ((a64-cond-br-p mnem)
+       (let ((tgt (extract-angle-sym ops)))
+         (if (and (fx> (len tgt) 0) (not (equal tgt cur)))
+           (vec t "" 0 tgt t)
+           (vec t "" 0 nil nil))))
+      ((and (equal dst "sp")
+            (not (or (equal mnem "cmp") (equal mnem "cmn") (equal mnem "tst"))))
+       (vec nil (cat "unmodelled AArch64 stack write: " mnem " " ops) 0 nil nil))
+      ((and (s/contains clean "[sp") (s/contains clean "]!"))
+       (vec nil (cat "unmodelled AArch64 sp writeback: " mnem " " ops) 0 nil nil))
+      (t (vec t "" 0 nil nil)))))
+
+;; Extract (mnem . ops) from an objdump instruction line (tab-separated addr: bytes \t mnem ops).
+(def- split-objdump-insn ((ln str)) -> (pair str str)
+  (let ((t1 (string-find ln "\t" 0)))
+    (if (fx< t1 0)
+      (cons "" "")
+      (let ((t2 (string-find ln "\t" (fx+ t1 1))))
+        (if (fx< t2 0)
+          (cons "" "")
+          (let* ((rest (s/trim (sub ln (fx+ t2 1) (len ln))))
+                 (sp (string-find rest " " 0))
+                 (tb (string-find rest "\t" 0))
+                 (cut (cond ((and (fx>= sp 0) (fx>= tb 0)) (if (fx< sp tb) sp tb))
+                            ((fx>= sp 0) sp)
+                            ((fx>= tb 0) tb)
+                            (t -1))))
+            (if (fx< cut 0)
+              (cons rest "")
+              (cons (sub rest 0 cut) (s/trim (sub rest (fx+ cut 1) (len rest)))))))))))
+
+;; Verify every x86-64 function's max negative %rbp displacement fits within its allocated local stack frame.
+(def- check-rbp-bounds-loop ((fns (list str)) (frames (map str i64)) (rbp-max (map str i64))) -> (pair bool str)
+  (if (null fns)
+    (cons t "")
+    (let* ((f (car fns))
+           (need (map-get-or rbp-max f 0))
+           (have (map-get-or frames f 0)))
+      (if (fx> need have)
+        (cons nil (cat f ": x86-64 negative %rbp red-zone access (-" (str need) " B) exceeds allocated frame (" (str have) " B)"))
+        (check-rbp-bounds-loop (cdr fns) frames rbp-max)))))
+
+;; Parse all functions from `objdump -d` output into (vec ok err-msg frame-map edges-map).
+;; Each edge entry is (cons callee-name is-tail-bool).
+(def- parse-objdump-loop ((lines (list str)) (arch str) (cur str)
+                          (frames (map str i64)) (edges (map str list))) -> (vec any)
+  (parse-objdump-loop-ex lines arch cur frames edges (map)))
+
+;; Inner loop tracking frames, call/tail edges, and x86-64 negative %rbp displacement watermarks.
+(def- parse-objdump-loop-ex ((lines (list str)) (arch str) (cur str)
+                             (frames (map str i64)) (edges (map str list))
+                             (rbp-max (map str i64))) -> (vec any)
+  (if (null lines)
+    (let ((rc (if (equal arch "x64") (check-rbp-bounds-loop (map-keys rbp-max) frames rbp-max) (cons t ""))))
+      (if (car rc) (vec t "" frames edges) (vec nil (cdr rc) frames edges)))
+    (let* ((ln (car lines))
+           (tr (s/trim ln)))
+      (cond
+        ((and (s/ends-with tr ">:") (s/contains tr "<"))
+         (let ((fn-nm (extract-angle-sym tr)))
+           (parse-objdump-loop-ex (cdr lines) arch fn-nm
+             (if (has frames fn-nm) frames (put frames fn-nm 0))
+             (if (has edges fn-nm) edges (put edges fn-nm nil))
+             rbp-max)))
+        ((fx= (len cur) 0)
+         (parse-objdump-loop-ex (cdr lines) arch cur frames edges rbp-max))
+        (t
+         (let* ((mo (split-objdump-insn ln))
+                (mnem (car mo))
+                (ops (cdr mo)))
+           (if (fx= (len mnem) 0)
+             (parse-objdump-loop-ex (cdr lines) arch cur frames edges rbp-max)
+             (let ((res (if (equal arch "x64")
+                          (analyze-x64-insn mnem ops cur)
+                          (analyze-a64-insn mnem ops cur))))
+               (if (not (at res 0))
+                 (vec nil (cat cur ": " (at res 1)) frames edges)
+                 (let* ((delta (at res 2))
+                        (callee (at res 3))
+                        (is-tail (at res 4))
+                        (rbp-d (if (equal arch "x64") (x64-neg-rbp-disp (strip-op-comment ops "x64")) 0))
+                        (frames1 (if (fx> delta 0)
+                                   (put frames cur (fx+ (map-get-or frames cur 0) delta))
+                                   frames))
+                        (edges1 (if (stringp callee)
+                                  (put edges cur (cons (cons callee is-tail) (map-get-or edges cur nil)))
+                                  edges))
+                        (rbp1 (if (fx> rbp-d (map-get-or rbp-max cur 0))
+                                (put rbp-max cur rbp-d)
+                                rbp-max)))
+                   (if (fx< rbp-d 0)
+                     (vec nil (cat cur ": unparseable x86-64 negative %rbp displacement: " ops) frames edges)
+                     (parse-objdump-loop-ex (cdr lines) arch cur frames1 edges1 rbp1))))))))))))
+
+;; Fold worst-case stack depth over one function's callee list (each item is (cons callee is-tail)).
+(def- dfs-callees-loop ((fn-nm str) (self-sz i64) (arch str)
+                        (frames (map str i64)) (edges (map str list))
+                        (vis1 (map str bool)) (cs list) (best i64)
+                        (mm (map str i64))) -> (vec any)
+  (if (null cs)
+    (let ((tot (fx+ self-sz best)))
+      (vec t "" tot (put mm fn-nm tot)))
+    (let* ((edge (car cs))
+           (callee (car edge))
+           (is-tail (cdr edge))
+           (call-ovh (if (and (equal arch "x64") (not is-tail)) 8 0))
+           (r (dfs-stack callee arch frames edges vis1 mm)))
+      (if (not (at r 0))
+        r
+        (let ((sub-d (fx+ call-ovh (at r 2))))
+          (dfs-callees-loop fn-nm self-sz arch frames edges vis1 (cdr cs)
+            (if (fx> sub-d best) sub-d best) (at r 3)))))))
+
+;; Compute worst-case static stack depth for fn-name with cycle detection and memoization.
+;; Returns (vec ok err-msg depth memo).
+(def- dfs-stack ((fn-nm str) (arch str) (frames (map str i64)) (edges (map str list))
+                 (visiting (map str bool)) (memo (map str i64))) -> (vec any)
+  (cond
+    ((map-get-or visiting fn-nm nil)
+     (vec nil (cat "call-graph cycle detected at " fn-nm) 0 memo))
+    ((has memo fn-nm)
+     (vec t "" (map-get-or memo fn-nm 0) memo))
+    ((not (has frames fn-nm))
+     (vec nil (cat "call target missing from .text: " fn-nm) 0 memo))
+    (t
+     (let* ((self-sz (map-get-or frames fn-nm 0))
+            (vis1 (put visiting fn-nm t))
+            (callees (map-get-or edges fn-nm nil)))
+       (dfs-callees-loop fn-nm self-sz arch frames edges vis1 callees 0 memo)))))
+
+;; Compute maximum worst-case static stack depth across all functions in fs.
+(def- analyze-all-fns-loop ((fs (list str)) (arch str) (frames (map str i64))
+                            (edges (map str list)) (best i64)
+                            (mm (map str i64))) -> (vec any)
+  (if (null fs)
+    (let ((root-ovh (if (equal arch "x64") 8 0)))
+      (vec t "" (fx+ best root-ovh)))
+    (let ((r (dfs-stack (car fs) arch frames edges (map) mm)))
+      (if (not (at r 0))
+        (vec nil (at r 1) 0)
+        (let ((d (at r 2)))
+          (analyze-all-fns-loop (cdr fs) arch frames edges (if (fx> d best) d best) (at r 3)))))))
+
+;; Run the mechanical worst-case static stack analyzer over `objdump -d` of elf-path.
+;; Returns (vec ok err-msg max-stack-bytes).
+(def- analyze-elf-stack ((objdump-bin str) (elf-path str) (arch str)) -> (vec any) (!fs-ro !exec)
+  (let ((od (sh/exec-timeout 30 nil (list objdump-bin "-d" elf-path) "")))
+    (if (not (fx= (at od 0) 0))
+      (vec nil (cat "objdump -d failed: " (at od 2)) 0)
+      (let ((pr (parse-objdump-loop (s/split-lines (at od 1)) arch "" (map) (map))))
+        (if (not (at pr 0))
+          (vec nil (at pr 1) 0)
+          (let* ((frames (at pr 2))
+                 (edges (at pr 3))
+                 (fns (map-keys frames)))
+            (if (null fns)
+              (vec nil "no functions found in .text disassembly" 0)
+              (analyze-all-fns-loop fns arch frames edges 0 (map)))))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Full ELF Audit & Per-Target Build Pipeline
+;; ---------------------------------------------------------------------------
+
+;; Audit one bare-metal ELF image for section budgets, SHF_ALLOC parity, symbols, allowlist, and stack.
+;; When check-prov is true, also verifies linked .text SHA-256 provenance and strict FUNC allowlist.
+(def- audit-t0-elf ((readelf-bin str) (nm-bin str) (objdump-bin str) (elf-path str) (arch str)
+                     (check-prov bool) (u-sz i64) (u-sha str) (p-sz i64) (p-sha str)
+                     (allow-set (map str bool)))
+    -> (vec any) (!fs-ro !exec)
+  (let* ((sec-r (sh/exec-timeout 30 nil (list readelf-bin "-SW" elf-path) ""))
+         (sym-r (sh/exec-timeout 30 nil (list readelf-bin "-sW" elf-path) ""))
+         (ph-r (sh/exec-timeout 30 nil (list readelf-bin "-lW" elf-path) ""))
+         (nm-r (sh/exec-timeout 30 nil (list nm-bin "-u" elf-path) "")))
+    (if (or (not (fx= (at sec-r 0) 0)) (not (fx= (at sym-r 0) 0))
+            (not (fx= (at ph-r 0) 0)) (not (fx= (at nm-r 0) 0)))
+      (vec nil "readelf/nm failed" (map))
+      (let* ((sec-res (parse-readelf-sections-loop (s/split-lines (at sec-r 1)) (map) 0))
+             (secs (car sec-res))
+             (alloc-total (cdr sec-res))
+             (text-v (map-get-or secs ".text" (vec 0 0 0)))
+             (ro-v (map-get-or secs ".rodata" (vec 0 0 0)))
+             (da-v (map-get-or secs ".data" (vec 0 0 0)))
+             (bs-v (map-get-or secs ".bss" (vec 0 0 0)))
+             (text-sz (at text-v 2))
+             (ro-sz (at ro-v 2))
+             (da-sz (at da-v 2))
+             (bs-sz (at bs-v 2))
+             (known-alloc (fx+ text-sz (fx+ ro-sz (fx+ da-sz bs-sz))))
+             (undef-lines (let ((u (s/trim (at nm-r 1))))
+                            (if (fx= (len u) 0) 0 (length (s/split-lines u)))))
+             (dyn-bad (has-dyn-or-interp-p (at ph-r 1)))
+             (syminfo (parse-readelf-syms-loop (s/split-lines (at sym-r 1)) (map) 0 nil nil))
+             (sym-addrs (at syminfo 0))
+             (n-leaves (at syminfo 1))
+             (forbid-syms (at syminfo 2))
+             (all-fns (at syminfo 3))
+             (n-forbid (length forbid-syms))
+             (outside-syms (if check-prov (find-outside-allowlist all-fns allow-set nil) nil))
+             (n-outside (length outside-syms))
+             (stk-r (analyze-elf-stack objdump-bin elf-path arch))
+             (stk-bytes (at stk-r 2))
+             (prov-err
+               (if (not check-prov)
+                 ""
+                 (let* ((elf-bytes (read-file elf-path))
+                        (tvaddr (at text-v 0))
+                        (toff (at text-v 1))
+                        (ua (map-get-or sym-addrs "t0_unpriv_blob_start" -1))
+                        (pa (map-get-or sym-addrs "t0_priv_blob_start" -1)))
+                   (cond
+                     ((or (fx< ua tvaddr) (fx< pa tvaddr)) "missing blob provenance markers")
+                     (t
+                      (let* ((uo (fx+ toff (fx- ua tvaddr)))
+                             (po (fx+ toff (fx- pa tvaddr)))
+                             (us (s/bytes-to-hex (sha256 (sub elf-bytes uo (fx+ uo u-sz)))))
+                             (ps (s/bytes-to-hex (sha256 (sub elf-bytes po (fx+ po p-sz))))))
+                        (cond
+                          ((not (equal us u-sha)) (cat "unpriv .text SHA-256 mismatch: " us " != " u-sha))
+                          ((not (equal ps p-sha)) (cat "priv .text SHA-256 mismatch: " ps " != " p-sha))
+                          (t ""))))))))
+             (err
+               (cond
+                 ((not (at stk-r 0)) (cat "stack analyzer: " (at stk-r 1)))
+                 ((fx> undef-lines 0) (cat "undefined symbols present: " (str undef-lines)))
+                 (dyn-bad "forbidden DYNAMIC or INTERP program header present")
+                 ((not (fx= alloc-total known-alloc))
+                  (cat "unaccounted SHF_ALLOC section bytes: total=" (str alloc-total) " known=" (str known-alloc)))
+                 ((fx> n-forbid 0) (cat "forbidden T0 symbol(s): " (string-join forbid-syms ", ")))
+                 ((fx> n-outside 0) (cat "FUNC symbol(s) outside T0 allowlist: " (string-join outside-syms ", ")))
+                 ((fx> stk-bytes (T0-STACK-MAX)) (cat "stack exceeds 4 KiB: " (str stk-bytes)))
+                 ((fx> text-sz (T0-TEXT-MAX)) (cat ".text exceeds 24 KiB: " (str text-sz)))
+                 ((fx> (fx+ ro-sz (fx+ da-sz bs-sz)) (T0-DATA-MAX))
+                  (cat ".rodata+.data+.bss exceeds 8 KiB: " (str (fx+ ro-sz (fx+ da-sz bs-sz)))))
+                 ((and check-prov (fx<= text-sz (T0-TEXT-MIN)))
+                  (cat ".text too small (anti-stub): " (str text-sz)))
+                 ((and check-prov (fx< n-leaves (T0-MIN-LEAVES)))
+                  (cat "too few T0 leaves: " (str n-leaves)))
+                 ((fx> (len prov-err) 0) prov-err)
+                 (t "")))
+             (m (put (put (put (put (put (put (put (put (put (put (map)
+                  "text_bytes" text-sz)
+                  "rodata_bytes" ro-sz)
+                  "data_bytes" da-sz)
+                  "bss_bytes" bs-sz)
+                  "static_stack_bytes" stk-bytes)
+                  "leaf_count" n-leaves)
+                  "undef_symbols" undef-lines)
+                  "forbidden_symbols" n-forbid)
+                  "outside_allowlist" n-outside)
+                  "elf_sha256" (file-sha256 elf-path))))
+        (vec (fx= (len err) 0) err m)))))
+
+;; Build, verify, link, and audit one freestanding T0 target (x86-64-none or aarch64-none).
+(def- build-one-target ((tools (map str str)) (work str) (out-dir str)
+                        (tgt str) (arch str) (unpriv-src str) (priv-src str))
+    -> (vec any) (!fs !exec)
+  (let* ((pfx (cat work "/" arch))
+         (u-aln (cat pfx "_unpriv.aln"))
+         (p-aln (cat pfx "_priv.aln"))
+         (u-bin (cat pfx "_unpriv.bin"))
+         (p-bin (cat pfx "_priv.bin"))
+         (u-sym (cat pfx "_unpriv.symmap.json"))
+         (p-sym (cat pfx "_priv.symmap.json"))
+         (u-mir (cat pfx "_unpriv.mir"))
+         (p-mir (cat pfx "_priv.mir"))
+         (asm-p (cat pfx "_image.S"))
+         (obj-p (cat pfx "_image.o"))
+         (ld-p (cat pfx "_image.ld"))
+         (elf-nm (if (equal arch "x64") "t0_hal_x86_64_none.elf" "t0_hal_aarch64_none.elf"))
+         (elf-p (if (fx> (len out-dir) 0) (cat out-dir "/" elf-nm) (cat pfx "_" elf-nm))))
+    (write-file u-aln unpriv-src)
+    (write-file p-aln priv-src)
+    (write-file ld-p (t0-linker-script))
+    (let ((ur (compile-and-verify-blob (get tools "alien") (get tools "irv") tgt u-aln u-bin u-sym u-mir nil)))
+      (if (not (at ur 0))
+        (vec nil (at ur 1) (map))
+        (let ((pr (compile-and-verify-blob (get tools "alien") (get tools "irv") tgt p-aln p-bin p-sym p-mir t)))
+          (if (not (at pr 0))
+            (vec nil (at pr 1) (map))
+            (let* ((uj (cdr (sj/decode (read-file u-sym))))
+                   (pj (cdr (sj/decode (read-file p-sym))))
+                   (u-sz (map-get-or uj "code_size" 0))
+                   (u-sha (map-get-or uj "code_sha256" ""))
+                   (u-lvs (v2l (map-get-or uj "leaves" (vec))))
+                   (p-sz (map-get-or pj "code_size" 0))
+                   (p-sha (map-get-or pj "code_sha256" ""))
+                   (p-lvs (v2l (map-get-or pj "leaves" (vec))))
+                   (allow0 (symmap-name-set-loop u-lvs (map)))
+                   (allow1 (symmap-name-set-loop p-lvs allow0))
+                   (allow (put (put allow1 "_start" t) "rt_prim_oob" t))
+                   (asm-res (gen-t0-asm arch u-bin u-lvs p-bin p-lvs))
+                   (ctgt (if (equal arch "x64") "x86_64-none-elf" "aarch64-none-elf")))
+              (if (fx= (len (car asm-res)) 0)
+                (vec nil (cat "duplicate leaf symbol between unpriv and priv blobs (" tgt ")") (map))
+                (progn
+                  (write-file asm-p (car asm-res))
+                  (let ((ar (sh/exec-timeout 30 nil (list (get tools "clang") (cat "--target=" ctgt)
+                                                          "-c" asm-p "-o" obj-p) "")))
+                    (if (not (fx= (at ar 0) 0))
+                      (vec nil (cat "clang assemble failed (" tgt "): " (at ar 2)) (map))
+                      (let ((lr (sh/exec-timeout 30 nil (list (get tools "lld") "--no-undefined" "--gc-sections"
+                                                              "--build-id=none" "-z" "max-page-size=4096"
+                                                              "-T" ld-p "-o" elf-p obj-p) "")))
+                        (if (not (fx= (at lr 0) 0))
+                          (vec nil (cat "ld.lld link failed (" tgt "): " (at lr 2)) (map))
+                          (let ((au (audit-t0-elf (get tools "readelf") (get tools "nm")
+                                                  (if (equal arch "a64") (get tools "objdump-a64") (get tools "objdump"))
+                                                  elf-p arch t u-sz u-sha p-sz p-sha allow)))
+                            (if (not (at au 0))
+                              (vec nil (cat "ELF audit failed (" tgt "): " (at au 1)) (map))
+                              (let ((m (put (put (at au 2)
+                                         "mir_unpriv_fns" (at ur 2))
+                                         "mir_priv_fns" (at pr 2))))
+                                (if (fx> (len out-dir) 0)
+                                  (progn
+                                    (write-file (cat out-dir "/t0_unpriv_" arch ".bin") (read-file u-bin))
+                                    (write-file (cat out-dir "/t0_unpriv_" arch ".symmap.json") (read-file u-sym))
+                                    (write-file (cat out-dir "/t0_priv_" arch ".bin") (read-file p-bin))
+                                    (write-file (cat out-dir "/t0_priv_" arch ".symmap.json") (read-file p-sym))
+                                    (vec t "" m))
+                                  (vec t "" m))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. CLI Parsing & Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Parse CLI arguments into an options map.
+(def- parse-args-loop ((args (list str)) (m (map str any))) -> (map str any)
+  (cond
+    ((null args) m)
+    ((equal (car args) "--json") (parse-args-loop (cdr args) (put m "json" t)))
+    ((equal (car args) "--require-a64") (parse-args-loop (cdr args) (put m "req-a64" t)))
+    ((equal (car args) "--require-tools") (parse-args-loop (cdr args) (put m "req-tools" t)))
+    ((and (equal (car args) "--out-dir") (pairp (cdr args)))
+     (parse-args-loop (cdr (cdr args)) (put m "out-dir" (car (cdr args)))))
+    ((and (equal (car args) "--audit-elf") (pairp (cdr args)))
+     (parse-args-loop (cdr (cdr args)) (put m "audit-elf" (car (cdr args)))))
+    ((and (equal (car args) "--arch") (pairp (cdr args)))
+     (parse-args-loop (cdr (cdr args)) (put m "arch" (car (cdr args)))))
+    (t (parse-args-loop (cdr args) m))))
+
+;; Format one target metrics map as a compact JSON object.
+(def- fmt-target-json ((m (map str any))) -> str
+  (cat "{\"text_bytes\": " (str (map-get-or m "text_bytes" 0))
+       ", \"rodata_bytes\": " (str (map-get-or m "rodata_bytes" 0))
+       ", \"data_bytes\": " (str (map-get-or m "data_bytes" 0))
+       ", \"bss_bytes\": " (str (map-get-or m "bss_bytes" 0))
+       ", \"static_stack_bytes\": " (str (map-get-or m "static_stack_bytes" 0))
+       ", \"leaf_count\": " (str (map-get-or m "leaf_count" 0))
+       ", \"undef_symbols\": " (str (map-get-or m "undef_symbols" 0))
+       ", \"forbidden_symbols\": " (str (map-get-or m "forbidden_symbols" 0))
+       ", \"outside_allowlist\": " (str (map-get-or m "outside_allowlist" 0))
+       ", \"elf_sha256\": \"" (map-get-or m "elf_sha256" "") "\""
+       ", \"mir_unpriv_fns\": " (str (map-get-or m "mir_unpriv_fns" 0))
+       ", \"mir_priv_fns\": " (str (map-get-or m "mir_priv_fns" 0)) "}"))
+
+;; Return the name of the first missing tool in reqs, or "" if all are present.
+(def- first-missing-tool ((tools (map str str)) (reqs (list str))) -> str
+  (cond
+    ((null reqs) "")
+    ((fx= (len (map-get-or tools (car reqs) "")) 0) (car reqs))
+    (t (first-missing-tool tools (cdr reqs)))))
+
+;; Print human-readable summary or structured JSON report and return exit code 0.
+(def- emit-report ((as-json bool) (x64 (map str any)) (a64 (map str any)) (has-a64 bool)) -> i64 !io
+  (if as-json
+    (progn
+      (print
+        (cat "{\n"
+             "  \"schema\": \"alien-os-hal-freestanding-t0-v1\",\n"
+             "  \"x86_64_none\": " (fmt-target-json x64) ",\n"
+             (if has-a64 (cat "  \"aarch64_none\": " (fmt-target-json a64) ",\n") "  \"aarch64_none\": null,\n")
+             "  \"t0_text_le_24kib\": true,\n"
+             "  \"t0_data_le_8kib\": true,\n"
+             "  \"t0_stack_le_4kib\": true,\n"
+             "  \"zero_forbidden_bytes\": true\n"
+             "}"))
+      0)
+    (progn
+      (print (cat "[PASS] x86-64-none: .text=" (str (get x64 "text_bytes"))
+                  " B, .rodata+.data+.bss=" (str (fx+ (get x64 "rodata_bytes")
+                                                      (fx+ (get x64 "data_bytes") (get x64 "bss_bytes"))))
+                  " B, stack=" (str (get x64 "static_stack_bytes"))
+                  " B, leaves=" (str (get x64 "leaf_count"))
+                  ", mir=" (str (get x64 "mir_unpriv_fns")) "+" (str (get x64 "mir_priv_fns"))))
+      (if has-a64
+        (print (cat "[PASS] aarch64-none: .text=" (str (get a64 "text_bytes"))
+                    " B, .rodata+.data+.bss=" (str (fx+ (get a64 "rodata_bytes")
+                                                        (fx+ (get a64 "data_bytes") (get a64 "bss_bytes"))))
+                    " B, stack=" (str (get a64 "static_stack_bytes"))
+                    " B, leaves=" (str (get a64 "leaf_count"))
+                    ", mir=" (str (get a64 "mir_unpriv_fns")) "+" (str (get a64 "mir_priv_fns")))))
+      0)))
+
+;; Main entrypoint: either audit an existing ELF (--audit-elf) or build and audit both T0 targets.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((opts (parse-args-loop (cdr (sys-argv)) (map)))
+         (tools (put (put (put (put (put (put (put (put (map)
+                  "alien" (if (sh/exists-p "build/alien") "build/alien" (find-tool "alien")))
+                  "irv" (if (sh/exists-p "build/alien-ir-verify") "build/alien-ir-verify" (find-tool "alien-ir-verify")))
+                  "clang" (find-tool "clang"))
+                  "lld" (find-tool "ld.lld"))
+                  "readelf" (find-tool "readelf"))
+                  "nm" (find-tool "nm"))
+                  "objdump" (find-tool "objdump"))
+                  "objdump-a64" (find-a64-objdump)))
+         (audit-p (map-get-or opts "audit-elf" ""))
+         (req-a64 (map-get-or opts "req-a64" nil))
+         (req-tools (or req-a64 (map-get-or opts "req-tools" nil)))
+         (miss-core (first-missing-tool tools (list "alien" "irv")))
+         (miss-opt (first-missing-tool tools (list "clang" "lld" "readelf" "nm" "objdump"))))
+    (cond
+      ((fx> (len audit-p) 0)
+       (let* ((arch (map-get-or opts "arch" "x64"))
+              (od (if (equal arch "a64") (get tools "objdump-a64") (get tools "objdump")))
+              (r (audit-t0-elf (get tools "readelf") (get tools "nm") od
+                               audit-p arch nil 0 "" 0 "" (map))))
+         (if (at r 0)
+           (progn (print (cat "AUDIT-PASS " audit-p)) 0)
+           (progn (print-err (cat "AUDIT-FAIL " audit-p ": " (at r 1))) 1))))
+      ((fx> (len miss-core) 0)
+       (progn (print-err (cat "[FAIL] missing core Alien tool: " miss-core)) 1))
+      ((fx> (len miss-opt) 0)
+       (if req-tools
+         (progn (print-err (cat "[FAIL] required host tool not found: " miss-opt)) 1)
+         (progn (print (cat "[SKIP] t0_freestanding_build: " miss-opt " not found")) 0)))
+      (t
+       (let* ((out-dir (map-get-or opts "out-dir" ""))
+              (as-json (map-get-or opts "json" nil))
+              (has-a64-od (objdump-supports-a64-p (get tools "objdump-a64")))
+              (unpriv-src (cat (forms-to-src (hl/hal-leaf-mmio-src)) "\n"
+                               (read-file "examples/alien_os/hal/t0_freestanding_leaves.aln")))
+              (x64-priv-src (forms-to-src (append (hl/hal-leaf-pkt-layout-src)
+                                                  (drop-def-by-name (hl/hal-leaf-x64-priv-src) "hal_busop_exec_x64"))))
+              (a64-priv-src (forms-to-src (append (hl/hal-leaf-pkt-layout-src)
+                                                  (drop-def-by-name (hl/hal-leaf-a64-priv-src) "hal_busop_exec_a64")))))
+         (if (fx> (len out-dir) 0)
+           (sh/exec-timeout 10 nil (list "mkdir" "-p" out-dir) ""))
+         (sh/with-temp-dir "t0-fs-hal-"
+           (lambda ((work str)) -> i64
+             (let ((rx (build-one-target tools work out-dir "x86-64-none" "x64" unpriv-src x64-priv-src)))
+               (if (not (at rx 0))
+                 (progn (print-err (cat "[FAIL] x86-64-none: " (at rx 1))) 1)
+                 (cond
+                   ((and (not has-a64-od) (not req-tools))
+                    (progn
+                      (print "[SKIP] aarch64-none: aarch64-capable objdump not found")
+                      (emit-report as-json (at rx 2) (map) nil)))
+                   ((not has-a64-od)
+                    (progn (print-err "[FAIL] aarch64-none: aarch64-capable objdump not found") 1))
+                   (t
+                    (let ((ra (build-one-target tools work out-dir "aarch64-none" "a64" unpriv-src a64-priv-src)))
+                      (if (not (at ra 0))
+                        (progn (print-err (cat "[FAIL] aarch64-none: " (at ra 1))) 1)
+                        (emit-report as-json (at rx 2) (at ra 2) t))))))))))))))

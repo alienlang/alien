@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 156 fns, 15 structs | 89 effectful]
+% [Alien pure view (erlang) | 157 fns, 15 structs | 90 effectful]
 % effects: spawn=11
 -module(acr_raft).
 -export([raft_majority/2, raft_log_up_to_date/4, raft_term_at/2, raft_log_length/1, raft_log_entries/1, raft_role_of/1, raft_make_node/8, raft_apply_committed/1, raft_request_vote/5, raft_handle_vote_reply/3, raft_client_append/2, raft_become_leader/2, raft_append_entries/6, raft_advance_commit/2, raft_handle_append_reply/6, raft_install_snapshot/5, raft_handle_snapshot_reply/6, raft_compact_log/1, raft_read_ready/1, raft_cluster_start/1, raft_start_persistent/2, raft_add_voter/3, raft_add_voter_on/4, raft_remove_voter/3, raft_remove_voter_on/4, raft_voters/1, raft_node_voters/2, raft_kv_put/4, raft_kv_put_on/5, raft_kv_get/3, raft_kv_get_on/4, raft_kv_del/3, raft_kv_del_on/4, raft_kv_cas/5, raft_kv_cas_on/6, raft_partition/3, raft_heal/1, raft_kill_node/2, raft_restart_node/2, raft_set_chaos/4, raft_chaos_stats/1, raft_leader/1, raft_await_leader/2, raft_node_state/2, raft_snapshot/1, raft_cluster_stop/1]).
@@ -2774,6 +2774,17 @@ alive_all(Id, N, Acc) ->
         false -> alive_all(al_wrap((Id + 1)), N, al_put(Acc, Id, true))
     end.
 
+%% Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+% local
+% !caps: !actors
+% -spec a___acr_rt_pid_alive(pid()) -> boolean().
+a___acr_rt_pid_alive(P) ->
+    _S = self(),
+    case (P =:= _S) of
+        true -> true;
+        false -> is_pid(P)
+    end.
+
 %% Use a process-local reference on ACR; stock retains the router allocation protocol.
 % local
 % !caps: !actors
@@ -2783,11 +2794,16 @@ new_ref(Cluster) ->
     case (not (R =:= nil orelse R =:= [])) of
         true -> R;
         false ->
-            (raftcluster_router(Cluster) ! {routernewref, self()}),
-            receive
-                {raftrefreply, Fallback} -> Fallback
-            after 2000 ->
-                -1
+            Rt = raftcluster_router(Cluster),
+            case (not al_truthy(a___acr_rt_pid_alive(Rt))) of
+                true -> -1;
+                false ->
+                    (Rt ! {routernewref, self()}),
+                    receive
+                        {raftrefreply, Fallback} -> Fallback
+                    after 2000 ->
+                        -1
+                    end
             end
     end.
 
@@ -2807,37 +2823,76 @@ drain_stale(Ref) ->
         true
     end.
 
-%% Wait at most timeout-ms for the reply carrying exactly ref; nil on timeout.
+%% Wait at most rem-ms for the reply carrying ref, probing router liveness on short slices (zero leaked monitors).
 % local
 % !caps: !actors
-% -spec await_reply(integer(), integer()) -> raftresult() | nil.
-await_reply(Ref, TimeoutMs) ->
-    Ms = case (TimeoutMs > 0) of
-        true -> TimeoutMs;
-        false -> 0
+% -spec await_reply(pid(), integer(), integer(), integer()) -> raftresult() | nil.
+await_reply(Router, Ref, Slice, Rem) ->
+    W = case (Rem =< 0) of
+        true -> 0;
+        false -> case (Rem < Slice) of
+            true -> Rem;
+            false -> Slice
+        end
     end,
-    receive
+    Got = receive
         ['raft-write-ok' | R] ->
             case (al_truthy(fixnump(R)) andalso (R =:= Ref)) of
                 true -> {resbool, true};
                 false -> error(invalid_message)
             end;
         {raftreply, R_1, Res} when (R_1 =:= Ref) -> Res
-    after Ms ->
+    after W ->
         nil
+    end,
+    case (not (Got =:= nil orelse Got =:= [])) of
+        true -> Got;
+        false -> case (al_wrap((Rem - W)) =< 0) of
+            true -> nil;
+            false -> case al_truthy(a___acr_rt_pid_alive(Router)) of
+                true -> await_reply(
+                    Router,
+                    Ref,
+                    case (Slice < 250) of
+                        true -> al_wrap((Slice * 2));
+                        false -> 500
+                    end,
+                    al_wrap((Rem - W))
+                );
+                false -> receive
+                    ['raft-write-ok' | R_2] ->
+                        case (al_truthy(fixnump(R_2)) andalso (R_2 =:= Ref)) of
+                            true -> {resbool, true};
+                            false -> error(invalid_message)
+                        end;
+                    {raftreply, R_3, Res_1} when (R_3 =:= Ref) -> Res_1
+                after 0 ->
+                    nil
+                end
+            end
+        end
     end.
 
-%% Send one correlated control request to the router and await its typed result.
+%% Send one correlated control request to the router and await its typed result; fast-fails if router is dead.
 % local
 % !caps: !actors
 % -spec router_call(raftcluster(), integer(), raftroutermsg(), integer()) -> raftresult() | nil.
 router_call(Cluster, Ref, Msg, TimeoutMs) ->
-    case (Ref < 0) of
+    Rt = raftcluster_router(Cluster),
+    case ((Ref < 0) orelse (not al_truthy(a___acr_rt_pid_alive(Rt)))) of
         true -> nil;
         false ->
             drain_stale(Ref),
-            (raftcluster_router(Cluster) ! Msg),
-            await_reply(Ref, TimeoutMs)
+            (Rt ! Msg),
+            await_reply(
+                Rt,
+                Ref,
+                25,
+                case (TimeoutMs > 0) of
+                    true -> TimeoutMs;
+                    false -> 0
+                end
+            )
     end.
 
 %% Sleep for ms milliseconds without consuming any mailbox message.
@@ -2850,31 +2905,43 @@ sleep_ms(Ms) ->
         true
     end.
 
-%% Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
-%% remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
+%% Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; fast-fails if router died.
 % local
 % !caps: !actors
 % -spec client_call(raftcluster(), integer(), raftclientreq(), integer()) -> raftresult() | nil.
 client_call(Cluster, Target, Req, Budget) ->
-    Ref = new_ref(Cluster),
-    case (Ref < 0) of
+    Rt = raftcluster_router(Cluster),
+    case (not al_truthy(a___acr_rt_pid_alive(Rt))) of
         true -> nil;
         false ->
-            drain_stale(Ref),
-            (raftcluster_router(Cluster) ! {routerclient, self(), Ref, Target, Req}),
-            Res = await_reply(Ref, Budget),
-            case (Res =:= nil orelse Res =:= []) of
+            Ref = new_ref(Cluster),
+            case (Ref < 0) of
                 true -> nil;
-                false -> case ((Budget > 20) andalso
-                    al_truthy(case Res of
-                        {resnotleader, _} -> (Target < 0);
-                        {resnotready} -> true;
-                        _ -> nil
-                    end)) of
-                    true -> sleep_ms(15),
-                    client_call(Cluster, Target, Req, al_wrap((Budget - 20)));
-                    false -> Res
-                end
+                false ->
+                    drain_stale(Ref),
+                    (Rt ! {routerclient, self(), Ref, Target, Req}),
+                    Res = await_reply(
+                        Rt,
+                        Ref,
+                        25,
+                        case (Budget > 0) of
+                            true -> Budget;
+                            false -> 0
+                        end
+                    ),
+                    case (Res =:= nil orelse Res =:= []) of
+                        true -> nil;
+                        false -> case ((Budget > 20) andalso
+                            al_truthy(case Res of
+                                {resnotleader, _} -> (Target < 0);
+                                {resnotready} -> true;
+                                _ -> nil
+                            end)) of
+                            true -> sleep_ms(15),
+                            client_call(Cluster, Target, Req, al_wrap((Budget - 20)));
+                            false -> Res
+                        end
+                    end
             end
     end.
 
@@ -3085,16 +3152,22 @@ raft_chaos_stats(Cluster) ->
 raft_leader(Cluster) ->
     rcall_as(Cluster, routerleader, nil, -1, {resleader, id}, id).
 
-%% Poll for a majority-backed leader for up to timeout-ms, returning its id or -1.
+%% Poll for a majority-backed leader for up to timeout-ms, returning -1 immediately if the router stopped.
 % !caps: !actors
 % -spec raft_await_leader(raftcluster(), integer()) -> integer().
 raft_await_leader(Cluster, TimeoutMs) ->
-    Lid = raft_leader(Cluster),
-    case ((Lid >= 0) orelse (TimeoutMs =< 0)) of
-        true -> Lid;
+    case (not al_truthy(a___acr_rt_pid_alive(raftcluster_router(Cluster)))) of
+        true -> -1;
         false ->
-            sleep_ms(10),
-            raft_await_leader(Cluster, al_wrap((TimeoutMs - 10)))
+            Lid = raft_leader(Cluster),
+            case ((Lid >= 0) orelse
+                (TimeoutMs =< 0) orelse
+                (not al_truthy(a___acr_rt_pid_alive(raftcluster_router(Cluster))))) of
+                true -> Lid;
+                false ->
+                    sleep_ms(10),
+                    raft_await_leader(Cluster, al_wrap((TimeoutMs - 10)))
+            end
     end.
 
 %% Return a snapshot of one replica's Raft state (alive is nil while crashed), or nil.
@@ -3109,11 +3182,34 @@ raft_node_state(Cluster, Id) ->
 raft_snapshot(Cluster) ->
     result_bool(rcall(Cluster, routersnapshot, [])).
 
-%% Stop the router and every replica actor.
+%% Stop the router and every replica actor, consuming router's DOWN notice so follow-up calls see it dead at once.
 % !caps: !actors
 % -spec raft_cluster_stop(raftcluster()) -> boolean().
 raft_cluster_stop(Cluster) ->
-    result_bool(rcall(Cluster, routerstop, [])).
+    Rt = raftcluster_router(Cluster),
+    case (not al_truthy(a___acr_rt_pid_alive(Rt))) of
+        true -> nil;
+        false ->
+            Ref = new_ref(Cluster),
+            case (Ref < 0) of
+                true -> nil;
+                false ->
+                    drain_stale(Ref),
+                    erlang:monitor(process, Rt),
+                    (Rt ! {routerstop, self(), Ref}),
+                    receive
+                        {raftreply, R, Res} when (R =:= Ref) -> receive
+                            [down, P, _] when (P =:= Rt) -> true
+                        after 2000 ->
+                            nil
+                        end,
+                        result_bool(Res);
+                        [down, P_1, _] when (P_1 =:= Rt) -> nil
+                    after 2000 ->
+                        nil
+                    end
+            end
+    end.
 
 %% Alien semantics helpers
 

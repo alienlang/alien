@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 215 fns, 0 structs | 89 effectful]
+// [Alien pure view (go) | 216 fns, 0 structs | 89 effectful]
 // effects: sys-exec=5, io=2
 package alien
 
@@ -5030,6 +5030,17 @@ func xacMacCommitWave(jobs [][]any, resM map[int64]string, ambTyps XacStrset, ou
 	}
 }
 
+// Populate any remaining stalled wave items with their raw `(path . src)` pairs so `out-m` never has missing indices.
+// local
+func xacMacFillRaw(rem []struct{ Head int64; Tail any }, outM map[int64]XacStrpair) map[int64]XacStrpair {
+	if (rem == nil) {
+		return outM
+	} else {
+		ip := alHead(rem)
+		return xacMacFillRaw(alTail(rem), alPut(outM, alHead(ip), alAt(alTail(ip), 0)))
+	}
+}
+
 // Execute Tier-1 private-macro pre-expansion in parallel topological waves while preserving exact bundle order.
 // local
 // !caps: (!fs !exec !try)
@@ -5042,7 +5053,7 @@ func xacMacroModulesWaves(runner any, ctx any, rem []struct{ Head int64; Tail an
 		later := alAt(ws, 5)
 		if (jobs == nil) {
 			if ((later == nil) || (alLen(later) == alLen(rem))) {
-				return alAt(ws, 0)
+				return xacMacFillRaw(later, alAt(ws, 0))
 			} else {
 				return xacMacroModulesWaves(
 					runner,

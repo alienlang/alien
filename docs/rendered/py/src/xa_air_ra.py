@@ -1578,7 +1578,7 @@ def xa_air_ra_bridge_build_uses_raw(raw_args, raw_idx, vmap, vrep_m, opstr, targ
                 )
                 mulh_p = (al_equal(opstr, "l.mulh") or al_equal(opstr, "l.umulh"))
                 shift_p = (al_equal(opstr, "l.shl") or (al_equal(opstr, "l.shr") or al_equal(opstr, "l.sar")))
-                con = ([sym("fixed"), clo_reg] if (al_truthy(clo_call_p) and al_num_eq(raw_idx, 0)) else ((([sym("fixed"), nth(fidx, tfp)] if (fidx < 8) else sym("fp")) if al_eq(rk, sym("fp")) else (sym("fp") if al_eq(rk, sym("simd")) else ([sym("fixed"), nth(gidx, targs)] if (gidx < xa_list_len(targs)) else sym("any")))) if al_truthy(call_p) else ([sym("fixed"), "rax"] if (al_truthy(x64_p) and (al_truthy(sdiv_p) or al_truthy(mulh_p)) and al_num_eq(raw_idx, 0)) else (sym("scratch") if (al_truthy(x64_p) and al_truthy(sdiv_p) and al_num_eq(raw_idx, 1)) else ([sym("fixed"), "rcx"] if (al_truthy(x64_p) and al_truthy(shift_p) and al_num_eq(raw_idx, 1)) else (sym("fp") if (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd"))) else sym("any")))))))
+                con = ([sym("fixed"), clo_reg] if (al_truthy(clo_call_p) and al_num_eq(raw_idx, 0)) else ((([sym("fixed"), nth(fidx, tfp)] if ((fidx < 8) and (fidx < xa_list_len(tfp))) else sym("fp")) if al_eq(rk, sym("fp")) else (sym("fp") if al_eq(rk, sym("simd")) else ([sym("fixed"), nth(gidx, targs)] if (gidx < xa_list_len(targs)) else sym("any")))) if al_truthy(call_p) else ([sym("fixed"), "rax"] if (al_truthy(x64_p) and (al_truthy(sdiv_p) or al_truthy(mulh_p)) and al_num_eq(raw_idx, 0)) else (sym("scratch") if (al_truthy(x64_p) and al_truthy(sdiv_p) and al_num_eq(raw_idx, 1)) else ([sym("fixed"), "rcx"] if (al_truthy(x64_p) and al_truthy(shift_p) and al_num_eq(raw_idx, 1)) else (sym("fp") if (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd"))) else sym("any")))))))
                 gidx1 = (
                     al_wrap((gidx + 1))
                     if (al_truthy(call_p) and
@@ -1604,7 +1604,7 @@ def xa_air_ra_bridge_build_defs(dvids, idx, vrep_m, opstr, target, call_p, ret_p
         sdiv_p = (al_equal(opstr, "l.sdiv") or al_equal(opstr, "l.udiv"))
         srem_p = (al_equal(opstr, "l.srem") or al_equal(opstr, "l.urem"))
         mulh_p = (al_equal(opstr, "l.mulh") or al_equal(opstr, "l.umulh"))
-        con = ([sym("fixed"), "rax"] if (al_num_eq(idx, 0) and al_truthy(x64_p) and al_truthy(sdiv_p)) else ([sym("fixed"), "rdx"] if (al_num_eq(idx, 0) and al_truthy(x64_p) and (al_truthy(srem_p) or al_truthy(mulh_p))) else ([sym("tied"), 0] if (al_num_eq(idx, 0) and al_truthy(tied0_ok)) else ((([sym("fixed"), nth(fidx, tfp)] if (fidx < 8) else sym("fp")) if al_eq(rk, sym("fp")) else (sym("fp") if al_eq(rk, sym("simd")) else ([sym("fixed"), nth(gidx, trets)] if (gidx < xa_list_len(trets)) else sym("any")))) if (al_truthy(call_p) or al_truthy(ret_p)) else (sym("fp") if (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd"))) else sym("any"))))))
+        con = ([sym("fixed"), "rax"] if (al_num_eq(idx, 0) and al_truthy(x64_p) and al_truthy(sdiv_p)) else ([sym("fixed"), "rdx"] if (al_num_eq(idx, 0) and al_truthy(x64_p) and (al_truthy(srem_p) or al_truthy(mulh_p))) else ([sym("tied"), 0] if (al_num_eq(idx, 0) and al_truthy(tied0_ok)) else ((([sym("fixed"), nth(fidx, tfp)] if ((fidx < 8) and (fidx < xa_list_len(tfp))) else sym("fp")) if al_eq(rk, sym("fp")) else (sym("fp") if al_eq(rk, sym("simd")) else ([sym("fixed"), nth(gidx, trets)] if (gidx < xa_list_len(trets)) else sym("any")))) if (al_truthy(call_p) or al_truthy(ret_p)) else (sym("fp") if (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd"))) else sym("any"))))))
         gidx1 = (
             al_wrap((gidx + 1))
             if ((al_truthy(call_p) or al_truthy(ret_p)) and
@@ -1821,8 +1821,14 @@ def xa_air_ra_bridge_catch_step_insts(insts, i, n, bmap, cstk, abn_acc, htargets
         elif al_equal(opstr, "h.catch.exit"):
             return xa_air_ra_bridge_catch_step_insts(insts, al_wrap((i + 1)), n, bmap, (tail(cstk) if pairp(cstk) else None), abn_acc, htargets_acc, None)
         else:
-            call_p = xa_air_v_any_call_op_p(opstr)
-            if (al_truthy(call_p) and pairp(cstk)):
+            throw_p = al_or(
+                xa_air_v_any_call_op_p(opstr),
+                lambda: al_or(
+                    xa_air_ra_bridge_is_h_gc_op_p(opstr),
+                    lambda: (al_equal(opstr, "h.arena.enter") or al_equal(opstr, "h.arena.exit"))
+                )
+            )
+            if (al_truthy(throw_p) and pairp(cstk)):
                 if al_truthy(pushed_full):
                     return xa_air_ra_bridge_catch_step_insts(insts, al_wrap((i + 1)), n, bmap, cstk, abn_acc, htargets_acc, True)
                 else:
@@ -1879,7 +1885,11 @@ def xa_air_ra_bridge_catch_wl(q, vis, blocks, bmap, cstk_in, abn_edges_m):
         stk1 = nth(0, sr)
         abn0 = nth(1, sr)
         htargets = nth(2, sr)
-        abn2 = (xa_append_fast(stk1, abn0) if (pairp(stk1) and al_equal(tm_op, "h.catch-ret")) else abn0)
+        abn2 = (
+            xa_append_fast(stk1, abn0)
+            if (pairp(stk1) and (al_equal(tm_op, "h.catch-ret") or al_equal(tm_op, "trap")))
+            else abn0
+        )
         abn_m1 = (abn_edges_m if (abn2 is None) else map_put(abn_edges_m, bid, xa_air_ra_iset_from_list(abn2)))
         succs = xa_air_ra_bridge_catch_succs(blocks, blk, bmap)
         pr1 = xa_air_ra_bridge_catch_wl_push(succs, stk1, cstk_in, q1, vis)

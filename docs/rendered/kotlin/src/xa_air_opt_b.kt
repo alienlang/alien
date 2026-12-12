@@ -5851,7 +5851,8 @@ private fun xaAirIpaChainUniqP(op: Any?, vt: Any?, blocks: Any?, inc1: Any?, uc:
                     val args = if (ins == null) null else xaAirInstArgs(ins)
                     return !(pairp(args) &&
                         xaAirVOpTag(args.first) == "imm-sym" &&
-                        xaAirVOpArg1(args.first).toString() == "rt_b_f64")
+                        (xaAirVOpArg1(args.first).toString() == "rt_b_f64" ||
+                            xaAirVOpArg1(args.first).toString() == "rt_b_f64_i64"))
                 }
                 else -> {
                     return true

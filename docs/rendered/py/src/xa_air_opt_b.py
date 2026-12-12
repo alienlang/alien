@@ -4963,7 +4963,8 @@ def xa_air_ipa_chain_uniq_p(op, vt, blocks, inc1, uc, fuel: int) -> bool:
             args = (None if (ins is None) else xa_air_inst_args(ins))
             return al_bool((not (pairp(args) and
                 al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
-                al_equal(str(xa_air_v_op_arg1(head(args))), "rt_b_f64"))))
+                (al_equal(str(xa_air_v_op_arg1(head(args))), "rt_b_f64") or
+                    al_equal(str(xa_air_v_op_arg1(head(args))), "rt_b_f64_i64")))))
         else:
             return True
 

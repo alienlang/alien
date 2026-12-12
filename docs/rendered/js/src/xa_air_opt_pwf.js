@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 268 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 270 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4910,6 +4910,66 @@ function xaAirOptKdCollectSeeds(fns, data) {
   return xaAirOptKdScanFns(fns, xaAirOptKdScanDataStk(data, new Map()), new Map());
 }
 
+/** Stamp `"fix"` onto any `val` param whose closed-world KD seed is a singleton tagged-fixnum constant `(w . w)` with `(w & 7) == 0`. */
+// local
+function xaAirOptKdStampFixPs(ps, tup, acc, chg) {
+  if (((ps === null) || (tup === null))) {
+    return cons(reverse(acc), chg);
+  } else {
+    const p = head(ps);
+    const iv = head(tup);
+    const fs = xaAirVParamFacts(p);
+    const addP = (
+      pairp(iv) &&
+      (
+        al_equal(al_str(xaAirVParamType(p)), "val") &&
+        (
+          al_bool((head(iv) === tail(iv))) &&
+          (
+            al_bool((xaAirOptKbAnd(head(iv), 7n) === 0n)) &&
+            al_bool((!(al_truthy(xaAirVHasFactP(fs, "fix")))))
+          )
+        )
+      )
+    );
+    const np = (al_truthy(addP) ? [xaAirVParamName(p), xaAirVParamType(p), cons("fix", fs)] : p);
+    return xaAirOptKdStampFixPs(tail(ps), tail(tup), cons(np, acc), (al_truthy(chg) ? chg : addP));
+  }
+}
+
+/** Sync proven singleton-fixnum KD entry seeds onto `fn` and entry-block params when entry has no internal predecessors. */
+// local
+function xaAirOptKdStampFixFn(fn, tup) {
+  const blks = xaAirFnBlocks(fn);
+  const nb = al_len(blks);
+  if (((nb === 0n) || al_truthy(xaAirOptHInlineEntryHasPredP(blks, 0n, nb, xaAirFnBlkidx(fn))))) {
+    return fn;
+  } else {
+    const b0 = al_vec_ref(blks, 0n);
+    const fp = xaAirOptKdStampFixPs(xaAirFnParams(fn), tup, null, null);
+    const bp = xaAirOptKdStampFixPs(xaAirBlkParams(b0), tup, null, null);
+    if (((!al_truthy(tail(fp))) && (!al_truthy(tail(bp))))) {
+      return fn;
+    } else {
+      const nb0 = xaAirMkBlk(0n, xaAirBlkName(b0), head(bp), xaAirBlkInsts(b0), xaAirBlkTerm(b0), xaAirBlkAttrs(b0));
+      const nblks = xaAirOptHMergeBlks(blks, 0n, nb, mapPut(new Map(), 0n, nb0), null);
+      const fn1 = xaAirMkFn(
+        xaAirFnName(fn),
+        head(fp),
+        xaAirFnRets(fn),
+        xaAirFnEffects(fn),
+        xaAirFnCaps(fn),
+        nblks,
+        new Map(),
+        null,
+        new Map(),
+        xaAirFnAttrs(fn)
+      );
+      return xaAirOptRebuildFn(fn1, nblks);
+    }
+  }
+}
+
 /** Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`. */
 function xaAirOptKdApplyOne(fn, kdCtx) {
   if (((kdCtx === null) || (al_len(tail(kdCtx)) === 0n))) {
@@ -4926,10 +4986,15 @@ function xaAirOptKdApplyOne(fn, kdCtx) {
         ? ((xaListLen(tup) === xaListLen(xaAirFnParams(fn))) ? xaAirOptKdHasNonnilP(tup) : null)
         : null
     );
-    if (al_truthy(ok)) {
-      return xaAirOptKdFnSeeded(fn, tup);
-    } else {
+    if ((!al_truthy(ok))) {
       return fn;
+    } else {
+      const fn1 = xaAirOptKdFnSeeded(fn, tup);
+      if (al_eq(fn1, fn)) {
+        return fn;
+      } else {
+        return xaAirOptKdStampFixFn(fn1, tup);
+      }
     }
   }
 }

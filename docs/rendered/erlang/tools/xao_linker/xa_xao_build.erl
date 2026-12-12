@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 135 fns, 0 structs | 49 effectful]
+% [Alien pure view (erlang) | 136 fns, 0 structs | 49 effectful]
 % effects: sys-exec=7
 -module(alien_mod).
 -export([xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_any_has_defmacro_loop_with/2, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop_with/4, xal_package_unit_srcs_loop/3, xal_prelude_macro_names_loop/2, xal_prelude_macro_names/1, xal_unit_needs_mexp_loop/4, xal_unit_needs_mexp_p/2, xal_xme_path_narrow/7, xal_index_pre_mod_entries/2, xal_split_prelude_parts/5, xal_split_prelude/2, xal_unit_mod_refs_loop/8, xal_unit_narrow_pre_shas/2, xal_ref_mod_entries_loop/3, xal_xme_collect_loop/14, xal_xme_load_fstats/7, xal_upre_path/5, xal_parse_upre/1, xal_cleanup_upre_tmps/2, xal_exec_upre_job_nt/2, xal_upre_collect_loop/10, xal_upre_merge_types/2, xal_upre_types_list/3, xal_upre_put_strs/2, xal_upre_put_mod_pubs/2, xal_upre_put_mod_exps/3, xal_upre_refs_hit_pub_p/2, xal_upre_merge_mods/3, xal_upre_merge_items/4, xal_format_sexp_lines/2, xal_upre_load_merge/11, xal_prepare_macro_fstats_with/8, xal_prelude_memo_path/3, xal_package_all_src/2, xal_extract_macro_prelude/4, xal_macro_fstats_from_prelude/11, xal_prepare_macro_fstats_full/10, xal_prepare_macro_fstats/7, xal_plan_user_objs/23, xal_plan_all_objs/7, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_cleanup_stage_info/1, xal_finish_build_staged/8, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_hex_run_p/3, xal_legacy_hex16_before_p/2, xal_may_be_legacy_entry_p/1, xal_scan_reap_needs_loop/3, xal_cache_reap_needs/1, xal_check_cache_entries_script/0, xal_has_bad_ctrl_loop/3, xal_has_bad_ctrl_p/1, xal_abs_path_p/1, xal_has_dot_seg_p/1, xal_lstat_symlink_p/1, xal_dir_p/1, xal_match_at_loop/5, xal_proc_env_find_loop/5, xal_getenv/1, xal_current_dir/0, xal_realpath_f_loop/4, xal_realpath_f/1, xal_logical_cwd/0, xal_walk_abs_symlink_stack/2, xal_check_abs_symlink_hit/1, xal_path_symlink_hit/1, xal_prepare_cache_dir/1, xal_strip_trail_slashes_loop/2, xal_strip_trail_slashes/1, xal_split_segs_loop/5, xal_split_segs/1, xal_abs_parent/1, xal_realpath_m_loop/3, xal_realpath_missing/1, xal_resolve_out_native/1, xal_in_dir_p/2, xal_stat_may_be_ef_p/2, xal_read_proc_env/0, xal_env_get_loop/5, xal_env_get/2, xal_default_key_from_env/1, xal_trim_trail_lf/2, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias_sh/5, xal_native_same_p/4, xal_native_in_dir_p/5, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias_native_loop/5, xal_output_input_alias/2, xal_norm_target/1]).
@@ -1335,8 +1335,17 @@ xal_pre_push_list(Xs, Stk) ->
         end
     end.
 
-%% Return true if AST worklist `stk` calls `sym`/`string-to-symbol` (or passes either to `apply`/`funcall`),
-%% ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
+%% True when lowercased call head `hn` can dynamically synthesize symbols from strings at macro-expand time.
+% local
+% -spec xal_pre_dyn_sym_fn_p(string()) -> boolean().
+xal_pre_dyn_sym_fn_p(Hn) ->
+    ((Hn =:= "sym") orelse
+        (Hn =:= "string-to-symbol") orelse
+        (Hn =:= "parse-lisp") orelse
+        (Hn =:= "try-parse-lisp")).
+
+%% Return true if AST worklist `stk` calls `sym`/`string-to-symbol`/`parse-lisp`/`try-parse-lisp`
+%% (or passes any of them to `apply`/`funcall`), ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
 % local
 % -spec xal_pre_ast_calls_sym_p(list()) -> boolean().
 xal_pre_ast_calls_sym_p(Stk) ->
@@ -1350,16 +1359,13 @@ xal_pre_ast_calls_sym_p(Stk) ->
                 case (is_atom(Hd) andalso (not (Hd =:= nil orelse Hd =:= []))) of
                     true ->
                         Hn = string:lowercase(al_str(Hd)),
-                        case ((Hn =:= "sym") orelse (Hn =:= "string-to-symbol")) of
+                        case al_truthy(xal_pre_dyn_sym_fn_p(Hn)) of
                             true -> true;
                             false -> case ((Hn =:= "funcall") orelse (Hn =:= "apply")) of
                                 true -> case (al_pairp(al_cdr(X)) andalso
                                     is_atom(al_car(al_cdr(X))) andalso
                                     (not al_null(al_car(al_cdr(X)))) andalso
-                                    al_truthy(begin
-                                        Fn = string:lowercase(al_str(al_car(al_cdr(X)))),
-                                        ((Fn =:= "sym") orelse (Fn =:= "string-to-symbol"))
-                                    end)) of
+                                    al_truthy(xal_pre_dyn_sym_fn_p(string:lowercase(al_str(al_car(al_cdr(X))))))) of
                                     true -> true;
                                     false -> xal_pre_ast_calls_sym_p(xal_pre_push_list(al_cdr(X), Rem))
                                 end;
@@ -1375,7 +1381,7 @@ xal_pre_ast_calls_sym_p(Stk) ->
             end
     end.
 
-%% Verify a macro-bearing unit has no macro-generating `defmacro` and no private macro paired with dynamic `(sym ...)`/`(intern ...)`.
+%% Verify a macro-bearing unit has no macro-generating `defmacro` and track `(has-priv . has-sym)` across top-level & `(module ...)` forms.
 % local
 % -spec xal_pre_forms_safe_p(any(), any(), boolean(), boolean(), boolean()) -> {boolean(), {boolean(), boolean()}}.
 xal_pre_forms_safe_p(Forms, ExpSet, InMod, HasPriv, HasSym) ->
@@ -1401,9 +1407,19 @@ xal_pre_forms_safe_p(Forms, ExpSet, InMod, HasPriv, HasSym) ->
                     case ((Hn =:= "module") andalso al_pairp(al_cdr(F))) of
                         true -> Es = xal_pre_mod_exp_set(al_cdr(al_cdr(F)), #{}),
                         Sub = xal_pre_forms_safe_p(al_cdr(al_cdr(F)), Es, true, nil, nil),
-                        case (not al_truthy(al_car(Sub))) of
+                        Hp2 = case HasPriv of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                al_car(al_cdr(Sub))
+                        end,
+                        Hs2 = case HasSym of
+                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            _ ->
+                                al_cdr(al_cdr(Sub))
+                        end,
+                        case ((not al_truthy(al_car(Sub))) orelse (al_truthy(Hp2) andalso al_truthy(Hs2))) of
                             true -> [nil | al_cons(true, true)];
-                            false -> xal_pre_forms_safe_p(al_cdr(Forms), ExpSet, InMod, HasPriv, HasSym)
+                            false -> xal_pre_forms_safe_p(al_cdr(Forms), ExpSet, InMod, Hp2, Hs2)
                         end;
                         false -> case (Hn =:= "defmacro") of
                             true -> Body = case (al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
@@ -1421,49 +1437,52 @@ xal_pre_forms_safe_p(Forms, ExpSet, InMod, HasPriv, HasSym) ->
                                     ((not (ExpSet =:= star)) andalso (not maps:is_key(Mn, ExpSet)));
                                 false -> nil
                             end,
-                            case al_truthy(xal_pre_ast_has_sym_p([Body], "defmacro")) of
+                            Hp2_1 = case HasPriv of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> IsPriv end,
+                            Hs2_1 = case HasSym of
+                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                _ ->
+                                    xal_pre_ast_calls_sym_p([Body])
+                            end,
+                            case (al_truthy(xal_pre_ast_has_sym_p([Body], "defmacro")) orelse
+                                (al_truthy(Hp2_1) andalso al_truthy(Hs2_1))) of
                                 true -> [nil | al_cons(true, true)];
-                                false ->
-                                    xal_pre_forms_safe_p(
-                                        al_cdr(Forms),
-                                        ExpSet,
-                                        InMod,
-                                        case HasPriv of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> IsPriv end,
-                                        case HasSym of
-                                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                            _ ->
-                                                xal_pre_ast_calls_sym_p([Body])
-                                        end
-                                    )
+                                false -> xal_pre_forms_safe_p(al_cdr(Forms), ExpSet, InMod, Hp2_1, Hs2_1)
                             end;
-                            false -> xal_pre_forms_safe_p(
-                                al_cdr(Forms),
-                                ExpSet,
-                                InMod,
-                                HasPriv,
-                                case HasSym of
-                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                    _ ->
-                                        xal_pre_ast_calls_sym_p([F])
-                                end
-                            )
+                            false -> Hs2_2 = case HasSym of
+                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                _ ->
+                                    xal_pre_ast_calls_sym_p([F])
+                            end,
+                            case (al_truthy(HasPriv) andalso al_truthy(Hs2_2)) of
+                                true -> [nil | al_cons(true, true)];
+                                false -> xal_pre_forms_safe_p(al_cdr(Forms), ExpSet, InMod, HasPriv, Hs2_2)
+                            end
                         end
                     end
             end
     end.
 
-%% True when unit source `src` is safe for filtered macro-prelude extraction.
+%% Classify unit source `src` for filtered prelude extraction: returns `(cons safe-p (cons has-priv has-sym))`.
 % local
-% -spec xal_unit_safe_for_filtered_pre_p(string()) -> boolean().
-xal_unit_safe_for_filtered_pre_p(Src) ->
-    case (not al_truthy(xal_may_have_defmacro_p(Src))) of
-        true -> true;
-        false ->
+% -spec xal_unit_pre_safety(string()) -> {boolean(), {boolean(), boolean()}}.
+xal_unit_pre_safety(Src) ->
+    case al_truthy(xal_may_have_defmacro_p(Src)) of
+        true ->
             Pr = al_try_parse_lisp(Src),
             case (al_at(Pr, 0) =:= ok) of
-                true ->
-                    al_car(xal_pre_forms_safe_p(al_at(Pr, 1), star, nil, nil, nil));
-                false -> nil
+                true -> xal_pre_forms_safe_p(al_at(Pr, 1), star, nil, nil, nil);
+                false -> [nil | al_cons(true, true)]
+            end;
+        false ->
+            Low = string:lowercase(Src),
+            case ((string_find(Low, "sym", 0) < 0) andalso (string_find(Low, "parse-lisp", 0) < 0)) of
+                true -> [true | [nil]];
+                false ->
+                    Pr_1 = al_try_parse_lisp(Src),
+                    case (al_at(Pr_1, 0) =:= ok) of
+                        true -> [true | al_cons(nil, xal_pre_ast_calls_sym_p(al_at(Pr_1, 1)))];
+                        false -> [nil | al_cons(true, true)]
+                    end
             end
     end.
 
@@ -1651,26 +1670,37 @@ xal_pre_add_src_imps(S, TokSet) ->
         false -> TokSet
     end.
 
-%% Scan tokens of every unit index in `wl` into `tok-set` and check safety of each macro-bearing unit.
+%% Scan tokens of every unit index in `wl` into `tok-set` and check cross-unit filtered-prelude safety `(has-priv, has-sym)`.
 %% Units with a complete `.xpu` slice (`need-full = nil`) contribute their exact compiler-computed `ext-refs`
 %% plus their imported module names instead of blindly scanning quoted datums (e.g. HTML5 tag lists containing `'main`).
 % local
-% -spec xal_pre_scan_wl(xal_intlist(), #{integer() => any()}, xal_strset(), boolean()) -> {boolean(), xal_strset()}.
-xal_pre_scan_wl(Wl, Umap, TokSet, SeedP) ->
+% -spec xal_pre_scan_wl(xal_intlist(), #{integer() => any()}, xal_strset(), boolean(), boolean(), boolean()) -> list().
+xal_pre_scan_wl(Wl, Umap, TokSet, SeedP, HasPriv, HasSym) ->
     case (Wl =:= nil orelse Wl =:= []) of
-        true -> al_cons(true, TokSet);
+        true -> al_vec([true, TokSet, HasPriv, HasSym]);
         false ->
             Ent = maps:get(al_car(Wl), Umap, nil),
             S = al_car(Ent),
             U = al_cdr(Ent),
-            case (not al_truthy(xal_unit_safe_for_filtered_pre_p(S))) of
-                true -> al_cons(nil, TokSet);
+            Sf = xal_unit_pre_safety(S),
+            Hp2 = case HasPriv of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    al_car(al_cdr(Sf))
+            end,
+            Hs2 = case HasSym of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    al_cdr(al_cdr(Sf))
+            end,
+            case ((not al_truthy(al_car(Sf))) orelse (al_truthy(Hp2) andalso al_truthy(Hs2))) of
+                true -> al_vec([nil, TokSet, true, true]);
                 false ->
                     Ts1 = case (al_truthy(SeedP) andalso al_null(al_nth(5, U))) of
                         true -> xal_pre_add_src_imps(S, xal_pre_add_ext_refs(al_nth(7, U), TokSet));
                         false -> xal_pre_scan_toks(S, xal_skip_shebang(S, al_len(S)), al_len(S), TokSet)
                     end,
-                    xal_pre_scan_wl(al_cdr(Wl), Umap, Ts1, SeedP)
+                    xal_pre_scan_wl(al_cdr(Wl), Umap, Ts1, SeedP, Hp2, Hs2)
             end
     end.
 
@@ -1690,10 +1720,10 @@ xal_pre_pull_deps(I, N, Umap, TokSet, Rset, NewWl) ->
         end
     end.
 
-%% Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator is present.
+%% Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator/dynamic-sym is present.
 % local
-% -spec xal_pre_closure_loop(xal_intlist(), integer(), #{integer() => any()}, xal_strset(), #{integer() => boolean()}, boolean()) -> any().
-xal_pre_closure_loop(Wl, N, Umap, TokSet, Rset, SeedP) ->
+% -spec xal_pre_closure_loop(xal_intlist(), integer(), #{integer() => any()}, xal_strset(), #{integer() => boolean()}, boolean(), boolean(), boolean()) -> any().
+xal_pre_closure_loop(Wl, N, Umap, TokSet, Rset, SeedP, HasPriv, HasSym) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true ->
             case (al_len(Rset) < N) of
@@ -1701,12 +1731,12 @@ xal_pre_closure_loop(Wl, N, Umap, TokSet, Rset, SeedP) ->
                 false -> nil
             end;
         false ->
-            Sc = xal_pre_scan_wl(Wl, Umap, TokSet, SeedP),
-            case (not al_truthy(al_car(Sc))) of
+            Sc = xal_pre_scan_wl(Wl, Umap, TokSet, SeedP, HasPriv, HasSym),
+            case (not al_truthy(al_at(Sc, 0))) of
                 true -> nil;
                 false ->
-                    Pr = xal_pre_pull_deps(0, N, Umap, al_cdr(Sc), Rset, nil),
-                    xal_pre_closure_loop(al_cdr(Pr), N, Umap, al_cdr(Sc), al_car(Pr), nil)
+                    Pr = xal_pre_pull_deps(0, N, Umap, al_at(Sc, 1), Rset, nil),
+                    xal_pre_closure_loop(al_cdr(Pr), N, Umap, al_at(Sc, 1), al_car(Pr), nil, al_at(Sc, 2), al_at(Sc, 3))
             end
     end.
 
@@ -1737,7 +1767,22 @@ xal_pre_skip_balanced(S, I, N, Depth) ->
                                         true -> al_wrap((I + 1));
                                         false -> xal_pre_skip_balanced(S, al_wrap((I + 1)), N, al_wrap((Depth - 1)))
                                     end;
-                                    false -> xal_pre_skip_balanced(S, al_wrap((I + 1)), N, Depth)
+                                    false -> case ((C =:= 44) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 64)) of
+                                        true -> xal_pre_skip_balanced(S, al_wrap((I + 2)), N, Depth);
+                                        false -> case al_truthy(xal_is_lisp_delim(C)) of
+                                            true -> xal_pre_skip_balanced(S, al_wrap((I + 1)), N, Depth);
+                                            false -> {values, E, _Up} = xal_scan_lisp_atom(S, I, N, nil),
+                                            xal_pre_skip_balanced(
+                                                S,
+                                                case (E > I) of
+                                                    true -> E;
+                                                    false -> al_wrap((I + 1))
+                                                end,
+                                                N,
+                                                Depth
+                                            )
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -1949,7 +1994,17 @@ end, PreTxt, XmeM, XmeI, Err};
                                             false -> nil
                                         end,
                                         Rset = case al_truthy(Seed) of
-                                            true -> xal_pre_closure_loop(al_at(Seed, 2), al_at(Seed, 3), al_at(Seed, 0), #{}, al_at(Seed, 1), true);
+                                            true ->
+                                                xal_pre_closure_loop(
+                                                    al_at(Seed, 2),
+                                                    al_at(Seed, 3),
+                                                    al_at(Seed, 0),
+                                                    #{},
+                                                    al_at(Seed, 1),
+                                                    true,
+                                                    nil,
+                                                    nil
+                                                );
                                             false -> nil
                                         end,
                                         {values, EffP_2, EffF_2, Pt_1, XmeM_2, XmeI_2, Err_2} = case al_truthy(Rset) of

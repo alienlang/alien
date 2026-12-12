@@ -533,9 +533,18 @@
           (query-scan q (fx+ end 1) n key)))))
 
   ;; Lookup the first matching raw query parameter value on req (zero map allocation).
+  ;; Fast-paths the common first-parameter "key=val" shape when key itself contains neither '=' nor '&'.
   (def req-query-get ((req WebReq) (key str)) -> (? str)
-    (let ((q (webreq-raw-query req)))
-      (query-scan q 0 (len q) key)))
+    (let* ((q (webreq-raw-query req))
+           (n (len q))
+           (kn (len key)))
+      (cond
+        ((fx= n 0) nil)
+        ((and (fx> n kn) (fx= (byte q kn) 61) (string-eq-at q 0 key)
+              (fx< (bytes-find-byte key 0 61) 0) (fx< (bytes-find-byte key 0 38) 0))
+         (let ((amp (bytes-find-byte q (fx+ kn 1) 38)))
+           (sub q (fx+ kn 1) (if (fx< amp 0) n amp))))
+        (t (query-scan q 0 n key)))))
 
   ;; Build an empty-body response (e.g. 204, 304, 405).
   (def resp-empty ((status i64)) -> WebResp
@@ -659,6 +668,15 @@
       (505 "HTTP Version Not Supported")
       (else "Status")))
 
+  ;; Strictly parse an ASCII-digit-only non-negative fixnum of length <= 16 (cannot overflow 2^59).
+  (def- parse-digits-short ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
+    (if (fx>= i n)
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9))
+          nil
+          (parse-digits-short s (fx+ i 1) n (fx+ (fx* acc 10) d))))))
+
   ;; Strictly parse an ASCII-digit-only non-negative fixnum (rejects signs, spaces, overflow > 2^59).
   (def- parse-digits-loop ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
     (if (fx>= i n)
@@ -671,7 +689,10 @@
   ;; Parse a strict non-negative ASCII decimal integer (for Content-Length and typed route params).
   (def parse-nonneg-i64-strict ((s str)) -> (? i64)
     (let ((n (len s)))
-      (if (or (fx= n 0) (fx> n 18)) nil (parse-digits-loop s 0 n 0))))
+      (cond
+        ((or (fx= n 0) (fx> n 18)) nil)
+        ((fx<= n 16) (parse-digits-short s 0 n 0))
+        (t (parse-digits-loop s 0 n 0)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. RFC 9110 8.6 HEAD Framing & RFC 8297 103 Early Hints

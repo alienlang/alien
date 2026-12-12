@@ -851,13 +851,13 @@ func xaStdParseEnd(_ items: Any?, _ pfx: Any?, _ parents: Any?) -> (String, Any)
     }
 }
 
-/// Wraps pending prefixes and adds a non-dot value to the current frame.
+/// Wraps pending prefixes and adds a non-dot value to the current frame (kept for bootstrap stdlib parity).
 func xaStdAttach(_ val: Any?, _ s: String, _ idx: Int64, _ n: Int64, _ items: Any?, _ pfx: Any?, _ kind: Int64, _ parents: Any?) -> (String, Any) {
     let v = (pfx == nil ? val : xaStdWrapQuotes(val, pfx))
     return xaStdParseLoop(s, idx, n, (v, items), nil, kind, parents)
 }
 
-/// Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+/// Closes the active frame (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 func xaStdParseRparen(_ s: String, _ idx: Int64, _ n: Int64, _ items: Any?, _ pfx: Any?, _ kind: Int64, _ parents: Any?) -> (String, Any) {
     if parents == nil {
         return xaStdTokLoop(s, idx, n, "Unexpected ')'")
@@ -873,7 +873,7 @@ func xaStdParseRparen(_ s: String, _ idx: Int64, _ n: Int64, _ items: Any?, _ pf
     }
 }
 
-/// Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+/// Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 func xaStdParseDelimited(_ s: String, _ idx: Int64, _ n: Int64, _ items: Any?, _ pfx: Any?, _ kind: Int64, _ parents: Any?, _ cc: Int64) -> (String, Any) {
     let (nidx, sv) = xaStdReadDelimited(s, idx, n, cc)
     if nidx == nil {
@@ -884,6 +884,7 @@ func xaStdParseDelimited(_ s: String, _ idx: Int64, _ n: Int64, _ items: Any?, _
 }
 
 /// Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
+/// Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
 func xaStdParseLoop(_ s: String, _ idx: Int64, _ n: Int64, _ items: Any?, _ pfx: Any?, _ kind: Int64, _ parents: Any?) -> (String, Any) {
     let idx_2 = xaStdSkipWs(s, idx, n)
     if idx_2 >= n {
@@ -898,7 +899,20 @@ func xaStdParseLoop(_ s: String, _ idx: Int64, _ n: Int64, _ items: Any?, _ pfx:
         if cc == 40 {
             return xaStdParseLoop(s, next, n, nil, nil, 1, (((kind, items), pfx), parents))
         } else if cc == 41 {
-            return xaStdParseRparen(s, next, n, items, pfx, kind, parents)
+            if parents == nil {
+                return xaStdTokLoop(s, next, n, "Unexpected ')'")
+            } else if pfx != nil {
+                return xaStdTokLoop(s, next, n, "Dangling quote before ')'")
+            } else if (kind == 6 && xaStdDotPenultP(items) != nil) {
+                return xaStdTokLoop(s, next, n, "Dotted pair syntax not allowed inside vector literal")
+            } else {
+                let val = xaStdCloseFrame(kind, items)
+                let parent = parents.0
+                let head = parent.0
+                let ppfx = parent.1
+                let v = (ppfx == nil ? val : xaStdWrapQuotes(val, ppfx))
+                return xaStdParseLoop(s, next, n, (v, head.1), nil, head.0, parents.1)
+            }
         } else if cc == 59 {
             return xaStdParseLoop(s, xaStdSkipComment(s, next, n), n, items, pfx, kind, parents)
         } else if (cc == 35 && next < n && charCodeAt(s, next) == 40) {
@@ -914,7 +928,14 @@ func xaStdParseLoop(_ s: String, _ idx: Int64, _ n: Int64, _ items: Any?, _ pfx:
                 return xaStdParseLoop(s, next, n, items, ("unquote", pfx), kind, parents)
             }
         } else if (cc == 34 || cc == 124) {
-            return xaStdParseDelimited(s, next, n, items, pfx, kind, parents, cc)
+            let (nidx, sv) = xaStdReadDelimited(s, next, n, cc)
+            if nidx == nil {
+                return ["err", sv]
+            } else {
+                let val = (cc == 124 ? sym(sv) : sv)
+                let v = (pfx == nil ? val : xaStdWrapQuotes(val, pfx))
+                return xaStdParseLoop(s, nidx, n, (v, items), nil, kind, parents)
+            }
         } else {
             let end = xaStdScanAtom(s, next, n)
             if (end == next && cc == 46) {

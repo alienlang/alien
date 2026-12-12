@@ -2385,14 +2385,14 @@ func xaDwlFnVars(_ recs: Any?, _ fstarts: Any?, _ flo: Any?, _ fhi: Any?, _ img:
 }
 
 /// Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-func xaDwlParamLocRels(_ rs: Any?, _ pos: Any?, _ rel1: Any?, _ ptrP: Any?, _ acc: Any?) -> Any? {
+func xaDwlParamLocRels(_ rs: Any?, _ pos: Any?, _ rel1: Any?, _ a64: Any?, _ ptrP: Any?, _ acc: Any?) -> Any? {
     if (rs == nil || rel1 == nil) {
         return acc
     } else {
         let r = rs.0
-        let e = xaDwlHomeExpr(nth(2, r), true, ptrP)
+        let e = xaDwlHomeExpr(nth(2, r), a64, ptrP)
         let esz = 18 + Int64(e.count)
-        return xaDwlParamLocRels(rs.1, pos + esz, rel1, ptrP, ((pos + 8, rel1), ((pos, rel1), acc)))
+        return xaDwlParamLocRels(rs.1, pos + esz, rel1, a64, ptrP, ((pos + 8, rel1), ((pos, rel1), acc)))
     }
 }
 
@@ -2449,7 +2449,7 @@ func xaDwlFnParamsRel(_ names: Any?, _ ptys: Any?, _ ranges: Any?, _ base: Any?,
         } else {
             let ptrP = xaDwlPtrTypeP(tk)
             let ll = xaDwlLoclist(rs, base, nil, a64, ptrP)
-            let pr = xaDwlParamLocRels(rs, pos, rel1, ptrP, rels)
+            let pr = xaDwlParamLocRels(rs, pos, rel1, a64, ptrP, rels)
             return xaDwlFnParamsRel(
                 names.1,
                 pt1,

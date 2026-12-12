@@ -1507,7 +1507,7 @@ def xa_obj_elf_emit_x64_trelocs_fast(trelocs, text_sz, local_m, ext_idx_m, blk, 
             is_ext = (al_eq(skind, sym("ext")) or al_equal(skind, "ext"))
             lr = (None if al_truthy(is_ext) else xa_obj_elf_resolve_local_fast(skind, sname, local_m))
             sidx = (xa_obj_elf_resolve_ext(sname, ext_idx_m) if al_truthy(is_ext) else head(lr))
-            ra = (al_wrap((addend - delta)) if al_truthy(is_ext) else al_wrap(((tail(lr) + addend) - delta)))
+            ra = ((addend - delta) if al_truthy(is_ext) else ((tail(lr) + addend) - delta))
             _chk = xa_obj_elf_chk_pic_addend(ra, sname)
             flush = al_bool((nblk >= 512))
             done1 = (xa_obj_elf_close_blk(blk, done) if al_truthy(flush) else done)
@@ -1673,7 +1673,13 @@ def xa_obj_elf_emit(bundle0):
     shs = xa_obj_elf_build_shstr(text_sec_name)
     shstr_str = nth(0, shs)
     shstr_sz = al_len(shstr_str)
-    text_off = 64
+    _achk = (
+        True
+        if al_num_eq((text_align & al_wrap((text_align - 1))), 0)
+        else raise_err(("xa-obj-elf-emit: text section alignment must be a power of two: " + str(text_align)))
+    )
+    text_off = xa_obj_elf_align(64, text_align)
+    pad_ehdr = al_wrap((text_off - 64))
     data_off = xa_obj_elf_align(al_wrap((text_off + text_sz)), 16)
     pad_text = al_wrap((data_off - al_wrap((text_off + text_sz))))
     after_data = al_wrap((data_off + data_sz))
@@ -1723,6 +1729,7 @@ def xa_obj_elf_emit(bundle0):
     return bytes_concat(
         [
             ehdr_str,
+            xa_obj_elf_zeros_str(pad_ehdr),
             text_str,
             xa_obj_elf_zeros_str(pad_text),
             data_str,

@@ -1969,7 +1969,7 @@ private func xaFsX64PeepMul10(_ xs: Any?, _ acc: Any?) -> Any? {
                 nth(1, i6) == r &&
                 !(nth(2, i6) == r) &&
                 pairp(i7) &&
-                (i7.0 == 5 || i7.0 == 6 || i7.0 == 76) &&
+                i7.0 == 76 &&
                 (nth(1, i7) == "e" || nth(1, i7) == "ne" || nth(1, i7) == "z" || nth(1, i7) == "nz") &&
                 xaFsX64FlagsDeadP(xaFsX64NextReal(tail7.1)) != nil)
         }()) != nil) {
@@ -4281,6 +4281,7 @@ private func xaFsHlPreDefs(_ iv: Any?, _ i: Any?, _ n: Any?, _ m: Any?) -> Any? 
         let k = ({
             if (op == "l.add" &&
                 pairp(dsts) &&
+                String(xaAirVDstType(dsts.0)) == "i64" &&
                 pairp(args) &&
                 pairp(args.1) &&
                 nth(1, args) == ["imm-i", 0] &&
@@ -4311,13 +4312,14 @@ private func xaFsHlPickBest(_ ks: Any?, _ cntM: Any?, _ taken: Any?, _ bestK: An
 }
 
 /// Select up to `rem` constants to hoist into preheader, reusing preheader defs in `pre-m` when present.
-private func xaFsHlPickN(_ ks: Any?, _ cntM: Any?, _ preM: Any?, _ valtbl: Any?, _ rem: Any?, _ id: Any?, _ km: Any?, _ insAcc: Any?) -> Any? {
+/// Returns `(list km pins-km pins id)` where `pins-km` holds only newly prepended constants (dominating all of `pre`).
+private func xaFsHlPickN(_ ks: Any?, _ cntM: Any?, _ preM: Any?, _ valtbl: Any?, _ rem: Any?, _ id: Any?, _ km: Any?, _ pkm: Any?, _ insAcc: Any?) -> Any? {
     if rem <= 0 {
-        return [km, reverse(insAcc), id]
+        return [km, pkm, reverse(insAcc), id]
     } else {
         let bk = xaFsHlPickBest(ks, cntM, km, nil, 0)
         if bk == nil {
-            return [km, reverse(insAcc), id]
+            return [km, pkm, reverse(insAcc), id]
         } else if (preM.index(forKey: bk) != nil) {
             return xaFsHlPickN(
                 ks,
@@ -4327,6 +4329,7 @@ private func xaFsHlPickN(_ ks: Any?, _ cntM: Any?, _ preM: Any?, _ valtbl: Any?,
                 rem - 1,
                 id,
                 km.merging([bk: preM[bk]]) { _, new in new },
+                pkm,
                 insAcc
             )
         } else {
@@ -4341,6 +4344,7 @@ private func xaFsHlPickN(_ ks: Any?, _ cntM: Any?, _ preM: Any?, _ valtbl: Any?,
                 rem - 1,
                 fr.1,
                 km.merging([bk: vn]) { _, new in new },
+                pkm.merging([bk: vn]) { _, new in new },
                 (mi, insAcc)
             )
         }
@@ -4425,35 +4429,27 @@ private func xaFsHlLoops(_ hdrs: Any?, _ hm: Any?, _ predsM: Any?, _ rn: Any?, _
             return xaFsHlLoops(hdrs.1, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, id, isX64, chg)
         } else {
             let cr = xaFsHlCountBlks(bids, bm, isX64, [:], nil)
-            let e0 = bm[0]
-            let pm0 = xaFsHlPreDefs(e0, 0, Int64(e0.count), [:])
             let preM = ({
-                if (numberp(pre) && !(pre == 0)) {
-                    let pv0 = bm[pre]
-                    return xaFsHlPreDefs(pv0, 0, Int64(pv0.count), pm0)
+                if pre == "entry" {
+                    return [:]
                 } else {
-                    return pm0
+                    let e0 = bm[0]
+                    let pm0 = xaFsHlPreDefs(e0, 0, Int64(e0.count), [:])
+                    if (numberp(pre) && !(pre == 0)) {
+                        let pv0 = bm[pre]
+                        return xaFsHlPreDefs(pv0, 0, Int64(pv0.count), pm0)
+                    } else {
+                        return pm0
+                    }
                 }
             }())
-            let pr = xaFsHlPickN(cr.1, cr.0, preM, valtbl, 4, id, [:], nil)
+            let pr = xaFsHlPickN(cr.1, cr.0, preM, valtbl, 4, id, [:], [:], nil)
             let km = nth(0, pr)
-            let pins = nth(1, pr)
+            let pkm = nth(1, pr)
+            let pins = nth(2, pr)
+            let nid = nth(3, pr)
             if Int64(km.count) == 0 {
-                return xaFsHlLoops(
-                    hdrs.1,
-                    hm,
-                    predsM,
-                    rn,
-                    rpo,
-                    blocks,
-                    blkidx,
-                    valtbl,
-                    bm,
-                    entryIns,
-                    nth(2, pr),
-                    isX64,
-                    chg
-                )
+                return xaFsHlLoops(hdrs.1, hm, predsM, rn, rpo, blocks, blkidx, valtbl, bm, entryIns, nid, isX64, chg)
             } else {
                 let bm1 = xaFsHlRwBlks(bids, bm, isX64, km)
                 if pins == nil {
@@ -4468,7 +4464,7 @@ private func xaFsHlLoops(_ hdrs: Any?, _ hm: Any?, _ predsM: Any?, _ rn: Any?, _
                         valtbl,
                         bm1,
                         entryIns,
-                        nth(2, pr),
+                        nid,
                         isX64,
                         true
                     )
@@ -4484,13 +4480,13 @@ private func xaFsHlLoops(_ hdrs: Any?, _ hm: Any?, _ predsM: Any?, _ rn: Any?, _
                         valtbl,
                         bm1,
                         xaAppendFast(entryIns, pins),
-                        nth(2, pr),
+                        nid,
                         isX64,
                         true
                     )
                 } else {
                     let pv = bm1[pre]
-                    let pvRw = xaFsHlRwInsts(pv, 0, Int64(pv.count), isX64, km, nil, nil)
+                    let pvRw = xaFsHlRwInsts(pv, 0, Int64(pv.count), isX64, pkm, nil, nil)
                     let pv2 = (pvRw == nil ? pv : pvRw)
                     let npv = xaFsHlVecPrepend(pins, pv2, 0, Int64(pv2.count), nil)
                     return xaFsHlLoops(
@@ -4504,7 +4500,7 @@ private func xaFsHlLoops(_ hdrs: Any?, _ hm: Any?, _ predsM: Any?, _ rn: Any?, _
                         valtbl,
                         bm1.merging([pre: npv]) { _, new in new },
                         entryIns,
-                        nth(2, pr),
+                        nid,
                         isX64,
                         true
                     )
@@ -4535,10 +4531,12 @@ private func xaFsHlLca(_ a: Any?, _ b: Any?, _ idom: Any?, _ rn: Any?) -> Any? {
     }
 }
 
-/// Collect per-constant `(lca-blk . use-count)` across all blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
+/// Collect per-constant `(lca-blk . use-count)` across reachable blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
 private func xaFsHlScanConstBlks(_ bm: Any?, _ b: Any?, _ nb: Any?, _ isX64: Any?, _ idom: Any?, _ rn: Any?, _ lcaM: Any?, _ cntM: Any?, _ ks: Any?) -> Any? {
     if b >= nb {
         return [lcaM, cntM, ks]
+    } else if !(rn.index(forKey: b) != nil) {
+        return xaFsHlScanConstBlks(bm, b + 1, nb, isX64, idom, rn, lcaM, cntM, ks)
     } else {
         let iv = bm[b]
         let cm = (xaFsHlCountInsts(iv, 0, Int64(iv.count), isX64, [:], nil)).0
@@ -4618,6 +4616,7 @@ private func xaFsHlDropDups(_ iv: Any?, _ i: Any?, _ n: Any?, _ km: Any?, _ acc:
         let k = ({
             if (op == "l.add" &&
                 pairp(dsts) &&
+                String(xaAirVDstType(dsts.0)) == "i64" &&
                 pairp(args) &&
                 pairp(args.1) &&
                 nth(1, args) == ["imm-i", 0] &&
