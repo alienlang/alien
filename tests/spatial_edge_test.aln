@@ -186,10 +186,42 @@
     (let ((z (rng seed)))
       (if (trial-ok? i z fx) (run-trials (fx+ i 1) z fx) (fx- -1 i)))))
 
+;; Populates n disjoint unit boxes at x = 2*i for deep O(1)-stack Wasm32 --wasm-no-tail-call k-NN stress.
+(def- fill-knn-boxes ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let ((x (f64 (fxshl i 1))) (o (fxshl i 2)))
+      (fill-knn-boxes
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v o x) (fx+ o 1) 0.0) (fx+ o 2) (f64+ x 1.0)) (fx+ o 3) 1.0)
+        (fx+ i 1) n))))
+
+;; Verifies tiny-scale poly-centroid, tiny-edge poly-buffer hypot underflow, and deep rtree-knn O(1) Wasm32 stack.
+(def- check-subnormal-and-knn-stack () -> bool
+  (let* ((lim (sp/spatial-default-limits))
+         (tiny-mp (sp/make-multipoly (vec-make 1 (sp/make-polyring (f64-vec-from-list (list 0.0 0.0 3.0e-150 0.0 0.0 3.0e-150))))))
+         (ok-cent (match (sp/poly-centroid tiny-mp)
+                    ((r/Err _) nil)
+                    ((r/Ok c) (and (f64> (car c) 0.9e-150) (f64< (car c) 1.1e-150)
+                                   (f64> (cdr c) 0.9e-150) (f64< (cdr c) 1.1e-150)))))
+         (short-edge-mp (sp/make-multipoly (vec-make 1 (sp/make-polyring (f64-vec-from-list (list 0.0 0.0 1.0e-165 0.0 0.0 1.0))))))
+         (ok-buf (match (sp/poly-buffer short-edge-mp 0.05 4 lim)
+                   ((r/Err _) nil)
+                   ((r/Ok b) (and (sp/poly-valid? b)
+                                  (match (sp/poly-area b) ((r/Ok a) (f64> a 0.05)) ((r/Err _) nil))))))
+         (boxes (fill-knn-boxes (f64-vec-make (fxshl 64000 2) 0.0) 0 64000))
+         (ok-knn (match (sp/rtree-build boxes lim)
+                   ((r/Err _) nil)
+                   ((r/Ok tr)
+                    (match (sp/rtree-knn tr 0.5 0.5 64000 lim)
+                      ((r/Err _) nil)
+                      ((r/Ok kr) (and (fx= (len (sp/knnresult-ids kr)) 64000)
+                                      (fx= (i32-vec-ref (sp/knnresult-ids kr) 0) 0))))))))
+    (and ok-cent ok-buf ok-knn)))
+
 ;; Pure entry point returning exact pass marker across -O2 and -O2 GC64K.
 (def main () -> str
   (let* ((fx (build-fixtures))
+         (ok (check-subnormal-and-knn-stack))
          (n (run-trials 0 77319 fx)))
-    (if (fx= n 51200)
+    (if (and ok (fx= n 51200))
       "SPATIAL_EDGE_OK TRIALS=51200 ALL_TESTS_PASSED"
       (cat "SPATIAL_EDGE_FAILED at=" (str n)))))
