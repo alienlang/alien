@@ -606,31 +606,31 @@
     (let ((sr (os-display-surface d sid)))
       (if (res/err-p sr)
         (res/Err (res/err-err sr))
-        (res/Ok (destroy-tree d sid 0)))))
+        (res/Ok (destroy-work d (list (cons sid 0)))))))
 
-  ;; Remove sid and every descendant (bounded depth).
-  (def- destroy-tree ((d UiDisplay) (sid i64) (depth i64)) -> UiDisplay
-    (if (or (fx> depth 8) (not (has (uidisplay-surfaces d) sid)))
+  ;; Strictly self-tail-recursive worklist loop destroying every surface in work and its descendants (O(1) stack).
+  (def- destroy-work ((d UiDisplay) (work (list (pair i64 i64)))) -> UiDisplay
+    (if (null work)
       d
-      (let* ((d2 (destroy-list d (os-display-children d sid) (fx+ depth 1)))
-             (s (get (uidisplay-surfaces d2) sid))
-             (dom (get-or (uidisplay-charges d2) sid (surface-owner-dom s))))
-        (make-uidisplay (uidisplay-screen-w d2) (uidisplay-screen-h d2) (uidisplay-strip-h d2)
-                        (uidisplay-display-epoch d2) (uidisplay-next-surface d2) (uidisplay-next-stack d2)
-                        (del (uidisplay-surfaces d2) sid)
-                        (put (uidisplay-dead-epochs d2) sid (next-id (surface-surf-epoch s)))
-                        (put (uidisplay-dom-counts d2) dom (fx- (get-or (uidisplay-dom-counts d2) dom 1) 1))
-                        (del (uidisplay-charges d2) sid) (del (uidisplay-frames d2) sid)
-                        (del (uidisplay-pending-cfg d2) sid) (del (uidisplay-acked d2) sid)
-                        (del (uidisplay-rates d2) sid)))))
-
-  ;; destroy-tree over each id of cs.
-  (def- destroy-list ((d UiDisplay) (cs (list i64)) (depth i64)) -> UiDisplay
-    (if (null cs) d (destroy-list (destroy-tree d (car cs) depth) (cdr cs) depth)))
+      (let* ((item (car work)) (sid (car item)) (depth (cdr item)))
+        (if (or (fx> depth 8) (not (has (uidisplay-surfaces d) sid)))
+          (destroy-work d (cdr work))
+          (let* ((kids (tag-depth-rev (os-display-children d sid) (fx+ depth 1) nil))
+                 (s (get (uidisplay-surfaces d) sid))
+                 (dom (get-or (uidisplay-charges d) sid (surface-owner-dom s)))
+                 (d1 (make-uidisplay (uidisplay-screen-w d) (uidisplay-screen-h d) (uidisplay-strip-h d)
+                                     (uidisplay-display-epoch d) (uidisplay-next-surface d) (uidisplay-next-stack d)
+                                     (del (uidisplay-surfaces d) sid)
+                                     (put (uidisplay-dead-epochs d) sid (next-id (surface-surf-epoch s)))
+                                     (put (uidisplay-dom-counts d) dom (fx- (get-or (uidisplay-dom-counts d) dom 1) 1))
+                                     (del (uidisplay-charges d) sid) (del (uidisplay-frames d) sid)
+                                     (del (uidisplay-pending-cfg d) sid) (del (uidisplay-acked d) sid)
+                                     (del (uidisplay-rates d) sid))))
+            (destroy-work d1 (rev-prepend-pairs kids (cdr work))))))))
 
   ;; Display death: display_epoch advances and every surface is destroyed.
   (def os-display-epoch-bump ((d UiDisplay)) -> UiDisplay
-    (let ((d2 (destroy-list d (map-keys (uidisplay-surfaces d)) 0)))
+    (let ((d2 (destroy-work d (rev-prepend-pairs (tag-depth-rev (map-keys (uidisplay-surfaces d)) 0 nil) nil))))
       (make-uidisplay (uidisplay-screen-w d2) (uidisplay-screen-h d2) (uidisplay-strip-h d2)
                       (next-id (uidisplay-display-epoch d2)) (uidisplay-next-surface d2) (uidisplay-next-stack d2)
                       (uidisplay-surfaces d2) (uidisplay-dead-epochs d2) (uidisplay-dom-counts d2)
