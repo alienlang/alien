@@ -4,6 +4,7 @@
 (import result :as r)
 (import mplan_curves :as c)
 (import mplan_rrt :as p)
+(import mplan_traj :as tr)
 
 ;; Keep packed fixtures readable without boxed lists in the solver calls.
 (defmacro fv (&rest xs) `(f64-vec-from-list (list ,@xs)))
@@ -144,14 +145,52 @@
                  (c/mplan-default-limits))
           ((r/Err _) -1) ((r/Ok xs) (len xs))))))))
 
+;; Verify a batch trajectory call fails eagerly with the invalid batch time error.
+(def- bad-batch-time? ((q tr/MplanTrajectory) (ts f64-vec) (ord i64)) -> bool
+  (match (tr/mplan-traj-eval-batch q ts (i32-vec-make (len ts) ord) (c/mplan-default-limits))
+    ((r/Err e) (equal e "mplan: invalid batch time, derivative order or lane limit"))
+    ((r/Ok _) nil)))
+
+;; Verify NaN and infinite batch times are rejected eagerly across all dimensions, degrees, and high derivative orders,
+;; while exact boundary values (-0.0 and end) succeed.
+(def- batch-nan-guard? () -> bool
+  (let ((cap (c/mplan-default-limits)) (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0)))
+    (match (tr/mplan-min-snap (fv 0.0 0.0 0.0 1.0 0.4 -0.3 1.5 -0.2 0.7 2.3 2.0 1.1 4.0 2.5 -0.5)
+             (fv 1.0 1.125 1.625 1.25) (fv 0.2 0.1 -0.05 0.3 -0.1 0.12 0.04 0.025 -0.02)
+             (fv -0.1 0.4 0.2 0.0 0.3 -0.15 -0.01 0.04 0.03) 3 cap)
+      ((r/Err _) nil)
+      ((r/Ok q3)
+       (match (tr/mplan-min-jerk (fv 0.0 0.0 0.0 1.0 0.4 -0.3 1.5 -0.2 0.7 2.3 2.0 1.1 4.0 2.5 -0.5)
+                (fv 1.0 1.125 1.625 1.25) (fv 0.2 0.1 -0.05 0.3 -0.1 0.12)
+                (fv -0.1 0.4 0.2 0.0 0.3 -0.15) 3 cap)
+         ((r/Err _) nil)
+         ((r/Ok q3j)
+          (match (tr/mplan-min-snap (fv 0.0 1.0 3.0 2.0 5.0) (fv 1.0 1.5 0.5 2.0) (fv 0.1 0.0 0.0) (fv 0.0 0.0 0.0) 1 cap)
+            ((r/Err _) nil)
+            ((r/Ok q1)
+             (and (bad-batch-time? q3 (fv nan) 0)
+                  (bad-batch-time? q3 (fv nan) 12)
+                  (bad-batch-time? q3 (fv nan nan) 8)
+                  (bad-batch-time? q3 (fv 0.1 0.2 0.3 0.4 nan) 2)
+                  (bad-batch-time? q3 (fv 0.0 0.1 0.2 0.3 0.4 nan) 12)
+                  (bad-batch-time? q3 (fv 0.0 1.0 inf 2.0) 0)
+                  (bad-batch-time? q3 (fv ninf 1.0) 0)
+                  (bad-batch-time? q3j (fv nan) 6)
+                  (bad-batch-time? q3j (fv nan) 12)
+                  (bad-batch-time? q1 (fv nan) 0)
+                  (bad-batch-time? q1 (fv nan) 12)
+                  (bad-batch-time? q1 (fv 0.0 1.0 2.0 3.0 nan 4.0) 3)
+                  (match (tr/mplan-traj-eval-batch q3 (fv -0.0 5.0) (i32-vec-make 2 0) cap)
+                    ((r/Ok v) (fx= (len v) 6)) ((r/Err _) nil)))))))))))
+
 ;; Report every pinned family without short circuiting on the first failure.
 (def main () -> str
   (let* ((m (hops 0 0)) (tm (turn-hops 0 0)) (sm (side-hops 0 0)) (rv (reverse-hop?)) (u (unit-hop?)) (k (contacts))
-         (sub (subnormal-contacts)) (sc (shortcut-detour))
+         (sub (subnormal-contacts)) (sc (shortcut-detour)) (bn (batch-nan-guard?))
          (want (vec 'blocked 'blocked 'blocked 'blocked 'blocked 'clear 'clear))
          (want-sub (vec 'blocked 'blocked 'clear 'clear)))
     (cat "straight_mask=" (str m) " turn_mask=" (str tm) " side_mask=" (str sm) " reverse=" (str rv) " unit=" (str u)
       " contacts=" (str k)
-      " subnormal=" (str sub) " shortcut_points=" (str sc)
-      (if (and (fx= m 255) (fx= tm 1073741823) (fx= sm 63) rv u (equal k want) (equal sub want-sub) (fx= sc 3))
+      " subnormal=" (str sub) " shortcut_points=" (str sc) " batch_nan_guard=" (str bn)
+      (if (and (fx= m 255) (fx= tm 1073741823) (fx= sm 63) rv u (equal k want) (equal sub want-sub) (fx= sc 3) bn)
         " ALL_TESTS_PASSED" " REGRESSION_FAILED"))))
