@@ -233,81 +233,118 @@
                            (values t (json-node (int (sub s start p-end))) p-end))))
                       (t (values t (json-node (int (sub s start p-end))) p-end))))))))))))
 
-  ;; Parse JSON array elements after `[` with depth cap max-d and remaining node budget rem.
-  (def- (parse-arr v) ((s str) (i i64) (n i64) (d i64) (max-d i64) (rem i64) (acc (list v)))
-    -> (values bool v i64 i64)
-    (let ((p (skip-ws s i n)))
-      (cond
-        ((fx>= p n) (values nil (json-node "unterminated JSON array") p rem))
-        ((and (null acc) (fx= (byte s p) 93)) (values t (json-node (vec)) (fx+ p 1) rem))
-        (t
-         (bind ((ok bool) val (p1 i64) (r1 i64)) (parse-val s p n d max-d rem)
-           (if (not ok)
-             (values nil (json-node val) p1 r1)
-             (let ((p2 (skip-ws s p1 n)) (xs (cons (json-node val) acc)))
-               (cond
-                 ((fx>= p2 n) (values nil (json-node "unterminated JSON array") p2 r1))
-                 ((fx= (byte s p2) 44) (parse-arr s (fx+ p2 1) n d max-d r1 xs))
-                 ((fx= (byte s p2) 93) (values t (json-node (apply vec (reverse xs))) (fx+ p2 1) r1))
-                 (t (values nil (json-node "expected ',' or ']' in JSON array") p2 r1))))))))))
+  ;; Explicit parser frame for O(1)-stack iterative JSON array and object decoding.
+  (data (ParseFrame v)
+    (PfArr (elems (list v)))
+    (PfObj (acc (map str v)) (key str)))
 
-  ;; Parse JSON object members after `{`, rejecting unquoted keys, duplicate keys and trailing commas.
-  (def- (parse-obj v) ((s str) (i i64) (n i64) (d i64) (max-d i64) (rem i64) (acc (map str v)) (first bool))
-    -> (values bool v i64 i64)
-    (let ((p (skip-ws s i n)))
-      (cond
-        ((fx>= p n) (values nil (json-node "unterminated JSON object") p rem))
-        ((and first (fx= (byte s p) 125)) (values t (json-node acc) (fx+ p 1) rem))
-        ((not (fx= (byte s p) 34)) (values nil (json-node "expected quoted JSON object key") p rem))
-        (t
-         (bind ((ok bool) (k str) (p1 i64)) (parse-str s p n)
-           (cond
-             ((not ok) (values nil (json-node k) p1 rem))
-             ((has acc k) (values nil (json-node "duplicate JSON object key") p1 rem))
-             (t
-              (let ((p2 (skip-ws s p1 n)))
-                (if (or (fx>= p2 n) (not (fx= (byte s p2) 58)))
-                  (values nil (json-node "expected ':' after JSON object key") p2 rem)
-                  (bind ((vok bool) val (p3 i64) (r1 i64))
-                        (parse-val s (skip-ws s (fx+ p2 1) n) n d max-d rem)
-                    (if (not vok)
-                      (values nil (json-node val) p3 r1)
-                      (let ((p4 (skip-ws s p3 n)) (m1 (put acc k (json-node val))))
-                        (cond
-                          ((fx>= p4 n) (values nil (json-node "unterminated JSON object") p4 r1))
-                          ((fx= (byte s p4) 44) (parse-obj s (fx+ p4 1) n d max-d r1 m1 nil))
-                          ((fx= (byte s p4) 125) (values t (json-node m1) (fx+ p4 1) r1))
-                          (t (values nil (json-node "expected ',' or '}' in JSON object") p4 r1)))))))))))))))
+  ;; Fill an affine !vec backward from reversed element list xs starting at idx.
+  (def- (fill-rev-vec! v) ((xs (list v)) (idx i64) (out (!vec v))) -> (vec v)
+    (if (null xs)
+      out
+      (fill-rev-vec! (cdr xs) (fx- idx 1) (vec-set out idx (car xs)))))
 
-  ;; Parse one JSON value at s[i..n), enforcing depth <= max-d and remaining node budget > 0.
-  (def- (parse-val v) ((s str) (i i64) (n i64) (d i64) (max-d i64) (rem i64)) -> (values bool v i64 i64)
+  ;; Build a vector in forward order from a non-empty reversed list xs in O(1) stack.
+  (def- (rev-list-to-vec v) ((xs (list v))) -> (vec v)
+    (let ((n (len xs)))
+      (fill-rev-vec! xs (fx- n 1) (vec-make n (car xs)))))
+
+  ;; Parse one quoted object key, reject duplicates in acc, consume ':', and return (ok key val-start).
+  (def- (parse-obj-key v) ((s str) (p i64) (n i64) (acc (map str v))) -> (values bool str i64)
     (cond
-      ((fx<= rem 0) (values nil (json-node "JSON node limit exceeded") i 0))
-      ((fx>= i n) (values nil (json-node "unexpected end of JSON input") i rem))
+      ((fx>= p n) (values nil "unterminated JSON object" p))
+      ((not (fx= (byte s p) 34)) (values nil "expected quoted JSON object key" p))
       (t
-       (let ((b (byte s i)) (r1 (fx- rem 1)))
+       (bind ((ok bool) (k str) (p1 i64)) (parse-str s p n)
          (cond
-           ((fx= b 34)
-            (bind ((ok bool) (sv str) (nx i64)) (parse-str s i n)
-              (values ok (json-node sv) nx r1)))
-           ((fx= b 123)
-            (if (fx>= d max-d)
-              (values nil (json-node "JSON nesting depth limit exceeded") i r1)
-              (parse-obj s (fx+ i 1) n (fx+ d 1) max-d r1 (map) t)))
-           ((fx= b 91)
-            (if (fx>= d max-d)
-              (values nil (json-node "JSON nesting depth limit exceeded") i r1)
-              (parse-arr s (fx+ i 1) n (fx+ d 1) max-d r1 nil)))
-           ((and (fx= b 116) (fx<= (fx+ i 4) n) (string-eq-at s i "true"))
-            (values t (json-node 'json-true) (fx+ i 4) r1))
-           ((and (fx= b 102) (fx<= (fx+ i 5) n) (string-eq-at s i "false"))
-            (values t (json-node 'json-false) (fx+ i 5) r1))
-           ((and (fx= b 110) (fx<= (fx+ i 4) n) (string-eq-at s i "null"))
-            (values t (json-node 'json-null) (fx+ i 4) r1))
-           ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57)))
-            (bind ((ok bool) nv (nx i64)) (parse-num s i n)
-              (values ok (json-node nv) nx r1)))
-           (t (values nil (json-node "unexpected character in JSON input") i r1)))))))
+           ((not ok) (values nil k p1))
+           ((has acc k) (values nil "duplicate JSON object key" p1))
+           (t
+            (let ((p2 (skip-ws s p1 n)))
+              (if (or (fx>= p2 n) (not (fx= (byte s p2) 58)))
+                (values nil "expected ':' after JSON object key" p2)
+                (values t k (skip-ws s (fx+ p2 1) n))))))))))
+
+  ;; Parse one non-container JSON scalar (string, true, false, null, or number) at s[i..n).
+  (def- (parse-scalar v) ((s str) (i i64) (n i64) (b i64)) -> (values bool v i64)
+    (cond
+      ((fx= b 34)
+       (bind ((ok bool) (sv str) (nx i64)) (parse-str s i n)
+         (values ok (json-node sv) nx)))
+      ((and (fx= b 116) (fx<= (fx+ i 4) n) (string-eq-at s i "true"))
+       (values t (json-node 'json-true) (fx+ i 4)))
+      ((and (fx= b 102) (fx<= (fx+ i 5) n) (string-eq-at s i "false"))
+       (values t (json-node 'json-false) (fx+ i 5)))
+      ((and (fx= b 110) (fx<= (fx+ i 4) n) (string-eq-at s i "null"))
+       (values t (json-node 'json-null) (fx+ i 4)))
+      ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57)))
+       (parse-num s i n))
+      (t (values nil (json-node "unexpected character in JSON input") i))))
+
+  ;; Strictly self-tail-recursive O(1)-stack JSON value/array/object parser (mode 0 = value, mode 1 = reduce).
+  (def- (parse-iter v) ((s str) (n i64) (max-d i64) (mode i64) (i i64) (d i64) (rem i64)
+                        (cur v) (stk (list (ParseFrame v)))) -> (values bool v i64 i64)
+    (cond
+      ((fx= mode 0)
+       (cond
+         ((fx<= rem 0) (values nil (json-node "JSON node limit exceeded") i 0))
+         ((fx>= i n) (values nil (json-node "unexpected end of JSON input") i rem))
+         (t
+          (let ((b (byte s i)) (r1 (fx- rem 1)))
+            (cond
+              ((fx= b 91)
+               (if (fx>= d max-d)
+                 (values nil (json-node "JSON nesting depth limit exceeded") i r1)
+                 (let ((p (skip-ws s (fx+ i 1) n)))
+                   (cond
+                     ((fx>= p n) (values nil (json-node "unterminated JSON array") p r1))
+                     ((fx= (byte s p) 93)
+                      (parse-iter s n max-d 1 (fx+ p 1) d r1 (json-node (vec)) stk))
+                     (t (parse-iter s n max-d 0 p (fx+ d 1) r1 cur (cons (PfArr nil) stk)))))))
+              ((fx= b 123)
+               (if (fx>= d max-d)
+                 (values nil (json-node "JSON nesting depth limit exceeded") i r1)
+                 (let ((p (skip-ws s (fx+ i 1) n)))
+                   (cond
+                     ((fx>= p n) (values nil (json-node "unterminated JSON object") p r1))
+                     ((fx= (byte s p) 125)
+                      (parse-iter s n max-d 1 (fx+ p 1) d r1 (json-node (map)) stk))
+                     (t
+                      (let ((m0 (map)))
+                        (bind ((kok bool) (k str) (vp i64)) (parse-obj-key s p n m0)
+                          (if (not kok)
+                            (values nil (json-node k) vp r1)
+                            (parse-iter s n max-d 0 vp (fx+ d 1) r1 cur (cons (PfObj m0 k) stk))))))))))
+              (t
+               (bind ((ok bool) val (nx i64)) (parse-scalar s i n b)
+                 (if (not ok)
+                   (values nil (json-node val) nx r1)
+                   (parse-iter s n max-d 1 nx d r1 (json-node val) stk)))))))))
+      ((null stk) (values t cur i rem))
+      (t
+       (let ((p (skip-ws s i n)) (rest (cdr stk)))
+         (match (car stk)
+           ((PfArr xs)
+            (let ((xs1 (cons cur xs)))
+              (cond
+                ((fx>= p n) (values nil (json-node "unterminated JSON array") p rem))
+                ((fx= (byte s p) 44)
+                 (parse-iter s n max-d 0 (skip-ws s (fx+ p 1) n) d rem cur (cons (PfArr xs1) rest)))
+                ((fx= (byte s p) 93)
+                 (parse-iter s n max-d 1 (fx+ p 1) (fx- d 1) rem (json-node (rev-list-to-vec xs1)) rest))
+                (t (values nil (json-node "expected ',' or ']' in JSON array") p rem)))))
+           ((PfObj acc k)
+            (let ((m1 (put acc k cur)))
+              (cond
+                ((fx>= p n) (values nil (json-node "unterminated JSON object") p rem))
+                ((fx= (byte s p) 44)
+                 (bind ((kok bool) (k2 str) (vp i64)) (parse-obj-key s (skip-ws s (fx+ p 1) n) n m1)
+                   (if (not kok)
+                     (values nil (json-node k2) vp rem)
+                     (parse-iter s n max-d 0 vp d rem cur (cons (PfObj m1 k2) rest)))))
+                ((fx= (byte s p) 125)
+                 (parse-iter s n max-d 1 (fx+ p 1) (fx- d 1) rem (json-node m1) rest))
+                (t (values nil (json-node "expected ',' or '}' in JSON object") p rem))))))))))
 
   ;; Parse RFC 8259 JSON with nesting depth capped to cap (clamped 0..128), strict UTF-8, max length,
   ;; max node budget, duplicate-key rejection, and trailing-garbage rejection.
@@ -319,7 +356,7 @@
         ((not (valid-utf8-p s)) (cons nil (json-node "invalid UTF-8 in JSON input")))
         (t
          (bind ((ok bool) val (pos i64) (_rem i64))
-               (parse-val s (skip-ws s 0 n) n 0 max-d (max-nodes))
+               (parse-iter s n max-d 0 (skip-ws s 0 n) 0 (max-nodes) (json-node 0) nil)
            (cond
              ((not ok) (cons nil (json-node val)))
              ((not (fx= (skip-ws s pos n) n)) (cons nil (json-node "trailing characters after JSON value")))
@@ -426,61 +463,79 @@
   (def- canonical-key ((s str)) -> str
     (if (valid-utf8-p s) s (lossy-key-loop s 0 (len s) (strbuf-new (fx* (len s) 2)))))
 
-  ;; Serialize vector elements i..n-1 into !strbuf at nesting depth d.
-  (def- (write-vec a) ((v (vec a)) (i i64) (n i64) (d i64) (out !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      (check-out-cap! (strbuf-push-byte! out 93))
-      (let* (((o1 !strbuf) (if (fx= i 0) out (check-out-cap! (strbuf-push-byte! out 44))))
-             ((o2 !strbuf) (check-out-cap! (write-val (at v i) d o1))))
-        (write-vec v (fx+ i 1) n d o2))))
+  ;; Explicit serializer frame for O(1)-stack iterative JSON vector and map encoding.
+  (data (WriteFrame a)
+    (WfVec (v (vec a)) (idx i64) (n i64))
+    (WfMap (m (map a a)) (ks (list a)) (seen (map str bool)) (first bool)))
 
-  ;; Serialize map entries ks into !strbuf at nesting depth d, rejecting duplicate coerced or canonical keys.
-  (def- (write-map k v) ((m (map k v)) (ks (list k)) (seen (map str bool)) (first bool) (d i64) (out !strbuf)) -> !strbuf
-    (if (null ks)
-      (check-out-cap! (strbuf-push-byte! out 125))
-      (let* ((key (car ks))
-             (kraw (json-node key))
-             (kstr (cond
-                     ((stringp kraw) kraw)
-                     ((numberp kraw) (strbuf-to-str (write-int kraw (strbuf-new 32))))
-                     (t (str kraw))))
-             (ck (canonical-key kstr)))
-        (if (has seen ck)
-          (error "json/stringify: duplicate coerced object key")
-          (let* (((o1 !strbuf) (if first out (check-out-cap! (strbuf-push-byte! out 44))))
-                 ((o2 !strbuf) (check-out-cap! (strbuf-push-byte! (write-quoted kstr o1) 58)))
-                 ((o3 !strbuf) (check-out-cap! (write-val (get m key) d o2))))
-            (write-map m (cdr ks) (put seen ck t) nil d o3))))))
+  ;; Serialize one non-container JSON scalar into !strbuf with incremental size-cap checks.
+  (def- (write-scalar! a) ((val a) (out !strbuf)) -> !strbuf
+    (check-out-cap!
+      (cond
+        ((stringp val) (write-quoted val out))
+        ((fixnump val) (strbuf-push-i64! out val))
+        ((numberp val) (write-int val out))
+        ((eq val 'json-null) (strbuf-push-u32! out 1819047278))
+        ((eq val 'json-true) (strbuf-push-u32! out 1702195828))
+        ((eq val 'json-false) (strbuf-push-byte! (strbuf-push-u32! out 1936482662) 101))
+        ((null val) (strbuf-push-u32! out 1819047278))
+        ((eq val t) (strbuf-push-u32! out 1702195828))
+        ((f64p val)
+         (if (f64-finite-p val) (strbuf-push-str! out (f64->str val)) (strbuf-push-u32! out 1819047278)))
+        ((symbolp val) (write-quoted (str val) out))
+        (t (write-quoted (format-sexp val) out)))))
 
-  ;; Serialize any Alien value into !strbuf, matching lib/json.aln sentinels and 128-level depth cap.
-  (def- (write-val a) ((raw-val a) (d i64) (out !strbuf)) -> !strbuf
-    (let ((val (json-node raw-val)))
-      (check-out-cap!
-        (cond
-          ((stringp val) (write-quoted val out))
-          ((fixnump val) (strbuf-push-i64! out val))
-          ((numberp val) (write-int val out))
-          ((vecp val)
-           (if (fx>= d 128)
-             (error "json/stringify: nesting depth exceeds 128")
-             (write-vec val 0 (len val) (fx+ d 1) (check-out-cap! (strbuf-push-byte! out 91)))))
-          ((mapp val)
-           (if (fx>= d 128)
-             (error "json/stringify: nesting depth exceeds 128")
-             (write-map val (map-keys val) (map) t (fx+ d 1) (check-out-cap! (strbuf-push-byte! out 123)))))
-          ((eq val 'json-null) (strbuf-push-u32! out 1819047278))
-          ((eq val 'json-true) (strbuf-push-u32! out 1702195828))
-          ((eq val 'json-false) (strbuf-push-byte! (strbuf-push-u32! out 1936482662) 101))
-          ((null val) (strbuf-push-u32! out 1819047278))
-          ((eq val t) (strbuf-push-u32! out 1702195828))
-          ((f64p val)
-           (if (f64-finite-p val) (strbuf-push-str! out (f64->str val)) (strbuf-push-u32! out 1819047278)))
-          ((symbolp val) (write-quoted (str val) out))
-          (t (write-quoted (format-sexp val) out))))))
+  ;; Strictly self-tail-recursive O(1)-stack JSON serializer enforcing the 128-level depth cap and key uniqueness.
+  (def- (write-iter a) ((has-val bool) (raw-val a) (d i64) (stk (list (WriteFrame a))) (out !strbuf)) -> !strbuf
+    (cond
+      (has-val
+       (let ((val (json-node raw-val)))
+         (cond
+           ((vecp val)
+            (if (fx>= d 128)
+              (error "json/stringify: nesting depth exceeds 128")
+              (let* ((n (len val))
+                     ((o1 !strbuf) (check-out-cap! (strbuf-push-byte! out 91))))
+                (if (fx= n 0)
+                  (write-iter nil raw-val d stk (check-out-cap! (strbuf-push-byte! o1 93)))
+                  (write-iter t (at val 0) (fx+ d 1) (cons (WfVec val 1 n) stk) o1)))))
+           ((mapp val)
+            (if (fx>= d 128)
+              (error "json/stringify: nesting depth exceeds 128")
+              (let* ((ks (map-keys val))
+                     ((o1 !strbuf) (check-out-cap! (strbuf-push-byte! out 123))))
+                (if (null ks)
+                  (write-iter nil raw-val d stk (check-out-cap! (strbuf-push-byte! o1 125)))
+                  (write-iter nil raw-val (fx+ d 1) (cons (WfMap val ks (map) t) stk) o1)))))
+           (t (write-iter nil raw-val d stk (write-scalar! val out))))))
+      ((null stk) out)
+      (t
+       (let ((rest (cdr stk)))
+         (match (car stk)
+           ((WfVec v i n)
+            (if (fx>= i n)
+              (write-iter nil raw-val (fx- d 1) rest (check-out-cap! (strbuf-push-byte! out 93)))
+              (let (((o1 !strbuf) (check-out-cap! (strbuf-push-byte! out 44))))
+                (write-iter t (at v i) d (cons (WfVec v (fx+ i 1) n) rest) o1))))
+           ((WfMap m ks seen first)
+            (if (null ks)
+              (write-iter nil raw-val (fx- d 1) rest (check-out-cap! (strbuf-push-byte! out 125)))
+              (let* ((key (car ks))
+                     (kraw (json-node key))
+                     (kstr (cond
+                             ((stringp kraw) kraw)
+                             ((numberp kraw) (strbuf-to-str (write-int kraw (strbuf-new 32))))
+                             (t (str kraw))))
+                     (ck (canonical-key kstr)))
+                (if (has seen ck)
+                  (error "json/stringify: duplicate coerced object key")
+                  (let* (((o1 !strbuf) (if first out (check-out-cap! (strbuf-push-byte! out 44))))
+                         ((o2 !strbuf) (check-out-cap! (strbuf-push-byte! (write-quoted kstr o1) 58))))
+                    (write-iter t (get m key) d (cons (WfMap m (cdr ks) (put seen ck t) nil) rest) o2)))))))))))
 
   ;; Serialize an Alien value to compact RFC 8259 JSON matching lib/json.aln.
   (def (stringify a) ((val a)) -> str
-    (let (((out !strbuf) (write-val val 0 (strbuf-new 256))))
+    (let (((out !strbuf) (write-iter t val 0 nil (strbuf-new 256))))
       (if (fx> (strbuf-len out) (max-str-bytes))
         (error "String length limit exceeded (limit 67108864 bytes)\n")
         (strbuf-to-str out))))
