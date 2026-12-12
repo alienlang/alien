@@ -958,9 +958,18 @@
 ;; Strips mutable CSE maps from `st`; keeps pure `ptr-m`/`add-m` across `idom`/loops in GC-free `no-tc` functions
 ;; and preserves immutable `s104:`/`ref:`/`vl:` facts across all dominator merges.
 (def- xa-air-opt-l-dp-pure-st (st nogc-notc-p)
-  (let* ((pm (at st 4)) (am (at st 5))
-         (pm1 (if nogc-notc-p pm (if (fx= (map-len pm) 0) pm (xa-air-opt-dp-keep-ptr-inv (map-keys pm) pm (map)))))
-         (am1 (if nogc-notc-p am (if (fx= (map-len am) 0) am (xa-air-opt-dp-keep-vl (map-keys am) am (map))))))
+  (let* ((pm (at st 4))
+         (am (at st 5))
+         (pm1
+           (cond
+             (nogc-notc-p pm)
+             ((fx= (map-len pm) 0) pm)
+             (t (xa-air-opt-dp-keep-ptr-inv (map-keys pm) pm (map)))))
+         (am1
+           (cond
+             (nogc-notc-p am)
+             ((fx= (map-len am) 0) am)
+             (t (xa-air-opt-dp-keep-vl (map-keys am) am (map))))))
     (vec (at st 0) (at st 1) (at st 2) (at st 3) pm1 am1 (at st 6) (at st 7))))
 
 ;; True when `opnd` is an `i64` SSA variable or signed 64-bit integer immediate.
@@ -1262,7 +1271,11 @@
                        (xa-air-v-op-arg1 (car args)))
                       ((and one (equal dty "val") (equal op "call.rt") (pairp (cdr args))
                             (eq (xa-air-v-op-tag (nth 1 args)) 'var)
-                            (xa-air-opt-dp-len-pres-rt-p (xa-air-v-callee-name args)))
+                            (let ((rtn (xa-air-v-callee-name args)))
+                              (or (xa-air-opt-dp-len-pres-rt-p rtn)
+                                  (and (or (equal rtn "rt_fbip_vec_set") (equal rtn "rt_b_vec_set"))
+                                       (has ptr-m0a
+                                            (cat "s104:" (xa-air-opt-dp-ref-get (xa-air-v-op-arg1 (nth 1 args)) ptr-m0a)))))))
                        (xa-air-v-op-arg1 (nth 1 args)))
                       (t nil)))
            (ptr-m0 (if (null ref-src)
@@ -2275,7 +2288,6 @@
   (let* ((cnts (xa-air-opt-ll-cnt-fns fns (map)))
          (cands (xa-air-l-inl-cands fns cnts (map))))
     (if (fx= (map-len cands) 0) fns (xa-air-opt-ll-map-fns fns cands nil))))
-
 
 ;; True when block params `ps` (all fact-free) match edge args `args` in exact 1-to-1 `(var p)` order; returns reversed param names or nil.
 (def xa-air-opt-l-fwd-id-names (ps args acc)
