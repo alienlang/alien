@@ -19,7 +19,10 @@
     dw-build-stripes-range dw-concat-stripe-pvs
     dw-extract-col-proj-lp dw-rename-proj-schema dw-project-schema-cols dw-rkeep-from-proj
     dw-col-int-zone-st dw-make-join-zone-tbl dw-plan-uses-table-p
-    dw-plan-col-count dw-extract-side-pred dw-push-pred-plan)
+    dw-plan-col-count dw-extract-side-pred dw-push-pred-plan
+    dw-make-part-ids dw-all-additive-kinds-p dw-unwrap-cs-results dw-unwrap-d1h-results
+    dw-unwrap-i64v-results dw-check-unique-left-keys-st dw-mp-spine
+    dw-subst-1row-expr dw-subst-1row-pred)
 
   (import result :as res)
   (import dw.schema :as s)
@@ -644,4 +647,93 @@
 
   ;; True iff proj[i..n) is [i, i+1, ..., n-1].
   (def- id-proj-p ((proj (pvec i64)) (i i64) (n i64)) -> bool
-    (or (fx>= i n) (and (fx= (pvec-ref proj i) i) (id-proj-p proj (fx+ i 1) n)))))
+    (or (fx>= i n) (and (fx= (pvec-ref proj i) i) (id-proj-p proj (fx+ i 1) n))))
+
+  ;; Build integer list [i .. n-1] for parallel partition ids.
+  (def dw-make-part-ids ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (dw-make-part-ids (fx+ i 1) n (cons i acc))))
+
+  ;; True iff every aggregate in DirectArray plan is additive (Count/Sum/Avg, kind in 0..4).
+  (def dw-all-additive-kinds-p ((ks i64-vec) (i i64) (na i64)) -> bool
+    (cond ((fx>= i na) t) ((fx> (i64-vec-ref ks i) 4) nil) (t (dw-all-additive-kinds-p ks (fx+ i 1) na))))
+
+  ;; Unwrap list of Result<(pair i64-vec f64-vec), DwErr> in order.
+  (def dw-unwrap-cs-results ((rs (list (res/Result (pair i64-vec f64-vec) s/DwErr))) (acc (list (pair i64-vec f64-vec))))
+                            -> (res/Result (list (pair i64-vec f64-vec)) s/DwErr)
+    (if (null rs) (res/Ok (reverse acc))
+      (match (car rs) ((res/Err e) (res/Err e)) ((res/Ok p0) (dw-unwrap-cs-results (cdr rs) (cons p0 acc))))))
+
+  ;; Unwrap list of Result<(pair i64-vec u8-vec), DwErr> in order.
+  (def dw-unwrap-d1h-results ((rs (list (res/Result (pair i64-vec u8-vec) s/DwErr))) (acc (list (pair i64-vec u8-vec))))
+                             -> (res/Result (list (pair i64-vec u8-vec)) s/DwErr)
+    (if (null rs) (res/Ok (reverse acc))
+      (match (car rs) ((res/Err e) (res/Err e)) ((res/Ok p0) (dw-unwrap-d1h-results (cdr rs) (cons p0 acc))))))
+
+  ;; Unwrap list of Result<i64-vec, DwErr> in order.
+  (def dw-unwrap-i64v-results ((rs (list (res/Result i64-vec s/DwErr))) (acc (list i64-vec)))
+                              -> (res/Result (list i64-vec) s/DwErr)
+    (if (null rs) (res/Ok (reverse acc))
+      (match (car rs) ((res/Err e) (res/Err e)) ((res/Ok v) (dw-unwrap-i64v-results (cdr rs) (cons v acc))))))
+
+  ;; Check if left table's key column lk has unique dense non-null integer keys [lmin, lmin + span).
+  (def dw-check-unique-left-keys-st ((sts (pvec c/DwStripe)) (lk i64) (lmin i64) (span i64)
+                                     (si i64) (ns i64) (seen !u8-vec)) -> bool
+    (if (fx>= si ns) t
+      (let* ((chs (c/dwstripe-chunks (pvec-ref sts si))))
+        (chk-uniq-ch sts lk lmin span si ns chs 0 (pvec-len chs) seen))))
+
+  (def- chk-uniq-ch ((sts (pvec c/DwStripe)) (lk i64) (lmin i64) (span i64)
+                     (si i64) (ns i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64) (seen !u8-vec)) -> bool
+    (if (fx>= ci nc) (dw-check-unique-left-keys-st sts lk lmin span (fx+ si 1) ns seen)
+      (let* ((ch (pvec-ref chs ci)) (col (pvec-ref (c/dwchunk-cols ch) lk)))
+        (chk-uniq-rows sts lk lmin span si ns chs ci nc col 0 (c/dwchunk-rows ch) seen))))
+
+  (def- chk-uniq-rows ((sts (pvec c/DwStripe)) (lk i64) (lmin i64) (span i64)
+                       (si i64) (ns i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                       (col c/DwColChunk) (r i64) (nr i64) (seen !u8-vec)) -> bool
+    (cond
+      ((fx>= r nr) (chk-uniq-ch sts lk lmin span si ns chs (fx+ ci 1) nc seen))
+      ((not (c/dw-valid-get (c/dw-col-valid col) r)) nil)
+      (t (let ((sl (fx- (c/dw-col-i64-at col r) lmin)))
+           (if (or (fx< sl 0) (fx>= sl span) (fx> (u8-vec-ref seen sl) 0)) nil
+             (chk-uniq-rows sts lk lmin span si ns chs ci nc col (fx+ r 1) nr (u8-vec-set seen sl 1)))))))
+
+  ;; Left-deep INNER single-key join spine down to a base scan -> (base scan . bottom-up (right, lk, rk) list).
+  (def dw-mp-spine ((pl p/DwPlan) (acc (list (tuple p/DwPlan i64 i64)))) -> (? (pair p/DwPlan (list (tuple p/DwPlan i64 i64))))
+    (match pl
+      ((p/PlanHashJoin p/JoinInner l r lks rks nil _)
+       (if (and (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1)) (dw-mp-spine l (cons (vec r (pvec-ref lks 0) (pvec-ref rks 0)) acc)) nil))
+      ((p/PlanScan _ _ _) (cons pl acc))
+      (_ nil)))
+
+  ;; Substitute right-side column references (ci >= ln) in DwExpr using a 1-row scalar right tuple r0.
+  (def dw-subst-1row-expr ((e p/DwExpr) (ln i64) (r0 (pvec s/DwVal))) -> p/DwExpr
+    (match e
+      ((p/ExprCol ci) (if (and (fx>= ci ln) (fx< (fx- ci ln) (pvec-len r0))) (p/ExprLit (pvec-ref r0 (fx- ci ln))) e))
+      ((p/ExprLit _) e)
+      ((p/ExprBin op a b) (p/ExprBin op (dw-subst-1row-expr a ln r0) (dw-subst-1row-expr b ln r0)))
+      ((p/ExprNeg x) (p/ExprNeg (dw-subst-1row-expr x ln r0)))
+      ((p/ExprCastF64 x) (p/ExprCastF64 (dw-subst-1row-expr x ln r0)))
+      ((p/ExprCase pr th el)
+       (p/ExprCase (dw-subst-1row-pred pr ln r0) (dw-subst-1row-expr th ln r0) (dw-subst-1row-expr el ln r0)))
+      ((p/ExprFunc nm args) (p/ExprFunc nm (subst-exprs-lp args 0 (pvec-len args) ln r0 (pvec-empty))))))
+
+  ;; Substitute right-side column references across an expression pvec.
+  (def- subst-exprs-lp ((es (pvec p/DwExpr)) (i i64) (n i64) (ln i64) (r0 (pvec s/DwVal)) (acc (pvec p/DwExpr))) -> (pvec p/DwExpr)
+    (if (fx>= i n) acc (subst-exprs-lp es (fx+ i 1) n ln r0 (pvec-push acc (dw-subst-1row-expr (pvec-ref es i) ln r0)))))
+
+  ;; Substitute right-side column references (ci >= ln) in DwPred using a 1-row scalar right tuple r0.
+  (def dw-subst-1row-pred ((pr p/DwPred) (ln i64) (r0 (pvec s/DwVal))) -> p/DwPred
+    (match pr
+      ((p/PredTrue) pr)
+      ((p/PredFalse) pr)
+      ((p/PredCmp op a b) (p/PredCmp op (dw-subst-1row-expr a ln r0) (dw-subst-1row-expr b ln r0)))
+      ((p/PredBetween x lo hi)
+       (p/PredBetween (dw-subst-1row-expr x ln r0) (dw-subst-1row-expr lo ln r0) (dw-subst-1row-expr hi ln r0)))
+      ((p/PredIn x vs hn) (p/PredIn (dw-subst-1row-expr x ln r0) vs hn))
+      ((p/PredAnd a b) (p/PredAnd (dw-subst-1row-pred a ln r0) (dw-subst-1row-pred b ln r0)))
+      ((p/PredOr a b) (p/PredOr (dw-subst-1row-pred a ln r0) (dw-subst-1row-pred b ln r0)))
+      ((p/PredNot a) (p/PredNot (dw-subst-1row-pred a ln r0)))
+      ((p/PredIsNull x) (p/PredIsNull (dw-subst-1row-expr x ln r0)))
+      ((p/PredIsNotNull x) (p/PredIsNotNull (dw-subst-1row-expr x ln r0)))
+      (_ pr))))

@@ -6,6 +6,8 @@
 (import dw.plan :as p)
 (import dw.exec_scan :as es)
 (import dw.aql :as aql)
+(import dw.aql_exec_cd :as cd)
+(import dw.aql_exec_agg :as agg)
 (import dw.codec_iceberg :as ice)
 (import dw.codec_csv :as csv)
 
@@ -239,7 +241,75 @@
              ((res/Err e) (error (cat "1e-301 frac failed: " (s/dw-err-msg e)))))))
     (and bad-f1 bad-f2 bad-f3 bad-f4 bad-i64 ok-i61-min bad-dec-min bad-f32-hi bad-i32-hi bad-i32-lo bad-dt-hi ok-long-frac ok-tiny-frac)))
 
+;; Direct regression tests for dw.aql_exec_cd flat-buffer/partitioned COUNT(DISTINCT) and agg F64Mul2/F64SubMul paths.
+(def- sum-cd-rows ((rs (list (pvec s/DwVal))) (acc i64)) -> i64
+  (if (null rs) acc
+    (let ((v (match (pvec-ref (car rs) 3) ((s/DwValI64 x) x) (_ 0))))
+      (sum-cd-rows (cdr rs) (fx+ acc v)))))
+
+(def cd-and-agg-fast-paths () -> bool
+  (let* (;; 1. Direct dw.aql_exec_cd 3-key I32 + I64 COUNT(DISTINCT): 6 rows -> 2 groups (0,10,3 -> 2 distinct; 1,10,3 -> 1 distinct)
+         (d0 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 6 0) 0 0) 1 0) 2 0) 3 1) 4 1))
+         (d1 (i32-vec-make 6 10))
+         (d2 (i32-vec-make 6 3))
+         (dv (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 6 100) 0 100) 1 200) 2 100) 3 300) 4 300))
+         (ch (c/make-dwchunk 6 (s/dw-pvec-from-list (list (c/ChunkI32 d0 nil) (c/ChunkI32 d1 nil) (c/ChunkI32 d2 nil) (c/ChunkI64 dv nil)))))
+         (sel (c/make-dwselvec (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 1 1) 2 2) 3 3) 4))
+         (items-all (pvec-push (pvec-empty) (cons ch nil)))
+         (items-sel (pvec-push (pvec-empty) (cons ch sel)))
+         (st-a (cd/dw-cd-slice-flat 3 0 1 2 3 0 10 1 3 1 items-all 0 1))
+         (st-s (cd/dw-cd-slice-flat 3 0 1 2 3 0 10 1 3 1 items-sel 0 1))
+         (flat-ok (and (fx= (cd/dwcdraw-p-cap st-a) -1) (fx= (cd/dwcdraw-p-cnt st-a) 6)
+                       (fx= (cd/dwcdraw-p-cap st-s) -1) (fx= (cd/dwcdraw-p-cnt st-s) 4)))
+         (m1 (cd/dw-cd-merge-flat (list st-a)))
+         (rows1 (cd/dw-cd-finalize-rows 3 (s/DwI32) (s/DwI32) (s/DwI32) 0 10 1 3 1 nil m1))
+         (p0 (cd/dw-cd-merge-part-flat (list st-a st-s) 0 2))
+         (p1 (cd/dw-cd-merge-part-flat (list st-a st-s) 1 2))
+         (r-p0 (cd/dw-cd-finalize-rows 3 (s/DwI32) (s/DwI32) (s/DwI32) 0 10 1 3 1 nil p0))
+         (r-p1 (cd/dw-cd-finalize-rows 3 (s/DwI32) (s/DwI32) (s/DwI32) 0 10 1 3 1 nil p1))
+         (part-ok (and (fx= (length rows1) 2) (fx= (sum-cd-rows rows1 0) 3)
+                       (fx= (fx+ (length r-p0) (length r-p1)) 2)
+                       (fx= (fx+ (sum-cd-rows r-p0 0) (sum-cd-rows r-p1 0)) 3)))
+         (hp (p/PredCmp (p/CmpGt) (p/ExprCol 3) (p/ExprLit (s/DwValI64 1))))
+         (h-ok (match (cd/dw-cd-finalize-having-rows 3 (s/DwI32) (s/DwI32) (s/DwI32) 0 10 1 3 1 nil st-s hp)
+                 ((res/Ok hrs) (and (fx= (length hrs) 1) (fx= (sum-cd-rows hrs 0) 2)))
+                 ((res/Err _) nil)))
+         ;; 2. Direct dw.aql_exec_agg F64Mul2 (f64 * i32) & F64SubMul (a*(1-b) - c*i32) grouped scatter + merge
+         (sc2 (match (s/dw-make-schema "m2"
+                       (s/dw-pvec-from-list
+                         (list (s/make-dwcoldef "k" (s/DwI64) nil)
+                               (s/make-dwcoldef "a" (s/DwF64) nil)
+                               (s/make-dwcoldef "b" (s/DwF64) nil)
+                               (s/make-dwcoldef "c" (s/DwF64) nil)
+                               (s/make-dwcoldef "q" (s/DwI32) nil)))
+                       (pvec-empty))
+                ((res/Ok x) x) ((res/Err _) (error "schema m2"))))
+         (mk (lambda ((k i64) (a f64) (b f64) (c0 f64) (q i64)) -> (pvec s/DwVal)
+               (s/dw-pvec-from-list (list (s/DwValI64 k) (s/DwValF64 a) (s/DwValF64 b) (s/DwValF64 c0) (s/DwValI32 q)))))
+         (tbl2 (c/dw-build-table-from-rows (i64-vec-make 0 0) sc2
+                 (s/dw-pvec-from-list (list (mk 1 10.0 0.1 2.0 3) (mk 1 20.0 0.2 1.0 4) (mk 2 5.0 0.0 1.0 2))) 0))
+         (e-mul2 (p/ExprBin (p/BinMul) (p/ExprCol 1) (p/ExprCastF64 (p/ExprCol 4))))
+         (e-subm (p/ExprBin (p/BinSub)
+                   (p/ExprBin (p/BinMul) (p/ExprCol 1) (p/ExprBin (p/BinSub) (p/ExprLit (s/DwValF64 1.0)) (p/ExprCol 2)))
+                   (p/ExprBin (p/BinMul) (p/ExprCol 3) (p/ExprCastF64 (p/ExprCol 4)))))
+         (aggs2 (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggSum) -1 e-mul2 "m2")
+                                           (p/make-dwaggspec (p/AggSum) -1 e-subm "sm"))))
+         (gpl (agg/dw-vec-plan-grp tbl2 (pvec-push (pvec-empty) 0) aggs2))
+         (ch2 (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes tbl2) 0)) 0))
+         (agg-ok
+           (if (null gpl) nil
+             (let* ((its2 (pvec-push (pvec-empty) (cons ch2 nil)))
+                    (r0 (agg/dw-vec-grp-slice gpl its2 0 1))
+                    (rm (agg/dw-vec-grp-merge gpl (list r0))))
+               (match (agg/dw-vec-grp-finalize rm)
+                 ((res/Ok grs)
+                  ;; k=1: mul2 = 10*3 + 20*4 = 110.0, submul = (9-6)+(16-4) = 15.0; k=2: mul2 = 10.0, submul = 3.0
+                  (and (fx= (length grs) 2)
+                       (equal (rows-str grs "") "[1,110.0,15.0][2,10.0,3.0]")))
+                 ((res/Err _) nil))))))
+    (and flat-ok part-ok h-ok agg-ok)))
+
 (def main () -> str
-  (if (and (binder) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards))
+  (if (and (binder) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards) (cd-and-agg-fast-paths))
     "DW_R54_OK ALL_TESTS_PASSED"
     "FAIL dw r54"))

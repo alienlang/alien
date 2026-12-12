@@ -517,6 +517,16 @@
                     ((GSlotDistStr m) (GSlotDistStr (dist-str-chunk-lp (pvec-ref cols ci) idx 0 n m)))
                     (_ slot))))
             (glob-slot-slice-lp items (fx+ lo 1) hi sp fk s1))))))
+  ;; Unboxed global F64 SUM/AVG slice loop (zero GSlotFltSum ADT allocation per chunk!).
+  (def- glob-fltsum-slice-lp ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
+                              (fk F64ExprKind) (cur f64) (cnt i64)) -> GlobSlot
+    (if (fx>= lo hi) (GSlotFltSum cur cnt)
+      (let* ((it (pvec-ref items lo)) (ch (car it)) (sel (cdr it))
+             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel))))
+        (if (fx= n 0)
+          (glob-fltsum-slice-lp items (fx+ lo 1) hi fk cur cnt)
+          (let ((pr (flt-sum-chunk (c/dwchunk-cols ch) fk sel n)))
+            (glob-fltsum-slice-lp items (fx+ lo 1) hi fk (f64+ cur (car pr)) (fx+ cnt (cdr pr))))))))
   (def- eval-glob-slot-slice ((sc s/DwSchema) (tbl (? c/DwTable)) (items (pvec (pair c/DwChunk (? c/DwSelVec))))
                               (lo i64) (hi i64) (sp p/DwAggSpec)) -> GlobSlot
     (let* ((op (p/dwaggspec-op sp)) (ci (p/dwaggspec-col sp)) (ex (p/dwaggspec-expr sp))
@@ -534,10 +544,12 @@
                   (GSlotDistI64 (au/dw-hset-next-chunk items lo hi ci (i64-vec-make 1024 0) (u8-vec-make 1024 0) 0 1024)))))))
         (p/AggCountStar (glob-slot-slice-lp items lo hi sp fk (GSlotCnt 0)))
         (p/AggCount (glob-slot-slice-lp items lo hi sp fk (GSlotCnt 0)))
-        (p/AggSum (glob-slot-slice-lp items lo hi sp fk
-                    (if (and (null ex) (match ty (s/DwI64 t) (s/DwI32 t) (_ nil))) (GSlotIntSum (s/dw-isum-zero)) (GSlotFltSum 0.0 0))))
-        (p/AggAvg (glob-slot-slice-lp items lo hi sp fk
-                    (if (and (null ex) (match ty (s/DwI64 t) (s/DwI32 t) (_ nil))) (GSlotIntSum (s/dw-isum-zero)) (GSlotFltSum 0.0 0))))
+        (p/AggSum (if (and (null ex) (match ty (s/DwI64 t) (s/DwI32 t) (_ nil)))
+                    (glob-slot-slice-lp items lo hi sp fk (GSlotIntSum (s/dw-isum-zero)))
+                    (glob-fltsum-slice-lp items lo hi fk 0.0 0)))
+        (p/AggAvg (if (and (null ex) (match ty (s/DwI64 t) (s/DwI32 t) (_ nil)))
+                    (glob-slot-slice-lp items lo hi sp fk (GSlotIntSum (s/dw-isum-zero)))
+                    (glob-fltsum-slice-lp items lo hi fk 0.0 0)))
         (p/AggMin (glob-slot-slice-lp items lo hi sp fk
                     (if (match ty (s/DwF64 t) (s/DwF32 t) (_ nil)) (GSlotFltMin 0.0 nil) (GSlotIntMin 0 nil))))
         (p/AggMax (glob-slot-slice-lp items lo hi sp fk
@@ -709,8 +721,8 @@
               (if (fx= ng 1)
                 (let* ((g0 (pvec-ref gcs 0)) (ty0 (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) g0)))
                        (nr-tot (c/dwtable-total-rows tbl))
-                       (dlim0 (let ((m4 (fx* nr-tot 4))) (if (fx< m4 4096) 4096 m4)))
-                       (dlim (if (fx> dlim0 131072) 131072 dlim0)))
+                       (dlim0 (let ((m2 (fx* nr-tot 2))) (if (fx< m2 4096) 4096 m2)))
+                       (dlim (if (fx> dlim0 262144) 262144 dlim0)))
                   (match ty0
                     ((s/DwDec64 _) nil)
                     (s/DwI64 (let ((d0 (dense-int-dom tbl g0 dlim)))
@@ -830,6 +842,23 @@
                               (f64-vec-set fv sl (f64+ (f64-vec-ref fv sl)
                                                        (f64* (f64* (f64-vec-ref a r) (f64- 1.0 (f64-vec-ref b r)))
                                                              (f64+ 1.0 (f64-vec-ref c0 r))))))))))
+  ;; Hoisted non-null F64Mul2 (f64 * f64, f64 * i32) and F64SubMul (a*(1-b) - c*i32) scatter loops (Q11, Q9!).
+  (def- scatter-sum-mul2-ff-nn ((a f64-vec) (b f64-vec) (gids i32-vec) (idx (? i32-vec)) (i i64) (n i64) (base i64) (fv !f64-vec)) -> !f64-vec
+    (if (fx>= i n) fv
+      (let ((r (if (null idx) i (i32-vec-ref idx i))) (sl (fx+ base (i32-vec-ref gids i))))
+        (scatter-sum-mul2-ff-nn a b gids idx (fx+ i 1) n base
+                                (f64-vec-set fv sl (f64+ (f64-vec-ref fv sl) (f64* (f64-vec-ref a r) (f64-vec-ref b r))))))))
+  (def- scatter-sum-mul2-fi-nn ((a f64-vec) (b i32-vec) (gids i32-vec) (idx (? i32-vec)) (i i64) (n i64) (base i64) (fv !f64-vec)) -> !f64-vec
+    (if (fx>= i n) fv
+      (let ((r (if (null idx) i (i32-vec-ref idx i))) (sl (fx+ base (i32-vec-ref gids i))))
+        (scatter-sum-mul2-fi-nn a b gids idx (fx+ i 1) n base
+                                (f64-vec-set fv sl (f64+ (f64-vec-ref fv sl) (f64* (f64-vec-ref a r) (f64 (i32-vec-ref b r)))))))))
+  (def- scatter-sum-submul-nn ((a f64-vec) (b f64-vec) (c0 f64-vec) (d i32-vec) (gids i32-vec) (idx (? i32-vec))
+                               (i i64) (n i64) (base i64) (fv !f64-vec)) -> !f64-vec
+    (if (fx>= i n) fv
+      (let* ((r (if (null idx) i (i32-vec-ref idx i))) (sl (fx+ base (i32-vec-ref gids i)))
+             (v (f64- (f64* (f64-vec-ref a r) (f64- 1.0 (f64-vec-ref b r))) (f64* (f64-vec-ref c0 r) (f64 (i32-vec-ref d r))))))
+        (scatter-sum-submul-nn a b c0 d gids idx (fx+ i 1) n base (f64-vec-set fv sl (f64+ (f64-vec-ref fv sl) v))))))
   (def- scatter-sum-fkind-gen ((cols (pvec c/DwColChunk)) (fk F64ExprKind) (gids i32-vec) (idx (? i32-vec))
                                (i i64) (n i64) (base i64) (fv !f64-vec)) -> !f64-vec
     (if (fx>= i n) fv
@@ -1012,6 +1041,35 @@
                         (_ (scatter-chunk-fv pl cols gids idx n nslots (fx+ ai 1) na (scatter-sum-fkind-gen cols fk gids idx 0 n base fv)))))
                      (_ (scatter-chunk-fv pl cols gids idx n nslots (fx+ ai 1) na (scatter-sum-fkind-gen cols fk gids idx 0 n base fv)))))
                   (_ (scatter-chunk-fv pl cols gids idx n nslots (fx+ ai 1) na (scatter-sum-fkind-gen cols fk gids idx 0 n base fv)))))
+               ((F64Mul2 a b)
+                (let (((fv1 !f64-vec)
+                       (match (pvec-ref cols a)
+                         ((c/ChunkF64 da nil)
+                          (match (pvec-ref cols b)
+                            ((c/ChunkF64 db nil) (scatter-sum-mul2-ff-nn da db gids idx 0 n base fv))
+                            ((c/ChunkI32 db nil) (scatter-sum-mul2-fi-nn da db gids idx 0 n base fv))
+                            (_ (scatter-sum-fkind-gen cols fk gids idx 0 n base fv))))
+                         ((c/ChunkI32 da nil)
+                          (match (pvec-ref cols b)
+                            ((c/ChunkF64 db nil) (scatter-sum-mul2-fi-nn db da gids idx 0 n base fv))
+                            (_ (scatter-sum-fkind-gen cols fk gids idx 0 n base fv))))
+                         (_ (scatter-sum-fkind-gen cols fk gids idx 0 n base fv)))))
+                  (scatter-chunk-fv pl cols gids idx n nslots (fx+ ai 1) na fv1)))
+               ((F64SubMul a b c0 d)
+                (let (((fv1 !f64-vec)
+                       (match (pvec-ref cols a)
+                         ((c/ChunkF64 da nil)
+                          (match (pvec-ref cols b)
+                            ((c/ChunkF64 db nil)
+                             (match (pvec-ref cols c0)
+                               ((c/ChunkF64 dc nil)
+                                (match (pvec-ref cols d)
+                                  ((c/ChunkI32 dd nil) (scatter-sum-submul-nn da db dc dd gids idx 0 n base fv))
+                                  (_ (scatter-sum-fkind-gen cols fk gids idx 0 n base fv))))
+                               (_ (scatter-sum-fkind-gen cols fk gids idx 0 n base fv))))
+                            (_ (scatter-sum-fkind-gen cols fk gids idx 0 n base fv))))
+                         (_ (scatter-sum-fkind-gen cols fk gids idx 0 n base fv)))))
+                  (scatter-chunk-fv pl cols gids idx n nslots (fx+ ai 1) na fv1)))
                (_ (scatter-chunk-fv pl cols gids idx n nslots (fx+ ai 1) na (scatter-sum-fkind-gen cols fk gids idx 0 n base fv))))))
           ((or (fx= k 7) (fx= k 8))
            (scatter-chunk-fv pl cols gids idx n nslots (fx+ ai 1) na
@@ -1775,21 +1833,33 @@
                                 (merge-soa-fv (dwgrpplan-kinds pl) (dwgrpresult-fv src) (dwgrpresult-cv src) si dsl sslots dslots 0 na fv)
                                 (merge-soa-cv (dwgrpresult-cv src) si dsl sslots dslots 0 na cv))))))))))
 
+  ;; Sum group counts across worker results to pre-size merged hash table with zero rehashes.
+  (def- sum-grp-cnts ((rs (list DwGrpResult)) (acc i64)) -> i64
+    (if (null rs) acc (sum-grp-cnts (cdr rs) (fx+ acc (dwgrpresult-cnt (car rs))))))
+
+  ;; Compute smallest power of two >= need starting from p2.
+  (def- grp-next-p2 ((need i64) (p2 i64)) -> i64
+    (if (fx>= p2 need) p2 (grp-next-p2 need (fxshl p2 1))))
+
   ;; Canonical ascending merge of non-empty worker DwGrpResults!
   (def dw-vec-grp-merge ((pl DwGrpPlan) (rs (list DwGrpResult))) -> DwGrpResult
     (if (null (cdr rs))
       (car rs)
-      (let* ((m (dwgrpplan-mode pl)) (cap0 (dwgrpplan-cap0 pl)) (na (dwgrpplan-na pl)) (nslots (fx+ cap0 1)))
+      (let* ((m (dwgrpplan-mode pl)) (cap0 (dwgrpplan-cap0 pl)) (na (dwgrpplan-na pl)))
         (if (or (fx= m 0) (fx= m 3))
-          (merge-direct-lp pl rs 0 cap0 (u8-vec-make nslots 0)
+          (let ((nslots (fx+ cap0 1)))
+            (merge-direct-lp pl rs 0 cap0 (u8-vec-make nslots 0)
+                             (init-all-iv (dwgrpplan-kinds pl) 0 na nslots (i64-vec-make (fx* nslots na) 0))
+                             (init-all-fv (dwgrpplan-kinds pl) 0 na nslots (f64-vec-make (fx* nslots na) 0.0))
+                             (i64-vec-make (fx* nslots na) 0)))
+          (let* ((tot (sum-grp-cnts rs 0))
+                 (cap1 (grp-next-p2 (fx+ (fx* tot 2) 16) cap0))
+                 (nslots (fx+ cap1 1)))
+            (merge-hash-lp pl rs 0 cap1 0 (i64-vec-make cap1 0) (skeys-make-for-mode m cap1)
+                           (u8-vec-make nslots 0)
                            (init-all-iv (dwgrpplan-kinds pl) 0 na nslots (i64-vec-make (fx* nslots na) 0))
                            (init-all-fv (dwgrpplan-kinds pl) 0 na nslots (f64-vec-make (fx* nslots na) 0.0))
-                           (i64-vec-make (fx* nslots na) 0))
-          (merge-hash-lp pl rs 0 cap0 0 (i64-vec-make cap0 0) (skeys-make-for-mode m cap0)
-                         (u8-vec-make nslots 0)
-                         (init-all-iv (dwgrpplan-kinds pl) 0 na nslots (i64-vec-make (fx* nslots na) 0))
-                         (init-all-fv (dwgrpplan-kinds pl) 0 na nslots (f64-vec-make (fx* nslots na) 0.0))
-                         (i64-vec-make (fx* nslots na) 0))))))
+                           (i64-vec-make (fx* nslots na) 0)))))))
   (def- fin-lane-val ((k i64) (ty s/DwType) (iv i64-vec) (fv f64-vec) (cv i64-vec) (idx i64)) -> s/DwVal
     (cond
       ((fx= k 0) (s/DwValI64 (i64-vec-ref iv idx)))
@@ -1814,15 +1884,16 @@
                                                    (fx+ (fx* ai nslots) sl))))))
   (def- int-key-val ((ty s/DwType) (kv i64)) -> s/DwVal
     (match ty (s/DwI32 (s/DwValI32 kv)) (s/DwDate32 (s/DwValI32 kv)) (_ (s/DwValI64 kv))))
-  (def- fin-grp-rows ((pl DwGrpPlan) (res0 DwGrpResult) (sl i64) (end i64) (nslots i64)
+  ;; Backward group finalization emitting rows in ascending slot order with zero list reversal.
+  (def- fin-grp-rows ((pl DwGrpPlan) (res0 DwGrpResult) (sl i64) (nslots i64)
                       (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
     (cond
-      ((fx> sl end) (reverse acc))
+      ((fx< sl 0) acc)
       ((fx= (u8-vec-ref (dwgrpresult-used res0) sl) 0)
-       (fin-grp-rows pl res0 (fx+ sl 1) end nslots acc))
+       (fin-grp-rows pl res0 (fx- sl 1) nslots acc))
       (t
        (let ((row1 (push-fin-lanes pl res0 sl nslots 0 (dwgrpplan-na pl) (grp-slot-key-vals pl res0 sl))))
-         (fin-grp-rows pl res0 (fx+ sl 1) end nslots (cons row1 acc))))))
+         (fin-grp-rows pl res0 (fx- sl 1) nslots (cons row1 acc))))))
 
   ;; Build one finalized output row for group slot `sl`.
   (def- build-one-grp-row ((pl DwGrpPlan) (res0 DwGrpResult) (sl i64) (nslots i64)) -> (pvec s/DwVal)
@@ -1938,8 +2009,8 @@
     (let* ((pl (dwgrpresult-plan res0)) (cap (dwgrpresult-cap res0)) (nslots (fx+ cap 1))
            (m (dwgrpplan-mode pl)))
       (if (or (fx= m 3) (fx= m 4) (fx= m 5))
-        (res/Ok (fin-grp-rows pl res0 0 (fx- cap 1) nslots nil))
-        (let* ((nonnull-rows (fin-grp-rows pl res0 0 (fx- cap 1) nslots nil)))
+        (res/Ok (fin-grp-rows pl res0 (fx- cap 1) nslots nil))
+        (let* ((nonnull-rows (fin-grp-rows pl res0 (fx- cap 1) nslots nil)))
           (if (fx= (u8-vec-ref (dwgrpresult-used res0) cap) 1)
             (let ((null-row (push-fin-lanes pl res0 cap nslots 0 (dwgrpplan-na pl) (pvec-push (pvec-empty) (s/DwValNull)))))
               (res/Ok (cons null-row nonnull-rows)))
