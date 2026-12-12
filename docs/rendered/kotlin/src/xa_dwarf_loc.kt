@@ -2809,17 +2809,18 @@ fun xaDwlFnVars(recs: Any?, fstarts: Any?, flo: Any?, fhi: Any?, img: Any?, vb: 
 }
 
 // Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-fun xaDwlParamLocRels(rs: Any?, pos: Any?, rel1: Any?, ptrP: Any?, acc: Any?): Any? {
+fun xaDwlParamLocRels(rs: Any?, pos: Any?, rel1: Any?, a64: Any?, ptrP: Any?, acc: Any?): Any? {
     if (rs == null || rel1 == null) {
         return acc
     } else {
         val r = rs.first
-        val e = xaDwlHomeExpr(nth(2L, r), true, ptrP)
+        val e = xaDwlHomeExpr(nth(2L, r), a64, ptrP)
         val esz = 18L + e.length
         return xaDwlParamLocRels(
             rs.second,
             pos + esz,
             rel1,
+            a64,
             ptrP,
             Pair(Pair(pos + 8L, rel1), Pair(Pair(pos, rel1), acc))
         )
@@ -2884,7 +2885,7 @@ fun xaDwlFnParamsRel(names: Any?, ptys: Any?, ranges: Any?, base: Any?, pos: Any
         } else {
             val ptrP = xaDwlPtrTypeP(tk)
             val ll = xaDwlLoclist(rs, base, null, a64, ptrP)
-            val pr = xaDwlParamLocRels(rs, pos, rel1, ptrP, rels)
+            val pr = xaDwlParamLocRels(rs, pos, rel1, a64, ptrP, rels)
             return xaDwlFnParamsRel(
                 names.second,
                 pt1,
