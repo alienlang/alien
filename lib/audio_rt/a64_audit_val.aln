@@ -17,7 +17,7 @@
     NZState NZNone NZCmp NZFcmp NZOther
     SlotVal make-slotval slotval-width slotval-val
     BState make-bstate bstate-regs bstate-slots bstate-reg-src bstate-nz bstate-nz-used bstate-nz-pure
-    bstate-fr-adm bstate-vec-rem bstate-seg-ok bstate-ev-ok bstate-ge-lhs bstate-ge-rhs bstate-fpcr-dirty
+    bstate-fr-adm bstate-vec-rem bstate-seg-ok bstate-ev-ok bstate-ge-lhs bstate-ge-rhs bstate-bud-st bstate-fpcr-dirty
     bstate-saw-ring-wr bstate-saw-prod-pub bstate-saw-evs-wr bstate-saw-cons-pub bstate-saw-pos-pub
     bstate-saw-init-pub
     A64FlowRes make-a64flowres a64flowres-errs a64flowres-saw-hdr-check
@@ -116,6 +116,7 @@
     (ev-ok bool)
     (ge-lhs i64)
     (ge-rhs i64)
+    (bud-st i64)
     (fpcr-dirty bool)
     (saw-ring-wr bool)
     (saw-prod-pub bool)
@@ -288,6 +289,17 @@
                            (map-put acc k (make-SlotVal (SlotVal-width sa)
                                                         (aval-join (SlotVal-val sa) (SlotVal-val sb) widen))))))))
 
+  ;; True when `bud-st` establishes the `w26 (staged) + slot[168] (budget) <= E` drain invariant.
+  (def- bud-inv-p ((bs i64)) -> bool
+    (or (fx= bs 1) (and (fx>= bs 1000) (fx< bs 2000)) (fx>= bs 4000)))
+
+  ;; Join two `bud-st` drain-budget states soundly at a CFG merge.
+  (def- join-bud-st ((a i64) (b i64)) -> i64
+    (cond
+      ((fx= a b) a)
+      ((and (bud-inv-p a) (bud-inv-p b)) 1)
+      (t 0)))
+
   ;; Join two `BState`s at a basic-block entry (resets intra-block NZCV flags).
   ;; Note: safety-fact booleans (`fr-adm`, `vec-rem`) intersect (`and`); monotone publication flags (`saw-*-pub`) union (`or`).
   (def bstate-join ((a BState) (b BState) (widen bool)) -> BState
@@ -301,6 +313,7 @@
                    (and (BState-ev-ok a) (BState-ev-ok b))
                    (if same-ge (BState-ge-lhs a) -1)
                    (if same-ge (BState-ge-rhs a) -1)
+                   (join-bud-st (BState-bud-st a) (BState-bud-st b))
                    (or (BState-fpcr-dirty a) (BState-fpcr-dirty b))
                    (or (BState-saw-ring-wr a) (BState-saw-ring-wr b))
                    (or (BState-saw-prod-pub a) (BState-saw-prod-pub b))
@@ -319,6 +332,7 @@
          (eq (BState-ev-ok a) (BState-ev-ok b))
          (fx= (BState-ge-lhs a) (BState-ge-lhs b))
          (fx= (BState-ge-rhs a) (BState-ge-rhs b))
+         (fx= (BState-bud-st a) (BState-bud-st b))
          (eq (BState-fpcr-dirty a) (BState-fpcr-dirty b))
          (eq (BState-saw-ring-wr a) (BState-saw-ring-wr b))
          (eq (BState-saw-prod-pub a) (BState-saw-prod-pub b))
