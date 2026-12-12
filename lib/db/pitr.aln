@@ -728,6 +728,30 @@
                         (archive-seg-commit archive-dir db-uuid seg seg-bytes t))))))))))))))
 
   ;; Scan committed ADBW transactions from wal-bs[off..slen) after offset 36, emitting PitrTxnRecords with start-lsn > after-lsn.
+  ;; Advance the ADBW live-WAL scanner FSM across one CRC-verified frame without calling back into scan-adbw-txns.
+  (def- step-adbw-frame ((s str) (off i64) (fend i64) (op i64) (lsn i64) (ftid i64)
+                         (after-lsn i64) (commit-ts i64) (in-tx bool) (tx-off i64) (tx-sl i64)
+                         (tx-id i64) (acc (list PitrTxnRecord)))
+      -> (values bool bool i64 i64 i64 (list PitrTxnRecord))
+    (cond
+      ((and (not in-tx) (fx= op (wal/WAL-F-SINGLE-OP)))
+       (let ((acc2 (if (fx> lsn after-lsn)
+                     (cons (make-pitrtxnrecord lsn lsn ftid commit-ts (sub s off fend)) acc)
+                     acc)))
+         (values t nil 0 0 0 acc2)))
+      ((and (not in-tx) (fx= op (wal/WAL-OP-BEGIN)))
+       (values t t off lsn ftid acc))
+      ((and in-tx (fx= ftid tx-id) (fx= op (wal/WAL-OP-COMMIT)))
+       (let ((acc2 (if (fx> tx-sl after-lsn)
+                     (cons (make-pitrtxnrecord tx-sl lsn tx-id commit-ts (sub s tx-off fend)) acc)
+                     acc)))
+         (values t nil 0 0 0 acc2)))
+      ((and in-tx (fx= ftid tx-id)
+            (or (fx= op (wal/WAL-OP-PUT)) (fx= op (wal/WAL-OP-DEL)) (fx= op (wal/WAL-OP-SCHEMA-REG))))
+       (values t t tx-off tx-sl tx-id acc))
+      (t (values nil nil 0 0 0 acc))))
+
+  ;; Self-tail-recursive live ADBW WAL scanner extracting committed transactions (O(1) Wasm32 call stack).
   (def- scan-adbw-txns ((s str) (off i64) (slen i64) (after-lsn i64) (commit-ts i64)
                         (in-tx bool) (tx-off i64) (tx-sl i64) (tx-id i64)
                         (acc (list PitrTxnRecord))) -> (res/Result (list PitrTxnRecord) dbt/DbErr)
@@ -754,30 +778,12 @@
                     (match (dbt/dec-u60 s (fx+ off 16))
                       ((res/Err e) (res/Err e))
                       ((res/Ok ftid)
-                       (step-adbw-frame s off fend slen op lsn ftid after-lsn commit-ts
-                                        in-tx tx-off tx-sl tx-id acc)))))))))))))
-
-  ;; Advance the ADBW live-WAL scanner FSM across one CRC-verified frame.
-  (def- step-adbw-frame ((s str) (off i64) (fend i64) (slen i64) (op i64) (lsn i64) (ftid i64)
-                         (after-lsn i64) (commit-ts i64) (in-tx bool) (tx-off i64) (tx-sl i64)
-                         (tx-id i64) (acc (list PitrTxnRecord))) -> (res/Result (list PitrTxnRecord) dbt/DbErr)
-    (cond
-      ((and (not in-tx) (fx= op (wal/WAL-F-SINGLE-OP)))
-       (let ((acc2 (if (fx> lsn after-lsn)
-                     (cons (make-pitrtxnrecord lsn lsn ftid commit-ts (sub s off fend)) acc)
-                     acc)))
-         (scan-adbw-txns s fend slen after-lsn commit-ts nil 0 0 0 acc2)))
-      ((and (not in-tx) (fx= op (wal/WAL-OP-BEGIN)))
-       (scan-adbw-txns s fend slen after-lsn commit-ts t off lsn ftid acc))
-      ((and in-tx (fx= ftid tx-id) (fx= op (wal/WAL-OP-COMMIT)))
-       (let ((acc2 (if (fx> tx-sl after-lsn)
-                     (cons (make-pitrtxnrecord tx-sl lsn tx-id commit-ts (sub s tx-off fend)) acc)
-                     acc)))
-         (scan-adbw-txns s fend slen after-lsn commit-ts nil 0 0 0 acc2)))
-      ((and in-tx (fx= ftid tx-id)
-            (or (fx= op (wal/WAL-OP-PUT)) (fx= op (wal/WAL-OP-DEL)) (fx= op (wal/WAL-OP-SCHEMA-REG))))
-       (scan-adbw-txns s fend slen after-lsn commit-ts t tx-off tx-sl tx-id acc))
-      (t (res/Err (dbt/DbErrCorruptWal off "unexpected ADBW frame sequence in live WAL")))))
+                       (bind ((ok bool) (in2 bool) (to2 i64) (ts2 i64) (ti2 i64) (acc2 (list PitrTxnRecord)))
+                           (step-adbw-frame s off fend op lsn ftid after-lsn commit-ts
+                                            in-tx tx-off tx-sl tx-id acc)
+                         (if ok
+                           (scan-adbw-txns s fend slen after-lsn commit-ts in2 to2 ts2 ti2 acc2)
+                           (res/Err (dbt/DbErrCorruptWal off "unexpected ADBW frame sequence in live WAL"))))))))))))))))
 
   ;; Read real ADBW WAL frames from a live DiskDb's wal.<epoch>.adbw, wrap committed txns with start-lsn > after-lsn
   ;; into an immutable APWS segment, and archive it into archive-dir.
@@ -926,6 +932,40 @@
 
   ;; Replay APWR records from s starting at off.
   ;; When allow-torn is t, only an incomplete/zeroed record at EOF with no later valid APWR record is treated as torn.
+  ;; Decode metadata of one CRC-verified APWR record, enforce LSN continuity, and apply if within target bounds.
+  ;; Returns (res/Ok (ReplayOut snap stopped? max-ts)) where stopped?=t halts replay cleanly at target.
+  (def- step-apwr-rec ((s str) (off i64) (flen i64) (epoch i64) (target PitrTarget)
+                       (snap st/DbSnap) (max-ts i64)) -> (res/Result ReplayOut dbt/DbErr)
+    (match (dbt/dec-u60 s (fx+ off 4))
+      ((res/Err e) (res/Err e))
+      ((res/Ok start-lsn)
+       (match (dbt/dec-u60 s (fx+ off 12))
+         ((res/Err e) (res/Err e))
+         ((res/Ok end-lsn)
+          (match (dbt/dec-u60 s (fx+ off 20))
+            ((res/Err e) (res/Err e))
+            ((res/Ok tx-id)
+             (match (dbt/dec-u60 s (fx+ off 28))
+               ((res/Err e) (res/Err e))
+               ((res/Ok cts)
+                (let ((cur-lsn (st/dbsnap-lsn snap)))
+                  (cond
+                    ((fx> start-lsn end-lsn)
+                     (res/Err (dbt/DbErrCorruptWal off "APWR start-lsn > end-lsn")))
+                    ((fx<= end-lsn cur-lsn)
+                     (res/Ok (make-replayout snap nil (imax max-ts cts))))
+                    ((record-past-target-p target end-lsn cts)
+                     (res/Ok (make-replayout snap t max-ts)))
+                    ((not (fx= start-lsn (fx+ cur-lsn 1)))
+                     (res/Err (dbt/DbErrCorruptWal off "APWR start-lsn gap against snapshot LSN")))
+                    (t
+                     (let ((frames (sub s (fx+ off 44) (fx+ off (fx+ 44 flen)))))
+                       (match (apply-apwr-frames snap epoch frames end-lsn tx-id off)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok snap2)
+                          (res/Ok (make-replayout snap2 nil (imax max-ts cts))))))))))))))))))
+
+  ;; Self-tail-recursive APWS replay loop (O(1) Wasm32 call stack under --wasm-no-tail-call).
   (def- replay-apws-loop ((s str) (off i64) (slen i64) (epoch i64) (target PitrTarget)
                           (allow-torn bool) (snap st/DbSnap) (max-ts i64))
       -> (res/Result ReplayOut dbt/DbErr)
@@ -960,41 +1000,13 @@
                           (or (fx< (fx- slen rec-end) 48) (all-zero-tail-p s rec-end slen)))
                    (res/Ok (make-replayout snap nil max-ts))
                    (res/Err (dbt/DbErrCorruptWal off "APWR record crc32c mismatch")))
-                 (step-apwr-rec s off rec-end flen epoch target allow-torn snap max-ts)))))))))
-
-  ;; Decode metadata of one CRC-verified APWR record, enforce LSN continuity, and apply if within target bounds.
-  (def- step-apwr-rec ((s str) (off i64) (rec-end i64) (flen i64) (epoch i64)
-                       (target PitrTarget) (allow-torn bool) (snap st/DbSnap) (max-ts i64))
-      -> (res/Result ReplayOut dbt/DbErr)
-    (match (dbt/dec-u60 s (fx+ off 4))
-      ((res/Err e) (res/Err e))
-      ((res/Ok start-lsn)
-       (match (dbt/dec-u60 s (fx+ off 12))
-         ((res/Err e) (res/Err e))
-         ((res/Ok end-lsn)
-          (match (dbt/dec-u60 s (fx+ off 20))
-            ((res/Err e) (res/Err e))
-            ((res/Ok tx-id)
-             (match (dbt/dec-u60 s (fx+ off 28))
-               ((res/Err e) (res/Err e))
-               ((res/Ok cts)
-                (let ((cur-lsn (st/dbsnap-lsn snap)))
-                  (cond
-                    ((fx> start-lsn end-lsn)
-                     (res/Err (dbt/DbErrCorruptWal off "APWR start-lsn > end-lsn")))
-                    ((fx<= end-lsn cur-lsn)
-                     (replay-apws-loop s rec-end (len s) epoch target allow-torn snap (imax max-ts cts)))
-                    ((record-past-target-p target end-lsn cts)
-                     (res/Ok (make-replayout snap t max-ts)))
-                    ((not (fx= start-lsn (fx+ cur-lsn 1)))
-                     (res/Err (dbt/DbErrCorruptWal off "APWR start-lsn gap against snapshot LSN")))
-                    (t
-                     (let ((frames (sub s (fx+ off 44) (fx+ off (fx+ 44 flen)))))
-                       (match (apply-apwr-frames snap epoch frames end-lsn tx-id off)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok snap2)
-                          (replay-apws-loop s rec-end (len s) epoch target allow-torn snap2
-                                            (imax max-ts cts)))))))))))))))))
+                 (match (step-apwr-rec s off flen epoch target snap max-ts)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok ro)
+                    (if (replayout-stopped ro)
+                      (res/Ok ro)
+                      (replay-apws-loop s rec-end slen epoch target allow-torn
+                                        (replayout-snap ro) (replayout-max-ts ro)))))))))))))
 
   ;; Replay an unsealed/in-progress APWS WAL tail onto snap, stopping cleanly at any torn EOF tail or target.
   ;; Fails closed with "recovery target not reached" if an explicit LSN or timestamp target exceeds the tail tip.
