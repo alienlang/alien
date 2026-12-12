@@ -149,17 +149,21 @@
   (let ((dt (- (sys-time-ns) t0)))
     (if (< dt 0) 0 (/ dt 1000000))))
 
-;; Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-(def xaf-parse-uint-loop ((s str) (i i64) (n i64) (acc any)) -> any
+;; Tail-recursively parse unsigned base-10 ASCII digits in 61-bit fixnum range, returning nil on non-digits or overflow.
+(def xaf-parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
   (if (fx>= i n)
     acc
     (let ((c (at s i)))
       (if (and (fx>= c 48) (fx<= c 57))
-        (xaf-parse-uint-loop s (fx+ i 1) n (+ (* acc 10) (fx- c 48)))
+        (let ((d (fx- c 48)))
+          (if (or (fx> acc 115292150460684697)
+                  (and (fx= acc 115292150460684697) (fx> d 5)))
+            nil
+            (xaf-parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))
         nil))))
 
-;; Parse a non-empty unsigned decimal integer string for CLI flags and batch counts.
-(def xaf-parse-uint ((s str)) -> any
+;; Parse a non-empty unsigned 61-bit decimal integer string for CLI flags and batch counts.
+(def xaf-parse-uint ((s str)) -> (? i64)
   (let ((n (len s)))
     (if (fx= n 0)
       nil
@@ -1433,7 +1437,13 @@
          (not (xaf-ir-pass-summary-p malformed 0 (len malformed) nil))
          (not (xaf-ir-output-has-skip-p pass ""))
          (xaf-ir-output-has-skip-p pass-skip "")
-         (xaf-ir-output-has-skip-p "[SKIP] encoder: as not found\n" ""))))
+         (xaf-ir-output-has-skip-p "[SKIP] encoder: as not found\n" "")
+         (equal (xaf-parse-uint "1152921504606846975") 1152921504606846975)
+         (null (xaf-parse-uint "1152921504606846976"))
+         (null (xaf-parse-uint "9999999999999999999999999999"))
+         (bind (bok _bm _bt _berr)
+             (xaf-parse-batch-out-loop "BATCH_OK 9999999999999999999999999999 0\n" 0 40 1 0 (map) nil 0)
+           (null bok)))))
 
 ;; Run the live alien-ir-verify CFG verifier under a timeout, requiring an IR-VERIFY PASS marker and returning (values err ir-skip-count).
 (def- xaf-verify-ir-case-ex ((cfg xafz-cfg) (case-id str) (lp str)) -> (values (? str) i64) !exec

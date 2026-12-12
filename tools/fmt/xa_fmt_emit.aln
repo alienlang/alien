@@ -17,7 +17,8 @@
 (def xaf-count-lead-spaces (s i n)
   (xaf-count-lead-spaces-loop s i n 0))
 
-;; Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.
+;; Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies
+;; and blank/whitespace-only (including CRLF) lines untouched.
 (def xaf-reindent-lines (s i n delta instr acc)
   (if (fx>= i n)
     (bytes-concat (reverse acc))
@@ -26,8 +27,9 @@
            (nxt (if (fx< nl 0) n (fx+ nl 1)))
            (line (sub s i lend))
            (nl-s (if (fx< nl 0) "" "\n"))
-           (instr2 (xaf-scan-mode s i lend instr nil)))
-      (if (or (xaf-lit-p instr) (fx= (len line) 0))
+           (instr2 (xaf-scan-mode s i lend instr nil))
+           (hws-end (xaf-skip-horiz-ws s i lend)))
+      (if (or (xaf-lit-p instr) (fx>= hws-end lend))
         (xaf-reindent-lines s nxt n delta instr2 (cons (cat line nl-s) acc))
         (let* ((lsp (xaf-count-lead-spaces s i lend))
                (nind (fx+ lsp delta))
