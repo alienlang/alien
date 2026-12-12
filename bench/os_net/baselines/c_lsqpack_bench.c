@@ -23,7 +23,10 @@
 
 static inline uint64_t now_ns(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        perror("clock_gettime");
+        exit(2);
+    }
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
@@ -175,7 +178,8 @@ static int run_step(struct lsqpack_enc *enc, struct lsqpack_dec *dec,
     size_t n2 = vlq_decode(fbuf + n1, flen_total - n1, &fl);
     if (n1 == 0 || n2 == 0 || ft != 0 || fl != DATA_BYTES) return -5;
     memcpy(out16k, fbuf + n1 + n2, (size_t)fl);
-    return dctx.decoded + (int)fl;
+    __asm__ volatile("" : : "r"(out16k) : "memory");
+    return dctx.decoded + (int)fl + (int)(out16k[0] ^ out16k[DATA_BYTES - 1]);
 }
 
 int main(void) {

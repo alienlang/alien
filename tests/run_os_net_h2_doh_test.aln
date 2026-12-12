@@ -227,15 +227,25 @@
   (let* (;; Admission buffer reservation: < 262,144 B refused, >= 262,144 B admitted
          (bad-pool (h2/os-net-h2-client-new 1000 262143))
          (ok (chk (res/err-p bad-pool) "H2 client-new refuses pool < 262,144 B" t))
-         (c0 (match (h2/os-net-h2-client-new 1000 262144)
-               ((res/Ok c) c)
-               ((res/Err _) (error "unexpected h2-client-new err"))))
+         (c0-raw (match (h2/os-net-h2-client-new 1000 262144)
+                   ((res/Ok c) c)
+                   ((res/Err _) (error "unexpected h2-client-new err"))))
+         ;; RFC 9113 §3.4: first peer frame MUST be non-ACK SETTINGS (reject PING or SETTINGS ACK first).
+         (r-no-pref (h2/os-net-h2-feed c0-raw (h2/os-net-h2-encode-ping "noprefac" nil) 1000))
+         (r-ack-pref (h2/os-net-h2-feed c0-raw (h2/os-net-h2-encode-settings-ack) 1000))
+         (r-ep1 (h2/os-net-h2-feed c0-raw (h2/os-net-h2-encode-settings (list (cons (h2/H2-SET-ENABLE-PUSH) 1))) 1000))
+         (ok (chk (and (not (h2/h2feedresult-ok r-no-pref))
+                       (fx= (h2/h2feedresult-err-code r-no-pref) (h2/H2-ERR-PROTOCOL-ERROR))
+                       (not (h2/h2feedresult-ok r-ack-pref))
+                       (not (h2/h2feedresult-ok r-ep1)))
+                  "H2 enforces RFC 9113 §3.4 server SETTINGS preface & rejects ENABLE_PUSH=1" ok))
+         (c0 (car (h2/os-net-h2-take-tx (h2/h2feedresult-conn (h2/os-net-h2-feed c0-raw (h2/os-net-h2-encode-settings nil) 1000)))))
          (ok (chk (fx= (h2/h2conn-reserved-bytes c0) 262144) "H2 reserves 262,144 B at admission" ok))
-         ;; Open stream 1
+         ;; Open stream 1 and hand off opening HEADERS via take-tx before receiving server frames
          (op1 (match (h2/os-net-h2-open-request c0 "GET" "api.example" "/" nil "" 65536)
                 ((res/Ok p) p)
                 ((res/Err _) (error "unexpected open-request err"))))
-         (c1 (car op1))
+         (c1 (car (h2/os-net-h2-take-tx (car op1))))
          (sid1 (cdr op1))
          (ok (chk (fx= sid1 1) "H2 first client stream id == 1" ok))
          ;; Server sends HEADERS without END_HEADERS -> then 8 CONTINUATION ok, 9th fails
@@ -510,8 +520,9 @@
 
 ;; Adversarial review regressions for H2 receive-window invariant, protocol guards, and RFC 2181 TTL.
 (def- test-h2-doh-review-regressions () -> bool !io
-  (let* ((c0 (match (h2/os-net-h2-client-new 1000 (h2/H2-CONN-WINDOW-TARGET))
-               ((res/Ok c) c) ((res/Err e) (error e))))
+  (let* ((c0-raw (match (h2/os-net-h2-client-new 1000 (h2/H2-CONN-WINDOW-TARGET))
+                   ((res/Ok c) c) ((res/Err e) (error e))))
+         (c0 (car (h2/os-net-h2-take-tx (h2/h2feedresult-conn (h2/os-net-h2-feed c0-raw (h2/os-net-h2-encode-settings nil) 1000)))))
          ;; 1. max-resp-bytes <= 0 rejected fail-closed (Opus H5)
          (ok (chk (res/err-p (h2/os-net-h2-open-request c0 "GET" "a.test" "/" nil "" 0))
                   "H2 open-request rejects max-resp-bytes == 0" t))
@@ -574,7 +585,8 @@
          ;; 6. > 8 CONTINUATION frames -> ENHANCE_YOUR_CALM (Opus L1)
          (op2 (match (h2/os-net-h2-open-request c0 "GET" "a.test" "/c" nil "" 65536)
                 ((res/Ok p) p) ((res/Err e) (error e))))
-         (c-ct0 (h2/h2feedresult-conn (h2/os-net-h2-feed (car op2) (h2/os-net-h2-encode-headers (cdr op2) hdr-200 nil nil) 1010)))
+         (c-op2 (car (h2/os-net-h2-take-tx (car op2))))
+         (c-ct0 (h2/h2feedresult-conn (h2/os-net-h2-feed c-op2 (h2/os-net-h2-encode-headers (cdr op2) hdr-200 nil nil) 1010)))
          (f-cont (h2/os-net-h2-encode-frame (h2/H2-FRAME-CONTINUATION) 0 (cdr op2) ""))
          (c-ct8 (let* ((a (h2/h2feedresult-conn (h2/os-net-h2-feed c-ct0 f-cont 1011)))
                        (b (h2/h2feedresult-conn (h2/os-net-h2-feed a f-cont 1012)))
@@ -593,7 +605,8 @@
          (op3 (match (h2/os-net-h2-open-request c0 "GET" "a.test" "/stream-cap" nil "" 24576)
                 ((res/Ok p) p) ((res/Err e) (error e))))
          (sid3 (cdr op3))
-         (c-sc1 (h2/h2feedresult-conn (h2/os-net-h2-feed (car op3) (h2/os-net-h2-encode-headers sid3 hdr-200 nil t) 1020)))
+         (c-op3 (car (h2/os-net-h2-take-tx (car op3))))
+         (c-sc1 (h2/h2feedresult-conn (h2/os-net-h2-feed c-op3 (h2/os-net-h2-encode-headers sid3 hdr-200 nil t) 1020)))
          (r-sc2 (h2/os-net-h2-feed c-sc1 (h2/os-net-h2-encode-data sid3 chunk16k nil) 1021))
          (cons-sc (h2/os-net-h2-consume-stream-body (h2/h2feedresult-conn r-sc2) sid3))
          (s-sc-after (h2/os-net-h2-get-stream (car cons-sc) sid3))
@@ -618,8 +631,9 @@
 ;; Deep security & protocol regressions for HTTP/2 smuggling, reset/GOAWAY resurrection, idle streams,
 ;; PRIORITY self-dependency/floods, HPACK size-update bomb, DoH CRLF/Content-Type, and closed DoT feed.
 (def- test-h2-doh-security-regressions () -> bool !io
-  (let* ((c0 (match (h2/os-net-h2-client-new 1000 (h2/H2-CONN-WINDOW-TARGET))
-               ((res/Ok c) c) ((res/Err e) (error e))))
+  (let* ((c0-raw (match (h2/os-net-h2-client-new 1000 (h2/H2-CONN-WINDOW-TARGET))
+                   ((res/Ok c) c) ((res/Err e) (error e))))
+         (c0 (car (h2/os-net-h2-take-tx (h2/h2feedresult-conn (h2/os-net-h2-feed c0-raw (h2/os-net-h2-encode-settings nil) 1000)))))
          ;; 1. Closed/reset stream never transmits pending TX DATA or resurrects state on WINDOW_UPDATE,
          ;;    and RST_STREAM restores unread buffered-bytes credit back to recv-conn-win.
          (body70k (repeat-byte 66 70000 (strbuf-new 70000)))
@@ -705,8 +719,9 @@
 
 ;; Adversarial regressions for H2 half-closed-remote TX flush -> CLOSED & RFC 9113 token field-name guards.
 (def- test-h2-flush-close-and-token-regressions () -> bool !io
-  (let* ((c0 (match (h2/os-net-h2-client-new 1000 (h2/H2-CONN-WINDOW-TARGET))
-               ((res/Ok c) c) ((res/Err e) (error e))))
+  (let* ((c0-raw (match (h2/os-net-h2-client-new 1000 (h2/H2-CONN-WINDOW-TARGET))
+                   ((res/Ok c) c) ((res/Err e) (error e))))
+         (c0 (car (h2/os-net-h2-take-tx (h2/h2feedresult-conn (h2/os-net-h2-feed c0-raw (h2/os-net-h2-encode-settings nil) 1000)))))
          (body70k (repeat-byte 68 70000 (strbuf-new 70000)))
          (op (match (h2/os-net-h2-open-request c0 "POST" "a.test" "/early" nil body70k 65536)
                ((res/Ok p) p) ((res/Err e) (error e))))
@@ -717,10 +732,10 @@
          (r-es (h2/os-net-h2-feed c1 (h2/os-net-h2-encode-headers sid hdr-200 t t) 1001))
          (c-es (h2/h2feedresult-conn r-es))
          (s-es (h2/os-net-h2-get-stream c-es sid))
-         ;; WINDOW_UPDATE flushes remaining request body with END_STREAM -> MUST move 3 -> 4 & decrement active-streams!
+         ;; WINDOW_UPDATE + os-net-h2-take-tx flushes remaining request body with END_STREAM -> 3 -> 4 & active=0!
          (r-wu (h2/os-net-h2-feed c-es (h2/os-net-h2-encode-window-update 0 65535) 1002))
          (r-wu2 (h2/os-net-h2-feed (h2/h2feedresult-conn r-wu) (h2/os-net-h2-encode-window-update sid 65535) 1003))
-         (c-cl (h2/h2feedresult-conn r-wu2))
+         (c-cl (car (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-wu2))))
          (s-cl (h2/os-net-h2-get-stream c-cl sid))
          (r-late-data (h2/os-net-h2-feed c-cl (h2/os-net-h2-encode-data sid "late" t) 1004))
          (ok (chk (and (h2/h2feedresult-ok r-es) (not (null s-es)) (fx= (h2/h2stream-state s-es) 3)
@@ -757,6 +772,69 @@
 ;; Build k empty-value "accept" headers prepended onto tail (for M1 128-header error-precedence parity test).
 (def- mk-accept-hdrs ((k i64) (acc (list (pair str str)))) -> (list (pair str str))
   (if (fx<= k 0) acc (mk-accept-hdrs (fx- k 1) (cons (cons "accept" "") acc))))
+
+;; Decode all concatenated H2 frames in wire starting at off, verifying every DATA frame belongs to
+;; want-sid and has len <= max-data-len, returning (ok-bounds-and-sid . (total-data-bytes . found-end-data-payload)).
+(def- verify-wire-frames-loop ((wire str) (off i64) (n i64) (max-data-len i64)
+                               (want-sid i64) (tot-data i64) (end-pay str))
+  -> (pair bool (pair i64 str))
+  (if (fx>= off n)
+    (cons t (cons tot-data end-pay))
+    (match (h2/os-net-h2-decode-frame wire off 65536)
+      ((h2/H2FrameOk fr next)
+       (let ((ft (h2/h2frame-ftype fr)) (fl (h2/h2frame-flags fr))
+             (fsid (h2/h2frame-stream-id fr)) (pay (h2/h2frame-payload fr)))
+         (if (fx= ft (h2/H2-FRAME-DATA))
+           (if (or (fx> (len pay) max-data-len) (not (fx= fsid want-sid)))
+             (cons nil (cons tot-data end-pay))
+             (let ((ep (if (not (fx= (fxand fl (h2/H2-FLAG-END-STREAM)) 0)) pay end-pay)))
+               (verify-wire-frames-loop wire next n max-data-len want-sid (fx+ tot-data (len pay)) ep)))
+           (verify-wire-frames-loop wire next n max-data-len want-sid tot-data end-pay))))
+      (_ (cons nil (cons tot-data end-pay))))))
+
+;; Count decoded frames of want-type in wire starting at off (returns -1 on decode error).
+(def- wire-count-ftype-loop ((wire str) (off i64) (n i64) (want-type i64) (acc i64)) -> i64
+  (if (fx>= off n) acc
+    (match (h2/os-net-h2-decode-frame wire off 65536)
+      ((h2/H2FrameOk fr next)
+       (wire-count-ftype-loop wire next n want-type
+                              (if (fx= (h2/h2frame-ftype fr) want-type) (fx+ acc 1) acc)))
+      (_ -1))))
+
+;; Return t iff wire decodes to EXACTLY ONE frame spanning 0..len(wire): GOAWAY(stream=0, err=want-err).
+(def- wire-is-only-goaway-p ((wire str) (want-err i64)) -> bool
+  (match (h2/os-net-h2-decode-frame wire 0 65536)
+    ((h2/H2FrameOk fr nxt)
+     (let ((pay (h2/h2frame-payload fr)))
+       (and (fx= nxt (len wire)) (fx= (h2/h2frame-ftype fr) (h2/H2-FRAME-GOAWAY))
+            (fx= (h2/h2frame-stream-id fr) 0) (fx= (len pay) 8)
+            (fx= (fxor (fxshl (byte pay 4) 24)
+                       (fxor (fxshl (byte pay 5) 16)
+                             (fxor (fxshl (byte pay 6) 8) (byte pay 7)))) want-err))))
+    (_ nil)))
+
+;; Return t iff wire decodes to EXACTLY TWO frames spanning 0..len(wire): GOAWAY(err1) then GOAWAY(err2).
+(def- wire-is-two-goaways-p ((wire str) (err1 i64) (err2 i64)) -> bool
+  (match (h2/os-net-h2-decode-frame wire 0 65536)
+    ((h2/H2FrameOk fr1 nxt1)
+     (and (wire-is-only-goaway-p (sub wire 0 nxt1) err1)
+          (wire-is-only-goaway-p (sub wire nxt1 (len wire)) err2)))
+    (_ nil)))
+
+;; Return t iff wire contains a decoded H2-FRAME-GOAWAY frame on stream 0 with error code want-err.
+(def- wire-has-goaway-err-p ((wire str) (off i64) (n i64) (want-err i64)) -> bool
+  (if (fx>= off n) nil
+    (match (h2/os-net-h2-decode-frame wire off 65536)
+      ((h2/H2FrameOk fr next)
+       (let ((pay (h2/h2frame-payload fr)))
+         (if (and (fx= (h2/h2frame-ftype fr) (h2/H2-FRAME-GOAWAY))
+                  (fx= (h2/h2frame-stream-id fr) 0) (fx>= (len pay) 8)
+                  (fx= (fxor (fxshl (byte pay 4) 24)
+                             (fxor (fxshl (byte pay 5) 16)
+                                   (fxor (fxshl (byte pay 6) 8) (byte pay 7)))) want-err))
+           t
+           (wire-has-goaway-err-p wire next n want-err))))
+      (_ nil))))
 
 ;; Regressions for 12-bit 2-symbol Huffman decoder, single-pass !u8-vec encoder bounds/fallbacks, and AVX2 str/strbuf copies.
 (def- test-h2-huff12-and-singlepass-regressions () -> bool !io
@@ -838,7 +916,265 @@
          (h124 (mk-accept-hdrs 124 (list (cons "x" "a\nb"))))
          (r-m1 (h2/os-net-h2-hpack-encode-request "GET" "a" "/" h124))
          (ok-m1 (match r-m1 ((res/Err e) (equal e "ERR_ARG")) (_ nil)))
-         (ok (chk (and ok16 ok-rem ok-m2-l1 ok-m1)
+         ;; 5. 3-LLM Audit Regressions: RFC 9113 §8.2.1 edge-OWS/DEL, :status 101, >8 interim 1xx,
+         ;;    Content-Length truncation/overrun/conflict/HEAD parity, neg-off decode-frame & 1B huff tail.
+         (c0-r (car (h2/os-net-h2-take-tx
+                      (h2/h2feedresult-conn
+                        (h2/os-net-h2-feed (res/ok-val (h2/os-net-h2-client-new 1000 262144))
+                                           (h2/os-net-h2-encode-settings nil) 1000)))))
+         (op-a (res/ok-val (h2/os-net-h2-open-request c0-r "GET" "a.test" "/" nil "" 65536)))
+         (ca (car (h2/os-net-h2-take-tx (car op-a)))) (sa (cdr op-a))
+         (hdr-200 (repeat-byte 136 1 (strbuf-new 1)))
+         (lit-ows (cat hdr-200 (h2/os-net-h2-hpack-encode-int 0 0 4)
+                       (h2/os-net-h2-hpack-encode-int 3 0 7) "x-t"
+                       (h2/os-net-h2-hpack-encode-int 4 0 7) " val"))
+         (lit-del (cat hdr-200 (h2/os-net-h2-hpack-encode-int 0 0 4)
+                       (h2/os-net-h2-hpack-encode-int 3 0 7) "x-t"
+                       (h2/os-net-h2-hpack-encode-int 3 0 7) (cat "a" (bytes-byte 127) "b")))
+         (lit-101 (cat (h2/os-net-h2-hpack-encode-int 8 0 4) (h2/os-net-h2-hpack-encode-int 3 0 7) "101"))
+         (lit-cl5 (cat hdr-200 (h2/os-net-h2-hpack-encode-int 28 0 4)
+                       (h2/os-net-h2-hpack-encode-int 1 0 7) "5"))
+         (lit-cl-bad (cat lit-cl5 (h2/os-net-h2-hpack-encode-int 28 0 4)
+                          (h2/os-net-h2-hpack-encode-int 1 0 7) "6"))
+         (r-ows (h2/os-net-h2-feed ca (h2/os-net-h2-encode-headers sa lit-ows t t) 1001))
+         (r-del (h2/os-net-h2-feed ca (h2/os-net-h2-encode-headers sa lit-del t t) 1001))
+         (r-101 (h2/os-net-h2-feed ca (h2/os-net-h2-encode-headers sa lit-101 nil t) 1001))
+         (r-cl-bad (h2/os-net-h2-feed ca (h2/os-net-h2-encode-headers sa lit-cl-bad nil t) 1001))
+         (sa-clb (h2/os-net-h2-get-stream (h2/h2feedresult-conn r-cl-bad) sa))
+         (c-cl5 (h2/h2feedresult-conn (h2/os-net-h2-feed ca (h2/os-net-h2-encode-headers sa lit-cl5 nil t) 1001)))
+         ;; Open a second concurrent stream sb on c-cl5 and hand off its HEADERS before feeding frames!
+         (op-b (res/ok-val (h2/os-net-h2-open-request c-cl5 "GET" "a.test" "/b" nil "" 65536)))
+         (cb (car (h2/os-net-h2-take-tx (car op-b)))) (sb-id (cdr op-b))
+         (r-cl-trunc (h2/os-net-h2-feed cb (h2/os-net-h2-encode-data sa "ab" t) 1002))
+         (sa-tr (h2/os-net-h2-get-stream (h2/h2feedresult-conn r-cl-trunc) sa))
+         (r-sb-ok (h2/os-net-h2-feed (h2/h2feedresult-conn r-cl-trunc) (h2/os-net-h2-encode-headers sb-id hdr-200 t t) 1003))
+         (r-cl-over (h2/os-net-h2-feed c-cl5 (h2/os-net-h2-encode-data sa "123456" t) 1002))
+         (sa-ov (h2/os-net-h2-get-stream (h2/h2feedresult-conn r-cl-over) sa))
+         (r-cl-ok (h2/os-net-h2-feed c-cl5 (h2/os-net-h2-encode-data sa "12345" t) 1002))
+         (lit-204-cl (cat (repeat-byte 137 1 (strbuf-new 1)) ;; indexed :status 204 (index 9 -> 0x89 = 137)
+                          (h2/os-net-h2-hpack-encode-int 28 0 4) (h2/os-net-h2-hpack-encode-int 1 0 7) "0"))
+         (r-204-cl (h2/os-net-h2-feed ca (h2/os-net-h2-encode-headers sa lit-204-cl t t) 1004))
+         (sa-204 (h2/os-net-h2-get-stream (h2/h2feedresult-conn r-204-cl) sa))
+         (lit-cl-ows (cat hdr-200 (h2/os-net-h2-hpack-encode-int 28 0 4)
+                          (h2/os-net-h2-hpack-encode-int 2 0 7) " 5"))
+         (r-cl-ows (h2/os-net-h2-feed ca (h2/os-net-h2-encode-headers sa lit-cl-ows t t) 1004))
+         (sa-clows (h2/os-net-h2-get-stream (h2/h2feedresult-conn r-cl-ows) sa))
+         (r-wu0-s (h2/os-net-h2-feed ca (h2/os-net-h2-encode-frame (h2/H2-FRAME-WINDOW-UPDATE) 0 sa (u32-be 0)) 1005))
+         (sa-wu0 (h2/os-net-h2-get-stream (h2/h2feedresult-conn r-wu0-s) sa))
+         ;; Peer RST_STREAM(NO_ERROR=0) after stream reset MUST NOT overwrite rst-err to 0, and on open stream sets was-reset=t!
+         (r-rst0-dup (h2/os-net-h2-feed (h2/h2feedresult-conn r-wu0-s) (h2/os-net-h2-encode-rst-stream sa 0) 1006))
+         (sa-rst0-dup (h2/os-net-h2-get-stream (h2/h2feedresult-conn r-rst0-dup) sa))
+         ;; Peer RST_STREAM(NO_ERROR=0) after valid END_STREAM on an open upload (POST blocked by flow control,
+         ;; state=1) MUST preserve unread body & was-reset=nil, drop queued upload DATA, and credit send-conn-win!
+         (up-body (repeat-byte 65 70000 (strbuf-new 70000)))
+         (op-up (h2/os-net-h2-open-request c0-r "POST" "example.com" "/upload" nil up-body 65536))
+         (p-up (res/ok-val op-up))
+         (c-up (car (h2/os-net-h2-take-tx (car p-up))))
+         (s-up (cdr p-up))
+         (hdr-200-up (h2/os-net-h2-encode-frame (h2/H2-FRAME-HEADERS) (h2/H2-FLAG-END-HEADERS) s-up hdr-200))
+         (d-done (h2/os-net-h2-encode-frame (h2/H2-FRAME-DATA) (h2/H2-FLAG-END-STREAM) s-up "early-ok"))
+         (wu-c (h2/os-net-h2-encode-window-update 0 4096))
+         (wu-s (h2/os-net-h2-encode-window-update s-up 4096))
+         ;; Without RST_STREAM, feeding wu-c + wu-s actually queues >= 4096 B of DATA into tx-buf:
+         (r-pre (h2/os-net-h2-feed c-up (cat wu-c wu-s hdr-200-up d-done) 1007))
+         (tx-pre (cdr (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-pre))))
+         ;; With RST_STREAM(NO_ERROR) in the same feed, pending DATA is cleared and send-conn-win stays 4096!
+         (r-early (h2/os-net-h2-feed c-up (cat wu-c wu-s hdr-200-up d-done (h2/os-net-h2-encode-rst-stream s-up 0)) 1007))
+         (c-early (h2/h2feedresult-conn r-early))
+         (sa-early (h2/os-net-h2-get-stream c-early s-up))
+         (tx-early (cdr (h2/os-net-h2-take-tx c-early)))
+         ;; Local cancel on an already-closed (state==4, post-take-tx) stream is a clean no-op;
+         ;; while pending final DATA before take-tx stays state==3 so stream WINDOW_UPDATE credit is preserved!
+         (wu-fin (cat (h2/os-net-h2-encode-window-update 0 5000) (h2/os-net-h2-encode-window-update s-up 5000)))
+         (r-fin-q (h2/os-net-h2-feed c-up (cat hdr-200-up d-done wu-fin) 1008))
+         (r-fin-wu2 (h2/os-net-h2-feed (h2/h2feedresult-conn r-fin-q) (h2/os-net-h2-encode-window-update s-up 100) 1008))
+         (st-fin-wu2 (h2/os-net-h2-get-stream (h2/h2feedresult-conn r-fin-wu2) s-up))
+         ;; Connection & stream WINDOW_UPDATE overflowing H2-MAX-WINDOW-SIZE MUST fail!
+         (r-wu-ovf (h2/os-net-h2-feed (h2/h2feedresult-conn r-pre)
+                                      (h2/os-net-h2-encode-window-update 0 2147483647) 1009))
+         (r-swu-ovf (h2/os-net-h2-feed (h2/h2feedresult-conn r-pre)
+                                       (h2/os-net-h2-encode-window-update s-up 2147483647) 1009))
+         (st-swu-ovf (h2/os-net-h2-get-stream (h2/h2feedresult-conn r-swu-ovf) s-up))
+         ;; GOAWAY(last-sid=0) MUST drop pending DATA for refused stream s-up and preserve send-conn-win=4096!
+         (r-goaway-p (h2/os-net-h2-feed (h2/h2feedresult-conn r-pre) (h2/os-net-h2-encode-goaway 0 0) 1010))
+         (c-goaway-p (h2/h2feedresult-conn r-goaway-p))
+         (tx-goaway-p (cdr (h2/os-net-h2-take-tx c-goaway-p)))
+         ;; Bodyless GET queued (before take-tx) + graceful GOAWAY(last-sid=2147483647) OR SETTINGS_MCS=0 MUST purge HEADERS!
+         (c-clean-0 (car (h2/os-net-h2-take-tx c0-r)))
+         (op-g0 (h2/os-net-h2-open-request c-clean-0 "GET" "example.com" "/refused" nil "" 65536))
+         (r-goaway-h (h2/os-net-h2-feed (car (res/ok-val op-g0)) (h2/os-net-h2-encode-goaway 0 0) 1011))
+         (tx-goaway-h (cdr (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-goaway-h))))
+         (r-goaway-gr (h2/os-net-h2-feed (car (res/ok-val op-g0)) (h2/os-net-h2-encode-goaway 2147483647 0) 1011))
+         (st-goaway-gr (h2/os-net-h2-get-stream (h2/h2feedresult-conn r-goaway-gr) (cdr (res/ok-val op-g0))))
+         (tx-goaway-gr (cdr (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-goaway-gr))))
+         (set-mcs0 (h2/os-net-h2-encode-frame (h2/H2-FRAME-SETTINGS) 0 0 (cat (u16-be 3) (u32-be 0))))
+         (r-mcs0 (h2/os-net-h2-feed (car (res/ok-val op-g0)) set-mcs0 1011))
+         (st-mcs0 (h2/os-net-h2-get-stream (h2/h2feedresult-conn r-mcs0) (cdr (res/ok-val op-g0))))
+         (tx-mcs0 (cdr (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-mcs0))))
+         ;; Lazy DATA serialization in os-net-h2-take-tx enforces FINAL SETTINGS_INITIAL_WINDOW_SIZE (0, 5, 0->65535)
+         ;; AND FINAL SETTINGS_MAX_FRAME_SIZE (32768 -> 16384)!
+         (op-p0 (h2/os-net-h2-open-request c-clean-0 "POST" "example.com" "/shrink" nil "hello-world" 65536))
+         (c-p0 (car (res/ok-val op-p0)))
+         (s-p0 (cdr (res/ok-val op-p0)))
+         (set-iws0 (h2/os-net-h2-encode-frame (h2/H2-FRAME-SETTINGS) 0 0 (cat (u16-be 4) (u32-be 0))))
+         (set-iws5 (h2/os-net-h2-encode-frame (h2/H2-FRAME-SETTINGS) 0 0 (cat (u16-be 4) (u32-be 5))))
+         (r-shrink (h2/os-net-h2-feed c-p0 set-iws0 1012))
+         (c-shrink-dr (car (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-shrink))))
+         (st-shrink (h2/os-net-h2-get-stream c-shrink-dr s-p0))
+         (r-restore (h2/os-net-h2-feed c-shrink-dr (h2/os-net-h2-encode-window-update s-p0 64) 1013))
+         (tx-restore (cdr (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-restore))))
+         (r-shrink5 (h2/os-net-h2-feed c-p0 set-iws5 1014))
+         (c-shrink5-dr (car (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-shrink5))))
+         (st-shrink5 (h2/os-net-h2-get-stream c-shrink5-dr s-p0))
+         ;; Pending final DATA holds its concurrency slot under MAX_CONCURRENT_STREAMS=1 until take-tx drains it!
+         (set-mcs1 (h2/os-net-h2-encode-frame (h2/H2-FRAME-SETTINGS) 0 0 (cat (u16-be 3) (u32-be 1))))
+         (c-mcs1 (h2/h2feedresult-conn (h2/os-net-h2-feed (h2/h2feedresult-conn r-fin-q) set-mcs1 1016)))
+         (op-blocked-slot (h2/os-net-h2-open-request c-mcs1 "GET" "example.com" "/slot" nil "" 65536))
+         (op-after-drain (h2/os-net-h2-open-request (car (h2/os-net-h2-take-tx c-mcs1)) "GET" "example.com" "/slot" nil "" 65536))
+         ;; Repeated IWS (0 then 65535) in ONE SETTINGS frame emits exact "hello-world" DATA with END_STREAM!
+         (set-iws-rep (h2/os-net-h2-encode-frame (h2/H2-FRAME-SETTINGS) 0 0 (cat (u16-be 4) (u32-be 0) (u16-be 4) (u32-be 65535))))
+         (r-rep (h2/os-net-h2-feed c-p0 set-iws-rep 1017))
+         (pr-rep (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-rep)))
+         (st-rep (h2/os-net-h2-get-stream (car pr-rep) s-p0))
+         (rep-has-body (fx>= (string-find (cdr pr-rep) "hello-world" 0) 0))
+         ;; SETTINGS_MAX_FRAME_SIZE shrink (32768 -> 16384) BEFORE take-tx splits 20,000 B POST into <= 16,384 B frames!
+         (set-mfs32 (h2/os-net-h2-encode-frame (h2/H2-FRAME-SETTINGS) 0 0 (cat (u16-be 5) (u32-be 32768))))
+         (c-mfs32 (car (h2/os-net-h2-take-tx (h2/h2feedresult-conn (h2/os-net-h2-feed c-clean-0 set-mfs32 1018)))))
+         (op-20k (h2/os-net-h2-open-request c-mfs32 "POST" "example.com" "/mfs" nil (repeat-byte 66 20000 (strbuf-new 20000)) 65536))
+         (set-mfs16 (h2/os-net-h2-encode-frame (h2/H2-FRAME-SETTINGS) 0 0 (cat (u16-be 5) (u32-be 16384))))
+         (r-mfs16 (h2/os-net-h2-feed (car (res/ok-val op-20k)) set-mfs16 1019))
+         (tx-mfs16 (cdr (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-mfs16))))
+         ;; Decode exact wire frames for MCS=0 (9-byte SETTINGS ACK only), repeated-IWS (exact DATA "hello-world" + END_STREAM),
+         ;; MFS=16384 shrink (every DATA frame <= 16384 B, total 20,000 B), cancel-before-handoff (0 bytes emitted),
+         ;; receive-on-unsent-opening (PROTOCOL_ERROR GOAWAY), and graceful local GOAWAY(0) draining in-flight upload!
+         (mcs0-ack-ok (match (h2/os-net-h2-decode-frame tx-mcs0 0 16384)
+                        ((h2/H2FrameOk fr nxt)
+                         (and (fx= nxt (len tx-mcs0)) (fx= (h2/h2frame-ftype fr) (h2/H2-FRAME-SETTINGS))
+                              (fx= (h2/h2frame-flags fr) (h2/H2-FLAG-ACK)) (fx= (h2/h2frame-stream-id fr) 0)
+                              (fx= (len (h2/h2frame-payload fr)) 0)))
+                        (_ nil)))
+         (rep-chk (verify-wire-frames-loop (cdr pr-rep) 0 (len (cdr pr-rep)) 16384 s-p0 0 ""))
+         (rep-wire-ok (and (car rep-chk) (fx= (car (cdr rep-chk)) 11) (equal (cdr (cdr rep-chk)) "hello-world")))
+         (mfs16-chk (verify-wire-frames-loop tx-mfs16 0 (len tx-mfs16) 16384 (cdr (res/ok-val op-20k)) 0 ""))
+         (mfs16-wire-ok (and (car mfs16-chk) (fx= (car (cdr mfs16-chk)) 20000)))
+         ;; Cancel before take-tx purges opening HEADERS silently, keeps sid wire-idle, AND sets locally-reset=nil
+         ;; so once a higher stream goes out on the wire, late HEADERS/DATA on the skipped ID fails STREAM_CLOSED!
+         (c-can-unsent (h2/os-net-h2-cancel-stalled-stream (car (res/ok-val op-g0)) (cdr (res/ok-val op-g0))))
+         (tx-can-unsent (cdr (h2/os-net-h2-take-tx c-can-unsent)))
+         (r-can-rst (h2/os-net-h2-feed c-can-unsent (h2/os-net-h2-encode-rst-stream (cdr (res/ok-val op-g0)) 0) 1020))
+         (r-can-data (h2/os-net-h2-feed c-can-unsent (h2/os-net-h2-encode-data (cdr (res/ok-val op-g0)) "x" t) 1020))
+         (tx-can-rst-gw (cdr (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-can-rst))))
+         (c-can-hi (car (h2/os-net-h2-take-tx
+                          (car (res/ok-val (h2/os-net-h2-open-request c-can-unsent "GET" "example.com" "/hi" nil "" 65536))))))
+         (r-can-hi-hdr (h2/os-net-h2-feed c-can-hi (h2/os-net-h2-encode-headers (cdr (res/ok-val op-g0)) hdr-200 t t) 1021))
+         (r-can-hi-dat (h2/os-net-h2-feed c-can-hi (h2/os-net-h2-encode-data (cdr (res/ok-val op-g0)) "x" t) 1021))
+         ;; Peer sending HEADERS or DATA on an unsent-opening stream MUST fail closed PROTOCOL_ERROR + emit GOAWAY:
+         (r-unsent-rx (h2/os-net-h2-feed (car (res/ok-val op-g0))
+                                         (h2/os-net-h2-encode-headers (cdr (res/ok-val op-g0)) hdr-200 t t) 1020))
+         (tx-unsent-rx (cdr (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-unsent-rx))))
+         (r-unsent-data (h2/os-net-h2-feed (car (res/ok-val op-g0))
+                                           (h2/os-net-h2-encode-data (cdr (res/ok-val op-g0)) "x" t) 1020))
+         ;; Fatal shutdown on a connection with an unopened queued GET MUST drop its opening HEADERS, retire it
+         ;; silently (so subsequent cancel before take-tx does NOT emit RST_STREAM), and emit ONLY fatal GOAWAY!
+         (c-fatal-unop (h2/os-net-h2-send-goaway (car (res/ok-val op-g0)) (h2/H2-ERR-PROTOCOL-ERROR)))
+         (tx-fatal-unop (cdr (h2/os-net-h2-take-tx c-fatal-unop)))
+         (tx-fatal-can (cdr (h2/os-net-h2-take-tx
+                              (h2/os-net-h2-cancel-stalled-stream c-fatal-unop (cdr (res/ok-val op-g0))))))
+         (fatal-unop-ok (and (wire-is-only-goaway-p tx-fatal-unop (h2/H2-ERR-PROTOCOL-ERROR))
+                             (wire-is-only-goaway-p tx-fatal-can (h2/H2-ERR-PROTOCOL-ERROR))))
+         ;; Local graceful GOAWAY(0) blocks new opens (ERR_STATE) while draining GOAWAY(0) + 4,096 B DATA on s-up;
+         ;; a subsequent fatal protocol error latches fatal-closed and emits ONLY [GOAWAY(0), GOAWAY(PROTOCOL_ERROR)];
+         ;; AND a peer GOAWAY(0) after local fatal GOAWAY(1) emits ONLY [GOAWAY(PROTOCOL_ERROR)]!
+         (c-gw0 (h2/os-net-h2-send-goaway (h2/h2feedresult-conn r-pre) 0))
+         (op-after-gw0 (h2/os-net-h2-open-request c-gw0 "GET" "example.com" "/no" nil "" 65536))
+         (tx-gw0 (cdr (h2/os-net-h2-take-tx c-gw0)))
+         (gw0-chk (verify-wire-frames-loop tx-gw0 0 (len tx-gw0) 16384 s-up 0 ""))
+         (gw0-drain-ok (and (car gw0-chk) (fx= (car (cdr gw0-chk)) 4096)
+                            (wire-has-goaway-err-p tx-gw0 0 (len tx-gw0) 0)))
+         (r-gw0-fatal (h2/os-net-h2-feed c-gw0 (h2/os-net-h2-encode-frame (h2/H2-FRAME-PUSH-PROMISE) 0 s-up "xxxx") 1021))
+         (tx-gw0-fatal (cdr (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-gw0-fatal))))
+         (gw0-fatal-ok (and (not (h2/h2feedresult-ok r-gw0-fatal))
+                            (wire-is-two-goaways-p tx-gw0-fatal 0 (h2/H2-ERR-PROTOCOL-ERROR))))
+         (c-gw1 (h2/os-net-h2-send-goaway (h2/h2feedresult-conn r-pre) (h2/H2-ERR-PROTOCOL-ERROR)))
+         (r-gw1-peer0 (h2/os-net-h2-feed c-gw1 (h2/os-net-h2-encode-goaway 2147483647 0) 1022))
+         (tx-gw1-peer0 (cdr (h2/os-net-h2-take-tx (h2/h2feedresult-conn r-gw1-peer0))))
+         (gw1-peer0-ok (wire-is-only-goaway-p tx-gw1-peer0 (h2/H2-ERR-PROTOCOL-ERROR)))
+         (r-rst0-open (h2/os-net-h2-feed ca (h2/os-net-h2-encode-rst-stream sa 0) 1006))
+         (sa-rst0-open (h2/os-net-h2-get-stream (h2/h2feedresult-conn r-rst0-open) sa))
+         (op-hd (res/ok-val (h2/os-net-h2-open-request c0-r "HEAD" "a.test" "/" nil "" 65536)))
+         (r-hd-ok (h2/os-net-h2-feed (car (h2/os-net-h2-take-tx (car op-hd))) (h2/os-net-h2-encode-headers (cdr op-hd) lit-cl5 t t) 1003))
+         (neg-dec (match (h2/os-net-h2-decode-frame "0123456789" -1 16384) ((h2/H2FrameErr _) t) (_ nil)))
+         (s-tail (cat "AAAAB" (bytes-byte 22)))
+         (e-tail (h2/os-net-h2-hpack-huffman-encode s-tail))
+         (d-tail (h2/os-net-h2-hpack-huffman-decode e-tail 16))
+         (ok-3llm (and (not (h2/h2feedresult-ok r-ows)) (not (h2/h2feedresult-ok r-del))
+                       (not (h2/h2feedresult-ok r-101))
+                       (h2/h2feedresult-ok r-cl-bad) (not (null sa-clb))
+                       (fx= (h2/h2stream-rst-err sa-clb) (h2/H2-ERR-PROTOCOL-ERROR))
+                       (h2/h2feedresult-ok r-cl-ows) (not (null sa-clows))
+                       (fx= (h2/h2stream-rst-err sa-clows) (h2/H2-ERR-PROTOCOL-ERROR))
+                       (h2/h2feedresult-ok r-wu0-s) (not (null sa-wu0))
+                       (fx= (h2/h2stream-rst-err sa-wu0) (h2/H2-ERR-PROTOCOL-ERROR))
+                       (not (null sa-rst0-dup))
+                       (fx= (h2/h2stream-rst-err sa-rst0-dup) (h2/H2-ERR-PROTOCOL-ERROR))
+                       (res/ok-p op-up) (fx>= (len tx-pre) 4096)
+                       (not (null sa-early)) (not (h2/h2stream-was-reset sa-early))
+                       (equal (h2/h2stream-resp-body sa-early) "early-ok")
+                       (fx= (len tx-early) 0) (fx= (h2/h2conn-send-conn-win c-early) 4096)
+                       (not (null st-fin-wu2)) (fx= (h2/h2stream-send-win st-fin-wu2) 5100)
+                       (not (h2/h2feedresult-ok r-wu-ovf))
+                       (fx= (h2/h2feedresult-err-code r-wu-ovf) (h2/H2-ERR-FLOW-CONTROL-ERROR))
+                       (not (null st-swu-ovf))
+                       (fx= (h2/h2stream-rst-err st-swu-ovf) (h2/H2-ERR-FLOW-CONTROL-ERROR))
+                       (fx= (wire-count-ftype-loop tx-goaway-p 0 (len tx-goaway-p) (h2/H2-FRAME-DATA) 0) 0)
+                       (fx= (h2/h2conn-send-conn-win c-goaway-p) 4096)
+                       (fx= (len tx-goaway-h) 0)
+                       (fx= (len tx-goaway-gr) 0)
+                       (not (null st-goaway-gr))
+                       (fx= (h2/h2stream-rst-err st-goaway-gr) (h2/H2-ERR-REFUSED-STREAM))
+                       (not (null st-mcs0))
+                       (fx= (h2/h2stream-rst-err st-mcs0) (h2/H2-ERR-REFUSED-STREAM))
+                       mcs0-ack-ok
+                       (fx= (len tx-can-unsent) 0)
+                       (not (h2/h2feedresult-ok r-can-rst))
+                       (fx= (h2/h2feedresult-err-code r-can-rst) (h2/H2-ERR-PROTOCOL-ERROR))
+                       (wire-is-only-goaway-p tx-can-rst-gw (h2/H2-ERR-PROTOCOL-ERROR))
+                       (not (h2/h2feedresult-ok r-can-data))
+                       (fx= (h2/h2feedresult-err-code r-can-data) (h2/H2-ERR-PROTOCOL-ERROR))
+                       (not (h2/h2feedresult-ok r-can-hi-hdr))
+                       (fx= (h2/h2feedresult-err-code r-can-hi-hdr) (h2/H2-ERR-STREAM-CLOSED))
+                       (not (h2/h2feedresult-ok r-can-hi-dat))
+                       (fx= (h2/h2feedresult-err-code r-can-hi-dat) (h2/H2-ERR-STREAM-CLOSED))
+                       (not (h2/h2feedresult-ok r-unsent-rx))
+                       (fx= (h2/h2feedresult-err-code r-unsent-rx) (h2/H2-ERR-PROTOCOL-ERROR))
+                       (wire-is-only-goaway-p tx-unsent-rx (h2/H2-ERR-PROTOCOL-ERROR))
+                       (not (h2/h2feedresult-ok r-unsent-data))
+                       (fx= (h2/h2feedresult-err-code r-unsent-data) (h2/H2-ERR-PROTOCOL-ERROR))
+                       fatal-unop-ok
+                       (match op-after-gw0 ((res/Err e) (equal e "ERR_STATE")) ((res/Ok _) nil))
+                       gw0-drain-ok gw0-fatal-ok gw1-peer0-ok
+                       (not (null st-shrink))
+                       (equal (h2/h2stream-pending-tx st-shrink) "hello-world")
+                       (fx= (h2/h2stream-send-win st-shrink) 0)
+                       (fx>= (len tx-restore) 20)
+                       (not (null st-shrink5))
+                       (equal (h2/h2stream-pending-tx st-shrink5) "-world")
+                       (fx= (h2/h2stream-send-win st-shrink5) 0)
+                       (match op-blocked-slot ((res/Err e) (equal e "ERR_LIMIT")) ((res/Ok _) nil))
+                       (res/ok-p op-after-drain)
+                       (h2/h2feedresult-ok r-rep) (not (null st-rep))
+                       (equal (h2/h2stream-pending-tx st-rep) "") rep-wire-ok mfs16-wire-ok
+                       (not (null sa-rst0-open)) (h2/h2stream-was-reset sa-rst0-open)
+                       (h2/h2feedresult-ok r-cl-trunc) (not (null sa-tr))
+                       (fx= (h2/h2stream-state sa-tr) 4)
+                       (fx= (h2/h2stream-rst-err sa-tr) (h2/H2-ERR-PROTOCOL-ERROR))
+                       (h2/h2feedresult-ok r-sb-ok)
+                       (h2/h2feedresult-ok r-cl-over) (not (null sa-ov))
+                       (fx= (h2/h2stream-rst-err sa-ov) (h2/H2-ERR-PROTOCOL-ERROR))
+                       (not (null sa-204)) (fx= (h2/h2stream-rst-err sa-204) (h2/H2-ERR-PROTOCOL-ERROR))
+                       (h2/h2feedresult-ok r-cl-ok) (h2/h2feedresult-ok r-hd-ok)
+                       neg-dec (res/ok-p d-tail) (equal (res/ok-val d-tail) s-tail)))
+         (ok (chk (and ok16 ok-rem ok-m2-l1 ok-m1 ok-3llm)
                   "AVX2/NEON unaligned 16 KiB frame sub/strbuf-push-str!, strbuf-to-str rem 0..7 & M1/M2/L1/L2 regressions" ok)))
     ok))
 
@@ -866,9 +1202,12 @@
                        (res/ok-p dec-hi) (equal (res/ok-val dec-hi) big-hi))
                   "HPACK Huffman 6,000-byte 13..20-bit encode/decode round-trips with O(1) stack" t))
          ;; 2. RFC 9113 §8.6: :status 101 MUST be rejected with GOAWAY(PROTOCOL_ERROR)
-         (c0 (res/ok-val (h2/os-net-h2-client-new 1000 524288)))
+         (c0 (car (h2/os-net-h2-take-tx
+                    (h2/h2feedresult-conn
+                      (h2/os-net-h2-feed (res/ok-val (h2/os-net-h2-client-new 1000 524288))
+                                         (h2/os-net-h2-encode-settings nil) 1000)))))
          (op1 (res/ok-val (h2/os-net-h2-open-request c0 "GET" "api.lan" "/" nil "" 65536)))
-         (c1 (car op1)) (s1 (cdr op1))
+         (c1 (car (h2/os-net-h2-take-tx (car op1)))) (s1 (cdr op1))
          (hb-101 (cat (bytes-byte 8) (bytes-byte 3) "101"))
          (r-101 (h2/os-net-h2-feed c1 (h2/os-net-h2-encode-headers s1 hb-101 nil t) 1001))
          (ok (chk (and (not (h2/h2feedresult-ok r-101))
@@ -893,17 +1232,21 @@
                        (not (h2/h2feedresult-ok r-ctl)) (not (h2/h2feedresult-ok r-del))
                        (h2/h2feedresult-ok r-htab) (not (h2/h2feedresult-ok r-trl-ows)))
                   "H2 rejects response/trailer leading/trailing OWS and CTL/DEL while allowing interior HTAB" ok))
-         ;; 4. Interim 1xx HEADERS flood (> 16/s) triggers GOAWAY ENHANCE_YOUR_CALM
+         ;; 4. Interim 1xx HEADERS flood (> 16/s across streams -> ENHANCE_YOUR_CALM, > 8/stream -> PROTOCOL_ERROR)
+         (op2 (res/ok-val (h2/os-net-h2-open-request c1 "GET" "api.lan" "/i2" nil "" 65536)))
+         (op2b (res/ok-val (h2/os-net-h2-open-request (car op2) "GET" "api.lan" "/i3" nil "" 65536)))
+         (c-i3 (car (h2/os-net-h2-take-tx (car op2b)))) (s-i2 (cdr op2)) (s-i3 (cdr op2b))
          (hb-100 (cat (bytes-byte 8) (bytes-byte 3) "100"))
-         (r-100-16 (feed-100-loop c1 s1 hb-100 16 1010))
-         (r-100-17 (feed-100-loop (h2/h2feedresult-conn r-100-16) s1 hb-100 1 1010))
+         (r-100-8 (feed-100-loop c-i3 s1 hb-100 8 2010))
+         (r-100-16 (feed-100-loop (h2/h2feedresult-conn r-100-8) s-i2 hb-100 8 2010))
+         (r-100-17 (feed-100-loop (h2/h2feedresult-conn r-100-16) s-i3 hb-100 1 2010))
          (ok (chk (and (h2/h2feedresult-ok r-100-16)
                        (not (h2/h2feedresult-ok r-100-17))
                        (fx= (h2/h2feedresult-err-code r-100-17) (h2/H2-ERR-ENHANCE-YOUR-CALM)))
                   "H2 rate-limits interim 1xx HEADERS flood at 16/s with ENHANCE_YOUR_CALM" ok))
          ;; 5. RFC 9113 §6.8: increasing GOAWAY last_stream_id -> PROTOCOL_ERROR, and GOAWAY reclaims recv-conn-win
          (op3 (res/ok-val (h2/os-net-h2-open-request c1 "GET" "api.lan" "/b" nil "" 65536)))
-         (c3 (car op3)) (s3 (cdr op3))
+         (c3 (car (h2/os-net-h2-take-tx (car op3)))) (s3 (cdr op3))
          (c3-h (h2/h2feedresult-conn (h2/os-net-h2-feed c3 (h2/os-net-h2-encode-headers s3 (bytes-byte 136) nil t) 1020)))
          (c3-d (h2/h2feedresult-conn (h2/os-net-h2-feed c3-h (h2/os-net-h2-encode-data s3 (repeat-byte 65 4096 (strbuf-new 4096)) nil) 1021)))
          (win-before (h2/h2conn-recv-conn-win c3-d))

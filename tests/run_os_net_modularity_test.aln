@@ -307,7 +307,7 @@
     ("os_net_quic_reasm" ("result"))
     ("os_net_h3_access" ())
     ("os_net_quic_v1" ("os_net_abi" "os_net_access" "os_net_quic_access" "os_net_quic_reasm" "os_net_h3" "result"))
-    ("os_net_h3" ("os_net_abi" "os_net_access" "os_net_h3_access" "os_net_url" "result"))
+    ("os_net_h3" ("os_net_abi" "os_net_access" "os_net_h2_huff" "os_net_h3_access" "os_net_url" "result"))
     ("os_net_quic_host" ("os_net_abi" "os_net_access" "os_net_core_state" "os_net_core" "os_net_core_pipe" "os_net_quic_access" "os_net_quic_v1" "os_net_h3_access" "os_net_h3" "acr_quic" "result"))
     ("os_net_l2l3" ("os_net_abi" "os_net_access" "result"))
     ("os_net_client" ("os_net_abi" "result"))
