@@ -4,55 +4,55 @@
   "reps": 7,
   "schema": 1,
   "timing_method": "wait4",
-  "uptime_end": "01:58:37 up 7 days,  8:02,  3 users,  load average: 54.06, 53.29, 37.40",
-  "uptime_start": "01:57:22 up 7 days,  8:01,  3 users,  load average: 121.52, 60.43, 38.15",
+  "uptime_end": "02:25:33 up 7 days,  8:29,  4 users,  load average: 40.46, 37.71, 33.74",
+  "uptime_start": "02:24:38 up 7 days,  8:28,  4 users,  load average: 44.00, 37.32, 33.36",
   "workloads": [
     {
       "arms": [
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 163445,
-          "max_rss_kib": 154076,
+          "cpu_us": 149066,
+          "max_rss_kib": 127488,
           "runs": 7,
           "version": "-O2",
-          "wall_ns": 164818969
+          "wall_ns": 151783547
         },
         {
           "arm": "c",
           "compressed_bytes": 0,
-          "cpu_us": 203394,
+          "cpu_us": 212843,
           "max_rss_kib": 142100,
           "runs": 7,
           "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
-          "wall_ns": 206103462
+          "wall_ns": 215395405
         },
         {
           "arm": "go",
           "compressed_bytes": 0,
-          "cpu_us": 464186,
-          "max_rss_kib": 147476,
+          "cpu_us": 479434,
+          "max_rss_kib": 150132,
           "runs": 7,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 470291366
+          "wall_ns": 485088311
         },
         {
           "arm": "node",
           "compressed_bytes": 0,
-          "cpu_us": 210057,
-          "max_rss_kib": 127156,
+          "cpu_us": 213884,
+          "max_rss_kib": 127280,
           "runs": 7,
           "version": "v24.19.0",
-          "wall_ns": 212794470
+          "wall_ns": 219421060
         },
         {
           "arm": "python",
           "compressed_bytes": 0,
-          "cpu_us": 373779,
+          "cpu_us": 407541,
           "max_rss_kib": 120772,
           "runs": 7,
           "version": "Python 3.9.25",
-          "wall_ns": 378097782
+          "wall_ns": 412344307
         }
       ],
       "input_bytes": 11392155,
@@ -79,22 +79,6 @@
         {
           "arm": "erlang",
           "reason": "OTP json not found (requires OTP 27+)"
-        },
-        {
-          "arm": "libzstd",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "liblz4",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "go-codecs",
-          "reason": "EXP_XLANG_GO_CODECS not set"
-        },
-        {
-          "arm": "rust-codecs",
-          "reason": "EXP_XLANG_RUST_CODECS not set"
         }
       ],
       "workload": "json"
@@ -104,56 +88,56 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 4315,
-          "max_rss_kib": 3996,
+          "cpu_us": 3430,
+          "max_rss_kib": 5328,
           "runs": 7,
           "version": "-O2",
-          "wall_ns": 4593774
+          "wall_ns": 3644168
         },
         {
           "arm": "c",
           "compressed_bytes": 0,
-          "cpu_us": 19591,
+          "cpu_us": 19357,
           "max_rss_kib": 3988,
           "runs": 7,
           "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
-          "wall_ns": 19940795
+          "wall_ns": 20129993
         },
         {
           "arm": "go",
           "compressed_bytes": 0,
-          "cpu_us": 9935,
+          "cpu_us": 9811,
           "max_rss_kib": 5372,
           "runs": 7,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 10945718
+          "wall_ns": 10528699
         },
         {
           "arm": "node",
           "compressed_bytes": 0,
-          "cpu_us": 60206,
-          "max_rss_kib": 59000,
+          "cpu_us": 54782,
+          "max_rss_kib": 59100,
           "runs": 7,
           "version": "v24.19.0",
-          "wall_ns": 61177505
+          "wall_ns": 55857721
         },
         {
           "arm": "python",
           "compressed_bytes": 0,
-          "cpu_us": 39953,
-          "max_rss_kib": 16052,
+          "cpu_us": 36397,
+          "max_rss_kib": 16048,
           "runs": 7,
           "version": "Python 3.9.25",
-          "wall_ns": 40671706
+          "wall_ns": 37185123
         },
         {
           "arm": "erlang",
           "compressed_bytes": 0,
-          "cpu_us": 212328,
-          "max_rss_kib": 52076,
+          "cpu_us": 202151,
+          "max_rss_kib": 52088,
           "runs": 7,
           "version": "OTP 26",
-          "wall_ns": 217872096
+          "wall_ns": 206991694
         }
       ],
       "input_bytes": 3211290,
@@ -176,22 +160,6 @@
         {
           "arm": "rust-crates",
           "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
-        },
-        {
-          "arm": "libzstd",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "liblz4",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "go-codecs",
-          "reason": "EXP_XLANG_GO_CODECS not set"
-        },
-        {
-          "arm": "rust-codecs",
-          "reason": "EXP_XLANG_RUST_CODECS not set"
         }
       ],
       "workload": "regex"
@@ -201,56 +169,56 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 3567,
-          "max_rss_kib": 1328,
+          "cpu_us": 3479,
+          "max_rss_kib": 2656,
           "runs": 7,
           "version": "-O2",
-          "wall_ns": 3835185
+          "wall_ns": 3666731
         },
         {
           "arm": "c",
           "compressed_bytes": 0,
-          "cpu_us": 12831,
+          "cpu_us": 12655,
           "max_rss_kib": 2660,
           "runs": 7,
           "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
-          "wall_ns": 13072878
+          "wall_ns": 13004478
         },
         {
           "arm": "go",
           "compressed_bytes": 0,
-          "cpu_us": 4029,
+          "cpu_us": 4069,
           "max_rss_kib": 4044,
           "runs": 7,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 4797472
+          "wall_ns": 4522016
         },
         {
           "arm": "node",
           "compressed_bytes": 0,
-          "cpu_us": 48847,
-          "max_rss_kib": 52336,
+          "cpu_us": 48971,
+          "max_rss_kib": 52436,
           "runs": 7,
           "version": "v24.19.0",
-          "wall_ns": 50134218
+          "wall_ns": 50525698
         },
         {
           "arm": "python",
           "compressed_bytes": 0,
-          "cpu_us": 31474,
-          "max_rss_kib": 14728,
+          "cpu_us": 29657,
+          "max_rss_kib": 14724,
           "runs": 7,
           "version": "Python 3.9.25",
-          "wall_ns": 32042473
+          "wall_ns": 30134128
         },
         {
           "arm": "erlang",
           "compressed_bytes": 0,
-          "cpu_us": 214210,
-          "max_rss_kib": 56172,
+          "cpu_us": 206978,
+          "max_rss_kib": 56132,
           "runs": 7,
           "version": "OTP 26",
-          "wall_ns": 220836483
+          "wall_ns": 211413629
         }
       ],
       "input_bytes": 2097153,
@@ -273,22 +241,6 @@
         {
           "arm": "rust-crates",
           "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
-        },
-        {
-          "arm": "libzstd",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "liblz4",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "go-codecs",
-          "reason": "EXP_XLANG_GO_CODECS not set"
-        },
-        {
-          "arm": "rust-codecs",
-          "reason": "EXP_XLANG_RUST_CODECS not set"
         }
       ],
       "workload": "sha256"
@@ -298,56 +250,56 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 3389,
-          "max_rss_kib": 2668,
+          "cpu_us": 3929,
+          "max_rss_kib": 1328,
           "runs": 7,
           "version": "-O2",
-          "wall_ns": 3571236
+          "wall_ns": 4154269
         },
         {
           "arm": "c",
           "compressed_bytes": 0,
-          "cpu_us": 12572,
+          "cpu_us": 13139,
           "max_rss_kib": 2660,
           "runs": 7,
           "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
-          "wall_ns": 12796930
+          "wall_ns": 13490412
         },
         {
           "arm": "go",
           "compressed_bytes": 0,
-          "cpu_us": 4147,
+          "cpu_us": 4173,
           "max_rss_kib": 4044,
           "runs": 7,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 4603438
+          "wall_ns": 4953109
         },
         {
           "arm": "node",
           "compressed_bytes": 0,
-          "cpu_us": 48500,
-          "max_rss_kib": 52336,
+          "cpu_us": 55108,
+          "max_rss_kib": 52436,
           "runs": 7,
           "version": "v24.19.0",
-          "wall_ns": 49228809
+          "wall_ns": 55965212
         },
         {
           "arm": "python",
           "compressed_bytes": 0,
-          "cpu_us": 31757,
-          "max_rss_kib": 14728,
+          "cpu_us": 33158,
+          "max_rss_kib": 14724,
           "runs": 7,
           "version": "Python 3.9.25",
-          "wall_ns": 32506445
+          "wall_ns": 34538586
         },
         {
           "arm": "erlang",
           "compressed_bytes": 0,
-          "cpu_us": 203716,
-          "max_rss_kib": 56188,
+          "cpu_us": 226112,
+          "max_rss_kib": 56148,
           "runs": 7,
           "version": "OTP 26",
-          "wall_ns": 208990862
+          "wall_ns": 230933889
         }
       ],
       "input_bytes": 2097153,
@@ -370,22 +322,6 @@
         {
           "arm": "rust-crates",
           "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
-        },
-        {
-          "arm": "libzstd",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "liblz4",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "go-codecs",
-          "reason": "EXP_XLANG_GO_CODECS not set"
-        },
-        {
-          "arm": "rust-codecs",
-          "reason": "EXP_XLANG_RUST_CODECS not set"
         }
       ],
       "workload": "hmac"
@@ -395,65 +331,65 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 5873,
-          "max_rss_kib": 7996,
+          "cpu_us": 6163,
+          "max_rss_kib": 7968,
           "runs": 7,
           "version": "-O2",
-          "wall_ns": 6102137
+          "wall_ns": 6381181
         },
         {
           "arm": "c",
           "compressed_bytes": 0,
-          "cpu_us": 6056,
+          "cpu_us": 6451,
           "max_rss_kib": 6640,
           "runs": 7,
           "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
-          "wall_ns": 6254167
+          "wall_ns": 6737851
         },
         {
           "arm": "go",
           "compressed_bytes": 0,
-          "cpu_us": 11408,
+          "cpu_us": 12016,
           "max_rss_kib": 16004,
           "runs": 7,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 12650289
+          "wall_ns": 13321807
         },
         {
           "arm": "rust",
           "compressed_bytes": 0,
-          "cpu_us": 8899,
+          "cpu_us": 9125,
           "max_rss_kib": 8004,
           "runs": 7,
           "version": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)",
-          "wall_ns": 9132653
+          "wall_ns": 9465369
         },
         {
           "arm": "node",
           "compressed_bytes": 0,
-          "cpu_us": 47969,
-          "max_rss_kib": 58980,
+          "cpu_us": 52867,
+          "max_rss_kib": 59080,
           "runs": 7,
           "version": "v24.19.0",
-          "wall_ns": 48622591
+          "wall_ns": 53989472
         },
         {
           "arm": "python",
           "compressed_bytes": 0,
-          "cpu_us": 38647,
-          "max_rss_kib": 20040,
+          "cpu_us": 42656,
+          "max_rss_kib": 20032,
           "runs": 7,
           "version": "Python 3.9.25",
-          "wall_ns": 39418439
+          "wall_ns": 43478139
         },
         {
           "arm": "erlang",
           "compressed_bytes": 0,
-          "cpu_us": 190987,
-          "max_rss_kib": 54692,
+          "cpu_us": 208497,
+          "max_rss_kib": 54680,
           "runs": 7,
           "version": "OTP 26",
-          "wall_ns": 197915889
+          "wall_ns": 212467304
         }
       ],
       "input_bytes": 2097153,
@@ -472,22 +408,6 @@
         {
           "arm": "rust-crates",
           "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
-        },
-        {
-          "arm": "libzstd",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "liblz4",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "go-codecs",
-          "reason": "EXP_XLANG_GO_CODECS not set"
-        },
-        {
-          "arm": "rust-codecs",
-          "reason": "EXP_XLANG_RUST_CODECS not set"
         }
       ],
       "workload": "base64"
@@ -497,47 +417,47 @@
         {
           "arm": "alien",
           "compressed_bytes": 1477647,
-          "cpu_us": 39904,
-          "max_rss_kib": 18620,
+          "cpu_us": 40629,
+          "max_rss_kib": 18592,
           "runs": 7,
           "version": "-O2",
-          "wall_ns": 41491877
+          "wall_ns": 41688660
         },
         {
           "arm": "go",
           "compressed_bytes": 1572895,
-          "cpu_us": 71675,
+          "cpu_us": 72951,
           "max_rss_kib": 14676,
           "runs": 7,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 73528201
+          "wall_ns": 74389775
         },
         {
           "arm": "node",
           "compressed_bytes": 1582315,
-          "cpu_us": 105759,
-          "max_rss_kib": 61664,
+          "cpu_us": 110332,
+          "max_rss_kib": 61728,
           "runs": 7,
           "version": "v24.19.0",
-          "wall_ns": 107828832
+          "wall_ns": 112092251
         },
         {
           "arm": "python",
           "compressed_bytes": 1449060,
-          "cpu_us": 168660,
-          "max_rss_kib": 18712,
+          "cpu_us": 169681,
+          "max_rss_kib": 18708,
           "runs": 7,
           "version": "Python 3.9.25",
-          "wall_ns": 170493939
+          "wall_ns": 171430109
         },
         {
           "arm": "erlang",
           "compressed_bytes": 1449060,
-          "cpu_us": 321171,
+          "cpu_us": 326063,
           "max_rss_kib": 54712,
           "runs": 7,
           "version": "OTP 26",
-          "wall_ns": 326122396
+          "wall_ns": 331249613
         }
       ],
       "input_bytes": 2097153,
@@ -564,22 +484,6 @@
         {
           "arm": "rust-crates",
           "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
-        },
-        {
-          "arm": "libzstd",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "liblz4",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "go-codecs",
-          "reason": "EXP_XLANG_GO_CODECS not set"
-        },
-        {
-          "arm": "rust-codecs",
-          "reason": "EXP_XLANG_RUST_CODECS not set"
         }
       ],
       "workload": "deflate"
@@ -589,47 +493,47 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 2941,
-          "max_rss_kib": 4012,
+          "cpu_us": 3484,
+          "max_rss_kib": 3984,
           "runs": 7,
           "version": "-O2",
-          "wall_ns": 3110990
+          "wall_ns": 3640261
         },
         {
           "arm": "c",
           "compressed_bytes": 0,
-          "cpu_us": 2845,
+          "cpu_us": 3135,
           "max_rss_kib": 3988,
           "runs": 7,
           "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
-          "wall_ns": 2994913
+          "wall_ns": 3323461
         },
         {
           "arm": "go",
           "compressed_bytes": 0,
-          "cpu_us": 13494,
+          "cpu_us": 14046,
           "max_rss_kib": 10692,
           "runs": 7,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 14740574
+          "wall_ns": 15011195
         },
         {
           "arm": "rust",
           "compressed_bytes": 0,
-          "cpu_us": 3677,
+          "cpu_us": 4129,
           "max_rss_kib": 4020,
           "runs": 7,
           "version": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)",
-          "wall_ns": 3839853
+          "wall_ns": 4271456
         },
         {
           "arm": "python",
           "compressed_bytes": 0,
-          "cpu_us": 61092,
-          "max_rss_kib": 31992,
+          "cpu_us": 63770,
+          "max_rss_kib": 31988,
           "runs": 7,
           "version": "Python 3.9.25",
-          "wall_ns": 61817463
+          "wall_ns": 64806537
         }
       ],
       "input_bytes": 1444148,
@@ -656,22 +560,6 @@
         {
           "arm": "erlang",
           "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "libzstd",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "liblz4",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "go-codecs",
-          "reason": "EXP_XLANG_GO_CODECS not set"
-        },
-        {
-          "arm": "rust-codecs",
-          "reason": "EXP_XLANG_RUST_CODECS not set"
         }
       ],
       "workload": "csv"
@@ -681,56 +569,56 @@
         {
           "arm": "alien",
           "compressed_bytes": 0,
-          "cpu_us": 8826,
-          "max_rss_kib": 6668,
+          "cpu_us": 9053,
+          "max_rss_kib": 6640,
           "runs": 7,
           "version": "-O2",
-          "wall_ns": 9075939
+          "wall_ns": 9312649
         },
         {
           "arm": "c",
           "compressed_bytes": 0,
-          "cpu_us": 10039,
+          "cpu_us": 10150,
           "max_rss_kib": 5316,
           "runs": 7,
           "version": "cc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
-          "wall_ns": 10281394
+          "wall_ns": 10969135
         },
         {
           "arm": "go",
           "compressed_bytes": 0,
-          "cpu_us": 43022,
+          "cpu_us": 45069,
           "max_rss_kib": 17332,
           "runs": 7,
           "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-          "wall_ns": 44561594
+          "wall_ns": 46945859
         },
         {
           "arm": "node",
           "compressed_bytes": 0,
-          "cpu_us": 129608,
-          "max_rss_kib": 80324,
+          "cpu_us": 135429,
+          "max_rss_kib": 80416,
           "runs": 7,
           "version": "v24.19.0",
-          "wall_ns": 131427733
+          "wall_ns": 137268694
         },
         {
           "arm": "python",
           "compressed_bytes": 0,
-          "cpu_us": 389848,
-          "max_rss_kib": 23092,
+          "cpu_us": 406118,
+          "max_rss_kib": 23116,
           "runs": 7,
           "version": "Python 3.9.25",
-          "wall_ns": 393852270
+          "wall_ns": 409609357
         },
         {
           "arm": "erlang",
           "compressed_bytes": 0,
-          "cpu_us": 2311438,
-          "max_rss_kib": 84672,
+          "cpu_us": 2381439,
+          "max_rss_kib": 85304,
           "runs": 7,
           "version": "OTP 26",
-          "wall_ns": 2332303630
+          "wall_ns": 2403529252
         }
       ],
       "input_bytes": 2577562,
@@ -753,22 +641,6 @@
         {
           "arm": "rust-crates",
           "reason": "crate sources not in $ALIEN_XLANG_RUST_CRATES"
-        },
-        {
-          "arm": "libzstd",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "liblz4",
-          "reason": "not implemented by this baseline"
-        },
-        {
-          "arm": "go-codecs",
-          "reason": "EXP_XLANG_GO_CODECS not set"
-        },
-        {
-          "arm": "rust-codecs",
-          "reason": "EXP_XLANG_RUST_CODECS not set"
         }
       ],
       "workload": "url"

@@ -16,8 +16,8 @@ The runner generates deterministic fixtures, verifies that the C reference passe
 
 ## Current Results
 
-Latest CPU-72 GCC 15.2.1 medians (`results.json`, C ASan+UBSan+LSan pass, Alien #1 on 3 of 3 workloads):
+Latest CPU-140 GCC 15.2.1 medians (`results.json`, C ASan+UBSan+LSan pass, Alien #1 on 3 of 3 workloads):
 
-- **`tc`:** Alien **6.57 ms** (#1 vs Rust 14.78 ms, C 15.55 ms, Go 18.08 ms, Node 33.96 ms, Python 55.04 ms)
-- **`andersen`:** Alien **15.79 ms** (#1 vs C 100.07 ms, Rust 106.92 ms, Go 132.14 ms, Node 232.64 ms, Python 804.81 ms)
-- **`sg`:** Alien **6.19 ms** (#1 vs C 10.49 ms, Rust 10.68 ms, Go 13.22 ms, Node 35.21 ms, Python 48.21 ms)
+- **`tc`:** Alien **3.98 ms** (#1 vs Rust 15.31 ms, C 15.81 ms, Go 18.08 ms, Node 33.96 ms, Python 55.04 ms)
+- **`andersen`:** Alien **10.47 ms** (#1 vs C 101.31 ms, Rust 109.79 ms, Go 132.14 ms, Node 232.64 ms, Python 804.81 ms)
+- **`sg`:** Alien **4.28 ms** (#1 vs C 10.58 ms, Rust 10.87 ms, Go 13.22 ms, Node 35.21 ms, Python 48.21 ms)
