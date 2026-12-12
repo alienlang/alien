@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 164 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 171 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6110,6 +6110,209 @@ func xaBeX64PpTryShlLea(ins any, r1 any, acc any, ltM any) any {
 				}
 			}
 		}
+	}
+}
+
+// Emit 4-lane scalar fold of already-prepped 256-bit `pipe-y` via `hi-y`/`t-y`/`k-out`, prepended onto reversed `acc`.
+func xaBeX64LfEmitFold4(pipeY any, hiY any, tY any, kOut any, fold any, acc any) any {
+	a1 := xaRevPrepend(fold, alCons([]any{260, kOut, pipeY}, alCons([]any{258, hiY, pipeY, 1}, acc)))
+	a2 := xaRevPrepend(fold, alCons([]any{260, kOut, tY}, alCons([]any{255, tY, pipeY, 238}, a1)))
+	a3 := xaRevPrepend(fold, alCons([]any{260, kOut, hiY}, a2))
+	return xaRevPrepend(fold, alCons([]any{260, kOut, tY}, alCons([]any{255, tY, hiY, 238}, a3)))
+}
+
+// Build 4 forward scalar lane lists loading `[base + u-idx + disp + 32 + 8*j]` followed by `lane0`.
+// local
+func xaBeX64LfScLanes(dst any, base any, uIdx any, disp any, lane0 any, j int64, acc any) any {
+	if (j < 0) {
+		return acc
+	} else {
+		return xaBeX64LfScLanes(
+			dst,
+			base,
+			uIdx,
+			disp,
+			lane0,
+			alWrap((j - 1)),
+			alCons(alCons([]any{187, dst, base, uIdx, (disp + alWrap((32 + alWrap((8 * j)))))}, lane0), acc),
+		)
+	}
+}
+
+// True when scalar fold instruction list `xs` contains an integer multiply (`op 37` or `op 77`).
+func xaBeX64LfHasMulP(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if ((alHead(alHead(xs)) == 37) || (alHead(alHead(xs)) == 77)) {
+		return true
+	} else {
+		return xaBeX64LfHasMulP(alTail(xs))
+	}
+}
+
+// Build 4 forward lane extract+fold lists for prepped Mode-4 vector `py` via `hi`/`ty`/`k-out`.
+// local
+func xaBeX64LfFoldLanes(py any, hi any, ty any, kOut any, fold any) any {
+	return []any{
+		alCons([]any{258, hi, py, 1}, alCons([]any{260, kOut, py}, fold)),
+		alCons([]any{255, ty, py, 238}, alCons([]any{260, kOut, ty}, fold)),
+		alCons([]any{260, kOut, hi}, fold),
+		alCons([]any{255, ty, hi, 238}, alCons([]any{260, kOut, ty}, fold)),
+	}
+}
+
+// Emit one pure-AVX2 Mode-4 pipeline step: load `[base+u-idx+ndisp]` and interleave `prep-fwd` (writing disjoint `pdst`)
+// with folding `psrc`.
+// local
+func xaBeX64LfPipeStep(base any, uIdx any, ndisp any, prepFwd any, psrc any, hi any, ty any, kOut any, fold any, acc any) any {
+	return xaBeX64AvxInterleave(
+		xaBeX64LfFoldLanes(psrc, hi, ty, kOut, fold),
+		prepFwd,
+		4,
+		alCons([]any{210, 0, base, uIdx, ndisp, 0, 3}, acc),
+	)
+}
+
+// Build Hybrid Mode 4 (64 B/iter: 1-stage software-pipelined 4-lane AVX2 + 4 interleaved scalar lanes), or nil.
+func xaBeX64LfBuildHyb64(lh any, lf any, uIdx any, lim2 any, pins any, n2 any, tdag any, u1 any, origRev any, cmod any) any {
+	kind := nth(0, lf)
+	cnt := nth(1, lf)
+	lim := nth(2, lf)
+	idxR := nth(3, lf)
+	step := nth(4, lf)
+	base := nth(5, lf)
+	disp := nth(6, lf)
+	invConsts := nth(8, lf)
+	kOut := nth(9, lf)
+	kTid := nth(10, lf)
+	fold := nth(11, lf)
+	dst := nth(15, lf)
+	lane0 := nth(16, lf)
+	pipeY := n2
+	hiY := alWrap((n2 + 1))
+	tY := alWrap((n2 + 2))
+	fys := alTail(xaBeX64AvxFreeList(alWrap((n2 + 3)), nil))
+	loc0 := i64VecSet(i64VecMake(alLen(tdag), -1), 0, 0)
+	dr := xaBeX64AvxEmitV256Loop(
+		1,
+		alLen(tdag),
+		tdag,
+		nil,
+		u1,
+		i64VecMake(1, 0),
+		loc0,
+		pins,
+		nil,
+		nil,
+		fys,
+		nil,
+	)
+	if (dr == nil) {
+		return nil
+	} else {
+		prepRev := xaBeX64AvxRetargetY(nth(4, dr), alVecRef(nth(0, dr), kTid), pipeY)
+		al := xaBeX64AvxAllocLbls(3, cmod, nil)
+		ls := alHead(al)
+		cm1 := alTail(al)
+		lVec := nth(0, ls)
+		lSc := nth(1, ls)
+		lDone := nth(2, ls)
+		p0 := alCons([]any{5, "ge", lSc}, alCons(func() any { if alEq(kind, alSym("jl-r")) { return []any{22, cnt, lim} }; return []any{10, cnt, lim} }(), []any{[]any{0, lh}}))
+		p1 := func() any { if alEq(kind, alSym("jl-r")) { return alCons([]any{5, "o", lSc}, alCons([]any{11, uIdx, step}, alCons([]any{1, uIdx, lim}, p0))) }; return p0 }()
+		p2 := alCons([]any{5, "l", lSc}, alCons([]any{10, uIdx, alWrap((4 * step))}, alCons([]any{5, "o", lSc}, alCons([]any{24, uIdx, cnt}, alCons(func() any { if alEq(kind, alSym("jl-r")) { return []any{1, uIdx, lim} }; return []any{4, uIdx, lim} }(), p1)))))
+		p2b := func() any { if alEq(kind, alSym("jl-r")) { return alCons([]any{5, "o", lSc}, alCons([]any{12, lim2, alWrap((2 * step))}, alCons([]any{1, lim2, lim}, p2))) }; return p2 }()
+		p3 := alCons([]any{5, "e", lSc}, alCons([]any{28, uIdx, uIdx}, alCons([]any{16, uIdx, "rt_has_avx2_fma"}, p2b)))
+		p4 := xaBeX64AvxEmitV256Masks(
+			pins,
+			xaBeX64AvxEmitConsts(invConsts, 0, alVecRef(pins, 0), alVecRef(pins, 1), uIdx, p3),
+		)
+		p5 := func() any { if (step == 256) { return alCons([]any{36, uIdx, 3}, alCons([]any{1, uIdx, cnt}, p4)) }; return alCons([]any{1, uIdx, cnt}, p4) }()
+		p6 := xaAppendFast(prepRev, alCons([]any{210, 0, base, uIdx, disp, 0, 3}, p5))
+		b0 := alCons([]any{210, 0, base, uIdx, (disp + 64), 0, 3}, alCons([]any{0, lVec}, alCons([]any{191}, p6)))
+		b1 := xaBeX64LfEmitFold4(pipeY, hiY, tY, kOut, fold, b0)
+		b2 := xaBeX64AvxInterleave(
+			xaBeX64LfScLanes(dst, base, uIdx, disp, lane0, 3, nil),
+			reverse(prepRev),
+			4,
+			b1,
+		)
+		b3 := alCons([]any{5, "l", lVec}, alCons(func() any { if alEq(kind, alSym("jl-r")) { return []any{22, cnt, lim2} }; return []any{10, cnt, (lim - alWrap((2 * step)))} }(), alCons([]any{11, cnt, alWrap((2 * step))}, alCons([]any{11, uIdx, 64}, b2))))
+		e0 := xaBeX64LfEmitFold4(pipeY, hiY, tY, kOut, fold, b3)
+		e1 := alCons([]any{11, cnt, step}, alCons([]any{105}, e0))
+		e2 := func() any { if (idxR >= 0) { return alCons([]any{36, idxR, 3}, alCons([]any{1, idxR, cnt}, e1)) }; return e1 }()
+		e3 := alCons([]any{5, "ge", lDone}, alCons(func() any { if alEq(kind, alSym("jl-r")) { return []any{22, cnt, lim} }; return []any{10, cnt, lim} }(), e2))
+		sc := alCons([]any{0, lSc}, xaAppendFast(xaBeX64AvxRetargetSc(origRev, lSc), []any{[]any{0, lDone}}))
+		return alCons(xaRevPrepend(e3, sc), cm1)
+	}
+}
+
+// Build pure-AVX2 1-stage ping-pong 64 B/iter Mode-4 loop (`pa`/`pb` disjoint ping-pong, zero extra scalar multiplies), or nil.
+func xaBeX64LfBuildPipe64(lh any, lf any, uIdx any, pins any, n2 any, tdag any, u1 any, origRev any, cmod any) any {
+	kind := nth(0, lf)
+	cnt := nth(1, lf)
+	lim := nth(2, lf)
+	idxR := nth(3, lf)
+	step := nth(4, lf)
+	base := nth(5, lf)
+	disp := nth(6, lf)
+	invConsts := nth(8, lf)
+	kOut := nth(9, lf)
+	kTid := nth(10, lf)
+	fold := nth(11, lf)
+	pa := n2
+	pb := alWrap((n2 + 1))
+	hi := alWrap((n2 + 2))
+	ty := alWrap((n2 + 3))
+	fys := alTail(xaBeX64AvxFreeList(alWrap((n2 + 4)), nil))
+	loc0 := i64VecSet(i64VecMake(alLen(tdag), -1), 0, 0)
+	dr := xaBeX64AvxEmitV256Loop(
+		1,
+		alLen(tdag),
+		tdag,
+		nil,
+		u1,
+		i64VecMake(1, 0),
+		loc0,
+		pins,
+		nil,
+		nil,
+		fys,
+		nil,
+	)
+	if (dr == nil) {
+		return nil
+	} else {
+		resY := alVecRef(nth(0, dr), kTid)
+		paRev := xaBeX64AvxRetargetY(nth(4, dr), resY, pa)
+		pbRev := xaBeX64AvxRetargetY(nth(4, dr), resY, pb)
+		paFwd := reverse(paRev)
+		pbFwd := reverse(pbRev)
+		al := xaBeX64AvxAllocLbls(3, cmod, nil)
+		ls := alHead(al)
+		cm1 := alTail(al)
+		lVec := nth(0, ls)
+		lSc := nth(1, ls)
+		lDone := nth(2, ls)
+		p0 := alCons([]any{5, "ge", lSc}, alCons(func() any { if alEq(kind, alSym("jl-r")) { return []any{22, cnt, lim} }; return []any{10, cnt, lim} }(), []any{[]any{0, lh}}))
+		p1 := func() any { if alEq(kind, alSym("jl-r")) { return alCons([]any{5, "o", lSc}, alCons([]any{11, uIdx, alWrap((2 * step))}, alCons([]any{1, uIdx, lim}, p0))) }; return p0 }()
+		p2 := alCons([]any{5, "l", lSc}, alCons([]any{10, uIdx, alWrap((6 * step))}, alCons([]any{5, "o", lSc}, alCons([]any{24, uIdx, cnt}, alCons(func() any { if alEq(kind, alSym("jl-r")) { return []any{1, uIdx, lim} }; return []any{4, uIdx, lim} }(), p1)))))
+		p3 := alCons([]any{5, "e", lSc}, alCons([]any{28, uIdx, uIdx}, alCons([]any{16, uIdx, "rt_has_avx2_fma"}, p2)))
+		p4 := xaBeX64AvxEmitV256Masks(
+			pins,
+			xaBeX64AvxEmitConsts(invConsts, 0, alVecRef(pins, 0), alVecRef(pins, 1), uIdx, p3),
+		)
+		p5 := alCons([]any{11, cnt, alWrap((2 * step))}, func() any { if (step == 256) { return alCons([]any{36, uIdx, 3}, alCons([]any{1, uIdx, cnt}, p4)) }; return alCons([]any{1, uIdx, cnt}, p4) }())
+		p6 := xaAppendFast(paRev, alCons([]any{210, 0, base, uIdx, disp, 0, 3}, p5))
+		b0 := alCons([]any{0, lVec}, alCons([]any{191}, p6))
+		b1 := xaBeX64LfPipeStep(base, uIdx, (disp + 32), pbFwd, pa, hi, ty, kOut, fold, b0)
+		b2 := xaBeX64LfPipeStep(base, uIdx, (disp + 64), paFwd, pb, hi, ty, kOut, fold, b1)
+		b3 := alCons([]any{5, "l", lVec}, alCons(func() any { if alEq(kind, alSym("jl-r")) { return []any{22, cnt, lim} }; return []any{10, cnt, lim} }(), alCons([]any{11, cnt, alWrap((2 * step))}, alCons([]any{11, uIdx, 64}, b2))))
+		e0 := xaBeX64LfEmitFold4(pa, hi, ty, kOut, fold, b3)
+		e1 := alCons([]any{12, cnt, step}, alCons([]any{105}, e0))
+		e2 := func() any { if (idxR >= 0) { return alCons([]any{36, idxR, 3}, alCons([]any{1, idxR, cnt}, e1)) }; return e1 }()
+		e3 := alCons([]any{5, "ge", lDone}, alCons(func() any { if alEq(kind, alSym("jl-r")) { return []any{22, cnt, lim} }; return []any{10, cnt, lim} }(), e2))
+		sc := alCons([]any{0, lSc}, xaAppendFast(xaBeX64AvxRetargetSc(origRev, lSc), []any{[]any{0, lDone}}))
+		return alCons(xaRevPrepend(e3, sc), cm1)
 	}
 }
 
