@@ -622,12 +622,12 @@
          (e-in-oob (list (enc/enc-orr-reg 0 22 31 22) (enc/enc-subs-imm 0 31 22 mf 0) (enc/enc-bcond (enc/CC-HI) 2)
                          (enc/enc-ldr-imm 1 9 1 128) (enc/enc-ret 30)))
          ;; 6f. Branch jumping directly into the `add lo12` half of an `adrp`/`add` relocation pair
-         (ro-map (map "Lconst_ct64" 64))
+         (ro-idx (map 1 "Lconst_ct64"))
          (rel-pair (list (od/make-DecReloc ".text" 4 1 "Lconst_ct64" 275 0 t 2 t)
                          (od/make-DecReloc ".text" 8 1 "Lconst_ct64" 277 0 nil 2 t)))
          (bs-split (strbuf-to-str (enc/emit-insns! (strbuf-new 64)
                                     (list (enc/enc-b 2) (enc/enc-adrp 8 0) (enc/enc-add-imm 1 8 8 0 0) (enc/enc-ret 30)))))
-         (ci-split (cfg/audit-fn-cfg "neg_split" "_prefault" bs-split 0 t rel-pair ro-map p))
+         (ci-split (cfg/audit-fn-cfg "neg_split" "_prefault" bs-split 0 t rel-pair ro-idx p))
          (ok-split (any-has (cfg/cfginfo-errs ci-split) "relocation pair")))
     (and ok-msr-imm ok-eret ok-eretaa ok-blraaz ok-blraa
          ok-umov-wd ok-umov-xh ok-umov-xs ok-smov-ws ok-smov-wd
@@ -854,7 +854,8 @@
                          (rels (list (od/make-DecReloc ".text" 0 1 sym 275 0 t 2 t)
                                      (od/make-DecReloc ".text" 4 1 sym 277 0 nil 2 t)))
                          (rmap (map sym sz))
-                         (ci (cfg/audit-fn-cfg "h1_fn" "_prefault" bs 0 t rels rmap p))
+                         (ridx (map 1 sym))
+                         (ci (cfg/audit-fn-cfg "h1_fn" "_prefault" bs 0 t rels ridx p))
                          (fr (af/audit-fn-flow "h1_fn" "_prefault" ci rmap ro-rgs p)))
                     (av/a64flowres-errs fr))))
               ;; 2. Positive control: valid `EI32` `Lconst_c32` passes with `[0, 3]`.
@@ -873,6 +874,169 @@
               (ok-oob (and (equal (map-get rgs-oob "Lconst_c32") (cons 0 999999))
                            (any-has (funcall run-idx "Lconst_c32" 32 rgs-oob) "exceeds slab bounds"))))
          (and ok-map ok-c32 ok-c16 ok-neg ok-oob))))))
+
+;; Group 11: 3-LLM audit fixes (HIGH-1 sym-idx relocs + object-level tamper, HIGH-2 eq refinement on non-singleton range,
+;; MED-1/2 KConst EI16 + IClamp compile+audit parity, MED-5 aval-join widening > 2^30).
+(def- t-3llm-audit-fixes ((fp sc/Program) (fp-e str) (fp-m str)) -> bool
+  (let* (;; HIGH-1a: CFG reloc pair checks exact verified rodata sym-idx (non-rodata sym-idx & mismatched sym-idx rejected).
+         (ws-rp (list (enc/enc-adrp 10 0) (enc/enc-add-imm 1 10 10 0 0) (enc/enc-ret 30)))
+         (bs-rp (strbuf-to-str (enc/emit-insns! (strbuf-new 64) ws-rp)))
+         (ridx (map 1 "Lconst_ct64"))
+         (rel-bad-idx (list (od/make-DecReloc ".text" 0 99 "Lconst_ct64" 275 0 t 2 t)
+                            (od/make-DecReloc ".text" 4 99 "Lconst_ct64" 277 0 nil 2 t)))
+         (rel-mis-idx (list (od/make-DecReloc ".text" 0 1 "Lconst_ct64" 275 0 t 2 t)
+                            (od/make-DecReloc ".text" 4 2 "Lconst_ct64" 277 0 nil 2 t)))
+         (ci-bad (cfg/audit-fn-cfg "h1_bad_idx" "_prefault" bs-rp 0 t rel-bad-idx ridx fp))
+         (ci-mis (cfg/audit-fn-cfg "h1_mis_idx" "_prefault" bs-rp 0 t rel-mis-idx ridx fp))
+         (ok-h1-cfg (and (any-has (cfg/cfginfo-errs ci-bad) "invalid adrp/add relocation pair")
+                         (any-has (cfg/cfginfo-errs ci-mis) "invalid adrp/add relocation pair")))
+         ;; HIGH-1b: Object-level ELF64 `.rela.text` tamper (repoint first reloc sym-idx to `.text` symbol) +
+         ;; object-level `.rodata` / `__TEXT,__const` byte tamper in full ELF64 & Mach-O objects.
+         (ok-h1-obj
+           (match (od/decode-elf64-reloc fp-e)
+             ((res/Err _) nil)
+             ((res/Ok eobj)
+              (let* ((s-rela (find-sec (od/decobj-secs eobj) ".rela.text"))
+                     (s-ro (find-sec (od/decobj-secs eobj) ".rodata"))
+                     (sy-txt (find-sym (od/decobj-syms eobj) "adsp_feat_a64_init"))
+                     ;; ELF64 Rela entry: r_offset(8), r_info(8: type in low 32, sym_idx in high 32 at +12), r_addend(8).
+                     (e-bad-rel (if (or (null s-rela) (null sy-txt)) ""
+                                  (patch-u32 fp-e (fx+ (od/decsec-offset s-rela) 12) (od/decsym-idx sy-txt))))
+                     (e-bad-ro (if (null s-ro) ""
+                                 (patch-byte fp-e (od/decsec-offset s-ro)
+                                             (fxxor (byte fp-e (od/decsec-offset s-ro)) 255))))
+                     (m-bad-ro
+                       (match (od/decode-macho64-reloc fp-m)
+                         ((res/Err _) "")
+                         ((res/Ok mobj)
+                          (let ((ms-ro (find-sec (od/decobj-secs mobj) "__TEXT,__const")))
+                            (if (null ms-ro) ""
+                              (patch-byte fp-m (od/decsec-offset ms-ro)
+                                          (fxxor (byte fp-m (od/decsec-offset ms-ro)) 255))))))))
+                (and (neg-elf fp e-bad-rel "non-rodata or unknown symbol index")
+                     (neg-elf fp e-bad-ro ".rodata/__const bytes differ")
+                     (neg-macho fp (om/PLAT-MACOS) m-bad-ro ".rodata/__const bytes differ"))))))
+         ;; HIGH-2: Equality refinement against non-singleton `[0, 3]` must NEVER fabricate `AVConst 3`!
+         ;; `and w5, w5, #3` gives x5 in [0, 3]; `cmp x6, x5; b.ne +4` leaves x6 in [0, 3], NOT AVConst 3,
+         ;; so `sub x7, x6, #3` can be -3 (AVTop) and `[x0, x7]` MUST be rejected (same for `b.eq` taken)!
+         (e-eq-ne (list (enc/enc-and-imm-mask 0 5 5 2) (enc/enc-subs-reg 1 31 6 5) (enc/enc-bcond (enc/CC-NE) 4)
+                        (enc/enc-sub-imm 1 7 6 3 0) (enc/enc-add-reg 1 8 0 7) (enc/enc-ldr-imm 0 9 8 0)
+                        (enc/enc-ret 30)))
+         (e-eq-eq (list (enc/enc-and-imm-mask 0 5 5 2) (enc/enc-subs-reg 1 31 6 5) (enc/enc-bcond (enc/CC-EQ) 2)
+                        (enc/enc-ret 30) (enc/enc-sub-imm 1 7 6 3 0) (enc/enc-add-reg 1 8 0 7)
+                        (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         (ok-h2 (and (neg-fn-flow "_prefault" fp e-eq-ne "unproven")
+                     (neg-fn-flow "_prefault" fp e-eq-eq "unproven")))
+         ;; MED-1/2: KConst EI16 index table + IClamp compiles cleanly AND passes ELF64 & Mach-O audits!
+         (r-c16 (ir/make-region "idx16" (ir/EI16) 8 16 (ir/KConst) ""))
+         (r-st (ir/make-region "tbl" (ir/EF32) 8 16 (ir/KState) "n0"))
+         (s-c16 (ir/make-step "n0" (ir/SKFrame) 1 1
+                  (list (ir/SLet "j" (ir/TI32) (ir/XLoad (ir/TI32) "idx16" (ir/IConst 0)))
+                        (ir/SOut 0 (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0)
+                                             (ir/XLoad (ir/TF32) "tbl" (ir/IClamp 0 7 (ir/IVar "j"))))))))
+         (k-c16 (ir/make-kernel "adsp_ei16_idx" 16 1 1 (list 48000) 4 8 4 t 16384 (list r-c16 r-st) (list s-c16)))
+         (cs-c16 (list (sc/make-constinit "idx16" (list (ev/VI 0) (ev/VI 1) (ev/VI 2) (ev/VI 3)
+                                                        (ev/VI 4) (ev/VI 5) (ev/VI 6) (ev/VI 7)))))
+         (p-c16 (sc/program-build k-c16 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil cs-c16 nil))
+         (ok-m12 (check-pos-prog p-c16))
+         ;; MED-5: `aval-join` widening on `[2^30 - 1, 2^30]` and `[2^30, 2^30 + 1]` must NEVER drop `2^30 + 1`!
+         (r-a (av/AVRange 1073741823 1073741824 1 0))
+         (r-b (av/AVRange 1073741824 1073741825 1 0))
+         (jw (av/aval-join r-a r-b t))
+         (jn (av/aval-join r-a r-b nil))
+         (covers-p
+           (lambda ((v av/AVal) (lo i64) (hi i64)) -> bool
+             (match v
+               ((av/AVTop) t)
+               ((av/AVRange vlo vhi _ _) (and (fx<= vlo lo) (fx>= vhi hi)))
+               (_ nil))))
+         (ok-m5 (and (funcall covers-p jw 1073741823 1073741825)
+                     (funcall covers-p jn 1073741823 1073741825))))
+    (and ok-h1-cfg ok-h1-obj ok-h2 ok-m12 ok-m5)))
+
+;; Group 12: Round-2/3 3-LLM audit fixes (AVRange32 in aval-eq-bounds/refine-lt/le, NZCmp operand invalidation,
+;; eval-csel width safety, AICbz AVTop/AVU32 soundness, branch target -1 rejection, aval-join residue class,
+;; canonical ELF .rodata/.text pow2 alignment & STT_OBJECT symbol type).
+(def- t-r2-3llm-fixes ((fp sc/Program) (fp-e str)) -> bool
+  (let* (;; 1. Neon CRIT-1 + Sol HIGH-1: `cmp w3, #0; b.ne exit; cmp x3, x3; b.ne exit; add x8, x0, x3; ldr w9, [x8]`
+         (e-r32-eq (list (enc/enc-subs-imm 0 31 3 0 0) (enc/enc-bcond (enc/CC-NE) 5)
+                         (enc/enc-subs-reg 1 31 3 3) (enc/enc-bcond (enc/CC-NE) 3)
+                         (enc/enc-add-reg 1 8 0 3) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         ;; R3 Neon CRIT-1 + Sol HIGH-1: `cmp w3, #0; b.ne exit; movz x5, #2, lsl #32; cmp x3, x5; b.cs exit; add x8, x0, x3; ldr w9, [x8]`
+         (e-r32-lt (list (enc/enc-subs-imm 0 31 3 0 0) (enc/enc-bcond (enc/CC-NE) 6)
+                         (enc/enc-movz 1 5 2 2) (enc/enc-subs-reg 1 31 3 5) (enc/enc-bcond (enc/CC-CS) 3)
+                         (enc/enc-add-reg 1 8 0 3) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         ;; R3 Neon CRIT-2 + Sol HIGH-2: `movz x5, #10; cmp w3, w5; csel x7, x3, x5, cc; add x8, x0, x7; ldr w9, [x8]`
+         (e-csel-w (list (enc/enc-movz 1 5 10 0) (enc/enc-subs-reg 0 31 3 5)
+                         (enc/enc-csel 1 7 3 5 (enc/CC-CC))
+                         (enc/enc-add-reg 1 8 0 7) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         ;; R3 Neon CRIT-3: `cbnz x6, +2; ret; cmp x6, #16; b.ge +3; add x8, x0, x6; ldr w9, [x8]; ret` (distinct zero/nonzero edges!)
+         (e-cbnz-t (list (enc/enc-cbnz 1 6 2) (enc/enc-ret 30)
+                         (enc/enc-subs-imm 1 31 6 16 0) (enc/enc-bcond (enc/CC-GE) 3)
+                         (enc/enc-add-reg 1 8 0 6) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         ;; R4 CRIT-1/H1: `AVU32` non-zero `[1, 4294967295]` + signed `CC-GT` csel & signed `b.ge` MUST reject!
+         (e-u32-gt (list (enc/enc-ldr-imm 0 3 0 0) (enc/enc-cbz 0 3 6)
+                         (enc/enc-movz 0 5 10 0) (enc/enc-subs-reg 0 31 3 5)
+                         (enc/enc-csel 0 7 5 3 (enc/CC-GT))
+                         (enc/enc-add-reg 1 8 0 7) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         (e-u32-ge (list (enc/enc-ldr-imm 0 6 0 0) (enc/enc-cbz 0 6 5)
+                         (enc/enc-subs-imm 0 31 6 16 0) (enc/enc-bcond (enc/CC-GE) 3)
+                         (enc/enc-add-reg 1 8 0 6) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         ;; R3 Sol HIGH-3: real branch at #0 targeting #-1 (`b -4; ret`) MUST be rejected by CFG audit!
+         (e-br-m1 (list (enc/enc-b -1) (enc/enc-ret 30)))
+         (ok-1 (and (neg-fn-flow "_process" fp e-r32-eq "unproven")
+                    (neg-fn-flow "_process" fp e-r32-lt "unproven")
+                    (neg-fn-flow "_process" fp e-csel-w "unproven")
+                    (neg-fn-flow "_prefault" fp e-cbnz-t "unproven")
+                    (neg-fn-flow "_prefault" fp e-u32-gt "exceeds slab bounds")
+                    (neg-fn-flow "_prefault" fp e-u32-ge "exceeds slab bounds")
+                    (neg-fn-flow "_prefault" fp e-br-m1 "cross-function branch")))
+         ;; 2. Opus HIGH-1 + Sol HIGH-2: stale NZCmp after overwriting compared register or `subs` (`rd==rn` and `rd==rm`).
+         (e-nz-ld0 (list (enc/enc-movz 1 5 0 0) (enc/enc-subs-reg 1 31 6 5) (enc/enc-ldr-imm 1 5 0 0)
+                         (enc/enc-bcond (enc/CC-EQ) 2) (enc/enc-ret 30) (enc/enc-ldr-reg 0 9 0 5) (enc/enc-ret 30)))
+         (e-nz-ld1 (list (enc/enc-movz 1 5 0 0) (enc/enc-subs-reg 1 31 6 5) (enc/enc-ldr-imm 1 5 1 0)
+                         (enc/enc-bcond (enc/CC-EQ) 2) (enc/enc-ret 30) (enc/enc-ldr-reg 0 9 0 5) (enc/enc-ret 30)))
+         (e-nz-subs (list (enc/enc-movz 1 5 64 0) (enc/enc-subs-reg 1 6 6 5) (enc/enc-bcond (enc/CC-NE) 3)
+                          (enc/enc-sub-imm 1 7 6 64 0) (enc/enc-ldr-reg 0 9 0 7) (enc/enc-ret 30)))
+         (e-nz-subrm (list (enc/enc-movz 1 6 64 0) (enc/enc-subs-reg 1 5 6 5) (enc/enc-bcond (enc/CC-NE) 3)
+                           (enc/enc-sub-imm 1 7 5 64 0) (enc/enc-ldr-reg 0 9 0 7) (enc/enc-ret 30)))
+         (ok-2 (and (neg-fn-flow "_prefault" fp e-nz-ld0 "unproven")
+                    (neg-fn-flow "_process" fp e-nz-ld1 "unproven")
+                    (neg-fn-flow "_prefault" fp e-nz-subs "unproven")
+                    (neg-fn-flow "_prefault" fp e-nz-subrm "unproven")))
+         ;; 3. Neon MED-1 + Sol HIGH-3: `aval-join` lower-bound widening preserves `x == lo (mod st)` residue class.
+         (res-ok-p
+           (lambda ((v av/AVal) (hi-min i64)) -> bool
+             (match v
+               ((av/AVRange wlo whi wst _)
+                (and (fx<= wlo 1) (fx>= whi hi-min) (fx> wst 0)
+                     (fx= (fxmod (fx- 1 wlo) wst) 0)
+                     (fx= (fxmod (fx- 5 wlo) wst) 0)
+                     (fx= (fxmod (fx- 9 wlo) wst) 0)
+                     (fx= (fxmod (fx- hi-min wlo) wst) 0)))
+               (_ nil))))
+         (j1 (av/aval-join (av/AVRange 5 9 4 0) (av/AVRange 1 5 4 0) t))
+         (j2 (av/aval-join (av/AVRange 5 9 4 0) (av/AVRange 1 13 4 0) t))
+         (ok-3 (and (funcall res-ok-p j1 9) (funcall res-ok-p j2 13)))
+         ;; 4. Sol MED-1 + Neon LOW-2: non-power-of-two `.rodata` alignment (80) & non-STT_OBJECT `.rodata` symbol.
+         (ok-4
+           (match (od/decode-elf64-reloc fp-e)
+             ((res/Err _) nil)
+             ((res/Ok eobj)
+              (let* ((secs (od/decobj-secs eobj))
+                     (ro-si (find-sec-idx secs ".rodata" 0))
+                     (tx-si (find-sec-idx secs ".text" 0))
+                     (s-sym (find-sec secs ".symtab"))
+                     (sy-ro (find-sym (od/decobj-syms eobj) "Lconst_ct64"))
+                     (shoff (rd32 fp-e 40))
+                     (e-bad-al (if (fx< ro-si 0) "" (patch-u32 fp-e (fx+ shoff (fx+ (fx* ro-si 64) 48)) 80)))
+                     (e-bad-tx (if (fx< tx-si 0) "" (patch-u32 fp-e (fx+ shoff (fx+ (fx* tx-si 64) 48)) 12)))
+                     (e-bad-ty (if (or (null s-sym) (null sy-ro)) ""
+                                 (patch-byte fp-e (fx+ (od/decsec-offset s-sym) (fx+ (fx* (od/decsym-idx sy-ro) 24) 4)) 2))))
+                (and (neg-elf fp e-bad-al "power-of-two")
+                     (neg-elf fp e-bad-tx "invalid .text section attributes")
+                     (neg-elf fp e-bad-ty "must be STT_OBJECT")))))))
+    (and ok-1 ok-2 ok-3 ok-4)))
 
 ;; Return 0 when all groups pass, else 1-based index of first failing group.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
@@ -899,5 +1063,7 @@
             (t-neg-decoder-flow-hardening fp fp-e fp-m)
             (t-neg-w32-views (kw1/w1-gain-mix t))
             (t-neg-protocol-w32 (kw1/w1-gain-mix t))
-            (t-neg-h1-ro-const-ranges))
+            (t-neg-h1-ro-const-ranges)
+            (t-3llm-audit-fixes fp fp-e fp-m)
+            (t-r2-3llm-fixes fp fp-e))
       1)))

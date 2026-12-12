@@ -69,7 +69,7 @@ typedef struct {
     uint32_t tamper_dup_secret;
     uint32_t m5_test_mode;           /* 0=normal, 1=K8 M5c recovery BCB-RESET, 2=K9 M5c AOSPV2 rollover */
     uint8_t  m5_reimage_b[128];      /* K8 Slot-B re-image AOSC fixture (flags=4, active=1, Slot B PENDING tries=1) */
-    uint32_t use_tpm_nv_floor;       /* 1=K11 guest reads CTR-BOOT (0x01400001) directly over CRB MMIO into Root 3 */
+    uint32_t reserved_ignored;       /* Untrusted/ignored: Stage 1 unconditionally enforces TPM CTR-BOOT NV floor */
 } BootMedia;
 
 /* Low-level COM1 serial output (0x3F8) */
@@ -228,6 +228,67 @@ void kernel_entry(uint64_t handoff_phys, uint64_t secret_phys) {
     for (;;) __asm__ volatile("hlt");
 }
 
+/* Unconditionally verify CTR-BOOT (0x01400001) metadata via TPM2_NV_ReadPublic and read its 64-bit monotonic
+ * floor via TPM2_NV_Read over CRB MMIO (0xFED40000), validating complete response framing & CRB retirement. */
+static int guest_read_tpm_nv_floor(uint8_t *tpm_cmd, uint8_t *tpm_rsp, uint64_t *floor_out) {
+    /* 1. TPM2_NV_ReadPublic(0x01400001): prove NV index is a written 8-byte TPM_NT_COUNTER before reading. */
+    for (int i = 0; i < 14; i++) tpm_cmd[i] = 0;
+    wr_be16(tpm_cmd + 0, 0x8001u);        /* TPM_ST_NO_SESSIONS */
+    wr_be32(tpm_cmd + 2, 14u);
+    wr_be32(tpm_cmd + 6, 0x00000169u);    /* TPM_CC_NV_ReadPublic */
+    wr_be32(tpm_cmd + 10, 0x01400001u);   /* CTR-BOOT NV index */
+    uint32_t prlen = 0;
+    int prc = crb_xchg(tpm_cmd, 14u, tpm_rsp, 512u, &prlen);
+    if (tpm_retire_buffers(CRB_DATA_BUF, CRB_DATA_LEN) != 1ULL) return -1;
+    if (prc != 0 || prlen < 26u) return -1;
+    uint16_t ptag = (uint16_t)(((uint16_t)tpm_rsp[0] << 8) | tpm_rsp[1]);
+    uint32_t psize = rd_be32(tpm_rsp + 2);
+    uint32_t pcode = rd_be32(tpm_rsp + 6);
+    uint16_t pub_sz = (uint16_t)(((uint16_t)tpm_rsp[10] << 8) | tpm_rsp[11]);
+    if (ptag != 0x8001u || psize != prlen || pcode != 0u || pub_sz < 14u || (uint32_t)pub_sz + 12u > prlen) return -1;
+    uint32_t idx = rd_be32(tpm_rsp + 12);
+    uint32_t attrs = rd_be32(tpm_rsp + 18);
+    uint16_t pol_sz = (uint16_t)(((uint16_t)tpm_rsp[22] << 8) | tpm_rsp[23]);
+    if (idx != 0x01400001u || (attrs & 0xF0u) != 0x10u || (attrs & (1u << 29)) == 0u) return -1;
+    if ((uint32_t)pol_sz + 14u != (uint32_t)pub_sz) return -1;
+    uint16_t data_sz = (uint16_t)(((uint16_t)tpm_rsp[24u + pol_sz] << 8) | tpm_rsp[25u + pol_sz]);
+    if (data_sz != 8u) return -1;
+    uint32_t name_off = 12u + (uint32_t)pub_sz;
+    if (name_off + 2u > prlen) return -1;
+    uint16_t name_sz = (uint16_t)(((uint16_t)tpm_rsp[name_off] << 8) | tpm_rsp[name_off + 1u]);
+    if (name_sz < 2u || name_off + 2u + (uint32_t)name_sz != prlen) return -1;
+
+    /* 2. TPM2_NV_Read(0x01400001, size=8, offset=0) under TPM_ST_SESSIONS PWAP auth; validate exact 29-byte frame. */
+    for (int i = 0; i < 35; i++) tpm_cmd[i] = 0;
+    wr_be16(tpm_cmd + 0, 0x8002u);        /* TPM_ST_SESSIONS */
+    wr_be32(tpm_cmd + 2, 35u);
+    wr_be32(tpm_cmd + 6, 0x0000014Eu);    /* TPM_CC_NV_Read */
+    wr_be32(tpm_cmd + 10, 0x40000001u);   /* TPM_RH_OWNER */
+    wr_be32(tpm_cmd + 14, 0x01400001u);   /* CTR-BOOT NV index */
+    wr_be32(tpm_cmd + 18, 9u);            /* authSize */
+    wr_be32(tpm_cmd + 22, 0x40000009u);   /* TPM_RS_PW */
+    wr_be16(tpm_cmd + 31, 8u);            /* size = 8 */
+    wr_be16(tpm_cmd + 33, 0u);            /* offset = 0 */
+    uint32_t nv_rlen = 0;
+    int nv_rc = crb_xchg(tpm_cmd, 35u, tpm_rsp, 512u, &nv_rlen);
+    if (tpm_retire_buffers(CRB_DATA_BUF, CRB_DATA_LEN) != 1ULL) return -1;
+    if (nv_rc != 0 || nv_rlen != 29u) return -1;
+    uint16_t rtag = (uint16_t)(((uint16_t)tpm_rsp[0] << 8) | tpm_rsp[1]);
+    uint32_t rsize = rd_be32(tpm_rsp + 2);
+    uint32_t rcode = rd_be32(tpm_rsp + 6);
+    uint32_t param_sz = rd_be32(tpm_rsp + 10);
+    uint16_t buf_sz = (uint16_t)(((uint16_t)tpm_rsp[14] << 8) | tpm_rsp[15]);
+    uint16_t tr_nonce = (uint16_t)(((uint16_t)tpm_rsp[24] << 8) | tpm_rsp[25]);
+    uint16_t tr_hmac = (uint16_t)(((uint16_t)tpm_rsp[27] << 8) | tpm_rsp[28]);
+    if (rtag != 0x8002u || rsize != 29u || rcode != 0u || param_sz != 10u || buf_sz != 8u ||
+        tr_nonce != 0u || (tpm_rsp[26] & (uint8_t)~1u) != 0u || tr_hmac != 0u) return -1;
+    uint64_t nv_floor = 0;
+    for (int i = 0; i < 8; i++) nv_floor = (nv_floor << 8) | tpm_rsp[16 + i];
+    if (nv_floor > 0x7FFFFFFFFFFFFFFFULL) return -1; /* reject > INT64_MAX to prevent signed wrap */
+    *floor_out = nv_floor;
+    return 0;
+}
+
 void stage1_main(uint64_t media_phys) {
     paint_stack_guard();
     const BootMedia *bm = (const BootMedia *)(uintptr_t)media_phys;
@@ -281,31 +342,15 @@ void stage1_main(uint64_t media_phys) {
     }
 
     /* Step 3: Formal Root 3 release admission via compiled Alien leaf s1_ba_release_admit.
-     * In K11 (use_tpm_nv_floor == 1), the bare-metal guest itself reads CTR-BOOT (0x01400001) directly from
-     * live libtpms over CRB MMIO (0xFED40000), ignoring untrusted BootMedia floor_svn, and retires CRB immediately. */
+     * Unconditionally verifies & reads CTR-BOOT (0x01400001) over CRB MMIO (0xFED40000), ignoring untrusted
+     * BootMedia floor_svn and any reserved/flag fields so hostile media can never disable or lower the TPM floor. */
     for (int i = 0; i < 18; i++) wr_le64(admit_args + i * 8, (uint64_t)bm->release_admit_args[i]);
-    if (bm->use_tpm_nv_floor != 0u) {
-        for (int i = 0; i < 35; i++) tpm_cmd[i] = 0;
-        wr_be16(tpm_cmd + 0, 0x8002u);        /* TPM_ST_SESSIONS */
-        wr_be32(tpm_cmd + 2, 35u);
-        wr_be32(tpm_cmd + 6, 0x0000014Eu);    /* TPM_CC_NV_Read */
-        wr_be32(tpm_cmd + 10, 0x40000001u);   /* TPM_RH_OWNER */
-        wr_be32(tpm_cmd + 14, 0x01400001u);   /* CTR-BOOT NV index */
-        wr_be32(tpm_cmd + 18, 9u);            /* authSize */
-        wr_be32(tpm_cmd + 22, 0x40000009u);   /* TPM_RS_PW */
-        wr_be16(tpm_cmd + 31, 8u);            /* size = 8 */
-        wr_be16(tpm_cmd + 33, 0u);            /* offset = 0 */
-        uint32_t nv_rlen = 0;
-        int nv_rc = crb_xchg(tpm_cmd, 35u, tpm_rsp, 512u, &nv_rlen);
-        (void)tpm_retire_buffers(CRB_DATA_BUF, CRB_DATA_LEN);
-        if (nv_rc != 0 || nv_rlen < 24u || ((uint16_t)tpm_rsp[14] << 8 | tpm_rsp[15]) != 8u) {
-            fail_retire_and_report("BPK_KVM_STAGE1 status=NV_READ_FAIL\n");
-            return;
-        }
-        uint64_t nv_floor = 0;
-        for (int i = 0; i < 8; i++) nv_floor = (nv_floor << 8) | tpm_rsp[16 + i];
-        wr_le64(admit_args + 10 * 8, nv_floor);
+    uint64_t nv_floor = 0;
+    if (guest_read_tpm_nv_floor(tpm_cmd, tpm_rsp, &nv_floor) != 0) {
+        fail_retire_and_report("BPK_KVM_STAGE1 status=NV_READ_FAIL\n");
+        return;
     }
+    wr_le64(admit_args + 10 * 8, nv_floor);
     if (s1_ba_release_admit(admit_args, 144) != 1) {
         fail_retire_and_report("BPK_KVM_STAGE1 status=DENY_ROLLBACK\n");
         return;

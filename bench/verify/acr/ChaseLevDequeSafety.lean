@@ -14,8 +14,11 @@
      `xa-acr-cl-owner-empty-form`, `xa-acr-cl-push-ex-form`, `xa-acr-cl-pop-bottom-form`,
      `xa-acr-cl-pop-top-form`, `xa-acr-cl-drain-ovf-unlock-form`, `xa-acr-cl-steal-victim-form`.
    - `src/xa_acr_runtime_core.aln`: `rt_acr_wake_sleeping_peer`, `rt_acr_wake_sleeping_peer_io`,
-     `rt_acr_runq_dec_locked`, `rt_acr_try_steal`.
-   - `src/xa_acr_runtime_sched.aln`: `rt_acr_deliver_msg`, `rt_acr_worker_entry`,
+     `rt_acr_peer_runnext_locked` (`CL_TOP < CL_SPLIT` scan), `rt_acr_runq_dec_locked`,
+     `rt_acr_try_steal`.
+   - `src/xa_acr_runtime_sched.aln`: `rt_acr_deliver_msg` (both the napper-gated local fast
+     Chase-Lev path and locked delivery), `rt_acr_worker_entry` (split two-RMW napper-to-sleep
+     protocol, departing-prober rescue scan, and `ran == 0` consumed-wake pass-on),
      `rt_acr_park_wait_io`.
 
    What is proved:
@@ -36,11 +39,23 @@
       - Exact sequential deque linearizability (`reachable_linearizable`),
       - Owner fast-empty `cachedTop` soundness (`cachedTop_empty_sound`),
       - Winning thief CAS always claims an in-bounds live element (`thief_win_valid`).
-   3. `SplitDekkerWake`: genuine inductive transition-system proof over the publish-on-idle-sleeper
-      Dekker protocol (`DekStep` / `DekReach` / `DekInv`) between owner `CL_SPLIT` publication +
-      fence + `acr_idle_sleepers` check and idle sleeper registration + fence + `CL_SPLIT - CL_TOP`
-      probe (`dek_step_preserves_inv`, `dek_reachable_inv`, `dekker_no_lost_wakeup`,
-      `dekker_both_outcomes_reachable`, plus negative control `dekker_no_fence_loses_wakeup`).
+   3. `SplitDekkerWake`: two genuine inductive transition-system proofs covering both Chase-Lev
+      publication wakeup protocols:
+      (a) Unconditional publish-on-idle-sleeper paths (spawn local, locked delivery, drain-ovf,
+          `YIELD_PREEMPT` via `rt_acr_wake_sleeping_peer`): `DekStep` / `DekReach` / `DekInv`
+          (`dek_step_preserves_inv`, `dek_reachable_inv`, `dekker_no_lost_wakeup`,
+          `dekker_both_outcomes_reachable`, plus negative control `dekker_no_fence_loses_wakeup`).
+      (b) Napper-gated local fast Chase-Lev publication (`rt_acr_deliver_msg` local path and
+          `rt_acr_wake_sleeping_peer_io`) paired with split two-RMW napper-to-sleep entry,
+          departing-prober rescue (`napperLeaveToRun`), and `ran == 0` consumed-wake pass-on
+          (`idleDispatchPassOn`), all scanning `CL_TOP < CL_SPLIT` in `rt_acr_peer_runnext_locked`:
+          `NapperDekStep` / `NapperDekReach` / `NapperDekInv` (`napper_dek_step_preserves_inv`,
+          `napper_dek_reachable_inv`, `napper_dekker_no_lost_wakeup`,
+          `napper_dekker_zero_nappers_must_signal`, `napper_dekker_published_work_covered`,
+          `napper_dekker_all_paths_reachable`, plus mutated negative controls
+          `mut_napper_leave_without_cl_scan_strands_sleeper` and
+          `mut_idle_passon_without_cl_scan_strands_sleeper`, and `decide`-verified concrete
+          non-vacuity witnesses `wit_napper_dekker_*` / `wit_mut_napper_no_cl_scan_decide`).
    4. Mutated-transition negative controls starting from `Reachable` states proving non-vacuity:
       - `MutBatchCas2Step`: multi-element thief `cas(top, t, t+2)` breaks `listNodup`
         (`mut_batch_cas2_breaks_nodup`),
@@ -1225,6 +1240,804 @@ theorem dekker_no_fence_loses_wakeup :
   exact ⟨_, h5, by decide, rfl, rfl, rfl⟩
 
 -- ============================================================================
+-- Section 5b: Napper-Gated Local Chase-Lev Publication & Departing-Prober Rescue
+-- ============================================================================
+
+/-- Owner program counter for the napper-gated local Chase-Lev publication path
+    (`src/xa_acr_runtime_sched.aln:345-355` and `rt_acr_wake_sleeping_peer_io` at
+    `src/xa_acr_runtime_core.aln:2139-2144`). Models two separate acquire loads
+    after the StoreLoad `(fence)`: `acr_idle_nappers` first, then `acr_idle_sleepers`. -/
+inductive NapperOwnerPC where
+  | idle
+  | published
+  | readNappers (n : Nat)
+  | done
+  deriving DecidableEq, Repr
+
+/-- Tracked idle peer program counter (`src/xa_acr_runtime_sched.aln:1052-1110`):
+    models both a non-probing peer (`active -> enteringSleep`) and a probing napper
+    splitting sleep entry into two RMWs (`napping -> nappingAndSleeper -> enteringSleep`)
+    before executing `rt_acr_peer_runnext_locked` (`CL_TOP < CL_SPLIT` scan). -/
+inductive NapperSleeperPC where
+  | active
+  | napping
+  | nappingAndSleeper
+  | enteringSleep
+  | probed (seenLen : Nat)
+  | sleeping
+  | awake
+  deriving DecidableEq, Repr
+
+/-- Joint state of the napper-gated local Chase-Lev publisher, a tracked idle peer,
+    and arbitrary background nappers (`extraNappers`) and sleepers (`extraSleepers`). -/
+structure NapperDekState where
+  top : Nat
+  split : Nat
+  bot : Nat
+  extraNappers : Nat
+  extraSleepers : Nat
+  ownerPC : NapperOwnerPC
+  sleeperPC : NapperSleeperPC
+  wakeSignaled : Bool
+  deriving DecidableEq, Repr
+
+/-- Total `acr_idle_nappers` observed by `load-acq`. -/
+def NapperDekState.nappers (s : NapperDekState) : Nat :=
+  (match s.sleeperPC with
+   | .napping | .nappingAndSleeper => 1
+   | _ => 0) + s.extraNappers
+
+/-- Total `acr_idle_sleepers` observed by `load-acq`. -/
+def NapperDekState.sleepers (s : NapperDekState) : Nat :=
+  (match s.sleeperPC with
+   | .nappingAndSleeper | .enteringSleep | .probed _ | .sleeping => 1
+   | _ => 0) + s.extraSleepers
+
+/-- Initial state before the owner publishes work to `CL_SPLIT` and before the tracked
+    peer registers unbounded sleep (starting either active or already probing). -/
+def NapperDekInit (s : NapperDekState) : Prop :=
+  s.top = s.split ∧
+  s.split ≤ s.bot ∧
+  s.ownerPC = .idle ∧
+  (s.sleeperPC = .active ∨ s.sleeperPC = .napping) ∧
+  s.wakeSignaled = false
+
+/-- Atomic SC steps of the napper-gated local Chase-Lev publication & departing-prober
+    rescue protocol (`src/xa_acr_runtime_sched.aln:345-355`, `:1089-1097`, `:1360-1367`,
+    and `rt_acr_peer_runnext_locked` at `src/xa_acr_runtime_core.aln:2150-2162`). -/
+inductive NapperDekStep : NapperDekState → NapperDekState → Prop where
+  /-- Owner pushes an actor and publishes `CL_SPLIT := CL_BOT + 1` + `(fence)`. -/
+  | ownerPushAndPublish (s : NapperDekState) (h : s.ownerPC = .idle) :
+      NapperDekStep s { s with bot := s.bot + 1, split := s.bot + 1, ownerPC := .published }
+  /-- Owner publishes already-private items (`split < bot`) via `store-rel(CL_SPLIT, bot)` + `(fence)`. -/
+  | ownerPublishPending (s : NapperDekState) (h : s.ownerPC = .idle) (hpriv : s.split < s.bot) :
+      NapperDekStep s { s with split := s.bot, ownerPC := .published }
+  /-- Owner executes `load-acq(acr_idle_nappers)` after the StoreLoad `(fence)`. -/
+  | ownerReadNappers (s : NapperDekState) (h : s.ownerPC = .published) :
+      NapperDekStep s { s with ownerPC := .readNappers s.nappers }
+  /-- Owner executes `load-acq(acr_idle_sleepers)` and signals iff `nappers == 0 ∧ sleepers > 0`. -/
+  | ownerReadSleepers (s : NapperDekState) (n : Nat) (h : s.ownerPC = .readNappers n) :
+      NapperDekStep s { s with
+        ownerPC := .done
+        wakeSignaled := s.wakeSignaled || (decide (n = 0) && decide (0 < s.sleepers)) }
+  /-- Non-probing tracked peer executes `xadd(acr_idle_sleepers, +1)` + `(fence)`. -/
+  | sleeperActiveRegister (s : NapperDekState) (h : s.sleeperPC = .active) :
+      NapperDekStep s { s with sleeperPC := .enteringSleep }
+  /-- Probing tracked peer RMW 1 (`sched.aln:1052-1054`): `xadd(acr_idle_sleepers, +1)` + `(fence)`
+      while still counted in `acr_idle_nappers` (counted in BOTH `nappers` and `sleepers`). -/
+  | sleeperNapperIncSleepers (s : NapperDekState) (h : s.sleeperPC = .napping) :
+      NapperDekStep s { s with sleeperPC := .nappingAndSleeper }
+  /-- Probing tracked peer RMW 2 (`sched.aln:1093-1096`): `set! probing 0; xadd(acr_idle_nappers, -1)`
+      before calling `rt_acr_peer_runnext_locked`. -/
+  | sleeperNapperDecNappers (s : NapperDekState) (h : s.sleeperPC = .nappingAndSleeper) :
+      NapperDekStep s { s with sleeperPC := .enteringSleep }
+  /-- Tracked peer calls `rt_acr_peer_runnext_locked`: `(fence)` + `load-acq(CL_TOP) < load-acq(CL_SPLIT)`. -/
+  | sleeperProbeCl (s : NapperDekState) (h : s.sleeperPC = .enteringSleep) :
+      NapperDekStep s { s with sleeperPC := .probed (s.split - s.top) }
+  /-- Tracked peer commits to unbounded `futex_wait` ONLY when the deque probe is empty (`seenLen = 0`). -/
+  | sleeperCommitSleep (s : NapperDekState) (h : s.sleeperPC = .probed 0) :
+      NapperDekStep s { s with sleeperPC := .sleeping }
+  /-- Tracked peer aborts unbounded sleep on non-empty public deque (`seenLen > 0`), setting `watch = 1`
+      and re-entering `acr_idle_nappers` (`sched.aln:1097-1106`). -/
+  | sleeperAbortToWatch (s : NapperDekState) (k : Nat) (h : s.sleeperPC = .probed (k + 1)) :
+      NapperDekStep s { s with sleeperPC := .napping }
+  /-- Tracked probing peer steals/dispatches an actor (`sched.aln:1360-1367`), decrementing `nappers`,
+      fencing, scanning `CL_TOP < CL_SPLIT`, and signaling a sleeper if it was the last napper. -/
+  | sleeperNapperLeaveToRun (s : NapperDekState) (h : s.sleeperPC = .napping) :
+      NapperDekStep s { s with
+        sleeperPC := .awake
+        wakeSignaled := s.wakeSignaled ||
+          (decide (s.nappers = 1) && decide (0 < s.sleepers) && decide (s.top < s.split)) }
+  /-- Tracked sleeper wakes on `rt_acr_signal_sleeping_peer` (`wakeSignaled = true`). -/
+  | sleeperWake (s : NapperDekState) (h : s.sleeperPC = .sleeping) (hsig : s.wakeSignaled = true) :
+      NapperDekStep s { s with sleeperPC := .awake }
+  /-- Another peer worker enters bounded nap probing (`xadd(acr_idle_nappers, +1)`). -/
+  | napperJoin (s : NapperDekState) :
+      NapperDekStep s { s with extraNappers := s.extraNappers + 1 }
+  /-- Departing probing peer leaves nap to run an actor (`sched.aln:1360-1367`, `probing != 0`):
+      decrements `acr_idle_nappers`, fences, scans `CL_TOP < CL_SPLIT` in `rt_acr_peer_runnext_locked`,
+      and signals a sleeper when it was the last napper (`s.nappers = 1`) with `sleepers > 0`
+      and a non-empty public Chase-Lev deque. -/
+  | napperLeaveToRun (s : NapperDekState) (hn : 0 < s.extraNappers) :
+      NapperDekStep s { s with
+        extraNappers := s.extraNappers - 1
+        wakeSignaled := s.wakeSignaled ||
+          (decide (s.nappers = 1) && decide (0 < s.sleepers) && decide (s.top < s.split)) }
+  /-- Non-probing worker dispatching from idle (`sched.aln:1360-1367`, `ran == 0 && probing == 0`):
+      consumes a rescue wake to run its own timer/I/O actor, reads `acr_idle_nappers`, fences,
+      scans `CL_TOP < CL_SPLIT` in `rt_acr_peer_runnext_locked`, and passes on the wake when
+      `nappers == 0 ∧ sleepers > 0 ∧ CL_TOP < CL_SPLIT`. -/
+  | idleDispatchPassOn (s : NapperDekState) (hsig : s.wakeSignaled = true) :
+      NapperDekStep s { s with
+        wakeSignaled :=
+          decide (s.nappers = 0) && decide (0 < s.sleepers) && decide (s.top < s.split) }
+  /-- Background probing peer transitions to unbounded sleep (`sched.aln:1052-1097`): registers
+      sleeper before leaving `probing`, fences, scans `CL_TOP < CL_SPLIT`, and commits to
+      unbounded sleep ONLY when the peer public Chase-Lev deque probe is empty (`top = split`). -/
+  | napperLeaveToSleep (s : NapperDekState) (hn : 0 < s.extraNappers) (hempty : s.top = s.split) :
+      NapperDekStep s { s with
+        extraNappers := s.extraNappers - 1
+        extraSleepers := s.extraSleepers + 1 }
+  /-- Another peer worker enters unbounded sleep. -/
+  | extraSleeperJoin (s : NapperDekState) :
+      NapperDekStep s { s with extraSleepers := s.extraSleepers + 1 }
+  /-- Another peer worker leaves unbounded sleep. -/
+  | extraSleeperLeave (s : NapperDekState) (hs : 0 < s.extraSleepers) :
+      NapperDekStep s { s with extraSleepers := s.extraSleepers - 1 }
+
+inductive NapperDekReach : NapperDekState → Prop where
+  | init {s : NapperDekState} : NapperDekInit s → NapperDekReach s
+  | step {s s' : NapperDekState} : NapperDekReach s → NapperDekStep s s' → NapperDekReach s'
+
+/-- Master inductive invariant of the napper-gated local Chase-Lev publication & departing-prober
+    rescue protocol. -/
+structure NapperDekInv (s : NapperDekState) : Prop where
+  top_le_split : s.top ≤ s.split
+  split_le_bot : s.split ≤ s.bot
+  pub_vis : s.ownerPC ≠ .idle → s.top < s.split
+  zero_probe_safe :
+    (s.sleeperPC = .probed 0 ∨ s.sleeperPC = .sleeping) →
+    (s.ownerPC = .idle ∨
+     s.ownerPC = .published ∨
+     s.ownerPC = .readNappers 0 ∨
+     s.wakeSignaled = true ∨
+     0 < s.nappers)
+
+theorem napper_dek_init_inv {s : NapperDekState} (hi : NapperDekInit s) : NapperDekInv s := by
+  obtain ⟨h1, h2, ho, hs, _⟩ := hi
+  refine ⟨by omega, h2, ?_, ?_⟩
+  · intro hne; exact absurd ho hne
+  · intro hbad
+    rcases hs with hact | hnap
+    · rcases hbad with h | h <;> rw [hact] at h <;> cases h
+    · rcases hbad with h | h <;> rw [hnap] at h <;> cases h
+
+theorem napper_dek_step_preserves_inv {s s' : NapperDekState}
+    (hinv : NapperDekInv s) (hst : NapperDekStep s s') : NapperDekInv s' := by
+  cases hst with
+  | ownerPushAndPublish h =>
+    have h1 := hinv.top_le_split
+    have h2 := hinv.split_le_bot
+    refine ⟨by dsimp only; omega, Nat.le_refl _, ?_, ?_⟩
+    · intro _; dsimp only; omega
+    · intro _; exact Or.inr (Or.inl rfl)
+  | ownerPublishPending h hpriv =>
+    have h1 := hinv.top_le_split
+    refine ⟨by dsimp only; omega, Nat.le_refl _, ?_, ?_⟩
+    · intro _; dsimp only; omega
+    · intro _; exact Or.inr (Or.inl rfl)
+  | ownerReadNappers h =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, ?_, ?_⟩
+    · intro _; exact hinv.pub_vis (by rw [h]; intro hc; cases hc)
+    · intro _
+      dsimp only
+      cases hn : s.nappers with
+      | zero => exact Or.inr (Or.inr (Or.inl rfl))
+      | succ k => exact Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers] at hn ⊢; omega))))
+  | ownerReadSleepers n h =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, ?_, ?_⟩
+    · intro _; exact hinv.pub_vis (by rw [h]; intro hc; cases hc)
+    · intro hbad
+      dsimp only at hbad ⊢
+      have hsafe := hinv.zero_probe_safe hbad
+      rcases hsafe with hi | hp | hr0 | hsig | hnap
+      · rw [h] at hi; cases hi
+      · rw [h] at hp; cases hp
+      · rw [h] at hr0
+        injection hr0 with hn0
+        subst hn0
+        have hsl : 0 < s.sleepers := by
+          rcases hbad with hs | hs <;> simp [NapperDekState.sleepers, hs] <;> omega
+        have hd1 : decide (0 = 0) = true := rfl
+        have hd2 : decide (0 < s.sleepers) = true := decide_eq_true hsl
+        rw [hd1, hd2]
+        exact Or.inr (Or.inr (Or.inr (Or.inl (by simp))))
+      · rw [hsig]
+        exact Or.inr (Or.inr (Or.inr (Or.inl (by simp))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr hnap)))
+  | sleeperActiveRegister h =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
+    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
+  | sleeperNapperIncSleepers h =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
+    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
+  | sleeperNapperDecNappers h =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
+    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
+  | sleeperProbeCl h =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
+    intro hbad
+    dsimp only at hbad ⊢
+    rcases hbad with hzero | hbad2
+    · injection hzero with hdiff
+      cases ho : s.ownerPC with
+      | idle => exact Or.inl rfl
+      | published =>
+        have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
+        omega
+      | readNappers m =>
+        have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
+        omega
+      | done =>
+        have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
+        omega
+    · cases hbad2
+  | sleeperCommitSleep h =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
+    intro _
+    have hsafe := hinv.zero_probe_safe (Or.inl h)
+    simpa [NapperDekState.nappers, h] using hsafe
+  | sleeperAbortToWatch k h =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
+    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
+  | sleeperNapperLeaveToRun h =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
+    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
+  | sleeperWake h hsig =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
+    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
+  | napperJoin =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
+    intro _
+    exact Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers]; omega))))
+  | napperLeaveToRun hn =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
+    intro hbad
+    dsimp only at hbad ⊢
+    have hsafe := hinv.zero_probe_safe hbad
+    rcases hsafe with hi | hp | hr0 | hsig | hnap
+    · exact Or.inl hi
+    · exact Or.inr (Or.inl hp)
+    · exact Or.inr (Or.inr (Or.inl hr0))
+    · rw [hsig]; exact Or.inr (Or.inr (Or.inr (Or.inl (by simp))))
+    · have hnap_eq : s.nappers = s.extraNappers := by
+        rcases hbad with hs | hs <;> simp [NapperDekState.nappers, hs]
+      cases hne : s.ownerPC with
+      | idle => exact Or.inl rfl
+      | published => exact Or.inr (Or.inl rfl)
+      | readNappers m =>
+        by_cases h1 : s.extraNappers = 1
+        · have hsl : 0 < s.sleepers := by
+            rcases hbad with hs | hs <;> simp [NapperDekState.sleepers, hs] <;> omega
+          have hpub : s.top < s.split := hinv.pub_vis (by rw [hne]; intro hc; cases hc)
+          have hd1 : decide (s.nappers = 1) = true := decide_eq_true (by omega)
+          have hd2 : decide (0 < s.sleepers) = true := decide_eq_true hsl
+          have hd3 : decide (s.top < s.split) = true := decide_eq_true hpub
+          rw [hd1, hd2, hd3]
+          exact Or.inr (Or.inr (Or.inr (Or.inl (by simp))))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers]; omega))))
+      | done =>
+        by_cases h1 : s.extraNappers = 1
+        · have hsl : 0 < s.sleepers := by
+            rcases hbad with hs | hs <;> simp [NapperDekState.sleepers, hs] <;> omega
+          have hpub : s.top < s.split := hinv.pub_vis (by rw [hne]; intro hc; cases hc)
+          have hd1 : decide (s.nappers = 1) = true := decide_eq_true (by omega)
+          have hd2 : decide (0 < s.sleepers) = true := decide_eq_true hsl
+          have hd3 : decide (s.top < s.split) = true := decide_eq_true hpub
+          rw [hd1, hd2, hd3]
+          exact Or.inr (Or.inr (Or.inr (Or.inl (by simp))))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers]; omega))))
+  | idleDispatchPassOn hsig =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
+    intro hbad
+    dsimp only at hbad ⊢
+    cases ho : s.ownerPC with
+    | idle => exact Or.inl rfl
+    | published => exact Or.inr (Or.inl rfl)
+    | readNappers m =>
+      have hpub : s.top < s.split := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
+      have hsl : 0 < s.sleepers := by
+        rcases hbad with hs | hs <;> simp [NapperDekState.sleepers, hs] <;> omega
+      cases hnap : s.nappers with
+      | zero =>
+        have hd2 : decide (0 < s.sleepers) = true := decide_eq_true hsl
+        have hd3 : decide (s.top < s.split) = true := decide_eq_true hpub
+        rw [hd2, hd3]
+        exact Or.inr (Or.inr (Or.inr (Or.inl rfl)))
+      | succ k =>
+        exact Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers] at hnap ⊢; omega))))
+    | done =>
+      have hpub : s.top < s.split := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
+      have hsl : 0 < s.sleepers := by
+        rcases hbad with hs | hs <;> simp [NapperDekState.sleepers, hs] <;> omega
+      cases hnap : s.nappers with
+      | zero =>
+        have hd2 : decide (0 < s.sleepers) = true := decide_eq_true hsl
+        have hd3 : decide (s.top < s.split) = true := decide_eq_true hpub
+        rw [hd2, hd3]
+        exact Or.inr (Or.inr (Or.inr (Or.inl rfl)))
+      | succ k =>
+        exact Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers] at hnap ⊢; omega))))
+  | napperLeaveToSleep hn hempty =>
+    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
+    intro _
+    cases ho : s.ownerPC with
+    | idle => exact Or.inl rfl
+    | published =>
+      have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
+      omega
+    | readNappers m =>
+      have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
+      omega
+    | done =>
+      have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
+      omega
+  | extraSleeperJoin =>
+    exact ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, hinv.zero_probe_safe⟩
+  | extraSleeperLeave hs =>
+    exact ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, hinv.zero_probe_safe⟩
+
+theorem napper_dek_reachable_inv {s : NapperDekState} (hr : NapperDekReach s) : NapperDekInv s := by
+  induction hr with
+  | init hi => exact napper_dek_init_inv hi
+  | step _ hst ih => exact napper_dek_step_preserves_inv ih hst
+
+/-- **Napper-gated Chase-Lev Dekker liveness (genuine transition-system theorem)**:
+    in every reachable interleaving of `NapperDekStep`, whenever the owner finished publishing
+    Chase-Lev work (`ownerPC = .done`) and the tracked peer committed to unbounded sleep
+    (`sleeperPC = .sleeping`), either a wake has already been signaled (`wakeSignaled = true`)
+    or an active bounded napper remains (`0 < s.nappers`) to probe or rescue on departure. -/
+theorem napper_dekker_no_lost_wakeup {s : NapperDekState} (hr : NapperDekReach s)
+    (ho : s.ownerPC = .done) (hs : s.sleeperPC = .sleeping) :
+    s.wakeSignaled = true ∨ 0 < s.nappers := by
+  have hsafe := (napper_dek_reachable_inv hr).zero_probe_safe (Or.inr hs)
+  rcases hsafe with h1 | h2 | h3 | h4 | h5
+  · rw [ho] at h1; cases h1
+  · rw [ho] at h2; cases h2
+  · rw [ho] at h3; cases h3
+  · exact Or.inl h4
+  · exact Or.inr h5
+
+/-- **No stranded sleeper at `nappers = 0`**: when the last napper has departed (`s.nappers = 0`),
+    every reachable terminal state with published Chase-Lev work and a sleeping peer MUST satisfy
+    `wakeSignaled = true`. -/
+theorem napper_dekker_zero_nappers_must_signal {s : NapperDekState} (hr : NapperDekReach s)
+    (ho : s.ownerPC = .done) (hs : s.sleeperPC = .sleeping) (hn : s.nappers = 0) :
+    s.wakeSignaled = true := by
+  rcases napper_dekker_no_lost_wakeup hr ho hs with hsig | hpos
+  · exact hsig
+  · omega
+
+/-- Every reachable terminal state (`ownerPC = .done`, `sleeperPC = .sleeping`) has visible
+    published Chase-Lev work (`top < split`) covered by either a signal or an active napper. -/
+theorem napper_dekker_published_work_covered {s : NapperDekState} (hr : NapperDekReach s)
+    (ho : s.ownerPC = .done) (hs : s.sleeperPC = .sleeping) :
+    s.top < s.split ∧ (s.wakeSignaled = true ∨ 0 < s.nappers) := by
+  have hinv := napper_dek_reachable_inv hr
+  exact ⟨hinv.pub_vis (by rw [ho]; intro hc; cases hc), napper_dekker_no_lost_wakeup hr ho hs⟩
+
+/-- Explicit mutated negative control modeling removal of the `CL_TOP < CL_SPLIT` clause from
+    `rt_acr_peer_runnext_locked` (`src/xa_acr_runtime_core.aln:2159-2160`): departing probers
+    (`napperLeaveWithoutClScan`) and `ran == 0` pass-on dispatchers (`idleDispatchWithoutClScan`)
+    observe no peer work on the public Chase-Lev deque and fail to signal sleeping peers. -/
+inductive MutNapperNoClScanStep : NapperDekState → NapperDekState → Prop where
+  | normal {s s' : NapperDekState} : NapperDekStep s s' → MutNapperNoClScanStep s s'
+  | napperLeaveWithoutClScan (s : NapperDekState) (hn : 0 < s.extraNappers) :
+      MutNapperNoClScanStep s { s with extraNappers := s.extraNappers - 1 }
+  | idleDispatchWithoutClScan (s : NapperDekState) (hsig : s.wakeSignaled = true) :
+      MutNapperNoClScanStep s { s with wakeSignaled := false }
+
+inductive MutNapperNoClScanReach : NapperDekState → Prop where
+  | init {s : NapperDekState} : NapperDekInit s → MutNapperNoClScanReach s
+  | step {s s' : NapperDekState} :
+      MutNapperNoClScanReach s → MutNapperNoClScanStep s s' → MutNapperNoClScanReach s'
+
+/-- Negative control 1 (`napperLeaveWithoutClScan`): removing the `CL_TOP < CL_SPLIT` clause
+    from `rt_acr_peer_runnext_locked` strands a sleeping peer (`sleeperPC = .sleeping`,
+    `nappers = 0`, `wakeSignaled = false`) behind a published Chase-Lev item (`top < split`). -/
+theorem mut_napper_leave_without_cl_scan_strands_sleeper :
+    ∃ s, MutNapperNoClScanReach s ∧ s.top < s.split ∧ s.ownerPC = .done ∧
+      s.sleeperPC = .sleeping ∧ s.nappers = 0 ∧ s.wakeSignaled = false := by
+  let s0 : NapperDekState := ⟨0, 0, 0, 1, 0, .idle, .active, false⟩
+  have h0 : MutNapperNoClScanReach s0 :=
+    MutNapperNoClScanReach.init ⟨rfl, Nat.le_refl 0, rfl, Or.inl rfl, rfl⟩
+  have h1 : MutNapperNoClScanReach ⟨0, 0, 0, 1, 0, .idle, .enteringSleep, false⟩ :=
+    MutNapperNoClScanReach.step h0 (MutNapperNoClScanStep.normal (NapperDekStep.sleeperActiveRegister s0 rfl))
+  have h2 : MutNapperNoClScanReach ⟨0, 0, 0, 1, 0, .idle, .probed 0, false⟩ :=
+    MutNapperNoClScanReach.step h1 (MutNapperNoClScanStep.normal (NapperDekStep.sleeperProbeCl _ rfl))
+  have h3 : MutNapperNoClScanReach ⟨0, 0, 0, 1, 0, .idle, .sleeping, false⟩ :=
+    MutNapperNoClScanReach.step h2 (MutNapperNoClScanStep.normal (NapperDekStep.sleeperCommitSleep _ rfl))
+  have h4 : MutNapperNoClScanReach ⟨0, 1, 1, 1, 0, .published, .sleeping, false⟩ :=
+    MutNapperNoClScanReach.step h3 (MutNapperNoClScanStep.normal (NapperDekStep.ownerPushAndPublish _ rfl))
+  have h5 : MutNapperNoClScanReach ⟨0, 1, 1, 1, 0, .readNappers 1, .sleeping, false⟩ :=
+    MutNapperNoClScanReach.step h4 (MutNapperNoClScanStep.normal (NapperDekStep.ownerReadNappers _ rfl))
+  have h6 : MutNapperNoClScanReach ⟨0, 1, 1, 1, 0, .done, .sleeping, false⟩ :=
+    MutNapperNoClScanReach.step h5 (MutNapperNoClScanStep.normal (NapperDekStep.ownerReadSleepers _ 1 rfl))
+  have h7 : MutNapperNoClScanReach ⟨0, 1, 1, 0, 0, .done, .sleeping, false⟩ :=
+    MutNapperNoClScanReach.step h6 (MutNapperNoClScanStep.napperLeaveWithoutClScan _ (by decide))
+  exact ⟨_, h7, by decide, rfl, rfl, rfl, rfl⟩
+
+/-- Negative control 2 (`idleDispatchWithoutClScan`): omitting `CL_TOP < CL_SPLIT` on the
+    non-probing `ran == 0` pass-on path allows a woken peer running its own timer/I/O actor to
+    consume the rescue wake and strand a remaining sleeping peer behind a published Chase-Lev item. -/
+theorem mut_idle_passon_without_cl_scan_strands_sleeper :
+    ∃ s, MutNapperNoClScanReach s ∧ s.top < s.split ∧ s.ownerPC = .done ∧
+      s.sleeperPC = .sleeping ∧ s.nappers = 0 ∧ s.wakeSignaled = false := by
+  let s0 : NapperDekState := ⟨0, 0, 0, 0, 0, .idle, .active, false⟩
+  have h0 : MutNapperNoClScanReach s0 :=
+    MutNapperNoClScanReach.init ⟨rfl, Nat.le_refl 0, rfl, Or.inl rfl, rfl⟩
+  have h1 : MutNapperNoClScanReach ⟨0, 0, 0, 0, 0, .idle, .enteringSleep, false⟩ :=
+    MutNapperNoClScanReach.step h0 (MutNapperNoClScanStep.normal (NapperDekStep.sleeperActiveRegister s0 rfl))
+  have h2 : MutNapperNoClScanReach ⟨0, 0, 0, 0, 0, .idle, .probed 0, false⟩ :=
+    MutNapperNoClScanReach.step h1 (MutNapperNoClScanStep.normal (NapperDekStep.sleeperProbeCl _ rfl))
+  have h3 : MutNapperNoClScanReach ⟨0, 0, 0, 0, 0, .idle, .sleeping, false⟩ :=
+    MutNapperNoClScanReach.step h2 (MutNapperNoClScanStep.normal (NapperDekStep.sleeperCommitSleep _ rfl))
+  have h4 : MutNapperNoClScanReach ⟨0, 1, 1, 0, 0, .published, .sleeping, false⟩ :=
+    MutNapperNoClScanReach.step h3 (MutNapperNoClScanStep.normal (NapperDekStep.ownerPushAndPublish _ rfl))
+  have h5 : MutNapperNoClScanReach ⟨0, 1, 1, 0, 0, .readNappers 0, .sleeping, false⟩ :=
+    MutNapperNoClScanReach.step h4 (MutNapperNoClScanStep.normal (NapperDekStep.ownerReadNappers _ rfl))
+  have h6 : MutNapperNoClScanReach ⟨0, 1, 1, 0, 0, .done, .sleeping, true⟩ :=
+    MutNapperNoClScanReach.step h5 (MutNapperNoClScanStep.normal (NapperDekStep.ownerReadSleepers _ 0 rfl))
+  have h7 : MutNapperNoClScanReach ⟨0, 1, 1, 0, 0, .done, .sleeping, false⟩ :=
+    MutNapperNoClScanReach.step h6 (MutNapperNoClScanStep.idleDispatchWithoutClScan _ rfl)
+  exact ⟨_, h7, by decide, rfl, rfl, rfl, rfl⟩
+
+/-- Executable operation tags for `decide`-checked concrete traces of both the live protocol
+    (`withClScan = true`) and the mutated negative control (`withClScan = false`). -/
+inductive NapperOp where
+  | opPushPub
+  | opPubPend
+  | opOwnerReadNappers
+  | opOwnerReadSleepers
+  | opActiveReg
+  | opNapperIncSl
+  | opNapperDecNap
+  | opProbeCl
+  | opCommitSleep
+  | opAbortWatch
+  | opTrackedNapperRun
+  | opWake
+  | opNapperJoin
+  | opNapperRun
+  | opIdlePassOn
+  | opNapperSleep
+  | opExtraSlJoin
+  | opExtraSlLeave
+  deriving DecidableEq, Repr
+
+/-- Computable single-step interpreter for `NapperDekStep` (`withClScan = true`) and
+    `MutNapperNoClScanStep` (`withClScan = false`). -/
+def execNapperOp (withClScan : Bool) (s : NapperDekState) : NapperOp → Option NapperDekState
+  | .opPushPub =>
+    if s.ownerPC = .idle then
+      Option.some { s with bot := s.bot + 1, split := s.bot + 1, ownerPC := .published }
+    else Option.none
+  | .opPubPend =>
+    if s.ownerPC = .idle ∧ s.split < s.bot then
+      Option.some { s with split := s.bot, ownerPC := .published }
+    else Option.none
+  | .opOwnerReadNappers =>
+    if s.ownerPC = .published then
+      Option.some { s with ownerPC := .readNappers s.nappers }
+    else Option.none
+  | .opOwnerReadSleepers =>
+    match s.ownerPC with
+    | .readNappers n =>
+      Option.some { s with
+        ownerPC := .done
+        wakeSignaled := s.wakeSignaled || (decide (n = 0) && decide (0 < s.sleepers)) }
+    | _ => Option.none
+  | .opActiveReg =>
+    if s.sleeperPC = .active then
+      Option.some { s with sleeperPC := .enteringSleep }
+    else Option.none
+  | .opNapperIncSl =>
+    if s.sleeperPC = .napping then
+      Option.some { s with sleeperPC := .nappingAndSleeper }
+    else Option.none
+  | .opNapperDecNap =>
+    if s.sleeperPC = .nappingAndSleeper then
+      Option.some { s with sleeperPC := .enteringSleep }
+    else Option.none
+  | .opProbeCl =>
+    if s.sleeperPC = .enteringSleep then
+      Option.some { s with sleeperPC := .probed (s.split - s.top) }
+    else Option.none
+  | .opCommitSleep =>
+    if s.sleeperPC = .probed 0 then
+      Option.some { s with sleeperPC := .sleeping }
+    else Option.none
+  | .opAbortWatch =>
+    match s.sleeperPC with
+    | .probed (_ + 1) => Option.some { s with sleeperPC := .napping }
+    | _ => Option.none
+  | .opTrackedNapperRun =>
+    if s.sleeperPC = .napping then
+      Option.some { s with
+        sleeperPC := .awake
+        wakeSignaled := s.wakeSignaled ||
+          (decide (s.nappers = 1) && decide (0 < s.sleepers) && decide (s.top < s.split)) }
+    else Option.none
+  | .opWake =>
+    if s.sleeperPC = .sleeping ∧ s.wakeSignaled = true then
+      Option.some { s with sleeperPC := .awake }
+    else Option.none
+  | .opNapperJoin =>
+    Option.some { s with extraNappers := s.extraNappers + 1 }
+  | .opNapperRun =>
+    if 0 < s.extraNappers then
+      if withClScan then
+        Option.some { s with
+          extraNappers := s.extraNappers - 1
+          wakeSignaled := s.wakeSignaled ||
+            (decide (s.nappers = 1) && decide (0 < s.sleepers) && decide (s.top < s.split)) }
+      else
+        Option.some { s with extraNappers := s.extraNappers - 1 }
+    else Option.none
+  | .opIdlePassOn =>
+    if s.wakeSignaled = true then
+      if withClScan then
+        Option.some { s with
+          wakeSignaled :=
+            decide (s.nappers = 0) && decide (0 < s.sleepers) && decide (s.top < s.split) }
+      else
+        Option.some { s with wakeSignaled := false }
+    else Option.none
+  | .opNapperSleep =>
+    if 0 < s.extraNappers ∧ s.top = s.split then
+      Option.some { s with extraNappers := s.extraNappers - 1, extraSleepers := s.extraSleepers + 1 }
+    else Option.none
+  | .opExtraSlJoin =>
+    Option.some { s with extraSleepers := s.extraSleepers + 1 }
+  | .opExtraSlLeave =>
+    if 0 < s.extraSleepers then
+      Option.some { s with extraSleepers := s.extraSleepers - 1 }
+    else Option.none
+
+/-- Multi-step trace evaluator for concrete `decide` witnesses. -/
+def execNapperTrace (withClScan : Bool) : NapperDekState → List NapperOp → Option NapperDekState
+  | s, [] => Option.some s
+  | s, op :: ops =>
+    match execNapperOp withClScan s op with
+    | Option.none => Option.none
+    | Option.some s' => execNapperTrace withClScan s' ops
+
+theorem execNapperOp_true_sound {s s' : NapperDekState} {op : NapperOp}
+    (h : execNapperOp true s op = Option.some s') : NapperDekStep s s' := by
+  cases op with
+  | opPushPub =>
+    simp only [execNapperOp] at h
+    split at h
+    · injection h with hs; subst hs; exact NapperDekStep.ownerPushAndPublish s ‹_›
+    · cases h
+  | opPubPend =>
+    simp only [execNapperOp] at h
+    split at h
+    · rename_i hcond
+      injection h with hs; subst hs; exact NapperDekStep.ownerPublishPending s hcond.1 hcond.2
+    · cases h
+  | opOwnerReadNappers =>
+    simp only [execNapperOp] at h
+    split at h
+    · injection h with hs; subst hs; exact NapperDekStep.ownerReadNappers s ‹_›
+    · cases h
+  | opOwnerReadSleepers =>
+    simp only [execNapperOp] at h
+    cases ho : s.ownerPC <;> simp [ho] at h
+    subst h; exact NapperDekStep.ownerReadSleepers s _ ho
+  | opActiveReg =>
+    simp only [execNapperOp] at h
+    split at h
+    · injection h with hs; subst hs; exact NapperDekStep.sleeperActiveRegister s ‹_›
+    · cases h
+  | opNapperIncSl =>
+    simp only [execNapperOp] at h
+    split at h
+    · injection h with hs; subst hs; exact NapperDekStep.sleeperNapperIncSleepers s ‹_›
+    · cases h
+  | opNapperDecNap =>
+    simp only [execNapperOp] at h
+    split at h
+    · injection h with hs; subst hs; exact NapperDekStep.sleeperNapperDecNappers s ‹_›
+    · cases h
+  | opProbeCl =>
+    simp only [execNapperOp] at h
+    split at h
+    · injection h with hs; subst hs; exact NapperDekStep.sleeperProbeCl s ‹_›
+    · cases h
+  | opCommitSleep =>
+    simp only [execNapperOp] at h
+    split at h
+    · injection h with hs; subst hs; exact NapperDekStep.sleeperCommitSleep s ‹_›
+    · cases h
+  | opAbortWatch =>
+    simp only [execNapperOp] at h
+    cases hs : s.sleeperPC with
+    | probed m =>
+      cases m with
+      | zero => simp [hs] at h
+      | succ k => simp [hs] at h; subst h; exact NapperDekStep.sleeperAbortToWatch s k hs
+    | _ => simp [hs] at h
+  | opTrackedNapperRun =>
+    simp only [execNapperOp] at h
+    split at h
+    · injection h with hs; subst hs; exact NapperDekStep.sleeperNapperLeaveToRun s ‹_›
+    · cases h
+  | opWake =>
+    simp only [execNapperOp] at h
+    split at h
+    · rename_i hcond
+      injection h with hs; subst hs; exact NapperDekStep.sleeperWake s hcond.1 hcond.2
+    · cases h
+  | opNapperJoin =>
+    simp only [execNapperOp] at h; injection h with hs; subst hs; exact NapperDekStep.napperJoin s
+  | opNapperRun =>
+    simp only [execNapperOp, ↓reduceIte] at h
+    split at h
+    · injection h with hs; subst hs; exact NapperDekStep.napperLeaveToRun s ‹_›
+    · cases h
+  | opIdlePassOn =>
+    simp only [execNapperOp, ↓reduceIte] at h
+    split at h
+    · injection h with hs; subst hs; exact NapperDekStep.idleDispatchPassOn s ‹_›
+    · cases h
+  | opNapperSleep =>
+    simp only [execNapperOp] at h
+    split at h
+    · rename_i hcond
+      injection h with hs; subst hs; exact NapperDekStep.napperLeaveToSleep s hcond.1 hcond.2
+    · cases h
+  | opExtraSlJoin =>
+    simp only [execNapperOp] at h; injection h with hs; subst hs; exact NapperDekStep.extraSleeperJoin s
+  | opExtraSlLeave =>
+    simp only [execNapperOp] at h
+    split at h
+    · injection h with hs; subst hs; exact NapperDekStep.extraSleeperLeave s ‹_›
+    · cases h
+
+theorem execNapperOp_false_sound {s s' : NapperDekState} {op : NapperOp}
+    (h : execNapperOp false s op = Option.some s') : MutNapperNoClScanStep s s' := by
+  cases op with
+  | opNapperRun =>
+    simp only [execNapperOp, Bool.false_eq_true, ↓reduceIte] at h
+    split at h
+    · injection h with hs; subst hs; exact MutNapperNoClScanStep.napperLeaveWithoutClScan s ‹_›
+    · cases h
+  | opIdlePassOn =>
+    simp only [execNapperOp, Bool.false_eq_true, ↓reduceIte] at h
+    split at h
+    · injection h with hs; subst hs; exact MutNapperNoClScanStep.idleDispatchWithoutClScan s ‹_›
+    · cases h
+  | opPushPub => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opPushPub) h)
+  | opPubPend => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opPubPend) h)
+  | opOwnerReadNappers => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opOwnerReadNappers) h)
+  | opOwnerReadSleepers => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opOwnerReadSleepers) h)
+  | opActiveReg => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opActiveReg) h)
+  | opNapperIncSl => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opNapperIncSl) h)
+  | opNapperDecNap => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opNapperDecNap) h)
+  | opProbeCl => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opProbeCl) h)
+  | opCommitSleep => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opCommitSleep) h)
+  | opAbortWatch => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opAbortWatch) h)
+  | opTrackedNapperRun => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opTrackedNapperRun) h)
+  | opWake => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opWake) h)
+  | opNapperJoin => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opNapperJoin) h)
+  | opNapperSleep => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opNapperSleep) h)
+  | opExtraSlJoin => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opExtraSlJoin) h)
+  | opExtraSlLeave => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opExtraSlLeave) h)
+
+theorem execNapperTrace_true_sound {s s' : NapperDekState} {ops : List NapperOp}
+    (hr : NapperDekReach s) (h : execNapperTrace true s ops = Option.some s') :
+    NapperDekReach s' := by
+  induction ops generalizing s with
+  | nil =>
+    simp only [execNapperTrace] at h; injection h with hs; subst hs; exact hr
+  | cons op rest ih =>
+    simp only [execNapperTrace] at h
+    cases hop : execNapperOp true s op with
+    | none => simp [hop] at h
+    | some sm =>
+      simp [hop] at h
+      exact ih (NapperDekReach.step hr (execNapperOp_true_sound hop)) h
+
+theorem execNapperTrace_false_sound {s s' : NapperDekState} {ops : List NapperOp}
+    (hr : MutNapperNoClScanReach s) (h : execNapperTrace false s ops = Option.some s') :
+    MutNapperNoClScanReach s' := by
+  induction ops generalizing s with
+  | nil =>
+    simp only [execNapperTrace] at h; injection h with hs; subst hs; exact hr
+  | cons op rest ih =>
+    simp only [execNapperTrace] at h
+    cases hop : execNapperOp false s op with
+    | none => simp [hop] at h
+    | some sm =>
+      simp [hop] at h
+      exact ih (MutNapperNoClScanReach.step hr (execNapperOp_false_sound hop)) h
+
+/-- Concrete `decide` non-vacuity witness for the live napper-gated protocol:
+    (1) owner suppresses signal while `nappers = 1`, (2) last napper leaves via `napperLeaveToRun`
+    and rescues via `CL_TOP < CL_SPLIT`, (3) an idle peer consumes the wake via `idleDispatchPassOn`
+    (`ran == 0 && probing == 0`) and passes it on, and (4) the tracked sleeper wakes to `.awake`. -/
+theorem wit_napper_dekker_live_rescue_decide :
+    execNapperTrace true ⟨0, 0, 0, 1, 0, .idle, .active, false⟩
+      [.opActiveReg, .opProbeCl, .opCommitSleep,
+       .opPushPub, .opOwnerReadNappers, .opOwnerReadSleepers,
+       .opNapperRun, .opIdlePassOn, .opWake] =
+      Option.some ⟨0, 1, 1, 0, 0, .done, .awake, true⟩ := by
+  decide
+
+/-- Concrete `decide` non-vacuity witness for the split two-RMW napper-to-sleep path:
+    tracked prober executes `xadd(sleepers, +1)` (`.nappingAndSleeper`), owner publishes and
+    reads `nappers = 1`, prober executes `xadd(nappers, -1)`, probes `CL_SPLIT - CL_TOP = 1`,
+    and aborts unbounded sleep back to `.napping`. -/
+theorem wit_napper_dekker_two_rmw_abort_decide :
+    execNapperTrace true ⟨0, 0, 0, 0, 0, .idle, .napping, false⟩
+      [.opNapperIncSl, .opPushPub, .opOwnerReadNappers, .opOwnerReadSleepers,
+       .opNapperDecNap, .opProbeCl, .opAbortWatch] =
+      Option.some ⟨0, 1, 1, 0, 0, .done, .napping, false⟩ := by
+  decide
+
+/-- Concrete `decide` non-vacuity witness for `napperLeaveToSleep` followed by zero-napper
+    direct signal from the owner (`nappers = 0 ∧ sleepers > 0 -> wakeSignaled = true`). -/
+theorem wit_napper_dekker_leave_to_sleep_and_direct_signal_decide :
+    execNapperTrace true ⟨0, 0, 0, 1, 0, .idle, .active, false⟩
+      [.opNapperSleep, .opActiveReg, .opProbeCl, .opCommitSleep,
+       .opPushPub, .opOwnerReadNappers, .opOwnerReadSleepers] =
+      Option.some ⟨0, 1, 1, 0, 1, .done, .sleeping, true⟩ := by
+  decide
+
+/-- Concrete `decide` side-by-side witness comparing the exact same 7-step trace under
+    `withClScan = true` (live protocol: sleeper rescued with `wakeSignaled = true`) vs
+    `withClScan = false` (mutated `napperLeaveWithoutClScan`: sleeper stranded with
+    `top < split ∧ nappers = 0 ∧ sleeperPC = .sleeping ∧ wakeSignaled = false`). -/
+theorem wit_mut_napper_no_cl_scan_decide :
+    let s0 : NapperDekState := ⟨0, 0, 0, 1, 0, .idle, .active, false⟩
+    let ops : List NapperOp :=
+      [.opActiveReg, .opProbeCl, .opCommitSleep,
+       .opPushPub, .opOwnerReadNappers, .opOwnerReadSleepers, .opNapperRun]
+    execNapperTrace true s0 ops = Option.some ⟨0, 1, 1, 0, 0, .done, .sleeping, true⟩ ∧
+    execNapperTrace false s0 ops = Option.some ⟨0, 1, 1, 0, 0, .done, .sleeping, false⟩ := by
+  decide
+
+/-- End-to-end non-vacuity theorem lifting the concrete `decide` witnesses directly into
+    `NapperDekReach` (covering prober-suppressed publish, departing-prober rescue,
+    `ran == 0` pass-on, two-RMW sleep abort, and `napperLeaveToSleep` + direct signal). -/
+theorem napper_dekker_all_paths_reachable :
+    (∃ s1, NapperDekReach s1 ∧ s1.ownerPC = .done ∧ s1.sleeperPC = .sleeping ∧
+      s1.nappers = 1 ∧ s1.wakeSignaled = false) ∧
+    (∃ s2, NapperDekReach s2 ∧ s2.ownerPC = .done ∧ s2.sleeperPC = .sleeping ∧
+      s2.nappers = 0 ∧ s2.wakeSignaled = true) ∧
+    (∃ s3, NapperDekReach s3 ∧ s3.ownerPC = .done ∧ s3.sleeperPC = .awake ∧
+      s3.nappers = 0 ∧ s3.wakeSignaled = true) ∧
+    (∃ s4, NapperDekReach s4 ∧ s4.ownerPC = .done ∧ s4.sleeperPC = .napping ∧
+      s4.nappers = 1 ∧ s4.wakeSignaled = false) := by
+  let s0a : NapperDekState := ⟨0, 0, 0, 1, 0, .idle, .active, false⟩
+  have h0a : NapperDekReach s0a := NapperDekReach.init ⟨rfl, Nat.le_refl 0, rfl, Or.inl rfl, rfl⟩
+  let s0n : NapperDekState := ⟨0, 0, 0, 0, 0, .idle, .napping, false⟩
+  have h0n : NapperDekReach s0n := NapperDekReach.init ⟨rfl, Nat.le_refl 0, rfl, Or.inr rfl, rfl⟩
+  have hr1 : NapperDekReach ⟨0, 1, 1, 1, 0, .done, .sleeping, false⟩ :=
+    execNapperTrace_true_sound h0a (ops := [.opActiveReg, .opProbeCl, .opCommitSleep,
+      .opPushPub, .opOwnerReadNappers, .opOwnerReadSleepers]) (by decide)
+  have hr2 : NapperDekReach ⟨0, 1, 1, 0, 0, .done, .sleeping, true⟩ :=
+    execNapperTrace_true_sound h0a (ops := [.opActiveReg, .opProbeCl, .opCommitSleep,
+      .opPushPub, .opOwnerReadNappers, .opOwnerReadSleepers, .opNapperRun]) (by decide)
+  have hr3 : NapperDekReach ⟨0, 1, 1, 0, 0, .done, .awake, true⟩ :=
+    execNapperTrace_true_sound h0a wit_napper_dekker_live_rescue_decide
+  have hr4 : NapperDekReach ⟨0, 1, 1, 0, 0, .done, .napping, false⟩ :=
+    execNapperTrace_true_sound h0n wit_napper_dekker_two_rmw_abort_decide
+  exact ⟨⟨_, hr1, rfl, rfl, rfl, rfl⟩, ⟨_, hr2, rfl, rfl, rfl, rfl⟩,
+         ⟨_, hr3, rfl, rfl, rfl, rfl⟩, ⟨_, hr4, rfl, rfl, rfl, rfl⟩⟩
+
+-- ============================================================================
 -- Section 6: Mutated-Transition Negative Controls & Execution Witness
 -- ============================================================================
 
@@ -1466,6 +2279,23 @@ end ChaseLevDequeSafety
 #print axioms ChaseLevDequeSafety.dekker_no_lost_wakeup
 #print axioms ChaseLevDequeSafety.dekker_both_outcomes_reachable
 #print axioms ChaseLevDequeSafety.dekker_no_fence_loses_wakeup
+#print axioms ChaseLevDequeSafety.napper_dek_init_inv
+#print axioms ChaseLevDequeSafety.napper_dek_step_preserves_inv
+#print axioms ChaseLevDequeSafety.napper_dek_reachable_inv
+#print axioms ChaseLevDequeSafety.napper_dekker_no_lost_wakeup
+#print axioms ChaseLevDequeSafety.napper_dekker_zero_nappers_must_signal
+#print axioms ChaseLevDequeSafety.napper_dekker_published_work_covered
+#print axioms ChaseLevDequeSafety.mut_napper_leave_without_cl_scan_strands_sleeper
+#print axioms ChaseLevDequeSafety.mut_idle_passon_without_cl_scan_strands_sleeper
+#print axioms ChaseLevDequeSafety.execNapperOp_true_sound
+#print axioms ChaseLevDequeSafety.execNapperOp_false_sound
+#print axioms ChaseLevDequeSafety.execNapperTrace_true_sound
+#print axioms ChaseLevDequeSafety.execNapperTrace_false_sound
+#print axioms ChaseLevDequeSafety.wit_napper_dekker_live_rescue_decide
+#print axioms ChaseLevDequeSafety.wit_napper_dekker_two_rmw_abort_decide
+#print axioms ChaseLevDequeSafety.wit_napper_dekker_leave_to_sleep_and_direct_signal_decide
+#print axioms ChaseLevDequeSafety.wit_mut_napper_no_cl_scan_decide
+#print axioms ChaseLevDequeSafety.napper_dekker_all_paths_reachable
 #print axioms ChaseLevDequeSafety.mut_batch_cas2_breaks_nodup
 #print axioms ChaseLevDequeSafety.mut_no_fence_breaks_nodup
 #print axioms ChaseLevDequeSafety.mut_no_overflow_breaks_conservation

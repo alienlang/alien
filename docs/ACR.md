@@ -197,7 +197,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1729). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1730). The dirty pool reads its own setting when the pool starts.
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..256`
@@ -364,11 +364,11 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 - **AArch64 ([QEMU runner](../tests/acr/run-acr-a64-tests.aln)):** Dedicated QEMU user-mode matrix covering core, library, reactor, UDP-multishot/`SEND_ZC`, TCP hazard-pin, and grouped hook-rejection checks.
 - **Reload, codec & slab-churn regressions ([`t_hunt_acr_w3`](../tests/acr/t_hunt_acr_w3.aln), both runners):** covers `lib/acr_reload.aln` closures, bounded `grpc-format-timeout`, XAO/codec fuzzing, QoS/transfer edge cases, and slab TC churn under `--gc-size 65536`, `ALIEN_ACR_TC_CACHE=2`, `ALIEN_ACR_SIM_SEED`, and `ALIEN_ACR_SIM_TC_OOM=1` ([`SlabDetachment.lean`](../bench/verify/acr/SlabDetachment.lean)).
 - **Lean 4 formal verification (`make verify-acr`, wired into `make verify`):**
-  - **18** proof files under [`bench/verify/acr/`](../bench/verify/acr/) prove **1,705 public (1,871 total) zero-sorry theorems**:
+  - **18** proof files under [`bench/verify/acr/`](../bench/verify/acr/) prove **1,722 public (1,888 total) zero-sorry theorems**:
     - Core & scheduling: `A64PreemptSafe.lean`, `ChaseLevDequeSafety.lean`, `PreemptSafe.lean`, `DirectHandoff.lean`, `SlabDetachment.lean`, `GcSemiSpaceSafety.lean`, `DirtyIoOffloadSafety.lean`.
     - Protocols & networking: `AcrProtocols.lean`, `CrdtSec.lean`, `QuicH2Safety.lean`, `RaftSafety.lean`, `RaftWalMembershipSafety.lean`, `SessionSafety.lean`, `UringPbufSafety.lean`, `UringSendZcSafety.lean`.
     - Pruning, pools & HTTP/3: `TemplateDeltaLaneSafety.lean`, `TreeShakePoolSafety.lean`, `AdaptiveNurseryEpollH3Safety.lean`.
-  - `ChaseLevDequeSafety.lean` verifies an atomic-step SC transition model of the per-worker 256-slot Split Chase-Lev work-stealing deque (`CL_TOP <= CL_SPLIT <= CL_BOT`), locked overflow FIFO spill/drain conservation, zero duplicate pops/steals under stalled thief snapshots, exact sequential deque linearizability, owner `cachedTop` fast-empty soundness, an inductive Dekker publish-on-idle-sleeper wakeup protocol, and mutated-transition negative controls (`MutBatchCas2Step`, `MutNoFenceReclaimStep`, `MutDropOnFullStep`, `MutDekNoFenceStep`); hardware x86-64 and AArch64 barriers are verified separately via `objdump`.
+  - `ChaseLevDequeSafety.lean` verifies an atomic-step SC transition model of the per-worker 256-slot Split Chase-Lev work-stealing deque (`CL_TOP <= CL_SPLIT <= CL_BOT`), locked overflow FIFO spill/drain conservation, zero duplicate pops/steals under stalled thief snapshots, exact sequential deque linearizability, owner `cachedTop` fast-empty soundness, both unconditional and napper-gated Dekker publish-on-idle-sleeper wakeup protocols (including departing-prober `CL_TOP < CL_SPLIT` rescue and `ran == 0` consumed-wake pass-on), and mutated-transition negative controls (`MutBatchCas2Step`, `MutNoFenceReclaimStep`, `MutDropOnFullStep`, `MutDekNoFenceStep`, `MutNapperNoClScanStep`); hardware x86-64 and AArch64 barriers are verified separately via `objdump`.
   - `TemplateDeltaLaneSafety.lean` verifies the template-delta codec, class-hint non-ratchet, Dekker wakeups, and bounded `ALIEN_ACR_MAX_MBOX` accounting across the fan-in lane and `act+224` private batch.
   - `TreeShakePoolSafety.lean` verifies compile-time subsystem pruning bisimulation across 14 `acr-no-reactor` and 4 `acr-no-node` sites, open-world descriptor safety, HTTP pool network partitioning (`FixedHash` collision bounds over `tlsScopeHashInputs`/`dialHashInputs`), ticket-strip isolation, and lease conservation.
   - `AdaptiveNurseryEpollH3Safety.lean` verifies adaptive slab nursery growth, `TC+122904` park-evacuation suppression, Linux `EPOLLET` shared-listener readiness-epoch zero-lost-wakeup, and HTTP/3 streaming byte-cap enforcement (`261`/`264`/`262` precedence over `268`, GREASE bounding, RFC 9000 FIN abort, and zero-`MAX_STREAM_DATA` drain).

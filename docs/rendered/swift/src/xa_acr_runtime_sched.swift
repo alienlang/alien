@@ -790,13 +790,23 @@ private func xaAcrRtSchedDeliveryLocalFast() -> Any? {
                                 [
                                     "if",
                                     [
-                                        "or",
-                                        ["<=", "cdep1", 1],
-                                        ["==", ["and", ["+", "cdep1", 1], 255], 0],
-                                        ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0],
-                                        ["<=", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_live_actors"]], 0], 256]
+                                        "and",
+                                        ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_steal_enabled"]], 0], 0],
+                                        [">", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0], 1]
                                     ],
-                                    ["call-void", "rt_acr_wake_sleeping_peer", "cur_w"]
+                                    [
+                                        "progn",
+                                        ["fence"],
+                                        [
+                                            "if",
+                                            [
+                                                "and",
+                                                ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_nappers"]], 0], 0],
+                                                ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0]
+                                            ],
+                                            ["call-void", "rt_acr_signal_sleeping_peer", "cur_w"]
+                                        ]
+                                    ]
                                 ],
                                 ["ret", 1]
                             ]
@@ -2328,6 +2338,7 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
         [
             "let",
             [["wseq_s", "i64", ["load-acq", "i64", ["i64->ptr", "w"], 32]], ["smode", "i64", 1]],
+            ["set!", "ran", 0],
             [
                 "impl",
                 ["acr-no-reactor", ["progn"]],
@@ -2653,7 +2664,6 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
                                     ]
                                 ]
                             ],
-                            ["set!", "ran", 0],
                             xaAcrRtSchedWorkerSleep()
                         ]
                     ]
@@ -3161,18 +3171,30 @@ private func xaAcrRtSchedWorkerLoop() -> Any? {
                         ["if", ["==", "act", 0], ["set!", "act", ["call", "rt_acr_try_steal", "w", 0]]],
                         xaAcrRtSchedWorkerSpin(),
                         xaAcrRtSchedWorkerIdle(),
-                        ["set!", "ran", 1],
                         [
                             "if",
-                            ["!=", "probing", 0],
+                            ["or", ["==", "ran", 0], ["!=", "probing", 0]],
                             [
-                                "progn",
+                                "let*",
+                                [
+                                    ["np", "ptr", ["i64->ptr", ["sym-addr", "acr_idle_nappers"]]],
+                                    [
+                                        "left",
+                                        "i64",
+                                        [
+                                            "if",
+                                            ["!=", "probing", 0],
+                                            ["-", ["xadd", "i64", "np", 0, -1], 1],
+                                            ["load-acq", "i64", "np", 0]
+                                        ]
+                                    ]
+                                ],
                                 ["set!", "probing", 0],
                                 [
                                     "if",
                                     [
                                         "and",
-                                        ["==", ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_idle_nappers"]], 0, -1], 1],
+                                        ["==", "left", 0],
                                         ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0],
                                         ["!=", ["call", "rt_acr_peer_runnext_locked", "w"], 0]
                                     ],
@@ -3180,6 +3202,7 @@ private func xaAcrRtSchedWorkerLoop() -> Any? {
                                 ]
                             ]
                         ],
+                        ["set!", "ran", 1],
                         [
                             "if",
                             [
