@@ -591,7 +591,7 @@
       (s/DwI64
        (let* ((sts (c/dwtable-stripes tbl))
               (zm (au/dw-stripe-col-zone-lp sts ci 0 (pvec-len sts) nil)))
-         (if (null zm) t
+         (if (null zm) (fx= (c/dwtable-total-rows tbl) 0)
            (match zm ((c/IntZone mn mx _ _ _) (and (fx>= mn -1000000000) (fx<= mx 1000000000))) (_ nil)))))
       (_ nil)))
 
@@ -1141,7 +1141,7 @@
                                               (dwgrpplan-min0 pl) (dwgrpplan-dom0 pl) (dwgrpplan-min1 pl) (dwgrpplan-dom1 pl)
                                               idx 0 n (i32-vec-make n 0))))
                    (hist (if (and (fx>= na 1) (fx<= nslots 256)) (i32-vec-hist gids 0 n nslots) nil))
-                   (lcnt (if (and (fx= na 1) (not (null hist)) (not (= (i64-vec-sum hist) n))) nil hist)))
+                   (lcnt (if (and (not (null hist)) (not (= (i64-vec-sum hist) n))) nil hist)))
               (grp-direct-slice-lp pl items (fx+ lo 1) hi
                                    (if (not (null lcnt)) (mark-used-from-hist lcnt 0 nslots us) (mark-used-gids gids 0 n us))
                                    (scatter-chunk-iv pl cols gids lcnt idx n nslots 0 na iv)
@@ -1271,24 +1271,38 @@
          sl)
         (t (grp-hash-probe-str2 ks sks us h flg s0 s1 (fxand (fx+ sl 1) mask) mask)))))
 
-  ;; Fill gids[start-i..n) with inline probe-0 fast path (hits ~92% without calling probe helper!).
+  ;; Compute packed i64 hash key for mode 1 or mode 4 at row r.
+  (def- grp-hash-key-i64 ((pl DwGrpPlan) (m i64) (gcol c/DwColChunk) (cols (pvec c/DwColChunk)) (r i64)) -> i64
+    (if (fx= m 1)
+      (c/dw-col-i64-at gcol r)
+      (let* ((c1 (pvec-ref cols (dwgrpplan-gcol1 pl)))
+             (d0 (dwgrpplan-dom0 pl)) (d1 (dwgrpplan-dom1 pl))
+             (k0 (if (c/dw-valid-get (c/dw-col-valid gcol) r) (fx- (c/dw-col-i64-at gcol r) (dwgrpplan-min0 pl)) (fx- d0 1)))
+             (k1 (if (c/dw-valid-get (c/dw-col-valid c1) r) (fx- (c/dw-col-i64-at c1 r) (dwgrpplan-min1 pl)) (fx- d1 1))))
+        (fx+ (fx* k0 d1) k1))))
+
+  ;; Fill gids and advance across chunks in a single self-tail loop (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- grp-hash-fill-gids ((pl DwGrpPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
                             (gcol c/DwColChunk) (cols (pvec c/DwColChunk)) (idx (? i32-vec)) (i i64) (n i64) (start-i i64)
                             (gids !i32-vec) (cap i64) (cnt i64)
                             (ks !i64-vec) (sks (!vec str)) (us !u8-vec) (iv !i64-vec) (fv !f64-vec) (cv !i64-vec)) -> DwGrpResult
-    (let ((na (dwgrpplan-na pl))
-          (nslots (fx+ cap 1))
-          (m (dwgrpplan-mode pl)))
+    (let ((na (dwgrpplan-na pl)) (nslots (fx+ cap 1)) (m (dwgrpplan-mode pl)))
       (cond
         ((fx>= i n)
          (let* ((sub-n (fx- n start-i))
-                (sub-idx (if (fx= start-i 0) idx (slice-sel-idx idx start-i sub-n (i32-vec-make sub-n 0) 0)))
-                (gids-f (i32-vec-freeze gids)))
-           (grp-hash-chunk-run pl items (fx+ lo 1) hi cap cnt ks sks us
-                               (scatter-chunk-iv pl cols gids-f nil sub-idx sub-n nslots 0 na iv)
-                               (scatter-chunk-fv pl cols gids-f sub-idx sub-n nslots 0 na fv)
-                               (scatter-chunk-cv pl cols gids-f nil sub-idx sub-n nslots 0 na cv)
-                               0)))
+                (sub-idx (if (or (fx<= sub-n 0) (fx= start-i 0)) idx (slice-sel-idx idx start-i sub-n (i32-vec-make sub-n 0) 0)))
+                (gids-f (i32-vec-freeze gids))
+                ((iv1 !i64-vec) (if (fx> sub-n 0) (scatter-chunk-iv pl cols gids-f nil sub-idx sub-n nslots 0 na iv) iv))
+                ((fv1 !f64-vec) (if (fx> sub-n 0) (scatter-chunk-fv pl cols gids-f sub-idx sub-n nslots 0 na fv) fv))
+                ((cv1 !i64-vec) (if (fx> sub-n 0) (scatter-chunk-cv pl cols gids-f nil sub-idx sub-n nslots 0 na cv) cv))
+                (lo1 (fx+ lo 1)))
+           (if (fx>= lo1 hi)
+             (make-dwgrpresult pl cap cnt ks sks us (finalize-cse-iv pl nslots 0 na iv1) (finalize-cse-fv pl nslots 0 na fv1) cv1)
+             (let* ((it1 (pvec-ref items lo1)) (ch1 (car it1)) (sel1 (cdr it1))
+                    (n1 (if (null sel1) (c/dwchunk-rows ch1) (c/dwselvec-len sel1)))
+                    (idx1 (if (null sel1) nil (c/dwselvec-idx sel1)))
+                    (cols1 (c/dwchunk-cols ch1)) (gcol1 (pvec-ref cols1 (dwgrpplan-gcol0 pl))))
+               (grp-hash-fill-gids pl items lo1 hi gcol1 cols1 idx1 0 n1 0 (i32-vec-make n1 0) cap cnt ks sks us iv1 fv1 cv1)))))
         ((fx>= (fx* cnt 10) (fx* cap 6))
          (let* ((sub-n (fx- i start-i))
                 (sub-idx (if (fx= start-i 0) idx (slice-sel-idx idx start-i sub-n (i32-vec-make sub-n 0) 0)))
@@ -1305,99 +1319,63 @@
                                  (i64-vec-make (fx* new-slots na) 0)
                                  (fx- ncap 1) cnt i)))
         (t
-         (let ((r (if (null idx) i (i32-vec-ref idx i)))
-               (gi (fx- i start-i)))
+         (let ((r (if (null idx) i (i32-vec-ref idx i))) (gi (fx- i start-i)))
            (if (and (not (fx= m 4)) (not (fx= m 5)) (not (c/dw-valid-get (c/dw-col-valid gcol) r)))
-             (let* ((was (u8-vec-ref us cap))
-                    (cnt1 (if (fx= was 0) (fx+ cnt 1) cnt)))
+             (let* ((was (u8-vec-ref us cap)) (cnt1 (if (fx= was 0) (fx+ cnt 1) cnt)))
                (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
                                    (i32-vec-set gids gi cap) cap cnt1 ks sks
                                    (if (fx= was 0) (u8-vec-set us cap 1) us) iv fv cv))
              (let ((mask (fx- cap 1)))
                (cond
                  ((or (fx= m 1) (fx= m 4))
-                  (let* ((k (if (fx= m 1)
-                              (c/dw-col-i64-at gcol r)
-                              (let* ((c1 (pvec-ref cols (dwgrpplan-gcol1 pl)))
-                                     (d0 (dwgrpplan-dom0 pl)) (d1 (dwgrpplan-dom1 pl))
-                                     (k0 (if (c/dw-valid-get (c/dw-col-valid gcol) r)
-                                           (fx- (c/dw-col-i64-at gcol r) (dwgrpplan-min0 pl)) (fx- d0 1)))
-                                     (k1 (if (c/dw-valid-get (c/dw-col-valid c1) r)
-                                           (fx- (c/dw-col-i64-at c1 r) (dwgrpplan-min1 pl)) (fx- d1 1))))
-                                (fx+ (fx* k0 d1) k1))))
-                         (sl (au/dw-hash-i64-slot k mask)))
+                  (let* ((k (grp-hash-key-i64 pl m gcol cols r)) (sl (au/dw-hash-i64-slot k mask)))
                     (cond
                       ((fx= (u8-vec-ref us sl) 0)
                        (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                           (i32-vec-set gids gi sl) cap (fx+ cnt 1)
-                                           (i64-vec-set ks sl k) sks (u8-vec-set us sl 1) iv fv cv))
+                                           (i32-vec-set gids gi sl) cap (fx+ cnt 1) (i64-vec-set ks sl k) sks (u8-vec-set us sl 1) iv fv cv))
                       ((fx= (i64-vec-ref ks sl) k)
-                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                           (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))
+                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))
                       (t
                        (let ((sl2 (grp-hash-probe-i64 ks us k (fxand (fx+ sl 1) mask) mask)))
                          (if (fx= (u8-vec-ref us sl2) 0)
                            (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                               (i32-vec-set gids gi sl2) cap (fx+ cnt 1)
-                                               (i64-vec-set ks sl2 k) sks (u8-vec-set us sl2 1) iv fv cv)
-                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                               (i32-vec-set gids gi sl2) cap cnt ks sks us iv fv cv)))))))
+                                               (i32-vec-set gids gi sl2) cap (fx+ cnt 1) (i64-vec-set ks sl2 k) sks (u8-vec-set us sl2 1) iv fv cv)
+                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl2) cap cnt ks sks us iv fv cv)))))))
                  ((fx= m 5)
                   (let* ((c1 (pvec-ref cols (dwgrpplan-gcol1 pl)))
-                         (v0 (c/dw-valid-get (c/dw-col-valid gcol) r))
-                         (v1 (c/dw-valid-get (c/dw-col-valid c1) r))
-                         (flg
-                           (cond
-                             (v0 (if v1 1 3))
-                             (v1 2)
-                             (t 4)))
-                         (s0 (if v0 (c/dw-col-str-at gcol r) ""))
-                         (s1 (if v1 (c/dw-col-str-at c1 r) ""))
-                         (h (str2-hash flg s0 s1))
-                         (sl (au/dw-hash-i64-slot h mask))
-                         (u (u8-vec-ref us sl))
-                         (p (fxshl sl 1)))
+                         (v0 (c/dw-valid-get (c/dw-col-valid gcol) r)) (v1 (c/dw-valid-get (c/dw-col-valid c1) r))
+                         (flg (cond (v0 (if v1 1 3)) (v1 2) (t 4)))
+                         (s0 (if v0 (c/dw-col-str-at gcol r) "")) (s1 (if v1 (c/dw-col-str-at c1 r) ""))
+                         (h (str2-hash flg s0 s1)) (sl (au/dw-hash-i64-slot h mask)) (u (u8-vec-ref us sl)) (p (fxshl sl 1)))
                     (cond
                       ((fx= u 0)
-                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                           (i32-vec-set gids gi sl) cap (fx+ cnt 1)
-                                           (i64-vec-set ks sl h)
-                                           (vec-set (vec-set sks p s0) (fx+ p 1) s1)
-                                           (u8-vec-set us sl flg) iv fv cv))
+                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap (fx+ cnt 1)
+                                           (i64-vec-set ks sl h) (vec-set (vec-set sks p s0) (fx+ p 1) s1) (u8-vec-set us sl flg) iv fv cv))
                       ((and (fx= u flg) (fx= (i64-vec-ref ks sl) h)
                             (or (fx= flg 2) (fx= flg 4) (equal (vec-ref sks p) s0))
                             (or (fx= flg 3) (fx= flg 4) (equal (vec-ref sks (fx+ p 1)) s1)))
-                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                           (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))
+                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))
                       (t
                        (let ((sl2 (grp-hash-probe-str2 ks sks us h flg s0 s1 (fxand (fx+ sl 1) mask) mask)))
                          (if (fx= (u8-vec-ref us sl2) 0)
                            (let ((p2 (fxshl sl2 1)))
-                             (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                                 (i32-vec-set gids gi sl2) cap (fx+ cnt 1)
-                                                 (i64-vec-set ks sl2 h)
-                                                 (vec-set (vec-set sks p2 s0) (fx+ p2 1) s1)
-                                                 (u8-vec-set us sl2 flg) iv fv cv))
-                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                               (i32-vec-set gids gi sl2) cap cnt ks sks us iv fv cv)))))))
+                             (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl2) cap (fx+ cnt 1)
+                                                 (i64-vec-set ks sl2 h) (vec-set (vec-set sks p2 s0) (fx+ p2 1) s1) (u8-vec-set us sl2 flg) iv fv cv))
+                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl2) cap cnt ks sks us iv fv cv)))))))
                  (t
                   (let* ((s0 (c/dw-col-str-at gcol r)) (h (grp-str-hash s0)) (sl (au/dw-hash-i64-slot h mask)))
                     (cond
                       ((fx= (u8-vec-ref us sl) 0)
-                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                           (i32-vec-set gids gi sl) cap (fx+ cnt 1)
+                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap (fx+ cnt 1)
                                            (i64-vec-set ks sl h) (vec-set sks sl s0) (u8-vec-set us sl 1) iv fv cv))
                       ((and (fx= (i64-vec-ref ks sl) h) (equal (vec-ref sks sl) s0))
-                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                           (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))
+                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))
                       (t
                        (let ((sl2 (grp-hash-probe-str ks sks us h s0 (fxand (fx+ sl 1) mask) mask)))
                          (if (fx= (u8-vec-ref us sl2) 0)
-                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                               (i32-vec-set gids gi sl2) cap (fx+ cnt 1)
+                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl2) cap (fx+ cnt 1)
                                                (i64-vec-set ks sl2 h) (vec-set sks sl2 s0) (u8-vec-set us sl2 1) iv fv cv)
-                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                               (i32-vec-set gids gi sl2) cap cnt ks sks us iv fv cv)))))))))))))))
+                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl2) cap cnt ks sks us iv fv cv)))))))))))))))
 
   ;; Freeze an affine !i32-vec into a shared i32-vec (zero copy).
   (def- i32-vec-freeze ((v i32-vec)) -> i32-vec v)
@@ -1415,35 +1393,43 @@
       ((and (fx= (i64-vec-ref ks sl) h) (equal (vec-ref sks sl) s0)) sl)
       (t (grp-strdict-probe ks sks us h s0 (fxand (fx+ sl 1) mask) mask))))
 
-  ;; Lazy ChunkStrDict Mode-2 gids fill: hashes each actually-seen dict code AT MOST ONCE per chunk!
+  ;; Lazy ChunkStrDict Mode-2 gids fill: hashes each actually-seen dict code AT MOST ONCE per chunk (self-tail across chunks!).
   (def- grp-strdict-fill ((pl DwGrpPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
                           (cols (pvec c/DwColChunk)) (codes i32-vec) (dict (pvec str)) (bm (? i64-vec))
                           (idx (? i32-vec)) (i i64) (n i64) (d2s !i32-vec) (gids !i32-vec)
                           (cap i64) (cnt i64) (ks !i64-vec) (sks (!vec str)) (us !u8-vec)
                           (iv !i64-vec) (fv !f64-vec) (cv !i64-vec)) -> DwGrpResult
     (if (fx>= i n)
-      (let* ((gf (i32-vec-freeze gids))
-             (nslots (fx+ cap 1))
-             (na (dwgrpplan-na pl))
-             ((iv1 !i64-vec) (scatter-chunk-iv pl cols gf nil idx n nslots 0 na iv))
-             ((fv1 !f64-vec) (scatter-chunk-fv pl cols gf idx n nslots 0 na fv))
-             ((cv1 !i64-vec) (scatter-chunk-cv pl cols gf nil idx n nslots 0 na cv)))
-        (grp-hash-chunk-run pl items (fx+ lo 1) hi cap cnt ks sks us iv1 fv1 cv1 0))
+      (let* ((gf (i32-vec-freeze gids)) (nslots (fx+ cap 1)) (na (dwgrpplan-na pl))
+             ((iv1 !i64-vec) (if (fx> n 0) (scatter-chunk-iv pl cols gf nil idx n nslots 0 na iv) iv))
+             ((fv1 !f64-vec) (if (fx> n 0) (scatter-chunk-fv pl cols gf idx n nslots 0 na fv) fv))
+             ((cv1 !i64-vec) (if (fx> n 0) (scatter-chunk-cv pl cols gf nil idx n nslots 0 na cv) cv))
+             (lo1 (fx+ lo 1)))
+        (if (fx>= lo1 hi)
+          (make-dwgrpresult pl cap cnt ks sks us (finalize-cse-iv pl nslots 0 na iv1) (finalize-cse-fv pl nslots 0 na fv1) cv1)
+          (let* ((it1 (pvec-ref items lo1)) (ch1 (car it1)) (sel1 (cdr it1))
+                 (n1 (if (null sel1) (c/dwchunk-rows ch1) (c/dwselvec-len sel1)))
+                 (idx1 (if (null sel1) nil (c/dwselvec-idx sel1)))
+                 (cols1 (c/dwchunk-cols ch1)) (gcol1 (pvec-ref cols1 (dwgrpplan-gcol0 pl))))
+            (match gcol1
+              ((c/ChunkStrDict codes1 dict1 bm1)
+               (let ((nd1 (pvec-len dict1)))
+                 (if (and (fx> nd1 0) (fx<= nd1 4096) (fx< (fx* (fx+ cnt nd1) 2) cap))
+                   (grp-strdict-fill pl items lo1 hi cols1 codes1 dict1 bm1 idx1 0 n1
+                                     (i32-vec-make nd1 -1) (i32-vec-make n1 0) cap cnt ks sks us iv1 fv1 cv1)
+                   (grp-hash-fill-gids pl items lo1 hi gcol1 cols1 idx1 0 n1 0 (i32-vec-make n1 0) cap cnt ks sks us iv1 fv1 cv1))))
+              (_ (grp-hash-fill-gids pl items lo1 hi gcol1 cols1 idx1 0 n1 0 (i32-vec-make n1 0) cap cnt ks sks us iv1 fv1 cv1))))))
       (let ((r (if (null idx) i (i32-vec-ref idx i))))
         (if (and (not (null bm)) (not (c/dw-valid-get bm r)))
-          (let* ((was (u8-vec-ref us cap))
-                 (cnt1 (if (fx= was 0) (fx+ cnt 1) cnt)))
+          (let* ((was (u8-vec-ref us cap)) (cnt1 (if (fx= was 0) (fx+ cnt 1) cnt)))
             (grp-strdict-fill pl items lo hi cols codes dict bm idx (fx+ i 1) n d2s
                               (i32-vec-set gids i cap) cap cnt1 ks sks
                               (if (fx= was 0) (u8-vec-set us cap 1) us) iv fv cv))
-          (let* ((c0 (i32-vec-ref codes r))
-                 (hit (i32-vec-ref d2s c0)))
+          (let* ((c0 (i32-vec-ref codes r)) (hit (i32-vec-ref d2s c0)))
             (if (fx>= hit 0)
               (grp-strdict-fill pl items lo hi cols codes dict bm idx (fx+ i 1) n d2s
                                 (i32-vec-set gids i hit) cap cnt ks sks us iv fv cv)
-              (let* ((s0 (pvec-ref dict c0))
-                     (h (grp-str-hash s0))
-                     (mask (fx- cap 1))
+              (let* ((s0 (pvec-ref dict c0)) (h (grp-str-hash s0)) (mask (fx- cap 1))
                      (sl (grp-strdict-probe ks sks us h s0 (au/dw-hash-i64-slot h mask) mask)))
                 (if (fx= (u8-vec-ref us sl) 0)
                   (grp-strdict-fill pl items lo hi cols codes dict bm idx (fx+ i 1) n
@@ -1766,25 +1752,33 @@
   (def- grp-next-p2 ((need i64) (p2 i64)) -> i64
     (if (fx>= p2 need) p2 (grp-next-p2 need (fxshl p2 1))))
 
-  ;; Canonical ascending merge of non-empty worker DwGrpResults!
+  ;; Canonical ascending merge of worker DwGrpResults (handles empty list safely).
   (def dw-vec-grp-merge ((pl DwGrpPlan) (rs (list DwGrpResult))) -> DwGrpResult
-    (if (null (cdr rs))
-      (car rs)
-      (let* ((m (dwgrpplan-mode pl)) (cap0 (dwgrpplan-cap0 pl)) (na (dwgrpplan-na pl)))
-        (if (or (fx= m 0) (fx= m 3))
-          (let ((nslots (fx+ cap0 1)))
-            (merge-direct-lp pl rs 0 cap0 (u8-vec-make nslots 0)
-                             (init-all-iv (dwgrpplan-kinds pl) 0 na nslots (i64-vec-make (fx* nslots na) 0))
-                             (init-all-fv (dwgrpplan-kinds pl) 0 na nslots (f64-vec-make (fx* nslots na) 0.0))
-                             (i64-vec-make (fx* nslots na) 0)))
-          (let* ((tot (sum-grp-cnts rs 0))
-                 (cap1 (grp-next-p2 (fx+ (fx* tot 2) 16) cap0))
-                 (nslots (fx+ cap1 1)))
-            (merge-hash-lp pl rs 0 cap1 0 (i64-vec-make cap1 0) (skeys-make-for-mode m cap1)
-                           (u8-vec-make nslots 0)
+    (cond
+      ((null rs)
+       (let* ((m (dwgrpplan-mode pl)) (cap0 (dwgrpplan-cap0 pl)) (na (dwgrpplan-na pl)) (nslots (fx+ cap0 1)))
+         (make-dwgrpresult pl cap0 0 (if (or (fx= m 0) (fx= m 3)) (i64-vec-make 0 0) (i64-vec-make cap0 0))
+                           (skeys-make-for-mode m cap0) (u8-vec-make nslots 0)
                            (init-all-iv (dwgrpplan-kinds pl) 0 na nslots (i64-vec-make (fx* nslots na) 0))
                            (init-all-fv (dwgrpplan-kinds pl) 0 na nslots (f64-vec-make (fx* nslots na) 0.0))
-                           (i64-vec-make (fx* nslots na) 0)))))))
+                           (i64-vec-make (fx* nslots na) 0))))
+      ((null (cdr rs)) (car rs))
+      (t
+       (let* ((m (dwgrpplan-mode pl)) (cap0 (dwgrpplan-cap0 pl)) (na (dwgrpplan-na pl)))
+         (if (or (fx= m 0) (fx= m 3))
+           (let ((nslots (fx+ cap0 1)))
+             (merge-direct-lp pl rs 0 cap0 (u8-vec-make nslots 0)
+                              (init-all-iv (dwgrpplan-kinds pl) 0 na nslots (i64-vec-make (fx* nslots na) 0))
+                              (init-all-fv (dwgrpplan-kinds pl) 0 na nslots (f64-vec-make (fx* nslots na) 0.0))
+                              (i64-vec-make (fx* nslots na) 0)))
+           (let* ((tot (sum-grp-cnts rs 0))
+                  (cap1 (grp-next-p2 (fx+ (fx* tot 2) 16) cap0))
+                  (nslots (fx+ cap1 1)))
+             (merge-hash-lp pl rs 0 cap1 0 (i64-vec-make cap1 0) (skeys-make-for-mode m cap1)
+                            (u8-vec-make nslots 0)
+                            (init-all-iv (dwgrpplan-kinds pl) 0 na nslots (i64-vec-make (fx* nslots na) 0))
+                            (init-all-fv (dwgrpplan-kinds pl) 0 na nslots (f64-vec-make (fx* nslots na) 0.0))
+                            (i64-vec-make (fx* nslots na) 0))))))))
   (def- fin-lane-val ((k i64) (ty s/DwType) (iv i64-vec) (fv f64-vec) (cv i64-vec) (idx i64)) -> s/DwVal
     (cond
       ((fx= k 0) (s/DwValI64 (i64-vec-ref iv idx)))

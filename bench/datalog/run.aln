@@ -90,18 +90,26 @@
   (cpu str)
   (work str))
 
-;; Parses CLI options (--rounds, --reps, --cpu, --work).
+;; Parses CLI options (--rounds, --reps, --cpu, --work), failing fast on dangling option flags.
 (def- parse-args ((xs (list str)) (rounds i64) (reps i64) (cpu str) (work str)) -> BenchCfg
   (cond
     ((null xs) (make-benchcfg rounds reps cpu work))
-    ((and (equal (car xs) "--rounds") (pairp (cdr xs)))
-     (parse-args (cddr xs) (parse-pos (cadr xs) rounds) reps cpu work))
-    ((and (equal (car xs) "--reps") (pairp (cdr xs)))
-     (parse-args (cddr xs) rounds (parse-pos (cadr xs) reps) cpu work))
-    ((and (equal (car xs) "--cpu") (pairp (cdr xs)))
-     (parse-args (cddr xs) rounds reps (cadr xs) work))
-    ((and (equal (car xs) "--work") (pairp (cdr xs)))
-     (parse-args (cddr xs) rounds reps cpu (cadr xs)))
+    ((equal (car xs) "--rounds")
+     (if (pairp (cdr xs))
+       (parse-args (cddr xs) (parse-pos (cadr xs) rounds) reps cpu work)
+       (error "--rounds requires a value")))
+    ((equal (car xs) "--reps")
+     (if (pairp (cdr xs))
+       (parse-args (cddr xs) rounds (parse-pos (cadr xs) reps) cpu work)
+       (error "--reps requires a value")))
+    ((equal (car xs) "--cpu")
+     (if (pairp (cdr xs))
+       (parse-args (cddr xs) rounds reps (cadr xs) work)
+       (error "--cpu requires a value")))
+    ((equal (car xs) "--work")
+     (if (pairp (cdr xs))
+       (parse-args (cddr xs) rounds reps cpu (cadr xs))
+       (error "--work requires a value")))
     (t (parse-args (cdr xs) rounds reps cpu work))))
 
 ;; Returns CLI args after "--" if present, else nil.
@@ -212,7 +220,9 @@
         (let* ((k (let ((d (fx/ reps (arm-reps-div a)))) (if (fx> d 0) d 1)))
                (out (checked (arm-cmd a wl dir k "" cpu taskset) (cat (arm-name a) "/" wl " bench")))
                (ns-s (field-of (result-line out) "kernel_ns"))
-               (ms (f64/ (f64 (parse-pos ns-s 1)) 1000000.0))
+               (ns (s/parse-pos-int ns-s))
+               (_ (if (null ns) (error (cat (arm-name a) "/" wl " missing or invalid kernel_ns in: " out)) t))
+               (ms (f64/ (f64 ns) 1000000.0))
                (prev (map-get-or acc (arm-name a) nil)))
           (run-round (cdr arms) wl dir reps cpu taskset (put acc (arm-name a) (cons ms prev))))))))
 

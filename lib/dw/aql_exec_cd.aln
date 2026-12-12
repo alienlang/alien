@@ -267,25 +267,32 @@
                                 pmask (fx+ pcnt 1)
                                 sts sgks svs (fx+ si 1) scnt part nparts)))))))))
 
+  ;; Empty DwCdRaw returned when merging an empty worker state list.
+  (def- empty-cd-raw () -> DwCdRaw
+    (make-dwcdraw 64 0 (i64-vec-make 64 0) (u8-vec-make 64 0) (i64-vec-make 64 0) (i64-vec-make 0 0)
+                  64 0 (i64-vec-make 64 0) (i64-vec-make 64 0) (u8-vec-make 64 0)))
+
   ;; Partitioned dedup merge over dense flat worker buffers (zero sparse-table scans, zero g-csum allocation).
   (def dw-cd-merge-part-flat ((sts (list DwCdRaw)) (part i64) (nparts i64)) -> DwCdRaw
-    (let* ((pc (cnt-flat-part-sts sts part nparts 0))
-           (cap (next-p2-ge (fx+ (fx* pc 2) 16) 64))
-           (mask (fx- cap 1))
-           (s0 (car sts)))
-      (dedup-flat-lp (i64-vec-make cap 0) (u8-vec-make cap 0) (i64-vec-make cap 0) mask 0
-                     (i64-vec-make cap 0) (i64-vec-make cap 0) (u8-vec-make cap 0) mask 0
-                     (cdr sts) (dwcdraw-p-gkeys s0) (dwcdraw-p-vals s0) 0 (dwcdraw-p-cnt s0) part nparts)))
+    (if (null sts) (empty-cd-raw)
+      (let* ((pc (cnt-flat-part-sts sts part nparts 0))
+             (cap (next-p2-ge (fx+ (fx* pc 2) 16) 64))
+             (mask (fx- cap 1))
+             (s0 (car sts)))
+        (dedup-flat-lp (i64-vec-make cap 0) (u8-vec-make cap 0) (i64-vec-make cap 0) mask 0
+                       (i64-vec-make cap 0) (i64-vec-make cap 0) (u8-vec-make cap 0) mask 0
+                       (cdr sts) (dwcdraw-p-gkeys s0) (dwcdraw-p-vals s0) 0 (dwcdraw-p-cnt s0) part nparts))))
 
   ;; Single-threaded dedup merge over dense flat worker buffers (also handles single-worker deduplication).
   (def dw-cd-merge-flat ((sts (list DwCdRaw))) -> DwCdRaw
-    (let* ((pc (sum-flat-pcnt sts 0))
-           (cap (next-p2-ge (fx+ (fx* pc 2) 16) 64))
-           (mask (fx- cap 1))
-           (s0 (car sts)))
-      (dedup-flat-lp (i64-vec-make cap 0) (u8-vec-make cap 0) (i64-vec-make cap 0) mask 0
-                     (i64-vec-make cap 0) (i64-vec-make cap 0) (u8-vec-make cap 0) mask 0
-                     (cdr sts) (dwcdraw-p-gkeys s0) (dwcdraw-p-vals s0) 0 (dwcdraw-p-cnt s0) 0 1)))
+    (if (null sts) (empty-cd-raw)
+      (let* ((pc (sum-flat-pcnt sts 0))
+             (cap (next-p2-ge (fx+ (fx* pc 2) 16) 64))
+             (mask (fx- cap 1))
+             (s0 (car sts)))
+        (dedup-flat-lp (i64-vec-make cap 0) (u8-vec-make cap 0) (i64-vec-make cap 0) mask 0
+                       (i64-vec-make cap 0) (i64-vec-make cap 0) (u8-vec-make cap 0) mask 0
+                       (cdr sts) (dwcdraw-p-gkeys s0) (dwcdraw-p-vals s0) 0 (dwcdraw-p-cnt s0) 0 1))))
 
   ;; Deduplicate a single flat-buffer state on demand before finalization; pass hashed states through unchanged.
   (def dw-cd-ensure-dedup ((st DwCdRaw)) -> DwCdRaw
@@ -517,10 +524,20 @@
                  (_ -1)))
               (_ -1)))))))
 
-  ;; Fill flat (pgks, pvs) directly from surviving INNER + ANTI matches of one chunk (0 intermediate tables!).
+  ;; Unified self-tail chunk+row loop for fused INNER + ANTI + 3-key flat pair extraction (O(1) Wasm32 stack!).
   (def- ja-fill-chunk-lp ((ctx CdJoinAntiCtx) (lo i64) (k1v i64-vec) (k2v i64-vec) (i i64) (n i64)
                           (pgks !i64-vec) (pvs !i64-vec) (pcnt i64)) -> DwCdRaw
-    (if (fx>= i n) (ja-fill-work-lp ctx (fx+ lo 1) pgks pvs pcnt)
+    (if (fx>= i n)
+      (if (fx>= lo (cdjoinantictx-hi ctx))
+        (make-dwcdraw 0 0 (i64-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0)
+                      -1 pcnt pgks pvs (u8-vec-make 0 0))
+        (let* ((ch (car (pvec-ref (cdjoinantictx-work ctx) lo))) (cols (c/dwchunk-cols ch)))
+          (match (pvec-ref cols (cdjoinantictx-lk1 ctx))
+            ((c/ChunkI64 nk1 nil)
+             (match (pvec-ref cols (cdjoinantictx-lk2 ctx))
+               ((c/ChunkI64 nk2 nil) (ja-fill-chunk-lp ctx (fx+ lo 1) nk1 nk2 0 (c/dwchunk-rows ch) pgks pvs pcnt))
+               (_ (ja-fill-chunk-lp ctx (fx+ lo 1) k1v k2v 0 0 pgks pvs pcnt))))
+            (_ (ja-fill-chunk-lp ctx (fx+ lo 1) k1v k2v 0 0 pgks pvs pcnt)))))
       (let ((k1 (i64-vec-ref k1v i)) (bmin (cdjoinantictx-bmin ctx)) (bmax (cdjoinantictx-bmax ctx)))
         (if (and (fx>= k1 bmin) (fx<= k1 bmax))
           (let ((br (fx- (i32-vec-ref (cdjoinantictx-dir ctx) (fx- k1 bmin)) 1)))
@@ -537,18 +554,10 @@
               (ja-fill-chunk-lp ctx lo k1v k2v (fx+ i 1) n pgks pvs pcnt)))
           (ja-fill-chunk-lp ctx lo k1v k2v (fx+ i 1) n pgks pvs pcnt)))))
 
-  ;; Worklist driver for fused INNER + ANTI + 3-key flat pair extraction.
+  ;; Worklist entry for fused INNER + ANTI + 3-key flat pair extraction.
   (def- ja-fill-work-lp ((ctx CdJoinAntiCtx) (lo i64) (pgks !i64-vec) (pvs !i64-vec) (pcnt i64)) -> DwCdRaw
-    (if (fx>= lo (cdjoinantictx-hi ctx))
-      (make-dwcdraw 0 0 (i64-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0)
-                    -1 pcnt pgks pvs (u8-vec-make 0 0))
-      (let* ((ch (car (pvec-ref (cdjoinantictx-work ctx) lo))) (cols (c/dwchunk-cols ch)))
-        (match (pvec-ref cols (cdjoinantictx-lk1 ctx))
-          ((c/ChunkI64 k1v nil)
-           (match (pvec-ref cols (cdjoinantictx-lk2 ctx))
-             ((c/ChunkI64 k2v nil) (ja-fill-chunk-lp ctx lo k1v k2v 0 (c/dwchunk-rows ch) pgks pvs pcnt))
-             (_ (ja-fill-work-lp ctx (fx+ lo 1) pgks pvs pcnt))))
-          (_ (ja-fill-work-lp ctx (fx+ lo 1) pgks pvs pcnt))))))
+    (let ((e64 (i64-vec-make 0 0)))
+      (ja-fill-chunk-lp ctx lo e64 e64 0 0 pgks pvs pcnt)))
 
   ;; Zero-materialization worker slice fusing INNER unique-key join + ANTI bitset + 3-key i32 COUNT(DISTINCT) extraction!
   (def dw-cd-join-anti-slice-3i32 ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lk1 i64) (lk2 i64)
@@ -571,12 +580,26 @@
   ;; Streaming Sorted-Key Direct GROUP BY SUM(f64 * cast(i32 f64)) -> DwTable (Q11 by_p: 0 large DirectArray!)
   ;; ---------------------------------------------------------------------------
 
-  ;; Stream one chunk assuming ascending non-null group keys in pure FBIP continuation-passing style -> tail-calls smc-chs-lp.
+  ;; Unified self-tail chunk+row streaming sorted-key GROUP BY loop (O(1) stack on Wasm32 --wasm-no-tail-call!).
   (def- smc-chunk-lp ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (gc i64) (ac i64) (bc i64)
                       (gkv i64-vec) (scv f64-vec) (qtv i32-vec) (i i64) (n i64)
                       (has bool) (pk i64) (psum f64) (out i64) (oks !i64-vec) (ovs !f64-vec))
                      -> (? (tuple i64 i64-vec f64-vec))
-    (if (fx>= i n) (smc-chs-lp chs (fx+ ci 1) nc gc ac bc has pk psum out oks ovs)
+    (if (fx>= i n)
+      (if (fx>= ci nc)
+        (if (not has) (vec 0 oks ovs)
+          (vec (fx+ out 1) (i64-vec-set oks out pk) (f64-vec-set ovs out (s/dw-f64-canon psum))))
+        (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch)))
+          (match (pvec-ref cols gc)
+            ((c/ChunkI64 gkv1 nil)
+             (match (pvec-ref cols ac)
+               ((c/ChunkF64 scv1 nil)
+                (match (pvec-ref cols bc)
+                  ((c/ChunkI32 qtv1 nil)
+                   (smc-chunk-lp chs (fx+ ci 1) nc gc ac bc gkv1 scv1 qtv1 0 (c/dwchunk-rows ch) has pk psum out oks ovs))
+                  (_ nil)))
+               (_ nil)))
+            (_ nil))))
       (let ((k (i64-vec-ref gkv i)) (v (f64* (f64-vec-ref scv i) (f64 (i32-vec-ref qtv i)))))
         (cond
           ((not has) (smc-chunk-lp chs ci nc gc ac bc gkv scv qtv (fx+ i 1) n t k v out oks ovs))
@@ -590,20 +613,7 @@
   (def- smc-chs-lp ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (gc i64) (ac i64) (bc i64)
                     (has bool) (pk i64) (psum f64) (out i64) (oks !i64-vec) (ovs !f64-vec))
                    -> (? (tuple i64 i64-vec f64-vec))
-    (if (fx>= ci nc)
-      (if (not has) (vec 0 oks ovs)
-        (vec (fx+ out 1) (i64-vec-set oks out pk) (f64-vec-set ovs out (s/dw-f64-canon psum))))
-      (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch)))
-        (match (pvec-ref cols gc)
-          ((c/ChunkI64 gkv nil)
-           (match (pvec-ref cols ac)
-             ((c/ChunkF64 scv nil)
-              (match (pvec-ref cols bc)
-                ((c/ChunkI32 qtv nil)
-                 (smc-chunk-lp chs ci nc gc ac bc gkv scv qtv 0 (c/dwchunk-rows ch) has pk psum out oks ovs))
-                (_ nil)))
-             (_ nil)))
-          (_ nil)))))
+    (smc-chunk-lp chs ci nc gc ac bc (i64-vec-make 0 0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) 0 0 has pk psum out oks ovs))
 
   ;; Flatten all stripes' chunks of tbl into pvec DwChunk.
   (def- append-chs-lp ((chs (pvec c/DwChunk)) (i i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
@@ -727,7 +737,8 @@
               ((p/ExprCol pk)
                (match (pvec-ref es 1)
                  ((p/ExprCol vc)
-                  (if (or (fx>= pk ln) (fx>= vc ln)
+                  (if (or (fx< pk 0) (fx>= pk ln) (fx< vc 0) (fx>= vc ln)
+                          (fx< lk 0) (fx>= lk ln) (fx< rk 0) (fx>= rk (s/dw-schema-col-count rsc))
                           (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) lk)) (s/DwI64 t) (_ nil)))
                           (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) pk)) (s/DwI64 t) (_ nil)))
                           (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) vc)) (s/DwF64 t) (_ nil))))
@@ -736,7 +747,7 @@
                                 ((p/PredCmp p/CmpGt (p/ExprCol a) (p/ExprCol b)) (if (and (fx= a vc) (fx>= b ln)) (fx- b ln) -1))
                                 ((p/PredCmp p/CmpLt (p/ExprCol b) (p/ExprCol a)) (if (and (fx= a vc) (fx>= b ln)) (fx- b ln) -1))
                                 (_ -1))))
-                      (if (fx< tc 0) nil
+                      (if (or (fx< tc 0) (fx>= tc (s/dw-schema-col-count rsc))) nil
                         (let* ((rsts (c/dwtable-stripes rtbl))
                                (rchs (if (fx= (pvec-len rsts) 0) (pvec-empty) (c/dwstripe-chunks (pvec-ref rsts 0)))))
                           (if (or (fx= (pvec-len rchs) 0) (not (fx= (c/dwchunk-rows (pvec-ref rchs 0)) 1)))
