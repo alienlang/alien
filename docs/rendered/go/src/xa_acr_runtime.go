@@ -4559,14 +4559,40 @@ func xaAcrRtAbiSpawnPublish() any {
 							alSym("and"),
 							[]any{alSym("or"), []any{alSym(">"), alSym("ql"), 1}, []any{alSym("=="), alSym("wake"), 0}},
 							[]any{
-								alSym("!="),
+								alSym("or"),
 								[]any{
-									alSym("load-acq"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_idle_sleepers"}},
+									alSym("!="),
+									[]any{
+										alSym("load-acq"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_idle_sleepers"}},
+										0,
+									},
 									0,
 								},
-								0,
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym(">"),
+										[]any{
+											alSym("load"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_live_actors"}},
+											0,
+										},
+										256,
+									},
+									[]any{
+										alSym("or"),
+										[]any{alSym("<="), alSym("ql"), 2},
+										[]any{alSym("=="), []any{alSym("and"), alSym("ql"), 255}, 0},
+									},
+									[]any{
+										alSym("or"),
+										[]any{alSym("<="), alSym("ql"), 4},
+										[]any{alSym("=="), []any{alSym("and"), alSym("ql"), 15}, 0},
+									},
+								},
 							},
 						},
 						[]any{alSym("call-void"), "rt_acr_wake_sleeping_peer", alSym("w")},
