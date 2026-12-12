@@ -659,14 +659,22 @@
   (def admn-decode ((slot str)) -> (res/Result Manifest SegErr)
     (if (not (fx= (len slot) (ADMN-SLOT-BYTES))) (res/Err (SegBadLength)) (admn-decode-at slot 0)))
 
+  ;; True iff a 64 KiB ADMN slot carries sealed ADME v1 manifest flags (bit 0 set AND suite bits 1..3 non-zero;
+  ;; distinct from plaintext ADMN-FEAT-ADMS-V2 = 0x0001 where suite bits 1..3 are zero).
+  (def- admn-slot-sealed-p ((slot str)) -> bool
+    (let ((fl (read-u16 slot 18)))
+      (and (not (fx= (fxand fl 1) 0)) (not (fx= (fxand fl 14) 0)))))
+
   ;; Select the current manifest slot from (slot0, slot1) using the shared admn-structurally-valid-p predicate
   ;; (storage design section 3.2 and parent section 6.7): highest generation wins; equal generation with differing
-  ;; bytes fails closed with SegSlotConflict.
+  ;; bytes fails closed with SegSlotConflict; mixed sealed/plaintext slot pairs fail closed with SegBadPadding.
   (def admn-select ((slot0 str) (slot1 str)) -> (res/Result SlotPick SegErr)
     (let ((v0 (admn-structurally-valid-p slot0))
           (v1 (admn-structurally-valid-p slot1)))
       (cond
         ((and (not v0) (not v1)) (res/Err (SegNoValidSlot)))
+        ((and v0 (admn-slot-sealed-p slot0)) (res/Err (SegBadPadding)))
+        ((and v1 (admn-slot-sealed-p slot1)) (res/Err (SegBadPadding)))
         ((and v0 (not v1))
          (match (admn-decode slot0) ((res/Err e) (res/Err e)) ((res/Ok m) (res/Ok (make-slotpick 0 m)))))
         ((and (not v0) v1)

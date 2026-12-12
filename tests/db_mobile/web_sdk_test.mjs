@@ -56,7 +56,7 @@ import {
   isValidEncodedName,
   parseAdmnSlotHeader,
 } from '../../ext/db_mobile/web/admp_codec.mjs';
-import { WasmBridge } from '../../ext/db_mobile/web/wasm_bridge.mjs';
+import { WasmBridge, WasmSealBridge } from '../../ext/db_mobile/web/wasm_bridge.mjs';
 import {
   ED_STATE,
   OPFS_ROOT_DIR,
@@ -3432,6 +3432,23 @@ await test('R2 Phase 2 Part 2 Web SDK: status map, act-30 immutable snapshot, se
   assert.equal(got13.values[1], 'post-fence');
   await fencedDb.close();
   await AlienDBMobile.destroy('R2P2WebFenceDb', { host });
+
+  // 7. Leading UTF-8 BOM (U+FEFF) round-trip fidelity in admp_codec.mjs (ignoreBOM: true)
+  //    + WasmSealBridge pre-allocation bounds throw AlienDBError('bad-argument'), not ReferenceError.
+  const bomFrame = admrEncode(0, ['\uFEFFabc', '\uFEFF']);
+  const bomDec = admrDecode(bomFrame);
+  assert.equal(bomDec.body[0], '\uFEFFabc', 'admp_codec preserves leading U+FEFF BOM');
+  assert.equal(bomDec.body[1], '\uFEFF', 'admp_codec preserves standalone U+FEFF BOM');
+  {
+    const fakeBridge = Object.create(WasmSealBridge.prototype);
+    fakeBridge._checkLive = () => {};
+    let err1 = null;
+    try { fakeBridge.sealSync(1n, 1n, new Uint8Array(10), new Uint8Array(1)); } catch (e) { err1 = e; }
+    assert.equal(err1?.code, 'bad-argument', 'sealSync bad salt throws AlienDBError(bad-argument)');
+    let err2 = null;
+    try { fakeBridge.openSync(1n, 1n, new Uint8Array(3670017)); } catch (e) { err2 = e; }
+    assert.equal(err2?.code, 'bad-argument', 'openSync oversized envelope throws AlienDBError(bad-argument)');
+  }
 });
 
 console.log(`[PASS] web_sdk_test.mjs: all ${passed} test suites passed`);

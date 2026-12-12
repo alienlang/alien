@@ -1482,6 +1482,7 @@
            ((equal nm "sys-fd-write-bytes") "io+fs-rw")
            ((or (equal nm "sys-fd-read-ptr") (equal nm "sys-fd-read-exact-ptr") (equal nm "sys-fd-write-ptr")) "io+ffi")
            ((or (equal nm "sys-stat") (equal nm "sys-readdir") (equal nm "sys-lstat") (equal nm "sys-readlink") (equal nm "sys-getcwd") (equal nm "sys-random-bytes") (equal nm "secret-slot-random")) "fs-ro")
+           ((equal nm "secret-slot-from-ffi") "ffi")
            ((or (equal nm "sys-mkdir") (equal nm "sys-rename") (equal nm "sys-unlink")) "fs-rw")
            ((equal nm "sys-exec") "exec")
            ((or (equal nm "spawn") (equal nm "self") (equal nm "send")) "actors")

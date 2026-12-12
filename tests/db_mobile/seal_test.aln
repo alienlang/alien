@@ -436,11 +436,15 @@
          (fr-shifted (ok-str (sl/seal-log-frame kr 2 (fx-log-salt) 160 11 1 "frame-one")))
          ;; Tampered frame 2 ciphertext with recomputed frame CRCs
          (fr2-bad (reseal-log-frame-crcs (fx-log-salt) (flip fr2 20)))
-         ;; Tampered frame 3 (optional tail beyond durable_frontier=12)
+         ;; Tampered frame 3 (optional tail beyond durable_frontier=12):
+         ;; (a) dual-CRC-valid ciphertext tamper -> MUST fail closed with SealAuthFailed (7)!
+         ;; (b) raw single-byte corruption breaking trailer CRC -> genuine torn write -> clean truncation!
          (fr3-bad (reseal-log-frame-crcs (fx-log-salt) (flip fr3 20)))
+         (fr3-bad-crc (flip fr3 20))
          (log-req-bad (cat lhdr fr1 fr2-bad))
          (log-req-trunc (cat lhdr fr1 (sub fr2 0 18)))
          (log-tail-bad (cat lhdr fr1 fr2 fr3-bad))
+         (log-tail-bad-crc (cat lhdr fr1 fr2 fr3-bad-crc))
          (log-tail-torn (cat lhdr fr1 fr2 (sub fr3 0 10)))
          (log-3 (cat lhdr fr1 fr2 fr3)))
     (and ;; Header tamper with recomputed CRC32C
@@ -458,8 +462,10 @@
          ;; Required frame tampered -> SealAuthFailed; required frame truncated -> SealLogTruncated
          (fx= (err-code (sl/scan-sealed-log kr log-req-bad 2 (fx-log-salt) 11 10 12 -1 nil 16)) 7)
          (fx= (err-code (sl/scan-sealed-log kr log-req-trunc 2 (fx-log-salt) 11 10 12 -1 nil 16)) 21)
-         ;; Optional tail (beyond required=12) tampered or torn -> clean truncation with tail-ended=t
-         (match (sl/scan-sealed-log kr log-tail-bad 2 (fx-log-salt) 11 10 12 -1 nil 16)
+         ;; Optional tail (beyond required=12): dual-CRC-valid AEAD failure fails closed (7);
+         ;; bad-CRC or short torn write cleanly truncates with tail-ended=t!
+         (fx= (err-code (sl/scan-sealed-log kr log-tail-bad 2 (fx-log-salt) 11 10 12 -1 nil 16)) 7)
+         (match (sl/scan-sealed-log kr log-tail-bad-crc 2 (fx-log-salt) 11 10 12 -1 nil 16)
            ((res/Ok sc) (and (fx= (sl/sealedlogscan-last-lsn sc) 12)
                              (sl/sealedlogscan-tail-ended sc)
                              (fx= (len (sl/sealedlogscan-frames sc)) 2)))
@@ -642,8 +648,10 @@
          (off3 (fx+ off2 (len fr2)))
          (fr3 (ok-str (sl/seal-log-frame kr 2 (fx-log-salt) off3 13 1 "f3")))
          (fr3-bad (reseal-log-frame-crcs (fx-log-salt) (flip fr3 20)))
+         (fr3-bad-crc (flip fr3 20))
          (log3 (cat lhdr fr1 fr2 fr3))
          (log-end-bad (cat lhdr fr1 fr2 fr3-bad))
+         (log-end-bad-crc (cat lhdr fr1 fr2 fr3-bad-crc))
          (huge-log (sub (grow-str (zeros 65536) (fx+ (sl/ADME-MAX-LOG-BYTES) 1)) 0 (fx+ (sl/ADME-MAX-LOG-BYTES) 1)))
          ;; 64-salt eviction boundary
          (kr64 (seal-n-salts kr 0 64))
@@ -671,12 +679,13 @@
            ((res/Ok sc) (and (fx= (sl/sealedlogscan-last-lsn sc) 12) (fx= (len (sl/sealedlogscan-frames sc)) 2)))
            ((res/Err _) nil))
          (fx= (err-code (sl/scan-sealed-log kr log3 2 (fx-log-salt) 11 10 12 12 nil 16)) 22)
-         ;; LOW-4: corrupt frame at end+1 (lsn 13): ignored past recorded end=12, clean tail-end when optional,
-         ;; and fails closed with SealAuthFailed (7) when required=13
+         ;; Corrupt frame at end+1 (lsn 13): ignored past recorded end=12; dual-CRC-valid AEAD tamper fails
+         ;; closed with SealAuthFailed (7) even when optional; raw bad-CRC torn frame cleanly truncates!
          (match (sl/scan-sealed-log kr log-end-bad 2 (fx-log-salt) 11 10 12 12 t 16)
            ((res/Ok sc) (and (fx= (sl/sealedlogscan-last-lsn sc) 12) (not (sl/sealedlogscan-tail-ended sc))))
            ((res/Err _) nil))
-         (match (sl/scan-sealed-log kr log-end-bad 2 (fx-log-salt) 11 10 12 -1 nil 16)
+         (fx= (err-code (sl/scan-sealed-log kr log-end-bad 2 (fx-log-salt) 11 10 12 -1 nil 16)) 7)
+         (match (sl/scan-sealed-log kr log-end-bad-crc 2 (fx-log-salt) 11 10 12 -1 nil 16)
            ((res/Ok sc) (and (fx= (sl/sealedlogscan-last-lsn sc) 12) (sl/sealedlogscan-tail-ended sc)))
            ((res/Err _) nil))
          (fx= (err-code (sl/scan-sealed-log kr log-end-bad 2 (fx-log-salt) 11 10 13 -1 nil 16)) 7)
@@ -757,8 +766,27 @@
                                          (fx= (sl/sealedlogheader-first-lsn lh) 101)))
                        ((res/Err _) nil)))))))
          ;; Option 6B explicit SecretSlot zeroization self-test across all 4 ADME v1 object classes + wipe!
-         (ok-6b (fx= (sl/seal-self-test be6b) 0)))
-    (and rej-dup rej-did seg2-ok man-ok rej-lseq rej-unckpt ok-6b)))
+         (ok-6b (fx= (sl/seal-self-test be6b) 0))
+         ;; Cross-backend rekey (Option 6A -> Option 6B) with IDENTICAL DEK MUST fail SealKeySeparationViolation (2)!
+         (kr6b-same (match (sl/seal-keyring-new be6b 1 did dek1 0 nil) ((res/Ok k) k) ((res/Err _) (error "k6bs"))))
+         (rej-cross-be (fx= (err-code (sl/seal-rekey-segment kr1b kr6b-same 2 "seg-1-0.adms" env1 (seq-bytes 77 24))) 2))
+         (_w6bs (sl/seal-keyring-wipe! kr6b-same))
+         ;; Mixed sealed + plaintext manifest pair rejected even when sealed slot has higher generation!
+         (s7-plain (reseal-crc (set-byte (set-byte old-slot-b 18 0) 19 0)))
+         (rej-mixed (match rman
+                      ((res/Ok rr) (fx= (err-code (sl/seal-select-and-open-manifest (sl/rekeyresult-new-ring rr)
+                                                                                     s7-plain (sl/rekeyresult-manifest-bytes rr) 0)) 14))
+                      (_ nil)))
+         ;; Interrupted rekey dual-ring recovery: header-only new-key log accepted under pending-new-kr, rejected without it!
+         (rekey-unlisted-ok
+           (match rman
+             ((res/Ok rr)
+              (let ((lh (sl/rekeyresult-log-hdr-bytes rr))
+                    (kr2c (sl/rekeyresult-new-ring rr)))
+                (and (not (fx= (err-code (sl/check-sealed-higher-unlisted-log kr1b 4 lh)) 0))
+                     (fx= (err-code (sl/check-sealed-higher-unlisted-log-rekey kr1b kr2c 4 lh)) 0))))
+             (_ nil))))
+    (and rej-dup rej-did seg2-ok man-ok rej-lseq rej-unckpt ok-6b rej-cross-be rej-mixed rekey-unlisted-ok)))
 
 ;; Run all 11 test groups; returns 0 if all pass, else 1-based failing group index.
 (def main () -> i64
