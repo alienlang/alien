@@ -656,9 +656,12 @@ finish_parsed_headers(Ph, Mode, Seen) ->
         true -> St = h2parsedheaders_status(Ph),
         case (St < 100) of
             true -> ph_fail(Ph, "missing or invalid :status");
-            false -> case ((h2parsedheaders_clen(Ph) >= 0) andalso ((St < 200) orelse (St =:= 204))) of
-                true -> ph_fail(Ph, "content-length forbidden on 1xx/204 response");
-                false -> Ph
+            false -> case (St =:= 101) of
+                true -> ph_fail(Ph, ":status 101 is not allowed in HTTP/2");
+                false -> case ((h2parsedheaders_clen(Ph) >= 0) andalso ((St < 200) orelse (St =:= 204))) of
+                    true -> ph_fail(Ph, "content-length forbidden on 1xx/204 response");
+                    false -> Ph
+                end
             end
         end;
         false -> case (Mode =:= 2) of

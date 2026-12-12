@@ -62,7 +62,8 @@ def xaf_count_lead_spaces_loop(s: str, i: int, n: int, acc: int) -> int:
 def xaf_count_lead_spaces(s, i, n):
     return xaf_count_lead_spaces_loop(s, i, n, 0)
 
-# Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.
+# Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies
+# and blank/whitespace-only (including CRLF) lines untouched.
 def xaf_reindent_lines(s, i, n, delta, instr, acc):
     if (i >= n):
         return bytes_concat(reverse(acc))
@@ -73,7 +74,8 @@ def xaf_reindent_lines(s, i, n, delta, instr, acc):
         line = al_sub(s, i, lend)
         nl_s = ("" if (nl < 0) else "\n")
         instr2 = xaf_scan_mode(s, i, lend, instr, None)
-        if (al_truthy(xaf_lit_p(instr)) or al_num_eq(al_len(line), 0)):
+        hws_end = xaf_skip_horiz_ws(s, i, lend)
+        if (al_truthy(xaf_lit_p(instr)) or (hws_end >= lend)):
             return xaf_reindent_lines(s, nxt, n, delta, instr2, cons((line + nl_s), acc))
         else:
             lsp = xaf_count_lead_spaces(s, i, lend)

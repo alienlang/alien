@@ -3324,7 +3324,10 @@ export function xalRunSelfTestAll(comp: string): unknown {
     xalStReaderParity(),
     () => al_or(
       xalStNameEscape(),
-      () => al_or(xalStCacheChecks(), () => al_or(xalStA64Tests(), () => xalStDbgParity()))
+      () => al_or(
+        xalStCacheChecks(),
+        () => al_or(xalStA64Tests(), () => al_or(xalStDbgParity(), () => xalStCgroupWorkers()))
+      )
     )
   );
   if ((xalRcCorpusPath() === null)) {

@@ -1,5 +1,5 @@
 // [Alien pure view (js) | 22 fns, 0 structs | 5 effectful]
-// effects: sys-exec=3
+// effects: sys-exec=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -551,6 +551,30 @@ function xalAsStCliCheck(asDir, src) {
   const _wc = writeFile(colSrc, src);
   const exCali = xalAsExecSelf(["--alien-s", "--source", (colSrc + ":add_one"), "--out", colSrc]);
   const caliOk = (al_bool((!(nth(0n, exCali) === 0n))) && al_equal(readFile(colSrc), src));
+  const exCplain = xalAsExecSelf([
+    "--alien-s",
+    "--source",
+    colSrc,
+    "--module",
+    "AlienSSelfTest",
+    "--import-prelude",
+    "--mmio-model",
+    "trace",
+    "--isa-oracle",
+    "aarch64"
+  ]);
+  const cplainOk = al_bool((nth(0n, exCplain) === 0n));
+  const nrPath = (colDir + "/no_read.aln");
+  const _wnr = writeFile(nrPath, src);
+  const _ch0 = sysExec(["/bin/chmod", "000", nrPath], "");
+  const exNr = xalAsExecSelf(["--alien-s", "--file", nrPath]);
+  const _ch6 = sysExec(["/bin/chmod", "644", nrPath], "");
+  const nrOk = (
+    al_bool((!(nth(0n, exNr) === 0n))) &&
+    al_bool((!(al_truthy(xalStrContainsP(nth(2n, exNr), "Backtrace")))))
+  );
+  const exJb = xalAsExecSelf(["--jobs", "999999999999999999999999999999"]);
+  const jbOk = al_bool((nth(0n, exJb) === 2n));
   const exDir = xalAsExecSelf(["--file", pureP, "--out", asDir]);
   const dirOk = (
     al_bool((!(nth(0n, exDir) === 0n))) &&
@@ -574,7 +598,19 @@ function xalAsStCliCheck(asDir, src) {
                             al_truthy(blOk)
                               ? (
                                 al_truthy(symOk)
-                                  ? (al_truthy(aliOk) ? (al_truthy(caliOk) ? (al_truthy(dirOk) ? ddOk : null) : null) : null)
+                                  ? (
+                                    al_truthy(aliOk)
+                                      ? (
+                                        al_truthy(caliOk)
+                                          ? (
+                                            al_truthy(cplainOk)
+                                              ? (al_truthy(nrOk) ? (al_truthy(jbOk) ? (al_truthy(dirOk) ? ddOk : null) : null) : null)
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
                                   : null
                               )
                               : null

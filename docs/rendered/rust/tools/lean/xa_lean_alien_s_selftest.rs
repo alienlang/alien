@@ -1,5 +1,5 @@
 // [Alien pure view (rust) | 22 fns, 0 structs | 5 effectful]
-// effects: sys-exec=3
+// effects: sys-exec=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -523,6 +523,27 @@ fn xal_as_st_cli_check(as_dir: String, src: String) -> bool {
     let _wc = write_file(col_src, src);
     let ex_cali = xal_as_exec_self(vec!["--alien-s", "--source", concat(col_src, ":add_one"), "--out", col_src]);
     let cali_ok = ((!(nth(0, ex_cali) == 0)) && (read_file(col_src) == src));
+    let ex_cplain = xal_as_exec_self(vec![
+        "--alien-s",
+        "--source",
+        col_src,
+        "--module",
+        "AlienSSelfTest",
+        "--import-prelude",
+        "--mmio-model",
+        "trace",
+        "--isa-oracle",
+        "aarch64"
+    ]);
+    let cplain_ok = (nth(0, ex_cplain) == 0);
+    let nr_path = concat(col_dir, "/no_read.aln");
+    let _wnr = write_file(nr_path, src);
+    let _ch0 = sys_exec(vec!["/bin/chmod", "000", nr_path], "");
+    let ex_nr = xal_as_exec_self(vec!["--alien-s", "--file", nr_path]);
+    let _ch6 = sys_exec(vec!["/bin/chmod", "644", nr_path], "");
+    let nr_ok = ((!(nth(0, ex_nr) == 0)) && (!(al_truthy(&(xal_str_contains_p(nth(2, ex_nr), "Backtrace"))))));
+    let ex_jb = xal_as_exec_self(vec!["--jobs", "999999999999999999999999999999"]);
+    let jb_ok = (nth(0, ex_jb) == 2);
     let ex_dir = xal_as_exec_self(vec!["--file", pure_p, "--out", as_dir]);
     let dir_ok = ((!(nth(0, ex_dir) == 0)) && (!(al_truthy(&(xal_str_contains_p(nth(2, ex_dir), "Backtrace"))))));
     let ex_dd = xal_as_exec_self(vec!["--file", pure_p, "--", "--bogus"]);
@@ -536,7 +557,19 @@ fn xal_as_st_cli_check(as_dir: String, src: String) -> bool {
                             if al_truthy(&(bl_ok)) {
                                 if al_truthy(&(sym_ok)) {
                                     if al_truthy(&(ali_ok)) {
-                                        (if al_truthy(&(cali_ok)) { (if al_truthy(&(dir_ok)) { dd_ok } else { None }) } else { None })
+                                        if al_truthy(&(cali_ok)) {
+                                            if al_truthy(&(cplain_ok)) {
+                                                if al_truthy(&(nr_ok)) {
+                                                    (if al_truthy(&(jb_ok)) { (if al_truthy(&(dir_ok)) { dd_ok } else { None }) } else { None })
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }

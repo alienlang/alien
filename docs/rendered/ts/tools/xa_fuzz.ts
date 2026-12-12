@@ -259,22 +259,27 @@ export function xafMsSince(t0: unknown): unknown {
   }
 }
 
-/** Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits. */
-export function xafParseUintLoop(s: string, i: bigint, n: bigint, acc: unknown): unknown {
+/** Tail-recursively parse unsigned base-10 ASCII digits in 61-bit fixnum range, returning nil on non-digits or overflow. */
+export function xafParseUintLoop(s: string, i: bigint, n: bigint, acc: bigint): bigint | null {
   if ((i >= n)) {
     return acc;
   } else {
     const c = al_at(s, i);
     if (((c >= 48n) && (c <= 57n))) {
-      return xafParseUintLoop(s, al_wrap((i + 1n)), n, ((acc * 10n) + al_wrap((c - 48n))));
+      const d = al_wrap((c - 48n));
+      if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
+        return null;
+      } else {
+        return xafParseUintLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
+      }
     } else {
       return null;
     }
   }
 }
 
-/** Parse a non-empty unsigned decimal integer string for CLI flags and batch counts. */
-export function xafParseUint(s: string): unknown {
+/** Parse a non-empty unsigned 61-bit decimal integer string for CLI flags and batch counts. */
+export function xafParseUint(s: string): bigint | null {
   const n = al_len(s);
   if ((n === 0n)) {
     return null;
@@ -1884,7 +1889,26 @@ function xafIrSummarySelfTest(): boolean {
                         (!(al_truthy(xafIrOutputHasSkipP(pass, ""))))
                           ? (
                             al_truthy(xafIrOutputHasSkipP(passSkip, ""))
-                              ? xafIrOutputHasSkipP("[SKIP] encoder: as not found\n", "")
+                              ? (
+                                al_truthy(xafIrOutputHasSkipP("[SKIP] encoder: as not found\n", ""))
+                                  ? (
+                                    al_equal(xafParseUint("1152921504606846975"), 1152921504606846975n)
+                                      ? (
+                                        (xafParseUint("1152921504606846976") === null)
+                                          ? (
+                                            (xafParseUint("9999999999999999999999999999") === null)
+                                              ? (() => {
+                                                const [bok, _bm, _bt, _berr] = xafParseBatchOutLoop("BATCH_OK 9999999999999999999999999999 0\n", 0n, 40n, 1n, 0n, new Map(), null, 0n);
+                                                return al_bool((bok === null));
+                                              })()
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
                               : null
                           )
                           : null

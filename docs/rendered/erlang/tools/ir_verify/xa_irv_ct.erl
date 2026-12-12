@@ -3440,12 +3440,17 @@ xcb_arch_ctx(C, Arch) ->
         false -> al_put(C, "arch", "x64")
     end.
 
-%% Decimal value of the digit string s from i.
-% -spec xcb_digits(string(), integer(), integer()) -> integer().
+%% Decimal value of the digit string s from i, returning nil on 61-bit fixnum overflow so callers fail closed.
+% -spec xcb_digits(string(), integer(), integer()) -> integer() | nil.
 xcb_digits(S, I, Acc) ->
     case (I >= al_len(S)) of
         true -> Acc;
-        false -> xcb_digits(S, al_wrap((I + 1)), al_wrap((al_wrap((Acc * 10)) + al_wrap((al_at(S, I) - 48)))))
+        false ->
+            D = al_wrap((al_at(S, I) - 48)),
+            case ((Acc > 115292150460684697) orelse ((Acc =:= 115292150460684697) andalso (D > 5))) of
+                true -> nil;
+                false -> xcb_digits(S, al_wrap((I + 1)), al_wrap((al_wrap((Acc * 10)) + D)))
+            end
     end.
 
 %% Parameter kinds for a MIR-only check: raw scalars up to the largest secret index.

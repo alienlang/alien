@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 36 fns, 0 structs | 19 effectful]
+// [Alien pure view (cpp) | 37 fns, 0 structs | 19 effectful]
 // effects: sys-exec=6
 
 #include <any>
@@ -267,6 +267,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
 }
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -644,18 +650,39 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
-[[nodiscard]] AlVal xal_parse_jobs_str(std::string s) {
-  const auto n = al_len(s);
-  if ((n == int64_t{0}) || (!(al_truthy(xal_all_digits(s, int64_t{0}, n))))) {
-    return nullptr;
-  } else {
-    const auto v = al_int(s);
-    if ((v >= int64_t{1}) && (v <= int64_t{16})) {
-      return al_fx_add(int64_t{0}, v);
+/// Tail-recursively parses an integer in 1..16 without BigInt allocation (fails closed as soon as acc > 16).
+// local
+[[nodiscard]] std::optional<int64_t> xal_parse_jobs_loop(std::string s, int64_t i, int64_t n, int64_t acc) {
+  if (acc > int64_t{16}) {
+    return std::nullopt;
+  } else if (i >= n) {
+    if (acc >= int64_t{1}) {
+      return acc;
     } else {
-      return nullptr;
+      return std::nullopt;
     }
+  } else {
+    const auto c = al_at(s, i);
+    if ((c >= int64_t{48}) && (c <= int64_t{57})) {
+      return xal_parse_jobs_loop(
+        s,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(c, int64_t{48}))
+      );
+    } else {
+      return std::nullopt;
+    }
+  }
+}
+
+/// Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`.
+[[nodiscard]] std::optional<int64_t> xal_parse_jobs_str(std::string s) {
+  const auto n = al_len(s);
+  if (n == int64_t{0}) {
+    return std::nullopt;
+  } else {
+    return xal_parse_jobs_loop(s, int64_t{0}, n, int64_t{0});
   }
 }
 
@@ -791,11 +818,14 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Parses one `--source <path>` or `--source <path>:<d1,d2,...>` spec into `(cons path qdef-list)`.
+/// Colons inside directory components (before the last `/`) are preserved as part of the path.
 // local
 [[nodiscard]] XalRespair xal_as_parse_source_spec(std::string spec) {
-  const auto col = xal_as_rfind_byte(spec, al_fx_sub(al_len(spec), int64_t{1}), int64_t{58});
-  if (col < int64_t{0}) {
-    if (al_len(spec) == int64_t{0}) {
+  const auto n = al_len(spec);
+  const auto col = xal_as_rfind_byte(spec, al_fx_sub(n, int64_t{1}), int64_t{58});
+  const auto sl = xal_as_rfind_byte(spec, al_fx_sub(n, int64_t{1}), int64_t{47});
+  if ((col < int64_t{0}) || (col < sl)) {
+    if (n == int64_t{0}) {
       return al_cons(nullptr, "empty --source path");
     } else {
       return al_cons(true, al_cons(spec, nullptr));
@@ -803,7 +833,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   } else {
     const auto p = al_sub(spec, int64_t{0}, col);
     const auto ds = xal_split_commas(
-      al_sub(spec, al_fx_add(col, int64_t{1}), al_len(spec)),
+      al_sub(spec, al_fx_add(col, int64_t{1}), n),
       int64_t{0},
       int64_t{0},
       {}
@@ -833,31 +863,38 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Loads and parses Typed Alien-S forms from one `(path . qdefs)` entry.
 // local
-// effects: !fs-ro
+// effects: (!fs-ro !try)
 [[nodiscard]] XalRespair xal_as_load_one_source(std::string path, std::vector<std::string> qdefs, bool standalone_p) {
   if (!al_truthy(xal_regular_file_p(path))) {
     return al_cons(nullptr, al_cat("input file not found: ", path));
   } else {
-    const auto pr = al_try_parse_lisp(al_read_file(path));
-    if (!(al_eq(al_at_c<0>(pr), al_sym("ok")))) {
-      return al_cons(nullptr, al_cat("parse error in ", path, ": ", al_str(al_at_c<1>(pr))));
-    } else if (al_list_empty(qdefs)) {
-      return al_cons(true, al_at_c<1>(pr));
+    const auto rd = xal_safe_read_file(path);
+    if (al_is_null(al_head(rd))) {
+      return rd;
     } else {
-      return xal_as_extract_quoted_defs(al_at_c<1>(pr), qdefs, standalone_p);
+      const auto pr = al_try_parse_lisp(al_tail(rd));
+      if (!(al_eq(al_at_c<0>(pr), al_sym("ok")))) {
+        return al_cons(nullptr, al_cat("parse error in ", path, ": ", al_str(al_at_c<1>(pr))));
+      } else if (al_list_empty(qdefs)) {
+        return al_cons(true, al_at_c<1>(pr));
+      } else {
+        return xal_as_extract_quoted_defs(al_at_c<1>(pr), qdefs, standalone_p);
+      }
     }
   }
 }
 
 /// Loads all `--source` specs in CLI order and concatenates their extracted Typed Alien-S forms.
+/// When a raw spec itself names an existing regular file (including a basename containing `:`), loads it whole.
 // local
-// effects: !fs-ro
+// effects: (!fs-ro !try)
 [[nodiscard]] XalRespair xal_as_load_sources(std::vector<std::string> specs, bool standalone_p, std::vector<AlVal> acc) {
   if (al_list_empty(specs)) {
     return al_cons(true, acc);
   } else {
+    const auto raw = al_head(specs);
     return xal_let_ok(
-      sp(xal_as_parse_source_spec(al_head(specs)))(fs(xal_as_load_one_source(al_head(sp), al_tail(sp), standalone_p))),
+      (sp(al_if(((al_len(raw) > int64_t{0}) && al_truthy(xal_regular_file_p(raw))), [&]() { return al_cons(true, al_cons(raw, nullptr)); }, [&]() { return xal_as_parse_source_spec(raw); })))(fs(xal_as_load_one_source(al_head(sp), al_tail(sp), standalone_p))),
       xal_as_load_sources(al_tail(specs), standalone_p, xal_append_fast(acc, fs))
     );
   }
@@ -865,7 +902,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Verifies emitted Alien-S Lean source with `lean -DwarningAsError=true` in an isolated private `0700` tmpdir.
 // local
-// effects: (!fs !exec)
+// effects: (!fs !exec !try)
 [[nodiscard]] XalRespair xal_as_verify_in_tmp(std::string lean_bin, std::string tmp_dir, std::string mod_name, std::string src, bool import_pre, std::string pre_mod, std::optional<std::string> out_path) {
   const auto pre_ok = [&]() -> AlVal {
     if (!import_pre) {
@@ -880,7 +917,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           const auto dir = al_if(al_is_null(out_path), [&]() { return "."; }, [&]() { return xal_as_dirname((*out_path)); });
           const auto cand = al_cat(dir, "/", pre_mod, ".lean");
           if (al_truthy(xal_regular_file_p(cand))) {
-            return al_cons(true, al_read_file(cand));
+            return xal_safe_read_file(cand);
           } else {
             return al_cons(nullptr, al_cat("--verify-lean: custom prelude not found at ", cand));
           }
@@ -1285,15 +1322,17 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
+/// Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec`).
 // local
 [[nodiscard]] AlVal xal_source_paths(auto srcs, auto acc) {
   if (al_is_null(srcs)) {
     return al_reverse(acc);
   } else {
     const auto s = al_head(srcs);
-    const auto c = xal_as_rfind_byte(s, al_fx_sub(al_len(s), int64_t{1}), int64_t{58});
-    const auto p = al_if((c > int64_t{0}), [&]() { return al_sub(s, int64_t{0}, c); }, [&]() { return s; });
+    const auto n = al_len(s);
+    const auto c = xal_as_rfind_byte(s, al_fx_sub(n, int64_t{1}), int64_t{58});
+    const auto sl = xal_as_rfind_byte(s, al_fx_sub(n, int64_t{1}), int64_t{47});
+    const auto p = al_if(((c > int64_t{0}) && (c > sl)), [&]() { return al_sub(s, int64_t{0}, c); }, [&]() { return s; });
     return xal_source_paths(al_tail(srcs), al_cons(p, al_cons(s, acc)));
   }
 }

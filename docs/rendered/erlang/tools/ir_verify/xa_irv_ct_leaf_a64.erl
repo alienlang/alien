@@ -1166,9 +1166,16 @@ xcl_selftest_loop(Cases, N) ->
             end
     end.
 
-%% Leaf auditor self-test entry used by `alien-ir-verify --self-test`.
+%% Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 xcl_selftest() ->
-    xcl_selftest_loop(xcl_unit_cases(), 0).
+    JtblOk = ((xcb_digits("1152921504606846975", 0, 0) =:= 1152921504606846975) andalso
+        al_null(xcb_digits("1152921504606846976", 0, 0)) andalso
+        al_null(xcb_digits("2305843009213693953", 0, 0)) andalso
+        (xcb_jtbl_idxs(al_put(al_put(#{}, "lmap", al_put(#{}, 1, 10)), "jtbls", [["t" | ["2305843009213693953"]]])) =:= bad)),
+    case (not al_truthy(JtblOk)) of
+        true -> al_cons(nil, "xcb-digits 61-bit overflow wraparound regression");
+        false -> xcl_selftest_loop(xcl_unit_cases(), 0)
+    end.
 
 %% Alien semantics helpers
 
@@ -1190,6 +1197,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);
@@ -1218,4 +1232,8 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

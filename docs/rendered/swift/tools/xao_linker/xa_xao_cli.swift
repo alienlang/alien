@@ -3338,7 +3338,8 @@ func xalRunSelfTestAll(_ comp: String) -> Any? {
         xalStNameEscape() != nil ||
         xalStCacheChecks() != nil ||
         xalStA64Tests() != nil ||
-        xalStDbgParity() != nil)
+        xalStDbgParity() != nil ||
+        xalStCgroupWorkers() != nil)
     if xalRcCorpusPath() == nil {
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
     }

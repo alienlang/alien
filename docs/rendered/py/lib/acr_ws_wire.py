@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 50 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 52 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -364,16 +364,29 @@ def acr_ws_wire__header_name_loop(s: str, i: int, end: int) -> bool:
             else None
         )
 
-# Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
-# Reject obs-fold, invalid field names, and control bytes in values.
-def acr_ws_wire__parse_headers_loop(raw: str, pos: int, n: int, acc: dict[str, str]) -> dict[str, str] | None:
-    if (pos >= n):
+# Join collected per-header value fragments in wire order into acc in O(N) total time.
+# local
+def acr_ws_wire__join_header_frags(frags: dict[str, list[str]], ks: list[str], acc: dict[str, str]) -> dict[str, str]:
+    if (ks is None):
         return acc
     else:
-        crlf = string_find(raw, "\r\n", pos)
-        eol = (crlf if (crlf >= 0) else n)
-        next_pos = (al_wrap((crlf + 2)) if (crlf >= 0) else n)
-        colon = bytes_find_byte(raw, pos, 58)
+        k = head(ks)
+        vals = frags.get(k)
+        joined = (head(vals) if (tail(vals) is None) else string_join(reverse(vals), ", "))
+        v1 = ((acc.get(k) + ", " + joined) if (k in acc) else joined)
+        return acr_ws_wire__join_header_frags(frags, tail(ks), map_put(acc, k, v1))
+
+# Scan header lines within raw[pos..n) into reversed per-key value lists without crossing bound n.
+# local
+def acr_ws_wire__parse_headers_frags(raw: str, pos: int, n: int, frags: dict[str, list[str]]) -> dict[str, list[str]] | None:
+    if (pos >= n):
+        return frags
+    else:
+        crlf0 = string_find(raw, "\r\n", pos)
+        has_crlf = (al_bool((crlf0 >= 0)) and al_bool((crlf0 < n)))
+        eol = (crlf0 if al_truthy(has_crlf) else n)
+        next_pos = (al_wrap((crlf0 + 2)) if al_truthy(has_crlf) else n)
+        colon = bytes_find_byte_in(raw, pos, eol, 58)
         if ((colon <= pos) or
             (colon >= eol) or
             (not al_truthy(acr_ws_wire__header_name_loop(raw, pos, colon))) or
@@ -382,8 +395,18 @@ def acr_ws_wire__parse_headers_loop(raw: str, pos: int, n: int, acc: dict[str, s
         else:
             k = acr_ws_wire__ascii_lower(al_sub(raw, pos, colon))
             v = acr_ws_wire__trim_ows(al_sub(raw, al_wrap((colon + 1)), eol))
-            v1 = ((acc.get(k) + ", " + v) if (k in acc) else v)
-            return acr_ws_wire__parse_headers_loop(raw, next_pos, n, map_put(acc, k, v1))
+            prev = (frags.get(k) if (k in frags) else None)
+            return acr_ws_wire__parse_headers_frags(raw, next_pos, n, map_put(frags, k, cons(v, prev)))
+
+# Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
+# Reject obs-fold, invalid field names, and control bytes in values without reading past n.
+def acr_ws_wire__parse_headers_loop(raw: str, pos: int, n: int, acc: dict[str, str]) -> dict[str, str] | None:
+    lim = (lambda rlen: (n if (n < rlen) else rlen))(al_len(raw))
+    frags = acr_ws_wire__parse_headers_frags(raw, pos, lim, {})
+    if (frags is None):
+        return None
+    else:
+        return acr_ws_wire__join_header_frags(frags, map_keys(frags), acc)
 
 # Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
 # local

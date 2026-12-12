@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 29 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_cmp_bytes_routine/0, xa_air_rt_w1d_eq_bytes_raw_routine/0, xa_air_rt_w1d_with_x64_arm/2, xa_air_rt_w1d_eq_bytes_raw_portable/0, xa_air_rt_w1d_hamt_a_routines/0, xa_air_rt_w1d_ext_bytes_f32_beam_api/0]).
 
@@ -4622,30 +4622,7 @@ xa_air_rt_w1d_hamt_part_15() ->
                         ],
                         [
                             'if',
-                            ['==', [trunc, i32, bm], -1],
-                            [
-                                while,
-                                ['==', [trunc, i32, bm], -1],
-                                [
-                                    'let',
-                                    [[ew, i64, ['val->i64', [loadx, val, ['i64->ptr', cur_w], ['and', h, 31], 8, 11]]]],
-                                    [
-                                        'if',
-                                        ['==', ['and', ew, 4], 0],
-                                        [
-                                            'let',
-                                            [
-                                                [hit, b1, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw]],
-                                                [v, val, [load, val, ['i64->ptr', ew], 15]]
-                                            ],
-                                            [ret, [select, hit, v, [nil]]]
-                                        ]
-                                    ],
-                                    ['set!', cur_w, ew],
-                                    ['set!', h, [shr, h, 5]],
-                                    ['set!', bm, [load, i64, ['i64->ptr', cur_w], 3]]
-                                ]
-                            ],
+                            ['!=', [trunc, i32, bm], -1],
                             [
                                 'let',
                                 [[bit, i64, [zext, i64, [loadx, i32, bt, ['and', h, 31], 4, 0]]]],
@@ -4675,6 +4652,25 @@ xa_air_rt_w1d_hamt_part_15() ->
                                         ]
                                     ]
                                 ]
+                            ],
+                            [
+                                'let',
+                                [[ew, i64, ['val->i64', [loadx, val, ['i64->ptr', cur_w], ['and', h, 31], 8, 11]]]],
+                                [
+                                    'if',
+                                    ['==', ['and', ew, 4], 0],
+                                    [
+                                        'let',
+                                        [
+                                            [hit, b1, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw]],
+                                            [v, val, [load, val, ['i64->ptr', ew], 15]]
+                                        ],
+                                        [ret, [select, hit, v, [nil]]]
+                                    ]
+                                ],
+                                ['set!', cur_w, ew],
+                                ['set!', h, [shr, h, 5]],
+                                ['set!', bm, [load, i64, ['i64->ptr', cur_w], 3]]
                             ]
                         ],
                         [
@@ -4746,26 +4742,7 @@ xa_air_rt_w1d_hamt_part_15() ->
                         ],
                         [
                             'if',
-                            ['==', [trunc, i32, bm], -1],
-                            [
-                                while,
-                                ['==', [trunc, i32, bm], -1],
-                                [
-                                    'let',
-                                    [[ew, i64, ['val->i64', [loadx, val, ['i64->ptr', cur_w], ['and', h, 31], 8, 11]]]],
-                                    [
-                                        'if',
-                                        ['==', ['and', ew, 4], 0],
-                                        [
-                                            ret,
-                                            [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], ['$alien:sym:true'], [nil]]
-                                        ]
-                                    ],
-                                    ['set!', cur_w, ew],
-                                    ['set!', h, [shr, h, 5]],
-                                    ['set!', bm, [load, i64, ['i64->ptr', cur_w], 3]]
-                                ]
-                            ],
+                            ['!=', [trunc, i32, bm], -1],
                             [
                                 'let',
                                 [[bit, i64, [zext, i64, [loadx, i32, bt, ['and', h, 31], 4, 0]]]],
@@ -4791,6 +4768,21 @@ xa_air_rt_w1d_hamt_part_15() ->
                                         ]
                                     ]
                                 ]
+                            ],
+                            [
+                                'let',
+                                [[ew, i64, ['val->i64', [loadx, val, ['i64->ptr', cur_w], ['and', h, 31], 8, 11]]]],
+                                [
+                                    'if',
+                                    ['==', ['and', ew, 4], 0],
+                                    [
+                                        ret,
+                                        [select, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw], ['$alien:sym:true'], [nil]]
+                                    ]
+                                ],
+                                ['set!', cur_w, ew],
+                                ['set!', h, [shr, h, 5]],
+                                ['set!', bm, [load, i64, ['i64->ptr', cur_w], 3]]
                             ]
                         ],
                         [
@@ -4837,7 +4829,7 @@ xa_air_rt_w1d_hamt_part_15() ->
     ].
 
 %% Part 15b of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-hamt-a-routines:
-%% `rt_b_map_get_id_sub` .. `rt_b_map_get_str_sub` (2 non-cold sub-node continuations for inline root probes).
+%% `rt_b_map_get_id_sub` (1 non-cold sub-node continuation for inline identity-key root probes).
 % local
 xa_air_rt_w1d_hamt_part_15b() ->
     [
@@ -4859,30 +4851,7 @@ xa_air_rt_w1d_hamt_part_15b() ->
                 ],
                 [
                     'if',
-                    ['==', [trunc, i32, bm], -1],
-                    [
-                        while,
-                        ['==', [trunc, i32, bm], -1],
-                        [
-                            'let',
-                            [[ew, i64, ['val->i64', [loadx, val, ['i64->ptr', cur_w], ['and', h, 31], 8, 11]]]],
-                            [
-                                'if',
-                                ['==', ['and', ew, 4], 0],
-                                [
-                                    'let',
-                                    [
-                                        [hit, b1, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw]],
-                                        [v, val, [load, val, ['i64->ptr', ew], 15]]
-                                    ],
-                                    [ret, [select, hit, v, [nil]]]
-                                ]
-                            ],
-                            ['set!', cur_w, ew],
-                            ['set!', h, [shr, h, 5]],
-                            ['set!', bm, [load, i64, ['i64->ptr', cur_w], 3]]
-                        ]
-                    ],
+                    ['!=', [trunc, i32, bm], -1],
                     [
                         'let',
                         [[bit, i64, [zext, i64, [loadx, i32, bt, ['and', h, 31], 4, 0]]]],
@@ -4921,6 +4890,25 @@ xa_air_rt_w1d_hamt_part_15b() ->
                                 ]
                             ]
                         ]
+                    ],
+                    [
+                        'let',
+                        [[ew, i64, ['val->i64', [loadx, val, ['i64->ptr', cur_w], ['and', h, 31], 8, 11]]]],
+                        [
+                            'if',
+                            ['==', ['and', ew, 4], 0],
+                            [
+                                'let',
+                                [
+                                    [hit, b1, ['==', ['val->i64', [load, val, ['i64->ptr', ew], 7]], kw]],
+                                    [v, val, [load, val, ['i64->ptr', ew], 15]]
+                                ],
+                                [ret, [select, hit, v, [nil]]]
+                            ]
+                        ],
+                        ['set!', cur_w, ew],
+                        ['set!', h, [shr, h, 5]],
+                        ['set!', bm, [load, i64, ['i64->ptr', cur_w], 3]]
                     ]
                 ],
                 [
@@ -4965,7 +4953,14 @@ xa_air_rt_w1d_hamt_part_15b() ->
                 ],
                 [ret, [nil]]
             ]
-        ],
+        ]
+    ].
+
+%% Part 15c of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-hamt-a-routines:
+%% `rt_b_map_get_str_sub` (1 non-cold sub-node continuation for inline short-string root probes).
+% local
+xa_air_rt_w1d_hamt_part_15c() ->
+    [
         [
             routine,
             "rt_b_map_get_str_sub",
@@ -5596,6 +5591,7 @@ xa_air_rt_w1d_hamt_a_routines() ->
             xa_air_rt_w1d_hamt_part_14(),
             xa_air_rt_w1d_hamt_part_15(),
             xa_air_rt_w1d_hamt_part_15b(),
+            xa_air_rt_w1d_hamt_part_15c(),
             xa_air_rt_w1d_hamt_part_16()
         ]
     ).

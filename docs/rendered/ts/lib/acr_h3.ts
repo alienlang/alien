@@ -937,7 +937,7 @@ export namespace acr_h3 {
     }
   }
 
-  /** Parse a three-digit :status value, or -1. */
+  /** Parse a three-digit :status value in 100..599, or -1. */
   // local
   function parseStatus(s: string): bigint {
     if ((!(al_len(s) === 3n))) {
@@ -946,7 +946,7 @@ export namespace acr_h3 {
       const a = al_wrap((al_at(s, 0n) - 48n));
       const b = al_wrap((al_at(s, 1n) - 48n));
       const c = al_wrap((al_at(s, 2n) - 48n));
-      if (((a < 1n) || (a > 9n) || (b < 0n) || (b > 9n) || (c < 0n) || (c > 9n))) {
+      if (((a < 1n) || (a > 5n) || (b < 0n) || (b > 9n) || (c < 0n) || (c > 9n))) {
         return -1n;
       } else {
         return al_wrap((al_wrap((a * 100n)) + al_wrap((al_wrap((b * 10n)) + c))));

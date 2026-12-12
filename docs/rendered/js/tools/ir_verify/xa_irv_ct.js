@@ -3145,13 +3145,18 @@ function xcbArchCtx(c, arch) {
   }
 }
 
-/** Decimal value of the digit string s from i. */
-/** @param {string} s @param {bigint} i @param {bigint} acc @returns {bigint} */
+/** Decimal value of the digit string s from i, returning nil on 61-bit fixnum overflow so callers fail closed. */
+/** @param {string} s @param {bigint} i @param {bigint} acc @returns {(bigint | null)} */
 function xcbDigits(s, i, acc) {
   if ((i >= al_len(s))) {
     return acc;
   } else {
-    return xcbDigits(s, al_wrap((i + 1n)), al_wrap((al_wrap((acc * 10n)) + al_wrap((al_at(s, i) - 48n)))));
+    const d = al_wrap((al_at(s, i) - 48n));
+    if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
+      return null;
+    } else {
+      return xcbDigits(s, al_wrap((i + 1n)), al_wrap((al_wrap((acc * 10n)) + d)));
+    }
   }
 }
 

@@ -175,21 +175,26 @@ xaf_ms_since(T0) ->
         false -> al_div(Dt, 1000000)
     end.
 
-%% Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-% -spec xaf_parse_uint_loop(string(), integer(), integer(), any()) -> any().
+%% Tail-recursively parse unsigned base-10 ASCII digits in 61-bit fixnum range, returning nil on non-digits or overflow.
+% -spec xaf_parse_uint_loop(string(), integer(), integer(), integer()) -> integer() | nil.
 xaf_parse_uint_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
         false ->
             C = al_at(S, I),
             case ((C >= 48) andalso (C =< 57)) of
-                true -> xaf_parse_uint_loop(S, al_wrap((I + 1)), N, ((Acc * 10) + al_wrap((C - 48))));
+                true ->
+                    D = al_wrap((C - 48)),
+                    case ((Acc > 115292150460684697) orelse ((Acc =:= 115292150460684697) andalso (D > 5))) of
+                        true -> nil;
+                        false -> xaf_parse_uint_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)))
+                    end;
                 false -> nil
             end
     end.
 
-%% Parse a non-empty unsigned decimal integer string for CLI flags and batch counts.
-% -spec xaf_parse_uint(string()) -> any().
+%% Parse a non-empty unsigned 61-bit decimal integer string for CLI flags and batch counts.
+% -spec xaf_parse_uint(string()) -> integer() | nil.
 xaf_parse_uint(S) ->
     N = al_len(S),
     case (N =:= 0) of
@@ -1878,7 +1883,26 @@ xaf_ir_summary_self_test() ->
                                                 true ->
                                                     case al_truthy(xaf_ir_output_has_skip_p(PassSkip, "")) of
                                                         true ->
-                                                            xaf_ir_output_has_skip_p("[SKIP] encoder: as not found\n", "");
+                                                            case al_truthy(xaf_ir_output_has_skip_p("[SKIP] encoder: as not found\n", "")) of
+                                                                true ->
+                                                                    case (xaf_parse_uint("1152921504606846975") =:= 1152921504606846975) of
+                                                                        true ->
+                                                                            case al_null(xaf_parse_uint("1152921504606846976")) of
+                                                                                true ->
+                                                                                    case al_null(xaf_parse_uint("9999999999999999999999999999")) of
+                                                                                        true ->
+                                                                                            begin
+                                                                                                {values, Bok, _Bm, _Bt, _Berr} = xaf_parse_batch_out_loop("BATCH_OK 9999999999999999999999999999 0\n", 0, 40, 1, 0, #{}, nil, 0),
+                                                                                                (Bok =:= nil orelse Bok =:= [])
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
                                                         false -> nil
                                                     end;
                                                 false -> nil

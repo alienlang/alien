@@ -1,5 +1,5 @@
 # [Alien pure view (python) | 22 fns, 0 structs | 5 effectful]
-# effects: sys-exec=3
+# effects: sys-exec=5
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -502,6 +502,30 @@ def xal_as_st_cli_check(as_dir: str, src: str) -> bool:
     _wc = write_file(col_src, src)
     ex_cali = xal_as_exec_self(["--alien-s", "--source", (col_src + ":add_one"), "--out", col_src])
     cali_ok = (al_bool((not al_num_eq(nth(0, ex_cali), 0))) and al_equal(read_file(col_src), src))
+    ex_cplain = xal_as_exec_self([
+        "--alien-s",
+        "--source",
+        col_src,
+        "--module",
+        "AlienSSelfTest",
+        "--import-prelude",
+        "--mmio-model",
+        "trace",
+        "--isa-oracle",
+        "aarch64"
+    ])
+    cplain_ok = al_bool(al_num_eq(nth(0, ex_cplain), 0))
+    nr_path = (col_dir + "/no_read.aln")
+    _wnr = write_file(nr_path, src)
+    _ch0 = sys_exec(["/bin/chmod", "000", nr_path], "")
+    ex_nr = xal_as_exec_self(["--alien-s", "--file", nr_path])
+    _ch6 = sys_exec(["/bin/chmod", "644", nr_path], "")
+    nr_ok = (
+        al_bool((not al_num_eq(nth(0, ex_nr), 0))) and
+        al_bool((not al_truthy(xal_str_contains_p(nth(2, ex_nr), "Backtrace"))))
+    )
+    ex_jb = xal_as_exec_self(["--jobs", "999999999999999999999999999999"])
+    jb_ok = al_bool(al_num_eq(nth(0, ex_jb), 2))
     ex_dir = xal_as_exec_self(["--file", pure_p, "--out", as_dir])
     dir_ok = (
         al_bool((not al_num_eq(nth(0, ex_dir), 0))) and
@@ -518,7 +542,19 @@ def xal_as_st_cli_check(as_dir: str, src: str) -> bool:
                             (
                                 (
                                     (
-                                        ((dd_ok if al_truthy(dir_ok) else None) if al_truthy(cali_ok) else None)
+                                        (
+                                            (
+                                                (
+                                                    ((dd_ok if al_truthy(dir_ok) else None) if al_truthy(jb_ok) else None)
+                                                    if al_truthy(nr_ok)
+                                                    else None
+                                                )
+                                                if al_truthy(cplain_ok)
+                                                else None
+                                            )
+                                            if al_truthy(cali_ok)
+                                            else None
+                                        )
                                         if al_truthy(ali_ok)
                                         else None
                                     )

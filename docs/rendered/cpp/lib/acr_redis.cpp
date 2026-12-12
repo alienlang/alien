@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 98 fns, 12 structs | 44 effectful]
+// [Alien pure view (cpp) | 97 fns, 12 structs | 43 effectful]
 // effects: spawn=3
 
 #include <any>
@@ -776,7 +776,6 @@ struct PoolSt;
 [[nodiscard]] bool valid_bignum_p(std::string s);
 [[nodiscard]] Result<double, std::string> parse_resp_double(std::string s);
 [[nodiscard]] Result<std::pair<RespVal, int64_t>, std::string> decode_resp_depth(std::string buf, int64_t n, int64_t pos, int64_t depth);
-[[nodiscard]] Result<std::pair<RespVal, std::pair<std::string, int64_t>>, std::string> resp_fill(int64_t fd, std::vector<std::string> chunks, int64_t total, int64_t last, int64_t need, bool exact, int64_t deadline, bool blocking);
 
 /// Maximum aggregate nesting depth allowed during RESP3/RESP2 encoding and decoding.
 [[nodiscard]] int64_t resp_max_depth() {
@@ -1875,74 +1874,14 @@ template <typename M = AlVal>
   }
 }
 
-/// Decode the joined chunks once enough bytes arrived: immediately on an exact-length hit, when the
-/// socket drained, when hitting the buffer cap, or when total doubled since the last attempt.
+/// Self-tail-recursive RESP read/decode loop: reads without overshooting exact frame ends or the 16 MiB
+/// cap, and attempts decode on exact-length hits, drained reads, buffer cap, or 2x growth (O(1) stack).
 // local
 // effects: !io
-[[nodiscard]] Result<std::pair<RespVal, std::pair<std::string, int64_t>>, std::string> resp_attempt(int64_t fd, std::vector<std::string> chunks, int64_t total, int64_t last, int64_t need, bool exact, int64_t deadline, bool drained) {
-  if (((total >= need) && (exact || drained || (total >= al_fx_mul(int64_t{2}, last)))) ||
-    (total >= int64_t{16842768})) {
-    const auto joined = join_chunks(chunks);
-    (void)(resp_decode_at(joined, int64_t{0}));
-    if (false) {
-      return ok(al_cons(al_head(p), al_cons(joined, al_tail(p))));
-    }
-    if (false) {
-      if (err_incomplete_p(e)) {
-        if (total >= int64_t{16842768}) {
-          return err("limit: RESP frame buffer exceeded 16 MiB");
-        } else {
-          const auto np = resp_need(joined);
-          return resp_fill(
-            fd,
-            std::vector<std::string>{joined},
-            total,
-            total,
-            al_head(np),
-            al_truthy(al_tail(np)),
-            deadline,
-            true
-          );
-        }
-      } else {
-        return err(e);
-      }
-    }
-    return {};
-  } else {
-    return resp_fill(fd, chunks, total, last, need, exact, deadline, drained);
-  }
-}
-
-/// Read more bytes into the chunk list without overshooting a known exact frame end or the 16 MiB
-/// frame buffer cap, so pipelined replies following a large frame never trigger false buffer overflow.
-// local
-// effects: !io
-[[nodiscard]] Result<std::pair<RespVal, std::pair<std::string, int64_t>>, std::string> resp_fill(int64_t fd, std::vector<std::string> chunks, int64_t total, int64_t last, int64_t need, bool exact, int64_t deadline, bool blocking) {
-  const auto tmo = al_if(blocking, [&]() { return remaining_ms(deadline); }, [&]() { return int64_t{0}; });
-  const auto rem_cap = al_fx_sub(int64_t{16842768}, total);
-  const auto rem_exact = al_if((exact && (need > total)), [&]() { return al_fx_sub(need, total); }, [&]() { return rem_cap; });
-  const auto want0 = al_if((rem_exact < rem_cap), [&]() { return rem_exact; }, [&]() { return rem_cap; });
-  const auto want = [&]() -> AlVal {
-    if (want0 > int64_t{65536}) {
-      return int64_t{65536};
-    } else if (want0 < int64_t{1}) {
-      return int64_t{1};
-    } else {
-      return want0;
-    }
-  }();
-  if (blocking && (tmo <= int64_t{0})) {
-    return err("io: Redis request deadline exceeded");
-  } else {
-    const auto chunk = net::acr_tcp_read_opt(fd, want, tmo);
-    if (al_is_null(chunk)) {
-      if (blocking) {
-        return err("io: TCP read timeout or error");
-      } else {
-        return resp_attempt(fd, chunks, total, last, need, exact, deadline, true);
-      }
-    } else if (al_len(chunk) == int64_t{0}) {
+[[nodiscard]] Result<std::pair<RespVal, std::pair<std::string, int64_t>>, std::string> resp_fill(int64_t fd, std::vector<std::string> chunks, int64_t total, int64_t last, int64_t need, bool exact, int64_t deadline, bool blocking, bool try_now) {
+  if (try_now) {
+    if (((total >= need) && (exact || blocking || (total >= al_fx_mul(int64_t{2}, last)))) ||
+      (total >= int64_t{16842768})) {
       const auto joined = join_chunks(chunks);
       (void)(resp_decode_at(joined, int64_t{0}));
       if (false) {
@@ -1950,15 +1889,72 @@ template <typename M = AlVal>
       }
       if (false) {
         if (err_incomplete_p(e)) {
-          return err("io: unexpected EOF from Redis server");
+          if (total >= int64_t{16842768}) {
+            return err("limit: RESP frame buffer exceeded 16 MiB");
+          } else {
+            const auto np = resp_need(joined);
+            return resp_fill(
+              fd,
+              std::vector<std::string>{joined},
+              total,
+              total,
+              al_head(np),
+              al_truthy(al_tail(np)),
+              deadline,
+              true,
+              false
+            );
+          }
         } else {
           return err(e);
         }
       }
       return {};
     } else {
-      const auto nt = al_fx_add(total, al_len(chunk));
-      return resp_attempt(fd, al_cons(chunk, chunks), nt, last, need, exact, deadline, false);
+      return resp_fill(fd, chunks, total, last, need, exact, deadline, blocking, false);
+    }
+  } else {
+    const auto tmo = al_if(blocking, [&]() { return remaining_ms(deadline); }, [&]() { return int64_t{0}; });
+    const auto rem_cap = al_fx_sub(int64_t{16842768}, total);
+    const auto rem_exact = al_if((exact && (need > total)), [&]() { return al_fx_sub(need, total); }, [&]() { return rem_cap; });
+    const auto want0 = al_if((rem_exact < rem_cap), [&]() { return rem_exact; }, [&]() { return rem_cap; });
+    const auto want = [&]() -> AlVal {
+      if (want0 > int64_t{65536}) {
+        return int64_t{65536};
+      } else if (want0 < int64_t{1}) {
+        return int64_t{1};
+      } else {
+        return want0;
+      }
+    }();
+    if (blocking && (tmo <= int64_t{0})) {
+      return err("io: Redis request deadline exceeded");
+    } else {
+      const auto chunk = net::acr_tcp_read_opt(fd, want, tmo);
+      if (al_is_null(chunk)) {
+        if (blocking) {
+          return err("io: TCP read timeout or error");
+        } else {
+          return resp_fill(fd, chunks, total, last, need, exact, deadline, true, true);
+        }
+      } else if (al_len(chunk) == int64_t{0}) {
+        const auto joined = join_chunks(chunks);
+        (void)(resp_decode_at(joined, int64_t{0}));
+        if (false) {
+          return ok(al_cons(al_head(p), al_cons(joined, al_tail(p))));
+        }
+        if (false) {
+          if (err_incomplete_p(e)) {
+            return err("io: unexpected EOF from Redis server");
+          } else {
+            return err(e);
+          }
+        }
+        return {};
+      } else {
+        const auto nt = al_fx_add(total, al_len(chunk));
+        return resp_fill(fd, al_cons(chunk, chunks), nt, last, need, exact, deadline, false, true);
+      }
     }
   }
 }
@@ -1986,7 +1982,8 @@ template <typename M = AlVal>
         al_head(np),
         al_truthy(al_tail(np)),
         deadline,
-        true
+        true,
+        false
       );
     } else {
       return err(e);

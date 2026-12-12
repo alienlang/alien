@@ -1474,7 +1474,10 @@ private fun xaeParityT7TypesRawStructs(): Any? {
 // Check evaluator regressions in equality, actor messaging, and value guards.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 private fun xaeParityT7TypesWave8Eval(): Any? {
-    return ((xaeCheckEval(
+    return (xaeMacMgidLoop("__mg_1152921504606846975_x", 5L, 26L, 0L) == 1152921504606846975L &&
+        xaeMacMgidLoop("__mg_1152921504606846976_x", 5L, 26L, 0L) == -1L &&
+        xaeMacParseMgId("__mg_99999999999999999999999999_x", 5L, 33L, 0L) == -1L &&
+        (xaeCheckEval(
             "w8-eval1-deep-list-equal",
             "(def mk (n acc) (if (= n 0) acc (mk (- n 1) (cons 1 acc))))\n       (equal (mk 600 nil) (mk 600 nil))",
             true
