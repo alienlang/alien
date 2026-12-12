@@ -8,9 +8,9 @@
   (import result :as res)
   (export
     int-in-list? index-of-int remove-int insert-int-at max2
-    ht-pow2 ht-nz-put ht-nz-get ht-gen-put
-    compute-lis-indices compute-lis-mask compute-lis-mask-vec
-    bit-init plan-moves-bit plan-moves-bit-vec
+    ht-pow2 ht-nz-put ht-nz-get
+    compute-lis-indices compute-lis-mask
+    bit-init plan-moves-bit
     plan-child-moves plan-moves-rtl)
 
   ;; Return true iff integer x appears in list xs.
@@ -53,31 +53,25 @@
                      (key i64) (slot i64)) -> !i64-vec
     (if (>= lo hi)
       (i64-vec-set tp slot lo)
-      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+      (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
              (v (i64-vec-ref vals (i64-vec-ref tp mid))))
         (if (< v key)
           (lis-lb-slot vals tp (fx+ mid 1) hi key slot)
           (lis-lb-slot vals tp lo mid key slot)))))
 
   ;; Populate tails[0..n-1], prev[n..2n-1], and tlen at tp[2n] in-place via FBIP.
-  ;; O(1) tail-extend fast path skips binary search when key > vals[tp[tlen-1]] (99% of rotated/append lists).
   (def- lis-fill-packed ((vals i64-vec) (tp !i64-vec) (i i64) (n i64) (tlen i64)) -> !i64-vec
     (if (>= i n)
       (i64-vec-set tp (fx* 2 n) tlen)
-      (let ((key (i64-vec-ref vals i)))
-        (if (or (= tlen 0) (< (i64-vec-ref vals (i64-vec-ref tp (fx- tlen 1))) key))
-          (let* ((pidx (if (> tlen 0) (i64-vec-ref tp (fx- tlen 1)) -1))
-                 ((tp1 !i64-vec) (i64-vec-set tp (fx+ n i) pidx))
-                 ((tp2 !i64-vec) (i64-vec-set tp1 tlen i)))
-            (lis-fill-packed vals tp2 (fx+ i 1) n (fx+ tlen 1)))
-          (let* ((slot (fx* 2 n))
-                 ((tp1 !i64-vec) (lis-lb-slot vals tp 0 tlen key slot))
-                 (pos (i64-vec-ref tp1 slot))
-                 (pidx (if (> pos 0) (i64-vec-ref tp1 (fx- pos 1)) -1))
-                 ((tp2 !i64-vec) (i64-vec-set tp1 (fx+ n i) pidx))
-                 ((tp3 !i64-vec) (i64-vec-set tp2 pos i))
-                 (ntlen (if (= pos tlen) (fx+ tlen 1) tlen)))
-            (lis-fill-packed vals tp3 (fx+ i 1) n ntlen))))))
+      (let* ((key (i64-vec-ref vals i))
+             (slot (fx* 2 n))
+             ((tp1 !i64-vec) (lis-lb-slot vals tp 0 tlen key slot))
+             (pos (i64-vec-ref tp1 slot))
+             (pidx (if (> pos 0) (i64-vec-ref tp1 (fx- pos 1)) -1))
+             ((tp2 !i64-vec) (i64-vec-set tp1 (fx+ n i) pidx))
+             ((tp3 !i64-vec) (i64-vec-set tp2 pos i))
+             (ntlen (if (= pos tlen) (fx+ tlen 1) tlen)))
+        (lis-fill-packed vals tp3 (fx+ i 1) n ntlen))))
 
   ;; Reconstruct LIS values by walking packed prev[] links backward from cur.
   (def- lis-reconstruct ((vals i64-vec) (tp i64-vec) (n i64)
@@ -107,17 +101,14 @@
             nil
             (lis-reconstruct vals tp n (i64-vec-ref tp (fx- tlen 1)) nil))))))
 
-  ;; Compute LIS membership mask directly over vals[0..k-1] without allocating a list or copying.
-  (def compute-lis-mask-vec ((vals i64-vec) (k i64)) -> i64-vec
-    (let* ((tp (lis-fill-packed vals (i64-vec-make (fx+ (fx* 2 k) 1) -1) 0 k 0))
+  ;; Compute LIS membership mask (marks[old_idx] = 1 iff in LIS) for a permutation of 0..k-1.
+  (def compute-lis-mask ((old-indices (list i64)) (k i64)) -> i64-vec
+    (let* ((vals (i64-vec-from-list old-indices))
+           (tp (lis-fill-packed vals (i64-vec-make (fx+ (fx* 2 k) 1) -1) 0 k 0))
            (tlen (i64-vec-ref tp (fx* 2 k))))
       (if (<= tlen 0)
         (i64-vec-make k 0)
         (lis-mark-loop vals tp k (i64-vec-ref tp (fx- tlen 1)) (i64-vec-make k 0)))))
-
-  ;; Compute LIS membership mask (marks[old_idx] = 1 iff in LIS) for a permutation of 0..k-1.
-  (def compute-lis-mask ((old-indices (list i64)) (k i64)) -> i64-vec
-    (compute-lis-mask-vec (i64-vec-from-list old-indices) k))
 
   ;; Initialize 1-indexed Fenwick tree bit[1..k] representing an array of k ones.
   (def bit-init ((bit !i64-vec) (i i64) (k i64)) -> !i64-vec
@@ -164,27 +155,6 @@
                      (tidx (i64-vec-ref bit2 0)))
                 (plan-moves-bit (cdr rev-ids) (cdr rev-pos) in-lis bit2 k
                                 active-r end-cnt (cons (cons u tidx) acc)))))))))
-
-  ;; Flat vector variant of plan-moves-bit: walks idx = k-1 down to 0 over mb[0..k-1] (kept old-idxs)
-  ;; and mb[id-base..id-base+k-1] (kept node-ids) with zero intermediate lists or reverses.
-  (def plan-moves-bit-vec ((mb i64-vec) (id-base i64) (in-lis i64-vec)
-                           (bit !i64-vec) (idx i64) (k i64) (active-r i64) (end-cnt i64)
-                           (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (< idx 0)
-      (reverse acc)
-      (let ((u (i64-vec-ref mb (fx+ id-base idx)))
-            (p (i64-vec-ref mb idx)))
-        (if (= (i64-vec-ref in-lis p) 1)
-          (plan-moves-bit-vec mb id-base in-lis bit (fx- idx 1) k p 0 acc)
-          (let* (((bit1 !i64-vec) (bit-dec bit (fx+ p 1) k)))
-            (if (< active-r 0)
-              (plan-moves-bit-vec mb id-base in-lis bit1 (fx- idx 1) k
-                                  active-r (fx+ end-cnt 1)
-                                  (cons (cons u (fx- (fx- k 1) end-cnt)) acc))
-              (let* (((bit2 !i64-vec) (bit-sum-slot0 bit1 active-r 0))
-                     (tidx (i64-vec-ref bit2 0)))
-                (plan-moves-bit-vec mb id-base in-lis bit2 (fx- idx 1) k
-                                    active-r end-cnt (cons (cons u tidx) acc)))))))))
 
   ;; Preserve the public helper's list-splice semantics for non-permutations
   ;; and non-monotonic anchors, which the tree reconciler never produces.
@@ -236,23 +206,6 @@
   ;; Lookup key in a 0-empty open-addressed i64-vec table, returning stored val > 0 or 0 if absent.
   (def ht-nz-get ((ht i64-vec) (mask i64) (key i64)) -> i64
     (ht-nz-get-probe ht mask key (fxand (fx* key 2654435761) mask)))
-
-  ;; Generation-stamped probe into reusable open-addressed i64-vec set [k0, gen0, ..., status].
-  ;; O(1) logical clear between groups by incrementing gen > 0; sets status-slot = gen on duplicate key.
-  (def- ht-gen-put-probe ((ht !i64-vec) (mask i64) (status-slot i64) (gen i64)
-                          (key i64) (slot i64)) -> !i64-vec
-    (let* ((off (fxshl slot 1))
-           (g (i64-vec-ref ht (fx+ off 1))))
-      (cond
-        ((not (= g gen))
-         (let (((ht1 !i64-vec) (i64-vec-set ht off key)))
-           (i64-vec-set ht1 (fx+ off 1) gen)))
-        ((= (i64-vec-ref ht off) key) (i64-vec-set ht status-slot gen))
-        (t (ht-gen-put-probe ht mask status-slot gen key (fxand (fx+ slot 1) mask))))))
-
-  ;; Insert key into reusable generation-stamped open-addressed i64-vec set; sets status-slot=gen on dup.
-  (def ht-gen-put ((ht !i64-vec) (mask i64) (status-slot i64) (gen i64) (key i64)) -> !i64-vec
-    (ht-gen-put-probe ht mask status-slot gen key (fxand (fx* key 2654435761) mask)))
 
   ;; Probe open-addressed i64-vec table [k0, v0, ... , status] to insert (key -> pos); sets status=1 on -1 or dup.
   (def- ht-put-probe ((ht !i64-vec) (mask i64) (status-slot i64)

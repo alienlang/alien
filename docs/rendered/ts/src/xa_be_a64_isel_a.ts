@@ -860,12 +860,16 @@ export function xaBeA64EmitAluGpr(rrOp: unknown, kind: unknown, dstXloc: unknown
     const __th_4 = xaBeA64WrapRegWidth(rD, dty, true, __th_3);
     return xaBeA64StoreGpr(dstXloc, rD, __th_4);
   } else {
+    const t0 = xaBeA64PickGprTemp(((dg >= 0n) ? [dg] : null));
+    const tmp0 = xaBeA64FrTmp0(fr);
     const __th_1 = st;
-    const __th_2 = xaBeA64LoadOpGpr(lhs, 17n, locMap, vmap, fr, null, dataMap, __th_1);
-    const __th_3 = xaBeA64LoadOpGpr(rhs, 16n, locMap, vmap, fr, null, dataMap, __th_2);
-    const __th_4 = xaBeA64Emit([rrOp, rD, 17n, 16n], __th_3);
-    const __th_5 = xaBeA64WrapRegWidth(rD, dty, true, __th_4);
-    return xaBeA64StoreGpr(dstXloc, rD, __th_5);
+    const __th_2 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp0, 17n, __th_1);
+    const __th_3 = xaBeA64LoadOpGpr(lhs, t0, locMap, vmap, fr, null, dataMap, __th_2);
+    const __th_4 = xaBeA64LoadOpGpr(rhs, 16n, locMap, vmap, fr, null, dataMap, __th_3);
+    const __th_5 = xaBeA64Emit([rrOp, rD, t0, 16n], __th_4);
+    const __th_6 = xaBeA64WrapRegWidth(rD, dty, true, __th_5);
+    const __th_7 = xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp0, 17n, __th_6);
+    return xaBeA64StoreGpr(dstXloc, rD, __th_7);
   }
 }
 
@@ -875,9 +879,8 @@ export function xaBeA64EmitAluOvfCore(opKind: unknown, dRes: unknown, dFlag: unk
   const fg = (al_truthy(matFlagP) ? xaBeA64OpGprId(dFlag) : 0n);
   const isMul = al_eq(opKind, sym("mul-ovf"));
   const commP = (
-    al_truthy((al_truthy(isMul) ? isMul : (al_eq(opKind, sym("add-ovf")) || al_eq(opKind, sym("add-c")))))
-      ? (al_eq(xaAirVOpTag(opA), sym("imm-i")) && al_bool((!(al_eq(xaAirVOpTag(opB), sym("imm-i"))))))
-      : null
+    (al_eq(opKind, sym("add-ovf")) || al_eq(opKind, sym("add-c"))) &&
+    (al_eq(xaAirVOpTag(opA), sym("imm-i")) && al_bool((!(al_eq(xaAirVOpTag(opB), sym("imm-i"))))))
   );
   const lhs = (al_truthy(commP) ? opB : opA);
   const rhs = (al_truthy(commP) ? opA : opB);
@@ -932,10 +935,14 @@ export function xaBeA64EmitAluOvfCore(opKind: unknown, dRes: unknown, dFlag: unk
       const __th_2 = xaBeA64LoadOpGpr(lhs, 16n, locMap, vmap, fr, null, dataMap, __th_1);
       return xaBeA64Emit([rrOp, rRes, 16n, bg], __th_2);
     })() : (() => {
+      const t0 = xaBeA64PickGprTemp(((dg >= 0n) ? [dg] : null));
+      const tmp0 = xaBeA64FrTmp0(fr);
       const __th_1 = st;
-      const __th_2 = xaBeA64LoadOpGpr(lhs, 17n, locMap, vmap, fr, null, dataMap, __th_1);
-      const __th_3 = xaBeA64LoadOpGpr(rhs, 16n, locMap, vmap, fr, null, dataMap, __th_2);
-      return xaBeA64Emit([rrOp, rRes, 17n, 16n], __th_3);
+      const __th_2 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp0, 17n, __th_1);
+      const __th_3 = xaBeA64LoadOpGpr(lhs, t0, locMap, vmap, fr, null, dataMap, __th_2);
+      const __th_4 = xaBeA64LoadOpGpr(rhs, 16n, locMap, vmap, fr, null, dataMap, __th_3);
+      const __th_5 = xaBeA64Emit([rrOp, rRes, t0, 16n], __th_4);
+      return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp0, 17n, __th_5);
     })()))));
     const st2 = ((dg < 0n) ? xaBeA64StoreGpr(dRes, rRes, st1) : st1);
     const st3 = (
@@ -950,22 +957,46 @@ export function xaBeA64EmitAluOvfCore(opKind: unknown, dRes: unknown, dFlag: unk
     );
     return cons(cc, st3);
   } else {
-    return xaBeA64EmitMulOvfCore(
-      dRes,
-      dFlag,
-      matFlagP,
-      dg,
-      fg,
-      lhs,
-      rhs,
-      ag,
-      bg,
-      locMap,
-      vmap,
-      fr,
-      dataMap,
-      st
+    const tmp0 = xaBeA64FrTmp0(fr);
+    const tmp1 = xaBeA64FrTmp1(fr);
+    const forb0 = (() => {
+      const f0 = ((bg >= 0n) ? [bg] : null);
+      if ((dg >= 0n)) {
+        return cons(dg, f0);
+      } else {
+        return f0;
+      }
+    })();
+    const t0 = ((ag >= 0n) ? ag : xaBeA64PickGprTemp(forb0));
+    const forb1 = ((dg >= 0n) ? [t0, dg] : [t0]);
+    const t1 = ((bg >= 0n) ? bg : xaBeA64PickGprTemp(forb1));
+    const saveT0 = al_bool((ag < 0n));
+    const saveT1 = (al_bool((bg < 0n)) && al_bool((!(t1 === t0))));
+    const rRes = ((dg >= 0n) ? dg : 17n);
+    const s0 = (al_truthy(saveT0) ? xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp0, 17n, st) : st);
+    const s1 = (al_truthy(saveT1) ? xaBeA64EmitStoreOff(sym("x"), t1, 29n, tmp1, 17n, s0) : s0);
+    const s2 = (al_truthy(saveT0) ? xaBeA64LoadOpGpr(opA, t0, locMap, vmap, fr, null, dataMap, s1) : s1);
+    const s3 = ((bg < 0n) ? xaBeA64LoadOpGpr(opB, t1, locMap, vmap, fr, null, dataMap, s2) : s2);
+    const s4 = (() => {
+      const __th_1 = s3;
+      const __th_2 = xaBeA64Emit([sym("smulh"), 16n, t0, t1], __th_1);
+      const __th_3 = xaBeA64Emit([sym("mul"), rRes, t0, t1], __th_2);
+      return xaBeA64Emit([sym("cmp-r-asr63"), 16n, rRes], __th_3);
+    })();
+    const s5 = (al_truthy(saveT1) ? xaBeA64EmitLoadOff(sym("x"), t1, 29n, tmp1, 17n, s4) : s4);
+    const s6 = (al_truthy(saveT0) ? xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp0, 17n, s5) : s5);
+    const s7 = ((dg < 0n) ? xaBeA64StoreGpr(dRes, rRes, s6) : s6);
+    const s8 = (
+      (!al_truthy(matFlagP))
+        ? s7
+        : (() => {
+          const rFlg = ((fg >= 0n) ? fg : 16n);
+          const __th_1 = s7;
+          const __th_2 = xaBeA64Emit([sym("cset"), rFlg, "ne"], __th_1);
+          return xaBeA64StoreGpr(dFlag, rFlg, __th_2);
+        })()
     );
+    return cons("ne", s8);
   }
 }
 
@@ -1078,10 +1109,14 @@ export function xaBeA64EmitCmpFlags(forbid: unknown, opA: unknown, opB: unknown,
     const __th_2 = xaBeA64LoadOpGpr(opA, 16n, locMap, vmap, fr, null, dataMap, __th_1);
     return xaBeA64Emit([sym("cmp-r"), 16n, bg], __th_2);
   } else {
+    const t0 = xaBeA64PickGprTemp(forbid);
+    const tmp0 = xaBeA64FrTmp0(fr);
     const __th_1 = st;
-    const __th_2 = xaBeA64LoadOpGpr(opA, 17n, locMap, vmap, fr, null, dataMap, __th_1);
-    const __th_3 = xaBeA64LoadOpGpr(opB, 16n, locMap, vmap, fr, null, dataMap, __th_2);
-    return xaBeA64Emit([sym("cmp-r"), 17n, 16n], __th_3);
+    const __th_2 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp0, 17n, __th_1);
+    const __th_3 = xaBeA64LoadOpGpr(opA, t0, locMap, vmap, fr, null, dataMap, __th_2);
+    const __th_4 = xaBeA64LoadOpGpr(opB, 16n, locMap, vmap, fr, null, dataMap, __th_3);
+    const __th_5 = xaBeA64Emit([sym("cmp-r"), t0, 16n], __th_4);
+    return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp0, 17n, __th_5);
   }
 }
 
@@ -1272,11 +1307,6 @@ export function xaBeA64EmitAddrAdd(addrReg: unknown, opBase: unknown, opOff: unk
       const __th_1 = st;
       const __th_2 = xaBeA64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, null, dataMap, __th_1);
       return xaBeA64Emit([sym("add-r"), addrReg, addrReg, og], __th_2);
-    } else if ((!(addrReg === 17n))) {
-      const __th_1 = st;
-      const __th_2 = xaBeA64LoadOpGpr(opOff, 17n, locMap, vmap, fr, null, dataMap, __th_1);
-      const __th_3 = xaBeA64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, null, dataMap, __th_2);
-      return xaBeA64Emit([sym("add-r"), addrReg, addrReg, 17n], __th_3);
     } else {
       const t0 = xaBeA64PickGprTemp(((bg >= 0n) ? [addrReg, bg] : [addrReg]));
       const tmp2 = xaBeA64FrTmp2(fr);
@@ -1484,65 +1514,31 @@ export function xaBeA64StoreToMem(ty: unknown, baseReg: unknown, disp: unknown, 
   if (al_truthy(atomP)) {
     const areg = ((baseReg === 17n) ? 16n : 17n);
     const stlrOp = ((al_equal(ty, "b1") || al_equal(ty, "i8")) ? sym("stlr-b") : (al_equal(ty, "i16") ? sym("stlr-h") : ((al_equal(ty, "i32") || al_equal(ty, "f32")) ? sym("stlr-w") : sym("stlr-x"))));
-    const plainIntP = (
-      al_bool((!(al_equal(ty, "b1")))) &&
-      (al_bool((!(al_equal(ty, "f32")))) && al_bool((!(al_equal(ty, "f64")))))
+    const t0 = xaBeA64PickGprTemp([baseReg]);
+    const tmp1 = xaBeA64FrTmp1(fr);
+    const s0 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp1, 17n, st);
+    const s1 = (al_equal(ty, "f32") ? (() => {
+      const __th_1 = s0;
+      const __th_2 = xaBeA64LoadOpFprTypedWithTmp(opVal, "f32", 30n, ctmp, locMap, vmap, fr, dataMap, __th_1);
+      return xaBeA64Emit([sym("fmov-xs"), t0, 30n], __th_2);
+    })() : (al_equal(ty, "f64") ? (() => {
+      const __th_1 = s0;
+      const __th_2 = xaBeA64LoadOpFprWithTmp(opVal, 30n, ctmp, locMap, vmap, fr, dataMap, __th_1);
+      return xaBeA64Emit([sym("fmov-xd"), t0, 30n], __th_2);
+    })() : xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, null, dataMap, s0)));
+    const s2 = (
+      al_equal(ty, "b1")
+        ? (() => {
+          const __th_1 = s1;
+          const __th_2 = xaBeA64Emit([sym("cmp-i"), t0, 0n], __th_1);
+          return xaBeA64Emit([sym("cset"), t0, "ne"], __th_2);
+        })()
+        : s1
     );
-    const imm0P = (
-      al_truthy(plainIntP)
-        ? (al_eq(xaAirVOpTag(opVal), sym("imm-i")) && al_equal(xaAirVOpArg1(opVal), 0n))
-        : null
-    );
-    if ((al_truthy(plainIntP) && ((vg >= 0n) || al_truthy(imm0P)))) {
-      const vreg = ((vg >= 0n) ? vg : 31n);
-      if (al_equal(disp, 0n)) {
-        return xaBeA64Emit([stlrOp, vreg, baseReg], st);
-      } else {
-        const __th_1 = st;
-        const __th_2 = xaBeA64EmitAddOff(areg, baseReg, disp, ((areg === 17n) ? 16n : 17n), __th_1);
-        return xaBeA64Emit([stlrOp, vreg, areg], __th_2);
-      }
-    } else if ((al_truthy(plainIntP) && al_equal(disp, 0n))) {
-      const vreg = ((baseReg === 16n) ? 17n : 16n);
-      const __th_1 = st;
-      const __th_2 = xaBeA64LoadOpGpr(opVal, vreg, locMap, vmap, fr, null, dataMap, __th_1);
-      return xaBeA64Emit([stlrOp, vreg, baseReg], __th_2);
-    } else if ((al_truthy(plainIntP) &&
-      (!(baseReg === 16n)) &&
-      (!(baseReg === 17n)) &&
-      (disp >= -4095n) &&
-      (disp <= 4095n))) {
-      const __th_1 = st;
-      const __th_2 = xaBeA64LoadOpGpr(opVal, 16n, locMap, vmap, fr, null, dataMap, __th_1);
-      const __th_3 = xaBeA64EmitAddOff(17n, baseReg, disp, 17n, __th_2);
-      return xaBeA64Emit([stlrOp, 16n, 17n], __th_3);
-    } else {
-      const t0 = xaBeA64PickGprTemp([baseReg]);
-      const tmp1 = xaBeA64FrTmp1(fr);
-      const s0 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp1, 17n, st);
-      const s1 = (al_equal(ty, "f32") ? (() => {
-        const __th_1 = s0;
-        const __th_2 = xaBeA64LoadOpFprTypedWithTmp(opVal, "f32", 30n, ctmp, locMap, vmap, fr, dataMap, __th_1);
-        return xaBeA64Emit([sym("fmov-xs"), t0, 30n], __th_2);
-      })() : (al_equal(ty, "f64") ? (() => {
-        const __th_1 = s0;
-        const __th_2 = xaBeA64LoadOpFprWithTmp(opVal, 30n, ctmp, locMap, vmap, fr, dataMap, __th_1);
-        return xaBeA64Emit([sym("fmov-xd"), t0, 30n], __th_2);
-      })() : xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, null, dataMap, s0)));
-      const s2 = (
-        al_equal(ty, "b1")
-          ? (() => {
-            const __th_1 = s1;
-            const __th_2 = xaBeA64Emit([sym("cmp-i"), t0, 0n], __th_1);
-            return xaBeA64Emit([sym("cset"), t0, "ne"], __th_2);
-          })()
-          : s1
-      );
-      const __th_1 = s2;
-      const __th_2 = xaBeA64EmitAddOff(areg, baseReg, disp, ((areg === 17n) ? 16n : 17n), __th_1);
-      const __th_3 = xaBeA64Emit([stlrOp, t0, areg], __th_2);
-      return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp1, 17n, __th_3);
-    }
+    const __th_1 = s2;
+    const __th_2 = xaBeA64EmitAddOff(areg, baseReg, disp, ((areg === 17n) ? 16n : 17n), __th_1);
+    const __th_3 = xaBeA64Emit([stlrOp, t0, areg], __th_2);
+    return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp1, 17n, __th_3);
   } else if (al_equal(ty, "f64")) {
     if ((vx >= 0n)) {
       return xaBeA64EmitStoreOff(sym("d"), vx, baseReg, disp, ((baseReg === 17n) ? 16n : 17n), st);
@@ -1567,12 +1563,6 @@ export function xaBeA64StoreToMem(ty: unknown, baseReg: unknown, disp: unknown, 
       const __th_3 = xaBeA64Emit([sym("cmp-i"), 16n, 0n], __th_2);
       const __th_4 = xaBeA64Emit([sym("cset"), 16n, "ne"], __th_3);
       return xaBeA64EmitStoreOff(sym("b"), 16n, baseReg, disp, 17n, __th_4);
-    } else if (al_truthy(xaBeA64OffDirectP(disp, 1n))) {
-      const __th_1 = st;
-      const __th_2 = xaBeA64LoadOpGpr(opVal, 17n, locMap, vmap, fr, null, dataMap, __th_1);
-      const __th_3 = xaBeA64Emit([sym("cmp-i"), 17n, 0n], __th_2);
-      const __th_4 = xaBeA64Emit([sym("cset"), 17n, "ne"], __th_3);
-      return xaBeA64EmitStoreOff(sym("b"), 17n, baseReg, disp, 17n, __th_4);
     } else {
       const t0 = xaBeA64PickGprTemp([baseReg]);
       const tmp1 = xaBeA64FrTmp1(fr);
@@ -1595,7 +1585,8 @@ export function xaBeA64StoreToMem(ty: unknown, baseReg: unknown, disp: unknown, 
       const __th_1 = st;
       const __th_2 = xaBeA64LoadOpGpr(opVal, 16n, locMap, vmap, fr, null, dataMap, __th_1);
       return xaBeA64EmitStoreOff(wk, 16n, baseReg, disp, 17n, __th_2);
-    } else if (al_truthy(xaBeA64OffDirectP(disp, xaBeA64WkScale(wk)))) {
+    } else if ((al_truthy(xaBeA64OffDirectP(disp, xaBeA64WkScale(wk))) &&
+      (al_eq(xaAirVOpTag(opVal), sym("imm-i")) || al_eq(xaAirVOpTag(opVal), sym("imm-nil"))))) {
       const __th_1 = st;
       const __th_2 = xaBeA64LoadOpGpr(opVal, 17n, locMap, vmap, fr, null, dataMap, __th_1);
       return xaBeA64EmitStoreOff(wk, 17n, baseReg, disp, 17n, __th_2);
@@ -1678,11 +1669,6 @@ export function xaBeA64EmitIdxAddr(areg: unknown, opBase: unknown, opIdx: unknow
       ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opBase), locMap, vmap, fr))
       : -1n
   );
-  const ig = (
-    al_eq(xaAirVOpTag(opIdx), sym("var"))
-      ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opIdx), locMap, vmap, fr))
-      : -1n
-  );
   const scVarP = (al_bool((!(opSc === null))) && al_eq(xaAirVOpTag(opSc), sym("var")));
   const sg = (al_truthy(scVarP) ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opSc), locMap, vmap, fr)) : -1n);
   const dispVarP = (al_bool((!(opDisp === null))) && al_eq(xaAirVOpTag(opDisp), sym("var")));
@@ -1695,60 +1681,42 @@ export function xaBeA64EmitIdxAddr(areg: unknown, opBase: unknown, opIdx: unknow
   const scVal = ((opSc === null) ? 8n : (al_truthy(scImmP) ? xaAirVOpArg1(opSc) : -1n));
   const dispImmP = (al_bool((opDisp === null)) || al_eq(xaAirVOpTag(opDisp), sym("imm-i")));
   const dispVal = (((!(opDisp === null)) && al_truthy(dispImmP)) ? xaAirVOpArg1(opDisp) : 0n);
-  const sh = ((scVal === 1n) ? 0n : ((scVal === 2n) ? 1n : ((scVal === 4n) ? 2n : ((scVal === 8n) ? 3n : -1n))));
-  if (((!(areg === 17n)) && al_truthy(dispImmP) && (sh >= 0n))) {
-    const ri = (((ig >= 0n) && (!(ig === areg))) ? ig : 17n);
-    const s0 = ((ri === 17n) ? xaBeA64LoadOpGpr(opIdx, 17n, locMap, vmap, fr, null, dataMap, st) : st);
-    const rb = (((bg >= 0n) && (!(bg === areg))) ? bg : areg);
-    const s1 = ((rb === areg) ? xaBeA64LoadOpGpr(opBase, areg, locMap, vmap, fr, null, dataMap, s0) : s0);
-    const s2 = (
-      (sh === 0n)
-        ? xaBeA64Emit([sym("add-r"), areg, rb, ri], s1)
-        : xaBeA64Emit([sym("add-r-lsl"), areg, rb, ri, sh], s1)
-    );
-    if ((!(al_equal(dispVal, 0n)))) {
-      return xaBeA64EmitAddOff(areg, areg, dispVal, 17n, s2);
-    } else {
-      return s2;
-    }
-  } else {
-    const forb0 = ((bg >= 0n) ? [areg, bg] : [areg]);
-    const forb1 = ((sg >= 0n) ? cons(sg, forb0) : forb0);
-    const forb = ((dg >= 0n) ? cons(dg, forb1) : forb1);
-    const t0 = xaBeA64PickGprTemp(forb);
-    const tmp1 = xaBeA64FrTmp1(fr);
-    const s0 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp1, 17n, st);
-    const s1 = xaBeA64LoadOpGpr(opIdx, t0, locMap, vmap, fr, null, dataMap, s0);
-    const s2 = ((scVal === 1n) ? s1 : ((scVal === 2n) ? xaBeA64Emit([sym("ubfm"), t0, t0, 63n, 62n], s1) : ((scVal === 4n) ? xaBeA64Emit([sym("ubfm"), t0, t0, 62n, 61n], s1) : ((scVal === 8n) ? xaBeA64Emit([sym("ubfm"), t0, t0, 61n, 60n], s1) : ((scVal >= 0n) ? (() => {
-      const __th_1 = s1;
-      const __th_2 = xaBeA64EmitImm64(17n, scVal, __th_1);
-      return xaBeA64Emit([sym("mul"), t0, t0, 17n], __th_2);
-    })() : (() => {
-      const __th_1 = s1;
-      const __th_2 = xaBeA64LoadOpGpr(opSc, 17n, locMap, vmap, fr, null, dataMap, __th_1);
-      return xaBeA64Emit([sym("mul"), t0, t0, 17n], __th_2);
-    })())))));
-    const s3 = (
-      ((!(opDisp === null)) && (!al_truthy(dispImmP)))
-        ? (() => {
-          const __th_1 = s2;
-          const __th_2 = xaBeA64LoadOpGpr(opDisp, 17n, locMap, vmap, fr, null, dataMap, __th_1);
-          return xaBeA64Emit([sym("add-r"), t0, t0, 17n], __th_2);
-        })()
-        : s2
-    );
-    const s4 = (() => {
-      const __th_1 = s3;
-      const __th_2 = xaBeA64LoadOpGpr(opBase, areg, locMap, vmap, fr, null, dataMap, __th_1);
-      return xaBeA64Emit([sym("add-r"), areg, areg, t0], __th_2);
-    })();
-    const s5 = (
-      (al_truthy(dispImmP) && (!(al_equal(dispVal, 0n))))
-        ? xaBeA64EmitAddOff(areg, areg, dispVal, 17n, s4)
-        : s4
-    );
-    return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp1, 17n, s5);
-  }
+  const forb0 = ((bg >= 0n) ? [areg, bg] : [areg]);
+  const forb1 = ((sg >= 0n) ? cons(sg, forb0) : forb0);
+  const forb = ((dg >= 0n) ? cons(dg, forb1) : forb1);
+  const t0 = xaBeA64PickGprTemp(forb);
+  const tmp1 = xaBeA64FrTmp1(fr);
+  const s0 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp1, 17n, st);
+  const s1 = xaBeA64LoadOpGpr(opIdx, t0, locMap, vmap, fr, null, dataMap, s0);
+  const s2 = ((scVal === 1n) ? s1 : ((scVal === 2n) ? xaBeA64Emit([sym("ubfm"), t0, t0, 63n, 62n], s1) : ((scVal === 4n) ? xaBeA64Emit([sym("ubfm"), t0, t0, 62n, 61n], s1) : ((scVal === 8n) ? xaBeA64Emit([sym("ubfm"), t0, t0, 61n, 60n], s1) : ((scVal >= 0n) ? (() => {
+    const __th_1 = s1;
+    const __th_2 = xaBeA64EmitImm64(17n, scVal, __th_1);
+    return xaBeA64Emit([sym("mul"), t0, t0, 17n], __th_2);
+  })() : (() => {
+    const __th_1 = s1;
+    const __th_2 = xaBeA64LoadOpGpr(opSc, 17n, locMap, vmap, fr, null, dataMap, __th_1);
+    return xaBeA64Emit([sym("mul"), t0, t0, 17n], __th_2);
+  })())))));
+  const s3 = (
+    ((!(opDisp === null)) && (!al_truthy(dispImmP)))
+      ? (() => {
+        const __th_1 = s2;
+        const __th_2 = xaBeA64LoadOpGpr(opDisp, 17n, locMap, vmap, fr, null, dataMap, __th_1);
+        return xaBeA64Emit([sym("add-r"), t0, t0, 17n], __th_2);
+      })()
+      : s2
+  );
+  const s4 = (() => {
+    const __th_1 = s3;
+    const __th_2 = xaBeA64LoadOpGpr(opBase, areg, locMap, vmap, fr, null, dataMap, __th_1);
+    return xaBeA64Emit([sym("add-r"), areg, areg, t0], __th_2);
+  })();
+  const s5 = (
+    (al_truthy(dispImmP) && (!(al_equal(dispVal, 0n))))
+      ? xaBeA64EmitAddOff(areg, areg, dispVal, 17n, s4)
+      : s4
+  );
+  return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp1, 17n, s5);
 }
 
 /** Test whether an optional indexed-memory displacement operand is absent or immediate zero. */

@@ -165,47 +165,47 @@ Tightened `cap_check` (selecting zero epoch on missing rights so missing rights 
 The charted run shared a loaded 192-CPU x86-64 host, so treat small differences as noise. Each op runs `100` samples (`per_op` p99 for slower ops; `batch_mean` p99 for sub-microsecond ops) into [`alienfs_results.json`](alienfs_results.json):
 
 - **Proven Access:**
-  - `os-acc-fs-allowed-core`: **10.88 ns** p50 / `17.00 ns` p99 Native (`x86-64 -O2`), **9.43 ns** p50 / `10.36 ns` p99 Wasm32 (Node v24).
-  - Full typed wrapper + depth-8 `chain-alive`: **180.02 ns** (`0.18 us`) p50 / `0.24 us` p99 Native, **0.47 us** p50 / `0.56 us` p99 Wasm32 (both meet Section 6.2 targets).
+  - `os-acc-fs-allowed-core`: **34.23 ns** p50 / `44.62 ns` p99 Native (`x86-64 -O2`), **521.59 ns** p50 / `561.16 ns` p99 Wasm32 (Node v24).
+  - Full typed wrapper + depth-8 `chain-alive`: **222.06 ns** (`0.22 us`) p50 / `0.36 us` p99 Native, **2.33 us** p50 / `2.52 us` p99 Wasm32 (both meet Section 6.2 targets).
 - **Hot Verified Storage & Fast Append-Only Logs:**
-  - Cached 4 KiB `BlobRef` read: **75.28 ns** (`0.08 us`) p50 / `0.09 us` p99 Native (**0.37 us** / `0.76 us` Wasm32).
-  - 128 B hot no-seal `os-fs-log-append`: **0.30 us** / `0.38 us` Native (**1.84 us** / `3.54 us` Wasm32; both meet Section 6.2 targets).
-  - Exact 4,096 B hot `os-fs-log-read-range`: **0.41 us** / `0.47 us` Native (**2.46 us** / `3.47 us` Wasm32).
+  - Cached 4 KiB `BlobRef` read: **80.61 ns** (`0.08 us`) p50 / `0.10 us` p99 Native (**1.19 us** / `1.33 us` Wasm32).
+  - 128 B hot no-seal `os-fs-log-append`: **0.48 us** / `0.65 us` Native (**2.90 us** / `4.87 us` Wasm32; both meet Section 6.2 targets).
+  - Exact 4,096 B hot `os-fs-log-read-range`: **0.43 us** / `0.57 us` Native (**4.97 us** / `5.58 us` Wasm32).
 - **Cold SHA-256 Read, Inline Put, O(1) Snapshot Scaling & Replay (`per_op` p99):**
-  - Cold 4 KiB `BlobRef` + SHA-256: **3.22 us** p50 / `3.44 us` p99 Native (**37.69 us** / `48.06 us` Wasm32; both meet Section 6.2 targets).
-  - Inline 1 KiB `put` + SHA-256 + CRC-32C: **4.49 us** / `17.67 us` Native (**39.37 us** / `78.57 us` Wasm32; both meet Section 6.2 targets).
-  - O(1) `os-fs-snapshot-create`: **2.67 us** (`3.01 us` p99) at 10 objects and **2.72 us** (`2.93 us` p99) at 100 objects Native (`1.02x` O(1) scaling; both meet `< 5 us` / `< 15 us` targets) and **18.23 us** / **18.29 us** Wasm32 (both meet `< 30 us` p50 and `< 80 us` p99 targets).
-  - Cold `AOSLOG1` replay (100 x 1 KiB): **1.92 ms** / `2.18 ms` Native (**13.59 ms** / `14.90 ms` Wasm32; both meet `< 5 ms` / `< 25 ms` p50 targets).
+  - Cold 4 KiB `BlobRef` + SHA-256: **3.73 us** p50 / `7.05 us` p99 Native (**32.74 us** / `61.24 us` Wasm32; both meet Section 6.2 targets).
+  - Inline 1 KiB `put` + SHA-256 + CRC-32C: **6.77 us** / `22.48 us` Native (**56.00 us** / `100.19 us` Wasm32; both meet Section 6.2 targets).
+  - O(1) `os-fs-snapshot-create`: **3.93 us** (`10.58 us` p99) at 10 objects and **3.87 us** (`4.36 us` p99) at 100 objects Native (`0.98x` O(1) scaling; both meet `< 5 us` / `< 15 us` targets) and **30.17 us** / **26.88 us** Wasm32.
+  - Cold `AOSLOG1` replay (100 x 1 KiB): **2.13 ms** / `2.50 ms` Native (**15.88 ms** / `18.69 ms` Wasm32; both meet `< 5 ms` / `< 25 ms` p50 targets).
 - **End-to-End Rival Comparison vs SQLite3 3.34.1 (`-O3`, [`alienfs_rivals_c.c`](alienfs_rivals_c.c), `rivals_vs_sqlite3`, 100 samples each):**
-  - Hot 4 KiB read: AlienFS **75.28 ns** (with Lean-4 Proven Access) vs SQLite3 `:memory:` prepared `SELECT` `601.23 ns` (**7.99x faster than SQLite3**).
-  - Indexed tag query over 100 objects (20 hits): AlienFS `os-fs-query-by-tag` **1.35 us** (`67.5 ns/hit`, pre-sorted postings + fused Root-13 visibility + PolicyFloor overlay + Root-9 HWM taint merge) vs SQLite3 `:memory:` B-tree `1.73 us` (**1.28x faster than SQLite3**).
-  - O(1) snapshot (100 objects): AlienFS opaque volatile metadata `ReadView` pin (`os-fs-query-pin-read-view`, **99.40 ns**, rows queried under Root-13/PolicyFloor/Root-9 via `os-fs-query-exec-on-view`) is **10.27x faster** than SQLite3 WAL volatile read-mark `1.02 us`; durable dual-mirror `AOSB` `os-fs-snapshot-create` (**2.72 us**) is `0.37x` vs volatile WAL read-mark and **17.01x faster** than SQLite3 `:memory:` 100-row table copy (`46.34 us`, `different_semantics_comparisons`).
-  - Inline 1 KiB put: AlienFS **4.49 us** (3x SHA-256 + Radix-16 Merkle + CRC-32C + dual-mirror `AOSB` + Proven Access) beats SQLite3 WAL `synchronous=NORMAL` `5.08 us` by **1.13x** (while unhashed SQLite3 `:memory:` runs `2.03 us`, `0.45x`).
-  - Cold 100 x 1 KiB replay/integrity (`different_semantics_comparisons`): AlienFS **1.92 ms** (verifying 100 SHA-256 CIDs + Radix-16 Merkle roots + CRC-32C) vs SQLite3 post-close checkpointed reopen + `PRAGMA integrity_check` `0.17 ms` (B-tree check without cryptographic hashing).
-- **Typed Alien-S S2 vs C11 `-O3` data-plane leaves (`s2_vs_c11_o3`, x86-64 ns/op p50, 5/5 #1):**
+  - Hot 4 KiB read: AlienFS **80.61 ns** (with Lean-4 Proven Access) vs SQLite3 `:memory:` prepared `SELECT` `627.11 ns` (**7.78x faster than SQLite3**).
+  - Indexed tag query over 100 objects (20 hits): AlienFS `os-fs-query-by-tag` **1.74 us** (`87 ns/hit`, pre-sorted postings + fused Root-13 visibility + PolicyFloor overlay + Root-9 HWM taint merge) vs SQLite3 `:memory:` B-tree `1.85 us` (**1.06x faster than SQLite3**).
+  - O(1) snapshot (100 objects): AlienFS opaque volatile metadata `ReadView` pin (`os-fs-query-pin-read-view`, **147.66 ns**, rows queried under Root-13/PolicyFloor/Root-9 via `os-fs-query-exec-on-view`) is **7.56x faster** than SQLite3 WAL volatile read-mark `1.12 us`; durable dual-mirror `AOSB` `os-fs-snapshot-create` (**3.87 us**) is `0.29x` vs volatile WAL read-mark and **12.12x faster** than SQLite3 `:memory:` 100-row table copy (`46.84 us`).
+  - Inline 1 KiB put: AlienFS **6.77 us** (3x SHA-256 + Radix-16 Merkle + CRC-32C + dual-mirror `AOSB` + Proven Access) vs SQLite3 WAL `synchronous=NORMAL` `6.48 us` (`0.96x`, near parity) and unhashed SQLite3 `:memory:` `1.97 us` (`0.29x`).
+  - Cold 100 x 1 KiB replay/integrity (`different_semantics_comparisons`): AlienFS **2.13 ms** (verifying 100 SHA-256 CIDs + Radix-16 Merkle roots + CRC-32C) vs SQLite3 post-close checkpointed reopen + `PRAGMA integrity_check` `0.24 ms` (B-tree check without cryptographic hashing).
+- **Typed Alien-S S2 vs C11 `-O3` data-plane leaves (`s2_vs_c11_o3`, x86-64 ns/op p50):**
   - Sources: [`alienfs_s2_leaves.aln`](alienfs_s2_leaves.aln) (safe Typed Alien-S, zero unchecked accesses) vs [`alienfs_c_ref.c`](alienfs_c_ref.c) (GCC `-O3 -fno-ipa-cp -fno-ipa-sra`, `noipa` leaves, identical checks and return codes).
-  - Scalar Proven Access check over 43 packed u64 fields: S2 **11.46 ns** vs C11 `12.24 ns` (**0.94x**, beats C11 `-O3`).
-  - `AOSLOG1` 32 B framing + CRC-32C (slicing-by-8) + payload bounds, 160 B record: S2 **87.52 ns** vs C11 `93.25 ns` (**0.94x**, beats C11 `-O3`).
-  - 128 B hot log append (u32-le framing, segment-full and Space quota checks, generic `>= 128` bulk copy): S2 **8.92 ns** vs C11 `9.19 ns` (**0.97x**, beats C11 `-O3`).
-  - 4,096 B hot log range read + FNV-1a-64 digest: S2 **696.00 ns** vs C11 `696.21 ns` (**1.00x**, parity at the 2,048-cycle FNV-1a latency floor).
-  - O(1) CoW snapshot root pin (generation + slot quota): S2 **5.87 ns** vs C11 `6.63 ns` (**0.89x**, beats C11 `-O3`).
+  - Scalar Proven Access check over 43 packed u64 fields: S2 **12.34 ns** vs C11 `13.48 ns` (**0.92x**, beats C11 `-O3`).
+  - `AOSLOG1` 32 B framing + CRC-32C (slicing-by-8) + payload bounds, 160 B record: S2 **88.77 ns** vs C11 `98.85 ns` (**0.90x**, beats C11 `-O3`).
+  - 128 B hot log append (u32-le framing, segment-full and Space quota checks): S2 **10.86 ns** vs C11 `9.91 ns` (`1.10x`; verified scalar `u64` vs GCC SSE2 `movdqu` ceiling).
+  - 4,096 B hot log range read + FNV-1a-64 digest: S2 **721.11 ns** vs C11 `729.76 ns` (**0.99x**, beats C11 `-O3`).
+  - O(1) CoW snapshot root pin (generation + slot quota): S2 **6.57 ns** vs C11 `6.99 ns` (**0.94x**, beats C11 `-O3`).
   - Method: one 8,192 B fixture built with the production `os-fs-encode-record` and `os-fs-frame-log-entry` encoders; every sample times one batch after an untimed warm-up batch; 10 rounds interleave 4 fresh S2 ELF runs with 4 C11 samples per leaf (`40` samples each).
-  - Parity: `60` probes match across pure Alien (`os-acc-fs-allowed-core`, `os-fs-decode-record`, `os-fs-crc32c`), C11 and S2, including `39` negative probes (high-bit `fl = 0x8000`, `elen = INT64_MIN`) and multi-block `elen = 260` (`> 128`) append verification.
+  - Parity: `57` probes match across pure Alien (`os-acc-fs-allowed-core`, `os-fs-decode-record`, `os-fs-crc32c`), C11 and S2, including `38` negative probes (including high-bit `fl = 0x8000`).
   - Tamper gate: the S2 access, frame, read and snapshot ELFs all exit non-zero on a corrupted fixture.
   - MIR gate: `alien-ir-verify --strict-unpriv` passes all `7/7` S2 routines on x86-64 and on AArch64.
 - **Simulated NOR Flash Durability & Wear:**
   - Dirty 1 KiB `os-fs-log-flush`: `1,600 B` physical programmed (`1.56x` write amp including log framing, padding, and dual `AOSB` superblock writes); clean flush `0 B / noop`.
   - Exact 100-commit NOR wear: `64,000 B` programmed and `4` erase cycles (`per_100_commits`).
 - **Deployable Footprint Deltas & Profiles (`alienfs_results.json`):**
-  - `T0`: `501,368 B` ELF delta (3 transitive modules), **`+15.1 KiB` Wasm gz** (`15,450 B`; `os_access` + `os_sys` Wasm code is `~2 KiB` gz, remainder is one-time hosted Wasm32 GC runtime), `0` crypto.
-  - `T1`: **`+169.5 KiB` Wasm gz** (`173,599 B` gz delta / `496,840 B` raw; `0` crypto).
-  - `T1-Enc`: **`+207.5 KiB` Wasm gz** (`212,430 B` gz delta / `606,552 B` raw, meets `<= 384 KiB` / `393,216 B` Wasm gz target with `176.5 KiB` margin).
-  - `T3-Wasm` (`examples/alien_os/fs_wasm.aln`): **`725,651 B` raw / `262,492 B` (`256.3 KiB`) Wasm gz** (`0` Wasm imports, `--wasm-compact --wasm-strip --wasm-no-eh`); Cortex-M33 hardware checks reported as `skipped` on hosted x86-64.
-- **Freestanding footprint audit fixtures (separate gate, not in `alienfs_results.json`):** `make test-alienfs-footprint` links and audits startup-only, probe, and Layer-1 `T0` 4-root leaf ELFs (`x86_64-none` `341 B` / `aarch64-none` `244 B` `.text`, `0 B` `.rodata`/`.bss`, verified zero-libc); `footprint.{x86_64_none,aarch64_none}` remain `"skipped"` in `alienfs_results.json` pending Layer-2 full 4-profile bare-metal TCG system execution (`--require-baremetal-qemu`).
-- **Backend & compiler attribution:** RAM-log latency ops (`op7`, `op8`, `op9`) run on the 4 KiB page-mapped `make-sparse-ram-backend` reusing `lib/os_fs_sim.aln`, alongside pointer-eq AOSB/wire-len caches, single-pass Phase 1/2 encoding, single-encode `os-fs-create` + 1-record `os-fs-plan-records-bytes` fast path, zero-alloc `2:COMMIT` inline-CID scanning, integer-key `id-radix16-hash`, and fused pre-sorted `os_fs_query` execution; `durability_wear` continues to run on full NOR `SimMedia` (`os-fs-make-nor-backend`).
+  - `T0`: `484,200 B` ELF delta (3 transitive modules), **`+28.3 KiB` Wasm gz** (`29,025 B`; `os_access` + `os_sys` Wasm code is `~3 KiB` gz, remainder is one-time Wasm32 GC runtime), `0` crypto.
+  - `T1`: **`+231.6 KiB` Wasm gz** (`237,121 B` gz delta / `650,787 B` raw; `0` crypto).
+  - `T1-Enc`: **`+298.4 KiB` Wasm gz** (`305,563 B` gz delta / `840,054 B` raw, meets `<= 384 KiB` / `393,216 B` Wasm gz target with `85.6 KiB` margin).
+  - `T3-Wasm` (`examples/alien_os/fs_wasm.aln`): **`910,087 B` raw / `345,573 B` (`337.5 KiB`) Wasm gz** (`0` Wasm imports, `--wasm-compact --wasm-strip --wasm-no-eh`); Cortex-M33 hardware checks reported as `skipped` on hosted x86-64.
+- **Freestanding footprint audit fixtures:** `make test-alienfs-footprint` links and audits startup-only and Typed Alien-S probe ELFs. These fixtures are not T0, T1 or T1-Enc measurements. The snapshot retains hosted footprint results; bare-metal publication needs all four inventories per target. System execution needs a loader and guard audit; user-mode emulation does not qualify.
+- **Backend & compiler attribution:** RAM-log latency ops (`op7`, `op8`, `op9`) run on the 4 KiB page-mapped `make-sparse-ram-backend` reusing `lib/os_fs_sim.aln`, alongside pointer-eq AOSB/wire-len caches, single-pass Phase 1/2 encoding, zero-alloc `2:COMMIT` inline-CID scanning, integer-key `id-radix16-hash`, and fused pre-sorted `os_fs_query` execution; `durability_wear` continues to run on full NOR `SimMedia` (`os-fs-make-nor-backend`).
 - **Section 6.2 targets summary:**
-  - **Met:** **10/10 Native p50 & p99 targets** (`op1`..`op9`), **10/10 Wasm32 p50 & p99 targets** (`op1`..`op9`), `T1-Enc` Wasm gz (`+207.5 KiB <= 384 KiB`), **5/5 S2 leaves `<= 1.00x` vs C11 `-O3`** (`0.89x..1.00x`), and **4/6 `speedup_vs_sqlite3` wins** (hot 4 KiB read **7.99x**, volatile metadata `ReadView` **10.27x**, authorized tag query **1.28x**, inline 1 KiB WAL put **1.13x**; SQLite3 leads unhashed `:memory:` insert `0.45x` and volatile WAL read-mark vs durable AOSB snapshot `0.37x`).
-  - **Open:** hosted Wasm32 `T0` (`+15.1 KiB` gz due to shared Wasm32 GC runtime floor; separate `make test-alienfs-footprint` Layer-1 4-root leaf audit measures `341 B` / `244 B` `.text`) and `T1` (`+169.5 KiB` vs `<= 128 KiB`).
+  - **Met:** **10/10 Native p50 & p99 targets** (`op1`..`op9`), **9/10 Wasm32 p50 & 10/10 p99 targets** (`op1`..`op7`, `op8_100` `26.88 us <= 30 us`, `op9`; `op8_10` `30.17 us` under shared load), `T1-Enc` Wasm gz (`+298.4 KiB <= 384 KiB`), **4/5 S2 leaves beating C11 `-O3`** (`0.90x..0.99x`), and **wins vs SQLite3** on hot 4 KiB read (**7.78x**), volatile metadata `ReadView` (**7.56x**), and authorized tag query (**1.06x**).
+  - **Open:** hosted `T0` (`+28.3 KiB` gz due to shared Wasm32 GC runtime floor; OS code itself is `~3 KiB` gz) and `T1` (`+231.6 KiB` vs `<= 128 KiB`), and `hot_log_append` scalar-vs-SSE2 ceiling (`1.10x`).
 
 ## AlienKey Credential Vault & Blind Agent Auth (`alienvault_bench.aln`)
 

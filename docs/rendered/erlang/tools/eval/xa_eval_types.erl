@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 192 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 189 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_tdecl_params/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_union_has_nonnil_p/1, xae_union_nonnil_members/2, xae_validate_union_members/4, xae_validate_union_members_shape/1, xae_validate_type_list/5, xae_validate_type_expr/6, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_subst_eff_list/3, xae_subst_eff/2, xae_alias_eff_item_ok_p/2, xae_alias_eff_list_ok_p/1, xae_alias_eff_syntax_p/1, xae_subst_fn_eff/2, xae_subst_eff_elems/3, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type_opts/5, xae_validate_and_expand_type/4, xae_validate_and_expand_ret_type/4, xae_chk_not_values_type/1, xae_validate_type_nobang/4, xae_validate_ret_type_nobang/4, xae_validate_qq_vec_types/7, xae_validate_qq_types/5, xae_validate_cond_types/4, xae_validate_let_bnds_types/4, xae_validate_case_types/4, xae_validate_match_types/5, xae_validate_exprs_types/4, xae_validate_expr_types/4, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_targ_list_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_or_head_p/1, xae_or_members_type_p/3, xae_or_type_expr_p/3, xae_split_ret_refinement/3, xae_split_ret_refinement_tp/3, xae_cap_name_valid_p/1, xae_check_one_cap/2, xae_check_cap_list_loop/2, xae_check_cap_spec/2, xae_split_defun_cap/2, xae_rev_append/2, xae_split_contracts_loop/4, xae_rest_marker_p/1, xae_list_type_p/1, xae_validate_rest_type/6, xae_parse_rest_binder/6, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/8, xae_parse_lambda_bind_params_loop/8, xae_parse_lambda_params_rest/5, xae_parse_lambda_bind_params/5, xae_parse_params_with_reqs/5, xae_struct_pt/1, xae_norm_sym_type/1, xae_norm_sym_type_in/2, xae_str_pfx_p/2, xae_opt_inner_pt/1, xae_or_pt_p/1, xae_opt_pt_p/1, xae_union_pt_p/1, xae_pt_member_p/2, xae_pt_dedup/2, xae_pts_any_trivial_p/1, xae_union_add_member/3, xae_norm_union_members/5, xae_norm_union_type/3, xae_norm_opt_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_norm_types_list/4, xae_lam_ret_marker/3, xae_fix64p/1, xae_parse_uint_loop/4, xae_raw_struct_kind/2, xae_raw_struct_fields_ok_p/4, xae_union_ok_p/3, xae_union_name/2, xae_type_expected_name/1, xae_type_ok_p/3, xae_t12_named_pt_p/1, xae_exact_num_pt_p/1, xae_check_ptypes/4, xae_check_lam_ptypes/4, xae_check_ret_values_arity/3, xae_mv_pt_p/1, xae_lam_pt_p/1, xae_check_mv_slots/5, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_remove/3, xae_eval_seq_rt_d/6, xae_norm_rest_ptype/3, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_promotable_builtin_p/1, xae_rewrite_fields_type_promote/4, xae_promote_data_variants/4, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_all_f64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_filter_val_tparams/2, xae_smap_add_all_tparams/2, xae_implicit_tpset/1, xae_implicit_tpset_loop/3, xae_lr_key/1, xae_lr_tp_p/2, xae_tparam_set/2, xae_chk_reserved_name/1, xae_defstruct_fields_loop/9, xae_validate_fields/4, xae_chk_struct_redecl/2, xae_eval_defstruct/2, xae_str_index/3, xae_gslot_desc/2, xae_gslot_wrap/2, xae_gslot_descs_of/3, xae_gslot_descs/3, xae_gslot_variants/3, xae_data_hash_loop/4, xae_data_alloc_base_loop/3, xae_data_base_tag/2, xae_data_fields_loop/8, xae_data_precheck_loop/3, xae_data_validate_loop/7, xae_data_commit_loop/7, xae_eval_data/2, xae_eval_type/2, xae_t15_subst_and_proj/4, xae_t15_subst_proj_list/5, xae_t15_reg_data_form/2, xae_t15_unwrap_opt_ty/3, xae_t15_bind_some_env/3, xae_t15_bind_pat_env/4, xae_t15_infer_raw_ty/3, xae_t15_match_ty/5, xae_t15_match_ty_list/5, xae_t15_strip_bang_ty/1, xae_t15_has_open_ty_p/3, xae_t15_needs_guard_ty_p/3, xae_t15_list_needs_guard_p/3]).
+-export([xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_tdecl_params/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_union_has_nonnil_p/1, xae_union_nonnil_members/2, xae_validate_union_members/4, xae_validate_union_members_shape/1, xae_validate_type_list/5, xae_validate_type_expr/6, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_subst_eff_list/3, xae_subst_eff/2, xae_alias_eff_item_ok_p/2, xae_alias_eff_list_ok_p/1, xae_alias_eff_syntax_p/1, xae_subst_fn_eff/2, xae_subst_eff_elems/3, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type_opts/5, xae_validate_and_expand_type/4, xae_validate_and_expand_ret_type/4, xae_chk_not_values_type/1, xae_validate_type_nobang/4, xae_validate_ret_type_nobang/4, xae_validate_qq_vec_types/7, xae_validate_qq_types/5, xae_validate_cond_types/4, xae_validate_let_bnds_types/4, xae_validate_case_types/4, xae_validate_match_types/5, xae_validate_exprs_types/4, xae_validate_expr_types/4, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_targ_list_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_or_head_p/1, xae_or_members_type_p/3, xae_or_type_expr_p/3, xae_split_ret_refinement/3, xae_split_ret_refinement_tp/3, xae_cap_name_valid_p/1, xae_check_one_cap/2, xae_check_cap_list_loop/2, xae_check_cap_spec/2, xae_split_defun_cap/2, xae_rev_append/2, xae_split_contracts_loop/4, xae_rest_marker_p/1, xae_list_type_p/1, xae_validate_rest_type/6, xae_parse_rest_binder/6, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/8, xae_parse_lambda_bind_params_loop/8, xae_parse_lambda_params_rest/5, xae_parse_lambda_bind_params/5, xae_parse_params_with_reqs/5, xae_struct_pt/1, xae_norm_sym_type/1, xae_norm_sym_type_in/2, xae_str_pfx_p/2, xae_opt_inner_pt/1, xae_or_pt_p/1, xae_opt_pt_p/1, xae_union_pt_p/1, xae_pt_member_p/2, xae_pt_dedup/2, xae_pts_any_trivial_p/1, xae_union_add_member/3, xae_norm_union_members/5, xae_norm_union_type/3, xae_norm_opt_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_norm_types_list/4, xae_lam_ret_marker/3, xae_fix64p/1, xae_parse_uint_loop/4, xae_raw_struct_kind/2, xae_raw_struct_fields_ok_p/4, xae_union_ok_p/3, xae_union_name/2, xae_type_expected_name/1, xae_type_ok_p/3, xae_t12_named_pt_p/1, xae_exact_num_pt_p/1, xae_check_ptypes/4, xae_check_lam_ptypes/4, xae_check_ret_values_arity/3, xae_mv_pt_p/1, xae_lam_pt_p/1, xae_check_mv_slots/5, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_remove/3, xae_eval_seq_rt_d/6, xae_norm_rest_ptype/3, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_all_f64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_filter_val_tparams/2, xae_smap_add_all_tparams/2, xae_implicit_tpset/1, xae_implicit_tpset_loop/3, xae_lr_key/1, xae_lr_tp_p/2, xae_tparam_set/2, xae_chk_reserved_name/1, xae_defstruct_fields_loop/9, xae_validate_fields/4, xae_chk_struct_redecl/2, xae_eval_defstruct/2, xae_str_index/3, xae_gslot_desc/2, xae_gslot_wrap/2, xae_gslot_descs_of/3, xae_gslot_descs/3, xae_gslot_variants/3, xae_data_hash_loop/4, xae_data_alloc_base_loop/3, xae_data_base_tag/2, xae_data_fields_loop/8, xae_data_precheck_loop/3, xae_data_validate_loop/7, xae_data_commit_loop/7, xae_eval_data/2, xae_eval_type/2, xae_t15_subst_and_proj/4, xae_t15_subst_proj_list/5, xae_t15_reg_data_form/2, xae_t15_unwrap_opt_ty/3, xae_t15_bind_some_env/3, xae_t15_bind_pat_env/4, xae_t15_infer_raw_ty/3, xae_t15_match_ty/5, xae_t15_match_ty_list/5, xae_t15_strip_bang_ty/1, xae_t15_has_open_ty_p/3, xae_t15_needs_guard_ty_p/3, xae_t15_list_needs_guard_p/3]).
 
 %% Parses a (type Alias ...) or (type (Alias tp1 ...) ...) header into #(name arity tparams), rejecting reserved or invalid names.
 xae_parse_type_alias_hdr(Hdr) ->
@@ -2999,76 +2999,9 @@ xae_field_texpr_p(Texpr, Tpset, Smap) ->
         end
     end.
 
-%% Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
-%% excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
-% -spec xae_promotable_builtin_p(any()) -> boolean().
-xae_promotable_builtin_p(Sp) ->
-    case al_truthy(xae_atomic_type_sym_p(Sp)) of
-        true ->
-            begin
-                S = string:lowercase(al_str(Sp)),
-                ((not (S =:= "t")) andalso (not (S =:= "nil")) andalso (not (S =:= "_")))
-            end;
-        false -> nil
-    end.
-
-%% Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type (struct, data, newtype, or
-%% type alias), an in-scope value generic type parameter, or a nullary builtin value type to `(<low> <Type>)`,
-%% preserving any improper tail verbatim so malformed field lists stay rejected by `xae-validate-fields`.
-xae_rewrite_fields_type_promote(Fields, Smap, Tpset, Acc) ->
-    case (Fields =:= nil orelse Fields =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case (not (is_list(Fields) andalso Fields =/= [])) of
-            true -> xae_rev_onto(Acc, Fields);
-            false -> Sp = al_car(Fields),
-            Bare = (is_atom(Sp) andalso (not (Sp =:= nil orelse Sp =:= [])) andalso (not (Sp =:= true))),
-            case (Bare =:= nil orelse Bare =:= []) of
-                true -> xae_rewrite_fields_type_promote(al_cdr(Fields), Smap, Tpset, al_cons(Sp, Acc));
-                false ->
-                    Fnm = string:lowercase(al_str(Sp)),
-                    Ar = xae_lookup_tdecl_arity(Fnm, Smap),
-                    Prom = case (not (Ar =:= nil orelse Ar =:= [])) of
-                        true -> (Ar =:= 0);
-                        false -> case (maps:is_key(Fnm, Tpset) andalso (al_len(Fnm) > 0) andalso (not (al_at(Fnm, 0) =:= 33))) of
-                            true -> true;
-                            false -> xae_promotable_builtin_p(Sp)
-                        end
-                    end,
-                    xae_rewrite_fields_type_promote(
-                        al_cdr(Fields),
-                        Smap,
-                        Tpset,
-                        al_cons(case al_truthy(Prom) of
-                            true -> [al_sym(Fnm), Sp];
-                            false -> Sp
-                        end, Acc)
-                    )
-            end
-        end
-    end.
-
-%% Auto-promotes bare-symbol field specs across every ADT variant list in `vs`, preserving improper tails.
-xae_promote_data_variants(Vs, Smap, Tpset, Acc) ->
-    case (Vs =:= nil orelse Vs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case (not (is_list(Vs) andalso Vs =/= [])) of
-            true -> xae_rev_onto(Acc, Vs);
-            false -> case al_pairp(al_car(Vs)) of
-                true -> xae_promote_data_variants(
-                    al_cdr(Vs),
-                    Smap,
-                    Tpset,
-                    al_cons(al_cons(al_car(al_car(Vs)), xae_rewrite_fields_type_promote(al_cdr(al_car(Vs)), Smap, Tpset, nil)), Acc)
-                );
-                false -> xae_promote_data_variants(al_cdr(Vs), Smap, Tpset, al_cons(al_car(Vs), Acc))
-            end
-        end
-    end.
-
-%% Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list,
-%% auto-promoting bare 0-arity declared/builtin/type-param field specs to typed `(name Type)` pairs.
+%% Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list.
 xae_defstruct_raw_fields(R2, Tpset, Smap) ->
-    Raw = case (R2 =:= nil orelse R2 =:= []) of
+    case (R2 =:= nil orelse R2 =:= []) of
         true -> nil;
         false -> case al_truthy(xae_t21a_carrier_r2_p(R2)) of
             true -> xae_t21a_unwrap_carrier_r2(R2);
@@ -3087,8 +3020,7 @@ xae_defstruct_raw_fields(R2, Tpset, Smap) ->
                 false -> R2
             end
         end
-    end,
-    xae_rewrite_fields_type_promote(Raw, Smap, Tpset, nil).
+    end.
 
 %% Extracts normalized runtime type descriptors for each declared struct or ADT variant field.
 xae_field_pts(RawFields, Tpset, Smap) ->
@@ -3797,10 +3729,8 @@ xae_eval_data(Args, Genv) ->
                         al_put(al_put(Smap, al_sym(("__typ_decl:" ++ Tlow)), Ntparams), al_sym(("__typ_params:" ++ Tlow)), al_at(Hinfo, 2)),
                         al_at(Hinfo, 2)
                     ),
-                    Tpset = xae_tparam_set(al_at(Hinfo, 2), #{}),
                     _Vchk = xae_data_precheck_loop(Tlow, al_cdr(Args), 0),
-                    Pvars = xae_promote_data_variants(al_cdr(Args), Smap0, Tpset, nil),
-                    Vspecs = xae_data_validate_loop(Tlow, Pvars, 0, Smap0, #{}, nil, Tpset),
+                    Vspecs = xae_data_validate_loop(Tlow, al_cdr(Args), 0, Smap0, #{}, nil, xae_tparam_set(al_at(Hinfo, 2), #{})),
                     Smapd = al_put(al_put(Smap0, Bkey, Tlow), al_sym(("__dtype:" ++ Tlow)), al_cons(BaseTag, xae_proper_list_len_loop(Vspecs, 0))),
                     G1 = xae_genv_with_structs(
                         Genv,
@@ -3808,10 +3738,10 @@ xae_eval_data(Args, Genv) ->
                             true -> Smapd;
                             false ->
                                 xae_evar_register(
-                                    al_put(Smapd, al_sym(("__gslots:" ++ Tlow)), al_vec([data, xae_gslot_variants(Pvars, al_at(Hinfo, 2), nil)])),
+                                    al_put(Smapd, al_sym(("__gslots:" ++ Tlow)), al_vec([data, xae_gslot_variants(al_cdr(Args), al_at(Hinfo, 2), nil)])),
                                     Tlow,
                                     al_at(Hinfo, 2),
-                                    xae_variant_field_types(Pvars, nil)
+                                    xae_variant_field_types(al_cdr(Args), nil)
                                 )
                         end
                     ),
@@ -4164,11 +4094,7 @@ xae_t15_reg_data_vs(Vs, Dn, Tps, Smap) ->
                 false ->
                     Vn = string:lowercase(al_str(Vsym)),
                     Ftys = case (is_list(V) andalso V =/= []) of
-                        true ->
-                            xae_t15_data_vftys(
-                                xae_rewrite_fields_type_promote(al_cdr(V), Smap, xae_tparam_set(Tps, #{}), nil),
-                                nil
-                            );
+                        true -> xae_t15_data_vftys(al_cdr(V), nil);
                         false -> nil
                     end,
                     case (Tps =:= nil orelse Tps =:= []) of

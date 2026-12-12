@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 225 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 224 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 package alien
 
@@ -272,10 +272,7 @@ func xaeSmvDeclLoop(forms any, tbl any) any {
 			func() any {
 				if (hdr == nil) {
 					return tbl
-				} else if (alEqual(hn, "struct") ||
-					alEqual(hn, "defstruct") ||
-					alEqual(hn, "data") ||
-					alEqual(hn, "newtype")) {
+				} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) {
 					return xaeSmvAddTps(
 						alPut(tbl, alCat("n:", alHead(hdr)), xaeProperListLenLoop(alTail(hdr), 0)),
 						alTail(hdr),
@@ -397,44 +394,15 @@ func xaeSmvVariants(vars any, sub any, tbl any, acc any) any {
 	}
 }
 
-// True when bare variant field symbol `sp` auto-promotes to a typed field (0-arity declared type, in-scope value
-// generic parameter, or nullary builtin value type), matching `xae-rewrite-fields-type-promote` and the AOT compiler.
-func xaeSmvBarePromP(sp any, sub any, tbl any) bool {
-	if ((sp == nil) || alEq(sp, true)) {
-		return nil
-	} else {
-		low := stringDowncase(alStr(sp))
-		nar := alGet(tbl, alCat("n:", low))
-		tal := alGet(tbl, alCat("t:", low))
-		sar := xaeLookupTdeclArity(low, alGet(tbl, " smap"))
-		if (!(nar == nil)) {
-			return (nar == 0)
-		} else if (!(tal == nil)) {
-			return (alAt(tal, 0) == nil)
-		} else if (!(sar == nil)) {
-			return (sar == 0)
-		} else if (alHas(sub, low) && (alLen(low) > 0) && (!(alAt(low, 0) == 33))) {
-			return true
-		} else {
-			return xaePromotableBuiltinP(sp)
-		}
-	}
-}
-
-// Field types of a variant's field specs (0 for an untyped field, as xa-mac-struct-rawftypes) after bare-symbol
-// auto-promotion and the compiler's alias pass, or `bad` for a malformed spec.
+// Field types of a variant's field specs (0 for an untyped field, as xa-mac-struct-rawftypes) after the compiler's
+// alias pass, or `bad` for a malformed spec.
 func xaeSmvRawFtypes(specs any, sub any, tbl any, acc any) any {
 	if (specs == nil) {
 		return reverse(acc)
 	} else {
 		sp := alHead(specs)
 		if (symbolp(sp) && (!(sp == nil))) {
-			return xaeSmvRawFtypes(
-				alTail(specs),
-				sub,
-				tbl,
-				alCons(func() any { if alTruthy(xaeSmvBarePromP(sp, sub, tbl)) { return xaeSmvExpandType(sp, sub, tbl) }; return 0 }(), acc),
-			)
+			return xaeSmvRawFtypes(alTail(specs), sub, tbl, alCons(0, acc))
 		} else if (pairp(sp) && symbolp(alHead(sp)) && pairp(alTail(sp)) && (alTail(alTail(sp)) == nil)) {
 			return xaeSmvRawFtypes(
 				alTail(specs),

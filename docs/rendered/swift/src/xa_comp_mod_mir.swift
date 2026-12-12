@@ -265,7 +265,7 @@ func xaAirParCompileChunk(_ task: Any?) -> Any? {
     let csst = nth(1, res)
     let sdefs = nth(2, res)
     let cpos0 = csst.0
-    let cpad = xaAlign32Pad(cpos0)
+    let cpad = xaAlign16Pad(cpos0)
     let cpos = cpos0 + cpad
     let cacc = xaPushNops(cpad, nth(2, csst))
     let packed = xaParPackCacc(cacc, 0, nil, nil)
@@ -342,7 +342,7 @@ func xaAirParCompileFns(_ funcs: Any?, _ modData: Any?, _ labels: Any?, _ dataMa
         let tasks = xaAirSplitChunksRr(funcs, nworkers, id0, 10000000, cmodw, fnLblMap, dataMap, fastRaP, facts)
         let resVec = pmapVec(xaAirParCompileChunk, tasks)
         let pos0 = sst0.0
-        let pad0 = xaAlign32Pad(pos0)
+        let pad0 = xaAlign16Pad(pos0)
         let pos0a = pos0 + pad0
         let acc0a = xaPushNops(pad0, nth(2, sst0))
         return xaParMergeChunksOpts(
@@ -528,7 +528,7 @@ func xaAirParRtLowerCompileChunk(_ task: Any?) -> Any? {
     let mf = nth(0, res)
     let csst = nth(1, res)
     let cpos0 = csst.0
-    let cpad = xaAlign32Pad(cpos0)
+    let cpad = xaAlign16Pad(cpos0)
     let cpos = cpos0 + cpad
     let cacc = xaPushNops(cpad, nth(2, csst))
     let packed = xaParPackCacc(cacc, 0, nil, nil)
@@ -1020,7 +1020,7 @@ private func xaCompTmplLinkDirect(_ index: Any?, _ start: Any?, _ curId: Any?, _
     let bclos = (hasBc != nil ? bc.1 : nil)
     let pad = ({
         if kind == 65 {
-            return xaAlign32Pad(pos)
+            return xaAlign16Pad(pos)
         } else if kind == 85 {
             return 0
         } else {
@@ -1114,7 +1114,7 @@ private func xaCompRtStreamBuckets(_ bmap: Any?, _ k: Any?, _ nworkers: Any?, _ 
         )
         let mf = nth(0, r)
         let pos1 = nth(1, r)
-        let cpad = xaAlign32Pad(pos1)
+        let cpad = xaAlign16Pad(pos1)
         let pos2 = pos1 + cpad
         let acc2 = xaPushNops(cpad, nth(2, r))
         let csyms = xaCmodXcmsymord(mf)
@@ -1252,7 +1252,7 @@ func xaCompTmplLinkFast(_ index: Any?, _ start: Any?, _ curId: Any?, _ mod: Any?
     let bclos = (hasBc != nil ? bc.1 : nil)
     let pad = ({
         if kind == 65 {
-            return xaAlign32Pad(pos)
+            return xaAlign16Pad(pos)
         } else if kind == 85 {
             return 0
         } else {
@@ -1402,7 +1402,7 @@ func xaCompRtParTmplChunk(_ task: Any?) -> Any? {
     let mf = nth(0, res)
     let csst = nth(1, res)
     let cpos0 = csst.0
-    let cpad = xaAlign32Pad(cpos0)
+    let cpad = xaAlign16Pad(cpos0)
     let cpos = cpos0 + cpad
     let cacc = xaPushNops(cpad, nth(2, csst))
     let packed = xaParPackCacc(cacc, 0, nil, nil)
@@ -2101,7 +2101,7 @@ func xaAirParLowerCompileRt(_ rforms: Any?, _ targetS: Any?, _ sigs: Any?, _ bcl
             let tmpl1 = xaCompTmplMaterializePieces(tmpl, starts)
             let bmap = xaAirRrDealLoop(starts, 0, nworkers, [:])
             let pos0 = sst0.0
-            let pad0 = xaAlign32Pad(pos0)
+            let pad0 = xaAlign16Pad(pos0)
             let pos0a = pos0 + pad0
             let acc0a = xaPushNops(pad0, nth(2, sst0))
             let cmodEmpty = xaCmodUpd(
@@ -2173,7 +2173,7 @@ func xaAirParLowerCompileRt(_ rforms: Any?, _ targetS: Any?, _ sigs: Any?, _ bcl
             )
             let resVec = (nworkers == 1 ? [xaAirParRtLowerCompileChunk(tasks[0])] : pmapVec(xaAirParRtLowerCompileChunk, tasks))
             let pos0 = sst0.0
-            let pad0 = xaAlign32Pad(pos0)
+            let pad0 = xaAlign16Pad(pos0)
             let pos0a = pos0 + pad0
             let acc0a = xaPushNops(pad0, nth(2, sst0))
             let mpr = xaParMergeChunksOpts(
@@ -2401,7 +2401,7 @@ func xaAirMergeChunkCmod(_ cres: Any?, _ mod: Any?) -> Any? {
 /// Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
 func xaAirAppendChunkCode(_ cres: Any?, _ vbase: Any?, _ sst: Any?) -> Any? {
     let pos0 = sst.0
-    let pad0 = xaAlign32Pad(pos0)
+    let pad0 = xaAlign16Pad(pos0)
     let pos0a = pos0 + pad0
     let acc0a = xaPushNops(pad0, nth(2, sst))
     let cpos = nth(0, cres)

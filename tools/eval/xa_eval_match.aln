@@ -25,7 +25,7 @@
       (xae-smv-decl-loop (cdr forms)
         (cond
           ((null hdr) tbl)
-          ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "newtype"))
+          ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
            (xae-smv-add-tps (put tbl (cat "n:" (car hdr)) (xae-proper-list-len-loop (cdr hdr) 0)) (cdr hdr)))
           ((and (equal hn "type") (fx= (xae-proper-list-len-loop f 0) 3))
            (put (put tbl (cat "t:" (car hdr)) (vec (cdr hdr) (nth 2 f))) " al" t))
@@ -97,32 +97,14 @@
                 (cons (vec (string-downcase (str (car v))) (xae-proper-list-len-loop raws 0) raws) acc)))))
          (t 'bad))))))
 
-;; True when bare variant field symbol `sp` auto-promotes to a typed field (0-arity declared type, in-scope value
-;; generic parameter, or nullary builtin value type), matching `xae-rewrite-fields-type-promote` and the AOT compiler.
-(def xae-smv-bare-prom-p (sp sub tbl) -> bool
-  (if (or (null sp) (eq sp t))
-    nil
-    (let* ((low (string-downcase (str sp)))
-           (nar (get tbl (cat "n:" low)))
-           (tal (get tbl (cat "t:" low)))
-           (sar (xae-lookup-tdecl-arity low (get tbl " smap"))))
-      (cond
-        ((not (null nar)) (fx= nar 0))
-        ((not (null tal)) (null (at tal 0)))
-        ((not (null sar)) (fx= sar 0))
-        ((and (has sub low) (fx> (len low) 0) (not (fx= (at low 0) 33))) t)
-        (t (xae-promotable-builtin-p sp))))))
-
-;; Field types of a variant's field specs (0 for an untyped field, as xa-mac-struct-rawftypes) after bare-symbol
-;; auto-promotion and the compiler's alias pass, or `bad` for a malformed spec.
+;; Field types of a variant's field specs (0 for an untyped field, as xa-mac-struct-rawftypes) after the compiler's
+;; alias pass, or `bad` for a malformed spec.
 (def xae-smv-raw-ftypes (specs sub tbl acc)
   (if (null specs)
     (reverse acc)
     (let ((sp (car specs)))
       (cond
-        ((and (symbolp sp) (not (null sp)))
-         (xae-smv-raw-ftypes (cdr specs) sub tbl
-           (cons (if (xae-smv-bare-prom-p sp sub tbl) (xae-smv-expand-type sp sub tbl) 0) acc)))
+        ((and (symbolp sp) (not (null sp))) (xae-smv-raw-ftypes (cdr specs) sub tbl (cons 0 acc)))
         ((and (pairp sp) (symbolp (car sp)) (pairp (cdr sp)) (null (cddr sp)))
          (xae-smv-raw-ftypes (cdr specs) sub tbl (cons (xae-smv-expand-type (cadr sp) sub tbl) acc)))
         (t 'bad)))))

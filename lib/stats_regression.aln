@@ -7,12 +7,11 @@
   ;; Stores the unpenalized intercept and coefficients in input column order.
   (struct LinearModel (intercept f64) (coefficients f64-vec))
 
-  ;; Updates the running column mean via overflow-free weighted averaging (handles mixed-sign +/-1e308 columns).
+  ;; Updates the running column mean without summing a long offset-dominated column (overflow fallback).
   (def- center-welford ((xs f64-vec) (col i64) (width i64) (i i64) (rows i64) (mu f64)) -> f64
     (if (fx= i rows) mu
-      (let* ((d (f64 (fx+ i 1)))
-             (x (f64-vec-ref xs (fx+ (fx* i width) col))))
-        (center-welford xs col width (fx+ i 1) rows (f64+ (f64* mu (f64/ (f64 i) d)) (f64/ x d))))))
+      (center-welford xs col width (fx+ i 1) rows
+        (f64+ mu (f64/ (f64- (f64-vec-ref xs (fx+ (fx* i width) col)) mu) (f64 (fx+ i 1)))))))
 
   ;; Extracts one strided feature column into a contiguous f64-vec (single-latch #505 BCE, lean Wasm32).
   (def- extract-col ((x f64-vec) (src i64) (stride i64) (i i64) (rows i64) (col !f64-vec)) -> !f64-vec
@@ -73,12 +72,6 @@
              (vec (f64sqrt (col-ss-raw col j rows 0.0)) full t))
             (t (vec (f64* sub (f64sqrt (col-ss-scaled col j rows sub 0.0))) full t)))))))
 
-  ;; Builds reflector vector v[j+1..rows) = (col[i] / scale) / dnorm when |head - diag| overflows DBL_MAX.
-  (def- build-reflector-scaled ((col f64-vec) (i i64) (rows i64) (scale f64) (dnorm f64) (v !f64-vec)) -> f64-vec
-    (if (fx>= i rows) v
-      (build-reflector-scaled col (fx+ i 1) rows scale dnorm
-                              (f64-vec-set v i (f64/ (f64/ (f64-vec-ref col i) scale) dnorm)))))
-
   ;; Builds reflector vector v[j+1..rows) = col[j+1..rows) / den (single-latch 256-bit AVX2 vdivpd).
   (def- build-reflector ((col f64-vec) (i i64) (rows i64) (den f64) (v !f64-vec)) -> f64-vec
     (if (fx>= i rows) v
@@ -96,17 +89,17 @@
     (if (fx= j p) sum
       (upper-dot mu coef (fx+ j 1) p (f64+ sum (f64* (f64-vec-ref mu j) (f64-vec-ref coef j))))))
 
-  ;; Computes the dot product of row i of upper-triangular R[i, j..p) with borrowed coef[j..p) (O(1) stack).
-  (def- backsolve-dot ((cols (vec f64-vec)) (coef &f64-vec) (p i64) (i i64) (j i64) (sum f64)) -> f64
-    (if (fx= j p) sum
-      (backsolve-dot cols coef p i (fx+ j 1) (f64+ sum (f64* (f64-vec-ref (at cols j) i) (f64-vec-ref coef j))))))
-
-  ;; Solves upper triangular R b = Q^T y from column vectors (R[i, j] = (at cols j)[i]; self-tail, O(1) stack).
+  ;; Solves upper triangular R b = Q^T y from column vectors (R[i, j] = (at cols j)[i]).
   (def- backsolve ((cols (vec f64-vec)) (yc f64-vec) (p i64) (i i64) (coef !f64-vec)) -> f64-vec
-    (if (fx< i 0) coef
-      (let* ((sum (backsolve-dot cols coef p i (fx+ i 1) 0.0))
-             (v (f64/ (f64- (f64-vec-ref yc i) sum) (f64-vec-ref (at cols i) i))))
-        (backsolve cols yc p (fx- i 1) (f64-vec-set coef i v)))))
+    (if (fx< i 0) coef (backsolve-dot cols yc p i (fx+ i 1) 0.0 coef)))
+
+  ;; Computes row i of the triangular back-substitution while holding the affine solution buffer.
+  (def- backsolve-dot ((cols (vec f64-vec)) (yc f64-vec) (p i64) (i i64) (j i64) (sum f64) (coef !f64-vec)) -> f64-vec
+    (if (fx= j p)
+      (let ((v (f64/ (f64- (f64-vec-ref yc i) sum) (f64-vec-ref (at cols i) i))))
+        (backsolve cols yc p (fx- i 1) (f64-vec-set coef i v)))
+      (let ((s (f64+ sum (f64* (f64-vec-ref (at cols j) i) (f64-vec-ref coef j)))))
+        (backsolve-dot cols yc p i (fx+ j 1) s coef))))
 
   ;; Factors column j via AVX2 Householder QR, or solves R b = Q^T y once all columns are factored.
   (def- qr ((cols (!vec f64-vec)) (rows i64) (p i64) (j i64) (rtol f64) (mu f64-vec)) -> (res/Result LinearModel str)
@@ -125,12 +118,9 @@
           (t (let* ((head (f64-vec-ref cj j))
                     (diag (if (f64< head 0.0) norm (f64- 0.0 norm)))
                     (den (f64- head diag)) (tau (f64- 1.0 (f64/ head diag))))
-               (if (not (n/finite? norm)) (res/Err "least squares: numerical overflow")
+               (if (not (and (n/finite? den) (n/finite? norm))) (res/Err "least squares: numerical overflow")
                  (let* (((v0 !f64-vec) (f64-vec-set (n/fresh-f64 rows) j 1.0))
-                        (v (if (n/finite? den)
-                             (build-reflector cj (fx+ j 1) rows den v0)
-                             (let ((dnorm (f64- (f64/ head norm) (if (f64< head 0.0) 1.0 -1.0))))
-                               (build-reflector-scaled cj (fx+ j 1) rows norm dnorm v0))))
+                        (v (build-reflector cj (fx+ j 1) rows den v0))
                         ((cols1 (!vec f64-vec)) (put cols j (f64-vec-set cj j diag))))
                    (qr (reflect-cols cols1 v tau (fx+ j 1) (fx+ p 1)) rows p (fx+ j 1) rtol mu)))))))))
 

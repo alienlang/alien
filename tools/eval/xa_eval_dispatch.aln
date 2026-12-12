@@ -216,7 +216,6 @@
     (string-downcase (xae-b-string-downcase arg-vals genv))
     (sha256 (xae-b-sha256 arg-vals genv))
     (hmac-sha256 (xae-b-hmac-sha256 arg-vals genv))
-    (bytes-sha256-slice (xae-b-bytes-sha256-slice arg-vals genv))
     (char-code (xae-b-char-code arg-vals genv))
     (string-to-symbol (xae-b-string-to-symbol arg-vals genv))
     (symbol-to-string (xae-b-symbol-to-string arg-vals genv))
@@ -365,7 +364,7 @@
       crc32-ieee-str crc32-ieee-u8-vec adler32-update adler32-combine
       u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56
       u8-vec-copy u8-vec-fill u8-vec-eq-range
-      sha256 hmac-sha256 bytes-sha256-slice)
+      sha256 hmac-sha256)
      (if (fx> (xae-genv-try-depth genv) 0)
        (xae-dispatch-leaf bname arg-vals genv)
        (xae-unwrap-guard-mv
@@ -420,7 +419,7 @@
                  append reverse length nth elt assoc member
                  + - * / mod < > <= >= =
                  string-length string-ref substring string-append string-downcase
-                 sha256 hmac-sha256 bytes-sha256-slice char-code string-to-symbol symbol-to-string
+                 sha256 hmac-sha256 char-code string-to-symbol symbol-to-string
                  string-to-number number-to-string
                  funcall apply read-file mmap-file write-file write-stdout append-file read-line cli-args
                  format-sexp format-program parse-lisp print print-err error)))

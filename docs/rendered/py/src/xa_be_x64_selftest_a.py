@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 58 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 57 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1114,7 +1114,7 @@ def xa_be_x64_steady_selftest(cmod0):
         [1, 5, 4],
         [20, 0],
         [18, 3],
-        [9, "rt_b_cons"],
+        [9, "rt_str_range_to_sym"],
         [2, 3, 5, -16],
         [1, 4, 5],
         [19, 5],
@@ -1122,17 +1122,14 @@ def xa_be_x64_steady_selftest(cmod0):
     ]
     rtc_out = xa_be_x64_rt_tailcall(rtc_in, None)
     rtc_ok = (
-        al_equal(head(reverse(rtc_out)), [7, "rt_b_cons"]) and
+        al_equal(head(reverse(rtc_out)), [7, "rt_str_range_to_sym"]) and
         (
             al_bool((not al_truthy(xa_be_x64_ir_has_op_p(rtc_out, 9)))) and
             (
-                al_equal(xa_be_x64_rt_tailcall([[9, "rt_b_vec_ref"], [1, 4, 5], [19, 5], [21]], None), [[9, "rt_b_vec_ref"], [1, 4, 5], [19, 5], [21]]) and
+                al_equal(xa_be_x64_rt_tailcall([[9, "rt_b_custom_unknown"], [1, 4, 5], [19, 5], [21]], None), [[9, "rt_b_custom_unknown"], [1, 4, 5], [19, 5], [21]]) and
                 (
-                    al_equal(xa_be_x64_rt_tailcall([[9, "rt_b_custom_unknown"], [1, 4, 5], [19, 5], [21]], None), [[9, "rt_b_custom_unknown"], [1, 4, 5], [19, 5], [21]]) and
-                    (
-                        al_bool(al_num_eq((xa_be_x64_steady_prescan(rtc_in, None, None, None, 0) & 10), 2)) and
-                        al_bool(al_num_eq((xa_be_x64_steady_prescan(cons([14, 7, 5, -40], rtc_in), None, None, None, 0) & 8), 8))
-                    )
+                    al_bool(al_num_eq((xa_be_x64_steady_prescan(rtc_in, None, None, None, 0) & 10), 2)) and
+                    al_bool(al_num_eq((xa_be_x64_steady_prescan(cons([14, 7, 5, -40], rtc_in), None, None, None, 0) & 8), 8))
                 )
             )
         )
@@ -1391,62 +1388,8 @@ def xa_be_x64_steady_selftest(cmod0):
         return sym("stub-hoist-sete-narrow")
     elif (not al_truthy(xt_ok)):
         return sym("fix-ext-jcc-stripped-frame")
-    elif (not al_truthy(xa_be_x64_steady_ovf_r11_ok_p())):
-        return sym("tc-ovf-r11-dead-cfg")
     else:
         return True
-
-# Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
-# and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
-# local
-def xa_be_x64_steady_ovf_r11_ok_p():
-    ir_dead = [
-        [0, "xfn_d"],
-        [70, 11, 600],
-        [3, 5, -96, 11],
-        [150, 200, 0],
-        [29, 7, 7],
-        [5, "ne", ".Lt"],
-        [2, 0, 5, -96],
-        [21],
-        [0, ".Lt"],
-        [1, 6, 7],
-        [9, "rt_err_i64_val"]
-    ]
-    out_dead = xa_be_x64_tc_ovf_leaf_fwd(ir_dead)
-    ir_live = [
-        [0, "xfn_l"],
-        [70, 11, 600],
-        [3, 5, -96, 11],
-        [150, 200, 0],
-        [29, 7, 7],
-        [5, "ne", ".Lt"],
-        [2, 0, 5, -96],
-        [21],
-        [0, ".Lt"],
-        [1, 0, 11],
-        [21]
-    ]
-    out_live = xa_be_x64_tc_ovf_leaf_fwd(ir_live)
-    ir_bsr = [[0, "xfn_b"], [70, 11, 600], [3, 5, -96, 11], [78, 11, 7], [1, 0, 11], [21]]
-    out_bsr = xa_be_x64_tc_ovf_leaf_fwd(ir_bsr)
-    return (
-        (
-            (
-                (
-                    xa_be_x64_ir_has_exact_op_p(out_bsr, [70, 11, 600])
-                    if al_truthy(xa_be_x64_ir_has_exact_op_p(out_live, [70, 0, 600]))
-                    else None
-                )
-                if al_truthy(xa_be_x64_ir_has_exact_op_p(out_live, [70, 11, 600]))
-                else None
-            )
-            if al_truthy(xa_be_x64_ir_has_exact_op_p(out_dead, [70, 0, 600]))
-            else None
-        )
-        if (not al_truthy(xa_be_x64_ir_has_exact_op_p(out_dead, [70, 11, 600])))
-        else None
-    )
 
 # Fixnum-guard R1 preservation, sete-narrow refusal, and `xa-be-x64-fix-ext-jcc` stripped-frame xt tests; returns
 # `(fx-guard-ok fx-sete-ok xt-ok)` for `xa-be-x64-steady-selftest`.
@@ -8887,48 +8830,17 @@ def xa_be_x64_selftest_c17(s):
                                                                                                                                                                                                                                                                                                 (
                                                                                                                                                                                                                                                                                                     (
                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                xa_be_x64_ins_rbp_below_p([148, 8, 7, 5, 0, -16], -8)
-                                                                                                                                                                                                                                                                                                                if (xa_be_x64_peep_fold_lea_load([14, 8, 5, -16], [148, 8, 7, 8, 0, 0]) is None)
-                                                                                                                                                                                                                                                                                                                else None
-                                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, [2, 0, 5, -16]))
+                                                                                                                                                                                                                                                                                                            xa_be_x64_ins_rbp_below_p([148, 8, 7, 5, 0, -16], -8)
+                                                                                                                                                                                                                                                                                                            if (xa_be_x64_peep_fold_lea_load([14, 8, 5, -16], [148, 8, 7, 8, 0, 0]) is None)
                                                                                                                                                                                                                                                                                                             else None
                                                                                                                                                                                                                                                                                                         )
-                                                                                                                                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, [2, 0, 5, -16]))
+                                                                                                                                                                                                                                                                                                        if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, [2, 0, 5, -16]))
                                                                                                                                                                                                                                                                                                         else None
                                                                                                                                                                                                                                                                                                     )
-                                                                                                                                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_st, [2, 0, 5, -16]))
+                                                                                                                                                                                                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, [2, 0, 5, -16]))
                                                                                                                                                                                                                                                                                                     else None
                                                                                                                                                                                                                                                                                                 )
-                                                                                                                                                                                                                                                                                                if al_truthy((
-                                                                                                                                                                                                                                                                                                    lambda p2_setcc_mp:
-                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                xa_be_x64_ir_has_exact_op_p(p2_setcc_mp, [6, "ge", 10])
-                                                                                                                                                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_mp, [141, 8]))
-                                                                                                                                                                                                                                                                                                                else None
-                                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_setcc_mp, [140, "l", 8]))
-                                                                                                                                                                                                                                                                                                            else None
-                                                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                                                )(xa_be_x64_liveness_opt(
-                                                                                                                                                                                                                                                                                                        [
-                                                                                                                                                                                                                                                                                                            [0, "xfn_setcc_mp2"],
-                                                                                                                                                                                                                                                                                                            [10, 9, 0],
-                                                                                                                                                                                                                                                                                                            [5, "e", 10],
-                                                                                                                                                                                                                                                                                                            [22, 7, 6],
-                                                                                                                                                                                                                                                                                                            [140, "l", 8],
-                                                                                                                                                                                                                                                                                                            [141, 8],
-                                                                                                                                                                                                                                                                                                            [10, 8, 0],
-                                                                                                                                                                                                                                                                                                            [6, "e", 10],
-                                                                                                                                                                                                                                                                                                            [1, 0, 8],
-                                                                                                                                                                                                                                                                                                            [21],
-                                                                                                                                                                                                                                                                                                            [0, 10],
-                                                                                                                                                                                                                                                                                                            [14, 0, 8, 5],
-                                                                                                                                                                                                                                                                                                            [21]
-                                                                                                                                                                                                                                                                                                        ]
-                                                                                                                                                                                                                                                                                                    )))
+                                                                                                                                                                                                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_st, [2, 0, 5, -16]))
                                                                                                                                                                                                                                                                                                 else None
                                                                                                                                                                                                                                                                                             )
                                                                                                                                                                                                                                                                                             if al_truthy((
@@ -10454,10 +10366,6 @@ def xa_be_x64_selftest_c19(s):
                 (tail(r4e_res) if al_truthy(xa_air_err_p(r4e_res)) else r4e_ok),
                 sym("r5"),
                 (tail(r5_res) if al_truthy(xa_air_err_p(r5_res)) else r5_ok),
-                sym("adv"),
-                adv_ok,
-                sym("self-counted"),
-                self_counted_ok,
                 sym("peep2"),
                 (tail(p2_res) if al_truthy(xa_air_err_p(p2_res)) else peep2_ok),
                 sym("r2"),

@@ -168,16 +168,13 @@
            (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
          (scheme-tail-p s 1)))
 
-  ;; True when s[i..end) contains only RFC 3986 IPv6 literal bytes (hex digits, ':', '.') with at least one ':'.
-  (def- ipv6-lit-ok-p ((s str) (i i64) (end i64) (has-colon bool)) -> bool
+  ;; True when s[i..end) contains only RFC 3986 IPv6 literal bytes (hex digits, ':', '.').
+  (def- ipv6-lit-ok-p ((s str) (i i64) (end i64)) -> bool
     (if (fx>= i end)
-      has-colon
+      t
       (let* ((b (byte s i)) (lc (fxor b 32)))
-        (cond
-          ((fx= b 58) (ipv6-lit-ok-p s (fx+ i 1) end t))
-          ((or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 102)) (fx= b 46))
-           (ipv6-lit-ok-p s (fx+ i 1) end has-colon))
-          (t nil)))))
+        (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 102)) (fx= b 58) (fx= b 46))
+             (ipv6-lit-ok-p s (fx+ i 1) end)))))
 
   ;; True when s[i..end) holds only valid host reg-name bytes (alnum, '.', '-', '_', or valid %HH).
   (def- reg-host-ok-p ((s str) (i i64) (end i64)) -> bool
@@ -198,7 +195,7 @@
         ((or (fx<= n 0) (fx> n 255)) nil)
         ((fx= (byte a 0) 91)
          (let ((rb (bytes-find-byte a 1 93)))
-           (and (fx> rb 1) (ipv6-lit-ok-p a 1 rb nil)
+           (and (fx> rb 1) (ipv6-lit-ok-p a 1 rb)
                 (or (fx= (fx+ rb 1) n)
                     (and (fx= (byte a (fx+ rb 1)) 58) (port-suffix-ok a (fx+ rb 2)))))))
         (t
@@ -277,10 +274,10 @@
       ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-from s (fx+ i 1)))
       (t nil)))
 
-  ;; True when s[i..] is a decimal port 1..65535 (1 to 5 digits, no leading zero).
+  ;; True when s[i..] is a decimal port 1..65535 (1 to 5 digits).
   (def- port-suffix-ok ((s str) (i i64)) -> bool
     (let ((n (fx- (len s) i)))
-      (and (fx> n 0) (fx<= n 5) (not (fx= (byte s i) 48)) (digits-from s i)
+      (and (fx> n 0) (fx<= n 5) (digits-from s i)
            (let ((p (wt/parse-nonneg-i64-strict (sub s i (len s)))))
              (and (not (null p)) (fx>= p 1) (fx<= p 65535))))))
 

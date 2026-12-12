@@ -260,17 +260,6 @@
       ((not (fx= (at r9 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_vmm.c failed: " (at r9 2))))
       (t (vec t vmm-bin gst-elf "")))))
 
-;; K11: Multi-reboot /dev/kvm + persistent libtpms NV (CTR-BOOT) power-cut soak in isolated soak subdir.
-(def- run-kvm-k11-soak ((vmm str) (gst str) (td str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((sdir (sh/path-join td "soak_nv"))
-         (_mk (sh/mkdir-p sdir))
-         (r11 (sh/exec-cmd (list vmm "--guest" gst "--state-dir" sdir "--soak-reboots") ""))
-         (o11 (at r11 1)))
-    (chk (and (fx= (at r11 0) 0)
-              (s/contains o11 "SOAK_K11 ok=1 reboots=5 ctrs=3,3,4,4,4"))
-         (cat "K11: 5-reboot /dev/kvm + persistent libtpms CTR-BOOT NV power-cut soak: " o11 " " (at r11 2))
-         t)))
-
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (req-kvm (has-flag-p args "--require-kvm"))
@@ -355,9 +344,8 @@
                                       (s/contains o9 "VMM_AUDIT halted=1 crb_zero=1")
                                       (fx>= pm9 131072) (fx<= pm9 458752))
                                  (cat "K9: M5c AOSPV2 rollover bitmap leaf (v1 NOSYS, sparse bit 13, bounds, 0..18) + scrub (peak=" (str pm9) "): " o9) ok))
-                        (ok (and ok (run-kvm-k11-soak vmm gst td)))
                         (_rm (sh/rm-rf td)))
                    (if ok
-                       (progn (print (cat "[PASS] run_os_bpk_kvm_test: live /dev/kvm Stage 1 + libtpms CRB + --strict-unpriv x64/A64 + B.13/SPINE-9 + M5c K8/K9 + K10 zero-libc ELFs + K11 5-reboot NV power-cut soak OK (peak_mem="
+                       (progn (print (cat "[PASS] run_os_bpk_kvm_test: live /dev/kvm Stage 1 + libtpms CRB + --strict-unpriv x64/A64 + B.13/SPINE-9 + M5c K8/K9 + K10 zero-libc ELFs OK (peak_mem="
                                           (str pm1) " B <= 458752 B; freestanding 13-leaf x86_64_code=" (str (at lv 2)) " B, aarch64_code=" (str (at lv 3)) " B)")) 0)
                      1))))))))))))

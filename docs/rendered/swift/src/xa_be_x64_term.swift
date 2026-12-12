@@ -3371,9 +3371,7 @@ private func xaBeX64NegErrStubP(_ blk: Any?) -> Any? {
 /// True when `blk` is explicitly `cold`, a `bjoin-m` block, or a pure negative-error stub.
 private func xaBeX64BaseColdP(_ bid: Any?, _ blk: Any?, _ bjoinM: Any?) -> Any? {
     return (!(bid == 0) &&
-        ((pairp(xaAirBlkAttrs(blk)) &&
-                (xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != nil ||
-                    xaAirVHasAttrP(xaAirBlkAttrs(blk), "pwf-cold") != nil)) ||
+        ((pairp(xaAirBlkAttrs(blk)) && xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != nil) ||
             (bjoinM != nil && (bjoinM.index(forKey: xaAirBlkName(blk)) != nil)) ||
             xaBeX64NegErrStubP(blk) != nil))
 }

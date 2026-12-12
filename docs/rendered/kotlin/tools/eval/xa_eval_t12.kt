@@ -3528,12 +3528,7 @@ fun xaeT12HyChkVars(vs: Any?, smap: Any?, tpset: Any?, ctx: String): Any? {
             return true
         }
         pairp(vs.first) -> {
-            xaeT12HyChkFields(
-                xaeRewriteFieldsTypePromote(vs.first.second, smap, tpset, null),
-                smap,
-                tpset,
-                ctx
-            )
+            xaeT12HyChkFields(vs.first.second, smap, tpset, ctx)
             return xaeT12HyChkVars(vs.second, smap, tpset, ctx)
         }
         else -> {
@@ -4362,17 +4357,7 @@ fun xaeT12ScPushVars(vs: Any?, env: Any?, stk: Any?, smap: Any?): Any? {
             return stk
         }
         pairp(vs.first) -> {
-            return xaeT12ScPushVars(
-                vs.second,
-                env,
-                xaeT12ScPushFields(
-                    xaeRewriteFieldsTypePromote(vs.first.second, smap, env.second, null),
-                    env,
-                    stk,
-                    smap
-                ),
-                smap
-            )
+            return xaeT12ScPushVars(vs.second, env, xaeT12ScPushFields(vs.first.second, env, stk, smap), smap)
         }
         else -> {
             return xaeT12ScPushVars(vs.second, env, stk, smap)
@@ -4550,7 +4535,7 @@ fun xaeT12ScChkVariants(vs: Any?, smap: Any?, tps: Any?): Any? {
             return true
         }
         pairp(vs.first) -> {
-            xaeT12ScChkFields(xaeRewriteFieldsTypePromote(vs.first.second, smap, tps, null), smap, tps)
+            xaeT12ScChkFields(vs.first.second, smap, tps)
             return xaeT12ScChkVariants(vs.second, smap, tps)
         }
         else -> {

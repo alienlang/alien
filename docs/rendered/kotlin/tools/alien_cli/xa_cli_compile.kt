@@ -756,23 +756,17 @@ fun xacBuildXao(opts: XacOpts, compiler: String, selfDir: String, binPath: Strin
                         xacErrOpts(opts, "compile", "output aliases the XAO linker", 1L, t0)
                     } else {
                         val manOpt = opts["manifest"]
-                        val mtxt = run {
-                            if (manOpt == null) {
-                                val xfiles = opts["xao-files"]
-                                if (xfiles == null) {
-                                    opts["file"] + "\n"
-                                } else {
-                                    stringJoin(xfiles, "\n") + "\n"
-                                }
-                            } else {
-                                null
-                            }
-                        }
                         xacLetOkWith(
                             e(xacErrOpts(opts, "compile", e, 1L, t0)),
-                            (manStage(if (manOpt == null) xacStageSource(mtxt) else Pair(true, null)))(),
+                            (tmpDir(if (manOpt == null) xacMktempDir("xa_cli_man") else Pair(true, null)))(),
                             run {
-                                val manPath = if (manOpt == null) manStage.second else manOpt
+                                val tmpMan = if (manOpt == null) xacPathJoin(tmpDir, "tmp.manifest") else null
+                                val manPath = if (manOpt == null) tmpMan else manOpt
+                                if (tmpMan != null) {
+                                    val xfiles = opts["xao-files"]
+                                    val mtxt = if (xfiles == null) opts["file"] + "\n" else stringJoin(xfiles, "\n") + "\n"
+                                    writeFile(tmpMan, mtxt)
+                                }
                                 val workersS = opts["workers"]
                                 val r0 = reverse(
                                     listOf(
@@ -813,7 +807,7 @@ fun xacBuildXao(opts: XacOpts, compiler: String, selfDir: String, binPath: Strin
                                 val rc = nth(0L, ex)
                                 val out = nth(1L, ex)
                                 val err = nth(2L, ex)
-                                xacCleanupSourceStage(manStage)
+                                xacRmTempDir(tmpDir)
                                 when {
                                     (!(rc == 0L) &&
                                         xacElfExeTargetP(opts) != null &&
@@ -2092,8 +2086,7 @@ fun xacAppleAcrObjArgv(opts: XacOpts, compiler: String, objPath: String): XacStr
     val rTc = xacPushOptFlag(rBase, "--strict-types", opts["strict-types"])
     val r0 = append(listOf(objPath, "--out-obj", xacTargetName(opts), "--target", "--"), rTc)
     val r1 = xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts))
-    val r1f = xacPushOptFlag(r1, "--freestanding", opts["freestanding"])
-    val r2 = xacPushOptKv(r1f, "--lib-prefix", opts["lib-prefix"])
+    val r2 = xacPushOptKv(r1, "--lib-prefix", opts["lib-prefix"])
     val r2a = xacPushOptKv(r2, "--gc-size", opts["gc-size"])
     val r2b = xacPushOptKv(r2a, "--emit-header", opts["emit-header"])
     val r2c = xacPushOptKv(r2b, "--emit-modulemap", opts["emit-modulemap"])
@@ -2133,8 +2126,7 @@ fun xacStockObjCompileArgv(opts: XacOpts, compiler: String, objPath: String): Xa
         )
     )
     val r1 = xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts))
-    val r1f = xacPushOptFlag(r1, "--freestanding", opts["freestanding"])
-    val r2 = xacPushOptKv(r1f, "--lib-prefix", opts["lib-prefix"])
+    val r2 = xacPushOptKv(r1, "--lib-prefix", opts["lib-prefix"])
     val r3a = xacPushOptKv(r2, "--emit-header", opts["emit-header"])
     val r3 = xacPushOptKv(r3a, "--emit-modulemap", opts["emit-modulemap"])
     val r4 = xacPushOptKv(r3, "--minos", opts["minos"])

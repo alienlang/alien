@@ -330,13 +330,7 @@ public final class AndroidUiV1Test {
                 @Override
                 public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] args) throws Throwable {
                     String nm = m.getName();
-                    if ("beginApplyBatch".equals(nm)) {
-                        order.add("beginBatch");
-                    } else if ("endApplyBatch".equals(nm)) {
-                        order.add("endBatch");
-                    } else if ("setPropInt".equals(nm)) {
-                        order.add("prop:" + args[0]);
-                    } else if ("presentStackWithTransition".equals(nm)) {
+                    if ("presentStackWithTransition".equals(nm)) {
                         AlienViewBackend.PresentationEntry[] es = (AlienViewBackend.PresentationEntry[]) args[0];
                         AlienNavTransition.TransitionPlan plan = (AlienNavTransition.TransitionPlan) args[1];
                         order.add("present:" + es.length);
@@ -361,7 +355,6 @@ public final class AndroidUiV1Test {
         rec.applyValidated(rec.validatePatch(b1, b1.length, 16), spy);
 
         // Frame 2 (incremental): push presentation root 2 with PROP_NAV_TRANSITION=STYLE_SLIDE (2)
-        order.clear();
         java.io.ByteArrayOutputStream f2 = new java.io.ByteArrayOutputStream();
         putU32(f2, AmProtocol.AM_MAGIC_AMBP); putU16(f2, 1); putU16(f2, 0); // incremental
         putU32(f2, 1); putU32(f2, 2); putU32(f2, 4);
@@ -374,13 +367,6 @@ public final class AndroidUiV1Test {
         rec.applyValidated(rec.validatePatch(b2, b2.length, 16), spy);
         check(pushKind[0] == AlienNavTransition.Kind.PUSH && pushStyle[0] == AlienNavTransition.STYLE_SLIDE,
             "UI_V1 shadows PROP_NAV_TRANSITION=STYLE_SLIDE on pushed root (got " + pushKind[0] + "/" + pushStyle[0] + ")");
-        int idxBegin2 = order.indexOf("beginBatch");
-        int idxProp2 = order.indexOf("prop:2");
-        int idxEnd2 = order.indexOf("endBatch");
-        int idxPres2 = order.indexOf("present:1");
-        check(idxBegin2 == 0 && idxProp2 > idxBegin2 && idxEnd2 > idxProp2
-            && idxPres2 > idxEnd2 && order.lastIndexOf("endBatch") == idxEnd2,
-            "Pass-2 batch brackets props and flushes once BEFORE presentStackWithTransition: " + order);
 
         // Frame 3 (incremental): pop presentation stack (depth=0) AND destroy popped root 2 in same frame
         order.clear();

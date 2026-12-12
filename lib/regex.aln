@@ -153,45 +153,49 @@
       (6 (eq (word-at s n (fx- pos 1)) (word-at s n pos)))
       (else (fx= pos n))))
 
-  ;; Visits state pc (or pops the next closure frame when pc < 0) at offset pos once per stamp gen (self-tail-recursive).
+  ;; Pops the next closure frame: a state to visit, a scratch slot restore (negative, the old value below it) or
+  ;; the sentinel that ends the closure.
+  (def- pop-frame ((prog i64-vec) (s str) (mem !i32-vec) (pos i64) (l i64) (cl i64) (sp i64) (gen i64)) -> !i32-vec
+    (let ((top (at mem (fx- sp 1))))
+      (cond
+        ((fx>= top 0) (visit prog s mem pos l cl (fx- sp 1) top gen))
+        ((fx= top (stack-base-mark)) mem)
+        (t
+         (let ((v (at mem (fx- sp 2)))
+               (sa (fx+ (at mem 6) (fx- -1 top))))
+           (pop-frame prog s (put mem sa v) pos l cl (fx- sp 2) gen))))))
+
+  ;; Visits state pc at offset pos once per stamp gen: follows JMP, SPLIT (other target pushed), SAVE (restore frame
+  ;; pushed) and passing assertions, or appends a consuming or MATCH thread with the scratch slots to list l.
   (def- visit ((prog i64-vec) (s str) (mem !i32-vec) (pos i64) (l i64) (cl i64) (sp i64) (pc i64) (gen i64)) -> !i32-vec
-    (if (fx< pc 0)
-      (let ((top (at mem (fx- sp 1))))
-        (cond
-          ((fx>= top 0) (visit prog s mem pos l cl (fx- sp 1) top gen))
-          ((fx= top (stack-base-mark)) mem)
-          (t
-           (let ((v (at mem (fx- sp 2)))
-                 (sa (fx+ (at mem 6) (fx- -1 top))))
-             (visit prog s (put mem sa v) pos l cl (fx- sp 2) -1 gen)))))
-      (let ((vi (fx+ (vis0) pc)))
-        (if (fx= (at mem vi) gen)
-          (visit prog s mem pos l cl sp -1 gen)
-          (let* ((o (fx* 3 pc))
-                 (a (at prog (fx+ o 1)))
-                 ((mem0 !i32-vec) (put mem vi gen)))
-            (case (at prog o)
-              (3 (visit prog s mem0 pos l cl sp a gen))
-              (4 (let ((b (at prog (fx+ o 2))))
-                   (visit prog s (put mem0 sp b) pos l cl (fx+ sp 1) a gen)))
-              (5 (if (fx< a (at mem0 4))
-                   (let* ((sa (fx+ (at mem0 6) a))
-                          (old (at mem0 sa)))
-                     (visit prog s (put (put (put mem0 sp old) (fx+ sp 1) (fx- -1 a)) sa pos) pos l cl (fx+ sp 2) (fx+ pc 1)
-                            gen))
-                   (visit prog s mem0 pos l cl sp (fx+ pc 1) gen)))
-              (6 (if (assert-ok a s (at mem0 8) pos)
-                   (visit prog s mem0 pos l cl sp (fx+ pc 1) gen)
-                   (visit prog s mem0 pos l cl sp -1 gen)))
-              (else
-               (let* ((k (at mem0 4))
-                      (cnt (at mem0 cl))
-                      ((mem1 !i32-vec) (put (put mem0 (fx+ l cnt) pc) cl (fx+ cnt 1))))
-                 (if (fx= k 0)
-                   (visit prog s mem1 pos l cl sp -1 gen)
-                   (let ((to (fx+ (fx+ l (at mem1 5)) (fx* cnt k)))
-                         (scr (at mem1 6)))
-                     (visit prog s (copy-slots mem1 scr to k) pos l cl sp -1 gen)))))))))))
+    (let ((vi (fx+ (vis0) pc)))
+      (if (fx= (at mem vi) gen)
+        (pop-frame prog s mem pos l cl sp gen)
+        (let* ((o (fx* 3 pc))
+               (a (at prog (fx+ o 1)))
+               ((mem0 !i32-vec) (put mem vi gen)))
+          (case (at prog o)
+            (3 (visit prog s mem0 pos l cl sp a gen))
+            (4 (let ((b (at prog (fx+ o 2))))
+                 (visit prog s (put mem0 sp b) pos l cl (fx+ sp 1) a gen)))
+            (5 (if (fx< a (at mem0 4))
+                 (let* ((sa (fx+ (at mem0 6) a))
+                        (old (at mem0 sa)))
+                   (visit prog s (put (put (put mem0 sp old) (fx+ sp 1) (fx- -1 a)) sa pos) pos l cl (fx+ sp 2) (fx+ pc 1)
+                          gen))
+                 (visit prog s mem0 pos l cl sp (fx+ pc 1) gen)))
+            (6 (if (assert-ok a s (at mem0 8) pos)
+                 (visit prog s mem0 pos l cl sp (fx+ pc 1) gen)
+                 (pop-frame prog s mem0 pos l cl sp gen)))
+            (else
+             (let* ((k (at mem0 4))
+                    (cnt (at mem0 cl))
+                    ((mem1 !i32-vec) (put (put mem0 (fx+ l cnt) pc) cl (fx+ cnt 1))))
+               (if (fx= k 0)
+                 (pop-frame prog s mem1 pos l cl sp gen)
+                 (let ((to (fx+ (fx+ l (at mem1 5)) (fx* cnt k)))
+                       (scr (at mem1 6)))
+                   (pop-frame prog s (copy-slots mem1 scr to k) pos l cl sp gen))))))))))
 
   ;; Starts state next of thread i of list l at offset pos + 1 in list nl (stamp gen), with the thread's slots.
   (def- add-next ((prog i64-vec) (s str) (mem !i32-vec) (pos i64) (l i64) (nl i64) (ncl i64) (i i64) (next i64) (sp i64)
@@ -336,30 +340,33 @@
   ;;   [0] count of list A, [1] count of list B, [2] matched flag, [4..4+m) stamps,
   ;;   [4+m..4+2*m) list A pcs, [4+2*m..4+3*m) list B pcs, [4+3*m..8+4*m) closure stack.
 
-  ;; Visits state pc (or pops next pc when pc < 0) at offset pos in zero-slot mode (self-tail-recursive).
+  ;; Pops the next pc from the zero-slot closure stack above base, or returns mem when empty.
+  (def- pop0 ((prog i64-vec) (s str) (n i64) (mem !i32-vec) (pos i64) (l i64) (cl i64) (base i64) (sp i64)
+              (gen i64)) -> !i32-vec
+    (if (fx<= sp base)
+      mem
+      (let ((pc (at mem (fx- sp 1))))
+        (visit0 prog s n mem pos l cl base (fx- sp 1) pc gen))))
+
+  ;; Visits state pc at offset pos in zero-slot mode (no capture slots, no SAVE stack frames).
   (def- visit0 ((prog i64-vec) (s str) (n i64) (mem !i32-vec) (pos i64) (l i64) (cl i64) (base i64) (sp i64)
                 (pc i64) (gen i64)) -> !i32-vec
-    (if (fx< pc 0)
-      (if (fx<= sp base)
-        mem
-        (let ((pc1 (at mem (fx- sp 1))))
-          (visit0 prog s n mem pos l cl base (fx- sp 1) pc1 gen)))
-      (let ((vi (fx+ 4 pc)))
-        (if (fx= (at mem vi) gen)
-          (visit0 prog s n mem pos l cl base sp -1 gen)
-          (let* ((o (fx* 3 pc))
-                 (a (at prog (fx+ o 1)))
-                 ((m0 !i32-vec) (put mem vi gen)))
-            (case (at prog o)
-              (3 (visit0 prog s n m0 pos l cl base sp a gen))
-              (4 (visit0 prog s n (put m0 sp (at prog (fx+ o 2))) pos l cl base (fx+ sp 1) a gen))
-              (5 (visit0 prog s n m0 pos l cl base sp (fx+ pc 1) gen))
-              (6 (if (assert-ok a s n pos)
-                   (visit0 prog s n m0 pos l cl base sp (fx+ pc 1) gen)
-                   (visit0 prog s n m0 pos l cl base sp -1 gen)))
-              (else
-               (let ((cnt (at m0 cl)))
-                 (visit0 prog s n (put (put m0 (fx+ l cnt) pc) cl (fx+ cnt 1)) pos l cl base sp -1 gen)))))))))
+    (let ((vi (fx+ 4 pc)))
+      (if (fx= (at mem vi) gen)
+        (pop0 prog s n mem pos l cl base sp gen)
+        (let* ((o (fx* 3 pc))
+               (a (at prog (fx+ o 1)))
+               ((m0 !i32-vec) (put mem vi gen)))
+          (case (at prog o)
+            (3 (visit0 prog s n m0 pos l cl base sp a gen))
+            (4 (visit0 prog s n (put m0 sp (at prog (fx+ o 2))) pos l cl base (fx+ sp 1) a gen))
+            (5 (visit0 prog s n m0 pos l cl base sp (fx+ pc 1) gen))
+            (6 (if (assert-ok a s n pos)
+                 (visit0 prog s n m0 pos l cl base sp (fx+ pc 1) gen)
+                 (pop0 prog s n m0 pos l cl base sp gen)))
+            (else
+             (let ((cnt (at m0 cl)))
+               (pop0 prog s n (put (put m0 (fx+ l cnt) pc) cl (fx+ cnt 1)) pos l cl base sp gen))))))))
 
   ;; Steps zero-slot list l[i..cnt) over byte c (-1 at EOF) into nl, stopping immediately on first MATCH.
   (def- step0 ((prog i64-vec) (ctab str) (s str) (n i64) (full bool) (mem !i32-vec) (pos i64) (c i64) (l i64)
@@ -535,56 +542,57 @@
                ((m2 !i32-vec) (fill-slots m1 sl k -1)))
           (bt-step (vm-prog x) (vm-ctab x) (vm-s x) m2 sk 0 s0)))))
 
-  ;; Runs instruction pc (or pops next frame when pc < 0) at offset pos (self-tail-recursive; O(1) Wasm32 stack).
+  ;; Takes the next pending frame: restores a slot, resumes a branch, or ends without a match.
+  (def- bt-pop ((prog i64-vec) (ctab str) (s str) (mem !i32-vec) (sp i64)) -> !i32-vec
+    (if (fx<= sp (at mem 12))
+      (put mem 2 0)
+      (let ((w1 (at mem (fx- sp 2)))
+            (w2 (at mem (fx- sp 1)))
+            (sl (at mem 11)))
+        (if (fx< w1 0)
+          (bt-pop prog ctab s (put mem (fx+ sl (fx- -1 w1)) w2) (fx- sp 2))
+          (bt-step prog ctab s mem (fx- sp 2) w1 w2)))))
+
+  ;; Runs instruction pc at offset pos in 7 register-friendly arguments (s0=[0], lim=[1], noempty=[14]).
   (def- bt-step ((prog i64-vec) (ctab str) (s str) (mem !i32-vec) (sp i64) (pc i64) (pos i64)) -> !i32-vec
-    (cond
-      ((fx< pc 0)
-       (if (fx<= sp (at mem 12))
-         (put mem 2 0)
-         (let ((w1 (at mem (fx- sp 2)))
-               (w2 (at mem (fx- sp 1)))
-               (sl (at mem 11)))
-           (if (fx< w1 0)
-             (bt-step prog ctab s (put mem (fx+ sl (fx- -1 w1)) w2) (fx- sp 2) -1 pos)
-             (bt-step prog ctab s mem (fx- sp 2) w1 w2)))))
-      ((fx> pos (at mem 1)) (put mem 2 -1))
-      (t
-       (let* ((cell (fx+ (fx* (fx- pos (at mem 0)) (at mem 5)) pc))
-              (wi (fx+ (at mem 10) (fxshr cell 4)))
-              (bit (fxshl 1 (fxand cell 15)))
-              (w (at mem wi)))
-         (if (fx> (fxand w bit) 0)
-           (bt-step prog ctab s mem sp -1 pos)
-           (let* (((m0 !i32-vec) (put mem wi (fxor w bit)))
-                  (o (fx* 3 pc))
-                  (a (at prog (fx+ o 1)))
-                  (n (at m0 8)))
-             (case (at prog o)
-               (0 (if (and (fx< pos n) (fx= (byte s pos) a))
-                    (bt-step prog ctab s m0 sp (at prog (fx+ o 2)) (fx+ pos 1))
-                    (bt-step prog ctab s m0 sp -1 pos)))
-               (1 (if (and (fx< pos n) (fx= (byte ctab (fx+ a (byte s pos))) 1))
-                    (bt-step prog ctab s m0 sp (at prog (fx+ o 2)) (fx+ pos 1))
-                    (bt-step prog ctab s m0 sp -1 pos)))
-               (2 (if (and (fx= pos (at m0 14)) (fx= (at m0 0) pos))
-                    (bt-step prog ctab s m0 sp -1 pos)
-                    (let* ((sl (at m0 11)) (best (at m0 7)) (k (at m0 4))
-                           ((m1 !i32-vec) (copy-slots m0 sl best k)))
-                      (put m1 2 1))))
-               (3 (bt-step prog ctab s m0 sp a pos))
-               (4 (if (fx>= (fx+ sp 2) (at m0 13))
-                    (put m0 2 -1)
-                    (bt-step prog ctab s (put (put m0 sp (at prog (fx+ o 2))) (fx+ sp 1) pos) (fx+ sp 2) a pos)))
-               (5 (cond
-                    ((fx>= a (at m0 4)) (bt-step prog ctab s m0 sp (fx+ pc 1) pos))
-                    ((fx>= (fx+ sp 2) (at m0 13)) (put m0 2 -1))
-                    (t (let* ((si (fx+ (at m0 11) a))
-                              (old (at m0 si)))
-                         (bt-step prog ctab s (put (put (put m0 sp (fx- -1 a)) (fx+ sp 1) old) si pos)
-                                  (fx+ sp 2) (fx+ pc 1) pos)))))
-               (else (if (assert-ok a s n pos)
-                       (bt-step prog ctab s m0 sp (fx+ pc 1) pos)
-                       (bt-step prog ctab s m0 sp -1 pos))))))))))
+    (if (fx> pos (at mem 1))
+      (put mem 2 -1)
+      (let* ((cell (fx+ (fx* (fx- pos (at mem 0)) (at mem 5)) pc))
+             (wi (fx+ (at mem 10) (fxshr cell 4)))
+             (bit (fxshl 1 (fxand cell 15)))
+             (w (at mem wi)))
+        (if (fx> (fxand w bit) 0)
+          (bt-pop prog ctab s mem sp)
+          (let* (((m0 !i32-vec) (put mem wi (fxor w bit)))
+                 (o (fx* 3 pc))
+                 (a (at prog (fx+ o 1)))
+                 (n (at m0 8)))
+            (case (at prog o)
+              (0 (if (and (fx< pos n) (fx= (byte s pos) a))
+                   (bt-step prog ctab s m0 sp (at prog (fx+ o 2)) (fx+ pos 1))
+                   (bt-pop prog ctab s m0 sp)))
+              (1 (if (and (fx< pos n) (fx= (byte ctab (fx+ a (byte s pos))) 1))
+                   (bt-step prog ctab s m0 sp (at prog (fx+ o 2)) (fx+ pos 1))
+                   (bt-pop prog ctab s m0 sp)))
+              (2 (if (and (fx= pos (at m0 14)) (fx= (at m0 0) pos))
+                   (bt-pop prog ctab s m0 sp)
+                   (let* ((sl (at m0 11)) (best (at m0 7)) (k (at m0 4))
+                          ((m1 !i32-vec) (copy-slots m0 sl best k)))
+                     (put m1 2 1))))
+              (3 (bt-step prog ctab s m0 sp a pos))
+              (4 (if (fx>= (fx+ sp 2) (at m0 13))
+                   (put m0 2 -1)
+                   (bt-step prog ctab s (put (put m0 sp (at prog (fx+ o 2))) (fx+ sp 1) pos) (fx+ sp 2) a pos)))
+              (5 (cond
+                   ((fx>= a (at m0 4)) (bt-step prog ctab s m0 sp (fx+ pc 1) pos))
+                   ((fx>= (fx+ sp 2) (at m0 13)) (put m0 2 -1))
+                   (t (let* ((si (fx+ (at m0 11) a))
+                             (old (at m0 si)))
+                        (bt-step prog ctab s (put (put (put m0 sp (fx- -1 a)) (fx+ sp 1) old) si pos)
+                                 (fx+ sp 2) (fx+ pc 1) pos)))))
+              (else (if (assert-ok a s n pos)
+                      (bt-step prog ctab s m0 sp (fx+ pc 1) pos)
+                      (bt-pop prog ctab s m0 sp)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Search strategy
@@ -660,8 +668,8 @@
   (def- srch-search ((sr Srch) (mem !i32-vec) (pos i64) (noempty i64)) -> !i32-vec
     (if (srch-use-dfa sr) (dfa-search sr mem pos noempty) (search (srch-x sr) mem pos noempty)))
 
-  ;; Copies capture group slots (group 1..ng) from borrowed i32-vec mem[base..base+ng2) into gv.
-  (def- read-groups-vec ((mem &i32-vec) (base i64) (j i64) (ng2 i64) (gv !i64-vec)) -> i64-vec
+  ;; Copies capture group slots (group 1..ng) from read-only i32-vec mem[base..base+ng2) into gv.
+  (def- read-groups-vec ((mem i32-vec) (base i64) (j i64) (ng2 i64) (gv !i64-vec)) -> i64-vec
     (if (fx>= j ng2)
       (let ((done gv)) done)
       (read-groups-vec mem base (fx+ j 1) ng2 (put gv j (at mem (fx+ base j))))))
@@ -672,6 +680,17 @@
            (e (at mem (fx+ best 1)))
            (gv (if (fx<= k 2) empty-g (read-groups-vec mem (fx+ best 2) 0 (fx- k 2) (i64-vec-make (fx- k 2) 0)))))
       (make-regexmatch st e (sub s st e) gv s)))
+
+  ;; Copies capture group slots into gv while keeping mem affine, then builds RegexMatch and resumes find-all-loop.
+  (def- find-all-groups ((sr Srch) (mem !i32-vec) (s str) (n i64) (best i64) (k i64) (empty-g i64-vec)
+                         (st i64) (e i64) (j i64) (ng2 i64) (gv !i64-vec) (acc (list RegexMatch)))
+    -> (list RegexMatch)
+    (if (fx< j ng2)
+      (let ((v (at mem (fx+ (fx+ best 2) j))))
+        (find-all-groups sr mem s n best k empty-g st e (fx+ j 1) ng2 (put gv j v) acc))
+      (let* ((gdone gv)
+             (m (make-regexmatch st e (sub s st e) gdone s)))
+        (find-all-loop sr mem s n best k empty-g e (if (fx= st e) e -1) (cons m acc)))))
 
   ;; Direct zero-intermediate-list search loop building RegexMatch values straight from mem (inlines 1-group copies).
   (def- find-all-loop ((sr Srch) (mem !i32-vec) (s str) (n i64) (best i64) (k i64) (empty-g i64-vec)
@@ -700,9 +719,7 @@
                       (gv (put (put (put v0 3 g3) 4 g4) 5 g5)))
                  (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
                                 (cons (make-regexmatch st e (sub s st e) gv s) acc))))
-              (t (let ((gv (read-groups-vec mem1 (fx+ best 2) 0 (fx- k 2) (i64-vec-make (fx- k 2) 0))))
-                   (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
-                                  (cons (make-regexmatch st e (sub s st e) gv s) acc))))))))))
+              (t (find-all-groups sr mem1 s n best k empty-g st e 0 (fx- k 2) (i64-vec-make (fx- k 2) 0) acc))))))))
 
   ;; Specialized zero-dispatch DFA find-all loop for group-free patterns (k <= 2): eliminates per-match srch/k
   ;; dispatch and mem[2]/best-slot roundtrips across dense match streams (such as 200k \b\w+\b matches).
@@ -1301,7 +1318,7 @@
               (if (or (fx< gs 0) (fx< ge 0)) out (strbuf-push-slice! out s gs ge))))))))
 
   ;; Emits one match [st, e) using FlatTmpl arrays directly, tracking conservative output upper bound uba in a register
-  ;; Emits the first pre-found match and enters the self-tail-recursive replace-flat-loop.
+  ;; so rt_b_strbuf_len and flat-size are never called unless output approaches 64 MiB.
   (def- replace-emit-flat ((sr Srch) (mem !i32-vec) (s str) (n i64) (best i64) (lits (vec str)) (refs i64-vec)
                            (np i64) (ltot i64) (nrefs i64) (st i64) (e i64) (limit i64) (last i64) (uba i64)
                            (out !strbuf)) -> str
@@ -1321,7 +1338,7 @@
           (replace-flat-loop sr mem s n best lits refs np ltot nrefs e (if (fx= st e) e -1)
                              (fx- limit 1) e uba1 o2)))))
 
-  ;; Searches from pos for up to limit matches, expanding FlatTmpl arrays directly from mem (self-tail-recursive).
+  ;; Searches from pos for up to limit matches, expanding FlatTmpl arrays directly from mem.
   (def- replace-flat-loop ((sr Srch) (mem !i32-vec) (s str) (n i64) (best i64) (lits (vec str)) (refs i64-vec)
                            (np i64) (ltot i64) (nrefs i64) (pos i64) (noempty i64) (limit i64) (last i64)
                            (uba i64) (out !strbuf)) -> str
@@ -1330,23 +1347,8 @@
       (let (((mem1 !i32-vec) (srch-search sr mem pos noempty)))
         (if (fx= (at mem1 2) 0)
           (replace-tail s last out)
-          (let* ((st (at mem1 best))
-                 (e (at mem1 (fx+ best 1)))
-                 (add-ub (fx+ (fx- st last) (fx+ ltot (fx* nrefs (fx- e st)))))
-                 (uba1 (fx+ uba add-ub)))
-            (if (fx> uba1 (max-str-bytes))
-              (let* ((cur-len (strbuf-len out))
-                     (exact (fx+ cur-len (fx+ (fx- st last) (flat-size mem1 best lits refs 0 np 0)))))
-                (if (fx> exact (max-str-bytes))
-                  (str-limit-error)
-                  (let* (((o1 !strbuf) (if (fx> st last) (strbuf-push-slice! out s last st) out))
-                         ((o2 !strbuf) (flat-write mem1 s best lits refs 0 np o1)))
-                    (replace-flat-loop sr mem1 s n best lits refs np ltot nrefs e (if (fx= st e) e -1)
-                                       (fx- limit 1) e exact o2))))
-              (let* (((o1 !strbuf) (if (fx> st last) (strbuf-push-slice! out s last st) out))
-                     ((o2 !strbuf) (flat-write mem1 s best lits refs 0 np o1)))
-                (replace-flat-loop sr mem1 s n best lits refs np ltot nrefs e (if (fx= st e) e -1)
-                                   (fx- limit 1) e uba1 o2))))))))
+          (let ((st (at mem1 best)) (e (at mem1 (fx+ best 1))))
+            (replace-emit-flat sr mem1 s n best lits refs np ltot nrefs st e limit last uba out))))))
 
   ;; Dedicated streaming replacement loop for ref-free literal replacement string rep (tracks output length olen in a
   ;; register so rt_b_strbuf_len is never called inside the loop).

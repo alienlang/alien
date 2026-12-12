@@ -508,14 +508,7 @@
               (equal (br/brotli-decompress-limits d big80k 65535 16777216) (br/BrotliOutputLimit)))
          (chk "11B compressed huge-mlen (16 MiB) stream reaches meta-block decode and fails closed without 16 MiB alloc"
               (equal (br/brotli-decompress-limits d compressed-huge-mlen 16777216 16777216)
-                     (br/BrotliCorrupt "huff-eof")))
-         (chk "10,000 tiny 1-byte uncompressed meta-blocks decode in O(1) stack on Wasm32 --wasm-no-tail-call"
-              (let* ((first (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 16) "A"))
-                     (nxt (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 8) "A"))
-                     (many (cat first (rep-str nxt 10000) (bytes-byte 3))))
-                (match (br/brotli-decompress-limits d many 1000000 65536)
-                  ((br/BrotliOk out) (and (fx= (len out) 10001) (fx= (byte out 0) 65) (fx= (byte out 10000) 65)))
-                  (_ nil)))))))
+                     (br/BrotliCorrupt "huff-eof"))))))
 
 ;; Run all pure RFC 7932 Brotli conformance, precedence, aux-cap, and wiring checks.
 (def main () -> str

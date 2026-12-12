@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 260 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 270 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2167,19 +2167,10 @@ def xa_air_ptw_ro_rt_p(rtn):
             (
                 al_equal(rtn, "rt_b_i32_vec_ref") or
                 (
-                    al_equal(rtn, "rt_b_u8_vec_u16_at") or
+                    al_equal(rtn, "rt_b_char_code_at") or
                     (
-                        al_equal(rtn, "rt_b_u8_vec_u32_at") or
-                        (
-                            al_equal(rtn, "rt_b_u8_vec_u56_at") or
-                            (
-                                al_equal(rtn, "rt_b_char_code_at") or
-                                (
-                                    al_equal(rtn, "rt_b_u8_vec_eq_range") or
-                                    (al_equal(rtn, "rt_b_car") or al_equal(rtn, "rt_b_cdr"))
-                                )
-                            )
-                        )
+                        al_equal(rtn, "rt_b_u8_vec_eq_range") or
+                        (al_equal(rtn, "rt_b_car") or al_equal(rtn, "rt_b_cdr"))
                     )
                 )
             )
@@ -2488,8 +2479,13 @@ def xa_air_ptw_analyze_fn(fn, all_names):
                     else:
                         rr = xa_air_opt_blks_rpo(blocks, blkidx)
                         p1 = [head(vps)]
-                        p2 = ([head(tail(vps))] if pairp(tail(vps)) else None)
-                        plist = (p1 if ((sites is None) or (p2 is None)) else (p1 if al_truthy(xa_air_ptw_local_sites_ok_p(head(rr), blocks, preds, deadf, sites, p1, sk)) else (p2 if al_truthy(xa_air_ptw_local_sites_ok_p(head(rr), blocks, preds, deadf, sites, p2, sk)) else vps)))
+                        plist = (
+                            vps
+                            if (pairp(sites) and
+                                pairp(tail(vps)) and
+                                (not al_truthy(xa_air_ptw_local_sites_ok_p(head(rr), blocks, preds, deadf, sites, p1, sk))))
+                            else p1
+                        )
                         return [fn, plist, vps, sk, sites, tail(sr), blkidx, rr, preds, deadf]
 
 # local
@@ -2533,8 +2529,8 @@ def xa_air_ptw_prop_kinds_step(ks, cands, chg):
         nk = head(pr)
         nnp = tail(pr)
         new_k = (nk if ((k0 is None) and (not (nk is None)) and (not al_eq(nk, sym("mix")))) else k0)
-        new_pl = xa_air_ptw_infer_caller_pl(r[5], cands, vps, pl0, r[4], nnp)
-        if ((not al_eq(new_k, k0)) or (not al_equal(new_pl, pl0))):
+        new_pl = (vps if ((nnp > xa_list_len(pl0)) and (xa_list_len(vps) >= nnp)) else pl0)
+        if ((not al_eq(new_k, k0)) or (not al_num_eq(xa_list_len(new_pl), xa_list_len(pl0)))):
             return xa_air_ptw_prop_kinds_step(tail(ks), map_put(cands, nm, [r[0], new_pl, vps, new_k, r[4], r[5], r[6], r[7], r[8], r[9]]), True)
         else:
             return xa_air_ptw_prop_kinds_step(tail(ks), cands, chg)
@@ -2550,9 +2546,9 @@ def xa_air_ptw_prop_kinds(cands, rounds):
         else:
             return head(pr)
 
-# Direct `call` callees must be in `cands` without external tailcall exits, or in `ro-fns`; `tailcall` may exit anywhere.
+# Direct `call` callees must be in `cands` or `ro-fns`; `tailcall` callees may exit to any function.
 # local
-def xa_air_ptw_callees_in_p(cs, cands, ro_fns, ext_tc):
+def xa_air_ptw_callees_in_p(cs, cands, ro_fns):
     if (cs is None):
         return True
     else:
@@ -2560,23 +2556,23 @@ def xa_air_ptw_callees_in_p(cs, cands, ro_fns, ext_tc):
         tag = head(c)
         cn = head(tail(c))
         if al_eq(tag, sym("tc")):
-            return xa_air_ptw_callees_in_p(tail(cs), cands, ro_fns, ext_tc)
-        elif (((cn in cands) and (not (cn in ext_tc))) or (cn in ro_fns)):
-            return xa_air_ptw_callees_in_p(tail(cs), cands, ro_fns, ext_tc)
+            return xa_air_ptw_callees_in_p(tail(cs), cands, ro_fns)
+        elif ((cn in cands) or (cn in ro_fns)):
+            return xa_air_ptw_callees_in_p(tail(cs), cands, ro_fns)
         else:
             return None
 
 # local
-def xa_air_ptw_prune_callees(ks, cands, ro_fns, ext_tc, chg):
+def xa_air_ptw_prune_callees(ks, cands, ro_fns, chg):
     if (ks is None):
         return cons(cands, chg)
     else:
         nm = head(ks)
         r = cands.get(nm)
-        if ((not (r[3] is None)) and al_truthy(xa_air_ptw_callees_in_p(r[5], cands, ro_fns, ext_tc))):
-            return xa_air_ptw_prune_callees(tail(ks), cands, ro_fns, ext_tc, chg)
+        if ((not (r[3] is None)) and al_truthy(xa_air_ptw_callees_in_p(r[5], cands, ro_fns))):
+            return xa_air_ptw_prune_callees(tail(ks), cands, ro_fns, chg)
         else:
-            return xa_air_ptw_prune_callees(tail(ks), map_del(cands, nm), ro_fns, ext_tc, True)
+            return xa_air_ptw_prune_callees(tail(ks), map_del(cands, nm), ro_fns, True)
 
 # True when every required writable param `(idx . _)` in `plist` has its call-site arg proven of kind `sk` in `st`.
 # local
@@ -2616,7 +2612,8 @@ def xa_air_ptw_xfer_insts(insts, i, n, st, cands, ro_fns, retp):
                     st1 = (st if (dst is None) else (xa_air_pwf_kill(st, dst) if (rk is None) else map_put(st, dst, rk)))
                     return xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, st1, cands, ro_fns, retp)
             elif (cn in ro_fns):
-                return xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st), cands, ro_fns, retp)
+                st1 = (st if (dst is None) else xa_air_pwf_kill(st, dst))
+                return xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, st1, cands, ro_fns, retp)
             else:
                 return cons(None, st)
         elif (al_equal(op, "call.rt") and al_truthy(xa_air_ptw_fbip_rt_p(xa_air_v_callee_name(args)))):
@@ -2812,8 +2809,7 @@ def xa_air_ptw_gfp_pair(cands, ro_fns, retp, rounds):
     elif (rounds <= 0):
         return cons({}, {})
     else:
-        ext_tc = xa_air_ptw_ext_tc_set(cands, ro_fns, {}, 16)
-        p0 = xa_air_ptw_prune_callees(map_keys(cands), cands, ro_fns, ext_tc, None)
+        p0 = xa_air_ptw_prune_callees(map_keys(cands), cands, ro_fns, None)
         c1 = head(p0)
         st = xa_air_ptw_gfp_step(map_keys(c1), c1, ro_fns, retp, c1, retp, tail(p0))
         if al_truthy(nth(2, st)):
@@ -4107,6 +4103,172 @@ def xa_air_ptw_apply_fns(fns, twins, conv, ro_fns, retp, acc, extra):
         else:
             return xa_air_ptw_apply_fns(tail(fns), twins, conv, ro_fns, retp, cons(xa_air_ptw_wrap_orig(r), acc), cons(xa_air_ptw_build_twin(r, twins, conv, ro_fns, retp), extra))
 
+# Collect all parameter and instruction destination names in `blocks` into map `taken` for fresh SSA naming.
+# local
+def xa_air_brs_taken_insts(insts, i: int, n: int, taken):
+    if (i >= n):
+        return taken
+    else:
+        ds = xa_air_inst_dsts(xa_air_v_inst_at(insts, i))
+        return xa_air_brs_taken_insts(insts, al_wrap((i + 1)), n, (xa_air_brs_taken_params(ds, taken) if pairp(ds) else taken))
+
+# Collect all block parameter and instruction destination names across `blocks[i..nb-1]`.
+# local
+def xa_air_brs_taken_blks(blocks, i: int, nb: int, taken):
+    if (i >= nb):
+        return taken
+    else:
+        blk = al_vec_ref(blocks, i)
+        t1 = xa_air_brs_taken_params(xa_air_blk_params(blk), taken)
+        insts = xa_air_blk_insts(blk)
+        return xa_air_brs_taken_blks(blocks, al_wrap((i + 1)), nb, xa_air_brs_taken_insts(insts, 0, xa_air_v_ninsts(insts), t1))
+
+# Insert block parameter names into `taken`.
+# local
+def xa_air_brs_taken_params(ps, taken):
+    if (ps is None):
+        return taken
+    else:
+        return xa_air_brs_taken_params(tail(ps), map_put(taken, xa_air_v_dst_name(head(ps)), True))
+
+# Build a map from block name to block vector for `blocks[i..nb-1]`.
+# local
+def xa_air_brs_blk_map(blocks, i: int, nb: int, m):
+    if (i >= nb):
+        return m
+    else:
+        blk = al_vec_ref(blocks, i)
+        return xa_air_brs_blk_map(blocks, al_wrap((i + 1)), nb, map_put(m, xa_air_blk_name(blk), blk))
+
+# Pick a fresh SSA name `brc_<k>` not in `taken`: returns `(name k1 taken1)`.
+# local
+def xa_air_brs_fresh(k: int, taken):
+    nm = ("brc_" + number_to_string(k))
+    if (nm in taken):
+        return xa_air_brs_fresh(al_wrap((k + 1)), taken)
+    else:
+        return [nm, al_wrap((k + 1)), map_put(taken, nm, True)]
+
+# Match `(tps, targs, fargs)` of a same-target `br cond (T targs) (T fargs)` into `(sels rargs k taken)` or nil.
+# local
+def xa_air_brs_match(cond_op, tps, targs, fargs, ndiff: int, k: int, taken, sels, rargs):
+    if ((tps is None) and (targs is None) and (fargs is None)):
+        return [reverse(sels), reverse(rargs), k, taken]
+    elif ((tps is None) or (targs is None) or (fargs is None)):
+        return None
+    elif al_equal(head(targs), head(fargs)):
+        return xa_air_brs_match(cond_op, tail(tps), tail(targs), tail(fargs), ndiff, k, taken, sels, cons(head(targs), rargs))
+    elif (ndiff >= 2):
+        return None
+    else:
+        p = head(tps)
+        ty = xa_air_opt_licm_opstr(nth(1, p))
+        no_facts = (al_bool((xa_list_len(p) < 3)) or al_bool((nth(2, p) is None)))
+        ta = head(targs)
+        fa = head(fargs)
+        if (al_truthy(no_facts) and
+            (al_equal(ty, "val") or al_equal(ty, "i64")) and
+            al_truthy(xa_air_opt_licm_var_p(ta)) and
+            al_truthy(xa_air_opt_licm_var_p(fa))):
+            fr = xa_air_brs_fresh(k, taken)
+            nm = nth(0, fr)
+            ins = xa_air_mk_inst([[nm, ty]], "l.select", [cond_op, ta, fa], None, None, None)
+            return xa_air_brs_match(cond_op, tail(tps), tail(targs), tail(fargs), al_wrap((ndiff + 1)), nth(1, fr), nth(2, fr), cons(ins, sels), cons([sym("var"), nm], rargs))
+        else:
+            return None
+
+# Append a small list of `l.select` instructions onto `insts` (vector).
+# local
+def xa_air_brs_append_insts(insts, extra):
+    if (extra is None):
+        return insts
+    else:
+        n = xa_air_v_ninsts(insts)
+        lst = xa_air_brs_insts_to_list(insts, 0, n, None)
+        return xa_air_list_to_vec(xa_append_fast(lst, extra))
+
+# Convert instruction vector `insts[i..n-1]` into a list.
+# local
+def xa_air_brs_insts_to_list(insts, i: int, n: int, acc):
+    if (i >= n):
+        return reverse(acc)
+    else:
+        return xa_air_brs_insts_to_list(insts, al_wrap((i + 1)), n, cons(xa_air_v_inst_at(insts, i), acc))
+
+# Rewrite same-target `(br c (T a...) (T b...))` blocks in `blocks[i..nb-1]` to `l.select` + `(jump (T r...))`.
+# local
+def xa_air_brs_rewrite_blks(blocks, i: int, nb: int, bmap, k: int, taken, acc, changed):
+    if (i >= nb):
+        return cons(changed, xa_air_list_to_vec(reverse(acc)))
+    else:
+        blk = al_vec_ref(blocks, i)
+        term = xa_air_blk_term(blk)
+        targs = (None if (term is None) else xa_air_term_args(term))
+        same_br = (
+            (
+                (
+                    (
+                        (
+                            pairp(nth(1, targs)) and
+                            (
+                                al_eq(head(nth(1, targs)), sym("blk-ref")) and
+                                (
+                                    pairp(nth(2, targs)) and
+                                    (
+                                        al_eq(head(nth(2, targs)), sym("blk-ref")) and
+                                        (
+                                            al_equal(nth(1, nth(1, targs)), nth(1, nth(2, targs))) and
+                                            al_bool((not al_equal(nth(1, nth(1, targs)), xa_air_blk_name(blk))))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                        if al_truthy(xa_air_opt_licm_var_p(nth(0, targs)))
+                        else None
+                    )
+                    if al_num_eq(xa_list_len(targs), 3)
+                    else None
+                )
+                if al_equal(xa_air_opt_licm_opstr(xa_air_term_op(term)), "br")
+                else None
+            )
+            if (not (term is None))
+            else None
+        )
+        tblk = (bmap.get(nth(1, nth(1, targs))) if al_truthy(same_br) else None)
+        m = (
+            None
+            if (tblk is None)
+            else xa_air_brs_match(nth(0, targs), xa_air_blk_params(tblk), nth(2, nth(1, targs)), nth(2, nth(2, targs)), 0, k, taken, None, None)
+        )
+        if (m is None):
+            return xa_air_brs_rewrite_blks(blocks, al_wrap((i + 1)), nb, bmap, k, taken, cons(blk, acc), changed)
+        else:
+            ninsts = xa_air_brs_append_insts(xa_air_blk_insts(blk), nth(0, m))
+            nterm = xa_air_opt_loop_jump([sym("blk-ref"), nth(1, nth(1, targs)), nth(1, m)])
+            nblk = xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                ninsts,
+                nterm,
+                xa_air_blk_attrs(blk)
+            )
+            return xa_air_brs_rewrite_blks(blocks, al_wrap((i + 1)), nb, bmap, nth(2, m), nth(3, m), cons(nblk, acc), True)
+
+# Same-target `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
+def xa_air_opt_br_select_fn(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = al_len(blocks)
+    bmap = xa_air_brs_blk_map(blocks, 0, nb, {})
+    taken = xa_air_brs_taken_blks(blocks, 0, nb, xa_air_brs_taken_params(xa_air_fn_params(fn), {}))
+    res = xa_air_brs_rewrite_blks(blocks, 0, nb, bmap, 0, taken, None, None)
+    if al_truthy(head(res)):
+        return xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(fn, tail(res)))
+    else:
+        return fn
+
 # Re-optimize newly created `__pwf` twins after writable-check elision so LICM, Loop BCE, and BW coalescing fire.
 # local
 def xa_air_opt_l_pwf_reopt(fn):
@@ -4117,12 +4279,8 @@ def xa_air_opt_l_pwf_reopt(fn):
         al_truthy(xa_air_opt_loop_enabled_p(fn))):
         f0 = xa_air_opt_l_fn_core(xa_air_opt_br_select_fn(fn))
         f1 = xa_air_opt_licm_fn(f0)
-        f1b = (f1 if al_eq(f1, f0) else xa_air_opt_licm_fn(xa_air_opt_l_fn_core(f1)))
-        f2 = xa_air_opt_bw_fn(xa_air_opt_loop_fn(f1b))
-        f3 = xa_air_opt_br_select_fn(f2)
-        f4a = (f3 if (al_eq(f2, f1b) and al_eq(f3, f2)) else xa_air_opt_l_fn_core(f3))
-        f4 = (f3 if al_eq(f4a, f3) else xa_air_opt_licm_fn(xa_air_opt_l_fn_core(f4a)))
-        return xa_air_opt_l_o2_post(f4)
+        f2 = xa_air_opt_bw_fn(xa_air_opt_loop_fn(f1))
+        return xa_air_opt_l_o2_post(xa_air_opt_br_select_fn(f2))
     else:
         return fn
 
@@ -4163,7 +4321,7 @@ def xa_air_opt_bw_ule_dom_p(vr, k: int, b: int, cx, n: int):
         return xa_air_opt_bw_ule_dom_p(vr, k, p, cx, al_wrap((n - 1)))
 
 def xa_air_opt_l_fn_post_ro(fn, ro_fns):
-    return xa_air_wproof_l_check(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn, ro_fns))))))
+    return xa_air_wproof_l_check(xa_air_opt_br_select_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn, ro_fns)))))
 
 def xa_air_opt_l_fn_post(fn):
     return xa_air_opt_l_fn_post_ro(fn, None)
@@ -4191,7 +4349,7 @@ def xa_air_ptw_post_fns_data(fns, mod_data):
     fns1b = xa_air_opt_l_inline_ro_loop_fns(fns1)
     fns2 = xa_air_ipa_svnm_promote_x64(fns1b)
     ro_fns = xa_air_pwf_ro_fns(fns2, {})
-    return xa_air_opt_l_inline_straight_mod(xa_air_ptw_post_fns_ro(fns2, ro_fns, None))
+    return xa_air_ptw_post_fns_ro(fns2, ro_fns, None)
 
 def xa_air_ptw_post_fns_ro(fns, ro_fns, acc):
     if (fns is None):
@@ -4241,7 +4399,7 @@ def xa_air_opt_loop_short_trip_p(lim, iv, fx, c: int, mt: int):
 # Module-wide Proven-Writable Fast Twin pass on finalized AIR-L functions.
 def xa_air_ptw_mod_pass(fns, mod_data):
     all_names = xa_air_ptw_all_names(fns, {})
-    ro_fns = xa_air_ptw_collect_leafs(fns, xa_air_pwf_ro_fns(fns, {}))
+    ro_fns = xa_air_pwf_ro_fns(fns, {})
     c0 = xa_air_ptw_collect(fns, all_names, {})
     if al_num_eq(al_len(c0), 0):
         return fns

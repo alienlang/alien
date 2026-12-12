@@ -407,15 +407,6 @@
                       "os-staged-commit-on-confirmed-detach" p)))
        p))))
 
-;; True iff headers hs contain a Vary header carrying both a and b tokens.
-(def- resp-vary-has-both ((hs (list (pair str str))) (a str) (b str)) -> bool
-  (if (null hs)
-    nil
-    (let ((kv (car hs)))
-      (if (equal (wt/ascii-lower (car kv)) "vary")
-        (and (fx>= (string-find (cdr kv) a 0) 0) (fx>= (string-find (cdr kv) b 0) 0))
-        (resp-vary-has-both (cdr hs) a b)))))
-
 ;; Group 8 & 9: AlienWeb Vary: Accept / q=0 negotiation + Phase 3 Legacy HTML/CSS/JS sandbox hardening.
 (def test-group8-9-web-legacy ((p i64)) -> i64 !io
   (let* ((lims (lim/browser-default-limits))
@@ -425,25 +416,6 @@
          (bad-src "(aml 1 (head (title \"Bad\") (caps none)) (view (page (img :src \"https://alien.dev/x.png\"))))")
          ;; SafeAml refuses to seal unsafe document
          (p (check (is-err? (waml/safe-aml-seal bad-src orig (sv/audit-default-policy))) "web-safeaml-refuse-unsafe" p))
-         ;; RFC 9110 Accept q=0 rejection latches regardless of item/param order, and Vary merges with existing Vary tokens
-         (rq-q0-first (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev"
-                        (list (cons "accept" "application/vnd.alien.aml+bin;q=0, application/vnd.alien.aml+bin;q=0.8"))
-                        #() (wt/ReqEmpty) "" "" 0 ""))
-         (rq-dup-q (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev"
-                     (list (cons "accept" "application/vnd.alien.aml+bin;q=0.8;q=0"))
-                     #() (wt/ReqEmpty) "" "" 0 ""))
-         (rq-html (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev"
-                    (list (cons "accept" "text/html"))
-                    #() (wt/ReqEmpty) "" "" 0 ""))
-         (p (check (= (waml/accept-parse-q rq-q0-first "application/vnd.alien.aml+bin") 0) "web-aml-q0-before-pos-rejected" p))
-         (p (check (= (waml/accept-parse-q rq-dup-q "application/vnd.alien.aml+bin") 0) "web-aml-dup-q-with-zero-rejected" p))
-         (p (check (match (waml/safe-aml-seal src orig (sv/audit-default-policy))
-                     ((res/Err _) nil)
-                     ((res/Ok doc)
-                      (let ((resp (waml/web-negotiate-aml rq-html 200 (list (cons "Vary" "Accept-Encoding")) doc
-                                    (html/html-render-safe (html/h-text "hi")))))
-                        (resp-vary-has-both (wt/webresp-headers resp) "Accept-Encoding" "Accept"))))
-                   "web-aml-vary-merge-preserves-existing" p))
          ;; Legacy HTML mediation: blocks <meta http-equiv=refresh> and strips <a ping>
          (lhtml "<html><head><meta http-equiv=\"refresh\" content=\"0;url=https://evil.com\"></head><body><a href=\"https://alien.dev\" ping=\"https://track.evil\">Link</a></body></html>")
          (p (check (match (lh/legacy-parse-html lhtml lims)

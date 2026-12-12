@@ -29,7 +29,6 @@
     pg-connect pg-query pg-close)
 
   (import acr_net :as net)
-  (import acr_ref :as ref)
   (import result)
 
   ;; ============================================================================
@@ -593,19 +592,17 @@
           (list 'let-ok (list (list 'items (list dec-fn buf (list 'fx+ bstart 2) bend 'ncols 'nil)))
             (list 'Ok (list ctor 'items)))))))
 
-  ;; Emit a synchronous connection-actor RPC: fast-fail if dead, drain stale replies, send req, await matching ref.
-  (defmacro pg-conn-rpc (conn req-ctor req-args reply-ctor dead-val timeout-val)
-    (list 'let (list (list 'actor (list 'pgconn-actor conn)))
-      (list 'if '(not (__acr_rt_pid_alive actor))
-        dead-val
-        (list 'progn
-          (list 'drain-pg-replies)
-          (list 'let (list (list 'ref (list 'fresh-ref))
-                           (list 'wait (list 'reply-wait-ms conn)))
-            (list 'send 'actor (cons req-ctor (cons '(self) (cons 'ref req-args))))
-            (list 'recv-match
-              (list (list reply-ctor 'r 'val) ':when '(fx= r ref) 'val)
-              (list '(:after wait) timeout-val)))))))
+  ;; Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref.
+  (defmacro pg-conn-rpc (conn req-ctor req-args reply-ctor timeout-val)
+    (list 'progn
+      (list 'drain-pg-replies)
+      (list 'let (list (list 'actor (list 'pgconn-actor conn))
+                       (list 'ref (list 'fresh-ref))
+                       (list 'wait (list 'reply-wait-ms conn)))
+        (list 'send 'actor (cons req-ctor (cons '(self) (cons 'ref req-args))))
+        (list 'recv-match
+          (list (list reply-ctor 'r 'val) ':when '(fx= r ref) 'val)
+          (list '(:after wait) timeout-val)))))
 
   ;; Read a NUL-terminated C-string starting at pos within [pos, end), returning (Ok (cons str next-pos)).
   (def- read-cstr ((buf str) (pos i64) (end i64)) -> (Result (pair str i64) str)
@@ -793,15 +790,10 @@
   ;; 7. Buffered TCP I/O, Startup Handshake, and Connection Actor
   ;; ============================================================================
 
-  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
-  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
-    (let ((_s (self)))
-      (if (eq p _s) t (pidp p))))
-
-  ;; Process-wide unique correlation ref via acr-make-ref (falling back to monotonic clock on stock runtime).
-  (def- fresh-ref () -> i64 (!io !actors)
-    (let ((r (ref/acr-make-ref)))
-      (if (null r) (sys-time-ns) r)))
+  ;; Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
+  ;; before each request, so a late reply to a timed-out request can never match a later one.
+  (def- fresh-ref () -> i64 !io
+    (sys-time-ns))
 
   ;; Return t iff err starts with "incomplete:" (indicating more socket bytes are needed).
   (def- err-incomplete-p ((err str)) -> bool
@@ -1099,25 +1091,8 @@
     (cond
       ((has-nul sql) (Err "protocol: NUL byte in Postgres simple-query SQL"))
       ((fx> (len sql) 16777211) (Err "limit: Postgres message body exceeds 16 MiB"))
-      (t (pg-conn-rpc conn PgReqQuery (sql) PgQueryReply
-           (Err "io: Postgres connection closed")
-           (Err "io: pg-query actor reply timeout")))))
+      (t (pg-conn-rpc conn PgReqQuery (sql) PgQueryReply (Err "io: pg-query actor reply timeout")))))
 
-  ;; Send PostgreSQL Terminate ('X'), close the TCP socket, stop the connection actor, and consume
-  ;; its DOWN so subsequent operations observe the closed actor immediately with zero stale mail.
+  ;; Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
   (def pg-close ((conn PgConn)) -> bool (!io !actors)
-    (let ((actor (pgconn-actor conn)))
-      (if (not (__acr_rt_pid_alive actor))
-        nil
-        (progn
-          (drain-pg-replies)
-          (let ((ref (fresh-ref))
-                (wait (reply-wait-ms conn)))
-            (monitor actor)
-            (send actor (PgReqClose (self) ref))
-            (recv-match
-              ((PgCloseReply r ok) :when (fx= r ref)
-               (recv-match ((list 'down p _) :when (equal p actor) t) ((:after 2000) nil))
-               ok)
-              ((list 'down p _) :when (equal p actor) nil)
-              ((:after wait) nil))))))))
+    (pg-conn-rpc conn PgReqClose () PgCloseReply nil)))

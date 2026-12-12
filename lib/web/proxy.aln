@@ -434,26 +434,29 @@
       (fwd-skip-bs-rtl s (fx- i 1))
       i))
 
-  ;; Single self-tail-recursive backward scanner from i down to 0 for the rightmost unquoted comma (44),
-  ;; honoring RFC 7239 quoted-strings and backslash escapes in strictly O(N) time and O(1) stack.
-  (def- fwd-prev-comma-rtl-loop ((s str) (i i64) (in-q bool)) -> i64
+  ;; Scan backward inside a quoted-string from i down to 0 until the matching unescaped opening quote,
+  ;; then resume outside-quote comma scanning; returns -1 if the opening quote is absent.
+  (def- fwd-prev-comma-in-q ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 34)
+       (let* ((prev (fx- i 1))
+              (j (fwd-skip-bs-rtl s prev)))
+         (if (fx= (fxand (fx- prev j) 1) 1)
+           (fwd-prev-comma-in-q s j)
+           (fwd-prev-comma-rtl s j))))
+      (t (fwd-prev-comma-in-q s (fx- i 1)))))
+
+  ;; Scan backward outside quotes from i down to 0 for the rightmost unquoted comma (44),
+  ;; honoring RFC 7239 quoted-strings right-to-left in strictly O(N) time; returns comma index or -1.
+  (def- fwd-prev-comma-rtl ((s str) (i i64)) -> i64
     (if (fx< i 0)
       -1
       (let ((b (byte s i)))
         (cond
-          (in-q
-           (if (fx= b 34)
-             (let* ((prev (fx- i 1))
-                    (j (fwd-skip-bs-rtl s prev)))
-               (fwd-prev-comma-rtl-loop s j (fx= (fxand (fx- prev j) 1) 1)))
-             (fwd-prev-comma-rtl-loop s (fx- i 1) t)))
           ((fx= b 44) i)
-          ((fx= b 34) (fwd-prev-comma-rtl-loop s (fx- i 1) t))
-          (t (fwd-prev-comma-rtl-loop s (fx- i 1) nil))))))
-
-  ;; Scan backward outside quotes from i down to 0 for the rightmost unquoted comma (44); returns comma index or -1.
-  (def- fwd-prev-comma-rtl ((s str) (i i64)) -> i64
-    (fwd-prev-comma-rtl-loop s i nil))
+          ((fx= b 34) (fwd-prev-comma-in-q s (fx- i 1)))
+          (t (fwd-prev-comma-rtl s (fx- i 1)))))))
 
   ;; Advance past the closing double-quote of a quoted-string in s[pos..n),
   ;; honoring backslash escapes in one strictly O(N) byte pass; returns index after quote or -1 if unterminated.

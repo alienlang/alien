@@ -352,10 +352,9 @@ func xaModRwStructFields(fields any, tpset any, env any, acc any) any {
 	}
 }
 
-// Qualifies ADT variant constructor names with the current module prefix, auto-promotes bare 0-arity type
-// fields in the module's scope before qualifying each variant's field types, and keeps malformed variants
-// and an improper variant tail verbatim for the post-expansion `data` validator.
-func xaModRwDataVars(vars any, curmod any, alltyps any, tpset any, env any, acc any) any {
+// Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
+// keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
+func xaModRwDataVars(vars any, curmod any, tpset any, env any, acc any) any {
 	if (vars == nil) {
 		return reverse(acc)
 	} else if (!pairp(vars)) {
@@ -365,15 +364,14 @@ func xaModRwDataVars(vars any, curmod any, alltyps any, tpset any, env any, acc 
 		if symbolp(v) {
 			vn := stringDowncase(alStr(v))
 			nv := func() any { if (curmod == nil) { return v }; return alSym(alCat(curmod, alCat("/", vn))) }()
-			return xaModRwDataVars(alTail(vars), curmod, alltyps, tpset, env, alCons(nv, acc))
+			return xaModRwDataVars(alTail(vars), curmod, tpset, env, alCons(nv, acc))
 		} else if pairp(v) {
 			vn := stringDowncase(alStr(alHead(v)))
 			nv := func() any { if (curmod == nil) { return alHead(v) }; return alSym(alCat(curmod, alCat("/", vn))) }()
-			fspecs := xaMacRewriteFieldsTypePromote(alTail(v), alltyps, tpset, nil)
-			rfs := xaModRwStructFields(fspecs, tpset, env, nil)
-			return xaModRwDataVars(alTail(vars), curmod, alltyps, tpset, env, alCons(alCons(nv, rfs), acc))
+			rfs := xaModRwStructFields(alTail(v), tpset, env, nil)
+			return xaModRwDataVars(alTail(vars), curmod, tpset, env, alCons(alCons(nv, rfs), acc))
 		} else {
-			return xaModRwDataVars(alTail(vars), curmod, alltyps, tpset, env, alCons(v, acc))
+			return xaModRwDataVars(alTail(vars), curmod, tpset, env, alCons(v, acc))
 		}
 	}
 }
@@ -1165,8 +1163,7 @@ func xaModRwTopListU(globalDecls any, partial any, forms any, env any, stk any, 
 					alltypmap,
 					xaAvlPut("__all_tparams", tpset, globalDecls),
 				)
-				fields0 := xaMacStructFieldsInWith(f, alltyps, tpset)
-				fields := xaMacRewriteFieldsTypePromote(fields0, alltyps, tpset, nil)
+				fields := xaMacStructFieldsInWith(f, alltyps, tpset)
 				qname := func() any { if (curmod == nil) { return nth(0, hinfo) }; return alCat(curmod, alCat("/", nth(0, hinfo))) }()
 				_fchk := xaMacValidateFields(fields, "Struct error", qname, nil)
 				nhdr := xaModRwTopHdr(nth(1, f), curmod)
@@ -1182,14 +1179,8 @@ func xaModRwTopListU(globalDecls any, partial any, forms any, env any, stk any, 
 			} else if alEqual(hn, "data") {
 				hinfo := xaParseTypeHdr(nth(1, f), "Data error")
 				tpset := xaStrListToAvl(nth(2, hinfo), nil)
-				alltypmap := xaModAllTypesEnv(env)
-				alltyps := xaModPutTdecls(
-					xaAvlKeysStk([]any{alltypmap}, nil),
-					alltypmap,
-					xaAvlPut("__all_tparams", tpset, globalDecls),
-				)
 				nhdr := xaModRwTopHdr(nth(1, f), curmod)
-				nvs := xaModRwDataVars(alTail(alTail(f)), curmod, alltyps, tpset, env, nil)
+				nvs := xaModRwDataVars(alTail(alTail(f)), curmod, tpset, env, nil)
 				return xaModRwTopListU(
 					globalDecls,
 					partial,
@@ -1996,7 +1987,7 @@ func xaModIfmTypes(ifm any, acc any) any {
 		} else {
 			nm := stringDowncase(nth(1, m))
 			arity := func() any {
-				if (alEqual(hn, alSym("__xa_type_meta")) || alEqual(hn, alSym("__xa_newtype_meta"))) {
+				if alEqual(hn, alSym("__xa_type_meta")) {
 					return nth(2, m)
 				} else if (pairp(alTail(alTail(alTail(alTail(m))))) && numberp(nth(4, m))) {
 					return nth(4, m)
@@ -4665,9 +4656,8 @@ func xaTaRwStructFields(fields any, submap any, sdmap any, tamap any, tlim any, 
 	}
 }
 
-// Expands type aliases across all variant field lists of a `data` declaration, auto-promoting bare 0-arity
-// declared/alias/builtin/type-param fields first (an improper variant or field tail is kept verbatim).
-func xaTaRwDataVars(vars any, declstbl any, tpset any, submap any, sdmap any, tamap any, tlim any, acc any) any {
+// Expands type aliases across all variant field lists of a `data` declaration (an improper variant tail is kept).
+func xaTaRwDataVars(vars any, submap any, sdmap any, tamap any, tlim any, acc any) any {
 	if (vars == nil) {
 		return reverse(acc)
 	} else if (!pairp(vars)) {
@@ -4675,19 +4665,16 @@ func xaTaRwDataVars(vars any, declstbl any, tpset any, submap any, sdmap any, ta
 	} else {
 		v := alHead(vars)
 		if pairp(v) {
-			fspecs := xaMacRewriteFieldsTypePromote(alTail(v), declstbl, tpset, nil)
 			return xaTaRwDataVars(
 				alTail(vars),
-				declstbl,
-				tpset,
 				submap,
 				sdmap,
 				tamap,
 				tlim,
-				alCons(alCons(alHead(v), xaTaRwStructFields(fspecs, submap, sdmap, tamap, tlim, nil)), acc),
+				alCons(alCons(alHead(v), xaTaRwStructFields(alTail(v), submap, sdmap, tamap, tlim, nil)), acc),
 			)
 		} else {
-			return xaTaRwDataVars(alTail(vars), declstbl, tpset, submap, sdmap, tamap, tlim, alCons(v, acc))
+			return xaTaRwDataVars(alTail(vars), submap, sdmap, tamap, tlim, alCons(v, acc))
 		}
 	}
 }
@@ -4746,8 +4733,7 @@ func xaTaRwTopLoop(forms any, sdmap any, declstbl any, tamap any, tlim any, acc 
 				tps := nth(2, hinfo)
 				tpset := xaStrListToAvl(tps, nil)
 				sub0 := xaTaTpsetSubmap(tps, nil)
-				fields0 := xaMacStructFieldsInWith(f, declstbl, tpset)
-				fields := xaMacRewriteFieldsTypePromote(fields0, declstbl, tpset, nil)
+				fields := xaMacStructFieldsInWith(f, declstbl, tpset)
 				nfields := xaTaRwStructFields(fields, sub0, sdmap, tamap, tlim, nil)
 				return xaTaRwTopLoop(
 					alTail(forms),
@@ -4760,10 +4746,8 @@ func xaTaRwTopLoop(forms any, sdmap any, declstbl any, tamap any, tlim any, acc 
 			} else if alEqual(hn, "data") {
 				hdr := nth(1, f)
 				hinfo := xaParseTypeHdr(hdr, "Data error")
-				tps := nth(2, hinfo)
-				tpset := xaStrListToAvl(tps, nil)
-				sub0 := xaTaTpsetSubmap(tps, nil)
-				nvs := xaTaRwDataVars(alTail(alTail(f)), declstbl, tpset, sub0, sdmap, tamap, tlim, nil)
+				sub0 := xaTaTpsetSubmap(nth(2, hinfo), nil)
+				nvs := xaTaRwDataVars(alTail(alTail(f)), sub0, sdmap, tamap, tlim, nil)
 				return xaTaRwTopLoop(
 					alTail(forms),
 					sdmap,

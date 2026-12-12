@@ -8,9 +8,6 @@ import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.ColorDrawable;
-import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Log;
@@ -48,7 +45,6 @@ public final class BackendReuseTest extends Instrumentation {
                 testTextAndFrame(context);
                 testButton();
                 testImageAndLayoutGroup();
-                testBackgroundPoolingAndBatching();
                 testMeasureCache(context);
                 startCallbacksThenRecycle();
             } catch (Throwable failure) {
@@ -144,7 +140,6 @@ public final class BackendReuseTest extends Instrumentation {
     private void testButton() {
         backend.createView(1, AmProtocol.VIEW_BUTTON);
         TextView button = (TextView) backend.getMountedView(1);
-        check(button.getStateListAnimator() == null, "PooledButton disables StateListAnimator once at construction");
         android.graphics.drawable.Drawable bg = button.getBackground();
         android.content.res.ColorStateList colors = button.getTextColors();
         int lines = button.getMaxLines();
@@ -177,14 +172,6 @@ public final class BackendReuseTest extends Instrumentation {
         int themed = button.getCurrentTextColor();
         backend.setPropInt(2, AmProtocol.PROP_FG_RGBA, (themed << 8) | (themed >>> 24));
         check(!button.getTextColors().isStateful(), "explicit color equal to the themed color replaces the state list");
-        backend.setPropInt(2, AmProtocol.PROP_FONT_SIZE_Q4, 320);
-        backend.setPropInt(2, AmProtocol.PROP_FONT_SIZE_Q4, 320);
-        backend.setPropInt(2, AmProtocol.PROP_MAX_LINES, 2);
-        backend.setPropInt(2, AmProtocol.PROP_MAX_LINES, 2);
-        backend.setPropInt(2, AmProtocol.PROP_TEXT_ALIGN, 1);
-        backend.setPropInt(2, AmProtocol.PROP_TEXT_ALIGN, 1);
-        check(button.getTextSize() == backend.fontQ4ToPx(320) && button.getMaxLines() == 2,
-            "PooledButton prop dedup preserves applied typography");
         backend.destroyView(2);
 
         // Verify buttonPool capacity (>= 64, up to MAX_VIEW_POOL=96) avoids overflow on multi-button dense rows.
@@ -252,136 +239,6 @@ public final class BackendReuseTest extends Instrumentation {
             && box.getWindowOriginYQ4() == 0 && box.getLogicalBaseYQ4() == 0,
             "reset group chrome, clipping and surface overrides");
         backend.destroyView(3);
-    }
-
-    private void testBackgroundPoolingAndBatching() {
-        /* 1. Solid-rect setBackgroundColor fast path (ColorDrawable, no GradientDrawable) + pool reuse. */
-        backend.createView(500, AmProtocol.VIEW_BOX);
-        View box = backend.getMountedView(500);
-        backend.setPropInt(500, AmProtocol.PROP_BG_RGBA, 0x112233ff);
-        check(box.getBackground() instanceof ColorDrawable
-            && ((ColorDrawable) box.getBackground()).getColor() == 0xFF112233,
-            "solid-rect background uses lightweight ColorDrawable fast path");
-        backend.setPropInt(500, AmProtocol.PROP_RADIUS_Q4, 128);
-        Drawable grad1 = box.getBackground();
-        check(grad1 instanceof GradientDrawable, "rounded background switches to GradientDrawable");
-        backend.setPropInt(500, AmProtocol.PROP_RADIUS_Q4, 0);
-        check(box.getBackground() instanceof ColorDrawable,
-            "clearing radius returns to solid ColorDrawable and recycles GradientDrawable");
-        backend.destroyView(500);
-
-        /* Recycled GradientDrawable is reused across nodes with zero fresh allocation. */
-        backend.createView(501, AmProtocol.VIEW_BOX);
-        View box2 = backend.getMountedView(501);
-        backend.setPropInt(501, AmProtocol.PROP_BG_RGBA, 0x445566ff);
-        backend.setPropInt(501, AmProtocol.PROP_RADIUS_Q4, 64);
-        check(box2.getBackground() == grad1, "GradientDrawable pooled and reused across nodes");
-        backend.destroyView(501);
-
-        /* 2. RoundRectOutlineProvider pooling across rounded ImageViews. */
-        backend.createView(502, AmProtocol.VIEW_IMAGE);
-        ImageView img1 = (ImageView) backend.getMountedView(502);
-        backend.setPropInt(502, AmProtocol.PROP_RADIUS_Q4, 96);
-        ViewOutlineProvider op1 = img1.getOutlineProvider();
-        check(op1 instanceof AndroidViewTypes.RoundRectOutlineProvider, "rounded image gets RoundRectOutlineProvider");
-        backend.destroyView(502);
-        backend.createView(503, AmProtocol.VIEW_IMAGE);
-        ImageView img2 = (ImageView) backend.getMountedView(503);
-        backend.setPropInt(503, AmProtocol.PROP_RADIUS_Q4, 160);
-        check(img2.getOutlineProvider() == op1 && img2.getClipToOutline(),
-            "RoundRectOutlineProvider pooled and reused across rounded views");
-        backend.destroyView(503);
-
-        /* 3. Coalesced dirty-background batch flush defers until endApplyBatch(). */
-        backend.createView(504, AmProtocol.VIEW_BOX);
-        View batched = backend.getMountedView(504);
-        backend.beginApplyBatch();
-        backend.setPropInt(504, AmProtocol.PROP_BG_RGBA, 0xabcdefFF);
-        backend.setPropInt(504, AmProtocol.PROP_RADIUS_Q4, 128);
-        backend.setPropInt(504, AmProtocol.PROP_BORDER_W_Q4, 16);
-        backend.setPropInt(504, AmProtocol.PROP_BORDER_RGBA, 0x102030ff);
-        check(batched.getBackground() == null, "batched background writes are deferred until endApplyBatch");
-        backend.endApplyBatch();
-        check(batched.getBackground() instanceof GradientDrawable,
-            "endApplyBatch flushes coalesced rounded bordered background once");
-        backend.destroyView(504);
-
-        /* 3b. Abort inside a batch flushes staged background writes so View and NodeRecord stay in sync. */
-        backend.createView(508, AmProtocol.VIEW_BOX);
-        View aborted = backend.getMountedView(508);
-        backend.beginApplyBatch();
-        backend.setPropInt(508, AmProtocol.PROP_BG_RGBA, 0x224466ff);
-        backend.onCandidateAborted();
-        check(aborted.getBackground() instanceof ColorDrawable
-            && ((ColorDrawable) aborted.getBackground()).getColor() == 0xFF224466,
-            "onCandidateAborted flushes staged background so subsequent identical writes stay consistent");
-        backend.setPropInt(508, AmProtocol.PROP_BG_RGBA, 0x224466ff);
-        check(((ColorDrawable) aborted.getBackground()).getColor() == 0xFF224466,
-            "re-applying same color after abort preserves solid ColorDrawable");
-        backend.destroyView(508);
-
-        /* 3c. Theme flip via chrome:root recolors chrome:nav inside a batch. */
-        backend.createView(509, AmProtocol.VIEW_BOX);
-        backend.createView(510, AmProtocol.VIEW_BOX);
-        View navView = backend.getMountedView(510);
-        backend.beginApplyBatch();
-        backend.setPropString(509, AmProtocol.PROP_A11Y_ROLE, "chrome:root");
-        backend.setPropInt(509, AmProtocol.PROP_BG_RGBA, 0xffffffff);
-        backend.setPropString(510, AmProtocol.PROP_A11Y_ROLE, "chrome:nav");
-        backend.endApplyBatch();
-        int lightNav = ((ColorDrawable) navView.getBackground()).getColor();
-        backend.beginApplyBatch();
-        backend.setPropInt(509, AmProtocol.PROP_BG_RGBA, 0x000000ff);
-        backend.endApplyBatch();
-        int darkNav = ((ColorDrawable) navView.getBackground()).getColor();
-        check(lightNav != darkNav && darkNav == 0xFF141218,
-            "chrome:root theme flip recolors chrome:nav through coalesced batch flush");
-        backend.destroyView(510);
-        backend.destroyView(509);
-
-        /* 4. Ordinary box with positive radius + PROP_CLIP=1 keeps BOUNDS clipToOutline. */
-        backend.createView(507, AmProtocol.VIEW_BOX);
-        View clippedBox = backend.getMountedView(507);
-        backend.beginApplyBatch();
-        backend.setPropInt(507, AmProtocol.PROP_RADIUS_Q4, 96);
-        backend.setPropInt(507, AmProtocol.PROP_CLIP, 1);
-        backend.endApplyBatch();
-        check(clippedBox.getClipToOutline() && clippedBox.getOutlineProvider() == ViewOutlineProvider.BOUNDS,
-            "ordinary rounded box with PROP_CLIP=1 keeps BOUNDS clipToOutline");
-        backend.destroyView(507);
-
-        /* 5. In-place AlienLayoutParams updates real laid-out child bounds on both move & resize. */
-        backend.createView(505, AmProtocol.VIEW_BOX);
-        backend.createView(506, AmProtocol.VIEW_SPACER);
-        backend.insertChild(505, 506, 0);
-        AlienLayoutViewGroup parent = (AlienLayoutViewGroup) backend.getMountedView(505);
-        View child = backend.getMountedView(506);
-        backend.setFrame(506, 16, 32, 160, 80);
-        parent.measure(View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
-                       View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY));
-        parent.layout(0, 0, 1000, 1000);
-        android.view.ViewGroup.LayoutParams lp1 = child.getLayoutParams();
-        check(lp1 instanceof AlienLayoutViewGroup.AlienLayoutParams, "child gets AlienLayoutParams");
-        /* Position-only update uses offsetLeftAndRight/offsetTopAndBottom immediately without reallocation. */
-        backend.setFrame(506, 48, 64, 160, 80);
-        check(child.getLayoutParams() == lp1
-            && child.getLeft() == backend.q4ToPx(48) && child.getTop() == backend.q4ToPx(64)
-            && child.getWidth() == backend.q4ToPx(160) && child.getHeight() == backend.q4ToPx(80),
-            "position-only update shifts laid-out child bounds in place");
-        /* Resize mutates AlienLayoutParams in place and requests layout so next measure/layout updates bounds. */
-        backend.setFrame(506, 64, 80, 320, 120);
-        check(child.getLayoutParams() == lp1 && child.isLayoutRequested(),
-            "resize mutates AlienLayoutParams in place and schedules layout");
-        parent.measure(View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
-                       View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY));
-        parent.layout(0, 0, 1000, 1000);
-        check(child.getLeft() == backend.q4ToPx(64) && child.getTop() == backend.q4ToPx(80)
-            && child.getMeasuredWidth() == backend.q4ToPx(320) && child.getMeasuredHeight() == backend.q4ToPx(120)
-            && child.getWidth() == backend.q4ToPx(320) && child.getHeight() == backend.q4ToPx(120),
-            "in-place AlienLayoutParams resize produces exact measured & laid-out child bounds");
-        backend.removeChild(505, 506);
-        backend.destroyView(506);
-        backend.destroyView(505);
     }
 
     private void testMeasureCache(Context context) {

@@ -423,7 +423,6 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
-[[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string("Alien integer literal ") + s + " exceeds the C++20 view's 64-bit range"); }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -4247,45 +4246,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
   const auto rcs_mv = xa_be_x64_remap_callee_saved_ex(rcs_ir, fr_cs, nullptr, nullptr, nullptr, true);
   const auto rcs_sv = xa_be_x64_remap_callee_saved_ex(rcs_ir, fr_cs, nullptr, nullptr, nullptr, nullptr);
-  const auto pp_k63 = xa_be_x64_post_peep_raw(
-    al_list(
-      sexp(int64_t{0}, "xfn_pp_k63"),
-      sexp(int64_t{4}, int64_t{0}, al_big_int("9223372036854775808")),
-      sexp(int64_t{28}, int64_t{0}, int64_t{0}),
-      sexp(int64_t{5}, "s", int64_t{1}),
-      sexp(int64_t{4}, int64_t{0}, int64_t{222}),
-      sexp(int64_t{21}),
-      sexp(int64_t{0}, int64_t{1}),
-      sexp(int64_t{4}, int64_t{0}, int64_t{111}),
-      sexp(int64_t{21})
-    )
-  );
-  const auto pp_k64 = xa_be_x64_post_peep_raw(
-    al_list(
-      sexp(int64_t{0}, "xfn_pp_k64"),
-      sexp(int64_t{4}, int64_t{0}, al_big_int("18446744073709551616")),
-      sexp(int64_t{28}, int64_t{0}, int64_t{0}),
-      sexp(int64_t{5}, "e", int64_t{1}),
-      sexp(int64_t{4}, int64_t{0}, int64_t{222}),
-      sexp(int64_t{21}),
-      sexp(int64_t{0}, int64_t{1}),
-      sexp(int64_t{4}, int64_t{0}, int64_t{111}),
-      sexp(int64_t{21})
-    )
-  );
-  const auto pp_pos = xa_be_x64_post_peep_raw(
-    al_list(
-      sexp(int64_t{0}, "xfn_pp_pos"),
-      sexp(int64_t{4}, int64_t{0}, int64_t{42}),
-      sexp(int64_t{28}, int64_t{0}, int64_t{0}),
-      sexp(int64_t{5}, "s", int64_t{1}),
-      sexp(int64_t{4}, int64_t{0}, int64_t{222}),
-      sexp(int64_t{21}),
-      sexp(int64_t{0}, int64_t{1}),
-      sexp(int64_t{4}, int64_t{0}, int64_t{111}),
-      sexp(int64_t{21})
-    )
-  );
   const auto ok = al_and(
     xa_be_x64_ir_has_exact_op_p(lv_mv, al_list(int64_t{4}, int64_t{2}, int64_t{16})),
     [&]() -> AlVal {
@@ -4313,28 +4273,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                               al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{3})
                             )))),
                             [&]() -> AlVal {
-                              return al_and(
-                                xa_be_x64_ir_has_exact_op_p(rcs_sv, al_list(int64_t{1}, int64_t{8}, int64_t{7})),
-                                [&]() -> AlVal {
-                                  return al_and(
-                                    xa_be_x64_ir_has_exact_op_p(pp_k63, sexp(int64_t{5}, "s", int64_t{1})),
-                                    [&]() -> AlVal {
-                                      return al_and(
-                                        xa_be_x64_ir_has_exact_op_p(pp_k64, sexp(int64_t{5}, "e", int64_t{1})),
-                                        [&]() -> AlVal {
-                                          return ((!(al_truthy(xa_be_x64_ir_has_exact_op_p(pp_pos, sexp(int64_t{5}, "s", int64_t{1}))))) &&
-                                            al_eq(xa_be_x64_peep_static_jcc(
-                                              "e",
-                                              sexp(al_sym("test-rr"), int64_t{0}, int64_t{0}),
-                                              al_list(al_cons(int64_t{0}, al_big_int("18446744073709551616")))
-                                            ), al_sym("taken")) &&
-                                            (xa_be_x64_rt_fixed_arity_1("rt_b_sys_random_bytes") == int64_t{1}));
-                                        }
-                                      );
-                                    }
-                                  );
-                                }
-                              );
+                              return xa_be_x64_ir_has_exact_op_p(rcs_sv, al_list(int64_t{1}, int64_t{8}, int64_t{7}));
                             }
                           );
                         }

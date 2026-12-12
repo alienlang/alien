@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 156 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1166,20 +1166,13 @@ pub fn xa_tref_spec_parts(g: Val, effenv: Val) -> Val {
 }
 
 /// Substitutes determined effects inside a body's type positions only: lambda headers (parameter types, result
-/// type and effect clause), `pack-dyn` specs, and typed `let`/`let*`/`par-let`/`bind`/`mv-let` binders.
-/// Expressions are walked but never rewritten, so a variable that happens to be spelled `!e` keeps its name.
+/// type and effect clause) and typed `let` / `let*` binders. Expressions are walked but never rewritten, so a
+/// variable that happens to be spelled `!e` keeps its name.
 pub fn xa_tref_subst_body(x: Val, sigma: Val) -> Val {
     if (sigma.is_none() || pairp(x).is_none()) {
         x
     } else if al_truthy(&(xa_trdyn_head_p(x, "quote"))) {
         x
-    } else if (al_truthy(&(xa_trdyn_head_p(x, "pack-dyn"))) &&
-        pairp(tail(x)) &&
-        al_truthy(&(xa_proper_list_p(x)))) {
-        cons(
-            head(x),
-            cons(xa_tref_subst(nth(1, x), sigma), xa_tref_subst_body_elems(tail(tail(x)), sigma, None))
-        )
     } else if (al_truthy(&(xa_trdyn_head_p(x, "lambda"))) &&
         pairp(tail(x)) &&
         al_truthy(&(xa_proper_list_p(x)))) {
@@ -1189,9 +1182,7 @@ pub fn xa_tref_subst_body(x: Val, sigma: Val) -> Val {
             xa_tref_subst(xa_tref_take(x, nh, None), sigma),
             xa_tref_subst_body_elems(body, sigma, None)
         ), None)
-    } else if ((al_truthy(&(xa_trdyn_head_p(x, "let"))) ||
-            al_truthy(&(xa_trdyn_head_p(x, "let*"))) ||
-            al_truthy(&(xa_trdyn_head_p(x, "par-let")))) &&
+    } else if ((al_truthy(&(xa_trdyn_head_p(x, "let"))) || al_truthy(&(xa_trdyn_head_p(x, "let*")))) &&
         pairp(tail(x)) &&
         al_truthy(&(xa_proper_list_p(nth(1, x))))) {
         cons(
@@ -1201,38 +1192,8 @@ pub fn xa_tref_subst_body(x: Val, sigma: Val) -> Val {
                 xa_tref_subst_body_elems(tail(tail(x)), sigma, None)
             )
         )
-    } else if ((al_truthy(&(xa_trdyn_head_p(x, "bind"))) || al_truthy(&(xa_trdyn_head_p(x, "mv-let")))) &&
-        pairp(tail(x)) &&
-        al_truthy(&(xa_proper_list_p(nth(1, x))))) {
-        cons(
-            head(x),
-            cons(
-                xa_tref_subst_params(nth(1, x), sigma, None),
-                xa_tref_subst_body_elems(tail(tail(x)), sigma, None)
-            )
-        )
     } else {
         xa_tref_subst_body_elems(x, sigma, None)
-    }
-}
-
-/// Typed `bind` / `mv-let` parameter entries `(name T ...)` with `T` substituted and refinement predicates walked.
-pub fn xa_tref_subst_params(ps: Val, sigma: Val, acc: Val) -> Val {
-    if pairp(ps).is_none() {
-        xa_rev_prepend(acc, ps)
-    } else {
-        let p = head(ps);
-        xa_tref_subst_params(tail(ps), sigma, cons(
-            if (pairp(p) && pairp(tail(p))) {
-                cons(
-                    head(p),
-                    cons(xa_tref_subst(nth(1, p), sigma), xa_tref_subst_body_elems(tail(tail(p)), sigma, None))
-                )
-            } else {
-                p
-            },
-            acc
-        ))
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 231 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 229 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3983,27 +3983,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Joins two branch types, preserving an `(or ...)` union whenever either branch carries a `(dyn Trait)` type so
-/// opacity checks still see dyn values flowing through mixed-type conditionals.
-// local
-[[nodiscard]] AlVal xae_t18b_join_dyn(auto t1, auto t2, auto smap, auto tpset) {
-  if ((!al_is_null(t1)) &&
-    (!al_is_null(t2)) &&
-    al_equal(al_string_downcase(xae_format_sexp(t1)), al_string_downcase(xae_format_sexp(t2)))) {
-    return t1;
-  } else if ((!(al_is_null(xae_t18b_dyn_trait_in(t1, smap, tpset, int64_t{0})))) ||
-    (!(al_is_null(xae_t18b_dyn_trait_in(t2, smap, tpset, int64_t{0}))))) {
-    return al_list(
-      al_sym("or"),
-      al_if(al_is_null(t1), [&]() { return al_sym("any"); }, [&]() { return t1; }),
-      al_if(al_is_null(t2), [&]() { return al_sym("any"); }, [&]() { return t2; })
-    );
-  } else {
-    return nullptr;
-  }
-}
-
-/// Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`, keeping dyn unions.
+/// Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`.
 // local
 [[nodiscard]] AlVal xae_t18b_infer_cond(auto cls, auto env, auto tpset, auto ctx, auto first) {
   if (!al_is_pair(cls)) {
@@ -4015,8 +3995,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       return nullptr;
     } else {
       const auto ty = xae_t18b_infer_seq(al_tail(cl), env, tpset, ctx);
-      const auto acc = al_if(al_is_null(first), [&]() { return ty; }, [&]() { return xae_t18b_join_dyn(first, ty, al_at_c<0>(ctx), tpset); });
-      if (al_is_null(acc)) {
+      if (al_is_null(ty)) {
+        return nullptr;
+      } else if ((!al_is_null(first)) &&
+        (!(al_equal(al_string_downcase(xae_format_sexp(ty)), al_string_downcase(xae_format_sexp(first)))))) {
         return nullptr;
       } else if (al_is_null(rem)) {
         if (al_is_sym(al_head(cl)) &&
@@ -4025,20 +4007,24 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
             const auto s = al_string_downcase(al_str(al_head(cl)));
             return ((al_equal(s, "t") || al_equal(s, "else")) && (!(al_has(env, s))));
           }())) {
-          return acc;
-        } else if (!(al_is_null(xae_t18b_dyn_trait_in(acc, al_at_c<0>(ctx), tpset, int64_t{0})))) {
-          return al_list(al_sym("?"), acc);
+          return ty;
         } else {
           return nullptr;
         }
       } else {
-        return xae_t18b_infer_cond(rem, env, tpset, ctx, acc);
+        return xae_t18b_infer_cond(
+          rem,
+          env,
+          tpset,
+          ctx,
+          al_if(al_is_null(first), [&]() { return ty; }, [&]() { return first; })
+        );
       }
     }
   }
 }
 
-/// Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`, keeping dyn unions.
+/// Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`.
 // local
 [[nodiscard]] AlVal xae_t18b_infer_match(auto cls, auto env, auto tpset, auto ctx, auto first) {
   if (!al_is_pair(cls)) {
@@ -4062,32 +4048,19 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
         }
       }();
       const auto ty = xae_t18b_infer_seq(body, env2, tpset, ctx);
-      const auto acc = al_if(al_is_null(first), [&]() { return ty; }, [&]() { return xae_t18b_join_dyn(first, ty, al_at_c<0>(ctx), tpset); });
-      if (al_is_null(acc)) {
+      if (al_is_null(ty)) {
+        return nullptr;
+      } else if ((!al_is_null(first)) &&
+        (!(al_equal(al_string_downcase(xae_format_sexp(ty)), al_string_downcase(xae_format_sexp(first)))))) {
         return nullptr;
       } else {
-        return xae_t18b_infer_match(al_tail(cls), env, tpset, ctx, acc);
-      }
-    }
-  }
-}
-
-/// Infers the joined raw surface type of a `case` form under `xae-t18b-infer-ty`, keeping dyn unions.
-// local
-[[nodiscard]] AlVal xae_t18b_infer_case(auto cls, auto env, auto tpset, auto ctx, auto first) {
-  if (!al_is_pair(cls)) {
-    return first;
-  } else {
-    const auto cl = al_head(cls);
-    if (!(al_is_pair(cl) && al_truthy(xae_proper_list_p(cl)) && al_is_pair(al_tail(cl)))) {
-      return nullptr;
-    } else {
-      const auto ty = xae_t18b_infer_seq(al_tail(cl), env, tpset, ctx);
-      const auto acc = al_if(al_is_null(first), [&]() { return ty; }, [&]() { return xae_t18b_join_dyn(first, ty, al_at_c<0>(ctx), tpset); });
-      if (al_is_null(acc)) {
-        return nullptr;
-      } else {
-        return xae_t18b_infer_case(al_tail(cls), env, tpset, ctx, acc);
+        return xae_t18b_infer_match(
+          al_tail(cls),
+          env,
+          tpset,
+          ctx,
+          al_if(al_is_null(first), [&]() { return ty; }, [&]() { return first; })
+        );
       }
     }
   }
@@ -4131,24 +4104,19 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   } else if (al_equal(h, "if") && (xae_proper_list_len_loop(args, int64_t{0}) == int64_t{3})) {
     const auto t1 = xae_t18b_infer_ty(al_head(al_tail(args)), env, tpset, ctx);
     const auto t2 = xae_t18b_infer_ty(al_nth(int64_t{2}, args), env, tpset, ctx);
-    if ((!al_is_null(t1)) && al_is_null(al_nth(int64_t{2}, args))) {
+    if ((!al_is_null(t1)) &&
+      (!al_is_null(t2)) &&
+      al_equal(al_string_downcase(xae_format_sexp(t1)), al_string_downcase(xae_format_sexp(t2)))) {
+      return t1;
+    } else if ((!al_is_null(t1)) && al_is_null(al_nth(int64_t{2}, args))) {
       return al_list(al_sym("?"), t1);
     } else if (al_is_null(al_head(al_tail(args))) && (!al_is_null(t2))) {
       return al_list(al_sym("?"), t2);
-    } else {
-      return xae_t18b_join_dyn(t1, t2, smap, tpset);
-    }
-  } else if (al_equal(h, "if") && (xae_proper_list_len_loop(args, int64_t{0}) == int64_t{2})) {
-    const auto t1 = xae_t18b_infer_ty(al_head(al_tail(args)), env, tpset, ctx);
-    if (!(al_is_null(xae_t18b_dyn_trait_in(t1, smap, tpset, int64_t{0})))) {
-      return al_list(al_sym("?"), t1);
     } else {
       return nullptr;
     }
   } else if (al_equal(h, "cond")) {
     return xae_t18b_infer_cond(args, env, tpset, ctx, nullptr);
-  } else if (al_equal(h, "case") && al_is_pair(args) && al_is_pair(al_tail(args))) {
-    return xae_t18b_infer_case(al_tail(args), env, tpset, ctx, nullptr);
   } else if (al_equal(h, "match") && al_is_pair(args) && al_is_pair(al_tail(args))) {
     return xae_t18b_infer_match(al_tail(args), env, tpset, ctx, nullptr);
   } else if (al_equal(h, "car") ||

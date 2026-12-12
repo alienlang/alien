@@ -659,7 +659,7 @@
                               (dq-f i64) (bidx i64) (n i64) (first i64)
                               (pos i64) (val i64) (rng i64) (bits i64)) -> !i64-vec
     (let* (((m1 !i64-vec) (finish-blk! mbst bidx n first))
-           (ndq (if (fx= bidx 15) (fx+ (i64-vec-ref m1 450) 0) dq-f))
+           (ndq (if (fx= bidx 15) (i64-vec-ref m1 450) dq-f))
            (nf (if (fx= bidx 15) 0 first)))
       (parse-mb-blocks-fast! s m1 probs norm256 t0 ndq
                              (fxor (fx+ bidx 1) (fxor (fxshl nf 8) 4194304)) pos val rng bits)))
@@ -673,8 +673,8 @@
            (dq (if (fx> n 0) (fxand (fxshr dq-f 16) 65535) (fxand dq-f 65535)))
            (c (pred/vp8-s16 (fx* smag dq)))
            (dst (if (fx= bidx 24) 8 (fx+ 64 (fxshl bidx 4))))
-           (p6 (fx+ (i64-vec-ref sv 0) 0)) (v6 (fx+ (i64-vec-ref sv 2) 0))
-           (r6 (fx+ (i64-vec-ref sv 3) 0)) (bi6 (fx+ (i64-vec-ref sv 4) 0)) (ef6 (i64-vec-ref sv 5))
+           (p6 (i64-vec-ref sv 0)) (v6 (i64-vec-ref sv 2))
+           (r6 (i64-vec-ref sv 3)) (bi6 (i64-vec-ref sv 4)) (ef6 (i64-vec-ref sv 5))
            ((m1 !i64-vec) (i64-vec-set sv (fx+ dst (zz-inl n)) c)))
       (if (fx= ef6 0)
         (parse-mb-blocks-fast! s m1 probs norm256 t0 dq-f
@@ -774,8 +774,8 @@
                                    (fxor (fxshl (i64-vec-ref dq 3) 16) (fxor (fxshl 264 33) (fxshl 25 43)))))
                      ((my !i64-vec)
                       (if (fx= (i64-vec-ref m0 5) 0)
-                        (let ((bp (fx+ (i64-vec-ref m0 0) 0)) (bv (fx+ (i64-vec-ref m0 2) 0))
-                              (br (fx+ (i64-vec-ref m0 3) 0)) (bb (fx+ (i64-vec-ref m0 4) 0)))
+                        (let ((bp (i64-vec-ref m0 0)) (bv (i64-vec-ref m0 2))
+                              (br (i64-vec-ref m0 3)) (bb (i64-vec-ref m0 4)))
                           (parse-mb-blocks-fast! s m0 probs norm256 t0 dq-y2f (fxor 24 4194304) bp bv br bb))
                         (parse-mb-blocks-slow! s m0 probs t0 dq-y2f 24)))
                      (nz (i64-vec-ref my 451)))
@@ -787,8 +787,8 @@
                      (if (fx= dc0 0) my3 (fill-y-dc! my3 0 dc0))))
                   (t my))))))
       (if (fx= (i64-vec-ref m1 5) 0)
-        (let ((bp (fx+ (i64-vec-ref m1 0) 0)) (bv (fx+ (i64-vec-ref m1 2) 0))
-              (br (fx+ (i64-vec-ref m1 3) 0)) (bb (fx+ (i64-vec-ref m1 4) 0)))
+        (let ((bp (i64-vec-ref m1 0)) (bv (i64-vec-ref m1 2))
+              (br (i64-vec-ref m1 3)) (bb (i64-vec-ref m1 4)))
           (parse-mb-blocks-fast! s m1 probs norm256 t0 dq-yf (fxor (fxshl first 8) 4194304) bp bv br bb))
         m1)))
 

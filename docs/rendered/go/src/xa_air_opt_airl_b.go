@@ -5580,7 +5580,7 @@ func xaAirOptLKindGuardFold(fn any) any {
 // FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 // W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 func xaAirOptLFnPre(fn0 any) any {
-	f0 := xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))))
+	f0 := xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))))
 	f1 := xaAirOptLicmFn(xaAirOptLicmVsumFn(f0))
 	caps1 := xaAirFnCaps(f1)
 	f2 := func() any {
@@ -5742,7 +5742,7 @@ func xaAirOptLFnCore(fn0 any) any {
 		alTruthy(alTail(dr)) ||
 		alTruthy(nth(2, pc))) {
 		nfn := xaAirOptRebuildFnBi(fn, alHead(cr), nth(1, pc))
-		if (alTruthy(o2P) && (alTruthy(srChg) || alTruthy(nth(2, gv)) || alTruthy(nth(2, pc)))) {
+		if (alTruthy(o2P) && (alTruthy(nth(2, gv)) || alTruthy(nth(2, pc)))) {
 			dfn := xaAirOptLDomPropFn(nfn)
 			if alEq(dfn, nfn) {
 				return nfn

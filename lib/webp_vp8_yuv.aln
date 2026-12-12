@@ -196,16 +196,11 @@
                 (px-base (fx* r-idx w))
                 (nxt-row (cond ((fx= phase 5) (fx+ row 1)) (is-bot (fx+ row 2)) (t row)))
                 (nxt-ph (if (fx= phase 6) 7 0)))
-            (if (not (yuvctx-has-a ctx))
-              (let* (((s1a !u8-vec) (u8-vec-copy scr1 0 up-u uv-row-off w))
-                     ((s1b !u8-vec) (u8-vec-copy s1a w up-v uv-row-off w))
-                     ((out1 !u8-vec) (u8-vec-png-unfilter-row 9 5 out (fxshl px-base 2) (yuvctx-y-pl ctx) y-off s1b 0 w)))
-                (yuv-rows-r4! ctx nxt-row nxt-ph up-u up-v s1b scr2 scr3 planes o-up o-r o-g out1))
-              (with-emit-row-r4! s1c s2c s3c p1 or1 og1 out1
-                                 (yuvctx-y-pl ctx) y-off up-u uv-row-off up-v uv-row-off
-                                 (yuvctx-alpha ctx) (yuvctx-has-a ctx) px-base w (yuvctx-tabs ctx)
-                                 scr1 scr2 scr3 planes o-r o-g out
-                (yuv-rows-r4! ctx nxt-row nxt-ph up-u up-v s1c s2c s3c p1 o-up or1 og1 out1))))))))
+           (with-emit-row-r4! s1c s2c s3c p1 or1 og1 out1
+                              (yuvctx-y-pl ctx) y-off up-u uv-row-off up-v uv-row-off
+                              (yuvctx-alpha ctx) (yuvctx-has-a ctx) px-base w (yuvctx-tabs ctx)
+                              scr1 scr2 scr3 planes o-r o-g out
+             (yuv-rows-r4! ctx nxt-row nxt-ph up-u up-v s1c s2c s3c p1 o-up or1 og1 out1)))))))
 
   ;; Shared R4 SIMD YUV420 -> RGBA8 driver for fancy (fancy=t) and nearest (fancy=nil) upsampling.
   (def- yuv-to-rgba-r4 ((y-pl u8-vec) (u-pl u8-vec) (v-pl u8-vec) (alpha u8-vec)

@@ -87,7 +87,7 @@
                     (list "LispError: kaboom 42" "  at bt-tail-outer"))
                   (list "  at bt-tail\n")))
              (c (bt-check (cat tag " raising tail runtime call keeps its frame") (bt-cmd prefix bin flags "bt-cell-outer")
-                  (cell-chain (and full (not (equal opt "-O2")))) nil)))
+                  (cell-chain full) nil)))
         (and a b c)))))
 
 ;; Run every lane (x86-64 -O1, -O1 with a 64 KiB heap, -O2, the JIT, AArch64 -O1/-O2); exit 0 only when all pass.

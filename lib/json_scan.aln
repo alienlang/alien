@@ -43,59 +43,60 @@
            (let ((size (utf8-len s stop (if (fx< n (len s)) n (len s)))))
              (if (fx= size 0) stop (scan-plain s (fx+ stop size) n))))))))
 
-  ;; Advances across 16-byte ASCII runs using four u32 loads ORed together, returning the first non-ASCII-word offset.
-  (def- scan-utf8-ascii16 ((s str) (i i64) (lim16 i64)) -> i64
+  ;; Scalar UTF-8 validation step; resumes the 16-byte ASCII fast loop after each valid multi-byte scalar.
+  (def- scan-utf8-scalar ((s str) (i i64) (lim16 i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (cond
+          ((fx< b 128) (scan-utf8-scalar s (fx+ i 1) lim16 n))
+          ((and (fx>= b 194) (fx<= b 223))
+           (if (and (fx< (fx+ i 1) n)
+                    (fx= (fxand (byte s (fx+ i 1)) 192) 128))
+             (scan-utf8-16 s (fx+ i 2) lim16 n)
+             i))
+          ((and (fx>= b 224) (fx<= b 239))
+           (if (and (fx< (fx+ i 2) n)
+                    (let ((b1 (byte s (fx+ i 1))))
+                      (and (fx>= b1 (if (fx= b 224) 160 128))
+                           (fx<= b1 (if (fx= b 237) 159 191))))
+                    (fx= (fxand (byte s (fx+ i 2)) 192) 128))
+             (scan-utf8-16 s (fx+ i 3) lim16 n)
+             i))
+          ((and (fx>= b 240) (fx<= b 244))
+           (if (and (fx< (fx+ i 3) n)
+                    (let ((b1 (byte s (fx+ i 1))))
+                      (and (fx>= b1 (if (fx= b 240) 144 128))
+                           (fx<= b1 (if (fx= b 244) 143 191))))
+                    (fx= (fxand (byte s (fx+ i 2)) 192) 128)
+                    (fx= (fxand (byte s (fx+ i 3)) 192) 128))
+             (scan-utf8-16 s (fx+ i 4) lim16 n)
+             i))
+          (t i)))))
+
+  ;; Advances across remaining 4-byte ASCII words before falling back to scalar UTF-8 validation.
+  (def- scan-utf8-4 ((s str) (i i64) (lim16 i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((and (fx<= (fx+ i 4) n) (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
+       (scan-utf8-4 s (fx+ i 4) lim16 n))
+      (t (scan-utf8-scalar s i lim16 n))))
+
+  ;; Scans 16 ASCII bytes per branch using four u32 loads ORed together before falling back to 4-byte/UTF-8 scanning.
+  (def- scan-utf8-16 ((s str) (i i64) (lim16 i64) (n i64)) -> i64
     (if (fx<= i lim16)
       (let ((w (fxor (fxor (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4)))
                      (fxor (bytes-u32-at s (fx+ i 8)) (bytes-u32-at s (fx+ i 12))))))
         (if (fx= (fxand w 2155905152) 0)
-          (scan-utf8-ascii16 s (fx+ i 16) lim16)
-          i))
-      i))
-
-  ;; Advances across remaining 4-byte ASCII words, returning the first offset containing a non-ASCII byte or tail.
-  (def- scan-utf8-ascii4 ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx<= (fx+ i 4) n) (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
-      (scan-utf8-ascii4 s (fx+ i 4) n)
-      i))
-
-  ;; Self-tail-recursive UTF-8 validator combining 16-byte and 4-byte ASCII skips with scalar RFC 3629 checks.
-  (def- scan-utf8-loop ((s str) (i i64) (lim16 i64) (n i64) (fast bool)) -> i64
-    (let ((p (if fast (scan-utf8-ascii4 s (scan-utf8-ascii16 s i lim16) n) i)))
-      (if (fx>= p n)
-        n
-        (let ((b (byte s p)))
-          (cond
-            ((fx< b 128) (scan-utf8-loop s (fx+ p 1) lim16 n nil))
-            ((and (fx>= b 194) (fx<= b 223))
-             (if (and (fx< (fx+ p 1) n)
-                      (fx= (fxand (byte s (fx+ p 1)) 192) 128))
-               (scan-utf8-loop s (fx+ p 2) lim16 n t)
-               p))
-            ((and (fx>= b 224) (fx<= b 239))
-             (if (and (fx< (fx+ p 2) n)
-                      (let ((b1 (byte s (fx+ p 1))))
-                        (and (fx>= b1 (if (fx= b 224) 160 128))
-                             (fx<= b1 (if (fx= b 237) 159 191))))
-                      (fx= (fxand (byte s (fx+ p 2)) 192) 128))
-               (scan-utf8-loop s (fx+ p 3) lim16 n t)
-               p))
-            ((and (fx>= b 240) (fx<= b 244))
-             (if (and (fx< (fx+ p 3) n)
-                      (let ((b1 (byte s (fx+ p 1))))
-                        (and (fx>= b1 (if (fx= b 240) 144 128))
-                             (fx<= b1 (if (fx= b 244) 143 191))))
-                      (fx= (fxand (byte s (fx+ p 2)) 192) 128)
-                      (fx= (fxand (byte s (fx+ p 3)) 192) 128))
-               (scan-utf8-loop s (fx+ p 4) lim16 n t)
-               p))
-            (t p))))))
+          (scan-utf8-16 s (fx+ i 16) lim16 n)
+          (scan-utf8-4 s i lim16 n)))
+      (scan-utf8-4 s i lim16 n)))
 
   ;; Finds the first byte index in s[i..n) that does not start a valid RFC 3629 UTF-8 sequence, or n if valid.
   (def scan-utf8 ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
-      (scan-utf8-loop s i (fx- n 16) n t)))
+      (scan-utf8-16 s i (fx- n 16) n)))
 
   ;; Fast path for short ASCII fields, with no read outside the caller's validated range.
   (def valid-utf8-range-p ((s str) (i i64) (end i64)) -> bool

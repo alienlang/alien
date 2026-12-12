@@ -2319,81 +2319,10 @@ inline AlVal al_unquote(AlVal x) { return x; }
   );
 }
 
-/// Core I/O and error-trap routines rt_core_fmt_u64 through rt_err_len_type (part 4 of 4 of xa-air-rt-core-io-err-routines).
+/// Core I/O and error-trap routines rt_err_arity_clo through rt_err_len_type (part 4 of 4 of xa-air-rt-core-io-err-routines).
 // local
 [[nodiscard]] AlVal xa_air_rt_core_io_err_part_4() {
   return sexp(
-    sexp(
-      al_sym("routine"),
-      "rt_core_fmt_u64",
-      sexp(sexp(al_sym("u"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("val")),
-      sexp(
-        al_sym("let"),
-        sexp(
-          sexp(al_sym("buf"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{24})),
-          sexp(al_sym("i"), al_sym("i64"), int64_t{24}),
-          sexp(al_sym("v"), al_sym("i64"), al_sym("u"))
-        ),
-        sexp(
-          al_sym("if"),
-          sexp(al_sym("=="), al_sym("v"), int64_t{0}),
-          sexp(
-            al_sym("progn"),
-            sexp(al_sym("set!"), al_sym("i"), int64_t{23}),
-            sexp(
-              al_sym("store"),
-              al_sym("i8"),
-              al_sym("buf"),
-              int64_t{23},
-              sexp(al_sym("trunc"), al_sym("i8"), int64_t{48})
-            )
-          ),
-          sexp(
-            al_sym("while"),
-            sexp(al_sym("!="), al_sym("v"), int64_t{0}),
-            sexp(
-              al_sym("let"),
-              sexp(
-                sexp(al_sym("q"), al_sym("i64"), sexp(al_sym("udiv"), al_sym("v"), int64_t{10})),
-                sexp(al_sym("r"), al_sym("i64"), sexp(al_sym("urem"), al_sym("v"), int64_t{10}))
-              ),
-              sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("-"), al_sym("i"), int64_t{1})),
-              sexp(
-                al_sym("store"),
-                al_sym("i8"),
-                al_sym("buf"),
-                al_sym("i"),
-                sexp(al_sym("trunc"), al_sym("i8"), sexp(al_sym("+"), int64_t{48}, al_sym("r")))
-              ),
-              sexp(al_sym("set!"), al_sym("v"), al_sym("q"))
-            )
-          )
-        ),
-        sexp(
-          al_sym("let*"),
-          sexp(
-            sexp(al_sym("n"), al_sym("i64"), sexp(al_sym("-"), int64_t{24}, al_sym("i"))),
-            sexp(al_sym("s"), al_sym("val"), sexp(al_sym("call"), "rt_str_alloc", al_sym("n")))
-          ),
-          sexp(
-            al_sym("memcpy"),
-            sexp(
-              al_sym("i64->ptr"),
-              sexp(
-                al_sym("+"),
-                sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("s")), int64_t{2}),
-                int64_t{16}
-              )
-            ),
-            sexp(al_sym("ptr+"), al_sym("buf"), al_sym("i")),
-            al_sym("n")
-          ),
-          sexp(al_sym("ret"), al_sym("s"))
-        )
-      )
-    ),
     sexp(
       al_sym("routine"),
       "rt_err_arity_clo",
@@ -2514,7 +2443,11 @@ inline AlVal al_unquote(AlVal x) { return x; }
                     al_sym("call"),
                     "rt_str_append2",
                     al_sym("m2"),
-                    sexp(al_sym("call"), "rt_core_fmt_u64", al_sym("ar"))
+                    sexp(
+                      al_sym("call"),
+                      "rt_b_number_to_string",
+                      sexp(al_sym("fix-word"), sexp(al_sym("shl"), al_sym("ar"), int64_t{3}))
+                    )
                   )
                 ),
                 sexp(
@@ -2554,7 +2487,11 @@ inline AlVal al_unquote(AlVal x) { return x; }
                     al_sym("call"),
                     "rt_str_append2",
                     al_sym("m6"),
-                    sexp(al_sym("call"), "rt_core_fmt_u64", al_sym("got"))
+                    sexp(
+                      al_sym("call"),
+                      "rt_b_number_to_string",
+                      sexp(al_sym("fix-word"), sexp(al_sym("shl"), al_sym("got"), int64_t{3}))
+                    )
                   )
                 ),
                 sexp(

@@ -3077,15 +3077,18 @@ xa_umac_decl_cand_p(S, N) ->
         end
     end.
 
-%% Inspect symbol `x` and update fused prescan flags (bit 2: `__*`, bit 32: `__mg_*`).
+%% Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`).
 % local
-% -spec xa_umac_ps_sym(any(), integer()) -> integer().
-xa_umac_ps_sym(X, Fl) ->
+% -spec xa_umac_ps_sym(any(), any(), integer()) -> integer().
+xa_umac_ps_sym(X, InQ, Fl) ->
     S = al_str(X),
     N = al_len(S),
     case ((N >= 2) andalso (al_at(S, 0) =:= 95) andalso (al_at(S, 1) =:= 95)) of
         true ->
-            Fl1 = (Fl bor 2),
+            Fl1 = case al_truthy(InQ) of
+                true -> Fl;
+                false -> (Fl bor 2)
+            end,
             case ((N >= 7) andalso
                 (al_at(S, 4) =:= 95) andalso
                 al_truthy(begin
@@ -3100,71 +3103,96 @@ xa_umac_ps_sym(X, Fl) ->
     end.
 
 %% Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
-%% (bit 1: vecp or f64p, bit 2: `__*`, bit 4: nested decl head, bit 32: `__mg_*`). Over-approximates across `quote`
-%% heads so `case`/`match`/`let` clauses headed by `quote` never bypass `xa-nt-desugar-forms` or `xa-mod-chk-nested-modimp`.
+%% (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
+%% `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
+%% atoms from masking subsequent elements.
 % local
-% -spec xa_umac_ps_walk(any(), any(), any(), integer()) -> integer().
-xa_umac_ps_walk(X, IsHd, Stk, Fl) ->
+% -spec xa_umac_ps_walk(any(), any(), any(), any(), integer()) -> integer().
+xa_umac_ps_walk(X, InQ, IsHd, Stk, Fl) ->
     case (is_list(X) andalso X =/= []) of
         true -> Hd = al_car(X),
         Tl = al_cdr(X),
-        case (is_list(Hd) andalso Hd =/= []) of
-            true -> Hd0 = al_car(Hd),
-            Fl1 = case (is_atom(Hd0) andalso (not (Hd0 =:= nil orelse Hd0 =:= []))) of
-                true ->
-                    S = al_str(Hd0),
-                    N = al_len(S),
-                    Fl0 = xa_umac_ps_sym(Hd0, Fl),
-                    case al_truthy(xa_umac_decl_cand_p(S, N)) of
-                        true -> (Fl0 bor 4);
-                        false -> Fl0
-                    end;
-                false -> Fl
-            end,
-            xa_umac_ps_walk(
-                case is_atom(Hd0) of
-                    true -> al_cdr(Hd);
-                    false -> Hd
+        case (al_truthy(IsHd) andalso (not al_truthy(InQ)) andalso (Hd =:= quote)) of
+            true -> xa_umac_ps_walk(Tl, true, nil, Stk, Fl);
+            false -> case (is_list(Hd) andalso Hd =/= []) of
+                true -> Hd0 = al_car(Hd),
+                IsQ = ((not al_truthy(InQ)) andalso (Hd0 =:= quote)),
+                Fl1 = case ((not al_truthy(InQ)) andalso
+                    (not al_truthy(IsQ)) andalso
+                    is_atom(Hd0) andalso
+                    (not (Hd0 =:= nil orelse Hd0 =:= []))) of
+                    true ->
+                        S = al_str(Hd0),
+                        N = al_len(S),
+                        Fl0 = xa_umac_ps_sym(Hd0, nil, Fl),
+                        case al_truthy(xa_umac_decl_cand_p(S, N)) of
+                            true -> (Fl0 bor 4);
+                            false -> Fl0
+                        end;
+                    false -> Fl
                 end,
-                (not is_atom(Hd0)),
-                case (Tl =:= nil orelse Tl =:= []) of
-                    true -> Stk;
-                    false -> al_cons([Tl], Stk)
-                end,
-                Fl1
-            );
-            false -> case (is_atom(Hd) andalso (not (Hd =:= nil orelse Hd =:= []))) of
-                true -> Fl0_1 = xa_umac_ps_sym(Hd, Fl),
-                Fl1_1 = case (al_truthy(IsHd) andalso al_truthy(xa_umac_decl_cand_p(al_str(Hd), al_len(al_str(Hd))))) of
-                    true -> (Fl0_1 bor 4);
-                    false -> Fl0_1
-                end,
-                xa_umac_ps_walk(Tl, nil, Stk, Fl1_1);
-                false -> case (is_tuple(Hd) andalso element(1, Hd) =:= al_vec) of
-                    true -> xa_umac_ps_walk(Tl, nil, xa_umac_push_vec_q(Hd, 0, al_len(Hd), Stk), (Fl bor 1));
-                    false -> case is_float(Hd) of
-                        true -> xa_umac_ps_walk(Tl, nil, Stk, (Fl bor 1));
-                        false -> xa_umac_ps_walk(Tl, nil, Stk, Fl)
+                case al_truthy(IsQ) of
+                    true ->
+                        xa_umac_ps_walk(
+                            al_cdr(Hd),
+                            true,
+                            nil,
+                            case (Tl =:= nil orelse Tl =:= []) of
+                                true -> Stk;
+                                false -> al_cons([Tl, nil, nil], Stk)
+                            end,
+                            Fl1
+                        );
+                    false ->
+                        xa_umac_ps_walk(
+                            case ((not al_truthy(InQ)) andalso is_atom(Hd0)) of
+                                true -> al_cdr(Hd);
+                                false -> Hd
+                            end,
+                            InQ,
+                            (not ((not al_truthy(InQ)) andalso is_atom(Hd0))),
+                            case (Tl =:= nil orelse Tl =:= []) of
+                                true -> Stk;
+                                false -> al_cons([Tl, InQ, nil], Stk)
+                            end,
+                            Fl1
+                        )
+                end;
+                false -> case (is_atom(Hd) andalso (not (Hd =:= nil orelse Hd =:= []))) of
+                    true -> Fl0_1 = xa_umac_ps_sym(Hd, InQ, Fl),
+                    Fl1_1 = case (al_truthy(IsHd) andalso
+                        (not al_truthy(InQ)) andalso
+                        al_truthy(xa_umac_decl_cand_p(al_str(Hd), al_len(al_str(Hd))))) of
+                        true -> (Fl0_1 bor 4);
+                        false -> Fl0_1
+                    end,
+                    xa_umac_ps_walk(Tl, InQ, nil, Stk, Fl1_1);
+                    false -> case (is_tuple(Hd) andalso element(1, Hd) =:= al_vec) of
+                        true -> xa_umac_ps_walk(Tl, InQ, nil, xa_umac_push_vec_q(Hd, 0, al_len(Hd), InQ, Stk), (Fl bor 1));
+                        false -> case is_float(Hd) of
+                            true -> xa_umac_ps_walk(Tl, InQ, nil, Stk, (Fl bor 1));
+                            false -> xa_umac_ps_walk(Tl, InQ, nil, Stk, Fl)
+                        end
                     end
                 end
             end
         end;
         false -> case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
-            true -> Fl1_2 = xa_umac_ps_sym(X, Fl),
+            true -> Fl1_2 = xa_umac_ps_sym(X, InQ, Fl),
             case (Stk =:= nil orelse Stk =:= []) of
                 true -> Fl1_2;
                 false ->
                     It = al_car(Stk),
-                    xa_umac_ps_walk(al_car(It), al_cdr(It), al_cdr(Stk), Fl1_2)
+                    xa_umac_ps_walk(al_nth(0, It), al_nth(1, It), al_nth(2, It), al_cdr(Stk), Fl1_2)
             end;
             false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
-                true -> S1 = xa_umac_push_vec_q(X, 0, al_len(X), Stk),
+                true -> S1 = xa_umac_push_vec_q(X, 0, al_len(X), InQ, Stk),
                 Fl1_3 = (Fl bor 1),
                 case (S1 =:= nil orelse S1 =:= []) of
                     true -> Fl1_3;
                     false ->
                         It_1 = al_car(S1),
-                        xa_umac_ps_walk(al_car(It_1), al_cdr(It_1), al_cdr(S1), Fl1_3)
+                        xa_umac_ps_walk(al_nth(0, It_1), al_nth(1, It_1), al_nth(2, It_1), al_cdr(S1), Fl1_3)
                 end;
                 false -> case is_float(X) of
                     true -> Fl1_4 = (Fl bor 1),
@@ -3172,25 +3200,25 @@ xa_umac_ps_walk(X, IsHd, Stk, Fl) ->
                         true -> Fl1_4;
                         false ->
                             It_2 = al_car(Stk),
-                            xa_umac_ps_walk(al_car(It_2), al_cdr(It_2), al_cdr(Stk), Fl1_4)
+                            xa_umac_ps_walk(al_nth(0, It_2), al_nth(1, It_2), al_nth(2, It_2), al_cdr(Stk), Fl1_4)
                     end;
                     false -> case (Stk =:= nil orelse Stk =:= []) of
                         true -> Fl;
                         false -> It_3 = al_car(Stk),
-                        xa_umac_ps_walk(al_car(It_3), al_cdr(It_3), al_cdr(Stk), Fl)
+                        xa_umac_ps_walk(al_nth(0, It_3), al_nth(1, It_3), al_nth(2, It_3), al_cdr(Stk), Fl)
                     end
                 end
             end
         end
     end.
 
-%% Push elements of vector `v[i..n)` (`is-hd` true per element) onto prescan stack `stk`.
+%% Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`.
 % local
-% -spec xa_umac_push_vec_q(any(), integer(), integer(), any()) -> any().
-xa_umac_push_vec_q(V, I, N, Stk) ->
+% -spec xa_umac_push_vec_q(any(), integer(), integer(), any(), any()) -> any().
+xa_umac_push_vec_q(V, I, N, InQ, Stk) ->
     case (I >= N) of
         true -> Stk;
-        false -> xa_umac_push_vec_q(V, al_wrap((I + 1)), N, al_cons(al_cons(al_at(V, I), true), Stk))
+        false -> xa_umac_push_vec_q(V, al_wrap((I + 1)), N, InQ, al_cons([al_at(V, I), InQ, true], Stk))
     end.
 
 %% Tail-recursive worker for `xa-umac-prescan-top` using explicit continuation stack `stk` for top-level `(module ...)` bodies.
@@ -3201,7 +3229,7 @@ xa_umac_prescan_top_stk(Forms, InMod, Stk, Fl) ->
         true ->
             Fl1 = case (Forms =:= nil orelse Forms =:= []) of
                 true -> Fl;
-                false -> xa_umac_ps_walk(Forms, true, nil, Fl)
+                false -> xa_umac_ps_walk(Forms, nil, true, nil, Fl)
             end,
             case (Stk =:= nil orelse Stk =:= []) of
                 true -> Fl1;
@@ -3215,46 +3243,49 @@ xa_umac_prescan_top_stk(Forms, InMod, Stk, Fl) ->
                     Hd = al_car(F),
                     S = al_str(Hd),
                     N = al_len(S),
-                    Fl0 = xa_umac_ps_sym(Hd, Fl),
-                    case ((N =:= 6) andalso
-                        al_truthy(begin
-                            C0 = al_at(S, 0),
-                            ((C0 =:= 109) orelse (C0 =:= 77))
-                        end) andalso
-                        (string:lowercase(S) =:= "module")) of
-                        true -> Fl1_1 = case al_truthy(InMod) of
-                            true -> (Fl0 bor 12);
-                            false -> (Fl0 bor 8)
-                        end,
-                        case ((not al_truthy(InMod)) andalso al_pairp(al_cdr(F))) of
-                            true ->
-                                xa_umac_prescan_top_stk(
-                                    al_cdr(al_cdr(F)),
-                                    true,
-                                    al_cons([Rem], Stk),
-                                    xa_umac_ps_walk(al_car(al_cdr(F)), true, nil, Fl1_1)
-                                );
-                            false -> xa_umac_prescan_top_stk(Rem, InMod, Stk, xa_umac_ps_walk(al_cdr(F), nil, nil, Fl1_1))
-                        end;
+                    Fl0 = xa_umac_ps_sym(Hd, nil, Fl),
+                    case (Hd =:= quote) of
+                        true -> xa_umac_prescan_top_stk(Rem, InMod, Stk, xa_umac_ps_walk(al_cdr(F), true, nil, nil, Fl0));
                         false -> case ((N =:= 6) andalso
                             al_truthy(begin
-                                C0_1 = al_at(S, 0),
-                                ((C0_1 =:= 105) orelse (C0_1 =:= 73))
+                                C0 = al_at(S, 0),
+                                ((C0 =:= 109) orelse (C0 =:= 77))
                             end) andalso
-                            (string:lowercase(S) =:= "import")) of
-                            true -> xa_umac_prescan_top_stk(Rem, InMod, Stk, xa_umac_ps_walk(al_cdr(F), nil, nil, (Fl0 bor 8)));
-                            false -> case al_truthy(xa_umac_decl_cand_p(S, N)) of
-                                true -> Low = string:lowercase(S),
-                                Fl1_2 = case al_truthy(xa_nt_head_any_p(Low)) of
-                                    true -> (Fl0 bor 16);
-                                    false -> Fl0
-                                end,
-                                xa_umac_prescan_top_stk(Rem, InMod, Stk, xa_umac_ps_walk(al_cdr(F), nil, nil, Fl1_2));
-                                false -> xa_umac_prescan_top_stk(Rem, InMod, Stk, xa_umac_ps_walk(al_cdr(F), nil, nil, Fl0))
+                            (string:lowercase(S) =:= "module")) of
+                            true -> Fl1_1 = case al_truthy(InMod) of
+                                true -> (Fl0 bor 12);
+                                false -> (Fl0 bor 8)
+                            end,
+                            case ((not al_truthy(InMod)) andalso al_pairp(al_cdr(F))) of
+                                true ->
+                                    xa_umac_prescan_top_stk(
+                                        al_cdr(al_cdr(F)),
+                                        true,
+                                        al_cons([Rem], Stk),
+                                        xa_umac_ps_walk(al_car(al_cdr(F)), nil, true, nil, Fl1_1)
+                                    );
+                                false -> xa_umac_prescan_top_stk(Rem, InMod, Stk, xa_umac_ps_walk(al_cdr(F), nil, nil, nil, Fl1_1))
+                            end;
+                            false -> case ((N =:= 6) andalso
+                                al_truthy(begin
+                                    C0_1 = al_at(S, 0),
+                                    ((C0_1 =:= 105) orelse (C0_1 =:= 73))
+                                end) andalso
+                                (string:lowercase(S) =:= "import")) of
+                                true -> xa_umac_prescan_top_stk(Rem, InMod, Stk, xa_umac_ps_walk(al_cdr(F), nil, nil, nil, (Fl0 bor 8)));
+                                false -> case al_truthy(xa_umac_decl_cand_p(S, N)) of
+                                    true -> Low = string:lowercase(S),
+                                    Fl1_2 = case al_truthy(xa_nt_head_any_p(Low)) of
+                                        true -> (Fl0 bor 16);
+                                        false -> Fl0
+                                    end,
+                                    xa_umac_prescan_top_stk(Rem, InMod, Stk, xa_umac_ps_walk(al_cdr(F), nil, nil, nil, Fl1_2));
+                                    false -> xa_umac_prescan_top_stk(Rem, InMod, Stk, xa_umac_ps_walk(al_cdr(F), nil, nil, nil, Fl0))
+                                end
                             end
                         end
                     end;
-                false -> xa_umac_prescan_top_stk(Rem, InMod, Stk, xa_umac_ps_walk(F, true, nil, Fl))
+                false -> xa_umac_prescan_top_stk(Rem, InMod, Stk, xa_umac_ps_walk(F, nil, true, nil, Fl))
             end
     end.
 

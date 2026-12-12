@@ -1040,134 +1040,124 @@ private fun xaBeWasmDietSymRoutines(hasCstrNum: Any?): Any? {
     )
 }
 
-// Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil,
-// skips unused nursery mmap when `uses-heap` is nil, and skips high-TC (>4 KiB) FFI slots in 1-page MCU mode.
-private fun xaBeWasmDietInitTcRoutine(usesSyms: Any?, usesHeap: Any?, mcuP: Any?): Any? {
-    return xaAppendFast(
-        listOf(
-            "routine",
-            "rt_init_main_tc",
-            listOf(listOf("argc", "i64"), listOf("argv", "i64"), listOf("nursery_bytes", "i64")),
-            "->",
-            null,
-            listOf("attrs", "noguard"),
-            run {
-                if (usesHeap != null) {
+// Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil
+// and skips unused nursery mmap when `uses-heap` is nil.
+private fun xaBeWasmDietInitTcRoutine(usesSyms: Any?, usesHeap: Any?): Any? {
+    return listOf(
+        "routine",
+        "rt_init_main_tc",
+        listOf(listOf("argc", "i64"), listOf("argv", "i64"), listOf("nursery_bytes", "i64")),
+        "->",
+        null,
+        listOf("attrs", "noguard"),
+        run {
+            if (usesHeap != null) {
+                listOf(
+                    "let",
+                    listOf(listOf("nur", "i64", listOf("call", "rt_pal_mmap_anon_raw", "nursery_bytes"))),
                     listOf(
-                        "let",
-                        listOf(listOf("nur", "i64", listOf("call", "rt_pal_mmap_anon_raw", "nursery_bytes"))),
-                        listOf(
-                            "if",
-                            listOf("or", listOf("<=", "nur", 0L), listOf("u>", "nur", -4096L)),
-                            listOf("call-void", "rt_pal_exit", 1L)
-                        ),
-                        listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", listOf("sym-addr", "rt_semi_size")),
-                            0L,
-                            "nursery_bytes"
-                        ),
-                        listOf(
-                            "let",
-                            listOf(listOf("end", "i64", listOf("+", "nur", "nursery_bytes"))),
-                            listOf("tc-store", "nursery-start", "nur"),
-                            listOf("tc-store", "nursery-end", "end"),
-                            listOf("tc-store", "nursery-size", "nursery_bytes"),
-                            listOf("tc-store", "semi-size", "nursery_bytes"),
-                            listOf("tc-store", "ffi-saved-hp", "nur"),
-                            listOf("tc-store", "ffi-saved-hl", "end"),
-                            listOf("hp-set", "nur"),
-                            listOf("hl-set", "end")
-                        )
-                    )
-                } else {
+                        "if",
+                        listOf("or", listOf("<=", "nur", 0L), listOf("u>", "nur", -4096L)),
+                        listOf("call-void", "rt_pal_exit", 1L)
+                    ),
                     listOf(
                         "store",
                         "i64",
                         listOf("i64->ptr", listOf("sym-addr", "rt_semi_size")),
                         0L,
                         "nursery_bytes"
-                    )
-                }
-            },
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("sym-addr", "rt_hash_seed")),
-                0L,
-                -7046029254386353131L
-            ),
-            listOf(
-                "store",
-                "i64",
-                listOf("i64->ptr", listOf("sym-addr", "rt_val_empty_str")),
-                0L,
-                listOf("+", listOf("sym-addr", "rt_str_empty"), 2L)
-            ),
-            run {
-                if (usesSyms != null) {
+                    ),
                     listOf(
-                        "progn",
-                        listOf(
-                            "let",
-                            listOf(listOf("tab", "i64", listOf("call", "rt_pal_mmap_anon_raw", 135168L))),
-                            listOf(
-                                "if",
-                                listOf("or", listOf("<=", "tab", 0L), listOf("u>", "tab", -4096L)),
-                                listOf("call-void", "rt_pal_exit", 1L)
-                            ),
-                            listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_sym_buckets")), 0L, "tab")
-                        ),
-                        listOf(
-                            "let",
-                            listOf(
-                                listOf(
-                                    "tv",
-                                    "val",
-                                    listOf(
-                                        "call",
-                                        "rt_intern_buf_ptr",
-                                        listOf("+", listOf("sym-addr", "rt_wasm_static_str_t"), 16L),
-                                        1L
-                                    )
-                                )
-                            ),
-                            listOf("store", "val", listOf("i64->ptr", listOf("sym-addr", "rt_val_t")), 0L, "tv")
-                        )
+                        "let",
+                        listOf(listOf("end", "i64", listOf("+", "nur", "nursery_bytes"))),
+                        listOf("tc-store", "nursery-start", "nur"),
+                        listOf("tc-store", "nursery-end", "end"),
+                        listOf("tc-store", "nursery-size", "nursery_bytes"),
+                        listOf("tc-store", "semi-size", "nursery_bytes"),
+                        listOf("tc-store", "ffi-saved-hp", "nur"),
+                        listOf("tc-store", "ffi-saved-hl", "end"),
+                        listOf("hp-set", "nur"),
+                        listOf("hl-set", "end")
                     )
-                } else {
-                    listOf(
-                        "progn",
-                        listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", listOf("sym-addr", "rt_wasm_static_sym_t")),
-                            8L,
-                            listOf("+", listOf("sym-addr", "rt_wasm_static_str_t"), 2L)
-                        ),
-                        listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", listOf("sym-addr", "rt_val_t")),
-                            0L,
-                            listOf("+", listOf("sym-addr", "rt_wasm_static_sym_t"), 3L)
-                        )
-                    )
-                }
-            }
-        ),
-        run {
-            if (mcuP != null) {
-                null
+                )
             } else {
                 listOf(
-                    listOf("tc-store", "ffi-saved-hp", listOf("hp-get")),
-                    listOf("tc-store", "ffi-saved-hl", listOf("hl-get")),
-                    listOf("tc-store", "ffi-tramp-prev", 1L)
+                    "store",
+                    "i64",
+                    listOf("i64->ptr", listOf("sym-addr", "rt_semi_size")),
+                    0L,
+                    "nursery_bytes"
                 )
             }
-        }
+        },
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("sym-addr", "rt_hash_seed")),
+            0L,
+            -7046029254386353131L
+        ),
+        listOf(
+            "store",
+            "i64",
+            listOf("i64->ptr", listOf("sym-addr", "rt_val_empty_str")),
+            0L,
+            listOf("+", listOf("sym-addr", "rt_str_empty"), 2L)
+        ),
+        run {
+            if (usesSyms != null) {
+                listOf(
+                    "progn",
+                    listOf(
+                        "let",
+                        listOf(listOf("tab", "i64", listOf("call", "rt_pal_mmap_anon_raw", 135168L))),
+                        listOf(
+                            "if",
+                            listOf("or", listOf("<=", "tab", 0L), listOf("u>", "tab", -4096L)),
+                            listOf("call-void", "rt_pal_exit", 1L)
+                        ),
+                        listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_sym_buckets")), 0L, "tab")
+                    ),
+                    listOf(
+                        "let",
+                        listOf(
+                            listOf(
+                                "tv",
+                                "val",
+                                listOf(
+                                    "call",
+                                    "rt_intern_buf_ptr",
+                                    listOf("+", listOf("sym-addr", "rt_wasm_static_str_t"), 16L),
+                                    1L
+                                )
+                            )
+                        ),
+                        listOf("store", "val", listOf("i64->ptr", listOf("sym-addr", "rt_val_t")), 0L, "tv")
+                    )
+                )
+            } else {
+                listOf(
+                    "progn",
+                    listOf(
+                        "store",
+                        "i64",
+                        listOf("i64->ptr", listOf("sym-addr", "rt_wasm_static_sym_t")),
+                        8L,
+                        listOf("+", listOf("sym-addr", "rt_wasm_static_str_t"), 2L)
+                    ),
+                    listOf(
+                        "store",
+                        "i64",
+                        listOf("i64->ptr", listOf("sym-addr", "rt_val_t")),
+                        0L,
+                        listOf("+", listOf("sym-addr", "rt_wasm_static_sym_t"), 3L)
+                    )
+                )
+            }
+        },
+        listOf("tc-store", "ffi-saved-hp", listOf("hp-get")),
+        listOf("tc-store", "ffi-saved-hl", listOf("hl-get")),
+        listOf("tc-store", "ffi-tramp-prev", 1L)
     )
 }
 
@@ -6780,7 +6770,7 @@ private fun xaBeWasmDietFfiFixRoutines(): Any? {
 }
 
 // Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
-private fun xaBeWasmRtDietOverridesFor(caps: Any?, rtSet: Any?, compactP: Any?, ffiFixP: Any?, mcuP: Any?): Any? {
+private fun xaBeWasmRtDietOverridesFor(caps: Any?, rtSet: Any?, compactP: Any?, ffiFixP: Any?): Any? {
     val usesSyms = caps["uses-syms"] != null
     val usesHeap = caps["uses-heap"] != null
     val hasBig = caps["has-big"] != null
@@ -6796,7 +6786,7 @@ private fun xaBeWasmRtDietOverridesFor(caps: Any?, rtSet: Any?, compactP: Any?, 
         null,
         listOf("attrs", "noguard"),
         listOf("ret")
-    ), Pair(xaBeWasmDietInitTcRoutine(usesSyms, usesHeap, mcuP), xaAppendFast(
+    ), Pair(xaBeWasmDietInitTcRoutine(usesSyms, usesHeap), xaAppendFast(
         xaBeWasmDietGcHooks(usesSyms, rtSet, compactP),
         xaAppendFast(
             xaBeWasmDietEqRoutines(caps, hasFlt, compactP),
@@ -7630,15 +7620,12 @@ private fun xaBeWasmEbZbLoop(nms: Any?, baseFmap: Any?, ovrmap: Any?, acc: Any?)
 }
 
 // Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
-private fun xaBeWasmRtFixpoint(rem: Any?, caps: Any?, vis: Any?, st0: Any?, rtFullSet: Any?, ownBase: Any?, baseRoots: Any?, td: Any?, bcloTbl: Any?, compactP: Any?, ebFmap: Any?, ffiFixP: Any?, mcuP: Any?): Any? {
+private fun xaBeWasmRtFixpoint(rem: Any?, caps: Any?, vis: Any?, st0: Any?, rtFullSet: Any?, ownBase: Any?, baseRoots: Any?, td: Any?, bcloTbl: Any?, compactP: Any?, ebFmap: Any?, ffiFixP: Any?): Any? {
     val ovrs0 = xaAppendFast(
         ownBase,
         xaAppendFast(
             xaBeWasmRtOverrideRoutines(),
-            xaAppendFast(
-                xaBeWasmBulkRtOverrides(),
-                xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP, mcuP)
-            )
+            xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP)
         )
     )
     val stPre = xaBeWasmOverlayForms(ovrs0, st0, true)
@@ -7667,8 +7654,7 @@ private fun xaBeWasmRtFixpoint(rem: Any?, caps: Any?, vis: Any?, st0: Any?, rtFu
                 bcloTbl,
                 compactP,
                 ebFmap,
-                ffiFixP,
-                mcuP
+                ffiFixP
             )
         }
     }
@@ -7886,15 +7872,18 @@ private fun xaBeWasmFindFn(nm: Any?, fns: Any?): Any? {
     }
 }
 
-// Build and tree-shake the Wasm runtime with optional MCU zero-pointer-FFI shaking (`allow-mcu`).
-fun xaBeWasmBuildRtMode(td: Any?, lmod: Any?, cmod: Any?, dm: Any?, bcloFlbls: Any?, bcloRefs0: Any?, exps: Any?, exts: Any?, caps0: Any?, libP: Any?, allowMcu: Any?): Any? {
+// Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
+// Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
+fun xaBeWasmBuildRt(td: Any?, lmod: Any?, cmod: Any?, dm: Any?, bcloFlbls: Any?, bcloRefs0: Any?, exps: Any?, exts: Any?, caps0: Any?): Any? {
     val bcloTbl = xaAirRtBcloTable()
     val ufns = xaAirModFuncs(lmod)
     val ffiFixP = (pairp(exps) && xaBeWasmExpsFixP(exps, ufns) != null)
     val capsIn = if (ffiFixP != null) xaBeWasmAnalyzeCaps(lmod, dm, null, exts, bcloFlbls) else caps0
-    val mcuP = (allowMcu != null && xaBeWasmMcuCandP(td, libP, capsIn, exps, exts, bcloFlbls, ufns) != null)
-    val seedRt = if (mcuP != null) listOf("rt_init_main_tc") else listOf("rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free")
-    val r0 = xaBeWasmRootFns(ufns, dm, xaAppendFast(bcloFlbls, seedRt))
+    val r0 = xaBeWasmRootFns(
+        ufns,
+        dm,
+        xaAppendFast(bcloFlbls, listOf("rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"))
+    )
     val r1 = if (pairp(bcloFlbls)) Pair("rt_err_arity_clo", r0) else r0
     val r2 = if (pairp(exps)) xaBeWasmExpRoots(exps, r1) else r1
     val r3a = if (pairp(exts) || capsIn["uses-ffi-cleanup"] != null) Pair("rt_ffi_cleanup_unwind", r2) else r2
@@ -7937,7 +7926,7 @@ fun xaBeWasmBuildRtMode(td: Any?, lmod: Any?, cmod: Any?, dm: Any?, bcloFlbls: A
         bcloFlbls == null)
     val fastForms = run {
         if (fastTry != null) {
-            Pair(xaBeWasmDietInitTcRoutine(null, null, null), Pair(listOf(
+            Pair(xaBeWasmDietInitTcRoutine(null, null), Pair(listOf(
                 "routine",
                 "rt_restore_heap_regs",
                 null,
@@ -7981,14 +7970,14 @@ fun xaBeWasmBuildRtMode(td: Any?, lmod: Any?, cmod: Any?, dm: Any?, bcloFlbls: A
     if (fastTry != null && xaBeWasmAllFastOkP(mapKeys(fvis), nth(1L, fst)) != null) {
         val ofrms = xaBeWasmPickOwn(mapKeys(nth(5L, fst)), fvis, nth(4L, fst), emptyMap(), null)
         val ofns = xaAirRtLowerRoutines(ofrms, td, nth(2L, fst))
-        return listOf(null, ofns, emptyMap(), emptyMap(), null, capsIn, bcloRefs0, null)
+        return listOf(null, ofns, emptyMap(), emptyMap(), null, capsIn, bcloRefs0)
     } else {
-        return xaBeWasmBuildRtGeneral(td, cmod, r6, ownBase, bcloRefs0, bcloTbl, capsIn, ffiFixP, mcuP)
+        return xaBeWasmBuildRtGeneral(td, cmod, r6, ownBase, bcloRefs0, bcloTbl, capsIn, ffiFixP)
     }
 }
 
 // General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
-private fun xaBeWasmBuildRtGeneral(td: Any?, cmod: Any?, roots: Any?, ownBase: Any?, bcloRefs0: Any?, bcloTbl: Any?, caps0: Any?, ffiFixP: Any?, mcuP: Any?): Any? {
+private fun xaBeWasmBuildRtGeneral(td: Any?, cmod: Any?, roots: Any?, ownBase: Any?, bcloRefs0: Any?, bcloTbl: Any?, caps0: Any?, ffiFixP: Any?): Any? {
     val wo = nth(8L, td)
     val compactP = (wo != null && wo["compact"] != null)
     val forms = xaAirRtFullMergedFormsFor(td)
@@ -8019,7 +8008,7 @@ private fun xaBeWasmBuildRtGeneral(td: Any?, cmod: Any?, roots: Any?, ownBase: A
     val ebFmap = xaBeWasmEbCollectForms(forms, emptyMap())
     val fp = xaBeWasmRtFixpoint(
         16L, caps0, null, st0, rtFullSet, ownBase, baseRoots, td, bcloTbl, compactP,
-        ebFmap, ffiFixP, mcuP
+        ebFmap, ffiFixP
     )
     val caps = nth(0L, fp)
     val vis = nth(1L, fp)
@@ -8034,7 +8023,7 @@ private fun xaBeWasmBuildRtGeneral(td: Any?, cmod: Any?, roots: Any?, ownBase: A
     val bcloRefs1 = xaAirM4bMergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod))
     val rtDm = xaAirBuildDataMapLoop(rtModData, emptyMap())
     val rtLblMap = xaAirRtAddTrampLbls(nth(3L, st))
-    return listOf(rfns, ownFns, rtDm, rtLblMap, rtModData, caps, bcloRefs1, mcuP)
+    return listOf(rfns, ownFns, rtDm, rtLblMap, rtModData, caps, bcloRefs1)
 }
 
 // Return the first missing runtime dependency name for stub `nm` in `mc`, or nil when all required helpers exist.

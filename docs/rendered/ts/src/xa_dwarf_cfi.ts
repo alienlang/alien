@@ -979,7 +979,7 @@ export function xaDwcStepFrame(st: unknown, pk: unknown, a64: unknown): unknown 
     }
     case 4n:
     {
-      return xaDwcSt((((sp < 0n) || (sp < a)) ? -1n : al_wrap((sp - a))), fp, sv);
+      return xaDwcSt(((sp < a) ? -1n : al_wrap((sp - a))), fp, sv);
     }
     case 5n:
     {

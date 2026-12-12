@@ -349,21 +349,16 @@ void ampk_pool_record_sp(void *pool_mem, uint32_t tid, uintptr_t leaf_addr) {
     record_stack_depth(p, (diff > UINT32_MAX) ? UINT32_MAX : (uint32_t)diff);
 }
 
-/* Dispatch execution on thread `tid`:
- * - When dyn_chunk == 0: zero-atomic equal static range split across all n_threads (ideal for uniform
- *   ops like MATMUL, LOGITS, NORM, CONV1D, FULL_ATTN, eliminating contended cursor atomics on decode).
- * - Otherwise: contention-free static prefix + wait-free atomic_fetch_add dynamic tail (for skewed
- *   multi-row causal ATTN where later rows have linearly larger KV context). */
+/* Hybrid static-prefix + wait-free atomic_fetch_add dynamic tail execution on thread `tid`:
+ * - When total_items <= n_threads: direct 1-to-1 static assignment (zero atomic cursor traffic).
+ * - Otherwise: each thread first runs its contention-free static prefix [tid*static_n, (tid+1)*static_n),
+ *   then claims remaining dynamic chunks via wait-free atomic_fetch_add (eliminating CAS retry storms
+ *   while load-balancing skewed causal attention and heterogeneous big.LITTLE cores). */
 static int pool_exec_chunks(ampk_pool *p, uint32_t tid) {
     uint32_t total = p->total_items;
-    uint32_t nt = p->n_threads;
-    uint32_t chunk = p->dyn_chunk;
-    if (chunk == 0u) {
-        uint32_t q = total / nt, rem = total % nt;
-        uint32_t beg = tid * q + (tid < rem ? tid : rem);
-        uint32_t end = beg + q + (tid < rem ? 1u : 0u);
-        if (beg < end) {
-            int rc = p->fn(p->ctx, tid, beg, end);
+    if (total <= p->n_threads) {
+        if (tid < total) {
+            int rc = p->fn(p->ctx, tid, tid, tid + 1u);
             if (rc != AMPK_OK) atomic_store_explicit(&p->err_flag, 1u, memory_order_relaxed);
             return rc;
         }
@@ -378,6 +373,7 @@ static int pool_exec_chunks(ampk_pool *p, uint32_t tid) {
             return rc;
         }
     }
+    uint32_t chunk = p->dyn_chunk;
     while (atomic_load_explicit(&p->err_flag, memory_order_relaxed) == 0u) {
         if (atomic_load_explicit(&p->next_item, memory_order_relaxed) >= (uint64_t)total) break;
         uint64_t beg64 = atomic_fetch_add_explicit(&p->next_item, (uint64_t)chunk, memory_order_relaxed);
@@ -605,7 +601,7 @@ static inline uint32_t advance_done_tid(const ampk_pool *p, uint32_t tid, uint64
     return tid;
 }
 
-static int pool_run_impl(void *pool_mem, uint32_t total_items, ampk_par_task_fn fn, void *ctx, int dynamic) {
+int ampk_pool_run(void *pool_mem, uint32_t total_items, ampk_par_task_fn fn, void *ctx) {
     if (!fn) return AMPK_ERR_ARG;
     ampk_pool *p = (ampk_pool *)pool_mem;
     if (!p || p->n_threads <= 1u || total_items <= 1u) return fn(ctx, 0u, 0u, total_items);
@@ -613,20 +609,15 @@ static int pool_run_impl(void *pool_mem, uint32_t total_items, ampk_par_task_fn 
     p->ctx = ctx;
     p->total_items = total_items;
     uint32_t nt = p->n_threads;
-    if (!dynamic || total_items <= nt) {
-        p->static_n = 0u;
-        p->dyn_chunk = 0u;
-    } else {
-        uint32_t sn = (total_items / 2u) / nt;
-        uint32_t static_end = sn * nt;
-        uint32_t dyn = total_items - static_end;
-        uint64_t denom = 3ull * (uint64_t)nt;
-        uint32_t dc = (uint32_t)(((uint64_t)dyn + denom - 1ull) / denom);
-        if (dc < 1u) dc = 1u;
-        p->static_n = sn;
-        p->dyn_chunk = dc;
-        atomic_store_explicit(&p->next_item, (uint64_t)static_end, memory_order_relaxed);
-    }
+    uint32_t sn = (total_items > nt) ? ((total_items / 2u) / nt) : 0u;
+    uint32_t static_end = sn * nt;
+    uint32_t dyn = total_items - static_end;
+    uint64_t denom = 3ull * (uint64_t)nt;
+    uint32_t dc = (uint32_t)(((uint64_t)dyn + denom - 1ull) / denom);
+    if (dc < 1u) dc = 1u;
+    p->static_n = sn;
+    p->dyn_chunk = dc;
+    atomic_store_explicit(&p->next_item, (uint64_t)static_end, memory_order_relaxed);
     atomic_store_explicit(&p->err_flag, 0u, memory_order_relaxed);
 #if defined(AMPK_USE_FUTEX)
     uint32_t next_g = atomic_load_explicit(&p->gen, memory_order_relaxed) + 1u;
@@ -683,14 +674,6 @@ static int pool_run_impl(void *pool_mem, uint32_t total_items, ampk_par_task_fn 
     return AMPK_OK;
 }
 
-int ampk_pool_run(void *pool_mem, uint32_t total_items, ampk_par_task_fn fn, void *ctx) {
-    return pool_run_impl(pool_mem, total_items, fn, ctx, 0);
-}
-
-int ampk_pool_run_dyn(void *pool_mem, uint32_t total_items, ampk_par_task_fn fn, void *ctx) {
-    return pool_run_impl(pool_mem, total_items, fn, ctx, 1);
-}
-
 void ampk_pool_destroy(void *pool_mem) {
     ampk_pool *p = (ampk_pool *)pool_mem;
     if (!p || p->n_threads <= 1u) return;
@@ -727,11 +710,6 @@ int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disa
     return AMPK_OK;
 }
 int ampk_pool_run(void *pool, uint32_t total_items, ampk_par_task_fn fn, void *ctx) {
-    (void)pool;
-    if (!fn) return AMPK_ERR_ARG;
-    return fn(ctx, 0u, 0u, total_items);
-}
-int ampk_pool_run_dyn(void *pool, uint32_t total_items, ampk_par_task_fn fn, void *ctx) {
     (void)pool;
     if (!fn) return AMPK_ERR_ARG;
     return fn(ctx, 0u, 0u, total_items);

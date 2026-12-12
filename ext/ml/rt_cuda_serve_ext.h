@@ -33439,13 +33439,8 @@ static int rt_sv_sample(RtState *st, char **a, char *errcode, char *errbuf, size
         !rt_sv_arg(st, a[9], true, DT_F32, 0, &probs) ||
         !rt_sv_arg(st, a[12], false, DT_I32, (uint64_t)(R - 1u) * ostride + ooff + 1u, &out))
         RT_SV_BAD("SV_SAMPLE: invalid tensor argument");
-    if (probs.s) {
-        uint64_t pneed = 0;
-        if (pstride < V || __builtin_mul_overflow((uint64_t)(R - 1u), pstride, &pneed) ||
-            __builtin_add_overflow(pneed, poff, &pneed) || __builtin_add_overflow(pneed, (uint64_t)V, &pneed) ||
-            probs.avail < pneed)
-            RT_SV_BAD("SV_SAMPLE: probs too small for R rows of stride pstride");
-    }
+    if (probs.s && (pstride < V || probs.avail < (uint64_t)(R - 1u) * pstride + poff + V))
+        RT_SV_BAD("SV_SAMPLE: probs too small for R rows of stride pstride");
     if (temp.s && !probs.s) RT_SV_BAD("SV_SAMPLE: stochastic rows need a probs buffer");
     /* Per-sequence parameters are indexed by rseq: require them to cover the largest row index we can see. */
     if (temp.s && (topp.s ? topp.avail : 1u) < temp.avail) RT_SV_BAD("SV_SAMPLE: topp must cover temp");

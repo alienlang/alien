@@ -251,18 +251,11 @@
                                  1 (if (fx< k 8) 1 0) 0 3 60000 100 1000 5000 10000 63 16 16 reqs)))
       (mk-64-svcs (fx+ k 1) (cons sv acc)))))
 
-;; True iff xs equals the exact 64-element ascending topological schedule [exp, exp+1, ..., 66].
-(def- plan64-exact-p ((xs (list i64)) (exp i64)) -> bool
-  (if (null xs) (fx= exp 67)
-    (and (fx= (car xs) exp) (plan64-exact-p (cdr xs) (fx+ exp 1)))))
-
-;; Kernel 11: 64-service Kahn DAG topological start-plan ordering (init-topo-order, verifying exact [3..66] schedule; scoped arena matches C stack scratch).
+;; Kernel 11: 64-service Kahn DAG topological start-plan ordering (init-topo-order, verifying all 64 services scheduled).
 (def- k-plan64 ((svcs (list ini/InitSvc)) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n) acc
-    (let ((ok (with-arena
-                (let ((r (ini/init-topo-order svcs)))
-                  (and (res/ok-p r) (plan64-exact-p (res/ok-val r) 3))))))
-      (k-plan64 svcs (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+    (let ((r (ini/init-topo-order svcs)))
+      (k-plan64 svcs (fx+ i 1) n (if (and (res/ok-p r) (fx= (length (res/ok-val r)) 64)) (fx+ acc 1) acc)))))
 
 ;; Kernel 12: All 16 Lean-proven post-v1 state-machine roots (os_boot_m5_sm.aln), runtime-salted & multi-state to prevent folding.
 (def- k-m5-sm16 ((salt i64) (i i64) (n i64) (acc i64)) -> i64
@@ -342,14 +335,12 @@
                   (fx> (at m5sm 2) 0) (fx> (at m5rot 2) 0))))
     (vec ok r5 r8 r14 r16 r17 p64 m5sm m5rot)))
 
-;; Kernel 2: AOSA1 decode + v1 check + exact SHA-256 digest verification (scoped arena matches C stack struct).
+;; Kernel 2: AOSA1 decode + v1 check + exact SHA-256 digest verification.
 (def- k-aosa1 ((w str) (exp-dig str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n) acc
-    (let ((ok (with-arena
-                (let* ((d (sha256 w)) (m (bc/bpk-aosa1-decode w))
-                       (v (if (res/ok-p m) (bc/bpk-aosa1-v1-check (res/ok-val m)) m)))
-                  (and (equal d exp-dig) (res/ok-p v))))))
-      (k-aosa1 w exp-dig (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+    (let* ((d (sha256 w)) (m (bc/bpk-aosa1-decode w))
+           (v (if (res/ok-p m) (bc/bpk-aosa1-v1-check (res/ok-val m)) m)))
+      (k-aosa1 w exp-dig (fx+ i 1) n (if (and (equal d exp-dig) (res/ok-p v)) (fx+ acc 1) acc)))))
 
 ;; Kernel 3: 1 MiB BlobRef Merkle streaming verify loop.
 (def- k-blob1m ((pay str) (cid str) (i i64) (n i64) (acc i64)) -> i64

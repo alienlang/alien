@@ -6,31 +6,31 @@
   <text x="16" y="69" font-size="13.5" fill="#59636e">48 kHz real-time; lower us/frame is faster</text>
   <text x="16" y="103" font-size="15.0" font-weight="700" fill="#1f2328">RNNoise x64 Direct AVX2</text>
   <rect x="246" y="87" width="128" height="22" rx="11" fill="#dafbe1"/>
-  <text x="310" y="102" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">2.96x vs C</text>
+  <text x="310" y="102" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">2.54x vs C</text>
   <rect x="16" y="112" width="204" height="18" rx="4" fill="#eaeef2"/>
-  <rect x="16" y="112" width="62" height="18" rx="4" fill="#1a7f37"/>
-  <text x="228" y="126" font-size="14.5" font-weight="700" fill="#1f2328">Alien: 53.64 us</text>
+  <rect x="16" y="112" width="73" height="18" rx="4" fill="#1a7f37"/>
+  <text x="228" y="126" font-size="14.5" font-weight="700" fill="#1f2328">Alien: 64.07 us</text>
   <rect x="16" y="136" width="204" height="16" rx="4" fill="#eaeef2"/>
   <rect x="16" y="136" width="185" height="16" rx="4" fill="#0969da"/>
-  <text x="228" y="149" font-size="14.5" fill="#59636e">xiph C: 158.81 us</text>
+  <text x="228" y="149" font-size="14.5" fill="#59636e">xiph C: 162.64 us</text>
   <text x="16" y="185" font-size="15.0" font-weight="700" fill="#1f2328">RNNoise Linux C11</text>
   <rect x="246" y="169" width="128" height="22" rx="11" fill="#dafbe1"/>
-  <text x="310" y="184" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">3.75x vs C</text>
+  <text x="310" y="184" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">3.67x vs C</text>
   <rect x="16" y="194" width="204" height="18" rx="4" fill="#eaeef2"/>
-  <rect x="16" y="194" width="49" height="18" rx="4" fill="#1a7f37"/>
-  <text x="228" y="208" font-size="14.5" font-weight="700" fill="#1f2328">Alien: 42.30 us</text>
+  <rect x="16" y="194" width="50" height="18" rx="4" fill="#1a7f37"/>
+  <text x="228" y="208" font-size="14.5" font-weight="700" fill="#1f2328">Alien: 44.35 us</text>
   <rect x="16" y="218" width="204" height="16" rx="4" fill="#eaeef2"/>
   <rect x="16" y="218" width="185" height="16" rx="4" fill="#0969da"/>
-  <text x="228" y="231" font-size="14.5" fill="#59636e">xiph C: 158.81 us</text>
+  <text x="228" y="231" font-size="14.5" fill="#59636e">xiph C: 162.64 us</text>
   <text x="16" y="267" font-size="15.0" font-weight="700" fill="#1f2328">RNNoise Browser Wasm32</text>
   <rect x="246" y="251" width="128" height="22" rx="11" fill="#dafbe1"/>
-  <text x="310" y="266" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">2.43x vs C</text>
+  <text x="310" y="266" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">2.49x vs C</text>
   <rect x="16" y="276" width="204" height="18" rx="4" fill="#eaeef2"/>
-  <rect x="16" y="276" width="76" height="18" rx="4" fill="#1a7f37"/>
+  <rect x="16" y="276" width="74" height="18" rx="4" fill="#1a7f37"/>
   <text x="228" y="290" font-size="14.5" font-weight="700" fill="#1f2328">Wasm: 65.31 us</text>
   <rect x="16" y="300" width="204" height="16" rx="4" fill="#eaeef2"/>
   <rect x="16" y="300" width="185" height="16" rx="4" fill="#0969da"/>
-  <text x="228" y="313" font-size="14.5" fill="#59636e">xiph C: 158.81 us</text>
+  <text x="228" y="313" font-size="14.5" fill="#59636e">xiph C: 162.64 us</text>
   <text x="16" y="349" font-size="15.0" font-weight="700" fill="#1f2328">RNNoise M4 Pro NEON</text>
   <rect x="246" y="333" width="128" height="22" rx="11" fill="#dafbe1"/>
   <text x="310" y="348" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">1.70x vs C</text>
@@ -42,10 +42,10 @@
   <text x="228" y="395" font-size="14.5" fill="#59636e">xiph C: 80.00 us</text>
   <text x="16" y="431" font-size="15.0" font-weight="700" fill="#1f2328">Opus SILK 16k Resamp</text>
   <rect x="246" y="415" width="128" height="22" rx="11" fill="#dafbe1"/>
-  <text x="310" y="430" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">6.14x libopus</text>
+  <text x="310" y="430" text-anchor="middle" font-size="13.5" font-weight="700" fill="#116329">1.62x libopus</text>
   <rect x="16" y="440" width="204" height="18" rx="4" fill="#eaeef2"/>
-  <rect x="16" y="440" width="30" height="18" rx="4" fill="#1a7f37"/>
-  <text x="228" y="454" font-size="14.5" font-weight="700" fill="#1f2328">x64: 0.65 us</text>
+  <rect x="16" y="440" width="114" height="18" rx="4" fill="#1a7f37"/>
+  <text x="228" y="454" font-size="14.5" font-weight="700" fill="#1f2328">x64: 2.47 us</text>
   <rect x="16" y="464" width="204" height="16" rx="4" fill="#eaeef2"/>
   <rect x="16" y="464" width="185" height="16" rx="4" fill="#0969da"/>
   <text x="228" y="477" font-size="14.5" fill="#59636e">libopus: 3.99 us</text>

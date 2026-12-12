@@ -3184,45 +3184,6 @@ fun xaBeX64RawMvPeepSelftest(): Any? {
     )
     val rcsMv = xaBeX64RemapCalleeSavedEx(rcsIr, frCs, null, null, null, true)
     val rcsSv = xaBeX64RemapCalleeSavedEx(rcsIr, frCs, null, null, null, null)
-    val ppK63 = xaBeX64PostPeepRaw(
-        listOf(
-            listOf(0L, "xfn_pp_k63"),
-            listOf(4L, 0L, java.math.BigInteger("9223372036854775808")),
-            listOf(28L, 0L, 0L),
-            listOf(5L, "s", 1L),
-            listOf(4L, 0L, 222L),
-            listOf(21L),
-            listOf(0L, 1L),
-            listOf(4L, 0L, 111L),
-            listOf(21L)
-        )
-    )
-    val ppK64 = xaBeX64PostPeepRaw(
-        listOf(
-            listOf(0L, "xfn_pp_k64"),
-            listOf(4L, 0L, java.math.BigInteger("18446744073709551616")),
-            listOf(28L, 0L, 0L),
-            listOf(5L, "e", 1L),
-            listOf(4L, 0L, 222L),
-            listOf(21L),
-            listOf(0L, 1L),
-            listOf(4L, 0L, 111L),
-            listOf(21L)
-        )
-    )
-    val ppPos = xaBeX64PostPeepRaw(
-        listOf(
-            listOf(0L, "xfn_pp_pos"),
-            listOf(4L, 0L, 42L),
-            listOf(28L, 0L, 0L),
-            listOf(5L, "s", 1L),
-            listOf(4L, 0L, 222L),
-            listOf(21L),
-            listOf(0L, 1L),
-            listOf(4L, 0L, 111L),
-            listOf(21L)
-        )
-    )
     val ok = (xaBeX64IrHasExactOpP(lvMv, listOf(4L, 2L, 16L)) != null &&
         xaBeX64IrHasExactOpP(lvMv, listOf(4L, 1L, 24L)) != null &&
         xaBeX64IrHasExactOpP(lvMv, listOf(4L, 8L, 32L)) != null &&
@@ -3230,16 +3191,7 @@ fun xaBeX64RawMvPeepSelftest(): Any? {
         xaBeX64IrHasExactOpP(rcsMv, listOf(3L, 5L, -16L, 3L)) != null &&
         !(xaBeX64IrHasExactOpP(rcsMv, listOf(1L, 8L, 7L)) != null) &&
         !(xaBeX64IrHasExactOpP(rcsSv, listOf(3L, 5L, -16L, 3L)) != null) &&
-        xaBeX64IrHasExactOpP(rcsSv, listOf(1L, 8L, 7L)) != null &&
-        xaBeX64IrHasExactOpP(ppK63, listOf(5L, "s", 1L)) != null &&
-        xaBeX64IrHasExactOpP(ppK64, listOf(5L, "e", 1L)) != null &&
-        !(xaBeX64IrHasExactOpP(ppPos, listOf(5L, "s", 1L)) != null) &&
-        xaBeX64PeepStaticJcc(
-            "e",
-            listOf("test-rr", 0L, 0L),
-            listOf(Pair(0L, java.math.BigInteger("18446744073709551616")))
-        ) == "taken" &&
-        xaBeX64RtFixedArity1("rt_b_sys_random_bytes") == 1L)
+        xaBeX64IrHasExactOpP(rcsSv, listOf(1L, 8L, 7L)) != null)
     if (ok != null) {
         return true
     } else {

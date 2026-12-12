@@ -150,7 +150,7 @@
 
   ;; Skips the code points from byte i that op leaves unchanged (bit is op's quick bit; the Turkic U+0307 removal
   ;; is the caller's): ASCII that does not change and two- and three-byte scalars with the quick bit, inline; four-byte
-  ;; scalars through skip-slow-len. Returns the offset of the first other code point (or of ill-formed bytes), or n.
+  ;; scalars through skip-slow. Returns the offset of the first other code point (or of ill-formed bytes), or n.
   (def- skip-same ((s str) (n i64) (op i64) (tk bool) (bit i64) (i i64)) -> i64
     (if (fx>= i n)
       n
@@ -167,26 +167,25 @@
              (if (and (fx= (fxand c2 192) 128) (u/ok3 b c1) (fx> (fxand (cd/case-qbits (u/cp3 b c1 c2)) bit) 0))
                (skip-same s n op tk bit (fx+ i 3))
                i)))
-          ((fx>= b 240)
-           (let ((k (skip-slow-len s n op i)))
-             (if (fx> k 0) (skip-same s n op tk bit (fx+ i k)) i)))
+          ((fx>= b 240) (skip-slow s n op tk bit i))
           (t i)))))
 
-  ;; Byte length of the four-byte scalar at i when op leaves it unchanged (no special mapping and zero delta), else 0.
-  (def- skip-slow-len ((s str) (n i64) (op i64) (i i64)) -> i64
+  ;; The test of skip-same for a four-byte scalar: unchanged when its record has no special mapping for op and a
+  ;; zero delta.
+  (def- skip-slow ((s str) (n i64) (op i64) (tk bool) (bit i64) (i i64)) -> i64
     (let ((d (u/dec s i n)))
       (if (fx< d 0)
-        0
+        i
         (let ((r (cd/case-rec (fxshr d 3))))
           (cond
-            ((fx= r 0) (fxand d 7))
-            ((and (fx< op 4) (fx> (cd/case-special r) 0)) 0)
+            ((fx= r 0) (skip-same s n op tk bit (fx+ i (fxand d 7))))
+            ((and (fx< op 4) (fx> (cd/case-special r) 0)) i)
             ((fx= 0 (case op
                       (0 (cd/case-lower-delta r))
                       (1 (cd/case-upper-delta r))
                       (else (cd/case-fold-delta r))))
-             (fxand d 7))
-            (t 0))))))
+             (skip-same s n op tk bit (fx+ i (fxand d 7))))
+            (t i))))))
 
   ;; True when op (0 lowercasing, 1 uppercasing or 3 folding) leaves the four-byte scalar at i unchanged: it is
   ;; well-formed and its record has no special mapping and a zero delta for op.
@@ -264,23 +263,22 @@
                                                  (t b)))
                     s (fx+ i 1) e op))))
 
-  ;; True when appending s[copied..i) plus extra bytes stays within the 64 MiB output limit.
-  (def- fits? ((cur-len i64) (copied i64) (i i64) (extra i64)) -> bool
-    (if (fx= copied 0)
-      (fx<= (fx+ i extra) (u/max-bytes))
-      (fx<= (fx+ (fx+ cur-len (fx- i copied)) extra) (u/max-bytes))))
+  ;; Writes the ASCII run s[j..e) mapped under op (long lowercasing runs through the native bytes-ascii-downcase), after
+  ;; the unchanged input s[copied..j), then continues at e.
+  (def- put-ascii ((s str) (n i64) (op i64) (tk bool) (j i64) (e i64) (copied i64) (out !strbuf)) -> (res/Result str str)
+    (cond
+      ((fx= copied 0)
+       (if (fx> e (u/max-bytes))
+         (res/Err (u/limit-error))
+         (ascii-run s n op tk j e (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n 3))) s 0 j))))
+      ((fx> (fx+ (strbuf-len out) (fx- e copied)) (u/max-bytes)) (res/Err (u/limit-error)))
+      (t (ascii-run s n op tk j e (strbuf-push-slice! out s copied j)))))
 
-  ;; Ensures out is sized on first write and appends s[copied..i).
-  (def- push-prefix ((s str) (n i64) (i i64) (copied i64) (out !strbuf)) -> !strbuf
-    (if (fx= copied 0)
-      (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n 3))) s 0 i)
-      (strbuf-push-slice! out s copied i)))
-
-  ;; Appends the mapped ASCII run s[j..e) into out (using native bytes-ascii-downcase on long runs).
-  (def- ascii-run ((s str) (op i64) (j i64) (e i64) (out !strbuf)) -> !strbuf
+  ;; Writes the mapped ASCII run s[j..e) (out already holds everything before j), then continues at e.
+  (def- ascii-run ((s str) (n i64) (op i64) (tk bool) (j i64) (e i64) (out !strbuf)) -> (res/Result str str)
     (if (and (fx>= (fx- e j) 32) (not (fx= op 1)))
-      (strbuf-push-str! out (bytes-ascii-downcase (sub s j e)))
-      (push-ascii out s j e op)))
+      (cloop s n op tk e e (strbuf-push-str! out (bytes-ascii-downcase (sub s j e))))
+      (cloop s n op tk e e (push-ascii out s j e op))))
 
   ;; The two-byte mapping table of op (cd/lower2 for 0, cd/upper2 for 1, cd/fold2 for 3).
   (def- map2-table ((op i64)) -> str
@@ -300,50 +298,61 @@
             (if (fx= (byte tbl p) 35) -1 p))
           -1))))
 
-  ;; End offset of consecutive two-byte mappings starting at byte j (j already matched map2-at).
-  (def- map2-end ((s str) (n i64) (tbl str) (j i64)) -> i64
-    (if (and (fx< j n) (fx>= (map2-at s n tbl j) 0)) (map2-end s n tbl (fx+ j 2)) j))
+  ;; Writes s[copied..j) and the two-byte mapping at offset p of tbl via strbuf-push-u16!, then continues put2-run.
+  (def- put2 ((s str) (n i64) (op i64) (tbl str) (j i64) (p i64) (copied i64) (out !strbuf)) -> (res/Result str str)
+    (let ((u16 (bytes-u16-at tbl p)))
+      (cond
+        ((fx= copied 0)
+         (if (fx> (fx+ j 2) (u/max-bytes))
+           (res/Err (u/limit-error))
+           (put2-run s n op tbl (fx+ j 2)
+             (strbuf-push-u16! (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n 3))) s 0 j) u16))))
+        ((fx> (fx+ (fx+ (strbuf-len out) (fx- j copied)) 2) (u/max-bytes)) (res/Err (u/limit-error)))
+        (t (put2-run s n op tbl (fx+ j 2) (strbuf-push-u16! (strbuf-push-slice! out s copied j) u16))))))
 
-  ;; Appends the pre-checked two-byte mappings for bytes [j..end) using tbl via strbuf-push-u16!.
-  (def- push-map2 ((s str) (n i64) (tbl str) (j i64) (end i64) (out !strbuf)) -> !strbuf
-    (if (fx>= j end)
-      out
-      (push-map2 s n tbl (fx+ j 2) end (strbuf-push-u16! out (bytes-u16-at tbl (map2-at s n tbl j))))))
+  ;; Writes the two-byte mappings of consecutive two-byte sequences from byte j using cached tbl and strbuf-push-u16!.
+  (def- put2-run ((s str) (n i64) (op i64) (tbl str) (j i64) (out !strbuf)) -> (res/Result str str)
+    (let ((p (if (fx< j n) (map2-at s n tbl j) -1)))
+      (cond
+        ((fx< p 0) (cloop s n op nil j j out))
+        ((fx> (fx+ (strbuf-len out) 2) (u/max-bytes)) (res/Err (u/limit-error)))
+        (t (put2-run s n op tbl (fx+ j 2) (strbuf-push-u16! out (bytes-u16-at tbl p)))))))
 
-  ;; Maps s from byte i under op 0, 1, 3 or 4 (self-tail-recursive for O(1) Wasm32 stack); copied is the end of the
-  ;; input already represented in out.
+  ;; Maps s from byte i under op 0, 1, 3 or 4; copied is the end of the input already represented in out. Without
+  ;; Turkic rules, ops 0, 1, 3 and 4 run on text whose ASCII map-case already mapped; otherwise a changed ASCII byte
+  ;; maps the whole ASCII run it starts.
   (def- cloop ((s str) (n i64) (op i64) (tk bool) (i i64) (copied i64) (out !strbuf)) -> (res/Result str str)
     (let* ((fast (and (not tk) (or (fx= op 0) (fx= op 1) (fx= op 3))))
            (j (cond ((not fast) (skip-same s n op tk (op-bit op) i)) ((fx= op 1) (skip-up s n i)) (t (skip-lw s n op i)))))
-      (if (fx>= j n)
-        (finish s n copied out)
-        (let* ((tbl (if fast (map2-table op) ""))
-               (p (if fast (map2-at s n tbl j) -1)))
-          (if (fx>= p 0)
-            (let ((end (map2-end s n tbl (fx+ j 2))))
-              (if (not (fits? (strbuf-len out) copied j (fx- end j)))
-                (res/Err (u/limit-error))
-                (cloop s n op nil end end
-                       (push-map2 s n tbl (fx+ j 2) end
-                         (strbuf-push-u16! (push-prefix s n j copied out) (bytes-u16-at tbl p))))))
-            (let ((d (if (and (fx< (byte s j) 128) (not tk)) -2 (u/dec s j n))))
-              (cond
-                ((fx= d -2)
-                 (let ((e (ascii-end s n j)))
-                   (if (not (fits? (strbuf-len out) copied j (fx- e j)))
-                     (res/Err (u/limit-error))
-                     (cloop s n op tk e e (ascii-run s op j e (push-prefix s n j copied out))))))
-                ((fx< d 0) (res/Err (cat "unicode: invalid UTF-8 at byte " (str j))))
-                (t
-                 (let* ((cp (fxshr d 3))
-                        (k (fx+ j (fxand d 7)))
-                        (code (map-code s n op tk cp j k)))
-                   (cond
-                     ((fx= code -1) (cloop s n op tk k copied out))
-                     ((not (fits? (strbuf-len out) copied j (code-bytes code cp op)))
-                      (res/Err (u/limit-error)))
-                     (t
-                      (cloop s n op tk k k (push-code (push-prefix s n j copied out) code cp op)))))))))))))
+      (cond
+        ((fx>= j n) (finish s n copied out))
+        (fast (let* ((tbl (map2-table op)) (p (map2-at s n tbl j)))
+                (if (fx>= p 0) (put2 s n op tbl j p copied out) (cloop-at s n op nil j copied out))))
+        (t (cloop-at s n op tk j copied out)))))
+
+  ;; The general mapping step of cloop for the code point at byte j < n.
+  (def- cloop-at ((s str) (n i64) (op i64) (tk bool) (j i64) (copied i64) (out !strbuf)) -> (res/Result str str)
+    (let ((d (if (and (fx< (byte s j) 128) (not tk)) -2 (u/dec s j n))))
+      (cond
+        ((fx= d -2) (put-ascii s n op tk j (ascii-end s n j) copied out))
+        ((fx< d 0) (res/Err (cat "unicode: invalid UTF-8 at byte " (str j))))
+        (t (let* ((cp (fxshr d 3)) (k (fx+ j (fxand d 7))) (code (map-code s n op tk cp j k)))
+             (if (fx= code -1)
+               (cloop s n op tk k copied out)
+               (put-code s n op tk j k cp copied out code op)))))))
+
+  ;; Writes the mapping code of the scalar cp at bytes i..j under the effective operation eop, then continues the
+  ;; plain loop at j.
+  (def- put-code ((s str) (n i64) (op i64) (tk bool) (i i64) (j i64) (cp i64) (copied i64) (out !strbuf)
+                  (code i64) (eop i64)) -> (res/Result str str)
+    (let ((extra (code-bytes code cp eop)))
+      (cond
+        ((fx= copied 0)
+         (if (fx> (fx+ i extra) (u/max-bytes))
+           (res/Err (u/limit-error))
+           (cloop s n op tk j j (push-code (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n 3))) s 0 i) code cp eop))))
+        ((fx> (fx+ (fx+ (strbuf-len out) (fx- i copied)) extra) (u/max-bytes)) (res/Err (u/limit-error)))
+        (t (cloop s n op tk j j (push-code (strbuf-push-slice! out s copied i) code cp eop))))))
 
   ;; Ends a mapping: s itself when nothing changed.
   (def- finish ((s str) (n i64) (copied i64) (out !strbuf)) -> (res/Result str str)
@@ -356,39 +365,47 @@
   ;; Titlecasing
   ;; ---------------------------------------------------------------------------
 
-  ;; Titlecases s from byte i (self-tail-recursive for O(1) Wasm32 stack): ws holds word boundaries still ahead and
-  ;; seen whether the current word already had a Cased code point.
-  (def- tloop ((s str) (n i64) (tk bool) (i i64) (copied i64) (ws (list i64)) (seen bool) (out !strbuf)) -> (res/Result str str)
+  ;; Titlecases s from byte i: ws holds the word boundaries still ahead and seen whether the current word already had
+  ;; a Cased code point (the first one maps to titlecase, the rest of the word to lowercase).
+  (def- tloop ((s str) (n i64) (tk bool) (i i64) (copied i64) (ws (list i64)) (seen bool) (out !strbuf))
+               -> (res/Result str str)
     (cond
       ((fx>= i n) (finish s n copied out))
       ((and (pairp ws) (fx= (car ws) i)) (tloop s n tk i copied (cdr ws) nil out))
-      ((and (fx< (byte s i) 128) (not tk))
-       (let* ((b (byte s i))
-              (upper (and (fx>= b 65) (fx<= b 90)))
-              (letter (or upper (and (fx>= b 97) (fx<= b 122))))
-              (m (cond ((not letter) b) (seen (if upper (fx+ b 32) b)) (upper b) (t (fx- b 32)))))
-         (cond
-           ((fx= m b)
-            (tloop s n nil (fx+ i 1) copied ws (or seen letter) out))
-           ((not (fits? (strbuf-len out) copied i 1))
-            (res/Err (u/limit-error)))
-           (t
-            (tloop s n nil (fx+ i 1) (fx+ i 1) ws t (strbuf-push-byte! (push-prefix s n i copied out) m))))))
-      (t
-       (let ((d (u/dec s i n)))
-         (if (fx< d 0)
-           (res/Err (cat "unicode: invalid UTF-8 at byte " (str i)))
-           (let* ((cp (fxshr d 3))
-                  (j (fx+ i (fxand d 7)))
-                  (first (and (not seen) (cased? cp)))
-                  (eop (cond (seen 0) (first 2) (t -1)))
-                  (code (if (fx< eop 0) -1 (map-code s n eop tk cp i j))))
-             (cond
-               ((fx= code -1) (tloop s n tk j copied ws (or seen first) out))
-               ((not (fits? (strbuf-len out) copied i (code-bytes code cp eop)))
-                (res/Err (u/limit-error)))
-               (t
-                (tloop s n tk j j ws (or seen first) (push-code (push-prefix s n i copied out) code cp eop))))))))))
+      ((and (fx< (byte s i) 128) (not tk)) (tascii s n i copied ws seen out (byte s i)))
+      (t (let ((d (u/dec s i n)))
+           (if (fx< d 0)
+             (res/Err (cat "unicode: invalid UTF-8 at byte " (str i)))
+             (let* ((cp (fxshr d 3))
+                    (j (fx+ i (fxand d 7)))
+                    (first (and (not seen) (cased? cp)))
+                    (eop (cond (seen 0) (first 2) (t -1)))
+                    (code (if (fx< eop 0) -1 (map-code s n eop tk cp i j))))
+               (if (fx= code -1)
+                 (tloop s n tk j copied ws (or seen first) out)
+                 (tput s n tk i j cp copied ws (or seen first) out code eop))))))))
+
+  ;; Titlecases the ASCII byte b at i (no Turkic rules): letters are Cased, everything else leaves seen alone.
+  (def- tascii ((s str) (n i64) (i i64) (copied i64) (ws (list i64)) (seen bool) (out !strbuf) (b i64))
+                -> (res/Result str str)
+    (let* ((upper (and (fx>= b 65) (fx<= b 90)))
+           (letter (or upper (and (fx>= b 97) (fx<= b 122))))
+           (m (cond ((not letter) b) (seen (if upper (fx+ b 32) b)) (upper b) (t (fx- b 32)))))
+      (if (fx= m b)
+        (tloop s n nil (fx+ i 1) copied ws (or seen letter) out)
+        (tput s n nil i (fx+ i 1) b copied ws t out m 0))))
+
+  ;; Writes one titlecasing mapping code, then continues the title loop.
+  (def- tput ((s str) (n i64) (tk bool) (i i64) (j i64) (cp i64) (copied i64) (ws (list i64)) (seen bool) (out !strbuf)
+              (code i64) (eop i64)) -> (res/Result str str)
+    (let ((extra (code-bytes code cp eop)))
+      (cond
+        ((fx= copied 0)
+         (if (fx> (fx+ i extra) (u/max-bytes))
+           (res/Err (u/limit-error))
+           (tloop s n tk j j ws seen (push-code (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n 3))) s 0 i) code cp eop))))
+        ((fx> (fx+ (fx+ (strbuf-len out) (fx- i copied)) extra) (u/max-bytes)) (res/Err (u/limit-error)))
+        (t (tloop s n tk j j ws seen (push-code (strbuf-push-slice! out s copied i) code cp eop))))))
 
   ;; s lowercased (op 0), uppercased (1), fully case folded (3) or simply case folded (4); Err for ill-formed UTF-8
   ;; or a result over 64 MiB. Without Turkic rules, skips strbuf allocation when no non-ASCII code point changes.
@@ -403,7 +420,12 @@
                    (j (cond ((not fast) (skip-same d n op nil (op-bit op) 0))
                             ((fx= op 1) (skip-up d n 0))
                             (t (skip-lw d n op 0)))))
-              (if (fx>= j n) (res/Ok d) (cloop d n op nil j 0 (strbuf-new 0)))))))))
+              (cond
+                ((fx>= j n) (res/Ok d))
+                (fast
+                 (let* ((tbl (map2-table op)) (p (map2-at d n tbl j)))
+                   (if (fx>= p 0) (put2 d n op tbl j p 0 (strbuf-new 0)) (cloop-at d n op nil j 0 (strbuf-new 0)))))
+                (t (cloop-at d n op nil j 0 (strbuf-new 0))))))))))
 
   ;; s titlecased per UAX #29 word: the first Cased code point of each word to titlecase, the rest to lowercase.
   (def title-case ((s str) (tk bool)) -> (res/Result str str)

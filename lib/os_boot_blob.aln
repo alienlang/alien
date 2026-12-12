@@ -19,23 +19,25 @@
   (struct BlobState
     (cid str) (chunk i64) (size i64) (fed i64) (levels (list (list str))))
 
-  ;; The 14-byte leaf prefix `"AOSB1\x00" || u64_le(clen)`.
-  (def- leaf-hdr ((clen i64)) -> str
-    (let* (((sb !strbuf) (strbuf-new 14))
+  ;; The CID of one leaf chunk (single !strbuf allocation, zero intermediate cat copies).
+  (def bpk-blob-leaf ((chunk str)) -> str
+    (let* ((clen (len chunk))
+           ((sb !strbuf) (strbuf-new (fx+ 14 clen)))
            ((sb !strbuf) (strbuf-push-str! sb "AOSB1"))
            ((sb !strbuf) (strbuf-push-byte! sb 0))
-           ((sb !strbuf) (strbuf-push-u64! sb clen)))
-      (strbuf-to-str sb)))
+           ((sb !strbuf) (strbuf-push-u64! sb clen))
+           ((sb !strbuf) (strbuf-push-str! sb chunk)))
+      (sha256 (strbuf-to-str sb))))
 
-  ;; The CID of one leaf chunk (zero-copy streaming SHA-256 over 14 B prefix || chunk).
-  (def bpk-blob-leaf ((chunk str)) -> str
-    (let ((clen (len chunk)))
-      (bytes-sha256-slice (leaf-hdr clen) chunk 0 clen)))
-
-  ;; The CID of one leaf slice data[off..end) with zero payload copy via bytes-sha256-slice.
+  ;; The CID of one leaf slice data[off..end) without allocating an intermediate substring.
   (def- leaf-slice-cid ((data str) (off i64) (end i64)) -> str
-    (let ((clen (fx- end off)))
-      (bytes-sha256-slice (leaf-hdr clen) data off clen)))
+    (let* ((clen (fx- end off))
+           ((sb !strbuf) (strbuf-new (fx+ 14 clen)))
+           ((sb !strbuf) (strbuf-push-str! sb "AOSB1"))
+           ((sb !strbuf) (strbuf-push-byte! sb 0))
+           ((sb !strbuf) (strbuf-push-u64! sb clen))
+           ((sb !strbuf) (strbuf-push-slice! sb data off end)))
+      (sha256 (strbuf-to-str sb))))
 
   ;; Append every child CID into !strbuf without intermediate string concatenations.
   (def- push-cids ((xs (list str)) (sb !strbuf)) -> !strbuf
@@ -51,14 +53,12 @@
            ((sb !strbuf) (push-cids children sb)))
       (sha256 (strbuf-to-str sb))))
 
-  ;; Fast single-node Merkle CID for 2..64 chunks: reuses prebuilt full-chunk prefix and zero-copy bytes-sha256-slice.
-  (def- flat-leaves-node ((data str) (dlen i64) (off i64) (cs i64) (hdr-full str) (sb !strbuf)) -> str
+  ;; Fast single-node Merkle CID for 2..64 chunks: pushes leaf CIDs straight into one !strbuf with zero list/struct allocs.
+  (def- flat-leaves-node ((data str) (dlen i64) (off i64) (cs i64) (sb !strbuf)) -> str
     (if (fx>= off dlen)
         (sha256 (strbuf-to-str sb))
-      (let* ((end (if (fx> (fx+ off cs) dlen) dlen (fx+ off cs)))
-             (clen (fx- end off))
-             (cid (bytes-sha256-slice (if (fx= clen cs) hdr-full (leaf-hdr clen)) data off clen)))
-        (flat-leaves-node data dlen end cs hdr-full (strbuf-push-str! sb cid)))))
+      (let ((end (if (fx> (fx+ off cs) dlen) dlen (fx+ off cs))))
+        (flat-leaves-node data dlen end cs (strbuf-push-str! sb (leaf-slice-cid data off end))))))
 
   ;; The CID of a whole in-memory blob ("" for an invalid chunk size).
   (def bpk-blob-cid ((data str) (chunk i64)) -> str
@@ -68,12 +68,11 @@
         ((fx<= dlen chunk) (bpk-blob-leaf data))
         ((fx<= dlen (fxshl chunk 6))
          (let* ((k (fx/ (fx+ dlen (fx- chunk 1)) chunk))
-                (hdr-full (leaf-hdr chunk))
                 ((sb !strbuf) (strbuf-new (fx+ 10 (fxshl k 5))))
                 ((sb !strbuf) (strbuf-push-str! sb "AOSB1"))
                 ((sb !strbuf) (strbuf-push-byte! sb 1))
                 ((sb !strbuf) (strbuf-push-u32! sb k)))
-           (flat-leaves-node data dlen 0 chunk hdr-full sb)))
+           (flat-leaves-node data dlen 0 chunk sb)))
         (t (let ((st (feed-all (bpk-blob-new "" chunk dlen) data 0)))
              (if (res/ok-p st) (root-of (res/ok-val st)) ""))))))
 

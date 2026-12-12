@@ -1729,7 +1729,6 @@ export function xrtCompilerModules(): unknown {
     "src/xa_air_opt_loop_slp.aln",
     "src/xa_air_opt_loop_bw.aln",
     "src/xa_air_opt_kb.aln",
-    "src/xa_air_opt_airl_c.aln",
     "src/xa_air_opt_airl_b.aln",
     "src/xa_air_opt_pwf.aln",
     "src/xa_air_opt_selftest.aln",
@@ -2839,7 +2838,6 @@ export function xrtMtMlJobs(cfg: unknown): unknown {
     xrtCmdJob("p6-wasm-exact-liveness-size", "", xrtAlnScript(repo, "tests/multi_target/p6_wasm_exact_liveness_size_test.aln", null), env, wd, 120n),
     xrtCmdJob("p7-wasm-loadx-memlim", "", xrtAlnScript(repo, "tests/multi_target/p7_wasm_loadx_memlim_test.aln", null), env, wd, 120n),
     xrtCmdJob("wasm32-rt-diet", "", xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", null), env, wd, 180n),
-    xrtCmdJob("wasm32-codegen-opt", "", xrtAlnScript(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", null), env, wd, 180n),
     xrtCmdJob("wasm32-simd-2x128", "", xrtAlnScript(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", null), env, wd, 300n),
     xrtCmdJob("native-elf-diet", "", xrtAlnScript(repo, "tests/multi_target/native_elf_diet_test.aln", null), env, wd, 180n),
     xrtCmdJob("wasm32-serial-par-r6", "", xrtAlnScript(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", null), env, wd, 180n),
@@ -2847,7 +2845,6 @@ export function xrtMtMlJobs(cfg: unknown): unknown {
     xrtCmdJob("w13a-csp-targets", "", xrtAlnScript(repo, "tests/multi_target/w13a_csp_targets_test.aln", null), env, wd, 300n),
     xrtCmdJob("a64-neon-autovec", "", xrtAlnScript(repo, "tests/multi_target/a64_neon_autovec_test.aln", null), env, wd, 300n),
     xrtCmdJob("a64-scalar-codegen", "", xrtAlnScript(repo, "tests/multi_target/a64_scalar_codegen_test.aln", null), env, wd, 300n),
-    xrtCmdJob("a64-branch-mulovf-pairing", "", xrtAlnScript(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", null), env, wd, 300n),
     xrtCmdJob("r1-u8-vec-word-copy-fill", "", xrtAlnScript(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", null), env, wd, 180n),
     xrtCmdJob("gc-los-nonmoving", "", xrtAlnScript(repo, "tests/multi_target/gc_los_nonmoving_test.aln", null), env, wd, 180n),
     xrtCmdJob("rt-hamt-str-perf", "", xrtAlnScript(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", null), env, wd, 180n),
@@ -2859,8 +2856,7 @@ export function xrtMtMlJobs(cfg: unknown): unknown {
     xrtCmdJob("p7-leaf-export-parity", "", xrtAlnScript(repo, "tests/multi_target/p7_leaf_export_parity_test.aln", null), env, wd, 180n),
     xrtCmdJob("export-c-zerocopy-cstr", "", xrtAlnScript(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", null), env, wd, 180n),
     xrtCmdJob("alien-s-freestanding-core", "", xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_core_test.aln", null), env, wd, 180n),
-    xrtCmdJob("alien-s-freestanding-e2e", "", xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", null), env, wd, 180n),
-    xrtCmdJob("lib-cold-attach-syscall", "", xrtAlnScript(repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", null), env, wd, 180n)
+    xrtCmdJob("alien-s-freestanding-e2e", "", xrtAlnScript(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", null), env, wd, 180n)
   ];
 }
 
@@ -3159,13 +3155,6 @@ function xrtWave1CoreTailJobs(repo: unknown, needCd: unknown, envS: unknown): un
       xrtAlnScript(repo, "tests/multi_target/m8_xao_wasm_stack_warn_test.aln", null),
       envS
     ]),
-    xrtMkJob(sym("temp-cmd"), "cache-conc-elf-parity", "", [
-      repo,
-      needCd,
-      "ccelf",
-      xrtAlnScript(repo, "tests/multi_target/cache_concurrency_elf_parity_test.aln", null),
-      envS
-    ]),
     xrtMkJob(sym("temp-cmd"), "p9-a64-lib-simd-ffi", "", [
       repo,
       needCd,
@@ -3234,13 +3223,6 @@ function xrtWave1CoreTailJobs(repo: unknown, needCd: unknown, envS: unknown): un
       needCd,
       "o1mvleaf",
       xrtAlnScript(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", null),
-      envS
-    ]),
-    xrtMkJob(sym("temp-cmd"), "ra-coalesce-loop-spills", "", [
-      repo,
-      needCd,
-      "racoal",
-      xrtAlnScript(repo, "tests/multi_target/ra_coalesce_loop_spills_test.aln", null),
       envS
     ])
   ];

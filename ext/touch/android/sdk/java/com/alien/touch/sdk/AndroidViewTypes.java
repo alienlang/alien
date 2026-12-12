@@ -54,10 +54,6 @@ final class AndroidViewTypes {
     static final int DIRTY_IMAGE_TINT = 1 << 16;
     static final int DIRTY_IMAGE_DRAWABLE = 1 << 17;
 
-    static final int BG_MODE_NONE = 0;
-    static final int BG_MODE_SOLID = 1;
-    static final int BG_MODE_GRADIENT = 2;
-
     interface ScrollHost {
         int pxToQ4(int px);
         AlienViewBackend.ScrollListener scrollListener();
@@ -351,12 +347,10 @@ final class AndroidViewTypes {
         int fgColorArgb;
         boolean hasImageFit;
         float appliedClipRadius;
-        int appliedBgMode;
         int appliedBgColor;
         float appliedBgRadius;
         int appliedBorderW;
         int appliedBorderColor;
-        boolean bgDirty;
 
         NodeRecord(View view, int kind) {
             reset(view, kind);
@@ -444,12 +438,10 @@ final class AndroidViewTypes {
             fgColorArgb = 0;
             hasImageFit = false;
             appliedClipRadius = -1f;
-            appliedBgMode = BG_MODE_NONE;
             appliedBgColor = 0;
             appliedBgRadius = -1f;
             appliedBorderW = -1;
             appliedBorderColor = 0;
-            bgDirty = false;
         }
     }
 
@@ -567,30 +559,20 @@ final class AndroidViewTypes {
         }
     }
 
-    /** Buttons keep their original theme defaults while deduplicating hot prop writes. */
+    /** Buttons keep their original theme defaults instead of becoming unstyled after one use. */
     static final class PooledButton extends Button {
         final Drawable defaultBackground;
         final ColorStateList defaultColors;
         final Typeface defaultTypeface;
-        final int defaultFontStyle;
         final int defaultMaxLines;
         final int defaultMaxHeight;
         final boolean defaultClickable;
         final float defaultElevation;
         final float defaultTranslationZ;
-        private int fontSizeQ4;
-        private float appliedScaledDensity;
-        private boolean hasExplicitColor;
-        private int fgColorArgb;
-        private int fontStyle;
-        private int maxLines;
-        private int gravity;
         private boolean fontStyleDirty;
 
         PooledButton(Context context) {
             super(context);
-            /* Disable theme StateListAnimator once at construction to avoid per-touch/recycle animator churn. */
-            setStateListAnimator(null);
             setAllCaps(false);
             setPadding(0, 0, 0, 0);
             setMinWidth(0);
@@ -602,12 +584,8 @@ final class AndroidViewTypes {
             defaultBackground = getBackground();
             defaultColors = getTextColors();
             defaultTypeface = getTypeface();
-            defaultFontStyle = defaultTypeface == null
-                ? Typeface.NORMAL : (defaultTypeface == Typeface.DEFAULT_BOLD ? Typeface.BOLD : -1);
-            fontStyle = defaultFontStyle;
-            defaultMaxLines = maxLines = getMaxLines();
+            defaultMaxLines = getMaxLines();
             defaultMaxHeight = getMaxHeight();
-            gravity = Gravity.CENTER;
             defaultClickable = isClickable();
             defaultElevation = getElevation();
             defaultTranslationZ = getTranslationZ();
@@ -622,58 +600,25 @@ final class AndroidViewTypes {
             setText(next);
         }
 
-        void applySize(int sizeQ4, float scaledDensity) {
-            if (fontSizeQ4 == sizeQ4 && appliedScaledDensity == scaledDensity) return;
-            setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(sizeQ4, scaledDensity));
-            fontSizeQ4 = sizeQ4;
-            appliedScaledDensity = scaledDensity;
-        }
-
-        void applyColor(int argb) {
-            if (hasExplicitColor && fgColorArgb == argb) return;
-            setTextColor(argb);
-            hasExplicitColor = true;
-            fgColorArgb = argb;
-        }
-
         void applyWeight(int style) {
-            if (fontStyle == style) return;
             setTypeface(null, style);
-            fontStyle = style;
-            fontStyleDirty = (style != defaultFontStyle);
-        }
-
-        void applyMaxLines(int lines) {
-            if (maxLines == lines) return;
-            setMaxLines(lines);
-            maxLines = lines;
-        }
-
-        void applyGravity(int nextGravity) {
-            if (gravity == nextGravity) return;
-            setGravity(nextGravity);
-            gravity = nextGravity;
+            fontStyleDirty = true;
         }
 
         void resetText() {
             if (length() != 0) setText("");
-            if (hasExplicitColor || getTextColors() != defaultColors) {
-                setTextColor(defaultColors);
-                hasExplicitColor = false;
-            }
-            if (fontStyleDirty || fontStyle != defaultFontStyle || getTypeface() != defaultTypeface) {
+            if (getTextColors() != defaultColors) setTextColor(defaultColors);
+            if (fontStyleDirty || getTypeface() != defaultTypeface) {
                 // Clear TextView's synthetic bold/italic paint flags before restoring theme face.
                 setTypeface(null, Typeface.NORMAL);
                 if (defaultTypeface != null) setTypeface(defaultTypeface);
-                fontStyle = defaultFontStyle;
                 fontStyleDirty = false;
             }
-            if (maxLines != defaultMaxLines) {
+            if (getMaxLines() != defaultMaxLines) {
                 if (defaultMaxLines < 0) setMaxHeight(defaultMaxHeight);
                 else setMaxLines(defaultMaxLines);
-                maxLines = defaultMaxLines;
             }
-            applyGravity(Gravity.CENTER);
+            if (getGravity() != Gravity.CENTER) setGravity(Gravity.CENTER);
         }
     }
 
@@ -714,29 +659,18 @@ final class AndroidViewTypes {
     }
 
     /** Reset only backend-owned mutations; the view is already detached and its callbacks retired. */
-    static void resetPooledView(NodeRecord rec, ViewPool pool) {
+    static void resetPooledView(NodeRecord rec) {
         View v = rec.view;
         int flags = rec.dirtyFlags;
         PooledButton b = (v instanceof PooledButton) ? (PooledButton) v : null;
         if ((flags & DIRTY_TAP) != 0) v.setClickable(b != null && b.defaultClickable);
-        GradientDrawable oldBg = rec.bgDrawable;
-        rec.bgDrawable = null;
         if ((flags & DIRTY_BACKGROUND) != 0) {
             v.setBackground(b != null ? b.defaultBackground : null);
             if (b != null) b.setPadding(0, 0, 0, 0);
-        } else if (oldBg != null) {
-            v.setBackground(b != null ? b.defaultBackground : null);
-        }
-        if (oldBg != null && pool != null) {
-            pool.recycleBgDrawable(oldBg);
         }
         if ((flags & DIRTY_OUTLINE) != 0) {
-            ViewOutlineProvider oldOutline = v.getOutlineProvider();
             v.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
             v.setClipToOutline(false);
-            if (pool != null && oldOutline instanceof RoundRectOutlineProvider) {
-                pool.recycleOutlineProvider((RoundRectOutlineProvider) oldOutline);
-            }
         }
         if ((flags & DIRTY_GROUP_CLIP) != 0) {
             ((ViewGroup) v).setClipChildren(false);
@@ -821,10 +755,9 @@ final class AndroidViewTypes {
             || "chrome:action_btn".equals(role);
     }
 
-    /** Bounded per-backend pools for recycled Android views, drawables, outlines, and NodeRecords. */
+    /** Bounded per-backend pools for recycled Android views and NodeRecords. */
     static final class ViewPool {
         private static final int MAX_VIEW_POOL = 96;
-        private static final int MAX_BG_DRAWABLE_POOL = 128;
         private final NodeRecord[] recordPool = new NodeRecord[256];
         private int recordPoolCount;
         private final PooledTextView[] textViewPool = new PooledTextView[MAX_VIEW_POOL];
@@ -837,64 +770,6 @@ final class AndroidViewTypes {
         private int buttonPoolCount;
         private final View[] spacerPool = new View[32];
         private int spacerPoolCount;
-        private final GradientDrawable[] bgDrawablePool = new GradientDrawable[MAX_BG_DRAWABLE_POOL];
-        private int bgDrawablePoolCount;
-        private final RoundRectOutlineProvider[] outlinePool = new RoundRectOutlineProvider[MAX_VIEW_POOL];
-        private int outlinePoolCount;
-
-        GradientDrawable obtainBgDrawable() {
-            if (bgDrawablePoolCount > 0) {
-                GradientDrawable d = bgDrawablePool[--bgDrawablePoolCount];
-                bgDrawablePool[bgDrawablePoolCount] = null;
-                return d;
-            }
-            return new GradientDrawable();
-        }
-
-        void recycleBgDrawable(GradientDrawable d) {
-            if (d == null || bgDrawablePoolCount >= bgDrawablePool.length) return;
-            d.setCallback(null);
-            d.setTintList(null);
-            d.setColorFilter(null);
-            d.setAlpha(255);
-            bgDrawablePool[bgDrawablePoolCount++] = d;
-        }
-
-        RoundRectOutlineProvider obtainOutlineProvider(float radius) {
-            if (outlinePoolCount > 0) {
-                RoundRectOutlineProvider p = outlinePool[--outlinePoolCount];
-                outlinePool[outlinePoolCount] = null;
-                p.radius = radius;
-                return p;
-            }
-            return new RoundRectOutlineProvider(radius);
-        }
-
-        void recycleOutlineProvider(RoundRectOutlineProvider p) {
-            if (p == null || outlinePoolCount >= outlinePool.length) return;
-            p.radius = 0f;
-            outlinePool[outlinePoolCount++] = p;
-        }
-
-        /** Detach and recycle GradientDrawable/RoundRectOutlineProvider for views not returned to a view pool. */
-        void releaseUnpooledDecorations(NodeRecord rec) {
-            View v = rec.view;
-            if (v == null) return;
-            GradientDrawable oldBg = rec.bgDrawable;
-            if (oldBg != null) {
-                rec.bgDrawable = null;
-                v.setBackground(null);
-                recycleBgDrawable(oldBg);
-            }
-            if ((rec.dirtyFlags & DIRTY_OUTLINE) != 0) {
-                ViewOutlineProvider oldOutline = v.getOutlineProvider();
-                v.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
-                v.setClipToOutline(false);
-                if (oldOutline instanceof RoundRectOutlineProvider) {
-                    recycleOutlineProvider((RoundRectOutlineProvider) oldOutline);
-                }
-            }
-        }
 
         PooledTextView obtainTextView(Context context, int defaultFontSizeQ4, float scaledDensity) {
             PooledTextView tv;
@@ -908,13 +783,12 @@ final class AndroidViewTypes {
             return tv;
         }
 
-        boolean recycleTextView(NodeRecord rec) {
-            if (textViewPoolCount >= textViewPool.length) return false;
+        void recycleTextView(NodeRecord rec) {
+            if (textViewPoolCount >= textViewPool.length) return;
             PooledTextView tv = (PooledTextView) rec.view;
-            resetPooledView(rec, this);
+            resetPooledView(rec);
             tv.resetText();
             textViewPool[textViewPoolCount++] = tv;
-            return true;
         }
 
         AlienLayoutViewGroup obtainLayoutGroup(Context context) {
@@ -926,13 +800,12 @@ final class AndroidViewTypes {
             return new AlienLayoutViewGroup(context);
         }
 
-        boolean recycleLayoutGroup(NodeRecord rec) {
+        void recycleLayoutGroup(NodeRecord rec) {
             AlienLayoutViewGroup vg = (AlienLayoutViewGroup) rec.view;
-            if (boxPoolCount >= boxPool.length || vg.getChildCount() != 0) return false;
-            resetPooledView(rec, this);
+            if (boxPoolCount >= boxPool.length || vg.getChildCount() != 0) return;
+            resetPooledView(rec);
             vg.resetSurfaceBoundsForPool();
             boxPool[boxPoolCount++] = vg;
-            return true;
         }
 
         ImageView obtainImageView(Context context) {
@@ -946,10 +819,10 @@ final class AndroidViewTypes {
             return iv;
         }
 
-        boolean recycleImageView(NodeRecord rec) {
-            if (imagePoolCount >= imagePool.length) return false;
+        void recycleImageView(NodeRecord rec) {
+            if (imagePoolCount >= imagePool.length) return;
             ImageView iv = (ImageView) rec.view;
-            resetPooledView(rec, this);
+            resetPooledView(rec);
             /* Always clear imageTintList & colorFilter because tintM3Children may tint child ImageViews
              * without toggling the child's own DIRTY_IMAGE_TINT flag. */
             if ((rec.dirtyFlags & DIRTY_IMAGE_TINT) != 0 || iv.getImageTintList() != null) {
@@ -960,10 +833,9 @@ final class AndroidViewTypes {
                 iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
             }
             imagePool[imagePoolCount++] = iv;
-            return true;
         }
 
-        PooledButton obtainButton(Context context, int defaultFontSizeQ4, float scaledDensity) {
+        PooledButton obtainButton(Context context, float defaultSizePx) {
             PooledButton b;
             if (buttonPoolCount > 0) {
                 b = buttonPool[--buttonPoolCount];
@@ -971,17 +843,16 @@ final class AndroidViewTypes {
             } else {
                 b = new PooledButton(context);
             }
-            b.applySize(defaultFontSizeQ4, scaledDensity);
+            if (b.getTextSize() != defaultSizePx) b.setTextSize(TypedValue.COMPLEX_UNIT_PX, defaultSizePx);
             return b;
         }
 
-        boolean recycleButton(NodeRecord rec) {
-            if (buttonPoolCount >= buttonPool.length) return false;
+        void recycleButton(NodeRecord rec) {
+            if (buttonPoolCount >= buttonPool.length) return;
             PooledButton b = (PooledButton) rec.view;
-            resetPooledView(rec, this);
+            resetPooledView(rec);
             b.resetText();
             buttonPool[buttonPoolCount++] = b;
-            return true;
         }
 
         View obtainSpacerView(Context context) {
@@ -993,11 +864,10 @@ final class AndroidViewTypes {
             return new View(context);
         }
 
-        boolean recycleSpacerView(NodeRecord rec) {
-            if (spacerPoolCount >= spacerPool.length) return false;
-            resetPooledView(rec, this);
+        void recycleSpacerView(NodeRecord rec) {
+            if (spacerPoolCount >= spacerPool.length) return;
+            resetPooledView(rec);
             spacerPool[spacerPoolCount++] = rec.view;
-            return true;
         }
 
         NodeRecord obtainRecord(View view, int kind) {
@@ -1024,8 +894,6 @@ final class AndroidViewTypes {
             buttonPoolCount = trimArrayHalf(buttonPool, buttonPoolCount);
             spacerPoolCount = trimArrayHalf(spacerPool, spacerPoolCount);
             recordPoolCount = trimArrayHalf(recordPool, recordPoolCount);
-            bgDrawablePoolCount = trimArrayHalf(bgDrawablePool, bgDrawablePoolCount);
-            outlinePoolCount = trimArrayHalf(outlinePool, outlinePoolCount);
         }
 
         private static int trimArrayHalf(Object[] arr, int count) {
@@ -1038,8 +906,7 @@ final class AndroidViewTypes {
 
         int totalPooledCount() {
             return textViewPoolCount + boxPoolCount + imagePoolCount
-                + buttonPoolCount + spacerPoolCount + recordPoolCount
-                + bgDrawablePoolCount + outlinePoolCount;
+                + buttonPoolCount + spacerPoolCount + recordPoolCount;
         }
 
         void clear() {
@@ -1055,10 +922,6 @@ final class AndroidViewTypes {
             spacerPoolCount = 0;
             java.util.Arrays.fill(recordPool, 0, recordPoolCount, null);
             recordPoolCount = 0;
-            java.util.Arrays.fill(bgDrawablePool, 0, bgDrawablePoolCount, null);
-            bgDrawablePoolCount = 0;
-            java.util.Arrays.fill(outlinePool, 0, outlinePoolCount, null);
-            outlinePoolCount = 0;
         }
     }
 }

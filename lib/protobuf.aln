@@ -264,35 +264,31 @@
       (let ((u (pb-f64-bits x)))
         (f64bits->f32bits (pbu64-hi u) (pbu64-lo u)))))
 
-  ;; Decodes one raw tag (n, wt) at payload offset q, returning (values acc next-p next-budget) with next-p < 0 on error.
-  (def- raw-tag-one ((s str) (n i64) (wt i64) (q i64) (end i64) (budget i64) (groups bool)
-                     (maxd i64) (acc (list PbField))) -> (values (list PbField) i64 i64)
+  ;; Dispatches one decoded raw tag (n, wt) at payload offset q inside raw-loop.
+  (def- raw-tag-dispatch ((s str) (n i64) (wt i64) (q i64) (end i64) (budget i64) (groups bool)
+                          (maxd i64) (acc (list PbField))) -> (values (list PbField) i64)
     (cond
-      ((fx= wt 4) (values acc -10 budget))
-      ((fx> wt 5) (values acc -9 budget))
-      ((fx< budget 1) (values acc -7 budget))
+      ((fx= wt 4) (values acc -10))
+      ((fx> wt 5) (values acc -9))
+      ((fx< budget 1) (values acc -7))
       ((fx= wt 3)
        (if groups
          (bind ((q2 i64) (b2 i64)) (skip-group s q end n 1 maxd (fx- budget 1))
-           (values acc q2 b2))
-         (values acc -11 budget)))
+           (if (fx< q2 0) (values acc q2) (raw-loop s q2 end b2 groups maxd acc)))
+         (values acc -11)))
       (t (bind ((w PbWire) (q2 i64)) (rd-wire s q end wt)
-           (if (fx< q2 0) (values acc q2 budget) (values (cons (make-pbfield n w) acc) q2 (fx- budget 1)))))))
-  ;; Parses raw records into a reversed accumulator (direct self-tail-recursive for O(1) Wasm32 stack).
+           (if (fx< q2 0) (values acc q2)
+             (raw-loop s q2 end (fx- budget 1) groups maxd (cons (make-pbfield n w) acc)))))))
+  ;; Parses raw records into a reversed accumulator (inline 1-byte tag fast path) and returns 0 or error code.
   (def- raw-loop ((s str) (p i64) (end i64) (budget i64) (groups bool) (maxd i64) (acc (list PbField)))
       -> (values (list PbField) i64)
     (if (fx>= p end)
       (values acc 0)
       (let ((tb (byte s p)))
         (if (and (fx>= tb 8) (fx< tb 128))
-          (bind ((acc2 (list PbField)) (q2 i64) (b2 i64))
-                (raw-tag-one s (fxshr tb 3) (fxand tb 7) (fx+ p 1) end budget groups maxd acc)
-            (if (fx< q2 0) (values acc2 q2) (raw-loop s q2 end b2 groups maxd acc2)))
+          (raw-tag-dispatch s (fxshr tb 3) (fxand tb 7) (fx+ p 1) end budget groups maxd acc)
           (bind ((n i64) (wt i64) (q i64)) (rd-tag s p end)
-            (if (fx< q 0)
-              (values acc q)
-              (bind ((acc2 (list PbField)) (q2 i64) (b2 i64)) (raw-tag-one s n wt q end budget groups maxd acc)
-                (if (fx< q2 0) (values acc2 q2) (raw-loop s q2 end b2 groups maxd acc2)))))))))
+            (if (fx< q 0) (values acc q) (raw-tag-dispatch s n wt q end budget groups maxd acc)))))))
 
   ;; Parses a message into its raw records under opts (max-bytes, max-fields, group policy).
   (def pb-parse-fields-opts ((s str) (o PbOpts)) -> (res/Result (list PbField) str)
@@ -835,58 +831,53 @@
         ((fx= wt (kind-wire kind)) t)
         (t (and (fx= lab 2) (fx= wt 2) (packable? kind))))))
 
-  ;; Decodes one tag (n, wt) at payload offset q, returning (values msg next-p next-budget err) with next-p < 0 on error.
-  (def- dec-tag-one ((cx DecCx) (md PbMsgDef) (s str) (n i64) (wt i64) (q i64) (end i64)
-                     (depth i64) (budget i64) (msg PbMsg)) -> (values PbMsg i64 i64 str)
+  ;; Dispatches one decoded tag (n, wt) at payload offset q inside dec-loop.
+  (def- dec-tag-dispatch ((cx DecCx) (md PbMsgDef) (s str) (n i64) (wt i64) (q i64) (end i64)
+                          (depth i64) (budget i64) (msg PbMsg)) -> DecR
     (cond
-      ((fx= wt 4) (values msg -1 budget (code-msg -10)))
-      ((fx> wt 5) (values msg -1 budget (code-msg -9)))
-      ((fx< budget 1) (values msg -1 budget (code-msg -7)))
+      ((fx= wt 4) (DecErr (code-msg -10)))
+      ((fx> wt 5) (DecErr (code-msg -9)))
+      ((fx< budget 1) (DecErr (code-msg -7)))
       ((fx= wt 3)
        (if (and (deccx-groups cx) (not (deccx-reject cx)))
          (bind ((q2 i64) (b2 i64)) (skip-group s q end n (fx+ depth 1) (deccx-maxd cx) (fx- budget 1))
-           (if (fx< q2 0) (values msg -1 b2 (code-msg q2)) (values msg q2 b2 "")))
-         (values msg -1 budget (code-msg -11))))
+           (if (fx< q2 0) (DecErr (code-msg q2)) (dec-loop cx md s q2 end depth b2 msg)))
+         (DecErr (code-msg -11))))
       (t (let ((fd (field-at md n)))
            (cond
-             ((null fd) (dec-unknown cx md s q end (fx- budget 1) msg n wt))
+             ((null fd) (dec-unknown cx md s q end depth (fx- budget 1) msg n wt))
              ((wire-ok? fd wt) (dec-known cx md fd s q end depth (fx- budget 1) msg wt))
-             (t (dec-unknown cx md s q end (fx- budget 1) msg n wt)))))))
+             (t (dec-unknown cx md s q end depth (fx- budget 1) msg n wt)))))))
 
-  ;; Record loop of one message (direct self-tail-recursive for O(1) Wasm32 stack across flat messages).
+  ;; Record loop of one message: decodes records of s[p, end) into msg with inline 1-byte tag fast path.
   (def- dec-loop ((cx DecCx) (md PbMsgDef) (s str) (p i64) (end i64) (depth i64) (budget i64) (msg PbMsg)) -> DecR
     (if (fx>= p end)
       (DecOk msg budget)
       (let ((tb (byte s p)))
         (if (and (fx>= tb 8) (fx< tb 128))
-          (bind ((m2 PbMsg) (q2 i64) (b2 i64) (err str))
-                (dec-tag-one cx md s (fxshr tb 3) (fxand tb 7) (fx+ p 1) end depth budget msg)
-            (if (fx< q2 0) (DecErr err) (dec-loop cx md s q2 end depth b2 m2)))
+          (dec-tag-dispatch cx md s (fxshr tb 3) (fxand tb 7) (fx+ p 1) end depth budget msg)
           (bind ((n i64) (wt i64) (q i64)) (rd-tag s p end)
-            (if (fx< q 0)
-              (DecErr (code-msg q))
-              (bind ((m2 PbMsg) (q2 i64) (b2 i64) (err str)) (dec-tag-one cx md s n wt q end depth budget msg)
-                (if (fx< q2 0) (DecErr err) (dec-loop cx md s q2 end depth b2 m2)))))))))
+            (if (fx< q 0) (DecErr (code-msg q)) (dec-tag-dispatch cx md s n wt q end depth budget msg)))))))
 
   ;; Preserves (or rejects) an unknown record or a known field with a mismatched wire type.
-  (def- dec-unknown ((cx DecCx) (md PbMsgDef) (s str) (p i64) (end i64) (budget i64) (msg PbMsg)
-                     (n i64) (wt i64)) -> (values PbMsg i64 i64 str)
+  (def- dec-unknown ((cx DecCx) (md PbMsgDef) (s str) (p i64) (end i64) (depth i64) (budget i64) (msg PbMsg)
+                     (n i64) (wt i64)) -> DecR
     (if (deccx-reject cx)
-      (values msg -1 budget (cat "protobuf: unknown field " (str n) " (wire type " (str wt) ") in " (clip (pbmsgdef-name md))))
+      (DecErr (cat "protobuf: unknown field " (str n) " (wire type " (str wt) ") in " (clip (pbmsgdef-name md))))
       (bind ((w PbWire) (q i64)) (rd-wire s p end wt)
-        (if (fx< q 0) (values msg -1 budget (code-msg q)) (values (add-unknown msg (make-pbfield n w)) q budget "")))))
+        (if (fx< q 0) (DecErr (code-msg q)) (dec-loop cx md s q end depth budget (add-unknown msg (make-pbfield n w)))))))
 
-  ;; Decodes one known field record (wire type already accepted), returning (values msg next-p next-budget err).
+  ;; Decodes one known field record (wire type already accepted) and continues the record loop.
   (def- dec-known ((cx DecCx) (md PbMsgDef) (fd PbFieldDef) (s str) (p i64) (end i64) (depth i64) (budget i64)
-                   (msg PbMsg) (wt i64)) -> (values PbMsg i64 i64 str)
+                   (msg PbMsg) (wt i64)) -> DecR
     (let ((lab (pbfielddef-label fd))
           (kind (pbfielddef-kind fd)))
       (cond
-        ((fx= lab 3) (dec-map-field cx fd s p end depth budget msg))
+        ((fx= lab 3) (dec-map-field cx md fd s p end depth budget msg))
         ((fx= kind 11) (dec-sub-field cx md fd s p end depth budget msg))
-        ((and (fx= lab 2) (fx= wt 2) (packable? kind)) (dec-packed-field fd s p end budget msg))
+        ((and (fx= lab 2) (fx= wt 2) (packable? kind)) (dec-packed-field cx md fd s p end depth budget msg))
         (t (bind ((v PbVal) (q i64)) (dec-scalar kind s p end)
-             (if (fx< q 0) (values msg -1 budget (code-msg q)) (values (store-val md fd msg v) q budget "")))))))
+             (if (fx< q 0) (DecErr (code-msg q)) (dec-loop cx md s q end depth budget (store-val md fd msg v))))))))
 
   ;; Submessage to merge a new occurrence of singular field fd into (the current value, or a fresh message).
   (def- merge-base ((fd PbFieldDef) (msg PbMsg)) -> PbMsg
@@ -899,31 +890,31 @@
 
   ;; Decodes a message-typed field occurrence: singular fields merge into the current value, repeated ones append.
   (def- dec-sub-field ((cx DecCx) (md PbMsgDef) (fd PbFieldDef) (s str) (p i64) (end i64) (depth i64) (budget i64)
-                       (msg PbMsg)) -> (values PbMsg i64 i64 str)
+                       (msg PbMsg)) -> DecR
     (bind ((a i64) (b i64)) (rd-len s p end)
       (let ((smd (find-msg (deccx-schema cx) (pbfielddef-type-name fd))))
         (cond
-          ((fx< b 0) (values msg -1 budget (code-msg b)))
-          ((null smd) (values msg -1 budget (cat "protobuf: unknown message type " (clip (pbfielddef-type-name fd)))))
-          ((fx> (fx+ depth 1) (deccx-maxd cx)) (values msg -1 budget (code-msg -6)))
+          ((fx< b 0) (DecErr (code-msg b)))
+          ((null smd) (DecErr (cat "protobuf: unknown message type " (clip (pbfielddef-type-name fd)))))
+          ((fx> (fx+ depth 1) (deccx-maxd cx)) (DecErr (code-msg -6)))
           (t (match (dec-loop cx smd s a b (fx+ depth 1) budget (merge-base fd msg))
-               ((DecOk m2 b2) (values (store-val md fd msg (PbMsgV m2)) b b2 ""))
-               ((DecErr e) (values msg -1 budget e))))))))
+               ((DecOk m2 b2) (dec-loop cx md s b end depth b2 (store-val md fd msg (PbMsgV m2))))
+               ((DecErr e) (DecErr e))))))))
 
   ;; Decodes a packed payload of a repeated numeric field, charging one budget unit per element.
-  (def- dec-packed-field ((fd PbFieldDef) (s str) (p i64) (end i64) (budget i64) (msg PbMsg))
-      -> (values PbMsg i64 i64 str)
+  (def- dec-packed-field ((cx DecCx) (md PbMsgDef) (fd PbFieldDef) (s str) (p i64) (end i64) (depth i64)
+                          (budget i64) (msg PbMsg)) -> DecR
     (bind ((a i64) (b i64)) (rd-len s p end)
       (let* ((kind (pbfielddef-kind fd))
              (w (kind-width kind)))
         (cond
-          ((fx< b 0) (values msg -1 budget (code-msg b)))
-          ((fx> (fx/ (fx- b a) (if (fx= w 0) 10 w)) budget) (values msg -1 budget (code-msg -7)))
+          ((fx< b 0) (DecErr (code-msg b)))
+          ((fx> (fx/ (fx- b a) (if (fx= w 0) 10 w)) budget) (DecErr (code-msg -7)))
           (t (bind ((items (list PbVal)) (k i64) (c i64) (b2 i64))
                    (packed-loop kind s a b (slot-items msg (pbfielddef-num fd)) 0 0 budget)
                (if (fx< c 0)
-                 (values msg -1 budget (code-msg c))
-                 (values (packed-store fd msg items k c) b b2 ""))))))))
+                 (DecErr (code-msg c))
+                 (dec-loop cx md s b end depth b2 (packed-store fd msg items k c)))))))))
 
   ;; Stores a packed contribution using the canonical element size already computed during decode.
   (def- packed-store ((fd PbFieldDef) (msg PbMsg) (items (list PbVal)) (k i64) (c i64)) -> PbMsg
@@ -1000,17 +991,17 @@
       (kind-default (pbfielddef-kind fd))))
 
   ;; Decodes one map entry record (a nested key/value message) and inserts it, replacing an existing key.
-  (def- dec-map-field ((cx DecCx) (fd PbFieldDef) (s str) (p i64) (end i64) (depth i64) (budget i64)
-                       (msg PbMsg)) -> (values PbMsg i64 i64 str)
+  (def- dec-map-field ((cx DecCx) (md PbMsgDef) (fd PbFieldDef) (s str) (p i64) (end i64) (depth i64) (budget i64)
+                       (msg PbMsg)) -> DecR
     (bind ((a i64) (b i64)) (rd-len s p end)
       (cond
-        ((fx< b 0) (values msg -1 budget (code-msg b)))
-        ((fx> (fx+ depth 1) (deccx-maxd cx)) (values msg -1 budget (code-msg -6)))
+        ((fx< b 0) (DecErr (code-msg b)))
+        ((fx> (fx+ depth 1) (deccx-maxd cx)) (DecErr (code-msg -6)))
         (t (match (dec-entry cx fd s a b (fx+ depth 1) budget (kind-default (pbfielddef-key-kind fd)) (map-val-default fd))
-             ((EntOk k v b2) (values (store-entry fd msg k v) b b2 ""))
-             ((EntErr e) (values msg -1 budget e)))))))
+             ((EntOk k v b2) (dec-loop cx md s b end depth b2 (store-entry fd msg k v)))
+             ((EntErr e) (DecErr e)))))))
 
-  ;; Record loop of a map entry at depth (direct self-tail-recursive for O(1) Wasm32 stack).
+  ;; Record loop of a map entry at depth: field 1 is the key, field 2 the value (message values merge).
   (def- dec-entry ((cx DecCx) (fd PbFieldDef) (s str) (p i64) (end i64) (depth i64) (budget i64) (k PbVal) (v PbVal))
       -> EntR
     (if (fx>= p end)
@@ -1032,8 +1023,7 @@
              (bind ((kv PbVal) (q2 i64)) (dec-scalar kk s q end)
                (if (fx< q2 0) (EntErr (code-msg q2)) (dec-entry cx fd s q2 end depth (fx- budget 1) kv v))))
             ((and (fx= n 2) (fx= wt (kind-wire vk)) (fx= vk 11))
-             (bind ((v2 PbVal) (q2 i64) (b2 i64) (err str)) (dec-entry-msg cx fd s q end depth (fx- budget 1) v)
-               (if (fx< q2 0) (EntErr err) (dec-entry cx fd s q2 end depth b2 k v2))))
+             (dec-entry-msg cx fd s q end depth (fx- budget 1) k v))
             ((and (fx= n 2) (fx= wt (kind-wire vk)))
              (bind ((vv PbVal) (q2 i64)) (dec-scalar vk s q end)
                (if (fx< q2 0) (EntErr (code-msg q2)) (dec-entry cx fd s q2 end depth (fx- budget 1) k vv))))
@@ -1041,21 +1031,21 @@
             (t (let ((q2 (skip-wire s q end wt)))
                  (if (fx< q2 0) (EntErr (code-msg q2)) (dec-entry cx fd s q2 end depth (fx- budget 1) k v)))))))))
 
-  ;; Decodes a message value occurrence inside a map entry, returning (values next-v next-p next-budget err).
-  (def- dec-entry-msg ((cx DecCx) (fd PbFieldDef) (s str) (p i64) (end i64) (depth i64) (budget i64)
-                       (v PbVal)) -> (values PbVal i64 i64 str)
+  ;; Decodes a message value occurrence inside a map entry, merging into the entry's current value.
+  (def- dec-entry-msg ((cx DecCx) (fd PbFieldDef) (s str) (p i64) (end i64) (depth i64) (budget i64) (k PbVal)
+                       (v PbVal)) -> EntR
     (bind ((a i64) (b i64)) (rd-len s p end)
       (let ((vmd (find-msg (deccx-schema cx) (pbfielddef-type-name fd)))
             (base (match v
                     ((PbMsgV m) m)
                     (_ (empty-msg (pbfielddef-type-name fd))))))
         (cond
-          ((fx< b 0) (values v -1 budget (code-msg b)))
-          ((null vmd) (values v -1 budget (cat "protobuf: unknown message type " (clip (pbfielddef-type-name fd)))))
-          ((fx> (fx+ depth 1) (deccx-maxd cx)) (values v -1 budget (code-msg -6)))
+          ((fx< b 0) (EntErr (code-msg b)))
+          ((null vmd) (EntErr (cat "protobuf: unknown message type " (clip (pbfielddef-type-name fd)))))
+          ((fx> (fx+ depth 1) (deccx-maxd cx)) (EntErr (code-msg -6)))
           (t (match (dec-loop cx vmd s a b (fx+ depth 1) budget base)
-               ((DecOk m2 b2) (values (PbMsgV m2) b b2 ""))
-               ((DecErr e) (values v -1 budget e))))))))
+               ((DecOk m2 b2) (dec-entry cx fd s b end depth b2 k (PbMsgV m2)))
+               ((DecErr e) (EntErr e))))))))
 
   ;; Decodes s as message type tn under opts (max-bytes, max-depth, max-fields, unknown and group policies).
   (def pb-decode-msg-opts ((schema PbSchema) (tn str) (s str) (o PbOpts)) -> (res/Result PbMsg str)

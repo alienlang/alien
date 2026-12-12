@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 182 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -295,8 +295,6 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{1, "rt_b_bytes_sha256_midstate", "rt_clo_bytes_sha256_midstate"}
 	} else if alEqual(name, "bytes-sha256-from-midstate") {
 		return []any{5, "rt_b_bytes_sha256_from_midstate", "rt_clo_bytes_sha256_from_midstate"}
-	} else if alEqual(name, "bytes-sha256-slice") {
-		return []any{4, "rt_b_bytes_sha256_slice", "rt_clo_bytes_sha256_slice"}
 	} else if alEqual(name, "bytes-blake2b") {
 		return []any{3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"}
 	} else if alEqual(name, "bytes-blake2b-param") {
@@ -496,8 +494,8 @@ func xaWordSha1P(hn any, argc any) any {
 	}
 }
 
-// The keyed HMAC-SHA256 and SHA-256 midstate/slice builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
-// `(bytes-sha256-midstate blk)`, `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`, and `(bytes-sha256-slice hdr data off len)`.
+// The keyed HMAC-SHA256 and SHA-256 midstate builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
+// `(bytes-sha256-midstate blk)`, and `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`.
 func xaWordHmacKeyedP(hn any, argc any) any {
 	if alEqual(hn, "bytes-hmac-sha256-init") {
 		return alEqual(argc, 1)
@@ -507,8 +505,6 @@ func xaWordHmacKeyedP(hn any, argc any) any {
 		return alEqual(argc, 1)
 	} else if alEqual(hn, "bytes-sha256-from-midstate") {
 		return alEqual(argc, 5)
-	} else if alEqual(hn, "bytes-sha256-slice") {
-		return alEqual(argc, 4)
 	} else {
 		return nil
 	}
@@ -772,8 +768,7 @@ func xaWordArgType(hn any, argc any, idx any) any {
 	} else if alTruthy(xaWordSha1P(hn, argc)) {
 		return "str"
 	} else if alTruthy(xaWordHmacKeyedP(hn, argc)) {
-		if ((alEqual(hn, "bytes-sha256-from-midstate") && (idx >= 3)) ||
-			(alEqual(hn, "bytes-sha256-slice") && (idx >= 2))) {
+		if (alEqual(hn, "bytes-sha256-from-midstate") && (idx >= 3)) {
 			return 1
 		} else {
 			return "str"
@@ -919,7 +914,6 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_hmac_sha256_mac",
 		"rt_b_bytes_sha256_midstate",
 		"rt_b_bytes_sha256_from_midstate",
-		"rt_b_bytes_sha256_slice",
 		"rt_b_bytes_blake2b",
 		"rt_b_bytes_blake2b_param",
 		"rt_b_bytes_modexp_ct",
@@ -1397,7 +1391,6 @@ func xaWordRtArity4P(rtn any) any {
 		"rt_argon2_fill_block_avx512",
 		"rt_argon2_fill_block_avx2",
 		"rt_b_bytes_keccak_xof4x",
-		"rt_b_bytes_sha256_slice",
 		"rt_ntt_avx2",
 		"rt_b_i64_vec_pqmul",
 		"rt_fbip_i64_vec_pqmul",
@@ -1443,7 +1436,6 @@ func xaWordAbiSelftest() any {
 		alTruthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_bytes_sha256_midstate", 1)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_bytes_sha256_from_midstate", 5)) &&
-		alTruthy(xaWordAbiArityOkP("rt_b_bytes_sha256_slice", 4)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_bytes_modexp_ct", 3)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4)) &&
@@ -6337,36 +6329,6 @@ func xaWordLSrUmulhStep(insts []any, i int64, n int64, valtbl any, blocks any, t
 	}
 }
 
-// Reject replacing a block parameter carrying a `(kind K)` or `(tag T)` fact with an AIR-H `h.check` or
-// `h.refine` dst whose SSA name H2L may substitute back to its unrefined operand (erasing the fact before AIR-L).
-// local
-func xaWordLScHcheckLossP(pfacts any, vfacts any, ve any) any {
-	return alAnd(
-		(xaListLen(ve) >= 6),
-		func() any {
-			return alAnd(
-				func() any {
-					op := alStr(nth(5, ve))
-					return (alEqual(op, "h.check") || alEqual(op, "h.refine"))
-				}(),
-				func() any {
-					return alOr(
-						xaAirOptTagsHasP(pfacts, "kind"),
-						func() any {
-							return alOr(
-								xaAirOptTagsHasP(pfacts, "tag"),
-								func() any {
-									return alOr(xaAirOptTagsHasP(vfacts, "kind"), func() any { return xaAirOptTagsHasP(vfacts, "tag") })
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
-}
-
 // Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 // params without facts), or nil if non-trivial.
 func xaWordLScResolveParam(pname any, pty any, pfacts any, vfacts any, edges any, j any, bpSet any, bRpo any, rpoNum any, valtbl any, origBlocks any, mutM any, subst any) any {
@@ -6387,7 +6349,6 @@ func xaWordLScResolveParam(pname any, pty any, pfacts any, vfacts any, edges any
 				alTruthy(xaAirOptLScFactsCompatP(vfacts, nth(2, ve))) &&
 				(!(alTruthy(xaAirOptTagsHasP(nth(2, ve), "unique")))) &&
 				(!(alTruthy(xaAirOptTagsHasP(nth(2, ve), "young")))) &&
-				(!(alTruthy(xaWordLScHcheckLossP(pfacts, vfacts, ve)))) &&
 				alTruthy(xaAirOptLScImmOkP(pname, rootNm, ve, valtbl, origBlocks, mutM))) {
 				return rootOp
 			} else if (pairp(rootOp) &&

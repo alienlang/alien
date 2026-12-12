@@ -1005,16 +1005,7 @@
     (let ((p (if (xar-abs-path-p dir) (xar-path-join dir (car names)) "")))
       (xar-join-abs-all dir (cdr names) (cons p acc)))))
 
-;; Return true when `p` is an absolute path without `/.`, `/..`, or `//` components (already canonical if symlink-free).
-(def- xar-abs-clean-p ((p str)) -> bool
-  (and (xar-abs-path-p p)
-       (fx< (string-find p "//" 0) 0)
-       (fx< (string-find p "/./" 0) 0)
-       (fx< (string-find p "/../" 0) 0)
-       (not (and (fx>= (len p) 2) (equal (sub p (fx- (len p) 2) (len p)) "/.")))
-       (not (and (fx>= (len p) 3) (equal (sub p (fx- (len p) 3) (len p)) "/..")))))
-
-;; Return the first regular, executable path from a candidate list, skipping `xar-realpath` when already canonical under `self-dir`.
+;; Return the first regular, executable path from a candidate list, canonicalizing hits via zero-fork xar-realpath.
 (def xar-probe-exec ((paths xar-StrList) (mnts any)) -> any (!fs-ro !exec !try)
   (if (null paths)
     nil
@@ -1022,10 +1013,8 @@
       (if (and (not (null p))
                (fx> (len p) 0)
                (xar-exec-ok-p p mnts))
-        (if (and (xar-abs-clean-p p) (xar-reg-stat-p (xar-try-lstat p)))
-          p
-          (let ((rp (xar-realpath p)))
-            (if (not (null rp)) rp p)))
+        (let ((rp (xar-realpath p)))
+          (if (not (null rp)) rp p))
         (xar-probe-exec (cdr paths) mnts)))))
 
 ;; Search candidate binary names on trusted PATH and return the first hit.
@@ -1366,62 +1355,46 @@
         ((not (xar-dir-stat-p st)) (cons 'missing nil))
         (t (xar-probe-mod-segs-loop next (cdr segs)))))))
 
-;; Pre-validate a module search root once (control chars, symlink-free prefix, and directory check) for repeated DFS lookups.
-(def- xar-prep-mod-root ((root any)) -> xar-TagResult (!fs-ro !try)
-  (cond
-    ((or (null root) (fx= (len root) 0)) (cons 'missing nil))
-    ((xar-has-bad-ctrl-p root)
-     (cons 'sec (cat "Security error: invalid search root: " root)))
-    (t
-     (let* ((clean (xar-strip-trailing-slashes root (len root)))
-            (shit (xar-mod-path-symlink-hit clean)))
-       (if (not (null shit))
-         (cons 'sec (cat "Security error: refusing symlinked module path: " shit))
-         (let ((st (xar-try-lstat clean)))
-           (if (not (xar-dir-stat-p st))
-             (cons 'missing nil)
-             (cons 'ok clean))))))))
-
-;; Probe a module under an already-validated search root descriptor without repeating ancestor lstat walks.
-(def- xar-probe-prepped-root ((prep xar-TagResult) (segs xar-StrList)) -> xar-TagResult (!fs-ro !try)
-  (if (eq (car prep) 'ok)
-    (xar-probe-mod-segs-loop (cdr prep) segs)
-    prep))
-
-;; Locate an imported module file using pre-validated entry-dir and lib-dir descriptors.
-(def- xar-find-mod-file-prepped ((mod-name str) (entry-r xar-TagResult) (lib-r xar-TagResult) (entry-dir str) (lib-dir any)) -> xar-TagResult (!fs-ro !try)
-  (if (not (xar-valid-mod-name-p mod-name))
-    (cons 'err (cat "Security error: invalid module name: " mod-name))
-    (let* ((segs (xar-split-mod-segs mod-name))
-           (r1 (xar-probe-prepped-root entry-r segs)))
-      (cond
-        ((eq (car r1) 'ok) r1)
-        ((eq (car r1) 'sec) (cons 'err (cdr r1)))
-        ((not (null lib-dir))
-         (let ((r2 (xar-probe-prepped-root lib-r segs)))
-           (cond
-             ((eq (car r2) 'ok) r2)
-             ((eq (car r2) 'sec) (cons 'err (cdr r2)))
-             (t
-              (cons 'err (cat "Module error: module '" mod-name "' not found in " entry-dir " or " lib-dir))))))
-        (t
-         (cons 'err (cat "Module error: module '" mod-name "' not found in " entry-dir)))))))
-
 ;; Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
 (def xar-probe-one-mod-root ((root any) (segs xar-StrList)) -> xar-TagResult (!fs-ro !try)
-  (xar-probe-prepped-root (xar-prep-mod-root root) segs))
+  (if (or (null root) (fx= (len root) 0))
+    (cons 'missing nil)
+    (let* ((clean (xar-strip-trailing-slashes root (len root)))
+           (shit (xar-mod-path-symlink-hit clean)))
+      (if (not (null shit))
+        (cons 'sec (cat "Security error: refusing symlinked module path: " shit))
+        (let ((st (xar-try-lstat clean)))
+          (if (not (xar-dir-stat-p st))
+            (cons 'missing nil)
+            (xar-probe-mod-segs-loop clean segs)))))))
 
 ;; Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
 (def xar-probe-mod-roots ((entry-dir str) (lib-dir any) (segs xar-StrList)) -> xar-TagResult (!fs-ro !try)
-  (let ((r1 (xar-probe-one-mod-root entry-dir segs)))
-    (cond
-      ((not (eq (car r1) 'missing)) r1)
-      ((not (null lib-dir)) (xar-probe-one-mod-root lib-dir segs))
-      (t (cons 'missing nil)))))
+  (cond
+    ((xar-has-bad-ctrl-p entry-dir)
+     (cons 'sec (cat "Security error: invalid search root: " entry-dir)))
+    ((and (not (null lib-dir)) (xar-has-bad-ctrl-p lib-dir))
+     (cons 'sec (cat "Security error: invalid search root: " lib-dir)))
+    (t
+     (let ((r1 (xar-probe-one-mod-root entry-dir segs)))
+       (cond
+         ((not (eq (car r1) 'missing)) r1)
+         ((not (null lib-dir)) (xar-probe-one-mod-root lib-dir segs))
+         (t (cons 'missing nil)))))))
 
 ;; Locate an imported module file by probing the script's directory first and --lib-dir second.
 (def xar-find-mod-file ((mod-name str) (entry-dir str) (lib-dir any)) -> xar-TagResult (!fs-ro !try)
-  (xar-find-mod-file-prepped mod-name (xar-prep-mod-root entry-dir) (xar-prep-mod-root lib-dir) entry-dir lib-dir))
+  (if (not (xar-valid-mod-name-p mod-name))
+    (cons 'err (cat "Security error: invalid module name: " mod-name))
+    (let* ((segs (xar-split-mod-segs mod-name))
+           (r (xar-probe-mod-roots entry-dir lib-dir segs)))
+      (cond
+        ((eq (car r) 'ok) r)
+        ((eq (car r) 'sec) (cons 'err (cdr r)))
+        ((not (null lib-dir))
+         (cons 'err (cat "Module error: module '" mod-name "' not found in " entry-dir " or " lib-dir)))
+        (t
+         (cons 'err (cat "Module error: module '" mod-name "' not found in " entry-dir)))))))
 
 ;; Format a non-symbol (import ...) argument for error diagnostics.
 (def xar-format-bad-mod-arg ((arg any)) -> str
@@ -1780,8 +1753,8 @@
            ((forms (xar-parse-lisp txt)))
            (xar-scan-ast-mods-imports forms)))))))
 
-;; Iteratively resolve transitive external (import ...) dependencies using pre-validated search roots.
-(def- xar-resolve-dfs-prepped ((stack (list any)) (visiting xar-StrSet) (active xar-StrList) (visited xar-StrSet) (cnt i64) (ordered-rev (list xar-VecRes)) (entry-dir str) (lib-dir any) (entry-r xar-TagResult) (lib-r xar-TagResult)) -> xar-Result (!fs-ro !try)
+;; Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
+(def xar-resolve-dfs-loop ((stack (list any)) (visiting xar-StrSet) (active xar-StrList) (visited xar-StrSet) (cnt i64) (ordered-rev (list xar-VecRes)) (entry-dir str) (lib-dir any)) -> xar-Result (!fs-ro !try)
   (if (null stack)
     (cons t (reverse ordered-rev))
     (let* ((fr (car stack))
@@ -1791,14 +1764,14 @@
       (if (eq tag 'finish)
         (let ((mpath (nth 2 fr))
               (mtxt (nth 3 fr)))
-          (xar-resolve-dfs-prepped
+          (xar-resolve-dfs-loop
             rem (del visiting mname) (cdr active)
             (put visited mname t) cnt (cons (vec mname mpath mtxt) ordered-rev)
-            entry-dir lib-dir entry-r lib-r))
+            entry-dir lib-dir))
         (let ((depth (nth 2 fr)))
           (cond
             ((has visited mname)
-             (xar-resolve-dfs-prepped rem visiting active visited cnt ordered-rev entry-dir lib-dir entry-r lib-r))
+             (xar-resolve-dfs-loop rem visiting active visited cnt ordered-rev entry-dir lib-dir))
             ((has visiting mname)
              (cons nil (cat "Module error: circular import detected: " (xar-format-cycle-loop active mname (list mname)))))
             ((fx> depth 64)
@@ -1807,7 +1780,7 @@
              (cons nil "Module error: resolved module count exceeds limit (256)"))
             (t
              (xar-let-err-with (e (cons nil e))
-               ((mpath (xar-find-mod-file-prepped mname entry-r lib-r entry-dir lib-dir)))
+               ((mpath (xar-find-mod-file mname entry-dir lib-dir)))
                (xar-let-ok ((mtxt (xar-try-read-file mpath))
                             (info (xar-scan-file-imports mpath mtxt)))
                  (let ((inlines (vec-get-or info 0 (map)))
@@ -1821,14 +1794,9 @@
                       (let* ((ext-imps (xar-filter-ext-imports-loop imps inlines nil))
                              (st1 (cons (list 'finish mname mpath mtxt) rem))
                              (st2 (xar-push-visit-frames (reverse ext-imps) (fx+ depth 1) st1)))
-                        (xar-resolve-dfs-prepped
+                        (xar-resolve-dfs-loop
                           st2 (put visiting mname t) (cons mname active)
-                          visited (fx+ cnt 1) ordered-rev entry-dir lib-dir entry-r lib-r))))))))))))))
-
-;; Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
-(def xar-resolve-dfs-loop ((stack (list any)) (visiting xar-StrSet) (active xar-StrList) (visited xar-StrSet) (cnt i64) (ordered-rev (list xar-VecRes)) (entry-dir str) (lib-dir any)) -> xar-Result (!fs-ro !try)
-  (xar-resolve-dfs-prepped stack visiting active visited cnt ordered-rev entry-dir lib-dir
-    (xar-prep-mod-root entry-dir) (xar-prep-mod-root lib-dir)))
+                          visited (fx+ cnt 1) ordered-rev entry-dir lib-dir))))))))))))))
 
 ;; Read the script source and resolve all transitive imported modules into (t . #(src mods)).
 (def xar-collect-script-deps ((script-path str) (lib-dir any)) -> xar-Result (!fs-ro !try)
@@ -2007,12 +1975,8 @@
   (let ((acc0 (list "\n" src ":" (str (len src)) "script:")))
     (bytes-concat (reverse (xar-key-push-mods-rev mods acc0)))))
 
-;; Pre-hash the shared `"script:<len>:<src>\n" + mods` payload once into a 64-hex SHA-256 digest so hint and real keys never hash sources twice.
-(def- xar-build-key-body-sha ((src str) (mods (list xar-VecRes))) -> str
-  (xar-sha256-hex (xar-build-key-body-blob src mods)))
-
-;; Compute an untrusted zero-fork speculative hint key reusing a precomputed 64-hex `body-sha`.
-(def- xar-compute-hint-key-sha ((opts xar-Opts) (rp1 str) (st1 any) (rp2 str) (st2 any) (body-sha str)) -> str
+;; Compute an untrusted zero-fork speculative hint key reusing a pre-built script+mods payload blob.
+(def- xar-compute-hint-key-blob ((opts xar-Opts) (rp1 str) (st1 any) (rp2 str) (st2 any) (body-blob str)) -> str
   (let* ((fast-fp (cat rp1 ":" (str (nth 0 st1)) ":" (str (nth 1 st1)) ":" (str (nth 2 st1)) "\n"
                        rp2 ":" (str (nth 0 st2)) ":" (str (nth 1 st2)) ":" (str (nth 2 st2))))
          (tier (if (get-or opts "o2" nil) "O2" "O1"))
@@ -2025,7 +1989,7 @@
          (fast-k (if (get-or opts "fast" nil) "1" "0"))
          (shake-k (if (get-or opts "shake" nil) "1" "0"))
          (parts (list
-                  "alien-run-hint-v2\n"
+                  "alien-run-hint-v1\n"
                   "tier:" (str (len tier)) ":" tier "\n"
                   "tc:" (str (len tc)) ":" tc "\n"
                   "caps:" (str (len caps-k)) ":" caps-k "\n"
@@ -2033,15 +1997,16 @@
                   "fast:" (str (len fast-k)) ":" fast-k "\n"
                   "shake:" (str (len shake-k)) ":" shake-k "\n"
                   "tools:" (str (len fast-fp)) ":" fast-fp "\n"
-                  "body:" body-sha "\n")))
+                  body-blob)))
     (xar-sha256-hex (bytes-concat parts))))
 
 ;; Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
 (def xar-compute-hint-key ((opts xar-Opts) (rp1 str) (st1 any) (rp2 str) (st2 any) (src str) (mods (list xar-VecRes))) -> str
-  (xar-compute-hint-key-sha opts rp1 st1 rp2 st2 (xar-build-key-body-sha src mods)))
+  (xar-compute-hint-key-blob opts rp1 st1 rp2 st2 (xar-build-key-body-blob src mods)))
 
-;; Compute the alien-run-v4 SHA-256 hex cache key reusing a precomputed 64-hex `body-sha` (eliminating duplicate source hashing on warm hits).
-(def- xar-compute-cache-key-sha ((opts xar-Opts) (tool-fp str) (body-sha str)) -> str
+;; Compute the alien-run-v3 SHA-256 hex cache key reusing a pre-built script+mods payload blob (v3 retires v2
+;; entries, which predate the entrypoint check and could cache a silently no-op entrypoint-less binary).
+(def- xar-compute-cache-key-blob ((opts xar-Opts) (tool-fp str) (body-blob str)) -> str
   (let* ((tier (if (get-or opts "o2" nil) "O2" "O1"))
          (tc (cond ((get-or opts "no-typecheck" nil) "no-tc")
                    ((get-or opts "strict-types" nil) "strict")
@@ -2052,7 +2017,7 @@
          (fast-k (if (get-or opts "fast" nil) "1" "0"))
          (shake-k (if (get-or opts "shake" nil) "1" "0"))
          (parts (list
-                  "alien-run-v4\n"
+                  "alien-run-v3\n"
                   "tier:" (str (len tier)) ":" tier "\n"
                   "tc:" (str (len tc)) ":" tc "\n"
                   "caps:" (str (len caps-k)) ":" caps-k "\n"
@@ -2060,9 +2025,9 @@
                   "fast:" (str (len fast-k)) ":" fast-k "\n"
                   "shake:" (str (len shake-k)) ":" shake-k "\n"
                   "tools:" (str (len tool-fp)) ":" tool-fp "\n"
-                  "body:" body-sha "\n")))
+                  body-blob)))
     (xar-sha256-hex (bytes-concat parts))))
 
-;; Compute the alien-run-v4 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+;; Compute the alien-run-v3 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
 (def xar-compute-cache-key ((opts xar-Opts) (tool-fp str) (src str) (mods (list xar-VecRes))) -> str
-  (xar-compute-cache-key-sha opts tool-fp (xar-build-key-body-sha src mods)))
+  (xar-compute-cache-key-blob opts tool-fp (xar-build-key-body-blob src mods)))

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_upb_routines/0, xa_acr_upb_expected_sigs/0, xa_acr_upb_uring_data_ir/0]).
 
@@ -1733,91 +1733,332 @@ end ++ [[ret, 1]])].
 xa_acr_upb_stash_routines() ->
     [[routine, "rt_acr_upb_sqe_locked", [[r, i64], [id, i64], [w, i64]], '->', [i64], [attrs, noguard], ['if', ['!=', ['load-acq', i64, ['i64->ptr', r], 216], 0], [ret, 0]], ['let', [[kind, i64, [shr, id, 60]]], ['if', ['==', kind, 6], [progn, ['if', ['!=', [load, i64, ['i64->ptr', [call, "rt_acr_upb_ent", r, ['-', ['and', id, 131071], 1]]], 0], id], [ret, 1]], [store, i64, ['i64->ptr', r], 192, ['+', [load, i64, ['i64->ptr', r], 192], 1]], [tailcall, "rt_acr_upb_put_sqe", r, id, w, 1]]], ['if', ['==', kind, 4], ['if', ['u>', ['and', id, 131071], 65536], [tailcall, "rt_acr_upb_accept_sqe_locked", r, id], [tailcall, "rt_acr_upb_put_sqe", r, id, w, 0]]], ['if', ['==', kind, 5], [tailcall, "rt_acr_udp_stage", r, id]], [tailcall, "rt_acr_upb_put_zc_sqe", r, id, w, 0]]], xa_acr_upb_put_sqe_form(nil), xa_acr_upb_put_sqe_form(true), [routine, "rt_acr_upb_push_locked", [[r, i64], [e, i64], [bid, i64], [n, i64]], '->', nil, [attrs, noguard], ['let*', [[meta, i64, ['+', [load, i64, ['i64->ptr', r], 4064], 4096]], [m, i64, ['+', meta, [shl, bid, 3]]], [tail, i64, [zext, i64, [load, i32, ['i64->ptr', e], 12]]]], [store, i32, ['i64->ptr', m], 0, [trunc, i32, 0]], [store, i32, ['i64->ptr', m], 4, [trunc, i32, n]], ['if', ['!=', tail, 0], [store, i32, ['i64->ptr', ['+', meta, [shl, ['-', tail, 1], 3]]], 0, [trunc, i32, ['+', bid, 1]]], [store, i32, ['i64->ptr', e], 8, [trunc, i32, ['+', bid, 1]]]], [store, i32, ['i64->ptr', e], 12, [trunc, i32, ['+', bid, 1]]]]], [routine, "rt_acr_upb_take_locked", [[r, i64], [e, i64], [dst, i64], [max, i64]], '->', [i64], [attrs, noguard], ['let', [[got, i64, 0], [meta, i64, ['+', [load, i64, ['i64->ptr', r], 4064], 4096]], [base, i64, [load, i64, ['i64->ptr', r], 4072]]], [while, ['and', ['<', got, max], ['!=', [load, i32, ['i64->ptr', e], 8], [trunc, i32, 0]]], ['let*', [[bid, i64, ['-', [zext, i64, [load, i32, ['i64->ptr', e], 8]], 1]], [m, i64, ['+', meta, [shl, bid, 3]]], [off, i64, [load, i64, ['i64->ptr', e], 16]], [left, i64, ['-', [zext, i64, [load, i32, ['i64->ptr', m], 4]], off]], [k, i64, ['if', ['>', left, ['-', max, got]], ['-', max, got], left]]], ['if', ['>', k, 0], [memcpy, ['i64->ptr', ['+', dst, got]], ['i64->ptr', ['+', ['+', base, [shl, bid, 12]], off]], k]], ['set!', got, ['+', got, k]], ['if', ['==', k, left], [progn, [store, i32, ['i64->ptr', e], 8, [load, i32, ['i64->ptr', m], 0]], ['if', ['==', [load, i32, ['i64->ptr', e], 8], [trunc, i32, 0]], [store, i32, ['i64->ptr', e], 12, [trunc, i32, 0]]], [store, i64, ['i64->ptr', e], 16, 0], ['call-void', "rt_acr_upb_recycle_locked", r, bid]], [store, i64, ['i64->ptr', e], 16, ['+', off, k]]]]], [ret, got]]], [routine, "rt_acr_upb_forget_locked", [[sb, i64], [r, i64], [fd, i64]], '->', [i64], [attrs, noguard], ['if', ['or', ['==', [load, i64, ['i64->ptr', r], 4064], 0], ['u>=', fd, 65536]], [ret, 0]], ['let*', [[e, i64, [call, "rt_acr_upb_ent", r, fd]], [id, i64, [load, i64, ['i64->ptr', e], 0]], [meta, i64, ['+', [load, i64, ['i64->ptr', r], 4064], 4096]]], [while, ['!=', [load, i32, ['i64->ptr', e], 8], [trunc, i32, 0]], ['let', [[bid, i64, ['-', [zext, i64, [load, i32, ['i64->ptr', e], 8]], 1]]], [store, i32, ['i64->ptr', e], 8, [load, i32, ['i64->ptr', ['+', meta, [shl, bid, 3]]], 0]], ['call-void', "rt_acr_upb_recycle_locked", r, bid]]], [store, i64, ['i64->ptr', e], 0, 0], [store, i64, ['i64->ptr', e], 8, 0], [store, i64, ['i64->ptr', e], 16, 0], [store, i64, ['i64->ptr', e], 24, 0], ['if', ['!=', id, 0], [progn, [store, i64, ['i64->ptr', r], 208, ['+', [load, i64, ['i64->ptr', r], 208], 1]], [store, i64, ['i64->ptr', r], 360, ['+', [load, i64, ['i64->ptr', r], 360], 1]], ['if', ['==', [call, "rt_acr_uring_cancel_token_locked", r, id], 0], [ret, 2]], ['if', ['!=', [call, "rt_acr_uring_local_p", sb], 0], [ret, 1]], [store, i64, ['i64->ptr', r], 248, ['+', [load, i64, ['i64->ptr', r], 248], 1]], ['call-void', "rt_acr_uring_kick", sb]]], [ret, 0]]]].
 
-%% Return the direct single-reader CQE->waiter fast-delivery form for rt_acr_upb_ms_cqe_locked.
+%% Return the completion-side routines: multishot RECV and SEND CQE delivery, SEND
+%% cancellation and ring teardown. Each keeps kernel-visible memory reserved until it is safe.
 % local
-xa_acr_upb_ms_cqe_fast_form() ->
+xa_acr_upb_cqe_routines() ->
     [
-        'if',
-        ['and', ['!=', buf, 0], ['>', res, 0], ['==', [load, i32, ['i64->ptr', e], 8], [trunc, i32, 0]]],
         [
-            'let*',
+            routine,
+            "rt_acr_upb_dirty_mark_locked",
+            [[r, i64], [fd, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
             [
-                [fdst, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0]],
-                [slot, i64, ['if', ['!=', fdst, 0], ['+', fdst, [shl, fd, 6]], 0]],
-                [w, i64, ['if', ['!=', slot, 0], [load, i64, ['i64->ptr', slot], 8], 0]]
+                'let',
+                [[e, i64, [call, "rt_acr_upb_ent", r, fd]]],
+                ['if', ['!=', ['and', [load, i64, ['i64->ptr', e], 16], -4294967296], 0], [ret]],
+                [
+                    'let',
+                    [[tail, i64, [load, i64, ['i64->ptr', r], 4216]]],
+                    [
+                        'if',
+                        ['==', tail, 0],
+                        [store, i64, ['i64->ptr', r], 4208, ['+', fd, 1]],
+                        [
+                            'let',
+                            [[te, i64, [call, "rt_acr_upb_ent", r, ['-', tail, 1]]]],
+                            [
+                                store,
+                                i64,
+                                ['i64->ptr', te],
+                                16,
+                                ['or', ['and', [load, i64, ['i64->ptr', te], 16], 4294967295], [shl, ['+', fd, 2], 32]]
+                            ]
+                        ]
+                    ],
+                    [store, i64, ['i64->ptr', r], 4216, ['+', fd, 1]],
+                    [
+                        store,
+                        i64,
+                        ['i64->ptr', e],
+                        16,
+                        ['or', ['and', [load, i64, ['i64->ptr', e], 16], 4294967295], [shl, 1, 32]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_upb_ms_cqe_locked",
+            [[sb, i64], [r, i64], [id, i64], [res, i64], [flags, i64], [wake0, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [fd, i64, ['-', ['and', id, 131071], 1]],
+                    [e, i64, [call, "rt_acr_upb_ent", r, fd]],
+                    [bid, i64, ['and', [shr, flags, 16], 65535]],
+                    [
+                        buf,
+                        i64,
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['!=', ['and', flags, 1], 0],
+                                ['!=', res, -105],
+                                ['u<', bid, [load, i64, ['i64->ptr', r], 376]]
+                            ],
+                            1,
+                            0
+                        ]
+                    ]
+                ],
+                [
+                    'if',
+                    ['!=', buf, 0],
+                    [store, i64, ['i64->ptr', r], 336, ['+', [load, i64, ['i64->ptr', r], 336], 1]]
+                ],
+                [
+                    'if',
+                    ['!=', [load, i64, ['i64->ptr', e], 0], id],
+                    [progn, ['if', ['!=', buf, 0], ['call-void', "rt_acr_upb_recycle_locked", r, bid]], [ret, wake0]]
+                ],
+                [
+                    'if',
+                    ['!=', buf, 0],
+                    [
+                        'if',
+                        ['>', res, 0],
+                        ['call-void', "rt_acr_upb_push_locked", r, e, bid, res],
+                        ['call-void', "rt_acr_upb_recycle_locked", r, bid]
+                    ]
+                ],
+                [
+                    'if',
+                    ['==', ['and', flags, 2], 0],
+                    [
+                        progn,
+                        [store, i64, ['i64->ptr', e], 0, 0],
+                        [
+                            'if',
+                            ['==', res, -105],
+                            [store, i64, ['i64->ptr', r], 352, ['+', [load, i64, ['i64->ptr', r], 352], 1]]
+                        ],
+                        [
+                            'if',
+                            ['or', ['==', res, 0], ['and', ['<', res, 0], ['!=', res, -105], ['!=', res, -125]]],
+                            [store, i64, ['i64->ptr', e], 24, ['if', ['==', res, 0], 1, res]]
+                        ]
+                    ]
+                ],
+                ['if', ['>', res, 0], [store, i64, ['i64->ptr', r], 272, 1]],
+                [
+                    'if',
+                    ['!=', ['and', flags, 2], 0],
+                    [store, i64, ['i64->ptr', r], 200, ['+', [load, i64, ['i64->ptr', r], 200], 1]]
+                ],
+                ['call-void', "rt_acr_upb_dirty_mark_locked", r, fd],
+                [ret, wake0]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_upb_deliver_locked",
+            [[sb, i64], [r, i64], [fd, i64], [wake0, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[e, i64, [call, "rt_acr_upb_ent", r, fd]], [wake, i64, wake0]],
+                [store, i64, ['i64->ptr', e], 16, ['and', [load, i64, ['i64->ptr', e], 16], 4294967295]],
+                [
+                    'let-mv',
+                    [[c0, i64], [noff, i64]],
+                    [call, "rt_acr_reactor_fd_iter", ['+', sb, 24], fd],
+                    [
+                        'let',
+                        [[w, i64, c0]],
+                        [
+                            while,
+                            ['!=', w, 0],
+                            [
+                                'let',
+                                [[n, i64, [load, i64, ['i64->ptr', ['+', w, noff]], 0]]],
+                                [
+                                    'if',
+                                    ['==', [load, i64, ['i64->ptr', w], 112], 4],
+                                    [
+                                        'let',
+                                        [
+                                            [
+                                                rc,
+                                                i64,
+                                                [
+                                                    call,
+                                                    "rt_acr_upb_take_locked",
+                                                    r,
+                                                    e,
+                                                    [load, i64, ['i64->ptr', w], 184],
+                                                    [load, i64, ['i64->ptr', w], 192]
+                                                ]
+                                            ]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', rc, 0],
+                                            [
+                                                'let',
+                                                [['end', i64, [load, i64, ['i64->ptr', e], 24]]],
+                                                [store, i64, ['i64->ptr', e], 24, 0],
+                                                [
+                                                    'set!',
+                                                    rc,
+                                                    [
+                                                        'if',
+                                                        ['==', 'end', 1],
+                                                        -2000,
+                                                        ['if', ['!=', 'end', 0], 'end', ['if', ['==', [load, i64, ['i64->ptr', e], 0], 0], -105, 0]]
+                                                    ]
+                                                ]
+                                            ]
+                                        ],
+                                        ['if', ['==', rc, 0], [ret, wake]],
+                                        ['call-void', "rt_acr_reactor_unlink_locked", ['+', sb, 24], w],
+                                        [store, i64, ['i64->ptr', w], 48, rc],
+                                        [store, i64, ['i64->ptr', w], 0, wake],
+                                        ['set!', wake, w]
+                                    ]
+                                ],
+                                ['set!', w, n]
+                            ]
+                        ]
+                    ]
+                ],
+                [ret, wake]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_upb_flush_dirty_locked",
+            [[sb, i64], [r, i64], [wake0, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['==', [load, i64, ['i64->ptr', r], 4064], 0], [ret, wake0]],
+            [
+                'let',
+                [[wake, i64, wake0]],
+                [
+                    while,
+                    ['!=', [load, i64, ['i64->ptr', r], 4208], 0],
+                    [
+                        'let*',
+                        [
+                            [cur, i64, [load, i64, ['i64->ptr', r], 4208]],
+                            [fd, i64, ['-', cur, 1]],
+                            [e, i64, [call, "rt_acr_upb_ent", r, fd]],
+                            [code, i64, ['and', [shr, [load, i64, ['i64->ptr', e], 16], 32], 4294967295]],
+                            [next, i64, ['if', ['<=', code, 1], 0, ['-', code, 1]]]
+                        ],
+                        [store, i64, ['i64->ptr', e], 16, ['and', [load, i64, ['i64->ptr', e], 16], 4294967295]],
+                        [store, i64, ['i64->ptr', r], 4208, next],
+                        ['if', ['==', next, 0], [store, i64, ['i64->ptr', r], 4216, 0]],
+                        ['set!', wake, [call, "rt_acr_upb_deliver_locked", sb, r, fd, wake]]
+                    ]
+                ],
+                [ret, wake]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_upb_find_locked",
+            [[whd, i64], [r, i64], [fd, i64], [id, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let-mv',
+                [[c0, i64], [noff, i64]],
+                [call, "rt_acr_reactor_fd_iter", whd, fd],
+                [
+                    'let',
+                    [[w, i64, c0]],
+                    [
+                        while,
+                        ['!=', w, 0],
+                        [
+                            'if',
+                            ['and', ['==', [load, i64, ['i64->ptr', w], 104], id], ['==', [load, i64, ['i64->ptr', w], 112], 3]],
+                            [ret, w]
+                        ],
+                        ['set!', w, [load, i64, ['i64->ptr', ['+', w, noff]], 0]]
+                    ]
+                ]
             ],
             [
-                'if',
+                'let',
+                [[slot, i64, ['+', r, 4088]]],
                 [
-                    'and',
-                    ['!=', w, 0],
-                    ['==', [load, i64, ['i64->ptr', w], 112], 4],
-                    ['==', [load, i64, ['i64->ptr', w], 120], 0],
-                    ['==', [load, i64, ['i64->ptr', w], 88], 0],
-                    ['<=', res, [load, i64, ['i64->ptr', w], 192]]
+                    while,
+                    ['!=', [load, i64, ['i64->ptr', slot], 0], 0],
+                    [
+                        'let',
+                        [[w, i64, [load, i64, ['i64->ptr', slot], 0]]],
+                        [
+                            'if',
+                            ['==', [load, i64, ['i64->ptr', w], 104], id],
+                            [progn, [store, i64, ['i64->ptr', slot], 0, [load, i64, ['i64->ptr', w], 0]], [ret, ['-', 0, w]]]
+                        ],
+                        ['set!', slot, w]
+                    ]
+                ]
+            ],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_acr_upb_cqe_locked",
+            [[sb, i64], [r, i64], [id, i64], [res, i64], [flags, i64], [wake0, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[kind, i64, [shr, id, 60]], [rc, i64, res]],
+                ['if', ['==', kind, 6], [tailcall, "rt_acr_upb_ms_cqe_locked", sb, r, id, res, flags, wake0]],
+                [
+                    'if',
+                    ['==', kind, 4],
+                    [
+                        'if',
+                        ['u>', ['and', id, 131071], 65536],
+                        [tailcall, "rt_acr_upb_accept_cqe_locked", sb, r, id, res, flags, wake0]
+                    ],
+                    [
+                        'if',
+                        ['==', kind, 5],
+                        [tailcall, "rt_acr_udp_cqe", sb, r, id, res, flags, wake0],
+                        [
+                            progn,
+                            ['set!', rc, [call, "rt_acr_zc_cqe", r, id, res, flags]],
+                            ['if', ['!=', ['and', flags, 8], 0], [ret, wake0]]
+                        ]
+                    ]
                 ],
+                [store, i64, ['i64->ptr', r], 368, ['-', [load, i64, ['i64->ptr', r], 368], 1]],
                 [
                     'let*',
                     [
-                        [base, i64, [load, i64, ['i64->ptr', r], 4072]],
-                        [ring, i64, [load, i64, ['i64->ptr', r], 4064]],
-                        [tail, i64, [load, i64, ['i64->ptr', r], 4080]],
-                        [re, i64, ['+', ring, [shl, ['and', tail, ['-', [load, i64, ['i64->ptr', r], 376], 1]], 4]]],
-                        [nxt, i64, [load, i64, ['i64->ptr', w], 0]],
-                        [prv, i64, [load, i64, ['i64->ptr', w], 8]],
-                        ['rem', i64, ['-', [load, i64, ['i64->ptr', sb], 32], 1]]
+                        [whd, i64, ['+', sb, 24]],
+                        [w0, i64, [call, "rt_acr_upb_find_locked", whd, r, ['-', ['and', id, 131071], 1], id]],
+                        [w, i64, ['if', ['<', w0, 0], ['-', 0, w0], w0]]
                     ],
-                    [
-                        memcpy,
-                        ['i64->ptr', [load, i64, ['i64->ptr', w], 184]],
-                        ['i64->ptr', ['+', base, [shl, bid, 12]]],
-                        res
-                    ],
-                    [store, i64, ['i64->ptr', re], 0, ['+', base, [shl, bid, 12]]],
-                    [store, i32, ['i64->ptr', re], 8, [trunc, i32, 4096]],
-                    [store, i16, ['i64->ptr', re], 12, [trunc, i16, bid]],
-                    ['set!', tail, ['and', ['+', tail, 1], 65535]],
-                    [store, i64, ['i64->ptr', r], 4080, tail],
-                    ['store-rel', i16, ['i64->ptr', ring], 14, [trunc, i16, tail]],
-                    [store, i64, ['i64->ptr', r], 344, ['+', [load, i64, ['i64->ptr', r], 344], 1]],
-                    ['if', ['==', ['and', flags, 2], 0], [store, i64, ['i64->ptr', e], 0, 0]],
-                    [store, i64, ['i64->ptr', r], 272, 1],
-                    [
-                        'if',
-                        ['!=', ['and', flags, 2], 0],
-                        [store, i64, ['i64->ptr', r], 200, ['+', [load, i64, ['i64->ptr', r], 200], 1]]
-                    ],
-                    [
-                        'if',
-                        ['!=', prv, 0],
-                        [store, i64, ['i64->ptr', prv], 0, nxt],
-                        [store, i64, ['i64->ptr', sb], 24, nxt]
-                    ],
-                    ['if', ['!=', nxt, 0], [store, i64, ['i64->ptr', nxt], 8, prv]],
-                    [store, i64, ['i64->ptr', slot], 8, 0],
-                    [store, i64, ['i64->ptr', w], 8, 0],
-                    [store, i64, ['i64->ptr', w], 120, 0],
-                    [store, i64, ['i64->ptr', w], 128, 0],
-                    ['if', ['==', [load, i64, ['i64->ptr', r], 280], w], [store, i64, ['i64->ptr', r], 280, nxt]],
-                    [
-                        'if',
-                        ['==', 'rem', 0],
-                        [progn, ['store-rel', i64, ['i64->ptr', sb], 80, 0], ['store-rel', i64, ['i64->ptr', sb], 40, 0]]
-                    ],
-                    ['store-rel', i64, ['i64->ptr', sb], 32, 'rem'],
-                    [store, i64, ['i64->ptr', w], 48, res],
+                    ['if', ['==', w, 0], [ret, wake0]],
+                    ['if', ['>', w0, 0], ['call-void', "rt_acr_reactor_unlink_locked", whd, w]],
+                    [store, i64, ['i64->ptr', w], 48, ['if', ['and', ['<', w0, 0], ['<=', rc, 0]], -125, rc]],
+                    [store, i64, ['i64->ptr', w], 176, flags],
                     [store, i64, ['i64->ptr', w], 0, wake0],
                     [ret, w]
                 ]
             ]
         ]
     ].
-
-%% Return the completion-side routines: multishot RECV and SEND CQE delivery, SEND
-%% cancellation and ring teardown. Each keeps kernel-visible memory reserved until it is safe.
-% local
-xa_acr_upb_cqe_routines() ->
-    [[routine, "rt_acr_upb_dirty_mark_locked", [[r, i64], [fd, i64]], '->', nil, [attrs, noguard], ['let', [[e, i64, [call, "rt_acr_upb_ent", r, fd]]], ['if', ['!=', ['and', [load, i64, ['i64->ptr', e], 16], -4294967296], 0], [ret]], ['let', [[tail, i64, [load, i64, ['i64->ptr', r], 4216]]], ['if', ['==', tail, 0], [store, i64, ['i64->ptr', r], 4208, ['+', fd, 1]], ['let', [[te, i64, [call, "rt_acr_upb_ent", r, ['-', tail, 1]]]], [store, i64, ['i64->ptr', te], 16, ['or', ['and', [load, i64, ['i64->ptr', te], 16], 4294967295], [shl, ['+', fd, 2], 32]]]]], [store, i64, ['i64->ptr', r], 4216, ['+', fd, 1]], [store, i64, ['i64->ptr', e], 16, ['or', ['and', [load, i64, ['i64->ptr', e], 16], 4294967295], [shl, 1, 32]]]]]], [routine, "rt_acr_upb_ms_cqe_locked", [[sb, i64], [r, i64], [id, i64], [res, i64], [flags, i64], [wake0, i64]], '->', [i64], [attrs, noguard], ['let*', [[fd, i64, ['-', ['and', id, 131071], 1]], [e, i64, [call, "rt_acr_upb_ent", r, fd]], [bid, i64, ['and', [shr, flags, 16], 65535]], [buf, i64, ['if', ['and', ['!=', ['and', flags, 1], 0], ['!=', res, -105], ['u<', bid, [load, i64, ['i64->ptr', r], 376]]], 1, 0]]], ['if', ['!=', buf, 0], [store, i64, ['i64->ptr', r], 336, ['+', [load, i64, ['i64->ptr', r], 336], 1]]], ['if', ['!=', [load, i64, ['i64->ptr', e], 0], id], [progn, ['if', ['!=', buf, 0], ['call-void', "rt_acr_upb_recycle_locked", r, bid]], [ret, wake0]]], xa_acr_upb_ms_cqe_fast_form(), ['if', ['!=', buf, 0], ['if', ['>', res, 0], ['call-void', "rt_acr_upb_push_locked", r, e, bid, res], ['call-void', "rt_acr_upb_recycle_locked", r, bid]]], ['if', ['==', ['and', flags, 2], 0], [progn, [store, i64, ['i64->ptr', e], 0, 0], ['if', ['==', res, -105], [store, i64, ['i64->ptr', r], 352, ['+', [load, i64, ['i64->ptr', r], 352], 1]]], ['if', ['or', ['==', res, 0], ['and', ['<', res, 0], ['!=', res, -105], ['!=', res, -125]]], [store, i64, ['i64->ptr', e], 24, ['if', ['==', res, 0], 1, res]]]]], ['if', ['>', res, 0], [store, i64, ['i64->ptr', r], 272, 1]], ['if', ['!=', ['and', flags, 2], 0], [store, i64, ['i64->ptr', r], 200, ['+', [load, i64, ['i64->ptr', r], 200], 1]]], ['call-void', "rt_acr_upb_dirty_mark_locked", r, fd], [ret, wake0]]], [routine, "rt_acr_upb_deliver_locked", [[sb, i64], [r, i64], [fd, i64], [wake0, i64]], '->', [i64], [attrs, noguard], ['let', [[e, i64, [call, "rt_acr_upb_ent", r, fd]], [wake, i64, wake0]], [store, i64, ['i64->ptr', e], 16, ['and', [load, i64, ['i64->ptr', e], 16], 4294967295]], ['let-mv', [[c0, i64], [noff, i64]], [call, "rt_acr_reactor_fd_iter", ['+', sb, 24], fd], ['let', [[w, i64, c0]], [while, ['!=', w, 0], ['let', [[n, i64, [load, i64, ['i64->ptr', ['+', w, noff]], 0]]], ['if', ['==', [load, i64, ['i64->ptr', w], 112], 4], ['let', [[rc, i64, [call, "rt_acr_upb_take_locked", r, e, [load, i64, ['i64->ptr', w], 184], [load, i64, ['i64->ptr', w], 192]]]], ['if', ['==', rc, 0], ['let', [['end', i64, [load, i64, ['i64->ptr', e], 24]]], [store, i64, ['i64->ptr', e], 24, 0], ['set!', rc, ['if', ['==', 'end', 1], -2000, ['if', ['!=', 'end', 0], 'end', ['if', ['==', [load, i64, ['i64->ptr', e], 0], 0], -105, 0]]]]]], ['if', ['==', rc, 0], [ret, wake]], ['call-void', "rt_acr_reactor_unlink_locked", ['+', sb, 24], w], [store, i64, ['i64->ptr', w], 48, rc], [store, i64, ['i64->ptr', w], 0, wake], ['set!', wake, w]]], ['set!', w, n]]]]], [ret, wake]]], [routine, "rt_acr_upb_flush_dirty_locked", [[sb, i64], [r, i64], [wake0, i64]], '->', [i64], [attrs, noguard], ['if', ['==', [load, i64, ['i64->ptr', r], 4064], 0], [ret, wake0]], ['let', [[wake, i64, wake0]], [while, ['!=', [load, i64, ['i64->ptr', r], 4208], 0], ['let*', [[cur, i64, [load, i64, ['i64->ptr', r], 4208]], [fd, i64, ['-', cur, 1]], [e, i64, [call, "rt_acr_upb_ent", r, fd]], [code, i64, ['and', [shr, [load, i64, ['i64->ptr', e], 16], 32], 4294967295]], [next, i64, ['if', ['<=', code, 1], 0, ['-', code, 1]]]], [store, i64, ['i64->ptr', e], 16, ['and', [load, i64, ['i64->ptr', e], 16], 4294967295]], [store, i64, ['i64->ptr', r], 4208, next], ['if', ['==', next, 0], [store, i64, ['i64->ptr', r], 4216, 0]], ['set!', wake, [call, "rt_acr_upb_deliver_locked", sb, r, fd, wake]]]], [ret, wake]]], [routine, "rt_acr_upb_find_locked", [[whd, i64], [r, i64], [fd, i64], [id, i64]], '->', [i64], [attrs, noguard], ['let-mv', [[c0, i64], [noff, i64]], [call, "rt_acr_reactor_fd_iter", whd, fd], ['let', [[w, i64, c0]], [while, ['!=', w, 0], ['if', ['and', ['==', [load, i64, ['i64->ptr', w], 104], id], ['==', [load, i64, ['i64->ptr', w], 112], 3]], [ret, w]], ['set!', w, [load, i64, ['i64->ptr', ['+', w, noff]], 0]]]]], ['let', [[slot, i64, ['+', r, 4088]]], [while, ['!=', [load, i64, ['i64->ptr', slot], 0], 0], ['let', [[w, i64, [load, i64, ['i64->ptr', slot], 0]]], ['if', ['==', [load, i64, ['i64->ptr', w], 104], id], [progn, [store, i64, ['i64->ptr', slot], 0, [load, i64, ['i64->ptr', w], 0]], [ret, ['-', 0, w]]]], ['set!', slot, w]]]], [ret, 0]], [routine, "rt_acr_upb_cqe_locked", [[sb, i64], [r, i64], [id, i64], [res, i64], [flags, i64], [wake0, i64]], '->', [i64], [attrs, noguard], ['let', [[kind, i64, [shr, id, 60]], [rc, i64, res]], ['if', ['==', kind, 6], [tailcall, "rt_acr_upb_ms_cqe_locked", sb, r, id, res, flags, wake0]], ['if', ['==', kind, 4], ['if', ['u>', ['and', id, 131071], 65536], [tailcall, "rt_acr_upb_accept_cqe_locked", sb, r, id, res, flags, wake0]], ['if', ['==', kind, 5], [tailcall, "rt_acr_udp_cqe", sb, r, id, res, flags, wake0], [progn, ['set!', rc, [call, "rt_acr_zc_cqe", r, id, res, flags]], ['if', ['!=', ['and', flags, 8], 0], [ret, wake0]]]]], [store, i64, ['i64->ptr', r], 368, ['-', [load, i64, ['i64->ptr', r], 368], 1]], ['let*', [[whd, i64, ['+', sb, 24]], [w0, i64, [call, "rt_acr_upb_find_locked", whd, r, ['-', ['and', id, 131071], 1], id]], [w, i64, ['if', ['<', w0, 0], ['-', 0, w0], w0]]], ['if', ['==', w, 0], [ret, wake0]], ['if', ['>', w0, 0], ['call-void', "rt_acr_reactor_unlink_locked", whd, w]], [store, i64, ['i64->ptr', w], 48, ['if', ['and', ['<', w0, 0], ['<=', rc, 0]], -125, rc]], [store, i64, ['i64->ptr', w], 176, flags], [store, i64, ['i64->ptr', w], 0, wake0], [ret, w]]]]].
 
 %% Return the cancellation and teardown routines: reserved-waiter cancellation (oneshot ADDs and SEND
 %% ops), ring retirement, and the test counters. None releases memory the kernel may still touch.

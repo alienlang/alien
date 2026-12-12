@@ -1639,68 +1639,10 @@ fn xa_air_rt_core_io_err_part_3() -> Val {
     ]
 }
 
-/// Core I/O and error-trap routines rt_core_fmt_u64 through rt_err_len_type (part 4 of 4 of xa-air-rt-core-io-err-routines).
+/// Core I/O and error-trap routines rt_err_arity_clo through rt_err_len_type (part 4 of 4 of xa-air-rt-core-io-err-routines).
 // local
 fn xa_air_rt_core_io_err_part_4() -> Val {
     vec![
-        vec![
-            sym("routine"),
-            "rt_core_fmt_u64",
-            vec![vec![sym("u"), sym("i64")]],
-            sym("->"),
-            vec![sym("val")],
-            vec![
-                sym("let"),
-                vec![
-                    vec![sym("buf"), sym("ptr"), vec![sym("alloca"), 24]],
-                    vec![sym("i"), sym("i64"), 24],
-                    vec![sym("v"), sym("i64"), sym("u")]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), sym("v"), 0],
-                    vec![
-                        sym("progn"),
-                        vec![sym("set!"), sym("i"), 23],
-                        vec![sym("store"), sym("i8"), sym("buf"), 23, vec![sym("trunc"), sym("i8"), 48]]
-                    ],
-                    vec![
-                        sym("while"),
-                        vec![sym("!="), sym("v"), 0],
-                        vec![
-                            sym("let"),
-                            vec![
-                                vec![sym("q"), sym("i64"), vec![sym("udiv"), sym("v"), 10]],
-                                vec![sym("r"), sym("i64"), vec![sym("urem"), sym("v"), 10]]
-                            ],
-                            vec![sym("set!"), sym("i"), vec![sym("-"), sym("i"), 1]],
-                            vec![
-                                sym("store"),
-                                sym("i8"),
-                                sym("buf"),
-                                sym("i"),
-                                vec![sym("trunc"), sym("i8"), vec![sym("+"), 48, sym("r")]]
-                            ],
-                            vec![sym("set!"), sym("v"), sym("q")]
-                        ]
-                    ]
-                ],
-                vec![
-                    sym("let*"),
-                    vec![
-                        vec![sym("n"), sym("i64"), vec![sym("-"), 24, sym("i")]],
-                        vec![sym("s"), sym("val"), vec![sym("call"), "rt_str_alloc", sym("n")]]
-                    ],
-                    vec![
-                        sym("memcpy"),
-                        vec![sym("i64->ptr"), vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("s")], 2], 16]],
-                        vec![sym("ptr+"), sym("buf"), sym("i")],
-                        sym("n")
-                    ],
-                    vec![sym("ret"), sym("s")]
-                ]
-            ]
-        ],
         vec![
             sym("routine"),
             "rt_err_arity_clo",
@@ -1784,7 +1726,12 @@ fn xa_air_rt_core_io_err_part_4() -> Val {
                                 vec![
                                     sym("m3"),
                                     sym("val"),
-                                    vec![sym("call"), "rt_str_append2", sym("m2"), vec![sym("call"), "rt_core_fmt_u64", sym("ar")]]
+                                    vec![
+                                        sym("call"),
+                                        "rt_str_append2",
+                                        sym("m2"),
+                                        vec![sym("call"), "rt_b_number_to_string", vec![sym("fix-word"), vec![sym("shl"), sym("ar"), 3]]]
+                                    ]
                                 ],
                                 vec![
                                     sym("m4"),
@@ -1809,7 +1756,12 @@ fn xa_air_rt_core_io_err_part_4() -> Val {
                                 vec![
                                     sym("m7"),
                                     sym("val"),
-                                    vec![sym("call"), "rt_str_append2", sym("m6"), vec![sym("call"), "rt_core_fmt_u64", sym("got")]]
+                                    vec![
+                                        sym("call"),
+                                        "rt_str_append2",
+                                        sym("m6"),
+                                        vec![sym("call"), "rt_b_number_to_string", vec![sym("fix-word"), vec![sym("shl"), sym("got"), 3]]]
+                                    ]
                                 ],
                                 vec![
                                     sym("m8"),

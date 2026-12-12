@@ -212,7 +212,7 @@ fn xae_t18_leaf_test(s: String, val: Val) -> Val {
             sym("ok"),
             (if numberp(val) { (if (!f64p(val)) { xae_fix61p(val) } else { None }) } else { None })
         )
-    } else if ((s == "int") || (s == "integer")) {
+    } else if (s == "int") {
         cons(sym("ok"), (numberp(val) && (!f64p(val))))
     } else if ((s == "num") || (s == "number")) {
         cons(sym("ok"), (numberp(val) || f64p(val)))
@@ -232,7 +232,7 @@ fn xae_t18_leaf_test(s: String, val: Val) -> Val {
         cons(sym("ok"), (val.is_none() || pairp(val)))
     } else if (s == "pair") {
         cons(sym("ok"), pairp(val))
-    } else if ((s == "vec") || (s == "vector") || (s == "tuple")) {
+    } else if ((s == "vec") || (s == "vector")) {
         cons(sym("ok"), xae_vecp(val))
     } else if (s == "pvec") {
         cons(sym("ok"), (if al_truthy(&(xae_plain_vec_p(val))) { pvecp(val) } else { None }))
@@ -362,13 +362,8 @@ fn xae_t18_compound_type_test(ty: Val, raw_ty: Val, val: Val, smap: Val, tpset: 
     let n = xae_proper_list_len_loop(args, 0);
     if (n < 0) {
         xae_raise(concat("Match error: type pattern cannot test ", xae_format_sexp(raw_ty)))
-    } else if ((hs == "quote") && (n == 1)) {
-        let qv = head(args);
-        if (symbolp(qv) && (!qv.is_none()) && (!(al_eq(qv, true))) && (qv.to_string().len() > 0)) {
-            al_eq(val, qv)
-        } else {
-            xae_raise(concat("Type error: invalid quoted type '", xae_format_sexp(qv), ", expected a symbol literal"))
-        }
+    } else if ((hs == "quote") && (n == 1) && symbolp(head(args)) && (!head(args).is_none())) {
+        al_eq(val, head(args))
     } else if ((hs == "?") && (n == 1)) {
         (if val.is_none() { true } else { xae_t18_type_test_p(head(args), val, smap, tpset) })
     } else if ((hs == "or") && (n >= 1)) {
@@ -490,13 +485,8 @@ fn xae_t18_chk_compound_ty(ty: Val, raw_ty: Val, nom_p: Val, refine_p: Val, rec_
     let n = xae_proper_list_len_loop(args, 0);
     if (n < 0) {
         xae_raise(concat("Match error: type pattern cannot test ", xae_format_sexp(raw_ty)))
-    } else if ((hs == "quote") && (n == 1)) {
-        let qv = head(args);
-        if (symbolp(qv) && (!qv.is_none()) && (!(al_eq(qv, true))) && (qv.to_string().len() > 0)) {
-            true
-        } else {
-            xae_raise(concat("Type error: invalid quoted type '", xae_format_sexp(qv), ", expected a symbol literal"))
-        }
+    } else if ((hs == "quote") && (n == 1) && symbolp(head(args)) && (!head(args).is_none())) {
+        true
     } else if ((hs == "?") && (n == 1)) {
         rec_chk(head(args))
     } else if ((hs == "or") && (n >= 1)) {
@@ -2144,17 +2134,6 @@ pub fn xae_t18b_chk_bi_opaque(h: String, args: Val, env: Val, tpset: Val, ctx: V
         (h == "hash") ||
         (h == "vec->list") ||
         (h == "vec-slice") ||
-        (h == "vec-sub") ||
-        (h == "vec-append") ||
-        (h == "vec-take") ||
-        (h == "vec-drop") ||
-        (h == "vec-tail") ||
-        (h == "vec-copy") ||
-        (h == "vec-concat") ||
-        (h == "pvec-ref") ||
-        (h == "pvec-get") ||
-        (h == "pvec-get-or") ||
-        (h == "pvec-len") ||
         (h == "slice") ||
         (h == "sub") ||
         (h == "car") ||
@@ -2178,20 +2157,6 @@ pub fn xae_t18b_chk_bi_opaque(h: String, args: Val, env: Val, tpset: Val, ctx: V
         (h == "vec-set") ||
         (h == "vec-get-or")) {
         xae_t18b_chk_opaque_args(args, 0, 2, env, tpset, ctx)
-    } else if ((h == "vec-push") || (h == "pvec-push") || (h == "pvec-set")) {
-        xae_t18b_chk_opaque_args(args, 0, 1, env, tpset, ctx)
-    } else if (h == "pmap-vec") {
-        if (pairp(args) && pairp(tail(args))) {
-            xae_t18b_chk_opaque_args(tail(args), 0, 1, env, tpset, ctx)
-        } else {
-            true
-        }
-    } else if (h == "pfold") {
-        if (pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))) && pairp(tail(tail(tail(args))))) {
-            xae_t18b_chk_opaque_args(tail(tail(tail(args))), 0, 1, env, tpset, ctx)
-        } else {
-            true
-        }
     } else if (h == "map") {
         xae_t18b_chk_opaque_keys(args, env, tpset, ctx)
     } else {

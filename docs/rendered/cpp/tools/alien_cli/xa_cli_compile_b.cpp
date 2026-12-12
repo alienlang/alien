@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 75 fns, 0 structs | 29 effectful]
+// [Alien pure view (cpp) | 65 fns, 0 structs | 27 effectful]
 // effects: sys-exec=2
 
 #include <any>
@@ -461,21 +461,6 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));
   return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
-inline int64_t al_bytes_skip_ws(const std::string& s, int64_t i) {
-  while (i >= 0 && static_cast<std::size_t>(i) < s.size()) {
-    const unsigned char c = static_cast<unsigned char>(s[static_cast<std::size_t>(i)]);
-    if (c == 32 || c == 9 || c == 10 || c == 13) ++i; else break;
-  }
-  return i;
-}
-inline int64_t al_bytes_scan_atom(const std::string& s, int64_t i) {
-  while (i >= 0 && static_cast<std::size_t>(i) < s.size()) {
-    const unsigned char c = static_cast<unsigned char>(s[static_cast<std::size_t>(i)]);
-    if (c <= 32 || c == '(' || c == ')' || c == '"' || c == ';') break;
-    ++i;
-  }
-  return i;
-}
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 inline std::string al_read_file(const std::string&) { return {}; }
@@ -484,7 +469,6 @@ inline int64_t al_sys_time_ns() { return 0; }
 inline int64_t al_sys_unlink(const std::string&) { return 0; }
 
 [[nodiscard]] XacResult<AlVal> xac_parse_lisp(std::string src);
-[[nodiscard]] bool xac_is_delim(int64_t cc);
 
 /// Return true iff source text src contains none of the conservative actor/import/socket needles.
 [[nodiscard]] bool xac_acr_no_needles_p(std::string src, XacStrlist needles) {
@@ -584,7 +568,6 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     "check-contracts",
     "lib",
     "lib-prefix",
-    "freestanding",
     "minos",
     "sdk-version",
     "android-api",
@@ -822,244 +805,47 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Atomically publish a Layer-3 cache hit via zero-fork CSPRNG sibling staging + `sys-rename` when the parent directory
-/// is safe (falling back to a private staging dir), never following output symlinks.
+/// Atomically publish a Layer-3 cache hit via a private staging dir + `sys-rename` (never following output symlinks).
 // local
 // effects: (!io !fs !exec !try)
 [[nodiscard]] int64_t xac_mc_publish_hit(XacOpts opts, std::string art_hit, AlVal bpair, int64_t t0) {
   const auto is_obj = (!(al_is_null(al_get(opts, "out-obj"))));
   const auto out_p = al_if(al_truthy(is_obj), [&]() { return al_get(opts, "out-obj"); }, [&]() { return al_get(opts, "bin"); });
   const auto mode = (al_truthy(is_obj) ? int64_t{420} : int64_t{493});
-  const auto pdir = xac_dirname(out_p);
-  const auto uuid = al_if(al_truthy(xac_staging_dir_safe_for_file_p(pdir)), [&]() { return xac_read_proc_uuid(); }, [&]() { return nullptr; });
-  const auto fast_tmp = al_if(al_truthy(uuid), [&]() { return xac_path_join(pdir, al_cat(".alien-out.", uuid)); }, [&]() { return nullptr; });
-  if (al_is_str(fast_tmp) && al_is_null(xac_try_lstat(fast_tmp))) {
-    const auto wr = al_try([=]() -> AlVal {
-      return al_and(
-        bytes_write_file(art_hit, fast_tmp, mode),
-        [&]() -> AlVal {
-          return sys_rename(fast_tmp, out_p);
-        }
-      );
-    });
-    const auto ok = al_and(al_eq(al_at_c<0>(wr), al_sym("ok")), [&]() -> AlVal { return al_at_c<1>(wr); });
-    [[maybe_unused]] const auto _ul = [&]() -> AlVal {
-      if (al_truthy(ok)) {
-        return nullptr;
-      } else {
-        return al_try([=]() -> AlVal {
-          return al_sys_unlink(fast_tmp);
-        });
-      }
-    }();
-    [[maybe_unused]] const auto _cb = xac_cleanup_bundle(bpair);
-    if (al_truthy(ok)) {
-      (void)(xac_emit_build_ok_sized(opts, out_p, "mod-cache", "", t0, al_len(art_hit)));
-      return int64_t{0};
-    } else {
-      return xac_err_opts(
-        opts,
-        "compile",
-        al_cat("could not publish output: ", out_p),
-        int64_t{1},
-        t0
-      );
-    }
-  } else {
-    return xac_let_ok_with(
-      e(
-        [&]() -> AlVal {
-          (void)(xac_cleanup_bundle(bpair));
-          return xac_err_opts(opts, "compile", e, int64_t{1}, t0);
-        }()
-      ),
-      tmp_dir(xac_build_staging_dir(out_p))(),
+  return xac_let_ok_with(
+    e(
       [&]() -> AlVal {
-        const auto staged = xac_path_join(tmp_dir, "out.bin");
-        const auto wr = al_try([=]() -> AlVal {
-          return al_and(
-            bytes_write_file(art_hit, staged, mode),
-            [&]() -> AlVal {
-              return sys_rename(staged, out_p);
-            }
-          );
-        });
-        [[maybe_unused]] const auto _rm = xac_rm_temp_dir(tmp_dir);
-        [[maybe_unused]] const auto _cb = xac_cleanup_bundle(bpair);
-        if (al_eq(al_at_c<0>(wr), al_sym("ok")) && al_truthy(al_at_c<1>(wr))) {
-          (void)(xac_emit_build_ok_sized(opts, out_p, "mod-cache", "", t0, al_len(art_hit)));
-          return int64_t{0};
-        } else {
-          return xac_err_opts(
-            opts,
-            "compile",
-            al_cat("could not publish output: ", out_p),
-            int64_t{1},
-            t0
-          );
-        }
+        (void)(xac_cleanup_bundle(bpair));
+        return xac_err_opts(opts, "compile", e, int64_t{1}, t0);
       }()
-    );
-  }
-}
-
-/// Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact.
-// local
-// effects: (!io !fs !net !exec !try)
-[[nodiscard]] int64_t xac_compile_staged_miss(XacOpts eff_opts, std::string compiler, std::string self_dir, int64_t t0, AlVal mc_dir, AlVal comp_fp, AlVal art_key, AlVal art_path, std::string eff_work_path, AlVal bpair, AlVal direct_stage) {
-  const auto opts_mc = al_if((al_is_str(mc_dir) && al_is_str(comp_fp)), [&]() { return al_put(al_put(eff_opts, "_mc-dir", mc_dir), "_mc-comp-fp", comp_fp); }, [&]() { return eff_opts; });
-  const auto opts_w = al_put(al_put(opts_mc, "orig-file", xac_orig_label(eff_opts, "file")), "file", eff_work_path);
-  const auto rc = [&]() -> AlVal {
-    if (al_truthy(al_get(opts_w, "opt"))) {
-      return xac_let_tagged(
-        e(
+    ),
+    tmp_dir(xac_build_staging_dir(out_p))(),
+    [&]() -> AlVal {
+      const auto staged = xac_path_join(tmp_dir, "out.bin");
+      const auto wr = al_try([=]() -> AlVal {
+        return al_and(
+          bytes_write_file(art_hit, staged, mode),
           [&]() -> AlVal {
-            (void)(xac_cleanup_source_stage(direct_stage));
-            (void)(xac_cleanup_bundle(bpair));
-            return xac_err_opts(opts_w, "opt", e, int64_t{1}, t0);
-          }()
-        ),
-        al_sym("expanded"),
-        mac_path,
-        mpair,
-        xac_macro_source_input(opts_w, al_cons(nullptr, compiler), eff_work_path, bpair, true),
-        xac_let_ok_with(
-          e(
-            [&]() -> AlVal {
-              (void)(xac_cleanup_mac(mpair));
-              (void)(xac_cleanup_source_stage(direct_stage));
-              (void)(xac_cleanup_bundle(bpair));
-              return xac_err_opts(opts_w, "opt", e, int64_t{1}, t0);
-            }()
-          ),
-          (opt_pair(xac_run_egraph_opt(opts_w, self_dir, mac_path)))(),
-          [&]() -> AlVal {
-            const auto r2 = xac_do_compile_with(al_put(opts_w, "file", al_tail(opt_pair)), compiler, self_dir, t0);
-            (void)(xac_cleanup_opt_pair(opt_pair));
-            (void)(xac_cleanup_mac(mpair));
-            (void)(xac_cleanup_source_stage(direct_stage));
-            (void)(xac_cleanup_bundle(bpair));
-            return r2;
-          }()
-        )
-      );
-    } else {
-      const auto mac = xac_macro_compile_input(opts_w, al_cons(nullptr, compiler), eff_work_path, bpair);
-      const auto mpair = al_if(al_eq(al_head(mac), al_sym("expanded")), [&]() { return al_tail(mac); }, [&]() { return nullptr; });
-      const auto run_opts = al_if(al_truthy(mpair), [&]() { return al_put(opts_w, "file", al_tail(mpair)); }, [&]() { return opts_w; });
-      const auto r2 = xac_do_compile_with(run_opts, compiler, self_dir, t0);
-      (void)(xac_cleanup_mac(mpair));
-      (void)(xac_cleanup_source_stage(direct_stage));
-      (void)(xac_cleanup_bundle(bpair));
-      return r2;
-    }
-  }();
-  if ((rc == int64_t{0}) && al_is_str(art_path) && al_is_str(art_key) && al_is_str(mc_dir)) {
-    const auto out_p = al_or(al_get(eff_opts, "out-obj"), [&]() -> AlVal { return al_get(eff_opts, "bin"); });
-    const auto rd = al_try([=]() -> AlVal {
-      return al_read_file(out_p);
-    });
-    if (al_eq(al_at_c<0>(rd), al_sym("ok")) && al_is_str(al_at_c<1>(rd))) {
-      (void)(xac_mc_art_write(mc_dir, art_path, art_key, al_at_c<1>(rd)));
-    }
-  }
-  return rc;
-}
-
-/// Compile a single --file input via import bundling + optional `--mod-cache` (single batched stat, zero-disk-write Layer-3 hit).
-// local
-// effects: (!io !fs !net !exec !try)
-[[nodiscard]] int64_t xac_do_compile_bundled(XacOpts eff_opts, std::string file_p, std::string compiler, std::string self_dir, int64_t t0, bool lib_ok) {
-  const auto mc_res = xac_mc_resolve_dir_checked(eff_opts);
-  if (al_eq(al_head(mc_res), al_sym("err"))) {
-    return xac_err_opts(eff_opts, "compile", al_tail(mc_res), int64_t{1}, t0);
-  } else {
-    const auto mc_dir = al_if(al_eq(al_head(mc_res), al_sym("ok")), [&]() { return al_tail(mc_res); }, [&]() { return nullptr; });
-    const auto fps = al_if(al_is_str(mc_dir), [&]() { return xac_mc_dual_fps(mc_dir, compiler); }, [&]() { return nullptr; });
-    const auto comp_rec = al_if(al_truthy(fps), [&]() { return al_at_c<0>(fps); }, [&]() { return nullptr; });
-    const auto comp_fp = al_if(al_truthy(comp_rec), [&]() { return al_at_c<2>(comp_rec); }, [&]() { return nullptr; });
-    const auto self_fp = al_if(al_truthy(fps), [&]() { return al_at_c<1>(fps); }, [&]() { return nullptr; });
-    const auto pre_mc = al_if((al_is_str(mc_dir) && al_is_str(self_fp)), [&]() { return al_cons(al_sym("ok"), al_cons(mc_dir, self_fp)); }, [&]() { return al_cons(al_sym("off"), nullptr); });
-    const auto art_elig = (al_is_str(self_fp) && al_is_str(comp_fp) && xac_mc_art_eligible_p(eff_opts));
-    const auto bres = xac_prepare_bundle_src_ex(
-      eff_opts,
-      file_p,
-      lib_ok,
-      self_dir,
-      al_cons(nullptr, compiler),
-      pre_mc,
-      comp_rec,
-      (!al_truthy(art_elig))
-    );
-    if (al_eq(al_head(bres), al_sym("err"))) {
-      return xac_err_opts(eff_opts, "compile", al_tail(bres), int64_t{1}, t0);
-    } else if (al_eq(al_head(bres), al_sym("raw")) || al_eq(al_head(bres), al_sym("direct-src"))) {
-      const auto is_dir = al_eq(al_head(bres), al_sym("direct-src"));
-      const auto raw_src = al_if(al_truthy(is_dir), [&]() { return al_tail(al_tail(bres)); }, [&]() { return al_at_c<2>(al_tail(bres)); });
-      const auto art_key = xac_mc_art_key(eff_opts, mc_dir, self_fp, comp_fp, self_dir, raw_src);
-      const auto art_path = al_if(al_is_str(art_key), [&]() { return xac_path_join(mc_dir, al_cat("art_", art_key, ".mc3")); }, [&]() { return nullptr; });
-      const auto art_hit = al_if(al_is_str(art_path), [&]() { return xac_mc_art_read(art_path, art_key); }, [&]() { return nullptr; });
-      if (al_is_str(art_hit)) {
-        return xac_mc_publish_hit(eff_opts, art_hit, nullptr, t0);
-      } else {
-        const auto mv = [&]() -> AlVal {
-          if (al_truthy(is_dir)) {
-            return nullptr;
-          } else {
-            const auto rv = al_tail(bres);
-            return xac_finish_bundle_macros(
-              eff_opts,
-              self_dir,
-              al_cons(nullptr, compiler),
-              comp_rec,
-              al_at_c<0>(rv),
-              al_at_c<1>(rv)
-            );
+            return sys_rename(staged, out_p);
           }
-        }();
-        const auto work_src = al_if(al_truthy(is_dir), [&]() { return raw_src; }, [&]() { return al_at_c<3>(mv); });
-        const auto st_res = al_if(((!al_truthy(is_dir)) || al_is_str(art_key)), [&]() { return xac_stage_source(work_src); }, [&]() { return al_cons(true, nullptr); });
-        if (!al_truthy(al_head(st_res))) {
-          return xac_err_opts(eff_opts, "compile", al_tail(st_res), int64_t{1}, t0);
-        } else {
-          const auto st_pair = al_tail(st_res);
-          const auto bpair = al_if(al_truthy(is_dir), [&]() { return nullptr; }, [&]() { return al_cons(std::vector<AlVal>{st_pair, al_at_c<0>(mv), al_at_c<1>(mv), al_at_c<2>(mv)}, al_tail(st_pair)); });
-          const auto direct_stage = al_if(al_truthy(is_dir), [&]() { return st_pair; }, [&]() { return nullptr; });
-          const auto eff_work_path = al_if(al_truthy(st_pair), [&]() { return al_tail(st_pair); }, [&]() { return al_head(al_tail(bres)); });
-          return xac_compile_staged_miss(
-            eff_opts,
-            compiler,
-            self_dir,
-            t0,
-            mc_dir,
-            comp_fp,
-            art_key,
-            art_path,
-            eff_work_path,
-            bpair,
-            direct_stage
-          );
-        }
+        );
+      });
+      [[maybe_unused]] const auto _rm = xac_rm_temp_dir(tmp_dir);
+      [[maybe_unused]] const auto _cb = xac_cleanup_bundle(bpair);
+      if (al_eq(al_at_c<0>(wr), al_sym("ok")) && al_truthy(al_at_c<1>(wr))) {
+        (void)(xac_emit_build_ok_sized(opts, out_p, "mod-cache", "", t0, al_len(art_hit)));
+        return int64_t{0};
+      } else {
+        return xac_err_opts(
+          opts,
+          "compile",
+          al_cat("could not publish output: ", out_p),
+          int64_t{1},
+          t0
+        );
       }
-    } else {
-      const auto is_b = al_eq(al_head(bres), al_sym("bundled"));
-      const auto bpair = al_if(al_truthy(is_b), [&]() { return al_tail(bres); }, [&]() { return nullptr; });
-      const auto work_path = al_if(al_truthy(is_b), [&]() { return al_tail(bpair); }, [&]() { return al_tail(bres); });
-      return xac_compile_staged_miss(
-        eff_opts,
-        compiler,
-        self_dir,
-        t0,
-        mc_dir,
-        comp_fp,
-        nullptr,
-        nullptr,
-        work_path,
-        bpair,
-        nullptr
-      );
-    }
-  }
+    }()
+  );
 }
 
 /// Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
@@ -1128,7 +914,101 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       }
     }
   } else {
-    return xac_do_compile_bundled(eff_opts, file_p, compiler, self_dir, t0, lib_ok);
+    const auto mc_res = xac_mc_resolve_dir_checked(eff_opts);
+    if (al_eq(al_head(mc_res), al_sym("err"))) {
+      return xac_err_opts(eff_opts, "compile", al_tail(mc_res), int64_t{1}, t0);
+    } else {
+      return xac_let_tagged(
+        e(xac_err_opts(eff_opts, "compile", e, int64_t{1}, t0)),
+        al_sym("bundled"),
+        work_path,
+        bpair,
+        xac_prepare_bundled_file_ex(
+          eff_opts,
+          file_p,
+          lib_ok,
+          self_dir,
+          al_cons(nullptr, compiler)
+        ),
+        [&]() -> AlVal {
+          const auto mc_dir = al_if(al_eq(al_head(mc_res), al_sym("ok")), [&]() { return al_tail(mc_res); }, [&]() { return nullptr; });
+          const auto comp_fp = al_if(al_is_str(mc_dir), [&]() { return xac_mc_comp_fp(mc_dir, compiler); }, [&]() { return nullptr; });
+          const auto self_fp = al_if(al_is_str(comp_fp), [&]() { return xac_mc_self_fp(mc_dir); }, [&]() { return nullptr; });
+          const auto work_src = al_if((al_is_str(self_fp) && xac_mc_art_eligible_p(eff_opts)), [&]() { return al_read_file(work_path); }, [&]() { return nullptr; });
+          const auto art_key = al_if(al_is_str(work_src), [&]() { return xac_mc_art_key(eff_opts, mc_dir, self_fp, comp_fp, self_dir, work_src); }, [&]() { return nullptr; });
+          const auto art_path = al_if(al_is_str(art_key), [&]() { return xac_path_join(mc_dir, al_cat("art_", art_key, ".mc3")); }, [&]() { return nullptr; });
+          const auto art_hit = al_if(al_is_str(art_path), [&]() { return xac_mc_art_read(art_path, art_key); }, [&]() { return nullptr; });
+          if (al_is_str(art_hit)) {
+            return xac_mc_publish_hit(eff_opts, art_hit, bpair, t0);
+          } else {
+            const auto st_res = al_if((al_is_null(bpair) && al_is_str(art_key)), [&]() { return xac_stage_source(work_src); }, [&]() { return al_cons(true, nullptr); });
+            if (!al_truthy(al_head(st_res))) {
+              return xac_err_opts(eff_opts, "compile", al_tail(st_res), int64_t{1}, t0);
+            } else {
+              const auto direct_stage = al_tail(st_res);
+              const auto eff_work_path = al_if(al_truthy(direct_stage), [&]() { return al_tail(direct_stage); }, [&]() { return work_path; });
+              const auto opts_mc = al_if((al_is_str(mc_dir) && al_is_str(comp_fp)), [&]() { return al_put(al_put(eff_opts, "_mc-dir", mc_dir), "_mc-comp-fp", comp_fp); }, [&]() { return eff_opts; });
+              const auto opts_w = al_put(al_put(opts_mc, "orig-file", xac_orig_label(eff_opts, "file")), "file", eff_work_path);
+              const auto rc = [&]() -> AlVal {
+                if (al_truthy(al_get(opts_w, "opt"))) {
+                  return xac_let_tagged(
+                    e(
+                      [&]() -> AlVal {
+                        (void)(xac_cleanup_source_stage(direct_stage));
+                        (void)(xac_cleanup_bundle(bpair));
+                        return xac_err_opts(opts_w, "opt", e, int64_t{1}, t0);
+                      }()
+                    ),
+                    al_sym("expanded"),
+                    mac_path,
+                    mpair,
+                    xac_macro_source_input(opts_w, al_cons(nullptr, compiler), eff_work_path, bpair, true),
+                    xac_let_ok_with(
+                      e(
+                        [&]() -> AlVal {
+                          (void)(xac_cleanup_mac(mpair));
+                          (void)(xac_cleanup_source_stage(direct_stage));
+                          (void)(xac_cleanup_bundle(bpair));
+                          return xac_err_opts(opts_w, "opt", e, int64_t{1}, t0);
+                        }()
+                      ),
+                      (opt_pair(xac_run_egraph_opt(opts_w, self_dir, mac_path)))(),
+                      [&]() -> AlVal {
+                        const auto r2 = xac_do_compile_with(al_put(opts_w, "file", al_tail(opt_pair)), compiler, self_dir, t0);
+                        (void)(xac_cleanup_opt_pair(opt_pair));
+                        (void)(xac_cleanup_mac(mpair));
+                        (void)(xac_cleanup_source_stage(direct_stage));
+                        (void)(xac_cleanup_bundle(bpair));
+                        return r2;
+                      }()
+                    )
+                  );
+                } else {
+                  const auto mac = xac_macro_compile_input(opts_w, al_cons(nullptr, compiler), eff_work_path, bpair);
+                  const auto mpair = al_if(al_eq(al_head(mac), al_sym("expanded")), [&]() { return al_tail(mac); }, [&]() { return nullptr; });
+                  const auto run_opts = al_if(al_truthy(mpair), [&]() { return al_put(opts_w, "file", al_tail(mpair)); }, [&]() { return opts_w; });
+                  const auto r2 = xac_do_compile_with(run_opts, compiler, self_dir, t0);
+                  (void)(xac_cleanup_mac(mpair));
+                  (void)(xac_cleanup_source_stage(direct_stage));
+                  (void)(xac_cleanup_bundle(bpair));
+                  return r2;
+                }
+              }();
+              if ((rc == int64_t{0}) && al_is_str(art_path)) {
+                const auto out_p = al_or(al_get(eff_opts, "out-obj"), [&]() -> AlVal { return al_get(eff_opts, "bin"); });
+                const auto rd = al_try([=]() -> AlVal {
+                  return al_read_file(out_p);
+                });
+                if (al_eq(al_at_c<0>(rd), al_sym("ok")) && al_is_str(al_at_c<1>(rd))) {
+                  (void)(xac_mc_art_write(mc_dir, art_path, art_key, al_at_c<1>(rd)));
+                }
+              }
+              return rc;
+            }
+          }
+        }()
+      );
+    }
   }
 }
 
@@ -2177,409 +2057,6 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 /// Check whether a byte is Alien Lisp whitespace (space, tab, LF, CR).
 [[nodiscard]] bool xac_is_ws(int64_t cc) {
   return ((cc == int64_t{32}) || (cc == int64_t{9}) || (cc == int64_t{10}) || (cc == int64_t{13}));
-}
-
-/// Skip whitespace and `;...\n` comments in raw Alien source bytes.
-// local
-[[nodiscard]] int64_t xac_fs_skip_ws(std::string s, int64_t i, int64_t n) {
-  const auto p = al_bytes_skip_ws(s, i);
-  if ((p < n) && (al_at(s, p) == int64_t{59})) {
-    const auto nl = al_bytes_find_byte(s, al_fx_add(p, int64_t{1}), int64_t{10});
-    if (nl < int64_t{0}) {
-      return n;
-    } else {
-      return xac_fs_skip_ws(s, al_fx_add(nl, int64_t{1}), n);
-    }
-  } else {
-    return p;
-  }
-}
-
-/// Skip a `"..."` or `|...|` literal body starting after the opening quote `q`, returning index after closing `q` or -1.
-// local
-[[nodiscard]] int64_t xac_fs_skip_lit(std::string s, int64_t i, int64_t n, int64_t q) {
-  if (i >= n) {
-    return int64_t{-1};
-  } else {
-    const auto c = al_at(s, i);
-    if (c == int64_t{92}) {
-      if (al_fx_add(i, int64_t{1}) < n) {
-        return xac_fs_skip_lit(s, al_fx_add(i, int64_t{2}), n, q);
-      } else {
-        return int64_t{-1};
-      }
-    } else if (c == q) {
-      return al_fx_add(i, int64_t{1});
-    } else {
-      return xac_fs_skip_lit(s, al_fx_add(i, int64_t{1}), n, q);
-    }
-  }
-}
-
-/// Skip balanced `(...)` bytes starting at `i` with open `depth`, returning index after matching `)` or -1 on syntax/dot edge cases.
-// local
-[[nodiscard]] int64_t xac_fs_skip_balanced(std::string s, int64_t i, int64_t n, int64_t depth) {
-  if (i >= n) {
-    return int64_t{-1};
-  } else {
-    const auto c = al_at(s, i);
-    if ((c == int64_t{32}) || (c == int64_t{9}) || (c == int64_t{10}) || (c == int64_t{13})) {
-      return xac_fs_skip_balanced(s, al_bytes_skip_ws(s, i), n, depth);
-    } else if (c == int64_t{59}) {
-      const auto nl = al_bytes_find_byte(s, al_fx_add(i, int64_t{1}), int64_t{10});
-      if (nl < int64_t{0}) {
-        return int64_t{-1};
-      } else {
-        return xac_fs_skip_balanced(s, al_fx_add(nl, int64_t{1}), n, depth);
-      }
-    } else if (c == int64_t{34}) {
-      const auto e = xac_fs_skip_lit(s, al_fx_add(i, int64_t{1}), n, int64_t{34});
-      if (e < int64_t{0}) {
-        return int64_t{-1};
-      } else {
-        return xac_fs_skip_balanced(s, e, n, depth);
-      }
-    } else if (c == int64_t{124}) {
-      const auto e = xac_fs_skip_lit(s, al_fx_add(i, int64_t{1}), n, int64_t{124});
-      if (e < int64_t{0}) {
-        return int64_t{-1};
-      } else {
-        return xac_fs_skip_balanced(s, e, n, depth);
-      }
-    } else if (c == int64_t{40}) {
-      return xac_fs_skip_balanced(s, al_fx_add(i, int64_t{1}), n, al_fx_add(depth, int64_t{1}));
-    } else if (c == int64_t{41}) {
-      if (depth <= int64_t{1}) {
-        return al_fx_add(i, int64_t{1});
-      } else {
-        return xac_fs_skip_balanced(s, al_fx_add(i, int64_t{1}), n, al_fx_sub(depth, int64_t{1}));
-      }
-    } else if ((c == int64_t{39}) || (c == int64_t{96}) || (c == int64_t{44})) {
-      const auto j = [&]() -> AlVal {
-        if ((c == int64_t{44}) &&
-          (al_fx_add(i, int64_t{1}) < n) &&
-          (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{64})) {
-          return al_fx_add(i, int64_t{2});
-        } else {
-          return al_fx_add(i, int64_t{1});
-        }
-      }();
-      const auto q = xac_fs_skip_ws(s, j, n);
-      if ((q >= n) || (al_at(s, q) == int64_t{41})) {
-        return int64_t{-1};
-      } else {
-        return xac_fs_skip_balanced(s, j, n, depth);
-      }
-    } else if (c == int64_t{35}) {
-      if ((al_fx_add(i, int64_t{1}) < n) && (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{40})) {
-        return xac_fs_skip_balanced(s, al_fx_add(i, int64_t{2}), n, al_fx_add(depth, int64_t{1}));
-      } else {
-        const auto e = al_bytes_scan_atom(s, i);
-        if (e <= i) {
-          return int64_t{-1};
-        } else {
-          return xac_fs_skip_balanced(s, e, n, depth);
-        }
-      }
-    } else {
-      const auto e = al_bytes_scan_atom(s, i);
-      if ((al_fx_sub(e, i) == int64_t{1}) && (c == int64_t{46})) {
-        return int64_t{-1};
-      } else {
-        return xac_fs_skip_balanced(s, e, n, depth);
-      }
-    }
-  }
-}
-
-/// Skip one S-expression datum starting at non-whitespace `i`, returning index after datum or -1 on malformed input.
-// local
-[[nodiscard]] int64_t xac_fs_skip_datum(std::string s, int64_t i, int64_t n) {
-  const auto p = xac_fs_skip_ws(s, i, n);
-  if (p >= n) {
-    return int64_t{-1};
-  } else {
-    const auto c = al_at(s, p);
-    if (c == int64_t{41}) {
-      return int64_t{-1};
-    } else if (c == int64_t{40}) {
-      return xac_fs_skip_balanced(s, al_fx_add(p, int64_t{1}), n, int64_t{1});
-    } else if (c == int64_t{34}) {
-      return xac_fs_skip_lit(s, al_fx_add(p, int64_t{1}), n, int64_t{34});
-    } else if (c == int64_t{124}) {
-      return xac_fs_skip_lit(s, al_fx_add(p, int64_t{1}), n, int64_t{124});
-    } else if ((c == int64_t{39}) || (c == int64_t{96})) {
-      return xac_fs_skip_datum(s, al_fx_add(p, int64_t{1}), n);
-    } else if (c == int64_t{44}) {
-      const auto nx = al_if(((al_fx_add(p, int64_t{1}) < n) && (al_at(s, al_fx_add(p, int64_t{1})) == int64_t{64})), [&]() { return al_fx_add(p, int64_t{2}); }, [&]() { return al_fx_add(p, int64_t{1}); });
-      return xac_fs_skip_datum(s, nx, n);
-    } else if ((c == int64_t{35}) &&
-      (al_fx_add(p, int64_t{1}) < n) &&
-      (al_at(s, al_fx_add(p, int64_t{1})) == int64_t{40})) {
-      return xac_fs_skip_balanced(s, al_fx_add(p, int64_t{2}), n, int64_t{1});
-    } else {
-      const auto e = al_bytes_scan_atom(s, p);
-      if ((e <= p) || ((al_fx_sub(e, p) == int64_t{1}) && (c == int64_t{46}))) {
-        return int64_t{-1};
-      } else {
-        return e;
-      }
-    }
-  }
-}
-
-/// Parse a single isolated `(import ...)` slice with `xac-parse-lisp` and validate it via `xac-check-import-form`.
-// local
-[[nodiscard]] std::vector<AlVal> xac_fs_parse_import(std::string slice, AlVal cur_mod, XacStrset seen, XacStrlist imps_rev) {
-  const auto pr = xac_parse_lisp(slice);
-  if (!(al_truthy(al_head(pr)) && al_is_pair(al_tail(pr)) && al_is_null(al_tail(al_tail(pr))))) {
-    return std::vector<AlVal>{al_sym("fallback"), nullptr, nullptr};
-  } else {
-    const auto ir = xac_check_import_form(al_head(al_tail(pr)), cur_mod, seen, imps_rev);
-    if (al_truthy(al_head(ir))) {
-      return std::vector<AlVal>{al_sym("ok"), al_head(al_tail(ir)), al_tail(al_tail(ir))};
-    } else {
-      return std::vector<AlVal>{al_sym("err"), al_tail(ir), nullptr};
-    }
-  }
-}
-
-/// Scan immediate children of `(module <name> ...)` for `(import ...)` forms without constructing a full AST.
-// local
-[[nodiscard]] std::vector<AlVal> xac_fs_mod_body(std::string s, int64_t i, int64_t n, std::string cur_mod, XacStrset seen, XacStrlist imps_rev) {
-  const auto p = xac_fs_skip_ws(s, i, n);
-  if (p >= n) {
-    return std::vector<AlVal>{al_sym("fallback"), int64_t{0}, nullptr, nullptr};
-  } else {
-    const auto c = al_at(s, p);
-    if (c == int64_t{41}) {
-      return std::vector<AlVal>{al_sym("ok"), al_fx_add(p, int64_t{1}), seen, imps_rev};
-    } else if (c == int64_t{40}) {
-      const auto hp = xac_fs_skip_ws(s, al_fx_add(p, int64_t{1}), n);
-      if (hp >= n) {
-        return std::vector<AlVal>{al_sym("fallback"), int64_t{0}, nullptr, nullptr};
-      } else {
-        const auto hc = al_at(s, hp);
-        if (hc == int64_t{124}) {
-          return std::vector<AlVal>{al_sym("fallback"), int64_t{0}, nullptr, nullptr};
-        } else if ((hc == int64_t{41}) ||
-          (hc == int64_t{40}) ||
-          (hc == int64_t{34}) ||
-          (hc == int64_t{39}) ||
-          (hc == int64_t{96}) ||
-          (hc == int64_t{44}) ||
-          (hc == int64_t{35})) {
-          const auto end = xac_fs_skip_balanced(s, al_fx_add(p, int64_t{1}), n, int64_t{1});
-          if (end < int64_t{0}) {
-            return std::vector<AlVal>{al_sym("fallback"), int64_t{0}, nullptr, nullptr};
-          } else {
-            return xac_fs_mod_body(s, end, n, cur_mod, seen, imps_rev);
-          }
-        } else {
-          const auto he = al_bytes_scan_atom(s, hp);
-          const auto hlen = al_fx_sub(he, hp);
-          const auto hd = al_if((hlen == int64_t{6}), [&]() { return al_string_downcase(al_sub(s, hp, he)); }, [&]() { return ""; });
-          if (al_equal(hd, "module")) {
-            return std::vector<AlVal>{al_sym("fallback"), int64_t{0}, nullptr, nullptr};
-          } else if (al_equal(hd, "import")) {
-            const auto end = xac_fs_skip_balanced(s, he, n, int64_t{1});
-            if (end < int64_t{0}) {
-              return std::vector<AlVal>{al_sym("fallback"), int64_t{0}, nullptr, nullptr};
-            } else {
-              const auto ir = xac_fs_parse_import(al_sub(s, p, end), cur_mod, seen, imps_rev);
-              if (al_eq(al_at_c<0>(ir), al_sym("ok"))) {
-                return xac_fs_mod_body(s, end, n, cur_mod, al_at_c<1>(ir), al_at_c<2>(ir));
-              } else if (al_eq(al_at_c<0>(ir), al_sym("err"))) {
-                return std::vector<AlVal>{al_sym("err"), int64_t{0}, al_at_c<1>(ir), nullptr};
-              } else {
-                return std::vector<AlVal>{al_sym("fallback"), int64_t{0}, nullptr, nullptr};
-              }
-            }
-          } else {
-            const auto end = xac_fs_skip_balanced(s, he, n, int64_t{1});
-            if (end < int64_t{0}) {
-              return std::vector<AlVal>{al_sym("fallback"), int64_t{0}, nullptr, nullptr};
-            } else {
-              return xac_fs_mod_body(s, end, n, cur_mod, seen, imps_rev);
-            }
-          }
-        }
-      }
-    } else {
-      const auto end = xac_fs_skip_datum(s, p, n);
-      if (end < int64_t{0}) {
-        return std::vector<AlVal>{al_sym("fallback"), int64_t{0}, nullptr, nullptr};
-      } else {
-        return xac_fs_mod_body(s, end, n, cur_mod, seen, imps_rev);
-      }
-    }
-  }
-}
-
-/// Scan top-level forms in raw source bytes, extracting inline module names, imports, and single-module flag without full AST allocation.
-// local
-[[nodiscard]] std::vector<AlVal> xac_fs_top(std::string s, int64_t i, int64_t n, XacStrset inlines, XacStrset seen, XacStrlist imps_rev, int64_t top_cnt, bool first_mod) {
-  const auto p = xac_fs_skip_ws(s, i, n);
-  if (p >= n) {
-    return std::vector<AlVal>{
-      al_sym("ok"),
-      inlines,
-      al_reverse(imps_rev),
-      al_and((top_cnt == int64_t{1}), [&]() -> AlVal { return first_mod; }),
-    };
-  } else {
-    const auto c = al_at(s, p);
-    if (c == int64_t{41}) {
-      return std::vector<AlVal>{al_sym("fallback"), nullptr, nullptr, nullptr};
-    } else if (c == int64_t{40}) {
-      const auto hp = xac_fs_skip_ws(s, al_fx_add(p, int64_t{1}), n);
-      if (hp >= n) {
-        return std::vector<AlVal>{al_sym("fallback"), nullptr, nullptr, nullptr};
-      } else {
-        const auto hc = al_at(s, hp);
-        if (hc == int64_t{124}) {
-          return std::vector<AlVal>{al_sym("fallback"), nullptr, nullptr, nullptr};
-        } else if ((hc == int64_t{41}) ||
-          (hc == int64_t{40}) ||
-          (hc == int64_t{34}) ||
-          (hc == int64_t{39}) ||
-          (hc == int64_t{96}) ||
-          (hc == int64_t{44}) ||
-          (hc == int64_t{35})) {
-          const auto end = xac_fs_skip_balanced(s, al_fx_add(p, int64_t{1}), n, int64_t{1});
-          if (end < int64_t{0}) {
-            return std::vector<AlVal>{al_sym("fallback"), nullptr, nullptr, nullptr};
-          } else {
-            return xac_fs_top(
-              s,
-              end,
-              n,
-              inlines,
-              seen,
-              imps_rev,
-              al_fx_add(top_cnt, int64_t{1}),
-              first_mod
-            );
-          }
-        } else {
-          const auto he = al_bytes_scan_atom(s, hp);
-          const auto hlen = al_fx_sub(he, hp);
-          const auto hd = al_if((hlen == int64_t{6}), [&]() { return al_string_downcase(al_sub(s, hp, he)); }, [&]() { return ""; });
-          if (al_equal(hd, "import")) {
-            const auto end = xac_fs_skip_balanced(s, he, n, int64_t{1});
-            if (end < int64_t{0}) {
-              return std::vector<AlVal>{al_sym("fallback"), nullptr, nullptr, nullptr};
-            } else {
-              const auto ir = xac_fs_parse_import(al_sub(s, p, end), nullptr, seen, imps_rev);
-              if (al_eq(al_at_c<0>(ir), al_sym("ok"))) {
-                return xac_fs_top(
-                  s,
-                  end,
-                  n,
-                  inlines,
-                  al_at_c<1>(ir),
-                  al_at_c<2>(ir),
-                  al_fx_add(top_cnt, int64_t{1}),
-                  first_mod
-                );
-              } else if (al_eq(al_at_c<0>(ir), al_sym("err"))) {
-                return std::vector<AlVal>{al_sym("err"), al_at_c<1>(ir), nullptr, nullptr};
-              } else {
-                return std::vector<AlVal>{al_sym("fallback"), nullptr, nullptr, nullptr};
-              }
-            }
-          } else if (al_equal(hd, "module")) {
-            const auto np = xac_fs_skip_ws(s, he, n);
-            const auto nc = al_if((np < n), [&]() { return al_at(s, np); }, [&]() { return int64_t{0}; });
-            if ((np >= n) ||
-              xac_is_delim(nc) ||
-              (nc == int64_t{34}) ||
-              (nc == int64_t{124}) ||
-              (nc == int64_t{39}) ||
-              (nc == int64_t{96}) ||
-              (nc == int64_t{44})) {
-              return std::vector<AlVal>{al_sym("fallback"), nullptr, nullptr, nullptr};
-            } else {
-              const auto ne = al_bytes_scan_atom(s, np);
-              const auto npr = xac_parse_lisp(al_sub(s, np, ne));
-              const auto msym = [&]() -> AlVal {
-                if (al_truthy(al_head(npr)) &&
-                  al_is_pair(al_tail(npr)) &&
-                  al_is_null(al_tail(al_tail(npr))) &&
-                  al_is_sym(al_head(al_tail(npr))) &&
-                  (!al_is_null(al_head(al_tail(npr))))) {
-                  return al_head(al_tail(npr));
-                } else {
-                  return nullptr;
-                }
-              }();
-              if (al_is_null(msym)) {
-                return std::vector<AlVal>{al_sym("fallback"), nullptr, nullptr, nullptr};
-              } else {
-                const auto mnm = al_str(msym);
-                const auto mb = xac_fs_mod_body(s, ne, n, mnm, seen, imps_rev);
-                if (al_eq(al_at_c<0>(mb), al_sym("ok"))) {
-                  return xac_fs_top(
-                    s,
-                    al_at_c<1>(mb),
-                    n,
-                    al_put(inlines, mnm, true),
-                    al_at_c<2>(mb),
-                    al_at_c<3>(mb),
-                    al_fx_add(top_cnt, int64_t{1}),
-                    (first_mod || (top_cnt == int64_t{0}))
-                  );
-                } else if (al_eq(al_at_c<0>(mb), al_sym("err"))) {
-                  return std::vector<AlVal>{al_sym("err"), al_at_c<2>(mb), nullptr, nullptr};
-                } else {
-                  return std::vector<AlVal>{al_sym("fallback"), nullptr, nullptr, nullptr};
-                }
-              }
-            }
-          } else {
-            const auto end = xac_fs_skip_balanced(s, he, n, int64_t{1});
-            if (end < int64_t{0}) {
-              return std::vector<AlVal>{al_sym("fallback"), nullptr, nullptr, nullptr};
-            } else {
-              return xac_fs_top(
-                s,
-                end,
-                n,
-                inlines,
-                seen,
-                imps_rev,
-                al_fx_add(top_cnt, int64_t{1}),
-                first_mod
-              );
-            }
-          }
-        }
-      }
-    } else {
-      const auto end = xac_fs_skip_datum(s, p, n);
-      if (end < int64_t{0}) {
-        return std::vector<AlVal>{al_sym("fallback"), nullptr, nullptr, nullptr};
-      } else {
-        return xac_fs_top(
-          s,
-          end,
-          n,
-          inlines,
-          seen,
-          imps_rev,
-          al_fx_add(top_cnt, int64_t{1}),
-          first_mod
-        );
-      }
-    }
-  }
-}
-
-/// Zero-AST fast import/module header scanner returning `#('ok inlines imps single-p)`, `#('err msg ...)`, or `#('fallback ...)`.
-[[nodiscard]] std::vector<AlVal> xac_fast_scan_imports(std::string txt) {
-  const auto n = al_len(txt);
-  const auto start = xac_skip_shebang(txt, n);
-  return xac_fs_top(txt, start, n, AlMap{}, AlMap{}, nullptr, int64_t{0}, false);
 }
 
 /// Check whether a byte terminates an Alien Lisp symbol token (whitespace, parens, comment, quote, comma, backquote).

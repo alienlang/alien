@@ -889,12 +889,8 @@ inline std::string al_string_downcase(std::string s) {
   } else if ((al_equal(s1, "pair") && al_equal(s2, "list")) ||
     (al_equal(s2, "pair") && al_equal(s1, "list"))) {
     return "list";
-  } else if ((al_equal(s1, "vec") &&
-      al_truthy(xa_typ_is_struct_p(s2)) &&
-      al_is_null(xa_trdyn_cty_name(s2))) ||
-    (al_equal(s2, "vec") &&
-      al_truthy(xa_typ_is_struct_p(s1)) &&
-      al_is_null(xa_trdyn_cty_name(s1)))) {
+  } else if ((al_equal(s1, "vec") && al_truthy(xa_typ_is_struct_p(s2))) ||
+    (al_equal(s2, "vec") && al_truthy(xa_typ_is_struct_p(s1)))) {
     return "vec";
   } else {
     return nullptr;

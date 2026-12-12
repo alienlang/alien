@@ -846,36 +846,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Wrapper testing whether collapsing `t1` (`("g"/"m" name args)` or `("vn" ...)`) to a bare type string discards an
-/// invariant or contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
-/// (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`, `(vec pure-g 1)` as `vec`).
+/// Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
+/// contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+/// (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
 [[nodiscard]] AlVal xa_gtyp_eff_erase_bad_p(auto t1, auto subst) {
-  return al_or(
-    al_and(
-      xa_gtyp_vn_p(t1),
-      [&]() -> AlVal {
-        return xa_gtyp_eff_claim_neg_p(al_nth(int64_t{2}, t1), subst);
-      }
-    ),
+  return al_and(
+    al_is_pair(t1),
     [&]() -> AlVal {
       return al_and(
-        al_is_pair(t1),
+        (al_equal(al_head(t1), "g") || al_equal(al_head(t1), "m")),
         [&]() -> AlVal {
-          return al_and(
-            (al_equal(al_head(t1), "g") || al_equal(al_head(t1), "m")),
+          return al_or(
+            xa_gtyp_eff_erase_args_bad_p(
+              al_nth(int64_t{1}, t1),
+              xa_gtyp_inv_mode(al_nth(int64_t{1}, t1)),
+              al_nth(int64_t{2}, t1),
+              int64_t{0},
+              subst
+            ),
             [&]() -> AlVal {
-              return al_or(
-                xa_gtyp_eff_erase_args_bad_p(
-                  al_nth(int64_t{1}, t1),
-                  xa_gtyp_inv_mode(al_nth(int64_t{1}, t1)),
-                  al_nth(int64_t{2}, t1),
-                  int64_t{0},
-                  subst
-                ),
-                [&]() -> AlVal {
-                  return xa_gtyp_erase_neg_p(t1, subst);
-                }
-              );
+              return xa_gtyp_erase_neg_p(t1, subst);
             }
           );
         }

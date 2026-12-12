@@ -1959,7 +1959,6 @@ func xacPrintHelp() int64 {
 	print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
 	print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
 	print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports")
-	print("  --freestanding            native --lib --out-obj (x86-64/aarch64-linux): zero-GC, zero-libc, 0-undef leaf .o")
 	print("  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries")
 	xacPrintHelpWasm()
 	print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
@@ -2741,8 +2740,6 @@ func xacBoolFlagKey(a string) any {
 		return "no-actor-fastpath"
 	} else if alEqual(a, "--lib") {
 		return "lib"
-	} else if alEqual(a, "--freestanding") {
-		return "freestanding"
 	} else if alEqual(a, "--wasm-no-eh") {
 		return "wasm-no-eh"
 	} else if alEqual(a, "--wasm-no-simd") {

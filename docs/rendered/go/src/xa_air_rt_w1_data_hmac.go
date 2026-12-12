@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 10 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 9 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -26,12 +26,6 @@ func xaAirRtW1dHmacData() any {
 			"rt_d_sha256_mid_bad_arg",
 			"string",
 			"bytes-sha256-from-midstate: invalid state, prefix, or output length\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_sha256_slice_bad_arg",
-			"string",
-			"bytes-sha256-slice: invalid offset, length, or total size\n",
 		},
 	}
 }
@@ -1423,8 +1417,8 @@ func xaAirRtW1dSha256MidstateRoutines() any {
 	}
 }
 
-// Finalize SHA-256 from precomputed 32-byte midstate over `hdr || span[mp_i64..mp_i64+mlen)` with total byte length
-// `pfx + len(hdr) + mlen`, writing `out_len` (`1..32`) bytes into `out_obj + 16` and scrubbing stack scratch.
+// Finalize SHA-256 from precomputed 32-byte midstate over `hdr || msg` with total byte length `pfx + len(hdr) + len(msg)`,
+// writing `out_len` (`1..32`) bytes into `out_obj + 16` and scrubbing stack scratch with release stores + fence.
 // local
 func xaAirRtW1dSha256FromMidRawRoutine() any {
 	return []any{
@@ -1434,8 +1428,7 @@ func xaAirRtW1dSha256FromMidRawRoutine() any {
 			[]any{
 				[]any{alSym("st_p"), alSym("i64")},
 				[]any{alSym("hdr_obj"), alSym("i64")},
-				[]any{alSym("mp_i64"), alSym("i64")},
-				[]any{alSym("mlen"), alSym("i64")},
+				[]any{alSym("msg_obj"), alSym("i64")},
 				[]any{alSym("pfx"), alSym("i64")},
 				[]any{alSym("out_obj"), alSym("i64")},
 			},
@@ -1458,7 +1451,16 @@ func xaAirRtW1dSha256FromMidRawRoutine() any {
 						alSym("i64"),
 						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hdr_obj")}, 8},
 					},
-					[]any{alSym("mp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("mp_i64")}},
+					[]any{
+						alSym("mp"),
+						alSym("ptr"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("msg_obj"), 16}},
+					},
+					[]any{
+						alSym("mlen"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("msg_obj")}, 8},
+					},
 					[]any{
 						alSym("olen"),
 						alSym("i64"),
@@ -1486,32 +1488,18 @@ func xaAirRtW1dSha256FromMidRawRoutine() any {
 					[]any{alSym("wipe_n"), alSym("i64"), 96},
 				},
 				[]any{
-					alSym("store"),
-					alSym("i64"),
+					alSym("vstore"),
+					[]any{alSym("vec"), alSym("i8"), 16},
 					alSym("scratch"),
 					0,
-					[]any{alSym("load"), alSym("i64"), alSym("sptr"), 0},
+					[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("sptr"), 0},
 				},
 				[]any{
-					alSym("store"),
-					alSym("i64"),
-					alSym("scratch"),
-					8,
-					[]any{alSym("load"), alSym("i64"), alSym("sptr"), 8},
-				},
-				[]any{
-					alSym("store"),
-					alSym("i64"),
+					alSym("vstore"),
+					[]any{alSym("vec"), alSym("i8"), 16},
 					alSym("scratch"),
 					16,
-					[]any{alSym("load"), alSym("i64"), alSym("sptr"), 16},
-				},
-				[]any{
-					alSym("store"),
-					alSym("i64"),
-					alSym("scratch"),
-					24,
-					[]any{alSym("load"), alSym("i64"), alSym("sptr"), 24},
+					[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("sptr"), 16},
 				},
 				[]any{
 					alSym("if"),
@@ -1758,14 +1746,14 @@ func xaAirRtW1dSha256FromMidRawRoutine() any {
 										alSym("call-void"),
 										"rt_sha256_blocks_shani",
 										alSym("scratch"),
-										[]any{alSym("+"), alSym("mp_i64"), alSym("mpos")},
+										[]any{alSym("+"), []any{alSym("+"), alSym("msg_obj"), 16}, alSym("mpos")},
 										alSym("nb"),
 									},
 									[]any{
 										alSym("call-void"),
 										"rt_w1d_sha256_blocks_scalar",
 										alSym("scratch"),
-										[]any{alSym("+"), alSym("mp_i64"), alSym("mpos")},
+										[]any{alSym("+"), []any{alSym("+"), alSym("msg_obj"), 16}, alSym("mpos")},
 										alSym("nb"),
 									},
 								},
@@ -2050,11 +2038,6 @@ func xaAirRtW1dSha256FromMidBuiltin() any {
 						[]any{alSym("os"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("st32")}, 2}},
 						[]any{alSym("oh"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("hdr")}, 2}},
 						[]any{alSym("om"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("msg")}, 2}},
-						[]any{
-							alSym("ml"),
-							alSym("i64"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("om")}, 8},
-						},
 						[]any{alSym("oo"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out")}, 2}},
 					},
 					[]any{
@@ -2062,8 +2045,7 @@ func xaAirRtW1dSha256FromMidBuiltin() any {
 						"rt_w1d_sha256_from_mid_raw",
 						[]any{alSym("+"), alSym("os"), 16},
 						alSym("oh"),
-						[]any{alSym("+"), alSym("om"), 16},
-						alSym("ml"),
+						alSym("om"),
 						alSym("pfx"),
 						alSym("oo"),
 					},
@@ -2197,217 +2179,8 @@ func xaAirRtW1dSha256FromMidBuiltin() any {
 								"rt_w1d_sha256_from_mid_raw",
 								[]any{alSym("+"), alSym("os0"), 16},
 								alSym("oh0"),
-								[]any{alSym("+"), alSym("om0"), 16},
-								alSym("mlen"),
+								alSym("om0"),
 								alSym("pfx"),
-								alSym("hp0"),
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-}
-
-// Frameless tailcall entrypoint `bytes-sha256-slice(hdr, data, off, slen) -> str(32)` computing zero-copy
-// SHA-256(hdr || data[off..off+slen)) via the shared SHA-NI / scalar streaming core.
-// local
-func xaAirRtW1dSha256SliceBuiltin() any {
-	return []any{
-		[]any{
-			alSym("routine"),
-			"rt_w1d_sha256_slice_bad_arg",
-			nil,
-			alSym("->"),
-			[]any{alSym("val")},
-			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
-			[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_sha256_slice_bad_arg"}},
-			[]any{alSym("ret"), []any{nil}},
-		},
-		[]any{
-			alSym("routine"),
-			"rt_w1d_sha256_slice_slow",
-			[]any{
-				[]any{alSym("hdr"), alSym("val")},
-				[]any{alSym("data"), alSym("val")},
-				[]any{alSym("off_v"), alSym("val")},
-				[]any{alSym("slen_v"), alSym("val")},
-			},
-			alSym("->"),
-			[]any{alSym("val")},
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("let"),
-				[]any{
-					[]any{
-						alSym("off"),
-						alSym("i64"),
-						[]any{alSym("sar"), []any{alSym("val->i64"), alSym("off_v")}, 3},
-					},
-					[]any{
-						alSym("slen"),
-						alSym("i64"),
-						[]any{alSym("sar"), []any{alSym("val->i64"), alSym("slen_v")}, 3},
-					},
-				},
-				[]any{
-					alSym("if"),
-					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
-					[]any{
-						alSym("let"),
-						[]any{
-							[]any{
-								alSym("hl"),
-								alSym("i64"),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("hdr")}, 2}},
-									8,
-								},
-							},
-						},
-						[]any{
-							alSym("call-void"),
-							"rt_w1d_sb_charge",
-							[]any{
-								alSym("+"),
-								1,
-								[]any{alSym("shr"), []any{alSym("+"), []any{alSym("+"), alSym("hl"), alSym("slen")}, 8}, 6},
-							},
-						},
-					},
-				},
-				[]any{
-					alSym("let*"),
-					[]any{
-						[]any{alSym("out"), alSym("val"), []any{alSym("call"), "rt_str_alloc", 32}},
-						[]any{alSym("oh"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("hdr")}, 2}},
-						[]any{alSym("od"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("data")}, 2}},
-						[]any{alSym("oo"), alSym("i64"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out")}, 2}},
-					},
-					[]any{
-						alSym("tailcall"),
-						"rt_w1d_sha256_from_mid_raw",
-						[]any{alSym("val->i64"), []any{alSym("data"), "rt_d_sha_h0"}},
-						alSym("oh"),
-						[]any{alSym("+"), []any{alSym("+"), alSym("od"), 16}, alSym("off")},
-						alSym("slen"),
-						0,
-						alSym("oo"),
-					},
-				},
-			},
-		},
-		[]any{
-			alSym("routine"),
-			"rt_b_bytes_sha256_slice",
-			[]any{
-				[]any{alSym("hdr"), alSym("val")},
-				[]any{alSym("data"), alSym("val")},
-				[]any{alSym("off_v"), alSym("val")},
-				[]any{alSym("slen_v"), alSym("val")},
-			},
-			alSym("->"),
-			[]any{alSym("val")},
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("let"),
-				[]any{
-					[]any{alSym("wh"), alSym("i64"), []any{alSym("val->i64"), alSym("hdr")}},
-					[]any{alSym("wd"), alSym("i64"), []any{alSym("val->i64"), alSym("data")}},
-					[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("off_v")}},
-					[]any{alSym("wl"), alSym("i64"), []any{alSym("val->i64"), alSym("slen_v")}},
-				},
-				[]any{
-					alSym("if"),
-					[]any{
-						alSym("or"),
-						[]any{alSym("!="), []any{alSym("and"), alSym("wh"), 7}, 2},
-						[]any{alSym("!="), []any{alSym("and"), alSym("wd"), 7}, 2},
-					},
-					[]any{alSym("tailcall"), "rt_w1d_err_not_str_val"},
-				},
-				[]any{
-					alSym("if"),
-					[]any{
-						alSym("or"),
-						[]any{alSym("!="), []any{alSym("and"), alSym("wo"), 7}, 0},
-						[]any{alSym("!="), []any{alSym("and"), alSym("wl"), 7}, 0},
-					},
-					[]any{alSym("tailcall"), "rt_w1d_err_not_num_val"},
-				},
-				[]any{
-					alSym("let*"),
-					[]any{
-						[]any{alSym("oh0"), alSym("i64"), []any{alSym("-"), alSym("wh"), 2}},
-						[]any{alSym("od0"), alSym("i64"), []any{alSym("-"), alSym("wd"), 2}},
-						[]any{alSym("off"), alSym("i64"), []any{alSym("sar"), alSym("wo"), 3}},
-						[]any{alSym("slen"), alSym("i64"), []any{alSym("sar"), alSym("wl"), 3}},
-						[]any{
-							alSym("hlen"),
-							alSym("i64"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("oh0")}, 8},
-						},
-						[]any{
-							alSym("dlen"),
-							alSym("i64"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("od0")}, 8},
-						},
-					},
-					[]any{
-						alSym("if"),
-						[]any{
-							alSym("or"),
-							[]any{alSym("<"), alSym("off"), 0},
-							[]any{alSym("<"), alSym("slen"), 0},
-							[]any{alSym(">"), alSym("off"), alSym("dlen")},
-							[]any{alSym(">"), alSym("slen"), []any{alSym("-"), alSym("dlen"), alSym("off")}},
-							[]any{alSym(">"), []any{alSym("+"), alSym("hlen"), alSym("slen")}, 536870912},
-						},
-						[]any{alSym("tailcall"), "rt_w1d_sha256_slice_bad_arg"},
-					},
-					[]any{
-						alSym("let*"),
-						[]any{
-							[]any{alSym("hp0"), alSym("i64"), []any{alSym("hp-get")}},
-							[]any{alSym("lim"), alSym("i64"), []any{alSym("hl-get")}},
-							[]any{alSym("nxt"), alSym("i64"), []any{alSym("+"), alSym("hp0"), 56}},
-						},
-						[]any{
-							alSym("if"),
-							[]any{
-								alSym("or"),
-								[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
-								[]any{alSym("!="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
-								[]any{alSym("u<"), alSym("nxt"), alSym("hp0")},
-								[]any{alSym("u>"), alSym("nxt"), alSym("lim")},
-							},
-							[]any{
-								alSym("tailcall"),
-								"rt_w1d_sha256_slice_slow",
-								alSym("hdr"),
-								alSym("data"),
-								alSym("off_v"),
-								alSym("slen_v"),
-							},
-						},
-						[]any{alSym("hp-set"), alSym("nxt")},
-						[]any{
-							alSym("let"),
-							[]any{[]any{alSym("op"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("hp0")}}},
-							[]any{alSym("store"), alSym("i64"), alSym("op"), 0, 14352},
-							[]any{alSym("store"), alSym("i64"), alSym("op"), 8, 32},
-							[]any{alSym("store"), alSym("i64"), alSym("op"), 48, 0},
-							[]any{
-								alSym("tailcall"),
-								"rt_w1d_sha256_from_mid_raw",
-								[]any{alSym("val->i64"), []any{alSym("data"), "rt_d_sha_h0"}},
-								alSym("oh0"),
-								[]any{alSym("+"), []any{alSym("+"), alSym("od0"), 16}, alSym("off")},
-								alSym("slen"),
-								0,
 								alSym("hp0"),
 							},
 						},
@@ -2429,7 +2202,6 @@ func xaAirRtW1dHmacRoutines() any {
 			xaAirRtW1dSha256MidstateRoutines(),
 			xaAirRtW1dSha256FromMidRawRoutine(),
 			xaAirRtW1dSha256FromMidBuiltin(),
-			xaAirRtW1dSha256SliceBuiltin(),
 		},
 	)
 }

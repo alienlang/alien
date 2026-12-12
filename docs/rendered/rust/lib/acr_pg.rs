@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 93 fns, 7 structs | 15 effectful]
+// [Alien pure view (rust) | 92 fns, 7 structs | 14 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -23,8 +23,6 @@ pub mod acr_pg {
     // export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-err-fields, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
 
     use acr_net as net;
-
-    use acr_ref as ref_;
 
     use result::*;
 
@@ -894,34 +892,29 @@ pub mod acr_pg {
         ]
     }
 
-    /// Emit a synchronous connection-actor RPC: fast-fail if dead, drain stale replies, send req, await matching ref.
+    /// Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref.
     // macro
-    pub fn pg_conn_rpc(conn: Val, req_ctor: Val, req_args: Val, reply_ctor: Val, dead_val: Val, timeout_val: Val) -> Val {
+    pub fn pg_conn_rpc(conn: Val, req_ctor: Val, req_args: Val, reply_ctor: Val, timeout_val: Val) -> Val {
         vec![
-            sym("let"),
-            vec![vec![sym("actor"), vec![sym("pgconn-actor"), conn]]],
+            sym("progn"),
+            vec![sym("drain-pg-replies")],
             vec![
-                sym("if"),
-                vec![sym("not"), vec![sym("__acr_rt_pid_alive"), sym("actor")]],
-                dead_val,
+                sym("let"),
                 vec![
-                    sym("progn"),
-                    vec![sym("drain-pg-replies")],
+                    vec![sym("actor"), vec![sym("pgconn-actor"), conn]],
+                    vec![sym("ref"), vec![sym("fresh-ref")]],
+                    vec![sym("wait"), vec![sym("reply-wait-ms"), conn]]
+                ],
+                vec![sym("send"), sym("actor"), cons(req_ctor, cons(vec![sym("self")], cons(sym("ref"), req_args)))],
+                vec![
+                    sym("recv-match"),
                     vec![
-                        sym("let"),
-                        vec![vec![sym("ref"), vec![sym("fresh-ref")]], vec![sym("wait"), vec![sym("reply-wait-ms"), conn]]],
-                        vec![sym("send"), sym("actor"), cons(req_ctor, cons(vec![sym("self")], cons(sym("ref"), req_args)))],
-                        vec![
-                            sym("recv-match"),
-                            vec![
-                                vec![reply_ctor, sym("r"), sym("val")],
-                                sym(":when"),
-                                vec![sym("fx="), sym("r"), sym("ref")],
-                                sym("val")
-                            ],
-                            vec![vec![sym(":after"), sym("wait")], timeout_val]
-                        ]
-                    ]
+                        vec![reply_ctor, sym("r"), sym("val")],
+                        sym(":when"),
+                        vec![sym("fx="), sym("r"), sym("ref")],
+                        sym("val")
+                    ],
+                    vec![vec![sym(":after"), sym("wait")], timeout_val]
                 ]
             ]
         ]
@@ -1179,28 +1172,12 @@ pub mod acr_pg {
         concat((if sev.is_none() { "ERROR" } else { sev }), (if sqlstate.is_none() { "" } else { concat(" [", sqlstate, "]") }), ": ", (if msg.is_none() { "unknown Postgres error" } else { msg }))
     }
 
-    /// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+    /// Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
+    /// before each request, so a late reply to a timed-out request can never match a later one.
     // local
-    // !caps: !actors
-    fn __acr_rt_pid_alive<M>(p: Pid<M>) -> bool {
-        let _s = self_();
-        if al_eq(p, _s) {
-            true
-        } else {
-            pidp(p)
-        }
-    }
-
-    /// Process-wide unique correlation ref via acr-make-ref (falling back to monotonic clock on stock runtime).
-    // local
-    // !caps: (!io !actors)
+    // !caps: !io
     fn fresh_ref() -> i64 {
-        let r = ref_::acr_make_ref();
-        if r.is_none() {
-            sys_time_ns()
-        } else {
-            r
-        }
+        sys_time_ns()
     }
 
     /// Return t iff err starts with "incomplete:" (indicating more socket bytes are needed).
@@ -1535,29 +1512,29 @@ pub mod acr_pg {
     fn pg_conn_loop(fd: i64, buf: String, timeout_ms: i64, closed: bool) -> Symbol {
         let __xar_msg = recv(); // recv-match
         match __xar_msg {
-            acr_pg::PgConnMsg::PgReqQuery(reply, ref__2, sql) => {
+            acr_pg::PgConnMsg::PgReqQuery(reply, ref_, sql) => {
                 if al_truthy(&(closed)) {
-                    send(reply, acr_pg::PgConnReply::PgQueryReply(ref__2, err("io: Postgres connection closed")));
+                    send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, err("io: Postgres connection closed")));
                     pg_conn_loop(fd, buf, timeout_ms, true)
                 } else {
                     let __xar_m = pg_encode_query(sql);
                     if false {
-                        send(reply, acr_pg::PgConnReply::PgQueryReply(ref__2, err(e)));
+                        send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, err(e)));
                         pg_conn_loop(fd, buf, timeout_ms, None)
                     } else if false {
                         let deadline = deadline_after(timeout_ms);
                         if (!(al_truthy(&(tcp_write_all(fd, wbytes, deadline))))) {
                             net::acr_tcp_close(fd);
-                            send(reply, acr_pg::PgConnReply::PgQueryReply(ref__2, err("io: failed writing Query message")));
+                            send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, err("io: failed writing Query message")));
                             pg_conn_loop(fd, "", timeout_ms, true)
                         } else {
                             let __xar_m_2 = pg_query_loop(fd, cons(buf, 0), deadline, None, None, 0, None, 0, 0, "", None, 0, None);
                             if false {
-                                send(reply, acr_pg::PgConnReply::PgQueryReply(ref__2, head(p)));
+                                send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, head(p)));
                                 pg_conn_loop(fd, cur_rest(tail(p)), timeout_ms, None)
                             } else if false {
                                 net::acr_tcp_close(fd);
-                                send(reply, acr_pg::PgConnReply::PgQueryReply(ref__2, err(e)));
+                                send(reply, acr_pg::PgConnReply::PgQueryReply(ref_, err(e)));
                                 pg_conn_loop(fd, "", timeout_ms, true)
                             } else {
                                 None
@@ -1568,12 +1545,12 @@ pub mod acr_pg {
                     }
                 }
             }
-            acr_pg::PgConnMsg::PgReqClose(reply, ref__2) => {
+            acr_pg::PgConnMsg::PgReqClose(reply, ref_) => {
                 if (!al_truthy(&(closed))) {
                     tcp_write_all(fd, pg_encode_terminate(), deadline_after(timeout_ms));
                     net::acr_tcp_close(fd);
                 }
-                send(reply, acr_pg::PgConnReply::PgCloseReply(ref__2, true));
+                send(reply, acr_pg::PgConnReply::PgCloseReply(ref_, true));
                 sym("closed")
             }
         }
@@ -1689,59 +1666,14 @@ pub mod acr_pg {
         } else if (sql.len() > 16777211) {
             err("limit: Postgres message body exceeds 16 MiB")
         } else {
-            pg_conn_rpc(conn, pgreqquery, sql(), pgqueryreply, err("io: Postgres connection closed"), err("io: pg-query actor reply timeout"))
+            pg_conn_rpc(conn, pgreqquery, sql(), pgqueryreply, err("io: pg-query actor reply timeout"))
         }
     }
 
-    /// Send PostgreSQL Terminate ('X'), close the TCP socket, stop the connection actor, and consume
-    /// its DOWN so subsequent operations observe the closed actor immediately with zero stale mail.
+    /// Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
     // !caps: (!io !actors)
     pub fn pg_close(conn: PgConn) -> bool {
-        let actor = pgconn_actor(conn);
-        if (!al_truthy(&(__acr_rt_pid_alive(actor)))) {
-            None
-        } else {
-            drain_pg_replies();
-            let ref__2 = fresh_ref();
-            let wait = reply_wait_ms(conn);
-            monitor(actor);
-            send(actor, acr_pg::PgConnMsg::PgReqClose(self_(), ref__2));
-            let __xar_msg = recv_timeout(wait); // recv-match
-            match __xar_msg {
-                None => {
-                    None
-                }
-                Some(__xar_m) => {
-                    if (matches!(__xar_m, acr_pg::PgConnReply::PgCloseReply(..)) &&
-                        (|r, ok| (r == ref__2))(__xar_m.ref_, __xar_m.ok)) {
-                        let r = __xar_m.ref_;
-                        let ok = __xar_m.ok;
-                        {
-                            let __xar_msg_2 = recv_timeout(2000); // recv-match
-                            match __xar_msg_2 {
-                                None => {
-                                    None;
-                                }
-                                Some(__xar_m_2) => {
-                                    if ((is_pair(__xar_m_2) && (head(__xar_m_2) == sym("down")) && (is_pair(tail(__xar_m_2)) && (is_pair(tail(tail(__xar_m_2))) && tail(tail(tail(__xar_m_2))).is_none()))) &&
-                                        (|p| (p == actor))(head(tail(__xar_m_2)))) {
-                                        let p = head(tail(__xar_m_2));
-                                        true;
-                                    }
-                                }
-                            }
-                        }
-                        ok
-                    } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                        (|p| (p == actor))(head(tail(__xar_m)))) {
-                        let p = head(tail(__xar_m));
-                        None
-                    } else {
-                        None
-                    }
-                }
-            }
-        }
+        pg_conn_rpc(conn, pgreqclose, None, pgclosereply, None)
     }
 
 }

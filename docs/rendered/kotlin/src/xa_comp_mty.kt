@@ -830,9 +830,6 @@ fun xaMtyTmCoversP(tm: Any?, m: Any?, cls: Any?, ex: Any?, cx: Any?): Any? {
         cls == "R" -> {
             return xaMtySubP(m, tm, cx)
         }
-        (cls == "SYM" && xaSymLitP(tm) != null) -> {
-            return null
-        }
         (cls == "VEC" && xaMtyNom(tm) != null) -> {
             return null
         }
@@ -2724,8 +2721,8 @@ fun xaMtyMsrc(sdxs: Any?, env: Any?, state: Any?, dyn: Any?, acc: Any?): Any? {
     }
 }
 
-// Types a defaulted field's default against the field type (rule 5 default diagnostic, unguarded record-cast ban,
-// and message 18: an `any` default never binds as a refined newtype); returns `(type . dyn)`.
+// Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
+// default never binds as a refined newtype); returns `(type . dyn)`.
 fun xaMtyEvalDflt(spec: Any?, e: Any?, env: Any?, state: Any?, dyn: Any?): Any? {
     val mr = xaMtySync(nth(1L, spec), env, state, dyn)
     val fr = xaMtyFieldType(
@@ -2738,7 +2735,6 @@ fun xaMtyEvalDflt(spec: Any?, e: Any?, env: Any?, state: Any?, dyn: Any?): Any? 
     )
     val exp = fr.first
     val dr = xaMtySync(e, env, state, fr.second)
-    val _bc = if (exp == null || dr.first == "__err__") true else xaGtrecChkBinderCast(dr.first, exp, dr.second.first, "record pattern default")
     val _nt = if (exp == null) true else xaNtGchkRefined(dr.first, exp, state, dr.second)
     when {
         exp == null -> {

@@ -1813,11 +1813,7 @@ pub fn xa_be_a64_lower_fused_br(bid: Val, last_ins: Val, term: Val, next_bid: Va
             data_map,
             st
         );
-        if (head(res) == "never") {
-            xa_be_a64_emit_jump_to_bref(bid, fbref, next_bid, air_fn, ctx, tail(res))
-        } else {
-            xa_be_a64_emit_cc_br(head(res), bid, tbref, fbref, next_bid, air_fn, ctx, tail(res))
-        }
+        xa_be_a64_emit_cc_br(head(res), bid, tbref, fbref, next_bid, air_fn, ctx, tail(res))
     }
 }
 

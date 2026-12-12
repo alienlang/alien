@@ -1339,8 +1339,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_aes256_gcm_siv_seal") ||
 			alEqual(nm, "rt_b_bytes_aes256_gcm_siv_open") ||
 			alEqual(nm, "rt_b_bytes_keccak_sponge") ||
-			alEqual(nm, "rt_b_bytes_keccak_xof4x") ||
-			alEqual(nm, "rt_b_bytes_sha256_slice")) {
+			alEqual(nm, "rt_b_bytes_keccak_xof4x")) {
 			return 4
 		} else if (alEqual(nm, "rt_b_bytes_blake2b_param") || alEqual(nm, "rt_b_bytes_sha256_from_midstate")) {
 			return 5
@@ -3416,11 +3415,14 @@ func xavCfiSrcBits(a int64, r int64) int64 {
 	return (func() any { if alTruthy(xavCfiHasP(a, 0, r)) { return 1 }; return 0 }() | func() any { if alTruthy(xavCfiHasP(a, 16, r)) { return 2 }; return 0 }())
 }
 
-// F/S bits a qword store records for an immediate: forged (1) when its low 3 bits are the closure tag 4, and
-// static-derived (2) when it may be an absolute mapped address (>= 64 KiB, xav-cfi-abs-imm-p).
+// F/S bits a qword store records for an immediate: forged when its low 3 bits are the closure tag 4.
 // local
 func xavCfiImmBits(imm any) int64 {
-	return (func() any { if (numberp(imm) && (!f64p(imm)) && alEqual(alMod(imm, 8), 4)) { return 1 }; return 0 }() | func() any { if alTruthy(xavCfiAbsImmP(imm)) { return 2 }; return 0 }())
+	if (numberp(imm) && (!f64p(imm)) && alEqual(alMod(imm, 8), 4)) {
+		return 1
+	} else {
+		return 0
+	}
 }
 
 // True when immediate `imm` may be an absolute address of mapped memory: at least 64 KiB (Linux never maps the pages
@@ -3614,7 +3616,7 @@ func xavAmirCfiRegs(ins []any, prevIns any, st XaiAmirSt, fxp int64, nvk int64, 
 		bits := func() any { if (numberp(off) && alTruthy(xavTcValueOffP(off))) { return xavCfmGet(alAt(st, 16), alWrap((1099511627776 + off))) }; return 1 }()
 		return alValues(xavCfaPut(a0, d, (!((bits & 1) == 0)), (!((bits & 2) == 0)), nil), xavCfbPut(b0, d, nil, nil, alEqual(off, 328), nil))
 	case 4:
-		return alValues(xavCfaPut(a0, d, (!((xavCfiImmBits(xavI2(ins)) & 1) == 0)), xavCfiAbsImmP(xavI2(ins)), nil), b0)
+		return alValues(xavCfaPut(a0, d, (xavCfiImmBits(xavI2(ins)) == 1), xavCfiAbsImmP(xavI2(ins)), nil), b0)
 	case 148:
 		return alValues(xavCfaPut(a0, d, (!alTruthy(dfx)), xavCfiHasP(a, 16, xavI2(ins)), nil), b0)
 	case 16:
@@ -3658,8 +3660,8 @@ func xavAmirCfiTagA(ins []any, prevIns any, st XaiAmirSt, a int64, a0 int64, dfx
 		return a0
 	} else if alTruthy(xavAmirStaticTagP(prevIns, base, k, codeLbls)) {
 		return xavCfaPut(a0, d, nil, true, nil)
-	} else if ((!((alAt(st, 3) & xavBit(base)) == 0)) && (k >= 1) && (k <= 6)) {
-		return xavCfaPut(a0, d, (k == 4), nil, nil)
+	} else if ((!((alAt(st, 3) & xavBit(base)) == 0)) && (!((k & 7) == 0))) {
+		return xavCfaPut(a0, d, ((k & 7) == 4), nil, nil)
 	} else if ((op == 14) && alEqual(k, 0)) {
 		return xavCfaPut(
 			a0,

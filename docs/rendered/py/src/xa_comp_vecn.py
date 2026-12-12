@@ -482,10 +482,7 @@ def xa_gtyp_unify_vn(t1, t2, rem, subst, n):
                 return cons(None, tail(lr))
     elif al_truthy(xa_gtyp_vn_p(t1)):
         if al_equal(t2, nth(1, t1)):
-            if (xa_gtyp_eff_claim_neg_p(nth(2, t1), subst) is None):
-                return xa_gtyp_unify_loop_n(rem, subst, n)
-            else:
-                return cons(None, subst)
+            return xa_gtyp_unify_loop_n(rem, subst, n)
         elif (al_equal(nth(1, t1), "vec") and
             pairp(t2) and
             al_equal(head(t2), "g") and

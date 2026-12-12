@@ -791,10 +791,9 @@ export function xaBeX64PeepStaticJcc(cc: unknown, lastFlags: unknown, constM: un
     const tag = head(lf);
     if (((al_eq(tag, sym("test-rr")) && (nth(1n, lf) === nth(2n, lf))) || al_eq(tag, sym("logic")))) {
       const k = xaBeX64PeepAlGet((al_eq(tag, sym("logic")) ? tail(lf) : nth(1n, lf)), constM);
-      const k64 = (numberp(k) ? al_mod(k, 18446744073709551616n) : k);
-      if ((k64 === null)) {
+      if ((k === null)) {
         return null;
-      } else if (al_equal(k64, 0n)) {
+      } else if (al_equal(k, 0n)) {
         switch (cc) {
           case "e":
           {
@@ -809,7 +808,7 @@ export function xaBeX64PeepStaticJcc(cc: unknown, lastFlags: unknown, constM: un
             return null;
           }
         }
-      } else if ((al_eq(k64, sym("nz")) || (numberp(k64) && (!(al_equal(k64, 0n)))))) {
+      } else if ((al_eq(k, sym("nz")) || (numberp(k) && (!(al_equal(k, 0n)))))) {
         switch (cc) {
           case "e":
           {

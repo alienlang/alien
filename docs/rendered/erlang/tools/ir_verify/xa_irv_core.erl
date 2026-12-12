@@ -2293,8 +2293,7 @@ xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
                                             al_truthy(xav_str_ends_with_p(Lbl, "_body")) orelse
                                             al_truthy(xav_str_ends_with_p(Lbl, "_ret")) orelse
                                             al_truthy(xav_is_tg_sublabel_p(Lbl))) andalso
-                                        (not ((Lbl =:= FnName) orelse
-                                            (Lbl =:= (FnName ++ "$u")) orelse
+                                        (not ((Lbl =:= (FnName ++ "$u")) orelse
                                             (Lbl =:= (FnName ++ "_body")) orelse
                                             (Lbl =:= (FnName ++ "_ret")) orelse
                                             al_truthy(xav_str_starts_with_p(Lbl, (FnName ++ "_tg")))))) of

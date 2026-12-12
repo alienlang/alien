@@ -384,11 +384,10 @@ fun xaAirM4bTmplAlignP(ir: Any?): Any? {
     }
 }
 
-// Pad a runtime chunk's stream with NOPs up to the next 32-byte boundary (prevents 32B fetch/op-cache splits in
-// aligned SIMD/AVX2 runtime loops such as `rt_w1x_eq_bytes_avx_val` and preserves 16-byte alignment invariants).
+// Pad a runtime chunk's stream with NOPs up to the next 16-byte boundary.
 fun xaAirM4bTmplAlign(sst: Any?): Any? {
     val pos = sst.first
-    val pad = xaAlign32Pad(pos)
+    val pad = xaAlign16Pad(pos)
     if (pad == 0L) {
         return sst
     } else {

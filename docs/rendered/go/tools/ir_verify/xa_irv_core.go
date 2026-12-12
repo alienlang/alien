@@ -2510,8 +2510,7 @@ func xavCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls map[
 							alTruthy(xavStrEndsWithP(lbl, "_body")) ||
 							alTruthy(xavStrEndsWithP(lbl, "_ret")) ||
 							alTruthy(xavIsTgSublabelP(lbl))) &&
-						(!(alEqual(lbl, fnName) ||
-							alEqual(lbl, alCat(fnName, "$u")) ||
+						(!(alEqual(lbl, alCat(fnName, "$u")) ||
 							alEqual(lbl, alCat(fnName, "_body")) ||
 							alEqual(lbl, alCat(fnName, "_ret")) ||
 							alTruthy(xavStrStartsWithP(lbl, alCat(fnName, "_tg")))))) {

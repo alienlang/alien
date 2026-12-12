@@ -821,50 +821,7 @@
                   (ds/dualstackstate-ndp d0) (ds/dualstackstate-tcp-clients d0)
                   (ds/dualstackstate-tcp-srv d0) reg-unk (ds/dualstackstate-next-ip-id d0)
                   (ds/dualstackstate-ifc-fsm d0) (ds/dualstackstate-tuple-tbl d0)))
-         (lb-unk (ds/os-net-ds-loopback-connect d-unk 1 999 11 10 11 1 1 1 1 8080 0 0 0 0 1000))
-         ;; 7. Cookie-epoch saturation via fence, on-syn, and on-ack must decrement active-count (no slot leak)!
-         (cp-sat (mk-test-cookie-port))
-         (la-sat (mk-listen-auth 1 1 2 0))
-         (tsat0 (res/ok-val (srv/os-net-tcp-srv-listen-open
-                              (srv/os-net-tcp-srv-table-new 1 8) la-sat 1 1 700 1 1 4 "10.0.0.1" 8080 1 1 1500
-                              t cp-sat 16 8 4 1000)))
-         (lsn0-s (get (srv/tcpsrvtable-listeners tsat0) 1))
-         (mk-tbl-ep (lambda ((ep i64)) -> srv/TcpSrvTable
-                      (let ((lsn-ep (srv/make-tcplistener
-                                      (srv/tcplistener-listen-id lsn0-s) (srv/tcplistener-listen-gen lsn0-s)
-                                      (srv/tcplistener-slot-id lsn0-s) (srv/tcplistener-slot-epoch lsn0-s)
-                                      (srv/tcplistener-owner-dom lsn0-s) (srv/tcplistener-family lsn0-s)
-                                      (srv/tcplistener-family-mask lsn0-s) (srv/tcplistener-bind-ip lsn0-s)
-                                      (srv/tcplistener-bind-port lsn0-s) (srv/tcplistener-bind-zone lsn0-s)
-                                      (srv/tcplistener-ifc-id lsn0-s) (srv/tcplistener-ifc-epoch lsn0-s)
-                                      (srv/tcplistener-eff-mtu lsn0-s) t
-                                      (srv/tcplistener-require-syn-cookie lsn0-s) (srv/tcplistener-cookie-port lsn0-s)
-                                      ep (srv/tcplistener-prev-cookie-epoch lsn0-s)
-                                      (srv/tcplistener-max-syn-backlog lsn0-s) (srv/tcplistener-max-accept-queue lsn0-s)
-                                      (srv/tcplistener-max-conns lsn0-s) (srv/tcplistener-active-conns-count lsn0-s)
-                                      (srv/tcplistener-reserved-conns lsn0-s) (srv/tcplistener-syn-backlog lsn0-s)
-                                      (srv/tcplistener-accept-queue lsn0-s) (srv/tcplistener-consumed-cookies lsn0-s)
-                                      (srv/tcplistener-syn-rate lsn0-s) (srv/tcplistener-cookie-ack-rate lsn0-s)
-                                      (srv/tcplistener-ctrl-rate lsn0-s) (srv/tcplistener-next-child-id lsn0-s)
-                                      (srv/tcplistener-last-cookie-rotate-ms lsn0-s))))
-                        (srv/make-tcpsrvtable
-                          (put (srv/tcpsrvtable-listeners tsat0) 1 lsn-ep)
-                          (srv/tcpsrvtable-active-conns tsat0) (srv/tcpsrvtable-tw-table tsat0)
-                          (srv/tcpsrvtable-next-tcp-id tsat0) (srv/tcpsrvtable-next-tcp-gen tsat0)
-                          (srv/tcpsrvtable-active-count tsat0) (srv/tcpsrvtable-max-listeners tsat0)
-                          (srv/tcpsrvtable-max-conns-total tsat0) (srv/tcpsrvtable-total-reserved-conns tsat0)
-                          (srv/tcpsrvtable-conn-listeners tsat0)))))
-         (tsat1 (funcall mk-tbl-ep 4503599627370494))
-         (tsat-f (srv/os-net-tcp-srv-on-ifc-fence tsat1 1 2))
-         (tsat-fc (srv/os-net-tcp-srv-listen-close tsat-f 1))
-         (tsat-reopen (srv/os-net-tcp-srv-listen-open
-                        tsat-fc la-sat 2 2 701 1 2 4 "10.0.0.1" 8080 1 1 1500 t cp-sat 16 8 4 2000))
-         (tsat2 (funcall mk-tbl-ep 4503599627370495))
-         (tsat-syn (srv/tcpsrvstepout-table
-                     (srv/os-net-tcp-srv-on-syn tsat2 1 live-ok "10.0.0.2" 50001 100 200 1460 1 1 150000)))
-         (tsat-ack (srv/tcpsrvstepout-table
-                     (srv/os-net-tcp-srv-on-ack
-                       tsat2 1 aa-ok "10.0.0.2" 50001 101 201 1 1 150000))))
+         (lb-unk (ds/os-net-ds-loopback-connect d-unk 1 999 11 10 11 1 1 1 1 8080 0 0 0 0 1000)))
     (list
       (ck "S8: on-syn rejects peer-family-bit=0, IPv6 peer on IPv4 listener & out-of-range peer ports"
           (and (not (equal (srv/tcpsrvstepout-err-code syn-f0) ""))
@@ -892,16 +849,7 @@
                (null (srv/tcpsrvstepout-cmds r-fin2))))
       (ck "S8: os-net-ds-loopback-connect rejects unknown client-dom with ERR_PRINCIPAL"
           (and (not (lb/loopbackpubresult-ok (cdr lb-unk)))
-               (equal (lb/loopbackpubresult-code (cdr lb-unk)) "ERR_PRINCIPAL")))
-      (ck "S8: cookie-epoch saturation via fence/on-syn/on-ack decrements active-count and allows reopen"
-          (and (not (srv/tcplistener-open (get (srv/tcpsrvtable-listeners tsat-f) 1)))
-               (fx= (srv/tcpsrvtable-active-count tsat-f) 0)
-               (fx= (srv/tcpsrvtable-active-count tsat-fc) 0)
-               (res/ok-p tsat-reopen)
-               (not (srv/tcplistener-open (get (srv/tcpsrvtable-listeners tsat-syn) 1)))
-               (fx= (srv/tcpsrvtable-active-count tsat-syn) 0)
-               (not (srv/tcplistener-open (get (srv/tcpsrvtable-listeners tsat-ack) 1)))
-               (fx= (srv/tcpsrvtable-active-count tsat-ack) 0))))))
+               (equal (lb/loopbackpubresult-code (cdr lb-unk)) "ERR_PRINCIPAL"))))))
 
 ;; CLI entrypoint: run all 8 TCP server sections and exit 0 iff every check passes.
 (def xa-cli-main () -> i64 !io

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 163 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 162 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_peep_nop_p/1, xa_be_a64_peep_al_get/2, xa_be_a64_peep_al_has_copy_p/2, xa_be_a64_peep_al_del_copy_loop/4, xa_be_a64_peep_al_del_copy/3, xa_be_a64_peep_al_has_and_p/2, xa_be_a64_peep_al_del_and_loop/3, xa_be_a64_peep_al_del_and/3, xa_be_a64_peep_al_has_slot_reg_p/2, xa_be_a64_peep_al_del_slot_reg_loop/3, xa_be_a64_peep_al_del_slot_reg/3, xa_be_a64_peep_al_has_slot_off_p/2, xa_be_a64_peep_al_del_slot_off_loop/3, xa_be_a64_peep_al_del_slot_off/3, xa_be_a64_peep_al_del_slot_overlap/4, xa_be_a64_peep_local_lbl_p/1, xa_be_a64_peep_count_refs/2, xa_be_a64_peep_first_nonlbl_tail/1, xa_be_a64_peep_first_nonlbl/1, xa_be_a64_peep_build_jmp_map_ex/4, xa_be_a64_peep_build_jmp_map/3, xa_be_a64_peep_resolve_jmp/3, xa_be_a64_peep_rewrite_jmps_ex/4, xa_be_a64_peep_rewrite_jmps/3, xa_be_a64_peep_thread_jmps/1, xa_be_a64_peep_strip_unref_lbls_loop/3, xa_be_a64_peep_has_unref_lbl_p/2, xa_be_a64_peep_strip_unref_lbls/2, xa_be_a64_peep_skip_unref_lbls/2, xa_be_a64_peep_flag_sink_p/1, xa_be_a64_peep_flag_reader_p/1, xa_be_a64_peep_flags_dead_next_p/3, xa_be_a64_peep_flags_dead_blk_p/3, xa_be_a64_peep_flags_dead_both_p/3, xa_be_a64_peep_ret1_body_p/3, xa_be_a64_peep_bump_ref/2, xa_be_a64_peep_label_info_ex/6, xa_be_a64_peep_label_info/4, xa_be_a64_peep_load_rx_info/1, xa_be_a64_peep_store_rx_info/1, xa_be_a64_peep_fp_rx_op_p/1, xa_be_a64_peep_load_wk/1, xa_be_a64_peep_fold_add_load/2, xa_be_a64_peep_invert_br/2, xa_be_a64_peep_br_tgt/1, xa_be_a64_peep_leading_lbl_p/2, xa_be_a64_peep_kills_gpr_p/2, xa_be_a64_peep_fold_mov_op/3, xa_be_a64_peep_not_reads_gpr_p/2, xa_be_a64_peep_gpr_dead_in_p/3, xa_be_a64_peep_fold_mov_mem/4, xa_be_a64_peep_try_retarget/2, xa_be_a64_peep_kills_fpr_p/2, xa_be_a64_peep_try_fp_retarget/2, xa_be_a64_peep_fold_add_add/2, xa_be_a64_peep_fold_mul_add_ex/3, xa_be_a64_peep_fold_mul_add/2, xa_be_a64_peep_sh_op/2, xa_be_a64_peep_sh_cmp_op/2, xa_be_a64_peep_fold_shift_alu_core/3, xa_be_a64_peep_fold_shift_alu_ex/3, xa_be_a64_peep_fold_shift_alu/2, xa_be_a64_peep_al_has_ext_p/2, xa_be_a64_peep_al_del_ext_loop/3, xa_be_a64_peep_al_del_ext/3, xa_be_a64_peep_movz_ext/2, xa_be_a64_peep_movn_ext/2, xa_be_a64_peep_cp_reg/2, xa_be_a64_peep_copy_prop/2, xa_be_a64_peep_copy_prop_fpd/3, xa_be_a64_peep_join_ext/2, xa_be_a64_peep_reg_ext/2, xa_be_a64_peep_op_ext/1, xa_be_a64_peep_ext_redundant_p/3, xa_be_a64_peep_mem_info/1, xa_be_a64_peep_try_pair_ldst/2, xa_be_a64_peep_pure_reg_mid_p/1, xa_be_a64_peep_mid_reads_p/2, xa_be_a64_peep_pair_ldst_ex/3, xa_be_a64_peep_pair_ldst/2, xa_be_a64_peep_single_gpr_def_p/1, xa_be_a64_peep_trim_acc_lbl/2, xa_be_a64_peep_fold_addr_rx/3, xa_be_a64_peep_fold_mov_cmp_br/4, xa_be_a64_peep_rt_sv_p/1, xa_be_a64_peep_csig_kill/2, xa_be_a64_peep_fpd_set/3, xa_be_a64_peep_fpd_src_p/2, xa_be_a64_peep_fpd_alu1_p/4, xa_be_a64_peep_fpd_lbl_in/2, xa_be_a64_peep_fpd_step/4, xa_be_a64_peep_fpd_store_hit_p/2, xa_be_a64_peep_fpd_esc_data_p/3, xa_be_a64_peep_fpd_escape_p/2, xa_be_a64_peep_fpd_addr_lbls/2, xa_be_a64_peep_fpd_join/3, xa_be_a64_peep_fpd_scan/5, xa_be_a64_peep_fpd_fix/4, xa_be_a64_peep_fpd_env/2, xa_be_a64_peep_fold_cset_bitop/4, xa_be_a64_peep_fold_cmp_1bit/6, xa_be_a64_peep_fold_tail_diamond/5, xa_be_a64_post_share_idx11_blk/4, xa_be_a64_post_b1_solve/4, xa_be_a64_post_rw_blk_tail_ex/6]).
 
@@ -1648,7 +1648,7 @@ xa_be_a64_peep_copy_prop_fpd(Ins, CopyM, Fpd) ->
                     _ ->
                         (B_6 =:= 17)
                 end,
-                Na_11 = case (al_truthy(FpBase) andalso (not (A_11 =:= 17))) of
+                Na_11 = case al_truthy(FpBase) of
                     true -> A_11;
                     false -> xa_be_a64_peep_cp_reg(A_11, CopyM)
                 end,
@@ -1682,11 +1682,11 @@ xa_be_a64_peep_copy_prop_fpd(Ins, CopyM, Fpd) ->
                     _ ->
                         (C_2 =:= 17)
                 end,
-                Na_14 = case (al_truthy(FpBase_1) andalso (not (A_14 =:= 17))) of
+                Na_14 = case al_truthy(FpBase_1) of
                     true -> A_14;
                     false -> xa_be_a64_peep_cp_reg(A_14, CopyM)
                 end,
-                Nb_8 = case (al_truthy(FpBase_1) andalso (not (B_8 =:= 17))) of
+                Nb_8 = case al_truthy(FpBase_1) of
                     true -> B_8;
                     false -> xa_be_a64_peep_cp_reg(B_8, CopyM)
                 end,
@@ -2815,33 +2815,9 @@ xa_be_a64_peep_epi_term_p(Ins) ->
             is_list(al_nth(1, Ins)) andalso
             (not al_truthy(xa_be_a64_peep_local_lbl_p(al_nth(1, Ins)))))).
 
-%% True when `lbl` names an immutable non-quote `.data` constant safe for `(adr-ldr-x 0 lbl) (ret)` tail merging (excludes `xq_`).
-% local
-xa_be_a64_peep_epi_const_lbl_p(Lbl) ->
-    case is_list(Lbl) of
-        true ->
-            case (Lbl =:= "rt_val_t") of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case (Lbl =:= "rt_val_empty_str") of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            case (al_len(Lbl) >= 5) of
-                                true ->
-                                    begin
-                                        P5 = al_sub(Lbl, 0, 5),
-                                        ((P5 =:= "xsym_") orelse (P5 =:= "xstr_") orelse (P5 =:= "xbig_"))
-                                    end;
-                                false -> nil
-                            end
-                    end
-            end;
-        false -> nil
-    end.
-
 %% Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 %% returns `(list n has-clr key)` where `key` is `(cons term core-seq)` (`n >= 2` framed core insns ending in
-%% `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or an `adr-ldr-x 0` return tail.
+%% `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or the `rt_val_t` return tail.
 % local
 xa_be_a64_peep_epi_match(Term, RevPref) ->
     case ((is_list(RevPref) andalso RevPref =/= []) andalso
@@ -2859,18 +2835,9 @@ xa_be_a64_peep_epi_match(Term, RevPref) ->
             (is_list(RevPref) andalso RevPref =/= []) andalso
             (al_car(RevPref) =:= ['str-x', 31, 28, 224]) andalso
             al_pairp(al_cdr(RevPref)) andalso
-            (al_car(al_car(al_cdr(RevPref))) =:= 'adr-ldr-x') andalso
-            (al_nth(1, al_car(al_cdr(RevPref))) =:= 0) andalso
-            al_truthy(xa_be_a64_peep_epi_const_lbl_p(al_nth(2, al_car(al_cdr(RevPref)))))) of
-            true -> [2, nil, [Term, al_car(al_cdr(RevPref)), ['str-x', 31, 28, 224]]];
-            false -> case ((al_car(Term) =:= ret) andalso
-                (is_list(RevPref) andalso RevPref =/= []) andalso
-                (al_car(al_car(RevPref)) =:= 'adr-ldr-x') andalso
-                (al_nth(1, al_car(RevPref)) =:= 0) andalso
-                al_truthy(xa_be_a64_peep_epi_const_lbl_p(al_nth(2, al_car(RevPref))))) of
-                true -> [1, nil, [Term, al_car(RevPref)]];
-                false -> nil
-            end
+            (al_car(al_cdr(RevPref)) =:= ['adr-ldr-x', 0, "rt_val_t"])) of
+            true -> [2, nil, [Term, ['adr-ldr-x', 0, "rt_val_t"], ['str-x', 31, 28, 224]]];
+            false -> nil
         end
     end.
 
@@ -4583,9 +4550,6 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
-
-al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
-al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

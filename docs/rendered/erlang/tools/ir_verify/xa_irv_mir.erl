@@ -3547,10 +3547,7 @@ xav_amir_update_vkind(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, Rsp, Framed, HasPu
         14 -> Dst_3 = xav_i1(Ins),
         Base_2 = xav_i2(Ins),
         Disp_1 = xav_i3(Ins),
-        case ((not ((Amask band xav_bitm(Base_2)) =:= 0)) andalso
-            is_number(Disp_1) andalso
-            (Disp_1 >= 1) andalso
-            (Disp_1 =< 6)) of
+        case ((not ((Amask band xav_bitm(Base_2)) =:= 0)) andalso (not ((Disp_1 band 7) =:= 0))) of
             true -> {values, xav_vk_set(Vk, Dst_3, 1), Rslots, xav_nfx_set(Nfx, Dst_3)};
             false -> case ((Disp_1 =:= -8) andalso
                 (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
@@ -3736,27 +3733,6 @@ xav_amir_update_vkind_b(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, Rsp, Framed, Has
 end, Nfx}
                 end;
             false -> {values, Vk, Rslots, Nfx}
-        end;
-        AlCase_5 when AlCase_5 =:= 63; AlCase_5 =:= 64 -> R = xav_i1(Ins),
-        case (al_truthy(xav_amir_adr_reg_p(0, Amask, Aux, Fpm, Cd)) orelse
-            al_truthy(xav_amir_adr_reg_p(R, Amask, Aux, Fpm, Cd))) of
-            true -> {values, xav_vk_set(xav_vk_set(Vk, 0, 2), 2, 2), Rslots, xav_nfx_clr(xav_nfx_clr(Nfx, 0), 2)};
-            false ->
-                xav_update_vkind(
-                    Ins,
-                    PrevIns,
-                    PrevVk,
-                    PrevNfx,
-                    Rsp,
-                    Framed,
-                    Nslots,
-                    Vk,
-                    Rslots,
-                    nil,
-                    Nfx,
-                    CodeLbls,
-                    Fpm
-                )
         end;
         _ -> xav_update_vkind(
             Ins,

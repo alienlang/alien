@@ -3871,12 +3871,7 @@ func xaBeX64BaseColdP(bid any, blk any, bjoinM any) any {
 				alAnd(
 					pairp(xaAirBlkAttrs(blk)),
 					func() any {
-						return alOr(
-							xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold"),
-							func() any {
-								return xaAirVHasAttrP(xaAirBlkAttrs(blk), "pwf-cold")
-							},
-						)
+						return xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")
 					},
 				),
 				func() any {

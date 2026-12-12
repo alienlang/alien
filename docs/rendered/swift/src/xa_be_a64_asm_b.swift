@@ -3218,40 +3218,6 @@ private func xaBeA64PeepRunR6G4(_ cfg: Any?, _ safeSlotMin: Any?, _ fpdEnv: Any?
             d < 31 &&
             rn < 31 &&
             pairp(r1) &&
-            r1.0.0 == "and-bm" &&
-            nth(1, r1.0) == d &&
-            nth(2, r1.0) == d &&
-            ({
-                let ir1 = nth(3, r1.0)
-                let lo = (ir1 == 0 ? 0 : 64 - ir1)
-                let hi = lo + nth(4, r1.0)
-                return (lo <= lslK && hi < 63)
-            }())) {
-            let ir1 = nth(3, r1.0)
-            let lo = (ir1 == 0 ? 0 : 64 - ir1)
-            let hi = lo + nth(4, r1.0)
-            let repl = (hi < lslK ? ["movz", d, 0, 0] : ["ubfm", d, rn, immr, hi - lslK])
-            return xaBeA64PeepRunR6(
-                (repl, r1.1),
-                cfg,
-                safeSlotMin,
-                fpdEnv,
-                fpd1,
-                copyM,
-                andM,
-                slotM,
-                qslotM,
-                extM,
-                kt,
-                cmpSig,
-                mvclrP,
-                edgeM,
-                acc
-            )
-        } else if (isLsl != nil &&
-            d < 31 &&
-            rn < 31 &&
-            pairp(r1) &&
             (r1.0.0 == "sbfm" || r1.0.0 == "ubfm") &&
             nth(1, r1.0) == d &&
             nth(2, r1.0) == d &&
@@ -6763,10 +6729,9 @@ private func xaBeA64TrampRestTcX9(_ specs: Any?, _ acc: Any?) -> Any? {
 /// Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
 func xaBeA64TrampSharedHelpers() -> Any? {
     let specs = xaBeA64TrampTcSpecs()
-    let __th_1 = xaBeA64TrampSaveTcX9(specs, [["lbl", "__xa_a64_tramp_tc_save"]])
-    let __th_2 = (["lbl", "__xa_a64_tramp_tc_rest"], __th_1)
-    let __th_3 = xaBeA64TrampRestTcX9(specs, __th_2)
-    return reverse(__th_3)
+    let a1 = xaBeA64TrampSaveTcX9(specs, [["lbl", "__xa_a64_tramp_tc_save"]])
+    let a2 = xaBeA64TrampRestTcX9(specs, (["lbl", "__xa_a64_tramp_tc_rest"], a1))
+    return reverse(a2)
 }
 
 /// Emit inline or outlined AArch64 15-slot TC save onto `acc`.

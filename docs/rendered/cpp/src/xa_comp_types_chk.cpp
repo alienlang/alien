@@ -3211,25 +3211,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto midx = al_if(al_is_null(gidx), [&]() { return nullptr; }, [&]() { return xa_gtyp_build_mono(al_map_keys(gidx), gidx, tpidx, efidx, alltp, st1, AlMap{}); });
   const auto fnidx = al_if(al_is_null(ft2), [&]() { return nullptr; }, [&]() { return xa_gtyp_build_ft2_norm(al_map_keys(ft2), ft2, gidx, has_gen, st1, AlMap{}); });
   const auto st0a = al_put(al_put(al_put(al_put(al_put(al_put(al_put(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", has_ustd), " ?has-struct-data", has_sd);
-  const auto st0b = xa_gtyp_with_nt_noms(
-    keys,
-    [&]() -> AlVal {
-      if (al_truthy(has_gen)) {
-        return xa_gtyp_with_fn_noms(
+  const auto st0b = [&]() -> AlVal {
+    if (al_truthy(has_gen)) {
+      return xa_gtyp_with_fn_noms(
+        keys,
+        xa_gtyp_with_pid_noms(
           keys,
-          xa_gtyp_with_pid_noms(
+          xa_gtyp_with_claim_noms(
             keys,
-            xa_gtyp_with_claim_noms(
-              keys,
-              xa_gtyp_with_tvar_noms(keys, al_put(st0a, " ?gtyp-msets", msets))
-            )
+            xa_gtyp_with_tvar_noms(keys, al_put(st0a, " ?gtyp-msets", msets))
           )
-        );
-      } else {
-        return st0a;
-      }
-    }()
-  );
+        )
+      );
+    } else {
+      return st0a;
+    }
+  }();
   const auto evtbl = al_if(al_truthy(has_gen), [&]() { return xa_gtyp_effvar_tbl(keys, st0b); }, [&]() { return nullptr; });
   const auto st0_2 = al_if(al_is_null(evtbl), [&]() { return st0b; }, [&]() { return al_put(st0b, " ?effcov", evtbl); });
   const auto eligible = xa_gtyp_infer_names(names, funs, st0_2, has_gen, nullptr);
@@ -4808,17 +4805,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                           return al_or(
                             xa_sb_has_p(" ?has_ho", st0),
                             [&]() -> AlVal {
-                              return al_or(
-                                xa_sb_has_p(" ?has_ho_strong", st0),
-                                [&]() -> AlVal {
-                                  return al_and(
-                                    xa_nte_needed_p(st0),
-                                    [&]() -> AlVal {
-                                      return al_is_null(xa_sb_has_p(" ?nt_erased", st0));
-                                    }
-                                  );
-                                }
-                              );
+                              return xa_sb_has_p(" ?has_ho_strong", st0);
                             }
                           );
                         }
@@ -5194,25 +5181,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto midx = al_if(al_is_null(gidx), [&]() { return nullptr; }, [&]() { return xa_gtyp_build_mono(al_map_keys(gidx), gidx, tpidx, efidx, alltp, st1, AlMap{}); });
   const auto fnidx = al_if(al_is_null(ft2), [&]() { return nullptr; }, [&]() { return xa_gtyp_build_ft2_norm(al_map_keys(ft2), ft2, gidx, has_gen, st1, AlMap{}); });
   const auto st0a = al_put(al_put(al_put(al_put(al_put(al_put(al_put(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", has_ustd), " ?has-struct-data", has_sd);
-  const auto st0b = xa_gtyp_with_nt_noms(
-    keys,
-    [&]() -> AlVal {
-      if (al_truthy(has_gen)) {
-        return xa_gtyp_with_fn_noms(
+  const auto st0b = [&]() -> AlVal {
+    if (al_truthy(has_gen)) {
+      return xa_gtyp_with_fn_noms(
+        keys,
+        xa_gtyp_with_pid_noms(
           keys,
-          xa_gtyp_with_pid_noms(
+          xa_gtyp_with_claim_noms(
             keys,
-            xa_gtyp_with_claim_noms(
-              keys,
-              xa_gtyp_with_tvar_noms(keys, al_put(st0a, " ?gtyp-msets", msets))
-            )
+            xa_gtyp_with_tvar_noms(keys, al_put(st0a, " ?gtyp-msets", msets))
           )
-        );
-      } else {
-        return st0a;
-      }
-    }()
-  );
+        )
+      );
+    } else {
+      return st0a;
+    }
+  }();
   const auto evtbl = al_if(al_truthy(has_gen), [&]() { return xa_gtyp_effvar_tbl(keys, st0b); }, [&]() { return nullptr; });
   const auto st0_2 = al_if(al_is_null(evtbl), [&]() { return st0b; }, [&]() { return al_put(st0b, " ?effcov", evtbl); });
   const auto eligible = xa_gtyp_infer_names(names, funs, st0_2, has_gen, nullptr);

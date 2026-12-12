@@ -159,20 +159,16 @@
                    (scan-list-3-slow off xs n k flags)))
                (scan-list-3-slow off xs n k flags)))))))
 
-  ;; Cold self-tail-recursive fallback for non-fixnum or list-encoded edge rows during scan-list-3 (O(1) stack on Wasm32).
+  ;; Cold fallback for non-fixnum or list-encoded edge rows during scan-list-3.
   (def- (scan-list-3-slow a) ((off !i64-vec) (input a) (n i64) (k i64) (flags i64)) -> !i64-vec
     (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
-      (cond
-        ((null xs) (i64-vec-set (i64-vec-set (i64-vec-set off (fx+ n 1) 0) (fx+ n 2) k) (fx+ n 3) (fxand (fxshr flags 2) 1)))
-        ((not (pairp xs)) (i64-vec-set off (fx+ n 1) 4))
-        ((fx>= k 1000000) (i64-vec-set off (fx+ n 1) 5))
-        (t (bind ((err i64) (u i64) (v i64) (f bool))
-             (check-row (car xs) n n (if (fx= (fxand flags 2) 2) 'capacity 'weight))
-             (if (fx> err 0)
-               (i64-vec-set off (fx+ n 1) err)
-               (let* (((o1 !i64-vec) (i64-vec-set off u (fx+ (i64-vec-ref off u) 1)))
-                      ((o2 !i64-vec) (if (fx= (fxand flags 1) 1) (i64-vec-set o1 v (fx+ (i64-vec-ref o1 v) 1)) o1)))
-                 (scan-list-3-slow o2 (cdr xs) n (fx+ k 1) (if f (fxor flags 4) flags)))))))))
+      (bind ((err i64) (u i64) (v i64) (f bool))
+        (check-row (car xs) n n (if (fx= (fxand flags 2) 2) 'capacity 'weight))
+        (if (fx> err 0)
+          (i64-vec-set off (fx+ n 1) err)
+          (let* (((o1 !i64-vec) (i64-vec-set off u (fx+ (i64-vec-ref off u) 1)))
+                 ((o2 !i64-vec) (if (fx= (fxand flags 1) 1) (i64-vec-set o1 v (fx+ (i64-vec-ref o1 v) 1)) o1)))
+            (scan-list-3 o2 (cdr xs) n (fx+ k 1) (if f (fxor flags 4) flags)))))))
 
   ;; Pass 1 over a matching list: validates every 2-element row and accumulates degrees in off[0..nl).
   (def- (scan-list a) ((off !i64-vec) (input a) (nl i64) (nr i64) (k i64)) -> !i64-vec
@@ -262,23 +258,19 @@
                 (scatter-list-slow off to weights xs n flags)))
             (scatter-list-slow off to weights xs n flags))))))
 
-  ;; Cold self-tail-recursive fallback for list-encoded, matching, or non-fixnum rows during scatter-list (O(1) stack).
+  ;; Cold fallback for list-encoded, matching, or non-fixnum rows during scatter-list.
   (def- (scatter-list-slow a) ((off !i64-vec) (to !i64-vec) (weights !i64-vec) (input a) (n i64) (flags i64)) -> Graph
     (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
-      (if (null xs)
-        (let (((off !i64-vec) (shift-starts off n)))
-          (make-graph n (trim-offsets (i64-vec-make (fx+ n 1) 0) off 0 (fx+ n 1)) to weights
-            (fx= (fxand flags 1) 1) (fx= (fxand flags 2) 2)))
-        (bind ((u i64) (v i64) (w i64)) (read-row-fix (car xs) (fx= (fxand flags 4) 4))
-          (let* ((i (i64-vec-ref off u))
-                 ((off !i64-vec) (i64-vec-set off u (fx+ i 1)))
-                 ((to !i64-vec) (i64-vec-set to i v))
-                 ((weights !i64-vec) (i64-vec-set weights i w)))
-            (if (fx= (fxand flags 1) 1)
-              (let ((j (i64-vec-ref off v)))
-                (scatter-list-slow (i64-vec-set off v (fx+ j 1)) (i64-vec-set to j u) (i64-vec-set weights j w)
-                  (cdr xs) n flags))
-              (scatter-list-slow off to weights (cdr xs) n flags)))))))
+      (bind ((u i64) (v i64) (w i64)) (read-row-fix (car xs) (fx= (fxand flags 4) 4))
+        (let* ((i (i64-vec-ref off u))
+               ((off !i64-vec) (i64-vec-set off u (fx+ i 1)))
+               ((to !i64-vec) (i64-vec-set to i v))
+               ((weights !i64-vec) (i64-vec-set weights i w)))
+          (if (fx= (fxand flags 1) 1)
+            (let ((j (i64-vec-ref off v)))
+              (scatter-list (i64-vec-set off v (fx+ j 1)) (i64-vec-set to j u) (i64-vec-set weights j w)
+                (cdr xs) n flags))
+            (scatter-list off to weights (cdr xs) n flags))))))
 
   ;; Forward scatter from a validated vector directly into CSR arrays, preserving exact input order per row.
   (def- (scatter-vec a) ((xs (&vec a)) (idx i64) (end i64) (n i64) (both bool) (neg bool) (matching bool)
@@ -645,18 +637,7 @@
                    (scc-step (if (fx< dv (i32-vec-ref m lu)) (i32-vec-set m lu dv) m) off to n time ad)))
                 (t (scc-step m off to n time ad)))))))))
 
-  ;; Collects vertices of the closed SCC from the active stack suffix [start..i] without mutating m.
-  (def- scc-collect ((m &i32-vec) (n i64) (i i64) (start i64) (acc (list i64))) -> (list i64)
-    (if (fx< i start) acc
-      (scc-collect m n (fx- i 1) start (cons (i32-vec-ref m (fx+ (fx* 3 n) i)) acc))))
-
-  ;; Marks every vertex in the closed SCC active stack suffix [start..i] with component id k in place.
-  (def- scc-mark ((m !i32-vec) (n i64) (k i64) (i i64) (start i64)) -> !i32-vec
-    (if (fx< i start) m
-      (let ((v (i32-vec-ref m (fx+ (fx* 3 n) i))))
-        (scc-mark (i32-vec-set m (fx+ (fxshl n 1) v) k) n k (fx- i 1) start))))
-
-  ;; Outer Tarjan driver seeding unvisited roots and closing completed components (self-tail-recursive, O(1) stack).
+  ;; Outer Tarjan driver seeding unvisited roots and closing completed components via scc-close.
   (def- scc-walk ((off &i64-vec) (to &i64-vec) (n i64) (m !i32-vec) (root i64) (time i64) (active i64)
                   (depth i64) (k i64) (groups (list (list i64)))) -> Scc
     (if (fx< depth 0)
@@ -672,9 +653,14 @@
              (nd (i32-vec-ref m (fx+ meta 2))) (start (i32-vec-ref m (fx+ meta 3))))
         (if (fx< start 0)
           (scc-walk off to n m root nt na -1 k groups)
-          (let* ((acc (scc-collect m n (fx- na 1) start nil))
-                 ((m1 !i32-vec) (scc-mark m n k (fx- na 1) start)))
-            (scc-walk off to n m1 root nt start nd (fx+ k 1) (cons acc groups)))))))
+          (scc-close off to n m root nt nd k groups (fx- na 1) start nil)))))
+
+  ;; A lowlink root owns the active stack suffix starting at its saved position.
+  (def- scc-close ((off &i64-vec) (to &i64-vec) (n i64) (m !i32-vec) (root i64) (time i64) (depth i64) (k i64)
+                   (groups (list (list i64))) (i i64) (start i64) (acc (list i64))) -> Scc
+    (if (fx< i start) (scc-walk off to n m root time start depth (fx+ k 1) (cons acc groups))
+      (let ((v (i32-vec-ref m (fx+ (fx* 3 n) i))))
+        (scc-close off to n (i32-vec-set m (fx+ (fxshl n 1) v) k) root time depth k groups (fx- i 1) start (cons v acc)))))
 
   ;; Iterative Tarjan visits every incidence once and emits topologically ordered components.
   (def graph-tarjan-scc ((g Graph)) -> (res/Result Scc str)
@@ -960,20 +946,17 @@
                 (scatter-flow32-list-slow xs e base init cur st rev re)))
             (scatter-flow32-list-slow xs e base init cur st rev re))))))
 
-  ;; Cold self-tail-recursive fallback for list-encoded or non-fixnum rows during scatter-flow32-list (O(1) stack).
+  ;; Cold fallback for list-encoded or non-fixnum rows during scatter-flow32-list.
   (def- (scatter-flow32-list-slow a) ((input a) (e i64) (base i64) (init Flow32Init)
                                       (cur !i32-vec) (st !i32-vec) (rev !i32-vec) (re !i32-vec)) -> (res/Result Flow str)
     (let ((xs (let ((k__ 1)) (vec-ref (vec "edges" input) k__))))
-      (if (null xs)
-        (flow32-phase st (make-res32 (flow32init-n init) base (flow32init-src init) (flow32init-sink init)
-                           (flow32init-off init) rev re) 0 0)
-        (bind ((u i64) (v i64) (w i64)) (read-row-cap32 (car xs))
-          (let* ((p (i32-vec-ref cur u)) ((cur !i32-vec) (i32-vec-set cur u (fx+ p 1)))
-                 (q (i32-vec-ref cur v)) ((cur !i32-vec) (i32-vec-set cur v (fx+ q 1)))
-                 (p2 (fx+ base (fxshl p 1))) (q2 (fx+ base (fxshl q 1)))
-                 ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set st p2 v) (fx+ p2 1) w) q2 u) (fx+ q2 1) 0))
-                 ((rev !i32-vec) (i32-vec-set (i32-vec-set rev p q) q p)))
-            (scatter-flow32-list-slow (cdr xs) (fx+ e 1) base init cur st rev (i32-vec-set re e q)))))))
+      (bind ((u i64) (v i64) (w i64)) (read-row-cap32 (car xs))
+        (let* ((p (i32-vec-ref cur u)) ((cur !i32-vec) (i32-vec-set cur u (fx+ p 1)))
+               (q (i32-vec-ref cur v)) ((cur !i32-vec) (i32-vec-set cur v (fx+ q 1)))
+               (p2 (fx+ base (fxshl p 1))) (q2 (fx+ base (fxshl q 1)))
+               ((st !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set st p2 v) (fx+ p2 1) w) q2 u) (fx+ q2 1) 0))
+               ((rev !i32-vec) (i32-vec-set (i32-vec-set rev p q) q p)))
+          (scatter-flow32-list (cdr xs) (fx+ e 1) base init cur st rev (i32-vec-set re e q))))))
 
   ;; Scatters forward/reverse arcs into contiguous CSR order from a validated vector into st[base..].
   (def- (scatter-flow32-vec a) ((xs (&vec a)) (e i64) (end i64) (base i64) (init Flow32Init)
@@ -1034,25 +1017,20 @@
        i2)
       (t (flow32-scan-arc st (fx+ i2 2) end2 lvl))))
 
-  ;; 5-GP-param explicit current-arc DFS over compact 32-bit vertex and arc arrays (returns st with phase totals at 5n..5n+2).
-  (def- flow32-walk ((st !i32-vec) (net Res32) (d i64) (sum-lo i64) (sum-hi i64)) -> !i32-vec
+  ;; 5-GP-param explicit current-arc DFS over compact 32-bit vertex and arc arrays (zero TLS spills).
+  (def- flow32-walk ((st !i32-vec) (net Res32) (d i64) (sum-lo i64) (sum-hi i64)) -> (res/Result Flow str)
     (let* ((n (res32-n net)) (base (res32-base net)) (u (i32-vec-ref st (fx+ n d)))
            (bottle (i32-vec-ref st (fx+ (fxshl n 2) d))))
       (if (fx= u (res32-sink net))
         (let* ((low (fx+ sum-lo bottle)) (high (fx+ sum-hi (fxshr low 32))))
-          (if (fx> high 2147483647)
-            (i32-vec-set st (fx+ (fx* 5 n) 2) -1)
+          (if (fx> high 2147483647) (res/Err "graph: maximum flow exceeds signed 64-bit range")
             (flow32-walk (flow32-push st (res32-rev net) base (fx* 3 n) (fx- d 1) bottle)
               net 0 (fxand low (limb-mask)) high)))
         (let* ((ci (fx+ (fxshl n 1) u)) (i2 (fx+ base (fxshl (i32-vec-ref st ci) 1)))
                (e-arc (i32-vec-ref (res32-off net) (fx+ u 1))) (end2 (fx+ base (fxshl e-arc 1)))
                (m2 (flow32-scan-arc st i2 end2 (fx+ (i32-vec-ref st u) 1))))
           (if (fx< m2 0)
-            (if (fx= d 0)
-              (let ((meta (fx* 5 n)))
-                (i32-vec-set (i32-vec-set (i32-vec-set st meta (fxand sum-lo 65535))
-                               (fx+ meta 1) (fxshr sum-lo 16))
-                  (fx+ meta 2) sum-hi))
+            (if (fx= d 0) (flow32-phase st net sum-lo sum-hi)
               (flow32-walk (i32-vec-set (i32-vec-set st ci e-arc) u -1) net (fx- d 1) sum-lo sum-hi))
             (let* ((v (i32-vec-ref st m2)) (cap (i32-vec-ref st (fx+ m2 1)))
                    (p (fxshr (fx- m2 base) 1)) (nb (if (fx< cap bottle) cap bottle)) (next (fx+ d 1))
@@ -1075,7 +1053,7 @@
       (make-flow (store-wide (i64-vec-make 1 0) 0 lo hi) (flow32-side st (fx- n 1) nil)
         (flow32-output re st (res32-base net) (i64-vec-make m 0) 0 m))))
 
-  ;; Runs Dinic level phases until sink is unreachable, then builds exact flow and cut certificates (self-tail-recursive).
+  ;; Runs Dinic level phases until sink is unreachable, then builds exact flow and cut certificates.
   (def- flow32-phase ((st !i32-vec) (net Res32) (lo i64) (hi i64)) -> (res/Result Flow str)
     (let* ((n (res32-n net)) (base (res32-base net)) (off (res32-off net))
            (src (res32-src net)) (sink (res32-sink net))
@@ -1083,12 +1061,7 @@
            ((st !i32-vec) (flow32-bfs (i32-vec-set (i32-vec-set st src 0) n src) off n base sink 1)))
       (if (fx< (i32-vec-ref st sink) 0)
         (res/Ok (flow32-result net st lo hi))
-        (let* (((st !i32-vec) (flow32-walk (i32-vec-set (i32-vec-set st n src) (fxshl n 2) 2147483647) net 0 lo hi))
-               (meta (fx* 5 n)) (nhi (i32-vec-ref st (fx+ meta 2))))
-          (if (fx< nhi 0)
-            (res/Err "graph: maximum flow exceeds signed 64-bit range")
-            (let ((nlo (fxor (i32-vec-ref st meta) (fxshl (i32-vec-ref st (fx+ meta 1)) 16))))
-              (flow32-phase st net nlo nhi)))))))
+        (flow32-walk (i32-vec-set (i32-vec-set st n src) (fxshl n 2) 2147483647) net 0 lo hi))))
 
   ;; ---- General 64-bit Dinic fallback (any edge capacity > 2^31 - 1) ----
 
@@ -1154,38 +1127,38 @@
              ((m !i64-vec) (put (put m b (fxand r (limb-mask))) (fx+ b 1) rh)))
         (flow-push n m (fx- d 1) lo hi))))
 
-  ;; Pure read-only CSR row scan returning the first admissible arc index in [i..end), or -1 if exhausted.
-  (def- flow-scan-arc ((net Residual) (m &i64-vec) (n i64) (i i64) (end i64) (level i64)) -> i64
-    (if (fx>= i end) -1
-      (let* ((arc (at (residual-arcs net) i)) (v (at (residual-to net) arc)))
-        (if (and (fx= (at m v) level)
-                 (let ((c (flow-cap n arc))) (fx> (fxor (at m c) (at m (fx+ c 1))) 0)))
-          i
-          (flow-scan-arc net m n (fx+ i 1) end level)))))
+  ;; Scan a frame's CSR row in place. Skipped arcs do not need per-arc cursor
+  ;; writes or a reload of the vertex and bottleneck from the DFS stack.
+  (def- flow-arcs ((net Residual) (m !i64-vec) (src i64) (sink i64) (d i64) (sum-lo i64) (sum-hi i64)
+                    (ci i64) (i i64) (end i64) (level i64)) -> (res/Result Flow str)
+    (let ((n (residual-n net)))
+      (if (fx= i end)
+        (if (fx= d 0) (flow-phase net m src sink sum-lo sum-hi)
+          (flow-walk net (put (put m ci i) (fx- ci (fx* 2 n)) -1) src sink (fx- d 1) sum-lo sum-hi))
+        (let* ((arc (at (residual-arcs net) i)) (v (at (residual-to net) arc)))
+          (if (fx= (at m v) level)
+            (let* ((c (flow-cap n arc)) (cl (at m c)) (ch (at m (fx+ c 1))))
+              (if (fx> (fxor cl ch) 0)
+                (let* ((bi (fx+ (fx* 4 n) d)) (lo (at m bi)) (hi (at m (fx+ bi n)))
+                       (smaller (or (fx< ch hi) (and (fx= ch hi) (fx< cl lo)))) (next (fx+ d 1))
+                       ((m !i64-vec) (if (fx= i (at m ci)) m (put m ci i)))
+                       ((m !i64-vec) (put (put m (fx+ (fx* 3 n) d) arc) (fx+ n next) v))
+                       ((m !i64-vec) (put (put m (fx+ bi 1) (if smaller cl lo)) (fx+ (fx+ bi n) 1) (if smaller ch hi))))
+                  (flow-walk net m src sink next sum-lo sum-hi))
+                (flow-arcs net m src sink d sum-lo sum-hi ci (fx+ i 1) end level)))
+            (flow-arcs net m src sink d sum-lo sum-hi ci (fx+ i 1) end level))))))
 
-  ;; Explicit current-arc DFS finds blocking flow in O(1) stack, returning m with (sum-lo, sum-hi, overflow) in tail slots.
-  (def- flow-walk ((net Residual) (m !i64-vec) (sink i64) (d i64) (sum-lo i64) (sum-hi i64)) -> !i64-vec
-    (let* ((n (residual-n net)) (u (at m (fx+ n d))) (meta (fx- (len m) 3)))
+  ;; Explicit current-arc DFS finds blocking flow without recursion on the host call stack.
+  (def- flow-walk ((net Residual) (m !i64-vec) (src i64) (sink i64) (d i64) (sum-lo i64) (sum-hi i64)) -> (res/Result Flow str)
+    (let* ((n (residual-n net)) (u (at m (fx+ n d))))
       (if (fx= u sink)
         (let* ((bi (fx+ (fx* 4 n) d)) (lo (at m bi)) (hi (at m (fx+ bi n)))
                (low (fx+ sum-lo lo)) (high (fx+ (fx+ sum-hi hi) (fxshr low 32))))
-          (if (fx> high 2147483647)
-            (put m (fx+ meta 2) 1)
-            (flow-walk net (flow-push n m (fx- d 1) lo hi) sink 0 (fxand low (limb-mask)) high)))
+          (if (fx> high 2147483647) (res/Err "graph: maximum flow exceeds signed 64-bit range")
+            (flow-walk net (flow-push n m (fx- d 1) lo hi) src sink 0 (fxand low (limb-mask)) high)))
         (let* ((ci (fx+ (fx* 2 n) u)) (i (at m ci)) (end (at (residual-offsets net) (fx+ u 1)))
-               (hit (flow-scan-arc net m n i end (fx+ 1 (at m u)))))
-          (if (fx< hit 0)
-            (if (fx= d 0)
-              (put (put (put m meta sum-lo) (fx+ meta 1) sum-hi) (fx+ meta 2) 0)
-              (flow-walk net (put (put m ci end) u -1) sink (fx- d 1) sum-lo sum-hi))
-            (let* ((arc (at (residual-arcs net) hit)) (v (at (residual-to net) arc))
-                   (c (flow-cap n arc)) (cl (at m c)) (ch (at m (fx+ c 1)))
-                   (bi (fx+ (fx* 4 n) d)) (lo (at m bi)) (hi (at m (fx+ bi n)))
-                   (smaller (or (fx< ch hi) (and (fx= ch hi) (fx< cl lo)))) (next (fx+ d 1))
-                   ((m !i64-vec) (if (fx= hit i) m (put m ci hit)))
-                   ((m !i64-vec) (put (put m (fx+ (fx* 3 n) d) arc) (fx+ n next) v))
-                   ((m !i64-vec) (put (put m (fx+ bi 1) (if smaller cl lo)) (fx+ (fx+ bi n) 1) (if smaller ch hi))))
-              (flow-walk net m sink next sum-lo sum-hi)))))))
+               (level (fx+ 1 (at m u))))
+          (flow-arcs net m src sink d sum-lo sum-hi ci i end level)))))
 
   ;; The terminal BFS and reverse arc capacities supply both optimality certificates.
   (def- flow-result ((net Residual) (m &i64-vec) (lo i64) (hi i64)) -> Flow
@@ -1193,17 +1166,13 @@
       (make-flow (store-wide (i64-vec-make 1 0) 0 lo hi) (flow-side m (fx- n 1) nil)
         (flow-output m (i64-vec-make edges 0) n 0 edges))))
 
-  ;; Each successful blocking phase strictly increases the shortest residual source-to-sink distance (self-tail-recursive).
+  ;; Each successful blocking phase strictly increases the shortest residual source-to-sink distance.
   (def- flow-phase ((net Residual) (m !i64-vec) (src i64) (sink i64) (lo i64) (hi i64)) -> (res/Result Flow str)
     (let* ((n (residual-n net)) ((m !i64-vec) (flow-reset net m 0))
            ((m !i64-vec) (flow-bfs net (put (put m src 0) n src) 0 1)))
       (if (fx< (at m sink) 0)
         (res/Ok (flow-result net m lo hi))
-        (let* (((m !i64-vec) (flow-walk net (put (put (put m n src) (fx* 4 n) (limb-mask)) (fx* 5 n) 2147483647) sink 0 lo hi))
-               (meta (fx- (len m) 3)) (mlo (at m meta)) (mhi (at m (fx+ meta 1))) (ov (at m (fx+ meta 2))))
-          (if (fx> ov 0)
-            (res/Err "graph: maximum flow exceeds signed 64-bit range")
-            (flow-phase net m src sink mlo mhi))))))
+        (flow-walk net (put (put (put m n src) (fx* 4 n) (limb-mask)) (fx* 5 n) 2147483647) src sink 0 lo hi))))
 
   ;; Reads one validated 64-bit capacity edge row as (u, v, lo32, hi32).
   (def- (read-row-cap64 a) ((raw a)) -> (values i64 i64 i64 i64)
@@ -1255,7 +1224,7 @@
              (let* ((cnt (i64-vec-ref off (fx+ n 2))) (wide (fx= (i64-vec-ref off (fx+ n 3)) 1))
                     (arcs (fx* 2 cnt)))
                (if (not wide)
-                 (let* ((base (fx+ (fx* 5 n) 3))
+                 (let* ((base (fx+ (fx* 5 n) 1))
                         (off0 (prefix-starts off 0 n 0))
                         (off32 (off-to-i32 (i32-vec-make (fx+ n 1) 0) off0 0 (fx+ n 1)))
                         ((cur !i32-vec) (off-to-i32 (i32-vec-make (fx+ n 1) 0) off0 0 (fx+ n 1)))
@@ -1266,7 +1235,7 @@
                      (scatter-flow32-vec xs 0 cnt base init cur st rev re)
                      (scatter-flow32-list xs 0 base init cur st rev re)))
                  (let (((off !i64-vec) (prefix-starts off 0 n 0))
-                       ((m !i64-vec) (i64-vec-make (fx+ (flow-cap n arcs) 3) 0)))
+                       ((m !i64-vec) (i64-vec-make (fx+ (flow-cap n arcs) 1) 0)))
                    (if (vecp xs)
                      (residual-fill-vec xs 0 cnt n src snk 0 off (i64-vec-make arcs 0) (i64-vec-make arcs 0) m)
                      (residual-fill-list xs n src snk 0 off (i64-vec-make arcs 0) (i64-vec-make arcs 0) m)))))))))))

@@ -276,22 +276,33 @@
       ((not (vec-fin? (car rows) n)) nil)
       (t (rows-finite-p (cdr rows) (fx- k 1) n))))
 
-  ;; Cold output-emission helper returning (status . out1): 0 = accepted, 1 = non-finite dense reject, 4 = output cap.
-  (def- rk-emit-acc ((pb Pb) (out Out) (tc f64) (tn f64) (y f64-vec) (y1 f64-vec)
-                     (k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)) -> (pair i64 Out)
+  ;; Cold output-emission helper when t-eval is empty or a t-eval point lies in (tc, tn].
+  (def- rk-emit-acc ((pb Pb) (out Out) (tc f64) (tn f64) (h f64) (hnext f64) (errold f64) (enext f64)
+                     (y f64-vec) (y1 f64-vec) (k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
+                     (nacc i64) (nrej i64) (nfev i64)) -> oc/OdeResult
     (let* ((n (at pb 5)) (te (at pb 3)) (te-len (at pb 4)) (cfg (at pb 1))
            (ti (at out 0)) (nrows (at out 1)) (rows (at out 2)) (ts (at out 3)))
       (if (fx= te-len 0)
         (let ((nr1 (fx+ nrows 1)))
           (if (fx> (fx* nr1 n) (oc/ode-max-out))
-            (cons 4 out)
-            (cons 0 (vec ti nr1 (cons y1 rows) (cons (f64- tn 0.0) ts)))))
+            (pack-out out n 4 nfev nacc nrej)
+            (let ((out1 (vec ti nr1 (cons y1 rows) (cons (f64- tn 0.0) ts))))
+              (if (fx= n 3)
+                (rk-loop3 pb out1 tn hnext enext nil y1 k6 (fx+ nacc 1) nrej nfev)
+                (rk-loop-gen pb out1 tn hnext enext nil y1 k6 (fx+ nacc 1) nrej nfev)))))
         (let* ((em (emit-teval te te-len ti tc tn (f64-vec-ref cfg 1) k0 k2 k3 k4 k5 k6 y y1 n rows ts nrows))
                (nr1 (at em 1)))
           (cond
-            ((not (rows-finite-p (at em 2) (fx- nr1 nrows) n)) (cons 1 out))
-            ((fx> (fx* nr1 n) (oc/ode-max-out)) (cons 4 out))
-            (t (cons 0 em)))))))
+            ((not (rows-finite-p (at em 2) (fx- nr1 nrows) n))
+             (if (fx= n 3)
+               (rk-loop3 pb out tc (f64* (absf h) 0.2) errold t y k0 nacc (fx+ nrej 1) nfev)
+               (rk-loop-gen pb out tc (f64* (absf h) 0.2) errold t y k0 nacc (fx+ nrej 1) nfev)))
+            ((fx> (fx* nr1 n) (oc/ode-max-out))
+             (pack-out out n 4 nfev nacc nrej))
+            (t
+             (if (fx= n 3)
+               (rk-loop3 pb em tn hnext enext nil y1 k6 (fx+ nacc 1) nrej nfev)
+               (rk-loop-gen pb em tn hnext enext nil y1 k6 (fx+ nacc 1) nrej nfev))))))))
 
   ;; Single self-tail-recursive RK45 loop for 3-equation ODEs: all 3 loop-carried floats (tc, h0, errold) and counters
   ;; stay unboxed in registers across every step with zero cross-function hops and zero bookkeeping allocations.
@@ -383,11 +394,7 @@
                                        (if (and (fx> te-len 0)
                                                 (or (fx>= ti te-len) (f64> (f64* dir (f64- (f64-vec-ref (at pb 3) ti) tn)) 0.0)))
                                          (rk-loop3 pb out tn hnext enext nil yn k6 (fx+ nacc 1) nrej (fx+ nfev 6))
-                                         (let ((em (rk-emit-acc pb out tc tn y yn k0 k2 k3 k4 k5 k6)))
-                                           (cond
-                                             ((fx= (car em) 0) (rk-loop3 pb (cdr em) tn hnext enext nil yn k6 (fx+ nacc 1) nrej (fx+ nfev 6)))
-                                             ((fx= (car em) 1) (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6)))
-                                             (t (pack-out out 3 4 (fx+ nfev 6) nacc nrej))))))
+                                         (rk-emit-acc pb out tc tn h hnext errold enext y yn k0 k2 k3 k4 k5 k6 nacc nrej (fx+ nfev 6))))
                                      (rk-loop3 pb out tc (f64* ah (reject-factor err beta)) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6))))))))))))))))))))
 
   ;; Single self-tail-recursive RK45 loop for general dimension n >= 1 with unboxed scalars and zero kf buffer.
@@ -438,11 +445,7 @@
                                    (if (and (fx> te-len 0)
                                             (or (fx>= ti te-len) (f64> (f64* dir (f64- (f64-vec-ref (at pb 3) ti) tn)) 0.0)))
                                      (rk-loop-gen pb out tn hnext enext nil y1 k6 (fx+ nacc 1) nrej (fx+ nfev 6))
-                                     (let ((em (rk-emit-acc pb out tc tn y y1 k0 k2 k3 k4 k5 k6)))
-                                       (cond
-                                         ((fx= (car em) 0) (rk-loop-gen pb (cdr em) tn hnext enext nil y1 k6 (fx+ nacc 1) nrej (fx+ nfev 6)))
-                                         ((fx= (car em) 1) (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6)))
-                                         (t (pack-out out n 4 (fx+ nfev 6) nacc nrej))))))
+                                     (rk-emit-acc pb out tc tn h hnext errold enext y y1 k0 k2 k3 k4 k5 k6 nacc nrej (fx+ nfev 6))))
                                  (rk-loop-gen pb out tc (f64* ah (reject-factor err beta)) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6))))))))))))))))))
 
   ;; Emits the t-eval lanes equal to t0 as copies of y0 (dense output never revisits t0).

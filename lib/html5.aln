@@ -10,7 +10,7 @@
     html-elements html-node-count html-doc-mem html-doc-src html-doc-strs html-doc-names html-doc-order
     html-class-bits html-id-bits
     html-tag-id-of HtmlRawFrag htmlrawfrag-src htmlrawfrag-mem htmlrawfrag-strs htmlrawfrag-root
-    html-parse-fragment-raw html-esc-end html-limits-i64)
+    html-parse-fragment-raw html-esc-end)
   (import result :as res)
   (import html5_ent :as ent)
   (import html5_tags :as tg)
@@ -34,21 +34,11 @@
   ;; Private EOF wrapper letting one step driver produce either a full HtmlDoc or an HtmlRawFrag.
   (data ParseOut (OutDoc (doc HtmlDoc)) (OutRaw (frag HtmlRawFrag)))
 
-  ;; Clamps a fixed i64 to [lo, hi].
-  (def- clamp-i64 ((v i64) (lo i64) (hi i64)) -> i64
-    (cond ((fx<= v lo) lo) ((fx>= v hi) hi) (t v)))
-
   ;; Clamps a caller value to [lo, hi], treating non-integers as lo.
   (def- (clamp a) ((v a) (lo i64) (hi i64)) -> i64
-    (cond
-      ((fixnump v) (clamp-i64 v lo hi))
-      ((and (numberp v) (not (f64p v))) (if (< v 0) lo hi))
-      (t lo)))
-
-  ;; Builds limits from i64 arguments without pulling polymorphic BigInt/int runtime into callers.
-  (def html-limits-i64 ((bytes i64) (depth i64) (nodes i64) (attrs i64) (output i64)) -> HtmlLimits
-    (make-htmllimits (clamp-i64 bytes 0 67108864) (clamp-i64 depth 1 100000) (clamp-i64 nodes 1 2000000)
-      (clamp-i64 attrs 0 4096) (clamp-i64 output 0 67108864)))
+    (if (and (numberp v) (not (f64p v)))
+      (let ((n (int v))) (cond ((<= n lo) lo) ((>= n hi) hi) (t n)))
+      lo))
 
   ;; Builds limits: input bytes, open-element depth, nodes, attributes per element and serialized output bytes.
   (def (html-limits a b c e f) ((bytes a) (depth b) (nodes c) (attrs e) (output f)) -> HtmlLimits
@@ -108,8 +98,8 @@
           (cond
             ((if (and big seen1) (has seen1 key) (dup-name? s strs1 acc ns a1 b1)) (collect-attrs s n strs1 nx acc cnt lim seen1))
             ((fx>= cnt lim) (values -2 nx nil strs1))
-            (t (let* ((dec (ent/html-ref-needs-decode-i64? s va vb))
-                      (v (if dec (ent/html-decode-refs-i64 s va vb t) ""))
+            (t (let* ((dec (ent/html-ref-needs-decode? s va vb))
+                      (v (if dec (ent/html-decode-refs s va vb t) ""))
                       (vs (if dec (pvec-len strs1) -1))
                       (strs2 (if dec (pvec-push strs1 v) strs1)))
                  (collect-attrs s n strs2 nx
@@ -252,9 +242,9 @@
   ;; Pushes a string to the table unless it is a plain slice, returning (values src a b strs) for s[a..b) after NUL
   ;; repair (and reference decoding when refs? holds).
   (def- text-ref ((s str) (strs (pvec str)) (a i64) (b i64) (refs? bool)) -> (values i64 i64 i64 (pvec str))
-    (if (not (if refs? (ent/html-ref-needs-decode-i64? s a b) (nul-in? s a b)))
+    (if (not (if refs? (ent/html-ref-needs-decode? s a b) (nul-in? s a b)))
       (values -1 a b strs)
-      (let ((v (if refs? (ent/html-decode-refs-i64 s a b nil) (tok/tok-fix-nul s a b))))
+      (let ((v (if refs? (ent/html-decode-refs s a b nil) (tok/tok-fix-nul s a b))))
         (values (pvec-len strs) 0 (len v) (pvec-push strs v)))))
 
   ;; True when s[i..b) contains a NUL byte (bounded scan).
@@ -361,7 +351,7 @@
                 (step s n (nul-run m1 s strs (fx- re nul2)) strs names re amp2 nul2 end raw?)))
              (t
               (let* ((stop (if (fx< nul2 end) nul2 end))
-                     (v (ent/html-decode-refs-i64 s pos stop nil))
+                     (v (ent/html-decode-refs s pos stop nil))
                      (id (pvec-len strs))
                      (strs1 (pvec-push strs v)))
                 (step s n (deliver m s strs1 id 0 (len v)) strs1 names stop amp2 nul2 end raw?)))))))))

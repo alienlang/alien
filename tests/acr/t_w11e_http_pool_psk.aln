@@ -640,13 +640,6 @@
     (let ((r1 (hpool/http-pool-request pool "http" "127.0.0.1" port "GET" "/clean2" (map) "")))
       (check "r439 follow-up request unpoisoned and reused"
         (and (not (null r1)) (fx= (hpool/httppoolresp-status r1) 200) (hpool/httppoolresp-reused r1))))
-    ;; Regression: huge positive timeout-ms must clamp instead of wrapping 61-bit deadline-ns negative.
-    (let* ((o-huge (hpool/http-pool-req-opts-default 1000000000000000))
-           (r-huge (hpool/http-pool-request-opts pool "http" "127.0.0.1" port "GET" "/clean3" (map) "" 1000000000000000 nil)))
-      (check "huge timeout-ms req-opts deadline stays in future"
-        (fx> (hpool/httppoolreqopts-deadline-ns o-huge) (net/acr-monotonic-ns)))
-      (check "huge timeout-ms pool request succeeds instead of spurious overflow timeout"
-        (and (not (null r-huge)) (fx= (hpool/httppoolresp-status r-huge) 200))))
     (check "r439 h1 pool close" (hpool/http-pool-close pool))
     (net/acr-tcp-close lfd)
     (send cnt (CntStop)))

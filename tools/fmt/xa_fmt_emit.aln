@@ -6,16 +6,12 @@
 ;;; ============================================================================
 
 ;; Scan string literal state across [i, end)
-;; Tail-recursive counter for leading ASCII spaces on a line.
-(def- xaf-count-lead-spaces-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-  (cond
-    ((fx>= i n) acc)
-    ((fx= (at s i) 32) (xaf-count-lead-spaces-loop s (fx+ i 1) n (fx+ acc 1)))
-    (t acc)))
-
 ;; Count leading ASCII space characters on a line to compute relative indentation shifts.
 (def xaf-count-lead-spaces (s i n)
-  (xaf-count-lead-spaces-loop s i n 0))
+  (cond
+    ((fx>= i n) 0)
+    ((fx= (at s i) 32) (fx+ 1 (xaf-count-lead-spaces s (fx+ i 1) n)))
+    (t 0)))
 
 ;; Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.
 (def xaf-reindent-lines (s i n delta instr acc)

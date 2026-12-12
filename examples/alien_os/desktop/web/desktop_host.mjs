@@ -940,7 +940,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           getFsSyncState: () => shim.fsSync.getState(),
         };
         if (params.get('test_harness') === '1') {
-          shim.fsSync.testHarness = true; handle.getAlienVault = () => shim.alienVault; handle.getFsSync = () => shim.fsSync;
+          shim.alienVault.testHarness = true; shim.fsSync.testHarness = true; handle.getAlienVault = () => shim.alienVault; handle.getFsSync = () => shim.fsSync;
           handle.unlockFixture = (pass) => shim.unlockWithFixture(pass);
           handle.recompose = (w, h, opts) => shim.recomposeViewport(w, h, opts);
           handle.haltTrap = (reason) => shim.haltTrap(reason);

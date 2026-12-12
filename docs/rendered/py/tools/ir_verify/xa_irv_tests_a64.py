@@ -80,8 +80,6 @@ def xav_a64_pos_cases() -> list[Any]:
                 [sym("stp-pre"), 29, 30, 31, -2],
                 [sym("mov-rr"), 29, 31],
                 [sym("sub-i"), 31, 31, 32],
-                [sym("movz"), 16, 2, 0],
-                [sym("stur-x"), 16, 29, -8],
                 [sym("stp-off"), 20, 19, 29, -3],
                 [sym("mov-rr"), 19, 0],
                 [sym("mov-rr"), 20, 1],

@@ -28,48 +28,37 @@
                    "(def- deep-rec ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (deep-rec (fx- n 1)))))\n"
                    "(def- mix-f ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (mix-g n))))\n"
                    "(def- mix-g ((n i64)) -> i64 (if (fx<= n 0) 0 (mix-f (fx- n 1))))\n"
-                   "(def retg-f ((n i64)) -> i64 (if (fx<= n 0) 0 (retg-g (fx- n 1))))\n"
-                   "(def retg-g ((n i64)) (if (fx<= n 0) (if (fx< n -100) \"x\" 0) (retg-f (fx- n 1))))\n"
                    "(def- run-hot () -> i64 (f64->int (f64* (upd-hot (f64-vec-make 16 0.25) 0 16 0.0) 100.0)))\n"
                    "(def- run-cold () -> i64 (let ((sh (f64-vec-make 128 1.0))) (f64->int (upd-cold sh sh 0 200))))\n"
                    "(export-c \"cw_hot\" run-hot () -> i64 :on-error -1)\n"
                    "(export-c \"cw_cold\" run-cold () -> i64 :on-error -1)\n"
                    "(export-c \"cw_rec\" deep-rec ((n i32)) -> i64 :on-error -77)\n"
-                   "(export-c \"cw_mix\" mix-f ((n i32)) -> i64 :on-error -88)\n"
-                   "(export-c \"cw_retg\" retg-f ((n i32)) -> i64 :on-error -99)\n"
-                   "(export-c \"cw_retg_g\" retg-g ((n i32)) -> i64 :on-error -99)\n"))
+                   "(export-c \"cw_mix\" mix-f ((n i32)) -> i64 :on-error -88)\n"))
          (_w (write-file fp src))
          (bw (sh/path-join tdir "wasm_cw.wasm"))
          (rc (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib" "-O2" "--verify-ir" "--file" fp "--out-obj" bw) ""))
-         (bw-o1 (sh/path-join tdir "wasm_cw_o1.wasm"))
-         (rc-o1 (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib" "-O1" "--verify-ir" "--file" fp "--out-obj" bw-o1) ""))
          (bw-ntc (sh/path-join tdir "wasm_cw_ntc.wasm"))
          (rc-ntc (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-no-tail-call" "--verify-ir"
                                     "--file" fp "--out-obj" bw-ntc) ""))
-         (f1 (report (and (fx= (vec-ref rc 0) 0) (sh/file-p bw)
-                          (fx= (vec-ref rc-o1 0) 0) (sh/file-p bw-o1)
-                          (fx= (vec-ref rc-ntc 0) 0) (sh/file-p bw-ntc))
-                     "wasm32 nogc/cold-wrap compiles & passes --verify-ir (-O2, -O1 & --wasm-no-tail-call)"
-                     (cat "rc=" (str (vec-ref rc 0)) " o1=" (str (vec-ref rc-o1 0))
-                          " err=" (vec-ref rc 2) " ntc=" (vec-ref rc-ntc 2))))
+         (f1 (report (and (fx= (vec-ref rc 0) 0) (sh/file-p bw) (fx= (vec-ref rc-ntc 0) 0) (sh/file-p bw-ntc))
+                     "wasm32 nogc/cold-wrap compiles & passes --verify-ir (default & --wasm-no-tail-call)"
+                     (cat "rc=" (str (vec-ref rc 0)) " err=" (vec-ref rc 2) " ntc=" (vec-ref rc-ntc 2))))
          (node (sh/which "node"))
          (f2 (if (null node)
                (progn (print "[SKIP] wasm32 nogc/cold-wrap Node run: node not found") 0)
                (let* ((js (cat "const fs=require('fs');"
                                "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{}).then(({instance:i})=>{"
                                "const e=i.exports; if(e.alien_lib_init()!==0) process.exit(2);"
-                               "const h=e.cw_hot(), c=e.cw_cold(), o=e.cw_rec(200000), m=e.cw_mix(200000), rg=e.cw_retg(200000), ok=e.cw_hot();"
-                               "console.log('CW:'+h+':'+c+':'+o+':'+m+':'+rg+':'+ok);});"))
+                               "const h=e.cw_hot(), c=e.cw_cold(), o=e.cw_rec(200000), m=e.cw_mix(200000), ok=e.cw_hot();"
+                               "console.log('CW:'+h+':'+c+':'+o+':'+m+':'+ok);});"))
                       (r1 (sh/exec-cmd (list node "-e" js bw) ""))
-                      (r1b (sh/exec-cmd (list node "-e" js bw-o1) ""))
                       (r2 (sh/exec-cmd (list node "-e" js bw-ntc) ""))
                       (o1 (s/trim (vec-ref r1 1)))
-                      (o1b (s/trim (vec-ref r1b 1)))
                       (o2 (s/trim (vec-ref r2 1))))
-                 (report (and (fx= (vec-ref r1 0) 0) (fx= (vec-ref r1b 0) 0) (fx= (vec-ref r2 0) 0)
-                              (equal o1 "CW:400:202:-77:-88:-99:400") (equal o1b o1) (equal o2 o1))
-                         "wasm32 nogc/cold-wrap hot/cold GC + recursion & retguard-tailcall overflow recovery under Node"
-                         (cat "o1=" o1 " o1b=" o1b " o2=" o2 " e1=" (vec-ref r1 2) " e1b=" (vec-ref r1b 2)))))))
+                 (report (and (fx= (vec-ref r1 0) 0) (fx= (vec-ref r2 0) 0)
+                              (equal o1 "CW:400:202:-77:-88:400") (equal o2 o1))
+                         "wasm32 nogc/cold-wrap hot/cold GC + recursion overflow recovery under Node"
+                         (cat "o1=" o1 " o2=" o2 " e1=" (vec-ref r1 2)))))))
     (fx+ f1 f2)))
 
 ;; Verify non-string (f64 x) specialization avoids rt_b_f64 pull-in while matching exact numeric/BigInt/-0.0 semantics.

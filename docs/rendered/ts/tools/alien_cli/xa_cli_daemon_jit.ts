@@ -971,8 +971,6 @@ export function xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: string): unknown 
     return (mode + " does not support --sdk-version");
   } else if ((!((opts.get("lib-prefix") ?? null) === null))) {
     return (mode + " does not support --lib-prefix");
-  } else if (al_truthy((opts.get("freestanding") ?? null))) {
-    return (mode + " does not support --freestanding");
   } else {
     return null;
   }

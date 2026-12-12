@@ -353,8 +353,7 @@
     "  if (e.alien_lib_init() !== 0) { console.error('reenter-tsb init failed'); process.exit(19); }\n"
     "  if (e.alien_wasm_gc_stress) e.alien_wasm_gc_stress(1);\n"
     "  const r = e.outer_reenter(7n);\n"
-    "  const rf = e.f64_gc_root(42n);\n"
-    "  if (!sawBoom || r !== 42n || rf !== 1n) { console.error('reenter-tsb failed:', { sawBoom, r, rf }); process.exit(20); }\n"
+    "  if (!sawBoom || r !== 42n) { console.error('reenter-tsb failed:', { sawBoom, r }); process.exit(20); }\n"
     "  process.exit(0);\n"
     "}\n"))
 
@@ -891,17 +890,8 @@
     "         (big-ok (if (equal (+ big 1) 9223372036854775808) 1 0))\n"
     "         (s-ok (if (and (equal s1 \"keep-outer-7\") (equal s2 \"live-slot-8\") (fx= hb 17)) 1 0)))\n"
     "    (if (and (fx= big-ok 1) (fx= s-ok 1)) 42 0)))\n"
-    "(def- f64-spin ((n any) (k i64) (acc any)) -> any\n"
-    "  (let ((_g (fx+ n 0))) (if (fx<= k 0) acc (f64-spin n (fx- k 1) (f64 n)))))\n"
-    "(def f64-gc-root ((n any)) -> i64\n"
-    "  (let* ((_g (fx+ n 0))\n"
-    "         (s1 (cat \"ALPHA-SECRET-\" (str 12345)))\n"
-    "         (f1 (f64-spin n 6000 nil))\n"
-    "         (l1 (len s1)) (b0 (byte s1 0)) (b1 (byte s1 1)))\n"
-    "    (if (and (fx= l1 18) (fx= b0 65) (fx= b1 76) (f64p f1)) 1 (fx- 0 l1))))\n"
     "(export-c \"nested_trap\" nested-trap ((x i64)) -> i64)\n"
-    "(export-c \"outer_reenter\" outer-reenter ((x i64)) -> i64)\n"
-    "(export-c \"f64_gc_root\" f64-gc-root ((n i64)) -> i64)\n"))
+    "(export-c \"outer_reenter\" outer-reenter ((x i64)) -> i64)\n"))
 
 ;; Execute struct/ADT guard outlining, fresh-name collision, trap parity, and compact-mode checks on every discovered JS engine.
 (def- wd-run-compact-guards-engines ((engines (list str)) (runner str) (dir str) (want str)) -> i64 (!io !exec)

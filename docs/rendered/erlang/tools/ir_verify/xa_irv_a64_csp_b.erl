@@ -403,56 +403,46 @@ xav_a64_csp_arg_ren(As, Ps, Acc, Ax, Uniq) ->
                 al_cdr(As),
                 al_cdr(Ps),
                 case is_atom(al_car(As)) of
-                    true -> Al = al_at(Ax, 3),
-                    Fa = xav_a64_csp_root(Al, al_str(al_car(As)), 16),
-                    Tp = xav_a64_csp_root(Al, al_car(al_car(Ps)), 16),
-                    Sl = al_map_get_or(al_at(Ax, 6), al_car(al_car(Ps)), -1),
-                    Kw = al_map_get_or(al_at(Ax, 9), Fa, nil),
-                    Acc0 = case al_truthy(fixnump(Kw)) of
-                        true -> al_cons([al_cons(k, Kw) | al_cons(w, Tp)], Acc);
-                        false -> Acc
-                    end,
-                    case ((not (Sl =:= -1)) andalso maps:is_key(Tp, al_at(Ax, 8))) of
-                        true -> A1 = [[Sl | [al_cons(c, al_at(Ax, 8)) | al_cons(w, Tp)]] | [[Sl | [al_cons(v, Fa) | al_cons(v, Tp)]] | al_cons([Sl | [al_cons(w, Fa) | al_cons(w, Tp)]], Acc0)]],
-                        case al_truthy(Uniq) of
-                            true -> [[al_cons(v, Fa) | al_cons(v, Tp)] | al_cons([al_cons(w, Fa) | al_cons(w, Tp)], A1)];
-                            false -> A1
-                        end;
-                        false -> case (not (Sl =:= -1)) of
-                            true -> A1_1 = [[Sl | [al_cons(v, Fa) | al_cons(v, Tp)]] | al_cons([Sl | [al_cons(w, Fa) | al_cons(w, Tp)]], Acc0)],
-                            case al_truthy(Uniq) of
-                                true -> [[al_cons(v, Fa) | al_cons(v, Tp)] | al_cons([al_cons(w, Fa) | al_cons(w, Tp)], A1_1)];
-                                false -> A1_1
-                            end;
-                            false -> [[al_cons(v, Fa) | al_cons(v, Tp)] | al_cons([al_cons(w, Fa) | al_cons(w, Tp)], Acc0)]
-                        end
-                    end;
-                    false -> case (al_pairp(al_car(As)) andalso
-                        (al_car(al_car(As)) =:= i) andalso
-                        al_pairp(al_cdr(al_car(As))) andalso
-                        al_truthy(fixnump(al_car(al_cdr(al_car(As)))))) of
-                        true -> Al_1 = al_at(Ax, 3),
-                        Pty = al_cdr(al_car(Ps)),
-                        N = al_car(al_cdr(al_car(As))),
-                        Kw_1 = case (Pty =:= "val") of
-                            true -> S = al_wrap((N bsl 3)),
-                            case ((S bsr 3) =:= N) of
-                                true -> S;
-                                false -> nil
-                            end;
-                            false -> case al_truthy(member(Pty, ["i64", "i32", "i16", "i8", "b1"])) of
-                                true -> N;
-                                false -> nil
-                            end
-                        end,
-                        Tp_1 = xav_a64_csp_root(Al_1, al_car(al_car(Ps)), 16),
-                        Sl_1 = al_map_get_or(al_at(Ax, 6), al_car(al_car(Ps)), -1),
-                        case ((not (Sl_1 =:= -1)) andalso al_truthy(fixnump(Kw_1))) of
-                            true -> al_cons([Sl_1 | [al_cons(k, Kw_1) | al_cons(v, Tp_1)]], Acc);
+                    true ->
+                        Al = al_at(Ax, 3),
+                        Fa = xav_a64_csp_root(Al, al_str(al_car(As)), 16),
+                        Tp = xav_a64_csp_root(Al, al_car(al_car(Ps)), 16),
+                        Sl = al_map_get_or(al_at(Ax, 6), al_car(al_car(Ps)), -1),
+                        Kw = al_map_get_or(al_at(Ax, 9), Fa, nil),
+                        Acc0 = case al_truthy(fixnump(Kw)) of
+                            true -> al_cons([al_cons(k, Kw) | al_cons(w, Tp)], Acc);
                             false -> Acc
+                        end,
+                        case ((not (Sl =:= -1)) andalso maps:is_key(Tp, al_at(Ax, 8))) of
+                            true -> A1 = [[Sl | [al_cons(c, al_at(Ax, 8)) | al_cons(w, Tp)]] | [[Sl | [al_cons(v, Fa) | al_cons(v, Tp)]] | al_cons([Sl | [al_cons(w, Fa) | al_cons(w, Tp)]], Acc0)]],
+                            case al_truthy(Uniq) of
+                                true -> [[al_cons(v, Fa) | al_cons(v, Tp)] | al_cons([al_cons(w, Fa) | al_cons(w, Tp)], A1)];
+                                false -> A1
+                            end;
+                            false -> case (not (Sl =:= -1)) of
+                                true -> A1_1 = [[Sl | [al_cons(v, Fa) | al_cons(v, Tp)]] | al_cons([Sl | [al_cons(w, Fa) | al_cons(w, Tp)]], Acc0)],
+                                case al_truthy(Uniq) of
+                                    true -> [[al_cons(v, Fa) | al_cons(v, Tp)] | al_cons([al_cons(w, Fa) | al_cons(w, Tp)], A1_1)];
+                                    false -> A1_1
+                                end;
+                                false -> [[al_cons(v, Fa) | al_cons(v, Tp)] | al_cons([al_cons(w, Fa) | al_cons(w, Tp)], Acc0)]
+                            end
                         end;
-                        false -> Acc
-                    end
+                    false ->
+                        case (al_pairp(al_car(As)) andalso
+                            (al_car(al_car(As)) =:= i) andalso
+                            al_pairp(al_cdr(al_car(As))) andalso
+                            al_truthy(fixnump(al_car(al_cdr(al_car(As)))))) of
+                            true ->
+                                Al_1 = al_at(Ax, 3),
+                                Tp_1 = xav_a64_csp_root(Al_1, al_car(al_car(Ps)), 16),
+                                Sl_1 = al_map_get_or(al_at(Ax, 6), al_car(al_car(Ps)), -1),
+                                case (not (Sl_1 =:= -1)) of
+                                    true -> al_cons([Sl_1 | [al_cons(k, al_car(al_cdr(al_car(As)))) | al_cons(v, Tp_1)]], Acc);
+                                    false -> Acc
+                                end;
+                            false -> Acc
+                        end
                 end,
                 Ax,
                 Uniq

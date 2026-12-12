@@ -9,10 +9,6 @@ typedef int ampk_metal_meta_wasm_unused;
 
 #include "ampk_rt_internal.h"
 
-#if defined(__clang__)
-#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
-#endif
-
 #if defined(__has_include)
 #if __has_include(<pthread.h>) && !defined(AMPK_FREESTANDING)
 #define AMPK_MTL_HOSTED 1
@@ -841,9 +837,5 @@ void ampk_metal_close(ampk_model *m) {
     }
 }
 #endif /* !defined(__APPLE__) */
-
-#if defined(__clang__)
-#pragma clang attribute pop
-#endif
 
 #endif /* !defined(__wasm__) */

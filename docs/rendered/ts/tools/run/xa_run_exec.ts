@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 73 fns, 0 structs | 58 effectful]
+// [Alien pure view (ts) | 72 fns, 0 structs | 57 effectful]
 // effects: sys-exec=28
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -883,31 +883,9 @@ export function xarReadValidHintKey(canonDir: string, hkey: string): unknown {
   }
 }
 
-/** Return `(cons canon-path lstat-tuple)` avoiding redundant ancestor `xar-realpath` walks when `p` is already clean & non-symlink. */
-// local
-/** @caps (!fs-ro !try) */
-function xarFastCanonReg(p: string): unknown {
-  const st0 = (al_truthy(xarAbsCleanP(p)) ? sysLstat(p) : null);
-  if (al_truthy(xarRegStatP(st0))) {
-    return cons(p, st0);
-  } else {
-    const rp = xarRealpath(p);
-    if ((rp === null)) {
-      return null;
-    } else {
-      const st = sysLstat(rp);
-      if (al_truthy(xarRegStatP(st))) {
-        return cons(rp, st);
-      } else {
-        return null;
-      }
-    }
-  }
-}
-
 /** Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate. */
 /** @caps (!fs-ro !exec !try) */
-export function xarVerifyFastWarmEntry(canonDir: string, stDir0: unknown, sent: string, stSent: unknown, rpComp: string, stC1: unknown, rpCli: string, stC2: unknown, candKey: string, opts: XarOpts, bodySha: string, uidStr: string): XarTagresult {
+export function xarVerifyFastWarmEntry(canonDir: string, stDir0: unknown, sent: string, stSent: unknown, rpComp: string, stC1: unknown, rpCli: string, stC2: unknown, candKey: string, opts: XarOpts, bodyBlob: string, uidStr: string): XarTagresult {
   const entry = xarPathJoin(canonDir, ("script-" + candKey));
   const sidecar = (entry + ".sha256");
   const stBin = sysLstat(entry);
@@ -938,7 +916,7 @@ export function xarVerifyFastWarmEntry(canonDir: string, stDir0: unknown, sent: 
         return cons(sym("miss"), null);
       } else {
         const toolFp = (rpComp + ":" + al_at(rComp, 3n) + "\n" + rpCli + ":" + al_at(rCli, 3n));
-        const realKey = xarComputeCacheKeySha(opts, toolFp, bodySha);
+        const realKey = xarComputeCacheKeyBlob(opts, toolFp, bodyBlob);
         if ((!(al_equal(realKey, candKey)))) {
           return cons(sym("miss"), null);
         } else {
@@ -988,32 +966,32 @@ export function xarTryFastWarmHit(rawDir: unknown, opts: XarOpts, compiler: stri
       if ((!(al_truthy(xarDirStatP(stDir0)) && ((nth(2n, stDir0) & 4095n) === 448n)))) {
         return cons(sym("miss"), null);
       } else {
-        const canonDir = (al_truthy(xarAbsCleanP(clean)) ? clean : xarRealpath(clean));
+        const canonDir = xarRealpath(clean);
         if (((canonDir === null) || (!(al_truthy(xarPosixDacMountP(mnts, canonDir)))))) {
           return cons(sym("miss"), null);
         } else {
           const sent = xarPathJoin(canonDir, ".alien-run-v2-owner");
           const stSent = sysLstat(sent);
-          const c1 = (
-            (al_truthy(xarRegStatP(stSent)) && ((nth(2n, stSent) & 4095n) === 384n))
-              ? xarFastCanonReg(compiler)
-              : null
-          );
-          const c2 = ((!(c1 === null)) ? xarFastCanonReg(cli) : null);
-          if ((c2 === null)) {
+          const rpComp = xarRealpath(compiler);
+          const rpCli = xarRealpath(cli);
+          if (((!(al_truthy(xarRegStatP(stSent)) && ((nth(2n, stSent) & 4095n) === 384n))) ||
+            (rpComp === null) ||
+            (rpCli === null))) {
             return cons(sym("miss"), null);
           } else {
-            const rpComp = head(c1);
-            const stC1 = tail(c1);
-            const rpCli = head(c2);
-            const stC2 = tail(c2);
-            const bodySha = xarBuildKeyBodySha(src, mods);
-            const hkey = xarComputeHintKeySha(opts, rpComp, stC1, rpCli, stC2, bodySha);
-            const candKey = xarReadValidHintKey(canonDir, hkey);
-            if ((candKey === null)) {
+            const stC1 = sysLstat(rpComp);
+            const stC2 = sysLstat(rpCli);
+            if (((!al_truthy(xarRegStatP(stC1))) || (!al_truthy(xarRegStatP(stC2))))) {
               return cons(sym("miss"), null);
             } else {
-              return xarVerifyFastWarmEntry(canonDir, stDir0, sent, stSent, rpComp, stC1, rpCli, stC2, candKey, opts, bodySha, uidStr);
+              const bodyBlob = xarBuildKeyBodyBlob(src, mods);
+              const hkey = xarComputeHintKeyBlob(opts, rpComp, stC1, rpCli, stC2, bodyBlob);
+              const candKey = xarReadValidHintKey(canonDir, hkey);
+              if ((candKey === null)) {
+                return cons(sym("miss"), null);
+              } else {
+                return xarVerifyFastWarmEntry(canonDir, stDir0, sent, stSent, rpComp, stC1, rpCli, stC2, candKey, opts, bodyBlob, uidStr);
+              }
             }
           }
         }

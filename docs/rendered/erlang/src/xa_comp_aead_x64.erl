@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 279 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 278 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_rt_aead_needed_p/1, xa_rt_aead_x64_ir/0, xa_rt_ecc_needed_p/1, xa_rt_ecc_x64_ir/0, xa_rt_modexp_needed_p/1, xa_rt_modexp_x64_ir/0]).
 
@@ -807,65 +807,16 @@ xa_aead_enc4(Acc, Nr) ->
         (Nr * 16)
     ).
 
-%% Encrypt 1 block in `xmm_blk` with AES-128 round keys at `[base + off..last]` (clobbers xmm15).
-% local
-xa_aead_enc1_base_loop(Acc, Base, Blk, Off, Last) ->
-    A0 = xa_asm(Acc, movdqu_xm(15, Base, Off)),
-    A1 = case (Off == Last) of
-        true -> xa_aead_aesenclast(A0, Blk, 15);
-        false -> xa_aead_aesenc(A0, Blk, 15)
-    end,
-    case (Off == Last) of
-        true -> A1;
-        false -> xa_aead_enc1_base_loop(A1, Base, Blk, (Off + 16), Last)
-    end.
-
-%% Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr, cache_ptr, cache_mode}.
-%% On cache HIT (cache_mode == 2), encrypts directly from `[cache_ptr + 64..224]` with zero stack frame or key expansion.
+%% Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr}.
 % local
 xa_rt_aead_ecb_onto(Acc) ->
-    A0 = xa_asm(
-        Acc,
-        label("rt_aead_aes128_ecb_hw"),
-        mov_rr(8, 7),
-        mov_rm(0, 8, 32),
-        cmp_ri(0, 2),
-        jcc("ne", ".Lecb_slow"),
-        mov_rm(10, 8, 24),
-        mov_rm(6, 8, 8),
-        mov_rm(2, 8, 16),
-        movdqu_xm(3, 6, 0),
-        movdqu_xm(15, 10, 64),
-        pxor_xx(3, 15)
-    ),
-    A1 = xa_asm(
-        xa_aead_enc1_base_loop(A0, 10, 3, 80, 224),
-        movdqu_mx(2, 0, 3),
-        pxor_xx(3, 3),
-        pxor_xx(15, 15),
-        xor_rr(0, 0),
-        ret(),
-        label(".Lecb_slow"),
-        sub_ri(4, 184),
-        mov_rm(7, 8, 0)
-    ),
-    A2 = xa_asm(
-        xa_aead_aes128_expand_onto(A1),
-        mov_rm(0, 8, 32),
-        cmp_ri(0, 1),
-        jcc("ne", ".Lecb_enc"),
-        mov_rm(10, 8, 24)
-    ),
-    A3 = xa_asm(
-        xa_aead_gcm_copy16(A2, 10, 64, 4, 0, 11),
-        label(".Lecb_enc"),
-        mov_rm(6, 8, 8),
-        movdqu_xm(3, 6, 0)
-    ),
-    A4 = xa_aead_enc1(A3, 3, 10),
+    A0 = xa_asm(Acc, label("rt_aead_aes128_ecb_hw"), sub_ri(4, 184), mov_rr(8, 7), mov_rm(7, 8, 0)),
+    A1 = xa_aead_aes128_expand_onto(A0),
+    A2 = xa_asm(A1, mov_rm(6, 8, 8), movdqu_xm(3, 6, 0)),
+    A3 = xa_aead_enc1(A2, 3, 10),
     xa_asm(
         xa_aead_zero_xmms(
-            xa_aead_wipe16(xa_asm(A4, mov_rm(2, 8, 16), movdqu_mx(2, 0, 3), pxor_xx(1, 1)), 0, 11),
+            xa_aead_wipe16(xa_asm(A3, mov_rm(2, 8, 16), movdqu_mx(2, 0, 3), pxor_xx(1, 1)), 0, 11),
             0
         ),
         add_ri(4, 184),
@@ -1641,9 +1592,9 @@ xa_aead_zexit(Acc) ->
     xa_aead_zwipe_regs(xa_aead_zxor(A1, 16, 16, 16), 17).
 
 %% Emit the 16-block CTR loops for flags bit 6 with at least 256 bytes, entered like `xa-aead-vaes-ctr` and leaving
-%% fewer than 64 bytes (draining 64..255 B remainders via `xa-aead-gcm-ztail`). Seal hashes each iteration's ciphertext
-%% (zmm4..zmm7) during the next one: the first 16 blocks of each 32-block group by Q4..Q7, the second by Q0..Q3 with
-%% the reduction; a pending group half is flushed after the loop. Open hashes 32 blocks per two iterations, last 16 by Q0..Q3.
+%% fewer than 256 bytes. Seal hashes each iteration's ciphertext (zmm4..zmm7) during the next one: the first 16
+%% blocks of each 32-block group by Q4..Q7, the second by Q0..Q3 with the reduction; a pending group half is flushed
+%% after the loop. Open hashes the 32 blocks it is decrypting per two iterations, a last 16 by Q0..Q3.
 % local
 xa_aead_zaes_ctr(Acc, Nr, P) ->
     A0 = xa_asm(
@@ -1679,16 +1630,10 @@ xa_aead_zaes_ctr(Acc, Nr, P) ->
     A4 = xa_asm(
         xa_aead_zghash_part(A3, Nr, 960, 448, true, true, true),
         jmp((P ++ "_zx")),
-        label((P ++ "_zf2")),
-        cmp_ri(1, 176),
-        jcc("b", (P ++ "_zf2p"))
-    ),
-    A4b = xa_asm(
-        xa_aead_gcm_ztail11_stitched(A4, Nr, P, xa_aead_zghash_part(nil, Nr, 960, 448, nil, nil, true)),
-        label((P ++ "_zf2p"))
+        label((P ++ "_zf2"))
     ),
     A5 = xa_asm(
-        xa_aead_zghash_part(A4b, Nr, 960, 448, nil, nil, true),
+        xa_aead_zghash_part(A4, Nr, 960, 448, nil, nil, true),
         jmp((P ++ "_zx")),
         label((P ++ "_zo")),
         cmp_ri(1, 512),
@@ -1718,10 +1663,7 @@ xa_aead_zaes_ctr(Acc, Nr, P) ->
         xa_aead_zghash_part(nil, Nr, 960, 448, true, true, true),
         [0, 1, 2, 3]
     ),
-    xa_asm(
-        xa_aead_zexit(xa_aead_gcm_ztail(xa_asm(A8, label((P ++ "_zx"))), Nr, P)),
-        label((P ++ "_z_skip"))
-    ).
+    xa_asm(xa_aead_zexit(xa_asm(A8, label((P ++ "_zx")))), label((P ++ "_z_skip"))).
 
 %% Emit the 4-block (64 B per iteration) AES-CTR + aggregated GHASH bulk loop with `nr` rounds and label prefix `p`.
 %% On entry: rsi=in_ptr, rdx=out_ptr, rcx=rem_len, r9=is_decrypt.
@@ -1985,29 +1927,16 @@ xa_aead_gcm_key_setup(Acc, Nr, P) ->
         mov_rm(10, 8, 88)
     ),
     A10 = xa_asm(
-        xa_aead_gcm_copy16(A9, 4, 0, 10, 64, (Nr + 1)),
+        xa_aead_gcm_copy16(xa_aead_gcm_copy16(A9, 4, 0, 10, 64, (Nr + 1)), 4, 320, 10, 320, 8),
         movdqu_xm(8, 10, 320),
         movdqu_xm(9, 10, 384),
-        mov_rm(0, 8, 72),
-        test_ri(0, 64),
-        jcc("e", (P ++ "_ch4")),
-        mov_rm(0, 8, 40),
-        cmp_ri(0, 256),
-        jcc("b", (P ++ "_ch4")),
-        movdqu_mx(4, 320, 8),
-        movdqu_mx(4, 384, 9),
-        jmp((P ++ "_sj0")),
-        label((P ++ "_ch4"))
-    ),
-    A11 = xa_asm(
-        xa_aead_gcm_copy16(A10, 4, 320, 10, 320, 8),
         mov_rm(0, 8, 72),
         and_ri(0, 72),
         cmp_ri(0, 8),
         jcc("ne", (P ++ "_sj0"))
     ),
     xa_asm(
-        xa_aead_vaes_frame_tail(xa_aead_gcm_copy16(A11, 4, 928, 10, 1472, 8), Nr),
+        xa_aead_vaes_frame_tail(xa_aead_gcm_copy16(A10, 4, 928, 10, 1472, 8), Nr),
         label((P ++ "_sj0"))
     ).
 

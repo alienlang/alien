@@ -4167,12 +4167,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (!al_is_pair(vs)) {
     return true;
   } else if (al_is_pair(al_head(vs))) {
-    (void)(xae_t12_hy_chk_fields(
-      xae_rewrite_fields_type_promote(al_tail(al_head(vs)), smap, tpset, nullptr),
-      smap,
-      tpset,
-      ctx
-    ));
+    (void)(xae_t12_hy_chk_fields(al_tail(al_head(vs)), smap, tpset, ctx));
     return xae_t12_hy_chk_vars(al_tail(vs), smap, tpset, ctx);
   } else {
     return xae_t12_hy_chk_vars(al_tail(vs), smap, tpset, ctx);
@@ -5047,12 +5042,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xae_t12_sc_push_vars(
       al_tail(vs),
       env,
-      xae_t12_sc_push_fields(
-        xae_rewrite_fields_type_promote(al_tail(al_head(vs)), smap, al_tail(env), nullptr),
-        env,
-        stk,
-        smap
-      ),
+      xae_t12_sc_push_fields(al_tail(al_head(vs)), env, stk, smap),
       smap
     );
   } else {
@@ -5235,11 +5225,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (!al_is_pair(vs)) {
     return true;
   } else if (al_is_pair(al_head(vs))) {
-    (void)(xae_t12_sc_chk_fields(
-      xae_rewrite_fields_type_promote(al_tail(al_head(vs)), smap, tps, nullptr),
-      smap,
-      tps
-    ));
+    (void)(xae_t12_sc_chk_fields(al_tail(al_head(vs)), smap, tps));
     return xae_t12_sc_chk_variants(al_tail(vs), smap, tps);
   } else {
     return xae_t12_sc_chk_variants(al_tail(vs), smap, tps);

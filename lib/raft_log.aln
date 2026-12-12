@@ -559,20 +559,6 @@
         (t
          (make-raftlog snap-idx snap-term snap-data snap-peers (pvec-empty) 0)))))
 
-  ;; Validate that es runs contiguously from exp-idx with positive, monotonic, bounded terms starting from prev-tm.
-  (def- valid-apply-entries-p ((es (list LogEntry)) (exp-idx i64) (prev-tm i64)) -> bool
-    (if (null es)
-      t
-      (let* ((e (car es))
-             (idx (logentry-index e))
-             (tm (logentry-term e)))
-        (if (or (not (fx= idx exp-idx))
-                (fx<= idx 0) (fx>= idx (raft-max-index))
-                (fx<= tm 0) (fx>= tm (raft-max-term))
-                (fx< tm prev-tm))
-          nil
-          (valid-apply-entries-p (cdr es) (fx+ exp-idx 1) tm)))))
-
   ;; Resolve incoming AppendEntries against existing log per Figure 2 steps 3-4.
   (def- apply-entries-loop ((lg RaftLog) (es (list LogEntry))) -> (values RaftLog i64 (list LogEntry))
     (if (null es)
@@ -581,28 +567,21 @@
              (idx (logentry-index e))
              (cur-term (raft-log-term lg idx)))
         (cond
-          ((fx<= idx (raftlog-snap-index lg)) (values lg 0 nil))
           ((fx= cur-term (logentry-term e))
            (apply-entries-loop lg (cdr es)))
           ((fx>= cur-term 0)
            (let ((trunc (raft-log-truncate-from lg idx)))
              (values (raft-log-append-list trunc es) idx es)))
-          ((fx= idx (fx+ (raft-log-last-index lg) 1))
-           (values (raft-log-append-list lg es) 0 es))
-          (t (values lg 0 nil))))))
+          (t
+           (values (raft-log-append-list lg es) 0 es))))))
 
-  ;; Apply AppendEntries entries starting after prev-idx; rejects stale, gapped, out-of-bounds, or non-monotonic batches.
+  ;; Apply verified AppendEntries entries starting after prev-idx; returns (values log trunc-from appended).
   (def raft-log-apply-entries ((lg RaftLog) (prev-idx i64) (es (list LogEntry))) -> (values RaftLog i64 (list LogEntry))
-    (let* ((snap-idx (raftlog-snap-index lg))
-           (last-idx (raft-log-last-index lg))
-           (prev-tm (if (and (fx>= prev-idx snap-idx) (fx<= prev-idx last-idx)) (raft-log-term lg prev-idx) -1)))
-      (cond
-        ((null es) (values lg 0 nil))
-        ((or (fx< prev-tm 0) (not (valid-apply-entries-p es (fx+ prev-idx 1) prev-tm)))
-         (values lg 0 nil))
-        ((fx= prev-idx last-idx)
-         (values (raft-log-append-list lg es) 0 es))
-        (t (apply-entries-loop lg es)))))
+    (cond
+      ((null es) (values lg 0 nil))
+      ((fx= prev-idx (raft-log-last-index lg))
+       (values (raft-log-append-list lg es) 0 es))
+      (t (apply-entries-loop lg es))))
 
   ;; ---------------------------------------------------------------------------
   ;; Inline slicing-by-8 IEEE CRC-32 range helper & wire codec utilities

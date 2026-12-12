@@ -589,54 +589,6 @@
       ((not (and t16kx1-ok t1x16k-ok t16kx2-ok)) "extreme-aspect")
       (t ""))))
 
-;; Writes n low bits of val into affine u8-vec dst starting at bit position pos.
-(def- vp8l-put-bits ((dst !u8-vec) (pos i64) (val i64) (n i64)) -> !u8-vec
-  (if (fx<= n 0) dst
-    (let* ((bi (fxshr pos 3)) (sh (fxand pos 7)))
-      (vp8l-put-bits (u8-vec-set dst bi (fxor (u8-vec-ref dst bi) (fxshl (fxand val 1) sh)))
-                     (fx+ pos 1) (fxshr val 1) (fx- n 1)))))
-
-;; Sets n consecutive 1 bits in affine u8-vec dst starting at bit position pos.
-(def- vp8l-put-ones ((dst !u8-vec) (pos i64) (n i64)) -> !u8-vec
-  (if (fx<= n 0) dst
-    (let* ((bi (fxshr pos 3)) (sh (fxand pos 7)))
-      (vp8l-put-ones (u8-vec-set dst bi (fxor (u8-vec-ref dst bi) (fxshl 1 sh))) (fx+ pos 1) (fx- n 1)))))
-
-;; Regression: 128x96 VP8L with 12,287 1-bit LZ77 matches (len=1, dist=1) must decode in O(1) stack on Wasm32 --wasm-no-tail-call.
-(def- crafted-vp8l-o1-stack () -> bool
-  (let* (((b0 !u8-vec) (u8-vec-make 1600 0))
-         ((b1 !u8-vec) (vp8l-put-bits b0 0 0 3))
-         ((b2 !u8-vec) (vp8l-put-bits b1 3 0 1))
-         ((b3 !u8-vec) (vp8l-put-bits b2 4 0 4))
-         ((b4 !u8-vec) (vp8l-put-bits b3 8 0 3))
-         ((b5 !u8-vec) (vp8l-put-bits b4 11 1 3))
-         ((b6 !u8-vec) (vp8l-put-bits b5 14 0 3))
-         ((b7 !u8-vec) (vp8l-put-bits b6 17 1 3))
-         ((b8 !u8-vec) (vp8l-put-bits b7 20 0 1))
-         ((b9 !u8-vec) (vp8l-put-bits b8 21 0 1))
-         ((b10 !u8-vec) (vp8l-put-bits b9 22 1 1))
-         ((b11 !u8-vec) (vp8l-put-bits b10 23 127 7))
-         ((b12 !u8-vec) (vp8l-put-bits b11 30 1 1))
-         ((b13 !u8-vec) (vp8l-put-bits b12 31 106 7))
-         ((b14 !u8-vec) (vp8l-put-bits b13 38 0 1))
-         ((b15 !u8-vec) (vp8l-put-bits b14 39 1 1))
-         ((b16 !u8-vec) (vp8l-put-bits b15 40 12 7))
-         ((b17 !u8-vec) (vp8l-put-bits b16 47 1 4))
-         ((b18 !u8-vec) (vp8l-put-bits b17 51 1 4))
-         ((b19 !u8-vec) (vp8l-put-bits b18 55 5 3))
-         ((b20 !u8-vec) (vp8l-put-bits b19 58 255 8))
-         ((b21 !u8-vec) (vp8l-put-bits b20 66 9 4))
-         ((b22 !u8-vec) (vp8l-put-ones b21 71 12287))
-         (payload (bytes-from-tvec b22 0 1560))
-         (hdr (fxor 127 (fxshl 95 14)))
-         (n (fx+ (len payload) 5))
-         (pad (fxand n 1))
-         (raw (cat "RIFF" (bytes-u32 (fx+ (fx+ n pad) 12)) "WEBPVP8L" (bytes-u32 n)
-                   (bytes-byte 47) (bytes-u32 hdr) payload (if (fx= pad 0) "" (bytes-byte 0)))))
-    (match (webp/webp-lossless-decode raw)
-      ((res/Ok im) (and (fx= (img/image-width im) 128) (fx= (img/image-height im) 96)))
-      ((res/Err _) nil))))
-
 ;; Runs 15,000 inputs per format (60,000 total) after checking all explicit malformed cases.
 (def main () -> str
   (let* ((im (seed-image)) (lim (limits))
@@ -655,7 +607,6 @@
       ((not (crafted-vp8l)) "FAIL: crafted VP8L hostile cases")
       ((not (crafted-vp8l-w7)) "FAIL: crafted Wave 7 VP8L hostile cases")
       ((not (equal (crafted-vp8l-w9) "")) (cat "FAIL: crafted Wave 9 VP8L hostile: " (crafted-vp8l-w9)))
-      ((not (crafted-vp8l-o1-stack)) "FAIL: crafted VP8L O(1)-stack LZ77 case")
       ((not (crafted-bmp-pnm bmp24)) "FAIL: crafted BMP/PNM hostile cases")
       (t (let* ((a (fuzz 0 (vec gif-a gif-d) lim 811 0 15000 0))
                 (b (fuzz 1 (vec wp-pal wp-sg) lim 947 0 15000 0))

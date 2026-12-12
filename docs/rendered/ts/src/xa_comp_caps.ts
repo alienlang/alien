@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 174 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 170 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2351,7 +2351,7 @@ export function xaFncapScanLetBnds(bnds: unknown, allb: unknown, body: unknown, 
           );
         })()))) {
         const lh = xaParseLambdaHdr(tail(rhs));
-        const lbnd = xaFncapBindLamParams(nth(0n, lh), xaFncapNoret(obnd, effctx));
+        const lbnd = xaFncapBindLamParams(nth(0n, lh), obnd);
         const st1 = (al_truthy(xaUqPsHasUniqP(nth(0n, lh))) ? xaFncapStUniq(st) : st);
         const st2 = xaFncapStUniqBit(st1, ((al_truthy(xaPureTypedBinderP(nth(0n, lh))) || al_truthy(nth(2n, lh))) ? 10n : 8n));
         const stk1 = xaPushExprsWith(lbnd, stk, nth(4n, lh));
@@ -2395,7 +2395,7 @@ export function xaFncapScanLetstarBnds(bnds: unknown, body: unknown, cbnd: unkno
           );
         })()))) {
         const lh = xaParseLambdaHdr(tail(rhs));
-        const lbnd = xaFncapBindLamParams(nth(0n, lh), xaFncapNoret(cbnd, effctx));
+        const lbnd = xaFncapBindLamParams(nth(0n, lh), cbnd);
         const st1 = (al_truthy(xaUqPsHasUniqP(nth(0n, lh))) ? xaFncapStUniq(st) : st);
         const st2 = xaFncapStUniqBit(st1, ((al_truthy(xaPureTypedBinderP(nth(0n, lh))) || al_truthy(nth(2n, lh))) ? 10n : 8n));
         const stk1 = xaPushExprsWith(lbnd, stk, nth(4n, lh));
@@ -2403,70 +2403,6 @@ export function xaFncapScanLetstarBnds(bnds: unknown, body: unknown, cbnd: unkno
       } else {
         return xaFncapScanLetstarBnds(tail_2, body, xaFncapPutBnd(nm, xaFncapLetBndVal(b, rhs, cbnd, funs, effctx), cbnd), funs, st, cons(cons(rhs, xaFncapNoret(cbnd, effctx)), stk), effctx);
       }
-    }
-  }
-}
-
-/** Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`). */
-export function xaFncapPushSeq(bnd: unknown, stk: unknown, exprs: unknown, effctx: unknown): unknown {
-  if (((xaNthSafe(4n, effctx) === null) || al_truthy(xaSbHasP(" ?noret", bnd)))) {
-    return xaPushExprsWith(bnd, stk, exprs);
-  } else {
-    return xaFncapPushBodyLoop(bnd, xaFncapNoret(bnd, effctx), exprs, stk);
-  }
-}
-
-/**
- * Pushes `cond` clauses onto `stk`: a body-less clause `(test)` returns `test` (keeps `bnd`); otherwise `test` and
- * non-final body expressions are marked outside return position (`?noret`).
- */
-export function xaFncapPushCondRet(cls: unknown, bnd: unknown, stk: unknown, effctx: unknown): unknown {
-  if ((pairp(cls) === null)) {
-    return stk;
-  } else {
-    const cl = head(cls);
-    const s1 = (
-      pairp(cl)
-        ? (
-          (tail(cl) === null)
-            ? cons(cons(head(cl), bnd), stk)
-            : cons(cons(head(cl), xaFncapNoret(bnd, effctx)), xaFncapPushSeq(bnd, stk, tail(cl), effctx))
-        )
-        : stk
-    );
-    return xaFncapPushCondRet(tail(cls), bnd, s1, effctx);
-  }
-}
-
-/** Pushes `case` clause bodies onto `stk`, marking non-final body expressions outside return position (`?noret`). */
-export function xaFncapPushCaseRet(cls: unknown, bnd: unknown, stk: unknown, effctx: unknown): unknown {
-  if ((pairp(cls) === null)) {
-    return stk;
-  } else {
-    const cl = head(cls);
-    const s1 = (pairp(cl) ? xaFncapPushSeq(bnd, stk, tail(cl), effctx) : stk);
-    return xaFncapPushCaseRet(tail(cls), bnd, s1, effctx);
-  }
-}
-
-/** Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches. */
-export function xaFncapPushIfRet(args: unknown, bnd: unknown, stk: unknown, effctx: unknown): unknown {
-  if ((pairp(args) === null)) {
-    return stk;
-  } else {
-    const skipTest = (
-      symbolp(head(args))
-        ? (
-          al_truthy(xaSbHasP(" ?has_eff_bnd", bnd))
-            ? al_bool((!(xaFncapBndPeff(al_str(head(args)), bnd) === null)))
-            : null
-        )
-        : null
-    );
-    if (al_truthy(skipTest)) {
-      return xaFncapPushExprs(bnd, stk, tail(args));
-    } else {
-      return cons(cons(head(args), xaFncapNoret(bnd, effctx)), xaFncapPushExprs(bnd, stk, tail(args)));
     }
   }
 }
@@ -2583,7 +2519,7 @@ export function xaFncapScanLoop(stk: unknown, funs: unknown, st: unknown, effctx
               const bnds = head(args);
               const body = tail(args);
               const lr = xaFncapScanLetBnds(bnds, bnds, body, bnd, bnd, funs, st, rem, effctx);
-              return xaFncapScanLoop(xaFncapPushSeq(nth(0n, lr), nth(2n, lr), body, effctx), funs, nth(1n, lr), effctx);
+              return xaFncapScanLoop(xaPushExprsWith(nth(0n, lr), nth(2n, lr), body), funs, nth(1n, lr), effctx);
             }
           }
           case sym("let*"):
@@ -2593,7 +2529,7 @@ export function xaFncapScanLoop(stk: unknown, funs: unknown, st: unknown, effctx
             } else {
               const body = tail(args);
               const lr = xaFncapScanLetstarBnds(head(args), body, bnd, funs, st, rem, effctx);
-              return xaFncapScanLoop(xaFncapPushSeq(nth(0n, lr), nth(2n, lr), body, effctx), funs, nth(1n, lr), effctx);
+              return xaFncapScanLoop(xaPushExprsWith(nth(0n, lr), nth(2n, lr), body), funs, nth(1n, lr), effctx);
             }
           }
           case sym("mv-let"):
@@ -2606,10 +2542,7 @@ export function xaFncapScanLoop(stk: unknown, funs: unknown, st: unknown, effctx
               const _nvok = xaChkBinderNotValuesLoop(head(args));
               const nbnd = xaSymSetAddList(xaPureParamNames(head(args), null), bnd);
               const st1 = (al_truthy(xaPureTypedBinderP(head(args))) ? xaFncapStUniqBit(st, 10n) : st);
-              const s1 = cons(
-                cons(nth(1n, args), xaFncapNoret(bnd, effctx)),
-                xaFncapPushSeq(nbnd, rem, tail(tail(args)), effctx)
-              );
+              const s1 = cons(cons(nth(1n, args), xaFncapNoret(bnd, effctx)), xaPushExprsWith(nbnd, rem, tail(tail(args))));
               return xaFncapScanLoop(s1, funs, st1, effctx);
             }
           }
@@ -2633,34 +2566,36 @@ export function xaFncapScanLoop(stk: unknown, funs: unknown, st: unknown, effctx
           }
           case sym("cond"):
           {
-            return xaFncapScanLoop(xaFncapPushCondRet(args, bnd, rem, effctx), funs, st, effctx);
+            return xaFncapScanLoop(xaFncapPushCond(args, bnd, rem), funs, st, effctx);
           }
           case sym("case"):
           {
             if ((pairp(args) === null)) {
               return xaFncapScanLoop(rem, funs, st, effctx);
             } else {
-              const s1 = cons(cons(head(args), xaFncapNoret(bnd, effctx)), rem);
-              return xaFncapScanLoop(xaFncapPushCaseRet(tail(args), bnd, s1, effctx), funs, st, effctx);
+              const s1 = cons(cons(head(args), bnd), rem);
+              return xaFncapScanLoop(xaFncapPushCase(tail(args), bnd, s1), funs, st, effctx);
             }
           }
           case sym("if"):
           {
-            return xaFncapScanLoop(xaFncapPushIfRet(args, bnd, rem, effctx), funs, st, effctx);
+            const s1 = (
+              (pairp(args) &&
+                symbolp(head(args)) &&
+                al_truthy(xaSbHasP(" ?has_eff_bnd", bnd)) &&
+                (!(xaFncapBndPeff(al_str(head(args)), bnd) === null)))
+                ? xaFncapPushExprs(bnd, rem, tail(args))
+                : xaFncapPushExprs(bnd, rem, args)
+            );
+            return xaFncapScanLoop(s1, funs, st, effctx);
           }
           case sym("and"):
+          case sym("or"):
           case sym("progn"):
           case sym("catch-return"):
-          {
-            return xaFncapScanLoop(xaFncapPushSeq(bnd, rem, args, effctx), funs, st, effctx);
-          }
-          case sym("or"):
-          {
-            return xaFncapScanLoop(xaFncapPushExprs(bnd, rem, args), funs, st, effctx);
-          }
           case sym("return-val"):
           {
-            return xaFncapScanLoop(xaFncapPushExprs(xaFncapNoret(bnd, effctx), rem, args), funs, st, effctx);
+            return xaFncapScanLoop(xaFncapPushExprs(bnd, rem, args), funs, st, effctx);
           }
           case sym("values"):
           {
@@ -2668,7 +2603,7 @@ export function xaFncapScanLoop(stk: unknown, funs: unknown, st: unknown, effctx
           }
           case sym("with-arena"):
           {
-            return xaFncapScanLoop(xaFncapPushSeq(bnd, rem, args, effctx), funs, xaFncapStUniq(st), effctx);
+            return xaFncapScanLoop(xaPushExprsWith(bnd, rem, args), funs, xaFncapStUniq(st), effctx);
           }
           default:
           {
@@ -2677,7 +2612,7 @@ export function xaFncapScanLoop(stk: unknown, funs: unknown, st: unknown, effctx
               if (al_equal(hn, "__xa_vec_lit")) {
                 return xaFncapScanLoop(rem, funs, st, effctx);
               } else if (al_equal(hn, "__xa_setq")) {
-                const s1 = (pairp(tail(args)) ? cons(cons(nth(1n, args), xaFncapNoret(bnd, effctx)), rem) : rem);
+                const s1 = (pairp(tail(args)) ? cons(cons(nth(1n, args), bnd), rem) : rem);
                 return xaFncapScanLoop(s1, funs, xaFncapStUniqBit(st, 4n), effctx);
               } else if ((al_truthy(xaNtCastHeadP(hn)) && pairp(tail(args)))) {
                 return xaFncapScanLoop(cons(cons(nth(1n, args), bnd), rem), funs, st, effctx);
@@ -2689,7 +2624,7 @@ export function xaFncapScanLoop(stk: unknown, funs: unknown, st: unknown, effctx
                 const st1 = xaFncapStUniqBit(st, bits);
                 return xaFncapScanLoop(s1, funs, st1, effctx);
               } else if (al_equal(hn, "__xa_while")) {
-                return xaFncapScanLoop(xaPushExprsWith(xaFncapNoret(bnd, effctx), rem, args), funs, st, effctx);
+                return xaFncapScanLoop(xaPushExprsWith(bnd, rem, args), funs, st, effctx);
               } else {
                 return xaFncapScanCall(hn, args, bnd, rem, funs, st, effctx);
               }

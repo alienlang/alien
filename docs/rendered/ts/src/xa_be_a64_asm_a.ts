@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -40,10 +40,6 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
-}
-function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
-  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
-  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
@@ -2858,7 +2854,7 @@ export function xaBeA64PeepCopyPropFpd(ins: unknown, copyM: unknown, fpd: unknow
         const a = nth(1n, ins);
         const b = nth(2n, ins);
         const fpBase = al_or(xaBeA64PeepFpdSrcP(b, fpd), () => al_bool((b === 17n)));
-        const na = ((al_truthy(fpBase) && (!(a === 17n))) ? a : xaBeA64PeepCpReg(a, copyM));
+        const na = (al_truthy(fpBase) ? a : xaBeA64PeepCpReg(a, copyM));
         const nb = xaBeA64PeepCpReg(b, copyM);
         if (((na === a) && (nb === b))) {
           return ins;
@@ -2900,8 +2896,8 @@ export function xaBeA64PeepCopyPropFpd(ins: unknown, copyM: unknown, fpd: unknow
         const b = nth(2n, ins);
         const c = nth(3n, ins);
         const fpBase = al_or(xaBeA64PeepFpdSrcP(c, fpd), () => al_bool((c === 17n)));
-        const na = ((al_truthy(fpBase) && (!(a === 17n))) ? a : xaBeA64PeepCpReg(a, copyM));
-        const nb = ((al_truthy(fpBase) && (!(b === 17n))) ? b : xaBeA64PeepCpReg(b, copyM));
+        const na = (al_truthy(fpBase) ? a : xaBeA64PeepCpReg(a, copyM));
+        const nb = (al_truthy(fpBase) ? b : xaBeA64PeepCpReg(b, copyM));
         const nc = xaBeA64PeepCpReg(c, copyM);
         if (((na === a) && (nb === b) && (nc === c))) {
           return ins;
@@ -4379,35 +4375,10 @@ function xaBeA64PeepEpiTermP(ins: unknown): unknown {
   );
 }
 
-/** True when `lbl` names an immutable non-quote `.data` constant safe for `(adr-ldr-x 0 lbl) (ret)` tail merging (excludes `xq_`). */
-// local
-function xaBeA64PeepEpiConstLblP(lbl: unknown): unknown {
-  return (
-    stringp(lbl)
-      ? (
-        al_equal(lbl, "rt_val_t")
-          ? true
-          : (
-            al_equal(lbl, "rt_val_empty_str")
-              ? true
-              : (
-                (al_len(lbl) >= 5n)
-                  ? (() => {
-                    const p5 = al_sub(lbl, 0n, 5n);
-                    return (al_equal(p5, "xsym_") || (al_equal(p5, "xstr_") || al_equal(p5, "xbig_")));
-                  })()
-                  : null
-              )
-          )
-      )
-      : null
-  );
-}
-
 /**
  * Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
  * returns `(list n has-clr key)` where `key` is `(cons term core-seq)` (`n >= 2` framed core insns ending in
- * `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or an `adr-ldr-x 0` return tail.
+ * `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or the `rt_val_t` return tail.
  */
 // local
 function xaBeA64PeepEpiMatch(term: unknown, revPref: unknown): unknown {
@@ -4426,16 +4397,8 @@ function xaBeA64PeepEpiMatch(term: unknown, revPref: unknown): unknown {
     pairp(revPref) &&
     al_equal(head(revPref), [sym("str-x"), 31n, 28n, 224n]) &&
     pairp(tail(revPref)) &&
-    al_eq(head(head(tail(revPref))), sym("adr-ldr-x")) &&
-    al_equal(nth(1n, head(tail(revPref))), 0n) &&
-    al_truthy(xaBeA64PeepEpiConstLblP(nth(2n, head(tail(revPref))))))) {
-    return [2n, null, [term, head(tail(revPref)), [sym("str-x"), 31n, 28n, 224n]]];
-  } else if ((al_eq(head(term), sym("ret")) &&
-    pairp(revPref) &&
-    al_eq(head(head(revPref)), sym("adr-ldr-x")) &&
-    al_equal(nth(1n, head(revPref)), 0n) &&
-    al_truthy(xaBeA64PeepEpiConstLblP(nth(2n, head(revPref)))))) {
-    return [1n, null, [term, head(revPref)]];
+    al_equal(head(tail(revPref)), [sym("adr-ldr-x"), 0n, "rt_val_t"]))) {
+    return [2n, null, [term, [sym("adr-ldr-x"), 0n, "rt_val_t"], [sym("str-x"), 31n, 28n, 224n]]];
   } else {
     return null;
   }

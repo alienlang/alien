@@ -1441,7 +1441,8 @@ function xavA64AdrPolicyErr(lbl, fnEntries, localLbls, strictP, fnName, idx) {
   } else if ((al_truthy(xavAmirRtReservedLblP(lbl)) || al_truthy(xavAmirRtTrampCodeLblP(lbl)))) {
     return (fnName + "@" + al_str(idx) + ": forbidden adr-lbl of runtime or trampoline label: " + lbl);
   } else if ((al_truthy(xavStrStartsWithP(lbl, "rt_")) &&
-    (!al_truthy(xavA64CloLblP(lbl))) &&
+    (!(al_truthy(xavStrStartsWithP(lbl, "rt_clo_")))) &&
+    (!(al_truthy(xavStrStartsWithP(lbl, "rt_acr_clo_")))) &&
     ((!al_truthy(xavAmirRtCallableP(lbl))) || (xavAmirVecScratchSize(lbl) > 0n)))) {
     return (fnName + "@" + al_str(idx) + ": forbidden adr-lbl of runtime data or internal label: " + lbl);
   } else if ((al_truthy(strictP) && (!al_truthy(xavAmirCloStrictUnprivP(lbl))))) {
@@ -4333,9 +4334,8 @@ function xavA64StepHpPre(ins, hpPre, consts, ubnds, um, wmask) {
 }
 
 /**
- * True when `lbl` names a static closure object (`rt_clo_*` excluding code routines `rt_clo_name` and
- * `rt_clo_name_in_table`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an object prefix, xav-sclo-lbl-p),
- * whose tagged address `+ 4` is a real closure value.
+ * True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
+ * object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
  */
 // local
 /** @returns {boolean} */
@@ -4343,14 +4343,7 @@ function xavA64CloLblP(lbl) {
   return (
     stringp(lbl)
       ? al_or(
-        (
-          al_truthy(xavStrStartsWithP(lbl, "rt_clo_"))
-            ? (
-              al_bool((!(al_equal(lbl, "rt_clo_name")))) &&
-              al_bool((!(al_equal(lbl, "rt_clo_name_in_table"))))
-            )
-            : null
-        ),
+        xavStrStartsWithP(lbl, "rt_clo_"),
         () => al_or(xavStrStartsWithP(lbl, "rt_acr_clo_"), () => xavScloLblP(lbl))
       )
       : null

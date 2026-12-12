@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 73 fns, 0 structs | 58 effectful]
+# [Alien pure view (python) | 72 fns, 0 structs | 57 effectful]
 # effects: sys-exec=28
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -746,27 +746,9 @@ def xar_read_valid_hint_key(canon_dir: str, hkey: str) -> Any:
             else:
                 return None
 
-# Return `(cons canon-path lstat-tuple)` avoiding redundant ancestor `xar-realpath` walks when `p` is already clean & non-symlink.
-# local
-# !caps: (!fs-ro !try)
-def xar_fast_canon_reg(p: str) -> Any:
-    st0 = (sys_lstat(p) if al_truthy(xar_abs_clean_p(p)) else None)
-    if al_truthy(xar_reg_stat_p(st0)):
-        return cons(p, st0)
-    else:
-        rp = xar_realpath(p)
-        if (rp is None):
-            return None
-        else:
-            st = sys_lstat(rp)
-            if al_truthy(xar_reg_stat_p(st)):
-                return cons(rp, st)
-            else:
-                return None
-
 # Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate.
 # !caps: (!fs-ro !exec !try)
-def xar_verify_fast_warm_entry(canon_dir: str, st_dir0: Any, sent: str, st_sent: Any, rp_comp: str, st_c1: Any, rp_cli: str, st_c2: Any, cand_key: str, opts: XarOpts, body_sha: str, uid_str: str) -> XarTagresult:
+def xar_verify_fast_warm_entry(canon_dir: str, st_dir0: Any, sent: str, st_sent: Any, rp_comp: str, st_c1: Any, rp_cli: str, st_c2: Any, cand_key: str, opts: XarOpts, body_blob: str, uid_str: str) -> XarTagresult:
     entry = xar_path_join(canon_dir, ("script-" + cand_key))
     sidecar = (entry + ".sha256")
     st_bin = sys_lstat(entry)
@@ -797,7 +779,7 @@ def xar_verify_fast_warm_entry(canon_dir: str, st_dir0: Any, sent: str, st_sent:
                 return cons(sym("miss"), None)
             else:
                 tool_fp = (rp_comp + ":" + al_at(r_comp, 3) + "\n" + rp_cli + ":" + al_at(r_cli, 3))
-                real_key = xar_compute_cache_key_sha(opts, tool_fp, body_sha)
+                real_key = xar_compute_cache_key_blob(opts, tool_fp, body_blob)
                 if (not al_equal(real_key, cand_key)):
                     return cons(sym("miss"), None)
                 else:
@@ -839,32 +821,31 @@ def xar_try_fast_warm_hit(raw_dir: Any, opts: XarOpts, compiler: str, cli: str, 
             if (not (al_truthy(xar_dir_stat_p(st_dir0)) and al_num_eq((nth(2, st_dir0) & 4095), 448))):
                 return cons(sym("miss"), None)
             else:
-                canon_dir = (clean if al_truthy(xar_abs_clean_p(clean)) else xar_realpath(clean))
+                canon_dir = xar_realpath(clean)
                 if ((canon_dir is None) or (not al_truthy(xar_posix_dac_mount_p(mnts, canon_dir)))):
                     return cons(sym("miss"), None)
                 else:
                     sent = xar_path_join(canon_dir, ".alien-run-v2-owner")
                     st_sent = sys_lstat(sent)
-                    c1 = (
-                        xar_fast_canon_reg(compiler)
-                        if (al_truthy(xar_reg_stat_p(st_sent)) and al_num_eq((nth(2, st_sent) & 4095), 384))
-                        else None
-                    )
-                    c2 = (xar_fast_canon_reg(cli) if (not (c1 is None)) else None)
-                    if (c2 is None):
+                    rp_comp = xar_realpath(compiler)
+                    rp_cli = xar_realpath(cli)
+                    if ((not (al_truthy(xar_reg_stat_p(st_sent)) and al_num_eq((nth(2, st_sent) & 4095), 384))) or
+                        (rp_comp is None) or
+                        (rp_cli is None)):
                         return cons(sym("miss"), None)
                     else:
-                        rp_comp = head(c1)
-                        st_c1 = tail(c1)
-                        rp_cli = head(c2)
-                        st_c2 = tail(c2)
-                        body_sha = xar_build_key_body_sha(src, mods)
-                        hkey = xar_compute_hint_key_sha(opts, rp_comp, st_c1, rp_cli, st_c2, body_sha)
-                        cand_key = xar_read_valid_hint_key(canon_dir, hkey)
-                        if (cand_key is None):
+                        st_c1 = sys_lstat(rp_comp)
+                        st_c2 = sys_lstat(rp_cli)
+                        if ((not al_truthy(xar_reg_stat_p(st_c1))) or (not al_truthy(xar_reg_stat_p(st_c2)))):
                             return cons(sym("miss"), None)
                         else:
-                            return xar_verify_fast_warm_entry(canon_dir, st_dir0, sent, st_sent, rp_comp, st_c1, rp_cli, st_c2, cand_key, opts, body_sha, uid_str)
+                            body_blob = xar_build_key_body_blob(src, mods)
+                            hkey = xar_compute_hint_key_blob(opts, rp_comp, st_c1, rp_cli, st_c2, body_blob)
+                            cand_key = xar_read_valid_hint_key(canon_dir, hkey)
+                            if (cand_key is None):
+                                return cons(sym("miss"), None)
+                            else:
+                                return xar_verify_fast_warm_entry(canon_dir, st_dir0, sent, st_sent, rp_comp, st_c1, rp_cli, st_c2, cand_key, opts, body_blob, uid_str)
 
 # Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it.
 # !caps: (!io !fs !exec !try)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 53 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 51 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -662,19 +662,10 @@ func xaeCapsScanForm(h any, s string, e any, locals any, rem any, clenv any, gen
 			alWrap((n + 1)),
 			acc,
 		)
-	} else if (alEqual(s, "let") && pairp(alTail(e))) {
+	} else if ((alEqual(s, "let") || alEqual(s, "let*")) && pairp(alTail(e))) {
 		l2 := xaeCapsParamNames(alHead(alTail(e)), locals)
 		return xaeCapsScan(
-			xaeCapsPushInits(alHead(alTail(e)), locals, xaeCapsPushForms(alTail(alTail(e)), l2, rem)),
-			clenv,
-			genv,
-			alWrap((n + 1)),
-			acc,
-		)
-	} else if (alEqual(s, "let*") && pairp(alTail(e))) {
-		pr := xaeCapsPushLetstarInits(alHead(alTail(e)), locals, rem)
-		return xaeCapsScan(
-			xaeCapsPushForms(alTail(alTail(e)), alHead(pr), alTail(pr)),
+			xaeCapsPushInits(alHead(alTail(e)), l2, xaeCapsPushForms(alTail(alTail(e)), l2, rem)),
 			clenv,
 			genv,
 			alWrap((n + 1)),
@@ -757,18 +748,6 @@ func xaeCapsPushInits(bnds any, locals any, rem any) any {
 			locals,
 			func() any { if (pairp(alHead(bnds)) && pairp(alTail(alHead(bnds)))) { return alCons(alCons(alHead(alTail(alHead(bnds))), locals), rem) }; return rem }(),
 		)
-	}
-}
-
-// Pushes `let*` binding initializers sequentially, each seeing only earlier bindings, returning `(final-locals . stk)`.
-func xaeCapsPushLetstarInits(bnds any, locals any, rem any) any {
-	if (!pairp(bnds)) {
-		return alCons(locals, rem)
-	} else {
-		b := alHead(bnds)
-		nrem := func() any { if (pairp(b) && pairp(alTail(b))) { return alCons(alCons(alHead(alTail(b)), locals), rem) }; return rem }()
-		nl := xaeCapsParamNames([]any{b}, locals)
-		return xaeCapsPushLetstarInits(alTail(bnds), nl, nrem)
 	}
 }
 
@@ -1024,12 +1003,9 @@ func xaeT12cStep(hn string, e any, sh any, rem any, cx any, fname string, m int6
 		return rem
 	} else if (alEqual(hn, "lambda") && pairp(alTail(e))) {
 		return xaeT12cPush(xaeT12sBody(alTail(alTail(e))), xaeT12cShadowBinders(alHead(alTail(e)), sh), rem)
-	} else if ((alEqual(hn, "let") || alEqual(hn, "par-let")) && pairp(alTail(e))) {
+	} else if ((alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) && pairp(alTail(e))) {
 		s2 := xaeT12cShadowBinders(alHead(alTail(e)), sh)
-		return xaeT12cPush(alTail(alTail(e)), s2, xaeT12cPush(xaeT12cInits(alHead(alTail(e)), nil), sh, rem))
-	} else if (alEqual(hn, "let*") && pairp(alTail(e))) {
-		pr := xaeT12cPushLetstarInits(alHead(alTail(e)), sh, rem)
-		return xaeT12cPush(alTail(alTail(e)), alHead(pr), alTail(pr))
+		return xaeT12cPush(alTail(alTail(e)), s2, xaeT12cPush(xaeT12cInits(alHead(alTail(e)), nil), s2, rem))
 	} else if ((alEqual(hn, "bind") || alEqual(hn, "mv-let")) && pairp(alTail(e)) && pairp(alTail(alTail(e)))) {
 		return alCons(alCons(nth(2, e), sh), xaeT12cPush(alTail(alTail(alTail(e))), xaeT12cShadowBinders(alHead(alTail(e)), sh), rem))
 	} else if (alEqual(hn, "case") && pairp(alTail(e))) {
@@ -1058,18 +1034,6 @@ func xaeT12cInits(bnds any, acc any) any {
 			alTail(bnds),
 			func() any { if (pairp(alHead(bnds)) && pairp(alTail(alHead(bnds)))) { return alCons(alHead(alTail(alHead(bnds))), acc) }; return acc }(),
 		)
-	}
-}
-
-// Pushes `let*` initializers sequentially so each initializer sees only earlier binders, returning `(final-sh . stk)`.
-func xaeT12cPushLetstarInits(bnds any, sh any, rem any) any {
-	if (!pairp(bnds)) {
-		return alCons(sh, rem)
-	} else {
-		b := alHead(bnds)
-		nrem := func() any { if (pairp(b) && pairp(alTail(b))) { return alCons(alCons(alHead(alTail(b)), sh), rem) }; return rem }()
-		nsh := xaeT12cShadowBinders([]any{b}, sh)
-		return xaeT12cPushLetstarInits(alTail(bnds), nsh, nrem)
 	}
 }
 

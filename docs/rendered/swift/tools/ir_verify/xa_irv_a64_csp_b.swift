@@ -365,26 +365,10 @@ private func xavA64CspArgRen(_ `as`: Any, _ ps: [Any], _ acc: [Any], _ ax: [Any]
                     }
                 } else if (pairp(`as`.0) && `as`.0.0 == "i" && pairp(`as`.0.1) && fixnump(cadr(`as`.0)) != nil) {
                     let al = ax[3]
-                    let pty = ps.0.1
-                    let n = cadr(`as`.0)
-                    let kw = ({
-                        if pty == "val" {
-                            let s = n << 3
-                            if (s >> 3) == n {
-                                return s
-                            } else {
-                                return nil
-                            }
-                        } else if member(pty, ["i64", "i32", "i16", "i8", "b1"]) != nil {
-                            return n
-                        } else {
-                            return nil
-                        }
-                    }())
                     let tp = xavA64CspRoot(al, ps.0.0, 16)
                     let sl = ax[6][ps.0.0, default: -1]
-                    if (!(sl == -1) && fixnump(kw) != nil) {
-                        return ((sl, (("k", kw), ("v", tp))), acc)
+                    if !(sl == -1) {
+                        return ((sl, (("k", cadr(`as`.0)), ("v", tp))), acc)
                     } else {
                         return acc
                     }

@@ -846,6 +846,7 @@ fun xaBeX64RtFixedArityBHi(rtName: Any?, c5: Any?): Any? {
             when {
                 (rtName == "rt_b_reverse" ||
                     rtName == "rt_b_read_file" ||
+                    rtName == "rt_b_sys_random_bytes" ||
                     rtName == "rt_b_recv_timeout" ||
                     rtName == "rt_b_recv_deadline" ||
                     rtName == "rt_b_recv_mbox_raw" ||
@@ -880,7 +881,6 @@ fun xaBeX64RtFixedArityBHi(rtName: Any?, c5: Any?): Any? {
                     rtName == "rt_b_sys_mkdir" ||
                     rtName == "rt_b_sys_unlink" ||
                     rtName == "rt_b_sys_readdir" ||
-                    rtName == "rt_b_sys_random_bytes" ||
                     rtName == "rt_b_slice_to_string" ||
                     rtName == "rt_b_slice_to_symbol" ||
                     rtName == "rt_b_shm_ring_attach" ||
@@ -4594,8 +4594,7 @@ private fun xaBeX64MirBlocksLoop(blocks: Any?, i: Any?, n: Any?, bmap: Any?, bpv
         val ni = xaAirVNinsts(insts)
         val coldSeed = cspOff or run {
             when {
-                (pairp(battrs) &&
-                    (xaAirVHasAttrP(battrs, "cold") != null || xaAirVHasAttrP(battrs, "pwf-cold") != null)) -> {
+                (pairp(battrs) && xaAirVHasAttrP(battrs, "cold") != null) -> {
                     1024L
                 }
                 i == 0L -> {

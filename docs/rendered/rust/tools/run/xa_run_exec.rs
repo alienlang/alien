@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 73 fns, 0 structs | 58 effectful]
+// [Alien pure view (rust) | 72 fns, 0 structs | 57 effectful]
 // effects: sys-exec=28
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -844,31 +844,9 @@ pub fn xar_read_valid_hint_key(canon_dir: String, hkey: String) -> Val {
     }
 }
 
-/// Return `(cons canon-path lstat-tuple)` avoiding redundant ancestor `xar-realpath` walks when `p` is already clean & non-symlink.
-// local
-// !caps: (!fs-ro !try)
-fn xar_fast_canon_reg(p: String) -> Val {
-    let st0 = (if al_truthy(&(xar_abs_clean_p(p))) { sys_lstat(p) } else { None });
-    if al_truthy(&(xar_reg_stat_p(st0))) {
-        cons(p, st0)
-    } else {
-        let rp = xar_realpath(p);
-        if rp.is_none() {
-            None
-        } else {
-            let st = sys_lstat(rp);
-            if al_truthy(&(xar_reg_stat_p(st))) {
-                cons(rp, st)
-            } else {
-                None
-            }
-        }
-    }
-}
-
 /// Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate.
 // !caps: (!fs-ro !exec !try)
-pub fn xar_verify_fast_warm_entry(canon_dir: String, st_dir0: Val, sent: String, st_sent: Val, rp_comp: String, st_c1: Val, rp_cli: String, st_c2: Val, cand_key: String, opts: XarOpts, body_sha: String, uid_str: String) -> XarTagresult {
+pub fn xar_verify_fast_warm_entry(canon_dir: String, st_dir0: Val, sent: String, st_sent: Val, rp_comp: String, st_c1: Val, rp_cli: String, st_c2: Val, cand_key: String, opts: XarOpts, body_blob: String, uid_str: String) -> XarTagresult {
     let entry = xar_path_join(canon_dir, concat("script-", cand_key));
     let sidecar = concat(entry, ".sha256");
     let st_bin = sys_lstat(entry);
@@ -899,7 +877,7 @@ pub fn xar_verify_fast_warm_entry(canon_dir: String, st_dir0: Val, sent: String,
                 cons(sym("miss"), None)
             } else {
                 let tool_fp = concat(rp_comp, ":", al_at(r_comp, 3), "\n", rp_cli, ":", al_at(r_cli, 3));
-                let real_key = xar_compute_cache_key_sha(opts, tool_fp, body_sha);
+                let real_key = xar_compute_cache_key_blob(opts, tool_fp, body_blob);
                 if (!(real_key == cand_key)) {
                     cons(sym("miss"), None)
                 } else {
@@ -947,32 +925,32 @@ pub fn xar_try_fast_warm_hit(raw_dir: Val, opts: XarOpts, compiler: String, cli:
             if (!(al_truthy(&(xar_dir_stat_p(st_dir0))) && ((nth(2, st_dir0) & 4095) == 448))) {
                 cons(sym("miss"), None)
             } else {
-                let canon_dir = (if al_truthy(&(xar_abs_clean_p(clean))) { clean } else { xar_realpath(clean) });
+                let canon_dir = xar_realpath(clean);
                 if (canon_dir.is_none() || (!(al_truthy(&(xar_posix_dac_mount_p(mnts, canon_dir)))))) {
                     cons(sym("miss"), None)
                 } else {
                     let sent = xar_path_join(canon_dir, ".alien-run-v2-owner");
                     let st_sent = sys_lstat(sent);
-                    let c1 = if (al_truthy(&(xar_reg_stat_p(st_sent))) && ((nth(2, st_sent) & 4095) == 384)) {
-                        xar_fast_canon_reg(compiler)
-                    } else {
-                        None
-                    };
-                    let c2 = (if (!c1.is_none()) { xar_fast_canon_reg(cli) } else { None });
-                    if c2.is_none() {
+                    let rp_comp = xar_realpath(compiler);
+                    let rp_cli = xar_realpath(cli);
+                    if ((!(al_truthy(&(xar_reg_stat_p(st_sent))) && ((nth(2, st_sent) & 4095) == 384))) ||
+                        rp_comp.is_none() ||
+                        rp_cli.is_none()) {
                         cons(sym("miss"), None)
                     } else {
-                        let rp_comp = head(c1);
-                        let st_c1 = tail(c1);
-                        let rp_cli = head(c2);
-                        let st_c2 = tail(c2);
-                        let body_sha = xar_build_key_body_sha(src, mods);
-                        let hkey = xar_compute_hint_key_sha(opts, rp_comp, st_c1, rp_cli, st_c2, body_sha);
-                        let cand_key = xar_read_valid_hint_key(canon_dir, hkey);
-                        if cand_key.is_none() {
+                        let st_c1 = sys_lstat(rp_comp);
+                        let st_c2 = sys_lstat(rp_cli);
+                        if ((!al_truthy(&(xar_reg_stat_p(st_c1)))) || (!al_truthy(&(xar_reg_stat_p(st_c2))))) {
                             cons(sym("miss"), None)
                         } else {
-                            xar_verify_fast_warm_entry(canon_dir, st_dir0, sent, st_sent, rp_comp, st_c1, rp_cli, st_c2, cand_key, opts, body_sha, uid_str)
+                            let body_blob = xar_build_key_body_blob(src, mods);
+                            let hkey = xar_compute_hint_key_blob(opts, rp_comp, st_c1, rp_cli, st_c2, body_blob);
+                            let cand_key = xar_read_valid_hint_key(canon_dir, hkey);
+                            if cand_key.is_none() {
+                                cons(sym("miss"), None)
+                            } else {
+                                xar_verify_fast_warm_entry(canon_dir, st_dir0, sent, st_sent, rp_comp, st_c1, rp_cli, st_c2, cand_key, opts, body_blob, uid_str)
+                            }
                         }
                     }
                 }

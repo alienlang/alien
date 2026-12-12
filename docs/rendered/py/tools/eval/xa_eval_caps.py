@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 53 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 51 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -426,12 +426,9 @@ def xae_caps_scan_form(h, s: str, e, locals, rem, clenv, genv, n: int, acc: int)
         return xae_caps_scan(xae_caps_push_clauses(tail(e), locals, rem), clenv, genv, al_wrap((n + 1)), acc)
     elif (al_equal(s, "lambda") and pairp(tail(e))):
         return xae_caps_scan(xae_caps_push_forms(xae_t12s_body(tail(tail(e))), xae_caps_param_names(head(tail(e)), locals), rem), clenv, genv, al_wrap((n + 1)), acc)
-    elif (al_equal(s, "let") and pairp(tail(e))):
+    elif ((al_equal(s, "let") or al_equal(s, "let*")) and pairp(tail(e))):
         l2 = xae_caps_param_names(head(tail(e)), locals)
-        return xae_caps_scan(xae_caps_push_inits(head(tail(e)), locals, xae_caps_push_forms(tail(tail(e)), l2, rem)), clenv, genv, al_wrap((n + 1)), acc)
-    elif (al_equal(s, "let*") and pairp(tail(e))):
-        pr = xae_caps_push_letstar_inits(head(tail(e)), locals, rem)
-        return xae_caps_scan(xae_caps_push_forms(tail(tail(e)), head(pr), tail(pr)), clenv, genv, al_wrap((n + 1)), acc)
+        return xae_caps_scan(xae_caps_push_inits(head(tail(e)), l2, xae_caps_push_forms(tail(tail(e)), l2, rem)), clenv, genv, al_wrap((n + 1)), acc)
     else:
         g = xae_genv_bindings(genv).get(h)
         u = (-1 if (g is None) else (xae_caps_callee_ub(head(tail(e)), locals, clenv, genv) if ((al_equal(s, "funcall") or al_equal(s, "apply")) and pairp(tail(e))) else xae_caps_val_ub_flat(g)))
@@ -477,16 +474,6 @@ def xae_caps_push_inits(bnds, locals, rem):
             if (pairp(head(bnds)) and pairp(tail(head(bnds))))
             else rem
         ))
-
-# Pushes `let*` binding initializers sequentially, each seeing only earlier bindings, returning `(final-locals . stk)`.
-def xae_caps_push_letstar_inits(bnds, locals, rem):
-    if (not pairp(bnds)):
-        return cons(locals, rem)
-    else:
-        b = head(bnds)
-        nrem = (cons(cons(head(tail(b)), locals), rem) if (pairp(b) and pairp(tail(b))) else rem)
-        nl = xae_caps_param_names([b], locals)
-        return xae_caps_push_letstar_inits(tail(bnds), nl, nrem)
 
 # Capability a builtin requires, mirroring `xa-op-required-cap` in src/xa_comp_traits_prepass.aln (keep in sync), or
 # nil for a pure builtin.
@@ -717,12 +704,9 @@ def xae_t12c_step(hn: str, e, sh, rem, cx, fname: str, m: int, spec):
         return rem
     elif (al_equal(hn, "lambda") and pairp(tail(e))):
         return xae_t12c_push(xae_t12s_body(tail(tail(e))), xae_t12c_shadow_binders(head(tail(e)), sh), rem)
-    elif ((al_equal(hn, "let") or al_equal(hn, "par-let")) and pairp(tail(e))):
+    elif ((al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")) and pairp(tail(e))):
         s2 = xae_t12c_shadow_binders(head(tail(e)), sh)
-        return xae_t12c_push(tail(tail(e)), s2, xae_t12c_push(xae_t12c_inits(head(tail(e)), None), sh, rem))
-    elif (al_equal(hn, "let*") and pairp(tail(e))):
-        pr = xae_t12c_push_letstar_inits(head(tail(e)), sh, rem)
-        return xae_t12c_push(tail(tail(e)), head(pr), tail(pr))
+        return xae_t12c_push(tail(tail(e)), s2, xae_t12c_push(xae_t12c_inits(head(tail(e)), None), s2, rem))
     elif ((al_equal(hn, "bind") or al_equal(hn, "mv-let")) and pairp(tail(e)) and pairp(tail(tail(e)))):
         return cons(
             cons(nth(2, e), sh),
@@ -748,16 +732,6 @@ def xae_t12c_inits(bnds, acc):
         return acc
     else:
         return xae_t12c_inits(tail(bnds), (cons(head(tail(head(bnds))), acc) if (pairp(head(bnds)) and pairp(tail(head(bnds)))) else acc))
-
-# Pushes `let*` initializers sequentially so each initializer sees only earlier binders, returning `(final-sh . stk)`.
-def xae_t12c_push_letstar_inits(bnds, sh, rem):
-    if (not pairp(bnds)):
-        return cons(sh, rem)
-    else:
-        b = head(bnds)
-        nrem = (cons(cons(head(tail(b)), sh), rem) if (pairp(b) and pairp(tail(b))) else rem)
-        nsh = xae_t12c_shadow_binders([b], sh)
-        return xae_t12c_push_letstar_inits(tail(bnds), nsh, nrem)
 
 # Static check of one definition's own body: a typed or capability-annotated definition that directly uses an
 # effectful builtin its clause does not grant (effect variables grant nothing concrete, `!dyn` grants no

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 164 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 158 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_tc_load_w/6, xcb_tc_self_av/3, xcb_load/8, xcb_access_base/2, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_sticky/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/2, xcb_vn_map/3, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_hp_copy/5, xcb_hp_fresh_norm/5, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_gs_store/4, xct_tc_self_overlap_p/2, xcb_tc_store_check/5, xcb_tc_store_path/4, xcb_tc_path_load/4, xct_tc_widen/1, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_drop_tc_words/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_extra_arg_p/1, xcb_rt_call/4, xcb_rt_self_check/4, xcb_rt_write_av/2, xcb_rt_unk_write/5, xcb_rt_consume/7, xcb_dangle/2, xcb_dangle_fld/2, xcb_dangle_map/2, xcb_sbfree0/0, xcb_sbfree_ids/1, xcb_sbfree_add/2, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_bnd/1, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_loc_eq/4, xcb_loc_eq_loop/7, xcb_eq_rep/2, xcb_eq_inter/3, xcb_eq_inter_loop/6, xcb_ser_eq/1, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/5, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_fp_param_p/1, xcb_bind_typed_args/5, xcb_mixed_overflow_p/4, xcb_entry_state/2, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump/6, xcb_run_file/7]).
+-export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_tc_load_w/6, xcb_tc_self_av/3, xcb_load/8, xcb_access_base/2, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_sticky/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/2, xcb_vn_map/3, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_hp_copy/5, xcb_hp_fresh_norm/5, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_gs_store/4, xct_tc_self_overlap_p/2, xcb_tc_store_check/5, xcb_tc_store_path/4, xcb_tc_path_load/4, xct_tc_widen/1, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_drop_tc_words/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_extra_arg_p/1, xcb_rt_call/4, xcb_rt_self_check/4, xcb_rt_write_av/2, xcb_rt_unk_write/5, xcb_rt_consume/7, xcb_dangle/2, xcb_dangle_fld/2, xcb_dangle_map/2, xcb_sbfree0/0, xcb_sbfree_ids/1, xcb_sbfree_add/2, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_bnd/1, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_fp_param_p/1, xcb_bind_typed_args/5, xcb_mixed_overflow_p/4, xcb_entry_state/2, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump/6, xcb_run_file/7]).
 
 %% Register accessor (an absent register is fail-closed top).
 % -spec xcb_reg(any(), integer()) -> any().
@@ -938,11 +938,7 @@ xcb_step_shift_cl(C, St, Ins, Idx) ->
         true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret variable shift count in cl"));
         false -> C
     end,
-    R0 = xct_data([A, Cnt]),
-    R = case ((al_nth(0, Ins) =:= 67) andalso al_truthy(xct_fx(A))) of
-        true -> al_put(R0, 4, true);
-        false -> R0
-    end,
+    R = xct_data([A, Cnt]),
     {values, C1, xcb_set_flags(
     xcb_set(St, D, R),
     case al_at(xcb_flags(St), 0) of
@@ -1191,58 +1187,55 @@ xcb_hp_fresh_norm(C, St0, St, Ins, Idx) ->
     end,
     case ((V =:= nil orelse V =:= []) orelse (not al_truthy(xct_hp_reg_p(V)))) of
         true -> St;
-        false -> case al_truthy(case al_truthy(A64P) of
-            true -> (al_car(Ins) =:= bl);
-            false -> (al_car(Ins) =:= 9)
-        end) of
-            true -> St2 = xcb_set_vn(St, Hp, V, ("c" ++ al_str(Idx))),
-            al_vec([al_at(St2, 0), al_at(St2, 1), al_at(St2, 2), maps:remove("hpc", al_at(St2, 3))]);
-            false -> case (V =:= V0) of
-                true -> case al_null(xcb_vn(St, Hp)) of
-                    true -> xcb_set_vn(St, Hp, V, ("c" ++ al_str(Idx)));
-                    false -> St
-                end;
-                false -> Vn = xcb_vn(St, Hp),
-                O = case (Vn =:= nil orelse Vn =:= []) of
-                    true -> nil;
-                    false -> maps:get(("o" ++ al_str(Vn)), al_at(St, 3), nil)
-                end,
-                Src = case ((is_list(O) andalso O =/= []) andalso (al_cdr(O) > 0)) of
-                    true -> al_car(O);
-                    false -> nil
-                end,
-                Fresh = case (not (Src =:= nil orelse Src =:= [])) of
-                    true ->
-                        case (Src =:= maps:get("hpc", al_at(St, 3), nil)) of
-                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                            _ ->
-                                case (not (V0 =:= nil orelse V0 =:= [])) of
-                                    true ->
-                                        case al_truthy(xct_hp_fresh_p(V0)) of true -> (Src =:= xcb_vn(St0, Hp)); false -> nil end;
-                                    false -> nil
-                                end
-                        end;
-                    false -> nil
-                end,
-                St2_1 = xcb_set_vn(
-                    St,
-                    Hp,
-                    xct_with_po(
-                        V,
-                        case al_truthy(Fresh) of
-                            true -> 0;
-                            false -> nil
-                        end
-                    ),
-                    case (Vn =:= nil orelse Vn =:= []) of
-                        true -> ("c" ++ al_str(Idx));
-                        false -> Vn
+        false -> case ((V =:= V0) orelse
+            al_truthy(case al_truthy(A64P) of
+                true -> (al_car(Ins) =:= bl);
+                false -> (al_car(Ins) =:= 9)
+            end)) of
+            true -> case al_null(xcb_vn(St, Hp)) of
+                true -> xcb_set_vn(St, Hp, V, ("c" ++ al_str(Idx)));
+                false -> St
+            end;
+            false -> Vn = xcb_vn(St, Hp),
+            O = case (Vn =:= nil orelse Vn =:= []) of
+                true -> nil;
+                false -> maps:get(("o" ++ al_str(Vn)), al_at(St, 3), nil)
+            end,
+            Src = case ((is_list(O) andalso O =/= []) andalso (al_cdr(O) > 0)) of
+                true -> al_car(O);
+                false -> nil
+            end,
+            Fresh = case (not (Src =:= nil orelse Src =:= [])) of
+                true ->
+                    case (Src =:= maps:get("hpc", al_at(St, 3), nil)) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case (not (V0 =:= nil orelse V0 =:= [])) of
+                                true ->
+                                    case al_truthy(xct_hp_fresh_p(V0)) of true -> (Src =:= xcb_vn(St0, Hp)); false -> nil end;
+                                false -> nil
+                            end
+                    end;
+                false -> nil
+            end,
+            St2 = xcb_set_vn(
+                St,
+                Hp,
+                xct_with_po(
+                    V,
+                    case al_truthy(Fresh) of
+                        true -> 0;
+                        false -> nil
                     end
                 ),
-                case al_truthy(Fresh) of
-                    true -> al_vec([al_at(St2_1, 0), al_at(St2_1, 1), al_at(St2_1, 2), maps:remove("hpc", al_at(St2_1, 3))]);
-                    false -> St2_1
+                case (Vn =:= nil orelse Vn =:= []) of
+                    true -> ("c" ++ al_str(Idx));
+                    false -> Vn
                 end
+            ),
+            case al_truthy(Fresh) of
+                true -> al_vec([al_at(St2, 0), al_at(St2, 1), al_at(St2, 2), maps:remove("hpc", al_at(St2, 3))]);
+                false -> St2
             end
         end
     end.
@@ -2842,93 +2835,14 @@ xcb_step(C, St, Ins, Idx) ->
         end
     end.
 
-%% Extract canonical cross-label GPR equality map from loc (mapping r -> smallest equal GPR rep < r), skipping sp and hp.
-% -spec xcb_loc_eq(xct_amap(), integer(), integer(), integer()) -> xct_amap().
-xcb_loc_eq(Loc, N, Sp, Hp) ->
-    xcb_loc_eq_loop(Loc, 0, N, Sp, Hp, #{}, #{}).
-
-%% Tail loop for xcb-loc-eq: seen maps vn -> smallest GPR holding vn; out maps r -> rep for rep < r.
-% -spec xcb_loc_eq_loop(xct_amap(), integer(), integer(), integer(), integer(), xct_amap(), xct_amap()) -> xct_amap().
-xcb_loc_eq_loop(Loc, R, N, Sp, Hp, Seen, Out) ->
-    case (R >= N) of
-        true -> Out;
-        false -> case ((R =:= Sp) orelse (R =:= Hp)) of
-            true -> xcb_loc_eq_loop(Loc, al_wrap((R + 1)), N, Sp, Hp, Seen, Out);
-            false -> Vn = maps:get(R, Loc, nil),
-            case (Vn =:= nil orelse Vn =:= []) of
-                true -> xcb_loc_eq_loop(Loc, al_wrap((R + 1)), N, Sp, Hp, Seen, Out);
-                false -> case maps:is_key(Vn, Seen) of
-                    true -> xcb_loc_eq_loop(Loc, al_wrap((R + 1)), N, Sp, Hp, Seen, al_put(Out, R, maps:get(Vn, Seen, nil)));
-                    false -> xcb_loc_eq_loop(Loc, al_wrap((R + 1)), N, Sp, Hp, al_put(Seen, Vn, R), Out)
-                end
-            end
-        end
-    end.
-
-%% Canonical representative of GPR r in equality map eq (r itself when absent).
-% -spec xcb_eq_rep(xct_amap(), integer()) -> integer().
-xcb_eq_rep(Eq, R) ->
-    al_map_get_or(Eq, R, R).
-
-%% Intersection of two canonical GPR equality maps: r1 == r2 holds iff it holds in both a and b.
-% -spec xcb_eq_inter(xct_amap(), xct_amap(), integer()) -> xct_amap().
-xcb_eq_inter(A, B, N) ->
-    xcb_eq_inter_loop(A, B, 0, N, #{}, #{}).
-
-%% Tail loop for xcb-eq-inter: groups registers by (rep-in-a, rep-in-b) pair.
-% -spec xcb_eq_inter_loop(xct_amap(), xct_amap(), integer(), integer(), xct_amap(), xct_amap()) -> xct_amap().
-xcb_eq_inter_loop(A, B, R, N, Seen, Out) ->
-    case (R >= N) of
-        true -> Out;
-        false ->
-            K = (al_str(xcb_eq_rep(A, R)) ++ ":" ++ al_str(xcb_eq_rep(B, R))),
-            case maps:is_key(K, Seen) of
-                true -> xcb_eq_inter_loop(A, B, al_wrap((R + 1)), N, Seen, al_put(Out, R, maps:get(K, Seen, nil)));
-                false -> xcb_eq_inter_loop(A, B, al_wrap((R + 1)), N, al_put(Seen, K, R), Out)
-            end
-    end.
-
-%% Canonical string of a GPR equality map (for fixpoint change detection).
-% -spec xcb_ser_eq(xct_amap()) -> string().
-xcb_ser_eq(Eq) ->
-    xav_list_fold(
-        fun(Acc, K) -> (Acc ++ " " ++ al_str(K) ++ "=" ++ al_str(maps:get(K, Eq, nil))) end,
-        "",
-        maps:keys(Eq)
-    ).
-
 %% Join state st into the entry state of the label at instruction index j, queueing it when it changed.
 % -spec xcb_propagate(xai_cfg_map(), integer(), any()) -> xai_cfg_map().
 xcb_propagate(C, J, St) ->
     Old = maps:get(J, maps:get("states", C, nil), nil),
-    A64P = (maps:get("arch", C, nil) =:= "a64"),
-    Ngpr = case al_truthy(A64P) of
-        true -> 31;
-        false -> 16
-    end,
-    EqIn = xcb_loc_eq(
-        al_at(St, 3),
-        Ngpr,
-        case al_truthy(A64P) of
-            true -> 31;
-            false -> 4
-        end,
-        case al_truthy(A64P) of
-            true -> 27;
-            false -> 12
-        end
-    ),
-    OldEq = al_map_get_or(maps:get("leq", C, nil), J, #{}),
-    Neq = case (Old =:= nil orelse Old =:= []) of
-        true -> EqIn;
-        false -> xcb_eq_inter(OldEq, EqIn, Ngpr)
-    end,
     Nst = xcb_join(Old, al_vec([al_at(St, 0), al_at(St, 1), al_at(St, 2), #{}])),
-    case ((not (Old =:= nil orelse Old =:= [])) andalso
-        (xcb_ser(Old) =:= xcb_ser(Nst)) andalso
-        (xcb_ser_eq(OldEq) =:= xcb_ser_eq(Neq))) of
+    case ((not (Old =:= nil orelse Old =:= [])) andalso (xcb_ser(Old) =:= xcb_ser(Nst))) of
         true -> C;
-        false -> al_put(al_put(al_put(al_put(C, "states", al_put(maps:get("states", C, nil), J, Nst)), "leq", al_put(maps:get("leq", C, nil), J, Neq)), "work", al_cons(J, maps:get("work", C, nil))), "chg", true)
+        false -> al_put(al_put(al_put(C, "states", al_put(maps:get("states", C, nil), J, Nst)), "work", al_cons(J, maps:get("work", C, nil))), "chg", true)
     end.
 
 %% Walk straight-line code from index i with state st until a stop, a jump, or fallthrough into a label.
@@ -2946,13 +2860,7 @@ xcb_walk(C, St, I, Start) ->
                         al_at(St, 0),
                         al_at(St, 1),
                         al_at(St, 2),
-                        xcb_entry_vns(
-                            Start,
-                            0,
-                            al_map_get_or(C, "nregs", 32),
-                            al_map_get_or(maps:get("leq", C, nil), Start, #{}),
-                            #{}
-                        )
+                        xcb_entry_vns(Start, 0, al_map_get_or(C, "nregs", 32), #{})
                     ]),
                     I,
                     Start
@@ -2976,20 +2884,12 @@ xcb_walk(C, St, I, Start) ->
         end
     end.
 
-%% Block-entry value numbers: every register key below n gets a value number unique to this block execution,
-%% sharing the canonical representative's number for registers proven equal on all paths into start.
-% -spec xcb_entry_vns(integer(), integer(), integer(), xct_amap(), xct_amap()) -> xct_amap().
-xcb_entry_vns(Start, R, N, Eq, M) ->
+%% Block-entry value numbers: every register key below n gets a value number unique to this block execution.
+% -spec xcb_entry_vns(integer(), integer(), integer(), xct_amap()) -> xct_amap().
+xcb_entry_vns(Start, R, N, M) ->
     case (R >= N) of
         true -> M;
-        false ->
-            xcb_entry_vns(
-                Start,
-                al_wrap((R + 1)),
-                N,
-                Eq,
-                al_put(M, R, ("e" ++ al_str(Start) ++ "r" ++ al_str(xcb_eq_rep(Eq, R))))
-            )
+        false -> xcb_entry_vns(Start, al_wrap((R + 1)), N, al_put(M, R, ("e" ++ al_str(Start) ++ "r" ++ al_str(R))))
     end.
 
 %% True for a local label instruction: (0 lbl) in x86-64 MIR, (lbl x) in AArch64 MIR.
@@ -3039,7 +2939,7 @@ xcb_index_labels(Iv, I, M) ->
 %% Keys of the per-function Level B frame saved around nested calls.
 % -spec xcb_frame_keys() -> xai_str_list().
 xcb_frame_keys() ->
-    ["fn", "fnname", "iv", "lmap", "jtbls", "states", "leq", "work", "exit", "chg", "check"].
+    ["fn", "fnname", "iv", "lmap", "jtbls", "states", "work", "exit", "chg", "check"].
 
 %% Analyze MIR function lbl from entry state st to its fixpoint plus a checking pass: (values c exit-state).
 % -spec xcb_run_fn(xai_cfg_map(), string(), any()) -> any().
@@ -3048,10 +2948,10 @@ xcb_run_fn(C, Lbl, St) ->
     Iv = al_apply(vec, al_nth(4, Ent)),
     C0 = xct_copy_keys(#{}, C, xcb_frame_keys()),
     C1 = al_put(al_put(al_put(al_put(C, "fn", Lbl), "fnname", al_map_get_or(maps:get("mnames", C, nil), Lbl, Lbl)), "iv", Iv), "lmap", xcb_index_labels(Iv, 0, #{})),
-    C2 = al_put(al_put(al_put(al_put(al_put(al_put(C1, "jtbls", case (xav_list_len(Ent) > 5) of
+    C2 = al_put(al_put(al_put(al_put(al_put(C1, "jtbls", case (xav_list_len(Ent) > 5) of
     true -> al_nth(5, Ent);
     false -> nil
-end), "states", al_put(#{}, 0, St)), "leq", #{}), "work", [0]), "exit", nil), "check", nil),
+end), "states", al_put(#{}, 0, St)), "work", [0]), "exit", nil), "check", nil),
     C3 = xcb_work_loop(C2, 0),
     C4 = xcb_check_pass(C3),
     Ex = maps:get("exit", C4, nil),

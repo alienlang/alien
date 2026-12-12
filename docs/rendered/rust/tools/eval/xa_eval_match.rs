@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 225 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 224 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -37,7 +37,7 @@ pub fn xae_smv_decl_loop(forms: Val, tbl: Val) -> Val {
             ""
         };
         let hdr = (if (hn == "") { None } else { xae_smv_type_hdr(head(tail(f))) });
-        xae_smv_decl_loop(tail(forms), (if hdr.is_none() { tbl } else { (if ((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "newtype")) { xae_smv_add_tps(map_put(tbl, concat("n:", head(hdr)), xae_proper_list_len_loop(tail(hdr), 0)), tail(hdr)) } else { (if ((hn == "type") && (xae_proper_list_len_loop(f, 0) == 3)) { map_put(map_put(tbl, concat("t:", head(hdr)), vec![tail(hdr), nth(2, f)]), " al", true) } else { tbl }) }) }))
+        xae_smv_decl_loop(tail(forms), (if hdr.is_none() { tbl } else { (if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) { xae_smv_add_tps(map_put(tbl, concat("n:", head(hdr)), xae_proper_list_len_loop(tail(hdr), 0)), tail(hdr)) } else { (if ((hn == "type") && (xae_proper_list_len_loop(f, 0) == 3)) { map_put(map_put(tbl, concat("t:", head(hdr)), vec![tail(hdr), nth(2, f)]), " al", true) } else { tbl }) }) }))
     } else {
         tbl
     }
@@ -147,46 +147,15 @@ pub fn xae_smv_variants(vars: Val, sub: Val, tbl: Val, acc: Val) -> Val {
     }
 }
 
-/// True when bare variant field symbol `sp` auto-promotes to a typed field (0-arity declared type, in-scope value
-/// generic parameter, or nullary builtin value type), matching `xae-rewrite-fields-type-promote` and the AOT compiler.
-pub fn xae_smv_bare_prom_p(sp: Val, sub: Val, tbl: Val) -> bool {
-    if (sp.is_none() || al_eq(sp, true)) {
-        None
-    } else {
-        let low = string_downcase(sp.to_string());
-        let nar = tbl.get(concat("n:", low));
-        let tal = tbl.get(concat("t:", low));
-        let sar = xae_lookup_tdecl_arity(low, tbl.get(" smap"));
-        if (!nar.is_none()) {
-            (nar == 0)
-        } else if (!tal.is_none()) {
-            (al_at(tal, 0)).is_none()
-        } else if (!sar.is_none()) {
-            (sar == 0)
-        } else if (sub.contains_key(low) && (low.len() > 0) && (!(al_at(low, 0) == 33))) {
-            true
-        } else {
-            xae_promotable_builtin_p(sp)
-        }
-    }
-}
-
-/// Field types of a variant's field specs (0 for an untyped field, as xa-mac-struct-rawftypes) after bare-symbol
-/// auto-promotion and the compiler's alias pass, or `bad` for a malformed spec.
+/// Field types of a variant's field specs (0 for an untyped field, as xa-mac-struct-rawftypes) after the compiler's
+/// alias pass, or `bad` for a malformed spec.
 pub fn xae_smv_raw_ftypes(specs: Val, sub: Val, tbl: Val, acc: Val) -> Val {
     if specs.is_none() {
         reverse(acc)
     } else {
         let sp = head(specs);
         if (symbolp(sp) && (!sp.is_none())) {
-            xae_smv_raw_ftypes(tail(specs), sub, tbl, cons(
-                if al_truthy(&(xae_smv_bare_prom_p(sp, sub, tbl))) {
-                    xae_smv_expand_type(sp, sub, tbl)
-                } else {
-                    0
-                },
-                acc
-            ))
+            xae_smv_raw_ftypes(tail(specs), sub, tbl, cons(0, acc))
         } else if (pairp(sp) && symbolp(head(sp)) && pairp(tail(sp)) && tail(tail(sp)).is_none()) {
             xae_smv_raw_ftypes(tail(specs), sub, tbl, cons(xae_smv_expand_type(head(tail(sp)), sub, tbl), acc))
         } else {

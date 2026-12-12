@@ -3459,12 +3459,7 @@ func xaeT12HyChkVars(vs any, smap any, tpset any, ctx string) any {
 	if (!pairp(vs)) {
 		return true
 	} else if pairp(alHead(vs)) {
-		xaeT12HyChkFields(
-			xaeRewriteFieldsTypePromote(alTail(alHead(vs)), smap, tpset, nil),
-			smap,
-			tpset,
-			ctx,
-		)
+		xaeT12HyChkFields(alTail(alHead(vs)), smap, tpset, ctx)
 		return xaeT12HyChkVars(alTail(vs), smap, tpset, ctx)
 	} else {
 		return xaeT12HyChkVars(alTail(vs), smap, tpset, ctx)
@@ -4228,17 +4223,7 @@ func xaeT12ScPushVars(vs any, env any, stk any, smap any) any {
 	if (!pairp(vs)) {
 		return stk
 	} else if pairp(alHead(vs)) {
-		return xaeT12ScPushVars(
-			alTail(vs),
-			env,
-			xaeT12ScPushFields(
-				xaeRewriteFieldsTypePromote(alTail(alHead(vs)), smap, alTail(env), nil),
-				env,
-				stk,
-				smap,
-			),
-			smap,
-		)
+		return xaeT12ScPushVars(alTail(vs), env, xaeT12ScPushFields(alTail(alHead(vs)), env, stk, smap), smap)
 	} else {
 		return xaeT12ScPushVars(alTail(vs), env, stk, smap)
 	}
@@ -4390,7 +4375,7 @@ func xaeT12ScChkVariants(vs any, smap any, tps any) any {
 	if (!pairp(vs)) {
 		return true
 	} else if pairp(alHead(vs)) {
-		xaeT12ScChkFields(xaeRewriteFieldsTypePromote(alTail(alHead(vs)), smap, tps, nil), smap, tps)
+		xaeT12ScChkFields(alTail(alHead(vs)), smap, tps)
 		return xaeT12ScChkVariants(alTail(vs), smap, tps)
 	} else {
 		return xaeT12ScChkVariants(alTail(vs), smap, tps)

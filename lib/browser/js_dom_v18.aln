@@ -14,19 +14,17 @@
           storagepartkeyv18-top-site storagepartkeyv18-origin storagepartkeyv18-private storagepartkeyv18-session
           StorageIsoV18 make-storageisov18 storageisov18-p storageisov18-key
           storageisov18-entries storageisov18-bytes
-          StorageManagerV18 storagemanagerv18-p storagemanagerv18-total-bytes storagemanagerv18-parts
           MutRecordV18 make-mutrecordv18 mutrecordv18-p mutrecordv18-kind mutrecordv18-target
           mutrecordv18-attr mutrecordv18-old-val
           MutObsV18 make-mutobsv18 mutobsv18-p mutobsv18-id mutobsv18-target mutobsv18-cb
           mutobsv18-attrs mutobsv18-child-list mutobsv18-subtree mutobsv18-queue
           v18-url-parse v18-url-href v18-url-search-get v18-url-search-set
-          v18-headers-new v18-headers-valid-name? v18-headers-forbidden? v18-headers-forbidden-pair?
+          v18-headers-new v18-headers-valid-name? v18-headers-forbidden?
           v18-headers-set v18-headers-get v18-headers-delete
           v18-formdata-new v18-formdata-append v18-formdata-get v18-formdata-encode
           v18-storage-new v18-storage-opaque-key? v18-storage-part-eq?
           v18-storage-set-for v18-storage-get-for
           v18-storage-set v18-storage-get v18-storage-remove v18-storage-clear v18-storage-part-key-str
-          v18-storage-mgr-new v18-storage-mgr-set v18-storage-mgr-get v18-storage-mgr-remove v18-storage-mgr-clear
           v18-mut-obs-new v18-mut-push-record v18-mut-take-records)
 
   (import result :as res)
@@ -211,32 +209,9 @@
           (equal lo "connection") (equal lo "upgrade") (equal lo "keep-alive")
           (equal lo "te") (equal lo "trailer") (equal lo "expect") (equal lo "via")
           (equal lo "accept-encoding") (equal lo "accept-charset") (equal lo "date") (equal lo "dnt")
-          (equal lo "permissions-policy")
           (and (fx>= (len lo) 4) (equal (sub lo 0 4) "sec-"))
           (and (fx>= (len lo) 6) (equal (sub lo 0 6) "proxy-"))
           (and (fx>= (len lo) 23) (equal (sub lo 0 23) "access-control-request-")))))
-
-  ;; Check comma/whitespace-separated method-override tokens for forbidden Fetch methods (CONNECT/TRACE/TRACK).
-  (def- scan-method-tok-end ((lo str) (k i64) (n i64)) -> i64
-    (if (or (fx>= k n) (fx= (byte lo k) 32) (fx= (byte lo k) 9) (fx= (byte lo k) 44))
-      k (scan-method-tok-end lo (fx+ k 1) n)))
-
-  (def- val-has-forbidden-method? ((lo str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) nil
-      (let ((b (byte lo i)))
-        (if (or (fx= b 32) (fx= b 9) (fx= b 44))
-          (val-has-forbidden-method? lo (fx+ i 1) n)
-          (let* ((e (scan-method-tok-end lo i n))
-                 (tok (sub lo i e)))
-            (if (or (equal tok "connect") (equal tok "trace") (equal tok "track"))
-              t (val-has-forbidden-method? lo e n)))))))
-
-  (def v18-headers-forbidden-pair? ((name str) (val str)) -> bool
-    (let ((lo (bytes-ascii-downcase name)))
-      (or (v18-headers-forbidden? lo)
-          (and (or (equal lo "x-http-method") (equal lo "x-http-method-override") (equal lo "x-method-override"))
-               (let ((vlo (bytes-ascii-downcase val)))
-                 (val-has-forbidden-method? vlo 0 (len vlo)))))))
 
   (def v18-headers-set ((h HeadersV18) (name str) (val str)) -> (res/Result HeadersV18 str)
     (let ((lo (bytes-ascii-downcase name))
@@ -248,7 +223,7 @@
          (res/Err "ERR_INVAL: header value exceeds 4096 B"))
         ((has-ctl-bytes? val 0 (len val))
          (res/Err "ERR_PERM: CRLF/NUL rejected in header value"))
-        ((v18-headers-forbidden-pair? lo val)
+        ((v18-headers-forbidden? lo)
          (res/Err "ERR_PERM: forbidden request header rejected"))
         ((and (not (has es lo)) (fx>= (len (map-keys es)) (V18-MAX-HEADERS)))
          (res/Err "ERR_QUOTA: max 64 headers exceeded"))
@@ -381,54 +356,6 @@
 
   (def v18-storage-clear ((st StorageIsoV18)) -> StorageIsoV18
     (make-storageisov18 (storageisov18-key st) (map) 0))
-
-  ;; Multi-partition storage manager enforcing BOTH 1 MiB per-partition AND 4 MiB global quota atomically.
-  (struct StorageManagerV18 (parts (map str StorageIsoV18)) (total-bytes i64))
-
-  (def v18-storage-mgr-new () -> StorageManagerV18
-    (make-storagemanagerv18 (map) 0))
-
-  (def v18-storage-mgr-set ((mgr StorageManagerV18) (pk StoragePartKeyV18) (k str) (v str))
-      -> (res/Result StorageManagerV18 str)
-    (if (v18-storage-opaque-key? pk)
-      (res/Err "SecurityError: storage denied (opaque origin)")
-      (let* ((ps (storagemanagerv18-parts mgr))
-             (pkey (v18-storage-part-key-str pk))
-             (cur (if (has ps pkey) (get ps pkey)
-                    (v18-storage-new (storagepartkeyv18-top-site pk) (storagepartkeyv18-origin pk)
-                                     (storagepartkeyv18-private pk) (storagepartkeyv18-session pk))))
-             (old-pb (storageisov18-bytes cur)))
-        (match (v18-storage-set-for cur pk k v)
-          ((res/Err e) (res/Err e))
-          ((res/Ok nxt)
-           (let* ((delta (fx- (storageisov18-bytes nxt) old-pb))
-                  (tot1 (fx+ (storagemanagerv18-total-bytes mgr) delta)))
-             (if (or (fx< tot1 0) (fx> tot1 (V18-STORAGE-QUOTA-BYTES)))
-               (res/Err "QuotaExceededError: 4 MiB global storage quota exceeded")
-               (res/Ok (make-storagemanagerv18 (put ps pkey nxt) tot1)))))))))
-
-  (def v18-storage-mgr-get ((mgr StorageManagerV18) (pk StoragePartKeyV18) (k str)) -> (? str)
-    (if (v18-storage-opaque-key? pk) nil
-      (let ((ps (storagemanagerv18-parts mgr)) (pkey (v18-storage-part-key-str pk)))
-        (if (has ps pkey) (v18-storage-get-for (get ps pkey) pk k) nil))))
-
-  (def v18-storage-mgr-remove ((mgr StorageManagerV18) (pk StoragePartKeyV18) (k str)) -> StorageManagerV18
-    (let ((ps (storagemanagerv18-parts mgr)) (pkey (v18-storage-part-key-str pk)))
-      (if (or (v18-storage-opaque-key? pk) (not (has ps pkey)))
-        mgr
-        (let* ((cur (get ps pkey))
-               (nxt (v18-storage-remove cur k))
-               (delta (fx- (storageisov18-bytes cur) (storageisov18-bytes nxt)))
-               (tot1 (let ((d (fx- (storagemanagerv18-total-bytes mgr) delta))) (if (fx< d 0) 0 d))))
-          (make-storagemanagerv18 (put ps pkey nxt) tot1)))))
-
-  (def v18-storage-mgr-clear ((mgr StorageManagerV18) (pk StoragePartKeyV18)) -> StorageManagerV18
-    (let ((ps (storagemanagerv18-parts mgr)) (pkey (v18-storage-part-key-str pk)))
-      (if (or (v18-storage-opaque-key? pk) (not (has ps pkey)))
-        mgr
-        (let* ((cur (get ps pkey))
-               (tot1 (let ((d (fx- (storagemanagerv18-total-bytes mgr) (storageisov18-bytes cur)))) (if (fx< d 0) 0 d))))
-          (make-storagemanagerv18 (put ps pkey (v18-storage-clear cur)) tot1)))))
 
   ;; --- MutationObserver (bounded <= 16 observers, <= 256 queued records per observer) ---
 

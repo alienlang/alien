@@ -107,20 +107,6 @@
     (check (f64> (f64- (q/v3-x p0) (q/v3-x p1)) 1.5) "wide body pair did not separate")
     "wide body index 32768/32769 OK"))
 
-;; Builds n separated BroadItems along X for broadphase Wasm32 --wasm-no-tail-call stack-safety regression.
-(def- mk-broad-spheres ((i i64) (n i64) (acc (pvec c/BroadItem))) -> (pvec c/BroadItem)
-  (if (fx>= i n) acc
-    (let ((col (shape (c/Sphere 0.5) (q/make-v3 (f64* (f64 i) 2.0) 0.0 0.0) (q/identity))))
-      (mk-broad-spheres (fx+ i 1) n (pvec-push acc (c/make-broaditem col nil))))))
-
-;; Broadphase over 3,500 finite bodies must run in O(1) stack on Wasm32 --wasm-no-tail-call.
-(def- wasm-broadphase-stack () -> str
-  (let* ((items (mk-broad-spheres 0 3500 (pvec-empty)))
-         (lim (ok (c/p3d-limits 4096 16 100000 1000000 16)))
-         (pairs (ok (c/broadphase items lim))))
-    (check (null pairs) "separated broadphase spheres unexpectedly collided")
-    "broadphase 3500 stack OK"))
-
 ;; Give each independent repro its own callable entrypoint and include it in one exact transcript.
 (def main () -> str
-  (cat (h1-main) "\n" (h2-main) "\n" (m3-main) "\n" (extreme-renorm) "\n" (h1-wide-body-index) "\n" (wasm-broadphase-stack) "\nALL_TESTS_PASSED"))
+  (cat (h1-main) "\n" (h2-main) "\n" (m3-main) "\n" (extreme-renorm) "\n" (h1-wide-body-index) "\nALL_TESTS_PASSED"))

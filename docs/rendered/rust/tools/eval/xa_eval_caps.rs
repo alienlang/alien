@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 53 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 51 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -458,12 +458,9 @@ pub fn xae_caps_scan_form(h: Val, s: String, e: Val, locals: Val, rem: Val, clen
         xae_caps_scan(xae_caps_push_clauses(tail(e), locals, rem), clenv, genv, al_wrap((n + 1)), acc)
     } else if ((s == "lambda") && pairp(tail(e))) {
         xae_caps_scan(xae_caps_push_forms(xae_t12s_body(tail(tail(e))), xae_caps_param_names(head(tail(e)), locals), rem), clenv, genv, al_wrap((n + 1)), acc)
-    } else if ((s == "let") && pairp(tail(e))) {
+    } else if (((s == "let") || (s == "let*")) && pairp(tail(e))) {
         let l2 = xae_caps_param_names(head(tail(e)), locals);
-        xae_caps_scan(xae_caps_push_inits(head(tail(e)), locals, xae_caps_push_forms(tail(tail(e)), l2, rem)), clenv, genv, al_wrap((n + 1)), acc)
-    } else if ((s == "let*") && pairp(tail(e))) {
-        let pr = xae_caps_push_letstar_inits(head(tail(e)), locals, rem);
-        xae_caps_scan(xae_caps_push_forms(tail(tail(e)), head(pr), tail(pr)), clenv, genv, al_wrap((n + 1)), acc)
+        xae_caps_scan(xae_caps_push_inits(head(tail(e)), l2, xae_caps_push_forms(tail(tail(e)), l2, rem)), clenv, genv, al_wrap((n + 1)), acc)
     } else {
         let g = xae_genv_bindings(genv).get(h);
         let u = (if g.is_none() { -1 } else { (if (((s == "funcall") || (s == "apply")) && pairp(tail(e))) { xae_caps_callee_ub(head(tail(e)), locals, clenv, genv) } else { xae_caps_val_ub_flat(g) }) });
@@ -519,18 +516,6 @@ pub fn xae_caps_push_inits(bnds: Val, locals: Val, rem: Val) -> Val {
         } else {
             rem
         })
-    }
-}
-
-/// Pushes `let*` binding initializers sequentially, each seeing only earlier bindings, returning `(final-locals . stk)`.
-pub fn xae_caps_push_letstar_inits(bnds: Val, locals: Val, rem: Val) -> Val {
-    if (!pairp(bnds)) {
-        cons(locals, rem)
-    } else {
-        let b = head(bnds);
-        let nrem = (if (pairp(b) && pairp(tail(b))) { cons(cons(head(tail(b)), locals), rem) } else { rem });
-        let nl = xae_caps_param_names(vec![b], locals);
-        xae_caps_push_letstar_inits(tail(bnds), nl, nrem)
     }
 }
 
@@ -780,12 +765,9 @@ pub fn xae_t12c_step(hn: String, e: Val, sh: Val, rem: Val, cx: Val, fname: Stri
         rem
     } else if ((hn == "lambda") && pairp(tail(e))) {
         xae_t12c_push(xae_t12s_body(tail(tail(e))), xae_t12c_shadow_binders(head(tail(e)), sh), rem)
-    } else if (((hn == "let") || (hn == "par-let")) && pairp(tail(e))) {
+    } else if (((hn == "let") || (hn == "let*") || (hn == "par-let")) && pairp(tail(e))) {
         let s2 = xae_t12c_shadow_binders(head(tail(e)), sh);
-        xae_t12c_push(tail(tail(e)), s2, xae_t12c_push(xae_t12c_inits(head(tail(e)), None), sh, rem))
-    } else if ((hn == "let*") && pairp(tail(e))) {
-        let pr = xae_t12c_push_letstar_inits(head(tail(e)), sh, rem);
-        xae_t12c_push(tail(tail(e)), head(pr), tail(pr))
+        xae_t12c_push(tail(tail(e)), s2, xae_t12c_push(xae_t12c_inits(head(tail(e)), None), s2, rem))
     } else if (((hn == "bind") || (hn == "mv-let")) && pairp(tail(e)) && pairp(tail(tail(e)))) {
         cons(
             cons(nth(2, e), sh),
@@ -818,18 +800,6 @@ pub fn xae_t12c_inits(bnds: Val, acc: Val) -> Val {
         } else {
             acc
         })
-    }
-}
-
-/// Pushes `let*` initializers sequentially so each initializer sees only earlier binders, returning `(final-sh . stk)`.
-pub fn xae_t12c_push_letstar_inits(bnds: Val, sh: Val, rem: Val) -> Val {
-    if (!pairp(bnds)) {
-        cons(sh, rem)
-    } else {
-        let b = head(bnds);
-        let nrem = (if (pairp(b) && pairp(tail(b))) { cons(cons(head(tail(b)), sh), rem) } else { rem });
-        let nsh = xae_t12c_shadow_binders(vec![b], sh);
-        xae_t12c_push_letstar_inits(tail(bnds), nsh, nrem)
     }
 }
 

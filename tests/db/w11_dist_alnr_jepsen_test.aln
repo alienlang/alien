@@ -532,20 +532,6 @@
         (match (res/from-try (xa-try (lambda () (da/dist-alnr-session (da/dancluster-seeds cl) t 0)))) ((res/Err _) t) (_ nil)))
       (check "2pc-h1: client id 2^22 rejected by dist-alnr-session"
         (match (res/from-try (xa-try (lambda () (da/dist-alnr-session (da/dancluster-seeds cl) t 4194304)))) ((res/Err _) t) (_ nil))))
-    ;; Secondary-participant (prim != gid) 2PC commit durability: idempotent COMMIT, no late-PREPARE double-credit, digest check.
-    (let ((sec-c (prep-body-1 1008 1 k2 -1 25))
-          (sec-bad (prep-body-1 1008 1 k2 -1 99)))
-      (check "2pc-sec: stage secondary PREPARE tx=1008 (+25 on k2)" (fx= (raw-status p0 32 sec-c) 0))
-      (check "2pc-sec: COMMIT secondary tx=1008 succeeds (0)" (fx= (raw-status p0 33 (dn/dan-i61 1008)) 0))
-      (check "2pc-sec: idempotent COMMIT retry on secondary returns 0" (fx= (raw-status p0 33 (dn/dan-i61 1008)) 0))
-      (check "2pc-sec: ABORT after COMMIT on secondary returns already-committed (3)" (fx= (raw-status p0 34 (dn/dan-i61 1008)) 3))
-      (check "2pc-sec: late PREPARE retry after secondary COMMIT refused without re-staging (3)"
-        (fx= (raw-status p0 32 sec-c) 3))
-      (check "2pc-sec: late PREPARE with altered delta after secondary COMMIT refused (3)"
-        (fx= (raw-status p0 32 sec-bad) 3))
-      (check "2pc-sec: second COMMIT after late PREPARE does not double-credit k2"
-        (and (fx= (raw-status p0 33 (dn/dan-i61 1008)) 0)
-             (equal (cdr (da/dist-alnr-get s3 k2)) (cons 125 2)))))
     s3))
 
 ;; Return the listening TCP port of a DanProc.

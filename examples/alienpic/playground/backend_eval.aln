@@ -473,150 +473,146 @@
       ((or (null ps) (null vs)) (res/Err "user function arity mismatch"))
       (t (bind-params (cdr ps) (cdr vs) (put env (car ps) (car vs))))))
 
-  ;; Evaluate a list of argument expressions left-to-right while decrementing fuel under depth cap.
+  ;; Evaluate a list of argument expressions left-to-right while decrementing fuel.
   (def- eval-args ((exprs any) (env (map str EVal)) (fns (map str UserFn)) (ctx EvalCtx)
-                   (fuel i64) (depth i64) (acc (list EVal))) -> (res/Result (pair (list EVal) i64) str)
+                   (fuel i64) (acc (list EVal))) -> (res/Result (pair (list EVal) i64) str)
     (cond
       ((null exprs) (res/Ok (cons (reverse acc) fuel)))
       ((not (pairp exprs)) (res/Err "improper argument list"))
       (t
-       (match (eval-expr (car exprs) env fns ctx fuel (fx+ depth 1))
+       (match (eval-expr (car exprs) env fns ctx fuel)
          ((res/Err e) (res/Err e))
-         ((res/Ok pr) (eval-args (cdr exprs) env fns ctx (cdr pr) depth (cons (car pr) acc)))))))
+         ((res/Ok pr) (eval-args (cdr exprs) env fns ctx (cdr pr) (cons (car pr) acc)))))))
 
-  ;; Evaluate sequential (let* ((k v) ...) body) bindings under depth cap.
+  ;; Evaluate sequential (let* ((k v) ...) body) bindings.
   (def- eval-let-binds ((bnds any) (body any) (env (map str EVal)) (fns (map str UserFn))
-                        (ctx EvalCtx) (fuel i64) (depth i64)) -> (res/Result (pair EVal i64) str)
+                        (ctx EvalCtx) (fuel i64)) -> (res/Result (pair EVal i64) str)
     (cond
-      ((null bnds) (eval-expr body env fns ctx fuel depth))
+      ((null bnds) (eval-expr body env fns ctx fuel))
       ((not (and (pairp bnds) (pairp (car bnds)) (pairp (cdr (car bnds)))))
        (res/Err "let binding must be (name expr)"))
       (t
        (let ((nm (atom-name (car (car bnds))))
              (rhs (car (cdr (car bnds)))))
-         (match (eval-expr rhs env fns ctx fuel (fx+ depth 1))
+         (match (eval-expr rhs env fns ctx fuel)
            ((res/Err e) (res/Err e))
            ((res/Ok pr)
-            (eval-let-binds (cdr bnds) body (put env nm (car pr)) fns ctx (cdr pr) depth)))))))
+            (eval-let-binds (cdr bnds) body (put env nm (car pr)) fns ctx (cdr pr))))))))
 
-  ;; Evaluate a (cond (test expr) ...) chain under depth cap.
+  ;; Evaluate a (cond (test expr) ...) chain.
   (def- eval-cond-clauses ((cls any) (env (map str EVal)) (fns (map str UserFn))
-                           (ctx EvalCtx) (fuel i64) (depth i64)) -> (res/Result (pair EVal i64) str)
+                           (ctx EvalCtx) (fuel i64)) -> (res/Result (pair EVal i64) str)
     (cond
       ((null cls) (res/Ok (cons (ENil) fuel)))
       ((not (and (pairp cls) (pairp (car cls)) (pairp (cdr (car cls)))))
        (res/Err "cond clause must be (test expr)"))
       (t
-       (match (eval-expr (car (car cls)) env fns ctx fuel (fx+ depth 1))
+       (match (eval-expr (car (car cls)) env fns ctx fuel)
          ((res/Err e) (res/Err e))
          ((res/Ok pr)
           (if (eval-truthy-p (car pr))
-            (eval-expr (car (cdr (car cls))) env fns ctx (cdr pr) depth)
-            (eval-cond-clauses (cdr cls) env fns ctx (cdr pr) depth)))))))
+            (eval-expr (car (cdr (car cls))) env fns ctx (cdr pr))
+            (eval-cond-clauses (cdr cls) env fns ctx (cdr pr))))))))
 
-  ;; Evaluate an expression AST under fuel and recursion depth caps (Wasm32 stack-safe).
-  (def- eval-expr ((expr any) (env (map str EVal)) (fns (map str UserFn)) (ctx EvalCtx) (fuel i64) (depth i64))
+  ;; Evaluate an expression AST under fuel cap against env, user functions, and request/DB ctx.
+  (def- eval-expr ((expr any) (env (map str EVal)) (fns (map str UserFn)) (ctx EvalCtx) (fuel i64))
     -> (res/Result (pair EVal i64) str)
-    (cond
-      ((fx> depth 64) (res/Err "backend.aln recursion depth limit exceeded"))
-      ((fx<= fuel 0) (res/Err "backend.aln fuel budget exceeded (check for infinite recursion)"))
-      (t
-       (let ((f1 (fx- fuel 1)))
-         (cond
-           ((null expr) (res/Ok (cons (ENil) f1)))
-           ((eq expr t) (res/Ok (cons (EBool t) f1)))
-           ((fixnump expr) (res/Ok (cons (EInt expr) f1)))
-           ((stringp expr) (res/Ok (cons (EStr expr) f1)))
-           ((symbolp expr)
-            (let ((nm (str expr)))
-              (cond
-                ((equal nm "nil") (res/Ok (cons (ENil) f1)))
-                ((equal nm "t") (res/Ok (cons (EBool t) f1)))
-                ((has env nm) (res/Ok (cons (get env nm) f1)))
-                (t (res/Err (cat "unbound variable: " nm))))))
-           ((not (pairp expr)) (res/Err "unsupported literal in backend.aln"))
-           (t
-            (let ((hd (atom-name (car expr)))
-                  (args (cdr expr)))
-              (cond
-                ((equal hd "if")
-                 (if (not (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))))
-                   (res/Err "if expects 3 arguments")
-                   (match (eval-expr (car args) env fns ctx f1 (fx+ depth 1))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok pr)
-                      (eval-expr (if (eval-truthy-p (car pr)) (car (cdr args)) (car (cdr (cdr args))))
-                        env fns ctx (cdr pr) depth)))))
-                ((equal hd "cond") (eval-cond-clauses args env fns ctx f1 depth))
-                ((or (equal hd "let") (equal hd "let*"))
-                 (if (not (and (pairp args) (pairp (cdr args))))
-                   (res/Err "let expects bindings and body")
-                   (eval-let-binds (car args) (car (cdr args)) env fns ctx f1 depth)))
-                ((equal hd "and")
-                 (cond
-                   ((null args) (res/Ok (cons (EBool t) f1)))
-                   ((not (pairp args)) (res/Err "and expects proper argument list"))
-                   ((null (cdr args)) (eval-expr (car args) env fns ctx f1 depth))
-                   (t (match (eval-expr (car args) env fns ctx f1 (fx+ depth 1))
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok pr)
-                         (if (eval-truthy-p (car pr))
-                           (eval-expr (cons 'and (cdr args)) env fns ctx (cdr pr) depth)
-                           (res/Ok (cons (EBool nil) (cdr pr)))))))))
-                ((equal hd "or")
-                 (cond
-                   ((null args) (res/Ok (cons (EBool nil) f1)))
-                   ((not (pairp args)) (res/Err "or expects proper argument list"))
-                   ((null (cdr args)) (eval-expr (car args) env fns ctx f1 depth))
-                   (t (match (eval-expr (car args) env fns ctx f1 (fx+ depth 1))
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok pr)
-                         (if (eval-truthy-p (car pr))
-                           (res/Ok pr)
-                           (eval-expr (cons 'or (cdr args)) env fns ctx (cdr pr) depth)))))))
-                (t
-                 (match (eval-args args env fns ctx f1 depth nil)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok apr)
-                    (if (has fns hd)
-                      (let ((uf (get fns hd)))
-                        (match (bind-params (userfn-params uf) (car apr) (map))
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok fenv) (eval-expr (userfn-body uf) fenv fns ctx (cdr apr) depth))))
-                      (match (eval-builtin hd (car apr) ctx)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok v) (res/Ok (cons v (cdr apr)))))))))))))))))
+    (if (fx<= fuel 0)
+      (res/Err "backend.aln fuel budget exceeded (check for infinite recursion)")
+      (let ((f1 (fx- fuel 1)))
+        (cond
+          ((null expr) (res/Ok (cons (ENil) f1)))
+          ((eq expr t) (res/Ok (cons (EBool t) f1)))
+          ((fixnump expr) (res/Ok (cons (EInt expr) f1)))
+          ((stringp expr) (res/Ok (cons (EStr expr) f1)))
+          ((symbolp expr)
+           (let ((nm (str expr)))
+             (cond
+               ((equal nm "nil") (res/Ok (cons (ENil) f1)))
+               ((equal nm "t") (res/Ok (cons (EBool t) f1)))
+               ((has env nm) (res/Ok (cons (get env nm) f1)))
+               (t (res/Err (cat "unbound variable: " nm))))))
+          ((not (pairp expr)) (res/Err "unsupported literal in backend.aln"))
+          (t
+           (let ((hd (atom-name (car expr)))
+                 (args (cdr expr)))
+             (cond
+               ((equal hd "if")
+                (if (not (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))))
+                  (res/Err "if expects 3 arguments")
+                  (match (eval-expr (car args) env fns ctx f1)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pr)
+                     (eval-expr (if (eval-truthy-p (car pr)) (car (cdr args)) (car (cdr (cdr args))))
+                       env fns ctx (cdr pr))))))
+               ((equal hd "cond") (eval-cond-clauses args env fns ctx f1))
+               ((or (equal hd "let") (equal hd "let*"))
+                (if (not (and (pairp args) (pairp (cdr args))))
+                  (res/Err "let expects bindings and body")
+                  (eval-let-binds (car args) (car (cdr args)) env fns ctx f1)))
+               ((equal hd "and")
+                (cond
+                  ((null args) (res/Ok (cons (EBool t) f1)))
+                  ((not (pairp args)) (res/Err "and expects proper argument list"))
+                  ((null (cdr args)) (eval-expr (car args) env fns ctx f1))
+                  (t (match (eval-expr (car args) env fns ctx f1)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok pr)
+                        (if (eval-truthy-p (car pr))
+                          (eval-expr (cons 'and (cdr args)) env fns ctx (cdr pr))
+                          (res/Ok (cons (EBool nil) (cdr pr)))))))))
+               ((equal hd "or")
+                (cond
+                  ((null args) (res/Ok (cons (EBool nil) f1)))
+                  ((not (pairp args)) (res/Err "or expects proper argument list"))
+                  ((null (cdr args)) (eval-expr (car args) env fns ctx f1))
+                  (t (match (eval-expr (car args) env fns ctx f1)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok pr)
+                        (if (eval-truthy-p (car pr))
+                          (res/Ok pr)
+                          (eval-expr (cons 'or (cdr args)) env fns ctx (cdr pr))))))))
+               (t
+                (match (eval-args args env fns ctx f1 nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok apr)
+                   (if (has fns hd)
+                     (let ((uf (get fns hd)))
+                       (match (bind-params (userfn-params uf) (car apr) (map))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok fenv) (eval-expr (userfn-body uf) fenv fns ctx (cdr apr)))))
+                     (match (eval-builtin hd (car apr) ctx)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok v) (res/Ok (cons v (cdr apr))))))))))))))))
 
-  ;; Serialize an EVal recursively into strict RFC 8259 JSON text with nesting cap <= 64 (Wasm32 stack-safe).
-  (def- eval-val-to-json ((v EVal) (depth i64)) -> str
-    (if (fx> depth 64)
-      "null"
-      (match v
-        ((EInt n) (str n))
-        ((EStr s) (json/quote-str s))
-        ((EBool b) (if b "true" "false"))
-        (ENil "null")
-        ((EList xs) (cat "[" (eval-list-json xs t "" (fx+ depth 1)) "]"))
-        ((EMap kvs) (cat "{" (eval-map-json kvs t "" (fx+ depth 1)) "}"))
-        ((EHtml nd) (json/quote-str (wh/html-render nd))))))
+  ;; Serialize an EVal recursively into strict RFC 8259 JSON text.
+  (def- eval-val-to-json ((v EVal)) -> str
+    (match v
+      ((EInt n) (str n))
+      ((EStr s) (json/quote-str s))
+      ((EBool b) (if b "true" "false"))
+      (ENil "null")
+      ((EList xs) (cat "[" (eval-list-json xs t "") "]"))
+      ((EMap kvs) (cat "{" (eval-map-json kvs t "") "}"))
+      ((EHtml nd) (json/quote-str (wh/html-render nd)))))
 
   ;; Join JSON-encoded list items with commas.
-  (def- eval-list-json ((xs (list EVal)) (first bool) (acc str) (depth i64)) -> str
+  (def- eval-list-json ((xs (list EVal)) (first bool) (acc str)) -> str
     (if (null xs)
       acc
-      (eval-list-json (cdr xs) nil (cat acc (if first "" ",") (eval-val-to-json (car xs) depth)) depth)))
+      (eval-list-json (cdr xs) nil (cat acc (if first "" ",") (eval-val-to-json (car xs))))))
 
   ;; Join JSON-encoded key/value pairs with commas.
-  (def- eval-map-json ((kvs (list (pair str EVal))) (first bool) (acc str) (depth i64)) -> str
+  (def- eval-map-json ((kvs (list (pair str EVal))) (first bool) (acc str)) -> str
     (if (null kvs)
       acc
       (let ((kv (car kvs)))
         (eval-map-json (cdr kvs) nil
-          (cat acc (if first "" ",") (json/quote-str (car kv)) ":" (eval-val-to-json (cdr kv) depth)) depth))))
+          (cat acc (if first "" ",") (json/quote-str (car kv)) ":" (eval-val-to-json (cdr kv)))))))
 
-  ;; Evaluate a custom route body with a 5,000-step fuel budget and depth <= 64.
+  ;; Evaluate a custom route body with a 5,000-step fuel budget.
   (def eval-route-expr ((prog BackendProg) (rt UserRoute) (ctx EvalCtx)) -> (res/Result EVal str)
-    (match (eval-expr (userroute-body rt) (map) (backendprog-fns prog) ctx 5000 0)
+    (match (eval-expr (userroute-body rt) (map) (backendprog-fns prog) ctx 5000)
       ((res/Err e) (res/Err e))
       ((res/Ok pr) (res/Ok (car pr)))))
 
@@ -626,4 +622,4 @@
       (match v
         ((EHtml nd) (wh/html-render nd))
         (other (wh/html-render (wh/h-el 'p nil (list (wh/h-text (eval-val-str other)))))))
-      (eval-val-to-json v 0))))
+      (eval-val-to-json v))))

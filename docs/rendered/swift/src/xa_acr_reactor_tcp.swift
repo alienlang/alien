@@ -427,62 +427,22 @@ private func xaAcrReactorTcpUpbPinnedRoutines() -> Any? {
                                             ["==", ["load", "i64", ["i64->ptr", "e"], 24], 0]
                                         ],
                                         [
-                                            "let",
-                                            [
-                                                [
-                                                    "q_empty",
-                                                    "i64",
-                                                    [
-                                                        "if",
-                                                        [
-                                                            "and",
-                                                            ["==", ["load-acq", "i64", ["i64->ptr", "cw"], 8], 0],
-                                                            ["==", ["load-acq", "i64", ["i64->ptr", "cw"], 80], 0]
-                                                        ],
-                                                        1,
-                                                        0
-                                                    ]
-                                                ],
-                                                ["pend", "i64", ["call", "rt_acr_uring_pending", "r"]]
-                                            ],
+                                            "progn",
                                             [
                                                 "if",
-                                                ["!=", "pend", 0],
-                                                ["call-void", "rt_acr_uring_submit_wait", "r", "pend", 0],
                                                 [
-                                                    "if",
-                                                    [
-                                                        "and",
-                                                        ["!=", "q_empty", 0],
-                                                        ["==", ["call", "rt_acr_uring_cq_ready", "r"], 0],
-                                                        ["!=", ["call", "rt_acr_uring_needs_enter", "r"], 0]
-                                                    ],
-                                                    ["call-void", "rt_acr_uring_wait", "r", 0]
-                                                ]
+                                                    "and",
+                                                    ["==", ["call", "rt_acr_uring_cq_ready", "r"], 0],
+                                                    ["!=", ["call", "rt_acr_uring_needs_enter", "r"], 0]
+                                                ],
+                                                ["call-void", "rt_acr_uring_wait", "r", 0]
                                             ],
                                             [
                                                 "if",
                                                 [
                                                     "and",
                                                     ["!=", ["call", "rt_acr_uring_cq_ready", "r"], 0],
-                                                    ["==", ["load-acq", "i64", ["i64->ptr", "r"], 216], 0],
-                                                    [
-                                                        "or",
-                                                        ["!=", "q_empty", 0],
-                                                        [
-                                                            ">=",
-                                                            [
-                                                                "and",
-                                                                [
-                                                                    "-",
-                                                                    ["zext", "i64", ["load-acq", "i32", ["i64->ptr", ["load", "i64", ["i64->ptr", "r"], 104]], 0]],
-                                                                    ["zext", "i64", ["load", "i32", ["i64->ptr", ["load", "i64", ["i64->ptr", "r"], 96]], 0]]
-                                                                ],
-                                                                4294967295
-                                                            ],
-                                                            16
-                                                        ]
-                                                    ]
+                                                    ["==", ["load-acq", "i64", ["i64->ptr", "r"], 216], 0]
                                                 ],
                                                 ["set!", "wk", ["call", "rt_acr_uring_harvest_locked", "sb", "r", 0]]
                                             ]
@@ -613,7 +573,7 @@ private func xaAcrReactorTcpUpbPinnedRoutines() -> Any? {
                                         ["store-rel", "i64", ["i64->ptr", "sb"], 0, 0],
                                         ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0],
                                         ["if", ["!=", "wk", 0], ["call", "rt_acr_wake_batch_on_worker", "cw", "wk", 0]],
-                                        xaAcrLinksIoFastHandoffForm(63),
+                                        ["call-void", "rt_acr_park_wait_io", "act"],
                                         [
                                             "while",
                                             ["==", ["load-acq", "i64", ["i64->ptr", "w"], 56], 0],

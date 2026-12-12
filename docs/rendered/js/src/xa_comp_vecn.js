@@ -622,11 +622,7 @@ function xaGtypUnifyVn(t1, t2, rem, subst, n) {
     }
   } else if (al_truthy(xaGtypVnP(t1))) {
     if (al_equal(t2, nth(1n, t1))) {
-      if ((xaGtypEffClaimNegP(nth(2n, t1), subst) === null)) {
-        return xaGtypUnifyLoopN(rem, subst, n);
-      } else {
-        return cons(null, subst);
-      }
+      return xaGtypUnifyLoopN(rem, subst, n);
     } else if ((al_equal(nth(1n, t1), "vec") &&
       pairp(t2) &&
       al_equal(head(t2), "g") &&

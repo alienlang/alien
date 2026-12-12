@@ -1805,11 +1805,7 @@ function xaBeA64LowerFusedBr(bid, lastIns, term, nextBid, airFn, ctx, st) {
       dataMap,
       st
     );
-    if (al_equal(head(res), "never")) {
-      return xaBeA64EmitJumpToBref(bid, fbref, nextBid, airFn, ctx, tail(res));
-    } else {
-      return xaBeA64EmitCcBr(head(res), bid, tbref, fbref, nextBid, airFn, ctx, tail(res));
-    }
+    return xaBeA64EmitCcBr(head(res), bid, tbref, fbref, nextBid, airFn, ctx, tail(res));
   }
 }
 

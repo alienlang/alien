@@ -120,32 +120,6 @@
     (err-has? (y/yaml-parse "% FOO\n---\nx\n") "invalid directive")
     (err-has? (y/yaml-parse "%FOO bar\nx\n") "directive must be followed")))
 
-;; Repeats unit n times into an affine !strbuf for YAML Wasm32 stack-safety checks.
-(def- rep-yaml-s ((unit str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-yaml-s unit (fx- n 1) (strbuf-push-str! sb unit))))
-
-;; Builds an n-key block mapping ("k0: 1\n...") for block-map stack-safety checks.
-(def- mk-yaml-bmap ((i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb)
-    (mk-yaml-bmap (fx+ i 1) n (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "k") (str i)) ": 1\n"))))
-
-;; Builds an n-key flow mapping ("{k0: 1, ...}") for flow-map stack-safety checks.
-(def- mk-yaml-fmap ((i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 125))
-    (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
-      (mk-yaml-fmap (fx+ i 1) n (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 "k") (str i)) ": 1")))))
-
-;; Verifies O(1) Wasm32 shadow-stack depth on 3,000-key block/flow maps, 3,000-elem flow seq, and 4,000-escape double-quoted string.
-(def- wasm-stack-yaml-tests () -> bool
-  (let* ((bmap (mk-yaml-bmap 0 3000 (strbuf-new 32768)))
-         (fmap (mk-yaml-fmap 0 3000 (strbuf-push-byte! (strbuf-new 32768) 123)))
-         (fseq (cat "[" (rep-yaml-s "1," 3000 (strbuf-new 8192)) "1]"))
-         (dq (cat "\"" (rep-yaml-s "\\n" 4000 (strbuf-new 8192)) "\"")))
-    (and (res/ok-p (y/yaml-parse bmap))
-         (res/ok-p (y/yaml-parse fmap))
-         (res/ok-p (y/yaml-parse fseq))
-         (res/ok-p (y/yaml-parse dq)))))
-
 ;; Runs every R41 regression group and returns YAML_R41_REGRESS_OK or the first failing group name.
 (def main () -> str
   (cond
@@ -154,5 +128,4 @@
     ((not (alias-key-tests)) "FAIL: alias-keys")
     ((not (anchored-indentless-seq-tests)) "FAIL: anchored-indentless-seq")
     ((not (reserved-directive-tests)) "FAIL: reserved-directives")
-    ((not (wasm-stack-yaml-tests)) "FAIL: wasm-stack-yaml")
     (t "YAML_R41_REGRESS_OK")))

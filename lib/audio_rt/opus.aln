@@ -477,7 +477,7 @@
         ((fx< (f64-vec-len pcm) (fx* tot-fr cc))
          (res/Err "opus: PCM buffer shorter than tot_fr * channels"))
         (t
-         (let* ((pre-skip (match (opusencoder-mode enc) ((toc/ModeCelt) 120) ((toc/ModeHybrid) 53) (_ 312)))
+         (let* ((pre-skip (match (opusencoder-mode enc) ((toc/ModeCelt) 120) (_ 312)))
                 (pad-total (fx+ tot-fr pre-skip)))
            (match (enc-ogg-loop enc pcm 0 pre-skip tot-fr pad-total cc nil)
              ((res/Err e) (res/Err e))

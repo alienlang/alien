@@ -254,8 +254,8 @@ function xaGtypJoinStrs(d1, d2) {
   } else if (((al_equal(s1, "pair") && al_equal(s2, "list")) ||
     (al_equal(s2, "pair") && al_equal(s1, "list")))) {
     return "list";
-  } else if (((al_equal(s1, "vec") && al_truthy(xaTypIsStructP(s2)) && (xaTrdynCtyName(s2) === null)) ||
-    (al_equal(s2, "vec") && al_truthy(xaTypIsStructP(s1)) && (xaTrdynCtyName(s1) === null)))) {
+  } else if (((al_equal(s1, "vec") && al_truthy(xaTypIsStructP(s2))) ||
+    (al_equal(s2, "vec") && al_truthy(xaTypIsStructP(s1))))) {
     return "vec";
   } else {
     return null;

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 111 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 108 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -213,12 +213,10 @@ def xa_obj_coff_encode_uop(op, use_fp_p, slots_rev):
             return slots_rev
     elif al_eq(kind, sym("alloc")):
         sz = nth(2, op)
-        if (not (numberp(sz) and (not f64p(sz)) and (sz > 0) and (sz <= 4294967288) and al_num_eq((sz & 7), 0))):
-            raise RuntimeError(("xa-obj-coff-emit: invalid Win64 unwind alloc size: " + str(sz)))
-        elif ((sz >= 8) and (sz <= 128)):
+        if ((sz >= 8) and (sz <= 128) and al_num_eq((sz & 7), 0)):
             info = al_wrap(((sz >> 3) - 1))
             return cons((off | al_wrap(((2 | al_wrap((info << 4))) << 8))), slots_rev)
-        elif (sz <= 524280):
+        elif ((sz > 128) and (sz <= 524280) and al_num_eq((sz & 7), 0)):
             s0 = (off | al_wrap((1 << 8)))
             s1 = (sz >> 3)
             return cons(s1, cons(s0, slots_rev))
@@ -230,22 +228,15 @@ def xa_obj_coff_encode_uop(op, use_fp_p, slots_rev):
     elif al_eq(kind, sym("save-xmm128")):
         xmm = (nth(2, op) & 15)
         disp = nth(3, op)
-        if (not (numberp(disp) and
-            (not f64p(disp)) and
-            (disp >= 0) and
-            (disp <= 4294967280) and
-            al_num_eq((disp & 15), 0))):
-            raise RuntimeError(("xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: " + str(disp)))
+        scaled = (disp >> 4)
+        if (scaled <= 65535):
+            s0 = (off | al_wrap(((8 | al_wrap((xmm << 4))) << 8)))
+            return cons(scaled, cons(s0, slots_rev))
         else:
-            scaled = (disp >> 4)
-            if (scaled <= 65535):
-                s0 = (off | al_wrap(((8 | al_wrap((xmm << 4))) << 8)))
-                return cons(scaled, cons(s0, slots_rev))
-            else:
-                s0 = (off | al_wrap(((9 | al_wrap((xmm << 4))) << 8)))
-                s1 = (disp & 65535)
-                s2 = ((disp >> 16) & 65535)
-                return cons(s2, cons(s1, cons(s0, slots_rev)))
+            s0 = (off | al_wrap(((9 | al_wrap((xmm << 4))) << 8)))
+            s1 = (disp & 65535)
+            s2 = ((disp >> 16) & 65535)
+            return cons(s2, cons(s1, cons(s0, slots_rev)))
     else:
         return slots_rev
 
@@ -425,14 +416,6 @@ def xa_obj_coff_emit_ext_syms(exts, idx, ext_m, str_rev, str_off, acc):
             r = xa_obj_coff_push_sym(nm, 0, 0, 0, 2, 0, str_rev, str_off, acc)
             return xa_obj_coff_emit_ext_syms(tail(exts), al_wrap((idx + 1)), map_put(ext_m, nm, idx), nth(1, r), nth(2, r), nth(0, r))
 
-# Validate that an inline COFF REL32 addend fits in signed 32-bit range [-2^31, 2^31-1], failing closed on overflow.
-# local
-def xa_obj_coff_chk_rel32(val, sname):
-    if (numberp(val) and (not f64p(val)) and (val >= -2147483648) and (val <= 2147483647)):
-        return val
-    else:
-        raise RuntimeError(("xa-obj-coff-emit: 32-bit relocation addend out of range for " + (str(sname) + (": " + str(val)))))
-
 # Resolve .text relocations into (relocs . patch-map) for inline COFF REL32* patching.
 def xa_obj_coff_proc_trelocs(trelocs, text_sz, local_m, ext_m, patch_m, acc):
     if (trelocs is None):
@@ -457,8 +440,7 @@ def xa_obj_coff_proc_trelocs(trelocs, text_sz, local_m, ext_m, patch_m, acc):
                 if (sidx is None):
                     raise RuntimeError(("xa-obj-coff-emit: undefined external symbol: " + sname))
                 else:
-                    a32 = xa_obj_coff_chk_rel32(addend, sname)
-                    pm1 = (xa_obj_coff_patch_u32(patch_m, off, a32) if (not al_num_eq(a32, 0)) else patch_m)
+                    pm1 = (xa_obj_coff_patch_u32(patch_m, off, addend) if (not al_num_eq(addend, 0)) else patch_m)
                     return xa_obj_coff_proc_trelocs(tail(trelocs), text_sz, local_m, ext_m, pm1, cons([off, sidx, rtype], acc))
             else:
                 hit = local_m.get(sname)
@@ -466,7 +448,7 @@ def xa_obj_coff_proc_trelocs(trelocs, text_sz, local_m, ext_m, patch_m, acc):
                     raise RuntimeError(("xa-obj-coff-emit: undefined local symbol: " + sname))
                 else:
                     sidx = head(hit)
-                    inl = xa_obj_coff_chk_rel32((tail(hit) + addend), sname)
+                    inl = (tail(hit) + addend)
                     pm1 = xa_obj_coff_patch_u32(patch_m, off, inl)
                     return xa_obj_coff_proc_trelocs(tail(trelocs), text_sz, local_m, ext_m, pm1, cons([off, sidx, rtype], acc))
 
@@ -2196,51 +2178,11 @@ def xa_be_x64_leaf_chk_loop_td(params, pos, gi, win64_p, use_bias, acc):
             else:
                 return xa_be_x64_leaf_chk_loop_td(tail(params), al_wrap((pos + 1)), al_wrap((gi + 1)), win64_p, use_bias, acc)
 
-# Count total non-f64 (GPR) parameters in `params`.
-# local
-def xa_be_x64_leaf_cnt_gpr(params, n):
-    if (params is None):
-        return n
-    else:
-        return xa_be_x64_leaf_cnt_gpr(tail(params), (n if al_equal(xa_be_x64_param_fty(head(params)), "f64") else al_wrap((n + 1))))
-
-# Fast SysV path for 2..5 GPR params with >=2 `i64`/`int` args: accumulate `(arg + 2^60)` via OR into `rax`
-# (using unused volatile `r9`) and perform ONE `shr rax, 61; or r11, rax` instead of N serial shifts.
-# local
-def xa_be_x64_leaf_chk_i64_or_loop(params, gi, seen_i64, acc):
-    if (params is None):
-        if al_truthy(seen_i64):
-            return cons([25, 11, 0], cons([35, 0, 61], acc))
-        else:
-            return acc
-    else:
-        fty = xa_be_x64_param_fty(head(params))
-        if al_equal(fty, "f64"):
-            return xa_be_x64_leaf_chk_i64_or_loop(tail(params), gi, seen_i64, acc)
-        else:
-            reg = nth(gi, [7, 6, 2, 1, 8, 9])
-            if (al_equal(fty, "i64") or al_equal(fty, "int")):
-                a1 = (
-                    cons([25, 0, 9], cons([148, 9, reg, 10, 0, 0], acc))
-                    if al_truthy(seen_i64)
-                    else cons([148, 0, reg, 10, 0, 0], acc)
-                )
-                return xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), True, a1)
-            elif (al_equal(fty, "u64") or al_equal(fty, "c-ptr")):
-                a1 = cons([25, 11, 9], cons([35, 9, 60], cons([1, 9, reg], acc)))
-                return xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), seen_i64, a1)
-            else:
-                return xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), seen_i64, acc)
-
 # Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
 def xa_be_x64_leaf_chk_args_td(params, win64_p, acc):
-    ni64 = xa_be_x64_leaf_cnt_i64(params, 0)
-    use_bias = al_bool((ni64 >= 2))
+    use_bias = al_bool((xa_be_x64_leaf_cnt_i64(params, 0) >= 2))
     a0 = (cons([4, 10, 1152921504606846976], acc) if al_truthy(use_bias) else acc)
-    if (al_truthy(use_bias) and (not al_truthy(win64_p)) and (xa_be_x64_leaf_cnt_gpr(params, 0) <= 5)):
-        return xa_be_x64_leaf_chk_i64_or_loop(params, 0, None, a0)
-    else:
-        return xa_be_x64_leaf_chk_loop_td(params, 0, 0, win64_p, use_bias, a0)
+    return xa_be_x64_leaf_chk_loop_td(params, 0, 0, win64_p, use_bias, a0)
 
 # Pack Win64 positional arguments (`pos -> gi` for GPRs, `pos -> fi` for XMMs; always `gi <= pos` and `fi <= pos` so
 # ascending order is cycle-free) and tag integer/bool scalars in place for both SysV and Win64 leaf entries.

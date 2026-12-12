@@ -2858,13 +2858,11 @@ pub fn xct_eval_shift(c: XaiCfgMap, op: String, dst: String, args: Vec<Val>) -> 
     if (!(al_truthy(&(xct_all_p(vec![a, cnt]))))) {
         c
     } else if k.is_none() {
-        let r0 = xct_data(vec![a, cnt]);
-        let r = (if ((op == "l.sar") && al_truthy(&(xct_fx(a)))) { map_put(r0, 4, true) } else { r0 });
         xct_def(if al_truthy(&(xct_s(cnt))) {
             xct_viol(c, concat(xct_where(c), ": secret variable shift count in ", op))
         } else {
             c
-        }, dst, r)
+        }, dst, xct_data(vec![a, cnt]))
     } else if (op == "l.shl") {
         let c1 = if al_truthy(&(xct_fx(a))) {
             map_put(c, "cdefs", map_put(c.get("cdefs"), concat("sh3:", dst), xct_vn(c, nth(0, args))))

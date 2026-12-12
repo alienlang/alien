@@ -4016,40 +4016,39 @@ fun xaAirH2lEmitF64ToInt(rtn: Any?, xOp: Any?, kf: Any?, dst: Any?, st: Any?): A
 }
 
 // Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
-// conversion + cold `rt_b_f64_i64` (preserving `eq` on existing `f64` boxes with zero string-parser pull-in),
-// delegating to unboxed lowering when `elidebox` hits.
+// conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
 fun xaAirH2lEmitF64Num(numOp: Any?, dst: Any?, facts: Any?, attrs: Any?, st: Any?): Any? {
-    if (dst != null && xaSbHasP(dst, xaAirH2lStElidebox(st)) != null) {
-        return xaAirH2lEmitF64DynUnboxedEx(numOp, dst, true, st)
+    val src = xaAirH2lStSrc(st)
+    val wr = xaAirH2lEmitFresh("i64", "l.val.bits", listOf(numOp), st)
+    val w = wr.first
+    val tgr = xaAirH2lEmitFresh("i64", "l.and", listOf(listOf("var", w), listOf("imm-i", 7L)), wr.second)
+    val ifr = xaAirH2lEmitFresh(
+        "b1",
+        "l.eq",
+        listOf(listOf("var", tgr.first), listOf("imm-i", 0L)),
+        tgr.second
+    )
+    val brf = xaAirH2lFreshBlk(ifr.second)
+    val fblk = brf.first
+    val brs = xaAirH2lFreshBlk(brf.second)
+    val sblk = brs.first
+    val brj = xaAirH2lFreshBlk(brs.second)
+    val jblk = brj.first
+    val fvr = xaAirH2lFreshVal(brj.second)
+    val f_res = fvr.first
+    val st1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(ifr.first, fblk, null, sblk, null, src), fvr.second)
+    val st2 = xaAirH2lOpenBlk(fblk, null, null, st1)
+    val sr = xaAirH2lEmitFresh("i64", "l.sar", listOf(listOf("var", w), listOf("imm-i", 3L)), st2)
+    val cvr = xaAirH2lEmitFresh("f64", "l.cvt.f64.i64", listOf(listOf("var", sr.first)), sr.second)
+    val st3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(cvr.first), src), cvr.second)
+    val st4 = xaAirH2lOpenBlk(sblk, null, listOf("cold"), st3)
+    val uvr = xaAirH2lEmitFresh("f64", "call.rt", listOf(listOf("imm-sym", "rt_f64_unbox"), numOp), st4)
+    val st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(uvr.first), src), uvr.second)
+    val st6 = xaAirH2lOpenBlk(jblk, listOf(listOf(f_res, "f64", null)), null, st5)
+    if (dst != null && xaSbHasP(dst, xaAirH2lStElidebox(st6)) != null) {
+        return xaAirH2lStSetF64map(st6, xaSbPut(dst, f_res, xaAirH2lStF64map(st6)))
     } else {
-        val src = xaAirH2lStSrc(st)
-        val wr = xaAirH2lEmitFresh("i64", "l.val.bits", listOf(numOp), st)
-        val w = wr.first
-        val tgr = xaAirH2lEmitFresh("i64", "l.and", listOf(listOf("var", w), listOf("imm-i", 7L)), wr.second)
-        val ifr = xaAirH2lEmitFresh(
-            "b1",
-            "l.eq",
-            listOf(listOf("var", tgr.first), listOf("imm-i", 0L)),
-            tgr.second
-        )
-        val brf = xaAirH2lFreshBlk(ifr.second)
-        val fblk = brf.first
-        val brs = xaAirH2lFreshBlk(brf.second)
-        val sblk = brs.first
-        val brj = xaAirH2lFreshBlk(brs.second)
-        val jblk = brj.first
-        val rvr = if (dst == null) xaAirH2lFreshVal(brj.second) else Pair(dst, brj.second)
-        val r_dst = rvr.first
-        val st1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(ifr.first, fblk, null, sblk, null, src), rvr.second)
-        val st2 = xaAirH2lOpenBlk(fblk, null, null, st1)
-        val sr = xaAirH2lEmitFresh("i64", "l.sar", listOf(listOf("var", w), listOf("imm-i", 3L)), st2)
-        val cvr = xaAirH2lEmitFresh("f64", "l.cvt.f64.i64", listOf(listOf("var", sr.first)), sr.second)
-        val bxr = xaAirH2lBoxF64To(cvr.first, null, null, null, cvr.second)
-        val st3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(bxr.first), src), bxr.second)
-        val st4 = xaAirH2lOpenBlk(sblk, null, listOf("cold"), st3)
-        val cr = xaAirH2lEmitFresh("val", "call.rt", listOf(listOf("imm-sym", "rt_b_f64_i64"), numOp), st4)
-        val st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(cr.first), src), cr.second)
-        return xaAirH2lOpenBlk(jblk, listOf(listOf(r_dst, "val", null)), null, st5)
+        return (xaAirH2lBoxF64To(f_res, dst, facts, attrs, st6)).second
     }
 }
 
@@ -5337,30 +5336,8 @@ private fun xaAirH2lLowerRtNumber(ins: Any?, dsts: Any?, origArgs: Any?, args: A
                     return xaAirH2lEmitF64FromFix(nth(1L, args), bConst, dst, facts, attrs, st0)
                 }
                 kf64 != null -> {
-                    val a1 = nth(1L, args)
-                    val elideD = (dst != null && xaSbHasP(dst, xaAirH2lStElidebox(st0)) != null)
-                    val isVar = xaAirVOpTag(a1) == "var"
-                    val elideS = (isVar != null && xaSbHasP(xaAirVOpArg1(a1), xaAirH2lStElidebox(st0)) != null)
-                    when {
-                        dst == null -> {
-                            return st0
-                        }
-                        (isVar != null && !(elideD != null) && !(elideS != null)) -> {
-                            val brj = xaAirH2lFreshBlk(st0)
-                            val jblk = brj.first
-                            val st1 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(xaAirVOpArg1(a1)), src), brj.second)
-                            val st2 = xaAirH2lOpenBlk(jblk, listOf(listOf(dst, "val", null)), null, st1)
-                            if (uvf == null) {
-                                return st2
-                            } else {
-                                return xaAirH2lStSetF64map(st2, xaSbPut(dst, uvf, xaAirH2lStF64map(st2)))
-                            }
-                        }
-                        else -> {
-                            val fr = xaAirH2lUnboxF64Chk(a1, true, null, src, st0)
-                            return (xaAirH2lBoxF64To(fr.first, dst, facts, attrs, fr.second)).second
-                        }
-                    }
+                    val fr = xaAirH2lUnboxF64Chk(nth(1L, args), true, null, src, st0)
+                    return (xaAirH2lBoxF64To(fr.first, dst, facts, attrs, fr.second)).second
                 }
                 (dst != null && xaSbHasP(dst, xaAirH2lStElidebox(st0)) != null) -> {
                     return xaAirH2lEmitF64DynUnboxedEx(nth(1L, args), dst, numP, st0)

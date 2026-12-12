@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 248 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 210 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -580,43 +580,9 @@ def xa_air_rt_s_rel_binds(bs, rel, changed):
     else:
         return xa_air_rt_s_rel_binds(tail(bs), rel, changed)
 
-# Returns `(list v)` if `while` form `f` has a constant-bound `(while (<|<= v HI) ... (set! v (+ v STEP)))` shape.
-# local
-def xa_air_rt_s_const_loop_var(f):
-    c = nth(1, f)
-    body = tail(tail(f))
-    if (al_truthy(xa_air_rt_s_form_p(c, 3)) and
-        (al_eq(head(c), sym("<")) or al_eq(head(c), sym("<="))) and
-        symbolp(nth(1, c)) and
-        pairp(body) and
-        pairp(tail(body)) and
-        al_truthy((
-            lambda hi:
-                (
-                    (numberp(hi) and al_bool((not f64p(hi)))) or
-                    (pairp(hi) and (al_eq(head(hi), sym("sizeof")) or al_eq(head(hi), sym("offsetof"))))
-                )
-        )(nth(2, c)))):
-        v = nth(1, c)
-        last = tail(xa_air_rt_s_split_last(body, None))
-        if (al_truthy(xa_air_rt_s_form_p(last, 3)) and
-            al_eq(head(last), sym("set!")) and
-            al_eq(nth(1, last), v) and
-            al_truthy(xa_air_rt_s_form_p(nth(2, last), 3)) and
-            al_eq(head(nth(2, last)), sym("+")) and
-            al_eq(nth(1, nth(2, last)), v) and
-            numberp(nth(2, nth(2, last))) and
-            (not f64p(nth(2, nth(2, last)))) and
-            (nth(2, nth(2, last)) >= 1)):
-            return [v]
-        else:
-            return None
-    else:
-        return None
-
 # One relevance pass over a worklist of source forms: index operands of slice/field loads and stores are relevant;
 # relevance flows both ways across assignments and bindings and to every symbol of a comparison that mentions a
-# relevant one, plus counters of constant-bound loops eligible for unrolling. Returns (changed . rel).
+# relevant one. Returns (changed . rel).
 def xa_air_rt_s_rel_pass(stk, rel, changed):
     if (stk is None):
         return cons(changed, rel)
@@ -653,9 +619,6 @@ def xa_air_rt_s_rel_pass(stk, rel, changed):
                     ]
                 )) and
                 (n >= 3)) else (xa_air_rt_s_rel_add(xa_air_rt_s_syms([nth(4, f)], None), rel, changed) if ((al_eq(op, sym("field-get")) or al_eq(op, sym("field-put!"))) and (n >= 5)) else (xa_air_rt_s_rel_flow(nth(1, f), nth(2, f), rel, changed) if (al_eq(op, sym("set!")) and al_num_eq(n, 3) and symbolp(nth(1, f))) else (xa_air_rt_s_rel_binds(nth(1, f), rel, changed) if ((al_eq(op, sym("let")) or al_eq(op, sym("let*"))) and (n >= 2)) else ((
-                lambda cv:
-                    (cons(changed, rel) if (cv is None) else xa_air_rt_s_rel_add(cv, rel, changed))
-            )(xa_air_rt_s_const_loop_var(f)) if (al_eq(op, sym("while")) and (n >= 3)) else ((
                 lambda xs:
                     (
                         xa_air_rt_s_rel_add(xs, rel, changed)
@@ -677,7 +640,7 @@ def xa_air_rt_s_rel_pass(stk, rel, changed):
                         sym("u>"),
                         sym("u>=")
                     ]
-                ))) else cons(changed, rel)))))))
+                ))) else cons(changed, rel))))))
             return xa_air_rt_s_rel_pass(xa_append_fast((f if pairp(op) else tail(f)), tail(stk)), tail(r), head(r))
 
 # Repeats relevance passes over the body until no symbol is added.
@@ -900,8 +863,10 @@ def xa_air_rt_s_cmp_facts_lin(op, a, b, pol, env, fs):
         strict = (-1 if al_eq(op, sym("u<")) else 0)
         if (al_truthy(pol) and al_truthy(xa_air_rt_s_nonneg_p(fs_2, lb))):
             return xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, z, la, 0), la, lb, strict)
-        elif ((not al_truthy(pol)) and al_truthy(xa_air_rt_s_nonneg_p(fs_2, la))):
-            return xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, z, lb, 0), lb, la, (-1 - strict))
+        elif ((not al_truthy(pol)) and
+            al_truthy(xa_air_rt_s_nonneg_p(fs_2, la)) and
+            al_truthy(xa_air_rt_s_nonneg_p(fs_2, lb))):
+            return xa_air_rt_s_fact_lin(fs_2, lb, la, (-1 - strict))
         else:
             return fs_2
     else:
@@ -1395,25 +1360,7 @@ def xa_air_rt_s_expr_type(x, env, fs):
             c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env, fs)
             a = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, xa_air_rt_s_cond_facts(nth(1, x), True, env, fs))
             b = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, xa_air_rt_s_cond_facts(nth(1, x), None, env, fs))
-            return cons(
-                sym("i64"),
-                (
-                    [sym("select"), c, a, b]
-                    if ((not (xa_sb_get("xa-s-fns", env) is None)) and
-                        al_truthy(xa_air_rt_s_bl_cond_p(nth(1, x), env)) and
-                        ((al_truthy(xa_air_rt_s_form_p(nth(2, x), 3)) and
-                                al_eq(head(nth(2, x)), sym("-")) and
-                                al_equal(nth(1, nth(2, x)), 0) and
-                                symbolp(nth(3, x)) and
-                                al_eq(nth(2, nth(2, x)), nth(3, x))) or
-                            (al_truthy(xa_air_rt_s_form_p(nth(3, x), 3)) and
-                                al_eq(head(nth(3, x)), sym("-")) and
-                                al_equal(nth(1, nth(3, x)), 0) and
-                                symbolp(nth(2, x)) and
-                                al_eq(nth(2, nth(3, x)), nth(2, x)))))
-                    else xa_air_rt_s_if_value(c, a, b)
-                )
-            )
+            return cons(sym("i64"), xa_air_rt_s_if_value(c, a, b))
         elif ((al_eq(op, sym("and")) or al_eq(op, sym("or"))) and (xa_list_len(x) >= 2)):
             return cons(sym("bool"), cons(op, xa_air_rt_s_bool_args(tail(x), al_eq(op, sym("and")), env, fs, None)))
         elif (al_eq(op, sym("not")) and al_truthy(xa_air_rt_s_form_p(x, 2))):
@@ -1917,67 +1864,14 @@ def xa_air_rt_s_arm(x, env, fs, brk):
     r = xa_air_rt_s_stmts([x], env, fs, brk, None, None)
     return [head(nth(0, r)), nth(1, r), nth(2, r), nth(3, r)]
 
-# Returns `(i-sym k bound-form bound-atom)` when `c` is `(<=|< (+ i K) bound)` (or `(+ K i)`) with `1 <= K <= 4096`
-# and loop-invariant `i64` `bound` (local symbol or `(len s)`), else `nil`.
-# local
-def xa_air_rt_s_match_add_cmp(c, env, assigned):
-    if (not (al_truthy(xa_air_rt_s_form_p(c, 3)) and
-        (al_eq(head(c), sym("<=")) or al_eq(head(c), sym("<"))) and
-        al_truthy(xa_air_rt_s_form_p(nth(1, c), 3)) and
-        al_eq(head(nth(1, c)), sym("+")))):
-        return None
-    else:
-        lhs = nth(1, c)
-        rhs = nth(2, c)
-        a = nth(1, lhs)
-        b = nth(2, lhs)
-        ik = (cons(a, b) if (symbolp(a) and
-            al_eq(xa_air_rt_s_binding(a, env), sym("i64")) and
-            numberp(b) and
-            (not f64p(b)) and
-            (b >= 1) and
-            (b <= 4096)) else (cons(b, a) if (symbolp(b) and
-            al_eq(xa_air_rt_s_binding(b, env), sym("i64")) and
-            numberp(a) and
-            (not f64p(a)) and
-            (a >= 1) and
-            (a <= 4096)) else None))
-        if (ik is None):
-            return None
-        else:
-            bat = (symbol_to_string(rhs) if (symbolp(rhs) and
-                al_eq(xa_air_rt_s_binding(rhs, env), sym("i64")) and
-                (not al_truthy(xa_air_rt_in_list_p(symbol_to_string(rhs), assigned)))) else ((
-                lambda e:
-                    (symbol_to_string(nth(1, tail(e))) if ((not (e is None)) and pairp(tail(e))) else None)
-            )(xa_sb_get(symbol_to_string(nth(1, rhs)), env)) if (al_truthy(xa_air_rt_s_form_p(rhs, 2)) and
-                al_eq(head(rhs), sym("len")) and
-                symbolp(nth(1, rhs))) else None))
-            if (bat is None):
-                return None
-            else:
-                return [head(ik), tail(ik), rhs, bat]
-
-# Rewrites `(<=|< (+ i K) bound)` to `(<=|< i (- bound K))` when `fs` proves neither `i + K` nor `bound - K` wraps.
-# local
-def xa_air_rt_s_rewrite_add_cmp(c, env, fs, assigned):
-    m = xa_air_rt_s_match_add_cmp(c, env, assigned)
-    if ((not (m is None)) and
-        al_truthy(xa_air_rt_s_room_p(fs, symbol_to_string(nth(0, m)), nth(1, m))) and
-        al_truthy(xa_air_rt_s_room_p(fs, nth(3, m), (0 - nth(1, m))))):
-        return [head(c), nth(0, m), [sym("-"), nth(2, m), nth(1, m)]]
-    else:
-        return c
-
 # Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
-def xa_air_rt_s_while_fix(x, env, base, cands, brk, assigned):
+def xa_air_rt_s_while_fix(x, env, base, cands, brk):
     head_2 = xa_air_rt_s_fact_add_all(base, cands)
-    c0 = xa_air_rt_s_rewrite_add_cmp(xa_air_rt_s_fold_and(nth(1, x), env, head_2), env, head_2, assigned)
-    c = xa_air_rt_s_expr(c0, sym("bool"), env, head_2)
+    c = xa_air_rt_s_expr(xa_air_rt_s_fold_and(nth(1, x), env, head_2), sym("bool"), env, head_2)
     r = xa_air_rt_s_stmts(tail(tail(x)), env, xa_air_rt_s_cond_facts(nth(1, x), True, env, head_2), None, None, None)
     kept = (cands if al_truthy(nth(2, r)) else xa_air_rt_s_provable(nth(1, r), cands, None))
     if (xa_list_len(kept) < xa_list_len(cands)):
-        return xa_air_rt_s_while_fix(x, env, base, kept, brk, assigned)
+        return xa_air_rt_s_while_fix(x, env, base, kept, brk)
     else:
         return [
             cons(sym("while"), cons(c, nth(0, r))),
@@ -2335,28 +2229,16 @@ def xa_air_rt_s_bl_bits_args(xs, pol, env, fs, acc):
     else:
         return xa_air_rt_s_bl_bits_args(tail(xs), pol, env, fs, cons(xa_air_rt_s_bl_bits(head(xs), pol, env, fs), acc))
 
-# Branch-free `(if c a b)` for eager `c`: handles `{0, 2^k}` on all leaves, and `{-1, 1}` / 3-way `(-1, 1, 0)` on module leaves.
+# Branch-free `(if c a b)` for integer literals a/b with one of them 0 and the other 1 or a power of two, when c is
+# eager (xa-air-rt-s-bl-cond-p); nil otherwise.
 def xa_air_rt_s_bl_if(c, a, b, env, fs):
-    if (not al_truthy(xa_air_rt_s_bl_cond_p(c, env))):
-        return None
-    elif ((not (xa_sb_get("xa-s-fns", env) is None)) and
-        al_equal(a, -1) and
-        al_truthy(xa_air_rt_s_form_p(c, 3)) and
-        al_eq(head(c), sym("<")) and
-        al_truthy(xa_air_rt_s_form_p(b, 4)) and
-        al_eq(head(b), sym("if")) and
-        al_equal(nth(2, b), 1) and
-        al_equal(nth(3, b), 0) and
-        al_truthy(xa_air_rt_s_form_p(nth(1, b), 3)) and
-        al_eq(head(nth(1, b)), sym(">")) and
-        al_equal(nth(1, c), nth(1, nth(1, b))) and
-        al_equal(nth(2, c), nth(2, nth(1, b)))):
-        return [sym("-"), xa_air_rt_s_bl_bits(nth(1, b), True, env, fs), xa_air_rt_s_bl_bits(c, True, env, fs)]
-    elif (not (al_truthy(xa_air_rt_s_i64_lit_p(a)) and
+    if (not (al_truthy(xa_air_rt_s_i64_lit_p(a)) and
         al_truthy(xa_air_rt_s_i64_lit_p(b)) and
-        (not al_num_eq(a, b)))):
+        (al_num_eq(a, 0) or al_num_eq(b, 0)) and
+        (not al_num_eq(a, b)) and
+        al_truthy(xa_air_rt_s_bl_cond_p(c, env)))):
         return None
-    elif (al_num_eq(a, 0) or al_num_eq(b, 0)):
+    else:
         pol = al_bool((not al_num_eq(a, 0)))
         bit = (a if al_truthy(pol) else b)
         k = xa_air_opt_u64_pow2_exp(xa_air_opt_u64_wrap(bit))
@@ -2366,11 +2248,6 @@ def xa_air_rt_s_bl_if(c, a, b, env, fs):
             return [sym("shl"), xa_air_rt_s_bl_bits(c, pol, env, fs), k]
         else:
             return None
-    elif ((not (xa_sb_get("xa-s-fns", env) is None)) and
-        ((al_num_eq(a, -1) and al_num_eq(b, 1)) or (al_num_eq(a, 1) and al_num_eq(b, -1)))):
-        return [sym("-"), [sym("shl"), xa_air_rt_s_bl_bits(c, al_bool(al_num_eq(a, 1)), env, fs), 1], 1]
-    else:
-        return None
 
 # Rewrites `(if c (return a))` followed by `(return b)`, for integer literals a/b, into `(return (if c a b))`, which
 # xa-air-rt-s-bl-if can then expand branch-free; other statement lists are returned unchanged.
@@ -2448,26 +2325,7 @@ def xa_air_rt_s_guard_count(stk, k):
             pairp(nth(1, f))) else sym("none"))))
         return xa_air_rt_s_guard_count(cons(head(f), cons(tail(f), tail(stk))), (k if al_eq(mode, sym("none")) else al_wrap((k + 1))))
 
-# True when `sym` is proven equal to any symbol in `xs` under bounds facts `fs`.
-# local
-def xa_air_rt_s_sym_eq_any_p(sym_2, xs, fs):
-    if (xs is None):
-        return None
-    elif al_truthy(xa_air_rt_s_sym_eq_p(sym_2, head(xs), fs)):
-        return True
-    else:
-        return xa_air_rt_s_sym_eq_any_p(sym_2, tail(xs), fs)
-
-# True when atom `nm` is already proven to lie in `[0, 2^62 - 1]` under `fs`.
-# local
-def xa_air_rt_s_len_in_range_p(fs, nm):
-    return (
-        xa_air_rt_s_prove(fs, nm, xa_air_rt_s_zero(), 4611686018427387903)
-        if al_truthy(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), nm, 0))
-        else None
-    )
-
-# Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove in `[0, 2^62 - 1]`.
+# Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove nonnegative.
 def xa_air_rt_s_loop_lens(syms, env, fs, acc):
     if (syms is None):
         return acc
@@ -2477,131 +2335,31 @@ def xa_air_rt_s_loop_lens(syms, env, fs, acc):
         return xa_air_rt_s_loop_lens(tail(syms), env, fs, (
             acc
             if ((ln is None) or
-                al_truthy(xa_air_rt_s_sym_eq_any_p(ln, acc, fs)) or
-                al_truthy(xa_air_rt_s_len_in_range_p(fs, symbol_to_string(ln))))
+                al_truthy(xa_air_rt_in_list_p(ln, acc)) or
+                al_truthy(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), symbol_to_string(ln), 0)))
             else cons(ln, acc)
         ))
 
-# Also appends loop-invariant `bound` symbol of `(<=|< (+ i K) bound)` to `lens` when not proven in `[0, 2^62 - 1]`.
-# local
-def xa_air_rt_s_add_cond_bound(c, env, fs, assigned, lens):
-    m = xa_air_rt_s_match_add_cmp(c, env, assigned)
-    if ((not (m is None)) and
-        symbolp(nth(2, m)) and
-        (not al_truthy(xa_air_rt_s_sym_eq_any_p(nth(2, m), lens, fs))) and
-        (not al_truthy(xa_air_rt_s_len_in_range_p(fs, nth(3, m))))):
-        return cons(nth(2, m), lens)
-    else:
-        return lens
-
-# Adds `0 <= s <= 2^62 - 1` (`4611686018427387903`) for every symbol in `lens` to `fs`.
+# Adds `len >= 0` for every length atom in lens to fs.
 def xa_air_rt_s_nonneg_lens(lens, fs):
     if (lens is None):
         return fs
     else:
-        nm = symbol_to_string(head(lens))
-        z = xa_air_rt_s_zero()
-        fs1 = xa_air_rt_s_fact_add(fs, z, nm, 0)
-        fs2 = xa_air_rt_s_fact_add(fs1, nm, z, 4611686018427387903)
-        return xa_air_rt_s_nonneg_lens(tail(lens), fs2)
+        return xa_air_rt_s_nonneg_lens(tail(lens), xa_air_rt_s_fact_add(fs, xa_air_rt_s_zero(), symbol_to_string(head(lens)), 0))
 
-# Folds a non-empty symbol list into nested routine-DSL bitwise `(or ...)` expressions.
-# local
-def xa_air_rt_s_or_syms(xs, acc):
-    if (xs is None):
-        return acc
-    else:
-        return xa_air_rt_s_or_syms(tail(xs), [sym("or"), acc, head(xs)])
-
-# Routine-DSL test that some symbol in `lens` lies outside `[0, 2^62 - 1]` (`(!= (shr (or l1 ...) 62) 0)`).
+# Routine-DSL test that some length in lens is negative (the slow copy's branch, so the fast copy falls through).
 def xa_air_rt_s_lens_test(lens):
-    return [sym("!="), [sym("shr"), xa_air_rt_s_or_syms(tail(lens), head(lens)), 62], 0]
-
-# True when `rhs` is `(+ v step)` or `(+ step v)` matching `k` (`k == 0` accepts any literal `1..4096`; `k > 0` requires exact `k`).
-# local
-def xa_air_rt_s_step_rhs_p(v, rhs, k):
-    return (
-        (
-            (
-                lambda c:
-                    (
-                        (
-                            ((al_bool((c >= 1)) and al_bool((c <= 4096))) if al_num_eq(k, 0) else al_equal(c, k))
-                            if (not f64p(c))
-                            else None
-                        )
-                        if numberp(c)
-                        else None
-                    )
-            )((nth(2, rhs) if al_eq(nth(1, rhs), v) else (nth(1, rhs) if al_eq(nth(2, rhs), v) else None)))
-            if al_eq(head(rhs), sym("+"))
-            else None
-        )
-        if al_truthy(xa_air_rt_s_form_p(rhs, 3))
-        else None
-    )
-
-# Worklist check: returns `t` when `v` has >= 1 `set!` in `stk` and every `set!` matches `xa-air-rt-s-step-rhs-p` with `k`.
-# local
-def xa_air_rt_s_step_walk(stk, v, k, seen):
-    if (stk is None):
-        return seen
-    elif (not pairp(head(stk))):
-        return xa_air_rt_s_step_walk(tail(stk), v, k, seen)
+    if (tail(lens) is None):
+        return [sym("<"), head(lens), 0]
     else:
-        f = head(stk)
-        if (al_eq(head(f), sym("set!")) and pairp(tail(f)) and al_eq(nth(1, f), v)):
-            if (al_truthy(xa_air_rt_s_form_p(f, 3)) and al_truthy(xa_air_rt_s_step_rhs_p(v, nth(2, f), k))):
-                return xa_air_rt_s_step_walk(tail(stk), v, k, True)
-            else:
-                return None
-        elif ((al_eq(head(f), sym("let")) or al_eq(head(f), sym("let*"))) and
-            pairp(tail(f)) and
-            al_truthy(xa_air_rt_s_binds_sym_p(nth(1, f), v))):
-            return None
-        else:
-            return xa_air_rt_s_step_walk(cons(head(f), cons(tail(f), tail(stk))), v, k, seen)
+        return cons(sym("or"), xa_air_rt_s_lens_test_loop(lens, None))
 
-# Collects relevant monotonically-incremented `i64` IVs in `assigned` not yet proven `>= 0` in `fs`.
-# local
-def xa_air_rt_s_mono_ivs(assigned, body, env, fs, acc):
-    if (assigned is None):
+# Collects `(< len 0)` for each length in lens.
+def xa_air_rt_s_lens_test_loop(lens, acc):
+    if (lens is None):
         return reverse(acc)
     else:
-        nm = head(assigned)
-        sym_2 = string_to_symbol(nm)
-        e = xa_sb_get(nm, env)
-        ok = (
-            (
-                (
-                    (
-                        xa_air_rt_s_step_walk(body, sym_2, 0, None)
-                        if (not al_truthy(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), nm, 0)))
-                        else None
-                    )
-                    if al_truthy(xa_air_rt_s_rel_p(nm, env))
-                    else None
-                )
-                if al_eq(tail(e), sym("i64"))
-                else None
-            )
-            if (not (e is None))
-            else None
-        )
-        return xa_air_rt_s_mono_ivs(tail(assigned), body, env, fs, (cons(sym_2, acc) if al_truthy(ok) else acc))
-
-# Adds `0 <= v` for each IV symbol in `ivs` to `fs`.
-# local
-def xa_air_rt_s_nonneg_ivs(ivs, fs):
-    if (ivs is None):
-        return fs
-    else:
-        return xa_air_rt_s_nonneg_ivs(tail(ivs), xa_air_rt_s_fact_add(fs, xa_air_rt_s_zero(), symbol_to_string(head(ivs)), 0))
-
-# Routine-DSL test that some IV in `ivs` is negative (`(< (or v1 ...) 0)`).
-# local
-def xa_air_rt_s_ivs_test(ivs):
-    return [sym("<"), xa_air_rt_s_or_syms(tail(ivs), head(ivs)), 0]
+        return xa_air_rt_s_lens_test_loop(tail(lens), cons([sym("<"), head(lens), 0], acc))
 
 # True when x is an integer literal or a symbol the loop never assigns (names in assigned).
 def xa_air_rt_s_inv_atom_p(x, assigned):
@@ -2807,14 +2565,10 @@ def xa_air_rt_s_unroll_body_ok_p(wl, v, lim: int):
                         sym("load-u16"),
                         sym("load-u32"),
                         sym("load-u64"),
-                        sym("put!"),
+                        sym("put-u8!"),
                         sym("put-u16!"),
                         sym("put-u32!"),
-                        sym("put-u64!"),
-                        sym("atomic-load-acq-u64"),
-                        sym("atomic-store-rel-u64!"),
-                        sym("atomic-xadd-u64!"),
-                        sym("atomic-cas-u64!")
+                        sym("put-u64!")
                     ]
                 )) and
                 pairp(tail(f)) and
@@ -2841,14 +2595,10 @@ def xa_air_rt_s_subst_keep_n(hd):
             sym("load-u16"),
             sym("load-u32"),
             sym("load-u64"),
-            sym("put!"),
+            sym("put-u8!"),
             sym("put-u16!"),
             sym("put-u32!"),
-            sym("put-u64!"),
-            sym("atomic-load-acq-u64"),
-            sym("atomic-store-rel-u64!"),
-            sym("atomic-xadd-u64!"),
-            sym("atomic-cas-u64!")
+            sym("put-u64!")
         ]
     )):
         return 2
@@ -2876,7 +2626,7 @@ def xa_air_rt_s_push_tagged_rev(rxs, rest):
     else:
         return xa_air_rt_s_push_tagged_rev(tail(rxs), cons(head(rxs), rest))
 
-# Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
+# Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
 # local
 def xa_air_rt_s_push_binds(binds, rest):
     return xa_air_rt_s_push_binds_rev(reverse(binds), cons(cons(sym("up"), xa_list_len(binds)), rest))
@@ -2889,10 +2639,7 @@ def xa_air_rt_s_push_binds_rev(rbs, rest):
     else:
         b = head(rbs)
         return xa_air_rt_s_push_binds_rev(tail(rbs), (
-            (
-                lambda n:
-                    xa_air_rt_s_push_form(b, (2 if (n >= 3) else 1), cons(cons(sym("up"), n), rest))
-            )(xa_list_len(b))
+            xa_air_rt_s_push_form(b, 1, cons(cons(sym("up"), xa_list_len(b)), rest))
             if (pairp(b) and pairp(tail(b)))
             else cons(cons(sym("lit"), b), rest)
         ))
@@ -2941,156 +2688,6 @@ def xa_air_rt_s_pop_n(vals, n: int, acc):
         return cons(acc, vals)
     else:
         return xa_air_rt_s_pop_n(tail(vals), al_wrap((n - 1)), cons(head(vals), acc))
-
-# Computes `f^n(u)` over GF(2) where `f(x) = (x >> 1) ^ (if (x & 1) == 1 then c else 0)` for non-negative `u, c`.
-# local
-def xa_air_rt_s_gf2_pow(u, c, n: int):
-    if (n <= 0):
-        return u
-    else:
-        odd = al_bool(al_num_eq((u % 2), 1))
-        h = al_div(u, 2)
-        return xa_air_rt_s_gf2_pow(((h ^ c) if al_truthy(odd) else h), c, al_wrap((n - 1)))
-
-# Builds the list of bit-masked GF(2) terms `(bit-and (sar (shl acc (63 - b)) 63) f^n(2^b))` for `b = 0..n-1`.
-# local
-def xa_air_rt_s_gf2_terms(acc, c, b: int, n: int, out):
-    if (b >= n):
-        return reverse(out)
-    else:
-        mb = xa_air_rt_s_gf2_pow(xa_air_opt_pow2_val(b, 1), c, n)
-        term = (
-            None
-            if al_num_eq(mb, 0)
-            else [sym("bit-and"), [sym("sar"), [sym("shl"), acc, al_wrap((63 - b))], 63], mb]
-        )
-        return xa_air_rt_s_gf2_terms(acc, c, al_wrap((b + 1)), n, (out if (term is None) else cons(term, out)))
-
-# Folds expression list `xs` into a left-associative `bit-xor` chain onto `acc`.
-# local
-def xa_air_rt_s_xor_chain(xs, acc):
-    if (xs is None):
-        return acc
-    else:
-        return xa_air_rt_s_xor_chain(tail(xs), [sym("bit-xor"), acc, head(xs)])
-
-# Splits `xs` into alternating even/odd lists `(evens . odds)` for low-register 2-accumulator XOR reduction.
-# local
-def xa_air_rt_s_split_eo(xs, ev, od):
-    if (xs is None):
-        return cons(reverse(ev), reverse(od))
-    elif (tail(xs) is None):
-        return cons(reverse(cons(head(xs), ev)), reverse(od))
-    else:
-        return xa_air_rt_s_split_eo(tail(tail(xs)), cons(head(xs), ev), cons(nth(1, xs), od))
-
-# Reduces `xs` into a 2-accumulator `bit-xor` tree (halves serial depth while keeping at most 2 live temps).
-# local
-def xa_air_rt_s_xor_tree(xs):
-    sp = xa_air_rt_s_split_eo(xs, None, None)
-    ev = head(sp)
-    od = tail(sp)
-    if (od is None):
-        return xa_air_rt_s_xor_chain(tail(ev), head(ev))
-    else:
-        return [
-            sym("bit-xor"),
-            xa_air_rt_s_xor_chain(tail(ev), head(ev)),
-            xa_air_rt_s_xor_chain(tail(od), head(od))
-        ]
-
-# True when `e` matches `(- 0 (bit-and acc 1))` or `(- 0 (bit-and 1 acc))`.
-# local
-def xa_air_rt_s_bit0_mask_p(e, acc):
-    return (
-        (
-            (
-                (
-                    (
-                        al_eq(head(nth(2, e)), sym("bit-and")) and
-                        (
-                            (al_eq(nth(1, nth(2, e)), acc) and al_equal(nth(2, nth(2, e)), 1)) or
-                            (al_equal(nth(1, nth(2, e)), 1) and al_eq(nth(2, nth(2, e)), acc))
-                        )
-                    )
-                    if al_truthy(xa_air_rt_s_form_p(nth(2, e), 3))
-                    else None
-                )
-                if al_equal(nth(1, e), 0)
-                else None
-            )
-            if al_eq(head(e), sym("-"))
-            else None
-        )
-        if al_truthy(xa_air_rt_s_form_p(e, 3))
-        else None
-    )
-
-# Matches `(bit-and C (- 0 (bit-and acc 1)))` (either operand order) for non-negative constant `C < 2^60`; returns `C` or `nil`.
-# local
-def xa_air_rt_s_lfsr_poly(e, acc):
-    if (not (al_truthy(xa_air_rt_s_form_p(e, 3)) and al_eq(head(e), sym("bit-and")))):
-        return None
-    else:
-        a = nth(1, e)
-        b = nth(2, e)
-        if (numberp(a) and
-            (not f64p(a)) and
-            (a >= 1) and
-            (a <= 1152921504606846975) and
-            al_truthy(xa_air_rt_s_bit0_mask_p(b, acc))):
-            return a
-        elif (numberp(b) and
-            (not f64p(b)) and
-            (b >= 1) and
-            (b <= 1152921504606846975) and
-            al_truthy(xa_air_rt_s_bit0_mask_p(a, acc))):
-            return b
-        else:
-            return None
-
-# Matches a 1-bit shift-xor LFSR/CRC step `(set! acc (bit-xor (shr acc 1) (bit-and C (- 0 (bit-and acc 1)))))`
-# (either `bit-xor` operand order) where `acc != v` and `1 <= C < 2^60`; returns `(acc . C)` or `nil`.
-# local
-def xa_air_rt_s_match_lfsr(prefix, v):
-    if ((prefix is None) or (not (tail(prefix) is None))):
-        return None
-    else:
-        s = head(prefix)
-        if (not (al_truthy(xa_air_rt_s_form_p(s, 3)) and
-            al_eq(head(s), sym("set!")) and
-            symbolp(nth(1, s)) and
-            (not al_eq(nth(1, s), v)) and
-            al_truthy(xa_air_rt_s_form_p(nth(2, s), 3)) and
-            al_eq(head(nth(2, s)), sym("bit-xor")))):
-            return None
-        else:
-            acc = nth(1, s)
-            x = nth(2, s)
-            a = nth(1, x)
-            b = nth(2, x)
-            sa = (
-                (al_eq(head(a), sym("shr")) and (al_eq(nth(1, a), acc) and al_equal(nth(2, a), 1)))
-                if al_truthy(xa_air_rt_s_form_p(a, 3))
-                else None
-            )
-            sb = (
-                (al_eq(head(b), sym("shr")) and (al_eq(nth(1, b), acc) and al_equal(nth(2, b), 1)))
-                if al_truthy(xa_air_rt_s_form_p(b, 3))
-                else None
-            )
-            poly = (xa_air_rt_s_lfsr_poly(b, acc) if al_truthy(sa) else (xa_air_rt_s_lfsr_poly(a, acc) if al_truthy(sb) else None))
-            if (poly is None):
-                return None
-            else:
-                return cons(acc, poly)
-
-# Builds a single parallel GF(2) `n`-bit (`2 <= n <= 8`) linear-composed LFSR/CRC step followed by `(set! v endv)`.
-# local
-def xa_air_rt_s_lfsr_unroll(acc, c, ntrips: int, v, endv):
-    terms = cons([sym("shr"), acc, ntrips], xa_air_rt_s_gf2_terms(acc, c, 0, ntrips, None))
-    step = [sym("set!"), acc, xa_air_rt_s_xor_tree(terms)]
-    return [step, [sym("set!"), v, endv]]
 
 # Builds the `N`-iteration unrolled statement list for `v = lo, lo+step, ..., lo+(n-1)*step` followed by `(set! v end)`.
 # local
@@ -3164,559 +2761,13 @@ def xa_air_rt_s_try_unroll_const(x, env, fs, brk):
                 (not al_truthy(xa_air_rt_in_list_p(vn, p_asgn))) and
                 (not al_truthy(xa_air_rt_s_mentions_p([nth(2, c)], xa_air_rt_s_assigned(body, None)))) and
                 al_truthy(xa_air_rt_s_unroll_body_ok_p(prefix, v, 80))):
-                lfsr = xa_air_rt_s_match_lfsr(prefix, v)
-                unrolled = (
-                    xa_air_rt_s_unroll_build(prefix, v, lo, step, ntrips, None)
-                    if (lfsr is None)
-                    else xa_air_rt_s_lfsr_unroll(head(lfsr), tail(lfsr), ntrips, v, endv)
-                )
+                unrolled = xa_air_rt_s_unroll_build(prefix, v, lo, step, ntrips, None)
                 r = xa_air_rt_s_stmts(unrolled, env, fs, brk, None, None)
                 return [cons(sym("progn"), nth(0, r)), nth(1, r), nth(2, r), nth(3, r)]
             else:
                 return None
 
-# True when expression worklist `stk` strictly evaluates a checked slice access at index `iv` with span >= `min-w`
-# (never descending into short-circuit/conditional `if`/`and`/`or` subexpressions).
-# local
-def xa_air_rt_s_expr_strict_hit_p(stk, iv, min_w, env):
-    if (stk is None):
-        return None
-    else:
-        e = head(stk)
-        rest = tail(stk)
-        sp = xa_air_rt_s_read_span(e, env)
-        if ((not (sp is None)) and al_eq(nth(1, sp), iv) and (nth(2, sp) >= min_w)):
-            return True
-        elif (not (sp is None)):
-            return xa_air_rt_s_expr_strict_hit_p(cons(nth(1, sp), rest), iv, min_w, env)
-        elif (pairp(e) and al_truthy(xa_air_proper_list_p(e))):
-            op = head(e)
-            n = xa_list_len(e)
-            if (al_num_eq(n, 2) and al_truthy(xa_air_rt_s_unop_p(op))):
-                return xa_air_rt_s_expr_strict_hit_p(cons(nth(1, e), rest), iv, min_w, env)
-            elif (al_num_eq(n, 3) and (al_truthy(xa_air_rt_s_binop_p(op)) or al_truthy(xa_air_rt_s_shift_p(op)))):
-                return xa_air_rt_s_expr_strict_hit_p(cons(nth(1, e), cons(nth(2, e), rest)), iv, min_w, env)
-            else:
-                return xa_air_rt_s_expr_strict_hit_p(rest, iv, min_w, env)
-        else:
-            return xa_air_rt_s_expr_strict_hit_p(rest, iv, min_w, env)
-
-# True when expression worklist `wl` has <= `lim` nodes and uses ONLY the strict positive allowlist of pure
-# side-effect-free Typed Alien-S operators (no calls, writes, MMIO, atomics, fences, or ISA intrinsics).
-# local
-def xa_air_rt_s_ro_small_p(wl, lim: int):
-    if (lim < 0):
-        return None
-    elif (wl is None):
-        return True
-    elif (not pairp(head(wl))):
-        return xa_air_rt_s_ro_small_p(tail(wl), al_wrap((lim - 1)))
-    else:
-        hd = head(head(wl))
-        if (symbolp(hd) and
-            al_truthy(xa_air_rt_in_list_p(
-                hd,
-                [
-                    sym("+"),
-                    sym("-"),
-                    sym("*"),
-                    sym("umulh"),
-                    sym("mulh"),
-                    sym("bit-and"),
-                    sym("bit-or"),
-                    sym("bit-xor"),
-                    sym("shl"),
-                    sym("shr"),
-                    sym("sar"),
-                    sym("ctz"),
-                    sym("clz"),
-                    sym("popcnt"),
-                    sym("popcnt-swar"),
-                    sym("bswap64"),
-                    sym("neg"),
-                    sym("bit-not"),
-                    sym("="),
-                    sym("!="),
-                    sym("<"),
-                    sym("<="),
-                    sym(">"),
-                    sym(">="),
-                    sym("u<"),
-                    sym("u<="),
-                    sym("u>"),
-                    sym("u>="),
-                    sym("and"),
-                    sym("or"),
-                    sym("not"),
-                    sym("if"),
-                    sym("len"),
-                    sym("at"),
-                    sym("at-unchecked"),
-                    sym("load-u16"),
-                    sym("load-u32"),
-                    sym("load-u64"),
-                    sym("field-get"),
-                    sym("sizeof"),
-                    sym("offsetof")
-                ]
-            ))):
-            return xa_air_rt_s_ro_small_p(xa_append_fast(tail(head(wl)), tail(wl)), al_wrap((lim - 1)))
-        else:
-            return None
-
-# True when every `(name ty init)` binding in `bs` does not shadow `iv` and has a pure `init` within `lim` nodes.
-# local
-def xa_air_rt_s_ro_binds_p(bs, iv, lim: int):
-    if (bs is None):
-        return True
-    elif (pairp(bs) and
-        al_truthy(xa_air_rt_s_form_p(head(bs), 3)) and
-        symbolp(head(head(bs))) and
-        (not al_eq(head(head(bs)), iv)) and
-        al_truthy(xa_air_rt_s_ro_small_p([nth(2, head(bs))], lim))):
-        return xa_air_rt_s_ro_binds_p(tail(bs), iv, lim)
-    else:
-        return None
-
-# Checks `let`/`let*` binding initializers strictly for a checked access at `iv` (`span >= min-w`), stopping
-# immediately if any initializer is not strictly pure or shadows `iv`. Returns `'hit`, `'stop`, or `'cont`.
-# local
-def xa_air_rt_s_binds_strict_hit(bs, iv, min_w, env):
-    if (not pairp(bs)):
-        return sym("cont")
-    elif (al_truthy(xa_air_rt_s_form_p(head(bs), 3)) and symbolp(head(head(bs)))):
-        init = nth(2, head(bs))
-        if (not al_truthy(xa_air_rt_s_ro_small_p([init], 64))):
-            return sym("stop")
-        elif al_truthy(xa_air_rt_s_expr_strict_hit_p([init], iv, min_w, env)):
-            return sym("hit")
-        elif al_eq(head(head(bs)), iv):
-            return sym("stop")
-        else:
-            return xa_air_rt_s_binds_strict_hit(tail(bs), iv, min_w, env)
-    else:
-        return sym("stop")
-
-# True when statement list `xs` unconditionally evaluates a checked slice access at `iv` (`span >= min-w`)
-# before any observable side effect (writes, calls, MMIO, atomics, ISA), control-flow branch/exit, or `iv` mutation.
-# local
-def xa_air_rt_s_strict_access_p(xs, iv, min_w, env):
-    if (not pairp(xs)):
-        return None
-    else:
-        s = head(xs)
-        if (not (pairp(s) and al_truthy(xa_air_proper_list_p(s)))):
-            return None
-        else:
-            op = head(s)
-            n = xa_list_len(s)
-            if ((al_eq(op, sym("let")) or al_eq(op, sym("let*"))) and (n >= 3)):
-                br = xa_air_rt_s_binds_strict_hit(nth(1, s), iv, min_w, env)
-                if al_eq(br, sym("hit")):
-                    return True
-                elif al_eq(br, sym("stop")):
-                    return None
-                else:
-                    return xa_air_rt_s_strict_access_p(tail(tail(s)), iv, min_w, env)
-            elif (al_eq(op, sym("set!")) and al_num_eq(n, 3)):
-                rhs = nth(2, s)
-                if (not al_truthy(xa_air_rt_s_ro_small_p([rhs], 64))):
-                    return None
-                elif al_truthy(xa_air_rt_s_expr_strict_hit_p([rhs], iv, min_w, env)):
-                    return True
-                elif al_eq(nth(1, s), iv):
-                    return None
-                else:
-                    return xa_air_rt_s_strict_access_p(tail(xs), iv, min_w, env)
-            elif (al_eq(op, sym("if")) and (al_num_eq(n, 3) or al_num_eq(n, 4))):
-                return (
-                    xa_air_rt_s_expr_strict_hit_p([nth(1, s)], iv, min_w, env)
-                    if al_truthy(xa_air_rt_s_ro_small_p([nth(1, s)], 64))
-                    else None
-                )
-            elif (al_eq(op, sym("return")) and al_num_eq(n, 2)):
-                return (
-                    xa_air_rt_s_expr_strict_hit_p([nth(1, s)], iv, min_w, env)
-                    if al_truthy(xa_air_rt_s_ro_small_p([nth(1, s)], 64))
-                    else None
-                )
-            elif (al_truthy(xa_air_rt_in_list_p(op, [sym("put!"), sym("put-u16!"), sym("put-u32!"), sym("put-u64!")])) and
-                al_num_eq(n, 4)):
-                w = (1 if al_eq(op, sym("put!")) else (2 if al_eq(op, sym("put-u16!")) else (4 if al_eq(op, sym("put-u32!")) else 8)))
-                return (
-                    (
-                        True
-                        if (al_eq(nth(2, s), iv) and (w >= min_w))
-                        else xa_air_rt_s_expr_strict_hit_p([nth(2, s), nth(3, s)], iv, min_w, env)
-                    )
-                    if al_truthy(xa_air_rt_s_ro_small_p([nth(2, s), nth(3, s)], 64))
-                    else None
-                )
-            elif al_eq(op, sym("progn")):
-                return xa_air_rt_s_strict_access_p(xa_append_fast(tail(s), tail(xs)), iv, min_w, env)
-            else:
-                return None
-
-# Shared 2x stride-`2*k` bottom-tested loop builder; returns `(cons inv2 bot2)` when zero guards remain, else `nil`.
-# local
-def xa_air_rt_s_u2_build(i_sym, k, b_form, b_atom, brk_step, env2, fs, assigned, depth):
-    k2 = al_wrap((k * 2))
-    step1 = xa_air_rt_s_subst_sym_stk(brk_step, i_sym, [sym("+"), i_sym, k])
-    u2_body = xa_append_fast(brk_step, xa_append_fast(step1, [[sym("set!"), i_sym, [sym("+"), i_sym, k2]]]))
-    x_u2 = cons(sym("while"), cons([sym("<="), i_sym, [sym("-"), b_form, k2]], u2_body))
-    fs_u2 = xa_air_rt_s_fact_add(fs, xa_air_rt_s_zero(), b_atom, (0 - k2))
-    r_u2 = xa_air_rt_s_while_fix(x_u2, env2, xa_air_rt_s_elim_all(fs_u2, assigned), xa_air_rt_s_loop_cands(assigned, fs_u2, assigned, None), None, assigned)
-    if (not al_num_eq(xa_air_rt_s_guard_count([head(r_u2)], 0), 0)):
-        return None
-    else:
-        inv2 = string_to_symbol(("xa-s-inv2-" + str(depth) + "-0"))
-        return cons(
-            inv2,
-            cons(
-                sym("while"),
-                cons(
-                    [sym("=="), 1, 1],
-                    append(tail(tail(head(r_u2))), [[sym("if"), [sym(">"), i_sym, inv2], [sym("break")]]])
-                )
-            )
-        )
-
-# True when statement `s` unconditionally exits via `return` or `break` (directly or as the tail of `let`/`let*`/`progn`).
-# local
-def xa_air_rt_s_exit_stmt_p(s):
-    if (not (pairp(s) and al_truthy(xa_air_proper_list_p(s)))):
-        return None
-    elif (al_eq(head(s), sym("return")) or al_eq(head(s), sym("break"))):
-        return True
-    elif ((al_eq(head(s), sym("let")) or al_eq(head(s), sym("let*"))) and (xa_list_len(s) >= 3)):
-        return xa_air_rt_s_exit_stmt_p(tail(xa_air_rt_s_split_last(tail(tail(s)), None)))
-    elif (al_eq(head(s), sym("progn")) and pairp(tail(s))):
-        return xa_air_rt_s_exit_stmt_p(tail(xa_air_rt_s_split_last(tail(s), None)))
-    else:
-        return None
-
-# Rewrites a read-only single-statement early-exit scan `body` ending literally in `(set! i (+ i k))` (or `(+ k i)`)
-# into `(cons direct-p rewritten-step)`, or `nil` when ineligible.
-# local
-def xa_air_rt_s_scan_to_break(body, i_sym, k):
-    sp = xa_air_rt_s_split_last(body, None)
-    prefix = head(sp)
-    last = tail(sp)
-    step_ok = (
-        (
-            (
-                (
-                    (
-                        al_eq(head(nth(2, last)), sym("+")) and
-                        (
-                            (al_eq(nth(1, nth(2, last)), i_sym) and al_equal(nth(2, nth(2, last)), k)) or
-                            (al_equal(nth(1, nth(2, last)), k) and al_eq(nth(2, nth(2, last)), i_sym))
-                        )
-                    )
-                    if al_truthy(xa_air_rt_s_form_p(nth(2, last), 3))
-                    else None
-                )
-                if al_eq(nth(1, last), i_sym)
-                else None
-            )
-            if al_eq(head(last), sym("set!"))
-            else None
-        )
-        if al_truthy(xa_air_rt_s_form_p(last, 3))
-        else None
-    )
-    if ((not al_truthy(step_ok)) or (prefix is None) or (not (tail(prefix) is None))):
-        return None
-    else:
-        s = head(prefix)
-        if (al_truthy(xa_air_rt_s_form_p(s, 3)) and
-            al_eq(head(s), sym("if")) and
-            al_truthy(xa_air_rt_s_exit_stmt_p(nth(2, s))) and
-            al_truthy(xa_air_rt_s_ro_small_p([nth(1, s)], 30))):
-            lit_ret = (
-                (xa_air_rt_s_i64_lit_p(nth(1, nth(2, s))) if al_eq(head(nth(2, s)), sym("return")) else None)
-                if al_truthy(xa_air_rt_s_form_p(nth(2, s), 2))
-                else None
-            )
-            return cons(lit_ret, [[sym("if"), nth(1, s), (nth(2, s) if al_truthy(lit_ret) else [sym("break")])]])
-        elif (pairp(s) and
-            (al_eq(head(s), sym("let*")) or al_eq(head(s), sym("let"))) and
-            al_num_eq(xa_list_len(s), 3) and
-            al_truthy(xa_air_rt_s_form_p(nth(2, s), 3)) and
-            al_eq(head(nth(2, s)), sym("if")) and
-            al_truthy(xa_air_rt_s_exit_stmt_p(nth(2, nth(2, s)))) and
-            al_truthy(xa_air_rt_s_ro_binds_p(nth(1, s), i_sym, 30)) and
-            al_truthy(xa_air_rt_s_ro_small_p([nth(1, nth(2, s))], 25))):
-            return cons(None, [[head(s), nth(1, s), [sym("if"), nth(1, nth(2, s)), [sym("break")]]]])
-        else:
-            return None
-
-# Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `body` is a small read-only early-exit scan
-# ending strictly in `(set! i (+ i k))` and `i` is the sole loop-mutated local, else `nil`.
-# local
-def xa_air_rt_s_try_unroll_2x(i_sym, k, b_form, b_exp, b_atom, body, env, env2, fs, assigned, depth, r1):
-    sb = (
-        xa_air_rt_s_scan_to_break(body, i_sym, k)
-        if ((not (xa_sb_get("xa-s-fns", env) is None)) and
-            al_equal(assigned, [symbol_to_string(i_sym)]) and
-            pairp(body) and
-            pairp(tail(body)))
-        else None
-    )
-    if (sb is None):
-        return None
-    else:
-        ub = xa_air_rt_s_u2_build(i_sym, k, b_form, b_atom, tail(sb), env2, fs, assigned, depth)
-        if (ub is None):
-            return None
-        else:
-            inv2 = head(ub)
-            bot2 = tail(ub)
-            k2 = al_wrap((k * 2))
-            inv1 = string_to_symbol(("xa-s-inv-" + str(depth) + "-0"))
-            wrap_e = ([sym("+"), b_exp, k] if al_num_eq((k & al_wrap((k - 1))), 0) else [sym("+"), i_sym, k])
-            r1_body = tail(tail(head(r1)))
-            tail1 = (
-                [sym("if"), [sym("<="), i_sym, inv1], cons(sym("progn"), r1_body)]
-                if al_truthy(head(sb))
-                else cons(sym("while"), cons([sym("<="), i_sym, inv1], r1_body))
-            )
-            u2_if = [sym("if"), [sym(">="), b_exp, k2], [sym("let"), [[inv2, sym("i64"), [sym("-"), inv1, k]]], bot2]]
-            return [
-                sym("if"),
-                [sym(">="), b_exp, k],
-                [
-                    sym("let"),
-                    [[inv1, sym("i64"), [sym("-"), b_exp, k]]],
-                    u2_if,
-                    tail1,
-                    [
-                        sym("if"),
-                        [sym("and"), [sym(">"), i_sym, inv1], [sym("<"), wrap_e, 0]],
-                        [sym("trap"), sym("bounds")]
-                    ]
-                ]
-            ]
-
-# Theorem 1: zero-slow-loop lowering for `(while (<= (+ i K) bound) body...)` when `i == 0` on entry, exact step `K`,
-# no `continue`, strict checked slice access of span >= `K` at `i`, and `fs + (K <= bound)` elides every guard.
-# local
-def xa_air_rt_s_try_zero_slow_add(x, env, env2, fs, assigned, depth, brk):
-    c = nth(1, x)
-    body = tail(tail(x))
-    if (not ((not (xa_sb_get("xa-s-fns", env) is None)) and
-        al_truthy(xa_air_rt_s_form_p(c, 3)) and
-        al_eq(head(c), sym("<=")) and
-        (not al_truthy(xa_air_rt_s_has_continue_p(body))))):
-        return None
-    else:
-        m = xa_air_rt_s_match_add_cmp(c, env, assigned)
-        if (m is None):
-            return None
-        else:
-            i_sym = nth(0, m)
-            k = nth(1, m)
-            b_form = nth(2, m)
-            b_atom = nth(3, m)
-            i_nm = symbol_to_string(i_sym)
-            z = xa_air_rt_s_zero()
-            if (not (al_truthy(xa_air_rt_s_prove(fs, z, i_nm, 0)) and
-                al_truthy(xa_air_rt_s_prove(fs, i_nm, z, 0)) and
-                al_truthy(xa_air_rt_s_step_walk(body, i_sym, k, None)) and
-                al_truthy(xa_air_rt_s_strict_access_p(body, i_sym, k, env)))):
-                return None
-            else:
-                fs_f = xa_air_rt_s_fact_add(fs, z, b_atom, (0 - k))
-                x_inv = cons(sym("while"), cons([sym("<="), i_sym, [sym("-"), b_form, k]], body))
-                cands = xa_air_rt_s_loop_cands(assigned, fs_f, assigned, None)
-                base = xa_air_rt_s_elim_all(fs_f, assigned)
-                r2 = xa_air_rt_s_while_fix(x_inv, env2, base, cands, brk, assigned)
-                if (not al_num_eq(xa_air_rt_s_guard_count([head(r2)], 0), 0)):
-                    return None
-                else:
-                    b_exp = xa_air_rt_s_expr(b_form, sym("i64"), env, fs)
-                    u2 = xa_air_rt_s_try_unroll_2x(i_sym, k, b_form, b_exp, b_atom, body, env, env2, fs, assigned, depth, r2)
-                    if (not (u2 is None)):
-                        return [u2, xa_air_rt_s_join(fs, nth(1, r2)), None, brk]
-                    else:
-                        inv_sym = string_to_symbol(("xa-s-inv-" + str(depth) + "-0"))
-                        pow2_p = al_bool(al_num_eq((k & al_wrap((k - 1))), 0))
-                        wrap_e = ([sym("+"), b_exp, k] if al_truthy(pow2_p) else [sym("+"), i_sym, k])
-                        exit_chk = [
-                            sym("if"),
-                            [sym(">"), i_sym, inv_sym],
-                            [sym("progn"), [sym("if"), [sym("<"), wrap_e, 0], [sym("trap"), sym("bounds")]], [sym("break")]]
-                        ]
-                        bot_loop = cons(sym("while"), cons([sym("=="), 1, 1], append(tail(tail(head(r2))), [exit_chk])))
-                        stmt = [
-                            sym("if"),
-                            [sym(">="), b_exp, k],
-                            [sym("let"), [[inv_sym, sym("i64"), [sym("-"), b_exp, k]]], bot_loop]
-                        ]
-                        return [stmt, xa_air_rt_s_join(fs, nth(1, r2)), None, brk]
-
-# Theorem 2: zero-slow-loop lowering for `(while (<|<= i bound) body...)` with single monotonic IV `i` not proven `>= 0`
-# on entry, no `continue`, strict checked slice access at `i`, and `fs + (0 <= i)` eliding every guard in `body`.
-# Emits `(if (<|<= i bound) (progn (if (< i 0) (trap bounds)) (while 1 fast-body (if (not-op i bound) (break)))))`.
-# local
-def xa_air_rt_s_try_zero_slow_iv(x, env, fs, ivs, r2, depth, assigned, brk):
-    c = nth(1, x)
-    body = tail(tail(x))
-    if (not ((not (xa_sb_get("xa-s-fns", env) is None)) and
-        pairp(ivs) and
-        (tail(ivs) is None) and
-        al_truthy(xa_air_rt_s_form_p(c, 3)) and
-        (al_eq(head(c), sym("<")) or al_eq(head(c), sym("<="))) and
-        al_eq(nth(1, c), head(ivs)) and
-        (not al_truthy(xa_air_rt_s_has_continue_p(body))) and
-        al_truthy(xa_air_rt_s_strict_access_p(body, head(ivs), 1, env)))):
-        return None
-    else:
-        i_sym = head(ivs)
-        b_exp = xa_air_rt_s_expr(nth(2, c), sym("i64"), env, fs)
-        c_exp = [head(c), i_sym, b_exp]
-        neg_c = [(sym(">=") if al_eq(head(c), sym("<")) else sym(">")), i_sym, b_exp]
-        bot_loop = cons(
-            sym("while"),
-            cons([sym("=="), 1, 1], append(tail(tail(head(r2))), [[sym("if"), neg_c, [sym("break")]]]))
-        )
-        stmt = [
-            sym("if"),
-            c_exp,
-            [sym("progn"), [sym("if"), [sym("<"), i_sym, 0], [sym("trap"), sym("bounds")]], bot_loop]
-        ]
-        return [stmt, xa_air_rt_s_join(xa_air_rt_s_cond_facts(c, None, env, fs), nth(1, r2)), None, brk]
-
-# Tries one versioning fact set `fs-cand` for loop `x`; returns `(list r-cand guard-count)`.
-# local
-def xa_air_rt_s_try_ver(x, env2, fs_cand, assigned, brk):
-    rc = xa_air_rt_s_while_fix(x, env2, xa_air_rt_s_elim_all(fs_cand, assigned), xa_air_rt_s_loop_cands(assigned, fs_cand, assigned, None), brk, assigned)
-    return [rc, xa_air_rt_s_guard_count([head(rc)], 0)]
-
-# Selects and emits the cleanest versioned loop (preferring zero-slow-loop, IV-only, lens-only, then combined) or `r1`.
-# local
-def xa_air_rt_s_while_version(x, env, env2, fs, assigned, depth, brk, r1, g1, lens, ivs):
-    zs_add = xa_air_rt_s_try_zero_slow_add(x, env, env2, fs, assigned, depth, brk)
-    if (not (zs_add is None)):
-        return zs_add
-    else:
-        try_iv = (
-            None
-            if (ivs is None)
-            else xa_air_rt_s_try_ver(x, env2, xa_air_rt_s_nonneg_ivs(ivs, fs), assigned, brk)
-        )
-        g_iv = (g1 if (try_iv is None) else nth(1, try_iv))
-        zs_iv = (
-            xa_air_rt_s_try_zero_slow_iv(x, env, fs, ivs, nth(0, try_iv), depth, assigned, brk)
-            if ((not (try_iv is None)) and al_num_eq(g_iv, 0))
-            else None
-        )
-        if (not (zs_iv is None)):
-            return zs_iv
-        else:
-            try_ln = (
-                None
-                if (al_num_eq(g_iv, 0) or (lens is None))
-                else xa_air_rt_s_try_ver(x, env2, xa_air_rt_s_nonneg_lens(lens, fs), assigned, brk)
-            )
-            g_ln = (g1 if (try_ln is None) else nth(1, try_ln))
-            try_b = (
-                None
-                if (al_num_eq(g_iv, 0) or al_num_eq(g_ln, 0) or (ivs is None) or (lens is None))
-                else xa_air_rt_s_try_ver(x, env2, xa_air_rt_s_nonneg_ivs(ivs, xa_air_rt_s_nonneg_lens(lens, fs)), assigned, brk)
-            )
-            g_b = (g1 if (try_b is None) else nth(1, try_b))
-            if ((not (try_iv is None)) and (g_iv < g1) and (g_iv <= g_ln) and (g_iv <= g_b)):
-                r2 = nth(0, try_iv)
-                return [
-                    [
-                        sym("if"),
-                        xa_air_rt_s_ivs_test(ivs),
-                        xa_air_rt_s_hoist_while(head(r1), assigned, depth),
-                        xa_air_rt_s_hoist_while(head(r2), assigned, depth)
-                    ],
-                    xa_air_rt_s_join(nth(1, r2), nth(1, r1)),
-                    None,
-                    brk
-                ]
-            elif ((not (try_ln is None)) and (g_ln < g1) and (g_ln <= g_b)):
-                r2 = nth(0, try_ln)
-                return [
-                    xa_air_rt_s_emit_versioned(lens, head(r1), head(r2), fs, depth, assigned),
-                    xa_air_rt_s_join(nth(1, r2), nth(1, r1)),
-                    None,
-                    brk
-                ]
-            elif ((not (try_b is None)) and (g_b < g1)):
-                r2 = nth(0, try_b)
-                return [
-                    [
-                        sym("if"),
-                        [sym("or"), xa_air_rt_s_lens_test(lens), xa_air_rt_s_ivs_test(ivs)],
-                        xa_air_rt_s_hoist_while(head(r1), assigned, depth),
-                        xa_air_rt_s_hoist_while(head(r2), assigned, depth)
-                    ],
-                    xa_air_rt_s_join(nth(1, r2), nth(1, r1)),
-                    None,
-                    brk
-                ]
-            else:
-                return [
-                    xa_air_rt_s_hoist_and_invert(head(r1), nth(1, x), env, fs, assigned, depth),
-                    nth(1, r1),
-                    nth(2, r1),
-                    nth(3, r1)
-                ]
-
-# 2x-unrolls an already-proven zero-guard counted stride-8 scan `(while (<|<= i bound) ... (set! i (+ i 8)))`
-# on module leaves using `inv2 = bound - 16` (`bound >= 16`, so `i + 16 <= bound` never wraps even at `INT64_MAX`).
-# local
-def xa_air_rt_s_try_unroll_2x_g0(x, env, env2, fs, assigned, depth, r1):
-    c = nth(1, x)
-    body = tail(tail(x))
-    sb = (
-        xa_air_rt_s_scan_to_break(body, nth(1, c), 8)
-        if ((not (xa_sb_get("xa-s-fns", env) is None)) and
-            (xa_sb_get("xa-s-nover", env) is None) and
-            al_truthy(xa_air_rt_s_form_p(c, 3)) and
-            (al_eq(head(c), sym("<")) or al_eq(head(c), sym("<="))) and
-            symbolp(nth(1, c)) and
-            symbolp(nth(2, c)) and
-            al_equal(assigned, [symbol_to_string(nth(1, c))]) and
-            (not al_truthy(xa_air_rt_in_list_p(symbol_to_string(nth(2, c)), assigned))) and
-            al_eq(xa_air_rt_s_binding(nth(1, c), env), sym("i64")) and
-            al_eq(xa_air_rt_s_binding(nth(2, c), env), sym("i64")) and
-            al_truthy(xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), symbol_to_string(nth(1, c)), 0)) and
-            (not al_truthy(xa_air_rt_s_has_continue_p(body))) and
-            pairp(body) and
-            pairp(tail(body)) and
-            al_truthy(xa_air_rt_s_step_walk(body, nth(1, c), 8, None)))
-        else None
-    )
-    if (sb is None):
-        return None
-    else:
-        i_sym = nth(1, c)
-        b_sym = nth(2, c)
-        ub = xa_air_rt_s_u2_build(i_sym, 8, b_sym, symbol_to_string(b_sym), tail(sb), env2, fs, assigned, depth)
-        if (ub is None):
-            return None
-        else:
-            return [
-                sym("progn"),
-                [
-                    sym("if"),
-                    [sym(">="), b_sym, 16],
-                    [
-                        sym("let"),
-                        [[head(ub), sym("i64"), [sym("-"), b_sym, 16]]],
-                        [sym("if"), [sym("<="), i_sym, head(ub)], tail(ub)]
-                    ]
-                ],
-                xa_air_rt_s_hoist_while(head(r1), assigned, depth)
-            ]
-
-# Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths/IVs.
+# Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths.
 def xa_air_rt_s_while(x, env, fs, brk):
     ur = xa_air_rt_s_try_unroll_const(x, env, fs, brk)
     if (not (ur is None)):
@@ -3726,33 +2777,37 @@ def xa_air_rt_s_while(x, env, fs, brk):
         d0 = xa_sb_get_val("xa-s-depth", env)
         depth = (0 if (d0 is None) else d0)
         env2 = xa_sb_put("xa-s-depth", al_wrap((depth + 1)), xa_sb_put("xa-s-nover", True, env))
-        r1 = xa_air_rt_s_while_fix(x, env2, xa_air_rt_s_elim_all(fs, assigned), xa_air_rt_s_loop_cands(assigned, fs, assigned, None), brk, assigned)
+        r1 = xa_air_rt_s_while_fix(x, env2, xa_air_rt_s_elim_all(fs, assigned), xa_air_rt_s_loop_cands(assigned, fs, assigned, None), brk)
         g1 = xa_air_rt_s_guard_count([head(r1)], 0)
-        u2g0 = (
-            xa_air_rt_s_try_unroll_2x_g0(x, env, env2, fs, assigned, depth, r1)
-            if al_num_eq(g1, 0)
-            else None
+        lens = (
+            None
+            if (al_num_eq(g1, 0) or (not (xa_sb_get("xa-s-nover", env) is None)))
+            else xa_air_rt_s_loop_lens(xa_air_rt_s_syms([x], None), env, fs, None)
         )
-        if (not (u2g0 is None)):
-            return [u2g0, nth(1, r1), nth(2, r1), nth(3, r1)]
+        if (lens is None):
+            return [
+                xa_air_rt_s_hoist_and_invert(head(r1), nth(1, x), env, fs, assigned, depth),
+                nth(1, r1),
+                nth(2, r1),
+                nth(3, r1)
+            ]
         else:
-            can_ver = (al_bool((g1 > 0)) and al_bool((xa_sb_get("xa-s-nover", env) is None)))
-            lens0 = (
-                xa_air_rt_s_loop_lens(xa_air_rt_s_syms([x], None), env, fs, None)
-                if al_truthy(can_ver)
-                else None
-            )
-            lens = (None if (lens0 is None) else xa_air_rt_s_add_cond_bound(nth(1, x), env, fs, assigned, lens0))
-            ivs = (xa_air_rt_s_mono_ivs(assigned, tail(tail(x)), env, fs, None) if al_truthy(can_ver) else None)
-            if ((lens is None) and (ivs is None)):
+            fs2 = xa_air_rt_s_nonneg_lens(lens, fs)
+            r2 = xa_air_rt_s_while_fix(x, env2, xa_air_rt_s_elim_all(fs2, assigned), xa_air_rt_s_loop_cands(assigned, fs2, assigned, None), brk)
+            if (xa_air_rt_s_guard_count([head(r2)], 0) < g1):
+                return [
+                    xa_air_rt_s_emit_versioned(lens, head(r1), head(r2), fs, depth, assigned),
+                    xa_air_rt_s_join(nth(1, r2), nth(1, r1)),
+                    None,
+                    brk
+                ]
+            else:
                 return [
                     xa_air_rt_s_hoist_and_invert(head(r1), nth(1, x), env, fs, assigned, depth),
                     nth(1, r1),
                     nth(2, r1),
                     nth(3, r1)
                 ]
-            else:
-                return xa_air_rt_s_while_version(x, env, env2, fs, assigned, depth, brk, r1, g1, lens, ivs)
 
 # Looks up a declared struct-layout descriptor `(size align field-map)` in env or fails with an error.
 def xa_air_rt_s_lookup_struct(sname, env):
@@ -4188,119 +3243,13 @@ def xa_air_rt_s_expand_mod(forms):
     syncs = xa_air_rt_s_check_dag(names, edges, {})
     return xa_air_rt_s_expand_defs(defs, stbl, ftbl, syncs, None)
 
-# Returns `(e . K)` (`0 <= K <= 2147483647`) matching signed upper-bound on `i64` local `e` (`hi-p` = `t`: `>`/`>=`; `nil`: `<=`/`<`).
-# local
-def xa_air_rt_s_urange_k(c, env, hi_p):
-    if (not al_truthy(xa_air_rt_s_form_p(c, 3))):
-        return None
-    else:
-        op = head(c)
-        a = nth(1, c)
-        b = nth(2, c)
-        s1 = (sym(">") if al_truthy(hi_p) else sym("<="))
-        s2 = (sym("<") if al_truthy(hi_p) else sym(">="))
-        w1 = (sym(">=") if al_truthy(hi_p) else sym("<"))
-        w2 = (sym("<=") if al_truthy(hi_p) else sym(">"))
-        p = (cons(a, b) if (al_eq(op, s1) or al_eq(op, w1)) else (cons(b, a) if (al_eq(op, s2) or al_eq(op, w2)) else None))
-        adj = (1 if (al_eq(op, w1) or al_eq(op, w2)) else 0)
-        if ((not (p is None)) and
-            symbolp(head(p)) and
-            numberp(tail(p)) and
-            (not f64p(tail(p))) and
-            (tail(p) >= adj) and
-            (tail(p) <= (2147483647 + adj)) and
-            al_eq(xa_air_rt_s_binding(head(p), env), sym("i64"))):
-            return cons(head(p), (tail(p) - adj))
-        else:
-            return None
-
-# Returns local `i64` symbol `e` when `c` is `(< e 0)`/`(> 0 e)` (`or-p` true) or `(>= e 0)`/`(<= 0 e)` (`or-p` nil).
-# local
-def xa_air_rt_s_zero_cmp_sym(c, env, or_p):
-    o1 = (sym("<") if al_truthy(or_p) else sym(">="))
-    o2 = (sym(">") if al_truthy(or_p) else sym("<="))
-    if (not al_truthy(xa_air_rt_s_form_p(c, 3))):
-        return None
-    else:
-        s = (nth(1, c) if (al_eq(head(c), o1) and al_equal(nth(2, c), 0)) else (nth(2, c) if (al_eq(head(c), o2) and al_equal(nth(1, c), 0)) else None))
-        if (symbolp(s) and al_eq(xa_air_rt_s_binding(s, env), sym("i64"))):
-            return s
-        else:
-            return None
-
-# Fuses adjacent 1-bit-differing `(!= e C1)`+`(!= e C2)` (`and`) or `(= e C1)`+`(= e C2)` (`or`) on `i64` local `e`.
-# local
-def xa_air_rt_s_fuse_1bit(c1, c2, env, or_p):
-    op = (sym("=") if al_truthy(or_p) else sym("!="))
-    if (al_truthy(xa_air_rt_s_form_p(c1, 3)) and
-        al_truthy(xa_air_rt_s_form_p(c2, 3)) and
-        al_eq(head(c1), op) and
-        al_eq(head(c2), op) and
-        symbolp(nth(1, c1)) and
-        al_eq(nth(1, c1), nth(1, c2)) and
-        al_eq(xa_air_rt_s_binding(nth(1, c1), env), sym("i64")) and
-        numberp(nth(2, c1)) and
-        (not f64p(nth(2, c1))) and
-        numberp(nth(2, c2)) and
-        (not f64p(nth(2, c2))) and
-        (nth(2, c1) >= 0) and
-        (nth(2, c1) <= 2147483647) and
-        (nth(2, c2) >= 0) and
-        (nth(2, c2) <= 2147483647)):
-        d = (nth(2, c1) ^ nth(2, c2))
-        if ((d > 0) and al_num_eq((d & al_wrap((d - 1))), 0)):
-            return [op, [sym("bit-and"), nth(1, c1), [sym("bit-not"), d]], (nth(2, c1) & nth(2, c2))]
-        else:
-            return None
-    else:
-        return None
-
-# Fuses adjacent signed zero+bound comparisons or 1-bit-differing constant equalities in `or`/`and`.
-# Bit-exact for all 64-bit signed `e` (including `INT64_MIN` and `-1`) when `0 <= K <= 2^31 - 1`.
-# local
-def xa_air_rt_s_fuse_urange(cs, env, or_p, acc):
-    join_op = (sym("or") if al_truthy(or_p) else sym("and"))
-    uop = (sym("u>") if al_truthy(or_p) else sym("u<="))
-    if (cs is None):
-        r = reverse(acc)
-        if (tail(r) is None):
-            return head(r)
-        else:
-            return cons(join_op, r)
-    elif (tail(cs) is None):
-        return xa_air_rt_s_fuse_urange(None, env, or_p, cons(head(cs), acc))
-    else:
-        c1 = head(cs)
-        c2 = head(tail(cs))
-        b1 = xa_air_rt_s_fuse_1bit(c1, c2, env, or_p)
-        s1 = (xa_air_rt_s_zero_cmp_sym(c1, env, or_p) if (b1 is None) else None)
-        p2 = (None if (s1 is None) else xa_air_rt_s_urange_k(c2, env, or_p))
-        s2 = (xa_air_rt_s_zero_cmp_sym(c2, env, or_p) if ((b1 is None) and (p2 is None)) else None)
-        p1 = (None if (s2 is None) else xa_air_rt_s_urange_k(c1, env, or_p))
-        if (not (b1 is None)):
-            return xa_air_rt_s_fuse_urange(tail(tail(cs)), env, or_p, cons(b1, acc))
-        elif ((not (s1 is None)) and (not (p2 is None)) and al_eq(s1, head(p2))):
-            return xa_air_rt_s_fuse_urange(tail(tail(cs)), env, or_p, cons([uop, s1, tail(p2)], acc))
-        elif ((not (s2 is None)) and (not (p1 is None)) and al_eq(s2, head(p1))):
-            return xa_air_rt_s_fuse_urange(tail(tail(cs)), env, or_p, cons([uop, s2, tail(p1)], acc))
-        else:
-            return xa_air_rt_s_fuse_urange(tail(cs), env, or_p, cons(c1, acc))
-
-# Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, fuses signed range checks on pure
-# `i64` locals into unsigned `(u> e K)` / `(u<= e K)`, and simplifies `(>=|< a (+ b 1))` when `b + 1` cannot overflow.
+# Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, and simplifies `(>= a (+ b 1))`
+# to `(> a b)` (and `(< a (+ b 1))` to `(<= a b)`) whenever `fs` proves `b` cannot overflow `b + 1`.
 def xa_air_rt_s_fold_cond(c, env, fs):
     if (pairp(c) and al_eq(head(c), sym("and")) and pairp(tail(c))):
-        c1 = xa_air_rt_s_fold_and(c, env, fs)
-        if (pairp(c1) and al_eq(head(c1), sym("and")) and pairp(tail(c1))):
-            return xa_air_rt_s_fuse_urange(tail(c1), env, None, None)
-        else:
-            return c1
+        return xa_air_rt_s_fold_and(c, env, fs)
     elif (pairp(c) and al_eq(head(c), sym("or")) and pairp(tail(c))):
-        c1 = xa_air_rt_s_fold_or_loop(tail(c), env, fs, None)
-        if (pairp(c1) and al_eq(head(c1), sym("or")) and pairp(tail(c1))):
-            return xa_air_rt_s_fuse_urange(tail(c1), env, True, None)
-        else:
-            return c1
+        return xa_air_rt_s_fold_or_loop(tail(c), env, fs, None)
     elif (al_truthy(xa_air_rt_s_form_p(c, 3)) and
         (al_eq(head(c), sym(">=")) or al_eq(head(c), sym("<"))) and
         al_truthy(xa_air_rt_s_form_p(nth(2, c), 3)) and
@@ -4410,13 +3359,17 @@ def xa_air_rt_s_sym_eq_p(a, b, fs):
         )
     )
 
-# Inverts a versioned fast loop `(while (<= v (- bound K)) body...)` into a single range guard plus bottom-tested loop
-# `(if (lens-test lens) slow (if (>= bound K) (let ((inv (- bound K))) (while 1 body... (if (> v inv) (break))))))`
-# whenever `v` is proven 0 on entry, `1 <= K <= 4096`, `bound` is invariant and non-wrapping for `bound - K`, and `body` has no `continue`.
+# Inverts a versioned single-length fast loop `(while (<= v (- len K)) body...)` into a single entry guard
+# `(if (< len K) (if (< len 0) slow) (let ((inv (- len K))) (while 1 body... (if (> v inv) (break)))))`
+# whenever `v` is proven 0 on entry, `1 <= K <= 4096`, and `body` has no `continue`. Otherwise returns nil.
 def xa_air_rt_s_try_invert_versioned(lens, slow_hoisted, fast_stmt, fs, depth, assigned):
-    if ((lens is None) or (not pairp(fast_stmt)) or (not al_eq(head(fast_stmt), sym("while")))):
+    if ((lens is None) or
+        (not (tail(lens) is None)) or
+        (not pairp(fast_stmt)) or
+        (not al_eq(head(fast_stmt), sym("while")))):
         return None
     else:
+        len_sym = head(lens)
         cond_e = nth(1, fast_stmt)
         body = tail(tail(fast_stmt))
         if (al_truthy(xa_air_rt_s_form_p(cond_e, 3)) and
@@ -4425,30 +3378,13 @@ def xa_air_rt_s_try_invert_versioned(lens, slow_hoisted, fast_stmt, fs, depth, a
             al_truthy(xa_air_rt_s_form_p(nth(2, cond_e), 3)) and
             al_eq(head(nth(2, cond_e)), sym("-")) and
             symbolp(nth(1, nth(2, cond_e))) and
+            al_truthy(xa_air_rt_s_sym_eq_p(nth(1, nth(2, cond_e)), len_sym, fs)) and
             (not al_truthy(xa_air_rt_in_list_p(symbol_to_string(nth(1, nth(2, cond_e))), assigned))) and
+            (not al_truthy(xa_air_rt_in_list_p(symbol_to_string(len_sym), assigned))) and
             al_truthy((
-                lambda k, bs:
-                    (
-                        (
-                            (
-                                (
-                                    al_or(
-                                        xa_air_rt_s_sym_eq_any_p(bs, lens, fs),
-                                        lambda: xa_air_rt_s_room_p(fs, symbol_to_string(bs), (0 - k))
-                                    )
-                                    if (k <= 4096)
-                                    else None
-                                )
-                                if (k >= 1)
-                                else None
-                            )
-                            if (not f64p(k))
-                            else None
-                        )
-                        if numberp(k)
-                        else None
-                    )
-            )(nth(2, nth(2, cond_e)), nth(1, nth(2, cond_e)))) and
+                lambda k:
+                    (numberp(k) and (al_bool((not f64p(k))) and (al_bool((k >= 1)) and al_bool((k <= 4096)))))
+            )(nth(2, nth(2, cond_e)))) and
             al_truthy((
                 lambda vn:
                     (
@@ -4459,7 +3395,6 @@ def xa_air_rt_s_try_invert_versioned(lens, slow_hoisted, fast_stmt, fs, depth, a
             )(symbol_to_string(nth(1, cond_e)))) and
             (not al_truthy(xa_air_rt_s_has_continue_p(body)))):
             v_sym = nth(1, cond_e)
-            bound_sym = nth(1, nth(2, cond_e))
             k = nth(2, nth(2, cond_e))
             inv_sym = string_to_symbol(("xa-s-inv-" + str(depth) + "-0"))
             bot_loop = cons(
@@ -4468,13 +3403,9 @@ def xa_air_rt_s_try_invert_versioned(lens, slow_hoisted, fast_stmt, fs, depth, a
             )
             return [
                 sym("if"),
-                xa_air_rt_s_lens_test(lens),
-                slow_hoisted,
-                [
-                    sym("if"),
-                    [sym(">="), bound_sym, k],
-                    [sym("let"), [[inv_sym, sym("i64"), [sym("-"), bound_sym, k]]], bot_loop]
-                ]
+                [sym("<"), len_sym, k],
+                [sym("if"), xa_air_rt_s_lens_test(lens), slow_hoisted],
+                [sym("let"), [[inv_sym, sym("i64"), [sym("-"), len_sym, k]]], bot_loop]
             ]
         else:
             return None

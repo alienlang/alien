@@ -2060,34 +2060,18 @@ function xafStSpliceLiterals(): unknown {
   );
 }
 
-/**
- * Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
- * and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
- */
+/** Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace. */
 // local
 /** @caps (!io !fs-ro !try) */
 function xafStIoErrors(): unknown {
   const [okDir, msgDir] = xafReadSourceSafe("/tmp");
   const [okMiss, msgMiss] = xafReadSourceSafe("/tmp/xaf_nonexistent_r440_probe.aln");
-  const sp120k = xafStRepeat(12000n, "          ", null);
-  const srcSp = ("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" + sp120k + "b))))\n");
-  const [okF, _chg, fmtSp] = xafFormatSource(srcSp, [true, true, true, true, null, null]);
   const ok = (
-    (okDir === null)
-      ? (
-        (stringFind(msgDir, "directory", 0n) >= 0n)
-          ? (
-            (okMiss === null)
-              ? (
-                (stringFind(msgMiss, "not found", 0n) >= 0n)
-                  ? (al_truthy(okF) ? al_bool((stringFind(fmtSp, "(let* ((a 1)", 0n) >= 0n)) : null)
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
+    al_bool((okDir === null)) &&
+    (
+      al_bool((stringFind(msgDir, "directory", 0n) >= 0n)) &&
+      (al_bool((okMiss === null)) && al_bool((stringFind(msgMiss, "not found", 0n) >= 0n)))
+    )
   );
   print(((al_truthy(ok) ? "  [PASS] " : "[FAIL] ") + "io-errors-clean-no-backtrace"));
   return ok;

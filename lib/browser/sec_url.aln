@@ -12,8 +12,7 @@
           SafeUrl make-safeurl safeurl-p safeurl-scheme-id safeurl-scheme safeurl-host safeurl-port
           safeurl-path safeurl-query safeurl-fragment safeurl-origin safeurl-canonical safeurl-homograph-warn
           sec-url-parse sec-url-resolve sec-url-check-subresource sec-url-check-redirect
-          sec-ip-blocked? sec-host-is-private? sec-punycode-decode-label sec-host-homograph?
-          u-i64->str)
+          sec-ip-blocked? sec-host-is-private? sec-punycode-decode-label sec-host-homograph?)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -49,23 +48,9 @@
   (def origin-same? ((a Origin) (b Origin)) -> bool
     (if (or (origin-opaque a) (origin-opaque b))
       nil
-      (and (fx= (origin-scheme-id a) (origin-scheme-id b))
+      (and (= (origin-scheme-id a) (origin-scheme-id b))
            (equal (origin-host a) (origin-host b))
-           (fx= (origin-port a) (origin-port b)))))
-
-  ;; Convert any i64 to decimal ASCII without invoking polymorphic `rt_b_str` / `rt_b_number_to_string`.
-  (def- i64-pos-digs! ((sb !strbuf) (u i64)) -> !strbuf
-    (let* ((q (fx/ u 10))
-           (r (fxmod u 10))
-           ((sb1 !strbuf) (if (fx> q 0) (i64-pos-digs! sb q) sb)))
-      (strbuf-push-byte! sb1 (fx+ 48 r))))
-
-  (def u-i64->str ((n i64)) -> str
-    (cond
-      ((fx= n 0) "0")
-      ((fx= n -1152921504606846976) "-1152921504606846976")
-      ((fx< n 0) (strbuf-to-str (i64-pos-digs! (strbuf-push-byte! (strbuf-new 24) 45) (fx- 0 n))))
-      (t (strbuf-to-str (i64-pos-digs! (strbuf-new 24) n)))))
+           (= (origin-port a) (origin-port b)))))
 
   ;; Serialize an Origin into canonical `scheme://host[:port]` form (omitting default ports 443/80).
   (def origin-to-str ((o Origin)) -> str
@@ -75,9 +60,9 @@
              (h (origin-host o))
              (p (origin-port o))
              (def-p (cond ((equal sc "https") 443) ((equal sc "http") 80) (t 0))))
-        (if (or (fx= p 0) (fx= p def-p))
+        (if (or (= p 0) (= p def-p))
           (cat sc "://" h)
-          (cat sc "://" h ":" (u-i64->str p))))))
+          (cat sc "://" h ":" (str p))))))
 
   ;; Validated, canonicalized URL value.
   (struct SafeUrl
@@ -155,12 +140,12 @@
   ;; Parse decimal non-negative integer in [lo, hi], returning -1 on malformed or out-of-range.
   (def- parse-dec-range ((s str) (i i64) (n i64) (acc i64) (lo i64) (hi i64)) -> i64
     (if (fx>= i n)
-      (if (and (fx>= acc lo) (fx<= acc hi)) acc -1)
+      (if (and (>= acc lo) (<= acc hi)) acc -1)
       (let ((b (byte s i)))
         (if (not (ascii-digit? b))
           -1
-          (let ((nxt (fx+ (fx* acc 10) (fx- b 48))))
-            (if (fx> nxt hi) -1 (parse-dec-range s (fx+ i 1) n nxt lo hi)))))))
+          (let ((nxt (+ (* acc 10) (fx- b 48))))
+            (if (> nxt hi) -1 (parse-dec-range s (fx+ i 1) n nxt lo hi)))))))
 
   ;; Check whether every byte in s is an ASCII decimal digit.
   (def- all-digits? ((s str) (i i64) (n i64)) -> bool
@@ -202,35 +187,29 @@
   ;; Parse strict canonical 4-octet decimal IPv4 (no leading zeros), returning (vec a b c d) or empty vec.
   (def- parse-strict-ipv4 ((host str)) -> (vec i64)
     (let ((ps (split-byte host 46)))
-      (if (not (fx= (len ps) 4))
+      (if (not (= (len ps) 4))
         (vec)
         (let* ((p0 (car ps)) (p1 (car (cdr ps))) (p2 (car (cdr (cdr ps)))) (p3 (car (cdr (cdr (cdr ps))))))
           (if (or (obfuscated-ipv4-part? p0) (obfuscated-ipv4-part? p1)
                   (obfuscated-ipv4-part? p2) (obfuscated-ipv4-part? p3)
-                  (fx= (len p0) 0) (fx= (len p1) 0) (fx= (len p2) 0) (fx= (len p3) 0))
+                  (= (len p0) 0) (= (len p1) 0) (= (len p2) 0) (= (len p3) 0))
             (vec)
             (let ((a (parse-dec-range p0 0 (len p0) 0 0 255))
                   (b (parse-dec-range p1 0 (len p1) 0 0 255))
                   (c (parse-dec-range p2 0 (len p2) 0 0 255))
                   (d (parse-dec-range p3 0 (len p3) 0 0 255)))
-              (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0)) (vec) (vec a b c d))))))))
+              (if (or (< a 0) (< b 0) (< c 0) (< d 0)) (vec) (vec a b c d))))))))
 
-  ;; Check if canonical 4-octet IPv4 belongs to loopback, private, link-local, CGNAT, cloud-metadata, or IANA special-purpose space.
-  (def- ipv4-private? ((a i64) (b i64) (c i64) (d i64)) -> bool
-    (or (fx= a 0)
-        (fx= a 10)
-        (fx= a 127)
-        (and (fx= a 100) (fx>= b 64) (fx<= b 127))
-        (and (fx= a 168) (fx= b 63) (fx= c 129) (fx= d 16))
-        (and (fx= a 169) (fx= b 254))
-        (and (fx= a 172) (fx>= b 16) (fx<= b 31))
-        (and (fx= a 192) (fx= b 0) (or (fx= c 0) (fx= c 2)))
-        (and (fx= a 192) (fx= b 88) (fx= c 99))
-        (and (fx= a 192) (fx= b 168))
-        (and (fx= a 198) (or (fx= b 18) (fx= b 19)))
-        (and (fx= a 198) (fx= b 51) (fx= c 100))
-        (and (fx= a 203) (fx= b 0) (fx= c 113))
-        (fx>= a 224)))
+  ;; Check if canonical 4-octet IPv4 belongs to loopback, private, link-local, CGNAT, or unspecified space.
+  (def- ipv4-private? ((a i64) (b i64)) -> bool
+    (or (= a 0)
+        (= a 10)
+        (= a 127)
+        (and (= a 100) (>= b 64) (<= b 127))
+        (and (= a 169) (= b 254))
+        (and (= a 172) (>= b 16) (<= b 31))
+        (and (= a 192) (= b 168))
+        (>= a 224)))
 
   ;; Parse a single 1..4 hex digit IPv6 group into 0..65535, or -1 if invalid.
   (def- parse-hex16 ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -242,28 +221,28 @@
                   ((and (fx>= b 65) (fx<= b 70)) (fx+ (fx- b 65) 10))
                   ((and (fx>= b 97) (fx<= b 102)) (fx+ (fx- b 97) 10))
                   (t -1))))
-        (if (fx< d 0) -1 (parse-hex16 s (fx+ i 1) n (fx+ (fx* acc 16) d))))))
+        (if (< d 0) -1 (parse-hex16 s (fx+ i 1) n (+ (* acc 16) d))))))
 
   (def- parse-v6-groups ((ps (list str)) (acc (list i64))) -> (res/Result (list i64) str)
     (if (null ps)
       (res/Ok (reverse acc))
       (let* ((p (car ps)) (pn (len p)))
-        (if (or (fx= pn 0) (fx> pn 4))
+        (if (or (= pn 0) (> pn 4))
           (res/Err "ERR_INVALID_HOST: bad IPv6 group")
           (let ((v (parse-hex16 p 0 pn 0)))
-            (if (fx< v 0) (res/Err "ERR_INVALID_HOST: non-hex IPv6 group")
+            (if (< v 0) (res/Err "ERR_INVALID_HOST: non-hex IPv6 group")
               (parse-v6-groups (cdr ps) (cons v acc))))))))
 
   ;; Parse optional embedded trailing IPv4 in IPv6 (e.g. ::ffff:127.0.0.1) into 2 hextets.
   (def- expand-v6-side ((s str)) -> (res/Result (list i64) str)
-    (if (fx= (len s) 0)
+    (if (= (len s) 0)
       (res/Ok nil)
       (let* ((ps (split-byte s 58))
              (rev (reverse ps))
              (last (car rev)))
-        (if (fx>= (find-byte last 0 (len last) 46) 0)
+        (if (>= (find-byte last 0 (len last) 46) 0)
           (let ((v4 (parse-strict-ipv4 last)))
-            (if (not (fx= (len v4) 4))
+            (if (not (= (len v4) 4))
               (res/Err "ERR_INVALID_HOST: invalid embedded IPv4 in IPv6")
               (match (parse-v6-groups (reverse (cdr rev)) nil)
                 ((res/Err e) (res/Err e))
@@ -274,37 +253,37 @@
           (parse-v6-groups ps nil)))))
 
   (def- zeros-list ((n i64) (acc (list i64))) -> (list i64)
-    (if (fx<= n 0) acc (zeros-list (fx- n 1) (cons 0 acc))))
+    (if (<= n 0) acc (zeros-list (- n 1) (cons 0 acc))))
 
   (def- find-dcolon ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((fx> (fx+ i 2) n) -1)
-      ((and (fx= (byte s i) 58) (fx= (byte s (fx+ i 1)) 58)) i)
-      (t (find-dcolon s (fx+ i 1) n))))
+      ((> (+ i 2) n) -1)
+      ((and (= (byte s i) 58) (= (byte s (+ i 1)) 58)) i)
+      (t (find-dcolon s (+ i 1) n))))
 
   ;; Strict RFC 4291 IPv6 parser expanding into 8 u16 hextets (rejects zone '%', >1 '::', wrong counts).
   (def- parse-strict-ipv6 ((raw str)) -> (res/Result (vec i64) str)
     (let ((n (len raw)))
-      (if (or (fx= n 0) (fx>= (find-byte raw 0 n 37) 0))
+      (if (or (= n 0) (>= (find-byte raw 0 n 37) 0))
         (res/Err "ERR_INVALID_HOST: empty IPv6 or zone ID rejected")
         (let ((dc (find-dcolon raw 0 n)))
           (cond
-            ((fx< dc 0)
+            ((< dc 0)
              (match (expand-v6-side raw)
                ((res/Err e) (res/Err e))
-               ((res/Ok gs) (if (fx= (len gs) 8) (res/Ok (apply vec gs)) (res/Err "ERR_INVALID_HOST: IPv6 needs 8 groups")))))
-            ((fx>= (find-dcolon raw (fx+ dc 2) n) 0)
+               ((res/Ok gs) (if (= (len gs) 8) (res/Ok (apply vec gs)) (res/Err "ERR_INVALID_HOST: IPv6 needs 8 groups")))))
+            ((>= (find-dcolon raw (+ dc 2) n) 0)
              (res/Err "ERR_INVALID_HOST: multiple :: in IPv6"))
             (t
              (let ((lhs-s (sub raw 0 dc)))
-               (match (if (fx= (len lhs-s) 0) (res/Ok nil) (parse-v6-groups (split-byte lhs-s 58) nil))
+               (match (if (= (len lhs-s) 0) (res/Ok nil) (parse-v6-groups (split-byte lhs-s 58) nil))
                  ((res/Err e) (res/Err e))
                  ((res/Ok lhs)
-                  (match (expand-v6-side (sub raw (fx+ dc 2) n))
+                  (match (expand-v6-side (sub raw (+ dc 2) n))
                     ((res/Err e) (res/Err e))
                     ((res/Ok rhs)
-                     (let ((miss (fx- 8 (fx+ (len lhs) (len rhs)))))
-                       (if (fx< miss 1)
+                     (let ((miss (- 8 (+ (len lhs) (len rhs)))))
+                       (if (< miss 1)
                          (res/Err "ERR_INVALID_HOST: too many IPv6 groups")
                          (res/Ok (apply vec (append lhs (append (zeros-list miss nil) rhs)))))))))))))))))
 
@@ -320,22 +299,22 @@
            (h5 (at v 5))
            (h6 (at v 6))
            (h7 (at v 7))
-           (all-zero-05 (and (fx= h0 0) (fx= h1 0) (fx= h2 0) (fx= h3 0) (fx= h4 0) (fx= h5 0))))
+           (all-zero-05 (and (= h0 0) (= h1 0) (= h2 0) (= h3 0) (= h4 0) (= h5 0))))
       (cond
-        ((and all-zero-05 (fx= h6 0) (or (fx= h7 0) (fx= h7 1))) t)
-        ((and (fx= h0 0) (fx= h1 0) (fx= h2 0) (fx= h3 0) (fx= h4 0) (fx= h5 65535))
-         (ipv4-private? (fxshr h6 8) (fxand h6 255) (fxshr h7 8) (fxand h7 255)))
-        (all-zero-05 (ipv4-private? (fxshr h6 8) (fxand h6 255) (fxshr h7 8) (fxand h7 255)))
-        ((and (fx= h0 100) (fx= h1 65435) (fx= h2 0) (fx= h3 0) (fx= h4 0) (fx= h5 0))
-         (ipv4-private? (fxshr h6 8) (fxand h6 255) (fxshr h7 8) (fxand h7 255)))
-        ((fx= h0 8194) (ipv4-private? (fxshr h1 8) (fxand h1 255) (fxshr h2 8) (fxand h2 255)))
-        ((and (fx= h0 256) (fx= h1 0) (fx= h2 0) (fx= h3 0)) t)
-        ((and (fx= h0 8193) (or (fx= h1 0) (fx= h1 3512) (and (fx= h1 2) (fx= h2 0)))) t)
-        ((fx< h0 256) t)
-        ((fx= (fxand h0 65024) 64512) t)
-        ((fx= (fxand h0 65472) 65152) t)
-        ((fx= (fxand h0 65472) 65216) t)
-        ((fx= (fxand h0 65280) 65280) t)
+        ((and all-zero-05 (= h6 0) (or (= h7 0) (= h7 1))) t)
+        ((and (= h0 0) (= h1 0) (= h2 0) (= h3 0) (= h4 0) (= h5 65535))
+         (ipv4-private? (fxshr h6 8) (fxand h6 255)))
+        (all-zero-05 (ipv4-private? (fxshr h6 8) (fxand h6 255)))
+        ((and (= h0 100) (= h1 65435) (= h2 0) (= h3 0) (= h4 0) (= h5 0))
+         (ipv4-private? (fxshr h6 8) (fxand h6 255)))
+        ((= h0 8194) (ipv4-private? (fxshr h1 8) (fxand h1 255)))
+        ((and (= h0 256) (= h1 0) (= h2 0) (= h3 0)) t)
+        ((and (= h0 8193) (or (= h1 0) (= h1 3512) (and (= h1 2) (= h2 0)))) t)
+        ((< h0 256) t)
+        ((= (fxand h0 65024) 64512) t)
+        ((= (fxand h0 65472) 65152) t)
+        ((= (fxand h0 65472) 65216) t)
+        ((= (fxand h0 65280) 65280) t)
         (t nil))))
 
   ;; Strip optional single trailing DNS root dot; returns "" on multiple trailing dots so callers fail closed.
@@ -351,33 +330,33 @@
   (def sec-ip-blocked? ((host str)) -> bool
     (let* ((h0 (bytes-ascii-downcase host))
            (n (len h0))
-           (h1 (if (and (fx>= n 2) (fx= (byte h0 0) 91) (fx= (byte h0 (fx- n 1)) 93))
-                 (sub h0 1 (fx- n 1))
+           (h1 (if (and (>= n 2) (= (byte h0 0) 91) (= (byte h0 (- n 1)) 93))
+                 (sub h0 1 (- n 1))
                  h0))
-           (h (if (fx>= (find-byte h1 0 (len h1) 58) 0) h1 (strip-one-dot h1))))
+           (h (if (>= (find-byte h1 0 (len h1) 58) 0) h1 (strip-one-dot h1))))
       (cond
-        ((fx= (len h) 0) t)
+        ((= (len h) 0) t)
         ((or (equal h "localhost") (equal h "localhost.localdomain")
              (equal h "ip6-localhost") (equal h "ip6-loopback")) t)
-        ((fx>= (find-byte h 0 (len h) 58) 0)
+        ((>= (find-byte h 0 (len h) 58) 0)
          (match (parse-strict-ipv6 h)
            ((res/Err _) t)
            ((res/Ok v6) (ipv6-hextets-blocked? v6))))
         (t
          (let ((v4 (parse-strict-ipv4 h)))
-           (if (fx= (len v4) 4)
-             (ipv4-private? (at v4 0) (at v4 1) (at v4 2) (at v4 3))
+           (if (= (len v4) 4)
+             (ipv4-private? (at v4 0) (at v4 1))
              (let ((ps (split-byte h 46)))
                (if (parts-numeric-like? ps) t nil))))))))
 
   ;; Alias for host-level SSRF/private check (blocks localhost, *.localhost, numeric IPv4, private/link-local IPs, with or without trailing dot).
   (def sec-host-is-private? ((host str)) -> bool
     (let* ((h0 (bytes-ascii-downcase host))
-           (h (if (fx>= (find-byte h0 0 (len h0) 58) 0) h0 (strip-one-dot h0)))
+           (h (if (>= (find-byte h0 0 (len h0) 58) 0) h0 (strip-one-dot h0)))
            (n (len h)))
       (cond
         ((sec-ip-blocked? h) t)
-        ((and (fx>= n 10) (equal (sub h (fx- n 10) n) ".localhost")) t)
+        ((and (>= n 10) (equal (sub h (- n 10) n) ".localhost")) t)
         (t nil))))
 
   ;; RFC 3492 Punycode basic-digit decode (a-z -> 0..25, 0-9 -> 26..35, else -1).
@@ -390,62 +369,62 @@
 
   ;; RFC 3492 bias adaptation loop.
   (def- puny-adapt-loop ((d i64) (k i64)) -> i64
-    (if (fx> d 455)
-      (puny-adapt-loop (fx/ d 35) (fx+ k 36))
-      (fx+ k (fx/ (fx* 36 d) (fx+ d 38)))))
+    (if (> d 455)
+      (puny-adapt-loop (/ d 35) (+ k 36))
+      (+ k (/ (* 36 d) (+ d 38)))))
 
   ;; RFC 3492 bias adaptation.
   (def- puny-adapt ((delta0 i64) (numpoints i64) (first-time bool)) -> i64
-    (let* ((d1 (if first-time (fx/ delta0 700) (fx/ delta0 2)))
-           (d2 (fx+ d1 (fx/ d1 numpoints))))
+    (let* ((d1 (if first-time (/ delta0 700) (/ delta0 2)))
+           (d2 (+ d1 (/ d1 numpoints))))
       (puny-adapt-loop d2 0)))
 
   ;; Insert code point cp at position idx in a list of i64 code points.
   (def- list-insert-at ((xs (list i64)) (idx i64) (cp i64)) -> (list i64)
-    (if (or (fx<= idx 0) (null xs))
+    (if (or (<= idx 0) (null xs))
       (cons cp xs)
-      (cons (car xs) (list-insert-at (cdr xs) (fx- idx 1) cp))))
+      (cons (car xs) (list-insert-at (cdr xs) (- idx 1) cp))))
 
   ;; Find last index of '-' (45) in string, or -1.
   (def- find-last-dash ((s str) (i i64)) -> i64
     (cond
-      ((fx< i 0) -1)
-      ((fx= (byte s i) 45) i)
-      (t (find-last-dash s (fx- i 1)))))
+      ((< i 0) -1)
+      ((= (byte s i) 45) i)
+      (t (find-last-dash s (- i 1)))))
 
   ;; Collect ASCII basic code points before the delimiter dash.
   (def- puny-basic-cps ((s str) (i i64) (end i64) (acc (list i64))) -> (res/Result (list i64) str)
-    (if (fx>= i end)
+    (if (>= i end)
       (res/Ok (reverse acc))
       (let ((b (byte s i)))
-        (if (fx>= b 128)
+        (if (>= b 128)
           (res/Err "ERR_INVALID_HOST: non-ASCII in punycode")
-          (puny-basic-cps s (fx+ i 1) end (cons b acc))))))
+          (puny-basic-cps s (+ i 1) end (cons b acc))))))
 
   ;; Decode one variable-length Punycode delta starting at index pos.
   (def- puny-read-delta ((s str) (pos i64) (nlen i64) (bias i64) (i0 i64) (w i64) (k i64)) -> (res/Result (pair i64 i64) str)
-    (if (fx>= pos nlen)
+    (if (>= pos nlen)
       (res/Err "ERR_INVALID_HOST: truncated punycode")
       (let ((d (puny-digit (byte s pos))))
         (cond
-          ((fx< d 0) (res/Err "ERR_INVALID_HOST: invalid punycode digit"))
-          ((or (fx> w 1000000000) (fx> d (fx/ (fx- 1000000000 i0) (if (fx= w 0) 1 w))))
+          ((< d 0) (res/Err "ERR_INVALID_HOST: invalid punycode digit"))
+          ((or (> w 1000000000) (> d (/ (- 1000000000 i0) (if (= w 0) 1 w))))
            (res/Err "ERR_INVALID_HOST: punycode overflow"))
           (t
-           (let* ((i1 (fx+ i0 (fx* d w)))
-                  (t-val (cond ((fx<= k bias) 1) ((fx>= k (fx+ bias 26)) 26) (t (fx- k bias)))))
+           (let* ((i1 (+ i0 (* d w)))
+                  (t-val (cond ((<= k bias) 1) ((>= k (+ bias 26)) 26) (t (- k bias)))))
              (cond
-               ((fx< d t-val) (res/Ok (cons i1 (fx+ pos 1))))
-               ((fx> w (fx/ 1000000000 (fx- 36 t-val)))
+               ((< d t-val) (res/Ok (cons i1 (+ pos 1))))
+               ((> w (/ 1000000000 (- 36 t-val)))
                 (res/Err "ERR_INVALID_HOST: punycode weight overflow"))
                (t
-                (puny-read-delta s (fx+ pos 1) nlen bias i1 (fx* w (fx- 36 t-val)) (fx+ k 36))))))))))
+                (puny-read-delta s (+ pos 1) nlen bias i1 (* w (- 36 t-val)) (+ k 36))))))))))
 
   ;; Decode remaining Punycode insertions after basic code points.
   (def- puny-loop ((s str) (pos i64) (nlen i64) (cp i64) (idx i64) (bias i64) (out (list i64)) (out-len i64)) -> (res/Result (list i64) str)
     (cond
-      ((fx>= pos nlen) (res/Ok out))
-      ((fx> out-len 63) (res/Err "ERR_INVALID_HOST: punycode label too long"))
+      ((>= pos nlen) (res/Ok out))
+      ((> out-len 63) (res/Err "ERR_INVALID_HOST: punycode label too long"))
       (t
        (match (puny-read-delta s pos nlen bias idx 1 36)
          ((res/Err e) (res/Err e))
@@ -453,25 +432,25 @@
           (let* ((i1 (car pr))
                  (nxt-pos (cdr pr))
                  (old-i idx)
-                 (new-len (fx+ out-len 1))
-                 (new-bias (puny-adapt (fx- i1 old-i) new-len (fx= old-i 0)))
-                 (new-cp (fx+ cp (fx/ i1 new-len)))
-                 (ins-idx (fxmod i1 new-len)))
-            (if (or (fx> new-cp 1114111) (and (fx>= new-cp 55296) (fx<= new-cp 57343)))
+                 (new-len (+ out-len 1))
+                 (new-bias (puny-adapt (- i1 old-i) new-len (= old-i 0)))
+                 (new-cp (+ cp (/ i1 new-len)))
+                 (ins-idx (mod i1 new-len)))
+            (if (or (> new-cp 1114111) (and (>= new-cp 55296) (<= new-cp 57343)))
               (res/Err "ERR_INVALID_HOST: invalid punycode scalar")
-              (puny-loop s nxt-pos nlen new-cp (fx+ ins-idx 1) new-bias
+              (puny-loop s nxt-pos nlen new-cp (+ ins-idx 1) new-bias
                          (list-insert-at out ins-idx new-cp) new-len))))))))
 
   ;; Decode an `xn--` Punycode label into Unicode code points (RFC 3492 validation).
   (def sec-punycode-decode-label ((label str)) -> (res/Result (list i64) str)
     (let ((n (len label)))
-      (if (or (fx< n 5) (fx> n 63) (not (equal (bytes-ascii-downcase (sub label 0 4)) "xn--")))
+      (if (or (< n 5) (> n 63) (not (equal (bytes-ascii-downcase (sub label 0 4)) "xn--")))
         (res/Err "ERR_INVALID_HOST: malformed xn-- label")
         (let* ((body (sub label 4 n))
                (bn (len body))
-               (dash (find-last-dash body (fx- bn 1)))
-               (basic-end (if (fx< dash 0) 0 dash))
-               (start (if (fx< dash 0) 0 (fx+ dash 1))))
+               (dash (find-last-dash body (- bn 1)))
+               (basic-end (if (< dash 0) 0 dash))
+               (start (if (< dash 0) 0 (+ dash 1))))
           (match (puny-basic-cps body 0 basic-end nil)
             ((res/Err e) (res/Err e))
             ((res/Ok basic)
@@ -524,36 +503,36 @@
     (if (null cps)
       nil
       (let ((cp (car cps)))
-        (if (or (fx<= cp 31) (fx= cp 127)
-                (and (fx>= cp 8234) (fx<= cp 8238))
-                (and (fx>= cp 8294) (fx<= cp 8297)))
+        (if (or (<= cp 31) (= cp 127)
+                (and (>= cp 8234) (<= cp 8238))
+                (and (>= cp 8294) (<= cp 8297)))
           t
           (cps-has-disallowed? (cdr cps))))))
 
   ;; Check whether all bytes of a DNS label are RFC 1123 ASCII letters, digits, or '-'.
   (def- dns-label-chars-ok? ((lbl str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
+    (if (>= i n)
       t
       (let ((b (byte lbl i)))
         (if (or (ascii-alpha? b) (ascii-digit? b) (fx= b 45))
-          (dns-label-chars-ok? lbl (fx+ i 1) n)
+          (dns-label-chars-ok? lbl (+ i 1) n)
           nil))))
 
   ;; Validate a single DNS label (RFC 1123 ASCII + RFC 3492 xn-- validation). Returns Ok(homograph-warn).
   (def- validate-dns-label ((lbl str)) -> (res/Result bool str)
     (let ((n (len lbl)))
       (cond
-        ((or (fx= n 0) (fx> n 63) (fx= (byte lbl 0) 45) (fx= (byte lbl (fx- n 1)) 45))
+        ((or (= n 0) (> n 63) (= (byte lbl 0) 45) (= (byte lbl (- n 1)) 45))
          (res/Err "ERR_INVALID_HOST: bad DNS label bounds"))
         ((not (dns-label-chars-ok? lbl 0 n))
          (res/Err "ERR_INVALID_HOST: non-ASCII or illegal host character"))
-        ((and (fx>= n 4) (equal (sub lbl 0 4) "xn--"))
+        ((and (>= n 4) (equal (sub lbl 0 4) "xn--"))
          (match (sec-punycode-decode-label lbl)
            ((res/Err e) (res/Err e))
            ((res/Ok cps)
             (if (cps-has-disallowed? cps)
               (res/Err "ERR_INVALID_HOST: disallowed control/BiDi codepoint in xn-- label")
-              (res/Ok (or (cps-mixed-script? cps 0) (not (fx= (len cps) 0))))))))
+              (res/Ok (or (cps-mixed-script? cps 0) (not (= (len cps) 0))))))))
         (t (res/Ok nil)))))
 
   ;; Validate all labels of a lowercased ASCII hostname; returns Ok(homograph-warn).
@@ -576,12 +555,12 @@
     (let* ((h0 (bytes-ascii-downcase raw-host))
            (n0 (len h0)))
       (cond
-        ((or (fx= n0 0) (fx> n0 253)) (res/Err "ERR_INVALID_HOST: empty or overlong host"))
+        ((or (= n0 0) (> n0 253)) (res/Err "ERR_INVALID_HOST: empty or overlong host"))
         ;; Bracketed IPv6 literal: validate strictly with RFC 4291 8-hextet parser!
-        ((fx= (byte h0 0) 91)
-         (if (or (fx< n0 4) (not (fx= (byte h0 (fx- n0 1)) 93)))
+        ((= (byte h0 0) 91)
+         (if (or (< n0 4) (not (= (byte h0 (- n0 1)) 93)))
            (res/Err "ERR_INVALID_HOST: malformed IPv6 literal")
-           (match (parse-strict-ipv6 (sub h0 1 (fx- n0 1)))
+           (match (parse-strict-ipv6 (sub h0 1 (- n0 1)))
              ((res/Err e) (res/Err e))
              ((res/Ok v6)
               (if (and (not allow-loopback) (not is-aml) (ipv6-hextets-blocked? v6))
@@ -589,15 +568,15 @@
                 (res/Ok (cons h0 nil)))))))
         (t
          ;; Strip optional single trailing DNS root dot for origin normalization.
-         (let* ((h (if (and (fx> n0 1) (fx= (byte h0 (fx- n0 1)) 46)) (sub h0 0 (fx- n0 1)) h0))
+         (let* ((h (if (and (> n0 1) (= (byte h0 (- n0 1)) 46)) (sub h0 0 (- n0 1)) h0))
                 (ps (split-byte h 46)))
            (if (parts-numeric-like? ps)
              ;; Must be canonical 4-octet decimal IPv4 (no obfuscated octal/hex/shorthand).
              (let ((v4 (parse-strict-ipv4 h)))
                (cond
-                 ((not (fx= (len v4) 4))
+                 ((not (= (len v4) 4))
                   (res/Err "ERR_INVALID_HOST: obfuscated IPv4 literal rejected"))
-                 ((and (not allow-loopback) (not is-aml) (ipv4-private? (at v4 0) (at v4 1) (at v4 2) (at v4 3)))
+                 ((and (not allow-loopback) (not is-aml) (ipv4-private? (at v4 0) (at v4 1)))
                   (res/Err "ERR_SSRF: blocked private/loopback IPv4 literal"))
                  (t (res/Ok (cons h nil)))))
              (match (validate-dns-labels ps nil)
@@ -613,7 +592,7 @@
       (res/Ok (reverse stack))
       (let ((seg (car segs)))
         (cond
-          ((or (fx= (len seg) 0) (equal seg ".")) (canon-path-segs (cdr segs) stack))
+          ((or (= (len seg) 0) (equal seg ".")) (canon-path-segs (cdr segs) stack))
           ((equal seg "..")
            (if (null stack)
              (res/Err "ERR_URL: path traversal escapes root")
@@ -629,72 +608,46 @@
              ((sb2 !strbuf) (strbuf-push-str! sb1 (car segs))))
         (join-path-segs (cdr segs) sb2 t trailing-slash))))
 
-  ;; Percent-encode WHATWG request-target unsafe bytes (`<= 0x20`, `>= 0x7F`, `"`, `<`, `>`, `` ` ``)
-  ;; with zero-alloc fast path when already clean (prevents HTTP/1.1 request-line splitting).
-  (def- req-target-unsafe-byte? ((b i64)) -> bool
-    (or (fx<= b 32) (fx>= b 127) (fx= b 34) (fx= b 60) (fx= b 62) (fx= b 96)))
-
-  (def- has-unsafe-rt-byte? ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) nil) ((req-target-unsafe-byte? (byte s i)) t) (t (has-unsafe-rt-byte? s (fx+ i 1) n))))
-
-  (def- hex-upper-byte ((nib i64)) -> i64 (if (fx< nib 10) (fx+ 48 nib) (fx+ 55 nib)))
-
-  (def- pct-enc-rt-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((b (byte s i)))
-        (if (req-target-unsafe-byte? b)
-          (pct-enc-rt-go s (fx+ i 1) n
-            (strbuf-push-byte!
-              (strbuf-push-byte! (strbuf-push-byte! sb 37) (hex-upper-byte (fxshr b 4)))
-              (hex-upper-byte (fxand b 15))))
-          (pct-enc-rt-go s (fx+ i 1) n (strbuf-push-byte! sb b))))))
-
-  (def- pct-encode-req-target ((s str)) -> str
-    (let ((n (len s)))
-      (if (not (has-unsafe-rt-byte? s 0 n)) s (pct-enc-rt-go s 0 n (strbuf-new (fx+ n 16))))))
-
   ;; Canonicalize a URL path string.
   (def- canonicalize-path ((raw-path str)) -> (res/Result str str)
-    (if (fx= (len raw-path) 0)
+    (if (= (len raw-path) 0)
       (res/Ok "/")
       (let* ((n (len raw-path))
-             (trailing (and (fx> n 1) (fx= (byte raw-path (fx- n 1)) 47)))
+             (trailing (and (> n 1) (= (byte raw-path (- n 1)) 47)))
              (segs (split-byte raw-path 47)))
         (match (canon-path-segs segs nil)
           ((res/Err e) (res/Err e))
           ((res/Ok clean)
-           (res/Ok (pct-encode-req-target
-                     (join-path-segs clean (strbuf-new (fx+ n 4)) nil (and trailing (not (null clean)))))))))))
+           (res/Ok (join-path-segs clean (strbuf-new (+ n 4)) nil (and trailing (not (null clean))))))))))
 
   ;; Split authority into (pair host port-int); default-port used if no ':port'.
   (def- split-host-port ((auth str) (default-port i64)) -> (res/Result (pair str i64) str)
     (let ((n (len auth)))
       (cond
-        ((fx= n 0) (res/Err "ERR_URL: empty authority"))
-        ((fx= (byte auth 0) 91)
+        ((= n 0) (res/Err "ERR_URL: empty authority"))
+        ((= (byte auth 0) 91)
          (let ((rb (find-byte auth 0 n 93)))
-           (if (fx< rb 0)
+           (if (< rb 0)
              (res/Err "ERR_URL: unclosed IPv6 bracket")
-             (let ((h (sub auth 0 (fx+ rb 1))))
+             (let ((h (sub auth 0 (+ rb 1))))
                (cond
-                 ((fx= (fx+ rb 1) n) (res/Ok (cons h default-port)))
-                 ((not (fx= (byte auth (fx+ rb 1)) 58))
+                 ((= (+ rb 1) n) (res/Ok (cons h default-port)))
+                 ((not (= (byte auth (+ rb 1)) 58))
                   (res/Err "ERR_URL: unexpected chars after IPv6 bracket"))
                  (t
-                  (let ((p (parse-dec-range auth (fx+ rb 2) n 0 1 65535)))
-                    (if (fx< p 0)
+                  (let ((p (parse-dec-range auth (+ rb 2) n 0 1 65535)))
+                    (if (< p 0)
                       (res/Err "ERR_URL: invalid port")
                       (res/Ok (cons h p))))))))))
         (t
          (let ((colon (find-byte auth 0 n 58)))
            (cond
-             ((fx< colon 0) (res/Ok (cons auth default-port)))
-             ((fx>= (find-byte auth (fx+ colon 1) n 58) 0)
+             ((< colon 0) (res/Ok (cons auth default-port)))
+             ((>= (find-byte auth (+ colon 1) n 58) 0)
               (res/Err "ERR_URL: multiple colons in authority"))
              (t
-              (let ((p (parse-dec-range auth (fx+ colon 1) n 0 1 65535)))
-                (if (fx< p 0)
+              (let ((p (parse-dec-range auth (+ colon 1) n 0 1 65535)))
+                (if (< p 0)
                   (res/Err "ERR_URL: invalid port")
                   (res/Ok (cons (sub auth 0 colon) p)))))))))))
 
@@ -704,18 +657,18 @@
       (res/Err "ERR_SCHEME: data: URLs disabled by policy")
       (let ((n (len raw))
             (comma (find-byte raw 0 (len raw) 44)))
-        (if (fx< comma 0)
+        (if (< comma 0)
           (res/Err "ERR_URL: malformed data: URL")
           (let* ((hdr (bytes-ascii-downcase (sub raw 5 comma)))
-                 (payload-len (fx- n (fx+ comma 1)))
-                 (est-bytes (fx* (fx/ (fx+ payload-len 3) 4) 3)))
+                 (payload-len (- n (+ comma 1)))
+                 (est-bytes (* (/ (+ payload-len 3) 4) 3)))
             (cond
               ((not (or (equal hdr "image/png;base64")
                         (equal hdr "image/jpeg;base64")
                         (equal hdr "image/gif;base64")
                         (equal hdr "image/webp;base64")))
                (res/Err "ERR_SCHEME: only passive data:image/{png,jpeg,gif,webp};base64 permitted"))
-              ((fx> est-bytes (urlpolicy-max-data-image-bytes pol))
+              ((> est-bytes (urlpolicy-max-data-image-bytes pol))
                (res/Err "ERR_LIMIT: data:image exceeds max_data_image_bytes"))
               (t
                (let ((orig (origin-opaque-new)))
@@ -726,16 +679,16 @@
   (def sec-url-parse ((raw str) (pol UrlPolicy)) -> (res/Result SafeUrl str)
     (let ((n (len raw)))
       (cond
-        ((fx= n 0) (res/Err "ERR_URL: empty URL"))
-        ((and (fx>= n 5) (equal (bytes-ascii-downcase (sub raw 0 5)) "data:"))
-         (if (or (fx> n (fx+ (fx* (urlpolicy-max-data-image-bytes pol) 2) 128)) (has-bad-raw-byte? raw 0 n))
+        ((= n 0) (res/Err "ERR_URL: empty URL"))
+        ((and (>= n 5) (equal (bytes-ascii-downcase (sub raw 0 5)) "data:"))
+         (if (or (> n (+ (* (urlpolicy-max-data-image-bytes pol) 2) 128)) (has-bad-raw-byte? raw 0 n))
            (res/Err "ERR_LIMIT: data: URL too large or contains forbidden byte")
            (parse-data-image-url raw pol)))
-        ((fx> n 8192) (res/Err "ERR_URL: overlong URL"))
+        ((> n 8192) (res/Err "ERR_URL: overlong URL"))
         ((has-bad-raw-byte? raw 0 n) (res/Err "ERR_URL: control byte or backslash rejected"))
         (t
          (let ((colon (find-byte raw 0 n 58)))
-           (if (or (fx<= colon 0) (not (ascii-alpha? (byte raw 0))) (not (scheme-chars-ok? raw 1 colon)))
+           (if (or (<= colon 0) (not (ascii-alpha? (byte raw 0))) (not (scheme-chars-ok? raw 1 colon)))
              (res/Err "ERR_URL: missing or invalid scheme")
              (let ((sc (bytes-ascii-downcase (sub raw 0 colon))))
                (cond
@@ -744,10 +697,10 @@
                   (res/Err (cat "ERR_SCHEME: disallowed scheme " sc)))
                  ((and (equal sc "http") (not (urlpolicy-allow-http pol)))
                   (res/Err "ERR_SCHEME: insecure http: disabled by policy"))
-                 ((or (fx> (fx+ colon 3) n) (not (equal (sub raw (fx+ colon 1) (fx+ colon 3)) "//")))
+                 ((or (> (+ colon 3) n) (not (equal (sub raw (+ colon 1) (+ colon 3)) "//")))
                   (res/Err "ERR_URL: hierarchical scheme requires //"))
                  (t
-                  (let* ((auth-start (fx+ colon 3))
+                  (let* ((auth-start (+ colon 3))
                          (auth-end (find-auth-end raw auth-start n))
                          (auth (sub raw auth-start auth-end)))
                     (if (auth-has-forbidden? auth 0 (len auth))
@@ -759,7 +712,7 @@
                         (match (split-host-port auth def-port)
                           ((res/Err e) (res/Err e))
                           ((res/Ok hp)
-                           (match (validate-host (car hp) (urlpolicy-allow-loopback pol) (fx= sc-id (vs/SCHEME-AML)))
+                           (match (validate-host (car hp) (urlpolicy-allow-loopback pol) (= sc-id (vs/SCHEME-AML)))
                              ((res/Err e) (res/Err e))
                              ((res/Ok hw)
                               (let* ((chost (car hw))
@@ -768,56 +721,56 @@
                                      (rest (sub raw auth-end n))
                                      (rn (len rest))
                                      (hash-i (find-byte rest 0 rn 35))
-                                     (pre-hash (if (fx< hash-i 0) rest (sub rest 0 hash-i)))
-                                     (frag (if (fx< hash-i 0) "" (sub rest (fx+ hash-i 1) rn)))
+                                     (pre-hash (if (< hash-i 0) rest (sub rest 0 hash-i)))
+                                     (frag (if (< hash-i 0) "" (sub rest (+ hash-i 1) rn)))
                                      (q-i (find-byte pre-hash 0 (len pre-hash) 63))
-                                     (raw-path (if (fx< q-i 0) pre-hash (sub pre-hash 0 q-i)))
-                                     (query (if (fx< q-i 0) "" (pct-encode-req-target (sub pre-hash (fx+ q-i 1) (len pre-hash))))))
+                                     (raw-path (if (< q-i 0) pre-hash (sub pre-hash 0 q-i)))
+                                     (query (if (< q-i 0) "" (sub pre-hash (+ q-i 1) (len pre-hash)))))
                                 (match (canonicalize-path raw-path)
                                   ((res/Err e) (res/Err e))
                                   ((res/Ok cpath)
                                    (let* ((orig (make-origin sc-id sc chost port nil))
                                           (base-s (origin-to-str orig))
-                                          (q-part (if (fx= (len query) 0) "" (cat "?" query)))
-                                          (f-part (if (fx= (len frag) 0) "" (cat "#" frag)))
+                                          (q-part (if (= (len query) 0) "" (cat "?" query)))
+                                          (f-part (if (= (len frag) 0) "" (cat "#" frag)))
                                           (canon (cat base-s cpath q-part f-part)))
                                      (res/Ok (make-safeurl sc-id sc chost port cpath query frag orig canon hwarn))))))))))))))))))))))
 
   ;; Find last '/' in string scanning backwards from i, or 0.
   (def- find-last-slash ((bp str) (i i64)) -> i64
     (cond
-      ((fx< i 0) 0)
-      ((fx= (byte bp i) 47) i)
-      (t (find-last-slash bp (fx- i 1)))))
+      ((< i 0) 0)
+      ((= (byte bp i) 47) i)
+      (t (find-last-slash bp (- i 1)))))
 
   ;; Resolve a relative or absolute URL reference against a validated base SafeUrl.
   (def sec-url-resolve ((base SafeUrl) (ref str) (pol UrlPolicy)) -> (res/Result SafeUrl str)
     (let ((n (len ref))
           (opaque-base? (origin-opaque (safeurl-origin base))))
       (cond
-        ((fx= n 0) (res/Ok base))
+        ((= n 0) (res/Ok base))
         ((has-bad-raw-byte? ref 0 n) (res/Err "ERR_URL: control byte or backslash rejected"))
-        ((and (fx>= n 2) (fx= (byte ref 0) 47) (fx= (byte ref 1) 47))
+        ((and (>= n 2) (= (byte ref 0) 47) (= (byte ref 1) 47))
          (if opaque-base?
            (res/Err "ERR_URL: cannot resolve protocol-relative URL against opaque base")
            (sec-url-parse (cat (safeurl-scheme base) ":" ref) pol)))
-        ((fx= (byte ref 0) 47)
+        ((= (byte ref 0) 47)
          (if opaque-base?
            (res/Err "ERR_URL: cannot resolve relative path against opaque base")
            (sec-url-parse (cat (origin-to-str (safeurl-origin base)) ref) pol)))
-        ((fx= (byte ref 0) 63)
+        ((= (byte ref 0) 63)
          (if opaque-base?
            (res/Err "ERR_URL: cannot resolve relative query against opaque base")
            (sec-url-parse (cat (origin-to-str (safeurl-origin base)) (safeurl-path base) ref) pol)))
-        ((fx= (byte ref 0) 35)
+        ((= (byte ref 0) 35)
          (if opaque-base?
            (res/Err "ERR_URL: cannot resolve fragment against opaque base")
            (let* ((orig (safeurl-origin base))
                   (q (safeurl-query base))
-                  (q-part (if (fx= (len q) 0) "" (cat "?" q)))
+                  (q-part (if (= (len q) 0) "" (cat "?" q)))
                   (frag (sub ref 1 n))
                   (canon (cat (origin-to-str orig) (safeurl-path base) q-part "#" frag)))
-             (if (fx> (len canon) 8192)
+             (if (> (len canon) 8192)
                (res/Err "ERR_URL: overlong URL")
                (res/Ok (make-safeurl (safeurl-scheme-id base) (safeurl-scheme base) (safeurl-host base)
                                      (safeurl-port base) (safeurl-path base) q frag orig canon (safeurl-homograph-warn base)))))))
@@ -825,14 +778,14 @@
          (let ((colon (find-byte ref 0 n 58))
                (slash (find-byte ref 0 n 47)))
            (cond
-             ((and (fx> colon 0) (or (fx< slash 0) (fx< colon slash)))
+             ((and (> colon 0) (or (< slash 0) (< colon slash)))
               (sec-url-parse ref pol))
              (opaque-base?
               (res/Err "ERR_URL: cannot resolve relative path against opaque base"))
              (t
               (let* ((bp (safeurl-path base))
-                     (last-sl (find-last-slash bp (fx- (len bp) 1)))
-                     (dir (sub bp 0 (fx+ last-sl 1))))
+                     (last-sl (find-last-slash bp (- (len bp) 1)))
+                     (dir (sub bp 0 (+ last-sl 1))))
                 (sec-url-parse (cat (origin-to-str (safeurl-origin base)) dir ref) pol)))))))))
 
   ;; Verify mixed-content and remote-to-aml isolation via formally verified verify_sec kernel.
@@ -840,11 +793,11 @@
     (let* ((allow-http (if (urlpolicy-allow-http pol) 1 0))
            (ok (vs/sec-mixed-content-ok (origin-scheme-id top) (safeurl-scheme-id sub-url) allow-http)))
       (cond
-        ((fx= ok 1) (res/Ok t))
-        ((and (fx= (origin-scheme-id top) (vs/SCHEME-HTTPS))
-              (fx= (safeurl-scheme-id sub-url) (vs/SCHEME-HTTP)))
+        ((= ok 1) (res/Ok t))
+        ((and (= (origin-scheme-id top) (vs/SCHEME-HTTPS))
+              (= (safeurl-scheme-id sub-url) (vs/SCHEME-HTTP)))
          (res/Err "ERR_MIXED_CONTENT: https origin cannot load http subresource"))
-        ((fx= (safeurl-scheme-id sub-url) (vs/SCHEME-AML))
+        ((= (safeurl-scheme-id sub-url) (vs/SCHEME-AML))
          (res/Err "ERR_SCHEME_DENIED: remote origin cannot access aml: resource"))
         (t (res/Err "ERR_SCHEME_DENIED: subresource scheme denied by policy")))))
 
@@ -852,19 +805,19 @@
   (def sec-url-check-redirect ((hops i64) (from-url SafeUrl) (to-url SafeUrl) (dest-allowed bool) (pol UrlPolicy)) -> (res/Result bool str)
     (let* ((h
              (cond
-               ((fx< hops 0) 100)
-               ((fx> hops 100) 100)
+               ((< hops 0) 100)
+               ((> hops 100) 100)
                (t hops)))
            (da (if dest-allowed 1 0))
            (ah (if (urlpolicy-allow-http pol) 1 0))
            (ok (vs/sec-redirect-ok h (safeurl-scheme-id from-url) (safeurl-scheme-id to-url) da ah)))
       (cond
-        ((fx= ok 1) (res/Ok t))
-        ((fx>= hops 5) (res/Err "ERR_TOO_MANY_REDIRECTS: exceeded max 5 hops"))
+        ((= ok 1) (res/Ok t))
+        ((>= hops 5) (res/Err "ERR_TOO_MANY_REDIRECTS: exceeded max 5 hops"))
         ((not dest-allowed) (res/Err "ERR_CAP_DENIED: redirect origin outside policy allowlist"))
-        ((and (fx= (safeurl-scheme-id from-url) (vs/SCHEME-HTTPS))
-              (fx= (safeurl-scheme-id to-url) (vs/SCHEME-HTTP)))
+        ((and (= (safeurl-scheme-id from-url) (vs/SCHEME-HTTPS))
+              (= (safeurl-scheme-id to-url) (vs/SCHEME-HTTP)))
          (res/Err "ERR_TLS_DOWNGRADE: https to http redirect rejected"))
-        ((fx= (safeurl-scheme-id to-url) (vs/SCHEME-AML))
+        ((= (safeurl-scheme-id to-url) (vs/SCHEME-AML))
          (res/Err "ERR_SCHEME_DENIED: redirect to aml: rejected"))
         (t (res/Err "ERR_REDIRECT_DENIED: redirect blocked by policy"))))))

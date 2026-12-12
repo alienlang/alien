@@ -1753,11 +1753,7 @@ func xaBeA64LowerFusedBr(_ bid: Any?, _ lastIns: Any?, _ term: Any?, _ nextBid: 
             dataMap,
             st
         )
-        if res.0 == "never" {
-            return xaBeA64EmitJumpToBref(bid, fbref, nextBid, airFn, ctx, res.1)
-        } else {
-            return xaBeA64EmitCcBr(res.0, bid, tbref, fbref, nextBid, airFn, ctx, res.1)
-        }
+        return xaBeA64EmitCcBr(res.0, bid, tbref, fbref, nextBid, airFn, ctx, res.1)
     }
 }
 

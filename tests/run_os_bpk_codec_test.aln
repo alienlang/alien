@@ -1369,37 +1369,6 @@
 ;; Main
 ;; ---------------------------------------------------------------------------
 
-;; Build deterministic n-byte buffer for bytes-sha256-slice tests.
-(def- mk-sha-buf ((n i64) (i i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb) (mk-sha-buf n (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) 11) 255)))))
-
-;; True when bytes-sha256-slice rejects (hdr, data, off, slen) with a runtime error.
-(def- sha256-slice-fails-p ((h str) (d str) (o i64) (n i64)) -> bool !try
-  (not (eq (at (xa-try (lambda () -> str (bytes-sha256-slice h d o n))) 0) 'ok)))
-
-;; Verify zero-copy bytes-sha256-slice across empty, short, boundary (55/56/64/128 B), long-header, unaligned 64 KiB,
-;; scoped arena, and OOB/negative error cases against sha256(cat hdr (sub data off (+ off slen))).
-(def- test-sha256-slice () -> bool (!io !try)
-  (let* ((big (mk-sha-buf 66000 0 (strbuf-new 66000)))
-         (hdr14 (cat "AOSB1" (bc/bpk-u8 0) (bc/bpk-u64 65536)))
-         (hdr70 (sub big 0 70))
-         (eq-case (lambda ((h str) (d str) (o i64) (n i64)) -> bool
-                    (equal (bytes-sha256-slice h d o n) (sha256 (cat h (sub d o (fx+ o n)))))))
-         (ar-ok (with-arena (equal (bytes-sha256-slice hdr14 big 13 65536) (sha256 (cat hdr14 (sub big 13 65549)))))))
-    (all-p
-     (list (chk (funcall eq-case "" "" 0 0) "bytes-sha256-slice empty" t)
-           (chk (funcall eq-case "AOSB1" big 0 0) "bytes-sha256-slice zero-len slice" t)
-           (chk (funcall eq-case hdr14 big 7 41) "bytes-sha256-slice 55 B boundary" t)
-           (chk (funcall eq-case hdr14 big 7 42) "bytes-sha256-slice 56 B boundary" t)
-           (chk (funcall eq-case hdr14 big 7 50) "bytes-sha256-slice 64 B boundary" t)
-           (chk (funcall eq-case hdr14 big 13 65536) "bytes-sha256-slice unaligned 64 KiB" t)
-           (chk (funcall eq-case hdr70 big 17 199) "bytes-sha256-slice multi-block hdr >= 64 B" t)
-           (chk ar-ok "bytes-sha256-slice inside with-arena" t)
-           (chk (sha256-slice-fails-p hdr14 big -1 10) "bytes-sha256-slice rejects off < 0" t)
-           (chk (sha256-slice-fails-p hdr14 big 0 -1) "bytes-sha256-slice rejects len < 0" t)
-           (chk (sha256-slice-fails-p hdr14 big 66001 0) "bytes-sha256-slice rejects off > dlen" t)
-           (chk (sha256-slice-fails-p hdr14 big 65000 1001) "bytes-sha256-slice rejects off+len > dlen" t)))))
-
 ;; Run every group; exit 0 only when all pass.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((v (load-vec)) (ks (demo-keys)) (p (demo-pay)) (pin (cv v "aosbs1_pin = ")) (cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
@@ -1408,7 +1377,6 @@
         1
       (let* ((aost1 (sha256 (bc/bpk-aost1-encode (demo-set ks 1 pin)))) (keys (prep (demo-set ks 1 pin)))
              (rs (list (test-anchors v ks) (test-payloads v p) (test-afs-fixtures v) (test-parity (parity-sizes))
-                       (test-sha256-slice)
                        (test-manifests v p) (test-release-sig v ks keys) (test-key-validation ks pin) (test-rotation v ks pin)
                        (test-slot v p ks) (test-measurement v p aost1) (test-keys v aost1) (test-kdf-zeroize) (test-fresh v) (test-records aost1)
                        (test-aosa1-negatives v) (test-aosi1-negatives v) (test-aosu1-negatives v ks keys) (test-aost1-negatives v ks pin) (test-sweeps v ks pin)

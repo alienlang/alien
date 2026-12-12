@@ -617,24 +617,9 @@ private func xaAcrRtSchedDeliveryWakeLoop() -> Any? {
                                             ["call-void", "rt_acr_runq_push_locked", "w", "act"]
                                         ],
                                         [
-                                            "let",
-                                            [["w_cl1", "i64", 0]],
-                                            ["if", ["==", "w", "cur_w"], xaAcrClLenSetForm("w", "w_cl1")],
-                                            [
-                                                "let",
-                                                [["ql", "i64", ["+", ["load", "i64", ["i64->ptr", "w"], 152], "w_cl1"]]],
-                                                [
-                                                    "if",
-                                                    [
-                                                        "or",
-                                                        ["<=", "ql", 2],
-                                                        ["==", ["and", "ql", 255], 0],
-                                                        ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0],
-                                                        ["<=", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_live_actors"]], 0], 256]
-                                                    ],
-                                                    ["set!", "wake_peer", 1]
-                                                ]
-                                            ]
+                                            "if",
+                                            ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0],
+                                            ["set!", "wake_peer", 1]
                                         ],
                                         [
                                             "if",
@@ -753,7 +738,7 @@ private func xaAcrRtSchedDeliveryLocalFast() -> Any? {
                             "if",
                             [
                                 "or",
-                                ["<", "cdep1", 128],
+                                ["<", "cdep1", 64],
                                 ["<=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0], 1]
                             ],
                             [
@@ -993,47 +978,6 @@ private func xaAcrRtSchedDelivery() -> Any? {
                         ["handoff", "i64", 0]
                     ],
                     xaAcrRtSchedDeliveryLocalFast(),
-                    [
-                        "if",
-                        [
-                            "and",
-                            ["==", ["load-acq", "i64", ["i64->ptr", "act"], 128], 0],
-                            ["==", ["load-acq", "i64", ["i64->ptr", "act"], 144], 0],
-                            ["==", ["load-acq", "i64", ["i64->ptr", "act"], 16], 4],
-                            [
-                                "or",
-                                ["==", "cur_w", 0],
-                                ["!=", "widx", ["load", "i64", ["i64->ptr", "cur_w"], 72]],
-                                ["!=", "cur_act", 0]
-                            ],
-                            ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_sim_seed"]], 0], 0]
-                        ],
-                        [
-                            "if",
-                            [
-                                "!=",
-                                [
-                                    "call",
-                                    "rt_acr_deliver_remote_lf",
-                                    "act",
-                                    "mlk",
-                                    ["+", "warr", ["*", "widx", 192]],
-                                    "cur_w",
-                                    "cur_act",
-                                    "can_direct",
-                                    "payload",
-                                    [
-                                        "if",
-                                        ["and", ["!=", "cur_w", 0], ["==", "widx", ["load", "i64", ["i64->ptr", "cur_w"], 72]]],
-                                        1,
-                                        0
-                                    ]
-                                ],
-                                0
-                            ],
-                            ["ret", 1]
-                        ]
-                    ],
                     xaAcrRtSchedDeliveryWakeLoop(),
                     ["store-rel", "i64", ["i64->ptr", "mlk"], 0, 0],
                     ["if", ["!=", "need_wake", 0], ["call-void", "rt_acr_signal_worker", "w", "need_wake"]],
@@ -1772,8 +1716,7 @@ private func xaAcrRtSchedWorkerSelectLocked() -> Any? {
                                         "and",
                                         ["==", ["load", "i64", ["i64->ptr", "w"], 80], 0],
                                         ["==", ["load", "i64", ["i64->ptr", "w"], 8], 0],
-                                        ["!=", "cl_em", 0],
-                                        ["==", ["load-acq", "i64", ["i64->ptr", ["+", "tc", 130304]], 0], 0]
+                                        ["!=", "cl_em", 0]
                                     ]
                                 ],
                                 1,
@@ -1812,8 +1755,7 @@ private func xaAcrRtSchedWorkerSelectLocked() -> Any? {
                             "and",
                             ["==", ["load", "i64", ["i64->ptr", "w"], 80], 0],
                             ["==", ["load", "i64", ["i64->ptr", "w"], 8], 0],
-                            ["!=", "cl_em", 0],
-                            ["==", ["load-acq", "i64", ["i64->ptr", ["+", "tc", 130304]], 0], 0]
+                            ["!=", "cl_em", 0]
                         ]
                     ]
                 ],
@@ -1902,22 +1844,6 @@ private func xaAcrRtSchedWorkerSelectLocked() -> Any? {
                     ],
                     [
                         "if",
-                        [
-                            "and",
-                            ["==", "act", 0],
-                            ["==", "pushed_timer", 0],
-                            ["or", [">=", "streak", 64], ["==", ["and", "tk", 127], 64]],
-                            ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "tc", 130304]], 0], 0]
-                        ],
-                        [
-                            "progn",
-                            ["store-rel", "i64", ["i64->ptr", "w"], 0, 0],
-                            ["set!", "unlocked", 1],
-                            ["set!", "act", ["call", "rt_acr_inbox_drain", "w", "tc"]]
-                        ]
-                    ],
-                    [
-                        "if",
                         ["==", "act", 0],
                         [
                             "if",
@@ -2001,16 +1927,6 @@ private func xaAcrRtSchedWorkerSelectLocked() -> Any? {
                 "if",
                 [
                     "and",
-                    ["==", "act", 0],
-                    ["==", "sim", 0],
-                    ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "tc", 130304]], 0], 0]
-                ],
-                ["set!", "act", ["call", "rt_acr_inbox_drain", "w", "tc"]]
-            ],
-            [
-                "if",
-                [
-                    "and",
                     ["!=", "pushed_timer", 0],
                     [
                         "or",
@@ -2064,34 +1980,6 @@ private func xaAcrRtSchedWorkerSelect() -> Any? {
             ["rn_has", "i64", ["if", ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 80], 0], 1, 0]],
             ["ovf_has", "i64", ["if", ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 8], 0], 1, 0]],
             [
-                "inb_chk",
-                "i64",
-                [
-                    "if",
-                    [
-                        "or",
-                        ["==", ["and", "tk", 15], 8],
-                        ["and", ["==", "rn_has", 0], ["==", "cl_has", 0], ["==", "ovf_has", 0]]
-                    ],
-                    1,
-                    0
-                ]
-            ],
-            [
-                "inb_has",
-                "i64",
-                [
-                    "if",
-                    [
-                        "and",
-                        ["!=", "inb_chk", 0],
-                        ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "tc", 130304]], 0], 0]
-                    ],
-                    1,
-                    0
-                ]
-            ],
-            [
                 "need_tm",
                 "i64",
                 [
@@ -2105,7 +1993,7 @@ private func xaAcrRtSchedWorkerSelect() -> Any? {
                             [
                                 "or",
                                 ["==", ["and", "tk", 15], 0],
-                                ["and", ["==", "rn_has", 0], ["==", "cl_has", 0], ["==", "ovf_has", 0], ["==", "inb_has", 0]]
+                                ["and", ["==", "rn_has", 0], ["==", "cl_has", 0], ["==", "ovf_has", 0]]
                             ]
                         ]
                     ],
@@ -2123,28 +2011,12 @@ private func xaAcrRtSchedWorkerSelect() -> Any? {
                 "progn",
                 [
                     "if",
-                    [
-                        "and",
-                        ["<", "streak", 64],
-                        ["!=", ["and", "tk", 15], 0],
-                        ["!=", ["and", "tk", 15], 8],
-                        ["!=", "rn_has", 0]
-                    ],
+                    ["and", ["<", "streak", 64], ["!=", ["and", "tk", 15], 0], ["!=", "rn_has", 0]],
                     [
                         "progn",
                         ["set!", "act", ["xchg", "i64", ["i64->ptr", "w"], 80, 0]],
                         ["if", ["!=", "act", 0], ["store", "i64", ["i64->ptr", "act"], 16, 1]]
                     ]
-                ],
-                [
-                    "if",
-                    [
-                        "and",
-                        ["==", "act", 0],
-                        ["or", [">=", "streak", 64], ["==", ["and", "tk", 15], 8]],
-                        ["!=", "inb_has", 0]
-                    ],
-                    ["set!", "act", ["call", "rt_acr_inbox_drain", "w", "tc"]]
                 ],
                 [
                     "if",
@@ -2167,11 +2039,6 @@ private func xaAcrRtSchedWorkerSelect() -> Any? {
                         xaAcrClPopBottomForm("w", "act"),
                         ["if", ["!=", "act", 0], ["store", "i64", ["i64->ptr", "act"], 16, 1]]
                     ]
-                ],
-                [
-                    "if",
-                    ["and", ["==", "act", 0], ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "tc", 130304]], 0], 0]],
-                    ["set!", "act", ["call", "rt_acr_inbox_drain", "w", "tc"]]
                 ],
                 [
                     "if",
@@ -2213,11 +2080,6 @@ private func xaAcrRtSchedWorkerSelect() -> Any? {
                         xaAcrClPopBottomForm("w", "act"),
                         ["if", ["!=", "act", 0], ["store", "i64", ["i64->ptr", "act"], 16, 1]]
                     ]
-                ],
-                [
-                    "if",
-                    ["and", ["==", "act", 0], ["!=", ["load-acq", "i64", ["i64->ptr", ["+", "tc", 130304]], 0], 0]],
-                    ["set!", "act", ["call", "rt_acr_inbox_drain", "w", "tc"]]
                 ]
             ],
             xaAcrRtSchedWorkerSelectLocked()
@@ -2233,11 +2095,7 @@ private func xaAcrRtSchedWorkerSelect() -> Any? {
                         "and",
                         ["!=", "act", 0],
                         ["==", "sim", 0],
-                        [
-                            "or",
-                            ["==", ["and", "tk", 7], 0],
-                            ["and", [">=", "streak", 32], ["==", ["load-acq", "i64", ["i64->ptr", "w"], 8], 0]]
-                        ],
+                        ["or", ["==", ["and", "tk", 7], 0], [">=", "streak", 32]],
                         ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0], 0]
                     ],
                     [
@@ -2403,7 +2261,6 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
                                 0
                             ]
                         ],
-                        ["local_inb", "i64", ["load-acq", "i64", ["i64->ptr", ["+", "tc", 130304]], 0]],
                         ["thx", "i64", ["load", "i64", ["i64->ptr", "w"], 24]],
                         [
                             "local_tm",
@@ -2435,7 +2292,6 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
                                 ["!=", "local_head", 0],
                                 ["!=", "local_next", 0],
                                 ["!=", "local_cl", 0],
-                                ["!=", "local_inb", 0],
                                 ["!=", "local_tm", 0]
                             ],
                             [
@@ -3102,9 +2958,94 @@ private func xaAcrRtSchedWorkerDispatch() -> Any? {
     ]
 }
 
-/// Build the adaptive post-run spin of an idle worker (delegated to xa-acr-links-worker-spin).
+/// Build the adaptive post-run spin of an idle worker (W=1 too: native main is its own thread).
 private func xaAcrRtSchedWorkerSpin() -> Any? {
-    return xaAcrLinksWorkerSpin()
+    return [
+        "if",
+        ["and", ["==", "act", 0], ["!=", "ran", 0], ["==", "sim", 0]],
+        [
+            "let",
+            [["spin_ok", "i64", 1]],
+            [
+                "impl",
+                ["acr-no-reactor", ["progn"]],
+                [
+                    "portable",
+                    [
+                        "if",
+                        [
+                            "or",
+                            ["!=", ["call", "rt_acr_reactor_shard_has_waiters", "w"], 0],
+                            ["!=", ["load", "i64", ["i64->ptr", "pdl_i"], 0], 0]
+                        ],
+                        ["set!", "spin_ok", 0]
+                    ]
+                ]
+            ],
+            [
+                "if",
+                ["!=", "spin_ok", 0],
+                [
+                    "let",
+                    [["sp", "i64", 0], ["spa", "i64", ["sym-addr", "acr_idle_spinner"]]],
+                    ["xchg", "i64", ["i64->ptr", "spa"], 0, "w"],
+                    [
+                        "while",
+                        ["<", "sp", 4096],
+                        [
+                            "if",
+                            [
+                                "or",
+                                ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 80], 0],
+                                ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 8], 0],
+                                [
+                                    ">",
+                                    ["load", "i64", ["i64->ptr", ["+", "tc", 128064]], 0],
+                                    ["load-acq", "i64", ["i64->ptr", ["+", "tc", 127936]], 0]
+                                ],
+                                ["!=", ["load-acq", "i64", ["i64->ptr", "spa"], 0], "w"]
+                            ],
+                            ["break"]
+                        ],
+                        ["spin-hint"],
+                        [
+                            "if",
+                            ["==", ["and", "sp", 255], 255],
+                            [
+                                "progn",
+                                ["set!", "act", ["call", "rt_acr_try_steal", "w", 0]],
+                                ["if", ["!=", "act", 0], ["break"]]
+                            ]
+                        ],
+                        ["set!", "sp", ["+", "sp", 1]]
+                    ],
+                    [
+                        "let-mv",
+                        [["_sp_old", "i64"], ["_sp_ok", "b1"]],
+                        ["cas", "i64", ["i64->ptr", "spa"], 0, "w", 0],
+                        [
+                            "if",
+                            [
+                                "and",
+                                ["==", "act", 0],
+                                [
+                                    "or",
+                                    ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 80], 0],
+                                    ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 8], 0],
+                                    [
+                                        ">",
+                                        ["load", "i64", ["i64->ptr", ["+", "tc", 128064]], 0],
+                                        ["load-acq", "i64", ["i64->ptr", ["+", "tc", 127936]], 0]
+                                    ]
+                                ]
+                            ],
+                            ["continue"]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
 }
 
 /// Assemble the worker loop with the original lexical scopes.

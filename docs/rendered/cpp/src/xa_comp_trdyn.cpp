@@ -3300,15 +3300,15 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
-/// `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
+/// Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, two-sided joins
+/// `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
 [[nodiscard]] AlVal xa_trdyn_cty_find(auto stk, auto n) {
   if (al_is_null(stk) || (n > int64_t{256})) {
     return nullptr;
   } else if (!al_is_null(xa_trdyn_cty_name(al_head(stk)))) {
     return xa_trdyn_cty_name(al_head(stk));
   } else if (al_is_pair(al_head(stk)) &&
-    al_truthy(xa_str_in(al_head(al_head(stk)), "or", "ja")) &&
+    al_equal(al_head(al_head(stk)), "or") &&
     al_is_pair(al_tail(al_head(stk))) &&
     al_is_pair(al_nth(int64_t{1}, al_head(stk)))) {
     return xa_trdyn_cty_find(
@@ -3351,17 +3351,6 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     "hash",
     "vec->list",
     "vec-slice",
-    "vec-sub",
-    "vec-append",
-    "vec-take",
-    "vec-drop",
-    "vec-tail",
-    "vec-copy",
-    "vec-concat",
-    "pvec-ref",
-    "pvec-get",
-    "pvec-get-or",
-    "pvec-len",
     "slice",
     "sub",
     "car",
@@ -3389,31 +3378,6 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     "vec-get-or"
   ))) {
     return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, int64_t{0}, int64_t{2});
-  } else if (al_truthy(xa_str_in(hn, "vec-push", "pvec-push", "pvec-set"))) {
-    return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, int64_t{0}, int64_t{1});
-  } else if (al_equal(hn, "pmap-vec")) {
-    if (al_is_pair(arg_vals) && al_is_pair(al_tail(arg_vals))) {
-      return xa_trdyn_opaque_chk(
-        hn,
-        xa_gtyp_deref_raw(al_nth(int64_t{1}, arg_vals), al_head(dyn)),
-        state
-      );
-    } else {
-      return true;
-    }
-  } else if (al_equal(hn, "pfold")) {
-    if (al_is_pair(arg_vals) &&
-      al_is_pair(al_tail(arg_vals)) &&
-      al_is_pair(al_tail(al_tail(arg_vals))) &&
-      al_is_pair(al_tail(al_tail(al_tail(arg_vals))))) {
-      return xa_trdyn_opaque_chk(
-        hn,
-        xa_gtyp_deref_raw(al_nth(int64_t{3}, arg_vals), al_head(dyn)),
-        state
-      );
-    } else {
-      return true;
-    }
   } else if (al_equal(hn, "map")) {
     return xa_trdyn_opaque_keys(hn, arg_vals, state, dyn);
   } else {
@@ -3426,7 +3390,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   if (al_is_null(al_is_pair(vals)) || (i >= lim)) {
     return true;
   } else {
-    [[maybe_unused]] const auto _c = xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(al_head(vals), al_head(dyn)), state);
+    [[maybe_unused]] const auto _c = xa_trdyn_opaque_chk(hn, xa_gtyp_deref(al_head(vals), al_head(dyn)), state);
     return xa_trdyn_opaque_args(hn, al_tail(vals), state, dyn, (i + int64_t{1}), lim);
   }
 }
@@ -3436,7 +3400,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   if (al_is_null(al_is_pair(vals))) {
     return true;
   } else {
-    [[maybe_unused]] const auto _c = xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(al_head(vals), al_head(dyn)), state);
+    [[maybe_unused]] const auto _c = xa_trdyn_opaque_chk(hn, xa_gtyp_deref(al_head(vals), al_head(dyn)), state);
     return xa_trdyn_opaque_keys(
       hn,
       al_if(al_is_pair(al_tail(vals)), [&]() { return al_tail(al_tail(vals)); }, [&]() { return nullptr; }),

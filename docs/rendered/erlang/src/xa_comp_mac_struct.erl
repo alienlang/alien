@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 104 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 102 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_str_has_upper_p/3, xa_mac_used_sym/2, xa_mac_used_list/3, xa_mac_used_names/2, xa_mac_gensym_pfx/2, xa_mac_gensym/1, xa_mac_bnds_typed_p/1, xa_mac_bnd_var/1, xa_mac_even_len_p/1, xa_rev_prepend_safe/2, xa_mac_build_map_put/2, xa_mac_has_match_str/3, xa_mac_has_match_loop/1, xa_defun_has_ret_p/1, xa_parse_lambda_hdr/1, xa_sym_bang_p/1, xa_defun_split_cap/1, xa_split_defun_sig/1, xa_ret_pred_head_sym_p/1, xa_ret_user_type_head_p/2, xa_ret_or_union_shape_p/1, xa_ret_or_type_args_loop/2, xa_ret_or_type_union_p/2, xa_ret_pred_head_ctx_p/2, xa_ret_pred_head_p/1, xa_split_ret_refinement_tp/4, xa_split_ret_refinement_in/3, xa_cap_name_valid_p/1, xa_fmt_cap_list_loop/2, xa_parse_one_cap_in/2, xa_parse_cap_list_in/4, xa_parse_fn_cap_spec_in/2, xa_split_defun_contracts/4, xa_wrap_ensures_loop/3, xa_wrap_requires_loop/3, xa_wrap_decreases_loop/3, xa_contract_result_names/3, xa_cc_copy_vec/2, xa_cc_copy_map/1, xa_cc_copy_tag_p/1, xa_cc_borrow_read_p/1, xa_cc_str_mem_p/2, xa_cc_pset_union/2, xa_cc_mut_mark/2, xa_cc_mut_init_env/3, xa_cc_mut_shadow_syms/2, xa_cc_mut_mark_call/3, xa_cc_mut_seq/5, xa_cc_mut_eval_let/7, xa_cc_mut_eval_letstar/6, xa_cc_mut_eval_cond/6, xa_cc_mut_eval_case/6, xa_cc_mut_eval_or/6, xa_cc_mut_finish_call/6, xa_cc_mut_eval/5, xa_cc_mut_cont/4, xa_cc_any_consumed_free_p/5, xa_cc_copy_bind/3, xa_cc_shared_binds/2, xa_cc_copy_binds_loop/8, xa_cc_copy_binds/7, xa_cc_copy_binds_u/7, xa_cc_any_free_p/3, xa_wrap_contracts_mv_uq/8, xa_mac_params_need_p/1, xa_mac_ret_needs_p/2, xa_mac_top_needs_p/1, xa_mac_field_name/1, xa_mac_field_type_in/3, xa_chk_not_values_type/1, xa_mac_field_texpr_p_in/3, xa_mac_struct_fields_in_with/3, xa_data_str_hash/4, xa_data_alloc_base_loop/3, xa_data_alloc_base_tag/2, xa_mac_struct_ftypes_in/4, xa_mac_struct_rawftypes/2, xa_mac_validate_fields/4, xa_mac_promotable_builtin_p/1, xa_mac_rewrite_fields_type_promote/4, xa_mac_data_build_vmeta_in/8, xa_mac_data_put_vars/5, xa_chk_user_type_name/2, xa_mac_shad_bi_p/1, xa_mac_mark_shad_bi/2, xa_mac_mark_field_shad/4, xa_mac_mark_data_shad/2, xa_mac_bi_sym/2, xa_mac_collect_hdrs/3, xa_mac_collect_bodies/2, xa_mac_collect_structs/2, xa_mac_struct_fnames/2, xa_mac_struct_mk_params/2, xa_mac_struct_update_fields/7, xa_mac_gen_hdr/2, xa_mac_gen_eff_syms/2, xa_mac_gen_caps/1, xa_mac_gen_defun/5, xa_mac_gen_defun_pure/5, xa_mac_struct_field_fns/12, xa_mac_expand_defstruct/3, xa_mac_data_field_fns/10, xa_mac_data_expand_vars/8, xa_mac_expand_data/3]).
+-export([xa_str_has_upper_p/3, xa_mac_used_sym/2, xa_mac_used_list/3, xa_mac_used_names/2, xa_mac_gensym_pfx/2, xa_mac_gensym/1, xa_mac_bnds_typed_p/1, xa_mac_bnd_var/1, xa_mac_even_len_p/1, xa_rev_prepend_safe/2, xa_mac_build_map_put/2, xa_mac_has_match_str/3, xa_mac_has_match_loop/1, xa_defun_has_ret_p/1, xa_parse_lambda_hdr/1, xa_sym_bang_p/1, xa_defun_split_cap/1, xa_split_defun_sig/1, xa_ret_pred_head_sym_p/1, xa_ret_user_type_head_p/2, xa_ret_or_union_shape_p/1, xa_ret_or_type_args_loop/2, xa_ret_or_type_union_p/2, xa_ret_pred_head_ctx_p/2, xa_ret_pred_head_p/1, xa_split_ret_refinement_tp/4, xa_split_ret_refinement_in/3, xa_cap_name_valid_p/1, xa_fmt_cap_list_loop/2, xa_parse_one_cap_in/2, xa_parse_cap_list_in/4, xa_parse_fn_cap_spec_in/2, xa_split_defun_contracts/4, xa_wrap_ensures_loop/3, xa_wrap_requires_loop/3, xa_wrap_decreases_loop/3, xa_contract_result_names/3, xa_cc_copy_vec/2, xa_cc_copy_map/1, xa_cc_copy_tag_p/1, xa_cc_borrow_read_p/1, xa_cc_str_mem_p/2, xa_cc_pset_union/2, xa_cc_mut_mark/2, xa_cc_mut_init_env/3, xa_cc_mut_shadow_syms/2, xa_cc_mut_mark_call/3, xa_cc_mut_seq/5, xa_cc_mut_eval_let/7, xa_cc_mut_eval_letstar/6, xa_cc_mut_eval_cond/6, xa_cc_mut_eval_case/6, xa_cc_mut_eval_or/6, xa_cc_mut_finish_call/6, xa_cc_mut_eval/5, xa_cc_mut_cont/4, xa_cc_any_consumed_free_p/5, xa_cc_copy_bind/3, xa_cc_shared_binds/2, xa_cc_copy_binds_loop/8, xa_cc_copy_binds/7, xa_cc_copy_binds_u/7, xa_cc_any_free_p/3, xa_wrap_contracts_mv_uq/8, xa_mac_params_need_p/1, xa_mac_ret_needs_p/2, xa_mac_top_needs_p/1, xa_mac_field_name/1, xa_mac_field_type_in/3, xa_chk_not_values_type/1, xa_mac_field_texpr_p_in/3, xa_mac_struct_fields_in_with/3, xa_data_str_hash/4, xa_data_alloc_base_loop/3, xa_data_alloc_base_tag/2, xa_mac_struct_ftypes_in/4, xa_mac_struct_rawftypes/2, xa_mac_validate_fields/4, xa_mac_data_build_vmeta_in/8, xa_mac_data_put_vars/5, xa_chk_user_type_name/2, xa_mac_shad_bi_p/1, xa_mac_mark_shad_bi/2, xa_mac_mark_field_shad/4, xa_mac_mark_data_shad/2, xa_mac_bi_sym/2, xa_mac_collect_hdrs/3, xa_mac_collect_bodies/2, xa_mac_collect_structs/2, xa_mac_struct_fnames/2, xa_mac_struct_mk_params/2, xa_mac_struct_update_fields/7, xa_mac_gen_hdr/2, xa_mac_gen_eff_syms/2, xa_mac_gen_caps/1, xa_mac_gen_defun/5, xa_mac_gen_defun_pure/5, xa_mac_struct_field_fns/12, xa_mac_expand_defstruct/3, xa_mac_data_field_fns/10, xa_mac_data_expand_vars/8, xa_mac_expand_data/3]).
 
 %% Scans a string slice for any ASCII uppercase byte (`A`–`Z`) so frontend and macro scanners can skip
 %% `string-downcase` on already-lowercase identifiers.
@@ -1686,80 +1686,6 @@ end)),
         end
     end.
 
-%% Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
-%% excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
-xa_mac_promotable_builtin_p(S) ->
-    case (al_truthy(xa_builtin_type_name_p(S)) orelse al_truthy(xa_numeric_type_name_p(S))) of
-        true ->
-            al_null(xa_str_in(
-    S,
-    "type",
-    "module",
-    "import",
-    "struct",
-    "data",
-    "values",
-    "_",
-    "t",
-    "nil",
-    "?",
-    "tuple",
-    "or",
-    "record",
-    "dyn"
-));
-        false -> nil
-    end.
-
-%% Opus-R479 / Neon-R479b: Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type
-%% (newtype, struct, data, or type alias), an in-scope value generic type parameter, or a nullary builtin value
-%% type to the equivalent `(name type)` spec with the lowercase type as the field name. A bare-symbol spec in
-%% `(struct Box (OrderId))`, `(data MyBox (B OrderId))` or `(data (Box a) (B a))` otherwise reads as the FIELD
-%% NAME with NO type annotation, so the generated constructor's parameter `(def mkbox (OrderId) ...)` accepts
-%% ANY value and a later read casts into `OrderId` under gradual typing - a silent newtype forgery
-%% (`(take (B 42))` of the sort R434 sealed for `apply`). Form-head keywords, compound-only type constructors,
-%% parameterized (arity > 0) declared types, and non-type names keep their untyped field meaning, and improper
-%% field-list tails are preserved verbatim so `xa-mac-validate-fields` still rejects malformed dotted lists.
-xa_mac_rewrite_fields_type_promote(Fields, Stbl, Tpset, Acc) ->
-    case (Fields =:= nil orelse Fields =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case (not (is_list(Fields) andalso Fields =/= [])) of
-            true -> xa_rev_prepend(Acc, Fields);
-            false -> Sp = al_car(Fields),
-            Bare = (is_atom(Sp) andalso (not (Sp =:= nil orelse Sp =:= [])) andalso (not (Sp =:= true))),
-            case (Bare =:= nil orelse Bare =:= []) of
-                true -> xa_mac_rewrite_fields_type_promote(al_cdr(Fields), Stbl, Tpset, al_cons(Sp, Acc));
-                false -> Fnm = string:lowercase(al_str(Sp)),
-                Td = xa_avl_get(("__typ_decl:" ++ Fnm), Stbl),
-                Nt = case (Td =:= nil orelse Td =:= []) of
-                    true -> xa_avl_get((" ?ntmeta:" ++ Fnm), Stbl);
-                    false -> nil
-                end,
-                Prom = case (not (Td =:= nil orelse Td =:= [])) of
-                    true -> (al_nth(1, al_cdr(Td)) =:= 0);
-                    false -> case (not (Nt =:= nil orelse Nt =:= [])) of
-                        true -> (al_nth(1, al_cdr(Nt)) =:= 0);
-                        false -> case ((not al_null(xa_sb_has_p(Fnm, Tpset))) andalso
-                            (al_len(Fnm) > 0) andalso
-                            (not (al_at(Fnm, 0) =:= 33))) of
-                            true -> true;
-                            false -> xa_mac_promotable_builtin_p(Fnm)
-                        end
-                    end
-                end,
-                xa_mac_rewrite_fields_type_promote(
-                    al_cdr(Fields),
-                    Stbl,
-                    Tpset,
-                    al_cons(case al_truthy(Prom) of
-                        true -> [al_sym(Fnm), Sp];
-                        false -> Sp
-                    end, Acc)
-                )
-            end
-        end
-    end.
-
 %% Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata.
 xa_mac_data_build_vmeta_in(Tname, Vars, Base, Idx, Acc, Racc, Stbl, Tpset) ->
     case (Vars =:= nil orelse Vars =:= []) of
@@ -1782,11 +1708,10 @@ xa_mac_data_build_vmeta_in(Tname, Vars, Base, Idx, Acc, Racc, Stbl, Tpset) ->
                         case al_truthy(xa_str_in(Vname, "nil", "t", "_", "record", ":")) of
                             true -> error(("Data error: reserved variant name " ++ Vname));
                             false ->
-                                Fspecs0 = case (is_list(V) andalso V =/= []) of
+                                Fspecs = case (is_list(V) andalso V =/= []) of
                                     true -> al_cdr(V);
                                     false -> nil
                                 end,
-                                Fspecs = xa_mac_rewrite_fields_type_promote(Fspecs0, Stbl, Tpset, nil),
                                 _Fchk = xa_mac_validate_fields(Fspecs, "Data error", (Tname ++ ("/" ++ Vname)), nil),
                                 Fnames = xa_mac_struct_fnames(Fspecs, nil),
                                 Ftypes = xa_mac_struct_ftypes_in(Fspecs, Stbl, Tpset, nil),
@@ -2037,8 +1962,7 @@ xa_mac_collect_bodies(Forms, Stbl) ->
                             Ntparams = al_nth(1, Hinfo),
                             Tparams = al_nth(2, Hinfo),
                             Tpset = xa_str_list_to_avl(Tparams, nil),
-                            Fields0 = xa_mac_struct_fields_in_with(F, Stbl, Tpset),
-                            Fields = xa_mac_rewrite_fields_type_promote(Fields0, Stbl, Tpset, nil),
+                            Fields = xa_mac_struct_fields_in_with(F, Stbl, Tpset),
                             _Fchk = xa_mac_validate_fields(Fields, "Struct error", Nstr, nil),
                             Ftypes = xa_mac_struct_ftypes_in(Fields, Stbl, Tpset, nil),
                             Isf64raw = case (Ntparams =:= 0) of true -> xa_typ_all_f64_fields_p(Ftypes); false -> nil end,
@@ -2252,8 +2176,7 @@ xa_mac_expand_defstruct(Form, Stbl, Acc) ->
         false -> nil
     end,
     Tpset = xa_str_list_to_avl(Tparams, nil),
-    Fields0 = xa_mac_struct_fields_in_with(Form, Stbl, Tpset),
-    Fields = xa_mac_rewrite_fields_type_promote(Fields0, Stbl, Tpset, nil),
+    Fields = xa_mac_struct_fields_in_with(Form, Stbl, Tpset),
     Tag = al_sym(("__struct_" ++ Nstr)),
     Nf = xa_list_len(Fields),
     Fnames = xa_mac_struct_fnames(Fields, nil),
@@ -2394,11 +2317,10 @@ xa_mac_data_expand_vars(Vars, Tsym, Tpsyms, Base, Idx, Tpset, Stbl, Acc) ->
                 true -> string:lowercase(al_str(V));
                 false -> string:lowercase(al_str(al_car(V)))
             end,
-            Fspecs0 = case is_atom(V) of
+            Fspecs = case is_atom(V) of
                 true -> nil;
                 false -> al_cdr(V)
             end,
-            Fspecs = xa_mac_rewrite_fields_type_promote(Fspecs0, Stbl, Tpset, nil),
             Tagk = (Base + Idx),
             M = xa_list_len(Fspecs),
             Fnames = xa_mac_struct_fnames(Fspecs, nil),

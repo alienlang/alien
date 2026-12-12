@@ -471,14 +471,9 @@
     (let ((r (fxand sz 511)))
       (if (fx= r 0) 0 (fx- 512 r))))
 
-  ;; Precomputed USTAR/PAX header plan for one archive entry (pure, no !strbuf).
-  (struct TarPlan
-    (elen i64) (need-pax bool) (pax-data str) (pax-sz i64) (pax-pad i64)
-    (hdr-name str) (hdr-prefix str) (mode i64) (ustar-sz i64) (ustar-mtime i64) (tf i64)
-    (data str) (sz i64) (pad-len i64))
-
-  ;; Computes USTAR/PAX header layout and byte length for one validated entry.
-  (def- tar-plan-entry ((e ArchiveEntry) (canon-path str)) -> TarPlan
+  ;; Appends one entry's USTAR header (and optional PAX header) directly onto sb, checking output cap first.
+  (def- tar-push-entry! ((sb !strbuf) (e ArchiveEntry) (canon-path str) (out-len i64) (chunks (list str))
+                         (rest (list ArchiveEntry))) -> (res/Result str str)
     (let* ((is-dir (eq (archiveentry-kind e) 'dir))
            (wire-path (if is-dir (cat canon-path "/") canon-path))
            (data (archiveentry-data e))
@@ -505,24 +500,29 @@
                        ""))
            (pax-sz (len pax-data))
            (pax-pad (if need-pax (tar-pad-len pax-sz) 0))
-           (elen (fx+ (if need-pax (fx+ 512 (fx+ pax-sz pax-pad)) 0) (fx+ 512 (fx+ sz pad-len))))
-           (hdr-name (cond (need-pax (if need-path (tar-fallback-name wire-path is-dir) wire-path))
-                           ((null sp) wire-path) (t (cdr sp))))
-           (hdr-prefix (if (or need-pax (null sp)) "" (car sp))))
-      (make-tarplan elen need-pax pax-data pax-sz pax-pad hdr-name hdr-prefix mode ustar-sz ustar-mtime tf data sz pad-len)))
-
-  ;; Writes one planned entry's USTAR header (and optional PAX header) onto sb in place.
-  (def- tar-emit-hdr! ((sb !strbuf) (tp TarPlan)) -> !strbuf
-    (if (tarplan-need-pax tp)
-      (let* (((p1 !strbuf) (tar-push-header! sb "PaxHeader/entry" "" 420 (tarplan-pax-sz tp) 0 120))
-             ((p2 !strbuf) (push-zeros! (strbuf-push-str! p1 (tarplan-pax-data tp)) (tarplan-pax-pad tp))))
-        (tar-push-header! p2 (tarplan-hdr-name tp) "" (tarplan-mode tp) (tarplan-ustar-sz tp)
-                          (tarplan-ustar-mtime tp) (tarplan-tf tp)))
-      (tar-push-header! sb (tarplan-hdr-name tp) (tarplan-hdr-prefix tp) (tarplan-mode tp)
-                        (tarplan-ustar-sz tp) (tarplan-ustar-mtime tp) (tarplan-tf tp))))
+           (elen (fx+ (if need-pax (fx+ 512 (fx+ pax-sz pax-pad)) 0) (fx+ 512 (fx+ sz pad-len)))))
+      (if (> elen (fx- (max-output-bytes) out-len))
+        (res/Err "archive: output exceeds 64 MiB limit")
+        (let* (((s1 !strbuf)
+                 (cond
+                   (need-pax
+                    (let* (((p1 !strbuf) (tar-push-header! sb "PaxHeader/entry" "" 420 pax-sz 0 120))
+                           ((p2 !strbuf) (push-zeros! (strbuf-push-str! p1 pax-data) pax-pad))
+                           (fb-name (if need-path (tar-fallback-name wire-path is-dir) wire-path)))
+                      (tar-push-header! p2 fb-name "" mode ustar-sz ustar-mtime tf)))
+                   ((null sp)
+                    (tar-push-header! sb wire-path "" mode ustar-sz ustar-mtime tf))
+                   (t
+                    (tar-push-header! sb (cdr sp) (car sp) mode ustar-sz ustar-mtime tf)))))
+          (if (fx< sz 512)
+            (let (((s2 !strbuf) (push-zeros! (if (fx= sz 0) s1 (strbuf-push-str! s1 data)) pad-len)))
+              (if (fx>= (strbuf-len s2) 262144)
+                (tar-pack-loop rest (fx+ out-len elen) (strbuf-new 4096) (cons (strbuf-to-str s2) chunks))
+                (tar-pack-loop rest (fx+ out-len elen) s2 chunks)))
+            (tar-pack-loop rest (fx+ out-len elen) (push-zeros! (strbuf-new 1024) pad-len)
+                           (cons data (cons (strbuf-to-str s1) chunks))))))))
 
   ;; Encodes entries in order using a bounded !strbuf for headers/tiny files (< 512 B) and borrowed fragments for >= 512 B blobs.
-  ;; Strictly self-tail-recursive so large archives stay O(1) stack on Wasm32 --wasm-no-tail-call.
   (def- tar-pack-loop ((es (list ArchiveEntry)) (out-len i64) (sb !strbuf) (chunks (list str)))
     -> (res/Result str str)
     (if (null es)
@@ -532,21 +532,7 @@
           (res/Ok (bytes-concat (reverse (cons tail chunks))))))
       (let ((e (car es)))
         (bind-ok ((canon (validate-encode-entry e)))
-          (let* ((tp (tar-plan-entry e canon))
-                 (elen (tarplan-elen tp)))
-            (if (> elen (fx- (max-output-bytes) out-len))
-              (res/Err "archive: output exceeds 64 MiB limit")
-              (let* (((s1 !strbuf) (tar-emit-hdr! sb tp))
-                     (sz (tarplan-sz tp))
-                     (data (tarplan-data tp))
-                     (pad-len (tarplan-pad-len tp)))
-                (if (fx< sz 512)
-                  (let (((s2 !strbuf) (push-zeros! (if (fx= sz 0) s1 (strbuf-push-str! s1 data)) pad-len)))
-                    (if (fx>= (strbuf-len s2) 262144)
-                      (tar-pack-loop (cdr es) (fx+ out-len elen) (strbuf-new 4096) (cons (strbuf-to-str s2) chunks))
-                      (tar-pack-loop (cdr es) (fx+ out-len elen) s2 chunks)))
-                  (tar-pack-loop (cdr es) (fx+ out-len elen) (push-zeros! (strbuf-new 1024) pad-len)
-                                 (cons data (cons (strbuf-to-str s1) chunks)))))))))))
+          (tar-push-entry! sb e canon out-len chunks (cdr es))))))
 
   ;; Estimates initial !strbuf capacity for tar-pack up to the first >= 512 B borrowed blob (capped at 256 KiB).
   (def- tar-init-cap ((es (list ArchiveEntry)) (acc i64)) -> i64

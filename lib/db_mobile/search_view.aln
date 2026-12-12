@@ -713,7 +713,23 @@
              (bit (fxshl 1 (fxand ord 31))))
         (mark-post-ords1! pords (fx+ i 1) hi (i64-vec-set bs wi (fxor (i64-vec-ref bs wi) bit))))))
 
-  ;; Pass A: stream sorted terms `0..nt-1` collecting ONLY `(pref . count)` pairs (strictly self-tail-recursive).
+  ;; Pass A step 2: count & reset `bs2` if `cp2` changed, mark `ti`, and continue (ZERO `i32-vec` allocations!).
+  (def- count-p12-step2 ((terms (vec str)) (poff i32-vec) (pords i32-vec) (ti i64) (nt i64) (nw i64)
+                         (p1 (? str)) (bs1 !i64-vec) (cp2 (? str)) (bs2 !i64-vec) (p2 (? str)) (do2 bool)
+                         (acc (list (pair str i64)))) -> (list (pair str i64))
+    (let ((lo (i32-vec-ref poff ti)) (hi (i32-vec-ref poff (fx+ ti 1))))
+      (if (and do2 (not (null cp2)))
+        (let* ((c2 (su/bitset-count bs2 0 nw 0))
+               (acc2 (cons (cons cp2 c2) acc))
+               ((bs1b !i64-vec) (mark-post-ords1! pords lo hi bs1))
+               ((bs2z !i64-vec) (i64-vec-make nw 0))
+               ((bs2b !i64-vec) (if (null p2) bs2z (mark-post-ords1! pords lo hi bs2z))))
+          (count-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bs1b p2 bs2b acc2))
+        (let* (((bs1b !i64-vec) (mark-post-ords1! pords lo hi bs1))
+               ((bs2b !i64-vec) (if (null p2) bs2 (mark-post-ords1! pords lo hi bs2))))
+          (count-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bs1b p2 bs2b acc)))))
+
+  ;; Pass A: stream sorted terms `0..nt-1` collecting ONLY `(pref . count)` pairs (ZERO `p12-raw` allocation!).
   (def- count-p12-loop ((terms (vec str)) (poff i32-vec) (pords i32-vec) (ti i64) (nt i64) (nw i64)
                         (cp1 (? str)) (bs1 !i64-vec) (cp2 (? str)) (bs2 !i64-vec)
                         (acc (list (pair str i64)))) -> (list (pair str i64))
@@ -721,28 +737,16 @@
       (let* ((acc1 (if (null cp1) acc (cons (cons cp1 (su/bitset-count bs1 0 nw 0)) acc)))
              (acc2 (if (null cp2) acc1 (cons (cons cp2 (su/bitset-count bs2 0 nw 0)) acc1))))
         acc2)
-      (let* ((tm (vec-ref terms ti)) (p1 (su/prefix-cps tm 1)) (p2 (su/prefix-cps tm 2))
+      (let* ((tm (vec-ref terms ti))
+             (p1 (su/prefix-cps tm 1))
+             (p2 (su/prefix-cps tm 2))
              (do1 (and (not (null cp1)) (not (and (not (null p1)) (equal cp1 p1)))))
-             (do2 (and (not (null cp2)) (not (and (not (null p2)) (equal cp2 p2)))))
-             (lo (i32-vec-ref poff ti)) (hi (i32-vec-ref poff (fx+ ti 1))))
+             (do2 (and (not (null cp2)) (not (and (not (null p2)) (equal cp2 p2))))))
         (if (and do1 (not (null cp1)))
-          (let* ((acc1 (cons (cons cp1 (su/bitset-count bs1 0 nw 0)) acc))
-                 ((bs1b !i64-vec) (mark-post-ords1! pords lo hi (i64-vec-make nw 0))))
-            (if (and do2 (not (null cp2)))
-              (let* ((acc2 (cons (cons cp2 (su/bitset-count bs2 0 nw 0)) acc1))
-                     ((bs2z !i64-vec) (i64-vec-make nw 0))
-                     ((bs2b !i64-vec) (if (null p2) bs2z (mark-post-ords1! pords lo hi bs2z))))
-                (count-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bs1b p2 bs2b acc2))
-              (let (((bs2b !i64-vec) (if (null p2) bs2 (mark-post-ords1! pords lo hi bs2))))
-                (count-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bs1b p2 bs2b acc1))))
-          (let (((bs1b !i64-vec) (mark-post-ords1! pords lo hi bs1)))
-            (if (and do2 (not (null cp2)))
-              (let* ((acc2 (cons (cons cp2 (su/bitset-count bs2 0 nw 0)) acc))
-                     ((bs2z !i64-vec) (i64-vec-make nw 0))
-                     ((bs2b !i64-vec) (if (null p2) bs2z (mark-post-ords1! pords lo hi bs2z))))
-                (count-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bs1b p2 bs2b acc2))
-              (let (((bs2b !i64-vec) (if (null p2) bs2 (mark-post-ords1! pords lo hi bs2))))
-                (count-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bs1b p2 bs2b acc))))))))
+          (let ((c1 (su/bitset-count bs1 0 nw 0)))
+            (count-p12-step2 terms poff pords ti nt nw p1 (i64-vec-make nw 0) cp2 bs2 p2 do2
+                             (cons (cons cp1 c1) acc)))
+          (count-p12-step2 terms poff pords ti nt nw p1 bs1 cp2 bs2 p2 do2 acc)))))
 
   ;; Build `p12-ks`, `p12-poff`, and `(map str i64)` write-offset lookup from sorted `(pref . count)` list.
   (def- build-p12-meta ((xs (list (pair str i64))) (i i64) (off i64)
@@ -771,40 +775,42 @@
           (drain-bs-ro! bs (fx+ i 1) nw out pos)
           (drain-bs-ro! bs (fx+ i 1) nw (drain-word-ro! w (fxshl i 5) 0 out pos) (fx+ pos (su/popcount32 w)))))))
 
+  ;; Pass B step 2: drain `bs2` directly into `out` if `cp2` changed, mark `ti`, and continue.
+  (def- fill-p12-step2 ((terms (vec str)) (poff i32-vec) (pords i32-vec) (ti i64) (nt i64) (nw i64)
+                        (p1 (? str)) (bs1 !i64-vec) (cp2 (? str)) (bs2 !i64-vec) (p2 (? str)) (do2 bool)
+                        (omap (map str i64)) (out !i32-vec)) -> i32-vec
+    (let ((lo (i32-vec-ref poff ti)) (hi (i32-vec-ref poff (fx+ ti 1))))
+      (if (and do2 (not (null cp2)))
+        (let* (((out1 !i32-vec) (drain-bs-ro! bs2 0 nw out (get omap cp2)))
+               ((bs1b !i64-vec) (mark-post-ords1! pords lo hi bs1))
+               ((bs2z !i64-vec) (i64-vec-make nw 0))
+               ((bs2b !i64-vec) (if (null p2) bs2z (mark-post-ords1! pords lo hi bs2z))))
+          (fill-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bs1b p2 bs2b omap out1))
+        (let* (((bs1b !i64-vec) (mark-post-ords1! pords lo hi bs1))
+               ((bs2b !i64-vec) (if (null p2) bs2 (mark-post-ords1! pords lo hi bs2))))
+          (fill-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bs1b p2 bs2b omap out)))))
+
   ;; Conditionally drain `bs` into `out` when `cp` is non-null (preserves static `!i32-vec` uniqueness).
   (def- drain-if-p! ((cp (? str)) (bs i64-vec) (nw i64) (omap (map str i64)) (out !i32-vec)) -> !i32-vec
     (cond
       ((null cp) out)
       (t (drain-bs-ro! bs 0 nw out (get omap cp)))))
 
-  ;; Pass B: stream sorted terms `0..nt-1` draining bitsets directly into single flat `out` `!i32-vec` (self-tail-rec).
+  ;; Pass B: stream sorted terms `0..nt-1` draining bitsets directly into single flat `out` `!i32-vec`.
   (def- fill-p12-loop ((terms (vec str)) (poff i32-vec) (pords i32-vec) (ti i64) (nt i64) (nw i64)
                        (cp1 (? str)) (bs1 !i64-vec) (cp2 (? str)) (bs2 !i64-vec)
                        (omap (map str i64)) (out !i32-vec)) -> i32-vec
     (if (fx>= ti nt)
       (drain-if-p! cp2 bs2 nw omap (drain-if-p! cp1 bs1 nw omap out))
-      (let* ((tm (vec-ref terms ti)) (p1 (su/prefix-cps tm 1)) (p2 (su/prefix-cps tm 2))
+      (let* ((tm (vec-ref terms ti))
+             (p1 (su/prefix-cps tm 1))
+             (p2 (su/prefix-cps tm 2))
              (do1 (and (not (null cp1)) (not (and (not (null p1)) (equal cp1 p1)))))
-             (do2 (and (not (null cp2)) (not (and (not (null p2)) (equal cp2 p2)))))
-             (lo (i32-vec-ref poff ti)) (hi (i32-vec-ref poff (fx+ ti 1))))
+             (do2 (and (not (null cp2)) (not (and (not (null p2)) (equal cp2 p2))))))
         (if (and do1 (not (null cp1)))
-          (let* (((out1 !i32-vec) (drain-bs-ro! bs1 0 nw out (get omap cp1)))
-                 ((bs1b !i64-vec) (mark-post-ords1! pords lo hi (i64-vec-make nw 0))))
-            (if (and do2 (not (null cp2)))
-              (let* (((out2 !i32-vec) (drain-bs-ro! bs2 0 nw out1 (get omap cp2)))
-                     ((bs2z !i64-vec) (i64-vec-make nw 0))
-                     ((bs2b !i64-vec) (if (null p2) bs2z (mark-post-ords1! pords lo hi bs2z))))
-                (fill-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bs1b p2 bs2b omap out2))
-              (let (((bs2b !i64-vec) (if (null p2) bs2 (mark-post-ords1! pords lo hi bs2))))
-                (fill-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bs1b p2 bs2b omap out1))))
-          (let (((bs1b !i64-vec) (mark-post-ords1! pords lo hi bs1)))
-            (if (and do2 (not (null cp2)))
-              (let* (((out2 !i32-vec) (drain-bs-ro! bs2 0 nw out (get omap cp2)))
-                     ((bs2z !i64-vec) (i64-vec-make nw 0))
-                     ((bs2b !i64-vec) (if (null p2) bs2z (mark-post-ords1! pords lo hi bs2z))))
-                (fill-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bs1b p2 bs2b omap out2))
-              (let (((bs2b !i64-vec) (if (null p2) bs2 (mark-post-ords1! pords lo hi bs2))))
-                (fill-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bs1b p2 bs2b omap out))))))))
+          (let (((out1 !i32-vec) (drain-bs-ro! bs1 0 nw out (get omap cp1))))
+            (fill-p12-step2 terms poff pords ti nt nw p1 (i64-vec-make nw 0) cp2 bs2 p2 do2 omap out1))
+          (fill-p12-step2 terms poff pords ti nt nw p1 bs1 cp2 bs2 p2 do2 omap out)))))
 
   ;; Copy `src[0..n)` into `dst[off..off+n)` (100% tail-recursive).
   (def- copy-i32-at ((src i32-vec) (i i64) (n i64) (dst !i32-vec) (off i64)) -> !i32-vec

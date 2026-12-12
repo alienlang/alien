@@ -24,8 +24,6 @@ const ampk_tier ampk_tier_neon = {
     ampk_dot_q6_k_a8_256_neon,
     ampk_dot_q6_k_l3_a8_256_neon,
     ampk_dot_q6_k_mt_a8_256_neon,
-    NULL,
-    NULL,
     ampk_dot_f32_neon,
 };
 #else

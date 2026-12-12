@@ -1,5 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 4 effectful]
-from __future__ import annotations
+# [Alien pure view (python) | 128 fns, 0 structs | 4 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -851,14 +850,6 @@ def xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fa
     )
     return xa_be_x64_compile_fn_legalized(xa_be_x64_legalize_fpx(air_l_fn0, p, al_bool((not (rt is None)))), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m)
 
-# Merge `nhr` function set keys into `nogc` map so every callee in a GFP `nhr` map is also known `nogc`.
-# local
-def xa_be_x64_nhr_union_nogc(ks, acc):
-    if (ks is None):
-        return acc
-    else:
-        return xa_be_x64_nhr_union_nogc(tail(ks), map_put(acc, head(ks), True))
-
 # Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 def xa_be_x64_compile_fn_legalized(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m):
     if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "x64-hw-leaf")) and
@@ -902,7 +893,7 @@ def xa_be_x64_compile_fn_legalized(air_l_fn0, fn_lbl_map, data_map, cmod, fast_r
             if al_truthy(is_nhr)
             else target0
         )
-        eff_nogc = (nogc_fns if (not al_truthy(is_nhr)) else ((nhr_tag if al_truthy(xa_cmod_map_p(nhr_tag)) else map_put({}, fn0_name, True)) if (nogc_fns is None) else (xa_be_x64_nhr_union_nogc(map_keys(nhr_tag), nogc_fns) if al_truthy(xa_cmod_map_p(nhr_tag)) else (nogc_fns if (fn0_name in nogc_fns) else map_put(nogc_fns, fn0_name, True)))))
+        eff_nogc = (nogc_fns if (not al_truthy(is_nhr)) else (map_put({}, fn0_name, True) if (nogc_fns is None) else (nogc_fns if (fn0_name in nogc_fns) else map_put(nogc_fns, fn0_name, True))))
         rm = xa_be_x64_ra_remat_ipra(air_l_fn0, fast_ra_p, check_p, target, eff_nogc, ipra_m)
         air_l_fn = nth(0, rm)
         mir_res = nth(1, rm)
@@ -1928,84 +1919,4 @@ def xa_be_x64_dedup_lea_r11(ir):
         return xa_be_x64_dedup_lea11_loop(ir, None, None)
     else:
         return ir
-
-# Build a map from each local label `(0 lbl)` to its instruction-list tail in `xs`.
-# local
-def xa_be_x64_lbl_tail_map(xs, m):
-    if (xs is None):
-        return m
-    else:
-        ins = head(xs)
-        return xa_be_x64_lbl_tail_map(tail(xs), (map_put(m, nth(1, ins), tail(xs)) if al_num_eq(head(ins), 0) else m))
-
-# Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
-# local
-def xa_be_x64_r11_dead_wl(cur, wl, lbl_m, defs, seen, budget: int):
-    if (budget <= 0):
-        return None
-    elif (cur is None):
-        if (wl is None):
-            return True
-        else:
-            return xa_be_x64_r11_dead_wl(head(wl), tail(wl), lbl_m, defs, seen, al_wrap((budget - 1)))
-    else:
-        ins = head(cur)
-        op = head(ins)
-        b1 = al_wrap((budget - 1))
-        if al_num_eq(op, 0):
-            lbl = nth(1, ins)
-            if (lbl in seen):
-                return xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
-            else:
-                return xa_be_x64_r11_dead_wl(tail(cur), wl, lbl_m, defs, map_put(seen, lbl, True), b1)
-        elif al_num_eq(op, 21):
-            return xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
-        elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
-            tgt = nth(1, ins)
-            if (tgt in lbl_m):
-                if (tgt in seen):
-                    return xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
-                else:
-                    return xa_be_x64_r11_dead_wl(lbl_m.get(tgt), wl, lbl_m, defs, map_put(seen, tgt, True), b1)
-            elif al_truthy(xa_be_x64_r11_ext_clobber_p(tgt, defs)):
-                return xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
-            else:
-                return None
-        elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
-            tgt = nth(2, ins)
-            if (tgt in lbl_m):
-                wl1 = (wl if (tgt in seen) else cons(lbl_m.get(tgt), wl))
-                s1 = (seen if (tgt in seen) else map_put(seen, tgt, True))
-                return xa_be_x64_r11_dead_wl(tail(cur), wl1, lbl_m, defs, s1, b1)
-            elif al_truthy(xa_be_x64_r11_ext_clobber_p(tgt, defs)):
-                return xa_be_x64_r11_dead_wl(tail(cur), wl, lbl_m, defs, seen, b1)
-            else:
-                return None
-        elif al_num_eq(op, 9):
-            if al_truthy(xa_be_x64_r11_ext_clobber_p(nth(1, ins), defs)):
-                return xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
-            else:
-                return None
-        elif (al_num_eq(op, 78) or al_num_eq(op, 139)):
-            if al_num_eq(nth(2, ins), 11):
-                return None
-            else:
-                return xa_be_x64_r11_dead_wl(tail(cur), wl, lbl_m, defs, seen, b1)
-        else:
-            u = xa_be_x64_lv_step(ins, 0, None, None, None, 61759)
-            a = xa_be_x64_lv_step(ins, 131071, None, None, None, 61759)
-            if (not al_num_eq((u & 2048), 0)):
-                return None
-            elif al_num_eq((a & 2048), 0):
-                return xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
-            else:
-                return xa_be_x64_r11_dead_wl(tail(cur), wl, lbl_m, defs, seen, b1)
-
-# True when `r11` is provably dead on every path forward from `xs` in acyclic function IR `ir` (fails closed).
-def xa_be_x64_r11_dead_cfg_p(xs, lbl_m, defs):
-    return xa_be_x64_r11_dead_wl(xs, None, lbl_m, defs, {}, 96)
-
-# Build local label-to-tail lookup map for `xa-be-x64-r11-dead-cfg-p`.
-def xa_be_x64_tc_ovf_lbl_tails(ir):
-    return xa_be_x64_lbl_tail_map(ir, {})
 

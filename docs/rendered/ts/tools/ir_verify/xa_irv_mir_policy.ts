@@ -1534,8 +1534,7 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_aes256_gcm_siv_seal") ||
         al_equal(nm, "rt_b_bytes_aes256_gcm_siv_open") ||
         al_equal(nm, "rt_b_bytes_keccak_sponge") ||
-        al_equal(nm, "rt_b_bytes_keccak_xof4x") ||
-        al_equal(nm, "rt_b_bytes_sha256_slice"))) {
+        al_equal(nm, "rt_b_bytes_keccak_xof4x"))) {
         return 4n;
       } else if ((al_equal(nm, "rt_b_bytes_blake2b_param") || al_equal(nm, "rt_b_bytes_sha256_from_midstate"))) {
         return 5n;
@@ -3771,13 +3770,14 @@ function xavCfiSrcBits(a: bigint, r: bigint): bigint {
   return ((al_truthy(xavCfiHasP(a, 0n, r)) ? 1n : 0n) | (al_truthy(xavCfiHasP(a, 16n, r)) ? 2n : 0n));
 }
 
-/**
- * F/S bits a qword store records for an immediate: forged (1) when its low 3 bits are the closure tag 4, and
- * static-derived (2) when it may be an absolute mapped address (>= 64 KiB, xav-cfi-abs-imm-p).
- */
+/** F/S bits a qword store records for an immediate: forged when its low 3 bits are the closure tag 4. */
 // local
 function xavCfiImmBits(imm: unknown): bigint {
-  return (((numberp(imm) && (!f64p(imm)) && al_equal(al_mod(imm, 8n), 4n)) ? 1n : 0n) | (al_truthy(xavCfiAbsImmP(imm)) ? 2n : 0n));
+  if ((numberp(imm) && (!f64p(imm)) && al_equal(al_mod(imm, 8n), 4n))) {
+    return 1n;
+  } else {
+    return 0n;
+  }
 }
 
 /**
@@ -4017,7 +4017,7 @@ export function xavAmirCfiRegs(ins: readonly unknown[], prevIns: unknown, st: Xa
     }
     case 4n:
     {
-      return [xavCfaPut(a0, d, al_bool((!((xavCfiImmBits(xavI2(ins)) & 1n) === 0n))), xavCfiAbsImmP(xavI2(ins)), null), b0];
+      return [xavCfaPut(a0, d, al_bool((xavCfiImmBits(xavI2(ins)) === 1n)), xavCfiAbsImmP(xavI2(ins)), null), b0];
     }
     case 148n:
     {
@@ -4077,8 +4077,8 @@ function xavAmirCfiTagA(ins: readonly unknown[], prevIns: unknown, st: XaiAmirSt
     return a0;
   } else if (al_truthy(xavAmirStaticTagP(prevIns, base, k, codeLbls))) {
     return xavCfaPut(a0, d, null, true, null);
-  } else if (((!((al_at(st, 3n) & xavBit(base)) === 0n)) && (k >= 1n) && (k <= 6n))) {
-    return xavCfaPut(a0, d, al_bool((k === 4n)), null, null);
+  } else if (((!((al_at(st, 3n) & xavBit(base)) === 0n)) && (!((k & 7n) === 0n)))) {
+    return xavCfaPut(a0, d, al_bool(((k & 7n) === 4n)), null, null);
   } else if (((op === 14n) && al_equal(k, 0n))) {
     return xavCfaPut(a0, d, ((!al_truthy(dfx)) ? xavCfiHasP(a, 0n, base) : null), xavCfiHasP(a, 16n, base), xavCfiHasP(a, 32n, base));
   } else {

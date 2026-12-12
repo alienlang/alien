@@ -2154,10 +2154,7 @@ end, La1);
                 DataMap,
                 St
             ),
-            case (al_car(Res) =:= "never") of
-                true -> xa_be_a64_emit_jump_to_bref(Bid, Fbref, NextBid, AirFn, Ctx, al_cdr(Res));
-                false -> xa_be_a64_emit_cc_br(al_car(Res), Bid, Tbref, Fbref, NextBid, AirFn, Ctx, al_cdr(Res))
-            end
+            xa_be_a64_emit_cc_br(al_car(Res), Bid, Tbref, Fbref, NextBid, AirFn, Ctx, al_cdr(Res))
         end
     end.
 

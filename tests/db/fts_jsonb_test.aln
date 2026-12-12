@@ -829,33 +829,6 @@
        (check "fts-large-casefold" (fx= (len (fts/fts-search-bm25 idx "gamma" 10)) 10))
        (check "fts-english-nonfast-build" (equal (res-ids (fts/fts-search-bm25 eng "runner" 5) nil) (list 0))))))
 
-;; Repeat string s k times for O(1)-stack JSONB escape testing.
-(def- r487-rep-str ((s str) (k i64) (sb !strbuf)) -> str
-  (if (fx<= k 0) (strbuf-to-str sb) (r487-rep-str s (fx- k 1) (strbuf-push-str! sb s))))
-
-;; Build a JSON array of n integer elements to test O(1)-stack jsonb-set list-replace-at.
-(def- r487-mk-arr ((i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 93))
-    (r487-mk-arr (fx+ i 1) n (strbuf-push-str! (if (fx= i 0) sb (strbuf-push-byte! sb 44)) "1"))))
-
-;; Build n small JSONB documents for O(1)-stack GIN build + rehash testing.
-(def- r487-mk-gin-docs ((i i64) (n i64) (out (!vec jb/Jsonb))) -> (vec jb/Jsonb)
-  (if (fx>= i n) out
-    (r487-mk-gin-docs (fx+ i 1) n
-      (put out i (must-jsonb (cat "{\"a\":" (str i) ",\"b\":" (str (fx+ i 1)) ",\"c\":" (str (fx+ i 2)) ",\"d\":" (str (fx+ i 3)) "}"))))))
-
-;; R487: Verify O(1)-stack JSONB escaped string parse, large-array jsonb-set, and 800-doc jsonb-gin-build.
-(def- test-r487-jsonb-gin-stack () -> i64 !io
-  (let* ((esc-s (cat "\"" (r487-rep-str "\\n" 3500 (strbuf-new 8192)) "\""))
-         (arr-j (must-jsonb (r487-mk-arr 0 4000 (strbuf-push-byte! (strbuf-new 16384) 91))))
-         (docs (r487-mk-gin-docs 0 800 (vec-make 800 (must-jsonb "{}"))))
-         (gin (jg/jsonb-gin-build docs))
-         (q (must-jsonb "{\"a\":799}")))
-    (+ (check "r487-jsonb-3500-escapes" (res/ok-p (jb/jsonb-parse esc-s)))
-       (check "r487-jsonb-set-4000-arr" (res/ok-p (jb/jsonb-set arr-j (list "3999") (must-jsonb "99"))))
-       (check "r487-gin-800-docs-count" (fx= (jg/jsonb-gin-doc-count gin) 800))
-       (check "r487-gin-800-docs-lookup" (equal (jg/jsonb-gin-contains gin q) (list 799))))))
-
 ;; Run all FTS + JSONB suites and report the failure count.
 (def main () -> i64 !io
   (let* ((f1 (test-fts-bm25))
@@ -869,8 +842,7 @@
          (f9 (test-r70-fts-regressions))
          (f10 (test-r72-codec-regressions))
          (f11 (test-fts-large-build))
-         (f12 (test-r487-jsonb-gin-stack))
-         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ (+ f7 f8) (+ (+ f9 f10) (+ f11 f12)))))))
+         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ (+ f7 f8) (+ (+ f9 f10) f11))))))
     (progn
       (if (fx= tot 0)
         (print "PASS: all FTS BM25 + Hybrid RRF + JSONB + GIN tests passed!\n")

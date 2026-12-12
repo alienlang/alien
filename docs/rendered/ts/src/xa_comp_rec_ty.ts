@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 105 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1026,14 +1026,14 @@ export function xaGtrecReadType(f: unknown): unknown {
 }
 
 /** Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`. */
-export function xaGtrecJoinAll(fields: unknown, acc: unknown, dyn: unknown, strictP: unknown): unknown {
+export function xaGtrecJoinAll(fields: unknown, acc: unknown, dyn: unknown): unknown {
   if ((fields === null)) {
     return cons((al_eq(acc, sym("none")) ? "nil" : acc), dyn);
   } else if (al_eq(acc, sym("none"))) {
-    return xaGtrecJoinAll(tail(fields), nth(2n, head(fields)), dyn, strictP);
+    return xaGtrecJoinAll(tail(fields), nth(2n, head(fields)), dyn);
   } else {
-    const jr = xaGtypJoin2Strict(acc, nth(2n, head(fields)), dyn, strictP);
-    return xaGtrecJoinAll(tail(fields), head(jr), tail(jr), strictP);
+    const jr = xaGtypJoin2Strict(acc, nth(2n, head(fields)), dyn, null);
+    return xaGtrecJoinAll(tail(fields), head(jr), tail(jr));
   }
 }
 
@@ -1093,7 +1093,7 @@ export function xaGtrecOpGet(fv: unknown, kt: unknown, state: unknown, dyn: unkn
   } else if (al_truthy(xaGtrecFOpen(fv))) {
     return cons(null, dyn);
   } else {
-    const jr = xaGtrecJoinAll(fs, sym("none"), dyn, al_vec_ref(state, 10n));
+    const jr = xaGtrecJoinAll(fs, sym("none"), dyn);
     return cons(xaGtypMkOpt(head(jr)), tail(jr));
   }
 }
@@ -1133,14 +1133,13 @@ export function xaGtrecOpGetOr(fv: unknown, kt: unknown, dt: unknown, state: unk
   const k = xaGtrecKeyLit(kt, head(dyn));
   const fs = xaGtrecFFields(fv);
   const dd = xaGtypDeref(dt, head(dyn));
-  const sp = al_vec_ref(state, 10n);
-  if (((k === null) && al_truthy(xaGtrecFOpen(fv)) && al_truthy(sp))) {
+  if (((k === null) && al_truthy(xaGtrecFOpen(fv)) && al_truthy(al_vec_ref(state, 10n)))) {
     return xaGtrecErr(state, "dynamic-key read of an open record is any, rejected under --strict-types");
   } else if ((k === null)) {
     if (al_truthy(xaGtrecFOpen(fv))) {
       return cons(null, dyn);
     } else {
-      return xaGtrecJoinAll(fs, dt, dyn, sp);
+      return xaGtrecJoinAll(fs, dt, dyn);
     }
   } else if ((xaGtrecField(fs, k) === null)) {
     if (al_truthy(xaGtrecFRigidP(fv))) {
@@ -1153,9 +1152,9 @@ export function xaGtrecOpGetOr(fv: unknown, kt: unknown, dt: unknown, state: unk
     const ft = nth(2n, f);
     const fit = (al_equal(dd, "nil") ? dyn : xaGtrecFits(dt, ft, dyn));
     if (((nth(1n, f) === null) && al_truthy(xaGtypJaWashP(dt, ft, head(dyn))))) {
-      return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, sp);
+      return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, null);
     } else if (((fit === null) && (xaGtrecFRigidP(fv) === null) && (xaGtypEffCastBadP(ft, head(dyn)) === null))) {
-      return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, sp);
+      return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, null);
     } else if ((fit === null)) {
       return xaGtrecErr(state, ("default for record key " + (k + (" expects " + (xaGtypFmtEval(ft, head(dyn), null) + (", got " + xaGtypFmtEval(dt, head(dyn), null)))))));
     } else if ((al_equal(dd, "nil") && (nth(1n, f) === null))) {
@@ -1191,15 +1190,15 @@ export function xaGtrecPutRigidKeys(ks: unknown, fv: unknown, vt: unknown, state
 }
 
 /** Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`. */
-export function xaGtrecWidenMap(fs: unknown, kt: unknown, vt: unknown, dyn: unknown, strictP: unknown): unknown {
+export function xaGtrecWidenMap(fs: unknown, kt: unknown, vt: unknown, dyn: unknown): unknown {
   if (al_truthy(xaGtrecNegClaimP(fs, head(dyn)))) {
     throw new Error("Type error: a record whose fields make a negative effect claim cannot widen to a map");
   } else {
-    const jk = xaGtypJoin2Strict(kt, "sym", dyn, strictP);
+    const jk = xaGtypJoin2Strict(kt, "sym", dyn, null);
     const jv = (
       al_eq(vt, sym("none"))
-        ? xaGtrecJoinAll(fs, sym("none"), tail(jk), strictP)
-        : xaGtrecJoinAll(fs, vt, tail(jk), strictP)
+        ? xaGtrecJoinAll(fs, sym("none"), tail(jk))
+        : xaGtrecJoinAll(fs, vt, tail(jk))
     );
     return cons(["g", "map", [head(jk), head(jv)]], tail(jv));
   }
@@ -1225,7 +1224,7 @@ export function xaGtrecOpPut(t0: unknown, fv: unknown, kt: unknown, vt: unknown,
       dyn
     );
   } else {
-    return xaGtrecWidenMap(xaGtrecFFields(fv), kt, pv, dyn, al_vec_ref(state, 10n));
+    return xaGtrecWidenMap(xaGtrecFFields(fv), kt, pv, dyn);
   }
 }
 
@@ -1240,7 +1239,7 @@ export function xaGtrecOpDel(t0: unknown, fv: unknown, kt: unknown, state: unkno
   if (((k === null) && al_truthy(xaGtrecFRigidP(fv)))) {
     return xaGtrecErr(state, ("del on a record needs a declared key, got " + xaGtypFmtEval(kt, head(dyn), null)));
   } else if ((k === null)) {
-    return xaGtrecWidenMap(fs, kt, sym("none"), dyn, al_vec_ref(state, 10n));
+    return xaGtrecWidenMap(fs, kt, sym("none"), dyn);
   } else if (((f === null) && al_truthy(xaGtrecFRigidP(fv)))) {
     return xaGtrecNoKey(state, k, fs);
   } else if ((f === null)) {
@@ -1591,43 +1590,13 @@ export function xaGtrecNarrowHasEnv(vnm: unknown, k: unknown, env: unknown, dyn:
   }
 }
 
-/** True when `fs` does not statically rule out a tag-5 PTW packed-vector / strbuf container. */
-// local
-function xaAirPtwParamFactsOkP(fs: unknown): unknown {
-  if ((fs === null)) {
-    return true;
-  } else {
-    const f = head(fs);
-    if ((al_equal(al_str(f), "fix") || al_equal(al_str(f), "non-ptr"))) {
-      return null;
-    } else if ((pairp(f) && al_equal(al_str(head(f)), "tag") && pairp(tail(f)) && (!(nth(1n, f) === 5n)))) {
-      return null;
-    } else if ((pairp(f) && al_equal(al_str(head(f)), "kind") && pairp(tail(f)))) {
-      const k = al_str(nth(1n, f));
-      if ((al_equal(k, "f64-vec") ||
-        al_equal(k, "f32-vec") ||
-        al_equal(k, "i64-vec") ||
-        al_equal(k, "i32-vec") ||
-        al_equal(k, "u8-vec") ||
-        al_equal(k, "strbuf"))) {
-        return xaAirPtwParamFactsOkP(tail(fs));
-      } else {
-        return null;
-      }
-    } else {
-      return xaAirPtwParamFactsOkP(tail(fs));
-    }
-  }
-}
-
 /** Multi-param PTW helpers shared with `xa_comp_rec.aln`. */
 export function xaAirPtwPickParams(params: unknown, idx: unknown, limit: unknown, acc: unknown): unknown {
   if (((params === null) || (limit <= 0n))) {
     return reverse(acc);
   } else {
     const p = head(params);
-    if ((al_equal(al_str(xaAirVParamType(p)), "val") &&
-      al_truthy(xaAirPtwParamFactsOkP(xaAirVParamFacts(p))))) {
+    if (al_equal(al_str(xaAirVParamType(p)), "val")) {
       return xaAirPtwPickParams(tail(params), al_wrap((idx + 1n)), al_wrap((limit - 1n)), cons(cons(idx, xaAirVParamName(p)), acc));
     } else {
       return xaAirPtwPickParams(tail(params), al_wrap((idx + 1n)), limit, acc);
@@ -1790,552 +1759,5 @@ export function xaAirPtwWrapChecks(plist: unknown, k: unknown, bid: unknown, wvs
     );
     return xaAirPtwWrapChecks(tail(plist), al_wrap((k + 1n)), al_wrap((bid + 3n)), wvs, sub, fbref, cons(bOw, cons(bHd, cons(bTg, acc))));
   }
-}
-
-/** True when any callee in `cs` is an external tailcall or reaches a candidate already in `ext-tc`. */
-// local
-function xaAirPtwHasExtTcP(cs: unknown, cands: unknown, roFns: unknown, extTc: unknown): unknown {
-  if ((cs === null)) {
-    return null;
-  } else {
-    const c = head(cs);
-    const tag = head(c);
-    const cn = head(tail(c));
-    if ((extTc.has(cn) || (al_eq(tag, sym("tc")) && (!cands.has(cn)) && (!roFns.has(cn))))) {
-      return true;
-    } else {
-      return xaAirPtwHasExtTcP(tail(cs), cands, roFns, extTc);
-    }
-  }
-}
-
-/** One fixpoint pass marking candidates in `ks` that can exit via an external `tailcall`. */
-// local
-function xaAirPtwExtTcStep(ks: unknown, cands: unknown, roFns: unknown, extTc: unknown, chg: unknown): unknown {
-  if ((ks === null)) {
-    return cons(extTc, chg);
-  } else {
-    const nm = head(ks);
-    if (extTc.has(nm)) {
-      return xaAirPtwExtTcStep(tail(ks), cands, roFns, extTc, chg);
-    } else {
-      const r = (cands.get(nm) ?? null);
-      if (al_truthy(xaAirPtwHasExtTcP(al_vec_ref(r, 5n), cands, roFns, extTc))) {
-        return xaAirPtwExtTcStep(tail(ks), cands, roFns, mapPut(extTc, nm, true), true);
-      } else {
-        return xaAirPtwExtTcStep(tail(ks), cands, roFns, extTc, chg);
-      }
-    }
-  }
-}
-
-/** Compute the closed set of candidates in `cands` that may transitively exit via an external `tailcall` (fails closed). */
-export function xaAirPtwExtTcSet(cands: unknown, roFns: unknown, extTc: unknown, rounds: unknown): unknown {
-  if ((rounds <= 0n)) {
-    return cands;
-  } else {
-    const pr = xaAirPtwExtTcStep(mapKeys(cands), cands, roFns, extTc, null);
-    if (al_truthy(tail(pr))) {
-      return xaAirPtwExtTcSet(cands, roFns, head(pr), al_wrap((rounds - 1n)));
-    } else {
-      return head(pr);
-    }
-  }
-}
-
-/** Collect all parameter and instruction destination names in `blocks` into map `taken` for fresh SSA naming. */
-// local
-function xaAirBrsTakenInsts(insts: unknown, i: bigint, n: bigint, taken: unknown): unknown {
-  if ((i >= n)) {
-    return taken;
-  } else {
-    const ds = xaAirInstDsts(xaAirVInstAt(insts, i));
-    return xaAirBrsTakenInsts(insts, al_wrap((i + 1n)), n, (pairp(ds) ? xaAirBrsTakenParams(ds, taken) : taken));
-  }
-}
-
-/** Collect all block parameter and instruction destination names across `blocks[i..nb-1]`. */
-// local
-function xaAirBrsTakenBlks(blocks: unknown, i: bigint, nb: bigint, taken: unknown): unknown {
-  if ((i >= nb)) {
-    return taken;
-  } else {
-    const blk = al_vec_ref(blocks, i);
-    const t1 = xaAirBrsTakenParams(xaAirBlkParams(blk), taken);
-    const insts = xaAirBlkInsts(blk);
-    return xaAirBrsTakenBlks(blocks, al_wrap((i + 1n)), nb, xaAirBrsTakenInsts(insts, 0n, xaAirVNinsts(insts), t1));
-  }
-}
-
-/** Insert block parameter names into `taken`. */
-// local
-function xaAirBrsTakenParams(ps: unknown, taken: unknown): unknown {
-  if ((ps === null)) {
-    return taken;
-  } else {
-    return xaAirBrsTakenParams(tail(ps), mapPut(taken, xaAirVDstName(head(ps)), true));
-  }
-}
-
-/** Build a map from block name to block vector for `blocks[i..nb-1]`. */
-// local
-function xaAirBrsBlkMap(blocks: unknown, i: bigint, nb: bigint, m: unknown): unknown {
-  if ((i >= nb)) {
-    return m;
-  } else {
-    const blk = al_vec_ref(blocks, i);
-    return xaAirBrsBlkMap(blocks, al_wrap((i + 1n)), nb, mapPut(m, xaAirBlkName(blk), blk));
-  }
-}
-
-/** Pick a fresh SSA name `brc_<k>` not in `taken`: returns `(name k1 taken1)`. */
-// local
-function xaAirBrsFresh(k: bigint, taken: unknown): unknown {
-  const nm = ("brc_" + numberToString(k));
-  if (taken.has(nm)) {
-    return xaAirBrsFresh(al_wrap((k + 1n)), taken);
-  } else {
-    return [nm, al_wrap((k + 1n)), mapPut(taken, nm, true)];
-  }
-}
-
-/** True when `op` is a valid typed operand for an `l.select` arm of type `ty` (`val` or `i64`). */
-// local
-function xaAirBrsArmOkP(op: unknown, ty: unknown): unknown {
-  const tag = xaAirVOpTag(op);
-  if (al_eq(tag, sym("var"))) {
-    return true;
-  } else if (al_equal(ty, "i64")) {
-    return al_eq(tag, sym("imm-i"));
-  } else if (al_equal(ty, "val")) {
-    return (al_eq(tag, sym("imm-nil")) || al_eq(tag, sym("imm-t")));
-  } else {
-    return null;
-  }
-}
-
-/** True when `ins` is a pure zero-effect scalar `h.const` (`(i N)`, `nil`, or `t`) safe to hoist into a dominating `br`. */
-// local
-function xaAirBrsSimpleConstP(ins: unknown): unknown {
-  const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
-  const dsts = xaAirInstDsts(ins);
-  const args = xaAirInstArgs(ins);
-  return (
-    al_equal(op, "h.const")
-      ? (
-        (xaAirInstAttrs(ins) === null)
-          ? (
-            pairp(dsts)
-              ? (
-                (tail(dsts) === null)
-                  ? (
-                    pairp(args)
-                      ? (
-                        (tail(args) === null)
-                          ? (() => {
-                            const tag = xaAirVOpTag(head(args));
-                            return (al_eq(tag, sym("imm-i")) || (al_eq(tag, sym("imm-nil")) || al_eq(tag, sym("imm-t"))));
-                          })()
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
-}
-
-/** Replace occurrences of `(var old-nm)` with `(var new-nm)` across jump argument list `args`. */
-// local
-function xaAirBrsSubstArgs(args: unknown, oldNm: unknown, newNm: unknown, acc: unknown): unknown {
-  if ((args === null)) {
-    return reverse(acc);
-  } else {
-    const a = head(args);
-    return xaAirBrsSubstArgs(tail(args), oldNm, newNm, cons(
-      ((al_truthy(xaAirOptLicmVarP(a)) && al_equal(xaAirVOpArg1(a), oldNm)) ? [sym("var"), newNm] : a),
-      acc
-    ));
-  }
-}
-
-/** Count occurrences of `(var nm)` inside operand list `ops` (Stage-0 tail-only worklist). */
-// local
-function xaAirBrsCountInOps(ops: unknown, nm: unknown, acc: bigint): bigint {
-  if ((ops === null)) {
-    return acc;
-  } else {
-    const a = head(ops);
-    const t0 = xaAirVOpTag(a);
-    if ((al_eq(t0, sym("var")) && al_equal(xaAirVOpArg1(a), nm))) {
-      return xaAirBrsCountInOps(tail(ops), nm, al_wrap((acc + 1n)));
-    } else if (al_eq(t0, sym("blk-ref"))) {
-      return xaAirBrsCountInOps(xaAppendFast(nth(2n, a), tail(ops)), nm, acc);
-    } else if (al_eq(t0, sym("sw-arm"))) {
-      return xaAirBrsCountInOps(cons(nth(2n, a), tail(ops)), nm, acc);
-    } else {
-      return xaAirBrsCountInOps(tail(ops), nm, acc);
-    }
-  }
-}
-
-/** Accumulate total SSA variable use counts across operand list `ops` into `uses-m` (Stage-0 tail-only worklist). */
-// local
-function xaAirBrsAddUsesOps(ops: unknown, usesM: unknown): unknown {
-  if ((ops === null)) {
-    return usesM;
-  } else {
-    const a = head(ops);
-    const t0 = xaAirVOpTag(a);
-    if (al_eq(t0, sym("var"))) {
-      const nm = xaAirVOpArg1(a);
-      const c = (usesM.get(nm) ?? null);
-      return xaAirBrsAddUsesOps(tail(ops), mapPut(usesM, nm, ((c === null) ? 1n : al_wrap((c + 1n)))));
-    } else if (al_eq(t0, sym("blk-ref"))) {
-      return xaAirBrsAddUsesOps(xaAppendFast(nth(2n, a), tail(ops)), usesM);
-    } else if (al_eq(t0, sym("sw-arm"))) {
-      return xaAirBrsAddUsesOps(cons(nth(2n, a), tail(ops)), usesM);
-    } else {
-      return xaAirBrsAddUsesOps(tail(ops), usesM);
-    }
-  }
-}
-
-/** Accumulate SSA variable uses across instructions `insts[i..n-1]`. */
-// local
-function xaAirBrsAddUsesInsts(insts: unknown, i: bigint, n: bigint, usesM: unknown): unknown {
-  if ((i >= n)) {
-    return usesM;
-  } else {
-    return xaAirBrsAddUsesInsts(insts, al_wrap((i + 1n)), n, xaAirBrsAddUsesOps(xaAirInstArgs(xaAirVInstAt(insts, i)), usesM));
-  }
-}
-
-/** Build a function-wide map from SSA variable name to total use count across `blocks[i..nb-1]`. */
-// local
-function xaAirBrsCountUsesBlks(blocks: unknown, i: bigint, nb: bigint, usesM: unknown): unknown {
-  if ((i >= nb)) {
-    return usesM;
-  } else {
-    const blk = al_vec_ref(blocks, i);
-    const insts = xaAirBlkInsts(blk);
-    const u1 = xaAirBrsAddUsesInsts(insts, 0n, xaAirVNinsts(insts), usesM);
-    const tm = xaAirBlkTerm(blk);
-    return xaAirBrsCountUsesBlks(blocks, al_wrap((i + 1n)), nb, ((tm === null) ? u1 : xaAirBrsAddUsesOps(xaAirTermArgs(tm), u1)));
-  }
-}
-
-/**
- * Resolve branch target `bref` through at most one 0-param non-handler empty or 1-const `(jump J ...)` block,
- * refusing to bypass any 1-const block whose defined SSA value is referenced outside its own jump args.
- * Returns `(target-name hoisted-insts jump-args k1 taken1)`.
- */
-// local
-function xaAirBrsResolveArm(bref: unknown, blkName: unknown, bmap: unknown, usesM: unknown, k: bigint, taken: unknown): unknown {
-  const tgt = nth(1n, bref);
-  const args = nth(2n, bref);
-  const b = (((args === null) && (!(al_equal(tgt, blkName)))) ? (bmap.get(tgt) ?? null) : null);
-  const tm = ((b === null) ? null : xaAirBlkTerm(b));
-  const tas = ((tm === null) ? null : xaAirTermArgs(tm));
-  if (((!(b === null)) &&
-    (xaAirBlkParams(b) === null) &&
-    (!(al_truthy(xaAirOptTagsHasP(xaAirBlkAttrs(b), "handler")))) &&
-    (!(tm === null)) &&
-    al_equal(xaAirOptLicmOpstr(xaAirTermOp(tm)), "jump") &&
-    pairp(tas) &&
-    (tail(tas) === null) &&
-    pairp(head(tas)) &&
-    al_eq(head(head(tas)), sym("blk-ref")) &&
-    (!(al_equal(nth(1n, head(tas)), tgt))) &&
-    (!(al_equal(nth(1n, head(tas)), blkName))))) {
-    const jref = head(tas);
-    const jnm = nth(1n, jref);
-    const jargs = nth(2n, jref);
-    const insts = xaAirBlkInsts(b);
-    const ni = xaAirVNinsts(insts);
-    if ((ni === 0n)) {
-      return [jnm, null, jargs, k, taken];
-    } else if (((ni === 1n) && al_truthy(xaAirBrsSimpleConstP(xaAirVInstAt(insts, 0n))))) {
-      const ins0 = xaAirVInstAt(insts, 0n);
-      const d0 = head(xaAirInstDsts(ins0));
-      const oldNm = xaAirVDstName(d0);
-      const totU = (() => {
-        const u = (usesM.get(oldNm) ?? null);
-        if ((u === null)) {
-          return 0n;
-        } else {
-          return u;
-        }
-      })();
-      const jU = xaAirBrsCountInOps(jargs, oldNm, 0n);
-      if ((!(totU === jU))) {
-        return [tgt, null, args, k, taken];
-      } else {
-        const fr = xaAirBrsFresh(k, taken);
-        const nm = nth(0n, fr);
-        const cins = xaAirMkInst(
-          [cons(nm, tail(d0))],
-          "h.const",
-          xaAirInstArgs(ins0),
-          xaAirInstFacts(ins0),
-          xaAirInstSrc(ins0),
-          null
-        );
-        const nargs = xaAirBrsSubstArgs(jargs, oldNm, nm, null);
-        return [jnm, [cins], nargs, nth(1n, fr), nth(2n, fr)];
-      }
-    } else {
-      return [tgt, null, args, k, taken];
-    }
-  } else {
-    return [tgt, null, args, k, taken];
-  }
-}
-
-/** True when `fs` is a single `fix` fact list (`'(fix)` or `'("fix")`). */
-// local
-function xaAirBrsFixOnlyP(fs: unknown): unknown {
-  return (pairp(fs) && (al_bool((tail(fs) === null)) && al_equal(al_str(head(fs)), "fix")));
-}
-
-/** True when `op` is a `var` in `fix-m` (freshly hoisted `h.const (i N)` with `fix` fact). */
-// local
-function xaAirBrsIsFixOpP(op: unknown, fixM: unknown): unknown {
-  return (al_truthy(xaAirOptLicmVarP(op)) ? al_bool(fixM.has(xaAirVOpArg1(op))) : null);
-}
-
-/** Record hoisted `(h.const (i N))` var names into `fix-m` so `l.select` safely preserves `(facts fix)`. */
-// local
-function xaAirBrsMarkFix(cinsts: unknown, fixM: unknown): unknown {
-  if ((cinsts === null)) {
-    return fixM;
-  } else {
-    const ins = head(cinsts);
-    const a0 = head(xaAirInstArgs(ins));
-    const nm = xaAirVDstName(head(xaAirInstDsts(ins)));
-    return xaAirBrsMarkFix(tail(cinsts), (
-      (al_eq(xaAirVOpTag(a0), sym("imm-i")) && al_truthy(xaAirVHasFactP(xaAirInstFacts(ins), "fix")))
-        ? mapPut(fixM, nm, true)
-        : fixM
-    ));
-  }
-}
-
-/** Match `(tps, targs, fargs)` of a same-target `br cond (T targs) (T fargs)` into `(sels rargs k taken)` or nil. */
-// local
-function xaAirBrsMatch(condOp: unknown, tps: unknown, targs: unknown, fargs: unknown, ndiff: bigint, k: bigint, taken: unknown, fixM: unknown, sels: unknown, rargs: unknown): unknown {
-  if (((tps === null) && (targs === null) && (fargs === null))) {
-    return [reverse(sels), reverse(rargs), k, taken];
-  } else if (((tps === null) || (targs === null) || (fargs === null))) {
-    return null;
-  } else if (al_equal(head(targs), head(fargs))) {
-    return xaAirBrsMatch(condOp, tail(tps), tail(targs), tail(fargs), ndiff, k, taken, fixM, sels, cons(head(targs), rargs));
-  } else if ((ndiff >= 2n)) {
-    return null;
-  } else {
-    const p = head(tps);
-    const ty = xaAirOptLicmOpstr(nth(1n, p));
-    const pfs = ((xaListLen(p) >= 3n) ? nth(2n, p) : null);
-    const ta = head(targs);
-    const fa = head(fargs);
-    const bothFix = (
-      al_equal(ty, "val")
-        ? (al_truthy(xaAirBrsIsFixOpP(ta, fixM)) ? xaAirBrsIsFixOpP(fa, fixM) : null)
-        : null
-    );
-    const factsOk = ((pfs === null) ? true : (al_truthy(bothFix) ? xaAirBrsFixOnlyP(pfs) : null));
-    if ((al_truthy(factsOk) &&
-      (al_equal(ty, "val") || al_equal(ty, "i64")) &&
-      al_truthy(xaAirBrsArmOkP(ta, ty)) &&
-      al_truthy(xaAirBrsArmOkP(fa, ty)))) {
-      const fr = xaAirBrsFresh(k, taken);
-      const nm = nth(0n, fr);
-      const sfs = (al_truthy(bothFix) ? ["fix"] : null);
-      const ins = xaAirMkInst([[nm, ty]], "l.select", [condOp, ta, fa], sfs, null, null);
-      return xaAirBrsMatch(condOp, tail(tps), tail(targs), tail(fargs), al_wrap((ndiff + 1n)), nth(1n, fr), nth(2n, fr), fixM, cons(ins, sels), cons([sym("var"), nm], rargs));
-    } else {
-      return null;
-    }
-  }
-}
-
-/** Append a small list of `h.const`/`l.select` instructions onto `insts` (vector). */
-// local
-function xaAirBrsAppendInsts(insts: unknown, extra: unknown): unknown {
-  if ((extra === null)) {
-    return insts;
-  } else {
-    const n = xaAirVNinsts(insts);
-    const lst = xaAirBrsInstsToList(insts, 0n, n, null);
-    return xaAirListToVec(xaAppendFast(lst, extra));
-  }
-}
-
-/** Convert instruction vector `insts[i..n-1]` into a list. */
-// local
-function xaAirBrsInstsToList(insts: unknown, i: bigint, n: bigint, acc: unknown): unknown {
-  if ((i >= n)) {
-    return reverse(acc);
-  } else {
-    return xaAirBrsInstsToList(insts, al_wrap((i + 1n)), n, cons(xaAirVInstAt(insts, i), acc));
-  }
-}
-
-/**
- * Rewrite same-target and 1-const-diamond `(br c T E)` blocks in `blocks[i..nb-1]` to `l.select` + `(jump (J r...))`.
- * Same-target `(br c T T)` folds directly to `T` without bypassing `T` (preserving SSA defs inside `T`).
- */
-// local
-function xaAirBrsRewriteBlks(blocks: unknown, i: bigint, nb: bigint, bmap: unknown, usesM: unknown, k: bigint, taken: unknown, acc: unknown, changed: unknown): unknown {
-  if ((i >= nb)) {
-    return cons(changed, xaAirListToVec(reverse(acc)));
-  } else {
-    const blk = al_vec_ref(blocks, i);
-    const bnm = xaAirBlkName(blk);
-    const term = xaAirBlkTerm(blk);
-    const targs = ((term === null) ? null : xaAirTermArgs(term));
-    const isBr = (
-      (!(term === null))
-        ? (
-          al_equal(xaAirOptLicmOpstr(xaAirTermOp(term)), "br")
-            ? (
-              (xaListLen(targs) === 3n)
-                ? (
-                  al_truthy(xaAirOptLicmVarP(nth(0n, targs)))
-                    ? (
-                      pairp(nth(1n, targs)) &&
-                      (
-                        al_eq(head(nth(1n, targs)), sym("blk-ref")) &&
-                        (pairp(nth(2n, targs)) && al_eq(head(nth(2n, targs)), sym("blk-ref")))
-                      )
-                    )
-                    : null
-                )
-                : null
-            )
-            : null
-        )
-        : null
-    );
-    const rawSame = (al_truthy(isBr) ? al_equal(nth(1n, nth(1n, targs)), nth(1n, nth(2n, targs))) : null);
-    const r1 = ((!al_truthy(isBr)) ? null : (al_truthy(rawSame) ? [nth(1n, nth(1n, targs)), null, nth(2n, nth(1n, targs)), k, taken] : xaAirBrsResolveArm(nth(1n, targs), bnm, bmap, usesM, k, taken)));
-    const r2 = ((!al_truthy(isBr)) ? null : (al_truthy(rawSame) ? [nth(1n, nth(2n, targs)), null, nth(2n, nth(2n, targs)), k, taken] : xaAirBrsResolveArm(nth(2n, targs), bnm, bmap, usesM, nth(3n, r1), nth(4n, r1))));
-    const sameJ = (
-      al_truthy(isBr)
-        ? (al_equal(nth(0n, r1), nth(0n, r2)) && al_bool((!(al_equal(nth(0n, r1), bnm)))))
-        : null
-    );
-    const tblk = (al_truthy(sameJ) ? (bmap.get(nth(0n, r1)) ?? null) : null);
-    const tblkOk = (
-      al_bool((!(tblk === null))) &&
-      al_bool((!(al_truthy(xaAirOptTagsHasP(xaAirBlkAttrs(tblk), "handler")))))
-    );
-    const fixM = (
-      (!al_truthy(tblkOk))
-        ? new Map()
-        : xaAirBrsMarkFix(nth(1n, r2), xaAirBrsMarkFix(nth(1n, r1), new Map()))
-    );
-    const m = (
-      (!al_truthy(tblkOk))
-        ? null
-        : xaAirBrsMatch(nth(0n, targs), xaAirBlkParams(tblk), nth(2n, r1), nth(2n, r2), 0n, nth(3n, r2), nth(4n, r2), fixM, null, null)
-    );
-    if ((m === null)) {
-      return xaAirBrsRewriteBlks(blocks, al_wrap((i + 1n)), nb, bmap, usesM, k, taken, cons(blk, acc), changed);
-    } else {
-      const extra = xaAppendFast(nth(1n, r1), xaAppendFast(nth(1n, r2), nth(0n, m)));
-      const ninsts = xaAirBrsAppendInsts(xaAirBlkInsts(blk), extra);
-      const nterm = xaAirOptLoopJump([sym("blk-ref"), nth(0n, r1), nth(1n, m)]);
-      const nblk = xaAirMkBlk(xaAirBlkId(blk), bnm, xaAirBlkParams(blk), ninsts, nterm, xaAirBlkAttrs(blk));
-      return xaAirBrsRewriteBlks(blocks, al_wrap((i + 1n)), nb, bmap, usesM, nth(2n, m), nth(3n, m), cons(nblk, acc), true);
-    }
-  }
-}
-
-/** Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` terminator. */
-// local
-function xaAirBrsHasBrP(blocks: unknown, i: bigint, nb: bigint): boolean {
-  if ((i >= nb)) {
-    return null;
-  } else {
-    const tm = xaAirBlkTerm(al_vec_ref(blocks, i));
-    if (((!(tm === null)) && al_equal(xaAirOptLicmOpstr(xaAirTermOp(tm)), "br"))) {
-      return true;
-    } else {
-      return xaAirBrsHasBrP(blocks, al_wrap((i + 1n)), nb);
-    }
-  }
-}
-
-/** Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`. */
-// local
-function xaAirOptBrSelectLoop(fn: unknown, rem: bigint, anyChg: unknown): unknown {
-  const blocks = xaAirFnBlocks(fn);
-  const nb = al_len(blocks);
-  if (((rem <= 0n) || (nb < 2n) || (!(al_truthy(xaAirBrsHasBrP(blocks, 0n, nb)))))) {
-    return cons(anyChg, fn);
-  } else {
-    const bmap = xaAirBrsBlkMap(blocks, 0n, nb, new Map());
-    const usesM = xaAirBrsCountUsesBlks(blocks, 0n, nb, new Map());
-    const taken = xaAirBrsTakenBlks(blocks, 0n, nb, xaAirBrsTakenParams(xaAirFnParams(fn), new Map()));
-    const res = xaAirBrsRewriteBlks(blocks, 0n, nb, bmap, usesM, 0n, taken, null, null);
-    if (al_truthy(head(res))) {
-      return xaAirOptBrSelectLoop(xaAirOptLCfgDce(xaAirOptRebuildFn(fn, tail(res))), al_wrap((rem - 1n)), true);
-    } else {
-      return cons(anyChg, fn);
-    }
-  }
-}
-
-/** Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`. */
-export function xaAirOptBrSelectFn(fn: unknown): unknown {
-  const r1 = xaAirOptBrSelectLoop(fn, 6n, null);
-  if ((!al_truthy(head(r1)))) {
-    return tail(r1);
-  } else {
-    return tail(xaAirOptBrSelectLoop(xaAirOptLFnCore(tail(r1)), 2n, null));
-  }
-}
-
-/**
- * Regression test for `xa-air-opt-br-select-fn` 1-const-diamond if-conversion, `(facts fix)` preservation,
- * and SSA dominance preservation on same-target `(br c arm arm)` where `arm` defines a value used in `join`.
- */
-export function xaAirOptStR1BrsCheck(): unknown {
-  const src = ("(air-module r1_brs_st\n" + "  (func f_brs ((b i64)) -> (val)\n" + "    (block entry ((b i64)) (= (c b1) (l.eq b (i 0))) (br c thn els))\n" + "    (block thn () (= (v1 val) (h.const (i 1000)) (facts fix)) (jump join v1))\n" + "    (block els () (= (v2 val) (h.const (i 1800)) (facts fix)) (jump join v2))\n" + "    (block join ((r val (fix))) (ret r)))\n" + "  (func f_brs_dom ((b i64)) -> (val)\n" + "    (block entry ((b i64)) (= (c b1) (l.eq b (i 0))) (br c arm arm))\n" + "    (block arm () (= (x val) (h.const (i 1000)) (facts fix)) (jump join))\n" + "    (block join () (ret x))))\n");
-  const pr = xaAirParseStr(src);
-  const m0 = (al_truthy(xaAirErrP(pr)) ? null : tail(pr));
-  const fn0 = ((m0 === null) ? null : xaAirOptStFindFn(m0, "f_brs"));
-  const fn1 = ((fn0 === null) ? null : xaAirOptBrSelectFn(fn0));
-  const fd0 = ((m0 === null) ? null : xaAirOptStFindFn(m0, "f_brs_dom"));
-  const fd1 = ((fd0 === null) ? null : xaAirOptBrSelectFn(fd0));
-  const m1 = (
-    ((fn1 === null) || (fd1 === null))
-      ? null
-      : xaAirMkMod(xaAirModName(m0), xaAirModData(m0), [fn1, fd1], xaAirModAttrs(m0))
-  );
-  return xaAirOptStCheck(
-    (
-      (!(m1 === null))
-        ? (
-          al_truthy(head(xaAirVerifyModOpts(m1, true)))
-            ? (
-              al_bool((xaAirOptStCountOp(fn1, "l.select") === 1n)) &&
-              (
-                al_bool((al_len(xaAirFnBlocks(fn1)) === 1n)) &&
-                al_bool((xaAirOptStCountOp(fd1, "h.const") === 1n))
-              )
-            )
-            : null
-        )
-        : null
-    ),
-    "r1-brs-const-diamond-fix"
-  );
 }
 

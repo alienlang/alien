@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 12 effectful]
+// [Alien pure view (go) | 178 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 package alien
 
@@ -1391,24 +1391,6 @@ func init() {
 
 func init() {
 	xaeDefB(xaeBHmacSha256, "hmac-sha256", hmacSha256, str, str)
-}
-
-// Builtin handler for zero-copy bytes-sha256-slice(hdr, data, off, len) matching compiled runtime checks.
-func xaeBBytesSha256Slice(args any, genv any) any {
-	if (!(alLen(args) == 4)) {
-		panic("bytes-sha256-slice expects 4 arguments")
-	}
-	hdr := nth(0, args)
-	data := nth(1, args)
-	off := nth(2, args)
-	slen := nth(3, args)
-	if (!(stringp(hdr) && stringp(data))) {
-		panic("Runtime type error: bytes-sha256-slice expects str")
-	}
-	if (!(alTruthy(fixnump(off)) && alTruthy(fixnump(slen)))) {
-		panic("Runtime type error: bytes-sha256-slice expects i64")
-	}
-	return bytesSha256Slice(hdr, data, off, slen)
 }
 
 func init() {

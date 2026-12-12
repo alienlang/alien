@@ -2997,36 +2997,25 @@ fun xaTrmpRwGeneric(hn: Any?, args: Any?, tys: Any?, tps: Any?, ctx: Any?, st: A
     if (xaTrAbsP(tps) != null) {
         val _en = xaTrChkEntail(cps, tyargs, tps, ctx, hn)
         val _mu = xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn)
-        val econs = xaNthSafe(14L, g)
-        val esig = if (econs == null) null else xaTrefGenSigma(econs, benv, tps, ctx, null)
-        val rty1 = if (rty == null || esig == null) rty else xaTrefSubst(rty, esig)
         val call = xaTrefWrapCharge(xaTrefGenCharge(g, benv, tps, ctx), Pair(sym(xaTrChkName(hn)), args))
-        val needTy = (rty1 != null &&
+        val needTy = (rty != null &&
             nth(3L, g) != null &&
-            !(pairp(rty1) && symbolp(rty1.first) && stringDowncase(rty1.first.toString()) == "values") &&
-            xaTrmpSkolemsBoundP(listOf(rty1), tps) != null &&
+            !(pairp(rty) && symbolp(rty.first) && stringDowncase(rty.first.toString()) == "values") &&
+            xaTrmpSkolemsBoundP(listOf(rty), tps) != null &&
             (xaTratHasProjP(nth(4L, g), ctx) != null ||
                 (xaTrmpRetOnlySet(nth(10L, g), xaTrmpPtys(ps, null), ctx, null)) != null))
         return listOf(
-            if (needTy != null) listOf("__xa_uniq", null, call, listOf("quote", rty1)) else call,
-            rty1,
+            if (needTy != null) listOf("__xa_uniq", null, call, listOf("quote", rty)) else call,
+            rty,
             st
         )
     } else {
         val idents = xaTrCpIdents(tyargs, cps, hn, null)
         val _im = xaTrChkImpls(cps, tyargs, ctx)
         val _mu = xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn)
-        val effenv = xaTrefSpecEffenv(
-            xaNthSafe(14L, g),
-            xaTrefBangNames(nth(11L, g), null),
-            xaTrmpSpecEnv(tyenv, ctx),
-            hn,
-            ctx
-        )
-        val rty1 = if (rty == null || effenv == null) rty else xaTrefSubst(rty, effenv)
         val spec = xaTrSpecName(hn, xaTrCpComps(tyargs, cps, hn, null))
         val st1 = xaTrEnqueue(hn, spec, idents, tyargs, null, xaTrxuGenOwner(hn, ctx), st)
-        return listOf(Pair(sym(spec), args), rty1, st1)
+        return listOf(Pair(sym(spec), args), rty, st1)
     }
 }
 

@@ -233,13 +233,13 @@
 
 ;; Zero-allocation QUIC 1-RTT packet seal + open + optional HP mask loop over cached Qso1RttKeys.
 (def- quic-1rtt-loop ((i i64) (n i64) (ek qso/Qso1RttKeys) (hdr str) (sample str) (do-hp bool)
-                      (pt !u8-vec) (ct !u8-vec) (bk !u8-vec) (plen i64) (last-hp str)) -> str
+                      (pt !u8-vec) (ct !u8-vec) (bk !u8-vec) (plen i64)) -> str
   (if (fx>= i n)
-    (cat (bytes-from-tvec ct 0 32) last-hp)
+    (bytes-from-tvec ct 0 32)
     (let* (((ct1 !u8-vec) (qso/qso-epoch-seal-1rtt-into ct ek i hdr pt plen))
-           (hp (if do-hp (qso/qso-epoch-hp-mask! ek t sample) ""))
+           (_hp (if do-hp (ok! (qso/qso-epoch-hp-mask ek t sample)) ""))
            ((bk1 !u8-vec) (qso/qso-epoch-open-1rtt-into! bk ek i hdr ct1 (fx+ plen 16))))
-      (quic-1rtt-loop (fx+ i 1) n ek hdr sample do-hp (u8-vec-copy pt 0 ct1 0 plen) ct1 bk1 plen hp))))
+      (quic-1rtt-loop (fx+ i 1) n ek hdr sample do-hp (u8-vec-copy pt 0 ct1 0 plen) ct1 bk1 plen))))
 
 ;; Setup a symmetric Qso1RttKeys epoch (tx == rx so client self-opens) and run n QUIC 1-RTT seal+open rounds.
 (def- run-quic-1rtt ((plen i64) (do-hp bool) (n i64)) -> str
@@ -251,7 +251,7 @@
          ((pt !u8-vec) (u8-vec-copy-str (u8-vec-make plen 0) 0 (gen plen 131 17)))
          ((ct !u8-vec) (u8-vec-make (fx+ plen 16) 0))
          ((bk !u8-vec) (u8-vec-make plen 0))
-         (out (quic-1rtt-loop 0 n ek "1RTT-HDR-12B" (gen 16 17 5) do-hp pt ct bk plen ""))
+         (out (quic-1rtt-loop 0 n ek "1RTT-HDR-12B" (gen 16 17 5) do-hp pt ct bk plen))
          (_w1 (qso/qso-epoch-keys-wipe! ek))
          (_w2 (secret-slot-wipe! s96)))
     out))

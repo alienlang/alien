@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 212 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 211 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2531,44 +2531,9 @@ func xaeRevOnto(acc any, tail any) any {
 	}
 }
 
-// Auto-promotes bare-symbol field specs naming a 0-arity module/imported/outer type, in-scope value generic
-// type parameter, or nullary builtin value type to `(<low> <Type>)` before module qualification, preserving
-// improper tails verbatim so malformed field lists stay rejected.
-func xaeModPromoteFields(fields any, typs any, tpset any, acc any) any {
-	if (fields == nil) {
-		return reverse(acc)
-	} else if (!pairp(fields)) {
-		return xaeRevOnto(acc, fields)
-	} else {
-		sp := alHead(fields)
-		bare := (symbolp(sp) && (!(sp == nil)) && (!(alEq(sp, true))))
-		if (bare == nil) {
-			return xaeModPromoteFields(alTail(fields), typs, tpset, alCons(sp, acc))
-		} else {
-			fnm := stringDowncase(alStr(sp))
-			ar := alGet(typs, fnm)
-			prom := func() any {
-				if numberp(ar) {
-					return (ar == 0)
-				} else if (alHas(tpset, fnm) && (alLen(fnm) > 0) && (!(alAt(fnm, 0) == 33))) {
-					return true
-				} else {
-					return xaePromotableBuiltinP(sp)
-				}
-			}()
-			return xaeModPromoteFields(
-				alTail(fields),
-				typs,
-				tpset,
-				alCons(func() any { if alTruthy(prom) { return []any{alSym(fnm), sp} }; return sp }(), acc),
-			)
-		}
-	}
-}
-
-// Rewrites ADT variant constructors and field types, auto-promoting bare 0-arity type fields before qualifying
-// variant names and field types, and keeping malformed variants and improper tails verbatim.
-func xaeModRwDataVars(vars any, curmod any, typs any, tpset any, env any, acc any) any {
+// Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module and keeping
+// malformed variants and an improper variant tail verbatim for the expanded `data` validator.
+func xaeModRwDataVars(vars any, curmod any, tpset any, env any, acc any) any {
 	if (vars == nil) {
 		return reverse(acc)
 	} else if (!pairp(vars)) {
@@ -2578,15 +2543,14 @@ func xaeModRwDataVars(vars any, curmod any, typs any, tpset any, env any, acc an
 		if symbolp(v) {
 			vn := stringDowncase(alStr(v))
 			nv := func() any { if (curmod == nil) { return v }; return alSym(alCat(curmod, "/", vn)) }()
-			return xaeModRwDataVars(alTail(vars), curmod, typs, tpset, env, alCons(nv, acc))
+			return xaeModRwDataVars(alTail(vars), curmod, tpset, env, alCons(nv, acc))
 		} else if pairp(v) {
 			vn := stringDowncase(alStr(alHead(v)))
 			nv := func() any { if (curmod == nil) { return alHead(v) }; return alSym(alCat(curmod, "/", vn)) }()
-			fspecs := xaeModPromoteFields(alTail(v), typs, tpset, nil)
-			rfs := xaeModRwStructFields(fspecs, tpset, env, nil)
-			return xaeModRwDataVars(alTail(vars), curmod, typs, tpset, env, alCons(alCons(nv, rfs), acc))
+			rfs := xaeModRwStructFields(alTail(v), tpset, env, nil)
+			return xaeModRwDataVars(alTail(vars), curmod, tpset, env, alCons(alCons(nv, rfs), acc))
 		} else {
-			return xaeModRwDataVars(alTail(vars), curmod, typs, tpset, env, alCons(v, acc))
+			return xaeModRwDataVars(alTail(vars), curmod, tpset, env, alCons(v, acc))
 		}
 	}
 }
@@ -3072,8 +3036,7 @@ func xaeModRwTopListU(outerTypes any, forms any, env any, stk any, acc any) any 
 				_pchk := func() any { if alTruthy(xaeProperListP(f)) { return true }; return xaeRaise("Struct error: malformed struct form") }()
 				tpset := xaeTparamSet(alAt(hinfo, 2), map[any]any{})
 				typs := mapMerge(outerTypes, xaeModAllTypesMap(env))
-				fields0 := xaeModRawStructFields(alTail(alTail(f)), tpset, typs)
-				fields := xaeModPromoteFields(fields0, typs, tpset, nil)
+				fields := xaeModRawStructFields(alTail(alTail(f)), tpset, typs)
 				qname := func() any { if (curmod == nil) { return alAt(hinfo, 0) }; return alCat(curmod, "/", alAt(hinfo, 0)) }()
 				_fchk := xaeValidateFields(fields, "Struct error", qname, map[any]any{})
 				nhdr := xaeModRwTopHdr(alHead(alTail(f)), curmod)
@@ -3088,9 +3051,8 @@ func xaeModRwTopListU(outerTypes any, forms any, env any, stk any, acc any) any 
 			} else if alEqual(hn, "data") {
 				hinfo := xaeParseTypeHdr(alHead(alTail(f)), "Data error")
 				tpset := xaeTparamSet(alAt(hinfo, 2), map[any]any{})
-				typs := mapMerge(outerTypes, xaeModAllTypesMap(env))
 				nhdr := xaeModRwTopHdr(alHead(alTail(f)), curmod)
-				nvs := xaeModRwDataVars(alTail(alTail(f)), curmod, typs, tpset, env, nil)
+				nvs := xaeModRwDataVars(alTail(alTail(f)), curmod, tpset, env, nil)
 				return xaeModRwTopListU(
 					outerTypes,
 					alTail(forms),

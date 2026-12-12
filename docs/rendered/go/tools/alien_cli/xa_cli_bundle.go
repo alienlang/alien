@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 215 fns, 0 structs | 89 effectful]
-// effects: sys-exec=5, io=2
+// [Alien pure view (go) | 182 fns, 0 structs | 71 effectful]
+// effects: sys-exec=6
 package alien
 
 // Alien semantics helpers used below
@@ -88,28 +88,6 @@ func alAt(v any, i int64) any {
 	}
 }
 func alVecRef(v any, i int64) any { return alAt(v, i) }
-func alVecGetOr(v any, i any, d any) any {
-	xs, ok := v.([]any)
-	if !ok {
-		panic("vec-get-or: expected vec")
-	}
-	var idx int64
-	switch iv := i.(type) {
-	case int64:
-		idx = iv
-	case int:
-		idx = int64(iv)
-	default:
-		panic("vec-get-or: expected integer index")
-	}
-	if idx < 0 {
-		idx += int64(len(xs))
-	}
-	if idx < 0 || idx >= int64(len(xs)) {
-		return d
-	}
-	return xs[idx]
-}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -597,54 +575,14 @@ func xacMacroHex64Loop(s string, i int64) bool {
 	}
 }
 
-// Split stdout lines from a batched stat invocation, ignoring a single trailing newline.
-// local
-func xacStatSplitLines(s string, i int64, n int64, acc XacStrlist) XacStrlist {
-	if (i >= n) {
-		return reverse(acc)
-	} else {
-		nl := bytesFindByte(s, i, 10)
-		end := func() any { if (nl < 0) { return n }; return nl }()
-		ln := xacTrim(alSub(s, i, end))
-		return xacStatSplitLines(
-			s,
-			func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }(),
-			n,
-			alCons(ln, acc),
-		)
-	}
-}
-
-// Stat metadata for multiple paths in one `/usr/bin/stat` call, returning matching lines or nil on error.
-// local
-// !caps: (!fs-ro !exec !try)
-func xacMacroStatFps(paths XacStrlist) any {
-	if (paths == nil) {
-		return nil
-	} else {
-		cmd := func() any { if alTruthy(xacHostIsMacosP()) { return append([]any{"/usr/bin/stat", "-L", "-f", "%d:%i:%z:%m:%c:%Xp", "--"}, paths) }; return append([]any{"/usr/bin/stat", "-Lc", "%d:%i:%s:%y:%z:%f", "--"}, paths) }()
-		ex := sysExec(cmd, "")
-		if (!(alHead(ex) == 0)) {
-			return nil
-		} else {
-			raw := nth(1, ex)
-			lines := xacStatSplitLines(raw, 0, alLen(raw), nil)
-			if (alLen(lines) == alLen(paths)) {
-				return lines
-			} else {
-				return nil
-			}
-		}
-	}
-}
-
 // Stat metadata for large (>256 KiB) compiler binaries capturing device, inode, size, mtime/ctime (ns on Linux), and mode.
 // local
 // !caps: (!fs-ro !exec !try)
 func xacMacroCompilerStatFp(path string) any {
-	lines := xacMacroStatFps([]any{path})
-	if (pairp(lines) && (alLen(alHead(lines)) > 0)) {
-		return alHead(lines)
+	ex := func() any { if alTruthy(xacHostIsMacosP()) { return sysExec([]any{"/usr/bin/stat", "-L", "-f", "%d:%i:%z:%m:%c:%Xp", "--", path}, "") }; return sysExec([]any{"/usr/bin/stat", "-Lc", "%d:%i:%s:%y:%z:%f", "--", path}, "") }()
+	fp := xacTrim(nth(1, ex))
+	if ((alHead(ex) == 0) && (alLen(fp) > 0)) {
+		return fp
 	} else {
 		return nil
 	}
@@ -755,11 +693,10 @@ func xacMacroPublishCompSha(dir string, cf string, digest string) any {
 }
 
 // Hash small compilers/wrappers (<=256 KiB) directly in-process with zero forks; cache full SHA-256 of larger
-// binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`,
-// reusing an optional precomputed stat fingerprint `pre-sfp` to avoid duplicate `/usr/bin/stat` forks.
+// binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`.
 // local
 // !caps: (!fs !exec !try)
-func xacMacroCompilerDigestFp(dir string, path string, size int64, preSfp any) any {
+func xacMacroCompilerDigest(dir string, path string, size int64) any {
 	r := xaTry(
 		func() any {
 			if (size <= 262144) {
@@ -770,7 +707,7 @@ func xacMacroCompilerDigestFp(dir string, path string, size int64, preSfp any) a
 					return nil
 				}
 			} else {
-				sfp := func() any { if (stringp(preSfp) && (alLen(preSfp) > 0)) { return preSfp }; return xacMacroCompilerStatFp(path) }()
+				sfp := xacMacroCompilerStatFp(path)
 				if (sfp == nil) {
 					return nil
 				} else if (size > 67108864) {
@@ -804,75 +741,21 @@ func xacMacroCompilerDigestFp(dir string, path string, size int64, preSfp any) a
 	}
 }
 
-// Compute or load the verified compiler binary SHA-256 digest without a precomputed stat fingerprint.
+// Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
+// Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
 // local
 // !caps: (!fs !exec !try)
-func xacMacroCompilerDigest(dir string, path string, size int64) any {
-	return xacMacroCompilerDigestFp(dir, path, size, nil)
-}
-
-// Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`),
-// optionally reusing a pre-verified `#(real-path stat-tuple digest)` record to avoid a second `/usr/bin/stat` fork.
-// local
-// !caps: (!fs !exec !try)
-func xacMacroContextWith(opts XacOpts, compiler string, preComp any) any {
+func xacMacroContext(opts XacOpts, compiler string) any {
 	dir := xacMacroCacheDir(opts)
-	reuse := alAnd(
-		dir,
-		func() any {
-			return alAnd(
-				preComp,
-				func() any {
-					return (stringp(alAt(preComp, 0)) &&
-						stringp(alAt(preComp, 2)) &&
-						alEqual(alAt(preComp, 1), xacTryStat(alAt(preComp, 0))))
-				},
-			)
-		},
-	)
-	path := func() any {
-		if (dir == nil) {
-			return nil
-		} else if alTruthy(reuse) {
-			return alAt(preComp, 0)
-		} else {
-			return xacRealpath(compiler)
-		}
-	}()
-	st := func() any {
-		if (path == nil) {
-			return nil
-		} else if alTruthy(reuse) {
-			return alAt(preComp, 1)
-		} else {
-			return xacTryStat(path)
-		}
-	}()
-	digest := func() any {
-		if (st == nil) {
-			return nil
-		} else if alTruthy(reuse) {
-			return alAt(preComp, 2)
-		} else if alTruthy(xacStatRegularP(st)) {
-			return xacMacroCompilerDigest(dir, path, alHead(st))
-		} else {
-			return nil
-		}
-	}()
+	path := func() any { if alTruthy(dir) { return xacRealpath(compiler) }; return nil }()
+	st := func() any { if alTruthy(path) { return xacTryStat(path) }; return nil }()
+	digest := func() any { if alTruthy(xacStatRegularP(st)) { return xacMacroCompilerDigest(dir, path, alHead(st)) }; return nil }()
 	mode := func() any { if alTruthy(alGet(opts, "acr")) { return "acr" }; return "stock" }()
 	if (alTruthy(digest) && alEqual(st, xacTryStat(path))) {
 		return alCons(dir, formatSexp([]any{path, st, digest, mode}))
 	} else {
 		return nil
 	}
-}
-
-// Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
-// Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
-// local
-// !caps: (!fs !exec !try)
-func xacMacroContext(opts XacOpts, compiler string) any {
-	return xacMacroContextWith(opts, compiler, nil)
 }
 
 // Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
@@ -1129,222 +1012,6 @@ func xacMacroRunSnapshot(runner any, entry string, src string) any {
 	}
 }
 
-// Collect exported macro names of a module from its `(export ...)` headers and local macro set `mset`.
-// local
-func xacT2ExportedMacs(hdrs []any, mset XacStrset, acc XacStrlist) XacStrlist {
-	if ((hdrs == nil) || (alLen(mset) == 0)) {
-		return acc
-	} else {
-		h := alHead(hdrs)
-		if (pairp(h) && symbolp(alHead(h)) && alEqual(stringDowncase(alStr(alHead(h))), "export")) {
-			syms := alTail(h)
-			if (pairp(syms) && symbolp(alHead(syms)) && alEqual(alStr(alHead(syms)), "*")) {
-				return mapKeys(mset)
-			} else {
-				return xacT2ExportedMacs(alTail(hdrs), mset, xacT2FilterMacs(syms, mset, acc))
-			}
-		} else {
-			return xacT2ExportedMacs(alTail(hdrs), mset, acc)
-		}
-	}
-}
-
-// Keep symbols in `syms` that belong to `mset`.
-// local
-func xacT2FilterMacs(syms any, mset XacStrset, acc XacStrlist) XacStrlist {
-	if (!pairp(syms)) {
-		return acc
-	} else {
-		s := alHead(syms)
-		return xacT2FilterMacs(
-			alTail(syms),
-			mset,
-			func() any { if (symbolp(s) && (!(s == nil)) && alHas(mset, stringDowncase(alStr(s)))) { return alCons(stringDowncase(alStr(s)), acc) }; return acc }(),
-		)
-	}
-}
-
-// Add `<pfx>/<m>` (or bare `<m>` when `pfx` is `""`) for each macro name `m` in `ms` into `acc`.
-// local
-func xacT2PutMacTargets(ms XacStrlist, pfx string, onlySet any, acc XacStrset) XacStrset {
-	if (ms == nil) {
-		return acc
-	} else {
-		m := alHead(ms)
-		keep := ((onlySet == nil) || alHas(onlySet, m))
-		k := func() any { if (alLen(pfx) == 0) { return m }; return alCat(pfx, "/", m) }()
-		return xacT2PutMacTargets(
-			alTail(ms),
-			pfx,
-			onlySet,
-			func() any { if alTruthy(keep) { return alPut(acc, k, true) }; return acc }(),
-		)
-	}
-}
-
-// Parse `(import D [:as A] [:only (...)])` options into `(cons alias-or-nil only-set-or-nil)` for Tier-2 analysis.
-// local
-func xacT2ImpOpts(opts any, alias any, onlySet any) struct{ Head any; Tail any } {
-	if (!(pairp(opts) && symbolp(alHead(opts)) && pairp(alTail(opts)))) {
-		return struct{ Head any; Tail any }{Head: alias, Tail: onlySet}
-	} else {
-		k := stringDowncase(alStr(alHead(opts)))
-		if (alEqual(k, ":as") && symbolp(alHead(alTail(opts))) && (!(alHead(alTail(opts)) == nil))) {
-			return xacT2ImpOpts(alTail(alTail(opts)), stringDowncase(alStr(alHead(alTail(opts)))), onlySet)
-		} else if alEqual(k, ":only") {
-			return xacT2ImpOpts(alTail(alTail(opts)), alias, xacMacAddSymList(alHead(alTail(opts)), map[any]any{}))
-		} else {
-			return xacT2ImpOpts(alTail(alTail(opts)), alias, onlySet)
-		}
-	}
-}
-
-// Collect all qualified and unqualified target symbols by which `hdrs` imports exported macros from `exp-macs`.
-// local
-func xacT2ImpTargets(hdrs []any, expMacs map[string]XacStrlist, acc XacStrset) XacStrset {
-	if (hdrs == nil) {
-		return acc
-	} else {
-		h := alHead(hdrs)
-		if (pairp(h) &&
-			symbolp(alHead(h)) &&
-			alEqual(stringDowncase(alStr(alHead(h))), "import") &&
-			pairp(alTail(h)) &&
-			symbolp(alHead(alTail(h))) &&
-			(!(alHead(alTail(h)) == nil))) {
-			dname := stringDowncase(alStr(alHead(alTail(h))))
-			if (!(alHas(expMacs, dname))) {
-				return xacT2ImpTargets(alTail(hdrs), expMacs, acc)
-			} else {
-				ms := expMacs[dname]
-				io := xacT2ImpOpts(alTail(alTail(h)), nil, nil)
-				alias := alHead(io)
-				oset := alTail(io)
-				a1 := xacT2PutMacTargets(ms, dname, nil, acc)
-				a2 := func() any {
-					if stringp(alias) {
-						return xacT2PutMacTargets(ms, alias, nil, a1)
-					} else if (!(oset == nil)) {
-						return xacT2PutMacTargets(ms, "", oset, a1)
-					} else {
-						return xacT2PutMacTargets(ms, "", nil, a1)
-					}
-				}()
-				return xacT2ImpTargets(alTail(hdrs), expMacs, a2)
-			}
-		} else {
-			return xacT2ImpTargets(alTail(hdrs), expMacs, acc)
-		}
-	}
-}
-
-// Return true when any symbol token in AST worklist `stk` matches a key in `targets`.
-// local
-func xacT2AnySymHitP(stk []any, targets XacStrset) bool {
-	if (stk == nil) {
-		return nil
-	} else {
-		x := alHead(stk)
-		rem := alTail(stk)
-		if symbolp(x) {
-			if ((!(x == nil)) && alHas(targets, stringDowncase(alStr(x)))) {
-				return true
-			} else {
-				return xacT2AnySymHitP(rem, targets)
-			}
-		} else if pairp(x) {
-			return xacT2AnySymHitP(alCons(alHead(x), alCons(alTail(x), rem)), targets)
-		} else if vecp(x) {
-			return xacT2AnySymHitP(xacMacroPushVec(x, 0, alLen(x), rem), targets)
-		} else {
-			return xacT2AnySymHitP(rem, targets)
-		}
-	}
-}
-
-// Return true when module `body` has both a private `def-`/`defun-local` and a `struct`/`data`/`trait`/`impl` decl
-// (guaranteed to trigger `xa-mod-flat-drops-privacy-p` when flattened).
-// local
-func xacT2ModPrivDeclP(body any, hasPriv bool, hasDecl bool) bool {
-	if (alTruthy(hasPriv) && alTruthy(hasDecl)) {
-		return true
-	} else if (!pairp(body)) {
-		return nil
-	} else {
-		f := alHead(body)
-		if (pairp(f) && symbolp(alHead(f))) {
-			hn := stringDowncase(alStr(alHead(f)))
-			return xacT2ModPrivDeclP(
-				alTail(body),
-				alOr(hasPriv, func() any { return (alEqual(hn, "def-") || alEqual(hn, "defun-local")) }),
-				alOr(
-					hasDecl,
-					func() any {
-						return (alEqual(hn, "struct") ||
-							alEqual(hn, "defstruct") ||
-							alEqual(hn, "data") ||
-							alEqual(hn, "trait") ||
-							alEqual(hn, "impl"))
-					},
-				),
-			)
-		} else {
-			return xacT2ModPrivDeclP(alTail(body), hasPriv, hasDecl)
-		}
-	}
-}
-
-// Scan top-level `forms` to prove `xa-expand-program-source-cacheable` must return `;; xa-nocache: flattened module privacy`.
-// local
-func xacT2FlatPrivScan(forms any, seenNonMod bool, mppFails bool, hasPrivDecl bool, expMacs map[string]XacStrlist) bool {
-	if (alTruthy(mppFails) && alTruthy(hasPrivDecl)) {
-		return true
-	} else if (!pairp(forms)) {
-		return nil
-	} else {
-		f := alHead(forms)
-		if (pairp(f) &&
-			symbolp(alHead(f)) &&
-			alEqual(stringDowncase(alStr(alHead(f))), "module") &&
-			pairp(alTail(f)) &&
-			symbolp(alHead(alTail(f))) &&
-			(!(alHead(alTail(f)) == nil))) {
-			mname := stringDowncase(alStr(alHead(alTail(f))))
-			sp := xacMpmSplitHdrs(alTail(alTail(f)), nil)
-			hdrs := alHead(sp)
-			body := alTail(sp)
-			pd := alOr(hasPrivDecl, func() any { return xacT2ModPrivDeclP(body, nil, nil) })
-			mf0 := alOr(mppFails, func() any { return seenNonMod })
-			mf := func() any {
-				if (alTruthy(mf0) || (alLen(expMacs) == 0)) {
-					return mf0
-				} else {
-					tgts := xacT2ImpTargets(hdrs, expMacs, map[any]any{})
-					return alAnd((alLen(tgts) > 0), func() any { return xacT2AnySymHitP([]any{body}, tgts) })
-				}
-			}()
-			mset := func() any { if alTruthy(seenNonMod) { return map[any]any{} }; return xacMpmCollectMacs(body, map[any]any{}) }()
-			ems := func() any { if (alLen(mset) == 0) { return nil }; return xacT2ExportedMacs(hdrs, mset, nil) }()
-			em2 := func() any { if (ems == nil) { return expMacs }; return alPut(expMacs, mname, ems) }()
-			return xacT2FlatPrivScan(alTail(forms), seenNonMod, mf, pd, em2)
-		} else {
-			return xacT2FlatPrivScan(alTail(forms), true, mppFails, hasPrivDecl, expMacs)
-		}
-	}
-}
-
-// Fast in-process check matching `xa-expand-program-source-cacheable`'s flattened-module-privacy nocache rejection,
-// avoiding a wasted 0.7-1.1s subprocess fork on every cold or edited multi-module build.
-// local
-func xacMacroProgFlatPrivNocacheP(src string) bool {
-	if ((stringFind(src, "(module", 0) < 0) && (stringFind(stringDowncase(src), "(module", 0) < 0)) {
-		return nil
-	} else {
-		r := xacParseLisp(src)
-		return (alTruthy(alHead(r)) && alTruthy(xacT2FlatPrivScan(alTail(r), nil, nil, nil, map[any]any{})))
-	}
-}
-
 // Cache reusable expansions and negative skips (privacy or shared literals); required tooling can still print either.
 // local
 // !caps: (!fs !exec !try)
@@ -1358,15 +1025,7 @@ func xacMacroProgram(runner any, ctx any, path string, src string, required bool
 			return []any{0, hit, ""}
 		} else {
 			skip := xacMacroEntry(ctx, "skip", xacMacroKey(ctx, "prog-skip", src))
-			r := func() any {
-				if alEqual(xacMacroRead(skip), "skip") {
-					return []any{1, "", ""}
-				} else if ((!alTruthy(required)) && alTruthy(xacMacroProgFlatPrivNocacheP(src))) {
-					return []any{1, "", ""}
-				} else {
-					return xacMacroRunSnapshot(runner, "xa-expand-program-source-cacheable", src)
-				}
-			}()
+			r := func() any { if alEqual(xacMacroRead(skip), "skip") { return []any{1, "", ""} }; return xacMacroRunSnapshot(runner, "xa-expand-program-source-cacheable", src) }()
 			if ((nth(0, r) == 0) && (!(alTruthy(stringEqAt(nth(1, r), 0, ";; xa-nocache:"))))) {
 				xacMacroPublish(ctx, entry, nth(1, r))
 				return r
@@ -2318,13 +1977,10 @@ func xacProbeModSegsLoop(cur string, segs XacStrlist) XacTagged[any] {
 	}
 }
 
-// Pre-validate a module search root once (control chars, symlink-free prefix, and directory check) for repeated DFS lookups.
-// local
+// Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
 // !caps: (!fs-ro !try)
-func xacPrepModRoot(root any) XacTagged[any] {
-	if ((root == nil) || (alLen(root) == 0)) {
-		return alCons(alSym("missing"), nil)
-	} else if alTruthy(xacHasBadPathCtrlP(root)) {
+func xacProbeModInRoot(root string, segs XacStrlist) XacTagged[any] {
+	if alTruthy(xacHasBadPathCtrlP(root)) {
 		return alCons(alSym("sec"), alCat("Security error: invalid search root: ", root))
 	} else {
 		r := xacStripTrailingSlashes(root)
@@ -2339,39 +1995,27 @@ func xacPrepModRoot(root any) XacTagged[any] {
 				if ((rst == nil) || (nth(3, rst) == nil)) {
 					return alCons(alSym("missing"), nil)
 				} else {
-					return alCons(alSym("ok"), r)
+					return xacProbeModSegsLoop(r, segs)
 				}
 			}
 		}
 	}
 }
 
-// Probe a module under an already-validated search root descriptor without repeating ancestor lstat walks.
-// local
+// Locate an imported module file by probing the entry directory first and optional --lib-dir second.
 // !caps: (!fs-ro !try)
-func xacProbePreppedRoot(prep XacTagged[any], segs XacStrlist) XacTagged[any] {
-	if alEq(alHead(prep), alSym("ok")) {
-		return xacProbeModSegsLoop(alTail(prep), segs)
-	} else {
-		return prep
-	}
-}
-
-// Locate an imported module file using pre-validated entry-dir and lib-dir descriptors.
-// local
-// !caps: (!fs-ro !try)
-func xacFindModFilePrepped(modName string, entryR XacTagged[any], libR XacTagged[any], entryDir string, libDir any) XacTagged[string] {
+func xacFindModFile(modName string, entryDir string, libDir any) XacTagged[string] {
 	if (!alTruthy(xacValidModNameP(modName))) {
 		return alCons(alSym("err"), alCat("Security error: invalid module name: ", modName))
 	} else {
 		segs := xacSplitModSegs(modName)
-		r1 := xacProbePreppedRoot(entryR, segs)
+		r1 := xacProbeModInRoot(entryDir, segs)
 		if alEq(alHead(r1), alSym("ok")) {
 			return r1
 		} else if alEq(alHead(r1), alSym("sec")) {
 			return alCons(alSym("err"), alTail(r1))
 		} else if (!(libDir == nil)) {
-			r2 := xacProbePreppedRoot(libR, segs)
+			r2 := xacProbeModInRoot(libDir, segs)
 			if alEq(alHead(r2), alSym("ok")) {
 				return r2
 			} else if alEq(alHead(r2), alSym("sec")) {
@@ -2383,24 +2027,6 @@ func xacFindModFilePrepped(modName string, entryR XacTagged[any], libR XacTagged
 			return alCons(alSym("err"), alCat("Module error: module '", modName, "' not found in ", entryDir))
 		}
 	}
-}
-
-// Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
-// !caps: (!fs-ro !try)
-func xacProbeModInRoot(root string, segs XacStrlist) XacTagged[any] {
-	return xacProbePreppedRoot(xacPrepModRoot(root), segs)
-}
-
-// Locate an imported module file by probing the entry directory first and optional --lib-dir second.
-// !caps: (!fs-ro !try)
-func xacFindModFile(modName string, entryDir string, libDir any) XacTagged[string] {
-	return xacFindModFilePrepped(
-		modName,
-		xacPrepModRoot(entryDir),
-		xacPrepModRoot(libDir),
-		entryDir,
-		libDir,
-	)
 }
 
 // Format a non-symbol (import ...) argument for security error reporting.
@@ -2664,44 +2290,6 @@ func xacMcResolveDirChecked(opts XacOpts) XacTagged[any] {
 			}
 		}
 	}
-}
-
-// Compute verified SHA-256 fingerprints for both compiler and CLI self-exe in ONE batched `/usr/bin/stat` call.
-// Returns `(vec comp-rec self-fp)` where `comp-rec` is `#(comp-real comp-st comp-fp)` or nil.
-// !caps: (!fs !exec !try)
-func xacMcDualFps(mcDir string, compiler any) []any {
-	cpath := func() any { if (stringp(compiler) && (alLen(compiler) > 0)) { return xacRealpath(compiler) }; return nil }()
-	spath := xacMcSelfExePath(nil)
-	cst := func() any { if stringp(cpath) { return xacTryStat(cpath) }; return nil }()
-	sst := func() any { if stringp(spath) { return xacTryStat(spath) }; return nil }()
-	cBig := alAnd(xacStatRegularP(cst), func() any { return (alHead(cst) > 262144) })
-	sBig := alAnd(xacStatRegularP(sst), func() any { return (alHead(sst) > 262144) })
-	fps := func() any {
-		if (alTruthy(cBig) && alTruthy(sBig)) {
-			return xacMacroStatFps([]any{cpath, spath})
-		} else if alTruthy(cBig) {
-			return xacMacroStatFps([]any{cpath})
-		} else if alTruthy(sBig) {
-			return xacMacroStatFps([]any{spath})
-		} else {
-			return nil
-		}
-	}()
-	csfp := func() any { if (alTruthy(cBig) && pairp(fps)) { return alHead(fps) }; return nil }()
-	ssfp := func() any {
-		if (alTruthy(cBig) && alTruthy(sBig) && pairp(fps) && pairp(alTail(fps))) {
-			return alHead(alTail(fps))
-		} else if ((!alTruthy(cBig)) && alTruthy(sBig) && pairp(fps)) {
-			return alHead(fps)
-		} else {
-			return nil
-		}
-	}()
-	cdig := func() any { if alTruthy(xacStatRegularP(cst)) { return xacMacroCompilerDigestFp(mcDir, cpath, alHead(cst), csfp) }; return nil }()
-	sdig := func() any { if alTruthy(xacStatRegularP(sst)) { return xacMacroCompilerDigestFp(mcDir, spath, alHead(sst), ssfp) }; return nil }()
-	crec := func() any { if (stringp(cdig) && (alLen(cdig) == 64) && alEqual(cst, xacTryStat(cpath))) { return []any{cpath, cst, cdig} }; return nil }()
-	sfp := func() any { if (stringp(sdig) && (alLen(sdig) == 64) && alEqual(sst, xacTryStat(spath))) { return sdig }; return nil }()
-	return []any{crec, sfp}
 }
 
 // Compute a verified compiler binary SHA-256 fingerprint cached inside `mc-dir`, failing closed (nil) on any error.
@@ -2982,38 +2570,28 @@ func xacMcScanFileImports(mcCtx any, path string, txt string) XacResult[any] {
 	}
 }
 
-// Scan an Alien source file for inline module names, external imports, and single-module flag using the zero-AST fast scanner,
-// falling back to full `xac-parse-lisp` on malformed syntax, nested modules, or `|...|` heads.
+// Parse an Alien source file and extract its inline module names and external import list.
 func xacScanFileImports(path string, txt string) XacResult[any] {
-	fr := xacFastScanImports(txt)
-	if alEq(alAt(fr, 0), alSym("ok")) {
-		return alCons(true, []any{alAt(fr, 1), alAt(fr, 2), alAt(fr, 3), nil})
-	} else if alEq(alAt(fr, 0), alSym("err")) {
-		return alCons(nil, alAt(fr, 1))
-	} else {
-		return xacLetOkWith(
-			e(alCons(nil, alCat("parse error in ", path, ": ", e))),
-			forms(xacParseLisp(txt))(),
-			xacLetOk(
-				info(xacScanAstModsImports(forms))(),
-				alCons(true, []any{
-					alAt(info, 0),
-					alAt(info, 1),
-					(pairp(forms) &&
-						(alTail(forms) == nil) &&
-						pairp(alHead(forms)) &&
-						alEq(alHead(alHead(forms)), alSym("module"))),
-					forms,
-				}),
-			),
-		)
-	}
+	return xacLetOkWith(
+		e(alCons(nil, alCat("parse error in ", path, ": ", e))),
+		forms(xacParseLisp(txt))(),
+		xacLetOk(
+			info(xacScanAstModsImports(forms))(),
+			alCons(true, []any{
+				alAt(info, 0),
+				alAt(info, 1),
+				(pairp(forms) &&
+					(alTail(forms) == nil) &&
+					pairp(alHead(forms)) &&
+					alEq(alHead(alHead(forms)), alSym("module"))),
+			}),
+		),
+	)
 }
 
-// Resolve dependencies in topological order using pre-validated search roots, retaining parsed forms for Tier 1.
-// local
+// Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
 // !caps: (!fs !exec !try)
-func xacResolveDfsPrepped(stack []any, visiting XacStrset, active XacStrlist, visited XacStrset, cnt int64, orderedRev []any, entryDir string, libDir any, entryR XacTagged[any], libR XacTagged[any], mcCtx any) XacResult[any] {
+func xacResolveDfsLoop(stack []any, visiting XacStrset, active XacStrlist, visited XacStrset, cnt int64, orderedRev []any, entryDir string, libDir any, mcCtx any) XacResult[any] {
 	if (stack == nil) {
 		return alCons(true, reverse(orderedRev))
 	} else {
@@ -3022,7 +2600,7 @@ func xacResolveDfsPrepped(stack []any, visiting XacStrset, active XacStrlist, vi
 		tag := alHead(fr)
 		mname := nth(1, fr)
 		if alEq(tag, alSym("finish")) {
-			return xacResolveDfsPrepped(
+			return xacResolveDfsLoop(
 				rem,
 				alDel(visiting, mname),
 				alTail(active),
@@ -3031,26 +2609,12 @@ func xacResolveDfsPrepped(stack []any, visiting XacStrset, active XacStrlist, vi
 				alCons(nth(2, fr), orderedRev),
 				entryDir,
 				libDir,
-				entryR,
-				libR,
 				mcCtx,
 			)
 		} else {
 			depth := nth(2, fr)
 			if alHas(visited, mname) {
-				return xacResolveDfsPrepped(
-					rem,
-					visiting,
-					active,
-					visited,
-					cnt,
-					orderedRev,
-					entryDir,
-					libDir,
-					entryR,
-					libR,
-					mcCtx,
-				)
+				return xacResolveDfsLoop(rem, visiting, active, visited, cnt, orderedRev, entryDir, libDir, mcCtx)
 			} else if alHas(visiting, mname) {
 				return alCons(nil, alCat("Module error: circular import detected: ", xacFormatCycleLoop(active, mname, []any{mname})))
 			} else if (depth > 64) {
@@ -3060,7 +2624,7 @@ func xacResolveDfsPrepped(stack []any, visiting XacStrset, active XacStrlist, vi
 			} else {
 				return xacLetErrWith(
 					e(alCons(nil, e)),
-					(mpath(xacFindModFilePrepped(mname, entryR, libR, entryDir, libDir)))(),
+					(mpath(xacFindModFile(mname, entryDir, libDir)))(),
 					func() any {
 						mtxt := readFile(mpath)
 						return xacLetOk(
@@ -3074,10 +2638,10 @@ func xacResolveDfsPrepped(stack []any, visiting XacStrset, active XacStrlist, vi
 									return alCons(nil, alCat("Module error: circular import detected: ", mname, " -> ", mname))
 								} else {
 									extImps := xacFilterExtImportsLoop(imps, inlines, nil)
-									part := []any{alCons(mpath, mtxt), mname, extImps, alAt(info, 2), alVecGetOr(info, 3, nil)}
+									part := []any{alCons(mpath, mtxt), mname, extImps, alAt(info, 2)}
 									st1 := alCons([]any{alSym("finish"), mname, part}, rem)
 									st2 := xacPushVisitFrames(reverse(extImps), alWrap((depth + 1)), st1)
-									return xacResolveDfsPrepped(
+									return xacResolveDfsLoop(
 										st2,
 										alPut(visiting, mname, true),
 										alCons(mname, active),
@@ -3086,8 +2650,6 @@ func xacResolveDfsPrepped(stack []any, visiting XacStrset, active XacStrlist, vi
 										orderedRev,
 										entryDir,
 										libDir,
-										entryR,
-										libR,
 										mcCtx,
 									)
 								}
@@ -3098,24 +2660,6 @@ func xacResolveDfsPrepped(stack []any, visiting XacStrset, active XacStrlist, vi
 			}
 		}
 	}
-}
-
-// Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
-// !caps: (!fs !exec !try)
-func xacResolveDfsLoop(stack []any, visiting XacStrset, active XacStrlist, visited XacStrset, cnt int64, orderedRev []any, entryDir string, libDir any, mcCtx any) XacResult[any] {
-	return xacResolveDfsPrepped(
-		stack,
-		visiting,
-		active,
-		visited,
-		cnt,
-		orderedRev,
-		entryDir,
-		libDir,
-		xacPrepModRoot(entryDir),
-		xacPrepModRoot(libDir),
-		mcCtx,
-	)
 }
 
 // Tail-recursively check whether output (with precomputed sys-stat tuple out-st) aliases any resolved module path.
@@ -3158,15 +2702,15 @@ func xacDepSourcePairs(parts []any, acc []XacStrpair) []XacStrpair {
 	}
 }
 
-// Resolve transitive imports with optional precomputed `--mod-cache` metadata context `pre-mc` (`'probe` to probe).
+// Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
 // local
 // !caps: (!fs !exec !try)
-func xacResolveEntryDepsInfoMc(opts XacOpts, entryPath string, libOk bool, preMc any) XacTagged[any] {
+func xacResolveEntryDepsInfo(opts XacOpts, entryPath string, libOk bool) XacTagged[any] {
 	libErr := func() any { if alTruthy(libOk) { return nil }; return xacValidateLibDir(opts) }()
 	if (!(libErr == nil)) {
 		return alCons(alSym("err"), libErr)
 	} else {
-		mcRes := func() any { if alEq(preMc, alSym("probe")) { return xacMcMetaContext(opts) }; return preMc }()
+		mcRes := xacMcMetaContext(opts)
 		if alEq(alHead(mcRes), alSym("err")) {
 			return mcRes
 		} else {
@@ -3187,26 +2731,10 @@ func xacResolveEntryDepsInfoMc(opts XacOpts, entryPath string, libOk bool, preMc
 						} else {
 							entryDir := xacDirname(entryPath)
 							libDir := alGet(opts, "lib-dir")
-							entryR := xacPrepModRoot(entryDir)
-							libR := xacPrepModRoot(libDir)
 							initSt := xacPushVisitFrames(reverse(extImps), 1, nil)
 							return xacLetOkWith(
 								e(alCons(alSym("err"), e)),
-								mods(
-									xacResolveDfsPrepped(
-										initSt,
-										map[any]any{},
-										nil,
-										map[any]any{},
-										0,
-										nil,
-										entryDir,
-										libDir,
-										entryR,
-										libR,
-										mcCtx,
-									),
-								)(),
+								(mods(xacResolveDfsLoop(initSt, map[any]any{}, nil, map[any]any{}, 0, nil, entryDir, libDir, mcCtx)))(),
 								func() any {
 									pairs := xacDepSourcePairs(mods, nil)
 									if (alTruthy(xacModuleOutputAliasP(alGet(opts, "bin"), pairs)) ||
@@ -3214,7 +2742,7 @@ func xacResolveEntryDepsInfoMc(opts XacOpts, entryPath string, libOk bool, preMc
 											alTruthy(xacModuleOutputAliasP(alGet(opts, "lean-out"), pairs)))) {
 										return alCons(alSym("err"), "output aliases an imported source")
 									} else {
-										return alCons(alSym("mods"), append(mods, []any{[]any{alCons(entryPath, src), nil, nil, nil, alVecGetOr(info, 3, nil)}}))
+										return alCons(alSym("mods"), append(mods, []any{[]any{alCons(entryPath, src), nil, nil, nil}}))
 									}
 								}(),
 							)
@@ -3224,13 +2752,6 @@ func xacResolveEntryDepsInfoMc(opts XacOpts, entryPath string, libOk bool, preMc
 			}
 		}
 	}
-}
-
-// Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
-// local
-// !caps: (!fs !exec !try)
-func xacResolveEntryDepsInfo(opts XacOpts, entryPath string, libOk bool) XacTagged[any] {
-	return xacResolveEntryDepsInfoMc(opts, entryPath, libOk, alSym("probe"))
 }
 
 // Return the original source pairs to callers that do not need Tier 1 dependency metadata.
@@ -3481,8 +3002,7 @@ func xacMacroAmbientScope(parts []any, names XacStrset, typs XacStrset, nulls Xa
 		if alTruthy(alAt(part, 3)) {
 			return xacMacroAmbientScope(alTail(parts), names, typs, nulls)
 		} else {
-			cached := alVecGetOr(part, 4, nil)
-			r := func() any { if (!(cached == nil)) { return alCons(true, cached) }; return xacParseLisp(alTail(alAt(part, 0))) }()
+			r := xacParseLisp(alTail(alAt(part, 0)))
 			if alTruthy(alHead(r)) {
 				st := xacMacroAmbientForms(alTail(r), names, typs, nulls)
 				if alTruthy(st) {
@@ -4410,151 +3930,124 @@ func xacMacMatchClsNullaryP(cls any, mDefs XacStrset, ambNulls XacStrset) bool {
 	}
 }
 
-// Parse a single-module part once (reusing cached forms in slot 4 when present) into `#(mod-form typ-conflict-p dname exps)` or nil.
+// Validate `(dep_1 ... dep_k target)`, check ambient type conflicts on deps, and collect `dep-exps`; returns `(cons target dep-exps)` or `nil`.
 // local
-func xacMacPartMeta(src string, cachedForms any, ambTyps XacStrset) any {
-	r := func() any { if (!(cachedForms == nil)) { return alCons(true, cachedForms) }; return xacParseLisp(src) }()
-	forms := func() any { if alTruthy(alHead(r)) { return alTail(r) }; return nil }()
-	m := func() any { if (pairp(forms) && (alTail(forms) == nil)) { return alHead(forms) }; return nil }()
-	if ((!pairp(m)) ||
-		(!symbolp(alHead(m))) ||
-		(!(alEqual(stringDowncase(alStr(alHead(m))), "module"))) ||
-		(!pairp(alTail(m))) ||
-		(!symbolp(alHead(alTail(m))))) {
+func xacMacScanInputMods(forms any, ambTyps XacStrset, depExps map[string]XacStrset) any {
+	if (!pairp(forms)) {
 		return nil
 	} else {
-		body := alTail(alTail(m))
-		dt := xacMacModDefSet(body, map[any]any{}, map[any]any{})
-		tconf := alAnd(
-			(alLen(ambTyps) > 0),
-			func() any {
-				return xacMacStructTypeConflictP(body, alTail(dt), ambTyps)
-			},
-		)
-		dname := stringDowncase(alStr(alHead(alTail(m))))
-		exps := xacMacModExports(body, alHead(dt), map[any]any{})
-		return []any{m, tconf, dname, exps}
+		m := alHead(forms)
+		rest := alTail(forms)
+		if ((!pairp(m)) ||
+			(!symbolp(alHead(m))) ||
+			(!(alEqual(stringDowncase(alStr(alHead(m))), "module"))) ||
+			(!pairp(alTail(m))) ||
+			(!symbolp(alHead(alTail(m))))) {
+			return nil
+		} else {
+			body := alTail(alTail(m))
+			dt := xacMacModDefSet(body, map[any]any{}, map[any]any{})
+			if ((alLen(ambTyps) > 0) && alTruthy(xacMacStructTypeConflictP(body, alTail(dt), ambTyps))) {
+				return nil
+			} else if (rest == nil) {
+				return alCons(m, depExps)
+			} else {
+				dname := stringDowncase(alStr(alHead(alTail(m))))
+				exps := xacMacModExports(body, alHead(dt), map[any]any{})
+				return xacMacScanInputMods(rest, ambTyps, alPut(depExps, dname, exps))
+			}
+		}
 	}
 }
 
-// Check whether target `part` (and its clean dependency closure `deps`) can observe any ambient top-level declaration in `amb`,
-// reusing per-module parsed metadata in O(M) instead of re-parsing concatenated closures.
+// Return true if `input` fails to parse or its compile-time macro scope, struct field types, or match patterns
+// can observe any ambient top-level declaration in `amb = (vec amb-all amb-types amb-nullaries)`.
 // local
-func xacMacroPartConflictsP(part any, depExps map[string]XacStrset, amb any) bool {
+func xacMacroInputConflictsP(input string, amb any) bool {
 	ambAll := alAt(amb, 0)
 	ambTyps := alAt(amb, 1)
 	ambNulls := alAt(amb, 2)
 	if (alLen(ambAll) == 0) {
 		return nil
 	} else {
-		pm := xacMacPartMeta(alTail(alAt(part, 0)), alVecGetOr(part, 4, nil), ambTyps)
-		if ((pm == nil) || alTruthy(alAt(pm, 1))) {
+		r := xacParseLisp(input)
+		if (!alTruthy(alHead(r))) {
 			return true
 		} else {
-			body := alTail(alTail(alAt(pm, 0)))
-			idx := xacMacIndexTarget(
-				body,
-				depExps,
-				nil,
-				map[any]any{},
-				map[any]any{},
-				map[any]any{},
-				map[any]any{},
-			)
-			macs := alAt(idx, 0)
-			mset := alAt(idx, 1)
-			mDefs := alAt(idx, 2)
-			vmap := alAt(idx, 3)
-			tmap := alAt(idx, 4)
-			return (((alLen(ambNulls) > 0) && alTruthy(xacMacMatchNullaryConflictP(body, mDefs, ambNulls))) ||
-				alTruthy(func() any {
-					mw := xacMacAnyMultiWaveP(macs, mset)
-					roots := xacMacMacroRoots(macs, vmap, tmap, mw, nil)
-					return xacMacReachConflictLoop(roots, macs, mset, mDefs, vmap, tmap, ambAll, mw, map[any]any{})
-				}()))
+			scanned := xacMacScanInputMods(alTail(r), ambTyps, map[any]any{})
+			if (scanned == nil) {
+				return true
+			} else {
+				target := alHead(scanned)
+				depExps := alTail(scanned)
+				body := alTail(alTail(target))
+				idx := xacMacIndexTarget(
+					body,
+					depExps,
+					nil,
+					map[any]any{},
+					map[any]any{},
+					map[any]any{},
+					map[any]any{},
+				)
+				macs := alAt(idx, 0)
+				mset := alAt(idx, 1)
+				mDefs := alAt(idx, 2)
+				vmap := alAt(idx, 3)
+				tmap := alAt(idx, 4)
+				return (((alLen(ambNulls) > 0) && alTruthy(xacMacMatchNullaryConflictP(body, mDefs, ambNulls))) ||
+					alTruthy(func() any {
+						mw := xacMacAnyMultiWaveP(macs, mset)
+						roots := xacMacMacroRoots(macs, vmap, tmap, mw, nil)
+						return xacMacReachConflictLoop(roots, macs, mset, mDefs, vmap, tmap, ambAll, mw, map[any]any{})
+					}()))
+			}
 		}
 	}
 }
 
-// Order a target's clean dependency closure and accumulate cached `dep-exps` (returning `'conflict` on any bypassed or type-conflicting dep).
+// Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
+// Pending names visit dependencies; pending source pairs finish visits. Ambient-bypassed deps return `'conflict`.
 // local
-func xacMacroDepsLoop(pending []any, cleanDeps map[string]any, conflictDeps XacStrset, seen XacStrset, acc []XacStrpair, depExps map[string]XacStrset, ambTyps XacStrset, needExps bool) XacTagged[any] {
+func xacMacroDepsLoop(pending []any, cleanDeps map[string]any, conflictDeps XacStrset, seen XacStrset, acc []XacStrpair) XacTagged[any] {
 	if (pending == nil) {
-		return alCons(alSym("ok"), alCons(reverse(acc), depExps))
+		return alCons(alSym("ok"), reverse(acc))
 	} else {
 		item := alHead(pending)
 		rest := alTail(pending)
 		if pairp(item) {
-			return xacMacroDepsLoop(
-				rest,
-				cleanDeps,
-				conflictDeps,
-				seen,
-				alCons(item, acc),
-				depExps,
-				ambTyps,
-				needExps,
-			)
+			return xacMacroDepsLoop(rest, cleanDeps, conflictDeps, seen, alCons(item, acc))
 		} else if alHas(seen, item) {
-			return xacMacroDepsLoop(rest, cleanDeps, conflictDeps, seen, acc, depExps, ambTyps, needExps)
+			return xacMacroDepsLoop(rest, cleanDeps, conflictDeps, seen, acc)
 		} else if alHas(conflictDeps, item) {
 			return alCons(alSym("conflict"), nil)
 		} else if alHas(cleanDeps, item) {
 			dep := cleanDeps[item]
-			dm := func() any {
-				if alTruthy(needExps) {
-					return alOr(
-						alAt(dep, 2),
-						func() any {
-							return xacMacPartMeta(alTail(alAt(dep, 0)), alAt(dep, 3), ambTyps)
-						},
-					)
-				} else {
-					return nil
-				}
-			}()
-			if (alTruthy(needExps) && ((dm == nil) || alTruthy(alAt(dm, 1)))) {
-				return alCons(alSym("conflict"), nil)
-			} else {
-				return xacMacroDepsLoop(
-					append(alAt(dep, 1), alCons(alAt(dep, 0), rest)),
-					cleanDeps,
-					conflictDeps,
-					alPut(seen, item, true),
-					acc,
-					func() any { if alTruthy(needExps) { return alPut(depExps, alAt(dm, 2), alAt(dm, 3)) }; return depExps }(),
-					ambTyps,
-					needExps,
-				)
-			}
+			return xacMacroDepsLoop(
+				append(alAt(dep, 1), alCons(alAt(dep, 0), rest)),
+				cleanDeps,
+				conflictDeps,
+				alPut(seen, item, true),
+				acc,
+			)
 		} else {
 			return alCons(alSym("miss"), nil)
 		}
 	}
 }
 
-// Build `(cons input dep-exps)` for a target module, `'conflict` on caller shadowing, or `nil` when closure is incomplete.
+// Build the exact compiler input, return `'conflict` if a dependency was bypassed for caller shadowing, or `nil` if uncached.
 // local
-func xacMacroModuleInputEx(part any, cleanDeps map[string]any, conflictDeps XacStrset, amb any) any {
+func xacMacroModuleInput(part any, cleanDeps map[string]any, conflictDeps XacStrset) any {
 	if alTruthy(alAt(part, 3)) {
 		imports := alAt(part, 2)
 		pair := alAt(part, 0)
-		needExps := (alLen(alAt(amb, 0)) > 0)
 		if (imports == nil) {
-			return alCons(alTail(pair), map[any]any{})
+			return alTail(pair)
 		} else {
-			deps := xacMacroDepsLoop(
-				imports,
-				cleanDeps,
-				conflictDeps,
-				map[any]any{},
-				nil,
-				map[any]any{},
-				alAt(amb, 1),
-				needExps,
-			)
+			deps := xacMacroDepsLoop(imports, cleanDeps, conflictDeps, map[any]any{}, nil)
 			if alEq(alHead(deps), alSym("ok")) {
-				return alCons(xacConcatPairContentsLoop(append(alHead(alTail(deps)), []any{pair}), nil), alTail(alTail(deps)))
+				return xacConcatPairContentsLoop(append(alTail(deps), []any{pair}), nil)
 			} else if alEq(alHead(deps), alSym("conflict")) {
 				return alSym("conflict")
 			} else {
@@ -4662,10 +4155,11 @@ func xacMpmHdrsExportMacP(hdrs []any, mset XacStrset) bool {
 	}
 }
 
-// Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection using optional cached forms.
+// Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection: true when
+// `src` is a single `(module ...)` that either defines no top-level `defmacro` or exports one (avoiding a wasted fork).
 // local
-func xacMacroNotPrivateFormsP(src string, cachedForms any) bool {
-	r := func() any { if (!(cachedForms == nil)) { return alCons(true, cachedForms) }; return xacParseLisp(src) }()
+func xacMacroNotPrivateP(src string) bool {
+	r := xacParseLisp(src)
 	forms := alTail(r)
 	mf := func() any { if (alTruthy(alHead(r)) && pairp(forms) && (alTail(forms) == nil)) { return alHead(forms) }; return nil }()
 	if (pairp(mf) &&
@@ -4681,414 +4175,42 @@ func xacMacroNotPrivateFormsP(src string, cachedForms any) bool {
 	}
 }
 
-// Finalize one Tier-1 compiler run `(rc out err)`, publishing a valid `mod_` expansion or `skip_` marker.
+// Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
 // local
-// !caps: (!fs !try)
-func xacMacroFinishModRun(ctx any, src string, name string, entry string, skip string, r any) string {
-	rc := nth(0, r)
-	out := nth(1, r)
-	if ((rc == 0) && alTruthy(xacMacroModuleOutputP(out, name))) {
-		xacMacroPublish(ctx, entry, out)
-		return out
+// !caps: (!fs !exec !try)
+func xacMacroModule(runner any, ctx any, src string, input any, name string) string {
+	entry := func() any { if alTruthy(input) { return xacMacroEntry(ctx, "mod", xacMacroKey(ctx, "mod", input)) }; return nil }()
+	hit := func() any { if alTruthy(entry) { return xacMacroRead(entry) }; return nil }()
+	if stringp(hit) {
+		return hit
 	} else {
-		msg := alCat(out, nth(2, r))
-		if ((rc == 0) ||
-			(stringFind(msg, "NOT_PRIVATE_MODULE:", 0) >= 0) ||
-			(stringFind(msg, "Unknown exported function", 0) >= 0)) {
+		skip := xacMacroEntry(
+			ctx,
+			"skip",
+			xacMacroKey(ctx, "skip", func() any { if alTruthy(input) { return input }; return src }()),
+		)
+		if alEqual(xacMacroRead(skip), "skip") {
+			return src
+		} else if ((input == nil) || alTruthy(xacMacroNotPrivateP(src))) {
 			xacMacroPublish(ctx, skip, "skip")
-		}
-		return src
-	}
-}
-
-// Spawn one Tier-1 expansion job asynchronously via `proc-spawn` into private staging files, or return nil to run sequentially.
-// local
-// !caps: (!fs !exec !try)
-func xacMacroSpawnParJob(compiler string, job []any) any {
-	base := xacTmpBase()
-	inSf := xacAllocStagingFile(base, alAt(job, 2))
-	outSf := func() any { if alTruthy(inSf) { return xacAllocStagingFile(base, "") }; return nil }()
-	errSf := func() any { if alTruthy(outSf) { return xacAllocStagingFile(base, "") }; return nil }()
-	if (errSf == nil) {
-		xacCleanupSourceStage(outSf)
-		xacCleanupSourceStage(inSf)
-		return nil
-	} else {
-		sr := xaTry(
-			func() any {
-				return procSpawn(
-					[]any{
-						"/bin/sh",
-						"-c",
-						"exec \"$1\" --call xa-expand-module-private-macros-source --aln-file-arg \"$2\" --raw >\"$3\" 2>\"$4\"",
-						"_",
-						compiler,
-						alTail(inSf),
-						alTail(outSf),
-						alTail(errSf),
-					},
-				)
-			},
-		)
-		if alEq(alAt(sr, 0), alSym("ok")) {
-			return []any{alAt(sr, 1), inSf, outSf, errSf, job}
+			return src
 		} else {
-			xacCleanupSourceStage(errSf)
-			xacCleanupSourceStage(outSf)
-			xacCleanupSourceStage(inSf)
-			return nil
-		}
-	}
-}
-
-// Spawn up to `lim` jobs from `jobs` concurrently; returns `(cons spawned-rev remaining-jobs)`.
-// local
-// !caps: (!fs !exec !try)
-func xacMacroSpawnBatch(compiler string, jobs [][]any, lim int64, acc []any) struct{ Head []any; Tail [][]any } {
-	if ((jobs == nil) || (lim <= 0)) {
-		return struct{ Head []any; Tail [][]any }{Head: acc, Tail: jobs}
-	} else {
-		sp := xacMacroSpawnParJob(compiler, alHead(jobs))
-		return xacMacroSpawnBatch(
-			compiler,
-			alTail(jobs),
-			alWrap((lim - 1)),
-			alCons(func() any { if alTruthy(sp) { return alCons(alSym("par"), sp) }; return alCons(alSym("seq"), alHead(jobs)) }(), acc),
-		)
-	}
-}
-
-// Wait for one spawned/fallback Tier-1 job, clean up staging files, and return `(cons idx expanded-src)`.
-// local
-// !caps: (!fs !exec !try)
-func xacMacroWaitOne(runner any, ctx any, item any) struct{ Head int64; Tail string } {
-	if alEq(alHead(item), alSym("seq")) {
-		job := alTail(item)
-		part := alAt(job, 1)
-		src := alTail(alAt(part, 0))
-		r := xacMacroRunSnapshot(runner, "xa-expand-module-private-macros-source", alAt(job, 2))
-		return struct{ Head int64; Tail string }{Head: alAt(job, 0), Tail: xacMacroFinishModRun(ctx, src, alAt(part, 1), alAt(job, 3), alAt(job, 4), r)}
-	} else {
-		sp := alTail(item)
-		h := alAt(sp, 0)
-		inSf := alAt(sp, 1)
-		outSf := alAt(sp, 2)
-		errSf := alAt(sp, 3)
-		job := alAt(sp, 4)
-		part := alAt(job, 1)
-		src := alTail(alAt(part, 0))
-		wr := xaTry(
-			func() any {
-				return procWait(h)
-			},
-		)
-		rc := func() any { if alEq(alAt(wr, 0), alSym("ok")) { return alAt(wr, 1) }; return 1 }()
-		ro := xaTry(
-			func() any {
-				return readFile(alTail(outSf))
-			},
-		)
-		re := xaTry(
-			func() any {
-				return readFile(alTail(errSf))
-			},
-		)
-		out := func() any { if (alEq(alAt(ro, 0), alSym("ok")) && stringp(alAt(ro, 1))) { return alAt(ro, 1) }; return "" }()
-		err := func() any { if (alEq(alAt(re, 0), alSym("ok")) && stringp(alAt(re, 1))) { return alAt(re, 1) }; return "" }()
-		xacCleanupSourceStage(errSf)
-		xacCleanupSourceStage(outSf)
-		xacCleanupSourceStage(inSf)
-		return struct{ Head int64; Tail string }{Head: alAt(job, 0), Tail: xacMacroFinishModRun(ctx, src, alAt(part, 1), alAt(job, 3), alAt(job, 4), []any{rc, out, err})}
-	}
-}
-
-// Run a wave of Tier-1 cache misses in parallel batches of up to 8 workers, returning `idx -> expanded-src` map.
-// local
-// !caps: (!fs !exec !try)
-func xacMacroRunWave(runner any, ctx any, jobs [][]any, resM map[int64]string) map[int64]string {
-	if (jobs == nil) {
-		return resM
-	} else if ((alTail(jobs) == nil) || (!(alHead(runner) == nil))) {
-		one := xacMacroWaitOne(runner, ctx, alCons(alSym("seq"), alHead(jobs)))
-		return xacMacroRunWave(runner, ctx, alTail(jobs), alPut(resM, alHead(one), alTail(one)))
-	} else {
-		sp := xacMacroSpawnBatch(alTail(runner), jobs, 8, nil)
-		res2 := xacMacroWaitBatch(runner, ctx, reverse(alHead(sp)), resM)
-		return xacMacroRunWave(runner, ctx, alTail(sp), res2)
-	}
-}
-
-// Drain a spawned batch of Tier-1 jobs into `res-m`.
-// local
-// !caps: (!fs !exec !try)
-func xacMacroWaitBatch(runner any, ctx any, items []any, resM map[int64]string) map[int64]string {
-	if (items == nil) {
-		return resM
-	} else {
-		one := xacMacroWaitOne(runner, ctx, alHead(items))
-		return xacMacroWaitBatch(runner, ctx, alTail(items), alPut(resM, alHead(one), alTail(one)))
-	}
-}
-
-// True when every import name in `imps` is present in `done-set`.
-// local
-func xacMacAllInSetP(imps XacStrlist, doneSet XacStrset) bool {
-	if (imps == nil) {
-		return true
-	} else if alHas(doneSet, alHead(imps)) {
-		return xacMacAllInSetP(alTail(imps), doneSet)
-	} else {
-		return nil
-	}
-}
-
-// Record a finished module `part` with final text `txt` into `(vec out-m clean-deps conflict-deps done-set)`.
-// local
-func xacMacRecordDone(idx int64, part any, txt string, conflict bool, ambTyps XacStrset, outM map[int64]XacStrpair, cleanDeps map[string]any, conflictDeps XacStrset, doneSet XacStrset) []any {
-	item := alAt(part, 0)
-	next := func() any { if alEq(txt, alTail(item)) { return item }; return alCons(alHead(item), txt) }()
-	mname := alAt(part, 1)
-	cdeps := func() any { if (alTruthy(conflict) && stringp(mname)) { return alPut(conflictDeps, mname, true) }; return conflictDeps }()
-	dset := func() any { if stringp(mname) { return alPut(doneSet, mname, true) }; return doneSet }()
-	clean := func() any {
-		if (alTruthy(alAt(part, 3)) && stringp(mname) && (xacMayHaveDefmacroP(alTail(next)) == nil)) {
-			dm := func() any {
-				if (alLen(ambTyps) > 0) {
-					return xacMacPartMeta(
-						alTail(next),
-						func() any { if alEq(txt, alTail(item)) { return alVecGetOr(part, 4, nil) }; return nil }(),
-						ambTyps,
-					)
-				} else {
-					return nil
-				}
-			}()
-			return alPut(cleanDeps, mname, []any{
-				next,
-				alAt(part, 2),
-				dm,
-				func() any { if alEq(txt, alTail(item)) { return alVecGetOr(part, 4, nil) }; return nil }(),
-			})
-		} else {
-			return cleanDeps
-		}
-	}()
-	return []any{alPut(outM, idx, next), clean, cdeps, dset}
-}
-
-// Scan remaining indexed non-entry parts for one topological wave: handle hits/skips/conflicts in-process and collect misses into `jobs`.
-// local
-// !caps: (!fs !try)
-func xacMacWaveStep(ctx any, rem []struct{ Head int64; Tail any }, amb any, outM map[int64]XacStrpair, cleanDeps map[string]any, conflictDeps XacStrset, doneSet XacStrset, jobs [][]any, later []struct{ Head int64; Tail any }) []any {
-	if (rem == nil) {
-		return []any{outM, cleanDeps, conflictDeps, doneSet, reverse(jobs), reverse(later)}
-	} else {
-		ip := alHead(rem)
-		idx := alHead(ip)
-		part := alTail(ip)
-		item := alAt(part, 0)
-		src := alTail(item)
-		imps := alAt(part, 2)
-		if (!(alTruthy(xacMacAllInSetP(imps, doneSet)))) {
-			return xacMacWaveStep(
-				ctx,
-				alTail(rem),
-				amb,
-				outM,
-				cleanDeps,
-				conflictDeps,
-				doneSet,
-				jobs,
-				alCons(ip, later),
-			)
-		} else {
-			hasMac := xacMayHaveDefmacroP(src)
-			if (!alTruthy(hasMac)) {
-				st := xacMacRecordDone(idx, part, src, nil, alAt(amb, 1), outM, cleanDeps, conflictDeps, doneSet)
-				return xacMacWaveStep(
-					ctx,
-					alTail(rem),
-					amb,
-					alAt(st, 0),
-					alAt(st, 1),
-					alAt(st, 2),
-					alAt(st, 3),
-					jobs,
-					later,
-				)
+			r := xacMacroRunSnapshot(runner, "xa-expand-module-private-macros-source", input)
+			rc := nth(0, r)
+			out := nth(1, r)
+			if ((rc == 0) && alTruthy(xacMacroModuleOutputP(out, name))) {
+				xacMacroPublish(ctx, entry, out)
+				return out
 			} else {
-				ires := xacMacroModuleInputEx(part, cleanDeps, conflictDeps, amb)
-				input := func() any { if pairp(ires) { return alHead(ires) }; return nil }()
-				conflict := alOr(
-					alEq(ires, alSym("conflict")),
-					func() any {
-						return alAnd(pairp(ires), func() any { return xacMacroPartConflictsP(part, alTail(ires), amb) })
-					},
-				)
-				if alTruthy(conflict) {
-					st := xacMacRecordDone(idx, part, src, true, alAt(amb, 1), outM, cleanDeps, conflictDeps, doneSet)
-					return xacMacWaveStep(
-						ctx,
-						alTail(rem),
-						amb,
-						alAt(st, 0),
-						alAt(st, 1),
-						alAt(st, 2),
-						alAt(st, 3),
-						jobs,
-						later,
-					)
-				} else {
-					entry := func() any { if alTruthy(input) { return xacMacroEntry(ctx, "mod", xacMacroKey(ctx, "mod", input)) }; return nil }()
-					hit := func() any { if alTruthy(entry) { return xacMacroRead(entry) }; return nil }()
-					if stringp(hit) {
-						st := xacMacRecordDone(idx, part, hit, nil, alAt(amb, 1), outM, cleanDeps, conflictDeps, doneSet)
-						return xacMacWaveStep(
-							ctx,
-							alTail(rem),
-							amb,
-							alAt(st, 0),
-							alAt(st, 1),
-							alAt(st, 2),
-							alAt(st, 3),
-							jobs,
-							later,
-						)
-					} else {
-						skip := xacMacroEntry(
-							ctx,
-							"skip",
-							xacMacroKey(ctx, "skip", func() any { if alTruthy(input) { return input }; return src }()),
-						)
-						if alEqual(xacMacroRead(skip), "skip") {
-							st := xacMacRecordDone(idx, part, src, nil, alAt(amb, 1), outM, cleanDeps, conflictDeps, doneSet)
-							return xacMacWaveStep(
-								ctx,
-								alTail(rem),
-								amb,
-								alAt(st, 0),
-								alAt(st, 1),
-								alAt(st, 2),
-								alAt(st, 3),
-								jobs,
-								later,
-							)
-						} else if ((input == nil) || alTruthy(xacMacroNotPrivateFormsP(src, alVecGetOr(part, 4, nil)))) {
-							xacMacroPublish(ctx, skip, "skip")
-							st := xacMacRecordDone(idx, part, src, nil, alAt(amb, 1), outM, cleanDeps, conflictDeps, doneSet)
-							return xacMacWaveStep(
-								ctx,
-								alTail(rem),
-								amb,
-								alAt(st, 0),
-								alAt(st, 1),
-								alAt(st, 2),
-								alAt(st, 3),
-								jobs,
-								later,
-							)
-						} else {
-							return xacMacWaveStep(
-								ctx,
-								alTail(rem),
-								amb,
-								outM,
-								cleanDeps,
-								conflictDeps,
-								doneSet,
-								alCons([]any{idx, part, input, entry, skip}, jobs),
-								later,
-							)
-						}
-					}
+				msg := alCat(out, nth(2, r))
+				if ((rc == 0) ||
+					(stringFind(msg, "NOT_PRIVATE_MODULE:", 0) >= 0) ||
+					(stringFind(msg, "Unknown exported function", 0) >= 0)) {
+					xacMacroPublish(ctx, skip, "skip")
 				}
+				return src
 			}
 		}
-	}
-}
-
-// Commit completed parallel wave job outputs into `(vec out-m clean-deps conflict-deps done-set)`.
-// local
-func xacMacCommitWave(jobs [][]any, resM map[int64]string, ambTyps XacStrset, outM map[int64]XacStrpair, cleanDeps map[string]any, conflictDeps XacStrset, doneSet XacStrset) []any {
-	if (jobs == nil) {
-		return []any{outM, cleanDeps, conflictDeps, doneSet}
-	} else {
-		job := alHead(jobs)
-		idx := alAt(job, 0)
-		part := alAt(job, 1)
-		txt := alMapGetOr(resM, idx, alTail(alAt(part, 0)))
-		st := xacMacRecordDone(idx, part, txt, nil, ambTyps, outM, cleanDeps, conflictDeps, doneSet)
-		return xacMacCommitWave(
-			alTail(jobs),
-			resM,
-			ambTyps,
-			alAt(st, 0),
-			alAt(st, 1),
-			alAt(st, 2),
-			alAt(st, 3),
-		)
-	}
-}
-
-// Execute Tier-1 private-macro pre-expansion in parallel topological waves while preserving exact bundle order.
-// local
-// !caps: (!fs !exec !try)
-func xacMacroModulesWaves(runner any, ctx any, rem []struct{ Head int64; Tail any }, amb any, outM map[int64]XacStrpair, cleanDeps map[string]any, conflictDeps XacStrset, doneSet XacStrset) map[int64]XacStrpair {
-	if (rem == nil) {
-		return outM
-	} else {
-		ws := xacMacWaveStep(ctx, rem, amb, outM, cleanDeps, conflictDeps, doneSet, nil, nil)
-		jobs := alAt(ws, 4)
-		later := alAt(ws, 5)
-		if (jobs == nil) {
-			if ((later == nil) || (alLen(later) == alLen(rem))) {
-				return alAt(ws, 0)
-			} else {
-				return xacMacroModulesWaves(
-					runner,
-					ctx,
-					later,
-					amb,
-					alAt(ws, 0),
-					alAt(ws, 1),
-					alAt(ws, 2),
-					alAt(ws, 3),
-				)
-			}
-		} else {
-			resM := xacMacroRunWave(runner, ctx, jobs, map[any]any{})
-			st := xacMacCommitWave(jobs, resM, alAt(amb, 1), alAt(ws, 0), alAt(ws, 1), alAt(ws, 2), alAt(ws, 3))
-			return xacMacroModulesWaves(
-				runner,
-				ctx,
-				later,
-				amb,
-				alAt(st, 0),
-				alAt(st, 1),
-				alAt(st, 2),
-				alAt(st, 3),
-			)
-		}
-	}
-}
-
-// Index non-entry parts as `(idx . part)` and return `(cons indexed-non-entry entry-pair)`.
-// local
-func xacMacIndexNonEntry(parts []any, idx int64, acc []struct{ Head int64; Tail any }) struct{ Head []struct{ Head int64; Tail any }; Tail XacStrpair } {
-	if (alTail(parts) == nil) {
-		return struct{ Head []struct{ Head int64; Tail any }; Tail XacStrpair }{Head: reverse(acc), Tail: alAt(alHead(parts), 0)}
-	} else {
-		return xacMacIndexNonEntry(alTail(parts), alWrap((idx + 1)), alCons(alCons(idx, alHead(parts)), acc))
-	}
-}
-
-// Rebuild ordered `(list xac-StrPair)` from `out-m` (`0..n-1`) plus trailing `entry-item`.
-// local
-func xacMacCollectOrdered(idx int64, n int64, outM map[int64]XacStrpair, entryItem XacStrpair, acc []XacStrpair) []XacStrpair {
-	if (idx >= n) {
-		return reverse(alCons(entryItem, acc))
-	} else {
-		return xacMacCollectOrdered(alWrap((idx + 1)), n, outM, entryItem, alCons(outM[idx], acc))
 	}
 }
 
@@ -5096,78 +4218,38 @@ func xacMacCollectOrdered(idx int64, n int64, outM map[int64]XacStrpair, entryIt
 // caller top-level names overlap free compile-time references of the target's macros or its type/pattern scopes.
 // local
 // !caps: (!fs !exec !try)
-func xacMacroModulesLoop(runner any, ctx any, parts []any, amb any) []XacStrpair {
-	ix := xacMacIndexNonEntry(parts, 0, nil)
-	nonEntry := alHead(ix)
-	entryItem := alTail(ix)
-	outM := xacMacroModulesWaves(
-		runner,
-		ctx,
-		nonEntry,
-		amb,
-		map[any]any{},
-		map[any]any{},
-		map[any]any{},
-		map[any]any{},
-	)
-	return xacMacCollectOrdered(0, alLen(nonEntry), outM, entryItem, nil)
-}
-
-// Run Tier-1 private-macro pre-expansion over `resolved` bundle records and return `#(ctx mac-runner entry-txt work-src)`.
-// local
-// !caps: (!fs !exec !try)
-func xacFinishBundleMacros(opts XacOpts, selfDir string, runner any, preComp any, resolved []any, pairs []XacStrpair) []any {
-	macRunner := func() any {
-		if (alTruthy(xacMacroCacheEnabledP(opts)) && alTruthy(xacMacroPairsP(pairs))) {
-			if alTruthy(runner) {
-				return runner
-			} else {
-				r := xacResolveCompiler(opts, selfDir)
-				if alTruthy(alHead(r)) {
-					return alCons(nil, alTail(r))
-				} else {
-					return nil
-				}
-			}
-		} else {
-			return nil
-		}
-	}()
-	ctx := func() any { if alTruthy(macRunner) { return xacMacroContextWith(opts, alTail(macRunner), preComp) }; return nil }()
-	amb := func() any { if alTruthy(ctx) { return xacMacroAmbientScope(resolved, map[any]any{}, map[any]any{}, map[any]any{}) }; return nil }()
-	parts := func() any { if alTruthy(amb) { return xacMacroModulesLoop(macRunner, ctx, resolved, amb) }; return pairs }()
-	src := xacConcatPairContentsLoop(parts, nil)
-	entryTxt := alTail(alHead(reverse(pairs)))
-	return []any{ctx, macRunner, entryTxt, src}
-}
-
-// Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
-// and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
-// local
-// !caps: (!fs !exec !try)
-func xacPrepareBundleSrcEx(opts XacOpts, entryPath string, libOk bool, selfDir string, runner any, preMc any, preComp any, stageP bool) XacTagged[any] {
-	dres := xacResolveEntryDepsInfoMc(opts, entryPath, libOk, preMc)
-	if alEq(alHead(dres), alSym("err")) {
-		return dres
-	} else if alEq(alHead(dres), alSym("direct")) {
-		if alTruthy(stageP) {
-			return alCons(alSym("direct"), entryPath)
-		} else {
-			return alCons(alSym("direct-src"), alTail(dres))
-		}
+func xacMacroModulesLoop(runner any, ctx any, parts []any, amb any, cleanDeps map[string]any, conflictDeps XacStrset, acc []XacStrpair) []XacStrpair {
+	part := alHead(parts)
+	item := alAt(part, 0)
+	if (alTail(parts) == nil) {
+		return reverse(alCons(item, acc))
 	} else {
-		resolved := alTail(dres)
-		pairs := xacDepSourcePairs(resolved, nil)
-		if (!alTruthy(stageP)) {
-			return alCons(alSym("raw"), []any{resolved, pairs, xacConcatPairContentsLoop(pairs, nil)})
-		} else {
-			mv := xacFinishBundleMacros(opts, selfDir, runner, preComp, resolved, pairs)
-			return xacLetOkWith(
-				e(alCons(alSym("err"), e)),
-				(stage(xacStageSource(alAt(mv, 3))))(),
-				alCons(alSym("bundled"), alCons([]any{stage, alAt(mv, 0), alAt(mv, 1), alAt(mv, 2)}, alTail(stage))),
-			)
-		}
+		src := alTail(item)
+		hasMac := xacMayHaveDefmacroP(src)
+		input := func() any { if alTruthy(hasMac) { return xacMacroModuleInput(part, cleanDeps, conflictDeps) }; return nil }()
+		conflict := alAnd(
+			hasMac,
+			func() any {
+				return alOr(
+					alEq(input, alSym("conflict")),
+					func() any {
+						return alAnd(stringp(input), func() any { return xacMacroInputConflictsP(input, amb) })
+					},
+				)
+			},
+		)
+		next := func() any {
+			if (!alTruthy(hasMac)) {
+				return item
+			} else if alTruthy(conflict) {
+				return item
+			} else {
+				return alCons(alHead(item), xacMacroModule(runner, ctx, src, input, alAt(part, 1)))
+			}
+		}()
+		cdeps := func() any { if (alTruthy(conflict) && stringp(alAt(part, 1))) { return alPut(conflictDeps, alAt(part, 1), true) }; return conflictDeps }()
+		clean := func() any { if (alTruthy(alAt(part, 3)) && (xacMayHaveDefmacroP(alTail(next)) == nil)) { return alPut(cleanDeps, alAt(part, 1), []any{next, alAt(part, 2)}) }; return cleanDeps }()
+		return xacMacroModulesLoop(runner, ctx, alTail(parts), amb, clean, cdeps, alCons(next, acc))
 	}
 }
 
@@ -5177,7 +4259,40 @@ func xacPrepareBundleSrcEx(opts XacOpts, entryPath string, libOk bool, selfDir s
 // local
 // !caps: (!fs !exec !try)
 func xacPrepareBundledFileEx(opts XacOpts, entryPath string, libOk bool, selfDir string, runner any) XacTagged[any] {
-	return xacPrepareBundleSrcEx(opts, entryPath, libOk, selfDir, runner, alSym("probe"), nil, true)
+	dres := xacResolveEntryDepsInfo(opts, entryPath, libOk)
+	if alEq(alHead(dres), alSym("err")) {
+		return dres
+	} else if alEq(alHead(dres), alSym("direct")) {
+		return alCons(alSym("direct"), entryPath)
+	} else {
+		resolved := alTail(dres)
+		pairs := xacDepSourcePairs(resolved, nil)
+		macRunner := func() any {
+			if (alTruthy(xacMacroCacheEnabledP(opts)) && alTruthy(xacMacroPairsP(pairs))) {
+				if alTruthy(runner) {
+					return runner
+				} else {
+					r := xacResolveCompiler(opts, selfDir)
+					if alTruthy(alHead(r)) {
+						return alCons(nil, alTail(r))
+					} else {
+						return nil
+					}
+				}
+			} else {
+				return nil
+			}
+		}()
+		ctx := func() any { if alTruthy(macRunner) { return xacMacroContext(opts, alTail(macRunner)) }; return nil }()
+		amb := func() any { if alTruthy(ctx) { return xacMacroAmbientScope(resolved, map[any]any{}, map[any]any{}, map[any]any{}) }; return nil }()
+		parts := func() any { if alTruthy(amb) { return xacMacroModulesLoop(macRunner, ctx, resolved, amb, map[any]any{}, map[any]any{}, nil) }; return pairs }()
+		src := xacConcatPairContentsLoop(parts, nil)
+		return xacLetOkWith(
+			e(alCons(alSym("err"), e)),
+			stage(xacStageSource(src))(),
+			alCons(alSym("bundled"), alCons([]any{stage, ctx, macRunner, alTail(alHead(reverse(pairs)))}, alTail(stage))),
+		)
+	}
 }
 
 // Return a self-contained entry directly or snapshot resolved imports for source tooling.

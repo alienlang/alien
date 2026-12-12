@@ -297,7 +297,7 @@ export function xaAirParCompileChunk(task: unknown): unknown {
   const csst = nth(1n, res);
   const sdefs = nth(2n, res);
   const cpos0 = head(csst);
-  const cpad = xaAlign32Pad(cpos0);
+  const cpad = xaAlign16Pad(cpos0);
   const cpos = al_wrap((cpos0 + cpad));
   const cacc = xaPushNops(cpad, nth(2n, csst));
   const packed = xaParPackCacc(cacc, 0n, null, null);
@@ -374,7 +374,7 @@ export function xaAirParCompileFns(funcs: unknown, modData: unknown, labels: unk
     const tasks = xaAirSplitChunksRr(funcs, nworkers, id0, 10000000n, cmodw, fnLblMap, dataMap, fastRaP, facts);
     const resVec = pmapVec(xaAirParCompileChunk, tasks);
     const pos0 = head(sst0);
-    const pad0 = xaAlign32Pad(pos0);
+    const pad0 = xaAlign16Pad(pos0);
     const pos0a = al_wrap((pos0 + pad0));
     const acc0a = xaPushNops(pad0, nth(2n, sst0));
     return xaParMergeChunksOpts(
@@ -509,7 +509,7 @@ export function xaAirParRtLowerCompileChunk(task: unknown): unknown {
   const mf = nth(0n, res);
   const csst = nth(1n, res);
   const cpos0 = head(csst);
-  const cpad = xaAlign32Pad(cpos0);
+  const cpad = xaAlign16Pad(cpos0);
   const cpos = al_wrap((cpos0 + cpad));
   const cacc = xaPushNops(cpad, nth(2n, csst));
   const packed = xaParPackCacc(cacc, 0n, null, null);
@@ -966,7 +966,7 @@ function xaCompTmplLinkDirect(index: unknown, start: unknown, curId: unknown, mo
   const bc = (al_truthy(hasBc) ? xaAirM4bTmplBclos(lut, s, i1, end, dict_2, null) : null);
   const i2 = (al_truthy(hasBc) ? head(bc) : i1);
   const bclos = (al_truthy(hasBc) ? tail(bc) : null);
-  const pad = ((kind === 65n) ? xaAlign32Pad(pos) : ((kind === 85n) ? 0n : xaAirM4bTmplCorrupt()));
+  const pad = ((kind === 65n) ? xaAlign16Pad(pos) : ((kind === 85n) ? 0n : xaAirM4bTmplCorrupt()));
   const pos1 = al_wrap((pos + pad));
   const acc1 = ((pad === 0n) ? acc : xaPushNopsRaw(pad, acc));
   const df = xaCompTmplDefsDirect(lut, s, i2, end, dict_2, labels, vbase, pos1, gtbl);
@@ -1036,7 +1036,7 @@ function xaCompRtStreamBuckets(bmap: unknown, k: unknown, nworkers: unknown, id0
     const r = xaCompRtStreamChunkLoop(st, baseId, xaAirM4bCmodSetId(cmodEmpty, baseId), vbase, pos, acc, gtbl, collectBcP, null, tmpl);
     const mf = nth(0n, r);
     const pos1 = nth(1n, r);
-    const cpad = xaAlign32Pad(pos1);
+    const cpad = xaAlign16Pad(pos1);
     const pos2 = al_wrap((pos1 + cpad));
     const acc2 = xaPushNops(cpad, nth(2n, r));
     const csyms = xaCmodXcmsymord(mf);
@@ -1143,7 +1143,7 @@ export function xaCompTmplLinkFast(index: unknown, start: unknown, curId: unknow
   const bc = (al_truthy(hasBc) ? xaAirM4bTmplBclos(lut, s, i1, end, dict_2, null) : null);
   const i2 = (al_truthy(hasBc) ? head(bc) : i1);
   const bclos = (al_truthy(hasBc) ? tail(bc) : null);
-  const pad = ((kind === 65n) ? xaAlign32Pad(pos) : ((kind === 85n) ? 0n : xaAirM4bTmplCorrupt()));
+  const pad = ((kind === 65n) ? xaAlign16Pad(pos) : ((kind === 85n) ? 0n : xaAirM4bTmplCorrupt()));
   const pos1 = al_wrap((pos + pad));
   const acc1 = ((pad === 0n) ? acc : xaPushNopsRaw(pad, acc));
   const df = xaCompTmplDefs(lut, s, i2, end, dict_2, labels, pos1, sdefs);
@@ -1279,7 +1279,7 @@ export function xaCompRtParTmplChunk(task: unknown): unknown {
   const mf = nth(0n, res);
   const csst = nth(1n, res);
   const cpos0 = head(csst);
-  const cpad = xaAlign32Pad(cpos0);
+  const cpad = xaAlign16Pad(cpos0);
   const cpos = al_wrap((cpos0 + cpad));
   const cacc = xaPushNops(cpad, nth(2n, csst));
   const packed = xaParPackCacc(cacc, 0n, null, null);
@@ -1867,7 +1867,7 @@ export function xaAirParLowerCompileRt(rforms: unknown, targetS: unknown, sigs: 
       const tmpl1 = xaCompTmplMaterializePieces(tmpl, starts);
       const bmap = xaAirRrDealLoop(starts, 0n, nworkers, new Map());
       const pos0 = head(sst0);
-      const pad0 = xaAlign32Pad(pos0);
+      const pad0 = xaAlign16Pad(pos0);
       const pos0a = al_wrap((pos0 + pad0));
       const acc0a = xaPushNops(pad0, nth(2n, sst0));
       const cmodEmpty = xaCmodUpd(
@@ -1910,7 +1910,7 @@ export function xaAirParLowerCompileRt(rforms: unknown, targetS: unknown, sigs: 
           : pmapVec(xaAirParRtLowerCompileChunk, tasks)
       );
       const pos0 = head(sst0);
-      const pad0 = xaAlign32Pad(pos0);
+      const pad0 = xaAlign16Pad(pos0);
       const pos0a = al_wrap((pos0 + pad0));
       const acc0a = xaPushNops(pad0, nth(2n, sst0));
       const mpr = xaParMergeChunksOpts(
@@ -2131,7 +2131,7 @@ export function xaAirMergeChunkCmod(cres: unknown, mod: unknown): unknown {
 /** Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`. */
 export function xaAirAppendChunkCode(cres: unknown, vbase: unknown, sst: unknown): unknown {
   const pos0 = head(sst);
-  const pad0 = xaAlign32Pad(pos0);
+  const pad0 = xaAlign16Pad(pos0);
   const pos0a = al_wrap((pos0 + pad0));
   const acc0a = xaPushNops(pad0, nth(2n, sst));
   const cpos = nth(0n, cres);

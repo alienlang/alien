@@ -243,16 +243,9 @@
              (a3 (fxor (fx+ (i64-vec-ref st (fx+ i 6)) 1073741824) (fx+ (i64-vec-ref st (fx+ i 7)) 1073741824))))
         (idct-st-i32-ok? st (fx+ i 8) (fxor acc (fxor (fxor a0 a1) (fxor a2 a3)))))))
 
-  ;; Copies st[16..79] into a fresh 144-word scratch vector for the rare 61-bit overflow scalar fallback,
-  ;; clamping extreme out-of-spec DC/AC magnitudes to [-2^32, 2^32] so Pass 1 + Pass 2 never wrap 61-bit fixnums.
+  ;; Copies st[16..79] into a fresh 144-word scratch vector for the rare 61-bit overflow scalar fallback.
   (def- copy-st-coeffs ((st &i64-vec) (buf !i64-vec) (i i64)) -> !i64-vec
-    (if (fx>= i 80)
-      buf
-      (let* ((v (i64-vec-ref st i))
-             (cv (cond ((fx> v 4294967296) 4294967296)
-                       ((fx< v -4294967296) -4294967296)
-                       (t v))))
-        (copy-st-coeffs st (i64-vec-set buf i cv) (fx+ i 1)))))
+    (if (fx>= i 80) buf (copy-st-coeffs st (i64-vec-set buf i (i64-vec-ref st i)) (fx+ i 1))))
 
   ;; Fused full 8x8 IDCT from st[16..79] into packed i32-vec dst: uses R5 SIMD when within [-2^30, 2^30-1],
   ;; else falls back cleanly to exact 61-bit scalar Pass 1 + Pass 2 without aborting on crafted overflow DCs.

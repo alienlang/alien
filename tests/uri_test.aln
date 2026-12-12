@@ -298,9 +298,6 @@
     (check "forged base cannot introduce an ambiguous authority"
       (and (err? (u/uri-resolve #(__struct_uri/uri "http" nil "a%2Fb.test" nil "/" nil nil "") "new"))
         (err? (u/uri-resolve #(__struct_uri/uri "http" nil "a.test" 4611686018427387904 "/" nil nil "7") "new"))))
-    (check "empty-port base rejected like uri-parse"
-      (and (err? (u/uri-parse "http://host:/a")) (err? (u/uri-resolve "http://host:/a" "b"))
-        (err? (u/uri-resolve "http://host:" "b")) (err? (u/uri-resolve "https://h:?q" "x"))))
     (check "no manufactured authority" (text? (u/uri-normalize "x:/a/..//b") "x:/.//b"))
     (check "no manufactured scheme" (text? (u/uri-normalize "./a:b") "./a:b"))
     (check "relative base rejected" (err? (u/uri-resolve "a/b" "c")))

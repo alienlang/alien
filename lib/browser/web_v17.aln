@@ -149,37 +149,30 @@
            (q (fx/ aa ab)))
       (if (or (and (fx< a 0) (fx> b 0)) (and (fx> a 0) (fx< b 0))) (fx- 0 q) q)))
 
-  ;; Overflow-free exact `Int.tdiv(lhs * rhs, 65536)` for `|lhs|, |rhs| <= 2^35` (max intermediate `<= 2^54 < 2^60`).
-  (def- muldiv-q16 ((a i64) (b i64)) -> i64
-    (let* ((aa (if (fx< a 0) (fx- 0 a) a))
-           (ab (if (fx< b 0) (fx- 0 b) b))
-           (q (fx+ (fx* (fxshr aa 16) ab) (fxshr (fx* (fxand aa 65535) ab) 16))))
-      (if (or (and (fx< a 0) (fx> b 0)) (and (fx> a 0) (fx< b 0))) (fx- 0 q) q)))
-
   ;; Compact inline check proving exact Contract #74 operation, dimension, and saturation invariants
   ;; without pulling the 12 KiB `verify_sec/sec-css-calc-v17-ok` proof body into cold Wasm32.
   (def- calc-op-bounds-ok? ((in-b i64) (depth i64) (nops i64) (opk i64)
                             (ldim i64) (rdim i64) (lhs i64) (rhs i64) (res i64) (odim i64) (cl-px i64)) -> bool
-    (let* ((b0 (dim-bound ldim)) (b1 (dim-bound rdim)) (bo (dim-bound odim)))
-      (if (or (fx< lhs (fx- 0 b0)) (fx> lhs b0) (fx< rhs (fx- 0 b1)) (fx> rhs b1))
-        nil
-        (let* ((exp-res (cond
-                          ((fx= opk 0) (fx+ lhs rhs))
-                          ((fx= opk 1) (fx- lhs rhs))
-                          ((fx= opk 2) (muldiv-q16 lhs rhs))
-                          ((fx= opk 3) (if (fx= rhs 0) 0 (tdiv-i64 (fx* lhs 65536) rhs)))
-                          ((fx= opk 4) (imin lhs rhs))
-                          (t (imax lhs rhs))))
-               (exp-cl (iclamp (tdiv-pos res 65536) -65536 65536)))
-          (and (fx>= in-b 1) (fx<= in-b 512)
-               (fx>= depth 0) (fx<= depth 8)
-               (fx>= nops 1) (fx<= nops 32)
-               (fx>= opk 0) (fx<= opk 5)
-               (fx>= res (fx- 0 bo)) (fx<= res bo)
-               (or (not (fx= opk 3)) (not (fx= rhs 0)))
-               (fx= res exp-res)
-               (fx= cl-px exp-cl)
-               (fx>= cl-px -65536) (fx<= cl-px 65536))))))
+    (let* ((b0 (dim-bound ldim)) (b1 (dim-bound rdim)) (bo (dim-bound odim))
+           (exp-res (cond
+                      ((fx= opk 0) (fx+ lhs rhs))
+                      ((fx= opk 1) (fx- lhs rhs))
+                      ((fx= opk 2) (tdiv-pos (* lhs rhs) 65536))
+                      ((fx= opk 3) (if (fx= rhs 0) 0 (tdiv-i64 (* lhs 65536) rhs)))
+                      ((fx= opk 4) (imin lhs rhs))
+                      (t (imax lhs rhs))))
+           (exp-cl (iclamp (tdiv-pos res 65536) -65536 65536)))
+      (and (fx>= in-b 1) (fx<= in-b 512)
+           (fx>= depth 0) (fx<= depth 8)
+           (fx>= nops 1) (fx<= nops 32)
+           (fx>= opk 0) (fx<= opk 5)
+           (fx>= lhs (fx- 0 b0)) (fx<= lhs b0)
+           (fx>= rhs (fx- 0 b1)) (fx<= rhs b1)
+           (fx>= res (fx- 0 bo)) (fx<= res bo)
+           (or (not (fx= opk 3)) (not (fx= rhs 0)))
+           (fx= res exp-res)
+           (fx= cl-px exp-cl)
+           (fx>= cl-px -65536) (fx<= cl-px 65536))))
 
   (def- calc-root-bounds-ok? ((n i64) (q i64) (is-fs bool) (min-px i64) (max-px i64) (cl i64)) -> bool
     (and (fx>= n 1) (fx<= n 512)
@@ -207,8 +200,8 @@
                 (res (cond
                        ((fx= opk 0) (fx+ lhs rhs))
                        ((fx= opk 1) (fx- lhs rhs))
-                       ((fx= opk 2) (muldiv-q16 lhs rhs))
-                       ((fx= opk 3) (tdiv-i64 (fx* lhs 65536) rhs))
+                       ((fx= opk 2) (tdiv-pos (* lhs rhs) 65536))
+                       ((fx= opk 3) (tdiv-i64 (* lhs 65536) rhs))
                        ((fx= opk 4) (imin lhs rhs))
                        (t (imax lhs rhs))))
                 (ob (dim-bound odim))
@@ -647,8 +640,8 @@
     (if (fx<= matches 0)
       -1
       (let* ((c (if (or (fx< cur 0) (fx>= cur matches)) 0 cur))
-             (d (fxmod delta matches))
-             (raw (fxmod (fx+ (fx+ c d) matches) matches)))
+             (d (mod delta matches))
+             (raw (mod (fx+ (fx+ c d) matches) matches)))
         (if (fx< raw 0) (fx+ raw matches) raw))))
 
   ;; --- 6. Combined Live V16+V17 Render Budget (`#80`) & Rule 14 GIF Guard (`#81`) ---

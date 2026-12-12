@@ -2412,7 +2412,7 @@ export namespace acr_http_pool {
   /** @caps (!io !fs-ro !actors !try) */
   function poolDispatch(pool: HttpPool, scheme: string, origin: string, host: string, auth: string, port: bigint, method: string, path: string, headers: ReadonlyMap<string, string>, body: string, timeoutMs: bigint, topts: ReadonlyMap<string, string>, cap: bigint): HttpPoolResp | null {
     const reqPath = ((al_len(path) > 0n) ? path : "/");
-    const tmo = clampPos(timeoutMs, httppooloptsRequestTimeoutMs(httppoolOpts(pool)), 1n, 86400000n);
+    const tmo = ((timeoutMs > 0n) ? timeoutMs : httppooloptsRequestTimeoutMs(httppoolOpts(pool)));
     const deadlineNs = al_wrap((net.acrMonotonicNs() + al_wrap((tmo * 1000000n))));
     if ((!(al_truthy(hp.httpTokenRangeP(method, 0n, al_len(method))) &&
       al_truthy(hp.wireAtomP(reqPath)) &&
@@ -2662,14 +2662,11 @@ export namespace acr_http_pool {
   export function PoolErrBusy(): HttpPoolErr { return { tag: "PoolErrBusy" }; }
   export function PoolErrClosed(): HttpPoolErr { return { tag: "PoolErrClosed" }; }
 
-  /**
-   * Default pinned-ex options: deadline timeout-ms from now (clamped to 1..86400000 ms), 64 KiB head cap,
-   * 16 MiB body cap, reuse allowed.
-   */
+  /** Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed. */
   /** @caps !io */
   export function httpPoolReqOptsDefault(timeoutMs: bigint): HttpPoolReqOpts {
     return makeHttppoolreqopts(
-      al_wrap((net.acrMonotonicNs() + al_wrap((clampPos(timeoutMs, 10000n, 1n, 86400000n) * 1000000n)))),
+      al_wrap((net.acrMonotonicNs() + al_wrap((((timeoutMs > 0n) ? timeoutMs : 10000n) * 1000000n)))),
       65536n,
       16777216n,
       null

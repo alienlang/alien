@@ -6156,49 +6156,6 @@ func xavA64NegM8InterprocCases() []any {
 			},
 			"ret returns a call-clobbered dead register in x1",
 		},
-		[]any{
-			"a64-neg-rt-clo-name-adr",
-			true,
-			xavA64Dump(
-				"xfn_a64_rtclonm1",
-				[]any{
-					[]any{alSym("lbl"), "xfn_a64_rtclonm1"},
-					[]any{alSym("stp-pre"), 29, 30, 31, -2},
-					[]any{alSym("mov-rr"), 29, 31},
-					[]any{alSym("adr-lbl-add"), 0, "rt_clo_name", 4},
-					[]any{alSym("movz"), 1, 0, 0},
-					[]any{alSym("bl"), "rt_call_clo"},
-					[]any{alSym("mov-rr"), 31, 29},
-					[]any{alSym("ldp-post"), 29, 30, 31, 2},
-					[]any{alSym("ret")},
-				},
-			),
-			"forbidden adr-lbl of runtime data or internal label: rt_clo_name",
-		},
-		[]any{
-			"a64-neg-rt-clo-name-table-blr",
-			true,
-			xavA64Dump(
-				"xfn_a64_rtclonm2",
-				[]any{
-					[]any{alSym("lbl"), "xfn_a64_rtclonm2"},
-					[]any{alSym("stp-pre"), 29, 30, 31, -2},
-					[]any{alSym("mov-rr"), 29, 31},
-					[]any{alSym("adr-lbl-add"), 0, "rt_clo_name_in_table", 4},
-					[]any{alSym("and-bm"), 17, 0, 0, 2},
-					[]any{alSym("cmp-i"), 17, 4},
-					[]any{alSym("bcond"), "ne", ".Lerr"},
-					[]any{alSym("mov-rr"), 9, 0},
-					[]any{alSym("ldur-x"), 16, 0, 4},
-					[]any{alSym("blr"), 16},
-					[]any{alSym("lbl"), ".Lerr"},
-					[]any{alSym("mov-rr"), 31, 29},
-					[]any{alSym("ldp-post"), 29, 30, 31, 2},
-					[]any{alSym("ret")},
-				},
-			),
-			"forbidden adr-lbl of runtime data or internal label: rt_clo_name_in_table",
-		},
 	}
 }
 

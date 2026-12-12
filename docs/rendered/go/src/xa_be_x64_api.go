@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1357,7 +1357,7 @@ func xaBeX64SteadyPrescan(xs any, prev any, stubs any, jccs any, flags any) any 
 			f1 := func() any { if ((!stringp(tgt)) || (!(stringFind(tgt, "arena", 0) < 0))) { return (flags | 4) }; return flags }()
 			f2 := func() any {
 				if (((f1 & 2) == 0) &&
-					alTruthy(xaBeX64TcoRtOkP(tgt)) &&
+					alTruthy(xaBeX64PeepRtSvP(tgt)) &&
 					(!(xaBeX64RtcEpi(
 						func() any { if (pairp(alTail(xs)) && alTruthy(xaBeX64RtcMvClearP(nth(1, xs)))) { return alTail(alTail(xs)) }; return alTail(xs) }(),
 						0,
@@ -1419,14 +1419,6 @@ func xaBeX64SteadyPeep(ir any, fr any, hasFpGetP any, callArityM any, safeMin an
 	}
 }
 
-// Runtime helpers `xa-be-x64-rt-tailcall` may tail-jump to: single-value allocators whose only failure, out of
-// memory, is a fatal exit (mirroring `xa-be-a64-tco-rt-ok-p`). Raising helpers (`rt_b_vec_ref`, `rt_add2`, ...)
-// stay calls so runtime backtraces preserve the calling frame.
-func xaBeX64TcoRtOkP(lbl any) any {
-	return (stringp(lbl) &&
-		(alEqual(lbl, "rt_alloc") || alEqual(lbl, "rt_alloc_slow") || alEqual(lbl, "rt_b_cons")))
-}
-
 // True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
 // passing the same test), so a list without one is kept as is.
 func xaBeX64RtTailcallAnyP(xs any) any {
@@ -1438,7 +1430,7 @@ func xaBeX64RtTailcallAnyP(xs any) any {
 			(alHead(ins) == 9),
 			func() any {
 				return alAnd(
-					xaBeX64TcoRtOkP(nth(1, ins)),
+					xaBeX64PeepRtSvP(nth(1, ins)),
 					func() any {
 						return func() any {
 							r1 := func() any { if (pairp(alTail(xs)) && alTruthy(xaBeX64RtcMvClearP(nth(1, xs)))) { return alTail(alTail(xs)) }; return alTail(xs) }()
@@ -1461,7 +1453,7 @@ func xaBeX64RtTailcall(xs any, acc any) any {
 		return reverse(acc)
 	} else {
 		ins := alHead(xs)
-		if ((alHead(ins) == 9) && alTruthy(xaBeX64TcoRtOkP(nth(1, ins)))) {
+		if ((alHead(ins) == 9) && alTruthy(xaBeX64PeepRtSvP(nth(1, ins)))) {
 			r1 := func() any { if (pairp(alTail(xs)) && alTruthy(xaBeX64RtcMvClearP(nth(1, xs)))) { return alTail(alTail(xs)) }; return alTail(xs) }()
 			ep := xaBeX64RtcEpi(r1, 0, nil)
 			if (ep == nil) {

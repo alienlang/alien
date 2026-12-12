@@ -832,7 +832,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto csst = al_nth(int64_t{1}, res);
   const auto sdefs = al_nth(int64_t{2}, res);
   const auto cpos0 = al_head(csst);
-  const auto cpad = xa_align32_pad(cpos0);
+  const auto cpad = xa_align16_pad(cpos0);
   const auto cpos = al_fx_add(cpos0, cpad);
   const auto cacc = xa_push_nops(cpad, al_nth(int64_t{2}, csst));
   const auto packed = xa_par_pack_cacc(cacc, int64_t{0}, nullptr, nullptr);
@@ -951,7 +951,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     );
     const auto res_vec = al_pmap(xa_air_par_compile_chunk, tasks);
     const auto pos0 = al_head(sst0);
-    const auto pad0 = xa_align32_pad(pos0);
+    const auto pad0 = xa_align16_pad(pos0);
     const auto pos0a = al_fx_add(pos0, pad0);
     const auto acc0a = xa_push_nops(pad0, al_nth(int64_t{2}, sst0));
     return xa_par_merge_chunks_opts(
@@ -1138,7 +1138,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto mf = al_nth(int64_t{0}, res);
   const auto csst = al_nth(int64_t{1}, res);
   const auto cpos0 = al_head(csst);
-  const auto cpad = xa_align32_pad(cpos0);
+  const auto cpad = xa_align16_pad(cpos0);
   const auto cpos = al_fx_add(cpos0, cpad);
   const auto cacc = xa_push_nops(cpad, al_nth(int64_t{2}, csst));
   const auto packed = xa_par_pack_cacc(cacc, int64_t{0}, nullptr, nullptr);
@@ -1785,7 +1785,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto bclos = al_if(al_truthy(has_bc), [&]() { return al_tail(bc); }, [&]() { return nullptr; });
   const auto pad = [&]() -> AlVal {
     if (kind == int64_t{65}) {
-      return xa_align32_pad(pos);
+      return xa_align16_pad(pos);
     } else if (kind == int64_t{85}) {
       return int64_t{0};
     } else {
@@ -1891,7 +1891,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     );
     const auto mf = al_nth(int64_t{0}, r);
     const auto pos1 = al_nth(int64_t{1}, r);
-    const auto cpad = xa_align32_pad(pos1);
+    const auto cpad = xa_align16_pad(pos1);
     const auto pos2 = al_fx_add(pos1, cpad);
     const auto acc2 = xa_push_nops(cpad, al_nth(int64_t{2}, r));
     const auto csyms = xa_cmod_xcmsymord(mf);
@@ -2073,7 +2073,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto bclos = al_if(al_truthy(has_bc), [&]() { return al_tail(bc); }, [&]() { return nullptr; });
   const auto pad = [&]() -> AlVal {
     if (kind == int64_t{65}) {
-      return xa_align32_pad(pos);
+      return xa_align16_pad(pos);
     } else if (kind == int64_t{85}) {
       return int64_t{0};
     } else {
@@ -2248,7 +2248,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto mf = al_nth(int64_t{0}, res);
   const auto csst = al_nth(int64_t{1}, res);
   const auto cpos0 = al_head(csst);
-  const auto cpad = xa_align32_pad(cpos0);
+  const auto cpad = xa_align16_pad(cpos0);
   const auto cpos = al_fx_add(cpos0, cpad);
   const auto cacc = xa_push_nops(cpad, al_nth(int64_t{2}, csst));
   const auto packed = xa_par_pack_cacc(cacc, int64_t{0}, nullptr, nullptr);
@@ -3358,7 +3358,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto tmpl1 = xa_comp_tmpl_materialize_pieces(tmpl, starts);
       const auto bmap = xa_air_rr_deal_loop(starts, int64_t{0}, nworkers, AlMap{});
       const auto pos0 = al_head(sst0);
-      const auto pad0 = xa_align32_pad(pos0);
+      const auto pad0 = xa_align16_pad(pos0);
       const auto pos0a = al_fx_add(pos0, pad0);
       const auto acc0a = xa_push_nops(pad0, al_nth(int64_t{2}, sst0));
       const auto cmod_empty = xa_cmod_upd(
@@ -3430,7 +3430,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       );
       const auto res_vec = al_if((nworkers == int64_t{1}), [&]() { return std::vector<AlVal>{xa_air_par_rt_lower_compile_chunk(al_at_c<0>(tasks))}; }, [&]() { return al_pmap(xa_air_par_rt_lower_compile_chunk, tasks); });
       const auto pos0 = al_head(sst0);
-      const auto pad0 = xa_align32_pad(pos0);
+      const auto pad0 = xa_align16_pad(pos0);
       const auto pos0a = al_fx_add(pos0, pad0);
       const auto acc0a = xa_push_nops(pad0, al_nth(int64_t{2}, sst0));
       const auto mpr = xa_par_merge_chunks_opts(
@@ -3712,7 +3712,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
 [[nodiscard]] AlVal xa_air_append_chunk_code(auto cres, auto vbase, auto sst) {
   const auto pos0 = al_head(sst);
-  const auto pad0 = xa_align32_pad(pos0);
+  const auto pad0 = xa_align16_pad(pos0);
   const auto pos0a = al_fx_add(pos0, pad0);
   const auto acc0a = xa_push_nops(pad0, al_nth(int64_t{2}, sst));
   const auto cpos = al_nth(int64_t{0}, cres);

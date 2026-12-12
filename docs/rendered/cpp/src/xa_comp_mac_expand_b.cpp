@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 107 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 106 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2641,7 +2641,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Join two branch static types conservatively, preserving `"lam-p"` polymorphism taint as `"unk"` when mixed.
+/// Join two branch static types conservatively.
 // local
 [[nodiscard]] AlVal xa_fev_ty_join(auto t1, auto t2) {
   if (al_equal(t1, "bot")) {
@@ -2650,10 +2650,7 @@ inline std::string al_string_downcase(std::string s) {
     return t1;
   } else if (al_equal(t1, t2)) {
     return t1;
-  } else if (al_equal(t1, "unk") ||
-    al_equal(t2, "unk") ||
-    al_equal(t1, "lam-p") ||
-    al_equal(t2, "lam-p")) {
+  } else if (al_equal(t1, "unk") || al_equal(t2, "unk")) {
     return "unk";
   } else if ((al_equal(t1, "pair") ||
       al_equal(t1, "list") ||
@@ -2713,48 +2710,6 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Static result type for list/pair accessors (`car`/`cdr`/`caar`/`cadr`/`cdar`/`cddr`) preserving `(list T)` element types
-/// and tainting unannotated lambda parameters (`"lam-p"`) as `"unk"` so polymorphic dead-branch mismatches fall back.
-// local
-[[nodiscard]] AlVal xa_fev_bi_list_acc(auto hn, auto ty) {
-  if (al_equal(ty, "lam-p")) {
-    return "unk";
-  } else if (al_equal(ty, "unk")) {
-    return "unk";
-  } else if (al_is_pair(ty) && al_eq(al_head(ty), al_sym("list-of"))) {
-    const auto el = al_tail(ty);
-    if (al_equal(hn, "car") || al_equal(hn, "cadr")) {
-      return el;
-    } else if (al_equal(hn, "cdr") || al_equal(hn, "cddr")) {
-      return ty;
-    } else if (al_equal(hn, "caar")) {
-      if (al_is_pair(el) && al_eq(al_head(el), al_sym("list-of"))) {
-        return al_tail(el);
-      } else if (al_equal(el, "any") || al_equal(el, "list") || al_equal(el, "pair") || al_equal(el, "bot")) {
-        return "any";
-      } else {
-        return nullptr;
-      }
-    } else {
-      if (al_is_pair(el) && al_eq(al_head(el), al_sym("list-of"))) {
-        return el;
-      } else if (al_equal(el, "any") || al_equal(el, "list") || al_equal(el, "pair") || al_equal(el, "bot")) {
-        return "any";
-      } else {
-        return nullptr;
-      }
-    }
-  } else if (al_equal(ty, "any") ||
-    al_equal(ty, "list") ||
-    al_equal(ty, "pair") ||
-    al_equal(ty, "nil") ||
-    al_equal(ty, "bot")) {
-    return "any";
-  } else {
-    return nullptr;
-  }
-}
-
 /// Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch.
 // local
 [[nodiscard]] AlVal xa_fev_bi_tchk(auto hn, auto atys) {
@@ -2805,12 +2760,9 @@ inline std::string al_string_downcase(std::string s) {
   } else if (al_equal(hn, "at")) {
     if ((!al_truthy(xa_fev_fn_ty_p(al_head(atys)))) &&
       al_truthy(xa_fev_ty_compat_p(al_nth(int64_t{1}, atys), "i64"))) {
-      const auto a0 = al_head(atys);
-      if (al_equal(a0, "str")) {
+      if (al_equal(al_head(atys), "str")) {
         return "i64";
-      } else if (al_is_pair(a0) && al_eq(al_head(a0), al_sym("list-of"))) {
-        return al_tail(a0);
-      } else if (al_equal(a0, "unk") || al_equal(a0, "lam-p")) {
+      } else if (al_equal(al_head(atys), "unk")) {
         return "unk";
       } else {
         return "any";
@@ -2875,19 +2827,10 @@ inline std::string al_string_downcase(std::string s) {
     return "bool";
   } else if (al_equal(hn, "nth")) {
     if (al_truthy(xa_fev_ty_compat_p(al_head(atys), "i64"))) {
-      const auto a1 = al_nth(int64_t{1}, atys);
-      if (al_is_pair(a1) && al_eq(al_head(a1), al_sym("list-of"))) {
-        return al_tail(a1);
-      } else if (al_equal(a1, "unk") || al_equal(a1, "lam-p")) {
-        return "unk";
-      } else {
-        return "any";
-      }
+      return "any";
     } else {
       return nullptr;
     }
-  } else if (al_truthy(xa_str_in(hn, "car", "cdr", "caar", "cadr", "cdar", "cddr"))) {
-    return xa_fev_bi_list_acc(hn, al_head(atys));
   } else if (al_equal(hn, "__xam_mg")) {
     if (al_truthy(xa_fev_tchk_args_p(atys, al_list("i64", "str")))) {
       return "sym";
@@ -2906,14 +2849,7 @@ inline std::string al_string_downcase(std::string s) {
     } else {
       return nullptr;
     }
-  } else if (al_equal(hn, "reverse")) {
-    const auto a0 = al_head(atys);
-    if (al_is_pair(a0) && al_eq(al_head(a0), al_sym("list-of"))) {
-      return a0;
-    } else {
-      return "list";
-    }
-  } else if (al_equal(hn, "list")) {
+  } else if (al_truthy(xa_str_in(hn, "list", "reverse"))) {
     return "list";
   } else if (al_equal(hn, "cons")) {
     return "pair";
@@ -3089,8 +3025,7 @@ inline std::string al_string_downcase(std::string s) {
       } else if (al_is_pair(tv) &&
         al_eq(al_head(tv), al_sym("fn")) &&
         (al_head(al_tail(tv)) == xa_fev_plen(args, int64_t{0}))) {
-        const auto rt0 = al_tail(al_tail(tv));
-        const auto rt = al_if(al_equal(rt0, "lam-p"), [&]() { return "unk"; }, [&]() { return rt0; });
+        const auto rt = al_tail(al_tail(tv));
         if (al_is_null(args)) {
           return xa_fev_tchk_co(rt, fn_map, req, kstk);
         } else {

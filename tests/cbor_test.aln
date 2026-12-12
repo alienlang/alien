@@ -1212,32 +1212,6 @@
                (res/err-p (c/cbor-to-json (cmap (list (kv (iv 1) (iv 0))))))
                (res/err-p (c/cbor-to-json (cmap (list (kv (tv "x") (iv 0)) (kv (tv "x") (iv 1)))))))))))
 
-;; Appends n zero bytes for a flat 0-valued CBOR array wire payload.
-(def- flat-zeros ((n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (flat-zeros (fx- n 1) (strbuf-push-byte! sb 0))))
-
-;; Builds a flat n-element CBOR null list.
-(def- flat-nulls ((n i64) (acc (list c/CborVal))) -> (list c/CborVal)
-  (if (fx<= n 0) acc (flat-nulls (fx- n 1) (cons (c/cbor-null) acc))))
-
-;; Appends n newline bytes to stress diagnostic text escaping.
-(def- flat-newlines ((n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (flat-newlines (fx- n 1) (strbuf-push-byte! sb 10))))
-
-;; Verifies O(1)-stack decode, prepare/equality, and diagnostic escaping on 4000-element flat inputs (Wasm32 --wasm-no-tail-call).
-(def- t-wasm-o1-stack ((tl Tally)) -> Tally
-  (let* ((w (cat (bytes-byte 153) (bytes-byte 15) (bytes-byte 160) (flat-zeros 4000 (strbuf-new 4000))))
-         (a (val (c/cbor-array (flat-nulls 4000 nil))))
-         (txt (val (c/cbor-text (flat-newlines 4000 (strbuf-new 4000))))))
-    (->> tl
-      (ck "flat 4000-element cbor-decode stays O(1)-stack"
-          (match (c/cbor-decode w)
-            ((res/Ok v) (match (c/cbor-items v) ((res/Some xs) (fx= (len xs) 4000)) (_ nil)))
-            (_ nil)))
-      (ck "flat 4000-element cbor-equal? / prepare stays O(1)-stack" (c/cbor-equal? a a))
-      (ck "4000-newline cbor-to-diag stays O(1)-stack"
-          (match (c/cbor-to-diag txt) ((res/Ok s) (fx= (len s) 8002)) (_ nil))))))
-
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -1269,8 +1243,7 @@
               (t-forged)
               (t-policy)
               (t-tags)
-              (t-bridge)
-              (t-wasm-o1-stack))))
+              (t-bridge))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "cbor_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

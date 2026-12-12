@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 133 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 128 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -951,16 +951,6 @@ pub fn xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_
     xa_be_x64_compile_fn_legalized(xa_be_x64_legalize_fpx(air_l_fn0, p, (!rt.is_none())), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m)
 }
 
-/// Merge `nhr` function set keys into `nogc` map so every callee in a GFP `nhr` map is also known `nogc`.
-// local
-fn xa_be_x64_nhr_union_nogc(ks: Val, acc: Val) -> Val {
-    if ks.is_none() {
-        acc
-    } else {
-        xa_be_x64_nhr_union_nogc(tail(ks), map_put(acc, head(ks), true))
-    }
-}
-
 /// Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 pub fn xa_be_x64_compile_fn_legalized(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target0: Val, sv_m: Val, td: Val, nogc_fns: Val, nhr_ctx: Val, ipra_m: Val) -> Val {
     if (al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "x64-hw-leaf"))) &&
@@ -1004,11 +994,7 @@ pub fn xa_be_x64_compile_fn_legalized(air_l_fn0: Val, fn_lbl_map: Val, data_map:
         } else {
             target0
         };
-        let eff_nogc = (if (!al_truthy(&(is_nhr))) { nogc_fns } else { (if nogc_fns.is_none() { if al_truthy(&(xa_cmod_map_p(nhr_tag))) {
-            nhr_tag
-        } else {
-            map_put(HashMap::new(), fn0_name, true)
-        } } else { (if al_truthy(&(xa_cmod_map_p(nhr_tag))) { xa_be_x64_nhr_union_nogc(map_keys(nhr_tag), nogc_fns) } else { (if nogc_fns.contains_key(fn0_name) { nogc_fns } else { map_put(nogc_fns, fn0_name, true) }) }) }) });
+        let eff_nogc = (if (!al_truthy(&(is_nhr))) { nogc_fns } else { (if nogc_fns.is_none() { map_put(HashMap::new(), fn0_name, true) } else { (if nogc_fns.contains_key(fn0_name) { nogc_fns } else { map_put(nogc_fns, fn0_name, true) }) }) });
         let rm = xa_be_x64_ra_remat_ipra(air_l_fn0, fast_ra_p, check_p, target, eff_nogc, ipra_m);
         let air_l_fn = nth(0, rm);
         let mir_res = nth(1, rm);
@@ -2228,100 +2214,5 @@ pub fn xa_be_x64_dedup_lea_r11(ir: Val) -> Val {
     } else {
         ir
     }
-}
-
-/// Build a map from each local label `(0 lbl)` to its instruction-list tail in `xs`.
-// local
-fn xa_be_x64_lbl_tail_map(xs: Val, m: Val) -> Val {
-    if xs.is_none() {
-        m
-    } else {
-        let ins = head(xs);
-        xa_be_x64_lbl_tail_map(tail(xs), (if (head(ins) == 0) { map_put(m, nth(1, ins), tail(xs)) } else { m }))
-    }
-}
-
-/// Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
-// local
-fn xa_be_x64_r11_dead_wl(cur: Val, wl: Val, lbl_m: Val, defs: Val, seen: Val, budget: i64) -> Val {
-    if (budget <= 0) {
-        None
-    } else if cur.is_none() {
-        if wl.is_none() {
-            true
-        } else {
-            xa_be_x64_r11_dead_wl(head(wl), tail(wl), lbl_m, defs, seen, al_wrap((budget - 1)))
-        }
-    } else {
-        let ins = head(cur);
-        let op = head(ins);
-        let b1 = al_wrap((budget - 1));
-        if (op == 0) {
-            let lbl = nth(1, ins);
-            if seen.contains_key(lbl) {
-                xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
-            } else {
-                xa_be_x64_r11_dead_wl(tail(cur), wl, lbl_m, defs, map_put(seen, lbl, true), b1)
-            }
-        } else if (op == 21) {
-            xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
-        } else if ((op == 7) || (op == 8)) {
-            let tgt = nth(1, ins);
-            if lbl_m.contains_key(tgt) {
-                if seen.contains_key(tgt) {
-                    xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
-                } else {
-                    xa_be_x64_r11_dead_wl(lbl_m.get(tgt), wl, lbl_m, defs, map_put(seen, tgt, true), b1)
-                }
-            } else if al_truthy(&(xa_be_x64_r11_ext_clobber_p(tgt, defs))) {
-                xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
-            } else {
-                None
-            }
-        } else if ((op == 5) || (op == 6)) {
-            let tgt = nth(2, ins);
-            if lbl_m.contains_key(tgt) {
-                let wl1 = (if seen.contains_key(tgt) { wl } else { cons(lbl_m.get(tgt), wl) });
-                let s1 = (if seen.contains_key(tgt) { seen } else { map_put(seen, tgt, true) });
-                xa_be_x64_r11_dead_wl(tail(cur), wl1, lbl_m, defs, s1, b1)
-            } else if al_truthy(&(xa_be_x64_r11_ext_clobber_p(tgt, defs))) {
-                xa_be_x64_r11_dead_wl(tail(cur), wl, lbl_m, defs, seen, b1)
-            } else {
-                None
-            }
-        } else if (op == 9) {
-            if al_truthy(&(xa_be_x64_r11_ext_clobber_p(nth(1, ins), defs))) {
-                xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
-            } else {
-                None
-            }
-        } else if ((op == 78) || (op == 139)) {
-            if (nth(2, ins) == 11) {
-                None
-            } else {
-                xa_be_x64_r11_dead_wl(tail(cur), wl, lbl_m, defs, seen, b1)
-            }
-        } else {
-            let u = xa_be_x64_lv_step(ins, 0, None, None, None, 61759);
-            let a = xa_be_x64_lv_step(ins, 131071, None, None, None, 61759);
-            if (!((u & 2048) == 0)) {
-                None
-            } else if ((a & 2048) == 0) {
-                xa_be_x64_r11_dead_wl(None, wl, lbl_m, defs, seen, b1)
-            } else {
-                xa_be_x64_r11_dead_wl(tail(cur), wl, lbl_m, defs, seen, b1)
-            }
-        }
-    }
-}
-
-/// True when `r11` is provably dead on every path forward from `xs` in acyclic function IR `ir` (fails closed).
-pub fn xa_be_x64_r11_dead_cfg_p(xs: Val, lbl_m: Val, defs: Val) -> Val {
-    xa_be_x64_r11_dead_wl(xs, None, lbl_m, defs, HashMap::new(), 96)
-}
-
-/// Build local label-to-tail lookup map for `xa-be-x64-r11-dead-cfg-p`.
-pub fn xa_be_x64_tc_ovf_lbl_tails(ir: Val) -> Val {
-    xa_be_x64_lbl_tail_map(ir, HashMap::new())
 }
 

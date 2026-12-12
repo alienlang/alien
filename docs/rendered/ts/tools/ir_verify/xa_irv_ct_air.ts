@@ -2893,13 +2893,11 @@ export function xctEvalShift(c: XaiCfgMap, op: string, dst: string, args: readon
   if ((!(al_truthy(xctAllP([a, cnt]))))) {
     return c;
   } else if ((k === null)) {
-    const r0 = xctData([a, cnt]);
-    const r = ((al_equal(op, "l.sar") && al_truthy(xctFx(a))) ? mapPut(r0, 4n, true) : r0);
     return xctDef((
       al_truthy(xctS(cnt))
         ? xctViol(c, (xctWhere(c) + ": secret variable shift count in " + op))
         : c
-    ), dst, r);
+    ), dst, xctData([a, cnt]));
   } else if (al_equal(op, "l.shl")) {
     const c1 = (
       al_truthy(xctFx(a))

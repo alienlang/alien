@@ -3287,7 +3287,7 @@ fun xavAmirUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevAux: Lo
             val base = xavI2(ins)
             val disp = xavI3(ins)
             when {
-                (!((amask and xavBitm(base)) == 0L) && numberp(disp) && disp >= 1L && disp <= 6L) -> {
+                (!((amask and xavBitm(base)) == 0L) && !((disp and 7L) == 0L)) -> {
                     return Triple(xavVkSet(vk, dst, 1L), rslots, xavNfxSet(nfx, dst))
                 }
                 (disp == -8L &&
@@ -3455,18 +3455,6 @@ private fun xavAmirUpdateVkindB(ins: List<Any?>, prevIns: Any?, prevVk: Long, pr
                 }
             } else {
                 return Triple(vk, rslots, nfx)
-            }
-        }
-        63L, 64L -> {
-            val r = xavI1(ins)
-            if (xavAmirAdrRegP(0L, amask, aux, fpm, cd) != null ||
-                xavAmirAdrRegP(r, amask, aux, fpm, cd) != null) {
-                return Triple(xavVkSet(xavVkSet(vk, 0L, 2L), 2L, 2L), rslots, xavNfxClr(xavNfxClr(nfx, 0L), 2L))
-            } else {
-                return xavUpdateVkind(
-                    ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, rslots, null, nfx,
-                    codeLbls, fpm
-                )
             }
         }
         else -> {

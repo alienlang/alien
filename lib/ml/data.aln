@@ -6,7 +6,6 @@
 (module ml.data
   (import str :as s)
   (import sh :as sh)
-  (import ml.recsys_serve_fs :as rfs)
   (import sjson :as sjson)
   (import ml.bin_codec :as bc)
   (import ml.tensor :as ten)
@@ -213,12 +212,12 @@
                       vj
                       (cons 'ok (make-alndatashard raw data-off num-rows dm jm)))))))))))))
 
-  ;; Opens a read-only ALNDATA1 shard via bounded regular-file read (stock + --acr compatible).
+  ;; Opens a read-only ALNDATA1 shard. A mapped file must stay unchanged until its readers are done.
   (def alndata-open ((path str)) -> (pair sym any) (!fs-ro !try)
-    (let ((mr (rfs/read-regular-file! path 536870888)))
-      (if (not (eq (car mr) 'ok))
-        (cons 'err (cat "alndata-open: failed to read " path ": " (str (cdr mr))))
-        (let* ((raw (cdr mr))
+    (let ((mr (xa-try (lambda () (mmap-file path)))))
+      (if (not (eq (at mr 0) 'ok))
+        (cons 'err (cat "alndata-open: failed to mmap " path ": " (str (at mr 1))))
+        (let* ((raw (at mr 1))
                (n (len raw)))
           (cond
             ((fx< n 16) (cons 'err "alndata-open: file too short (< 16 bytes)"))

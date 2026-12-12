@@ -1194,25 +1194,12 @@
       ((H3QpackCancel _) (probe-owner-loop delay-ms n))
       ((:after 30000) t)))
 
-  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
-  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
-    (let ((_s (self)))
-      (if (eq p _s) t (pidp p))))
-
-  ;; Clamp a non-negative timeout in ms to [0, 86400000] so ms->ns conversion never overflows 61-bit fixnums.
-  (def- h3-clamp-ms ((ms i64)) -> i64
-    (cond ((fx<= ms 0) 0) ((fx> ms 86400000) 86400000) (t ms)))
-
-  ;; Clamp a positive microsecond deadline to [1, 86400000000] so us->ns conversion never overflows 61-bit fixnums.
-  (def- h3-clamp-us ((us i64)) -> i64
-    (if (fx> us 86400000000) 86400000000 us))
-
   ;; Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
   ;; every field section after delay-ms, under a deadline dl-us microseconds from now (0 for none); returns
   ;; (Result H3Response sym . decodes answered), matching finish-response's 'timeout vs 'invalid-response classification.
   (def h3-qpack-parse-probe ((wire str) (delay-ms i64) (dl-us i64)) -> (pair (res/Result H3Response sym) i64) (!io !actors)
     (let* (((owner (pid H3Ctl)) (spawn (lambda () (probe-owner-loop delay-ms 0)) nil))
-           (dl (if (fx<= dl-us 0) 0 (fx+ (sys-time-ns) (fx* (h3-clamp-us dl-us) 1000))))
+           (dl (if (fx<= dl-us 0) 0 (fx+ (sys-time-ns) (fx* dl-us 1000))))
            (parsed (parse-message-opt wire 0 owner t t dl))
            (code (h3parsed-code parsed))
            (pr (parsed-response parsed nil))
@@ -1732,53 +1719,30 @@
   (def acr-h3-client-with-authority ((cl H3Client) (authority str)) -> H3Client
     (h3client-with-host cl authority))
 
-  ;; Wait up to rem-ms for H3Pair(tag) from ctl, fast-failing if ctl exits (zero leaked monitors).
-  (def- h3-await-pair ((ctl (pid H3Ctl)) (tag i64) (slice i64) (rem i64)) -> (pair i64 i64) !actors
-    (let* ((w (cond ((fx<= rem 0) 0) ((fx< rem slice) rem) (t slice)))
-           (got (recv-match ((H3Pair tg a b) :when (fx= tg tag) (cons t (cons a b))) ((:after w) (cons nil (cons 0 0))))))
-      (cond
-        ((car got) (cdr got))
-        ((fx<= (fx- rem w) 0) (cons 0 0))
-        ((__acr_rt_pid_alive ctl) (h3-await-pair ctl tag (if (fx< slice 250) (fx* slice 2) 500) (fx- rem w)))
-        (t (recv-match ((H3Pair tg a b) :when (fx= tg tag) (cons a b)) ((:after 0) (cons 0 0)))))))
-
-  ;; Wait up to rem-ms for H3Ok(tag) from ctl, fast-failing if ctl exits (zero leaked monitors).
-  (def- h3-await-ok ((ctl (pid H3Ctl)) (tag i64) (slice i64) (rem i64)) -> i64 !actors
-    (let* ((w (cond ((fx<= rem 0) 0) ((fx< rem slice) rem) (t slice)))
-           (got (recv-match ((H3Ok tg v) :when (fx= tg tag) (cons t v)) ((:after w) (cons nil -1)))))
-      (cond
-        ((car got) (cdr got))
-        ((fx<= (fx- rem w) 0) -1)
-        ((__acr_rt_pid_alive ctl) (h3-await-ok ctl tag (if (fx< slice 250) (fx* slice 2) 500) (fx- rem w)))
-        (t (recv-match ((H3Ok tg v) :when (fx= tg tag) v) ((:after 0) -1))))))
-
-  ;; Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection (fast-fails if closed).
+  ;; Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.
   (def acr-h3-qpack-stats ((cl H3Client)) -> (pair i64 i64) (!io !actors)
-    (let ((ctl (h3client-ctl cl)))
-      (if (not (__acr_rt_pid_alive ctl))
-        (cons 0 0)
-        (let ((tag (sys-time-ns)))
-          (send ctl (H3QpackStats (self) tag))
-          (h3-await-pair ctl tag 25 5000)))))
+    (let ((tag (sys-time-ns)))
+      (send (h3client-ctl cl) (H3QpackStats (self) tag))
+      (recv-match
+        ((H3Pair tg a b) :when (fx= tg tag) (cons a b))
+        ((:after 5000) (cons 0 0)))))
 
-  ;; GOAWAY stream id received from the server, or -1 when none arrived yet or the client is closed.
+  ;; GOAWAY stream id received from the server, or -1 when none arrived yet.
   (def acr-h3-goaway ((cl H3Client)) -> i64 (!io !actors)
-    (let ((ctl (h3client-ctl cl)))
-      (if (not (__acr_rt_pid_alive ctl))
-        -1
-        (let ((tag (sys-time-ns)))
-          (send ctl (H3Query (self) tag))
-          (h3-await-ok ctl tag 25 5000)))))
+    (let ((tag (sys-time-ns)))
+      (send (h3client-ctl cl) (H3Query (self) tag))
+      (recv-match
+        ((H3Ok tg v) :when (fx= tg tag) v)
+        ((:after 5000) -1))))
 
   ;; Diagnostic hook: 1 while the client helper still polls the QUIC connection for peer streams, 0
-  ;; once it noticed the connection is gone, -1 when the helper does not answer or is closed.
+  ;; once it noticed the connection is gone, -1 when the helper does not answer.
   (def acr-h3-client-polling ((cl H3Client)) -> i64 (!io !actors)
-    (let ((ctl (h3client-ctl cl)))
-      (if (not (__acr_rt_pid_alive ctl))
-        -1
-        (let ((tag (sys-time-ns)))
-          (send ctl (H3Polling (self) tag))
-          (h3-await-ok ctl tag 25 5000)))))
+    (let ((tag (sys-time-ns)))
+      (send (h3client-ctl cl) (H3Polling (self) tag))
+      (recv-match
+        ((H3Ok tg v) :when (fx= tg tag) v)
+        ((:after 5000) -1))))
 
   ;; Send one request on a new bidirectional stream (single-RPC quic-stream-rpc when static, or explicit
   ;; stream open + stream-scoped QPACK dynamic encoding when QPACK is enabled) and wait up to tmo ms.
@@ -1806,13 +1770,12 @@
            (fields (if (null headers)
                      (if (null tail) base (append base tail))
                      (append base (user-headers (lower-headers headers nil) nil) tail)))
-           (tmo-c (h3-clamp-ms tmo))
-           (deadline (fx+ (sys-time-ns) (fx* tmo-c 1000000)))
+           (deadline (fx+ (sys-time-ns) (fx* tmo 1000000)))
            (sc0 (make-h3scan -1 0 0 "" (ignorable-frame-limit) 0 0)))
       (cond
         ((not qon)
          (let* ((wire (h3-encode-frames (cons (H3Headers (qpack-encode-field-section fields)) (data-frames body 0 nil))))
-                (r0 (q/quic-stream-rpc c wire tmo-c)))
+                (r0 (q/quic-stream-rpc c wire tmo)))
            (if (null r0) (res/Err 'transport)
              (let ((sid (car r0)) (first (car (cdr r0))))
                (finish-response cl sid (read-response c sid (list first) (len first) (scan-chunk sc0 first 0) (cdr (cdr r0))
@@ -1846,20 +1809,11 @@
              (t nil))
            (res/Err (cond ((not (eq tag 'ok)) tag) ((fx< code 0) 'timeout) (t 'invalid-response)))))))
 
-  ;; Close the client: GOAWAY on the control stream, stop the helper (consuming its DOWN), then close QUIC.
+  ;; Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR.
   (def acr-h3-close ((cl H3Client)) -> bool (!io !actors)
-    (let ((c (h3client-conn cl))
-          (ctl (h3client-ctl cl)))
-      (if (__acr_rt_pid_alive ctl)
-        (let ((tag (sys-time-ns)))
-          (q/quic-stream-send c (h3client-ctl-sid cl) (h3-encode-frame (H3Goaway 0)) nil)
-          (monitor ctl)
-          (send ctl (H3Stop (self) tag))
-          (recv-match
-            ((H3Ok tg _) :when (fx= tg tag)
-             (recv-match ((list 'down p _) :when (equal p ctl) t) ((:after 2000) nil))
-             t)
-            ((list 'down p _) :when (equal p ctl) t)
-            ((:after 2000) nil)))
-        nil)
+    (let* ((c (h3client-conn cl))
+           (tag (sys-time-ns)))
+      (q/quic-stream-send c (h3client-ctl-sid cl) (h3-encode-frame (H3Goaway 0)) nil)
+      (send (h3client-ctl cl) (H3Stop (self) tag))
+      (recv-match ((H3Ok tg _) :when (fx= tg tag) t) ((:after 2000) nil))
       (q/quic-close c 256 "client done"))))

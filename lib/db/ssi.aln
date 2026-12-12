@@ -572,9 +572,6 @@
              (res/Err (SsiSerializationFailure "40001"
                         "could not serialize access due to read/write dependencies among transactions"
                         (do-abort-txn mgr txn-id))))
-            ((or (fx>= (ssimgr-commit-seq mgr) (dbt/DB-I61-MAX))
-                 (fx>= (st/dbsnap-lsn (ssimgr-snap mgr)) (dbt/DB-I61-MAX)))
-             (res/Err (SsiDbErr (dbt/DbErrRange "ssi-commit: commit_seq or lsn u60 exhausted"))))
             (t
              (let ((ops (reverse (ssitxn-write-ops tx))))
                (match (apply-ops-loop (ssimgr-snap mgr) ops)

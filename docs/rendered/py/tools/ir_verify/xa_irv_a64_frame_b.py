@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 144 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 129 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2664,18 +2664,7 @@ def xav_a64_gc_fn_fix_vars_insts(insts, acc: XaiStrSet) -> XaiStrSet:
                                                             pairp(tail(rhs)) and
                                                             pairp(nth(1, rhs)) and
                                                             al_equal(xav_air_id(head(nth(1, rhs))), "i"))
-                                                        else al_or(
-                                                            (
-                                                                (
-                                                                    (lambda sn: (stringp(sn) and al_bool((sn in acc))))(xav_air_id(nth(1, rhs)))
-                                                                    if pairp(tail(rhs))
-                                                                    else None
-                                                                )
-                                                                if (al_equal(rop, "h.refine") or al_equal(rop, "l.copy") or al_equal(rop, "h.copy"))
-                                                                else None
-                                                            ),
-                                                            lambda: xav_a64_gc_inst_has_fix_fact_p(tail(tail(tail(it))))
-                                                        )
+                                                        else xav_a64_gc_inst_has_fix_fact_p(tail(tail(tail(it))))
                                                     )
                                                 ))
                                     )((xav_air_id(head(rhs)) if pairp(rhs) else ""))
@@ -2687,45 +2676,18 @@ def xav_a64_gc_fn_fix_vars_insts(insts, acc: XaiStrSet) -> XaiStrSet:
         )
         return xav_a64_gc_fn_fix_vars_insts(tail(insts), acc1)
 
-# Scan all blocks of `afn` for proven-fixnum SSA names (entry/block params and instructions, one pass).
+# Scan all blocks of `afn` for proven-fixnum SSA names (block params + instructions).
 # local
-def xav_a64_gc_fn_fix_vars_blks_raw(blks, acc: XaiStrSet) -> XaiStrSet:
+def xav_a64_gc_fn_fix_vars_blks(blks, acc: XaiStrSet) -> XaiStrSet:
     if (not pairp(blks)):
         return acc
     else:
         b = head(blks)
         if (pairp(b) and al_equal(xav_air_id(head(b)), "block") and (xav_list_len(b) >= 4)):
             a1 = xav_a64_gc_fn_fix_vars_params(nth(2, b), acc)
-            return xav_a64_gc_fn_fix_vars_blks_raw(tail(blks), xav_a64_gc_fn_fix_vars_insts(tail(tail(tail(b))), a1))
+            return xav_a64_gc_fn_fix_vars_blks(tail(blks), xav_a64_gc_fn_fix_vars_insts(tail(tail(tail(b))), a1))
         else:
-            return xav_a64_gc_fn_fix_vars_blks_raw(tail(blks), acc)
-
-# Iterate instruction + non-entry non-handler block-parameter fixnum closure to fixpoint (bounded by `rem` rounds).
-# local
-def xav_a64_gc_fn_fix_vars_fp(blks, jmap: dict[Any, Any], bad: XaiStrSet, acc: XaiStrSet, rem: int) -> XaiStrSet:
-    if (rem <= 0):
-        return acc
-    else:
-        a1 = xav_a64_gc_fn_fix_vars_blks_raw(blks, acc)
-        a2, _chg = xav_a64_gc_bparam_fix_sweep(blks, jmap, bad, a1, None)
-        if al_num_eq(al_len(a2), al_len(acc)):
-            return a2
-        else:
-            return xav_a64_gc_fn_fix_vars_fp(blks, jmap, bad, a2, al_wrap((rem - 1)))
-
-# Scan all blocks of `afn` for proven-fixnum SSA names, closing over copies and non-entry non-handler phis.
-# local
-def xav_a64_gc_fn_fix_vars_blks(blks, acc: XaiStrSet) -> XaiStrSet:
-    a1 = xav_a64_gc_fn_fix_vars_blks_raw(blks, acc)
-    if (not al_truthy(xav_a64_gc_any_nonentry_bparams_p(blks, None))):
-        a2 = xav_a64_gc_fn_fix_vars_blks_raw(blks, a1)
-        if al_num_eq(al_len(a2), al_len(a1)):
-            return a2
-        else:
-            return xav_a64_gc_fn_fix_vars_fp(blks, {}, {}, a2, 6)
-    else:
-        jmap, bad = xav_a64_gc_collect_bparam_cfg(blks, None, {}, {})
-        return xav_a64_gc_fn_fix_vars_fp(blks, jmap, bad, a1, 8)
+            return xav_a64_gc_fn_fix_vars_blks(tail(blks), acc)
 
 # Return the last element of non-empty list `xs`, or nil.
 # local
@@ -2787,19 +2749,7 @@ def xav_a64_gc_fn_rets_fix_mask(blks, fvars: XaiStrSet, cand: XaiStrIntMap, acc:
             else:
                 return xav_a64_gc_fn_rets_fix_mask(tail(blks), fvars, cand, acc)
 
-# True when block list `blks` contains at least one `(block ...)` form (excluding body-less `extern` declarations).
-# local
-def xav_a64_gc_has_blk_p(blks) -> bool:
-    if (not pairp(blks)):
-        return None
-    elif (pairp(head(blks)) and
-        al_equal(xav_air_id(head(head(blks))), "block") and
-        (xav_list_len(head(blks)) >= 4)):
-        return True
-    else:
-        return xav_a64_gc_has_blk_p(tail(blks))
-
-# Collect all defined AIR-L functions (with >= 1 block) having `val` or all-`val` MV return signature mapped to `255` for GFP.
+# Collect all AIR-L functions with `val` or all-`val` MV return signature mapped to initial optimistic mask `255` for GFP.
 # local
 def xav_a64_gc_air_fn_masks(afns, acc: XaiStrIntMap) -> XaiStrIntMap:
     if (not pairp(afns)):
@@ -2809,212 +2759,11 @@ def xav_a64_gc_air_fn_masks(afns, acc: XaiStrIntMap) -> XaiStrIntMap:
         fnm = (xav_air_id(nth(1, f)) if (pairp(f) and (xav_list_len(f) >= 6)) else None)
         rtys = (nth(4, f) if (pairp(f) and (xav_list_len(f) >= 6)) else None)
         ok = (
-            xav_a64_gc_has_blk_p(tail(tail(tail(tail(f)))))
-            if al_truthy((
-                True
-                if al_equal(xav_air_id(rtys), "val")
-                else (xav_a64_gc_all_val_rtys_p(rtys) if pairp(rtys) else None)
-            ))
-            else None
+            True
+            if al_equal(xav_air_id(rtys), "val")
+            else (xav_a64_gc_all_val_rtys_p(rtys) if pairp(rtys) else None)
         )
         return xav_a64_gc_air_fn_masks(tail(afns), (map_put(acc, fnm, 255) if (stringp(fnm) and al_truthy(ok)) else acc))
-
-# Insert target block names from `(bname . args)` pairs `refs` into `hset`.
-# local
-def xav_a64_gc_add_ref_names(refs: list[Any], hset: XaiStrSet) -> XaiStrSet:
-    if (refs is None):
-        return hset
-    else:
-        return xav_a64_gc_add_ref_names(tail(refs), map_put(hset, head(head(refs)), True))
-
-# Record `(blk bname ...)` instruction operands in `insts` into `hset` so unwind/handler targets stay excluded.
-# local
-def xav_a64_gc_blk_opnds_set(insts, hset: XaiStrSet) -> XaiStrSet:
-    if (not pairp(insts)):
-        return hset
-    else:
-        it = head(insts)
-        rhs = (
-            nth(2, it)
-            if (pairp(it) and al_equal(xav_air_id(head(it)), "=") and (xav_list_len(it) >= 3))
-            else it
-        )
-        refs = (xav_air_collect_blk_opnds_loop(tail(rhs), None) if pairp(rhs) else None)
-        return xav_a64_gc_blk_opnds_set(tail(insts), xav_a64_gc_add_ref_names(refs, hset))
-
-# Append `(bname . args)` terminator edges `refs` into `jmap` (`bname -> list of arg-lists`).
-# local
-def xav_a64_gc_add_edges(refs: list[Any], jmap: dict[Any, Any]) -> dict[Any, Any]:
-    if (refs is None):
-        return jmap
-    else:
-        r = head(refs)
-        bn = head(r)
-        return xav_a64_gc_add_edges(tail(refs), map_put(jmap, bn, cons(tail(r), al_map_get_or(jmap, bn, None))))
-
-# Extract outgoing `(bname . args)` edges from raw AIR-L terminator `tm` (`jump`, `br`, `switch`).
-# local
-def xav_a64_gc_bparam_term_edges(tm) -> list[Any]:
-    if (not pairp(tm)):
-        return None
-    else:
-        op = xav_air_id(head(tm))
-        args = tail(tm)
-        if (al_equal(op, "jump") and pairp(args)):
-            if pairp(head(args)):
-                ok, r, _e = xav_air_parse_blk_ref(head(args))
-                if al_truthy(ok):
-                    return [r]
-                else:
-                    return None
-            else:
-                bn = xav_air_id(head(args))
-                if stringp(bn):
-                    return [cons(bn, tail(args))]
-                else:
-                    return None
-        elif (al_equal(op, "br") and al_num_eq(xav_list_len(args), 3)):
-            ok1, r1, _e1 = xav_air_parse_blk_ref(nth(1, args))
-            ok2, r2, _e2 = xav_air_parse_blk_ref(nth(2, args))
-            return append(([r1] if al_truthy(ok1) else None), ([r2] if al_truthy(ok2) else None))
-        elif (al_equal(op, "switch") and
-            (xav_list_len(args) >= 3) and
-            pairp(nth(2, args)) and
-            al_equal(xav_air_id(head(nth(2, args))), "default") and
-            pairp(tail(nth(2, args)))):
-            ok_a, arefs, _ea = ((True, None, None) if (nth(1, args) is None) else xav_air_parse_sw_arms(nth(1, args), None))
-            ok_d, dref, _ed = xav_air_parse_blk_ref(nth(1, nth(2, args)))
-            return append(([dref] if al_truthy(ok_d) else None), (arefs if al_truthy(ok_a) else None))
-        else:
-            return None
-
-# Collect `(values jmap bad-blks)` across `blks`: incoming `jump`/`br`/`switch` edge-arg lists plus entry/handler set.
-# local
-def xav_a64_gc_collect_bparam_cfg(blks, seen_entry: bool, jmap: dict[Any, Any], bad: XaiStrSet) -> tuple[dict[Any, Any], XaiStrSet]:
-    if (not pairp(blks)):
-        return (jmap, bad)
-    else:
-        b = head(blks)
-        if (not (pairp(b) and al_equal(xav_air_id(head(b)), "block") and (xav_list_len(b) >= 4))):
-            return xav_a64_gc_collect_bparam_cfg(tail(blks), seen_entry, jmap, bad)
-        else:
-            bn = xav_air_id(nth(1, b))
-            body = tail(tail(tail(b)))
-            tm = xav_a64_gc_last_elem(body)
-            j1 = xav_a64_gc_add_edges(xav_a64_gc_bparam_term_edges(tm), jmap)
-            __th_1 = (
-                map_put(bad, bn, True)
-                if (stringp(bn) and ((not al_truthy(seen_entry)) or al_truthy(xav_a64_gc_blk_handler_p(b))))
-                else bad
-            )
-            __th_2 = xav_a64_gc_blk_opnds_set(body, __th_1)
-            return xav_a64_gc_collect_bparam_cfg(tail(blks), True, j1, __th_2)
-
-# True when every incoming edge in `edges` supplies a proven-fixnum operand (`(i ...)` or in `fvars`) at slot `idx`.
-# local
-def xav_a64_gc_edges_all_fix_p(edges, idx: int, fvars: XaiStrSet) -> bool:
-    if (not pairp(edges)):
-        return True
-    else:
-        args = head(edges)
-        if (pairp(args) and (xav_list_len(args) > idx)):
-            arg = nth(idx, args)
-            ok = (
-                True
-                if (pairp(arg) and al_equal(xav_air_id(head(arg)), "i"))
-                else (lambda vn: (stringp(vn) and al_bool((vn in fvars))))(xav_air_id(arg))
-            )
-            if al_truthy(ok):
-                return xav_a64_gc_edges_all_fix_p(tail(edges), idx, fvars)
-            else:
-                return None
-        else:
-            return None
-
-# Add `val` block parameters of `ps` whose incoming edges in `edges` all pass proven-fixnum values into `fvars`.
-# local
-def xav_a64_gc_bparam_fix_ps(ps, idx: int, edges, fvars: XaiStrSet, chg: bool) -> tuple[XaiStrSet, bool]:
-    if (not pairp(ps)):
-        return (fvars, chg)
-    else:
-        p = head(ps)
-        nm = (xav_air_id(head(p)) if pairp(p) else None)
-        ty = (xav_air_id(nth(1, p)) if (pairp(p) and pairp(tail(p))) else None)
-        add = (
-            (
-                (xav_a64_gc_edges_all_fix_p(edges, idx, fvars) if (not (nm in fvars)) else None)
-                if al_equal(ty, "val")
-                else None
-            )
-            if stringp(nm)
-            else None
-        )
-        return xav_a64_gc_bparam_fix_ps(tail(ps), al_wrap((idx + 1)), edges, (map_put(fvars, nm, True) if al_truthy(add) else fvars), (chg if al_truthy(chg) else add))
-
-# True when AIR-L block `b` carries a `(attrs ... handler ...)` or `(attrs ... (handler ...) ...)` clause.
-# local
-def xav_a64_gc_blk_handler_p(b) -> bool:
-    body = (tail(tail(tail(b))) if (pairp(b) and (xav_list_len(b) >= 4)) else None)
-    return (
-        (
-            (
-                xav_a64_gc_attrs_has_p(tail(head(body)), "handler")
-                if al_equal(xav_air_id(head(head(body))), "attrs")
-                else None
-            )
-            if pairp(head(body))
-            else None
-        )
-        if pairp(body)
-        else None
-    )
-
-# True when attribute list `xs` contains `want` as an atom or headed clause `(want ...)`.
-# local
-def xav_a64_gc_attrs_has_p(xs, want: str) -> bool:
-    if (not pairp(xs)):
-        return None
-    elif (al_equal(xav_air_id(head(xs)), want) or
-        (pairp(head(xs)) and al_equal(xav_air_id(head(head(xs))), want))):
-        return True
-    else:
-        return xav_a64_gc_attrs_has_p(tail(xs), want)
-
-# One monotone sweep promoting parameterized non-entry non-handler block params in `blks` whose edges are all fixnum.
-# local
-def xav_a64_gc_bparam_fix_sweep(blks, jmap: dict[Any, Any], bad: XaiStrSet, fvars: XaiStrSet, chg: bool) -> tuple[XaiStrSet, bool]:
-    if (not pairp(blks)):
-        return (fvars, chg)
-    else:
-        b = head(blks)
-        if (pairp(b) and
-            al_equal(xav_air_id(head(b)), "block") and
-            (xav_list_len(b) >= 4) and
-            pairp(nth(2, b))):
-            bn = xav_air_id(nth(1, b))
-            edges = (al_map_get_or(jmap, bn, None) if (stringp(bn) and (not (bn in bad))) else None)
-            if pairp(edges):
-                fv1, c1 = xav_a64_gc_bparam_fix_ps(nth(2, b), 0, edges, fvars, chg)
-                return xav_a64_gc_bparam_fix_sweep(tail(blks), jmap, bad, fv1, c1)
-            else:
-                return xav_a64_gc_bparam_fix_sweep(tail(blks), jmap, bad, fvars, chg)
-        else:
-            return xav_a64_gc_bparam_fix_sweep(tail(blks), jmap, bad, fvars, chg)
-
-# True when any non-entry block in `blks` declares at least one block parameter.
-# local
-def xav_a64_gc_any_nonentry_bparams_p(blks, seen_entry: bool) -> bool:
-    if (not pairp(blks)):
-        return None
-    elif (pairp(head(blks)) and
-        al_equal(xav_air_id(head(head(blks))), "block") and
-        (xav_list_len(head(blks)) >= 4)):
-        if (al_truthy(seen_entry) and pairp(nth(2, head(blks)))):
-            return True
-        else:
-            return xav_a64_gc_any_nonentry_bparams_p(tail(blks), True)
-    else:
-        return xav_a64_gc_any_nonentry_bparams_p(tail(blks), seen_entry)
 
 # One greatest-fixpoint pruning pass over `afns`, narrowing each function's 8-bit `x0..x7` fixnum return mask.
 # local
@@ -3706,10 +3455,7 @@ def xav_a64_gc_step_call(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
                         al_bool((not al_truthy(xav_str_starts_with_p(tgt, "rt_")))) or
                         (
                             al_equal(tgt, "rt_call_clo") or
-                            (
-                                al_equal(tgt, "rt_call_clo_vec") or
-                                (al_equal(tgt, "rt_b_funcall") or al_equal(tgt, "rt_b_apply"))
-                            )
+                            (al_equal(tgt, "rt_call_clo_vec") or al_equal(tgt, "rt_b_apply"))
                         )
                     )
                 )
@@ -3874,15 +3620,6 @@ def xav_a64_gc_orrm_kill(ks: list[Any], om: XaiIntIntMap, wm: int) -> XaiIntIntM
         ) if ((k >= 256) and (k < 287)) else (al_bool((not al_num_eq((wm & xav_bit(al_wrap((k - 64)))), 0))) if ((k >= 64) and (k < 95)) else ((al_bool((not al_num_eq((wm & xav_bit(k)), 0))) or al_bool((not al_num_eq((wm & v), 0)))) if ((k >= 0) and (k < 31)) else None))))
         return xav_a64_gc_orrm_kill(tail(ks), (map_del(om, k) if al_truthy(hit) else om), wm)
 
-# Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth).
-# local
-def xav_a64_gc_orrm_kill_all_stk(ks: list[Any], om: XaiIntIntMap) -> XaiIntIntMap:
-    if (ks is None):
-        return om
-    else:
-        k = head(ks)
-        return xav_a64_gc_orrm_kill_all_stk(tail(ks), (map_del(om, k) if ((k >= 512) and (k < 543)) else om))
-
 # Invalidate any stack-slot copy alias (`om[512+r] == w`) whose 8-byte word `[w, w+8)` overlaps `[lo, hi)`.
 # local
 def xav_a64_gc_orrm_kill_stk(ks: list[Any], om: XaiIntIntMap, lo: int, hi: int) -> XaiIntIntMap:
@@ -3899,15 +3636,11 @@ def xav_a64_gc_orrm_kill_stk(ks: list[Any], om: XaiIntIntMap, lo: int, hi: int) 
 
 # Apply a GPR write of destination `rd` with `(is-tag is-nfx is-pfix is-alloc cval cfxm cinv)` to `st`.
 # When `cfxm == 0` and `cinv == -2` (no new tag-test produced), preserve an existing GPR-held tag-test (`st[13] >= 0`)
-# if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`; clears stale NZCV
-# flags (`st[13] < 0`) even when `rd == 31` (`xzr`, e.g. flag-setting `adds`/`subs` targeting `xzr`).
+# if `rd` overwrites neither the tested tag register `st[13]` nor any source register in `st[12]`.
 # local
 def xav_a64_gc_upd_gpr(st: list[Any], rd: int, is_tag: bool, is_nfx: bool, is_pfix: bool, is_alloc: bool, cval: Any, cfxm: int, cinv: int) -> list[Any]:
     if ((rd < 0) or (rd >= 31)):
-        if (al_num_eq(cinv, -2) and (al_at(st, 13) < 0) and (not al_num_eq(al_at(st, 12), 0))):
-            return xav_a64_gc_mk(al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), al_at(st, 4), al_at(st, 5), al_at(st, 6), al_at(st, 7), al_at(st, 8), al_at(st, 9), al_at(st, 10), al_at(st, 11), 0, -2, al_at(st, 14), al_at(st, 15))
-        else:
-            return st
+        return st
     else:
         rr = xav_a64_gc_bset(al_at(st, 4), rd, al_bool((not al_truthy(is_tag))))
         nfx = xav_a64_gc_bset(al_at(st, 5), rd, (is_nfx if al_truthy(is_tag) else None))
@@ -4217,10 +3950,7 @@ def xav_a64_gc_step_gpr_alu(ins: list[Any], st0: list[Any]) -> list[Any]:
     else:
         wm = (xav_a64_gpr_write_mask(ins) & 1073741823)
         if al_num_eq(wm, 0):
-            if ((al_at(st0, 13) < 0) and (not al_num_eq(al_at(st0, 12), 0))):
-                return xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, al_at(st0, 7), al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), 0, -2, pfix, om)
-            else:
-                return st0
+            return st0
         else:
             return xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), (rr | wm), (nfx & (wm ^ -1)), (am & (wm ^ -1)), al_at(st0, 7), al_at(st0, 8), xav_a64_gc_del_mask(map_keys(cs), cs, wm), (al_at(st0, 10) | ((wm >> 19) & 15)), al_at(st0, 11), 0, -2, (pfix & (wm ^ -1)), xav_a64_gc_orrm_kill(map_keys(om), om, wm))
 
@@ -4511,21 +4241,22 @@ def xav_a64_gc_step_inst(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
         (not al_num_eq(al_at(st0, 12), 0)) and
         al_num_eq(xav_i1(ins), al_at(st0, 13))):
         return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), al_at(st0, 12), -1, pf, om), "")
-    elif al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("cmp-i")) or al_equal(__xar_k, sym("cmp-i12")) or al_equal(__xar_k, sym("cmp-r")) or al_equal(__xar_k, sym("cmp-sp")) or al_equal(__xar_k, sym("cmp-r-asr63")) or al_equal(__xar_k, sym("cmp-r-lsl")) or al_equal(__xar_k, sym("cmp-r-lsr")) or al_equal(__xar_k, sym("cmp-r-asr")) or al_equal(__xar_k, sym("cmn-i")) or al_equal(__xar_k, sym("cmn-i12")) or al_equal(__xar_k, sym("ccmp-i")) or al_equal(__xar_k, sym("tst-bm")) or al_equal(__xar_k, sym("tst-bm0")) or al_equal(__xar_k, sym("tst-r")) or al_equal(__xar_k, sym("tst-r-lsl")) or al_equal(__xar_k, sym("tst-r-lsr")) or al_equal(__xar_k, sym("tst-r-asr")) or al_equal(__xar_k, sym("fcmp-d")) or al_equal(__xar_k, sym("fcmp-s")) or al_equal(__xar_k, sym("fcmp-dd")) else None))(op)):
+    elif (al_eq(op, sym("cmp-i")) or
+        al_eq(op, sym("cmp-r")) or
+        al_eq(op, sym("cmn-i")) or
+        al_eq(op, sym("tst-bm")) or
+        al_eq(op, sym("tst-r")) or
+        al_eq(op, sym("fcmp-dd"))):
         return (True, xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), rr, nfx, am, vn, al_at(st0, 8), cs, al_at(st0, 10), al_at(st0, 11), (al_at(st0, 12) if (al_at(st0, 13) >= 0) else 0), (al_at(st0, 13) if (al_at(st0, 13) >= 0) else -2), pf, om), "")
     elif al_truthy(xav_a64_gc_store_p(ins)):
         _is_st, base, lo, hi = xav_a64_store_span(ins)
         is_fp, boff = xav_a64_gc_fp_base(base, st0)
         if al_truthy(is_fp):
             return xav_a64_gc_step_stk_store(ins, st0, base, al_wrap((boff + lo)), al_wrap((boff + hi)), fn_name, idx)
+        elif (al_num_eq(base, 28) and (lo < 928) and (hi > 512) and (128 in om)):
+            return (True, map_put(st0, 15, map_del(om, 128)), "")
         else:
-            om1 = xav_a64_gc_orrm_kill_all_stk(map_keys(om), om)
-            om2 = (
-                map_del(om1, 128)
-                if (al_num_eq(base, 28) and (lo < 928) and (hi > 512) and (128 in om1))
-                else om1
-            )
-            return (True, map_put(st0, 15, om2), "")
+            return (True, st0, "")
     else:
         return (True, xav_a64_gc_step_gpr(ins, st0), "")
 

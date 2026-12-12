@@ -2407,22 +2407,19 @@ fun xaGtypCheckModLim(names: Any?, funs: Any?, tops: Any?, ft2: Any?, st0: Any?,
     val midx = if (gidx == null) null else xaGtypBuildMono(mapKeys(gidx), gidx, tpidx, efidx, alltp, st1, emptyMap())
     val fnidx = if (ft2 == null) null else xaGtypBuildFt2Norm(mapKeys(ft2), ft2, gidx, hasGen, st1, emptyMap())
     val st0a = (((((((st1 + (" ?gfn-index" to gidx)) + (" ?gfntp-index" to tpidx)) + (" ?gfneff-index" to efidx)) + (" ?gfn-mono" to midx)) + (" ?ft2-norm" to fnidx)) + (" ?has-user-std" to hasUstd)) + (" ?has-struct-data" to hasSd))
-    val st0b = xaGtypWithNtNoms(
-        keys,
-        run {
-            if (hasGen != null) {
-                xaGtypWithFnNoms(
+    val st0b = run {
+        if (hasGen != null) {
+            xaGtypWithFnNoms(
+                keys,
+                xaGtypWithPidNoms(
                     keys,
-                    xaGtypWithPidNoms(
-                        keys,
-                        xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, (st0a + (" ?gtyp-msets" to msets))))
-                    )
+                    xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, (st0a + (" ?gtyp-msets" to msets))))
                 )
-            } else {
-                st0a
-            }
+            )
+        } else {
+            st0a
         }
-    )
+    }
     val evtbl = if (hasGen != null) xaGtypEffvarTbl(keys, st0b) else null
     val st0_2 = if (evtbl == null) st0b else (st0b + (" ?effcov" to evtbl))
     val eligible = xaGtypInferNames(names, funs, st0_2, hasGen, null)
@@ -3812,8 +3809,7 @@ fun xaInferTypesModChkSubset(mod: Any?, chkNames: Any?): Any? {
                     (strictP != null ||
                         xaSbHasP(" ?has_gen", st0) != null ||
                         xaSbHasP(" ?has_ho", st0) != null ||
-                        xaSbHasP(" ?has_ho_strong", st0) != null ||
-                        (xaNteNeededP(st0) != null && (xaSbHasP(" ?nt_erased", st0)) == null)) &&
+                        xaSbHasP(" ?has_ho_strong", st0) != null) &&
                     (st0 == null || (xaSbHasP(" ?o2_transformed", st0)) == null))))
         val ut0 = xaCmodUtbl(mod)
         val msets = run {
@@ -4105,22 +4101,19 @@ fun xaGtypCheckModLimSub(names: Any?, chkNames: Any?, funs: Any?, tops: Any?, ft
     val midx = if (gidx == null) null else xaGtypBuildMono(mapKeys(gidx), gidx, tpidx, efidx, alltp, st1, emptyMap())
     val fnidx = if (ft2 == null) null else xaGtypBuildFt2Norm(mapKeys(ft2), ft2, gidx, hasGen, st1, emptyMap())
     val st0a = (((((((st1 + (" ?gfn-index" to gidx)) + (" ?gfntp-index" to tpidx)) + (" ?gfneff-index" to efidx)) + (" ?gfn-mono" to midx)) + (" ?ft2-norm" to fnidx)) + (" ?has-user-std" to hasUstd)) + (" ?has-struct-data" to hasSd))
-    val st0b = xaGtypWithNtNoms(
-        keys,
-        run {
-            if (hasGen != null) {
-                xaGtypWithFnNoms(
+    val st0b = run {
+        if (hasGen != null) {
+            xaGtypWithFnNoms(
+                keys,
+                xaGtypWithPidNoms(
                     keys,
-                    xaGtypWithPidNoms(
-                        keys,
-                        xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, (st0a + (" ?gtyp-msets" to msets))))
-                    )
+                    xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, (st0a + (" ?gtyp-msets" to msets))))
                 )
-            } else {
-                st0a
-            }
+            )
+        } else {
+            st0a
         }
-    )
+    }
     val evtbl = if (hasGen != null) xaGtypEffvarTbl(keys, st0b) else null
     val st0_2 = if (evtbl == null) st0b else (st0b + (" ?effcov" to evtbl))
     val eligible = xaGtypInferNames(names, funs, st0_2, hasGen, null)

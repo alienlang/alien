@@ -1307,30 +1307,9 @@
 (def xae-rev-onto (acc tail)
   (if (pairp acc) (xae-rev-onto (cdr acc) (cons (car acc) tail)) tail))
 
-;; Auto-promotes bare-symbol field specs naming a 0-arity module/imported/outer type, in-scope value generic
-;; type parameter, or nullary builtin value type to `(<low> <Type>)` before module qualification, preserving
-;; improper tails verbatim so malformed field lists stay rejected.
-(def xae-mod-promote-fields (fields typs tpset acc)
-  (cond
-    ((null fields) (reverse acc))
-    ((not (pairp fields)) (xae-rev-onto acc fields))
-    (t
-     (let* ((sp (car fields))
-            (bare (and (symbolp sp) (not (null sp)) (not (eq sp t)))))
-       (if (null bare)
-         (xae-mod-promote-fields (cdr fields) typs tpset (cons sp acc))
-         (let* ((fnm (string-downcase (str sp)))
-                (ar (get typs fnm))
-                (prom (cond
-                        ((numberp ar) (fx= ar 0))
-                        ((and (has tpset fnm) (fx> (len fnm) 0) (not (fx= (at fnm 0) 33))) t)
-                        (t (xae-promotable-builtin-p sp)))))
-           (xae-mod-promote-fields (cdr fields) typs tpset
-             (cons (if prom (list (sym fnm) sp) sp) acc))))))))
-
-;; Rewrites ADT variant constructors and field types, auto-promoting bare 0-arity type fields before qualifying
-;; variant names and field types, and keeping malformed variants and improper tails verbatim.
-(def xae-mod-rw-data-vars (vars curmod typs tpset env acc)
+;; Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module and keeping
+;; malformed variants and an improper variant tail verbatim for the expanded `data` validator.
+(def xae-mod-rw-data-vars (vars curmod tpset env acc)
   (cond
     ((null vars) (reverse acc))
     ((not (pairp vars)) (xae-rev-onto acc vars))
@@ -1340,14 +1319,13 @@
          ((symbolp v)
           (let* ((vn (string-downcase (str v)))
                  (nv (if (null curmod) v (sym (cat curmod "/" vn)))))
-            (xae-mod-rw-data-vars (cdr vars) curmod typs tpset env (cons nv acc))))
+            (xae-mod-rw-data-vars (cdr vars) curmod tpset env (cons nv acc))))
          ((pairp v)
           (let* ((vn (string-downcase (str (car v))))
                  (nv (if (null curmod) (car v) (sym (cat curmod "/" vn))))
-                 (fspecs (xae-mod-promote-fields (cdr v) typs tpset nil))
-                 (rfs (xae-mod-rw-struct-fields fspecs tpset env nil)))
-            (xae-mod-rw-data-vars (cdr vars) curmod typs tpset env (cons (cons nv rfs) acc))))
-         (t (xae-mod-rw-data-vars (cdr vars) curmod typs tpset env (cons v acc))))))))
+                 (rfs (xae-mod-rw-struct-fields (cdr v) tpset env nil)))
+            (xae-mod-rw-data-vars (cdr vars) curmod tpset env (cons (cons nv rfs) acc))))
+         (t (xae-mod-rw-data-vars (cdr vars) curmod tpset env (cons v acc))))))))
 
 ;; Qualifies a bare or generic struct/data header type name with the enclosing module prefix.
 (def xae-mod-rw-top-hdr (hdr curmod)
@@ -1648,8 +1626,7 @@
                     (_pchk (if (xae-proper-list-p f) t (xae-raise "Struct error: malformed struct form")))
                     (tpset (xae-tparam-set (at hinfo 2) (map)))
                     (typs (map-merge outer-types (xae-mod-all-types-map env)))
-                    (fields0 (xae-mod-raw-struct-fields (cddr f) tpset typs))
-                    (fields (xae-mod-promote-fields fields0 typs tpset nil))
+                    (fields (xae-mod-raw-struct-fields (cddr f) tpset typs))
                     ;; Validate before flattening under the expanded name, exactly as the compiler's module pass does.
                     (qname (if (null curmod) (at hinfo 0) (cat curmod "/" (at hinfo 0))))
                     (_fchk (xae-validate-fields fields "Struct error" qname (map)))
@@ -1659,9 +1636,8 @@
             ((equal hn "data")
              (let* ((hinfo (xae-parse-type-hdr (cadr f) "Data error"))
                     (tpset (xae-tparam-set (at hinfo 2) (map)))
-                    (typs (map-merge outer-types (xae-mod-all-types-map env)))
                     (nhdr (xae-mod-rw-top-hdr (cadr f) curmod))
-                    (nvs (xae-mod-rw-data-vars (cddr f) curmod typs tpset env nil)))
+                    (nvs (xae-mod-rw-data-vars (cddr f) curmod tpset env nil)))
                (xae-mod-rw-top-list-u outer-types (cdr forms) env stk (cons (cons 'data (cons nhdr nvs)) acc))))
             ((equal hn "type")
              (if (not (fx= (xae-proper-list-len-loop f 0) 3))

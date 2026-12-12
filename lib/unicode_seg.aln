@@ -122,44 +122,51 @@
     `(let* ((w# ,w) (cp# (fxor (fxor (fxshl (fxand w# 15) 12) (fxand (fxshr w# 2) 4032)) (fxand (fxshr w# 16) 63))))
        (and (fx>= cp# 44032) (fx<= cp# 55203))))
 
-  ;; Tight 7-byte SWAR printable-ASCII run counter returning (values next-i next-acc).
-  (def- g-ascii7 ((s str) (n i64) (i i64) (acc i64)) -> (values i64 i64)
+  ;; Tight 7-byte SWAR printable-ASCII run counter entered once 4 printable ASCII bytes are seen in g-plain.
+  (def- g-ascii7 ((s str) (n i64) (i i64) (acc i64)) -> i64
     (if (and (fx<= (fx+ i 7) n) (printable7? (bytes-u56-at s i)))
       (g-ascii7 s n (fx+ i 7) (fx+ acc 7))
-      (values i acc)))
+      (g-plain s n i 0 acc)))
 
   ;; Counts plain runs from byte i with a single 4-byte load per step, escalating long ASCII runs to 7-byte SWAR
-  ;; and pairing consecutive 2-byte plain scalars, returning (values next-i state next-acc).
-  (def- g-plain ((s str) (n i64) (i i64) (st i64) (acc i64)) -> (values i64 i64 i64)
+  ;; and pairing consecutive 2-byte plain scalars from the same 4-byte word.
+  (def- g-plain ((s str) (n i64) (i i64) (st i64) (acc i64)) -> i64
     (if (fx> (fx+ i 4) n)
-      (values i st acc)
+      (g-resume s n i st acc)
       (let ((w (bytes-u32-at s i)))
         (cond
           ((fx= (fxand w 128) 0)
            (cond
              ((and (fx= (fxand w 2155905152) 0) (printable4? w))
               (if (and (fx<= (fx+ i 11) n) (printable7? (bytes-u56-at s (fx+ i 4))))
-                (bind ((i2 i64) (a2 i64)) (g-ascii7 s n (fx+ i 11) (fx+ acc 11))
-                  (g-plain s n i2 0 a2))
+                (g-ascii7 s n (fx+ i 11) (fx+ acc 11))
                 (g-plain s n (fx+ i 4) 0 (fx+ acc 4))))
              ((let ((b (fxand w 255))) (and (fx>= b 32) (fx< b 127))) (g-plain s n (fx+ i 1) 0 (fx+ acc 1)))
-             (t (values i st acc))))
+             (t (g-resume s n i st acc))))
           ((u/w2? w)
            (if (sd/g-plain-w2 w)
              (let ((h (fxshr w 16)))
                (if (and (u/w2? h) (sd/g-plain-w2 h))
                  (g-plain s n (fx+ i 4) 0 (fx+ acc 2))
                  (g-plain s n (fx+ i 2) 0 (fx+ acc 1))))
-             (values i st acc)))
+             (g-resume s n i st acc)))
           ((u/w3? w)
            (cond
              ((sd/g-plain-w3 w) (g-plain s n (fx+ i 3) 0 (fx+ acc 1)))
              ((syllable-w? w) (g-plain s n (fx+ i 3) 14 (fx+ acc 1)))
-             (t (values i st acc))))
-          (t (values i st acc))))))
+             (t (g-resume s n i st acc))))
+          (t (g-resume s n i st acc))))))
 
-  ;; Counts the cluster boundaries of s from byte i (state st, acc the total so far); -1 for ill-formed UTF-8.
-  ;; Self-tail-recursive for O(1) Wasm32 stack while delegating plain runs to g-plain.
+  ;; Continues g-count at byte i after a g-plain run; the syllable marker 14 becomes the class (12 LV, 13 LVT) of
+  ;; the Hangul syllable that ends at i.
+  (def- g-resume ((s str) (n i64) (i i64) (st i64) (acc i64)) -> i64
+    (if (fx= st 14)
+      (let ((cp (u/cp3 (byte s (fx- i 3)) (byte s (fx- i 2)) (byte s (fx- i 1)))))
+        (g-count s n i (if (fx= (fxmod (fx- cp 44032) 28) 0) 12 13) acc))
+      (g-count s n i st acc)))
+
+  ;; Counts the cluster boundaries of s from byte i (state st, acc the total so far); -1 for ill-formed UTF-8. After a
+  ;; code point that starts a new cluster, the run that follows is counted by g-plain.
   (def- g-count ((s str) (n i64) (i i64) (st i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
@@ -168,14 +175,7 @@
           -1
           (let* ((cp (fxshr d 3)) (j (fx+ i (fxand d 7))) (c (g-fast cp)))
             (cond
-              ((fx>= c 0)
-               (if (g-fast-breaks st c)
-                 (bind ((j2 i64) (st2 i64) (a2 i64)) (g-plain s n j c (fx+ acc 1))
-                   (if (fx= st2 14)
-                     (let ((hcp (u/cp3 (byte s (fx- j2 3)) (byte s (fx- j2 2)) (byte s (fx- j2 1)))))
-                       (g-count s n j2 (if (fx= (fxmod (fx- hcp 44032) 28) 0) 12 13) a2))
-                     (g-count s n j2 st2 a2)))
-                 (g-count s n j c acc)))
+              ((fx>= c 0) (if (g-fast-breaks st c) (g-plain s n j c (fx+ acc 1)) (g-count s n j c acc)))
               (t (let ((r (g-step st (seg-at cp))))
                    (g-count s n j (fxand r 511) (fx+ acc (fxshr r 9)))))))))))
 
@@ -274,8 +274,7 @@
       ((and (fx= p1 6) (fx= c 6)) (fx= (fxand ri 1) 0))
       (t t)))
 
-  ;; Walks the word boundaries from byte i (self-tail-recursive for O(1) Wasm32 stack). Fast-paths ASCII letters,
-  ;; digits, and space without trie lookups.
+  ;; Walks the word boundaries from byte i. Fast-paths ASCII letters, digits, and space without trie lookups.
   (def- w-walk ((s str) (n i64) (i i64) (x i64) (p2 i64) (p1 i64) (ri i64) (acc (list i64)))
                 -> (res/Result (list i64) str)
     (if (fx>= i n)
@@ -288,8 +287,7 @@
              (cond
                ((or (alnum? p1) (fx= p1 17)) (w-walk s n j c p1 c 0 acc))
                ((and (fx= x p1) (or (fx= p1 18) (fx= p1 0))) (w-walk s n j c p1 c 0 (cons i acc)))
-               (t (bind ((c2 i64) (np2 i64) (np1 i64) (nri i64) (brk bool)) (w-step s n j (seg-at b) x p2 p1 ri)
-                    (w-walk s n j c2 np2 np1 nri (if brk (cons i acc) acc)))))))
+               (t (w-step s n i j (seg-at b) x p2 p1 ri acc)))))
           ((and (fx= b 32) (fx>= x 0))
            (w-walk s n (fx+ i 1) 18 p1 18 0 (if (fx= x 18) acc (cons i acc))))
           (t (let ((d (dec-at s i n)))
@@ -303,8 +301,7 @@
                          ((and (alnum? c) (or (alnum? p1) (fx= p1 17))) (w-walk s n j c p1 c 0 acc))
                          ((and (alnum? c) (fx= x p1) (or (fx= p1 18) (fx= p1 0))) (w-walk s n j c p1 c 0 (cons i acc)))
                          ((and (fx= c 18) (fx>= x 0)) (w-walk s n j 18 p1 18 0 (if (fx= x 18) acc (cons i acc))))
-                         (t (bind ((c2 i64) (np2 i64) (np1 i64) (nri i64) (brk bool)) (w-step s n j k x p2 p1 ri)
-                              (w-walk s n j c2 np2 np1 nri (if brk (cons i acc) acc)))))))))))))))
+                         (t (w-step s n i j k x p2 p1 ri acc)))))))))))))
 
   ;; AHLetter or Numeric. w-walk decides three cases inline: such a code point after such a class or ExtendNumLet
   ;; never breaks (WB5, WB8, WB9, WB10, WB13b); after Other or WSegSpace with nothing skipped by WB4 it always breaks
@@ -312,9 +309,9 @@
   (def- alnum? ((c i64)) -> bool
     (or (fx= c 10) (fx= c 16) (fx= c 9)))
 
-  ;; Computes one word-break transition for segmentation class k ending at j, returning (c next-p2 next-p1 next-ri brk).
-  (def- w-step ((s str) (n i64) (j i64) (k i64) (x i64) (p2 i64) (p1 i64) (ri i64))
-                -> (values i64 i64 i64 i64 bool)
+  ;; One code point of segmentation class k at bytes i..j.
+  (def- w-step ((s str) (n i64) (i i64) (j i64) (k i64) (x i64) (p2 i64) (p1 i64) (ri i64) (acc (list i64)))
+                -> (res/Result (list i64) str)
     (let* ((c (sd/seg-wb k))
            (ep (fx= (fxand (sd/seg-x k) 1) 1))
            (attach (and (w-ignorable? c) (fx>= x 0) (not (w-newline? x))))
@@ -325,7 +322,8 @@
                       ((and (fx= x 18) (fx= c 18)) nil)
                       (attach nil)
                       (t (w-rules s n j p2 p1 c ri)))))
-      (values c (if attach p2 p1) (if attach p1 c) (cond (attach ri) ((fx= c 6) (fx+ ri 1)) (t 0)) brk)))
+      (w-walk s n j c (if attach p2 p1) (if attach p1 c) (cond (attach ri) ((fx= c 6) (fx+ ri 1)) (t 0))
+              (if brk (cons i acc) acc))))
 
   ;; Every word boundary of s as byte offsets, 0 and (len s) included.
   (def word-bounds ((s str)) -> (res/Result (list i64) str)
@@ -356,7 +354,7 @@
               (fxor (fxshl i 4) c)
               (sb8-stop s n (fx+ i (fxand d 7)))))))))
 
-  ;; Sentence walk (self-tail-recursive for O(1) Wasm32 stack): fast-paths plain ASCII letters, digits, and space.
+  ;; Sentence walk: fast-paths plain ASCII letters, digits, and space when no SATerm context is open.
   (def- s-walk ((s str) (n i64) (i i64) (x i64) (p2 i64) (p1 i64) (term i64) (sp bool) (memo i64)
                 (acc (list i64))) -> (res/Result (list i64) str)
     (if (fx>= i n)
@@ -376,18 +374,16 @@
                 (cond
                   ((and (fx= term 0) (fx>= x 0) (not (para? x)) (plain-sb? c)) (s-walk s n j c p1 c 0 sp memo acc))
                   ((and (fx= c 9) (fx>= x 0) (not (para? x))) (s-walk s n j 9 p1 9 0 sp memo (if (fx> term 0) (cons i acc) acc)))
-                  (t (bind ((np2 i64) (np1 i64) (nterm i64) (nsp bool) (nm i64) (brk bool))
-                           (s-step s n i c x p2 p1 term sp memo)
-                       (s-walk s n j c np2 np1 nterm nsp nm (if brk (cons i acc) acc))))))))))))
+                  (t (s-step s n i j c x p2 p1 term sp memo acc))))))))))
 
   ;; A Sentence_Break class that neither opens a SATerm context, attaches by SB5 nor ends a paragraph: outside an
   ;; open context (and not after ParaSep) only SB4 can break, so such a code point never does.
   (def- plain-sb? ((c i64)) -> bool
     (not (or (fx= c 11) (fx= c 13) (fx= c 3) (fx= c 5) (para? c))))
 
-  ;; Computes one sentence-break transition for Sentence_Break c at byte i, returning (p2 p1 term sp memo brk).
-  (def- s-step ((s str) (n i64) (i i64) (c i64) (x i64) (p2 i64) (p1 i64) (term i64) (sp bool)
-                (memo i64)) -> (values i64 i64 i64 bool i64 bool)
+  ;; One code point of Sentence_Break c at bytes i..j.
+  (def- s-step ((s str) (n i64) (i i64) (j i64) (c i64) (x i64) (p2 i64) (p1 i64) (term i64) (sp bool)
+                (memo i64) (acc (list i64))) -> (res/Result (list i64) str)
     (let* ((attach (and (or (fx= c 3) (fx= c 5)) (fx>= x 0) (not (para? x))))
            (m (if (and (fx= term 11) (not attach) (fx> i 0) (not (para? x)) (or (fx< memo 0) (fx> i (fxshr memo 4))))
                 (sb8-stop s n i)
@@ -405,11 +401,11 @@
                       ((fx> term 0) t)
                       (t nil))))
       (if attach
-        (values p2 p1 term sp m nil)
-        (values p1 c
+        (s-walk s n j c p2 p1 term sp m acc)
+        (s-walk s n j c p1 c
                 (cond ((saterm? c) c) ((and (fx> term 0) (fx= c 14) (not sp)) term) ((and (fx> term 0) (fx= c 6)) term) (t 0))
                 (cond ((saterm? c) nil) ((fx= c 6) t) (t sp))
-                m brk))))
+                m (if brk (cons i acc) acc)))))
 
   ;; Every sentence boundary of s as byte offsets, 0 and (len s) included.
   (def sentence-bounds ((s str)) -> (res/Result (list i64) str)

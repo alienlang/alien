@@ -8594,8 +8594,7 @@ fn xa_air_rt_w1d_simd_filter_i32() -> Val {
                 vec![sym("lo"), sym("i64")],
                 vec![sym("hi"), sym("i64")],
                 vec![sym("mn"), sym("i64")],
-                vec![sym("mx"), sym("i64")],
-                vec![sym("k_lim"), sym("i64")]
+                vec![sym("mx"), sym("i64")]
             ],
             sym("->"),
             vec![sym("i64")],
@@ -8666,133 +8665,106 @@ fn xa_air_rt_w1d_simd_filter_i32() -> Val {
                                             ]
                                         ],
                                         vec![
-                                            sym("if"),
-                                            vec![sym("u<="), vec![sym("+"), sym("k"), 8], sym("k_lim")],
+                                            sym("storex"),
+                                            sym("i32"),
+                                            sym("dst"),
+                                            sym("k"),
+                                            4,
+                                            0,
+                                            vec![sym("trunc"), sym("i32"), vec![sym("+"), sym("i"), vec![sym("and"), sym("w"), 7]]]
+                                        ],
+                                        vec![
+                                            sym("storex"),
+                                            sym("i32"),
+                                            sym("dst"),
+                                            sym("k"),
+                                            4,
+                                            4,
                                             vec![
-                                                sym("progn"),
-                                                vec![
-                                                    sym("storex"),
-                                                    sym("i32"),
-                                                    sym("dst"),
-                                                    sym("k"),
-                                                    4,
-                                                    0,
-                                                    vec![sym("trunc"), sym("i32"), vec![sym("+"), sym("i"), vec![sym("and"), sym("w"), 7]]]
-                                                ],
-                                                vec![
-                                                    sym("storex"),
-                                                    sym("i32"),
-                                                    sym("dst"),
-                                                    sym("k"),
-                                                    4,
-                                                    4,
-                                                    vec![
-                                                        sym("trunc"),
-                                                        sym("i32"),
-                                                        vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 8], 7]]
-                                                    ]
-                                                ],
-                                                vec![
-                                                    sym("storex"),
-                                                    sym("i32"),
-                                                    sym("dst"),
-                                                    sym("k"),
-                                                    4,
-                                                    8,
-                                                    vec![
-                                                        sym("trunc"),
-                                                        sym("i32"),
-                                                        vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 16], 7]]
-                                                    ]
-                                                ],
-                                                vec![
-                                                    sym("storex"),
-                                                    sym("i32"),
-                                                    sym("dst"),
-                                                    sym("k"),
-                                                    4,
-                                                    12,
-                                                    vec![
-                                                        sym("trunc"),
-                                                        sym("i32"),
-                                                        vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 24], 7]]
-                                                    ]
-                                                ],
-                                                vec![
-                                                    sym("storex"),
-                                                    sym("i32"),
-                                                    sym("dst"),
-                                                    sym("k"),
-                                                    4,
-                                                    16,
-                                                    vec![
-                                                        sym("trunc"),
-                                                        sym("i32"),
-                                                        vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 32], 7]]
-                                                    ]
-                                                ],
-                                                vec![
-                                                    sym("storex"),
-                                                    sym("i32"),
-                                                    sym("dst"),
-                                                    sym("k"),
-                                                    4,
-                                                    20,
-                                                    vec![
-                                                        sym("trunc"),
-                                                        sym("i32"),
-                                                        vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 40], 7]]
-                                                    ]
-                                                ],
-                                                vec![
-                                                    sym("storex"),
-                                                    sym("i32"),
-                                                    sym("dst"),
-                                                    sym("k"),
-                                                    4,
-                                                    24,
-                                                    vec![
-                                                        sym("trunc"),
-                                                        sym("i32"),
-                                                        vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 48], 7]]
-                                                    ]
-                                                ],
-                                                vec![
-                                                    sym("storex"),
-                                                    sym("i32"),
-                                                    sym("dst"),
-                                                    sym("k"),
-                                                    4,
-                                                    28,
-                                                    vec![
-                                                        sym("trunc"),
-                                                        sym("i32"),
-                                                        vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 56], 7]]
-                                                    ]
-                                                ],
-                                                vec![sym("set!"), sym("k"), vec![sym("+"), sym("k"), sym("cnt")]]
-                                            ],
-                                            vec![
-                                                sym("let"),
-                                                vec![vec![sym("rem"), sym("i64"), sym("cnt")]],
-                                                vec![
-                                                    sym("while"),
-                                                    vec![sym(">"), sym("rem"), 0],
-                                                    vec![
-                                                        sym("storex"),
-                                                        sym("i32"),
-                                                        sym("dst"),
-                                                        sym("k"),
-                                                        4,
-                                                        0,
-                                                        vec![sym("trunc"), sym("i32"), vec![sym("+"), sym("i"), vec![sym("and"), sym("w"), 7]]]
-                                                    ],
-                                                    vec![sym("set!"), sym("w"), vec![sym("shr"), sym("w"), 8]],
-                                                    vec![sym("set!"), sym("k"), vec![sym("+"), sym("k"), 1]],
-                                                    vec![sym("set!"), sym("rem"), vec![sym("-"), sym("rem"), 1]]
-                                                ]
+                                                sym("trunc"),
+                                                sym("i32"),
+                                                vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 8], 7]]
                                             ]
-                                        ]
+                                        ],
+                                        vec![
+                                            sym("storex"),
+                                            sym("i32"),
+                                            sym("dst"),
+                                            sym("k"),
+                                            4,
+                                            8,
+                                            vec![
+                                                sym("trunc"),
+                                                sym("i32"),
+                                                vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 16], 7]]
+                                            ]
+                                        ],
+                                        vec![
+                                            sym("storex"),
+                                            sym("i32"),
+                                            sym("dst"),
+                                            sym("k"),
+                                            4,
+                                            12,
+                                            vec![
+                                                sym("trunc"),
+                                                sym("i32"),
+                                                vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 24], 7]]
+                                            ]
+                                        ],
+                                        vec![
+                                            sym("storex"),
+                                            sym("i32"),
+                                            sym("dst"),
+                                            sym("k"),
+                                            4,
+                                            16,
+                                            vec![
+                                                sym("trunc"),
+                                                sym("i32"),
+                                                vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 32], 7]]
+                                            ]
+                                        ],
+                                        vec![
+                                            sym("storex"),
+                                            sym("i32"),
+                                            sym("dst"),
+                                            sym("k"),
+                                            4,
+                                            20,
+                                            vec![
+                                                sym("trunc"),
+                                                sym("i32"),
+                                                vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 40], 7]]
+                                            ]
+                                        ],
+                                        vec![
+                                            sym("storex"),
+                                            sym("i32"),
+                                            sym("dst"),
+                                            sym("k"),
+                                            4,
+                                            24,
+                                            vec![
+                                                sym("trunc"),
+                                                sym("i32"),
+                                                vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 48], 7]]
+                                            ]
+                                        ],
+                                        vec![
+                                            sym("storex"),
+                                            sym("i32"),
+                                            sym("dst"),
+                                            sym("k"),
+                                            4,
+                                            28,
+                                            vec![
+                                                sym("trunc"),
+                                                sym("i32"),
+                                                vec![sym("+"), sym("i"), vec![sym("and"), vec![sym("shr"), sym("w"), 56], 7]]
+                                            ]
+                                        ],
+                                        vec![sym("set!"), sym("k"), vec![sym("+"), sym("k"), sym("cnt")]]
                                     ]
                                 ],
                                 vec![sym("set!"), sym("cur"), vec![sym("ptr+"), sym("cur"), 32]],
@@ -10492,7 +10464,7 @@ fn xa_air_rt_w1d_beam_run() -> Val {
                     sym("i64"),
                     vec![sym("i64->ptr"), sym("p")],
                     0,
-                    vec![sym("or"), vec![sym("shl"), sym("totb"), 8], 56]
+                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("p")], 0], -5]
                 ],
                 vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 5]]]
             ]

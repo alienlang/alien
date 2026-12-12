@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 58 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 57 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1168,7 +1168,7 @@ export function xaBeX64SteadySelftest(cmod0: unknown): unknown {
     [1n, 5n, 4n],
     [20n, 0n],
     [18n, 3n],
-    [9n, "rt_b_cons"],
+    [9n, "rt_str_range_to_sym"],
     [2n, 3n, 5n, -16n],
     [1n, 4n, 5n],
     [19n, 5n],
@@ -1176,17 +1176,14 @@ export function xaBeX64SteadySelftest(cmod0: unknown): unknown {
   ];
   const rtcOut = xaBeX64RtTailcall(rtcIn, null);
   const rtcOk = (
-    al_equal(head(reverse(rtcOut)), [7n, "rt_b_cons"]) &&
+    al_equal(head(reverse(rtcOut)), [7n, "rt_str_range_to_sym"]) &&
     (
       al_bool((!(al_truthy(xaBeX64IrHasOpP(rtcOut, 9n))))) &&
       (
-        al_equal(xaBeX64RtTailcall([[9n, "rt_b_vec_ref"], [1n, 4n, 5n], [19n, 5n], [21n]], null), [[9n, "rt_b_vec_ref"], [1n, 4n, 5n], [19n, 5n], [21n]]) &&
+        al_equal(xaBeX64RtTailcall([[9n, "rt_b_custom_unknown"], [1n, 4n, 5n], [19n, 5n], [21n]], null), [[9n, "rt_b_custom_unknown"], [1n, 4n, 5n], [19n, 5n], [21n]]) &&
         (
-          al_equal(xaBeX64RtTailcall([[9n, "rt_b_custom_unknown"], [1n, 4n, 5n], [19n, 5n], [21n]], null), [[9n, "rt_b_custom_unknown"], [1n, 4n, 5n], [19n, 5n], [21n]]) &&
-          (
-            al_bool(((xaBeX64SteadyPrescan(rtcIn, null, null, null, 0n) & 10n) === 2n)) &&
-            al_bool(((xaBeX64SteadyPrescan(cons([14n, 7n, 5n, -40n], rtcIn), null, null, null, 0n) & 8n) === 8n))
-          )
+          al_bool(((xaBeX64SteadyPrescan(rtcIn, null, null, null, 0n) & 10n) === 2n)) &&
+          al_bool(((xaBeX64SteadyPrescan(cons([14n, 7n, 5n, -40n], rtcIn), null, null, null, 0n) & 8n) === 8n))
         )
       )
     )
@@ -1445,66 +1442,9 @@ export function xaBeX64SteadySelftest(cmod0: unknown): unknown {
     return sym("stub-hoist-sete-narrow");
   } else if ((!al_truthy(xtOk))) {
     return sym("fix-ext-jcc-stripped-frame");
-  } else if ((!al_truthy(xaBeX64SteadyOvfR11OkP()))) {
-    return sym("tc-ovf-r11-dead-cfg");
   } else {
     return true;
   }
-}
-
-/**
- * Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
- * and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
- */
-// local
-function xaBeX64SteadyOvfR11OkP(): unknown {
-  const irDead = [
-    [0n, "xfn_d"],
-    [70n, 11n, 600n],
-    [3n, 5n, -96n, 11n],
-    [150n, 200n, 0n],
-    [29n, 7n, 7n],
-    [5n, "ne", ".Lt"],
-    [2n, 0n, 5n, -96n],
-    [21n],
-    [0n, ".Lt"],
-    [1n, 6n, 7n],
-    [9n, "rt_err_i64_val"]
-  ];
-  const outDead = xaBeX64TcOvfLeafFwd(irDead);
-  const irLive = [
-    [0n, "xfn_l"],
-    [70n, 11n, 600n],
-    [3n, 5n, -96n, 11n],
-    [150n, 200n, 0n],
-    [29n, 7n, 7n],
-    [5n, "ne", ".Lt"],
-    [2n, 0n, 5n, -96n],
-    [21n],
-    [0n, ".Lt"],
-    [1n, 0n, 11n],
-    [21n]
-  ];
-  const outLive = xaBeX64TcOvfLeafFwd(irLive);
-  const irBsr = [[0n, "xfn_b"], [70n, 11n, 600n], [3n, 5n, -96n, 11n], [78n, 11n, 7n], [1n, 0n, 11n], [21n]];
-  const outBsr = xaBeX64TcOvfLeafFwd(irBsr);
-  return (
-    (!(al_truthy(xaBeX64IrHasExactOpP(outDead, [70n, 11n, 600n]))))
-      ? (
-        al_truthy(xaBeX64IrHasExactOpP(outDead, [70n, 0n, 600n]))
-          ? (
-            al_truthy(xaBeX64IrHasExactOpP(outLive, [70n, 11n, 600n]))
-              ? (
-                al_truthy(xaBeX64IrHasExactOpP(outLive, [70n, 0n, 600n]))
-                  ? xaBeX64IrHasExactOpP(outBsr, [70n, 11n, 600n])
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
 }
 
 /**
@@ -9146,45 +9086,14 @@ export function xaBeX64SelftestC17(s: unknown): unknown {
                                                                                                                                                                                                                                                                                           );
                                                                                                                                                                                                                                                                                         })())
                                                                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                                                                            al_truthy((() => {
-                                                                                                                                                                                                                                                                                              const p2SetccMp = xaBeX64LivenessOpt(
-                                                                                                                                                                                                                                                                                                [
-                                                                                                                                                                                                                                                                                                  [0n, "xfn_setcc_mp2"],
-                                                                                                                                                                                                                                                                                                  [10n, 9n, 0n],
-                                                                                                                                                                                                                                                                                                  [5n, "e", 10n],
-                                                                                                                                                                                                                                                                                                  [22n, 7n, 6n],
-                                                                                                                                                                                                                                                                                                  [140n, "l", 8n],
-                                                                                                                                                                                                                                                                                                  [141n, 8n],
-                                                                                                                                                                                                                                                                                                  [10n, 8n, 0n],
-                                                                                                                                                                                                                                                                                                  [6n, "e", 10n],
-                                                                                                                                                                                                                                                                                                  [1n, 0n, 8n],
-                                                                                                                                                                                                                                                                                                  [21n],
-                                                                                                                                                                                                                                                                                                  [0n, 10n],
-                                                                                                                                                                                                                                                                                                  [14n, 0n, 8n, 5n],
-                                                                                                                                                                                                                                                                                                  [21n]
-                                                                                                                                                                                                                                                                                                ]
-                                                                                                                                                                                                                                                                                              );
-                                                                                                                                                                                                                                                                                              return (
-                                                                                                                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2SetccMp, [140n, "l", 8n]))
-                                                                                                                                                                                                                                                                                                  ? (
-                                                                                                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2SetccMp, [141n, 8n]))
-                                                                                                                                                                                                                                                                                                      ? xaBeX64IrHasExactOpP(p2SetccMp, [6n, "ge", 10n])
-                                                                                                                                                                                                                                                                                                      : null
-                                                                                                                                                                                                                                                                                                  )
-                                                                                                                                                                                                                                                                                                  : null
-                                                                                                                                                                                                                                                                                              );
-                                                                                                                                                                                                                                                                                            })())
+                                                                                                                                                                                                                                                                                            al_truthy(xaBeX64IrHasExactOpP(p2SibSt, [2n, 0n, 5n, -16n]))
                                                                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2SibSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                                                                                                al_truthy(xaBeX64IrHasExactOpP(p2OvlSt, [2n, 0n, 5n, -16n]))
                                                                                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2OvlSt, [2n, 0n, 5n, -16n]))
+                                                                                                                                                                                                                                                                                                    al_truthy(xaBeX64IrHasExactOpP(p2SibEsc, [2n, 0n, 5n, -16n]))
                                                                                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                                                                                        al_truthy(xaBeX64IrHasExactOpP(p2SibEsc, [2n, 0n, 5n, -16n]))
-                                                                                                                                                                                                                                                                                                          ? (
-                                                                                                                                                                                                                                                                                                            (xaBeX64PeepFoldLeaLoad([14n, 8n, 5n, -16n], [148n, 8n, 7n, 8n, 0n, 0n]) === null)
-                                                                                                                                                                                                                                                                                                              ? xaBeX64InsRbpBelowP([148n, 8n, 7n, 5n, 0n, -16n], -8n)
-                                                                                                                                                                                                                                                                                                              : null
-                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                        (xaBeX64PeepFoldLeaLoad([14n, 8n, 5n, -16n], [148n, 8n, 7n, 8n, 0n, 0n]) === null)
+                                                                                                                                                                                                                                                                                                          ? xaBeX64InsRbpBelowP([148n, 8n, 7n, 5n, 0n, -16n], -8n)
                                                                                                                                                                                                                                                                                                           : null
                                                                                                                                                                                                                                                                                                       )
                                                                                                                                                                                                                                                                                                       : null
@@ -10606,10 +10515,6 @@ export function xaBeX64SelftestC19(s: unknown): unknown {
         (al_truthy(xaAirErrP(r4eRes)) ? tail(r4eRes) : r4eOk),
         sym("r5"),
         (al_truthy(xaAirErrP(r5Res)) ? tail(r5Res) : r5Ok),
-        sym("adv"),
-        advOk,
-        sym("self-counted"),
-        selfCountedOk,
         sym("peep2"),
         (al_truthy(xaAirErrP(p2Res)) ? tail(p2Res) : peep2Ok),
         sym("r2"),

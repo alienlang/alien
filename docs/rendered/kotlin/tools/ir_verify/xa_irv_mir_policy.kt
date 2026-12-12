@@ -1264,8 +1264,7 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_aes256_gcm_siv_seal" ||
                     nm == "rt_b_bytes_aes256_gcm_siv_open" ||
                     nm == "rt_b_bytes_keccak_sponge" ||
-                    nm == "rt_b_bytes_keccak_xof4x" ||
-                    nm == "rt_b_bytes_sha256_slice") -> {
+                    nm == "rt_b_bytes_keccak_xof4x") -> {
                     return 4L
                 }
                 (nm == "rt_b_bytes_blake2b_param" || nm == "rt_b_bytes_sha256_from_midstate") -> {
@@ -3758,10 +3757,13 @@ private fun xavCfiSrcBits(a: Long, r: Long): Long {
     return (if (xavCfiHasP(a, 0L, r)) 1L else 0L) or (if (xavCfiHasP(a, 16L, r)) 2L else 0L)
 }
 
-// F/S bits a qword store records for an immediate: forged (1) when its low 3 bits are the closure tag 4, and
-// static-derived (2) when it may be an absolute mapped address (>= 64 KiB, xav-cfi-abs-imm-p).
+// F/S bits a qword store records for an immediate: forged when its low 3 bits are the closure tag 4.
 private fun xavCfiImmBits(imm: Any?): Long {
-    return (if (numberp(imm) && !f64p(imm) && (imm % 8L) == 4L) 1L else 0L) or (if (xavCfiAbsImmP(imm)) 2L else 0L)
+    if (numberp(imm) && !f64p(imm) && (imm % 8L) == 4L) {
+        return 1L
+    } else {
+        return 0L
+    }
 }
 
 // True when immediate `imm` may be an absolute address of mapped memory: at least 64 KiB (Linux never maps the pages
@@ -3964,7 +3966,7 @@ fun xavAmirCfiRegs(ins: List<Any?>, prevIns: Any?, st: XaiAmirSt, fxp: Long, nvk
             return Pair(xavCfaPut(a0, d, !((bits and 1L) == 0L), !((bits and 2L) == 0L), null), xavCfbPut(b0, d, null, null, off == 328L, null))
         }
         4L -> {
-            return Pair(xavCfaPut(a0, d, !((xavCfiImmBits(xavI2(ins)) and 1L) == 0L), xavCfiAbsImmP(xavI2(ins)), null), b0)
+            return Pair(xavCfaPut(a0, d, xavCfiImmBits(xavI2(ins)) == 1L, xavCfiAbsImmP(xavI2(ins)), null), b0)
         }
         148L -> {
             return Pair(xavCfaPut(a0, d, !(dfx != null), xavCfiHasP(a, 16L, xavI2(ins)), null), b0)
@@ -4019,8 +4021,8 @@ private fun xavAmirCfiTagA(ins: List<Any?>, prevIns: Any?, st: XaiAmirSt, a: Lon
         xavAmirStaticTagP(prevIns, base, k, codeLbls) != null -> {
             return xavCfaPut(a0, d, null, true, null)
         }
-        (!((st[3] and xavBit(base)) == 0L) && k >= 1L && k <= 6L) -> {
-            return xavCfaPut(a0, d, k == 4L, null, null)
+        (!((st[3] and xavBit(base)) == 0L) && !((k and 7L) == 0L)) -> {
+            return xavCfaPut(a0, d, (k and 7L) == 4L, null, null)
         }
         (op == 14L && k == 0L) -> {
             return xavCfaPut(

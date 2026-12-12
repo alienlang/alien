@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 113 fns, 0 structs | 30 effectful]
-// effects: sys-exec=10, spawn=2
+// [Alien pure view (cpp) | 93 fns, 0 structs | 21 effectful]
+// effects: sys-exec=7, spawn=2
 
 #include <any>
 #include <cstddef>
@@ -581,14 +581,8 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   } else { (void)xs; return {}; }
 }
 inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }
-inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b) {
-  if (start < 0 || static_cast<std::size_t>(start) >= s.size()) return -1;
-  const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));
-  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
-}
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
-inline std::string al_read_file(const std::string&) { return {}; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
 inline int64_t al_sys_time_ns() { return 0; }
 inline int64_t al_sys_mkdir(const std::string&) { return 0; }
@@ -597,7 +591,6 @@ inline AlPid<> al_self() { return 0; }
 template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }
 inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_preflight_build_sh(std::string cdir_clean, std::string cdir_r, std::string raw_kd, std::string kdir_r, std::string kf_r, std::string od_r);
 [[nodiscard]] std::vector<AlVal> xal_pipe_fail(auto err);
 [[nodiscard]] AlVal xal_run_miss_build_checked(auto user_paths, auto fstats, auto src_map, auto mkey, auto plan_path, auto manifest_path, auto out_elf, auto compiler_bin, auto comp_bytes, auto comp_key, auto compiler_label, auto secret, auto target, auto is_a64, auto cache_dir, auto nw, auto bss_size, auto t_tot0, auto t_scan0, auto stage_info, auto tc_mode);
 [[nodiscard]] AlVal xal_build_manifest_private(std::string manifest_path, std::string out_elf, std::vector<AlVal> compiler, std::string cache_dir, XalIntpair wb_pair);
@@ -622,348 +615,24 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 [[nodiscard]] XalStrlist xal_dbg_abs_paths(std::string cwd, XalStrlist ps, XalStrlist acc);
 [[nodiscard]] AlVal xal_build_linux_dbg_manifest(std::string target, std::string manifest_path, std::string out_elf, std::vector<AlVal> compiler, std::string cache_dir, XalIntpair wb_pair, int64_t t_tot0);
 
-/// Parse an ASCII unsigned octal mode string (e.g. "700", "2700", "1777") into an integer, or -1 on invalid input.
-// local
-[[nodiscard]] int64_t xal_parse_octal_loop(std::string s, int64_t i, int64_t n, int64_t acc) {
-  if (i >= n) {
-    return acc;
-  } else {
-    const auto c = al_at(s, i);
-    if ((c >= int64_t{48}) && (c <= int64_t{55})) {
-      return xal_parse_octal_loop(
-        s,
-        al_fx_add(i, int64_t{1}),
-        n,
-        al_fx_add(al_shl(acc, int64_t{3}), al_fx_sub(c, int64_t{48}))
-      );
-    } else {
-      return int64_t{-1};
-    }
-  }
-}
-
-/// Parse a non-empty octal permission string to an integer, returning -1 if malformed.
-// local
-[[nodiscard]] int64_t xal_parse_octal(std::string s) {
-  if ((al_len(s) == int64_t{0}) || (al_len(s) > int64_t{6})) {
-    return int64_t{-1};
-  } else {
-    return xal_parse_octal_loop(s, int64_t{0}, al_len(s), int64_t{0});
-  }
-}
-
-/// Read the current process's effective UID decimal string from `/proc/self/status`, or nil on non-Linux hosts.
-// local
-// effects: (!fs-ro !try)
-[[nodiscard]] AlVal xal_read_proc_euid() {
-  const auto r = al_try([=]() -> AlVal {
-    return al_read_file("/proc/self/status");
-  });
-  if (!(al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r)))) {
-    return nullptr;
-  } else {
-    const auto txt = al_at_c<1>(r);
-    const auto n = al_len(txt);
-    const auto pos = al_string_find(txt, "\nUid:\t", int64_t{0});
-    if (pos < int64_t{0}) {
-      return nullptr;
-    } else {
-      const auto p0 = al_fx_add(pos, int64_t{6});
-      const auto t1 = al_bytes_find_byte(txt, p0, int64_t{9});
-      if ((t1 < int64_t{0}) || (al_fx_add(t1, int64_t{1}) >= n)) {
-        return nullptr;
-      } else {
-        const auto p1 = al_fx_add(t1, int64_t{1});
-        const auto t2 = al_bytes_find_byte(txt, p1, int64_t{9});
-        const auto euid = al_if((t2 > p1), [&]() { return al_sub(txt, p1, t2); }, [&]() { return ""; });
-        if ((al_len(euid) > int64_t{0}) &&
-          al_truthy(xal_all_digits_slice(euid, int64_t{0}, al_len(euid)))) {
-          return euid;
-        } else {
-          return nullptr;
-        }
-      }
-    }
-  }
-}
-
-/// Collect all ancestor directories of canonical absolute path `p` up to and including `"/"`.
-// local
-[[nodiscard]] XalStrlist xal_ancestors_list(std::string p, XalStrlist acc) {
-  if (al_equal(p, "/")) {
-    return al_reverse(al_cons("/", acc));
-  } else {
-    const auto sl = xal_rfind_byte(p, int64_t{47}, al_fx_sub(al_len(p), int64_t{1}));
-    const auto par = al_if((sl <= int64_t{0}), [&]() { return "/"; }, [&]() { return al_sub(p, int64_t{0}, sl); });
-    return xal_ancestors_list(par, al_cons(p, acc));
-  }
-}
-
-/// Join directory `dir` with each child entry name in `names`, returning reversed full paths.
-// local
-[[nodiscard]] XalStrlist xal_join_dir_entries(std::string dir, XalStrlist names, XalStrlist acc) {
-  if (al_is_null(names)) {
-    return al_reverse(acc);
-  } else {
-    return xal_join_dir_entries(
-      dir,
-      al_tail(names),
-      al_cons(xal_path_join(dir, al_head(names)), acc)
-    );
-  }
-}
-
-/// Split non-empty `\n`-terminated lines from `/usr/bin/stat` stdout into a list of strings.
-// local
-[[nodiscard]] XalStrlist xal_split_stat_lines(std::string s, int64_t i, int64_t n, XalStrlist acc) {
-  if (i >= n) {
-    return al_reverse(acc);
-  } else {
-    const auto nl = al_bytes_find_byte(s, i, int64_t{10});
-    const auto end = al_if((nl < int64_t{0}), [&]() { return n; }, [&]() { return nl; });
-    return xal_split_stat_lines(
-      s,
-      al_if((nl < int64_t{0}), [&]() { return n; }, [&]() { return al_fx_add(nl, int64_t{1}); }),
-      n,
-      al_cons(al_sub(s, i, end), acc)
-    );
-  }
-}
-
-/// Take up to `k` elements from `xs`, returning `(cons taken-rev rest)`.
-// local
-[[nodiscard]] std::pair<XalStrlist, XalStrlist> xal_take_batch(XalStrlist xs, int64_t k, XalStrlist acc) {
-  if (al_is_null(xs) || (k <= int64_t{0})) {
-    return std::pair<XalStrlist, XalStrlist>{al_reverse(acc), xs};
-  } else {
-    return xal_take_batch(al_tail(xs), al_fx_sub(k, int64_t{1}), al_cons(al_head(xs), acc));
-  }
-}
-
-/// Run `/usr/bin/stat -c '%u|%a|%h|%d:%i:%s:%y:%z:%f|%F' -- ...` directly (no shell) in 1000-path chunks.
-// local
+/// Single-shell combined fast-path preflight verifying cache-dir, key-file, cache entries, and out-dir ancestors in ONE /usr/bin/stat call.
+/// Returns (values status private-dir key-path secret stage-info) where status is 'ok, 'fallback, 'bad-cache, 'bad-key, or 'bad-out.
 // effects: (!fs-ro !exec !try)
-[[nodiscard]] AlVal xal_stat_linux_batched(XalStrlist paths, XalStrlist acc_rev) {
-  if (al_is_null(paths)) {
-    return al_reverse(acc_rev);
-  } else {
-    const auto sp = xal_take_batch(paths, int64_t{1000}, nullptr);
-    const auto batch = al_head(sp);
-    const auto ex = al_sys_exec(al_cons("/usr/bin/stat", al_cons("-c", al_cons("%u|%a|%h|%d:%i:%s:%y:%z:%f|%F", al_cons("--", batch)))), "");
-    if (!(al_head(ex) == int64_t{0})) {
-      return nullptr;
-    } else {
-      const auto out = al_head(al_tail(ex));
-      const auto lines = xal_split_stat_lines(out, int64_t{0}, al_len(out), nullptr);
-      if (!(xal_list_len(lines) == xal_list_len(batch))) {
-        return nullptr;
-      } else {
-        return xal_stat_linux_batched(al_tail(sp), xal_rev_append(lines, acc_rev));
-      }
-    }
-  }
-}
-
-/// Parse one `%u|%a|%h|%d:%i:%s:%y:%z:%f|%F` stat line into `#(uid mode-str mode-oct nlink sfp ftype)` or nil.
-// local
-[[nodiscard]] AlVal xal_parse_pf_stat(std::string ln) {
-  const auto n = al_len(ln);
-  const auto p1 = al_bytes_find_byte(ln, int64_t{0}, int64_t{124});
-  const auto p2 = ((p1 > int64_t{0}) ? al_bytes_find_byte(ln, al_fx_add(p1, int64_t{1}), int64_t{124}) : int64_t{-1});
-  const auto p3 = ((p2 > p1) ? al_bytes_find_byte(ln, al_fx_add(p2, int64_t{1}), int64_t{124}) : int64_t{-1});
-  const auto p4 = ((p3 > p2) ? al_bytes_find_byte(ln, al_fx_add(p3, int64_t{1}), int64_t{124}) : int64_t{-1});
-  if ((p4 < int64_t{0}) || (al_fx_add(p4, int64_t{1}) >= n)) {
-    return nullptr;
-  } else {
-    const auto ms = al_sub(ln, al_fx_add(p1, int64_t{1}), p2);
-    const auto mo = xal_parse_octal(ms);
-    if (mo < int64_t{0}) {
-      return nullptr;
-    } else {
-      return std::vector<AlVal>{
-        al_sub(ln, int64_t{0}, p1),
-        ms,
-        mo,
-        al_sub(ln, al_fx_add(p2, int64_t{1}), p3),
-        al_sub(ln, al_fx_add(p3, int64_t{1}), p4),
-        al_sub(ln, al_fx_add(p4, int64_t{1}), n),
-      };
-    }
-  }
-}
-
-/// True when stat `%F` describes a regular file (empty or non-empty).
-// local
-[[nodiscard]] bool xal_pf_reg_ftype_p(std::string ft) {
-  return (al_equal(ft, "regular file") || al_equal(ft, "regular empty file"));
-}
-
-/// Validate `cnt` ancestor stat lines for ownership (`me` or root) and safe permissions; returns `'ok`, `bad-sym`, or `'fallback` (for UPG pgsafe).
-// local
-[[nodiscard]] std::pair<AlSym, XalStrlist> xal_pf_check_ancs(XalStrlist lines, int64_t cnt, std::string me, AlSym bad_sym) {
-  if (cnt <= int64_t{0}) {
-    return std::pair<AlSym, XalStrlist>{al_sym("ok"), lines};
-  } else if (al_is_null(lines)) {
-    return std::pair<AlSym, XalStrlist>{al_sym("fallback"), nullptr};
-  } else {
-    const auto rec = xal_parse_pf_stat(al_head(lines));
-    if (al_is_null(rec)) {
-      return std::pair<AlSym, XalStrlist>{al_sym("fallback"), nullptr};
-    } else if ((!(al_equal(al_at_c<5>(rec), "directory"))) ||
-      ((!(al_equal(al_at_c<0>(rec), me))) && (!(al_equal(al_at_c<0>(rec), "0"))))) {
-      return std::pair<AlSym, XalStrlist>{bad_sym, nullptr};
-    } else if (((al_at_c<2>(rec) & int64_t{18}) == int64_t{0}) ||
-      (!((al_at_c<2>(rec) & int64_t{512}) == int64_t{0}))) {
-      return xal_pf_check_ancs(al_tail(lines), al_fx_sub(cnt, int64_t{1}), me, bad_sym);
-    } else {
-      return std::pair<AlSym, XalStrlist>{al_sym("fallback"), nullptr};
-    }
-  }
-}
-
-/// Validate all remaining cache-entry stat lines (regular file, owned by `me`, non-group/world-writable, nlink == 1).
-// local
-[[nodiscard]] AlSym xal_pf_check_entries(XalStrlist lines, std::string me) {
-  if (al_is_null(lines)) {
-    return al_sym("ok");
-  } else {
-    const auto rec = xal_parse_pf_stat(al_head(lines));
-    if (al_is_null(rec)) {
-      return al_sym("fallback");
-    } else if (al_equal(al_at_c<0>(rec), me) &&
-      ((al_at_c<2>(rec) & int64_t{18}) == int64_t{0}) &&
-      al_equal(al_at_c<3>(rec), "1") &&
-      xal_pf_reg_ftype_p(al_at_c<5>(rec))) {
-      return xal_pf_check_entries(al_tail(lines), me);
-    } else {
-      return al_sym("bad-cache");
-    }
-  }
-}
-
-/// Validate parsed stat lines for the zero-shell Linux preflight and return `(values status cdir kf sec sinfo comp-sfp)`.
-// local
-// effects: (!fs-ro !exec !try)
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_preflight_linux_verify(std::string cdir_r, std::string kf_r, std::string od_r, std::string me, bool has_c, int64_t nc, int64_t nk, int64_t no, XalStrlist lines) {
-  const auto r_cd = xal_parse_pf_stat(al_nth(int64_t{0}, lines));
-  const auto r_kd = xal_parse_pf_stat(al_nth(int64_t{1}, lines));
-  const auto r_kf = xal_parse_pf_stat(al_nth(int64_t{2}, lines));
-  const auto r_od = xal_parse_pf_stat(al_nth(int64_t{3}, lines));
-  const auto rem0 = al_tail(al_tail(al_tail(al_tail(lines))));
-  const auto r_cp = al_if(has_c, [&]() { return xal_parse_pf_stat(al_head(rem0)); }, [&]() { return nullptr; });
-  const auto rem1 = al_if(has_c, [&]() { return al_tail(rem0); }, [&]() { return rem0; });
-  if (al_is_null(r_cd) || al_is_null(r_kd) || al_is_null(r_kf) || al_is_null(r_od)) {
-    return std::make_tuple(al_sym("fallback"), nullptr, nullptr, nullptr, nullptr, nullptr);
-  } else if (!(al_equal(al_at_c<5>(r_cd), "directory") &&
-    al_equal(al_at_c<0>(r_cd), me) &&
-    (al_equal(al_at_c<1>(r_cd), "700") || al_equal(al_at_c<1>(r_cd), "2700")))) {
-    return std::make_tuple(al_sym("bad-cache"), nullptr, nullptr, nullptr, nullptr, nullptr);
-  } else if (!(al_equal(al_at_c<5>(r_kd), "directory") &&
-    al_equal(al_at_c<0>(r_kd), me) &&
-    ((al_at_c<2>(r_kd) & int64_t{18}) == int64_t{0}))) {
-    return std::make_tuple(al_sym("bad-key"), nullptr, nullptr, nullptr, nullptr, nullptr);
-  } else if (!(al_equal(al_at_c<0>(r_kf), me) &&
-    ((al_at_c<2>(r_kf) & int64_t{63}) == int64_t{0}) &&
-    al_equal(al_at_c<3>(r_kf), "1") &&
-    xal_pf_reg_ftype_p(al_at_c<5>(r_kf)))) {
-    return std::make_tuple(al_sym("bad-key"), nullptr, nullptr, nullptr, nullptr, nullptr);
-  } else if (!(al_equal(al_at_c<5>(r_od), "directory"))) {
-    return std::make_tuple(al_sym("bad-out"), nullptr, nullptr, nullptr, nullptr, nullptr);
-  } else {
-    const auto ac = xal_pf_check_ancs(rem1, nc, me, al_sym("bad-cache"));
-    const auto ak = al_if(al_eq(al_head(ac), al_sym("ok")), [&]() { return xal_pf_check_ancs(al_tail(ac), nk, me, al_sym("bad-key")); }, [&]() { return ac; });
-    const auto ao = al_if(al_eq(al_head(ak), al_sym("ok")), [&]() { return xal_pf_check_ancs(al_tail(ak), no, me, al_sym("bad-out")); }, [&]() { return ak; });
-    const auto ae = al_if(al_eq(al_head(ao), al_sym("ok")), [&]() { return xal_pf_check_entries(al_tail(ao), me); }, [&]() { return al_head(ao); });
-    if (!(al_eq(ae, al_sym("ok")))) {
-      return std::make_tuple(ae, nullptr, nullptr, nullptr, nullptr, nullptr);
-    } else {
-      const auto raw_sec = xal_read_input(kf_r);
-      const auto sec = al_if(al_truthy(raw_sec), [&]() { return xal_trim_trail_lf(raw_sec, al_len(raw_sec)); }, [&]() { return nullptr; });
-      const auto comp_sfp = al_if((al_truthy(r_cp) && xal_pf_reg_ftype_p(al_at_c<5>(r_cp))), [&]() { return al_at_c<4>(r_cp); }, [&]() { return nullptr; });
-      if (al_is_null(sec) || (al_len(sec) < int64_t{32})) {
-        return std::make_tuple(al_sym("bad-key"), nullptr, nullptr, nullptr, nullptr, nullptr);
-      } else if (al_equal(al_at_c<0>(r_od), me) && ((al_at_c<2>(r_od) & int64_t{18}) == int64_t{0})) {
-        return std::make_tuple(al_sym("ok"), cdir_r, kf_r, sec, std::vector<AlVal>{al_sym("priv"), od_r, ""}, comp_sfp);
-      } else {
-        const auto mk = al_sys_exec(al_list("/usr/bin/mktemp", "-d", "--", al_cat(od_r, "/.alien-xao.XXXXXXXX")), "");
-        if ((al_head(mk) == int64_t{0}) && (al_len(al_head(al_tail(mk))) > int64_t{1})) {
-          return std::make_tuple(al_sym("ok"), cdir_r, kf_r, sec, std::vector<AlVal>{
-            al_sym("stage"),
-            xal_trim_trail_lf(al_head(al_tail(mk)), al_len(al_head(al_tail(mk)))),
-          }, comp_sfp);
-        } else {
-          return std::make_tuple(al_sym("bad-out"), nullptr, nullptr, nullptr, nullptr, nullptr);
-        }
-      }
-    }
-  }
-}
-
-/// Zero-shell Linux fast-path preflight using one direct `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
-/// Returns `(values status private-dir key-path secret stage-info comp-sfp)`.
-// local
-// effects: (!fs-ro !exec !try)
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_preflight_linux_fast([[maybe_unused]] std::string cdir_clean, std::string cdir_r, std::string raw_kd, std::string kdir_r, std::string kf_r, std::string od_r, AlVal comp_r, std::string me) {
-  const auto rd = al_try([=]() -> AlVal {
-    return sys_readdir(cdir_r);
-  });
-  const auto bad_pfx = ((!al_is_null(xal_path_symlink_hit(cdir_r))) ||
-    (!al_is_null(xal_path_symlink_hit(raw_kd))) ||
-    (!al_is_null(xal_path_symlink_hit(kdir_r))));
-  if (al_truthy(bad_pfx) || (!(al_eq(al_at_c<0>(rd), al_sym("ok"))))) {
-    return std::make_tuple(al_sym("fallback"), nullptr, nullptr, nullptr, nullptr, nullptr);
-  } else {
-    const auto ents = al_at_c<1>(rd);
-    const auto [need_tmp, need_old] = xal_scan_reap_needs_loop(ents, nullptr, nullptr);
-    if (al_truthy(need_tmp) || al_truthy(need_old)) {
-      return std::make_tuple(al_sym("fallback"), nullptr, nullptr, nullptr, nullptr, nullptr);
-    } else {
-      const auto anc_c = xal_ancestors_list(cdir_r, nullptr);
-      const auto anc_k = xal_ancestors_list(kdir_r, nullptr);
-      const auto anc_o = xal_ancestors_list(od_r, nullptr);
-      const auto epaths = xal_join_dir_entries(cdir_r, ents, nullptr);
-      const auto has_c = (al_is_str(comp_r) && (al_len(comp_r) > int64_t{0}));
-      const auto core = al_if(al_truthy(has_c), [&]() { return al_list(cdir_r, kdir_r, kf_r, od_r, comp_r); }, [&]() { return al_list(cdir_r, kdir_r, kf_r, od_r); });
-      const auto all_p = al_append(core, al_append(anc_c, al_append(anc_k, al_append(anc_o, epaths))));
-      const auto lines = xal_stat_linux_batched(all_p, nullptr);
-      if (al_is_null(lines)) {
-        return std::make_tuple(al_sym("fallback"), nullptr, nullptr, nullptr, nullptr, nullptr);
-      } else {
-        return xal_preflight_linux_verify(
-          cdir_r,
-          kf_r,
-          od_r,
-          me,
-          al_truthy(has_c),
-          xal_list_len(anc_c),
-          xal_list_len(anc_k),
-          xal_list_len(anc_o),
-          lines
-        );
-      }
-    }
-  }
-}
-
-/// Combined fast-path preflight verifying cache-dir, key-file, cache entries, out-dir ancestors, and optional compiler stat fp.
-/// Uses direct zero-shell `/usr/bin/stat` on Linux and falls back to the portable POSIX shell script on macOS/reap/UPG cases.
-// local
-// effects: (!fs-ro !exec !try)
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_preflight_build_ex(auto cache_dir, auto out_elf, auto comp_r) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal> xal_preflight_build(auto cache_dir, auto out_elf) {
   if (al_is_null(cache_dir) ||
     (al_len(cache_dir) == int64_t{0}) ||
     al_truthy(xal_has_bad_ctrl_p(cache_dir)) ||
     (!al_is_null(xal_path_symlink_hit(cache_dir)))) {
-    return std::make_tuple(al_sym("bad-cache"), nullptr, nullptr, nullptr, nullptr, nullptr);
+    return std::make_tuple(al_sym("bad-cache"), nullptr, nullptr, nullptr, nullptr);
   } else {
     const auto env_buf = xal_read_proc_env();
     const auto cdir_clean = xal_strip_trail_slashes(cache_dir);
     const auto cdir_lst = xal_lstat_or_err(cdir_clean);
     if (al_is_null(env_buf)) {
-      return std::make_tuple(al_sym("fallback"), nullptr, nullptr, nullptr, nullptr, nullptr);
+      return std::make_tuple(al_sym("fallback"), nullptr, nullptr, nullptr, nullptr);
     } else if (al_eq(cdir_lst, al_sym("err")) ||
       (al_truthy(cdir_lst) && ((al_nth(int64_t{2}, cdir_lst) & int64_t{61440}) == int64_t{40960}))) {
-      return std::make_tuple(al_sym("bad-cache"), nullptr, nullptr, nullptr, nullptr, nullptr);
+      return std::make_tuple(al_sym("bad-cache"), nullptr, nullptr, nullptr, nullptr);
     } else {
       const auto [raw_kf, _exp_kf] = xal_default_key_from_env(env_buf);
       const auto raw_kd = al_if((al_truthy(raw_kf) && (al_len(raw_kf) > int64_t{1}) && (al_at_c<0>(raw_kf) == int64_t{47})), [&]() { return xal_strip_trail_slashes(xal_path_dirname(raw_kf)); }, [&]() { return nullptr; });
@@ -982,7 +651,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
       const auto od_r = xal_realpath_missing(raw_od);
       const auto od_st = al_if(al_truthy(od_r), [&]() { return xal_stat_quiet(od_r); }, [&]() { return nullptr; });
       if (al_truthy(kd_sym)) {
-        return std::make_tuple(al_sym("bad-key"), nullptr, nullptr, nullptr, nullptr, nullptr);
+        return std::make_tuple(al_sym("bad-key"), nullptr, nullptr, nullptr, nullptr);
       } else if (al_is_null(cdir_r) ||
         al_is_null(kdir_r) ||
         al_is_null(kf_r) ||
@@ -991,62 +660,37 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         al_is_null(od_r) ||
         al_is_null(od_st) ||
         (!(al_truthy(al_nth(int64_t{3}, od_st))))) {
-        return std::make_tuple(al_sym("fallback"), nullptr, nullptr, nullptr, nullptr, nullptr);
+        return std::make_tuple(al_sym("fallback"), nullptr, nullptr, nullptr, nullptr);
       } else {
-        const auto me = xal_read_proc_euid();
-        if (al_is_str(me)) {
-          const auto [lst, ldir, lkp, lsec, lsinfo, lcfp] = xal_preflight_linux_fast(cdir_clean, cdir_r, raw_kd, kdir_r, kf_r, od_r, comp_r, me);
-          if (!(al_eq(lst, al_sym("fallback")))) {
-            return std::make_tuple(lst, ldir, lkp, lsec, lsinfo, lcfp);
-          } else {
-            return xal_preflight_build_sh(cdir_clean, cdir_r, raw_kd, kdir_r, kf_r, od_r);
-          }
+        const auto [need_tmp, need_old] = xal_cache_reap_needs(cdir_r);
+        const auto script = al_cat("set -eu; umask 077; LC_ALL=C; export LC_ALL; ", "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; ", xal_bsd_host_script(), xal_chk_pfx_script(), xal_sh_me_script(), xal_pgsafe_defs_script(), "chk_pfx \"$rc\" && { [ \"$rc\" = \"$cdir\" ] || chk_pfx \"$cdir\"; } || exit 11; ", "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; ", "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; ", "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; ", "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; ", "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_e=0; _over=0; ", "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do ", "case \"${_e##*/}\" in '*'|'.[!.]*'|'..?*') [ -e \"$_e\" ] || [ -L \"$_e\" ] || continue;; esac; ", "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then exit 10; fi; ", "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; ", "chk_anc() { [ \"$_f\" = directory ] || exit $2; ", "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; ", "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; ", "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; ", "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; ", "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && { [ \"$_a\" = 700 ] || [ \"$_a\" = 2700 ]; } || exit 11; ", "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; ", "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; ", "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; ", "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; ", "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; ", "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; ", "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 11; fi; ", "shift; done; unset IFS; set +f; ", "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; ", "directory=$cdir; ", al_if(al_truthy(need_tmp), [&]() { return xal_reap_stale_tmps_script(); }, [&]() { return ""; }), al_if(al_truthy(need_old), [&]() { return xal_reap_old_format_script(); }, [&]() { return ""; }), "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then ", "printf 'P%s' \"$odir\"; ", "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi");
+        const auto res = al_sys_exec(al_list("/bin/sh", "-c", script, "_", cdir_clean, cdir_r, raw_kd, kdir_r, kf_r, od_r), "");
+        const auto rc = al_head(res);
+        const auto out = al_head(al_tail(res));
+        if (rc == int64_t{11}) {
+          return std::make_tuple(al_sym("bad-cache"), nullptr, nullptr, nullptr, nullptr);
+        } else if (rc == int64_t{12}) {
+          return std::make_tuple(al_sym("bad-key"), nullptr, nullptr, nullptr, nullptr);
+        } else if (rc == int64_t{13}) {
+          return std::make_tuple(al_sym("bad-out"), nullptr, nullptr, nullptr, nullptr);
+        } else if ((!(rc == int64_t{0})) || (al_len(out) < int64_t{2})) {
+          return std::make_tuple(al_sym("fallback"), nullptr, nullptr, nullptr, nullptr);
         } else {
-          return xal_preflight_build_sh(cdir_clean, cdir_r, raw_kd, kdir_r, kf_r, od_r);
+          const auto raw_sec = xal_read_input(kf_r);
+          const auto sec = al_if(al_truthy(raw_sec), [&]() { return xal_trim_trail_lf(raw_sec, al_len(raw_sec)); }, [&]() { return nullptr; });
+          const auto tag = al_at_c<0>(out);
+          const auto spath = al_sub(out, int64_t{1}, al_len(out));
+          const auto sinfo = al_if((tag == int64_t{80}), [&]() { return std::vector<AlVal>{al_sym("priv"), spath, ""}; }, [&]() { return std::vector<AlVal>{al_sym("stage"), spath}; });
+          if (al_is_null(sec) || (al_len(sec) < int64_t{32})) {
+            (void)(xal_cleanup_stage_info(sinfo));
+            return std::make_tuple(al_sym("bad-key"), nullptr, nullptr, nullptr, nullptr);
+          } else {
+            return std::make_tuple(al_sym("ok"), cdir_r, kf_r, sec, sinfo);
+          }
         }
       }
     }
   }
-}
-
-/// Single-shell portable preflight fallback (used on macOS/BSD, UPG ancestors, reaping, or concurrent stat races).
-// local
-// effects: (!fs-ro !exec !try)
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal, AlVal> xal_preflight_build_sh(std::string cdir_clean, std::string cdir_r, std::string raw_kd, std::string kdir_r, std::string kf_r, std::string od_r) {
-  const auto [need_tmp, need_old] = xal_cache_reap_needs(cdir_r);
-  const auto script = al_cat("set -eu; umask 077; LC_ALL=C; export LC_ALL; ", "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; ", xal_bsd_host_script(), xal_chk_pfx_script(), xal_sh_me_script(), xal_pgsafe_defs_script(), "chk_pfx \"$rc\" && { [ \"$rc\" = \"$cdir\" ] || chk_pfx \"$cdir\"; } || exit 11; ", "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; ", "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; ", "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; ", "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; ", "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_e=0; _over=0; ", "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do ", "case \"${_e##*/}\" in '*'|'.[!.]*'|'..?*') [ -e \"$_e\" ] || [ -L \"$_e\" ] || continue;; esac; ", "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then exit 10; fi; ", "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; ", "chk_anc() { [ \"$_f\" = directory ] || exit $2; ", "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; ", "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; ", "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; ", "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; ", "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && { [ \"$_a\" = 700 ] || [ \"$_a\" = 2700 ]; } || exit 11; ", "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; ", "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; ", "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; ", "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; ", "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; ", "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; ", "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 11; fi; ", "shift; done; unset IFS; set +f; ", "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; ", "directory=$cdir; ", al_if(al_truthy(need_tmp), [&]() { return xal_reap_stale_tmps_script(); }, [&]() { return ""; }), al_if(al_truthy(need_old), [&]() { return xal_reap_old_format_script(); }, [&]() { return ""; }), "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then ", "printf 'P%s' \"$odir\"; ", "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi");
-  const auto res = al_sys_exec(al_list("/bin/sh", "-c", script, "_", cdir_clean, cdir_r, raw_kd, kdir_r, kf_r, od_r), "");
-  const auto rc = al_head(res);
-  const auto out = al_head(al_tail(res));
-  if (rc == int64_t{11}) {
-    return std::make_tuple(al_sym("bad-cache"), nullptr, nullptr, nullptr, nullptr, nullptr);
-  } else if (rc == int64_t{12}) {
-    return std::make_tuple(al_sym("bad-key"), nullptr, nullptr, nullptr, nullptr, nullptr);
-  } else if (rc == int64_t{13}) {
-    return std::make_tuple(al_sym("bad-out"), nullptr, nullptr, nullptr, nullptr, nullptr);
-  } else if ((!(rc == int64_t{0})) || (al_len(out) < int64_t{2})) {
-    return std::make_tuple(al_sym("fallback"), nullptr, nullptr, nullptr, nullptr, nullptr);
-  } else {
-    const auto raw_sec = xal_read_input(kf_r);
-    const auto sec = al_if(al_truthy(raw_sec), [&]() { return xal_trim_trail_lf(raw_sec, al_len(raw_sec)); }, [&]() { return nullptr; });
-    const auto tag = al_at_c<0>(out);
-    const auto spath = al_sub(out, int64_t{1}, al_len(out));
-    const auto sinfo = al_if((tag == int64_t{80}), [&]() { return std::vector<AlVal>{al_sym("priv"), spath, ""}; }, [&]() { return std::vector<AlVal>{al_sym("stage"), spath}; });
-    if (al_is_null(sec) || (al_len(sec) < int64_t{32})) {
-      (void)(xal_cleanup_stage_info(sinfo));
-      return std::make_tuple(al_sym("bad-key"), nullptr, nullptr, nullptr, nullptr, nullptr);
-    } else {
-      return std::make_tuple(al_sym("ok"), cdir_r, kf_r, sec, sinfo, nullptr);
-    }
-  }
-}
-
-/// Single-shell/native combined fast-path preflight verifying cache-dir, key-file, cache entries, and out-dir ancestors.
-/// Returns (values status private-dir key-path secret stage-info) where status is 'ok, 'fallback, 'bad-cache, 'bad-key, or 'bad-out.
-// effects: (!fs-ro !exec !try)
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal, AlVal> xal_preflight_build(auto cache_dir, auto out_elf) {
-  const auto [st, dir, kp, sec, sinfo, _cfp] = xal_preflight_build_ex(cache_dir, out_elf, nullptr);
-  return std::make_tuple(st, dir, kp, sec, sinfo);
 }
 
 /// Diagnose a --cache-dir that exists but cannot be searched, or that sits below a directory that cannot be searched,
@@ -1180,79 +824,10 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }(), al_append(al_if(al_truthy(lse), [&]() { return al_list(lse); }, [&]() { return nullptr; }), al_if(al_truthy(dp), [&]() { return al_list(dp); }, [&]() { return nullptr; }))))));
 }
 
-/// Derive the exact compiler cache key directly from a 32-byte raw SHA-256 digest (identical to `xal-compiler-cache-key-tc`).
-// local
-[[nodiscard]] std::string xal_compiler_cache_key_sha(std::string target, std::string tc_mode, std::string raw_sha) {
-  if (al_is_null(tc_mode) || al_equal(tc_mode, "")) {
-    return xal_hash16_multi(al_list(xal_cache_format_ver(), target, raw_sha));
-  } else {
-    return xal_hash16_multi(al_list(xal_cache_format_ver(), target, al_cat("tc:", tc_mode), raw_sha));
-  }
-}
-
-/// Query one Linux path's `dev:ino:size:mtime_ns:ctime_ns:mode_hex` stat fingerprint via direct `/usr/bin/stat`, or nil.
-// local
-// effects: (!fs-ro !exec !try)
-[[nodiscard]] AlVal xal_stat_fp_one(std::string path) {
-  const auto ex = al_sys_exec(al_list("/usr/bin/stat", "-c", "%d:%i:%s:%y:%z:%f", "--", path), "");
-  if (al_head(ex) == int64_t{0}) {
-    const auto out = al_head(al_tail(ex));
-    const auto s = xal_trim_trail_lf(out, al_len(out));
-    if (al_len(s) > int64_t{0}) {
-      return s;
-    } else {
-      return nullptr;
-    }
-  } else {
-    return nullptr;
-  }
-}
-
-/// Resolve the compiler's 32-byte raw SHA-256 digest via an HMAC-authenticated sidecar keyed by `(canon-path, stat-fp)`
-/// to avoid re-reading and hashing the 32 MiB compiler binary on warm links; returns `(values raw-sha bytes-or-nil err)`.
-// local
-// effects: (!io !fs !try)
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_resolve_comp_sha(std::string cache_dir, std::string secret, std::string compiler_bin, AlVal comp_r, AlVal comp_sfp) {
-  const auto comp_st0 = al_if(al_is_str(comp_r), [&]() { return xal_stat_quiet(comp_r); }, [&]() { return nullptr; });
-  const auto can_fp = (al_is_str(comp_r) && al_is_str(comp_sfp) && (!al_is_null(comp_st0)));
-  const auto fp_path = [&]() -> AlVal {
-    if (al_truthy(can_fp)) {
-      return xal_path_join(
-        cache_dir,
-        al_cat("_compfp_", xal_hash16_multi(al_list("comp-fp-v1", comp_r, comp_sfp)), ".fp")
-      );
-    } else {
-      return nullptr;
-    }
-  }();
-  const auto hit = al_if(al_truthy(fp_path), [&]() { return xal_read_authentic(secret, fp_path); }, [&]() { return nullptr; });
-  if (al_is_str(hit) &&
-    (al_len(hit) == int64_t{32}) &&
-    al_equal(comp_st0, xal_stat_quiet(comp_r))) {
-    return std::make_tuple(hit, nullptr, nullptr);
-  } else {
-    const auto bytes = xal_read_input(compiler_bin);
-    if (al_is_null(bytes)) {
-      return std::make_tuple(nullptr, nullptr, al_cat("Cannot read native compiler: ", compiler_bin));
-    } else {
-      const auto raw_sha = al_sha256(bytes);
-      if (al_truthy(fp_path) && al_equal(comp_st0, xal_stat_quiet(comp_r))) {
-        [[maybe_unused]] const auto _w = al_try([=]() -> AlVal {
-          return xal_atomic_write_auth(secret, raw_sha, fp_path, int64_t{384}, "cfp");
-        });
-        (void)(nullptr);
-      }
-      return std::make_tuple(raw_sha, bytes, nullptr);
-    }
-  }
-}
-
 /// Cache key for `_runtime_acr_<sha>.xao2`: keyed per compiler binary and target so one ACR runtime serves all modes.
-[[nodiscard]] std::string xal_rt_acr_key(std::string target, std::string comp_key, auto comp_bytes_or_sha) {
-  if (al_is_str(comp_bytes_or_sha) && (al_len(comp_bytes_or_sha) == int64_t{32})) {
-    return xal_hash16_multi(al_list(xal_cache_format_ver(), target, "acr-rt1", comp_bytes_or_sha));
-  } else if (al_is_str(comp_bytes_or_sha)) {
-    return xal_hash16_multi(al_list(xal_cache_format_ver(), target, "acr-rt1", al_sha256(comp_bytes_or_sha)));
+[[nodiscard]] std::string xal_rt_acr_key(std::string target, std::string comp_key, auto comp_bytes) {
+  if (al_is_str(comp_bytes)) {
+    return xal_hash16_multi(al_list(xal_cache_format_ver(), target, "acr-rt1", al_sha256(comp_bytes)));
   } else {
     return comp_key;
   }
@@ -1277,16 +852,8 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   } else if (al_truthy(cacc)) {
     return std::make_tuple(nullptr, cacc);
   } else {
-    const auto comp_st = xal_stat_quiet(compiler_bin);
-    const auto comp_reg = al_and(
-      comp_st,
-      [&]() -> AlVal {
-        return ((!(al_truthy(al_nth(int64_t{3}, comp_st)))) &&
-          ((al_nth(int64_t{2}, comp_st) & int64_t{61440}) == int64_t{32768}));
-      }
-    );
-    const auto comp_r = al_if(al_truthy(comp_reg), [&]() { return xal_realpath_missing(compiler_bin); }, [&]() { return nullptr; });
-    if (!al_truthy(comp_reg)) {
+    const auto bytes = xal_read_input(compiler_bin);
+    if (al_is_null(bytes)) {
       return std::make_tuple(nullptr, al_cat("Cannot read native compiler: ", compiler_bin));
     } else {
       const auto pre_plan = xal_path_join(cache_dir, xal_plan_file_name_for(ntgt));
@@ -1311,7 +878,14 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         } else if (al_truthy(ialias)) {
           return std::make_tuple(nullptr, al_cat("XAO output aliases a build input: ", ialias));
         } else {
-          const auto [pstat, pdir, kp, sec, sinfo, comp_sfp] = xal_preflight_build_ex(cache_dir, out_elf, comp_r);
+          const auto [pstat, pdir, kp, sec, sinfo, pre_key] = xal_preflight_and_key(
+            al_narrow<std::string>(cache_dir),
+            al_narrow<std::string>(out_elf),
+            ntgt,
+            tcm,
+            bytes,
+            al_head(wb_pair)
+          );
           if (al_eq(pstat, al_sym("bad-cache"))) {
             return std::make_tuple(nullptr, "XAO cache must be a private, user-owned directory containing regular cache files");
           } else if (al_eq(pstat, al_sym("bad-key"))) {
@@ -1319,18 +893,37 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
           } else if (al_eq(pstat, al_sym("bad-out"))) {
             return std::make_tuple(nullptr, "Cannot stage XAO output under an untrusted or inaccessible directory");
           } else if (al_eq(pstat, al_sym("ok"))) {
-            const auto [raw_sha, bytes, rerr] = xal_resolve_comp_sha(pdir, sec, al_narrow<std::string>(compiler_bin), comp_r, comp_sfp);
-            if (al_truthy(rerr)) {
-              return xal_fail_staged(sinfo, rerr);
+            const auto key = al_or(pre_key, [&]() -> AlVal { return xal_compiler_cache_key_tc(ntgt, tcm, bytes); });
+            const auto sdir = al_if((al_truthy(sinfo) && al_eq(al_at_c<0>(sinfo), al_sym("stage"))), [&]() { return al_at_c<1>(sinfo); }, [&]() { return nullptr; });
+            return xal_build_manifest_private(
+              al_narrow<std::string>(manifest_path),
+              al_narrow<std::string>(out_elf),
+              std::vector<AlVal>{
+                nullptr,
+                key,
+                compiler_bin,
+                sec,
+                ntgt,
+                kp,
+                sdir,
+                bytes,
+                sinfo,
+                upaths,
+                tcm,
+              },
+              pdir,
+              al_narrow<XalIntpair>(wb_pair)
+            );
+          } else {
+            const auto private_dir = xal_prepare_cache_dir(cache_dir);
+            if (al_is_null(private_dir)) {
+              return std::make_tuple(nullptr, "XAO cache must be a private, user-owned directory containing regular cache files");
             } else {
-              const auto key = xal_compiler_cache_key_sha(ntgt, tcm, raw_sha);
-              const auto sdir = al_if((al_truthy(sinfo) && al_eq(al_at_c<0>(sinfo), al_sym("stage"))), [&]() { return al_at_c<1>(sinfo); }, [&]() { return nullptr; });
-              const auto need_bytes = ((!(al_equal(ntgt, "x86_64-linux") || al_equal(ntgt, "aarch64-linux"))) ||
-                xal_dbg_mode_p(tcm));
-              const auto eff_bytes = al_if((al_truthy(need_bytes) && al_is_null(bytes)), [&]() { return xal_read_input(compiler_bin); }, [&]() { return bytes; });
-              if (al_truthy(need_bytes) && al_is_null(eff_bytes)) {
-                return xal_fail_staged(sinfo, al_cat("Cannot read native compiler: ", compiler_bin));
+              const auto [secret, key_path, serr] = xal_resolve_cache_secret_with_path();
+              if (al_truthy(serr)) {
+                return std::make_tuple(nullptr, serr);
               } else {
+                const auto key = al_or(pre_key, [&]() -> AlVal { return xal_compiler_cache_key_tc(ntgt, tcm, bytes); });
                 return xal_build_manifest_private(
                   al_narrow<std::string>(manifest_path),
                   al_narrow<std::string>(out_elf),
@@ -1338,57 +931,18 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
                     nullptr,
                     key,
                     compiler_bin,
-                    sec,
+                    secret,
                     ntgt,
-                    kp,
-                    sdir,
-                    eff_bytes,
-                    sinfo,
+                    key_path,
+                    nullptr,
+                    bytes,
+                    nullptr,
                     upaths,
                     tcm,
-                    raw_sha,
                   },
-                  pdir,
+                  private_dir,
                   al_narrow<XalIntpair>(wb_pair)
                 );
-              }
-            }
-          } else {
-            const auto bytes = xal_read_input(compiler_bin);
-            if (al_is_null(bytes)) {
-              return std::make_tuple(nullptr, al_cat("Cannot read native compiler: ", compiler_bin));
-            } else {
-              const auto private_dir = xal_prepare_cache_dir(cache_dir);
-              if (al_is_null(private_dir)) {
-                return std::make_tuple(nullptr, "XAO cache must be a private, user-owned directory containing regular cache files");
-              } else {
-                const auto [secret, key_path, serr] = xal_resolve_cache_secret_with_path();
-                if (al_truthy(serr)) {
-                  return std::make_tuple(nullptr, serr);
-                } else {
-                  const auto raw_sha = al_sha256(bytes);
-                  const auto key = xal_compiler_cache_key_sha(ntgt, tcm, raw_sha);
-                  return xal_build_manifest_private(
-                    al_narrow<std::string>(manifest_path),
-                    al_narrow<std::string>(out_elf),
-                    std::vector<AlVal>{
-                      nullptr,
-                      key,
-                      compiler_bin,
-                      secret,
-                      ntgt,
-                      key_path,
-                      nullptr,
-                      bytes,
-                      nullptr,
-                      upaths,
-                      tcm,
-                      raw_sha,
-                    },
-                    private_dir,
-                    al_narrow<XalIntpair>(wb_pair)
-                  );
-                }
               }
             }
           }
@@ -1869,60 +1423,9 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Verify or materialize `_compiler_<comp-key>.bin` using an HMAC-authenticated stat sidecar so incremental builds
-/// skip re-reading and byte-comparing 65 MiB of compiler+snapshot bytes on every miss.
-// local
-// effects: (!io !fs !exec !try)
-[[nodiscard]] std::tuple<AlVal, AlVal> xal_ensure_cached_compiler_snap_fast(auto cache_dir, auto secret, auto comp_key, auto compiler_label, auto comp_bytes, auto comp_raw_sha) {
-  const auto snap = xal_path_join(cache_dir, al_cat("_compiler_", comp_key, ".bin"));
-  const auto sfp_path = xal_path_join(cache_dir, al_cat("_compfp_snap_", comp_key, ".fp"));
-  const auto st = xal_lstat_quiet(snap);
-  const auto snap_ok = al_and(
-    st,
-    [&]() -> AlVal {
-      return (((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768}) &&
-        (!((al_nth(int64_t{2}, st) & int64_t{64}) == int64_t{0})));
-    }
-  );
-  const auto auth = al_if((al_truthy(snap_ok) && al_is_str(comp_raw_sha) && (al_len(comp_raw_sha) == int64_t{32})), [&]() { return xal_read_authentic(secret, sfp_path); }, [&]() { return nullptr; });
-  const auto live_sfp = al_if(al_is_str(auth), [&]() { return xal_stat_fp_one(snap); }, [&]() { return nullptr; });
-  if (al_is_str(live_sfp) &&
-    al_equal(auth, al_cat(live_sfp, "\n", comp_raw_sha)) &&
-    al_equal(st, xal_lstat_quiet(snap))) {
-    return std::make_tuple(snap, comp_bytes);
-  } else {
-    const auto bytes = al_or(comp_bytes, [&]() -> AlVal { return xal_read_input(compiler_label); });
-    if (al_is_null(bytes) ||
-      (al_is_str(comp_raw_sha) &&
-        (al_len(comp_raw_sha) == int64_t{32}) &&
-        (!(al_equal(al_sha256(bytes), comp_raw_sha))))) {
-      return std::make_tuple(nullptr, nullptr);
-    } else {
-      const auto s = xal_ensure_cached_compiler_snap(cache_dir, comp_key, bytes);
-      if (al_is_str(s) && al_is_str(comp_raw_sha) && (al_len(comp_raw_sha) == int64_t{32})) {
-        const auto st2 = xal_lstat_quiet(s);
-        const auto sfp2 = xal_stat_fp_one(s);
-        if (al_is_str(sfp2) && al_truthy(st2) && al_equal(st2, xal_lstat_quiet(s))) {
-          [[maybe_unused]] const auto _w = al_try([=]() -> AlVal {
-            return xal_atomic_write_auth(
-              secret,
-              al_cat(sfp2, "\n", comp_raw_sha),
-              sfp_path,
-              int64_t{384},
-              "sfp"
-            );
-          });
-          (void)(nullptr);
-        }
-      }
-      return std::make_tuple(s, bytes);
-    }
-  }
-}
-
 /// Materialize the in-memory compiler bytes into a persistent content-addressed cache snapshot (or staging fallback) on plan miss, then run the build.
 // effects: (!io !fs !exec !actors !try)
-[[nodiscard]] std::tuple<AlVal, AlVal> xal_run_miss_with_compiler(auto user_paths, auto fstats, auto src_map, auto mkey, auto plan_path, auto manifest_path, auto out_elf, auto compiler_bin, auto comp_bytes, auto comp_key, auto compiler_label, auto secret, auto target, auto is_a64, auto cache_dir, auto nw, auto bss_size, auto t_tot0, auto t_scan0, auto stage_info, auto tc_mode, auto comp_raw_sha) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_run_miss_with_compiler(auto user_paths, auto fstats, auto src_map, auto mkey, auto plan_path, auto manifest_path, auto out_elf, auto compiler_bin, auto comp_bytes, auto comp_key, auto compiler_label, auto secret, auto target, auto is_a64, auto cache_dir, auto nw, auto bss_size, auto t_tot0, auto t_scan0, auto stage_info, auto tc_mode) {
   if (!al_is_null(compiler_bin)) {
     return xal_run_miss_build(
       user_paths,
@@ -1933,7 +1436,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
       manifest_path,
       out_elf,
       compiler_bin,
-      al_or(comp_raw_sha, [&]() -> AlVal { return comp_bytes; }),
+      comp_bytes,
       comp_key,
       compiler_label,
       secret,
@@ -1947,17 +1450,10 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
       stage_info,
       tc_mode
     );
-  } else if (al_is_null(comp_bytes) && al_is_null(comp_raw_sha)) {
+  } else if (al_is_null(comp_bytes)) {
     return xal_fail_staged(stage_info, "Cannot write the native compiler snapshot");
   } else {
-    const auto [cached_snap, eff_bytes] = xal_ensure_cached_compiler_snap_fast(
-      cache_dir,
-      secret,
-      comp_key,
-      compiler_label,
-      comp_bytes,
-      comp_raw_sha
-    );
+    const auto cached_snap = xal_ensure_cached_compiler_snap(cache_dir, comp_key, comp_bytes);
     if (al_truthy(cached_snap)) {
       return xal_run_miss_build(
         user_paths,
@@ -1968,7 +1464,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         manifest_path,
         out_elf,
         cached_snap,
-        al_or(comp_raw_sha, [&]() -> AlVal { return eff_bytes; }),
+        comp_bytes,
         comp_key,
         compiler_label,
         secret,
@@ -1983,62 +1479,44 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
         tc_mode
       );
     } else {
-      const auto bytes0 = al_or(eff_bytes, [&]() -> AlVal { return xal_read_input(compiler_label); });
-      const auto bytes = [&]() -> AlVal {
-        if (al_is_str(bytes0) &&
-          al_is_str(comp_raw_sha) &&
-          (al_len(comp_raw_sha) == int64_t{32}) &&
-          (!(al_equal(al_sha256(bytes0), comp_raw_sha)))) {
-          return nullptr;
-        } else {
-          return bytes0;
-        }
-      }();
-      if (al_is_null(bytes)) {
-        return xal_fail_staged(
-          stage_info,
-          "Native compiler changed during the XAO build; rerun alien-link"
-        );
+      const auto [dir, err] = xal_output_staging(out_elf);
+      if (al_truthy(err)) {
+        return xal_fail_staged(stage_info, err);
       } else {
-        const auto [dir, err] = xal_output_staging(out_elf);
-        if (al_truthy(err)) {
-          return xal_fail_staged(stage_info, err);
+        const auto snapshot = xal_path_join(dir, "compiler");
+        const auto written = al_try([=]() -> AlVal {
+          return bytes_write_file(comp_bytes, snapshot, int64_t{448});
+        });
+        if (al_eq(al_at_c<0>(written), al_sym("ok"))) {
+          const auto [stats, build_err] = xal_run_miss_build(
+            user_paths,
+            fstats,
+            src_map,
+            mkey,
+            plan_path,
+            manifest_path,
+            out_elf,
+            snapshot,
+            comp_bytes,
+            comp_key,
+            compiler_label,
+            secret,
+            target,
+            is_a64,
+            cache_dir,
+            nw,
+            bss_size,
+            t_tot0,
+            t_scan0,
+            stage_info,
+            tc_mode
+          );
+          (void)(xal_rm_temp_dir(dir));
+          return std::make_tuple(stats, build_err);
         } else {
-          const auto snapshot = xal_path_join(dir, "compiler");
-          const auto written = al_try([=]() -> AlVal {
-            return bytes_write_file(bytes, snapshot, int64_t{448});
-          });
-          if (al_eq(al_at_c<0>(written), al_sym("ok"))) {
-            const auto [stats, build_err] = xal_run_miss_build(
-              user_paths,
-              fstats,
-              src_map,
-              mkey,
-              plan_path,
-              manifest_path,
-              out_elf,
-              snapshot,
-              al_or(comp_raw_sha, [&]() -> AlVal { return bytes; }),
-              comp_key,
-              compiler_label,
-              secret,
-              target,
-              is_a64,
-              cache_dir,
-              nw,
-              bss_size,
-              t_tot0,
-              t_scan0,
-              stage_info,
-              tc_mode
-            );
-            (void)(xal_rm_temp_dir(dir));
-            return std::make_tuple(stats, build_err);
-          } else {
-            (void)(xal_rm_temp_dir(dir));
-            (void)(xal_cleanup_stage_info(stage_info));
-            return std::make_tuple(nullptr, "Cannot write the native compiler snapshot");
-          }
+          (void)(xal_rm_temp_dir(dir));
+          (void)(xal_cleanup_stage_info(stage_info));
+          return std::make_tuple(nullptr, "Cannot write the native compiler snapshot");
         }
       }
     }
@@ -2062,7 +1540,6 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   const auto stage_info = al_vec_get_or(compiler, int64_t{8}, nullptr);
   const auto pre_upaths = al_vec_get_or(compiler, int64_t{9}, nullptr);
   const auto tc_mode = al_vec_get_or(compiler, int64_t{10}, "");
-  const auto comp_raw_sha = al_vec_get_or(compiler, int64_t{11}, nullptr);
   const auto target = xal_norm_target(al_if((al_is_null(raw_target) || al_equal(raw_target, "")), [&]() { return "x86_64-linux"; }, [&]() { return raw_target; }));
   const auto is_a64 = al_equal(target, "aarch64-linux");
   if (al_is_null(target)) {
@@ -2186,8 +1663,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
               t_tot0,
               t_scan0,
               stage_info,
-              tc_mode,
-              comp_raw_sha
+              tc_mode
             );
           }
         }

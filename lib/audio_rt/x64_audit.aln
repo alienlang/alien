@@ -614,7 +614,7 @@
            (got-p (fn-reloc-syms (or (map-get fmap (cat pfx "_process")) nil) rel-map "Lconst_" nil))
            (got-i (fn-reloc-syms (or (map-get fmap (cat pfx "_process_interleaved")) nil) rel-map "Lconst_" nil))
            (e1 (if (or (equal got-p want-pr)
-                       (and (equal (uniq-order got-p nil) (uniq-order want-pr nil)) (fx<= (len got-p) (len want-pr))))
+                       (and (equal (uniq-order got-p nil) (uniq-order want-pr nil)) (fx= (len got-p) (len want-pr))))
                  e0 (cons "x64_audit: _process Lconst_* relocation binding/order mismatch (possible table swap)" e0)))
            (e2 (if (equal got-p got-i) e1
                  (cons "x64_audit: _process and _process_interleaved Lconst_* relocation sequences diverge" e1))))
@@ -1039,21 +1039,12 @@
           0)
         0)))
 
-  ;; Count total `WireIn` channels across `SKBlock` steps (each bulk-copied via 2 back-edges: YMM + tail).
-  (def- count-blk-in-wires ((sts (list ir/Step)) (sws (list (list sc/Wire))) (acc i64)) -> i64
-    (if (null sts) acc
-      (let ((add (match (ir/step-kind (car sts))
-                   ((ir/SKBlock _) (len (car sws)))
-                   (_ 0))))
-        (count-blk-in-wires (cdr sts) (cdr sws) (fx+ acc add)))))
-
   ;; Compute exact certified upper bound on CFG back-edges in `_process`/`_process_interleaved` from `sc/Program` IR (H5).
   (def- proc-max-back-edges ((p sc/Program) (interleaved bool)) -> i64
     (let* ((k (sc/program-kernel p))
            (sts (ir/kernel-steps k))
            (ci (ir/kernel-chans-in k)) (co (ir/kernel-chans-out k))
            (io-l (if interleaved (fx+ (if (fx> ci 0) 2 0) (if (fx> co 0) 2 0)) (fx+ (fx* 2 ci) (fx* 2 co))))
-           (blk-in-l (fx* 2 (count-blk-in-wires sts (sc/program-step-wires p) 0)))
            (nb (len (sc/program-banks p)))
            (np (len (sc/program-params p)))
            (ir-l (count-prog-step-loops sts (fx> nb 0) 0))
@@ -1062,10 +1053,8 @@
                                (null (sc/program-delays p)) (null (sc/program-banks p)) (fx>= ir-l 1))
                         3 0))
            (cas-extra (if (fx= sfi-extra 0) (cas-extra-back-edges p) 0))
-           (ro-extra (if (and (fx= sfi-extra 0) (fx= cas-extra 0)) (vec/bulk-readout-extra-be p) 0))
-           (base-l (fx+ (fx+ 8 (fx+ sfi-extra (fx+ cas-extra ro-extra)))
-                        (fx+ (if (fx> np 0) 1 0) (fx* nb 24)))))
-      (fx+ blk-in-l (fx+ io-l (fx+ base-l ir-l)))))
+           (base-l (fx+ (fx+ 8 (fx+ sfi-extra cas-extra)) (fx+ (if (fx> np 0) 1 0) (fx* nb 24)))))
+      (fx+ io-l (fx+ base-l ir-l))))
 
   ;; Count IR loops across all steps of `p` (accounting for crossfade warm-up & instance B copies when `has-banks`).
   (def- count-prog-step-loops ((sts (list ir/Step)) (has-banks bool) (acc i64)) -> i64
