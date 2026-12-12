@@ -10,6 +10,7 @@
 ;;; Run: build/alien -O2 --strict-types --lib-dir lib --file tests/db/w13_pager_ceilings_test.aln --run main
 
 (import db.pager :as pg)
+(import db.pager_wb :as wb)
 (import db.pager_mmap :as mm)
 (import db.pager_schema :as ps)
 (import db.types :as dbt)
@@ -583,6 +584,26 @@
              (and (= (car r) 0) (fx>= (string-find out "w13 child ok" 0) 0) (fx= bad 0) (fx= rows 200) (fx= eq0 0)
                   (fx= rc 0)))))))
 
+;; Corrupt APW1 WAL headers or CRC-valid records carrying BigInt (non-fixnum) words must fail closed in stage-scan-gen.
+(def- wb-stage-scan-bigint-reject ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((p1 (cat dir "/bad_nw.wal"))
+         (p2 (cat dir "/bad_rec.wal"))
+         (big-word (cat (bytes-u32 0) (bytes-u32 1073741824)))
+         (h1 (cat (bytes-u32 827806785) (bytes-u32 0) (bytes-u64 1) big-word (bytes-u32 0) (bytes-u32 0)))
+         (_w1 (write-file p1 h1))
+         (fd1 (fd-open p1 0 0))
+         (r1 (if (fx>= fd1 0) (wb/stage-scan-gen fd1 (len h1) 0 0) (cons (i64-vec-make 0 0) (i64-vec-make 0 0))))
+         (_c1 (if (fx>= fd1 0) (fd-close fd1) 0))
+         (pay2 (cat big-word (bytes-u64 1) (bytes-u64 2) (bytes-u64 3) (bytes-u64 4)))
+         (h2-pre (cat (bytes-u32 827806785) (bytes-u32 0) (bytes-u64 1) (bytes-u64 5)))
+         (crc2 (crc32c-str (crc32c-str 0 h2-pre 0 24) pay2 0 (len pay2)))
+         (b2 (cat h2-pre (bytes-u32 crc2) (bytes-u32 0) pay2))
+         (_w2 (write-file p2 b2))
+         (fd2 (fd-open p2 0 0))
+         (r2 (if (fx>= fd2 0) (wb/stage-scan-gen fd2 (len b2) 0 0) (cons (i64-vec-make 0 0) (i64-vec-make 0 0))))
+         (_c2 (if (fx>= fd2 0) (fd-close fd2) 0)))
+    (chk "wb-stage-scan-bigint-reject" (and (fx>= fd1 0) (null r1) (fx>= fd2 0) (null r2)))))
+
 ;; ---------------------------------------------------------------------------
 ;; 7. Driver
 ;; ---------------------------------------------------------------------------
@@ -616,7 +637,8 @@
                       (d (builder-parity dir))
                       (e (and (nowal-crash dir) (nowal-group-crash dir)))
                       (f (and (schema-boundary dir) (schema-type-reject dir)))
-                      (g (and (mins-short-reject dir) (wb-cap-bounds dir) (wb-stage-scan-eio dir))))
+                      (g (and (mins-short-reject dir) (wb-cap-bounds dir) (wb-stage-scan-eio dir)
+                              (wb-stage-scan-bigint-reject dir))))
                  (and a b c d e f g))))
          (_rm (if (fx> (len dir) 0) (sys-exec (list "rm" "-rf" "--" dir) "") nil)))
     (if ok

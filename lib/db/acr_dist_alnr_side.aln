@@ -117,5 +117,6 @@
   (def dan-vec-topk ((v VecSide) (q f32-vec) (k i64)) -> (list (pair i64 f64))
     (let ((idx (vecside-idx v)))
       (if (or (null idx) (fx<= k 0)) nil
-        (dan-sort-hits (slot-hits v (vec/hnsw-search idx q (if (fx< k (vecside-n v)) k (vecside-n v)) (fx+ (vecside-n v) k)) nil)
-          nil k)))))
+        (let* ((n (vecside-n v))
+               (kk (if (fx< k n) k n)))
+          (dan-sort-hits (slot-hits v (vec/hnsw-search idx q kk (fx+ n kk)) nil) nil kk))))))
