@@ -425,13 +425,24 @@
          (_wc (write-file col-src src))
          (ex-cali (xal-as-exec-self (list "--alien-s" "--source" (cat col-src ":add_one") "--out" col-src)))
          (cali-ok (and (not (fx= (nth 0 ex-cali) 0)) (equal (read-file col-src) src)))
+         (ex-cplain (xal-as-exec-self (list "--alien-s" "--source" col-src "--module" "AlienSSelfTest" "--import-prelude"
+                                            "--mmio-model" "trace" "--isa-oracle" "aarch64")))
+         (cplain-ok (fx= (nth 0 ex-cplain) 0))
+         (nr-path (cat col-dir "/no_read.aln"))
+         (_wnr (write-file nr-path src))
+         (_ch0 (sys-exec (list "/bin/chmod" "000" nr-path) ""))
+         (ex-nr (xal-as-exec-self (list "--alien-s" "--file" nr-path)))
+         (_ch6 (sys-exec (list "/bin/chmod" "644" nr-path) ""))
+         (nr-ok (and (not (fx= (nth 0 ex-nr) 0)) (not (xal-str-contains-p (nth 2 ex-nr) "Backtrace"))))
+         (ex-jb (xal-as-exec-self (list "--jobs" "999999999999999999999999999999")))
+         (jb-ok (fx= (nth 0 ex-jb) 2))
          (ex-dir (xal-as-exec-self (list "--file" pure-p "--out" as-dir)))
          (dir-ok (and (not (fx= (nth 0 ex-dir) 0)) (not (xal-str-contains-p (nth 2 ex-dir) "Backtrace"))))
          (ex-dd (xal-as-exec-self (list "--file" pure-p "--" "--bogus")))
          (dd-ok (not (fx= (nth 0 ex-dd) 0)))
          (ok (and gen-ok (fx= (nth 0 ex-ok) 0)
                   (not (fx= (nth 0 ex-bad) 0)) (not (fx= (nth 0 ex-m) 0)) (not (fx= (nth 0 ex-p) 0))
-                  (not (fx= (nth 0 ex-pm) 0)) bl-ok sym-ok ali-ok cali-ok dir-ok dd-ok)))
+                  (not (fx= (nth 0 ex-pm) 0)) bl-ok sym-ok ali-ok cali-ok cplain-ok nr-ok jb-ok dir-ok dd-ok)))
     (xal-st-report "alien-s-cli-check-and-flags" ok
       (if ok
         "real CLI --check match=0, 1-byte tamper!=0, bad --module/--prelude-module rejected"

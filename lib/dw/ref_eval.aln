@@ -9,6 +9,7 @@
     dw-rows->table
     dw-exec-distinct-rows
     dw-exec-setop-rows
+    SetOpWork SoNode SoComb dw-eval-setop-tree
     dw-exec-window-rows
     dw-ref-eval-plan)
 
@@ -273,6 +274,32 @@
       (p/SetIntersect (filter-in-set lrs (build-key-set rrs (make-map)) t (make-map) nil))
       (p/SetExcept (filter-in-set lrs (build-key-set rrs (make-map)) nil (make-map) nil))))
 
+  ;; Explicit-stack frame for O(1)-stack evaluation of arbitrarily deep PlanSetOp trees.
+  (data SetOpWork
+    (SoNode (pl p/DwPlan))
+    (SoComb (op p/DwSetOp)))
+
+  ;; Iteratively evaluate a PlanSetOp tree left-to-right using an explicit work stack (O(1) call stack on Wasm32/native).
+  (def (dw-eval-setop-tree !e) ((work (list SetOpWork)) (vals (list (list (pvec s/DwVal))))
+                                (eval-leaf (fn (p/DwPlan) (res/Result (list (pvec s/DwVal)) s/DwErr) !e)))
+                               -> (res/Result (list (pvec s/DwVal)) s/DwErr) !e
+    (if (null work)
+      (res/Ok (if (null vals) nil (car vals)))
+      (match (car work)
+        ((SoNode pl)
+         (match pl
+           ((p/PlanSetOp op l r)
+            (dw-eval-setop-tree (cons (SoNode l) (cons (SoNode r) (cons (SoComb op) (cdr work)))) vals eval-leaf))
+           (_
+            (match (funcall eval-leaf pl)
+              ((res/Err e) (res/Err e))
+              ((res/Ok rs) (dw-eval-setop-tree (cdr work) (cons rs vals) eval-leaf))))))
+        ((SoComb op)
+         (let* ((rrs (car vals))
+                (lrs (car (cdr vals)))
+                (rest-vals (cdr (cdr vals))))
+           (dw-eval-setop-tree (cdr work) (cons (dw-exec-setop-rows op lrs rrs) rest-vals) eval-leaf))))))
+
   ;; Window evaluation over general row lists (supports multi-col PARTITION BY, ORDER BY, frames, peer ranks, LAG/LEAD).
   (def- row-part-key-lp ((r (pvec s/DwVal)) (pcs (pvec i64)) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n) (bytes-concat (reverse acc))
@@ -499,13 +526,10 @@
        (match (dw-ref-eval-plan cfg tables inp)
          ((res/Err e) (res/Err e))
          ((res/Ok rs) (res/Ok (dw-exec-distinct-rows rs)))))
-      ((p/PlanSetOp op l r)
-       (match (dw-ref-eval-plan cfg tables l)
-         ((res/Err e) (res/Err e))
-         ((res/Ok lrs)
-          (match (dw-ref-eval-plan cfg tables r)
-            ((res/Err e) (res/Err e))
-            ((res/Ok rrs) (res/Ok (dw-exec-setop-rows op lrs rrs)))))))
+      ((p/PlanSetOp _ _ _)
+       (dw-eval-setop-tree (list (SoNode pl)) nil
+                           (lambda ((leaf p/DwPlan)) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+                             (dw-ref-eval-plan cfg tables leaf))))
       ((p/PlanWindow inp specs)
        (match (dw-ref-eval-plan cfg tables inp)
          ((res/Err e) (res/Err e))
