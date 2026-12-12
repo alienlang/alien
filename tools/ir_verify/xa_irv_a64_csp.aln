@@ -1359,6 +1359,12 @@
                   (not (xav-a64-csp-ptr-src-p b (at cx 2) (at cx 6))) (xav-a64-csp-tag0-p b (at cx 6)))
            (xav-a64-csp-gset st d (xav-a64-csp-csel-tok a 'tag0 (at cx 6)))
            (xav-a64-csp-step-mem st ins j cx))))
+      ((csinc csinv)
+       (let ((a (xav-a64-csp-gtok st (xav-i2 ins) nil)) (b (xav-a64-csp-gtok st (xav-i3 ins) nil)))
+         (if (and (pairp b) (eq (car b) 'k) (fixnump (cdr b))
+                  (fx>= (cdr b) -140737488355328) (fx< (cdr b) 140737488355327))
+           (xav-a64-csp-gset st d (xav-a64-csp-csel-tok a (cons 'k (if (eq op 'csinc) (fx+ (cdr b) 1) (fxxor (cdr b) -1))) (at cx 6)))
+           (xav-a64-csp-step-mem st ins j cx))))
       ;; shifted bitwise/add ops: `b << sh` has low 3 bits == 000 whenever `sh >= 3` or `b` is `tag0` (`sh >= 0`);
       ;; fold two constants on `add-r-lsl`/`sub-r-lsl`, else emit `tag0` when `and-r-lsl` or `a` is `tag0`
       ((orr-r-lsl add-r-lsl sub-r-lsl eor-r-lsl and-r-lsl)

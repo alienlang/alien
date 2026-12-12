@@ -2520,6 +2520,22 @@
                (fxor (at st0 10) (fxand (fxshr wm 19) 15)) (at st0 11) ncfxm ncinv
                (fxand pfix (fxxor wm -1)) (xav-a64-gc-orrm-kill (map-keys om) om wm)))))))))
 
+;; Step `csinc`/`csinv` for AArch64 R1-R4 GC-root verification: proves a GC-safe tagged result only when `r2` holds an
+;; exact tracked 48-bit constant whose transformed value (`v2 + 1` or `~v2`) passes `xav-a64-gc-const-tag-p` alongside tagged `r1`.
+(def- xav-a64-gc-step-csop ((op sym) (ins list) (st0 vec)) -> vec
+  (let ((rd (xav-i1 ins)) (r1 (xav-i2 ins)) (r2 (xav-i3 ins)))
+    (if (not (and (fixnump rd) (fixnump r1) (fixnump r2))) st0
+      (let* ((cs (at st0 9))
+             (v2 (cond ((fx= r2 31) 0) ((has cs r2) (get cs r2)) (t nil)))
+             (v2p (if (and (fixnump v2) (fx>= v2 -140737488355328) (fx< v2 140737488355327))
+                    (if (eq op 'csinc) (fx+ v2 1) (fxxor v2 -1)) nil))
+             (r2-tag (and (fixnump v2p) (xav-a64-gc-const-tag-p v2p)))
+             (r2-fx (and (fixnump v2p) (fx= (fxand v2p 7) 0)))
+             (is-tag (and (xav-a64-gc-reg-tag-p r1 (at st0 4)) r2-tag))
+             (is-pf (and (xav-a64-gc-reg-pfix-p r1 (at st0 14)) r2-fx))
+             (is-nfx (and is-tag (or (xav-a64-gc-reg-nfx-p r1 (at st0 5)) (not r2-fx)))))
+        (xav-a64-gc-upd-gpr st0 rd is-tag is-nfx is-pf nil nil 0 -2)))))
+
 ;; Step constant/move/select/immediate GPR updates for AArch64 R1-R4 value-kind verification.
 (def- xav-a64-gc-step-gpr ((ins list) (st0 vec)) -> vec
   (let ((op (car ins)) (rr (at st0 4)) (nfx (at st0 5)) (am (at st0 6)) (cs (at st0 9)) (pfix (at st0 14)) (om (at st0 15)))
@@ -2574,6 +2590,7 @@
          (if (not (and (fixnump rd) (fixnump r1) (fixnump r2))) st0
            (let ((is-pf (and (xav-a64-gc-reg-pfix-p r1 pfix) (xav-a64-gc-reg-pfix-p r2 pfix))))
              (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2)))))
+      ((or (eq op 'csinc) (eq op 'csinv)) (xav-a64-gc-step-csop op ins st0))
       ((eq op 'adr-ldr-x) (if (fixnump (xav-i1 ins)) (xav-a64-gc-upd-gpr st0 (xav-i1 ins) t nil nil nil nil 0 -2) st0))
       ((eq op 'adr-lbl-add)
        (let ((rd (xav-i1 ins)) (off (xav-i3 ins)))
