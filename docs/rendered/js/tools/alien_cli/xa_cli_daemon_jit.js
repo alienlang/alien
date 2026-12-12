@@ -318,45 +318,50 @@ function xacDoDaemon(opts, selfDir, t0) {
       if (((!(dinPath === null)) && (!al_truthy(xacRegularFileP(dinPath))))) {
         return xacErrOpts(opts, "compile-daemon", ("daemon input file not found: " + dinPath), 1n, t0);
       } else {
-        const inStr = ((dinPath === null) ? "" : readFile(dinPath));
-        const r0 = ["--compile-daemon", compiler];
-        const r1 = xacPushOptFlag(r0, "--gc-stats", (opts.get("gc-stats") ?? null));
-        const gcszS = (opts.get("gc-size") ?? null);
-        const r2 = (al_truthy(xacPosUintStr(gcszS)) ? xacPushOptKv(r1, "--gc-size", gcszS) : r1);
-        const r3 = xacPushOptFlag(r2, "--no-typecheck", (opts.get("no-typecheck") ?? null));
-        const r4 = xacPushOptFlag(r3, "--strict-types", (opts.get("strict-types") ?? null));
-        const cmd = reverse(r4);
-        const ex = sysExec(cmd, inStr);
-        const rc = nth(0n, ex);
-        const out = nth(1n, ex);
-        const err = nth(2n, ex);
-        const nrc = xacNormRc(rc);
-        if (al_truthy((opts.get("json") ?? null))) {
-          if ((rc === 0n)) {
-            print(
-              bytesConcat(
-                [
-                  "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
-                  xacJsonStr(out),
-                  ",\"stderr\":",
-                  xacJsonStr(err),
-                  ",\"rc\":0,\"ms\":",
-                  xacFormatMs((sysTimeNs() - t0)),
-                  "}"
-                ]
-              )
-            );
-            return 0n;
-          } else {
-            return xacEmitJsonErr("compile-daemon", xacPickErrMsg(out, err, "compile-daemon failed"), nrc, t0);
-          }
-        } else {
-          xacForwardIo(out, err);
-          if (((dinPath === null) && (rc === 0n) && (al_len(out) === 0n))) {
-            xacWriteStderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n");
-          }
-          return nrc;
-        }
+        return xacLetOkWith(
+          e(xacErrOpts(opts, "compile-daemon", e, 1n, t0)),
+          (inStr(((dinPath === null) ? cons(true, "") : xacTryReadFile(dinPath))))(),
+          (() => {
+            const r0 = ["--compile-daemon", compiler];
+            const r1 = xacPushOptFlag(r0, "--gc-stats", (opts.get("gc-stats") ?? null));
+            const gcszS = (opts.get("gc-size") ?? null);
+            const r2 = (al_truthy(xacPosUintStr(gcszS)) ? xacPushOptKv(r1, "--gc-size", gcszS) : r1);
+            const r3 = xacPushOptFlag(r2, "--no-typecheck", (opts.get("no-typecheck") ?? null));
+            const r4 = xacPushOptFlag(r3, "--strict-types", (opts.get("strict-types") ?? null));
+            const cmd = reverse(r4);
+            const ex = sysExec(cmd, inStr);
+            const rc = nth(0n, ex);
+            const out = nth(1n, ex);
+            const err = nth(2n, ex);
+            const nrc = xacNormRc(rc);
+            if (al_truthy((opts.get("json") ?? null))) {
+              if ((rc === 0n)) {
+                print(
+                  bytesConcat(
+                    [
+                      "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
+                      xacJsonStr(out),
+                      ",\"stderr\":",
+                      xacJsonStr(err),
+                      ",\"rc\":0,\"ms\":",
+                      xacFormatMs((sysTimeNs() - t0)),
+                      "}"
+                    ]
+                  )
+                );
+                return 0n;
+              } else {
+                return xacEmitJsonErr("compile-daemon", xacPickErrMsg(out, err, "compile-daemon failed"), nrc, t0);
+              }
+            } else {
+              xacForwardIo(out, err);
+              if (((dinPath === null) && (rc === 0n) && (al_len(out) === 0n))) {
+                xacWriteStderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n");
+              }
+              return nrc;
+            }
+          })()
+        );
       }
     })()
   );
@@ -1629,21 +1634,13 @@ function xacDoJitSandboxed(opts, selfDir, safeJit, t0) {
   } else {
     return xacLetOkWith(
       e(xacErrOpts(opts, "jit", e, 1n, t0)),
-      argsSrc(xacValidateArgs(argsRaw))(runner(xacJitResolveRunner(opts, selfDir))),
-      (() => {
-        const src = readFile(jitPath);
-        const fargData = ((farg === null) ? null : readFile(farg));
-        const lfargData = ((lfarg === null) ? null : readFile(lfarg));
-        if ((al_len(src) > 1048576n)) {
-          return xacErrOpts(opts, "jit", ("JIT input file exceeds 1048576 byte limit: " + jitPath), 1n, t0);
-        } else if (((!(fargData === null)) && (al_len(fargData) > 1048576n))) {
-          return xacErrOpts(opts, "jit", ("--file-arg exceeds 1048576 byte limit: " + farg), 1n, t0);
-        } else if (((!(lfargData === null)) && (al_len(lfargData) > 1048576n))) {
-          return xacErrOpts(opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " + lfarg), 1n, t0);
-        } else {
-          return xacSjitRunDriver(opts, head(runner), tail(runner), jitPath, [src, argsSrc, fargData, lfargData], fnName, capsStr, maxBytes, maxSteps, timeoutMs, safeJit, t0);
-        }
-      })()
+      argsSrc(xacValidateArgs(argsRaw))(
+        runner(xacJitResolveRunner(opts, selfDir)),
+        src(xacTryReadFile(jitPath)),
+        fargData(((farg === null) ? cons(true, null) : xacTryReadFile(farg))),
+        lfargData(((lfarg === null) ? cons(true, null) : xacTryReadFile(lfarg)))
+      ),
+      ((al_len(src) > 1048576n) ? xacErrOpts(opts, "jit", ("JIT input file exceeds 1048576 byte limit: " + jitPath), 1n, t0) : (((!(fargData === null)) && (al_len(fargData) > 1048576n)) ? xacErrOpts(opts, "jit", ("--file-arg exceeds 1048576 byte limit: " + farg), 1n, t0) : (((!(lfargData === null)) && (al_len(lfargData) > 1048576n)) ? xacErrOpts(opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " + lfarg), 1n, t0) : xacSjitRunDriver(opts, head(runner), tail(runner), jitPath, [src, argsSrc, fargData, lfargData], fnName, capsStr, maxBytes, maxSteps, timeoutMs, safeJit, t0))))
     );
   }
 }

@@ -662,7 +662,7 @@ function xaoParseLawForms(forms) {
 /** Read, parse, and sanity-check a custom --laws file. */
 /** @param {string} path @caps (!fs-ro !try) @returns {[boolean, unknown]} */
 function xaoLoadLawsFile(path) {
-  if ((!al_truthy(xaoRegularFileP(path)))) {
+  if ((!al_truthy(xaoModFileP(path)))) {
     return cons(null, ("laws file not found: " + path));
   } else {
     const rd = xaTry(

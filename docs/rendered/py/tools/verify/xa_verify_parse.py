@@ -238,11 +238,18 @@ def xan_ceil_div(a, d):
     else:
         return (q + 1)
 
-# Return true if a filesystem path exists and is not a directory according to sys-stat.
-# !caps: !fs-ro
+# Return true if a filesystem path exists and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
+# !caps: (!fs-ro !try)
 def xan_regular_file_p(path: str) -> bool:
-    st = sys_stat(path)
-    return (al_bool((not (st is None))) and al_bool((not al_truthy(nth(3, st)))))
+    r = xa_try((lambda : sys_stat(path)))
+    if (not (vecp(r) and al_eq(al_at(r, 0), sym("ok")))):
+        return None
+    else:
+        st = al_at(r, 1)
+        return (
+            al_bool((not (st is None))) and
+            (al_bool((not al_truthy(nth(3, st)))) and al_bool(al_num_eq((nth(2, st) & 61440), 32768)))
+        )
 
 # Format a nanosecond duration as milliseconds with one decimal place.
 def xan_format_ms(dt_ns) -> str:

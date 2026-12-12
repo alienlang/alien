@@ -1,5 +1,5 @@
 // [Alien pure view (rust) | 57 fns, 0 structs | 53 effectful]
-// effects: sys-exec=17, spawn=2
+// effects: sys-exec=20, spawn=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -6353,16 +6353,39 @@ pub fn xao_run_self_test_in(tmp_dir: Val) -> Val {
         {
             let sym_tgt = concat(tmp_dir, "/opt_sym_tgt.txt");
             let sym_out = concat(tmp_dir, "/opt_sym.out");
+            let el_a = concat(tmp_dir, "/opt_eloop_a.aln");
+            let el_b = concat(tmp_dir, "/opt_eloop_b.aln");
+            let ff = concat(tmp_dir, "/opt_fifo.aln");
             let _w = write_file(sym_tgt, "KEEP");
             let _l = sys_exec(vec!["/bin/ln", "-s", sym_tgt, sym_out], "");
+            let _la = sys_exec(vec!["/bin/ln", "-s", el_b, el_a], "");
+            let _lb = sys_exec(vec!["/bin/ln", "-s", el_a, el_b], "");
+            let mkf = sys_exec(vec!["/usr/bin/mkfifo", ff], "");
             let e_sym = xao_validate_out_path("--out", sym_out);
             let e_dir = xao_validate_out_path("--out", tmp_dir);
             let e_ok = xao_validate_out_path("--out", concat(tmp_dir, "/opt_ok.aln"));
+            let p_dd_bad = xao_parse_args_loop(vec!["--file", sym_tgt, "--", "--bogus"], xao_default_opts());
+            let p_dd_ok = xao_parse_args_loop(vec!["--file", sym_tgt, "--"], xao_default_opts());
             let out_ok = (
                 (!e_sym.is_none()) &&
-                ((!e_dir.is_none()) && (e_ok.is_none() && (read_file(sym_tgt) == "KEEP")))
+                (
+                    (!e_dir.is_none()) &&
+                    (
+                        e_ok.is_none() &&
+                        (
+                            (!al_truthy(&(xao_mod_file_p(el_a)))) &&
+                            (
+                                (!al_truthy(&(xao_mod_file_p("/dev/null")))) &&
+                                (
+                                    ((!(head(mkf) == 0)) || (!al_truthy(&(xao_mod_file_p(ff))))) &&
+                                    (head(p_dd_bad).is_none() && ((!head(p_dd_ok).is_none()) && (read_file(sym_tgt) == "KEEP")))
+                                )
+                            )
+                        )
+                    )
+                )
             );
-            print(concat("  [", (if al_truthy(&(out_ok)) { "PASS" } else { "FAIL" }), "] cli-out-symlink-and-dir-guard"));
+            print(concat("  [", (if al_truthy(&(out_ok)) { "PASS" } else { "FAIL" }), "] cli-out-symlink-eloop-fifo-and-dashdash-guard"));
             out_ok
         },
         xao_st_finish_lean_chain(chain, certs)

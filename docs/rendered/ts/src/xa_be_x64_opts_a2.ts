@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 190 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -6420,12 +6420,11 @@ export function xaBeX64LvSinkSetccCold(irList: unknown, coldFirst: unknown, lblT
       if ((al_len(km0) === 0n)) {
         return irList;
       } else {
-        const km = (
+        return xaBeX64SscRw(irList, (
           ((lblToBid === null) || (liveInM === null))
             ? km0
             : xaBeX64SscAnnotate(irList, km0, lblToBid, liveInM)
-        );
-        return xaBeX64SscRw(irList, km, null);
+        ), null);
       }
     }
   }
@@ -6437,10 +6436,9 @@ export function xaBeX64LvSinkSetccCold(irList: unknown, coldFirst: unknown, lblT
  */
 // local
 function xaBeX64LvZtestOkP(x: unknown, rBit: unknown): unknown {
-  const op = head(x);
   return (
     al_truthy((() => {
-      switch (op) {
+      switch (head(x)) {
         case 1n:
         case 2n:
         case 3n:
@@ -6484,8 +6482,12 @@ function xaBeX64LvZtestScan(r: unknown, rBit: unknown, xs: unknown, ls: unknown,
       (al_equal(nth(1n, x1), "ne") ||
         (al_equal(nth(1n, x1), "e") && al_truthy(xaBeX64LvTgtFlDeadP(nth(2n, x1), lblToBid, liveInM)))) &&
       ((l1 & 65536n) === 0n))) {
-      const rep = (al_equal(nth(1n, x1), "ne") ? midRev : cons([7n, nth(2n, x1)], midRev));
-      return [rep, l1, tail(tail(xs)), tail(tail(ls))];
+      return [
+        (al_equal(nth(1n, x1), "ne") ? midRev : cons([7n, nth(2n, x1)], midRev)),
+        l1,
+        tail(tail(xs)),
+        tail(tail(ls))
+      ];
     } else if ((steps <= 0n)) {
       return null;
     } else if (al_truthy(xaBeX64LvZtestOkP(x, rBit))) {
@@ -6606,8 +6608,7 @@ export function xaBeX64LvRwExtra(ins: unknown, op: unknown, rem: unknown, o0: un
  * Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
  * proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
  */
-// local
-function xaBeX64LrFnOk(xs: unknown, gcLo: unknown, safeMin: unknown, slotOk: unknown): unknown {
+export function xaBeX64LrFnOk(xs: unknown, gcLo: unknown, safeMin: unknown, slotOk: unknown): unknown {
   if ((xs === null)) {
     return cons(true, slotOk);
   } else {
@@ -6618,7 +6619,8 @@ function xaBeX64LrFnOk(xs: unknown, gcLo: unknown, safeMin: unknown, slotOk: unk
     } else if ((!al_truthy(slotOk))) {
       return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, null);
     } else if ((((op === 2n) || (op === 3n) || (op === 142n)) &&
-      (((op === 2n) ? nth(2n, ins) : nth(1n, ins)) === 5n))) {
+      (((op === 2n) ? nth(2n, ins) : nth(1n, ins)) === 5n) &&
+      (!((op === 3n) && (nth(3n, ins) === 5n))))) {
       const off = ((op === 2n) ? nth(3n, ins) : nth(2n, ins));
       return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, (al_bool((off >= gcLo)) || (al_bool((off >= safeMin)) && al_bool(((off & 7n) === 0n)))));
     } else if ((al_truthy((() => {
@@ -6636,6 +6638,8 @@ function xaBeX64LrFnOk(xs: unknown, gcLo: unknown, safeMin: unknown, slotOk: unk
           }
         }
       })()) ||
+      ((op === 1n) && (!(nth(1n, ins) === 4n)) && (nth(2n, ins) === 5n)) ||
+      ((op === 3n) && (nth(3n, ins) === 5n)) ||
       ((op === 14n) && (nth(2n, ins) === 5n) && (nth(3n, ins) < gcLo)) ||
       (al_truthy((() => {
           switch (op) {
@@ -6734,6 +6738,32 @@ function xaBeX64LrFnOk(xs: unknown, gcLo: unknown, safeMin: unknown, slotOk: unk
       return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, null);
     } else {
       return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, slotOk);
+    }
+  }
+}
+
+/** True when raw frame slot `[rbp+off]` is never loaded (`op 2`) outside single-block loop `(0 lh)..(5/6 "l" lh)`. */
+export function xaBeX64StSlotOutOk(xs: unknown, lh: unknown, off: unknown, st: bigint): unknown {
+  if ((xs === null)) {
+    return al_bool((st === 2n));
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 0n) && al_equal(nth(1n, ins), lh))) {
+      if ((st === 0n)) {
+        return xaBeX64StSlotOutOk(tail(xs), lh, off, 1n);
+      } else {
+        return null;
+      }
+    } else if (((st === 1n) &&
+      ((op === 5n) || (op === 6n)) &&
+      al_equal(nth(1n, ins), "l") &&
+      al_equal(nth(2n, ins), lh))) {
+      return xaBeX64StSlotOutOk(tail(xs), lh, off, 2n);
+    } else if (((!(st === 1n)) && (op === 2n) && (nth(2n, ins) === 5n) && (nth(3n, ins) === off))) {
+      return null;
+    } else {
+      return xaBeX64StSlotOutOk(tail(xs), lh, off, st);
     }
   }
 }

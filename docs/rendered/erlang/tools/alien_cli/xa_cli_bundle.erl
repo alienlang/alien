@@ -3018,10 +3018,11 @@ xac_resolve_dfs_prepped(Stack, Visiting, Active, Visited, Cnt, OrderedRev, Entry
                                     false -> xac_let_err_with(
                                         e(al_cons(nil, e)),
                                         (mpath(xac_find_mod_file_prepped(Mname, EntryR, LibR, EntryDir, LibDir)))(),
-                                        begin
-                                            Mtxt = read_file(mpath),
+                                        xac_let_ok_with(
+                                            e(al_cons(nil, ("Module error: " ++ e))),
+                                            (mtxt(xac_try_read_file(mpath)))(),
                                             xac_let_ok(
-                                                (info(xac_mc_scan_file_imports(McCtx, mpath, Mtxt)))(),
+                                                (info(xac_mc_scan_file_imports(McCtx, mpath, mtxt)))(),
                                                 begin
                                                     Inlines = al_at(info, 0),
                                                     Imps = al_at(info, 1),
@@ -3030,7 +3031,7 @@ xac_resolve_dfs_prepped(Stack, Visiting, Active, Visited, Cnt, OrderedRev, Entry
                                                         false -> case al_truthy(xac_str_list_contains_p(Imps, Mname)) of
                                                             true -> al_cons(nil, ("Module error: circular import detected: " ++ Mname ++ " -> " ++ Mname));
                                                             false -> ExtImps = xac_filter_ext_imports_loop(Imps, Inlines, nil),
-                                                            Part = al_vec([al_cons(mpath, Mtxt), Mname, ExtImps, al_at(info, 2), al_vec_get_or(info, 3, nil)]),
+                                                            Part = al_vec([al_cons(mpath, mtxt), Mname, ExtImps, al_at(info, 2), al_vec_get_or(info, 3, nil)]),
                                                             St1 = al_cons([finish, Mname, Part], Rem),
                                                             St2 = xac_push_visit_frames(lists:reverse(ExtImps), al_wrap((Depth + 1)), St1),
                                                             xac_resolve_dfs_prepped(
@@ -3050,7 +3051,7 @@ xac_resolve_dfs_prepped(Stack, Visiting, Active, Visited, Cnt, OrderedRev, Entry
                                                     end
                                                 end
                                             )
-                                        end
+                                        )
                                     )
                                 end
                             end
@@ -3132,46 +3133,51 @@ xac_resolve_entry_deps_info_mc(Opts, EntryPath, LibOk, PreMc) ->
             case (al_car(McRes) =:= err) of
                 true -> McRes;
                 false ->
-                    Src = read_file(EntryPath),
-                    McCtx = case (al_car(McRes) =:= ok) of
-                        true -> al_cdr(McRes);
-                        false -> nil
-                    end,
-                    case (not al_truthy(xac_src_may_have_import_code_p(Src))) of
-                        true -> [direct | al_cons(EntryPath, Src)];
-                        false ->
-                            xac_let_ok_with(
-                                e(al_cons(err, e)),
-                                (info(xac_mc_scan_file_imports(McCtx, EntryPath, Src)))(),
-                                begin
-                                    Inlines = al_at(info, 0),
-                                    Imps = al_at(info, 1),
-                                    ExtImps = xac_filter_ext_imports_loop(Imps, Inlines, nil),
-                                    case (ExtImps =:= nil orelse ExtImps =:= []) of
-                                        true -> [direct | al_cons(EntryPath, Src)];
-                                        false ->
-                                            EntryDir = xac_dirname(EntryPath),
-                                            LibDir = maps:get("lib-dir", Opts, nil),
-                                            EntryR = xac_prep_mod_root(EntryDir),
-                                            LibR = xac_prep_mod_root(LibDir),
-                                            InitSt = xac_push_visit_frames(lists:reverse(ExtImps), 1, nil),
-                                            xac_let_ok_with(
-                                                e(al_cons(err, e)),
-                                                (mods(xac_resolve_dfs_prepped(InitSt, #{}, nil, #{}, 0, nil, EntryDir, LibDir, EntryR, LibR, McCtx)))(),
-                                                begin
-                                                    Pairs = xac_dep_source_pairs(mods, nil),
-                                                    case (al_truthy(xac_module_output_alias_p(maps:get("bin", Opts, nil), Pairs)) orelse
-                                                        (al_truthy(maps:get("expand-macros", Opts, nil)) andalso
-                                                            al_truthy(xac_module_output_alias_p(maps:get("lean-out", Opts, nil), Pairs)))) of
-                                                        true -> al_cons(err, "output aliases an imported source");
-                                                        false -> al_cons(mods, (mods ++ [al_vec([al_cons(EntryPath, Src), nil, nil, nil, al_vec_get_or(info, 3, nil)])]))
-                                                    end
-                                                end
-                                            )
-                                    end
-                                end
-                            )
-                    end
+                    xac_let_ok_with(
+                        e(al_cons(err, e)),
+                        (src(xac_try_read_file(EntryPath)))(),
+                        begin
+                            McCtx = case (al_car(McRes) =:= ok) of
+                                true -> al_cdr(McRes);
+                                false -> nil
+                            end,
+                            case (not al_truthy(xac_src_may_have_import_code_p(src))) of
+                                true -> [direct | al_cons(EntryPath, src)];
+                                false ->
+                                    xac_let_ok_with(
+                                        e(al_cons(err, e)),
+                                        (info(xac_mc_scan_file_imports(McCtx, EntryPath, src)))(),
+                                        begin
+                                            Inlines = al_at(info, 0),
+                                            Imps = al_at(info, 1),
+                                            ExtImps = xac_filter_ext_imports_loop(Imps, Inlines, nil),
+                                            case (ExtImps =:= nil orelse ExtImps =:= []) of
+                                                true -> [direct | al_cons(EntryPath, src)];
+                                                false ->
+                                                    EntryDir = xac_dirname(EntryPath),
+                                                    LibDir = maps:get("lib-dir", Opts, nil),
+                                                    EntryR = xac_prep_mod_root(EntryDir),
+                                                    LibR = xac_prep_mod_root(LibDir),
+                                                    InitSt = xac_push_visit_frames(lists:reverse(ExtImps), 1, nil),
+                                                    xac_let_ok_with(
+                                                        e(al_cons(err, e)),
+                                                        (mods(xac_resolve_dfs_prepped(InitSt, #{}, nil, #{}, 0, nil, EntryDir, LibDir, EntryR, LibR, McCtx)))(),
+                                                        begin
+                                                            Pairs = xac_dep_source_pairs(mods, nil),
+                                                            case (al_truthy(xac_module_output_alias_p(maps:get("bin", Opts, nil), Pairs)) orelse
+                                                                (al_truthy(maps:get("expand-macros", Opts, nil)) andalso
+                                                                    al_truthy(xac_module_output_alias_p(maps:get("lean-out", Opts, nil), Pairs)))) of
+                                                                true -> al_cons(err, "output aliases an imported source");
+                                                                false -> al_cons(mods, (mods ++ [al_vec([al_cons(EntryPath, src), nil, nil, nil, al_vec_get_or(info, 3, nil)])]))
+                                                            end
+                                                        end
+                                                    )
+                                            end
+                                        end
+                                    )
+                            end
+                        end
+                    )
             end
     end.
 

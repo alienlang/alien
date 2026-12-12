@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 169 fns, 0 structs | 6 effectful]
+// [Alien pure view (cpp) | 170 fns, 0 structs | 7 effectful]
 
 #include <any>
 #include <cstddef>
@@ -583,6 +583,7 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 2])) << 16) |
     (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 3])) << 24));
 }
+template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 inline AlVal al_write_stdout(const std::string&) { return nullptr; }
 inline AlVal al_print_err(const AlVal&) { return nullptr; }
@@ -930,6 +931,22 @@ template <typename A = AlVal>
 [[nodiscard]] AlVal xar_regular_file_p(auto path) {
   const auto st = al_sys_stat(path);
   return ((!al_is_null(st)) && (!(al_truthy(al_nth(int64_t{3}, st)))));
+}
+
+/// Return true if a path exists on disk and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
+// effects: (!fs-ro !try)
+[[nodiscard]] bool xar_try_regular_file_p(std::string path) {
+  const auto r = al_try([=]() -> AlVal {
+    return al_sys_stat(path);
+  });
+  if (!(al_is_vec(r) && al_eq(al_at_c<0>(r), al_sym("ok")))) {
+    return false;
+  } else {
+    const auto st = al_at_c<1>(r);
+    return ((!al_is_null(st)) &&
+      (!(al_truthy(al_nth(int64_t{3}, st)))) &&
+      ((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768}));
+  }
 }
 
 /// Unlink a temporary file only if the path is non-nil and refers to an existing regular file.

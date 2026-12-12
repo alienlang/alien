@@ -660,7 +660,14 @@ def xac_build_output_alias_with_st_p(opts: XacOpts, output: Any, compiler: str, 
                     lambda: al_or(
                         xac_output_alias_st_p(output, out_st, manifest),
                         lambda: (
-                            xac_manifest_output_alias_loop(read_file(manifest), 0, output, out_st, (xac_dirname(manifest) if al_truthy(opts.get("xao-cache")) else None))
+                            (
+                                lambda mr:
+                                    (
+                                        xac_manifest_output_alias_loop(tail(mr), 0, output, out_st, (xac_dirname(manifest) if al_truthy(opts.get("xao-cache")) else None))
+                                        if al_truthy(head(mr))
+                                        else None
+                                    )
+                            )(xac_try_read_file(manifest))
                             if al_truthy(manifest)
                             else None
                         )
@@ -719,17 +726,21 @@ def xac_dup_scan_forms(forms: list[Any], path: str, seen: XacDupseenmap, strict:
             )), strict)
 
 # Parse and check a list of manifest files for duplicate top-level definitions across files.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xac_dup_scan_files(paths: XacStrlist, seen: XacDupseenmap, strict: bool) -> Any:
     if (paths is None):
         return None
     else:
-        pr = xac_parse_lisp(read_file(head(paths)))
-        r = (xac_dup_scan_forms(tail(pr), head(paths), seen, strict) if al_truthy(head(pr)) else seen)
-        if stringp(r):
-            return r
+        rd = xac_try_read_file(head(paths))
+        if (head(rd) is None):
+            return tail(rd)
         else:
-            return xac_dup_scan_files(tail(paths), r, strict)
+            pr = xac_parse_lisp(tail(rd))
+            r = (xac_dup_scan_forms(tail(pr), head(paths), seen, strict) if al_truthy(head(pr)) else seen)
+            if stringp(r):
+                return r
+            else:
+                return xac_dup_scan_files(tail(paths), r, strict)
 
 # Resolve non-comment regular file paths listed in a manifest for cross-file duplicate checking.
 # !caps: (!fs-ro !try)
@@ -756,7 +767,11 @@ def xac_manifest_dup_paths(text: str, pos: int, man_dir: str, acc: XacStrlist) -
 # Run cross-file duplicate definition validation over all files referenced by a manifest.
 # !caps: (!fs-ro !try)
 def xac_manifest_dup_err(manifest: str, strict: bool) -> Any:
-    return xac_dup_scan_files(xac_manifest_dup_paths(read_file(manifest), 0, xac_dirname(manifest), None), {}, strict)
+    rd = xac_try_read_file(manifest)
+    if (head(rd) is None):
+        return tail(rd)
+    else:
+        return xac_dup_scan_files(xac_manifest_dup_paths(tail(rd), 0, xac_dirname(manifest), None), {}, strict)
 
 # Name defined by a top-level `def`/`defun`/`def-`/`defun-local` form (plain or generic `(name tp ...)` header), or nil.
 def xac_top_def_name(f: Any) -> Any:

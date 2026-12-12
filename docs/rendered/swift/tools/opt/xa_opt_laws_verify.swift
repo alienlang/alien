@@ -570,7 +570,7 @@ func xaoParseLawForms(_ forms: [Any]) -> (Bool, Any) {
 /// Read, parse, and sanity-check a custom --laws file.
 // !caps: (!fs-ro !try)
 func xaoLoadLawsFile(_ path: String) -> (Bool, Any) {
-    if !(xaoRegularFileP(path) != nil) {
+    if !(xaoModFileP(path) != nil) {
         return (nil, "laws file not found: " + path)
     } else {
         let rd = xaTry({ readFile(path) })

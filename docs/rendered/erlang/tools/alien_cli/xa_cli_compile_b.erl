@@ -837,16 +837,23 @@ xac_build_output_alias_with_st_p(Opts, Output, Compiler, CompSt, FileSt) ->
                                         _ ->
                                             case al_truthy(Manifest) of
                                                 true ->
-                                                    xac_manifest_output_alias_loop(
-                                                        read_file(Manifest),
-                                                        0,
-                                                        Output,
-                                                        OutSt,
-                                                        case al_truthy(maps:get("xao-cache", Opts, nil)) of
-                                                            true -> xac_dirname(Manifest);
+                                                    begin
+                                                        Mr = xac_try_read_file(Manifest),
+                                                        case al_truthy(al_car(Mr)) of
+                                                            true ->
+                                                                xac_manifest_output_alias_loop(
+                                                                    al_cdr(Mr),
+                                                                    0,
+                                                                    Output,
+                                                                    OutSt,
+                                                                    case al_truthy(maps:get("xao-cache", Opts, nil)) of
+                                                                        true -> xac_dirname(Manifest);
+                                                                        false -> nil
+                                                                    end
+                                                                );
                                                             false -> nil
                                                         end
-                                                    );
+                                                    end;
                                                 false -> nil
                                             end
                                     end
@@ -940,20 +947,25 @@ xac_dup_scan_forms(Forms, Path, Seen, Strict) ->
     end.
 
 %% Parse and check a list of manifest files for duplicate top-level definitions across files.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xac_dup_scan_files(xac_strlist(), xac_dupseenmap(), boolean()) -> any().
 xac_dup_scan_files(Paths, Seen, Strict) ->
     case (Paths =:= nil orelse Paths =:= []) of
         true -> nil;
         false ->
-            Pr = xac_parse_lisp(read_file(al_car(Paths))),
-            R = case al_truthy(al_car(Pr)) of
-                true -> xac_dup_scan_forms(al_cdr(Pr), al_car(Paths), Seen, Strict);
-                false -> Seen
-            end,
-            case is_list(R) of
-                true -> R;
-                false -> xac_dup_scan_files(al_cdr(Paths), R, Strict)
+            Rd = xac_try_read_file(al_car(Paths)),
+            case al_null(al_car(Rd)) of
+                true -> al_cdr(Rd);
+                false ->
+                    Pr = xac_parse_lisp(al_cdr(Rd)),
+                    R = case al_truthy(al_car(Pr)) of
+                        true -> xac_dup_scan_forms(al_cdr(Pr), al_car(Paths), Seen, Strict);
+                        false -> Seen
+                    end,
+                    case is_list(R) of
+                        true -> R;
+                        false -> xac_dup_scan_files(al_cdr(Paths), R, Strict)
+                    end
             end
     end.
 
@@ -991,11 +1003,11 @@ xac_manifest_dup_paths(Text, Pos, ManDir, Acc) ->
 % !caps: (!fs-ro !try)
 % -spec xac_manifest_dup_err(string(), boolean()) -> any().
 xac_manifest_dup_err(Manifest, Strict) ->
-    xac_dup_scan_files(
-        xac_manifest_dup_paths(read_file(Manifest), 0, xac_dirname(Manifest), nil),
-        #{},
-        Strict
-    ).
+    Rd = xac_try_read_file(Manifest),
+    case al_null(al_car(Rd)) of
+        true -> al_cdr(Rd);
+        false -> xac_dup_scan_files(xac_manifest_dup_paths(al_cdr(Rd), 0, xac_dirname(Manifest), nil), #{}, Strict)
+    end.
 
 %% Name defined by a top-level `def`/`defun`/`def-`/`defun-local` form (plain or generic `(name tp ...)` header), or nil.
 % -spec xac_top_def_name(any()) -> any().

@@ -650,13 +650,17 @@ private func xacBuildOutputAliasWithStP(_ opts: XacOpts, _ output: Any, _ compil
                 }()) != nil ||
                 xacOutputAliasStP(output, outSt, manifest) ||
                 (manifest != nil &&
-                    xacManifestOutputAliasLoop(
-                        readFile(manifest),
-                        0,
-                        output,
-                        outSt,
-                        (opts["xao-cache"] != nil ? xacDirname(manifest) : nil)
-                    )))
+                    ({
+                        let mr = xacTryReadFile(manifest)
+                        return (mr.0 != nil &&
+                            xacManifestOutputAliasLoop(
+                                mr.1,
+                                0,
+                                output,
+                                outSt,
+                                (opts["xao-cache"] != nil ? xacDirname(manifest) : nil)
+                            ))
+                    }()) != nil))
         }
     }
 }
@@ -729,17 +733,22 @@ func xacDupScanForms(_ forms: [Any], _ path: String, _ seen: XacDupseenmap, _ st
 }
 
 /// Parse and check a list of manifest files for duplicate top-level definitions across files.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xacDupScanFiles(_ paths: XacStrlist, _ seen: XacDupseenmap, _ strict: Bool) -> Any {
     if paths == nil {
         return nil
     } else {
-        let pr = xacParseLisp(readFile(paths.0))
-        let r = (pr.0 != nil ? xacDupScanForms(pr.1, paths.0, seen, strict) : seen)
-        if stringp(r) {
-            return r
+        let rd = xacTryReadFile(paths.0)
+        if rd.0 == nil {
+            return rd.1
         } else {
-            return xacDupScanFiles(paths.1, r, strict)
+            let pr = xacParseLisp(rd.1)
+            let r = (pr.0 != nil ? xacDupScanForms(pr.1, paths.0, seen, strict) : seen)
+            if stringp(r) {
+                return r
+            } else {
+                return xacDupScanFiles(paths.1, r, strict)
+            }
         }
     }
 }
@@ -766,11 +775,12 @@ func xacManifestDupPaths(_ text: String, _ pos: Int64, _ manDir: String, _ acc: 
 /// Run cross-file duplicate definition validation over all files referenced by a manifest.
 // !caps: (!fs-ro !try)
 func xacManifestDupErr(_ manifest: String, _ strict: Bool) -> Any {
-    return xacDupScanFiles(
-        xacManifestDupPaths(readFile(manifest), 0, xacDirname(manifest), nil),
-        [:],
-        strict
-    )
+    let rd = xacTryReadFile(manifest)
+    if rd.0 == nil {
+        return rd.1
+    } else {
+        return xacDupScanFiles(xacManifestDupPaths(rd.1, 0, xacDirname(manifest), nil), [:], strict)
+    }
 }
 
 /// Name defined by a top-level `def`/`defun`/`def-`/`defun-local` form (plain or generic `(name tp ...)` header), or nil.

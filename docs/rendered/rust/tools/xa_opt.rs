@@ -278,7 +278,7 @@ pub fn xao_run_optimize_file(opts: XaoOptsMap) -> i64 {
         xao_err(out_err)
     } else if ((!laws_path.is_none()) && (!lean_proof_path.is_none())) {
         xao_err("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate")
-    } else if (!al_truthy(&(xao_regular_file_p(in_path)))) {
+    } else if (!al_truthy(&(xao_mod_file_p(in_path)))) {
         xao_err(concat("input file not found: ", in_path))
     } else {
         let t0 = sys_time_ns();

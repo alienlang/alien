@@ -598,13 +598,13 @@ pub fn xar_fmt_compact_flat_loop(stk: Val, out: Val) -> Val {
         } else if al_eq(item, true) {
             xar_fmt_compact_flat_loop(rem, cons("t", out))
         } else if symbolp(item) {
-            xar_fmt_compact_flat_loop(rem, cons(item.to_string(), out))
+            xar_fmt_compact_flat_loop(rem, cons(format_sexp(item), out))
         } else if numberp(item) {
             xar_fmt_compact_flat_loop(rem, cons(item.to_string(), out))
         } else if f64p(item) {
             xar_fmt_compact_flat_loop(rem, cons(item.to_string(), out))
         } else if stringp(item) {
-            xar_fmt_compact_flat_loop(rem, cons(xar_escape_str(item), out))
+            xar_fmt_compact_flat_loop(rem, cons(format_sexp(item), out))
         } else if vecp(item) {
             let relems = reverse(xar_vec_to_list(item));
             let s1 = cons(cons(0, ")"), rem);

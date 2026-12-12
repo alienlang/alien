@@ -300,11 +300,23 @@ function xanCeilDiv(a, d) {
   }
 }
 
-/** Return true if a filesystem path exists and is not a directory according to sys-stat. */
-/** @param {string} path @caps !fs-ro @returns {boolean} */
+/** Return true if a filesystem path exists and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES). */
+/** @param {string} path @caps (!fs-ro !try) @returns {boolean} */
 function xanRegularFileP(path) {
-  const st = sysStat(path);
-  return (al_bool((!(st === null))) && al_bool((!(al_truthy(nth(3n, st))))));
+  const r = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  if ((!(vecp(r) && al_eq(al_at(r, 0n), sym("ok"))))) {
+    return null;
+  } else {
+    const st = al_at(r, 1n);
+    return (
+      al_bool((!(st === null))) &&
+      (al_bool((!(al_truthy(nth(3n, st))))) && al_bool(((nth(2n, st) & 61440n) === 32768n)))
+    );
+  }
 }
 
 /** Format a nanosecond duration as milliseconds with one decimal place. */

@@ -259,43 +259,48 @@ fun xacDoDaemon(opts: XacOpts, selfDir: String, t0: Long): Long {
             if (dinPath != null && !(xacRegularFileP(dinPath) != null)) {
                 xacErrOpts(opts, "compile-daemon", "daemon input file not found: " + dinPath, 1L, t0)
             } else {
-                val inStr = if (dinPath == null) "" else readFile(dinPath)
-                val r0 = listOf("--compile-daemon", compiler)
-                val r1 = xacPushOptFlag(r0, "--gc-stats", opts["gc-stats"])
-                val gcszS = opts["gc-size"]
-                val r2 = if (xacPosUintStr(gcszS) != null) xacPushOptKv(r1, "--gc-size", gcszS) else r1
-                val r3 = xacPushOptFlag(r2, "--no-typecheck", opts["no-typecheck"])
-                val r4 = xacPushOptFlag(r3, "--strict-types", opts["strict-types"])
-                val cmd = reverse(r4)
-                val ex = sysExec(cmd, inStr)
-                val rc = nth(0L, ex)
-                val out = nth(1L, ex)
-                val err = nth(2L, ex)
-                val nrc = xacNormRc(rc)
-                if (opts["json"] != null) {
-                    if (rc == 0L) {
-                        println(bytesConcat(
-                            listOf(
-                                "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
-                                xacJsonStr(out),
-                                ",\"stderr\":",
-                                xacJsonStr(err),
-                                ",\"rc\":0,\"ms\":",
-                                xacFormatMs(sysTimeNs() - t0),
-                                "}"
-                            )
-                        ))
-                        0L
-                    } else {
-                        xacEmitJsonErr("compile-daemon", xacPickErrMsg(out, err, "compile-daemon failed"), nrc, t0)
+                xacLetOkWith(
+                    e(xacErrOpts(opts, "compile-daemon", e, 1L, t0)),
+                    (inStr(if (dinPath == null) Pair(true, "") else xacTryReadFile(dinPath)))(),
+                    run {
+                        val r0 = listOf("--compile-daemon", compiler)
+                        val r1 = xacPushOptFlag(r0, "--gc-stats", opts["gc-stats"])
+                        val gcszS = opts["gc-size"]
+                        val r2 = if (xacPosUintStr(gcszS) != null) xacPushOptKv(r1, "--gc-size", gcszS) else r1
+                        val r3 = xacPushOptFlag(r2, "--no-typecheck", opts["no-typecheck"])
+                        val r4 = xacPushOptFlag(r3, "--strict-types", opts["strict-types"])
+                        val cmd = reverse(r4)
+                        val ex = sysExec(cmd, inStr)
+                        val rc = nth(0L, ex)
+                        val out = nth(1L, ex)
+                        val err = nth(2L, ex)
+                        val nrc = xacNormRc(rc)
+                        if (opts["json"] != null) {
+                            if (rc == 0L) {
+                                println(bytesConcat(
+                                    listOf(
+                                        "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
+                                        xacJsonStr(out),
+                                        ",\"stderr\":",
+                                        xacJsonStr(err),
+                                        ",\"rc\":0,\"ms\":",
+                                        xacFormatMs(sysTimeNs() - t0),
+                                        "}"
+                                    )
+                                ))
+                                0L
+                            } else {
+                                xacEmitJsonErr("compile-daemon", xacPickErrMsg(out, err, "compile-daemon failed"), nrc, t0)
+                            }
+                        } else {
+                            xacForwardIo(out, err)
+                            if (dinPath == null && rc == 0L && out.size == 0L) {
+                                xacWriteStderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n")
+                            }
+                            nrc
+                        }
                     }
-                } else {
-                    xacForwardIo(out, err)
-                    if (dinPath == null && rc == 0L && out.size == 0L) {
-                        xacWriteStderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n")
-                    }
-                    nrc
-                }
+                )
             }
         }
     )
@@ -1613,13 +1618,15 @@ fun xacDoJitSandboxed(opts: XacOpts, selfDir: String, safeJit: Boolean, t0: Long
         else -> {
             return xacLetOkWith(
                 e(xacErrOpts(opts, "jit", e, 1L, t0)),
-                argsSrc(xacValidateArgs(argsRaw))(runner(xacJitResolveRunner(opts, selfDir))),
+                argsSrc(xacValidateArgs(argsRaw))(
+                    runner(xacJitResolveRunner(opts, selfDir)),
+                    src(xacTryReadFile(jitPath)),
+                    fargData(if (farg == null) Pair(true, null) else xacTryReadFile(farg)),
+                    lfargData(if (lfarg == null) Pair(true, null) else xacTryReadFile(lfarg))
+                ),
                 run {
-                    val src = readFile(jitPath)
-                    val fargData = if (farg == null) null else readFile(farg)
-                    val lfargData = if (lfarg == null) null else readFile(lfarg)
                     when {
-                        src.length > 1048576L -> {
+                        src.size > 1048576L -> {
                             xacErrOpts(opts, "jit", "JIT input file exceeds 1048576 byte limit: " + jitPath, 1L, t0)
                         }
                         (fargData != null && fargData.size > 1048576L) -> {

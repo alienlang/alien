@@ -367,7 +367,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 /// T15 multi-parameter traits, associated types and typed structural records,
 /// T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite
 /// and the Wave-T21 closed-world dyn and inline-refinement suite.
-// effects: (!io !try)
+// effects: (!io !fs-ro !try)
 [[nodiscard]] AlVal xan_run_self_test() {
   const auto t0 = al_sys_time_ns();
   const auto p1 = xan_st_kernel_forgeries();
@@ -403,6 +403,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto pt18c = xan_st_t18c_borrows();
   const auto pt21 = xan_st_t21_dyn_refines();
   const auto pt21a = xan_st_t21a_newtypes();
+  const auto pfs = ((!al_truthy(xan_regular_file_p("/dev/null"))) &&
+    (!al_truthy(xan_regular_file_p("/nonexistent_xan_reg_probe"))));
   const auto ok = al_and(
     p1,
     [&]() -> AlVal {
@@ -493,7 +495,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
                                                                                                                       return al_and(
                                                                                                                         p30,
                                                                                                                         [&]() -> AlVal {
-                                                                                                                          return al_and(pt18c, [&]() -> AlVal { return al_and(pt21, [&]() -> AlVal { return pt21a; }); });
+                                                                                                                          return al_and(
+                                                                                                                            pt18c,
+                                                                                                                            [&]() -> AlVal {
+                                                                                                                              return al_and(pt21, [&]() -> AlVal { return al_and(pt21a, [&]() -> AlVal { return pfs; }); });
+                                                                                                                            }
+                                                                                                                          );
                                                                                                                         }
                                                                                                                       );
                                                                                                                     }

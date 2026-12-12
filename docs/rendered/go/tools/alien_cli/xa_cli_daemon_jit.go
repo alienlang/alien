@@ -453,45 +453,50 @@ func xacDoDaemon(opts XacOpts, selfDir string, t0 int64) int64 {
 			if ((!(dinPath == nil)) && (!alTruthy(xacRegularFileP(dinPath)))) {
 				return xacErrOpts(opts, "compile-daemon", alCat("daemon input file not found: ", dinPath), 1, t0)
 			} else {
-				inStr := func() any { if (dinPath == nil) { return "" }; return readFile(dinPath) }()
-				r0 := []any{"--compile-daemon", compiler}
-				r1 := xacPushOptFlag(r0, "--gc-stats", alGet(opts, "gc-stats"))
-				gcszS := alGet(opts, "gc-size")
-				r2 := func() any { if alTruthy(xacPosUintStr(gcszS)) { return xacPushOptKv(r1, "--gc-size", gcszS) }; return r1 }()
-				r3 := xacPushOptFlag(r2, "--no-typecheck", alGet(opts, "no-typecheck"))
-				r4 := xacPushOptFlag(r3, "--strict-types", alGet(opts, "strict-types"))
-				cmd := reverse(r4)
-				ex := sysExec(cmd, inStr)
-				rc := nth(0, ex)
-				out := nth(1, ex)
-				err := nth(2, ex)
-				nrc := xacNormRc(rc)
-				if alTruthy(alGet(opts, "json")) {
-					if (rc == 0) {
-						print(
-							bytesConcat(
-								[]any{
-									"{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
-									xacJsonStr(out),
-									",\"stderr\":",
-									xacJsonStr(err),
-									",\"rc\":0,\"ms\":",
-									xacFormatMs((sysTimeNs() - t0)),
-									"}",
-								},
-							),
-						)
-						return 0
-					} else {
-						return xacEmitJsonErr("compile-daemon", xacPickErrMsg(out, err, "compile-daemon failed"), nrc, t0)
-					}
-				} else {
-					xacForwardIo(out, err)
-					if ((dinPath == nil) && (rc == 0) && (alLen(out) == 0)) {
-						xacWriteStderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n")
-					}
-					return nrc
-				}
+				return xacLetOkWith(
+					e(xacErrOpts(opts, "compile-daemon", e, 1, t0)),
+					(inStr(func() any { if (dinPath == nil) { return alCons(true, "") }; return xacTryReadFile(dinPath) }()))(),
+					func() any {
+						r0 := []any{"--compile-daemon", compiler}
+						r1 := xacPushOptFlag(r0, "--gc-stats", alGet(opts, "gc-stats"))
+						gcszS := alGet(opts, "gc-size")
+						r2 := func() any { if alTruthy(xacPosUintStr(gcszS)) { return xacPushOptKv(r1, "--gc-size", gcszS) }; return r1 }()
+						r3 := xacPushOptFlag(r2, "--no-typecheck", alGet(opts, "no-typecheck"))
+						r4 := xacPushOptFlag(r3, "--strict-types", alGet(opts, "strict-types"))
+						cmd := reverse(r4)
+						ex := sysExec(cmd, inStr)
+						rc := nth(0, ex)
+						out := nth(1, ex)
+						err := nth(2, ex)
+						nrc := xacNormRc(rc)
+						if alTruthy(alGet(opts, "json")) {
+							if (rc == 0) {
+								print(
+									bytesConcat(
+										[]any{
+											"{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
+											xacJsonStr(out),
+											",\"stderr\":",
+											xacJsonStr(err),
+											",\"rc\":0,\"ms\":",
+											xacFormatMs((sysTimeNs() - t0)),
+											"}",
+										},
+									),
+								)
+								return 0
+							} else {
+								return xacEmitJsonErr("compile-daemon", xacPickErrMsg(out, err, "compile-daemon failed"), nrc, t0)
+							}
+						} else {
+							xacForwardIo(out, err)
+							if ((dinPath == nil) && (rc == 0) && (alLen(out) == 0)) {
+								xacWriteStderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n")
+							}
+							return nrc
+						}
+					}(),
+				)
 			}
 		}(),
 	)
@@ -1736,11 +1741,13 @@ func xacDoJitSandboxed(opts XacOpts, selfDir string, safeJit bool, t0 int64) int
 	} else {
 		return xacLetOkWith(
 			e(xacErrOpts(opts, "jit", e, 1, t0)),
-			argsSrc(xacValidateArgs(argsRaw))(runner(xacJitResolveRunner(opts, selfDir))),
+			argsSrc(xacValidateArgs(argsRaw))(
+				runner(xacJitResolveRunner(opts, selfDir)),
+				src(xacTryReadFile(jitPath)),
+				fargData(func() any { if (farg == nil) { return alCons(true, nil) }; return xacTryReadFile(farg) }()),
+				lfargData(func() any { if (lfarg == nil) { return alCons(true, nil) }; return xacTryReadFile(lfarg) }()),
+			),
 			func() any {
-				src := readFile(jitPath)
-				fargData := func() any { if (farg == nil) { return nil }; return readFile(farg) }()
-				lfargData := func() any { if (lfarg == nil) { return nil }; return readFile(lfarg) }()
 				if (alLen(src) > 1048576) {
 					return xacErrOpts(opts, "jit", alCat("JIT input file exceeds 1048576 byte limit: ", jitPath), 1, t0)
 				} else if ((!(fargData == nil)) && (alLen(fargData) > 1048576)) {

@@ -3236,51 +3236,57 @@ fun xacVerifyFile(opts: XacOpts, compiler: String, leanBin: String, leanExe: Str
 // Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt).
 // !caps: (!io !fs !exec !try)
 fun xacVerifySnapshot(opts: XacOpts, selfDir: String, compiler: String, leanBin: String, leanExe: String, srcFile: String, libs: XacStrset, origLabel: String, dir: String, t0: Long): Long {
-    val source = xacPathJoin(dir, "source.aln")
-    writeFile(source, readFile(srcFile))
     return xacLetOkWith(
         e(xacErrOpts(opts, "verify", e, 1L, t0)),
-        contractsCnt(xacCountContractsFile(source))(),
+        srcBytes(xacTryReadFile(srcFile))(),
         run {
-            if (opts["opt"] == null) {
-                xacVerifyFile(
-                    opts, compiler, leanBin, leanExe, source, libs, origLabel, dir,
-                    contractsCnt, 0L, t0, true
-                )
-            } else {
-                xacLetOkWith(
-                    e(xacErrOpts(opts, "verify", e, 1L, t0)),
-                    (optInfo(xacRunOptForVerify(opts, selfDir, source)))(),
-                    run {
-                        val optPair = optInfo[0]
-                        val optRw = optInfo[1]
+            val source = xacPathJoin(dir, "source.aln")
+            writeFile(source, srcBytes)
+            xacLetOkWith(
+                e(xacErrOpts(opts, "verify", e, 1L, t0)),
+                contractsCnt(xacCountContractsFile(source))(),
+                run {
+                    if (opts["opt"] == null) {
+                        xacVerifyFile(
+                            opts, compiler, leanBin, leanExe, source, libs, origLabel, dir,
+                            contractsCnt, 0L, t0, true
+                        )
+                    } else {
                         xacLetOkWith(
-                            e(
-                                run {
-                                    xacCleanupOptPair(optPair)
-                                    xacErrOpts(opts, "verify", e, 1L, t0)
-                                }
-                            ),
-                            (optThms(xacVerifyOptCert(leanExe, optPair.first, selfDir, optRw)))(),
+                            e(xacErrOpts(opts, "verify", e, 1L, t0)),
+                            (optInfo(xacRunOptForVerify(opts, selfDir, source)))(),
                             run {
-                                val rc = xacVerifyFile(
-                                    opts, compiler, leanBin, leanExe, optPair.second, libs, origLabel, dir,
-                                    contractsCnt, optThms, t0, null
+                                val optPair = optInfo[0]
+                                val optRw = optInfo[1]
+                                xacLetOkWith(
+                                    e(
+                                        run {
+                                            xacCleanupOptPair(optPair)
+                                            xacErrOpts(opts, "verify", e, 1L, t0)
+                                        }
+                                    ),
+                                    (optThms(xacVerifyOptCert(leanExe, optPair.first, selfDir, optRw)))(),
+                                    run {
+                                        val rc = xacVerifyFile(
+                                            opts, compiler, leanBin, leanExe, optPair.second, libs, origLabel, dir,
+                                            contractsCnt, optThms, t0, null
+                                        )
+                                        xacCleanupOptPair(optPair)
+                                        if (rc == 0L) {
+                                            xacVerifyFile(
+                                                opts, compiler, leanBin, leanExe, source, libs, origLabel, dir,
+                                                contractsCnt, optThms, t0, true
+                                            )
+                                        } else {
+                                            rc
+                                        }
+                                    }
                                 )
-                                xacCleanupOptPair(optPair)
-                                if (rc == 0L) {
-                                    xacVerifyFile(
-                                        opts, compiler, leanBin, leanExe, source, libs, origLabel, dir,
-                                        contractsCnt, optThms, t0, true
-                                    )
-                                } else {
-                                    rc
-                                }
                             }
                         )
                     }
-                )
-            }
+                }
+            )
         }
     )
 }
@@ -3476,43 +3482,49 @@ fun xacVerifyNativeFile(opts: XacOpts, compiler: String, verifyBin: String, sour
 // Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set).
 // !caps: (!io !fs !exec !try)
 fun xacVerifyNativeSnapshot(opts: XacOpts, selfDir: String, compiler: String, verifyBin: String, srcFile: String, libs: XacStrset, origLabel: String, dir: String, t0: Long): Long {
-    val source = xacPathJoin(dir, "source.aln")
-    writeFile(source, readFile(srcFile))
     return xacLetOkWith(
         e(xacErrOpts(opts, "verify-native", e, 1L, t0)),
-        counts(xacCountNativeSpecsAndLawsFile(source))(),
+        srcBytes(xacTryReadFile(srcFile))(),
         run {
-            val contractsCnt = counts.first
-            val lawsCnt = counts.second
-            if (opts["opt"] == null) {
-                xacVerifyNativeFile(
-                    opts, compiler, verifyBin, source, libs, origLabel, dir, contractsCnt,
-                    lawsCnt, 0L, 0L, t0, true
-                )
-            } else {
-                xacLetOkWith(
-                    e(xacErrOpts(opts, "verify-native", e, 1L, t0)),
-                    (optInfo(xacRunOptForVerifyNative(opts, selfDir, verifyBin, source)))(),
-                    run {
-                        val optPair = optInfo[0]
-                        val optRw = optInfo[1]
-                        val optCerts = optInfo[2]
-                        val rc = xacVerifyNativeFile(
-                            opts, compiler, verifyBin, optPair.second, libs, origLabel, dir,
-                            contractsCnt, lawsCnt, optRw, optCerts, t0, null
+            val source = xacPathJoin(dir, "source.aln")
+            writeFile(source, srcBytes)
+            xacLetOkWith(
+                e(xacErrOpts(opts, "verify-native", e, 1L, t0)),
+                counts(xacCountNativeSpecsAndLawsFile(source))(),
+                run {
+                    val contractsCnt = counts.first
+                    val lawsCnt = counts.second
+                    if (opts["opt"] == null) {
+                        xacVerifyNativeFile(
+                            opts, compiler, verifyBin, source, libs, origLabel, dir, contractsCnt,
+                            lawsCnt, 0L, 0L, t0, true
                         )
-                        xacCleanupOptPair(optPair)
-                        if (rc == 0L) {
-                            xacVerifyNativeFile(
-                                opts, compiler, verifyBin, source, libs, origLabel, dir, contractsCnt,
-                                lawsCnt, optRw, optCerts, t0, true
-                            )
-                        } else {
-                            rc
-                        }
+                    } else {
+                        xacLetOkWith(
+                            e(xacErrOpts(opts, "verify-native", e, 1L, t0)),
+                            (optInfo(xacRunOptForVerifyNative(opts, selfDir, verifyBin, source)))(),
+                            run {
+                                val optPair = optInfo[0]
+                                val optRw = optInfo[1]
+                                val optCerts = optInfo[2]
+                                val rc = xacVerifyNativeFile(
+                                    opts, compiler, verifyBin, optPair.second, libs, origLabel, dir,
+                                    contractsCnt, lawsCnt, optRw, optCerts, t0, null
+                                )
+                                xacCleanupOptPair(optPair)
+                                if (rc == 0L) {
+                                    xacVerifyNativeFile(
+                                        opts, compiler, verifyBin, source, libs, origLabel, dir, contractsCnt,
+                                        lawsCnt, optRw, optCerts, t0, true
+                                    )
+                                } else {
+                                    rc
+                                }
+                            }
+                        )
                     }
-                )
-            }
+                }
+            )
         }
     )
 }

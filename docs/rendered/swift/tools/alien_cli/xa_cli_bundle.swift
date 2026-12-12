@@ -2571,9 +2571,10 @@ private func xacResolveDfsPrepped(_ stack: [Any], _ visiting: XacStrset, _ activ
                 return xacLetErrWith(
                     e((nil, e)),
                     (mpath(xacFindModFilePrepped(mname, entryR, libR, entryDir, libDir)))(),
-                    ({
-                        let mtxt = readFile(mpath)
-                        return xacLetOk(
+                    xacLetOkWith(
+                        e((nil, "Module error: " + e)),
+                        mtxt(xacTryReadFile(mpath))(),
+                        xacLetOk(
                             (info(xacMcScanFileImports(mcCtx, mpath, mtxt)))(),
                             ({
                                 let inlines = info[0]
@@ -2603,7 +2604,7 @@ private func xacResolveDfsPrepped(_ stack: [Any], _ visiting: XacStrset, _ activ
                                 }
                             }())
                         )
-                    }())
+                    )
                 )
             }
         }
@@ -2674,43 +2675,48 @@ private func xacResolveEntryDepsInfoMc(_ opts: XacOpts, _ entryPath: String, _ l
         if mcRes.0 == "err" {
             return mcRes
         } else {
-            let src = readFile(entryPath)
-            let mcCtx = (mcRes.0 == "ok" ? mcRes.1 : nil)
-            if !xacSrcMayHaveImportCodeP(src) {
-                return ("direct", (entryPath, src))
-            } else {
-                return xacLetOkWith(
-                    e(("err", e)),
-                    (info(xacMcScanFileImports(mcCtx, entryPath, src)))(),
-                    ({
-                        let inlines = info[0]
-                        let imps = info[1]
-                        let extImps = xacFilterExtImportsLoop(imps, inlines, nil)
-                        if extImps == nil {
-                            return ("direct", (entryPath, src))
-                        } else {
-                            let entryDir = xacDirname(entryPath)
-                            let libDir = opts["lib-dir"]
-                            let entryR = xacPrepModRoot(entryDir)
-                            let libR = xacPrepModRoot(libDir)
-                            let initSt = xacPushVisitFrames(reverse(extImps), 1, nil)
-                            return xacLetOkWith(
-                                e(("err", e)),
-                                (mods(xacResolveDfsPrepped(initSt, [:], nil, [:], 0, nil, entryDir, libDir, entryR, libR, mcCtx)))(),
-                                ({
-                                    let pairs = xacDepSourcePairs(mods, nil)
-                                    if (xacModuleOutputAliasP(opts["bin"], pairs) ||
-                                        (opts["expand-macros"] != nil && xacModuleOutputAliasP(opts["lean-out"], pairs))) {
-                                        return ("err", "output aliases an imported source")
-                                    } else {
-                                        return ("mods", append(mods, [[(entryPath, src), nil, nil, nil, vecGetOr(info, 3, nil)]]))
-                                    }
-                                }())
-                            )
-                        }
-                    }())
-                )
-            }
+            return xacLetOkWith(
+                e(("err", e)),
+                src(xacTryReadFile(entryPath))(),
+                ({
+                    let mcCtx = (mcRes.0 == "ok" ? mcRes.1 : nil)
+                    if !xacSrcMayHaveImportCodeP(src) {
+                        return ("direct", (entryPath, src))
+                    } else {
+                        return xacLetOkWith(
+                            e(("err", e)),
+                            (info(xacMcScanFileImports(mcCtx, entryPath, src)))(),
+                            ({
+                                let inlines = info[0]
+                                let imps = info[1]
+                                let extImps = xacFilterExtImportsLoop(imps, inlines, nil)
+                                if extImps == nil {
+                                    return ("direct", (entryPath, src))
+                                } else {
+                                    let entryDir = xacDirname(entryPath)
+                                    let libDir = opts["lib-dir"]
+                                    let entryR = xacPrepModRoot(entryDir)
+                                    let libR = xacPrepModRoot(libDir)
+                                    let initSt = xacPushVisitFrames(reverse(extImps), 1, nil)
+                                    return xacLetOkWith(
+                                        e(("err", e)),
+                                        (mods(xacResolveDfsPrepped(initSt, [:], nil, [:], 0, nil, entryDir, libDir, entryR, libR, mcCtx)))(),
+                                        ({
+                                            let pairs = xacDepSourcePairs(mods, nil)
+                                            if (xacModuleOutputAliasP(opts["bin"], pairs) ||
+                                                (opts["expand-macros"] != nil && xacModuleOutputAliasP(opts["lean-out"], pairs))) {
+                                                return ("err", "output aliases an imported source")
+                                            } else {
+                                                return ("mods", append(mods, [[(entryPath, src), nil, nil, nil, vecGetOr(info, 3, nil)]]))
+                                            }
+                                        }())
+                                    )
+                                }
+                            }())
+                        )
+                    }
+                }())
+            )
         }
     }
 }

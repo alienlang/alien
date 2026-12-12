@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 7 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -219,6 +219,22 @@ pub fn xar_format_ms(dt_ns: Val) -> Val {
 pub fn xar_regular_file_p(path: Val) -> Val {
     let st = sys_stat(path);
     ((!st.is_none()) && (!(al_truthy(&(nth(3, st))))))
+}
+
+/// Return true if a path exists on disk and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
+// !caps: (!fs-ro !try)
+pub fn xar_try_regular_file_p(path: String) -> bool {
+    let r = xa_try(
+        (|| {
+            sys_stat(path)
+        })
+    );
+    if (!(vecp(r) && al_eq(al_at(r, 0), sym("ok")))) {
+        None
+    } else {
+        let st = al_at(r, 1);
+        ((!st.is_none()) && ((!(al_truthy(&(nth(3, st))))) && ((nth(2, st) & 61440) == 32768)))
+    }
 }
 
 /// Unlink a temporary file only if the path is non-nil and refers to an existing regular file.

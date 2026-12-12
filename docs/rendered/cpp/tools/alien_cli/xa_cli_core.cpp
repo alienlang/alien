@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 248 fns, 0 structs | 54 effectful]
+// [Alien pure view (cpp) | 249 fns, 0 structs | 55 effectful]
 // effects: sys-exec=7
 
 #include <any>
@@ -1547,6 +1547,19 @@ template <typename A = AlVal>
     return al_at_c<1>(r);
   } else {
     return nullptr;
+  }
+}
+
+/// Read a file under xa-try, returning `(cons t bytes)` or `(cons nil err-msg)` so CLI/JSON modes never backtrace on EACCES.
+// effects: (!fs-ro !try)
+[[nodiscard]] XacResult<AlVal> xac_try_read_file(std::string path) {
+  const auto r = al_try([=]() -> AlVal {
+    return al_read_file(path);
+  });
+  if (al_is_vec(r) && al_eq(al_at_c<0>(r), al_sym("ok"))) {
+    return al_cons(true, al_at_c<1>(r));
+  } else {
+    return al_cons(nullptr, al_cat("cannot read file: ", path));
   }
 }
 

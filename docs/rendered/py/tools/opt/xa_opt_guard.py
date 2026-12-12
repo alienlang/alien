@@ -155,7 +155,10 @@ def xao_parse_args_loop(args: XaoStrList, opts: XaoOptsMap) -> tuple[bool, Any]:
         elif al_equal(a, "--self-test"):
             return xao_parse_args_loop(rest, map_put(opts, "self-test", True))
         elif al_equal(a, "--"):
-            return cons(True, opts)
+            if (rest is None):
+                return cons(True, opts)
+            else:
+                return cons(None, ("unexpected argument after --: " + head(rest)))
         else:
             return cons(None, ("unknown argument: " + a))
 

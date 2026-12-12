@@ -535,7 +535,7 @@ def xao_parse_law_forms(forms: list[Any]) -> tuple[bool, Any]:
 # Read, parse, and sanity-check a custom --laws file.
 # !caps: (!fs-ro !try)
 def xao_load_laws_file(path: str) -> tuple[bool, Any]:
-    if (not al_truthy(xao_regular_file_p(path))):
+    if (not al_truthy(xao_mod_file_p(path))):
         return cons(None, ("laws file not found: " + path))
     else:
         rd = xa_try((lambda : read_file(path)))

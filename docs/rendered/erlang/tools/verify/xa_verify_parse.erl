@@ -217,12 +217,19 @@ xan_ceil_div(A, D) ->
         false -> (Q + 1)
     end.
 
-%% Return true if a filesystem path exists and is not a directory according to sys-stat.
-% !caps: !fs-ro
+%% Return true if a filesystem path exists and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
+% !caps: (!fs-ro !try)
 % -spec xan_regular_file_p(string()) -> boolean().
 xan_regular_file_p(Path) ->
-    St = sys_stat(Path),
-    ((not (St =:= nil orelse St =:= [])) andalso (not al_truthy(al_nth(3, St)))).
+    R = al_try(fun() -> sys_stat(Path) end),
+    case (not ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= ok))) of
+        true -> nil;
+        false ->
+            St = al_at(R, 1),
+            ((not (St =:= nil orelse St =:= [])) andalso
+                (not al_truthy(al_nth(3, St))) andalso
+                ((al_nth(2, St) band 61440) =:= 32768))
+    end.
 
 %% Format a nanosecond duration as milliseconds with one decimal place.
 % -spec xan_format_ms(any()) -> string().
@@ -5008,6 +5015,11 @@ al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_sym(S) when is_list(S) -> list_to_atom(S);
 al_sym(A) when is_atom(A) -> A.
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

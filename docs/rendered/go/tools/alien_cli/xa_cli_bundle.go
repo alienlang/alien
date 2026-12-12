@@ -3061,9 +3061,10 @@ func xacResolveDfsPrepped(stack []any, visiting XacStrset, active XacStrlist, vi
 				return xacLetErrWith(
 					e(alCons(nil, e)),
 					(mpath(xacFindModFilePrepped(mname, entryR, libR, entryDir, libDir)))(),
-					func() any {
-						mtxt := readFile(mpath)
-						return xacLetOk(
+					xacLetOkWith(
+						e(alCons(nil, alCat("Module error: ", e))),
+						mtxt(xacTryReadFile(mpath))(),
+						xacLetOk(
 							(info(xacMcScanFileImports(mcCtx, mpath, mtxt)))(),
 							func() any {
 								inlines := alAt(info, 0)
@@ -3092,8 +3093,8 @@ func xacResolveDfsPrepped(stack []any, visiting XacStrset, active XacStrlist, vi
 									)
 								}
 							}(),
-						)
-					}(),
+						),
+					),
 				)
 			}
 		}
@@ -3170,58 +3171,63 @@ func xacResolveEntryDepsInfoMc(opts XacOpts, entryPath string, libOk bool, preMc
 		if alEq(alHead(mcRes), alSym("err")) {
 			return mcRes
 		} else {
-			src := readFile(entryPath)
-			mcCtx := func() any { if alEq(alHead(mcRes), alSym("ok")) { return alTail(mcRes) }; return nil }()
-			if (!alTruthy(xacSrcMayHaveImportCodeP(src))) {
-				return alCons(alSym("direct"), alCons(entryPath, src))
-			} else {
-				return xacLetOkWith(
-					e(alCons(alSym("err"), e)),
-					(info(xacMcScanFileImports(mcCtx, entryPath, src)))(),
-					func() any {
-						inlines := alAt(info, 0)
-						imps := alAt(info, 1)
-						extImps := xacFilterExtImportsLoop(imps, inlines, nil)
-						if (extImps == nil) {
-							return alCons(alSym("direct"), alCons(entryPath, src))
-						} else {
-							entryDir := xacDirname(entryPath)
-							libDir := alGet(opts, "lib-dir")
-							entryR := xacPrepModRoot(entryDir)
-							libR := xacPrepModRoot(libDir)
-							initSt := xacPushVisitFrames(reverse(extImps), 1, nil)
-							return xacLetOkWith(
-								e(alCons(alSym("err"), e)),
-								mods(
-									xacResolveDfsPrepped(
-										initSt,
-										map[any]any{},
-										nil,
-										map[any]any{},
-										0,
-										nil,
-										entryDir,
-										libDir,
-										entryR,
-										libR,
-										mcCtx,
-									),
-								)(),
-								func() any {
-									pairs := xacDepSourcePairs(mods, nil)
-									if (alTruthy(xacModuleOutputAliasP(alGet(opts, "bin"), pairs)) ||
-										(alTruthy(alGet(opts, "expand-macros")) &&
-											alTruthy(xacModuleOutputAliasP(alGet(opts, "lean-out"), pairs)))) {
-										return alCons(alSym("err"), "output aliases an imported source")
-									} else {
-										return alCons(alSym("mods"), append(mods, []any{[]any{alCons(entryPath, src), nil, nil, nil, alVecGetOr(info, 3, nil)}}))
-									}
-								}(),
-							)
-						}
-					}(),
-				)
-			}
+			return xacLetOkWith(
+				e(alCons(alSym("err"), e)),
+				src(xacTryReadFile(entryPath))(),
+				func() any {
+					mcCtx := func() any { if alEq(alHead(mcRes), alSym("ok")) { return alTail(mcRes) }; return nil }()
+					if (!alTruthy(xacSrcMayHaveImportCodeP(src))) {
+						return alCons(alSym("direct"), alCons(entryPath, src))
+					} else {
+						return xacLetOkWith(
+							e(alCons(alSym("err"), e)),
+							(info(xacMcScanFileImports(mcCtx, entryPath, src)))(),
+							func() any {
+								inlines := alAt(info, 0)
+								imps := alAt(info, 1)
+								extImps := xacFilterExtImportsLoop(imps, inlines, nil)
+								if (extImps == nil) {
+									return alCons(alSym("direct"), alCons(entryPath, src))
+								} else {
+									entryDir := xacDirname(entryPath)
+									libDir := alGet(opts, "lib-dir")
+									entryR := xacPrepModRoot(entryDir)
+									libR := xacPrepModRoot(libDir)
+									initSt := xacPushVisitFrames(reverse(extImps), 1, nil)
+									return xacLetOkWith(
+										e(alCons(alSym("err"), e)),
+										mods(
+											xacResolveDfsPrepped(
+												initSt,
+												map[any]any{},
+												nil,
+												map[any]any{},
+												0,
+												nil,
+												entryDir,
+												libDir,
+												entryR,
+												libR,
+												mcCtx,
+											),
+										)(),
+										func() any {
+											pairs := xacDepSourcePairs(mods, nil)
+											if (alTruthy(xacModuleOutputAliasP(alGet(opts, "bin"), pairs)) ||
+												(alTruthy(alGet(opts, "expand-macros")) &&
+													alTruthy(xacModuleOutputAliasP(alGet(opts, "lean-out"), pairs)))) {
+												return alCons(alSym("err"), "output aliases an imported source")
+											} else {
+												return alCons(alSym("mods"), append(mods, []any{[]any{alCons(entryPath, src), nil, nil, nil, alVecGetOr(info, 3, nil)}}))
+											}
+										}(),
+									)
+								}
+							}(),
+						)
+					}
+				}(),
+			)
 		}
 	}
 }
