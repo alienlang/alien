@@ -3604,7 +3604,9 @@ def xa_air_opt_lv_fmm2_s2(la, pn, lp, iv, fx):
 # local
 def xa_air_opt_lv_find_fmm2_all(hps, k: int, step2_p, cmap, lp, iv, fx, ety, items, cidxs):
     if (hps is None):
-        if (pairp(items) and (xa_list_len(items) <= 4)):
+        if (pairp(items) and
+            (xa_list_len(items) <= 4) and
+            al_truthy(xa_air_opt_lv_fmm_cidxs_ok_p(cidxs, items))):
             return [
                 ety,
                 reverse(items),
@@ -3619,7 +3621,7 @@ def xa_air_opt_lv_find_fmm2_all(hps, k: int, step2_p, cmap, lp, iv, fx, ety, ite
         la = nth(k, lp[6])
         if (al_num_eq(k, iv[0]) or al_equal(la, [sym("var"), pn])):
             return xa_air_opt_lv_find_fmm2_all(tail(hps), al_wrap((k + 1)), step2_p, cmap, lp, iv, fx, ety, items, cidxs)
-        elif ((k in cmap) and al_truthy(xa_air_opt_lv_fr_cache_la_ok_p(la, pn, fx))):
+        elif ((k in cmap) and al_truthy(xa_air_opt_lv_fmm_cache_la_ok_p(la, pn, cmap.get(k), lp, fx))):
             return xa_air_opt_lv_find_fmm2_all(tail(hps), al_wrap((k + 1)), step2_p, cmap, lp, iv, fx, ety, items, cons(cons(k, cmap.get(k)), cidxs))
         elif (not al_equal(nth(1, p), "f64")):
             return None
@@ -5205,37 +5207,14 @@ def xa_air_opt_lv_fr_scan(wl, lds, scs, has_ld, nops: int):
         else:
             return xa_air_opt_lv_fr_scan(tail(wl), lds, scs, has_ld, nops)
 
-# True when latch arg `la` of cache param `cnm` only keeps `cnm` or resets it to `nil` (directly or via `l.select`).
+# True when latch arg `la` unconditionally resets cache param `cnm` to `nil` and `cnm` has no in-loop uses (2 exit uses).
 def xa_air_opt_lv_fr_cache_la_ok_p(la, cnm, fx):
-    op = xa_air_opt_loop_def_op(la, fx)
-    as_ = xa_air_opt_loop_def_args(la, fx)
-    cv = [sym("var"), cnm]
+    blocks = fx[0]
     return (
-        al_equal(la, cv) or
+        al_equal(xa_air_opt_loop_def_op(la, fx), "h.const") and
         (
-            (al_equal(op, "h.const") and al_equal(as_, [[sym("imm-nil")]])) or
-            (
-                al_equal(op, "l.select") and
-                (
-                    al_bool(al_num_eq(xa_list_len(as_), 3)) and
-                    (
-                        (
-                            al_equal(nth(2, as_), cv) and
-                            (
-                                al_equal(xa_air_opt_loop_def_op(nth(1, as_), fx), "h.const") and
-                                al_equal(xa_air_opt_loop_def_args(nth(1, as_), fx), [[sym("imm-nil")]])
-                            )
-                        ) or
-                        (
-                            al_equal(nth(1, as_), cv) and
-                            (
-                                al_equal(xa_air_opt_loop_def_op(nth(2, as_), fx), "h.const") and
-                                al_equal(xa_air_opt_loop_def_args(nth(2, as_), fx), [[sym("imm-nil")]])
-                            )
-                        )
-                    )
-                )
-            )
+            al_equal(xa_air_opt_loop_def_args(la, fx), [[sym("imm-nil")]]) and
+            al_bool(al_num_eq(xa_air_opt_lv_var_uses(blocks, 0, al_len(blocks), [sym("var"), cnm], 0), 2))
         )
     )
 

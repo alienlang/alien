@@ -528,7 +528,6 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_air_s3_uw_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto uw_m, auto valtbl);
 [[nodiscard]] AlVal xa_air_s3_uw_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto uw_m, auto valtbl);
 [[nodiscard]] AlVal xa_air_opt_lv_fr_tree_op(auto op, int64_t delta, auto lp, auto iv, auto fx, int64_t d);
-[[nodiscard]] AlVal xa_air_opt_lv_fr_cache_la_ok_p(auto la, auto cnm, auto fx);
 [[nodiscard]] AlVal xa_air_opt_lv_fr_find_a(auto want, auto d1, auto used);
 
 /// True when indexed memory op scale `isc` and index `idx` access unit-strided lane `u` of stride `sc`: either
@@ -6089,7 +6088,9 @@ inline std::string al_string_downcase(std::string s) {
 // local
 [[nodiscard]] AlVal xa_air_opt_lv_find_fmm2_all(auto hps, int64_t k, auto step2_p, auto cmap, auto lp, auto iv, auto fx, auto ety, auto items, auto cidxs) {
   if (al_is_null(hps)) {
-    if (al_is_pair(items) && (xa_list_len(items) <= int64_t{4})) {
+    if (al_is_pair(items) &&
+      (xa_list_len(items) <= int64_t{4}) &&
+      al_truthy(xa_air_opt_lv_fmm_cidxs_ok_p(cidxs, items))) {
       return std::vector<AlVal>{
         ety,
         al_reverse(items),
@@ -6124,7 +6125,8 @@ inline std::string al_string_downcase(std::string s) {
         items,
         cidxs
       );
-    } else if (al_has(cmap, k) && al_truthy(xa_air_opt_lv_fr_cache_la_ok_p(la, pn, fx))) {
+    } else if (al_has(cmap, k) &&
+      al_truthy(xa_air_opt_lv_fmm_cache_la_ok_p(la, pn, al_get(cmap, k), lp, fx))) {
       return xa_air_opt_lv_find_fmm2_all(
         al_tail(hps),
         al_fx_add(k, int64_t{1}),
@@ -8673,21 +8675,18 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// True when latch arg `la` of cache param `cnm` only keeps `cnm` or resets it to `nil` (directly or via `l.select`).
+/// True when latch arg `la` unconditionally resets cache param `cnm` to `nil` and `cnm` has no in-loop uses (2 exit uses).
 [[nodiscard]] AlVal xa_air_opt_lv_fr_cache_la_ok_p(auto la, auto cnm, auto fx) {
-  const auto op = xa_air_opt_loop_def_op(la, fx);
-  const auto as = xa_air_opt_loop_def_args(la, fx);
-  const auto cv = al_list(al_sym("var"), cnm);
-  return (al_equal(la, cv) ||
-    (al_equal(op, "h.const") && al_equal(as, al_list(al_list(al_sym("imm-nil"))))) ||
-    (al_equal(op, "l.select") &&
-      (xa_list_len(as) == int64_t{3}) &&
-      ((al_equal(al_nth(int64_t{2}, as), cv) &&
-          al_equal(xa_air_opt_loop_def_op(al_nth(int64_t{1}, as), fx), "h.const") &&
-          al_equal(xa_air_opt_loop_def_args(al_nth(int64_t{1}, as), fx), al_list(al_list(al_sym("imm-nil"))))) ||
-        (al_equal(al_nth(int64_t{1}, as), cv) &&
-          al_equal(xa_air_opt_loop_def_op(al_nth(int64_t{2}, as), fx), "h.const") &&
-          al_equal(xa_air_opt_loop_def_args(al_nth(int64_t{2}, as), fx), al_list(al_list(al_sym("imm-nil"))))))));
+  const auto blocks = al_at_c<0>(fx);
+  return (al_equal(xa_air_opt_loop_def_op(la, fx), "h.const") &&
+    al_equal(xa_air_opt_loop_def_args(la, fx), al_list(al_list(al_sym("imm-nil")))) &&
+    (xa_air_opt_lv_var_uses(
+      blocks,
+      int64_t{0},
+      al_len(blocks),
+      al_list(al_sym("var"), cnm),
+      int64_t{0}
+    ) == int64_t{2}));
 }
 
 /// Classify header params `hps[k..]`: returns `(accs . cidxs)` when every param is IV, invariant, proven cache, or `f64` acc.
