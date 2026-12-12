@@ -1914,52 +1914,6 @@
               (xa-air-opt-loop-iv-sar-ins-hdr (car rw) fh ivx sar0 nil)
               cblks)))))))
 
-;; Rewrite the cloned `l.eq`/`l.ne` loop guard `cn` in `gbn` to `l.uge`/`l.ult` (with IV `xn` on the left) once the
-;; fast-clone dispatch proved `0 <= b0 < lim`, `lim + c > lim`, and `(lim - b0) & (c - 1) = 0` (exact landing):
-;; bit-exact on every iteration and exposes `0 <=u iv <u lim` directly to AIR-L and MIR verifiers.
-(def- xa-air-opt-loop-eq2u-insts (insts (i i64) (n i64) cn xn eop nop acc)
-  (if (fx>= i n)
-    (xa-air-list-to-vec (reverse acc))
-    (let* ((ins (vec-ref insts i))
-           (ds (xa-air-inst-dsts ins))
-           (d0 (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
-           (op (if (equal d0 cn) (xa-air-opt-licm-opstr (xa-air-inst-op ins)) nil))
-           (as (if (equal op eop) (xa-air-inst-args ins) nil))
-           (nins (cond
-                   ((and (fx= (xa-list-len as) 2) (xa-air-opt-licm-var-p (nth 0 as)) (equal (nth 1 (nth 0 as)) xn))
-                    (xa-air-mk-inst ds nop as (xa-air-inst-facts ins) (xa-air-inst-src ins) nil))
-                   ((and (fx= (xa-list-len as) 2) (xa-air-opt-licm-var-p (nth 1 as)) (equal (nth 1 (nth 1 as)) xn))
-                    (xa-air-mk-inst ds nop (list (nth 1 as) (nth 0 as))
-                      (xa-air-inst-facts ins) (xa-air-inst-src ins) nil))
-                   (t ins))))
-      (xa-air-opt-loop-eq2u-insts insts (fx+ i 1) n cn xn eop nop (cons nins acc)))))
-
-(def- xa-air-opt-loop-eq2u-blks (blks gbn cn xn eop nop acc)
-  (if (null blks) (reverse acc)
-    (let* ((b (car blks))
-           (b1 (if (equal (xa-air-blk-name b) gbn)
-                 (let ((is (xa-air-blk-insts b)))
-                   (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
-                     (xa-air-opt-loop-eq2u-insts is 0 (vec-len is) cn xn eop nop nil)
-                     (xa-air-blk-term b) (xa-air-blk-attrs b)))
-                 b)))
-      (xa-air-opt-loop-eq2u-blks (cdr blks) gbn cn xn eop nop (cons b1 acc)))))
-
-(def- xa-air-opt-loop-eq-to-u (cblks lp iv dk fx blocks bmap vmap)
-  (let* ((gbn (if (and (vec-ref iv 15) (null (vec-ref iv 13)) (fx= (vec-ref iv 14) 0))
-                (get bmap (xa-air-blk-name (vec-ref blocks (vec-ref iv 12))))
-                nil))
-         (cv (if (null gbn) nil (get vmap (vec-ref iv 10))))
-         (cn (if (xa-air-opt-licm-var-p cv) (nth 1 cv) nil))
-         (x (vec-ref iv 3))
-         (xn (if (and (not (null cn)) (xa-air-opt-licm-var-p x))
-               (let ((rx (get vmap (nth 1 x)))) (if (xa-air-opt-licm-var-p rx) (nth 1 rx) (nth 1 x)))
-               nil)))
-    (if (null xn)
-      cblks
-      (let ((inv (vec-ref iv 11)))
-        (xa-air-opt-loop-eq2u-blks cblks gbn cn xn (if inv "l.eq" "l.ne") (if inv "l.uge" "l.ult") nil)))))
-
 ;; Stamp `"lv-bce-fh"` on BCE fast-clone header `fh` (whose dispatch proved `lim + c > lim` and `B0 < lim`).
 (def- xa-air-opt-loop-tag-bce-fh (blks fh acc)
   (if (null blks) (reverse acc)
