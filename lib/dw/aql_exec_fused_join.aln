@@ -1942,6 +1942,7 @@
                   ((p/PredCmp p/CmpNe (p/ExprCol c) (p/ExprLit (s/DwValStr _))) c) ((p/PredCmp p/CmpNe (p/ExprLit (s/DwValStr _)) (p/ExprCol c)) c) (_ -1))))
         (if (and (fx>= fc 0) (fx< fc (s/dw-schema-col-count sc))
                  (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) fc)) (s/DwStrDict t) (_ nil))
+                 (sf/dw-fast-col-is-strdict-p sts fc 0 (pvec-len sts))
                  (sf/dw-fast-col-nonnull-p sts fc 0 (pvec-len sts))) fc -1))))
 
   (def- ext-r0-cols ((rsc s/DwSchema) (cols (pvec c/DwColChunk)) (i i64) (n i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
