@@ -349,6 +349,16 @@ async function splitMediaDecodeAndPaintE2e() {
     assert.equal(spoofItems[0].payload, dataUri);
     assert.equal(spoofItems[1].key, "iseq:0");
 
+    // Unclosed <img tag at EOF must be dropped identically to HTML5 tokenizer (no parser differential).
+    const unclosedItems = extractInlineMediaViaImgdecWasm(I, `<img src="${dataUri}"`, 24);
+    assert.equal(unclosedItems.length, 0, "imgdec must drop unclosed <img tag at EOF");
+
+    // Deep nested DOM (64 nested divs, default BrowserLimits max_depth) must render without Stack overflow under --wasm-no-tail-call.
+    const deepHtml = "<!doctype html><html><body>" + "<div>".repeat(64) + "ok" + "</div>".repeat(64) + "</body></html>";
+    const deepPx = W.withStrings(["https://v12.example.com/", deepHtml], (u, h) =>
+      W.callRawBytes("browser_render_web_rgba", [...u, ...h, 128n, 128n, 16n, 0n, 0n], W.frame, fbCap, fbCap));
+    assert.ok(deepPx && deepPx.length === fbCap, "64-deep nested DOM must render cleanly under --wasm-no-tail-call");
+
     // Verify production inline-media classifier routes iseq:<idx> raw <svg> as non-data-URI and idata:/data: as data URI.
     assert.equal(isInlineMediaDataUri({ key: "iseq:0", kind: "svg", payload: redSvg }), false);
     assert.equal(isInlineMediaDataUri({ key: "iseq:1", payload: redSvg }), false);
@@ -1017,6 +1027,14 @@ async function v18ShellGuardsAndFourTierWasmE2e() {
   const mem64 = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x04, 0x01, 0x05, 0x01, 0x10]);
   assert.equal(validateWasmMemoryCeiling(mem64, 1024, false), false, "memory64 must be rejected");
   assert.equal(validateWasmMemoryCeiling(new Uint8Array([0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0, 5, 4, 1, 1, 1, 10]), 1024, false), false, "bad magic rejected");
+  // Imported exception tag (kind=4 in import section) must be rejected when requireNoEh=true
+  const importedTagWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x02, 0x08, 0x01, 0x01, 0x61, 0x01, 0x62, 0x04, 0x00, 0x00,
+    0x05, 0x04, 0x01, 0x01, 0x01, 0x0a,
+  ]);
+  assert.equal(validateWasmMemoryCeiling(importedTagWasm, 1024, true), false, "imported EH tag must be rejected when requireNoEh=true");
+  assert.equal(validateWasmMemoryCeiling(importedTagWasm, 1024, false), true, "imported EH tag permitted when requireNoEh=false");
   const freedScratch = [];
   const fakeW = new AlienWasm({
     memory: { buffer: new ArrayBuffer(4096) },
