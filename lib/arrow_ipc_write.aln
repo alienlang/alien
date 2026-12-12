@@ -103,7 +103,7 @@
   ;; Appends the low w bytes of x little-endian using inline strbuf stores (zero temporary string allocation).
   (def- push-int! ((b !strbuf) (x int) (w i64)) -> !strbuf
     (case w
-      ((1) (strbuf-push-byte! b (mod x 256)))
+      ((1) (let ((lo (mod x 256))) (strbuf-push-byte! b (if (fixnump lo) lo 0))))
       ((2) (strbuf-push-u16! b x))
       ((4) (strbuf-push-u32! b x))
       (else (strbuf-push-u64! b x))))
@@ -281,7 +281,8 @@
   ;; Appends x as w bytes of little-endian two's complement directly into b.
   (def- le-bytes! ((x int) (w i64) (b !strbuf)) -> !strbuf
     (if (fx<= w 0) b
-      (let ((lo (mod x 256))) (le-bytes! (/ (- x lo) 256) (fx- w 1) (strbuf-push-byte! b lo)))))
+      (let ((lo (mod x 256)))
+        (le-bytes! (/ (- x lo) 256) (fx- w 1) (strbuf-push-byte! b (if (fixnump lo) lo 0))))))
 
   ;; Packs decimals directly into one exact-sized strbuf, refusing values outside the precision.
   (def- pack-decimals ((xs (list int)) (w i64) (bound int) (b !strbuf)) -> (r/Result str str)

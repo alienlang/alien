@@ -20,7 +20,9 @@
 
   ;; Fixed-width hex of a nonnegative integer.
   (def- hex-int ((x int) (digits i64) (acc str)) -> str
-    (if (fx= digits 0) acc (hex-int (/ x 16) (fx- digits 1) (cat (hex-digit (mod x 16)) acc))))
+    (if (fx= digits 0) acc
+      (let ((d (mod x 16)))
+        (hex-int (/ x 16) (fx- digits 1) (cat (hex-digit (if (fixnump d) d 0)) acc)))))
 
   ;; Two's-complement wrap of an exact integer to 64 bits (INT96 conversions wrap like other 64-bit readers).
   (def- wrap64 ((x int)) -> int
