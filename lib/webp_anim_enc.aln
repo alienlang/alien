@@ -584,37 +584,35 @@
   ;; Frame encoding step and sticky-validity auto-crop state machine
   ;; ---------------------------------------------------------------------------
 
-  ;; Updates AnimState after encoding one frame and continues the frame loop.
-  (def- finish-frame-step ((st AnimState) (rest (list AnimFrameSpec)) (canvas !u8-vec)
+  ;; Updates AnimState after encoding one frame and returns the new AnimState.
+  (def- finish-frame-step ((st AnimState)
                            (ex i64) (ey i64) (ew i64) (eh i64) (dur i64) (eblend bool)
                            (edisp bool) (fpx i64) (chunk str) (has-alpha bool)
-                           (work-used i64) (next-valid bool) (is-f0-full bool))
-                           -> (res/Result (pair AnimState (list EncodedFrame)) str)
+                           (work-used i64) (next-valid bool) (is-f0-full bool)) -> AnimState
     (let* ((opts (animstate-opts st))
            (idx (animstate-idx st))
            (clen (len chunk))
            (anmf-bytes (fx+ 24 clen))
            (ef (make-encodedframe ex ey ew eh dur eblend edisp chunk))
            (bg-opaque (fx= (fxand (fxshr (animencopts-bg-argb opts) 24) 255) 255))
-           (disp-alpha (and (fx> idx 0) (animstate-prev-disp st) (not is-f0-full) (not bg-opaque)))
-           (st1 (make-animstate opts
-                                (fx+ idx 1)
-                                (fx+ (animstate-cum-dur st) dur)
-                                (fx+ (animstate-cum-px st) fpx)
-                                (fx+ (animstate-cur-out st) anmf-bytes)
-                                (fx+ (animstate-live-mem st) clen)
-                                (fx- (animstate-rem-work st) work-used)
-                                (or (animstate-any-alpha st) (or has-alpha disp-alpha))
-                                (if (fx= idx 0) is-f0-full (animstate-f0-full st))
-                                next-valid
-                                edisp
-                                (cons ef (animstate-frames st)))))
-      (encode-frames-loop st1 rest canvas)))
+           (disp-alpha (and (fx> idx 0) (animstate-prev-disp st) (not is-f0-full) (not bg-opaque))))
+      (make-animstate opts
+                      (fx+ idx 1)
+                      (fx+ (animstate-cum-dur st) dur)
+                      (fx+ (animstate-cum-px st) fpx)
+                      (fx+ (animstate-cur-out st) anmf-bytes)
+                      (fx+ (animstate-live-mem st) clen)
+                      (fx- (animstate-rem-work st) work-used)
+                      (or (animstate-any-alpha st) (or has-alpha disp-alpha))
+                      (if (fx= idx 0) is-f0-full (animstate-f0-full st))
+                      next-valid
+                      edisp
+                      (cons ef (animstate-frames st)))))
 
-  ;; Finishes an auto-cropped lossless frame after diffing and updating affine !u8-vec canvas.
-  (def- finish-autocrop-diff ((st AnimState) (spec AnimFrameSpec) (rest (list AnimFrameSpec))
-                              (canvas !u8-vec) (cw i64) (ch-h i64) (fpx i64) (rem-out i64)
-                              (box CropBox)) -> (res/Result (pair AnimState (list EncodedFrame)) str)
+  ;; Finishes an auto-cropped lossless frame from computed CropBox and returns updated AnimState.
+  (def- finish-autocrop-diff ((st AnimState) (spec AnimFrameSpec)
+                              (cw i64) (ch-h i64) (fpx i64) (rem-out i64)
+                              (box CropBox)) -> (res/Result AnimState str)
     (let* ((opts (animstate-opts st))
            (im (animframespec-image spec))
            (dur (animframespec-duration-ms spec))
@@ -627,9 +625,9 @@
                                          (animstate-rem-work st) rem-out crop-work)
              ((res/Err e) (res/Err e))
              ((res/Ok enc)
-              (finish-frame-step st rest canvas 0 0 1 1 dur t nil fpx
-                                 (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
-                                 (encodedchunk-work-used enc) t nil)))))
+              (res/Ok (finish-frame-step st 0 0 1 1 dur t nil fpx
+                                         (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
+                                         (encodedchunk-work-used enc) t nil))))))
         (let* ((x0e (fxand (cropbox-x0 box) -2))
                (y0e (fxand (cropbox-y0 box) -2))
                (w1 (fx+ (fx- (cropbox-x1 box) x0e) 1))
@@ -652,120 +650,70 @@
                                                   (animstate-rem-work st) rem-out (fx+ crop-work crop-px))
                       ((res/Err e) (res/Err e))
                       ((res/Ok enc)
-                       (finish-frame-step st rest canvas x0e y0e w1 h1 dur nil nil fpx
-                                          (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
-                                          (encodedchunk-work-used enc) t nil))))))))))))
+                       (res/Ok (finish-frame-step st x0e y0e w1 h1 dur nil nil fpx
+                                                  (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
+                                                  (encodedchunk-work-used enc) t nil)))))))))))))
 
-  ;; Tail-recursively diffs and updates pixels across scanline y of affine !u8-vec canvas.
-  (def- diff-update-px! ((st AnimState) (spec AnimFrameSpec) (rest (list AnimFrameSpec))
-                         (canvas !u8-vec) (im img/Image) (cw i64) (ch-h i64) (fpx i64) (rem-out i64)
-                         (buf u8-vec) (soff i64) (coff i64) (x i64) (y i64)
-                         (ch i64) (depth i64) (cs sym) (step i64)
-                         (has bool) (x0 i64) (y0 i64) (x1 i64) (y1 i64))
-                         -> (res/Result (pair AnimState (list EncodedFrame)) str)
-    (if (fx>= x cw)
-      (diff-update-rows! st spec rest canvas im cw ch-h fpx rem-out (fx+ y 1)
-                         (make-cropbox has x0 y0 x1 y1))
-      (let* ((spx (read-rgba32 buf (fx+ soff (fx* x step)) ch depth cs))
-             (cpos (fx+ coff (fxshl x 2)))
-             (cpx (u8-vec-u32-at canvas cpos)))
-        (if (fx= spx cpx)
-          (diff-update-px! st spec rest canvas im cw ch-h fpx rem-out buf soff coff
-                           (fx+ x 1) y ch depth cs step has x0 y0 x1 y1)
-          (let (((c1 !u8-vec) (u8-vec-set-u32 canvas cpos spx)))
-            (if has
-              (diff-update-px! st spec rest c1 im cw ch-h fpx rem-out buf soff coff
-                               (fx+ x 1) y ch depth cs step t
-                               (min2 x0 x) (min2 y0 y) (max2 x1 x) (max2 y1 y))
-              (diff-update-px! st spec rest c1 im cw ch-h fpx rem-out buf soff coff
-                               (fx+ x 1) y ch depth cs step t x y x y)))))))
+  ;; Strictly self-tail-recursive canvas diff + update (O(1) stack under --wasm-no-tail-call).
+  ;; Writes computed CropBox (has, x0, y0, x1, y1) as 5 u32 words into canvas[tbase .. tbase+20).
+  (def- diff-update-canvas! ((canvas !u8-vec) (tbase i64) (im img/Image) (cw i64) (ch-h i64)
+                             (ch i64) (depth i64) (cs sym) (step i64) (srow i64)
+                             (buf u8-vec) (soff i64) (coff i64) (x i64) (y i64)
+                             (has bool) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> !u8-vec
+    (cond
+      ((fx>= y ch-h)
+       (let* (((c1 !u8-vec) (u8-vec-set-u32 canvas tbase (if has 1 0)))
+              ((c2 !u8-vec) (u8-vec-set-u32 c1 (fx+ tbase 4) x0))
+              ((c3 !u8-vec) (u8-vec-set-u32 c2 (fx+ tbase 8) y0))
+              ((c4 !u8-vec) (u8-vec-set-u32 c3 (fx+ tbase 12) x1)))
+         (u8-vec-set-u32 c4 (fx+ tbase 16) y1)))
+      ((fx>= x cw)
+       (let ((ny (fx+ y 1)))
+         (if (fx>= ny ch-h)
+           (diff-update-canvas! canvas tbase im cw ch-h ch depth cs step srow buf soff coff 0 ny has x0 y0 x1 y1)
+           (let ((sr (row-slice-ref im ny srow)))
+             (diff-update-canvas! canvas tbase im cw ch-h ch depth cs step srow
+                                  (car sr) (cdr sr) (fxshl (fx* ny cw) 2) 0 ny has x0 y0 x1 y1)))))
+      (t
+       (let* ((spx (read-rgba32 buf (fx+ soff (fx* x step)) ch depth cs))
+              (cpos (fx+ coff (fxshl x 2)))
+              (cpx (u8-vec-u32-at canvas cpos)))
+         (if (fx= spx cpx)
+           (diff-update-canvas! canvas tbase im cw ch-h ch depth cs step srow buf soff coff
+                                (fx+ x 1) y has x0 y0 x1 y1)
+           (let (((c1 !u8-vec) (u8-vec-set-u32 canvas cpos spx)))
+             (if has
+               (diff-update-canvas! c1 tbase im cw ch-h ch depth cs step srow buf soff coff
+                                    (fx+ x 1) y t (min2 x0 x) (min2 y0 y) (max2 x1 x) (max2 y1 y))
+               (diff-update-canvas! c1 tbase im cw ch-h ch depth cs step srow buf soff coff
+                                    (fx+ x 1) y t x y x y))))))))
 
-  ;; Tail-recursively diffs and updates scanlines y..ch-h of affine !u8-vec canvas, then encodes crop.
-  (def- diff-update-rows! ((st AnimState) (spec AnimFrameSpec) (rest (list AnimFrameSpec))
-                           (canvas !u8-vec) (im img/Image) (cw i64) (ch-h i64) (fpx i64) (rem-out i64)
-                           (y i64) (box CropBox)) -> (res/Result (pair AnimState (list EncodedFrame)) str)
-    (if (fx>= y ch-h)
-      (finish-autocrop-diff st spec rest canvas cw ch-h fpx rem-out box)
-      (let* ((ch (img/image-channels im))
-             (depth (img/image-depth im))
-             (cs (img/image-colorspace im))
-             (step (fx* ch (fxshr depth 3)))
-             (sr (row-slice-ref im y (fx* cw step)))
-             (coff (fxshl (fx* y cw) 2)))
-        (diff-update-px! st spec rest canvas im cw ch-h fpx rem-out (car sr) (cdr sr) coff
-                         0 y ch depth cs step (cropbox-has-diff box) (cropbox-x0 box)
-                         (cropbox-y0 box) (cropbox-x1 box) (cropbox-y1 box)))))
+  ;; Runs single-pass diff + update on canvas and returns (canvas !u8-vec) with CropBox in trailing 20B.
+  (def- run-autocrop-diff! ((canvas !u8-vec) (im img/Image) (cw i64) (ch-h i64)) -> !u8-vec
+    (let* ((ch (img/image-channels im))
+           (depth (img/image-depth im))
+           (cs (img/image-colorspace im))
+           (step (fx* ch (fxshr depth 3)))
+           (srow (fx* cw step))
+           (sr (row-slice-ref im 0 srow))
+           (tbase (fxshl (fx* cw ch-h) 2)))
+      (diff-update-canvas! canvas tbase im cw ch-h ch depth cs step srow (car sr) (cdr sr) 0 0 0 nil 0 0 0 0)))
 
-  ;; Encodes an auto-cropped lossless full-canvas frame when canvas-valid is true.
-  (def- encode-autocrop-diff ((st AnimState) (spec AnimFrameSpec) (rest (list AnimFrameSpec))
-                              (canvas !u8-vec) (cw i64) (ch-h i64) (fpx i64) (rem-out i64))
-                              -> (res/Result (pair AnimState (list EncodedFrame)) str)
-    (if (fx< (animstate-rem-work st) (fx* cw ch-h))
-      (res/Err "webp-anim: work budget exceeded")
-      (diff-update-rows! st spec rest canvas (animframespec-image spec) cw ch-h fpx rem-out 0
-                         (make-cropbox nil 0 0 0 0))))
+  ;; Reads CropBox stored in canvas[tbase .. tbase+20) without consuming affine canvas.
+  (def- read-cropbox ((canvas &u8-vec) (tbase i64)) -> CropBox
+    (make-cropbox (not (fx= (u8-vec-u32-at canvas tbase) 0))
+                  (u8-vec-u32-at canvas (fx+ tbase 4))
+                  (u8-vec-u32-at canvas (fx+ tbase 8))
+                  (u8-vec-u32-at canvas (fx+ tbase 12))
+                  (u8-vec-u32-at canvas (fx+ tbase 16))))
 
-  ;; Encodes one validated AnimFrameSpec and updates tracked auto-crop canvas when enabled.
-  (def- encode-one-frame ((st AnimState) (spec AnimFrameSpec) (rest (list AnimFrameSpec))
-                          (canvas !u8-vec)) -> (res/Result (pair AnimState (list EncodedFrame)) str)
-    (let* ((opts (animstate-opts st))
-           (cw (animencopts-canvas-w opts))
-           (ch-h (animencopts-canvas-h opts))
-           (im (animframespec-image spec))
-           (fx (animframespec-x spec))
-           (fy (animframespec-y spec))
-           (fw (img/image-width im))
-           (fh (img/image-height im))
-           (dur (animframespec-duration-ms spec))
-           (blend (animframespec-blend spec))
-           (disp (animframespec-dispose-bg spec))
-           (lossy (animframespec-lossy spec))
-           (qual (animframespec-quality spec))
-           (idx (animstate-idx st))
-           (fpx (fx* fw fh))
-           (is-full (and (fx= fx 0) (fx= fy 0) (fx= fw cw) (fx= fh ch-h)))
-           (ac (animencopts-auto-crop opts))
-           (rem-out (fx- (fx- (animencopts-max-output-bytes opts) (animstate-cur-out st)) 24)))
-      (cond
-        ((and ac (fx> idx 0) (not lossy) (not blend) (not disp) is-full (animstate-canvas-valid st))
-         (encode-autocrop-diff st spec rest canvas cw ch-h fpx rem-out))
-        (lossy
-         (match (encode-lossy-frame im qual opts (animstate-live-mem st) (animstate-rem-work st) rem-out)
-           ((res/Err e) (res/Err e))
-           ((res/Ok enc)
-            (finish-frame-step st rest canvas fx fy fw fh dur blend disp fpx
-                               (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
-                               (encodedchunk-work-used enc) nil is-full))))
-        (t
-         (let* ((can-track (and ac (not blend) (not disp)))
-                (upd-full (and can-track is-full))
-                (upd-sub (and can-track (not is-full) (fx> idx 0) (animstate-canvas-valid st)))
-                (crop-work (if (or upd-full upd-sub) (fx* cw ch-h) 0)))
-           (match (encode-lossless-frame im opts (animstate-live-mem st) (animstate-rem-work st) rem-out crop-work)
-             ((res/Err e) (res/Err e))
-             ((res/Ok enc)
-              (cond
-                (upd-full
-                 (let (((c1 !u8-vec) (copy-img-to-canvas! canvas im cw 0 0 cw ch-h 0)))
-                   (finish-frame-step st rest c1 fx fy fw fh dur blend disp fpx
-                                      (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
-                                      (encodedchunk-work-used enc) t is-full)))
-                (upd-sub
-                 (let (((c1 !u8-vec) (copy-img-to-canvas! canvas im cw fx fy fw fh 0)))
-                   (finish-frame-step st rest c1 fx fy fw fh dur blend disp fpx
-                                      (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
-                                      (encodedchunk-work-used enc) t is-full)))
-                (t
-                 (finish-frame-step st rest canvas fx fy fw fh dur blend disp fpx
-                                    (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
-                                    (encodedchunk-work-used enc) nil is-full))))))))))
-
-  ;; Tail-recursively validates and encodes every frame in frames.
+  ;; Strictly self-tail-recursive frame validation and encoding loop (O(1) stack under --wasm-no-tail-call).
   (def- encode-frames-loop ((st AnimState) (frames (list AnimFrameSpec)) (canvas !u8-vec))
                             -> (res/Result (pair AnimState (list EncodedFrame)) str)
     (if (null frames)
       (res/Ok (cons st (reverse (animstate-frames st))))
       (let* ((spec (car frames))
+             (rest (cdr frames))
              (opts (animstate-opts st))
              (im (animframespec-image spec))
              (cw (animencopts-canvas-w opts))
@@ -788,7 +736,52 @@
                                            (animstate-cum-px st) (fx* fw fh) (animencopts-max-cum-px opts)
                                            (animstate-cur-out st) 24 (animencopts-max-output-bytes opts)))
            (res/Err "webp-anim: frame count, pixel, or output budget exceeded"))
-          (t (encode-one-frame st spec (cdr frames) canvas))))))
+          (t
+           (let* ((blend (animframespec-blend spec))
+                  (disp (animframespec-dispose-bg spec))
+                  (lossy (animframespec-lossy spec))
+                  (qual (animframespec-quality spec))
+                  (idx (animstate-idx st))
+                  (fpx (fx* fw fh))
+                  (is-full (and (fx= fx 0) (fx= fy 0) (fx= fw cw) (fx= fh ch-h)))
+                  (ac (animencopts-auto-crop opts))
+                  (rem-out (fx- (fx- (animencopts-max-output-bytes opts) (animstate-cur-out st)) 24)))
+             (cond
+               ((and ac (fx> idx 0) (not lossy) (not blend) (not disp) is-full (animstate-canvas-valid st))
+                (if (fx< (animstate-rem-work st) (fx* cw ch-h))
+                  (res/Err "webp-anim: work budget exceeded")
+                  (let* (((c1 !u8-vec) (run-autocrop-diff! canvas im cw ch-h))
+                         (box (read-cropbox c1 (fxshl (fx* cw ch-h) 2))))
+                    (match (finish-autocrop-diff st spec cw ch-h fpx rem-out box)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok st1) (encode-frames-loop st1 rest c1))))))
+               (lossy
+                (match (encode-lossy-frame im qual opts (animstate-live-mem st) (animstate-rem-work st) rem-out)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok enc)
+                   (encode-frames-loop
+                     (finish-frame-step st fx fy fw fh dur blend disp fpx
+                                        (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
+                                        (encodedchunk-work-used enc) nil is-full)
+                     rest canvas))))
+               (t
+                (let* ((can-track (and ac (not blend) (not disp)))
+                       (upd-full (and can-track is-full))
+                       (upd-sub (and can-track (not is-full) (fx> idx 0) (animstate-canvas-valid st)))
+                       (crop-work (if (or upd-full upd-sub) (fx* cw ch-h) 0)))
+                  (match (encode-lossless-frame im opts (animstate-live-mem st) (animstate-rem-work st) rem-out crop-work)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok enc)
+                     (let (((c1 !u8-vec)
+                            (cond
+                              (upd-full (copy-img-to-canvas! canvas im cw 0 0 cw ch-h 0))
+                              (upd-sub (copy-img-to-canvas! canvas im cw fx fy fw fh 0))
+                              (t canvas))))
+                       (encode-frames-loop
+                         (finish-frame-step st fx fy fw fh dur blend disp fpx
+                                            (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
+                                            (encodedchunk-work-used enc) (or upd-full upd-sub) is-full)
+                         rest c1)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Final RIFF / VP8X / ANIM / ANMF container assembly
@@ -881,7 +874,7 @@
          (let ((canvas-bytes (if ac (fxshl (fx* cw ch-h) 2) 0)))
            (if (fx> canvas-bytes mwb)
              (res/Err "webp-anim: working memory budget exceeded")
-             (let* (((canvas !u8-vec) (u8-vec-make canvas-bytes 0))
+             (let* (((canvas !u8-vec) (u8-vec-make (if ac (fx+ canvas-bytes 20) 0) 0))
                     (st0 (make-animstate opts 0 0 0 44 canvas-bytes mw nil nil nil nil nil)))
                (match (encode-frames-loop st0 frames canvas)
                  ((res/Err e) (res/Err e))

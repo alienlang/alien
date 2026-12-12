@@ -262,117 +262,40 @@
            (chunks (if (null lst) (vec) (apply vec lst))))
       (InfCDone olen chunks ad1 si pos bb bc)))
 
-  ;; Reads a DEFLATE block header across IDAT slices and dispatches by BTYPE.
-  (def- infc-block ((src str) (si i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx CCtx) (done (list u8-vec))
-                    (olen i64) (adler i64) (lim i64)) -> InfCRes
-    (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx si pos bb bc)
-      (if (fx< c1 3)
-        (InfCFail "deflate: truncated input")
-        (let ((fin (fx= (fxand b1 1) 1))
-              (ty (fxand (fxshr b1 1) 3))
-              (b2 (fxshr b1 3))
-              (c2 (fx- c1 3)))
-          (cond
-            ((fx= ty 0) (infc-stored src s1 p1 b2 c2 pg cx done olen adler lim fin))
-            ((fx= ty 1)
-             (let ((cf (if (fx> (i64-vec-len (cctx-flt cx)) 0)
-                         cx
-                         (make-cctx (cctx-prev cx) (fixed-table nil) (fixed-table t)
-                                    (cctx-starts cx) (cctx-ends cx) (cctx-ns cx)))))
-               (infc-codes src s1 p1 b2 c2 pg cf done olen adler lim (cctx-flt cf) (cctx-fdt cf) fin)))
-            ((fx= ty 2) (infc-dyn src s1 p1 b2 c2 pg cx done olen adler lim fin))
-            (t (InfCFail "deflate: invalid block type")))))))
+  ;; Result of parsing a dynamic DEFLATE block header for chunked multi-slice inflate.
+  (data InfCDyn
+    (InfCDynOk (si i64) (pos i64) (bb i64) (bc i64) (lt i64-vec) (dt i64-vec))
+    (InfCDynErr (msg str)))
 
-  ;; Decodes a stored block header straight out of the aligned bit buffer (safe across arbitrary IDAT chunk boundaries).
-  (def- infc-stored ((src str) (si i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx CCtx) (done (list u8-vec))
-                     (olen i64) (adler i64) (lim i64) (fin bool)) -> InfCRes
+  ;; Reads stored block header straight out of the aligned bit buffer; returns (values status si pos bb bc ln).
+  ;; status: 0=ok, 1=truncated, 2=invalid length, 3=output limit.
+  (def- infc-stored-hdr ((src str) (cx CCtx) (si i64) (pos i64) (bb i64) (bc i64) (olen i64) (lim i64))
+    -> (values i64 i64 i64 i64 i64 i64)
     (let* ((drop (fxand bc 7))
            (b0 (fxshr bb drop))
            (c0 (fx- bc drop)))
       (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx si pos b0 c0)
         (if (fx< c1 32)
-          (InfCFail "deflate: truncated input")
+          (values 1 s1 p1 b1 c1 0)
           (let ((ln (fxand b1 65535))
                 (nl (fxand (fxshr b1 16) 65535))
                 (b2 (fxshr b1 32))
                 (c2 (fx- c1 32)))
             (cond
-              ((not (fx= ln (fxxor nl 65535))) (InfCFail "deflate: invalid stored block lengths"))
-              ((fx> (fx+ olen ln) lim) (InfCFail "deflate: output exceeds limit"))
-              (t (infc-raw src s1 p1 b2 c2 ln pg cx done olen adler lim fin))))))))
+              ((not (fx= ln (fxxor nl 65535))) (values 2 s1 p1 b2 c2 0))
+              ((fx> (fx+ olen ln) lim) (values 3 s1 p1 b2 c2 0))
+              (t (values 0 s1 p1 b2 c2 ln))))))))
 
-  ;; Copies stored block bytes (first draining whole bytes from bb, then native u8-vec-copy-str across IDAT slices).
-  (def- infc-raw ((src str) (si i64) (pos i64) (bb i64) (bc i64) (rem i64) (pg !u8-vec) (cx CCtx)
-                  (done (list u8-vec)) (olen i64) (adler i64) (lim i64) (fin bool)) -> InfCRes
-    (cond
-      ((fx<= rem 0)
-       (if fin (infc-done si pos bb bc pg done olen adler) (infc-block src si pos bb bc pg cx done olen adler lim)))
-      ((fx>= bc 8)
-       (let* ((bv (fxand bb 255))
-              (nb (fxshr bb 8))
-              (nc (fx- bc 8))
-              (po (fxand olen 32767)))
-         (if (fx= po 32767)
-           (let* ((ps (freeze-u8 (u8-vec-set pg 32767 bv)))
-                  (ad1 (adler32-update-u8 adler ps 32768)))
-             (infc-raw src si pos nb nc (fx- rem 1) (u8-vec-make 32768 0) (cctx-with-prev cx ps) (cons ps done)
-                       (fx+ olen 1) ad1 lim fin))
-           (infc-raw src si pos nb nc (fx- rem 1) (u8-vec-set pg po bv) cx done (fx+ olen 1) adler lim fin))))
-      ((fx>= si (cctx-ns cx)) (InfCFail "deflate: truncated input"))
-      (t (let* ((e (i64-vec-ref (cctx-ends cx) si))
-                (avail (fx- e pos)))
-           (if (fx<= avail 0)
-             (let* ((nsi (fx+ si 1))
-                    (npos (if (fx< nsi (cctx-ns cx)) (i64-vec-ref (cctx-starts cx) nsi) e)))
-               (infc-raw src nsi npos 0 0 rem pg cx done olen adler lim fin))
-             (let* ((po (fxand olen 32767))
-                    (k (imin avail (imin rem (fx- 32768 po))))
-                    ((p2 !u8-vec) (copy-str-pg pg src pos po k)))
-               (if (fx= (fx+ po k) 32768)
-                 (let* ((ps (freeze-u8 p2))
-                        (ad1 (adler32-update-u8 adler ps 32768)))
-                   (infc-raw src si (fx+ pos k) 0 0 (fx- rem k) (u8-vec-make 32768 0) (cctx-with-prev cx ps)
-                             (cons ps done) (fx+ olen k) ad1 lim fin))
-                 (infc-raw src si (fx+ pos k) 0 0 (fx- rem k) p2 cx done (fx+ olen k) adler lim fin))))))))
-
-  ;; Huffman code loop for chunked multi-slice inflate.
-  (def- infc-codes ((src str) (si i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx CCtx) (done (list u8-vec))
-                    (olen i64) (adler i64) (lim i64) (lt i64-vec) (dt i64-vec) (fin bool)) -> InfCRes
-    (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx si pos bb bc)
-      (let* ((e (hd-sym lt 1023 b1))
-             (l (fxand e 15)))
-        (cond
-          ((fx< e 0) (InfCFail "deflate: invalid literal/length code"))
-          ((fx> l c1) (InfCFail "deflate: truncated input"))
-          (t (let ((sym (fxshr e 4))
-                   (b2 (fxshr b1 l))
-                   (c2 (fx- c1 l)))
-               (cond
-                 ((fx< sym 256)
-                  (cond
-                    ((fx>= olen lim) (InfCFail "deflate: output exceeds limit"))
-                    ((fx= (fxand olen 32767) 32767)
-                     (let* ((ps (freeze-u8 (u8-vec-set pg 32767 sym)))
-                            (ad1 (adler32-update-u8 adler ps 32768)))
-                       (infc-codes src s1 p1 b2 c2 (u8-vec-make 32768 0) (cctx-with-prev cx ps) (cons ps done)
-                                   (fx+ olen 1) ad1 lim lt dt fin)))
-                    (t (infc-codes src s1 p1 b2 c2 (u8-vec-set pg (fxand olen 32767) sym) cx done
-                                   (fx+ olen 1) adler lim lt dt fin))))
-                 ((fx= sym 256)
-                  (if fin
-                    (infc-done s1 p1 b2 c2 pg done olen adler)
-                    (infc-block src s1 p1 b2 c2 pg cx done olen adler lim)))
-                 (t (infc-match src s1 p1 b2 c2 pg cx done olen adler lim lt dt fin sym)))))))))
-
-  ;; Decodes a back-reference match for chunked multi-slice inflate.
-  (def- infc-match ((src str) (si i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx CCtx) (done (list u8-vec))
-                    (olen i64) (adler i64) (lim i64) (lt i64-vec) (dt i64-vec) (fin bool) (sym i64)) -> InfCRes
+  ;; Decodes LZ77 match length and distance from the bit stream; returns (values err-code si pos bb bc ln dist).
+  ;; err-code: 0=ok, 1=invalid lit/len, 2=truncated, 3=invalid dist, 4=dist too far, 5=output limit.
+  (def- infc-match-hdr ((src str) (cx CCtx) (si i64) (pos i64) (bb i64) (bc i64)
+                        (olen i64) (lim i64) (dt i64-vec) (sym i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
     (if (fx> sym 285)
-      (InfCFail "deflate: invalid literal/length code")
+      (values 1 si pos bb bc 0 0)
       (let* ((li (fx- sym 257))
              (le (vec-ref (len-extra) li)))
         (if (fx> le bc)
-          (InfCFail "deflate: truncated input")
+          (values 2 si pos bb bc 0 0)
           (let ((ln (fx+ (vec-ref (len-base) li) (fxand bb (fx- (fxshl 1 le) 1))))
                 (b1 (fxshr bb le))
                 (c1 (fx- bc le)))
@@ -381,97 +304,188 @@
                      (dl (fxand e 15))
                      (ds (fxshr e 4)))
                 (cond
-                  ((fx< e 0) (InfCFail "deflate: invalid distance code"))
-                  ((fx> dl c2) (InfCFail "deflate: truncated input"))
-                  ((fx> ds 29) (InfCFail "deflate: invalid distance code"))
+                  ((fx< e 0) (values 3 s2 p2 b2 c2 0 0))
+                  ((fx> dl c2) (values 2 s2 p2 b2 c2 0 0))
+                  ((fx> ds 29) (values 3 s2 p2 b2 c2 0 0))
                   (t (let* ((de (vec-ref (dist-extra) ds))
                             (b3 (fxshr b2 dl))
                             (c3 (fx- c2 dl)))
                        (if (fx> de c3)
-                         (InfCFail "deflate: truncated input")
+                         (values 2 s2 p2 b3 c3 0 0)
                          (let ((dist (fx+ (vec-ref (dist-base) ds) (fxand b3 (fx- (fxshl 1 de) 1))))
                                (b4 (fxshr b3 de))
                                (c4 (fx- c3 de)))
                            (cond
-                             ((fx> dist olen) (InfCFail "deflate: invalid distance too far back"))
-                             ((fx> (fx+ olen ln) lim) (InfCFail "deflate: output exceeds limit"))
-                             (t (let* ((po (fxand olen 32767))
-                                       (k1 (imin ln (fx- 32768 po)))
-                                       ((pg1 !u8-vec) (copy-match-pg pg (cctx-prev cx) po dist k1)))
-                                  (if (fx< (fx+ po k1) 32768)
-                                    (infc-codes src s2 p2 b4 c4 pg1 cx done (fx+ olen ln) adler lim lt dt fin)
-                                    (let* ((ps (freeze-u8 pg1))
-                                           (ad1 (adler32-update-u8 adler ps 32768))
-                                           (cx2 (cctx-with-prev cx ps))
-                                           ((pg2 !u8-vec) (copy-match-pg (u8-vec-make 32768 0) ps 0 dist (fx- ln k1))))
-                                      (infc-codes src s2 p2 b4 c4 pg2 cx2 (cons ps done)
-                                                  (fx+ olen ln) ad1 lim lt dt fin))))))))))))))))))
+                             ((fx> dist olen) (values 4 s2 p2 b4 c4 0 0))
+                             ((fx> (fx+ olen ln) lim) (values 5 s2 p2 b4 c4 0 0))
+                             (t (values 0 s2 p2 b4 c4 ln dist)))))))))))))))
+
+  ;; Maps infc-match-hdr error code to the exact DEFLATE error message.
+  (def- infc-match-err ((code i64)) -> InfCRes
+    (cond
+      ((fx= code 1) (InfCFail "deflate: invalid literal/length code"))
+      ((fx= code 2) (InfCFail "deflate: truncated input"))
+      ((fx= code 3) (InfCFail "deflate: invalid distance code"))
+      ((fx= code 4) (InfCFail "deflate: invalid distance too far back"))
+      (t (InfCFail "deflate: output exceeds limit"))))
 
   ;; Reads dynamic Huffman block header (HLIT/HDIST/HCLEN) for chunked multi-slice inflate.
-  (def- infc-dyn ((src str) (si i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx CCtx) (done (list u8-vec))
-                  (olen i64) (adler i64) (lim i64) (fin bool)) -> InfCRes
+  (def- infc-dyn ((src str) (cx CCtx) (si i64) (pos i64) (bb i64) (bc i64)) -> InfCDyn
     (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx si pos bb bc)
       (if (fx< c1 14)
-        (InfCFail "deflate: truncated input")
+        (InfCDynErr "deflate: truncated input")
         (let ((nlen (fx+ (fxand b1 31) 257))
               (ndist (fx+ (fxand (fxshr b1 5) 31) 1))
               (ncl (fx+ (fxand (fxshr b1 10) 15) 4)))
           (if (or (fx> nlen 286) (fx> ndist 30))
-            (InfCFail "deflate: too many length or distance codes")
-            (infc-cl src s1 p1 (fxshr b1 14) (fx- c1 14) pg cx done olen adler lim fin nlen ndist ncl 0
-                     (i64-vec-make 19 0)))))))
+            (InfCDynErr "deflate: too many length or distance codes")
+            (infc-cl src cx s1 p1 (fxshr b1 14) (fx- c1 14) nlen ndist ncl 0 (i64-vec-make 19 0)))))))
 
   ;; Reads 3-bit code-length code lengths for chunked multi-slice inflate.
-  (def- infc-cl ((src str) (si i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx CCtx) (done (list u8-vec))
-                 (olen i64) (adler i64) (lim i64) (fin bool) (nlen i64) (ndist i64) (ncl i64) (i i64)
-                 (cl !i64-vec)) -> InfCRes
+  (def- infc-cl ((src str) (cx CCtx) (si i64) (pos i64) (bb i64) (bc i64)
+                 (nlen i64) (ndist i64) (ncl i64) (i i64) (cl !i64-vec)) -> InfCDyn
     (if (fx>= i ncl)
       (match (hb-build cl 0 19 7 2)
-        ((HErr m) (InfCFail m))
-        ((HOk ct) (infc-lens src si pos bb bc pg cx done olen adler lim fin nlen ndist ct
-                             (i64-vec-make (fx+ nlen ndist) 0) 0)))
+        ((HErr m) (InfCDynErr m))
+        ((HOk ct) (infc-lens src cx si pos bb bc nlen ndist ct (i64-vec-make (fx+ nlen ndist) 0) 0)))
       (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx si pos bb bc)
         (if (fx< c1 3)
-          (InfCFail "deflate: truncated input")
-          (infc-cl src s1 p1 (fxshr b1 3) (fx- c1 3) pg cx done olen adler lim fin nlen ndist ncl (fx+ i 1)
+          (InfCDynErr "deflate: truncated input")
+          (infc-cl src cx s1 p1 (fxshr b1 3) (fx- c1 3) nlen ndist ncl (fx+ i 1)
                    (i64-vec-set cl (vec-ref (cl-order) i) (fxand b1 7)))))))
 
   ;; Decodes run-length coded literal/length and distance code lengths for chunked multi-slice inflate.
-  (def- infc-lens ((src str) (si i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx CCtx) (done (list u8-vec))
-                   (olen i64) (adler i64) (lim i64) (fin bool) (nlen i64) (ndist i64) (ct i64-vec)
-                   (lens !i64-vec) (i i64)) -> InfCRes
+  (def- infc-lens ((src str) (cx CCtx) (si i64) (pos i64) (bb i64) (bc i64)
+                   (nlen i64) (ndist i64) (ct i64-vec) (lens !i64-vec) (i i64)) -> InfCDyn
     (if (fx>= i (fx+ nlen ndist))
-      (infc-tables src si pos bb bc pg cx done olen adler lim fin nlen ndist lens)
+      (infc-tables si pos bb bc nlen ndist lens)
       (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx si pos bb bc)
         (let* ((e (hd-sym ct 127 b1))
                (l (fxand e 15)))
           (if (or (fx< e 0) (fx> l c1))
-            (InfCFail "deflate: truncated input")
+            (InfCDynErr "deflate: truncated input")
             (let ((sym (fxshr e 4))
                   (b2 (fxshr b1 l))
                   (c2 (fx- c1 l)))
               (if (fx< sym 16)
-                (infc-lens src s1 p1 b2 c2 pg cx done olen adler lim fin nlen ndist ct (i64-vec-set lens i sym) (fx+ i 1))
+                (infc-lens src cx s1 p1 b2 c2 nlen ndist ct (i64-vec-set lens i sym) (fx+ i 1))
                 (let* ((xb (cond ((fx= sym 16) 2) ((fx= sym 17) 3) (t 7)))
                        (rep (fx+ (if (fx= sym 18) 11 3) (fxand b2 (fx- (fxshl 1 xb) 1))))
                        (v (cond ((fx> sym 16) 0) ((fx= i 0) -1) (t (i64-vec-ref lens (fx- i 1))))))
                   (cond
-                    ((fx> xb c2) (InfCFail "deflate: truncated input"))
-                    ((or (fx< v 0) (fx> (fx+ i rep) (fx+ nlen ndist))) (InfCFail "deflate: invalid code length repeat"))
-                    (t (infc-lens src s1 p1 (fxshr b2 xb) (fx- c2 xb) pg cx done olen adler lim fin nlen ndist ct
+                    ((fx> xb c2) (InfCDynErr "deflate: truncated input"))
+                    ((or (fx< v 0) (fx> (fx+ i rep) (fx+ nlen ndist))) (InfCDynErr "deflate: invalid code length repeat"))
+                    (t (infc-lens src cx s1 p1 (fxshr b2 xb) (fx- c2 xb) nlen ndist ct
                                   (fill-lens lens i rep v) (fx+ i rep))))))))))))
 
   ;; Builds literal/length and distance Huffman tables for chunked multi-slice inflate.
-  (def- infc-tables ((src str) (si i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx CCtx) (done (list u8-vec))
-                     (olen i64) (adler i64) (lim i64) (fin bool) (nlen i64) (ndist i64) (lens i64-vec)) -> InfCRes
+  (def- infc-tables ((si i64) (pos i64) (bb i64) (bc i64) (nlen i64) (ndist i64) (lens i64-vec)) -> InfCDyn
     (if (fx= (i64-vec-ref lens 256) 0)
-      (InfCFail "deflate: missing end-of-block code")
+      (InfCDynErr "deflate: missing end-of-block code")
       (match (hb-build lens 0 nlen 10 0)
-        ((HErr m) (InfCFail m))
+        ((HErr m) (InfCDynErr m))
         ((HOk lt)
          (match (hb-build lens nlen ndist 10 1)
-           ((HErr m) (InfCFail m))
-           ((HOk dt) (infc-codes src si pos bb bc pg cx done olen adler lim lt dt fin)))))))
+           ((HErr m) (InfCDynErr m))
+           ((HOk dt) (InfCDynOk si pos bb bc lt dt)))))))
+
+  ;; Strictly self-tail-recursive chunked multi-slice DEFLATE state machine (O(1) stack under --wasm-no-tail-call).
+  ;; mode: 0 = read block header, 1 = copy rem raw stored bytes, 2 = decode Huffman literals/matches.
+  (def- infc-codes ((src str) (si i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx CCtx) (done (list u8-vec))
+                    (olen i64) (adler i64) (lim i64) (mode i64) (rem i64) (lt i64-vec) (dt i64-vec) (fin bool)) -> InfCRes
+    (cond
+      ((fx= mode 0)
+       (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx si pos bb bc)
+         (if (fx< c1 3)
+           (InfCFail "deflate: truncated input")
+           (let ((bfin (fx= (fxand b1 1) 1)) (ty (fxand (fxshr b1 1) 3))
+                 (b2 (fxshr b1 3)) (c2 (fx- c1 3)))
+             (cond
+               ((fx= ty 0)
+                (bind ((st i64) (s2 i64) (p2 i64) (b3 i64) (c3 i64) (ln i64))
+                      (infc-stored-hdr src cx s1 p1 b2 c2 olen lim)
+                  (cond
+                    ((fx= st 1) (InfCFail "deflate: truncated input"))
+                    ((fx= st 2) (InfCFail "deflate: invalid stored block lengths"))
+                    ((fx= st 3) (InfCFail "deflate: output exceeds limit"))
+                    (t (infc-codes src s2 p2 b3 c3 pg cx done olen adler lim 1 ln lt dt bfin)))))
+               ((fx= ty 1)
+                (let ((cf (if (fx> (i64-vec-len (cctx-flt cx)) 0) cx
+                            (make-cctx (cctx-prev cx) (fixed-table nil) (fixed-table t)
+                                       (cctx-starts cx) (cctx-ends cx) (cctx-ns cx)))))
+                  (infc-codes src s1 p1 b2 c2 pg cf done olen adler lim 2 0 (cctx-flt cf) (cctx-fdt cf) bfin)))
+               ((fx= ty 2)
+                (match (infc-dyn src cx s1 p1 b2 c2)
+                  ((InfCDynErr m) (InfCFail m))
+                  ((InfCDynOk s2 p2 b3 c3 nlt ndt)
+                   (infc-codes src s2 p2 b3 c3 pg cx done olen adler lim 2 0 nlt ndt bfin))))
+               (t (InfCFail "deflate: invalid block type")))))))
+      ((fx= mode 1)
+       (cond
+         ((fx<= rem 0)
+          (if fin (infc-done si pos bb bc pg done olen adler)
+            (infc-codes src si pos bb bc pg cx done olen adler lim 0 0 lt dt nil)))
+         ((fx>= bc 8)
+          (let ((bv (fxand bb 255)) (nb (fxshr bb 8)) (nc (fx- bc 8)) (po (fxand olen 32767)))
+            (if (fx= po 32767)
+              (let* ((ps (freeze-u8 (u8-vec-set pg 32767 bv))) (ad1 (adler32-update-u8 adler ps 32768)))
+                (infc-codes src si pos nb nc (u8-vec-make 32768 0) (cctx-with-prev cx ps) (cons ps done)
+                            (fx+ olen 1) ad1 lim 1 (fx- rem 1) lt dt fin))
+              (infc-codes src si pos nb nc (u8-vec-set pg po bv) cx done
+                          (fx+ olen 1) adler lim 1 (fx- rem 1) lt dt fin))))
+         ((fx>= si (cctx-ns cx)) (InfCFail "deflate: truncated input"))
+         (t (let* ((e (i64-vec-ref (cctx-ends cx) si)) (avail (fx- e pos)))
+              (if (fx<= avail 0)
+                (let* ((nsi (fx+ si 1))
+                       (npos (if (fx< nsi (cctx-ns cx)) (i64-vec-ref (cctx-starts cx) nsi) e)))
+                  (infc-codes src nsi npos 0 0 pg cx done olen adler lim 1 rem lt dt fin))
+                (let* ((po (fxand olen 32767)) (k (imin avail (imin rem (fx- 32768 po))))
+                       ((p2 !u8-vec) (copy-str-pg pg src pos po k)))
+                  (if (fx= (fx+ po k) 32768)
+                    (let* ((ps (freeze-u8 p2)) (ad1 (adler32-update-u8 adler ps 32768)))
+                      (infc-codes src si (fx+ pos k) 0 0 (u8-vec-make 32768 0) (cctx-with-prev cx ps)
+                                  (cons ps done) (fx+ olen k) ad1 lim 1 (fx- rem k) lt dt fin))
+                    (infc-codes src si (fx+ pos k) 0 0 p2 cx done
+                                (fx+ olen k) adler lim 1 (fx- rem k) lt dt fin))))))))
+      (t
+       (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx si pos bb bc)
+         (let* ((e (hd-sym lt 1023 b1)) (l (fxand e 15)))
+           (cond
+             ((fx< e 0) (InfCFail "deflate: invalid literal/length code"))
+             ((fx> l c1) (InfCFail "deflate: truncated input"))
+             (t (let ((sym (fxshr e 4)) (b2 (fxshr b1 l)) (c2 (fx- c1 l)))
+                  (cond
+                    ((fx< sym 256)
+                     (cond
+                       ((fx>= olen lim) (InfCFail "deflate: output exceeds limit"))
+                       ((fx= (fxand olen 32767) 32767)
+                        (let* ((ps (freeze-u8 (u8-vec-set pg 32767 sym))) (ad1 (adler32-update-u8 adler ps 32768)))
+                          (infc-codes src s1 p1 b2 c2 (u8-vec-make 32768 0) (cctx-with-prev cx ps) (cons ps done)
+                                      (fx+ olen 1) ad1 lim 2 0 lt dt fin)))
+                       (t (infc-codes src s1 p1 b2 c2 (u8-vec-set pg (fxand olen 32767) sym) cx done
+                                      (fx+ olen 1) adler lim 2 0 lt dt fin))))
+                    ((fx= sym 256)
+                     (if fin (infc-done s1 p1 b2 c2 pg done olen adler)
+                       (infc-codes src s1 p1 b2 c2 pg cx done olen adler lim 0 0 lt dt nil)))
+                    (t (bind ((ec i64) (s2 i64) (p2 i64) (b4 i64) (c4 i64) (ln i64) (dist i64))
+                             (infc-match-hdr src cx s1 p1 b2 c2 olen lim dt sym)
+                         (if (not (fx= ec 0))
+                           (infc-match-err ec)
+                           (let* ((po (fxand olen 32767)) (k1 (imin ln (fx- 32768 po)))
+                                  ((pg1 !u8-vec) (copy-match-pg pg (cctx-prev cx) po dist k1)))
+                             (if (fx< (fx+ po k1) 32768)
+                               (infc-codes src s2 p2 b4 c4 pg1 cx done (fx+ olen ln) adler lim 2 0 lt dt fin)
+                               (let* ((ps (freeze-u8 pg1)) (ad1 (adler32-update-u8 adler ps 32768))
+                                      (cx2 (cctx-with-prev cx ps))
+                                      ((pg2 !u8-vec) (copy-match-pg (u8-vec-make 32768 0) ps 0 dist (fx- ln k1))))
+                                 (infc-codes src s2 p2 b4 c4 pg2 cx2 (cons ps done)
+                                             (fx+ olen ln) ad1 lim 2 0 lt dt fin))))))))))))))))
+
+  ;; Entry point for chunked multi-slice DEFLATE inflate starting at the first block header.
+  (def- infc-block ((src str) (si i64) (pos i64) (bb i64) (bc i64) (pg !u8-vec) (cx CCtx) (done (list u8-vec))
+                    (olen i64) (adler i64) (lim i64)) -> InfCRes
+    (let ((empty (i64-vec-make 0 0)))
+      (infc-codes src si pos bb bc pg cx done olen adler lim 0 0 empty empty nil)))
 
   ;; Validates every (start . end) slice against slen, checks sum == tot-idat without overflow by decrementing rem,
   ;; and returns the count of non-empty slices.

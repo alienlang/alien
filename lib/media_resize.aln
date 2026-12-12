@@ -189,26 +189,28 @@
              ((w2 !i64-vec) (i64-vec-set w1 (fx+ k 1) (mg/bilinear-w1 d n-src n-dst))))
         (build-bilin-axis n-src n-dst (fx+ d 1) o1 i2 w2))))
 
-  ;; Builds area tap offsets, indices, and exact overlap weights for axis n-src -> n-dst.
-  (def- build-area-axis ((n-src i64) (n-dst i64) (d i64) (pos i64)
-                         (off !i64-vec) (idx !i64-vec) (wt !i64-vec)) -> (vec i64-vec)
-    (if (fx>= d n-dst)
-      (let ((o1 (i64-vec-set off n-dst pos)))
-        (vec o1 idx wt))
-      (let* ((s (mg/area-tap-start d n-src n-dst))
-             (e (mg/area-tap-end d n-src n-dst))
-             ((o1 !i64-vec) (i64-vec-set off d pos)))
-        (build-area-row n-src n-dst d s e pos o1 idx wt))))
-
-  ;; Writes area taps for index d in-place into affine idx/wt and continues to d+1.
+  ;; Builds area tap offsets, indices, and exact overlap weights for axis n-src -> n-dst in O(1) stack.
   (def- build-area-row ((n-src i64) (n-dst i64) (d i64) (i i64) (e i64) (pos i64)
                         (off !i64-vec) (idx !i64-vec) (wt !i64-vec)) -> (vec i64-vec)
-    (if (fx> i e)
-      (build-area-axis n-src n-dst (fx+ d 1) pos off idx wt)
-      (let* ((ov (mg/area-overlap d i n-src n-dst))
-             ((i1 !i64-vec) (i64-vec-set idx pos i))
-             ((w1 !i64-vec) (i64-vec-set wt pos ov)))
-        (build-area-row n-src n-dst d (fx+ i 1) e (fx+ pos 1) off i1 w1))))
+    (cond
+      ((fx>= d n-dst)
+       (vec (i64-vec-set off n-dst pos) idx wt))
+      ((fx< i 0)
+       (let ((s (mg/area-tap-start d n-src n-dst))
+             (en (mg/area-tap-end d n-src n-dst)))
+         (build-area-row n-src n-dst d s en pos (i64-vec-set off d pos) idx wt)))
+      ((fx> i e)
+       (build-area-row n-src n-dst (fx+ d 1) -1 0 pos off idx wt))
+      (t
+       (let* ((ov (mg/area-overlap d i n-src n-dst))
+              ((i1 !i64-vec) (i64-vec-set idx pos i))
+              ((w1 !i64-vec) (i64-vec-set wt pos ov)))
+         (build-area-row n-src n-dst d (fx+ i 1) e (fx+ pos 1) off i1 w1)))))
+
+  ;; Entry point for building area tap tables for axis n-src -> n-dst.
+  (def- build-area-axis ((n-src i64) (n-dst i64) (d i64) (pos i64)
+                         (off !i64-vec) (idx !i64-vec) (wt !i64-vec)) -> (vec i64-vec)
+    (build-area-row n-src n-dst d -1 0 pos off idx wt))
 
   ;; Builds precomputed horizontal and vertical tap tables for ResizeMode (clamps invalid dims defensively).
   (def resize-build-plan ((src-w i64) (src-h i64) (dst-w i64) (dst-h i64) (ch i64) (mode ResizeMode)) -> ResizePlan
