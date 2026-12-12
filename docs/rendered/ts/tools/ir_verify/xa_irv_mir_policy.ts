@@ -1146,7 +1146,13 @@ function xavAmirEffectfulBuiltinSuffixP(suf: string): boolean {
                 stringEqAt(suf, 0n, "send"),
                 () => al_or(
                   stringEqAt(suf, 0n, "self"),
-                  () => al_or(stringEqAt(suf, 0n, "sleep"), () => stringEqAt(suf, 0n, "secret_slot_random"))
+                  () => al_or(
+                    stringEqAt(suf, 0n, "sleep"),
+                    () => al_or(
+                      stringEqAt(suf, 0n, "secret_slot_random"),
+                      () => stringEqAt(suf, 0n, "secret_slot_from_ffi")
+                    )
+                  )
                 )
               )
             )
@@ -1894,6 +1900,7 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_secret_slot_aes128_ecb") ||
         al_equal(nm, "rt_b_secret_slot_ct_eq") ||
         al_equal(nm, "rt_b_secret_slot_concat") ||
+        al_equal(nm, "rt_b_secret_slot_from_ffi") ||
         al_truthy(xavStrStartsWithP(nm, "rt_b_strbuf_push_")))) {
         return 2n;
       } else if ((al_equal(nm, "rt_b_symbolp") ||

@@ -2645,6 +2645,7 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
     "recv",
     "recv-timeout",
     "reverse",
+    "secret-slot-from-ffi",
     "self",
     "send",
     "sha256",

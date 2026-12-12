@@ -943,6 +943,7 @@ func xaAirRtBcloTableB(m1 any) any {
 			[]any{"bytes_aes256_gcm_open_iv", 4},
 			[]any{"bytes_chacha20_poly1305_seal", 4},
 			[]any{"bytes_chacha20_poly1305_open", 4},
+			[]any{"secret_slot_from_ffi", 2},
 			[]any{"secret_slot_aead_seal_into", 7},
 			[]any{"secret_slot_aead_open_into", 7},
 			[]any{"bytes_sha512", 1},

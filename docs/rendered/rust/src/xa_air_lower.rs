@@ -3965,6 +3965,8 @@ pub fn xa_air_l_rt_builtin_hi(hn: Val) -> Val {
         vec![1, 1, "rt_b_sys_random_bytes", "fs-ro"]
     } else if (hn == "secret-slot-random") {
         vec![1, 1, "rt_b_secret_slot_random", "fs-ro"]
+    } else if (hn == "secret-slot-from-ffi") {
+        vec![2, 2, "rt_b_secret_slot_from_ffi", "ffi"]
     } else if (hn == "sys-fd-read-ptr") {
         vec![3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"]
     } else if (hn == "sys-fd-read-exact-ptr") {

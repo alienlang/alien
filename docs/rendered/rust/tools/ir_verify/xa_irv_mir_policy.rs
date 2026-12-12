@@ -1080,7 +1080,13 @@ fn xav_amir_effectful_builtin_suffix_p(suf: String) -> bool {
                                 string_eq_at(suf, 0, "send"),
                                 || al_or(
                                     string_eq_at(suf, 0, "self"),
-                                    || al_or(string_eq_at(suf, 0, "sleep"), || string_eq_at(suf, 0, "secret_slot_random"))
+                                    || al_or(
+                                        string_eq_at(suf, 0, "sleep"),
+                                        || al_or(
+                                            string_eq_at(suf, 0, "secret_slot_random"),
+                                            || string_eq_at(suf, 0, "secret_slot_from_ffi")
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -1792,6 +1798,7 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_secret_slot_aes128_ecb") ||
                 (nm == "rt_b_secret_slot_ct_eq") ||
                 (nm == "rt_b_secret_slot_concat") ||
+                (nm == "rt_b_secret_slot_from_ffi") ||
                 al_truthy(&(xav_str_starts_with_p(nm, "rt_b_strbuf_push_")))) {
                 2
             } else if ((nm == "rt_b_symbolp") ||

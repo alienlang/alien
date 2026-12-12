@@ -1711,6 +1711,59 @@ fn xa_air_rt_w1d_sslot_builtins() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_b_secret_slot_from_ffi",
+            vec![vec![sym("pv"), sym("val")], vec![sym("nv"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("p"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+                    vec![sym("n"), sym("i64"), vec![sym("call"), "rt_ffi_val_to_i64", sym("nv")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("p"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![sym("call-void"), "rt_ffi_trap_msg", vec![sym("data"), "rt_d_ffi_null_ptr"]],
+                        vec![sym("ret"), vec![None]]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("<"), sym("n"), 1], vec![sym(">"), sym("n"), 96]],
+                    vec![
+                        sym("progn"),
+                        vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_sslot_bad"]],
+                        vec![sym("ret"), vec![None]]
+                    ]
+                ],
+                vec![sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("h"), sym("i64"), vec![sym("call"), "rt_w1d_sslot_alloc_copy", sym("p"), sym("n")]]],
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), sym("h"), 0],
+                        vec![
+                            sym("progn"),
+                            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_sslot_bad"]],
+                            vec![sym("ret"), vec![None]]
+                        ]
+                    ],
+                    vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("h"), 3]]]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_b_secret_slot_random",
             vec![vec![sym("nv"), sym("val")]],
             sym("->"),

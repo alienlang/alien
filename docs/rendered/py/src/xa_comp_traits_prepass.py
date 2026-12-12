@@ -1981,6 +1981,8 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "sys-random-bytes") or
                 al_equal(nm, "secret-slot-random")):
                 return "fs-ro"
+            elif al_equal(nm, "secret-slot-from-ffi"):
+                return "ffi"
             elif (al_equal(nm, "sys-mkdir") or al_equal(nm, "sys-rename") or al_equal(nm, "sys-unlink")):
                 return "fs-rw"
             elif al_equal(nm, "sys-exec"):

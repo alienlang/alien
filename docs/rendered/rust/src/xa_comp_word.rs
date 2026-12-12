@@ -94,6 +94,8 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![4, "rt_b_bytes_aes256_gcm_siv_open", "rt_clo_bytes_aes256_gcm_siv_open"]
     } else if (name == "secret-slot-from-bytes") {
         vec![1, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes"]
+    } else if (name == "secret-slot-from-ffi") {
+        vec![2, "rt_b_secret_slot_from_ffi", "rt_clo_secret_slot_from_ffi"]
     } else if (name == "secret-slot-random") {
         vec![1, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"]
     } else if (name == "secret-slot-len") {
@@ -405,7 +407,7 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
     } else if ((argc == 1) &&
         al_truthy(&(xa_str_in(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len")))) {
         1
-    } else if ((argc == 2) && (hn == "secret-slot-concat")) {
+    } else if ((argc == 2) && al_truthy(&(xa_str_in(hn, "secret-slot-concat", "secret-slot-from-ffi")))) {
         1
     } else if ((argc == 3) && (hn == "secret-slot-slice")) {
         1
@@ -520,6 +522,8 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         "str"
     } else if ((argc == 1) && (hn == "secret-slot-from-bytes")) {
         "str"
+    } else if ((argc == 2) && (hn == "secret-slot-from-ffi")) {
+        "int"
     } else if ((argc == 1) &&
         al_truthy(&(xa_str_in(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!")))) {
         1
@@ -788,6 +792,7 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
             "rt_b_adler32_update",
             "rt_b_adler32_combine",
             "rt_b_secret_slot_from_bytes",
+            "rt_b_secret_slot_from_ffi",
             "rt_b_secret_slot_random",
             "rt_b_secret_slot_len",
             "rt_b_secret_slot_slice",
@@ -991,6 +996,7 @@ pub fn xa_word_rt_arity2_p(rtn: Val) -> Val {
                             "rt_b_secret_slot_aes128_ecb",
                             "rt_b_secret_slot_ct_eq",
                             "rt_b_secret_slot_concat",
+                            "rt_b_secret_slot_from_ffi",
                             "rt_ext_bytes_u8_at",
                             "rt_ext_bytes_u16_at",
                             "rt_ext_bytes_u32_at",

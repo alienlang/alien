@@ -918,7 +918,13 @@ def xav_amir_effectful_builtin_suffix_p(suf: str) -> bool:
                             string_eq_at(suf, 0, "send"),
                             lambda: al_or(
                                 string_eq_at(suf, 0, "self"),
-                                lambda: al_or(string_eq_at(suf, 0, "sleep"), lambda: string_eq_at(suf, 0, "secret_slot_random"))
+                                lambda: al_or(
+                                    string_eq_at(suf, 0, "sleep"),
+                                    lambda: al_or(
+                                        string_eq_at(suf, 0, "secret_slot_random"),
+                                        lambda: string_eq_at(suf, 0, "secret_slot_from_ffi")
+                                    )
+                                )
                             )
                         )
                     )
@@ -1561,6 +1567,7 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_secret_slot_aes128_ecb") or
             al_equal(nm, "rt_b_secret_slot_ct_eq") or
             al_equal(nm, "rt_b_secret_slot_concat") or
+            al_equal(nm, "rt_b_secret_slot_from_ffi") or
             al_truthy(xav_str_starts_with_p(nm, "rt_b_strbuf_push_"))):
             return 2
         elif (al_equal(nm, "rt_b_symbolp") or

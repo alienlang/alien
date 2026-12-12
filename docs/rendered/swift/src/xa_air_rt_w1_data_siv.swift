@@ -1133,6 +1133,43 @@ private func xaAirRtW1dSslotBuiltins() -> Any? {
         ],
         [
             "routine",
+            "rt_b_secret_slot_from_ffi",
+            [["pv", "val"], ["nv", "val"]],
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            ["if", ["==", ["tc-load", "sandbox"], 2], ["tailcall", "rt_ffi_sb_cap_val"]],
+            [
+                "let*",
+                [
+                    ["p", "i64", ["call", "rt_ffi_val_to_u64", "pv"]],
+                    ["n", "i64", ["call", "rt_ffi_val_to_i64", "nv"]]
+                ],
+                [
+                    "if",
+                    ["==", "p", 0],
+                    ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_null_ptr"]], ["ret", [nil]]]
+                ],
+                [
+                    "if",
+                    ["or", ["<", "n", 1], [">", "n", 96]],
+                    ["progn", ["call-void", "rt_fatal_str", ["data", "rt_d_sslot_bad"]], ["ret", [nil]]]
+                ],
+                ["call", "rt_ffi_ptr_add_raw", "p", "n"],
+                [
+                    "let",
+                    [["h", "i64", ["call", "rt_w1d_sslot_alloc_copy", "p", "n"]]],
+                    [
+                        "if",
+                        ["==", "h", 0],
+                        ["progn", ["call-void", "rt_fatal_str", ["data", "rt_d_sslot_bad"]], ["ret", [nil]]]
+                    ],
+                    ["ret", ["fix-word", ["shl", "h", 3]]]
+                ]
+            ]
+        ],
+        [
+            "routine",
             "rt_b_secret_slot_random",
             [["nv", "val"]],
             "->",
