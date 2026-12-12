@@ -288,11 +288,21 @@
           (error (cat "negative output conductance at grid cell " (str i) "," (str j)))
           (review-grid dev i (fx+ j 1) out))))))
 
+;; Regression for ill-conditioned asymmetric doping (n=11, NA=1e18, ND=1e16) requiring exact FMA Newton back-substitution.
+(def- dd-asymmetric-newton () -> bool
+  (let* ((dev (ok (d/semi-pn-device 300.0 1e18 1e16 1e10 0.0002 1350.0 450.0 1e-5 1e-5 0.0)))
+         (vs (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+               (f64-vec-make 7 0.0) 0 -0.15) 1 -0.10) 2 -0.05) 4 0.05) 5 0.10) 6 0.15))
+         (iv (ok (d/semi-pn-iv-sweep dev 11 vs 'newton (d/semi-default-limits))))
+         (j1 (at iv 1)))
+    (if (and (fx= (len iv) 35) (f64< (q/abs-f (f64- j1 -2.4663178522261177e-10)) 1e-20)) t
+      (error (cat "asymmetric Newton diode J(-0.15) mismatch: " (f64->str j1))))))
+
 ;; Runs each review regression and the strict 100-by-100 drain monotonicity check in the transcript.
 (def- mos-review () -> str
   (let* ((strong (mos-review-strong)) (dev (ok (m/semi-mos-silicon 300.0 1e16 1e10 5e-7 -0.1))))
-    (if (and (mos-review-tiny) (mos-review-flat) (mos-review-capacitance) (review-grid dev 0 0 0.0))
-      (cat "MOS_REVIEW_OK regressions=4 monotone_grid=10000 " strong)
+    (if (and (mos-review-tiny) (mos-review-flat) (mos-review-capacitance) (dd-asymmetric-newton) (review-grid dev 0 0 0.0))
+      (cat "MOS_REVIEW_OK regressions=5 monotone_grid=10000 " strong)
       (error "MOS review regression failed"))))
 
 ;; Emits the measured errors and deterministic raw-number digests for the four-mode gate.

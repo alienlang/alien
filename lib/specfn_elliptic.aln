@@ -589,14 +589,20 @@
                3 (f64+ phi (g/geo-atan2 (f64* (f64- b 1.0) (f64* s c)) (f64+ (f64* c c) (f64* b (f64* s s))))))
              (f64-vec-set (f64-vec-set o1 2 d) 3 phi))))))
 
-  ;; Writes [sn, cn, dn, phi] into caller-owned out[0..3] (len >= 4) with zero heap allocations; sets NaN on error.
+  ;; Writes NaN into lanes i..end-1 of out so error returns never leave stale values behind.
+  (def- nan-fill ((out !f64-vec) (i i64) (end i64) (nan f64)) -> !f64-vec
+    (if (fx>= i end) out (nan-fill (f64-vec-set out i nan) (fx+ i 1) end nan)))
+
+  ;; Writes [sn, cn, dn, phi] into caller-owned out[0..3] (len >= 4) with zero heap allocations; fills out with NaN on error.
   (def specfn-ellipj-into ((u f64) (p f64) (out !f64-vec)) -> !f64-vec
-    (if (not (and (fx>= (f64-vec-len out) 4) (finite? u) (param? p)))
-      (if (fx>= (f64-vec-len out) 4) (f64-vec-set out 0 (invalid)) out)
-      (let* (((o1 !f64-vec) (jacobi-kernel-into u p out))
-             (ok (and (finite? (f64-vec-ref o1 0)) (finite? (f64-vec-ref o1 1))
-                      (finite? (f64-vec-ref o1 2)) (finite? (f64-vec-ref o1 3)))))
-        (if ok o1 (f64-vec-set o1 0 (invalid))))))
+    (let ((n (f64-vec-len out)) (nan (invalid)))
+      (if (not (and (fx>= n 4) (finite? u) (param? p)))
+        (nan-fill out 0 (if (fx< n 4) n 4) nan)
+        (let* (((o1 !f64-vec) (jacobi-kernel-into u p out))
+               (ok (and (finite? (f64-vec-ref o1 0)) (finite? (f64-vec-ref o1 1))
+                        (finite? (f64-vec-ref o1 2)) (finite? (f64-vec-ref o1 3)))))
+          (if ok o1
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o1 0 nan) 1 nan) 2 nan) 3 nan))))))
 
   ;; Evaluates Jacobi functions and their continuous amplitude, including negative parameters.
   (def specfn-ellipj ((u f64) (p f64)) -> (r/Result f64-vec str)
