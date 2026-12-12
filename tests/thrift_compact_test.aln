@@ -193,6 +193,30 @@
        (r/err-p (c/encode (nested-struct 64 (c/Fields (put (map) 1 (c/Number 5 1))))))
        (r/err-p (c/encode (nested-struct 65 (c/Fields (map)))))))
 
+;; Builds a list of n small structs for O(1)-stack Thrift Compact encoder testing.
+(def- mk-tc-structs ((n i64) (acc (list c/Compact))) -> (list c/Compact)
+  (if (fx<= n 0) acc (mk-tc-structs (fx- n 1) (cons (c/Fields (put (map) 1 (c/Number 5 n))) acc))))
+
+;; Builds an Assoc list of n (i32 -> struct) entries for O(1)-stack map encoding.
+(def- mk-tc-assoc ((n i64) (acc (list (pair c/Compact c/Compact)))) -> (list (pair c/Compact c/Compact))
+  (if (fx<= n 0) acc
+    (mk-tc-assoc (fx- n 1) (cons (cons (c/Number 5 n) (c/Fields (put (map) 1 (c/Number 5 n)))) acc))))
+
+;; Verifies flat Seq of 3,000 structs and Assoc of 2,000 structs round-trip in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- wasm-stack-enc? () -> bool
+  (let ((sdoc (c/Fields (put (map) 1 (c/Seq 9 12 (mk-tc-structs 3000 nil)))))
+        (mdoc (c/Fields (put (map) 1 (c/Assoc 5 12 (mk-tc-assoc 2000 nil))))))
+    (and (match (c/encode sdoc)
+           ((r/Ok wire) (match (c/decode wire)
+                          ((r/Ok v) (match (c/field v 1) ((c/Seq 9 12 xs) (fx= (len xs) 3000)) (_ nil)))
+                          (_ nil)))
+           (_ nil))
+         (match (c/encode mdoc)
+           ((r/Ok wire) (match (c/decode wire)
+                          ((r/Ok v) (match (c/field v 1) ((c/Assoc 5 12 xs) (fx= (len xs) 2000)) (_ nil)))
+                          (_ nil)))
+           (_ nil)))))
+
 ;; Runs every check.
 (def main () -> str
   (cond
@@ -205,4 +229,5 @@
     ((not (prefix?)) "FAIL: prefix decoding")
     ((not (rejects?)) "FAIL: malformed input rejection")
     ((not (enc-rejects?)) "FAIL: encoder boundary and limit rejection")
+    ((not (wasm-stack-enc?)) "FAIL: Wasm32 O(1)-stack Seq/Assoc encoding")
     (t "ALL_TESTS_PASSED")))
