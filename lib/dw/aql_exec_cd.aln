@@ -79,53 +79,33 @@
     (items (pvec (pair c/DwChunk (? c/DwSelVec))))
     (hi i64))
 
-  ;; Fill flat (pgks, pvs) for non-null 3xChunkI32 group keys + ChunkI64 distinct value with no selection vector.
-  (def- fill-3i32-i64-all ((ctx DwCdFlatCtx) (lo i64) (d0 i32-vec) (d1 i32-vec) (d2 i32-vec) (dv i64-vec)
-                           (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
-                           (i i64) (n i64) (pos i64) (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
-    (if (fx>= i n) (slice-flat-lp ctx (fx+ lo 1) pos pgks pvs)
-      (let* ((k0 (fx- (i32-vec-ref d0 i) mn0))
-             (k1 (fx- (i32-vec-ref d1 i) mn1))
-             (k2 (fx- (i32-vec-ref d2 i) mn2))
-             (gk (fx+ (fx* (fx+ (fx* k0 s1) k1) s2) k2)))
-        (fill-3i32-i64-all ctx lo d0 d1 d2 dv mn0 mn1 s1 mn2 s2 (fx+ i 1) n (fx+ pos 1)
-                           (i64-vec-set pgks pos gk) (i64-vec-set pvs pos (i64-vec-ref dv i))))))
+  ;; Self-tail leaf skipping empty items in [lo..hi) to find the next non-empty item index (or hi when done).
+  (def- flat-next-item ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) hi
+      (let* ((it (pvec-ref items lo)) (ch (car it)) (sel (cdr it))
+             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel))))
+        (if (fx> n 0) lo (flat-next-item items (fx+ lo 1) hi)))))
 
-  ;; Fill flat (pgks, pvs) for non-null 3xChunkI32 group keys + ChunkI64 distinct value with selection vector.
-  (def- fill-3i32-i64-sel ((ctx DwCdFlatCtx) (lo i64) (d0 i32-vec) (d1 i32-vec) (d2 i32-vec) (dv i64-vec) (idx i32-vec)
-                           (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
-                           (i i64) (n i64) (pos i64) (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
-    (if (fx>= i n) (slice-flat-lp ctx (fx+ lo 1) pos pgks pvs)
-      (let* ((r (i32-vec-ref idx i))
-             (k0 (fx- (i32-vec-ref d0 r) mn0))
-             (k1 (fx- (i32-vec-ref d1 r) mn1))
-             (k2 (fx- (i32-vec-ref d2 r) mn2))
-             (gk (fx+ (fx* (fx+ (fx* k0 s1) k1) s2) k2)))
-        (fill-3i32-i64-sel ctx lo d0 d1 d2 dv idx mn0 mn1 s1 mn2 s2 (fx+ i 1) n (fx+ pos 1)
-                           (i64-vec-set pgks pos gk) (i64-vec-set pvs pos (i64-vec-ref dv r))))))
+  ;; Finalize dense flat (pgks, pvs) buffer into DwCdRaw (p-cap == -1 sentinel).
+  (def- finish-cd-flat ((pos i64) (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (make-dwcdraw 0 0 (i64-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0)
+                  -1 pos pgks pvs (u8-vec-make 0 0)))
 
-  ;; Fill flat (pgks, pvs) for non-null 1xChunkI64 group key + ChunkI64 distinct value without selection vector.
-  (def- fill-1i64-i64-all ((ctx DwCdFlatCtx) (lo i64) (d0 i64-vec) (dv i64-vec) (mn0 i64) (i i64) (n i64) (pos i64)
-                           (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
-    (if (fx>= i n) (slice-flat-lp ctx (fx+ lo 1) pos pgks pvs)
-      (fill-1i64-i64-all ctx lo d0 dv mn0 (fx+ i 1) n (fx+ pos 1)
-                         (i64-vec-set pgks pos (fx- (i64-vec-ref d0 i) mn0))
-                         (i64-vec-set pvs pos (i64-vec-ref dv i)))))
-
-  ;; Fill flat (pgks, pvs) for non-null 1xChunkI64 group key + ChunkI64 distinct value with selection vector.
-  (def- fill-1i64-i64-sel ((ctx DwCdFlatCtx) (lo i64) (d0 i64-vec) (dv i64-vec) (idx i32-vec) (mn0 i64) (i i64) (n i64) (pos i64)
-                           (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
-    (if (fx>= i n) (slice-flat-lp ctx (fx+ lo 1) pos pgks pvs)
-      (let ((r (i32-vec-ref idx i)))
-        (fill-1i64-i64-sel ctx lo d0 dv idx mn0 (fx+ i 1) n (fx+ pos 1)
-                           (i64-vec-set pgks pos (fx- (i64-vec-ref d0 r) mn0))
-                           (i64-vec-set pvs pos (i64-vec-ref dv r))))))
-
-  ;; Fill flat (pgks, pvs) for arbitrary 1/2/3 non-null integer columns via generic column accessors.
+  ;; Self-tail generic flat pair extraction over arbitrary 1/2/3 non-null integer columns across all remaining items (O(1) stack).
   (def- fill-gen-flat ((ctx DwCdFlatCtx) (lo i64) (ng i64) (c0 c/DwColChunk) (c1 c/DwColChunk) (c2 c/DwColChunk) (cdc c/DwColChunk)
                        (idx (? i32-vec)) (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
                        (i i64) (n i64) (pos i64) (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
-    (if (fx>= i n) (slice-flat-lp ctx (fx+ lo 1) pos pgks pvs)
+    (if (fx>= i n)
+      (let ((nlo (flat-next-item (dwcdflatctx-items ctx) (fx+ lo 1) (dwcdflatctx-hi ctx))))
+        (if (fx>= nlo (dwcdflatctx-hi ctx))
+          (finish-cd-flat pos pgks pvs)
+          (let* ((it (pvec-ref (dwcdflatctx-items ctx) nlo)) (ch (car it)) (sel (cdr it))
+                 (cols (c/dwchunk-cols ch)) (n1 (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
+                 (ix1 (if (null sel) nil (c/dwselvec-idx sel)))
+                 (nc0 (pvec-ref cols (dwcdflatctx-g0 ctx))) (ncdc (pvec-ref cols (dwcdflatctx-cdcol ctx)))
+                 (nc1 (if (fx>= ng 2) (pvec-ref cols (dwcdflatctx-g1 ctx)) nc0))
+                 (nc2 (if (fx= ng 3) (pvec-ref cols (dwcdflatctx-g2 ctx)) nc0)))
+            (fill-gen-flat ctx nlo ng nc0 nc1 nc2 ncdc ix1 mn0 mn1 s1 mn2 s2 0 n1 pos pgks pvs))))
       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
              (k0 (fx- (c/dw-col-i64-at c0 r) mn0))
              (gk (cond
@@ -137,53 +117,164 @@
         (fill-gen-flat ctx lo ng c0 c1 c2 cdc idx mn0 mn1 s1 mn2 s2 (fx+ i 1) n (fx+ pos 1)
                        (i64-vec-set pgks pos gk) (i64-vec-set pvs pos (c/dw-col-i64-at cdc r))))))
 
-  ;; Dispatch one chunk into the hoisted or generic flat pair extraction loop.
-  (def- fill-chunk-flat ((ctx DwCdFlatCtx) (lo i64) (cols (pvec c/DwColChunk)) (idx (? i32-vec)) (n i64) (pos i64)
-                         (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
-    (let* ((ng (dwcdflatctx-ng ctx)) (mn0 (dwcdflatctx-mn0 ctx)) (mn1 (dwcdflatctx-mn1 ctx))
-           (s1 (dwcdflatctx-s1 ctx)) (mn2 (dwcdflatctx-mn2 ctx)) (s2 (dwcdflatctx-s2 ctx))
-           (c0 (pvec-ref cols (dwcdflatctx-g0 ctx))) (cdc (pvec-ref cols (dwcdflatctx-cdcol ctx))))
-      (cond
-        ((fx= ng 3)
-         (let ((c1 (pvec-ref cols (dwcdflatctx-g1 ctx))) (c2 (pvec-ref cols (dwcdflatctx-g2 ctx))))
-           (match c0
-             ((c/ChunkI32 d0 nil)
-              (match c1
-                ((c/ChunkI32 d1 nil)
-                 (match c2
-                   ((c/ChunkI32 d2 nil)
-                    (match cdc
-                      ((c/ChunkI64 dv nil)
-                       (if (null idx)
-                         (fill-3i32-i64-all ctx lo d0 d1 d2 dv mn0 mn1 s1 mn2 s2 0 n pos pgks pvs)
-                         (fill-3i32-i64-sel ctx lo d0 d1 d2 dv idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs)))
-                      (_ (fill-gen-flat ctx lo ng c0 c1 c2 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs))))
-                   (_ (fill-gen-flat ctx lo ng c0 c1 c2 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs))))
-                (_ (fill-gen-flat ctx lo ng c0 c1 c2 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs))))
-             (_ (fill-gen-flat ctx lo ng c0 c1 c2 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs)))))
-        ((fx= ng 1)
-         (match c0
-           ((c/ChunkI64 d0 nil)
-            (match cdc
-              ((c/ChunkI64 dv nil)
-               (if (null idx)
-                 (fill-1i64-i64-all ctx lo d0 dv mn0 0 n pos pgks pvs)
-                 (fill-1i64-i64-sel ctx lo d0 dv idx mn0 0 n pos pgks pvs)))
-              (_ (fill-gen-flat ctx lo ng c0 c0 c0 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs))))
-           (_ (fill-gen-flat ctx lo ng c0 c0 c0 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs))))
-        (t (fill-gen-flat ctx lo ng c0 (pvec-ref cols (dwcdflatctx-g1 ctx)) c0 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs)))))
+  ;; One-way fallback from any specialized fast loop into self-tail fill-gen-flat for item lo (DAG, 0 mutual recursion).
+  (def- enter-gen-flat ((ctx DwCdFlatCtx) (lo i64) (pos i64) (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (let* ((it (pvec-ref (dwcdflatctx-items ctx) lo)) (ch (car it)) (sel (cdr it))
+           (cols (c/dwchunk-cols ch)) (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
+           (idx (if (null sel) nil (c/dwselvec-idx sel))) (ng (dwcdflatctx-ng ctx))
+           (c0 (pvec-ref cols (dwcdflatctx-g0 ctx))) (cdc (pvec-ref cols (dwcdflatctx-cdcol ctx)))
+           (c1 (if (fx>= ng 2) (pvec-ref cols (dwcdflatctx-g1 ctx)) c0))
+           (c2 (if (fx= ng 3) (pvec-ref cols (dwcdflatctx-g2 ctx)) c0)))
+      (fill-gen-flat ctx lo ng c0 c1 c2 cdc idx (dwcdflatctx-mn0 ctx) (dwcdflatctx-mn1 ctx)
+                     (dwcdflatctx-s1 ctx) (dwcdflatctx-mn2 ctx) (dwcdflatctx-s2 ctx) 0 n pos pgks pvs)))
 
-  ;; Extract all (gk, val) pairs across items[lo..hi) into dense affine buffers without hashing.
+  ;; Self-tail fast loop for non-null 3xChunkI32 group keys + ChunkI64 distinct value without selection vector (O(1) stack).
+  (def- fill-3i32-i64-all ((ctx DwCdFlatCtx) (lo i64) (d0 i32-vec) (d1 i32-vec) (d2 i32-vec) (dv i64-vec)
+                           (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
+                           (i i64) (n i64) (pos i64) (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (if (fx>= i n)
+      (let ((nlo (flat-next-item (dwcdflatctx-items ctx) (fx+ lo 1) (dwcdflatctx-hi ctx))))
+        (if (fx>= nlo (dwcdflatctx-hi ctx))
+          (finish-cd-flat pos pgks pvs)
+          (let* ((it (pvec-ref (dwcdflatctx-items ctx) nlo)) (ch (car it)) (sel (cdr it)) (cols (c/dwchunk-cols ch)))
+            (if (not (null sel))
+              (enter-gen-flat ctx nlo pos pgks pvs)
+              (match (pvec-ref cols (dwcdflatctx-g0 ctx))
+                ((c/ChunkI32 nd0 nil)
+                 (match (pvec-ref cols (dwcdflatctx-g1 ctx))
+                   ((c/ChunkI32 nd1 nil)
+                    (match (pvec-ref cols (dwcdflatctx-g2 ctx))
+                      ((c/ChunkI32 nd2 nil)
+                       (match (pvec-ref cols (dwcdflatctx-cdcol ctx))
+                         ((c/ChunkI64 ndv nil)
+                          (fill-3i32-i64-all ctx nlo nd0 nd1 nd2 ndv mn0 mn1 s1 mn2 s2 0 (c/dwchunk-rows ch) pos pgks pvs))
+                         (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+                      (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+                   (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+                (_ (enter-gen-flat ctx nlo pos pgks pvs)))))))
+      (let* ((k0 (fx- (i32-vec-ref d0 i) mn0))
+             (k1 (fx- (i32-vec-ref d1 i) mn1))
+             (k2 (fx- (i32-vec-ref d2 i) mn2))
+             (gk (fx+ (fx* (fx+ (fx* k0 s1) k1) s2) k2)))
+        (fill-3i32-i64-all ctx lo d0 d1 d2 dv mn0 mn1 s1 mn2 s2 (fx+ i 1) n (fx+ pos 1)
+                           (i64-vec-set pgks pos gk) (i64-vec-set pvs pos (i64-vec-ref dv i))))))
+
+  ;; Self-tail fast loop for non-null 3xChunkI32 group keys + ChunkI64 distinct value with selection vector (O(1) stack).
+  (def- fill-3i32-i64-sel ((ctx DwCdFlatCtx) (lo i64) (d0 i32-vec) (d1 i32-vec) (d2 i32-vec) (dv i64-vec) (idx i32-vec)
+                           (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
+                           (i i64) (n i64) (pos i64) (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (if (fx>= i n)
+      (let ((nlo (flat-next-item (dwcdflatctx-items ctx) (fx+ lo 1) (dwcdflatctx-hi ctx))))
+        (if (fx>= nlo (dwcdflatctx-hi ctx))
+          (finish-cd-flat pos pgks pvs)
+          (let* ((it (pvec-ref (dwcdflatctx-items ctx) nlo)) (ch (car it)) (sel (cdr it)) (cols (c/dwchunk-cols ch)))
+            (if (null sel)
+              (enter-gen-flat ctx nlo pos pgks pvs)
+              (match (pvec-ref cols (dwcdflatctx-g0 ctx))
+                ((c/ChunkI32 nd0 nil)
+                 (match (pvec-ref cols (dwcdflatctx-g1 ctx))
+                   ((c/ChunkI32 nd1 nil)
+                    (match (pvec-ref cols (dwcdflatctx-g2 ctx))
+                      ((c/ChunkI32 nd2 nil)
+                       (match (pvec-ref cols (dwcdflatctx-cdcol ctx))
+                         ((c/ChunkI64 ndv nil)
+                          (fill-3i32-i64-sel ctx nlo nd0 nd1 nd2 ndv (c/dwselvec-idx sel) mn0 mn1 s1 mn2 s2
+                                             0 (c/dwselvec-len sel) pos pgks pvs))
+                         (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+                      (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+                   (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+                (_ (enter-gen-flat ctx nlo pos pgks pvs)))))))
+      (let* ((r (i32-vec-ref idx i))
+             (k0 (fx- (i32-vec-ref d0 r) mn0))
+             (k1 (fx- (i32-vec-ref d1 r) mn1))
+             (k2 (fx- (i32-vec-ref d2 r) mn2))
+             (gk (fx+ (fx* (fx+ (fx* k0 s1) k1) s2) k2)))
+        (fill-3i32-i64-sel ctx lo d0 d1 d2 dv idx mn0 mn1 s1 mn2 s2 (fx+ i 1) n (fx+ pos 1)
+                           (i64-vec-set pgks pos gk) (i64-vec-set pvs pos (i64-vec-ref dv r))))))
+
+  ;; Self-tail fast loop for non-null 1xChunkI64 group key + ChunkI64 distinct value without selection vector (O(1) stack).
+  (def- fill-1i64-i64-all ((ctx DwCdFlatCtx) (lo i64) (d0 i64-vec) (dv i64-vec) (mn0 i64) (i i64) (n i64) (pos i64)
+                           (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (if (fx>= i n)
+      (let ((nlo (flat-next-item (dwcdflatctx-items ctx) (fx+ lo 1) (dwcdflatctx-hi ctx))))
+        (if (fx>= nlo (dwcdflatctx-hi ctx))
+          (finish-cd-flat pos pgks pvs)
+          (let* ((it (pvec-ref (dwcdflatctx-items ctx) nlo)) (ch (car it)) (sel (cdr it)) (cols (c/dwchunk-cols ch)))
+            (if (not (null sel))
+              (enter-gen-flat ctx nlo pos pgks pvs)
+              (match (pvec-ref cols (dwcdflatctx-g0 ctx))
+                ((c/ChunkI64 nd0 nil)
+                 (match (pvec-ref cols (dwcdflatctx-cdcol ctx))
+                   ((c/ChunkI64 ndv nil)
+                    (fill-1i64-i64-all ctx nlo nd0 ndv mn0 0 (c/dwchunk-rows ch) pos pgks pvs))
+                   (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+                (_ (enter-gen-flat ctx nlo pos pgks pvs)))))))
+      (fill-1i64-i64-all ctx lo d0 dv mn0 (fx+ i 1) n (fx+ pos 1)
+                         (i64-vec-set pgks pos (fx- (i64-vec-ref d0 i) mn0))
+                         (i64-vec-set pvs pos (i64-vec-ref dv i)))))
+
+  ;; Self-tail fast loop for non-null 1xChunkI64 group key + ChunkI64 distinct value with selection vector (O(1) stack).
+  (def- fill-1i64-i64-sel ((ctx DwCdFlatCtx) (lo i64) (d0 i64-vec) (dv i64-vec) (idx i32-vec) (mn0 i64) (i i64) (n i64) (pos i64)
+                           (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (if (fx>= i n)
+      (let ((nlo (flat-next-item (dwcdflatctx-items ctx) (fx+ lo 1) (dwcdflatctx-hi ctx))))
+        (if (fx>= nlo (dwcdflatctx-hi ctx))
+          (finish-cd-flat pos pgks pvs)
+          (let* ((it (pvec-ref (dwcdflatctx-items ctx) nlo)) (ch (car it)) (sel (cdr it)) (cols (c/dwchunk-cols ch)))
+            (if (null sel)
+              (enter-gen-flat ctx nlo pos pgks pvs)
+              (match (pvec-ref cols (dwcdflatctx-g0 ctx))
+                ((c/ChunkI64 nd0 nil)
+                 (match (pvec-ref cols (dwcdflatctx-cdcol ctx))
+                   ((c/ChunkI64 ndv nil)
+                    (fill-1i64-i64-sel ctx nlo nd0 ndv (c/dwselvec-idx sel) mn0 0 (c/dwselvec-len sel) pos pgks pvs))
+                   (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+                (_ (enter-gen-flat ctx nlo pos pgks pvs)))))))
+      (let ((r (i32-vec-ref idx i)))
+        (fill-1i64-i64-sel ctx lo d0 dv idx mn0 (fx+ i 1) n (fx+ pos 1)
+                           (i64-vec-set pgks pos (fx- (i64-vec-ref d0 r) mn0))
+                           (i64-vec-set pvs pos (i64-vec-ref dv r))))))
+
+  ;; One-shot initial entry dispatching the first non-empty item to a self-tail fast loop or fill-gen-flat (0 mutual recursion).
   (def- slice-flat-lp ((ctx DwCdFlatCtx) (lo i64) (pos i64) (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
-    (if (fx>= lo (dwcdflatctx-hi ctx))
-      (make-dwcdraw 0 0 (i64-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0)
-                    -1 pos pgks pvs (u8-vec-make 0 0))
-      (let* ((it (pvec-ref (dwcdflatctx-items ctx) lo)) (ch (car it)) (sel (cdr it))
-             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel))))
-        (if (fx= n 0)
-          (slice-flat-lp ctx (fx+ lo 1) pos pgks pvs)
-          (let ((idx (if (null sel) nil (c/dwselvec-idx sel))))
-            (fill-chunk-flat ctx lo (c/dwchunk-cols ch) idx n pos pgks pvs))))))
+    (let ((nlo (flat-next-item (dwcdflatctx-items ctx) lo (dwcdflatctx-hi ctx))))
+      (if (fx>= nlo (dwcdflatctx-hi ctx))
+        (finish-cd-flat pos pgks pvs)
+        (let* ((it (pvec-ref (dwcdflatctx-items ctx) nlo)) (ch (car it)) (sel (cdr it))
+               (cols (c/dwchunk-cols ch)) (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
+               (idx (if (null sel) nil (c/dwselvec-idx sel)))
+               (ng (dwcdflatctx-ng ctx)) (mn0 (dwcdflatctx-mn0 ctx)) (mn1 (dwcdflatctx-mn1 ctx))
+               (s1 (dwcdflatctx-s1 ctx)) (mn2 (dwcdflatctx-mn2 ctx)) (s2 (dwcdflatctx-s2 ctx))
+               (c0 (pvec-ref cols (dwcdflatctx-g0 ctx))) (cdc (pvec-ref cols (dwcdflatctx-cdcol ctx))))
+          (cond
+            ((fx= ng 3)
+             (let ((c1 (pvec-ref cols (dwcdflatctx-g1 ctx))) (c2 (pvec-ref cols (dwcdflatctx-g2 ctx))))
+               (match c0
+                 ((c/ChunkI32 d0 nil)
+                  (match c1
+                    ((c/ChunkI32 d1 nil)
+                     (match c2
+                       ((c/ChunkI32 d2 nil)
+                        (match cdc
+                          ((c/ChunkI64 dv nil)
+                           (if (null idx)
+                             (fill-3i32-i64-all ctx nlo d0 d1 d2 dv mn0 mn1 s1 mn2 s2 0 n pos pgks pvs)
+                             (fill-3i32-i64-sel ctx nlo d0 d1 d2 dv idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs)))
+                          (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+                       (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+                    (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+                 (_ (enter-gen-flat ctx nlo pos pgks pvs)))))
+            ((fx= ng 1)
+             (match c0
+               ((c/ChunkI64 d0 nil)
+                (match cdc
+                  ((c/ChunkI64 dv nil)
+                   (if (null idx)
+                     (fill-1i64-i64-all ctx nlo d0 dv mn0 0 n pos pgks pvs)
+                     (fill-1i64-i64-sel ctx nlo d0 dv idx mn0 0 n pos pgks pvs)))
+                  (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+               (_ (enter-gen-flat ctx nlo pos pgks pvs))))
+            (t (enter-gen-flat ctx nlo pos pgks pvs)))))))
 
   ;; Build a dense flat (gk, val) pair buffer (p-cap == -1) for non-null COUNT(DISTINCT) without CASE.
   (def dw-cd-slice-flat ((ng i64) (g0 i64) (g1 i64) (g2 i64) (cdcol i64)
@@ -418,18 +509,19 @@
   (def- cd-topn-better-p ((cd i64) (gk i64) (bcd i64) (bgk i64)) -> bool
     (or (fx> cd bcd) (and (fx= cd bcd) (fx< gk bgk))))
 
-  ;; Truncate Top-K candidate list to at most n items.
-  (def- cd-topn-take ((xs (list (pair i64 i64))) (n i64)) -> (list (pair i64 i64))
-    (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (cd-topn-take (cdr xs) (fx- n 1)))))
+  ;; Self-tail Top-K insertion loop for (cd . gk) candidates (O(1) Wasm32 stack).
+  (def- cd-topn-ins-lp ((cd i64) (gk i64) (xs (list (pair i64 i64))) (rem i64)
+                        (done bool) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((fx<= rem 0) (reverse acc))
+      ((null xs) (reverse (if done acc (cons (cons cd gk) acc))))
+      ((and (not done) (cd-topn-better-p cd gk (car (car xs)) (cdr (car xs))))
+       (cd-topn-ins-lp cd gk xs (fx- rem 1) t (cons (cons cd gk) acc)))
+      (t (cd-topn-ins-lp cd gk (cdr xs) (fx- rem 1) done (cons (car xs) acc)))))
 
   ;; Insert (cd . gk) into sorted Top-K candidate list of max length rem.
   (def- cd-topn-ins ((cd i64) (gk i64) (xs (list (pair i64 i64))) (rem i64)) -> (list (pair i64 i64))
-    (cond
-      ((fx<= rem 0) nil)
-      ((null xs) (list (cons cd gk)))
-      ((cd-topn-better-p cd gk (car (car xs)) (cdr (car xs)))
-       (cons (cons cd gk) (cd-topn-take xs (fx- rem 1))))
-      (t (cons (car xs) (cd-topn-ins cd gk (cdr xs) (fx- rem 1))))))
+    (if (fx<= rem 0) nil (cd-topn-ins-lp cd gk xs rem nil nil)))
 
   ;; Return worst (last) element of non-empty Top-K candidate list.
   (def- cd-topn-last ((xs (list (pair i64 i64)))) -> (pair i64 i64)
@@ -669,16 +761,19 @@
                          (let ((ochs (slice-i64-f64-chs (vec-ref res3 1) (vec-ref res3 2) 0 n (pvec-empty))))
                            (c/dw-table-from-stripes osc (au/dw-build-stripes-range osc ochs 0 (pvec-len ochs) (pvec-empty))))))))))))))))
 
-  ;; Direct zero-table Top-K scan over ltbl for 1-row scalar threshold join: (lk == rkv) && (vc > thresh) ORDER BY desc vc LIMIT K (Q11!).
-  (def- topk-f64-take ((xs (list (pair i64 f64))) (n i64)) -> (list (pair i64 f64))
-    (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (topk-f64-take (cdr xs) (fx- n 1)))))
-
-  (def- topk-f64-ins ((k i64) (v f64) (xs (list (pair i64 f64))) (rem i64)) -> (list (pair i64 f64))
+  ;; Self-tail Top-K insertion loop for descending (k . v) pairs (O(1) Wasm32 stack).
+  (def- topk-f64-ins-lp ((k i64) (v f64) (xs (list (pair i64 f64))) (rem i64)
+                         (done bool) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (cond
-      ((fx<= rem 0) nil)
-      ((null xs) (list (cons k v)))
-      ((f64> v (cdr (car xs))) (cons (cons k v) (topk-f64-take xs (fx- rem 1))))
-      (t (cons (car xs) (topk-f64-ins k v (cdr xs) (fx- rem 1))))))
+      ((fx<= rem 0) (reverse acc))
+      ((null xs) (reverse (if done acc (cons (cons k v) acc))))
+      ((and (not done) (f64> v (cdr (car xs))))
+       (topk-f64-ins-lp k v xs (fx- rem 1) t (cons (cons k v) acc)))
+      (t (topk-f64-ins-lp k v (cdr xs) (fx- rem 1) done (cons (car xs) acc)))))
+
+  ;; Direct zero-table Top-K insert for 1-row scalar threshold join (Q11, O(1) Wasm32 stack).
+  (def- topk-f64-ins ((k i64) (v f64) (xs (list (pair i64 f64))) (rem i64)) -> (list (pair i64 f64))
+    (if (fx<= rem 0) nil (topk-f64-ins-lp k v xs rem nil nil)))
 
   (def- topk-f64-last ((xs (list (pair i64 f64)))) -> f64
     (if (null (cdr xs)) (cdr (car xs)) (topk-f64-last (cdr xs))))
