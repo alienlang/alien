@@ -160,7 +160,7 @@
       ((equal a b) t)
       (t (fx= (car (sys-exec (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" a b) "")) 0)))))
 
-;; Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+;; Validate `--out` against control bytes, symlinks, input aliasing, directories, and non-regular files (e.g. FIFOs); return error string or nil.
 (def- xar-validate-out-path (out-path (in-path str)) (!fs-ro !exec !try)
   (cond
     ((null out-path) nil)
@@ -174,11 +174,15 @@
           (cat "Security error: refusing symlinked --out path: " shit))
          ((xar-same-file-p out-path in-path)
           (cat "refusing to overwrite input file: " out-path))
-         ((let* ((sr (xa-try (lambda () (sys-stat out-path))))
+         (t
+          (let* ((sr (xa-try (lambda () (sys-stat out-path))))
                  (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
-            (and (not (null st)) (nth 3 st)))
-          (cat "--out path is a directory: " out-path))
-         (t nil))))))
+            (cond
+              ((null st) nil)
+              ((nth 3 st) (cat "--out path is a directory: " out-path))
+              ((and (not (fx= (fxand (nth 2 st) 61440) 32768)) (not (equal out-path "/dev/null")))
+               (cat "--out path is not a regular file: " out-path))
+              (t nil)))))))))
 
 ;; Read, parse, and render the input `.aln` file to stdout or `--out`, emitting optional `--stats`,
 ;; catching render errors cleanly as `alien-render: error:`, and returning CLI exit code 0 or 1.

@@ -365,7 +365,9 @@
               (rest-s (xaf-emit-lines-loop src (cddr args) (fx+ col 2) nil)))
          (cond
            ((and (null (xaf-item-triv p-it)) (null (xaf-item-triv e-it))
+                 (fx= (len (xaf-item-eol p-it)) 0)
                  (not (xaf-has-nl p-s)) (not (xaf-has-nl e-s))
+                 (not (xaf-has-trailing-line-cmt p-s))
                  (fx<= (fx+ e-col (len e-s)) 80))
             (xaf-emit-close (cat "(" hd-s " " p-s " " e-s "\n" rest-s) trail (fx+ col 2)))
            ((and (null (xaf-item-triv p-it)) (not (xaf-has-nl p-s))
@@ -781,6 +783,19 @@
           "  (match r\n"
           "    ((record (:bar)) (+ bar 1))))\n")
         (vec t t t t t nil))
+      (xaf-st-cmt-ok "t18-if-when-match-pattern-eol-comment-preserved"
+        (cat
+          "(def f1 ((v any)) -> i64\n"
+          "  (if-match (Some x) ; pattern comment\n"
+          "    v\n"
+          "    (let ((a 1)) (let ((b 2)) (+ x a b)))\n"
+          "    0))\n"
+          "(def f2 ((v any)) -> i64\n"
+          "  (when-match (Some x) ; pattern comment\n"
+          "    v\n"
+          "    (let ((a 1)) (let ((b 2)) (+ x a b)))\n"
+          "    99))\n")
+        all)
       (xaf-st-t18-bool "t18-disc-alpha-default-uses-outer-binder"
         (bind (_ok its _tr)
           (xaf-parse-cst "(let ((a 1)) (match v ((record (:a) (:b :opt b (+ a 1))) (+ a b))))")
