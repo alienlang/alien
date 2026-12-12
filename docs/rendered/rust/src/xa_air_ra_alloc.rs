@@ -2734,7 +2734,7 @@ pub fn xa_air_ra_ae_post_abn_suf(minsts: Val, i: Val, n: Val, cstk: Val, ce_rem:
             xa_air_ra_ae_post_abn_suf(minsts, al_wrap((i + 1)), n, cons(hid, cstk), ce_next, cons(hid, abn_acc))
         } else if (!((fl & 128) == 0)) {
             xa_air_ra_ae_post_abn_suf(minsts, al_wrap((i + 1)), n, (if pairp(cstk) { tail(cstk) } else { None }), ce_next, abn_acc)
-        } else if (pairp(cstk) && ((!((fl & 2) == 0)) || (mi[0] == "h.catch-ret"))) {
+        } else if (pairp(cstk) && ((!((fl & 19) == 0)) || (mi[0] == "h.catch-ret") || (mi[0] == "trap"))) {
             xa_air_ra_ae_post_abn_suf(minsts, al_wrap((i + 1)), n, cstk, ce_next, xa_append_fast(cstk, abn_acc))
         } else {
             xa_air_ra_ae_post_abn_suf(minsts, al_wrap((i + 1)), n, cstk, ce_next, abn_acc)

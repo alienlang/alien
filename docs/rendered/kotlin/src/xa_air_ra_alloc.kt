@@ -3282,7 +3282,7 @@ fun xaAirRaAePostAbnSuf(minsts: Any?, i: Any?, n: Any?, cstk: Any?, ceRem: Any?,
             !((fl and 128L) == 0L) -> {
                 return xaAirRaAePostAbnSuf(minsts, i + 1L, n, if (pairp(cstk)) cstk.second else null, ceNext, abnAcc)
             }
-            (pairp(cstk) && (!((fl and 2L) == 0L) || mi[0] == "h.catch-ret")) -> {
+            (pairp(cstk) && (!((fl and 19L) == 0L) || mi[0] == "h.catch-ret" || mi[0] == "trap")) -> {
                 return xaAirRaAePostAbnSuf(minsts, i + 1L, n, cstk, ceNext, xaAppendFast(cstk, abnAcc))
             }
             else -> {

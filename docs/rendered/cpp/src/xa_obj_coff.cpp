@@ -1022,16 +1022,21 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
           throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: undefined local symbol: ", sname)));
         } else {
           const auto sidx = al_head(hit);
-          const auto inl = xa_obj_coff_chk_rel32((al_tail(hit) + addend), sname);
-          const auto pm1 = xa_obj_coff_patch_u32(patch_m, off, inl);
-          return xa_obj_coff_proc_trelocs(
-            al_tail(trelocs),
-            text_sz,
-            local_m,
-            ext_m,
-            pm1,
-            al_cons(al_list(off, sidx, rtype), acc)
-          );
+          const auto want = xa_obj_coff_sec_sym_idx(skind);
+          if (!(sidx == want)) {
+            throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: section mismatch for local symbol: ", sname)));
+          } else {
+            const auto inl = xa_obj_coff_chk_rel32((al_tail(hit) + addend), sname);
+            const auto pm1 = xa_obj_coff_patch_u32(patch_m, off, inl);
+            return xa_obj_coff_proc_trelocs(
+              al_tail(trelocs),
+              text_sz,
+              local_m,
+              ext_m,
+              pm1,
+              al_cons(al_list(off, sidx, rtype), acc)
+            );
+          }
         }
       }
     }
@@ -1071,16 +1076,21 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: undefined local .data symbol: ", sname)));
       } else {
         const auto sidx = al_head(hit);
-        const auto inl = (al_tail(hit) + addend);
-        const auto pm1 = xa_obj_coff_patch_u64(patch_m, off, inl);
-        return xa_obj_coff_proc_drelocs(
-          al_tail(drelocs),
-          data_sz,
-          local_m,
-          ext_m,
-          pm1,
-          al_cons(al_list(off, sidx, int64_t{1}), acc)
-        );
+        const auto want = xa_obj_coff_sec_sym_idx(skind);
+        if (!(sidx == want)) {
+          throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit: section mismatch for local .data symbol: ", sname)));
+        } else {
+          const auto inl = (al_tail(hit) + addend);
+          const auto pm1 = xa_obj_coff_patch_u64(patch_m, off, inl);
+          return xa_obj_coff_proc_drelocs(
+            al_tail(drelocs),
+            data_sz,
+            local_m,
+            ext_m,
+            pm1,
+            al_cons(al_list(off, sidx, int64_t{1}), acc)
+          );
+        }
       }
     }
   }

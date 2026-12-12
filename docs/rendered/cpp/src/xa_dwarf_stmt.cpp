@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 100 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 101 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2235,16 +2235,28 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
+/// Split leading `(51)`/`(191)` alignment ops off `insts`, returning `(rev-lead . rest)`.
+[[nodiscard]] AlVal xa_dws_split_align_prefix(auto insts, auto acc) {
+  if (al_is_pair(insts) &&
+    al_is_pair(al_head(insts)) &&
+    (al_equal(al_head(insts), sexp(int64_t{51})) ||
+      al_equal(al_head(insts), sexp(int64_t{191})))) {
+    return xa_dws_split_align_prefix(al_tail(insts), al_cons(al_head(insts), acc));
+  } else {
+    return al_cons(acc, insts);
+  }
+}
+
 /// The `-O2` (`o2` true) or `-O1` production peephole of marked IR `insts`, statement labels kept in place.
 [[nodiscard]] AlVal xa_dws_peep(auto insts, auto o2) {
-  const auto sp = xa_dws_split(al_tail(al_tail(insts)), nullptr, nullptr, AlMap{});
-  const auto plain = al_cons(al_head(insts), al_head(sp));
+  const auto ap = xa_dws_split_align_prefix(insts, nullptr);
+  const auto lead = al_head(ap);
+  const auto body = al_tail(ap);
+  const auto sp = xa_dws_split(al_tail(al_tail(body)), nullptr, nullptr, AlMap{});
+  const auto plain = al_cons(al_head(body), al_head(sp));
   const auto res = al_if(al_truthy(o2), [&]() { return xa_peephole_o2(plain); }, [&]() { return xa_peephole(plain); });
-  if (al_is_pair(res)) {
-    return al_cons(al_head(res), al_cons(al_head(al_tail(insts)), xa_dws_merge(al_tail(res), al_tail(sp), nullptr)));
-  } else {
-    return res;
-  }
+  const auto out = al_if(al_is_pair(res), [&]() { return al_cons(al_head(res), al_cons(al_head(al_tail(body)), xa_dws_merge(al_tail(res), al_tail(sp), nullptr))); }, [&]() { return res; });
+  return xa_rev_prepend(lead, out);
 }
 
 /// Checkpoint at the end of an AArch64 block's separately lowered instructions: the first instruction fused into the

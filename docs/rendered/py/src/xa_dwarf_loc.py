@@ -2131,14 +2131,14 @@ def xa_dwl_fn_vars(recs, fstarts, flo, fhi, img, vb, pos, loc, rels, a64, rel1, 
         return xa_dwl_emit_var_locs(resolved, pos, loc, rels, rel1, acc)
 
 # Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-def xa_dwl_param_loc_rels(rs, pos, rel1, ptr_p, acc):
+def xa_dwl_param_loc_rels(rs, pos, rel1, a64, ptr_p, acc):
     if ((rs is None) or (rel1 is None)):
         return acc
     else:
         r = head(rs)
-        e = xa_dwl_home_expr(nth(2, r), True, ptr_p)
+        e = xa_dwl_home_expr(nth(2, r), a64, ptr_p)
         esz = al_wrap((18 + al_len(e)))
-        return xa_dwl_param_loc_rels(tail(rs), al_wrap((pos + esz)), rel1, ptr_p, cons(cons(al_wrap((pos + 8)), rel1), cons(cons(pos, rel1), acc)))
+        return xa_dwl_param_loc_rels(tail(rs), al_wrap((pos + esz)), rel1, a64, ptr_p, cons(cons(al_wrap((pos + 8)), rel1), cons(cons(pos, rel1), acc)))
 
 # Normalize a type-table parameter type into a DWARF type-map key (`"struct:<name>"`, `"data:<name>"`, or `"val"`).
 def xa_dwl_param_type_key(ty):
@@ -2177,7 +2177,7 @@ def xa_dwl_fn_params_rel(names, ptys, ranges, base, pos, loc, rels, acc, a64, re
         else:
             ptr_p = xa_dwl_ptr_type_p(tk)
             ll = xa_dwl_loclist(rs, base, None, a64, ptr_p)
-            pr = xa_dwl_param_loc_rels(rs, pos, rel1, ptr_p, rels)
+            pr = xa_dwl_param_loc_rels(rs, pos, rel1, a64, ptr_p, rels)
             return xa_dwl_fn_params_rel(tail(names), pt1, tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), pr, cons([head(names), pos, tk], acc), a64, rel1)
 
 # Compute both formal parameters and local variables for all user records `fs`:
