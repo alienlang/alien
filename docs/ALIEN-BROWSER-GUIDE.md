@@ -116,12 +116,12 @@ Full raw methodology and 5-engine baselines (Alien, C11 `-O3`, Rust `-O3`, Node.
 
 ## Dual-Serve with AlienWeb & AlienMVC
 
-`lib/web/aml.aln` provides content negotiation (`Accept: application/vnd.alien.aml+bin, application/vnd.alien.aml, text/html`) so an **AlienWeb** or **AlienMVC** server serves `.amlb` / `.aml` to AlienBrowser clients and safe SSR HTML5 to standard browsers from a single handler:
+`lib/web/aml.aln` provides content negotiation (`Accept: application/vnd.alien.aml+bin, application/vnd.alien.aml+sexp, text/html`) so an **AlienWeb** or **AlienMVC** server serves `.amlb` / `.aml` to AlienBrowser clients and safe SSR HTML5 to standard browsers from a single handler:
 
 ```lisp
 (import web.aml :as waml)
 ;; Negotiate .amlb / .aml / HTML5 based on Accept header with Vary: Accept
-(waml/aml-dual-serve-response req-headers aml-doc html-fallback 1)
+(waml/web-negotiate-aml req 200 nil safe-aml safe-html)
 ```
 
 Try the live loopback dual-serve demos (compiled with `--acr`):
