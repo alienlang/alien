@@ -6,6 +6,7 @@
 (import sysid_dmd :as d)
 (import sysid_sindy :as s)
 (import sysid_subspace :as l)
+(import linalg_decomp :as ld)
 
 ;; Builds a packed literal without exposing a generic vector to numeric kernels.
 (defmacro fv (&rest xs) `(f64-vec-from-list (list ,@xs)))
@@ -323,6 +324,23 @@
       (let ((err (max-error (at z 4) (fv 3.0 2.0))))
         (if (f64< err 2.0e-6) (r/Ok err) (r/Err "SR3 lost the affine intercept"))))))
 
+;; Verifies sysid-svd-lean parity on tall, square, and wide matrices plus hostile-input rejection.
+(def- svd-lean-regression ((lim d/SysidLimits)) -> (r/Result f64 str)
+  (let* ((cap 4096) (tall (random-rows 48 91)) (sq (random-rows 16 131)) (wide (random-rows 48 173))
+         (bad-neg (d/sysid-svd-lean tall -1 4 cap)) (bad-len (d/sysid-svd-lean tall 10 4 cap))
+         (bad-nan (d/sysid-svd-lean (fv 1.0 (f64/ 0.0 0.0) 0.0 1.0) 2 2 cap)))
+    (if (not (and (r/err-p bad-neg) (r/err-p bad-len) (r/err-p bad-nan)))
+      (r/Err "sysid-svd-lean accepted hostile input")
+      (mac/let-result (r/Ok r/Err)
+        ((lt (d/sysid-svd-lean tall 12 4 cap)) (ft (d/sysid-svd tall 12 4 cap))
+         (ls (d/sysid-svd-lean sq 4 4 cap)) (fs (d/sysid-svd sq 4 4 cap))
+         (lw (d/sysid-svd-lean wide 4 12 cap)) (fw (d/sysid-svd wide 4 12 cap)))
+        (let* ((e1 (max-error (at lt 1) (ld/svdresult-s ft)))
+               (e2 (max-error (at ls 1) (ld/svdresult-s fs)))
+               (e3 (max-error (at lw 1) (ld/svdresult-s fw)))
+               (em (c/ctrl-max-f e1 (c/ctrl-max-f e2 e3))))
+          (if (f64< em 1.0e-12) (r/Ok em) (r/Err "sysid-svd-lean singular value mismatch")))))))
+
 ;; Formats each regression independently so the previous revision can demonstrate all failures.
 (def- review-part ((v (r/Result f64 str))) -> str
   (match v ((r/Ok e) (cat "PASS(" (str e) ")")) ((r/Err e) (cat "FAIL(" e ")"))))
@@ -330,8 +348,10 @@
 ;; Returns the combined review transcript and retains each independent diagnostic on failure.
 (def- review-results ((lim d/SysidLimits)) -> (r/Result str str)
   (let* ((a (mode-regression lim)) (b (scale-regression lim)) (c0 (sr3-regression lim))
-         (z (cat "relative-modes=" (review-part a) " state-units=" (review-part b) " qr-sr3=" (review-part c0))))
-    (if (and (r/ok-p a) (r/ok-p b) (r/ok-p c0)) (r/Ok z) (r/Err z))))
+         (d0 (svd-lean-regression lim))
+         (z (cat "relative-modes=" (review-part a) " state-units=" (review-part b)
+                 " qr-sr3=" (review-part c0) " svd-lean=" (review-part d0))))
+    (if (and (r/ok-p a) (r/ok-p b) (r/ok-p c0) (r/ok-p d0)) (r/Ok z) (r/Err z))))
 
 ;; Runs only the three targeted review regressions, including on an older library tree.
 (def review () -> str
