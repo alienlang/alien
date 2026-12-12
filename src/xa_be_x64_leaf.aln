@@ -2776,12 +2776,20 @@
          (_d (xa-be-x64-fpx-data-check (xa-air-mod-data rt-mod) p nil)))
     p))
 
+;; Re-coalesce newly split block fragments `cur` back to `prev` so no alloc-batch span crosses an FPX split/call.
+(def- xa-be-x64-fpx-fix-batches (cur prev acc)
+  (if (eq cur prev) (xa-rev-prepend acc prev)
+    (xa-be-x64-fpx-fix-batches (cdr cur) prev (cons (car (xa-air-opt-l-coalesce-blk (car cur))) acc))))
+
 ;; Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
 (def- xa-be-x64-fpx-rewrite-blocks (bs b fn flags n rev)
   (if (fx>= b (xa-air-v-nblks bs)) (xa-air-list-to-vec (reverse rev))
     (let* ((blk (xa-air-v-blk-at bs b)) (is (xa-air-blk-insts blk))
-           (r (xa-be-x64-fpx-rewrite (xa-be-x64-vec-to-list is) fn blk flags n nil rev)))
-      (xa-be-x64-fpx-rewrite-blocks bs (fx+ b 1) fn flags (at r 0) (at r 1)))))
+           (r (xa-be-x64-fpx-rewrite (xa-be-x64-vec-to-list is) fn blk flags n nil rev))
+           (rev1 (at r 1))
+           (rev2 (if (and (pairp rev1) (not (eq (cdr rev1) rev)) (xa-air-opt-l-has-batch-attr-p is 0 (vec-len is)))
+                   (xa-be-x64-fpx-fix-batches rev1 rev nil) rev1)))
+      (xa-be-x64-fpx-rewrite-blocks bs (fx+ b 1) fn flags (at r 0) rev2))))
 
 ;; Generate a canonical RIP read, in an internal selector shared with the folded runtime reads.
 (def- xa-be-x64-fpx-read (dst feature)
