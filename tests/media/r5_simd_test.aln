@@ -1026,6 +1026,17 @@
     (chk-err (lambda () (u8-vec-png-unfilter-row 9 6 (u8-vec-make 64 0) 0 idx64 0 pt-rgb 0 4)) "flt9 bad bpp")
     (chk-err (lambda () (u8-vec-png-unfilter-row 10 5 (u8-vec-make 64 0) 0 idx64 0 pt-rgb 0 4)) "flt10 bad bpp")
     (chk-err (lambda () (u8-vec-png-unfilter-row 12 3 (u8-vec-make 64 0) 0 (i32-vec-make 16 0) 0 pt-rgb 0 4)) "flt12 bad bpp")
+    ;; Wave 19 audit regressions (Opus C1/H1 wrap-free nmcu, M2 htab hl>16, flt 13/14/15/16 OOB guards).
+    (let ((d4k (u8-vec-make 4096 0)) (s4k (u8-vec-make 4096 0))
+          (t6k (u8-vec-make 6144 0)) (t19k (u8-vec-make 18944 0)))
+      (chk-err (lambda () (u8-vec-png-unfilter-row 15 1 d4k 16 s4k 0 t6k 0 576460752303423488)) "flt15 nmcu=2^59")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 15 1 d4k 16 s4k 0 t6k 0 1152921504606846975)) "flt15 nmcu=2^60-1")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 15 0 d4k 16 s4k 0 t6k 0 576460752303423488)) "flt15 m0 nmcu=2^59")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 16 0 d4k 16 s4k 16 t19k 384 576460752303423488)) "flt16 nmcu=2^59")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 16 0 d4k 16 s4k 16 t19k 384 576460752320200703)) "flt16 nmcu=2^59+2^24-1")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 16 0 d4k 16 s4k 16 t19k 384 1152921504606846975)) "flt16 nmcu=2^60-1")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 13 0 (u8-vec-make 32 0) 0 "hello" 5 (u8-vec-make 16384 0) 0 0)) "flt13 small dst")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 14 0 (u8-vec-make 32 0) 0 (i32-vec-make 4 0) 0 d4k 0 4)) "flt14 small dst"))
     (sha256 (cat (u8->str p7-64s) (u8->str p8-u8) (str u12) c1 c2 c3 c4 c5 c6 c7))))
 
 ;; Entry point: runs all R5 suites + Wave 18 extended ops + GC clone stress and returns deterministic hex digest.
