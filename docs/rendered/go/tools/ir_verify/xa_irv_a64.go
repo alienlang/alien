@@ -3569,7 +3569,7 @@ func xavA64StepInst(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSe
 					nc1 := func() any { if ((!alTruthy(nonstGpr)) && alHas(nconsts1, 4000)) { return xavA64ConstsSlotInval(nconsts1, ins, st) }; return nconsts1 }()
 					__xar_case_k := op
 					switch __xar_case_k {
-					case alSym("bl"), alSym("cset"), alSym("stur-x"), alSym("str-x"), alSym("stp-off"), alSym("ldur-x"), alSym("ldr-x"), alSym("ldp-off"), alSym("adr-lbl-add"):
+					case alSym("bl"), alSym("csel"), alSym("cset"), alSym("stur-x"), alSym("str-x"), alSym("stp-off"), alSym("ldur-x"), alSym("ldr-x"), alSym("ldp-off"), alSym("adr-lbl-add"):
 						return xavA64StepConstsExtra(op, ins, st, ctx, csa, nc1, idx)
 					default:
 						return nc1

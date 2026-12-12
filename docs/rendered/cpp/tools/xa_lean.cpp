@@ -477,11 +477,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 inline std::string al_format_sexp(const AlVal&) { return {}; }
 inline AlVal al_print(const AlVal&) { return nullptr; }
-inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b) {
-  if (start < 0 || static_cast<std::size_t>(start) >= s.size()) return -1;
-  const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));
-  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
-}
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 inline std::string al_read_file(const std::string&) { return {}; }
@@ -1290,14 +1285,14 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+/// Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
 // local
 [[nodiscard]] AlVal xal_source_paths(auto srcs, auto acc) {
   if (al_is_null(srcs)) {
     return al_reverse(acc);
   } else {
     const auto s = al_head(srcs);
-    const auto c = al_bytes_find_byte(s, int64_t{0}, int64_t{58});
+    const auto c = xal_as_rfind_byte(s, al_fx_sub(al_len(s), int64_t{1}), int64_t{58});
     const auto p = al_if((c > int64_t{0}), [&]() { return al_sub(s, int64_t{0}, c); }, [&]() { return s; });
     return xal_source_paths(al_tail(srcs), al_cons(p, al_cons(s, acc)));
   }

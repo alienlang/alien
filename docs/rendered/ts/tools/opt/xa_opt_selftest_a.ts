@@ -2862,6 +2862,7 @@ export function xaoStN07AsOnly(laws: unknown, tmpDir: unknown, relRoot: unknown,
 export function xaoStN07CliLibDir(laws: unknown, tmpDir: unknown, lib1: unknown, lib2: unknown): unknown {
   const cliRes = xaoParseArgsLoop(["--lib-dir", lib1, "--lib-dir", lib2, "--file", "a.aln"], xaoDefaultOpts());
   const cliMiss = xaoParseArgsLoop(["--lib-dir"], xaoDefaultOpts());
+  const cliOvf = xaoParseArgsLoop(["--iters", "2305843009213693954"], xaoDefaultOpts());
   const cliOk = (
     al_truthy(head(cliRes))
       ? (
@@ -2870,7 +2871,19 @@ export function xaoStN07CliLibDir(laws: unknown, tmpDir: unknown, lib1: unknown,
           al_bool((xaoValidateLibDirs([lib1, lib2]) === null)) &&
           (
             al_bool((!(xaoValidateLibDirs([xaoPathJoin(tmpDir, "no-such-dir")]) === null))) &&
-            al_bool((head(cliMiss) === null))
+            (
+              al_bool((head(cliMiss) === null)) &&
+              (
+                al_bool((head(cliOvf) === null)) &&
+                (
+                  al_equal(xaoParseUint("000100"), 100n) &&
+                  (
+                    al_equal(xaoParseUint("1152921504606846975"), 1152921504606846975n) &&
+                    al_bool((xaoParseUint("1152921504606846976") === null))
+                  )
+                )
+              )
+            )
           )
         )
       )

@@ -72,9 +72,13 @@ xaire_parse_cli(Args, Cfg) ->
                                             true -> case (Rem =:= nil orelse Rem =:= []) of
                                                 true -> al_cons(nil, "missing value for --fuel");
                                                 false ->
-                                                    Fv = xaire_parse_int_str(al_car(Rem)),
-                                                    case ((Fv =:= nil orelse Fv =:= []) orelse (Fv < 0)) of
-                                                        true -> al_cons(nil, ("invalid --fuel value: " ++ al_car(Rem)));
+                                                    Fs = al_car(Rem),
+                                                    Fv = case (al_len(Fs) > 19) of
+                                                        true -> nil;
+                                                        false -> xaire_parse_int_str(Fs)
+                                                    end,
+                                                    case ((Fv =:= nil orelse Fv =:= []) orelse (not al_truthy(fixnump(Fv))) orelse (Fv < 0)) of
+                                                        true -> al_cons(nil, ("invalid --fuel value: " ++ Fs));
                                                         false -> xaire_parse_cli(al_cdr(Rem), al_put(Cfg, "fuel", Fv))
                                                     end
                                             end;
@@ -229,6 +233,12 @@ al_put({al_vec, L}, I, V) ->
     K = case I < 0 of true -> Len + I; false -> I end,
     {Prefix, [_ | Suffix]} = lists:split(K, L),
     {al_vec, Prefix ++ [V | Suffix]}.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

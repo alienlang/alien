@@ -998,14 +998,14 @@ func xalValidateOutPath(outPath any, inputs any) any {
 	}
 }
 
-// Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+// Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
 // local
 func xalSourcePaths(srcs any, acc any) any {
 	if (srcs == nil) {
 		return reverse(acc)
 	} else {
 		s := alHead(srcs)
-		c := bytesFindByte(s, 0, 58)
+		c := xalAsRfindByte(s, alWrap((alLen(s) - 1)), 58)
 		p := func() any { if (c > 0) { return alSub(s, 0, c) }; return s }()
 		return xalSourcePaths(alTail(srcs), alCons(p, alCons(s, acc)))
 	}

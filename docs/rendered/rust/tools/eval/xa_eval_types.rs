@@ -2226,14 +2226,19 @@ pub fn xae_fix64p(v: Val) -> Val {
     (numberp(v) && ((!f64p(v)) && ((v >= -9223372036854775808) && (v <= 9223372036854775807))))
 }
 
-/// Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits.
+/// Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits or fixnum overflow.
 pub fn xae_parse_uint_loop(s: String, i: i64, n: i64, acc: i64) -> i64 {
     if (i >= n) {
         acc
     } else {
         let c = al_at(s, i);
         if ((c >= 48) && (c <= 57)) {
-            xae_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+            let d = al_wrap((c - 48));
+            if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+                -1
+            } else {
+                xae_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
+            }
         } else {
             -1
         }

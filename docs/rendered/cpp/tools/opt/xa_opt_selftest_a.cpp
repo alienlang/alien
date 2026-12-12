@@ -4781,13 +4781,18 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     xao_default_opts()
   );
   const auto cli_miss = xao_parse_args_loop(al_list("--lib-dir"), xao_default_opts());
+  const auto cli_ovf = xao_parse_args_loop(al_list("--iters", "2305843009213693954"), xao_default_opts());
   const auto cli_ok = al_and(
     al_head(cli_res),
     [&]() -> AlVal {
       return (al_equal(al_reverse(al_get(al_tail(cli_res), "lib-dirs")), al_list(lib1, lib2)) &&
         al_is_null(xao_validate_lib_dirs(al_list(lib1, lib2))) &&
         (!(al_is_null(xao_validate_lib_dirs(al_list(xao_path_join(tmp_dir, "no-such-dir")))))) &&
-        al_is_null(al_head(cli_miss)));
+        al_is_null(al_head(cli_miss)) &&
+        al_is_null(al_head(cli_ovf)) &&
+        al_equal(xao_parse_uint("000100"), int64_t{100}) &&
+        al_equal(xao_parse_uint("1152921504606846975"), int64_t{1152921504606846975LL}) &&
+        al_is_null(xao_parse_uint("1152921504606846976")));
     }
   );
   const auto r4 = xao_st_report(

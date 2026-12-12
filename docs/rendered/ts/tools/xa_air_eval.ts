@@ -35,6 +35,10 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
 
 /** Prints `alien-air-eval` CLI usage and supported flags to stdout and returns exit code 0. */
 /** @caps !io */
@@ -111,9 +115,10 @@ export function xaireParseCli(args: XaaeStrList, cfg: XaaeStrMap): XaaeParseRes 
       if ((rem === null)) {
         return cons(null, "missing value for --fuel");
       } else {
-        const fv = xaireParseIntStr(head(rem));
-        if (((fv === null) || (fv < 0n))) {
-          return cons(null, ("invalid --fuel value: " + head(rem)));
+        const fs = head(rem);
+        const fv = ((al_len(fs) > 19n) ? null : xaireParseIntStr(fs));
+        if (((fv === null) || (!al_truthy(fixnump(fv))) || (fv < 0n))) {
+          return cons(null, ("invalid --fuel value: " + fs));
         } else {
           return xaireParseCli(tail(rem), mapPut(cfg, "fuel", fv));
         }

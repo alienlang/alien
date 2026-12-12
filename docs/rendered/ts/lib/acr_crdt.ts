@@ -226,13 +226,13 @@ export namespace acr_crdt {
     return msortStrAll(msortStrInit(xs, null));
   }
 
-  /** Join a reversed list of string chunks into one string. */
+  /** Join a reversed list of string chunks into one string in O(N) total time via bytes-concat. */
   // local
   function joinChunks(chunks: readonly string[], acc: string): string {
-    if ((chunks === null)) {
-      return acc;
+    if ((al_len(acc) === 0n)) {
+      return bytesConcat(reverse(chunks));
     } else {
-      return joinChunks(tail(chunks), (head(chunks) + acc));
+      return bytesConcat(reverse(cons(acc, chunks)));
     }
   }
 

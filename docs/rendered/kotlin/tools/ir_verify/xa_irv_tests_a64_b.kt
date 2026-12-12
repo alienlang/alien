@@ -6985,6 +6985,9 @@ private fun xavFsTestCliGuards(): String? {
         xavDefaultCfg()
     )
     val c16 = xavParseArgsLoop(listOf("--strict-unpriv", "--allow-priv-isa"), xavDefaultCfg())
+    val c17 = xavParseArgsLoop(listOf("--jobs", "2305843009213693953"), xavDefaultCfg())
+    val c18 = xavParseArgsLoop(listOf("--jobs", "99999999999999999999999"), xavDefaultCfg())
+    val c19 = xavParseArgsLoop(listOf("--jobs", "8"), xavDefaultCfg())
     when {
         c1.first != null -> {
             return "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed"
@@ -7033,6 +7036,15 @@ private fun xavFsTestCliGuards(): String? {
         }
         c16.first != null -> {
             return "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed"
+        }
+        c17.first != null -> {
+            return "cli-jobs failed: 61-bit wraparound --jobs 2305843009213693953 unexpectedly parsed"
+        }
+        c18.first != null -> {
+            return "cli-jobs failed: huge --jobs unexpectedly parsed"
+        }
+        (c19.first == null || !(c19.second["jobs"] == 8L)) -> {
+            return "cli-jobs failed: valid --jobs 8 rejected"
         }
         else -> {
             return null

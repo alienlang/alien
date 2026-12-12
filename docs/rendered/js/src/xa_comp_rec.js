@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 261 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 272 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4823,7 +4823,7 @@ function xaAirOptBwUleDomP(vr, k, b, cx, n) {
 }
 
 function xaAirOptLFnPostRo(fn, roFns) {
-  return xaAirWproofLCheck(xaAirOptR1SinkColdFn(xaAirOptR1SinkBrFn(xaAirOptR1Load2WinFn(xaAirOptR1SinkBrFn(xaAirOptR1Sar3Fn(xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(xaAirOptR1Sar3Fn(xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns))))))))))))))))));
+  return xaAirWproofLCheck(xaAirOptR1SinkColdFn(xaAirOptR1SinkBrFn(xaAirOptR1Load2WinFn(xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(xaAirOptR1Sar3Fn(xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(xaAirOptR1Sar3Fn(xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))))))))))))))))));
 }
 
 function xaAirOptLFnPost(fn) {
@@ -4859,7 +4859,7 @@ function xaAirPtwPostFnsData(fns, modData) {
   const fns1b = xaAirOptLInlineRoLoopFns(fns1);
   const fns2 = xaAirIpaSvnmPromoteX64(fns1b);
   const roFns = xaAirPwfRoFns(fns2, new Map());
-  return xaAirWproofLCheckPreIpa(xaAirOptLInlineStraightMod(xaAirPtwPostFnsRo(fns2, roFns, null)), null);
+  return xaAirWproofLCheckPreIpa(xaAirOptR2PostMod(xaAirOptLInlineStraightMod(xaAirPtwPostFnsRo(fns2, roFns, null))), null);
 }
 
 function xaAirPtwPostFnsRo(fns, roFns, acc) {
@@ -5274,5 +5274,200 @@ function xaAirDpUltNonnegAddP(a, b, srng, blocks, valtbl) {
       }
     }
   }
+}
+
+/** Shared R2 fresh suffix allocator and memory-forwarding table helpers (placed here to keep `xa_air_fmt` < 3000 LOC). */
+function xaAirR2SfxFreeP(keys, sfx, tbl) {
+  if ((keys === null)) {
+    return true;
+  } else if (tbl.has((head(keys) + sfx))) {
+    return null;
+  } else {
+    return xaAirR2SfxFreeP(tail(keys), sfx, tbl);
+  }
+}
+
+/** @param {bigint} k */
+function xaAirR2PickSfx(pfx, vkeys, bkeys, vt, bi, k) {
+  const sfx = (pfx + (numberToString(k) + "_"));
+  if ((al_truthy(xaAirR2SfxFreeP(vkeys, sfx, vt)) && al_truthy(xaAirR2SfxFreeP(bkeys, sfx, bi)))) {
+    return sfx;
+  } else {
+    return xaAirR2PickSfx(pfx, vkeys, bkeys, vt, bi, al_wrap((k + 1n)));
+  }
+}
+
+/** @returns {bigint} */
+function xaAirR2mTySz(ty) {
+  if ((pairp(ty) &&
+    al_equal(head(ty), sym("vec")) &&
+    al_equal(nth(1n, ty), "f64") &&
+    al_equal(nth(2n, ty), 2n))) {
+    return 16n;
+  } else if ((al_equal(ty, "f64") || al_equal(ty, "i64") || al_equal(ty, "val"))) {
+    return 8n;
+  } else if ((al_equal(ty, "i32") || al_equal(ty, "f32"))) {
+    return 4n;
+  } else if (al_equal(ty, "i16")) {
+    return 2n;
+  } else if (al_equal(ty, "i8")) {
+    return 1n;
+  } else {
+    return 0n;
+  }
+}
+
+/** @returns {string} */
+function xaAirR2mTyKey(ty) {
+  if (pairp(ty)) {
+    return ("v:" + (al_str(nth(1n, ty)) + (":" + numberToString(nth(2n, ty)))));
+  } else {
+    return al_str(ty);
+  }
+}
+
+/**
+ * Keep ONLY entries on the EXACT SAME base SSA name whose byte range `[ed, ed+es)` is strictly disjoint from `[d, d+sz)`.
+ * Every entry on any different base SSA name (may alias!) and every overlapping entry on the same base is DROPPED.
+ */
+/** @param {bigint} d @param {bigint} sz */
+function xaAirR2mKill(entList, base, d, sz, acc) {
+  if ((entList === null)) {
+    return acc;
+  } else {
+    const e = head(entList);
+    const eb = nth(0n, e);
+    const ed = nth(2n, e);
+    const es = nth(3n, e);
+    const keep = (
+      al_equal(eb, base) &&
+      (al_bool((ed >= al_wrap((d + sz)))) || al_bool((d >= al_wrap((ed + es)))))
+    );
+    return xaAirR2mKill(tail(entList), base, d, sz, (al_truthy(keep) ? cons(e, acc) : acc));
+  }
+}
+
+/** Transitively chase `sub-m` with cycle detection (fail-closed -> nil). */
+// local
+/** @param {bigint} fuel */
+function xaAirR2mChase(op, sm, seen, fuel) {
+  if ((!(al_eq(xaAirVOpTag(op), sym("var"))))) {
+    return op;
+  } else if ((fuel <= 0n)) {
+    return null;
+  } else {
+    const vn = xaAirVOpArg1(op);
+    if (seen.has(vn)) {
+      return null;
+    } else {
+      const nx = (sm.get(vn) ?? null);
+      if ((nx === null)) {
+        return op;
+      } else {
+        return xaAirR2mChase(nx, sm, mapPut(seen, vn, true), al_wrap((fuel - 1n)));
+      }
+    }
+  }
+}
+
+/** @param {bigint} lim */
+function xaAirR2mFlatten(ks, sm, lim, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const v = xaAirR2mChase((sm.get(head(ks)) ?? null), sm, mapPut(new Map(), head(ks), true), lim);
+    if ((v === null)) {
+      return null;
+    } else {
+      return xaAirR2mFlatten(tail(ks), sm, lim, mapPut(acc, head(ks), v));
+    }
+  }
+}
+
+/** @param {bigint} d */
+function xaAirR2mFind(entList, base, ty, d) {
+  if ((entList === null)) {
+    return null;
+  } else if ((al_equal(nth(0n, head(entList)), base) &&
+    al_equal(nth(1n, head(entList)), ty) &&
+    (nth(2n, head(entList)) === d))) {
+    return head(entList);
+  } else {
+    return xaAirR2mFind(tail(entList), base, ty, d);
+  }
+}
+
+/** True when `attrs` contains only harmless fixnum-kind hints (`k0`/`k1`) or is nil. */
+function xaAirR2jtAttrsOkP(attrs) {
+  if ((attrs === null)) {
+    return true;
+  } else if ((pairp(head(attrs)) &&
+    (al_equal(al_str(head(head(attrs))), "k0") || al_equal(al_str(head(head(attrs))), "k1")))) {
+    return xaAirR2jtAttrsOkP(tail(attrs));
+  } else {
+    return null;
+  }
+}
+
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
+function xaAirR2vDefPos(insts, i, n, defM, posM) {
+  if ((i >= n)) {
+    return cons(defM, posM);
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const ds = xaAirInstDsts(ins);
+    if ((pairp(ds) && (tail(ds) === null))) {
+      const dn = xaAirVDstName(head(ds));
+      return xaAirR2vDefPos(insts, al_wrap((i + 1n)), n, mapPut(defM, dn, ins), mapPut(posM, dn, i));
+    } else {
+      return xaAirR2vDefPos(insts, al_wrap((i + 1n)), n, defM, posM);
+    }
+  }
+}
+
+function xaAirR2vRoPureP(op) {
+  return (
+    al_equal(op, "l.fadd") ||
+    (
+      al_equal(op, "l.fsub") ||
+      (
+        al_equal(op, "l.fmul") ||
+        (
+          al_equal(op, "l.fdiv") ||
+          (
+            al_equal(op, "l.fsqrt") ||
+            (
+              al_equal(op, "l.add") ||
+              (
+                al_equal(op, "l.sub") ||
+                (
+                  al_equal(op, "l.mul") ||
+                  (
+                    al_equal(op, "l.bitcast") ||
+                    (
+                      al_equal(op, "l.val.bits") ||
+                      (
+                        al_equal(op, "l.fix.word") ||
+                        (
+                          al_equal(op, "h.const") ||
+                          (
+                            al_equal(op, "v.add") ||
+                            (
+                              al_equal(op, "v.sub") ||
+                              (al_equal(op, "v.mul") || (al_equal(op, "v.broadcast") || al_equal(op, "v.extract")))
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
 }
 

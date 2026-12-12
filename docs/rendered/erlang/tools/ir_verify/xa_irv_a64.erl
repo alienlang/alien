@@ -3555,7 +3555,7 @@ end);
                                     false -> Nconsts1
                                 end,
                                 case Op of
-                                    AlCase_5 when AlCase_5 =:= bl; AlCase_5 =:= cset; AlCase_5 =:= 'stur-x'; AlCase_5 =:= 'str-x'; AlCase_5 =:= 'stp-off'; AlCase_5 =:= 'ldur-x'; AlCase_5 =:= 'ldr-x'; AlCase_5 =:= 'ldp-off'; AlCase_5 =:= 'adr-lbl-add' -> xav_a64_step_consts_extra(Op, Ins, St, Ctx, Csa, Nc1, Idx);
+                                    AlCase_5 when AlCase_5 =:= bl; AlCase_5 =:= csel; AlCase_5 =:= cset; AlCase_5 =:= 'stur-x'; AlCase_5 =:= 'str-x'; AlCase_5 =:= 'stp-off'; AlCase_5 =:= 'ldur-x'; AlCase_5 =:= 'ldr-x'; AlCase_5 =:= 'ldp-off'; AlCase_5 =:= 'adr-lbl-add' -> xav_a64_step_consts_extra(Op, Ins, St, Ctx, Csa, Nc1, Idx);
                                     _ -> Nc1
                                 end
                             end,

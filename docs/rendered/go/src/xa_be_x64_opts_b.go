@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4588,7 +4588,14 @@ func xaBeX64ColdCallWrap(ir any, airLFn any, fr any, gcdColdM any, cloSelfVids a
 		alTruthy(xaBeX64FrHasSimd(fr)) ||
 		(xaBeX64FrAllocaBase(fr) < 0) ||
 		pairp(cloSelfVids) ||
-		((!(airLFn == nil)) && (xaBeX64RetGprCount(xaAirFnRets(airLFn), 0) >= 2)) ||
+		((!(airLFn == nil)) &&
+			alTruthy(func() any {
+				rg := xaBeX64RetGprCount(xaAirFnRets(airLFn), 0)
+				return ((rg >= 2) &&
+					(!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn), "raw-mv")) &&
+						(rg <= 4) &&
+						(xaBeX64FrSavedRoots(fr) == nil))))
+			}())) ||
 		((!(cmod == nil)) && alTruthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod)))) ||
 		alTruthy(xaCmodSandboxP(cmod))) {
 		return alCons(ir, cmod)
@@ -4671,7 +4678,14 @@ func xaBeX64ColdCallWrap(ir any, airLFn any, fr any, gcdColdM any, cloSelfVids a
 								lvSp := xaBeX64LvSplit(ir, nil, nil, 0, nil, nil, nil, nil, nil, map[any]any{})
 								lvBlksRaw := nth(0, lvSp)
 								lvL2b := nth(1, lvSp)
-								lvRmask := func() any { if alTruthy(nth(2, lvSp)) { return 61759 }; return 61497 }()
+								lvRmask := func() any {
+									if (alTruthy(nth(2, lvSp)) ||
+										((!(airLFn == nil)) && (xaBeX64RetGprCount(xaAirFnRets(airLFn), 0) >= 2))) {
+										return 61759
+									} else {
+										return 61497
+									}
+								}()
 								lvBlks := func() any { if (lvBlksRaw == nil) { return nil }; return xaBeX64LvPrepBlks(lvBlksRaw, lvL2b, callArityM, lvRmask, nil) }()
 								lvIn := func() any { if (lvBlks == nil) { return nil }; return xaBeX64LvSolve(lvBlks, alLen(lvBlks)) }()
 								if (lvIn == nil) {
@@ -5885,7 +5899,196 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, singleRetP any, acc any) an
 				return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, alCons(ins, acc))
 			}
 		} else {
-			return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, alCons(ins, acc))
+			m := xaBeX64PpTryR2(ins, r1, ltM, singleRetP)
+			if (!(m == nil)) {
+				return xaBeX64PpRawLoop(alTail(m), ltM, align32P, singleRetP, append(alHead(m), acc))
+			} else {
+				return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, alCons(ins, acc))
+			}
+		}
+	}
+}
+
+// True when `tgt` appears at the head of `xs` separated only by labels/alignment/NOP metadata.
+// local
+func xaBeX64PpLeadLblP(xs any, tgt any) any {
+	if (xs == nil) {
+		return nil
+	} else if ((alHead(alHead(xs)) == 0) && alEqual(nth(1, alHead(xs)), tgt)) {
+		return true
+	} else if ((alHead(alHead(xs)) == 0) ||
+		(alHead(alHead(xs)) == 50) ||
+		(alHead(alHead(xs)) == 51) ||
+		(alHead(alHead(xs)) == 191)) {
+		return xaBeX64PpLeadLblP(alTail(xs), tgt)
+	} else {
+		return nil
+	}
+}
+
+// R2 post-liveness micro-peepholes: returns `(cons rev-emitted rest)` or nil.
+// Rules (15)-(16) strictly require full 128-bit `op 97` (`movupd-xm` load) and `op 152` (`movapd` move) for EVERY matched
+// copy (never scalar `op 94`/`95`), guaranteeing bit-for-bit identical 128-bit exit states for both `r` and `xmm15`.
+// Rule (14) is restricted strictly to scalar `op 94` (`movsd`, never `152` `movapd`) so upper 64-bit lanes are never disturbed.
+// local
+func xaBeX64PpTryR2(ins any, r1 any, ltM any, singleRetP any) any {
+	op := alHead(ins)
+	if ((op == 5) &&
+		pairp(r1) &&
+		(alHead(alHead(r1)) == 7) &&
+		alTruthy(xaBeX64PeepLocalLblP(nth(1, alHead(r1)))) &&
+		alTruthy(xaBeX64PpLeadLblP(alTail(r1), nth(2, ins)))) {
+		return alCons([]any{[]any{5, xaBeX64InvertCc(nth(1, ins)), nth(1, alHead(r1))}}, alTail(r1))
+	} else if ((op == 94) &&
+		pairp(r1) &&
+		(alHead(alHead(r1)) == 90) &&
+		(nth(1, alHead(r1)) == nth(1, ins)) &&
+		(nth(2, alHead(r1)) == nth(1, ins))) {
+		return alCons([]any{[]any{90, nth(1, ins), nth(2, ins)}}, alTail(r1))
+	} else if ((op == 97) &&
+		(!(nth(1, ins) == 15)) &&
+		pairp(r1) &&
+		(alHead(alHead(r1)) == 152) &&
+		(nth(1, alHead(r1)) == 15) &&
+		(nth(2, alHead(r1)) == nth(1, ins)) &&
+		pairp(alTail(r1)) &&
+		(alHead(alHead(alTail(r1))) == 152) &&
+		(nth(1, alHead(alTail(r1))) == nth(1, ins)) &&
+		(!(nth(2, alHead(alTail(r1))) == 15)) &&
+		(!(nth(2, alHead(alTail(r1))) == nth(1, ins))) &&
+		pairp(alTail(alTail(r1))) &&
+		(nth(1, alHead(alTail(alTail(r1)))) == nth(1, ins)) &&
+		(nth(2, alHead(alTail(alTail(r1)))) == 15) &&
+		alTruthy(func() any {
+			xo := alHead(alHead(alTail(alTail(r1))))
+			return ((xo == 86) ||
+				(xo == 87) ||
+				(xo == 88) ||
+				(xo == 89) ||
+				(xo == 99) ||
+				(xo == 100) ||
+				(xo == 194) ||
+				(xo == 208))
+		}())) {
+		return alCons([]any{[]any{op, 15, nth(2, ins), nth(3, ins)}}, alTail(r1))
+	} else if ((op == 152) &&
+		(!(nth(1, ins) == 15)) &&
+		(!(nth(2, ins) == 15)) &&
+		pairp(r1) &&
+		(alHead(alHead(r1)) == 101) &&
+		(nth(1, alHead(r1)) == nth(1, ins)) &&
+		(nth(2, alHead(r1)) == nth(1, ins)) &&
+		pairp(alTail(r1)) &&
+		(alHead(alHead(alTail(r1))) == 152) &&
+		(nth(1, alHead(alTail(r1))) == 15) &&
+		(nth(2, alHead(alTail(r1))) == nth(1, ins)) &&
+		pairp(alTail(alTail(r1))) &&
+		(alHead(alHead(alTail(alTail(r1)))) == 152) &&
+		(nth(1, alHead(alTail(alTail(r1)))) == nth(1, ins)) &&
+		(!(nth(2, alHead(alTail(alTail(r1)))) == 15)) &&
+		(!(nth(2, alHead(alTail(alTail(r1)))) == nth(1, ins))) &&
+		pairp(alTail(alTail(alTail(r1)))) &&
+		(alHead(alHead(alTail(alTail(alTail(r1))))) == 100) &&
+		(nth(1, alHead(alTail(alTail(alTail(r1))))) == nth(1, ins)) &&
+		(nth(2, alHead(alTail(alTail(alTail(r1))))) == 15)) {
+		return alCons([]any{[]any{101, 15, 15}, []any{152, 15, nth(2, ins)}}, alTail(alTail(r1)))
+	} else if ((op == 135) &&
+		pairp(r1) &&
+		alEqual(alHead(r1), []any{145, 32, nth(1, ins), nth(1, ins)}) &&
+		pairp(alTail(r1)) &&
+		alEqual(alHead(alTail(r1)), []any{28, nth(1, ins), nth(1, ins)}) &&
+		pairp(alTail(alTail(r1))) &&
+		((alHead(alHead(alTail(alTail(r1)))) == 5) || (alHead(alHead(alTail(alTail(r1)))) == 6)) &&
+		alTruthy(func() any {
+			cc := nth(1, alHead(alTail(alTail(r1))))
+			return alOr(
+				alAnd(
+					alEqual(cc, "ne"),
+					func() any {
+						return xaBeX64PpDeadAtLblP(nth(1, ins), nth(2, alHead(alTail(alTail(r1)))), ltM, singleRetP)
+					},
+				),
+				func() any {
+					return alAnd(
+						alEqual(cc, "e"),
+						func() any {
+							return xaBeX64PpOverwritesSoonSrP(nth(1, ins), alTail(alTail(alTail(r1))), ltM, 8, singleRetP)
+						},
+					)
+				},
+			)
+		}())) {
+		return alCons([]any{ins}, alTail(r1))
+	} else if ((op == 77) &&
+		pairp(r1) &&
+		alEqual(alHead(r1), []any{141, nth(2, ins), nth(2, ins)}) &&
+		pairp(alTail(r1)) &&
+		alEqual(alHead(alTail(r1)), []any{28, nth(2, ins), nth(2, ins)})) {
+		return xaBeX64PpTrySetccCmov(nth(1, ins), nth(2, ins), alTail(alTail(r1)), ltM, singleRetP)
+	} else {
+		return nil
+	}
+}
+
+// Standalone R2 post-liveness micro-peephole loop; tracks `chg` so `xa-be-x64-pp-r2-pass` preserves pointer identity when unchanged.
+func xaBeX64PpR2Loop(xs any, ltM any, acc any, chg any) any {
+	if (xs == nil) {
+		return alCons(func() any { if alTruthy(chg) { return reverse(acc) }; return nil }(), chg)
+	} else {
+		ins := alHead(xs)
+		r1 := alTail(xs)
+		m := xaBeX64PpTryR2(ins, r1, ltM, nil)
+		if (!(m == nil)) {
+			return xaBeX64PpR2Loop(alTail(m), ltM, append(alHead(m), acc), true)
+		} else {
+			return xaBeX64PpR2Loop(r1, ltM, alCons(ins, acc), chg)
+		}
+	}
+}
+
+// Standalone R2 post-liveness micro-peephole pass (returns original `ir` unchanged when nothing fires).
+func xaBeX64PpR2Pass(ir any) any {
+	if (ir == nil) {
+		return ir
+	} else {
+		r := xaBeX64PpR2Loop(ir, xaBeX64PpLblTails(ir, map[any]any{}), nil, nil)
+		if alTruthy(alTail(r)) {
+			return alHead(r)
+		} else {
+			return ir
+		}
+	}
+}
+
+// Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(77 cc c) (141 c c) (28 c c)` when `c` and
+// post-cmov flags are dead; returns `(cons rev-emitted rest)` or nil.
+// local
+func xaBeX64PpTrySetccCmov(cc any, c int64, xs any, ltM any, singleRetP any) any {
+	return xaBeX64PpScmLoop(cc, c, xs, 0, nil, ltM, singleRetP)
+}
+
+// Inner scanner for `xa-be-x64-pp-try-setcc-cmov` (excludes `(4 r 0)` in case zero-imm mov lowers to `xor` clobbering RFLAGS).
+// local
+func xaBeX64PpScmLoop(cc any, c int64, xs any, k int64, mid any, ltM any, singleRetP any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 76) &&
+			(alEqual(nth(1, ins), "ne") || alEqual(nth(1, ins), "e")) &&
+			(!(nth(2, ins) == c)) &&
+			(!(nth(3, ins) == c)) &&
+			alTruthy(xaBeX64PpFlagsDeadP(alTail(xs), 16)) &&
+			alTruthy(xaBeX64PpOverwritesSoonSrP(c, alTail(xs), ltM, 28, singleRetP))) {
+			ecc := func() any { if alEqual(nth(1, ins), "ne") { return cc }; return xaBeX64InvertCc(cc) }()
+			return alCons(alCons([]any{76, ecc, nth(2, ins), nth(3, ins)}, mid), alTail(xs))
+		} else if ((k < 2) &&
+			(((op == 1) && (!(nth(1, ins) == c)) && (!(nth(2, ins) == c))) ||
+				((op == 4) && (!(nth(1, ins) == c)) && (!(nth(2, ins) == 0))))) {
+			return xaBeX64PpScmLoop(cc, c, alTail(xs), alWrap((k + 1)), alCons(ins, mid), ltM, singleRetP)
+		} else {
+			return nil
 		}
 	}
 }

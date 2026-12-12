@@ -2301,14 +2301,14 @@ pub fn xa_air_opt_st_loop_rp8c3_checks() -> Val {
         xa_air_opt_st_check((if al_truthy(&(m0)) { head(xa_air_verify_mod_opts(m0, true)) } else { None }), "loop-rp8c3-fixture-verify"),
         xa_air_opt_st_check((if al_truthy(&(m)) { head(xa_air_verify_mod_opts(m, true)) } else { None }), "loop-rp8c3-out-verify"),
         xa_air_opt_st_check((if al_truthy(&(fp)) { al_eq(fp, xa_air_opt_st_find_fn(m0, "lp_gcb_ptr")) } else { None }), "loop-valbits-ptr-not-materialized"),
-        xa_air_opt_st_check((if al_truthy(&(ff)) { (!(xa_air_opt_st_blk_named_like(ff, "_lf")).is_none()) } else { None }), "loop-valbits-fix-versioned"),
+        xa_air_opt_st_check((if al_truthy(&(ff)) { (!((xa_air_opt_st_blk_named_like(ff, "_lf")).is_none())) } else { None }), "loop-valbits-fix-versioned"),
         xa_air_opt_st_check(if al_truthy(&(m0)) {
             xa_air_opt_st_lp_lenof_disp_p(xa_air_opt_st_find_fn(m0, "lp_lenof"))
         } else {
             None
         }, "loop-disp-lenof-renamed"),
         xa_air_opt_st_check(if al_truthy(&(fl)) {
-            if (!(xa_air_opt_st_blk_named_like(fl, "_lf")).is_none()) {
+            if (!((xa_air_opt_st_blk_named_like(fl, "_lf")).is_none())) {
                 xa_air_opt_st_param_lenof_ok_p(fl)
             } else {
                 None

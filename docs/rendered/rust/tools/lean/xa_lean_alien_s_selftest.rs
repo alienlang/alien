@@ -517,6 +517,12 @@ fn xal_as_st_cli_check(as_dir: String, src: String) -> bool {
     let sym_ok = ((!(nth(0, ex_sym) == 0)) && (read_file(sym_tgt) == "KEEP"));
     let ex_ali = xal_as_exec_self(vec!["--file", pure_p, "--out", pure_p]);
     let ali_ok = (if (!(nth(0, ex_ali) == 0)) { xal_str_contains_p(read_file(pure_p), "(def f") } else { None });
+    let col_dir = concat(as_dir, "/c:dir");
+    let col_src = concat(col_dir, "/col_src.aln");
+    let _mkc = sys_mkdir(col_dir);
+    let _wc = write_file(col_src, src);
+    let ex_cali = xal_as_exec_self(vec!["--alien-s", "--source", concat(col_src, ":add_one"), "--out", col_src]);
+    let cali_ok = ((!(nth(0, ex_cali) == 0)) && (read_file(col_src) == src));
     let ex_dir = xal_as_exec_self(vec!["--file", pure_p, "--out", as_dir]);
     let dir_ok = ((!(nth(0, ex_dir) == 0)) && (!(al_truthy(&(xal_str_contains_p(nth(2, ex_dir), "Backtrace"))))));
     let ex_dd = xal_as_exec_self(vec!["--file", pure_p, "--", "--bogus"]);
@@ -529,7 +535,11 @@ fn xal_as_st_cli_check(as_dir: String, src: String) -> bool {
                         if (!(nth(0, ex_pm) == 0)) {
                             if al_truthy(&(bl_ok)) {
                                 if al_truthy(&(sym_ok)) {
-                                    (if al_truthy(&(ali_ok)) { (if al_truthy(&(dir_ok)) { dd_ok } else { None }) } else { None })
+                                    if al_truthy(&(ali_ok)) {
+                                        (if al_truthy(&(cali_ok)) { (if al_truthy(&(dir_ok)) { dd_ok } else { None }) } else { None })
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }

@@ -999,6 +999,7 @@ def xat_compiler_modules():
         "xa_comp_o2",
         "xa_comp_o2_rewrite",
         "xa_comp_o2_fbip",
+        "xa_air_opt_r2",
         "xa_comp_o2_noalloc",
         "xa_comp_caps",
         "xa_comp_caps_check",

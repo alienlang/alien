@@ -704,14 +704,14 @@ def xal_validate_out_path(out_path, inputs):
         else:
             return None
 
-# Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+# Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
 # local
 def xal_source_paths(srcs, acc):
     if (srcs is None):
         return reverse(acc)
     else:
         s = head(srcs)
-        c = bytes_find_byte(s, 0, 58)
+        c = xal_as_rfind_byte(s, al_wrap((al_len(s) - 1)), 58)
         p = (al_sub(s, 0, c) if (c > 0) else s)
         return xal_source_paths(tail(srcs), cons(p, cons(s, acc)))
 

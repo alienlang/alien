@@ -2369,6 +2369,7 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     "src/xa_comp_o2.aln",
     "src/xa_comp_o2_rewrite.aln",
     "src/xa_comp_o2_fbip.aln",
+    "src/xa_air_opt_r2.aln",
     "src/xa_comp_o2_noalloc.aln",
     "src/xa_comp_caps.aln",
     "src/xa_comp_caps_check.aln",
@@ -4929,6 +4930,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         need_cd,
         "o2airmid",
         xrt_aln_script(repo, "tests/multi_target/o2_air_midlevel_opt_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "o2-air-rel-bce-uiv",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "o2airrelbce",
+        xrt_aln_script(repo, "tests/multi_target/o2_air_rel_bce_uiv_test.aln", nullptr),
         env_s,
       }
     ),
