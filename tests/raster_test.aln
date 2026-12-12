@@ -512,6 +512,94 @@
     (assert! (fx> (r/color-b (r/canvas-pixel-at c2 2499 0)) 200) "wide semi-transparent linear span paints tail")
     (assert! (fx> (r/color-b (r/canvas-pixel-at c3 2499 0)) 200) "wide semi-transparent radial span paints tail")))
 
+;; Helper that flattens a Path into packed Edges for FillOp parity testing.
+(def- ok-edges ((p rp/Path) (tag str)) -> rp/Edges
+  (match (rp/path-flatten-edges p 0.25 (r/raster-default-limits))
+    ((res/Ok ed) ed)
+    ((res/Err e) (error (cat tag ": " e)))))
+
+;; Sequentially runs each FillOp via px32-fill-edges for exact pixel-by-pixel reference comparison.
+(def- run-ops-seq ((ops (list sc/FillOp)) (px !i32-vec) (w i64) (h i64)) -> !i32-vec
+  (if (null ops)
+    px
+    (let ((op (car ops)))
+      (run-ops-seq (cdr ops)
+                   (sc/px32-fill-edges px w h (sc/fillop-clip op) (sc/fillop-edges op)
+                                       (sc/fillop-fill-rule op) (sc/fillop-paint op))
+                   w h))))
+
+;; Verifies exact pixel-by-pixel equality between two packed RGBA i32-vecs.
+(def- px32-eq? ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (fx= (i32-vec-ref a i) (i32-vec-ref b i))) nil)
+        (t (px32-eq? a b (fx+ i 1) n))))
+
+;; Verifies px32-fill-ops / FillOp across empty, degenerate, clipped, evenodd/nonzero, alpha 0/128/255,
+;; solid, linear (pad/reflect/repeat), and radial (centered, off-center, zero/negative radius) ops on
+;; narrow (64x64) and wide (513x17, delta-growth) canvases against sequential px32-fill-edges.
+(def- test-fill-ops-parity () -> bool
+  (let* ((ed-empty (ok-edges (r/path-empty) "op-empty"))
+         (ed-degen (ok-edges (r/path-line (r/path-empty) 5.0 5.0 25.0 5.0) "op-degen"))
+         (ed-rect (ok-edges (r/path-rect (r/path-empty) 4.0 4.0 56.0 56.0) "op-rect"))
+         (ed-ring (ok-edges (r/path-circle (r/path-circle (r/path-empty) 32.0 32.0 24.0) 32.0 32.0 12.0) "op-ring"))
+         (ed-circ (ok-edges (r/path-circle (r/path-empty) 32.0 32.0 22.0) "op-circ"))
+         (cf (sc/clip-full 64 64))
+         (cs (sc/clip-rect 10 10 54 54))
+         (stops-opq (list (r/grad-stop 0.0 (r/rgba 240 40 30 255)) (r/grad-stop 1.0 (r/rgba 30 80 240 255))))
+         (stops-semi (list (r/grad-stop 0.0 (r/rgba 20 220 80 128)) (r/grad-stop 1.0 (r/rgba 220 180 20 128))))
+         (ops (list
+                (sc/make-fillop ed-empty 'nonzero (r/paint-solid (r/rgba 255 0 0 255)) cf)
+                (sc/make-fillop ed-degen 'nonzero (r/paint-solid (r/rgba 0 255 0 255)) cf)
+                (sc/make-fillop ed-rect 'nonzero (r/paint-solid (r/rgba 12 34 56 0)) cf)
+                (sc/make-fillop ed-rect 'nonzero (r/paint-solid (r/rgba 25 35 45 255)) cf)
+                (sc/make-fillop ed-ring 'evenodd (r/paint-solid (r/rgba 220 40 80 128)) cs)
+                (sc/make-fillop ed-circ 'nonzero (r/paint-linear 4.0 4.0 60.0 60.0 stops-opq 'pad) cs)
+                (sc/make-fillop ed-rect 'nonzero (r/paint-linear 10.0 10.0 30.0 20.0 stops-semi 'reflect) cs)
+                (sc/make-fillop ed-rect 'nonzero (r/paint-linear 10.0 10.0 30.0 20.0 stops-semi 'repeat) cs)
+                (sc/make-fillop ed-circ 'nonzero (r/paint-radial 32.0 32.0 22.0 32.0 32.0 stops-opq 'pad) cf)
+                (sc/make-fillop ed-circ 'nonzero (r/paint-radial 32.0 32.0 20.0 24.0 26.0 stops-semi 'pad) cf)
+                (sc/make-fillop ed-circ 'nonzero (r/paint-radial 32.0 32.0 0.0 32.0 32.0 stops-opq 'pad) cf)
+                (sc/make-fillop ed-circ 'nonzero (r/paint-radial 32.0 32.0 -5.0 32.0 32.0 stops-opq 'pad) cf)))
+         (bg (r/rgba 0 0 0 0))
+         (px-empty (sc/px32-fill-ops (sc/px32-make 8 8 bg) 8 8 nil))
+         (px-batch (sc/px32-fill-ops (sc/px32-make 64 64 bg) 64 64 ops))
+         (px-seq (run-ops-seq ops (sc/px32-make 64 64 bg) 64 64))
+         (ed-wide (ok-edges (r/path-rect (r/path-empty) 1.0 1.0 511.0 15.0) "op-wide"))
+         (wcf (sc/clip-full 513 17))
+         (wops (list
+                 (sc/make-fillop ed-wide 'nonzero (r/paint-solid (r/rgba 30 60 90 255)) wcf)
+                 (sc/make-fillop ed-wide 'nonzero (r/paint-linear 0.0 0.0 513.0 0.0 stops-semi 'pad) wcf)
+                 (sc/make-fillop ed-wide 'nonzero (r/paint-radial 256.0 8.5 200.0 256.0 8.5 stops-semi 'pad) wcf)))
+         (w-batch (sc/px32-fill-ops (sc/px32-make 513 17 bg) 513 17 wops))
+         (w-seq (run-ops-seq wops (sc/px32-make 513 17 bg) 513 17)))
+    (assert! (fx= (i32-vec-ref px-empty 0) 0) "px32-fill-ops nil ops leaves canvas untouched")
+    (assert! (px32-eq? px-batch px-seq 0 (fx* 64 64)) "px32-fill-ops 64x64 exact parity vs px32-fill-edges")
+    (assert! (px32-eq? w-batch w-seq 0 (fx* 513 17)) "px32-fill-ops 513x17 delta-growth exact parity")))
+
+;; Verifies round-join stroke expansion across 180-degree leftward/rightward hairpins (orientation-symmetric)
+;; and 90-degree clockwise/counterclockwise joins at multiple half-widths.
+(def- test-round-joins () -> bool
+  (let* ((st12 (r/stroke-style 12.0 'butt 'round 4.0 nil 0.0))
+         (st13 (r/stroke-style 13.0 'butt 'round 4.0 nil 0.0))
+         (p-right (r/path-line-to (r/path-line-to (r/path-move-to (r/path-empty) 16.0 32.0) 48.0 32.0) 16.0 32.0))
+         (p-left (r/path-line-to (r/path-line-to (r/path-move-to (r/path-empty) 48.0 32.0) 16.0 32.0) 48.0 32.0))
+         (p-90cw (r/path-line-to (r/path-line-to (r/path-move-to (r/path-empty) 16.0 32.0) 36.0 32.0) 36.0 52.0))
+         (p-90ccw (r/path-line-to (r/path-line-to (r/path-move-to (r/path-empty) 16.0 32.0) 36.0 32.0) 36.0 12.0))
+         (c0 (ok-cv (r/canvas-new 64 64) "rj-cv"))
+         (pt (r/paint-solid (r/rgba 255 255 255 255)))
+         (cr (ok-cv (r/canvas-stroke-path c0 p-right st12 pt) "rj-right"))
+         (cl (ok-cv (r/canvas-stroke-path c0 p-left st12 pt) "rj-left"))
+         (c90a (ok-cv (r/canvas-stroke-path c0 p-90cw st13 pt) "rj-90cw"))
+         (c90b (ok-cv (r/canvas-stroke-path c0 p-90ccw st13 pt) "rj-90ccw"))
+         (ar (canvas-area cr))
+         (al (canvas-area cl))
+         (a90a (canvas-area c90a))
+         (a90b (canvas-area c90b)))
+    (assert! (f64< (m/f64-abs (f64- ar al)) 1.0e-6) "180-deg hairpin round-join is orientation-symmetric")
+    (assert! (and (f64> ar 430.0) (f64< ar 460.0)) "180-deg hairpin covers shaft + semicircular round join")
+    (assert! (f64< (m/f64-abs (f64- a90a a90b)) 1.0e-6) "90-deg CW/CCW round-joins have symmetric area")
+    (assert! (fx> (r/color-a (r/canvas-pixel-at c90a 40 28)) 100) "90-deg round-join fills outer arc")))
+
 ;; Pure zero-capability test entry point; prints deterministic PIXEL_SHA256 and ALL_TESTS_PASSED.
 (def main () -> str
   (let* ((_1 (test-analytic-coverage))
@@ -521,7 +609,9 @@
          (_5 (test-ttf-synthetic))
          (sha (test-svg-and-png-roundtrip))
          (_6 (test-review-correctness))
-         (_7 (test-scan-safety)))
+         (_7 (test-scan-safety))
+         (_8 (test-fill-ops-parity))
+         (_9 (test-round-joins)))
     (cat "PIXEL_SHA256=" (cat sha " ALL_TESTS_PASSED"))))
 
 ;; Real-world asset test entry point receiving (svg-bytes ttf-bytes) via --file-arg.
