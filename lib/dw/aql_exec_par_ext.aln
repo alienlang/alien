@@ -1,0 +1,140 @@
+;;; lib/dw/aql_exec_par_ext.aln -- Parallel Specialized AQL Aggregation & Stripe-Building Shells (!actors)
+;;; Effects: !actors (stock pmap zero-copy read-only borrow across W <= 64 workers).
+;;; Houses non-recursive parallel drivers split from dw.aql_exec_par to keep every lib/dw/ module cleanly <= 2,000 LOC:
+;;;   - dw-par-cond-agg: parallel conditional CASE WHEN global & grouped aggregation
+;;;   - dw-par-grp-cd: parallel multi-key COUNT(DISTINCT) with partitioned merge & unboxed Top-K
+;;;   - dw-par-chunks->table: parallel DwStripe + zone-map builder
+;;;   - dw-par-direct1-having: parallel high-cardinality Direct1 + pushed HAVING
+
+(module dw.aql_exec_par_ext
+  (export
+    dw-par-cond-agg
+    dw-par-grp-cd
+    dw-par-chunks->table
+    dw-par-direct1-having)
+
+  (import result :as res)
+  (import dw.schema :as s)
+  (import dw.column :as c)
+  (import dw.plan :as p)
+  (import dw.aql_exec_vec :as sv)
+  (import dw.aql_exec_ext :as ext)
+  (import dw.aql_exec_fused_join :as fj)
+  (import dw.aql_exec_util :as au)
+
+  ;; Parallel vectorized conditional CASE WHEN agg (Global & small-span Direct1 Grouped).
+  (def dw-par-cond-agg ((nw i64) (sc s/DwSchema) (tbl c/DwTable) (pred (? p/DwPred))
+                        (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))) -> (res/Result (? (list (pvec s/DwVal))) s/DwErr) !actors
+    (let ((cas (ext/dw-ext-match-cond-aggs sc aggs)))
+      (if (null cas)
+        (res/Ok nil)
+        (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0)))
+          (cond
+            ((fx= (pvec-len gcs) 0)
+             (if (fx<= nw0 0)
+               (match (ext/dw-ext-cond-global-slice sc cas (pvec-empty) 0 0)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok st0) (res/Ok (ext/dw-ext-cond-global-finalize cas st0))))
+               (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
+                      (wres (pmap (lambda ((rg (pair i64 i64)))
+                                    (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok items) (ext/dw-ext-cond-global-slice sc cas items 0 (pvec-len items)))))
+                                  ranges)))
+                 (match (fj/dw-fj-unwrap-cond wres nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok sts) (res/Ok (ext/dw-ext-cond-global-finalize cas (ext/dw-ext-cond-global-merge sts))))))))
+            ((not (fx= (pvec-len gcs) 1)) (res/Ok nil))
+            (t
+             (let* ((gci (pvec-ref gcs 0)) (gty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) gci)))
+                    (int-ok (match gty (s/DwI64 t) (s/DwI32 t) (s/DwDate32 t) (_ nil)))
+                    (sts (c/dwtable-stripes tbl)))
+               (if (or (not int-ok) (fx<= nw0 0)) (res/Ok nil)
+                 (let ((zm0 (au/dw-col-int-zone-st sts gci 0 (pvec-len sts) nil)))
+                   (if (null zm0) (res/Ok nil)
+                     (match zm0
+                       ((c/IntZone mn mx nn _ _)
+                        (let ((span (fx+ (fx- mx mn) 1)))
+                          (if (or (fx= nn 0) (fx< span 1) (fx> span 8192)) (res/Ok nil)
+                            (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
+                                   (wres (pmap (lambda ((rg (pair i64 i64)))
+                                                 (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
+                                                   ((res/Err e) (res/Err e))
+                                                   ((res/Ok items) (ext/dw-ext-cond-grp-slice sc cas gci mn span items 0 (pvec-len items)))))
+                                               ranges)))
+                              (match (fj/dw-fj-unwrap-cond wres nil)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok sts2) (res/Ok (ext/dw-ext-cond-grp-finalize cas (ext/dw-ext-cond-grp-merge sts2) mn gty))))))))
+                       (_ (res/Ok nil)))))))))))))
+
+  ;; Parallel vectorized Multi-Key (1..3 int keys) GROUP BY + COUNT(DISTINCT) + Optional CASE SUM / Top-K.
+  (def dw-par-grp-cd ((nw i64) (sc s/DwSchema) (tbl c/DwTable) (pred (? p/DwPred)) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))
+                      (keys (? (pvec p/DwSortKey))) (lim i64) (off i64)) -> (res/Result (? (list (pvec s/DwVal))) s/DwErr) !actors
+    (let ((cdpl (ext/dw-ext-plan-grp-cd tbl gcs aggs)))
+      (if (null cdpl) (res/Ok nil)
+        (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0)))
+          (if (fx<= nw0 0) (res/Ok (list))
+            (let* ((ranges (au/dw-make-ranges 0 w nw0 nil)) (use-po (and (fx> w 1) (not (null (cdr ranges)))))
+                   (use-topn (and (not (null keys)) (ext/dw-ext-grp-cd-topn-p cdpl keys lim off)))
+                   (kcap (if use-topn (fx+ lim off) 0))
+                   (wres (pmap (lambda ((rg (pair i64 i64)))
+                                 (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok items)
+                                    (if use-po (ext/dw-ext-grp-cd-slice-ponly sc cdpl items 0 (pvec-len items))
+                                      (ext/dw-ext-grp-cd-slice sc cdpl items 0 (pvec-len items)))))) ranges)))
+              (match (fj/dw-fj-unwrap-cd wres nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok sts)
+                 (if (or (fx<= w 1) (null (cdr sts)) (fx< (ext/dw-ext-grp-cd-total-pcnt sts) 16384))
+                   (let ((m0 (ext/dw-ext-grp-cd-merge sts)))
+                     (res/Ok (if (and use-topn (not (null keys)))
+                               (sv/dw-vec-topn-rows (ext/dw-ext-grp-cd-topn-part cdpl m0 kcap) keys lim off)
+                               (ext/dw-ext-grp-cd-finalize cdpl m0))))
+                   (let* ((pids (au/dw-make-part-ids 0 w nil))
+                          (rls (pmap (lambda ((pid i64))
+                                       (let ((mp (ext/dw-ext-grp-cd-merge-part sts pid w)))
+                                         (if use-topn (ext/dw-ext-grp-cd-topn-part cdpl mp kcap) (ext/dw-ext-grp-cd-finalize cdpl mp)))) pids))
+                          (all-rs (au/dw-concat-row-lists rls nil)))
+                     (res/Ok (if (and use-topn (not (null keys))) (sv/dw-vec-topn-rows all-rs keys lim off) all-rs))))))))))))
+
+  ;; Parallel stripe builder: each worker builds its own DwStripes (with zone maps) in parallel.
+  (def dw-par-chunks->table ((nw i64) (sc s/DwSchema) (chs (pvec c/DwChunk))) -> c/DwTable !actors
+    (let* ((nc (pvec-len chs)) (n-st (fx/ (fx+ nc 31) 32)) (w (au/dw-clamp-workers nw n-st)))
+      (if (fx<= w 1)
+        (sv/dw-vec-chunks->table sc chs)
+        (let* ((ranges (au/dw-make-ranges 0 w n-st nil))
+               (ss (pmap (lambda ((rg (pair i64 i64)))
+                           (let* ((lo (fx* (car rg) 32)) (hi0 (fx* (cdr rg) 32)) (hi (if (fx> hi0 nc) nc hi0)))
+                             (au/dw-build-stripes-range sc chs lo hi (pvec-empty))))
+                         ranges)))
+          (c/dw-table-from-stripes sc (au/dw-concat-stripe-pvs ss (pvec-empty)))))))
+
+  ;; Parallel High-Cardinality Direct1 + Unboxed Pushed HAVING (span <= 2M; zero-merge when stripes disjoint).
+  (def dw-par-direct1-having ((nw i64) (tbl c/DwTable) (pred (? p/DwPred))
+                              (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)) (hpred p/DwPred)) -> (res/Result (pair bool (list (pvec s/DwVal))) s/DwErr) !actors
+    (let ((dpl (ext/dw-ext-plan-direct1-having tbl gcs aggs hpred)))
+      (cond
+        ((null dpl) (res/Ok (cons nil nil)))
+        ((and (null pred) (ext/dw-ext-stripes-disjoint-p tbl (pvec-ref gcs 0)))
+         (let* ((sts (c/dwtable-stripes tbl)) (ns (pvec-len sts)) (w (au/dw-clamp-workers nw ns))
+                (rl (pmap (lambda ((rg (pair i64 i64))) (ext/dw-ext-direct1-stripe-having dpl sts (car rg) (cdr rg)))
+                          (au/dw-make-ranges 0 w ns nil))))
+           (res/Ok (cons t (au/dw-concat-row-lists rl nil)))))
+        (t
+         (let* ((sc (c/dwtable-schema tbl))
+                (work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0)))
+           (if (fx<= nw0 0) (res/Ok (cons t nil))
+             (let* ((wres (pmap (lambda ((rg (pair i64 i64)))
+                                  (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
+                                    ((res/Err e) (res/Err e))
+                                    ((res/Ok items) (res/Ok (ext/dw-ext-direct1-sum-slice dpl items 0 (pvec-len items))))))
+                                (au/dw-make-ranges 0 w nw0 nil))))
+               (match (au/dw-unwrap-d1h-results wres nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok ps)
+                  (let* ((pv (au/dw-list->pvec-d1h ps (pvec-empty)))
+                         (span (ext/dwdirect1havingplan-span dpl))
+                         (rl (pmap (lambda ((rg (pair i64 i64))) (ext/dw-ext-direct1-band-having dpl pv (car rg) (cdr rg)))
+                                   (au/dw-make-ranges 0 (au/dw-clamp-workers w span) span nil))))
+                    (res/Ok (cons t (au/dw-concat-row-lists rl nil))))))))))))))
