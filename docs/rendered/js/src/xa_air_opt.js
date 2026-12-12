@@ -2462,7 +2462,9 @@ function xaAirOptDpKeepVl(ks, addM, out) {
   } else {
     const k = head(ks);
     return xaAirOptDpKeepVl(tail(ks), addM, (
-      (stringp(k) && (al_len(k) >= 3n) && al_truthy(stringEqAt(k, 0n, "vl:")))
+      (stringp(k) &&
+        (al_len(k) >= 3n) &&
+        (al_truthy(stringEqAt(k, 0n, "vl:")) || al_truthy(stringEqAt(k, 0n, "vb:"))))
         ? mapPut(out, k, (addM.get(k) ?? null))
         : out
     ));

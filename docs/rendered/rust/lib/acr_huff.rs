@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 18 fns, 2 structs | 0 effectful]
+// [Alien pure view (rust) | 17 fns, 2 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -414,26 +414,17 @@ pub mod acr_huff {
         }
     }
 
-    /// Drain complete 8-bit octets from (acc, nbits) directly into !strbuf, then continue encoding s[i..n).
-    /// Keeps nbits strictly in 0..7 before every codeword append (max nb1 <= 37 << 60 -> zero overflow!).
-    // local
-    // !unique: sb: !strbuf
-    fn huff_drain_and_cont(s: String, i: i64, n: i64, codes: Vec<i64>, lens: Vec<i64>, acc: i64, nbits: i64, sb: Strbuf) -> String {
-        if (nbits < 8) {
-            huff_encode_loop(s, i, n, codes, lens, acc, nbits, sb)
-        } else {
-            let rem = al_wrap((nbits - 8));
-            let oct = ((acc >> (rem & 63)) & 255);
-            let acc1 = (if (rem == 0) { 0 } else { (acc & al_wrap((al_wrap((1 << (rem & 63))) - 1))) });
-            huff_drain_and_cont(s, i, n, codes, lens, acc1, rem, strbuf_push_byte_bang(sb, oct))
-        }
-    }
-
-    /// Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (nbits strictly < 8 per byte).
+    /// Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (self-tail-recursive for O(1)
+    /// Wasm32 stack; drains bytes before each codeword so nbits stays strictly in 0..7 and nb1 <= 37 << 60).
     // local
     // !unique: sb: !strbuf
     fn huff_encode_loop(s: String, i: i64, n: i64, codes: Vec<i64>, lens: Vec<i64>, acc: i64, nbits: i64, sb: Strbuf) -> String {
-        if (i >= n) {
+        if (nbits >= 8) {
+            let rem = al_wrap((nbits - 8));
+            let oct = ((acc >> (rem & 63)) & 255);
+            let acc1 = (if (rem == 0) { 0 } else { (acc & al_wrap((al_wrap((1 << (rem & 63))) - 1))) });
+            huff_encode_loop(s, i, n, codes, lens, acc1, rem, strbuf_push_byte_bang(sb, oct))
+        } else if (i >= n) {
             if (nbits == 0) {
                 strbuf_to_str(sb)
             } else {
@@ -446,7 +437,7 @@ pub mod acr_huff {
             let bl = al_at(lens, b);
             let acc1 = (al_wrap((acc << (bl & 63))) | al_vec_ref(codes, b));
             let nb1 = al_wrap((nbits + bl));
-            huff_drain_and_cont(s, al_wrap((i + 1)), n, codes, lens, acc1, nb1, sb)
+            huff_encode_loop(s, al_wrap((i + 1)), n, codes, lens, acc1, nb1, sb)
         }
     }
 

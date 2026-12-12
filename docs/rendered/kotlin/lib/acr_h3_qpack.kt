@@ -1554,64 +1554,85 @@ object AcrH3Qpack {
         return bytesByte(0L) + bytesByte(0L) + encFieldsStatic(fields, null)
     }
 
-    // Decode one static-only field line at off (rejecting dynamic refs and Huffman literals).
-    private fun decFieldStatic(s: String, off: Long): Pair<Pair<String, String>, Long>? {
-        val b = byte(s, off)
-        when {
-            (b and 192L) == 192L -> {
-                val r = qpackDecodeInt(s, off, 6L)
-                if (r == null || r.first < 0L || r.first >= 99L) {
-                    return null
-                } else {
-                    return Pair(Pair(qpackStaticName(r.first), qpackStaticVal(r.first)), r.second)
-                }
-            }
-            (b and 208L) == 80L -> {
-                val r = qpackDecodeInt(s, off, 4L)
-                if (r == null || r.first < 0L || r.first >= 99L) {
-                    return null
-                } else {
-                    val v = qpackDecodeStr(s, r.second, 7L, null, null, maxFieldSectionSize())
-                    if (v == null) {
+    // Decode one static-only field line at off (rejecting dynamic refs and Huffman literals), bounded by rem bytes.
+    private fun decFieldStatic(s: String, off: Long, rem: Long): Pair<Pair<String, String>, Long>? {
+        if (rem < 0L) {
+            return null
+        } else {
+            val b = byte(s, off)
+            when {
+                (b and 192L) == 192L -> {
+                    val r = qpackDecodeInt(s, off, 6L)
+                    if (r == null || r.first < 0L || r.first >= 99L) {
                         return null
                     } else {
-                        return Pair(Pair(qpackStaticName(r.first), v.first), v.second)
+                        return Pair(Pair(qpackStaticName(r.first), qpackStaticVal(r.first)), r.second)
                     }
                 }
-            }
-            (b and 224L) == 32L -> {
-                val nm = qpackDecodeStr(s, off, 3L, null, null, maxFieldSectionSize())
-                if (nm == null) {
-                    return null
-                } else {
-                    val v = qpackDecodeStr(s, nm.second, 7L, null, null, maxFieldSectionSize())
-                    if (v == null) {
+                (b and 208L) == 80L -> {
+                    val r = qpackDecodeInt(s, off, 4L)
+                    if (r == null || r.first < 0L || r.first >= 99L) {
                         return null
                     } else {
-                        return Pair(Pair(nm.first, v.first), v.second)
+                        val nm = qpackStaticName(r.first)
+                        val vbud = rem - nm.length
+                        if (vbud < 0L) {
+                            return null
+                        } else {
+                            val v = qpackDecodeStr(s, r.second, 7L, null, null, vbud)
+                            if (v == null) {
+                                return null
+                            } else {
+                                return Pair(Pair(nm, v.first), v.second)
+                            }
+                        }
                     }
                 }
-            }
-            else -> {
-                return null
+                (b and 224L) == 32L -> {
+                    val nm = qpackDecodeStr(s, off, 3L, null, null, rem)
+                    if (nm == null) {
+                        return null
+                    } else {
+                        val vbud = rem - nm.first.size
+                        if (vbud < 0L) {
+                            return null
+                        } else {
+                            val v = qpackDecodeStr(s, nm.second, 7L, null, null, vbud)
+                            if (v == null) {
+                                return null
+                            } else {
+                                return Pair(Pair(nm.first, v.first), v.second)
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    return null
+                }
             }
         }
     }
 
-    // Decode static-only field lines enforcing RFC 9114 field section size and line limits.
+    // Decode static-only field lines enforcing RFC 9114 field section size and line limits before allocating literals.
     private fun decFieldsStatic(s: String, off: Long, size: Long, n: Long, acc: List<Pair<String, String>>): List<Pair<String, String>>? {
-        if (off >= s.length) {
-            return reverse(acc)
-        } else {
-            val r = decFieldStatic(s, off)
-            if (r == null) {
+        when {
+            off >= s.length -> {
+                return reverse(acc)
+            }
+            n >= maxFieldLines() -> {
                 return null
-            } else {
-                val sz = size + (32L + (r.first.first.size + r.first.second.size))
-                if (sz > maxFieldSectionSize() || n >= maxFieldLines()) {
+            }
+            else -> {
+                val r = decFieldStatic(s, off, (maxFieldSectionSize() - size) - 32L)
+                if (r == null) {
                     return null
                 } else {
-                    return decFieldsStatic(s, r.second, sz, n + 1L, Pair(r.first, acc))
+                    val sz = size + (32L + (r.first.first.size + r.first.second.size))
+                    if (sz > maxFieldSectionSize()) {
+                        return null
+                    } else {
+                        return decFieldsStatic(s, r.second, sz, n + 1L, Pair(r.first, acc))
+                    }
                 }
             }
         }
@@ -1896,65 +1917,26 @@ object AcrH3Qpack {
         }
     }
 
-    // Decode one dynamic-capable RFC 9204 Section 4.5 field line at off.
-    private fun decFieldDyn(tbl: QpackTable, base: Long, ric: Long, s: String, off: Long): Pair<Pair<String, String>, Long>? {
-        val b = byte(s, off)
-        val ht = tbl.huff
-        val lim = maxFieldSectionSize()
-        when {
-            (b and 128L) == 128L -> {
-                val isSt = (b and 64L) == 64L
-                val r = qpackDecodeInt(s, off, 6L)
-                when {
-                    r == null -> {
-                        return null
-                    }
-                    isSt != null -> {
-                        if (r.first < 0L || r.first >= 99L) {
-                            return null
-                        } else {
-                            return Pair(Pair(qpackStaticName(r.first), qpackStaticVal(r.first)), r.second)
-                        }
-                    }
-                    else -> {
-                        val e = dynChecked(tbl, (base - 1L) - r.first, ric)
-                        if (e == null) {
-                            return null
-                        } else {
-                            return Pair(Pair(e.name, e.value), r.second)
-                        }
-                    }
-                }
-            }
-            (b and 240L) == 16L -> {
-                val r = qpackDecodeInt(s, off, 4L)
-                if (r == null) {
-                    return null
-                } else {
-                    val e = dynChecked(tbl, base + r.first, ric)
-                    if (e == null) {
-                        return null
-                    } else {
-                        return Pair(Pair(e.name, e.value), r.second)
-                    }
-                }
-            }
-            (b and 192L) == 64L -> {
-                val isSt = (b and 16L) == 16L
-                val r = qpackDecodeInt(s, off, 4L)
-                if (r == null) {
-                    return null
-                } else {
-                    val v = qpackDecodeStr(s, r.second, 7L, true, ht, lim)
+    // Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
+    private fun decFieldDyn(tbl: QpackTable, base: Long, ric: Long, s: String, off: Long, rem: Long): Pair<Pair<String, String>, Long>? {
+        if (rem < 0L) {
+            return null
+        } else {
+            val b = byte(s, off)
+            val ht = tbl.huff
+            when {
+                (b and 128L) == 128L -> {
+                    val isSt = (b and 64L) == 64L
+                    val r = qpackDecodeInt(s, off, 6L)
                     when {
-                        v == null -> {
+                        r == null -> {
                             return null
                         }
                         isSt != null -> {
                             if (r.first < 0L || r.first >= 99L) {
                                 return null
                             } else {
-                                return Pair(Pair(qpackStaticName(r.first), v.first), v.second)
+                                return Pair(Pair(qpackStaticName(r.first), qpackStaticVal(r.first)), r.second)
                             }
                         }
                         else -> {
@@ -1962,63 +1944,131 @@ object AcrH3Qpack {
                             if (e == null) {
                                 return null
                             } else {
-                                return Pair(Pair(e.name, v.first), v.second)
+                                return Pair(Pair(e.name, e.value), r.second)
                             }
                         }
                     }
                 }
-            }
-            (b and 224L) == 32L -> {
-                val nm = qpackDecodeStr(s, off, 3L, true, ht, lim)
-                if (nm == null) {
-                    return null
-                } else {
-                    val v = qpackDecodeStr(s, nm.second, 7L, true, ht, lim)
-                    if (v == null) {
+                (b and 240L) == 16L -> {
+                    val r = qpackDecodeInt(s, off, 4L)
+                    if (r == null) {
                         return null
                     } else {
-                        return Pair(Pair(nm.first, v.first), v.second)
-                    }
-                }
-            }
-            (b and 240L) == 0L -> {
-                val r = qpackDecodeInt(s, off, 3L)
-                if (r == null) {
-                    return null
-                } else {
-                    val e = dynChecked(tbl, base + r.first, ric)
-                    if (e == null) {
-                        return null
-                    } else {
-                        val v = qpackDecodeStr(s, r.second, 7L, true, ht, lim)
-                        if (v == null) {
+                        val e = dynChecked(tbl, base + r.first, ric)
+                        if (e == null) {
                             return null
                         } else {
-                            return Pair(Pair(e.name, v.first), v.second)
+                            return Pair(Pair(e.name, e.value), r.second)
                         }
                     }
                 }
-            }
-            else -> {
-                return null
+                (b and 192L) == 64L -> {
+                    val isSt = (b and 16L) == 16L
+                    val r = qpackDecodeInt(s, off, 4L)
+                    if (r == null) {
+                        return null
+                    } else {
+                        val nm = run {
+                            if (isSt != null) {
+                                if (r.first < 0L || r.first >= 99L) {
+                                    null
+                                } else {
+                                    qpackStaticName(r.first)
+                                }
+                            } else {
+                                val e = dynChecked(tbl, (base - 1L) - r.first, ric)
+                                if (e == null) {
+                                    null
+                                } else {
+                                    e.name
+                                }
+                            }
+                        }
+                        if (nm == null) {
+                            return null
+                        } else {
+                            val vbud = rem - nm.size
+                            if (vbud < 0L) {
+                                return null
+                            } else {
+                                val v = qpackDecodeStr(s, r.second, 7L, true, ht, vbud)
+                                if (v == null) {
+                                    return null
+                                } else {
+                                    return Pair(Pair(nm, v.first), v.second)
+                                }
+                            }
+                        }
+                    }
+                }
+                (b and 224L) == 32L -> {
+                    val nm = qpackDecodeStr(s, off, 3L, true, ht, rem)
+                    if (nm == null) {
+                        return null
+                    } else {
+                        val vbud = rem - nm.first.size
+                        if (vbud < 0L) {
+                            return null
+                        } else {
+                            val v = qpackDecodeStr(s, nm.second, 7L, true, ht, vbud)
+                            if (v == null) {
+                                return null
+                            } else {
+                                return Pair(Pair(nm.first, v.first), v.second)
+                            }
+                        }
+                    }
+                }
+                (b and 240L) == 0L -> {
+                    val r = qpackDecodeInt(s, off, 3L)
+                    if (r == null) {
+                        return null
+                    } else {
+                        val e = dynChecked(tbl, base + r.first, ric)
+                        if (e == null) {
+                            return null
+                        } else {
+                            val vbud = rem - e.name.length
+                            if (vbud < 0L) {
+                                return null
+                            } else {
+                                val v = qpackDecodeStr(s, r.second, 7L, true, ht, vbud)
+                                if (v == null) {
+                                    return null
+                                } else {
+                                    return Pair(Pair(e.name, v.first), v.second)
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    return null
+                }
             }
         }
     }
 
-    // Decode dynamic field lines until end of section, enforcing size and line-count limits.
+    // Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals.
     private fun decFieldsDynLoop(tbl: QpackTable, base: Long, ric: Long, s: String, off: Long, size: Long, n: Long, acc: List<Pair<String, String>>): QpackDecRes {
-        if (off >= s.length) {
-            return QpackDecRes(0L, reverse(acc), ric, 0L)
-        } else {
-            val r = decFieldDyn(tbl, base, ric, s, off)
-            if (r == null) {
+        when {
+            off >= s.length -> {
+                return QpackDecRes(0L, reverse(acc), ric, 0L)
+            }
+            n >= maxFieldLines() -> {
                 return QpackDecRes(2L, null, 0L, 512L)
-            } else {
-                val sz = size + (32L + (r.first.first.size + r.first.second.size))
-                if (sz > maxFieldSectionSize() || n >= maxFieldLines()) {
+            }
+            else -> {
+                val r = decFieldDyn(tbl, base, ric, s, off, (maxFieldSectionSize() - size) - 32L)
+                if (r == null) {
                     return QpackDecRes(2L, null, 0L, 512L)
                 } else {
-                    return decFieldsDynLoop(tbl, base, ric, s, r.second, sz, n + 1L, Pair(r.first, acc))
+                    val sz = size + (32L + (r.first.first.size + r.first.second.size))
+                    if (sz > maxFieldSectionSize()) {
+                        return QpackDecRes(2L, null, 0L, 512L)
+                    } else {
+                        return decFieldsDynLoop(tbl, base, ric, s, r.second, sz, n + 1L, Pair(r.first, acc))
+                    }
                 }
             }
         }

@@ -3805,6 +3805,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{180}
     ),
     xrt_cmd_job(
+      "rt-gc-hamt-pvec-speed",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/rt_gc_hamt_pvec_speed_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
       "r2-ext-bytes",
       "",
       xrt_aln_script(repo, "tests/multi_target/r2_ext_bytes_test.aln", nullptr),

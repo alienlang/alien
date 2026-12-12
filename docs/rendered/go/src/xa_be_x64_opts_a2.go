@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4720,13 +4720,12 @@ func xaBeX64LvSextStoreSub(w any, dst any, src any, o0 any) any {
 	}
 }
 
-// Drop `(145 w dst src)` (`movsx` with `dst != src`) right before a narrow store consuming `dst` when `dst` dies.
+// Drop `(145 w dst src)` (`movsx`, including `dst == src`) right before a narrow store consuming `dst` when `dst` dies.
 func xaBeX64LvFoldSextStore(ins any, rem any, o0 any, l0 any, out any, outLives any, lblToBid any, liveInM any, callArityM any, retMask any) any {
 	w := nth(1, ins)
 	dst := nth(2, ins)
 	src := nth(3, ins)
 	if (((w == 8) || (w == 16) || (w == 32)) &&
-		(!(dst == src)) &&
 		(!(dst == 4)) &&
 		(!(dst == 5)) &&
 		(!(src == 4)) &&
@@ -5592,8 +5591,93 @@ func xaBeX64LvSinkSetccCold(irList any, coldFirst any, lblToBid any, liveInM any
 	}
 }
 
+// Scan up to `steps` non-flag-reading ops past a zeroed reg `r` (`mov r, 0` / `xor r, r`) for `(28 r r); (5 "e"/"ne" L)`
+// when `r` is unmodified in between and flags die after the branch. Returns `(list rev-mid post-live tail-out tail-lives)`.
+// local
+func xaBeX64LvZtestOkP(x any, rBit any) any {
+	op := alHead(x)
+	return alAnd(
+		func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case 1, 2, 3, 4, 11, 12, 14, 27, 34, 35, 36:
+				return true
+			default:
+				return nil
+			}
+		}(),
+		func() any {
+			return func() any {
+				rw := xaBeX64LvEmgRwMask(x, 1)
+				return ((rw >= 0) && ((rw & rBit) == 0))
+			}()
+		},
+	)
+}
+
+// local
+func xaBeX64LvZtestScan(r any, rBit any, xs any, ls any, steps int64, midRev any) any {
+	if ((xs == nil) || (alTail(xs) == nil)) {
+		return nil
+	} else {
+		x := alHead(xs)
+		x1 := alHead(alTail(xs))
+		l1 := alHead(alTail(ls))
+		if ((alHead(x) == 28) &&
+			(nth(1, x) == r) &&
+			(nth(2, x) == r) &&
+			((alHead(x1) == 5) || (alHead(x1) == 6)) &&
+			(alEqual(nth(1, x1), "ne") || alEqual(nth(1, x1), "e")) &&
+			((l1 & 65536) == 0)) {
+			rep := func() any { if alEqual(nth(1, x1), "ne") { return midRev }; return alCons([]any{7, nth(2, x1)}, midRev) }()
+			return []any{rep, l1, alTail(alTail(xs)), alTail(alTail(ls))}
+		} else if (steps <= 0) {
+			return nil
+		} else if alTruthy(xaBeX64LvZtestOkP(x, rBit)) {
+			return xaBeX64LvZtestScan(r, rBit, alTail(xs), alTail(ls), alWrap((steps - 1)), alCons(x, midRev))
+		} else {
+			return nil
+		}
+	}
+}
+
+// local
+func xaBeX64LvFoldZeroTest(ins any, rem any, out any, outLives any, lblToBid any, liveInM any, callArityM any, retMask any) any {
+	r := nth(1, ins)
+	if ((r == 4) || (r == 5)) {
+		return nil
+	} else {
+		hit := xaBeX64LvZtestScan(r, alWrap(alShl(1, r)), out, outLives, 6, nil)
+		if (hit == nil) {
+			return nil
+		} else {
+			res := xaBeX64LvPrependRewritten(
+				nth(0, hit),
+				nth(1, hit),
+				nth(2, hit),
+				nth(3, hit),
+				lblToBid,
+				liveInM,
+				callArityM,
+				retMask,
+			)
+			nlive := nth(0, res)
+			nout := nth(1, res)
+			nlives := nth(2, res)
+			rLive := (!((nlive & alWrap(alShl(1, r))) == 0))
+			dropOk := ((!alTruthy(rLive)) && ((alHead(ins) == 4) || ((nlive & 65536) == 0)))
+			if (!alTruthy(dropOk)) {
+				nl2 := xaBeX64LvStep(ins, nlive, lblToBid, liveInM, callArityM, retMask)
+				return []any{rem, nl2, alCons(ins, nout), alCons(nlive, nlives)}
+			} else {
+				return []any{rem, nlive, nout, nlives}
+			}
+		}
+	}
+}
+
 // Dispatch extra per-opcode backward liveness folds (emergency-scratch elimination, block-local raw slot promotion,
-// imm ALU/store, narrow unscaling, distributive `shl`, and dead `movsx` before narrow store).
+// imm ALU/store, zero-reg test-branch fold, narrow unscaling, distributive `shl`, and dead `movsx` before narrow store).
 func xaBeX64LvRwExtra(ins any, op any, rem any, o0 any, o0Op any, l0 any, out any, outLives any, lblToBid any, liveInM any, callArityM any, retMask any, localSlotM any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
@@ -5610,7 +5694,18 @@ func xaBeX64LvRwExtra(ins any, op any, rem any, o0 any, o0Op any, l0 any, out an
 			}
 		}
 	case 4:
-		return xaBeX64LvFoldImmAlu(ins, rem, o0, l0, out, outLives, lblToBid, liveInM, callArityM, retMask)
+		zt := func() any { if alEqual(nth(2, ins), 0) { return xaBeX64LvFoldZeroTest(ins, rem, out, outLives, lblToBid, liveInM, callArityM, retMask) }; return nil }()
+		if (!(zt == nil)) {
+			return zt
+		} else {
+			return xaBeX64LvFoldImmAlu(ins, rem, o0, l0, out, outLives, lblToBid, liveInM, callArityM, retMask)
+		}
+	case 27, 163:
+		if (nth(1, ins) == nth(2, ins)) {
+			return xaBeX64LvFoldZeroTest(ins, rem, out, outLives, lblToBid, liveInM, callArityM, retMask)
+		} else {
+			return nil
+		}
 	case 38, 40, 42, 120, 135, 245, 246, 247:
 		return xaBeX64LvUnscaleNarrow(ins, rem, out, outLives, lblToBid, liveInM, callArityM, retMask)
 	case 34:

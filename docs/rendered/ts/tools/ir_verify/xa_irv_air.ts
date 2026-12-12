@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 168 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2939,24 +2939,88 @@ export function xavAirMemValueErr(dsts: XaiStrPairList, op: string, mty: string,
   }
 }
 
+/** True when `op` writes memory (store or atomic RMW), forbidding static read-only `(data ...)` as its base. */
+// local
+function xavAirMemWriteOpP(op: string): boolean {
+  return (
+    al_equal(op, "l.store") ||
+    (
+      al_equal(op, "l.store.vol") ||
+      (
+        al_equal(op, "l.store.rel") ||
+        (
+          al_equal(op, "l.store.sc") ||
+          (
+            al_equal(op, "l.storex") ||
+            (
+              al_equal(op, "l.store.wb") ||
+              (
+                al_equal(op, "v.store") ||
+                (al_equal(op, "l.cas") || (al_equal(op, "l.xchg") || al_equal(op, "l.xadd")))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when `x` is a static `(data ...)` operand. */
+// local
+function xavAirDataOpndP(x: unknown): boolean {
+  return (pairp(x) && al_equal(xavAirId(head(x)), "data"));
+}
+
+/** Validate optional `scale` and `off` operands of `l.loadx` / `l.storex` are i64. */
+// local
+function xavAirIdxTailErr(op: string, rem: unknown, valTy: XaiStrStrMap): string | null {
+  const stP = al_equal(op, "l.storex");
+  const nrem = xavListLen(rem);
+  const scErr = (
+    (nrem >= (al_truthy(stP) ? 4n : 3n))
+      ? xavAirOpndInErr(xavAirNthOpnd(rem, 2n), "i64", valTy, (op + " scale"))
+      : null
+  );
+  return (
+    al_truthy(scErr)
+      ? scErr
+      : (
+        (nrem >= (al_truthy(stP) ? 5n : 4n))
+          ? xavAirOpndInErr(xavAirNthOpnd(rem, 3n), "i64", valTy, (op + " offset"))
+          : null
+      )
+  );
+}
+
 /**
  * Typing of memory and atomic ops (xa-air-v-check-inst-typing): a valid leading (type T) on every typed access (never
- * ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base,
- * and an i64 offset or index.
+ * ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base
+ * (never immutable `(data ...)` on writes), and i64 offset/index/scale operands.
  */
 export function xavAirMemTypingErr(dsts: XaiStrPairList, op: string, args: unknown, valTy: XaiStrStrMap): string | null {
   const mty = xavAirLeadTy(args);
   const rem = xavAirAfterTy(args);
+  const baseOp = xavAirNthOpnd(rem, 0n);
   if ((al_truthy(xavAirType0OpP(op)) && (mty === null))) {
     return (op + " requires a leading (type T) operand");
   } else if (((!(mty === null)) && (!al_truthy(xavAirValidTyP(mty))))) {
     return (op + " has an invalid (type " + mty + ")");
+  } else if ((al_truthy(xavAirMemWriteOpP(op)) && al_truthy(xavAirDataOpndP(baseOp)))) {
+    return (op + " illegal on immutable static data base");
   } else {
     return al_or(
-      xavAirOpndInErr(xavAirNthOpnd(rem, 0n), "mem-base", valTy, (op + " memory base")),
+      xavAirOpndInErr(baseOp, "mem-base", valTy, (op + " memory base")),
       () => al_or(
         xavAirOpndInErr(xavAirNthOpnd(rem, 1n), "i64", valTy, (op + ((al_equal(op, "l.loadx") || al_equal(op, "l.storex")) ? " index" : " offset"))),
-        () => xavAirMemValueErr(dsts, op, xavAirTyName(mty), rem, valTy)
+        () => al_or(
+          (
+            (al_equal(op, "l.loadx") || al_equal(op, "l.storex"))
+              ? xavAirIdxTailErr(op, rem, valTy)
+              : null
+          ),
+          () => xavAirMemValueErr(dsts, op, xavAirTyName(mty), rem, valTy)
+        )
       )
     );
   }
@@ -3119,15 +3183,87 @@ export function xavAirLMiscTypingErr(dsts: XaiStrPairList, op: string, args: unk
       return "l.select arm types must match its destination type";
     }
   } else if (al_equal(op, "l.fcmp")) {
-    const rem = (al_truthy(xavAirSymOpndP(a0)) ? tail(args) : args);
+    const hasP = xavAirSymOpndP(a0);
+    const rem = (al_truthy(hasP) ? tail(args) : args);
+    const p0 = (al_truthy(hasP) ? stringDowncase(al_str(nth(1n, a0))) : "eq");
+    const pok = (
+      al_equal(p0, "eq") ||
+      (
+        al_equal(p0, "ne") ||
+        (
+          al_equal(p0, "lt") ||
+          (
+            al_equal(p0, "le") ||
+            (
+              al_equal(p0, "gt") ||
+              (
+                al_equal(p0, "ge") ||
+                (
+                  al_equal(p0, "oeq") ||
+                  (
+                    al_equal(p0, "one") ||
+                    (
+                      al_equal(p0, "olt") ||
+                      (
+                        al_equal(p0, "ole") ||
+                        (
+                          al_equal(p0, "ogt") ||
+                          (
+                            al_equal(p0, "oge") ||
+                            (
+                              al_equal(p0, "ueq") ||
+                              (
+                                al_equal(p0, "une") ||
+                                (
+                                  al_equal(p0, "ult") ||
+                                  (
+                                    al_equal(p0, "ule") ||
+                                    (
+                                      al_equal(p0, "ugt") ||
+                                      (
+                                        al_equal(p0, "uge") ||
+                                        (
+                                          al_equal(p0, "ord") ||
+                                          (
+                                            al_equal(p0, "uno") ||
+                                            (
+                                              al_equal(p0, "==") ||
+                                              (
+                                                al_equal(p0, "!=") ||
+                                                (al_equal(p0, "<") || (al_equal(p0, "<=") || (al_equal(p0, ">") || al_equal(p0, ">="))))
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
     const t0 = xavAirOpndTy(xavAirNthOpnd(rem, 0n), valTy);
     const t1 = xavAirOpndTy(xavAirNthOpnd(rem, 1n), valTy);
     return al_or(
-      xavAirDst1Err(dsts, "b1", op),
-      () => (
-        (al_truthy(xavAirTyInP(t0, "float")) && al_equal(t0, t1))
-          ? null
-          : "l.fcmp expects matching float operands"
+      (al_truthy(pok) ? null : ("l.fcmp unknown predicate: " + p0)),
+      () => al_or(
+        xavAirDst1Err(dsts, "b1", op),
+        () => (
+          (al_truthy(xavAirTyInP(t0, "float")) && al_equal(t0, t1))
+            ? null
+            : "l.fcmp expects matching float operands"
+        )
       )
     );
   } else if ((al_equal(op, "l.fadd") ||

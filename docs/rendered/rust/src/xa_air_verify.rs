@@ -3880,7 +3880,7 @@ pub fn xa_air_v_boxed_clo_target_p(args: Val, fn_map: Val) -> Val {
             if tail(args).is_none() {
                 al_or(
                     xa_air_v_acr_clo_target_p(name),
-                    || if (!(xa_air_v_clo_ext(name, fn_map)).is_none()) {
+                    || if (!((xa_air_v_clo_ext(name, fn_map)).is_none())) {
                         true
                     } else {
                         {
@@ -3891,7 +3891,7 @@ pub fn xa_air_v_boxed_clo_target_p(args: Val, fn_map: Val) -> Val {
                                     name
                                 }
                             );
-                            (pairp(bi) && (!(nth(2, bi)).is_none()))
+                            (pairp(bi) && (!((nth(2, bi)).is_none())))
                         }
                     }
                 )
@@ -5067,7 +5067,7 @@ pub fn xa_air_v_check_term_struct(term: Val, blocks: Val, blkidx: Val, valtbl: V
         };
         let e2a = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, None, e1a);
         let e2 = if ((!al_truthy(&(xa_air_v_tailcall_op_p(opstr)))) &&
-                (!(xa_air_v_get_attr(xa_air_term_attrs(term), "ret-guard")).is_none())) {
+                (!((xa_air_v_get_attr(xa_air_term_attrs(term), "ret-guard")).is_none()))) {
             xa_air_v_push_err(
                 e2a,
                 fn_name,

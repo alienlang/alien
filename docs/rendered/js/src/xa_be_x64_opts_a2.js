@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 172 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5561,13 +5561,12 @@ function xaBeX64LvSextStoreSub(w, dst, src, o0) {
   }
 }
 
-/** Drop `(145 w dst src)` (`movsx` with `dst != src`) right before a narrow store consuming `dst` when `dst` dies. */
+/** Drop `(145 w dst src)` (`movsx`, including `dst == src`) right before a narrow store consuming `dst` when `dst` dies. */
 function xaBeX64LvFoldSextStore(ins, rem, o0, l0, out, outLives, lblToBid, liveInM, callArityM, retMask) {
   const w = nth(1n, ins);
   const dst = nth(2n, ins);
   const src = nth(3n, ins);
   if ((((w === 8n) || (w === 16n) || (w === 32n)) &&
-    (!(dst === src)) &&
     (!(dst === 4n)) &&
     (!(dst === 5n)) &&
     (!(src === 4n)) &&
@@ -6448,8 +6447,111 @@ function xaBeX64LvSinkSetccCold(irList, coldFirst, lblToBid, liveInM) {
 }
 
 /**
+ * Scan up to `steps` non-flag-reading ops past a zeroed reg `r` (`mov r, 0` / `xor r, r`) for `(28 r r); (5 "e"/"ne" L)`
+ * when `r` is unmodified in between and flags die after the branch. Returns `(list rev-mid post-live tail-out tail-lives)`.
+ */
+// local
+function xaBeX64LvZtestOkP(x, rBit) {
+  const op = head(x);
+  return (
+    al_truthy((() => {
+      switch (op) {
+        case 1n:
+        case 2n:
+        case 3n:
+        case 4n:
+        case 11n:
+        case 12n:
+        case 14n:
+        case 27n:
+        case 34n:
+        case 35n:
+        case 36n:
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })())
+      ? (() => {
+        const rw = xaBeX64LvEmgRwMask(x, 1n);
+        return (al_bool((rw >= 0n)) && al_bool(((rw & rBit) === 0n)));
+      })()
+      : null
+  );
+}
+
+// local
+/** @param {bigint} steps */
+function xaBeX64LvZtestScan(r, rBit, xs, ls, steps, midRev) {
+  if (((xs === null) || (tail(xs) === null))) {
+    return null;
+  } else {
+    const x = head(xs);
+    const x1 = head(tail(xs));
+    const l1 = head(tail(ls));
+    if (((head(x) === 28n) &&
+      (nth(1n, x) === r) &&
+      (nth(2n, x) === r) &&
+      ((head(x1) === 5n) || (head(x1) === 6n)) &&
+      (al_equal(nth(1n, x1), "ne") || al_equal(nth(1n, x1), "e")) &&
+      ((l1 & 65536n) === 0n))) {
+      const rep = (al_equal(nth(1n, x1), "ne") ? midRev : cons([7n, nth(2n, x1)], midRev));
+      return [rep, l1, tail(tail(xs)), tail(tail(ls))];
+    } else if ((steps <= 0n)) {
+      return null;
+    } else if (al_truthy(xaBeX64LvZtestOkP(x, rBit))) {
+      return xaBeX64LvZtestScan(r, rBit, tail(xs), tail(ls), al_wrap((steps - 1n)), cons(x, midRev));
+    } else {
+      return null;
+    }
+  }
+}
+
+// local
+function xaBeX64LvFoldZeroTest(ins, rem, out, outLives, lblToBid, liveInM, callArityM, retMask) {
+  const r = nth(1n, ins);
+  if (((r === 4n) || (r === 5n))) {
+    return null;
+  } else {
+    const hit = xaBeX64LvZtestScan(r, al_wrap((1n << (r & 63n))), out, outLives, 6n, null);
+    if ((hit === null)) {
+      return null;
+    } else {
+      const res = xaBeX64LvPrependRewritten(
+        nth(0n, hit),
+        nth(1n, hit),
+        nth(2n, hit),
+        nth(3n, hit),
+        lblToBid,
+        liveInM,
+        callArityM,
+        retMask
+      );
+      const nlive = nth(0n, res);
+      const nout = nth(1n, res);
+      const nlives = nth(2n, res);
+      const rLive = al_bool((!((nlive & al_wrap((1n << (r & 63n)))) === 0n)));
+      const dropOk = (
+        al_bool((!al_truthy(rLive))) &&
+        (al_bool((head(ins) === 4n)) || al_bool(((nlive & 65536n) === 0n)))
+      );
+      if ((!al_truthy(dropOk))) {
+        const nl2 = xaBeX64LvStep(ins, nlive, lblToBid, liveInM, callArityM, retMask);
+        return [rem, nl2, cons(ins, nout), cons(nlive, nlives)];
+      } else {
+        return [rem, nlive, nout, nlives];
+      }
+    }
+  }
+}
+
+/**
  * Dispatch extra per-opcode backward liveness folds (emergency-scratch elimination, block-local raw slot promotion,
- * imm ALU/store, narrow unscaling, distributive `shl`, and dead `movsx` before narrow store).
+ * imm ALU/store, zero-reg test-branch fold, narrow unscaling, distributive `shl`, and dead `movsx` before narrow store).
  */
 function xaBeX64LvRwExtra(ins, op, rem, o0, o0Op, l0, out, outLives, lblToBid, liveInM, callArityM, retMask, localSlotM) {
   switch (op) {
@@ -6469,7 +6571,25 @@ function xaBeX64LvRwExtra(ins, op, rem, o0, o0Op, l0, out, outLives, lblToBid, l
     }
     case 4n:
     {
-      return xaBeX64LvFoldImmAlu(ins, rem, o0, l0, out, outLives, lblToBid, liveInM, callArityM, retMask);
+      const zt = (
+        al_equal(nth(2n, ins), 0n)
+          ? xaBeX64LvFoldZeroTest(ins, rem, out, outLives, lblToBid, liveInM, callArityM, retMask)
+          : null
+      );
+      if ((!(zt === null))) {
+        return zt;
+      } else {
+        return xaBeX64LvFoldImmAlu(ins, rem, o0, l0, out, outLives, lblToBid, liveInM, callArityM, retMask);
+      }
+    }
+    case 27n:
+    case 163n:
+    {
+      if ((nth(1n, ins) === nth(2n, ins))) {
+        return xaBeX64LvFoldZeroTest(ins, rem, out, outLives, lblToBid, liveInM, callArityM, retMask);
+      } else {
+        return null;
+      }
     }
     case 38n:
     case 40n:

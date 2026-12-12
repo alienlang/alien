@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 168 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3405,24 +3405,79 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
   }
 }
 
+/// True when `op` writes memory (store or atomic RMW), forbidding static read-only `(data ...)` as its base.
+// local
+[[nodiscard]] bool xav_air_mem_write_op_p(std::string op) {
+  return (al_equal(op, "l.store") ||
+    al_equal(op, "l.store.vol") ||
+    al_equal(op, "l.store.rel") ||
+    al_equal(op, "l.store.sc") ||
+    al_equal(op, "l.storex") ||
+    al_equal(op, "l.store.wb") ||
+    al_equal(op, "v.store") ||
+    al_equal(op, "l.cas") ||
+    al_equal(op, "l.xchg") ||
+    al_equal(op, "l.xadd"));
+}
+
+/// True when `x` is a static `(data ...)` operand.
+// local
+[[nodiscard]] bool xav_air_data_opnd_p(auto x) {
+  return (al_is_pair(x) && al_equal(xav_air_id(al_head(x)), "data"));
+}
+
+/// Validate optional `scale` and `off` operands of `l.loadx` / `l.storex` are i64.
+// local
+[[nodiscard]] std::optional<std::string> xav_air_idx_tail_err(std::string op, auto rem, XaiStrStrMap val_ty) {
+  const auto st_p = al_equal(op, "l.storex");
+  const auto nrem = xav_list_len(rem);
+  const auto sc_err = [&]() -> AlVal {
+    if (nrem >= (al_truthy(st_p) ? int64_t{4} : int64_t{3})) {
+      return xav_air_opnd_in_err(
+        xav_air_nth_opnd(rem, int64_t{2}),
+        "i64",
+        val_ty,
+        al_cat(op, " scale")
+      );
+    } else {
+      return nullptr;
+    }
+  }();
+  return al_or(
+    sc_err,
+    [&]() -> AlVal {
+      return [&]() -> AlVal {
+        if (nrem >= (al_truthy(st_p) ? int64_t{5} : int64_t{4})) {
+          return xav_air_opnd_in_err(
+            xav_air_nth_opnd(rem, int64_t{3}),
+            "i64",
+            val_ty,
+            al_cat(op, " offset")
+          );
+        } else {
+          return nullptr;
+        }
+      }();
+    }
+  );
+}
+
 /// Typing of memory and atomic ops (xa-air-v-check-inst-typing): a valid leading (type T) on every typed access (never
-/// ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base,
-/// and an i64 offset or index.
+/// ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base
+/// (never immutable `(data ...)` on writes), and i64 offset/index/scale operands.
 [[nodiscard]] std::optional<std::string> xav_air_mem_typing_err(XaiStrPairList dsts, std::string op, auto args, XaiStrStrMap val_ty) {
   const auto mty = xav_air_lead_ty(args);
   const auto rem = xav_air_after_ty(args);
+  const auto base_op = xav_air_nth_opnd(rem, int64_t{0});
   if (xav_air_type0_op_p(op) && al_is_null(mty)) {
     return al_cat(op, " requires a leading (type T) operand");
   } else if ((!al_is_null(mty)) && (!xav_air_valid_ty_p(mty))) {
     return al_cat(op, " has an invalid (type ", mty, ")");
+  } else if (xav_air_mem_write_op_p(op) && xav_air_data_opnd_p(base_op)) {
+    return al_cat(op, " illegal on immutable static data base");
   } else {
     return al_or(
-      xav_air_opnd_in_err(
-        xav_air_nth_opnd(rem, int64_t{0}),
-        "mem-base",
-        val_ty,
-        al_cat(op, " memory base")
-      ),
+      xav_air_opnd_in_err(base_op, "mem-base", val_ty, al_cat(op, " memory base")),
       [&]() -> AlVal {
         return al_or(
           xav_air_opnd_in_err(
@@ -3432,7 +3487,12 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
             al_cat(op, ((al_equal(op, "l.loadx") || al_equal(op, "l.storex")) ? " index" : " offset"))
           ),
           [&]() -> AlVal {
-            return xav_air_mem_value_err(dsts, op, xav_air_ty_name(mty), rem, val_ty);
+            return al_or(
+              al_if((al_equal(op, "l.loadx") || al_equal(op, "l.storex")), [&]() { return xav_air_idx_tail_err(op, rem, val_ty); }, [&]() { return nullptr; }),
+              [&]() -> AlVal {
+                return xav_air_mem_value_err(dsts, op, xav_air_ty_name(mty), rem, val_ty);
+              }
+            );
           }
         );
       }
@@ -3604,13 +3664,46 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
       return "l.select arm types must match its destination type";
     }
   } else if (al_equal(op, "l.fcmp")) {
-    const auto rem = al_if(xav_air_sym_opnd_p(a0), [&]() { return al_tail(args); }, [&]() { return args; });
+    const auto has_p = xav_air_sym_opnd_p(a0);
+    const auto rem = al_if(al_truthy(has_p), [&]() { return al_tail(args); }, [&]() { return args; });
+    const auto p0 = al_if(al_truthy(has_p), [&]() { return al_string_downcase(al_str(al_nth(int64_t{1}, a0))); }, [&]() { return "eq"; });
+    const auto pok = (al_equal(p0, "eq") ||
+      al_equal(p0, "ne") ||
+      al_equal(p0, "lt") ||
+      al_equal(p0, "le") ||
+      al_equal(p0, "gt") ||
+      al_equal(p0, "ge") ||
+      al_equal(p0, "oeq") ||
+      al_equal(p0, "one") ||
+      al_equal(p0, "olt") ||
+      al_equal(p0, "ole") ||
+      al_equal(p0, "ogt") ||
+      al_equal(p0, "oge") ||
+      al_equal(p0, "ueq") ||
+      al_equal(p0, "une") ||
+      al_equal(p0, "ult") ||
+      al_equal(p0, "ule") ||
+      al_equal(p0, "ugt") ||
+      al_equal(p0, "uge") ||
+      al_equal(p0, "ord") ||
+      al_equal(p0, "uno") ||
+      al_equal(p0, "==") ||
+      al_equal(p0, "!=") ||
+      al_equal(p0, "<") ||
+      al_equal(p0, "<=") ||
+      al_equal(p0, ">") ||
+      al_equal(p0, ">="));
     const auto t0 = xav_air_opnd_ty(xav_air_nth_opnd(rem, int64_t{0}), val_ty);
     const auto t1 = xav_air_opnd_ty(xav_air_nth_opnd(rem, int64_t{1}), val_ty);
     return al_or(
-      xav_air_dst1_err(dsts, "b1", op),
+      al_if(al_truthy(pok), [&]() { return nullptr; }, [&]() { return al_cat("l.fcmp unknown predicate: ", p0); }),
       [&]() -> AlVal {
-        return al_if((xav_air_ty_in_p(t0, "float") && al_equal(t0, t1)), [&]() { return nullptr; }, [&]() { return "l.fcmp expects matching float operands"; });
+        return al_or(
+          xav_air_dst1_err(dsts, "b1", op),
+          [&]() -> AlVal {
+            return al_if((xav_air_ty_in_p(t0, "float") && al_equal(t0, t1)), [&]() { return nullptr; }, [&]() { return "l.fcmp expects matching float operands"; });
+          }
+        );
       }
     );
   } else if (al_equal(op, "l.fadd") ||

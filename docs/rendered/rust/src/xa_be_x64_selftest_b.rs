@@ -2290,7 +2290,7 @@ pub fn xa_be_x64_mmio_selftest() -> Val {
         (xa_be_x64_chk_one_inst(vec![186, 0], 0, None)).is_none() &&
         (xa_be_x64_chk_one_inst(vec![186, 1], 0, None)).is_none() &&
         (xa_be_x64_chk_one_inst(vec![186, 2], 0, None)).is_none() &&
-        (!(xa_be_x64_chk_one_inst(vec![186, 3], 0, None)).is_none()) &&
+        (!((xa_be_x64_chk_one_inst(vec![186, 3], 0, None)).is_none())) &&
         (xa_be_x64_chk_one_inst(vec![184, 0, 1], 0, None)).is_none() &&
         (xa_be_x64_chk_one_inst(vec![185, 8, 1], 0, None)).is_none() &&
         (xa_inst_size(vec![184, 0, 1], 0) == 4) &&
@@ -2771,10 +2771,10 @@ pub fn xa_be_x64_vsib_selftest() -> Val {
     let vt1 = (if fn1.is_none() { None } else { xa_air_fn_valtbl(fn1) });
     if (al_truthy(&(xa_be_x64_st_vsib_golden_ok(xa_be_x64_st_vsib_golden()))) &&
         (xa_be_x64_st_vsib_matrix(0, 0) == 0) &&
-        (!(xa_be_x64_chk_one_inst(vec![210, 0, 8, 4, 0, 0, 0], 0, None)).is_none()) &&
-        (!(xa_be_x64_chk_one_inst(vec![211, 8, 4, 0, 0, 0, 1], 0, None)).is_none()) &&
-        (!(xa_be_x64_chk_one_inst(vec![210, 0, 8, 1, 0, 0, 4], 0, None)).is_none()) &&
-        (!(xa_be_x64_chk_one_inst(vec![211, 8, 1, 0, 0, 4, 0], 0, None)).is_none()) &&
+        (!((xa_be_x64_chk_one_inst(vec![210, 0, 8, 4, 0, 0, 0], 0, None)).is_none())) &&
+        (!((xa_be_x64_chk_one_inst(vec![211, 8, 4, 0, 0, 0, 1], 0, None)).is_none())) &&
+        (!((xa_be_x64_chk_one_inst(vec![210, 0, 8, 1, 0, 0, 4], 0, None)).is_none())) &&
+        (!((xa_be_x64_chk_one_inst(vec![211, 8, 1, 0, 0, 4, 0], 0, None)).is_none())) &&
         (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("var"), "i"], None) == vec![13, 12, 0, 0, None]) &&
         (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("var"), "i"], vec![vec![sym("imm-i"), -129]]) == vec![13, 12, -129, 0, None]) &&
         (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("var"), "sp"], None) == vec![4, 13, 0, 0, None]) &&

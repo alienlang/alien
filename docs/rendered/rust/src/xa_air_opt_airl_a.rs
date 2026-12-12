@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 158 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3153,7 +3153,7 @@ fn xa_air_uiv_chk_insts(insts: Val, i: i64, n: i64, iv: Val, iv_bits: Val, back_
             (xa_air_v_op_arg1(nth(1, args)) == 3)) {
             xa_air_uiv_chk_insts(insts, al_wrap((i + 1)), n, iv, iv_bits, back_var, valtbl, blks, step_op, sub8_m, cmps, cons(d0, sars))
         } else if (al_truthy(&(one)) &&
-            (op == "l.add") &&
+            ((op == "l.add") || (op == "l.sub")) &&
             step_op.is_none() &&
             pairp(args) &&
             pairp(tail(args)) &&
@@ -3321,7 +3321,7 @@ fn xa_air_uiv_src_rng(src: Val, valtbl: Val) -> Val {
     }
 }
 
-/// Prove zero 61-bit wraparound for both `iv - 1` and `iv + step` using header param range and `step-src` range.
+/// Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, and `iv - step` using header param range and `step-src` range.
 // local
 fn xa_air_uiv_nowrap_p(iv_fs: Val, step_src: Val, valtbl: Val) -> Val {
     let ir = xa_air_opt_kb_param_rng(iv_fs);
@@ -3334,7 +3334,13 @@ fn xa_air_uiv_nowrap_p(iv_fs: Val, step_src: Val, valtbl: Val) -> Val {
                 ((head(ir) - 1) >= -576460752303423488) &&
                 (
                     ((head(ir) + head(sr)) >= -576460752303423488) &&
-                    ((tail(ir) + tail(sr)) <= 576460752303423487)
+                    (
+                        ((tail(ir) + tail(sr)) <= 576460752303423487) &&
+                        (
+                            ((head(ir) - tail(sr)) >= -576460752303423488) &&
+                            ((tail(ir) - head(sr)) <= 576460752303423487)
+                        )
+                    )
                 )
             )
         )
@@ -3446,7 +3452,7 @@ fn xa_air_uiv_rw_insts(insts: Val, i: i64, n: i64, iv_bits: Val, iv_u: Val, add_
         } else if (al_truthy(&(one)) && (d0 == add_var)) {
             let nins = xa_air_mk_inst(
                 dsts,
-                "l.add",
+                xa_air_inst_op(ins),
                 vec![vec![sym("var"), iv_u], step_u],
                 None,
                 xa_air_inst_src(ins),
@@ -3454,14 +3460,25 @@ fn xa_air_uiv_rw_insts(insts: Val, i: i64, n: i64, iv_bits: Val, iv_u: Val, add_
             );
             xa_air_uiv_rw_insts(insts, al_wrap((i + 1)), n, iv_bits, iv_u, add_var, step_u, back_var, sub8_m, sar_m, cmp_m, cons(nins, acc))
         } else if (al_truthy(&(one)) && (!sar_m.get(d0).is_none())) {
-            let nins = xa_air_mk_inst(
-                dsts,
-                "l.sub",
-                vec![vec![sym("var"), iv_u], vec![sym("imm-i"), 1]],
-                None,
-                xa_air_inst_src(ins),
-                None
-            );
+            let nins = if al_eq(sar_m.get(d0), sym("id")) {
+                xa_air_mk_inst(
+                    dsts,
+                    "l.or",
+                    vec![vec![sym("var"), iv_u], vec![sym("imm-i"), 0]],
+                    None,
+                    xa_air_inst_src(ins),
+                    None
+                )
+            } else {
+                xa_air_mk_inst(
+                    dsts,
+                    "l.sub",
+                    vec![vec![sym("var"), iv_u], vec![sym("imm-i"), 1]],
+                    None,
+                    xa_air_inst_src(ins),
+                    None
+                )
+            };
             xa_air_uiv_rw_insts(insts, al_wrap((i + 1)), n, iv_bits, iv_u, add_var, step_u, back_var, sub8_m, sar_m, cmp_m, cons(nins, acc))
         } else if (al_truthy(&(one)) && (!cmp_m.get(d0).is_none())) {
             let nins = xa_air_mk_inst(
@@ -3571,6 +3588,16 @@ fn xa_air_uiv_no_fact_refs_p(vs: Val, fm: Val) -> Val {
     }
 }
 
+/// Insert bare `(l.sar iv-bits 3)` dsts into `sar-m` mapped to `'id`.
+// local
+fn xa_air_uiv_add_id_sars(sars: Val, m: Val) -> Val {
+    if sars.is_none() {
+        m
+    } else {
+        xa_air_uiv_add_id_sars(tail(sars), map_put(m, head(sars), sym("id")))
+    }
+}
+
 /// Attempt to unbox one tagged-fixnum IV parameter of a single-preheader loop header `hbid` in `fn`.
 // local
 fn xa_air_uiv_try_param(fn_: Val, blks: Val, hbid: Val, pre_bid: Val, pos: i64, valtbl: Val) -> Val {
@@ -3606,12 +3633,12 @@ fn xa_air_uiv_try_param(fn_: Val, blks: Val, hbid: Val, pre_bid: Val, pos: i64, 
                 let sub8_m = nth(1, ur);
                 let cmps = nth(2, ur);
                 let sars = nth(3, ur);
-                let sar_m = xa_air_uiv_check_sub8s(blks, 0, blks.len(), sub8_m, HashMap::new());
+                let sar_m0 = xa_air_uiv_check_sub8s(blks, 0, blks.len(), sub8_m, HashMap::new());
+                let sar_m = (if sar_m0.is_none() { None } else { xa_air_uiv_add_id_sars(sars, sar_m0) });
                 let step_src = xa_air_uiv_inv_src(step_op, pre_bid, hbid, blks, valtbl);
                 let lim_r = xa_air_uiv_build_cmps(cmps, pre_bid, hbid, blks, valtbl, None);
                 let frefs = xa_air_uiv_fact_refs(fn_, blks, 0, blks.len(), xa_air_dbp_mark_pfacts(xa_air_fn_params(fn_), HashMap::new()));
                 if (sar_m.is_none() ||
-                    (!sars.is_none()) ||
                     step_src.is_none() ||
                     lim_r.is_none() ||
                     (!(al_truthy(&(xa_air_uiv_nowrap_p(iv_fs, step_src, valtbl))))) ||

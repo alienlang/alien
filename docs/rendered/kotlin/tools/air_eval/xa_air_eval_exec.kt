@@ -2257,6 +2257,7 @@ fun xaireSimdReduceOpOkP(rop: String, isFl: Boolean): Boolean {
 }
 
 // Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
+// Float add/mul accumulate in f64 (one final f32 rounding in the caller), and float min/max propagate NaN from any lane.
 fun xaireSimdReduceLoop(rop: String, ety: String, elems: XaaeAnyList, acc: Any?): Any? {
     if (elems == null) {
         return acc
@@ -2268,12 +2269,7 @@ fun xaireSimdReduceLoop(rop: String, ety: String, elems: XaaeAnyList, acc: Any?)
             when {
                 rop == "mul" -> {
                     if (isFl != null) {
-                        val r = acc * x
-                        if (ety == "f32") {
-                            xaireRoundF32(r)
-                        } else {
-                            r
-                        }
+                        acc * x
                     } else {
                         xaireIntWrap(acc * x, xaireTypeBits(ety))
                     }
@@ -2281,10 +2277,19 @@ fun xaireSimdReduceLoop(rop: String, ety: String, elems: XaaeAnyList, acc: Any?)
                 rop == "min" -> {
                     when {
                         isFl != null -> {
-                            if (x < acc) {
-                                x
-                            } else {
-                                acc
+                            when {
+                                !(acc == acc) -> {
+                                    acc
+                                }
+                                !(x == x) -> {
+                                    x
+                                }
+                                x < acc -> {
+                                    x
+                                }
+                                else -> {
+                                    acc
+                                }
                             }
                         }
                         x < acc -> {
@@ -2298,10 +2303,19 @@ fun xaireSimdReduceLoop(rop: String, ety: String, elems: XaaeAnyList, acc: Any?)
                 rop == "max" -> {
                     when {
                         isFl != null -> {
-                            if (x > acc) {
-                                x
-                            } else {
-                                acc
+                            when {
+                                !(acc == acc) -> {
+                                    acc
+                                }
+                                !(x == x) -> {
+                                    x
+                                }
+                                x > acc -> {
+                                    x
+                                }
+                                else -> {
+                                    acc
+                                }
                             }
                         }
                         x > acc -> {
@@ -2323,12 +2337,7 @@ fun xaireSimdReduceLoop(rop: String, ety: String, elems: XaaeAnyList, acc: Any?)
                 }
                 else -> {
                     if (isFl != null) {
-                        val r = acc + x
-                        if (ety == "f32") {
-                            xaireRoundF32(r)
-                        } else {
-                            r
-                        }
+                        acc + x
                     } else {
                         xaireIntWrap(acc + x, xaireTypeBits(ety))
                     }
@@ -3287,7 +3296,8 @@ private fun xaireEvalSimdLanes(inst: XaaeAnyList, st: XaaeState): Any? {
                                             xaireTrap("type", "v.reduce invalid reduction op " + rop)
                                         } else {
                                             val init = if (isFl != null) xaireSimdLaneToF64(ety, es.first) else es.first
-                                            val red = xaireSimdReduceLoop(rop, ety, es.second, init)
+                                            val red0 = xaireSimdReduceLoop(rop, ety, es.second, init)
+                                            val red = if (ety == "f32") xaireRoundF32(red0) else red0
                                             val res = if (isFl != null) xaireMkF64(red) else xaireMkIntTyped(red, ety)
                                             xaireFinish1(st, dsts, res, facts)
                                         }

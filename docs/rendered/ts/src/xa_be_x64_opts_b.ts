@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 163 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3120,6 +3120,354 @@ export function xaBeX64SwRewritePfx(xs: unknown, pro: unknown, rem: unknown, air
 }
 
 /**
+ * Pure-read entry loop shrink-wrapping (`xa-be-x64-sw-readloop-ret`): clones a small caller-saved read-only entry loop
+ * (like `List` `tail-tak`'s `is-shorter-than`) before `pre-pro` + `pro` so early-return calls execute 100% framelessly
+ * while preserving the original framed loop for self-tail-recursion.
+ */
+// local
+function xaBeX64SwRlPeelCs(xs: unknown, csM: unknown, sunk: unknown, forbidWm: unknown): unknown {
+  if ((xs === null)) {
+    return [csM, reverse(sunk), forbidWm, xs];
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 1n) &&
+      al_truthy(xaBeX64SwCsRegP(nth(1n, ins))) &&
+      al_truthy(xaBeX64SwCallerSrcP(nth(2n, ins))) &&
+      (!(csM.has(nth(1n, ins)))) &&
+      ((forbidWm & al_wrap((1n << (nth(2n, ins) & 63n)))) === 0n))) {
+      return xaBeX64SwRlPeelCs(tail(xs), mapPut(csM, nth(1n, ins), nth(2n, ins)), cons(ins, sunk), (forbidWm | al_wrap((1n << (nth(2n, ins) & 63n)))));
+    } else {
+      return [csM, reverse(sunk), forbidWm, xs];
+    }
+  }
+}
+
+/**
+ * Scan up to `left` pure read-only instructions after `cs-m` copies until `(7 L_ret)` immediately followed by `(0 L_slow)`.
+ * Returns `(list body-fwd in-lbls-map ret-lbl slow-lbl tail-from-slow)` or nil.
+ */
+// local
+function xaBeX64SwRlScan(xs: unknown, csM: unknown, forbidWm: unknown, left: unknown, inLbls: unknown, acc: unknown): unknown {
+  if (((xs === null) || (left <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 7n) &&
+      pairp(tail(xs)) &&
+      (head(head(tail(xs))) === 0n) &&
+      al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))) &&
+      al_truthy(xaBeX64PeepLocalLblP(nth(1n, head(tail(xs))))))) {
+      return [reverse(cons(ins, acc)), inLbls, nth(1n, ins), nth(1n, head(tail(xs))), tail(xs)];
+    } else if ((op === 0n)) {
+      if ((!(al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins)))))) {
+        return null;
+      } else {
+        return xaBeX64SwRlScan(tail(xs), csM, forbidWm, al_wrap((left - 1n)), mapPut(inLbls, nth(1n, ins), true), cons(ins, acc));
+      }
+    } else if (((op === 51n) || (op === 5n) || (op === 7n))) {
+      if (((!(op === 51n)) &&
+        (!(al_truthy(xaBeX64PeepLocalLblP(((op === 5n) ? nth(2n, ins) : nth(1n, ins)))))))) {
+        return null;
+      } else {
+        return xaBeX64SwRlScan(tail(xs), csM, forbidWm, al_wrap((left - 1n)), inLbls, cons(ins, acc));
+      }
+    } else {
+      const pi = xaBeX64SwPureInfo(ins, null);
+      if (((!(pi === null)) &&
+        ((head(pi) & 48n) === 0n) &&
+        ((tail(pi) & forbidWm) === 0n) &&
+        al_truthy(xaBeX64SwCsReadsOkP(head(pi), csM)))) {
+        const rw = xaBeX64RcsSubstIns(ins, csM);
+        return xaBeX64SwRlScan(tail(xs), csM, forbidWm, al_wrap((left - 1n)), inLbls, (al_eq(rw, sym("drop")) ? acc : cons(rw, acc)));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Validate branch/jump targets in `body` (every target in `in-lbls`, `ret-lbl`, or `slow-lbl`; at least 1 back-edge). */
+// local
+function xaBeX64SwRlTgtsOk(xs: unknown, inLbls: unknown, retLbl: unknown, slowLbl: unknown, seenLbls: unknown, hasBack: unknown): unknown {
+  if ((xs === null)) {
+    return hasBack;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((op === 0n)) {
+      return xaBeX64SwRlTgtsOk(tail(xs), inLbls, retLbl, slowLbl, mapPut(seenLbls, nth(1n, ins), true), hasBack);
+    } else if (((op === 5n) || (op === 7n))) {
+      const tgt = ((op === 5n) ? nth(2n, ins) : nth(1n, ins));
+      if (inLbls.has(tgt)) {
+        return xaBeX64SwRlTgtsOk(tail(xs), inLbls, retLbl, slowLbl, seenLbls, (al_truthy(hasBack) ? hasBack : al_bool(seenLbls.has(tgt))));
+      } else if ((al_equal(tgt, retLbl) || al_equal(tgt, slowLbl))) {
+        return xaBeX64SwRlTgtsOk(tail(xs), inLbls, retLbl, slowLbl, seenLbls, hasBack);
+      } else {
+        return null;
+      }
+    } else {
+      return xaBeX64SwRlTgtsOk(tail(xs), inLbls, retLbl, slowLbl, seenLbls, hasBack);
+    }
+  }
+}
+
+/** Allocate fresh `.Lswl_` clone labels for all labels in `ks`. */
+// local
+function xaBeX64SwRlFreshLbls(ks: unknown, m: unknown, cmod: unknown): unknown {
+  if ((ks === null)) {
+    return cons(m, cmod);
+  } else {
+    const lp = xaCmodLabel(".Lswl_", cmod);
+    return xaBeX64SwRlFreshLbls(tail(ks), mapPut(m, head(ks), head(lp)), tail(lp));
+  }
+}
+
+/** Rename labels in cloned loop body (`in-lbls -> lmap`, `ret-lbl -> rlbl`, `slow-lbl -> slbl`). */
+// local
+function xaBeX64SwRlRen(xs: unknown, lmap: unknown, retLbl: unknown, rlbl: unknown, slowLbl: unknown, slbl: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const ni = ((op === 0n) ? [0n, (lmap.get(nth(1n, ins)) ?? null)] : ((op === 5n) ? (() => {
+      const t0 = nth(2n, ins);
+      return [5n, nth(1n, ins), (lmap.has(t0) ? (lmap.get(t0) ?? null) : (al_equal(t0, retLbl) ? rlbl : slbl))];
+    })() : ((op === 7n) ? (() => {
+      const t0 = nth(1n, ins);
+      return [7n, (lmap.has(t0) ? (lmap.get(t0) ?? null) : (al_equal(t0, retLbl) ? rlbl : slbl))];
+    })() : ins)));
+    return xaBeX64SwRlRen(tail(xs), lmap, retLbl, rlbl, slowLbl, slbl, cons(ni, acc));
+  }
+}
+
+/** True when `xs` (a cold trap block tail) consists solely of 1..2 0-arg `rt_err_*`/`rt_prim_*` calls ending in `pause` (75). */
+// local
+function xaBeX64SwColdErrTrapP(xs: unknown, calls: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 75n) && (calls >= 1n))) {
+      return true;
+    } else if (((op === 9n) &&
+      (calls < 2n) &&
+      stringp(nth(1n, ins)) &&
+      (al_truthy(stringEqAt(nth(1n, ins), 0n, "rt_err_")) ||
+        al_truthy(stringEqAt(nth(1n, ins), 0n, "rt_prim_"))))) {
+      return xaBeX64SwColdErrTrapP(tail(xs), al_wrap((calls + 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Pure-read entry loop shrink-wrapping: keeps `pre-pro` (entry labels + `%gs:0x1f8` stack guard) strictly BEFORE
+ * the cloned frameless loop so stack checks always execute before any load, while hoisting `pro` (frame setup +
+ * callee-saved spills) off early-returning leaf calls.
+ */
+// local
+function xaBeX64SwReadloopRet(ir: unknown, prePro: unknown, pro: unknown, rest: unknown, fr: unknown, spillM: unknown, cmod: unknown): unknown {
+  if (((cmod === null) || al_truthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod))))) {
+    return cons(ir, cmod);
+  } else {
+    const forbid0 = (61496n | spillM);
+    const pr = xaBeX64SwRlPeelCs(rest, new Map(), null, forbid0);
+    const csM = nth(0n, pr);
+    const sunk = nth(1n, pr);
+    const forbid1 = nth(2n, pr);
+    const afterCs = nth(3n, pr);
+    if ((al_len(csM) === 0n)) {
+      return cons(ir, cmod);
+    } else {
+      const sc = xaBeX64SwRlScan(afterCs, csM, forbid1, 24n, new Map(), null);
+      if ((sc === null)) {
+        return cons(ir, cmod);
+      } else {
+        const body = nth(0n, sc);
+        const inLbls = nth(1n, sc);
+        const retLbl = nth(2n, sc);
+        const slowLbl = nth(3n, sc);
+        const tailSlow = nth(4n, sc);
+        if ((inLbls.has(retLbl) ||
+          inLbls.has(slowLbl) ||
+          al_equal(retLbl, slowLbl) ||
+          (!(al_truthy(xaBeX64SwRlTgtsOk(body, inLbls, retLbl, slowLbl, new Map(), null)))) ||
+          (!(al_truthy(xaBeX64PeepFlagsDeadNextP(tail(tailSlow), null, 16n)))))) {
+          return cons(ir, cmod);
+        } else {
+          const candM = mapPut(new Map(), retLbl, true);
+          const ex = xaBeX64SwCollectExits(rest, rest, candM, null, null, null, new Map());
+          const spec = (ex.get(retLbl) ?? null);
+          const built = (
+            ((!(spec === null)) && al_eq(head(spec), sym("direct")))
+              ? xaBeX64SwBuildStub(spec, csM, forbid1, sunk, null)
+              : null
+          );
+          if (((built === null) || (!(head(nth(2n, built)) === 21n)))) {
+            return cons(ir, cmod);
+          } else {
+            const fl = xaBeX64SwRlFreshLbls(mapKeys(inLbls), new Map(), cmod);
+            const lpr = xaCmodLabel(".Lswr_", tail(fl));
+            const rlbl = head(lpr);
+            const lps = xaCmodLabel(".Lsws_", tail(lpr));
+            const slbl = head(lps);
+            const cmod2 = tail(lps);
+            const cloned = xaBeX64SwRlRen(body, head(fl), retLbl, rlbl, slowLbl, slbl, null);
+            const rstub = cons([0n, rlbl], xaAppendFast(nth(1n, built), [nth(2n, built)]));
+            const slowEnt = cons([0n, slbl], xaAppendFast(pro, xaAppendFast(sunk, [[7n, slowLbl]])));
+            const ir1 = xaAppendFast(prePro, xaAppendFast(cloned, xaAppendFast(rstub, xaAppendFast(slowEnt, afterCs))));
+            return cons(ir1, cmod2);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Collect branch target labels from `xs` (up to `left` insts) into `m`. */
+// local
+function xaBeX64SwSrCands(xs: unknown, left: unknown, m: unknown): unknown {
+  if (((xs === null) || (left <= 0n))) {
+    return m;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    return xaBeX64SwSrCands(tail(xs), al_wrap((left - 1n)), (
+      ((op === 5n) && al_truthy(xaBeX64PeepLocalLblP(nth(2n, ins))))
+        ? mapPut(m, nth(2n, ins), true)
+        : m
+    ));
+  }
+}
+
+/**
+ * Scan `xs` trying each `(5 cc L_ret)` whose `L_ret` is in `ex` as `'direct`. Cold error-trap branches `(5 cc L_trap)`
+ * are allowed ONLY strictly BEFORE any `mov-mr32` store (`not seen-st`), so no observable store precedes any trap.
+ */
+// local
+function xaBeX64SwSrFind(xs: unknown, forbidWm: unknown, ex: unknown, refM: unknown, tails: unknown, seenSt: unknown, left: unknown, acc: unknown): unknown {
+  if (((xs === null) || (left <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const r1 = tail(xs);
+    const op = head(ins);
+    if (((op === 0n) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))) && (!(refM.has(nth(1n, ins)))))) {
+      return xaBeX64SwSrFind(r1, forbidWm, ex, refM, tails, seenSt, al_wrap((left - 1n)), acc);
+    } else if ((op === 5n)) {
+      const tgt = nth(2n, ins);
+      const sp = (ex.get(tgt) ?? null);
+      if ((pairp(sp) &&
+        al_eq(head(sp), sym("direct")) &&
+        al_truthy(xaBeX64PeepFlagsDeadNextP(r1, null, 16n)))) {
+        return [reverse(acc), nth(1n, ins), tgt, sp, r1];
+      } else if (((!al_truthy(seenSt)) &&
+        al_truthy(xaBeX64PeepLocalLblP(tgt)) &&
+        tails.has(tgt) &&
+        al_truthy(xaBeX64SwColdErrTrapP((tails.get(tgt) ?? null), 0n)))) {
+        return xaBeX64SwSrFind(r1, forbidWm, ex, refM, tails, seenSt, al_wrap((left - 1n)), cons([sym("sw-tr"), nth(1n, ins), tgt], acc));
+      } else {
+        return null;
+      }
+    } else if (((op === 136n) &&
+      (!(nth(1n, ins) === 4n)) &&
+      (!(nth(1n, ins) === 5n)) &&
+      ((al_wrap((1n << (nth(1n, ins) & 63n))) & 61496n) === 0n) &&
+      ((al_wrap((1n << (nth(3n, ins) & 63n))) & 61496n) === 0n))) {
+      return xaBeX64SwSrFind(r1, forbidWm, ex, refM, tails, true, al_wrap((left - 1n)), cons(ins, acc));
+    } else {
+      const pi = xaBeX64SwPureInfo(ins, null);
+      if (((!(pi === null)) && ((head(pi) & 61496n) === 0n) && ((tail(pi) & forbidWm) === 0n))) {
+        return xaBeX64SwSrFind(r1, forbidWm, ex, refM, tails, seenSt, al_wrap((left - 1n)), cons(ins, acc));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Rewrite `'sw-tr` cold error-trap branches in hoisted prefix to fresh `.Lswt_` stubs running `pro + (7 L_trap)`. */
+// local
+function xaBeX64SwSrRwTraps(xs: unknown, pro: unknown, cmod: unknown, pfxAcc: unknown, stAcc: unknown): unknown {
+  if ((xs === null)) {
+    return [reverse(pfxAcc), stAcc, cmod];
+  } else {
+    const ins = head(xs);
+    if (al_eq(head(ins), sym("sw-tr"))) {
+      const lp = xaCmodLabel(".Lswt_", cmod);
+      const tlbl = head(lp);
+      const cmod1 = tail(lp);
+      const stub = cons([0n, tlbl], xaAppendFast(pro, [[7n, nth(2n, ins)]]));
+      return xaBeX64SwSrRwTraps(tail(xs), pro, cmod1, cons([5n, nth(1n, ins), tlbl], pfxAcc), xaAppendFast(stAcc, stub));
+    } else {
+      return xaBeX64SwSrRwTraps(tail(xs), pro, cmod, cons(ins, pfxAcc), stAcc);
+    }
+  }
+}
+
+/**
+ * Store-prefix early-return shrink-wrapping: keeps `pre-pro` (entry labels + `%gs:0x1f8` stack guard) strictly BEFORE
+ * `pfx` so no memory access or store ever executes ahead of stack checking, and allows no trap after a store.
+ */
+// local
+function xaBeX64SwStoreRet(ir: unknown, prePro: unknown, pro: unknown, rest: unknown, fr: unknown, spillM: unknown, cmod: unknown): unknown {
+  if (((cmod === null) || al_truthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod))))) {
+    return cons(ir, cmod);
+  } else {
+    const forbid = (61496n | spillM);
+    const cands = xaBeX64SwSrCands(rest, 16n, new Map());
+    if ((al_len(cands) === 0n)) {
+      return cons(ir, cmod);
+    } else {
+      const refM = xaBeX64CollectRefLbls(rest, new Map());
+      const tails = xaBeX64SwLocalTails(rest, new Map());
+      const ex = xaBeX64SwCollectExits(rest, rest, cands, null, null, null, new Map());
+      const hit = xaBeX64SwSrFind(rest, forbid, ex, refM, tails, null, 16n, null);
+      if ((hit === null)) {
+        return cons(ir, cmod);
+      } else {
+        const built = xaBeX64SwBuildStub(nth(3n, hit), new Map(), forbid, null, null);
+        if (((built === null) || (!(head(nth(2n, built)) === 21n)))) {
+          return cons(ir, cmod);
+        } else {
+          const rw = xaBeX64SwSrRwTraps(nth(0n, hit), pro, cmod, null, null);
+          const lps = xaCmodLabel(".Lsws_", nth(2n, rw));
+          const slbl = head(lps);
+          const cmod2 = tail(lps);
+          const invCc = xaBeX64InvertCc(nth(1n, hit));
+          const rfall = xaAppendFast(nth(1n, built), [nth(2n, built)]);
+          const pfx = xaAppendFast(nth(0n, rw), cons([5n, invCc, slbl], rfall));
+          const tail_2 = cons([0n, slbl], xaAppendFast(pro, xaAppendFast(nth(4n, hit), nth(1n, rw))));
+          const ir1 = xaAppendFast(prePro, xaAppendFast(pfx, tail_2));
+          return cons(ir1, cmod2);
+        }
+      }
+    }
+  }
+}
+
+/** Fallback shrink-wrap: try fallthrough early-return, then store-prefix early-return, then pure-read entry loop shrink-wrapping. */
+// local
+function xaBeX64SwFallback(ir: unknown, prePro: unknown, pro: unknown, rest: unknown, fr: unknown, spillM: unknown, cmod: unknown): unknown {
+  const r1 = xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
+  if ((!(al_eq(head(r1), ir)))) {
+    return r1;
+  } else {
+    const r2 = xaBeX64SwStoreRet(ir, prePro, pro, rest, fr, spillM, cmod);
+    if ((!(al_eq(head(r2), ir)))) {
+      return r2;
+    } else {
+      return xaBeX64SwReadloopRet(ir, prePro, pro, rest, fr, spillM, cmod);
+    }
+  }
+}
+
+/**
  * Early-exit prologue shrink-wrapping with optional single-value 1-call fast-return mini-frame outlining: hoist
  * straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible
  * single-value 1-call fast-return continuations with a minimal zero-callee-save counted GC frame.
@@ -3145,7 +3493,7 @@ export function xaBeX64ShrinkWrapEx(ir: unknown, airLFn: unknown, fr: unknown, f
             const forbidWm = (61496n | spillM);
             const candM = xaBeX64SwPrefixCands(rest, new Map(), forbidWm, 0n, null);
             if (((candM === null) || ((!(cmod === null)) && al_truthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod)))))) {
-              return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
+              return xaBeX64SwFallback(ir, prePro, pro, rest, fr, spillM, cmod);
             } else {
               const allowEt = (
                 al_truthy(noguardP)
@@ -3164,11 +3512,11 @@ export function xaBeX64ShrinkWrapEx(ir: unknown, airLFn: unknown, fr: unknown, f
               const allowSplit = al_bool((xaListLen(pro) <= 16n));
               const cleanExits = xaBeX64SwCollectExits(rest, rest, candM, allowEt, allowSplit, null, new Map());
               if ((al_len(cleanExits) === 0n)) {
-                return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
+                return xaBeX64SwFallback(ir, prePro, pro, rest, fr, spillM, cmod);
               } else {
                 const cut = xaBeX64SwScanPrefix(rest, cleanExits, new Map(), null, forbidWm, 0n, allowEt, null, null);
                 if ((cut === null)) {
-                  return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod);
+                  return xaBeX64SwFallback(ir, prePro, pro, rest, fr, spillM, cmod);
                 } else {
                   const rem = nth(1n, cut);
                   const sunkMovs = nth(2n, cut);
