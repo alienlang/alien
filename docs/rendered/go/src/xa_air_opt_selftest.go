@@ -3578,12 +3578,15 @@ func xaAirOptR496Selftest() any {
 			)
 		},
 	)
-	return xaAirOptLicmStFails(
-		[]any{
-			xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
-			xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst"),
-		},
-		nil,
+	return append(
+		xaAirOptLicmStFails(
+			[]any{
+				xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
+				xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst"),
+			},
+			nil,
+		),
+		xaAirOptLC3Selftest(),
 	)
 }
 

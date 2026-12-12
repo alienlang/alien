@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 150 fns, 0 structs | 17 effectful]
+% [Alien pure view (erlang) | 151 fns, 0 structs | 17 effectful]
 -module(alien_mod).
 -export([xa_mod_own_trait_methods/2, xa_mod_spec_heads/3, xa_mod_trait_elem_name/1, xa_mod_kw_name_p/1, xa_list_tail_safe/2, xa_list_nth_safe/2, xa_mod_uses_bind_names/2, xa_mod_uses_bind_name/1, xa_mod_uses_bind_one/2, xa_mod_uses_pat_names/2, xa_mod_uses_push/3, xa_mod_uses_clauses/4, xa_mod_pat_vars/1, xa_mod_uses_loop/2, xa_mod_uses_let/4, xa_mod_uses_let_inits/4, xa_mod_uses_steps/3, xa_mod_uses_cond_clauses/3, xa_mod_def_body/1, xa_mod_eff_form_p/1, xa_mod_bang_name_p/1, xa_mod_uses_param_names/2, xa_mod_form_uses/2, xa_mod_uses_specs/3, xa_mod_uses_variant_specs/2, xa_mod_trait_uses/2, xa_mod_impl_uses/2, xa_mod_body_uses/2, xa_mod_scope_binds/6, xa_mod_import_binds/5, xa_mod_scope_binds_all/3, xa_mod_scope_bind_map/2, xa_mod_chk_scope_traits/3, xa_umac_chk_scope_traits/2, xa_mod_trait_forms/2, xa_mod_unit_privmap/3, xa_mod_priv_union/3, xa_mod_privmeta_src_ex/3, xa_mod_privmeta_src/2, xa_mod_priv_alist/3, xa_mod_has_privmeta_p/1, xa_mod_xao_xme_meta/1, xa_mod_xao_privmeta/1, xa_mod_xao_privmeta_loop/5, xa_mod_priv_from_src/2, xa_mod_priv_put_alist/2, xa_mpp_split/2, xa_mpp_no_mods_p/1, xa_mpp_keep_defs/4, xa_mpp_hdrs/3, xa_mpp_drop_syms/3, xa_mpp_expand_body/1, xa_mpp_module/2, xa_mpp_modules/3, xa_mpp_imports/2, xa_mpp_drop/2, xa_mpp_source/2, xa_mod_priv_hit/2, xa_xif_pub_trait_metas/4, xa_expand_program_source/1, xa_expand_program_source_cacheable/1, xa_expand_program_source_mode/2, xa_mod_flat_drops_privacy_p/2, xa_mod_priv_owners/3, xa_mod_flat_decl_p/2, xa_mod_decl_owner_p/2, xa_mod_nocache_marker/0, xa_mod_priv_fail/3, xa_expand_program_pm/2, xa_expand_program_if/2, xa_umac_chk_trait_names/2, xa_compile_xao_a64_xme/3, xa_compile_xao7_a64_xme/3, xa_compile_xao_air_x64_xme/3, xa_compile_xao7_air_x64_xme/3, xa_xao_iface_with_xme/2, xa_xao_iface_xme/1, xa_xme_vec_aliases/1, xa_xme_vec_p/1, xa_xme_vec_elems/1, xa_xme_raw_elems/3, xa_xme_alias_find/3, xa_xme_alias_scan/4, xa_xme_alias_index/3, xa_xme_restore_aliases/2, xa_xme_restore_kids/2, xa_xme_restore_loop/5, xa_xao_expand_unit_xme/3, xa_esq_find/3, xa_esq_plen/2, xa_esq_key/1, xa_esq_vec_p/1, xa_esq_note/2, xa_esq_loop/2, xa_mod_chk_priv_uniq/5, xa_obj_emit_x64_freestanding/10, xa_obj_build_a64_freestanding_ir/9]).
 
@@ -1575,11 +1575,10 @@ xa_mod_chk_priv_uniq(Args, Rem, Privmap, Ownmod, ChkTypesP) ->
 xa_obj_fs_only_const_p(Insts, I, N) ->
     case (I >= N) of
         true -> true;
-        false ->
-            case (al_str(xa_air_inst_op(al_at(Insts, I))) =:= "h.const") of
-                true -> xa_obj_fs_only_const_p(Insts, al_wrap((I + 1)), N);
-                false -> nil
-            end
+        false -> case (al_str(xa_air_inst_op(al_at(Insts, I))) =:= "h.const") of
+            true -> xa_obj_fs_only_const_p(Insts, al_wrap((I + 1)), N);
+            false -> nil
+        end
     end.
 
 %% True when `fn` (optional module init top-fn) is trivial: 1 block with only `h.const` and `ret`.
@@ -1671,8 +1670,8 @@ xa_obj_fs_x64_ret_err(RetTy, OnErr, Acc) ->
     case (RetTy =:= "void") of
         true -> al_cons([21], Acc);
         false -> case ((RetTy =:= "f64") orelse (RetTy =:= "f32")) of
-            true -> [[21] | al_cons([85, 0, 0], Acc)];
-            false -> case (V =:= 0) of
+            true -> [[21] | al_cons([168, 0, 0], Acc)];
+            false -> case (V == 0) of
                 true -> [[21] | al_cons([27, 0, 0], Acc)];
                 false -> [[21] | al_cons([4, 0, V], Acc)]
             end
@@ -1825,55 +1824,54 @@ xa_obj_fs_air_blks_callees(Blks, B, Nb, FnLblMap, Vt, ReqFix, Acc) ->
             end,
             case al_null(al_car(Ir)) of
                 true -> [nil];
-                false ->
-                    case ((Top =:= "ret") andalso (is_list(Targs) andalso Targs =/= []) andalso al_null(al_cdr(Targs))) of
-                        true -> Rv = al_car(Targs),
-                        RvOk = case (ReqFix =:= nil orelse ReqFix =:= []) of
-                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                            _ ->
-                                case case (xa_air_v_op_tag(Rv) =:= 'imm-i') of
-                                    true ->
-                                        xa_air_l_fixnum_fits(xa_air_v_op_arg1(Rv));
-                                    false -> nil
-                                end of
-                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                    _ ->
-                                        case (xa_air_v_op_tag(Rv) =:= var) of
-                                            true ->
-                                                xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(Rv), Vt), "fix");
-                                            false -> nil
-                                        end
-                                end
-                        end,
-                        case al_truthy(RvOk) of
-                            true -> xa_obj_fs_air_blks_callees(Blks, al_wrap((B + 1)), Nb, FnLblMap, Vt, ReqFix, al_cdr(Ir));
-                            false -> [nil]
-                        end;
-                        false -> case ((Top =:= "jump") orelse (Top =:= "br")) of
-                            true -> xa_obj_fs_air_blks_callees(Blks, al_wrap((B + 1)), Nb, FnLblMap, Vt, ReqFix, al_cdr(Ir));
-                            false -> case ((Top =:= "tailcall") orelse (Top =:= "tailcall.u")) of
-                                true -> Cnm = xa_air_v_callee_name(Targs),
-                                Clbl = case is_list(Cnm) of
-                                    true -> xa_obj_resolve_fn_lbl(Cnm, FnLblMap);
-                                    false -> nil
-                                end,
-                                case is_list(Clbl) of
-                                    true ->
-                                        xa_obj_fs_air_blks_callees(
-                                            Blks,
-                                            al_wrap((B + 1)),
-                                            Nb,
-                                            FnLblMap,
-                                            Vt,
-                                            ReqFix,
-                                            al_cons(al_cons(Clbl, ReqFix), al_cdr(Ir))
-                                        );
-                                    false -> [nil]
-                                end;
-                                false -> [nil]
+                false -> case ((Top =:= "ret") andalso (is_list(Targs) andalso Targs =/= []) andalso al_null(al_cdr(Targs))) of
+                    true -> Rv = al_car(Targs),
+                    RvOk = case (ReqFix =:= nil orelse ReqFix =:= []) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case case (xa_air_v_op_tag(Rv) =:= 'imm-i') of
+                                true ->
+                                    xa_air_l_fixnum_fits(xa_air_v_op_arg1(Rv));
+                                false -> nil
+                            end of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    case (xa_air_v_op_tag(Rv) =:= var) of
+                                        true ->
+                                            xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(Rv), Vt), "fix");
+                                        false -> nil
+                                    end
                             end
+                    end,
+                    case al_truthy(RvOk) of
+                        true -> xa_obj_fs_air_blks_callees(Blks, al_wrap((B + 1)), Nb, FnLblMap, Vt, ReqFix, al_cdr(Ir));
+                        false -> [nil]
+                    end;
+                    false -> case ((Top =:= "jump") orelse (Top =:= "br")) of
+                        true -> xa_obj_fs_air_blks_callees(Blks, al_wrap((B + 1)), Nb, FnLblMap, Vt, ReqFix, al_cdr(Ir));
+                        false -> case ((Top =:= "tailcall") orelse (Top =:= "tailcall.u")) of
+                            true -> Cnm = xa_air_v_callee_name(Targs),
+                            Clbl = case is_list(Cnm) of
+                                true -> xa_obj_resolve_fn_lbl(Cnm, FnLblMap);
+                                false -> nil
+                            end,
+                            case is_list(Clbl) of
+                                true ->
+                                    xa_obj_fs_air_blks_callees(
+                                        Blks,
+                                        al_wrap((B + 1)),
+                                        Nb,
+                                        FnLblMap,
+                                        Vt,
+                                        ReqFix,
+                                        al_cons(al_cons(Clbl, ReqFix), al_cdr(Ir))
+                                    );
+                                false -> [nil]
+                            end;
+                            false -> [nil]
                         end
                     end
+                end
             end
     end.
 
@@ -1931,11 +1929,11 @@ xa_obj_fs_call_sig_ok_p(Params, RetTy) ->
         false -> nil
     end.
 
-%% Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap stores `41/43/45`, no `%gs:`, no syscall, no indirect call/jmp).
+%% Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap loads/stores `40..45/190`, no XMM `220`, no `%gs:`, no syscall, no indirect call/jmp).
 % local
 xa_obj_fs_x64_op_ok_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 18; AlCase_1 =:= 19; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 29; AlCase_1 =:= 30; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 38; AlCase_1 =:= 39; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 51; AlCase_1 =:= 52; AlCase_1 =:= 56; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 63; AlCase_1 =:= 64; AlCase_1 =:= 65; AlCase_1 =:= 66; AlCase_1 =:= 67; AlCase_1 =:= 69; AlCase_1 =:= 76; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 140; AlCase_1 =:= 141; AlCase_1 =:= 142; AlCase_1 =:= 143; AlCase_1 =:= 144; AlCase_1 =:= 145; AlCase_1 =:= 146; AlCase_1 =:= 147; AlCase_1 =:= 148; AlCase_1 =:= 149; AlCase_1 =:= 163; AlCase_1 =:= 183; AlCase_1 =:= 190; AlCase_1 =:= 191; AlCase_1 =:= 207; AlCase_1 =:= 220 -> true;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 18; AlCase_1 =:= 19; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 29; AlCase_1 =:= 30; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 38; AlCase_1 =:= 39; AlCase_1 =:= 51; AlCase_1 =:= 52; AlCase_1 =:= 56; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 63; AlCase_1 =:= 64; AlCase_1 =:= 65; AlCase_1 =:= 66; AlCase_1 =:= 67; AlCase_1 =:= 69; AlCase_1 =:= 76; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 137; AlCase_1 =:= 138; AlCase_1 =:= 139; AlCase_1 =:= 140; AlCase_1 =:= 141; AlCase_1 =:= 142; AlCase_1 =:= 143; AlCase_1 =:= 144; AlCase_1 =:= 145; AlCase_1 =:= 148; AlCase_1 =:= 163; AlCase_1 =:= 183; AlCase_1 =:= 189; AlCase_1 =:= 191; AlCase_1 =:= 207 -> true;
         otherwise -> nil;
         _ -> nil
     end.
@@ -2017,9 +2015,6 @@ xa_obj_fs_x64_dst_reg(Ins) ->
         (Op =:= 36) orelse
         (Op =:= 37) orelse
         (Op =:= 38) orelse
-        (Op =:= 40) orelse
-        (Op =:= 42) orelse
-        (Op =:= 44) orelse
         (Op =:= 56) orelse
         (Op =:= 57) orelse
         (Op =:= 58) orelse
@@ -2031,14 +2026,16 @@ xa_obj_fs_x64_dst_reg(Ins) ->
         (Op =:= 69) orelse
         (Op =:= 77) orelse
         (Op =:= 78) orelse
+        (Op =:= 137) orelse
+        (Op =:= 138) orelse
+        (Op =:= 139) orelse
         (Op =:= 141) orelse
         (Op =:= 143) orelse
         (Op =:= 148) orelse
-        (Op =:= 149) orelse
         (Op =:= 163) orelse
         (Op =:= 183) orelse
-        (Op =:= 207) orelse
-        (Op =:= 220)) of
+        (Op =:= 189) orelse
+        (Op =:= 207)) of
         true -> al_nth(1, Ins);
         false -> case ((Op =:= 76) orelse (Op =:= 140) orelse (Op =:= 145)) of
             true -> al_nth(2, Ins);
@@ -2266,6 +2263,10 @@ xa_obj_fs_x64_blk_step(Xs, St, SlotM, SOffs, CodeOk, Need, Prev, Succs) ->
                             end;
                         false -> nil
                     end,
+                    IsEpilMovRsp = ((St =:= framed) andalso
+                        (Ins =:= [1, 4, 5]) andalso
+                        al_pairp(al_cdr(Xs)) andalso
+                        (al_car(al_cdr(Xs)) =:= [19, 5])),
                     IsEpilPop = case (St =:= framed) of
                         true ->
                             case (Ins =:= [19, 5]) of
@@ -2325,22 +2326,28 @@ xa_obj_fs_x64_blk_step(Xs, St, SlotM, SOffs, CodeOk, Need, Prev, Succs) ->
                                     false -> case ((St =:= pre) andalso
                                         ((Op =:= 18) orelse (Op =:= 19) orelse (Op =:= 20) orelse al_truthy(IsCall))) of
                                         true -> "stack/call before prologue";
-                                        false -> case ((St =:= pre) andalso al_truthy(xa_obj_fs_x64_csave_p(Dst))) of
-                                            true -> ("pre-frame csave write " ++ al_str(Dst));
-                                            false -> case ((St =:= framed) andalso
-                                                ((Op =:= 18) orelse (Op =:= 20) orelse ((Op =:= 19) andalso (not al_truthy(IsEpilPop))))) of
-                                                true -> "unbalanced push/pop";
-                                                false -> case ((St =:= framed) andalso (Dst =:= 5)) of
-                                                    true -> "clobbered rbp";
-                                                    false -> case al_truthy(BadStore) of
-                                                        true -> "store outside framed local spill slots";
-                                                        false -> case ((St =:= framed) andalso
-                                                            al_truthy(xa_obj_fs_x64_csave_p(Dst)) andalso
-                                                            (not maps:is_key(Dst, SlotM))) of
-                                                            true -> ("unsaved csave reg " ++ al_str(Dst));
-                                                            false -> case (not al_truthy(EpilOk)) of
-                                                                true -> "missing/mismatched epilogue restore";
-                                                                false -> nil
+                                        false -> case ((St =:= pre) andalso (Dst =:= 4)) of
+                                            true -> "clobbered rsp before prologue";
+                                            false -> case ((St =:= pre) andalso al_truthy(xa_obj_fs_x64_csave_p(Dst))) of
+                                                true -> ("pre-frame csave write " ++ al_str(Dst));
+                                                false -> case ((St =:= framed) andalso
+                                                    ((Op =:= 18) orelse (Op =:= 20) orelse ((Op =:= 19) andalso (not al_truthy(IsEpilPop))))) of
+                                                    true -> "unbalanced push/pop";
+                                                    false -> case ((St =:= framed) andalso (Dst =:= 5)) of
+                                                        true -> "clobbered rbp";
+                                                        false -> case ((St =:= framed) andalso (Dst =:= 4) andalso (not al_truthy(IsEpilMovRsp))) of
+                                                            true -> "clobbered rsp";
+                                                            false -> case al_truthy(BadStore) of
+                                                                true -> "store outside framed local spill slots";
+                                                                false -> case ((St =:= framed) andalso
+                                                                    al_truthy(xa_obj_fs_x64_csave_p(Dst)) andalso
+                                                                    (not maps:is_key(Dst, SlotM))) of
+                                                                    true -> ("unsaved csave reg " ++ al_str(Dst));
+                                                                    false -> case (not al_truthy(EpilOk)) of
+                                                                        true -> "missing/mismatched epilogue restore";
+                                                                        false -> nil
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -2505,21 +2512,19 @@ xa_obj_fs_x64_tramp(D, Flbl, Idx, FnLblMap, Td, Need) ->
     Clone0 = xa_be_x64_leaf_clone_try(D, Flbl, Idx, Td),
     ClRes = case (not (Clone0 =:= nil orelse Clone0 =:= [])) of
         true -> al_cons(Clone0, Need);
-        false ->
-            case (not al_truthy(xa_obj_fs_call_sig_ok_p(Params, RetTy))) of
+        false -> case (not al_truthy(xa_obj_fs_call_sig_ok_p(Params, RetTy))) of
+            true -> nil;
+            false -> ReqFx = ((RetTy =:= "i64") orelse (RetTy =:= "int")),
+            Cl = xa_obj_fs_air_closure([al_cons(Flbl, ReqFx)], Idx, FnLblMap, #{}),
+            case (Cl =:= nil orelse Cl =:= []) of
                 true -> nil;
                 false ->
-                    ReqFx = ((RetTy =:= "i64") orelse (RetTy =:= "int")),
-                    Cl = xa_obj_fs_air_closure([al_cons(Flbl, ReqFx)], Idx, FnLblMap, #{}),
-                    case (Cl =:= nil orelse Cl =:= []) of
-                        true -> nil;
-                        false ->
-                            al_cons(xa_append_fast(
+                    al_cons(xa_append_fast(
     [[18, 5], [9, Flbl], [19, 5]],
     xa_append_fast(xa_be_x64_leaf_ret_conv(RetTy), [[21]])
 ), xa_obj_fs_merge_keys(maps:keys(Cl), Need))
-                    end
             end
+        end
     end,
     case (ClRes =:= nil orelse ClRes =:= []) of
         true -> error(("--freestanding requires zero-GC pure-scalar exports (failed on " ++ CSym ++ ")"));
@@ -2665,13 +2670,7 @@ xa_obj_fs_a64_ret_err(RetTy, OnErr, Acc) ->
         true -> al_cons([ret], Acc);
         false -> case ((RetTy =:= "f64") orelse (RetTy =:= "f32")) of
             true -> [[ret] | [['fmov-dx', 0, 0] | al_cons([movz, 0, 0, 0], Acc)]];
-            false -> case ((V >= 0) andalso (V =< 65535)) of
-                true -> [[ret] | al_cons([movz, 0, V, 0], Acc)];
-                false -> case ((V < 0) andalso (V >= -65536)) of
-                    true -> [[ret] | al_cons([movn, 0, al_wrap((-1 - V)), 0], Acc)];
-                    false -> al_cons([ret], xa_be_a64_jit_emit_mov64_onto(0, V, Acc))
-                end
-            end
+            false -> al_cons([ret], xa_be_a64_emit_imm64_onto(0, V, Acc))
         end
     end.
 
@@ -3062,6 +3061,10 @@ xa_obj_fs_a64_blk_step(Xs, St, SlotM, SOffs, CodeOk, Need, Prev, Succs) ->
                                 false -> nil
                             end
                     end,
+                    IsEpilMovSp = ((St =:= framed) andalso
+                        (Ins =:= ['mov-rr', 31, 29]) andalso
+                        al_pairp(al_cdr(Xs)) andalso
+                        (al_car(al_cdr(Xs)) =:= ['ldp-post', 29, 30, 31, 2])),
                     IsEpilLdp = case (St =:= framed) of
                         true ->
                             case (Ins =:= ['ldp-post', 29, 30, 31, 2]) of
@@ -3110,15 +3113,22 @@ xa_obj_fs_a64_blk_step(Xs, St, SlotM, SOffs, CodeOk, Need, Prev, Succs) ->
                     end,
                     WrOk = case (St =:= pre) of
                         true ->
-                            ((not al_truthy(xa_obj_fs_a64_csave_p(Wr1))) andalso
+                            ((not (Wr1 =:= 31)) andalso
+                                (not (Wr2 =:= 31)) andalso
+                                (not al_truthy(xa_obj_fs_a64_csave_p(Wr1))) andalso
                                 (not al_truthy(xa_obj_fs_a64_csave_p(Wr2))));
                         false ->
-                            ((not (Wr1 =:= 29)) andalso
-                                (not (Wr1 =:= 30)) andalso
-                                (not (Wr2 =:= 29)) andalso
-                                (not (Wr2 =:= 30)) andalso
-                                ((not al_truthy(xa_obj_fs_a64_csave_p(Wr1))) orelse maps:is_key(Wr1, SlotM)) andalso
-                                ((not al_truthy(xa_obj_fs_a64_csave_p(Wr2))) orelse maps:is_key(Wr2, SlotM)))
+                            case ((not (Wr1 =:= 31)) orelse al_truthy(IsEpilMovSp)) of
+                                true ->
+                                    ((not (Wr2 =:= 31)) andalso
+                                        (not (Wr1 =:= 29)) andalso
+                                        (not (Wr1 =:= 30)) andalso
+                                        (not (Wr2 =:= 29)) andalso
+                                        (not (Wr2 =:= 30)) andalso
+                                        ((not al_truthy(xa_obj_fs_a64_csave_p(Wr1))) orelse maps:is_key(Wr1, SlotM)) andalso
+                                        ((not al_truthy(xa_obj_fs_a64_csave_p(Wr2))) orelse maps:is_key(Wr2, SlotM)));
+                                false -> nil
+                            end
                     end,
                     Ok = case al_truthy(xa_obj_fs_a64_inst_ok_p(Ins)) of
                         true ->
@@ -3287,24 +3297,22 @@ xa_obj_fs_a64_tramp(D, Flbl, Idx, FnLblMap, Need) ->
     Clone0 = xa_be_a64_leaf_clone_try(D, Flbl, Idx),
     ClRes = case (not (Clone0 =:= nil orelse Clone0 =:= [])) of
         true -> al_cons(Clone0, Need);
-        false ->
-            case (not al_truthy(xa_obj_fs_call_sig_ok_p(Params, RetTy))) of
+        false -> case (not al_truthy(xa_obj_fs_call_sig_ok_p(Params, RetTy))) of
+            true -> nil;
+            false -> ReqFx = ((RetTy =:= "i64") orelse (RetTy =:= "int")),
+            Cl = xa_obj_fs_air_closure([al_cons(Flbl, ReqFx)], Idx, FnLblMap, #{}),
+            Rc = case ((RetTy =:= "i64") orelse (RetTy =:= "int")) of
+                true -> [[sbfm, 0, 0, 3, 63], [ret]];
+                false -> case (RetTy =:= "bool") of
+                    true -> [['cmp-i', 0, 7], [cset, 0, "ne"], [ret]];
+                    false -> [[ret]]
+                end
+            end,
+            case (Cl =:= nil orelse Cl =:= []) of
                 true -> nil;
-                false ->
-                    ReqFx = ((RetTy =:= "i64") orelse (RetTy =:= "int")),
-                    Cl = xa_obj_fs_air_closure([al_cons(Flbl, ReqFx)], Idx, FnLblMap, #{}),
-                    Rc = case ((RetTy =:= "i64") orelse (RetTy =:= "int")) of
-                        true -> [[sbfm, 0, 0, 3, 63], [ret]];
-                        false -> case (RetTy =:= "bool") of
-                            true -> [['cmp-i', 0, 7], [cset, 0, "ne"], [ret]];
-                            false -> [[ret]]
-                        end
-                    end,
-                    case (Cl =:= nil orelse Cl =:= []) of
-                        true -> nil;
-                        false -> al_cons(xa_append_fast([['stp-pre', 29, 30, 31, -2], [bl, Flbl], ['ldp-post', 29, 30, 31, 2]], Rc), xa_obj_fs_merge_keys(maps:keys(Cl), Need))
-                    end
+                false -> al_cons(xa_append_fast([['stp-pre', 29, 30, 31, -2], [bl, Flbl], ['ldp-post', 29, 30, 31, 2]], Rc), xa_obj_fs_merge_keys(maps:keys(Cl), Need))
             end
+        end
     end,
     case (ClRes =:= nil orelse ClRes =:= []) of
         true -> error(("--freestanding requires zero-GC pure-scalar exports (failed on " ++ CSym ++ ")"));
@@ -3408,6 +3416,29 @@ xa_obj_fs_a64_tramps_loop(Exps, FnLblMap, Idx, Need, Acc) ->
             xa_obj_fs_a64_tramps_loop(al_cdr(Exps), FnLblMap, Idx, al_cdr(R), al_cons(al_car(R), Acc))
     end.
 
+%% Collect any control/data label referenced in AArch64 freestanding IR that is missing from `def-m`.
+% local
+xa_obj_fs_a64_ext_refs(Insts, DefM, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> Acc;
+        false ->
+            Ins = al_car(Insts),
+            C = xa_obj_fs_a64_ctl_target(Ins),
+            D = xa_obj_fs_a64_data_target(Ins),
+            Lbl = case is_list(C) of
+                true -> C;
+                false -> D
+            end,
+            xa_obj_fs_a64_ext_refs(
+                al_cdr(Insts),
+                DefM,
+                case (is_list(Lbl) andalso al_null(maps:get(Lbl, DefM, nil))) of
+                    true -> al_cons(Lbl, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
 %% Build freestanding zero-GC, zero-libc, `0`-undefined-symbol AArch64 IR payload for `xa-obj-a64-build-bundle`.
 xa_obj_build_a64_freestanding_ir(Lmod1, Cmod0, TopFn, Exps, Exts, Cbs, LibPfx, FnLblMap, UIrs) ->
     _V = xa_obj_fs_validate(Lmod1, Cmod0, TopFn, Exps, Exts, Cbs),
@@ -3416,6 +3447,12 @@ xa_obj_build_a64_freestanding_ir(Lmod1, Cmod0, TopFn, Exps, Exts, Cbs, LibPfx, F
     HelpIr = xa_obj_fs_a64_emit_helpers(UIrs, al_cdr(Tr), nil),
     CodeAll = xa_append_fast(xa_obj_fs_a64_lifecycle(LibPfx), xa_append_fast(al_car(Tr), HelpIr)),
     DataAll = xa_be_a64_x86data_to_a64_loop(xa_obj_fs_data_x64(), nil),
+    DefM = xa_obj_fs_a64_local_defs(DataAll, xa_obj_fs_a64_local_defs(CodeAll, #{})),
+    ExtSyms = xa_obj_fs_a64_ext_refs(CodeAll, DefM, nil),
+    _Z = case (ExtSyms =:= nil orelse ExtSyms =:= []) of
+        true -> true;
+        false -> error(("--freestanding internal error: unresolved AArch64 external symbols: " ++ al_str(ExtSyms)))
+    end,
     Gdefs = xa_append_fast(xa_obj_life_names_opt(LibPfx, nil), xa_obj_export_c_syms(Exps, nil)),
     [CodeAll, DataAll, 0, Gdefs, nil, xa_cmod_xcmdbg(Cmod0)].
 
