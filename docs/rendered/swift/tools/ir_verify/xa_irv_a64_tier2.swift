@@ -2427,7 +2427,12 @@ private func xavT2StepStoreX64(_ ins: Any?, _ idx: Int64, _ mkind: Int64, _ base
             } else if (op == 96 && width == 8 && xavListLen(ins) >= 4 && (fixnump(nth(3, ins))) != nil) {
                 let sk = "f:" + String(nth(3, ins))
                 return td.merging(["m:" + String(lo): ((tmap.index(forKey: sk) != nil) ? tmap[sk] : "inst:" + String(idx))]) { _, new in new }
-            } else if (op == 142 && width == 8 && xavListLen(ins) >= 4 && (fixnump(nth(3, ins))) != nil) {
+            } else if (op == 142 &&
+                width == 8 &&
+                xavListLen(ins) >= 4 &&
+                (fixnump(nth(3, ins))) != nil &&
+                nth(3, ins) >= -2147483648 &&
+                nth(3, ins) <= 2147483647) {
                 return td.merging(["m:" + String(lo): "imm:" + String(nth(3, ins))]) { _, new in new }
             } else {
                 return td

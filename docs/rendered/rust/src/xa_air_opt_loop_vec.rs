@@ -5009,11 +5009,22 @@ pub fn xa_air_opt_lv_try_hdrs(hdrs: Val, fn_: Val, fx: Val, done: Val) -> Val {
     } else {
         let h = head(hdrs);
         let hn = xa_air_blk_name(al_vec_ref(fx[0], h));
+        let bi = fx[1];
         let key = concat("vec:", hn);
-        let lp = (if done.contains_key(key) { None } else { xa_air_opt_loop_rec(h, fx) });
+        let skip = (
+            done.contains_key(key) ||
+            (
+                bi.contains_key(concat(hn, "_lf0")) ||
+                (
+                    bi.contains_key(concat(hn, "_lvd0")) ||
+                    (bi.contains_key(concat(hn, "_lve0")) || bi.contains_key(concat(hn, "_vec0")))
+                )
+            )
+        );
+        let lp = (if al_truthy(&(skip)) { None } else { xa_air_opt_loop_rec(h, fx) });
         let iv = (if lp.is_none() { None } else { xa_air_opt_loop_iv(lp, fx) });
-        if done.contains_key(key) {
-            xa_air_opt_lv_try_hdrs(tail(hdrs), fn_, fx, done)
+        if al_truthy(&(skip)) {
+            xa_air_opt_lv_try_hdrs(tail(hdrs), fn_, fx, map_put(done, key, true))
         } else if (iv.is_none() && (!lp.is_none())) {
             xa_air_opt_lv_try_hdrs(tail(hdrs), fn_, fx, map_put(done, key, true))
         } else if ((!lp.is_none()) && al_eq(lp[4], sym("entry"))) {

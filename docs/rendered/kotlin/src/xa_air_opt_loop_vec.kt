@@ -5378,12 +5378,18 @@ fun xaAirOptLvTryHdrs(hdrs: Any?, fn: Any?, fx: Any?, done: Any?): Any? {
     } else {
         val h = hdrs.first
         val hn = xaAirBlkName(fx[0][h.toInt()])
+        val bi = fx[1]
         val key = "vec:" + hn
-        val lp = if (done.containsKey(key)) null else xaAirOptLoopRec(h, fx)
+        val skip = (done.containsKey(key) ||
+            bi.containsKey(hn + "_lf0") ||
+            bi.containsKey(hn + "_lvd0") ||
+            bi.containsKey(hn + "_lve0") ||
+            bi.containsKey(hn + "_vec0"))
+        val lp = if (skip != null) null else xaAirOptLoopRec(h, fx)
         val iv = if (lp == null) null else xaAirOptLoopIv(lp, fx)
         when {
-            done.containsKey(key) -> {
-                return xaAirOptLvTryHdrs(hdrs.second, fn, fx, done)
+            skip != null -> {
+                return xaAirOptLvTryHdrs(hdrs.second, fn, fx, (done + (key to true)))
             }
             (iv == null && lp != null) -> {
                 return xaAirOptLvTryHdrs(hdrs.second, fn, fx, (done + (key to true)))

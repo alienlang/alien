@@ -2312,7 +2312,9 @@ def xav_t2_step_store_x64(ins, idx: int, mkind: int, base: int, disp: int, width
                                 al_truthy(fixnump(nth(3, ins)))) else (map_put(td, ("m:" + str(lo)), ("imm:" + str(nth(3, ins)))) if (al_equal(op, 142) and
                                 al_num_eq(width, 8) and
                                 (xav_list_len(ins) >= 4) and
-                                al_truthy(fixnump(nth(3, ins)))) else td)))
+                                al_truthy(fixnump(nth(3, ins))) and
+                                (nth(3, ins) >= -2147483648) and
+                                (nth(3, ins) <= 2147483647)) else td)))
                     )(xav_t2_drop_mem_overlap(map_keys(tmap), lo, hi, tmap))
             )(al_wrap((lo + (width if (width > 0) else 8))))
     )(al_wrap((boff + disp))) if al_truthy(fixnump(boff)) else (xav_t2_drop_all_mem(map_keys(tmap), tmap) if ((not al_num_eq(mkind, 7)) and (al_num_eq(base, 4) or al_num_eq(base, 5))) else ((

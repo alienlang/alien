@@ -4610,17 +4610,37 @@ export function xaAirOptLoopTry(kind: unknown, hdrs: unknown, fn: unknown, fx: u
     return null;
   } else {
     const h = head(hdrs);
-    const key = (al_str(kind) + (":" + xaAirBlkName(al_vec_ref(al_vec_ref(fx, 0n), h))));
+    const hn = xaAirBlkName(al_vec_ref(al_vec_ref(fx, 0n), h));
+    const bi = al_vec_ref(fx, 1n);
+    const key = (al_str(kind) + (":" + hn));
     const bce = (al_eq(kind, sym("bce")) || al_eq(kind, sym("mbce")));
+    const skip = (
+      done.has(key)
+        ? true
+        : al_or(
+          (
+            al_truthy(bce)
+              ? (
+                al_bool(bi.has((hn + "_lf0"))) ||
+                (al_bool(bi.has((hn + "_lvd0"))) || al_bool(bi.has((hn + "_lve0"))))
+              )
+              : null
+          ),
+          () => (
+            al_eq(kind, sym("unroll")) &&
+            (al_bool(bi.has((hn + "_lu0"))) || al_bool(bi.has((hn + "_lvd0"))))
+          )
+        )
+    );
     const ls = ((al_vec_ref(fx, 6n)).get(h) ?? null);
-    const lp = (done.has(key) ? null : xaAirOptLoopRecN(h, fx, (al_truthy(bce) ? 128n : 24n)));
+    const lp = (al_truthy(skip) ? null : xaAirOptLoopRecN(h, fx, (al_truthy(bce) ? 128n : 24n)));
     const iv = (
       (lp === null)
         ? null
         : xaAirOptLoopIvX(lp, fx, (al_truthy(bce) ? 2n : (al_eq(kind, sym("lsr")) ? 1n : 0n)))
     );
-    if (done.has(key)) {
-      return xaAirOptLoopTry(kind, tail(hdrs), fn, fx, done);
+    if (al_truthy(skip)) {
+      return xaAirOptLoopTry(kind, tail(hdrs), fn, fx, mapPut(done, key, true));
     } else if ((al_eq(kind, sym("mbce")) && (lp === null) && pairp(tail(ls)) && (xaListLen(ls) <= 4n))) {
       if ((h === 0n)) {
         return [xaAirOptLoopCanonEntry(fn, fx), done, null];

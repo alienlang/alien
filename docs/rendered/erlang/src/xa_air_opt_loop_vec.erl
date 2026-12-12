@@ -5509,8 +5509,14 @@ xa_air_opt_lv_try_hdrs(Hdrs, Fn, Fx, Done) ->
         false ->
             H = al_car(Hdrs),
             Hn = xa_air_blk_name(al_at(al_at(Fx, 0), H)),
+            Bi = al_at(Fx, 1),
             Key = ("vec:" ++ Hn),
-            Lp = case maps:is_key(Key, Done) of
+            Skip = (maps:is_key(Key, Done) orelse
+                maps:is_key((Hn ++ "_lf0"), Bi) orelse
+                maps:is_key((Hn ++ "_lvd0"), Bi) orelse
+                maps:is_key((Hn ++ "_lve0"), Bi) orelse
+                maps:is_key((Hn ++ "_vec0"), Bi)),
+            Lp = case al_truthy(Skip) of
                 true -> nil;
                 false -> xa_air_opt_loop_rec(H, Fx)
             end,
@@ -5518,8 +5524,8 @@ xa_air_opt_lv_try_hdrs(Hdrs, Fn, Fx, Done) ->
                 true -> nil;
                 false -> xa_air_opt_loop_iv(Lp, Fx)
             end,
-            case maps:is_key(Key, Done) of
-                true -> xa_air_opt_lv_try_hdrs(al_cdr(Hdrs), Fn, Fx, Done);
+            case al_truthy(Skip) of
+                true -> xa_air_opt_lv_try_hdrs(al_cdr(Hdrs), Fn, Fx, al_put(Done, Key, true));
                 false -> case ((Iv =:= nil orelse Iv =:= []) andalso (not (Lp =:= nil orelse Lp =:= []))) of
                     true -> xa_air_opt_lv_try_hdrs(al_cdr(Hdrs), Fn, Fx, al_put(Done, Key, true));
                     false -> case ((not (Lp =:= nil orelse Lp =:= [])) andalso (al_at(Lp, 4) =:= entry)) of

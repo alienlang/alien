@@ -3575,7 +3575,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       } else if (al_equal(op, int64_t{142}) &&
         (width == int64_t{8}) &&
         (xav_list_len(ins) >= int64_t{4}) &&
-        al_truthy(fixnump(al_nth(int64_t{3}, ins)))) {
+        al_truthy(fixnump(al_nth(int64_t{3}, ins))) &&
+        (al_nth(int64_t{3}, ins) >= int64_t{-2147483648}) &&
+        (al_nth(int64_t{3}, ins) <= int64_t{2147483647})) {
         return al_put(td, al_cat("m:", al_str(lo)), al_cat("imm:", al_str(al_nth(int64_t{3}, ins))));
       } else {
         return td;

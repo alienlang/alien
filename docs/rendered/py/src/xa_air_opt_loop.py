@@ -3925,17 +3925,37 @@ def xa_air_opt_loop_try(kind, hdrs, fn, fx, done):
         return None
     else:
         h = head(hdrs)
-        key = (str(kind) + (":" + xa_air_blk_name(al_vec_ref(fx[0], h))))
+        hn = xa_air_blk_name(al_vec_ref(fx[0], h))
+        bi = fx[1]
+        key = (str(kind) + (":" + hn))
         bce = (al_eq(kind, sym("bce")) or al_eq(kind, sym("mbce")))
+        skip = (
+            True
+            if (key in done)
+            else al_or(
+                (
+                    (
+                        al_bool(((hn + "_lf0") in bi)) or
+                        (al_bool(((hn + "_lvd0") in bi)) or al_bool(((hn + "_lve0") in bi)))
+                    )
+                    if al_truthy(bce)
+                    else None
+                ),
+                lambda: (
+                    al_eq(kind, sym("unroll")) and
+                    (al_bool(((hn + "_lu0") in bi)) or al_bool(((hn + "_lvd0") in bi)))
+                )
+            )
+        )
         ls = fx[6].get(h)
-        lp = (None if (key in done) else xa_air_opt_loop_rec_n(h, fx, (128 if al_truthy(bce) else 24)))
+        lp = (None if al_truthy(skip) else xa_air_opt_loop_rec_n(h, fx, (128 if al_truthy(bce) else 24)))
         iv = (
             None
             if (lp is None)
             else xa_air_opt_loop_iv_x(lp, fx, (2 if al_truthy(bce) else (1 if al_eq(kind, sym("lsr")) else 0)))
         )
-        if (key in done):
-            return xa_air_opt_loop_try(kind, tail(hdrs), fn, fx, done)
+        if al_truthy(skip):
+            return xa_air_opt_loop_try(kind, tail(hdrs), fn, fx, map_put(done, key, True))
         elif (al_eq(kind, sym("mbce")) and (lp is None) and pairp(tail(ls)) and (xa_list_len(ls) <= 4)):
             if al_num_eq(h, 0):
                 return [xa_air_opt_loop_canon_entry(fn, fx), done, None]

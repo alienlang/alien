@@ -5449,10 +5449,28 @@ xa_air_opt_loop_try(Kind, Hdrs, Fn, Fx, Done) ->
         true -> nil;
         false ->
             H = al_car(Hdrs),
-            Key = (al_str(Kind) ++ (":" ++ xa_air_blk_name(al_at(al_at(Fx, 0), H)))),
+            Hn = xa_air_blk_name(al_at(al_at(Fx, 0), H)),
+            Bi = al_at(Fx, 1),
+            Key = (al_str(Kind) ++ (":" ++ Hn)),
             Bce = ((Kind =:= bce) orelse (Kind =:= mbce)),
+            Skip = case maps:is_key(Key, Done) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case case al_truthy(Bce) of
+                        true ->
+                            (maps:is_key((Hn ++ "_lf0"), Bi) orelse
+                                maps:is_key((Hn ++ "_lvd0"), Bi) orelse
+                                maps:is_key((Hn ++ "_lve0"), Bi));
+                        false -> nil
+                    end of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            ((Kind =:= unroll) andalso
+                                (maps:is_key((Hn ++ "_lu0"), Bi) orelse maps:is_key((Hn ++ "_lvd0"), Bi)))
+                    end
+            end,
             Ls = maps:get(H, al_at(Fx, 6), nil),
-            Lp = case maps:is_key(Key, Done) of
+            Lp = case al_truthy(Skip) of
                 true -> nil;
                 false ->
                     xa_air_opt_loop_rec_n(
@@ -5479,8 +5497,8 @@ xa_air_opt_loop_try(Kind, Hdrs, Fn, Fx, Done) ->
                         end
                     )
             end,
-            case maps:is_key(Key, Done) of
-                true -> xa_air_opt_loop_try(Kind, al_cdr(Hdrs), Fn, Fx, Done);
+            case al_truthy(Skip) of
+                true -> xa_air_opt_loop_try(Kind, al_cdr(Hdrs), Fn, Fx, al_put(Done, Key, true));
                 false -> case ((Kind =:= mbce) andalso
                     (Lp =:= nil orelse Lp =:= []) andalso
                     al_pairp(al_cdr(Ls)) andalso

@@ -4928,11 +4928,22 @@ function xaAirOptLvTryHdrs(hdrs, fn, fx, done) {
   } else {
     const h = head(hdrs);
     const hn = xaAirBlkName(al_vec_ref(al_vec_ref(fx, 0n), h));
+    const bi = al_vec_ref(fx, 1n);
     const key = ("vec:" + hn);
-    const lp = (done.has(key) ? null : xaAirOptLoopRec(h, fx));
+    const skip = (
+      al_bool(done.has(key)) ||
+      (
+        al_bool(bi.has((hn + "_lf0"))) ||
+        (
+          al_bool(bi.has((hn + "_lvd0"))) ||
+          (al_bool(bi.has((hn + "_lve0"))) || al_bool(bi.has((hn + "_vec0"))))
+        )
+      )
+    );
+    const lp = (al_truthy(skip) ? null : xaAirOptLoopRec(h, fx));
     const iv = ((lp === null) ? null : xaAirOptLoopIv(lp, fx));
-    if (done.has(key)) {
-      return xaAirOptLvTryHdrs(tail(hdrs), fn, fx, done);
+    if (al_truthy(skip)) {
+      return xaAirOptLvTryHdrs(tail(hdrs), fn, fx, mapPut(done, key, true));
     } else if (((iv === null) && (!(lp === null)))) {
       return xaAirOptLvTryHdrs(tail(hdrs), fn, fx, mapPut(done, key, true));
     } else if (((!(lp === null)) && al_eq(al_vec_ref(lp, 4n), sym("entry")))) {

@@ -5768,11 +5768,17 @@ func xaAirOptLvTryHdrs(hdrs any, fn any, fx any, done any) any {
 	} else {
 		h := alHead(hdrs)
 		hn := xaAirBlkName(alVecRef(alVecRef(fx, 0), h))
+		bi := alVecRef(fx, 1)
 		key := alCat("vec:", hn)
-		lp := func() any { if alHas(done, key) { return nil }; return xaAirOptLoopRec(h, fx) }()
+		skip := (alHas(done, key) ||
+			alHas(bi, alCat(hn, "_lf0")) ||
+			alHas(bi, alCat(hn, "_lvd0")) ||
+			alHas(bi, alCat(hn, "_lve0")) ||
+			alHas(bi, alCat(hn, "_vec0")))
+		lp := func() any { if alTruthy(skip) { return nil }; return xaAirOptLoopRec(h, fx) }()
 		iv := func() any { if (lp == nil) { return nil }; return xaAirOptLoopIv(lp, fx) }()
-		if alHas(done, key) {
-			return xaAirOptLvTryHdrs(alTail(hdrs), fn, fx, done)
+		if alTruthy(skip) {
+			return xaAirOptLvTryHdrs(alTail(hdrs), fn, fx, alPut(done, key, true))
 		} else if ((iv == nil) && (!(lp == nil))) {
 			return xaAirOptLvTryHdrs(alTail(hdrs), fn, fx, alPut(done, key, true))
 		} else if ((!(lp == nil)) && alEq(alVecRef(lp, 4), alSym("entry"))) {
