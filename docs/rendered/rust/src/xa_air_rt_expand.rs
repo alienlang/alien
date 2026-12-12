@@ -3934,11 +3934,7 @@ fn xa_air_rt_s_try_unroll_2x(i_sym: Val, k: Val, b_form: Val, b_exp: Val, b_atom
             let bot2 = tail(ub);
             let k2 = al_wrap((k * 2));
             let inv1 = string_to_symbol(concat("xa-s-inv-", depth.to_string(), "-0"));
-            let wrap_e = if ((k & al_wrap((k - 1))) == 0) {
-                vec![sym("+"), b_exp, k]
-            } else {
-                vec![sym("+"), i_sym, k]
-            };
+            let wrap_e = vec![sym("+"), i_sym, k];
             let r1_body = tail(tail(head(r1)));
             let tail1 = if al_truthy(&(head(sb))) {
                 vec![sym("if"), vec![sym("<="), i_sym, inv1], cons(sym("progn"), r1_body)]
@@ -4011,8 +4007,7 @@ fn xa_air_rt_s_try_zero_slow_add(x: Val, env: Val, env2: Val, fs: Val, assigned:
                         vec![u2, xa_air_rt_s_join(fs, nth(1, r2)), None, brk]
                     } else {
                         let inv_sym = string_to_symbol(concat("xa-s-inv-", depth.to_string(), "-0"));
-                        let pow2_p = ((k & al_wrap((k - 1))) == 0);
-                        let wrap_e = (if al_truthy(&(pow2_p)) { vec![sym("+"), b_exp, k] } else { vec![sym("+"), i_sym, k] });
+                        let wrap_e = vec![sym("+"), i_sym, k];
                         let exit_chk = vec![
                             sym("if"),
                             vec![sym(">"), i_sym, inv_sym],
