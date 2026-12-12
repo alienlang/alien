@@ -2359,7 +2359,8 @@
   (if (null acc) nil
     (let* ((ins (car acc)) (op (car ins)))
       (cond
-        ((or (fx= op 51) (fx= op 191) (fx= op 5) (fx= op 6) (fx= op 10) (fx= op 22) (fx= op 28))
+        ((or (fx= op 51) (fx= op 191) (fx= op 5) (fx= op 6) (fx= op 10) (fx= op 22) (fx= op 28)
+             (and (or (fx= op 1) (fx= op 4)) (not (fx= (nth 1 ins) idx-r)) (not (fx= (nth 1 ins) cnt))))
          (xa-be-x64-lf-pre-idx-ok-p (cdr acc) cnt idx-r))
         ((and (fx= op 36) (fx= (nth 1 ins) idx-r) (fx= (nth 2 ins) 3) (pairp (cdr acc)))
          (let ((p (car (cdr acc))))
@@ -2465,6 +2466,8 @@
 ;; Match the header load of lane `j` (`0..3`) at the front of `xs`, returning `(list dst base disp ix rest)` or nil.
 (def- xa-be-x64-lf-lane-hdr (xs (j i64) (step i64) cnt idx-r)
   (cond
+    ((and (pairp xs) (or (fx= (car (car xs)) 51) (fx= (car (car xs)) 191)))
+     (xa-be-x64-lf-lane-hdr (cdr xs) j step cnt idx-r))
     ((fx= step 32)
      (if (null xs) nil
        (let ((i0 (car xs)))
