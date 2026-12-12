@@ -2392,30 +2392,33 @@ pub fn xa_be_x64_collect_handler_params(params: Val, loc_map: Val, vmap: Val, fr
     }
 }
 
-/// Emit catch-handler landing-pad prologue: restore callee-saved roots from the counted frame
-/// and receive single- or multi-value caught payloads while clearing the MV marker.
+/// Emit catch-handler landing-pad prologue: restore callee-saved roots, scrub non-payload caller-saved regs
+/// (TC catch pointers and dead thrower regs), and receive caught payloads while clearing the MV marker.
 pub fn xa_be_x64_emit_handler_entry(blk: Val, ctx: Val, st: Val) -> Val {
     let fr = al_at(ctx, 4);
     let loc_map = al_at(ctx, 2);
     let vmap = al_at(ctx, 3);
     let params = xa_air_blk_params(blk);
     let np = xa_list_len(params);
-    let st1 = xa_be_x64_restore_roots_counted(xa_be_x64_fr_saved_roots(fr), 0, st);
+    let st0 = xa_be_x64_restore_roots_counted(xa_be_x64_fr_saved_roots(fr), 0, st);
+    let st1 = xa_be_x64_emit_seq(vec![vec![163, 6, 6], vec![163, 7, 7], vec![163, 9, 9], vec![163, 10, 10]], st0);
     if (np == 0) {
-        xa_be_x64_emit(vec![150, 224, 0], st1)
+        xa_be_x64_emit_seq(vec![vec![163, 1, 1], vec![163, 2, 2], vec![163, 8, 8], vec![150, 224, 0]], st1)
     } else if (np == 1) {
         let p0 = head(params);
         let pname = xa_air_v_param_name(p0);
         let live0 = xa_be_x64_vname_live_p(pname, vmap, xa_be_x64_fr_live_m(fr));
+        let st1b = xa_be_x64_emit_seq(vec![vec![163, 1, 1], vec![163, 2, 2], vec![163, 8, 8]], st1);
         let st2 = if al_truthy(&(live0)) {
-            xa_be_x64_store_gpr(xa_be_x64_vreg_loc(pname, loc_map, vmap, fr), 0, st1)
+            xa_be_x64_store_gpr(xa_be_x64_vreg_loc(pname, loc_map, vmap, fr), 0, st1b)
         } else {
-            st1
+            st1b
         };
         xa_be_x64_emit(vec![150, 224, 0], st2)
     } else {
         let hp = xa_be_x64_collect_handler_params(params, loc_map, vmap, fr, None, None, None);
-        xa_be_x64_emit_mv_gpr_recv_core(nth(0, hp), nth(1, hp), nth(2, hp), fr, None, st1)
+        let st2 = xa_be_x64_emit_mv_gpr_recv_core(nth(0, hp), nth(1, hp), nth(2, hp), fr, None, st1);
+        xa_be_x64_scrub_unused_mv_regs(nth(1, hp), nth(2, hp), 0, st2)
     }
 }
 

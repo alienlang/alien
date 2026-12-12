@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 302 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 303 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -562,6 +562,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
   const auto pos = s.find(pat, static_cast<std::size_t>(start));
   return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
+}
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
 
 /// List of physical register names for target register descriptors and ABI pools.
@@ -6628,6 +6632,44 @@ template <typename A = AlVal>
     return int64_t{0};
   } else {
     return al_fx_div(al_fx_mul(w, int64_t{1024}), al_if((rlen > int64_t{0}), [&]() { return al_fx_add(int64_t{16}, rlen); }, [&]() { return int64_t{16}; }));
+  }
+}
+
+/// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+// !unique: wm: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_wv_depri_pwf(auto vregs, int64_t i, int64_t n, std::vector<int64_t> wm) {
+  if (i >= n) {
+    return wm;
+  } else {
+    const auto vr = al_vec_ref(vregs, i);
+    const auto vid = al_at_c<0>(vr);
+    const auto nm = al_at_c<1>(vr);
+    return xa_air_ra_wv_depri_pwf(
+      vregs,
+      al_fx_add(i, int64_t{1}),
+      n,
+      [&]() -> AlVal {
+        if (al_is_str(nm) &&
+          (al_len(nm) >= int64_t{4}) &&
+          al_string_eq_at(nm, int64_t{0}, "pwf_") &&
+          al_is_int(vid) &&
+          (vid >= int64_t{0}) &&
+          (vid < al_len(wm))) {
+          const auto cur = al_vec_ref(wm, vid);
+          return al_vec_set(wm, vid, [&]() -> AlVal {
+            if (cur > int64_t{8}) {
+              return al_shr(cur, int64_t{3});
+            } else if (cur > int64_t{0}) {
+              return int64_t{1};
+            } else {
+              return int64_t{0};
+            }
+          }());
+        } else {
+          return wm;
+        }
+      }()
+    );
   }
 }
 

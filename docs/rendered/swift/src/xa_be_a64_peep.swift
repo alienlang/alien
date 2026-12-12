@@ -3763,7 +3763,7 @@ func xaBeA64EvCallMatchP(_ ins: Any?, _ m: Any?, _ coldP: Any?, _ fnLblMap: Any?
             nth(1, m) == xaBeA64FnLbl(xaAirVCalleeName(xaAirInstArgs(ins)), fnLblMap))
     } else if op == "call.rt" {
         return (m.0 == "bl" && !(coldP != nil) && nth(1, m) == xaAirVCalleeName(xaAirInstArgs(ins)))
-    } else if op == "call.clo" {
+    } else if (op == "call.clo" || op == "h.mv.call") {
         if m.0 == "blr" {
             return !(coldP != nil)
         } else {
@@ -4467,6 +4467,7 @@ func xaBeA64EvCallOpP(_ op: Any?) -> Any? {
         op == "call.u" ||
         op == "call.rt" ||
         op == "call.clo" ||
+        op == "h.mv.call" ||
         op == "call.ext" ||
         op == "call.ext.raw")
 }
