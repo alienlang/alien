@@ -1289,14 +1289,15 @@
     (xa-gtyp-cont nil env kstk state dyn)
     (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) nil nil) kstk) state dyn)))
 
-;; Types `(catch-return body...)` and `(return-val e)` (`hn`) as `any`: `return-val` unwinds to the dynamically nearest
-;; `catch-return`, even one in a caller, so the value either hands over (the last body form, `e`) escapes into an
-;; unknown result and is checked as an `any` argument (`xa-gtyp-chk-any-args`): a function taking a refined newtype or
-;; trusting a pure callback never leaves through it.
+;; Types `(catch-return body...)` and `(return-val e)` (`hn`): in gradual mode both return `any`, while under
+;; `--strict-types` `return-val` returns bottom `"__err__"` (never returns normally) and `catch-return` returns opaque
+;; `"__unk__"` so a dynamic `return-val` cannot forge a nominal, typed pid, or scalar return. The escaped value is
+;; always checked as an `any` argument (`xa-gtyp-chk-any-args`).
 (def xa-gtyp-eval-escape (hn args env kstk state dyn)
-  (if (null args)
-    (xa-gtyp-cont nil env kstk state dyn)
-    (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) t (vec 12 nil env hn)) kstk) state dyn)))
+  (let ((ret (if (vec-ref state 10) (if (equal hn "return-val") "__err__" "__unk__") nil)))
+    (if (null args)
+      (xa-gtyp-cont ret env kstk state dyn)
+      (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) t (vec 12 ret env hn)) kstk) state dyn))))
 
 ;; `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
 ;; emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
