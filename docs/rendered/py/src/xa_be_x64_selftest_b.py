@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 97 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 98 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3621,4 +3621,20 @@ def xa_be_x64_noop_tmpsave_selftest():
         return True
     else:
         raise RuntimeError("x64 noop-tmpsave selftest failed")
+
+# Verify `xa-be-x64-avx-exit-live` steps to the exact first backedge in a multi-backedge block and fails closed on mismatch.
+def xa_be_x64_avx_exit_live_selftest():
+    rev = [[21], [5, "g", 9], [12, 7, 1], [4, 6, 0], [23, 0, 6], [5, "l", 9], [10, 3, 8000], [11, 3, 8]]
+    l2b = map_put({}, 9, 0)
+    lim = ([1] * 1)
+    el = xa_be_x64_avx_exit_live(rev, 5, 1, [5, "l", 9], l2b, lim, 1)
+    mis = xa_be_x64_avx_exit_live(rev, 1, 1, [5, "l", 9], l2b, lim, 1)
+    neg = xa_be_x64_avx_exit_live(rev, -1, 1, [5, "l", 9], l2b, lim, 1)
+    if ((not al_num_eq((el & 64), 0)) and
+        (not al_num_eq((el & 128), 0)) and
+        al_num_eq(mis, -1) and
+        al_num_eq(neg, -1)):
+        return True
+    else:
+        raise RuntimeError("x64 avx-exit-live selftest failed")
 
