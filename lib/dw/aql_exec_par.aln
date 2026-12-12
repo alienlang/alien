@@ -199,13 +199,30 @@
                                             (res/Ok (ext/dw-ext-left-join-cnt-finalize mltbl lk lmin (ext/dw-ext-left-join-cnt-merge vs span) knm cnm)))))))))))))))
                      (_ (res/Ok nil))))))))))))
 
+  ;; True iff every physical chunk in every stripe stores column `ci` as ChunkStrDict (guards against ChunkStrView
+  ;; produced by join projection while retaining logical DwStrDict schema type!).
+  (def- col-is-strdict-ch-p ((chs (pvec c/DwChunk)) (ci i64) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((match (pvec-ref (c/dwchunk-cols (pvec-ref chs i)) ci) ((c/ChunkStrDict _ _ _) t) (_ nil))
+       (col-is-strdict-ch-p chs ci (fx+ i 1) n))
+      (t nil)))
+
+  (def- col-is-strdict-st-p ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64)) -> bool
+    (cond
+      ((fx>= si ns) t)
+      ((let ((chs (c/dwstripe-chunks (pvec-ref sts si)))) (col-is-strdict-ch-p chs ci 0 (pvec-len chs)))
+       (col-is-strdict-st-p sts ci (fx+ si 1) ns))
+      (t nil)))
+
   (def- par-agg-dict-grp ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (inp p/DwPlan)
                           (tbl c/DwTable) (pred (? p/DwPred)) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))
                           (cnt-only bool) (cs-fcol i64)) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
     (let* ((sc (c/dwtable-schema tbl)) (sts (c/dwtable-stripes tbl))
            (work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0))
            (gcol (pvec-ref gcs 0))
-           (dfcol (if (null pred) -2 (fj/dw-fj-match-dict-pred-col sc sts pred))))
+           (df0 (if (null pred) -2 (fj/dw-fj-match-dict-pred-col sc sts pred)))
+           (dfcol (if (and (fx>= df0 0) (not (col-is-strdict-st-p sts df0 0 (pvec-len sts)))) -1 df0)))
       (pex/dw-par-dict-grp-blks w sc work pred gcol dfcol cnt-only cs-fcol)))
 
   ;; Parallel filtered scan + aggregation on a base DwTable across W workers!
@@ -266,6 +283,7 @@
                 ;; Fast parallel ChunkStrDict DirectArray for BOTH [COUNT(*)] AND [COUNT(*), SUM(f64)]!
                 ((and (fx= (pvec-len gcs) 1) (or cnt-only (fx>= cs-fcol 0))
                       (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (pvec-ref gcs 0))) (s/DwStrDict t) (_ nil))
+                      (col-is-strdict-st-p sts (pvec-ref gcs 0) 0 (pvec-len sts))
                       (col-nonnull-st-p sts (pvec-ref gcs 0) 0 (pvec-len sts))
                       (or cnt-only (col-nonnull-st-p sts cs-fcol 0 (pvec-len sts))))
                  (par-agg-dict-grp nw cfg tables inp tbl pred gcs aggs cnt-only cs-fcol))
@@ -300,7 +318,9 @@
            (bj (if left-only (ext/dw-ext-build-bitset-join mrtbl rk) nil)))
       (cond
         ((and (fx= rtot 0)
-              (or is-inner (match kind (p/JoinSemi t) (_ nil))))
+              (or is-inner (match kind (p/JoinSemi t) (_ nil)))
+              (or (null lpred) (p/dw-pred-total-p lpred))
+              (join-step-ok-p cfg ltot 0 t))
          (res/Ok (c/dw-table-from-stripes (sv/dw-vec-make-join-schema lsc rsc kind) (pvec-empty))))
         ((not (null bj))
          (if (not (join-step-ok-p cfg ltot 0 t)) (res/Ok nil)
@@ -872,10 +892,13 @@
               ;; Fast parallel ChunkStrDict DirectArray for TopN (ClickBench Q11, Q21 -> fixed-block T=1 == T=W!).
               ((and (fx= (pvec-len gcs) 1) cnt-only
                     (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (pvec-ref gcs 0))) (s/DwStrDict t) (_ nil))
+                    (col-is-strdict-st-p (c/dwtable-stripes tbl) (pvec-ref gcs 0) 0 (pvec-len (c/dwtable-stripes tbl)))
                     (col-nonnull-st-p (c/dwtable-stripes tbl) (pvec-ref gcs 0) 0 (pvec-len (c/dwtable-stripes tbl))))
-               (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0))
+               (let* ((sts (c/dwtable-stripes tbl))
+                      (work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0))
                       (gcol (pvec-ref gcs 0))
-                      (dfcol (if (null pred) -2 (fj/dw-fj-match-dict-pred-col sc (c/dwtable-stripes tbl) pred))))
+                      (df0 (if (null pred) -2 (fj/dw-fj-match-dict-pred-col sc sts pred)))
+                      (dfcol (if (and (fx>= df0 0) (not (col-is-strdict-st-p sts df0 0 (pvec-len sts)))) -1 df0)))
                  (match (pex/dw-par-dict-grp-blks w sc work pred gcol dfcol t -1)
                    ((res/Err e) (res/Err e))
                    ((res/Ok rs) (res/Ok (if (null rs) nil (sv/dw-vec-topn-rows rs keys lim off)))))))
@@ -1310,9 +1333,9 @@
                         ((res/Ok chs) (res/Ok (pex/dw-par-chunks->table nw jsc chs)))))))))))
           (_ (res/Ok nil))))))
 
-  ;; True iff pushing a post-join filter into PlanHashJoin(JoinInner, l, r) cannot mask a DwErrStepLimit
-  ;; that the unpushed join would hit in dw.ref_eval: either ltot*rtot <= max-steps, or raw r is unique on rks[0]
-  ;; with ltot <= max-steps (preserving full TPC-H PK pushdown speed!).
+  ;; True iff physical post-join filter pushdown into PlanHashJoin(JoinInner, l, r) (for disjunctive side extraction
+  ;; or direct PlanFilter(PlanHashJoin) ASTs; standard logical pushdown runs once in dw-optimize-plan prior to both
+  ;; dw-ref-eval-plan and dw-par-eval-plan) cannot mask a DwErrStepLimit that dw-ref-eval-plan would hit on the same plan.
   (def- push-join-step-safe-p ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
                                (l p/DwPlan) (r p/DwPlan) (rks (pvec i64))) -> bool !actors
     (match l
@@ -1518,7 +1541,7 @@
                     (cond
                       ((or (not (sj/dw-semi-int-key-p rsc rk)) (null faggs) (and (not (null fpred)) (null post)))
                        (res/Ok (cons nil nil)))
-                      ((fx= rrows 0)
+                      ((and (fx= rrows 0) (or (null lpred) (p/dw-pred-total-p lpred)))
                        (res/Ok (cons t (if (fx= ng 0) (fj/dw-fj1-fin-rows 0 faggs (fj/dw-fj-state-merge nil) jsc rsc (pvec-empty) gcs 0 nil 0 keys lim off) nil))))
                       (t
                        (let* ((d1 (if (fx= ng 1) (fj/dw-fj-join-col-range ltbl mrtbl ln (pvec-ref gcs 0)) nil))
@@ -1569,7 +1592,7 @@
                           (cond
                             ((or (null faggs) (not (fj/dw-fj-mp-aggs-ok-p faggs 0 (pvec-len faggs))) (and (not (null fpred)) (null post)))
                              (res/Ok (cons nil nil)))
-                            ((mp-any-empty-build-p bs)
+                            ((and (mp-any-empty-build-p bs) (or (null lpred) (p/dw-pred-total-p lpred)))
                              (if (fx> ng 0)
                                (res/Ok (cons t nil))
                                (let* ((na (pvec-len faggs))
