@@ -3705,6 +3705,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else {
       return xav_a64_csp_step_mem(st, ins, j, cx);
     }
+  } else if (al_equal(xar_case_k, al_sym("csinc")) || al_equal(xar_case_k, al_sym("csinv"))) {
+    const auto a = xav_a64_csp_gtok(st, xav_i2(ins), false);
+    const auto b = xav_a64_csp_gtok(st, xav_i3(ins), false);
+    if (al_is_pair(b) &&
+      al_eq(al_head(b), al_sym("k")) &&
+      al_truthy(fixnump(al_tail(b))) &&
+      (al_tail(b) >= int64_t{-140737488355328LL}) &&
+      (al_tail(b) < int64_t{140737488355327LL})) {
+      return xav_a64_csp_gset(
+        st,
+        d,
+        xav_a64_csp_csel_tok(
+          a,
+          al_cons(al_sym("k"), al_if(al_eq(op, al_sym("csinc")), [&]() { return al_fx_add(al_tail(b), int64_t{1}); }, [&]() { return (al_tail(b) ^ int64_t{-1}); })),
+          al_at_c<6>(cx)
+        )
+      );
+    } else {
+      return xav_a64_csp_step_mem(st, ins, j, cx);
+    }
   } else if (al_equal(xar_case_k, al_sym("orr-r-lsl")) || al_equal(xar_case_k, al_sym("add-r-lsl")) || al_equal(xar_case_k, al_sym("sub-r-lsl")) || al_equal(xar_case_k, al_sym("eor-r-lsl")) || al_equal(xar_case_k, al_sym("and-r-lsl"))) {
     const auto a = xav_a64_csp_gtok(st, xav_i2(ins), false);
     const auto b = xav_a64_csp_gtok(st, xav_i3(ins), false);

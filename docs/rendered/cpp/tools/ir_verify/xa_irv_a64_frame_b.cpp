@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 152 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7463,6 +7463,63 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Step `csinc`/`csinv` for AArch64 R1-R4 GC-root verification: proves a GC-safe tagged result only when `r2` holds an
+/// exact tracked 48-bit constant whose transformed value (`v2 + 1` or `~v2`) passes `xav-a64-gc-const-tag-p` alongside tagged `r1`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_gc_step_csop(AlSym op, std::vector<AlVal> ins, std::vector<AlVal> st0) {
+  const auto rd = xav_i1(ins);
+  const auto r1 = xav_i2(ins);
+  const auto r2 = xav_i3(ins);
+  if (!(al_truthy(fixnump(rd)) && al_truthy(fixnump(r1)) && al_truthy(fixnump(r2)))) {
+    return st0;
+  } else {
+    const auto cs = al_at_c<9>(st0);
+    const auto v2 = [&]() -> AlVal {
+      if (r2 == int64_t{31}) {
+        return int64_t{0};
+      } else if (al_has(cs, r2)) {
+        return al_get(cs, r2);
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto v2p = [&]() -> AlVal {
+      if (al_truthy(fixnump(v2)) &&
+        (v2 >= int64_t{-140737488355328LL}) &&
+        (v2 < int64_t{140737488355327LL})) {
+        if (al_eq(op, al_sym("csinc"))) {
+          return al_fx_add(v2, int64_t{1});
+        } else {
+          return (v2 ^ int64_t{-1});
+        }
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto r2_tag = al_and(fixnump(v2p), [&]() -> AlVal { return xav_a64_gc_const_tag_p(v2p); });
+    const auto r2_fx = al_and(fixnump(v2p), [&]() -> AlVal { return ((v2p & int64_t{7}) == int64_t{0}); });
+    const auto is_tag = al_and(xav_a64_gc_reg_tag_p(r1, al_at_c<4>(st0)), [&]() -> AlVal { return r2_tag; });
+    const auto is_pf = al_and(xav_a64_gc_reg_pfix_p(r1, al_at_c<14>(st0)), [&]() -> AlVal { return r2_fx; });
+    const auto is_nfx = al_and(
+      is_tag,
+      [&]() -> AlVal {
+        return (xav_a64_gc_reg_nfx_p(r1, al_at_c<5>(st0)) || (!al_truthy(r2_fx)));
+      }
+    );
+    return xav_a64_gc_upd_gpr(
+      st0,
+      rd,
+      al_truthy(is_tag),
+      al_truthy(is_nfx),
+      al_truthy(is_pf),
+      false,
+      nullptr,
+      int64_t{0},
+      int64_t{-2}
+    );
+  }
+}
+
 /// Step constant/move/select/immediate GPR updates for AArch64 R1-R4 value-kind verification.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_gc_step_gpr(std::vector<AlVal> ins, std::vector<AlVal> st0) {
@@ -7649,6 +7706,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{-2}
       );
     }
+  } else if (al_eq(op, al_sym("csinc")) || al_eq(op, al_sym("csinv"))) {
+    return xav_a64_gc_step_csop(op, ins, st0);
   } else if (al_eq(op, al_sym("adr-ldr-x"))) {
     if (al_truthy(fixnump(xav_i1(ins)))) {
       return xav_a64_gc_upd_gpr(
