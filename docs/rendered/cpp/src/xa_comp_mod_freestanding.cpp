@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 186 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 195 fns, 0 structs | 8 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3616,6 +3616,198 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// True when x86-64 MIR opcode `op` is a pure register/ALU op safe to inline across a 1..2-insn jmp trampoline.
+// local
+[[nodiscard]] AlVal xa_fs_x64_tramp_op_p(auto op) {
+  return ((op == int64_t{1}) ||
+    (op == int64_t{4}) ||
+    (op == int64_t{11}) ||
+    (op == int64_t{12}) ||
+    (op == int64_t{14}) ||
+    (op == int64_t{23}) ||
+    (op == int64_t{24}) ||
+    (op == int64_t{25}) ||
+    (op == int64_t{26}) ||
+    (op == int64_t{27}) ||
+    (op == int64_t{31}) ||
+    (op == int64_t{32}) ||
+    (op == int64_t{33}) ||
+    (op == int64_t{163}));
+}
+
+/// True when `l` is a local intra-leaf MIR label (integer or non-entry/non-trap string).
+// local
+[[nodiscard]] AlVal xa_fs_x64_loc_lbl_p(auto l, auto entry) {
+  return (al_is_int(l) ||
+    (al_is_str(l) && (!(al_equal(l, entry))) && (!(al_equal(l, "rt_prim_oob")))));
+}
+
+/// Match 1..2 pure ops followed by `(7|8 L2)` after label `lbl`, returning `(ops-list . L2)` or `nil`.
+// local
+[[nodiscard]] AlVal xa_fs_x64_tramp_body(auto xs, auto lbl, auto entry, auto n, auto acc) {
+  if (al_is_null(xs) || (n > int64_t{2})) {
+    return nullptr;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    if ((n > int64_t{0}) &&
+      ((op == int64_t{7}) || (op == int64_t{8})) &&
+      al_truthy(xa_fs_x64_loc_lbl_p(al_nth(int64_t{1}, ins), entry)) &&
+      (!(al_equal(al_nth(int64_t{1}, ins), lbl)))) {
+      return al_cons(al_reverse(acc), al_nth(int64_t{1}, ins));
+    } else if (al_truthy(xa_fs_x64_tramp_op_p(op))) {
+      return xa_fs_x64_tramp_body(
+        al_tail(xs),
+        lbl,
+        entry,
+        al_fx_add(n, int64_t{1}),
+        al_cons(ins, acc)
+      );
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Collect local labels `L -> (ops . L2)` that are 1..2-instruction unconditional-jump trampolines.
+// local
+[[nodiscard]] AlVal xa_fs_x64_find_tramps(auto xs, auto entry, auto tm) {
+  if (al_is_null(xs)) {
+    return tm;
+  } else {
+    const auto ins = al_head(xs);
+    const auto r1 = al_tail(xs);
+    if ((al_head(ins) == int64_t{0}) &&
+      al_truthy(xa_fs_x64_loc_lbl_p(al_nth(int64_t{1}, ins), entry))) {
+      const auto tb = xa_fs_x64_tramp_body(r1, al_nth(int64_t{1}, ins), entry, int64_t{0}, nullptr);
+      return xa_fs_x64_find_tramps(
+        r1,
+        entry,
+        al_if(al_is_null(tb), [&]() { return tm; }, [&]() { return al_put(tm, al_nth(int64_t{1}, ins), tb); })
+      );
+    } else {
+      return xa_fs_x64_find_tramps(r1, entry, tm);
+    }
+  }
+}
+
+/// Inline 1..2-instruction jmp trampolines at `(7|8 L)` sites so double-jump chains collapse to one jump.
+// local
+[[nodiscard]] AlVal xa_fs_x64_thread_jmps(auto xs, auto tm, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    const auto r1 = al_tail(xs);
+    if (((op == int64_t{7}) || (op == int64_t{8})) && al_has(tm, al_nth(int64_t{1}, ins))) {
+      const auto tb = al_get(tm, al_nth(int64_t{1}, ins));
+      const auto ops = al_head(tb);
+      const auto tgt = al_tail(tb);
+      return xa_fs_x64_thread_jmps(
+        r1,
+        tm,
+        al_cons(al_list(int64_t{7}, tgt), xa_rev_prepend(ops, acc))
+      );
+    } else {
+      return xa_fs_x64_thread_jmps(r1, tm, al_cons(ins, acc));
+    }
+  }
+}
+
+/// Collect loop-latch labels `L_lat -> (cmp-ins cc L_body L_exit)` where `(0 L_lat)` is `(cmp/test); (jcc L_body); (0 L_exit)`.
+// local
+[[nodiscard]] AlVal xa_fs_x64_find_latches(auto xs, auto entry, auto lm) {
+  if (al_is_null(xs)) {
+    return lm;
+  } else {
+    const auto ins = al_head(xs);
+    const auto r1 = al_tail(xs);
+    if ((al_head(ins) == int64_t{0}) &&
+      al_truthy(xa_fs_x64_loc_lbl_p(al_nth(int64_t{1}, ins), entry)) &&
+      al_is_pair(r1) &&
+      al_is_pair(al_tail(r1)) &&
+      al_is_pair(al_tail(al_tail(r1)))) {
+      const auto cins = al_head(r1);
+      const auto cop = al_head(cins);
+      const auto jins = al_head(al_tail(r1));
+      const auto jop = al_head(jins);
+      const auto eins = al_head(al_tail(al_tail(r1)));
+      if (((cop == int64_t{10}) || (cop == int64_t{22}) || (cop == int64_t{28})) &&
+        ((jop == int64_t{5}) || (jop == int64_t{6})) &&
+        al_truthy(xa_be_x64_invertible_cc_p(al_nth(int64_t{1}, jins))) &&
+        al_truthy(xa_fs_x64_loc_lbl_p(al_nth(int64_t{2}, jins), entry)) &&
+        (al_head(eins) == int64_t{0}) &&
+        al_truthy(xa_fs_x64_loc_lbl_p(al_nth(int64_t{1}, eins), entry))) {
+        return xa_fs_x64_find_latches(
+          r1,
+          entry,
+          al_put(lm, al_nth(int64_t{1}, ins), al_list(
+            cins,
+            al_nth(int64_t{1}, jins),
+            al_nth(int64_t{2}, jins),
+            al_nth(int64_t{1}, eins)
+          ))
+        );
+      } else {
+        return xa_fs_x64_find_latches(r1, entry, lm);
+      }
+    } else {
+      return xa_fs_x64_find_latches(r1, entry, lm);
+    }
+  }
+}
+
+/// Return the local label of the first non-alignment instruction in `xs` if it is `(0 L)`, else `nil`.
+// local
+[[nodiscard]] AlVal xa_fs_x64_next_lbl(auto xs, auto entry) {
+  if (al_is_null(xs)) {
+    return nullptr;
+  } else {
+    const auto op = al_head(al_head(xs));
+    if ((op == int64_t{50}) || (op == int64_t{51}) || (op == int64_t{191})) {
+      return xa_fs_x64_next_lbl(al_tail(xs), entry);
+    } else if ((op == int64_t{0}) &&
+      al_truthy(xa_fs_x64_loc_lbl_p(al_nth(int64_t{1}, al_head(xs)), entry))) {
+      return al_nth(int64_t{1}, al_head(xs));
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Invert top-tested loop entry `(7|8 L_lat)` immediately before `[align] (0 L_body)` into `cmp; (5 inv-cc L_exit)` fallthrough.
+// local
+[[nodiscard]] AlVal xa_fs_x64_invert_prehead(auto xs, auto entry, auto lm, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    const auto r1 = al_tail(xs);
+    if (((op == int64_t{7}) || (op == int64_t{8})) && al_has(lm, al_nth(int64_t{1}, ins))) {
+      const auto lat = al_get(lm, al_nth(int64_t{1}, ins));
+      const auto nl = xa_fs_x64_next_lbl(r1, entry);
+      if ((!al_is_null(nl)) && al_equal(nl, al_nth(int64_t{2}, lat))) {
+        return xa_fs_x64_invert_prehead(
+          r1,
+          entry,
+          lm,
+          al_cons(al_list(
+            int64_t{5},
+            xa_be_x64_invert_cc(al_nth(int64_t{1}, lat)),
+            al_nth(int64_t{3}, lat)
+          ), al_cons(al_nth(int64_t{0}, lat), acc))
+        );
+      } else {
+        return xa_fs_x64_invert_prehead(r1, entry, lm, al_cons(ins, acc));
+      }
+    } else {
+      return xa_fs_x64_invert_prehead(r1, entry, lm, al_cons(ins, acc));
+    }
+  }
+}
+
 /// Apply freestanding `-O2` x86-64 MIR cleanup using module-unique `next-lbl`; returns `(cons cleaned-ir next-lbl')`.
 // local
 [[nodiscard]] AlVal xa_fs_x64_o2_clean(auto ir, auto ext_trap_p, auto next_lbl) {
@@ -3643,6 +3835,20 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Run post-strip `-O2` jump-trampoline threading and top-tested loop-preheader inversion on normalized x86-64 MIR.
+// local
+[[nodiscard]] AlVal xa_fs_x64_o2_post_norm(auto ir) {
+  const auto entry = al_if((al_is_pair(ir) && (al_head(al_head(ir)) == int64_t{0})), [&]() { return al_nth(int64_t{1}, al_head(ir)); }, [&]() { return ""; });
+  const auto tm = xa_fs_x64_find_tramps(ir, entry, AlMap{});
+  const auto a = al_if((al_len(tm) == int64_t{0}), [&]() { return ir; }, [&]() { return xa_fs_x64_thread_jmps(ir, tm, nullptr); });
+  const auto lm = xa_fs_x64_find_latches(a, entry, AlMap{});
+  if (al_len(lm) == int64_t{0}) {
+    return a;
+  } else {
+    return xa_fs_x64_invert_prehead(a, entry, lm, nullptr);
+  }
+}
+
 /// Peephole, preserve call-traps under `ext-trap-p`, strip disallowed internal alignments, and relax each x86-64 leaf
 /// independently using module-unique synthetic labels (never colliding across leaves in `--emit-mir`).
 // local
@@ -3655,10 +3861,11 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     const auto ir1 = al_head(cr);
     const auto nl1 = al_tail(cr);
     const auto keep_a16 = al_and(o2_p, [&]() -> AlVal { return (leaf_align >= int64_t{16}); });
-    const auto ir2 = xa_be_x64_peep_keep_call_trap(
+    const auto ir2a = xa_be_x64_peep_keep_call_trap(
       xa_fs_x64_strip_align(xa_norm_insts(ir1), keep_a16, nullptr),
       ext_trap_p
     );
+    const auto ir2 = al_if(al_truthy(o2_p), [&]() { return xa_fs_x64_o2_post_norm(ir2a); }, [&]() { return ir2a; });
     const auto rel = xa_relax_code_chunk(ir2, int64_t{0}, int64_t{0}, nullptr);
     return xa_fs_x64_prep_leaves(
       al_tail(irs),

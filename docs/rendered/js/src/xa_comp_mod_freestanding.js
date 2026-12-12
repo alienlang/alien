@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 186 fns, 0 structs | 8 effectful]
+// [Alien pure view (js) | 195 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3254,6 +3254,186 @@ function xaFsX64LabelFallthroughRets(xs, nextLbl, acc) {
   }
 }
 
+/** True when x86-64 MIR opcode `op` is a pure register/ALU op safe to inline across a 1..2-insn jmp trampoline. */
+// local
+function xaFsX64TrampOpP(op) {
+  return (
+    al_bool((op === 1n)) ||
+    (
+      al_bool((op === 4n)) ||
+      (
+        al_bool((op === 11n)) ||
+        (
+          al_bool((op === 12n)) ||
+          (
+            al_bool((op === 14n)) ||
+            (
+              al_bool((op === 23n)) ||
+              (
+                al_bool((op === 24n)) ||
+                (
+                  al_bool((op === 25n)) ||
+                  (
+                    al_bool((op === 26n)) ||
+                    (
+                      al_bool((op === 27n)) ||
+                      (
+                        al_bool((op === 31n)) ||
+                        (al_bool((op === 32n)) || (al_bool((op === 33n)) || al_bool((op === 163n))))
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when `l` is a local intra-leaf MIR label (integer or non-entry/non-trap string). */
+// local
+function xaFsX64LocLblP(l, entry) {
+  return (
+    numberp(l) ||
+    (stringp(l) && (al_bool((!(al_equal(l, entry)))) && al_bool((!(al_equal(l, "rt_prim_oob"))))))
+  );
+}
+
+/** Match 1..2 pure ops followed by `(7|8 L2)` after label `lbl`, returning `(ops-list . L2)` or `nil`. */
+// local
+function xaFsX64TrampBody(xs, lbl, entry, n, acc) {
+  if (((xs === null) || (n > 2n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((n > 0n) &&
+      ((op === 7n) || (op === 8n)) &&
+      al_truthy(xaFsX64LocLblP(nth(1n, ins), entry)) &&
+      (!(al_equal(nth(1n, ins), lbl))))) {
+      return cons(reverse(acc), nth(1n, ins));
+    } else if (al_truthy(xaFsX64TrampOpP(op))) {
+      return xaFsX64TrampBody(tail(xs), lbl, entry, al_wrap((n + 1n)), cons(ins, acc));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Collect local labels `L -> (ops . L2)` that are 1..2-instruction unconditional-jump trampolines. */
+// local
+function xaFsX64FindTramps(xs, entry, tm) {
+  if ((xs === null)) {
+    return tm;
+  } else {
+    const ins = head(xs);
+    const r1 = tail(xs);
+    if (((head(ins) === 0n) && al_truthy(xaFsX64LocLblP(nth(1n, ins), entry)))) {
+      const tb = xaFsX64TrampBody(r1, nth(1n, ins), entry, 0n, null);
+      return xaFsX64FindTramps(r1, entry, ((tb === null) ? tm : mapPut(tm, nth(1n, ins), tb)));
+    } else {
+      return xaFsX64FindTramps(r1, entry, tm);
+    }
+  }
+}
+
+/** Inline 1..2-instruction jmp trampolines at `(7|8 L)` sites so double-jump chains collapse to one jump. */
+// local
+function xaFsX64ThreadJmps(xs, tm, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if ((((op === 7n) || (op === 8n)) && tm.has(nth(1n, ins)))) {
+      const tb = (tm.get(nth(1n, ins)) ?? null);
+      const ops = head(tb);
+      const tgt = tail(tb);
+      return xaFsX64ThreadJmps(r1, tm, cons([7n, tgt], xaRevPrepend(ops, acc)));
+    } else {
+      return xaFsX64ThreadJmps(r1, tm, cons(ins, acc));
+    }
+  }
+}
+
+/** Collect loop-latch labels `L_lat -> (cmp-ins cc L_body L_exit)` where `(0 L_lat)` is `(cmp/test); (jcc L_body); (0 L_exit)`. */
+// local
+function xaFsX64FindLatches(xs, entry, lm) {
+  if ((xs === null)) {
+    return lm;
+  } else {
+    const ins = head(xs);
+    const r1 = tail(xs);
+    if (((head(ins) === 0n) &&
+      al_truthy(xaFsX64LocLblP(nth(1n, ins), entry)) &&
+      pairp(r1) &&
+      pairp(tail(r1)) &&
+      pairp(tail(tail(r1))))) {
+      const cins = head(r1);
+      const cop = head(cins);
+      const jins = head(tail(r1));
+      const jop = head(jins);
+      const eins = head(tail(tail(r1)));
+      if ((((cop === 10n) || (cop === 22n) || (cop === 28n)) &&
+        ((jop === 5n) || (jop === 6n)) &&
+        al_truthy(xaBeX64InvertibleCcP(nth(1n, jins))) &&
+        al_truthy(xaFsX64LocLblP(nth(2n, jins), entry)) &&
+        (head(eins) === 0n) &&
+        al_truthy(xaFsX64LocLblP(nth(1n, eins), entry)))) {
+        return xaFsX64FindLatches(r1, entry, mapPut(lm, nth(1n, ins), [cins, nth(1n, jins), nth(2n, jins), nth(1n, eins)]));
+      } else {
+        return xaFsX64FindLatches(r1, entry, lm);
+      }
+    } else {
+      return xaFsX64FindLatches(r1, entry, lm);
+    }
+  }
+}
+
+/** Return the local label of the first non-alignment instruction in `xs` if it is `(0 L)`, else `nil`. */
+// local
+function xaFsX64NextLbl(xs, entry) {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const op = head(head(xs));
+    if (((op === 50n) || (op === 51n) || (op === 191n))) {
+      return xaFsX64NextLbl(tail(xs), entry);
+    } else if (((op === 0n) && al_truthy(xaFsX64LocLblP(nth(1n, head(xs)), entry)))) {
+      return nth(1n, head(xs));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Invert top-tested loop entry `(7|8 L_lat)` immediately before `[align] (0 L_body)` into `cmp; (5 inv-cc L_exit)` fallthrough. */
+// local
+function xaFsX64InvertPrehead(xs, entry, lm, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if ((((op === 7n) || (op === 8n)) && lm.has(nth(1n, ins)))) {
+      const lat = (lm.get(nth(1n, ins)) ?? null);
+      const nl = xaFsX64NextLbl(r1, entry);
+      if (((!(nl === null)) && al_equal(nl, nth(2n, lat)))) {
+        return xaFsX64InvertPrehead(r1, entry, lm, cons([5n, xaBeX64InvertCc(nth(1n, lat)), nth(3n, lat)], cons(nth(0n, lat), acc)));
+      } else {
+        return xaFsX64InvertPrehead(r1, entry, lm, cons(ins, acc));
+      }
+    } else {
+      return xaFsX64InvertPrehead(r1, entry, lm, cons(ins, acc));
+    }
+  }
+}
+
 /** Apply freestanding `-O2` x86-64 MIR cleanup using module-unique `next-lbl`; returns `(cons cleaned-ir next-lbl')`. */
 // local
 function xaFsX64O2Clean(ir, extTrapP, nextLbl) {
@@ -3281,6 +3461,20 @@ function xaFsX64O2Clean(ir, extTrapP, nextLbl) {
   }
 }
 
+/** Run post-strip `-O2` jump-trampoline threading and top-tested loop-preheader inversion on normalized x86-64 MIR. */
+// local
+function xaFsX64O2PostNorm(ir) {
+  const entry = ((pairp(ir) && (head(head(ir)) === 0n)) ? nth(1n, head(ir)) : "");
+  const tm = xaFsX64FindTramps(ir, entry, new Map());
+  const a = ((al_len(tm) === 0n) ? ir : xaFsX64ThreadJmps(ir, tm, null));
+  const lm = xaFsX64FindLatches(a, entry, new Map());
+  if ((al_len(lm) === 0n)) {
+    return a;
+  } else {
+    return xaFsX64InvertPrehead(a, entry, lm, null);
+  }
+}
+
 /**
  * Peephole, preserve call-traps under `ext-trap-p`, strip disallowed internal alignments, and relax each x86-64 leaf
  * independently using module-unique synthetic labels (never colliding across leaves in `--emit-mir`).
@@ -3299,7 +3493,8 @@ function xaFsX64PrepLeaves(irs, cmod, o2P, extTrapP, leafAlign, nextLbl, acc) {
     const ir1 = head(cr);
     const nl1 = tail(cr);
     const keepA16 = (al_truthy(o2P) ? al_bool((leafAlign >= 16n)) : null);
-    const ir2 = xaBeX64PeepKeepCallTrap(xaFsX64StripAlign(xaNormInsts(ir1), keepA16, null), extTrapP);
+    const ir2a = xaBeX64PeepKeepCallTrap(xaFsX64StripAlign(xaNormInsts(ir1), keepA16, null), extTrapP);
+    const ir2 = (al_truthy(o2P) ? xaFsX64O2PostNorm(ir2a) : ir2a);
     const rel = xaRelaxCodeChunk(ir2, 0n, 0n, null);
     return xaFsX64PrepLeaves(tail(irs), cmod, o2P, extTrapP, leafAlign, nl1, cons(cons(nth(0n, rel), nth(2n, rel)), acc));
   }
