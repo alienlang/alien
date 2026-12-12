@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 259 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 306 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -328,8 +328,29 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 [[nodiscard]] AlVal xa_simd_p5_bcast_r8(auto acc, auto li);
 [[nodiscard]] AlVal xa_simd_p5_bcast_s8(auto acc, auto li);
 [[nodiscard]] AlVal xa_simd_p5_ld_r1(auto acc, auto li);
+[[nodiscard]] AlVal xa_simd_cc16_ld(auto acc);
+[[nodiscard]] AlVal xa_simd_cc16_fin(auto acc, auto ks);
+[[nodiscard]] AlVal xa_simd_g1_init(auto acc, auto cslot, auto off);
+[[nodiscard]] AlVal xa_simd_g1_dround(auto acc, auto off);
+[[nodiscard]] AlVal xa_simd_g1_fin(auto acc, auto cslot, auto off);
+[[nodiscard]] AlVal xa_simd_merge2(auto acc, auto r, auto v);
 [[nodiscard]] AlVal xa_simd_ifma_bcast_lp(auto acc, auto base, auto li);
+[[nodiscard]] AlVal xa_simd_cc16_mid(auto acc);
+[[nodiscard]] AlVal xa_simd_cc16_otk(auto acc, auto base, auto disp);
+[[nodiscard]] AlVal xa_simd_cc16_aadio(auto acc, auto p);
+[[nodiscard]] AlVal xa_simd_cc16_io(auto acc);
+[[nodiscard]] AlVal xa_simd_cc16_ifma_b0(auto acc, auto p, auto ks);
+[[nodiscard]] AlVal xa_simd_cc16_more(auto acc, auto lbl);
+[[nodiscard]] AlVal xa_simd_ks_tail(auto acc, auto p, auto rem, auto ks, auto done);
 [[nodiscard]] AlVal xa_simd_push_n(auto acc, auto xs, auto n);
+[[nodiscard]] AlVal xa_simd_vx(auto acc, auto l, auto pp, auto mm, auto w, auto v, auto opc, auto reg, auto rm, auto imm);
+[[nodiscard]] AlVal xa_simd_vxm(auto acc, auto l, auto pp, auto mm, auto w, auto v, auto opc, auto reg, auto base, auto disp, auto imm);
+[[nodiscard]] AlVal xa_simd_vy_ld(auto acc, auto y, auto base, auto disp);
+[[nodiscard]] AlVal xa_simd_vy_st(auto acc, auto base, auto disp, auto y);
+[[nodiscard]] AlVal xa_simd_vy_xor(auto acc, auto dst, auto a, auto b);
+[[nodiscard]] AlVal xa_simd_vy_addq(auto acc, auto dst, auto a, auto b);
+[[nodiscard]] AlVal xa_simd_vy_srlq(auto acc, auto dst, auto src, auto imm);
+[[nodiscard]] AlVal xa_simd_vy_wipe(auto acc, auto off, auto n);
 
 // local
 [[nodiscard]] AlVal xa_simd_bytes_loop(auto bs, auto acc) {
@@ -2615,6 +2636,32 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 /// Load 16 blocks from zmm16..22, run 10 double rounds, output, step zmm19..22 += zmm23.
 // local
 [[nodiscard]] AlVal xa_simd_cc16_batch(auto acc, auto p, auto ks) {
+  const auto a4 = xa_simd_cc16_dround(
+    xa_asm(
+      xa_simd_stq(
+        xa_asm(xa_simd_cc16_ld(acc), mov_ri(int64_t{0}, int64_t{10})),
+        int64_t{4},
+        int64_t{1088},
+        int64_t{0}
+      ),
+      label(al_cat(p, "_r"))
+    )
+  );
+  const auto a5 = xa_simd_stq(
+    xa_asm(
+      xa_simd_ldq(a4, int64_t{0}, int64_t{4}, int64_t{1088}),
+      sub_ri(int64_t{0}, int64_t{1})
+    ),
+    int64_t{4},
+    int64_t{1088},
+    int64_t{0}
+  );
+  return xa_simd_cc16_fin(xa_asm(a5, jcc("ne", al_cat(p, "_r"))), ks);
+}
+
+/// Load the 16 horizontal blocks zmm0..15 from rows zmm16..22 (zmm27 = 0).
+// local
+[[nodiscard]] AlVal xa_simd_cc16_ld(auto acc) {
   const auto a0 = xa_simd_zxor(
     xa_simd_zxor(
       xa_simd_zxor(
@@ -2668,7 +2715,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{21},
     int64_t{27}
   );
-  const auto a3 = xa_simd_zxor(
+  return xa_simd_zxor(
     xa_simd_zxor(
       xa_simd_zxor(
         xa_simd_zxor(a2, int64_t{12}, int64_t{16}, int64_t{27}),
@@ -2684,30 +2731,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{22},
     int64_t{27}
   );
-  const auto a4 = xa_simd_cc16_dround(
-    xa_asm(
-      xa_simd_stq(
-        xa_asm(a3, mov_ri(int64_t{0}, int64_t{10})),
-        int64_t{4},
-        int64_t{1088},
-        int64_t{0}
-      ),
-      label(al_cat(p, "_r"))
-    )
-  );
-  const auto a5 = xa_simd_stq(
-    xa_asm(
-      xa_simd_ldq(a4, int64_t{0}, int64_t{4}, int64_t{1088}),
-      sub_ri(int64_t{0}, int64_t{1})
-    ),
-    int64_t{4},
-    int64_t{1088},
-    int64_t{0}
-  );
-  const auto a6 = xa_asm(a5, jcc("ne", al_cat(p, "_r")));
+}
+
+/// Output the 16 blocks (per `ks`) and step the row-3 counters zmm19..22 by 16.
+// local
+[[nodiscard]] AlVal xa_simd_cc16_fin(auto acc, auto ks) {
   const auto a8 = xa_simd_cc16_out(
     xa_simd_cc16_out(
-      xa_simd_cc16_out(xa_simd_cc16_out(a6, int64_t{0}, ks), int64_t{1}, ks),
+      xa_simd_cc16_out(xa_simd_cc16_out(acc, int64_t{0}, ks), int64_t{1}, ks),
       int64_t{2},
       ks
     ),
@@ -2729,6 +2760,1201 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{22},
     int64_t{22},
     int64_t{23}
+  );
+}
+
+/// Horizontal 16-block batch (label prefix `p`) stitched 1:1 with the GPR block-0 double rounds (block 0 at
+/// [rsp + 1104..1135]), then the output per `ks` (XOR [rsi] -> [rdi] from the reloaded ctx pointers when nil).
+// local
+[[nodiscard]] AlVal xa_simd_cc16_batch_g1(auto acc, auto p, auto ks) {
+  const auto a0 = xa_asm(
+    xa_simd_g1_init(xa_simd_cc16_ld(acc), int64_t{1056}, int64_t{1104}),
+    label(al_cat(p, "_r"))
+  );
+  const auto a1 = xa_simd_merge2(
+    a0,
+    al_reverse(xa_simd_g1_dround(nullptr, int64_t{1104})),
+    al_reverse(xa_simd_cc16_dround(nullptr))
+  );
+  const auto a2 = xa_simd_g1_fin(
+    xa_asm(
+      xa_simd_gm(
+        a1,
+        sexp(int64_t{131}),
+        int64_t{5},
+        int64_t{4},
+        int64_t{1152},
+        sexp(int64_t{1})
+      ),
+      jcc("ne", al_cat(p, "_r"))
+    ),
+    int64_t{1056},
+    int64_t{1104}
+  );
+  return xa_simd_cc16_fin(
+    [&]() -> AlVal {
+      if (al_truthy(ks)) {
+        return a2;
+      } else {
+        return xa_asm(
+          a2,
+          mov_rm(int64_t{6}, int64_t{7}, int64_t{32}),
+          mov_rm(int64_t{7}, int64_t{7}, int64_t{48})
+        );
+      }
+    }(),
+    ks
+  );
+}
+
+/// Poly1305 key from block 0 at [rsp + 1104], then the AAD pass (label prefix `p`) with rsi/rdi saved around it and
+/// rcx back at the ciphertext base (H_aad left in r14/rbx/rbp).
+// local
+[[nodiscard]] AlVal xa_simd_cc16_otk_aad(auto acc, auto p) {
+  const auto a1 = xa_asm(
+    xa_simd_stq(
+      xa_simd_stq(
+        xa_simd_cc16_otk(acc, int64_t{4}, int64_t{1104}),
+        int64_t{4},
+        int64_t{1104},
+        int64_t{6}
+      ),
+      int64_t{4},
+      int64_t{1112},
+      int64_t{7}
+    ),
+    mov_rm(int64_t{0}, int64_t{4}, int64_t{1056}),
+    mov_rm(int64_t{1}, int64_t{0}, int64_t{16}),
+    mov_rm(int64_t{6}, int64_t{0}, int64_t{24})
+  );
+  return xa_asm(
+    xa_simd_poly_buf(a1, p),
+    mov_rm(int64_t{6}, int64_t{4}, int64_t{1104}),
+    mov_rm(int64_t{7}, int64_t{4}, int64_t{1112}),
+    mov_rm(int64_t{1}, int64_t{4}, int64_t{1096})
+  );
+}
+
+/// One ChaCha20 step `x += y; z ^= x; z <<<= n` for each quarter round (a b c d GPRs) in `qs`, with x, y, z the words at
+/// positions i, j, k (64-bit add/xor; the 32-bit rotate zero-extends, so only the low 32 bits of a word matter).
+// local
+[[nodiscard]] AlVal xa_simd_g1_step(auto acc, auto qs, auto i, auto j, auto k, auto n) {
+  if (al_is_null(qs)) {
+    return acc;
+  } else {
+    const auto x = al_nth(i, al_head(qs));
+    const auto y = al_nth(j, al_head(qs));
+    const auto z = al_nth(k, al_head(qs));
+    return xa_simd_g1_step(
+      xa_asm(acc, add_rr(x, y), xor_rr(z, x), ror_ri32(z, (int64_t{32} - n))),
+      al_tail(qs),
+      i,
+      j,
+      k,
+      n
+    );
+  }
+}
+
+/// The 4 steps of the quarter rounds `qs`, interleaved step by step.
+// local
+[[nodiscard]] AlVal xa_simd_g1_qr(auto acc, auto qs) {
+  return xa_simd_g1_step(
+    xa_simd_g1_step(
+      xa_simd_g1_step(
+        xa_simd_g1_step(acc, qs, int64_t{0}, int64_t{1}, int64_t{3}, int64_t{16}),
+        qs,
+        int64_t{2},
+        int64_t{3},
+        int64_t{1},
+        int64_t{12}
+      ),
+      qs,
+      int64_t{0},
+      int64_t{1},
+      int64_t{3},
+      int64_t{8}
+    ),
+    qs,
+    int64_t{2},
+    int64_t{3},
+    int64_t{1},
+    int64_t{7}
+  );
+}
+
+/// GPR ChaCha20 block 0 of (key = [[ctx]] 32 B, nonce = [[ctx + 8]] 12 B), ctx at [rsp + cslot]: x0..x9 and x12..x15
+/// are pinned to the 14 GPRs below and x10/x11 share r11, swapping through [rsp + off + 32/40], so 4 independent
+/// quarter-round chains run with 1-cycle rotates (a 1-block SIMD layout is latency-bound behind its row shuffles).
+/// Prologue: saves r12, r13, r15 at [rsp + off + 56..79], round counter 10 at [rsp + off + 48], loads the state.
+// local
+[[nodiscard]] AlVal xa_simd_g1_init(auto acc, auto cslot, auto off) {
+  return xa_asm(
+    acc,
+    mov_mr(int64_t{4}, (off + int64_t{56}), int64_t{12}),
+    mov_mr(int64_t{4}, (off + int64_t{64}), int64_t{13}),
+    mov_mr(int64_t{4}, (off + int64_t{72}), int64_t{15}),
+    mov_ri(int64_t{0}, int64_t{10}),
+    mov_mr(int64_t{4}, (off + int64_t{48}), int64_t{0}),
+    mov_rm(int64_t{12}, int64_t{4}, cslot),
+    mov_rm(int64_t{13}, int64_t{12}, int64_t{8}),
+    mov_rm(int64_t{12}, int64_t{12}, int64_t{0}),
+    mov_rm32(int64_t{5}, int64_t{12}, int64_t{0}),
+    mov_rm32(int64_t{6}, int64_t{12}, int64_t{4}),
+    mov_rm32(int64_t{7}, int64_t{12}, int64_t{8}),
+    mov_rm32(int64_t{8}, int64_t{12}, int64_t{12}),
+    mov_rm32(int64_t{9}, int64_t{12}, int64_t{16}),
+    mov_rm32(int64_t{10}, int64_t{12}, int64_t{20}),
+    mov_rm32(int64_t{11}, int64_t{12}, int64_t{24}),
+    mov_rm32(int64_t{0}, int64_t{12}, int64_t{28}),
+    mov_mr(int64_t{4}, (off + int64_t{40}), int64_t{0}),
+    mov_rm32(int64_t{15}, int64_t{13}, int64_t{8}),
+    mov_rm32(int64_t{14}, int64_t{13}, int64_t{4}),
+    mov_rm32(int64_t{13}, int64_t{13}, int64_t{0}),
+    xor_rr32(int64_t{12}, int64_t{12}),
+    mov_ri(int64_t{0}, int64_t{1634760805}),
+    mov_ri(int64_t{1}, int64_t{857760878}),
+    mov_ri(int64_t{2}, int64_t{2036477234}),
+    mov_ri(int64_t{3}, int64_t{1797285236})
+  );
+}
+
+/// One GPR double round (column quarter rounds, x10 -> x11 swap, diagonal quarter rounds, x11 -> x10 swap).
+// local
+[[nodiscard]] AlVal xa_simd_g1_dround(auto acc, auto off) {
+  const auto a1 = xa_asm(
+    xa_simd_g1_qr(
+      acc,
+      sexp(
+        sexp(int64_t{0}, int64_t{5}, int64_t{9}, int64_t{12}),
+        sexp(int64_t{1}, int64_t{6}, int64_t{10}, int64_t{13}),
+        sexp(int64_t{2}, int64_t{7}, int64_t{11}, int64_t{14})
+      )
+    ),
+    mov_mr(int64_t{4}, (off + int64_t{32}), int64_t{11}),
+    mov_rm(int64_t{11}, int64_t{4}, (off + int64_t{40}))
+  );
+  const auto a2 = xa_simd_g1_qr(
+    xa_simd_g1_qr(a1, sexp(sexp(int64_t{3}, int64_t{8}, int64_t{11}, int64_t{15}))),
+    sexp(
+      sexp(int64_t{1}, int64_t{7}, int64_t{11}, int64_t{12}),
+      sexp(int64_t{2}, int64_t{8}, int64_t{9}, int64_t{13}),
+      sexp(int64_t{3}, int64_t{5}, int64_t{10}, int64_t{14})
+    )
+  );
+  return xa_simd_g1_qr(
+    xa_asm(
+      a2,
+      mov_mr(int64_t{4}, (off + int64_t{40}), int64_t{11}),
+      mov_rm(int64_t{11}, int64_t{4}, (off + int64_t{32}))
+    ),
+    sexp(sexp(int64_t{0}, int64_t{6}, int64_t{11}, int64_t{15}))
+  );
+}
+
+/// Epilogue: feed-forward words 0..7 and store them (the Poly1305 one-time key r || s) at [rsp + off .. off + 31],
+/// scrub the other GPRs, restore r12, r13, r15 and reload rdi = ctx.
+// local
+[[nodiscard]] AlVal xa_simd_g1_fin(auto acc, auto cslot, auto off) {
+  return xa_asm(
+    acc,
+    add_ri(int64_t{0}, int64_t{1634760805}),
+    add_ri(int64_t{1}, int64_t{857760878}),
+    add_ri(int64_t{2}, int64_t{2036477234}),
+    add_ri(int64_t{3}, int64_t{1797285236}),
+    mov_rm(int64_t{9}, int64_t{4}, cslot),
+    mov_rm(int64_t{9}, int64_t{9}, int64_t{0}),
+    mov_rm32(int64_t{10}, int64_t{9}, int64_t{0}),
+    add_rr(int64_t{5}, int64_t{10}),
+    mov_rm32(int64_t{10}, int64_t{9}, int64_t{4}),
+    add_rr(int64_t{6}, int64_t{10}),
+    mov_rm32(int64_t{10}, int64_t{9}, int64_t{8}),
+    add_rr(int64_t{7}, int64_t{10}),
+    mov_rm32(int64_t{10}, int64_t{9}, int64_t{12}),
+    add_rr(int64_t{8}, int64_t{10}),
+    mov_mr32(int64_t{4}, off, int64_t{0}),
+    mov_mr32(int64_t{4}, (off + int64_t{4}), int64_t{1}),
+    mov_mr32(int64_t{4}, (off + int64_t{8}), int64_t{2}),
+    mov_mr32(int64_t{4}, (off + int64_t{12}), int64_t{3}),
+    mov_mr32(int64_t{4}, (off + int64_t{16}), int64_t{5}),
+    mov_mr32(int64_t{4}, (off + int64_t{20}), int64_t{6}),
+    mov_mr32(int64_t{4}, (off + int64_t{24}), int64_t{7}),
+    mov_mr32(int64_t{4}, (off + int64_t{28}), int64_t{8}),
+    xor_rr(int64_t{0}, int64_t{0}),
+    xor_rr(int64_t{1}, int64_t{1}),
+    xor_rr(int64_t{2}, int64_t{2}),
+    xor_rr(int64_t{3}, int64_t{3}),
+    xor_rr(int64_t{5}, int64_t{5}),
+    xor_rr(int64_t{6}, int64_t{6}),
+    xor_rr(int64_t{8}, int64_t{8}),
+    xor_rr(int64_t{9}, int64_t{9}),
+    xor_rr(int64_t{10}, int64_t{10}),
+    xor_rr(int64_t{11}, int64_t{11}),
+    xor_rr(int64_t{14}, int64_t{14}),
+    mov_rm(int64_t{12}, int64_t{4}, (off + int64_t{56})),
+    mov_rm(int64_t{13}, int64_t{4}, (off + int64_t{64})),
+    mov_rm(int64_t{15}, int64_t{4}, (off + int64_t{72})),
+    mov_rm(int64_t{7}, int64_t{4}, cslot)
+  );
+}
+
+/// Alternate the instruction lists `r` and `v` one by one onto `acc` (stitching independent GPR and ZMM chains).
+// local
+[[nodiscard]] AlVal xa_simd_merge2(auto acc, auto r, auto v) {
+  if (al_is_null(r) && al_is_null(v)) {
+    return acc;
+  } else if (al_is_null(r)) {
+    return xa_simd_merge2(al_cons(al_head(v), acc), r, al_tail(v));
+  } else if (al_is_null(v)) {
+    return xa_simd_merge2(al_cons(al_head(r), acc), al_tail(r), v);
+  } else {
+    return xa_simd_merge2(al_cons(al_head(v), al_cons(al_head(r), acc)), al_tail(r), al_tail(v));
+  }
+}
+
+/// AVX2 leaf, 449..511 bytes or any open above 448 bytes (.Lcc_mb): the keystream batch (blocks 1..8 at
+/// [rsp + 384..895]) stitched with the GPR block 0, whose key is taken before the keystream store overwrites
+/// [rsp + 384], then the AAD and the payload (.Lcc_tgo).
+// local
+[[nodiscard]] AlVal xa_simd_cc8_mid(auto acc) {
+  const auto a0 = xa_asm(
+    xa_simd_g1_init(
+      xa_aead_cc8_ld(xa_asm(acc, label(".Lcc_mb"))),
+      int64_t{912},
+      int64_t{384}
+    ),
+    label(".Lcc_mb_r")
+  );
+  const auto a1 = xa_simd_merge2(
+    a0,
+    al_reverse(xa_simd_g1_dround(nullptr, int64_t{384})),
+    al_reverse(xa_aead_cc8_dround(nullptr, nullptr, nullptr))
+  );
+  const auto a2 = xa_simd_g1_fin(
+    xa_asm(
+      xa_simd_gm(
+        a1,
+        sexp(int64_t{131}),
+        int64_t{5},
+        int64_t{4},
+        int64_t{432},
+        sexp(int64_t{1})
+      ),
+      jcc("ne", ".Lcc_mb_r")
+    ),
+    int64_t{912},
+    int64_t{384}
+  );
+  return xa_asm(
+    xa_aead_cc8_aad(
+      xa_aead_cc8_fin(xa_aead_cc8_poly_key(a2, int64_t{384}), true),
+      ".Lcc_maad"
+    ),
+    jmp(".Lcc_tgo")
+  );
+}
+
+/// XOR 16 x 32 bytes at [rsi] with the keystream at [rsp + 384..895] into [rdi] through ymm0 (in == out safe).
+// local
+[[nodiscard]] AlVal xa_simd_ks_yxor(auto acc, auto i) {
+  if (i > int64_t{15}) {
+    return acc;
+  } else {
+    const auto o = (int64_t{32} * i);
+    return xa_simd_ks_yxor(
+      xa_aead_yst(
+        xa_aead_ypxor_m(
+          xa_aead_yld(acc, int64_t{0}, int64_t{6}, o),
+          int64_t{0},
+          int64_t{0},
+          int64_t{4},
+          (int64_t{384} + o)
+        ),
+        int64_t{7},
+        o,
+        int64_t{0}
+      ),
+      (i + int64_t{1})
+    );
+  }
+}
+
+/// VEX ymm ops for the 4-way Poly1305 below (VEX only: the AVX2 leaf also runs on hosts without AVX-512).
+// local
+[[nodiscard]] AlVal xa_simd_vy_mulqm(auto acc, auto dst, auto a, auto base, auto disp) {
+  return xa_simd_vxm(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    a,
+    int64_t{244},
+    dst,
+    base,
+    disp,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_and(auto acc, auto dst, auto a, auto b) {
+  return xa_simd_vx(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    a,
+    int64_t{219},
+    dst,
+    b,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_or(auto acc, auto dst, auto a, auto b) {
+  return xa_simd_vx(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    a,
+    int64_t{235},
+    dst,
+    b,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_orm(auto acc, auto dst, auto a, auto base, auto disp) {
+  return xa_simd_vxm(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    a,
+    int64_t{235},
+    dst,
+    base,
+    disp,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_sllq(auto acc, auto dst, auto src, auto imm) {
+  return xa_simd_vx(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    dst,
+    int64_t{115},
+    int64_t{6},
+    src,
+    imm
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_unpck(auto acc, auto dst, auto a, auto b, auto hi) {
+  return xa_simd_vx(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    a,
+    (al_truthy(hi) ? int64_t{109} : int64_t{108}),
+    dst,
+    b,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_blendm(auto acc, auto dst, auto a, auto base, auto disp, auto imm) {
+  return xa_simd_vxm(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{3},
+    int64_t{0},
+    a,
+    int64_t{2},
+    dst,
+    base,
+    disp,
+    imm
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_bcastq(auto acc, auto y, auto base, auto disp) {
+  return xa_simd_vxm(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{2},
+    int64_t{0},
+    int64_t{0},
+    int64_t{89},
+    y,
+    base,
+    disp,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vx_addq(auto acc, auto dst, auto a, auto b) {
+  return xa_simd_vx(
+    acc,
+    int64_t{0},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    a,
+    int64_t{212},
+    dst,
+    b,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vx_movq_xr(auto acc, auto x, auto gpr) {
+  return xa_simd_vx(
+    acc,
+    int64_t{0},
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    int64_t{110},
+    x,
+    gpr,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vx_movq_rx(auto acc, auto gpr, auto x) {
+  return xa_simd_vx(
+    acc,
+    int64_t{0},
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    int64_t{126},
+    x,
+    gpr,
+    int64_t{-1}
+  );
+}
+
+/// d[k] = sum over i of H[i] * (R[k - i] or 5 R[k - i + 5]) from [rsp + roff] / [rsp + soff].
+// local
+[[nodiscard]] AlVal xa_simd_p4_dot(auto acc, auto k, auto roff, auto soff, auto i) {
+  if (i > int64_t{4}) {
+    return acc;
+  } else {
+    const auto j = (k - i);
+    const auto m = al_if((j < int64_t{0}), [&]() { return (soff + (int64_t{32} * (j + int64_t{4}))); }, [&]() { return (roff + (int64_t{32} * j)); });
+    return xa_simd_p4_dot(
+      [&]() -> AlVal {
+        if (i == int64_t{0}) {
+          return xa_simd_vy_mulqm(acc, (int64_t{5} + k), int64_t{0}, int64_t{4}, m);
+        } else {
+          return xa_simd_vy_addq(
+            xa_simd_vy_mulqm(acc, int64_t{10}, i, int64_t{4}, m),
+            (int64_t{5} + k),
+            (int64_t{5} + k),
+            int64_t{10}
+          );
+        }
+      }(),
+      k,
+      roff,
+      soff,
+      (i + int64_t{1})
+    );
+  }
+}
+
+/// Two independent carries: limb[o1] = d[s1] & mask, d[n1] += d[s1] >> 26, and the same for (s2, o2, n2); one when
+/// s1 = s2.
+// local
+[[nodiscard]] AlVal xa_simd_p4_carry2(auto acc, auto s1, auto o1, auto n1, auto s2, auto o2, auto n2) {
+  if (s1 == s2) {
+    return xa_simd_vy_addq(
+      xa_simd_vy_and(xa_simd_vy_srlq(acc, int64_t{10}, s1, int64_t{26}), o1, s1, int64_t{15}),
+      n1,
+      n1,
+      int64_t{10}
+    );
+  } else {
+    const auto a0 = xa_simd_vy_and(
+      xa_simd_vy_and(
+        xa_simd_vy_srlq(
+          xa_simd_vy_srlq(acc, int64_t{10}, s1, int64_t{26}),
+          int64_t{11},
+          s2,
+          int64_t{26}
+        ),
+        o1,
+        s1,
+        int64_t{15}
+      ),
+      o2,
+      s2,
+      int64_t{15}
+    );
+    return xa_simd_vy_addq(xa_simd_vy_addq(a0, n1, n1, int64_t{10}), n2, n2, int64_t{11});
+  }
+}
+
+/// H = H * (R at [rsp + roff], 5 R[1..4] at [rsp + soff]) mod 2^130 - 5, lazily carried into 26-bit limbs through two
+/// interleaved chains (d0 -> d1 -> d2 -> h3 and d3 -> d4 -> 5 h0 -> h1), then h3 -> h4.
+// local
+[[nodiscard]] AlVal xa_simd_p4_mul(auto acc, auto roff, auto soff) {
+  const auto a0 = xa_simd_p4_dot(
+    xa_simd_p4_dot(
+      xa_simd_p4_dot(
+        xa_simd_p4_dot(
+          xa_simd_p4_dot(acc, int64_t{0}, roff, soff, int64_t{0}),
+          int64_t{1},
+          roff,
+          soff,
+          int64_t{0}
+        ),
+        int64_t{2},
+        roff,
+        soff,
+        int64_t{0}
+      ),
+      int64_t{3},
+      roff,
+      soff,
+      int64_t{0}
+    ),
+    int64_t{4},
+    roff,
+    soff,
+    int64_t{0}
+  );
+  const auto a1 = xa_simd_p4_carry2(
+    a0,
+    int64_t{5},
+    int64_t{0},
+    int64_t{6},
+    int64_t{8},
+    int64_t{3},
+    int64_t{9}
+  );
+  const auto a2 = xa_simd_vy_and(
+    xa_simd_vy_and(
+      xa_simd_vy_srlq(
+        xa_simd_vy_srlq(a1, int64_t{10}, int64_t{6}, int64_t{26}),
+        int64_t{11},
+        int64_t{9},
+        int64_t{26}
+      ),
+      int64_t{1},
+      int64_t{6},
+      int64_t{15}
+    ),
+    int64_t{4},
+    int64_t{9},
+    int64_t{15}
+  );
+  const auto a3 = xa_simd_vy_addq(
+    xa_simd_vy_addq(
+      xa_simd_vy_sllq(
+        xa_simd_vy_addq(a2, int64_t{7}, int64_t{7}, int64_t{10}),
+        int64_t{12},
+        int64_t{11},
+        int64_t{2}
+      ),
+      int64_t{0},
+      int64_t{0},
+      int64_t{11}
+    ),
+    int64_t{0},
+    int64_t{0},
+    int64_t{12}
+  );
+  return xa_simd_p4_carry2(
+    xa_simd_p4_carry2(
+      a3,
+      int64_t{7},
+      int64_t{2},
+      int64_t{3},
+      int64_t{0},
+      int64_t{0},
+      int64_t{1}
+    ),
+    int64_t{3},
+    int64_t{3},
+    int64_t{4},
+    int64_t{3},
+    int64_t{3},
+    int64_t{4}
+  );
+}
+
+/// H += the 4 blocks at [rcx] (each with its 2^128 pad bit), rcx += 64.
+// local
+[[nodiscard]] AlVal xa_simd_p4_add(auto acc) {
+  const auto a0 = xa_simd_vy_unpck(
+    xa_simd_vy_ld(
+      xa_simd_vy_ld(acc, int64_t{10}, int64_t{1}, int64_t{0}),
+      int64_t{11},
+      int64_t{1},
+      int64_t{32}
+    ),
+    int64_t{12},
+    int64_t{10},
+    int64_t{11},
+    nullptr
+  );
+  const auto a1 = xa_simd_vy_addq(
+    xa_simd_vy_and(
+      xa_simd_vy_unpck(a0, int64_t{13}, int64_t{10}, int64_t{11}, true),
+      int64_t{10},
+      int64_t{12},
+      int64_t{15}
+    ),
+    int64_t{0},
+    int64_t{0},
+    int64_t{10}
+  );
+  const auto a2 = xa_simd_vy_addq(
+    xa_simd_vy_and(
+      xa_simd_vy_srlq(a1, int64_t{10}, int64_t{12}, int64_t{26}),
+      int64_t{10},
+      int64_t{10},
+      int64_t{15}
+    ),
+    int64_t{1},
+    int64_t{1},
+    int64_t{10}
+  );
+  const auto a3 = xa_simd_vy_or(
+    xa_simd_vy_sllq(
+      xa_simd_vy_srlq(a2, int64_t{10}, int64_t{12}, int64_t{52}),
+      int64_t{11},
+      int64_t{13},
+      int64_t{12}
+    ),
+    int64_t{10},
+    int64_t{10},
+    int64_t{11}
+  );
+  const auto a4 = xa_simd_vy_srlq(
+    xa_simd_vy_addq(
+      xa_simd_vy_and(a3, int64_t{10}, int64_t{10}, int64_t{15}),
+      int64_t{2},
+      int64_t{2},
+      int64_t{10}
+    ),
+    int64_t{10},
+    int64_t{13},
+    int64_t{14}
+  );
+  const auto a5 = xa_simd_vy_srlq(
+    xa_simd_vy_addq(
+      xa_simd_vy_and(a4, int64_t{10}, int64_t{10}, int64_t{15}),
+      int64_t{3},
+      int64_t{3},
+      int64_t{10}
+    ),
+    int64_t{10},
+    int64_t{13},
+    int64_t{40}
+  );
+  return xa_asm(
+    xa_simd_vy_addq(
+      xa_simd_vy_orm(a5, int64_t{10}, int64_t{10}, int64_t{4}, int64_t{1600}),
+      int64_t{4},
+      int64_t{4},
+      int64_t{10}
+    ),
+    add_ri(int64_t{1}, int64_t{64})
+  );
+}
+
+/// Store ymm0..4 to [rsp + roff] and, when `s`, 5 * ymm1..4 to [rsp + soff].
+// local
+[[nodiscard]] AlVal xa_simd_p4_st(auto acc, auto roff, auto soff, auto s, auto i) {
+  if (i > int64_t{4}) {
+    return acc;
+  } else {
+    const auto a0 = xa_simd_vy_st(acc, int64_t{4}, (roff + (int64_t{32} * i)), i);
+    return xa_simd_p4_st(
+      [&]() -> AlVal {
+        if ((i == int64_t{0}) || (!al_truthy(s))) {
+          return a0;
+        } else {
+          return xa_simd_vy_st(
+            xa_simd_vy_addq(
+              xa_simd_vy_sllq(a0, int64_t{10}, i, int64_t{2}),
+              int64_t{10},
+              int64_t{10},
+              i
+            ),
+            int64_t{4},
+            (soff + (int64_t{32} * i) + int64_t{-32}),
+            int64_t{10}
+          );
+        }
+      }(),
+      roff,
+      soff,
+      s,
+      (i + int64_t{1})
+    );
+  }
+}
+
+/// Split the 130-bit value r14 (low), rbx (mid), rbp (top) into 26-bit limbs rax, r8, r9, r10, rdx (clobbers rbp).
+// local
+[[nodiscard]] AlVal xa_simd_p4_split(auto acc) {
+  return xa_asm(
+    acc,
+    mov_ri(int64_t{2}, int64_t{67108863}),
+    mov_rr(int64_t{0}, int64_t{14}),
+    and_rr(int64_t{0}, int64_t{2}),
+    mov_rr(int64_t{8}, int64_t{14}),
+    shr_ri(int64_t{8}, int64_t{26}),
+    and_rr(int64_t{8}, int64_t{2}),
+    mov_rr(int64_t{9}, int64_t{14}),
+    shr_ri(int64_t{9}, int64_t{52}),
+    mov_rr(int64_t{10}, int64_t{3}),
+    shl_ri(int64_t{10}, int64_t{12}),
+    or_rr(int64_t{9}, int64_t{10}),
+    and_rr(int64_t{9}, int64_t{2}),
+    mov_rr(int64_t{10}, int64_t{3}),
+    shr_ri(int64_t{10}, int64_t{14}),
+    and_rr(int64_t{10}, int64_t{2}),
+    mov_rr(int64_t{2}, int64_t{3}),
+    shr_ri(int64_t{2}, int64_t{40}),
+    shl_ri(int64_t{5}, int64_t{24}),
+    or_rr(int64_t{2}, int64_t{5})
+  );
+}
+
+/// Horizontal sum of the 4 lanes of ymm i into GPR g (vextracti128, vpaddq, vpshufd, vpaddq, vmovq through xmm10).
+// local
+[[nodiscard]] AlVal xa_simd_p4_hsum(auto acc, auto i, auto g) {
+  const auto a0 = xa_simd_vx(
+    xa_simd_vx_addq(
+      xa_simd_vx(
+        acc,
+        int64_t{1},
+        int64_t{1},
+        int64_t{3},
+        int64_t{0},
+        int64_t{0},
+        int64_t{57},
+        i,
+        int64_t{10},
+        int64_t{1}
+      ),
+      i,
+      i,
+      int64_t{10}
+    ),
+    int64_t{0},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{112},
+    int64_t{10},
+    i,
+    int64_t{78}
+  );
+  return xa_simd_vx_movq_rx(xa_simd_vx_addq(a0, i, i, int64_t{10}), g, i);
+}
+
+/// RC limb i: r^4 (in ymm i) with lanes 1, 2, 3 blended from r^2, r^3 and r.
+// local
+[[nodiscard]] AlVal xa_simd_p4_rc(auto acc, auto i) {
+  if (i > int64_t{4}) {
+    return acc;
+  } else {
+    const auto o = (int64_t{32} * i);
+    const auto a0 = xa_simd_vy_blendm(
+      xa_simd_vy_blendm(acc, i, i, int64_t{4}, (int64_t{1920} + o), int64_t{12}),
+      i,
+      i,
+      int64_t{4},
+      (int64_t{2080} + o),
+      int64_t{48}
+    );
+    return xa_simd_p4_rc(
+      xa_simd_vy_blendm(a0, i, i, int64_t{4}, (int64_t{1632} + o), int64_t{192}),
+      (i + int64_t{1})
+    );
+  }
+}
+
+/// Carry the summed limbs r8, r9, r10, rax (limb 3), rdx (limb 4) and pack them into r14 (low), rbx (mid), rbp (top).
+// local
+[[nodiscard]] AlVal xa_simd_p4_pack(auto acc) {
+  return xa_asm(
+    acc,
+    mov_rr(int64_t{3}, int64_t{2}),
+    mov_rr(int64_t{2}, int64_t{0}),
+    mov_rr(int64_t{0}, int64_t{3}),
+    mov_ri(int64_t{14}, int64_t{67108863}),
+    mov_rr(int64_t{3}, int64_t{8}),
+    shr_ri(int64_t{3}, int64_t{26}),
+    and_rr(int64_t{8}, int64_t{14}),
+    add_rr(int64_t{9}, int64_t{3}),
+    mov_rr(int64_t{3}, int64_t{9}),
+    shr_ri(int64_t{3}, int64_t{26}),
+    and_rr(int64_t{9}, int64_t{14}),
+    add_rr(int64_t{10}, int64_t{3}),
+    mov_rr(int64_t{3}, int64_t{10}),
+    shr_ri(int64_t{3}, int64_t{26}),
+    and_rr(int64_t{10}, int64_t{14}),
+    add_rr(int64_t{2}, int64_t{3}),
+    mov_rr(int64_t{3}, int64_t{2}),
+    shr_ri(int64_t{3}, int64_t{26}),
+    and_rr(int64_t{2}, int64_t{14}),
+    add_rr(int64_t{0}, int64_t{3}),
+    mov_rr(int64_t{3}, int64_t{0}),
+    shr_ri(int64_t{3}, int64_t{26}),
+    and_rr(int64_t{0}, int64_t{14}),
+    add_rr(int64_t{8}, int64_t{3}),
+    shl_ri(int64_t{3}, int64_t{2}),
+    add_rr(int64_t{8}, int64_t{3}),
+    mov_rr(int64_t{3}, int64_t{8}),
+    shr_ri(int64_t{3}, int64_t{26}),
+    and_rr(int64_t{8}, int64_t{14}),
+    add_rr(int64_t{9}, int64_t{3}),
+    mov_rr(int64_t{3}, int64_t{9}),
+    shr_ri(int64_t{3}, int64_t{26}),
+    and_rr(int64_t{9}, int64_t{14}),
+    add_rr(int64_t{10}, int64_t{3}),
+    mov_rr(int64_t{3}, int64_t{10}),
+    shr_ri(int64_t{3}, int64_t{26}),
+    and_rr(int64_t{10}, int64_t{14}),
+    add_rr(int64_t{2}, int64_t{3}),
+    mov_rr(int64_t{3}, int64_t{2}),
+    shr_ri(int64_t{3}, int64_t{26}),
+    and_rr(int64_t{2}, int64_t{14}),
+    add_rr(int64_t{0}, int64_t{3}),
+    mov_rr(int64_t{14}, int64_t{9}),
+    shl_ri(int64_t{14}, int64_t{26}),
+    or_rr(int64_t{14}, int64_t{8}),
+    mov_rr(int64_t{3}, int64_t{10}),
+    shl_ri(int64_t{3}, int64_t{52}),
+    or_rr(int64_t{14}, int64_t{3}),
+    mov_rr(int64_t{3}, int64_t{10}),
+    shr_ri(int64_t{3}, int64_t{12}),
+    shl_ri(int64_t{2}, int64_t{14}),
+    or_rr(int64_t{3}, int64_t{2}),
+    mov_rr(int64_t{5}, int64_t{0}),
+    shl_ri(int64_t{5}, int64_t{40}),
+    or_rr(int64_t{3}, int64_t{5}),
+    mov_rr(int64_t{5}, int64_t{0}),
+    shr_ri(int64_t{5}, int64_t{24})
+  );
+}
+
+/// Open hash pass of the AVX2 leaf for in_len >= 1024 (.Lcc_vp; shorter inputs go straight to .Lcc_hrest): H_aad from
+/// r14/rbx/rbp enters lane 0, every whole 64-byte chunk at rcx goes through the 4 lanes (H = H * r^4 + chunk), RC folds
+/// the lanes, the sum is packed back into r14/rbx/rbp, the tables are wiped, and .Lcc_hrest hashes the tail.
+// local
+[[nodiscard]] AlVal xa_simd_cc8_vpoly(auto acc) {
+  const auto a0 = xa_asm(
+    acc,
+    label(".Lcc_vp"),
+    mov_rm(int64_t{0}, int64_t{4}, int64_t{952}),
+    cmp_ri(int64_t{0}, int64_t{1024}),
+    jcc("b", ".Lcc_hrest"),
+    mov_ri(int64_t{0}, int64_t{67108863}),
+    mov_mr(int64_t{4}, int64_t{1568}, int64_t{0}),
+    mov_ri(int64_t{0}, int64_t{16777216}),
+    mov_mr(int64_t{4}, int64_t{1600}, int64_t{0}),
+    mov_mr(int64_t{4}, int64_t{2240}, int64_t{14}),
+    mov_mr(int64_t{4}, int64_t{2248}, int64_t{3}),
+    mov_mr(int64_t{4}, int64_t{2256}, int64_t{5}),
+    mov_rr(int64_t{14}, int64_t{11}),
+    mov_rm(int64_t{3}, int64_t{4}, int64_t{920}),
+    xor_rr(int64_t{5}, int64_t{5})
+  );
+  const auto a1 = xa_simd_vy_bcastq(
+    xa_simd_vy_bcastq(xa_simd_p4_split(a0), int64_t{15}, int64_t{4}, int64_t{1568}),
+    int64_t{14},
+    int64_t{4},
+    int64_t{1600}
+  );
+  const auto a2 = xa_asm(
+    xa_simd_vy_st(
+      xa_simd_vy_st(a1, int64_t{4}, int64_t{1568}, int64_t{15}),
+      int64_t{4},
+      int64_t{1600},
+      int64_t{14}
+    ),
+    mov_mr(int64_t{4}, int64_t{1632}, int64_t{0}),
+    mov_mr(int64_t{4}, int64_t{1664}, int64_t{8}),
+    mov_mr(int64_t{4}, int64_t{1696}, int64_t{9}),
+    mov_mr(int64_t{4}, int64_t{1728}, int64_t{10}),
+    mov_mr(int64_t{4}, int64_t{1760}, int64_t{2})
+  );
+  const auto a3 = xa_simd_vy_bcastq(
+    xa_simd_vy_bcastq(
+      xa_simd_vy_bcastq(
+        xa_simd_vy_bcastq(
+          xa_simd_vy_bcastq(a2, int64_t{0}, int64_t{4}, int64_t{1632}),
+          int64_t{1},
+          int64_t{4},
+          int64_t{1664}
+        ),
+        int64_t{2},
+        int64_t{4},
+        int64_t{1696}
+      ),
+      int64_t{3},
+      int64_t{4},
+      int64_t{1728}
+    ),
+    int64_t{4},
+    int64_t{4},
+    int64_t{1760}
+  );
+  const auto a4 = xa_simd_p4_mul(
+    xa_simd_p4_st(a3, int64_t{1632}, int64_t{1792}, true, int64_t{0}),
+    int64_t{1632},
+    int64_t{1792}
+  );
+  const auto a5 = xa_simd_p4_mul(
+    xa_simd_p4_st(a4, int64_t{1920}, int64_t{0}, nullptr, int64_t{0}),
+    int64_t{1632},
+    int64_t{1792}
+  );
+  const auto a6 = xa_simd_p4_mul(
+    xa_simd_p4_st(a5, int64_t{2080}, int64_t{0}, nullptr, int64_t{0}),
+    int64_t{1632},
+    int64_t{1792}
+  );
+  const auto a9 = xa_asm(
+    xa_simd_p4_st(
+      xa_simd_p4_rc(
+        xa_simd_p4_st(a6, int64_t{992}, int64_t{1152}, true, int64_t{0}),
+        int64_t{0}
+      ),
+      int64_t{1280},
+      int64_t{1440},
+      true,
+      int64_t{0}
+    ),
+    mov_rm(int64_t{14}, int64_t{4}, int64_t{2240}),
+    mov_rm(int64_t{3}, int64_t{4}, int64_t{2248}),
+    mov_rm(int64_t{5}, int64_t{4}, int64_t{2256})
+  );
+  const auto a10 = xa_simd_vx_movq_xr(
+    xa_simd_vx_movq_xr(
+      xa_simd_vx_movq_xr(
+        xa_simd_vx_movq_xr(
+          xa_simd_vx_movq_xr(xa_simd_p4_split(a9), int64_t{0}, int64_t{0}),
+          int64_t{1},
+          int64_t{8}
+        ),
+        int64_t{2},
+        int64_t{9}
+      ),
+      int64_t{3},
+      int64_t{10}
+    ),
+    int64_t{4},
+    int64_t{2}
+  );
+  const auto a11 = xa_asm(xa_simd_p4_add(a10), jmp(".Lcc_vpc"), label(".Lcc_vpl"));
+  const auto a12 = xa_asm(
+    xa_simd_addq_m(
+      xa_asm(
+        xa_simd_p4_add(xa_simd_p4_mul(a11, int64_t{992}, int64_t{1152})),
+        label(".Lcc_vpc"),
+        mov_rm(int64_t{0}, int64_t{4}, int64_t{952}),
+        and_ri(int64_t{0}, int64_t{-64})
+      ),
+      int64_t{0},
+      int64_t{4},
+      int64_t{968}
+    ),
+    cmp_rr(int64_t{1}, int64_t{0}),
+    jcc("b", ".Lcc_vpl")
+  );
+  const auto a13 = xa_simd_p4_hsum(
+    xa_simd_p4_hsum(
+      xa_simd_p4_hsum(
+        xa_simd_p4_mul(a12, int64_t{1280}, int64_t{1440}),
+        int64_t{0},
+        int64_t{8}
+      ),
+      int64_t{1},
+      int64_t{9}
+    ),
+    int64_t{2},
+    int64_t{10}
+  );
+  const auto a14 = xa_simd_p4_pack(xa_simd_p4_hsum(xa_simd_p4_hsum(a13, int64_t{3}, int64_t{0}), int64_t{4}, int64_t{2}));
+  return xa_asm(
+    xa_simd_vy_wipe(
+      xa_simd_vy_xor(a14, int64_t{0}, int64_t{0}, int64_t{0}),
+      int64_t{992},
+      int64_t{40}
+    ),
+    jmp(".Lcc_hrest")
+  );
+}
+
+/// AVX2 payload after the key and AAD (.Lcc_tgo): seal XORs the keystream at [rsp + 384] (.Lcc_txor); open only
+/// hashes the input ciphertext (.Lcc_vp, then .Lcc_hrest) and, after its tag verified (.Lcc_dec), XORs the first 512
+/// bytes (or a whole input below 512 bytes) with that kept keystream and the rest with batches from counter 9. Returns
+/// 1 through .Lcc_exit.
+// local
+[[nodiscard]] AlVal xa_simd_cc8_dec(auto acc) {
+  const auto a0 = xa_asm(
+    xa_simd_cc8_vpoly(
+      xa_asm(
+        acc,
+        label(".Lcc_tgo"),
+        mov_rm(int64_t{0}, int64_t{4}, int64_t{912}),
+        mov_rm(int64_t{0}, int64_t{0}, int64_t{64}),
+        test_rr(int64_t{0}, int64_t{0}),
+        jcc("ne", ".Lcc_vp"),
+        jmp(".Lcc_txor")
+      )
+    ),
+    label(".Lcc_dec")
+  );
+  const auto a1 = xa_asm(
+    xa_aead_ldq(xa_aead_cc8_io(a0), int64_t{0}, int64_t{4}, int64_t{952}),
+    cmp_ri(int64_t{0}, int64_t{512}),
+    jcc("b", ".Lcc_dt")
+  );
+  const auto a2 = xa_asm(
+    xa_aead_ldq(
+      xa_asm(xa_aead_cc8_advance(xa_simd_ks_yxor(a1, int64_t{0})), label(".Lcc_dl")),
+      int64_t{0},
+      int64_t{4},
+      int64_t{952}
+    ),
+    cmp_ri(int64_t{0}, int64_t{512}),
+    jcc("b", ".Lcc_dlt")
+  );
+  const auto a3 = xa_asm(
+    xa_aead_cc8_advance(xa_aead_cc8_batch(a2, ".Lcc_db", nullptr, nullptr, nullptr)),
+    jmp(".Lcc_dl"),
+    label(".Lcc_dlt"),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("e", ".Lcc_dok")
+  );
+  return xa_asm(
+    xa_simd_ks_tail(
+      xa_aead_cc8_batch(a3, ".Lcc_dk", nullptr, true, nullptr),
+      ".Lcc_dt",
+      int64_t{952},
+      int64_t{384},
+      ".Lcc_dok"
+    ),
+    mov_ri(int64_t{8}, int64_t{1}),
+    jmp(".Lcc_exit")
+  );
+}
+
+/// AVX2 leaf, seal of in_len >= 512 (an open goes to .Lcc_mb): batch 0 (8 blocks) stitched 1:1 with the GPR block-0
+/// double rounds, XOR and advance, then the Poly1305 key from [rsp + 384], the AAD (rsi/rdi saved at [rsp + 384/392]),
+/// and the hashing batch loop.
+// local
+[[nodiscard]] AlVal xa_simd_cc8_vg(auto acc) {
+  const auto a0 = xa_asm(
+    xa_simd_g1_init(
+      xa_aead_cc8_ld(
+        xa_aead_cc8_io(
+          xa_asm(
+            acc,
+            label(".Lcc_vg"),
+            mov_rm(int64_t{0}, int64_t{7}, int64_t{64}),
+            test_rr(int64_t{0}, int64_t{0}),
+            jcc("ne", ".Lcc_mb")
+          )
+        )
+      ),
+      int64_t{912},
+      int64_t{384}
+    ),
+    label(".Lcc_vg_r")
+  );
+  const auto a1 = xa_simd_merge2(
+    a0,
+    al_reverse(xa_simd_g1_dround(nullptr, int64_t{384})),
+    al_reverse(xa_aead_cc8_dround(nullptr, nullptr, nullptr))
+  );
+  const auto a2 = xa_simd_g1_fin(
+    xa_asm(
+      xa_simd_gm(
+        a1,
+        sexp(int64_t{131}),
+        int64_t{5},
+        int64_t{4},
+        int64_t{432},
+        sexp(int64_t{1})
+      ),
+      jcc("ne", ".Lcc_vg_r")
+    ),
+    int64_t{912},
+    int64_t{384}
+  );
+  const auto a3 = xa_aead_cc8_advance(
+    xa_aead_cc8_fin(
+      xa_asm(
+        a2,
+        mov_rm(int64_t{6}, int64_t{7}, int64_t{32}),
+        mov_rm(int64_t{7}, int64_t{7}, int64_t{48})
+      ),
+      nullptr
+    )
+  );
+  const auto a4 = xa_asm(
+    xa_aead_stq(
+      xa_aead_stq(
+        xa_aead_cc8_poly_key(a3, int64_t{384}),
+        int64_t{4},
+        int64_t{384},
+        int64_t{6}
+      ),
+      int64_t{4},
+      int64_t{392},
+      int64_t{7}
+    ),
+    mov_rm(int64_t{0}, int64_t{4}, int64_t{912}),
+    mov_rm(int64_t{1}, int64_t{0}, int64_t{16}),
+    mov_rm(int64_t{6}, int64_t{0}, int64_t{24})
+  );
+  return xa_asm(
+    xa_aead_poly_buf(a4, ".Lcc_vaad"),
+    mov_rm(int64_t{6}, int64_t{4}, int64_t{384}),
+    mov_rm(int64_t{7}, int64_t{4}, int64_t{392}),
+    mov_rm(int64_t{1}, int64_t{4}, int64_t{968}),
+    mov_rm(int64_t{0}, int64_t{4}, int64_t{912}),
+    mov_rm(int64_t{0}, int64_t{0}, int64_t{80}),
+    test_ri(int64_t{0}, int64_t{16}),
+    jcc("e", ".Lcc_loop"),
+    jmp(".Lcz_loop")
   );
 }
 
@@ -4437,7 +5663,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Prologue + Poly1305 OTK load for rt_aead_chacha20_avx512 (3904 B = 61 x 64 B frame, preserves r7 = ctx).
+/// Prologue + in-leaf block-0 Poly1305 OTK for rt_aead_chacha20_avx512 (3904 B = 61 x 64 B frame, preserves r7 = ctx).
 // local
 [[nodiscard]] AlVal xa_simd_cc16_setup(auto acc) {
   const auto a0 = xa_simd_stq(
@@ -4453,12 +5679,46 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{1056},
     int64_t{7}
   );
-  const auto a1 = xa_simd_ldq(
-    xa_simd_ldq(a0, int64_t{0}, int64_t{7}, int64_t{72}),
-    int64_t{11},
-    int64_t{0},
-    int64_t{0}
+  return xa_simd_cc16_mid(
+    xa_asm(
+      xa_simd_ldq(a0, int64_t{8}, int64_t{7}, int64_t{40}),
+      cmp_ri(int64_t{8}, int64_t{960}),
+      jcc("be", ".Lcz16_small"),
+      mov_rm(int64_t{2}, int64_t{7}, int64_t{64}),
+      test_rr(int64_t{2}, int64_t{2}),
+      jcc("e", ".Lcz16_se"),
+      cmp_ri(int64_t{8}, int64_t{1024}),
+      jcc("ae", ".Lcz16_open"),
+      label(".Lcz16_se"),
+      mov_rm(int64_t{2}, int64_t{7}, int64_t{80}),
+      test_ri(int64_t{2}, int64_t{128}),
+      jcc("e", ".Lcz16_g1"),
+      cmp_ri(int64_t{8}, int64_t{1024}),
+      jcc("ae", ".Lifma_go"),
+      label(".Lcz16_g1"),
+      cmp_ri(int64_t{8}, int64_t{1024}),
+      jcc("ae", ".Lcz16_vg")
+    )
   );
+}
+
+/// 961..1023 bytes: the keystream batch (blocks 1..16 at [rsp + 0..1023]) stitched with the GPR block 0, the key and AAD,
+/// then the shared tail.
+// local
+[[nodiscard]] AlVal xa_simd_cc16_mid(auto acc) {
+  const auto a0 = xa_simd_cc16_otk(
+    xa_simd_cc16_batch_g1(xa_simd_cc16_hsetup(acc), ".Lcz16_mb", true),
+    int64_t{4},
+    int64_t{1104}
+  );
+  return xa_asm(xa_simd_cc16_aadio(a0, ".Lcz16_maad"), jmp(".Lcz16_t8_go"));
+}
+
+/// Load the Poly1305 one-time key r || s from [base + disp]: clamped r0 in r11, r1 and s1 at [rsp + 1064/1072], pad s
+/// at [rsp + 1040..1055], and h = 0.
+// local
+[[nodiscard]] AlVal xa_simd_cc16_otk(auto acc, auto base, auto disp) {
+  const auto a1 = xa_simd_ldq(acc, int64_t{11}, base, disp);
   const auto a2 = xa_simd_ldq(
     xa_asm(
       a1,
@@ -4466,8 +5726,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       and_rr(int64_t{11}, int64_t{8})
     ),
     int64_t{9},
-    int64_t{0},
-    int64_t{8}
+    base,
+    (disp + int64_t{8})
   );
   const auto a3 = xa_simd_stq(
     xa_asm(
@@ -4493,14 +5753,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto a5 = xa_simd_stq(
     xa_simd_ldq(
       xa_simd_stq(
-        xa_simd_ldq(a4, int64_t{8}, int64_t{0}, int64_t{16}),
+        xa_simd_ldq(a4, int64_t{8}, base, (disp + int64_t{16})),
         int64_t{4},
         int64_t{1040},
         int64_t{8}
       ),
       int64_t{8},
-      int64_t{0},
-      int64_t{24}
+      base,
+      (disp + int64_t{24})
     ),
     int64_t{4},
     int64_t{1048},
@@ -4511,6 +5771,104 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     xor_rr(int64_t{14}, int64_t{14}),
     xor_rr(int64_t{3}, int64_t{3}),
     xor_rr(int64_t{5}, int64_t{5})
+  );
+}
+
+/// AAD pass (label prefix `p`) and payload state: rsi = in, rdi = out, rcx = ciphertext base (in for open, out for
+/// seal), remaining length at [rsp + 1080], ciphertext base at [rsp + 1096]; leaves rax = ctx.
+// local
+[[nodiscard]] AlVal xa_simd_cc16_aadio(auto acc, auto p) {
+  return xa_simd_cc16_io(
+    xa_simd_poly_buf(
+      xa_simd_ldq(
+        xa_simd_ldq(
+          xa_simd_ldq(acc, int64_t{0}, int64_t{4}, int64_t{1056}),
+          int64_t{1},
+          int64_t{0},
+          int64_t{16}
+        ),
+        int64_t{6},
+        int64_t{0},
+        int64_t{24}
+      ),
+      p
+    )
+  );
+}
+
+/// Payload state only (rsi, rdi, rcx, [rsp + 1080], [rsp + 1096] as above); leaves rax = ctx.
+// local
+[[nodiscard]] AlVal xa_simd_cc16_io(auto acc) {
+  const auto a2 = xa_simd_ldq(
+    xa_simd_ldq(
+      xa_simd_ldq(
+        xa_simd_ldq(acc, int64_t{0}, int64_t{4}, int64_t{1056}),
+        int64_t{6},
+        int64_t{0},
+        int64_t{32}
+      ),
+      int64_t{7},
+      int64_t{0},
+      int64_t{48}
+    ),
+    int64_t{8},
+    int64_t{0},
+    int64_t{40}
+  );
+  return xa_simd_stq(
+    xa_asm(
+      xa_simd_ldq(
+        xa_asm(
+          xa_simd_stq(a2, int64_t{4}, int64_t{1080}, int64_t{8}),
+          mov_rr(int64_t{1}, int64_t{7})
+        ),
+        int64_t{8},
+        int64_t{0},
+        int64_t{64}
+      ),
+      test_rr(int64_t{8}, int64_t{8}),
+      cmovcc("ne", int64_t{1}, int64_t{6})
+    ),
+    int64_t{4},
+    int64_t{1096},
+    int64_t{1}
+  );
+}
+
+/// in_len <= 960: one keystream batch with lane 15 counter 16 -> 0, so blocks 1..15 land at [rsp + 0..959] and
+/// block 0 (the OTK) at [rsp + 960..1023]; then the AAD pass and the shared tail (zero scalar block-0 call).
+// local
+[[nodiscard]] AlVal xa_simd_cc16_small(auto acc) {
+  const auto a0 = xa_simd_zst(
+    xa_simd_cc16_hsetup(xa_asm(acc, label(".Lcz16_small"))),
+    int64_t{4},
+    int64_t{1104},
+    int64_t{27}
+  );
+  const auto a1 = xa_simd_zxor(
+    xa_simd_zld(
+      xa_asm(
+        a0,
+        mov_ri(int64_t{0}, int64_t{16}),
+        mov_mr32(int64_t{4}, int64_t{1152}, int64_t{0})
+      ),
+      int64_t{24},
+      int64_t{4},
+      int64_t{1104}
+    ),
+    int64_t{22},
+    int64_t{22},
+    int64_t{24}
+  );
+  const auto a2 = xa_simd_cc16_aadio(
+    xa_simd_cc16_otk(xa_simd_cc16_batch(a1, ".Lcz16_bs", true), int64_t{4}, int64_t{960}),
+    ".Lcz16_saad"
+  );
+  return xa_asm(
+    xa_simd_ldq(a2, int64_t{0}, int64_t{4}, int64_t{1080}),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("e", ".Lcz16_hr"),
+    jmp(".Lcz16_t8_go")
   );
 }
 
@@ -4532,23 +5890,30 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Stitched IFMA bulk path (invoked when flags&128 and in_len >= 1024).
+/// Stitched IFMA bulk seal path (invoked when flags&128 and in_len >= 1024; the open hashing loop is shared).
 // local
 [[nodiscard]] AlVal xa_simd_cc16_ifma_path(auto acc) {
-  const auto a0 = xa_simd_vcc_init(xa_simd_ifma_poly_init(xa_asm(acc, label(".Lifma_go"))));
-  const auto a1 = xa_asm(
-    xa_simd_ldq(
-      xa_simd_ldq(a0, int64_t{0}, int64_t{4}, int64_t{1056}),
-      int64_t{8},
-      int64_t{0},
-      int64_t{64}
-    ),
-    test_rr(int64_t{8}, int64_t{8}),
-    jcc("ne", ".Lifma_lp")
+  const auto a0 = xa_simd_cc16_ifma_b0(
+    xa_simd_vcc_init(xa_simd_cc16_io(xa_asm(acc, label(".Lifma_go")))),
+    ".Lifma_k",
+    nullptr
   );
-  const auto a2 = xa_simd_cc16_adv(xa_simd_vcc_batch(a1, ".Lifma_b0", nullptr));
+  const auto a2 = xa_simd_ifma_poly_init(xa_simd_cc16_otk_aad(a0, ".Lifma_aad"));
   const auto a3 = xa_asm(
-    xa_simd_ldq(xa_asm(a2, label(".Lifma_lp")), int64_t{0}, int64_t{4}, int64_t{1080}),
+    xa_simd_ldq(
+      xa_asm(
+        xa_simd_zaddd(
+          xa_simd_zld(a2, int64_t{30}, int64_t{4}, int64_t{3840}),
+          int64_t{30},
+          int64_t{30},
+          int64_t{31}
+        ),
+        label(".Lifma_lp")
+      ),
+      int64_t{0},
+      int64_t{4},
+      int64_t{1080}
+    ),
     cmp_ri(int64_t{0}, int64_t{1024}),
     jcc("b", ".Lifma_lpend")
   );
@@ -4562,17 +5927,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     jmp(".Lifma_lp"),
     label(".Lifma_lpend")
   );
-  const auto a5 = xa_asm(
-    xa_simd_ldq(
-      xa_simd_ldq(a4, int64_t{0}, int64_t{4}, int64_t{1056}),
-      int64_t{8},
-      int64_t{0},
-      int64_t{64}
-    ),
-    test_rr(int64_t{8}, int64_t{8}),
-    jcc("ne", ".Lifma_fin")
-  );
-  const auto a6 = xa_simd_ifma_finish(xa_asm(xa_simd_ifma_poly1024_lp(a5, int64_t{0}), label(".Lifma_fin")));
+  const auto a5 = xa_simd_ifma_poly1024_lp(xa_asm(a4, label(".Lifma_ohash")), int64_t{0});
+  const auto a6 = xa_simd_ifma_finish(xa_simd_cc16_more(a5, ".Lifma_ohash"));
   const auto a7 = xa_asm(
     xa_simd_ldq(a6, int64_t{0}, int64_t{4}, int64_t{1080}),
     cmp_ri(int64_t{0}, int64_t{0}),
@@ -4581,69 +5937,315 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   return xa_asm(xa_simd_vcc_batch(a7, ".Lifma_bt", true), jmp(".Lcz16_t8_go"));
 }
 
+/// IFMA batch 0 (in_len >= 1024, label prefix `p`): vertical 16-block ChaCha20 rounds stitched 1:1 with the GPR block-0
+/// double rounds (independent integer and vector pipes), so the Poly1305 key costs no extra latency. Seal (`ks` nil)
+/// XORs [rsi] -> [rdi] and advances (its ciphertext hashing lags one batch); open (`ks` t) keeps the keystream at
+/// [rsp + 0..1023]. Block 0 lands at [rsp + 1104..1135].
 // local
-[[nodiscard]] AlVal xa_simd_cc16_body(auto acc) {
-  const auto a0 = xa_simd_ldq(
-    xa_simd_ldq(acc, int64_t{1}, int64_t{7}, int64_t{16}),
-    int64_t{6},
-    int64_t{7},
-    int64_t{24}
+[[nodiscard]] AlVal xa_simd_cc16_ifma_b0(auto acc, auto p, auto ks) {
+  const auto a0 = xa_asm(
+    xa_simd_g1_init(xa_simd_vcc_load_lp(acc, int64_t{0}), int64_t{1056}, int64_t{1104}),
+    label(al_cat(p, "_r"))
   );
-  const auto a1 = xa_simd_ldq(xa_simd_poly_buf(a0, ".Lcz16_aad"), int64_t{0}, int64_t{4}, int64_t{1056});
-  const auto a2 = xa_simd_ldq(
-    xa_simd_ldq(
-      xa_simd_ldq(a1, int64_t{6}, int64_t{0}, int64_t{32}),
-      int64_t{7},
-      int64_t{0},
-      int64_t{48}
-    ),
-    int64_t{8},
-    int64_t{0},
-    int64_t{40}
+  const auto a1 = xa_simd_merge2(
+    a0,
+    al_reverse(xa_simd_g1_dround(nullptr, int64_t{1104})),
+    al_reverse(xa_simd_vcc_dround(nullptr))
   );
-  const auto a3 = xa_simd_stq(
+  const auto a2 = xa_simd_g1_fin(
     xa_asm(
-      xa_simd_ldq(
-        xa_asm(
-          xa_simd_stq(a2, int64_t{4}, int64_t{1080}, int64_t{8}),
-          mov_rr(int64_t{1}, int64_t{7})
-        ),
-        int64_t{8},
-        int64_t{0},
-        int64_t{64}
+      xa_simd_gm(
+        a1,
+        sexp(int64_t{131}),
+        int64_t{5},
+        int64_t{4},
+        int64_t{1152},
+        sexp(int64_t{1})
       ),
-      test_rr(int64_t{8}, int64_t{8}),
-      cmovcc("ne", int64_t{1}, int64_t{6})
+      jcc("ne", al_cat(p, "_r"))
     ),
-    int64_t{4},
-    int64_t{1096},
-    int64_t{1}
+    int64_t{1056},
+    int64_t{1104}
   );
-  const auto a3b = xa_asm(
+  if (al_truthy(ks)) {
+    return xa_simd_vcc_out(a2, true);
+  } else {
+    return xa_simd_cc16_adv(
+      xa_simd_vcc_out(
+        xa_asm(
+          a2,
+          mov_rm(int64_t{6}, int64_t{7}, int64_t{32}),
+          mov_rm(int64_t{7}, int64_t{7}, int64_t{48})
+        ),
+        nullptr
+      )
+    );
+  }
+}
+
+/// rsi = in, rdi = out (rax = ctx).
+// local
+[[nodiscard]] AlVal xa_simd_cc16_inout(auto acc) {
+  return xa_simd_ldq(
     xa_simd_ldq(
-      xa_simd_ldq(a3, int64_t{8}, int64_t{0}, int64_t{80}),
-      int64_t{2},
+      xa_simd_ldq(acc, int64_t{0}, int64_t{4}, int64_t{1056}),
+      int64_t{6},
+      int64_t{0},
+      int64_t{32}
+    ),
+    int64_t{7},
+    int64_t{0},
+    int64_t{48}
+  );
+}
+
+/// Jump to `lbl` while rcx is below the ciphertext base + (in_len & -1024), the end of the whole 1024-byte batches.
+// local
+[[nodiscard]] AlVal xa_simd_cc16_more(auto acc, auto lbl) {
+  return xa_asm(
+    xa_simd_addq_m(
+      xa_asm(
+        xa_simd_ldq(
+          xa_simd_ldq(acc, int64_t{0}, int64_t{4}, int64_t{1056}),
+          int64_t{0},
+          int64_t{0},
+          int64_t{40}
+        ),
+        and_ri(int64_t{0}, int64_t{-1024})
+      ),
+      int64_t{0},
+      int64_t{4},
+      int64_t{1096}
+    ),
+    cmp_rr(int64_t{1}, int64_t{0}),
+    jcc("b", lbl)
+  );
+}
+
+/// Open, in_len >= 1024: block 0 stitched into a keystream batch kept at [rsp + 0..1023] (blocks 1..16), the key and the
+/// AAD, then every whole ciphertext batch is hashed from the input (IFMA at .Lifma_ohash, else 8-way vpmuludq) and the
+/// tail at .Lcz16_hr. [rsp + 1080] = 0 routes both finishes to .Lcz16_hr; nothing is written before .Lcz16_dec (rsi and
+/// rdi are still reloaded with in and out, so even the statically reachable seal-tail XOR only names the output).
+// local
+[[nodiscard]] AlVal xa_simd_cc16_open(auto acc) {
+  const auto a0 = xa_asm(
+    xa_simd_cc16_io(xa_asm(acc, label(".Lcz16_open"))),
+    mov_rm(int64_t{2}, int64_t{0}, int64_t{80}),
+    test_ri(int64_t{2}, int64_t{128}),
+    jcc("e", ".Lcz16_ovp")
+  );
+  const auto a1 = xa_simd_cc16_otk_aad(
+    xa_simd_cc16_ifma_b0(xa_simd_vcc_init(a0), ".Lifma_ok", true),
+    ".Lifma_oaad"
+  );
+  const auto a2 = xa_asm(
+    xa_simd_stq(
+      xa_asm(xa_simd_cc16_inout(xa_simd_ifma_poly_init(a1)), xor_rr(int64_t{0}, int64_t{0})),
+      int64_t{4},
+      int64_t{1080},
+      int64_t{0}
+    ),
+    jmp(".Lifma_ohash"),
+    label(".Lcz16_ovp")
+  );
+  const auto a3 = xa_simd_cc16_otk_aad(
+    xa_simd_cc16_batch_g1(xa_simd_cc16_hsetup(a2), ".Lcz16_og", true),
+    ".Lcz16_oaad"
+  );
+  const auto a4 = xa_simd_p5_steps(
+    xa_simd_p5_addchunk(
+      xa_simd_p5_load_state(
+        xa_simd_p5_init(xa_simd_cc16_inout(a3)),
+        int64_t{2112},
+        int64_t{2432}
+      )
+    ),
+    int64_t{7}
+  );
+  const auto a5 = xa_asm(
+    xa_simd_stq(
+      xa_asm(xa_simd_p5_store_h(a4), xor_rr(int64_t{0}, int64_t{0})),
+      int64_t{4},
+      int64_t{1080},
+      int64_t{0}
+    ),
+    jmp(".Lcz16_ohc"),
+    label(".Lcz16_ohb")
+  );
+  const auto a6 = xa_asm(
+    xa_simd_p5_store_h(xa_simd_p5_steps(xa_simd_p5_load_state(a5, int64_t{2112}, int64_t{2432}), int64_t{8})),
+    label(".Lcz16_ohc")
+  );
+  return xa_asm(xa_simd_cc16_more(a6, ".Lcz16_ohb"), jmp(".Lcz16_pfin"));
+}
+
+/// XOR n x 64 bytes at [rsi] with the keystream at [rsp + 0..] into [rdi] through zmm24 (each load precedes its store,
+/// so in == out is safe).
+// local
+[[nodiscard]] AlVal xa_simd_ks_xor(auto acc, auto i, auto n) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto o = (int64_t{64} * i);
+    return xa_simd_ks_xor(
+      xa_simd_zst(
+        xa_simd_zxorm(
+          xa_simd_zld(acc, int64_t{24}, int64_t{6}, o),
+          int64_t{24},
+          int64_t{24},
+          int64_t{4},
+          o
+        ),
+        int64_t{7},
+        o,
+        int64_t{24}
+      ),
+      (i + int64_t{1}),
+      n
+    );
+  }
+}
+
+/// Entry label `p`: XOR the [rsp + rem] remaining bytes at [rsi] with the keystream at [rsp + ks] into [rdi], 8 then 1
+/// bytes at a time, then fall through to label `done` (clobbers rax, rdx, r9, r10; in == out safe).
+// local
+[[nodiscard]] AlVal xa_simd_ks_tail(auto acc, auto p, auto rem, auto ks, auto done) {
+  const auto a0 = xa_asm(
+    xa_simd_ldq(xa_asm(acc, label(p)), int64_t{0}, int64_t{4}, rem),
+    mov_rr(int64_t{9}, int64_t{4}),
+    add_ri(int64_t{9}, ks),
+    label(al_cat(p, "8")),
+    cmp_ri(int64_t{0}, int64_t{8}),
+    jcc("b", al_cat(p, "1")),
+    mov_rm(int64_t{10}, int64_t{6}, int64_t{0})
+  );
+  return xa_asm(
+    xa_simd_xorq_m(a0, int64_t{10}, int64_t{9}, int64_t{0}),
+    mov_mr(int64_t{7}, int64_t{0}, int64_t{10}),
+    add_ri(int64_t{6}, int64_t{8}),
+    add_ri(int64_t{7}, int64_t{8}),
+    add_ri(int64_t{9}, int64_t{8}),
+    sub_ri(int64_t{0}, int64_t{8}),
+    jmp(al_cat(p, "8")),
+    label(al_cat(p, "1")),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("e", done),
+    label(al_cat(p, "1l")),
+    movzx_rm8(int64_t{10}, int64_t{6}, int64_t{0}),
+    movzx_rm8(int64_t{2}, int64_t{9}, int64_t{0}),
+    xor_rr(int64_t{10}, int64_t{2}),
+    mov_mr8(int64_t{7}, int64_t{0}, int64_t{10}),
+    add_ri(int64_t{6}, int64_t{1}),
+    add_ri(int64_t{7}, int64_t{1}),
+    add_ri(int64_t{9}, int64_t{1}),
+    sub_ri(int64_t{0}, int64_t{1}),
+    jcc("ne", al_cat(p, "1l")),
+    label(done)
+  );
+}
+
+/// Open after its tag verified: XOR the input into the output. The first 1024 bytes (or a whole input below 1024 bytes)
+/// use the keystream kept at [rsp + 0..1023]; later batches continue at counter 17 (vertical when IFMA set up the open,
+/// else horizontal) and the tail goes through [rsp + 0..1023] again. Returns 1 through .Lcz16_ex.
+// local
+[[nodiscard]] AlVal xa_simd_cc16_dec(auto acc) {
+  const auto a0 = xa_asm(
+    xa_simd_ldq(
+      xa_simd_cc16_io(xa_asm(acc, label(".Lcz16_dec"))),
+      int64_t{8},
       int64_t{4},
       int64_t{1080}
     ),
-    test_ri(int64_t{8}, int64_t{128}),
-    jcc("e", ".Lcz16_noifma"),
-    cmp_ri(int64_t{2}, int64_t{1024}),
-    jcc("ae", ".Lifma_go"),
-    label(".Lcz16_noifma"),
-    cmp_ri(int64_t{2}, int64_t{0}),
-    jcc("e", ".Lcz16_hr")
+    cmp_ri(int64_t{8}, int64_t{1024}),
+    jcc("b", ".Lcz16_dt")
+  );
+  const auto a1 = xa_asm(
+    xa_simd_cc16_adv(xa_simd_ks_xor(a0, int64_t{0}, int64_t{16})),
+    mov_rm(int64_t{0}, int64_t{4}, int64_t{1056}),
+    mov_rm(int64_t{0}, int64_t{0}, int64_t{80}),
+    test_ri(int64_t{0}, int64_t{128}),
+    jcc("ne", ".Lcz16_dv")
+  );
+  const auto a2 = xa_simd_zaddd(
+    xa_simd_zaddd(
+      xa_simd_zaddd(
+        xa_simd_zaddd(xa_simd_cc16_hsetup(a1), int64_t{19}, int64_t{19}, int64_t{23}),
+        int64_t{20},
+        int64_t{20},
+        int64_t{23}
+      ),
+      int64_t{21},
+      int64_t{21},
+      int64_t{23}
+    ),
+    int64_t{22},
+    int64_t{22},
+    int64_t{23}
+  );
+  const auto a3 = xa_asm(
+    xa_simd_ldq(xa_asm(a2, label(".Lcz16_dhl")), int64_t{0}, int64_t{4}, int64_t{1080}),
+    cmp_ri(int64_t{0}, int64_t{1024}),
+    jcc("b", ".Lcz16_dht")
   );
   const auto a4 = xa_asm(
-    xa_simd_ldq(xa_simd_cc16_hsetup(a3b), int64_t{0}, int64_t{4}, int64_t{1080}),
-    cmp_ri(int64_t{0}, int64_t{1024}),
-    jcc("b", ".Lcz16_tail")
+    xa_simd_cc16_adv(xa_simd_cc16_batch(a3, ".Lcz16_dhb", nullptr)),
+    jmp(".Lcz16_dhl"),
+    label(".Lcz16_dht"),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("e", ".Lcz16_dok")
   );
+  const auto a5 = xa_asm(xa_simd_cc16_batch(a4, ".Lcz16_dhk", true), jmp(".Lcz16_dt"), label(".Lcz16_dv"));
+  const auto a6 = xa_simd_zaddd(
+    xa_simd_zld(
+      xa_simd_zbcastd(
+        xa_simd_store_u32s(a5, int64_t{0}, int64_t{3800}, sexp(int64_t{16})),
+        int64_t{31},
+        int64_t{4},
+        int64_t{3800}
+      ),
+      int64_t{30},
+      int64_t{4},
+      int64_t{3840}
+    ),
+    int64_t{30},
+    int64_t{30},
+    int64_t{31}
+  );
+  const auto a7 = xa_asm(
+    xa_simd_ldq(xa_asm(a6, label(".Lcz16_dvl")), int64_t{0}, int64_t{4}, int64_t{1080}),
+    cmp_ri(int64_t{0}, int64_t{1024}),
+    jcc("b", ".Lcz16_dvt")
+  );
+  const auto a8 = xa_asm(
+    xa_simd_cc16_adv(xa_simd_vcc_batch(a7, ".Lcz16_dvb", nullptr)),
+    jmp(".Lcz16_dvl"),
+    label(".Lcz16_dvt"),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("e", ".Lcz16_dok")
+  );
+  const auto a9 = xa_simd_ks_tail(
+    xa_simd_vcc_batch(a8, ".Lcz16_dvk", true),
+    ".Lcz16_dt",
+    int64_t{1080},
+    int64_t{0},
+    ".Lcz16_dok"
+  );
+  return xa_asm(a9, mov_ri(int64_t{8}, int64_t{1}), jmp(".Lcz16_ex"));
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_cc16_body(auto acc) {
+  const auto a4 = xa_asm(acc, label(".Lcz16_vg"));
   const auto a5 = xa_simd_p5_store_h(
     xa_simd_p5_steps(
       xa_simd_p5_addchunk(
         xa_simd_p5_load_state(
-          xa_simd_p5_init(xa_simd_cc16_adv(xa_simd_cc16_batch(a4, ".Lcz16_b0", nullptr))),
+          xa_simd_p5_init(
+            xa_simd_cc16_otk_aad(
+              xa_simd_cc16_adv(xa_simd_cc16_batch_g1(xa_simd_cc16_hsetup(xa_simd_cc16_io(a4)), ".Lcz16_g1b", nullptr)),
+              ".Lcz16_vaad"
+            )
+          ),
           int64_t{2112},
           int64_t{2432}
         )
@@ -4670,9 +6272,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     jmp(".Lcz16_lp")
   );
   const auto a7b = xa_asm(xa_simd_p5_finish(xa_asm(a7, label(".Lcz16_pfin"))), jmp(".Lcz16_tail"));
-  const auto a7c = xa_simd_cc16_ifma_path(a7b);
+  const auto a7c = xa_simd_cc16_small(xa_simd_cc16_ifma_path(a7b));
   const auto a8 = xa_asm(
-    xa_simd_ldq(xa_asm(a7c, label(".Lcz16_tail")), int64_t{0}, int64_t{4}, int64_t{1080}),
+    xa_simd_ldq(
+      xa_asm(xa_simd_cc16_open(a7c), label(".Lcz16_tail")),
+      int64_t{0},
+      int64_t{4},
+      int64_t{1080}
+    ),
     cmp_ri(int64_t{0}, int64_t{0}),
     jcc("e", ".Lcz16_hr")
   );
@@ -4682,48 +6289,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     mov_rm(int64_t{0}, int64_t{4}, int64_t{1056}),
     mov_rm(int64_t{8}, int64_t{0}, int64_t{64}),
     test_rr(int64_t{8}, int64_t{8}),
-    jcc("e", ".Lcz16_txor"),
-    mov_mr(int64_t{4}, int64_t{1104}, int64_t{6}),
-    mov_mr(int64_t{4}, int64_t{1112}, int64_t{7}),
-    mov_rm(int64_t{6}, int64_t{4}, int64_t{1080})
+    jcc("ne", ".Lcz16_hr")
   );
-  const auto a8c = xa_asm(
-    xa_simd_poly_buf(a8b, ".Lcz16_ot"),
-    mov_rm(int64_t{6}, int64_t{4}, int64_t{1104}),
-    mov_rm(int64_t{7}, int64_t{4}, int64_t{1112}),
-    label(".Lcz16_txor")
-  );
-  const auto a9 = xa_asm(
-    xa_simd_ldq(a8c, int64_t{0}, int64_t{4}, int64_t{1080}),
-    mov_rr(int64_t{9}, int64_t{4}),
-    label(".Lcz16_t8"),
-    cmp_ri(int64_t{0}, int64_t{8}),
-    jcc("b", ".Lcz16_t1"),
-    mov_rm(int64_t{10}, int64_t{6}, int64_t{0})
-  );
-  const auto a10 = xa_asm(
-    xa_simd_xorq_m(a9, int64_t{10}, int64_t{9}, int64_t{0}),
-    mov_mr(int64_t{7}, int64_t{0}, int64_t{10}),
-    add_ri(int64_t{6}, int64_t{8}),
-    add_ri(int64_t{7}, int64_t{8}),
-    add_ri(int64_t{9}, int64_t{8}),
-    sub_ri(int64_t{0}, int64_t{8}),
-    jmp(".Lcz16_t8"),
-    label(".Lcz16_t1"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lcz16_hr"),
-    label(".Lcz16_t1l"),
-    movzx_rm8(int64_t{10}, int64_t{6}, int64_t{0}),
-    movzx_rm8(int64_t{2}, int64_t{9}, int64_t{0}),
-    xor_rr(int64_t{10}, int64_t{2}),
-    mov_mr8(int64_t{7}, int64_t{0}, int64_t{10}),
-    add_ri(int64_t{6}, int64_t{1}),
-    add_ri(int64_t{7}, int64_t{1}),
-    add_ri(int64_t{9}, int64_t{1}),
-    sub_ri(int64_t{0}, int64_t{1}),
-    jcc("ne", ".Lcz16_t1l"),
-    label(".Lcz16_hr")
-  );
+  const auto a10 = xa_simd_ks_tail(a8b, ".Lcz16_txor", int64_t{1080}, int64_t{0}, ".Lcz16_hr");
   const auto a11 = xa_simd_ldq(
     xa_simd_addq_m(
       xa_simd_ldq(
@@ -4823,50 +6391,34 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{2},
       int64_t{8}
     ),
-    mov_ri(int64_t{8}, int64_t{1}),
+    xor_rr(int64_t{8}, int64_t{8}),
     or_rr(int64_t{14}, int64_t{3}),
-    jcc("e", ".Lcz16_ex")
-  );
-  const auto a7 = xa_asm(
-    xa_simd_ldq(
-      xa_simd_ldq(a6, int64_t{1}, int64_t{0}, int64_t{40}),
-      int64_t{7},
-      int64_t{0},
-      int64_t{48}
-    ),
-    xor_rr(int64_t{0}, int64_t{0})
+    jcc("e", ".Lcz16_dec")
   );
   const auto a8 = xa_simd_wipe64(
-    xa_simd_zxor(
-      xa_asm(
-        xa_simd_emit(a7, sexp(int64_t{243}, int64_t{170})),
-        xor_rr(int64_t{8}, int64_t{8}),
-        label(".Lcz16_ex")
-      ),
-      int64_t{0},
-      int64_t{0},
-      int64_t{0}
-    ),
+    xa_simd_zxor(xa_asm(a6, label(".Lcz16_ex")), int64_t{0}, int64_t{0}, int64_t{0}),
     int64_t{0},
     int64_t{61}
   );
   const auto a9 = xa_simd_zero_hi_zmms(xa_simd_vzeroall(a8), int64_t{16}, int64_t{31});
-  return xa_asm(
-    a9,
-    mov_rr(int64_t{0}, int64_t{8}),
-    xor_rr(int64_t{11}, int64_t{11}),
-    xor_rr(int64_t{10}, int64_t{10}),
-    xor_rr(int64_t{9}, int64_t{9}),
-    xor_rr(int64_t{8}, int64_t{8}),
-    xor_rr(int64_t{2}, int64_t{2}),
-    xor_rr(int64_t{1}, int64_t{1}),
-    xor_rr(int64_t{6}, int64_t{6}),
-    xor_rr(int64_t{7}, int64_t{7}),
-    add_ri(int64_t{4}, int64_t{3904}),
-    pop(int64_t{14}),
-    pop(int64_t{5}),
-    pop(int64_t{3}),
-    ret()
+  return xa_simd_cc16_dec(
+    xa_asm(
+      a9,
+      mov_rr(int64_t{0}, int64_t{8}),
+      xor_rr(int64_t{11}, int64_t{11}),
+      xor_rr(int64_t{10}, int64_t{10}),
+      xor_rr(int64_t{9}, int64_t{9}),
+      xor_rr(int64_t{8}, int64_t{8}),
+      xor_rr(int64_t{2}, int64_t{2}),
+      xor_rr(int64_t{1}, int64_t{1}),
+      xor_rr(int64_t{6}, int64_t{6}),
+      xor_rr(int64_t{7}, int64_t{7}),
+      add_ri(int64_t{4}, int64_t{3904}),
+      pop(int64_t{14}),
+      pop(int64_t{5}),
+      pop(int64_t{3}),
+      ret()
+    )
   );
 }
 

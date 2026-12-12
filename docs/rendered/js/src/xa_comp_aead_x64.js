@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 279 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 283 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2093,41 +2093,54 @@ function xaAeadCc8StepCtrs(acc, off) {
  */
 // local
 function xaAeadCc8Batch(acc, p, poly, ks, fast) {
-  const a0 = xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(acc, 0n, 4n, 0n), 1n, 4n, 32n), 2n, 4n, 64n), 3n, 4n, 96n);
-  const a1 = xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(a0, 4n, 4n, 0n), 5n, 4n, 32n), 6n, 4n, 64n), 7n, 4n, 128n);
-  const a2 = xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(a1, 8n, 4n, 0n), 9n, 4n, 32n), 10n, 4n, 64n), 11n, 4n, 160n);
-  const a3 = xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(a2, 12n, 4n, 0n), 13n, 4n, 32n), 14n, 4n, 64n), 15n, 4n, 192n);
-  const a4 = xaAeadCc8Dround(xaAsm(xaAeadStq(xaAsm(a3, movRi(0n, 10n)), 4n, 960n, 0n), label((p + "_rnd"))), poly, fast);
+  const a4 = xaAeadCc8Dround(xaAsm(xaAeadStq(xaAsm(xaAeadCc8Ld(acc), movRi(0n, 10n)), 4n, 960n, 0n), label((p + "_rnd"))), poly, fast);
   const a5 = xaAeadStq(xaAsm(xaAeadLdq((al_truthy(poly) ? xaAsm(a4, addRi(1n, 48n)) : a4), 0n, 4n, 960n), subRi(0n, 1n)), 4n, 960n, 0n);
   const a6 = xaAsm(a5, jcc("ne", (p + "_rnd")));
-  const a7 = (
+  return xaAeadCc8Fin((
     al_truthy(poly)
       ? xaAsm(xaAeadPolyBlk(xaAeadPolyBlk(a6, 1n, 0n, fast), 1n, 16n, fast), addRi(1n, 32n))
       : a6
-  );
-  const a8 = xaAeadCc8Out(xaAeadCc8Out(xaAeadCc8Out(xaAeadYst(a7, 4n, 320n, 15n), 0n, 15n, ks), 1n, 15n, ks), 2n, 15n, ks);
-  const a9 = xaAeadCc8Out(xaAeadYld(a8, 15n, 4n, 320n), 3n, 0n, ks);
-  return xaAeadCc8StepCtrs(a9, 96n);
+  ), ks);
+}
+
+/** Emit the batch state load (rows 0..2 shared, row 3 per group) into ymm0..15. */
+// local
+function xaAeadCc8Ld(acc) {
+  const a0 = xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(acc, 0n, 4n, 0n), 1n, 4n, 32n), 2n, 4n, 64n), 3n, 4n, 96n);
+  const a1 = xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(a0, 4n, 4n, 0n), 5n, 4n, 32n), 6n, 4n, 64n), 7n, 4n, 128n);
+  const a2 = xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(a1, 8n, 4n, 0n), 9n, 4n, 32n), 10n, 4n, 64n), 11n, 4n, 160n);
+  return xaAeadYld(xaAeadYld(xaAeadYld(xaAeadYld(a2, 12n, 4n, 0n), 13n, 4n, 32n), 14n, 4n, 64n), 15n, 4n, 192n);
+}
+
+/** Emit the feed-forward and output of all 4 groups (per `ks`) and step the counters by 8 blocks. */
+// local
+function xaAeadCc8Fin(acc, ks) {
+  const a8 = xaAeadCc8Out(xaAeadCc8Out(xaAeadCc8Out(xaAeadYst(acc, 4n, 320n, 15n), 0n, 15n, ks), 1n, 15n, ks), 2n, 15n, ks);
+  return xaAeadCc8StepCtrs(xaAeadCc8Out(xaAeadYld(a8, 15n, 4n, 320n), 3n, 0n, ks), 96n);
 }
 
 /**
- * Emit the Poly1305 key setup from otk (`[ctx + 72]`, ctx in rdi): clamped r0 in r11, r1 and s1 at `[rsp + 920/928]`,
+ * Emit the Poly1305 key setup from the OTK r || s at `[rsp + off]`: clamped r0 in r11, r1 and s1 at `[rsp + 920/928]`,
  * pad s at `[rsp + 936..951]`, and h = 0.
  */
 // local
-function xaAeadCc8PolyKey(acc) {
-  const a0 = xaAeadLdq(xaAeadLdq(acc, 0n, 7n, 72n), 11n, 0n, 0n);
-  const a1 = xaAeadLdq(xaAsm(a0, movRi(8n, 1152921487695413247n), andRr(11n, 8n)), 9n, 0n, 8n);
+function xaAeadCc8PolyKey(acc, off) {
+  const a0 = xaAeadLdq(acc, 11n, 4n, off);
+  const a1 = xaAeadLdq(xaAsm(a0, movRi(8n, 1152921487695413247n), andRr(11n, 8n)), 9n, 4n, (off + 8n));
   const a2 = xaAeadStq(xaAsm(a1, movRi(8n, 1152921487695413244n), andRr(9n, 8n)), 4n, 920n, 9n);
   const a3 = xaAeadStq(xaAsm(a2, movRr(10n, 9n), shrRi(10n, 2n), addRr(10n, 9n)), 4n, 928n, 10n);
-  const a4 = xaAeadStq(xaAeadLdq(xaAeadStq(xaAeadLdq(a3, 8n, 0n, 16n), 4n, 936n, 8n), 8n, 0n, 24n), 4n, 944n, 8n);
+  const a4 = xaAeadStq(xaAeadLdq(xaAeadStq(xaAeadLdq(a3, 8n, 4n, (off + 16n)), 4n, 936n, 8n), 8n, 4n, (off + 24n)), 4n, 944n, 8n);
   return xaAsm(a4, xorRr(14n, 14n), xorRr(3n, 3n), xorRr(5n, 5n));
 }
 
-/** Emit the leaf prologue: callee-saved pushes, frame, ChaCha20 rows, counters and masks, Poly1305 key and zero h. */
+/**
+ * Emit the leaf prologue: callee-saved pushes, frame, ChaCha20 rows, counters and masks; then in_len <= 448 branches to
+ * `.Lcc_small`, in_len >= 512 to `.Lcc_vg` (block 0 stitched into batch 0; an open goes on to `.Lcc_mb`), and 449..511
+ * falls through (`.Lcc_mb`).
+ */
 // local
 function xaAeadCc8Setup(acc) {
-  const a0 = xaAeadStq(xaAsm(acc, label("rt_aead_chacha20_avx2"), push(3n), push(5n), push(14n), subRi(4n, 992n)), 4n, 912n, 7n);
+  const a0 = xaAeadStq(xaAsm(acc, label("rt_aead_chacha20_avx2"), push(3n), push(5n), push(14n), subRi(4n, 2272n)), 4n, 912n, 7n);
   const a1 = xaAeadStoreU32s(a0, 0n, 0n, [
     1634760805n,
     857760878n,
@@ -2157,18 +2170,43 @@ function xaAeadCc8Setup(acc) {
   const a8 = xaAeadYst(xaAeadYpadddM(a7, 0n, 0n, 4n, 320n), 4n, 192n, 0n);
   const a9 = xaAeadStoreU32s(a8, 0n, 224n, [16777986n, 84150022n, 151522058n, 218894094n, 16777986n, 84150022n, 151522058n, 218894094n]);
   const a10 = xaAeadStoreU32s(a9, 0n, 256n, [33619971n, 100992007n, 168364043n, 235736079n, 33619971n, 100992007n, 168364043n, 235736079n]);
-  return xaAeadCc8PolyKey(xaAeadStoreU32s(a10, 0n, 288n, [8n, 0n, 0n, 0n, 8n, 0n, 0n, 0n]));
+  return xaAsm(
+    xaAeadLdq(xaAeadStoreU32s(a10, 0n, 288n, [8n, 0n, 0n, 0n, 8n, 0n, 0n, 0n]), 8n, 7n, 40n),
+    cmpRi(8n, 448n),
+    jcc("be", ".Lcc_small"),
+    cmpRi(8n, 512n),
+    jcc("ae", ".Lcc_vg")
+  );
 }
 
 /**
- * Emit the AAD pass and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open, out for seal),
- * remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
+ * in_len <= 448: block 7's counter 8 -> 0, so one keystream batch gives blocks 1..7 at `[rsp + 384..831]` and block 0
+ * (the OTK) at `[rsp + 832]`; then the AAD pass and the shared tail XOR (zero scalar block-0 call).
  */
 // local
-function xaAeadCc8Aad(acc) {
-  const a0 = xaAeadLdq(xaAeadLdq(acc, 1n, 7n, 16n), 6n, 7n, 24n);
-  const a1 = xaAeadLdq(xaAeadPolyBuf(a0, ".Lcc_aad"), 0n, 4n, 912n);
-  const a2 = xaAeadLdq(xaAeadLdq(xaAeadLdq(a1, 6n, 0n, 32n), 7n, 0n, 48n), 8n, 0n, 40n);
+function xaAeadCc8Small(acc) {
+  const a0 = xaAeadCc8Batch(xaAsm(acc, label(".Lcc_small"), movRi(0n, 0n), movMr32(4n, 208n, 0n)), ".Lcc_bs", null, true, null);
+  return xaAsm(
+    xaAeadLdq(xaAeadCc8Aad(xaAeadCc8PolyKey(a0, 832n), ".Lcc_saad"), 0n, 4n, 952n),
+    cmpRi(0n, 0n),
+    jcc("e", ".Lcc_hrest"),
+    jmp(".Lcc_tgo")
+  );
+}
+
+/**
+ * Emit the AAD pass (label prefix `p`) and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open,
+ * out for seal), remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
+ */
+// local
+function xaAeadCc8Aad(acc, p) {
+  return xaAeadCc8Io(xaAeadPolyBuf(xaAeadLdq(xaAeadLdq(xaAeadLdq(acc, 7n, 4n, 912n), 1n, 7n, 16n), 6n, 7n, 24n), p));
+}
+
+/** Emit the CTR state only (rsi, rdi, rcx, `[rsp + 952]`, `[rsp + 968]` as above). */
+// local
+function xaAeadCc8Io(acc) {
+  const a2 = xaAeadLdq(xaAeadLdq(xaAeadLdq(xaAeadLdq(acc, 0n, 4n, 912n), 6n, 0n, 32n), 7n, 0n, 48n), 8n, 0n, 40n);
   const a3 = xaAeadLdq(xaAsm(xaAeadStq(a2, 4n, 952n, 8n), movRr(1n, 7n)), 8n, 0n, 64n);
   return xaAeadStq(xaAsm(a3, testRr(8n, 8n), cmovcc("ne", 1n, 6n)), 4n, 968n, 1n);
 }
@@ -2180,15 +2218,13 @@ function xaAeadCc8Advance(acc) {
 }
 
 /**
- * Emit a batch loop with label prefix `p` (`fast` = AVX-512VL + BMI2): a first batch without hashing, then batches
- * that hash the previous batch's ciphertext; exits to `.Lcc_tail` with fewer than 512 bytes left.
+ * Emit a batch loop with label prefix `p` (`fast` = AVX-512VL + BMI2), entered after the stitched first batch
+ * (`.Lcc_vg`): each batch hashes the previous batch's ciphertext; exits to `.Lcc_tail` with fewer than 512 bytes left.
  */
 // local
 function xaAeadCc8Bulk(acc, p, fast) {
-  const a0 = xaAsm(xaAeadLdq(acc, 0n, 4n, 952n), cmpRi(0n, 512n), jcc("b", ".Lcc_tail"));
-  const a1 = xaAeadCc8Advance(xaAeadCc8Batch(a0, (p + "_b0"), null, null, fast));
   const a2 = xaAsm(
-    xaAeadLdq(xaAsm(a1, label((p + "_loop"))), 0n, 4n, 952n),
+    xaAeadLdq(xaAsm(acc, label((p + "_loop"))), 0n, 4n, 952n),
     cmpRi(0n, 512n),
     jcc("b", ".Lcc_tail")
   );
@@ -2206,38 +2242,7 @@ function xaAeadCc8Tail(acc) {
     cmpRi(0n, 0n),
     jcc("e", ".Lcc_hrest")
   );
-  const a1 = xaAsm(
-    xaAeadLdq(xaAeadCc8Batch(a0, ".Lcc_bt", null, true, null), 0n, 4n, 952n),
-    movRr(9n, 4n),
-    addRi(9n, 384n),
-    label(".Lcc_t8"),
-    cmpRi(0n, 8n),
-    jcc("b", ".Lcc_t1"),
-    movRm(10n, 6n, 0n)
-  );
-  const a2 = xaAsm(
-    xaAeadXorqM(a1, 10n, 9n, 0n),
-    movMr(7n, 0n, 10n),
-    addRi(6n, 8n),
-    addRi(7n, 8n),
-    addRi(9n, 8n),
-    subRi(0n, 8n),
-    jmp(".Lcc_t8"),
-    label(".Lcc_t1"),
-    cmpRi(0n, 0n),
-    jcc("e", ".Lcc_hrest"),
-    label(".Lcc_t1l"),
-    movzxRm8(10n, 6n, 0n),
-    movzxRm8(2n, 9n, 0n),
-    xorRr(10n, 2n),
-    movMr8(7n, 0n, 10n),
-    addRi(6n, 1n),
-    addRi(7n, 1n),
-    addRi(9n, 1n),
-    subRi(0n, 1n),
-    jcc("ne", ".Lcc_t1l"),
-    label(".Lcc_hrest")
-  );
+  const a2 = xaSimdKsTail(xaAeadCc8Batch(a0, ".Lcc_bt", null, true, null), ".Lcc_txor", 952n, 384n, ".Lcc_hrest");
   const a3 = xaAeadLdq(xaAeadAddqM(xaAeadLdq(xaAeadLdq(a2, 0n, 4n, 912n), 6n, 0n, 40n), 6n, 4n, 968n), 0n, 4n, 912n);
   const a4 = xaAeadPolyBuf(xaAsm(a3, subRr(6n, 1n)), ".Lcc_ct");
   const a5 = xaAeadLdq(xaAeadStq(xaAeadLdq(xaAeadLdq(a4, 0n, 4n, 912n), 8n, 0n, 24n), 4n, 896n, 8n), 8n, 0n, 40n);
@@ -2245,8 +2250,8 @@ function xaAeadCc8Tail(acc) {
 }
 
 /**
- * Emit the final reduction, tag store (seal) or constant-time compare with output wipe on mismatch (open), frame
- * wipe, `vzeroall`, scratch GPR clears and the epilogue.
+ * Emit the final reduction, tag store (seal) or constant-time compare (open: a match decrypts at `.Lcc_dec` and comes
+ * back with r8 = 1, a mismatch returns 0 with the output untouched), frame wipe, `vzeroall`, GPR clears, epilogue.
  */
 // local
 function xaAeadCc8Final(acc) {
@@ -2262,12 +2267,11 @@ function xaAeadCc8Final(acc) {
   );
   const a5 = xaAsm(
     xaAeadXorqM(xaAeadXorqM(a4, 14n, 2n, 0n), 3n, 2n, 8n),
-    movRi(8n, 1n),
+    xorRr(8n, 8n),
     orRr(14n, 3n),
-    jcc("e", ".Lcc_exit")
+    jcc("e", ".Lcc_dec")
   );
-  const a6 = xaAsm(xaAeadLdq(xaAeadLdq(a5, 1n, 0n, 40n), 7n, 0n, 48n), xorRr(0n, 0n));
-  const a7 = xaAeadWipeFrame(xaAsm(xaAeadEmitBytes(a6, [243n, 170n]), xorRr(8n, 8n), label(".Lcc_exit"), vpxorYyy(0n, 0n, 0n)), 0n, 31n);
+  const a7 = xaAeadWipeFrame(xaAsm(a5, label(".Lcc_exit"), vpxorYyy(0n, 0n, 0n)), 0n, 31n);
   return xaAsm(
     xaAeadVzeroall(a7),
     movRr(0n, 8n),
@@ -2276,7 +2280,10 @@ function xaAeadCc8Final(acc) {
     xorRr(9n, 9n),
     xorRr(8n, 8n),
     xorRr(2n, 2n),
-    addRi(4n, 992n),
+    xorRr(1n, 1n),
+    xorRr(6n, 6n),
+    xorRr(7n, 7n),
+    addRi(4n, 2272n),
     pop(14n),
     pop(5n),
     pop(3n),
@@ -2287,11 +2294,8 @@ function xaAeadCc8Final(acc) {
 /** Emit the fused ChaCha20-Poly1305 leaf `rt_aead_chacha20_avx2(rdi = ctx) -> rax = 1 ok / 0 tag mismatch`. */
 // local
 function xaRtAeadChacha20Onto(acc) {
-  const a0 = xaAeadLdq(xaAeadCc8Aad(xaAeadCc8Setup(acc)), 0n, 4n, 912n);
-  return xaAeadCc8Final(xaAeadCc8Tail(xaAeadCc8Bulk(xaAsm(
-    xaAeadCc8Bulk(xaAsm(xaAeadLdq(a0, 0n, 0n, 80n), testRi(0n, 16n), jcc("e", ".Lcc_avx2")), ".Lcz", true),
-    label(".Lcc_avx2")
-  ), ".Lcc", null)));
+  const a0 = xaSimdCc8Mid(xaAeadCc8Setup(acc));
+  return xaSimdCc8Dec(xaSimdCc8Vg(xaAeadCc8Small(xaAeadCc8Final(xaAeadCc8Tail(xaAeadCc8Bulk(xaAeadCc8Bulk(a0, ".Lcz", true), ".Lcc", null))))));
 }
 
 /** Emit BMI2 `rorx dst, src, imm8` (64-bit rotate right without flags). */

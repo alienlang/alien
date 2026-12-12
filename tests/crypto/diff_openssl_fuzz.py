@@ -1034,7 +1034,9 @@ def verify_runtime_aead(tmpdir, modes, bin_o2):
 
 
 def verify_chacha_aead_leaf(tmpdir):
-    """Call the fused x86-64 ChaCha20-Poly1305 leaf directly on both of its code paths (AVX2 and AVX-512VL + BMI2)."""
+    """Call the fused x86-64 ChaCha20-Poly1305 leaves directly: the 8-block leaf on its AVX2 and AVX-512VL + BMI2 paths
+    and, when the host has AVX-512 (and IFMA), the 16-block leaf. A tampered open must return 0 and leave the 0xA5
+    output untouched, and an open in place (in == out) must decrypt."""
     nm = shutil.which("nm")
     if not nm:
         print("[SKIP] direct ChaCha20-Poly1305 leaf gate: nm not found")
@@ -1048,12 +1050,14 @@ def verify_chacha_aead_leaf(tmpdir):
         print("[SKIP] direct ChaCha20-Poly1305 leaf gate: AVX2 unavailable")
         return
     wide = all("avx512f" in cpu and "avx512vl" in cpu and "bmi2" in cpu for cpu in flags)
+    ifma = wide and all("avx512ifma" in cpu for cpu in flags)
 
     path = os.path.join(tmpdir, "driver-with-symbols")
     compile_driver("-O2", ["-g"], path)
     names = subprocess.check_output([nm, "--defined-only", path], text=True)
-    sym = next(int(line.split()[0], 16) for line in names.splitlines()
-               if line.endswith(" rt_aead_chacha20_avx2"))
+    syms = {line.split()[2]: int(line.split()[0], 16) for line in names.splitlines()
+            if line.endswith((" rt_aead_chacha20_avx2", " rt_aead_chacha20_avx512"))}
+    sym = syms["rt_aead_chacha20_avx2"]
     with open(path, "rb") as f:
         elf = f.read()
     assert elf[:6] == b"\x7fELF\x02\x01"
@@ -1065,6 +1069,7 @@ def verify_chacha_aead_leaf(tmpdir):
             break
     else:
         raise AssertionError("ChaCha20-Poly1305 leaf not in an executable LOAD segment")
+    assert all(vaddr <= a < vaddr + size for a in syms.values()), "ChaCha20-Poly1305 leaves span LOAD segments"
     # The leaf is self-contained: it reads only its ctx and the buffers it points to.
     rng = random.Random(0xCC20)
     cases = 0
@@ -1075,32 +1080,38 @@ def verify_chacha_aead_leaf(tmpdir):
         mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
         if mprotect(base, size, mmap.PROT_READ | mmap.PROT_EXEC):
             raise OSError(ctypes.get_errno(), "mprotect of native test image failed")
-        fn = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))(base + sym - vaddr)
-        for hw in ((5, 21) if wide else (5,)):
-            for n in (0, 1, 15, 16, 63, 64, 255, 256, 511, 512, 513, 1023, 1024, 1536, 4095, 4096, 4097):
+        proto = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))
+        leaves = [("rt_aead_chacha20_avx2", 5)]
+        if wide:
+            leaves += [("rt_aead_chacha20_avx2", 21), ("rt_aead_chacha20_avx512", 21)]
+        if ifma:
+            leaves.append(("rt_aead_chacha20_avx512", 149))
+        for name, hw in leaves:
+            fn = proto(base + syms[name] - vaddr)
+            for n in (0, 1, 15, 16, 63, 64, 255, 256, 511, 512, 513, 960, 1023, 1024, 1536, 2048, 4095, 4096, 4097, 16384):
                 key, nonce = rand_bytes(rng, 32), rand_bytes(rng, 12)
                 aad, pt = rand_bytes(rng, n % 37), rand_bytes(rng, n)
                 want = ossl_aead_seal(libcrypto.EVP_chacha20_poly1305, key, nonce, aad, pt)
-                otk = ossl_chacha20_xor(key, 0, nonce, bytes(64))
-                bufs = [ctypes.create_string_buffer(x, max(1, len(x))) for x in (key, nonce, aad, pt, otk)]
-                kb, nb, ab, pb, ob = bufs
-                for is_dec, src, tag_ok in ((0, pt, True), (1, want[:n], True), (1, want[:n], False)):
+                kb, nb, ab = (ctypes.create_string_buffer(x, max(1, len(x))) for x in (key, nonce, aad))
+                for is_dec, src, tag_ok, alias in ((0, pt, True, False), (1, want[:n], True, False),
+                                                   (1, want[:n], False, False), (1, want[:n], True, True),
+                                                   (1, want[:n], False, True)):
                     sb = ctypes.create_string_buffer(src, max(1, n))
-                    out = ctypes.create_string_buffer(b"\xa5" * max(1, n), max(1, n))
+                    out = sb if alias else ctypes.create_string_buffer(b"\xa5" * max(1, n), max(1, n))
                     tag = ctypes.create_string_buffer(want[n:] if is_dec else bytes(16), 16)
                     if not tag_ok:
                         tag.raw = bytes([want[n] ^ 1]) + want[n + 1:]
                     ctx = (ctypes.c_uint64 * 11)(
                         ctypes.addressof(kb), ctypes.addressof(nb), ctypes.addressof(ab), len(aad),
-                        ctypes.addressof(sb), n, ctypes.addressof(out), ctypes.addressof(tag), is_dec,
-                        ctypes.addressof(ob), hw)
+                        ctypes.addressof(sb), n, ctypes.addressof(out), ctypes.addressof(tag), is_dec, 0, hw)
                     rc = fn(ctx)
                     if is_dec == 0:
-                        assert rc == 1 and out.raw[:n] + tag.raw == want, (hw, n, "seal")
+                        assert rc == 1 and out.raw[:n] + tag.raw == want, (name, hw, n, "seal")
                     elif tag_ok:
-                        assert rc == 1 and out.raw[:n] == pt, (hw, n, "open")
+                        assert rc == 1 and out.raw[:n] == pt, (name, hw, n, alias, "open")
                     else:
-                        assert rc == 0 and out.raw[:n] == bytes(n), (hw, n, "tampered open must wipe")
+                        untouched = want[:n] if alias else b"\xa5" * n
+                        assert rc == 0 and out.raw[:n] == untouched, (name, hw, n, alias, "tampered open wrote")
                     cases += 1
     print(f"  [direct ChaCha20-Poly1305 leaf] {cases} cases, 0 mismatches")
 
