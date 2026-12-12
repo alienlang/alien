@@ -549,8 +549,24 @@
       (match (m/milp-solve a b c lo1 hi1 ig0 (lim/opt-limits)) ((m/MilpInfeasible) t) (_ nil))
       (match (m/milp-solve a b c lo0 hi1 ig1 (lim/opt-limits)) ((m/MilpInfeasible) t) (_ nil)))))
 
-;; Every named reproducer must pass, including findings C1, M1, M2 and R1..R16.
+;; R17: zero-RHS nonnegative capacity row with 1-ULP simplex pivot roundoff certifies exact optimality (bin packing).
+(def r17 () -> bool
+  (let ((a (list 0.0 0.0 0.0 1.0 1.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0
+                 0.0 0.0 0.0 -1.0 -1.0 -1.0 0.0 0.0 0.0 0.0 0.0 0.0
+                 0.0 0.0 0.0 0.0 0.0 0.0 1.0 1.0 1.0 0.0 0.0 0.0
+                 0.0 0.0 0.0 0.0 0.0 0.0 -1.0 -1.0 -1.0 0.0 0.0 0.0
+                 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 1.0 1.0
+                 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 -1.0 -1.0 -1.0
+                 -10.0 0.0 0.0 4.0 0.0 0.0 2.0 0.0 0.0 5.0 0.0 0.0
+                 0.0 -10.0 0.0 0.0 4.0 0.0 0.0 2.0 0.0 0.0 5.0 0.0
+                 0.0 0.0 -10.0 0.0 0.0 4.0 0.0 0.0 2.0 0.0 0.0 5.0))
+        (b (list 1.0 -1.0 1.0 -1.0 1.0 -1.0 0.0 0.0 0.0))
+        (c (list 1.0 1.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+        (ig (list 1 1 1 1 1 1 1 1 1 1 1 1)))
+    (optimum? (solve a b c (vec-make 12 0.0) (vec-make 12 1.0) ig) 2.0 1e-9)))
+
+;; Every named reproducer must pass, including findings C1, M1, M2 and R1..R17.
 (def main () -> str
   (if (and (c1a) (c1b) (c1c) (c2) (h1) (h2) (m1a) (m1b) (m2a) (m2b) (m2c)
-           (r1) (r2) (r3) (r4) (r5) (r6) (r7) (r8) (r9) (r10) (r11) (r12) (r13) (r14) (r15) (r16))
-    "COMBOPT_MILP_REVIEW_OK cases=27 ALL_TESTS_PASSED" (error "MILP numerical review regression")))
+           (r1) (r2) (r3) (r4) (r5) (r6) (r7) (r8) (r9) (r10) (r11) (r12) (r13) (r14) (r15) (r16) (r17))
+    "COMBOPT_MILP_REVIEW_OK cases=28 ALL_TESTS_PASSED" (error "MILP numerical review regression")))
