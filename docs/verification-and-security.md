@@ -490,7 +490,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **216** Lean 4 proof files prove **10,453 public / 13,304 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **216** Lean 4 proof files prove **10,470 public / 13,348 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -530,8 +530,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **ACR Green-Actor Runtime:**
   - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (18 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
   - **Files:** 18
-  - **Public Theorems:** 1,705
-  - **Total Theorems:** 1,871
+  - **Public Theorems:** 1,722
+  - **Total Theorems:** 1,888
   - **Make Target / Notes:** `make verify-acr` (also run by `make verify`; atomic-step SC transition models including `ChaseLevDequeSafety.lean` with hardware x86-64/AArch64 barriers verified separately via `objdump`)
 - **Cryptography & TLS/ASN.1:**
   - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `Noise*`, `P256*`, `Poly1305*`, `QuicTlsStateProofs`, `Scalar25519*`, `SlhDsaProofs`, `TlsAndAsn1Proofs`, `TlsQuicKeySchedule*`, `TlsSansIo*`)
@@ -670,7 +670,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/) (`MlMobileQuantContracts`, `MlMobileLayoutContracts`, `MlMobilePlanContracts`, `MlMobileQuantProofs`, `MlMobileLayoutProofs`, `MlMobilePlanProofs`)
   - **Files:** 6
   - **Public Theorems:** 38
-  - **Total Theorems:** 77
+  - **Total Theorems:** 104
   - **Make Target / Notes:** `make verify-ml-mobile` (also run by `make verify` and `make check`; see [Alien-ML Mobile Design](ALIEN-ML-MOBILE-DESIGN.md#101-proofs)):
     - 8 mechanically extracted `[E]` contracts from `lib/ml_mobile/verify_{quant,layout,plan}.aln` (including B35 `encoder_kv_index_bound` for Whisper `ENCODER_KV`, with byte-exact freshness checks, inlining the shared `alien-lean` prelude deduplicated in `AlienPrelude.lean`).
     - 30 Init-only `[M]` proofs (+ 39 private helpers) covering block quantization bounds (Q8_0, Q4_0, Q4_K, Q6_K, A8 group sum, `smmla` 4-step lane bounds, WebAssembly relaxed-SIMD `relaxed_dot_correction` algebraic correction / 7-bit domain / pairwise non-saturation / XOR-0x88 involution, Q4_K 6-bit scale decoding and Q4_0 XOR identities), layouts 0..3 size formulas, interleaving bijection/extent, static 1..64-thread row-group partition cover, 16 KiB-aligned Metal no-copy weight-span uniqueness and offset cover (`span_cover`, B20), buffer/interval non-aliasing, latest-writer init coverage, view/tensor bounds across layouts 0..3, attention tile cover, 1D/2D op-ordered role write completeness, non-vacuous STEP prefill/append row equivalence, CONV1D `<= 2048`-channel scratch overflow freedom (`conv1d_2048_scratch_no_overflow`), static threadpool `slice_for` disjoint-complete partition (`pool_slice_partition_disjoint_complete`), and 4-token multi-token prefill tiling bounds (`qk_mt_tile_index_bound`), pinned by kernel-elaborated SHA-256 obligation closures in `theorems.txt` via `check_manifest.aln`.
@@ -713,8 +713,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **216**
-  - **Public Theorems:** **10,453**
-  - **Total Theorems:** **13,304**
+  - **Public Theorems:** **10,470**
+  - **Total Theorems:** **13,348**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

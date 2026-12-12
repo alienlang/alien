@@ -75,12 +75,30 @@
           (mt-loop a b inner cols r-off (fx+ c-off inner) j (fx+ i 1) total o1)
           (mt-loop a b inner cols (fx+ r-off inner) 0 0 (fx+ i 1) total o1)))))
 
-  ;; Computes A*B in prevalidated rectangular workspaces (unit-stride fast path for matrix-vector cols == 1).
+  ;; Register-resident 5x1 matrix-vector product (zero inner dot-unit calls, exact left-to-right order from 0.0).
+  (def- mv-5 ((a &f64-vec) (b &f64-vec)) -> f64-vec
+    (let* ((b0 (f64-vec-ref b 0)) (b1 (f64-vec-ref b 1)) (b2 (f64-vec-ref b 2))
+           (b3 (f64-vec-ref b 3)) (b4 (f64-vec-ref b 4))
+           (r0 (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64-vec-ref a 0) b0)) (f64* (f64-vec-ref a 1) b1))
+                       (f64* (f64-vec-ref a 2) b2)) (f64* (f64-vec-ref a 3) b3)) (f64* (f64-vec-ref a 4) b4)))
+           (r1 (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64-vec-ref a 5) b0)) (f64* (f64-vec-ref a 6) b1))
+                       (f64* (f64-vec-ref a 7) b2)) (f64* (f64-vec-ref a 8) b3)) (f64* (f64-vec-ref a 9) b4)))
+           (r2 (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64-vec-ref a 10) b0)) (f64* (f64-vec-ref a 11) b1))
+                       (f64* (f64-vec-ref a 12) b2)) (f64* (f64-vec-ref a 13) b3)) (f64* (f64-vec-ref a 14) b4)))
+           (r3 (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64-vec-ref a 15) b0)) (f64* (f64-vec-ref a 16) b1))
+                       (f64* (f64-vec-ref a 17) b2)) (f64* (f64-vec-ref a 18) b3)) (f64* (f64-vec-ref a 19) b4)))
+           (r4 (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64-vec-ref a 20) b0)) (f64* (f64-vec-ref a 21) b1))
+                       (f64* (f64-vec-ref a 22) b2)) (f64* (f64-vec-ref a 23) b3)) (f64* (f64-vec-ref a 24) b4)))
+           ((o0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 5 0.0) 0 r0) 1 r1) 2 r2)))
+      (f64-vec-set (f64-vec-set o0 3 r3) 4 r4)))
+
+  ;; Computes A*B in prevalidated rectangular workspaces (unit-stride fast paths for cols == 1 and 5x5*5x1).
   (def mm ((a f64-vec) (b f64-vec) (rows i64) (inner i64) (cols i64)) -> f64-vec
-    (if (fx= cols 1)
-      (mv-loop a b inner 0 0 rows (f64-vec-make rows 0.0))
-      (let ((total (fx* rows cols)))
-        (mm-loop a b inner cols 0 0 0 total (f64-vec-make total 0.0)))))
+    (cond
+      ((and (fx= cols 1) (fx= rows 5) (fx= inner 5)) (mv-5 a b))
+      ((fx= cols 1) (mv-loop a b inner 0 0 rows (f64-vec-make rows 0.0)))
+      (t (let ((total (fx* rows cols)))
+           (mm-loop a b inner cols 0 0 0 total (f64-vec-make total 0.0))))))
 
   ;; Computes A*B^T, with B stored in its original row-major shape.
   (def mt ((a f64-vec) (b f64-vec) (rows i64) (inner i64) (cols i64)) -> f64-vec

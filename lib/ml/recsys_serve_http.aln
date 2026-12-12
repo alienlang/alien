@@ -10,6 +10,7 @@
   (import acr_net :as net)
   (import sjson :as sjson)
   (import str :as strx)
+  (import ml.recsys_serve_fs :as sh)
   (import ml.recsys_serve_core :as rs)
   (import ml.serve_pool :as sp)
   (import ml.serve_quant :as sq)
@@ -1226,18 +1227,63 @@
       ((eq (car ans) 'unavailable) (http/http1-json 503 (rs/format-error-response (nth 1 ans))))
       (t (http/http1-json 422 (rs/format-error-response (nth 1 ans))))))
 
+  ;; Constant-time byte comparison of two equal-length strings (returns 0 iff identical).
+  (def- ct-xor-loop ((a str) (b str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (ct-xor-loop a b (fx+ i 1) n (fxor acc (fxxor (byte a i) (byte b i))))))
+
+  ;; Constant-time equality check for admin bearer tokens.
+  (def- ct-token-equal-p ((a str) (b str)) -> bool
+    (let ((na (len a))
+          (nb (len b)))
+      (if (not (fx= na nb))
+        nil
+        (fx= (ct-xor-loop a b 0 na 0) 0))))
+
+  ;; Authorizes an admin route request: returns nil when allowed, or an HTTP 401/403 response map.
+  (def- check-admin-auth ((req map) (admin-enabled bool) (admin-token str)) -> (? map)
+    (cond
+      ((not admin-enabled)
+       (http/http1-json 403 (rs/format-error-response "admin routes disabled (pass --enable-admin or --admin-token)")))
+      ((fx= (len admin-token) 0) nil)
+      (t
+       (let ((auth (req-hdr req "authorization")))
+         (cond
+           ((or (fx< (len auth) 8) (not (equal (string-downcase (sub auth 0 7)) "bearer ")))
+            (http/http1-response 401
+              (map "content-type" "application/json; charset=utf-8"
+                   "www-authenticate" "Bearer")
+              (rs/format-error-response "missing or malformed Authorization: Bearer token")))
+           ((not (ct-token-equal-p (sub auth 7 (len auth)) admin-token))
+            (http/http1-json 403 (rs/format-error-response "invalid admin bearer token")))
+           (t nil))))))
+
+  ;; Verifies that a reload target path resolves within startup-canonicalized bundle-root (fails closed on error).
+  (def- check-bundle-root-confined ((raw-dir str) (bundle-root str)) -> (pair sym any) (!fs-ro !try)
+    (if (fx= (len bundle-root) 0)
+      (cons 'err "bundle-root not configured")
+      (let ((cr (sh/canonical-path raw-dir)))
+        (cond
+          ((eq (car cr) 'err) (cons 'err "reload bundle_dir cannot be canonicalized"))
+          ((sh/path-within-root-p bundle-root (cdr cr)) (cons 'ok (cdr cr)))
+          (t (cons 'err "reload bundle_dir is outside allowed --bundle-root"))))))
+
   ;; Handles the coordinator's deadline fence without replying 504 after commit has begun.
-  (def handle-reload ((req map) (coord pid) (tmo i64)) -> map (!io !actors)
+  (def handle-reload ((req map) (coord pid) (tmo i64) (bundle-root str)) -> map (!io !fs-ro !actors !try)
     (let ((rp (rs/parse-reload-request (get req ':body))))
       (if (eq (car rp) 'err)
         (http/http1-json 400 (rs/format-error-response (str (cdr rp))))
-        (let ((reply (rsc/http-reply-target)))
-          (send coord (list 'reload reply (cdr rp) (+ (sys-time-ns) (* tmo 1000000))))
-          (let ((ans (await-http-reply reply tmo)))
-            (if (not (null ans)) (reload-verdict-response ans)
-              (progn
-                (send coord (list 'reload-cancel reply))
-                (reload-verdict-response (await-http-reply reply (+ tmo 5000))))))))))
+        (let ((cf (check-bundle-root-confined (cdr rp) bundle-root)))
+          (if (eq (car cf) 'err)
+            (http/http1-json 403 (rs/format-error-response (str (cdr cf))))
+            (let ((reply (rsc/http-reply-target)))
+              (send coord (list 'reload reply (cdr cf) (+ (sys-time-ns) (* tmo 1000000))))
+              (let ((ans (await-http-reply reply tmo)))
+                (if (not (null ans)) (reload-verdict-response ans)
+                  (progn
+                    (send coord (list 'reload-cancel reply))
+                    (reload-verdict-response (await-http-reply reply (+ tmo 5000))))))))))))
 
   ;; Handles GET /healthz returning 200 ok JSON.
   (def handle-healthz () -> map
@@ -1320,9 +1366,10 @@
            "allow" allow)
       (rs/format-error-response "method not allowed")))
 
-  ;; Builds the HTTP router dispatching all RecSys serving endpoints with RFC-compliant 405/404 responses.
+  ;; Builds the HTTP router dispatching all RecSys serving endpoints with RFC-compliant 405/404 and admin auth.
   (def make-router ((sched pid) (main-pid pid) (reload-timeout-ms i64) (predict-tmo-ms i64)
-                     (rv-pid (? pid)) (rcfg (? rs/RecommendCfg)) (dim i64)) (!io !actors !dyn)
+                     (rv-pid (? pid)) (rcfg (? rs/RecommendCfg)) (dim i64)
+                     (admin-enabled bool) (admin-token str) (bundle-root str)) (!io !fs-ro !actors !try !dyn)
     (lambda ((req map)) -> map
       (let ((method (get req ':method))
             (path (get req ':path)))
@@ -1337,7 +1384,8 @@
              (method-not-allowed "POST")))
           ((equal path "/v1/reload")
            (if (equal method "POST")
-             (handle-reload req sched reload-timeout-ms)
+             (let ((deny (check-admin-auth req admin-enabled admin-token)))
+               (if (not (null deny)) deny (handle-reload req sched reload-timeout-ms bundle-root)))
              (method-not-allowed "POST")))
           ((equal path "/healthz")
            (if (or (equal method "GET") (equal method "HEAD"))
@@ -1358,7 +1406,8 @@
              (method-not-allowed "GET, HEAD")))
           ((equal path "/v1/shutdown")
            (if (equal method "POST")
-             (handle-shutdown main-pid)
+             (let ((deny (check-admin-auth req admin-enabled admin-token)))
+               (if (not (null deny)) deny (handle-shutdown main-pid)))
              (method-not-allowed "POST")))
           (t (http/http1-json 404 (rs/format-error-response "not found")))))))
 

@@ -2142,23 +2142,22 @@
           (if (or (== ql 2) (and (>= ql 256) (== (and ql 255) 0)))
             (tailcall "rt_acr_signal_sleeping_peer" w)))))
 
-    ;; 1 when some peer worker other than w holds a runnext actor, reading each slot with acquire semantics under
-    ;; that peer's lock. Every runnext handoff (rt_acr_deliver_msg, both lock-free fast paths and the locked slow
-    ;; path) publishes w+80 via xchg (full StoreLoad barrier) before sampling acr_idle_nappers/acr_idle_sleepers,
-    ;; so a worker that is about to sleep without bound (already counted as a sleeper) or that leaves the probing
-    ;; role checks every peer here: it either sees the actor or its producer sees the count change and wakes a
-    ;; sleeper. Call without locks.
+    ;; Before giving up the probing role, acquire-read peers' runnext, FIFO and published Chase-Lev work.
+    ;; Pairs with publication then the StoreLoad barrier in local delivery: either the departing prober sees
+    ;; the work or the producer sees the counter change and wakes a sleeper. Call without locks.
     (routine "rt_acr_peer_runnext_locked" ((w i64)) -> (i64)
       (attrs noguard)
       (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0))
             (warr i64 (load-acq i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0))
             (k i64 0))
         (if (or (<= nw 1) (== warr 0)) (ret 0))
-        ;; Full StoreLoad barrier pairs with xchg(peer+80, act) in DirectHandoff.lean without bouncing peer.lock.
         (fence)
         (while (< k nw)
-          (let ((peer i64 (+ warr (* k 192))))
-            (if (and (!= peer w) (or (!= (load-acq i64 (i64->ptr peer) 80) 0) (!= (load-acq i64 (i64->ptr peer) 152) 0))) (ret 1)))
+          (let* ((peer i64 (+ warr (* k 192))) (stc i64 (load-acq i64 (i64->ptr peer) 48)))
+            (if (and (!= peer w)
+                     (or (!= (load-acq i64 (i64->ptr peer) 80) 0) (!= (load-acq i64 (i64->ptr peer) 152) 0)
+                         (and (!= stc 0) (< (load-acq i64 (i64->ptr (+ stc 127936)) 0)
+                                            (load-acq i64 (i64->ptr (+ stc 128000)) 0))))) (ret 1)))
           (set! k (+ k 1)))
         (ret 0)))
 

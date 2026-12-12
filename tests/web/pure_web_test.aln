@@ -560,6 +560,36 @@
     (and (chk "html-dx-render-3000-embeds" (fx= (len (wh/safehtml-bytes d1)) 3000))
          (chk "html-dx-render-flat-3000-embeds" (fx= (len (wh/safehtml-bytes d2)) 3000)))))
 
+;; Pin push-text-run! and strbuf-push-safe-url! SWAR + first-byte dispatch edge cases.
+(def- test-html-fast-escape-urls () -> bool
+  (let* ((esc-t (lambda ((s str)) -> str (strbuf-to-str (wh/strbuf-push-html-text! (strbuf-new 64) s))))
+         (esc-u (lambda ((s str)) -> str (strbuf-to-str (wh/strbuf-push-safe-url! (strbuf-new 64) s)))))
+    (and (chk "html-run-empty" (equal (funcall esc-t "") ""))
+         (chk "html-run-dense" (equal (funcall esc-t "User <1234> & \"quote\" 'x'")
+                                      "User &lt;1234&gt; &amp; &quot;quote&quot; &#x27;x&#x27;"))
+         (chk "html-run-adj" (equal (funcall esc-t "<>&\"'") "&lt;&gt;&amp;&quot;&#x27;"))
+         (chk "html-run-lead-trail" (equal (funcall esc-t "<a b>") "&lt;a b&gt;"))
+         (chk "url-https-clean" (equal (funcall esc-u "https://example.com/u/123456") "https://example.com/u/123456"))
+         (chk "url-http-clean" (equal (funcall esc-u "http://example.com/ok") "http://example.com/ok"))
+         (chk "url-upper-https" (equal (funcall esc-u "HTTPS://example.com/u/1") "HTTPS://example.com/u/1"))
+         (chk "url-mailto" (equal (funcall esc-u "MAILTO:a@b.example") "MAILTO:a@b.example"))
+         (chk "url-local-ok" (and (equal (funcall esc-u "/") "/") (equal (funcall esc-u "/a/b") "/a/b")))
+         (chk "url-rel-ok" (and (equal (funcall esc-u "./x") "./x") (equal (funcall esc-u "../x") "../x")
+                                (equal (funcall esc-u "#top") "#top") (equal (funcall esc-u "?p=1") "?p=1")))
+         (chk "url-blocked-schemes" (and (equal (funcall esc-u "java\tscript:alert(1)") "#blocked-url")
+                                         (equal (funcall esc-u "javascript:alert(1)") "#blocked-url")
+                                         (equal (funcall esc-u "//evil.example/x") "#blocked-url")
+                                         (equal (funcall esc-u "/\\evil") "#blocked-url")))
+         (chk "url-bad-tail-bytes" (and (equal (funcall esc-u (cat "https://example.com/abcdef" (bytes-byte 1))) "#blocked-url")
+                                        (equal (funcall esc-u (cat "https://example.com/abcdef" (bytes-byte 127))) "#blocked-url")
+                                        (equal (funcall esc-u "https://example.com/abcdef\\z") "#blocked-url")))
+         (chk "url-html-escape-allowed"
+           (equal (funcall esc-u "https://example.com/?a=1&b=\"x\"&c='y'")
+                  "https://example.com/?a=1&amp;b=&quot;x&quot;&amp;c=&#x27;y&#x27;"))
+         (chk "url-utf8-allowed"
+           (let ((u (cat "https://example.com/caf" (bytes-byte 195) (bytes-byte 169))))
+             (equal (funcall esc-u u) u))))))
+
 ;; Run pure web primitives and immutable batch transaction regressions.
 (def main () -> i64
   (if (and (test-batch-overwrites nil)
@@ -568,6 +598,7 @@
            (test-huffman)
            (test-router)
            (test-html-xss)
+           (test-html-fast-escape-urls)
            (test-html-dx-embed-stack)
            (test-middleware)
            (test-rpc-and-alnr))
