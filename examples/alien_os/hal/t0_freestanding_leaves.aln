@@ -11,10 +11,12 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Initializes a 16550 UART register block to 8N1 with FIFO enabled and DTR/RTS asserted.
-;; Returns 0 on success or -1 on short regs slice or out-of-range divisor byte.
+;; Returns 0 on success, -2 on zero baud divisor, or -1 on short regs slice or out-of-range byte.
 (def hal_t0_uart_16550_init ((regs (slice u8 mut)) (div_lo i64) (div_hi i64)) -> i64
   (if (or (< (len regs) 8) (< div_lo 0) (> div_lo 255) (< div_hi 0) (> div_hi 255))
     (return -1))
+  (if (= (bit-or (bit-and div_lo 255) (bit-and div_hi 255)) 0)
+    (return -2))
   (mmio-put-u8! regs 1 0)
   (mmio-put-u8! regs 3 128)
   (mmio-put-u8! regs 0 div_lo)
@@ -116,9 +118,10 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Computes overflow-safe base_us + (((cnt - base_cnt) * mult) >> shift) using 128-bit umulh.
-;; Returns monotonic microseconds in [0, 2^52 - 1], or -1 on invalid arguments or overflow.
+;; Returns monotonic microseconds in [0, 2^52 - 1], or -1 on negative/wrapped counters or overflow.
 (def hal_t0_time_mono_us ((cnt i64) (base_cnt i64) (mult i64) (shift i64) (base_us i64)) -> i64
-  (if (or (< mult 0) (< shift 0) (> shift 63) (< base_us 0) (> base_us 4503599627370495))
+  (if (or (< cnt 0) (< base_cnt 0) (< cnt base_cnt)
+          (< mult 0) (< shift 0) (> shift 63) (< base_us 0) (> base_us 4503599627370495))
     (return -1))
   (let ((delta i64 (- cnt base_cnt)))
     (if (< delta 0) (return -1))
@@ -142,8 +145,17 @@
   (if (< (len regs) 4) (return -1))
   (return (mmio-load-u32 regs 0)))
 
-;; Reads and validates a 120-byte AOSTP1 TimePage via portable acquire-fenced seqlock.
-;; Returns utc_lo_ms if seq is even and stable, header is AOST v1, fresh, lo <= hi, and floor > 0; else -1.
+;; Converts an 8-bit x86-64 CMOS RTC BCD byte to binary [0, 99].
+;; Returns 10*hi + lo when both nibbles are <= 9, or -1 on invalid BCD input.
+(def hal_t0_rtc_cmos_bcd_to_bin ((bcd i64)) -> i64
+  (if (or (< bcd 0) (> bcd 255)) (return -1))
+  (let ((lo i64 (bit-and bcd 15))
+        (hi i64 (shr bcd 4)))
+    (if (or (> lo 9) (> hi 9)) (return -1))
+    (return (+ (* hi 10) lo))))
+
+;; Reads and validates a 120-byte AOSTP1 v2 TimePage via portable acquire-fenced seqlock.
+;; Returns utc_lo_ms if seq is even and stable, header is AOST v2, fresh, lo <= hi, and floor > 0; else -1.
 (def hal_t0_time_page_read ((pg (slice u8)) (now_us i64)) -> i64
   (if (or (< (len pg) 120) (< now_us 0)) (return -1))
   (let ((s1 i64 (atomic-load-acq-u64 pg 8)))
@@ -155,26 +167,32 @@
            (vu i64 (load-u64 pg 96)))
       (fence-acq)
       (let ((s2 i64 (atomic-load-acq-u64 pg 8)))
-        (if (or (!= s1 s2) (!= hdr 5709713217) (> now_us vu) (< lo 0) (> lo hi) (<= fl 0))
+        (if (or (!= s1 s2) (!= hdr 10004680513) (> now_us vu) (< lo 0) (> lo hi) (<= fl 0))
           (return -1))
         (return lo)))))
 
 ;; ---------------------------------------------------------------------------
-;; 4. Watchdog & Single-Owner Quarantine Latch
+;; 4. Watchdog, Power/Reset Policy & Single-Owner Quarantine Latch
 ;; ---------------------------------------------------------------------------
 
-;; Pets an SBSA Generic Watchdog via hi-lo-hi WCV update, refresh write, and WCS enable.
-;; Returns 0 on success, or -1 on short ctrl/refr slice or out-of-range 32-bit WCV limbs.
-(def hal_t0_wdt_sbsa_pet ((ctrl (slice u8 mut)) (refr (slice u8 mut)) (wcv_lo i64) (wcv_hi i64)) -> i64
-  (if (or (< (len ctrl) 24) (< (len refr) 4)) (return -1))
-  (if (or (< wcv_lo 0) (> wcv_lo 4294967295) (< wcv_hi 0) (> wcv_hi 4294967295)) (return -1))
-  (mmio-put-u32! ctrl 20 wcv_hi)
-  (mmio-put-u32! ctrl 16 wcv_lo)
-  (mmio-put-u32! ctrl 20 wcv_hi)
+;; Refreshes an SBSA Generic Watchdog by programming WOR (0x08) and triggering WRR (0x00).
+;; Returns 0 on success, or -1 on short ctrl/refr slice or out-of-range 32-bit WOR value.
+(def hal_t0_wdt_sbsa_refresh ((ctrl (slice u8 mut)) (refr (slice u8 mut)) (wor i64)) -> i64
+  (if (or (< (len ctrl) 16) (< (len refr) 4) (< wor 0) (> wor 4294967295))
+    (return -1))
+  (mmio-put-u32! ctrl 8 wor)
   (fence-seq)
   (mmio-put-u32! refr 0 0)
-  (mmio-put-u32! ctrl 0 1)
   (fence-seq)
+  (return 0))
+
+;; Validates a T0 power/reset conduit code (arch 1 = x86-64 CF9, arch 2 = AArch64 PSCI).
+;; Admits only x86 CF9 6/14 or PSCI SYSTEM_OFF (0x84000008) / SYSTEM_RESET (0x84000009); else 0.
+(def hal_t0_power_reset_fid_ok ((conduit_arch i64) (code i64)) -> i64
+  (if (= conduit_arch 1)
+    (if (or (= code 6) (= code 14)) (return 1) (return 0)))
+  (if (= conduit_arch 2)
+    (if (or (= code 2214592520) (= code 2214592521)) (return 1) (return 0)))
   (return 0))
 
 ;; Performs a single-owner atomic 0 -> 1 transition on an 8-byte quarantine latch.
@@ -202,10 +220,11 @@
   (return 0))
 
 ;; Clocks n bytes full-duplex in place through PL022 SSPDR/SSPSR after enforcing read-only op.
-;; Returns n on success, -2 if op is forbidden, -1 on bounds error, or -3 on FIFO poll timeout.
+;; Requires n >= 1 and buf[0] == op before touching SSPDR; returns -2 on forbidden/mismatched op.
 (def hal_t0_spi_pl022_xfer_ro ((regs (slice u8 mut)) (op i64) (buf (slice u8 mut)) (n i64)) -> i64
   (if (!= (call-leaf hal_t0_spi_ro_opcode_ok op) 1) (return -2))
-  (if (or (< (len regs) 16) (< n 0) (> n (len buf))) (return -1))
+  (if (or (< (len regs) 16) (< n 1) (> n (len buf))) (return -1))
+  (if (!= (at buf 0) op) (return -2))
   (let ((i i64 0))
     (while (< i n)
       (let ((s1 i64 0) (ok1 i64 0))
