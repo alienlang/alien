@@ -2766,25 +2766,27 @@
 ;;; ============================================================================
 
 ;; Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
-;; proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
+;; proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` escapes or aliasing ops.
 (def xa-be-x64-lr-fn-ok (xs gc-lo safe-min slot-ok)
   (if (null xs) (cons t slot-ok)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((fx= op 60) nil)
         ((not slot-ok) (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min nil))
+        ((or (case op ((0 5 6 7 8 9 21 59) t) (else nil))
+             (equal ins '(18 5)) (equal ins '(19 5)) (equal ins '(1 5 4)) (equal ins '(1 4 5))
+             (and (equal ins '(14 11 5 16)) (pairp (cdr xs)) (equal (cadr xs) '(71 224 11)))
+             (and (fx= op 14) (fx= (nth 2 ins) 5) (fx>= (nth 3 ins) gc-lo) (pairp (cdr xs))
+                  (or (fx= (car (cadr xs)) 9) (and (equal (cadr xs) '(163 11 11)) (pairp (cddr xs)) (equal (nth 2 xs) '(71 224 11)) (pairp (cdr (cddr xs))) (fx= (car (nth 3 xs)) 9)))))
+         (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min slot-ok))
         ((and (or (fx= op 2) (fx= op 3) (fx= op 142)) (fx= (if (fx= op 2) (nth 2 ins) (nth 1 ins)) 5)
-              (not (and (fx= op 3) (fx= (nth 3 ins) 5))))
+              (not (and (fx= op 3) (fx= (nth 3 ins) 5))) (not (and (fx= op 2) (fx= (nth 1 ins) 5))))
          (let ((off (if (fx= op 2) (nth 3 ins) (nth 2 ins))))
-           (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min (or (fx>= off gc-lo) (and (fx>= off safe-min) (fx= (fxand off 7) 0))))))
+           (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min (and (fx= (fxand off 7) 0) (or (fx>= off gc-lo) (fx>= off safe-min))))))
         ((or (case op ((54 55 243 244) t) (else nil))
-             (and (fx= op 1) (not (fx= (nth 1 ins) 4)) (fx= (nth 2 ins) 5))
-             (and (fx= op 3) (fx= (nth 3 ins) 5))
-             (and (fx= op 14) (fx= (nth 2 ins) 5) (fx< (nth 3 ins) gc-lo))
-             (and (case op ((40 42 44 120 148 187 196 197 210 246 247) t) (else nil)) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
-             (and (case op ((41 43 45 188 190 211 248) t) (else nil)) (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)))
-             (and (case op ((38 81 95 97 106 111 114 121 126 127 134 135 143 171 245) t) (else nil)) (fx= (nth 2 ins) 5))
-             (and (case op ((39 72 73 74 96 98 107 115 122 128 136 144 151) t) (else nil)) (fx= (nth 1 ins) 5)))
+             (and (or (fx= op 2) (fx= op 3) (fx= op 142)) (fx= (if (fx= op 2) (nth 2 ins) (nth 1 ins)) 4))
+             (not (fx= (fxand (xa-be-x64-lv-step ins 0 nil nil nil 0) 32) 0))
+             (fx= (fxand (xa-be-x64-lv-step ins 131071 nil nil nil 65535) 32) 0))
          (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min nil))
         (t (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min slot-ok))))))
 
@@ -2922,15 +2924,13 @@
 ;; Verify every GPR bit set in `mask` agrees between symbolic register maps `m1` and `m2`.
 (def- xa-be-x64-lr-regs-eq-p (r mask m1 m2)
   (cond ((fx>= r 16) t)
-        ((or (fx= (fxand mask (fxshl 1 r)) 0) (equal (xa-be-x64-lr-rg m1 r) (xa-be-x64-lr-rg m2 r)))
-         (xa-be-x64-lr-regs-eq-p (fx+ r 1) mask m1 m2))
+        ((or (fx= (fxand mask (fxshl 1 r)) 0) (equal (xa-be-x64-lr-rg m1 r) (xa-be-x64-lr-rg m2 r))) (xa-be-x64-lr-regs-eq-p (fx+ r 1) mask m1 m2))
         (t nil)))
 
 ;; Verify every frame offset in `offs` agrees between symbolic slot maps `s1` and `s2`.
 (def- xa-be-x64-lr-slots-eq-p (offs s1 s2)
   (cond ((null offs) t)
-        ((equal (xa-be-x64-lr-sg s1 (car offs)) (xa-be-x64-lr-sg s2 (car offs)))
-         (xa-be-x64-lr-slots-eq-p (cdr offs) s1 s2))
+        ((equal (xa-be-x64-lr-sg s1 (car offs)) (xa-be-x64-lr-sg s2 (car offs))) (xa-be-x64-lr-slots-eq-p (cdr offs) s1 s2))
         (t nil)))
 
 ;; Translation-validate both body path (`P == P_loop`) and exit path (`P == P_loop ++ P_exit`).
