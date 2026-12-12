@@ -8,6 +8,7 @@
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
 (import ml.mixed_precision :as mp)
+(import ml.dyn_emb :as de)
 
 ;; Raise a descriptive error if cond-val is falsy.
 (def assert-true ((msg str) (cond-val any)) -> bool
@@ -64,6 +65,44 @@
       (assert-true "step 1/scale stays binary32-finite" (num/f64-finite-p (num/f32-round (f64/ 1.0 (mp/gradscaler-scale ns)))))
       (step-scaler-loop ns (fx- n 1) found-inf-p))))
 
+;; Build a left-nested pair chain of depth d terminating in leaf for O(1)-stack testing.
+(def- nest-left-pairs ((d i64) (leaf any)) -> any
+  (if (fx<= d 0) leaf (nest-left-pairs (fx- d 1) (cons leaf 1.0))))
+
+;; Verify O(1)-stack grad-scaler-has-nonfinite-p on deep trees and fail-closed dyn_emb bounds checks.
+(def test-deep-nonfinite-and-dyn-emb-bounds () -> bool !try
+  (let* ((deep-ok (nest-left-pairs 6000 1.0))
+         (deep-nan (nest-left-pairs 6000 (f64/ 0.0 0.0)))
+         (fv-ok (f64-vec-make 8 2.0))
+         (fv-inf (f64-vec-set (f64-vec-make 8 2.0) 7 (f64/ 1.0 0.0))))
+    (assert-eq "deep 6000 finite pairs -> nil" nil (mp/grad-scaler-has-nonfinite-p deep-ok))
+    (assert-eq "deep 6000 NaN pair -> t" t (mp/grad-scaler-has-nonfinite-p deep-nan))
+    (assert-eq "f64-vec finite -> nil" nil (mp/grad-scaler-has-nonfinite-p fv-ok))
+    (assert-eq "f64-vec Inf -> t" t (mp/grad-scaler-has-nonfinite-p fv-inf)))
+  (assert-err "dyn-emb bad max-rows=0"
+    (lambda () (de/dyn-emb-ref-create (de/dyn-emb-config 0 2 'f32 'lru 0.1 7))))
+  (let* ((cfg (de/dyn-emb-config 4 2 'f32 'lru 0.1 7))
+         (ref0 (de/dyn-emb-ref-create cfg))
+         (ids (i64-vec-make 2 10))
+         (good-offs (i64-vec-set (i64-vec-make 2 0) 1 2))
+         (oob-offs (i64-vec-set (i64-vec-make 2 0) 1 5))
+         (rev-offs (i64-vec-set (i64-vec-make 2 2) 1 1)))
+    (assert-err "dyn-emb empty offsets"
+      (lambda () (de/dyn-emb-ref-lookup ref0 ids (i64-vec-make 0 0) 'sum t)))
+    (assert-err "dyn-emb OOB offsets"
+      (lambda () (de/dyn-emb-ref-lookup ref0 ids oob-offs 'sum t)))
+    (assert-err "dyn-emb non-monotonic offsets"
+      (lambda () (de/dyn-emb-ref-lookup ref0 ids rev-offs 'sum t)))
+    (assert-err "dyn-emb bad mode"
+      (lambda () (de/dyn-emb-ref-lookup ref0 ids good-offs 'max t)))
+    (assert-err "dyn-emb bwd short dout"
+      (lambda () (de/dyn-emb-ref-bwd-adagrad ref0 (f32-vec-make 1 1.0) ids good-offs 0.01 1e-8 0.0 'sum)))
+    (assert-err "dyn-emb bwd eps=0"
+      (lambda () (de/dyn-emb-ref-bwd-adagrad ref0 (f32-vec-make 2 1.0) ids good-offs 0.01 0.0 0.0 'sum)))
+    (assert-err "dyn-emb import short weights"
+      (lambda () (de/dyn-emb-ref-import ref0 ids (f32-vec-make 2 1.0)))))
+  t)
+
 ;; Run all GradScaler binary32 non-lockout and f64-mode preservation checks.
 (def main () -> i64 (!io !try)
   (let ((f32-max 3.4028234663852886e38)
@@ -107,6 +146,8 @@
     (let* ((sc-f64 (mp/make-gradscaler 1.0e308 2.0 0.5 1 0 1.0 1.0e308))
            (sc-f64-2 (mp/grad-scaler-update sc-f64 nil)))
       (assert-true "f64-mode scale stays finite" (num/f64-finite-p (mp/gradscaler-scale sc-f64-2)))
-      (assert-eq "f64-mode clamps at 1e308" 1.0e308 (mp/gradscaler-scale sc-f64-2))))
+      (assert-eq "f64-mode clamps at 1e308" 1.0e308 (mp/gradscaler-scale sc-f64-2)))
+    ;; 8. Deep nested nonfinite O(1)-stack scan + dyn_emb fail-closed bounds checks.
+    (test-deep-nonfinite-and-dyn-emb-bounds))
   (print "M7_GRADSCALER_R16_ALL_PASSED")
   0)
