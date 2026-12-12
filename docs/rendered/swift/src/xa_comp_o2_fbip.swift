@@ -2931,7 +2931,7 @@ private func xaAirR1PushPinned(_ v: [Any], _ i: Int64, _ n: Int64, _ acc: Any?) 
     }
 }
 
-private func xaAirR1SinkScanBlk(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: Int64, _ coldM: Any?, _ um: Any?, _ vt: Any?, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ kept: Any?, _ chg: Any?) -> Any? {
+private func xaAirR1SinkScanBlk(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: Int64, _ coldM: Any?, _ um: Any?, _ vt: Any?, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ sunkFrom: Any?, _ kept: Any?, _ chg: Any?) -> Any? {
     if i < 0 {
         return [xaAirListToVec(kept), taken, sinkM, csubM, chg]
     } else {
@@ -2942,12 +2942,14 @@ private func xaAirR1SinkScanBlk(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b
         let tgts = (dn == nil ? nil : um[dn])
         let can = (pairp(tgts) &&
             !(tgts == "many") &&
+            !(csubM.index(forKey: b) != nil) &&
             xaAirR1PureSinkOpP(op) != nil &&
             (xaAirR1NoValArgsP(xaAirInstArgs(ins), vt)) != nil)
         if (can != nil &&
             tgts.1 == nil &&
             !(tgts.0 == b) &&
             (coldM.index(forKey: tgts.0) != nil) &&
+            !(csubM.index(forKey: tgts.0) != nil) &&
             !((xaAirR1BlkPinnedUsesP(blocks, tgts.0, dn)) != nil)) {
             let t0 = tgts.0
             return xaAirR1SinkScanBlk(
@@ -2961,6 +2963,7 @@ private func xaAirR1SinkScanBlk(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b
                 taken,
                 sinkM.merging([t0: (ins, sinkM[t0])]) { _, new in new },
                 csubM,
+                sunkFrom,
                 kept,
                 true
             )
@@ -2971,6 +2974,12 @@ private func xaAirR1SinkScanBlk(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b
             !(cadr(tgts) == b) &&
             (coldM.index(forKey: tgts.0) != nil) &&
             (coldM.index(forKey: cadr(tgts)) != nil) &&
+            !(sunkFrom.index(forKey: tgts.0) != nil) &&
+            !(sunkFrom.index(forKey: cadr(tgts)) != nil) &&
+            !(sinkM.index(forKey: tgts.0) != nil) &&
+            !(sinkM.index(forKey: cadr(tgts)) != nil) &&
+            !(csubM.index(forKey: tgts.0) != nil) &&
+            !(csubM.index(forKey: cadr(tgts)) != nil) &&
             !((xaAirR1BlkPinnedUsesP(blocks, tgts.0, dn)) != nil) &&
             !((xaAirR1BlkPinnedUsesP(blocks, cadr(tgts), dn)) != nil)) {
             let t0 = tgts.0
@@ -2999,6 +3008,7 @@ private func xaAirR1SinkScanBlk(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b
                 taken.merging([dn2: true]) { _, new in new },
                 sm2,
                 cs1,
+                sunkFrom,
                 kept,
                 true
             )
@@ -3014,6 +3024,7 @@ private func xaAirR1SinkScanBlk(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b
                 taken,
                 sinkM,
                 csubM,
+                sunkFrom,
                 (ins, kept),
                 chg
             )
@@ -3030,12 +3041,13 @@ private func xaAirR1ColdSet(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ m: Any?)
     }
 }
 
-private func xaAirR1SinkBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ coldM: Any?, _ um: Any?, _ vt: Any?, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ edits: Any?, _ chg: Any?) -> Any? {
-    if b >= nb {
+private func xaAirR1SinkBlks(_ blocks: [Any], _ rrpo: Any?, _ coldM: Any?, _ um: Any?, _ vt: Any?, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ sunkFrom: Any?, _ edits: Any?, _ chg: Any?) -> Any? {
+    if rrpo == nil {
         return [edits, sinkM, csubM, chg]
-    } else if (coldM.index(forKey: b) != nil) {
-        return xaAirR1SinkBlks(blocks, b + 1, nb, coldM, um, vt, taken, sinkM, csubM, edits, chg)
+    } else if (coldM.index(forKey: rrpo.0) != nil) {
+        return xaAirR1SinkBlks(blocks, rrpo.1, coldM, um, vt, taken, sinkM, csubM, sunkFrom, edits, chg)
     } else {
+        let b = rrpo.0
         let blk = blocks[b]
         let insts = xaAirBlkInsts(blk)
         let r = xaAirR1SinkScanBlk(
@@ -3049,11 +3061,13 @@ private func xaAirR1SinkBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ coldM: 
             taken,
             sinkM,
             csubM,
+            sunkFrom,
             nil,
             nil
         )
+        let bchg = nth(4, r)
         let ed1 = ({
-            if (nth(4, r)) != nil {
+            if bchg != nil {
                 return edits.merging([b: xaAirMkBlk(
                     b,
                     xaAirBlkName(blk),
@@ -3068,16 +3082,16 @@ private func xaAirR1SinkBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ coldM: 
         }())
         return xaAirR1SinkBlks(
             blocks,
-            b + 1,
-            nb,
+            rrpo.1,
             coldM,
             um,
             vt,
             nth(1, r),
             nth(2, r),
             nth(3, r),
+            (bchg != nil ? sunkFrom.merging([b: true]) { _, new in new } : sunkFrom),
             ed1,
-            (chg != nil || (nth(4, r)) != nil)
+            (chg != nil || bchg != nil)
         )
     }
 }
@@ -3150,12 +3164,18 @@ private func xaAirOptR1SinkOnce(_ fn: Any?) -> Any? {
     if Int64(coldM.count) == 0 {
         return fn
     } else {
-        let um = xaAirR1UsesBlks(blocks, 0, nb, [:])
-        let r = xaAirR1SinkBlks(blocks, 0, nb, coldM, um, vt, [:], [:], [:], [:], nil)
-        if !((nth(3, r)) != nil) {
+        let pri = xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
+        let rpo = nth(1, pri)
+        if !(xaListLen(rpo) == nb) {
             return fn
         } else {
-            return xaAirOptRebuildFn(fn, xaAirR1SinkApply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), nil))
+            let um = xaAirR1UsesBlks(blocks, 0, nb, [:])
+            let r = xaAirR1SinkBlks(blocks, reverse(rpo), coldM, um, vt, [:], [:], [:], [:], [:], nil)
+            if !((nth(3, r)) != nil) {
+                return fn
+            } else {
+                return xaAirOptRebuildFn(fn, xaAirR1SinkApply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), nil))
+            }
         }
     }
 }

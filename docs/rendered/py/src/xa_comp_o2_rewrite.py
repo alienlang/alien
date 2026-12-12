@@ -3441,7 +3441,7 @@ def xa_air_r1_lh_set(blocks: list[Any], b: int, nb: int, m):
 # Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
 # non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
 # local
-def xa_air_r1_sbr_scan(blocks: list[Any], insts: list[Any], i: int, b: int, lm, um, idom, lh_m, vt, nb: int, taken, sink_m, csub_m, kept, chg):
+def xa_air_r1_sbr_scan(blocks: list[Any], insts: list[Any], i: int, b: int, lm, um, idom, lh_m, vt, nb: int, taken, sink_m, csub_m, sunk_from, kept, chg):
     if (i < 0):
         return [xa_air_list_to_vec(kept), taken, sink_m, csub_m, chg]
     else:
@@ -3452,8 +3452,12 @@ def xa_air_r1_sbr_scan(blocks: list[Any], insts: list[Any], i: int, b: int, lm, 
         lca = (None if (dn is None) else lm.get(dn))
         can = (
             (
-                xa_air_r1_no_val_args_p(xa_air_inst_args(ins), vt)
-                if al_truthy(xa_air_r1_pure_sink_op_p(op))
+                (
+                    xa_air_r1_no_val_args_p(xa_air_inst_args(ins), vt)
+                    if al_truthy(xa_air_r1_pure_sink_op_p(op))
+                    else None
+                )
+                if (not (b in csub_m))
                 else None
             )
             if (not (dn is None))
@@ -3462,10 +3466,11 @@ def xa_air_r1_sbr_scan(blocks: list[Any], insts: list[Any], i: int, b: int, lm, 
         if (al_truthy(can) and
             (not (lca is None)) and
             (not al_num_eq(lca, b)) and
+            (not (lca in csub_m)) and
             al_truthy(xa_air_r1_dom_p(b, lca, idom, nb)) and
             al_truthy(xa_air_r1_no_lh_path_p(lca, b, idom, lh_m, nb)) and
             (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, lca, dn)))):
-            return xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, map_put(sink_m, lca, cons(ins, sink_m.get(lca))), csub_m, kept, True)
+            return xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, map_put(sink_m, lca, cons(ins, sink_m.get(lca))), csub_m, sunk_from, kept, True)
         elif (al_truthy(can) and
             (b in lh_m) and
             al_equal(op, "l.shl") and
@@ -3482,19 +3487,43 @@ def xa_air_r1_sbr_scan(blocks: list[Any], insts: list[Any], i: int, b: int, lm, 
                                                     (
                                                         (
                                                             (
-                                                                al_bool((not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(us), dn)))) and
-                                                                al_bool((not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(tail(us)), dn))))
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                (
+                                                                                    (
+                                                                                        al_bool((not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(us), dn)))) and
+                                                                                        al_bool((not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(tail(us)), dn))))
+                                                                                    )
+                                                                                    if al_truthy(xa_air_r1_no_lh_path_p(head(tail(us)), b, idom, lh_m, nb))
+                                                                                    else None
+                                                                                )
+                                                                                if al_truthy(xa_air_r1_no_lh_path_p(head(us), b, idom, lh_m, nb))
+                                                                                else None
+                                                                            )
+                                                                            if al_truthy(xa_air_r1_dom_p(b, head(tail(us)), idom, nb))
+                                                                            else None
+                                                                        )
+                                                                        if al_truthy(xa_air_r1_dom_p(b, head(us), idom, nb))
+                                                                        else None
+                                                                    )
+                                                                    if (not (head(tail(us)) in csub_m))
+                                                                    else None
+                                                                )
+                                                                if (not (head(us) in csub_m))
+                                                                else None
                                                             )
-                                                            if al_truthy(xa_air_r1_no_lh_path_p(head(tail(us)), b, idom, lh_m, nb))
+                                                            if (not (head(tail(us)) in sink_m))
                                                             else None
                                                         )
-                                                        if al_truthy(xa_air_r1_no_lh_path_p(head(us), b, idom, lh_m, nb))
+                                                        if (not (head(us) in sink_m))
                                                         else None
                                                     )
-                                                    if al_truthy(xa_air_r1_dom_p(b, head(tail(us)), idom, nb))
+                                                    if (not (head(tail(us)) in sunk_from))
                                                     else None
                                                 )
-                                                if al_truthy(xa_air_r1_dom_p(b, head(us), idom, nb))
+                                                if (not (head(us) in sunk_from))
                                                 else None
                                             )
                                             if (not al_num_eq(head(tail(us)), b))
@@ -3531,18 +3560,20 @@ def xa_air_r1_sbr_scan(blocks: list[Any], insts: list[Any], i: int, b: int, lm, 
             sm1 = map_put(sink_m, t0, cons(ins, sink_m.get(t0)))
             sm2 = map_put(sm1, t1, cons(ins2, sm1.get(t1)))
             cs1 = map_put(csub_m, t1, map_put((csub_m.get(t1) if (t1 in csub_m) else {}), dn, [sym("var"), dn2]))
-            return xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, map_put(taken, dn2, True), sm2, cs1, kept, True)
+            return xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, map_put(taken, dn2, True), sm2, cs1, sunk_from, kept, True)
         else:
-            return xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, cons(ins, kept), chg)
+            return xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, sunk_from, cons(ins, kept), chg)
 
 # local
-def xa_air_r1_sbr_blks(blocks: list[Any], b: int, nb: int, lm, um, idom, lh_m, vt, taken, sink_m, csub_m, edits, chg):
-    if (b >= nb):
+def xa_air_r1_sbr_blks(blocks: list[Any], rrpo, nb: int, lm, um, idom, lh_m, vt, taken, sink_m, csub_m, sunk_from, edits, chg):
+    if (rrpo is None):
         return [edits, sink_m, csub_m, chg]
     else:
+        b = head(rrpo)
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
-        r = xa_air_r1_sbr_scan(blocks, insts, al_wrap((al_len(insts) - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, None, None)
+        r = xa_air_r1_sbr_scan(blocks, insts, al_wrap((al_len(insts) - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, sunk_from, None, None)
+        bchg = nth(4, r)
         ed1 = (
             map_put(edits, b, xa_air_mk_blk(
                 b,
@@ -3552,10 +3583,10 @@ def xa_air_r1_sbr_blks(blocks: list[Any], b: int, nb: int, lm, um, idom, lh_m, v
                 xa_air_blk_term(blk),
                 xa_air_blk_attrs(blk)
             ))
-            if al_truthy(nth(4, r))
+            if al_truthy(bchg)
             else edits
         )
-        return xa_air_r1_sbr_blks(blocks, al_wrap((b + 1)), nb, lm, um, idom, lh_m, vt, nth(1, r), nth(2, r), nth(3, r), ed1, (chg if al_truthy(chg) else nth(4, r)))
+        return xa_air_r1_sbr_blks(blocks, tail(rrpo), nb, lm, um, idom, lh_m, vt, nth(1, r), nth(2, r), nth(3, r), (map_put(sunk_from, b, True) if al_truthy(bchg) else sunk_from), ed1, (chg if al_truthy(chg) else bchg))
 
 # local
 def xa_air_opt_r1_sink_br_once(fn):
@@ -3567,18 +3598,22 @@ def xa_air_opt_r1_sink_br_once(fn):
         return fn
     else:
         pri = xa_air_opt_blks_pri(blocks, blkidx)
+        rpo = nth(1, pri)
         idom = nth(2, pri)
-        lh_m = xa_air_r1_lh_set(blocks, 0, nb, {})
-        lm = xa_air_r1_lca_blks(blocks, 0, nb, {}, idom)
-        um = xa_air_r1_uses_blks(blocks, 0, nb, {})
-        r = xa_air_r1_sbr_blks(blocks, 0, nb, lm, um, idom, lh_m, vt, {}, {}, {}, {}, None)
-        if (not al_truthy(nth(3, r))):
+        if (not al_num_eq(xa_list_len(rpo), nb)):
             return fn
         else:
-            return xa_air_opt_rebuild_fn(
-                fn,
-                xa_air_r1_sink_apply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), None)
-            )
+            lh_m = xa_air_r1_lh_set(blocks, 0, nb, {})
+            lm = xa_air_r1_lca_blks(blocks, 0, nb, {}, idom)
+            um = xa_air_r1_uses_blks(blocks, 0, nb, {})
+            r = xa_air_r1_sbr_blks(blocks, reverse(rpo), nb, lm, um, idom, lh_m, vt, {}, {}, {}, {}, {}, None)
+            if (not al_truthy(nth(3, r))):
+                return fn
+            else:
+                return xa_air_opt_rebuild_fn(
+                    fn,
+                    xa_air_r1_sink_apply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), None)
+                )
 
 # True when `v` is proven in `[0, 2^56)`: either directly in `len-m` (object length `< 2^56`), or saturating
 # subtraction `(l.select c (l.sub ln rhs) (i 0))` where `c = (l.uge ln rhs)` on the exact same `ln in len-m` and `rhs`.

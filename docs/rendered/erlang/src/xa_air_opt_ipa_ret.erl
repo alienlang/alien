@@ -6567,14 +6567,25 @@ xa_air_ipa_hrel_insts(Insts, I, N, Valtbl, Cands, Vrm, St, Cm, Nprng, Nrel, Wide
                                 al_pairp(al_cdr(Args)) andalso
                                 (xa_air_v_op_tag(al_nth(0, Args)) =:= var)) of
                                 true -> Lb_1 = maps:get(("lbv:" ++ xa_air_v_op_arg1(al_nth(0, Args))), St, nil),
+                                Ra_2 = xa_air_ipa_lr_val_rng(al_nth(0, Args), Vrm),
                                 Rb_2 = xa_air_ipa_lr_val_rng(al_nth(1, Args), Vrm),
-                                case ((is_list(Lb_1) andalso Lb_1 =/= []) andalso
-                                    (is_list(Rb_2) andalso Rb_2 =/= []) andalso
+                                K_1 = case ((is_list(Rb_2) andalso Rb_2 =/= []) andalso
                                     (not al_null(al_car(Rb_2))) andalso
-                                    (al_car(Rb_2) =:= al_cdr(Rb_2)) andalso
-                                    ((al_cdr(Lb_1) + al_car(Rb_2)) >= 0) andalso
-                                    ((al_cdr(Lb_1) + al_car(Rb_2)) =< 64)) of
-                                    true -> al_put(St, ("lbv:" ++ D0), al_cons(al_car(Lb_1), (al_cdr(Lb_1) + al_car(Rb_2))));
+                                    (al_car(Rb_2) =:= al_cdr(Rb_2))) of
+                                    true -> al_car(Rb_2);
+                                    false -> nil
+                                end,
+                                NoWrap = ((not (K_1 =:= nil orelse K_1 =:= [])) andalso
+                                    (is_list(Ra_2) andalso Ra_2 =/= []) andalso
+                                    (not al_null(al_car(Ra_2))) andalso
+                                    ((al_car(Ra_2) - K_1) >= -1152921504606846976) andalso
+                                    ((K_1 >= 0) orelse
+                                        ((not al_null(al_cdr(Ra_2))) andalso ((al_cdr(Ra_2) - K_1) =< 1152921504606846975)))),
+                                case ((is_list(Lb_1) andalso Lb_1 =/= []) andalso
+                                    al_truthy(NoWrap) andalso
+                                    ((al_cdr(Lb_1) + K_1) >= 0) andalso
+                                    ((al_cdr(Lb_1) + K_1) =< 64)) of
+                                    true -> al_put(St, ("lbv:" ++ D0), al_cons(al_car(Lb_1), (al_cdr(Lb_1) + K_1)));
                                     false -> St
                                 end;
                                 false -> St

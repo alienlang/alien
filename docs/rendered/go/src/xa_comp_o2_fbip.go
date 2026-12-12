@@ -3494,7 +3494,7 @@ func xaAirR1PushPinned(v []any, i int64, n int64, acc any) any {
 }
 
 // local
-func xaAirR1SinkScanBlk(blocks []any, insts []any, i int64, b int64, coldM any, um any, vt any, taken any, sinkM any, csubM any, kept any, chg any) any {
+func xaAirR1SinkScanBlk(blocks []any, insts []any, i int64, b int64, coldM any, um any, vt any, taken any, sinkM any, csubM any, sunkFrom any, kept any, chg any) any {
 	if (i < 0) {
 		return []any{xaAirListToVec(kept), taken, sinkM, csubM, chg}
 	} else {
@@ -3509,7 +3509,12 @@ func xaAirR1SinkScanBlk(blocks []any, insts []any, i int64, b int64, coldM any, 
 				return alAnd(
 					(!(alEq(tgts, alSym("many")))),
 					func() any {
-						return alAnd(xaAirR1PureSinkOpP(op), func() any { return xaAirR1NoValArgsP(xaAirInstArgs(ins), vt) })
+						return alAnd(
+							(!(alHas(csubM, b))),
+							func() any {
+								return alAnd(xaAirR1PureSinkOpP(op), func() any { return xaAirR1NoValArgsP(xaAirInstArgs(ins), vt) })
+							},
+						)
 					},
 				)
 			},
@@ -3518,6 +3523,7 @@ func xaAirR1SinkScanBlk(blocks []any, insts []any, i int64, b int64, coldM any, 
 			(alTail(tgts) == nil) &&
 			(!(alHead(tgts) == b)) &&
 			alHas(coldM, alHead(tgts)) &&
+			(!(alHas(csubM, alHead(tgts)))) &&
 			(!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, alHead(tgts), dn))))) {
 			t0 := alHead(tgts)
 			return xaAirR1SinkScanBlk(
@@ -3531,6 +3537,7 @@ func xaAirR1SinkScanBlk(blocks []any, insts []any, i int64, b int64, coldM any, 
 				taken,
 				alPut(sinkM, t0, alCons(ins, alGet(sinkM, t0))),
 				csubM,
+				sunkFrom,
 				kept,
 				true,
 			)
@@ -3541,6 +3548,12 @@ func xaAirR1SinkScanBlk(blocks []any, insts []any, i int64, b int64, coldM any, 
 			(!(alHead(alTail(tgts)) == b)) &&
 			alHas(coldM, alHead(tgts)) &&
 			alHas(coldM, alHead(alTail(tgts))) &&
+			(!(alHas(sunkFrom, alHead(tgts)))) &&
+			(!(alHas(sunkFrom, alHead(alTail(tgts))))) &&
+			(!(alHas(sinkM, alHead(tgts)))) &&
+			(!(alHas(sinkM, alHead(alTail(tgts))))) &&
+			(!(alHas(csubM, alHead(tgts)))) &&
+			(!(alHas(csubM, alHead(alTail(tgts))))) &&
 			(!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, alHead(tgts), dn)))) &&
 			(!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, alHead(alTail(tgts)), dn))))) {
 			t0 := alHead(tgts)
@@ -3569,6 +3582,7 @@ func xaAirR1SinkScanBlk(blocks []any, insts []any, i int64, b int64, coldM any, 
 				alPut(taken, dn2, true),
 				sm2,
 				cs1,
+				sunkFrom,
 				kept,
 				true,
 			)
@@ -3584,6 +3598,7 @@ func xaAirR1SinkScanBlk(blocks []any, insts []any, i int64, b int64, coldM any, 
 				taken,
 				sinkM,
 				csubM,
+				sunkFrom,
 				alCons(ins, kept),
 				chg,
 			)
@@ -3607,12 +3622,13 @@ func xaAirR1ColdSet(blocks []any, b int64, nb int64, m any) any {
 }
 
 // local
-func xaAirR1SinkBlks(blocks []any, b int64, nb int64, coldM any, um any, vt any, taken any, sinkM any, csubM any, edits any, chg any) any {
-	if (b >= nb) {
+func xaAirR1SinkBlks(blocks []any, rrpo any, coldM any, um any, vt any, taken any, sinkM any, csubM any, sunkFrom any, edits any, chg any) any {
+	if (rrpo == nil) {
 		return []any{edits, sinkM, csubM, chg}
-	} else if alHas(coldM, b) {
-		return xaAirR1SinkBlks(blocks, alWrap((b + 1)), nb, coldM, um, vt, taken, sinkM, csubM, edits, chg)
+	} else if alHas(coldM, alHead(rrpo)) {
+		return xaAirR1SinkBlks(blocks, alTail(rrpo), coldM, um, vt, taken, sinkM, csubM, sunkFrom, edits, chg)
 	} else {
+		b := alHead(rrpo)
 		blk := alVecRef(blocks, b)
 		insts := xaAirBlkInsts(blk)
 		r := xaAirR1SinkScanBlk(
@@ -3626,11 +3642,13 @@ func xaAirR1SinkBlks(blocks []any, b int64, nb int64, coldM any, um any, vt any,
 			taken,
 			sinkM,
 			csubM,
+			sunkFrom,
 			nil,
 			nil,
 		)
+		bchg := nth(4, r)
 		ed1 := func() any {
-			if alTruthy(nth(4, r)) {
+			if alTruthy(bchg) {
 				return alPut(edits, b, xaAirMkBlk(
 					b,
 					xaAirBlkName(blk),
@@ -3645,16 +3663,16 @@ func xaAirR1SinkBlks(blocks []any, b int64, nb int64, coldM any, um any, vt any,
 		}()
 		return xaAirR1SinkBlks(
 			blocks,
-			alWrap((b + 1)),
-			nb,
+			alTail(rrpo),
 			coldM,
 			um,
 			vt,
 			nth(1, r),
 			nth(2, r),
 			nth(3, r),
+			func() any { if alTruthy(bchg) { return alPut(sunkFrom, b, true) }; return sunkFrom }(),
 			ed1,
-			alOr(chg, func() any { return nth(4, r) }),
+			alOr(chg, func() any { return bchg }),
 		)
 	}
 }
@@ -3729,24 +3747,30 @@ func xaAirOptR1SinkOnce(fn any) any {
 	if (alLen(coldM) == 0) {
 		return fn
 	} else {
-		um := xaAirR1UsesBlks(blocks, 0, nb, map[any]any{})
-		r := xaAirR1SinkBlks(
-			blocks,
-			0,
-			nb,
-			coldM,
-			um,
-			vt,
-			map[any]any{},
-			map[any]any{},
-			map[any]any{},
-			map[any]any{},
-			nil,
-		)
-		if (!(alTruthy(nth(3, r)))) {
+		pri := xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
+		rpo := nth(1, pri)
+		if (!(xaListLen(rpo) == nb)) {
 			return fn
 		} else {
-			return xaAirOptRebuildFn(fn, xaAirR1SinkApply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), nil))
+			um := xaAirR1UsesBlks(blocks, 0, nb, map[any]any{})
+			r := xaAirR1SinkBlks(
+				blocks,
+				reverse(rpo),
+				coldM,
+				um,
+				vt,
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				nil,
+			)
+			if (!(alTruthy(nth(3, r)))) {
+				return fn
+			} else {
+				return xaAirOptRebuildFn(fn, xaAirR1SinkApply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), nil))
+			}
 		}
 	}
 }
