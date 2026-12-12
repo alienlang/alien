@@ -1383,16 +1383,8 @@ def xa_air_opt_l_dp_fn_nogc_p(blocks: list[Any], b: int, nb: int):
 def xa_air_opt_l_dp_pure_st(st, nogc_notc_p):
     pm = al_at(st, 4)
     am = al_at(st, 5)
-    pm1 = (
-        pm
-        if al_truthy(nogc_notc_p)
-        else (pm if al_num_eq(al_len(pm), 0) else xa_air_opt_dp_keep_ptr_inv(map_keys(pm), pm, {}))
-    )
-    am1 = (
-        am
-        if al_truthy(nogc_notc_p)
-        else (am if al_num_eq(al_len(am), 0) else xa_air_opt_dp_keep_vl(map_keys(am), am, {}))
-    )
+    pm1 = (pm if al_truthy(nogc_notc_p) else (pm if al_num_eq(al_len(pm), 0) else xa_air_opt_dp_keep_ptr_inv(map_keys(pm), pm, {})))
+    am1 = (am if al_truthy(nogc_notc_p) else (am if al_num_eq(al_len(am), 0) else xa_air_opt_dp_keep_vl(map_keys(am), am, {})))
     return [al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), pm1, am1, al_at(st, 6), al_at(st, 7)]
 
 # True when `opnd` is an `i64` SSA variable or signed 64-bit integer immediate.
@@ -1949,7 +1941,16 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
             al_equal(op, "call.rt") and
             pairp(tail(args)) and
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
-            al_truthy(xa_air_opt_dp_len_pres_rt_p(xa_air_v_callee_name(args)))) else None))
+            al_truthy((
+                lambda rtn:
+                    al_or(
+                        xa_air_opt_dp_len_pres_rt_p(rtn),
+                        lambda: (
+                            (al_equal(rtn, "rt_fbip_vec_set") or al_equal(rtn, "rt_b_vec_set")) and
+                            al_bool((("s104:" + xa_air_opt_dp_ref_get(xa_air_v_op_arg1(nth(1, args)), ptr_m0a)) in ptr_m0a))
+                        )
+                    )
+            )(xa_air_v_callee_name(args)))) else None))
         ptr_m0 = (
             ptr_m0a
             if (ref_src is None)

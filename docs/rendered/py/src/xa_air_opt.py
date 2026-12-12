@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 203 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2035,7 +2035,8 @@ def xa_air_opt_l_dp_srng_edge_shl(cinfo, pol, valtbl, ptr_m, srng):
     else:
         return xa_air_opt_l_dp_srng_unshl3_var(nth(2, cinfo), ptr_m, xa_air_opt_l_dp_srng_unshl3_var(nth(1, cinfo), ptr_m, s1))
 
-# True when runtime routine `rtn` returns a fixed-length vector with identical subtag and element count as arg 0.
+# True when runtime routine `rtn` returns a packed fixed-length vector with identical subtag and element count as arg 0.
+# Plain `rt_{fbip,b}_vec_set` are excluded because `rt_vec_set_raw` converts raw structs (subtags 120/152) to subtag 104.
 def xa_air_opt_dp_len_pres_rt_p(rtn):
     return (
         stringp(rtn) and
@@ -2079,13 +2080,7 @@ def xa_air_opt_dp_len_pres_rt_p(rtn):
                                                                                     al_equal(rtn, "rt_fbip_i32_vec_set") or
                                                                                     (
                                                                                         al_equal(rtn, "rt_b_i32_vec_set") or
-                                                                                        (
-                                                                                            al_equal(rtn, "rt_fbip_f32_vec_set") or
-                                                                                            (
-                                                                                                al_equal(rtn, "rt_b_f32_vec_set") or
-                                                                                                (al_equal(rtn, "rt_fbip_vec_set") or al_equal(rtn, "rt_b_vec_set"))
-                                                                                            )
-                                                                                        )
+                                                                                        (al_equal(rtn, "rt_fbip_f32_vec_set") or al_equal(rtn, "rt_b_f32_vec_set"))
                                                                                     )
                                                                                 )
                                                                             )
@@ -2232,20 +2227,21 @@ def xa_air_pwf_jump_tgt(blk, blkidx, nargs):
 
 # Fast-store tail `(j-id . p-extra-or-nil)` of site `s`: accepts 1-block `P -> J(v)` or 2-block `P -> P2 -> J(v)`.
 # local
-def xa_air_pwf_p_tail(p, v, blocks, blkidx, preds):
+def xa_air_pwf_p_tail(p, v, blocks, blkidx, preds, irr):
     jp1 = xa_air_pwf_jump_tgt(al_vec_ref(blocks, p), blkidx, 1)
     if (pairp(jp1) and numberp(head(jp1)) and al_equal(xa_air_pwf_var(head(tail(jp1))), v)):
         return cons(head(jp1), None)
     else:
         jp0 = xa_air_pwf_jump_tgt(al_vec_ref(blocks, p), blkidx, 0)
         p2 = (head(jp0) if (pairp(jp0) and numberp(head(jp0))) else None)
-        ep = (None if (p2 is None) else xa_air_pwf_sole_pred(preds, p2))
+        ep = (None if ((p2 is None) or (p2 in irr)) else xa_air_pwf_sole_pred(preds, p2))
         b2 = (al_vec_ref(blocks, p2) if (pairp(ep) and al_num_eq(nth(0, ep), p)) else None)
         jp2 = (None if (b2 is None) else xa_air_pwf_jump_tgt(b2, blkidx, 1))
         if (pairp(jp2) and
             numberp(head(jp2)) and
             al_equal(xa_air_pwf_var(head(tail(jp2))), v) and
             (xa_air_blk_params(b2) is None) and
+            (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b2), "handler"))) and
             al_truthy(xa_air_pwf_chain_insts_ok_p(xa_air_blk_insts(b2), 0, xa_air_v_ninsts(xa_air_blk_insts(b2))))):
             return cons(head(jp2), p2)
         else:
@@ -2253,11 +2249,11 @@ def xa_air_pwf_p_tail(p, v, blocks, blkidx, preds):
 
 # Join info `(j-id j-param p-extra-or-nil)` of site `s` when `P` (1 or 2 blocks) and `F` join into 2-pred val-param `J`.
 # local
-def xa_air_pwf_site_join(s, blocks, blkidx, preds):
+def xa_air_pwf_site_join(s, blocks, blkidx, preds, irr):
     p = nth(2, s)
     f = nth(3, s)
     v = nth(4, s)
-    pt = xa_air_pwf_p_tail(p, v, blocks, blkidx, preds)
+    pt = xa_air_pwf_p_tail(p, v, blocks, blkidx, preds, irr)
     jf = xa_air_pwf_jump_tgt(al_vec_ref(blocks, f), blkidx, 1)
     if (pairp(pt) and pairp(jf) and numberp(head(jf)) and al_equal(head(pt), head(jf))):
         j = head(pt)
@@ -2267,6 +2263,7 @@ def xa_air_pwf_site_join(s, blocks, blkidx, preds):
         if (al_num_eq(xa_list_len(ps), 1) and
             al_equal(str(xa_air_v_param_type(head(ps))), "val") and
             al_num_eq(xa_list_len(es), 2) and
+            (not (j in irr)) and
             (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(jb), "handler")))):
             return [j, xa_air_v_param_name(head(ps)), tail(pt)]
         else:
@@ -2276,8 +2273,8 @@ def xa_air_pwf_site_join(s, blocks, blkidx, preds):
 
 # Next site `(s2 j-in j-out p2-extra-or-nil)` linked after `s` through `J` (and optional `J -> H2`), else nil.
 # local
-def xa_air_pwf_chain_next(s, blocks, blkidx, preds, uses, hsite):
-    jn = xa_air_pwf_site_join(s, blocks, blkidx, preds)
+def xa_air_pwf_chain_next(s, blocks, blkidx, preds, irr, uses, hsite):
+    jn = xa_air_pwf_site_join(s, blocks, blkidx, preds, irr)
     if (jn is None):
         return None
     else:
@@ -2299,20 +2296,23 @@ def xa_air_pwf_chain_next(s, blocks, blkidx, preds, uses, hsite):
                                         (not (hsite.get(t0) is None)) and
                                         pairp(ep) and
                                         al_num_eq(nth(0, ep), j) and
-                                        (xa_air_blk_params(al_vec_ref(blocks, t0)) is None))
+                                        (xa_air_blk_params(al_vec_ref(blocks, t0)) is None) and
+                                        (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, t0)), "handler"))))
                                     else None
                                 )
-                        )((xa_air_pwf_sole_pred(preds, t0) if numberp(t0) else None))
+                        )((xa_air_pwf_sole_pred(preds, t0) if (numberp(t0) and (not (t0 in irr))) else None))
                 )((head(jt) if pairp(jt) else None))
         )(xa_air_pwf_jump_tgt(jb, blkidx, 0)) if al_truthy(xa_air_pwf_chain_insts_ok_p(ji, 0, jni)) else None))
         s2 = (None if (h2 is None) else hsite.get(h2))
         if ((s2 is None) or
             al_num_eq(h2, nth(0, s)) or
             (not al_equal(nth(4, s2), vj)) or
-            (not al_eq(nth(5, s2), nth(5, s)))):
+            (not al_eq(nth(5, s2), nth(5, s))) or
+            (nth(2, s2) in irr) or
+            al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, nth(2, s2))), "handler"))):
             return None
         else:
-            jn2 = xa_air_pwf_site_join(s2, blocks, blkidx, preds)
+            jn2 = xa_air_pwf_site_join(s2, blocks, blkidx, preds, irr)
             hb2 = al_vec_ref(blocks, h2)
             hi2 = xa_air_blk_insts(hb2)
             hn2 = xa_air_v_ninsts(hi2)
@@ -2336,16 +2336,16 @@ def xa_air_pwf_hsite_map(sites, m):
 
 # Build edge maps `(next-m . prev-m)` over `sites` keyed by site `h`.
 # local
-def xa_air_pwf_chain_edges(sites, blocks, blkidx, preds, uses, hsite, nm, pm):
+def xa_air_pwf_chain_edges(sites, blocks, blkidx, preds, irr, uses, hsite, nm, pm):
     if (sites is None):
         return cons(nm, pm)
     else:
         s = head(sites)
-        nx = xa_air_pwf_chain_next(s, blocks, blkidx, preds, uses, hsite)
+        nx = xa_air_pwf_chain_next(s, blocks, blkidx, preds, irr, uses, hsite)
         if (nx is None):
-            return xa_air_pwf_chain_edges(tail(sites), blocks, blkidx, preds, uses, hsite, nm, pm)
+            return xa_air_pwf_chain_edges(tail(sites), blocks, blkidx, preds, irr, uses, hsite, nm, pm)
         else:
-            return xa_air_pwf_chain_edges(tail(sites), blocks, blkidx, preds, uses, hsite, map_put(nm, nth(0, s), nx), map_put(pm, nth(0, head(nx)), True))
+            return xa_air_pwf_chain_edges(tail(sites), blocks, blkidx, preds, irr, uses, hsite, map_put(nm, nth(0, s), nx), map_put(pm, nth(0, head(nx)), True))
 
 # Follow chain links from `s` into `((s j-in j-out p2-extra) ...)`, returning list in order.
 # local
@@ -2412,7 +2412,7 @@ def xa_air_pwf_chain_noesc_p(steps, blocks, uses, lu):
         else:
             return None
 
-# Clone `insts[i..n)` with fresh `pfc_*` destinations and operand map `sub`, returning `(rev-acc sub fl)`.
+# Clone `insts[i..n)` with fresh `pfc_*` destinations, operand map `sub`, and rewritten `len-of` facts, returning `(rev-acc sub fl)`.
 # local
 def xa_air_pwf_clone_insts(insts, i, n, sub, fl, acc):
     if (i >= n):
@@ -2421,16 +2421,15 @@ def xa_air_pwf_clone_insts(insts, i, n, sub, fl, acc):
         ins = xa_air_v_inst_at(insts, i)
         ds = xa_air_inst_dsts(ins)
         nargs = xa_air_opt_subst_ops(xa_air_inst_args(ins), sub, None)
+        fs = xa_air_inst_facts(ins)
+        nfs = (
+            xa_air_opt_subst_facts(fs, sub, None)
+            if (pairp(fs) and al_truthy(xa_air_opt_subst_facts_need_p(fs, sub)))
+            else fs
+        )
         if (ds is None):
             return xa_air_pwf_clone_insts(insts, al_wrap((i + 1)), n, sub, fl, cons(
-                xa_air_mk_inst(
-                    None,
-                    xa_air_inst_op(ins),
-                    nargs,
-                    xa_air_inst_facts(ins),
-                    xa_air_inst_src(ins),
-                    xa_air_inst_attrs(ins)
-                ),
+                xa_air_mk_inst(None, xa_air_inst_op(ins), nargs, nfs, xa_air_inst_src(ins), xa_air_inst_attrs(ins)),
                 acc
             ))
         else:
@@ -2442,7 +2441,7 @@ def xa_air_pwf_clone_insts(insts, i, n, sub, fl, acc):
                 [[nw, xa_air_v_dst_type(d0)]],
                 xa_air_inst_op(ins),
                 nargs,
-                xa_air_inst_facts(ins),
+                nfs,
                 xa_air_inst_src(ins),
                 xa_air_inst_attrs(ins)
             )
@@ -2487,24 +2486,24 @@ def xa_air_pwf_fuse_steps(steps, blocks, uses, v0, sub, fl, acc, last_j):
 
 # Fuse straight-line chains (`>= 3` sites) in `sites` into single check-free fast-path blocks (`(hmap . fl)`).
 # local
-def xa_air_pwf_fuse_loop(sites, blocks, blkidx, preds, uses, nm, pm, hmap, fl):
+def xa_air_pwf_fuse_loop(sites, blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl):
     if (sites is None):
         return cons(hmap, fl)
     else:
         s = head(sites)
         h = nth(0, s)
         if ((h in pm) or (not (h in nm))):
-            return xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl)
+            return xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl)
         else:
             steps = xa_air_pwf_chain_walk(s, nm, map_put({}, h, True), None)
             if (xa_list_len(steps) < 2):
-                return xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl)
+                return xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl)
             else:
                 cbs = xa_air_pwf_chain_blks(steps, None)
                 lu = xa_air_pwf_local_uses(blocks, cbs, {})
-                jn1 = xa_air_pwf_site_join(s, blocks, blkidx, preds)
+                jn1 = xa_air_pwf_site_join(s, blocks, blkidx, preds, irr)
                 if ((jn1 is None) or (not al_truthy(xa_air_pwf_chain_noesc_p(steps, blocks, uses, lu)))):
-                    return xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl)
+                    return xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl)
                 else:
                     p1 = (nth(2, s) if (nth(2, jn1) is None) else nth(2, jn1))
                     pb1 = al_vec_ref(blocks, p1)
@@ -2528,17 +2527,17 @@ def xa_air_pwf_fuse_loop(sites, blocks, blkidx, preds, uses, nm, pm, hmap, fl):
                         xa_air_blk_attrs(pb1)
                     )
                     hm1 = map_put(xa_air_pwf_cold_ids(cbs, blocks, hmap), p1, np1)
-                    return xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, uses, nm, pm, hm1, nth(1, fr))
+                    return xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hm1, nth(1, fr))
 
 # Fuse straight-line chains of `>= 3` inline FBIP updates on one container into a single check-free fast block
 # (slow path falls through the untouched original chain, marked `"pwf-cold"`). Returns `fn` unchanged if none match.
-def xa_air_pwf_fuse_chains(fn, blocks, nb, blkidx, preds, uses, sites):
+def xa_air_pwf_fuse_chains(fn, blocks, nb, blkidx, preds, irr, uses, sites):
     hsite = xa_air_pwf_hsite_map(sites, {})
-    ep = xa_air_pwf_chain_edges(sites, blocks, blkidx, preds, uses, hsite, {}, {})
+    ep = xa_air_pwf_chain_edges(sites, blocks, blkidx, preds, irr, uses, hsite, {}, {})
     if al_num_eq(al_len(head(ep)), 0):
         return fn
     else:
-        fr = xa_air_pwf_fuse_loop(sites, blocks, blkidx, preds, uses, head(ep), tail(ep), {}, [0, None, xa_air_fn_valtbl(fn), blkidx, {}])
+        fr = xa_air_pwf_fuse_loop(sites, blocks, blkidx, preds, irr, uses, head(ep), tail(ep), {}, [0, None, xa_air_fn_valtbl(fn), blkidx, {}])
         if al_num_eq(al_len(head(fr)), 0):
             return fn
         else:
@@ -3228,4 +3227,198 @@ def xa_air_opt_licm_sink_selftest():
             ],
             None
         )
+
+# Pure zero-alloc zero-fuel read-only runtime callees safe inside read-only PWF/PTW helpers (`ro-fns`).
+def xa_air_pwf_ro_rt_ok_p(rtn):
+    return (
+        al_or(
+            string_eq_at(rtn, 0, "rt_err_"),
+            lambda: al_or(
+                string_eq_at(rtn, 0, "rt_prim_oob"),
+                lambda: al_or(
+                    string_eq_at(rtn, 0, "rt_w1d_err_"),
+                    lambda: (
+                        al_equal(rtn, "rt_sb_stack_err") or
+                        (
+                            al_equal(rtn, "rt_b_u8_vec_ref") or
+                            (
+                                al_equal(rtn, "rt_b_i32_vec_ref") or
+                                (
+                                    al_equal(rtn, "rt_b_u8_vec_u16_at") or
+                                    (
+                                        al_equal(rtn, "rt_b_u8_vec_u32_at") or
+                                        (
+                                            al_equal(rtn, "rt_b_u8_vec_u56_at") or
+                                            (
+                                                al_equal(rtn, "rt_b_u8_vec_len") or
+                                                (
+                                                    al_equal(rtn, "rt_b_i32_vec_len") or
+                                                    (
+                                                        al_equal(rtn, "rt_b_i64_vec_len") or
+                                                        (al_equal(rtn, "rt_b_f64_vec_len") or al_equal(rtn, "rt_b_f32_vec_len"))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if stringp(rtn)
+        else None
+    )
+
+# Scan block instructions for strict zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+def xa_air_pwf_ro_scan_insts(insts, i, n, cs):
+    if (i >= n):
+        return cons(True, cs)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = xa_air_pwf_op(ins)
+        args = xa_air_inst_args(ins)
+        if (al_truthy(xa_air_pwf_safe_op_p(op)) and
+            (not al_equal(op, "l.store")) and
+            (not al_equal(op, "l.storex"))):
+            return xa_air_pwf_ro_scan_insts(insts, al_wrap((i + 1)), n, cs)
+        elif (al_equal(op, "call.rt") and
+            pairp(args) and
+            al_truthy(xa_air_pwf_ro_rt_ok_p(xa_air_v_callee_name(args)))):
+            return xa_air_pwf_ro_scan_insts(insts, al_wrap((i + 1)), n, cs)
+        elif (al_equal(op, "call") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))):
+            return xa_air_pwf_ro_scan_insts(insts, al_wrap((i + 1)), n, cons(str(xa_air_v_op_arg1(head(args))), cs))
+        else:
+            return cons(None, None)
+
+# Scan all blocks of a function for zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+def xa_air_pwf_ro_scan_blks(blocks, b, nb, cs):
+    if (b >= nb):
+        return cons(True, cs)
+    else:
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
+        top = ("" if (term is None) else str(xa_air_term_op(term)))
+        targs = (None if (term is None) else xa_air_term_args(term))
+        if al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")):
+            return cons(None, None)
+        else:
+            ir = xa_air_pwf_ro_scan_insts(xa_air_blk_insts(blk), 0, xa_air_v_ninsts(xa_air_blk_insts(blk)), cs)
+            if (not al_truthy(head(ir))):
+                return cons(None, None)
+            elif (al_equal(top, "jump") or
+                al_equal(top, "br") or
+                al_equal(top, "switch") or
+                al_equal(top, "ret") or
+                al_equal(top, "trap") or
+                al_equal(top, "unreachable")):
+                return xa_air_pwf_ro_scan_blks(blocks, al_wrap((b + 1)), nb, tail(ir))
+            elif (al_equal(top, "tailcall") and
+                pairp(targs) and
+                al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))):
+                return xa_air_pwf_ro_scan_blks(blocks, al_wrap((b + 1)), nb, cons(str(xa_air_v_op_arg1(head(targs))), tail(ir)))
+            else:
+                return cons(None, None)
+
+# Collect candidate read-only functions mapping `name -> callee-list` (excluding `"acr-preempt"`).
+def xa_air_pwf_ro_cands(fns, acc):
+    if (fns is None):
+        return acc
+    else:
+        fn = head(fns)
+        blks = xa_air_fn_blocks(fn)
+        nb = (al_len(blks) if vecp(blks) else 0)
+        ok0 = (
+            al_bool((nb > 0)) and
+            al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "acr-preempt"))))
+        )
+        sr = (xa_air_pwf_ro_scan_blks(blks, 0, nb, None) if al_truthy(ok0) else cons(None, None))
+        return xa_air_pwf_ro_cands(tail(fns), (map_put(acc, str(xa_air_fn_name(fn)), tail(sr)) if al_truthy(head(sr)) else acc))
+
+# True when every callee name in `cs` is present in candidate map `m`.
+def xa_air_pwf_ro_cs_in_p(cs, m):
+    if (cs is None):
+        return True
+    elif (not (head(cs) in m)):
+        return None
+    else:
+        return xa_air_pwf_ro_cs_in_p(tail(cs), m)
+
+# Single pruning round of the read-only callee greatest fixed point; returns `(m1 . changed)`.
+def xa_air_pwf_ro_prune(ks, m, chg):
+    if (ks is None):
+        return cons(m, chg)
+    else:
+        nm = head(ks)
+        if al_truthy(xa_air_pwf_ro_cs_in_p(m.get(nm), m)):
+            return xa_air_pwf_ro_prune(tail(ks), m, chg)
+        else:
+            return xa_air_pwf_ro_prune(tail(ks), map_del(m, nm), True)
+
+# Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions.
+def xa_air_pwf_ro_fns_gfp(fns):
+    return xa_air_pwf_ro_gfp_loop(xa_air_pwf_ro_cands(fns, {}), 16)
+
+# Iterate read-only candidate pruning until convergence (bounded to `rounds`, dropping all if unclosed).
+def xa_air_pwf_ro_gfp_loop(m, rounds):
+    if (rounds <= 0):
+        return {}
+    else:
+        pr = xa_air_pwf_ro_prune(map_keys(m), m, None)
+        if al_truthy(tail(pr)):
+            return xa_air_pwf_ro_gfp_loop(head(pr), al_wrap((rounds - 1)))
+        else:
+            return head(pr)
+
+# Record caller `vps` param indices passed into any required `cplist` slot of a single call's `cargs`.
+def xa_air_ptw_mark_cargs(cplist, cargs, vps, used):
+    if (cplist is None):
+        return used
+    else:
+        ca = nth(head(head(cplist)), cargs)
+        cv = (None if (ca is None) else xa_air_pwf_var(ca))
+        return xa_air_ptw_mark_cargs(tail(cplist), cargs, vps, xa_air_ptw_mark_vp(vps, cv, used))
+
+# Mark matching `(pidx . pnm)` entry in `vps` when `cv` equals `pnm`.
+def xa_air_ptw_mark_vp(vps, cv, used):
+    if ((vps is None) or (cv is None)):
+        return used
+    elif al_equal(tail(head(vps)), cv):
+        return map_put(used, head(head(vps)), True)
+    else:
+        return xa_air_ptw_mark_vp(tail(vps), cv, used)
+
+# Collect caller `vps` param indices forwarded to any candidate callee's required `plist` slots.
+def xa_air_ptw_caller_used(cs, cands, vps, used):
+    if (cs is None):
+        return used
+    else:
+        c = head(cs)
+        cr = cands.get(head(tail(c)))
+        return xa_air_ptw_caller_used(tail(cs), cands, vps, (used if (cr is None) else xa_air_ptw_mark_cargs(cr[1], tail(tail(c)), vps, used)))
+
+# Filter `vps` in original parameter order to entries whose index is present in `used`.
+def xa_air_ptw_filter_vps(vps, used, acc):
+    if (vps is None):
+        return reverse(acc)
+    else:
+        return xa_air_ptw_filter_vps(tail(vps), used, (cons(head(vps), acc) if (head(head(vps)) in used) else acc))
+
+# Infer minimal required writable `plist` for a caller when `sites` is empty, avoiding false checks on read-only params.
+def xa_air_ptw_infer_caller_pl(cs, cands, vps, pl0, sites, nnp):
+    if (pairp(sites) or (not pairp(tail(vps)))):
+        if ((nnp > xa_list_len(pl0)) and (xa_list_len(vps) >= nnp)):
+            return vps
+        else:
+            return pl0
+    else:
+        sub = xa_air_ptw_filter_vps(vps, xa_air_ptw_caller_used(cs, cands, vps, {}), None)
+        if pairp(sub):
+            return sub
+        elif ((nnp > xa_list_len(pl0)) and (xa_list_len(vps) >= nnp)):
+            return vps
+        else:
+            return pl0
 

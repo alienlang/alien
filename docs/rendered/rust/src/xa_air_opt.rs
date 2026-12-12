@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 216 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2385,7 +2385,8 @@ pub fn xa_air_opt_l_dp_srng_edge_shl(cinfo: Val, pol: Val, valtbl: Val, ptr_m: V
     }
 }
 
-/// True when runtime routine `rtn` returns a fixed-length vector with identical subtag and element count as arg 0.
+/// True when runtime routine `rtn` returns a packed fixed-length vector with identical subtag and element count as arg 0.
+/// Plain `rt_{fbip,b}_vec_set` are excluded because `rt_vec_set_raw` converts raw structs (subtags 120/152) to subtag 104.
 pub fn xa_air_opt_dp_len_pres_rt_p(rtn: Val) -> Val {
     (
         stringp(rtn) &&
@@ -2427,13 +2428,7 @@ pub fn xa_air_opt_dp_len_pres_rt_p(rtn: Val) -> Val {
                                                                                 (rtn == "rt_b_f64_vec_set") ||
                                                                                 (
                                                                                     (rtn == "rt_fbip_i32_vec_set") ||
-                                                                                    (
-                                                                                        (rtn == "rt_b_i32_vec_set") ||
-                                                                                        (
-                                                                                            (rtn == "rt_fbip_f32_vec_set") ||
-                                                                                            ((rtn == "rt_b_f32_vec_set") || ((rtn == "rt_fbip_vec_set") || (rtn == "rt_b_vec_set")))
-                                                                                        )
-                                                                                    )
+                                                                                    ((rtn == "rt_b_i32_vec_set") || ((rtn == "rt_fbip_f32_vec_set") || (rtn == "rt_b_f32_vec_set")))
                                                                                 )
                                                                             )
                                                                         )
@@ -2592,20 +2587,21 @@ fn xa_air_pwf_jump_tgt(blk: Val, blkidx: Val, nargs: Val) -> Val {
 
 /// Fast-store tail `(j-id . p-extra-or-nil)` of site `s`: accepts 1-block `P -> J(v)` or 2-block `P -> P2 -> J(v)`.
 // local
-fn xa_air_pwf_p_tail(p: Val, v: Val, blocks: Val, blkidx: Val, preds: Val) -> Val {
+fn xa_air_pwf_p_tail(p: Val, v: Val, blocks: Val, blkidx: Val, preds: Val, irr: Val) -> Val {
     let jp1 = xa_air_pwf_jump_tgt(al_vec_ref(blocks, p), blkidx, 1);
     if (pairp(jp1) && numberp(head(jp1)) && (xa_air_pwf_var(head(tail(jp1))) == v)) {
         cons(head(jp1), None)
     } else {
         let jp0 = xa_air_pwf_jump_tgt(al_vec_ref(blocks, p), blkidx, 0);
         let p2 = (if (pairp(jp0) && numberp(head(jp0))) { head(jp0) } else { None });
-        let ep = (if p2.is_none() { None } else { xa_air_pwf_sole_pred(preds, p2) });
+        let ep = (if (p2.is_none() || irr.contains_key(p2)) { None } else { xa_air_pwf_sole_pred(preds, p2) });
         let b2 = (if (pairp(ep) && (nth(0, ep) == p)) { al_vec_ref(blocks, p2) } else { None });
         let jp2 = (if b2.is_none() { None } else { xa_air_pwf_jump_tgt(b2, blkidx, 1) });
         if (pairp(jp2) &&
             numberp(head(jp2)) &&
             (xa_air_pwf_var(head(tail(jp2))) == v) &&
             xa_air_blk_params(b2).is_none() &&
+            (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b2), "handler"))))) &&
             al_truthy(&(xa_air_pwf_chain_insts_ok_p(xa_air_blk_insts(b2), 0, xa_air_v_ninsts(xa_air_blk_insts(b2)))))) {
             cons(head(jp2), p2)
         } else {
@@ -2616,11 +2612,11 @@ fn xa_air_pwf_p_tail(p: Val, v: Val, blocks: Val, blkidx: Val, preds: Val) -> Va
 
 /// Join info `(j-id j-param p-extra-or-nil)` of site `s` when `P` (1 or 2 blocks) and `F` join into 2-pred val-param `J`.
 // local
-fn xa_air_pwf_site_join(s: Val, blocks: Val, blkidx: Val, preds: Val) -> Val {
+fn xa_air_pwf_site_join(s: Val, blocks: Val, blkidx: Val, preds: Val, irr: Val) -> Val {
     let p = nth(2, s);
     let f = nth(3, s);
     let v = nth(4, s);
-    let pt = xa_air_pwf_p_tail(p, v, blocks, blkidx, preds);
+    let pt = xa_air_pwf_p_tail(p, v, blocks, blkidx, preds, irr);
     let jf = xa_air_pwf_jump_tgt(al_vec_ref(blocks, f), blkidx, 1);
     if (pairp(pt) && pairp(jf) && numberp(head(jf)) && (head(pt) == head(jf))) {
         let j = head(pt);
@@ -2630,6 +2626,7 @@ fn xa_air_pwf_site_join(s: Val, blocks: Val, blkidx: Val, preds: Val) -> Val {
         if ((xa_list_len(ps) == 1) &&
             (xa_air_v_param_type(head(ps)).to_string() == "val") &&
             (xa_list_len(es) == 2) &&
+            (!irr.contains_key(j)) &&
             (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(jb), "handler")))))) {
             vec![j, xa_air_v_param_name(head(ps)), tail(pt)]
         } else {
@@ -2642,8 +2639,8 @@ fn xa_air_pwf_site_join(s: Val, blocks: Val, blkidx: Val, preds: Val) -> Val {
 
 /// Next site `(s2 j-in j-out p2-extra-or-nil)` linked after `s` through `J` (and optional `J -> H2`), else nil.
 // local
-fn xa_air_pwf_chain_next(s: Val, blocks: Val, blkidx: Val, preds: Val, uses: Val, hsite: Val) -> Val {
-    let jn = xa_air_pwf_site_join(s, blocks, blkidx, preds);
+fn xa_air_pwf_chain_next(s: Val, blocks: Val, blkidx: Val, preds: Val, irr: Val, uses: Val, hsite: Val) -> Val {
+    let jn = xa_air_pwf_site_join(s, blocks, blkidx, preds, irr);
     if jn.is_none() {
         None
     } else {
@@ -2656,12 +2653,13 @@ fn xa_air_pwf_chain_next(s: Val, blocks: Val, blkidx: Val, preds: Val, uses: Val
         let h2 = (if (!s2a.is_none()) { j } else { (if al_truthy(&(xa_air_pwf_chain_insts_ok_p(ji, 0, jni))) { {
             let jt = xa_air_pwf_jump_tgt(jb, blkidx, 0);
             let t0 = (if pairp(jt) { head(jt) } else { None });
-            let ep = (if numberp(t0) { xa_air_pwf_sole_pred(preds, t0) } else { None });
+            let ep = (if (numberp(t0) && (!irr.contains_key(t0))) { xa_air_pwf_sole_pred(preds, t0) } else { None });
             if (numberp(t0) &&
                 (!hsite.get(t0).is_none()) &&
                 pairp(ep) &&
                 (nth(0, ep) == j) &&
-                (xa_air_blk_params(al_vec_ref(blocks, t0))).is_none()) {
+                (xa_air_blk_params(al_vec_ref(blocks, t0))).is_none() &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, t0)), "handler")))))) {
                 t0
             } else {
                 None
@@ -2671,10 +2669,12 @@ fn xa_air_pwf_chain_next(s: Val, blocks: Val, blkidx: Val, preds: Val, uses: Val
         if (s2.is_none() ||
             (h2 == nth(0, s)) ||
             (!(nth(4, s2) == vj)) ||
-            (!(al_eq(nth(5, s2), nth(5, s))))) {
+            (!(al_eq(nth(5, s2), nth(5, s)))) ||
+            irr.contains_key(nth(2, s2)) ||
+            al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, nth(2, s2))), "handler")))) {
             None
         } else {
-            let jn2 = xa_air_pwf_site_join(s2, blocks, blkidx, preds);
+            let jn2 = xa_air_pwf_site_join(s2, blocks, blkidx, preds, irr);
             let hb2 = al_vec_ref(blocks, h2);
             let hi2 = xa_air_blk_insts(hb2);
             let hn2 = xa_air_v_ninsts(hi2);
@@ -2704,16 +2704,16 @@ fn xa_air_pwf_hsite_map(sites: Val, m: Val) -> Val {
 
 /// Build edge maps `(next-m . prev-m)` over `sites` keyed by site `h`.
 // local
-fn xa_air_pwf_chain_edges(sites: Val, blocks: Val, blkidx: Val, preds: Val, uses: Val, hsite: Val, nm: Val, pm: Val) -> Val {
+fn xa_air_pwf_chain_edges(sites: Val, blocks: Val, blkidx: Val, preds: Val, irr: Val, uses: Val, hsite: Val, nm: Val, pm: Val) -> Val {
     if sites.is_none() {
         cons(nm, pm)
     } else {
         let s = head(sites);
-        let nx = xa_air_pwf_chain_next(s, blocks, blkidx, preds, uses, hsite);
+        let nx = xa_air_pwf_chain_next(s, blocks, blkidx, preds, irr, uses, hsite);
         if nx.is_none() {
-            xa_air_pwf_chain_edges(tail(sites), blocks, blkidx, preds, uses, hsite, nm, pm)
+            xa_air_pwf_chain_edges(tail(sites), blocks, blkidx, preds, irr, uses, hsite, nm, pm)
         } else {
-            xa_air_pwf_chain_edges(tail(sites), blocks, blkidx, preds, uses, hsite, map_put(nm, nth(0, s), nx), map_put(pm, nth(0, head(nx)), true))
+            xa_air_pwf_chain_edges(tail(sites), blocks, blkidx, preds, irr, uses, hsite, map_put(nm, nth(0, s), nx), map_put(pm, nth(0, head(nx)), true))
         }
     }
 }
@@ -2794,7 +2794,7 @@ fn xa_air_pwf_chain_noesc_p(steps: Val, blocks: Val, uses: Val, lu: Val) -> Val 
     }
 }
 
-/// Clone `insts[i..n)` with fresh `pfc_*` destinations and operand map `sub`, returning `(rev-acc sub fl)`.
+/// Clone `insts[i..n)` with fresh `pfc_*` destinations, operand map `sub`, and rewritten `len-of` facts, returning `(rev-acc sub fl)`.
 // local
 fn xa_air_pwf_clone_insts(insts: Val, i: Val, n: Val, sub: Val, fl: Val, acc: Val) -> Val {
     if (i >= n) {
@@ -2803,16 +2803,15 @@ fn xa_air_pwf_clone_insts(insts: Val, i: Val, n: Val, sub: Val, fl: Val, acc: Va
         let ins = xa_air_v_inst_at(insts, i);
         let ds = xa_air_inst_dsts(ins);
         let nargs = xa_air_opt_subst_ops(xa_air_inst_args(ins), sub, None);
+        let fs = xa_air_inst_facts(ins);
+        let nfs = if (pairp(fs) && al_truthy(&(xa_air_opt_subst_facts_need_p(fs, sub)))) {
+            xa_air_opt_subst_facts(fs, sub, None)
+        } else {
+            fs
+        };
         if ds.is_none() {
             xa_air_pwf_clone_insts(insts, al_wrap((i + 1)), n, sub, fl, cons(
-                xa_air_mk_inst(
-                    None,
-                    xa_air_inst_op(ins),
-                    nargs,
-                    xa_air_inst_facts(ins),
-                    xa_air_inst_src(ins),
-                    xa_air_inst_attrs(ins)
-                ),
+                xa_air_mk_inst(None, xa_air_inst_op(ins), nargs, nfs, xa_air_inst_src(ins), xa_air_inst_attrs(ins)),
                 acc
             ))
         } else {
@@ -2824,7 +2823,7 @@ fn xa_air_pwf_clone_insts(insts: Val, i: Val, n: Val, sub: Val, fl: Val, acc: Va
                 vec![vec![nw, xa_air_v_dst_type(d0)]],
                 xa_air_inst_op(ins),
                 nargs,
-                xa_air_inst_facts(ins),
+                nfs,
                 xa_air_inst_src(ins),
                 xa_air_inst_attrs(ins)
             );
@@ -2874,24 +2873,24 @@ fn xa_air_pwf_fuse_steps(steps: Val, blocks: Val, uses: Val, v0: Val, sub: Val, 
 
 /// Fuse straight-line chains (`>= 3` sites) in `sites` into single check-free fast-path blocks (`(hmap . fl)`).
 // local
-fn xa_air_pwf_fuse_loop(sites: Val, blocks: Val, blkidx: Val, preds: Val, uses: Val, nm: Val, pm: Val, hmap: Val, fl: Val) -> Val {
+fn xa_air_pwf_fuse_loop(sites: Val, blocks: Val, blkidx: Val, preds: Val, irr: Val, uses: Val, nm: Val, pm: Val, hmap: Val, fl: Val) -> Val {
     if sites.is_none() {
         cons(hmap, fl)
     } else {
         let s = head(sites);
         let h = nth(0, s);
         if (pm.contains_key(h) || (!nm.contains_key(h))) {
-            xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl)
+            xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl)
         } else {
             let steps = xa_air_pwf_chain_walk(s, nm, map_put(HashMap::new(), h, true), None);
             if (xa_list_len(steps) < 2) {
-                xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl)
+                xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl)
             } else {
                 let cbs = xa_air_pwf_chain_blks(steps, None);
                 let lu = xa_air_pwf_local_uses(blocks, cbs, HashMap::new());
-                let jn1 = xa_air_pwf_site_join(s, blocks, blkidx, preds);
+                let jn1 = xa_air_pwf_site_join(s, blocks, blkidx, preds, irr);
                 if (jn1.is_none() || (!(al_truthy(&(xa_air_pwf_chain_noesc_p(steps, blocks, uses, lu)))))) {
-                    xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl)
+                    xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl)
                 } else {
                     let p1 = (if (nth(2, jn1)).is_none() { nth(2, s) } else { nth(2, jn1) });
                     let pb1 = al_vec_ref(blocks, p1);
@@ -2915,7 +2914,7 @@ fn xa_air_pwf_fuse_loop(sites: Val, blocks: Val, blkidx: Val, preds: Val, uses: 
                         xa_air_blk_attrs(pb1)
                     );
                     let hm1 = map_put(xa_air_pwf_cold_ids(cbs, blocks, hmap), p1, np1);
-                    xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, uses, nm, pm, hm1, nth(1, fr))
+                    xa_air_pwf_fuse_loop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hm1, nth(1, fr))
                 }
             }
         }
@@ -2924,13 +2923,13 @@ fn xa_air_pwf_fuse_loop(sites: Val, blocks: Val, blkidx: Val, preds: Val, uses: 
 
 /// Fuse straight-line chains of `>= 3` inline FBIP updates on one container into a single check-free fast block
 /// (slow path falls through the untouched original chain, marked `"pwf-cold"`). Returns `fn` unchanged if none match.
-pub fn xa_air_pwf_fuse_chains(fn_: Val, blocks: Val, nb: Val, blkidx: Val, preds: Val, uses: Val, sites: Val) -> Val {
+pub fn xa_air_pwf_fuse_chains(fn_: Val, blocks: Val, nb: Val, blkidx: Val, preds: Val, irr: Val, uses: Val, sites: Val) -> Val {
     let hsite = xa_air_pwf_hsite_map(sites, HashMap::new());
-    let ep = xa_air_pwf_chain_edges(sites, blocks, blkidx, preds, uses, hsite, HashMap::new(), HashMap::new());
+    let ep = xa_air_pwf_chain_edges(sites, blocks, blkidx, preds, irr, uses, hsite, HashMap::new(), HashMap::new());
     if (head(ep).len() == 0) {
         fn_
     } else {
-        let fr = xa_air_pwf_fuse_loop(sites, blocks, blkidx, preds, uses, head(ep), tail(ep), HashMap::new(), vec![0, None, xa_air_fn_valtbl(fn_), blkidx, HashMap::new()]);
+        let fr = xa_air_pwf_fuse_loop(sites, blocks, blkidx, preds, irr, uses, head(ep), tail(ep), HashMap::new(), vec![0, None, xa_air_fn_valtbl(fn_), blkidx, HashMap::new()]);
         if (head(fr).len() == 0) {
             fn_
         } else {
@@ -3656,6 +3655,225 @@ pub fn xa_air_opt_licm_sink_selftest() -> Val {
             ],
             None
         )
+    }
+}
+
+/// Pure zero-alloc zero-fuel read-only runtime callees safe inside read-only PWF/PTW helpers (`ro-fns`).
+pub fn xa_air_pwf_ro_rt_ok_p(rtn: Val) -> Val {
+    if stringp(rtn) {
+        al_or(
+            string_eq_at(rtn, 0, "rt_err_"),
+            || al_or(
+                string_eq_at(rtn, 0, "rt_prim_oob"),
+                || al_or(
+                    string_eq_at(rtn, 0, "rt_w1d_err_"),
+                    || (
+                        (rtn == "rt_sb_stack_err") ||
+                        (
+                            (rtn == "rt_b_u8_vec_ref") ||
+                            (
+                                (rtn == "rt_b_i32_vec_ref") ||
+                                (
+                                    (rtn == "rt_b_u8_vec_u16_at") ||
+                                    (
+                                        (rtn == "rt_b_u8_vec_u32_at") ||
+                                        (
+                                            (rtn == "rt_b_u8_vec_u56_at") ||
+                                            (
+                                                (rtn == "rt_b_u8_vec_len") ||
+                                                (
+                                                    (rtn == "rt_b_i32_vec_len") ||
+                                                    ((rtn == "rt_b_i64_vec_len") || ((rtn == "rt_b_f64_vec_len") || (rtn == "rt_b_f32_vec_len")))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        None
+    }
+}
+
+/// Scan block instructions for strict zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+pub fn xa_air_pwf_ro_scan_insts(insts: Val, i: Val, n: Val, cs: Val) -> Val {
+    if (i >= n) {
+        cons(true, cs)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_pwf_op(ins);
+        let args = xa_air_inst_args(ins);
+        if (al_truthy(&(xa_air_pwf_safe_op_p(op))) && (!(op == "l.store")) && (!(op == "l.storex"))) {
+            xa_air_pwf_ro_scan_insts(insts, al_wrap((i + 1)), n, cs)
+        } else if ((op == "call.rt") &&
+            pairp(args) &&
+            al_truthy(&(xa_air_pwf_ro_rt_ok_p(xa_air_v_callee_name(args))))) {
+            xa_air_pwf_ro_scan_insts(insts, al_wrap((i + 1)), n, cs)
+        } else if ((op == "call") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+            xa_air_pwf_ro_scan_insts(insts, al_wrap((i + 1)), n, cons(xa_air_v_op_arg1(head(args)).to_string(), cs))
+        } else {
+            cons(None, None)
+        }
+    }
+}
+
+/// Scan all blocks of a function for zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+pub fn xa_air_pwf_ro_scan_blks(blocks: Val, b: Val, nb: Val, cs: Val) -> Val {
+    if (b >= nb) {
+        cons(true, cs)
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let top = (if term.is_none() { "" } else { xa_air_term_op(term).to_string() });
+        let targs = (if term.is_none() { None } else { xa_air_term_args(term) });
+        if al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) {
+            cons(None, None)
+        } else {
+            let ir = xa_air_pwf_ro_scan_insts(xa_air_blk_insts(blk), 0, xa_air_v_ninsts(xa_air_blk_insts(blk)), cs);
+            if (!al_truthy(&(head(ir)))) {
+                cons(None, None)
+            } else if ((top == "jump") ||
+                (top == "br") ||
+                (top == "switch") ||
+                (top == "ret") ||
+                (top == "trap") ||
+                (top == "unreachable")) {
+                xa_air_pwf_ro_scan_blks(blocks, al_wrap((b + 1)), nb, tail(ir))
+            } else if ((top == "tailcall") && pairp(targs) && al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))) {
+                xa_air_pwf_ro_scan_blks(blocks, al_wrap((b + 1)), nb, cons(xa_air_v_op_arg1(head(targs)).to_string(), tail(ir)))
+            } else {
+                cons(None, None)
+            }
+        }
+    }
+}
+
+/// Collect candidate read-only functions mapping `name -> callee-list` (excluding `"acr-preempt"`).
+pub fn xa_air_pwf_ro_cands(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let fn_ = head(fns);
+        let blks = xa_air_fn_blocks(fn_);
+        let nb = (if vecp(blks) { blks.len() } else { 0 });
+        let ok0 = ((nb > 0) && (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "acr-preempt"))))));
+        let sr = (if al_truthy(&(ok0)) { xa_air_pwf_ro_scan_blks(blks, 0, nb, None) } else { cons(None, None) });
+        xa_air_pwf_ro_cands(tail(fns), if al_truthy(&(head(sr))) {
+            map_put(acc, xa_air_fn_name(fn_).to_string(), tail(sr))
+        } else {
+            acc
+        })
+    }
+}
+
+/// True when every callee name in `cs` is present in candidate map `m`.
+pub fn xa_air_pwf_ro_cs_in_p(cs: Val, m: Val) -> Val {
+    if cs.is_none() {
+        true
+    } else if (!m.contains_key(head(cs))) {
+        None
+    } else {
+        xa_air_pwf_ro_cs_in_p(tail(cs), m)
+    }
+}
+
+/// Single pruning round of the read-only callee greatest fixed point; returns `(m1 . changed)`.
+pub fn xa_air_pwf_ro_prune(ks: Val, m: Val, chg: Val) -> Val {
+    if ks.is_none() {
+        cons(m, chg)
+    } else {
+        let nm = head(ks);
+        if al_truthy(&(xa_air_pwf_ro_cs_in_p(m.get(nm), m))) {
+            xa_air_pwf_ro_prune(tail(ks), m, chg)
+        } else {
+            xa_air_pwf_ro_prune(tail(ks), map_del(m, nm), true)
+        }
+    }
+}
+
+/// Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions.
+pub fn xa_air_pwf_ro_fns_gfp(fns: Val) -> Val {
+    xa_air_pwf_ro_gfp_loop(xa_air_pwf_ro_cands(fns, HashMap::new()), 16)
+}
+
+/// Iterate read-only candidate pruning until convergence (bounded to `rounds`, dropping all if unclosed).
+pub fn xa_air_pwf_ro_gfp_loop(m: Val, rounds: Val) -> Val {
+    if (rounds <= 0) {
+        HashMap::new()
+    } else {
+        let pr = xa_air_pwf_ro_prune(map_keys(m), m, None);
+        if al_truthy(&(tail(pr))) {
+            xa_air_pwf_ro_gfp_loop(head(pr), al_wrap((rounds - 1)))
+        } else {
+            head(pr)
+        }
+    }
+}
+
+/// Record caller `vps` param indices passed into any required `cplist` slot of a single call's `cargs`.
+pub fn xa_air_ptw_mark_cargs(cplist: Val, cargs: Val, vps: Val, used: Val) -> Val {
+    if cplist.is_none() {
+        used
+    } else {
+        let ca = nth(head(head(cplist)), cargs);
+        let cv = (if ca.is_none() { None } else { xa_air_pwf_var(ca) });
+        xa_air_ptw_mark_cargs(tail(cplist), cargs, vps, xa_air_ptw_mark_vp(vps, cv, used))
+    }
+}
+
+/// Mark matching `(pidx . pnm)` entry in `vps` when `cv` equals `pnm`.
+pub fn xa_air_ptw_mark_vp(vps: Val, cv: Val, used: Val) -> Val {
+    if (vps.is_none() || cv.is_none()) {
+        used
+    } else if (tail(head(vps)) == cv) {
+        map_put(used, head(head(vps)), true)
+    } else {
+        xa_air_ptw_mark_vp(tail(vps), cv, used)
+    }
+}
+
+/// Collect caller `vps` param indices forwarded to any candidate callee's required `plist` slots.
+pub fn xa_air_ptw_caller_used(cs: Val, cands: Val, vps: Val, used: Val) -> Val {
+    if cs.is_none() {
+        used
+    } else {
+        let c = head(cs);
+        let cr = cands.get(head(tail(c)));
+        xa_air_ptw_caller_used(tail(cs), cands, vps, (if cr.is_none() { used } else { xa_air_ptw_mark_cargs(cr[1], tail(tail(c)), vps, used) }))
+    }
+}
+
+/// Filter `vps` in original parameter order to entries whose index is present in `used`.
+pub fn xa_air_ptw_filter_vps(vps: Val, used: Val, acc: Val) -> Val {
+    if vps.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_ptw_filter_vps(tail(vps), used, (if used.contains_key(head(head(vps))) { cons(head(vps), acc) } else { acc }))
+    }
+}
+
+/// Infer minimal required writable `plist` for a caller when `sites` is empty, avoiding false checks on read-only params.
+pub fn xa_air_ptw_infer_caller_pl(cs: Val, cands: Val, vps: Val, pl0: Val, sites: Val, nnp: Val) -> Val {
+    if (pairp(sites) || (!pairp(tail(vps)))) {
+        if ((nnp > xa_list_len(pl0)) && (xa_list_len(vps) >= nnp)) {
+            vps
+        } else {
+            pl0
+        }
+    } else {
+        let sub = xa_air_ptw_filter_vps(vps, xa_air_ptw_caller_used(cs, cands, vps, HashMap::new()), None);
+        if pairp(sub) {
+            sub
+        } else if ((nnp > xa_list_len(pl0)) && (xa_list_len(vps) >= nnp)) {
+            vps
+        } else {
+            pl0
+        }
     }
 }
 

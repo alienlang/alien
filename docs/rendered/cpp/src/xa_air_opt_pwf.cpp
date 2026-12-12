@@ -1444,18 +1444,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
 [[nodiscard]] AlVal xa_air_pwf_ro_fns(auto fns, auto acc) {
-  if (al_is_null(fns)) {
-    return acc;
-  } else {
-    const auto fn = al_head(fns);
-    const auto blks = xa_air_fn_blocks(fn);
-    const auto nb = (al_is_vec(blks) ? al_len(blks) : int64_t{0});
-    return xa_air_pwf_ro_fns(
-      al_tail(fns),
-      al_if(((nb > int64_t{0}) && al_truthy(xa_air_pwf_ro_blks_p(blks, int64_t{0}, nb))), [&]() { return al_put(acc, al_str(xa_air_fn_name(fn)), true); }, [&]() { return acc; })
-    );
-  }
+  (void)(acc);
+  return xa_air_pwf_ro_fns_gfp(fns);
 }
 
 /// Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
@@ -2732,7 +2724,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto defs0 = xa_air_pwf_defs(blocks, int64_t{0}, nb, nullptr, int64_t{0}, AlMap{});
   const auto uses0 = xa_air_pwf_uses(blocks, int64_t{0}, nb, AlMap{});
   const auto sites0 = xa_air_pwf_sites(blocks, int64_t{0}, nb, preds0, defs0, uses0, blkidx0, nullptr);
-  const auto fn_c = al_if((xa_list_len(sites0) >= int64_t{3}), [&]() { return xa_air_pwf_fuse_chains(fn, blocks, nb, blkidx0, preds0, uses0, sites0); }, [&]() { return fn; });
+  const auto fn_c = al_if((xa_list_len(sites0) >= int64_t{3}), [&]() { return xa_air_pwf_fuse_chains(fn, blocks, nb, blkidx0, preds0, al_tail(cfg0), uses0, sites0); }, [&]() { return fn; });
   const auto fused = (!(al_eq(fn_c, fn)));
   const auto fn_2 = fn_c;
   const auto blocks_2 = al_if(al_truthy(fused), [&]() { return xa_air_fn_blocks(fn_2); }, [&]() { return blocks; });

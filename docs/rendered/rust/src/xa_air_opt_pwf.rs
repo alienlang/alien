@@ -965,19 +965,10 @@ pub fn xa_air_pwf_ro_blks_p(blocks: Val, b: Val, nb: Val) -> Val {
     }
 }
 
+/// Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
 pub fn xa_air_pwf_ro_fns(fns: Val, acc: Val) -> Val {
-    if fns.is_none() {
-        acc
-    } else {
-        let fn_ = head(fns);
-        let blks = xa_air_fn_blocks(fn_);
-        let nb = (if vecp(blks) { blks.len() } else { 0 });
-        xa_air_pwf_ro_fns(tail(fns), if ((nb > 0) && al_truthy(&(xa_air_pwf_ro_blks_p(blks, 0, nb)))) {
-            map_put(acc, xa_air_fn_name(fn_).to_string(), true)
-        } else {
-            acc
-        })
-    }
+    let _ = acc;
+    xa_air_pwf_ro_fns_gfp(fns)
 }
 
 /// Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
@@ -1929,7 +1920,7 @@ pub fn xa_air_pwf_run(fn_: Val, blocks: Val, nb: Val, ro_fns: Val) -> Val {
     let uses0 = xa_air_pwf_uses(blocks, 0, nb, HashMap::new());
     let sites0 = xa_air_pwf_sites(blocks, 0, nb, preds0, defs0, uses0, blkidx0, None);
     let fn_c = if (xa_list_len(sites0) >= 3) {
-        xa_air_pwf_fuse_chains(fn_, blocks, nb, blkidx0, preds0, uses0, sites0)
+        xa_air_pwf_fuse_chains(fn_, blocks, nb, blkidx0, preds0, tail(cfg0), uses0, sites0)
     } else {
         fn_
     };

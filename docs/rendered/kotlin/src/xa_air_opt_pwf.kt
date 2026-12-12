@@ -823,18 +823,10 @@ fun xaAirPwfRoBlksP(blocks: Any?, b: Any?, nb: Any?): Any? {
     }
 }
 
+// Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
 fun xaAirPwfRoFns(fns: Any?, acc: Any?): Any? {
-    if (fns == null) {
-        return acc
-    } else {
-        val fn = fns.first
-        val blks = xaAirFnBlocks(fn)
-        val nb = if (vecp(blks)) blks.size else 0L
-        return xaAirPwfRoFns(
-            fns.second,
-            if (nb > 0L && xaAirPwfRoBlksP(blks, 0L, nb) != null) (acc + (xaAirFnName(fn).toString() to true)) else acc
-        )
-    }
+    acc
+    return xaAirPwfRoFnsGfp(fns)
 }
 
 // Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
@@ -2018,7 +2010,7 @@ fun xaAirPwfRun(fn: Any?, blocks: Any?, nb: Any?, roFns: Any?): Any? {
     val defs0 = xaAirPwfDefs(blocks, 0L, nb, null, 0L, emptyMap())
     val uses0 = xaAirPwfUses(blocks, 0L, nb, emptyMap())
     val sites0 = xaAirPwfSites(blocks, 0L, nb, preds0, defs0, uses0, blkidx0, null)
-    val fnC = if (xaListLen(sites0) >= 3L) xaAirPwfFuseChains(fn, blocks, nb, blkidx0, preds0, uses0, sites0) else fn
+    val fnC = if (xaListLen(sites0) >= 3L) xaAirPwfFuseChains(fn, blocks, nb, blkidx0, preds0, cfg0.second, uses0, sites0) else fn
     val fused = !(fnC == fn)
     val fn_2 = fnC
     val blocks_2 = if (fused != null) xaAirFnBlocks(fn_2) else blocks

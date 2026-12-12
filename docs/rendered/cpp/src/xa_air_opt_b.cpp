@@ -3220,7 +3220,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_equal(op, "call.rt") &&
         al_is_pair(al_tail(args)) &&
         al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("var")) &&
-        al_truthy(xa_air_opt_dp_len_pres_rt_p(xa_air_v_callee_name(args)))) {
+        al_truthy([&]() -> AlVal {
+          const auto rtn = xa_air_v_callee_name(args);
+          return al_or(
+            xa_air_opt_dp_len_pres_rt_p(rtn),
+            [&]() -> AlVal {
+              return ((al_equal(rtn, "rt_fbip_vec_set") || al_equal(rtn, "rt_b_vec_set")) &&
+                al_has(ptr_m0a, al_cat("s104:", xa_air_opt_dp_ref_get(xa_air_v_op_arg1(al_nth(int64_t{1}, args)), ptr_m0a))));
+            }
+          );
+        }())) {
         return xa_air_v_op_arg1(al_nth(int64_t{1}, args));
       } else {
         return nullptr;

@@ -932,24 +932,10 @@ xa_air_pwf_ro_blks_p(Blocks, B, Nb) ->
             end
     end.
 
+%% Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
 xa_air_pwf_ro_fns(Fns, Acc) ->
-    case (Fns =:= nil orelse Fns =:= []) of
-        true -> Acc;
-        false ->
-            Fn = al_car(Fns),
-            Blks = xa_air_fn_blocks(Fn),
-            Nb = case (is_tuple(Blks) andalso element(1, Blks) =:= al_vec) of
-                true -> al_len(Blks);
-                false -> 0
-            end,
-            xa_air_pwf_ro_fns(
-                al_cdr(Fns),
-                case ((Nb > 0) andalso al_truthy(xa_air_pwf_ro_blks_p(Blks, 0, Nb))) of
-                    true -> al_put(Acc, al_str(xa_air_fn_name(Fn)), true);
-                    false -> Acc
-                end
-            )
-    end.
+    _ = Acc,
+    xa_air_pwf_ro_fns_gfp(Fns).
 
 %% Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 %% ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
@@ -2141,7 +2127,7 @@ xa_air_pwf_run(Fn, Blocks, Nb, RoFns) ->
     Uses0 = xa_air_pwf_uses(Blocks, 0, Nb, #{}),
     Sites0 = xa_air_pwf_sites(Blocks, 0, Nb, Preds0, Defs0, Uses0, Blkidx0, nil),
     FnC = case (xa_list_len(Sites0) >= 3) of
-        true -> xa_air_pwf_fuse_chains(Fn, Blocks, Nb, Blkidx0, Preds0, Uses0, Sites0);
+        true -> xa_air_pwf_fuse_chains(Fn, Blocks, Nb, Blkidx0, Preds0, al_cdr(Cfg0), Uses0, Sites0);
         false -> Fn
     end,
     Fused = (not (FnC =:= Fn)),

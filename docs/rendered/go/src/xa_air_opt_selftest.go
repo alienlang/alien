@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3536,5 +3536,102 @@ func xaAirOptSbBatchFn(fn any) any {
 			return xaAirOptSar3CancelFn(xaAirOptDceFn(xaAirOptRebuildFn(fn, xaAirOptLAppendBlks(merged, 0, nb, extra, nil))))
 		}
 	}
+}
+
+// Build a 3-site PWF chain AIR-L fixture whose intermediate join `j1` loads `(len-of vj1)` so chain fusion clones it.
+// local
+func xaAirOptR496PwfSrc() any {
+	return alCat("(air-module r496_pwf (func f ((v0 val ((kind u8-vec))) (x val (fix))) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n", "  (block h1 ((v0 val ((kind u8-vec))) (x val (fix)))\n", "    (= (sb1 i64) (l.tc.load (type i64) (sym sandbox))) (= (c1 b1) (l.ne sb1 (i 2))) (br c1 w1 f1))\n", "  (block w1 () (= (b1 i64) (l.val.bits v0)) (= (o1 i64) (l.sub b1 (i 5)))\n", "    (= (ow1 i64) (call.rt (sym rt_w1d_vec_writable) o1)) (= (wc1 b1) (l.ne ow1 (i 0))) (br wc1 p1 f1))\n", "  (block p1 () (= (z1 i8) (l.trunc (type i8) (i 1))) (l.store (type i8) v0 (i 11) z1) (jump j1 v0))\n", "  (block f1 () (attrs cold) (= (r1 val) (call.rt (sym rt_fbip_u8_vec_set) v0 (i 0) x)) (jump j1 r1))\n", "  (block j1 ((vj1 val)) (= (ln1 i64) (l.load (type i64) vj1 (i 3)) (facts (len-of vj1)))\n", "    (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) (= (c2 b1) (l.ne sb2 (i 2))) (br c2 w2 f2))\n", "  (block w2 () (= (b2 i64) (l.val.bits vj1)) (= (o2 i64) (l.sub b2 (i 5)))\n", "    (= (ow2 i64) (call.rt (sym rt_w1d_vec_writable) o2)) (= (wc2 b1) (l.ne ow2 (i 0))) (br wc2 p2 f2))\n", "  (block p2 () (= (t2 i8) (l.trunc (type i8) ln1)) (l.store (type i8) vj1 (i 12) t2) (jump j2 vj1))\n", "  (block f2 () (attrs cold) (= (r2 val) (call.rt (sym rt_fbip_u8_vec_set) vj1 (i 8) x)) (jump j2 r2))\n", "  (block j2 ((vj2 val)) (= (sb3 i64) (l.tc.load (type i64) (sym sandbox))) (= (c3 b1) (l.ne sb3 (i 2))) (br c3 w3 f3))\n", "  (block w3 () (= (b3 i64) (l.val.bits vj2)) (= (o3 i64) (l.sub b3 (i 5)))\n", "    (= (ow3 i64) (call.rt (sym rt_w1d_vec_writable) o3)) (= (wc3 b1) (l.ne ow3 (i 0))) (br wc3 p3 f3))\n", "  (block p3 () (= (z3 i8) (l.trunc (type i8) (i 3))) (l.store (type i8) vj2 (i 13) z3) (jump j3 vj2))\n", "  (block f3 () (attrs cold) (= (r3 val) (call.rt (sym rt_fbip_u8_vec_set) vj2 (i 16) x)) (jump j3 r3))\n", "  (block j3 ((vj3 val)) (ret vj3))))\n")
+}
+
+// True when every instruction `len-of` fact in `blocks[b..nb)` references a value present in `vt` and none names `bad`.
+// local
+func xaAirOptR496InstLenofOkP(blocks any, b any, nb any, vt any, bad any) any {
+	if (b >= nb) {
+		return true
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		ok := xaAirOptR496InstsLenofOkP(insts, 0, alLen(insts), vt, bad)
+		if alTruthy(ok) {
+			return xaAirOptR496InstLenofOkP(blocks, alWrap((b + 1)), nb, vt, bad)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Inner loop for `xa-air-opt-r496-inst-lenof-ok-p`.
+// local
+func xaAirOptR496InstsLenofOkP(insts any, i any, n any, vt any, bad any) any {
+	if (i >= n) {
+		return true
+	} else {
+		fs := xaAirInstFacts(alVecRef(insts, i))
+		if alTruthy(xaAirOptR496FactsOkP(fs, vt, bad)) {
+			return xaAirOptR496InstsLenofOkP(insts, alWrap((i + 1)), n, vt, bad)
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when no `("len-of" v)` in `fs` is absent from `vt` or equals `bad`.
+// local
+func xaAirOptR496FactsOkP(fs any, vt any, bad any) any {
+	if (fs == nil) {
+		return true
+	} else if (pairp(alHead(fs)) && alEqual(alStr(alHead(alHead(fs))), "len-of") && pairp(alTail(alHead(fs)))) {
+		vn := alStr(nth(1, alHead(fs)))
+		if (alEqual(vn, bad) || (alGet(vt, vn) == nil)) {
+			return nil
+		} else {
+			return xaAirOptR496FactsOkP(alTail(fs), vt, bad)
+		}
+	} else {
+		return xaAirOptR496FactsOkP(alTail(fs), vt, bad)
+	}
+}
+
+// Regressions for 05712de25 AIR passes: (1) dom-prop must not alias raw-struct `vec` across `rt_b_vec_set` into `s104:`/`vl:`,
+// and (2) PWF straight-line store-chain fusion must rewrite `(len-of vj1)` facts on cloned instructions to `v0`.
+func xaAirOptR496Selftest() any {
+	sDp := alCat("(air-module r496_dp (func f ((v val ((kind vec))) (k val (fix)) (x val)) -> (i64)\n", "  (attrs (effects write alloc trap) loop-opt)\n", "  (block e ((v val ((kind vec))) (k val (fix)) (x val))\n", "    (= (v2 val) (call.rt (sym rt_b_vec_set) v k x))\n", "    (= (h2 i64) (l.load (type i64) v2 (i -5))) (= (sub2 i64) (l.and h2 (i 248)))\n", "    (= (c b1) (l.eq sub2 (i 104))) (br c ok bad))\n", "  (block ok () (= (l2 i64) (l.load (type i64) v2 (i 3))) (= (l1 i64) (l.load (type i64) v (i 3)))\n", "    (= (sum i64) (l.add l2 l1)) (ret sum))\n", "  (block bad () (attrs cold) (ret (i 0)))))\n")
+	pDp := xaAirParseStr(sDp)
+	fDp := func() any { if alTruthy(xaAirErrP(pDp)) { return nil }; return xaAirOptLDomPropFn(alHead(xaAirModFuncs(alTail(pDp)))) }()
+	dpOk := ((!(fDp == nil)) && (xaAirOptStCountOp(fDp, "l.load") == 3))
+	pPw := xaAirParseStr(xaAirOptR496PwfSrc())
+	mPw := func() any { if alTruthy(xaAirErrP(pPw)) { return nil }; return alTail(pPw) }()
+	fPw0 := func() any { if (mPw == nil) { return nil }; return alHead(xaAirModFuncs(mPw)) }()
+	fPw := func() any { if (fPw0 == nil) { return nil }; return xaAirPwfRun(fPw0, xaAirFnBlocks(fPw0), alLen(xaAirFnBlocks(fPw0)), map[any]any{}) }()
+	p1Blk := func() any { if (fPw == nil) { return nil }; return xaAirOptStBlkNamedLike(fPw, "p1") }()
+	vrPw := func() any { if (fPw == nil) { return nil }; return xaAirVerifyModOpts(xaAirMkMod("r496_pwf", nil, []any{fPw}, nil), true) }()
+	pwOk := alAnd(
+		(!(fPw == nil)),
+		func() any {
+			return alAnd(
+				(!(p1Blk == nil)),
+				func() any {
+					return alAnd(
+						(alLen(xaAirBlkInsts(p1Blk)) >= 4),
+						func() any {
+							return alAnd(
+								xaAirOptR496InstLenofOkP([]any{p1Blk}, 0, 1, xaAirFnValtbl(fPw), "vj1"),
+								func() any {
+									return ((!(vrPw == nil)) && (!(alHead(vrPw) == nil)))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	return xaAirOptLicmStFails(
+		[]any{
+			xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
+			xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst"),
+		},
+		nil,
+	)
 }
 

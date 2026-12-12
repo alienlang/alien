@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 133 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -452,6 +452,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_sbb_ops_uses_any_p(auto as, auto dset);
 [[nodiscard]] AlVal xa_air_sbb_insts_uses_any_p(std::vector<AlVal> insts, int64_t i, int64_t n, auto dset);
 [[nodiscard]] AlVal xa_air_sbb_mark_chain(auto ch, auto m);
+[[nodiscard]] AlVal xa_air_opt_r496_insts_lenof_ok_p(auto insts, auto i, auto n, auto vt, auto bad);
+[[nodiscard]] AlVal xa_air_opt_r496_facts_ok_p(auto fs, auto vt, auto bad);
 
 /// Self-test helper looking up an optimized function record by name in an AIR module.
 [[nodiscard]] AlVal xa_air_opt_st_find_fn(auto mod, auto fname) {
@@ -4161,5 +4163,110 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   }
+}
+
+/// Build a 3-site PWF chain AIR-L fixture whose intermediate join `j1` loads `(len-of vj1)` so chain fusion clones it.
+// local
+[[nodiscard]] AlVal xa_air_opt_r496_pwf_src() {
+  return al_cat("(air-module r496_pwf (func f ((v0 val ((kind u8-vec))) (x val (fix))) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n", "  (block h1 ((v0 val ((kind u8-vec))) (x val (fix)))\n", "    (= (sb1 i64) (l.tc.load (type i64) (sym sandbox))) (= (c1 b1) (l.ne sb1 (i 2))) (br c1 w1 f1))\n", "  (block w1 () (= (b1 i64) (l.val.bits v0)) (= (o1 i64) (l.sub b1 (i 5)))\n", "    (= (ow1 i64) (call.rt (sym rt_w1d_vec_writable) o1)) (= (wc1 b1) (l.ne ow1 (i 0))) (br wc1 p1 f1))\n", "  (block p1 () (= (z1 i8) (l.trunc (type i8) (i 1))) (l.store (type i8) v0 (i 11) z1) (jump j1 v0))\n", "  (block f1 () (attrs cold) (= (r1 val) (call.rt (sym rt_fbip_u8_vec_set) v0 (i 0) x)) (jump j1 r1))\n", "  (block j1 ((vj1 val)) (= (ln1 i64) (l.load (type i64) vj1 (i 3)) (facts (len-of vj1)))\n", "    (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) (= (c2 b1) (l.ne sb2 (i 2))) (br c2 w2 f2))\n", "  (block w2 () (= (b2 i64) (l.val.bits vj1)) (= (o2 i64) (l.sub b2 (i 5)))\n", "    (= (ow2 i64) (call.rt (sym rt_w1d_vec_writable) o2)) (= (wc2 b1) (l.ne ow2 (i 0))) (br wc2 p2 f2))\n", "  (block p2 () (= (t2 i8) (l.trunc (type i8) ln1)) (l.store (type i8) vj1 (i 12) t2) (jump j2 vj1))\n", "  (block f2 () (attrs cold) (= (r2 val) (call.rt (sym rt_fbip_u8_vec_set) vj1 (i 8) x)) (jump j2 r2))\n", "  (block j2 ((vj2 val)) (= (sb3 i64) (l.tc.load (type i64) (sym sandbox))) (= (c3 b1) (l.ne sb3 (i 2))) (br c3 w3 f3))\n", "  (block w3 () (= (b3 i64) (l.val.bits vj2)) (= (o3 i64) (l.sub b3 (i 5)))\n", "    (= (ow3 i64) (call.rt (sym rt_w1d_vec_writable) o3)) (= (wc3 b1) (l.ne ow3 (i 0))) (br wc3 p3 f3))\n", "  (block p3 () (= (z3 i8) (l.trunc (type i8) (i 3))) (l.store (type i8) vj2 (i 13) z3) (jump j3 vj2))\n", "  (block f3 () (attrs cold) (= (r3 val) (call.rt (sym rt_fbip_u8_vec_set) vj2 (i 16) x)) (jump j3 r3))\n", "  (block j3 ((vj3 val)) (ret vj3))))\n");
+}
+
+/// True when every instruction `len-of` fact in `blocks[b..nb)` references a value present in `vt` and none names `bad`.
+// local
+[[nodiscard]] AlVal xa_air_opt_r496_inst_lenof_ok_p(auto blocks, auto b, auto nb, auto vt, auto bad) {
+  if (b >= nb) {
+    return true;
+  } else {
+    const auto insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+    const auto ok = xa_air_opt_r496_insts_lenof_ok_p(insts, int64_t{0}, al_len(insts), vt, bad);
+    if (al_truthy(ok)) {
+      return xa_air_opt_r496_inst_lenof_ok_p(blocks, al_fx_add(b, int64_t{1}), nb, vt, bad);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Inner loop for `xa-air-opt-r496-inst-lenof-ok-p`.
+// local
+[[nodiscard]] AlVal xa_air_opt_r496_insts_lenof_ok_p(auto insts, auto i, auto n, auto vt, auto bad) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto fs = xa_air_inst_facts(al_vec_ref(insts, i));
+    if (al_truthy(xa_air_opt_r496_facts_ok_p(fs, vt, bad))) {
+      return xa_air_opt_r496_insts_lenof_ok_p(insts, al_fx_add(i, int64_t{1}), n, vt, bad);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// True when no `("len-of" v)` in `fs` is absent from `vt` or equals `bad`.
+// local
+[[nodiscard]] AlVal xa_air_opt_r496_facts_ok_p(auto fs, auto vt, auto bad) {
+  if (al_is_null(fs)) {
+    return true;
+  } else if (al_is_pair(al_head(fs)) &&
+    al_equal(al_str(al_head(al_head(fs))), "len-of") &&
+    al_is_pair(al_tail(al_head(fs)))) {
+    const auto vn = al_str(al_nth(int64_t{1}, al_head(fs)));
+    if (al_equal(vn, bad) || al_is_null(al_get(vt, vn))) {
+      return nullptr;
+    } else {
+      return xa_air_opt_r496_facts_ok_p(al_tail(fs), vt, bad);
+    }
+  } else {
+    return xa_air_opt_r496_facts_ok_p(al_tail(fs), vt, bad);
+  }
+}
+
+/// Regressions for 05712de25 AIR passes: (1) dom-prop must not alias raw-struct `vec` across `rt_b_vec_set` into `s104:`/`vl:`,
+/// and (2) PWF straight-line store-chain fusion must rewrite `(len-of vj1)` facts on cloned instructions to `v0`.
+[[nodiscard]] AlVal xa_air_opt_r496_selftest() {
+  const auto s_dp = al_cat("(air-module r496_dp (func f ((v val ((kind vec))) (k val (fix)) (x val)) -> (i64)\n", "  (attrs (effects write alloc trap) loop-opt)\n", "  (block e ((v val ((kind vec))) (k val (fix)) (x val))\n", "    (= (v2 val) (call.rt (sym rt_b_vec_set) v k x))\n", "    (= (h2 i64) (l.load (type i64) v2 (i -5))) (= (sub2 i64) (l.and h2 (i 248)))\n", "    (= (c b1) (l.eq sub2 (i 104))) (br c ok bad))\n", "  (block ok () (= (l2 i64) (l.load (type i64) v2 (i 3))) (= (l1 i64) (l.load (type i64) v (i 3)))\n", "    (= (sum i64) (l.add l2 l1)) (ret sum))\n", "  (block bad () (attrs cold) (ret (i 0)))))\n");
+  const auto p_dp = xa_air_parse_str(s_dp);
+  const auto f_dp = al_if(al_truthy(xa_air_err_p(p_dp)), [&]() { return nullptr; }, [&]() { return xa_air_opt_l_dom_prop_fn(al_head(xa_air_mod_funcs(al_tail(p_dp)))); });
+  const auto dp_ok = ((!al_is_null(f_dp)) && (xa_air_opt_st_count_op(f_dp, "l.load") == int64_t{3}));
+  const auto p_pw = xa_air_parse_str(xa_air_opt_r496_pwf_src());
+  const auto m_pw = al_if(al_truthy(xa_air_err_p(p_pw)), [&]() { return nullptr; }, [&]() { return al_tail(p_pw); });
+  const auto f_pw0 = al_if(al_is_null(m_pw), [&]() { return nullptr; }, [&]() { return al_head(xa_air_mod_funcs(m_pw)); });
+  const auto f_pw = al_if(al_is_null(f_pw0), [&]() { return nullptr; }, [&]() { return xa_air_pwf_run(f_pw0, xa_air_fn_blocks(f_pw0), al_len(xa_air_fn_blocks(f_pw0)), AlMap{}); });
+  const auto p1_blk = al_if(al_is_null(f_pw), [&]() { return nullptr; }, [&]() { return xa_air_opt_st_blk_named_like(f_pw, "p1"); });
+  const auto vr_pw = al_if(al_is_null(f_pw), [&]() { return nullptr; }, [&]() { return xa_air_verify_mod_opts(xa_air_mk_mod("r496_pwf", nullptr, al_list(f_pw), nullptr), true); });
+  const auto pw_ok = al_and(
+    (!al_is_null(f_pw)),
+    [&]() -> AlVal {
+      return al_and(
+        (!al_is_null(p1_blk)),
+        [&]() -> AlVal {
+          return al_and(
+            (al_len(xa_air_blk_insts(p1_blk)) >= int64_t{4}),
+            [&]() -> AlVal {
+              return al_and(
+                xa_air_opt_r496_inst_lenof_ok_p(
+                  std::vector<AlVal>{p1_blk},
+                  int64_t{0},
+                  int64_t{1},
+                  xa_air_fn_valtbl(f_pw),
+                  "vj1"
+                ),
+                [&]() -> AlVal {
+                  return ((!al_is_null(vr_pw)) && (!al_is_null(al_head(vr_pw))));
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+  return xa_air_opt_licm_st_fails(
+    al_list(
+      xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
+      xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
+    ),
+    nullptr
+  );
 }
 

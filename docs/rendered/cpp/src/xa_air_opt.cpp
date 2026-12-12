@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 216 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -561,6 +561,8 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
 [[nodiscard]] AlVal xa_air_opt_licm_st_sink_src_c();
 [[nodiscard]] AlVal xa_air_opt_licm_st_sink_src_d();
 [[nodiscard]] AlVal xa_air_opt_licm_st_sink_fns(auto fns, auto acc);
+[[nodiscard]] AlVal xa_air_pwf_ro_gfp_loop(auto m, auto rounds);
+[[nodiscard]] AlVal xa_air_ptw_mark_vp(auto vps, auto cv, auto used);
 
 /// Wraps an integer modulo 2^61 into the signed 61-bit fixnum range [-2^60, 2^60-1].
 /// Used by AIR-H constant folding to preserve wrapping h.fx.* arithmetic semantics.
@@ -3498,7 +3500,8 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
   }
 }
 
-/// True when runtime routine `rtn` returns a fixed-length vector with identical subtag and element count as arg 0.
+/// True when runtime routine `rtn` returns a packed fixed-length vector with identical subtag and element count as arg 0.
+/// Plain `rt_{fbip,b}_vec_set` are excluded because `rt_vec_set_raw` converts raw structs (subtags 120/152) to subtag 104.
 [[nodiscard]] AlVal xa_air_opt_dp_len_pres_rt_p(auto rtn) {
   return (al_is_str(rtn) &&
     (al_equal(rtn, "rt_fbip_u8_vec_set") ||
@@ -3522,9 +3525,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
       al_equal(rtn, "rt_fbip_i32_vec_set") ||
       al_equal(rtn, "rt_b_i32_vec_set") ||
       al_equal(rtn, "rt_fbip_f32_vec_set") ||
-      al_equal(rtn, "rt_b_f32_vec_set") ||
-      al_equal(rtn, "rt_fbip_vec_set") ||
-      al_equal(rtn, "rt_b_vec_set")));
+      al_equal(rtn, "rt_b_f32_vec_set")));
 }
 
 /// Resolve `v` through `ref:` in `pm` (returns `v` when absent).
@@ -3680,7 +3681,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
 
 /// Fast-store tail `(j-id . p-extra-or-nil)` of site `s`: accepts 1-block `P -> J(v)` or 2-block `P -> P2 -> J(v)`.
 // local
-[[nodiscard]] AlVal xa_air_pwf_p_tail(auto p, auto v, auto blocks, auto blkidx, auto preds) {
+[[nodiscard]] AlVal xa_air_pwf_p_tail(auto p, auto v, auto blocks, auto blkidx, auto preds, auto irr) {
   const auto jp1 = xa_air_pwf_jump_tgt(al_vec_ref(blocks, p), blkidx, int64_t{1});
   if (al_is_pair(jp1) &&
     al_is_int(al_head(jp1)) &&
@@ -3689,13 +3690,14 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
   } else {
     const auto jp0 = xa_air_pwf_jump_tgt(al_vec_ref(blocks, p), blkidx, int64_t{0});
     const auto p2 = al_if((al_is_pair(jp0) && al_is_int(al_head(jp0))), [&]() { return al_head(jp0); }, [&]() { return nullptr; });
-    const auto ep = al_if(al_is_null(p2), [&]() { return nullptr; }, [&]() { return xa_air_pwf_sole_pred(preds, p2); });
+    const auto ep = al_if((al_is_null(p2) || al_has(irr, p2)), [&]() { return nullptr; }, [&]() { return xa_air_pwf_sole_pred(preds, p2); });
     const auto b2 = al_if((al_is_pair(ep) && (al_nth(int64_t{0}, ep) == p)), [&]() { return al_vec_ref(blocks, p2); }, [&]() { return nullptr; });
     const auto jp2 = al_if(al_is_null(b2), [&]() { return nullptr; }, [&]() { return xa_air_pwf_jump_tgt(b2, blkidx, int64_t{1}); });
     if (al_is_pair(jp2) &&
       al_is_int(al_head(jp2)) &&
       al_equal(xa_air_pwf_var(al_head(al_tail(jp2))), v) &&
       al_is_null(xa_air_blk_params(b2)) &&
+      (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b2), "handler")))) &&
       al_truthy(xa_air_pwf_chain_insts_ok_p(
         xa_air_blk_insts(b2),
         int64_t{0},
@@ -3710,11 +3712,11 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
 
 /// Join info `(j-id j-param p-extra-or-nil)` of site `s` when `P` (1 or 2 blocks) and `F` join into 2-pred val-param `J`.
 // local
-[[nodiscard]] AlVal xa_air_pwf_site_join(auto s, auto blocks, auto blkidx, auto preds) {
+[[nodiscard]] AlVal xa_air_pwf_site_join(auto s, auto blocks, auto blkidx, auto preds, auto irr) {
   const auto p = al_nth(int64_t{2}, s);
   const auto f = al_nth(int64_t{3}, s);
   const auto v = al_nth(int64_t{4}, s);
-  const auto pt = xa_air_pwf_p_tail(p, v, blocks, blkidx, preds);
+  const auto pt = xa_air_pwf_p_tail(p, v, blocks, blkidx, preds, irr);
   const auto jf = xa_air_pwf_jump_tgt(al_vec_ref(blocks, f), blkidx, int64_t{1});
   if (al_is_pair(pt) &&
     al_is_pair(jf) &&
@@ -3727,6 +3729,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
     if ((xa_list_len(ps) == int64_t{1}) &&
       al_equal(al_str(xa_air_v_param_type(al_head(ps))), "val") &&
       (xa_list_len(es) == int64_t{2}) &&
+      (!(al_has(irr, j))) &&
       (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(jb), "handler"))))) {
       return al_list(j, xa_air_v_param_name(al_head(ps)), al_tail(pt));
     } else {
@@ -3739,8 +3742,8 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
 
 /// Next site `(s2 j-in j-out p2-extra-or-nil)` linked after `s` through `J` (and optional `J -> H2`), else nil.
 // local
-[[nodiscard]] AlVal xa_air_pwf_chain_next(auto s, auto blocks, auto blkidx, auto preds, auto uses, auto hsite) {
-  const auto jn = xa_air_pwf_site_join(s, blocks, blkidx, preds);
+[[nodiscard]] AlVal xa_air_pwf_chain_next(auto s, auto blocks, auto blkidx, auto preds, auto irr, auto uses, auto hsite) {
+  const auto jn = xa_air_pwf_site_join(s, blocks, blkidx, preds, irr);
   if (al_is_null(jn)) {
     return nullptr;
   } else {
@@ -3756,12 +3759,13 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
       } else if (al_truthy(xa_air_pwf_chain_insts_ok_p(ji, int64_t{0}, jni))) {
         const auto jt = xa_air_pwf_jump_tgt(jb, blkidx, int64_t{0});
         const auto t0 = al_if(al_is_pair(jt), [&]() { return al_head(jt); }, [&]() { return nullptr; });
-        const auto ep = al_if(al_is_int(t0), [&]() { return xa_air_pwf_sole_pred(preds, t0); }, [&]() { return nullptr; });
+        const auto ep = al_if((al_is_int(t0) && (!(al_has(irr, t0)))), [&]() { return xa_air_pwf_sole_pred(preds, t0); }, [&]() { return nullptr; });
         if (al_is_int(t0) &&
           (!(al_is_null(al_get(hsite, t0)))) &&
           al_is_pair(ep) &&
           (al_nth(int64_t{0}, ep) == j) &&
-          al_is_null(xa_air_blk_params(al_vec_ref(blocks, t0)))) {
+          al_is_null(xa_air_blk_params(al_vec_ref(blocks, t0))) &&
+          (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, t0)), "handler"))))) {
           return t0;
         } else {
           return nullptr;
@@ -3774,10 +3778,15 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
     if (al_is_null(s2) ||
       (h2 == al_nth(int64_t{0}, s)) ||
       (!(al_equal(al_nth(int64_t{4}, s2), vj))) ||
-      (!(al_eq(al_nth(int64_t{5}, s2), al_nth(int64_t{5}, s))))) {
+      (!(al_eq(al_nth(int64_t{5}, s2), al_nth(int64_t{5}, s)))) ||
+      al_has(irr, al_nth(int64_t{2}, s2)) ||
+      al_truthy(xa_air_v_has_attr_p(
+        xa_air_blk_attrs(al_vec_ref(blocks, al_nth(int64_t{2}, s2))),
+        "handler"
+      ))) {
       return nullptr;
     } else {
-      const auto jn2 = xa_air_pwf_site_join(s2, blocks, blkidx, preds);
+      const auto jn2 = xa_air_pwf_site_join(s2, blocks, blkidx, preds, irr);
       const auto hb2 = al_vec_ref(blocks, h2);
       const auto hi2 = xa_air_blk_insts(hb2);
       const auto hn2 = xa_air_v_ninsts(hi2);
@@ -3814,20 +3823,21 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
 
 /// Build edge maps `(next-m . prev-m)` over `sites` keyed by site `h`.
 // local
-[[nodiscard]] AlVal xa_air_pwf_chain_edges(auto sites, auto blocks, auto blkidx, auto preds, auto uses, auto hsite, auto nm, auto pm) {
+[[nodiscard]] AlVal xa_air_pwf_chain_edges(auto sites, auto blocks, auto blkidx, auto preds, auto irr, auto uses, auto hsite, auto nm, auto pm) {
   if (al_is_null(sites)) {
     return al_cons(nm, pm);
   } else {
     const auto s = al_head(sites);
-    const auto nx = xa_air_pwf_chain_next(s, blocks, blkidx, preds, uses, hsite);
+    const auto nx = xa_air_pwf_chain_next(s, blocks, blkidx, preds, irr, uses, hsite);
     if (al_is_null(nx)) {
-      return xa_air_pwf_chain_edges(al_tail(sites), blocks, blkidx, preds, uses, hsite, nm, pm);
+      return xa_air_pwf_chain_edges(al_tail(sites), blocks, blkidx, preds, irr, uses, hsite, nm, pm);
     } else {
       return xa_air_pwf_chain_edges(
         al_tail(sites),
         blocks,
         blkidx,
         preds,
+        irr,
         uses,
         hsite,
         al_put(nm, al_nth(int64_t{0}, s), nx),
@@ -3922,7 +3932,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
   }
 }
 
-/// Clone `insts[i..n)` with fresh `pfc_*` destinations and operand map `sub`, returning `(rev-acc sub fl)`.
+/// Clone `insts[i..n)` with fresh `pfc_*` destinations, operand map `sub`, and rewritten `len-of` facts, returning `(rev-acc sub fl)`.
 // local
 [[nodiscard]] AlVal xa_air_pwf_clone_insts(auto insts, auto i, auto n, auto sub, auto fl, auto acc) {
   if (i >= n) {
@@ -3931,6 +3941,8 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
     const auto ins = xa_air_v_inst_at(insts, i);
     const auto ds = xa_air_inst_dsts(ins);
     const auto nargs = xa_air_opt_subst_ops(xa_air_inst_args(ins), sub, nullptr);
+    const auto fs = xa_air_inst_facts(ins);
+    const auto nfs = al_if((al_is_pair(fs) && al_truthy(xa_air_opt_subst_facts_need_p(fs, sub))), [&]() { return xa_air_opt_subst_facts(fs, sub, nullptr); }, [&]() { return fs; });
     if (al_is_null(ds)) {
       return xa_air_pwf_clone_insts(
         insts,
@@ -3942,7 +3954,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
           nullptr,
           xa_air_inst_op(ins),
           nargs,
-          xa_air_inst_facts(ins),
+          nfs,
           xa_air_inst_src(ins),
           xa_air_inst_attrs(ins)
         ), acc)
@@ -3956,7 +3968,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
         al_list(al_list(nw, xa_air_v_dst_type(d0))),
         xa_air_inst_op(ins),
         nargs,
-        xa_air_inst_facts(ins),
+        nfs,
         xa_air_inst_src(ins),
         xa_air_inst_attrs(ins)
       );
@@ -4047,24 +4059,24 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
 
 /// Fuse straight-line chains (`>= 3` sites) in `sites` into single check-free fast-path blocks (`(hmap . fl)`).
 // local
-[[nodiscard]] AlVal xa_air_pwf_fuse_loop(auto sites, auto blocks, auto blkidx, auto preds, auto uses, auto nm, auto pm, auto hmap, auto fl) {
+[[nodiscard]] AlVal xa_air_pwf_fuse_loop(auto sites, auto blocks, auto blkidx, auto preds, auto irr, auto uses, auto nm, auto pm, auto hmap, auto fl) {
   if (al_is_null(sites)) {
     return al_cons(hmap, fl);
   } else {
     const auto s = al_head(sites);
     const auto h = al_nth(int64_t{0}, s);
     if (al_has(pm, h) || (!(al_has(nm, h)))) {
-      return xa_air_pwf_fuse_loop(al_tail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl);
+      return xa_air_pwf_fuse_loop(al_tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl);
     } else {
       const auto steps = xa_air_pwf_chain_walk(s, nm, al_put(AlMap{}, h, true), nullptr);
       if (xa_list_len(steps) < int64_t{2}) {
-        return xa_air_pwf_fuse_loop(al_tail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl);
+        return xa_air_pwf_fuse_loop(al_tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl);
       } else {
         const auto cbs = xa_air_pwf_chain_blks(steps, nullptr);
         const auto lu = xa_air_pwf_local_uses(blocks, cbs, AlMap{});
-        const auto jn1 = xa_air_pwf_site_join(s, blocks, blkidx, preds);
+        const auto jn1 = xa_air_pwf_site_join(s, blocks, blkidx, preds, irr);
         if (al_is_null(jn1) || (!(al_truthy(xa_air_pwf_chain_noesc_p(steps, blocks, uses, lu))))) {
-          return xa_air_pwf_fuse_loop(al_tail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl);
+          return xa_air_pwf_fuse_loop(al_tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl);
         } else {
           const auto p1 = al_if(al_is_null(al_nth(int64_t{2}, jn1)), [&]() { return al_nth(int64_t{2}, s); }, [&]() { return al_nth(int64_t{2}, jn1); });
           const auto pb1 = al_vec_ref(blocks, p1);
@@ -4108,6 +4120,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
             blocks,
             blkidx,
             preds,
+            irr,
             uses,
             nm,
             pm,
@@ -4122,9 +4135,9 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
 
 /// Fuse straight-line chains of `>= 3` inline FBIP updates on one container into a single check-free fast block
 /// (slow path falls through the untouched original chain, marked `"pwf-cold"`). Returns `fn` unchanged if none match.
-[[nodiscard]] AlVal xa_air_pwf_fuse_chains(auto fn, auto blocks, auto nb, auto blkidx, auto preds, auto uses, auto sites) {
+[[nodiscard]] AlVal xa_air_pwf_fuse_chains(auto fn, auto blocks, auto nb, auto blkidx, auto preds, auto irr, auto uses, auto sites) {
   const auto hsite = xa_air_pwf_hsite_map(sites, AlMap{});
-  const auto ep = xa_air_pwf_chain_edges(sites, blocks, blkidx, preds, uses, hsite, AlMap{}, AlMap{});
+  const auto ep = xa_air_pwf_chain_edges(sites, blocks, blkidx, preds, irr, uses, hsite, AlMap{}, AlMap{});
   if (al_len(al_head(ep)) == int64_t{0}) {
     return fn;
   } else {
@@ -4133,6 +4146,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
       blocks,
       blkidx,
       preds,
+      irr,
       uses,
       al_head(ep),
       al_tail(ep),
@@ -5028,6 +5042,236 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
       ),
       nullptr
     );
+  }
+}
+
+/// Pure zero-alloc zero-fuel read-only runtime callees safe inside read-only PWF/PTW helpers (`ro-fns`).
+[[nodiscard]] AlVal xa_air_pwf_ro_rt_ok_p(auto rtn) {
+  return al_and(
+    al_is_str(rtn),
+    [&]() -> AlVal {
+      return (al_string_eq_at(rtn, int64_t{0}, "rt_err_") ||
+        al_string_eq_at(rtn, int64_t{0}, "rt_prim_oob") ||
+        al_string_eq_at(rtn, int64_t{0}, "rt_w1d_err_") ||
+        al_equal(rtn, "rt_sb_stack_err") ||
+        al_equal(rtn, "rt_b_u8_vec_ref") ||
+        al_equal(rtn, "rt_b_i32_vec_ref") ||
+        al_equal(rtn, "rt_b_u8_vec_u16_at") ||
+        al_equal(rtn, "rt_b_u8_vec_u32_at") ||
+        al_equal(rtn, "rt_b_u8_vec_u56_at") ||
+        al_equal(rtn, "rt_b_u8_vec_len") ||
+        al_equal(rtn, "rt_b_i32_vec_len") ||
+        al_equal(rtn, "rt_b_i64_vec_len") ||
+        al_equal(rtn, "rt_b_f64_vec_len") ||
+        al_equal(rtn, "rt_b_f32_vec_len"));
+    }
+  );
+}
+
+/// Scan block instructions for strict zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+[[nodiscard]] AlVal xa_air_pwf_ro_scan_insts(auto insts, auto i, auto n, auto cs) {
+  if (i >= n) {
+    return al_cons(true, cs);
+  } else {
+    const auto ins = xa_air_v_inst_at(insts, i);
+    const auto op = xa_air_pwf_op(ins);
+    const auto args = xa_air_inst_args(ins);
+    if (al_truthy(xa_air_pwf_safe_op_p(op)) &&
+      (!(al_equal(op, "l.store"))) &&
+      (!(al_equal(op, "l.storex")))) {
+      return xa_air_pwf_ro_scan_insts(insts, al_fx_add(i, int64_t{1}), n, cs);
+    } else if (al_equal(op, "call.rt") &&
+      al_is_pair(args) &&
+      al_truthy(xa_air_pwf_ro_rt_ok_p(xa_air_v_callee_name(args)))) {
+      return xa_air_pwf_ro_scan_insts(insts, al_fx_add(i, int64_t{1}), n, cs);
+    } else if (al_equal(op, "call") &&
+      al_is_pair(args) &&
+      al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym"))) {
+      return xa_air_pwf_ro_scan_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_cons(al_str(xa_air_v_op_arg1(al_head(args))), cs)
+      );
+    } else {
+      return al_cons(nullptr, nullptr);
+    }
+  }
+}
+
+/// Scan all blocks of a function for zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+[[nodiscard]] AlVal xa_air_pwf_ro_scan_blks(auto blocks, auto b, auto nb, auto cs) {
+  if (b >= nb) {
+    return al_cons(true, cs);
+  } else {
+    const auto blk = al_vec_ref(blocks, b);
+    const auto term = xa_air_blk_term(blk);
+    const auto top = al_if(al_is_null(term), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(term)); });
+    const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
+    if (al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) {
+      return al_cons(nullptr, nullptr);
+    } else {
+      const auto ir = xa_air_pwf_ro_scan_insts(
+        xa_air_blk_insts(blk),
+        int64_t{0},
+        xa_air_v_ninsts(xa_air_blk_insts(blk)),
+        cs
+      );
+      if (!al_truthy(al_head(ir))) {
+        return al_cons(nullptr, nullptr);
+      } else if (al_equal(top, "jump") ||
+        al_equal(top, "br") ||
+        al_equal(top, "switch") ||
+        al_equal(top, "ret") ||
+        al_equal(top, "trap") ||
+        al_equal(top, "unreachable")) {
+        return xa_air_pwf_ro_scan_blks(blocks, al_fx_add(b, int64_t{1}), nb, al_tail(ir));
+      } else if (al_equal(top, "tailcall") &&
+        al_is_pair(targs) &&
+        al_eq(xa_air_v_op_tag(al_head(targs)), al_sym("imm-sym"))) {
+        return xa_air_pwf_ro_scan_blks(
+          blocks,
+          al_fx_add(b, int64_t{1}),
+          nb,
+          al_cons(al_str(xa_air_v_op_arg1(al_head(targs))), al_tail(ir))
+        );
+      } else {
+        return al_cons(nullptr, nullptr);
+      }
+    }
+  }
+}
+
+/// Collect candidate read-only functions mapping `name -> callee-list` (excluding `"acr-preempt"`).
+[[nodiscard]] AlVal xa_air_pwf_ro_cands(auto fns, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    const auto fn = al_head(fns);
+    const auto blks = xa_air_fn_blocks(fn);
+    const auto nb = (al_is_vec(blks) ? al_len(blks) : int64_t{0});
+    const auto ok0 = ((nb > int64_t{0}) &&
+      (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "acr-preempt")))));
+    const auto sr = al_if(al_truthy(ok0), [&]() { return xa_air_pwf_ro_scan_blks(blks, int64_t{0}, nb, nullptr); }, [&]() { return al_cons(nullptr, nullptr); });
+    return xa_air_pwf_ro_cands(
+      al_tail(fns),
+      al_if(al_truthy(al_head(sr)), [&]() { return al_put(acc, al_str(xa_air_fn_name(fn)), al_tail(sr)); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// True when every callee name in `cs` is present in candidate map `m`.
+[[nodiscard]] AlVal xa_air_pwf_ro_cs_in_p(auto cs, auto m) {
+  if (al_is_null(cs)) {
+    return true;
+  } else if (!(al_has(m, al_head(cs)))) {
+    return nullptr;
+  } else {
+    return xa_air_pwf_ro_cs_in_p(al_tail(cs), m);
+  }
+}
+
+/// Single pruning round of the read-only callee greatest fixed point; returns `(m1 . changed)`.
+[[nodiscard]] AlVal xa_air_pwf_ro_prune(auto ks, auto m, auto chg) {
+  if (al_is_null(ks)) {
+    return al_cons(m, chg);
+  } else {
+    const auto nm = al_head(ks);
+    if (al_truthy(xa_air_pwf_ro_cs_in_p(al_get(m, nm), m))) {
+      return xa_air_pwf_ro_prune(al_tail(ks), m, chg);
+    } else {
+      return xa_air_pwf_ro_prune(al_tail(ks), al_del(m, nm), true);
+    }
+  }
+}
+
+/// Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions.
+[[nodiscard]] AlVal xa_air_pwf_ro_fns_gfp(auto fns) {
+  return xa_air_pwf_ro_gfp_loop(xa_air_pwf_ro_cands(fns, AlMap{}), int64_t{16});
+}
+
+/// Iterate read-only candidate pruning until convergence (bounded to `rounds`, dropping all if unclosed).
+[[nodiscard]] AlVal xa_air_pwf_ro_gfp_loop(auto m, auto rounds) {
+  if (rounds <= int64_t{0}) {
+    return AlMap{};
+  } else {
+    const auto pr = xa_air_pwf_ro_prune(al_map_keys(m), m, nullptr);
+    if (al_truthy(al_tail(pr))) {
+      return xa_air_pwf_ro_gfp_loop(al_head(pr), al_fx_sub(rounds, int64_t{1}));
+    } else {
+      return al_head(pr);
+    }
+  }
+}
+
+/// Record caller `vps` param indices passed into any required `cplist` slot of a single call's `cargs`.
+[[nodiscard]] AlVal xa_air_ptw_mark_cargs(auto cplist, auto cargs, auto vps, auto used) {
+  if (al_is_null(cplist)) {
+    return used;
+  } else {
+    const auto ca = al_nth(al_head(al_head(cplist)), cargs);
+    const auto cv = al_if(al_is_null(ca), [&]() { return nullptr; }, [&]() { return xa_air_pwf_var(ca); });
+    return xa_air_ptw_mark_cargs(al_tail(cplist), cargs, vps, xa_air_ptw_mark_vp(vps, cv, used));
+  }
+}
+
+/// Mark matching `(pidx . pnm)` entry in `vps` when `cv` equals `pnm`.
+[[nodiscard]] AlVal xa_air_ptw_mark_vp(auto vps, auto cv, auto used) {
+  if (al_is_null(vps) || al_is_null(cv)) {
+    return used;
+  } else if (al_equal(al_tail(al_head(vps)), cv)) {
+    return al_put(used, al_head(al_head(vps)), true);
+  } else {
+    return xa_air_ptw_mark_vp(al_tail(vps), cv, used);
+  }
+}
+
+/// Collect caller `vps` param indices forwarded to any candidate callee's required `plist` slots.
+[[nodiscard]] AlVal xa_air_ptw_caller_used(auto cs, auto cands, auto vps, auto used) {
+  if (al_is_null(cs)) {
+    return used;
+  } else {
+    const auto c = al_head(cs);
+    const auto cr = al_get(cands, al_head(al_tail(c)));
+    return xa_air_ptw_caller_used(
+      al_tail(cs),
+      cands,
+      vps,
+      al_if(al_is_null(cr), [&]() { return used; }, [&]() { return xa_air_ptw_mark_cargs(al_at_c<1>(cr), al_tail(al_tail(c)), vps, used); })
+    );
+  }
+}
+
+/// Filter `vps` in original parameter order to entries whose index is present in `used`.
+[[nodiscard]] AlVal xa_air_ptw_filter_vps(auto vps, auto used, auto acc) {
+  if (al_is_null(vps)) {
+    return al_reverse(acc);
+  } else {
+    return xa_air_ptw_filter_vps(
+      al_tail(vps),
+      used,
+      al_if(al_has(used, al_head(al_head(vps))), [&]() { return al_cons(al_head(vps), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Infer minimal required writable `plist` for a caller when `sites` is empty, avoiding false checks on read-only params.
+[[nodiscard]] AlVal xa_air_ptw_infer_caller_pl(auto cs, auto cands, auto vps, auto pl0, auto sites, auto nnp) {
+  if (al_is_pair(sites) || (!al_is_pair(al_tail(vps)))) {
+    if ((nnp > xa_list_len(pl0)) && (xa_list_len(vps) >= nnp)) {
+      return vps;
+    } else {
+      return pl0;
+    }
+  } else {
+    const auto sub = xa_air_ptw_filter_vps(vps, xa_air_ptw_caller_used(cs, cands, vps, AlMap{}), nullptr);
+    if (al_is_pair(sub)) {
+      return sub;
+    } else if ((nnp > xa_list_len(pl0)) && (xa_list_len(vps) >= nnp)) {
+      return vps;
+    } else {
+      return pl0;
+    }
   }
 }
 

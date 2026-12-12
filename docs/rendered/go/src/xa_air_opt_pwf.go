@@ -1020,18 +1020,10 @@ func xaAirPwfRoBlksP(blocks any, b any, nb any) any {
 	}
 }
 
+// Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
 func xaAirPwfRoFns(fns any, acc any) any {
-	if (fns == nil) {
-		return acc
-	} else {
-		fn := alHead(fns)
-		blks := xaAirFnBlocks(fn)
-		nb := func() any { if vecp(blks) { return alLen(blks) }; return 0 }()
-		return xaAirPwfRoFns(
-			alTail(fns),
-			func() any { if ((nb > 0) && alTruthy(xaAirPwfRoBlksP(blks, 0, nb))) { return alPut(acc, alStr(xaAirFnName(fn)), true) }; return acc }(),
-		)
-	}
+	_ = acc
+	return xaAirPwfRoFnsGfp(fns)
 }
 
 // Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
@@ -2202,7 +2194,7 @@ func xaAirPwfRun(fn any, blocks any, nb any, roFns any) any {
 	defs0 := xaAirPwfDefs(blocks, 0, nb, nil, 0, map[any]any{})
 	uses0 := xaAirPwfUses(blocks, 0, nb, map[any]any{})
 	sites0 := xaAirPwfSites(blocks, 0, nb, preds0, defs0, uses0, blkidx0, nil)
-	fnC := func() any { if (xaListLen(sites0) >= 3) { return xaAirPwfFuseChains(fn, blocks, nb, blkidx0, preds0, uses0, sites0) }; return fn }()
+	fnC := func() any { if (xaListLen(sites0) >= 3) { return xaAirPwfFuseChains(fn, blocks, nb, blkidx0, preds0, alTail(cfg0), uses0, sites0) }; return fn }()
 	fused := (!(alEq(fnC, fn)))
 	fn_2 := fnC
 	blocks_2 := func() any { if alTruthy(fused) { return xaAirFnBlocks(fn_2) }; return blocks }()

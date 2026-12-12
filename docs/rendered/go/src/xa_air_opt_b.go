@@ -1922,8 +1922,24 @@ func xaAirOptLDpFnNogcP(blocks []any, b int64, nb int64) any {
 func xaAirOptLDpPureSt(st any, nogcNotcP any) any {
 	pm := alAt(st, 4)
 	am := alAt(st, 5)
-	pm1 := func() any { if alTruthy(nogcNotcP) { return pm }; return func() any { if (alLen(pm) == 0) { return pm }; return xaAirOptDpKeepPtrInv(mapKeys(pm), pm, map[any]any{}) }() }()
-	am1 := func() any { if alTruthy(nogcNotcP) { return am }; return func() any { if (alLen(am) == 0) { return am }; return xaAirOptDpKeepVl(mapKeys(am), am, map[any]any{}) }() }()
+	pm1 := func() any {
+		if alTruthy(nogcNotcP) {
+			return pm
+		} else if (alLen(pm) == 0) {
+			return pm
+		} else {
+			return xaAirOptDpKeepPtrInv(mapKeys(pm), pm, map[any]any{})
+		}
+	}()
+	am1 := func() any {
+		if alTruthy(nogcNotcP) {
+			return am
+		} else if (alLen(am) == 0) {
+			return am
+		} else {
+			return xaAirOptDpKeepVl(mapKeys(am), am, map[any]any{})
+		}
+	}()
 	return []any{alAt(st, 0), alAt(st, 1), alAt(st, 2), alAt(st, 3), pm1, am1, alAt(st, 6), alAt(st, 7)}
 }
 
@@ -2552,7 +2568,16 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 				alEqual(op, "call.rt") &&
 				pairp(alTail(args)) &&
 				alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
-				alTruthy(xaAirOptDpLenPresRtP(xaAirVCalleeName(args)))) {
+				alTruthy(func() any {
+					rtn := xaAirVCalleeName(args)
+					return alOr(
+						xaAirOptDpLenPresRtP(rtn),
+						func() any {
+							return ((alEqual(rtn, "rt_fbip_vec_set") || alEqual(rtn, "rt_b_vec_set")) &&
+								alHas(ptrM0a, alCat("s104:", xaAirOptDpRefGet(xaAirVOpArg1(nth(1, args)), ptrM0a))))
+						},
+					)
+				}())) {
 				return xaAirVOpArg1(nth(1, args))
 			} else {
 				return nil
