@@ -1,5 +1,5 @@
 % [Alien pure view (erlang) | 57 fns, 0 structs | 53 effectful]
-% effects: sys-exec=17, spawn=2
+% effects: sys-exec=20, spawn=2
 -module(alien_mod).
 -export([xao_st_test_r3_root/3, xao_st_probe_lean/0, xao_st_rules_file/0, xao_st_cert_worker/5, xao_st_lean_chain/3, xao_st_test_opt_e2e_lean/3, xao_st_e2e_pair/5, xao_st_e2e_pairs/4, xao_st_test_opt_e2e/2, xao_st_test_w8_fixes/2, xao_st_test_t9a/2, xao_st_t9a_type_validation/4, xao_st_t9a_ret_union/2, xao_st_t9a_params_purity/3, xao_st_t9a_law_guards/2, xao_st_t9a_round_trip/2, xao_st_t9a_adversarial/2, xao_st_t9a_round2/2, xao_st_test_t9b/3, xao_st_t9b_eparam_headers/4, xao_st_t9b_eparam_decls/5, xao_st_t9b_vec_lengths/5, xao_st_t9b_ret_split/4, xao_st_t9b_e2e/3, xao_st_t9b_adversarial/3, xao_st_t9b_f4_imported_types/3, xao_st_test_t9c/2, xao_st_t9c_generic_headers/3, xao_st_t9c_macro_guard_impl/2, xao_st_t9c_parallel_parity/2, xao_st_test_t11/2, xao_st_test_t11_types/1, xao_st_test_t11_laws/1, xao_st_test_t11_taint/1, xao_st_test_t11_decl_taint/1, xao_st_test_t11_traits/2, xao_st_test_r29_soundness/2, xao_run_self_test_in/1, xao_self_test_dir_ok_p/1, xao_run_self_test_in_guarded/1, xao_run_self_test/0]).
 
@@ -3938,20 +3938,33 @@ xao_run_self_test_in(TmpDir) ->
         begin
             SymTgt = (TmpDir ++ "/opt_sym_tgt.txt"),
             SymOut = (TmpDir ++ "/opt_sym.out"),
+            ElA = (TmpDir ++ "/opt_eloop_a.aln"),
+            ElB = (TmpDir ++ "/opt_eloop_b.aln"),
+            Ff = (TmpDir ++ "/opt_fifo.aln"),
             _W = write_file(SymTgt, "KEEP"),
             _L = sys_exec(["/bin/ln", "-s", SymTgt, SymOut], ""),
+            _La = sys_exec(["/bin/ln", "-s", ElB, ElA], ""),
+            _Lb = sys_exec(["/bin/ln", "-s", ElA, ElB], ""),
+            Mkf = sys_exec(["/usr/bin/mkfifo", Ff], ""),
             ESym = xao_validate_out_path("--out", SymOut),
             EDir = xao_validate_out_path("--out", TmpDir),
             EOk = xao_validate_out_path("--out", (TmpDir ++ "/opt_ok.aln")),
+            PDdBad = xao_parse_args_loop(["--file", SymTgt, "--", "--bogus"], xao_default_opts()),
+            PDdOk = xao_parse_args_loop(["--file", SymTgt, "--"], xao_default_opts()),
             OutOk = ((not (ESym =:= nil orelse ESym =:= [])) andalso
                 (not (EDir =:= nil orelse EDir =:= [])) andalso
                 (EOk =:= nil orelse EOk =:= []) andalso
+                (not al_truthy(xao_mod_file_p(ElA))) andalso
+                (not al_truthy(xao_mod_file_p("/dev/null"))) andalso
+                ((not (al_car(Mkf) =:= 0)) orelse (not al_truthy(xao_mod_file_p(Ff)))) andalso
+                al_null(al_car(PDdBad)) andalso
+                (not al_null(al_car(PDdOk))) andalso
                 (read_file(SymTgt) =:= "KEEP")),
             print(
                 ("  [" ++ case al_truthy(OutOk) of
                     true -> "PASS";
                     false -> "FAIL"
-                end ++ "] cli-out-symlink-and-dir-guard")
+                end ++ "] cli-out-symlink-eloop-fifo-and-dashdash-guard")
             ),
             OutOk
         end,

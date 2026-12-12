@@ -1,5 +1,5 @@
 // [Alien pure view (rust) | 67 fns, 0 structs | 29 effectful]
-// effects: sys-exec=10
+// effects: sys-exec=14
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3416,11 +3416,32 @@ pub fn xar_st_render_esc_inject(td: Val) -> Val {
         } else {
             (head(sys_exec(vec![nodeb, "--check", jsf], "")) == 0)
         };
+        let el_a = xar_path_join(td, "esc_eloop_a.aln");
+        let el_b = xar_path_join(td, "esc_eloop_b.aln");
+        let ff = xar_path_join(td, "esc_fifo.aln");
+        let _la = sys_exec(vec!["/bin/ln", "-s", el_b, el_a], "");
+        let _lb = sys_exec(vec!["/bin/ln", "-s", el_a, el_b], "");
+        let mkf = sys_exec(vec!["/usr/bin/mkfifo", ff], "");
+        let fs_ok = if al_truthy(&(xar_try_regular_file_p(pyf))) {
+            (
+                (!al_truthy(&(xar_try_regular_file_p(el_a)))) &&
+                (
+                    (!al_truthy(&(xar_try_regular_file_p("/dev/null")))) &&
+                    ((!(head(mkf) == 0)) || (!al_truthy(&(xar_try_regular_file_p(ff)))))
+                )
+            )
+        } else {
+            None
+        };
         let ok = if al_truthy(&(rs_ok)) {
             if al_truthy(&(py_ok)) {
                 if al_truthy(&(js_ok)) {
                     if al_truthy(&(cpp_ok)) {
-                        (if al_truthy(&(other_ok)) { (if al_truthy(&(py_syn)) { js_syn } else { None }) } else { None })
+                        if al_truthy(&(other_ok)) {
+                            (if al_truthy(&(py_syn)) { (if al_truthy(&(js_syn)) { fs_ok } else { None }) } else { None })
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -3433,15 +3454,16 @@ pub fn xar_st_render_esc_inject(td: Val) -> Val {
         } else {
             None
         };
+        sys_exec(vec!["/bin/rm", "-f", "--", el_a, el_b, ff], "");
         xar_safe_unlink(pyf);
         xar_safe_unlink(jsf);
         xar_st_report(
             "render-esc-inject",
             ok,
             if al_truthy(&(ok)) {
-                "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok"
+                "FFI/JSDoc/comment injection, bidi, trigraph, C++ splice & ELOOP/FIFO guards ok"
             } else {
-                concat("rs=", xar_st_m_tf(rs_ok), " py=", xar_st_m_tf(py_ok), " js=", xar_st_m_tf(js_ok), " cpp=", xar_st_m_tf(cpp_ok), " other=", xar_st_m_tf(other_ok), " pysyn=", xar_st_m_tf(py_syn), " jssyn=", xar_st_m_tf(js_syn))
+                concat("rs=", xar_st_m_tf(rs_ok), " py=", xar_st_m_tf(py_ok), " js=", xar_st_m_tf(js_ok), " cpp=", xar_st_m_tf(cpp_ok), " other=", xar_st_m_tf(other_ok), " pysyn=", xar_st_m_tf(py_syn), " jssyn=", xar_st_m_tf(js_syn), " fs=", xar_st_m_tf(fs_ok))
             }
         )
     }
@@ -3522,15 +3544,22 @@ pub fn xar_st_render_malformed() -> Val {
         cons("dot-progn", "(def f () (progn 1 . 2))\n")
     ];
     let fail = xar_st_malformed_loop(cases, langs);
-    let ok = (fail.len() == 0);
+    let cf1 = vec![sym("def"), string_to_symbol("a b"), None, concat(bytes_byte(1), "hi")];
+    let cf2 = vec![sym("def"), string_to_symbol("x)y;1"), None, string_to_symbol("123")];
+    let cr1 = try_parse_lisp(xar_fmt_compact_flat(cf1));
+    let cr2 = try_parse_lisp(xar_fmt_compact_flat(cf2));
+    let cmp_ok = (
+        al_eq(al_at(cr1, 0), sym("ok")) &&
+        (
+            (head(al_at(cr1, 1)) == cf1) &&
+            (al_eq(al_at(cr2, 0), sym("ok")) && (head(al_at(cr2, 1)) == cf2))
+        )
+    );
+    let ok = (if (fail.len() == 0) { cmp_ok } else { None });
     xar_st_report(
         "render-malformed",
         ok,
-        if al_truthy(&(ok)) {
-            "malformed & dotted AST forms render cleanly across all 10 targets"
-        } else {
-            fail
-        }
+        (if al_truthy(&(ok)) { "malformed, dotted & compact bar-sym/ctrl-str round-trip clean across all 10 targets" } else { (if (fail.len() > 0) { fail } else { "compact flat bar-symbol or ctrl-char string round-trip mismatch" }) })
     )
 }
 

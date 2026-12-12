@@ -595,13 +595,17 @@ private fun xacBuildOutputAliasWithStP(opts: XacOpts, output: Any?, compiler: St
                 }) != null ||
                 xacOutputAliasStP(output, outSt, manifest) ||
                 (manifest != null &&
-                    xacManifestOutputAliasLoop(
-                        readFile(manifest),
-                        0L,
-                        output,
-                        outSt,
-                        if (opts["xao-cache"] != null) xacDirname(manifest) else null
-                    )))
+                    (run {
+                        val mr = xacTryReadFile(manifest)
+                        (mr.first != null &&
+                            xacManifestOutputAliasLoop(
+                                mr.second,
+                                0L,
+                                output,
+                                outSt,
+                                if (opts["xao-cache"] != null) xacDirname(manifest) else null
+                            ))
+                    }) != null))
         }
     }
 }
@@ -683,17 +687,22 @@ fun xacDupScanForms(forms: List<Any?>, path: String, seen: XacDupseenmap, strict
 }
 
 // Parse and check a list of manifest files for duplicate top-level definitions across files.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 fun xacDupScanFiles(paths: XacStrlist, seen: XacDupseenmap, strict: Boolean): Any? {
     if (paths == null) {
         return null
     } else {
-        val pr = xacParseLisp(readFile(paths.first))
-        val r = if (pr.first != null) xacDupScanForms(pr.second, paths.first, seen, strict) else seen
-        if (stringp(r)) {
-            return r
+        val rd = xacTryReadFile(paths.first)
+        if (rd.first == null) {
+            return rd.second
         } else {
-            return xacDupScanFiles(paths.second, r, strict)
+            val pr = xacParseLisp(rd.second)
+            val r = if (pr.first != null) xacDupScanForms(pr.second, paths.first, seen, strict) else seen
+            if (stringp(r)) {
+                return r
+            } else {
+                return xacDupScanFiles(paths.second, r, strict)
+            }
         }
     }
 }
@@ -720,11 +729,16 @@ fun xacManifestDupPaths(text: String, pos: Long, manDir: String, acc: XacStrlist
 // Run cross-file duplicate definition validation over all files referenced by a manifest.
 // !caps: (!fs-ro !try)
 fun xacManifestDupErr(manifest: String, strict: Boolean): Any? {
-    return xacDupScanFiles(
-        xacManifestDupPaths(readFile(manifest), 0L, xacDirname(manifest), null),
-        emptyMap(),
-        strict
-    )
+    val rd = xacTryReadFile(manifest)
+    if (rd.first == null) {
+        return rd.second
+    } else {
+        return xacDupScanFiles(
+            xacManifestDupPaths(rd.second, 0L, xacDirname(manifest), null),
+            emptyMap(),
+            strict
+        )
+    }
 }
 
 // Name defined by a top-level `def`/`defun`/`def-`/`defun-local` form (plain or generic `(name tp ...)` header), or nil.

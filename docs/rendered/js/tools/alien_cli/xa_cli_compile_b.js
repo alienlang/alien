@@ -781,7 +781,14 @@ function xacBuildOutputAliasWithStP(opts, output, compiler, compSt, fileSt) {
             xacOutputAliasStP(output, outSt, manifest),
             () => (
               al_truthy(manifest)
-                ? xacManifestOutputAliasLoop(readFile(manifest), 0n, output, outSt, (al_truthy((opts.get("xao-cache") ?? null)) ? xacDirname(manifest) : null))
+                ? (() => {
+                  const mr = xacTryReadFile(manifest);
+                  return (
+                    al_truthy(head(mr))
+                      ? xacManifestOutputAliasLoop(tail(mr), 0n, output, outSt, (al_truthy((opts.get("xao-cache") ?? null)) ? xacDirname(manifest) : null))
+                      : null
+                  );
+                })()
                 : null
             )
           )
@@ -853,17 +860,22 @@ function xacDupScanForms(forms, path, seen, strict) {
 }
 
 /** Parse and check a list of manifest files for duplicate top-level definitions across files. */
-/** @param {XacStrlist} paths @param {XacDupseenmap} seen @param {boolean} strict @caps !fs-ro @returns {unknown} */
+/** @param {XacStrlist} paths @param {XacDupseenmap} seen @param {boolean} strict @caps (!fs-ro !try) @returns {unknown} */
 function xacDupScanFiles(paths, seen, strict) {
   if ((paths === null)) {
     return null;
   } else {
-    const pr = xacParseLisp(readFile(head(paths)));
-    const r = (al_truthy(head(pr)) ? xacDupScanForms(tail(pr), head(paths), seen, strict) : seen);
-    if (stringp(r)) {
-      return r;
+    const rd = xacTryReadFile(head(paths));
+    if ((head(rd) === null)) {
+      return tail(rd);
     } else {
-      return xacDupScanFiles(tail(paths), r, strict);
+      const pr = xacParseLisp(tail(rd));
+      const r = (al_truthy(head(pr)) ? xacDupScanForms(tail(pr), head(paths), seen, strict) : seen);
+      if (stringp(r)) {
+        return r;
+      } else {
+        return xacDupScanFiles(tail(paths), r, strict);
+      }
     }
   }
 }
@@ -893,7 +905,12 @@ function xacManifestDupPaths(text, pos, manDir, acc) {
 /** Run cross-file duplicate definition validation over all files referenced by a manifest. */
 /** @param {string} manifest @param {boolean} strict @caps (!fs-ro !try) @returns {unknown} */
 function xacManifestDupErr(manifest, strict) {
-  return xacDupScanFiles(xacManifestDupPaths(readFile(manifest), 0n, xacDirname(manifest), null), new Map(), strict);
+  const rd = xacTryReadFile(manifest);
+  if ((head(rd) === null)) {
+    return tail(rd);
+  } else {
+    return xacDupScanFiles(xacManifestDupPaths(tail(rd), 0n, xacDirname(manifest), null), new Map(), strict);
+  }
 }
 
 /** Name defined by a top-level `def`/`defun`/`def-`/`defun-local` form (plain or generic `(name tp ...)` header), or nil. */

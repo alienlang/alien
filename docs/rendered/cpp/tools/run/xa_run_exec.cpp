@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 73 fns, 0 structs | 58 effectful]
+// [Alien pure view (cpp) | 75 fns, 0 structs | 58 effectful]
 // effects: sys-exec=28
 
 #include <any>
@@ -225,6 +225,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
 }
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -1650,6 +1656,38 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Accumulate ASCII decimal digits in [0, 4294967296] without 61-bit fixnum wraparound or BigInt allocation.
+// local
+[[nodiscard]] bool xar_gc_size_loop(std::string s, int64_t i, int64_t n, int64_t acc) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto c = al_at(s, i);
+    if ((c >= int64_t{48}) && (c <= int64_t{57})) {
+      const auto d = al_fx_sub(c, int64_t{48});
+      if ((acc > int64_t{429496729}) || ((acc == int64_t{429496729}) && (d > int64_t{6}))) {
+        return false;
+      } else {
+        return xar_gc_size_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_fx_add(al_fx_mul(acc, int64_t{10}), d)
+        );
+      }
+    } else {
+      return false;
+    }
+  }
+}
+
+/// Return true when `s` is a non-empty unsigned decimal integer in 0..4294967296 (matching alien-runner and alien).
+// local
+[[nodiscard]] bool xar_gc_size_ok_p(std::string s) {
+  const auto n = al_len(s);
+  return ((n > int64_t{0}) && xar_gc_size_loop(s, int64_t{0}, n, int64_t{0}));
+}
+
 /// Parse alien-run options up to '--' or the first positional <script.aln>, forwarding all subsequent args verbatim.
 [[nodiscard]] XarResult xar_parse_args_loop(XarStrlist args, XarOpts opts) {
   if (al_is_null(args)) {
@@ -1696,8 +1734,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     } else if (al_equal(a, "--gc-size") || al_equal(a, "--gc-thresh")) {
       if (al_is_null(rest)) {
         return al_cons(nullptr, al_cat("missing value for ", a));
-      } else if (!al_truthy(xar_uint_str_p(al_head(rest)))) {
-        return al_cons(nullptr, al_cat("invalid integer for ", a, ": ", al_head(rest)));
+      } else if (!xar_gc_size_ok_p(al_head(rest))) {
+        return al_cons(nullptr, al_cat("invalid integer for ", a, " (expected 0..4294967296): ", al_head(rest)));
       } else {
         return xar_parse_args_loop(al_tail(rest), al_put(opts, "gc-size", al_head(rest)));
       }
@@ -2706,20 +2744,44 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     }
   }();
   const auto bad7 = xar_m_st_run(base, "--build-only", "--no-cache", args_script);
+  const auto gc_ok = al_and(
+    al_head(xar_parse_args_loop(al_list("--gc-size", "4294967296", args_script), xar_default_opts())),
+    [&]() -> AlVal {
+      return al_and(
+        al_head(xar_parse_args_loop(al_list("--gc-size", "0", args_script), xar_default_opts())),
+        [&]() -> AlVal {
+          return (al_is_null(al_head(xar_parse_args_loop(al_list("--gc-size", "4294967297", args_script), xar_default_opts()))) &&
+            al_is_null(al_head(xar_parse_args_loop(
+              al_list("--gc-size", "2305843009213693953", args_script),
+              xar_default_opts()
+            ))) &&
+            al_is_null(al_head(xar_parse_args_loop(
+              al_list("--gc-thresh", "999999999999999999999999", args_script),
+              xar_default_opts()
+            ))));
+        }
+      );
+    }
+  );
   const auto ok7 = al_and(
     xar_m_rc0(b7),
     [&]() -> AlVal {
       return al_and(
         xar_m_ok_out(d7, "(\"direct\" \"--ok\")\n"),
         [&]() -> AlVal {
-          return (al_vec_get_or(bad7, int64_t{0}, int64_t{0}) == int64_t{2});
+          return al_and(
+            (al_vec_get_or(bad7, int64_t{0}, int64_t{0}) == int64_t{2}),
+            [&]() -> AlVal {
+              return gc_ok;
+            }
+          );
         }
       );
     }
   );
   const auto st7 = xar_st_record(
     al_truthy(ok7),
-    "--build-only direct exec + --no-cache conflict (rc=2)",
+    "--build-only direct exec, --no-cache conflict & --gc-size 0..4294967296 bound",
     (al_truthy(ok7) ? al_str("verified") : al_str(al_cat("rc=", xar_m_rc_str(b7), "/", xar_m_rc_str(d7), "/", xar_m_rc_str(bad7)))),
     st6
   );

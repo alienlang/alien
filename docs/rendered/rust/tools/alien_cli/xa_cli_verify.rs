@@ -3495,36 +3495,42 @@ pub fn xac_verify_file(opts: XacOpts, compiler: String, lean_bin: String, lean_e
 /// Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt).
 // !caps: (!io !fs !exec !try)
 pub fn xac_verify_snapshot(opts: XacOpts, self_dir: String, compiler: String, lean_bin: String, lean_exe: String, src_file: String, libs: XacStrset, orig_label: String, dir: String, t0: i64) -> i64 {
-    let source = xac_path_join(dir, "source.aln");
-    let _ = write_file(source, read_file(src_file));
     xac_let_ok_with(
         e(xac_err_opts(opts, "verify", e, 1, t0)),
-        contracts_cnt(xac_count_contracts_file(source))(),
-        if opts.get("opt").is_none() {
-            xac_verify_file(opts, compiler, lean_bin, lean_exe, source, libs, orig_label, dir, contracts_cnt, 0, t0, true)
-        } else {
+        src_bytes(xac_try_read_file(src_file))(),
+        {
+            let source = xac_path_join(dir, "source.aln");
+            let _ = write_file(source, src_bytes);
             xac_let_ok_with(
                 e(xac_err_opts(opts, "verify", e, 1, t0)),
-                (opt_info(xac_run_opt_for_verify(opts, self_dir, source)))(),
-                {
-                    let opt_pair = al_at(opt_info, 0);
-                    let opt_rw = al_at(opt_info, 1);
+                contracts_cnt(xac_count_contracts_file(source))(),
+                if opts.get("opt").is_none() {
+                    xac_verify_file(opts, compiler, lean_bin, lean_exe, source, libs, orig_label, dir, contracts_cnt, 0, t0, true)
+                } else {
                     xac_let_ok_with(
-                        e(
-                            {
-                                xac_cleanup_opt_pair(opt_pair);
-                                xac_err_opts(opts, "verify", e, 1, t0)
-                            }
-                        ),
-                        (opt_thms(xac_verify_opt_cert(lean_exe, head(opt_pair), self_dir, opt_rw)))(),
+                        e(xac_err_opts(opts, "verify", e, 1, t0)),
+                        (opt_info(xac_run_opt_for_verify(opts, self_dir, source)))(),
                         {
-                            let rc = xac_verify_file(opts, compiler, lean_bin, lean_exe, tail(opt_pair), libs, orig_label, dir, contracts_cnt, opt_thms, t0, None);
-                            xac_cleanup_opt_pair(opt_pair);
-                            if (rc == 0) {
-                                xac_verify_file(opts, compiler, lean_bin, lean_exe, source, libs, orig_label, dir, contracts_cnt, opt_thms, t0, true)
-                            } else {
-                                rc
-                            }
+                            let opt_pair = al_at(opt_info, 0);
+                            let opt_rw = al_at(opt_info, 1);
+                            xac_let_ok_with(
+                                e(
+                                    {
+                                        xac_cleanup_opt_pair(opt_pair);
+                                        xac_err_opts(opts, "verify", e, 1, t0)
+                                    }
+                                ),
+                                (opt_thms(xac_verify_opt_cert(lean_exe, head(opt_pair), self_dir, opt_rw)))(),
+                                {
+                                    let rc = xac_verify_file(opts, compiler, lean_bin, lean_exe, tail(opt_pair), libs, orig_label, dir, contracts_cnt, opt_thms, t0, None);
+                                    xac_cleanup_opt_pair(opt_pair);
+                                    if (rc == 0) {
+                                        xac_verify_file(opts, compiler, lean_bin, lean_exe, source, libs, orig_label, dir, contracts_cnt, opt_thms, t0, true)
+                                    } else {
+                                        rc
+                                    }
+                                }
+                            )
                         }
                     )
                 }
@@ -3744,34 +3750,40 @@ pub fn xac_verify_native_file(opts: XacOpts, compiler: String, verify_bin: Strin
 /// Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set).
 // !caps: (!io !fs !exec !try)
 pub fn xac_verify_native_snapshot(opts: XacOpts, self_dir: String, compiler: String, verify_bin: String, src_file: String, libs: XacStrset, orig_label: String, dir: String, t0: i64) -> i64 {
-    let source = xac_path_join(dir, "source.aln");
-    let _ = write_file(source, read_file(src_file));
     xac_let_ok_with(
         e(xac_err_opts(opts, "verify-native", e, 1, t0)),
-        counts(xac_count_native_specs_and_laws_file(source))(),
+        src_bytes(xac_try_read_file(src_file))(),
         {
-            let contracts_cnt = head(counts);
-            let laws_cnt = tail(counts);
-            if opts.get("opt").is_none() {
-                xac_verify_native_file(opts, compiler, verify_bin, source, libs, orig_label, dir, contracts_cnt, laws_cnt, 0, 0, t0, true)
-            } else {
-                xac_let_ok_with(
-                    e(xac_err_opts(opts, "verify-native", e, 1, t0)),
-                    (opt_info(xac_run_opt_for_verify_native(opts, self_dir, verify_bin, source)))(),
-                    {
-                        let opt_pair = al_at(opt_info, 0);
-                        let opt_rw = al_at(opt_info, 1);
-                        let opt_certs = al_at(opt_info, 2);
-                        let rc = xac_verify_native_file(opts, compiler, verify_bin, tail(opt_pair), libs, orig_label, dir, contracts_cnt, laws_cnt, opt_rw, opt_certs, t0, None);
-                        xac_cleanup_opt_pair(opt_pair);
-                        if (rc == 0) {
-                            xac_verify_native_file(opts, compiler, verify_bin, source, libs, orig_label, dir, contracts_cnt, laws_cnt, opt_rw, opt_certs, t0, true)
-                        } else {
-                            rc
-                        }
+            let source = xac_path_join(dir, "source.aln");
+            let _ = write_file(source, src_bytes);
+            xac_let_ok_with(
+                e(xac_err_opts(opts, "verify-native", e, 1, t0)),
+                counts(xac_count_native_specs_and_laws_file(source))(),
+                {
+                    let contracts_cnt = head(counts);
+                    let laws_cnt = tail(counts);
+                    if opts.get("opt").is_none() {
+                        xac_verify_native_file(opts, compiler, verify_bin, source, libs, orig_label, dir, contracts_cnt, laws_cnt, 0, 0, t0, true)
+                    } else {
+                        xac_let_ok_with(
+                            e(xac_err_opts(opts, "verify-native", e, 1, t0)),
+                            (opt_info(xac_run_opt_for_verify_native(opts, self_dir, verify_bin, source)))(),
+                            {
+                                let opt_pair = al_at(opt_info, 0);
+                                let opt_rw = al_at(opt_info, 1);
+                                let opt_certs = al_at(opt_info, 2);
+                                let rc = xac_verify_native_file(opts, compiler, verify_bin, tail(opt_pair), libs, orig_label, dir, contracts_cnt, laws_cnt, opt_rw, opt_certs, t0, None);
+                                xac_cleanup_opt_pair(opt_pair);
+                                if (rc == 0) {
+                                    xac_verify_native_file(opts, compiler, verify_bin, source, libs, orig_label, dir, contracts_cnt, laws_cnt, opt_rw, opt_certs, t0, true)
+                                } else {
+                                    rc
+                                }
+                            }
+                        )
                     }
-                )
-            }
+                }
+            )
         }
     )
 }

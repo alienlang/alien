@@ -8,6 +8,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -41,7 +42,7 @@ def al_map_get_or(m, k, d):  # preserves nil values when key is present
 # T15 multi-parameter traits, associated types and typed structural records,
 # T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite
 # and the Wave-T21 closed-world dyn and inline-refinement suite.
-# !caps: (!io !try)
+# !caps: (!io !fs-ro !try)
 def xan_run_self_test():
     t0 = sys_time_ns()
     p1 = xan_st_kernel_forgeries()
@@ -77,6 +78,10 @@ def xan_run_self_test():
     pt18c = xan_st_t18c_borrows()
     pt21 = xan_st_t21_dyn_refines()
     pt21a = xan_st_t21a_newtypes()
+    pfs = (
+        al_bool((not al_truthy(xan_regular_file_p("/dev/null")))) and
+        al_bool((not al_truthy(xan_regular_file_p("/nonexistent_xan_reg_probe"))))
+    )
     ok = (
         (
             (
@@ -107,7 +112,11 @@ def xan_run_self_test():
                                                                                                                 (
                                                                                                                     (
                                                                                                                         (
-                                                                                                                            ((pt21a if al_truthy(pt21) else None) if al_truthy(pt18c) else None)
+                                                                                                                            (
+                                                                                                                                ((pfs if al_truthy(pt21a) else None) if al_truthy(pt21) else None)
+                                                                                                                                if al_truthy(pt18c)
+                                                                                                                                else None
+                                                                                                                            )
                                                                                                                             if al_truthy(p30)
                                                                                                                             else None
                                                                                                                         )

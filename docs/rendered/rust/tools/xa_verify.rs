@@ -22,7 +22,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 /// T15 multi-parameter traits, associated types and typed structural records,
 /// T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite
 /// and the Wave-T21 closed-world dyn and inline-refinement suite.
-// !caps: (!io !try)
+// !caps: (!io !fs-ro !try)
 pub fn xan_run_self_test() -> Val {
     let t0 = sys_time_ns();
     let p1 = xan_st_kernel_forgeries();
@@ -58,6 +58,10 @@ pub fn xan_run_self_test() -> Val {
     let pt18c = xan_st_t18c_borrows();
     let pt21 = xan_st_t21_dyn_refines();
     let pt21a = xan_st_t21a_newtypes();
+    let pfs = (
+        (!al_truthy(&(xan_regular_file_p("/dev/null")))) &&
+        (!al_truthy(&(xan_regular_file_p("/nonexistent_xan_reg_probe"))))
+    );
     let ok = if al_truthy(&(p1)) {
         if al_truthy(&(p2)) {
             if al_truthy(&(p3)) {
@@ -88,7 +92,11 @@ pub fn xan_run_self_test() -> Val {
                                                                                                                 if al_truthy(&(p28)) {
                                                                                                                     if al_truthy(&(p29)) {
                                                                                                                         if al_truthy(&(p30)) {
-                                                                                                                            (if al_truthy(&(pt18c)) { (if al_truthy(&(pt21)) { pt21a } else { None }) } else { None })
+                                                                                                                            if al_truthy(&(pt18c)) {
+                                                                                                                                (if al_truthy(&(pt21)) { (if al_truthy(&(pt21a)) { pfs } else { None }) } else { None })
+                                                                                                                            } else {
+                                                                                                                                None
+                                                                                                                            }
                                                                                                                         } else {
                                                                                                                             None
                                                                                                                         }

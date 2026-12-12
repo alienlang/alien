@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 248 fns, 0 structs | 54 effectful]
+// [Alien pure view (go) | 249 fns, 0 structs | 55 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1080,6 +1080,21 @@ func xacTryLstat(path string) any {
 		return alAt(r, 1)
 	} else {
 		return nil
+	}
+}
+
+// Read a file under xa-try, returning `(cons t bytes)` or `(cons nil err-msg)` so CLI/JSON modes never backtrace on EACCES.
+// !caps: (!fs-ro !try)
+func xacTryReadFile(path string) XacResult[any] {
+	r := xaTry(
+		func() any {
+			return readFile(path)
+		},
+	)
+	if (vecp(r) && alEq(alAt(r, 0), alSym("ok"))) {
+		return alCons(true, alAt(r, 1))
+	} else {
+		return alCons(nil, alCat("cannot read file: ", path))
 	}
 }
 

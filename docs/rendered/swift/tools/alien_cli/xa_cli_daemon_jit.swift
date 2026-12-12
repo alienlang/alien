@@ -228,43 +228,48 @@ func xacDoDaemon(_ opts: XacOpts, _ selfDir: String, _ t0: Int64) -> Int64 {
             if (dinPath != nil && !(xacRegularFileP(dinPath) != nil)) {
                 return xacErrOpts(opts, "compile-daemon", "daemon input file not found: " + dinPath, 1, t0)
             } else {
-                let inStr = (dinPath == nil ? "" : readFile(dinPath))
-                let r0 = ["--compile-daemon", compiler]
-                let r1 = xacPushOptFlag(r0, "--gc-stats", opts["gc-stats"])
-                let gcszS = opts["gc-size"]
-                let r2 = (xacPosUintStr(gcszS) != nil ? xacPushOptKv(r1, "--gc-size", gcszS) : r1)
-                let r3 = xacPushOptFlag(r2, "--no-typecheck", opts["no-typecheck"])
-                let r4 = xacPushOptFlag(r3, "--strict-types", opts["strict-types"])
-                let cmd = reverse(r4)
-                let ex = sysExec(cmd, inStr)
-                let rc = nth(0, ex)
-                let out = nth(1, ex)
-                let err = nth(2, ex)
-                let nrc = xacNormRc(rc)
-                if opts["json"] != nil {
-                    if rc == 0 {
-                        print(bytesConcat(
-                            [
-                                "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
-                                xacJsonStr(out),
-                                ",\"stderr\":",
-                                xacJsonStr(err),
-                                ",\"rc\":0,\"ms\":",
-                                xacFormatMs(sysTimeNs() - t0),
-                                "}"
-                            ]
-                        ))
-                        return 0
-                    } else {
-                        return xacEmitJsonErr("compile-daemon", xacPickErrMsg(out, err, "compile-daemon failed"), nrc, t0)
-                    }
-                } else {
-                    xacForwardIo(out, err)
-                    if (dinPath == nil && rc == 0 && Int64(out.count) == 0) {
-                        xacWriteStderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n")
-                    }
-                    return nrc
-                }
+                return xacLetOkWith(
+                    e(xacErrOpts(opts, "compile-daemon", e, 1, t0)),
+                    (inStr((dinPath == nil ? (true, "") : xacTryReadFile(dinPath))))(),
+                    ({
+                        let r0 = ["--compile-daemon", compiler]
+                        let r1 = xacPushOptFlag(r0, "--gc-stats", opts["gc-stats"])
+                        let gcszS = opts["gc-size"]
+                        let r2 = (xacPosUintStr(gcszS) != nil ? xacPushOptKv(r1, "--gc-size", gcszS) : r1)
+                        let r3 = xacPushOptFlag(r2, "--no-typecheck", opts["no-typecheck"])
+                        let r4 = xacPushOptFlag(r3, "--strict-types", opts["strict-types"])
+                        let cmd = reverse(r4)
+                        let ex = sysExec(cmd, inStr)
+                        let rc = nth(0, ex)
+                        let out = nth(1, ex)
+                        let err = nth(2, ex)
+                        let nrc = xacNormRc(rc)
+                        if opts["json"] != nil {
+                            if rc == 0 {
+                                print(bytesConcat(
+                                    [
+                                        "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
+                                        xacJsonStr(out),
+                                        ",\"stderr\":",
+                                        xacJsonStr(err),
+                                        ",\"rc\":0,\"ms\":",
+                                        xacFormatMs(sysTimeNs() - t0),
+                                        "}"
+                                    ]
+                                ))
+                                return 0
+                            } else {
+                                return xacEmitJsonErr("compile-daemon", xacPickErrMsg(out, err, "compile-daemon failed"), nrc, t0)
+                            }
+                        } else {
+                            xacForwardIo(out, err)
+                            if (dinPath == nil && rc == 0 && Int64(out.count) == 0) {
+                                xacWriteStderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n")
+                            }
+                            return nrc
+                        }
+                    }())
+                )
             }
         }())
     )
@@ -1474,11 +1479,13 @@ func xacDoJitSandboxed(_ opts: XacOpts, _ selfDir: String, _ safeJit: Bool, _ t0
     } else {
         return xacLetOkWith(
             e(xacErrOpts(opts, "jit", e, 1, t0)),
-            argsSrc(xacValidateArgs(argsRaw))(runner(xacJitResolveRunner(opts, selfDir))),
+            argsSrc(xacValidateArgs(argsRaw))(
+                runner(xacJitResolveRunner(opts, selfDir)),
+                src(xacTryReadFile(jitPath)),
+                fargData((farg == nil ? (true, nil) : xacTryReadFile(farg))),
+                lfargData((lfarg == nil ? (true, nil) : xacTryReadFile(lfarg)))
+            ),
             ({
-                let src = readFile(jitPath)
-                let fargData = (farg == nil ? nil : readFile(farg))
-                let lfargData = (lfarg == nil ? nil : readFile(lfarg))
                 if Int64(src.count) > 1048576 {
                     return xacErrOpts(opts, "jit", "JIT input file exceeds 1048576 byte limit: " + jitPath, 1, t0)
                 } else if (fargData != nil && Int64(fargData.count) > 1048576) {

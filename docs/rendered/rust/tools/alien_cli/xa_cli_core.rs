@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 248 fns, 0 structs | 54 effectful]
+// [Alien pure view (rust) | 249 fns, 0 structs | 55 effectful]
 // effects: sys-exec=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -895,6 +895,21 @@ pub fn xac_try_lstat(path: String) -> Val {
         al_at(r, 1)
     } else {
         None
+    }
+}
+
+/// Read a file under xa-try, returning `(cons t bytes)` or `(cons nil err-msg)` so CLI/JSON modes never backtrace on EACCES.
+// !caps: (!fs-ro !try)
+pub fn xac_try_read_file(path: String) -> XacResult<Val> {
+    let r = xa_try(
+        (|| {
+            read_file(path)
+        })
+    );
+    if (vecp(r) && al_eq(al_at(r, 0), sym("ok"))) {
+        cons(true, al_at(r, 1))
+    } else {
+        cons(None, concat("cannot read file: ", path))
     }
 }
 

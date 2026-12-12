@@ -569,7 +569,7 @@ xao_parse_law_forms(Forms) ->
 % !caps: (!fs-ro !try)
 % -spec xao_load_laws_file(string()) -> {boolean(), any()}.
 xao_load_laws_file(Path) ->
-    case (not al_truthy(xao_regular_file_p(Path))) of
+    case (not al_truthy(xao_mod_file_p(Path))) of
         true -> al_cons(nil, ("laws file not found: " ++ Path));
         false ->
             Rd = al_try(fun() -> read_file(Path) end),

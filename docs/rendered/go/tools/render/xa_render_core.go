@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 7 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -437,6 +437,22 @@ func xarFormatMs(dtNs any) any {
 func xarRegularFileP(path any) any {
 	st := sysStat(path)
 	return ((!(st == nil)) && (!(alTruthy(nth(3, st)))))
+}
+
+// Return true if a path exists on disk and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
+// !caps: (!fs-ro !try)
+func xarTryRegularFileP(path string) bool {
+	r := xaTry(
+		func() any {
+			return sysStat(path)
+		},
+	)
+	if (!(vecp(r) && alEq(alAt(r, 0), alSym("ok")))) {
+		return nil
+	} else {
+		st := alAt(r, 1)
+		return ((!(st == nil)) && (!(alTruthy(nth(3, st)))) && ((nth(2, st) & 61440) == 32768))
+	}
 }
 
 // Unlink a temporary file only if the path is non-nil and refers to an existing regular file.

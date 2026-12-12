@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 73 fns, 0 structs | 58 effectful]
+// [Alien pure view (rust) | 75 fns, 0 structs | 58 effectful]
 // effects: sys-exec=28
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1168,6 +1168,33 @@ pub fn xar_take_caps(rest: Val, opts: Val) -> Val {
     }
 }
 
+/// Accumulate ASCII decimal digits in [0, 4294967296] without 61-bit fixnum wraparound or BigInt allocation.
+// local
+fn xar_gc_size_loop(s: String, i: i64, n: i64, acc: i64) -> bool {
+    if (i >= n) {
+        true
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            let d = al_wrap((c - 48));
+            if ((acc > 429496729) || ((acc == 429496729) && (d > 6))) {
+                None
+            } else {
+                xar_gc_size_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Return true when `s` is a non-empty unsigned decimal integer in 0..4294967296 (matching alien-runner and alien).
+// local
+fn xar_gc_size_ok_p(s: String) -> bool {
+    let n = s.len();
+    (if (n > 0) { xar_gc_size_loop(s, 0, n, 0) } else { None })
+}
+
 /// Parse alien-run options up to '--' or the first positional <script.aln>, forwarding all subsequent args verbatim.
 pub fn xar_parse_args_loop(args: XarStrlist, opts: XarOpts) -> XarResult {
     if args.is_none() {
@@ -1214,8 +1241,8 @@ pub fn xar_parse_args_loop(args: XarStrlist, opts: XarOpts) -> XarResult {
         } else if ((a == "--gc-size") || (a == "--gc-thresh")) {
             if rest.is_none() {
                 cons(None, concat("missing value for ", a))
-            } else if (!al_truthy(&(xar_uint_str_p(head(rest))))) {
-                cons(None, concat("invalid integer for ", a, ": ", head(rest)))
+            } else if (!al_truthy(&(xar_gc_size_ok_p(head(rest))))) {
+                cons(None, concat("invalid integer for ", a, " (expected 0..4294967296): ", head(rest)))
             } else {
                 xar_parse_args_loop(tail(rest), map_put(opts, "gc-size", head(rest)))
             }
@@ -2074,16 +2101,31 @@ fn xar_st_run_core_checks(base: XarStrlist, raw_base: XarStrlist, work: String, 
         vec![1, "", "", 0]
     };
     let bad7 = xar_m_st_run(base, "--build-only", "--no-cache", args_script);
-    let ok7 = if al_truthy(&(xar_m_rc0(b7))) {
-        if al_truthy(&(xar_m_ok_out(d7, "(\"direct\" \"--ok\")\n"))) {
-            (al_vec_get_or(bad7, 0, 0) == 2)
+    let gc_ok = if al_truthy(&(head(xar_parse_args_loop(vec!["--gc-size", "4294967296", args_script], xar_default_opts())))) {
+        if al_truthy(&(head(xar_parse_args_loop(vec!["--gc-size", "0", args_script], xar_default_opts())))) {
+            (
+                (head(xar_parse_args_loop(vec!["--gc-size", "4294967297", args_script], xar_default_opts()))).is_none() &&
+                (
+                    (head(xar_parse_args_loop(vec!["--gc-size", "2305843009213693953", args_script], xar_default_opts()))).is_none() &&
+                    (head(xar_parse_args_loop(vec!["--gc-thresh", "999999999999999999999999", args_script], xar_default_opts()))).is_none()
+                )
+            )
         } else {
             None
         }
     } else {
         None
     };
-    let st7 = xar_st_record(ok7, "--build-only direct exec + --no-cache conflict (rc=2)", if al_truthy(&(ok7)) {
+    let ok7 = if al_truthy(&(xar_m_rc0(b7))) {
+        if al_truthy(&(xar_m_ok_out(d7, "(\"direct\" \"--ok\")\n"))) {
+            (if (al_vec_get_or(bad7, 0, 0) == 2) { gc_ok } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let st7 = xar_st_record(ok7, "--build-only direct exec, --no-cache conflict & --gc-size 0..4294967296 bound", if al_truthy(&(ok7)) {
         "verified"
     } else {
         concat("rc=", xar_m_rc_str(b7), "/", xar_m_rc_str(d7), "/", xar_m_rc_str(bad7))

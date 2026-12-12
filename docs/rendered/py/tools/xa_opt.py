@@ -254,7 +254,7 @@ def xao_run_optimize_file(opts: XaoOptsMap) -> int:
         return xao_err(out_err)
     elif ((not (laws_path is None)) and (not (lean_proof_path is None))):
         return xao_err("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate")
-    elif (not al_truthy(xao_regular_file_p(in_path))):
+    elif (not al_truthy(xao_mod_file_p(in_path))):
         return xao_err(("input file not found: " + in_path))
     else:
         t0 = sys_time_ns()

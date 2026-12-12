@@ -181,7 +181,11 @@ function xaoParseArgsLoop(args, opts) {
     } else if (al_equal(a, "--self-test")) {
       return xaoParseArgsLoop(rest, mapPut(opts, "self-test", true));
     } else if (al_equal(a, "--")) {
-      return cons(true, opts);
+      if ((rest === null)) {
+        return cons(true, opts);
+      } else {
+        return cons(null, ("unexpected argument after --: " + head(rest)));
+      }
     } else {
       return cons(null, ("unknown argument: " + a));
     }

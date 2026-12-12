@@ -130,7 +130,11 @@ func xaoParseArgsLoop(_ args: XaoStrList, _ opts: XaoOptsMap) -> (Bool, Any) {
         } else if a == "--self-test" {
             return xaoParseArgsLoop(rest, opts.merging(["self-test": true]) { _, new in new })
         } else if a == "--" {
-            return (true, opts)
+            if rest == nil {
+                return (true, opts)
+            } else {
+                return (nil, "unexpected argument after --: " + rest.0)
+            }
         } else {
             return (nil, "unknown argument: " + a)
         }

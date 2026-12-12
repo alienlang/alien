@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 176 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5326,7 +5326,9 @@ function xaBeX64LfAnalyze(origRev, acc, entryLive, exitLive, refCnt) {
                   fold,
                   laneWm,
                   nth(1n, lrw),
-                  invRm
+                  invRm,
+                  dst,
+                  lane0
                 ];
               }
             }
@@ -5648,13 +5650,15 @@ function xaBeX64StSlotDeadP(xs, off, fuel) {
   }
 }
 
-/** Verify all scratch slots in `ws` are proven dead in `after`. */
+/** Verify all scratch slots in `ws` are overwritten in `after` or strictly dead raw spills outside loop `lh`. */
 // local
-function xaBeX64StSlotsDeadP(ws, after) {
+/** @param {bigint} rawHi */
+function xaBeX64StSlotsDeadP(ws, after, irAll, lh, rawHi) {
   if ((ws === null)) {
     return true;
-  } else if (al_truthy(xaBeX64StSlotDeadP(after, head(ws), 12n))) {
-    return xaBeX64StSlotsDeadP(tail(ws), after);
+  } else if ((al_truthy(xaBeX64StSlotDeadP(after, head(ws), 12n)) ||
+    ((rawHi < 0n) && (head(ws) < rawHi) && al_truthy(xaBeX64StSlotOutOk(irAll, lh, head(ws), 0n))))) {
+    return xaBeX64StSlotsDeadP(tail(ws), after, irAll, lh, rawHi);
   } else {
     return null;
   }
@@ -6204,9 +6208,12 @@ function xaBeX64StPickMode(u0) {
   }
 }
 
-/** Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H); returns plan or nil. */
-/** @param {bigint} refCnt */
-function xaBeX64StAnalyze(origRev, afterJcc, acc, entryLive, exitLive, refCnt) {
+/**
+ * Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H),
+ * optionally proving raw intra-loop scratch slots (`< raw-hi`) dead across `ir-all`; returns plan or nil.
+ */
+/** @param {bigint} refCnt @param {bigint} rawHi */
+function xaBeX64StAnalyzeX(origRev, afterJcc, acc, entryLive, exitLive, refCnt, irAll, lh, rawHi) {
   const lm = (
     ((refCnt === 1n) && ((entryLive & 65536n) === 0n) && ((exitLive & 65536n) === 0n))
       ? xaBeX64StMatchLatch(origRev, acc)
@@ -6249,7 +6256,7 @@ function xaBeX64StAnalyze(origRev, afterJcc, acc, entryLive, exitLive, refCnt) {
         (al_eq(kind, sym("jl-m")) && (!((um & al_wrap((1n << (limR & 63n)))) === 0n))) ||
         (!al_truthy(xaBeX64I32Fits(head(head(lds))))) ||
         ((nl === 8n) && (!(al_truthy(xaBeX64I32Fits((head(head(lds)) + 32n)))))) ||
-        (!(al_truthy(xaBeX64StSlotsDeadP(al_vec_ref(s, 9n), afterJcc)))) ||
+        (!(al_truthy(xaBeX64StSlotsDeadP(al_vec_ref(s, 9n), afterJcc, irAll, lh, rawHi)))) ||
         (al_eq(kind, sym("jl-m")) && (al_vec_ref(s, 8n)).has(head(lim))))) {
         return null;
       } else {
@@ -6301,5 +6308,11 @@ function xaBeX64StAnalyze(origRev, afterJcc, acc, entryLive, exitLive, refCnt) {
       }
     }
   }
+}
+
+/** 6-argument Mode 5 analyzer entrypoint (straight-line dead-slot check only). */
+/** @param {bigint} refCnt */
+function xaBeX64StAnalyze(origRev, afterJcc, acc, entryLive, exitLive, refCnt) {
+  return xaBeX64StAnalyzeX(origRev, afterJcc, acc, entryLive, exitLive, refCnt, null, null, 0n);
 }
 

@@ -3540,41 +3540,47 @@ export function xacVerifyFile(opts: XacOpts, compiler: string, leanBin: string, 
 /** Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt). */
 /** @caps (!io !fs !exec !try) */
 export function xacVerifySnapshot(opts: XacOpts, selfDir: string, compiler: string, leanBin: string, leanExe: string, srcFile: string, libs: XacStrset, origLabel: string, dir: string, t0: bigint): bigint {
-  const source = xacPathJoin(dir, "source.aln");
-  const _ = writeFile(source, readFile(srcFile));
   return xacLetOkWith(
     e(xacErrOpts(opts, "verify", e, 1n, t0)),
-    contractsCnt(xacCountContractsFile(source))(),
-    (
-      ((opts.get("opt") ?? null) === null)
-        ? xacVerifyFile(opts, compiler, leanBin, leanExe, source, libs, origLabel, dir, contractsCnt, 0n, t0, true)
-        : xacLetOkWith(
-          e(xacErrOpts(opts, "verify", e, 1n, t0)),
-          (optInfo(xacRunOptForVerify(opts, selfDir, source)))(),
-          (() => {
-            const optPair = al_at(optInfo, 0n);
-            const optRw = al_at(optInfo, 1n);
-            return xacLetOkWith(
-              e(
-                (() => {
-                  xacCleanupOptPair(optPair);
-                  return xacErrOpts(opts, "verify", e, 1n, t0);
-                })()
-              ),
-              (optThms(xacVerifyOptCert(leanExe, head(optPair), selfDir, optRw)))(),
+    srcBytes(xacTryReadFile(srcFile))(),
+    (() => {
+      const source = xacPathJoin(dir, "source.aln");
+      const _ = writeFile(source, srcBytes);
+      return xacLetOkWith(
+        e(xacErrOpts(opts, "verify", e, 1n, t0)),
+        contractsCnt(xacCountContractsFile(source))(),
+        (
+          ((opts.get("opt") ?? null) === null)
+            ? xacVerifyFile(opts, compiler, leanBin, leanExe, source, libs, origLabel, dir, contractsCnt, 0n, t0, true)
+            : xacLetOkWith(
+              e(xacErrOpts(opts, "verify", e, 1n, t0)),
+              (optInfo(xacRunOptForVerify(opts, selfDir, source)))(),
               (() => {
-                const rc = xacVerifyFile(opts, compiler, leanBin, leanExe, tail(optPair), libs, origLabel, dir, contractsCnt, optThms, t0, null);
-                xacCleanupOptPair(optPair);
-                if ((rc === 0n)) {
-                  return xacVerifyFile(opts, compiler, leanBin, leanExe, source, libs, origLabel, dir, contractsCnt, optThms, t0, true);
-                } else {
-                  return rc;
-                }
+                const optPair = al_at(optInfo, 0n);
+                const optRw = al_at(optInfo, 1n);
+                return xacLetOkWith(
+                  e(
+                    (() => {
+                      xacCleanupOptPair(optPair);
+                      return xacErrOpts(opts, "verify", e, 1n, t0);
+                    })()
+                  ),
+                  (optThms(xacVerifyOptCert(leanExe, head(optPair), selfDir, optRw)))(),
+                  (() => {
+                    const rc = xacVerifyFile(opts, compiler, leanBin, leanExe, tail(optPair), libs, origLabel, dir, contractsCnt, optThms, t0, null);
+                    xacCleanupOptPair(optPair);
+                    if ((rc === 0n)) {
+                      return xacVerifyFile(opts, compiler, leanBin, leanExe, source, libs, origLabel, dir, contractsCnt, optThms, t0, true);
+                    } else {
+                      return rc;
+                    }
+                  })()
+                );
               })()
-            );
-          })()
+            )
         )
-    )
+      );
+    })()
   );
 }
 
@@ -3781,34 +3787,40 @@ export function xacVerifyNativeFile(opts: XacOpts, compiler: string, verifyBin: 
 /** Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set). */
 /** @caps (!io !fs !exec !try) */
 export function xacVerifyNativeSnapshot(opts: XacOpts, selfDir: string, compiler: string, verifyBin: string, srcFile: string, libs: XacStrset, origLabel: string, dir: string, t0: bigint): bigint {
-  const source = xacPathJoin(dir, "source.aln");
-  const _ = writeFile(source, readFile(srcFile));
   return xacLetOkWith(
     e(xacErrOpts(opts, "verify-native", e, 1n, t0)),
-    counts(xacCountNativeSpecsAndLawsFile(source))(),
+    srcBytes(xacTryReadFile(srcFile))(),
     (() => {
-      const contractsCnt = head(counts);
-      const lawsCnt = tail(counts);
-      if (((opts.get("opt") ?? null) === null)) {
-        return xacVerifyNativeFile(opts, compiler, verifyBin, source, libs, origLabel, dir, contractsCnt, lawsCnt, 0n, 0n, t0, true);
-      } else {
-        return xacLetOkWith(
-          e(xacErrOpts(opts, "verify-native", e, 1n, t0)),
-          (optInfo(xacRunOptForVerifyNative(opts, selfDir, verifyBin, source)))(),
-          (() => {
-            const optPair = al_at(optInfo, 0n);
-            const optRw = al_at(optInfo, 1n);
-            const optCerts = al_at(optInfo, 2n);
-            const rc = xacVerifyNativeFile(opts, compiler, verifyBin, tail(optPair), libs, origLabel, dir, contractsCnt, lawsCnt, optRw, optCerts, t0, null);
-            xacCleanupOptPair(optPair);
-            if ((rc === 0n)) {
-              return xacVerifyNativeFile(opts, compiler, verifyBin, source, libs, origLabel, dir, contractsCnt, lawsCnt, optRw, optCerts, t0, true);
-            } else {
-              return rc;
-            }
-          })()
-        );
-      }
+      const source = xacPathJoin(dir, "source.aln");
+      const _ = writeFile(source, srcBytes);
+      return xacLetOkWith(
+        e(xacErrOpts(opts, "verify-native", e, 1n, t0)),
+        counts(xacCountNativeSpecsAndLawsFile(source))(),
+        (() => {
+          const contractsCnt = head(counts);
+          const lawsCnt = tail(counts);
+          if (((opts.get("opt") ?? null) === null)) {
+            return xacVerifyNativeFile(opts, compiler, verifyBin, source, libs, origLabel, dir, contractsCnt, lawsCnt, 0n, 0n, t0, true);
+          } else {
+            return xacLetOkWith(
+              e(xacErrOpts(opts, "verify-native", e, 1n, t0)),
+              (optInfo(xacRunOptForVerifyNative(opts, selfDir, verifyBin, source)))(),
+              (() => {
+                const optPair = al_at(optInfo, 0n);
+                const optRw = al_at(optInfo, 1n);
+                const optCerts = al_at(optInfo, 2n);
+                const rc = xacVerifyNativeFile(opts, compiler, verifyBin, tail(optPair), libs, origLabel, dir, contractsCnt, lawsCnt, optRw, optCerts, t0, null);
+                xacCleanupOptPair(optPair);
+                if ((rc === 0n)) {
+                  return xacVerifyNativeFile(opts, compiler, verifyBin, source, libs, origLabel, dir, contractsCnt, lawsCnt, optRw, optCerts, t0, true);
+                } else {
+                  return rc;
+                }
+              })()
+            );
+          }
+        })()
+      );
     })()
   );
 }

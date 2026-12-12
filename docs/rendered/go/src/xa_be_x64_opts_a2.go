@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 190 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5584,8 +5584,11 @@ func xaBeX64LvSinkSetccCold(irList any, coldFirst any, lblToBid any, liveInM any
 			if (alLen(km0) == 0) {
 				return irList
 			} else {
-				km := func() any { if ((lblToBid == nil) || (liveInM == nil)) { return km0 }; return xaBeX64SscAnnotate(irList, km0, lblToBid, liveInM) }()
-				return xaBeX64SscRw(irList, km, nil)
+				return xaBeX64SscRw(
+					irList,
+					func() any { if ((lblToBid == nil) || (liveInM == nil)) { return km0 }; return xaBeX64SscAnnotate(irList, km0, lblToBid, liveInM) }(),
+					nil,
+				)
 			}
 		}
 	}
@@ -5595,10 +5598,9 @@ func xaBeX64LvSinkSetccCold(irList any, coldFirst any, lblToBid any, liveInM any
 // when `r` is unmodified in between and flags die after the branch. Returns `(list rev-mid post-live tail-out tail-lives)`.
 // local
 func xaBeX64LvZtestOkP(x any, rBit any) any {
-	op := alHead(x)
 	return alAnd(
 		func() any {
-			__xar_case_k := op
+			__xar_case_k := alHead(x)
 			switch __xar_case_k {
 			case 1, 2, 3, 4, 11, 12, 14, 27, 34, 35, 36:
 				return true
@@ -5630,8 +5632,12 @@ func xaBeX64LvZtestScan(r any, rBit any, xs any, ls any, steps int64, midRev any
 			(alEqual(nth(1, x1), "ne") ||
 				(alEqual(nth(1, x1), "e") && alTruthy(xaBeX64LvTgtFlDeadP(nth(2, x1), lblToBid, liveInM)))) &&
 			((l1 & 65536) == 0)) {
-			rep := func() any { if alEqual(nth(1, x1), "ne") { return midRev }; return alCons([]any{7, nth(2, x1)}, midRev) }()
-			return []any{rep, l1, alTail(alTail(xs)), alTail(alTail(ls))}
+			return []any{
+				func() any { if alEqual(nth(1, x1), "ne") { return midRev }; return alCons([]any{7, nth(2, x1)}, midRev) }(),
+				l1,
+				alTail(alTail(xs)),
+				alTail(alTail(ls)),
+			}
 		} else if (steps <= 0) {
 			return nil
 		} else if alTruthy(xaBeX64LvZtestOkP(x, rBit)) {
@@ -5729,7 +5735,6 @@ func xaBeX64LvRwExtra(ins any, op any, rem any, o0 any, o0Op any, l0 any, out an
 
 // Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
 // proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
-// local
 func xaBeX64LrFnOk(xs any, gcLo any, safeMin any, slotOk any) any {
 	if (xs == nil) {
 		return alCons(true, slotOk)
@@ -5741,7 +5746,8 @@ func xaBeX64LrFnOk(xs any, gcLo any, safeMin any, slotOk any) any {
 		} else if (!alTruthy(slotOk)) {
 			return xaBeX64LrFnOk(alTail(xs), gcLo, safeMin, nil)
 		} else if (((op == 2) || (op == 3) || (op == 142)) &&
-			(func() any { if (op == 2) { return nth(2, ins) }; return nth(1, ins) }() == 5)) {
+			(func() any { if (op == 2) { return nth(2, ins) }; return nth(1, ins) }() == 5) &&
+			(!((op == 3) && (nth(3, ins) == 5)))) {
 			off := func() any { if (op == 2) { return nth(3, ins) }; return nth(2, ins) }()
 			return xaBeX64LrFnOk(
 				alTail(xs),
@@ -5758,6 +5764,8 @@ func xaBeX64LrFnOk(xs any, gcLo any, safeMin any, slotOk any) any {
 					return nil
 				}
 			}()) ||
+			((op == 1) && (!(nth(1, ins) == 4)) && (nth(2, ins) == 5)) ||
+			((op == 3) && (nth(3, ins) == 5)) ||
 			((op == 14) && (nth(2, ins) == 5) && (nth(3, ins) < gcLo)) ||
 			(alTruthy(func() any {
 					__xar_case_k := op
@@ -5802,6 +5810,29 @@ func xaBeX64LrFnOk(xs any, gcLo any, safeMin any, slotOk any) any {
 			return xaBeX64LrFnOk(alTail(xs), gcLo, safeMin, nil)
 		} else {
 			return xaBeX64LrFnOk(alTail(xs), gcLo, safeMin, slotOk)
+		}
+	}
+}
+
+// True when raw frame slot `[rbp+off]` is never loaded (`op 2`) outside single-block loop `(0 lh)..(5/6 "l" lh)`.
+func xaBeX64StSlotOutOk(xs any, lh any, off any, st int64) any {
+	if (xs == nil) {
+		return (st == 2)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 0) && alEqual(nth(1, ins), lh)) {
+			if (st == 0) {
+				return xaBeX64StSlotOutOk(alTail(xs), lh, off, 1)
+			} else {
+				return nil
+			}
+		} else if ((st == 1) && ((op == 5) || (op == 6)) && alEqual(nth(1, ins), "l") && alEqual(nth(2, ins), lh)) {
+			return xaBeX64StSlotOutOk(alTail(xs), lh, off, 2)
+		} else if ((!(st == 1)) && (op == 2) && (nth(2, ins) == 5) && (nth(3, ins) == off)) {
+			return nil
+		} else {
+			return xaBeX64StSlotOutOk(alTail(xs), lh, off, st)
 		}
 	}
 }

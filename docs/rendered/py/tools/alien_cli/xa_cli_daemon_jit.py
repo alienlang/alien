@@ -303,70 +303,71 @@ def xac_do_daemon(opts: XacOpts, self_dir: str, t0: int) -> int:
                 (
                     xac_err_opts(opts, "compile-daemon", ("daemon input file not found: " + din_path), 1, t0)
                     if ((not (din_path is None)) and (not al_truthy(xac_regular_file_p(din_path))))
-                    else (
-                        lambda in_str:
-                            (
-                                lambda r0:
-                                    (
-                                        lambda r1:
-                                            (
-                                                lambda gcsz_s:
-                                                    (
-                                                        lambda r2:
-                                                            (
-                                                                lambda r3:
-                                                                    (
-                                                                        lambda r4:
-                                                                            (
-                                                                                lambda cmd:
-                                                                                    (
-                                                                                        lambda ex:
-                                                                                            (
-                                                                                                lambda rc:
-                                                                                                    (
-                                                                                                        lambda out:
-                                                                                                            (
-                                                                                                                lambda err:
-                                                                                                                    (
-                                                                                                                        lambda nrc:
+                    else xac_let_ok_with(
+                        e(xac_err_opts(opts, "compile-daemon", e, 1, t0)),
+                        (in_str((cons(True, "") if (din_path is None) else xac_try_read_file(din_path))))(),
+                        (
+                            lambda r0:
+                                (
+                                    lambda r1:
+                                        (
+                                            lambda gcsz_s:
+                                                (
+                                                    lambda r2:
+                                                        (
+                                                            lambda r3:
+                                                                (
+                                                                    lambda r4:
+                                                                        (
+                                                                            lambda cmd:
+                                                                                (
+                                                                                    lambda ex:
+                                                                                        (
+                                                                                            lambda rc:
+                                                                                                (
+                                                                                                    lambda out:
+                                                                                                        (
+                                                                                                            lambda err:
+                                                                                                                (
+                                                                                                                    lambda nrc:
+                                                                                                                        (
                                                                                                                             (
-                                                                                                                                (
-                                                                                                                                    (print(
-                                                                                                                                        bytes_concat(
-                                                                                                                                            [
-                                                                                                                                                "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
-                                                                                                                                                xac_json_str(out),
-                                                                                                                                                ",\"stderr\":",
-                                                                                                                                                xac_json_str(err),
-                                                                                                                                                ",\"rc\":0,\"ms\":",
-                                                                                                                                                xac_format_ms((sys_time_ns() - t0)),
-                                                                                                                                                "}"
-                                                                                                                                            ]
-                                                                                                                                        )
-                                                                                                                                    ), 0)[-1]
-                                                                                                                                    if al_num_eq(rc, 0)
-                                                                                                                                    else xac_emit_json_err("compile-daemon", xac_pick_err_msg(out, err, "compile-daemon failed"), nrc, t0)
-                                                                                                                                )
-                                                                                                                                if al_truthy(opts.get("json"))
-                                                                                                                                else (xac_forward_io(out, err), (
-                                                                                                                                    xac_write_stderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n")
-                                                                                                                                    if ((din_path is None) and al_num_eq(rc, 0) and al_num_eq(al_len(out), 0))
-                                                                                                                                    else None
-                                                                                                                                ), nrc)[-1]
+                                                                                                                                (print(
+                                                                                                                                    bytes_concat(
+                                                                                                                                        [
+                                                                                                                                            "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
+                                                                                                                                            xac_json_str(out),
+                                                                                                                                            ",\"stderr\":",
+                                                                                                                                            xac_json_str(err),
+                                                                                                                                            ",\"rc\":0,\"ms\":",
+                                                                                                                                            xac_format_ms((sys_time_ns() - t0)),
+                                                                                                                                            "}"
+                                                                                                                                        ]
+                                                                                                                                    )
+                                                                                                                                ), 0)[-1]
+                                                                                                                                if al_num_eq(rc, 0)
+                                                                                                                                else xac_emit_json_err("compile-daemon", xac_pick_err_msg(out, err, "compile-daemon failed"), nrc, t0)
                                                                                                                             )
-                                                                                                                    )(xac_norm_rc(rc))
-                                                                                                            )(nth(2, ex))
-                                                                                                    )(nth(1, ex))
-                                                                                            )(nth(0, ex))
-                                                                                    )(sys_exec(cmd, in_str))
-                                                                            )(reverse(r4))
-                                                                    )(xac_push_opt_flag(r3, "--strict-types", opts.get("strict-types")))
-                                                            )(xac_push_opt_flag(r2, "--no-typecheck", opts.get("no-typecheck")))
-                                                    )((xac_push_opt_kv(r1, "--gc-size", gcsz_s) if al_truthy(xac_pos_uint_str(gcsz_s)) else r1))
-                                            )(opts.get("gc-size"))
-                                    )(xac_push_opt_flag(r0, "--gc-stats", opts.get("gc-stats")))
-                            )(["--compile-daemon", compiler])
-                    )(("" if (din_path is None) else read_file(din_path)))
+                                                                                                                            if al_truthy(opts.get("json"))
+                                                                                                                            else (xac_forward_io(out, err), (
+                                                                                                                                xac_write_stderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n")
+                                                                                                                                if ((din_path is None) and al_num_eq(rc, 0) and al_num_eq(al_len(out), 0))
+                                                                                                                                else None
+                                                                                                                            ), nrc)[-1]
+                                                                                                                        )
+                                                                                                                )(xac_norm_rc(rc))
+                                                                                                        )(nth(2, ex))
+                                                                                                )(nth(1, ex))
+                                                                                        )(nth(0, ex))
+                                                                                )(sys_exec(cmd, in_str))
+                                                                        )(reverse(r4))
+                                                                )(xac_push_opt_flag(r3, "--strict-types", opts.get("strict-types")))
+                                                        )(xac_push_opt_flag(r2, "--no-typecheck", opts.get("no-typecheck")))
+                                                )((xac_push_opt_kv(r1, "--gc-size", gcsz_s) if al_truthy(xac_pos_uint_str(gcsz_s)) else r1))
+                                        )(opts.get("gc-size"))
+                                )(xac_push_opt_flag(r0, "--gc-stats", opts.get("gc-stats")))
+                        )(["--compile-daemon", compiler])
+                    )
                 )
         )(opts.get("daemon-input"))
     )
@@ -1557,17 +1558,13 @@ def xac_do_jit_sandboxed(opts: XacOpts, self_dir: str, safe_jit: bool, t0: int) 
     else:
         return xac_let_ok_with(
             e(xac_err_opts(opts, "jit", e, 1, t0)),
-            args_src(xac_validate_args(args_raw))(runner(xac_jit_resolve_runner(opts, self_dir))),
-            (
-                lambda src:
-                    (
-                        lambda farg_data:
-                            (
-                                lambda lfarg_data:
-                                    (xac_err_opts(opts, "jit", ("JIT input file exceeds 1048576 byte limit: " + jit_path), 1, t0) if (al_len(src) > 1048576) else (xac_err_opts(opts, "jit", ("--file-arg exceeds 1048576 byte limit: " + farg), 1, t0) if ((not (farg_data is None)) and (al_len(farg_data) > 1048576)) else (xac_err_opts(opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " + lfarg), 1, t0) if ((not (lfarg_data is None)) and (al_len(lfarg_data) > 1048576)) else xac_sjit_run_driver(opts, head(runner), tail(runner), jit_path, [src, args_src, farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0))))
-                            )((None if (lfarg is None) else read_file(lfarg)))
-                    )((None if (farg is None) else read_file(farg)))
-            )(read_file(jit_path))
+            args_src(xac_validate_args(args_raw))(
+                runner(xac_jit_resolve_runner(opts, self_dir)),
+                src(xac_try_read_file(jit_path)),
+                farg_data((cons(True, None) if (farg is None) else xac_try_read_file(farg))),
+                lfarg_data((cons(True, None) if (lfarg is None) else xac_try_read_file(lfarg)))
+            ),
+            (xac_err_opts(opts, "jit", ("JIT input file exceeds 1048576 byte limit: " + jit_path), 1, t0) if (al_len(src) > 1048576) else (xac_err_opts(opts, "jit", ("--file-arg exceeds 1048576 byte limit: " + farg), 1, t0) if ((not (farg_data is None)) and (al_len(farg_data) > 1048576)) else (xac_err_opts(opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " + lfarg), 1, t0) if ((not (lfarg_data is None)) and (al_len(lfarg_data) > 1048576)) else xac_sjit_run_driver(opts, head(runner), tail(runner), jit_path, [src, args_src, farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0))))
         )
 
 # Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route --sandbox/--safe-jit to the

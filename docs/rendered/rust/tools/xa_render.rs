@@ -253,7 +253,7 @@ pub fn xar_run_render_file(opts: HashMap<Val, Val>) -> i64 {
     let out_path = opts.get("out");
     if in_path.is_none() {
         xar_err("missing --file <in.aln> or <in.aln> (use --help for usage)")
-    } else if (!al_truthy(&(xar_regular_file_p(in_path)))) {
+    } else if (!al_truthy(&(xar_try_regular_file_p(in_path)))) {
         xar_err(concat("input file not found: ", in_path))
     } else if (!((xar_validate_out_path(out_path, in_path)).is_none())) {
         xar_err(xar_validate_out_path(out_path, in_path))

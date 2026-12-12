@@ -141,7 +141,7 @@ func alPut(m any, k, v any) any {
 // T15 multi-parameter traits, associated types and typed structural records,
 // T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite
 // and the Wave-T21 closed-world dyn and inline-refinement suite.
-// !caps: (!io !try)
+// !caps: (!io !fs-ro !try)
 func xanRunSelfTest() any {
 	t0 := sysTimeNs()
 	p1 := xanStKernelForgeries()
@@ -177,6 +177,8 @@ func xanRunSelfTest() any {
 	pt18c := xanStT18cBorrows()
 	pt21 := xanStT21DynRefines()
 	pt21a := xanStT21aNewtypes()
+	pfs := ((!alTruthy(xanRegularFileP("/dev/null"))) &&
+		(!alTruthy(xanRegularFileP("/nonexistent_xan_reg_probe"))))
 	ok := alAnd(
 		p1,
 		func() any {
@@ -267,7 +269,12 @@ func xanRunSelfTest() any {
 																																																											return alAnd(
 																																																												p30,
 																																																												func() any {
-																																																													return alAnd(pt18c, func() any { return alAnd(pt21, func() any { return pt21a }) })
+																																																													return alAnd(
+																																																														pt18c,
+																																																														func() any {
+																																																															return alAnd(pt21, func() any { return alAnd(pt21a, func() any { return pfs }) })
+																																																														},
+																																																													)
 																																																												},
 																																																											)
 																																																										},

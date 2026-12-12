@@ -590,7 +590,7 @@ pub fn xao_parse_law_forms(forms: Vec<Val>) -> (bool, Val) {
 /// Read, parse, and sanity-check a custom --laws file.
 // !caps: (!fs-ro !try)
 pub fn xao_load_laws_file(path: String) -> (bool, Val) {
-    if (!al_truthy(&(xao_regular_file_p(path)))) {
+    if (!al_truthy(&(xao_mod_file_p(path)))) {
         cons(None, concat("laws file not found: ", path))
     } else {
         let rd = xa_try(

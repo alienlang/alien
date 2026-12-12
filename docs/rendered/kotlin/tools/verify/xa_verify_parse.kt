@@ -261,11 +261,16 @@ fun xanCeilDiv(a: Any?, d: Any?): Any? {
     }
 }
 
-// Return true if a filesystem path exists and is not a directory according to sys-stat.
-// !caps: !fs-ro
+// Return true if a filesystem path exists and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
+// !caps: (!fs-ro !try)
 fun xanRegularFileP(path: String): Boolean {
-    val st = sysStat(path)
-    return (st != null && !((nth(3L, st)) != null))
+    val r = xaTry({ sysStat(path) })
+    if (!(vecp(r) && r[0] == "ok")) {
+        return null
+    } else {
+        val st = r[1]
+        return (st != null && !((nth(3L, st)) != null) && (nth(2L, st) and 61440L) == 32768L)
+    }
 }
 
 // Format a nanosecond duration as milliseconds with one decimal place.

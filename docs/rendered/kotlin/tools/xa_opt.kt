@@ -247,7 +247,7 @@ fun xaoRunOptimizeFile(opts: XaoOptsMap): Long {
         (lawsPath != null && leanProofPath != null) -> {
             return xaoErr("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate")
         }
-        !(xaoRegularFileP(inPath) != null) -> {
+        !(xaoModFileP(inPath) != null) -> {
             return xaoErr("input file not found: " + inPath)
         }
         else -> {

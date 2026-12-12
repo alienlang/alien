@@ -216,7 +216,7 @@ func xarRunRenderFile(_ opts: [AnyHashable: Any]) -> Int64 {
     let outPath = opts["out"]
     if inPath == nil {
         return xarErr("missing --file <in.aln> or <in.aln> (use --help for usage)")
-    } else if !(xarRegularFileP(inPath) != nil) {
+    } else if !(xarTryRegularFileP(inPath) != nil) {
         return xarErr("input file not found: " + inPath)
     } else if (xarValidateOutPath(outPath, inPath)) != nil {
         return xarErr(xarValidateOutPath(outPath, inPath))

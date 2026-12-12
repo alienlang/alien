@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 73 fns, 0 structs | 58 effectful]
+// [Alien pure view (go) | 75 fns, 0 structs | 58 effectful]
 // effects: sys-exec=28
 package alien
 
@@ -1355,6 +1355,33 @@ func xarTakeCaps(rest any, opts any) any {
 	}
 }
 
+// Accumulate ASCII decimal digits in [0, 4294967296] without 61-bit fixnum wraparound or BigInt allocation.
+// local
+func xarGcSizeLoop(s string, i int64, n int64, acc int64) bool {
+	if (i >= n) {
+		return true
+	} else {
+		c := alAt(s, i)
+		if ((c >= 48) && (c <= 57)) {
+			d := alWrap((c - 48))
+			if ((acc > 429496729) || ((acc == 429496729) && (d > 6))) {
+				return nil
+			} else {
+				return xarGcSizeLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + d)))
+			}
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Return true when `s` is a non-empty unsigned decimal integer in 0..4294967296 (matching alien-runner and alien).
+// local
+func xarGcSizeOkP(s string) bool {
+	n := alLen(s)
+	return ((n > 0) && alTruthy(xarGcSizeLoop(s, 0, n, 0)))
+}
+
 // Parse alien-run options up to '--' or the first positional <script.aln>, forwarding all subsequent args verbatim.
 func xarParseArgsLoop(args XarStrlist, opts XarOpts) XarResult {
 	if (args == nil) {
@@ -1401,8 +1428,8 @@ func xarParseArgsLoop(args XarStrlist, opts XarOpts) XarResult {
 		} else if (alEqual(a, "--gc-size") || alEqual(a, "--gc-thresh")) {
 			if (rest == nil) {
 				return alCons(nil, alCat("missing value for ", a))
-			} else if (!alTruthy(xarUintStrP(alHead(rest)))) {
-				return alCons(nil, alCat("invalid integer for ", a, ": ", alHead(rest)))
+			} else if (!alTruthy(xarGcSizeOkP(alHead(rest)))) {
+				return alCons(nil, alCat("invalid integer for ", a, " (expected 0..4294967296): ", alHead(rest)))
 			} else {
 				return xarParseArgsLoop(alTail(rest), alPut(opts, "gc-size", alHead(rest)))
 			}
@@ -2366,20 +2393,33 @@ func xarStRunCoreChecks(base XarStrlist, rawBase XarStrlist, work string, libDir
 	bin7 := xarMOut1(b7)
 	d7 := func() any { if (alTruthy(xarMRc0(b7)) && alTruthy(xarAbsPathP(bin7)) && alTruthy(xarExecutableP(bin7))) { return xarStExec([]any{bin7, "direct", "--ok"}) }; return []any{1, "", "", 0} }()
 	bad7 := xarMStRun(base, "--build-only", "--no-cache", argsScript)
+	gcOk := alAnd(
+		alHead(xarParseArgsLoop([]any{"--gc-size", "4294967296", argsScript}, xarDefaultOpts())),
+		func() any {
+			return alAnd(
+				alHead(xarParseArgsLoop([]any{"--gc-size", "0", argsScript}, xarDefaultOpts())),
+				func() any {
+					return ((alHead(xarParseArgsLoop([]any{"--gc-size", "4294967297", argsScript}, xarDefaultOpts())) == nil) &&
+						(alHead(xarParseArgsLoop([]any{"--gc-size", "2305843009213693953", argsScript}, xarDefaultOpts())) == nil) &&
+						(alHead(xarParseArgsLoop([]any{"--gc-thresh", "999999999999999999999999", argsScript}, xarDefaultOpts())) == nil))
+				},
+			)
+		},
+	)
 	ok7 := alAnd(
 		xarMRc0(b7),
 		func() any {
 			return alAnd(
 				xarMOkOut(d7, "(\"direct\" \"--ok\")\n"),
 				func() any {
-					return (alVecGetOr(bad7, 0, 0) == 2)
+					return alAnd((alVecGetOr(bad7, 0, 0) == 2), func() any { return gcOk })
 				},
 			)
 		},
 	)
 	st7 := xarStRecord(
 		ok7,
-		"--build-only direct exec + --no-cache conflict (rc=2)",
+		"--build-only direct exec, --no-cache conflict & --gc-size 0..4294967296 bound",
 		func() any { if alTruthy(ok7) { return "verified" }; return alCat("rc=", xarMRcStr(b7), "/", xarMRcStr(d7), "/", xarMRcStr(bad7)) }(),
 		st6,
 	)

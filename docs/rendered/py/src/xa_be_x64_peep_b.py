@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 175 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 176 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4538,7 +4538,9 @@ def xa_be_x64_lf_analyze(orig_rev, acc, entry_live, exit_live, ref_cnt: int):
                                     fold,
                                     lane_wm,
                                     nth(1, lrw),
-                                    inv_rm
+                                    inv_rm,
+                                    dst,
+                                    lane0
                                 ]
 
 # Validate arity, register bounds, and imm8/lane bounds for 256-bit AVX2 integer & VEX.128 vmovq MIR opcodes 249..260.
@@ -4753,13 +4755,16 @@ def xa_be_x64_st_slot_dead_p(xs, off, fuel: int):
         else:
             return None
 
-# Verify all scratch slots in `ws` are proven dead in `after`.
+# Verify all scratch slots in `ws` are overwritten in `after` or strictly dead raw spills outside loop `lh`.
 # local
-def xa_be_x64_st_slots_dead_p(ws, after):
+def xa_be_x64_st_slots_dead_p(ws, after, ir_all, lh, raw_hi: int):
     if (ws is None):
         return True
-    elif al_truthy(xa_be_x64_st_slot_dead_p(after, head(ws), 12)):
-        return xa_be_x64_st_slots_dead_p(tail(ws), after)
+    elif (al_truthy(xa_be_x64_st_slot_dead_p(after, head(ws), 12)) or
+        ((raw_hi < 0) and
+            (head(ws) < raw_hi) and
+            al_truthy(xa_be_x64_st_slot_out_ok(ir_all, lh, head(ws), 0)))):
+        return xa_be_x64_st_slots_dead_p(tail(ws), after, ir_all, lh, raw_hi)
     else:
         return None
 
@@ -5228,8 +5233,9 @@ def xa_be_x64_st_pick_mode(u0):
     else:
         return None
 
-# Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H); returns plan or nil.
-def xa_be_x64_st_analyze(orig_rev, after_jcc, acc, entry_live, exit_live, ref_cnt: int):
+# Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H),
+# optionally proving raw intra-loop scratch slots (`< raw-hi`) dead across `ir-all`; returns plan or nil.
+def xa_be_x64_st_analyze_x(orig_rev, after_jcc, acc, entry_live, exit_live, ref_cnt: int, ir_all, lh, raw_hi: int):
     lm = (
         xa_be_x64_st_match_latch(orig_rev, acc)
         if (al_num_eq(ref_cnt, 1) and
@@ -5278,7 +5284,7 @@ def xa_be_x64_st_analyze(orig_rev, after_jcc, acc, entry_live, exit_live, ref_cn
                 (al_eq(kind, sym("jl-m")) and (not al_num_eq((um & al_wrap((1 << (lim_r & 63)))), 0))) or
                 (not al_truthy(xa_be_x64_i32_fits(head(head(lds))))) or
                 (al_num_eq(nl, 8) and (not al_truthy(xa_be_x64_i32_fits((head(head(lds)) + 32))))) or
-                (not al_truthy(xa_be_x64_st_slots_dead_p(s[9], after_jcc))) or
+                (not al_truthy(xa_be_x64_st_slots_dead_p(s[9], after_jcc, ir_all, lh, raw_hi))) or
                 (al_eq(kind, sym("jl-m")) and (head(lim) in s[8]))):
                 return None
             else:
@@ -5325,4 +5331,8 @@ def xa_be_x64_st_analyze(orig_rev, after_jcc, acc, entry_live, exit_live, ref_cn
                             mode,
                             xa_be_x64_avx_inv_reg_mask(nth(1, u0), 0)
                         ]
+
+# 6-argument Mode 5 analyzer entrypoint (straight-line dead-slot check only).
+def xa_be_x64_st_analyze(orig_rev, after_jcc, acc, entry_live, exit_live, ref_cnt: int):
+    return xa_be_x64_st_analyze_x(orig_rev, after_jcc, acc, entry_live, exit_live, ref_cnt, None, None, 0)
 

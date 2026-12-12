@@ -763,7 +763,14 @@ fn xac_build_output_alias_with_st_p(opts: XacOpts, output: Val, compiler: String
                     || al_or(
                         xac_output_alias_st_p(output, out_st, manifest),
                         || if al_truthy(&(manifest)) {
-                            xac_manifest_output_alias_loop(read_file(manifest), 0, output, out_st, (if al_truthy(&(opts.get("xao-cache"))) { xac_dirname(manifest) } else { None }))
+                            {
+                                let mr = xac_try_read_file(manifest);
+                                if al_truthy(&(head(mr))) {
+                                    xac_manifest_output_alias_loop(tail(mr), 0, output, out_st, (if al_truthy(&(opts.get("xao-cache"))) { xac_dirname(manifest) } else { None }))
+                                } else {
+                                    None
+                                }
+                            }
                         } else {
                             None
                         }
@@ -836,21 +843,26 @@ pub fn xac_dup_scan_forms(forms: Vec<Val>, path: String, seen: XacDupseenmap, st
 }
 
 /// Parse and check a list of manifest files for duplicate top-level definitions across files.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_dup_scan_files(paths: XacStrlist, seen: XacDupseenmap, strict: bool) -> Val {
     if paths.is_none() {
         None
     } else {
-        let pr = xac_parse_lisp(read_file(head(paths)));
-        let r = if al_truthy(&(head(pr))) {
-            xac_dup_scan_forms(tail(pr), head(paths), seen, strict)
+        let rd = xac_try_read_file(head(paths));
+        if head(rd).is_none() {
+            tail(rd)
         } else {
-            seen
-        };
-        if stringp(r) {
-            r
-        } else {
-            xac_dup_scan_files(tail(paths), r, strict)
+            let pr = xac_parse_lisp(tail(rd));
+            let r = if al_truthy(&(head(pr))) {
+                xac_dup_scan_forms(tail(pr), head(paths), seen, strict)
+            } else {
+                seen
+            };
+            if stringp(r) {
+                r
+            } else {
+                xac_dup_scan_files(tail(paths), r, strict)
+            }
         }
     }
 }
@@ -880,7 +892,12 @@ pub fn xac_manifest_dup_paths(text: String, pos: i64, man_dir: String, acc: XacS
 /// Run cross-file duplicate definition validation over all files referenced by a manifest.
 // !caps: (!fs-ro !try)
 pub fn xac_manifest_dup_err(manifest: String, strict: bool) -> Val {
-    xac_dup_scan_files(xac_manifest_dup_paths(read_file(manifest), 0, xac_dirname(manifest), None), HashMap::new(), strict)
+    let rd = xac_try_read_file(manifest);
+    if head(rd).is_none() {
+        tail(rd)
+    } else {
+        xac_dup_scan_files(xac_manifest_dup_paths(tail(rd), 0, xac_dirname(manifest), None), HashMap::new(), strict)
+    }
 }
 
 /// Name defined by a top-level `def`/`defun`/`def-`/`defun-local` form (plain or generic `(name tp ...)` header), or nil.

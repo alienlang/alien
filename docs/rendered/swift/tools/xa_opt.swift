@@ -252,7 +252,7 @@ func xaoRunOptimizeFile(_ opts: XaoOptsMap) -> Int64 {
         return xaoErr(outErr)
     } else if (lawsPath != nil && leanProofPath != nil) {
         return xaoErr("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate")
-    } else if !(xaoRegularFileP(inPath) != nil) {
+    } else if !(xaoModFileP(inPath) != nil) {
         return xaoErr("input file not found: " + inPath)
     } else {
         let t0 = sysTimeNs()

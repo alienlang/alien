@@ -2697,41 +2697,29 @@
 ;; Sink `setcc; movzx; [mov [rbp+off], r;] jcc L_tgt` into `jcc L_tgt; mov r, 0/1` (or `movq $0/1, [rbp+off]`
 ;; when `r` is proved dead) + target counterpart, enabling `cmp + jcc` macro-fusion on the hot path.
 (def xa-be-x64-lv-sink-setcc-cold (ir-list cold-first lbl-to-bid live-in-m)
-  (if (null ir-list)
-    ir-list
+  (if (null ir-list) ir-list
     (let ((sc (xa-be-x64-ssc-scan ir-list 0 nil (map) (map) (map) (map) (map))))
-      (if (or (null sc) (fx= (map-len (vec-ref sc 4)) 0))
-        ir-list
-        (let ((km0 (xa-be-x64-ssc-keep (map-keys (vec-ref sc 4))
-                     (vec-ref sc 0) (vec-ref sc 1) (vec-ref sc 2) (vec-ref sc 3) (vec-ref sc 4) (map))))
-          (if (fx= (map-len km0) 0)
-            ir-list
-            (let ((km (if (or (null lbl-to-bid) (null live-in-m)) km0
-                        (xa-be-x64-ssc-annotate ir-list km0 lbl-to-bid live-in-m))))
-              (xa-be-x64-ssc-rw ir-list km nil))))))))
+      (if (or (null sc) (fx= (map-len (vec-ref sc 4)) 0)) ir-list
+        (let ((km0 (xa-be-x64-ssc-keep (map-keys (vec-ref sc 4)) (vec-ref sc 0) (vec-ref sc 1) (vec-ref sc 2) (vec-ref sc 3) (vec-ref sc 4) (map))))
+          (if (fx= (map-len km0) 0) ir-list
+            (xa-be-x64-ssc-rw ir-list (if (or (null lbl-to-bid) (null live-in-m)) km0 (xa-be-x64-ssc-annotate ir-list km0 lbl-to-bid live-in-m)) nil)))))))
 
 ;; Scan up to `steps` non-flag-reading ops past a zeroed reg `r` (`mov r, 0` / `xor r, r`) for `(28 r r); (5 "e"/"ne" L)`
 ;; when `r` is unmodified in between and flags die after the branch. Returns `(list rev-mid post-live tail-out tail-lives)`.
 (def- xa-be-x64-lv-ztest-ok-p (x r-bit)
-  (let ((op (car x)))
-    (and (case op ((1 2 3 4 11 12 14 27 34 35 36) t) (else nil))
-         (let ((rw (xa-be-x64-lv-emg-rw-mask x 1)))
-           (and (fx>= rw 0) (fx= (fxand rw r-bit) 0))))))
+  (and (case (car x) ((1 2 3 4 11 12 14 27 34 35 36) t) (else nil))
+       (let ((rw (xa-be-x64-lv-emg-rw-mask x 1))) (and (fx>= rw 0) (fx= (fxand rw r-bit) 0)))))
 
 (def- xa-be-x64-lv-ztest-scan (r r-bit xs ls (steps i64) mid-rev lbl-to-bid live-in-m)
   (if (or (null xs) (null (cdr xs))) nil
     (let ((x (car xs)) (x1 (cadr xs)) (l1 (cadr ls)))
       (cond
-        ((and (fx= (car x) 28) (fx= (nth 1 x) r) (fx= (nth 2 x) r)
-              (or (fx= (car x1) 5) (fx= (car x1) 6))
-              (or (equal (nth 1 x1) "ne")
-                  (and (equal (nth 1 x1) "e") (xa-be-x64-lv-tgt-fl-dead-p (nth 2 x1) lbl-to-bid live-in-m)))
+        ((and (fx= (car x) 28) (fx= (nth 1 x) r) (fx= (nth 2 x) r) (or (fx= (car x1) 5) (fx= (car x1) 6))
+              (or (equal (nth 1 x1) "ne") (and (equal (nth 1 x1) "e") (xa-be-x64-lv-tgt-fl-dead-p (nth 2 x1) lbl-to-bid live-in-m)))
               (fx= (fxand l1 65536) 0))
-         (let ((rep (if (equal (nth 1 x1) "ne") mid-rev (cons (list 7 (nth 2 x1)) mid-rev))))
-           (list rep l1 (cdr (cdr xs)) (cdr (cdr ls)))))
+         (list (if (equal (nth 1 x1) "ne") mid-rev (cons (list 7 (nth 2 x1)) mid-rev)) l1 (cdr (cdr xs)) (cdr (cdr ls))))
         ((fx<= steps 0) nil)
-        ((xa-be-x64-lv-ztest-ok-p x r-bit)
-         (xa-be-x64-lv-ztest-scan r r-bit (cdr xs) (cdr ls) (fx- steps 1) (cons x mid-rev) lbl-to-bid live-in-m))
+        ((xa-be-x64-lv-ztest-ok-p x r-bit) (xa-be-x64-lv-ztest-scan r r-bit (cdr xs) (cdr ls) (fx- steps 1) (cons x mid-rev) lbl-to-bid live-in-m))
         (t nil)))))
 
 (def- xa-be-x64-lv-fold-zero-test (ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
@@ -2779,16 +2767,19 @@
 
 ;; Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
 ;; proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
-(def- xa-be-x64-lr-fn-ok (xs gc-lo safe-min slot-ok)
+(def xa-be-x64-lr-fn-ok (xs gc-lo safe-min slot-ok)
   (if (null xs) (cons t slot-ok)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((fx= op 60) nil)
         ((not slot-ok) (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min nil))
-        ((and (or (fx= op 2) (fx= op 3) (fx= op 142)) (fx= (if (fx= op 2) (nth 2 ins) (nth 1 ins)) 5))
+        ((and (or (fx= op 2) (fx= op 3) (fx= op 142)) (fx= (if (fx= op 2) (nth 2 ins) (nth 1 ins)) 5)
+              (not (and (fx= op 3) (fx= (nth 3 ins) 5))))
          (let ((off (if (fx= op 2) (nth 3 ins) (nth 2 ins))))
            (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min (or (fx>= off gc-lo) (and (fx>= off safe-min) (fx= (fxand off 7) 0))))))
         ((or (case op ((54 55 243 244) t) (else nil))
+             (and (fx= op 1) (not (fx= (nth 1 ins) 4)) (fx= (nth 2 ins) 5))
+             (and (fx= op 3) (fx= (nth 3 ins) 5))
              (and (fx= op 14) (fx= (nth 2 ins) 5) (fx< (nth 3 ins) gc-lo))
              (and (case op ((40 42 44 120 148 187 196 197 210 246 247) t) (else nil)) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
              (and (case op ((41 43 45 188 190 211 248) t) (else nil)) (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)))
@@ -2796,6 +2787,17 @@
              (and (case op ((39 72 73 74 96 98 107 115 122 128 136 144 151) t) (else nil)) (fx= (nth 1 ins) 5)))
          (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min nil))
         (t (xa-be-x64-lr-fn-ok (cdr xs) gc-lo safe-min slot-ok))))))
+
+;; True when raw frame slot `[rbp+off]` is never loaded (`op 2`) outside single-block loop `(0 lh)..(5/6 "l" lh)`.
+(def xa-be-x64-st-slot-out-ok (xs lh off (st i64))
+  (if (null xs) (fx= st 2)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 0) (equal (nth 1 ins) lh)) (if (fx= st 0) (xa-be-x64-st-slot-out-ok (cdr xs) lh off 1) nil))
+        ((and (fx= st 1) (or (fx= op 5) (fx= op 6)) (equal (nth 1 ins) "l") (equal (nth 2 ins) lh))
+         (xa-be-x64-st-slot-out-ok (cdr xs) lh off 2))
+        ((and (not (fx= st 1)) (fx= op 2) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) off)) nil)
+        (t (xa-be-x64-st-slot-out-ok (cdr xs) lh off st))))))
 
 ;; True when GPR `r` is neither `rsp` (4) nor `rbp` (5).
 (def- xa-be-x64-lr-gpr-p (r) (and (not (fx= r 4)) (not (fx= r 5))))
@@ -2919,19 +2921,17 @@
 
 ;; Verify every GPR bit set in `mask` agrees between symbolic register maps `m1` and `m2`.
 (def- xa-be-x64-lr-regs-eq-p (r mask m1 m2)
-  (cond
-    ((fx>= r 16) t)
-    ((or (fx= (fxand mask (fxshl 1 r)) 0) (equal (xa-be-x64-lr-rg m1 r) (xa-be-x64-lr-rg m2 r)))
-     (xa-be-x64-lr-regs-eq-p (fx+ r 1) mask m1 m2))
-    (t nil)))
+  (cond ((fx>= r 16) t)
+        ((or (fx= (fxand mask (fxshl 1 r)) 0) (equal (xa-be-x64-lr-rg m1 r) (xa-be-x64-lr-rg m2 r)))
+         (xa-be-x64-lr-regs-eq-p (fx+ r 1) mask m1 m2))
+        (t nil)))
 
 ;; Verify every frame offset in `offs` agrees between symbolic slot maps `s1` and `s2`.
 (def- xa-be-x64-lr-slots-eq-p (offs s1 s2)
-  (cond
-    ((null offs) t)
-    ((equal (xa-be-x64-lr-sg s1 (car offs)) (xa-be-x64-lr-sg s2 (car offs)))
-     (xa-be-x64-lr-slots-eq-p (cdr offs) s1 s2))
-    (t nil)))
+  (cond ((null offs) t)
+        ((equal (xa-be-x64-lr-sg s1 (car offs)) (xa-be-x64-lr-sg s2 (car offs)))
+         (xa-be-x64-lr-slots-eq-p (cdr offs) s1 s2))
+        (t nil)))
 
 ;; Translation-validate both body path (`P == P_loop`) and exit path (`P == P_loop ++ P_exit`).
 (def- xa-be-x64-lr-valid-p (p-fwd p-loop p-exit live-b rslots-b live-exit)

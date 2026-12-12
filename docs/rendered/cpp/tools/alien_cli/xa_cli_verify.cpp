@@ -3976,81 +3976,87 @@ template <typename A = AlVal>
 /// Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt).
 // effects: (!io !fs !exec !try)
 [[nodiscard]] int64_t xac_verify_snapshot(XacOpts opts, std::string self_dir, std::string compiler, std::string lean_bin, std::string lean_exe, std::string src_file, XacStrset libs, std::string orig_label, std::string dir, int64_t t0) {
-  const auto source = xac_path_join(dir, "source.aln");
-  (void)(al_write_file(source, al_read_file(src_file)));
   return xac_let_ok_with(
     e(xac_err_opts(opts, "verify", e, int64_t{1}, t0)),
-    contracts_cnt(xac_count_contracts_file(source))(),
+    src_bytes(xac_try_read_file(src_file))(),
     [&]() -> AlVal {
-      if (al_is_null(al_get(opts, "opt"))) {
-        return xac_verify_file(
-          opts,
-          compiler,
-          lean_bin,
-          lean_exe,
-          source,
-          libs,
-          orig_label,
-          dir,
-          contracts_cnt,
-          int64_t{0},
-          t0,
-          true
-        );
-      } else {
-        return xac_let_ok_with(
-          e(xac_err_opts(opts, "verify", e, int64_t{1}, t0)),
-          (opt_info(xac_run_opt_for_verify(opts, self_dir, source)))(),
-          [&]() -> AlVal {
-            const auto opt_pair = al_at_c<0>(opt_info);
-            const auto opt_rw = al_at_c<1>(opt_info);
+      const auto source = xac_path_join(dir, "source.aln");
+      (void)(al_write_file(source, src_bytes));
+      return xac_let_ok_with(
+        e(xac_err_opts(opts, "verify", e, int64_t{1}, t0)),
+        contracts_cnt(xac_count_contracts_file(source))(),
+        [&]() -> AlVal {
+          if (al_is_null(al_get(opts, "opt"))) {
+            return xac_verify_file(
+              opts,
+              compiler,
+              lean_bin,
+              lean_exe,
+              source,
+              libs,
+              orig_label,
+              dir,
+              contracts_cnt,
+              int64_t{0},
+              t0,
+              true
+            );
+          } else {
             return xac_let_ok_with(
-              e(
-                [&]() -> AlVal {
-                  (void)(xac_cleanup_opt_pair(opt_pair));
-                  return xac_err_opts(opts, "verify", e, int64_t{1}, t0);
-                }()
-              ),
-              (opt_thms(xac_verify_opt_cert(lean_exe, al_head(opt_pair), self_dir, opt_rw)))(),
+              e(xac_err_opts(opts, "verify", e, int64_t{1}, t0)),
+              (opt_info(xac_run_opt_for_verify(opts, self_dir, source)))(),
               [&]() -> AlVal {
-                const auto rc = xac_verify_file(
-                  opts,
-                  compiler,
-                  lean_bin,
-                  lean_exe,
-                  al_tail(opt_pair),
-                  libs,
-                  orig_label,
-                  dir,
-                  contracts_cnt,
-                  opt_thms,
-                  t0,
-                  false
+                const auto opt_pair = al_at_c<0>(opt_info);
+                const auto opt_rw = al_at_c<1>(opt_info);
+                return xac_let_ok_with(
+                  e(
+                    [&]() -> AlVal {
+                      (void)(xac_cleanup_opt_pair(opt_pair));
+                      return xac_err_opts(opts, "verify", e, int64_t{1}, t0);
+                    }()
+                  ),
+                  (opt_thms(xac_verify_opt_cert(lean_exe, al_head(opt_pair), self_dir, opt_rw)))(),
+                  [&]() -> AlVal {
+                    const auto rc = xac_verify_file(
+                      opts,
+                      compiler,
+                      lean_bin,
+                      lean_exe,
+                      al_tail(opt_pair),
+                      libs,
+                      orig_label,
+                      dir,
+                      contracts_cnt,
+                      opt_thms,
+                      t0,
+                      false
+                    );
+                    (void)(xac_cleanup_opt_pair(opt_pair));
+                    if (rc == int64_t{0}) {
+                      return xac_verify_file(
+                        opts,
+                        compiler,
+                        lean_bin,
+                        lean_exe,
+                        source,
+                        libs,
+                        orig_label,
+                        dir,
+                        contracts_cnt,
+                        opt_thms,
+                        t0,
+                        true
+                      );
+                    } else {
+                      return rc;
+                    }
+                  }()
                 );
-                (void)(xac_cleanup_opt_pair(opt_pair));
-                if (rc == int64_t{0}) {
-                  return xac_verify_file(
-                    opts,
-                    compiler,
-                    lean_bin,
-                    lean_exe,
-                    source,
-                    libs,
-                    orig_label,
-                    dir,
-                    contracts_cnt,
-                    opt_thms,
-                    t0,
-                    true
-                  );
-                } else {
-                  return rc;
-                }
               }()
             );
-          }()
-        );
-      }
+          }
+        }()
+      );
     }()
   );
 }
@@ -4260,76 +4266,82 @@ template <typename A = AlVal>
 /// Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set).
 // effects: (!io !fs !exec !try)
 [[nodiscard]] int64_t xac_verify_native_snapshot(XacOpts opts, std::string self_dir, std::string compiler, std::string verify_bin, std::string src_file, XacStrset libs, std::string orig_label, std::string dir, int64_t t0) {
-  const auto source = xac_path_join(dir, "source.aln");
-  (void)(al_write_file(source, al_read_file(src_file)));
   return xac_let_ok_with(
     e(xac_err_opts(opts, "verify-native", e, int64_t{1}, t0)),
-    counts(xac_count_native_specs_and_laws_file(source))(),
+    src_bytes(xac_try_read_file(src_file))(),
     [&]() -> AlVal {
-      const auto contracts_cnt = al_head(counts);
-      const auto laws_cnt = al_tail(counts);
-      if (al_is_null(al_get(opts, "opt"))) {
-        return xac_verify_native_file(
-          opts,
-          compiler,
-          verify_bin,
-          source,
-          libs,
-          orig_label,
-          dir,
-          contracts_cnt,
-          laws_cnt,
-          int64_t{0},
-          int64_t{0},
-          t0,
-          true
-        );
-      } else {
-        return xac_let_ok_with(
-          e(xac_err_opts(opts, "verify-native", e, int64_t{1}, t0)),
-          (opt_info(xac_run_opt_for_verify_native(opts, self_dir, verify_bin, source)))(),
-          [&]() -> AlVal {
-            const auto opt_pair = al_at_c<0>(opt_info);
-            const auto opt_rw = al_at_c<1>(opt_info);
-            const auto opt_certs = al_at_c<2>(opt_info);
-            const auto rc = xac_verify_native_file(
+      const auto source = xac_path_join(dir, "source.aln");
+      (void)(al_write_file(source, src_bytes));
+      return xac_let_ok_with(
+        e(xac_err_opts(opts, "verify-native", e, int64_t{1}, t0)),
+        counts(xac_count_native_specs_and_laws_file(source))(),
+        [&]() -> AlVal {
+          const auto contracts_cnt = al_head(counts);
+          const auto laws_cnt = al_tail(counts);
+          if (al_is_null(al_get(opts, "opt"))) {
+            return xac_verify_native_file(
               opts,
               compiler,
               verify_bin,
-              al_tail(opt_pair),
+              source,
               libs,
               orig_label,
               dir,
               contracts_cnt,
               laws_cnt,
-              opt_rw,
-              opt_certs,
+              int64_t{0},
+              int64_t{0},
               t0,
-              false
+              true
             );
-            (void)(xac_cleanup_opt_pair(opt_pair));
-            if (rc == int64_t{0}) {
-              return xac_verify_native_file(
-                opts,
-                compiler,
-                verify_bin,
-                source,
-                libs,
-                orig_label,
-                dir,
-                contracts_cnt,
-                laws_cnt,
-                opt_rw,
-                opt_certs,
-                t0,
-                true
-              );
-            } else {
-              return rc;
-            }
-          }()
-        );
-      }
+          } else {
+            return xac_let_ok_with(
+              e(xac_err_opts(opts, "verify-native", e, int64_t{1}, t0)),
+              (opt_info(xac_run_opt_for_verify_native(opts, self_dir, verify_bin, source)))(),
+              [&]() -> AlVal {
+                const auto opt_pair = al_at_c<0>(opt_info);
+                const auto opt_rw = al_at_c<1>(opt_info);
+                const auto opt_certs = al_at_c<2>(opt_info);
+                const auto rc = xac_verify_native_file(
+                  opts,
+                  compiler,
+                  verify_bin,
+                  al_tail(opt_pair),
+                  libs,
+                  orig_label,
+                  dir,
+                  contracts_cnt,
+                  laws_cnt,
+                  opt_rw,
+                  opt_certs,
+                  t0,
+                  false
+                );
+                (void)(xac_cleanup_opt_pair(opt_pair));
+                if (rc == int64_t{0}) {
+                  return xac_verify_native_file(
+                    opts,
+                    compiler,
+                    verify_bin,
+                    source,
+                    libs,
+                    orig_label,
+                    dir,
+                    contracts_cnt,
+                    laws_cnt,
+                    opt_rw,
+                    opt_certs,
+                    t0,
+                    true
+                  );
+                } else {
+                  return rc;
+                }
+              }()
+            );
+          }
+        }()
+      );
     }()
   );
 }

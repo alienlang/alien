@@ -2508,28 +2508,29 @@ def xac_resolve_dfs_prepped(stack: list[Any], visiting: XacStrset, active: XacSt
                 return xac_let_err_with(
                     e(cons(None, e)),
                     (mpath(xac_find_mod_file_prepped(mname, entry_r, lib_r, entry_dir, lib_dir)))(),
-                    (
-                        lambda mtxt:
-                            xac_let_ok(
-                                (info(xac_mc_scan_file_imports(mc_ctx, mpath, mtxt)))(),
-                                (
-                                    lambda inlines, imps:
-                                        (cons(None, ("Module error: file " + mpath + " must declare (module " + mname + " ...)")) if (not (mname in inlines)) else (cons(None, ("Module error: circular import detected: " + mname + " -> " + mname)) if al_truthy(xac_str_list_contains_p(imps, mname)) else (
-                                            lambda ext_imps:
-                                                (
-                                                    lambda part:
-                                                        (
-                                                            lambda st1:
-                                                                (
-                                                                    lambda st2:
-                                                                        xac_resolve_dfs_prepped(st2, map_put(visiting, mname, True), cons(mname, active), visited, al_wrap((cnt + 1)), ordered_rev, entry_dir, lib_dir, entry_r, lib_r, mc_ctx)
-                                                                )(xac_push_visit_frames(reverse(ext_imps), al_wrap((depth + 1)), st1))
-                                                        )(cons([sym("finish"), mname, part], rem))
-                                                )([cons(mpath, mtxt), mname, ext_imps, al_at(info, 2), al_vec_get_or(info, 3, None)])
-                                        )(xac_filter_ext_imports_loop(imps, inlines, None))))
-                                )(al_at(info, 0), al_at(info, 1))
-                            )
-                    )(read_file(mpath))
+                    xac_let_ok_with(
+                        e(cons(None, ("Module error: " + e))),
+                        mtxt(xac_try_read_file(mpath))(),
+                        xac_let_ok(
+                            (info(xac_mc_scan_file_imports(mc_ctx, mpath, mtxt)))(),
+                            (
+                                lambda inlines, imps:
+                                    (cons(None, ("Module error: file " + mpath + " must declare (module " + mname + " ...)")) if (not (mname in inlines)) else (cons(None, ("Module error: circular import detected: " + mname + " -> " + mname)) if al_truthy(xac_str_list_contains_p(imps, mname)) else (
+                                        lambda ext_imps:
+                                            (
+                                                lambda part:
+                                                    (
+                                                        lambda st1:
+                                                            (
+                                                                lambda st2:
+                                                                    xac_resolve_dfs_prepped(st2, map_put(visiting, mname, True), cons(mname, active), visited, al_wrap((cnt + 1)), ordered_rev, entry_dir, lib_dir, entry_r, lib_r, mc_ctx)
+                                                            )(xac_push_visit_frames(reverse(ext_imps), al_wrap((depth + 1)), st1))
+                                                    )(cons([sym("finish"), mname, part], rem))
+                                            )([cons(mpath, mtxt), mname, ext_imps, al_at(info, 2), al_vec_get_or(info, 3, None)])
+                                    )(xac_filter_ext_imports_loop(imps, inlines, None))))
+                            )(al_at(info, 0), al_at(info, 1))
+                        )
+                    )
                 )
 
 # Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
@@ -2580,60 +2581,66 @@ def xac_resolve_entry_deps_info_mc(opts: XacOpts, entry_path: str, lib_ok: bool,
         if al_eq(head(mc_res), sym("err")):
             return mc_res
         else:
-            src = read_file(entry_path)
-            mc_ctx = (tail(mc_res) if al_eq(head(mc_res), sym("ok")) else None)
-            if (not al_truthy(xac_src_may_have_import_code_p(src))):
-                return cons(sym("direct"), cons(entry_path, src))
-            else:
-                return xac_let_ok_with(
-                    e(cons(sym("err"), e)),
-                    (info(xac_mc_scan_file_imports(mc_ctx, entry_path, src)))(),
-                    (
-                        lambda inlines:
-                            (
-                                lambda imps:
-                                    (
-                                        lambda ext_imps:
-                                            (
-                                                cons(sym("direct"), cons(entry_path, src))
-                                                if (ext_imps is None)
-                                                else (
-                                                    lambda entry_dir:
+            return xac_let_ok_with(
+                e(cons(sym("err"), e)),
+                src(xac_try_read_file(entry_path))(),
+                (
+                    lambda mc_ctx:
+                        (
+                            cons(sym("direct"), cons(entry_path, src))
+                            if (not al_truthy(xac_src_may_have_import_code_p(src)))
+                            else xac_let_ok_with(
+                                e(cons(sym("err"), e)),
+                                (info(xac_mc_scan_file_imports(mc_ctx, entry_path, src)))(),
+                                (
+                                    lambda inlines:
+                                        (
+                                            lambda imps:
+                                                (
+                                                    lambda ext_imps:
                                                         (
-                                                            lambda lib_dir:
-                                                                (
-                                                                    lambda entry_r:
-                                                                        (
-                                                                            lambda lib_r:
-                                                                                (
-                                                                                    lambda init_st:
-                                                                                        xac_let_ok_with(
-                                                                                            e(cons(sym("err"), e)),
-                                                                                            (mods(xac_resolve_dfs_prepped(init_st, {}, None, {}, 0, None, entry_dir, lib_dir, entry_r, lib_r, mc_ctx)))(),
+                                                            cons(sym("direct"), cons(entry_path, src))
+                                                            if (ext_imps is None)
+                                                            else (
+                                                                lambda entry_dir:
+                                                                    (
+                                                                        lambda lib_dir:
+                                                                            (
+                                                                                lambda entry_r:
+                                                                                    (
+                                                                                        lambda lib_r:
                                                                                             (
-                                                                                                lambda pairs:
-                                                                                                    (
-                                                                                                        cons(sym("err"), "output aliases an imported source")
-                                                                                                        if (al_truthy(xac_module_output_alias_p(opts.get("bin"), pairs)) or
-                                                                                                            (al_truthy(opts.get("expand-macros")) and
-                                                                                                                al_truthy(xac_module_output_alias_p(opts.get("lean-out"), pairs))))
-                                                                                                        else cons(
-                                                                                                            sym("mods"),
-                                                                                                            append(mods, [[cons(entry_path, src), None, None, None, al_vec_get_or(info, 3, None)]])
-                                                                                                        )
+                                                                                                lambda init_st:
+                                                                                                    xac_let_ok_with(
+                                                                                                        e(cons(sym("err"), e)),
+                                                                                                        (mods(xac_resolve_dfs_prepped(init_st, {}, None, {}, 0, None, entry_dir, lib_dir, entry_r, lib_r, mc_ctx)))(),
+                                                                                                        (
+                                                                                                            lambda pairs:
+                                                                                                                (
+                                                                                                                    cons(sym("err"), "output aliases an imported source")
+                                                                                                                    if (al_truthy(xac_module_output_alias_p(opts.get("bin"), pairs)) or
+                                                                                                                        (al_truthy(opts.get("expand-macros")) and
+                                                                                                                            al_truthy(xac_module_output_alias_p(opts.get("lean-out"), pairs))))
+                                                                                                                    else cons(
+                                                                                                                        sym("mods"),
+                                                                                                                        append(mods, [[cons(entry_path, src), None, None, None, al_vec_get_or(info, 3, None)]])
+                                                                                                                    )
+                                                                                                                )
+                                                                                                        )(xac_dep_source_pairs(mods, None))
                                                                                                     )
-                                                                                            )(xac_dep_source_pairs(mods, None))
-                                                                                        )
-                                                                                )(xac_push_visit_frames(reverse(ext_imps), 1, None))
-                                                                        )(xac_prep_mod_root(lib_dir))
-                                                                )(xac_prep_mod_root(entry_dir))
-                                                        )(opts.get("lib-dir"))
-                                                )(xac_dirname(entry_path))
-                                            )
-                                    )(xac_filter_ext_imports_loop(imps, inlines, None))
-                            )(al_at(info, 1))
-                    )(al_at(info, 0))
-                )
+                                                                                            )(xac_push_visit_frames(reverse(ext_imps), 1, None))
+                                                                                    )(xac_prep_mod_root(lib_dir))
+                                                                            )(xac_prep_mod_root(entry_dir))
+                                                                    )(opts.get("lib-dir"))
+                                                            )(xac_dirname(entry_path))
+                                                        )
+                                                )(xac_filter_ext_imports_loop(imps, inlines, None))
+                                        )(al_at(info, 1))
+                                )(al_at(info, 0))
+                            )
+                        )
+                )((tail(mc_res) if al_eq(head(mc_res), sym("ok")) else None))
+            )
 
 # Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
 # local

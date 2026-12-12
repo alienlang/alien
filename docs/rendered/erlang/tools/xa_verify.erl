@@ -10,7 +10,7 @@
 %% T15 multi-parameter traits, associated types and typed structural records,
 %% T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite
 %% and the Wave-T21 closed-world dyn and inline-refinement suite.
-% !caps: (!io !try)
+% !caps: (!io !fs-ro !try)
 xan_run_self_test() ->
     T0 = sys_time_ns(),
     P1 = xan_st_kernel_forgeries(),
@@ -46,6 +46,8 @@ xan_run_self_test() ->
     Pt18c = xan_st_t18c_borrows(),
     Pt21 = xan_st_t21_dyn_refines(),
     Pt21a = xan_st_t21a_newtypes(),
+    Pfs = ((not al_truthy(xan_regular_file_p("/dev/null"))) andalso
+        (not al_truthy(xan_regular_file_p("/nonexistent_xan_reg_probe")))),
     Ok = case al_truthy(P1) of
         true ->
             case al_truthy(P2) of
@@ -108,7 +110,11 @@ xan_run_self_test() ->
                                                                                                                                                                                                                                                 true ->
                                                                                                                                                                                                                                                     case al_truthy(Pt18c) of
                                                                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                                                                            case al_truthy(Pt21) of true -> Pt21a; false -> nil end;
+                                                                                                                                                                                                                                                            case al_truthy(Pt21) of
+                                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                                    case al_truthy(Pt21a) of true -> Pfs; false -> nil end;
+                                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                                            end;
                                                                                                                                                                                                                                                         false -> nil
                                                                                                                                                                                                                                                     end;
                                                                                                                                                                                                                                                 false -> nil

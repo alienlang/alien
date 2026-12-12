@@ -733,46 +733,51 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
           t0
         );
       } else {
-        const auto in_str = al_if(al_is_null(din_path), [&]() { return ""; }, [&]() { return al_read_file(din_path); });
-        const auto r0 = al_list("--compile-daemon", compiler);
-        const auto r1 = xac_push_opt_flag(r0, "--gc-stats", al_get(opts, "gc-stats"));
-        const auto gcsz_s = al_get(opts, "gc-size");
-        const auto r2 = al_if(al_truthy(xac_pos_uint_str(gcsz_s)), [&]() { return xac_push_opt_kv(r1, "--gc-size", gcsz_s); }, [&]() { return r1; });
-        const auto r3 = xac_push_opt_flag(r2, "--no-typecheck", al_get(opts, "no-typecheck"));
-        const auto r4 = xac_push_opt_flag(r3, "--strict-types", al_get(opts, "strict-types"));
-        const auto cmd = al_reverse(r4);
-        const auto ex = al_sys_exec(cmd, in_str);
-        const auto rc = al_nth(int64_t{0}, ex);
-        const auto out = al_nth(int64_t{1}, ex);
-        const auto err = al_nth(int64_t{2}, ex);
-        const auto nrc = xac_norm_rc(rc);
-        if (al_truthy(al_get(opts, "json"))) {
-          if (rc == int64_t{0}) {
-            (void)(al_print(al_bytes_concat(al_list(
-              "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
-              xac_json_str(out),
-              ",\"stderr\":",
-              xac_json_str(err),
-              ",\"rc\":0,\"ms\":",
-              xac_format_ms((al_sys_time_ns() - t0)),
-              "}"
-            ))));
-            return int64_t{0};
-          } else {
-            return xac_emit_json_err(
-              "compile-daemon",
-              xac_pick_err_msg(out, err, "compile-daemon failed"),
-              nrc,
-              t0
-            );
-          }
-        } else {
-          (void)(xac_forward_io(out, err));
-          if (al_is_null(din_path) && (rc == int64_t{0}) && (al_len(out) == int64_t{0})) {
-            (void)(xac_write_stderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n"));
-          }
-          return nrc;
-        }
+        return xac_let_ok_with(
+          e(xac_err_opts(opts, "compile-daemon", e, int64_t{1}, t0)),
+          (in_str(al_if(al_is_null(din_path), [&]() { return al_cons(true, ""); }, [&]() { return xac_try_read_file(din_path); })))(),
+          [&]() -> AlVal {
+            const auto r0 = al_list("--compile-daemon", compiler);
+            const auto r1 = xac_push_opt_flag(r0, "--gc-stats", al_get(opts, "gc-stats"));
+            const auto gcsz_s = al_get(opts, "gc-size");
+            const auto r2 = al_if(al_truthy(xac_pos_uint_str(gcsz_s)), [&]() { return xac_push_opt_kv(r1, "--gc-size", gcsz_s); }, [&]() { return r1; });
+            const auto r3 = xac_push_opt_flag(r2, "--no-typecheck", al_get(opts, "no-typecheck"));
+            const auto r4 = xac_push_opt_flag(r3, "--strict-types", al_get(opts, "strict-types"));
+            const auto cmd = al_reverse(r4);
+            const auto ex = al_sys_exec(cmd, in_str);
+            const auto rc = al_nth(int64_t{0}, ex);
+            const auto out = al_nth(int64_t{1}, ex);
+            const auto err = al_nth(int64_t{2}, ex);
+            const auto nrc = xac_norm_rc(rc);
+            if (al_truthy(al_get(opts, "json"))) {
+              if (rc == int64_t{0}) {
+                (void)(al_print(al_bytes_concat(al_list(
+                  "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
+                  xac_json_str(out),
+                  ",\"stderr\":",
+                  xac_json_str(err),
+                  ",\"rc\":0,\"ms\":",
+                  xac_format_ms((al_sys_time_ns() - t0)),
+                  "}"
+                ))));
+                return int64_t{0};
+              } else {
+                return xac_emit_json_err(
+                  "compile-daemon",
+                  xac_pick_err_msg(out, err, "compile-daemon failed"),
+                  nrc,
+                  t0
+                );
+              }
+            } else {
+              (void)(xac_forward_io(out, err));
+              if (al_is_null(din_path) && (rc == int64_t{0}) && (al_len(out) == int64_t{0})) {
+                (void)(xac_write_stderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n"));
+              }
+              return nrc;
+            }
+          }()
+        );
       }
     }()
   );
@@ -2044,11 +2049,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   } else {
     return xac_let_ok_with(
       e(xac_err_opts(opts, "jit", e, int64_t{1}, t0)),
-      args_src(xac_validate_args(args_raw))(runner(xac_jit_resolve_runner(opts, self_dir))),
+      args_src(xac_validate_args(args_raw))(runner(xac_jit_resolve_runner(opts, self_dir)), src(xac_try_read_file(jit_path)), farg_data(al_if(al_is_null(farg), [&]() { return al_cons(true, nullptr); }, [&]() { return xac_try_read_file(farg); })), lfarg_data(al_if(al_is_null(lfarg), [&]() { return al_cons(true, nullptr); }, [&]() { return xac_try_read_file(lfarg); }))),
       [&]() -> AlVal {
-        const auto src = al_read_file(jit_path);
-        const auto farg_data = al_if(al_is_null(farg), [&]() { return nullptr; }, [&]() { return al_read_file(farg); });
-        const auto lfarg_data = al_if(al_is_null(lfarg), [&]() { return nullptr; }, [&]() { return al_read_file(lfarg); });
         if (al_len(src) > int64_t{1048576}) {
           return xac_err_opts(
             opts,

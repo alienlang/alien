@@ -269,7 +269,7 @@ fun xarRunRenderFile(opts: Map<Any?, Any?>): Long {
         inPath == null -> {
             return xarErr("missing --file <in.aln> or <in.aln> (use --help for usage)")
         }
-        !(xarRegularFileP(inPath) != null) -> {
+        !(xarTryRegularFileP(inPath) != null) -> {
             return xarErr("input file not found: " + inPath)
         }
         (xarValidateOutPath(outPath, inPath)) != null -> {

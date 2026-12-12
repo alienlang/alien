@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 176 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5812,6 +5812,8 @@ func xaBeX64LfAnalyze(origRev any, acc any, entryLive any, exitLive any, refCnt 
 									laneWm,
 									nth(1, lrw),
 									invRm,
+									dst,
+									lane0,
 								}
 							}
 						}
@@ -6046,13 +6048,14 @@ func xaBeX64StSlotDeadP(xs any, off any, fuel int64) any {
 	}
 }
 
-// Verify all scratch slots in `ws` are proven dead in `after`.
+// Verify all scratch slots in `ws` are overwritten in `after` or strictly dead raw spills outside loop `lh`.
 // local
-func xaBeX64StSlotsDeadP(ws any, after any) any {
+func xaBeX64StSlotsDeadP(ws any, after any, irAll any, lh any, rawHi int64) any {
 	if (ws == nil) {
 		return true
-	} else if alTruthy(xaBeX64StSlotDeadP(after, alHead(ws), 12)) {
-		return xaBeX64StSlotsDeadP(alTail(ws), after)
+	} else if (alTruthy(xaBeX64StSlotDeadP(after, alHead(ws), 12)) ||
+		((rawHi < 0) && (alHead(ws) < rawHi) && alTruthy(xaBeX64StSlotOutOk(irAll, lh, alHead(ws), 0)))) {
+		return xaBeX64StSlotsDeadP(alTail(ws), after, irAll, lh, rawHi)
 	} else {
 		return nil
 	}
@@ -6725,8 +6728,9 @@ func xaBeX64StPickMode(u0 any) any {
 	}
 }
 
-// Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H); returns plan or nil.
-func xaBeX64StAnalyze(origRev any, afterJcc any, acc any, entryLive any, exitLive any, refCnt int64) any {
+// Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H),
+// optionally proving raw intra-loop scratch slots (`< raw-hi`) dead across `ir-all`; returns plan or nil.
+func xaBeX64StAnalyzeX(origRev any, afterJcc any, acc any, entryLive any, exitLive any, refCnt int64, irAll any, lh any, rawHi int64) any {
 	lm := func() any { if ((refCnt == 1) && ((entryLive & 65536) == 0) && ((exitLive & 65536) == 0)) { return xaBeX64StMatchLatch(origRev, acc) }; return nil }()
 	if (lm == nil) {
 		return nil
@@ -6773,7 +6777,7 @@ func xaBeX64StAnalyze(origRev any, afterJcc any, acc any, entryLive any, exitLiv
 				(alEq(kind, alSym("jl-m")) && (!((um & alWrap(alShl(1, limR))) == 0))) ||
 				(!alTruthy(xaBeX64I32Fits(alHead(alHead(lds))))) ||
 				((nl == 8) && (!(alTruthy(xaBeX64I32Fits((alHead(alHead(lds)) + 32)))))) ||
-				(!(alTruthy(xaBeX64StSlotsDeadP(alVecRef(s, 9), afterJcc)))) ||
+				(!(alTruthy(xaBeX64StSlotsDeadP(alVecRef(s, 9), afterJcc, irAll, lh, rawHi)))) ||
 				(alEq(kind, alSym("jl-m")) && alHas(alVecRef(s, 8), alHead(lim)))) {
 				return nil
 			} else {
@@ -6851,5 +6855,10 @@ func xaBeX64StAnalyze(origRev any, afterJcc any, acc any, entryLive any, exitLiv
 			}
 		}
 	}
+}
+
+// 6-argument Mode 5 analyzer entrypoint (straight-line dead-slot check only).
+func xaBeX64StAnalyze(origRev any, afterJcc any, acc any, entryLive any, exitLive any, refCnt int64) any {
+	return xaBeX64StAnalyzeX(origRev, afterJcc, acc, entryLive, exitLive, refCnt, nil, nil, 0)
 }
 

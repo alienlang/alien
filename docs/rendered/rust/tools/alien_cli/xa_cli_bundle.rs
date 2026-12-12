@@ -2919,8 +2919,9 @@ fn xac_resolve_dfs_prepped(stack: Vec<Val>, visiting: XacStrset, active: XacStrl
                 xac_let_err_with(
                     e(cons(None, e)),
                     (mpath(xac_find_mod_file_prepped(mname, entry_r, lib_r, entry_dir, lib_dir)))(),
-                    {
-                        let mtxt = read_file(mpath);
+                    xac_let_ok_with(
+                        e(cons(None, concat("Module error: ", e))),
+                        mtxt(xac_try_read_file(mpath))(),
                         xac_let_ok(
                             (info(xac_mc_scan_file_imports(mc_ctx, mpath, mtxt)))(),
                             {
@@ -2939,7 +2940,7 @@ fn xac_resolve_dfs_prepped(stack: Vec<Val>, visiting: XacStrset, active: XacStrl
                                 }
                             }
                         )
-                    }
+                    )
                 )
             }
         }
@@ -3002,47 +3003,52 @@ fn xac_resolve_entry_deps_info_mc(opts: XacOpts, entry_path: String, lib_ok: boo
         if al_eq(head(mc_res), sym("err")) {
             mc_res
         } else {
-            let src = read_file(entry_path);
-            let mc_ctx = (if al_eq(head(mc_res), sym("ok")) { tail(mc_res) } else { None });
-            if (!al_truthy(&(xac_src_may_have_import_code_p(src)))) {
-                cons(sym("direct"), cons(entry_path, src))
-            } else {
-                xac_let_ok_with(
-                    e(cons(sym("err"), e)),
-                    (info(xac_mc_scan_file_imports(mc_ctx, entry_path, src)))(),
-                    {
-                        let inlines = al_at(info, 0);
-                        let imps = al_at(info, 1);
-                        let ext_imps = xac_filter_ext_imports_loop(imps, inlines, None);
-                        if ext_imps.is_none() {
-                            cons(sym("direct"), cons(entry_path, src))
-                        } else {
-                            let entry_dir = xac_dirname(entry_path);
-                            let lib_dir = opts.get("lib-dir");
-                            let entry_r = xac_prep_mod_root(entry_dir);
-                            let lib_r = xac_prep_mod_root(lib_dir);
-                            let init_st = xac_push_visit_frames(reverse(ext_imps), 1, None);
-                            xac_let_ok_with(
-                                e(cons(sym("err"), e)),
-                                (mods(xac_resolve_dfs_prepped(init_st, HashMap::new(), None, HashMap::new(), 0, None, entry_dir, lib_dir, entry_r, lib_r, mc_ctx)))(),
-                                {
-                                    let pairs = xac_dep_source_pairs(mods, None);
-                                    if (al_truthy(&(xac_module_output_alias_p(opts.get("bin"), pairs))) ||
-                                        (al_truthy(&(opts.get("expand-macros"))) &&
-                                            al_truthy(&(xac_module_output_alias_p(opts.get("lean-out"), pairs))))) {
-                                        cons(sym("err"), "output aliases an imported source")
-                                    } else {
-                                        cons(
-                                            sym("mods"),
-                                            append(mods, vec![vec![cons(entry_path, src), None, None, None, al_vec_get_or(info, 3, None)]])
-                                        )
-                                    }
+            xac_let_ok_with(
+                e(cons(sym("err"), e)),
+                src(xac_try_read_file(entry_path))(),
+                {
+                    let mc_ctx = (if al_eq(head(mc_res), sym("ok")) { tail(mc_res) } else { None });
+                    if (!al_truthy(&(xac_src_may_have_import_code_p(src)))) {
+                        cons(sym("direct"), cons(entry_path, src))
+                    } else {
+                        xac_let_ok_with(
+                            e(cons(sym("err"), e)),
+                            (info(xac_mc_scan_file_imports(mc_ctx, entry_path, src)))(),
+                            {
+                                let inlines = al_at(info, 0);
+                                let imps = al_at(info, 1);
+                                let ext_imps = xac_filter_ext_imports_loop(imps, inlines, None);
+                                if ext_imps.is_none() {
+                                    cons(sym("direct"), cons(entry_path, src))
+                                } else {
+                                    let entry_dir = xac_dirname(entry_path);
+                                    let lib_dir = opts.get("lib-dir");
+                                    let entry_r = xac_prep_mod_root(entry_dir);
+                                    let lib_r = xac_prep_mod_root(lib_dir);
+                                    let init_st = xac_push_visit_frames(reverse(ext_imps), 1, None);
+                                    xac_let_ok_with(
+                                        e(cons(sym("err"), e)),
+                                        (mods(xac_resolve_dfs_prepped(init_st, HashMap::new(), None, HashMap::new(), 0, None, entry_dir, lib_dir, entry_r, lib_r, mc_ctx)))(),
+                                        {
+                                            let pairs = xac_dep_source_pairs(mods, None);
+                                            if (al_truthy(&(xac_module_output_alias_p(opts.get("bin"), pairs))) ||
+                                                (al_truthy(&(opts.get("expand-macros"))) &&
+                                                    al_truthy(&(xac_module_output_alias_p(opts.get("lean-out"), pairs))))) {
+                                                cons(sym("err"), "output aliases an imported source")
+                                            } else {
+                                                cons(
+                                                    sym("mods"),
+                                                    append(mods, vec![vec![cons(entry_path, src), None, None, None, al_vec_get_or(info, 3, None)]])
+                                                )
+                                            }
+                                        }
+                                    )
                                 }
-                            )
-                        }
+                            }
+                        )
                     }
-                )
-            }
+                }
+            )
         }
     }
 }

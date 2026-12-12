@@ -299,49 +299,54 @@ pub fn xac_do_daemon(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
             if ((!din_path.is_none()) && (!al_truthy(&(xac_regular_file_p(din_path))))) {
                 xac_err_opts(opts, "compile-daemon", concat("daemon input file not found: ", din_path), 1, t0)
             } else {
-                let in_str = (if din_path.is_none() { "" } else { read_file(din_path) });
-                let r0 = vec!["--compile-daemon", compiler];
-                let r1 = xac_push_opt_flag(r0, "--gc-stats", opts.get("gc-stats"));
-                let gcsz_s = opts.get("gc-size");
-                let r2 = if al_truthy(&(xac_pos_uint_str(gcsz_s))) {
-                    xac_push_opt_kv(r1, "--gc-size", gcsz_s)
-                } else {
-                    r1
-                };
-                let r3 = xac_push_opt_flag(r2, "--no-typecheck", opts.get("no-typecheck"));
-                let r4 = xac_push_opt_flag(r3, "--strict-types", opts.get("strict-types"));
-                let cmd = reverse(r4);
-                let ex = sys_exec(cmd, in_str);
-                let rc = nth(0, ex);
-                let out = nth(1, ex);
-                let err = nth(2, ex);
-                let nrc = xac_norm_rc(rc);
-                if al_truthy(&(opts.get("json"))) {
-                    if (rc == 0) {
-                        print(
-                            bytes_concat(
-                                vec![
-                                    "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
-                                    xac_json_str(out),
-                                    ",\"stderr\":",
-                                    xac_json_str(err),
-                                    ",\"rc\":0,\"ms\":",
-                                    xac_format_ms((sys_time_ns() - t0)),
-                                    "}"
-                                ]
-                            )
-                        );
-                        0
-                    } else {
-                        xac_emit_json_err("compile-daemon", xac_pick_err_msg(out, err, "compile-daemon failed"), nrc, t0)
+                xac_let_ok_with(
+                    e(xac_err_opts(opts, "compile-daemon", e, 1, t0)),
+                    (in_str((if din_path.is_none() { cons(true, "") } else { xac_try_read_file(din_path) })))(),
+                    {
+                        let r0 = vec!["--compile-daemon", compiler];
+                        let r1 = xac_push_opt_flag(r0, "--gc-stats", opts.get("gc-stats"));
+                        let gcsz_s = opts.get("gc-size");
+                        let r2 = if al_truthy(&(xac_pos_uint_str(gcsz_s))) {
+                            xac_push_opt_kv(r1, "--gc-size", gcsz_s)
+                        } else {
+                            r1
+                        };
+                        let r3 = xac_push_opt_flag(r2, "--no-typecheck", opts.get("no-typecheck"));
+                        let r4 = xac_push_opt_flag(r3, "--strict-types", opts.get("strict-types"));
+                        let cmd = reverse(r4);
+                        let ex = sys_exec(cmd, in_str);
+                        let rc = nth(0, ex);
+                        let out = nth(1, ex);
+                        let err = nth(2, ex);
+                        let nrc = xac_norm_rc(rc);
+                        if al_truthy(&(opts.get("json"))) {
+                            if (rc == 0) {
+                                print(
+                                    bytes_concat(
+                                        vec![
+                                            "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
+                                            xac_json_str(out),
+                                            ",\"stderr\":",
+                                            xac_json_str(err),
+                                            ",\"rc\":0,\"ms\":",
+                                            xac_format_ms((sys_time_ns() - t0)),
+                                            "}"
+                                        ]
+                                    )
+                                );
+                                0
+                            } else {
+                                xac_emit_json_err("compile-daemon", xac_pick_err_msg(out, err, "compile-daemon failed"), nrc, t0)
+                            }
+                        } else {
+                            xac_forward_io(out, err);
+                            if (din_path.is_none() && (rc == 0) && (out.len() == 0)) {
+                                xac_write_stderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n");
+                            }
+                            nrc
+                        }
                     }
-                } else {
-                    xac_forward_io(out, err);
-                    if (din_path.is_none() && (rc == 0) && (out.len() == 0)) {
-                        xac_write_stderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n");
-                    }
-                    nrc
-                }
+                )
             }
         }
     )
@@ -1595,21 +1600,13 @@ pub fn xac_do_jit_sandboxed(opts: XacOpts, self_dir: String, safe_jit: bool, t0:
     } else {
         xac_let_ok_with(
             e(xac_err_opts(opts, "jit", e, 1, t0)),
-            args_src(xac_validate_args(args_raw))(runner(xac_jit_resolve_runner(opts, self_dir))),
-            {
-                let src = read_file(jit_path);
-                let farg_data = (if farg.is_none() { None } else { read_file(farg) });
-                let lfarg_data = (if lfarg.is_none() { None } else { read_file(lfarg) });
-                if (src.len() > 1048576) {
-                    xac_err_opts(opts, "jit", concat("JIT input file exceeds 1048576 byte limit: ", jit_path), 1, t0)
-                } else if ((!farg_data.is_none()) && (farg_data.len() > 1048576)) {
-                    xac_err_opts(opts, "jit", concat("--file-arg exceeds 1048576 byte limit: ", farg), 1, t0)
-                } else if ((!lfarg_data.is_none()) && (lfarg_data.len() > 1048576)) {
-                    xac_err_opts(opts, "jit", concat("--aln-file-arg exceeds 1048576 byte limit: ", lfarg), 1, t0)
-                } else {
-                    xac_sjit_run_driver(opts, head(runner), tail(runner), jit_path, vec![src, args_src, farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0)
-                }
-            }
+            args_src(xac_validate_args(args_raw))(
+                runner(xac_jit_resolve_runner(opts, self_dir)),
+                src(xac_try_read_file(jit_path)),
+                farg_data((if farg.is_none() { cons(true, None) } else { xac_try_read_file(farg) })),
+                lfarg_data((if lfarg.is_none() { cons(true, None) } else { xac_try_read_file(lfarg) }))
+            ),
+            (if (src.len() > 1048576) { xac_err_opts(opts, "jit", concat("JIT input file exceeds 1048576 byte limit: ", jit_path), 1, t0) } else { (if ((!farg_data.is_none()) && (farg_data.len() > 1048576)) { xac_err_opts(opts, "jit", concat("--file-arg exceeds 1048576 byte limit: ", farg), 1, t0) } else { (if ((!lfarg_data.is_none()) && (lfarg_data.len() > 1048576)) { xac_err_opts(opts, "jit", concat("--aln-file-arg exceeds 1048576 byte limit: ", lfarg), 1, t0) } else { xac_sjit_run_driver(opts, head(runner), tail(runner), jit_path, vec![src, args_src, farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0) }) }) })
         )
     }
 }

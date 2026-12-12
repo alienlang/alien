@@ -1,5 +1,5 @@
 // [Alien pure view (js) | 77 fns, 0 structs | 40 effectful]
-// effects: sys-exec=35
+// effects: sys-exec=36
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -498,10 +498,14 @@ function xatSecToolchainA11(cliBin, td) {
   const script = ("cli=$(readlink -f \"$1\") && cd \"$2\" && " + "printf '(def h () 42)\\n' | \"$cli\" --file /dev/stdin --run h 2>&1 | tail -n 1; " + "mkfifo ff && { /usr/bin/timeout 20 /bin/sh -c 'printf \"(def h () 44)\\n\" > ff' </dev/null >/dev/null 2>&1 & }; \"$cli\" --file ff --run h 2>&1 | tail -n 1; " + "printf 'abcdef' | \"$cli\" --file s.aln --file-arg /dev/stdin --run s 2>&1 | tail -n 1; " + "\"$cli\" --file . --run h 2>&1 | tail -n 1; " + "\"$cli\" --file /nonexistent-a11 --run h 2>&1 | tail -n 1; " + "\"$cli\" --file /dev/zero --run h 2>&1 | tail -n 1");
   const r = sysExec(["/bin/sh", "-c", script, "_", cliBin, d], "");
   const out = head(tail(r));
-  if (al_equal(out, ("42\n44\n6\n" + "xa_cli: error: input file not found: .\n" + "xa_cli: error: input file not found: /nonexistent-a11\n" + "xa_cli: error: input /dev/zero exceeds 16777216 byte limit\n"))) {
-    return null;
-  } else {
+  const eaccesSh = ("cli=$(readlink -f \"$1\") && cd \"$2\" && " + "printf '(def main () 1)\\n' > u.aln && chmod 000 u.aln && " + "printf '(import um)\\n(def main () (um/f))\\n' > imp.aln && " + "printf '(module um (export f) (def f () 1))\\n' > um.aln && chmod 000 um.aln && " + "printf 'u.aln\\n' > ok.man && printf 's.aln\\n' > u.man && chmod 000 u.man && " + "trap 'chmod 600 u.aln um.aln u.man 2>/dev/null || true' EXIT; " + "for cmd in " + "  \"--json --file u.aln --bin o1\" " + "  \"--json --file imp.aln --bin o2\" " + "  \"--json --aln-manifest u.man --bin o3\" " + "  \"--json --aln-manifest ok.man --bin o4\" " + "  \"--json --jit-aln u.aln --sandbox\" " + "  \"--json --compile-daemon --daemon-input u.aln\"; do " + "  res=$($cli $cmd 2>&1); rc=$?; " + "  [ \"$rc\" -eq 1 ] || { echo \"BAD_RC:$cmd:$rc:$res\"; exit 1; }; " + "  printf '%s' \"$res\" | grep -q '\"ok\":false' || { echo \"NO_JSON:$cmd:$res\"; exit 1; }; " + "  printf '%s' \"$res\" | grep -q 'Backtrace:' && { echo \"BT:$cmd:$res\"; exit 1; }; " + "done; echo EACCES_OK");
+  const re = sysExec(["/bin/sh", "-c", eaccesSh, "_", cliBin, d], "");
+  if ((!(al_equal(out, ("42\n44\n6\n" + "xa_cli: error: input file not found: .\n" + "xa_cli: error: input file not found: /nonexistent-a11\n" + "xa_cli: error: input /dev/zero exceeds 16777216 byte limit\n"))))) {
     return ("SecA11 non-regular inputs: " + xatTrunc(out, 400n));
+  } else if ((!((head(re) === 0n) && al_equal(head(tail(re)), "EACCES_OK\n")))) {
+    return ("SecA11 unreadable EACCES --json guard: " + xatTrunc((head(tail(re)) + nth(2n, re)), 400n));
+  } else {
+    return null;
   }
 }
 

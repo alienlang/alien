@@ -686,7 +686,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto out_path = al_get(opts, "out");
   if (al_is_null(in_path)) {
     return xar_err("missing --file <in.aln> or <in.aln> (use --help for usage)");
-  } else if (!al_truthy(xar_regular_file_p(in_path))) {
+  } else if (!al_truthy(xar_try_regular_file_p(in_path))) {
     return xar_err(al_cat("input file not found: ", in_path));
   } else if (!(al_is_null(xar_validate_out_path(out_path, in_path)))) {
     return xar_err(xar_validate_out_path(out_path, in_path));

@@ -579,7 +579,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
     } else if (al_equal(a, "--self-test")) {
       return xao_parse_args_loop(rest, al_put(opts, "self-test", true));
     } else if (al_equal(a, "--")) {
-      return std::pair<bool, AlVal>{true, opts};
+      if (al_is_null(rest)) {
+        return std::pair<bool, AlVal>{true, opts};
+      } else {
+        return std::pair<bool, AlVal>{nullptr, al_cat("unexpected argument after --: ", al_head(rest))};
+      }
     } else {
       return std::pair<bool, AlVal>{nullptr, al_cat("unknown argument: ", a)};
     }

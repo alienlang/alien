@@ -1206,7 +1206,7 @@ template <typename A = AlVal>
 /// Read, parse, and sanity-check a custom --laws file.
 // effects: (!fs-ro !try)
 [[nodiscard]] std::pair<bool, AlVal> xao_load_laws_file(std::string path) {
-  if (!al_truthy(xao_regular_file_p(path))) {
+  if (!al_truthy(xao_mod_file_p(path))) {
     return std::pair<bool, AlVal>{nullptr, al_cat("laws file not found: ", path)};
   } else {
     const auto rd = al_try([=]() -> AlVal {

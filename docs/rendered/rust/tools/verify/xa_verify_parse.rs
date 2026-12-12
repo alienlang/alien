@@ -241,11 +241,20 @@ pub fn xan_ceil_div(a: Val, d: Val) -> Val {
     }
 }
 
-/// Return true if a filesystem path exists and is not a directory according to sys-stat.
-// !caps: !fs-ro
+/// Return true if a filesystem path exists and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
+// !caps: (!fs-ro !try)
 pub fn xan_regular_file_p(path: String) -> bool {
-    let st = sys_stat(path);
-    ((!st.is_none()) && (!(al_truthy(&(nth(3, st))))))
+    let r = xa_try(
+        (|| {
+            sys_stat(path)
+        })
+    );
+    if (!(vecp(r) && al_eq(al_at(r, 0), sym("ok")))) {
+        None
+    } else {
+        let st = al_at(r, 1);
+        ((!st.is_none()) && ((!(al_truthy(&(nth(3, st))))) && ((nth(2, st) & 61440) == 32768)))
+    }
 }
 
 /// Format a nanosecond duration as milliseconds with one decimal place.
