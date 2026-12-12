@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 109 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 111 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2396,11 +2396,61 @@ function xaBeX64LeafChkLoopTd(params, pos, gi, win64P, useBias, acc) {
   }
 }
 
+/** Count total non-f64 (GPR) parameters in `params`. */
+// local
+function xaBeX64LeafCntGpr(params, n) {
+  if ((params === null)) {
+    return n;
+  } else {
+    return xaBeX64LeafCntGpr(tail(params), (al_equal(xaBeX64ParamFty(head(params)), "f64") ? n : al_wrap((n + 1n))));
+  }
+}
+
+/**
+ * Fast SysV path for 2..5 GPR params with >=2 `i64`/`int` args: accumulate `(arg + 2^60)` via OR into `rax`
+ * (using unused volatile `r9`) and perform ONE `shr rax, 61; or r11, rax` instead of N serial shifts.
+ */
+// local
+function xaBeX64LeafChkI64OrLoop(params, gi, seenI64, acc) {
+  if ((params === null)) {
+    if (al_truthy(seenI64)) {
+      return cons([25n, 11n, 0n], cons([35n, 0n, 61n], acc));
+    } else {
+      return acc;
+    }
+  } else {
+    const fty = xaBeX64ParamFty(head(params));
+    if (al_equal(fty, "f64")) {
+      return xaBeX64LeafChkI64OrLoop(tail(params), gi, seenI64, acc);
+    } else {
+      const reg = nth(gi, [7n, 6n, 2n, 1n, 8n, 9n]);
+      if ((al_equal(fty, "i64") || al_equal(fty, "int"))) {
+        const a1 = (
+          al_truthy(seenI64)
+            ? cons([25n, 0n, 9n], cons([148n, 9n, reg, 10n, 0n, 0n], acc))
+            : cons([148n, 0n, reg, 10n, 0n, 0n], acc)
+        );
+        return xaBeX64LeafChkI64OrLoop(tail(params), al_wrap((gi + 1n)), true, a1);
+      } else if ((al_equal(fty, "u64") || al_equal(fty, "c-ptr"))) {
+        const a1 = cons([25n, 11n, 9n], cons([35n, 9n, 60n], cons([1n, 9n, reg], acc)));
+        return xaBeX64LeafChkI64OrLoop(tail(params), al_wrap((gi + 1n)), seenI64, a1);
+      } else {
+        return xaBeX64LeafChkI64OrLoop(tail(params), al_wrap((gi + 1n)), seenI64, acc);
+      }
+    }
+  }
+}
+
 /** Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`. */
 function xaBeX64LeafChkArgsTd(params, win64P, acc) {
-  const useBias = al_bool((xaBeX64LeafCntI64(params, 0n) >= 2n));
+  const ni64 = xaBeX64LeafCntI64(params, 0n);
+  const useBias = al_bool((ni64 >= 2n));
   const a0 = (al_truthy(useBias) ? cons([4n, 10n, 1152921504606846976n], acc) : acc);
-  return xaBeX64LeafChkLoopTd(params, 0n, 0n, win64P, useBias, a0);
+  if ((al_truthy(useBias) && (!al_truthy(win64P)) && (xaBeX64LeafCntGpr(params, 0n) <= 5n))) {
+    return xaBeX64LeafChkI64OrLoop(params, 0n, null, a0);
+  } else {
+    return xaBeX64LeafChkLoopTd(params, 0n, 0n, win64P, useBias, a0);
+  }
 }
 
 /**

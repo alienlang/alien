@@ -126,6 +126,8 @@ function xacFsFlagName(opts, k) {
     return "--debug-prefix-map";
   } else if (al_equal(k, "target-set")) {
     return "--target";
+  } else if (al_equal(k, "freestanding")) {
+    return "--freestanding";
   } else {
     return xacFlagForKey(opts, k);
   }
