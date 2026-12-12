@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 78 fns, 0 structs | 14 effectful]
+// [Alien pure view (go) | 81 fns, 0 structs | 14 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4333,10 +4333,56 @@ func xaAcrSelftestX64Android() any {
 	}
 }
 
+// True when nested S-expression `form` contains a sublist equal to `needle` (bounded worklist scan, Stage-0 safe).
+// local
+func xaAcrCFormHasSubP(wl any, needle any) any {
+	if (wl == nil) {
+		return nil
+	} else if alEqual(alHead(wl), needle) {
+		return true
+	} else if pairp(alHead(wl)) {
+		return xaAcrCFormHasSubP(alCons(alHead(alHead(wl)), alCons(alTail(alHead(wl)), alTail(wl))), needle)
+	} else {
+		return xaAcrCFormHasSubP(alTail(wl), needle)
+	}
+}
+
+// Find named `(routine name ...)` form in `forms`, or nil.
+// local
+func xaAcrCFindRoutine(forms any, name any) any {
+	if (forms == nil) {
+		return nil
+	} else if (pairp(alHead(forms)) &&
+		alEqual(alStr(alHead(alHead(forms))), "routine") &&
+		alEqual(nth(1, alHead(forms)), name)) {
+		return alHead(forms)
+	} else {
+		return xaAcrCFindRoutine(alTail(forms), name)
+	}
+}
+
+// Verify rt_acr_spawn and rt_acr_deliver_msg preserve the ql <= 2 Dekker StoreLoad + napping-peer wake trigger.
+// local
+func xaAcrCCheckDekkerPeerWake() any {
+	rforms := xaAcrManRtForms(xaAcrRtManifest())
+	sp := xaAcrCFindRoutine(rforms, "rt_acr_spawn")
+	dl := xaAcrCFindRoutine(rforms, "rt_acr_deliver_msg")
+	qlPat := []any{alSym("<="), alSym("ql"), 2}
+	if (!((!(sp == nil)) &&
+		(!(dl == nil)) &&
+		alTruthy(xaAcrCFormHasSubP([]any{sp}, qlPat)) &&
+		alTruthy(xaAcrCFormHasSubP([]any{dl}, qlPat)))) {
+		panic("acr-selftest: rt_acr_spawn or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate")
+	} else {
+		return true
+	}
+}
+
 // Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
 // par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 // !caps: (!jit !io !try)
 func xaAcrSelftestAll() any {
+	_dk := xaAcrCCheckDekkerPeerWake()
 	r1 := xaAcrSelftestManifest()
 	_1 := xaAcrCShowSelftest(r1)
 	r2 := xaAcrSelftestAsmSignature()

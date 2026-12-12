@@ -617,9 +617,24 @@ private func xaAcrRtSchedDeliveryWakeLoop() -> Any? {
                                             ["call-void", "rt_acr_runq_push_locked", "w", "act"]
                                         ],
                                         [
-                                            "if",
-                                            ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0],
-                                            ["set!", "wake_peer", 1]
+                                            "let",
+                                            [["w_cl1", "i64", 0]],
+                                            ["if", ["==", "w", "cur_w"], xaAcrClLenSetForm("w", "w_cl1")],
+                                            [
+                                                "let",
+                                                [["ql", "i64", ["+", ["load", "i64", ["i64->ptr", "w"], 152], "w_cl1"]]],
+                                                [
+                                                    "if",
+                                                    [
+                                                        "or",
+                                                        ["<=", "ql", 2],
+                                                        ["==", ["and", "ql", 255], 0],
+                                                        ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0],
+                                                        ["<=", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_live_actors"]], 0], 256]
+                                                    ],
+                                                    ["set!", "wake_peer", 1]
+                                                ]
+                                            ]
                                         ],
                                         [
                                             "if",

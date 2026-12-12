@@ -3358,9 +3358,22 @@ function xaAcrRtAbiSpawnPublish(): unknown {
               sym("and"),
               [sym("or"), [sym(">"), sym("ql"), 1n], [sym("=="), sym("wake"), 0n]],
               [
-                sym("!="),
-                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_sleepers"]], 0n],
-                0n
+                sym("or"),
+                [
+                  sym("!="),
+                  [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_sleepers"]], 0n],
+                  0n
+                ],
+                [
+                  sym("if"),
+                  [
+                    sym(">"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0n],
+                    256n
+                  ],
+                  [sym("or"), [sym("<="), sym("ql"), 2n], [sym("=="), [sym("and"), sym("ql"), 255n], 0n]],
+                  [sym("or"), [sym("<="), sym("ql"), 4n], [sym("=="), [sym("and"), sym("ql"), 15n], 0n]]
+                ]
               ]
             ],
             [sym("call-void"), "rt_acr_wake_sleeping_peer", sym("w")]

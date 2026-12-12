@@ -3660,9 +3660,22 @@ private fun xaAcrRtAbiSpawnPublish(): Any? {
                             "and",
                             listOf("or", listOf(">", "ql", 1L), listOf("==", "wake", 0L)),
                             listOf(
-                                "!=",
-                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
-                                0L
+                                "or",
+                                listOf(
+                                    "!=",
+                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
+                                    0L
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf(
+                                        ">",
+                                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_live_actors")), 0L),
+                                        256L
+                                    ),
+                                    listOf("or", listOf("<=", "ql", 2L), listOf("==", listOf("and", "ql", 255L), 0L)),
+                                    listOf("or", listOf("<=", "ql", 4L), listOf("==", listOf("and", "ql", 15L), 0L))
+                                )
                             )
                         ),
                         listOf("call-void", "rt_acr_wake_sleeping_peer", "w")

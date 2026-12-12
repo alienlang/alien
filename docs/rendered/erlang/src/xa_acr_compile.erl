@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 78 fns, 0 structs | 14 effectful]
+% [Alien pure view (erlang) | 81 fns, 0 structs | 14 effectful]
 -module(alien_mod).
 -export([xa_acr_c_par_compile_user_chunk/1, xa_acr_cl_len_set_form/2, xa_acr_cl_owner_depth_form/2, xa_acr_cl_owner_empty_form/2, xa_acr_cl_push_ex_form/4, xa_acr_cl_push_form/3, xa_acr_cl_push_pub_form/3, xa_acr_cl_pop_bottom_form/2, xa_acr_cl_pop_top_form/2, xa_acr_cl_flush_load_locked_form/2, xa_acr_cl_drain_ovf_unlock_form/3, xa_acr_cl_steal_victim_form/6, xa_acr_cl_park_io_switch_form/0, xa_acr_cl_park_io_handoff_form/0, xa_acr_front_opts/7, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_add_core_opt_roots/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_td_fpc/8, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_compile_elf_opts/7, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
 
@@ -2741,10 +2741,53 @@ xa_acr_selftest_x64_android() ->
         end
     end.
 
+%% True when nested S-expression `form` contains a sublist equal to `needle` (bounded worklist scan, Stage-0 safe).
+% local
+xa_acr_c_form_has_sub_p(Wl, Needle) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> nil;
+        false -> case (al_car(Wl) =:= Needle) of
+            true -> true;
+            false -> case al_pairp(al_car(Wl)) of
+                true -> xa_acr_c_form_has_sub_p([al_car(al_car(Wl)) | al_cons(al_cdr(al_car(Wl)), al_cdr(Wl))], Needle);
+                false -> xa_acr_c_form_has_sub_p(al_cdr(Wl), Needle)
+            end
+        end
+    end.
+
+%% Find named `(routine name ...)` form in `forms`, or nil.
+% local
+xa_acr_c_find_routine(Forms, Name) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Forms)) andalso
+            (al_str(al_car(al_car(Forms))) =:= "routine") andalso
+            (al_nth(1, al_car(Forms)) =:= Name)) of
+            true -> al_car(Forms);
+            false -> xa_acr_c_find_routine(al_cdr(Forms), Name)
+        end
+    end.
+
+%% Verify rt_acr_spawn and rt_acr_deliver_msg preserve the ql <= 2 Dekker StoreLoad + napping-peer wake trigger.
+% local
+xa_acr_c_check_dekker_peer_wake() ->
+    Rforms = xa_acr_man_rt_forms(xa_acr_rt_manifest()),
+    Sp = xa_acr_c_find_routine(Rforms, "rt_acr_spawn"),
+    Dl = xa_acr_c_find_routine(Rforms, "rt_acr_deliver_msg"),
+    QlPat = ['<=', ql, 2],
+    case (not ((not (Sp =:= nil orelse Sp =:= [])) andalso
+        (not (Dl =:= nil orelse Dl =:= [])) andalso
+        al_truthy(xa_acr_c_form_has_sub_p([Sp], QlPat)) andalso
+        al_truthy(xa_acr_c_form_has_sub_p([Dl], QlPat)))) of
+        true -> error("acr-selftest: rt_acr_spawn or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate");
+        false -> true
+    end.
+
 %% Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
 %% par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 % !caps: (!jit !io !try)
 xa_acr_selftest_all() ->
+    _Dk = xa_acr_c_check_dekker_peer_wake(),
     R1 = xa_acr_selftest_manifest(),
     _1 = xa_acr_c_show_selftest(R1),
     R2 = xa_acr_selftest_asm_signature(),
