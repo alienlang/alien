@@ -260,6 +260,128 @@
                                 (fx+ (check-reject alien work 15 "rej: pmap-vec untyped lambda (number-to-string k) over (vec str)" '("-O2") s-nts-lam-str "expected int, got str")
                                   (check-reject alien work 16 "rej: (mod f64 i64) -> i64 (-O2)" '("-O2") s-mod-f64-i64 "expected int, got f64"))))))))))))))))))
 
+;; Positive parity corpus for R690 front-end fixes (module record :opt binder shadowing across match/if-match/
+;; when-match/guard/nested/defmacro, valid refinement if-match/when-match/record-pun, shadowed container writes,
+;; and &rest apply non-list/dotted/short tails inside xa-try).
+(def- r690-pos-src () -> str
+  (cat
+    "(module m\n"
+    "  (export f-opt f-ifm f-whm f-grd f-nest f-self mac-opt mac-pun mac-ifm)\n"
+    "  (def x () -> i64 999)\n"
+    "  (def f-opt (r) (match r ((record (:k :opt x 42) &open) x) (_ 0)))\n"
+    "  (def f-ifm (r) (if-match (record (:k :opt x 42) &open) r x 0))\n"
+    "  (def f-whm (r) (when-match (record (:k :opt x 42) &open) r (+ x 1)))\n"
+    "  (def f-grd (r) (match r ((record (:k :opt x 42) &open) :when (> x 10) (+ x 1)) (_ 0)))\n"
+    "  (def f-nest (p) (match p ((cons (record (:k :opt x 42) &open) _) x) (_ 0)))\n"
+    "  (def f-self (r) (match r ((record (:k :opt x (x)) &open) (+ x 1)) (_ 0)))\n"
+    "  (defmacro mac-opt (r) `(match ,r ((record (:k :opt x 42) &open) x) (_ 0)))\n"
+    "  (defmacro mac-pun (r) `(match ,r ((record (:x) &open) x) (_ 0)))\n"
+    "  (defmacro mac-ifm (r) `(if-match (record (:k :opt x 42) &open) ,r x 0)))\n"
+    "(import m)\n"
+    "(type Pos (i64 n (> n 0)))\n"
+    "(type GoodIfm (i64 x (if-match (cons a _) (cons x 1) (> a 0) nil)))\n"
+    "(type GoodWhm (i64 x (when-match (cons a _) (cons x 1) (> a 0))))\n"
+    "(type GoodPun (i64 x (match (map ':a x) ((record (:a) &open) (> a 0)))))\n"
+    "(def chk-ref ((a GoodIfm) (b GoodWhm) (c GoodPun)) -> i64 (+ a (+ b c)))\n"
+    "(def sh-ifm ((xs (vec Pos))) -> i64\n"
+    "  (vec-ref (if-match (cons xs _) (cons (vec -1 -2) 1) (vec-set xs 0 -99) xs) 0))\n"
+    "(def sh-pun ((xs (vec Pos)) (r (map sym (vec i64)))) -> i64\n"
+    "  (vec-ref (match r ((record (:xs) &open) (vec-set xs 0 -99)) (_ xs)) 0))\n"
+    "(def f2 (a b &rest rs) (list a b rs))\n"
+    "(def run-r690 () !try\n"
+    "  (let* ((r1 (if (= 1 1) (map ':k 7) (map)))\n"
+    "         (r2 (if (= 1 1) (map) (map ':k 7)))\n"
+    "         (r3 (if (= 1 1) (map ':x 8) (map)))\n"
+    "         (mres (list (m/f-opt r1) (m/f-opt r2) (m/f-ifm r1) (m/f-ifm r2)\n"
+    "                     (m/f-whm r1) (m/f-whm r2) (m/f-grd (map ':k 5)) (m/f-grd r2)\n"
+    "                     (m/f-nest (cons r1 nil)) (m/f-self r1) (m/f-self r2)\n"
+    "                     (m/mac-opt r1) (m/mac-opt r2) (m/mac-pun r3) (m/mac-ifm r1) (m/mac-ifm r2)))\n"
+    "         (rres (list (chk-ref 5 6 7) (sh-ifm (vec 1 2)) (sh-pun (vec 1 2) (map ':xs (vec -1 -2)))))\n"
+    "         (ares (list (at (xa-try (lambda () (apply f2 42))) 0)\n"
+    "                     (at (xa-try (lambda () (apply f2 (list)))) 0)\n"
+    "                     (at (xa-try (lambda () (apply f2 (list 1)))) 0)\n"
+    "                     (at (xa-try (lambda () (apply f2 (cons 1 2)))) 0)\n"
+    "                     (at (xa-try (lambda () (apply f2 1 (list)))) 0)\n"
+    "                     (at (xa-try (lambda () (apply f2 1 (list 2 3 4)))) 1))))\n"
+    "    (format-sexp (list mres rres ares))))\n"
+    "(def main () -> i64 (!io !try) (print (run-r690)) 0)\n"
+    "(print (run-r690))\n"))
+
+;; Expected printed line of the R690 positive parity corpus.
+(def- r690-want-line () -> str
+  "((7 42 7 42 8 43 0 43 7 8 1000 7 42 8 7 42) (18 -99 -99) (err err err err err (1 2 (3 4))))")
+
+;; Assert that both `alien` and `alien-eval` reject `src` with a diagnostic containing `needle`.
+(def- check-reject-both ((alien str) (eval-bin str) (work str) (idx i64) (label str) (src str) (needle str)) -> i64 (!io !fs !exec)
+  (let* ((fp (jpath work (cat "r690_rej_" (cat (str idx) ".aln"))))
+         (bp (jpath work (cat "r690_rej_" (str idx))))
+         (_w (write-file fp src))
+         (rc (sh/exec-cmd (list alien "--file" fp "--bin" bp "-O2") ""))
+         (mc (cat (at rc 1) (at rc 2)))
+         (okc (and (not (fx= (at rc 0) 0)) (has-sub mc needle)))
+         (re (sh/exec-cmd (list eval-bin "--eval-file" fp "--call" "main") ""))
+         (me (cat (at re 1) (at re 2)))
+         (oke (and (not (fx= (at re 0) 0)) (has-sub me needle))))
+    (fx+ (report okc (cat label " [alien -O2]") (cat "rc=" (cat (str (at rc 0)) (cat " msg=" (s/trunc mc 200 "...")))))
+         (report oke (cat label " [alien-eval]") (cat "rc=" (cat (str (at re 0)) (cat " msg=" (s/trunc me 200 "..."))))))))
+
+;; Assert that running `src` under `--check-contracts` fails at runtime with `needle` in both `alien -O2` and `alien-eval`.
+(def- check-ctr-fail-both ((alien str) (eval-bin str) (work str) (idx i64) (label str) (src str) (needle str)) -> i64 (!io !fs !exec)
+  (let* ((fp (jpath work (cat "r690_ctr_" (cat (str idx) ".aln"))))
+         (bp (jpath work (cat "r690_ctr_" (str idx))))
+         (_w (write-file fp src))
+         (cc (sh/exec-cmd (list alien "--file" fp "-O2" "--check-contracts" "--verify-ir" "--bin" bp) ""))
+         (rr (if (fx= (at cc 0) 0) (sh/exec-cmd (list bp) "") cc))
+         (mc (cat (at rr 1) (at rr 2)))
+         (okc (and (fx= (at cc 0) 0) (not (fx= (at rr 0) 0)) (has-sub mc needle)))
+         (re (sh/exec-cmd (list eval-bin "--check-contracts" "--eval-file" fp "--call" "main") ""))
+         (me (cat (at re 1) (at re 2)))
+         (oke (and (not (fx= (at re 0) 0)) (has-sub me needle))))
+    (fx+ (report okc (cat label " [alien --check-contracts]") (s/trunc mc 200 "..."))
+         (report oke (cat label " [eval --check-contracts]") (s/trunc me 200 "...")))))
+
+;; Run R690 positive parity, hostile-negative compile rejection, and runtime contract-guard regression checks.
+(def- check-r690-matrix ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((psrc (jpath work "r690_pos.aln"))
+         (_w (write-file psrc (r690-pos-src)))
+         (w (r690-want-line))
+         (ev (sh/exec-cmd (list eval-bin "--check-contracts" "--eval-file" psrc "--call" "main") ""))
+         (evg (if (fx= (at ev 0) 0) (first-line (at ev 1)) (cat "eval failed: " (at ev 2))))
+         (g1 (run-mode alien (list "-O1" "--verify-ir" "--bin") psrc (jpath work "r690_o1") nil nil))
+         (g2 (run-mode alien (list "-O2" "--verify-ir" "--bin") psrc (jpath work "r690_o2") nil nil))
+         (gc (run-mode alien (list "-O2" "--check-contracts" "--verify-ir" "--bin") psrc (jpath work "r690_cc") nil nil))
+         (fp (fx+ (report (equal evg w) "r690 pos [alien-eval --check-contracts]" evg)
+               (fx+ (report (equal g1 w) "r690 pos [x86-64 -O1 --verify-ir]" g1)
+                 (fx+ (report (equal g2 w) "r690 pos [x86-64 -O2 --verify-ir]" g2)
+                      (report (equal gc w) "r690 pos [x86-64 -O2 --check-contracts --verify-ir]" gc)))))
+         (s-fv-dflt "(type Snk (i64 x (match (map) ((record (:k :opt a y) &open) (= x a)) (_ nil))))\n(def main () -> i64 0)\n")
+         (s-fv-body "(type Snk (i64 x (match (map) ((record (:k :opt a (+ y 1)) &open) (= x y)) (_ nil))))\n(def main () -> i64 0)\n")
+         (s-fv-tpat "(type Snk (i64 x (match x ((: a (i64 q (= q y))) (> a 0)) (_ nil))))\n(def main () -> i64 0)\n")
+         (s-fv-ifm "(type Bad (i64 x (if-match (cons a _) (cons x 1) (> a 0) (> a 0))))\n(def main () -> i64 0)\n")
+         (s-hy-ifm (cat "(def even-p ((n i64)) -> bool (= (mod n 2) 0))\n(type Even (i64 n (even-p n)))\n"
+                        "(def f (v) (if-match (cons even-p _) v (let (((z Even) 2)) z) 0))\n(def main () (f (cons (lambda (x) nil) 1)))\n"))
+         (s-hy-pun (cat "(def even-p ((n i64)) -> bool (= (mod n 2) 0))\n(type Even (i64 n (even-p n)))\n"
+                        "(def f (r) (match r ((record (:even-p) &open) (let (((z Even) 2)) z)) (_ 0)))\n(def main () (f (map ':even-p (lambda (x) nil))))\n"))
+         (s-mod-priv (cat "(module m (export Good f) (def- secret () -> i64 42)\n"
+                          "  (type Good (i64 x (if-match (cons a _) (cons x 1) (= a (secret)) nil)))\n"
+                          "  (def f ((x Good)) -> i64 x))\n(import m)\n(def main () (m/f 42))\n"))
+         (s-ctr-some (cat "(type Pos (i64 n (> n 0)))\n"
+                          "(def f () -> (vec i64) (if-some (((ys (vec Pos)) (vec 1 2))) (vec-set ys 0 -99) (vec 0)))\n"
+                          "(def main () (f))\n(main)\n"))
+         (s-ctr-dflt (cat "(type Pos (i64 n (> n 0)))\n"
+                          "(def f ((xs (vec Pos))) -> (vec i64) (match (map) ((record (:k :opt a (vec-set xs 0 -99)) &open) a) (_ xs)))\n"
+                          "(def main () (f (vec 1 2)))\n(main)\n"))
+         (fn (fx+ (check-reject-both alien eval-bin work 1 "r690 rej: free var in record :opt default" s-fv-dflt "references free variable y")
+               (fx+ (check-reject-both alien eval-bin work 2 "r690 rej: free var in body hidden by :opt default" s-fv-body "references free variable y")
+                 (fx+ (check-reject-both alien eval-bin work 3 "r690 rej: free var in type pattern refinement spec" s-fv-tpat "references free variable y")
+                   (fx+ (check-reject-both alien eval-bin work 4 "r690 rej: free var in if-match else branch" s-fv-ifm "references free variable a")
+                     (fx+ (check-reject-both alien eval-bin work 5 "r690 rej: if-match binder shadowing alias helper" s-hy-ifm "rename that local")
+                       (fx+ (check-reject-both alien eval-bin work 6 "r690 rej: record pun shadowing alias helper" s-hy-pun "rename that local")
+                            (check-reject alien work 17 "r690 rej: exported alias if-match calling private fn" '("-O2") s-mod-priv "calls private symbol"))))))))
+         (fc (fx+ (check-ctr-fail-both alien eval-bin work 1 "r690 ctr: if-some (vec Pos) write-guard" s-ctr-some "failed refinement check")
+                  (check-ctr-fail-both alien eval-bin work 2 "r690 ctr: match record :opt default write-guard" s-ctr-dflt "failed refinement check"))))
+    (fx+ fp (fx+ fn fc))))
+
 ;; Entry point: run positive multi-target parity matrix and negative rejection matrix in an isolated temp dir.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (sh/with-temp-dir "r434_fe_"
@@ -285,7 +407,8 @@
              (f1c (fx+ (report (equal uv1 uv-want) "x86-64 -O1 mod/number-to-string open-uv lambda inference" uv1)
                        (report (equal uv2 uv-want) "x86-64 -O2 --verify-ir mod/number-to-string open-uv lambda inference" uv2)))
              (f2 (check-negative-matrix alien work))
-             (tot (fx+ f1 (fx+ f1b (fx+ f1c f2)))))
+             (f3 (check-r690-matrix alien eval-bin work))
+             (tot (fx+ f1 (fx+ f1b (fx+ f1c (fx+ f2 f3))))))
         (if (fx= tot 0)
           (progn (print "ALL R434 FRONT-END SOUNDNESS & HYGIENE CHECKS PASSED") 0)
           (progn (print (cat "R434 FRONT-END CHECKS FAILED: " (str tot))) 1))))))
