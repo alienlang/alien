@@ -2724,6 +2724,15 @@
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
            (xa-air-opt-l-sr-acc insts i nins acc chg t) t))))))
 
+;; Reject replacing a block parameter carrying a `(kind K)` or `(tag T)` fact with an AIR-H `h.check` or
+;; `h.refine` dst whose SSA name H2L may substitute back to its unrefined operand (erasing the fact before AIR-L).
+(def- xa-word-l-sc-hcheck-loss-p (pfacts vfacts ve)
+  (and (fx>= (xa-list-len ve) 6)
+       (let ((op (str (nth 5 ve))))
+         (or (equal op "h.check") (equal op "h.refine")))
+       (or (xa-air-opt-tags-has-p pfacts "kind") (xa-air-opt-tags-has-p pfacts "tag")
+           (xa-air-opt-tags-has-p vfacts "kind") (xa-air-opt-tags-has-p vfacts "tag"))))
+
 ;; Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 ;; params without facts), or nil if non-trivial.
 (def xa-word-l-sc-resolve-param (pname pty pfacts vfacts edges j bp-set b-rpo rpo-num valtbl orig-blocks mut-m subst)
@@ -2743,6 +2752,7 @@
                    (xa-air-opt-l-sc-facts-compat-p vfacts (nth 2 ve))
                    (not (xa-air-opt-tags-has-p (nth 2 ve) "unique"))
                    (not (xa-air-opt-tags-has-p (nth 2 ve) "young"))
+                   (not (xa-word-l-sc-hcheck-loss-p pfacts vfacts ve))
                    (xa-air-opt-l-sc-imm-ok-p pname root-nm ve valtbl orig-blocks mut-m))
               root-op)
              ((and (pairp root-op) (eq (car root-op) 'imm-i) (equal (str pty) "i64") (null pfacts) (null vfacts))

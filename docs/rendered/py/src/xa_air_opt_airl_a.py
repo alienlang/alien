@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 158 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 166 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2227,6 +2227,129 @@ def xa_air_pwf_ptw_tag(lfns, acc):
     else:
         return xa_air_pwf_ptw_tag(tail(lfns), cons(cons(sym("ptw-l"), head(lfns)), acc))
 
+# Collect direct `call`/`tailcall` targets of AIR-H block instructions into list `acc`.
+# local
+def xa_air_pwf_ptw_h_cs_insts(insts, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = xa_air_pwf_op(ins)
+        args = xa_air_inst_args(ins)
+        cn = (
+            str(xa_air_v_op_arg1(head(args)))
+            if (al_equal(op, "call") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+            else None
+        )
+        return xa_air_pwf_ptw_h_cs_insts(insts, al_wrap((i + 1)), n, (acc if (cn is None) else cons(cn, acc)))
+
+# Collect direct `call`/`tailcall` targets across all blocks of AIR-H function `fn`.
+# local
+def xa_air_pwf_ptw_h_cs_blks(blks, b, nb, acc):
+    if (b >= nb):
+        return acc
+    else:
+        blk = al_vec_ref(blks, b)
+        ins = xa_air_blk_insts(blk)
+        a1 = xa_air_pwf_ptw_h_cs_insts(ins, 0, xa_air_v_ninsts(ins), acc)
+        term = xa_air_blk_term(blk)
+        top = ("" if (term is None) else str(xa_air_term_op(term)))
+        targs = (None if (term is None) else xa_air_term_args(term))
+        cn = (
+            str(xa_air_v_op_arg1(head(targs)))
+            if (al_equal(top, "tailcall") and
+                pairp(targs) and
+                al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")))
+            else None
+        )
+        return xa_air_pwf_ptw_h_cs_blks(blks, al_wrap((b + 1)), nb, (a1 if (cn is None) else cons(cn, a1)))
+
+# True when AIR-H block instructions have no obvious allocation/mutation ops.
+# local
+def xa_air_pwf_ptw_h_ro_insts_p(insts, i, n):
+    if (i >= n):
+        return True
+    else:
+        op = xa_air_pwf_op(xa_air_v_inst_at(insts, i))
+        if (al_equal(op, "h.alloc") or
+            al_equal(op, "l.alloc") or
+            al_equal(op, "l.store") or
+            al_equal(op, "l.storex") or
+            al_equal(op, "l.store.wb") or
+            al_equal(op, "call.ind") or
+            al_equal(op, "call.clo") or
+            al_equal(op, "h.box") or
+            al_equal(op, "h.cons") or
+            al_equal(op, "h.make-vec")):
+            return None
+        else:
+            return xa_air_pwf_ptw_h_ro_insts_p(insts, al_wrap((i + 1)), n)
+
+# True when AIR-H function blocks have no handlers or obvious allocation/mutation ops.
+# local
+def xa_air_pwf_ptw_h_ro_blks_p(blks, b, nb):
+    if (b >= nb):
+        return True
+    else:
+        blk = al_vec_ref(blks, b)
+        ins = xa_air_blk_insts(blk)
+        if (al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")) or
+            (not al_truthy(xa_air_pwf_ptw_h_ro_insts_p(ins, 0, xa_air_v_ninsts(ins))))):
+            return None
+        else:
+            return xa_air_pwf_ptw_h_ro_blks_p(blks, al_wrap((b + 1)), nb)
+
+# Index AIR-H functions by name in map `acc`.
+# local
+def xa_air_pwf_ptw_h_map(fns, acc):
+    if (fns is None):
+        return acc
+    else:
+        return xa_air_pwf_ptw_h_map(tail(fns), map_put(acc, xa_air_fn_name(head(fns)), head(fns)))
+
+# Forward BFS adding pure read-only AIR-H callees to `sel` so PTW `ro-fns` sees them.
+# local
+def xa_air_pwf_ptw_fwd_bfs(wl, fmap, sel, budget):
+    if ((wl is None) or (budget <= 0)):
+        return sel
+    else:
+        fn = fmap.get(head(wl))
+        if (fn is None):
+            return xa_air_pwf_ptw_fwd_bfs(tail(wl), fmap, sel, budget)
+        else:
+            blks = xa_air_fn_blocks(fn)
+            cs = xa_air_pwf_ptw_h_cs_blks(blks, 0, al_len(blks), None)
+            return xa_air_pwf_ptw_fwd_push(cs, tail(wl), fmap, sel, budget)
+
+# Enqueue unseen read-only candidate callees from `cs` into `sel` and `wl`.
+# local
+def xa_air_pwf_ptw_fwd_push(cs, wl, fmap, sel, budget):
+    if ((cs is None) or (budget <= 0)):
+        return xa_air_pwf_ptw_fwd_bfs(wl, fmap, sel, budget)
+    else:
+        c = head(cs)
+        cfn = (None if (c in sel) else fmap.get(c))
+        ok = (
+            (
+                (
+                    lambda bs:
+                        (
+                            (xa_air_pwf_ptw_h_ro_blks_p(bs, 0, al_len(bs)) if (al_len(bs) > 0) else None)
+                            if vecp(bs)
+                            else None
+                        )
+                )(xa_air_fn_blocks(cfn))
+                if (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(cfn), "acr-preempt")))
+                else None
+            )
+            if (not (cfn is None))
+            else None
+        )
+        if al_truthy(ok):
+            return xa_air_pwf_ptw_fwd_push(tail(cs), cons(c, wl), fmap, map_put(sel, c, True), al_wrap((budget - 1)))
+        else:
+            return xa_air_pwf_ptw_fwd_push(tail(cs), wl, fmap, sel, budget)
+
 # Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
 # only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 # retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
@@ -2237,7 +2360,12 @@ def xa_air_pwf_ptw_par_prep(hfuncs, data_kinds, mod_data, flm0):
         return [hfuncs, None, None]
     else:
         all_m = nth(0, sc)
-        sel = xa_air_pwf_ptw_bfs(seeds, nth(1, sc), all_m, flm0, {})
+        sel0 = xa_air_pwf_ptw_bfs(seeds, nth(1, sc), all_m, flm0, {})
+        sel = (
+            sel0
+            if al_num_eq(al_len(sel0), 0)
+            else xa_air_pwf_ptw_fwd_bfs(map_keys(sel0), xa_air_pwf_ptw_h_map(hfuncs, {}), sel0, 64)
+        )
         if al_num_eq(al_len(sel), 0):
             return [hfuncs, None, None]
         else:
@@ -3986,12 +4114,57 @@ def xa_air_opt_st_scan_iv_selftest():
                                 )((None if (head(p) is None) else tail(p)))
                         )(xa_air_parse_str(("(air-module o2fold " + "(func l ((a val) (b val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((a val) (b val)) (= (a1 val) (h.check (kind fix) a)) (= (b1 val) (h.check (kind fix) b)) (jump b0 a1 b1)) " + "(block b0 ((p0 val) (p1 val)) (= (r val) (h.fx.add p0 p1)) (ret r))) " + "(func m ((x val) (y val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((x val) (y val)) (= (x1 val) (h.check (kind fix) x)) (= (y1 val) (h.check (kind fix) y)) (jump b0 x1 y1)) " + "(block b0 ((q0 val) (q1 val)) (= (r val) (call (sym l) q0 q1)) (ret r))) " + "(func c ((z val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((z val)) (= (k val) (h.const (i 7))) (jump b1)) " + "(block b1 () (= (k2 val) (h.refine k (fact fix))) (= (z2 val) (h.refine z (fact fix))) (= (r val) (call (sym m) k2 z2)) (ret r))))"))),
                         "o2-interpass-fold-3hop-verified"
-                    )
+                    ),
+                    xa_air_opt_st_hcheck_bp_check()
                 ],
                 xa_air_opt_st_srng_binop_checks()
             ),
             append(xa_air_opt_su_selftest(), xa_air_opt_kd_selftest())
         )
+
+# Verify `-O2` AIR-H inter-pass folding preserves `(kind u8-vec)` loop-header block params fed by `h.check` or `h.refine`.
+# local
+def xa_air_opt_st_hcheck_bp_check():
+    return xa_air_opt_licm_st_check(
+        (
+            lambda p:
+                (
+                    lambda hm:
+                        (
+                            lambda fs:
+                                (
+                                    lambda fl:
+                                        (
+                                            lambda bid:
+                                                (
+                                                    lambda b0:
+                                                        (
+                                                            lambda vr:
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                al_bool(al_num_eq(xa_air_opt_st_count_callee(fl, "h"), 0)) and
+                                                                                al_bool(al_num_eq(xa_list_len(xa_air_blk_params(b0)), 3))
+                                                                            )
+                                                                            if al_truthy(head(vr))
+                                                                            else None
+                                                                        )
+                                                                        if (not (vr is None))
+                                                                        else None
+                                                                    )
+                                                                    if (not (b0 is None))
+                                                                    else None
+                                                                )
+                                                        )((None if (fs is None) else xa_air_verify_mod(xa_air_mk_mod("o2hchk", None, fs, None))))
+                                                )((al_vec_ref(xa_air_fn_blocks(fl), bid) if numberp(bid) else None))
+                                        )((None if (fl is None) else xa_air_fn_blkidx(fl).get("body_0")))
+                                )((None if (fs is None) else xa_air_opt_st_find_fn_loop(fs, "lp")))
+                        )((None if (hm is None) else xa_air_opt_h_inline_local_fns(xa_air_mod_funcs(hm), {})))
+                )((None if (head(p) is None) else tail(p)))
+        )(xa_air_parse_str(("(air-module o2hchk " + "(func h ((x val)) -> (val) (attrs (effects trap) loop-opt) " + "(block e ((x val)) (= (k1 val) (h.const (i 1))) (= (r val) (h.fx.add x k1)) (ret r))) " + "(func lp ((w val) (a val) (i val)) -> (val) (attrs (effects read alloc move hp trap div noreturn) loop-opt) " + "(block e ((w val) (a val) (i val)) (= (w1 val) (h.check (kind u8-vec) w)) " + "(= (i1 val) (h.check (kind fix) i)) (= (ok b1) (h.is (kind u8-vec) a)) (br ok e2 bad)) " + "(block bad () (trap (sym type))) " + "(block e2 () (= (a1 val) (h.refine a (fact (kind u8-vec)))) (jump body_0 w1 a1 i1)) " + "(block body_0 ((bp_w val ((kind u8-vec))) (bp_a val ((kind u8-vec))) (bp_i val (fix))) (attrs loop-header) " + "(= (k8 val) (h.const (i 8))) (= (c b1) (h.fx.ge bp_i k8)) (br c done step)) " + "(block done () (= (pr val) (h.cons bp_w bp_a)) (ret pr)) " + "(block step () (= (ni val) (call (sym h) bp_i)) (jump body_0 bp_w bp_a ni))))"))),
+        "o2-hcheck-hrefine-kind-bp-kept"
+    )
 
 # W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
 # its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand
