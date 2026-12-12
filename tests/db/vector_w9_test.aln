@@ -558,6 +558,29 @@
          (_ (rm-tmpdir dir)))
     0))
 
+;; Build a vector of n copies of query q.
+(def- repeat-q ((q f32-vec) (n i64) (acc (list f32-vec))) -> (vec f32-vec)
+  (if (fx<= n 0) (apply vec acc) (repeat-q q (fx- n 1) (cons q acc))))
+
+;; Test 8: large-batch compact search/coarse loops stay O(1) stack (no mutual recursion on Wasm32).
+(def- test-compact-large-batch-o1-stack () -> i64 !io
+  (let* ((q0 (f32-vec-from-list (list 1.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (data (vec q0
+                    (f32-vec-from-list (list 2.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0))
+                    (f32-vec-from-list (list 3.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0))
+                    (f32-vec-from-list (list 4.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+         (ids (i64-vec-from-list (list 10 20 30 40)))
+         (ix (unwrap-ix (v1m/compact-build (vec/VecDistL2) (v1m/CompactBq1) 8 ids data 1 1 1)))
+         (qs (repeat-q q0 2000 nil))
+         (out (v1m/compact-search-batch ix qs 1))
+         (crs (v1m/compact-coarse-batch ix qs 1))
+         (_ (assert-true (and (fx= (i64-vec-len out) 2000) (fx= (i64-vec-ref out 0) 10) (fx= (i64-vec-ref out 1999) 10))
+              "compact-search-batch large batch length and top-1"))
+         (_ (assert-true (and (fx= (i32-vec-len crs) 2000) (fx>= (i32-vec-ref crs 1999) 0))
+              "compact-coarse-batch large batch length and valid pos"))
+         (_ (print "Compact large-batch O(1) stack test PASSED\n")))
+    0))
+
 ;; Run all Wave 9 Track 2 vector tests.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_ (test-filter-planner))
@@ -567,5 +590,6 @@
          (_ (test-compact-large-nlist))
          (_ (test-compact-disk-and-mmap-rerank))
          (_ (test-compact-save-dir-fsync-roundtrip))
+         (_ (test-compact-large-batch-o1-stack))
          (_ (print "All vector W9 tests PASSED\n")))
     0))
