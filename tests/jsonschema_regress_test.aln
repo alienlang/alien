@@ -532,8 +532,37 @@
         (ck (and (fx> (len e-max-fused) 0) (equal e-max-fused e-max-pipe))
             "max(a[*].v) error matches a[*].v | max(@)")))))
 
+;; Builds n nested parentheses around "a" for JMESPath O(1)-stack parser testing.
+(def- jmes-rep-parens ((n i64) (open !strbuf) (close !strbuf)) -> str
+  (if (fx<= n 0) (cat (strbuf-to-str open) "a" (strbuf-to-str close))
+    (jmes-rep-parens (fx- n 1) (strbuf-push-byte! open 40) (strbuf-push-byte! close 41))))
+
+;; Builds n chained dot accesses "a.a...a" or unary bangs "!!!...a" for JMESPath O(1)-stack evaluation testing.
+(def- jmes-rep-prefix ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str (strbuf-push-byte! sb 97))
+    (jmes-rep-prefix s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Verifies O(1)-stack JMESPath compile & eval up to max-depth 1024 and deep trampoline parity on projections/functions.
+(def case-jmes-deep-o1-stack () -> str
+  (let* ((o1024 (jm/jmopts-with-max-depth (jm/default-jm-opts) 1024))
+         (doc (pj "{'a': 42, 'xs': [{'k': 2, 'v': 10}, {'k': 1, 'v': 20}]}"))
+         (p1020 (jmes-rep-parens 1020 (strbuf-new 1100) (strbuf-new 1100)))
+         (d1000 (jmes-rep-prefix "a." 1000 (strbuf-new 2100)))
+         (not400 (jmes-rep-prefix "!" 400 (strbuf-new 450)))
+         (deep-fn (cat (jmes-rep-prefix "!" 40 (strbuf-new 50)) " || sort_by(xs, &k)[0].v == `20`")))
+    (verdict "jmes-deep-o1-stack"
+      (->> nil
+        (ck (match (jm/jmes-search-opts p1020 doc o1024) ((res/Ok (jp/JInt 42)) t) (_ nil))
+            "depth-1020 parens compile+eval returns 42 in O(1) stack")
+        (ck (match (jm/jmes-search-opts d1000 doc o1024) ((res/Ok (jp/JNull)) t) (_ nil))
+            "depth-1000 dot chain compile+eval returns null in O(1) stack")
+        (ck (match (jm/jmes-search-opts not400 doc o1024) ((res/Ok (jp/JBool t)) t) (_ nil))
+            "depth-400 unary ! compile+eval returns true in O(1) stack")
+        (ck (match (jm/jmes-search-opts deep-fn doc o1024) ((res/Ok (jp/JBool t)) t) (_ nil))
+            "deep trampoline sort_by+index+cmp matches expected true")))))
+
 ;; Runs every group.
 (def main () -> str
   (progn
-    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion)
+    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion) (case-jmes-deep-o1-stack)
     "ALL_TESTS_PASSED"))

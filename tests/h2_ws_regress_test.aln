@@ -689,6 +689,23 @@
     ((null (cdr xs)) (car xs))
     (t (cat (car xs) "\n" (join-fails (cdr xs))))))
 
+;; Verifies >15-digit content-length headers fail before digit-folding without 61-bit fx* overflow.
+(def- t-cl-overflow-guard ((tl Tally)) -> Tally
+  (let* ((base (list (cons ":method" "POST") (cons ":scheme" "https") (cons ":authority" "example.com") (cons ":path" "/")))
+         (req20 (hp/hpack-pairs-to-fields (append base (list (cons "content-length" "99999999999999999999")))))
+         (req16z (hp/hpack-pairs-to-fields (append base (list (cons "content-length" "0000000000000000")))))
+         (req15 (hp/hpack-pairs-to-fields (append base (list (cons "content-length" "999999999999999"))))))
+    (->> tl
+      (ck "repro: 20-digit content-length rejected cleanly without 61-bit overflow"
+          (bind ((err str) (_m str) (cl i64)) (fv/h2-validate-request req20 nil)
+            (and (equal err "invalid content-length") (fx= cl -1))))
+      (ck "repro: 16-zero content-length rejected cleanly"
+          (bind ((err str) (_m str) (cl i64)) (fv/h2-validate-request req16z nil)
+            (and (equal err "invalid content-length") (fx= cl -1))))
+      (ck "control: 15-digit content-length accepted with exact value"
+          (bind ((err str) (_m str) (cl i64)) (fv/h2-validate-request req15 nil)
+            (and (equal err "") (fx= cl 999999999999999)))))))
+
 ;; Runs every group and returns ALL_TESTS_PASSED with the check count, or raises with the failures.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -707,7 +724,8 @@
               (t-stream-err-and-ws-smuggle)
               (t-stream-err-and-ws-pins)
               (t-h2-smuggling-hardening)
-              (t-wasm32-o1-stack))))
+              (t-wasm32-o1-stack)
+              (t-cl-overflow-guard))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
