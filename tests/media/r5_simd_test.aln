@@ -923,6 +923,44 @@
                 (fx= (u8-vec-ref o10a (fx+ o4 2)) b) (fx= (u8-vec-ref o10a (fx+ o4 3)) 255)) "flt10 RGBA mismatch")
       (chk-flt10-ref yp uv o10r o10a (fx+ x 1) w cw))))
 
+;; Independent scalar verifier for flt=11 (RGB24 pair -> Y0, Y1, h2v2 Cb, h2v2 Cr with IJG +1/+2 bias).
+(def- chk-flt11-ref ((r0 u8-vec) (r1 u8-vec) (o11 u8-vec) (w i64) (cx i64)) -> i64
+  (let ((w2 (fxshr w 1)))
+    (if (fx>= cx w2)
+      (if (fx= (fxand w 1) 1)
+        (let* ((lx (fx- w 1)) (p0 (fx* lx 3))
+               (y0 (fxshr (fx+ (fx+ (fx+ (fx* 19595 (u8-vec-ref r0 p0)) (fx* 38470 (u8-vec-ref r0 (fx+ p0 1))))
+                                    (fx* 7471 (u8-vec-ref r0 (fx+ p0 2)))) 32768) 16))
+               (y1 (fxshr (fx+ (fx+ (fx+ (fx* 19595 (u8-vec-ref r1 p0)) (fx* 38470 (u8-vec-ref r1 (fx+ p0 1))))
+                                    (fx* 7471 (u8-vec-ref r1 (fx+ p0 2)))) 32768) 16)))
+          (chk (and (fx= (u8-vec-ref o11 lx) y0) (fx= (u8-vec-ref o11 (fx+ w lx)) y1)) "flt11 odd tail mismatch"))
+        0)
+      (let* ((px (fxshl cx 1)) (p0 (fx* px 3))
+             (r00 (u8-vec-ref r0 p0)) (g00 (u8-vec-ref r0 (fx+ p0 1))) (b00 (u8-vec-ref r0 (fx+ p0 2)))
+             (r01 (u8-vec-ref r0 (fx+ p0 3))) (g01 (u8-vec-ref r0 (fx+ p0 4))) (b01 (u8-vec-ref r0 (fx+ p0 5)))
+             (r10 (u8-vec-ref r1 p0)) (g10 (u8-vec-ref r1 (fx+ p0 1))) (b10 (u8-vec-ref r1 (fx+ p0 2)))
+             (r11 (u8-vec-ref r1 (fx+ p0 3))) (g11 (u8-vec-ref r1 (fx+ p0 4))) (b11 (u8-vec-ref r1 (fx+ p0 5)))
+             (y00 (fxshr (fx+ (fx+ (fx+ (fx* 19595 r00) (fx* 38470 g00)) (fx* 7471 b00)) 32768) 16))
+             (y01 (fxshr (fx+ (fx+ (fx+ (fx* 19595 r01) (fx* 38470 g01)) (fx* 7471 b01)) 32768) 16))
+             (y10 (fxshr (fx+ (fx+ (fx+ (fx* 19595 r10) (fx* 38470 g10)) (fx* 7471 b10)) 32768) 16))
+             (y11 (fxshr (fx+ (fx+ (fx+ (fx* 19595 r11) (fx* 38470 g11)) (fx* 7471 b11)) 32768) 16))
+             (cb00 (fxshr (fx+ (fx+ (fx+ (fx* -11059 r00) (fx* -21709 g00)) (fxshl b00 15)) 8421375) 16))
+             (cb01 (fxshr (fx+ (fx+ (fx+ (fx* -11059 r01) (fx* -21709 g01)) (fxshl b01 15)) 8421375) 16))
+             (cb10 (fxshr (fx+ (fx+ (fx+ (fx* -11059 r10) (fx* -21709 g10)) (fxshl b10 15)) 8421375) 16))
+             (cb11 (fxshr (fx+ (fx+ (fx+ (fx* -11059 r11) (fx* -21709 g11)) (fxshl b11 15)) 8421375) 16))
+             (cr00 (fxshr (fx+ (fx+ (fx+ (fxshl r00 15) (fx* -27439 g00)) (fx* -5329 b00)) 8421375) 16))
+             (cr01 (fxshr (fx+ (fx+ (fx+ (fxshl r01 15) (fx* -27439 g01)) (fx* -5329 b01)) 8421375) 16))
+             (cr10 (fxshr (fx+ (fx+ (fx+ (fxshl r10 15) (fx* -27439 g10)) (fx* -5329 b10)) 8421375) 16))
+             (cr11 (fxshr (fx+ (fx+ (fx+ (fxshl r11 15) (fx* -27439 g11)) (fx* -5329 b11)) 8421375) 16))
+             (bias (fx+ 1 (fxand cx 1)))
+             (cb (fxshr (fx+ (fx+ (fx+ cb00 cb01) (fx+ cb10 cb11)) bias) 2))
+             (cr (fxshr (fx+ (fx+ (fx+ cr00 cr01) (fx+ cr10 cr11)) bias) 2)))
+        (chk (and (fx= (u8-vec-ref o11 px) y00) (fx= (u8-vec-ref o11 (fx+ px 1)) y01)
+                  (fx= (u8-vec-ref o11 (fx+ w px)) y10) (fx= (u8-vec-ref o11 (fx+ w (fx+ px 1))) y11)
+                  (fx= (u8-vec-ref o11 (fx+ (fxshl w 1) cx)) cb)
+                  (fx= (u8-vec-ref o11 (fx+ (fx+ (fxshl w 1) w2) cx)) cr)) "flt11 mismatch")
+        (chk-flt11-ref r0 r1 o11 w (fx+ cx 1))))))
+
 ;; Verifies flt=9, flt=10, and flt=11 against independent scalar math across edge/interior widths.
 (def- chk-color-w ((w i64) (seed i64)) -> str
   (let* ((cw (fxshr (fx+ w 1) 1))
@@ -940,6 +978,7 @@
          (o11 (u8-vec-png-unfilter-row 11 3 (u8-vec-make (fx+ (fxshl w 1) (fxshl w2 1)) 99) 0 rgb0 0 rgb1 0 w)))
     (chk-flt9-ref yp uv444 o9r o9a o9v 0 w)
     (chk-flt10-ref yp uv420 o10r o10a 0 w cw)
+    (chk-flt11-ref rgb0 rgb1 o11 w 0)
     (sha256 (cat (u8->str o9r) (u8->str o9a) (u8->str o9v) (u8->str o10r) (u8->str o10a) (u8->str o11)))))
 
 ;; Test 6: Wave 18 extended R5 ops (flt 7/8 pal8 bulk+str+low/high alpha, flt 9/10/11 scalar-verified, flt 12, fdct OOB).
