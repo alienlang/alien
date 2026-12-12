@@ -8,7 +8,10 @@
 
 (module jmespath_parse
   (export Jm JmField JmCurrent JmLit JmSub JmIndex JmSlice JmProj JmVProj JmFilter JmFlatten JmCmp JmOr JmAnd JmNot
-          JmPipe JmMList JmMHash JmCall JmRef jm-parse slice-none fn-name)
+          JmPipe JmMList JmMHash JmCall JmRef jm-parse slice-none fn-name
+          ast-deep? JmPlan make-jmplan jmplan-tag jmplan-flags jmplan-op1 jmplan-op2 jmplan-i0 jmplan-i1 jmplan-f0
+          jmplan-f1 jmplan-s0 jmplan-s1 jmplan-s2 jmplan-v0 jmplan-ks jmplan-kids jmplan-ast fb-plan compile-plan
+          cmp-f64-op cmp-val-num fast-num-ord vsize ref-of push-vec)
   (import result :as res)
   (import jsonpath :as jp)
 
@@ -547,4 +550,340 @@
               (cond
                 ((not (null e)) (res/Err e))
                 ((fx= (kind-at ps j) 0) (res/Ok n))
-                (t (res/Err (syn (tok-pos (tok-at ps j)) "unexpected token, expected the end of the expression"))))))))))))
+                (t (res/Err (syn (tok-pos (tok-at ps j)) "unexpected token, expected the end of the expression")))))))))))
+  ;; Pushes every node of vec xs onto stk at depth d1 for O(1)-stack AST depth checking.
+  (def- push-jm-vec ((xs (vec Jm)) (i i64) (n i64) (d1 i64) (stk (list (pair Jm i64)))) -> (list (pair Jm i64))
+    (if (fx>= i n) stk (push-jm-vec xs (fx+ i 1) n d1 (cons (cons (at xs i) d1) stk))))
+
+  ;; Self-tail-recursive check whether AST exceeds 32 nesting levels (O(1) Wasm32 stack).
+  (def- ast-deep-work ((stk (list (pair Jm i64)))) -> bool
+    (if (null stk)
+      nil
+      (let* ((top (car stk)) (nd (car top)) (d (cdr top)) (rest (cdr stk)))
+        (if (fx> d 32)
+          t
+          (let ((d1 (fx+ d 1)))
+            (match nd
+              ((JmSub l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmPipe l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmProj l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmVProj l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmFilter l r c) (ast-deep-work (cons (cons l d1) (cons (cons r d1) (cons (cons c d1) rest)))))
+              ((JmFlatten c) (ast-deep-work (cons (cons c d1) rest)))
+              ((JmCmp _ l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmOr l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmAnd l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmNot c) (ast-deep-work (cons (cons c d1) rest)))
+              ((JmRef c) (ast-deep-work (cons (cons c d1) rest)))
+              ((JmMList xs) (ast-deep-work (push-jm-vec xs 0 (len xs) d1 rest)))
+              ((JmMHash _ vs) (ast-deep-work (push-jm-vec vs 0 (len vs) d1 rest)))
+              ((JmCall _ args) (ast-deep-work (push-jm-vec args 0 (len args) d1 rest)))
+              (_ (ast-deep-work rest))))))))
+
+  ;; True when AST ast exceeds 32 nesting levels (O(1) Wasm32 stack).
+  (def ast-deep? ((ast Jm)) -> bool
+    (ast-deep-work (list (cons ast 0))))
+
+  ;; Compiled execution plan for common JMESPath shapes (struct tag avoids Jm ADT guards on hot paths):
+  ;; 0=fallback(ev), 1=field1, 2=field2, 3=len-field, 4=sum-proj-field, 5=ext-proj-field, 6=sort-by-first-field,
+  ;; 7=filter-field, 8=len-filter, 9=contains-or-lit, 10=mhash-plan, 11=and-str-num-cmp.
+  ;; op1/op2 encode comparison op in low 4 bits; bit 4 (16) marks exact integer literal in i0/i1.
+  (struct JmPlan (tag i64) (flags i64) (op1 i64) (op2 i64) (i0 i64) (i1 i64) (f0 f64) (f1 f64)
+    (s0 str) (s1 str) (s2 str) (v0 jp/JVal) (ks (vec str)) (kids (vec JmPlan)) (ast Jm))
+
+  ;; Generic fallback plan delegating directly to eval-ast.
+  (def fb-plan ((ast Jm)) -> JmPlan
+    (make-jmplan 0 0 0 0 0 0 0.0 0.0 "" "" "" (jp/JNull) (vec) (vec) ast))
+
+  ;; Extracts a field name from JmField, or nil.
+  (def- field-name ((n Jm)) -> (? str)
+    (match n ((JmField s) s) (_ nil)))
+
+  ;; Extracts a safe 53-bit numeric literal from JmLit as (values ok is-int i64-val f64-val).
+  (def- safe-num-lit ((n Jm)) -> (values bool bool i64 f64)
+    (match n
+      ((JmLit v)
+       (match v
+         ((jp/JInt x) (if (and (fx>= x -9007199254740992) (fx<= x 9007199254740992)) (values t t x (f64 x)) (values nil nil 0 0.0)))
+         ((jp/JFloat x)
+          (if (f64= x x)
+            (if (and (f64> x -9007199254740992.0) (f64< x 9007199254740992.0) (f64= (f64 (f64->int x)) x))
+              (values t t (f64->int x) x)
+              (values t nil 0 x))
+            (values nil nil 0 0.0)))
+         (_ (values nil nil 0 0.0))))
+      (_ (values nil nil 0 0.0))))
+
+  ;; Matches (JmCmp op (JmField f) (JmLit safe-num)) returning (values ok op-packed field i64-val f64-val).
+  (def- match-num-cmp ((c Jm)) -> (values bool i64 str i64 f64)
+    (match c
+      ((JmCmp op l r)
+       (let ((f (field-name l)))
+         (if (null f)
+           (values nil 0 "" 0 0.0)
+           (bind ((ok bool) (isi bool) (iv i64) (fv f64)) (safe-num-lit r)
+             (values ok (if isi (fxor op 16) op) f iv fv)))))
+      (_ (values nil 0 "" 0 0.0))))
+
+  ;; Matches sort_by(JmField s0, &JmField s1)[0], returning (values ok s0 s1).
+  (def- match-sort-by-first ((n Jm)) -> (values bool str str)
+    (match n
+      ((JmSub l r)
+       (match r
+         ((JmIndex idx)
+          (if (not (fx= idx 0))
+            (values nil "" "")
+            (match l
+              ((JmCall fid args)
+               (if (and (fx= fid 18) (fx= (len args) 2))
+                 (let ((f0 (field-name (at args 0)))
+                       (r1 (ref-of (at args 1))))
+                   (if (or (null f0) (null r1))
+                     (values nil "" "")
+                     (let ((f1 (field-name r1)))
+                       (if (null f1) (values nil "" "") (values t f0 f1)))))
+                 (values nil "" "")))
+              (_ (values nil "" "")))))
+         (_ (values nil "" ""))))
+      (_ (values nil "" ""))))
+
+  ;; Compiles a filter node (JmFilter l r c) for length(l[?c]) when r is JmCurrent and c is 1 or 2 num cmps.
+  (def- try-len-filter-plan ((ast Jm) (l Jm) (r Jm) (c Jm) (compat bool)) -> JmPlan
+    (let ((f0 (field-name l)))
+      (if (or compat (null f0) (match r ((JmCurrent) nil) (_ t)))
+        (fb-plan ast)
+        (match c
+          ((JmAnd c1 c2)
+           (bind ((ok1 bool) (op1 i64) (s1 str) (i1 i64) (v1 f64)) (match-num-cmp c1)
+             (if (not ok1)
+               (fb-plan ast)
+               (bind ((ok2 bool) (op2 i64) (s2 str) (i2 i64) (v2 f64)) (match-num-cmp c2)
+                 (if (not ok2)
+                   (fb-plan ast)
+                   (make-jmplan 8 1 op1 op2 i1 i2 v1 v2 f0 s1 s2 (jp/JNull) (vec) (vec) ast))))))
+          (_
+           (bind ((ok1 bool) (op1 i64) (s1 str) (i1 i64) (v1 f64)) (match-num-cmp c)
+             (if (not ok1) (fb-plan ast) (make-jmplan 8 0 op1 0 i1 0 v1 0.0 f0 s1 "" (jp/JNull) (vec) (vec) ast))))))))
+
+  ;; Compiles JmCall nodes into specialized plans (length, sum/max/min over projection, contains(a || [], 's')).
+  (def- compile-call-plan ((ast Jm) (fid i64) (args (vec Jm)) (compat bool)) -> JmPlan
+    (cond
+      ((and (fx= fid 8) (fx= (len args) 1))
+       (let ((a0 (at args 0)))
+         (match a0
+           ((JmField s0) (make-jmplan 3 0 0 0 0 0 0.0 0.0 s0 "" "" (jp/JNull) (vec) (vec) ast))
+           ((JmFilter fl fr fc) (try-len-filter-plan ast fl fr fc compat))
+           (_ (fb-plan ast)))))
+      ((and (or (fx= fid 20) (fx= fid 10) (fx= fid 13)) (fx= (len args) 1))
+       (match (at args 0)
+         ((JmProj pl pr)
+           (let ((s0 (field-name pl))
+                 (s1 (field-name pr)))
+             (cond
+               ((or (null s0) (null s1)) (fb-plan ast))
+               ((fx= fid 20)
+                (make-jmplan 4 0 0 0 0 0 0.0 0.0 s0 s1 "" (jp/JNull) (vec) (vec) ast))
+               (t
+                (make-jmplan 5 (if (fx= fid 10) 1 0) 0 0 0 0 0.0 0.0 s0 s1 "" (jp/JNull) (vec) (vec) ast)))))
+         (_ (fb-plan ast))))
+      ((and (fx= fid 3) (fx= (len args) 2))
+       (match (at args 1)
+         ((JmLit (jp/JStr needle))
+          (match (at args 0)
+            ((JmOr l r)
+             (let ((s0 (field-name l)))
+               (if (null s0)
+                 (fb-plan ast)
+                 (match r
+                   ((JmLit (jp/JArr ys))
+                    (if (fx= (len ys) 0) (make-jmplan 9 1 0 0 0 0 0.0 0.0 s0 needle "" (jp/JNull) (vec) (vec) ast) (fb-plan ast)))
+                   (_ (fb-plan ast))))))
+            ((JmField s0) (make-jmplan 9 0 0 0 0 0 0.0 0.0 s0 needle "" (jp/JNull) (vec) (vec) ast))
+            (_ (fb-plan ast))))
+         (_ (fb-plan ast))))
+      (t (fb-plan ast))))
+
+  ;; Compiles multi-select hash value plans vs[i..n) (a nested hash is tag 0: no recursion) into dst; (values ok kids).
+  (def- compile-mhash-kids ((vs (vec Jm)) (i i64) (n i64) (compat bool) (dst (!vec JmPlan))) -> (values bool (vec JmPlan))
+    (if (fx>= i n)
+      (values t (let ((done dst)) done))
+      (let* ((p (match (at vs i) ((JmMHash _ _) (fb-plan (at vs i))) (_ (compile-plan (at vs i) compat))))
+             (tg (jmplan-tag p)))
+        (if (or (fx= tg 1) (fx= tg 2) (fx= tg 3))
+          (compile-mhash-kids vs (fx+ i 1) n compat (put dst i p))
+          (values nil (let ((done dst)) done))))))
+
+  ;; Compiles a JMESPath AST into a flat struct JmPlan (tag 0 falls back to general ev).
+  (def compile-plan ((ast Jm) (compat bool)) -> JmPlan
+    (match ast
+      ((JmField s0) (make-jmplan 1 0 0 0 0 0 0.0 0.0 s0 "" "" (jp/JNull) (vec) (vec) ast))
+      ((JmSub l r)
+       (let ((f0 (field-name l)) (f1 (field-name r)))
+         (cond
+           ((and (not (null f0)) (not (null f1))) (make-jmplan 2 0 0 0 0 0 0.0 0.0 f0 f1 "" (jp/JNull) (vec) (vec) ast))
+           ((not (null f1))
+            (bind ((ok bool) (s0 str) (s1 str)) (match-sort-by-first l)
+              (if ok (make-jmplan 6 1 0 0 0 0 0.0 0.0 s0 s1 f1 (jp/JNull) (vec) (vec) ast) (fb-plan ast))))
+           (t
+            (bind ((ok bool) (s0 str) (s1 str)) (match-sort-by-first ast)
+              (if ok (make-jmplan 6 0 0 0 0 0 0.0 0.0 s0 s1 "" (jp/JNull) (vec) (vec) ast) (fb-plan ast)))))))
+      ((JmCall fid args) (compile-call-plan ast fid args compat))
+      ((JmFilter l r c)
+       (let ((s0 (field-name l)) (s2 (field-name r)))
+         (if (or compat (null s0) (null s2))
+           (fb-plan ast)
+           (bind ((ok bool) (op1 i64) (s1 str) (i1 i64) (v1 f64)) (match-num-cmp c)
+             (if ok (make-jmplan 7 0 op1 0 i1 0 v1 0.0 s0 s1 s2 (jp/JNull) (vec) (vec) ast) (fb-plan ast))))))
+      ((JmPipe l r)
+       (match r
+         ((JmCall fid args)
+          (if (and (fx= fid 8) (fx= (len args) 1) (match (at args 0) ((JmCurrent) t) (_ nil)))
+            (match l
+              ((JmFilter fl fr fc) (try-len-filter-plan ast fl fr fc compat))
+              (_ (fb-plan ast)))
+            (fb-plan ast)))
+         (_ (fb-plan ast))))
+      ((JmMHash ks vs)
+       (let ((n (len ks)))
+         (if (fx= n 0)
+           (fb-plan ast)
+           (bind ((ok bool) (kids (vec JmPlan))) (compile-mhash-kids vs 0 n compat (vec-make n (fb-plan ast)))
+             (if ok (make-jmplan 10 0 0 0 0 0 0.0 0.0 "" "" "" (jp/JNull) ks kids ast) (fb-plan ast))))))
+      ((JmAnd l r)
+       (if compat
+         (fb-plan ast)
+         (match l
+           ((JmCmp op1 ll lr)
+            (let ((s0 (field-name ll)))
+              (if (or (not (fx= op1 0)) (null s0))
+                (fb-plan ast)
+                (match lr
+                  ((JmLit (jp/JStr lit))
+                   (bind ((ok2 bool) (op2 i64) (s2 str) (i2 i64) (v2 f64)) (match-num-cmp r)
+                     (if (and ok2 (fx>= (fxand op2 15) 2))
+                       (make-jmplan 11 0 0 op2 i2 0 v2 0.0 s0 lit s2 (jp/JNull) (vec) (vec) ast)
+                       (fb-plan ast))))
+                  (_ (fb-plan ast))))))
+           (_ (fb-plan ast)))))
+      (_ (fb-plan ast))))
+
+  ;; Compares two unboxed f64 values with op (0 ==, 1 !=, 2 <, 3 <=, 4 >, 5 >=) returning 1 or 0.
+  (def cmp-f64-op ((x f64) (op i64) (lim f64)) -> i64
+    (if (case op ((0) (f64= x lim)) ((1) (not (f64= x lim))) ((2) (f64< x lim))
+              ((3) (or (f64< x lim) (f64= x lim))) ((4) (f64> x lim))
+              (else (or (f64> x lim) (f64= x lim))))
+      1 0))
+
+  ;; Compares numeric JVal v against exact-int ilim (when op-p bit 4 set) or f64 bound from p (slot 0=f0, 1=f1).
+  ;; Keeps f64 values unboxed (zero heap allocation on JInt and JFloat comparisons).
+  (def cmp-val-num ((v (? jp/JVal)) (op-p i64) (ilim i64) (p JmPlan) (slot i64)) -> i64
+    (let ((op (fxand op-p 15)))
+      (if (null v)
+        (cond
+          ((fx= op 1) 1)
+          ((fx= op 0) 0)
+          (t -2))
+        (match v
+          ((jp/JInt x)
+            (cond
+              ((not (fx= (fxand op-p 16) 0))
+               (if (case op ((0) (fx= x ilim)) ((1) (not (fx= x ilim))) ((2) (fx< x ilim))
+                         ((3) (fx<= x ilim)) ((4) (fx> x ilim)) (else (fx>= x ilim)))
+                 1 0))
+              ((or (fx< x -9007199254740992) (fx> x 9007199254740992)) -1)
+              ((fx= slot 0) (cmp-f64-op (f64 x) op (jmplan-f0 p)))
+              (t (cmp-f64-op (f64 x) op (jmplan-f1 p)))))
+          ((jp/JFloat x)
+           (cond
+             ((not (f64= x x)) -1)
+             ((not (fx= (fxand op-p 16) 0)) (cmp-f64-op x op (f64 ilim)))
+             ((fx= slot 0) (cmp-f64-op x op (jmplan-f0 p)))
+             (t (cmp-f64-op x op (jmplan-f1 p)))))
+          ((jp/JBig _) -1)
+          ((jp/JArr _) (if (fx< op 2) -1 -2))
+          ((jp/JObj _) (if (fx< op 2) -1 -2))
+          (_
+            (cond
+              ((fx= op 1) 1)
+              ((fx= op 0) 0)
+              (t -2)))))))
+
+  ;; Fast safe numeric order of two JInt/JFloat values (-1/0/1, or 2 to bail on JBig/NaN/wide-int/non-num), zero f64 boxing.
+  (def fast-num-ord ((a jp/JVal) (b jp/JVal)) -> i64
+    (match a
+      ((jp/JInt x)
+       (match b
+         ((jp/JInt y) (cond ((fx< x y) -1) ((fx> x y) 1) (t 0)))
+         ((jp/JFloat y)
+          (if (and (fx>= x -9007199254740992) (fx<= x 9007199254740992) (f64= y y))
+            (let ((fx (f64 x))) (cond ((f64< fx y) -1) ((f64> fx y) 1) (t 0)))
+            2))
+         (_ 2)))
+      ((jp/JFloat x)
+       (match b
+         ((jp/JFloat y)
+          (if (and (f64= x x) (f64= y y))
+            (cond ((f64< x y) -1) ((f64> x y) 1) (t 0))
+            2))
+         ((jp/JInt y)
+          (if (and (fx>= y -9007199254740992) (fx<= y 9007199254740992) (f64= x x))
+            (let ((fy (f64 y))) (cond ((f64< x fy) -1) ((f64> x fy) 1) (t 0)))
+            2))
+         (_ 2)))
+      (_ 2)))
+
+
+  ;; Non-capturing map-fold predicate returning t iff every map value is a scalar (no JArr/JObj).
+  (def- vsize-flat-step ((ok bool) (_k str) (val jp/JVal)) -> bool
+    (and ok (match val ((jp/JArr _) nil) ((jp/JObj _) nil) (_ t))))
+
+  ;; Logical node count of v (shared subtrees counted per occurrence), stopping once it passes cap.
+  (def vsize ((v jp/JVal) (cap i64)) -> i64
+    (match v
+      ((jp/JArr xs) (if (fx= (len xs) 0) 1 (vsize-vec xs 0 (len xs) 1 cap)))
+      ((jp/JObj m)
+       (let ((sz (fx+ 1 (len m))))
+         (cond
+           ((fx= sz 1) 1)
+           ((fx> sz cap) sz)
+           ((map-fold vsize-flat-step t m) sz)
+           (t (vsize-loop (list v) 0 cap)))))
+      (_ 1)))
+
+  ;; Fast flat-array node counter: avoids work-list allocation when array elements are scalars.
+  (def- vsize-vec ((xs (vec jp/JVal)) (i i64) (n i64) (cnt i64) (cap i64)) -> i64
+    (cond
+      ((fx>= i n) cnt)
+      ((fx> cnt cap) cnt)
+      (t (let ((x (at xs i)))
+           (match x
+             ((jp/JArr _) (vsize-loop (push-vec xs i nil) cnt cap))
+             ((jp/JObj _) (vsize-loop (push-vec xs i nil) cnt cap))
+             (_ (vsize-vec xs (fx+ i 1) n (fx+ cnt 1) cap)))))))
+
+  ;; Counts nodes on the work stack.
+  (def- vsize-loop ((work (list jp/JVal)) (n i64) (cap i64)) -> i64
+    (cond
+      ((null work) n)
+      ((fx> n cap) n)
+      (t
+       (match (car work)
+         ((jp/JArr xs) (vsize-loop (push-vec xs 0 (cdr work)) (fx+ n 1) cap))
+         ((jp/JObj m) (vsize-loop (push-vals m (map-keys m) (cdr work)) (fx+ n 1) cap))
+         (_ (vsize-loop (cdr work) (fx+ n 1) cap))))))
+
+  ;; Pushes the elements of xs onto rest.
+  (def push-vec ((xs (vec jp/JVal)) (i i64) (rest (list jp/JVal))) -> (list jp/JVal)
+    (if (fx>= i (len xs)) rest (push-vec xs (fx+ i 1) (cons (at xs i) rest))))
+
+  ;; Pushes the member values of m onto rest.
+  (def- push-vals ((m (map str jp/JVal)) (ks (list str)) (rest (list jp/JVal))) -> (list jp/JVal)
+    (if (null ks) rest (push-vals m (cdr ks) (cons (get m (car ks)) rest))))
+
+
+
+
+  ;; Extracts the inner expression of a JmRef node, or nil.
+  (def ref-of ((n Jm)) -> (? Jm)
+    (match n ((JmRef e) e) (_ nil)))
+)

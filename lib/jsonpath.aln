@@ -585,14 +585,11 @@
           ((JStr s) (res/Ok s))
           (_ (res/Err (cat "member \"" name "\" must be a string")))))))
 
-  ;; Reads a string member that must also be a well-formed JSON Pointer.
+  ;; Reads a string member that must also be a well-formed JSON Pointer (zero token allocation).
   (def- member-ptr ((m (map str JVal)) (name str)) -> (res/Result str str)
     (match (member-str m name)
       ((res/Err e) (res/Err e))
-      ((res/Ok p)
-       (match (text/ptr-toks p)
-         ((res/Err e) (res/Err (cat "\"" name "\" pointer " e)))
-         ((res/Ok _) (res/Ok p))))))
+      ((res/Ok p) (match (text/ptr-valid? p) ((res/Err e) (res/Err (cat "\"" name "\" pointer " e))) ((res/Ok _) (res/Ok p))))))
 
   ;; Validates one operation object.
   (def- op-from-jval ((v JVal)) -> (res/Result JPatchOp str)
@@ -624,25 +621,21 @@
          ((res/Ok from) (res/Ok (if (equal name "move") (PMove from path) (PCopy from path))))))
       (t (res/Err (cat "unknown op " (text/qtok name))))))
 
-  ;; Encodes operations as an RFC 6902 patch document.
+  ;; Encodes operations as an RFC 6902 patch document in one affine vector pass (single map literal per op).
   (def jpatch-to-jval ((ops (list JPatchOp))) -> JVal
-    (JArr (apply vec (ops-to-list ops nil))))
+    (let ((n (length ops)))
+      (if (fx= n 0) (JArr (vec)) (JArr (ops-fill-vec ops 0 (vec-make n (JNull)))))))
 
-  ;; Encodes each operation object onto the reversed list acc.
-  (def- ops-to-list ((ops (list JPatchOp)) (acc (list JVal))) -> (list JVal)
-    (if (null ops)
-      (reverse acc)
-      (let* ((op (car ops))
-             (base (map "op" (JStr (op-name op)))))
-        (ops-to-list (cdr ops)
-                     (cons (JObj (match op
-                                   ((PAdd p v) (put (put base "path" (JStr p)) "value" v))
-                                   ((PRemove p) (put base "path" (JStr p)))
-                                   ((PReplace p v) (put (put base "path" (JStr p)) "value" v))
-                                   ((PMove f p) (put (put base "from" (JStr f)) "path" (JStr p)))
-                                   ((PCopy f p) (put (put base "from" (JStr f)) "path" (JStr p)))
-                                   ((PTest p v) (put (put base "path" (JStr p)) "value" v))))
-                           acc)))))
+  ;; Writes encoded operation objects directly into affine dst[i..).
+  (def- ops-fill-vec ((ops (list JPatchOp)) (i i64) (dst (!vec JVal))) -> (vec JVal)
+    (if (null ops) (let ((done dst)) done)
+      (ops-fill-vec (cdr ops) (fx+ i 1) (put dst i (JObj (match (car ops)
+        ((PAdd p v) (map "op" (JStr "add") "path" (JStr p) "value" v))
+        ((PRemove p) (map "op" (JStr "remove") "path" (JStr p)))
+        ((PReplace p v) (map "op" (JStr "replace") "path" (JStr p) "value" v))
+        ((PMove f p) (map "op" (JStr "move") "from" (JStr f) "path" (JStr p)))
+        ((PCopy f p) (map "op" (JStr "copy") "from" (JStr f) "path" (JStr p)))
+        ((PTest p v) (map "op" (JStr "test") "path" (JStr p) "value" v))))))))
 
   ;; Serializes operations as RFC 6902 patch text.
   (def jpatch-format ((ops (list JPatchOp))) -> (res/Result str str)
@@ -759,23 +752,29 @@
       ((res/Err e) (res/Err e))
       ((res/Ok r) (match (charge st (cdr r)) ((res/Err e) (res/Err e)) ((res/Ok s1) (res/Ok (cons (car r) s1)))))))
 
-  ;; Counts v (bounded, reusing cached sizes) and checks that d + its nesting fits max-depth; when grow, also charges its
-  ;; logical size to the node budget.
+  ;; Counts v (bounded, fast-pathing scalars and reusing cached container sizes) and checks depth/node/step budgets.
   (def- size-check ((v JVal) (d i64) (grow bool) (st PState)) -> (res/Result PState str)
-    (let* ((o (pstate-opts st))
-           (droom (fx- (jpatchopts-max-depth o) d))
+    (let* ((o (pstate-opts st)) (droom (fx- (jpatchopts-max-depth o) d))
            (room (if (and grow (fx< (pstate-nodes st) (pstate-steps st))) (pstate-nodes st) (pstate-steps st))))
-      (if (fx< droom 0)
-        (res/Err (cat "patch nests deeper than max-depth (" (str (jpatchopts-max-depth o)) ")"))
-        (bind ((size i64) (depth i64) (visited i64)) (count-val (list (cons v 0)) (pstate-cache st) 0 0 0 room droom)
-          (cond
-            ((fx< depth 0) (res/Err (cat "patch nests deeper than max-depth (" (str (jpatchopts-max-depth o)) ")")))
-            ((and (fx< size 0) grow (fx< (pstate-nodes st) (pstate-steps st)))
-             (res/Err (cat "patch inserts more than max-nodes (" (str (jpatchopts-max-nodes o)) ") nodes")))
-            ((fx< size 0) (res/Err (psteps-msg st)))
-            (t
-             (let ((cache (cons (make-sized v size depth) (take-sized (pstate-cache st) 15))))
-               (res/Ok (make-pstate o (if grow (fx- (pstate-nodes st) size) (pstate-nodes st)) (fx- (pstate-steps st) visited) cache)))))))))
+      (cond
+        ((fx< droom 0) (res/Err (cat "patch nests deeper than max-depth (" (str (jpatchopts-max-depth o)) ")")))
+        ((not (jval-container? v))
+         (cond
+           ((fx< room 1)
+            (if (and grow (fx< (pstate-nodes st) (pstate-steps st)))
+              (res/Err (cat "patch inserts more than max-nodes (" (str (jpatchopts-max-nodes o)) ") nodes"))
+              (res/Err (psteps-msg st))))
+           (t (res/Ok (make-pstate o (if grow (fx- (pstate-nodes st) 1) (pstate-nodes st)) (fx- (pstate-steps st) 1) (pstate-cache st))))))
+        (t
+         (bind ((size i64) (depth i64) (visited i64)) (count-val (list (cons v 0)) (pstate-cache st) 0 0 0 room droom)
+           (cond
+             ((fx< depth 0) (res/Err (cat "patch nests deeper than max-depth (" (str (jpatchopts-max-depth o)) ")")))
+             ((and (fx< size 0) grow (fx< (pstate-nodes st) (pstate-steps st)))
+              (res/Err (cat "patch inserts more than max-nodes (" (str (jpatchopts-max-nodes o)) ") nodes")))
+             ((fx< size 0) (res/Err (psteps-msg st)))
+             (t
+              (let ((cache (cons (make-sized v size depth) (take-sized (pstate-cache st) 15))))
+                (res/Ok (make-pstate o (if grow (fx- (pstate-nodes st) size) (pstate-nodes st)) (fx- (pstate-steps st) visited) cache))))))))))
 
   ;; The first k entries of a cache.
   (def- take-sized ((xs (list Sized)) (k i64)) -> (list Sized)
