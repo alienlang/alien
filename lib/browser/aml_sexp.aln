@@ -49,22 +49,22 @@
   (def- has-nul? ((s str) (_i i64) (_n i64)) -> bool
     (fx>= (bytes-find-byte s 0 0) 0))
 
-  ;; Skip whitespace and ';' line comments.
+  ;; Skip until byte after newline or EOF (O(1) stack with skip-ws-cmt under --wasm-no-tail-call).
+  (def- skip-to-eol ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) 10) (fx+ i 1))
+      (t (skip-to-eol s (fx+ i 1) n))))
+
+  ;; Skip whitespace and ';' line comments in one self-tail-recursive loop.
   (def- skip-ws-cmt ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
       (let ((b (byte s i)))
         (cond
           ((ws-byte? b) (skip-ws-cmt s (fx+ i 1) n))
-          ((fx= b 59) (skip-to-eol s (fx+ i 1) n))
+          ((fx= b 59) (skip-ws-cmt s (skip-to-eol s (fx+ i 1) n) n))
           (t i)))))
-
-  ;; Skip until newline or EOF.
-  (def- skip-to-eol ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((fx= (byte s i) 10) (skip-ws-cmt s (fx+ i 1) n))
-      (t (skip-to-eol s (fx+ i 1) n))))
 
   ;; Decode a hex digit byte into 0..15, or -1 if invalid.
   (def- hex-val ((b i64)) -> i64
@@ -139,22 +139,23 @@
   ;; Fast zero-strbuf string literal reader: O(n) worst-case even with a trailing backslash in a comment!
   (def- read-str-fast ((s str) (i i64) (n i64) (max-len i64) (no-bs? bool)) -> (res/Result StrStep str)
     (let ((q (bytes-find-byte s i 34)))
-      (if (fx< q 0)
-        (res/Err "ERR_SYNTAX: unterminated string literal")
-        (if no-bs?
-          (if (fx> (fx- q i) max-len)
-            (res/Err "ERR_LIMIT: string literal exceeds limit")
-            (res/Ok (make-strstep (sub s i q) (fx+ q 1))))
-          (let ((bs (find-byte-bounded s i q 92)))
-            (if (fx< bs 0)
-              (if (fx> (fx- q i) max-len)
-                (res/Err "ERR_LIMIT: string literal exceeds limit")
-                (res/Ok (make-strstep (sub s i q) (fx+ q 1))))
-              (let ((pre (fx- bs i)))
-                (if (fx> pre max-len)
-                  (res/Err "ERR_LIMIT: string literal exceeds limit")
-                  (let (((sb0 !strbuf) (if (fx> pre 0) (strbuf-push-str! (strbuf-new (fx+ pre 32)) (sub s i bs)) (strbuf-new 32))))
-                    (read-str-loop s bs n sb0 pre max-len))))))))))
+      (cond
+        ((fx< q 0) (res/Err "ERR_SYNTAX: unterminated string literal"))
+        (no-bs?
+         (if (fx> (fx- q i) max-len)
+           (res/Err "ERR_LIMIT: string literal exceeds limit")
+           (res/Ok (make-strstep (sub s i q) (fx+ q 1)))))
+        (t
+         (let ((bs (find-byte-bounded s i q 92)))
+           (if (fx< bs 0)
+             (if (fx> (fx- q i) max-len)
+               (res/Err "ERR_LIMIT: string literal exceeds limit")
+               (res/Ok (make-strstep (sub s i q) (fx+ q 1))))
+             (let ((pre (fx- bs i)))
+               (if (fx> pre max-len)
+                 (res/Err "ERR_LIMIT: string literal exceeds limit")
+                 (let (((sb0 !strbuf) (if (fx> pre 0) (strbuf-push-str! (strbuf-new (fx+ pre 32)) (sub s i bs)) (strbuf-new 32))))
+                   (read-str-loop s bs n sb0 pre max-len))))))))))
 
   ;; Scan end index of an unquoted atom.
   (def- scan-atom-end ((s str) (i i64) (n i64)) -> i64
