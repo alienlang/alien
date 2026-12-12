@@ -1287,7 +1287,7 @@ fun xaBeWasmEmitCall(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: Any
                     )
                 }
                 else -> {
-                    xaBeWasmRecv(ds, nth(2L, cr), xaBeWasmInfoNres(info), fx, nth(0L, cr))
+                    xaBeWasmRecv(ds, nth(2L, cr), null, fx, nth(0L, cr))
                 }
             }
         }
