@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 167 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -665,7 +665,325 @@ def xa_be_x64_dss_filter(xs, gc_floor, safe_slot_min, used_m, acc):
         else:
             return xa_be_x64_dss_filter(tail(xs), gc_floor, safe_slot_min, used_m, cons(ins, acc))
 
-# Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`) with zero reads.
+# Collect `nhr` `r12`/`r13` pinned save slots from op `20` (`push-i 0x5A5A5A..`) so intra-block DSE never drops them.
+# local
+def xa_be_x64_dss_pin_scan(xs, pin_m):
+    if (xs is None):
+        return pin_m
+    else:
+        ins = head(xs)
+        return xa_be_x64_dss_pin_scan(tail(xs), (xa_be_x64_dss_nhr_mark(nth(1, ins), pin_m) if al_num_eq(head(ins), 20) else pin_m))
+
+# Remove slots in `[off .. off + n - 8]` from `dead-m` (an intervening load of any slot in the span keeps earlier stores live).
+# local
+def xa_be_x64_dss_del_span(off, n, dead_m):
+    if (n <= 0):
+        return dead_m
+    else:
+        return xa_be_x64_dss_del_span(al_wrap((off + 8)), al_wrap((n - 8)), (map_del(dead_m, off) if (off in dead_m) else dead_m))
+
+# Backward straight-line intra-block DSE over safe non-GC spill slots `[safe-slot-min, gc-floor)` (caller already
+# verified via `xa-be-x64-dss-scan-ex` != `'bail` that no `rbp` address escapes or unaligned negative-rbp access exists).
+# Resets `dead-m` at every control-flow/call/trap/div boundary and excludes `pin-m` (`nhr` trap-reload slots).
+# local
+def xa_be_x64_dss_intra_rev(rxs, gc_floor, safe_slot_min, pin_m, dead_m, acc, chg):
+    if (rxs is None):
+        return cons(acc, chg)
+    else:
+        ins = head(rxs)
+        op = head(ins)
+        rest = tail(rxs)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 142):
+            if al_num_eq(nth(1, ins), 5):
+                off = nth(2, ins)
+                if ((off < gc_floor) and (off >= safe_slot_min) and (not (off in pin_m))):
+                    if (off in dead_m):
+                        return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, dead_m, acc, True)
+                    else:
+                        return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, map_put(dead_m, off, True), cons(ins, acc), chg)
+                else:
+                    return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, dead_m, cons(ins, acc), chg)
+            else:
+                return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, dead_m, cons(ins, acc), chg)
+        elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 114):
+            d1 = (
+                map_del(dead_m, nth(3, ins))
+                if (al_num_eq(nth(2, ins), 5) and (nth(3, ins) in dead_m))
+                else dead_m
+            )
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+        elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 171):
+            d1 = (xa_be_x64_dss_del_span(nth(3, ins), 16, dead_m) if al_num_eq(nth(2, ins), 5) else dead_m)
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+        elif al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 127):
+            d1 = (xa_be_x64_dss_del_span(nth(3, ins), 32, dead_m) if al_num_eq(nth(2, ins), 5) else dead_m)
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+        elif al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 151):
+            d1 = (xa_be_x64_dss_del_span(nth(2, ins), 16, dead_m) if al_num_eq(nth(1, ins), 5) else dead_m)
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+        elif al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128):
+            d1 = (xa_be_x64_dss_del_span(nth(2, ins), 32, dead_m) if al_num_eq(nth(1, ins), 5) else dead_m)
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+        elif al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 115):
+            d1 = (
+                map_del(dead_m, nth(2, ins))
+                if (al_num_eq(nth(1, ins), 5) and (nth(2, ins) in dead_m))
+                else dead_m
+            )
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
+        elif al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 238):
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (dead_m if al_num_eq(al_len(dead_m), 0) else {}), cons(ins, acc), chg)
+        else:
+            return xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, dead_m, cons(ins, acc), chg)
+
+# Assigns bit indices `0..k-1` (`k <= 58`, strictly within signed 61-bit fixnum) to all safe, non-pinned, read spill slots.
+# local
+def xa_be_x64_dss_slot_bits(ks, gc_floor, safe_slot_min, pin_m, idx, m):
+    if (ks is None):
+        return cons(idx, m)
+    elif (idx >= 58):
+        return cons(-1, m)
+    else:
+        off = head(ks)
+        if ((off < gc_floor) and (off >= safe_slot_min) and (not (off in pin_m))):
+            return xa_be_x64_dss_slot_bits(tail(ks), gc_floor, safe_slot_min, pin_m, al_wrap((idx + 1)), map_put(m, off, idx))
+        else:
+            return xa_be_x64_dss_slot_bits(tail(ks), gc_floor, safe_slot_min, pin_m, idx, m)
+
+# Bitmask of tracked slots in `sm` overlapping `[off .. off + n - 8]`.
+# local
+def xa_be_x64_dss_span_mask(off, n, sm, acc: int) -> int:
+    if (n <= 0):
+        return acc
+    else:
+        b = sm.get(off)
+        return xa_be_x64_dss_span_mask(al_wrap((off + 8)), al_wrap((n - 8)), sm, (acc if (b is None) else (acc | al_wrap((1 << (b & 63))))))
+
+# Bitmask of tracked spill slots READ by instruction `ins` (0 for non-rbp/non-read ops, -1 for `op 60` indirect jmp).
+# local
+def xa_be_x64_dss_ins_read_mask(ins, sm) -> int:
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 114):
+        if al_num_eq(nth(2, ins), 5):
+            b = sm.get(nth(3, ins))
+            if (b is None):
+                return 0
+            else:
+                return al_wrap((1 << (b & 63)))
+        else:
+            return 0
+    elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 171):
+        if al_num_eq(nth(2, ins), 5):
+            return xa_be_x64_dss_span_mask(nth(3, ins), 16, sm, 0)
+        else:
+            return 0
+    elif al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 127):
+        if al_num_eq(nth(2, ins), 5):
+            return xa_be_x64_dss_span_mask(nth(3, ins), 32, sm, 0)
+        else:
+            return 0
+    elif al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 151):
+        if al_num_eq(nth(1, ins), 5):
+            return xa_be_x64_dss_span_mask(nth(2, ins), 16, sm, 0)
+        else:
+            return 0
+    elif al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128):
+        if al_num_eq(nth(1, ins), 5):
+            return xa_be_x64_dss_span_mask(nth(2, ins), 32, sm, 0)
+        else:
+            return 0
+    elif al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 115):
+        if al_num_eq(nth(1, ins), 5):
+            b = sm.get(nth(2, ins))
+            if (b is None):
+                return 0
+            else:
+                return al_wrap((1 << (b & 63)))
+        else:
+            return 0
+    elif al_equal(__xar_case_k, 60):
+        return -1
+    else:
+        return 0
+
+# Tracked spill-slot bit WRITTEN (killed) by `(3|142 5 off ...)`, or -1.
+# local
+def xa_be_x64_dss_ins_kill_bit(ins, sm) -> int:
+    op = head(ins)
+    if ((al_num_eq(op, 3) or al_num_eq(op, 142)) and al_num_eq(nth(1, ins), 5)):
+        b = sm.get(nth(2, ins))
+        if (b is None):
+            return -1
+        else:
+            return b
+    else:
+        return -1
+
+# Split flat MIR `xs` into basic blocks `(vec rev-insts succ-lbls fall-p)` and map `lbl -> bid`.
+# local
+def xa_be_x64_dss_split(xs, bid: int, cur_rev, lbl_m, blks):
+    if (xs is None):
+        blks1 = (blks if (cur_rev is None) else cons([cur_rev, None, None], blks))
+        return cons(xa_air_list_to_vec(reverse(blks1)), lbl_m)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if al_num_eq(op, 0):
+            blks1 = (blks if (cur_rev is None) else cons([cur_rev, None, True], blks))
+            nbid = (bid if (cur_rev is None) else al_wrap((bid + 1)))
+            return xa_be_x64_dss_split(r1, nbid, [ins], map_put(lbl_m, nth(1, ins), nbid), blks1)
+        elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
+            return xa_be_x64_dss_split(r1, al_wrap((bid + 1)), None, lbl_m, cons([cons(ins, cur_rev), [nth(2, ins)], True], blks))
+        elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
+            return xa_be_x64_dss_split(r1, al_wrap((bid + 1)), None, lbl_m, cons([cons(ins, cur_rev), [nth(1, ins)], None], blks))
+        elif (al_num_eq(op, 21) or al_num_eq(op, 60)):
+            return xa_be_x64_dss_split(r1, al_wrap((bid + 1)), None, lbl_m, cons([cons(ins, cur_rev), None, None], blks))
+        else:
+            return xa_be_x64_dss_split(r1, bid, cons(ins, cur_rev), lbl_m, blks)
+
+# Summarize reversed block instructions into `(cons use-mask kill-mask)` (`all-m` on indirect jmp `op 60`).
+# local
+def xa_be_x64_dss_blk_uk(rins, sm, all_m: int, u: int, k: int):
+    if (rins is None):
+        return cons(u, k)
+    else:
+        ins = head(rins)
+        rm = xa_be_x64_dss_ins_read_mask(ins, sm)
+        kb = xa_be_x64_dss_ins_kill_bit(ins, sm)
+        if (rm < 0):
+            return xa_be_x64_dss_blk_uk(tail(rins), sm, all_m, all_m, 0)
+        elif (kb >= 0):
+            bm = al_wrap((1 << (kb & 63)))
+            return xa_be_x64_dss_blk_uk(tail(rins), sm, all_m, (u & (all_m ^ bm)), (k | bm))
+        elif (not al_num_eq(rm, 0)):
+            return xa_be_x64_dss_blk_uk(tail(rins), sm, all_m, (u | rm), (k & (all_m ^ rm)))
+        else:
+            return xa_be_x64_dss_blk_uk(tail(rins), sm, all_m, u, k)
+
+# Compute block summary vector `#(use kill succ-bids)` for every block `0..nb-1`.
+# local
+def xa_be_x64_dss_prep(blks: list[Any], b: int, nb: int, lbl_m, sm, all_m: int, acc):
+    if (b >= nb):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        bk = al_vec_ref(blks, b)
+        uk = xa_be_x64_dss_blk_uk(bk[0], sm, all_m, 0, 0)
+        sb0 = ([al_wrap((b + 1))] if (al_truthy(bk[2]) and (al_wrap((b + 1)) < nb)) else None)
+        sbs = xa_be_x64_dss_map_succs(bk[1], lbl_m, sb0)
+        return xa_be_x64_dss_prep(blks, al_wrap((b + 1)), nb, lbl_m, sm, all_m, cons([head(uk), tail(uk), sbs], acc))
+
+# local
+def xa_be_x64_dss_map_succs(lbls, lbl_m, acc):
+    if (lbls is None):
+        return acc
+    else:
+        id = lbl_m.get(head(lbls))
+        return xa_be_x64_dss_map_succs(tail(lbls), lbl_m, (acc if (id is None) else cons(id, acc)))
+
+# Union live-in masks of successor block ids `sbs`.
+# local
+def xa_be_x64_dss_succ_live(sbs, lin, acc: int) -> int:
+    if (sbs is None):
+        return acc
+    else:
+        return xa_be_x64_dss_succ_live(tail(sbs), lin, (acc | al_vec_ref(lin, head(sbs))))
+
+# One backward liveness sweep over `nb-1..0`; returns `(cons lin chg)`.
+# local
+def xa_be_x64_dss_fp_sweep(sum_2: list[Any], b: int, all_m: int, lin, chg):
+    if (b < 0):
+        return cons(lin, chg)
+    else:
+        sb = al_vec_ref(sum_2, b)
+        lo = xa_be_x64_dss_succ_live(sb[2], lin, 0)
+        nv = (sb[0] | (lo & (all_m ^ sb[1])))
+        ov = al_vec_ref(lin, b)
+        if al_num_eq(nv, ov):
+            return xa_be_x64_dss_fp_sweep(sum_2, al_wrap((b - 1)), all_m, lin, chg)
+        else:
+            return xa_be_x64_dss_fp_sweep(sum_2, al_wrap((b - 1)), all_m, i64_vec_set(lin, b, nv), True)
+
+# Fail closed (`nil`) if backward liveness has not converged within `rounds` iterations.
+# local
+def xa_be_x64_dss_fp(sum_2: list[Any], nb: int, all_m: int, rounds: int, lin):
+    if (rounds <= 0):
+        return None
+    else:
+        r = xa_be_x64_dss_fp_sweep(sum_2, al_wrap((nb - 1)), all_m, lin, None)
+        if al_truthy(tail(r)):
+            return xa_be_x64_dss_fp(sum_2, nb, all_m, al_wrap((rounds - 1)), head(r))
+        else:
+            return head(r)
+
+# Filter one block backward using exact `live` bitmask; returns `(cons fwd-insts chg)`.
+# local
+def xa_be_x64_dss_filt_blk(rins, sm, all_m: int, live: int, acc, chg):
+    if (rins is None):
+        return cons(acc, chg)
+    else:
+        ins = head(rins)
+        rm = xa_be_x64_dss_ins_read_mask(ins, sm)
+        kb = xa_be_x64_dss_ins_kill_bit(ins, sm)
+        if (rm < 0):
+            return xa_be_x64_dss_filt_blk(tail(rins), sm, all_m, all_m, cons(ins, acc), chg)
+        elif (kb >= 0):
+            bm = al_wrap((1 << (kb & 63)))
+            if al_num_eq((live & bm), 0):
+                return xa_be_x64_dss_filt_blk(tail(rins), sm, all_m, live, acc, True)
+            else:
+                return xa_be_x64_dss_filt_blk(tail(rins), sm, all_m, (live & (all_m ^ bm)), cons(ins, acc), chg)
+        elif (not al_num_eq(rm, 0)):
+            return xa_be_x64_dss_filt_blk(tail(rins), sm, all_m, (live | rm), cons(ins, acc), chg)
+        else:
+            return xa_be_x64_dss_filt_blk(tail(rins), sm, all_m, live, cons(ins, acc), chg)
+
+# local
+def xa_be_x64_dss_rebuild(blks: list[Any], sum_2: list[Any], b: int, sm, all_m: int, lin, acc, chg):
+    if (b < 0):
+        return cons(acc, chg)
+    else:
+        lo = xa_be_x64_dss_succ_live((al_vec_ref(sum_2, b))[2], lin, 0)
+        r = xa_be_x64_dss_filt_blk((al_vec_ref(blks, b))[0], sm, all_m, lo, acc, chg)
+        return xa_be_x64_dss_rebuild(blks, sum_2, al_wrap((b - 1)), sm, all_m, lin, head(r), tail(r))
+
+# Run cross-block backward spill-slot DSE when <= 60 tracked slots exist, else fall back to intra-block DSE.
+# local
+def xa_be_x64_dss_cfg(ir, gc_floor, safe_slot_min, used_m, pin_m):
+    sb = xa_be_x64_dss_slot_bits(map_keys(used_m), gc_floor, safe_slot_min, pin_m, 0, {})
+    k = head(sb)
+    sm = tail(sb)
+    if (k <= 0):
+        r = xa_be_x64_dss_intra_rev(reverse(ir), gc_floor, safe_slot_min, pin_m, {}, None, None)
+        if al_truthy(tail(r)):
+            return head(r)
+        else:
+            return ir
+    else:
+        all_m = al_wrap((al_wrap((1 << (k & 63))) - 1))
+        sp = xa_be_x64_dss_split(ir, 0, None, {}, None)
+        blks = head(sp)
+        lbl_m = tail(sp)
+        nb = al_len(blks)
+        sum_2 = xa_be_x64_dss_prep(blks, 0, nb, lbl_m, sm, all_m, None)
+        lin = xa_be_x64_dss_fp(sum_2, nb, all_m, 32, ([0] * nb))
+        if (lin is None):
+            r = xa_be_x64_dss_intra_rev(reverse(ir), gc_floor, safe_slot_min, pin_m, {}, None, None)
+            if al_truthy(tail(r)):
+                return head(r)
+            else:
+                return ir
+        else:
+            res = xa_be_x64_dss_rebuild(blks, sum_2, al_wrap((nb - 1)), sm, all_m, lin, None, None)
+            if al_truthy(tail(res)):
+                return head(res)
+            else:
+                return ir
+
+# Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
+# globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 60 spill slots).
 def xa_be_x64_dead_slot_stores(ir, fr, safe_slot_min, has_fp_get_p):
     gc_floor = (
         al_wrap((-8 - al_wrap((8 * xa_be_x64_fr_n_tot(fr)))))
@@ -679,11 +997,16 @@ def xa_be_x64_dead_slot_stores(ir, fr, safe_slot_min, has_fp_get_p):
         return ir
     else:
         used_m = xa_be_x64_dss_scan_ex(ir, gc_floor, safe_slot_min, {})
-        if (al_eq(used_m, sym("bail")) or
-            (not al_truthy(xa_be_x64_dss_any_dead_p(ir, gc_floor, safe_slot_min, used_m)))):
+        if al_eq(used_m, sym("bail")):
             return ir
         else:
-            return xa_be_x64_dss_filter(ir, gc_floor, safe_slot_min, used_m, None)
+            ir1 = (
+                xa_be_x64_dss_filter(ir, gc_floor, safe_slot_min, used_m, None)
+                if al_truthy(xa_be_x64_dss_any_dead_p(ir, gc_floor, safe_slot_min, used_m))
+                else ir
+            )
+            pin_m = xa_be_x64_dss_pin_scan(ir1, {})
+            return xa_be_x64_dss_cfg(ir1, gc_floor, safe_slot_min, used_m, pin_m)
 
 # True when some store of `xs` is one `xa-be-x64-dss-filter` drops (so a function without any keeps its list).
 def xa_be_x64_dss_any_dead_p(xs, gc_floor, safe_slot_min, used_m):

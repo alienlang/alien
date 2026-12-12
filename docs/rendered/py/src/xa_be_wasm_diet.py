@@ -255,6 +255,15 @@ def xa_be_wasm_diet_gc_hooks(uses_syms, rt_set, compact_p):
         ],
         [
             sym("routine"),
+            "rt_w1s_pfree_large_alloc",
+            [[sym("sz"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("tailcall"), "rt_alloc", sym("sz")]
+        ],
+        [
+            sym("routine"),
             "rt_w1s_ring_leave",
             [[sym("os"), sym("i64")], [sym("oe"), sym("i64")]],
             sym("->"),

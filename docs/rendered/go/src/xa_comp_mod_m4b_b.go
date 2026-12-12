@@ -3550,13 +3550,22 @@ func xaAirPwfPtwTagCparams(ps any, idx any, orig any, cam any, acc any, chg any)
 // Apply sound whole-module constant-fixnum entry facts to non-escaping `mod-local` AIR-H functions in `pfns`
 // BEFORE H-to-L + Loop BCE so `xa-air-opt-loop-b0-lp` folds `lv_b0` to `(imm-i (* k 8))` on the first pass.
 // When block 0 is a loop header, prepends `ptwc_pre0` materializing `(h.const (i k))` so backedges stay un-narrowed.
-func xaAirPwfPtwApplyCargs(fns any, esc any, cam any, acc any) any {
+func xaAirPwfPtwApplyCargs(fns any, esc any, cam any, wtbl any, acc any) any {
 	if (fns == nil) {
 		return reverse(acc)
 	} else {
 		fn := alHead(fns)
 		nm := xaAirFnName(fn)
-		blks := func() any { if (!(alHas(esc, nm))) { return xaAirFnBlocks(fn) }; return nil }()
+		wpPin := alAnd(
+			(!(wtbl == nil)),
+			func() any {
+				return func() any {
+					we := xaSbGetVal(nm, wtbl)
+					return ((!(we == nil)) && stringp(alVecRef(we, 1)))
+				}()
+			},
+		)
+		blks := func() any { if (alHas(esc, nm) || alTruthy(wpPin)) { return nil }; return xaAirFnBlocks(fn) }()
 		nb := func() any { if vecp(blks) { return alLen(blks) }; return 0 }()
 		ok := alAnd(
 			(nb >= 1),
@@ -3576,14 +3585,14 @@ func xaAirPwfPtwApplyCargs(fns any, esc any, cam any, acc any) any {
 			},
 		)
 		if (!alTruthy(ok)) {
-			return xaAirPwfPtwApplyCargs(alTail(fns), esc, cam, alCons(fn, acc))
+			return xaAirPwfPtwApplyCargs(alTail(fns), esc, cam, wtbl, alCons(fn, acc))
 		} else {
 			b0 := alVecRef(blks, 0)
 			b0n := xaAirBlkName(b0)
 			if (!(alTruthy(xaAirPwfPtwB0ReenteredP(blks, 0, nb, b0n)))) {
 				pr := xaAirPwfPtwTagCparams(xaAirBlkParams(b0), 0, nm, cam, nil, nil)
 				if (!alTruthy(alTail(pr))) {
-					return xaAirPwfPtwApplyCargs(alTail(fns), esc, cam, alCons(fn, acc))
+					return xaAirPwfPtwApplyCargs(alTail(fns), esc, cam, wtbl, alCons(fn, acc))
 				} else {
 					nb0 := xaAirMkBlk(
 						xaAirBlkId(b0),
@@ -3606,12 +3615,12 @@ func xaAirPwfPtwApplyCargs(fns any, esc any, cam any, acc any) any {
 						map[any]any{},
 						xaAirFnAttrs(fn),
 					)
-					return xaAirPwfPtwApplyCargs(alTail(fns), esc, cam, alCons(xaAirOptRebuildFn(fn1, nblks), acc))
+					return xaAirPwfPtwApplyCargs(alTail(fns), esc, cam, wtbl, alCons(xaAirOptRebuildFn(fn1, nblks), acc))
 				}
 			} else {
 				cp := xaAirPwfPtwCpreBuild(xaAirBlkParams(b0), 0, nm, cam, nil, nil, nil, nil)
 				if (!(alTruthy(nth(3, cp)))) {
-					return xaAirPwfPtwApplyCargs(alTail(fns), esc, cam, alCons(fn, acc))
+					return xaAirPwfPtwApplyCargs(alTail(fns), esc, cam, wtbl, alCons(fn, acc))
 				} else {
 					pre := xaAirMkBlk(
 						0,
@@ -3634,7 +3643,7 @@ func xaAirPwfPtwApplyCargs(fns any, esc any, cam any, acc any) any {
 						map[any]any{},
 						xaAirFnAttrs(fn),
 					)
-					return xaAirPwfPtwApplyCargs(alTail(fns), esc, cam, alCons(xaAirOptRebuildFn(fn1, nblks), acc))
+					return xaAirPwfPtwApplyCargs(alTail(fns), esc, cam, wtbl, alCons(xaAirOptRebuildFn(fn1, nblks), acc))
 				}
 			}
 		}
@@ -3802,7 +3811,7 @@ func xaAirPwfPtwParPrep(hfuncs any, dataKinds any, modData any, flm0 any) any {
 		} else {
 			pt := xaAirPwfPtwPart(hfuncs, sel, nil, nil)
 			ca := xaAirPwfPtwScanCargs(hfuncs, map[any]any{}, map[any]any{})
-			pfns := xaAirPwfPtwApplyCargs(alHead(pt), alHead(ca), alTail(ca), nil)
+			pfns := xaAirPwfPtwApplyCargs(alHead(pt), alHead(ca), alTail(ca), xaAirWproofTbl(dataKinds), nil)
 			tg := xaAirOptParTagAll(pfns, 0, nil, 0)
 			pre := func() any {
 				if ((nth(1, tg) < 16) || (nth(2, tg) < 200)) {

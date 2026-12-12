@@ -81,6 +81,65 @@
          (r/err-p (d/sat-dlx-count 1 1 bin p))
          (equal (d/sat-dlx-enumerate 1 1 bin 1 p) (r/Ok (list (i32-vec-make 1 0)))))))
 
+;; Builds a vector of k unit clauses on variables 1..k with alternating sign when neg is true.
+(def- unit-softs ((dst (!vec i64-vec)) (i i64) (k i64) (n i64) (neg bool)) -> (vec i64-vec)
+  (if (fx= i k) dst
+    (let* ((v (fx+ 1 (fxmod i n))) (lit (if (and neg (fx= (fxand i 1) 1)) (fx- 0 v) v)))
+      (unit-softs (put dst i (i64-vec-make 1 lit)) (fx+ i 1) k n neg))))
+
+;; Builds positive weights 1..k (1 + (i % 7)) for MaxSAT boundary tests.
+(def- unit-weights ((dst !i64-vec) (i i64) (k i64)) -> i64-vec
+  (if (fx= i k) dst (unit-weights (put dst i (fx+ 1 (fxmod i 7))) (fx+ i 1) k)))
+
+;; Packs a list of signed integer lists into a statically typed (vec i64-vec).
+(def- pack-i64-rows ((dst (!vec i64-vec)) (xs (list (list i64))) (i i64)) -> (vec i64-vec)
+  (if (null xs) dst (pack-i64-rows (put dst i (i64-vec-from-list (car xs))) (cdr xs) (fx+ i 1))))
+
+;; Exercises bitmask boundary (s = 59), HAMT fallback (s = 64 > 59), zero-copy assumption batch/core,
+;; and p16 DLX secondary/width-1/empty-primary count parity.
+(def- regression-paths? ((p s/SatLimits)) -> bool
+  (let* ((hard (vec (i64-vec-from-list '(-1 -2)) (i64-vec-from-list '(1 2))))
+         (soft59 (unit-softs (vec-make 59 (i64-vec-make 0 0)) 0 59 4 t))
+         (w59 (unit-weights (i64-vec-make 59 0) 0 59))
+         (soft64 (unit-softs (vec-make 64 (i64-vec-make 0 0)) 0 64 4 t))
+         (w64 (unit-weights (i64-vec-make 64 0) 0 64))
+         (ok59 (match (m/sat-maxsat-solve 4 hard soft59 w59 p)
+                 ((r/Ok a) (and (eq (car a) 'optimal) (m/sat-verify-maxsat 4 hard soft59 w59 (cdr (cdr a)) (car (cdr a)) p)))
+                 (_ nil)))
+         (ok64 (match (m/sat-maxsat-solve 4 hard soft64 w64 p)
+                 ((r/Ok a) (and (eq (car a) 'optimal) (m/sat-verify-maxsat 4 hard soft64 w64 (cdr (cdr a)) (car (cdr a)) p)))
+                 (_ nil)))
+         (slv (r/ok-val (s/sat-prepare 4 (pack-i64-rows (vec-make 4 (i64-vec-make 0 0)) '((1 2) (-1 -2) (2 3) (-2 -3)) 0) p)))
+         (qs (pack-i64-rows (vec-make 5 (i64-vec-make 0 0)) '(() (1 2) (1 -2) (-1 2 3) (1 -3)) 0))
+         (ok-batch (match (s/sat-solve-assumptions-batch slv qs)
+                     ((r/Ok xs)
+                      (and (fx= (length xs) 5)
+                           (match (nth 0 xs) ((s/CdclSat _) t) (_ nil))
+                           (match (nth 1 xs) ((s/CdclUnsat _) t) (_ nil))
+                           (match (nth 2 xs) ((s/CdclSat _) t) (_ nil))
+                           (match (nth 3 xs) ((s/CdclUnsat _) t) (_ nil))
+                           (match (nth 4 xs) ((s/CdclUnsat _) t) (_ nil))))
+                     (_ nil)))
+         (ok-core (match (s/sat-assumption-core slv (i64-vec-from-list '(1 2 4)))
+                    ((r/Ok c) (equal c '(1 2)))
+                    (_ nil)))
+         (dlx-m (pack-i64-rows (vec-make 4 (i64-vec-make 0 0)) '((0) (1 3) (2 3) (1 2)) 0))
+         (ok-dlx (and (equal (d/sat-dlx-count 3 4 dlx-m p) (r/Ok 1))
+                      (equal (d/sat-dlx-count 3 4 (vec (i64-vec-from-list '(0 1))) p) (r/Ok 0)))))
+    (and ok59 ok64 ok-batch ok-core ok-dlx)))
+
+;; Rows (0) .. (k-1) plus one two-column row (k k+1), all primary: exactly one cover.
+(def- wide-rows ((dst (!vec i64-vec)) (i i64) (k i64)) -> (vec i64-vec)
+  (if (fx= i k) (put dst i (i64-vec-from-list (list k (fx+ k 1)))) (wide-rows (put dst i (i64-vec-make 1 i)) (fx+ i 1) k)))
+
+;; Pins the p16 empty-primary counter when a later sibling column empties (exact counts 2 and 2), and the
+;; 13-bit sibling column field above header offset 4096 (1030 columns, exactly one cover).
+(def- dlx-pins? ((p s/SatLimits)) -> bool
+  (and (equal (d/sat-dlx-count 4 5 (pack-i64-rows (vec-make 4 (i64-vec-make 0 0)) '((3) (3 2 1) (0) (0)) 0) p) (r/Ok 2))
+       (equal (d/sat-dlx-count 4 4 (pack-i64-rows (vec-make 4 (i64-vec-make 0 0)) '((0 1 2 3) (0 2) (2 1) (3 1)) 0) p)
+              (r/Ok 2))
+       (equal (d/sat-dlx-count 1030 1030 (wide-rows (vec-make 1029 (i64-vec-make 0 0)) 0 1028) p) (r/Ok 1))))
+
 ;; Runs at -O2 and with a 64 KiB nursery; only a complete success emits the gate marker.
 (def main () -> str
   (let* ((p (s/sat-default-limits)) (base (vec (i64-vec-make 1 1)))
@@ -88,5 +147,5 @@
     (match solver
       ((r/Ok template)
        (let ((count (trials 0 p template)))
-         (cat (str count) (if (and (fx= count 51200) (budgets?) (reject-reader-certificates? p)) " ALL_TESTS_PASSED" " FAIL"))))
+         (cat (str count) (if (and (fx= count 51200) (budgets?) (reject-reader-certificates? p) (regression-paths? p) (dlx-pins? p)) " ALL_TESTS_PASSED" " FAIL"))))
       (_ "FAIL: setup"))))

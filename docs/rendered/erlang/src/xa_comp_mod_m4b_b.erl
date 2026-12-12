@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 140 fns, 0 structs | 21 effectful]
 -module(alien_mod).
--export([xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage1_user_mt_opts/7, xa_air_m4b_stage1_user_mt_fpc/8, xa_air_m4b_verify_user/1, xa_air_m4b_require_verified/1, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_elf_from_prep/4, xa_air_m4b_verified_cmod_elf/2, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_air_m4b_o2_inline_pick/3, xa_compile_air_m4b_cmod_elf/2, xa_air_m4b_o1_opt_single_pass/3, xa_air_m4b_o1_opt_pick/3, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_finish_hmod/6, xa_air_m4b_finish_hmod_ir/7, xa_compile_air_elf_verified/10, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2, xa_dump_air_m4b_image_to/4, xa_air_opt_l_match_and_shl3/6, xa_air_opt_l_match_cmp_and_shl3/6, xa_air_opt_l_op_const_i64_x/4, xa_air_opt_l_sr_overflow/25, xa_air_opt_l_diff_blk_p/3, xa_air_opt_l_sar_sel_arm_p/4, xa_air_opt_l_fixword_tag0/3, xa_air_opt_l_range_singleton/1, xa_air_opt_l_hconst_fix/3, xa_air_opt_loop_b0_lp/5, xa_air_opt_loop_pre_b0_imm/3, xa_air_ptw_collect_leafs/2, xa_air_pwf_ptw_scan_cargs/3, xa_air_pwf_ptw_apply_cargs/4, xa_air_pwf_ptw_par_prep/4, xa_air_opt_l_idx_sar3_entry/3, xa_air_opt_l_idx_fold_sar3/5, xa_air_opt_l_sink_cmp_sel/5]).
+-export([xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage1_user_mt_opts/7, xa_air_m4b_stage1_user_mt_fpc/8, xa_air_m4b_verify_user/1, xa_air_m4b_require_verified/1, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_elf_from_prep/4, xa_air_m4b_verified_cmod_elf/2, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_air_m4b_o2_inline_pick/3, xa_compile_air_m4b_cmod_elf/2, xa_air_m4b_o1_opt_single_pass/3, xa_air_m4b_o1_opt_pick/3, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_finish_hmod/6, xa_air_m4b_finish_hmod_ir/7, xa_compile_air_elf_verified/10, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2, xa_dump_air_m4b_image_to/4, xa_air_opt_l_match_and_shl3/6, xa_air_opt_l_match_cmp_and_shl3/6, xa_air_opt_l_op_const_i64_x/4, xa_air_opt_l_sr_overflow/25, xa_air_opt_l_diff_blk_p/3, xa_air_opt_l_sar_sel_arm_p/4, xa_air_opt_l_fixword_tag0/3, xa_air_opt_l_range_singleton/1, xa_air_opt_l_hconst_fix/3, xa_air_opt_loop_b0_lp/5, xa_air_opt_loop_pre_b0_imm/3, xa_air_ptw_collect_leafs/2, xa_air_pwf_ptw_scan_cargs/3, xa_air_pwf_ptw_apply_cargs/5, xa_air_pwf_ptw_par_prep/4, xa_air_opt_l_idx_sar3_entry/3, xa_air_opt_l_idx_fold_sar3/5, xa_air_opt_l_sink_cmp_sel/5]).
 
 %% Convert total static quote image cell count `qs-cells` into exact `xa_qs_*` prefault helper roots.
 % local
@@ -3720,15 +3720,23 @@ xa_air_pwf_ptw_tag_cparams(Ps, Idx, Orig, Cam, Acc, Chg) ->
 %% Apply sound whole-module constant-fixnum entry facts to non-escaping `mod-local` AIR-H functions in `pfns`
 %% BEFORE H-to-L + Loop BCE so `xa-air-opt-loop-b0-lp` folds `lv_b0` to `(imm-i (* k 8))` on the first pass.
 %% When block 0 is a loop header, prepends `ptwc_pre0` materializing `(h.const (i k))` so backedges stay un-narrowed.
-xa_air_pwf_ptw_apply_cargs(Fns, Esc, Cam, Acc) ->
+xa_air_pwf_ptw_apply_cargs(Fns, Esc, Cam, Wtbl, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
         false ->
             Fn = al_car(Fns),
             Nm = xa_air_fn_name(Fn),
-            Blks = case (not maps:is_key(Nm, Esc)) of
-                true -> xa_air_fn_blocks(Fn);
+            WpPin = case (not (Wtbl =:= nil orelse Wtbl =:= [])) of
+                true ->
+                    begin
+                        We = xa_sb_get_val(Nm, Wtbl),
+                        ((not (We =:= nil orelse We =:= [])) andalso is_list(al_at(We, 1)))
+                    end;
                 false -> nil
+            end,
+            Blks = case (maps:is_key(Nm, Esc) orelse al_truthy(WpPin)) of
+                true -> nil;
+                false -> xa_air_fn_blocks(Fn)
             end,
             Nb = case (is_tuple(Blks) andalso element(1, Blks) =:= al_vec) of
                 true -> al_len(Blks);
@@ -3749,7 +3757,7 @@ xa_air_pwf_ptw_apply_cargs(Fns, Esc, Cam, Acc) ->
                 false -> nil
             end,
             case (not al_truthy(Ok)) of
-                true -> xa_air_pwf_ptw_apply_cargs(al_cdr(Fns), Esc, Cam, al_cons(Fn, Acc));
+                true -> xa_air_pwf_ptw_apply_cargs(al_cdr(Fns), Esc, Cam, Wtbl, al_cons(Fn, Acc));
                 false ->
                     B0 = al_at(Blks, 0),
                     B0n = xa_air_blk_name(B0),
@@ -3757,7 +3765,7 @@ xa_air_pwf_ptw_apply_cargs(Fns, Esc, Cam, Acc) ->
                         true ->
                             Pr = xa_air_pwf_ptw_tag_cparams(xa_air_blk_params(B0), 0, Nm, Cam, nil, nil),
                             case (not al_truthy(al_cdr(Pr))) of
-                                true -> xa_air_pwf_ptw_apply_cargs(al_cdr(Fns), Esc, Cam, al_cons(Fn, Acc));
+                                true -> xa_air_pwf_ptw_apply_cargs(al_cdr(Fns), Esc, Cam, Wtbl, al_cons(Fn, Acc));
                                 false ->
                                     Nb0 = xa_air_mk_blk(
                                         xa_air_blk_id(B0),
@@ -3780,12 +3788,18 @@ xa_air_pwf_ptw_apply_cargs(Fns, Esc, Cam, Acc) ->
                                         #{},
                                         xa_air_fn_attrs(Fn)
                                     ),
-                                    xa_air_pwf_ptw_apply_cargs(al_cdr(Fns), Esc, Cam, al_cons(xa_air_opt_rebuild_fn(Fn1, Nblks), Acc))
+                                    xa_air_pwf_ptw_apply_cargs(
+                                        al_cdr(Fns),
+                                        Esc,
+                                        Cam,
+                                        Wtbl,
+                                        al_cons(xa_air_opt_rebuild_fn(Fn1, Nblks), Acc)
+                                    )
                             end;
                         false ->
                             Cp = xa_air_pwf_ptw_cpre_build(xa_air_blk_params(B0), 0, Nm, Cam, nil, nil, nil, nil),
                             case (not al_truthy(al_nth(3, Cp))) of
-                                true -> xa_air_pwf_ptw_apply_cargs(al_cdr(Fns), Esc, Cam, al_cons(Fn, Acc));
+                                true -> xa_air_pwf_ptw_apply_cargs(al_cdr(Fns), Esc, Cam, Wtbl, al_cons(Fn, Acc));
                                 false ->
                                     Pre = xa_air_mk_blk(
                                         0,
@@ -3812,6 +3826,7 @@ xa_air_pwf_ptw_apply_cargs(Fns, Esc, Cam, Acc) ->
                                         al_cdr(Fns),
                                         Esc,
                                         Cam,
+                                        Wtbl,
                                         al_cons(xa_air_opt_rebuild_fn(Fn1_1, Nblks_1), Acc)
                                     )
                             end
@@ -4001,7 +4016,7 @@ xa_air_pwf_ptw_par_prep(Hfuncs, DataKinds, ModData, Flm0) ->
                 false ->
                     Pt = xa_air_pwf_ptw_part(Hfuncs, Sel, nil, nil),
                     Ca = xa_air_pwf_ptw_scan_cargs(Hfuncs, #{}, #{}),
-                    Pfns = xa_air_pwf_ptw_apply_cargs(al_car(Pt), al_car(Ca), al_cdr(Ca), nil),
+                    Pfns = xa_air_pwf_ptw_apply_cargs(al_car(Pt), al_car(Ca), al_cdr(Ca), xa_air_wproof_tbl(DataKinds), nil),
                     Tg = xa_air_opt_par_tag_all(Pfns, 0, nil, 0),
                     Pre = case ((al_nth(1, Tg) < 16) orelse (al_nth(2, Tg) < 200)) of
                         true -> xa_air_opt_hl_fns_loop(Pfns, DataKinds, nil, nil);
