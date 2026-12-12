@@ -4385,29 +4385,57 @@ def xa_air_rt_w1r5_jpeg_enc_row_ext_routine():
                         sym("if"),
                         [sym("=="), sym("is_opt"), 0],
                         [
-                            sym("progn"),
-                            [sym("set!"), sym("k"), 0],
+                            sym("if"),
+                            [sym("<"), sym("plen"), 14336],
+                            [sym("set!"), sym("ok"), 0],
                             [
-                                sym("while"),
-                                [sym("<"), sym("k"), 1024],
+                                sym("progn"),
+                                [sym("set!"), sym("k"), 0],
                                 [
-                                    sym("if"),
+                                    sym("while"),
+                                    [sym("<"), sym("k"), 1024],
                                     [
-                                        sym("u>"),
+                                        sym("if"),
                                         [
-                                            sym("shr"),
+                                            sym("u>"),
                                             [
-                                                sym("zext"),
-                                                sym("i64"),
-                                                [sym("load"), sym("i32"), [sym("i64->ptr"), sym("pp")], [sym("+"), 2048, [sym("shl"), sym("k"), 2]]]
+                                                sym("shr"),
+                                                [
+                                                    sym("zext"),
+                                                    sym("i64"),
+                                                    [sym("load"), sym("i32"), [sym("i64->ptr"), sym("pp")], [sym("+"), 2048, [sym("shl"), sym("k"), 2]]]
+                                                ],
+                                                16
                                             ],
                                             16
                                         ],
-                                        16
+                                        [sym("set!"), sym("ok"), 0]
                                     ],
-                                    [sym("set!"), sym("ok"), 0]
+                                    [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
                                 ],
-                                [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
+                                [sym("set!"), sym("k"), 0],
+                                [
+                                    sym("while"),
+                                    [sym("<"), sym("k"), 2048],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("u>"),
+                                            [
+                                                sym("shr"),
+                                                [
+                                                    sym("zext"),
+                                                    sym("i64"),
+                                                    [sym("load"), sym("i32"), [sym("i64->ptr"), sym("pp")], [sym("+"), 6144, [sym("shl"), sym("k"), 2]]]
+                                                ],
+                                                16
+                                            ],
+                                            10
+                                        ],
+                                        [sym("set!"), sym("ok"), 0]
+                                    ],
+                                    [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
+                                ]
                             ]
                         ]
                     ],
@@ -4596,7 +4624,7 @@ def xa_air_rt_w1r5_jpeg_dec_ext_routine():
                             [sym("u>"), sym("st_off"), sym("dlen")],
                             [sym("u<"), [sym("-"), sym("dlen"), sym("st_off")], 64],
                             [sym("<"), sym("st_off"), [sym("*"), sym("pw"), 24]],
-                            [sym("<"), sym("plen"), 18944]
+                            [sym("<"), sym("plen"), 19456]
                         ],
                         [sym("tailcall"), "rt_prim_oob_val"]
                     ],
@@ -4655,19 +4683,34 @@ def xa_air_rt_w1r5_jpeg_dec_ext_routine():
                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("dp")], [sym("+"), sym("st_off"), 56], 0],
                         [
                             sym("while"),
-                            [sym("<"), sym("k"), 64],
+                            [sym("<"), sym("k"), 128],
                             [
-                                sym("if"),
+                                sym("let"),
                                 [
-                                    sym(">"),
                                     [
-                                        sym("zext"),
+                                        sym("bo"),
                                         sym("i64"),
-                                        [sym("load"), sym("i8"), [sym("i64->ptr"), sym("pp")], [sym("+"), 16640, sym("k")]]
-                                    ],
-                                    63
+                                        [
+                                            sym("and"),
+                                            [
+                                                sym("zext"),
+                                                sym("i64"),
+                                                [
+                                                    sym("load"),
+                                                    sym("i32"),
+                                                    [sym("i64->ptr"), sym("pp")],
+                                                    [sym("+"), 16384, [sym("shl"), sym("k"), 2]]
+                                                ]
+                                            ],
+                                            65535
+                                        ]
+                                    ]
                                 ],
-                                [sym("set!"), sym("ok"), 0]
+                                [
+                                    sym("if"),
+                                    [sym("or"), [sym(">"), sym("bo"), 126], [sym("!="), [sym("and"), sym("bo"), 1], 0]],
+                                    [sym("set!"), sym("ok"), 0]
+                                ]
                             ],
                             [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
                         ],
@@ -6296,7 +6339,7 @@ def xa_air_rt_w1r5_jpeg_prog_ext_routine():
         ]
     ]
 
-# Whole-plane normal VP8 loop filter helper (flt=20 mode=7): 1 call for Y, 1 for U, 1 for V (replaces 130,560 Alien calls!).
+# Whole-plane (rb==0) or single-row sliding-window (rb==1 no-top, rb==2 has-top at slot 1) normal VP8 loop filter (flt=20 mode=7).
 # local
 def xa_air_rt_w1r5_vp8_lpf_plane_routine():
     return [
@@ -6308,6 +6351,7 @@ def xa_air_rt_w1r5_vp8_lpf_plane_routine():
             [sym("raw"), sym("val")],
             [sym("mbw"), sym("i64")],
             [sym("mbh"), sym("i64")],
+            [sym("rb"), sym("i64")],
             [sym("affine"), sym("i64")]
         ],
         sym("->"),
@@ -6335,25 +6379,29 @@ def xa_air_rt_w1r5_vp8_lpf_plane_routine():
                     [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]],
                     [sym("sz"), sym("i64"), [sym("if"), [sym("!="), sym("is_y"), 0], 16, 8]],
                     [sym("st"), sym("i64"), [sym("*"), sym("mbw"), sym("sz")]],
-                    [sym("s4"), sym("i64"), [sym("shl"), sym("st"), 2]]
+                    [sym("s4"), sym("i64"), [sym("shl"), sym("st"), 2]],
+                    [sym("sl_mode"), sym("i64"), [sym("if"), [sym("!="), sym("rb"), 0], 1, 0]],
+                    [sym("rows"), sym("i64"), [sym("if"), [sym("!="), sym("sl_mode"), 0], 1, sym("mbh")]],
+                    [sym("need_rows"), sym("i64"), [sym("if"), [sym("!="), sym("sl_mode"), 0], 2, sym("mbh")]]
                 ],
                 [
                     sym("if"),
                     [
                         sym("or"),
+                        [sym("u>"), sym("rb"), 2],
                         [sym("<"), sym("mbw"), 1],
                         [sym("u>"), sym("mbw"), 1024],
-                        [sym("<"), sym("mbh"), 1],
-                        [sym("u>"), sym("mbh"), 1024],
-                        [sym("u>"), [sym("shl"), [sym("*"), sym("mbw"), sym("mbh")], 2], sym("rlen")],
-                        [sym("u>"), [sym("*"), [sym("*"), sym("mbh"), sym("sz")], sym("st")], sym("dlen")]
+                        [sym("<"), sym("rows"), 1],
+                        [sym("u>"), sym("rows"), 1024],
+                        [sym("u>"), [sym("shl"), [sym("*"), sym("mbw"), sym("rows")], 2], sym("rlen")],
+                        [sym("u>"), [sym("*"), [sym("*"), sym("need_rows"), sym("sz")], sym("st")], sym("dlen")]
                     ],
                     [sym("tailcall"), "rt_prim_oob_val"]
                 ],
                 [
                     sym("if"),
                     [sym("=="), sym("sb"), 2],
-                    [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), 1, [sym("*"), sym("mbw"), sym("mbh")]]]
+                    [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), 1, [sym("*"), sym("mbw"), sym("rows")]]]
                 ],
                 [
                     sym("let*"),
@@ -6423,8 +6471,41 @@ def xa_air_rt_w1r5_vp8_lpf_plane_routine():
                         ]
                     ],
                     [
+                        sym("if"),
+                        [sym("and"), [sym("=="), sym("sl_mode"), 0], [sym("!="), sym("use_hw"), 0]],
+                        [
+                            sym("impl"),
+                            [sym("wasm32"), [sym("progn")]],
+                            [sym("windows"), [sym("progn")]],
+                            [sym("aarch64"), [sym("progn")]],
+                            [
+                                sym("portable"),
+                                [
+                                    sym("let"),
+                                    [
+                                        [
+                                            sym("cmd"),
+                                            sym("i64"),
+                                            [
+                                                sym("or"),
+                                                720896,
+                                                [
+                                                    sym("or"),
+                                                    [sym("shl"), [sym("if"), [sym("!="), sym("is_y"), 0], 1, 0], 20],
+                                                    [sym("or"), [sym("shl"), sym("mbw"), 21], [sym("shl"), sym("mbh"), 32]]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    [sym("call-void"), "rt_r5_vp8_lpf_hw", sym("cmd"), sym("dp_b"), sym("st"), sym("mp_b")],
+                                    [sym("ret"), sym("out")]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
                         sym("while"),
-                        [sym("<"), sym("mby"), sym("mbh")],
+                        [sym("<"), sym("mby"), sym("rows")],
                         [
                             sym("let"),
                             [
@@ -6432,7 +6513,25 @@ def xa_air_rt_w1r5_vp8_lpf_plane_routine():
                                 [
                                     sym("row_p"),
                                     sym("i64"),
-                                    [sym("+"), sym("dp_b"), [sym("*"), [sym("*"), sym("mby"), sym("sz")], sym("st")]]
+                                    [
+                                        sym("+"),
+                                        sym("dp_b"),
+                                        [
+                                            sym("*"),
+                                            [sym("*"), [sym("if"), [sym("!="), sym("sl_mode"), 0], 1, sym("mby")], sym("sz")],
+                                            sym("st")
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("do_top"),
+                                    sym("i64"),
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("sl_mode"), 0],
+                                        [sym("if"), [sym("=="), sym("rb"), 2], 1, 0],
+                                        [sym("if"), [sym(">"), sym("mby"), 0], 1, 0]
+                                    ]
                                 ],
                                 [sym("hm"), sym("i64"), [sym("shl"), sym("use_hw"), 12]],
                                 [sym("sc"), sym("i64"), [sym("shl"), sym("sz"), 4]]
@@ -6557,7 +6656,7 @@ def xa_air_rt_w1r5_vp8_lpf_plane_routine():
                                                     ],
                                                     [
                                                         sym("if"),
-                                                        [sym(">"), sym("mby"), 0],
+                                                        [sym("!="), sym("do_top"), 0],
                                                         [
                                                             sym("call-void"),
                                                             "rt_r5_vp8_lpf_hw",
@@ -6640,7 +6739,7 @@ def xa_air_rt_w1r5_vp8_lpf_plane_routine():
                                                     ],
                                                     [
                                                         sym("if"),
-                                                        [sym(">"), sym("mby"), 0],
+                                                        [sym("!="), sym("do_top"), 0],
                                                         [sym("call-void"), "rt_w1r5_vp8_lpf_sw", 0, sym("p"), sym("st"), sym("sz"), sym("mb_blh")]
                                                     ],
                                                     [
@@ -7013,6 +7112,7 @@ def xa_air_rt_w1r5_vp8_ext_routine():
                         sym("raw"),
                         sym("roff"),
                         sym("poff"),
+                        sym("rb"),
                         sym("affine")
                     ]
                 ],

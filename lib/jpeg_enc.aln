@@ -1410,13 +1410,24 @@
              ((t1 !u8-vec) (u8-vec-set tab (fx+ 1536 i) nat)))
         (pack-zz-u8! zz (fx+ i 1) (u8-vec-set t1 (fx+ 1600 nat) i)))))
 
-  ;; Builds 6144-byte R5 flt=15 encoder table [qms_y(384B) | qms_c(384B) | pad | zz(64B) | nzz(64B) | htab(4096B)].
+  ;; Populates 2048 branchless (nb<<16)|masked_val entries at tab[6144..14336) for c in [-1023..1023] (idx=c+1024).
+  (def- pack-ac-nbv! ((c i64) (tab !u8-vec)) -> !u8-vec
+    (if (fx> c 1023)
+      tab
+      (let* ((ac (if (fx< c 0) (fx- 0 c) c))
+             (nb (cond ((fx= ac 0) 0) ((fx< ac 2) 1) ((fx< ac 4) 2) ((fx< ac 8) 3)
+                       ((fx< ac 16) 4) ((fx< ac 32) 5) ((fx< ac 64) 6) ((fx< ac 128) 7)
+                       ((fx< ac 256) 8) ((fx< ac 512) 9) (t 10)))
+             (val (if (fx< c 0) (fxand (fx- c 1) (fx- (fxshl 1 nb) 1)) c)))
+        (pack-ac-nbv! (fx+ c 1) (u8-vec-set-u32 tab (fx+ 6144 (fxshl (fx+ c 1024) 2)) (fxor (fxshl nb 16) val))))))
+
+  ;; Builds 14336-byte R5 flt=15 encoder table [qms_y/c | zz/nzz | htab(4096B) | nb_val(8192B)].
   (def- build-r5-enc-tab ((cfg EncCfg) (hu8 u8-vec)) -> u8-vec
-    (let* (((t0 !u8-vec) (pack-qms-u16! (enccfg-qp0 cfg) 0 0 (u8-vec-make 6144 0)))
+    (let* (((t0 !u8-vec) (pack-qms-u16! (enccfg-qp0 cfg) 0 0 (u8-vec-make 14336 0)))
            ((t1 !u8-vec) (pack-qms-u16! (if (fx= (enccfg-ncomp cfg) 3) (enccfg-qp1 cfg) (enccfg-qp0 cfg)) 0 384 t0))
            ((t2 !u8-vec) (pack-zz-u8! (enccfg-zz-nat cfg) 0 t1)))
       (if (fx= (u8-vec-len hu8) 4096)
-        (freeze-u8-enc (u8-vec-copy t2 2048 hu8 0 4096))
+        (freeze-u8-enc (pack-ac-nbv! -1023 (u8-vec-copy t2 2048 hu8 0 4096)))
         (freeze-u8-enc t2))))
 
   ;; Fallback encoder for partial edge or headroom-stopped MCU rows starting at start-mx, preserving DC predictors in out.
@@ -1524,9 +1535,9 @@
               (hu8 (pack-htab-u8 htab))
               (etab (build-r5-enc-tab cfg hu8))
               (max-out (enccfg-max-out cfg))
-              (est (fxshr (fx* (enccfg-h cfg) (enccfg-row-b cfg)) 2))
+              (est (fxshr (fx* (enccfg-h cfg) (enccfg-row-b cfg)) 3))
               (cap1 (if (fx< est 8192) 8192 est))
-              (cap2 (if (fx> cap1 1048576) 1048576 cap1))
+              (cap2 (if (fx> cap1 524288) 524288 cap1))
               (init-cap (if (fx> cap2 max-out) max-out cap2))
               (mrows (enccfg-mcu-rows cfg))
               (tot (fx* (enccfg-mcu-cols cfg) mrows))
