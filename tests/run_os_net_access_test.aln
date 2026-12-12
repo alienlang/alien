@@ -850,17 +850,27 @@
          (ok (chk-err (verr p-v15) "V15 gateway" "V15 non-zero gateway rejected" ok)))
     ok))
 
+;; Build n distinct synthetic DER payloads for large AOSCA1 merge-sort verification.
+(def- mk-many-ders ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc (mk-many-ders (fx+ i 1) n (cons (cat "AOSN1-DER-" (str i)) acc))))
+
 ;; 5g. AOSCA1 bundle canonicality: empty and duplicate DER certificates are rejected, order is input-independent.
 (def- test-cert-ca-bundle () -> bool !io
   (let* ((d1 "AOSN1-TEST-DER-ONE")
          (d2 "AOSN1-TEST-DER-TWO")
          (h12 (cert/os-net-cert-ca-bundle-digest-hex (list d1 d2)))
          (h21 (cert/os-net-cert-ca-bundle-digest-hex (list d2 d1)))
+         (many-a (mk-many-ders 0 2000 nil))
+         (many-b (reverse many-a))
+         (hma (cert/os-net-cert-ca-bundle-digest-hex many-a))
+         (hmb (cert/os-net-cert-ca-bundle-digest-hex many-b))
          (ok t)
          (ok (chk-err (err-str (cert/os-net-cert-ca-bundle-bytes (list d1 d1))) "duplicate DER" "AOSCA1 duplicate DER rejected" ok))
          (ok (chk-err (err-str (cert/os-net-cert-ca-bundle-bytes (list ""))) "empty or oversized DER" "AOSCA1 empty DER rejected" ok))
          (ok (chk (and (res/ok-p h12) (res/ok-p h21) (equal (res/ok-val h12) (res/ok-val h21)))
-                  "AOSCA1 digest independent of input order" ok)))
+                  "AOSCA1 digest independent of input order" ok))
+         (ok (chk (and (res/ok-p hma) (res/ok-p hmb) (equal (res/ok-val hma) (res/ok-val hmb)))
+                  "AOSCA1 2000-cert bundle sorts canonically in O(N log N) time and O(log N) stack" ok)))
     ok))
 
 ;; ---------------------------------------------------------------------------

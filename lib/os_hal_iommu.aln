@@ -908,24 +908,29 @@
       ((and (fx= (iommurmrr-seg (car rs)) seg) (member rid (iommurmrr-rids (car rs)))) (res/Some (car rs)))
       (t (find-rmrr-seg-rid (cdr rs) seg rid))))
 
+  ;; Tail-recursive loop behind drop-rid (O(1) stack).
+  (def- drop-rid-loop ((rs (list i64)) (rid i64) (acc (list i64))) -> (list i64)
+    (if (null rs) (reverse acc)
+      (drop-rid-loop (cdr rs) rid (if (fx= (car rs) rid) acc (cons (car rs) acc)))))
+
   ;; Remove rid from list of RIDs.
   (def- drop-rid ((rs (list i64)) (rid i64)) -> (list i64)
-    (cond
-      ((null rs) nil)
-      ((fx= (car rs) rid) (drop-rid (cdr rs) rid))
-      (t (cons (car rs) (drop-rid (cdr rs) rid)))))
+    (drop-rid-loop rs rid nil))
+
+  ;; Tail-recursive loop behind strip-rmrr-exact (O(1) stack).
+  (def- strip-rmrr-exact-loop ((rs (list IommuRmrr)) (seg i64) (rid i64) (base i64) (limit i64)
+                               (acc (list IommuRmrr))) -> (list IommuRmrr)
+    (if (null rs) (reverse acc)
+      (let ((r (car rs)))
+        (if (not (and (fx= (iommurmrr-seg r) seg) (fx= (iommurmrr-base r) base) (fx= (iommurmrr-limit r) limit)))
+          (strip-rmrr-exact-loop (cdr rs) seg rid base limit (cons r acc))
+          (let ((nr (drop-rid (iommurmrr-rids r) rid)))
+            (strip-rmrr-exact-loop (cdr rs) seg rid base limit
+                                   (if (null nr) acc (cons (iommurmrr-with-rids r nr) acc))))))))
 
   ;; Remove (seg, rid) ONLY from the exact RMRR matching (seg, base, limit), preserving any other RMRR for rid.
   (def- strip-rmrr-exact ((rs (list IommuRmrr)) (seg i64) (rid i64) (base i64) (limit i64)) -> (list IommuRmrr)
-    (if (null rs)
-      nil
-      (let ((r (car rs)))
-        (if (not (and (fx= (iommurmrr-seg r) seg) (fx= (iommurmrr-base r) base) (fx= (iommurmrr-limit r) limit)))
-          (cons r (strip-rmrr-exact (cdr rs) seg rid base limit))
-          (let ((nr (drop-rid (iommurmrr-rids r) rid)))
-            (if (null nr)
-              (strip-rmrr-exact (cdr rs) seg rid base limit)
-              (cons (iommurmrr-with-rids r nr) (strip-rmrr-exact (cdr rs) seg rid base limit))))))))
+    (strip-rmrr-exact-loop rs seg rid base limit nil))
 
   ;; Post-USB-handoff RMRR removal bound to a verified UsbHandoffReceipt (matching seg, rid, bme-cleared,
   ;; reset-done, handoff-done), ring slot reservation, context abort clear & wait-seq (Section 7.1 step 4).
@@ -973,17 +978,24 @@
                                  (vtd-qi-wait-bops (fx+ qt 2) tk (iommuunit-status-paddr u) 120))))
               (res/Ok (make-iommuplan u2 ops bops)))))))))
 
-  ;; Find and remove a PendingRmrrRem matching (unit-id, ticket, seg, rid) from ps.
-  (def- pop-pending-rmrr ((ps (list PendingRmrrRem)) (uid i64) (ticket i64) (seg i64) (rid i64))
-      -> (pair (res/Option PendingRmrrRem) (list PendingRmrrRem))
-    (if (null ps)
-      (cons (res/None) nil)
+  ;; Prepend reversed PendingRmrrRem prefix rev onto tail in O(1) stack.
+  (def- rev-onto-prmrr ((rev (list PendingRmrrRem)) (tail (list PendingRmrrRem))) -> (list PendingRmrrRem)
+    (if (null rev) tail (rev-onto-prmrr (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive loop behind pop-pending-rmrr (O(1) stack).
+  (def- pop-pending-rmrr-loop ((ps (list PendingRmrrRem)) (uid i64) (ticket i64) (seg i64) (rid i64)
+                               (rev (list PendingRmrrRem))) -> (pair (res/Option PendingRmrrRem) (list PendingRmrrRem))
+    (if (null ps) (cons (res/None) (reverse rev))
       (let ((p (car ps)))
         (if (and (fx= (pendingrmrrrem-unit-id p) uid) (fx= (pendingrmrrrem-ticket p) ticket)
                  (fx= (pendingrmrrrem-seg p) seg) (fx= (pendingrmrrrem-rid p) rid))
-          (cons (res/Some p) (cdr ps))
-          (let ((r (pop-pending-rmrr (cdr ps) uid ticket seg rid)))
-            (cons (car r) (cons p (cdr r))))))))
+          (cons (res/Some p) (rev-onto-prmrr rev (cdr ps)))
+          (pop-pending-rmrr-loop (cdr ps) uid ticket seg rid (cons p rev))))))
+
+  ;; Find and remove a PendingRmrrRem matching (unit-id, ticket, seg, rid) from ps.
+  (def- pop-pending-rmrr ((ps (list PendingRmrrRem)) (uid i64) (ticket i64) (seg i64) (rid i64))
+      -> (pair (res/Option PendingRmrrRem) (list PendingRmrrRem))
+    (pop-pending-rmrr-loop ps uid ticket seg rid nil))
 
   ;; Acknowledge RMRR removal ONLY after verifying the hardware removal plan actually executed:
   ;; ctx-cleared == t, q-head == q-tail == expected-q-tail, monotonic observed-wait-status in [inv-ticket, inv-seq],
@@ -1179,28 +1191,33 @@
   (def- bind-rids ((m (map i64 i64)) (rids (list i64)) (group-id i64)) -> (map i64 i64)
     (if (null rids) m (bind-rids (put m (car rids) group-id) (cdr rids) group-id)))
 
+  ;; Tail-recursive loop behind attach-rid-ops (O(1) stack).
+  (def- attach-rid-ops-loop ((uid i64) (is-vtd bool) (rids (list i64)) (dom-id i64) (acc (list IommuOp))) -> (list IommuOp)
+    (if (null rids) (reverse acc)
+      (attach-rid-ops-loop uid is-vtd (cdr rids) dom-id
+        (cons (if is-vtd (IopSetContext uid (car rids) dom-id) (IopSmmuSetSte uid (car rids) dom-id)) acc))))
+
   ;; Emit context/STE programming ops for all rids of group-id.
   (def- attach-rid-ops ((u IommuUnit) (rids (list i64)) (dom-id i64)) -> (list IommuOp)
-    (if (null rids)
-      nil
-      (let ((uid (iommuunit-unit-id u)) (r (car rids)))
-        (cons (if (fx= (iommuunit-kind u) (IOMMU-VTD))
-                (IopSetContext uid r dom-id)
-                (IopSmmuSetSte uid r dom-id))
-              (attach-rid-ops u (cdr rids) dom-id)))))
+    (attach-rid-ops-loop (iommuunit-unit-id u) (fx= (iommuunit-kind u) (IOMMU-VTD)) rids dom-id nil))
+
+  ;; Tail-recursive loop behind smmu-cfgi-ops (O(1) stack).
+  (def- smmu-cfgi-ops-loop ((uid i64) (rids (list i64)) (acc (list IommuOp))) -> (list IommuOp)
+    (if (null rids) (reverse acc)
+      (smmu-cfgi-ops-loop uid (cdr rids) (cons (IopSmmuCmd uid (SMMU-CMD-CFGI-STE) (car rids) 0 0) acc))))
 
   ;; Emit CFGI_STE logical ops for SMMUv3 on all rids.
   (def- smmu-cfgi-ops ((uid i64) (rids (list i64))) -> (list IommuOp)
-    (if (null rids)
-      nil
-      (cons (IopSmmuCmd uid (SMMU-CMD-CFGI-STE) (car rids) 0 0) (smmu-cfgi-ops uid (cdr rids)))))
+    (smmu-cfgi-ops-loop uid rids nil))
+
+  ;; Tail-recursive loop behind smmu-cfgi-bops (O(1) stack).
+  (def- smmu-cfgi-bops-loop ((rids (list i64)) (qt i64) (acc (list ht/BusOp))) -> (list ht/BusOp)
+    (if (null rids) (reverse acc)
+      (smmu-cfgi-bops-loop (cdr rids) (fx+ qt 1) (rev-onto (smmu-cmd-bops qt (SMMU-CMD-CFGI-STE) (car rids) 0 0) acc))))
 
   ;; Emit CFGI_STE BusOps for SMMUv3 on all rids starting at ring slot qt.
   (def- smmu-cfgi-bops ((rids (list i64)) (qt i64)) -> (list ht/BusOp)
-    (if (null rids)
-      nil
-      (append (smmu-cmd-bops qt (SMMU-CMD-CFGI-STE) (car rids) 0 0)
-              (smmu-cfgi-bops (cdr rids) (fx+ qt 1)))))
+    (smmu-cfgi-bops-loop rids qt nil))
 
   ;; Attach isolation group group-id using verified PciIsoGroups coverage (group-seg, group-iommu, group-rids):
   ;; refuses unless group-seg == unit.seg, group-id is covered by THIS IOMMU unit, every RID (including aliases)
@@ -1480,15 +1497,18 @@
           t
           (retire-upto-overlaps-p (cdr rs) group-id max-tk iova len)))))
 
-  ;; Drop all PendingInvs belonging to (group-id, htk) and return (dropped-slots . remaining-invs).
-  (def- drop-pending-htk ((ps (list PendingInv)) (group-id i64) (htk i64))
+  ;; Tail-recursive loop behind drop-pending-htk (O(1) stack).
+  (def- drop-pending-htk-loop ((ps (list PendingInv)) (gid i64) (htk i64) (slots i64) (acc (list PendingInv)))
       -> (pair i64 (list PendingInv))
-    (if (null ps)
-      (cons 0 nil)
-      (let ((p (car ps)) (r (drop-pending-htk (cdr ps) group-id htk)))
-        (if (and (fx= (pendinginv-group-id p) group-id) (fx= (pendinginv-hal-ticket p) htk))
-          (cons (fx+ (car r) (pendinginv-q-slots p)) (cdr r))
-          (cons (car r) (cons p (cdr r)))))))
+    (if (null ps) (cons slots (reverse acc))
+      (let ((p (car ps)))
+        (if (and (fx= (pendinginv-group-id p) gid) (fx= (pendinginv-hal-ticket p) htk))
+          (drop-pending-htk-loop (cdr ps) gid htk (fx+ slots (pendinginv-q-slots p)) acc)
+          (drop-pending-htk-loop (cdr ps) gid htk slots (cons p acc))))))
+
+  ;; Drop all PendingInvs belonging to (group-id, htk) and return (dropped-slots . remaining-invs).
+  (def- drop-pending-htk ((ps (list PendingInv)) (group-id i64) (htk i64)) -> (pair i64 (list PendingInv))
+    (drop-pending-htk-loop ps group-id htk 0 nil))
 
   ;; True iff hal-ticket is valid: NEVER permits hal-ticket == 0 when [iova, iova+len) overlaps any live
   ;; HalRetire on group-id; for htk > 0, rejects lost tickets, enforces monotonicity wrt existing PendingInvs,
@@ -1502,12 +1522,15 @@
            (retire-has-iova-p (hc/halreg-retiring reg) group-id htk iova len)
            (retires-upto-unmapped-p (hc/halreg-retiring reg) group-id (fx- htk 1) cur-maps))))
 
+  ;; Tail-recursive loop behind smmu-unmap-page-ops (O(1) stack).
+  (def- smmu-unmap-page-ops-loop ((uid i64) (dom-id i64) (iova i64) (pages i64) (i i64) (acc (list IommuOp))) -> (list IommuOp)
+    (if (fx>= i pages) (reverse acc)
+      (smmu-unmap-page-ops-loop uid dom-id iova pages (fx+ i 1)
+        (cons (IopSmmuCmd uid (SMMU-CMD-TLBI-S2-IPA) 0 dom-id (fx+ iova (fx* i 4096))) acc))))
+
   ;; Emit per-page SMMUv3 CMD_TLBI_S2_IPA logical ops for pages [0 .. count-1].
   (def- smmu-unmap-page-ops ((uid i64) (dom-id i64) (iova i64) (pages i64) (i i64)) -> (list IommuOp)
-    (if (fx>= i pages)
-      nil
-      (cons (IopSmmuCmd uid (SMMU-CMD-TLBI-S2-IPA) 0 dom-id (fx+ iova (fx* i 4096)))
-            (smmu-unmap-page-ops uid dom-id iova pages (fx+ i 1)))))
+    (smmu-unmap-page-ops-loop uid dom-id iova pages i nil))
 
   ;; Prepend elements of xs onto acc in reverse order.
   (def- rev-onto ((xs (list ht/BusOp)) (acc (list ht/BusOp))) -> (list ht/BusOp)
@@ -1666,17 +1689,23 @@
       ((and (fx= (pendinginv-group-id (car ps)) group-id) (fx< (pendinginv-ticket (car ps)) inv-seq)) t)
       (t (has-earlier-pending-p (cdr ps) group-id inv-seq))))
 
+  ;; Prepend reversed PendingInv prefix rev onto tail in O(1) stack.
+  (def- rev-onto-pinv ((rev (list PendingInv)) (tail (list PendingInv))) -> (list PendingInv)
+    (if (null rev) tail (rev-onto-pinv (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive loop behind pop-pending-inv (O(1) stack).
+  (def- pop-pending-inv-loop ((ps (list PendingInv)) (uid i64) (inv-seq i64) (gid i64)
+                              (rev (list PendingInv))) -> (pair (res/Option PendingInv) (list PendingInv))
+    (if (null ps) (cons (res/None) (reverse rev))
+      (let ((p (car ps)))
+        (if (and (fx= (pendinginv-unit-id p) uid) (fx= (pendinginv-ticket p) inv-seq) (fx= (pendinginv-group-id p) gid))
+          (cons (res/Some p) (rev-onto-pinv rev (cdr ps)))
+          (pop-pending-inv-loop (cdr ps) uid inv-seq gid (cons p rev))))))
+
   ;; Find and remove a PendingInv matching (unit-id, inv-seq, group-id) from ps.
   (def- pop-pending-inv ((ps (list PendingInv)) (uid i64) (inv-seq i64) (group-id i64))
       -> (pair (res/Option PendingInv) (list PendingInv))
-    (if (null ps)
-      (cons (res/None) nil)
-      (let ((p (car ps)))
-        (if (and (fx= (pendinginv-unit-id p) uid) (fx= (pendinginv-ticket p) inv-seq)
-                 (fx= (pendinginv-group-id p) group-id))
-          (cons (res/Some p) (cdr ps))
-          (let ((r (pop-pending-inv (cdr ps) uid inv-seq group-id)))
-            (cons (car r) (cons p (cdr r))))))))
+    (pop-pending-inv-loop ps uid inv-seq group-id nil))
 
   ;; Report invalidation barrier completion to os_hal_core using ONLY the HalRetire ticket bound inside
   ;; PendingInv. Single-status-word sequential FIFO QI drain: observed-wait-status in [inv-seq, u.inv-seq]
