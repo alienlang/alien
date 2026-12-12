@@ -1780,17 +1780,20 @@ pub fn xa_gtyp_check_mod_lim(names: Val, funs: Val, tops: Val, ft2: Val, st0: Va
         xa_gtyp_build_ft2_norm(map_keys(ft2), ft2, gidx, has_gen, st1, HashMap::new())
     };
     let st0a = map_put(map_put(map_put(map_put(map_put(map_put(map_put(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", has_ustd), " ?has-struct-data", has_sd);
-    let st0b = if al_truthy(&(has_gen)) {
-        xa_gtyp_with_fn_noms(
-            keys,
-            xa_gtyp_with_pid_noms(
+    let st0b = xa_gtyp_with_nt_noms(
+        keys,
+        if al_truthy(&(has_gen)) {
+            xa_gtyp_with_fn_noms(
                 keys,
-                xa_gtyp_with_claim_noms(keys, xa_gtyp_with_tvar_noms(keys, map_put(st0a, " ?gtyp-msets", msets)))
+                xa_gtyp_with_pid_noms(
+                    keys,
+                    xa_gtyp_with_claim_noms(keys, xa_gtyp_with_tvar_noms(keys, map_put(st0a, " ?gtyp-msets", msets)))
+                )
             )
-        )
-    } else {
-        st0a
-    };
+        } else {
+            st0a
+        }
+    );
     let evtbl = (if al_truthy(&(has_gen)) { xa_gtyp_effvar_tbl(keys, st0b) } else { None });
     let st0_2 = (if evtbl.is_none() { st0b } else { map_put(st0b, " ?effcov", evtbl) });
     let eligible = xa_gtyp_infer_names(names, funs, st0_2, has_gen, None);
@@ -3002,7 +3005,17 @@ pub fn xa_infer_types_mod_chk_subset(mod_: Val, chk_names: Val) -> Val {
                         } else {
                             al_or(
                                 xa_sb_has_p(" ?has_gen", st0),
-                                || al_or(xa_sb_has_p(" ?has_ho", st0), || xa_sb_has_p(" ?has_ho_strong", st0))
+                                || al_or(
+                                    xa_sb_has_p(" ?has_ho", st0),
+                                    || al_or(
+                                        xa_sb_has_p(" ?has_ho_strong", st0),
+                                        || if al_truthy(&(xa_nte_needed_p(st0))) {
+                                            (xa_sb_has_p(" ?nt_erased", st0)).is_none()
+                                        } else {
+                                            None
+                                        }
+                                    )
+                                )
                             )
                         })) {
                         (st0.is_none() || (xa_sb_has_p(" ?o2_transformed", st0)).is_none())
@@ -3320,17 +3333,20 @@ pub fn xa_gtyp_check_mod_lim_sub(names: Val, chk_names: Val, funs: Val, tops: Va
         xa_gtyp_build_ft2_norm(map_keys(ft2), ft2, gidx, has_gen, st1, HashMap::new())
     };
     let st0a = map_put(map_put(map_put(map_put(map_put(map_put(map_put(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", has_ustd), " ?has-struct-data", has_sd);
-    let st0b = if al_truthy(&(has_gen)) {
-        xa_gtyp_with_fn_noms(
-            keys,
-            xa_gtyp_with_pid_noms(
+    let st0b = xa_gtyp_with_nt_noms(
+        keys,
+        if al_truthy(&(has_gen)) {
+            xa_gtyp_with_fn_noms(
                 keys,
-                xa_gtyp_with_claim_noms(keys, xa_gtyp_with_tvar_noms(keys, map_put(st0a, " ?gtyp-msets", msets)))
+                xa_gtyp_with_pid_noms(
+                    keys,
+                    xa_gtyp_with_claim_noms(keys, xa_gtyp_with_tvar_noms(keys, map_put(st0a, " ?gtyp-msets", msets)))
+                )
             )
-        )
-    } else {
-        st0a
-    };
+        } else {
+            st0a
+        }
+    );
     let evtbl = (if al_truthy(&(has_gen)) { xa_gtyp_effvar_tbl(keys, st0b) } else { None });
     let st0_2 = (if evtbl.is_none() { st0b } else { map_put(st0b, " ?effcov", evtbl) });
     let eligible = xa_gtyp_infer_names(names, funs, st0_2, has_gen, None);

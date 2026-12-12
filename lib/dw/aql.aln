@@ -139,18 +139,20 @@
   (def- ws-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
   (def- delim-p ((b i64)) -> bool (or (ws-p b) (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 59)))
 
+  ;; Advance past a ';' comment through its newline (or EOF) and return the next index (O(1) Wasm32 stack).
+  (def- skip-line ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) i)
+      ((fx= (byte src i) 10) (fx+ i 1))
+      (t (skip-line src (fx+ i 1) n))))
+
+  ;; Skip whitespace and ';' line comments starting at index i using pure self-tail recursion.
   (def- skip-ws-comm ((src str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) i)
       ((ws-p (byte src i)) (skip-ws-comm src (fx+ i 1) n))
-      ((fx= (byte src i) 59) (skip-line src (fx+ i 1) n))
+      ((fx= (byte src i) 59) (skip-ws-comm src (skip-line src (fx+ i 1) n) n))
       (t i)))
-
-  (def- skip-line ((src str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) i)
-      ((fx= (byte src i) 10) (skip-ws-comm src (fx+ i 1) n))
-      (t (skip-line src (fx+ i 1) n))))
 
   (def- parse-str-lp ((src str) (i i64) (n i64) (acc (list str))) -> (res/Result SexpOut s/DwErr)
     (cond

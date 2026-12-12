@@ -936,7 +936,6 @@ pub fn xa_be_x64_rt_fixed_arity_b_hi(rt_name: Val, c5: Val) -> Val {
         114 => {
             if ((rt_name == "rt_b_reverse") ||
                 (rt_name == "rt_b_read_file") ||
-                (rt_name == "rt_b_sys_random_bytes") ||
                 (rt_name == "rt_b_recv_timeout") ||
                 (rt_name == "rt_b_recv_deadline") ||
                 (rt_name == "rt_b_recv_mbox_raw") ||
@@ -969,6 +968,7 @@ pub fn xa_be_x64_rt_fixed_arity_b_hi(rt_name: Val, c5: Val) -> Val {
                 (rt_name == "rt_b_sys_mkdir") ||
                 (rt_name == "rt_b_sys_unlink") ||
                 (rt_name == "rt_b_sys_readdir") ||
+                (rt_name == "rt_b_sys_random_bytes") ||
                 (rt_name == "rt_b_slice_to_string") ||
                 (rt_name == "rt_b_slice_to_symbol") ||
                 (rt_name == "rt_b_shm_ring_attach") ||
@@ -4330,7 +4330,9 @@ fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val
         let battrs = xa_air_blk_attrs(blk);
         let insts = xa_air_blk_insts(blk);
         let ni = xa_air_v_ninsts(insts);
-        let cold_seed = (csp_off | (if (pairp(battrs) && al_truthy(&(xa_air_v_has_attr_p(battrs, "cold")))) { 1024 } else { (if (i == 0) { 2048 } else { 0 }) }));
+        let cold_seed = (csp_off | (if (pairp(battrs) &&
+            (al_truthy(&(xa_air_v_has_attr_p(battrs, "cold"))) ||
+                al_truthy(&(xa_air_v_has_attr_p(battrs, "pwf-cold"))))) { 1024 } else { (if (i == 0) { 2048 } else { 0 }) }));
         let handler_p = (if pairp(battrs) { xa_air_v_has_attr_p(battrs, "handler") } else { None });
         let params = al_vec_ref(bpvids, i);
         let mi_res = xa_be_x64_mir_insts_rev(insts, 0, ni, vmap, vrep_m, target, all_caller_clobs, nogc_fns, None, cold_seed, clo_rev);

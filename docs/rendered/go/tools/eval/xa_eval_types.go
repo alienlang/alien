@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 189 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 192 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2981,27 +2981,94 @@ func xaeFieldTexprP(texpr any, tpset any, smap any) any {
 	}
 }
 
-// Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list.
-func xaeDefstructRawFields(r2 any, tpset any, smap any) any {
-	if (r2 == nil) {
-		return nil
-	} else if alTruthy(xaeT21aCarrierR2P(r2)) {
-		return xaeT21aUnwrapCarrierR2(r2)
-	} else if ((alTail(r2) == nil) && ((alHead(r2) == nil) || pairp(alHead(r2)))) {
-		f0 := alHead(r2)
-		if (f0 == nil) {
-			return nil
-		} else if (symbolp(alHead(f0)) &&
-			pairp(alTail(f0)) &&
-			(alTail(alTail(f0)) == nil) &&
-			alTruthy(xaeFieldTexprP(alHead(alTail(f0)), tpset, smap))) {
-			return []any{f0}
-		} else {
-			return f0
-		}
+// Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
+// excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
+func xaePromotableBuiltinP(sp any) bool {
+	return (alTruthy(xaeAtomicTypeSymP(sp)) &&
+		alTruthy(func() any {
+			s := stringDowncase(alStr(sp))
+			return ((!(alEqual(s, "t"))) && (!(alEqual(s, "nil"))) && (!(alEqual(s, "_"))))
+		}()))
+}
+
+// Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type (struct, data, newtype, or
+// type alias), an in-scope value generic type parameter, or a nullary builtin value type to `(<low> <Type>)`,
+// preserving any improper tail verbatim so malformed field lists stay rejected by `xae-validate-fields`.
+func xaeRewriteFieldsTypePromote(fields any, smap any, tpset any, acc any) any {
+	if (fields == nil) {
+		return reverse(acc)
+	} else if (!pairp(fields)) {
+		return xaeRevOnto(acc, fields)
 	} else {
-		return r2
+		sp := alHead(fields)
+		bare := (symbolp(sp) && (!(sp == nil)) && (!(alEq(sp, true))))
+		if (bare == nil) {
+			return xaeRewriteFieldsTypePromote(alTail(fields), smap, tpset, alCons(sp, acc))
+		} else {
+			fnm := stringDowncase(alStr(sp))
+			ar := xaeLookupTdeclArity(fnm, smap)
+			prom := func() any {
+				if (!(ar == nil)) {
+					return (ar == 0)
+				} else if (alHas(tpset, fnm) && (alLen(fnm) > 0) && (!(alAt(fnm, 0) == 33))) {
+					return true
+				} else {
+					return xaePromotableBuiltinP(sp)
+				}
+			}()
+			return xaeRewriteFieldsTypePromote(
+				alTail(fields),
+				smap,
+				tpset,
+				alCons(func() any { if alTruthy(prom) { return []any{alSym(fnm), sp} }; return sp }(), acc),
+			)
+		}
 	}
+}
+
+// Auto-promotes bare-symbol field specs across every ADT variant list in `vs`, preserving improper tails.
+func xaePromoteDataVariants(vs any, smap any, tpset any, acc any) any {
+	if (vs == nil) {
+		return reverse(acc)
+	} else if (!pairp(vs)) {
+		return xaeRevOnto(acc, vs)
+	} else if pairp(alHead(vs)) {
+		return xaePromoteDataVariants(
+			alTail(vs),
+			smap,
+			tpset,
+			alCons(alCons(alHead(alHead(vs)), xaeRewriteFieldsTypePromote(alTail(alHead(vs)), smap, tpset, nil)), acc),
+		)
+	} else {
+		return xaePromoteDataVariants(alTail(vs), smap, tpset, alCons(alHead(vs), acc))
+	}
+}
+
+// Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list,
+// auto-promoting bare 0-arity declared/builtin/type-param field specs to typed `(name Type)` pairs.
+func xaeDefstructRawFields(r2 any, tpset any, smap any) any {
+	raw := func() any {
+		if (r2 == nil) {
+			return nil
+		} else if alTruthy(xaeT21aCarrierR2P(r2)) {
+			return xaeT21aUnwrapCarrierR2(r2)
+		} else if ((alTail(r2) == nil) && ((alHead(r2) == nil) || pairp(alHead(r2)))) {
+			f0 := alHead(r2)
+			if (f0 == nil) {
+				return nil
+			} else if (symbolp(alHead(f0)) &&
+				pairp(alTail(f0)) &&
+				(alTail(alTail(f0)) == nil) &&
+				alTruthy(xaeFieldTexprP(alHead(alTail(f0)), tpset, smap))) {
+				return []any{f0}
+			} else {
+				return f0
+			}
+		} else {
+			return r2
+		}
+	}()
+	return xaeRewriteFieldsTypePromote(raw, smap, tpset, nil)
 }
 
 // Extracts normalized runtime type descriptors for each declared struct or ADT variant field.
@@ -3736,16 +3803,10 @@ func xaeEvalData(args any, genv any) (any, any) {
 				alPut(alPut(smap, alSym(alCat("__typ_decl:", tlow)), ntparams), alSym(alCat("__typ_params:", tlow)), alAt(hinfo, 2)),
 				alAt(hinfo, 2),
 			)
+			tpset := xaeTparamSet(alAt(hinfo, 2), map[any]any{})
 			_vchk := xaeDataPrecheckLoop(tlow, alTail(args), 0)
-			vspecs := xaeDataValidateLoop(
-				tlow,
-				alTail(args),
-				0,
-				smap0,
-				map[any]any{},
-				nil,
-				xaeTparamSet(alAt(hinfo, 2), map[any]any{}),
-			)
+			pvars := xaePromoteDataVariants(alTail(args), smap0, tpset, nil)
+			vspecs := xaeDataValidateLoop(tlow, pvars, 0, smap0, map[any]any{}, nil, tpset)
 			smapd := alPut(alPut(smap0, bkey, tlow), alSym(alCat("__dtype:", tlow)), alCons(baseTag, xaeProperListLenLoop(vspecs, 0)))
 			g1 := xaeGenvWithStructs(
 				genv,
@@ -3754,10 +3815,10 @@ func xaeEvalData(args any, genv any) (any, any) {
 						return smapd
 					} else {
 						return xaeEvarRegister(
-							alPut(smapd, alSym(alCat("__gslots:", tlow)), []any{alSym("data"), xaeGslotVariants(alTail(args), alAt(hinfo, 2), nil)}),
+							alPut(smapd, alSym(alCat("__gslots:", tlow)), []any{alSym("data"), xaeGslotVariants(pvars, alAt(hinfo, 2), nil)}),
 							tlow,
 							alAt(hinfo, 2),
-							xaeVariantFieldTypes(alTail(args), nil),
+							xaeVariantFieldTypes(pvars, nil),
 						)
 					}
 				}(),
@@ -4108,7 +4169,16 @@ func xaeT15RegDataVs(vs any, dn string, tps any, smap any) any {
 				return smap
 			} else {
 				vn := stringDowncase(alStr(vsym))
-				ftys := func() any { if pairp(v) { return xaeT15DataVftys(alTail(v), nil) }; return nil }()
+				ftys := func() any {
+					if pairp(v) {
+						return xaeT15DataVftys(
+							xaeRewriteFieldsTypePromote(alTail(v), smap, xaeTparamSet(tps, map[any]any{}), nil),
+							nil,
+						)
+					} else {
+						return nil
+					}
+				}()
 				if (tps == nil) {
 					return alPut(alPut(smap, alSym(alCat("__t15_ctor:", vn)), alSym(dn)), alSym(alCat("__t15_vftys:", vn)), ftys)
 				} else {

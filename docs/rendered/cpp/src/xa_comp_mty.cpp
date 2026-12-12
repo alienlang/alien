@@ -1284,6 +1284,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return nullptr;
   } else if (al_equal(cls, "R")) {
     return xa_mty_sub_p(m, tm, cx);
+  } else if (al_equal(cls, "SYM") && al_truthy(xa_sym_lit_p(tm))) {
+    return nullptr;
   } else if (al_equal(cls, "VEC") && (!al_is_null(xa_mty_nom(tm)))) {
     return nullptr;
   } else if (al_equal(cls, "MAP") &&
@@ -3231,8 +3233,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
-/// default never binds as a refined newtype); returns `(type . dyn)`.
+/// Types a defaulted field's default against the field type (rule 5 default diagnostic, unguarded record-cast ban,
+/// and message 18: an `any` default never binds as a refined newtype); returns `(type . dyn)`.
 [[nodiscard]] AlVal xa_mty_eval_dflt(auto spec, auto e, auto env, auto state, auto dyn) {
   const auto mr = xa_mty_sync(al_nth(int64_t{1}, spec), env, state, dyn);
   const auto fr = xa_mty_field_type(
@@ -3245,6 +3247,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
   const auto exp_ = al_head(fr);
   const auto dr = xa_mty_sync(e, env, state, al_tail(fr));
+  [[maybe_unused]] const auto _bc = [&]() -> AlVal {
+    if (al_is_null(exp_) || al_equal(al_head(dr), "__err__")) {
+      return true;
+    } else {
+      return xa_gtrec_chk_binder_cast(
+        al_head(dr),
+        exp_,
+        al_head(al_tail(dr)),
+        "record pattern default"
+      );
+    }
+  }();
   [[maybe_unused]] const auto _nt = al_if(al_is_null(exp_), [&]() { return true; }, [&]() { return xa_nt_gchk_refined(al_head(dr), exp_, state, al_tail(dr)); });
   if (al_is_null(exp_)) {
     return dr;

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 238 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3504,6 +3504,7 @@ func xaAirRaOpHintKind(op any, x64P any, oneUseP any) any {
 		if (alTruthy(oneUseP) &&
 			(n >= 10) &&
 			(((c == 118) && (alEqual(op, "l.val.bits") || alEqual(op, "l.val.from.i64"))) ||
+				((c == 102) && alEqual(op, "l.fix.word.t0")) ||
 				((c == 105) && alEqual(op, "l.i64.to.ptr")) ||
 				((c == 112) && alEqual(op, "l.ptr.to.i64")))) {
 			return 4
@@ -3560,7 +3561,8 @@ func xaAirRaCopyOpP(op any) any {
 		(alEqual(op, "l.i64.to.ptr") ||
 			alEqual(op, "l.ptr.to.i64") ||
 			alEqual(op, "l.val.bits") ||
-			alEqual(op, "l.val.from.i64")))
+			alEqual(op, "l.val.from.i64") ||
+			alEqual(op, "l.fix.word.t0")))
 }
 
 // Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
@@ -5802,5 +5804,172 @@ func xaAirRaBuildIntervalsTgt(mfn any, order any, liveIn any, liveOut any, singl
 // Multi-block interval-construction entry point wrapping `xa-air-ra-build-intervals-core`.
 func xaAirRaBuildIntervals(mfn any, order any, liveIn any, liveOut any) any {
 	return xaAirRaBuildIntervalsCore(mfn, order, liveIn, liveOut, nil)
+}
+
+// Active positions of ascending ranges `rs` within [from-s, lim], ignoring cold-tail positions past `lim` for hot values.
+// local
+func xaAirRaRangesLenLim(rs any, fromS int64, lim int64, acc int64) int64 {
+	if (rs == nil) {
+		return acc
+	} else {
+		r := alHead(rs)
+		lo0 := alHead(r)
+		hi0 := alTail(r)
+		if (lo0 > lim) {
+			return acc
+		} else if (hi0 < fromS) {
+			return xaAirRaRangesLenLim(alTail(rs), fromS, lim, acc)
+		} else {
+			lo := func() any { if (lo0 < fromS) { return fromS }; return lo0 }()
+			hi := func() any { if (hi0 > lim) { return lim }; return hi0 }()
+			return xaAirRaRangesLenLim(alTail(rs), fromS, lim, alWrap((acc + alWrap((alWrap((hi - lo)) + 1)))))
+		}
+	}
+}
+
+// Hot active register-time of `rs` from `from-s` onward: clamps at `hot-end` for hot intervals, full length for cold ones.
+func xaAirRaRangesLenHot(rs any, fromS int64, hotEnd int64) int64 {
+	if ((hotEnd >= 0) && (fromS <= hotEnd)) {
+		return xaAirRaRangesLenLim(rs, fromS, hotEnd, 0)
+	} else {
+		return xaAirRaRangesLenFrom(rs, fromS, 0)
+	}
+}
+
+// Collects all unexpired occupancy records in `occ` whose live ranges intersect `rs`.
+func xaAirRaLxConflicts(occ any, rs any, s int64, acc any) any {
+	if (occ == nil) {
+		return acc
+	} else if ((alHead(alHead(occ)) >= s) && alTruthy(xaAirRaRangesMeetP(alHead(alTail(alHead(occ))), rs))) {
+		return xaAirRaLxConflicts(alTail(occ), rs, s, alCons(alHead(occ), acc))
+	} else {
+		return xaAirRaLxConflicts(alTail(occ), rs, s, acc)
+	}
+}
+
+// Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`.
+// local
+func xaAirRaEvictManyLoop(occ any, rs any, s int64, hotEnd int64, weightM any, wsum int64, lsum int64, mend int64) any {
+	if (occ == nil) {
+		return []any{wsum, lsum, mend}
+	} else if ((alHead(alHead(occ)) >= s) && alTruthy(xaAirRaRangesMeetP(alHead(alTail(alHead(occ))), rs))) {
+		ent := alHead(occ)
+		other := alTail(alTail(ent))
+		w := xaAirRaIvWeight(alVecRef(other, 0), weightM)
+		rl := xaAirRaRangesLenHot(alHead(alTail(ent)), s, hotEnd)
+		return xaAirRaEvictManyLoop(
+			alTail(occ),
+			rs,
+			s,
+			hotEnd,
+			weightM,
+			alWrap((wsum + w)),
+			alWrap((lsum + rl)),
+			xaAirRaMax2(mend, alHead(ent)),
+		)
+	} else {
+		return xaAirRaEvictManyLoop(alTail(occ), rs, s, hotEnd, weightM, wsum, lsum, mend)
+	}
+}
+
+// Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil.
+func xaAirRaEvictMany(occ any, rs any, s int64, hotEnd int64, ivD int64, ivW int64, weightM any) any {
+	sm := xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, 0, 0, -1)
+	ws := alVecRef(sm, 0)
+	ow := xaAirRaDensityLen(ws, alVecRef(sm, 1))
+	if ((ws < ivW) && (ow < ivD)) {
+		return alCons(ow, alVecRef(sm, 2))
+	} else {
+		return nil
+	}
+}
+
+// Fallback step of `xa-air-ra-lx-find-evict` checking `'many` conflicts before advancing to `(cdr cands)`.
+// local
+func xaAirRaLxFindEvictRest(ent any, i any, cands any, active any, rs any, s any, cm any, hotEnd any, ivLen any, ivD any, ivW any, weightM any, best any, bestW any, bestEnd any) any {
+	sc := func() any { if alEq(ent, alSym("many")) { return xaAirRaEvictMany(alVecRef(active, i), rs, s, hotEnd, ivD, ivW, weightM) }; return nil }()
+	if ((!(sc == nil)) &&
+		((best < 0) || (alHead(sc) < bestW) || ((alHead(sc) == bestW) && (alTail(sc) > bestEnd)))) {
+		return xaAirRaLxFindEvict(
+			alTail(cands),
+			active,
+			rs,
+			s,
+			cm,
+			hotEnd,
+			ivLen,
+			ivD,
+			ivW,
+			weightM,
+			i,
+			alHead(sc),
+			alTail(sc),
+		)
+	} else {
+		return xaAirRaLxFindEvict(
+			alTail(cands),
+			active,
+			rs,
+			s,
+			cm,
+			hotEnd,
+			ivLen,
+			ivD,
+			ivW,
+			weightM,
+			best,
+			bestW,
+			bestEnd,
+		)
+	}
+}
+
+// Removes all conflicting occupancy records `confs` from `loc-map` and `occ` and prepends their intervals to `spills`.
+func xaAirRaLxEvictDrop(confs any, locMap any, occ any, spills any) any {
+	if (confs == nil) {
+		return []any{locMap, occ, spills}
+	} else {
+		ent := alHead(confs)
+		other := alTail(alTail(ent))
+		return xaAirRaLxEvictDrop(
+			alTail(confs),
+			alDel(locMap, alVecRef(other, 0)),
+			xaAirRaOccDrop(occ, ent, nil),
+			alCons(other, spills),
+		)
+	}
+}
+
+// Attempts to relocate an un-coalesced lone occupant of fixed register `fi` into a free caller-saved or already-used
+// register (zero new callee saves); returns `(list fi ent r)` or nil.
+func xaAirRaLxRelocFixed(fi int64, rs any, s int64, cx any, active any, pm any, used int64) any {
+	ent := xaAirRaLxConflict(alVecRef(active, fi), rs, s, nil)
+	if (!pairp(ent)) {
+		return nil
+	} else {
+		v := alTail(alTail(ent))
+		if ((alVecRef(v, 2) <= 0) ||
+			(!(alVecRef(v, 6) == nil)) ||
+			(!(xaAirRaIvEin(v) == nil)) ||
+			(!(xaAirRaIvEout(v) == nil)) ||
+			(!(xaAirRaIvCroot(v) == nil))) {
+			return nil
+		} else {
+			code := xaAirRaLxCandCode(v, alVecRef(cx, 3))
+			if (code == nil) {
+				return nil
+			} else {
+				vc := alVecRef(alVecRef(cx, 6), code)
+				vrs := alHead(alTail(ent))
+				vcm := func() any { if ((code == 1) && alHas(alVecRef(cx, 13), xaAirRaIvClass(v))) { return (xaAirRaLxClobMask(v, cx) | alVecRef(alVecRef(cx, 7), 0)) }; return xaAirRaLxClobMask(v, cx) }()
+				r := xaAirRaLxRelocPick(vc, fi, v, vrs, vcm, active, pm, (used | alVecRef(cx, 10)), true)
+				if (r >= 0) {
+					return []any{fi, ent, r}
+				} else {
+					return nil
+				}
+			}
+		}
+	}
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -42,6 +42,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -1525,7 +1528,7 @@ def xa_be_a64_peep_copy_prop_fpd(ins, copy_m, fpd):
             a = nth(1, ins)
             b = nth(2, ins)
             fp_base = al_or(xa_be_a64_peep_fpd_src_p(b, fpd), lambda: al_bool(al_num_eq(b, 17)))
-            na = (a if al_truthy(fp_base) else xa_be_a64_peep_cp_reg(a, copy_m))
+            na = (a if (al_truthy(fp_base) and (not al_num_eq(a, 17))) else xa_be_a64_peep_cp_reg(a, copy_m))
             nb = xa_be_a64_peep_cp_reg(b, copy_m)
             if (al_num_eq(na, a) and al_num_eq(nb, b)):
                 return ins
@@ -1555,8 +1558,8 @@ def xa_be_a64_peep_copy_prop_fpd(ins, copy_m, fpd):
             b = nth(2, ins)
             c = nth(3, ins)
             fp_base = al_or(xa_be_a64_peep_fpd_src_p(c, fpd), lambda: al_bool(al_num_eq(c, 17)))
-            na = (a if al_truthy(fp_base) else xa_be_a64_peep_cp_reg(a, copy_m))
-            nb = (b if al_truthy(fp_base) else xa_be_a64_peep_cp_reg(b, copy_m))
+            na = (a if (al_truthy(fp_base) and (not al_num_eq(a, 17))) else xa_be_a64_peep_cp_reg(a, copy_m))
+            nb = (b if (al_truthy(fp_base) and (not al_num_eq(b, 17))) else xa_be_a64_peep_cp_reg(b, copy_m))
             nc = xa_be_a64_peep_cp_reg(c, copy_m)
             if (al_num_eq(na, a) and al_num_eq(nb, b) and al_num_eq(nc, c)):
                 return ins
@@ -2590,9 +2593,33 @@ def xa_be_a64_peep_epi_term_p(ins):
         )
     )
 
+# True when `lbl` names an immutable non-quote `.data` constant safe for `(adr-ldr-x 0 lbl) (ret)` tail merging (excludes `xq_`).
+# local
+def xa_be_a64_peep_epi_const_lbl_p(lbl):
+    return (
+        (
+            True
+            if al_equal(lbl, "rt_val_t")
+            else (
+                True
+                if al_equal(lbl, "rt_val_empty_str")
+                else (
+                    (
+                        lambda p5:
+                            (al_equal(p5, "xsym_") or (al_equal(p5, "xstr_") or al_equal(p5, "xbig_")))
+                    )(al_sub(lbl, 0, 5))
+                    if (al_len(lbl) >= 5)
+                    else None
+                )
+            )
+        )
+        if stringp(lbl)
+        else None
+    )
+
 # Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 # returns `(list n has-clr key)` where `key` is `(cons term core-seq)` (`n >= 2` framed core insns ending in
-# `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or the `rt_val_t` return tail.
+# `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or an `adr-ldr-x 0` return tail.
 # local
 def xa_be_a64_peep_epi_match(term, rev_pref):
     if (pairp(rev_pref) and al_equal(head(rev_pref), [sym("ldp-post"), 29, 30, 31, 2])):
@@ -2609,8 +2636,16 @@ def xa_be_a64_peep_epi_match(term, rev_pref):
         pairp(rev_pref) and
         al_equal(head(rev_pref), [sym("str-x"), 31, 28, 224]) and
         pairp(tail(rev_pref)) and
-        al_equal(head(tail(rev_pref)), [sym("adr-ldr-x"), 0, "rt_val_t"])):
-        return [2, None, [term, [sym("adr-ldr-x"), 0, "rt_val_t"], [sym("str-x"), 31, 28, 224]]]
+        al_eq(head(head(tail(rev_pref))), sym("adr-ldr-x")) and
+        al_equal(nth(1, head(tail(rev_pref))), 0) and
+        al_truthy(xa_be_a64_peep_epi_const_lbl_p(nth(2, head(tail(rev_pref)))))):
+        return [2, None, [term, head(tail(rev_pref)), [sym("str-x"), 31, 28, 224]]]
+    elif (al_eq(head(term), sym("ret")) and
+        pairp(rev_pref) and
+        al_eq(head(head(rev_pref)), sym("adr-ldr-x")) and
+        al_equal(nth(1, head(rev_pref)), 0) and
+        al_truthy(xa_be_a64_peep_epi_const_lbl_p(nth(2, head(rev_pref))))):
+        return [1, None, [term, head(rev_pref)]]
     else:
         return None
 

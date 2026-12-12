@@ -8600,7 +8600,7 @@ fn xa_air_rt_w1d_u8_2d_b() -> Val {
                                     sym("i64"),
                                     vec![sym("i64->ptr"), sym("obj")],
                                     0,
-                                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("src")], 0], -5]
+                                    vec![sym("or"), vec![sym("shl"), sym("total"), 8], 248]
                                 ]
                             ]
                         ]
@@ -8899,7 +8899,7 @@ fn xa_air_rt_w1d_u8_2d_b() -> Val {
                                     sym("i64"),
                                     vec![sym("i64->ptr"), sym("obj")],
                                     0,
-                                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("src")], 0], -5]
+                                    vec![sym("or"), vec![sym("shl"), sym("total"), 8], 248]
                                 ]
                             ]
                         ]

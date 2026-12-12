@@ -702,32 +702,28 @@
                 (bind (_ind p _c) (lv-indent-info lv)
                   (collect-paragraph lines (fx+ i 1) end (cons (sub (lineview-s lv) p (lineview-end lv)) acc)))))))))))
 
-  ;; Fallback from parse-blocks-range: checks GFM table start (when next line can be a delim row), else collects paragraph.
-  (def- parse-table-or-para ((lines LineBuf) (i i64) (end i64) (depth i64) (max-depth i64)
-                             (refs RefMap) (tcells i64) (acc (list RawBlock)) (s2 i64) (s str) (p i64) (e i64))
-    -> (values (list RawBlock) RefMap i64 bool bool)
+  ;; Parses one GFM table (when next line can be a delim row) or paragraph, returning (values ni blk tcells).
+  (def- parse-table-or-para ((lines LineBuf) (i i64) (end i64) (tcells i64) (s str) (p i64) (e i64))
+    -> (values i64 (? RawBlock) i64)
     (let ((tbl (if (and (fx< (fx+ i 1) end) (table-delim-possible-p (lb-at lines (fx+ i 1))))
                  (try-table-start lines i end) nil)))
       (if (not (null tbl))
         (let* ((aligns (at tbl 0)) (hcells (at tbl 1)) (ncols (len aligns)) (tcells1 (fx+ tcells ncols)))
           (if (fx> tcells1 (max-table-cells))
-            (values nil refs -3 nil nil)
+            (values i nil -3)
             (bind (ni rows tc2) (collect-table-rows lines (fx+ i 2) end ncols tcells1 nil)
-              (if (fx< tc2 0) (values nil refs tc2 nil nil)
-                (parse-blocks-range lines ni end depth max-depth refs tc2 (cons (RTable aligns hcells rows) acc) s2 nil)))))
+              (if (fx< tc2 0) (values ni nil tc2) (values ni (RTable aligns hcells rows) tc2)))))
         (bind (ni slvl ptxt) (collect-paragraph lines (fx+ i 1) end (list (sub s p e)))
-          (let ((blk (if (fx> slvl 0) (RHeading slvl ptxt "") (RParagraph ptxt))))
-            (parse-blocks-range lines ni end depth max-depth refs tcells (cons blk acc) s2 nil))))))
+          (values ni (if (fx> slvl 0) (RHeading slvl ptxt "") (RParagraph ptxt)) tcells)))))
 
   ;; refs with the definition rdef added unless its label is already defined (the first definition wins).
   (def- add-ref-def ((refs RefMap) (rdef (tuple i64 str str str))) -> RefMap
     (let ((lbl (at rdef 1))) (if (has refs lbl) refs (put refs lbl (cons (md-sanitize-url (at rdef 2)) (at rdef 3))))))
 
-  ;; Continues after link reference definitions, which began a paragraph.
-  (def- after-ref-defs ((lines LineBuf) (i i64) (end i64) (depth i64) (max-depth i64) (refs RefMap) (tcells i64)
-                        (acc (list RawBlock)) (s2 i64)) -> (values (list RawBlock) RefMap i64 bool bool)
+  ;; Consumes consecutive link reference definitions, returning (values ni refs para? s p e).
+  (def- after-ref-defs ((lines LineBuf) (i i64) (end i64) (refs RefMap)) -> (values i64 RefMap bool str i64 i64)
     (if (fx>= i end)
-      (parse-blocks-range lines i end depth max-depth refs tcells acc s2 nil)
+      (values i refs nil "" 0 0)
       (let* ((lv (lb-at lines i)) (lazy (lv-lazy-chunk-p lv)))
         (bind (ind p _c) (if lazy (values 4 0 0) (lv-indent-info lv))
           (let* ((e (lineview-end lv))
@@ -739,9 +735,16 @@
                  (rd (if (and cont (fx> ind 3)) (try-parse-ref-def lines i end t) nil))
                  (rdef (if (and lazy (not (null rd)) (not (fx= (at rd 0) (fx+ i 1)))) nil rd)))
             (cond
-              ((or (not cont) (and lazy (null rdef))) (parse-blocks-range lines i end depth max-depth refs tcells acc s2 nil))
-              ((null rdef) (parse-table-or-para lines i end depth max-depth refs tcells acc s2 (lineview-s lv) p e))
-              (t (after-ref-defs lines (at rdef 0) end depth max-depth (add-ref-def refs rdef) tcells acc s2))))))))
+              ((or (not cont) (and lazy (null rdef))) (values i refs nil "" 0 0))
+              ((null rdef) (values i refs t (lineview-s lv) p e))
+              (t (after-ref-defs lines (at rdef 0) end (add-ref-def refs rdef)))))))))
+
+  ;; Inline helper macro for parse-blocks-range to finish a table/paragraph without leaving self-tail-recursion.
+  (defmacro finish-table-or-para (lines i end depth max-depth refs tcells acc s2 s p e)
+    `(bind (ni# blk# tc#) (parse-table-or-para ,lines ,i ,end ,tcells ,s ,p ,e)
+       (if (null blk#)
+         (values nil ,refs tc# nil nil)
+         (parse-blocks-range ,lines ni# ,end ,depth ,max-depth ,refs tc# (cons blk# ,acc) ,s2 nil))))
 
   ;; Main Pass-1 block parser over lines[i..end) using single lv-indent-info + 1-byte dispatch; negative tcells is error.
   (def- parse-blocks-range ((lines LineBuf) (i i64) (end i64) (depth i64) (max-depth i64)
@@ -773,14 +776,14 @@
                             (if (not (null atx))
                               (parse-blocks-range lines (fx+ i 1) end depth max-depth refs tcells
                                                   (cons (RHeading (at atx 0) (at atx 1) "") acc) s2 nil)
-                              (parse-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))
+                              (finish-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))
                          ((or (fx= ch 96) (fx= ch 126))
                           (let ((fo (try-fence-open lv)))
                             (if (not (null fo))
                               (let ((res (collect-fenced-code lines (fx+ i 1) end (at fo 0) (at fo 1) (at fo 2) (strbuf-new 256))))
                                 (parse-blocks-range lines (at res 0) end depth max-depth refs tcells
                                                     (cons (RCodeBlock (at fo 3) (at res 1)) acc) s2 (at res 2)))
-                              (parse-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))
+                              (finish-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))
                          ((fx= ch 62)
                           (if (fx>= depth max-depth)
                             (values nil refs -2 nil nil)
@@ -807,13 +810,16 @@
                                        (if (fx< ltc 0) (values nil lrefs ltc nil nil)
                                          (parse-blocks-range lines ni end depth max-depth lrefs ltc
                                                              (cons (RList ord st (apply-list-tight litems (not lloose) nil)) acc) s2 ltail)))))
-                                 (parse-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))))
+                                 (finish-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))))
                          ((fx= ch 91)
                           (let ((rdef (try-parse-ref-def lines i end nil)))
                             (if (not (null rdef))
-                              (after-ref-defs lines (at rdef 0) end depth max-depth (add-ref-def refs rdef) tcells acc s2)
-                              (parse-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))
-                         (t (parse-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))))))))))))
+                              (bind (ni2 refs2 para2 rs2 rp2 re2) (after-ref-defs lines (at rdef 0) end (add-ref-def refs rdef))
+                                (if para2
+                                  (finish-table-or-para lines ni2 end depth max-depth refs2 tcells acc s2 rs2 rp2 re2)
+                                  (parse-blocks-range lines ni2 end depth max-depth refs2 tcells acc s2 nil)))
+                              (finish-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))
+                         (t (finish-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pass 2: Strictly Linear-Time Inline Parser (O(N), Zero ReDoS)

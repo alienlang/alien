@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 128 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 133 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -237,6 +237,12 @@ template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) + AlVal(b); }
 }
+template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) - AlVal(b); }
+}
 template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -471,6 +477,14 @@ template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
     if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
     return AlMap{};
   } else { (void)m; (void)k; return AlMap{}; }
+}
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -1686,6 +1700,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
+/// Merge `nhr` function set keys into `nogc` map so every callee in a GFP `nhr` map is also known `nogc`.
+// local
+[[nodiscard]] AlVal xa_be_x64_nhr_union_nogc(auto ks, auto acc) {
+  if (al_is_null(ks)) {
+    return acc;
+  } else {
+    return xa_be_x64_nhr_union_nogc(al_tail(ks), al_put(acc, al_head(ks), true));
+  }
+}
+
 /// Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 [[nodiscard]] AlVal xa_be_x64_compile_fn_legalized(auto air_l_fn0, auto fn_lbl_map, auto data_map, auto cmod, auto fast_ra_p, auto check_p, auto target0, auto sv_m, auto td, auto nogc_fns, auto nhr_ctx, auto ipra_m) {
   if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "x64-hw-leaf")) &&
@@ -1756,7 +1780,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       if (!al_truthy(is_nhr)) {
         return nogc_fns;
       } else if (al_is_null(nogc_fns)) {
-        return al_put(AlMap{}, fn0_name, true);
+        if (al_truthy(xa_cmod_map_p(nhr_tag))) {
+          return nhr_tag;
+        } else {
+          return al_put(AlMap{}, fn0_name, true);
+        }
+      } else if (al_truthy(xa_cmod_map_p(nhr_tag))) {
+        return xa_be_x64_nhr_union_nogc(al_map_keys(nhr_tag), nogc_fns);
       } else if (al_has(nogc_fns, fn0_name)) {
         return nogc_fns;
       } else {
@@ -3492,5 +3522,110 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else {
     return ir;
   }
+}
+
+/// Build a map from each local label `(0 lbl)` to its instruction-list tail in `xs`.
+// local
+[[nodiscard]] AlVal xa_be_x64_lbl_tail_map(auto xs, auto m) {
+  if (al_is_null(xs)) {
+    return m;
+  } else {
+    const auto ins = al_head(xs);
+    return xa_be_x64_lbl_tail_map(
+      al_tail(xs),
+      al_if((al_head(ins) == int64_t{0}), [&]() { return al_put(m, al_nth(int64_t{1}, ins), al_tail(xs)); }, [&]() { return m; })
+    );
+  }
+}
+
+/// Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
+// local
+[[nodiscard]] AlVal xa_be_x64_r11_dead_wl(auto cur, auto wl, auto lbl_m, auto defs, auto seen, int64_t budget) {
+  if (budget <= int64_t{0}) {
+    return nullptr;
+  } else if (al_is_null(cur)) {
+    if (al_is_null(wl)) {
+      return true;
+    } else {
+      return xa_be_x64_r11_dead_wl(
+        al_head(wl),
+        al_tail(wl),
+        lbl_m,
+        defs,
+        seen,
+        al_fx_sub(budget, int64_t{1})
+      );
+    }
+  } else {
+    const auto ins = al_head(cur);
+    const auto op = al_head(ins);
+    const auto b1 = al_fx_sub(budget, int64_t{1});
+    if (op == int64_t{0}) {
+      const auto lbl = al_nth(int64_t{1}, ins);
+      if (al_has(seen, lbl)) {
+        return xa_be_x64_r11_dead_wl(nullptr, wl, lbl_m, defs, seen, b1);
+      } else {
+        return xa_be_x64_r11_dead_wl(al_tail(cur), wl, lbl_m, defs, al_put(seen, lbl, true), b1);
+      }
+    } else if (op == int64_t{21}) {
+      return xa_be_x64_r11_dead_wl(nullptr, wl, lbl_m, defs, seen, b1);
+    } else if ((op == int64_t{7}) || (op == int64_t{8})) {
+      const auto tgt = al_nth(int64_t{1}, ins);
+      if (al_has(lbl_m, tgt)) {
+        if (al_has(seen, tgt)) {
+          return xa_be_x64_r11_dead_wl(nullptr, wl, lbl_m, defs, seen, b1);
+        } else {
+          return xa_be_x64_r11_dead_wl(al_get(lbl_m, tgt), wl, lbl_m, defs, al_put(seen, tgt, true), b1);
+        }
+      } else if (al_truthy(xa_be_x64_r11_ext_clobber_p(tgt, defs))) {
+        return xa_be_x64_r11_dead_wl(nullptr, wl, lbl_m, defs, seen, b1);
+      } else {
+        return nullptr;
+      }
+    } else if ((op == int64_t{5}) || (op == int64_t{6})) {
+      const auto tgt = al_nth(int64_t{2}, ins);
+      if (al_has(lbl_m, tgt)) {
+        const auto wl1 = al_if(al_has(seen, tgt), [&]() { return wl; }, [&]() { return al_cons(al_get(lbl_m, tgt), wl); });
+        const auto s1 = al_if(al_has(seen, tgt), [&]() { return seen; }, [&]() { return al_put(seen, tgt, true); });
+        return xa_be_x64_r11_dead_wl(al_tail(cur), wl1, lbl_m, defs, s1, b1);
+      } else if (al_truthy(xa_be_x64_r11_ext_clobber_p(tgt, defs))) {
+        return xa_be_x64_r11_dead_wl(al_tail(cur), wl, lbl_m, defs, seen, b1);
+      } else {
+        return nullptr;
+      }
+    } else if (op == int64_t{9}) {
+      if (al_truthy(xa_be_x64_r11_ext_clobber_p(al_nth(int64_t{1}, ins), defs))) {
+        return xa_be_x64_r11_dead_wl(nullptr, wl, lbl_m, defs, seen, b1);
+      } else {
+        return nullptr;
+      }
+    } else if ((op == int64_t{78}) || (op == int64_t{139})) {
+      if (al_nth(int64_t{2}, ins) == int64_t{11}) {
+        return nullptr;
+      } else {
+        return xa_be_x64_r11_dead_wl(al_tail(cur), wl, lbl_m, defs, seen, b1);
+      }
+    } else {
+      const auto u = xa_be_x64_lv_step(ins, int64_t{0}, nullptr, nullptr, nullptr, int64_t{61759});
+      const auto a = xa_be_x64_lv_step(ins, int64_t{131071}, nullptr, nullptr, nullptr, int64_t{61759});
+      if (!((u & int64_t{2048}) == int64_t{0})) {
+        return nullptr;
+      } else if ((a & int64_t{2048}) == int64_t{0}) {
+        return xa_be_x64_r11_dead_wl(nullptr, wl, lbl_m, defs, seen, b1);
+      } else {
+        return xa_be_x64_r11_dead_wl(al_tail(cur), wl, lbl_m, defs, seen, b1);
+      }
+    }
+  }
+}
+
+/// True when `r11` is provably dead on every path forward from `xs` in acyclic function IR `ir` (fails closed).
+[[nodiscard]] AlVal xa_be_x64_r11_dead_cfg_p(auto xs, auto lbl_m, auto defs) {
+  return xa_be_x64_r11_dead_wl(xs, nullptr, lbl_m, defs, AlMap{}, int64_t{96});
+}
+
+/// Build local label-to-tail lookup map for `xa-be-x64-r11-dead-cfg-p`.
+[[nodiscard]] AlVal xa_be_x64_tc_ovf_lbl_tails(auto ir) {
+  return xa_be_x64_lbl_tail_map(ir, AlMap{});
 }
 

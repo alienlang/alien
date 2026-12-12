@@ -622,6 +622,17 @@
           (check (r/ok-p (md/md-parse-opts "<https://a.com>\n" o1)) "md-parse top-level autolink within depth 1"))))))
 
 ;; Runs every test group and returns "ALL_TESTS_PASSED" on complete success.
+;; Repeats unit n times into an affine !strbuf for large-document Wasm32 stack-safety checks.
+(def- rep-md-s ((unit str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-md-s unit (fx- n 1) (strbuf-push-str! sb unit))))
+
+;; Verifies O(1) Wasm32 shadow-stack depth on 3,000-paragraph documents and 4,000-span inline text.
+(def- t-wasm-stack () -> bool
+  (let* ((paras (rep-md-s "hello\n\n" 3000 (strbuf-new 32768)))
+         (inlines (rep-md-s "abcd&efgh " 4000 (strbuf-new 65536))))
+    (and (match (md/md-to-html paras) ((r/Ok h) (fx> (len h) 30000)) ((r/Err _) nil))
+         (match (md/md-to-html inlines) ((r/Ok h) (fx> (len h) 40000)) ((r/Err _) nil)))))
+
 (def main () -> str
   (if (and (test-autolink-nesting)
            (test-email-autolink-domain)
@@ -637,6 +648,7 @@
            (t-ast-toc-opts)
            (t-xss-security)
            (t-limits)
-           (t-redos-correctness))
+           (t-redos-correctness)
+           (t-wasm-stack))
     "ALL_TESTS_PASSED"
     (error "markdown_test failed")))

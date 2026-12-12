@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 127 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -751,6 +751,12 @@ def xa_be_wasm_reload(names, fx, acc):
                 )(acc)
             ))
 
+# Reload non-skipped, non-slot-resident val names live across safepoint `(bi, ii)` from their shadow slots.
+def xa_be_wasm_reload_at(bi, ii, names, fx, acc):
+    rs = fx.get("rskip")
+    sk = (None if (rs is None) else rs.get(al_wrap((al_wrap((bi * 100000)) + ii))))
+    return xa_be_wasm_reload((names if (sk is None) else xa_be_wasm_ssync_drop(names, sk, None)), fx, acc)
+
 # True when at least one name in `names` is NOT slot-resident (needs local spill/reload around a safepoint).
 def xa_be_wasm_any_local_val_p(names, fx):
     srm = fx.get("slot-res")
@@ -1026,8 +1032,8 @@ def xa_be_wasm_emit_call(ins, bi, ii, fx, mc, acc):
         a1 = (xa_obj_wasm_mem(55, 3, al_wrap((8 * dsk)), xa_be_wasm_conv(nth(2, cr), 126, nth(0, cr))) if (not (dsk is None)) else ((
             lambda p:
                 xa_be_wasm_native_pad(tail(p), xa_be_wasm_info_nres(info), fx, xa_be_wasm_native_recv(head(p), fx, nth(0, cr)))
-        )(xa_be_wasm_native_pops(xa_be_wasm_info_rvts(info), ds, None)) if al_truthy(nth(4, info)) else xa_be_wasm_recv(ds, nth(2, cr), xa_be_wasm_info_nres(info), fx, nth(0, cr))))
-        return cons(xa_be_wasm_reload(xs, fx, a1), nth(1, cr))
+        )(xa_be_wasm_native_pops(xa_be_wasm_info_rvts(info), ds, None)) if al_truthy(nth(4, info)) else xa_be_wasm_recv(ds, nth(2, cr), None, fx, nth(0, cr))))
+        return cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a1), nth(1, cr))
 
 # Push the closure-call operands (env, argv, argc, table index) for closure operand `clo` with staged args.
 def xa_be_wasm_clo_callee(clo, argc, tail_p, fx, mc, acc):
@@ -1078,9 +1084,10 @@ def xa_be_wasm_emit_call_clo(ins, bi, ii, fx, mc, acc):
         if (not (dsk is None))
         else xa_be_wasm_recv(ds, 126, None, fx, a3)
     )
-    return cons(xa_be_wasm_reload(xs, fx, a4), tail(r2))
+    return cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a4), tail(r2))
 
 # Lower l.alloc: outlined bump fast path via `__wasm_alloc_hdr` (empty live-set) or `__wasm_try_alloc`, storing hdr.
+# Writes directly to `dn`'s i64 local when non-slot-resident to avoid redundant `tb -> dn` copies.
 def xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc):
     args = xa_air_inst_args(ins)
     op_n = nth(0, args)
@@ -1089,6 +1096,9 @@ def xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc):
     xs = xa_be_wasm_across(bi, ii, fx)
     ta = fx.get("ta")
     tb = fx.get("tb")
+    sk = xa_be_wasm_slot_of(dn, fx)
+    direct_p = (al_bool((sk is None)) and al_bool(al_num_eq(xa_be_wasm_lvt(dn, fx), 126)))
+    dl = (fx.get("loc").get(dn) if al_truthy(direct_p) else tb)
     imm_p = xa_be_wasm_alloc_imm_p(op_n)
     try_info = xa_be_wasm_fn_info("__wasm_try_alloc", mc)
     hdr_info = xa_be_wasm_fn_info("__wasm_alloc_hdr", mc)
@@ -1098,7 +1108,6 @@ def xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc):
         (not al_truthy(xa_be_wasm_any_local_val_p(xs, fx))) and
         (not (hdr_info is None))):
         sz = xa_be_wasm_align(xa_air_v_op_arg1(op_n), 8)
-        sk = xa_be_wasm_slot_of(dn, fx)
         r1 = xa_be_wasm_op(op_h, 126, None, fx, mc, xa_obj_wasm_i64_const(sz, xa_be_wasm_slot_pre(sk, fx, acc)))
         return cons(xa_be_wasm_set_pre(dn, sk, 126, fx, xa_obj_wasm_call(nth(0, hdr_info), head(r1))), tail(r1))
     else:
@@ -1111,16 +1120,17 @@ def xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc):
                                 acc,
                                 i64(sz),
                                 call(nth(0, try_info)),
-                                ltee(tb),
+                                ltee(dl),
                                 op(80),
                                 if_(64),
                                 xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx),
                                 i64(sz),
                                 call(slow_idx),
-                                lset(tb),
-                                xa_be_wasm_reload(xs, fx),
+                                lset(dl),
+                                xa_be_wasm_reload_at(bi, ii, xs, fx),
                                 end(),
-                                lget(tb)
+                                lget(dl),
+                                op(167)
                             ),
                             mc
                         )
@@ -1145,8 +1155,10 @@ def xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc):
                                 xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx),
                                 i64(sz),
                                 call(slow_idx),
-                                xa_be_wasm_reload(xs, fx),
-                                end()
+                                xa_be_wasm_reload_at(bi, ii, xs, fx),
+                                end(),
+                                ltee(dl),
+                                op(167)
                             ),
                             mc
                         )
@@ -1158,16 +1170,19 @@ def xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc):
                     (
                         lambda r:
                             cons(
-                                xa_be_wasm_reload(xs, fx, xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_alloc", mc)), head(r))),
+                                xa_be_wasm_asm(
+                                    xa_be_wasm_reload_at(bi, ii, xs, fx, xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_alloc", mc)), head(r))),
+                                    ltee(dl),
+                                    op(167)
+                                ),
                                 tail(r)
                             )
                     )(xa_be_wasm_op(op_n, 126, None, fx, mc, a1))
             )(xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx, acc))
         )
-        a2 = xa_be_wasm_asm(head(r0), ltee(tb), op(167))
-        r3 = xa_be_wasm_op(op_h, 126, None, fx, tail(r0), a2)
+        r3 = xa_be_wasm_op(op_h, 126, None, fx, tail(r0), head(r0))
         a4 = xa_obj_wasm_mem(55, 3, 0, head(r3))
-        return cons(xa_be_wasm_set_from_local(dn, tb, fx, a4), tail(r3))
+        return cons((a4 if al_truthy(direct_p) else xa_be_wasm_set_from_local(dn, dl, fx, a4)), tail(r3))
 
 # Lower l.alloc.fill N HDR v: allocate through rt_alloc, store the header, then fill and barrier via rt_wasm_alloc_fill.
 def xa_be_wasm_emit_alloc_fill(ins, bi, ii, fx, mc, acc):
@@ -1196,7 +1211,7 @@ def xa_be_wasm_emit_alloc_fill(ins, bi, ii, fx, mc, acc):
                     (
                         lambda __th_3:
                             (lambda __th_4: xa_obj_wasm_op(167, __th_4))(xa_obj_wasm_local_tee(tb, __th_3))
-                    )(xa_be_wasm_reload(xs, fx, __th_2))
+                    )(xa_be_wasm_reload_at(bi, ii, xs, fx, __th_2))
             )(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_alloc", mc)), __th_1))
     )(head(r1))
     r2 = xa_be_wasm_op(op_h, 126, None, fx, tail(r1), a2)
@@ -1260,7 +1275,7 @@ def xa_be_wasm_emit_clo_new(ins, bi, ii, fx, mc, acc):
                                                     lambda __th_6:
                                                         (
                                                             lambda __th_7:
-                                                                (lambda __th_8: xa_obj_wasm_local_set(tb, __th_8))(xa_be_wasm_reload(xs, fx, __th_7))
+                                                                (lambda __th_8: xa_obj_wasm_local_set(tb, __th_8))(xa_be_wasm_reload_at(bi, ii, xs, fx, __th_7))
                                                         )(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_alloc_clo", mc)), __th_6))
                                                 )(xa_obj_wasm_i64_const(7, __th_5))
                                         )(xa_obj_wasm_i64_const(nenv, __th_4))
@@ -1328,7 +1343,7 @@ def xa_be_wasm_shift(ins, kind, fx, mc, acc):
     dt = xa_be_wasm_tyname(xa_air_v_dst_type(d))
     r0 = xa_be_wasm_op(nth(0, args), 126, None, fx, mc, xa_be_wasm_slot_pre(sk, fx, acc))
     zm = xa_be_wasm_zmask(dt)
-    a1 = (cons(131, xa_obj_wasm_i64_const(zm, head(r0))) if (al_equal(kind, "shr") and (not (zm is None))) else head(r0))
+    a1 = (cons(131, xa_obj_wasm_i64_const(zm, head(r0))) if (al_equal(kind, "shr") and (not (zm is None))) else (xa_be_wasm_wrap(dt, head(r0)) if (al_equal(kind, "sar") and (not (zm is None))) else head(r0)))
     r1 = xa_be_wasm_op(nth(1, args), 126, None, fx, tail(r0), a1)
     opc = (134 if al_equal(kind, "shl") else (136 if al_equal(kind, "shr") else 135))
     return cons(xa_be_wasm_set_pre(dn, sk, 126, fx, xa_be_wasm_wrap(dt, cons(opc, head(r1)))), tail(r1))
@@ -1988,7 +2003,7 @@ def xa_be_wasm_emit_arena_exit(ins, bi, ii, fx, mc, acc):
             if pairp(dsts)
             else xa_obj_wasm_drop(a1)
         )
-        return cons(xa_be_wasm_reload(xs, fx, a2), tail(r))
+        return cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a2), tail(r))
     else:
         r = xa_be_wasm_stage(args, 0, fx, mc, a0)
         keep = xa_be_wasm_scrub_keep_stage(xs, xa_list_len(args), fx)
@@ -2000,7 +2015,7 @@ def xa_be_wasm_emit_arena_exit(ins, bi, ii, fx, mc, acc):
                 )(xa_be_wasm_scrub_loop(0, fx.get("N"), keep, fx, __th_1))
         )(head(r))
         a2 = xa_be_wasm_clear_stage(xa_list_len(args), fx, xa_be_wasm_unstage(dsts, 0, fx, a1))
-        return cons(xa_be_wasm_reload(xs, fx, a2), tail(r))
+        return cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a2), tail(r))
 
 # Keep-set for multi-value arena exit: live slots plus the staged result slots.
 def xa_be_wasm_scrub_keep_stage(live, n, fx):
@@ -2437,7 +2452,7 @@ def xa_be_wasm_lower_inst(ins, bi, ii, fx, mc, acc):
                             acc,
                             xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx),
                             call(nth(0, xa_be_wasm_fn_info("rt_arena_enter", mc))),
-                            xa_be_wasm_reload(xs, fx)
+                            xa_be_wasm_reload_at(bi, ii, xs, fx)
                         ),
                         mc
                     )
@@ -2500,7 +2515,7 @@ def xa_be_wasm_emit_call_ext(ins, bi, ii, fx, mc, acc):
         rvt = nth(2, imp)
         dsts = xa_air_inst_dsts(ins)
         a2 = ((a1 if (rvt is None) else xa_obj_wasm_drop(a1)) if (dsts is None) else (xa_be_wasm_set(xa_air_v_dst_name(head(dsts)), 126, fx, xa_obj_wasm_i64_const(0, a1)) if (rvt is None) else (xa_be_wasm_set(xa_air_v_dst_name(head(dsts)), 126, fx, cons((172 if al_truthy(nth(3, imp)) else 173), a1)) if al_num_eq(rvt, 127) else xa_be_wasm_set(xa_air_v_dst_name(head(dsts)), rvt, fx, a1))))
-        return cons(xa_be_wasm_reload(xs, fx, a2), tail(r))
+        return cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a2), tail(r))
 
 # Push extern-call arguments converted to their host valtypes (i64 raw words wrap to i32 where needed).
 def xa_be_wasm_ext_args(ops, vts, fx, mc, acc):
@@ -2522,7 +2537,7 @@ def xa_be_wasm_host_enter(fx, mc, acc):
         i64(xa_be_wasm_host_rec_size()),
         op(125),
         ltee(ta),
-        i64(xa_be_wasm_shadow_soft()),
+        i64(xa_be_wasm_shadow_soft_mc(mc)),
         op(83),
         trap_if("rt_sb_stack_err", mc),
         lget(ta),

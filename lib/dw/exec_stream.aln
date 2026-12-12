@@ -1226,108 +1226,85 @@
     (let ((c (s/dw-f64-cmp-total v1 v2)))
       (or (fx< c 0) (and (fx= c 0) (> k1 k2)))))
 
-  ;; Sift newly inserted min-heap entry at idx upward while worse than parent, then resume topn-build-heap.
-  (def- topn-build-sift-up ((dense-p bool) (ks i64-vec) (seen u8-vec) (vs f64-vec)
-                            (i i64) (n i64) (base i64) (cap i64) (hsize i64)
-                            (hk !i64-vec) (hv !f64-vec) (idx i64)) -> (list (pair i64 f64))
-    (if (fx<= idx 0)
-      (topn-build-heap dense-p ks seen vs i n base cap hsize (i64-vec-ref hk 0) (f64-vec-ref hv 0) hk hv)
-      (let* ((par (fxshr (fx- idx 1) 1))
-             (ck (i64-vec-ref hk idx))
-             (cv (f64-vec-ref hv idx))
-             (pk (i64-vec-ref hk par))
-             (pv (f64-vec-ref hv par)))
-        (if (topn-worse-p ck cv pk pv)
-          (topn-build-sift-up dense-p ks seen vs i n base cap hsize
-                              (i64-vec-set (i64-vec-set hk idx pk) par ck)
-                              (f64-vec-set (f64-vec-set hv idx pv) par cv)
-                              par)
-          (topn-build-heap dense-p ks seen vs i n base cap hsize (i64-vec-ref hk 0) (f64-vec-ref hv 0) hk hv)))))
-
-  ;; Sift replaced min-heap root at idx downward to restore invariant, then resume topn-build-heap.
-  (def- topn-build-sift-down ((dense-p bool) (ks i64-vec) (seen u8-vec) (vs f64-vec)
-                              (i i64) (n i64) (base i64) (cap i64) (hsize i64)
-                              (hk !i64-vec) (hv !f64-vec) (idx i64)) -> (list (pair i64 f64))
-    (let ((l (fx+ (fxshl idx 1) 1)))
-      (if (fx>= l hsize)
-        (topn-build-heap dense-p ks seen vs i n base cap hsize (i64-vec-ref hk 0) (f64-vec-ref hv 0) hk hv)
-        (let* ((r (fx+ l 1))
-               (lk (i64-vec-ref hk l))
-               (lv (f64-vec-ref hv l))
-               (best (if (and (fx< r hsize) (topn-worse-p (i64-vec-ref hk r) (f64-vec-ref hv r) lk lv)) r l))
-               (bk (i64-vec-ref hk best))
-               (bv (f64-vec-ref hv best))
-               (ik (i64-vec-ref hk idx))
-               (iv (f64-vec-ref hv idx)))
-          (if (topn-worse-p bk bv ik iv)
-            (topn-build-sift-down dense-p ks seen vs i n base cap hsize
-                                  (i64-vec-set (i64-vec-set hk idx bk) best ik)
-                                  (f64-vec-set (f64-vec-set hv idx bv) best iv)
-                                  best)
-            (topn-build-heap dense-p ks seen vs i n base cap hsize (i64-vec-ref hk 0) (f64-vec-ref hv 0) hk hv))))))
-
-  ;; Sift root downward during min-heap drain, then resume topn-drain-heap.
-  (def- topn-drain-sift-down ((hk !i64-vec) (hv !f64-vec) (idx i64) (hsize i64)
-                              (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (let ((l (fx+ (fxshl idx 1) 1)))
-      (if (fx>= l hsize)
-        (topn-drain-heap hk hv hsize acc)
-        (let* ((r (fx+ l 1))
-               (lk (i64-vec-ref hk l))
-               (lv (f64-vec-ref hv l))
-               (best (if (and (fx< r hsize) (topn-worse-p (i64-vec-ref hk r) (f64-vec-ref hv r) lk lv)) r l))
-               (bk (i64-vec-ref hk best))
-               (bv (f64-vec-ref hv best))
-               (ik (i64-vec-ref hk idx))
-               (iv (f64-vec-ref hv idx)))
-          (if (topn-worse-p bk bv ik iv)
-            (topn-drain-sift-down (i64-vec-set (i64-vec-set hk idx bk) best ik)
-                                  (f64-vec-set (f64-vec-set hv idx bv) best iv)
-                                  best hsize acc)
-            (topn-drain-heap hk hv hsize acc))))))
-
-  ;; Pop worst-first from min-heap and cons onto acc, yielding exact DESC-sum / ASC-key list in O(1) stack.
-  (def- topn-drain-heap ((hk !i64-vec) (hv !f64-vec) (hsize i64)
+  ;; Drain min-heap worst-first into acc (phase 0 = pop root, phase 1 = sift root down; pure self-tail, O(1) stack).
+  (def- topn-drain-heap ((phase i64) (hk !i64-vec) (hv !f64-vec) (idx i64) (hsize i64)
                          (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (fx<= hsize 0)
-      acc
-      (let ((nacc (cons (cons (i64-vec-ref hk 0) (f64-vec-ref hv 0)) acc))
-            (nh (fx- hsize 1)))
-        (if (fx<= nh 0)
-          nacc
-          (let ((lk (i64-vec-ref hk nh))
-                (lv (f64-vec-ref hv nh)))
-            (topn-drain-sift-down (i64-vec-set hk 0 lk) (f64-vec-set hv 0 lv) 0 nh nacc))))))
+    (if (fx= phase 0)
+      (if (fx<= hsize 0)
+        acc
+        (let ((nacc (cons (cons (i64-vec-ref hk 0) (f64-vec-ref hv 0)) acc))
+              (nh (fx- hsize 1)))
+          (if (fx<= nh 0)
+            nacc
+            (let ((lk (i64-vec-ref hk nh)) (lv (f64-vec-ref hv nh)))
+              (topn-drain-heap 1 (i64-vec-set hk 0 lk) (f64-vec-set hv 0 lv) 0 nh nacc)))))
+      (let ((l (fx+ (fxshl idx 1) 1)))
+        (if (fx>= l hsize)
+          (topn-drain-heap 0 hk hv 0 hsize acc)
+          (let* ((r (fx+ l 1))
+                 (lk (i64-vec-ref hk l)) (lv (f64-vec-ref hv l))
+                 (best (if (and (fx< r hsize) (topn-worse-p (i64-vec-ref hk r) (f64-vec-ref hv r) lk lv)) r l))
+                 (bk (i64-vec-ref hk best)) (bv (f64-vec-ref hv best))
+                 (ik (i64-vec-ref hk idx)) (iv (f64-vec-ref hv idx)))
+            (if (topn-worse-p bk bv ik iv)
+              (topn-drain-heap 1 (i64-vec-set (i64-vec-set hk idx bk) best ik)
+                               (f64-vec-set (f64-vec-set hv idx bv) best iv) best hsize acc)
+              (topn-drain-heap 0 hk hv 0 hsize acc)))))))
 
-  ;; Scan dense or sparse entries tail-recursively into an affine bounded min-heap (O(n log cap), O(1) stack).
-  (def- topn-build-heap ((dense-p bool) (ks i64-vec) (seen u8-vec) (vs f64-vec)
-                         (i i64) (n i64) (base i64) (cap i64) (hsize i64)
+  ;; Scan entries into affine bounded min-heap (phase 0 = scan, 1 = sift-up, 2 = sift-down; pure self-tail, O(1) stack).
+  (def- topn-build-heap ((phase i64) (dense-p bool) (ks i64-vec) (seen u8-vec) (vs f64-vec)
+                         (i i64) (n i64) (base i64) (cap i64) (hsize i64) (idx i64)
                          (rk i64) (rv f64) (hk !i64-vec) (hv !f64-vec)) -> (list (pair i64 f64))
     (cond
-      ((fx>= i n) (topn-drain-heap hk hv hsize nil))
+      ((fx= phase 1)
+       (if (fx<= idx 0)
+         (topn-build-heap 0 dense-p ks seen vs i n base cap hsize 0 (i64-vec-ref hk 0) (f64-vec-ref hv 0) hk hv)
+         (let* ((par (fxshr (fx- idx 1) 1))
+                (ck (i64-vec-ref hk idx)) (cv (f64-vec-ref hv idx))
+                (pk (i64-vec-ref hk par)) (pv (f64-vec-ref hv par)))
+           (if (topn-worse-p ck cv pk pv)
+             (topn-build-heap 1 dense-p ks seen vs i n base cap hsize par rk rv
+                              (i64-vec-set (i64-vec-set hk idx pk) par ck)
+                              (f64-vec-set (f64-vec-set hv idx pv) par cv))
+             (topn-build-heap 0 dense-p ks seen vs i n base cap hsize 0 (i64-vec-ref hk 0) (f64-vec-ref hv 0) hk hv)))))
+      ((fx= phase 2)
+       (let ((l (fx+ (fxshl idx 1) 1)))
+         (if (fx>= l hsize)
+           (topn-build-heap 0 dense-p ks seen vs i n base cap hsize 0 (i64-vec-ref hk 0) (f64-vec-ref hv 0) hk hv)
+           (let* ((r (fx+ l 1))
+                  (lk (i64-vec-ref hk l)) (lv (f64-vec-ref hv l))
+                  (best (if (and (fx< r hsize) (topn-worse-p (i64-vec-ref hk r) (f64-vec-ref hv r) lk lv)) r l))
+                  (bk (i64-vec-ref hk best)) (bv (f64-vec-ref hv best))
+                  (ik (i64-vec-ref hk idx)) (iv (f64-vec-ref hv idx)))
+             (if (topn-worse-p bk bv ik iv)
+               (topn-build-heap 2 dense-p ks seen vs i n base cap hsize best rk rv
+                                (i64-vec-set (i64-vec-set hk idx bk) best ik)
+                                (f64-vec-set (f64-vec-set hv idx bv) best iv))
+               (topn-build-heap 0 dense-p ks seen vs i n base cap hsize 0 (i64-vec-ref hk 0) (f64-vec-ref hv 0) hk hv))))))
+      ((fx>= i n) (topn-drain-heap 0 hk hv 0 hsize nil))
       ((and dense-p (fx= (u8-vec-ref seen i) 0))
-       (topn-build-heap dense-p ks seen vs (fx+ i 1) n base cap hsize rk rv hk hv))
+       (topn-build-heap 0 dense-p ks seen vs (fx+ i 1) n base cap hsize 0 rk rv hk hv))
       (t
        (let ((k (if dense-p (fx+ base i) (i64-vec-ref ks i)))
              (v (f64-vec-ref vs i)))
          (cond
            ((fx< hsize cap)
-            (topn-build-sift-up dense-p ks seen vs (fx+ i 1) n base cap (fx+ hsize 1)
-                                (i64-vec-set hk hsize k) (f64-vec-set hv hsize v) hsize))
+            (topn-build-heap 1 dense-p ks seen vs (fx+ i 1) n base cap (fx+ hsize 1) hsize rk rv
+                             (i64-vec-set hk hsize k) (f64-vec-set hv hsize v)))
            ((or (f64< v rv)
                 (let ((c (s/dw-f64-cmp-total v rv)))
                   (or (fx< c 0) (and (fx= c 0) (>= k rk)))))
-            (topn-build-heap dense-p ks seen vs (fx+ i 1) n base cap hsize rk rv hk hv))
+            (topn-build-heap 0 dense-p ks seen vs (fx+ i 1) n base cap hsize 0 rk rv hk hv))
            (t
-            (topn-build-sift-down dense-p ks seen vs (fx+ i 1) n base cap hsize
-                                  (i64-vec-set hk 0 k) (f64-vec-set hv 0 v) 0)))))))
+            (topn-build-heap 2 dense-p ks seen vs (fx+ i 1) n base cap hsize 0 rk rv
+                             (i64-vec-set hk 0 k) (f64-vec-set hv 0 v))))))))
 
   ;; Extract Top-N (key . sum) pairs from dense (sums, seen) arrays in O(span log cap) and O(1) stack.
   (def- dense-topn-extract ((sums f64-vec) (seen u8-vec) (span i64) (base i64) (lim i64)) -> (list (pair i64 f64))
     (let ((cap (if (fx< lim span) lim span)))
       (if (fx<= cap 0)
         nil
-        (topn-build-heap t (i64-vec-make 0 0) seen sums 0 span base cap 0 0 (s/dw-f64-ninf)
+        (topn-build-heap 0 t (i64-vec-make 0 0) seen sums 0 span base cap 0 0 0 (s/dw-f64-ninf)
                          (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0)))))
 
   ;; Extract Top-N (key . sum) pairs from sparse (keys, sums) vectors in O(n log cap) and O(1) stack.
@@ -1336,7 +1313,7 @@
            (cap (if (fx< lim n) lim n)))
       (if (fx<= cap 0)
         nil
-        (topn-build-heap nil ks (u8-vec-make 0 0) vs 0 n 0 cap 0 0 (s/dw-f64-ninf)
+        (topn-build-heap 0 nil ks (u8-vec-make 0 0) vs 0 n 0 cap 0 0 0 (s/dw-f64-ninf)
                          (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0)))))
 
   ;; Copy slice v[i..n) into dst[off..) and continue concat-i64-vecs.

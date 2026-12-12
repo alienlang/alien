@@ -223,9 +223,37 @@
          (expect "depth-11 4-stream empty fourth stream" (z/decompress d11-ok) zeros6)
          (reject "depth-11 4-stream extra bit in empty fourth stream" (z/decompress d11-bad) "zstd: invalid Huffman literals"))))
 
+;; Repeats string s n times via doubling.
+(def- rep-str ((s str) (n i64)) -> str
+  (cond ((fx<= n 0) "") ((fx= n 1) s)
+        (t (let ((h (rep-str s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
+
+;; Regressions for O(1) Wasm32 --wasm-no-tail-call stack safety: 10,000 raw blocks + 32 KiB 4-stream paired Huffman literals.
+(def- o1-stack-regressions () -> bool
+  (let* ((blk (cat (bytes-byte 8) (bytes-byte 0) (bytes-byte 0) "A"))
+         (last (cat (bytes-byte 9) (bytes-byte 0) (bytes-byte 0) "B"))
+         (many (cat (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte 0) (rep-str blk 10000) last))
+         (ok-many (match (z/decompress many)
+                    ((res/Ok out) (and (fx= (len out) 10001) (fx= (byte out 0) 65) (fx= (byte out 10000) 66)))
+                    ((res/Err _) nil)))
+         (st1 (cat (rep-str (bytes-byte 0) 1024) (bytes-byte 1)))
+         (u1025 (sub (bytes-u32 1025) 0 2))
+         (pay (cat (bytes-byte 128) (bytes-byte 16) u1025 u1025 u1025 st1 st1 st1 st1))
+         (lhdr (fxor 14 (fxor (fxshl 32768 4) (fxshl (len pay) 22))))
+         (lhdr5 (cat (bytes-u32 (fxand lhdr 4294967295)) (bytes-byte (fxand (fxshr lhdr 32) 255))))
+         (hblk (cat lhdr5 pay (bytes-byte 0)))
+         (bhdr (fxor 1 (fxor (fxshl 2 1) (fxshl (len hblk) 3))))
+         (bhdr3 (cat (bytes-byte (fxand bhdr 255)) (bytes-byte (fxand (fxshr bhdr 8) 255))
+                     (bytes-byte (fxand (fxshr bhdr 16) 255))))
+         (hframe (cat (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte 80) bhdr3 hblk))
+         (ok-huff (match (z/decompress hframe)
+                    ((res/Ok out) (fx= (len out) 32768))
+                    ((res/Err _) nil))))
+    (and ok-many ok-huff)))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)

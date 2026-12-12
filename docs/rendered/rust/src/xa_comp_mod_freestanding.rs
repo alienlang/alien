@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 150 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 195 fns, 0 structs | 8 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,8 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -987,7 +989,7 @@ pub fn xa_fs_audit_lmod(lmod: Val, isa: Val, leaf_set: Val, allow_priv_p: Val, a
 // local
 fn xa_fs_x64_op_base_p(op: Val) -> Val {
     match op {
-        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 72 | 73 | 74 | 75 | 76 | 77 | 78 | 120 | 135 | 136 | 137 | 138 | 139 | 140 | 141 | 142 | 143 | 144 | 145 | 148 | 163 | 183 | 186 | 187 | 188 | 189 | 190 | 207 | 238 | 245 | 246 | 247 | 248 => {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 51 | 52 | 56 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 72 | 73 | 74 | 75 | 76 | 77 | 78 | 120 | 135 | 136 | 137 | 138 | 139 | 140 | 141 | 142 | 143 | 144 | 145 | 148 | 163 | 183 | 186 | 187 | 188 | 189 | 190 | 207 | 238 | 245 | 246 | 247 | 248 => {
             true
         }
         _ => {
@@ -1846,34 +1848,796 @@ pub fn xa_fs_audit_mir(irs: Val, leaves: Val, isa: Val, call_m: Val, allow_priv:
     }
 }
 
-/// Strip ONLY backend alignment directives from an x86-64 leaf IR list (`(50)` align8, `(51)` align16, `(191)` align32).
+/// Strip backend alignment directives from an x86-64 leaf IR list, keeping only the FIRST internal `(51)` (`align16`,
+/// downgrading `(191)` to `(51)`) after the leaf entry label when `keep-a16` is true (`-O2` with `--leaf-align >= 16`).
 // local
-fn xa_fs_x64_strip_align(xs: Val, acc: Val) -> Val {
+fn xa_fs_x64_strip_align(xs: Val, keep_a16: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
         let ins = head(xs);
         let op = head(ins);
-        if ((op == 50) || (op == 51) || (op == 191)) {
-            xa_fs_x64_strip_align(tail(xs), acc)
+        if (op == 50) {
+            xa_fs_x64_strip_align(tail(xs), keep_a16, acc)
+        } else if ((op == 51) || (op == 191)) {
+            if (al_truthy(&(keep_a16)) && pairp(acc)) {
+                xa_fs_x64_strip_align(tail(xs), None, cons(vec![51], acc))
+            } else {
+                xa_fs_x64_strip_align(tail(xs), keep_a16, acc)
+            }
         } else {
-            xa_fs_x64_strip_align(tail(xs), cons(ins, acc))
+            xa_fs_x64_strip_align(tail(xs), keep_a16, cons(ins, acc))
         }
     }
 }
 
-/// Peephole, preserve call-traps under `ext-trap-p`, strip internal alignments, and relax each x86-64 leaf
-/// independently using ONLY its own labels (never sibling labels or `"rt_prim_oob"`).
+/// Return the first x86-64 MIR instruction in `xs` that is not a flag-non-reading label/move/load/lea/pop/shift, or `nil`.
 // local
-fn xa_fs_x64_prep_leaves(irs: Val, cmod: Val, o2_p: Val, ext_trap_p: Val, acc: Val) -> Val {
+fn xa_fs_x64_next_real(xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let op = head(head(xs));
+        if ((op == 0) ||
+            (op == 1) ||
+            (op == 2) ||
+            (op == 4) ||
+            (op == 14) ||
+            (op == 19) ||
+            (op == 34) ||
+            (op == 35) ||
+            (op == 36) ||
+            (op == 57) ||
+            (op == 58) ||
+            (op == 67) ||
+            (op == 141) ||
+            (op == 148)) {
+            xa_fs_x64_next_real(tail(xs))
+        } else {
+            head(xs)
+        }
+    }
+}
+
+/// True when x86-64 MIR instruction `ins` unconditionally overwrites arithmetic flags or returns (`21`).
+/// Shifts are excluded because a 0-count shift leaves EFLAGS unchanged.
+// local
+fn xa_fs_x64_flags_dead_p(ins: Val) -> Val {
+    if ins.is_none() {
+        None
+    } else {
+        let op = head(ins);
+        (
+            (op == 10) ||
+            (
+                (op == 11) ||
+                (
+                    (op == 12) ||
+                    (
+                        (op == 13) ||
+                        (
+                            (op == 21) ||
+                            (
+                                (op == 22) ||
+                                (
+                                    (op == 23) ||
+                                    ((op == 24) || ((op == 26) || ((op == 27) || ((op == 28) || ((op == 31) || (op == 77))))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    }
+}
+
+/// Strength-reduce `(77 d s 10) (23 d r)` -> two 1-cycle `lea-sib`s, fold `(14 t r disp) (187 d1 b1 t) (187 t b2 t)` ->
+/// direct displaced SIB loads (when folded disp fits signed imm32), fold `(35 r 3) (34 r 3)` -> `(31 r -8)`,
+/// `(34 r 1) (12 r 1)` -> `(148 r r r 0 -1)`, shrink `(31 r 255)` -> `(141 r)`, and `(33 r -1)` -> `(62 r)` when flags dead.
+// local
+fn xa_fs_x64_peep_mul10(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if (pairp(tail(xs)) &&
+        pairp(tail(tail(xs))) &&
+        al_truthy(&({
+            let i0 = head(xs);
+            let i1 = nth(1, xs);
+            let i2 = nth(2, xs);
+            if (head(i0) == 14) {
+                if (head(i1) == 187) {
+                    if (head(i2) == 187) {
+                        if (nth(3, i1) == nth(1, i0)) {
+                            if (nth(3, i2) == nth(1, i0)) {
+                                if (nth(1, i2) == nth(1, i0)) {
+                                    if (!(nth(2, i1) == nth(1, i0))) {
+                                        if (!(nth(2, i2) == nth(1, i0))) {
+                                            if (!(nth(1, i1) == nth(1, i0))) {
+                                                if (!(nth(1, i1) == nth(2, i0))) {
+                                                    if (!(nth(2, i0) == nth(1, i0))) {
+                                                        if (!(nth(2, i0) == 4)) {
+                                                            {
+                                                                let dp = nth(3, i0);
+                                                                if al_truthy(&(xa_air_opt_kb_imm32_p((xa_idx_disp(i1) + dp)))) {
+                                                                    xa_air_opt_kb_imm32_p((xa_idx_disp(i2) + dp))
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        let i0 = head(xs);
+        let i1 = nth(1, xs);
+        let i2 = nth(2, xs);
+        let treg = nth(1, i0);
+        let r = nth(2, i0);
+        let dp = nth(3, i0);
+        let d1 = (xa_idx_disp(i1) + dp);
+        let d2 = (xa_idx_disp(i2) + dp);
+        xa_fs_x64_peep_mul10(tail(tail(tail(xs))), cons(vec![187, treg, nth(2, i2), r, d2], cons(vec![187, nth(1, i1), nth(2, i1), r, d1], acc)))
+    } else if (pairp(tail(xs)) &&
+        al_truthy(&({
+            let i0 = head(xs);
+            let i1 = nth(1, xs);
+            if (head(i0) == 77) {
+                if (nth(3, i0) == 10) {
+                    if (head(i1) == 23) {
+                        if (nth(1, i1) == nth(1, i0)) {
+                            if (!(nth(1, i0) == 4)) {
+                                if (!(nth(2, i0) == 4)) {
+                                    if (!(nth(2, i1) == nth(1, i0))) {
+                                        xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(tail(xs))))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        let i0 = head(xs);
+        let i1 = nth(1, xs);
+        let d = nth(1, i0);
+        let s = nth(2, i0);
+        let r = nth(2, i1);
+        xa_fs_x64_peep_mul10(tail(tail(xs)), cons(vec![148, d, r, d, 1, 0], cons(vec![148, d, s, s, 2, 0], acc)))
+    } else if (pairp(tail(xs)) &&
+        al_truthy(&({
+            let i0 = head(xs);
+            let i1 = nth(1, xs);
+            if (head(i0) == 35) {
+                if (head(i1) == 34) {
+                    if (nth(1, i0) == nth(1, i1)) {
+                        if (nth(2, i0) == 3) {
+                            if (nth(2, i1) == 3) {
+                                xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(tail(xs))))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        xa_fs_x64_peep_mul10(tail(tail(xs)), cons(vec![31, nth(1, head(xs)), -8], acc))
+    } else if (pairp(tail(xs)) &&
+        al_truthy(&({
+            let i0 = head(xs);
+            let i1 = nth(1, xs);
+            if (head(i0) == 34) {
+                if (head(i1) == 12) {
+                    if (nth(1, i0) == nth(1, i1)) {
+                        if (nth(2, i0) == 1) {
+                            if (nth(2, i1) == 1) {
+                                if (!(nth(1, i0) == 4)) {
+                                    xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(tail(xs))))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        let r = nth(1, head(xs));
+        xa_fs_x64_peep_mul10(tail(tail(xs)), cons(vec![148, r, r, r, 0, -1], acc))
+    } else if ((((head(head(xs)) == 28) && (nth(1, head(xs)) == nth(2, head(xs)))) ||
+            ((head(head(xs)) == 10) && (nth(2, head(xs)) == 0))) &&
+        (xa_list_len(xs) >= 8) &&
+        al_truthy(&({
+            let r = nth(1, head(xs));
+            let i1 = nth(1, xs);
+            let i2 = nth(2, xs);
+            let i3 = nth(3, xs);
+            let i4 = nth(4, xs);
+            let i5 = nth(5, xs);
+            let i6 = nth(6, xs);
+            let tail7 = tail(tail(tail(tail(tail(tail(tail(xs)))))));
+            let i7 = head(tail7);
+            if (head(i1) == 140) {
+                if ((nth(1, i1) == "ne") || (nth(1, i1) == "nz")) {
+                    if (nth(2, i1) == r) {
+                        if (head(i2) == 141) {
+                            if (nth(1, i2) == r) {
+                                if (head(i3) == 1) {
+                                    if (!(nth(1, i3) == r)) {
+                                        if (!(nth(2, i3) == r)) {
+                                            if (head(i4) == 61) {
+                                                if (nth(1, i4) == nth(1, i3)) {
+                                                    if (((head(i5) == 28) && (nth(1, i5) == r) && (nth(2, i5) == r)) ||
+                                                            ((head(i5) == 10) && (nth(1, i5) == r) && (nth(2, i5) == 0))) {
+                                                        if (head(i6) == 1) {
+                                                            if (nth(1, i6) == r) {
+                                                                if (!(nth(2, i6) == r)) {
+                                                                    if pairp(i7) {
+                                                                        if (head(i7) == 76) {
+                                                                            if ((nth(1, i7) == "e") || (nth(1, i7) == "ne") || (nth(1, i7) == "z") || (nth(1, i7) == "nz")) {
+                                                                                xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(tail7)))
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        xa_fs_x64_peep_mul10(tail(tail(tail(xs))), acc)
+    } else if ((head(head(xs)) == 31) &&
+        (nth(2, head(xs)) == 255) &&
+        al_truthy(&(xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(xs)))))) {
+        xa_fs_x64_peep_mul10(tail(xs), cons(vec![141, nth(1, head(xs))], acc))
+    } else if ((head(head(xs)) == 33) &&
+        (nth(2, head(xs)) == -1) &&
+        al_truthy(&(xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(xs)))))) {
+        xa_fs_x64_peep_mul10(tail(xs), cons(vec![62, nth(1, head(xs))], acc))
+    } else {
+        xa_fs_x64_peep_mul10(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// True when instruction list `xs` begins with a cold inline OOB trap stub `[(18 5)(1 5 4)|(12 4 8)] (9 "rt_prim_oob") (75)`.
+/// Returns the tail after `(75)`, or `'no` when `xs` is not a pure trap stub.
+// local
+fn xa_fs_x64_oob_stub_tail(xs: Val) -> Val {
+    if (pairp(xs) &&
+        pairp(tail(xs)) &&
+        (head(xs) == vec![9, "rt_prim_oob"]) &&
+        (nth(1, xs) == vec![75])) {
+        tail(tail(xs))
+    } else if (pairp(xs) &&
+        pairp(tail(xs)) &&
+        pairp(tail(tail(xs))) &&
+        (head(xs) == vec![12, 4, 8]) &&
+        (nth(1, xs) == vec![9, "rt_prim_oob"]) &&
+        (nth(2, xs) == vec![75])) {
+        tail(tail(tail(xs)))
+    } else if (pairp(xs) &&
+        pairp(tail(xs)) &&
+        pairp(tail(tail(xs))) &&
+        pairp(tail(tail(tail(xs)))) &&
+        (head(xs) == vec![18, 5]) &&
+        (nth(1, xs) == vec![1, 5, 4]) &&
+        (nth(2, xs) == vec![9, "rt_prim_oob"]) &&
+        (nth(3, xs) == vec![75])) {
+        tail(tail(tail(tail(xs))))
+    } else {
+        sym("no")
+    }
+}
+
+/// Collect local label -> `'oob` for every cold OOB trap stub block (only valid when inline trap mode is active).
+// local
+fn xa_fs_x64_find_oob_lbls(xs: Val, prev_term: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (al_truthy(&(prev_term)) &&
+            (op == 0) &&
+            numberp(nth(1, ins)) &&
+            (!(al_eq(xa_fs_x64_oob_stub_tail(r1), sym("no"))))) {
+            xa_fs_x64_find_oob_lbls(xa_fs_x64_oob_stub_tail(r1), true, map_put(m, nth(1, ins), true))
+        } else {
+            xa_fs_x64_find_oob_lbls(r1, ((op == 7) || ((op == 8) || ((op == 21) || (op == 75)))), m)
+        }
+    }
+}
+
+/// Retarget branches to OOB stub labels in `oob-m` directly to `"rt_prim_oob"` (using rel32 opcodes 5/7) and drop stubs.
+// local
+fn xa_fs_x64_fold_inline_oob(xs: Val, oob_m: Val, prev_term: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (al_truthy(&(prev_term)) &&
+            (op == 0) &&
+            numberp(nth(1, ins)) &&
+            oob_m.contains_key(nth(1, ins))) {
+            xa_fs_x64_fold_inline_oob(xa_fs_x64_oob_stub_tail(r1), oob_m, true, acc)
+        } else if (((op == 5) || (op == 6)) && oob_m.contains_key(nth(2, ins))) {
+            xa_fs_x64_fold_inline_oob(r1, oob_m, None, cons(vec![5, nth(1, ins), "rt_prim_oob"], acc))
+        } else if (((op == 7) || (op == 8)) && oob_m.contains_key(nth(1, ins))) {
+            xa_fs_x64_fold_inline_oob(r1, oob_m, true, cons(vec![7, "rt_prim_oob"], acc))
+        } else {
+            xa_fs_x64_fold_inline_oob(r1, oob_m, ((op == 7) || ((op == 8) || ((op == 21) || (op == 75)))), cons(ins, acc))
+        }
+    }
+}
+
+/// Extract a 1..10-instruction return stub ending in `(21)` (`ret`) as `(stub-list . tail)`, or `nil` if not a short stub.
+// local
+fn xa_fs_x64_ret_stub(xs: Val, k: Val, acc: Val) -> Val {
+    if (xs.is_none() || (k > 10)) {
+        None
+    } else if (head(xs) == vec![21]) {
+        cons(reverse(cons(vec![21], acc)), tail(xs))
+    } else if al_truthy(&({
+        let op = head(head(xs));
+        (
+            (op == 0) ||
+            ((op == 5) || ((op == 6) || ((op == 7) || ((op == 8) || ((op == 9) || (op == 75))))))
+        )
+    })) {
+        None
+    } else {
+        xa_fs_x64_ret_stub(tail(xs), al_wrap((k + 1)), cons(head(xs), acc))
+    }
+}
+
+/// Collect duplicate short return-stub labels into `dup-m` (`dup-lbl -> first-lbl`) for tail-merging.
+/// Fallthrough stubs may serve as canonical targets (`seen-m`); only unreachable-predecessor duplicates are dropped.
+// local
+fn xa_fs_x64_find_dup_rets(xs: Val, prev_term: Val, seen_m: Val, dup_m: Val) -> Val {
+    if xs.is_none() {
+        dup_m
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if ((op == 0) && numberp(nth(1, ins))) {
+            let st = xa_fs_x64_ret_stub(r1, 0, None);
+            if st.is_none() {
+                xa_fs_x64_find_dup_rets(r1, None, seen_m, dup_m)
+            } else {
+                let key = format_sexp(head(st));
+                let lbl = nth(1, ins);
+                if (al_truthy(&(prev_term)) && seen_m.contains_key(key)) {
+                    xa_fs_x64_find_dup_rets(tail(st), true, seen_m, map_put(dup_m, lbl, seen_m.get(key)))
+                } else if (!seen_m.contains_key(key)) {
+                    xa_fs_x64_find_dup_rets(tail(st), true, map_put(seen_m, key, lbl), dup_m)
+                } else {
+                    xa_fs_x64_find_dup_rets(tail(st), true, seen_m, dup_m)
+                }
+            }
+        } else {
+            xa_fs_x64_find_dup_rets(r1, ((op == 7) || ((op == 8) || ((op == 21) || (op == 75)))), seen_m, dup_m)
+        }
+    }
+}
+
+/// Rewrite jumps/jccs targeting duplicate return stubs in `dup-m` to their canonical label and drop the duplicate stubs.
+// local
+fn xa_fs_x64_merge_dup_rets(xs: Val, dup_m: Val, prev_term: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (al_truthy(&(prev_term)) &&
+            (op == 0) &&
+            numberp(nth(1, ins)) &&
+            dup_m.contains_key(nth(1, ins))) {
+            let st = xa_fs_x64_ret_stub(r1, 0, None);
+            xa_fs_x64_merge_dup_rets((if st.is_none() { r1 } else { tail(st) }), dup_m, true, acc)
+        } else if (((op == 5) || (op == 6)) && dup_m.contains_key(nth(2, ins))) {
+            xa_fs_x64_merge_dup_rets(r1, dup_m, None, cons(vec![5, nth(1, ins), dup_m.get(nth(2, ins))], acc))
+        } else if (((op == 7) || (op == 8)) && dup_m.contains_key(nth(1, ins))) {
+            let tgt = dup_m.get(nth(1, ins));
+            if (pairp(r1) && (head(head(r1)) == 0) && (nth(1, head(r1)) == tgt)) {
+                xa_fs_x64_merge_dup_rets(r1, dup_m, None, acc)
+            } else {
+                xa_fs_x64_merge_dup_rets(r1, dup_m, true, cons(vec![7, tgt], acc))
+            }
+        } else {
+            xa_fs_x64_merge_dup_rets(r1, dup_m, ((op == 7) || ((op == 8) || ((op == 21) || (op == 75)))), cons(ins, acc))
+        }
+    }
+}
+
+/// Find the maximum integer local label in `xs` (so synthetic labels for fallthrough return-stub merging never collide).
+// local
+fn xa_fs_x64_max_lbl(xs: Val, mx: Val) -> Val {
+    if xs.is_none() {
+        mx
+    } else {
+        let ins = head(xs);
+        xa_fs_x64_max_lbl(tail(xs), if ((head(ins) == 0) && numberp(nth(1, ins)) && (nth(1, ins) > mx)) {
+            nth(1, ins)
+        } else {
+            mx
+        })
+    }
+}
+
+/// Find the maximum integer local label across all x86-64 leaf IR lists in `irs`.
+// local
+fn xa_fs_x64_max_lbl_all(irs: Val, mx: Val) -> Val {
+    if irs.is_none() {
+        mx
+    } else {
+        xa_fs_x64_max_lbl_all(tail(irs), xa_fs_x64_max_lbl(head(irs), mx))
+    }
+}
+
+/// Insert synthetic labels before unlabeled 1..3-instruction fallthrough return stubs after conditional branches
+/// so duplicate labeled return stubs can tail-merge into them; returns `(cons rewritten-ir next-lbl)`.
+// local
+fn xa_fs_x64_label_fallthrough_rets(xs: Val, next_lbl: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        cons(reverse(acc), next_lbl)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (((op == 5) || (op == 6)) &&
+            pairp(r1) &&
+            (!(head(head(r1)) == 0)) &&
+            (!(xa_fs_x64_ret_stub(r1, 0, None)).is_none())) {
+            xa_fs_x64_label_fallthrough_rets(r1, al_wrap((next_lbl + 1)), cons(vec![0, next_lbl], cons(ins, acc)))
+        } else {
+            xa_fs_x64_label_fallthrough_rets(r1, next_lbl, cons(ins, acc))
+        }
+    }
+}
+
+/// True when x86-64 MIR opcode `op` is a pure register/ALU op safe to inline across a 1..2-insn jmp trampoline.
+// local
+fn xa_fs_x64_tramp_op_p(op: Val) -> Val {
+    (
+        (op == 1) ||
+        (
+            (op == 4) ||
+            (
+                (op == 11) ||
+                (
+                    (op == 12) ||
+                    (
+                        (op == 14) ||
+                        (
+                            (op == 23) ||
+                            (
+                                (op == 24) ||
+                                (
+                                    (op == 25) ||
+                                    ((op == 26) || ((op == 27) || ((op == 31) || ((op == 32) || ((op == 33) || (op == 163))))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// True when `l` is a local intra-leaf MIR label (integer or non-entry/non-trap string).
+// local
+fn xa_fs_x64_loc_lbl_p(l: Val, entry: Val) -> Val {
+    (numberp(l) || (stringp(l) && ((!(l == entry)) && (!(l == "rt_prim_oob")))))
+}
+
+/// Match 1..2 pure ops followed by `(7|8 L2)` after label `lbl`, returning `(ops-list . L2)` or `nil`.
+// local
+fn xa_fs_x64_tramp_body(xs: Val, lbl: Val, entry: Val, n: Val, acc: Val) -> Val {
+    if (xs.is_none() || (n > 2)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((n > 0) &&
+            ((op == 7) || (op == 8)) &&
+            al_truthy(&(xa_fs_x64_loc_lbl_p(nth(1, ins), entry))) &&
+            (!(nth(1, ins) == lbl))) {
+            cons(reverse(acc), nth(1, ins))
+        } else if al_truthy(&(xa_fs_x64_tramp_op_p(op))) {
+            xa_fs_x64_tramp_body(tail(xs), lbl, entry, al_wrap((n + 1)), cons(ins, acc))
+        } else {
+            None
+        }
+    }
+}
+
+/// Collect local labels `L -> (ops . L2)` that are 1..2-instruction unconditional-jump trampolines.
+// local
+fn xa_fs_x64_find_tramps(xs: Val, entry: Val, tm: Val) -> Val {
+    if xs.is_none() {
+        tm
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        if ((head(ins) == 0) && al_truthy(&(xa_fs_x64_loc_lbl_p(nth(1, ins), entry)))) {
+            let tb = xa_fs_x64_tramp_body(r1, nth(1, ins), entry, 0, None);
+            xa_fs_x64_find_tramps(r1, entry, (if tb.is_none() { tm } else { map_put(tm, nth(1, ins), tb) }))
+        } else {
+            xa_fs_x64_find_tramps(r1, entry, tm)
+        }
+    }
+}
+
+/// Inline 1..2-instruction jmp trampolines at `(7|8 L)` sites so double-jump chains collapse to one jump.
+// local
+fn xa_fs_x64_thread_jmps(xs: Val, tm: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (((op == 7) || (op == 8)) && tm.contains_key(nth(1, ins))) {
+            let tb = tm.get(nth(1, ins));
+            let ops = head(tb);
+            let tgt = tail(tb);
+            xa_fs_x64_thread_jmps(r1, tm, cons(vec![7, tgt], xa_rev_prepend(ops, acc)))
+        } else {
+            xa_fs_x64_thread_jmps(r1, tm, cons(ins, acc))
+        }
+    }
+}
+
+/// Collect loop-latch labels `L_lat -> (cmp-ins cc L_body L_exit)` where `(0 L_lat)` is `(cmp/test); (jcc L_body); (0 L_exit)`.
+// local
+fn xa_fs_x64_find_latches(xs: Val, entry: Val, lm: Val) -> Val {
+    if xs.is_none() {
+        lm
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        if ((head(ins) == 0) &&
+            al_truthy(&(xa_fs_x64_loc_lbl_p(nth(1, ins), entry))) &&
+            pairp(r1) &&
+            pairp(tail(r1)) &&
+            pairp(tail(tail(r1)))) {
+            let cins = head(r1);
+            let cop = head(cins);
+            let jins = head(tail(r1));
+            let jop = head(jins);
+            let eins = head(tail(tail(r1)));
+            if (((cop == 10) || (cop == 22) || (cop == 28)) &&
+                ((jop == 5) || (jop == 6)) &&
+                al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, jins)))) &&
+                al_truthy(&(xa_fs_x64_loc_lbl_p(nth(2, jins), entry))) &&
+                (head(eins) == 0) &&
+                al_truthy(&(xa_fs_x64_loc_lbl_p(nth(1, eins), entry)))) {
+                xa_fs_x64_find_latches(r1, entry, map_put(lm, nth(1, ins), vec![cins, nth(1, jins), nth(2, jins), nth(1, eins)]))
+            } else {
+                xa_fs_x64_find_latches(r1, entry, lm)
+            }
+        } else {
+            xa_fs_x64_find_latches(r1, entry, lm)
+        }
+    }
+}
+
+/// Return the local label of the first non-alignment instruction in `xs` if it is `(0 L)`, else `nil`.
+// local
+fn xa_fs_x64_next_lbl(xs: Val, entry: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let op = head(head(xs));
+        if ((op == 50) || (op == 51) || (op == 191)) {
+            xa_fs_x64_next_lbl(tail(xs), entry)
+        } else if ((op == 0) && al_truthy(&(xa_fs_x64_loc_lbl_p(nth(1, head(xs)), entry)))) {
+            nth(1, head(xs))
+        } else {
+            None
+        }
+    }
+}
+
+/// Invert top-tested loop entry `(7|8 L_lat)` immediately before `[align] (0 L_body)` into `cmp; (5 inv-cc L_exit)` fallthrough.
+// local
+fn xa_fs_x64_invert_prehead(xs: Val, entry: Val, lm: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (((op == 7) || (op == 8)) && lm.contains_key(nth(1, ins))) {
+            let lat = lm.get(nth(1, ins));
+            let nl = xa_fs_x64_next_lbl(r1, entry);
+            if ((!nl.is_none()) && (nl == nth(2, lat))) {
+                xa_fs_x64_invert_prehead(r1, entry, lm, cons(vec![5, xa_be_x64_invert_cc(nth(1, lat)), nth(3, lat)], cons(nth(0, lat), acc)))
+            } else {
+                xa_fs_x64_invert_prehead(r1, entry, lm, cons(ins, acc))
+            }
+        } else {
+            xa_fs_x64_invert_prehead(r1, entry, lm, cons(ins, acc))
+        }
+    }
+}
+
+/// Apply freestanding `-O2` x86-64 MIR cleanup using module-unique `next-lbl`; returns `(cons cleaned-ir next-lbl')`.
+// local
+fn xa_fs_x64_o2_clean(ir: Val, ext_trap_p: Val, next_lbl: Val) -> Val {
+    let a = xa_fs_x64_peep_mul10(ir, None);
+    let b = if al_truthy(&(ext_trap_p)) {
+        a
+    } else {
+        {
+            let om = xa_fs_x64_find_oob_lbls(a, None, HashMap::new());
+            if (om.len() == 0) {
+                a
+            } else {
+                xa_fs_x64_fold_inline_oob(a, om, None, None)
+            }
+        }
+    };
+    let lr = xa_fs_x64_label_fallthrough_rets(b, next_lbl, None);
+    let b1 = head(lr);
+    let nl1 = tail(lr);
+    let dm = xa_fs_x64_find_dup_rets(b1, None, HashMap::new(), HashMap::new());
+    if (dm.len() == 0) {
+        cons(b, next_lbl)
+    } else {
+        cons(xa_fs_x64_merge_dup_rets(b1, dm, None, None), nl1)
+    }
+}
+
+/// Run post-strip `-O2` jump-trampoline threading and top-tested loop-preheader inversion on normalized x86-64 MIR.
+// local
+fn xa_fs_x64_o2_post_norm(ir: Val) -> Val {
+    let entry = (if (pairp(ir) && (head(head(ir)) == 0)) { nth(1, head(ir)) } else { "" });
+    let tm = xa_fs_x64_find_tramps(ir, entry, HashMap::new());
+    let a = (if (tm.len() == 0) { ir } else { xa_fs_x64_thread_jmps(ir, tm, None) });
+    let lm = xa_fs_x64_find_latches(a, entry, HashMap::new());
+    if (lm.len() == 0) {
+        a
+    } else {
+        xa_fs_x64_invert_prehead(a, entry, lm, None)
+    }
+}
+
+/// Peephole, preserve call-traps under `ext-trap-p`, strip disallowed internal alignments, and relax each x86-64 leaf
+/// independently using module-unique synthetic labels (never colliding across leaves in `--emit-mir`).
+// local
+fn xa_fs_x64_prep_leaves(irs: Val, cmod: Val, o2_p: Val, ext_trap_p: Val, leaf_align: Val, next_lbl: Val, acc: Val) -> Val {
     if irs.is_none() {
         reverse(acc)
     } else {
         let ir0 = head(irs);
-        let ir1 = (if al_truthy(&(o2_p)) { xa_peephole_o2(ir0) } else { xa_peephole_for_mod(ir0, cmod) });
-        let ir2 = xa_be_x64_peep_keep_call_trap(xa_fs_x64_strip_align(xa_norm_insts(ir1), None), ext_trap_p);
+        let cr = if al_truthy(&(o2_p)) {
+            xa_fs_x64_o2_clean(xa_peephole_o2(ir0), ext_trap_p, next_lbl)
+        } else {
+            cons(xa_peephole_for_mod(ir0, cmod), next_lbl)
+        };
+        let ir1 = head(cr);
+        let nl1 = tail(cr);
+        let keep_a16 = (if al_truthy(&(o2_p)) { (leaf_align >= 16) } else { None });
+        let ir2a = xa_be_x64_peep_keep_call_trap(xa_fs_x64_strip_align(xa_norm_insts(ir1), keep_a16, None), ext_trap_p);
+        let ir2 = (if al_truthy(&(o2_p)) { xa_fs_x64_o2_post_norm(ir2a) } else { ir2a });
         let rel = xa_relax_code_chunk(ir2, 0, 0, None);
-        xa_fs_x64_prep_leaves(tail(irs), cmod, o2_p, ext_trap_p, cons(cons(nth(0, rel), nth(2, rel)), acc))
+        xa_fs_x64_prep_leaves(tail(irs), cmod, o2_p, ext_trap_p, leaf_align, nl1, cons(cons(nth(0, rel), nth(2, rel)), acc))
     }
 }
 
@@ -3638,7 +4402,7 @@ fn xa_fs_compile_backend(lmod: Val, leaves: Val, priv_m: Val, cfg: Val) -> Val {
         panic!("{}", "freestanding: generated constant/data pool is forbidden on freestanding targets")
     };
     let prepped = if al_truthy(&(is_x64)) {
-        xa_fs_x64_prep_leaves(raw_irs, cmod1, o2_p, ext_trap_p, None)
+        xa_fs_x64_prep_leaves(raw_irs, cmod1, o2_p, ext_trap_p, leaf_align, al_wrap((xa_fs_x64_max_lbl_all(raw_irs, 1000) + 1)), None)
     } else {
         xa_fs_a64_prep_leaves(raw_irs, None)
     };
@@ -3732,16 +4496,653 @@ fn xa_fs_build_outputs(cfg: Val, structs: Val, leaves: Val, lfuncs: Val, prepped
     reverse(outs_7)
 }
 
+/// Return `t` when AIR-L op `op` accepts a non-imm32 `i64` immediate suitable for freestanding loop hoisting on `is-x64`.
+// local
+fn xa_fs_hl_op_p(op: Val, is_x64: Val) -> Val {
+    if (op == "l.mul") {
+        true
+    } else {
+        if (op == "l.mulh") {
+            true
+        } else {
+            if (op == "l.umulh") {
+                true
+            } else {
+                if (op == "l.add") {
+                    true
+                } else {
+                    if (op == "l.sub") {
+                        true
+                    } else {
+                        if (op == "l.eq") {
+                            true
+                        } else {
+                            if (op == "l.ne") {
+                                true
+                            } else {
+                                if (op == "l.lt") {
+                                    true
+                                } else {
+                                    if (op == "l.le") {
+                                        true
+                                    } else {
+                                        if (op == "l.gt") {
+                                            true
+                                        } else {
+                                            if (op == "l.ge") {
+                                                true
+                                            } else {
+                                                if (op == "l.ult") {
+                                                    true
+                                                } else {
+                                                    if (op == "l.ule") {
+                                                        true
+                                                    } else {
+                                                        if (op == "l.ugt") {
+                                                            true
+                                                        } else {
+                                                            if (op == "l.uge") {
+                                                                true
+                                                            } else {
+                                                                if al_truthy(&(is_x64)) {
+                                                                    ((op == "l.and") || ((op == "l.or") || (op == "l.xor")))
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Return `c` when operand `arg` is a non-imm32 `i64` immediate (excluding `l.add` with `0`), else `nil`.
+// local
+fn xa_fs_hl_big_imm(op: Val, arg: Val) -> Val {
+    if (al_eq(xa_air_v_op_tag(arg), sym("imm-i")) &&
+        (!((op == "l.add") && (arg == vec![sym("imm-i"), 0])))) {
+        let c = xa_air_v_op_arg1(arg);
+        if (numberp(c) && (!f64p(c)) && (!al_truthy(&(xa_air_opt_kb_imm32_p(c))))) {
+            c
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Tally non-imm32 `i64` immediate operand occurrences in `insts[i..n)` into `(cnt-m . keys)`.
+// local
+fn xa_fs_hl_count_insts(insts: Val, i: Val, n: Val, is_x64: Val, cnt_m: Val, ks: Val) -> Val {
+    if (i >= n) {
+        cons(cnt_m, ks)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        if (al_truthy(&(xa_fs_hl_op_p(op, is_x64))) && pairp(args) && pairp(tail(args))) {
+            let c0 = xa_fs_hl_big_imm(op, nth(0, args));
+            let c1 = xa_fs_hl_big_imm(op, nth(1, args));
+            let r0 = if c0.is_none() {
+                cons(cnt_m, ks)
+            } else {
+                {
+                    let p = (if cnt_m.contains_key(c0) { cnt_m.get(c0) } else { 0 });
+                    cons(map_put(cnt_m, c0, al_wrap((p + 1))), (if (p == 0) { cons(c0, ks) } else { ks }))
+                }
+            };
+            let cm1 = head(r0);
+            let ks1 = tail(r0);
+            let r1 = if c1.is_none() {
+                r0
+            } else {
+                {
+                    let p = (if cm1.contains_key(c1) { cm1.get(c1) } else { 0 });
+                    cons(map_put(cm1, c1, al_wrap((p + 1))), (if (p == 0) { cons(c1, ks1) } else { ks1 }))
+                }
+            };
+            xa_fs_hl_count_insts(insts, al_wrap((i + 1)), n, is_x64, head(r1), tail(r1))
+        } else {
+            xa_fs_hl_count_insts(insts, al_wrap((i + 1)), n, is_x64, cnt_m, ks)
+        }
+    }
+}
+
+/// Tally non-imm32 `i64` immediate occurrences across all loop blocks `bids`.
+// local
+fn xa_fs_hl_count_blks(bids: Val, bm: Val, is_x64: Val, cnt_m: Val, ks: Val) -> Val {
+    if bids.is_none() {
+        cons(cnt_m, ks)
+    } else {
+        let iv = bm.get(head(bids));
+        let r = xa_fs_hl_count_insts(iv, 0, iv.len(), is_x64, cnt_m, ks);
+        xa_fs_hl_count_blks(tail(bids), bm, is_x64, head(r), tail(r))
+    }
+}
+
+/// Scan preheader instructions `iv[i..n)` for existing non-imm32 `(= (v i64) (l.add (imm-i k) (imm-i 0)))` defs into `k -> v`.
+// local
+fn xa_fs_hl_pre_defs(iv: Val, i: Val, n: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        let ins = al_vec_ref(iv, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let dsts = xa_air_inst_dsts(ins);
+        let args = xa_air_inst_args(ins);
+        let k = if ((op == "l.add") &&
+                pairp(dsts) &&
+                (xa_air_v_dst_type(head(dsts)).to_string() == "i64") &&
+                pairp(args) &&
+                pairp(tail(args)) &&
+                (nth(1, args) == vec![sym("imm-i"), 0]) &&
+                al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-i"))) {
+            xa_air_v_op_arg1(nth(0, args))
+        } else {
+            None
+        };
+        let m1 = if ((!k.is_none()) && numberp(k) && (!f64p(k)) && (!al_truthy(&(xa_air_opt_kb_imm32_p(k))))) {
+            map_put(m, k, nth(0, head(dsts)))
+        } else {
+            m
+        };
+        xa_fs_hl_pre_defs(iv, al_wrap((i + 1)), n, m1)
+    }
+}
+
+/// Pick the highest-frequency unchosen constant from `ks` in `cnt-m`.
+// local
+fn xa_fs_hl_pick_best(ks: Val, cnt_m: Val, taken: Val, best_k: Val, best_w: Val) -> Val {
+    if ks.is_none() {
+        best_k
+    } else {
+        let k = head(ks);
+        let w = cnt_m.get(k);
+        if ((!taken.contains_key(k)) && (w > best_w)) {
+            xa_fs_hl_pick_best(tail(ks), cnt_m, taken, k, w)
+        } else {
+            xa_fs_hl_pick_best(tail(ks), cnt_m, taken, best_k, best_w)
+        }
+    }
+}
+
+/// Select up to `rem` constants to hoist into preheader, reusing preheader defs in `pre-m` when present.
+/// Returns `(list km pins-km pins id)` where `pins-km` holds only newly prepended constants (dominating all of `pre`).
+// local
+fn xa_fs_hl_pick_n(ks: Val, cnt_m: Val, pre_m: Val, valtbl: Val, rem: Val, id: Val, km: Val, pkm: Val, ins_acc: Val) -> Val {
+    if (rem <= 0) {
+        vec![km, pkm, reverse(ins_acc), id]
+    } else {
+        let bk = xa_fs_hl_pick_best(ks, cnt_m, km, None, 0);
+        if bk.is_none() {
+            vec![km, pkm, reverse(ins_acc), id]
+        } else if pre_m.contains_key(bk) {
+            xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, al_wrap((rem - 1)), id, map_put(km, bk, pre_m.get(bk)), pkm, ins_acc)
+        } else {
+            let fr = xa_air_opt_fresh_var("_fshk_", id, valtbl);
+            let vn = head(fr);
+            let mi = xa_air_mk_inst(
+                vec![vec![vn, "i64"]],
+                "l.add",
+                vec![vec![sym("imm-i"), bk], vec![sym("imm-i"), 0]],
+                None,
+                None,
+                None
+            );
+            xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, al_wrap((rem - 1)), tail(fr), map_put(km, bk, vn), map_put(pkm, bk, vn), cons(mi, ins_acc))
+        }
+    }
+}
+
+/// Rewrite hoisted immediate operands in `insts[i..n)` to `(var vn)` according to `km`; returns new vec or `nil`.
+// local
+fn xa_fs_hl_rw_insts(insts: Val, i: Val, n: Val, is_x64: Val, km: Val, acc: Val, chg: Val) -> Val {
+    if (i >= n) {
+        if al_truthy(&(chg)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            None
+        }
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        if (al_truthy(&(xa_fs_hl_op_p(op, is_x64))) && pairp(args) && pairp(tail(args))) {
+            let a0 = nth(0, args);
+            let a1 = nth(1, args);
+            let c0 = xa_fs_hl_big_imm(op, a0);
+            let c1 = xa_fs_hl_big_imm(op, a1);
+            let h0 = ((!c0.is_none()) && km.contains_key(c0));
+            let h1 = ((!c1.is_none()) && km.contains_key(c1));
+            if (al_truthy(&(h0)) || al_truthy(&(h1))) {
+                let na0 = (if al_truthy(&(h0)) { vec![sym("var"), km.get(c0)] } else { a0 });
+                let na1 = (if al_truthy(&(h1)) { vec![sym("var"), km.get(c1)] } else { a1 });
+                let nins = xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    xa_air_inst_op(ins),
+                    cons(na0, cons(na1, tail(tail(args)))),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                );
+                xa_fs_hl_rw_insts(insts, al_wrap((i + 1)), n, is_x64, km, cons(nins, acc), true)
+            } else {
+                xa_fs_hl_rw_insts(insts, al_wrap((i + 1)), n, is_x64, km, cons(ins, acc), chg)
+            }
+        } else {
+            xa_fs_hl_rw_insts(insts, al_wrap((i + 1)), n, is_x64, km, cons(ins, acc), chg)
+        }
+    }
+}
+
+/// Rewrite hoisted immediate operands across every block in `bids`.
+// local
+fn xa_fs_hl_rw_blks(bids: Val, bm: Val, is_x64: Val, km: Val) -> Val {
+    if bids.is_none() {
+        bm
+    } else {
+        let b = head(bids);
+        let iv = bm.get(b);
+        let nv = xa_fs_hl_rw_insts(iv, 0, iv.len(), is_x64, km, None, None);
+        xa_fs_hl_rw_blks(tail(bids), (if nv.is_none() { bm } else { map_put(bm, b, nv) }), is_x64, km)
+    }
+}
+
+/// Prepend `pins` at the start of `pv` (before existing instructions so `br` compare-branch fusion stays intact).
+// local
+fn xa_fs_hl_vec_prepend(pins: Val, pv: Val, i: Val, n: Val, acc: Val) -> Val {
+    if pairp(pins) {
+        xa_fs_hl_vec_prepend(tail(pins), pv, i, n, cons(head(pins), acc))
+    } else if (i >= n) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        xa_fs_hl_vec_prepend(None, pv, al_wrap((i + 1)), n, cons(al_vec_ref(pv, i), acc))
+    }
+}
+
+/// Hoist non-imm32 loop-invariant constants across all natural loops `hdrs` into their preheaders.
+// local
+fn xa_fs_hl_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, blocks: Val, blkidx: Val, valtbl: Val, bm: Val, entry_ins: Val, id: Val, is_x64: Val, chg: Val) -> Val {
+    if hdrs.is_none() {
+        vec![bm, entry_ins, id, chg]
+    } else {
+        let h = head(hdrs);
+        let li = xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtbl);
+        let bids = nth(1, li);
+        let pre = nth(2, li);
+        if (pre.is_none() ||
+            (numberp(pre) && hm.contains_key(pre)) ||
+            (!(al_truthy(&(xa_air_opt_lh_loop_safe_p(bids, bm)))))) {
+            xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, id, is_x64, chg)
+        } else {
+            let cr = xa_fs_hl_count_blks(bids, bm, is_x64, HashMap::new(), None);
+            let pre_m = if al_eq(pre, sym("entry")) {
+                HashMap::new()
+            } else {
+                {
+                    let e0 = bm.get(0);
+                    let pm0 = xa_fs_hl_pre_defs(e0, 0, e0.len(), HashMap::new());
+                    if (numberp(pre) && (!(pre == 0))) {
+                        let pv0 = bm.get(pre);
+                        xa_fs_hl_pre_defs(pv0, 0, pv0.len(), pm0)
+                    } else {
+                        pm0
+                    }
+                }
+            };
+            let pr = xa_fs_hl_pick_n(tail(cr), head(cr), pre_m, valtbl, 4, id, HashMap::new(), HashMap::new(), None);
+            let km = nth(0, pr);
+            let pkm = nth(1, pr);
+            let pins = nth(2, pr);
+            let nid = nth(3, pr);
+            if (km.len() == 0) {
+                xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, nid, is_x64, chg)
+            } else {
+                let bm1 = xa_fs_hl_rw_blks(bids, bm, is_x64, km);
+                if pins.is_none() {
+                    xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, entry_ins, nid, is_x64, true)
+                } else if al_eq(pre, sym("entry")) {
+                    xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, xa_append_fast(entry_ins, pins), nid, is_x64, true)
+                } else {
+                    let pv = bm1.get(pre);
+                    let pv_rw = xa_fs_hl_rw_insts(pv, 0, pv.len(), is_x64, pkm, None, None);
+                    let pv2 = (if pv_rw.is_none() { pv } else { pv_rw });
+                    let npv = xa_fs_hl_vec_prepend(pins, pv2, 0, pv2.len(), None);
+                    xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, map_put(bm1, pre, npv), entry_ins, nid, is_x64, true)
+                }
+            }
+        }
+    }
+}
+
+/// Compute nearest common dominator of block ids `a` and `b` using immediate-dominator map `idom` and RPO numbering `rn`.
+// local
+fn xa_fs_hl_lca(a: Val, b: Val, idom: Val, rn: Val) -> Val {
+    if (a == b) {
+        a
+    } else if (rn.get(a) > rn.get(b)) {
+        let pa = idom.get(a);
+        if (pa.is_none() || (pa == a)) {
+            0
+        } else {
+            xa_fs_hl_lca(pa, b, idom, rn)
+        }
+    } else {
+        let pb = idom.get(b);
+        if (pb.is_none() || (pb == b)) {
+            0
+        } else {
+            xa_fs_hl_lca(a, pb, idom, rn)
+        }
+    }
+}
+
+/// Collect per-constant `(lca-blk . use-count)` across reachable blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
+// local
+fn xa_fs_hl_scan_const_blks(bm: Val, b: Val, nb: Val, is_x64: Val, idom: Val, rn: Val, lca_m: Val, cnt_m: Val, ks: Val) -> Val {
+    if (b >= nb) {
+        vec![lca_m, cnt_m, ks]
+    } else if (!rn.contains_key(b)) {
+        xa_fs_hl_scan_const_blks(bm, al_wrap((b + 1)), nb, is_x64, idom, rn, lca_m, cnt_m, ks)
+    } else {
+        let iv = bm.get(b);
+        let cm = head(xa_fs_hl_count_insts(iv, 0, iv.len(), is_x64, HashMap::new(), None));
+        let pm = xa_fs_hl_pre_defs(iv, 0, iv.len(), HashMap::new());
+        let r = xa_fs_hl_upd_blks(xa_append_fast(map_keys(cm), map_keys(pm)), b, idom, rn, lca_m, cnt_m, ks);
+        xa_fs_hl_scan_const_blks(bm, al_wrap((b + 1)), nb, is_x64, idom, rn, nth(0, r), nth(1, r), nth(2, r))
+    }
+}
+
+/// Update `(lca-m cnt-m ks)` with every constant in `ck` seen in block `b`.
+// local
+fn xa_fs_hl_upd_blks(ck: Val, b: Val, idom: Val, rn: Val, lca_m: Val, cnt_m: Val, ks: Val) -> Val {
+    if ck.is_none() {
+        vec![lca_m, cnt_m, ks]
+    } else {
+        let k = head(ck);
+        if lca_m.contains_key(k) {
+            xa_fs_hl_upd_blks(tail(ck), b, idom, rn, map_put(lca_m, k, xa_fs_hl_lca(lca_m.get(k), b, idom, rn)), map_put(cnt_m, k, al_wrap((cnt_m.get(k) + 1))), ks)
+        } else {
+            xa_fs_hl_upd_blks(tail(ck), b, idom, rn, map_put(lca_m, k, b), map_put(cnt_m, k, 1), cons(k, ks))
+        }
+    }
+}
+
+/// Filter constants appearing in `>= 2` blocks whose LCA is `lca` (never promoting across calls).
+// local
+fn xa_fs_hl_pick_multi(ks: Val, lca_m: Val, cnt_m: Val, valtbl: Val, id: Val, target_m: Val, km: Val, pins_m: Val) -> Val {
+    if ks.is_none() {
+        vec![km, pins_m]
+    } else {
+        let k = head(ks);
+        if (cnt_m.get(k) < 2) {
+            xa_fs_hl_pick_multi(tail(ks), lca_m, cnt_m, valtbl, id, target_m, km, pins_m)
+        } else {
+            let lca = lca_m.get(k);
+            let fr = xa_air_opt_fresh_var("_fslca_", id, valtbl);
+            let vn = head(fr);
+            let mi = xa_air_mk_inst(
+                vec![vec![vn, "i64"]],
+                "l.add",
+                vec![vec![sym("imm-i"), k], vec![sym("imm-i"), 0]],
+                None,
+                None,
+                None
+            );
+            let prev = (if pins_m.contains_key(lca) { pins_m.get(lca) } else { None });
+            xa_fs_hl_pick_multi(tail(ks), lca_m, cnt_m, valtbl, tail(fr), map_put(target_m, k, lca), map_put(km, k, vn), map_put(pins_m, lca, cons(mi, prev)))
+        }
+    }
+}
+
+/// Replace `(= (old i64) (l.add (imm-i k) (imm-i 0)))` for `k` in `km` by recording `old -> (var new)` in `subst`, dropping old def.
+// local
+fn xa_fs_hl_drop_dups(iv: Val, i: Val, n: Val, km: Val, acc: Val, subst: Val) -> Val {
+    if (i >= n) {
+        cons(xa_air_list_to_vec(reverse(acc)), subst)
+    } else {
+        let ins = al_vec_ref(iv, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let dsts = xa_air_inst_dsts(ins);
+        let args = xa_air_inst_args(ins);
+        let k = if ((op == "l.add") &&
+                pairp(dsts) &&
+                (xa_air_v_dst_type(head(dsts)).to_string() == "i64") &&
+                pairp(args) &&
+                pairp(tail(args)) &&
+                (nth(1, args) == vec![sym("imm-i"), 0]) &&
+                al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-i"))) {
+            xa_air_v_op_arg1(nth(0, args))
+        } else {
+            None
+        };
+        if ((!k.is_none()) && km.contains_key(k)) {
+            xa_fs_hl_drop_dups(iv, al_wrap((i + 1)), n, km, acc, map_put(subst, nth(0, head(dsts)), vec![sym("var"), km.get(k)]))
+        } else {
+            xa_fs_hl_drop_dups(iv, al_wrap((i + 1)), n, km, cons(ins, acc), subst)
+        }
+    }
+}
+
+/// Apply LCA constant deduplication across all blocks `b..nb-1` (only for call-free functions).
+// local
+fn xa_fs_hl_dedup_lca_pass1(bm: Val, b: Val, nb: Val, is_x64: Val, km: Val, pins_m: Val, subst: Val) -> Val {
+    if (b >= nb) {
+        cons(bm, subst)
+    } else {
+        let iv0 = bm.get(b);
+        let dr = xa_fs_hl_drop_dups(iv0, 0, iv0.len(), km, None, subst);
+        let iv1 = head(dr);
+        let rw = xa_fs_hl_rw_insts(iv1, 0, iv1.len(), is_x64, km, None, None);
+        let iv2 = (if rw.is_none() { iv1 } else { rw });
+        let iv3 = if pins_m.contains_key(b) {
+            xa_fs_hl_vec_prepend(pins_m.get(b), iv2, 0, iv2.len(), None)
+        } else {
+            iv2
+        };
+        xa_fs_hl_dedup_lca_pass1(map_put(bm, b, iv3), al_wrap((b + 1)), nb, is_x64, km, pins_m, tail(dr))
+    }
+}
+
+/// Substitute dropped duplicate `l.add (imm-i k) 0` variable names across every instruction and terminator of `blocks`.
+// local
+fn xa_fs_hl_subst_blks(blks: Val, subst: Val, acc: Val) -> Val {
+    if blks.is_none() {
+        reverse(acc)
+    } else {
+        let blk = head(blks);
+        let iv = xa_air_blk_insts(blk);
+        let niv = xa_air_opt_subst_insts_if_changed(iv, 0, iv.len(), subst);
+        let ntm = if xa_air_blk_term(blk).is_none() {
+            None
+        } else {
+            xa_air_opt_subst_term(xa_air_blk_term(blk), subst)
+        };
+        let nblk = xa_air_mk_blk(
+            xa_air_blk_id(blk),
+            xa_air_blk_name(blk),
+            xa_air_blk_params(blk),
+            niv,
+            ntm,
+            xa_air_blk_attrs(blk)
+        );
+        xa_fs_hl_subst_blks(tail(blks), subst, cons(nblk, acc))
+    }
+}
+
+/// True when every block `b..nb-1` is free of calls/barriers (`xa-air-opt-lh-loop-safe-p`).
+// local
+fn xa_fs_hl_all_safe_p(bm: Val, b: Val, nb: Val) -> Val {
+    if (b >= nb) {
+        true
+    } else if (!(al_truthy(&(xa_air_opt_lh_loop_safe_p(vec![b], bm))))) {
+        None
+    } else {
+        xa_fs_hl_all_safe_p(bm, al_wrap((b + 1)), nb)
+    }
+}
+
+/// Hoist non-imm32 `i64` constants out of call-free natural loops and share cross-block duplicates at their dominator LCA.
+// local
+fn xa_fs_hoist_imm64_fn(fn_: Val, is_x64: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = (if vecp(blocks) { blocks.len() } else { 0 });
+    let blkidx = xa_air_fn_blkidx(fn_);
+    if ((nb <= 1) ||
+        blkidx.is_none() ||
+        (!(al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))))) ||
+        al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) ||
+        al_truthy(&(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks)))) {
+        fn_
+    } else {
+        let valtbl = xa_air_fn_valtbl(fn_);
+        let pri = xa_air_opt_blks_pri(blocks, blkidx);
+        let preds_m = nth(0, pri);
+        let rpo = nth(1, pri);
+        let idom = nth(2, pri);
+        let hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, HashMap::new());
+        if (hm.len() == 0) {
+            fn_
+        } else {
+            let rn = xa_air_opt_build_rpo_num(rpo, 0, HashMap::new());
+            let bm0 = xa_air_opt_licm_bm_init(blocks, 0, nb, HashMap::new());
+            let hdrs = xa_air_opt_licm_headers(rpo, hm, None);
+            let res = xa_fs_hl_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm0, None, 0, is_x64, None);
+            let bm1 = nth(0, res);
+            let do_lca = (if (nth(1, res)).is_none() { xa_fs_hl_all_safe_p(bm1, 0, nb) } else { None });
+            let sc = if al_truthy(&(do_lca)) {
+                xa_fs_hl_scan_const_blks(bm1, 0, nb, is_x64, idom, rn, HashMap::new(), HashMap::new(), None)
+            } else {
+                None
+            };
+            let pm = if sc.is_none() {
+                None
+            } else {
+                xa_fs_hl_pick_multi(nth(2, sc), nth(0, sc), nth(1, sc), valtbl, 0, HashMap::new(), HashMap::new(), HashMap::new())
+            };
+            let has_lca = ((!pm.is_none()) && ((nth(0, pm)).len() > 0));
+            let lp = if al_truthy(&(has_lca)) {
+                xa_fs_hl_dedup_lca_pass1(bm1, 0, nb, is_x64, nth(0, pm), nth(1, pm), HashMap::new())
+            } else {
+                None
+            };
+            let bm2 = (if al_truthy(&(has_lca)) { head(lp) } else { bm1 });
+            let subst = (if al_truthy(&(has_lca)) { tail(lp) } else { None });
+            let chg = al_or(nth(3, res), || has_lca);
+            if (!al_truthy(&(chg))) {
+                fn_
+            } else {
+                let blks0 = xa_air_opt_licm_blks_from_bm(blocks, 0, nb, bm2, None);
+                let blks1 = if (al_truthy(&(has_lca)) && (subst.len() > 0)) {
+                    xa_fs_hl_subst_blks(blks0, subst, None)
+                } else {
+                    blks0
+                };
+                let blks2 = if (nth(1, res)).is_none() {
+                    blks1
+                } else {
+                    xa_air_opt_licm_entry_pre(blks1, nth(1, res), blkidx, valtbl)
+                };
+                xa_air_opt_rebuild_fn(fn_, xa_air_list_to_vec(blks2))
+            }
+        }
+    }
+}
+
+/// Attach `"loop-opt"` and `"no-loop-vec"` to each freestanding `-O2` AIR-L function so full scalar AIR-L `-O2` runs.
+// local
+fn xa_fs_tag_o2_fns(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        let as0 = xa_air_fn_attrs(fn_);
+        let as1 = (if al_truthy(&(xa_air_v_has_attr_p(as0, "loop-opt"))) { as0 } else { cons("loop-opt", as0) });
+        let as2 = if al_truthy(&(xa_air_v_has_attr_p(as1, "no-loop-vec"))) {
+            as1
+        } else {
+            cons("no-loop-vec", as1)
+        };
+        let nfn = xa_air_mk_fn(
+            xa_air_fn_name(fn_),
+            xa_air_fn_params(fn_),
+            xa_air_fn_rets(fn_),
+            xa_air_fn_effects(fn_),
+            xa_air_fn_caps(fn_),
+            xa_air_fn_blocks(fn_),
+            xa_air_fn_valtbl(fn_),
+            xa_air_fn_valord(fn_),
+            xa_air_fn_blkidx(fn_),
+            as2
+        );
+        xa_fs_tag_o2_fns(tail(fns), cons(nfn, acc))
+    }
+}
+
+/// Apply `xa-fs-hoist-imm64-fn` to every function in a freestanding `-O2` AIR-L module.
+// local
+fn xa_fs_hoist_imm64_fns(fns: Val, is_x64: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        xa_fs_hoist_imm64_fns(tail(fns), is_x64, cons(xa_fs_hoist_imm64_fn(head(fns), is_x64), acc))
+    }
+}
+
+/// Run freestanding AIR-L optimization (`-O2` attaches `loop-opt` + `no-loop-vec` and hoists non-imm32 loop constants).
+// local
+fn xa_fs_opt_lmod(m0: Val, o2_p: Val, is_x64: Val) -> Val {
+    let m1 = if al_truthy(&(o2_p)) {
+        xa_air_mk_mod(
+            xa_air_mod_name(m0),
+            xa_air_mod_data(m0),
+            xa_fs_tag_o2_fns(xa_air_mod_funcs(m0), None),
+            xa_air_mod_attrs(m0)
+        )
+    } else {
+        m0
+    };
+    let opt = xa_air_opt_l_mod(m1);
+    let lmod0 = if al_truthy(&(xa_air_err_p(opt))) {
+        panic!("{}", concat("freestanding AIR-L opt failed: ", tail(opt).to_string()))
+    } else {
+        tail(opt)
+    };
+    if al_truthy(&(o2_p)) {
+        xa_air_mk_mod(
+            xa_air_mod_name(lmod0),
+            xa_air_mod_data(lmod0),
+            xa_fs_hoist_imm64_fns(xa_air_mod_funcs(lmod0), is_x64, None),
+            xa_air_mod_attrs(lmod0)
+        )
+    } else {
+        lmod0
+    }
+}
+
 /// Main freestanding compiler CLI entrypoint (`x86-64-none`, `aarch64-none`); returns `0` on success.
 // !caps: (!io !fs !try)
 pub fn xa_fs_compile_cli(av: Val) -> Val {
     let opts = xa_fs_parse_cli(av, HashMap::new());
     let cfg = xa_fs_validate_opts(opts);
     let isa = cfg[1];
+    let is_x64 = cfg[2];
     let fpath = cfg[3];
     let sym_pfx = cfg[11];
     let trap_mode = cfg[13];
     let trap_sym = cfg[14];
+    let o2_p = cfg[15];
     let allow_priv = cfg[16];
     let allow_fp = cfg[17];
     let qdefs = cfg[18];
@@ -3758,12 +5159,7 @@ pub fn xa_fs_compile_cli(av: Val) -> Val {
     let _sval = xa_fs_validate_leaf_syms(leaves, trap_mode, trap_sym, HashMap::new());
     let routines = xa_air_rt_s_expand_mod(forms);
     let m0 = xa_air_rt_lower_mod("freestanding", routines, isa);
-    let opt = xa_air_opt_l_mod(m0);
-    let lmod = if al_truthy(&(xa_air_err_p(opt))) {
-        panic!("{}", concat("freestanding AIR-L opt failed: ", tail(opt).to_string()))
-    } else {
-        tail(opt)
-    };
+    let lmod = xa_fs_opt_lmod(m0, o2_p, is_x64);
     let vr = xa_air_verify_mod_opts(lmod, true);
     let _vchk = if al_truthy(&(head(vr))) {
         true

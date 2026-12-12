@@ -209,9 +209,10 @@ def xa_mod_rw_struct_fields(fields, tpset, env, acc):
         else:
             return xa_mod_rw_struct_fields(tail(fields), tpset, env, cons(sp, acc))
 
-# Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
-# keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
-def xa_mod_rw_data_vars(vars, curmod, tpset, env, acc):
+# Qualifies ADT variant constructor names with the current module prefix, auto-promotes bare 0-arity type
+# fields in the module's scope before qualifying each variant's field types, and keeps malformed variants
+# and an improper variant tail verbatim for the post-expansion `data` validator.
+def xa_mod_rw_data_vars(vars, curmod, alltyps, tpset, env, acc):
     if (vars is None):
         return reverse(acc)
     elif (not pairp(vars)):
@@ -221,14 +222,15 @@ def xa_mod_rw_data_vars(vars, curmod, tpset, env, acc):
         if symbolp(v):
             vn = string_downcase(str(v))
             nv = (v if (curmod is None) else string_to_symbol((curmod + ("/" + vn))))
-            return xa_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(nv, acc))
+            return xa_mod_rw_data_vars(tail(vars), curmod, alltyps, tpset, env, cons(nv, acc))
         elif pairp(v):
             vn = string_downcase(str(head(v)))
             nv = (head(v) if (curmod is None) else string_to_symbol((curmod + ("/" + vn))))
-            rfs = xa_mod_rw_struct_fields(tail(v), tpset, env, None)
-            return xa_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(cons(nv, rfs), acc))
+            fspecs = xa_mac_rewrite_fields_type_promote(tail(v), alltyps, tpset, None)
+            rfs = xa_mod_rw_struct_fields(fspecs, tpset, env, None)
+            return xa_mod_rw_data_vars(tail(vars), curmod, alltyps, tpset, env, cons(cons(nv, rfs), acc))
         else:
-            return xa_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(v, acc))
+            return xa_mod_rw_data_vars(tail(vars), curmod, alltyps, tpset, env, cons(v, acc))
 
 # Qualifies a top-level `struct`/`data` header symbol (or generic `(Name T...)` head) with the current module prefix.
 def xa_mod_rw_top_hdr(hdr, curmod):
@@ -867,7 +869,8 @@ def xa_mod_rw_top_list_u(global_decls, partial, forms, env, stk, acc):
                 tpset = xa_str_list_to_avl(nth(2, hinfo), None)
                 alltypmap = xa_mod_all_types_env(env)
                 alltyps = xa_mod_put_tdecls(xa_avl_keys_stk([alltypmap], None), alltypmap, xa_avl_put("__all_tparams", tpset, global_decls))
-                fields = xa_mac_struct_fields_in_with(f, alltyps, tpset)
+                fields0 = xa_mac_struct_fields_in_with(f, alltyps, tpset)
+                fields = xa_mac_rewrite_fields_type_promote(fields0, alltyps, tpset, None)
                 qname = (nth(0, hinfo) if (curmod is None) else (curmod + ("/" + nth(0, hinfo))))
                 _fchk = xa_mac_validate_fields(fields, "Struct error", qname, None)
                 nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod)
@@ -876,8 +879,10 @@ def xa_mod_rw_top_list_u(global_decls, partial, forms, env, stk, acc):
             elif al_equal(hn, "data"):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Data error")
                 tpset = xa_str_list_to_avl(nth(2, hinfo), None)
+                alltypmap = xa_mod_all_types_env(env)
+                alltyps = xa_mod_put_tdecls(xa_avl_keys_stk([alltypmap], None), alltypmap, xa_avl_put("__all_tparams", tpset, global_decls))
                 nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod)
-                nvs = xa_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None)
+                nvs = xa_mod_rw_data_vars(tail(tail(f)), curmod, alltyps, tpset, env, None)
                 return xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
             elif al_equal(hn, "type"):
                 if ((xa_proper_list_p(f) is None) or (not al_equal(xa_list_len(f), 3))):
@@ -1479,7 +1484,7 @@ def xa_mod_ifm_types(ifm, acc):
             return xa_mod_ifm_types(tail(ifm), acc)
         else:
             nm = string_downcase(nth(1, m))
-            arity = (nth(2, m) if al_equal(hn, sym("__xa_type_meta")) else (nth(4, m) if (pairp(tail(tail(tail(tail(m))))) and numberp(nth(4, m))) else 0))
+            arity = (nth(2, m) if (al_equal(hn, sym("__xa_type_meta")) or al_equal(hn, sym("__xa_newtype_meta"))) else (nth(4, m) if (pairp(tail(tail(tail(tail(m))))) and numberp(nth(4, m))) else 0))
             return xa_mod_ifm_types(tail(ifm), xa_avl_put(nm, arity, acc))
 
 # Module-system expander returning `(expanded-forms . top-unqual)` with optional sibling metadata and trait checks.
@@ -3543,8 +3548,9 @@ def xa_ta_rw_struct_fields(fields, submap, sdmap, tamap, tlim, acc):
         else:
             return xa_ta_rw_struct_fields(tail(fields), submap, sdmap, tamap, tlim, cons(sp, acc))
 
-# Expands type aliases across all variant field lists of a `data` declaration (an improper variant tail is kept).
-def xa_ta_rw_data_vars(vars, submap, sdmap, tamap, tlim, acc):
+# Expands type aliases across all variant field lists of a `data` declaration, auto-promoting bare 0-arity
+# declared/alias/builtin/type-param fields first (an improper variant or field tail is kept verbatim).
+def xa_ta_rw_data_vars(vars, declstbl, tpset, submap, sdmap, tamap, tlim, acc):
     if (vars is None):
         return reverse(acc)
     elif (not pairp(vars)):
@@ -3552,9 +3558,10 @@ def xa_ta_rw_data_vars(vars, submap, sdmap, tamap, tlim, acc):
     else:
         v = head(vars)
         if pairp(v):
-            return xa_ta_rw_data_vars(tail(vars), submap, sdmap, tamap, tlim, cons(cons(head(v), xa_ta_rw_struct_fields(tail(v), submap, sdmap, tamap, tlim, None)), acc))
+            fspecs = xa_mac_rewrite_fields_type_promote(tail(v), declstbl, tpset, None)
+            return xa_ta_rw_data_vars(tail(vars), declstbl, tpset, submap, sdmap, tamap, tlim, cons(cons(head(v), xa_ta_rw_struct_fields(fspecs, submap, sdmap, tamap, tlim, None)), acc))
         else:
-            return xa_ta_rw_data_vars(tail(vars), submap, sdmap, tamap, tlim, cons(v, acc))
+            return xa_ta_rw_data_vars(tail(vars), declstbl, tpset, submap, sdmap, tamap, tlim, cons(v, acc))
 
 # Populates a temporary `__typ_decl:` lookup table from struct/data/alias maps for single-field struct parsing.
 def xa_ta_put_decls(ks, src, ista, stbl):
@@ -3596,14 +3603,17 @@ def xa_ta_rw_top_loop(forms, sdmap, declstbl, tamap, tlim, acc):
                 tps = nth(2, hinfo)
                 tpset = xa_str_list_to_avl(tps, None)
                 sub0 = xa_ta_tpset_submap(tps, None)
-                fields = xa_mac_struct_fields_in_with(f, declstbl, tpset)
+                fields0 = xa_mac_struct_fields_in_with(f, declstbl, tpset)
+                fields = xa_mac_rewrite_fields_type_promote(fields0, declstbl, tpset, None)
                 nfields = xa_ta_rw_struct_fields(fields, sub0, sdmap, tamap, tlim, None)
                 return xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(cons(head(f), cons(hdr, nfields)), acc))
             elif al_equal(hn, "data"):
                 hdr = nth(1, f)
                 hinfo = xa_parse_type_hdr(hdr, "Data error")
-                sub0 = xa_ta_tpset_submap(nth(2, hinfo), None)
-                nvs = xa_ta_rw_data_vars(tail(tail(f)), sub0, sdmap, tamap, tlim, None)
+                tps = nth(2, hinfo)
+                tpset = xa_str_list_to_avl(tps, None)
+                sub0 = xa_ta_tpset_submap(tps, None)
+                nvs = xa_ta_rw_data_vars(tail(tail(f)), declstbl, tpset, sub0, sdmap, tamap, tlim, None)
                 return xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(cons(head(f), cons(hdr, nvs)), acc))
             elif (al_equal(hn, "def") or
                 al_equal(hn, "def-") or

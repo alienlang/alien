@@ -875,8 +875,18 @@
            ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fx* i 3) 255))))
       (mk-pal256 (fx+ i 1) (strbuf-push-byte! s2 (fx- 255 i))))))
 
+;; Appends h 4-pixel pal8 scanlines with filter byte ft and payload bytes (b0 b1 b2 b3) into sb.
+(def- mk-pal8-rows ((h i64) (ft i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i h)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb ft))
+           ((s2 !strbuf) (strbuf-push-byte! s1 b0))
+           ((s3 !strbuf) (strbuf-push-byte! s2 b1))
+           ((s4 !strbuf) (strbuf-push-byte! s3 b2)))
+      (mk-pal8-rows h ft b0 b1 b2 b3 (fx+ i 1) (strbuf-push-byte! s4 b3)))))
+
 ;; Verifies direct 1-pass 8-bit palette decoder across RGB/RGBA(tRNS), tail widths (5px), None->Up/Avg/Paeth transitions,
-;; pn=256 high-bit indices in byte 3 of u32 groups, and out-of-range index rejection in both body and tail pixels.
+;; pn=256 high-bit indices in byte 3 of u32 groups, OOB rejection in body & tail, and tall 6000-row O(1)-stack decoding.
 (def- test-pal8-fast-path () -> bool
   (let* ((plte (bytes-of (list 10 20 30 40 50 60 70 80 90 100 110 120 130 140 150) (strbuf-new 15)))
          (trns (bytes-of (list 0 128 200 255) (strbuf-new 4)))
@@ -896,17 +906,35 @@
          (raw-256 (bytes-of (list 0 1 2 3 200 128 255  0 10 20 30 255 0 199) (strbuf-new 14)))
          (p-256 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 6 2 8 3 0))
                      (mk-chunk "PLTE" plte256) (mk-chunk "IDAT" (z/zlib-compress raw-256)) (mk-chunk "IEND" "")))
-         ;; Out-of-range index 5 in 1..3px tail of None row (pixel 4 of width 5) and on Up row
+         ;; Out-of-range index 5 in 4px body (pixel 1), in 1..3px tail (pixel 4), and on Up row
          (raw-oob0 (bytes-of (list 0 0 1 2 3 5) (strbuf-new 6)))
+         (raw-oob-body (bytes-of (list 0 0 5 2 3 4) (strbuf-new 6)))
          (raw-oob1 (bytes-of (list 0 0 1 2 3 4  2 0 0 0 0 1) (strbuf-new 12)))
+         (raw-oob2 (bytes-of (list 0 5 5 0 0) (strbuf-new 5)))
+         (raw-oob4 (bytes-of (list 0 5 6 255 5) (strbuf-new 5)))
          (p-oob0 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 1 8 3 0))
                       (mk-chunk "PLTE" plte) (mk-chunk "IDAT" (z/zlib-compress raw-oob0)) (mk-chunk "IEND" "")))
+         (p-oob-body (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 1 8 3 0))
+                          (mk-chunk "PLTE" plte) (mk-chunk "IDAT" (z/zlib-compress raw-oob-body)) (mk-chunk "IEND" "")))
          (p-oob1 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 2 8 3 0))
                       (mk-chunk "PLTE" plte) (mk-chunk "IDAT" (z/zlib-compress raw-oob1)) (mk-chunk "IEND" "")))
+         ;; Tall 4x6000 pal8 (None RGB and Sub RGB): verifies O(1)-stack self-recursion under Wasm32 --wasm-no-tail-call.
+         (p-tall-none (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 4 6000 8 3 0)) (mk-chunk "PLTE" plte)
+                           (mk-chunk "IDAT" (z/zlib-compress (mk-pal8-rows 6000 0 0 1 2 3 0 (strbuf-new 30000))))
+                           (mk-chunk "IEND" "")))
+         (p-tall-sub (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 4 6000 8 3 0)) (mk-chunk "PLTE" plte)
+                          (mk-chunk "IDAT" (z/zlib-compress (mk-pal8-rows 6000 1 0 1 1 1 0 (strbuf-new 30000))))
+                          (mk-chunk "IEND" "")))
+         (p-oob2 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 4 1 8 3 0))
+                      (mk-chunk "PLTE" plte) (mk-chunk "IDAT" (z/zlib-compress raw-oob2)) (mk-chunk "IEND" "")))
+         (p-oob4 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 4 1 8 3 0))
+                      (mk-chunk "PLTE" plte) (mk-chunk "IDAT" (z/zlib-compress raw-oob4)) (mk-chunk "IEND" "")))
          (im-rgb (png/pngdecoded-image (ok-dec (png/png-decode p-rgb) "pal8-rgb")))
          (im-rgba (png/pngdecoded-image (ok-dec (png/png-decode p-rgba) "pal8-rgba")))
          (im-ap (png/pngdecoded-image (ok-dec (png/png-decode p-ap) "pal8-ap")))
-         (im-256 (png/pngdecoded-image (ok-dec (png/png-decode p-256) "pal8-256"))))
+         (im-256 (png/pngdecoded-image (ok-dec (png/png-decode p-256) "pal8-256")))
+         (im-tn (png/pngdecoded-image (ok-dec (png/png-decode p-tall-none) "pal8-tall-none")))
+         (im-ts (png/pngdecoded-image (ok-dec (png/png-decode p-tall-sub) "pal8-tall-sub"))))
     (and (fx= (img/image-channels im-rgb) 3)
          (fx= (img/image-byte-at im-rgb 0) 10)
          (fx= (img/image-byte-at im-rgb 14) 150)
@@ -929,8 +957,15 @@
          (fx= (img/image-byte-at im-256 11) 55)
          (fx= (img/image-byte-at im-256 15) 255)
          (fx= (img/image-byte-at im-256 27) 255)
+         (fx= (img/image-height im-tn) 6000)
+         (fx= (img/image-byte-at im-tn 71999) 120)
+         (fx= (img/image-height im-ts) 6000)
+         (fx= (img/image-byte-at im-ts 71999) 120)
          (match (png/png-decode-image p-oob0) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil))
-         (match (png/png-decode-image p-oob1) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil)))))
+         (match (png/png-decode-image p-oob-body) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil))
+         (match (png/png-decode-image p-oob1) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil))
+         (match (png/png-decode-image p-oob2) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil))
+         (match (png/png-decode-image p-oob4) ((res/Err m) (equal m "png: palette index out of range")) ((res/Ok _) nil)))))
 
 ;; Runs all png pure tests.
 (def main () -> str

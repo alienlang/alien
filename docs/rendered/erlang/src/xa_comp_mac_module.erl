@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mod_all_types_env/1, xa_mod_collect_typs_unqual/4, xa_mod_type_arity/2, xa_mod_rw_ret_sig/3, xa_mod_ret_result_p/4, xa_mod_result_tn/1, xa_mod_rw_struct_fields/4, xa_mod_rw_data_vars/5, xa_mod_rw_top_hdr/2, xa_mod_env_with_tpset/2, xa_mod_rw_hdr_tnames/3, xa_mod_rw_hdr_tcon/2, xa_mod_rw_hdr_tcons/3, xa_mod_rw_where_cons/4, xa_mod_rw_type_all/4, xa_mod_rw_def_hdr_cons/2, xa_mod_rw_def_form/2, xa_mod_put_tdecls/3, xa_mod_mac_param_lex/2, xa_mod_env_mt/1, xa_mfl_copyset/3, xa_mod_rw_def_copy/2, xa_mod_rw_defmacro_form/2, xa_mod_rw_trait_name/2, xa_mod_rw_method_name/3, xa_mod_tp_set/2, xa_mod_rw_trait_ctrs/4, xa_mod_rw_trait_msig/3, xa_mod_rw_trait_method/5, xa_mod_rw_trait_methods/6, xa_mod_rw_super_spec/2, xa_mod_rw_super_list/3, xa_mod_rw_super_entry/2, xa_mod_rw_trait_form/2, xa_mod_rw_impl_method/4, xa_mod_rw_impl_methods/5, xa_mod_rw_assoc_decl/4, xa_mod_rw_assoc_bind/2, xa_mod_rw_impl_form/2, xa_mod_rw_cimpl_form/2, xa_mod_rw_pimpl_form/2, xa_mod_pimpl_tp_set/2, xa_mod_rw_pimpl_tps/3, xa_mod_rw_top_list_u/6, xa_mod_rw_top_list/6, xa_mod_priv_keys_loop/4, xa_mod_build_privmap_loop/3, xa_mod_ac_inc/2, xa_mod_ac_inc_list/2, xa_mod_ac_consume/2, xa_mod_struct_field_keys/3, xa_mod_struct_gen_keys/2, xa_mod_data_field_keys/3, xa_mod_data_var_keys/2, xa_mod_data_gen_keys/2, xa_mod_put_exp_keys/3, xa_mod_build_authcounts/3, xa_mod_imp_only_set/2, xa_mod_imp_unqual_opts/3, xa_mod_imp_add_types/6, xa_mod_imp_types_step/3, xa_mod_top_decl_defs/4, xa_mod_valid_str_list_p/1, xa_mod_valid_typ_list_p/1, xa_mod_valid_meta_p/1, xa_mod_avl_from_strs/3, xa_mod_avl_from_typs/2, xa_mod_ifm_mods/2, xa_mod_seed_exptyps/3, xa_mod_exported_typ_pairs/4, xa_mod_exported_nullaries/4, xa_mod_exported_macs/3, xa_mod_mrec_to_meta/2, xa_mod_extract_metas_loop/4, xa_mod_unit_iface/2, xa_mod_localize_priv_defs/3, xa_mod_filter_pub_defs/4, xa_mod_any_key_prefix_p/3, xa_mod_any_vmeta_pub_p/3, xa_mod_filter_pub_metas/6, xa_mod_ifm_types/2, xa_expand_modules_if_ext/2, xa_expand_modules_if_opt/3, xa_expand_modules_if/2, xa_expand_modules_with_mods_ext/5, xa_expand_modules_with_mods_opt/4, xa_expand_modules_with_types_opt/3, xa_expand_modules_with_types/2, xa_expand_modules/1, xa_mod_push_param_preds/2, xa_mod_push_clause_bodies/2, xa_mod_push_any/2, xa_mod_push_pairs/2, xa_mod_chk_expr_slow/3, xa_mod_chk_expr_loop/1, xa_mod_chk_modbody/2, xa_mod_chk_top_push/2, xa_mod_chk_nested_modimp/1, xa_mod_priv_of_fn/1, xa_mod_chk_priv_quote/3, xa_mod_push_param_types/2, xa_mod_push_let_lhs_types/2, xa_mod_chk_priv_loop_ex/4, xa_mod_chk_priv_loop/3, xa_mod_chk_export_priv/2, xa_mod_chk_defun_priv_in_ex/4, xa_mod_chk_defun_priv_in/3, xa_mod_find_privmeta/5, xa_mod_chk_mtop_inner_def/1, xa_mod_decl_names/2, xa_mod_trait_members/2, xa_mod_impl_members/2, xa_mod_chk_names_own/2, xa_mod_chk_mtop_members/2, xa_mod_xam_mangled_p/1, xa_mod_own_of_def/3, xa_tr_impl_helper_p/1, xa_mod_enforce_loop/6, xa_mod_enforce_privs_opts/2, xa_mod_chk_gen_collisions/2, xa_mod_gen_own_all/3, xa_mod_gen_own_rev/3, xa_mod_gen_head/1, xa_mod_gen_units/2, xa_mod_gen_hdr_str/1, xa_mod_gen_scan/5, xa_mod_gen_note_all/7, xa_mod_gen_note/7, xa_mod_gen_scope/1, xa_mod_gen_decl_names/3, xa_mod_gen_sfields/3, xa_mod_gen_sure_type_p/3, xa_mod_gen_builtin_type_p/1, xa_mod_gen_decls/2, xa_mod_chk_decl_members/3, xa_mod_chk_variant_members/2, xa_mod_chk_no_slash_names/1, xa_mod_gen_sure_fields/1, xa_mod_gen_sym_in_p/2, xa_mod_gen_variant_names/2, xa_mod_gen_same_p/3, xa_mod_gen_canon/5, xa_mod_gen_pins/3, xa_mod_gen_pin_strs/2, xa_mod_gen_pin_walk/2, xa_mod_gen_pin_rec/3, xa_mod_gen_pin_vec/4, xa_mod_gen_pin_clauses/3, xa_mod_chk_privs_pre/1, xa_mod_enforce_privs/1, xa_def_hdr_name/1, xa_ta_has_alias_p/2, xa_ta_collect_sd_loop/2, xa_ta_sd_mark_nt/3, xa_ta_valid_tparams_p/2, xa_ta_valid_meta_p/1, xa_ta_seed_metas/3, xa_ta_collect_aliases/4, xa_ta_tpset_submap/2, xa_ta_bind_submap/3, xa_ta_exp_eval/7, xa_ta_exp_eval_at/7, xa_ta_exp_cont/5, xa_ta_type_lim/1, xa_ta_total_lim/1, xa_ta_chk_size/2, xa_ta_rw_type/5, xa_ta_unwrap_nt/3, xa_ta_unwrap_nt_list/4, xa_ta_check_target/3, xa_ta_validate_all/8, xa_ta_rw_expr_list/6, xa_ta_rw_expr_clauses/7, xa_ta_rw_some_spec/5, xa_ta_rw_some_inits/6, xa_ta_rw_some_ents/6, xa_ta_rw_pat/5, xa_ta_rw_pslots/6, xa_ta_rw_bnd_lhs/5, xa_ta_rw_bnds_plain_p/1, xa_ta_rw_need_expr/4, xa_ta_rw_need_let/4, xa_ta_rw_expr_eval/6, xa_ta_rw_expr_cont/6, xa_ta_rw_params/6, xa_ta_rw_ret/5, xa_ta_rw_struct_fields/6, xa_ta_rw_data_vars/6, xa_ta_put_decls/4, xa_ta_rw_top_loop/6, xa_expand_type_aliases_if/2, xa_expand_type_aliases_lim/3, xa_ta_expand_lim_d/3, xa_ta_chk_foreign_refined/2, xa_ta_mark_refined_metas/3, xa_ta_own_metas/2, xa_ta_own_metas_d/2, xa_ta_xif_expand_if/2, xa_ta_xif_expand_d/2, xa_expand_macros_body/2, xa_expand_macros_pre_b/2, xa_expand_macros_post_b/2, xa_expand_macros_lim/2, xa_expand_macros/1, xa_cmod_xcmqlbls/1, xa_cmod_xcmdbg/1, xa_cmod_qlbl_find/2, xa_cmod_quote_lbl_get/3, xa_cmod_add_quote_lbl/4, xa_cmod_prereg_quote/4, xa_cmod_prereg_quote_item/2, xa_cmod_prereg_quote_keys/3, xa_cmod_prereg_quote_dm/2]).
+-export([xa_mod_all_types_env/1, xa_mod_collect_typs_unqual/4, xa_mod_type_arity/2, xa_mod_rw_ret_sig/3, xa_mod_ret_result_p/4, xa_mod_result_tn/1, xa_mod_rw_struct_fields/4, xa_mod_rw_data_vars/6, xa_mod_rw_top_hdr/2, xa_mod_env_with_tpset/2, xa_mod_rw_hdr_tnames/3, xa_mod_rw_hdr_tcon/2, xa_mod_rw_hdr_tcons/3, xa_mod_rw_where_cons/4, xa_mod_rw_type_all/4, xa_mod_rw_def_hdr_cons/2, xa_mod_rw_def_form/2, xa_mod_put_tdecls/3, xa_mod_mac_param_lex/2, xa_mod_env_mt/1, xa_mfl_copyset/3, xa_mod_rw_def_copy/2, xa_mod_rw_defmacro_form/2, xa_mod_rw_trait_name/2, xa_mod_rw_method_name/3, xa_mod_tp_set/2, xa_mod_rw_trait_ctrs/4, xa_mod_rw_trait_msig/3, xa_mod_rw_trait_method/5, xa_mod_rw_trait_methods/6, xa_mod_rw_super_spec/2, xa_mod_rw_super_list/3, xa_mod_rw_super_entry/2, xa_mod_rw_trait_form/2, xa_mod_rw_impl_method/4, xa_mod_rw_impl_methods/5, xa_mod_rw_assoc_decl/4, xa_mod_rw_assoc_bind/2, xa_mod_rw_impl_form/2, xa_mod_rw_cimpl_form/2, xa_mod_rw_pimpl_form/2, xa_mod_pimpl_tp_set/2, xa_mod_rw_pimpl_tps/3, xa_mod_rw_top_list_u/6, xa_mod_rw_top_list/6, xa_mod_priv_keys_loop/4, xa_mod_build_privmap_loop/3, xa_mod_ac_inc/2, xa_mod_ac_inc_list/2, xa_mod_ac_consume/2, xa_mod_struct_field_keys/3, xa_mod_struct_gen_keys/2, xa_mod_data_field_keys/3, xa_mod_data_var_keys/2, xa_mod_data_gen_keys/2, xa_mod_put_exp_keys/3, xa_mod_build_authcounts/3, xa_mod_imp_only_set/2, xa_mod_imp_unqual_opts/3, xa_mod_imp_add_types/6, xa_mod_imp_types_step/3, xa_mod_top_decl_defs/4, xa_mod_valid_str_list_p/1, xa_mod_valid_typ_list_p/1, xa_mod_valid_meta_p/1, xa_mod_avl_from_strs/3, xa_mod_avl_from_typs/2, xa_mod_ifm_mods/2, xa_mod_seed_exptyps/3, xa_mod_exported_typ_pairs/4, xa_mod_exported_nullaries/4, xa_mod_exported_macs/3, xa_mod_mrec_to_meta/2, xa_mod_extract_metas_loop/4, xa_mod_unit_iface/2, xa_mod_localize_priv_defs/3, xa_mod_filter_pub_defs/4, xa_mod_any_key_prefix_p/3, xa_mod_any_vmeta_pub_p/3, xa_mod_filter_pub_metas/6, xa_mod_ifm_types/2, xa_expand_modules_if_ext/2, xa_expand_modules_if_opt/3, xa_expand_modules_if/2, xa_expand_modules_with_mods_ext/5, xa_expand_modules_with_mods_opt/4, xa_expand_modules_with_types_opt/3, xa_expand_modules_with_types/2, xa_expand_modules/1, xa_mod_push_param_preds/2, xa_mod_push_clause_bodies/2, xa_mod_push_any/2, xa_mod_push_pairs/2, xa_mod_chk_expr_slow/3, xa_mod_chk_expr_loop/1, xa_mod_chk_modbody/2, xa_mod_chk_top_push/2, xa_mod_chk_nested_modimp/1, xa_mod_priv_of_fn/1, xa_mod_chk_priv_quote/3, xa_mod_push_param_types/2, xa_mod_push_let_lhs_types/2, xa_mod_chk_priv_loop_ex/4, xa_mod_chk_priv_loop/3, xa_mod_chk_export_priv/2, xa_mod_chk_defun_priv_in_ex/4, xa_mod_chk_defun_priv_in/3, xa_mod_find_privmeta/5, xa_mod_chk_mtop_inner_def/1, xa_mod_decl_names/2, xa_mod_trait_members/2, xa_mod_impl_members/2, xa_mod_chk_names_own/2, xa_mod_chk_mtop_members/2, xa_mod_xam_mangled_p/1, xa_mod_own_of_def/3, xa_tr_impl_helper_p/1, xa_mod_enforce_loop/6, xa_mod_enforce_privs_opts/2, xa_mod_chk_gen_collisions/2, xa_mod_gen_own_all/3, xa_mod_gen_own_rev/3, xa_mod_gen_head/1, xa_mod_gen_units/2, xa_mod_gen_hdr_str/1, xa_mod_gen_scan/5, xa_mod_gen_note_all/7, xa_mod_gen_note/7, xa_mod_gen_scope/1, xa_mod_gen_decl_names/3, xa_mod_gen_sfields/3, xa_mod_gen_sure_type_p/3, xa_mod_gen_builtin_type_p/1, xa_mod_gen_decls/2, xa_mod_chk_decl_members/3, xa_mod_chk_variant_members/2, xa_mod_chk_no_slash_names/1, xa_mod_gen_sure_fields/1, xa_mod_gen_sym_in_p/2, xa_mod_gen_variant_names/2, xa_mod_gen_same_p/3, xa_mod_gen_canon/5, xa_mod_gen_pins/3, xa_mod_gen_pin_strs/2, xa_mod_gen_pin_walk/2, xa_mod_gen_pin_rec/3, xa_mod_gen_pin_vec/4, xa_mod_gen_pin_clauses/3, xa_mod_chk_privs_pre/1, xa_mod_enforce_privs/1, xa_def_hdr_name/1, xa_ta_has_alias_p/2, xa_ta_collect_sd_loop/2, xa_ta_sd_mark_nt/3, xa_ta_valid_tparams_p/2, xa_ta_valid_meta_p/1, xa_ta_seed_metas/3, xa_ta_collect_aliases/4, xa_ta_tpset_submap/2, xa_ta_bind_submap/3, xa_ta_exp_eval/7, xa_ta_exp_eval_at/7, xa_ta_exp_cont/5, xa_ta_type_lim/1, xa_ta_total_lim/1, xa_ta_chk_size/2, xa_ta_rw_type/5, xa_ta_unwrap_nt/3, xa_ta_unwrap_nt_list/4, xa_ta_check_target/3, xa_ta_validate_all/8, xa_ta_rw_expr_list/6, xa_ta_rw_expr_clauses/7, xa_ta_rw_some_spec/5, xa_ta_rw_some_inits/6, xa_ta_rw_some_ents/6, xa_ta_rw_pat/5, xa_ta_rw_pslots/6, xa_ta_rw_bnd_lhs/5, xa_ta_rw_bnds_plain_p/1, xa_ta_rw_need_expr/4, xa_ta_rw_need_let/4, xa_ta_rw_expr_eval/6, xa_ta_rw_expr_cont/6, xa_ta_rw_params/6, xa_ta_rw_ret/5, xa_ta_rw_struct_fields/6, xa_ta_rw_data_vars/8, xa_ta_put_decls/4, xa_ta_rw_top_loop/6, xa_expand_type_aliases_if/2, xa_expand_type_aliases_lim/3, xa_ta_expand_lim_d/3, xa_ta_chk_foreign_refined/2, xa_ta_mark_refined_metas/3, xa_ta_own_metas/2, xa_ta_own_metas_d/2, xa_ta_xif_expand_if/2, xa_ta_xif_expand_d/2, xa_expand_macros_body/2, xa_expand_macros_pre_b/2, xa_expand_macros_post_b/2, xa_expand_macros_lim/2, xa_expand_macros/1, xa_cmod_xcmqlbls/1, xa_cmod_xcmdbg/1, xa_cmod_qlbl_find/2, xa_cmod_quote_lbl_get/3, xa_cmod_add_quote_lbl/4, xa_cmod_prereg_quote/4, xa_cmod_prereg_quote_item/2, xa_cmod_prereg_quote_keys/3, xa_cmod_prereg_quote_dm/2]).
 
 %% Merges local module type arities with unqualified imported exported types into one lookup map.
 xa_mod_all_types_env(Env) ->
@@ -182,9 +182,10 @@ xa_mod_rw_struct_fields(Fields, Tpset, Env, Acc) ->
         end
     end.
 
-%% Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
-%% keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
-xa_mod_rw_data_vars(Vars, Curmod, Tpset, Env, Acc) ->
+%% Qualifies ADT variant constructor names with the current module prefix, auto-promotes bare 0-arity type
+%% fields in the module's scope before qualifying each variant's field types, and keeps malformed variants
+%% and an improper variant tail verbatim for the post-expansion `data` validator.
+xa_mod_rw_data_vars(Vars, Curmod, Alltyps, Tpset, Env, Acc) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> lists:reverse(Acc);
         false -> case (not (is_list(Vars) andalso Vars =/= [])) of
@@ -196,16 +197,17 @@ xa_mod_rw_data_vars(Vars, Curmod, Tpset, Env, Acc) ->
                     true -> V;
                     false -> al_sym((Curmod ++ ("/" ++ Vn)))
                 end,
-                xa_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(Nv, Acc));
+                xa_mod_rw_data_vars(al_cdr(Vars), Curmod, Alltyps, Tpset, Env, al_cons(Nv, Acc));
                 false -> case (is_list(V) andalso V =/= []) of
                     true -> Vn_1 = string:lowercase(al_str(al_car(V))),
                     Nv_1 = case (Curmod =:= nil orelse Curmod =:= []) of
                         true -> al_car(V);
                         false -> al_sym((Curmod ++ ("/" ++ Vn_1)))
                     end,
-                    Rfs = xa_mod_rw_struct_fields(al_cdr(V), Tpset, Env, nil),
-                    xa_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(al_cons(Nv_1, Rfs), Acc));
-                    false -> xa_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(V, Acc))
+                    Fspecs = xa_mac_rewrite_fields_type_promote(al_cdr(V), Alltyps, Tpset, nil),
+                    Rfs = xa_mod_rw_struct_fields(Fspecs, Tpset, Env, nil),
+                    xa_mod_rw_data_vars(al_cdr(Vars), Curmod, Alltyps, Tpset, Env, al_cons(al_cons(Nv_1, Rfs), Acc));
+                    false -> xa_mod_rw_data_vars(al_cdr(Vars), Curmod, Alltyps, Tpset, Env, al_cons(V, Acc))
                 end
             end
         end
@@ -1060,7 +1062,8 @@ xa_mod_rw_top_list_u(GlobalDecls, Partial, Forms, Env, Stk, Acc) ->
                                                         Alltypmap,
                                                         xa_avl_put("__all_tparams", Tpset, GlobalDecls)
                                                     ),
-                                                    Fields = xa_mac_struct_fields_in_with(F, Alltyps, Tpset),
+                                                    Fields0 = xa_mac_struct_fields_in_with(F, Alltyps, Tpset),
+                                                    Fields = xa_mac_rewrite_fields_type_promote(Fields0, Alltyps, Tpset, nil),
                                                     Qname = case (Curmod =:= nil orelse Curmod =:= []) of
                                                         true -> al_nth(0, Hinfo);
                                                         false -> (Curmod ++ ("/" ++ al_nth(0, Hinfo)))
@@ -1079,8 +1082,14 @@ xa_mod_rw_top_list_u(GlobalDecls, Partial, Forms, Env, Stk, Acc) ->
                                                     false -> case (Hn =:= "data") of
                                                         true -> Hinfo_1 = xa_parse_type_hdr(al_nth(1, F), "Data error"),
                                                         Tpset_1 = xa_str_list_to_avl(al_nth(2, Hinfo_1), nil),
+                                                        Alltypmap_1 = xa_mod_all_types_env(Env),
+                                                        Alltyps_1 = xa_mod_put_tdecls(
+                                                            xa_avl_keys_stk([Alltypmap_1], nil),
+                                                            Alltypmap_1,
+                                                            xa_avl_put("__all_tparams", Tpset_1, GlobalDecls)
+                                                        ),
                                                         Nhdr_1 = xa_mod_rw_top_hdr(al_nth(1, F), Curmod),
-                                                        Nvs = xa_mod_rw_data_vars(al_cdr(al_cdr(F)), Curmod, Tpset_1, Env, nil),
+                                                        Nvs = xa_mod_rw_data_vars(al_cdr(al_cdr(F)), Curmod, Alltyps_1, Tpset_1, Env, nil),
                                                         xa_mod_rw_top_list_u(
                                                             GlobalDecls,
                                                             Partial,
@@ -1891,7 +1900,7 @@ xa_mod_ifm_types(Ifm, Acc) ->
                 true -> xa_mod_ifm_types(al_cdr(Ifm), Acc);
                 false ->
                     Nm = string:lowercase(al_nth(1, M)),
-                    Arity = case (Hn =:= '__xa_type_meta') of
+                    Arity = case ((Hn =:= '__xa_type_meta') orelse (Hn =:= '__xa_newtype_meta')) of
                         true -> al_nth(2, M);
                         false -> case (al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(M))))) andalso is_number(al_nth(4, M))) of
                             true -> al_nth(4, M);
@@ -4689,8 +4698,9 @@ xa_ta_rw_struct_fields(Fields, Submap, Sdmap, Tamap, Tlim, Acc) ->
         end
     end.
 
-%% Expands type aliases across all variant field lists of a `data` declaration (an improper variant tail is kept).
-xa_ta_rw_data_vars(Vars, Submap, Sdmap, Tamap, Tlim, Acc) ->
+%% Expands type aliases across all variant field lists of a `data` declaration, auto-promoting bare 0-arity
+%% declared/alias/builtin/type-param fields first (an improper variant or field tail is kept verbatim).
+xa_ta_rw_data_vars(Vars, Declstbl, Tpset, Submap, Sdmap, Tamap, Tlim, Acc) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> lists:reverse(Acc);
         false -> case (not (is_list(Vars) andalso Vars =/= [])) of
@@ -4698,15 +4708,18 @@ xa_ta_rw_data_vars(Vars, Submap, Sdmap, Tamap, Tlim, Acc) ->
             false -> V = al_car(Vars),
             case (is_list(V) andalso V =/= []) of
                 true ->
+                    Fspecs = xa_mac_rewrite_fields_type_promote(al_cdr(V), Declstbl, Tpset, nil),
                     xa_ta_rw_data_vars(
                         al_cdr(Vars),
+                        Declstbl,
+                        Tpset,
                         Submap,
                         Sdmap,
                         Tamap,
                         Tlim,
-                        al_cons(al_cons(al_car(V), xa_ta_rw_struct_fields(al_cdr(V), Submap, Sdmap, Tamap, Tlim, nil)), Acc)
+                        al_cons(al_cons(al_car(V), xa_ta_rw_struct_fields(Fspecs, Submap, Sdmap, Tamap, Tlim, nil)), Acc)
                     );
-                false -> xa_ta_rw_data_vars(al_cdr(Vars), Submap, Sdmap, Tamap, Tlim, al_cons(V, Acc))
+                false -> xa_ta_rw_data_vars(al_cdr(Vars), Declstbl, Tpset, Submap, Sdmap, Tamap, Tlim, al_cons(V, Acc))
             end
         end
     end.
@@ -4763,7 +4776,8 @@ xa_ta_rw_top_loop(Forms, Sdmap, Declstbl, Tamap, Tlim, Acc) ->
                                     Tps = al_nth(2, Hinfo),
                                     Tpset = xa_str_list_to_avl(Tps, nil),
                                     Sub0 = xa_ta_tpset_submap(Tps, nil),
-                                    Fields = xa_mac_struct_fields_in_with(F, Declstbl, Tpset),
+                                    Fields0 = xa_mac_struct_fields_in_with(F, Declstbl, Tpset),
+                                    Fields = xa_mac_rewrite_fields_type_promote(Fields0, Declstbl, Tpset, nil),
                                     Nfields = xa_ta_rw_struct_fields(Fields, Sub0, Sdmap, Tamap, Tlim, nil),
                                     xa_ta_rw_top_loop(
                                         al_cdr(Forms),
@@ -4776,8 +4790,10 @@ xa_ta_rw_top_loop(Forms, Sdmap, Declstbl, Tamap, Tlim, Acc) ->
                                     false -> case (Hn =:= "data") of
                                         true -> Hdr_1 = al_nth(1, F),
                                         Hinfo_1 = xa_parse_type_hdr(Hdr_1, "Data error"),
-                                        Sub0_1 = xa_ta_tpset_submap(al_nth(2, Hinfo_1), nil),
-                                        Nvs = xa_ta_rw_data_vars(al_cdr(al_cdr(F)), Sub0_1, Sdmap, Tamap, Tlim, nil),
+                                        Tps_1 = al_nth(2, Hinfo_1),
+                                        Tpset_1 = xa_str_list_to_avl(Tps_1, nil),
+                                        Sub0_1 = xa_ta_tpset_submap(Tps_1, nil),
+                                        Nvs = xa_ta_rw_data_vars(al_cdr(al_cdr(F)), Declstbl, Tpset_1, Sub0_1, Sdmap, Tamap, Tlim, nil),
                                         xa_ta_rw_top_loop(
                                             al_cdr(Forms),
                                             Sdmap,
@@ -4788,11 +4804,11 @@ xa_ta_rw_top_loop(Forms, Sdmap, Declstbl, Tamap, Tlim, Acc) ->
                                         );
                                         false -> case ((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")) of
                                             true -> Hdr_2 = al_nth(1, F),
-                                            Tps_1 = case (is_list(Hdr_2) andalso Hdr_2 =/= []) of
+                                            Tps_2 = case (is_list(Hdr_2) andalso Hdr_2 =/= []) of
                                                 true -> al_nth(2, xa_parse_fn_hdr(Hdr_2, "Function error"));
                                                 false -> nil
                                             end,
-                                            Sub0_2 = xa_ta_tpset_submap(Tps_1, nil),
+                                            Sub0_2 = xa_ta_tpset_submap(Tps_2, nil),
                                             Nps = xa_ta_rw_params(al_nth(2, F), Sub0_2, Sdmap, Tamap, Tlim, nil),
                                             Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
                                             Hasret = al_nth(0, Sig),

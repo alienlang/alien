@@ -17,7 +17,7 @@
 
 (import acr_net :as net)
 (import str :as strx)
-(import cli :as cli)
+(import ml.recsys_serve_util :as rsu)
 (import ml.recsys_serve_codec :as rsc)
 (import ml.serve_pool :as sp)
 
@@ -911,16 +911,16 @@
 ;; Runs the RecSys load generator and prints a single JSON metrics summary to stdout.
 (def xa-cli-main () -> i64 (!io !actors)
   (let* ((specs (cli-specs))
-         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
-    (if (not (cli/ok-p parsed))
+         (parsed (rsu/parse-cli-args (cdr (sys-argv)) specs)))
+    (if (not (eq (car parsed) 'ok))
       (progn
         (print-err (cat "loadgen_recsys: " (str (cdr parsed))))
-        (print-err (cli/format-usage "loadgen_recsys" "ACR HTTP/1.1 RecSys load generator" specs))
+        (print-err (rsu/format-cli-usage "loadgen_recsys" "ACR HTTP/1.1 RecSys load generator" specs))
         1)
       (let ((opts (cdr parsed)))
         (if (get opts "help")
           (progn
-            (print (cli/format-usage "loadgen_recsys" "ACR HTTP/1.1 RecSys load generator" specs))
+            (print (rsu/format-cli-usage "loadgen_recsys" "ACR HTTP/1.1 RecSys load generator" specs))
             0)
           (let* ((host (get opts "host"))
                  (port (get opts "port"))

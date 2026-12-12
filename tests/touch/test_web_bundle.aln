@@ -45,15 +45,15 @@
   (let* ((proto (cat "export const A = 7;\nexport const B = -3;\n"
                      "export function aliveFn(x) { return x === 1 ? A : [B, A][x]; }\n"
                      "export function deadFn(x) { return x + 99; }\n"))
-         (codec (cat "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\n"
-                     "export const deadAlias = AM.deadFn;\n"
-                     "export function useAlive(v) { return AM.aliveFn(v); }\n"))
+         (codec (cat "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+                     "export const deadAlias=AM.deadFn,liveAlias=AM.aliveFn;\n"
+                     "export function useAlive(v) { return liveAlias(v); }\n"))
          (meas "export class TextMeasurer {}\n")
          (nat (cat "export class AlienWebNativeRegistry {}\n"
                    "export function installStandardServices() {}\n"
                    "export function scanFlatJson() {}\n"))
-         (gest (cat "const FOO = 11, BAR = -5;\n"
-                    "export function gestHelper(x) { if (x === FOO) return [FOO, BAR, BAR ** 2]; return 0; }\n"))
+         (gest (cat "const FOO=11,BAR=-5,addFoo=(x)=>x+FOO;\n"
+                    "export function gestHelper(x) { if (x === FOO) return [FOO, BAR, BAR ** 2, addFoo(x)]; return 0; }\n"))
          (gest-sh (cat "const FOO = 11;\n"
                        "export function gestShadow(x) { const [FOO] = x; return FOO; }\n"))
          (gest-tdz (cat "console.log(LATE);\nconst LATE = 11;\n"
@@ -75,9 +75,9 @@
                    "export function recWork(v) { return useAlive(v) + gestHelper(v) + keepProp({ keepProp: 1 }) + mObj[\"keepMeth\"]() + keepMeth + keepGet + (keepShort().keepShort === keepShort ? 1 : 0) + keepUserDestr() + `${inTmpl}`; }\n"))
          (host (cat "import { recWork, keepShort, keepUserDestr } from \"./am_web_reconciler.mjs\";\n"
                     "export class AlienWebHost { run(v) { return recWork(v) + (keepShort().keepShort === keepShort ? 1 : 0) + keepUserDestr(); } }\n"
-                    "const meta = (n) => globalThis.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
-                    "export async function boot() { return new AlienWebHost(); }\n"
-                    "if (meta(\"alien-wasm\")) boot().catch((e) => console.error(e));\n"))
+                    "const meta=(n)=>G.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
+                    "export async function boot(){ return new AlienWebHost(); }\n"
+                    "if(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));\n"))
          (slim (wb/bundle-core-js-slim proto codec meas nat gest rec host))
          (sh-out (wb/bundle-core-js-sources proto codec meas nat gest-sh
                    "export function R() {}\n"
@@ -94,8 +94,9 @@
     (need (and (not (s/contains slim "deadAlias")) (not (s/contains slim "deadFn")))
           "dead export const alias to AM.deadFn must prune both alias and target proto function")
     (need (and (not (s/contains slim "FOO")) (not (s/contains slim "BAR"))
-               (s/contains slim "if(x===11)return[11,-5,(-5)**2];"))
-          (cat "intra-module ALL_CAPS consts must fold across if-cond & arrays while parenthesizing (-5)**2: got " slim))
+               (s/contains slim "=(x)=>x+11;")
+               (s/contains slim "if(x===11)return[11,-5,(-5)**2,"))
+          (cat "intra-module ALL_CAPS consts must fold across mixed consts, if-cond & arrays while parenthesizing (-5)**2: got " slim))
     (need (and (s/contains sh-out "const FOO=11;") (s/contains sh-out "const[FOO]=x;"))
           "destructured const [FOO] must disable intra-module bare constant folding")
     (need (and (s/contains tdz-out "console.log(LATE);const LATE=11;"))
@@ -408,6 +409,55 @@
                  (s/contains tdv "{AlienWebHost as T6}from \"./alien_touch_web.mjs\"")
                  (not (s/contains tdv "am_web_host.mjs")))
             (cat "template division and multi-line export-as must keep core imports rewritten: got " tdv)))
+    ;; Regression: namespace-importing or aliasing AM from ./am_web_codec.mjs disables protocol pruning fail-closed.
+    (match (wb/bundle-core-js-checked
+             "export const LIVE_VAL = 7;\n"
+             "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+             "export class TextMeasurer {}\n"
+             "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+             "export const G = 1;\n"
+             "export class Reconciler {}\n"
+             "import * as C from \"./am_web_codec.mjs\";\nexport class AlienWebHost {}\nexport async function boot(k) { return C.AM[k]; }\n")
+      ((res/Err msg) (error (cat "namespace codec import must still bundle: " msg)))
+      ((res/Ok out)
+       (need (s/contains out "LIVE_VAL")
+             "namespace import of am_web_codec.mjs must preserve protocol constants (disable pruning)")))
+    (match (wb/bundle-core-js-checked
+             "export const LIVE_ALIAS = 9;\n"
+             "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+             "export class TextMeasurer {}\n"
+             "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+             "export const G = 1;\n"
+             "export class Reconciler {}\n"
+             "import {AM as P} from \"./am_web_codec.mjs\";\nexport class AlienWebHost {}\nexport async function boot(k) { return P[k]; }\n")
+      ((res/Err _) nil)
+      ((res/Ok out)
+       (need (s/contains out "LIVE_ALIAS")
+             "aliased AM import from am_web_codec.mjs must not prune protocol constants")))
+    (match (wb/bundle-core-js-checked
+             "export const LIVE_DYN = 11;\n"
+             "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+             "export class TextMeasurer {}\n"
+             "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+             "export const G = 1;\n"
+             "export class Reconciler {}\n"
+             "export class AlienWebHost {}\nexport async function boot() { return import(\"./am_web_protocol.mjs\"); }\n")
+      ((res/Err _) nil)
+      ((res/Ok out)
+       (need (s/contains out "LIVE_DYN")
+             "dynamic import of am_web_protocol.mjs must preserve protocol constants")))
+    (match (wb/bundle-core-js-checked
+             "export const LIVE_NOSPACE = 13;\n"
+             "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n"
+             "export class TextMeasurer {}\n"
+             "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+             "export const G = 1;\n"
+             "export class Reconciler {}\n"
+             "import*as P from \"./am_web_protocol.mjs\";\nexport class AlienWebHost {}\nexport async function boot(k) { return P[k]; }\n")
+      ((res/Err _) nil)
+      ((res/Ok out)
+       (need (s/contains out "LIVE_NOSPACE")
+             "spaceless namespace import of am_web_protocol.mjs must preserve protocol constants")))
     (test-pure-str-helpers)
     (test-w24b-bundler)
     (print "[PASS] test_web_bundle: constant folding, root-preserving tree-shaking, ASI-safe JS/CSS minifier & fail-closed gates PASS")

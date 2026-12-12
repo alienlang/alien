@@ -7744,7 +7744,8 @@ function xaAirRtW1dSimdFilterI32(): unknown {
         [sym("lo"), sym("i64")],
         [sym("hi"), sym("i64")],
         [sym("mn"), sym("i64")],
-        [sym("mx"), sym("i64")]
+        [sym("mx"), sym("i64")],
+        [sym("k_lim"), sym("i64")]
       ],
       sym("->"),
       [sym("i64")],
@@ -7802,78 +7803,105 @@ function xaAirRtW1dSimdFilterI32(): unknown {
                       ]
                     ],
                     [
-                      sym("storex"),
-                      sym("i32"),
-                      sym("dst"),
-                      sym("k"),
-                      4n,
-                      0n,
-                      [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), sym("w"), 7n]]]
-                    ],
-                    [
-                      sym("storex"),
-                      sym("i32"),
-                      sym("dst"),
-                      sym("k"),
-                      4n,
-                      4n,
-                      [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 8n], 7n]]]
-                    ],
-                    [
-                      sym("storex"),
-                      sym("i32"),
-                      sym("dst"),
-                      sym("k"),
-                      4n,
-                      8n,
-                      [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 16n], 7n]]]
-                    ],
-                    [
-                      sym("storex"),
-                      sym("i32"),
-                      sym("dst"),
-                      sym("k"),
-                      4n,
-                      12n,
-                      [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 24n], 7n]]]
-                    ],
-                    [
-                      sym("storex"),
-                      sym("i32"),
-                      sym("dst"),
-                      sym("k"),
-                      4n,
-                      16n,
-                      [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 32n], 7n]]]
-                    ],
-                    [
-                      sym("storex"),
-                      sym("i32"),
-                      sym("dst"),
-                      sym("k"),
-                      4n,
-                      20n,
-                      [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 40n], 7n]]]
-                    ],
-                    [
-                      sym("storex"),
-                      sym("i32"),
-                      sym("dst"),
-                      sym("k"),
-                      4n,
-                      24n,
-                      [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 48n], 7n]]]
-                    ],
-                    [
-                      sym("storex"),
-                      sym("i32"),
-                      sym("dst"),
-                      sym("k"),
-                      4n,
-                      28n,
-                      [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 56n], 7n]]]
-                    ],
-                    [sym("set!"), sym("k"), [sym("+"), sym("k"), sym("cnt")]]
+                      sym("if"),
+                      [sym("u<="), [sym("+"), sym("k"), 8n], sym("k_lim")],
+                      [
+                        sym("progn"),
+                        [
+                          sym("storex"),
+                          sym("i32"),
+                          sym("dst"),
+                          sym("k"),
+                          4n,
+                          0n,
+                          [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), sym("w"), 7n]]]
+                        ],
+                        [
+                          sym("storex"),
+                          sym("i32"),
+                          sym("dst"),
+                          sym("k"),
+                          4n,
+                          4n,
+                          [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 8n], 7n]]]
+                        ],
+                        [
+                          sym("storex"),
+                          sym("i32"),
+                          sym("dst"),
+                          sym("k"),
+                          4n,
+                          8n,
+                          [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 16n], 7n]]]
+                        ],
+                        [
+                          sym("storex"),
+                          sym("i32"),
+                          sym("dst"),
+                          sym("k"),
+                          4n,
+                          12n,
+                          [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 24n], 7n]]]
+                        ],
+                        [
+                          sym("storex"),
+                          sym("i32"),
+                          sym("dst"),
+                          sym("k"),
+                          4n,
+                          16n,
+                          [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 32n], 7n]]]
+                        ],
+                        [
+                          sym("storex"),
+                          sym("i32"),
+                          sym("dst"),
+                          sym("k"),
+                          4n,
+                          20n,
+                          [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 40n], 7n]]]
+                        ],
+                        [
+                          sym("storex"),
+                          sym("i32"),
+                          sym("dst"),
+                          sym("k"),
+                          4n,
+                          24n,
+                          [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 48n], 7n]]]
+                        ],
+                        [
+                          sym("storex"),
+                          sym("i32"),
+                          sym("dst"),
+                          sym("k"),
+                          4n,
+                          28n,
+                          [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), [sym("shr"), sym("w"), 56n], 7n]]]
+                        ],
+                        [sym("set!"), sym("k"), [sym("+"), sym("k"), sym("cnt")]]
+                      ],
+                      [
+                        sym("let"),
+                        [[sym("rem"), sym("i64"), sym("cnt")]],
+                        [
+                          sym("while"),
+                          [sym(">"), sym("rem"), 0n],
+                          [
+                            sym("storex"),
+                            sym("i32"),
+                            sym("dst"),
+                            sym("k"),
+                            4n,
+                            0n,
+                            [sym("trunc"), sym("i32"), [sym("+"), sym("i"), [sym("and"), sym("w"), 7n]]]
+                          ],
+                          [sym("set!"), sym("w"), [sym("shr"), sym("w"), 8n]],
+                          [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]],
+                          [sym("set!"), sym("rem"), [sym("-"), sym("rem"), 1n]]
+                        ]
+                      ]
+                    ]
                   ]
                 ],
                 [sym("set!"), sym("cur"), [sym("ptr+"), sym("cur"), 32n]],
@@ -9462,7 +9490,7 @@ function xaAirRtW1dBeamRun(): unknown {
           sym("i64"),
           [sym("i64->ptr"), sym("p")],
           0n,
-          [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0n], -5n]
+          [sym("or"), [sym("shl"), sym("totb"), 8n], 56n]
         ],
         [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
       ]

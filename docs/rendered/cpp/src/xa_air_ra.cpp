@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 290 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 302 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -237,6 +237,24 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   }
 }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_div(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
+    return static_cast<double>(a) / static_cast<double>(b);
+  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
+    if (y == 0) throw std::runtime_error("division by zero");
+    if (x == (-9223372036854775807LL - 1) && y == -1) return static_cast<int64_t>(-9223372036854775807LL - 1);
+    const int64_t q = x / y, r = x % y;
+    return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
+  } else { return al_div(a, b); }
+}
 template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -598,8 +616,7 @@ using XaAirRaCmp = std::function<bool(A, A)>;
 [[nodiscard]] std::vector<int64_t> xa_air_ra_lx_partner_hist(auto ps, std::vector<int64_t> counts);
 [[nodiscard]] AlVal xa_air_ra_lx_partner_best(auto ps, auto all, auto eligible, auto active, auto rs, auto s, auto best, auto best_k);
 [[nodiscard]] AlVal xa_air_ra_chain_maps(auto ivs, auto ch, auto eo);
-[[nodiscard]] AlVal xa_air_ra_chain_walk(auto q, auto nq, auto k, auto ch, auto eo, auto eligible, auto active, auto rs, auto s, auto loc_map, auto idx_m);
-[[nodiscard]] AlVal xa_air_ra_chain_fit(auto ps, auto eligible, auto active, auto rs, auto s, auto loc_map, auto idx_m);
+[[nodiscard]] AlVal xa_air_ra_chain_fit(auto ps, auto src, auto ecw, auto eligible, auto active, auto rs, auto s, auto loc_map, auto idx_m, auto best, auto best_w);
 [[nodiscard]] AlVal xa_air_ra_lx_partner_w(auto iv, auto cmask, auto active, auto rs, auto s, auto cm, auto loc_map, auto idx_m, auto cx);
 [[nodiscard]] AlVal xa_air_ra_remat_keep_val(auto ks, auto defs, auto split);
 [[nodiscard]] AlVal xa_air_ra_bs_rf64_defs(auto i, auto k, auto acc);
@@ -609,6 +626,8 @@ using XaAirRaCmp = std::function<bool(A, A)>;
 [[nodiscard]] AlVal xa_air_ra_ls_fw(auto rm, auto target);
 [[nodiscard]] AlVal xa_air_ra_rpo_mark_path(auto frames, auto hd, auto depth, auto heads);
 [[nodiscard]] AlVal xa_air_ra_rpo_sort_hot(auto ss, auto al, auto acc);
+[[nodiscard]] int64_t xa_air_ra_hot_end(auto ord, auto blks, auto blk_spans, int64_t hi);
+[[nodiscard]] AlVal xa_air_ra_lx_chain_partner_core(auto iv, auto vid, auto eligible, auto active, auto rs, auto s, auto loc_map, auto idx_m, auto cx);
 
 /// Normalizes a list or vector into a vector for O(1) indexed access in RA passes.
 [[nodiscard]] std::vector<AlVal> xa_air_ra_to_vec(auto xs) {
@@ -2763,7 +2782,18 @@ template <typename A = AlVal>
     int64_t{0},
     nullptr
   );
-  return xa_air_ra_mk_minst(opstr, uses, defs, clobbers, flags);
+  const auto mop = [&]() -> AlVal {
+    if (al_equal(opstr, "l.fix.word") &&
+      al_truthy([&]() -> AlVal {
+        const auto ta = xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0");
+        return ((!al_is_null(ta)) && (!al_is_null(al_tail(ta))));
+      }())) {
+      return "l.fix.word.t0";
+    } else {
+      return opstr;
+    }
+  }();
+  return xa_air_ra_mk_minst(mop, uses, defs, clobbers, flags);
 }
 
 /// Lowers all body instructions of an AIR block into an ordered list of MIR instructions.
@@ -3143,7 +3173,12 @@ template <typename A = AlVal>
     const auto blk = xa_air_v_blk_at(blocks, i);
     const auto bname = xa_air_blk_name(blk);
     const auto battrs = xa_air_blk_attrs(blk);
-    const auto cold_p = xa_air_v_has_attr_p(battrs, "cold");
+    const auto cold_p = al_or(
+      xa_air_v_has_attr_p(battrs, "cold"),
+      [&]() -> AlVal {
+        return xa_air_v_has_attr_p(battrs, "pwf-cold");
+      }
+    );
     const auto handler_p = xa_air_v_has_attr_p(battrs, "handler");
     const auto params = al_vec_ref(bpvids, i);
     const auto insts = xa_air_blk_insts(blk);
@@ -4538,7 +4573,7 @@ template <typename A = AlVal>
 }
 
 /// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
+/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 2 calls, or it has a
 /// handler, catch or arena region.
 [[nodiscard]] AlVal xa_air_ra_xc_mark_exit_calls(auto air_fn, auto target) {
   const auto blocks = xa_air_fn_blocks(air_fn);
@@ -4792,11 +4827,10 @@ template <typename A = AlVal>
   }
 }
 
-/// The linear-scan context `cx` (xa-air-ra-lx-context) extended for a multi-block function with slot 14, the edge-copy
-/// weight map of `blks` laid out in `ord` (nil without edge copies or with vreg IDs past 2^24), and slot 15, true when
-/// an edge-copy partner outranks a soft copy hint (AArch64: three-address ops, so a tie saves no move of its own), and
-/// slots 16 and 17, the tie-children and edge-copy maps of `ivs` (xa-air-ra-chain-maps) for xa-air-ra-lx-chain-partner.
-[[nodiscard]] AlVal xa_air_ra_lx_loop_cx(auto cx, auto target, auto ord, auto blks, auto nv, auto ivs) {
+/// Extends linear-scan context `cx` with slot 14 (edge-copy weights), slot 15 (partner-before-tie flag on non-x86-64),
+/// slots 16 and 17 (tie-children and edge-copy maps), and slot 18 (hot-end position excluding cold tail blocks for
+/// active-range spill density).
+[[nodiscard]] AlVal xa_air_ra_lx_loop_cx(auto cx, auto target, auto ord, auto blks, auto blk_spans, auto nv, auto ivs) {
   if ((nv >= int64_t{16777216}) || (!(al_truthy(xa_air_ra_has_any_ecs_p(ord, blks))))) {
     return cx;
   } else {
@@ -4820,58 +4854,59 @@ template <typename A = AlVal>
       (!(al_equal(xa_air_ra_tgt_name(al_narrow<std::vector<AlVal>>(target)), "x86-64"))),
       al_head(ch),
       al_tail(ch),
+      xa_air_ra_hot_end(ord, blks, blk_spans, int64_t{-1}),
     };
   }
 }
 
-/// `(children . eouts)` of the intervals `ivs`: vreg -> the vregs whose tie or copy hint names it, and vreg -> the block
-/// parameters it is edge-copied into (only for vregs with some).
+/// `(children . eouts)` of the intervals `ivs`: vreg -> the vregs whose primary or commutative tie hint names it, and
+/// vreg -> the block parameters it is edge-copied into (only for vregs with some).
 [[nodiscard]] AlVal xa_air_ra_chain_maps(auto ivs, auto ch, auto eo) {
   if (al_is_null(ivs)) {
     return al_cons(ch, eo);
   } else {
     const auto iv = al_head(ivs);
+    const auto vid = al_at_c<0>(iv);
     const auto t0 = al_at_c<7>(iv);
+    const auto t2 = xa_air_ra_iv_tied2(iv);
+    const auto ch1 = al_if(al_is_int(t0), [&]() { return al_put(ch, t0, al_cons(vid, al_get(ch, t0))); }, [&]() { return ch; });
+    const auto ch2 = al_if((al_is_int(t2) && (!(al_equal(t2, t0)))), [&]() { return al_put(ch1, t2, al_cons(vid, al_get(ch1, t2))); }, [&]() { return ch1; });
     const auto out = xa_air_ra_iv_eout(iv);
     return xa_air_ra_chain_maps(
       al_tail(ivs),
-      al_if(al_is_int(t0), [&]() { return al_put(ch, t0, al_cons(al_at_c<0>(iv), al_get(ch, t0))); }, [&]() { return ch; }),
-      al_if(al_is_null(out), [&]() { return eo; }, [&]() { return al_put(eo, al_at_c<0>(iv), out); })
+      ch2,
+      al_if(al_is_null(out), [&]() { return eo; }, [&]() { return al_put(eo, vid, out); })
     );
   }
 }
 
-/// Lookahead coalescing hint for `iv` (whose own hints failed): the register of the first allocated block parameter that
-/// a value tied to `iv` (transitively, breadth first, up to 12 values) is edge-copied into, when `iv` fits in it and it is
-/// eligible; that value can then take `iv`'s register through its tie and the edge copy becomes a self-move. -1 if none.
+/// Lookahead coalescing hint for `iv`: the register of the heaviest already-allocated block parameter reachable from `iv`
+/// via tie hints and multi-hop edge-copy chains (breadth first, up to 12 visits) that `iv` fits in and is eligible; -1 if none.
 [[nodiscard]] AlVal xa_air_ra_lx_chain_partner(auto iv, auto cmask, auto active, auto rs, auto s, auto cm, auto loc_map, auto idx_m, auto cx) {
   if (al_len(cx) < int64_t{18}) {
     return int64_t{-1};
   } else {
     const auto eligible = xa_air_ra_bm_andnot(al_narrow<int64_t>(cmask), al_narrow<int64_t>(cm));
-    const auto ch = al_at_c<16>(cx);
-    if ((eligible == int64_t{0}) || al_is_null(al_get(ch, al_at_c<0>(iv)))) {
+    if (eligible == int64_t{0}) {
       return int64_t{-1};
     } else {
-      return xa_air_ra_chain_walk(
-        al_get(ch, al_at_c<0>(iv)),
-        nullptr,
-        int64_t{12},
-        ch,
-        al_at_c<17>(cx),
+      return xa_air_ra_lx_chain_partner_core(
+        iv,
+        al_at_c<0>(iv),
         eligible,
         active,
         rs,
         s,
         loc_map,
-        idx_m
+        idx_m,
+        cx
       );
     }
   }
 }
 
-/// Breadth-first walk of xa-air-ra-lx-chain-partner over the queue `q` (then `nq`, reversed) with `k` visits left.
-[[nodiscard]] AlVal xa_air_ra_chain_walk(auto q, auto nq, auto k, auto ch, auto eo, auto eligible, auto active, auto rs, auto s, auto loc_map, auto idx_m) {
+/// Breadth-first walk of xa-air-ra-lx-chain-partner over queue `q` (then `nq`), skipping visited vregs in `seen`.
+[[nodiscard]] AlVal xa_air_ra_chain_walk(auto q, auto nq, auto seen, auto k, auto ch, auto eo, auto ecw, auto eligible, auto active, auto rs, auto s, auto loc_map, auto idx_m) {
   if (k <= int64_t{0}) {
     return int64_t{-1};
   } else if (al_is_null(q)) {
@@ -4881,9 +4916,11 @@ template <typename A = AlVal>
       return xa_air_ra_chain_walk(
         al_reverse(nq),
         nullptr,
+        seen,
         k,
         ch,
         eo,
+        ecw,
         eligible,
         active,
         rs,
@@ -4892,18 +4929,49 @@ template <typename A = AlVal>
         idx_m
       );
     }
+  } else if (al_truthy(xa_air_ra_memq_int(al_head(q), seen))) {
+    return xa_air_ra_chain_walk(
+      al_tail(q),
+      nq,
+      seen,
+      k,
+      ch,
+      eo,
+      ecw,
+      eligible,
+      active,
+      rs,
+      s,
+      loc_map,
+      idx_m
+    );
   } else {
     const auto v = al_head(q);
-    const auto r = xa_air_ra_chain_fit(al_get(eo, v), eligible, active, rs, s, loc_map, idx_m);
+    const auto outs = al_get(eo, v);
+    const auto r = xa_air_ra_chain_fit(
+      outs,
+      v,
+      ecw,
+      eligible,
+      active,
+      rs,
+      s,
+      loc_map,
+      idx_m,
+      int64_t{-1},
+      int64_t{0}
+    );
     if (r >= int64_t{0}) {
       return r;
     } else {
       return xa_air_ra_chain_walk(
         al_tail(q),
-        xa_rev_prepend(al_get(ch, v), nq),
+        xa_rev_prepend(al_get(ch, v), xa_rev_prepend(outs, nq)),
+        al_cons(v, seen),
         al_fx_sub(k, int64_t{1}),
         ch,
         eo,
+        ecw,
         eligible,
         active,
         rs,
@@ -4915,19 +4983,47 @@ template <typename A = AlVal>
   }
 }
 
-/// First eligible register held by a parameter of `ps` that ranges `rs` fit in, or -1.
-[[nodiscard]] AlVal xa_air_ra_chain_fit(auto ps, auto eligible, auto active, auto rs, auto s, auto loc_map, auto idx_m) {
+/// Heaviest eligible register held by an allocated parameter in `ps` (copied from `src`) that ranges `rs` fit in, or -1.
+[[nodiscard]] AlVal xa_air_ra_chain_fit(auto ps, auto src, auto ecw, auto eligible, auto active, auto rs, auto s, auto loc_map, auto idx_m, auto best, auto best_w) {
   if (al_is_null(ps)) {
-    return int64_t{-1};
+    return best;
   } else {
-    const auto l = al_get(loc_map, al_head(ps));
+    const auto q = al_head(ps);
+    const auto l = al_get(loc_map, q);
     const auto i = al_if(al_is_str(l), [&]() { return al_get(idx_m, l); }, [&]() { return nullptr; });
+    const auto w0 = al_if(al_is_null(ecw), [&]() { return int64_t{1}; }, [&]() { return al_get(ecw, xa_air_ra_ecw_key(q, src)); });
+    const auto w = al_if(al_is_null(w0), [&]() { return int64_t{1}; }, [&]() { return w0; });
     if ((!al_is_null(i)) &&
+      (w > best_w) &&
       (!((eligible & al_shl(int64_t{1}, i)) == int64_t{0})) &&
       al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, i), rs, s))) {
-      return i;
+      return xa_air_ra_chain_fit(
+        al_tail(ps),
+        src,
+        ecw,
+        eligible,
+        active,
+        rs,
+        s,
+        loc_map,
+        idx_m,
+        i,
+        w
+      );
     } else {
-      return xa_air_ra_chain_fit(al_tail(ps), eligible, active, rs, s, loc_map, idx_m);
+      return xa_air_ra_chain_fit(
+        al_tail(ps),
+        src,
+        ecw,
+        eligible,
+        active,
+        rs,
+        s,
+        loc_map,
+        idx_m,
+        best,
+        best_w
+      );
     }
   }
 }
@@ -5942,7 +6038,7 @@ template <typename A = AlVal>
 // local
 [[nodiscard]] AlVal xa_air_ra_lx_refill_loop(auto pairs, auto cx, auto loc_map, auto occ, int64_t used, auto rem) {
   if (al_is_null(pairs)) {
-    return al_list(loc_map, rem, used);
+    return al_list(loc_map, rem, used, occ);
   } else {
     const auto p = al_head(pairs);
     const auto w = al_fx_sub(int64_t{0}, al_head(p));
@@ -5966,7 +6062,7 @@ template <typename A = AlVal>
       const auto pmask = al_at_c<7>(cx);
       const auto cmask = [&]() -> AlVal {
         if (al_truthy(hot)) {
-          return al_at_c<0>(pmask);
+          return al_at_c<1>(pmask);
         } else if (al_truthy(val_p) && al_has(al_at_c<13>(cx), xa_air_ra_iv_class(iv))) {
           return xa_air_ra_bm_andnot(al_at_c<1>(pmask), al_at_c<0>(pmask));
         } else {
@@ -5976,9 +6072,13 @@ template <typename A = AlVal>
       const auto elig = xa_air_ra_bm_andnot(cmask, xa_air_ra_lx_clob_mask(iv, cx));
       const auto elig1 = (elig & (al_at_c<10>(cx) | used));
       const auto fi = xa_air_ra_lx_cand_idx(al_at_c<6>(iv), al_at_c<5>(cx), elig1);
+      const auto tl = al_if(al_is_null(al_at_c<7>(iv)), [&]() { return nullptr; }, [&]() { return al_get(loc_map, al_at_c<7>(iv)); });
+      const auto ti = al_if(al_is_str(tl), [&]() { return xa_air_ra_lx_cand_idx(tl, al_at_c<5>(cx), elig1); }, [&]() { return int64_t{-1}; });
       const auto r0 = [&]() -> AlVal {
         if ((fi >= int64_t{0}) && al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs))) {
           return fi;
+        } else if ((ti >= int64_t{0}) && al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, ti), rs))) {
+          return ti;
         } else if (!(elig1 == int64_t{0})) {
           return xa_air_ra_lx_refill_pick(cands, elig1, occ, rs);
         } else {
@@ -6025,8 +6125,15 @@ template <typename A = AlVal>
       al_at_c<4>(st),
       nullptr
     );
-    return std::vector<AlVal>{
+    const auto lm1 = xa_air_ra_lx_recoal_loop(
+      sorted_ivs,
+      cx,
       al_nth(int64_t{0}, res),
+      al_nth(int64_t{3}, res),
+      al_nth(int64_t{2}, res)
+    );
+    return std::vector<AlVal>{
+      lm1,
       al_at_c<1>(st),
       al_nth(int64_t{1}, res),
       wm,
@@ -6214,6 +6321,321 @@ template <typename A = AlVal>
         );
       }
     }
+  }
+}
+
+/// True when `op dsts args` is a spilled-only rematerializable `i64` constant `(l.add (i K) (i 0))` (any 64-bit `K` on
+/// x86-64 via single-insn `mov`/`movabs`; 16-bit single-insn `movz`/`movn` range on AArch64).
+[[nodiscard]] AlVal xa_air_ra_remat_i64_p(auto op, auto dsts, auto args, auto tname) {
+  return al_and(
+    al_equal(op, "l.add"),
+    [&]() -> AlVal {
+      return al_and(
+        al_is_pair(dsts),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_null(al_tail(dsts)),
+            [&]() -> AlVal {
+              return al_and(
+                al_equal(al_str(al_nth(int64_t{1}, al_head(dsts))), "i64"),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_is_pair(args),
+                    [&]() -> AlVal {
+                      return al_and(
+                        al_is_pair(al_tail(args)),
+                        [&]() -> AlVal {
+                          return al_and(
+                            al_is_null(al_tail(al_tail(args))),
+                            [&]() -> AlVal {
+                              return al_and(
+                                al_is_pair(al_head(args)),
+                                [&]() -> AlVal {
+                                  return al_and(
+                                    al_eq(al_head(al_head(args)), al_sym("imm-i")),
+                                    [&]() -> AlVal {
+                                      return al_and(
+                                        al_is_pair(al_tail(al_head(args))),
+                                        [&]() -> AlVal {
+                                          return al_and(
+                                            al_is_pair(al_nth(int64_t{1}, args)),
+                                            [&]() -> AlVal {
+                                              return al_and(
+                                                al_eq(al_head(al_nth(int64_t{1}, args)), al_sym("imm-i")),
+                                                [&]() -> AlVal {
+                                                  return al_and(
+                                                    al_is_pair(al_tail(al_nth(int64_t{1}, args))),
+                                                    [&]() -> AlVal {
+                                                      return al_and(
+                                                        al_equal(al_nth(int64_t{1}, al_nth(int64_t{1}, args)), int64_t{0}),
+                                                        [&]() -> AlVal {
+                                                          return [&]() -> AlVal {
+                                                            const auto k = al_nth(int64_t{1}, al_head(args));
+                                                            return (al_is_int(k) &&
+                                                              (!al_is_f64(k)) &&
+                                                              (al_equal(tname, "x86-64") || ((k >= int64_t{-65536}) && (k < int64_t{65536}))));
+                                                          }();
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
+                                              );
+                                            }
+                                          );
+                                        }
+                                      );
+                                    }
+                                  );
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// True when `ins` is a wide 64-bit `i64` constant (needs 10-byte `movabs` on x86-64).
+// local
+[[nodiscard]] AlVal xa_air_ra_remat_wide_i64_p(auto ins) {
+  return al_and(
+    (!al_is_null(ins)),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(al_str(xa_air_inst_op(ins)), "l.add"),
+        [&]() -> AlVal {
+          return [&]() -> AlVal {
+            const auto args = xa_air_inst_args(ins);
+            return al_and(
+              al_is_pair(args),
+              [&]() -> AlVal {
+                return al_and(
+                  al_is_pair(al_head(args)),
+                  [&]() -> AlVal {
+                    return al_and(
+                      al_eq(al_head(al_head(args)), al_sym("imm-i")),
+                      [&]() -> AlVal {
+                        return [&]() -> AlVal {
+                          const auto k = al_nth(int64_t{1}, al_head(args));
+                          return ((k < int64_t{-2147483648}) || (k >= int64_t{2147483648LL}));
+                        }();
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }();
+        }
+      );
+    }
+  );
+}
+
+/// Drops wide 64-bit `i64` constants with more than `max-uses` uses from `split` to avoid code bloat.
+// local
+[[nodiscard]] AlVal xa_air_ra_remat_prune_wide_i64(auto ks, auto defs, auto cnts, int64_t max_uses, auto split) {
+  if (al_is_null(ks)) {
+    return split;
+  } else if (al_truthy(xa_air_ra_remat_wide_i64_p(al_get(defs, al_head(ks)))) &&
+    al_truthy([&]() -> AlVal {
+      const auto c = al_get(cnts, al_head(ks));
+      return ((!al_is_null(c)) && (c > max_uses));
+    }())) {
+    return xa_air_ra_remat_prune_wide_i64(
+      al_tail(ks),
+      defs,
+      cnts,
+      max_uses,
+      al_del(split, al_head(ks))
+    );
+  } else {
+    return xa_air_ra_remat_prune_wide_i64(al_tail(ks), defs, cnts, max_uses, split);
+  }
+}
+
+/// True when any key of `ks` maps in `defs` to a wide 64-bit `i64` constant.
+// local
+[[nodiscard]] AlVal xa_air_ra_remat_any_wide_i64_p(auto ks, auto defs) {
+  if (al_is_null(ks)) {
+    return nullptr;
+  } else if (al_truthy(xa_air_ra_remat_wide_i64_p(al_get(defs, al_head(ks))))) {
+    return true;
+  } else {
+    return xa_air_ra_remat_any_wide_i64_p(al_tail(ks), defs);
+  }
+}
+
+/// Prunes high-fanout wide 64-bit `i64` constants (> 8 uses) from spill-driven rematerialization set `split`.
+[[nodiscard]] AlVal xa_air_ra_remat_filter_i64(auto blocks, int64_t nb, auto defs, auto split) {
+  const auto ks = al_map_keys(split);
+  if (!(al_truthy(xa_air_ra_remat_any_wide_i64_p(ks, defs)))) {
+    return split;
+  } else {
+    return xa_air_ra_remat_prune_wide_i64(
+      ks,
+      defs,
+      xa_air_ra_remat_cnt_blks(blocks, int64_t{0}, nb, split, AlMap{}),
+      int64_t{8},
+      split
+    );
+  }
+}
+
+/// End position of the last non-cold block in `ord`, or -1 when `blk-spans` is nil or every block is cold.
+[[nodiscard]] int64_t xa_air_ra_hot_end(auto ord, auto blks, auto blk_spans, int64_t hi) {
+  if (al_is_null(ord) || al_is_null(blk_spans)) {
+    return hi;
+  } else if (al_truthy(al_at_c<2>(al_vec_ref(blks, al_head(ord))))) {
+    return xa_air_ra_hot_end(al_tail(ord), blks, blk_spans, hi);
+  } else {
+    const auto sp = al_get(blk_spans, al_head(ord));
+    return xa_air_ra_hot_end(
+      al_tail(ord),
+      blks,
+      blk_spans,
+      al_if(al_is_null(sp), [&]() { return hi; }, [&]() { return xa_air_ra_max2(hi, al_tail(sp)); })
+    );
+  }
+}
+
+/// Core lookahead walk for `xa-air-ra-lx-chain-partner`, restricting non-crossing multi-hop edge-copy chains to caller-saved.
+// local
+[[nodiscard]] AlVal xa_air_ra_lx_chain_partner_core(auto iv, auto vid, auto eligible, auto active, auto rs, auto s, auto loc_map, auto idx_m, auto cx) {
+  const auto ch = al_at_c<16>(cx);
+  const auto eo = al_at_c<17>(cx);
+  const auto q_ch = al_get(ch, vid);
+  const auto r0 = [&]() -> AlVal {
+    if (al_is_null(q_ch)) {
+      return int64_t{-1};
+    } else {
+      return xa_air_ra_chain_walk(
+        q_ch,
+        nullptr,
+        al_list(vid),
+        int64_t{12},
+        ch,
+        eo,
+        al_at_c<14>(cx),
+        eligible,
+        active,
+        rs,
+        s,
+        loc_map,
+        idx_m
+      );
+    }
+  }();
+  if (r0 >= int64_t{0}) {
+    return r0;
+  } else {
+    const auto q_eo = al_get(eo, vid);
+    const auto e_elig = al_if(al_truthy(xa_air_ra_iv_crosses_any_p(iv)), [&]() { return eligible; }, [&]() { return (eligible & al_at_c<10>(cx)); });
+    if ((e_elig == int64_t{0}) || al_is_null(q_eo)) {
+      return int64_t{-1};
+    } else {
+      return xa_air_ra_chain_walk(
+        q_eo,
+        nullptr,
+        al_list(vid),
+        int64_t{12},
+        ch,
+        eo,
+        al_at_c<14>(cx),
+        e_elig,
+        active,
+        rs,
+        s,
+        loc_map,
+        idx_m
+      );
+    }
+  }
+}
+
+/// Stably partitions one contiguous same-start run (`s >= 0`) so intervals with outgoing edge-copy partners come first.
+// local
+[[nodiscard]] AlVal xa_air_ra_prio_run(auto xs, int64_t s, auto hi, auto lo) {
+  if (al_is_pair(xs) && (al_at_c<2>(al_head(xs)) == s)) {
+    const auto iv = al_head(xs);
+    if (!al_is_null(xa_air_ra_iv_eout(iv))) {
+      return xa_air_ra_prio_run(al_tail(xs), s, al_cons(iv, hi), lo);
+    } else {
+      return xa_air_ra_prio_run(al_tail(xs), s, hi, al_cons(iv, lo));
+    }
+  } else {
+    return al_cons(xa_rev_prepend(hi, al_reverse(lo)), xs);
+  }
+}
+
+/// Reorders ties at equal start positions (`s >= 0`) so partnered block params allocate before un-partnered siblings.
+[[nodiscard]] AlVal xa_air_ra_prio_same_start(auto xs, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else if (al_is_null(al_tail(xs)) ||
+    (al_at_c<2>(al_head(xs)) < int64_t{0}) ||
+    (!(al_at_c<2>(al_head(xs)) == al_at_c<2>(al_head(al_tail(xs)))))) {
+    return xa_air_ra_prio_same_start(al_tail(xs), al_cons(al_head(xs), acc));
+  } else {
+    const auto pr = xa_air_ra_prio_run(xs, al_at_c<2>(al_head(xs)), nullptr, nullptr);
+    return xa_air_ra_prio_same_start(al_tail(pr), xa_rev_prepend(al_head(pr), acc));
+  }
+}
+
+/// Total active positions in ascending closed ranges `rs` at or after `from-s`.
+[[nodiscard]] int64_t xa_air_ra_ranges_len_from(auto rs, int64_t from_s, int64_t acc) {
+  if (al_is_null(rs)) {
+    return acc;
+  } else {
+    const auto r = al_head(rs);
+    const auto hi = al_tail(r);
+    if (hi < from_s) {
+      return xa_air_ra_ranges_len_from(al_tail(rs), from_s, acc);
+    } else {
+      const auto lo = al_if((al_head(r) < from_s), [&]() { return from_s; }, [&]() { return al_head(r); });
+      return xa_air_ra_ranges_len_from(
+        al_tail(rs),
+        from_s,
+        al_fx_add(acc, al_fx_add(al_fx_sub(hi, lo), int64_t{1}))
+      );
+    }
+  }
+}
+
+/// Smoothed spill density `w * 1024 / (16 + max(0, rlen))` over active register-time `rlen`.
+[[nodiscard]] int64_t xa_air_ra_density_len(int64_t w, int64_t rlen) {
+  if (w <= int64_t{0}) {
+    return int64_t{0};
+  } else {
+    return al_fx_div(al_fx_mul(w, int64_t{1024}), al_if((rlen > int64_t{0}), [&]() { return al_fx_add(int64_t{16}, rlen); }, [&]() { return int64_t{16}; }));
+  }
+}
+
+/// Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
+/// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.
+[[nodiscard]] int64_t xa_air_ra_evict_one_w(auto ent, int64_t s, int64_t hot_end, int64_t iv_len, int64_t iv_d, int64_t iv_w, auto weight_m) {
+  const auto other = al_tail(al_tail(ent));
+  const auto w = xa_air_ra_iv_weight(al_at_c<0>(other), weight_m);
+  const auto olen = xa_air_ra_ranges_len_hot(al_head(al_tail(ent)), s, hot_end);
+  const auto ow = xa_air_ra_density_len(w, olen);
+  if ((w < iv_w) && ((ow < iv_d) || ((olen >= iv_len) && (ow <= iv_d)))) {
+    return ow;
+  } else if ((w <= al_fx_mul(iv_w, int64_t{2})) &&
+    (olen > iv_len) &&
+    (al_fx_mul(ow, int64_t{2}) < iv_d)) {
+    return ow;
+  } else {
+    return int64_t{-1};
   }
 }
 

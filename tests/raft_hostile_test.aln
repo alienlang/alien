@@ -374,6 +374,52 @@
 (def- arg-int ((args (list str)) (i i64) (dflt i64)) -> i64
   (if (fx< i (len args)) (let ((v (int (nth i args)))) (if (fixnump v) v dflt)) dflt))
 
+;; Check that a RaftLog still satisfies contiguity, last-index, and round-trip state encoding invariants.
+(def- log-intact-p ((lg rl/RaftLog) (exp-last i64) (exp-t6 i64)) -> bool
+  (let ((st (rl/make-persistentstate 1 5 1 lg)))
+    (and (fx= (rl/raft-log-last-index lg) exp-last)
+         (fx= (rl/raft-log-term lg 6) exp-t6)
+         (match (rl/raft-encode-state st (lim))
+           ((r/Ok wire) (match (rl/raft-decode-state wire (lim)) ((r/Ok _) t) (_ nil)))
+           (_ nil)))))
+
+;; Verify public raft-log-apply-entries rejects stale/compacted, out-of-bounds, gapped, or non-monotonic batches.
+(def- crafted-log-apply? () -> bool
+  (let* ((lg0 (rl/make-raftlog 5 2 "snap" (list 1 2 3) (rl/raftlog-entries (rl/raft-log-empty (list 1 2 3))) 0))
+         (lg1 (rl/raft-log-append-list lg0 (list (rl/make-logentry 2 6 (rl/EntryNormal) "a")
+                                                 (rl/make-logentry 3 7 (rl/EntryNormal) "b"))))
+         ;; 1) Stale entry below snap-index (idx=3 < snap=5)
+         (ok1 (bind ((lgx rl/RaftLog) (tr i64) (app (list rl/LogEntry)))
+                (rl/raft-log-apply-entries lg1 5 (list (rl/make-logentry 2 3 (rl/EntryNormal) "stale")))
+                (and (fx= tr 0) (null app) (log-intact-p lgx 7 2))))
+         ;; 2) Conflicting entry at snap-index (idx=5 == snap, term=9 != snap-term=2)
+         (ok2 (bind ((lgx rl/RaftLog) (tr i64) (app (list rl/LogEntry)))
+                (rl/raft-log-apply-entries lg1 5 (list (rl/make-logentry 9 5 (rl/EntryNormal) "snap-conflict")))
+                (and (fx= tr 0) (null app) (log-intact-p lgx 7 2))))
+         ;; 3) Gap at tail on fast path (prev-idx == last-index=7, but entry has idx=10 != 8)
+         (ok3 (bind ((lgx rl/RaftLog) (tr i64) (app (list rl/LogEntry)))
+                (rl/raft-log-apply-entries lg1 7 (list (rl/make-logentry 3 10 (rl/EntryNormal) "gap")))
+                (and (fx= tr 0) (null app) (log-intact-p lgx 7 2))))
+         ;; 4) Out-of-bounds prev-idx (> last-index or < snap-index)
+         (ok4 (bind ((lgx rl/RaftLog) (tr i64) (app (list rl/LogEntry)))
+                (rl/raft-log-apply-entries lg1 9 (list (rl/make-logentry 3 10 (rl/EntryNormal) "oob")))
+                (and (fx= tr 0) (null app) (log-intact-p lgx 7 2))))
+         ;; 5) Non-monotonic / zero term on fast path (term 1 < prev-term 3 at idx 7; term 0)
+         (ok5 (bind ((lgx rl/RaftLog) (tr i64) (app (list rl/LogEntry)))
+                (rl/raft-log-apply-entries lg1 7 (list (rl/make-logentry 1 8 (rl/EntryNormal) "bad-term")))
+                (and (fx= tr 0) (null app) (log-intact-p lgx 7 2))))
+         (ok6 (bind ((lgx rl/RaftLog) (tr i64) (app (list rl/LogEntry)))
+                (rl/raft-log-apply-entries lg1 7 (list (rl/make-logentry 0 8 (rl/EntryNormal) "zero-term")))
+                (and (fx= tr 0) (null app) (log-intact-p lgx 7 2))))
+         ;; 6) Valid conflict truncation & append still works cleanly
+         (ok7 (bind ((lgx rl/RaftLog) (tr i64) (app (list rl/LogEntry)))
+                (rl/raft-log-apply-entries lg1 5 (list (rl/make-logentry 2 6 (rl/EntryNormal) "a")
+                                                       (rl/make-logentry 4 7 (rl/EntryNormal) "b2")
+                                                       (rl/make-logentry 4 8 (rl/EntryNormal) "c")))
+                (and (fx= tr 7) (fx= (len app) 2) (fx= (rl/raft-log-last-index lgx) 8)
+                     (fx= (rl/raft-log-term lgx 7) 4) (fx= (rl/raft-log-term lgx 8) 4)))))
+    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7)))
+
 ;; Entry point: crafted checks, truncation sweep, >= 80,000 wire/state mutants, and bounded peak RSS gate.
 (def main () -> str (!io !fs-ro !try)
   (let* ((args (cli-args))
@@ -391,6 +437,7 @@
       ((not (crafted-states? (car states))) "FAIL: crafted states")
       ((not (crafted-rpcs? rpcs)) "FAIL: crafted rpcs")
       ((not (crafted-api?)) "FAIL: crafted api")
+      ((not (crafted-log-apply?)) "FAIL: crafted raft-log-apply-entries")
       ((not (readindex-linear-perf?)) "FAIL: M3 readindex linear scaling")
       ((not (trunc-all? states t)) "FAIL: state truncation sweep")
       ((not (trunc-all? rpcs nil)) "FAIL: rpc truncation sweep")

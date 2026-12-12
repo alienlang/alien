@@ -998,9 +998,9 @@
     (let ((w (air-walk (cdr (car ps)) (list "r") (map) nil)))
       (air-neg-loop (cdr ps) (chk (not (null (cdr w))) (cat "AIR-L negative probe rejected: " (car (car ps))) ok)))))
 
-;; lib/os_whole_access.aln compiles under --caps none --strict-types, and the optimized AIR-L call graph of the 20
+;; lib/os_whole_access.aln compiles under --caps none --strict-types, and the optimized AIR-L call graph of the 44
 ;; roots (parsed with parse-lisp, traversing call/tailcall/call.u/tailcall.u) contains no allocation or non-direct
-;; call opcode, and every callee resolves.
+;; call opcode, traverses at least one callee edge, and every callee resolves.
 (def- test-no-alloc ((root str)) -> bool (!io !fs !exec !try)
   (let ((tdir (sh/mktemp-dir "os_whole_kernel_air")))
     (if (null tdir)
@@ -1012,11 +1012,13 @@
              (c2 (sh/exec-cmd (append cmd (list "--emit-air-l" "--out" out)) ""))
              (txt (if (fx= (at c2 0) 0) (read-file out) ""))
              (fm (air-funcs txt))
-             (w (air-walk fm (prefix-all "os_whole_access/" (append (root-names) (append (v2-root-names) (v3-root-names))) nil) (map) nil))
+             (roots (prefix-all "os_whole_access/" (append (root-names) (append (v2-root-names) (v3-root-names))) nil))
+             (w (air-walk fm roots (map) nil))
              (_ (sh/rm-rf tdir))
              (ok (chk (fx= (at c1 0) 0) (cat "lib/os_whole_access.aln compiles under --caps none --strict-types: " (at c1 2)) t))
              (ok (and (air-probes-ok) ok)))
-        (if (chk (and (fx= (at c2 0) 0) (fx>= (car w) 70) (null (cdr w)))
+        ;; -O2 AIR-H inter-pass folding inlines pure helpers across the 44 roots (72 -> 54 functions); strict > (len roots) proves at least one callee edge is traversed.
+        (if (chk (and (fx= (at c2 0) 0) (fx> (car w) (len roots)) (null (cdr w)))
                  (cat "the parsed AIR-L call graph of the 44 roots (" (str (car w)) " functions) is allocation-free: "
                       (string-join (cdr w) "; "))
                  ok)

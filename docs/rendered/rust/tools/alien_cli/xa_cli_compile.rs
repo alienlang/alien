@@ -829,21 +829,23 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
             } else {
                 {
                     let man_opt = opts.get("manifest");
+                    let mtxt = if man_opt.is_none() {
+                        {
+                            let xfiles = opts.get("xao-files");
+                            if xfiles.is_none() {
+                                concat(opts.get("file"), "\n")
+                            } else {
+                                concat(string_join(xfiles, "\n"), "\n")
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     xac_let_ok_with(
                         e(xac_err_opts(opts, "compile", e, 1, t0)),
-                        (tmp_dir((if man_opt.is_none() { xac_mktemp_dir("xa_cli_man") } else { cons(true, None) })))(),
+                        (man_stage((if man_opt.is_none() { xac_stage_source(mtxt) } else { cons(true, None) })))(),
                         {
-                            let tmp_man = (if man_opt.is_none() { xac_path_join(tmp_dir, "tmp.manifest") } else { None });
-                            let man_path = (if man_opt.is_none() { tmp_man } else { man_opt });
-                            if (!tmp_man.is_none()) {
-                                let xfiles = opts.get("xao-files");
-                                let mtxt = if xfiles.is_none() {
-                                    concat(opts.get("file"), "\n")
-                                } else {
-                                    concat(string_join(xfiles, "\n"), "\n")
-                                };
-                                write_file(tmp_man, mtxt);
-                            }
+                            let man_path = (if man_opt.is_none() { tail(man_stage) } else { man_opt });
                             let workers_s = opts.get("workers");
                             let r0 = reverse(
                                 vec![
@@ -887,7 +889,7 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                             let rc = nth(0, ex);
                             let out = nth(1, ex);
                             let err = nth(2, ex);
-                            xac_rm_temp_dir(tmp_dir);
+                            xac_cleanup_source_stage(man_stage);
                             if ((!(rc == 0)) &&
                                 al_truthy(&(xac_elf_exe_target_p(opts))) &&
                                 al_truthy(&(opts.get("xao-nan-fallback"))) &&
@@ -2177,7 +2179,8 @@ pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String)
     let r_tc = xac_push_opt_flag(r_base, "--strict-types", opts.get("strict-types"));
     let r0 = append(vec![obj_path, "--out-obj", xac_target_name(opts), "--target", "--"], r_tc);
     let r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
-    let r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"));
+    let r1f = xac_push_opt_flag(r1, "--freestanding", opts.get("freestanding"));
+    let r2 = xac_push_opt_kv(r1f, "--lib-prefix", opts.get("lib-prefix"));
     let r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"));
     let r2b = xac_push_opt_kv(r2a, "--emit-header", opts.get("emit-header"));
     let r2c = xac_push_opt_kv(r2b, "--emit-modulemap", opts.get("emit-modulemap"));
@@ -2217,7 +2220,8 @@ pub fn xac_stock_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: Str
         ]
     );
     let r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
-    let r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"));
+    let r1f = xac_push_opt_flag(r1, "--freestanding", opts.get("freestanding"));
+    let r2 = xac_push_opt_kv(r1f, "--lib-prefix", opts.get("lib-prefix"));
     let r3a = xac_push_opt_kv(r2, "--emit-header", opts.get("emit-header"));
     let r3 = xac_push_opt_kv(r3a, "--emit-modulemap", opts.get("emit-modulemap"));
     let r4 = xac_push_opt_kv(r3, "--minos", opts.get("minos"));

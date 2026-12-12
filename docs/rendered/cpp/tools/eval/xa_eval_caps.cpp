@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 51 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 53 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -495,11 +495,13 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] int64_t xae_caps_callee_ub(auto f, auto locals, auto clenv, auto genv);
 [[nodiscard]] AlVal xae_caps_push_clauses(auto cls, auto locals, auto rem);
 [[nodiscard]] AlVal xae_caps_push_inits(auto bnds, auto locals, auto rem);
+[[nodiscard]] AlVal xae_caps_push_letstar_inits(auto bnds, auto locals, auto rem);
 [[nodiscard]] AlVal xae_bi_cap_name(std::string nm);
 [[nodiscard]] AlVal xae_bi_cap_name_2(std::string nm);
 [[nodiscard]] AlVal xae_t12c_missing_loop(auto ps, int64_t m);
 [[nodiscard]] AlVal xae_t12c_step(std::string hn, auto e, auto sh, auto rem, auto cx, std::string fname, int64_t m, auto spec);
 [[nodiscard]] AlVal xae_t12c_inits(auto bnds, auto acc);
+[[nodiscard]] AlVal xae_t12c_push_letstar_inits(auto bnds, auto sh, auto rem);
 [[nodiscard]] AlVal xae_t12c_chk_impl_defs(auto ds, std::string pfx, auto cx);
 
 /// Every capability, outside any `!dyn` region: the context of top-level code, `--call`, actors and jit units.
@@ -990,14 +992,23 @@ inline std::string al_string_downcase(std::string s) {
       al_fx_add(n, int64_t{1}),
       acc
     );
-  } else if ((al_equal(s, "let") || al_equal(s, "let*")) && al_is_pair(al_tail(e))) {
+  } else if (al_equal(s, "let") && al_is_pair(al_tail(e))) {
     const auto l2 = xae_caps_param_names(al_head(al_tail(e)), locals);
     return xae_caps_scan(
       xae_caps_push_inits(
         al_head(al_tail(e)),
-        l2,
+        locals,
         xae_caps_push_forms(al_tail(al_tail(e)), l2, rem)
       ),
+      clenv,
+      genv,
+      al_fx_add(n, int64_t{1}),
+      acc
+    );
+  } else if (al_equal(s, "let*") && al_is_pair(al_tail(e))) {
+    const auto pr = xae_caps_push_letstar_inits(al_head(al_tail(e)), locals, rem);
+    return xae_caps_scan(
+      xae_caps_push_forms(al_tail(al_tail(e)), al_head(pr), al_tail(pr)),
       clenv,
       genv,
       al_fx_add(n, int64_t{1}),
@@ -1081,6 +1092,18 @@ inline std::string al_string_downcase(std::string s) {
       locals,
       al_if((al_is_pair(al_head(bnds)) && al_is_pair(al_tail(al_head(bnds)))), [&]() { return al_cons(al_cons(al_head(al_tail(al_head(bnds))), locals), rem); }, [&]() { return rem; })
     );
+  }
+}
+
+/// Pushes `let*` binding initializers sequentially, each seeing only earlier bindings, returning `(final-locals . stk)`.
+[[nodiscard]] AlVal xae_caps_push_letstar_inits(auto bnds, auto locals, auto rem) {
+  if (!al_is_pair(bnds)) {
+    return al_cons(locals, rem);
+  } else {
+    const auto b = al_head(bnds);
+    const auto nrem = al_if((al_is_pair(b) && al_is_pair(al_tail(b))), [&]() { return al_cons(al_cons(al_head(al_tail(b)), locals), rem); }, [&]() { return rem; });
+    const auto nl = xae_caps_param_names(al_list(b), locals);
+    return xae_caps_push_letstar_inits(al_tail(bnds), nl, nrem);
   }
 }
 
@@ -1343,14 +1366,16 @@ inline std::string al_string_downcase(std::string s) {
       xae_t12c_shadow_binders(al_head(al_tail(e)), sh),
       rem
     );
-  } else if ((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
-    al_is_pair(al_tail(e))) {
+  } else if ((al_equal(hn, "let") || al_equal(hn, "par-let")) && al_is_pair(al_tail(e))) {
     const auto s2 = xae_t12c_shadow_binders(al_head(al_tail(e)), sh);
     return xae_t12c_push(
       al_tail(al_tail(e)),
       s2,
-      xae_t12c_push(xae_t12c_inits(al_head(al_tail(e)), nullptr), s2, rem)
+      xae_t12c_push(xae_t12c_inits(al_head(al_tail(e)), nullptr), sh, rem)
     );
+  } else if (al_equal(hn, "let*") && al_is_pair(al_tail(e))) {
+    const auto pr = xae_t12c_push_letstar_inits(al_head(al_tail(e)), sh, rem);
+    return xae_t12c_push(al_tail(al_tail(e)), al_head(pr), al_tail(pr));
   } else if ((al_equal(hn, "bind") || al_equal(hn, "mv-let")) &&
     al_is_pair(al_tail(e)) &&
     al_is_pair(al_tail(al_tail(e)))) {
@@ -1385,6 +1410,18 @@ inline std::string al_string_downcase(std::string s) {
       al_tail(bnds),
       al_if((al_is_pair(al_head(bnds)) && al_is_pair(al_tail(al_head(bnds)))), [&]() { return al_cons(al_head(al_tail(al_head(bnds))), acc); }, [&]() { return acc; })
     );
+  }
+}
+
+/// Pushes `let*` initializers sequentially so each initializer sees only earlier binders, returning `(final-sh . stk)`.
+[[nodiscard]] AlVal xae_t12c_push_letstar_inits(auto bnds, auto sh, auto rem) {
+  if (!al_is_pair(bnds)) {
+    return al_cons(sh, rem);
+  } else {
+    const auto b = al_head(bnds);
+    const auto nrem = al_if((al_is_pair(b) && al_is_pair(al_tail(b))), [&]() { return al_cons(al_cons(al_head(al_tail(b)), sh), rem); }, [&]() { return rem; });
+    const auto nsh = xae_t12c_shadow_binders(al_list(b), sh);
+    return xae_t12c_push_letstar_inits(al_tail(bnds), nsh, nrem);
   }
 }
 

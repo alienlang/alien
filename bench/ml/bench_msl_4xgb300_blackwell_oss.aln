@@ -137,6 +137,11 @@
     (must "ftmp" (rt/rt-free sess tmp))
     (cons q sf)))
 
+;; Synchronizes GPU and sleeps ms milliseconds so consecutive roofline GEMMs start at matched thermal clocks.
+(def- thermal-settle! ((sess rt/RtSession) (ms i64)) -> bool (!io !net !actors !try)
+  (must "syc" (rt/rt-sync sess))
+  (if (fx> ms 0) (let ((_r (recv-timeout ms))) t) t))
+
 ;; Times a captured CUDA Graph over 3 trials of iters replays after warmup.
 (def- time-cg3! ((sess rt/RtSession) (gid i64) (warm i64) (iters i64)) -> (list f64) (!io !net !try)
   (must "gw" (cg/cg-run-many! sess gid t warm))
@@ -151,7 +156,7 @@
 
 ;; Benchmarks BF16 cuBLASLt GEMM inside CUDA Graph using matched random binary operands.
 (def- bench-bf16-gemm! ((sess rt/RtSession) (rdir str) (lbl str) (m i64) (n i64) (k i64) (iters i64))
-  -> str (!io !fs !fs-ro !net !try)
+  -> str (!io !fs !fs-ro !net !actors !try)
   (must "rp" (rt/rt-reset-peak sess))
   (let* ((v0 (cdr (vram-gib! sess)))
          (a (upload-bin! sess rdir (cat lbl "_a.bin") "bf16" (fx* m k)))
@@ -163,6 +168,7 @@
          (_cb (must "cb" (cg/cg-begin! sess)))
          (_cg (must "cg" (xf/xf-gemm! sess a b c 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
          (gid (must "ce" (cg/cg-end! sess)))
+         (_st (thermal-settle! sess 2500))
          (ts (time-cg3! sess gid 10 iters))
          (med (median3 (nth 0 ts) (nth 1 ts) (nth 2 ts)))
          (tf (f64/ (f64* 2.0 (f64* (f64 m) (f64* (f64 n) (f64 k)))) (f64* med 1000000000.0)))
@@ -174,7 +180,7 @@
 
 ;; Benchmarks FP8 E4M3 cuBLASLt GEMM inside CUDA Graph using matched random operands.
 (def- bench-fp8-gemm! ((sess rt/RtSession) (rdir str) (lbl str) (m i64) (n i64) (k i64) (iters i64))
-  -> str (!io !fs !fs-ro !net !try)
+  -> str (!io !fs !fs-ro !net !actors !try)
   (must "rp" (rt/rt-reset-peak sess))
   (let* ((v0 (cdr (vram-gib! sess)))
          (a (upload-bin! sess rdir (cat lbl "_a.bin") "u8" (fx* m k)))
@@ -187,6 +193,7 @@
          (_cb (must "cb" (cg/cg-begin! sess)))
          (_cg (must "cg" (rt/rt-rpc sess cmd)))
          (gid (must "ce" (cg/cg-end! sess)))
+         (_st (thermal-settle! sess 2500))
          (ts (time-cg3! sess gid 10 iters))
          (med (median3 (nth 0 ts) (nth 1 ts) (nth 2 ts)))
          (tf (f64/ (f64* 2.0 (f64* (f64 m) (f64* (f64 n) (f64 k)))) (f64* med 1000000000.0)))
@@ -198,7 +205,7 @@
 
 ;; Benchmarks NVFP4 or MXFP4 (UE8M0->UE4M3) cuBLASLt GEMM inside CUDA Graph using matched random operands.
 (def- bench-fp4-gemm! ((sess rt/RtSession) (rdir str) (lbl str) (mode str) (m i64) (n i64) (k i64) (iters i64))
-  -> str (!io !fs !fs-ro !net !try)
+  -> str (!io !fs !fs-ro !net !actors !try)
   (must "rp" (rt/rt-reset-peak sess))
   (let* ((v0 (cdr (vram-gib! sess)))
          (a (upload-bin! sess rdir (cat lbl "_a.bin") "u8" (fx* m (fx/ k 2))))
@@ -214,6 +221,7 @@
          (_cb (must "cb" (cg/cg-begin! sess)))
          (_cg (must "cg" (rt/rt-rpc sess cmd)))
          (gid (must "ce" (cg/cg-end! sess)))
+         (_st (thermal-settle! sess 2500))
          (ts (time-cg3! sess gid 10 iters))
          (med (median3 (nth 0 ts) (nth 1 ts) (nth 2 ts)))
          (tf (f64/ (f64* 2.0 (f64* (f64 m) (f64* (f64 n) (f64 k)))) (f64* med 1000000000.0)))
@@ -225,7 +233,7 @@
 
 ;; Benchmarks M=1 NVFP4 decode via Blackwell tcgen05 (FP4_QUANT_NVFP4 M=1 + FP4_LT_GEMM M=1->16) in CUDAGraph.
 (def- bench-nvfp4-gemv-tc! ((sess rt/RtSession) (rdir str) (lbl str) (n i64) (k i64) (iters i64))
-  -> str (!io !fs !fs-ro !net !try)
+  -> str (!io !fs !fs-ro !net !actors !try)
   (must "rp" (rt/rt-reset-peak sess))
   (let* ((v0 (cdr (vram-gib! sess)))
          (x (upload-bin! sess rdir (cat lbl "_x.bin") "bf16" k))
@@ -244,6 +252,7 @@
          (_cq (must "cq" (rt/rt-rpc sess qcmd)))
          (_cg (must "cg" (rt/rt-rpc sess gcmd)))
          (gid (must "ce" (cg/cg-end! sess)))
+         (_st (thermal-settle! sess 2500))
          (ts (time-cg3! sess gid 20 iters))
          (med (median3 (nth 0 ts) (nth 1 ts) (nth 2 ts)))
          (bytes (f64+ (f64* (f64 n) (f64/ (f64 k) 2.0)) (f64+ (f64* (f64 n) (f64/ (f64 k) 16.0)) (f64* 2.0 (f64 (fx+ k n))))))
@@ -312,7 +321,7 @@
     (json-cell lbl (nth 0 ts) (nth 1 ts) (nth 2 ts) "tflops" tf (car vp) (f64- (car vp) v0))))
 
 ;; Runs all 16 single-GPU Pillar 1 roofline cells on matched random operands and writes JSON.
-(def- run-roofline! ((rt-bin str) (rdir str) (out-path str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+(def- run-roofline! ((rt-bin str) (rdir str) (out-path str)) -> i64 (!io !fs !fs-ro !net !exec !actors !try)
   (let* ((sess (must "start" (rt/rt-start-device rt-bin "cuda" 0)))
          (_p1 (must "fp4" (rt/rt-rpc sess "FP4_LT_PREPARE")))
          (_p2 (must "fp8" (rt/rt-rpc sess "FP8_LT_PREPARE")))
@@ -1082,7 +1091,7 @@
       (spawn-4! self-bin rt-bin mode port extra out-path (fx+ r 1) (cons p acc)))))
 
 ;; CLI entrypoint supporting single-GPU and 4-GPU coordinated benchmark modes.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
   (let* ((args (sys-argv))
          (mode (cli-get args "--mode" "roofline"))
          (rt-bin (cli-get args "--rt-bin" "ext/ml/alien-ml-rt"))
@@ -1111,4 +1120,4 @@
       (t (error (cat "unknown --mode: " mode))))))
 
 ;; Wrapper for alien-run executable script compatibility.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try) (main))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try) (main))

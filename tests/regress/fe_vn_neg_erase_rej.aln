@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k
+;; Length-indexed vector holding a value owing a negative effect obligation cannot widen to bare `vec`.
+
+;; Pure caller expecting a pure callback (owes a negative effect obligation).
+(def- call-pure ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 42))
+
+;; Impure callback that must never reach `call-pure`.
+(def- io-cb ((x i64)) -> i64 !io (print "LIVE-IO-IN-PURE") x)
+
+;; Illegal widening from length-indexed `(vec NEG 1)` to bare `vec`.
+(def- widen-vn ((v (vec (fn ((fn (i64) i64 !pure)) i64) 1))) -> vec v)
+
+;; Entry attempting to launder `call-pure` through bare `vec` and invoke `io-cb`.
+(def main () -> i64 (!io !dyn)
+  (let ((v (widen-vn (vec call-pure))))
+    (funcall (at v 0) io-cb)))

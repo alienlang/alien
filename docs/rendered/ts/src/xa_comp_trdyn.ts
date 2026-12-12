@@ -2505,8 +2505,8 @@ export function xaTrdynCtyName(t0: unknown): unknown {
 }
 
 /**
- * Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, two-sided joins
- * `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
+ * Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
+ * `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
  */
 export function xaTrdynCtyFind(stk: unknown, n: unknown): unknown {
   if (((stk === null) || (n > 256n))) {
@@ -2514,7 +2514,7 @@ export function xaTrdynCtyFind(stk: unknown, n: unknown): unknown {
   } else if ((!(xaTrdynCtyName(head(stk)) === null))) {
     return xaTrdynCtyName(head(stk));
   } else if ((pairp(head(stk)) &&
-    al_equal(head(head(stk)), "or") &&
+    al_truthy(xaStrIn(head(head(stk)), "or", "ja")) &&
     pairp(tail(head(stk))) &&
     pairp(nth(1n, head(stk))))) {
     return xaTrdynCtyFind(xaAppendFast(nth(1n, head(stk)), tail(stk)), (n + 1n));
@@ -2556,6 +2556,17 @@ export function xaTrdynBiOpaque(hn: unknown, argVals: unknown, state: unknown, d
     "hash",
     "vec->list",
     "vec-slice",
+    "vec-sub",
+    "vec-append",
+    "vec-take",
+    "vec-drop",
+    "vec-tail",
+    "vec-copy",
+    "vec-concat",
+    "pvec-ref",
+    "pvec-get",
+    "pvec-get-or",
+    "pvec-len",
     "slice",
     "sub",
     "car",
@@ -2583,6 +2594,23 @@ export function xaTrdynBiOpaque(hn: unknown, argVals: unknown, state: unknown, d
     "vec-get-or"
   ))) {
     return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0n, 2n);
+  } else if (al_truthy(xaStrIn(hn, "vec-push", "pvec-push", "pvec-set"))) {
+    return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0n, 1n);
+  } else if (al_equal(hn, "pmap-vec")) {
+    if ((pairp(argVals) && pairp(tail(argVals)))) {
+      return xaTrdynOpaqueChk(hn, xaGtypDerefRaw(nth(1n, argVals), head(dyn)), state);
+    } else {
+      return true;
+    }
+  } else if (al_equal(hn, "pfold")) {
+    if ((pairp(argVals) &&
+      pairp(tail(argVals)) &&
+      pairp(tail(tail(argVals))) &&
+      pairp(tail(tail(tail(argVals)))))) {
+      return xaTrdynOpaqueChk(hn, xaGtypDerefRaw(nth(3n, argVals), head(dyn)), state);
+    } else {
+      return true;
+    }
   } else if (al_equal(hn, "map")) {
     return xaTrdynOpaqueKeys(hn, argVals, state, dyn);
   } else {
@@ -2595,7 +2623,7 @@ export function xaTrdynOpaqueArgs(hn: unknown, vals: unknown, state: unknown, dy
   if (((pairp(vals) === null) || (i >= lim))) {
     return true;
   } else {
-    const _c = xaTrdynOpaqueChk(hn, xaGtypDeref(head(vals), head(dyn)), state);
+    const _c = xaTrdynOpaqueChk(hn, xaGtypDerefRaw(head(vals), head(dyn)), state);
     return xaTrdynOpaqueArgs(hn, tail(vals), state, dyn, (i + 1n), lim);
   }
 }
@@ -2605,7 +2633,7 @@ export function xaTrdynOpaqueKeys(hn: unknown, vals: unknown, state: unknown, dy
   if ((pairp(vals) === null)) {
     return true;
   } else {
-    const _c = xaTrdynOpaqueChk(hn, xaGtypDeref(head(vals), head(dyn)), state);
+    const _c = xaTrdynOpaqueChk(hn, xaGtypDerefRaw(head(vals), head(dyn)), state);
     return xaTrdynOpaqueKeys(hn, (pairp(tail(vals)) ? tail(tail(vals)) : null), state, dyn);
   }
 }
