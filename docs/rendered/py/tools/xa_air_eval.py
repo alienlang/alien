@@ -101,7 +101,11 @@ def xaire_parse_cli(args: XaaeStrList, cfg: XaaeStrMap) -> XaaeParseRes:
                 return cons(None, "missing value for --fuel")
             else:
                 fs = head(rem)
-                fv = (None if (al_len(fs) > 19) else xaire_parse_int_str(fs))
+                fv = (
+                    None
+                    if (al_num_eq(al_len(fs), 0) or (al_len(fs) > 19) or al_num_eq(al_at(fs, 0), 45))
+                    else xaire_parse_int_str(fs)
+                )
                 if ((fv is None) or (not al_truthy(fixnump(fv))) or (fv < 0)):
                     return cons(None, ("invalid --fuel value: " + fs))
                 else:

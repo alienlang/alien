@@ -482,10 +482,12 @@
                (if (null tv) nil (list av-m (put fold-m dn tv) slen-m spec-m t)))
              nil))
           ((or (equal dty "i64") (equal dty "val"))
-           (let ((av (xa-air-opt-kb-xfer opstr args av-m fold-m slen-m valtbl)))
-             (if (null av)
-               nil
-               (list (put av-m dn av) fold-m slen-m spec-m (or cand (xa-air-opt-kb-cand-p ins opstr av av-m))))))
+           (if (xa-air-opt-r2-hoisted-var-p dn)
+             nil
+             (let ((av (xa-air-opt-kb-xfer opstr args av-m fold-m slen-m valtbl)))
+               (if (null av)
+                 nil
+                 (list (put av-m dn av) fold-m slen-m spec-m (or cand (xa-air-opt-kb-cand-p ins opstr av av-m)))))))
           (t nil))))))
 
 ;; Walk step for an `h.*` instruction: `h.case` / `h.catch.enter` targets enter spec-m, an `h.const` string its
@@ -924,7 +926,9 @@
          (d3 (if (and (pairp d2) (equal (xa-air-opt-kb-op-of (cdr d2)) "l.fix.word"))
                (xa-air-opt-kb-near-ins insts (car d2) (car (xa-air-inst-args (cdr d2))))
                d)))
-    (and (pairp d3) (xa-air-opt-kb-link-shape-p (xa-air-opt-kb-op-of (cdr d3)) (xa-air-inst-args (cdr d3))))))
+    (and (pairp d3)
+         (or (xa-air-opt-kb-link-shape-p (xa-air-opt-kb-op-of (cdr d3)) (xa-air-inst-args (cdr d3)))
+             (equal (xa-air-opt-kb-op-of (cdr d3)) "l.mul")))))
 
 ;; True for `(l.load (type i64) v (i 6))` reading the length word of an `h.const` string with a recorded length.
 (def xa-air-opt-kb-const-len-load-p (args valtbl blocks)
@@ -990,8 +994,8 @@
     (if (null d)
       nil
       (let ((op (car d)) (args (xa-air-inst-args (cdr d))))
-        (if (or (equal op "l.and") (equal op "l.shr") (equal op "l.sar") (equal op "l.zext") (equal op "l.sext")
-                (equal op "call.rt"))
+        (if (or (equal op "l.and") (equal op "l.shr") (equal op "l.sar") (equal op "l.shl") (equal op "l.mul")
+                (equal op "l.zext") (equal op "l.sext") (equal op "call.rt"))
           (xa-air-opt-kb-xfer op args (map) (map) (map) valtbl)
           nil)))))
 
@@ -1035,6 +1039,7 @@
               (or (and (fx= c2 108) (equal opstr "l.load") (xa-air-opt-kb-const-len-load-p (xa-air-inst-args ins) valtbl blocks))
                   (and (or (fx= c2 97) (fx= c2 115)) (xa-air-opt-kb-link-shape-p opstr (xa-air-inst-args ins))
                        (xa-air-opt-kb-chain-p insts i (xa-air-inst-args ins)))
+                  (xa-air-opt-r2-kb-mul-trig-p opstr c2 ins valtbl blocks)
                   (and (xa-air-opt-kb-cmp-op-p opstr c2) (xa-air-opt-kb-cmp-decided-p opstr insts i valtbl blocks))))
          (xa-air-opt-kb-scan-insts insts (fx+ i 1) n valtbl blocks (fxor flags 1)))
         (t (xa-air-opt-kb-scan-insts insts (fx+ i 1) n valtbl blocks flags))))))
@@ -1521,7 +1526,7 @@
     ((equal opstr "l.shl") (cons t (xa-air-opt-kb-shl a (xa-air-opt-kb-shcount b))))
     ((equal opstr "l.shr") (cons t (xa-air-opt-kb-shr a (xa-air-opt-kb-shcount b))))
     ((equal opstr "l.sar") (cons t (xa-air-opt-kb-sar a (xa-air-opt-kb-shcount b))))
-    (t nil)))
+    (t (xa-air-opt-r2-eval-bin64-arith opstr a b))))
 
 ;; Records extra defining shapes (`not`, `shl1`, `shr`, `sar`, `or`, `or-imm`, `and-imm`, `xor-imm`) into `def-m`.
 (def xa-air-opt-l-sr-record-bit-def (def-m d0 opstr a0 a1 ca cb valtbl)
@@ -1550,7 +1555,7 @@
     ((and (equal opstr "l.or") (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'var)
           (equal (str (xa-air-v-op-type a0 valtbl)) "i64") (equal (str (xa-air-v-op-type a1 valtbl)) "i64"))
      (put def-m d0 (list 'or a0 a1)))
-    (t def-m)))
+    (t (xa-air-opt-r2-rec-mul-def def-m d0 opstr a0 a1 ca cb valtbl))))
 
 ;; Matches associative constant folds for `l.or`/`l.and`/`l.xor`, chained constant shifts, and `(a | b) & mask`
 ;; where `b` has no bits in `mask`. Returns `(kind opnd val)` with kind in `'const`, `'copy`, or `'bin`, else nil.

@@ -92,11 +92,11 @@
     ((not (and (xa-air-l-fixnum-fits a) (xa-air-l-fixnum-fits b)))
      (xa-air-opt-l-eval-bin64 opstr a b))
     ((equal opstr "l.add")
-     (let ((r (+ a b))) (if (xa-air-l-fixnum-fits r) (cons t r) nil)))
+     (let ((r (+ a b))) (cons t (if (xa-air-l-fixnum-fits r) r (xa-air-opt-kb-wrap r)))))
     ((equal opstr "l.sub")
-     (let ((r (- a b))) (if (xa-air-l-fixnum-fits r) (cons t r) nil)))
+     (let ((r (- a b))) (cons t (if (xa-air-l-fixnum-fits r) r (xa-air-opt-kb-wrap r)))))
     ((equal opstr "l.mul")
-     (let ((r (* a b))) (if (xa-air-l-fixnum-fits r) (cons t r) nil)))
+     (let ((r (* a b))) (cons t (if (xa-air-l-fixnum-fits r) r (xa-air-opt-kb-wrap r)))))
     ((equal opstr "l.and") (cons t (fxand a b)))
     ((equal opstr "l.or")  (cons t (fxor a b)))
     ((equal opstr "l.xor") (cons t (fxxor a b)))
@@ -1157,23 +1157,30 @@
        (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m
          ndef subst (list nfit alloc-m fstore1) (cdr tr2) nacc t)))
 
-    ;; Strength reduction: l.mul x pow2 -> l.shl x k
+    ;; Wrapping 64-bit constant-mul reassociation: (l.mul (l.mul x C1) C2) -> (l.mul x C1*C2 mod 2^64), (l.mul x -1) -> (l.sub 0 x)
+    ((not (null (xa-air-opt-r2-match-mul-reassoc opstr a0 a1 ca cb def-m attrs)))
+     (xa-air-opt-r2-emit-mul-reassoc insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
+       acc chg d0 dsts facts isrc attrs ins fit61-m alloc-m fstore1
+       (xa-air-opt-r2-match-mul-reassoc opstr a0 a1 ca cb def-m attrs)))
+
+    ;; Strength reduction: l.mul x pow2 -> l.shl x k (1 <= k <= 63, including -2^63 === 2^63 mod 2^64)
     ((and (equal opstr "l.mul")
-          (or (and (not (null cb)) (fx>= (xa-air-opt-pow2-exp (cdr cb)) 1))
-              (and (not (null ca)) (fx>= (xa-air-opt-pow2-exp (cdr ca)) 1))))
-     (let* ((right-p (and (not (null cb)) (fx>= (xa-air-opt-pow2-exp (cdr cb)) 1)))
+          (or (and (not (null cb)) (fx>= (xa-air-opt-r2-pow2-exp64 (cdr cb)) 1))
+              (and (not (null ca)) (fx>= (xa-air-opt-r2-pow2-exp64 (cdr ca)) 1))))
+     (let* ((right-p (and (not (null cb)) (fx>= (xa-air-opt-r2-pow2-exp64 (cdr cb)) 1)))
             (x-op (if right-p a0 a1))
-            (k (xa-air-opt-pow2-exp (if right-p (cdr cb) (cdr ca))))
+            (k (xa-air-opt-r2-pow2-exp64 (if right-p (cdr cb) (cdr ca))))
             (nins (xa-air-mk-inst dsts "l.shl" (list x-op (list 'imm-i k)) facts isrc attrs))
             (is-t0 (or (fx>= k 3) (xa-air-opt-l-op-tag0-p x-op tag0-m)))
             (ntag0 (if is-t0 (put tag0-m d0 t) tag0-m))
-            (ndef (put def-m d0 (list 'shl x-op k))))
+            (ndef (let ((d1 (put def-m d0 (list 'shl x-op k)))) (if (fx= k 3) (put d1 "!s3!" t) d1))))
        (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks ntag0 ci64-m cb1-m not-b1-m ndef subst ext1 tmp-id
          (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
 
     ;; Strength reduction: l.mul x (2^k +/- 1) or tagged (y >> 3) * (8 * C) -> (y << k) - y / y * C
     ((not (null (xa-air-opt-l-match-mul-k opstr a0 a1 ca cb def-m tag0-m)))
-     (xa-air-opt-l-sr-mul-k insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc chg
+     (xa-air-opt-l-sr-mul-k insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m
+       (xa-air-opt-r2-rec-mul-def def-m d0 opstr a0 a1 ca cb valtbl) subst ext1 tmp-id acc chg
        d0 dsts facts isrc attrs (xa-air-opt-l-match-mul-k opstr a0 a1 ca cb def-m tag0-m)))
 
     ;; Bitwise/shift constant reassociation & `(a | b) & mask` alignment drop
@@ -1224,9 +1231,9 @@
                              fit61-m alloc-m fstore1)
   (let* ((a0 (nth 0 args))
          (a1 (nth 1 args))
-         (ca (xa-air-opt-l-op-const-i64-x a0 ci64-m valtbl blocks))
-         (cb (xa-air-opt-l-op-const-i64-x a1 ci64-m valtbl blocks))
-         (cfold (if (and (not (null ca)) (not (null cb)))
+         (ca (if (xa-air-opt-r2-hoisted-op-p a0) nil (xa-air-opt-l-op-const-i64-x a0 ci64-m valtbl blocks)))
+         (cb (if (xa-air-opt-r2-hoisted-op-p a1) nil (xa-air-opt-l-op-const-i64-x a1 ci64-m valtbl blocks)))
+         (cfold (if (and (not (null ca)) (not (null cb)) (not (xa-air-opt-r2-hoisted-var-p d0)))
                   (xa-air-opt-l-eval-bin opstr (cdr ca) (cdr cb))
                   nil))
          (add-re (if (and (null cfold) (or (equal opstr "l.add") (equal opstr "l.sub")))

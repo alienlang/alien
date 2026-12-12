@@ -2688,7 +2688,7 @@ def xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m, add_
             else:
                 return cons(sym("hit"), hit)
     else:
-        return None
+        return xa_air_opt_r2_dp_bw_mul_sub(op, args, valtbl, add_m0)
 
 # Mark any string/symbol name inside raw/closure data payload tree `stk` as escaped.
 # local
