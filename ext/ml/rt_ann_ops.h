@@ -589,13 +589,26 @@ static void rt_ann_heap_sort(RtAnnHeap *h) {
 }
 
 static bool rt_ann_heap_alloc(RtAnnHeap *h, int64_t k) {
+    h->s = NULL;
+    h->id = NULL;
+    h->aux = NULL;
+    h->n = 0;
+    h->k = k;
     size_t kk = (size_t)(k > 0 ? k : 1);
+    if (kk > SIZE_MAX / sizeof(int64_t)) return false;
     h->s = (float *)malloc(kk * sizeof(float));
     h->id = (int64_t *)malloc(kk * sizeof(int64_t));
     h->aux = (int64_t *)malloc(kk * sizeof(int64_t));
-    h->n = 0;
-    h->k = k;
-    return h->s && h->id && h->aux;
+    if (!h->s || !h->id || !h->aux) {
+        free(h->s);
+        free(h->id);
+        free(h->aux);
+        h->s = NULL;
+        h->id = NULL;
+        h->aux = NULL;
+        return false;
+    }
+    return true;
 }
 
 static void rt_ann_heap_free(RtAnnHeap *h) {
@@ -668,9 +681,9 @@ static RtAnnIndex *rt_ann_lookup(uint64_t h) {
 
 static bool rt_ann_mapped(const RtAnnIndex *ix, const void *p) {
     if (!ix->map_base || !p) return false;
-    const uint8_t *b = (const uint8_t *)ix->map_base;
-    const uint8_t *q = (const uint8_t *)p;
-    return q >= b && q < b + ix->map_len;
+    uintptr_t b = (uintptr_t)ix->map_base;
+    uintptr_t q = (uintptr_t)p;
+    return q >= b && (q - b) < ix->map_len;
 }
 
 static void rt_ann_free_owned(RtAnnIndex *ix, void *p) {
