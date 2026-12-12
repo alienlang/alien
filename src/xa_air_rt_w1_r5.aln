@@ -1142,6 +1142,32 @@
                (set! k (+ k 1))))
            (ret out))))))
 
+;; Portable exact 64-bit scalar fallback for flt=19 mode=2 progressive strip dequant + Loeffler 8x8 IDCT.
+(def- xa-air-rt-w1r5-prog-idct-sw-routine ()
+  '(routine "rt_w1r5_prog_idct_sw" ((dp i64) (rp i64) (pp i64) (bw i64) (nrows i64)) -> ()
+     (attrs noguard)
+     (let ((ws ptr (alloca 512)) (st4 i64 (shl bw 1)) (by i64 0))
+       (while (< by nrows)
+         (let ((bx i64 0))
+           (while (< bx bw)
+             (let ((sb i64 (+ rp (shl (+ (* by bw) bx) 7)))
+                   (db i64 (+ dp (+ (* (shl by 3) (shl bw 3)) (shl bx 3))))
+                   (k i64 0))
+               (while (< k 64)
+                 (store i64 ws (shl k 3) 0)
+                 (set! k (+ k 1)))
+               (set! k 0)
+               (while (< k 64)
+                 (let ((cv i64 (sext i64 (load i16 (i64->ptr sb) (shl k 1)))))
+                   (if (!= cv 0)
+                     (let ((qv i64 (sext i64 (load i16 (i64->ptr pp) (shl k 1))))
+                           (nat i64 (and (zext i64 (load i8 (i64->ptr pp) (+ 128 k))) 63)))
+                       (store i64 ws (shl nat 3) (* cv qv)))))
+                 (set! k (+ k 1)))
+               (call-void "rt_w1r5_idct8x8_sw" db st4 (ptr->i64 ws)))
+             (set! bx (+ bx 1))))
+         (set! by (+ by 1))))))
+
 ;; Progressive s16 dequant range checker helper (flt 19 mode 5): verifies -1024 <= c*q <= 1023 on all non-DC-only blocks in AVX2!
 (def- xa-air-rt-w1r5-jpeg-prog-safe-routine ()
   '(routine "rt_w1r5_jpeg_prog_safe"
@@ -1226,7 +1252,8 @@
                       (out val (if (!= in_p 0) dst (call "rt_w1f_clone_u8v" dst dlen sb)))
                       (dp i64 (+ (+ (val->i64 out) 11) dst_off))
                       (rp i64 (+ (+ (val->i64 raw) 11) (shl (* by0 bw) 7)))
-                      (pp i64 (+ (val->i64 prev) 11)))
+                      (pp i64 (+ (val->i64 prev) 11))
+                      (done i64 0))
                  (impl
                    (wasm32 (progn))
                    (windows (progn))
@@ -1234,8 +1261,11 @@
                    (portable
                      (let ((fl i64 (call "rt_w1f_media_hw_flags")))
                        (if (!= (and fl 4) 0)
-                         (let ((fbm i64 (or 15 (or 128 (shl bw 8)))))
-                           (call-void "rt_r5_png_unfilter_hw" fbm dp rp pp nrows))))))
+                         (let* ((fbm i64 (or 15 (or 128 (shl bw 8))))
+                                (hd i64 (call "rt_r5_png_unfilter_hw" fbm dp rp pp nrows)))
+                           (if (> hd 0) (set! done hd)))))))
+                 (if (== done 0)
+                   (call-void "rt_w1r5_prog_idct_sw" dp rp pp bw nrows))
                  (ret out))))
            ;; Mode 0/1: Progressive AC First / AC Refine in-place on coef !u8-vec!
            (progn
@@ -1521,7 +1551,7 @@
                  (store i64 (i64->ptr dp) 56 0)
                  ;; Validate zz[0..15] <= 15, band33[0..15] <= 231, blk_nz_bits <= 136, and row_res / v8tab sizing for mode 4!
                  (let ((ok i64 1) (k i64 0))
-                   (if (or (< pos0 0) (u> pos0 roff) (< rng0 1) (u> rng0 255) (< bits0 -8) (> bits0 55)) (set! ok 0))
+                   (if (or (< pos0 0) (u> pos0 roff) (< rng0 128) (u> rng0 255) (< bits0 -8) (> bits0 55)) (set! ok 0))
                    (if (== mode 4)
                      (let* ((mbw i64 (load i64 (i64->ptr dp) 32))
                             (mbb i64 (and (+ 71 (shl mbw 1)) -8)))
@@ -1549,7 +1579,7 @@
                            (if (!= (and fl 12) 0)
                              (let ((fbm i64 (if (== mode 4)
                                               (or 327680 (shl roff 19))
-                                              (or 65536 (shl roff 18)))))
+                                              (or 65536 (shl roff 20)))))
                                (call-void "rt_r5_vp8_lpf_hw" fbm dp rp pp))))))))
                  (ret out))))
            ;; Mode 1/2/3: Batched 4x4 IDCT add! dst=pl (!u8-vec), doff=pl_off, raw=mb_u8/row_res, roff=stride, poff=slot_off, rb=blk_arg.
@@ -1578,7 +1608,7 @@
                    (portable
                      (let ((fl i64 (call "rt_w1f_media_hw_flags")))
                        (if (!= (and fl 12) 0)
-                         (let ((fbm i64 (or 196608 (or (shl mode 19) (shl rb 22)))))
+                         (let ((fbm i64 (or 196608 (or (shl mode 20) (shl rb 23)))))
                            (call-void "rt_r5_vp8_lpf_hw" fbm dp rp stride))))))
                  (ret out)))))))))
 
@@ -2432,6 +2462,7 @@
               (xa-air-rt-w1r5-vp8l-xform-u8-routine)
               (xa-air-rt-w1r5-jpeg-prog-dc-routine)
               (xa-air-rt-w1r5-jpeg-prog-dc-sc-routine)
+              (xa-air-rt-w1r5-prog-idct-sw-routine)
               (xa-air-rt-w1r5-jpeg-prog-safe-routine)
               (xa-air-rt-w1r5-jpeg-prog-ext-routine)
               (xa-air-rt-w1r5-vp8-lpf-plane-routine)

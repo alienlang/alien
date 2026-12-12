@@ -2047,6 +2047,14 @@
       3 0 0 2 15 1 2 2) 3 0 0 4 15 2 4 4) 3 0 0 6 15 3 6 6)
       3 0 0 8 15 4 8 8) 3 0 0 9 15 5 9 10) 3 0 0 10 15 6 10 12) 3 0 0 11 15 7 11 14)))
 
+;; Accumulate exact [-1024,1023] overflow bits for 16 dequantized i16 lanes (hi=vpmulhw, lo=vpmullw) into ymm12.
+(def- xa-r5x-prog-ovf-chk (acc lo hi first)
+  (let* ((a1 (xa-r5x-vex (xa-r5x-vex acc 1 0 1 4 113 4 lo 15) 1 0 1 5 113 4 lo 10))
+         (a2 (xa-r5x-vex (xa-r5x-vex a1 1 0 1 4 239 4 hi -1) 1 0 1 5 239 5 hi -1)))
+    (if first
+      (xa-r5x-vex a2 1 0 1 4 235 12 5 -1)
+      (xa-r5x-vex (xa-r5x-vex a2 1 0 1 4 235 4 5 -1) 1 0 1 12 235 12 4 -1))))
+
 ;; Emit flt 15 bpp=8 (Batched Progressive Strip Dequant + 15-diag In-Reg Inverse Zigzag + Pure-VEX AVX2 IDCT).
 ;; Entry: r11=bw, rsi=dp(strip u8), rdx=rp(coef u8 at by0), rcx=pp(qzz: [0..127]=s16 q[64], [128..191]=u8 zz[64]), r8=nblk_rows.
 (def- xa-r5x-jpeg-prog-idct-onto (acc)
@@ -2074,7 +2082,7 @@
                (mov-rr 6 13) (shl-ri 6 3) (add-rr 14 6) (mov-rm 6 4 384) (add-rr 14 6)
                ;; Check if all AC coeffs [1..63] are zero using 4 AVX2 loads + vpor + vpmovmskb!
                (vmovdqu-ym 0 3 0) (vmovdqu-ym 1 3 32) (vmovdqu-ym 2 3 64) (vmovdqu-ym 3 3 96)))
-         ;; Zero lane 0 (DC) in ymm0 via vpxor/vpinsrw or check [r3+2..127]: simpler — mask low 16b of ymm0!
+         ;; Zero lane 0 (DC) in ymm0 via vpxor/vpinsrw or check [r3+2..127]: simpler, mask low 16b of ymm0!
          ;; vpor ymm4=ymm1|ymm2|ymm3; check ymm4==0 && (ymm0 with low 16b masked)==0 via scalar/VEX!
          (a2 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
                1 0 1 1 235 4 2 -1) 1 0 1 4 235 4 3 -1) 1 0 1 5 239 5 5 -1)
@@ -2097,11 +2105,22 @@
                (label "Lr5jpi_dclp")
                (mov-mr 14 0 0) (add-rr 14 6) (sub-ri 9 1) (jcc "ne" "Lr5jpi_dclp")
                (jmp "Lr5jpi_bx_nx")
-               ;; Full dequant + 15-diagonal in-register inverse zigzag + pure-VEX AVX2 2D IDCT (ZERO scalar scatter, ZERO stall!).
+               ;; Full dequant + exact [-1024,1023] AVX2 overflow guard + 15-diagonal in-register inverse zigzag + pure-VEX AVX2 2D IDCT!
                (label "Lr5jpi_full")
                (vmovdqu-ym 4 15 0) (vmovdqu-ym 5 15 32) (vmovdqu-ym 6 15 64) (vmovdqu-ym 7 15 96)))
-         (a6 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5
-               1 0 1 0 213 0 4 -1) 1 0 1 1 213 1 5 -1) 1 0 1 2 213 2 6 -1) 1 0 1 3 213 3 7 -1)
+         ;; Compute hi=vpmulhw(c,q) into ymm8..11 and lo=vpmullw(c,q) into ymm0..3; verify all 64 products lie in [-1024,1023]!
+         (a5h (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5
+                1 0 1 0 229 8 4 -1) 1 0 1 1 229 9 5 -1) 1 0 1 2 229 10 6 -1) 1 0 1 3 229 11 7 -1))
+         (a5l (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a5h
+                1 0 1 0 213 0 4 -1) 1 0 1 1 213 1 5 -1) 1 0 1 2 213 2 6 -1) 1 0 1 3 213 3 7 -1))
+         (a6 (xa-asm
+               (xa-r5x-vex
+                 (xa-r5x-prog-ovf-chk
+                   (xa-r5x-prog-ovf-chk
+                     (xa-r5x-prog-ovf-chk
+                       (xa-r5x-prog-ovf-chk a5l 0 8 t) 1 9 nil) 2 10 nil) 3 11 nil)
+                 2 0 1 0 23 12 12 -1)
+               (jcc "ne" "Lr5jpi_ovf")
                (vmovdqu-my 4 128 0) (vmovdqu-my 4 160 1) (vmovdqu-my 4 192 2) (vmovdqu-my 4 224 3)))
          ;; In-register 15-diagonal inverse zigzag -> xmm0..xmm7 -> zero-stack 2D AVX2 IDCT directly into [r14 + r*stride(r6)]!
          (a14 (xa-asm (xa-r5x-idct-2d-inreg-regs (xa-asm (xa-r5x-izz16-load a6 128 544) (mov-rm 6 4 416)) 576 14 6)
@@ -2110,7 +2129,11 @@
                 (label "Lr5jpi_done")
                 (vzeroupper)
                 (add-ri 4 640) (pop 15) (pop 14) (pop 13) (pop 12) (pop 3) (pop 5)
-                (mov-ri 0 1) (jmp 29))))
+                (mov-ri 0 1) (jmp 29)
+                (label "Lr5jpi_ovf")
+                (vzeroupper)
+                (add-ri 4 640) (pop 15) (pop 14) (pop 13) (pop 12) (pop 3) (pop 5)
+                (xor-rr 0 0) (jmp 29))))
     a14))
 
 ;; Emit `rt_r5_png_unfilter_hw(rdi=fbm, rsi=dp, rdx=rp, rcx=pp, r8=rb) -> rax=done`.
@@ -2852,9 +2875,11 @@
   (let* ((a0 (xa-asm nil (label "rt_r5_vp8_lpf_hw")
                ;; Bit 16 set => VP8 R5 leaves:
                ;;   bit17=1,bit18=1 => Lr5v_vp8_row_recon (r11 = rdi >> 19);
-               ;;   bit17=1,bit18=0 => Lr5v_vp8_idct (r11 = rdi >> 19);
+               ;;   bit17=1,bit18=0,bit19=1 => Lr5v_lpf_plane (r11 = rdi >> 20);
+               ;;   bit17=1,bit18=0,bit19=0 => Lr5v_vp8_idct (r11 = rdi >> 20);
                ;;   bit17=0,bit18=1 => Lr5v_vp8_row_res (r11 = rdi >> 19);
-               ;;   bit17=0,bit18=0 => Lr5v_vp8_res (r11 = rdi >> 18).
+               ;;   bit17=0,bit18=0,bit19=1 => Lr5v_vp8_p0_row (r11 = rdi >> 20);
+               ;;   bit17=0,bit18=0,bit19=0 => Lr5v_vp8_res (r11 = rdi >> 20).
                (mov-rr 0 7) (and-ri 0 65536) (cmp-ri 0 0) (jcc "e" "Lr5v_lpf_go")
                (mov-rr 0 7) (and-ri 0 131072) (cmp-ri 0 0) (jcc "e" "Lr5v_dis_res")
                (mov-rr 0 7) (and-ri 0 262144) (cmp-ri 0 0) (jcc "e" "Lr5v_dis_idct")
@@ -2863,7 +2888,7 @@
                (mov-rr 0 7) (and-ri 0 524288) (cmp-ri 0 0) (jcc "e" "Lr5v_dis_idct_go")
                (mov-rr 11 7) (shr-ri 11 20) (jmp "Lr5v_lpf_plane")
                (label "Lr5v_dis_idct_go")
-               (mov-rr 11 7) (shr-ri 11 19) (jmp "Lr5v_vp8_idct")
+               (mov-rr 11 7) (shr-ri 11 20) (jmp "Lr5v_vp8_idct")
                (label "Lr5v_dis_res")
                (mov-rr 0 7) (and-ri 0 262144) (cmp-ri 0 0) (jcc "e" "Lr5v_dis_one")
                (mov-rr 11 7) (shr-ri 11 19) (jmp "Lr5v_vp8_row_res")
@@ -2871,7 +2896,7 @@
                (mov-rr 0 7) (and-ri 0 524288) (cmp-ri 0 0) (jcc "e" "Lr5v_dis_mb")
                (mov-rr 11 7) (shr-ri 11 20) (jmp "Lr5v_vp8_p0_row")
                (label "Lr5v_dis_mb")
-               (mov-rr 11 7) (shr-ri 11 18) (jmp "Lr5v_vp8_res")
+               (mov-rr 11 7) (shr-ri 11 20) (jmp "Lr5v_vp8_res")
                (label "Lr5v_lpf_go") (sub-ri 4 104)
                (mov-rr 10 7) (shr-ri 10 4) (and-ri 10 255) (mov-mr 4 64 10)
                (mov-rr 8 1) (shr-ri 8 16) (and-ri 8 255) (shl-ri 8 1) (add-ri 8 1)

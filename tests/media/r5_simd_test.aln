@@ -5,6 +5,9 @@
 
 (import jpeg_fdct :as jfdct)
 (import jpeg_idct :as jidct)
+(import webp_vp8_pred :as vpred)
+(import webp_vp8_tables :as vtbl)
+(import webp_vp8_bool :as vbd)
 
 ;; Deterministic PRNG (xorshift64*) for reproducible test buffers.
 (def- rng-next ((s i64)) -> i64
@@ -1163,7 +1166,154 @@
       (test-w21-audit-fixes))
     (sha256 (cat (u8->str p7-64s) (u8->str p8-u8) (str u12) c1 c2 c3 c4 c5 c6 c7))))
 
-;; Entry point: runs all R5 suites + Wave 18 extended ops + GC clone stress and returns deterministic hex digest.
+;; Write LE i64 into affine !u8-vec at byte offset o.
+(def- put-i64-u8! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
+  (u8-vec-set-u32 (u8-vec-set-u32 v o (fxand x 4294967295)) (fx+ o 4) (fxand (fxshr x 32) 4294967295)))
+
+;; Read signed LE i64 from u8-vec at byte offset o.
+(def- get-i64-u8 ((v u8-vec) (o i64)) -> i64
+  (fxor (u8-vec-u32-at v o) (fxshl (u8-vec-u32-at v (fx+ o 4)) 32)))
+
+;; Fill n LE u16 slots in affine !u8-vec at byte offset off with constant val.
+(def- fill-u16-u8! ((v !u8-vec) (off i64) (i i64) (n i64) (val i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (fill-u16-u8! (u8-vec-set-u16 v (fx+ off (fxshl i 1)) (fxand val 65535)) off (fx+ i 1) n val)))
+
+;; Fill n LE u32 slots in affine !u8-vec starting at slot i with constant val.
+(def- fill-u32-u8! ((v !u8-vec) (i i64) (n i64) (val i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (fill-u32-u8! (u8-vec-set-u32 v (fxshl i 2) val) (fx+ i 1) n val)))
+
+;; Build str from a list of byte values.
+(def- bytes-list->str ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs) (strbuf-to-str sb)
+    (bytes-list->str (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Wave 20 R5 regression: VP8 4x4 IDCT (flt=20 mode=3) hostile +32767 / -32768 / alternating saturation parity.
+(def- test-w20-vp8-idct-sat ((hw-on bool)) -> str
+  (let* ((dummy (u8-vec-make 16 0))
+         ((mb-pos !u8-vec) (fill-u16-u8! (u8-vec-set (u8-vec-make 896 0) 80 16) 128 0 16 32767))
+         (hw-pos (u8-vec-png-unfilter-row 20 3 (u8-vec-make 64 0) 0 mb-pos 16 dummy 0 0))
+         (sw-pos (vpred/vp8-idct-add-16! 32767 32767 32767 32767 32767 32767 32767 32767
+                                         32767 32767 32767 32767 32767 32767 32767 32767
+                                         (u8-vec-make 64 0) 0 16))
+         ((mb-neg !u8-vec) (fill-u16-u8! (u8-vec-set (u8-vec-make 896 0) 80 16) 128 0 16 -32768))
+         (hw-neg (u8-vec-png-unfilter-row 20 3 (u8-vec-make 64 255) 0 mb-neg 16 dummy 0 0))
+         (sw-neg (vpred/vp8-idct-add-16! -32768 -32768 -32768 -32768 -32768 -32768 -32768 -32768
+                                         -32768 -32768 -32768 -32768 -32768 -32768 -32768 -32768
+                                         (u8-vec-make 64 255) 0 16))
+         ((mb-alt0 !u8-vec) (fill-u16-u8! (u8-vec-set (u8-vec-make 896 0) 80 16) 128 0 16 32767))
+         ((mb-alt1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-set-u16 mb-alt0 130 32768) 134 32768) 146 32768) 150 32768))
+         (hw-alt (u8-vec-png-unfilter-row 20 3 (u8-vec-make 64 128) 0 mb-alt1 16 dummy 0 0))
+         (sw-alt (vpred/vp8-idct-add-16! 32767 -32768 32767 -32768 32767 32767 32767 32767
+                                         32767 -32768 32767 -32768 32767 32767 32767 32767
+                                         (u8-vec-make 64 128) 0 16)))
+    (if hw-on
+      (progn
+        (chk (and (fx= (u8-vec-ref hw-pos 0) 255) (u8-vec-eq-range hw-pos 0 sw-pos 0 64)) "w20 vp8 idct +32767 wrap")
+        (chk (and (fx= (u8-vec-ref hw-neg 0) 0) (u8-vec-eq-range hw-neg 0 sw-neg 0 64)) "w20 vp8 idct -32768 wrap")
+        (chk (u8-vec-eq-range hw-alt 0 sw-alt 0 64) "w20 vp8 idct alt extreme mismatch"))
+      0)
+    (sha256 (cat (u8->str sw-pos) (u8->str sw-neg) (u8->str sw-alt)))))
+
+;; Wave 20 R5 regression: VP8 MB bool decoder (flt=20 mode=0) refill across p[0..5], bits0 in [-7..-1], hostile norm256, rng0<128.
+;; Returns (hw-on . digest) so sibling Wave 20 HW checks stay parity-clean under ALIEN_NO_HW_MEDIA=1 / AArch64 / Wasm32.
+(def- test-w20-vp8-bool () -> (pair bool str)
+  (let* (((vt0 !u8-vec) (u8-vec-make 1408 0))
+         ((vt1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set vt0 792 255) 793 255) 794 255))
+         ((vt2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set vt1 795 0) 796 255) 797 255))
+         ((vt3 !u8-vec) (u8-vec-copy vt2 1056 (vtbl/vp8-norm-shift-256) 0 256))
+         ((vt4 !u8-vec) (u8-vec-copy vt3 1312 (vtbl/vp8-zigzag) 0 16))
+         (v8tab (u8-vec-copy vt4 1328 (vtbl/vp8-bands-33) 0 16))
+         ;; Hostile norm256 filled with 255 must still decode identically with zero OOB (HW uses bsr ^ 7!).
+         (v8-badnorm (u8-vec-fill (u8-vec-copy (u8-vec-make 1408 0) 0 v8tab 0 1408) 1056 256 255))
+         (s2 (bytes-list->str '(255 255 255 255 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (strbuf-new 32)))
+         (val0 (fx+ (fxshl 127 21) (fx+ (fxshl 127 14) (fxshl 127 7))))
+         ((mb0 !u8-vec) (put-i64-u8! (put-i64-u8! (put-i64-u8! (put-i64-u8! (u8-vec-make 896 0) 0 0) 8 val0) 16 128) 24 21))
+         ((mb1 !u8-vec) (u8-vec-set (u8-vec-set-u16 (u8-vec-set-u16 mb0 64 1) 66 1) 76 1))
+         (hw (u8-vec-png-unfilter-row 20 0 mb1 0 s2 32 v8tab 0 0))
+         (st-hw (get-i64-u8 hw 56))
+         (hw-on (fx= st-hw 1))
+         ((mb-bn !u8-vec) (u8-vec-set (u8-vec-set-u16 (u8-vec-set-u16
+                            (put-i64-u8! (put-i64-u8! (put-i64-u8! (put-i64-u8! (u8-vec-make 896 0) 0 0) 8 val0) 16 128) 24 21)
+                            64 1) 66 1) 76 1))
+         (hw2 (u8-vec-png-unfilter-row 20 0 mb-bn 0 s2 32 v8-badnorm 0 0))
+         (dc-hw (let ((u (u8-vec-u16-at hw 128))) (if (fx>= u 32768) (fx- u 65536) u)))
+         (dc-hw2 (let ((u (u8-vec-u16-at hw2 128))) (if (fx>= u 32768) (fx- u 65536) u)))
+         ;; Scalar reference for exact 6-bool + sign decode.
+         (norm (vtbl/vp8-norm-shift))
+         ((bs0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 7 0) 1 32) 2 val0) 3 128) 4 21))
+         ((bs1 !i64-vec) (vbd/bool-st-bit! s2 bs0 255 norm))
+         ((bs2 !i64-vec) (vbd/bool-st-bit! s2 bs1 255 norm))
+         ((bs3 !i64-vec) (vbd/bool-st-bit! s2 bs2 255 norm))
+         ((bs4 !i64-vec) (vbd/bool-st-bit! s2 bs3 0 norm))
+         ((bs5 !i64-vec) (vbd/bool-st-bit! s2 bs4 255 norm))
+         (b4 (i64-vec-ref bs5 6))
+         ((bs6 !i64-vec) (vbd/bool-st-bit! s2 bs5 255 norm))
+         (mag-sw (if (fx= b4 0) 2 (fx+ 3 (i64-vec-ref bs6 6))))
+         ((bs7 !i64-vec) (vbd/bool-st-sign! s2 bs6 mag-sw))
+         (dc-sw (i64-vec-ref bs7 6))
+         ;; Entry with -7 <= bits0 <= -1 and val0 != 0 must preserve valid bits!
+         (vt-neg (u8-vec-set (u8-vec-set (u8-vec-set v8tab 792 128) 793 128) 794 255))
+         (sz (bytes-list->str '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (strbuf-new 20)))
+         ((mb-nb !u8-vec) (u8-vec-set (u8-vec-set-u16 (u8-vec-set-u16
+                            (put-i64-u8! (put-i64-u8! (put-i64-u8! (put-i64-u8! (u8-vec-make 896 0) 0 0) 8 31) 16 255) 24 -3)
+                            64 1) 66 1) 76 1))
+         (hw-nb (u8-vec-png-unfilter-row 20 0 mb-nb 0 sz 20 vt-neg 0 0))
+         ;; Unnormalized rng0 = 1 (< 128) must safely reject (status == 0)!
+         ((mb-r1 !u8-vec) (put-i64-u8! (put-i64-u8! (u8-vec-make 896 0) 16 1) 24 0))
+         (hw-r1 (u8-vec-png-unfilter-row 20 0 mb-r1 0 sz 20 v8tab 0 0)))
+    (chk (or (fx= st-hw 0) (fx= st-hw 1)) "w20 vp8 bool unexpected status")
+    (chk (fx= (get-i64-u8 hw-r1 56) 0) "w20 vp8 bool rng0<128 not rejected")
+    (if hw-on
+      (progn
+        (chk (fx= dc-hw dc-sw) "w20 vp8 bool 6-decode refill mismatch")
+        (chk (fx= dc-hw2 dc-sw) "w20 vp8 bool hostile norm256 mismatch")
+        (chk (and (fx= (get-i64-u8 hw-nb 56) 1) (fx>= (u8-vec-ref hw-nb 80) 1)) "w20 vp8 bool bits0=-3 val0 wiped"))
+      0)
+    (cons hw-on (sha256 (str dc-sw)))))
+
+;; Wave 20 R5 regression: Progressive JPEG AC Refine/First mid-block rollback (flt=19 m0/1), VP8L i0==n0 (flt=17), prog IDCT overflow (flt=19 m2).
+(def- test-w20-prog-vp8l ((hw-on bool)) -> str
+  (let* ((ht1 (fill-u32-u8! (u8-vec-make 4608 0) 0 512 65))
+         (prm (fxor 1 (fxor (fxshl 63 8) (fxor (fxshl 1 24) (fxshl 1 40)))))
+         (s (bytes-list->str '(112 128) (strbuf-new 2)))
+         ;; AC Refine (mode 1): iter 1 refines c1=2->3 and inserts c2=0->1, iter 2 fails in xa-r5p-ac-huff -> MUST restore c1=2, c2=0!
+         ((cf1 !u8-vec) (put-i64-u8! (put-i64-u8! (put-i64-u8! (put-i64-u8!
+                          (u8-vec-set-u16 (u8-vec-make 192 0) 2 2) 128 0) 152 0) 160 1) 176 prm))
+         (out-r (u8-vec-png-unfilter-row 19 1 cf1 128 s 2 ht1 0 0))
+         ;; AC First (mode 0): iter 1 writes c1!=0, iter 2 fails in xa-r5p-ac-huff -> MUST restore c1=0!
+         ((cf0 !u8-vec) (put-i64-u8! (put-i64-u8! (put-i64-u8! (put-i64-u8!
+                          (u8-vec-make 192 0) 128 0) 152 0) 160 1) 176 prm))
+         (out-f (u8-vec-png-unfilter-row 19 0 cf0 128 s 2 ht1 0 0))
+         ;; VP8L flt=17 with i0 == n0 == 16 must NOT leak uninitialized [rsp+152] into x/y!
+         (vt17 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 20616 0) 120 1) 124 136))
+         ((st17 !u8-vec) (put-i64-u8! (put-i64-u8! (put-i64-u8! (put-i64-u8! (put-i64-u8! (put-i64-u8!
+                           (u8-vec-make 144 0) 64 0) 72 16) 80 0) 88 4) 96 16) 112 4))
+         (out17 (u8-vec-png-unfilter-row 17 0 st17 64 "0123456789abcdef0123456789abcdef" 32 vt17 136 0))
+         ;; Progressive strip IDCT (flt=19 mode=2): coef[0]=+-200, q[0]=200 (|40000|>32767) + coef[1]=1 must NOT wrap vpmullw!
+         (qzz (u8-vec-set (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 192 0) 0 200) 2 1) 129 1))
+         (cf-hi (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 128 0) 0 200) 2 1))
+         (cf-lo (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 128 0) 0 65336) 2 1))
+         (pi-hi (u8-vec-png-unfilter-row 19 2 (u8-vec-make 64 0) 1 cf-hi 0 qzz 0 1))
+         (pi-lo (u8-vec-png-unfilter-row 19 2 (u8-vec-make 64 0) 1 cf-lo 0 qzz 0 1)))
+    (chk (and (fx= (u8-vec-u16-at out-r 2) 2) (fx= (u8-vec-u16-at out-r 4) 0))
+         "w20 flt19 ac-refine mid-block rollback did not restore 128B snapshot")
+    (chk (fx= (u8-vec-u16-at out-f 2) 0)
+         "w20 flt19 ac-first mid-block rollback did not restore 128B snapshot")
+    (chk (and (fx= (get-i64-u8 out17 80) 0) (fx= (get-i64-u8 out17 88) 4))
+         "w20 flt17 i0==n0 uninit [rsp+152] stack leak")
+    (if hw-on
+      (progn
+        (chk (fx= (get-i64-u8 out-r 184) 2) "w20 flt19 ac-refine expected rollback status 2")
+        (chk (fx= (get-i64-u8 out-f 184) 2) "w20 flt19 ac-first expected rollback status 2")
+        (chk (fx= (get-i64-u8 out17 136) 1) "w20 flt17 i0==n0 expected status 1"))
+      0)
+    (chk (and (fx= (u8-vec-ref pi-hi 0) 255) (fx= (u8-vec-ref pi-lo 0) 0))
+         "w20 flt19 m2 prog idct vpmullw 16-bit wrap")
+    (sha256 (cat (u8->str pi-hi) (u8->str pi-lo)))))
+
+;; Entry point: runs all R5 suites + Wave 18/20/22/23 extended ops + GC clone stress and returns deterministic hex digest.
 (def main () -> str (!io !try)
   (let* ((d1 (test-png))
          (d2 (test-vp8l))
@@ -1171,8 +1321,11 @@
          (d4 (test-fdct))
          (d5 (test-lpf))
          (d6 (test-w18-ext))
+         (wb (test-w20-vp8-bool))
+         (hw-on (car wb))
+         (d7 (sha256 (cat (test-w20-vp8-idct-sat hw-on) (cdr wb) (test-w20-prog-vp8l hw-on))))
          (gcs (test-gc-clone-loop 0 (make-rand-u8 4096 501) (make-rand-i32 1024 502)
                                   (i64-vec-make 160 12) (i64-vec-make 64 4) 0))
-         (tr (sha256 (cat d1 d2 d3 d4 d5 d6 (str gcs))))
+         (tr (sha256 (cat d1 d2 d3 d4 d5 d6 d7 (str gcs))))
          (hex (to-hex-loop tr 0 (len tr) (strbuf-new 64))))
     (cat "MEDIA_R5_SIMD_OK " hex)))
