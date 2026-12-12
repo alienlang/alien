@@ -2424,10 +2424,14 @@
     (let ((rr (xa-air-h2l-emit-fresh "i64" lop (list oa ob) st)))
       (xa-word-u64-box-to (car rr) dst nil nil (cdr rr)))
     (let* ((src (xa-air-h2l-st-src st))
-           (brt (xa-air-h2l-ensure-type-trap-blk "div0" src st))
-           (st1 (xa-air-h2l-word-guard "l.ne" (list ob (list 'imm-i 0)) (car brt) src (cdr brt)))
-           (st2 (xa-air-h2l-finish-local-trap-blk "div0" (car brt) src st1))
-           (rr (xa-air-h2l-emit-fresh "i64" lop (list oa ob) st2)))
+           (nz (xa-air-h2l-emit-fresh "b1" "l.ne" (list ob (list 'imm-i 0)) st))
+           (bro (xa-air-h2l-fresh-blk (cdr nz)))
+           (brt (xa-air-h2l-ensure-type-trap-blk "div0" src (cdr bro)))
+           (st1 (->> (cdr brt)
+                  (xa-air-h2l-close-blk (xa-air-h2l-br-term (car nz) (car bro) nil (car brt) nil src))
+                  (xa-air-h2l-finish-local-trap-blk "div0" (car brt) src)
+                  (xa-air-h2l-open-blk (car bro) nil nil)))
+           (rr (xa-air-h2l-emit-fresh "i64" lop (list oa ob) st1)))
       (xa-word-u64-box-to (car rr) dst nil nil (cdr rr)))))
 
 ;; True when `call.rt` site `cname` is a `u64` builtin lowered inline by `xa-word-u64-emit`.

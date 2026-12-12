@@ -882,6 +882,47 @@
       (list "<could not parse the builtin, closure or verifier tables>")
       (irvr-missing-loop pairs descs names nil))))
 
+;; Negative AIR soundness cases verifying l.loadx/l.storex scale/off typing, l.fcmp predicates, and static-data writes.
+(def- irvr-air-soundness-cases () -> (list (list str))
+  (list
+    (list "l.loadx non-i64 scale"
+          "(air-module m (func f ((p val) (i i64) (x f64)) -> (i64) (attrs (effects read)) (block entry ((p val) (i i64) (x f64)) (= (r i64) (l.loadx (type i64) p i x (i 0))) (ret r))))"
+          "scale")
+    (list "l.loadx non-i64 offset"
+          "(air-module m (func f ((p val) (i i64) (x f64)) -> (i64) (attrs (effects read)) (block entry ((p val) (i i64) (x f64)) (= (r i64) (l.loadx (type i64) p i (i 8) x)) (ret r))))"
+          "offset")
+    (list "l.storex non-i64 scale"
+          "(air-module m (func f ((p val) (i i64) (x f64) (v i64)) -> (i64) (attrs (effects write)) (block entry ((p val) (i i64) (x f64) (v i64)) (l.storex (type i64) p i x (i 0) v) (ret v))))"
+          "scale")
+    (list "l.storex non-i64 offset"
+          "(air-module m (func f ((p val) (i i64) (x f64) (v i64)) -> (i64) (attrs (effects write)) (block entry ((p val) (i i64) (x f64) (v i64)) (l.storex (type i64) p i (i 8) x v) (ret v))))"
+          "offset")
+    (list "l.fcmp unknown predicate"
+          "(air-module m (func f ((a f64) (b f64)) -> (b1) (attrs (effects)) (block entry ((a f64) (b f64)) (= (c b1) (l.fcmp (sym bogus) a b)) (ret c))))"
+          "unknown predicate")
+    (list "l.store to immutable static data"
+          "(air-module m (data d0 \"string\" \"hi\") (func f () -> (i64) (attrs (effects write)) (block entry () (l.store (type i64) (data d0) (i 0) (i 42)) (ret (i 0)))))"
+          "immutable static data")
+    (list "l.storex to immutable static data"
+          "(air-module m (data d0 \"string\" \"hi\") (func f () -> (i64) (attrs (effects write)) (block entry () (l.storex (type i64) (data d0) (i 0) (i 8) (i 0) (i 42)) (ret (i 0)))))"
+          "immutable static data")
+    (list "l.cas on immutable static data"
+          "(air-module m (data d0 \"string\" \"hi\") (func f () -> (i64) (attrs (effects read write sync)) (block entry () (= (r i64) (l.cas (type i64) (data d0) (i 0) (i 1) (i 2))) (ret r))))"
+          "immutable static data")))
+
+;; Run negative AIR soundness cases against standalone alien-ir-verify --air-file.
+(def- irvr-air-soundness-lane ((cases (list (list str))) (tmp str) (i i64)) -> bool (!io !fs !exec)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (path (cat tmp "/sound_" (str i) ".air"))
+           (_ (write-file path (at c 1)))
+           (r (sh/exec-cmd (list "./build/alien-ir-verify" "--air-file" path) ""))
+           (out (cat (at r 1) (at r 2)))
+           (ok (and (not (fx= (at r 0) 0)) (s/contains out (at c 2))))
+           (here (irvr-check (cat "air-soundness reject: " (at c 0)) ok)))
+      (and (irvr-air-soundness-lane (cdr cases) tmp (fx+ i 1)) here))))
+
 ;; Runs every lane; exit status 0 when all pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (if (not (sh/exec-p "./build/alien-ir-verify"))
@@ -895,6 +936,7 @@
                                 (if (null miss) "" (cat " (missing: " (string-join miss " ") ")")))
                            (null miss)))
            (r4 (irvr-src-lane (irvr-src-cases) tmp 0))
-           (r5 (irvr-frame-lane (irvr-frame-cases) tmp 0)))
+           (r5 (irvr-frame-lane (irvr-frame-cases) tmp 0))
+           (r6 (irvr-air-soundness-lane (irvr-air-soundness-cases) tmp 0)))
       (sh/rm-rf tmp)
-      (if (and r1 r2 r3 r4 r5) (progn (print "IRV_REGRESS_TESTS_PASSED") 0) 1))))
+      (if (and r1 r2 r3 r4 r5 r6) (progn (print "IRV_REGRESS_TESTS_PASSED") 0) 1))))

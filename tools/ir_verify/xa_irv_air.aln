@@ -1326,19 +1326,47 @@
          (cat op " must produce exactly 1 destination of its (type T)")))
       (t nil))))
 
+;; True when `op` writes memory (store or atomic RMW), forbidding static read-only `(data ...)` as its base.
+(def- xav-air-mem-write-op-p ((op str)) -> bool
+  (or (equal op "l.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc")
+      (equal op "l.storex") (equal op "l.store.wb") (equal op "v.store")
+      (equal op "l.cas") (equal op "l.xchg") (equal op "l.xadd")))
+
+;; True when `x` is a static `(data ...)` operand.
+(def- xav-air-data-opnd-p (x) -> bool
+  (and (pairp x) (equal (xav-air-id (car x)) "data")))
+
+;; Validate optional `scale` and `off` operands of `l.loadx` / `l.storex` are i64.
+(def- xav-air-idx-tail-err ((op str) rem (val-ty xai-str-str-map)) -> (? str)
+  (let* ((st-p (equal op "l.storex"))
+         (nrem (xav-list-len rem))
+         (sc-err (if (fx>= nrem (if st-p 4 3))
+                   (xav-air-opnd-in-err (xav-air-nth-opnd rem 2) "i64" val-ty (cat op " scale"))
+                   nil)))
+    (or sc-err
+        (if (fx>= nrem (if st-p 5 4))
+          (xav-air-opnd-in-err (xav-air-nth-opnd rem 3) "i64" val-ty (cat op " offset"))
+          nil))))
+
 ;; Typing of memory and atomic ops (xa-air-v-check-inst-typing): a valid leading (type T) on every typed access (never
-;; ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base,
-;; and an i64 offset or index.
+;; ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base
+;; (never immutable `(data ...)` on writes), and i64 offset/index/scale operands.
 (def xav-air-mem-typing-err ((dsts xai-str-pair-list) (op str) args (val-ty xai-str-str-map)) -> (? str)
   (let* ((mty (xav-air-lead-ty args))
-         (rem (xav-air-after-ty args)))
+         (rem (xav-air-after-ty args))
+         (base-op (xav-air-nth-opnd rem 0)))
     (cond
       ((and (xav-air-type0-op-p op) (null mty)) (cat op " requires a leading (type T) operand"))
       ((and (not (null mty)) (not (xav-air-valid-ty-p mty))) (cat op " has an invalid (type " mty ")"))
+      ((and (xav-air-mem-write-op-p op) (xav-air-data-opnd-p base-op))
+       (cat op " illegal on immutable static data base"))
       (t
-       (or (xav-air-opnd-in-err (xav-air-nth-opnd rem 0) "mem-base" val-ty (cat op " memory base"))
+       (or (xav-air-opnd-in-err base-op "mem-base" val-ty (cat op " memory base"))
            (xav-air-opnd-in-err (xav-air-nth-opnd rem 1) "i64" val-ty
              (cat op (if (or (equal op "l.loadx") (equal op "l.storex")) " index" " offset")))
+           (if (or (equal op "l.loadx") (equal op "l.storex"))
+             (xav-air-idx-tail-err op rem val-ty)
+             nil)
            (xav-air-mem-value-err dsts op (xav-air-ty-name mty) rem val-ty))))))
 
 ;; The slot name a TC operand denotes ((sym S), (str S), (kind K) or a string literal, as xa-air-v-tc-slot-name).
@@ -1441,10 +1469,18 @@
          ((and (equal (xav-air-opnd-ty a1 val-ty) d0) (equal (xav-air-opnd-ty a2 val-ty) d0)) nil)
          (t "l.select arm types must match its destination type")))
       ((equal op "l.fcmp")
-       (let* ((rem (if (xav-air-sym-opnd-p a0) (cdr args) args))
+       (let* ((has-p (xav-air-sym-opnd-p a0))
+              (rem (if has-p (cdr args) args))
+              (p0 (if has-p (string-downcase (str (nth 1 a0))) "eq"))
+              (pok (or (equal p0 "eq") (equal p0 "ne") (equal p0 "lt") (equal p0 "le") (equal p0 "gt") (equal p0 "ge")
+                       (equal p0 "oeq") (equal p0 "one") (equal p0 "olt") (equal p0 "ole") (equal p0 "ogt") (equal p0 "oge")
+                       (equal p0 "ueq") (equal p0 "une") (equal p0 "ult") (equal p0 "ule") (equal p0 "ugt") (equal p0 "uge")
+                       (equal p0 "ord") (equal p0 "uno")
+                       (equal p0 "==") (equal p0 "!=") (equal p0 "<") (equal p0 "<=") (equal p0 ">") (equal p0 ">=")))
               (t0 (xav-air-opnd-ty (xav-air-nth-opnd rem 0) val-ty))
               (t1 (xav-air-opnd-ty (xav-air-nth-opnd rem 1) val-ty)))
-         (or (xav-air-dst1-err dsts "b1" op)
+         (or (if pok nil (cat "l.fcmp unknown predicate: " p0))
+             (xav-air-dst1-err dsts "b1" op)
              (if (and (xav-air-ty-in-p t0 "float") (equal t0 t1)) nil "l.fcmp expects matching float operands"))))
       ((or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fsqrt")
            (equal op "l.fma") (equal op "l.fmsub"))

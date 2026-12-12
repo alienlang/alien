@@ -1514,7 +1514,7 @@
                  ((equal op "l.store.wb") (cons "rt_rem_slot" a0))
                  ((equal op "h.clo.new")
                   (if (fx> (xa-list-len args) 1)
-                    (cons "rt_alloc_clo" (cons "rt_alloc_slow" (cons "rt_gc_run" (cons "rt_err_arity_clo" a0))))
+                    (cons "rt_alloc_clo" (cons "rt_rem_slot" (cons "rt_alloc_slow" (cons "rt_gc_run" (cons "rt_err_arity_clo" a0)))))
                     (cons "rt_err_arity_clo" a0)))
                  ((or (equal op "call.clo") (equal op "h.mv.call")) (cons "rt_err_notfn" (cons "rt_err_arity_clo" a0)))
                  ((or (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem")) (cons "rt_div_zero" a0))

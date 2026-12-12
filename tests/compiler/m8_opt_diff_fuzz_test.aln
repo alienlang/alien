@@ -493,7 +493,30 @@
     "    (print (cat \"IPAUIV:\" (str r1) \":\" (str r2) \":\" (str r3) \":\" (str r4) \":\" (str r5)))\n"
     "    0))\n"))
 
-;; Entry point: verify headroom splits and run all 12 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
+;; Suite 12: u64-div/u64-rem (non-const divisor) combined with with-arena (`'no-share` trap block lowering).
+(def- suite-u64-arena-src () -> str
+  (cat
+    "(def- u64-div-arena ((a i64) (b i64)) -> str\n"
+    "  (let* ((q (u64-div (u64 a) (u64 b)))\n"
+    "         (r (u64-rem (u64 a) (u64 b)))\n"
+    "         (s (with-arena (cat (str q) \":\" (str r)))))\n"
+    "    s))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (print (cat \"U64AR:\" (u64-div-arena 100 7) \":\" (u64-div-arena -1 10)))\n"
+    "  0)\n"))
+
+;; Suite 13: minimal standalone capturing lambda with no other write-barrier users (rt_rem_slot shaking).
+(def- suite-clo-remslot-src () -> str
+  (cat
+    "(def- clo-loop (f (n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (clo-loop f (fx- n 1) (f acc n))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((k 3)\n"
+    "         (r (clo-loop (lambda (acc i) (+ acc (* i k))) 15 0)))\n"
+    "    (print r)\n"
+    "    0))\n"))
+
+;; Entry point: verify headroom splits and run all 14 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien "./build/alien"))
     (if (not (sh/exec-p alien))
@@ -515,7 +538,10 @@
              (fj (run-diff-suite alien tdir "bytes_simd_edge" (suite-bytes-simd-src) "BYTES:18278164" t qemu node))
              (fk (run-diff-suite alien tdir "ipa_uiv_svnm" (suite-ipa-uiv-svnm-src) "IPAUIV:65:178:226:6:9" t qemu node))
              (fw (run-diff-suite alien tdir "wproof_ipa_partner" (suite-wproof-ipa-src) "WPIPA:125:107" t qemu node))
-             (fails (fx+ (fx+ f0 (fx+ fa (fx+ fb (fx+ fc fd)))) (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj (fx+ fk fw)))))))))
+             (fu (run-diff-suite alien tdir "u64_div_arena" (suite-u64-arena-src) "U64AR:14:2:1844674407370955161:5" t qemu node))
+             (fc2 (run-diff-suite alien tdir "clo_remslot" (suite-clo-remslot-src) "360" t qemu node))
+             (fails (fx+ (fx+ f0 (fx+ fa (fx+ fb (fx+ fc fd))))
+                         (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj (fx+ fk (fx+ fw (fx+ fu fc2)))))))))))
         (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
         (print (cat "=== m8_opt_diff_fuzz_test: " (if (fx= fails 0) "PASS" "FAIL")
                     " (" (str fails) " failures) ==="))
