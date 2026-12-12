@@ -15,12 +15,12 @@
           flash-attn-fwd-grid
           flash-attn-bwd-grid)
 
-  ;; Computes ceiling division ceil(a / b) for positive integer b (at least 1 grid block).
+  ;; Computes ceiling division ceil(a / b) for positive integer b without fixnum addition overflow.
   (def- ceil-div ((a i64) (b i64)) -> i64
     (cond
       ((fx<= b 0) (error "flash_attn: tile block size must be positive"))
       ((fx<= a 0) 1)
-      (t (fx/ (fx+ a (fx- b 1)) b))))
+      (t (fx+ 1 (fx/ (fx- a 1) b)))))
 
   ;; Validates positive FlashAttention-2 tile and head dimensions before constructing kernel ASTs.
   (def- validate-flash-dims ((br i64) (bc i64) (head-dim i64)) -> bool
