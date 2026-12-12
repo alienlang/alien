@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 172 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 173 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3305,10 +3305,23 @@ func xavFxSlotSkipP(ins []any, tr int64) bool {
 	}
 }
 
-// Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
-// instructions that write neither `tr` nor `rbp`.
+// True when integer `x` appears in integer list `xs`.
 // local
-func xavFxGuardSlotScan(imap XaiInstVec, s int64, j int64, tr int64) any {
+func xavFxSlotMemq(x int64, xs XaiIntList) bool {
+	if (xs == nil) {
+		return nil
+	} else if (alHead(xs) == x) {
+		return true
+	} else {
+		return xavFxSlotMemq(x, alTail(xs))
+	}
+}
+
+// Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
+// instructions that write neither `tr` nor `rbp` and aligned 8-byte rbp stores to other slots (recording every
+// overwritten slot in `killed` so a later store to `off` always blocks refining `off`).
+// local
+func xavFxGuardSlotScan(imap XaiInstVec, s int64, j int64, tr int64, killed XaiIntList) any {
 	if (j < s) {
 		return nil
 	} else {
@@ -3316,22 +3329,31 @@ func xavFxGuardSlotScan(imap XaiInstVec, s int64, j int64, tr int64) any {
 		op := alHead(ins)
 		if ((op == 2) && (nth(1, ins) == tr) && (nth(2, ins) == 5)) {
 			off := nth(3, ins)
-			if (numberp(off) && ((off & 7) == 0) && (off <= -16)) {
+			if (numberp(off) && ((off & 7) == 0) && (off <= -16) && (!(alTruthy(xavFxSlotMemq(off, killed))))) {
 				return off
 			} else {
 				return nil
 			}
-		} else if ((op == 3) && (nth(1, ins) == 5) && (nth(3, ins) == tr)) {
+		} else if ((op == 3) && (nth(1, ins) == 5)) {
+			off := nth(2, ins)
+			if (!(numberp(off) && ((off & 7) == 0) && (off <= -16))) {
+				return nil
+			} else if ((nth(3, ins) == tr) && (!(alTruthy(xavFxSlotMemq(off, killed))))) {
+				return off
+			} else {
+				return xavFxGuardSlotScan(imap, s, alWrap((j - 1)), tr, alCons(off, killed))
+			}
+		} else if ((op == 142) && (nth(1, ins) == 5)) {
 			off := nth(2, ins)
 			if (numberp(off) && ((off & 7) == 0) && (off <= -16)) {
-				return off
+				return xavFxGuardSlotScan(imap, s, alWrap((j - 1)), tr, alCons(off, killed))
 			} else {
 				return nil
 			}
 		} else if ((op == 1) && (nth(1, ins) == tr) && numberp(nth(2, ins)) && (!(nth(2, ins) == 5))) {
-			return xavFxGuardSlotScan(imap, s, alWrap((j - 1)), nth(2, ins))
+			return xavFxGuardSlotScan(imap, s, alWrap((j - 1)), nth(2, ins), killed)
 		} else if alTruthy(xavFxSlotSkipP(ins, tr)) {
-			return xavFxGuardSlotScan(imap, s, alWrap((j - 1)), tr)
+			return xavFxGuardSlotScan(imap, s, alWrap((j - 1)), tr, killed)
 		} else {
 			return nil
 		}
@@ -3340,7 +3362,6 @@ func xavFxGuardSlotScan(imap XaiInstVec, s int64, j int64, tr int64) any {
 
 // Step `i0 - 1` back past an optional flag-preserving `(140 cc f) (141 f)` pair right before the jcc at `i0`,
 // returning `(values k kill-mask)` where `k` is the flag-setting instruction index and `kill-mask` masks out `f`.
-// local
 func xavFxGuardPreJcc(imap XaiInstVec, s int64, i0 int64) (int64, int64) {
 	k1 := alWrap((i0 - 1))
 	if (alWrap((i0 - 3)) >= s) {
@@ -3361,11 +3382,11 @@ func xavFxGuardPreJcc(imap XaiInstVec, s int64, i0 int64) (int64, int64) {
 	}
 }
 
-// rbp offset of the frame slot that a fixnum guard tests after reloading or spilling it, `(2 tr 5 off) ... (13 tr 7)
-// [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` ending block `[s, e)`:
-// on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a slot holding a tagged
-// value, so raw or uninitialized words stay raw). Nil otherwise.
-func xavFxGuardSlot(imap XaiInstVec, s int64, e int64) any {
+// List of 0..2 rbp offsets of frame slots that a fixnum guard tests after reloading or spilling them, `(2 tr 5 off)
+// ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) ...` (and both operands of a fused
+// `(25 tr r2) (13 tr 7)` check, since `(a | b) & 7 == 0` iff `a & 7 == 0` and `b & 7 == 0`) ending block `[s, e)`:
+// on the guard's ZF=1 edge each slot holds a proven fixnum (applied only to slots already holding tagged values).
+func xavFxGuardSlot(imap XaiInstVec, s int64, e int64) XaiIntList {
 	i0 := alWrap((e - 1))
 	if (alWrap((i0 - 2)) < s) {
 		return nil
@@ -3382,16 +3403,24 @@ func xavFxGuardSlot(imap XaiInstVec, s int64, e int64) any {
 				prev := alAt(imap, alWrap((k - 1)))
 				if ((alHead(prev) == 25) && (nth(1, prev) == tr) && (alWrap((k - 2)) >= s)) {
 					r2 := nth(2, prev)
-					s1 := xavFxGuardSlotScan(imap, s, alWrap((k - 2)), tr)
-					if (!(s1 == nil)) {
-						return s1
-					} else if (numberp(r2) && (!(r2 == 5))) {
-						return xavFxGuardSlotScan(imap, s, alWrap((k - 2)), r2)
+					s1 := xavFxGuardSlotScan(imap, s, alWrap((k - 2)), tr, nil)
+					s2 := func() any { if (numberp(r2) && (!(r2 == 5)) && (!(r2 == tr))) { return xavFxGuardSlotScan(imap, s, alWrap((k - 2)), r2, nil) }; return nil }()
+					if ((!(s1 == nil)) && (!(s2 == nil)) && (!(s1 == s2))) {
+						return []any{s1, s2}
+					} else if (!(s1 == nil)) {
+						return []any{s1}
+					} else if (!(s2 == nil)) {
+						return []any{s2}
 					} else {
 						return nil
 					}
 				} else {
-					return xavFxGuardSlotScan(imap, s, alWrap((k - 1)), tr)
+					s1 := xavFxGuardSlotScan(imap, s, alWrap((k - 1)), tr, nil)
+					if (s1 == nil) {
+						return nil
+					} else {
+						return []any{s1}
+					}
 				}
 			}
 		}

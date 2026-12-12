@@ -5899,6 +5899,152 @@ fn xav_air_neg_soundness_cases() -> Val {
             vec![1, 4, 5],
             vec![19, 5],
             vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-fx-guard-or-killed-slot",
+            "xfn_snd_11",
+            2,
+            true,
+            vec![0, "xfn_snd_11"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 2],
+            vec![18, 3],
+            vec![20, 7],
+            vec![12, 4, 64],
+            vec![4, 6, 7],
+            vec![3, 5, -56, 2],
+            vec![3, 5, -64, 0],
+            vec![3, 5, -56, 6],
+            vec![1, 0, 2],
+            vec![2, 11, 5, -64],
+            vec![25, 0, 11],
+            vec![13, 0, 7],
+            vec![5, "ne", 9],
+            vec![2, 0, 5, -56],
+            vec![2, 11, 5, -64],
+            vec![24, 0, 11],
+            vec![3, 5, -24, 0],
+            vec![9, "rt_b_cons"],
+            vec![0, 9],
+            vec![4, 0, 7],
+            vec![2, 3, 5, -16],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        cons(
+            "air-mir-neg-fxret-nonfx-branch",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_snd_12_cal",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_snd_12_cal"],
+                            vec![10, 7, 0],
+                            vec![5, "e", 1],
+                            vec![163, 0, 0],
+                            vec![21],
+                            vec![0, 1],
+                            vec![4, 0, 7],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_snd_12",
+                        2,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_snd_12"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 2],
+                            vec![18, 3],
+                            vec![20, 7],
+                            vec![12, 4, 32],
+                            vec![4, 7, 7],
+                            vec![4, 6, 7],
+                            vec![9, "xfn_snd_12_cal"],
+                            vec![4, 1, 3],
+                            vec![37, 1, 0],
+                            vec![3, 5, -24, 1],
+                            vec![4, 7, 7],
+                            vec![4, 6, 7],
+                            vec![9, "rt_b_cons"],
+                            vec![4, 0, 7],
+                            vec![2, 3, 5, -16],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-fxret-nonfx-tail",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_snd_13_cal",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_snd_13_cal"],
+                            vec![10, 7, 0],
+                            vec![5, "e", 1],
+                            vec![163, 0, 0],
+                            vec![21],
+                            vec![0, 1],
+                            vec![4, 7, 7],
+                            vec![4, 6, 7],
+                            vec![7, "rt_b_cons"]
+                        ]
+                    ],
+                    vec![
+                        "xfn_snd_13",
+                        2,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_snd_13"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 2],
+                            vec![18, 3],
+                            vec![20, 7],
+                            vec![12, 4, 32],
+                            vec![4, 7, 7],
+                            vec![4, 6, 7],
+                            vec![9, "xfn_snd_13_cal"],
+                            vec![4, 1, 3],
+                            vec![37, 1, 0],
+                            vec![3, 5, -24, 1],
+                            vec![4, 7, 7],
+                            vec![4, 6, 7],
+                            vec![9, "rt_b_cons"],
+                            vec![4, 0, 7],
+                            vec![2, 3, 5, -16],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
         )
     ]
 }
@@ -5939,6 +6085,18 @@ pub fn xav_air_neg_expected_soundness() -> XaiStrPairList {
         cons(
             "air-mir-neg-lea-amask-neg1",
             "xfn_snd_10@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-fx-guard-or-killed-slot",
+            "xfn_snd_11@20: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-fxret-nonfx-branch",
+            "xfn_snd_12@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-fxret-nonfx-tail",
+            "xfn_snd_13@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         )
     ]
 }
