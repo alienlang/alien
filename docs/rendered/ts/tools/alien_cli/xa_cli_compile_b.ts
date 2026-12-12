@@ -139,6 +139,7 @@ function xacMcHashedOptKeys(): XacStrlist {
   return [
     "target",
     "o2",
+    "opt-size",
     "o1-set",
     "shake",
     "no-shake",

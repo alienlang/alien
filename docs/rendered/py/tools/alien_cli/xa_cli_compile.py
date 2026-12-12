@@ -1775,8 +1775,11 @@ def xac_fast_eligible_p(opts: XacOpts) -> bool:
                                     (
                                         al_bool((opts.get("verify-ir") is None)) and
                                         (
-                                            al_bool((not al_equal(opts.get("fp-contract"), "fast"))) and
-                                            (al_bool((opts.get("profile") is None)) and al_bool((opts.get("debug-info") is None)))
+                                            al_bool((opts.get("opt-size") is None)) and
+                                            (
+                                                al_bool((not al_equal(opts.get("fp-contract"), "fast"))) and
+                                                (al_bool((opts.get("profile") is None)) and al_bool((opts.get("debug-info") is None)))
+                                            )
                                         )
                                     )
                                 )

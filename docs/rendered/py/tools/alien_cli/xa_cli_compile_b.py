@@ -117,6 +117,7 @@ def xac_mc_hashed_opt_keys() -> XacStrlist:
     return [
         "target",
         "o2",
+        "opt-size",
         "o1-set",
         "shake",
         "no-shake",
