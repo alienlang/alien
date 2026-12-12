@@ -2,7 +2,7 @@
 ;;; Internal shard imported by png; compiles with --caps none --strict-types.
 
 (module png_filter
-  (export PngSpec make-pngspec png-expected-bytes png-decode-pixels png-decode-pixels-str
+  (export PngSpec make-pngspec png-expected-bytes png-decode-pixels png-decode-pixels-str png-decode-pixels-u8
           png-filter-check-selftest)
 
   (import result :as res)
@@ -279,6 +279,23 @@
                     (u8-vec-byte-op 0 dst row-off raw (fx+ pos 1) dst prev-off rb)
                     (pu/unfilter-str-to-u8-unchecked! raw pos dst row-off prev-off has-prev rb bpp))))
             (decode-direct-str-rows raw (fx+ (fx+ pos 1) rb) d1 (fx+ y 1) h rb bpp))))))
+
+  ;; Unfilters direct 8-bit non-interlaced scanlines straight from contiguous u8-vec raw into dst (zero str copy).
+  (def- decode-direct-u8-rows ((raw u8-vec) (pos i64) (dst !u8-vec) (y i64) (h i64) (rb i64)
+                                (bpp i64)) -> (res/Result u8-vec str)
+    (if (fx>= y h)
+      (res/Ok (ops/freeze-u8-local dst))
+      (let ((ft (u8-vec-ref raw pos)))
+        (if (fx> ft 4)
+          (res/Err "png: invalid scanline filter type")
+          (let* ((row-off (fx* y rb))
+                 (prev-off (fx- row-off rb))
+                 (has-prev (fx> y 0))
+                 (flt (cond ((fx= ft 0) 0) ((fx= ft 1) 1) ((fx= ft 2) (if has-prev 2 0))
+                            ((fx= ft 3) (if has-prev 3 5)) (t (if has-prev 4 6))))
+                 (poff (if has-prev prev-off 0))
+                 ((d1 !u8-vec) (u8-vec-png-unfilter-row flt bpp dst row-off raw (fx+ pos 1) dst poff rb)))
+            (decode-direct-u8-rows raw (fx+ (fx+ pos 1) rb) d1 (fx+ y 1) h rb bpp))))))
 
   ;; Fills 256-byte channel LUT from palette RGB bytes (ch in 0..2) for SIMD u8-vec-lut256 expansion.
   (def- fill-plte-ch-lut ((plte u8-vec) (pn i64) (ch i64) (i i64) (lut !u8-vec)) -> u8-vec
@@ -856,6 +873,29 @@
                 (decode-chunked-noninterlaced sp chunks 0 (u8-vec-make 0 0) 0 crows rb bpp out-rb nil)))
              (t (let ((crows (let ((c (fx/ chunk-target out-rb))) (if (fx< c 1) 1 c))))
                   (decode-a7-chunked sp chunks 0 crows out-rb bpp)))))))))
+
+  ;; Reconstructs decoded pixel storage from a validated contiguous inflated scanline u8-vec (zero str copy on direct 8-bit).
+  (def png-decode-pixels-u8 ((sp PngSpec) (raw u8-vec) (raw-len i64)) -> (res/Result (tuple u8-vec (vec u8-vec) i64) str)
+    (match (validate-spec sp)
+      ((res/Err e) (res/Err e))
+      ((res/Ok s)
+       (if (or (not (fx= raw-len s)) (fx> raw-len (u8-vec-len raw)))
+         (res/Err "png: raw scanline length mismatch")
+         (let* ((w (pngspec-w sp))
+                (h (pngspec-h sp))
+                (ct (pngspec-color-type sp))
+                (bd (pngspec-bit-depth sp))
+                (bpp (pg/filter-bpp ct bd))
+                (obpp (fx* (pngspec-out-ch sp) (fxshr (pngspec-out-depth sp) 3)))
+                (out-rb (fx* w obpp))
+                (tot (fx* h out-rb))
+                (ec (make-expand-ctx sp)))
+           (if (and (fx= (pngspec-interlace sp) 0) (expandctx-direct ec) (fx<= tot (ops/max-u8-vec-bytes)))
+             (match (decode-direct-u8-rows raw 0 (u8-vec-make tot 0) 0 h out-rb bpp)
+               ((res/Err e) (res/Err e))
+               ((res/Ok bv) (res/Ok (vec bv (vec) 0))))
+             (png-decode-pixels-str-with sp (bytes-from-tvec raw 0 raw-len)
+                                         (ops/max-u8-vec-bytes) (ops/chunk-target-bytes))))))))
 
   ;; Reconstructs decoded pixel storage from a validated contiguous inflated scanline string.
   (def png-decode-pixels-str ((sp PngSpec) (raw str)) -> (res/Result (tuple u8-vec (vec u8-vec) i64) str)

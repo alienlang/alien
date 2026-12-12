@@ -6,7 +6,7 @@
 ;;; fused strip-by-strip progressive IDCT->color conversion (zero full-frame 8-bit plane allocation).
 
 (module jpeg_scan
-  (export ScanCtx make-scanctx scanctx-sc-idx scanctx-ns
+  (export ScanCtx make-scanctx scanctx-sc-idx scanctx-ns scanctx-sc-td scanctx-sc-ta
           BaseScanOut basescanout-pos basescanout-marker basescanout-planes
           ProgDcOut progdcout-pos progdcout-marker progdcout-coefs
           McuRowState make-mcurowstate
