@@ -186,7 +186,7 @@
       ((null args) (xar-err "no arguments given (use --help for usage)"))
       ((and (equal (car args) "--st-case") (pairp (cdr args)) (pairp (cddr args)))
        (let ((sidx (cadr args)))
-         (if (not (xar-digits-only-p sidx 0 (len sidx)))
+         (if (or (fx> (len sidx) 9) (not (xar-digits-only-p sidx 0 (len sidx))))
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
