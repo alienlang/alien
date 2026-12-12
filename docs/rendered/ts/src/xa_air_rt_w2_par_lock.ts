@@ -1343,7 +1343,15 @@ function xaAirRtW2pLockPart05(): unknown {
                         [sym("nv"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n]],
                         [sym("fnv"), sym("i64"), [sym("call"), "rt_w1s_freeze_val", sym("nv")]]
                       ],
-                      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n, sym("fnv")],
+                      [
+                        sym("if"),
+                        [sym("!="), sym("fnv"), sym("nv")],
+                        [
+                          sym("progn"),
+                          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n, sym("fnv")],
+                          [sym("set!"), sym("need_gc"), 1n]
+                        ]
+                      ],
                       [sym("set!"), sym("pa"), [sym("+"), sym("cur"), 24n]]
                     ]
                   ],
@@ -1428,6 +1436,7 @@ function xaAirRtW2pLockPart05(): unknown {
                         [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("bkts")], sym("wbkt"), 8n, 0n]
                       ]
                     ],
+                    [sym("if"), [sym("!="), sym("fnv"), sym("nv")], [sym("set!"), sym("need_gc"), 1n]],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("wcur")], 8n, sym("fnv")],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("wcur")], 24n, sym("head")],
                     [sym("storex"), sym("i64"), [sym("i64->ptr"), sym("bkts")], sym("wbkt"), 8n, 0n, sym("wcur")]

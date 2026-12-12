@@ -4700,16 +4700,20 @@ xa_air_lin_sub_ts(Bts, Ts) ->
             end
     end.
 
-%% Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow.
+%% Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on missing operand or budget overflow.
 xa_air_lin_sub(Ea, Eb, Cshift) ->
-    C0 = ((al_car(Ea) - al_car(Eb)) - Cshift),
-    Ts = case al_truthy(xa_air_lin_ok_p(C0)) of
-        true -> xa_air_lin_sub_ts(al_cdr(Eb), al_cdr(Ea));
-        false -> bad
-    end,
-    case (Ts =:= bad) of
+    case ((Ea =:= nil orelse Ea =:= []) orelse (Eb =:= nil orelse Eb =:= [])) of
         true -> nil;
-        false -> al_cons(C0, Ts)
+        false ->
+            C0 = ((al_car(Ea) - al_car(Eb)) - Cshift),
+            Ts = case al_truthy(xa_air_lin_ok_p(C0)) of
+                true -> xa_air_lin_sub_ts(al_cdr(Eb), al_cdr(Ea));
+                false -> bad
+            end,
+            case (Ts =:= bad) of
+                true -> nil;
+                false -> al_cons(C0, Ts)
+            end
     end.
 
 %% Partition term alist `ts` into `(pos . neg)` with positive magnitudes on both sides.

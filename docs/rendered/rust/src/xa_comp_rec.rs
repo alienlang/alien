@@ -195,7 +195,7 @@ pub fn xa_rec_parse_items(items: Val, rfs: Val, seen: Val) -> Val {
     } else {
         let f = xa_rec_parse_field(head(items));
         let k = head(f);
-        if (!((xa_sb_has_p(k, seen)).is_none())) {
+        if (!(xa_sb_has_p(k, seen)).is_none()) {
             panic!("{}", concat("Type error: duplicate record key ", k));
         } else {
             xa_rec_parse_items(tail(items), xa_rec_push_field(f, rfs), xa_avl_put(k, true, seen))
@@ -274,7 +274,7 @@ pub fn xa_rec_low_sym(x: Val) -> Val {
 /// (`(stbl isstypes tpset allow_alltp)`), so the canonical form erases it to `any`.
 pub fn xa_rec_tparam_p(low: Val, tpctx: Val) -> Val {
     if (!tpctx.is_none()) {
-        if ((!((nth(2, tpctx)).is_none())) && (!((xa_sb_has_p(low, nth(2, tpctx))).is_none()))) {
+        if ((!(nth(2, tpctx)).is_none()) && (!(xa_sb_has_p(low, nth(2, tpctx))).is_none())) {
             true
         } else {
             if al_truthy(&(nth(3, tpctx))) {
@@ -799,7 +799,7 @@ pub fn xa_rec_codes_push_fields(fields: Val, stk: Val) -> Val {
 pub fn xa_rec_codes_close(stk: Val, seen: Val) -> Val {
     if stk.is_none() {
         seen
-    } else if (!((xa_sb_has_p(head(stk), seen)).is_none())) {
+    } else if (!(xa_sb_has_p(head(stk), seen)).is_none()) {
         xa_rec_codes_close(tail(stk), seen)
     } else {
         xa_rec_codes_close(xa_rec_codes_push_fields(xa_rec_code_fields(head(stk)), tail(stk)), xa_avl_put(head(stk), true, seen))
@@ -1050,7 +1050,7 @@ pub fn xa_rec_forms_use_loop(stk: Val, n: Val) -> Val {
 pub fn xa_rec_kw_lit_p(x: Val) -> Val {
     if pairp(x) {
         if al_truthy(&(xa_rec_sym_is_p(head(x), "quote"))) {
-            (pairp(tail(x)) && (tail(tail(x)).is_none() && (!((xa_rec_kw_name(nth(1, x))).is_none()))))
+            (pairp(tail(x)) && (tail(tail(x)).is_none() && (!(xa_rec_kw_name(nth(1, x))).is_none())))
         } else {
             None
         }
@@ -1267,7 +1267,7 @@ pub fn xa_rec_psubst(x: Val, env: Val) -> Val {
     if (symbolp(x) &&
         (!x.is_none()) &&
         (!(al_eq(x, true))) &&
-        (!((xa_sb_has_p(string_downcase(x.to_string()), env)).is_none()))) {
+        (!(xa_sb_has_p(string_downcase(x.to_string()), env)).is_none())) {
         xa_sb_get_val(string_downcase(x.to_string()), env)
     } else if (pairp(x) && al_truthy(&(xa_proper_list_p(x)))) {
         xa_rec_psubst_list(x, env, None)
@@ -1303,7 +1303,7 @@ pub fn xa_rec_strip_ref(typ: Val, tnames: Val, tpset: Val) -> Val {
 pub fn xa_rec_strip_ref_core(typ: Val, tnames: Val, tpset: Val) -> Val {
     if al_truthy(&(xa_rec_type_p(typ))) {
         cons(head(typ), xa_rec_strip_ref_items(tail(typ), tnames, tpset, None))
-    } else if (!((xa_ref_ctr_parts(typ, tnames)).is_none())) {
+    } else if (!(xa_ref_ctr_parts(typ, tnames)).is_none()) {
         xa_ref_ctr_strip(typ, tnames, tpset)
     } else if (xa_ref_spec_kind(typ, tnames, tpset) == 2) {
         head(typ)
@@ -1654,11 +1654,11 @@ pub fn xa_rec_cw_qkey(x: Val) -> Val {
 pub fn xa_rec_cw_bi_frame(bn: Val, args: Val, argc: Val) -> Val {
     if ((argc == 3) &&
         ((bn == "put") || (bn == "map-put")) &&
-        (!((xa_rec_cw_qkey(nth(1, args))).is_none()))) {
+        (!(xa_rec_cw_qkey(nth(1, args))).is_none())) {
         vec![sym("rput"), xa_rec_cw_qkey(nth(1, args)), bn]
     } else if ((argc == 2) &&
         ((bn == "get") || (bn == "map-get")) &&
-        (!((xa_rec_cw_qkey(nth(1, args))).is_none()))) {
+        (!(xa_rec_cw_qkey(nth(1, args))).is_none())) {
         vec![sym("rget"), xa_rec_cw_qkey(nth(1, args)), bn]
     } else if ((argc == 0) && (bn == "make-map")) {
         vec![sym("rlit"), None]
@@ -1846,7 +1846,7 @@ pub fn xa_air_l_cw_vec_lit_kind(args: Val, argc: Val) -> Val {
         (xa_list_len(a0) == 2) &&
         al_truthy(&(xa_air_l_sym_eq(head(a0), "quote"))) &&
         symbolp(nth(1, a0)) &&
-        (!((nth(1, a0)).is_none()))) {
+        (!(nth(1, a0)).is_none())) {
         vec![sym("s"), sym("struct"), al_wrap((argc - 1)), symbol_to_string(nth(1, a0))]
     } else if (numberp(a0) && (!f64p(a0)) && al_truthy(&(xa_air_l_fixnum_fits(a0)))) {
         vec![sym("r"), a0, a0, argc]
@@ -1903,7 +1903,7 @@ pub fn xa_cwh_elig(defs: Val, locals: Val, exports: Val, tfn: Val, acc: Val) -> 
     } else {
         let d = head(defs);
         let nm = nth(0, d);
-        xa_cwh_elig(tail(defs), locals, exports, tfn, (if (!(stringp(nm) && al_truthy(&(xa_sb_get_val(nm, locals))))) { acc } else { (if al_truthy(&(xa_sb_has_p(nm, acc))) { xa_sb_put(nm, sym("dup"), acc) } else { (if ((!((nth(5, d)).is_none())) ||
+        xa_cwh_elig(tail(defs), locals, exports, tfn, (if (!(stringp(nm) && al_truthy(&(xa_sb_get_val(nm, locals))))) { acc } else { (if al_truthy(&(xa_sb_has_p(nm, acc))) { xa_sb_put(nm, sym("dup"), acc) } else { (if ((!(nth(5, d)).is_none()) ||
             (nm == tfn) ||
             al_truthy(&(xa_air_l_cw_hook_name_p(nm))) ||
             al_truthy(&(xa_sb_has_p(nm, exports))) ||
@@ -4654,7 +4654,7 @@ fn xa_air_ptw_elide_wdisp_insts(insts: Val, i: Val, n: Val, b_st: Val, bits_m: V
             (xa_list_len(args) == 2) &&
             (xa_air_v_callee_name(args) == "rt_w1d_vec_writable") &&
             (!dst.is_none()) &&
-            (!((xa_air_pwf_var(nth(1, args))).is_none())) &&
+            (!(xa_air_pwf_var(nth(1, args))).is_none()) &&
             al_truthy(&({
                 let vn = ob_m1.get(xa_air_pwf_var(nth(1, args)));
                 ((!vn.is_none()) && b_st.contains_key(vn))
@@ -4999,7 +4999,7 @@ pub fn xa_air_ptw_post_fns_data(fns: Val, mod_data: Val) -> Val {
     let fns1b = xa_air_opt_l_inline_ro_loop_fns(fns1);
     let fns2 = xa_air_ipa_svnm_promote_x64(fns1b);
     let ro_fns = xa_air_pwf_ro_fns(fns2, HashMap::new());
-    xa_air_opt_l_inline_straight_mod(xa_air_ptw_post_fns_ro(fns2, ro_fns, None))
+    xa_air_wproof_l_check_pre_ipa(xa_air_opt_l_inline_straight_mod(xa_air_ptw_post_fns_ro(fns2, ro_fns, None)), None)
 }
 
 pub fn xa_air_ptw_post_fns_ro(fns: Val, ro_fns: Val, acc: Val) -> Val {
@@ -5153,7 +5153,7 @@ fn xa_be_x64_sw_ft_flags_dead_p(xs: Val, tails: Val, depth: Val) -> Val {
             } else {
                 xa_be_x64_peep_flags_dead_next_p(t2, None, 16)
             }
-        } else if ((!((xa_be_x64_sw_pure_info(ins, None)).is_none())) && (!(op == 76)) && (!(op == 140))) {
+        } else if ((!(xa_be_x64_sw_pure_info(ins, None)).is_none()) && (!(op == 76)) && (!(op == 140))) {
             xa_be_x64_sw_ft_flags_dead_p(tail(xs), tails, al_wrap((depth - 1)))
         } else {
             None
@@ -5348,14 +5348,14 @@ pub fn xa_air_opt_l_match_sar3_add(a0: Val, def_m: Val, valtbl: Val, blocks: Val
                 al_eq(xa_air_v_op_tag(nth(1, ds)), sym("var"))) {
                 let xnm = xa_air_v_op_arg1(nth(1, ds));
                 let ent = valtbl.get(xnm);
-                let dty = (if (pairp(ent) && (!((nth(1, ent)).is_none()))) { (nth(1, ent)).to_string() } else { "" });
-                let dop = (if (pairp(ent) && (!((nth(5, ent)).is_none()))) { (nth(5, ent)).to_string() } else { "" });
+                let dty = (if (pairp(ent) && (!(nth(1, ent)).is_none())) { (nth(1, ent)).to_string() } else { "" });
+                let dop = (if (pairp(ent) && (!(nth(5, ent)).is_none())) { (nth(5, ent)).to_string() } else { "" });
                 let site = if ((dty == "i64") && ((dop == "l.sext") || (dop == "l.zext"))) {
                     xa_air_opt_licm_site(xnm, valtbl, blocks)
                 } else {
                     None
                 };
-                let sargs = if ((!site.is_none()) && (!((nth(1, site)).is_none()))) {
+                let sargs = if ((!site.is_none()) && (!(nth(1, site)).is_none())) {
                     xa_air_inst_args(nth(1, site))
                 } else {
                     None

@@ -57,7 +57,7 @@ func xaRecKeyCharsOkP(_ s: Any?, _ i: Any?) -> Any? {
 func xaRecKwName(_ x: Any?) -> Any? {
     if (symbolp(x) && x != nil && !(x == true)) {
         let s = String(x)
-        if (Int64(s.count) >= 2 && s[0] == 58 && (xaRecKeyCharsOkP(s, 1)) != nil) {
+        if (Int64(s.count) >= 2 && s[0] == 58 && xaRecKeyCharsOkP(s, 1) != nil) {
             return s
         } else {
             return nil
@@ -97,7 +97,7 @@ func xaRecStrLtAt(_ a: Any?, _ b: Any?, _ i: Any?) -> Any? {
 func xaRecInsertField(_ f: Any?, _ xs: Any?, _ pre: Any?) -> Any? {
     if xs == nil {
         return xaRevPrepend(pre, [f])
-    } else if (xaRecStrLt(f.0, xs.0.0)) != nil {
+    } else if xaRecStrLt(f.0, xs.0.0) != nil {
         return xaRevPrepend(pre, (f, xs))
     } else {
         return xaRecInsertField(f, xs.1, (xs.0, pre))
@@ -116,7 +116,7 @@ func xaRecParseField(_ it: Any?) -> Any? {
     } else {
         let n = xaListLen(it)
         let k = it.0
-        if (!(n == 2) && !(n == 3 && (xaRecSymIsP(nth(1, it), ":opt")) != nil)) {
+        if (!(n == 2) && !(n == 3 && xaRecSymIsP(nth(1, it), ":opt") != nil)) {
             return xaRecMalformed(it)
         } else if xaRecKwName(k) == nil {
             fatalError("Type error: record key must be a keyword symbol, got " + formatSexp(k))
@@ -149,7 +149,7 @@ func xaRecParseOpenTail(_ rest: Any?) -> Any? {
 /// Adds field `f` to the key-descending field list `rfs`: one `cons` when its key follows every key so far (the
 /// canonical, already sorted order every record code is printed in), else an insertion at its place.
 func xaRecPushField(_ f: Any?, _ rfs: Any?) -> Any? {
-    if (rfs == nil || (xaRecStrLt(rfs.0.0, f.0)) != nil) {
+    if (rfs == nil || xaRecStrLt(rfs.0.0, f.0) != nil) {
         return (f, rfs)
     } else {
         return reverse(xaRecInsertField(f, reverse(rfs), nil))
@@ -164,7 +164,7 @@ func xaRecParseItems(_ items: Any?, _ rfs: Any?, _ seen: Any?) -> Any? {
         return [reverse(rfs), nil, nil]
     } else if pairp(items) == nil {
         fatalError("Type error: malformed record type")
-    } else if (xaRecSymIsP(items.0, "&open")) != nil {
+    } else if xaRecSymIsP(items.0, "&open") != nil {
         return [reverse(rfs), true, xaRecParseOpenTail(items.1)]
     } else {
         let f = xaRecParseField(items.0)
@@ -249,7 +249,7 @@ func xaRecLowSym(_ x: Any?) -> Any? {
 func xaRecTparamP(_ low: Any?, _ tpctx: Any?) -> Any? {
     return (tpctx != nil &&
         (((nth(2, tpctx)) != nil && (xaSbHasP(low, nth(2, tpctx))) != nil) ||
-            ((nth(3, tpctx)) != nil && (xaAllTparamsTypeP(low, nth(0, tpctx), nth(1, tpctx))) != nil)))
+            (nth(3, tpctx) != nil && xaAllTparamsTypeP(low, nth(0, tpctx), nth(1, tpctx)) != nil)))
 }
 
 /// Canonical form of a type symbol: lowercased, a type parameter erased to `any`.
@@ -258,7 +258,7 @@ func xaRecCanonSym(_ x: Any?, _ tpctx: Any?) -> Any? {
         return x
     } else {
         let low = stringDowncase(String(x))
-        if (xaRecTparamP(low, tpctx)) != nil {
+        if xaRecTparamP(low, tpctx) != nil {
             return "any"
         } else {
             return stringToSymbol(low)
@@ -273,9 +273,9 @@ func xaRecCanon(_ typ: Any?, _ tpctx: Any?, _ depth: Any?) -> Any? {
         return xaRecCanonRec(typ, tpctx, depth + 1)
     } else if symbolp(typ) {
         return xaRecCanonSym(typ, tpctx)
-    } else if (pairp(typ) && symbolp(typ.0) && (xaRecSymIsP(typ.0, "quote")) != nil && pairp(typ.1)) {
+    } else if (pairp(typ) && symbolp(typ.0) && xaRecSymIsP(typ.0, "quote") != nil && pairp(typ.1)) {
         return ["quote", xaRecLowSym(nth(1, typ))]
-    } else if (pairp(typ) && (xaRecSymIsP(typ.0, "struct")) != nil && pairp(typ.1) && symbolp(nth(1, typ))) {
+    } else if (pairp(typ) && xaRecSymIsP(typ.0, "struct") != nil && pairp(typ.1) && symbolp(nth(1, typ))) {
         return xaRecCanonSym(nth(1, typ), tpctx)
     } else if xaVecnParse(typ) != nil {
         let pr = xaVecnParse(typ)
@@ -322,12 +322,7 @@ func xaRecCanonFields(_ fields: Any?, _ tpctx: Any?, _ depth: Any?, _ acc: Any?)
         let f = fields.0
         let k = stringToSymbol(f.0)
         let ct = xaRecCanon(nth(2, f), tpctx, depth)
-        return xaRecCanonFields(
-            fields.1,
-            tpctx,
-            depth,
-            (((nth(1, f)) != nil ? [k, ct] : [k, ":opt", ct]), acc)
-        )
+        return xaRecCanonFields(fields.1, tpctx, depth, ((nth(1, f) != nil ? [k, ct] : [k, ":opt", ct]), acc))
     }
 }
 
@@ -347,7 +342,7 @@ func xaRecCode(_ typ: Any?, _ tpctx: Any?) -> Any? {
 
 /// True for a mono code naming a record (`"rec:<canon>"`).
 func xaTypRecCodeP(_ c: Any?) -> Any? {
-    return (stringp(c) && Int64(c.count) >= 4 && (stringEqAt(c, 0, "rec:")) != nil)
+    return (stringp(c) && Int64(c.count) >= 4 && stringEqAt(c, 0, "rec:") != nil)
 }
 
 /// True for mono codes every map operation accepts: plain `"map"` and any record code (records are maps).
@@ -406,7 +401,7 @@ func xaRecRdAtom(_ tk: Any?) -> Any? {
         return nil
     } else if tk == "t" {
         return true
-    } else if (xaRecRdIntP(tk, 0)) != nil {
+    } else if xaRecRdIntP(tk, 0) != nil {
         if tk[0] == 45 {
             return 0 - xaParseUintStr(sub(tk, 1, Int64(tk.count)), 0, 0)
         } else {
@@ -537,8 +532,8 @@ func xaRecFieldGuard(_ fc: Any?, _ mode: Any?, _ ctx: Any?) -> Any? {
     } else if mode == "inline" {
         return xaInlineTypeGuardCore("__air_rv", fc, ctx)
     } else {
-        return ((xaAirLCmodStructGuardExpr("__air_rv", fc, ctx)) != nil ||
-            (xaAirLCmodMemberGuardExpr("__air_rv", fc, ctx)) != nil)
+        return (xaAirLCmodStructGuardExpr("__air_rv", fc, ctx) != nil ||
+            xaAirLCmodMemberGuardExpr("__air_rv", fc, ctx) != nil)
     }
 }
 
@@ -603,8 +598,8 @@ func xaRecNonnilCodeP(_ fc: Any?) -> Any? {
         return nil
     } else if xaTypRecCodeP(fc) != nil {
         return true
-    } else if ((Int64(fc.count) >= 7 && (stringEqAt(fc, 0, "struct:")) != nil) ||
-        (Int64(fc.count) >= 4 && (stringEqAt(fc, 0, "tup:")) != nil) ||
+    } else if ((Int64(fc.count) >= 7 && stringEqAt(fc, 0, "struct:") != nil) ||
+        (Int64(fc.count) >= 4 && stringEqAt(fc, 0, "tup:") != nil) ||
         fc == "pvec") {
         return true
     } else if xaAirLVnSpec(fc) != nil {
@@ -720,7 +715,7 @@ func xaRecPredCall(_ v: Any?, _ c: Any?, _ cmod: Any?) -> Any? {
 func xaRecCodesPush(_ c: Any?, _ stk: Any?) -> Any? {
     if xaTypRecCodeP(c) != nil {
         return (c, stk)
-    } else if (stringp(c) && Int64(c.count) >= 8 && (stringEqAt(c, 0, "opt:rec:")) != nil) {
+    } else if (stringp(c) && Int64(c.count) >= 8 && stringEqAt(c, 0, "opt:rec:") != nil) {
         return (sub(c, 4, Int64(c.count)), stk)
     } else if (pairp(c) && (c.0 == "or" || c.0 == "or-inf")) {
         if xaProperListP(c.1) != nil {
@@ -790,7 +785,7 @@ func xaRecSigCodes(_ names: Any?, _ ft: Any?, _ stk: Any?) -> Any? {
 func xaRecInsertStr(_ s: Any?, _ xs: Any?, _ pre: Any?) -> Any? {
     if xs == nil {
         return xaRevPrepend(pre, [s])
-    } else if (xaRecStrLt(s, xs.0)) != nil {
+    } else if xaRecStrLt(s, xs.0) != nil {
         return xaRevPrepend(pre, (s, xs))
     } else {
         return xaRecInsertStr(s, xs.1, (xs.0, pre))
@@ -880,7 +875,7 @@ func xaRecCmodAddPreds(_ cmod: Any?) -> Any? {
 func xaRecLenOccs(_ base: Any?, _ pt: Any?) -> Any? {
     if xaTypRecCodeP(pt) != nil {
         return xaRecLenOccsLoop([[xaRecCodeFields(pt), base, nil]], nil)
-    } else if (stringp(pt) && Int64(pt.count) >= 8 && (stringEqAt(pt, 0, "opt:rec:")) != nil) {
+    } else if (stringp(pt) && Int64(pt.count) >= 8 && stringEqAt(pt, 0, "opt:rec:") != nil) {
         return xaRecLenOccsLoop([[xaRecCodeFields(sub(pt, 4, Int64(pt.count))), base, true]], nil)
     } else {
         return nil
@@ -903,14 +898,14 @@ func xaRecLenOccsLoop(_ stk: Any?, _ acc: Any?) -> Any? {
         let fc = xaRecFieldCode(nth(2, f))
         let opt = (anc != nil ||
             (nth(1, f)) == nil ||
-            (stringp(fc) && Int64(fc.count) >= 4 && (stringEqAt(fc, 0, "opt:")) != nil))
+            (stringp(fc) && Int64(fc.count) >= 4 && stringEqAt(fc, 0, "opt:") != nil))
         let rest = ([(nth(0, it)).1, base, anc], stk.1)
         let nm = xaVecnPtypeSym(fc)
         if nm != nil {
             return xaRecLenOccsLoop(rest, ([rd, nm, opt], acc))
         } else if xaTypRecCodeP(fc) != nil {
             return xaRecLenOccsLoop(([xaRecCodeFields(fc), rd, opt], rest), acc)
-        } else if (stringp(fc) && Int64(fc.count) >= 8 && (stringEqAt(fc, 0, "opt:rec:")) != nil) {
+        } else if (stringp(fc) && Int64(fc.count) >= 8 && stringEqAt(fc, 0, "opt:rec:") != nil) {
             return xaRecLenOccsLoop(([xaRecCodeFields(sub(fc, 4, Int64(fc.count))), rd, true], rest), acc)
         } else {
             return xaRecLenOccsLoop(rest, acc)
@@ -950,9 +945,9 @@ func xaRecListLast(_ xs: Any?) -> Any? {
 func xaRecChkRowRoles(_ keys: Any?, _ lens: Any?, _ vals: Any?, _ fname: Any?) -> Any? {
     if keys == nil {
         return true
-    } else if (Int64(keys.0.count) >= 5 && (stringEqAt(keys.0, 0, " row:")) != nil) {
+    } else if (Int64(keys.0.count) >= 5 && stringEqAt(keys.0, 0, " row:") != nil) {
         let nm = sub(keys.0, 5, Int64(keys.0.count))
-        if ((xaSbHasP(nm, vals)) != nil || (xaSbHasP(nm, lens)) != nil) {
+        if (xaSbHasP(nm, vals) != nil || xaSbHasP(nm, lens) != nil) {
             fatalError("Type error in " + String(fname) + ": " + nm + " cannot be both a row variable and a type")
         } else {
             return xaRecChkRowRoles(keys.1, lens, vals, fname)
@@ -977,7 +972,7 @@ func xaRecFormsUseLoop(_ stk: Any?, _ n: Any?) -> Any? {
     } else {
         let x = stk.0
         if (symbolp(x) && x != nil) {
-            if (xaStrIn(stringDowncase(String(x)), "record", "!record", "&record")) != nil {
+            if xaStrIn(stringDowncase(String(x)), "record", "!record", "&record") != nil {
                 return true
             } else {
                 return xaRecFormsUseLoop(stk.1, n + 1)
@@ -993,7 +988,7 @@ func xaRecFormsUseLoop(_ stk: Any?, _ n: Any?) -> Any? {
 /// True for a quoted keyword literal `':k`, the only key spelling record literal inference accepts.
 func xaRecKwLitP(_ x: Any?) -> Any? {
     return (pairp(x) &&
-        (xaRecSymIsP(x.0, "quote")) != nil &&
+        xaRecSymIsP(x.0, "quote") != nil &&
         pairp(x.1) &&
         x.1.1 == nil &&
         (xaRecKwName(nth(1, x))) != nil)
@@ -1002,7 +997,7 @@ func xaRecKwLitP(_ x: Any?) -> Any? {
 /// True for an expanded keyword-key map literal step `(map-put m ':k v)` (the reader expands `(map ':k v ...)` into
 /// a `map-put` chain), so the pre-scans route the unit through the generic checker that infers literal records.
 func xaRecKwPutP(_ hn: Any?, _ args: Any?) -> Any? {
-    return (hn == "map-put" && pairp(args) && pairp(args.1) && (xaRecKwLitP(nth(1, args))) != nil)
+    return (hn == "map-put" && pairp(args) && pairp(args.1) && xaRecKwLitP(nth(1, args)) != nil)
 }
 
 /// Rejects a declared type name that starts with a space: `|...|` symbols can spell one, and names starting with
@@ -1046,7 +1041,7 @@ func xaRecSortRaw(_ typ: Any?) -> Any? {
                 }
             }())
         ))
-    } else if (pairp(typ) && xaProperListP(typ) != nil && !((xaRecSymIsP(typ.0, "quote")) != nil)) {
+    } else if (pairp(typ) && xaProperListP(typ) != nil && !(xaRecSymIsP(typ.0, "quote") != nil)) {
         return xaRecSortRawList(typ, nil)
     } else {
         return typ
@@ -1070,7 +1065,7 @@ func xaRecSortRawFields(_ fields: Any?, _ acc: Any?) -> Any? {
         let f = fields.0
         let k = stringToSymbol(f.0)
         let rt = xaRecSortRaw(nth(2, f))
-        return xaRecSortRawFields(fields.1, (((nth(1, f)) != nil ? [k, rt] : [k, ":opt", rt]), acc))
+        return xaRecSortRawFields(fields.1, ((nth(1, f) != nil ? [k, rt] : [k, ":opt", rt]), acc))
     }
 }
 
@@ -1210,7 +1205,7 @@ func xaRecPsubst(_ x: Any?, _ env: Any?) -> Any? {
 func xaRecPsubstList(_ xs: Any?, _ env: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return reverse(acc)
-    } else if (xaRecSymIsP(xs.0, "&open")) != nil {
+    } else if xaRecSymIsP(xs.0, "&open") != nil {
         return xaRevPrepend(acc, xs)
     } else {
         return xaRecPsubstList(xs.1, env, (xaRecPsubst(xs.0, env), acc))
@@ -1246,7 +1241,7 @@ func xaRecStripRefCore(_ typ: Any?, _ tnames: Any?, _ tpset: Any?) -> Any? {
 func xaRecStripRefItems(_ items: Any?, _ tnames: Any?, _ tpset: Any?, _ acc: Any?) -> Any? {
     if pairp(items) == nil {
         return xaRevPrepend(acc, items)
-    } else if (xaRecSymIsP(items.0, "&open")) != nil {
+    } else if xaRecSymIsP(items.0, "&open") != nil {
         return xaRevPrepend(acc, items)
     } else if (pairp(items.0) && xaProperListP(items.0) != nil && xaListLen(items.0) == 2) {
         return xaRecStripRefItems(
@@ -1270,7 +1265,7 @@ func xaRecStripRefItems(_ items: Any?, _ tnames: Any?, _ tpset: Any?, _ acc: Any
 /// Fresh local naming a field read below value `to`: distinct from every enclosing one (it extends `to`'s own
 /// name), so a nested `null` / `has` test narrows a variable, never a `map-get` expression.
 func xaRecRfVar(_ to: Any?) -> Any? {
-    if (symbolp(to) && to != nil && (xaRefPrefixP(String(to), "__xa_rf")) != nil) {
+    if (symbolp(to) && to != nil && xaRefPrefixP(String(to), "__xa_rf") != nil) {
         return stringToSymbol(String(to) + "_")
     } else {
         return stringToSymbol("__xa_rf")
@@ -1292,7 +1287,7 @@ func xaRecRefineFields(_ fields: Any?, _ to: Any?, _ rtab: Any?, _ tnames: Any?,
         let gp = ({
             if p == nil {
                 return nil
-            } else if (nth(1, f)) != nil {
+            } else if nth(1, f) != nil {
                 return p
             } else {
                 return ["or", ["__xa_b_not", ["__xa_b_map-has", to, qk]], p]
@@ -1361,7 +1356,7 @@ func xaRecRefScanLoop(_ stk: Any?, _ n: Any?) -> Any? {
         let x = stk.0
         if xaRecTypeP(x) != nil {
             return xaRecRefScanLoop(xaRecRefScanItems(x.1, stk.1), n + 1)
-        } else if (pairp(x) && xaProperListP(x) != nil && xaListLen(x) == 2 && (xaRecSymIsP(x.0, "?")) != nil) {
+        } else if (pairp(x) && xaProperListP(x) != nil && xaListLen(x) == 2 && xaRecSymIsP(x.0, "?") != nil) {
             return xaRecRefScanLoop((nth(1, x), stk.1), n + 1)
         } else if (n > 0 && xaRefSpecMaybeP(x) != nil) {
             return true
@@ -1405,7 +1400,7 @@ func xaRecCwKP(_ k: Any?) -> Any? {
 /// nested record, `(O . k)` for a nullable one, and `'none` (never provable) for every other code. `num`/`number` stay
 /// `'none`: a user `Num`/`Number` struct, ADT or alias may shadow them, and the field guard then checks that type.
 func xaRecCwFkind(_ fc: Any?) -> Any? {
-    if (stringp(fc) && Int64(fc.count) >= 5 && (stringEqAt(fc, 0, "opt:")) != nil) {
+    if (stringp(fc) && Int64(fc.count) >= 5 && stringEqAt(fc, 0, "opt:") != nil) {
         let ik = xaRecCwFkindNonopt(xaAirLStripOptPfx(fc))
         if (ik == "any" || ik == "none" || ik == "list") {
             return ik
@@ -1427,7 +1422,7 @@ func xaRecCwFkindNonopt(_ fc: Any?) -> Any? {
         return ["m", xaRecCodeCanon(fc)]
     } else if !stringp(fc) {
         return "none"
-    } else if (xaAirLCmodInStrListP(
+    } else if xaAirLCmodInStrListP(
         fc,
         [
             "i64",
@@ -1446,7 +1441,7 @@ func xaRecCwFkindNonopt(_ fc: Any?) -> Any? {
             "i32-vec",
             "u8-vec"
         ]
-    )) != nil {
+    ) != nil {
         return xaAirLGuardKindSym(fc)
     } else {
         return "none"
@@ -1511,12 +1506,12 @@ func xaRecCwLitFieldsOkP(_ fs: Any?, _ ents: Any?) -> Any? {
         let f = fs.0
         let hit = xaRecCwEnt(f.0, ents)
         if hit == nil {
-            if (nth(1, f)) != nil {
+            if nth(1, f) != nil {
                 return nil
             } else {
                 return xaRecCwLitFieldsOkP(fs.1, ents)
             }
-        } else if (xaRecCwValOkP(hit.1, nth(2, f))) != nil {
+        } else if xaRecCwValOkP(hit.1, nth(2, f)) != nil {
             return xaRecCwLitFieldsOkP(fs.1, ents)
         } else {
             return nil
@@ -1538,8 +1533,8 @@ func xaRecCwLitKeysInP(_ ents: Any?, _ fs: Any?) -> Any? {
 /// True when every map of literal kind `lk` passes the record predicate of `canon`.
 func xaRecCwLitSatP(_ lk: Any?, _ canon: Any?) -> Any? {
     let tb = xaRecCwFields(canon)
-    return ((xaRecCwLitFieldsOkP(tb.1, lk.1)) != nil &&
-        (tb.0 != nil || (xaRecCwLitKeysInP(lk.1, tb.1)) != nil))
+    return (xaRecCwLitFieldsOkP(tb.1, lk.1) != nil &&
+        (tb.0 != nil || xaRecCwLitKeysInP(lk.1, tb.1) != nil))
 }
 
 /// True when every value of kind `k` passes record guard kind `g` (`(M canon)`): the same canonical record, or a literal
@@ -1565,9 +1560,9 @@ func xaRecCwJoinAny(_ a: Any?, _ b: Any?) -> Any? {
         return xaAirLCwJoinNonopt(a, "map")
     } else if a == b {
         return a
-    } else if (a.0 == "m" && b.0 == "l" && (xaRecCwLitSatP(b, nth(1, a))) != nil) {
+    } else if (a.0 == "m" && b.0 == "l" && xaRecCwLitSatP(b, nth(1, a)) != nil) {
         return a
-    } else if (b.0 == "m" && a.0 == "l" && (xaRecCwLitSatP(a, nth(1, b))) != nil) {
+    } else if (b.0 == "m" && a.0 == "l" && xaRecCwLitSatP(a, nth(1, b)) != nil) {
         return b
     } else {
         return "map"
@@ -1648,7 +1643,7 @@ func xaRecCwPutKind(_ k: Any?, _ bn: Any?, _ ks: Any?, _ ctx: Any?) -> Any? {
             } else {
                 return "map"
             }
-        } else if (xaRecCwValOkP(kv, nth(2, f))) != nil {
+        } else if xaRecCwValOkP(kv, nth(2, f)) != nil {
             return k0
         } else {
             return "map"
@@ -1681,7 +1676,7 @@ func xaRecCwGetKind(_ k: Any?, _ bn: Any?, _ ks: Any?, _ ctx: Any?) -> Any? {
         let f = xaRecCwField(k, (xaRecCwFieldsMemo(nth(1, k0), ctx)).1)
         if (f == nil || nth(2, f) == "any" || nth(2, f) == "none") {
             return "none"
-        } else if (nth(1, f)) != nil {
+        } else if nth(1, f) != nil {
             return nth(2, f)
         } else {
             return xaAirLCwJoin("nil", nth(2, f))
@@ -1728,7 +1723,7 @@ func xaRecCwFieldsMemo(_ canon: Any?, _ ctx: Any?) -> Any? {
 
 /// Context with `canon`'s closed-world field table memoized in slot 9 (field tables are never nil).
 func xaRecCwMemoFill(_ canon: Any?, _ ctx: Any?) -> Any? {
-    if (xaSbHasP(canon, ctx[9])) != nil {
+    if xaSbHasP(canon, ctx[9]) != nil {
         return ctx
     } else {
         return xaAirLCwCtxSet(ctx, 9, xaSbPut(canon, xaRecCwFields(canon), ctx[9]))
@@ -1757,7 +1752,7 @@ func xaAirLCwVecLitKind(_ args: Any?, _ argc: Any?) -> Any? {
     } else if (pairp(a0) &&
         xaAirProperListP(a0) != nil &&
         xaListLen(a0) == 2 &&
-        (xaAirLSymEq(a0.0, "quote")) != nil &&
+        xaAirLSymEq(a0.0, "quote") != nil &&
         symbolp(nth(1, a0)) &&
         (nth(1, a0)) != nil) {
         return ["s", "struct", argc - 1, symbolToString(nth(1, a0))]
@@ -1810,15 +1805,15 @@ func xaCwhElig(_ defs: Any?, _ locals: Any?, _ exports: Any?, _ tfn: Any?, _ acc
             exports,
             tfn,
             ({
-                if !(stringp(nm) && (xaSbGetVal(nm, locals)) != nil) {
+                if !(stringp(nm) && xaSbGetVal(nm, locals) != nil) {
                     return acc
-                } else if (xaSbHasP(nm, acc)) != nil {
+                } else if xaSbHasP(nm, acc) != nil {
                     return xaSbPut(nm, "dup", acc)
                 } else if ((nth(5, d)) != nil ||
                     nm == tfn ||
                     xaAirLCwHookNameP(nm) != nil ||
-                    (xaSbHasP(nm, exports)) != nil ||
-                    (stringEqAt(nm, 0, "__xa_recg_")) != nil) {
+                    xaSbHasP(nm, exports) != nil ||
+                    stringEqAt(nm, 0, "__xa_recg_") != nil) {
                     return acc
                 } else {
                     return xaSbPut(nm, d, acc)
@@ -1917,7 +1912,7 @@ func xaCwhMerge(_ rs: Any?, _ ps: Any?, _ oks: Any?, _ fresh: Any?, _ ks: Any?, 
             }
         }())
         let p1 = (((pairp(ps) && ps.0 != nil) || xaCwhPlainKP(k) != nil) ? true : nil)
-        let o1 = (((fresh != nil || (pairp(oks) && oks.0 != nil)) && (h == nil || (xaCwhSatP(k, h)) != nil)) ? true : nil)
+        let o1 = (((fresh != nil || (pairp(oks) && oks.0 != nil)) && (h == nil || xaCwhSatP(k, h) != nil)) ? true : nil)
         return xaCwhMerge(
             (pairp(rs) ? rs.1 : nil),
             (pairp(ps) ? ps.1 : nil),
@@ -1974,7 +1969,7 @@ private func xaCwhAffSeed(_ ks: Any?, _ callers: Any?, _ dm: Any?, _ wl: Any?, _
         return xaCwhAffBfs(wl, nil, callers, dm, seen, wl)
     } else {
         let nm = ks.0
-        if ((xaSbHasP(nm, dm)) != nil && !(seen.index(forKey: nm) != nil)) {
+        if (xaSbHasP(nm, dm) != nil && !(seen.index(forKey: nm) != nil)) {
             return xaCwhAffSeed(ks.1, callers, dm, (nm, wl), seen.merging([nm: true]) { _, new in new })
         } else {
             return xaCwhAffSeed(ks.1, callers, dm, wl, seen)
@@ -1988,7 +1983,7 @@ private func xaCwhAffSeed(_ ks: Any?, _ callers: Any?, _ dm: Any?, _ wl: Any?, _
 private func xaCwhAffBfs(_ wl: Any?, _ csRem: Any?, _ callers: Any?, _ dm: Any?, _ seen: [AnyHashable: Any], _ acc: Any?) -> Any? {
     if pairp(csRem) {
         let c = csRem.0
-        if ((xaSbHasP(c, dm)) != nil && !(seen.index(forKey: c) != nil)) {
+        if (xaSbHasP(c, dm) != nil && !(seen.index(forKey: c) != nil)) {
             return xaCwhAffBfs((c, wl), csRem.1, callers, dm, seen.merging([c: true]) { _, new in new }, (c, acc))
         } else {
             return xaCwhAffBfs(wl, csRem.1, callers, dm, seen, acc)
@@ -2110,7 +2105,7 @@ func xaCwhPrune(_ names: Any?, _ hyps: Any?, _ tr: Any?, _ esc: Any?, _ changed:
         let nm = names.0
         let te = xaSbGetVal(nm, tr)
         let hs = xaSbGetVal(nm, hyps)
-        let nhs = ((te == nil || (xaSbHasP(nm, esc)) != nil) ? nil : xaCwhKeep(hs, nth(2, te), nil))
+        let nhs = ((te == nil || xaSbHasP(nm, esc) != nil) ? nil : xaCwhKeep(hs, nth(2, te), nil))
         if nhs == hs {
             return xaCwhPrune(names.1, hyps, tr, esc, changed)
         } else if xaAirLHasNonnilP(nhs) != nil {
@@ -2143,15 +2138,15 @@ func xaCwhSeeds(_ defs: Any?, _ sqs: Any?, _ elig: Any?, _ ctx: Any?, _ acc: Any
     } else {
         let d = defs.0
         let nm = nth(0, d)
-        let te = ((stringp(nm) && xaSbGetVal(nm, elig) == d && !((xaSbHasP(nm, ctx[3])) != nil)) ? xaSbGetVal(nm, ctx[11]) : nil)
+        let te = ((stringp(nm) && xaSbGetVal(nm, elig) == d && !(xaSbHasP(nm, ctx[3]) != nil)) ? xaSbGetVal(nm, ctx[11]) : nil)
         let body = nth(4, d)
         let sq = sqs.0
         let loopP = (pairp(te) &&
             pairp(body) &&
             body.1 == nil &&
             (sq == nil || Int64(sq.count) == 0) &&
-            (xaAirLCwTailSelfP(nm, body)) != nil &&
-            (xaAirLS1MentionsP([body.0], stringToSymbol(nm))) != nil)
+            xaAirLCwTailSelfP(nm, body) != nil &&
+            xaAirLS1MentionsP([body.0], stringToSymbol(nm)) != nil)
         let hs = (te == nil ? nil : xaCwhSeedParams(nth(9, d), xaAirLCwGuards(d), nth(0, te), nth(1, te), sq, loopP, nil))
         return xaCwhSeeds(defs.1, sqs.1, elig, ctx, (xaAirLHasNonnilP(hs) != nil ? xaSbPut(nm, hs, acc) : acc))
     }
@@ -2168,7 +2163,7 @@ func xaCwhSeedParams(_ rnames: Any?, _ gs: Any?, _ rs: Any?, _ ps: Any?, _ sq: A
         let g = (pairp(gs) ? gs.0 : nil)
         let r = (pairp(rs) ? rs.0 : nil)
         let h = ({
-            if (!stringp(pn) || (sq != nil && (xaSbHasP(pn, sq)) != nil)) {
+            if (!stringp(pn) || (sq != nil && xaSbHasP(pn, sq) != nil)) {
                 return nil
             } else if ((g == nil || g == "map") && xaRecCwKP(r) != nil) {
                 return r
@@ -2235,7 +2230,7 @@ func xaCwhMapFacts(_ ps: Any?, _ hs: Any?, _ acc: Any?) -> Any? {
                 return nil
             }
         }())
-        let addP = (nf != nil && pairp(p) && pairp(p.1) && !((xaAirH2lBceMemFactP(nf, f0)) != nil))
+        let addP = (nf != nil && pairp(p) && pairp(p.1) && !(xaAirH2lBceMemFactP(nf, f0) != nil))
         return xaCwhMapFacts(
             ps.1,
             (pairp(hs) ? hs.1 : nil),
@@ -2289,7 +2284,7 @@ private func xaAirOptGvnValElStoreP(_ op: Any?, _ args: Any?, _ valtbl: Any?) ->
         let idx = nth(2, args)
         let off = nth(4, args)
         return (xaAirVOpTag(base) == "var" &&
-            (xaAirVTypeIsP(xaAirVValType(xaAirVOpArg1(base), valtbl), "val")) != nil &&
+            xaAirVTypeIsP(xaAirVValType(xaAirVOpArg1(base), valtbl), "val") != nil &&
             xaAirVOpTag(off) == "imm-i" &&
             numberp(xaAirVOpArg1(off)) &&
             xaAirVOpArg1(off) >= 11 &&
@@ -2298,7 +2293,7 @@ private func xaAirOptGvnValElStoreP(_ op: Any?, _ args: Any?, _ valtbl: Any?) ->
         let base = nth(1, args)
         let off = nth(2, args)
         return (xaAirVOpTag(base) == "var" &&
-            (xaAirVTypeIsP(xaAirVValType(xaAirVOpArg1(base), valtbl), "val")) != nil &&
+            xaAirVTypeIsP(xaAirVValType(xaAirVOpArg1(base), valtbl), "val") != nil &&
             xaAirVOpTag(off) == "imm-i" &&
             numberp(xaAirVOpArg1(off)) &&
             xaAirVOpArg1(off) >= 11)
@@ -2314,11 +2309,11 @@ private func xaAirOptGvnStoreKeepKeyP(_ k: Any?, _ valElP: Any?, _ valtbl: Any?)
         return nil
     } else if k == "l.tc.load:sandbox" {
         return true
-    } else if (stringEqAt(k, 0, "l.load.imm:")) != nil {
+    } else if stringEqAt(k, 0, "l.load.imm:") != nil {
         return true
-    } else if (stringEqAt(k, 0, "l.load:var:-5:i64:")) != nil {
+    } else if stringEqAt(k, 0, "l.load:var:-5:i64:") != nil {
         return true
-    } else if ((stringEqAt(k, 0, "l.load:var:3:i64:")) != nil && Int64(k.count) > 17) {
+    } else if (stringEqAt(k, 0, "l.load:var:3:i64:") != nil && Int64(k.count) > 17) {
         return xaAirOptLicmPvecKindP(xaAirVValFacts(sub(k, 17, Int64(k.count)), valtbl))
     } else {
         return nil
@@ -2337,7 +2332,7 @@ private func xaAirOptGvnFilterStoreKeys(_ ks: Any?, _ src: Any?, _ valElP: Any?,
             src,
             valElP,
             valtbl,
-            ((ent != nil && (xaAirOptGvnStoreKeepKeyP(k, valElP, valtbl)) != nil) ? xaAirOptPmapPut(acc, k, ent) : acc)
+            ((ent != nil && xaAirOptGvnStoreKeepKeyP(k, valElP, valtbl) != nil) ? xaAirOptPmapPut(acc, k, ent) : acc)
         )
     }
 }
@@ -2376,9 +2371,9 @@ private func xaAirPtwKindStr(_ k: Any?) -> Any? {
 
 private func xaAirPtwTrapRtP(_ rtn: Any?) -> Any? {
     return (stringp(rtn) &&
-        ((stringEqAt(rtn, 0, "rt_err_")) != nil ||
-            (stringEqAt(rtn, 0, "rt_prim_oob")) != nil ||
-            (stringEqAt(rtn, 0, "rt_w1d_err_")) != nil ||
+        (stringEqAt(rtn, 0, "rt_err_") != nil ||
+            stringEqAt(rtn, 0, "rt_prim_oob") != nil ||
+            stringEqAt(rtn, 0, "rt_w1d_err_") != nil ||
             rtn == "rt_sb_stack_err"))
 }
 
@@ -2406,7 +2401,7 @@ private func xaAirPtwFbipRtP(_ rtn: Any?) -> Any? {
 private func xaAirPtwSitesKindOkP(_ sites: Any?) -> Any? {
     if sites == nil {
         return true
-    } else if !((xaAirPtwKindOkP(nth(5, sites.0))) != nil) {
+    } else if !(xaAirPtwKindOkP(nth(5, sites.0)) != nil) {
         return nil
     } else {
         return xaAirPtwSitesKindOkP(sites.1)
@@ -2416,7 +2411,7 @@ private func xaAirPtwSitesKindOkP(_ sites: Any?) -> Any? {
 private func xaAirPtwHasPfxP(_ ks: Any?) -> Any? {
     if ks == nil {
         return nil
-    } else if (stringp(ks.0) && (stringEqAt(ks.0, 0, "ptw_")) != nil) {
+    } else if (stringp(ks.0) && stringEqAt(ks.0, 0, "ptw_") != nil) {
         return true
     } else {
         return xaAirPtwHasPfxP(ks.1)
@@ -2437,7 +2432,7 @@ private func xaAirPtwInIntsP(_ x: Any?, _ xs: Any?) -> Any? {
 private func xaAirPtwFpredsAllGuardsP(_ es: Any?, _ guards: Any?) -> Any? {
     if es == nil {
         return true
-    } else if !((xaAirPtwInIntsP(nth(0, es.0), guards)) != nil) {
+    } else if !(xaAirPtwInIntsP(nth(0, es.0), guards) != nil) {
         return nil
     } else {
         return xaAirPtwFpredsAllGuardsP(es.1, guards)
@@ -2455,7 +2450,7 @@ private func xaAirPtwCollectDeadf(_ sites: Any?, _ preds: Any?, _ acc: Any?) -> 
         return xaAirPtwCollectDeadf(
             sites.1,
             preds,
-            ((pairp(es) && (xaAirPtwFpredsAllGuardsP(es, nth(6, s))) != nil) ? acc.merging([f: true]) { _, new in new } : acc)
+            ((pairp(es) && xaAirPtwFpredsAllGuardsP(es, nth(6, s)) != nil) ? acc.merging([f: true]) { _, new in new } : acc)
         )
     }
 }
@@ -2484,7 +2479,7 @@ private func xaAirPtwMatchFboxCold(_ blk: Any?) -> Any? {
     let insts = xaAirBlkInsts(blk)
     let term = xaAirBlkTerm(blk)
     let targs = (term == nil ? nil : xaAirTermArgs(term))
-    if !((xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")) != nil &&
+    if !(xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != nil &&
         xaAirBlkParams(blk) == nil &&
         xaAirVNinsts(insts) == 4 &&
         term != nil &&
@@ -2572,7 +2567,7 @@ private func xaAirPtwScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ callees: A
         } else if (op == "call" &&
             pairp(args) &&
             xaAirVOpTag(args.0) == "imm-sym" &&
-            !((xaAirVHasAttrP(xaAirInstAttrs(ins), "wproof")) != nil)) {
+            !(xaAirVHasAttrP(xaAirInstAttrs(ins), "wproof") != nil)) {
             return xaAirPtwScanInsts(insts, i + 1, n, (("call", (String(xaAirVOpArg1(args.0)), args.1)), callees))
         } else {
             return (nil, nil)
@@ -2592,7 +2587,7 @@ private func xaAirPtwScanBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ deadf: An
         let term = xaAirBlkTerm(blk)
         let top = (term == nil ? "" : String(xaAirTermOp(term)))
         let targs = (term == nil ? nil : xaAirTermArgs(term))
-        if (xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != nil {
+        if xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != nil {
             return (nil, nil)
         } else {
             let ir = xaAirPtwScanInsts(insts, 0, xaAirVNinsts(insts), callees)
@@ -2608,7 +2603,7 @@ private func xaAirPtwScanBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ deadf: An
             } else if (top == "tailcall" &&
                 pairp(targs) &&
                 xaAirVOpTag(targs.0) == "imm-sym" &&
-                !((xaAirVHasAttrP(xaAirTermAttrs(term), "wproof")) != nil)) {
+                !(xaAirVHasAttrP(xaAirTermAttrs(term), "wproof") != nil)) {
                 return xaAirPtwScanBlks(
                     blocks,
                     b + 1,
@@ -2627,7 +2622,7 @@ private func xaAirPtwScanBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ deadf: An
 private func xaAirPtwHasLoopP(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
     if b >= nb {
         return nil
-    } else if (xaAirVHasAttrP(xaAirBlkAttrs(blocks[b]), "loop-header")) != nil {
+    } else if xaAirVHasAttrP(xaAirBlkAttrs(blocks[b]), "loop-header") != nil {
         return true
     } else {
         return xaAirPtwHasLoopP(blocks, b + 1, nb)
@@ -2665,12 +2660,12 @@ private func xaAirPtwAnalyzeFn(_ fn: Any?, _ allNames: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = (vecp(blocks) ? Int64(blocks.count) : 0)
     let elig = (nb >= 2 &&
-        (xaAirVHasAttrP(attrs, "loop-opt")) != nil &&
-        !((xaAirVHasAttrP(attrs, "entry")) != nil) &&
-        !((xaAirVHasAttrP(attrs, "acr-preempt")) != nil) &&
-        !((xaAirVHasAttrP(attrs, "wproof-calls")) != nil) &&
-        !((xaAirVHasAttrP(attrs, "ffi-export")) != nil) &&
-        !(flen >= 5 && (stringEqAt(fname, flen - 5, "__pwf")) != nil) &&
+        xaAirVHasAttrP(attrs, "loop-opt") != nil &&
+        !(xaAirVHasAttrP(attrs, "entry") != nil) &&
+        !(xaAirVHasAttrP(attrs, "acr-preempt") != nil) &&
+        !(xaAirVHasAttrP(attrs, "wproof-calls") != nil) &&
+        !(xaAirVHasAttrP(attrs, "ffi-export") != nil) &&
+        !(flen >= 5 && stringEqAt(fname, flen - 5, "__pwf") != nil) &&
         !(allNames.index(forKey: fname + "__pwf") != nil) &&
         !(xaAirPtwHasPfxP(mapKeys(xaAirFnBlkidx(fn))) != nil) &&
         !(xaAirPtwHasPfxP(mapKeys(xaAirFnValtbl(fn))) != nil))
@@ -2706,9 +2701,9 @@ private func xaAirPtwAnalyzeFn(_ fn: Any?, _ allNames: Any?) -> Any? {
                         let plist = ({
                             if (sites == nil || p2 == nil) {
                                 return p1
-                            } else if (xaAirPtwLocalSitesOkP(rr.0, blocks, preds, deadf, sites, p1, sk)) != nil {
+                            } else if xaAirPtwLocalSitesOkP(rr.0, blocks, preds, deadf, sites, p1, sk) != nil {
                                 return p1
-                            } else if (xaAirPtwLocalSitesOkP(rr.0, blocks, preds, deadf, sites, p2, sk)) != nil {
+                            } else if xaAirPtwLocalSitesOkP(rr.0, blocks, preds, deadf, sites, p2, sk) != nil {
                                 return p2
                             } else {
                                 return vps
@@ -2820,7 +2815,7 @@ private func xaAirPtwPruneCallees(_ ks: Any?, _ cands: Any?, _ roFns: Any?, _ ex
     } else {
         let nm = ks.0
         let r = cands[nm]
-        if (r[3] != nil && (xaAirPtwCalleesInP(r[5], cands, roFns, extTc)) != nil) {
+        if (r[3] != nil && xaAirPtwCalleesInP(r[5], cands, roFns, extTc) != nil) {
             return xaAirPtwPruneCallees(ks.1, cands, roFns, extTc, chg)
         } else {
             return xaAirPtwPruneCallees(ks.1, cands.filter { $0.key != nm }, roFns, extTc, true)
@@ -2885,7 +2880,7 @@ private func xaAirPtwXferInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ st: Any?, 
             let cn = String(xaAirVOpArg1(args.0))
             let cr = cands[cn]
             if cr != nil {
-                if !((xaAirPtwCallArgsOkP(cr[1], args.1, st, cr[3])) != nil) {
+                if !(xaAirPtwCallArgsOkP(cr[1], args.1, st, cr[3]) != nil) {
                     return (nil, st)
                 } else {
                     let rk = retp[cn]
@@ -3148,12 +3143,12 @@ private func xaAirPtwVerifyFp(_ rpo: Any?, _ blocks: Any?, _ preds: Any?, _ dead
             nil,
             nil
         )
-        if !((nth(0, pr)) != nil) {
+        if !(nth(0, pr) != nil) {
             return (nil, nil)
         } else {
             let nex = nth(1, pr)
             if (prevExits != nil && nex == prevExits) {
-                if (xaAirPtwSitesOkP(sites, nex)) != nil {
+                if xaAirPtwSitesOkP(sites, nex) != nil {
                     return [true, nth(2, pr), nex]
                 } else {
                     return (nil, nil)
@@ -3241,7 +3236,7 @@ private func xaAirPtwGfpPair(_ cands: Any?, _ roFns: Any?, _ retp: Any?, _ round
         let p0 = xaAirPtwPruneCallees(mapKeys(cands), cands, roFns, extTc, nil)
         let c1 = p0.0
         let st = xaAirPtwGfpStep(mapKeys(c1), c1, roFns, retp, c1, retp, p0.1)
-        if (nth(2, st)) != nil {
+        if nth(2, st) != nil {
             return xaAirPtwGfpPair(nth(0, st), roFns, nth(1, st), rounds - 1)
         } else {
             return (nth(0, st), nth(1, st))
@@ -3275,7 +3270,7 @@ private func xaAirPtwSelectTwins(_ ks: Any?, _ cands: Any?, _ called: Any?, _ ac
         let blks = xaAirFnBlocks(fn)
         let worth = ((called.index(forKey: nm) != nil) ||
             pairp(r[5]) ||
-            (xaAirPtwHasLoopP(blks, 0, Int64(blks.count))) != nil)
+            xaAirPtwHasLoopP(blks, 0, Int64(blks.count)) != nil)
         return xaAirPtwSelectTwins(
             ks.1,
             cands,
@@ -3314,7 +3309,7 @@ private func xaAirPtwExpandColdFbip(_ blk: Any?, _ b: Any?, _ sk: Any?, _ bSt: A
     let insts = xaAirBlkInsts(blk)
     let term = xaAirBlkTerm(blk)
     let targs = (term == nil ? nil : xaAirTermArgs(term))
-    if !((xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")) != nil &&
+    if !(xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != nil &&
         xaAirBlkParams(blk) == nil &&
         xaAirVNinsts(insts) == 1 &&
         term != nil &&
@@ -3784,7 +3779,7 @@ private func xaAirPtwExpandColdU8w(_ blk: Any?, _ b: Any?, _ sk: Any?, _ bSt: An
     let term = xaAirBlkTerm(blk)
     let targs = (term == nil ? nil : xaAirTermArgs(term))
     if !(sk == "u8" &&
-        (xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")) != nil &&
+        xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != nil &&
         xaAirBlkParams(blk) == nil &&
         xaAirVNinsts(insts) == 1 &&
         term != nil &&
@@ -4174,7 +4169,7 @@ private func xaAirPtwElideLvWdisp(_ blocks: Any?, _ i: Any?, _ nb: Any?, _ nst: 
         return xaAirListToVec(reverse(acc))
     } else {
         let blk = blocks[i]
-        let bSt = ((xaAirVHasAttrP(xaAirBlkAttrs(blk), "lv-wdisp")) != nil ? nst[xaAirBlkName(blk)] : nil)
+        let bSt = (xaAirVHasAttrP(xaAirBlkAttrs(blk), "lv-wdisp") != nil ? nst[xaAirBlkName(blk)] : nil)
         let nblk = ({
             if bSt == nil {
                 return blk
@@ -4201,7 +4196,7 @@ private func xaAirPtwTagPlist(_ plist: Any?, _ rec: Any?, _ exits: Any?, _ kstr:
         let p = plist.0
         let pidx = p.0
         let pnm = p.1
-        if (xaAirPtwB0KindOkP(rec, pnm, exits)) != nil {
+        if xaAirPtwB0KindOkP(rec, pnm, exits) != nil {
             return xaAirPtwTagPlist(
                 plist.1,
                 rec,
@@ -4426,7 +4421,7 @@ func xaAirOptBwUleDomP(_ vr: Any?, _ k: Int64, _ b: Int64, _ cx: Any?, _ n: Int6
             let k2 = (xaListLen(ca) == 2 ? xaAirOptLoopImm(nth(0, ca)) : nil)
             return (numberp(k2) &&
                 k2 >= k &&
-                (xaAirOptLicmVarP(nth(1, ca))) != nil &&
+                xaAirOptLicmVarP(nth(1, ca)) != nil &&
                 xaAirOptBwCount(nth(1, ca), p, cx) == vr)
         }()) != nil) {
         return true
@@ -4472,7 +4467,7 @@ func xaAirPtwPostFnsData(_ fns: Any?, _ modData: Any?) -> Any? {
     let fns1b = xaAirOptLInlineRoLoopFns(fns1)
     let fns2 = xaAirIpaSvnmPromoteX64(fns1b)
     let roFns = xaAirPwfRoFns(fns2, [:])
-    return xaAirOptLInlineStraightMod(xaAirPtwPostFnsRo(fns2, roFns, nil))
+    return xaAirWproofLCheckPreIpa(xaAirOptLInlineStraightMod(xaAirPtwPostFnsRo(fns2, roFns, nil)), nil)
 }
 
 func xaAirPtwPostFnsRo(_ fns: Any?, _ roFns: Any?, _ acc: Any?) -> Any? {
@@ -4568,9 +4563,9 @@ private func xaBeX64SwFtProPureP(_ xs: Any?) -> Any? {
         if (ins == [18, 5] ||
             ins == [1, 5, 4] ||
             (op == 20 && numberp(nth(1, ins))) ||
-            (op == 18 && (xaBeX64SwCsRegP(nth(1, ins))) != nil) ||
+            (op == 18 && xaBeX64SwCsRegP(nth(1, ins)) != nil) ||
             (op == 12 && nth(1, ins) == 4) ||
-            (op == 3 && nth(1, ins) == 5 && nth(2, ins) < -8 && (xaBeX64SwCsRegP(nth(3, ins))) != nil) ||
+            (op == 3 && nth(1, ins) == 5 && nth(2, ins) < -8 && xaBeX64SwCsRegP(nth(3, ins)) != nil) ||
             (op == 142 && nth(1, ins) == 5 && nth(2, ins) < -8 && nth(3, ins) == 7)) {
             return xaBeX64SwFtProPureP(xs.1)
         } else {
@@ -4603,14 +4598,14 @@ private func xaBeX64SwFtInstOkP(_ ins: Any?) -> Any? {
 private func xaBeX64SwFtFlagsDeadP(_ xs: Any?, _ tails: Any?, _ depth: Any?) -> Any? {
     if (xs == nil || depth <= 0) {
         return nil
-    } else if (xaBeX64PeepFlagsDeadNextP(xs, nil, 16)) != nil {
+    } else if xaBeX64PeepFlagsDeadNextP(xs, nil, 16) != nil {
         return true
     } else {
         let ins = xs.0
         let op = ins.0
         if (op == 0 || op == 50 || op == 51 || op == 191) {
             return xaBeX64SwFtFlagsDeadP(xs.1, tails, depth)
-        } else if (op == 7 && (xaBeX64PeepLocalLblP(nth(1, ins))) != nil) {
+        } else if (op == 7 && xaBeX64PeepLocalLblP(nth(1, ins)) != nil) {
             let t2 = tails[nth(1, ins)]
             if t2 == nil {
                 return nil
@@ -4651,7 +4646,7 @@ private func xaBeX64SwFtSkipEpi(_ xs: Any?, _ nrest: Any?) -> Any? {
         xs.0.0 == 2 &&
         nth(2, xs.0) == 5 &&
         nth(3, xs.0) < 0 &&
-        (xaBeX64SwCsRegP(nth(1, xs.0))) != nil) {
+        xaBeX64SwCsRegP(nth(1, xs.0)) != nil) {
         return xaBeX64SwFtSkipEpi(xs.1, nrest + 1)
     } else if (xs.0 == [1, 4, 5] &&
         pairp(xs.1) &&
@@ -4684,7 +4679,7 @@ private func xaBeX64SwFtScan(_ xs: Any?, _ k: Any?, _ tails: Any?, _ pfxAcc: Any
         let ins = xs.0
         let r1 = xs.1
         let op = ins.0
-        if (op == 0 && (xaBeX64PeepLocalLblP(nth(1, ins))) != nil) {
+        if (op == 0 && xaBeX64PeepLocalLblP(nth(1, ins)) != nil) {
             return xaBeX64SwFtScan(
                 r1,
                 k,
@@ -4692,7 +4687,7 @@ private func xaBeX64SwFtScan(_ xs: Any?, _ k: Any?, _ tails: Any?, _ pfxAcc: Any
                 (ins, pfxAcc),
                 pfxLbls.merging([nth(1, ins): true]) { _, new in new }
             )
-        } else if (op == 5 && (xaBeX64PeepLocalLblP(nth(2, ins))) != nil) {
+        } else if (op == 5 && xaBeX64PeepLocalLblP(nth(2, ins)) != nil) {
             let tgt = nth(2, ins)
             let hasLbl = (pairp(r1) && r1.0.0 == 0)
             let e0 = (hasLbl != nil ? r1.1 : r1)
@@ -4702,11 +4697,11 @@ private func xaBeX64SwFtScan(_ xs: Any?, _ k: Any?, _ tails: Any?, _ pfxAcc: Any
             let ttail = tails[tgt]
             if (remAfterEpi != nil &&
                 ttail != nil &&
-                (xaBeX64SwFtFlagsDeadP(ttail, tails, 4)) != nil &&
-                (xaBeX64SwFtNoRefP((hasLbl != nil ? r1 : remAfterEpi), pfxLbls)) != nil &&
-                (xaBeX64SwFtBrsOutsideP(pfxAcc, tgt, pfxLbls)) != nil) {
+                xaBeX64SwFtFlagsDeadP(ttail, tails, 4) != nil &&
+                xaBeX64SwFtNoRefP((hasLbl != nil ? r1 : remAfterEpi), pfxLbls) != nil &&
+                xaBeX64SwFtBrsOutsideP(pfxAcc, tgt, pfxLbls) != nil) {
                 return [reverse(pfxAcc), nth(1, ins), tgt, (hasLbl != nil ? r1 : remAfterEpi), hasMv]
-            } else if (ttail != nil && (xaBeX64SwFtFlagsDeadP(ttail, tails, 4)) != nil) {
+            } else if (ttail != nil && xaBeX64SwFtFlagsDeadP(ttail, tails, 4) != nil) {
                 return xaBeX64SwFtScan(r1, k + 1, tails, (["ft-br", nth(1, ins), tgt], pfxAcc), pfxLbls)
             } else {
                 return nil

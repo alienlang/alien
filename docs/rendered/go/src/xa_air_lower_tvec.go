@@ -4270,7 +4270,9 @@ func xaAirWproofLEval(fi any, op any, fuel any) any {
 		return nil
 	} else if (ins == nil) {
 		return xaAirWproofLEvalParam(fi, r, fuel)
-	} else if (alEqual(o, "h.const") && alEq(xaAirVOpTag(alHead(args)), alSym("imm-i"))) {
+	} else if (alEqual(o, "h.const") &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("imm-i")) &&
+		alTruthy(xaAirLinOkP(xaAirVOpArg1(alHead(args))))) {
 		return alCons(xaAirVOpArg1(alHead(args)), nil)
 	} else if (stringp(cn) &&
 		(alEqual(cn, "rt_b_len") || alTruthy(xaAirH2lVsTlenRtP(cn))) &&
@@ -4360,7 +4362,10 @@ func xaAirWproofLEvalEds(fi any, eds any, j any, fuel any, acc any, first any) a
 			return nil
 		} else if (alTruthy(first) || alEqual(e, acc)) {
 			return xaAirWproofLEvalEds(fi, alTail(eds), j, fuel, e, nil)
-		} else if alTruthy(xaAirWproofRelEqP(xaAirLinSub(e, acc, 0), alCons(0, nil))) {
+		} else if alTruthy(func() any {
+			d := xaAirLinSub(e, acc, 0)
+			return (pairp(d) && (alHead(d) == 0) && (alTail(d) == nil))
+		}()) {
 			return xaAirWproofLEvalEds(fi, alTail(eds), j, fuel, acc, nil)
 		} else {
 			return nil
