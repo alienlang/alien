@@ -79,31 +79,47 @@
   ;; max-depth), never sibling list length.
   ;; ---------------------------------------------------------------------------
 
-  ;; Equality of two values.
+  ;; Explicit work item for O(1)-stack GraphQL value equality on Wasm32.
+  (data EqValW (EVPair (a GVal) (b GVal)) (EVList (a (list GVal)) (b (list GVal))) (EVArgs (a (list GArg)) (b (list GArg))))
+
+  ;; Self-tail-recursive value/argument equality over explicit worklist stk (O(1) Wasm32 stack).
+  (def- eq-val-work ((w EqValW) (stk (list EqValW))) -> bool
+    (match w
+      ((EVList a b)
+       (cond
+         ((null a) (and (null b) (or (null stk) (eq-val-work (car stk) (cdr stk)))))
+         ((null b) nil)
+         (t (let ((s1 (if (and (null (cdr a)) (null (cdr b))) stk (cons (EVList (cdr a) (cdr b)) stk))))
+              (eq-val-work (EVPair (car a) (car b)) s1)))))
+      ((EVArgs a b)
+       (cond
+         ((null a) (and (null b) (or (null stk) (eq-val-work (car stk) (cdr stk)))))
+         ((null b) nil)
+         ((not (equal (garg-name (car a)) (garg-name (car b)))) nil)
+         (t (let ((s1 (if (and (null (cdr a)) (null (cdr b))) stk (cons (EVArgs (cdr a) (cdr b)) stk))))
+              (eq-val-work (EVPair (garg-value (car a)) (garg-value (car b))) s1)))))
+      ((EVPair a b)
+       (match a
+         ((VList xs) (match b ((VList ys) (eq-val-work (EVList xs ys) stk)) (_ nil)))
+         ((VObj xs) (match b ((VObj ys) (eq-val-work (EVArgs xs ys) stk)) (_ nil)))
+         (_ (let ((ok (match a
+                        ((VVar x) (match b ((VVar y) (equal x y)) (_ nil)))
+                        ((VInt x) (match b ((VInt y) (equal x y)) (_ nil)))
+                        ((VFloat x) (match b ((VFloat y) (equal x y)) (_ nil)))
+                        ((VStr x bx) (match b ((VStr y by) (and (eq bx by) (equal x y))) (_ nil)))
+                        ((VBool x) (match b ((VBool y) (eq x y)) (_ nil)))
+                        ((VNull) (match b ((VNull) t) (_ nil)))
+                        ((VEnum x) (match b ((VEnum y) (equal x y)) (_ nil)))
+                        (_ nil))))
+              (and ok (or (null stk) (eq-val-work (car stk) (cdr stk))))))))))
+
+  ;; Equality of two values in O(1) call stack.
   (def- eq-val ((a GVal) (b GVal)) -> bool
-    (match a
-      ((VVar x) (match b ((VVar y) (equal x y)) (_ nil)))
-      ((VInt x) (match b ((VInt y) (equal x y)) (_ nil)))
-      ((VFloat x) (match b ((VFloat y) (equal x y)) (_ nil)))
-      ((VStr x bx) (match b ((VStr y by) (and (eq bx by) (equal x y))) (_ nil)))
-      ((VBool x) (match b ((VBool y) (eq x y)) (_ nil)))
-      ((VNull) (match b ((VNull) t) (_ nil)))
-      ((VEnum x) (match b ((VEnum y) (equal x y)) (_ nil)))
-      ((VList xs) (match b ((VList ys) (eq-vals xs ys)) (_ nil)))
-      ((VObj xs) (match b ((VObj ys) (eq-args xs ys)) (_ nil)))))
+    (eq-val-work (EVPair a b) nil))
 
-  ;; Pairwise equality of value lists.
-  (def- eq-vals ((a (list GVal)) (b (list GVal))) -> bool
-    (cond ((null a) (null b)) ((null b) nil) ((eq-val (car a) (car b)) (eq-vals (cdr a) (cdr b))) (t nil)))
-
-  ;; Pairwise equality of named items.
+  ;; Pairwise equality of named items in O(1) call stack.
   (def- eq-args ((a (list GArg)) (b (list GArg))) -> bool
-    (cond
-      ((null a) (null b))
-      ((null b) nil)
-      ((and (equal (garg-name (car a)) (garg-name (car b))) (eq-val (garg-value (car a)) (garg-value (car b))))
-       (eq-args (cdr a) (cdr b)))
-      (t nil)))
+    (eq-val-work (EVArgs a b) nil))
 
   ;; Pairwise equality of directive lists.
   (def- eq-dirs ((a (list GDir)) (b (list GDir))) -> bool
@@ -125,19 +141,38 @@
   (def- eq-default ((a (res/Option GVal)) (b (res/Option GVal))) -> bool
     (match a ((res/Some x) (match b ((res/Some y) (eq-val x y)) (_ nil))) ((res/None) (match b ((res/None) t) (_ nil)))))
 
-  ;; Equality of one selection.
-  (def- eq-sel ((a GSel) (b GSel)) -> bool
-    (match a
-      ((SField al n as ds ss)
-       (match b
-         ((SField bl m bs es ts) (and (equal al bl) (equal n m) (eq-args as bs) (eq-dirs ds es) (eq-sels ss ts)))
-         (_ nil)))
-      ((SSpread n ds) (match b ((SSpread m es) (and (equal n m) (eq-dirs ds es))) (_ nil)))
-      ((SInline on ds ss) (match b ((SInline om es ts) (and (equal on om) (eq-dirs ds es) (eq-sels ss ts))) (_ nil)))))
+  ;; Self-tail-recursive selection-set equality over explicit sibling stack (O(1) Wasm32 stack).
+  (def- eq-sels-work ((a (list GSel)) (b (list GSel)) (stk (list (pair (list GSel) (list GSel))))) -> bool
+    (cond
+      ((null a) (and (null b) (or (null stk) (eq-sels-work (car (car stk)) (cdr (car stk)) (cdr stk)))))
+      ((null b) nil)
+      (t
+       (let ((ra (cdr a)) (rb (cdr b)))
+         (match (car a)
+           ((SField al n as ds ss)
+            (match (car b)
+              ((SField bl m bs es ts)
+               (if (and (equal al bl) (equal n m) (eq-args as bs) (eq-dirs ds es))
+                 (if (and (null ss) (null ts))
+                   (eq-sels-work ra rb stk)
+                   (eq-sels-work ss ts (if (and (null ra) (null rb)) stk (cons (cons ra rb) stk))))
+                 nil))
+              (_ nil)))
+           ((SSpread n ds)
+            (match (car b)
+              ((SSpread m es) (if (and (equal n m) (eq-dirs ds es)) (eq-sels-work ra rb stk) nil))
+              (_ nil)))
+           ((SInline on ds ss)
+            (match (car b)
+              ((SInline om es ts)
+               (if (and (equal on om) (eq-dirs ds es))
+                 (eq-sels-work ss ts (if (and (null ra) (null rb)) stk (cons (cons ra rb) stk)))
+                 nil))
+              (_ nil))))))))
 
-  ;; Pairwise equality of selections.
+  ;; Pairwise equality of selections in O(1) call stack.
   (def- eq-sels ((a (list GSel)) (b (list GSel))) -> bool
-    (cond ((null a) (null b)) ((null b) nil) ((eq-sel (car a) (car b)) (eq-sels (cdr a) (cdr b))) (t nil)))
+    (eq-sels-work a b nil))
 
   ;; Pairwise equality of variable definitions.
   (def- eq-vardefs ((a (list GVarDef)) (b (list GVarDef))) -> bool
