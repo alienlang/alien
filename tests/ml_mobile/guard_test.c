@@ -257,37 +257,55 @@ static void check_zero_len(const ampk_tier *t) {
     t->dot_q8_0_l1_mt((const uint8_t *)guard, (const uint8_t *)guard, ap, 0, 2, (float *)guard);
     t->dot_q8_0_l1_mt(0, 0, 0, 0, 2, 0);
     t->dot_q8_0_l1_mt((const uint8_t *)guard, (const uint8_t *)guard, (const uint8_t *const *)guard, 2, 0, o8);
+    for (int i = 0; i < 8; i++) {
+        if (ampk_f32_bits(o8[i]) != 0u) fail("l1_mt nb=0", (size_t)i);
+        o8[i] = 1.0f;
+    }
     t->dot_q4_0_l1_mt((const uint8_t *)guard, (const uint8_t *)guard, ap, 0, 2, (float *)guard);
     t->dot_q4_0_l1_mt(0, 0, 0, 0, 2, 0);
     t->dot_q4_0_l1_mt((const uint8_t *)guard, (const uint8_t *)guard, (const uint8_t *const *)guard, 2, 0, o4 + 8);
+    for (int i = 0; i < 8; i++) {
+        if (ampk_f32_bits(o4[8 + i]) != 0u) fail("l1q4_mt nb=0", (size_t)i);
+        o4[8 + i] = 1.0f;
+    }
     t->dot_q4_k_mt((const uint8_t *)guard, 16, (const uint8_t *)guard, 128, ap, 0, 2, (float *)guard);
     t->dot_q4_k_mt(0, 16, 0, 128, 0, 2, 0, o4);
     t->dot_q6_k_mt((const uint8_t *)guard, 18, (const uint8_t *)guard, 192, ap, 0, 2, (float *)guard);
     t->dot_q6_k_mt(0, 18, 0, 192, 0, 2, 0, o4 + 2);
+    for (int i = 0; i < 4; i++) {
+        if (ampk_f32_bits(o4[i]) != 0u) fail("qk_mt nb=0", (size_t)i);
+        o4[i] = 1.0f;
+    }
     if (t->dot_q4_k_4r) {
         t->dot_q4_k_4r((const uint8_t *)guard, 16, 32, (const uint8_t *)guard, 128, 256, 0, ap, 8, 2, (float *)guard);
         t->dot_q4_k_4r((const uint8_t *)guard, 16, 32, (const uint8_t *)guard, 128, 256, 2, ap, 0, 2, (float *)guard);
-        t->dot_q4_k_4r(0, 16, 32, 0, 128, 256, 2, 0, 2, 0, o4 + 16);
-        for (int i = 0; i < 16; i++) if (ampk_f32_bits(o4[16 + i]) != 0u) fail("q4k_4r nb=0", (size_t)i);
+        for (int i = 0; i < 16; i++) o4[i] = 1.0f;
+        t->dot_q4_k_4r(0, 16, 32, 0, 128, 256, 2, 0, 2, 0, o4);
+        for (int i = 0; i < 16; i++) {
+            if (ampk_f32_bits(o4[i]) != 0u) fail("q4k_4r nb=0", (size_t)i);
+            o4[i] = 1.0f;
+        }
     }
     if (t->dot_q6_k_4r) {
         t->dot_q6_k_4r((const uint8_t *)guard, 18, 36, (const uint8_t *)guard, 192, 384, 0, ap, 8, 2, (float *)guard);
         t->dot_q6_k_4r((const uint8_t *)guard, 18, 36, (const uint8_t *)guard, 192, 384, 2, ap, 0, 2, (float *)guard);
-        t->dot_q6_k_4r(0, 18, 36, 0, 192, 384, 2, 0, 2, 0, o4 + 24);
-        for (int i = 0; i < 16; i++) if (ampk_f32_bits(o4[24 + i]) != 0u) fail("q6k_4r nb=0", (size_t)i);
+        for (int i = 0; i < 16; i++) o4[i] = 1.0f;
+        t->dot_q6_k_4r(0, 18, 36, 0, 192, 384, 2, 0, 2, 0, o4);
+        for (int i = 0; i < 16; i++) {
+            if (ampk_f32_bits(o4[i]) != 0u) fail("q6k_4r nb=0", (size_t)i);
+            o4[i] = 1.0f;
+        }
     }
     if (t->dot_q8_0_l2_rg) {
         t->dot_q8_0_l2_rg((const uint8_t *)guard, (const uint8_t *)guard, 512, 32, 0, ap, 4, 2, (float *)guard);
         t->dot_q8_0_l2_rg((const uint8_t *)guard, (const uint8_t *)guard, 512, 32, 2, ap, 0, 2, (float *)guard);
+        for (int i = 0; i < 64; i++) o8[i] = 1.0f;
         t->dot_q8_0_l2_rg(0, 0, 512, 32, 2, 0, 4, 0, o8);
-        for (int i = 0; i < 64; i++) if (ampk_f32_bits(o8[i]) != 0u) fail("q8_l2_rg nb=0", (size_t)i);
+        for (int i = 0; i < 64; i++) {
+            if (ampk_f32_bits(o8[i]) != 0u) fail("q8_l2_rg nb=0", (size_t)i);
+            o8[i] = 1.0f;
+        }
     }
-    for (int i = 0; i < 8; i++) {
-        if (ampk_f32_bits(o8[i]) != 0u) fail("l1_mt nb=0", (size_t)i);
-        if (ampk_f32_bits(o4[8 + i]) != 0u) fail("l1q4_mt nb=0", (size_t)i);
-    }
-    for (int i = 0; i < 4; i++) if (ampk_f32_bits(o4[i]) != 0u) fail("qk_mt nb=0", (size_t)i);
-    for (int i = 0; i < 16; i++) { o8[i] = 1.0f; o4[i] = 1.0f; }
     t->dot_q8_0_l2((const uint8_t *)guard, (const uint8_t *)guard, ap, 0, 2, (float *)guard);
     t->dot_q4_0_l2((const uint8_t *)guard, (const uint8_t *)guard, ap, 0, 2, (float *)guard);
     t->dot_q8_0_l2(0, 0, 0, 0, 2, 0);
@@ -344,7 +362,7 @@ static void check_rg_q8(const ampk_tier *t) {
         }
         for (int mi = 0; mi < 3; mi++) {
             size_t m = ms[mi];
-            if (m != 4u && n_rg > 2u) continue;
+            if (m != 4u && n_rg != 1u && n_rg != 9u) continue;
             float *got = hx_guarded(n_rg * m * 8u * sizeof(float));
             float *want = hx_guarded(m * 8u * sizeof(float));
             t->dot_q8_0_l2_rg(wq, ws, q_rg, s_rg, n_rg, ap, m, nb, got);
@@ -401,7 +419,12 @@ static void check_rg_qk(const ampk_tier *t) {
         uint8_t *ab[9];
         const uint8_t *ap[9];
         for (size_t tk = 0u; tk < 9u; tk++) {
-            ab[tk] = hx_guarded(nb * AMPK_A8_256_BYTES);
+            /* Odd-align even tokens (incl. tk=0 for m=1 decode) so ab[tk] is genuinely odd-addressed
+             * (hx_guarded(bytes) returns guard_page - bytes; odd skew yields guard_page - (828+1) == 3 mod 4),
+             * while odd tokens sit flush against the trailing guard page. */
+            size_t skew = (tk + 1u) & 1u;
+            ab[tk] = hx_guarded(nb * AMPK_A8_256_BYTES + skew);
+            if (((uintptr_t)ab[tk] & 1u) != skew) fail("a8_256 alignment skew", tk);
             ap[tk] = ab[tk];
             fill_bytes(ab[tk], nb * AMPK_A8_256_BYTES, 73u + (uint32_t)tk * 19u);
             for (size_t s = 0u; s < nb; s++) {

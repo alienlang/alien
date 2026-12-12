@@ -1,5 +1,5 @@
-/* AMPK I8MM tier: ARMv8.2-A register-resident packed-A smmla GEMM (8x4 Q8_0 across 8 row-groups,
- * 4x8 Q4_K & Q6_K across 4 row-groups) + zero-waste sdot 8x1 Q8_0 decode (docs/ALIEN-ML-MOBILE-DESIGN.md,
+/* AMPK I8MM tier: ARMv8.2-A register-resident packed-A smmla GEMM (8x4 Q8_0 across up to 16 row-groups,
+ * 4x8 Q4_K & Q6_K across up to 16 row-groups) + zero-waste sdot 8x1 Q8_0 decode (docs/ALIEN-ML-MOBILE-DESIGN.md,
  * Sections 4.3, 7.1, 8.1 and 8.2). Built with -march=armv8.2-a+dotprod+i8mm; dispatch selects it only
  * when the CPU reports BOTH DotProd and I8MM. */
 #include "ampk_kernels.h"
@@ -92,47 +92,12 @@ static void i8mm_q8_rg_pack_a(const uint8_t *const a_ptrs[4], size_t b0, size_t 
     }
 }
 
-static void i8mm_dot_q8_0_l2_rg_core(const uint8_t *wq, const uint8_t *ws,
-                                     size_t q_rg_bytes, size_t s_rg_bytes, size_t n_rg,
-                                     const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out);
-
-#if defined(__clang__)
-__attribute__((noinline, minsize))
-#else
-__attribute__((noinline))
-#endif
-static void i8mm_dot_q8_0_l2_single(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
-                                    size_t m, size_t nb, float *out) {
-    if (m == 0u) return;
-    if (nb == 0u) {
-        for (size_t i = 0u; i < m * 8u; i++) out[i] = 0.0f;
-        return;
-    }
-    size_t t0 = 0u;
-    for (; t0 + 4u <= m; t0 += 4u) {
-        i8mm_dot_q8_0_l2_rg_core(wq, ws, 0u, 0u, 1u, a_ptrs + t0, 4u, nb, out + t0 * 8u);
-    }
-    if (t0 < m) ampk_dot_q8_0_l2_a8_32_dotprod(wq, ws, a_ptrs + t0, m - t0, nb, out + t0 * 8u);
-}
-
-/* Static register-resident batched Layout-2 Q8_0 core shared by both global Q8_0 I8MM entry points
- * (direct local bl so decoded-ISA reachability sees smmla with zero unresolved ELF CALL26 relocations). */
+/* Static register-resident batched Layout-2 Q8_0 core (requires m == 4, 1 <= n_rg <= max_rg, nb > 0;
+ * acyclic leaf with direct local bl so decoded-ISA reachability sees smmla and stack <= 8192 B). */
 __attribute__((noinline))
 static void i8mm_dot_q8_0_l2_rg_core(const uint8_t *wq, const uint8_t *ws,
                                      size_t q_rg_bytes, size_t s_rg_bytes, size_t n_rg,
-                                     const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out) {
-    if (n_rg == 0u || m == 0u) return;
-    if (nb == 0u) {
-        for (size_t i = 0u; i < n_rg * m * 8u; i++) out[i] = 0.0f;
-        return;
-    }
-    size_t max_rg = (nb <= 32u) ? 16u : 8u;
-    if (m != 4u || n_rg > max_rg) {
-        for (size_t rg = 0u; rg < n_rg; rg++) {
-            i8mm_dot_q8_0_l2_single(wq + rg * q_rg_bytes, ws + rg * s_rg_bytes, a_ptrs, m, nb, out + rg * m * 8u);
-        }
-        return;
-    }
+                                     const uint8_t *const *a_ptrs, size_t nb, float *out) {
     int8_t ap[32][128];
     float da[32][4];
     float acc[8][2][4][8];
@@ -221,12 +186,43 @@ static void i8mm_dot_q8_0_l2_rg_core(const uint8_t *wq, const uint8_t *ws,
 }
 
 #if defined(__clang__)
+__attribute__((noinline, minsize))
+#else
+__attribute__((noinline))
+#endif
+static void i8mm_dot_q8_0_l2_single(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                    size_t m, size_t nb, float *out) {
+    if (m == 0u) return;
+    if (nb == 0u) {
+        for (size_t i = 0u; i < m * 8u; i++) out[i] = 0.0f;
+        return;
+    }
+    size_t t0 = 0u;
+    for (; t0 + 4u <= m; t0 += 4u) {
+        i8mm_dot_q8_0_l2_rg_core(wq, ws, 0u, 0u, 1u, a_ptrs + t0, nb, out + t0 * 8u);
+    }
+    if (t0 < m) ampk_dot_q8_0_l2_a8_32_dotprod(wq, ws, a_ptrs + t0, m - t0, nb, out + t0 * 8u);
+}
+
+#if defined(__clang__)
 __attribute__((minsize))
 #endif
 void ampk_dot_q8_0_l2_rg_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws,
                                     size_t q_rg_bytes, size_t s_rg_bytes, size_t n_rg,
                                     const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out) {
-    i8mm_dot_q8_0_l2_rg_core(wq, ws, q_rg_bytes, s_rg_bytes, n_rg, a_ptrs, m, nb, out);
+    if (n_rg == 0u || m == 0u) return;
+    if (nb == 0u) {
+        for (size_t i = 0u; i < n_rg * m * 8u; i++) out[i] = 0.0f;
+        return;
+    }
+    size_t max_rg = (nb <= 32u) ? 16u : 8u;
+    if (m == 4u && n_rg <= max_rg) {
+        i8mm_dot_q8_0_l2_rg_core(wq, ws, q_rg_bytes, s_rg_bytes, n_rg, a_ptrs, nb, out);
+        return;
+    }
+    for (size_t rg = 0u; rg < n_rg; rg++) {
+        i8mm_dot_q8_0_l2_single(wq + rg * q_rg_bytes, ws + rg * s_rg_bytes, a_ptrs, m, nb, out + rg * m * 8u);
+    }
 }
 
 #if defined(__clang__)
@@ -388,7 +384,7 @@ static void i8mm_pack_a8_256_8t(const uint8_t *const a_ptrs[8], size_t ao, const
 __attribute__((noinline))
 static float32x4_t i8mm_q4k_term(int16x8_t vm0, int16x8_t vm1, int16x8_t vm2, int16x8_t vm3,
                                  float32x4_t vdw, float32x4_t vdm, int32x4_t vss, const uint8_t *ab, float da) {
-    int16x8_t bs = vld1q_s16((const int16_t *)(ab + 4u));
+    int16x8_t bs = vreinterpretq_s16_u8(vld1q_u8(ab + 4u));
     int32x4_t vsm = i8mm_hsum4(vmlal_s16(vmull_s16(vget_low_s16(vm0), vget_low_s16(bs)), vget_high_s16(vm0), vget_high_s16(bs)),
                                vmlal_s16(vmull_s16(vget_low_s16(vm1), vget_low_s16(bs)), vget_high_s16(vm1), vget_high_s16(bs)),
                                vmlal_s16(vmull_s16(vget_low_s16(vm2), vget_low_s16(bs)), vget_high_s16(vm2), vget_high_s16(bs)),
@@ -412,26 +408,17 @@ static void i8mm_qk_eo_store(float eo[][2][8][4], size_t n_rg, float *out) {
     }
 }
 
-/* Register-resident batched 4-row x 8-token Q4_K I8MM GEMM over pre-packed A8_256 (n_rg <= 16,
- * <= 6.3 KiB stack, 256 smmla/superblock with 0 spills and 0 activation vzip inside rg loop, 0-ULP). */
-void ampk_dot_q4_k_4r_a8_256_i8mm(const uint8_t *hdr, size_t h_stride, size_t h_row_stride,
+/* Register-resident batched 4-row x 8-token Q4_K I8MM core (requires m == 8, 1 <= n_rg <= 16, nb > 0). */
+__attribute__((noinline))
+static void i8mm_dot_q4_k_4r_core(const uint8_t *hdr, size_t h_stride, size_t h_row_stride,
                                   const uint8_t *qs, size_t q_stride, size_t q_row_stride, size_t n_rg,
-                                  const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out) {
-    if (n_rg == 0u || m == 0u) return;
-    if (nb == 0u) {
-        for (size_t i = 0u; i < n_rg * m * 4u; i++) out[i] = 0.0f;
-        return;
-    }
-    if (m != 8u || n_rg > 16u) {
-        ampk_dot_q4_k_4r_a8_256_dotprod(hdr, h_stride, h_row_stride, qs, q_stride, q_row_stride, n_rg, a_ptrs, m, nb, out);
-        return;
-    }
+                                  const uint8_t *const *a_ptrs, size_t nb, float *out) {
     const uint8x16_t low_mask = vdupq_n_u8(0x0Fu);
     const int32x4_t z = vdupq_n_s32(0);
     int8_t ap[16][128];
     float da[8];
     float eo[16][2][8][4];
-    AMPK_MEMSET(eo, 0, n_rg * sizeof(eo[0]));
+    float32x4_t zf = vdupq_n_f32(0.0f);
     for (size_t s = 0u; s < nb; s++) {
         const uint8_t *abs[8];
         i8mm_pack_a8_256_8t(a_ptrs, s * AMPK_A8_256_BYTES, abs, ap, da, NULL);
@@ -494,34 +481,45 @@ void ampk_dot_q4_k_4r_a8_256_i8mm(const uint8_t *hdr, size_t h_stride, size_t h_
 #endif
             for (unsigned tk = 0u; tk < 8u; tk++) {
                 float32x4_t vt = i8mm_q4k_term(vm0, vm1, vm2, vm3, vdw, vdm, vss_a[tk], abs[tk], da[tk]);
-                vst1q_f32(dst_b[tk], vaddq_f32(vld1q_f32(dst_b[tk]), vt));
+                if (s == 0u) {
+                    vst1q_f32(dst_b[tk], vaddq_f32(zf, vt));
+                    vst1q_f32(eo[rg][1][tk], zf);
+                } else {
+                    vst1q_f32(dst_b[tk], vaddq_f32(vld1q_f32(dst_b[tk]), vt));
+                }
             }
         }
     }
     i8mm_qk_eo_store(eo, n_rg, out);
 }
 
-/* Register-resident batched 4-row x 8-token Q6_K I8MM GEMM over pre-packed A8_256 + shared bsum16
- * (n_rg <= 16, <= 6.8 KiB stack, 1x ql/qh load, 0 vsubq_s8, 0 vzip on A inside rg loop, 0-ULP). */
-void ampk_dot_q6_k_4r_a8_256_i8mm(const uint8_t *hdr, size_t h_stride, size_t h_row_stride,
+#if defined(__clang__)
+__attribute__((minsize))
+#endif
+void ampk_dot_q4_k_4r_a8_256_i8mm(const uint8_t *hdr, size_t h_stride, size_t h_row_stride,
                                   const uint8_t *qs, size_t q_stride, size_t q_row_stride, size_t n_rg,
                                   const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out) {
     if (n_rg == 0u || m == 0u) return;
-    if (nb == 0u) {
-        for (size_t i = 0u; i < n_rg * m * 4u; i++) out[i] = 0.0f;
+    if (nb == 0u) { for (size_t i = 0u; i < n_rg * m * 4u; i++) out[i] = 0.0f; return; }
+    if (m == 8u && n_rg <= 16u) {
+        i8mm_dot_q4_k_4r_core(hdr, h_stride, h_row_stride, qs, q_stride, q_row_stride, n_rg, a_ptrs, nb, out);
         return;
     }
-    if (m != 8u || n_rg > 16u) {
-        ampk_dot_q6_k_4r_a8_256_dotprod(hdr, h_stride, h_row_stride, qs, q_stride, q_row_stride, n_rg, a_ptrs, m, nb, out);
-        return;
-    }
+    ampk_dot_q4_k_4r_a8_256_dotprod(hdr, h_stride, h_row_stride, qs, q_stride, q_row_stride, n_rg, a_ptrs, m, nb, out);
+}
+
+/* Register-resident batched 4-row x 8-token Q6_K I8MM core (requires m == 8, 1 <= n_rg <= 16, nb > 0). */
+__attribute__((noinline))
+static void i8mm_dot_q6_k_4r_core(const uint8_t *hdr, size_t h_stride, size_t h_row_stride,
+                                  const uint8_t *qs, size_t q_stride, size_t q_row_stride, size_t n_rg,
+                                  const uint8_t *const *a_ptrs, size_t nb, float *out) {
     const uint8x16_t m0f = vdupq_n_u8(0x0Fu), m03 = vdupq_n_u8(0x03u);
     const int32x4_t z = vdupq_n_s32(0);
     int8_t ap[16][128];
     int32_t b32[16][8];
     float da[8];
     float eo[16][2][8][4];
-    AMPK_MEMSET(eo, 0, n_rg * sizeof(eo[0]));
+    float32x4_t zf = vdupq_n_f32(0.0f);
     for (size_t s = 0u; s < nb; s++) {
         i8mm_pack_a8_256_8t(a_ptrs, s * AMPK_A8_256_BYTES, NULL, ap, da, b32);
         for (size_t rg = 0u; rg < n_rg; rg++) {
@@ -578,11 +576,31 @@ void ampk_dot_q6_k_4r_a8_256_i8mm(const uint8_t *hdr, size_t h_stride, size_t h_
 #endif
             for (unsigned tk = 0u; tk < 8u; tk++) {
                 float32x4_t vt = vmulq_f32(vcvtq_f32_s32(vs_a[tk]), vmulq_n_f32(vdw, da[tk]));
-                vst1q_f32(dst_b[tk], vaddq_f32(vld1q_f32(dst_b[tk]), vt));
+                if (s == 0u) {
+                    vst1q_f32(dst_b[tk], vaddq_f32(zf, vt));
+                    vst1q_f32(eo[rg][1][tk], zf);
+                } else {
+                    vst1q_f32(dst_b[tk], vaddq_f32(vld1q_f32(dst_b[tk]), vt));
+                }
             }
         }
     }
     i8mm_qk_eo_store(eo, n_rg, out);
+}
+
+#if defined(__clang__)
+__attribute__((minsize))
+#endif
+void ampk_dot_q6_k_4r_a8_256_i8mm(const uint8_t *hdr, size_t h_stride, size_t h_row_stride,
+                                  const uint8_t *qs, size_t q_stride, size_t q_row_stride, size_t n_rg,
+                                  const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out) {
+    if (n_rg == 0u || m == 0u) return;
+    if (nb == 0u) { for (size_t i = 0u; i < n_rg * m * 4u; i++) out[i] = 0.0f; return; }
+    if (m == 8u && n_rg <= 16u) {
+        i8mm_dot_q6_k_4r_core(hdr, h_stride, h_row_stride, qs, q_stride, q_row_stride, n_rg, a_ptrs, nb, out);
+        return;
+    }
+    ampk_dot_q6_k_4r_a8_256_dotprod(hdr, h_stride, h_row_stride, qs, q_stride, q_row_stride, n_rg, a_ptrs, m, nb, out);
 }
 
 const ampk_tier ampk_tier_i8mm = {
