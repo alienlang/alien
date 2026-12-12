@@ -285,13 +285,13 @@
            (scan-inline-go s lo (skip-template-nested lo (if (fx>= gt n) n (fx+ gt 1)) n 1) n cap cnt di si first sb)))
         ((and (fx<= (fx+ lt 5) n) (equal (sub lo lt (fx+ lt 4)) "<img") (tag-end-byte? (byte lo (fx+ lt 4))))
          (let* ((gt (find-gt s (fx+ lt 4) n 0))
-                (src (extract-img-src s lo (fx+ lt 4) gt))
+                (src (if (fx< gt n) (extract-img-src s lo (fx+ lt 4) gt) ""))
                 (ls (bytes-ascii-downcase src))
-                (is-di (and (fx>= (len ls) 11) (fx<= (len src) 262144) (equal (sub ls 0 11) "data:image/"))))
+                (is-di (and (fx< gt n) (fx>= (len ls) 11) (fx<= (len src) 262144) (equal (sub ls 0 11) "data:image/"))))
            (if is-di
              (scan-inline-go s lo (fx+ gt 1) n cap (fx+ cnt 1) (fx+ di 1) si nil
                (push-item! sb first (cat "idata:" (lim/lim-i64->str di)) "data" src))
-             (scan-inline-go s lo (fx+ gt 1) n cap cnt di si first sb))))
+             (scan-inline-go s lo (if (fx>= gt n) n (fx+ gt 1)) n cap cnt di si first sb))))
         ((and (fx<= (fx+ lt 5) n) (equal (sub lo lt (fx+ lt 4)) "<svg") (tag-end-byte? (byte lo (fx+ lt 4))))
          (let* ((gt (find-gt lo (fx+ lt 4) n 0))
                 (sc? (and (fx> gt lt) (fx< gt n) (fx= (byte lo (fx- gt 1)) 47)))
