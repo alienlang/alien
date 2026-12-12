@@ -1,146 +1,402 @@
 {
-  "schema": 1,
-  "suite": "search",
-  "timing_method": "interleaved pinned rounds (5 rounds BM25, 3 rounds HNSW)",
+  "c_sanitizer": "CLEAN (hnsw_c, exit 0)",
   "cpu": "AMD EPYC-Genoa Processor",
   "cpu_pin_1c": "80",
   "cpu_pin_8c": "80-87",
-  "baselines": {
-    "alien_bm25": "-O2 --strict-types",
-    "alien_hnsw": "-O1 --strict-types (note: -O2 hits pre-existing compiler wproof bug on hnsw_build/assign-levels)",
-    "c": "gcc 15.2.1 -O3 -march=native (+ libsqlite3 FTS5)",
-    "rust": "rustc 1.100.1 -C opt-level=3 -C target-cpu=native",
-    "go": "go 1.27.3",
-    "python": "python 3.14 + numpy 2.5.5"
+  "load_after": "10.86 13.48 14.96 25/27340 412026",
+  "load_before": "13.09 15.11 15.70 9/27339 382861",
+  "rounds": 5,
+  "schema": 1,
+  "suite": "search",
+  "timing_method": "interleaved pinned rounds via taskset",
+  "tool_versions": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+    "numpy": "2.5.5",
+    "python": "Python 3.14.10",
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)"
   },
   "workloads": [
     {
-      "workload": "bm25",
+      "arms": [
+        {
+          "arm": "Alien -O2 (bm25)",
+          "build_ms_median": 180.01,
+          "build_ms_samples": [
+            177.32,
+            183.04,
+            180.01,
+            178.22,
+            183.58
+          ],
+          "checksum": "836208103045966322",
+          "hits": 10000,
+          "qps_median": 20123.6,
+          "qps_samples": [
+            20376.4,
+            20123.6,
+            20287.8,
+            20017.0,
+            19724.9
+          ],
+          "query_ms_median": 49.69,
+          "query_ms_samples": [
+            49.08,
+            49.69,
+            49.29,
+            49.96,
+            50.7
+          ],
+          "runs": 5
+        },
+        {
+          "arm": "C SQLite3 FTS5",
+          "build_ms_median": 304.32,
+          "build_ms_samples": [
+            302.21,
+            303.62,
+            315.26,
+            304.32,
+            308.88
+          ],
+          "checksum": "1042237114799798608",
+          "hits": 10000,
+          "qps_median": 216.9,
+          "qps_samples": [
+            212.4,
+            222.7,
+            212.4,
+            219.4,
+            216.9
+          ],
+          "query_ms_median": 4609.57,
+          "query_ms_samples": [
+            4708.0,
+            4490.6,
+            4707.04,
+            4557.62,
+            4609.57
+          ],
+          "runs": 5
+        },
+        {
+          "arm": "Rust -O3 (BMW)",
+          "build_ms_median": 110.87,
+          "build_ms_samples": [
+            108.79,
+            112.3,
+            110.87,
+            132.95,
+            110.25
+          ],
+          "checksum": "836208103045966322",
+          "hits": 10000,
+          "qps_median": 15711.6,
+          "qps_samples": [
+            15839.9,
+            15662.5,
+            15763.3,
+            14232.8,
+            15711.6
+          ],
+          "query_ms_median": 63.65,
+          "query_ms_samples": [
+            63.13,
+            63.85,
+            63.44,
+            70.26,
+            63.65
+          ],
+          "runs": 5
+        },
+        {
+          "arm": "Go (BMW)",
+          "build_ms_median": 119.74,
+          "build_ms_samples": [
+            116.59,
+            116.53,
+            120.36,
+            131.58,
+            119.74
+          ],
+          "checksum": "836208103045966322",
+          "hits": 10000,
+          "qps_median": 11083.2,
+          "qps_samples": [
+            11071.3,
+            11110.8,
+            11267.5,
+            10615.9,
+            11083.2
+          ],
+          "query_ms_median": 90.23,
+          "query_ms_samples": [
+            90.32,
+            90.0,
+            88.75,
+            94.2,
+            90.23
+          ],
+          "runs": 5
+        },
+        {
+          "arm": "Python (pure)",
+          "build_ms_median": 502.77,
+          "build_ms_samples": [
+            496.02,
+            502.77,
+            491.48,
+            598.24,
+            522.52
+          ],
+          "checksum": "836208103045966322",
+          "hits": 10000,
+          "qps_median": 363.0,
+          "qps_samples": [
+            363.0,
+            368.5,
+            290.6,
+            345.5,
+            369.8
+          ],
+          "query_ms_median": 2755.06,
+          "query_ms_samples": [
+            2755.06,
+            2713.98,
+            3440.86,
+            2894.15,
+            2703.91
+          ],
+          "runs": 5
+        }
+      ],
       "docs": 50000,
       "queries": 1000,
       "top_k": 10,
-      "arms": [
-        {
-          "arm": "alien_bm25",
-          "runs": 5,
-          "build_ms_median": 177.35,
-          "query_ms_median": 49.76,
-          "qps_median": 20098.1,
-          "checksum": "836208103045966322",
-          "hits": 10000
-        },
-        {
-          "arm": "rust_bm25",
-          "runs": 5,
-          "build_ms_median": 109.19,
-          "query_ms_median": 65.18,
-          "qps_median": 15341.0,
-          "checksum": "836208103045966322",
-          "hits": 10000
-        },
-        {
-          "arm": "go_bm25",
-          "runs": 5,
-          "build_ms_median": 118.0,
-          "query_ms_median": 90.49,
-          "qps_median": 11051.2,
-          "checksum": "836208103045966322",
-          "hits": 10000
-        },
-        {
-          "arm": "c_sqlite_fts5",
-          "runs": 5,
-          "build_ms_median": 305.63,
-          "query_ms_median": 4502.89,
-          "qps_median": 222.1,
-          "checksum": "1042237114799798608",
-          "hits": 10000
-        },
-        {
-          "arm": "python_bm25",
-          "runs": 5,
-          "build_ms_median": 547.43,
-          "query_ms_median": 2816.47,
-          "qps_median": 355.1,
-          "checksum": "836208103045966322",
-          "hits": 10000
-        }
-      ]
+      "workload": "bm25"
     },
     {
-      "workload": "hnsw",
-      "vectors": 20000,
-      "dim": 128,
       "M": 16,
+      "arms": [
+        {
+          "arm": "Alien -O2 (1-core)",
+          "build_ms_median": 4072.38,
+          "build_ms_samples": [
+            4459.52,
+            3934.88,
+            4072.38,
+            4003.21,
+            4167.37
+          ],
+          "checksum": "369584682147887443",
+          "qps_median": 8479.2,
+          "qps_samples": [
+            7094.4,
+            8757.4,
+            8559.9,
+            8479.2,
+            7714.7
+          ],
+          "query_ms_median": 117.94,
+          "query_ms_samples": [
+            140.96,
+            114.19,
+            116.82,
+            117.94,
+            129.62
+          ],
+          "recall10": 0.9792,
+          "runs": 5
+        },
+        {
+          "arm": "Alien -O2 (8-core pmap-vec)",
+          "build_ms_median": 4081.42,
+          "build_ms_samples": [
+            4496.43,
+            3917.08,
+            3962.71,
+            4437.88,
+            4081.42
+          ],
+          "checksum": "369584682147887443",
+          "qps_median": 46314.0,
+          "qps_samples": [
+            33008.3,
+            46844.5,
+            46617.0,
+            46246.7,
+            46314.0
+          ],
+          "query_ms_median": 21.59,
+          "query_ms_samples": [
+            30.3,
+            21.35,
+            21.45,
+            21.62,
+            21.59
+          ],
+          "recall10": 0.9792,
+          "runs": 5
+        },
+        {
+          "arm": "C -O3 HNSW",
+          "build_ms_median": 6888.37,
+          "build_ms_samples": [
+            6868.17,
+            6888.37,
+            6825.43,
+            7020.88,
+            6977.62
+          ],
+          "checksum": "369584682147887443",
+          "qps_median": 6790.8,
+          "qps_samples": [
+            6771.1,
+            6759.0,
+            7086.5,
+            6790.8,
+            6992.9
+          ],
+          "query_ms_median": 147.26,
+          "query_ms_samples": [
+            147.69,
+            147.95,
+            141.11,
+            147.26,
+            143.0
+          ],
+          "recall10": 0.9792,
+          "runs": 5
+        },
+        {
+          "arm": "Rust -O3 HNSW",
+          "build_ms_median": 3189.9,
+          "build_ms_samples": [
+            3189.9,
+            3307.46,
+            3136.65,
+            3314.55,
+            3180.26
+          ],
+          "checksum": "369584682147887443",
+          "qps_median": 12137.1,
+          "qps_samples": [
+            12137.1,
+            11074.9,
+            12832.9,
+            11113.9,
+            12992.3
+          ],
+          "query_ms_median": 82.39,
+          "query_ms_samples": [
+            82.39,
+            90.29,
+            77.92,
+            89.98,
+            76.97
+          ],
+          "recall10": 0.9792,
+          "runs": 5
+        },
+        {
+          "arm": "Go HNSW",
+          "build_ms_median": 7571.49,
+          "build_ms_samples": [
+            7571.49,
+            7637.12,
+            7450.91,
+            7478.43,
+            7675.73
+          ],
+          "checksum": "369584682147887443",
+          "qps_median": 6701.3,
+          "qps_samples": [
+            6701.3,
+            6974.8,
+            6873.1,
+            6658.0,
+            5313.2
+          ],
+          "query_ms_median": 149.22,
+          "query_ms_samples": [
+            149.22,
+            143.37,
+            145.5,
+            150.19,
+            188.21
+          ],
+          "recall10": 0.9792,
+          "runs": 5
+        },
+        {
+          "arm": "NumPy exact (1-core)",
+          "build_ms_median": 5.32,
+          "build_ms_samples": [
+            5.32,
+            5.21,
+            5.27,
+            5.34,
+            5.64
+          ],
+          "checksum": "534251902090852521",
+          "qps_median": 2432.0,
+          "qps_samples": [
+            2432.0,
+            2449.9,
+            2459.2,
+            2429.2,
+            2415.3
+          ],
+          "query_ms_median": 411.19,
+          "query_ms_samples": [
+            411.19,
+            408.19,
+            406.64,
+            411.66,
+            414.02
+          ],
+          "recall10": 1.0,
+          "runs": 5
+        },
+        {
+          "arm": "NumPy exact (8-core)",
+          "build_ms_median": 6.01,
+          "build_ms_samples": [
+            6.56,
+            6.01,
+            5.92,
+            6.0,
+            6.32
+          ],
+          "checksum": "534251902090852521",
+          "qps_median": 2579.2,
+          "qps_samples": [
+            2571.9,
+            2581.9,
+            2579.2,
+            2584.4,
+            2542.3
+          ],
+          "query_ms_median": 387.71,
+          "query_ms_samples": [
+            388.82,
+            387.31,
+            387.71,
+            386.94,
+            393.34
+          ],
+          "recall10": 1.0,
+          "runs": 5
+        }
+      ],
+      "dim": 128,
       "ef_c": 128,
       "ef_s": 64,
       "queries": 1000,
       "top_k": 10,
-      "arms": [
-        {
-          "arm": "alien_hnsw_1c",
-          "runs": 3,
-          "build_ms_median": 4274.65,
-          "query_ms_median": 124.84,
-          "qps_median": 8010.1,
-          "checksum": "369584682147887443",
-          "recall10": 0.9792
-        },
-        {
-          "arm": "alien_hnsw_8c",
-          "runs": 3,
-          "build_ms_median": 4229.49,
-          "query_ms_median": 22.73,
-          "qps_median": 43993.4,
-          "checksum": "369584682147887443",
-          "recall10": 0.9792
-        },
-        {
-          "arm": "c_hnsw_o3",
-          "runs": 3,
-          "build_ms_median": 7346.68,
-          "query_ms_median": 167.59,
-          "qps_median": 5967.1,
-          "checksum": "369584682147887443",
-          "recall10": 0.9792
-        },
-        {
-          "arm": "rust_hnsw",
-          "runs": 3,
-          "build_ms_median": 3136.65,
-          "query_ms_median": 77.53,
-          "qps_median": 12898.6,
-          "checksum": "369584682147887443",
-          "recall10": 0.9792
-        },
-        {
-          "arm": "go_hnsw",
-          "runs": 3,
-          "build_ms_median": 7757.69,
-          "query_ms_median": 153.15,
-          "qps_median": 6529.4,
-          "checksum": "369584682147887443",
-          "recall10": 0.9792
-        },
-        {
-          "arm": "numpy_1c",
-          "runs": 3,
-          "build_ms_median": 5.05,
-          "query_ms_median": 409.76,
-          "qps_median": 2440.5,
-          "checksum": "534251902090852521",
-          "recall10": 1.0
-        },
-        {
-          "arm": "numpy_8c",
-          "runs": 3,
-          "build_ms_median": 5.96,
-          "query_ms_median": 388.87,
-          "qps_median": 2571.6,
-          "checksum": "534251902090852521",
-          "recall10": 1.0
-        }
-      ]
+      "vectors": 20000,
+      "workload": "hnsw"
     }
   ]
 }

@@ -10,6 +10,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import sjson :as json)
 
 ;; The value of key=... in a RESULT line, or "".
 (def- field-of ((line str) (key str)) -> str
@@ -76,33 +77,103 @@
 ;; The load average line.
 (def- loadavg () -> str !fs-ro (s/trim (read-file "/proc/loadavg")))
 
-;; Runs every case and prints the table.
-(def- run-all ((dir str) (rounds-n i64) (k str) (cores str) (py str) (repo str)) -> i64 (!io !fs-ro !exec)
-  (let ((alien-run (sh/path-join repo "build/alien-run")) (sa (sh/path-join repo "bench/arrow_ipc/bench_arrow_ipc.aln"))
-        (sp (sh/path-join repo "bench/arrow_ipc/bench_arrow_ipc.py")))
-    (print (cat "load before: " (loadavg) "  cores: " cores "  rounds: " (str rounds-n) "  iterations: " k))
+;; Strips any "+tag" local build suffix from a version string for portable JSON provenance.
+(def- clean-ver ((v str)) -> str
+  (let ((p (string-find v "+" 0)))
+    (if (fx< p 0) v
+      (let ((sp (bytes-find-byte v p 32)))
+        (if (fx< sp 0) (sub v 0 p) (cat (sub v 0 p) (sub v sp (len v))))))))
+
+;; Reads a field value from /proc/cpuinfo lines.
+(def- cpu-model () -> str !fs-ro
+  (let ((lines (s/split-lines (read-file "/proc/cpuinfo"))))
+    (find-proc-field lines "model name")))
+
+;; Finds the first line starting with key and returns the text after ':'.
+(def- find-proc-field ((lines (list str)) (key str)) -> str
+  (cond ((null lines) "unknown")
+        ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58))))
+        (t (find-proc-field (cdr lines) key))))
+
+;; Probes one line of tool version output, returning "unknown" on failure.
+(def- probe-ver ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (clean-ver (car (s/split-char (s/trim (at r 1)) 10))) "unknown")))
+
+;; Converts one case result pair into a JSON-ready map.
+(def- case-json ((c Case) (r (pair (list str) (list str)))) -> (map str any)
+  (let ((a (med-field (car r) "median_ms")) (p (med-field (cdr r) "median_ms")))
+    (map "case" (case-label c)
+         "alien_ms" a
+         "pyarrow_ms" p
+         "alien_samples_ms" (apply vec (reverse (map-field (car r) "median_ms" nil)))
+         "pyarrow_samples_ms" (apply vec (reverse (map-field (cdr r) "median_ms" nil)))
+         "alien_over_pyarrow" (if (or (not (f64< 0.0 a)) (not (f64< 0.0 p))) "-" (cat (s/fmt-f64-2 (f64/ a p)) "x"))
+         "alien_cpu_ms" (med-field (car r) "cpu_ms")
+         "pyarrow_cpu_ms" (med-field (cdr r) "cpu_ms")
+         "alien_rss_mib" (f64/ (med-field (car r) "rss_kb") 1024.0)
+         "pyarrow_rss_mib" (f64/ (med-field (cdr r) "rss_kb") 1024.0))))
+
+;; Runs every case, prints the table, and writes JSON when out-json is non-empty.
+(def- run-all ((dir str) (rounds-n i64) (k str) (cores str) (py str) (repo str) (out-json str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((alien-run (sh/path-join repo "build/alien-run"))
+         (sa (sh/path-join repo "bench/arrow_ipc/bench_arrow_ipc.aln"))
+         (sp (sh/path-join repo "bench/arrow_ipc/bench_arrow_ipc.py"))
+         (lb (loadavg)))
+    (print (cat "load before: " lb "  cores: " cores "  rounds: " (str rounds-n) "  iterations: " k))
     (print "| case | alien ms | pyarrow ms | alien/pyarrow | alien CPU ms | pyarrow CPU ms | alien RSS MiB | pyarrow RSS MiB |")
     (print "|---|---|---|---|---|---|---|---|")
-    (run-cases (cases dir k) rounds-n cores alien-run py sa sp)
-    (print (cat "load after: " (loadavg)))
-    0))
+    (let* ((crows (run-cases (cases dir k) rounds-n cores alien-run py sa sp nil))
+           (la (loadavg)))
+      (print (cat "load after: " la))
+      (if (fx> (len out-json) 0)
+        (let* ((tv (map "alien" "-O2"
+                        "python" (probe-ver (list py "--version"))
+                        "pyarrow" (probe-ver (list py "-c" "import pyarrow; print(pyarrow.__version__)"))))
+               (doc (map "schema" 1 "suite" "arrow_ipc"
+                         "timing_method" "interleaved rounds pinned via taskset"
+                         "cpu" (cpu-model) "cpu_pin" cores
+                         "rounds" rounds-n "iterations" (int k) "rows" 3000000
+                         "load_before" lb "load_after" la
+                         "tool_versions" tv
+                         "cases" (apply vec (reverse crows)))))
+          (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
+            (error (cat "failed to write " out-json))
+            (print (cat "[OK] wrote " out-json))))
+        nil)
+      0)))
 
-;; Prints one row per case.
-(def- run-cases ((cs (list Case)) (n i64) (cores str) (alien-run str) (py str) (sa str) (sp str)) -> bool (!io !exec)
-  (if (null cs) t (progn (print (row (car cs) (rounds (car cs) n cores alien-run py sa sp nil nil))) (run-cases (cdr cs) n cores alien-run py sa sp))))
+;; Prints one row per case and accumulates JSON case maps.
+(def- run-cases ((cs (list Case)) (n i64) (cores str) (alien-run str) (py str) (sa str) (sp str) (acc (list any))) -> (list any) (!io !exec)
+  (if (null cs) acc
+    (let ((r (rounds (car cs) n cores alien-run py sa sp nil nil)))
+      (print (row (car cs) r))
+      (run-cases (cdr cs) n cores alien-run py sa sp (cons (case-json (car cs) r) acc)))))
+
+;; Extracts --out-json <path> from args, returning (out-json . remaining-positional-args).
+(def- split-out-json ((args (list str)) (out str) (pos (list str))) -> (pair str (list str))
+  (cond
+    ((null args) (cons out (reverse pos)))
+    ((and (equal (car args) "--out-json") (pairp (cdr args)))
+     (split-out-json (cddr args) (cadr args) pos))
+    (t (split-out-json (cdr args) out (cons (car args) pos)))))
 
 ;; Generates data when missing, then runs the table.
-(def- start ((dir str) (n i64) (k str) (cores str) (py str) (repo str)) -> i64 (!io !fs !exec)
+(def- start ((dir str) (n i64) (k str) (cores str) (py str) (repo str) (out-json str)) -> i64 (!io !fs !exec !try)
   (if (not (fx= (at (sh/exec-cmd (list py "-c" "import pyarrow.ipc") "") 0) 0)) (progn (print "[SKIP] arrow_ipc bench: pyarrow not importable") 0)
     (progn
       (if (sh/file-p (cat dir "/bench_zstd.arrow")) nil (sh/exec-cmd (list py (sh/path-join repo "bench/arrow_ipc/bench_arrow_ipc.py") "gen" dir) ""))
-      (run-all dir n k cores py repo))))
+      (run-all dir n k cores py repo out-json))))
 
 ;; Entry point: resolves Python and the repository (the current directory), then starts.
-(def xa-cli-main () (!io !fs !exec)
-  (let* ((args (cdr (sys-argv))) (dir (if (pairp args) (car args) "/tmp/alien_arrow_ipc_bench"))
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((def-out (sh/getenv-or "ALIEN_OUT_JSON" ""))
+         (sp (split-out-json (cdr (sys-argv)) def-out nil))
+         (out-json (car sp))
+         (args (cdr sp))
+         (dir (if (pairp args) (car args) "/tmp/alien_arrow_ipc_bench"))
          (n (if (and (pairp args) (pairp (cdr args))) (int (nth 1 args)) 3)) (k (if (fx> (len args) 2) (nth 2 args) "5"))
          (cores (if (fx> (len args) 3) (nth 3 args) "8-15")) (pe (sh/getenv "ALIEN_PYTHON_BIN"))
          (py (if (and (stringp pe) (fx> (len pe) 0)) pe (sh/which "python3"))) (repo (sh/cwd)))
     (if (or (null py) (null repo)) (progn (print "[SKIP] arrow_ipc bench: python3 not found") 0)
-      (start dir n k cores py repo))))
+      (start dir n k cores py repo out-json))))

@@ -1,116 +1,219 @@
 {
-  "schema": 1,
-  "suite": "arrow_ipc",
-  "timing_method": "interleaved rounds (3 rounds x 5 iterations, pinned)",
-  "cpu": "AMD EPYC-Genoa Processor",
-  "cpu_pin": "80-87",
-  "rounds": 3,
-  "iterations": 5,
-  "rows": 3000000,
-  "baselines": {
-    "alien": "-O2",
-    "pyarrow": "21.0.0"
-  },
   "cases": [
     {
+      "alien_cpu_ms": 24.0,
+      "alien_ms": 19.6,
+      "alien_over_pyarrow": "52.97x",
+      "alien_rss_mib": 100.234375,
+      "alien_samples_ms": [
+        19.6,
+        19.5,
+        21.7
+      ],
       "case": "read file (plain)",
-      "alien_ms": 21.6,
-      "pyarrow_ms": 0.33,
-      "alien_over_pyarrow": "65.45x",
-      "alien_cpu_ms": 26.0,
-      "pyarrow_cpu_ms": 3.0,
-      "alien_rss_mib": 100.2,
-      "pyarrow_rss_mib": 57.8
+      "pyarrow_cpu_ms": 8.0,
+      "pyarrow_ms": 0.37,
+      "pyarrow_rss_mib": 56.58203125,
+      "pyarrow_samples_ms": [
+        0.38,
+        0.35,
+        0.37
+      ]
     },
     {
+      "alien_cpu_ms": 24.0,
+      "alien_ms": 19.8,
+      "alien_over_pyarrow": "1.05x",
+      "alien_rss_mib": 100.23828125,
+      "alien_samples_ms": [
+        19.7,
+        19.8,
+        21.0
+      ],
       "case": "read file via OSFile (plain)",
-      "alien_ms": 21.1,
-      "pyarrow_ms": 21.06,
-      "alien_over_pyarrow": "1.00x",
-      "alien_cpu_ms": 26.0,
-      "pyarrow_cpu_ms": 177.0,
-      "alien_rss_mib": 100.2,
-      "pyarrow_rss_mib": 287.4
+      "pyarrow_cpu_ms": 180.0,
+      "pyarrow_ms": 18.83,
+      "pyarrow_rss_mib": 256.25390625,
+      "pyarrow_samples_ms": [
+        18.83,
+        19.16,
+        17.29
+      ]
     },
     {
+      "alien_cpu_ms": 2.0,
+      "alien_ms": 2.6,
+      "alien_over_pyarrow": "52.00x",
+      "alien_rss_mib": 100.5078125,
+      "alien_samples_ms": [
+        2.6,
+        2.6,
+        2.6
+      ],
       "case": "read in-memory bytes (plain)",
-      "alien_ms": 2.4,
-      "pyarrow_ms": 0.06,
-      "alien_over_pyarrow": "40.00x",
-      "alien_cpu_ms": 2.0,
-      "pyarrow_cpu_ms": 1.0,
-      "alien_rss_mib": 100.5,
-      "pyarrow_rss_mib": 156.3
+      "pyarrow_cpu_ms": 0.0,
+      "pyarrow_ms": 0.05,
+      "pyarrow_rss_mib": 155.09765625,
+      "pyarrow_samples_ms": [
+        0.05,
+        0.05,
+        0.05
+      ]
     },
     {
+      "alien_cpu_ms": 2.0,
+      "alien_ms": 2.6,
+      "alien_over_pyarrow": "0.09x",
+      "alien_rss_mib": 100.51171875,
+      "alien_samples_ms": [
+        2.6,
+        2.6,
+        2.6
+      ],
       "case": "read in-memory bytes + full validation (plain)",
-      "alien_ms": 2.4,
-      "pyarrow_ms": 20.08,
-      "alien_over_pyarrow": "0.12x",
-      "alien_cpu_ms": 2.0,
-      "pyarrow_cpu_ms": 68.0,
-      "alien_rss_mib": 100.5,
-      "pyarrow_rss_mib": 157.7
+      "pyarrow_cpu_ms": 192.0,
+      "pyarrow_ms": 28.79,
+      "pyarrow_rss_mib": 156.41796875,
+      "pyarrow_samples_ms": [
+        28.82,
+        28.79,
+        28.73
+      ]
     },
     {
+      "alien_cpu_ms": 254.0,
+      "alien_ms": 89.8,
+      "alien_over_pyarrow": "3.41x",
+      "alien_rss_mib": 536.8984375,
+      "alien_samples_ms": [
+        89.8,
+        88.8,
+        89.9
+      ],
       "case": "read file (LZ4_FRAME)",
-      "alien_ms": 94.4,
-      "pyarrow_ms": 42.55,
-      "alien_over_pyarrow": "2.22x",
-      "alien_cpu_ms": 264.0,
-      "pyarrow_cpu_ms": 287.0,
-      "alien_rss_mib": 536.5,
-      "pyarrow_rss_mib": 637.8
+      "pyarrow_cpu_ms": 215.0,
+      "pyarrow_ms": 26.34,
+      "pyarrow_rss_mib": 257.63671875,
+      "pyarrow_samples_ms": [
+        24.68,
+        27.48,
+        26.34
+      ]
     },
     {
-      "case": "read in-memory bytes (LZ4_FRAME)",
-      "alien_ms": 34.0,
-      "pyarrow_ms": 37.22,
-      "alien_over_pyarrow": "0.91x",
       "alien_cpu_ms": 184.0,
-      "pyarrow_cpu_ms": 218.0,
-      "alien_rss_mib": 447.4,
-      "pyarrow_rss_mib": 638.8
+      "alien_ms": 34.4,
+      "alien_over_pyarrow": "1.81x",
+      "alien_rss_mib": 447.421875,
+      "alien_samples_ms": [
+        34.0,
+        34.4,
+        35.4
+      ],
+      "case": "read in-memory bytes (LZ4_FRAME)",
+      "pyarrow_cpu_ms": 180.0,
+      "pyarrow_ms": 19.02,
+      "pyarrow_rss_mib": 262.71484375,
+      "pyarrow_samples_ms": [
+        18.24,
+        20.22,
+        19.02
+      ]
     },
     {
+      "alien_cpu_ms": 486.0,
+      "alien_ms": 117.5,
+      "alien_over_pyarrow": "2.81x",
+      "alien_rss_mib": 494.109375,
+      "alien_samples_ms": [
+        114.7,
+        117.5,
+        118.8
+      ],
       "case": "read file (ZSTD)",
-      "alien_ms": 114.2,
-      "pyarrow_ms": 53.66,
-      "alien_over_pyarrow": "2.13x",
-      "alien_cpu_ms": 478.0,
-      "pyarrow_cpu_ms": 344.0,
-      "alien_rss_mib": 496.7,
-      "pyarrow_rss_mib": 624.2
+      "pyarrow_cpu_ms": 317.0,
+      "pyarrow_ms": 41.81,
+      "pyarrow_rss_mib": 246.83203125,
+      "pyarrow_samples_ms": [
+        44.01,
+        41.81,
+        41.25
+      ]
     },
     {
-      "case": "read in-memory bytes (ZSTD)",
-      "alien_ms": 68.7,
-      "pyarrow_ms": 47.72,
-      "alien_over_pyarrow": "1.44x",
       "alien_cpu_ms": 432.0,
-      "pyarrow_cpu_ms": 257.0,
-      "alien_rss_mib": 419.7,
-      "pyarrow_rss_mib": 627.1
+      "alien_ms": 67.8,
+      "alien_over_pyarrow": "1.74x",
+      "alien_rss_mib": 420.1484375,
+      "alien_samples_ms": [
+        67.8,
+        67.8,
+        68.3
+      ],
+      "case": "read in-memory bytes (ZSTD)",
+      "pyarrow_cpu_ms": 253.0,
+      "pyarrow_ms": 39.03,
+      "pyarrow_rss_mib": 245.85546875,
+      "pyarrow_samples_ms": [
+        39.72,
+        37.8,
+        39.03
+      ]
     },
     {
-      "case": "write in-memory (plain)",
-      "alien_ms": 9.4,
-      "pyarrow_ms": 71.87,
-      "alien_over_pyarrow": "0.13x",
       "alien_cpu_ms": 16.0,
-      "pyarrow_cpu_ms": 238.0,
-      "alien_rss_mib": 199.6,
-      "pyarrow_rss_mib": 408.1
+      "alien_ms": 8.9,
+      "alien_over_pyarrow": "0.60x",
+      "alien_rss_mib": 199.58984375,
+      "alien_samples_ms": [
+        9.1,
+        8.9,
+        8.9
+      ],
+      "case": "write in-memory (plain)",
+      "pyarrow_cpu_ms": 189.0,
+      "pyarrow_ms": 14.89,
+      "pyarrow_rss_mib": 372.97265625,
+      "pyarrow_samples_ms": [
+        14.89,
+        15.2,
+        14.83
+      ]
     },
     {
-      "case": "write in-memory (LZ4_FRAME)",
-      "alien_ms": 58.8,
-      "pyarrow_ms": 168.05,
-      "alien_over_pyarrow": "0.35x",
       "alien_cpu_ms": 314.0,
-      "pyarrow_cpu_ms": 386.0,
-      "alien_rss_mib": 427.5,
-      "pyarrow_rss_mib": 866.0
+      "alien_ms": 58.4,
+      "alien_over_pyarrow": "0.63x",
+      "alien_rss_mib": 427.078125,
+      "alien_samples_ms": [
+        58.4,
+        57.7,
+        61.5
+      ],
+      "case": "write in-memory (LZ4_FRAME)",
+      "pyarrow_cpu_ms": 303.0,
+      "pyarrow_ms": 93.23,
+      "pyarrow_rss_mib": 479.40625,
+      "pyarrow_samples_ms": [
+        93.23,
+        91.85,
+        93.59
+      ]
     }
-  ]
+  ],
+  "cpu": "AMD EPYC-Genoa Processor",
+  "cpu_pin": "80-87",
+  "iterations": 5,
+  "load_after": "12.91 14.51 16.41 9/28569 4021281",
+  "load_before": "13.28 14.70 16.52 14/28696 4017822",
+  "rounds": 3,
+  "rows": 3000000,
+  "schema": 1,
+  "suite": "arrow_ipc",
+  "timing_method": "interleaved rounds pinned via taskset",
+  "tool_versions": {
+    "alien": "-O2",
+    "pyarrow": "26.0.1",
+    "python": "Python 3.14.10"
+  }
 }
