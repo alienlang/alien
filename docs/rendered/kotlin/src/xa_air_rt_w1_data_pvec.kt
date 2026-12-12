@@ -9032,7 +9032,16 @@ private fun xaAirRtW1dPvecHash(): Any? {
                     listOf("mask", "i64", listOf("load", "i64", "ctx", 16L)),
                     listOf("salt", "i64", listOf("load", "i64", "ctx", 24L)),
                     listOf("used", "i64", listOf("load", "i64", "ctx", 32L)),
-                    listOf("lim", "i64", listOf("+", listOf("shr", "mask", 1L), 1L))
+                    listOf(
+                        "lim",
+                        "i64",
+                        listOf(
+                            "if",
+                            listOf("==", "mask", 33554431L),
+                            listOf("+", "mask", 2L),
+                            listOf("+", listOf("shr", "mask", 1L), 1L)
+                        )
+                    )
                 ),
                 listOf(
                     "while",
@@ -9191,7 +9200,12 @@ private fun xaAirRtW1dPvecHash(): Any? {
                                 listOf("set!", "used", listOf("load", "i64", listOf("i64->ptr", "ctx_i"), 32L)),
                                 listOf(
                                     "if",
-                                    listOf("and", listOf("<", "j", "ns"), listOf(">=", listOf("shl", "used", 1L), "cap")),
+                                    listOf(
+                                        "and",
+                                        listOf("<", "j", "ns"),
+                                        listOf("<", "cap", 33554432L),
+                                        listOf(">=", listOf("shl", "used", 1L), "cap")
+                                    ),
                                     listOf(
                                         "let",
                                         listOf(
@@ -9200,7 +9214,11 @@ private fun xaAirRtW1dPvecHash(): Any? {
                                                 "i64",
                                                 listOf(
                                                     "if",
-                                                    listOf(">", listOf("udiv", listOf("*", "used", "ns"), "j"), "cap"),
+                                                    listOf(
+                                                        "and",
+                                                        listOf("<", "cap", 16777216L),
+                                                        listOf(">", listOf("udiv", listOf("*", "used", "ns"), "j"), "cap")
+                                                    ),
                                                     listOf("shl", "cap", 2L),
                                                     listOf("shl", "cap", 1L)
                                                 )
@@ -9306,7 +9324,16 @@ private fun xaAirRtW1dPvecHashSum(): Any? {
                     listOf("mask", "i64", listOf("load", "i64", "ctx", 8L)),
                     listOf("salt", "i64", listOf("load", "i64", "ctx", 16L)),
                     listOf("used", "i64", listOf("load", "i64", "ctx", 24L)),
-                    listOf("lim", "i64", listOf("+", listOf("shr", "mask", 1L), 1L))
+                    listOf(
+                        "lim",
+                        "i64",
+                        listOf(
+                            "if",
+                            listOf("==", "mask", 33554431L),
+                            listOf("+", "mask", 2L),
+                            listOf("+", listOf("shr", "mask", 1L), 1L)
+                        )
+                    )
                 ),
                 listOf(
                     "while",
@@ -9535,7 +9562,12 @@ private fun xaAirRtW1dPvecHashSum(): Any? {
                                         listOf("set!", "used", listOf("load", "i64", listOf("i64->ptr", "ctx_i"), 24L)),
                                         listOf(
                                             "if",
-                                            listOf("and", listOf("<", "i", "hi"), listOf(">=", listOf("shl", "used", 1L), "cap")),
+                                            listOf(
+                                                "and",
+                                                listOf("<", "i", "hi"),
+                                                listOf("<", "cap", 33554432L),
+                                                listOf(">=", listOf("shl", "used", 1L), "cap")
+                                            ),
                                             listOf(
                                                 "let",
                                                 listOf(
@@ -9544,7 +9576,11 @@ private fun xaAirRtW1dPvecHashSum(): Any? {
                                                         "i64",
                                                         listOf(
                                                             "if",
-                                                            listOf(">", listOf("udiv", listOf("*", "used", "n"), listOf("-", "i", "lo")), "cap"),
+                                                            listOf(
+                                                                "and",
+                                                                listOf("<", "cap", 16777216L),
+                                                                listOf(">", listOf("udiv", listOf("*", "used", "n"), listOf("-", "i", "lo")), "cap")
+                                                            ),
                                                             listOf("shl", "cap", 2L),
                                                             listOf("shl", "cap", 1L)
                                                         )
