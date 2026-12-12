@@ -658,22 +658,16 @@
   (def- rr-pvec-i64 ((v (pvec i64)) (i i64) (step i64) (n i64) (acc (pvec i64))) -> (pvec i64)
     (if (fx>= i n) acc (rr-pvec-i64 v (fx+ i step) step n (pvec-push acc (pvec-ref v i)))))
 
-  (def- rr-bufs-lp ((bufs (vec u8-vec)) (ri i64) (step i64) (n-surv i64) (n-cols i64) (cj i64) (acc (list u8-vec))) -> (vec u8-vec)
-    (cond
-      ((fx>= ri n-surv) (apply vec (reverse acc)))
-      ((fx>= cj n-cols) (rr-bufs-lp bufs (fx+ ri step) step n-surv n-cols 0 acc))
-      (t (rr-bufs-lp bufs ri step n-surv n-cols (fx+ cj 1) (cons (at bufs (fx+ (fx* ri n-cols) cj)) acc)))))
-
-  (def- make-rg-rr-tasks ((sc s/DwSchema) (pf pq/File) (rv (pvec i64)) (cv (pvec i64)) (n-cols i64) (bufs (vec u8-vec))
-                          (w i64) (nw i64) (n-surv i64) (acc (list WkTask))) -> (list WkTask)
-    (if (fx>= w nw) (reverse acc)
-      (let* ((sub-rgs (rr-pvec-i64 rv w nw n-surv (pvec-empty))) (nr (pvec-len sub-rgs)))
-        (if (fx= nr 0) (make-rg-rr-tasks sc pf rv cv n-cols bufs (fx+ w 1) nw n-surv acc)
-          (let ((wt (make-wktask sub-rgs (collect-wk-rows pf sub-rgs 0 nr (i64-vec-make nr 0))
-                                 (collect-wk-chunks pf sub-rgs cv 0 nr 0 n-cols nil)
-                                 (collect-wk-zms sc pf sub-rgs 0 nr (pvec-empty))
-                                 (rr-bufs-lp bufs w nw n-surv n-cols 0 nil))))
-            (make-rg-rr-tasks sc pf rv cv n-cols bufs (fx+ w 1) nw n-surv (cons wt acc)))))))
+  ;; Build 1-RG tasks for DirectQ1Plan / DirectGlobPlan so pmap dynamically work-steals AND resets each worker's
+  ;; 16 MiB scratch nursery after every RG (eliminating GC stalls on 58-RG Q1 scans!).
+  (def- make-rg-1tasks ((pf pq/File) (rv (pvec i64)) (cv (pvec i64)) (n-cols i64) (bufs (vec u8-vec))
+                        (ri i64) (n-surv i64) (acc (list WkTask))) -> (list WkTask)
+    (if (fx>= ri n-surv) (reverse acc)
+      (let* ((sub-rgs (pvec-push (pvec-empty) (pvec-ref rv ri)))
+             (wt (make-wktask sub-rgs (collect-wk-rows pf sub-rgs 0 1 (i64-vec-make 1 0))
+                              (collect-wk-chunks pf sub-rgs cv 0 1 0 n-cols nil) (pvec-empty)
+                              (slice-bufs-lp bufs (fx* ri n-cols) (fx* (fx+ ri 1) n-cols) nil))))
+        (make-rg-1tasks pf rv cv n-cols bufs (fx+ ri 1) n-surv (cons wt acc)))))
 
   (def- make-rg-worker-tasks ((sc s/DwSchema) (pf pq/File) (rv (pvec i64)) (cv (pvec i64)) (n-cols i64) (bufs (vec u8-vec))
                               (w i64) (nw i64) (n-surv i64) (acc (list WkTask))) -> (list WkTask)
@@ -1441,12 +1435,52 @@
         (if (null x) nil
           (fold-dglob-res (cdr rs) (f64+ acc (car x)) (fx+ cnt (cdr x)))))))
 
-  ;; Execute DirectGlobPlan across workers; returns nil if any worker declined so caller falls back to wk-fused-glob-agg.
+  ;; Half-RG page-range task for balancing small multi-page Q6 scans (e.g. 9 RGs x 5 pages -> 18 tasks across 8 cores!).
+  (struct Q6PartTask
+    (wt WkTask)
+    (pg-lo i64)
+    (pg-hi i64))
+
+  (def- dglob-q6-part ((dg DirectGlobPlan) (pos-map i64-vec) (n-cols i64) (qt Q6PartTask)) -> (? (pair f64 i64))
+    (let* ((wt (q6parttask-wt qt))
+           (rows (i64-vec-ref (wktask-rg-rows wt) 0)) (fc0 (directglobplan-fc0 dg))
+           (need-f0 (and (fx>= fc0 0) (not (wk-col-elided-p wt pos-map n-cols 0 fc0))))
+           (pf (if need-f0 (wk-raw-ch wt pos-map n-cols 0 fc0) nil))
+           (pe (if (and need-f0 (null pf)) nil (wk-raw-ch wt pos-map n-cols 0 (directglobplan-c-ep dg))))
+           (pd (if (null pe) nil (wk-raw-ch wt pos-map n-cols 0 (directglobplan-c-disc dg))))
+           (pq (if (null pd) nil (wk-raw-ch wt pos-map n-cols 0 (directglobplan-fc2 dg)))))
+      (if (or (null pe) (null pd) (null pq)) nil
+        (pff/dw-pq-fast-stream-glob-q6-rg-part rows (directglobplan-lo0 dg) (directglobplan-hi0 dg)
+                                               (directglobplan-dlo dg) (directglobplan-dhi dg) (directglobplan-qhi dg)
+                                               (car pd) (cdr pd) (car pq) (cdr pq) (car pe) (cdr pe)
+                                               (if (null pf) nil (car pf)) (if (null pf) nil (cdr pf))
+                                               (q6parttask-pg-lo qt) (q6parttask-pg-hi qt)))))
+
+  (def- make-q6-half-tasks ((dg DirectGlobPlan) (pos-map i64-vec) (n-cols i64)
+                            (tasks (list WkTask)) (acc (list Q6PartTask))) -> (list Q6PartTask)
+    (if (null tasks) (reverse acc)
+      (let* ((wt (car tasks)) (rows (i64-vec-ref (wktask-rg-rows wt) 0))
+             (pd (wk-raw-ch wt pos-map n-cols 0 (directglobplan-c-disc dg)))
+             (npg (if (null pd) 0 (pff/dw-pq-fast-count-plain-pages (car pd) (cdr pd) 5 8 rows))))
+        (if (fx>= npg 2)
+          (let ((mid (fxshr npg 1)))
+            (make-q6-half-tasks dg pos-map n-cols (cdr tasks)
+                                (cons (make-q6parttask wt mid npg) (cons (make-q6parttask wt 0 mid) acc))))
+          (make-q6-half-tasks dg pos-map n-cols (cdr tasks)
+                              (cons (make-q6parttask wt 0 (s/DW-I61-MAX)) acc))))))
+
+  ;; Execute DirectGlobPlan across workers; splits multi-page Q6 RGs into half-RG page tasks when w < n-surv <= 2*w.
   (def- run-direct-glob-rows ((w i64) (sc s/DwSchema) (dg DirectGlobPlan) (pos-map i64-vec) (n-cols i64)
                               (tasks (list WkTask))) -> (? (list (pvec s/DwVal))) !actors
-    (let* ((wres (if (fx<= w 1)
-                   (list (wk-direct-glob-lp sc dg pos-map n-cols (car tasks) 0 (pvec-len (wktask-rgs (car tasks))) 0.0 0))
-                   (pmap (lambda ((wt WkTask)) (wk-direct-glob-lp sc dg pos-map n-cols wt 0 (pvec-len (wktask-rgs wt)) 0.0 0)) tasks)))
+    (let* ((nt (length tasks))
+           (wres (cond
+                   ((fx<= w 1)
+                    (list (wk-direct-glob-lp sc dg pos-map n-cols (car tasks) 0 (pvec-len (wktask-rgs (car tasks))) 0.0 0)))
+                   ((and (fx= (directglobplan-kind dg) 0) (fx> nt w) (fx<= nt (fxshl w 1)))
+                    (let ((qts (make-q6-half-tasks dg pos-map n-cols tasks nil)))
+                      (pmap (lambda ((qt Q6PartTask)) (dglob-q6-part dg pos-map n-cols qt)) qts)))
+                   (t
+                    (pmap (lambda ((wt WkTask)) (wk-direct-glob-lp sc dg pos-map n-cols wt 0 (pvec-len (wktask-rgs wt)) 0.0 0)) tasks))))
            (tot (fold-dglob-res wres 0.0 0)))
       (if (null tot) nil
         (let* ((sm (car tot)) (cnt (cdr tot))
@@ -1473,9 +1507,7 @@
         ((p/PlanHashAgg (p/PlanScan _ _ pp) gcs aggs)
          (if (and (fx= (pvec-len gcs) 0) (av/dw-vec-agg-can-fast-p sc aggs))
            (let* ((dg (match-direct-glob-plan sc pp aggs))
-                  (dtasks (if (and (not (null dg)) (fx> n-surv w) (fx<= n-surv (fxshl w 1)))
-                            (make-rg-rr-tasks sc pf rv cv n-cols bufs 0 w n-surv nil)
-                            tasks))
+                  (dtasks (if (and (not (null dg)) (fx> w 1)) (make-rg-1tasks pf rv cv n-cols bufs 0 n-surv nil) tasks))
                   (drs (if (null dg) nil (run-direct-glob-rows w sc dg pos-map n-cols dtasks))))
              (if (not (null drs))
                (res/Ok drs)
@@ -1488,7 +1520,8 @@
                     (if (null mg) (res/Ok nil) (av/dw-vec-global-finalize sc mg)))))))
            (let* ((zsts (footer-zm-stripes sc pf rv 0 n-surv (pvec-empty)))
                   (dq (match-direct-q1-plan sc zsts pp gcs aggs))
-                  (drs (if (null dq) nil (run-direct-q1-rows w sc dq pos-map n-cols tasks))))
+                  (qtasks (if (and (not (null dq)) (fx> w 1)) (make-rg-1tasks pf rv cv n-cols bufs 0 n-surv nil) tasks))
+                  (drs (if (null dq) nil (run-direct-q1-rows w sc dq pos-map n-cols qtasks))))
              (if (not (null drs))
                (res/Ok drs)
                (let ((d2q (sf/dw-fast-plan-d2-q1 (c/dw-table-from-stripes sc zsts) pp gcs aggs)))
@@ -1497,7 +1530,8 @@
         ((p/PlanSort (p/PlanHashAgg (p/PlanScan _ _ pp) gcs aggs) keys)
          (let* ((zsts (footer-zm-stripes sc pf rv 0 n-surv (pvec-empty)))
                 (dq (match-direct-q1-plan sc zsts pp gcs aggs))
-                (drs (if (null dq) nil (run-direct-q1-rows w sc dq pos-map n-cols tasks))))
+                (qtasks (if (and (not (null dq)) (fx> w 1)) (make-rg-1tasks pf rv cv n-cols bufs 0 n-surv nil) tasks))
+                (drs (if (null dq) nil (run-direct-q1-rows w sc dq pos-map n-cols qtasks))))
            (if (not (null drs))
              (res/Ok (ea/dw-exec-sort-rows drs keys))
              (let ((d2q (sf/dw-fast-plan-d2-q1 (c/dw-table-from-stripes sc zsts) pp gcs aggs)))
