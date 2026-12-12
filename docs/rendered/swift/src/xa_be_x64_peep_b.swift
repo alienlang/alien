@@ -4238,7 +4238,14 @@ private func xaBeX64LfPreIdxOkP(_ acc: Any?, _ cnt: Any?, _ idxR: Any?) -> Any? 
     } else {
         let ins = acc.0
         let op = ins.0
-        if (op == 51 || op == 191 || op == 5 || op == 6 || op == 10 || op == 22 || op == 28) {
+        if (op == 51 ||
+            op == 191 ||
+            op == 5 ||
+            op == 6 ||
+            op == 10 ||
+            op == 22 ||
+            op == 28 ||
+            ((op == 1 || op == 4) && !(nth(1, ins) == idxR) && !(nth(1, ins) == cnt))) {
             return xaBeX64LfPreIdxOkP(acc.1, cnt, idxR)
         } else if (op == 36 && nth(1, ins) == idxR && nth(2, ins) == 3 && pairp(acc.1)) {
             let p = acc.1.0
@@ -4450,7 +4457,9 @@ private func xaBeX64LfMatchLatch(_ origRev: Any?, _ acc: Any?) -> Any? {
 
 /// Match the header load of lane `j` (`0..3`) at the front of `xs`, returning `(list dst base disp ix rest)` or nil.
 private func xaBeX64LfLaneHdr(_ xs: Any?, _ j: Int64, _ step: Int64, _ cnt: Any?, _ idxR: Any?) -> Any? {
-    if step == 32 {
+    if (pairp(xs) && (xs.0.0 == 51 || xs.0.0 == 191)) {
+        return xaBeX64LfLaneHdr(xs.1, j, step, cnt, idxR)
+    } else if step == 32 {
         if xs == nil {
             return nil
         } else {

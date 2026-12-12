@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 314 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 313 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7695,28 +7695,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
-// local
-[[nodiscard]] AlVal xa_air_uiv2_fixword_src(auto av, int64_t b, auto valtbl, auto blocks, auto idom) {
-  const auto st = xa_air_opt_licm_site(av, valtbl, blocks);
-  if (al_is_null(st) ||
-    al_is_null(al_nth(int64_t{1}, st)) ||
-    (!(al_truthy(xa_air_v_dom_p(al_nth(int64_t{0}, st), b, idom))))) {
-    return nullptr;
-  } else {
-    const auto ins = al_nth(int64_t{1}, st);
-    const auto as = xa_air_inst_args(ins);
-    if (al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.fix.word") &&
-      al_is_pair(as) &&
-      al_is_null(al_tail(as)) &&
-      al_eq(xa_air_v_op_tag(al_head(as)), al_sym("var"))) {
-      return xa_air_v_op_arg1(al_head(as));
-    } else {
-      return nullptr;
-    }
-  }
-}
-
 /// Rewrites all incoming edges targeting `hname` to pass untagged `i64` values and records edge pre-insts.
 // local
 [[nodiscard]] AlVal xa_air_uiv2_rw_edges(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto hname, auto sel_pos, auto sel_nm, auto valtbl, auto idom, int64_t tid, auto add_m, auto tm_m) {
@@ -7881,7 +7859,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or untagging `val`.
+/// Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or reusing existing `l.sar 3`.
 // local
 [[nodiscard]] AlVal xa_air_uiv2_rw_ea(auto ea, int64_t j, int64_t b, auto sel_pos, auto sel_nm, auto valtbl, auto blocks, auto idom, int64_t tid, auto acc, auto adds) {
   if (al_is_null(ea)) {
@@ -7921,14 +7899,42 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           adds
         );
       } else {
+        const auto iv = xa_air_blk_insts(al_vec_ref(blocks, b));
+        const auto ni = al_len(iv);
         const auto fw = xa_air_uiv2_fixword_src(av, b, valtbl, blocks, idom);
-        if (!al_is_null(fw)) {
+        const auto vb = [&]() -> AlVal {
+          if (al_is_null(fw)) {
+            if (al_eq(xa_air_v_op_tag(a), al_sym("var"))) {
+              return xa_air_uiv_find_vbits(iv, int64_t{0}, ni, av);
+            } else {
+              return nullptr;
+            }
+          } else {
+            return fw;
+          }
+        }();
+        const auto hs = al_if(al_is_null(vb), [&]() { return nullptr; }, [&]() { return xa_air_uiv2_find_sar3(iv, int64_t{0}, ni, vb); });
+        if (!al_is_null(hs)) {
+          return xa_air_uiv2_rw_ea(
+            al_tail(ea),
+            al_fx_add(j, int64_t{1}),
+            b,
+            sel_pos,
+            sel_nm,
+            valtbl,
+            blocks,
+            idom,
+            tid,
+            al_cons(al_list(al_sym("var"), hs), acc),
+            adds
+          );
+        } else if (!al_is_null(vb)) {
           const auto fr = xa_air_opt_fresh_var("uiv2e_", tid, valtbl);
           const auto un = al_head(fr);
           const auto i1 = xa_air_mk_inst(
             al_list(al_list(un, "i64")),
             "l.sar",
-            al_list(al_list(al_sym("var"), fw), sexp(al_sym("imm-i"), int64_t{3})),
+            al_list(al_list(al_sym("var"), vb), sexp(al_sym("imm-i"), int64_t{3})),
             nullptr,
             nullptr,
             nullptr

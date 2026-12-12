@@ -4533,11 +4533,8 @@ func xaAirOptLoopTry(_ kind: Any?, _ hdrs: Any?, _ fn: Any?, _ fx: Any?, _ done:
         let bce = (kind == "bce" || kind == "mbce")
         let skip = ((done.index(forKey: key) != nil) ||
             (bce != nil &&
-                ((bi.index(forKey: hn + "_lf0") != nil) ||
-                    (bi.index(forKey: hn + "_lvd0") != nil) ||
-                    (bi.index(forKey: hn + "_lve0") != nil))) ||
-            (kind == "unroll" &&
-                ((bi.index(forKey: hn + "_lu0") != nil) || (bi.index(forKey: hn + "_lvd0") != nil))))
+                ((bi.index(forKey: hn + "_lf0") != nil) || (bi.index(forKey: hn + "_lve0") != nil))) ||
+            (kind == "unroll" && (bi.index(forKey: hn + "_lu0") != nil)))
         let ls = fx[6][h]
         let lp = (skip != nil ? nil : xaAirOptLoopRecN(h, fx, (bce != nil ? 128 : 24)))
         let iv = ({
