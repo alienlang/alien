@@ -447,9 +447,8 @@
     (if (fx<= (plan-bits a) (plan-bits b)) a b))
 
   ;; Plans one subframe of x[0 .. bs) at bps bits (already including a side channel's extra bit); fo is the best
-  ;; FIXED order when already known (-1 otherwise). When LPC is enabled (subframes == 3, max-lpc > 0), runs
-  ;; plan-lpc first and only falls back to plan-fixed if LPC cannot encode the block, matching libFLAC's model
-  ;; selection without exhaustive search overhead.
+  ;; FIXED order when already known (-1 otherwise). Always compares FIXED against LPC so synthetic/exact-polynomial
+  ;; signals (ramps, alternating +/-max) achieve optimal compression alongside real audio.
   (def- plan-subframe ((x0 i64-vec) (bs i64) (bps i64) (o EncCtx) (fo i64)) -> Plan
     (let* ((orv (or-all x0 0 bs 0))
            (w (if (or (fx= orv 0) (fx= (encctx-subframes o) 1)) 0 (tz orv 0 (fx- bps 1))))
@@ -461,11 +460,9 @@
         ((fx= (encctx-subframes o) 1) verb)
         ((all-eq x 1 bs (i64-vec-ref x 0))
          (make-plan 0 0 w sbps (fx+ (head-bits w) sbps) 0 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (make-riceplan 0 nil (i64-vec-make 1 0) 0) x))
-        ((or (fx= (encctx-subframes o) 2) (fx= (encctx-max-lpc o) 0) (fx< bs 2))
-         (cheaper (plan-fixed x bs sbps w o fo) verb))
-        (t (let ((lp (plan-lpc x bs sbps w o)))
-             (if (fx< (plan-bits lp) (plan-bits verb)) lp
-               (cheaper (plan-fixed x bs sbps w o fo) verb)))))))
+        (t (let ((fx (cheaper (plan-fixed x bs sbps w o fo) verb)))
+             (if (or (fx= (encctx-subframes o) 2) (fx= (encctx-max-lpc o) 0) (fx< bs 2)) fx
+               (cheaper fx (plan-lpc x bs sbps w o))))))))
 
   ;; Largest |res[i]| over [i, n).
   (def- max-abs ((r i64-vec) (i i64) (n i64) (acc i64)) -> i64
