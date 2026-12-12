@@ -123,6 +123,16 @@
 (def- (ok z) ((x (r/Result z str))) -> z
   (match x ((r/Err e) (error e)) ((r/Ok v0) v0)))
 
+;; Builds a k x k identity matrix for wide-RHS upper-solve O(1)-stack regression.
+(def- eye-k ((v !f64-vec) (i i64) (k i64)) -> f64-vec
+  (if (fx>= i k) v (eye-k (f64-vec-set v (fx* i (fx+ k 1)) 1.0) (fx+ i 1) k)))
+
+;; Verifies wide-RHS tsa-qr-coefficients stays O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- wide-qr-o1-ok? () -> bool
+  (match (b/tsa-qr-coefficients (eye-k (f64-vec-make 100 0.0) 0 10) (f64-vec-make 15000 1.0) 10 10 1500 100000)
+    ((r/Ok beta) (and (fx= (f64-vec-len beta) 15000) (f64< (f64- (f64-vec-ref beta 0) 1.0) 1.0e-12)))
+    ((r/Err _) nil)))
+
 ;; The test policy independently constrains cell allocation, dimensions and forecast length.
 (def main () -> str
   (let* ((l (ok (b/tsa-limits 128 12 32 120))) (tiny (ok (b/tsa-limits 8 4 7 10)))
@@ -130,4 +140,5 @@
          (vol (ok (g/tsa-garch-model 1 0 1 'normal (f64-vec-from-list (list 0.1 0.2 0.5)) l)))
          (y (f64-vec-from-list (list 0.2 -0.4 0.7 1.1 -0.2 0.5 0.8 -0.3 -0.9 0.0 0.1 -0.7 0.8 0.2 -0.5 0.3)))
          (var (ok (v/tsa-var-fit y 2 1 l))))
-    (trials 0 458912 ar vol var l tiny y)))
+    (if (not (wide-qr-o1-ok?)) (error "TSA_EDGE_FAILED wide-qr-o1-stack")
+      (trials 0 458912 ar vol var l tiny y))))
