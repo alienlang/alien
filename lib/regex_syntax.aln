@@ -840,16 +840,25 @@
   (def- any-group-p ((xs (list Node))) -> bool
     (cond ((null xs) nil) ((has-group-p (car xs)) t) (t (any-group-p (cdr xs)))))
 
-  ;; Flatten top-level concatenations into a simple left-to-right list (preserving NGroup wrappers).
-  (def- flat-cat ((nd Node) (tail (list Node))) -> (list Node)
-    (match nd
-      ((NEmpty) tail)
-      ((NCat xs) (flat-cat-list xs tail))
-      (_ (cons nd tail))))
+  ;; Tail-recursive O(N)-time, O(1)-stack flattener for top-level NCat (and NGroup when unwrap-grp? holds).
+  (def- flat-work ((cur (list Node)) (stk (list (list Node))) (unwrap-grp? bool) (acc (list Node))) -> (list Node)
+    (cond
+      ((null cur)
+       (if (null stk) (reverse acc) (flat-work (car stk) (cdr stk) unwrap-grp? acc)))
+      (t
+       (let ((nd (car cur)) (rest (cdr cur)))
+         (match nd
+           ((NEmpty) (flat-work rest stk unwrap-grp? acc))
+           ((NCat xs) (flat-work xs (if (null rest) stk (cons rest stk)) unwrap-grp? acc))
+           ((NGroup _g x)
+            (if unwrap-grp?
+              (flat-work (list x) (if (null rest) stk (cons rest stk)) unwrap-grp? acc)
+              (flat-work rest stk unwrap-grp? (cons nd acc))))
+           (_ (flat-work rest stk unwrap-grp? (cons nd acc))))))))
 
-  ;; Flattens list xs onto tail in order.
-  (def- flat-cat-list ((xs (list Node)) (tail (list Node))) -> (list Node)
-    (if (null xs) tail (flat-cat (car xs) (flat-cat-list (cdr xs) tail))))
+  ;; Flatten top-level concatenations into a simple left-to-right list (preserving NGroup wrappers).
+  (def- flat-cat ((nd Node) (_tail (list Node))) -> (list Node)
+    (flat-work (list nd) nil nil nil))
 
   ;; Fills fixed capture group offsets into caps (length 2*ng, -1 = dynamic) from top-level unconditional sequence xs.
   ;; Encoding: >= 0 means st + v; <= -2 means e - (-2 - v). Partial fixed slots are kept for one-pass capture pruning.
@@ -904,16 +913,8 @@
     (if (null xs) acc (list-charset (cdr xs) (node-charset (car xs) acc))))
 
   ;; Unwrap top-level NCat and NGroup into a flat item list so adjacent literals across groups merge.
-  (def- flat-top ((nd Node) (tail (list Node))) -> (list Node)
-    (match nd
-      ((NEmpty) tail)
-      ((NGroup _g x) (flat-top x tail))
-      ((NCat xs) (flat-top-list xs tail))
-      (_ (cons nd tail))))
-
-  ;; Flattens list xs onto tail, unwrapping NGroup and NCat.
-  (def- flat-top-list ((xs (list Node)) (tail (list Node))) -> (list Node)
-    (if (null xs) tail (flat-top (car xs) (flat-top-list (cdr xs) tail))))
+  (def- flat-top ((nd Node) (_tail (list Node))) -> (list Node)
+    (flat-work (list nd) nil t nil))
 
   ;; One required literal run discovered along the top-level concatenation.
   (struct LitRun (s str) (mn i64) (mx i64) (pre i64-vec))
