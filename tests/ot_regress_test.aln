@@ -108,8 +108,33 @@
                     ((r/Err _) nil))))
     (and sub-ok fast-ok)))
 
+;; Fills a scrambled n x n cost matrix forcing >1,000 network simplex pivots for Wasm32 O(1)-stack testing.
+(def- scrambled-cost ((c !f64-vec) (i i64) (j i64) (n i64)) -> f64-vec
+  (cond
+    ((fx>= i n) c)
+    ((fx>= j n) (scrambled-cost c (fx+ i 1) 0 n))
+    (t (let* ((h (fxand (fx* (fx+ (fx* i 131) (fx* j 977)) 2654435761) 65535))
+              (wv (f64/ (f64 h) 65535.0)))
+         (scrambled-cost (f64-vec-set c (fx+ (fx* i n) j) wv) i (fx+ j 1) n)))))
+
+;; Verifies ot-sliced-w2 (4,000 directions) and ot-emd (140x140 scrambled) stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def ot-wasm-o1-stack () -> bool
+  (let* ((x (f64-vec-from-list (list 0.0 0.0 1.0 0.0 0.0 1.0 1.0 1.0)))
+         (y (f64-vec-from-list (list 1.0 1.0 2.0 1.0 1.0 2.0 2.0 2.0)))
+         (a4 (f64-vec-make 4 0.25))
+         (sw-ok (match (w/ot-sliced-w2 x a4 y a4 2 4000 nil (e/ot-default-limits))
+                  ((r/Ok v) (and (num/finite? v) (f64> v 0.0)))
+                  ((r/Err _) nil)))
+         (n 140)
+         (an (f64-vec-make n (f64/ 1.0 (f64 n))))
+         (cn (scrambled-cost (f64-vec-make (fx* n n) 0.0) 0 0 n))
+         (emd-ok (match (e/ot-emd an an cn (e/ot-default-limits))
+                   ((r/Ok sol) (and (num/finite? (e/OtEmd-cost sol)) (not (f64< (e/OtEmd-cost sol) 0.0))))
+                   ((r/Err _) nil))))
+    (and sw-ok emd-ok)))
+
 ;; Records every individual status, including when the entire suite is fed the unfixed library.
 (def main () -> str
   (let ((checks (list (h1-tiny) (h1-rank) (and (h1-large) (m1-wide-support))
-                  (h2-tiny) (h2-standard) (m3-conditioned) (and (m3-scale) (bary-subnormal-and-fast)))))
+                  (h2-tiny) (h2-standard) (m3-conditioned) (and (m3-scale) (bary-subnormal-and-fast) (ot-wasm-o1-stack)))))
     (cat (str checks) (if (equal checks (list t t t t t t t)) " OT_REVIEW_OK ALL_TESTS_PASSED" " OT_REVIEW_FAILED"))))

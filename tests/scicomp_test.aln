@@ -494,7 +494,13 @@
     (assert-true (fx= (len (ok (ip/interp2d-eval-vec g3 (f64-vec-make 4 1.0) (f64-vec-make 4 0.0)) "vec")) 4) "batch grid eval")
     (assert-err (ip/interp2d-eval-vec g3 (f64-vec-make 4 1.0) (f64-vec-make 3 0.0)) "batch length mismatch")
     (assert-err (ip/interp2d-bicubic gx gy (f64-vec-make 29 0.0) nil) "grid z length")
-    (assert-err (ip/interp2d-bilinear (f64-vec-from-list (list 0.0 0.0 1.0)) gy (f64-vec-make 15 0.0) nil) "grid duplicate axis")))
+    (assert-err (ip/interp2d-bilinear (f64-vec-from-list (list 0.0 0.0 1.0)) gy (f64-vec-make 15 0.0) nil) "grid duplicate axis")
+    (let* ((wx (f64-vec-from-list (list -1.0e308 1.0e308)))
+           (wy (f64-vec-from-list (list 0.0 1.0)))
+           (wz (f64-vec-from-list (list 0.0 0.0 10.0 10.0)))
+           (gw (ok (ip/interp2d-bilinear wx wy wz nil) "wide-span bilinear")))
+      (close (ip/interp2d-eval gw 0.0 0.5) 5.0 1.0e-12 "wide-span bilinear midpoint")
+      (close (ip/interp2d-eval gw 1.0e308 0.5) 10.0 1.0e-12 "wide-span bilinear endpoint"))))
 
 ;; Adaptive quadrature on smooth, oscillatory, singular and infinite integrals, with statuses.
 (def- test-quad () -> bool
