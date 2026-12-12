@@ -3015,11 +3015,14 @@ def xa_air_opt_r496_selftest():
         if (not (f_pw is None))
         else None
     )
-    return xa_air_opt_licm_st_fails(
-        [
-            xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
-            xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
-        ],
-        None
+    return append(
+        xa_air_opt_licm_st_fails(
+            [
+                xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
+                xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
+            ],
+            None
+        ),
+        xa_air_opt_l_c3_selftest()
     )
 

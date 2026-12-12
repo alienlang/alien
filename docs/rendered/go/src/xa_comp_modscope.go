@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 150 fns, 0 structs | 17 effectful]
+// [Alien pure view (go) | 151 fns, 0 structs | 17 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1762,7 +1762,7 @@ func xaObjFsX64RetErr(retTy any, onErr any, acc any) any {
 	if alEqual(retTy, "void") {
 		return alCons([]any{21}, acc)
 	} else if (alEqual(retTy, "f64") || alEqual(retTy, "f32")) {
-		return alCons([]any{21}, alCons([]any{85, 0, 0}, acc))
+		return alCons([]any{21}, alCons([]any{168, 0, 0}, acc))
 	} else if (v == 0) {
 		return alCons([]any{21}, alCons([]any{27, 0, 0}, acc))
 	} else {
@@ -1900,56 +1900,54 @@ func xaObjFsAirBlksCallees(blks any, b any, nb any, fnLblMap any, vt any, reqFix
 		targs := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
 		if (alHead(ir) == nil) {
 			return alCons(nil, nil)
-		} else {
-			if (alEqual(top, "ret") && pairp(targs) && (alTail(targs) == nil)) {
-				rv := alHead(targs)
-				rvOk := alOr(
-					(reqFix == nil),
-					func() any {
-						return alOr(
-							alAnd(
-								alEq(xaAirVOpTag(rv), alSym("imm-i")),
-								func() any {
-									return xaAirLFixnumFits(xaAirVOpArg1(rv))
-								},
-							),
+		} else if (alEqual(top, "ret") && pairp(targs) && (alTail(targs) == nil)) {
+			rv := alHead(targs)
+			rvOk := alOr(
+				(reqFix == nil),
+				func() any {
+					return alOr(
+						alAnd(
+							alEq(xaAirVOpTag(rv), alSym("imm-i")),
 							func() any {
-								return alAnd(
-									alEq(xaAirVOpTag(rv), alSym("var")),
-									func() any {
-										return xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(rv), vt), "fix")
-									},
-								)
+								return xaAirLFixnumFits(xaAirVOpArg1(rv))
 							},
-						)
-					},
-				)
-				if alTruthy(rvOk) {
-					return xaObjFsAirBlksCallees(blks, alWrap((b + 1)), nb, fnLblMap, vt, reqFix, alTail(ir))
-				} else {
-					return alCons(nil, nil)
-				}
-			} else if (alEqual(top, "jump") || alEqual(top, "br")) {
-				return xaObjFsAirBlksCallees(blks, alWrap((b + 1)), nb, fnLblMap, vt, reqFix, alTail(ir))
-			} else if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) {
-				cnm := xaAirVCalleeName(targs)
-				clbl := func() any { if stringp(cnm) { return xaObjResolveFnLbl(cnm, fnLblMap) }; return nil }()
-				if stringp(clbl) {
-					return xaObjFsAirBlksCallees(
-						blks,
-						alWrap((b + 1)),
-						nb,
-						fnLblMap,
-						vt,
-						reqFix,
-						alCons(alCons(clbl, reqFix), alTail(ir)),
+						),
+						func() any {
+							return alAnd(
+								alEq(xaAirVOpTag(rv), alSym("var")),
+								func() any {
+									return xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(rv), vt), "fix")
+								},
+							)
+						},
 					)
-				} else {
-					return alCons(nil, nil)
-				}
+				},
+			)
+			if alTruthy(rvOk) {
+				return xaObjFsAirBlksCallees(blks, alWrap((b + 1)), nb, fnLblMap, vt, reqFix, alTail(ir))
 			} else {
 				return alCons(nil, nil)
 			}
+		} else if (alEqual(top, "jump") || alEqual(top, "br")) {
+			return xaObjFsAirBlksCallees(blks, alWrap((b + 1)), nb, fnLblMap, vt, reqFix, alTail(ir))
+		} else if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) {
+			cnm := xaAirVCalleeName(targs)
+			clbl := func() any { if stringp(cnm) { return xaObjResolveFnLbl(cnm, fnLblMap) }; return nil }()
+			if stringp(clbl) {
+				return xaObjFsAirBlksCallees(
+					blks,
+					alWrap((b + 1)),
+					nb,
+					fnLblMap,
+					vt,
+					reqFix,
+					alCons(alCons(clbl, reqFix), alTail(ir)),
+				)
+			} else {
+				return alCons(nil, nil)
+			}
+		} else {
+			return alCons(nil, nil)
 		}
 	}
 }
@@ -2012,12 +2010,12 @@ func xaObjFsCallSigOkP(params any, retTy any) any {
 	)
 }
 
-// Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap stores `41/43/45`, no `%gs:`, no syscall, no indirect call/jmp).
+// Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap loads/stores `40..45/190`, no XMM `220`, no `%gs:`, no syscall, no indirect call/jmp).
 // local
 func xaObjFsX64OpOkP(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 44, 51, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 69, 76, 77, 78, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 163, 183, 190, 191, 207, 220:
+	case 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 51, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 67, 69, 76, 77, 78, 137, 138, 139, 140, 141, 142, 143, 144, 145, 148, 163, 183, 189, 191, 207:
 		return true
 	case alSym("otherwise"):
 		return nil
@@ -2095,9 +2093,6 @@ func xaObjFsX64DstReg(ins any) any {
 		(op == 36) ||
 		(op == 37) ||
 		(op == 38) ||
-		(op == 40) ||
-		(op == 42) ||
-		(op == 44) ||
 		(op == 56) ||
 		(op == 57) ||
 		(op == 58) ||
@@ -2109,14 +2104,16 @@ func xaObjFsX64DstReg(ins any) any {
 		(op == 69) ||
 		(op == 77) ||
 		(op == 78) ||
+		(op == 137) ||
+		(op == 138) ||
+		(op == 139) ||
 		(op == 141) ||
 		(op == 143) ||
 		(op == 148) ||
-		(op == 149) ||
 		(op == 163) ||
 		(op == 183) ||
-		(op == 207) ||
-		(op == 220)) {
+		(op == 189) ||
+		(op == 207)) {
 		return nth(1, ins)
 	} else if ((op == 76) || (op == 140) || (op == 145)) {
 		return nth(2, ins)
@@ -2309,6 +2306,10 @@ func xaObjFsX64BlkStep(xs any, st any, slotM any, sOffs any, codeOk any, need an
 					)
 				},
 			)
+			isEpilMovRsp := (alEq(st, alSym("framed")) &&
+				alEqual(ins, []any{1, 4, 5}) &&
+				pairp(alTail(xs)) &&
+				alEqual(alHead(alTail(xs)), []any{19, 5}))
 			isEpilPop := alAnd(
 				alEq(st, alSym("framed")),
 				func() any {
@@ -2371,6 +2372,8 @@ func xaObjFsX64BlkStep(xs any, st any, slotM any, sOffs any, codeOk any, need an
 					return alCat("disallowed data target ", dat)
 				} else if (alEq(st, alSym("pre")) && ((op == 18) || (op == 19) || (op == 20) || alTruthy(isCall))) {
 					return "stack/call before prologue"
+				} else if (alEq(st, alSym("pre")) && alEqual(dst, 4)) {
+					return "clobbered rsp before prologue"
 				} else if (alEq(st, alSym("pre")) && alTruthy(xaObjFsX64CsaveP(dst))) {
 					return alCat("pre-frame csave write ", alStr(dst))
 				} else if (alEq(st, alSym("framed")) &&
@@ -2378,6 +2381,8 @@ func xaObjFsX64BlkStep(xs any, st any, slotM any, sOffs any, codeOk any, need an
 					return "unbalanced push/pop"
 				} else if (alEq(st, alSym("framed")) && alEqual(dst, 5)) {
 					return "clobbered rbp"
+				} else if (alEq(st, alSym("framed")) && alEqual(dst, 4) && (!alTruthy(isEpilMovRsp))) {
+					return "clobbered rsp"
 				} else if alTruthy(badStore) {
 					return "store outside framed local spill slots"
 				} else if (alEq(st, alSym("framed")) && alTruthy(xaObjFsX64CsaveP(dst)) && (!(alHas(slotM, dst)))) {
@@ -2684,12 +2689,8 @@ func xaObjFsA64RetErr(retTy any, onErr any, acc any) any {
 		return alCons([]any{alSym("ret")}, acc)
 	} else if (alEqual(retTy, "f64") || alEqual(retTy, "f32")) {
 		return alCons([]any{alSym("ret")}, alCons([]any{alSym("fmov-dx"), 0, 0}, alCons([]any{alSym("movz"), 0, 0, 0}, acc)))
-	} else if ((v >= 0) && (v <= 65535)) {
-		return alCons([]any{alSym("ret")}, alCons([]any{alSym("movz"), 0, v, 0}, acc))
-	} else if ((v < 0) && (v >= -65536)) {
-		return alCons([]any{alSym("ret")}, alCons([]any{alSym("movn"), 0, alWrap((-1 - v)), 0}, acc))
 	} else {
-		return alCons([]any{alSym("ret")}, xaBeA64JitEmitMov64Onto(0, v, acc))
+		return alCons([]any{alSym("ret")}, xaBeA64EmitImm64Onto(0, v, acc))
 	}
 }
 
@@ -3065,6 +3066,10 @@ func xaObjFsA64BlkStep(xs any, st any, slotM any, sOffs any, codeOk any, need an
 					)
 				},
 			)
+			isEpilMovSp := (alEq(st, alSym("framed")) &&
+				alEqual(ins, []any{alSym("mov-rr"), 31, 29}) &&
+				pairp(alTail(xs)) &&
+				alEqual(alHead(alTail(xs)), []any{alSym("ldp-post"), 29, 30, 31, 2}))
 			isEpilLdp := alAnd(
 				alEq(st, alSym("framed")),
 				func() any {
@@ -3119,14 +3124,23 @@ func xaObjFsA64BlkStep(xs any, st any, slotM any, sOffs any, codeOk any, need an
 			}()
 			wrOk := func() any {
 				if alEq(st, alSym("pre")) {
-					return ((!alTruthy(xaObjFsA64CsaveP(wr1))) && (!alTruthy(xaObjFsA64CsaveP(wr2))))
+					return ((!(alEqual(wr1, 31))) &&
+						(!(alEqual(wr2, 31))) &&
+						(!alTruthy(xaObjFsA64CsaveP(wr1))) &&
+						(!alTruthy(xaObjFsA64CsaveP(wr2))))
 				} else {
-					return ((!(alEqual(wr1, 29))) &&
-						(!(alEqual(wr1, 30))) &&
-						(!(alEqual(wr2, 29))) &&
-						(!(alEqual(wr2, 30))) &&
-						((!alTruthy(xaObjFsA64CsaveP(wr1))) || alHas(slotM, wr1)) &&
-						((!alTruthy(xaObjFsA64CsaveP(wr2))) || alHas(slotM, wr2)))
+					return alAnd(
+						alOr((!(alEqual(wr1, 31))), func() any { return isEpilMovSp }),
+						func() any {
+							return ((!(alEqual(wr2, 31))) &&
+								(!(alEqual(wr1, 29))) &&
+								(!(alEqual(wr1, 30))) &&
+								(!(alEqual(wr2, 29))) &&
+								(!(alEqual(wr2, 30))) &&
+								((!alTruthy(xaObjFsA64CsaveP(wr1))) || alHas(slotM, wr1)) &&
+								((!alTruthy(xaObjFsA64CsaveP(wr2))) || alHas(slotM, wr2)))
+						},
+					)
 				}
 			}()
 			ok := alAnd(
@@ -3437,6 +3451,24 @@ func xaObjFsA64TrampsLoop(exps any, fnLblMap any, idx any, need any, acc any) an
 	}
 }
 
+// Collect any control/data label referenced in AArch64 freestanding IR that is missing from `def-m`.
+// local
+func xaObjFsA64ExtRefs(insts any, defM any, acc any) any {
+	if (insts == nil) {
+		return acc
+	} else {
+		ins := alHead(insts)
+		c := xaObjFsA64CtlTarget(ins)
+		d := xaObjFsA64DataTarget(ins)
+		lbl := func() any { if stringp(c) { return c }; return d }()
+		return xaObjFsA64ExtRefs(
+			alTail(insts),
+			defM,
+			func() any { if (stringp(lbl) && (alGet(defM, lbl) == nil)) { return alCons(lbl, acc) }; return acc }(),
+		)
+	}
+}
+
 // Build freestanding zero-GC, zero-libc, `0`-undefined-symbol AArch64 IR payload for `xa-obj-a64-build-bundle`.
 func xaObjBuildA64FreestandingIr(lmod1 any, cmod0 any, topFn any, exps any, exts any, cbs any, libPfx any, fnLblMap any, uIrs any) any {
 	_v := xaObjFsValidate(lmod1, cmod0, topFn, exps, exts, cbs)
@@ -3445,6 +3477,9 @@ func xaObjBuildA64FreestandingIr(lmod1 any, cmod0 any, topFn any, exps any, exts
 	helpIr := xaObjFsA64EmitHelpers(uIrs, alTail(tr), nil)
 	codeAll := xaAppendFast(xaObjFsA64Lifecycle(libPfx), xaAppendFast(alHead(tr), helpIr))
 	dataAll := xaBeA64X86dataToA64Loop(xaObjFsDataX64(), nil)
+	defM := xaObjFsA64LocalDefs(dataAll, xaObjFsA64LocalDefs(codeAll, map[any]any{}))
+	extSyms := xaObjFsA64ExtRefs(codeAll, defM, nil)
+	_z := func() any { if (extSyms == nil) { return true }; return func() any { panic(alCat("--freestanding internal error: unresolved AArch64 external symbols: ", alStr(extSyms))) }() }()
 	gdefs := xaAppendFast(xaObjLifeNamesOpt(libPfx, nil), xaObjExportCSyms(exps, nil))
 	return []any{codeAll, dataAll, 0, gdefs, nil, xaCmodXcmdbg(cmod0)}
 }
