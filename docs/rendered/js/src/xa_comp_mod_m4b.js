@@ -1188,11 +1188,11 @@ function xaAirM4bParFusedBeLoop(lfuncs, fnLblMap, dataMap, mod, sst, sdefs, targ
 }
 
 /**
- * Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
- * codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
+ * Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
+ * codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
  */
 // local
-function xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, nhrCtx, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, kdCtx) {
+function xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, ptwNogc, nhrCtx, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, kdCtx) {
   if ((hfuncs === null)) {
     return [mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc];
   } else {
@@ -1222,7 +1222,18 @@ function xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTb
         )
     );
     const rr = (al_truthy(jit1) ? cons(rtSeen, rtAcc) : xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc));
-    const res = xaBeX64CompileFnWithFactsNhr(afn4, fnLblMap, dataMap, mod, null, null, target, null, null, nhrCtx);
+    const res = xaBeX64CompileFnWithFactsNhr(
+      afn4,
+      fnLblMap,
+      dataMap,
+      mod,
+      null,
+      null,
+      target,
+      null,
+      ptwNogc,
+      nhrCtx
+    );
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
@@ -1235,7 +1246,7 @@ function xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTb
       const streamed = xaParStreamFn(opt, sst, sdefs);
       const nsst = head(streamed);
       const nsdefs = tail(streamed);
-      return xaAirM4bParFusedStreamLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), nsst, nsdefs, target, nhrCtx, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx, kdCtx);
+      return xaAirM4bParFusedStreamLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), nsst, nsdefs, target, ptwNogc, nhrCtx, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx, kdCtx);
     }
   }
 }
@@ -1278,7 +1289,7 @@ function xaAirM4bParFusedChunkLoopEx(hfuncs, dataKinds, fnLblMap, dataMap, bcloT
   const ptwNogc = (pairp(ptwFacts) ? head(ptwFacts) : null);
   const ptwNhr = (pairp(ptwFacts) ? tail(ptwFacts) : null);
   if ((xaListLen(hfuncs) > 128n)) {
-    return xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, (
+    return xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, ptwNogc, (
       (ptwNhr === null)
         ? cons(sym("local"), xaAirRaTargetX64ForNhr(target))
         : cons(ptwNhr, xaAirRaTargetX64ForNhr(target))

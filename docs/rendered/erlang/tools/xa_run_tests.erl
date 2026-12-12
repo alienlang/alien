@@ -3024,6 +3024,14 @@ xrt_mt_ml_jobs(Cfg) ->
             300
         ),
         xrt_cmd_job(
+            "a64-branch-mulovf-pairing",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", nil),
+            Env,
+            Wd,
+            300
+        ),
+        xrt_cmd_job(
             "r1-u8-vec-word-copy-fill",
             "",
             xrt_aln_script(Repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", nil),

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 62 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 63 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1900,6 +1900,7 @@ pub fn xa_be_a64_selftest() -> Val {
         al_truthy(&(xa_be_a64_neon_selftest())) &&
         al_truthy(&(xa_be_a64_w256_selftest())) &&
         al_truthy(&(xa_be_a64_scalar_dens_selftest())) &&
+        al_truthy(&(xa_be_a64_opt_codegen_selftest())) &&
         al_truthy(&(xa_be_a64_p4_codegen_selftest())) &&
         al_truthy(&(xa_be_a64_r2_codegen_selftest())) &&
         al_truthy(&(xa_be_a64_r3_codegen_selftest())) &&
@@ -3247,7 +3248,7 @@ fn xa_be_a64_selftest_r3_checks_combined_rt(shk_u: Val, rx_l64: Val, rx_l32: Val
     );
     let rt_full_pr = xa_air_rt_full_mod_and_lbl_map("aarch64");
     let rt_shk_pr = xa_air_rt_shaken_mod_and_lbl_map_opts("aarch64", shk_u, None, None);
-    let r3_src = "(air-module r3_test (attrs privileged)\n              (func leaf_ok ((x i64) (y i64) (flag b1)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64) (flag b1))\n                  (br flag (bt) (bf)))\n                (block bt ()\n                  (= (z i64) (l.add x y))\n                  (= (c b1) (l.eq z (i 0)))\n                  (br c (bz) (bnz)))\n                (block bf ()\n                  (= (s i64) (l.select flag (i 42) (i 0)))\n                  (ret s))\n                (block bz ()\n                  (ret (i 1)))\n                (block bnz ()\n                  (ret z)))\n              (func leaf_need_frame ((x i64) (y i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64))\n                  (= ((h i64) (ov b1)) (l.mul.ovf x (i 3)))\n                  (= (c b1) (l.eq h (i 0)))\n                  (br c (bt) (bf)))\n                (block bt ()\n                  (ret (i 7)))\n                (block bf ()\n                  (ret h)))\n              (func leaf_mulh ((x i64) (y i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64))\n                  (= (h0 i64) (l.mulh x y))\n                  (= (h1 i64) (l.umulh x y))\n                  (= (s i64) (l.add h0 h1))\n                  (ret s)))\n              (func tbz_demo ((x i64) (y i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64))\n                  (= (m0 i64) (l.and x (i 8)))\n                  (= (c0 b1) (l.ne m0 (i 0)))\n                  (br c0 (bset) (bclr)))\n                (block bset ()\n                  (= (m1 i64) (l.and y (i 16)))\n                  (= (c1 b1) (l.eq m1 (i 0)))\n                  (br c1 (b1set) (b1clr)))\n                (block bclr ()\n                  (ret (i 0)))\n                (block b1set ()\n                  (ret (i 1)))\n                (block b1clr ()\n                  (ret (i 2))))\n              (func mem_ops ((d ptr) (s ptr) (n i64)) -> (i64)\n                (attrs (effects read write) (caps))\n                (block entry ((d ptr) (s ptr) (n i64))\n                  (l.memcpy d s n)\n                  (l.memset d (i 65) n)\n                  (ret n))))";
+    let r3_src = "(air-module r3_test (attrs privileged)\n              (func leaf_ok ((x i64) (y i64) (flag b1)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64) (flag b1))\n                  (br flag (bt) (bf)))\n                (block bt ()\n                  (= (z i64) (l.add x y))\n                  (= (c b1) (l.eq z (i 0)))\n                  (br c (bz) (bnz)))\n                (block bf ()\n                  (= (s i64) (l.select flag (i 42) (i 0)))\n                  (ret s))\n                (block bz ()\n                  (ret (i 1)))\n                (block bnz ()\n                  (ret z)))\n              (func leaf_need_frame ((x ptr) (y i64)) -> (i64)\n                (attrs (effects read) (caps))\n                (block entry ((x ptr) (y i64))\n                  (= (h i64) (l.loadx (type i64) x y (i 3) (i 0)))\n                  (= (c b1) (l.eq h (i 0)))\n                  (br c (bt) (bf)))\n                (block bt ()\n                  (ret (i 7)))\n                (block bf ()\n                  (ret h)))\n              (func leaf_mulh ((x i64) (y i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64))\n                  (= (h0 i64) (l.mulh x y))\n                  (= (h1 i64) (l.umulh x y))\n                  (= (s i64) (l.add h0 h1))\n                  (ret s)))\n              (func tbz_demo ((x i64) (y i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64))\n                  (= (m0 i64) (l.and x (i 8)))\n                  (= (c0 b1) (l.ne m0 (i 0)))\n                  (br c0 (bset) (bclr)))\n                (block bset ()\n                  (= (m1 i64) (l.and y (i 16)))\n                  (= (c1 b1) (l.eq m1 (i 0)))\n                  (br c1 (b1set) (b1clr)))\n                (block bclr ()\n                  (ret (i 0)))\n                (block b1set ()\n                  (ret (i 1)))\n                (block b1clr ()\n                  (ret (i 2))))\n              (func mem_ops ((d ptr) (s ptr) (n i64)) -> (i64)\n                (attrs (effects read write) (caps))\n                (block entry ((d ptr) (s ptr) (n i64))\n                  (l.memcpy d s n)\n                  (l.memset d (i 65) n)\n                  (ret n))))";
     let r3_pr = xa_air_parse_str(r3_src);
     let r3_mod = if al_truthy(&(head(r3_pr))) {
         tail(r3_pr)
@@ -5423,6 +5424,277 @@ pub fn xa_be_a64_scalar_dens_selftest() -> Val {
         mul3,
         sym("cs-id"),
         cs_id
+    ]
+)));
+    }
+}
+
+/// Unit & adversarial tests for AArch64 mul.ovf strength reduction, tbz/cbz loop rotation, chunk-local external
+/// branch veneer reuse, ubfiz/cset-csel/cset-cbz/and-cmp0/tail-merge peepholes, and NEON i64x2/f64x2 reduce.
+pub fn xa_be_a64_opt_codegen_selftest() -> Val {
+    let src = "(air-module opt_cg\n                (func mul8_ovf ((x i64)) -> (i64)\n                  (attrs (effects) (caps))\n                  (block entry ((x i64))\n                    (= ((p i64) (ov b1)) (l.mul.ovf x (i 8)))\n                    (br ov (bov) (bok)))\n                  (block bov () (ret (i -1)))\n                  (block bok () (ret p)))\n                (func mulm1_ovf ((x i64)) -> (i64)\n                  (attrs (effects) (caps))\n                  (block entry ((x i64))\n                    (= ((p i64) (ov b1)) (l.mul.ovf x (i -1)))\n                    (br ov (bov) (bok)))\n                  (block bov () (ret (i 0)))\n                  (block bok () (ret p)))\n                (func mul0_ovf ((x i64)) -> (i64)\n                  (attrs (effects) (caps))\n                  (block entry ((x i64))\n                    (= ((p i64) (ov b1)) (l.mul.ovf x (i 0)))\n                    (br ov (bov) (bok)))\n                  (block bov () (ret (i -1)))\n                  (block bok () (ret p)))\n                (func mul1_ovf ((x i64)) -> (i64)\n                  (attrs (effects) (caps))\n                  (block entry ((x i64))\n                    (= ((p i64) (ov b1)) (l.mul.ovf x (i 1)))\n                    (br ov (bov) (bok)))\n                  (block bov () (ret (i -1)))\n                  (block bok () (ret p)))\n                (func mul3_ovf ((x i64)) -> (i64)\n                  (attrs (effects) (caps))\n                  (block entry ((x i64))\n                    (= ((p i64) (ov b1)) (l.mul.ovf x (i 3)))\n                    (br ov (bov) (bok)))\n                  (block bov () (ret (i 0)))\n                  (block bok () (ret p)))\n                (func red_v2 ((a (vec i64 2)) (b (vec f64 2))) -> (f64)\n                  (attrs (effects) (caps))\n                  (block entry ((a (vec i64 2)) (b (vec f64 2)))\n                    (= (m i64) (v.reduce (sym mul) (type (vec i64 2)) a))\n                    (= (d f64) (v.reduce (sym mul) (type (vec f64 2)) b))\n                    (= (fm f64) (l.cvt.f64.i64 m))\n                    (= (r f64) (l.fadd fm d))\n                    (ret r))))";
+    let pr = xa_air_parse_str(src);
+    let m = if al_truthy(&(head(pr))) {
+        tail(pr)
+    } else {
+        panic!("{}", concat("opt-cg parse: ", tail(pr)))
+    };
+    let fm = map_put(map_put(map_put(map_put(map_put(map_put(HashMap::new(), "red_v2", vec!["xfn_red_v2", "xclo_red_v2", 2]), "mul3_ovf", vec!["xfn_mul3_ovf", "xclo_mul3_ovf", 1]), "mul1_ovf", vec!["xfn_mul1_ovf", "xclo_mul1_ovf", 1]), "mul0_ovf", vec!["xfn_mul0_ovf", "xclo_mul0_ovf", 1]), "mulm1_ovf", vec!["xfn_mulm1_ovf", "xclo_mulm1_ovf", 1]), "mul8_ovf", vec!["xfn_mul8_ovf", "xclo_mul8_ovf", 1]);
+    let cr = xa_be_a64_compile_mod_opts(m, fm, xa_cmod_new(), None, true);
+    let _chk = (if al_truthy(&(xa_air_err_p(cr))) { panic!("{}", tail(cr)) } else { None });
+    let irs = nth(0, tail(cr));
+    let ir_m8 = nth(0, irs);
+    let ir_mm1 = nth(1, irs);
+    let ir_m0 = nth(2, irs);
+    let ir_m1 = nth(3, irs);
+    let ir_m3 = nth(4, irs);
+    let ir_rv = nth(5, irs);
+    let vfn1 = vec![vec![sym("lbl"), "f1"], vec![sym("bcond"), "ls", "rt_sb_stack_err"], vec![sym("ret")]];
+    let vfn2 = vec![vec![sym("lbl"), "f2"], vec![sym("bcond"), "ls", "rt_sb_stack_err"], vec![sym("ret")]];
+    let s0 = xa_be_a64_stream_new(0, HashMap::new());
+    let s1 = xa_be_a64_stream_add_fn_ir(vfn1, 4194304, s0);
+    let s2 = xa_be_a64_stream_add_fn_ir(vfn2, 4194304, s1);
+    let s_far0 = vec![950000, nth(1, s1), None, None, 0, None];
+    let s_far1 = xa_be_a64_stream_add_fn_ir(vfn2, 4194304, s_far0);
+    let ven_ok = (
+        (nth(0, s1) == 12) &&
+        (
+            (nth(0, s2) == 20) &&
+            (
+                (nth(0, s_far1) == 950012) &&
+                (
+                    (nth(1, s1)).contains_key(".L_a64ven_rt_sb_stack_err") &&
+                    (!(al_truthy(&(xa_be_a64_ir_has_op_p(nth(5, s1), ".L_a64ven_rt_sb_stack_err")))))
+                )
+            )
+        )
+    );
+    let rot_ir = xa_be_a64_rot_run(
+        vec![
+            vec![sym("lbl"), "rf"],
+            vec![sym("movz"), 0, 0, 0],
+            vec![sym("lbl"), 10],
+            vec![sym("tbz"), 1, 63, 20],
+            vec![sym("add-i"), 1, 1, 1],
+            vec![sym("b"), 10],
+            vec![sym("lbl"), 20],
+            vec![sym("ret")]
+        ]
+    );
+    let p_ubf = xa_be_a64_peephole(
+        vec![
+            vec![sym("lbl"), "pu"],
+            vec![sym("ubfm"), 0, 0, 61, 60],
+            vec![sym("and-bm"), 0, 0, 0, 7],
+            vec![sym("ret")]
+        ]
+    );
+    let p_m17 = xa_be_a64_peephole(
+        vec![
+            vec![sym("lbl"), "pm"],
+            vec![sym("mov-rr"), 17, 16],
+            vec![sym("stur-x"), 17, 29, -16],
+            vec![sym("ret")]
+        ]
+    );
+    let p_epi = xa_be_a64_peephole(
+        vec![
+            vec![sym("lbl"), "pe"],
+            vec![sym("cbz"), 0, 10],
+            vec![sym("adr-ldr-x"), 0, "xsym_a"],
+            vec![sym("ret")],
+            vec![sym("lbl"), 10],
+            vec![sym("adr-ldr-x"), 0, "xsym_a"],
+            vec![sym("ret")]
+        ]
+    );
+    let p_xq = xa_be_a64_peephole(
+        vec![
+            vec![sym("lbl"), "px"],
+            vec![sym("cbz"), 0, 10],
+            vec![sym("adr-ldr-x"), 0, "xq_0"],
+            vec![sym("ret")],
+            vec![sym("lbl"), 10],
+            vec![sym("adr-ldr-x"), 0, "xq_0"],
+            vec![sym("ret")]
+        ]
+    );
+    let pp_cneg = xa_be_a64_post_peep(
+        vec![
+            vec![sym("lbl"), "pc"],
+            vec![sym("cmp-i"), 1, 0],
+            vec![sym("neg-r"), 4, 1],
+            vec![sym("cset"), 3, "lt"],
+            vec![sym("cmp-i"), 3, 0],
+            vec![sym("csel"), 1, 4, 1, "ne"],
+            vec![sym("mov-rr"), 0, 1],
+            vec![sym("str-x"), 31, 28, 224],
+            vec![sym("ret")]
+        ],
+        HashMap::new(),
+        None,
+        None
+    );
+    let pp_ubw = xa_be_a64_post_peep(
+        vec![
+            vec![sym("lbl"), "pw"],
+            vec![sym("ubfm"), 2, 0, 0, 31],
+            vec![sym("stur-w"), 2, 1, 32],
+            vec![sym("str-x"), 31, 28, 224],
+            vec![sym("ret")]
+        ],
+        HashMap::new(),
+        None,
+        None
+    );
+    let pp_ubw_mv = xa_be_a64_post_peep(
+        vec![
+            vec![sym("lbl"), "pw2"],
+            vec![sym("ubfm"), 2, 0, 0, 31],
+            vec![sym("stur-w"), 2, 1, 32],
+            vec![sym("str-x"), 31, 28, 224],
+            vec![sym("ret")]
+        ],
+        HashMap::new(),
+        None,
+        true
+    );
+    let ok = if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_m8, vec![sym("cmp-r-asr"), 0, 16, 3]))) {
+        if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_m8, sym("smulh")))))) {
+            if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_m8, sym("stp-pre")))))) {
+                if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_mm1, vec![sym("subs-r"), 0, 31, 0]))) {
+                    if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_mm1, sym("smulh")))))) {
+                        if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_m0, sym("cmp-r")))))) {
+                            if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_m0, sym("smulh")))))) {
+                                if (xa_be_a64_ir_count_op_loop(ir_m0, sym("bcond"), 0) == 1) {
+                                    if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_m1, sym("cmp-r")))))) {
+                                        if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_m1, sym("smulh")))))) {
+                                            if (xa_be_a64_ir_count_op_loop(ir_m1, sym("bcond"), 0) == 1) {
+                                                if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_m3, sym("stp-pre")))))) {
+                                                    if al_truthy(&(xa_be_a64_ir_has_op_p(ir_rv, sym("v-umov-d")))) {
+                                                        if al_truthy(&(xa_be_a64_ir_has_op_p(ir_rv, sym("v-dup-d")))) {
+                                                            if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_rv, sym("stur-q")))))) {
+                                                                if al_truthy(&(ven_ok)) {
+                                                                    if al_truthy(&(xa_be_a64_ir_has_exact_op_p(rot_ir, vec![sym("tbnz"), 1, 63, 10]))) {
+                                                                        if al_truthy(&(xa_be_a64_ir_has_exact_op_p(p_ubf, vec![sym("ubfm"), 0, 0, 61, 4]))) {
+                                                                            if (!(al_truthy(&(xa_be_a64_ir_has_op_p(p_ubf, sym("and-bm")))))) {
+                                                                                if al_truthy(&(xa_be_a64_ir_has_exact_op_p(p_m17, vec![sym("stur-x"), 16, 29, -16]))) {
+                                                                                    if (xa_be_a64_ir_count_op_loop(p_epi, sym("adr-ldr-x"), 0) == 1) {
+                                                                                        if (xa_be_a64_ir_count_op_loop(p_xq, sym("adr-ldr-x"), 0) == 2) {
+                                                                                            if al_truthy(&(xa_be_a64_ir_has_exact_op_p(pp_cneg, vec![sym("csneg"), 1, 1, 1, "ge"]))) {
+                                                                                                if (!(al_truthy(&(xa_be_a64_ir_has_op_p(pp_cneg, sym("cset")))))) {
+                                                                                                    if al_truthy(&(xa_be_a64_ir_has_exact_op_p(pp_ubw, vec![sym("stur-w"), 0, 1, 32]))) {
+                                                                                                        if (!(al_truthy(&(xa_be_a64_ir_has_op_p(pp_ubw, sym("ubfm")))))) {
+                                                                                                            xa_be_a64_ir_has_op_p(pp_ubw_mv, sym("ubfm"))
+                                                                                                        } else {
+                                                                                                            None
+                                                                                                        }
+                                                                                                    } else {
+                                                                                                        None
+                                                                                                    }
+                                                                                                } else {
+                                                                                                    None
+                                                                                                }
+                                                                                            } else {
+                                                                                                None
+                                                                                            }
+                                                                                        } else {
+                                                                                            None
+                                                                                        }
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if al_truthy(&(ok)) {
+        true
+    } else {
+        panic!("{}", concat("a64 opt-codegen selftest failed: ", format_sexp(
+    vec![
+        sym("m8"),
+        ir_m8,
+        sym("mm1"),
+        ir_mm1,
+        sym("m3"),
+        ir_m3,
+        sym("rv"),
+        ir_rv,
+        sym("ven"),
+        ven_ok,
+        sym("rot"),
+        rot_ir,
+        sym("ubf"),
+        p_ubf,
+        sym("m17"),
+        p_m17,
+        sym("epi"),
+        p_epi,
+        sym("xq"),
+        p_xq,
+        sym("cneg"),
+        pp_cneg,
+        sym("ubw"),
+        pp_ubw,
+        sym("mv"),
+        pp_ubw_mv
     ]
 )));
     }

@@ -2603,6 +2603,24 @@ function xaBeA64PeepRunR6G4(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
         (d < 31n) &&
         (rn < 31n) &&
         pairp(r1) &&
+        al_eq(head(head(r1)), sym("and-bm")) &&
+        al_equal(nth(1n, head(r1)), d) &&
+        al_equal(nth(2n, head(r1)), d) &&
+        al_truthy((() => {
+          const ir1 = nth(3n, head(r1));
+          const lo = ((ir1 === 0n) ? 0n : al_wrap((64n - ir1)));
+          const hi = al_wrap((lo + nth(4n, head(r1))));
+          return (al_bool((lo <= lslK)) && al_bool((hi < 63n)));
+        })()))) {
+        const ir1 = nth(3n, head(r1));
+        const lo = ((ir1 === 0n) ? 0n : al_wrap((64n - ir1)));
+        const hi = al_wrap((lo + nth(4n, head(r1))));
+        const repl = ((hi < lslK) ? [sym("movz"), d, 0n, 0n] : [sym("ubfm"), d, rn, immr, al_wrap((hi - lslK))]);
+        return xaBeA64PeepRunR6(cons(repl, tail(r1)), cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt, cmpSig, mvclrP, edgeM, acc);
+      } else if ((al_truthy(isLsl) &&
+        (d < 31n) &&
+        (rn < 31n) &&
+        pairp(r1) &&
         (al_eq(head(head(r1)), sym("sbfm")) || al_eq(head(head(r1)), sym("ubfm"))) &&
         al_equal(nth(1n, head(r1)), d) &&
         al_equal(nth(2n, head(r1)), d) &&
@@ -5988,9 +6006,10 @@ function xaBeA64TrampRestTcX9(specs, acc) {
 /** Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`). */
 function xaBeA64TrampSharedHelpers() {
   const specs = xaBeA64TrampTcSpecs();
-  const a1 = xaBeA64TrampSaveTcX9(specs, [[sym("lbl"), "__xa_a64_tramp_tc_save"]]);
-  const a2 = xaBeA64TrampRestTcX9(specs, cons([sym("lbl"), "__xa_a64_tramp_tc_rest"], a1));
-  return reverse(a2);
+  const __th_1 = xaBeA64TrampSaveTcX9(specs, [[sym("lbl"), "__xa_a64_tramp_tc_save"]]);
+  const __th_2 = cons([sym("lbl"), "__xa_a64_tramp_tc_rest"], __th_1);
+  const __th_3 = xaBeA64TrampRestTcX9(specs, __th_2);
+  return reverse(__th_3);
 }
 
 /** Emit inline or outlined AArch64 15-slot TC save onto `acc`. */

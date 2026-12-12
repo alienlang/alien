@@ -900,16 +900,12 @@ fun xaBeA64EmitAluGpr(rrOp: Any?, kind: Any?, dstXloc: Any?, opA: Any?, opB: Any
             return xaBeA64StoreGpr(dstXloc, rD, __th_4)
         }
         else -> {
-            val t0 = xaBeA64PickGprTemp(if (dg >= 0L) listOf(dg) else null)
-            val tmp0 = xaBeA64FrTmp0(fr)
             val __th_1 = st
-            val __th_2 = xaBeA64EmitStoreOff("x", t0, 29L, tmp0, 17L, __th_1)
-            val __th_3 = xaBeA64LoadOpGpr(lhs, t0, locMap, vmap, fr, null, dataMap, __th_2)
-            val __th_4 = xaBeA64LoadOpGpr(rhs, 16L, locMap, vmap, fr, null, dataMap, __th_3)
-            val __th_5 = xaBeA64Emit(listOf(rrOp, rD, t0, 16L), __th_4)
-            val __th_6 = xaBeA64WrapRegWidth(rD, dty, true, __th_5)
-            val __th_7 = xaBeA64EmitLoadOff("x", t0, 29L, tmp0, 17L, __th_6)
-            return xaBeA64StoreGpr(dstXloc, rD, __th_7)
+            val __th_2 = xaBeA64LoadOpGpr(lhs, 17L, locMap, vmap, fr, null, dataMap, __th_1)
+            val __th_3 = xaBeA64LoadOpGpr(rhs, 16L, locMap, vmap, fr, null, dataMap, __th_2)
+            val __th_4 = xaBeA64Emit(listOf(rrOp, rD, 17L, 16L), __th_3)
+            val __th_5 = xaBeA64WrapRegWidth(rD, dty, true, __th_4)
+            return xaBeA64StoreGpr(dstXloc, rD, __th_5)
         }
     }
 }
@@ -919,7 +915,7 @@ fun xaBeA64EmitAluOvfCore(opKind: Any?, dRes: Any?, dFlag: Any?, matFlagP: Any?,
     val dg = xaBeA64OpGprId(dRes)
     val fg = if (matFlagP != null) xaBeA64OpGprId(dFlag) else 0L
     val isMul = opKind == "mul-ovf"
-    val commP = ((opKind == "add-ovf" || opKind == "add-c") &&
+    val commP = ((isMul != null || opKind == "add-ovf" || opKind == "add-c") &&
         xaAirVOpTag(opA) == "imm-i" &&
         !(xaAirVOpTag(opB) == "imm-i"))
     val lhs = if (commP != null) opB else opA
@@ -996,14 +992,10 @@ fun xaBeA64EmitAluOvfCore(opKind: Any?, dRes: Any?, dFlag: Any?, matFlagP: Any?,
                     xaBeA64Emit(listOf(rrOp, rRes, 16L, bg), __th_2)
                 }
                 else -> {
-                    val t0 = xaBeA64PickGprTemp(if (dg >= 0L) listOf(dg) else null)
-                    val tmp0 = xaBeA64FrTmp0(fr)
                     val __th_1 = st
-                    val __th_2 = xaBeA64EmitStoreOff("x", t0, 29L, tmp0, 17L, __th_1)
-                    val __th_3 = xaBeA64LoadOpGpr(lhs, t0, locMap, vmap, fr, null, dataMap, __th_2)
-                    val __th_4 = xaBeA64LoadOpGpr(rhs, 16L, locMap, vmap, fr, null, dataMap, __th_3)
-                    val __th_5 = xaBeA64Emit(listOf(rrOp, rRes, t0, 16L), __th_4)
-                    xaBeA64EmitLoadOff("x", t0, 29L, tmp0, 17L, __th_5)
+                    val __th_2 = xaBeA64LoadOpGpr(lhs, 17L, locMap, vmap, fr, null, dataMap, __th_1)
+                    val __th_3 = xaBeA64LoadOpGpr(rhs, 16L, locMap, vmap, fr, null, dataMap, __th_2)
+                    xaBeA64Emit(listOf(rrOp, rRes, 17L, 16L), __th_3)
                 }
             }
         }
@@ -1020,46 +1012,10 @@ fun xaBeA64EmitAluOvfCore(opKind: Any?, dRes: Any?, dFlag: Any?, matFlagP: Any?,
         }
         return Pair(cc, st3)
     } else {
-        val tmp0 = xaBeA64FrTmp0(fr)
-        val tmp1 = xaBeA64FrTmp1(fr)
-        val forb0 = run {
-            val f0 = if (bg >= 0L) listOf(bg) else null
-            if (dg >= 0L) {
-                Pair(dg, f0)
-            } else {
-                f0
-            }
-        }
-        val t0 = if (ag >= 0L) ag else xaBeA64PickGprTemp(forb0)
-        val forb1 = if (dg >= 0L) listOf(t0, dg) else listOf(t0)
-        val t1 = if (bg >= 0L) bg else xaBeA64PickGprTemp(forb1)
-        val saveT0 = ag < 0L
-        val saveT1 = (bg < 0L && !(t1 == t0))
-        val rRes = if (dg >= 0L) dg else 17L
-        val s0 = if (saveT0 != null) xaBeA64EmitStoreOff("x", t0, 29L, tmp0, 17L, st) else st
-        val s1 = if (saveT1 != null) xaBeA64EmitStoreOff("x", t1, 29L, tmp1, 17L, s0) else s0
-        val s2 = if (saveT0 != null) xaBeA64LoadOpGpr(opA, t0, locMap, vmap, fr, null, dataMap, s1) else s1
-        val s3 = if (bg < 0L) xaBeA64LoadOpGpr(opB, t1, locMap, vmap, fr, null, dataMap, s2) else s2
-        val s4 = run {
-            val __th_1 = s3
-            val __th_2 = xaBeA64Emit(listOf("smulh", 16L, t0, t1), __th_1)
-            val __th_3 = xaBeA64Emit(listOf("mul", rRes, t0, t1), __th_2)
-            xaBeA64Emit(listOf("cmp-r-asr63", 16L, rRes), __th_3)
-        }
-        val s5 = if (saveT1 != null) xaBeA64EmitLoadOff("x", t1, 29L, tmp1, 17L, s4) else s4
-        val s6 = if (saveT0 != null) xaBeA64EmitLoadOff("x", t0, 29L, tmp0, 17L, s5) else s5
-        val s7 = if (dg < 0L) xaBeA64StoreGpr(dRes, rRes, s6) else s6
-        val s8 = run {
-            if (!(matFlagP != null)) {
-                s7
-            } else {
-                val rFlg = if (fg >= 0L) fg else 16L
-                val __th_1 = s7
-                val __th_2 = xaBeA64Emit(listOf("cset", rFlg, "ne"), __th_1)
-                xaBeA64StoreGpr(dFlag, rFlg, __th_2)
-            }
-        }
-        return Pair("ne", s8)
+        return xaBeA64EmitMulOvfCore(
+            dRes, dFlag, matFlagP, dg, fg, lhs, rhs, ag, bg, locMap, vmap, fr, dataMap,
+            st
+        )
     }
 }
 
@@ -1185,14 +1141,10 @@ fun xaBeA64EmitCmpFlags(forbid: Any?, opA: Any?, opB: Any?, locMap: Any?, vmap: 
             return xaBeA64Emit(listOf("cmp-r", 16L, bg), __th_2)
         }
         else -> {
-            val t0 = xaBeA64PickGprTemp(forbid)
-            val tmp0 = xaBeA64FrTmp0(fr)
             val __th_1 = st
-            val __th_2 = xaBeA64EmitStoreOff("x", t0, 29L, tmp0, 17L, __th_1)
-            val __th_3 = xaBeA64LoadOpGpr(opA, t0, locMap, vmap, fr, null, dataMap, __th_2)
-            val __th_4 = xaBeA64LoadOpGpr(opB, 16L, locMap, vmap, fr, null, dataMap, __th_3)
-            val __th_5 = xaBeA64Emit(listOf("cmp-r", t0, 16L), __th_4)
-            return xaBeA64EmitLoadOff("x", t0, 29L, tmp0, 17L, __th_5)
+            val __th_2 = xaBeA64LoadOpGpr(opA, 17L, locMap, vmap, fr, null, dataMap, __th_1)
+            val __th_3 = xaBeA64LoadOpGpr(opB, 16L, locMap, vmap, fr, null, dataMap, __th_2)
+            return xaBeA64Emit(listOf("cmp-r", 17L, 16L), __th_3)
         }
     }
 }
@@ -1451,19 +1403,28 @@ fun xaBeA64EmitAddrAdd(addrReg: Any?, opBase: Any?, opOff: Any?, locMap: Any?, v
         else -> {
             val oVarP = xaAirVOpTag(opOff) == "var"
             val og = if (oVarP != null) xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opOff), locMap, vmap, fr)) else -1L
-            if (oVarP != null && og >= 0L && !(og == addrReg)) {
-                val __th_1 = st
-                val __th_2 = xaBeA64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, null, dataMap, __th_1)
-                return xaBeA64Emit(listOf("add-r", addrReg, addrReg, og), __th_2)
-            } else {
-                val t0 = xaBeA64PickGprTemp(if (bg >= 0L) listOf(addrReg, bg) else listOf(addrReg))
-                val tmp2 = xaBeA64FrTmp2(fr)
-                val __th_1 = st
-                val __th_2 = xaBeA64EmitStoreOff("x", t0, 29L, tmp2, 17L, __th_1)
-                val __th_3 = xaBeA64LoadOpGpr(opOff, t0, locMap, vmap, fr, null, dataMap, __th_2)
-                val __th_4 = xaBeA64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, null, dataMap, __th_3)
-                val __th_5 = xaBeA64Emit(listOf("add-r", addrReg, addrReg, t0), __th_4)
-                return xaBeA64EmitLoadOff("x", t0, 29L, tmp2, 17L, __th_5)
+            when {
+                (oVarP != null && og >= 0L && !(og == addrReg)) -> {
+                    val __th_1 = st
+                    val __th_2 = xaBeA64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, null, dataMap, __th_1)
+                    return xaBeA64Emit(listOf("add-r", addrReg, addrReg, og), __th_2)
+                }
+                !(addrReg == 17L) -> {
+                    val __th_1 = st
+                    val __th_2 = xaBeA64LoadOpGpr(opOff, 17L, locMap, vmap, fr, null, dataMap, __th_1)
+                    val __th_3 = xaBeA64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, null, dataMap, __th_2)
+                    return xaBeA64Emit(listOf("add-r", addrReg, addrReg, 17L), __th_3)
+                }
+                else -> {
+                    val t0 = xaBeA64PickGprTemp(if (bg >= 0L) listOf(addrReg, bg) else listOf(addrReg))
+                    val tmp2 = xaBeA64FrTmp2(fr)
+                    val __th_1 = st
+                    val __th_2 = xaBeA64EmitStoreOff("x", t0, 29L, tmp2, 17L, __th_1)
+                    val __th_3 = xaBeA64LoadOpGpr(opOff, t0, locMap, vmap, fr, null, dataMap, __th_2)
+                    val __th_4 = xaBeA64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, null, dataMap, __th_3)
+                    val __th_5 = xaBeA64Emit(listOf("add-r", addrReg, addrReg, t0), __th_4)
+                    return xaBeA64EmitLoadOff("x", t0, 29L, tmp2, 17L, __th_5)
+                }
             }
         }
     }
@@ -1792,39 +1753,67 @@ fun xaBeA64StoreToMem(ty: Any?, baseReg: Any?, disp: Any?, opVal: Any?, atomP: A
                     }
                 }
             }
-            val t0 = xaBeA64PickGprTemp(listOf(baseReg))
-            val tmp1 = xaBeA64FrTmp1(fr)
-            val s0 = xaBeA64EmitStoreOff("x", t0, 29L, tmp1, 17L, st)
-            val s1 = run {
-                when {
-                    ty == "f32" -> {
-                        val __th_1 = s0
-                        val __th_2 = xaBeA64LoadOpFprTypedWithTmp(opVal, "f32", 30L, ctmp, locMap, vmap, fr, dataMap, __th_1)
-                        xaBeA64Emit(listOf("fmov-xs", t0, 30L), __th_2)
-                    }
-                    ty == "f64" -> {
-                        val __th_1 = s0
-                        val __th_2 = xaBeA64LoadOpFprWithTmp(opVal, 30L, ctmp, locMap, vmap, fr, dataMap, __th_1)
-                        xaBeA64Emit(listOf("fmov-xd", t0, 30L), __th_2)
-                    }
-                    else -> {
-                        xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, null, dataMap, s0)
+            val plainIntP = (!(ty == "b1") && !(ty == "f32") && !(ty == "f64"))
+            val imm0P = (plainIntP != null && xaAirVOpTag(opVal) == "imm-i" && xaAirVOpArg1(opVal) == 0L)
+            when {
+                (plainIntP != null && (vg >= 0L || imm0P != null)) -> {
+                    val vreg = if (vg >= 0L) vg else 31L
+                    if (disp == 0L) {
+                        return xaBeA64Emit(listOf(stlrOp, vreg, baseReg), st)
+                    } else {
+                        val __th_1 = st
+                        val __th_2 = xaBeA64EmitAddOff(areg, baseReg, disp, if (areg == 17L) 16L else 17L, __th_1)
+                        return xaBeA64Emit(listOf(stlrOp, vreg, areg), __th_2)
                     }
                 }
-            }
-            val s2 = run {
-                if (ty == "b1") {
-                    val __th_1 = s1
-                    val __th_2 = xaBeA64Emit(listOf("cmp-i", t0, 0L), __th_1)
-                    xaBeA64Emit(listOf("cset", t0, "ne"), __th_2)
-                } else {
-                    s1
+                (plainIntP != null && disp == 0L) -> {
+                    val vreg = if (baseReg == 16L) 17L else 16L
+                    val __th_1 = st
+                    val __th_2 = xaBeA64LoadOpGpr(opVal, vreg, locMap, vmap, fr, null, dataMap, __th_1)
+                    return xaBeA64Emit(listOf(stlrOp, vreg, baseReg), __th_2)
+                }
+                (plainIntP != null && !(baseReg == 16L) && !(baseReg == 17L) && disp >= -4095L && disp <= 4095L) -> {
+                    val __th_1 = st
+                    val __th_2 = xaBeA64LoadOpGpr(opVal, 16L, locMap, vmap, fr, null, dataMap, __th_1)
+                    val __th_3 = xaBeA64EmitAddOff(17L, baseReg, disp, 17L, __th_2)
+                    return xaBeA64Emit(listOf(stlrOp, 16L, 17L), __th_3)
+                }
+                else -> {
+                    val t0 = xaBeA64PickGprTemp(listOf(baseReg))
+                    val tmp1 = xaBeA64FrTmp1(fr)
+                    val s0 = xaBeA64EmitStoreOff("x", t0, 29L, tmp1, 17L, st)
+                    val s1 = run {
+                        when {
+                            ty == "f32" -> {
+                                val __th_1 = s0
+                                val __th_2 = xaBeA64LoadOpFprTypedWithTmp(opVal, "f32", 30L, ctmp, locMap, vmap, fr, dataMap, __th_1)
+                                xaBeA64Emit(listOf("fmov-xs", t0, 30L), __th_2)
+                            }
+                            ty == "f64" -> {
+                                val __th_1 = s0
+                                val __th_2 = xaBeA64LoadOpFprWithTmp(opVal, 30L, ctmp, locMap, vmap, fr, dataMap, __th_1)
+                                xaBeA64Emit(listOf("fmov-xd", t0, 30L), __th_2)
+                            }
+                            else -> {
+                                xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, null, dataMap, s0)
+                            }
+                        }
+                    }
+                    val s2 = run {
+                        if (ty == "b1") {
+                            val __th_1 = s1
+                            val __th_2 = xaBeA64Emit(listOf("cmp-i", t0, 0L), __th_1)
+                            xaBeA64Emit(listOf("cset", t0, "ne"), __th_2)
+                        } else {
+                            s1
+                        }
+                    }
+                    val __th_1 = s2
+                    val __th_2 = xaBeA64EmitAddOff(areg, baseReg, disp, if (areg == 17L) 16L else 17L, __th_1)
+                    val __th_3 = xaBeA64Emit(listOf(stlrOp, t0, areg), __th_2)
+                    return xaBeA64EmitLoadOff("x", t0, 29L, tmp1, 17L, __th_3)
                 }
             }
-            val __th_1 = s2
-            val __th_2 = xaBeA64EmitAddOff(areg, baseReg, disp, if (areg == 17L) 16L else 17L, __th_1)
-            val __th_3 = xaBeA64Emit(listOf(stlrOp, t0, areg), __th_2)
-            return xaBeA64EmitLoadOff("x", t0, 29L, tmp1, 17L, __th_3)
         }
         ty == "f64" -> {
             if (vx >= 0L) {
@@ -1846,22 +1835,32 @@ fun xaBeA64StoreToMem(ty: Any?, baseReg: Any?, disp: Any?, opVal: Any?, atomP: A
         }
         ty == "b1" -> {
             val th = if (baseReg == 17L) 16L else 17L
-            if (!(baseReg == 16L)) {
-                val __th_1 = st
-                val __th_2 = xaBeA64LoadOpGpr(opVal, 16L, locMap, vmap, fr, null, dataMap, __th_1)
-                val __th_3 = xaBeA64Emit(listOf("cmp-i", 16L, 0L), __th_2)
-                val __th_4 = xaBeA64Emit(listOf("cset", 16L, "ne"), __th_3)
-                return xaBeA64EmitStoreOff("b", 16L, baseReg, disp, 17L, __th_4)
-            } else {
-                val t0 = xaBeA64PickGprTemp(listOf(baseReg))
-                val tmp1 = xaBeA64FrTmp1(fr)
-                val __th_1 = st
-                val __th_2 = xaBeA64EmitStoreOff("x", t0, 29L, tmp1, 17L, __th_1)
-                val __th_3 = xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, null, dataMap, __th_2)
-                val __th_4 = xaBeA64Emit(listOf("cmp-i", t0, 0L), __th_3)
-                val __th_5 = xaBeA64Emit(listOf("cset", t0, "ne"), __th_4)
-                val __th_6 = xaBeA64EmitStoreOff("b", t0, baseReg, disp, th, __th_5)
-                return xaBeA64EmitLoadOff("x", t0, 29L, tmp1, 17L, __th_6)
+            when {
+                !(baseReg == 16L) -> {
+                    val __th_1 = st
+                    val __th_2 = xaBeA64LoadOpGpr(opVal, 16L, locMap, vmap, fr, null, dataMap, __th_1)
+                    val __th_3 = xaBeA64Emit(listOf("cmp-i", 16L, 0L), __th_2)
+                    val __th_4 = xaBeA64Emit(listOf("cset", 16L, "ne"), __th_3)
+                    return xaBeA64EmitStoreOff("b", 16L, baseReg, disp, 17L, __th_4)
+                }
+                xaBeA64OffDirectP(disp, 1L) != null -> {
+                    val __th_1 = st
+                    val __th_2 = xaBeA64LoadOpGpr(opVal, 17L, locMap, vmap, fr, null, dataMap, __th_1)
+                    val __th_3 = xaBeA64Emit(listOf("cmp-i", 17L, 0L), __th_2)
+                    val __th_4 = xaBeA64Emit(listOf("cset", 17L, "ne"), __th_3)
+                    return xaBeA64EmitStoreOff("b", 17L, baseReg, disp, 17L, __th_4)
+                }
+                else -> {
+                    val t0 = xaBeA64PickGprTemp(listOf(baseReg))
+                    val tmp1 = xaBeA64FrTmp1(fr)
+                    val __th_1 = st
+                    val __th_2 = xaBeA64EmitStoreOff("x", t0, 29L, tmp1, 17L, __th_1)
+                    val __th_3 = xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, null, dataMap, __th_2)
+                    val __th_4 = xaBeA64Emit(listOf("cmp-i", t0, 0L), __th_3)
+                    val __th_5 = xaBeA64Emit(listOf("cset", t0, "ne"), __th_4)
+                    val __th_6 = xaBeA64EmitStoreOff("b", t0, baseReg, disp, th, __th_5)
+                    return xaBeA64EmitLoadOff("x", t0, 29L, tmp1, 17L, __th_6)
+                }
             }
         }
         else -> {
@@ -1894,8 +1893,7 @@ fun xaBeA64StoreToMem(ty: Any?, baseReg: Any?, disp: Any?, opVal: Any?, atomP: A
                     val __th_2 = xaBeA64LoadOpGpr(opVal, 16L, locMap, vmap, fr, null, dataMap, __th_1)
                     return xaBeA64EmitStoreOff(wk, 16L, baseReg, disp, 17L, __th_2)
                 }
-                (xaBeA64OffDirectP(disp, xaBeA64WkScale(wk)) != null &&
-                    (xaAirVOpTag(opVal) == "imm-i" || xaAirVOpTag(opVal) == "imm-nil")) -> {
+                xaBeA64OffDirectP(disp, xaBeA64WkScale(wk)) != null -> {
                     val __th_1 = st
                     val __th_2 = xaBeA64LoadOpGpr(opVal, 17L, locMap, vmap, fr, null, dataMap, __th_1)
                     return xaBeA64EmitStoreOff(wk, 17L, baseReg, disp, 17L, __th_2)
@@ -2022,6 +2020,7 @@ fun xaBeA64EmitStore(args: Any?, atomP: Any?, locMap: Any?, vmap: Any?, fr: Any?
 fun xaBeA64EmitIdxAddr(areg: Any?, opBase: Any?, opIdx: Any?, opSc: Any?, opDisp: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
     val bVarP = xaAirVOpTag(opBase) == "var"
     val bg = if (bVarP != null) xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opBase), locMap, vmap, fr)) else -1L
+    val ig = if (xaAirVOpTag(opIdx) == "var") xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opIdx), locMap, vmap, fr)) else -1L
     val scVarP = (opSc != null && xaAirVOpTag(opSc) == "var")
     val sg = if (scVarP != null) xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opSc), locMap, vmap, fr)) else -1L
     val dispVarP = (opDisp != null && xaAirVOpTag(opDisp) == "var")
@@ -2042,55 +2041,87 @@ fun xaBeA64EmitIdxAddr(areg: Any?, opBase: Any?, opIdx: Any?, opSc: Any?, opDisp
     }
     val dispImmP = (opDisp == null || xaAirVOpTag(opDisp) == "imm-i")
     val dispVal = if (opDisp != null && dispImmP != null) xaAirVOpArg1(opDisp) else 0L
-    val forb0 = if (bg >= 0L) listOf(areg, bg) else listOf(areg)
-    val forb1 = if (sg >= 0L) Pair(sg, forb0) else forb0
-    val forb = if (dg >= 0L) Pair(dg, forb1) else forb1
-    val t0 = xaBeA64PickGprTemp(forb)
-    val tmp1 = xaBeA64FrTmp1(fr)
-    val s0 = xaBeA64EmitStoreOff("x", t0, 29L, tmp1, 17L, st)
-    val s1 = xaBeA64LoadOpGpr(opIdx, t0, locMap, vmap, fr, null, dataMap, s0)
-    val s2 = run {
+    val sh = run {
         when {
             scVal == 1L -> {
-                s1
+                0L
             }
             scVal == 2L -> {
-                xaBeA64Emit(listOf("ubfm", t0, t0, 63L, 62L), s1)
+                1L
             }
             scVal == 4L -> {
-                xaBeA64Emit(listOf("ubfm", t0, t0, 62L, 61L), s1)
+                2L
             }
             scVal == 8L -> {
-                xaBeA64Emit(listOf("ubfm", t0, t0, 61L, 60L), s1)
-            }
-            scVal >= 0L -> {
-                val __th_1 = s1
-                val __th_2 = xaBeA64EmitImm64(17L, scVal, __th_1)
-                xaBeA64Emit(listOf("mul", t0, t0, 17L), __th_2)
+                3L
             }
             else -> {
-                val __th_1 = s1
-                val __th_2 = xaBeA64LoadOpGpr(opSc, 17L, locMap, vmap, fr, null, dataMap, __th_1)
-                xaBeA64Emit(listOf("mul", t0, t0, 17L), __th_2)
+                -1L
             }
         }
     }
-    val s3 = run {
-        if (opDisp != null && !(dispImmP != null)) {
-            val __th_1 = s2
-            val __th_2 = xaBeA64LoadOpGpr(opDisp, 17L, locMap, vmap, fr, null, dataMap, __th_1)
-            xaBeA64Emit(listOf("add-r", t0, t0, 17L), __th_2)
+    if (!(areg == 17L) && dispImmP != null && sh >= 0L) {
+        val ri = if (ig >= 0L && !(ig == areg)) ig else 17L
+        val s0 = if (ri == 17L) xaBeA64LoadOpGpr(opIdx, 17L, locMap, vmap, fr, null, dataMap, st) else st
+        val rb = if (bg >= 0L && !(bg == areg)) bg else areg
+        val s1 = if (rb == areg) xaBeA64LoadOpGpr(opBase, areg, locMap, vmap, fr, null, dataMap, s0) else s0
+        val s2 = if (sh == 0L) xaBeA64Emit(listOf("add-r", areg, rb, ri), s1) else xaBeA64Emit(listOf("add-r-lsl", areg, rb, ri, sh), s1)
+        if (!(dispVal == 0L)) {
+            return xaBeA64EmitAddOff(areg, areg, dispVal, 17L, s2)
         } else {
-            s2
+            return s2
         }
+    } else {
+        val forb0 = if (bg >= 0L) listOf(areg, bg) else listOf(areg)
+        val forb1 = if (sg >= 0L) Pair(sg, forb0) else forb0
+        val forb = if (dg >= 0L) Pair(dg, forb1) else forb1
+        val t0 = xaBeA64PickGprTemp(forb)
+        val tmp1 = xaBeA64FrTmp1(fr)
+        val s0 = xaBeA64EmitStoreOff("x", t0, 29L, tmp1, 17L, st)
+        val s1 = xaBeA64LoadOpGpr(opIdx, t0, locMap, vmap, fr, null, dataMap, s0)
+        val s2 = run {
+            when {
+                scVal == 1L -> {
+                    s1
+                }
+                scVal == 2L -> {
+                    xaBeA64Emit(listOf("ubfm", t0, t0, 63L, 62L), s1)
+                }
+                scVal == 4L -> {
+                    xaBeA64Emit(listOf("ubfm", t0, t0, 62L, 61L), s1)
+                }
+                scVal == 8L -> {
+                    xaBeA64Emit(listOf("ubfm", t0, t0, 61L, 60L), s1)
+                }
+                scVal >= 0L -> {
+                    val __th_1 = s1
+                    val __th_2 = xaBeA64EmitImm64(17L, scVal, __th_1)
+                    xaBeA64Emit(listOf("mul", t0, t0, 17L), __th_2)
+                }
+                else -> {
+                    val __th_1 = s1
+                    val __th_2 = xaBeA64LoadOpGpr(opSc, 17L, locMap, vmap, fr, null, dataMap, __th_1)
+                    xaBeA64Emit(listOf("mul", t0, t0, 17L), __th_2)
+                }
+            }
+        }
+        val s3 = run {
+            if (opDisp != null && !(dispImmP != null)) {
+                val __th_1 = s2
+                val __th_2 = xaBeA64LoadOpGpr(opDisp, 17L, locMap, vmap, fr, null, dataMap, __th_1)
+                xaBeA64Emit(listOf("add-r", t0, t0, 17L), __th_2)
+            } else {
+                s2
+            }
+        }
+        val s4 = run {
+            val __th_1 = s3
+            val __th_2 = xaBeA64LoadOpGpr(opBase, areg, locMap, vmap, fr, null, dataMap, __th_1)
+            xaBeA64Emit(listOf("add-r", areg, areg, t0), __th_2)
+        }
+        val s5 = if (dispImmP != null && !(dispVal == 0L)) xaBeA64EmitAddOff(areg, areg, dispVal, 17L, s4) else s4
+        return xaBeA64EmitLoadOff("x", t0, 29L, tmp1, 17L, s5)
     }
-    val s4 = run {
-        val __th_1 = s3
-        val __th_2 = xaBeA64LoadOpGpr(opBase, areg, locMap, vmap, fr, null, dataMap, __th_1)
-        xaBeA64Emit(listOf("add-r", areg, areg, t0), __th_2)
-    }
-    val s5 = if (dispImmP != null && !(dispVal == 0L)) xaBeA64EmitAddOff(areg, areg, dispVal, 17L, s4) else s4
-    return xaBeA64EmitLoadOff("x", t0, 29L, tmp1, 17L, s5)
 }
 
 // Test whether an optional indexed-memory displacement operand is absent or immediate zero.

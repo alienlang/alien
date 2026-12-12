@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 97 fns, 12 structs | 43 effectful]
+// [Alien pure view (ts) | 98 fns, 12 structs | 44 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -7,6 +7,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
   if (b === null || typeof b !== "object") return null;
@@ -60,6 +61,8 @@ function al_div(a: any, b: any): any { // integers (BigInt): floored division (r
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 import * as net from "./acr_net";
+
+import * as ref from "./acr_ref";
 
 import * as result from "./result";
 
@@ -175,14 +178,28 @@ export namespace acr_redis {
     readonly actor: Pid<RedisPoolMsg>;
   }
 
-  /**
-   * Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
-   * before each request, so a late reply to a timed-out request can never match a later one.
-   */
+  /** Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p). */
   // local
-  /** @caps !io */
+  /** @caps !actors */
+  function __acr_rt_pid_alive<M>(p: Pid<M>): boolean {
+    const _s = self();
+    if (al_eq(p, _s)) {
+      return true;
+    } else {
+      return pidp(p);
+    }
+  }
+
+  /** Process-wide unique correlation ref via acr-make-ref (falling back to monotonic clock on stock runtime). */
+  // local
+  /** @caps (!io !actors) */
   function freshRef(): bigint {
-    return sysTimeNs();
+    const r = ref.acrMakeRef();
+    if ((r === null)) {
+      return sysTimeNs();
+    } else {
+      return r;
+    }
   }
 
   /** Pre-allocated decimal strings for 0..63 to avoid per-token integer formatting allocations. */
@@ -1214,31 +1231,31 @@ export namespace acr_redis {
     const __xar_msg = recv(); // recv-match
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RConnCmd")) {
       const reply = __xar_msg.reply;
-      const ref = __xar_msg.ref;
+      const ref_2 = __xar_msg.ref;
       const args = __xar_msg.args;
       const verr = validateCmdArgs(args);
       if (al_truthy(closed)) {
-        send(reply, RConnValReply(ref, err("io: connection closed")));
+        send(reply, RConnValReply(ref_2, err("io: connection closed")));
         return redisConnLoop(fd, buf, timeoutMs, true);
       } else if ((!(verr === null))) {
-        send(reply, RConnValReply(ref, err(verr)));
+        send(reply, RConnValReply(ref_2, err(verr)));
         return redisConnLoop(fd, buf, timeoutMs, null);
       } else {
         const wire = respEncodeCmd(args);
         const deadline = deadlineAfter(timeoutMs);
         if ((!(al_truthy(tcpWriteAll(fd, wire, deadline))))) {
           net.acrTcpClose(fd);
-          send(reply, RConnValReply(ref, err("io: TCP write failed")));
+          send(reply, RConnValReply(ref_2, err("io: TCP write failed")));
           return redisConnLoop(fd, "", timeoutMs, true);
         } else {
           const __xar_m = readReply(fd, cons(buf, 0n), deadline, 0n);
           if (false) {
-            send(reply, RConnValReply(ref, ok(head(p))));
+            send(reply, RConnValReply(ref_2, ok(head(p))));
             return redisConnLoop(fd, curRest(tail(p)), timeoutMs, null);
           }
           if (false) {
             net.acrTcpClose(fd);
-            send(reply, RConnValReply(ref, err(e)));
+            send(reply, RConnValReply(ref_2, err(e)));
             return redisConnLoop(fd, "", timeoutMs, true);
           }
           return null;
@@ -1247,34 +1264,34 @@ export namespace acr_redis {
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RConnPipeline")) {
       const reply = __xar_msg.reply;
-      const ref = __xar_msg.ref;
+      const ref_2 = __xar_msg.ref;
       const cmds = __xar_msg.cmds;
       const verr = ((cmds === null) ? null : validatePipelineCmds(cmds));
       if (al_truthy(closed)) {
-        send(reply, RConnPipeReply(ref, err("io: connection closed")));
+        send(reply, RConnPipeReply(ref_2, err("io: connection closed")));
         return redisConnLoop(fd, buf, timeoutMs, true);
       } else if ((cmds === null)) {
-        send(reply, RConnPipeReply(ref, ok(null)));
+        send(reply, RConnPipeReply(ref_2, ok(null)));
         return redisConnLoop(fd, buf, timeoutMs, null);
       } else if ((!(verr === null))) {
-        send(reply, RConnPipeReply(ref, err(verr)));
+        send(reply, RConnPipeReply(ref_2, err(verr)));
         return redisConnLoop(fd, buf, timeoutMs, null);
       } else {
         const wire = encodePipeline(cmds, null);
         const deadline = deadlineAfter(timeoutMs);
         if ((!(al_truthy(tcpWriteAll(fd, wire, deadline))))) {
           net.acrTcpClose(fd);
-          send(reply, RConnPipeReply(ref, err("io: TCP pipeline write failed")));
+          send(reply, RConnPipeReply(ref_2, err("io: TCP pipeline write failed")));
           return redisConnLoop(fd, "", timeoutMs, true);
         } else {
           const __xar_m = readNResps(fd, cons(buf, 0n), deadline, al_len(cmds), null);
           if (false) {
-            send(reply, RConnPipeReply(ref, ok(head(p))));
+            send(reply, RConnPipeReply(ref_2, ok(head(p))));
             return redisConnLoop(fd, curRest(tail(p)), timeoutMs, null);
           }
           if (false) {
             net.acrTcpClose(fd);
-            send(reply, RConnPipeReply(ref, err(e)));
+            send(reply, RConnPipeReply(ref_2, err(e)));
             return redisConnLoop(fd, "", timeoutMs, true);
           }
           return null;
@@ -1283,11 +1300,11 @@ export namespace acr_redis {
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RConnClose")) {
       const reply = __xar_msg.reply;
-      const ref = __xar_msg.ref;
+      const ref_2 = __xar_msg.ref;
       if ((!al_truthy(closed))) {
         net.acrTcpClose(fd);
       }
-      send(reply, RConnCloseReply(ref, true));
+      send(reply, RConnCloseReply(ref_2, true));
       return sym("closed");
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RConnShutdown")) {
@@ -1358,24 +1375,29 @@ export namespace acr_redis {
     }
   }
 
-  /** Emit a synchronous Redis connection-actor RPC: drain stale replies, send req, match reply on ref. */
+  /** Emit a synchronous Redis connection-actor RPC: fast-fail if dead, drain stale replies, send req, match on ref. */
   // macro
-  export function connRpc(conn: unknown, reqCtor: unknown, reqArgs: unknown, replyCtor: unknown, timeoutVal: unknown): unknown {
+  export function connRpc(conn: unknown, reqCtor: unknown, reqArgs: unknown, replyCtor: unknown, deadVal: unknown, timeoutVal: unknown): unknown {
     return [
-      sym("progn"),
-      [sym("drain-conn-replies")],
+      sym("let"),
+      [[sym("actor"), [sym("redisconn-actor"), conn]]],
       [
-        sym("let"),
+        sym("if"),
+        [sym("not"), [sym("__acr_rt_pid_alive"), sym("actor")]],
+        deadVal,
         [
-          [sym("actor"), [sym("redisconn-actor"), conn]],
-          [sym("ref"), [sym("fresh-ref")]],
-          [sym("wait"), [sym("reply-wait-ms"), conn]]
-        ],
-        [sym("send"), sym("actor"), cons(reqCtor, cons([sym("self")], cons(sym("ref"), reqArgs)))],
-        [
-          sym("recv-match"),
-          [[replyCtor, sym("r"), sym("val")], sym(":when"), [sym("fx="), sym("r"), sym("ref")], sym("val")],
-          [[sym(":after"), sym("wait")], timeoutVal]
+          sym("progn"),
+          [sym("drain-conn-replies")],
+          [
+            sym("let"),
+            [[sym("ref"), [sym("fresh-ref")]], [sym("wait"), [sym("reply-wait-ms"), conn]]],
+            [sym("send"), sym("actor"), cons(reqCtor, cons([sym("self")], cons(sym("ref"), reqArgs)))],
+            [
+              sym("recv-match"),
+              [[replyCtor, sym("r"), sym("val")], sym(":when"), [sym("fx="), sym("r"), sym("ref")], sym("val")],
+              [[sym(":after"), sym("wait")], timeoutVal]
+            ]
+          ]
         ]
       ]
     ];
@@ -1407,7 +1429,7 @@ export namespace acr_redis {
   /** Execute a raw Redis command (list of argument strings) and return the decoded RespVal. */
   /** @caps (!io !actors) */
   export function redisCmd(conn: RedisConn, args: readonly string[]): Result<RespVal, string> {
-    return connRpc(conn, rconncmd, args(), rconnvalreply, err("io: redis-cmd actor reply timeout"));
+    return connRpc(conn, rconncmd, args(), rconnvalreply, err("io: connection closed"), err("io: redis-cmd actor reply timeout"));
   }
 
   /** Execute GET key, returning (Ok nil) on RESP null, (Ok val) on string, or (Err msg). */
@@ -1437,13 +1459,58 @@ export namespace acr_redis {
   /** Send a batch of Redis commands in a single TCP write and return all RespVal replies in order. */
   /** @caps (!io !actors) */
   export function redisPipeline(conn: RedisConn, cmds: readonly (readonly string[])[]): Result<readonly RespVal[], string> {
-    return connRpc(conn, rconnpipeline, cmds(), rconnpipereply, err("io: redis-pipeline actor reply timeout"));
+    return connRpc(conn, rconnpipeline, cmds(), rconnpipereply, err("io: connection closed"), err("io: redis-pipeline actor reply timeout"));
   }
 
-  /** Close the underlying Redis TCP connection and stop its connection actor. */
+  /**
+   * Close the underlying Redis TCP connection, stop its connection actor, and consume its DOWN so
+   * subsequent operations observe the closed actor immediately with zero stale mail.
+   */
   /** @caps (!io !actors) */
   export function redisClose(conn: RedisConn): boolean {
-    return connRpc(conn, rconnclose, null, rconnclosereply, null);
+    const actor = redisconnActor(conn);
+    if ((!al_truthy(__acr_rt_pid_alive(actor)))) {
+      return null;
+    } else {
+      drainConnReplies();
+      const ref_2 = freshRef();
+      const wait = replyWaitMs(conn);
+      monitor(actor);
+      send(actor, RConnClose(self(), ref_2));
+      const __xar_msg = recvTimeout(wait); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RConnCloseReply")) {
+          const r = __xar_m.ref;
+          const ok = __xar_m.ok;
+          if ((r === ref_2)) {
+            {
+              const __xar_msg_2 = recvTimeout(2000n); // recv-match
+              if (__xar_msg_2 === null) {
+                null;
+              } else {
+                const __xar_m_2 = __xar_msg_2[1];
+                if (((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null)))) &&
+                  ((p) => al_equal(p, actor))(head(tail(__xar_m_2))))) {
+                  const p = head(tail(__xar_m_2));
+                  true;
+                }
+              }
+            }
+            return ok;
+          }
+        }
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+          const p = head(tail(__xar_m));
+          if (al_equal(p, actor)) {
+            return null;
+          }
+        }
+        return null;
+      }
+    }
   }
 
   /** Static pool configuration used by background connector actors. */
@@ -1814,8 +1881,8 @@ export namespace acr_redis {
     const __xar_msg = recv(); // recv-match
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RPoolCheckout")) {
       const reply = __xar_msg.reply;
-      const ref = __xar_msg.ref;
-      return poolOnCheckout(cfg, st, pself, reply, ref);
+      const ref_2 = __xar_msg.ref;
+      return poolOnCheckout(cfg, st, pself, reply, ref_2);
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RPoolCheckin")) {
       const conn = __xar_msg.conn;
@@ -1839,8 +1906,8 @@ export namespace acr_redis {
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RPoolCancel")) {
       const reply = __xar_msg.reply;
-      const ref = __xar_msg.ref;
-      return poolOnCancel(st, reply, ref);
+      const ref_2 = __xar_msg.ref;
+      return poolOnCancel(st, reply, ref_2);
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RPoolConnected")) {
       const res = __xar_msg.res;
@@ -1848,16 +1915,16 @@ export namespace acr_redis {
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RPoolStats")) {
       const reply = __xar_msg.reply;
-      const ref = __xar_msg.ref;
-      send(reply, RPoolStatsReply(ref, poolStatsOf(st)));
+      const ref_2 = __xar_msg.ref;
+      send(reply, RPoolStatsReply(ref_2, poolStatsOf(st)));
       return st;
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RPoolStop")) {
       const reply = __xar_msg.reply;
-      const ref = __xar_msg.ref;
+      const ref_2 = __xar_msg.ref;
       shutdownConnList(poolstIdle(st));
       failWaiters(reverse(poolstWaiters(st)), "pool: stopped");
-      send(reply, RPoolStopReply(ref, true));
+      send(reply, RPoolStopReply(ref_2, true));
       return makePoolst(
         null,
         null,
@@ -1952,43 +2019,49 @@ export namespace acr_redis {
   }
 
   /**
-   * Check out a pooled connection within timeout-ms. On timeout the request is cancelled with the
-   * pool (which dequeues it or reclaims a just-granted lease), so a timed-out caller never leaks a conn.
+   * Check out a pooled connection within timeout-ms. Fails immediately if the pool has exited; on
+   * timeout the request is cancelled with the pool (which dequeues it or reclaims a just-granted lease).
    */
   /** @caps (!io !actors) */
   export function redisPoolCheckout(pool: RedisPool, timeoutMs: bigint): Result<RedisConn, string> {
+    const pactor = redispoolActor(pool);
     if ((timeoutMs < 0n)) {
       return err("pool: checkout timeout-ms must be >= 0");
+    } else if ((!al_truthy(__acr_rt_pid_alive(pactor)))) {
+      return err("pool: stopped");
     } else {
       drainPoolReplies();
-      const pactor = redispoolActor(pool);
-      const ref = freshRef();
+      const ref_2 = freshRef();
       const me = self();
-      send(pactor, RPoolCheckout(me, ref));
+      send(pactor, RPoolCheckout(me, ref_2));
       const __xar_msg = recvTimeout(timeoutMs); // recv-match
       if (__xar_msg === null) {
-        send(pactor, RPoolCancel(me, ref));
-        {
+        if (al_truthy(__acr_rt_pid_alive(pactor))) {
+          send(pactor, RPoolCancel(me, ref_2));
           const __xar_msg_2 = recvTimeout(5000n); // recv-match
           if (__xar_msg_2 === null) {
             null;
           } else {
             const __xar_m = __xar_msg_2[1];
             if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RPoolCancelAck") &&
-              ((r) => (r === ref))(__xar_m.ref))) {
+              ((r) => (r === ref_2))(__xar_m.ref))) {
               const r = __xar_m.ref;
               true;
             }
           }
         }
         drainPoolReplies();
-        return err("pool: checkout timeout");
+        if (al_truthy(__acr_rt_pid_alive(pactor))) {
+          return err("pool: checkout timeout");
+        } else {
+          return err("pool: stopped");
+        }
       } else {
         const __xar_m = __xar_msg[1];
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RPoolConnReply")) {
           const r = __xar_m.ref;
           const res = __xar_m.res;
-          if ((r === ref)) {
+          if ((r === ref_2)) {
             return res;
           }
         }
@@ -2043,20 +2116,29 @@ export namespace acr_redis {
     return redisPoolCmdOpts(pool, args, 30000n);
   }
 
-  /** Emit a synchronous Redis pool-actor RPC: drain stale replies, send req, match reply on ref. */
+  /** Emit a synchronous Redis pool-actor RPC: fast-fail if dead, drain stale replies, send req, match on ref. */
   // macro
   export function poolRpc(pool: unknown, reqCtor: unknown, replyCtor: unknown, timeoutMs: unknown): unknown {
     return [
-      sym("progn"),
-      [sym("drain-pool-replies")],
+      sym("let"),
+      [[sym("pactor"), [sym("redispool-actor"), pool]]],
       [
-        sym("let"),
-        [[sym("ref"), [sym("fresh-ref")]]],
-        [sym("send"), [sym("redispool-actor"), pool], [reqCtor, [sym("self")], sym("ref")]],
+        sym("if"),
+        [sym("not"), [sym("__acr_rt_pid_alive"), sym("pactor")]],
+        null,
         [
-          sym("recv-match"),
-          [[replyCtor, sym("r"), sym("val")], sym(":when"), [sym("fx="), sym("r"), sym("ref")], sym("val")],
-          [[sym(":after"), timeoutMs], null]
+          sym("progn"),
+          [sym("drain-pool-replies")],
+          [
+            sym("let"),
+            [[sym("ref"), [sym("fresh-ref")]]],
+            [sym("send"), sym("pactor"), [reqCtor, [sym("self")], sym("ref")]],
+            [
+              sym("recv-match"),
+              [[replyCtor, sym("r"), sym("val")], sym(":when"), [sym("fx="), sym("r"), sym("ref")], sym("val")],
+              [[sym(":after"), timeoutMs], null]
+            ]
+          ]
         ]
       ]
     ];

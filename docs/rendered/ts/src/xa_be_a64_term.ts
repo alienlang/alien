@@ -1805,7 +1805,11 @@ export function xaBeA64LowerFusedBr(bid: unknown, lastIns: unknown, term: unknow
       dataMap,
       st
     );
-    return xaBeA64EmitCcBr(head(res), bid, tbref, fbref, nextBid, airFn, ctx, tail(res));
+    if (al_equal(head(res), "never")) {
+      return xaBeA64EmitJumpToBref(bid, fbref, nextBid, airFn, ctx, tail(res));
+    } else {
+      return xaBeA64EmitCcBr(head(res), bid, tbref, fbref, nextBid, airFn, ctx, tail(res));
+    }
   }
 }
 
