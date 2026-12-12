@@ -561,6 +561,51 @@
                           " o1=" (vec-ref ro1 1) " o2=" (vec-ref ro2 1)))))
     (fx+ f1 f2)))
 
+;; Verify `-Os` is isolated from `-O2` in `--mod-cache` and that `--fast -Os` falls back from the `-O2` daemon to exact cold `-Os`.
+(def- check-fast-and-modcache-os-parity ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)
+  (let* ((os-dir (sh/path-join tdir "os_parity"))
+         (mc-dir (sh/path-join os-dir "mc"))
+         (dd-dir (sh/path-join os-dir "dd"))
+         (_d0 (mk-priv-dir os-dir))
+         (_d1 (mk-priv-dir mc-dir))
+         (_d2 (mk-priv-dir dd-dir))
+         (src-p (sh/path-join os-dir "os_prog.aln"))
+         (_ws (write-file src-p
+                (string-join
+                  (list "(def helper (x) (+ x 1))"
+                        "(def f1 (a) (+ (helper a) (helper (+ a 1)) (helper (+ a 2)) (helper (+ a 3))))"
+                        "(def f2 (a) (+ (f1 a) (f1 (+ a 10)) (f1 (+ a 20)) (f1 (+ a 30))))"
+                        "(def xa-cli-main () -> i64 !io (print (str (f2 5))) 0)")
+                  "\n")))
+         (b-o2 (sh/path-join os-dir "b_o2"))
+         (b-os (sh/path-join os-dir "b_os"))
+         (b-mc-o2 (sh/path-join os-dir "b_mc_o2"))
+         (b-mc-os1 (sh/path-join os-dir "b_mc_os1"))
+         (b-mc-os2 (sh/path-join os-dir "b_mc_os2"))
+         (b-fast-os (sh/path-join os-dir "b_fast_os"))
+         (r-o2 (sh/exec-cmd (list alien "-O2" "--file" src-p "--bin" b-o2) ""))
+         (r-os (sh/exec-cmd (list alien "-Os" "--file" src-p "--bin" b-os) ""))
+         (r-mc-o2 (sh/exec-cmd (list alien "-O2" "--mod-cache" mc-dir "--file" src-p "--bin" b-mc-o2) ""))
+         (r-mc-os1 (sh/exec-cmd (list alien "-Os" "--mod-cache" mc-dir "--file" src-p "--bin" b-mc-os1) ""))
+         (r-mc-os2 (sh/exec-cmd (list alien "-Os" "--mod-cache" mc-dir "--file" src-p "--bin" b-mc-os2) ""))
+         (r-ds (sh/exec-cmd (list alien "--daemon-start" "--daemon-dir" dd-dir) ""))
+         (r-fos (sh/exec-cmd (list alien "--fast" "--daemon-dir" dd-dir "-Os" "--file" src-p "--bin" b-fast-os) ""))
+         (_stop (sh/exec-cmd (list alien "--daemon-stop" "--daemon-dir" dd-dir) ""))
+         (f1 (report (and (fx= (vec-ref r-o2 0) 0) (fx= (vec-ref r-os 0) 0)
+                          (fx= (vec-ref r-mc-o2 0) 0) (fx= (vec-ref r-mc-os1 0) 0) (fx= (vec-ref r-mc-os2 0) 0)
+                          (not (files-identical-p b-o2 b-os))
+                          (files-identical-p b-o2 b-mc-o2)
+                          (files-identical-p b-os b-mc-os1)
+                          (files-identical-p b-os b-mc-os2))
+                     "--mod-cache isolates -Os from -O2 and warm -Os hit is bit-identical to cold -Os"
+                     (cat "rc=" (str (vec-ref r-mc-os1 0)) "/" (str (vec-ref r-mc-os2 0)))))
+         (f2 (report (and (fx= (vec-ref r-ds 0) 0) (fx= (vec-ref r-fos 0) 0)
+                          (files-identical-p b-os b-fast-os)
+                          (not (files-identical-p b-o2 b-fast-os)))
+                     "--fast -Os bypasses the -O2 daemon path and matches cold -Os bit-for-bit"
+                     (cat "ds=" (str (vec-ref r-ds 0)) " fos=" (str (vec-ref r-fos 0))))))
+    (fx+ f1 f2)))
+
 ;; Main test entrypoint creating an isolated temp workspace and running all parity, invalidation, and concurrency checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cwd (sys-getcwd))
@@ -584,9 +629,10 @@
          (f3c (check-xao-hdr-prelude-and-workers linker compiler tdir))
          (f3d (check-lpt-and-o2-par-determinism alien compiler tdir))
          (f4 (check-flag-and-compfp-invalidation alien tdir app))
+         (f4b (check-fast-and-modcache-os-parity alien tdir))
          (f5 (check-parallel-concurrency alien tdir app))
          (_rm (sh/exec-cmd (list "/bin/rm" "-rf" "--" tdir) ""))
-         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f3d (fx+ f4 f5)))))))))
+         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f3d (fx+ f4 (fx+ f4b f5))))))))))
     (if (fx= fails 0)
       (progn (print "ALL cache_concurrency_elf_parity_test CHECKS PASSED!") 0)
       (progn (print (cat "FAILED: " (str fails) " check(s)")) 1))))
