@@ -5,6 +5,7 @@
 (import str :as s)
 (import result :as res)
 (import touch.web_bundle :as wb)
+(import touch.web_bundle_lex :as wbl)
 
 ;; Assert condition holds or raise a test error.
 (def- need ((ok bool) (msg str)) -> bool
@@ -429,6 +430,20 @@
 
 ;; Test rewriting imports, auto-derived multi-decl/const/let/fn/async/class/AM exports,
 ;; multi-line template literal preservation, and fail-closed validation.
+;; Repeats piece k times into sb.
+(def- rep-sb ((piece str) (k i64) (sb !strbuf)) -> str
+  (if (<= k 0) (strbuf-to-str sb) (rep-sb piece (- k 1) (strbuf-push-str! sb piece))))
+
+;; Verify scan-template-end stays O(1) stack on Wasm32 --wasm-no-tail-call for both 5000 flat ${x} and 4000 nested `${`...`}`.
+(def- test-r536-template-stack () -> bool
+  (let* ((flat (cat "`" (rep-sb "${a}" 5000 (strbuf-new 20000)) "`"))
+         (flat-end (wbl/scan-template-end flat 1 0))
+         (nest (cat "`" (rep-sb "${`" 4000 (strbuf-new 12000)) "x" (rep-sb "`}" 4000 (strbuf-new 8000)) "`"))
+         (nest-end (wbl/scan-template-end nest 1 0)))
+    (need (= flat-end (len flat)) "5000 flat template interpolations must scan to exact end")
+    (need (= nest-end (len nest)) "4000 nested template literals must scan to exact end")
+    t))
+
 (def xa-cli-main () -> i64 (!io)
   (let* ((proto "// protocol constants\nexport const MAGIC = 42;\nexport const NEG = -7;\nexport const UNUSED_CONST = 999;\nexport const X = 1, Y = (a, b) => a + b;\nexport function initHelper() { return MAGIC; }\nexport const INIT_VAL = initHelper();\nexport function usedFn(v) { return v === MAGIC; }\nexport function deadFn() { return UNUSED_CONST; }\n")
          (codec "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\nexport let count = 0, extra = 1;\nexport const check = (v) => AM.usedFn(v) ? (AM.MAGIC - AM.NEG) : 0;\n")
@@ -773,5 +788,6 @@
     (test-local-const-shadow-c)
     (test-pure-str-helpers)
     (test-w24b-bundler)
+    (test-r536-template-stack)
     (print "[PASS] test_web_bundle: constant folding, root-preserving tree-shaking, ASI-safe JS/CSS minifier & fail-closed gates PASS")
     0))
