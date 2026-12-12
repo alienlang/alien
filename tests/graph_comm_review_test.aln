@@ -188,9 +188,28 @@
                    (check (fx= (len btu) 5000) "unweighted Brandes 5000-node O(1) stack")
                    (check (fx= (len btw) 2000) "weighted Brandes 2000-node O(1) stack")))))))))
 
+;; Extracts field i from an opaque struct vector for forged-flag regression tests.
+(def- (raw-field a b) ((v a) (i i64)) -> b (let ((k 1)) (vec-ref (vec-ref (vec 0 v) k) i)))
+
+;; Reinterprets a raw struct vector as AnalyticsGraph for forged-flag regression tests.
+(def- (forged-graph a) ((raw a)) -> g/AnalyticsGraph (let ((k 1)) (vec-ref (vec 0 raw) k)))
+
+;; Verifies graph-louvain never trusts an unchecked forged simple=t flag on a graph with self-loops/multi-edges.
+(def main-m6-forged-simple () -> bool
+  (let* ((src (i32-vec-from-list (list 0 1 2 3 0 2 4 5 4 4 1 3)))
+         (dst (i32-vec-from-list (list 1 2 0 4 0 2 5 3 5 4 1 3)))
+         (gr (ok (g/graph-build 6 src dst (f64-vec-make 0 0.0) t (g/graph-default-limits))))
+         (forged (forged-graph (vec '__struct_graph_comm/analyticsgraph 6 (raw-field gr 2) (raw-field gr 3)
+                                 (raw-field gr 4) t t (raw-field gr 7) (raw-field gr 8))))
+         (c1 (ok (g/graph-louvain gr 10 50 nil)))
+         (c2 (ok (g/graph-louvain forged 10 50 nil))))
+    (and (check (not (g/graph-simple? gr)) "fixture is non-simple")
+         (check (f64= (g/community-modularity c1) (g/community-modularity c2)) "forged simple modularity matches")
+         (check (equal (g/community-labels c1) (g/community-labels c2)) "forged simple labels match"))))
+
 ;; The package gate checks every review regression together.
 (def main () -> str
   (if (and (main-h1) (main-h2) (main-h3) (main-h4) (main-m1) (main-m2) (main-m3-large-louvain) (main-m4-brandes-budget)
-           (main-m5-wasm-stack))
+           (main-m5-wasm-stack) (main-m6-forged-simple))
     "GRAPH_REVIEW_OK"
     (error "graph review failed")))
