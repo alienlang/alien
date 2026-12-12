@@ -546,17 +546,17 @@
       (res/Ok (reverse acc))
       (let* ((lr (car lrows))
              (ks (join-key-str-loop lr lks 0 (pvec-len lks) nil))
-             (run (if (null ks) nil (reverse (map-get-or rmap ks nil)))))
+             (raw-run (if (null ks) nil (map-get-or rmap ks nil))))
         (match kind
           (p/JoinInner
-           (if (null run)
+           (if (null raw-run)
              (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc)
-             (match (probe-run-loop lr run resid steps max-steps nil acc)
+             (match (probe-run-loop lr (reverse raw-run) resid steps max-steps nil acc)
                ((res/Err e) (res/Err e))
                ((res/Ok pr) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
                                              (vec-ref pr 2) max-steps (vec-ref pr 0))))))
           (p/JoinLeft
-           (match (probe-run-loop lr run resid steps max-steps nil acc)
+           (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) resid steps max-steps nil acc)
              ((res/Err e) (res/Err e))
              ((res/Ok pr)
               (let ((acc2 (if (vec-ref pr 1)
@@ -567,10 +567,10 @@
           (p/JoinSemi
            (if (null resid)
              (cond
-               ((null run) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid steps max-steps acc))
+               ((null raw-run) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid steps max-steps acc))
                ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
                (t (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps (cons lr acc))))
-             (match (probe-run-loop lr run resid steps max-steps nil nil)
+             (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) resid steps max-steps nil nil)
                ((res/Err e) (res/Err e))
                ((res/Ok pr)
                 (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
@@ -578,10 +578,10 @@
           (p/JoinAnti
            (if (null resid)
              (cond
-               ((null run) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid steps max-steps (cons lr acc)))
+               ((null raw-run) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid steps max-steps (cons lr acc)))
                ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
                (t (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc)))
-             (match (probe-run-loop lr run resid steps max-steps nil nil)
+             (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) resid steps max-steps nil nil)
                ((res/Err e) (res/Err e))
                ((res/Ok pr)
                 (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid
@@ -602,11 +602,11 @@
                                (fx+ steps 1) max-steps acc))
              ((null resid)
               (cond
-                ((null run) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid steps max-steps (cons lr acc)))
+                ((null raw-run) (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid steps max-steps (cons lr acc)))
                 ((fx>= steps max-steps) (res/Err (s/DwErrStepLimit "HashJoin candidate-pair step limit exceeded")))
                 (t (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid (fx+ steps 1) max-steps acc))))
              (t
-              (match (probe-run-loop lr run resid steps max-steps nil nil)
+              (match (probe-run-loop lr (if (null raw-run) nil (reverse raw-run)) resid steps max-steps nil nil)
                 ((res/Err e) (res/Err e))
                 ((res/Ok pr)
                  (probe-left-loop kind (cdr lrows) rrows lks rks rmap rhs-empty rhs-has-null r-ncols resid

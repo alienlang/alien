@@ -17,6 +17,9 @@
     dw-par-base-blk-state
     dw-par-grp-blks-merged
     dw-par-grp-blks
+    dw-par-d2-q1-blks
+    dw-par-dict-grp-blks
+    dw-par-d1-cs-blks
     dw-par-glob-filt-agg)
 
   (import result :as res)
@@ -507,8 +510,8 @@
         ((res/Ok xs) (grp-flatten-grps (cdr rs) (append acc xs))))))
 
   ;; Worker-count-independent, w-bounded fixed-block DwGrpPlan runner returning the single merged DwGrpResult (or nil).
-  ;; Direct modes (0/3) stream-fold at w<=1; hash modes (1/2) collect <=16 blocks & run single-pass dw-vec-grp-merge so
-  ;; hash-table slot order (and LIMIT selection!) is 100% identical between T=1 and T=W!
+  ;; Direct modes (0/3) stream-fold at w<=1; hash modes (1/2) collect <=64/16/8 fixed blocks & run single-pass
+  ;; dw-vec-grp-merge so hash-table slot order (and LIMIT selection!) is 100% identical between T=1 and T=W!
   (def dw-par-grp-blks-merged ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
                                (pred (? p/DwPred)) (gpl av/DwGrpPlan)) -> (res/Result (? av/DwGrpResult) s/DwErr) !actors
     (let ((nw0 (pvec-len work)))
@@ -536,6 +539,119 @@
     (match (dw-par-grp-blks-merged w sc work pred gpl)
       ((res/Err e) (res/Err e))
       ((res/Ok mg) (if (null mg) (res/Ok nil) (av/dw-vec-grp-finalize mg)))))
+
+  ;; Worker-count-independent, w-bounded fixed-block runner for 1-pass Direct2 Q1 (TPC-H Q1: exact T=1 == T=W!).
+  (def- d2q1-run-blk-grp ((d2q sf/D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred))))
+                          (rgs (list (pair i64 i64))) (acc (list sf/D2Q1Acc))) -> (list sf/D2Q1Acc)
+    (if (null rgs) (reverse acc)
+      (let ((rg (car rgs)))
+        (d2q1-run-blk-grp d2q work (cdr rgs) (cons (sf/dw-fast-d2-q1-slice d2q work (car rg) (cdr rg)) acc)))))
+
+  (def- flatten-d2q1 ((gs (list (list sf/D2Q1Acc))) (acc (list sf/D2Q1Acc))) -> (list sf/D2Q1Acc)
+    (if (null gs) acc (flatten-d2q1 (cdr gs) (append acc (car gs)))))
+
+  (def dw-par-d2-q1-blks ((w i64) (d2q sf/D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred)))))
+                         -> (list (pvec s/DwVal)) !actors
+    (let ((nw0 (pvec-len work)))
+      (if (fx<= nw0 0)
+        (sf/dw-fast-d2-q1-finalize d2q (sf/dw-fast-d2-q1-slice d2q work 0 0))
+        (let* ((rgs (data-blk-ranges nw0 16))
+               (accs (if (fx<= w 1)
+                       (d2q1-run-blk-grp d2q work rgs nil)
+                       (flatten-d2q1
+                         (pmap (lambda ((gr (list (pair i64 i64)))) (d2q1-run-blk-grp d2q work gr nil))
+                               (group-rgs-w rgs w (length rgs) nil))
+                         nil))))
+          (sf/dw-fast-d2-q1-finalize d2q (sf/dw-fast-d2-q1-merge d2q accs))))))
+
+  ;; Worker-count-independent, w-bounded fixed-block runner for ChunkStrDict grouping (exact T=1 == T=W float & LIMIT!).
+  (def- dict-like-run-blk-grp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (gcol i64) (dfcol i64) (pred (? p/DwPred))
+                               (rgs (list (pair i64 i64))) (acc (list sf/DictGrpResult))) -> (list sf/DictGrpResult)
+    (if (null rgs) (reverse acc)
+      (let ((rg (car rgs)))
+        (dict-like-run-blk-grp work gcol dfcol pred (cdr rgs)
+                               (cons (sf/dw-fast-dict-like-grp-slice work (car rg) (cdr rg) gcol dfcol pred 4096) acc)))))
+
+  (def- flatten-dict-grps ((gs (list (list sf/DictGrpResult))) (acc (list sf/DictGrpResult))) -> (list sf/DictGrpResult)
+    (if (null gs) acc (flatten-dict-grps (cdr gs) (append acc (car gs)))))
+
+  (def- dict-filt-run-blk-grp ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (pred (? p/DwPred))
+                               (gcol i64) (acol i64) (rgs (list (pair i64 i64))) (acc (list sf/DictGrpResult)))
+                              -> (res/Result (list sf/DictGrpResult) s/DwErr)
+    (if (null rgs) (res/Ok (reverse acc))
+      (let ((rg (car rgs)))
+        (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
+          ((res/Err e) (res/Err e))
+          ((res/Ok items)
+           (dict-filt-run-blk-grp sc work pred gcol acol (cdr rgs)
+                                  (cons (sf/dw-fast-dict-grp-slice items 0 (pvec-len items) gcol acol 4096) acc)))))))
+
+  (def- flatten-dict-res ((rs (list (res/Result (list sf/DictGrpResult) s/DwErr))) (acc (list sf/DictGrpResult)))
+                         -> (res/Result (list sf/DictGrpResult) s/DwErr)
+    (if (null rs) (res/Ok acc)
+      (match (car rs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok xs) (flatten-dict-res (cdr rs) (append acc xs))))))
+
+  (def dw-par-dict-grp-blks ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (pred (? p/DwPred))
+                             (gcol i64) (dfcol i64) (cnt-only bool) (cs-fcol i64))
+                            -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
+    (let ((nw0 (pvec-len work)))
+      (if (fx<= nw0 0) (res/Ok nil)
+        (let ((rgs (data-blk-ranges nw0 16)))
+          (if (and cnt-only (or (null pred) (fx>= dfcol 0)))
+            (let ((ds (if (fx<= w 1)
+                        (dict-like-run-blk-grp work gcol dfcol pred rgs nil)
+                        (flatten-dict-grps
+                          (pmap (lambda ((gr (list (pair i64 i64)))) (dict-like-run-blk-grp work gcol dfcol pred gr nil))
+                                (group-rgs-w rgs w (length rgs) nil))
+                          nil))))
+              (res/Ok (sf/dw-fast-dict-cnt-finalize (sf/dw-fast-dict-grp-merge ds 4096))))
+            (let* ((acol (if cnt-only -1 cs-fcol))
+                   (drs (if (fx<= w 1)
+                          (dict-filt-run-blk-grp sc work pred gcol acol rgs nil)
+                          (flatten-dict-res
+                            (pmap (lambda ((gr (list (pair i64 i64)))) (dict-filt-run-blk-grp sc work pred gcol acol gr nil))
+                                  (group-rgs-w rgs w (length rgs) nil))
+                            nil))))
+              (match drs
+                ((res/Err e) (res/Err e))
+                ((res/Ok ds)
+                 (if (null ds) (res/Ok nil)
+                   (let ((mg (sf/dw-fast-dict-grp-merge ds 4096)))
+                     (res/Ok (if cnt-only (sf/dw-fast-dict-cnt-finalize mg) (sf/dw-fast-dict-grp-finalize mg)))))))))))))
+
+  ;; Worker-count-independent, w-bounded fixed-block runner for Direct1 (COUNT(*), SUM(f64)) Top-N!
+  (def- d1cs-run-blk-grp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (gcol i64) (fcol i64) (min0 i64) (cap0 i64)
+                          (rgs (list (pair i64 i64))) (acc (list (pair i64-vec f64-vec)))) -> (list (pair i64-vec f64-vec))
+    (if (null rgs) (reverse acc)
+      (let ((rg (car rgs)))
+        (d1cs-run-blk-grp work gcol fcol min0 cap0 (cdr rgs)
+                          (cons (sf/dw-fast-direct1-cs-slice work (car rg) (cdr rg) gcol fcol min0 cap0) acc)))))
+
+  (def- flatten-d1cs ((gs (list (list (pair i64-vec f64-vec)))) (acc (list (pair i64-vec f64-vec))))
+                     -> (list (pair i64-vec f64-vec))
+    (if (null gs) acc (flatten-d1cs (cdr gs) (append acc (car gs)))))
+
+  (def dw-par-d1-cs-blks ((w i64) (work (pvec (pair c/DwChunk (? p/DwPred)))) (gcol i64) (fcol i64)
+                          (min0 i64) (cap0 i64) (gty0 s/DwType) (desc bool) (lim i64) (off i64))
+                         -> (list (pvec s/DwVal)) !actors
+    (let* ((nw0 (pvec-len work)) (rgs (data-blk-ranges nw0 16))
+           (ps (if (fx<= w 1)
+                 (d1cs-run-blk-grp work gcol fcol min0 cap0 rgs nil)
+                 (flatten-d1cs
+                   (pmap (lambda ((gr (list (pair i64 i64)))) (d1cs-run-blk-grp work gcol fcol min0 cap0 gr nil))
+                         (group-rgs-w rgs w (length rgs) nil))
+                   nil)))
+           (ppv (au/dw-list->pvec-cspair ps (pvec-empty)))
+           (kcap (fx+ off lim))
+           (brgs (au/dw-make-ranges 0 (au/dw-clamp-workers w cap0) cap0 nil))
+           (clists (if (fx<= w 1)
+                     (list (sf/dw-fast-band-merge-topn-cs ppv 0 cap0 kcap desc))
+                     (pmap (lambda ((rg (pair i64 i64)))
+                             (sf/dw-fast-band-merge-topn-cs ppv (car rg) (cdr rg) kcap desc))
+                           brgs))))
+      (sf/dw-fast-merge-topn-cands clists min0 gty0 desc lim off)))
 
   ;; Run Q6 fixed-block partials for one worker batch in order -> list of `(ok . (sum . cnt))`.
   (def- run-q6-blks-seq ((work (pvec (pair c/DwChunk (? p/DwPred)))) (rgs (list (pair i64 i64))) (q6p sf/Q6Mul2Plan)
