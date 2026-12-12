@@ -12,7 +12,8 @@
 (module audio_rt.a64_audit
   (export
     audit-a64-elf audit-a64-macho
-    audit-a64-c11-elf audit-a64-c11-macho)
+    audit-a64-c11-elf audit-a64-c11-macho
+    decode-ro-i32-ranges)
 
   (import result :as res)
   (import audio_rt.ir :as ir)
@@ -198,6 +199,46 @@
       (let ((nm (oe/objsym-name (car ws))))
         (check-missing-ro (cdr ws) seen
                           (if (null (map-get seen nm)) (cons (cat "a64_audit: missing certified .rodata symbol: " nm) errs) errs)))))
+
+  ;; Scan `cnt` little-endian signed 32-bit integers from `.rodata` bytes `bs` at `off`, returning `(min . max)`.
+  (def- scan-ro-i32-range ((bs str) (off i64) (cnt i64) (i i64) (lo i64) (hi i64)) -> (? (pair i64 i64))
+    (if (fx>= i cnt)
+      (cons lo hi)
+      (let* ((p (fx+ off (fx* i 4)))
+             (u (fxor (byte bs p)
+                      (fxor (fxshl (byte bs (fx+ p 1)) 8)
+                            (fxor (fxshl (byte bs (fx+ p 2)) 16)
+                                  (fxshl (byte bs (fx+ p 3)) 24)))))
+             (v (if (fx>= u 2147483648) (fx- u 4294967296) u))
+             (l1 (if (or (fx= i 0) (fx< v lo)) v lo))
+             (h1 (if (or (fx= i 0) (fx> v hi)) v hi)))
+        (scan-ro-i32-range bs off cnt (fx+ i 1) l1 h1))))
+
+  ;; Derive certified non-negative `[min, max]` ranges directly from the audited object's `.rodata` bytes
+  ;; strictly for `KConst` `EI32` `Lconst_<name>` symbols (never `EI16`; missing/truncated/negative omitted).
+  (def decode-ro-i32-ranges ((p sc/Program) (syms (list od/DecSym)) (ro-sec str) (is-elf bool)
+                             (got-bs str) (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+    (if (null syms) acc
+      (let ((s (car syms)))
+        (if (or (not (equal (od/decsym-sec-name s) ro-sec)) (not (fx= (od/decsym-bind s) 0)))
+          (decode-ro-i32-ranges p (cdr syms) ro-sec is-elf got-bs acc)
+          (let ((nm (strip-sym (od/decsym-name s) is-elf)))
+            (if (and (fx> (len nm) 7) (equal (sub nm 0 7) "Lconst_"))
+              (let ((r (ir/kernel-find-region (sc/program-kernel p) (sub nm 7 (len nm)))))
+                (if (and (not (null r)) (ir/rkind-const-p (ir/region-kind r))
+                         (equal (ir/region-elem r) (ir/EI32)))
+                  (let* ((cnt (ir/region-count r))
+                         (nbytes (fx* cnt 4))
+                         (off (od/decsym-offset s))
+                         (ok-span (and (fx> cnt 0) (fx>= off 0) (fx<= (fx+ off nbytes) (len got-bs))
+                                       (or (not is-elf) (fx= (od/decsym-size s) nbytes))))
+                         (rg (if ok-span (scan-ro-i32-range got-bs off cnt 0 0 0) nil))
+                         (acc1 (if (and (not (null rg)) (fx>= (car rg) 0) (fx< (cdr rg) 1073741824))
+                                 (map-put acc nm rg)
+                                 acc)))
+                    (decode-ro-i32-ranges p (cdr syms) ro-sec is-elf got-bs acc1))
+                  (decode-ro-i32-ranges p (cdr syms) ro-sec is-elf got-bs acc)))
+              (decode-ro-i32-ranges p (cdr syms) ro-sec is-elf got-bs acc)))))))
 
   ;; Verify all relocations in `rels` target `.text`/`__TEXT,__text`, use closed types/flags, and reference known rodata syms.
   (def- audit-reloc-table ((rels (list od/DecReloc)) (is-elf bool) (tlen i64) (ro-syms (map str i64))
@@ -415,7 +456,7 @@
 
   ;; Audit all 18 decoded ABI functions (`audit-fn-cfg` + getter body check or `audit-fn-flow` + role check).
   (def- audit-all-fns ((spans (list FnSpan)) (obj od/DecObj) (is-elf bool) (ro-syms (map str i64))
-                       (p sc/Program) (errs (list str))) -> (list str)
+                       (ro-i32 (map str (pair i64 i64))) (p sc/Program) (errs (list str))) -> (list str)
     (if (null spans)
       errs
       (let* ((sp (car spans))
@@ -435,20 +476,22 @@
                       (list (cat nm ": getter body does not return certified constant " (str (cdr (cdr gs))))))))
                  ((not (null (cfg/cfginfo-errs ci))) nil)
                  (t
-                  (let ((fr (af/audit-fn-flow nm role ci ro-syms p)))
+                  (let ((fr (af/audit-fn-flow nm role ci ro-syms ro-i32 p)))
                     (append (av/a64flowres-errs fr) (audit-entry-role nm role fr p ro-syms)))))))
-        (audit-all-fns (cdr spans) obj is-elf ro-syms p (append errs (append (cfg/cfginfo-errs ci) fe))))))
+        (audit-all-fns (cdr spans) obj is-elf ro-syms ro-i32 p (append errs (append (cfg/cfginfo-errs ci) fe))))))
 
   ;; Shared direct-object audit body after format-specific decoding and shell verification.
   (def- audit-direct-obj ((p sc/Program) (obj od/DecObj) (is-elf bool) (shell-errs (list str))) -> (list str)
     (let* ((ra (audit-rodata p obj is-elf))
            (ro-syms (car ra))
            (e-ro (cdr ra))
+           (ro-sec (if is-elf ".rodata" "__TEXT,__const"))
+           (ro-i32 (decode-ro-i32-ranges p (od/decobj-syms obj) ro-sec is-elf (od/decobj-rodata obj) (map)))
            (e-rel (audit-reloc-table (od/decobj-rels obj) is-elf (len (od/decobj-text obj)) ro-syms nil))
            (ts (audit-text-syms p obj is-elf))
            (spans (car ts))
            (e-sym (cdr ts))
-           (e-fns (if (not (null e-sym)) nil (audit-all-fns spans obj is-elf ro-syms p nil))))
+           (e-fns (if (not (null e-sym)) nil (audit-all-fns spans obj is-elf ro-syms ro-i32 p nil))))
       (append shell-errs (append e-ro (append e-rel (append e-sym e-fns))))))
 
   ;; Run the full decoded section 6.5 and section 6.6 audit on a direct AArch64 ELF64 (`ET_REL`) object.
