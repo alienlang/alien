@@ -542,24 +542,28 @@
 
   ;; Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
   ;; trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-  ;; held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-  ;; buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
-  ;; included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
+  ;; held (ok nil when an insert would exceed it or off + len(d) would wrap past 2^60-1); empty data
+  ;; is a no-op so it never replaces a buffered chunk or spends the chunk cap. The ordered chunk tree
+  ;; keeps every frame, duplicates included, at O(log n) plus the chunks it overlaps, never a pass
+  ;; over every buffered chunk.
   (def reasm-insert ((chunks ChunkTree) (rxo i64) (off i64) (d str) (cap i64)) -> RxIns
-    (let ((end (fx+ off (len d))))
-      (cond
-        ((or (fx= (len d) 0) (fx<= end rxo)) (make-rxins chunks rxo nil t))
-        ((fx<= off rxo)
-         (let* ((head (sub d (fx- rxo off) (len d)))
-                (ab (absorb chunks end ""))
-                (first (if (fx= (len (cdr ab)) 0) (list head) (list (cdr ab) head))))
-           (reasm-drain (car ab) (fx+ end (len (cdr ab))) first)))
-        (t
-         (let ((ps (uncovered-pieces chunks off d)))
-           (cond
-             ((null ps) (make-rxins chunks rxo nil t))
-             ((fx> (fx+ (ck-count chunks) (len ps)) cap) (make-rxins chunks rxo nil nil))
-             (t (make-rxins (put-pieces chunks ps) rxo nil t))))))))
+    (let ((dlen (len d)))
+      (if (or (fx< off 0) (fx> off (fx- (vlq-ceiling) dlen)))
+        (make-rxins chunks rxo nil nil)
+        (let ((end (fx+ off dlen)))
+          (cond
+            ((or (fx= dlen 0) (fx<= end rxo)) (make-rxins chunks rxo nil t))
+            ((fx<= off rxo)
+             (let* ((head (sub d (fx- rxo off) dlen))
+                    (ab (absorb chunks end ""))
+                    (first (if (fx= (len (cdr ab)) 0) (list head) (list (cdr ab) head))))
+               (reasm-drain (car ab) (fx+ end (len (cdr ab))) first)))
+            (t
+             (let ((ps (uncovered-pieces chunks off d)))
+               (cond
+                 ((null ps) (make-rxins chunks rxo nil t))
+                 ((fx> (fx+ (ck-count chunks) (len ps)) cap) (make-rxins chunks rxo nil nil))
+                 (t (make-rxins (put-pieces chunks ps) rxo nil t))))))))))
 
   ;; Total length of byte chunks.
   (def chunks-len ((xs (list str)) (acc i64)) -> i64
@@ -833,21 +837,27 @@
       ((SnNode l q r _ _ _) (sn-all r (cons q (sn-all l acc))))
       (_ acc)))
 
-  ;; Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
+  ;; Time-threshold loss delay: 9/8 of the larger RTT estimate without 61-bit multiply wrap, at least 1 ms.
   (def loss-delay ((cc QCong)) -> i64
-    (imax 1000000 (fx/ (fx* 9 (imax (qcong-srtt cc) (qcong-latest cc))) 8)))
+    (let ((r (imax (qcong-srtt cc) (qcong-latest cc))))
+      (imax 1000000 (fx+ r (fx/ r 8)))))
 
   ;; Probe timeout period for space i, before exponential backoff.
   (def pto-period ((cc QCong) (i i64)) -> i64
     (fx+ (qcong-srtt cc) (fx+ (imax (fx* 4 (qcong-rttvar cc)) 1000000) (if (fx= i 2) 5000000 0))))
 
-  ;; Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3).
+  ;; Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3) without 61-bit multiply wrap.
   (def rtt-update ((cc QCong) (sample i64)) -> QCong
     (let ((s (imax sample 1000)))
       (if (fx= (qcong-latest cc) 0)
         (qcong-with-latest (qcong-with-rttvar (qcong-with-srtt cc s) (fx/ s 2)) s)
-        (let ((var (fx+ (fx/ (fx* 3 (qcong-rttvar cc)) 4) (fx/ (imax (fx- (qcong-srtt cc) s) (fx- s (qcong-srtt cc))) 4))))
-          (qcong-with-latest (qcong-with-rttvar (qcong-with-srtt cc (fx+ (fx/ (fx* 7 (qcong-srtt cc)) 8) (fx/ s 8))) var) s)))))
+        (let* ((srtt (qcong-srtt cc))
+               (rv (qcong-rttvar cc))
+               (diff (if (fx>= srtt s) (fx- srtt s) (fx- s srtt)))
+               (rv34 (fx+ (fx* (fx/ rv 4) 3) (fx/ (fx* (fxand rv 3) 3) 4)))
+               (var (fx+ rv34 (fx/ diff 4)))
+               (sr78 (fx+ (fx* (fx/ srtt 8) 7) (fx/ (fx* (fxand srtt 7) 7) 8))))
+          (qcong-with-latest (qcong-with-rttvar (qcong-with-srtt cc (fx+ sr78 (fx/ s 8))) var) s)))))
 
   ;; NewReno growth for one acknowledged packet: slow start below ssthresh, else congestion avoidance.
   (def (cc-on-ack f) ((cc QCong) (p (QSent f))) -> QCong
@@ -985,7 +995,7 @@
            (win (fxshl 1 (imax 1 (imin 32 nbits))))
            (hwin (fxshr win 1))
            (mask (fx- win 1))
-           (cand (fxor (fx- expected (fxand expected mask)) truncated)))
+           (cand (fxor (fx- expected (fxand expected mask)) (fxand truncated mask))))
       (cond
         ((and (fx<= cand (fx- expected hwin)) (fx< cand (fx- (vlq-ceiling) win))) (fx+ cand win))
         ((and (fx> (fx- cand hwin) expected) (fx>= cand win)) (fx- cand win))
@@ -1201,23 +1211,27 @@
            (make-streamresetres -1 "" st2 (qflow-with-rx-data fl (fx+ (qflow-rx-data fl) delta))
              (imax 0 (fx- final (qstream-rx-read st)))))))))
 
-  ;; Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0).
+  ;; Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0),
+  ;; clamping at max-stream-count without 61-bit overflow.
   (def flow-credit-streams ((fl QFlow) (w i64) (uni bool)) -> (pair QFlow i64)
     (let* ((closed (fx+ 1 (if uni (qflow-peer-uni-closed fl) (qflow-peer-bidi-closed fl))))
            (lim (if uni (qflow-our-max-uni fl) (qflow-our-max-bidi fl)))
            (fl1 (if uni (qflow-with-peer-uni-closed fl closed) (qflow-with-peer-bidi-closed fl closed))))
       (if (fx>= (fx- lim closed) (imax 1 (fx/ w 2))) (cons fl1 0)
-        (let ((nl (fx+ closed w)))
-          (cons (if uni (qflow-with-our-max-uni fl1 nl) (qflow-with-our-max-bidi fl1 nl)) nl)))))
+        (let* ((cap (max-stream-count))
+               (wpos (imax 0 w))
+               (nl (if (or (fx>= closed cap) (fx> wpos (fx- cap closed))) cap (fx+ closed wpos))))
+          (if (fx<= nl lim) (cons fl1 0)
+            (cons (if uni (qflow-with-our-max-uni fl1 nl) (qflow-with-our-max-bidi fl1 nl)) nl))))))
 
-  ;; Open the next local stream in fl if within peer limits, returning (updated-flow . new-stream) or nil.
+  ;; Open the next local stream in fl if within peer limits and max-stream-count, returning (updated-flow . new-stream) or nil.
   (def flow-open-stream ((fl QFlow) (client bool) (bidi bool) (rx-max i64)) -> (? (pair QFlow QStream))
     (let* ((n (if bidi (qflow-next-bidi fl) (qflow-next-uni fl)))
-           (lim (if bidi (qflow-peer-max-bidi fl) (qflow-peer-max-uni fl)))
-           (sid (fx+ (fx* n 4) (fx+ (if client 0 1) (if bidi 0 2)))))
-      (if (fx>= n lim) nil
-        (cons (if bidi (qflow-with-next-bidi fl (fx+ n 1)) (qflow-with-next-uni fl (fx+ n 1)))
-              (new-stream sid (if bidi (qflow-peer-sd-br fl) (qflow-peer-sd-uni fl)) (if bidi rx-max 0))))))
+           (lim (if bidi (qflow-peer-max-bidi fl) (qflow-peer-max-uni fl))))
+      (if (or (fx< n 0) (fx>= n lim) (fx>= n (max-stream-count))) nil
+        (let ((sid (fx+ (fx* n 4) (fx+ (if client 0 1) (if bidi 0 2)))))
+          (cons (if bidi (qflow-with-next-bidi fl (fx+ n 1)) (qflow-with-next-uni fl (fx+ n 1)))
+                (new-stream sid (if bidi (qflow-peer-sd-br fl) (qflow-peer-sd-uni fl)) (if bidi rx-max 0)))))))
 
   ;; Result of advancing stream and connection receive windows after consuming n bytes (0 = no update).
   (struct CreditRes (st QStream) (fl QFlow) (smax i64) (cmax i64))

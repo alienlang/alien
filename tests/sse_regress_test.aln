@@ -841,7 +841,16 @@
 (def- sse-rep-sb! ((sb !strbuf) (frag str) (n i64)) -> !strbuf
   (if (fx<= n 0) sb (sse-rep-sb! (strbuf-push-str! sb frag) frag (fx- n 1))))
 
-;; Wasm32 --wasm-no-tail-call O(1)-stack regression: 3,000 events and 3,000 JSON keys per nesting level must not overflow.
+;; Helper building descending tool-call chunk entries to exercise O(1)-stack bottom-up sort-i64s.
+(def- sse-desc-tcs-sb! ((sb !strbuf) (i i64)) -> !strbuf
+  (if (fx< i 0)
+    sb
+    (let* (((s1 !strbuf) (strbuf-push-str! sb "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":"))
+           ((s2 !strbuf) (strbuf-push-i64! s1 i))
+           ((s3 !strbuf) (strbuf-push-str! s2 ",\"id\":\"id\",\"type\":\"function\",\"function\":{\"name\":\"fn\",\"arguments\":\"a\"}}]}}]}\n\n")))
+      (sse-desc-tcs-sb! s3 (fx- i 1)))))
+
+;; Wasm32 --wasm-no-tail-call O(1)-stack regression: 3,000 events, 3,000 keys, 120-deep nested JSON values, and 256 unsorted tool calls.
 (def test-openai-stream-stack-safety ()
   (let* ((ev3000 (strbuf-to-str (strbuf-push-str!
                                   (sse-rep-sb! (strbuf-new 200000) "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n" 3000)
@@ -850,11 +859,25 @@
          (ks (strbuf-to-str (sse-rep-sb! (strbuf-new 32000) "\"k\":1," 3000)))
          (r-top (sse/parse-openai-stream (cat "data: {" ks "\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n")))
          (r-ch (sse/parse-openai-stream (cat "data: {\"choices\":[{" ks "\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n")))
-         (r-dl (sse/parse-openai-stream (cat "data: {\"choices\":[{\"delta\":{" ks "\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n"))))
+         (r-dl (sse/parse-openai-stream (cat "data: {\"choices\":[{\"delta\":{" ks "\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n")))
+         (arr120 (cat (strbuf-to-str (sse-rep-sb! (strbuf-new 128) "[" 120)) "1"
+                      (strbuf-to-str (sse-rep-sb! (strbuf-new 128) "]" 120))))
+         (obj120 (cat (strbuf-to-str (sse-rep-sb! (strbuf-new 640) "{\"a\":" 120)) "1"
+                      (strbuf-to-str (sse-rep-sb! (strbuf-new 128) "}" 120))))
+         (r-arr120 (sse/parse-openai-stream (cat "data: {\"extra\":" arr120 ",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")))
+         (r-obj120 (sse/parse-openai-stream (cat "data: {\"extra\":" obj120 ",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")))
+         (tc-stream (strbuf-to-str (strbuf-push-str! (sse-desc-tcs-sb! (strbuf-new 32768) 255) "data: [DONE]\n\n")))
+         (r-tcs (sse/parse-openai-stream tc-stream)))
     (assert-true "wasm32 3000-event OpenAI stream ok" (and (car r-ev) (fx= (len (car (cdr r-ev))) 3000)))
     (assert-equal "wasm32 3000 top-level keys ok" (cons t (list "x" nil)) r-top)
     (assert-equal "wasm32 3000 choice keys ok" (cons t (list "x" nil)) r-ch)
-    (assert-equal "wasm32 3000 delta keys ok" (cons t (list "x" nil)) r-dl)))
+    (assert-equal "wasm32 3000 delta keys ok" (cons t (list "x" nil)) r-dl)
+    (assert-equal "wasm32 120-deep array skipped in O(1) stack" (cons t (list "ok" nil)) r-arr120)
+    (assert-equal "wasm32 120-deep object skipped in O(1) stack" (cons t (list "ok" nil)) r-obj120)
+    (assert-true "wasm32 256 unsorted tool calls sorted in O(1) stack"
+      (and (car r-tcs)
+           (fx= (len (car (cdr (cdr r-tcs)))) 256)
+           (fx= (get (car (car (cdr (cdr r-tcs)))) "index") 0)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Entry point

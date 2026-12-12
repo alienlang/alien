@@ -653,7 +653,7 @@
 
   ;; PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight.
   (def- pto-deadline ((c QConn) (i i64)) -> i64
-    (let ((sp (cspace c i))) (qtx/pto-deadline-val (sn-tmax (qspace-sent sp)) (keys-ok (qspace-tx sp)) (qconn-cc c) i)))
+    (let ((sp (cspace c i))) (qtx/pto-deadline-val (sn-tmax (qspace-sent sp)) (space-tx-ok c i) (qconn-cc c) i)))
 
   ;; Earliest PTO deadline across spaces.
   (def- pto-any ((c QConn)) -> i64
@@ -663,7 +663,7 @@
   (def- probe-space ((c QConn) (i i64)) -> QConn
     (let* ((sp (cspace c i))
            (p (sn-min (qspace-sent sp))))
-      (if (or (null p) (not (keys-ok (qspace-tx sp)))) c
+      (if (or (null p) (not (space-tx-ok c i))) c
         (let* ((c1 (cset c i (qspace-with-sent sp (sn-drop-min (qspace-sent sp)))))
                (cc (qconn-cc c1)))
           (requeue (qconn-with-cc c1 (qcong-with-bif cc (imax 0 (fx- (qcong-bif cc) (qsent-size p))))) i p)))))
@@ -1098,9 +1098,10 @@
            (c (debug-ptos (frames-loop c1 2 fs now) ptos))
            (sp2 (cspace c 2))
            (left (sn-all (qspace-sent sp2) nil))
+           (pto-dl (pto-deadline c 2))
            (_w (qtx/sku-wipe! (qconn-ku c))))
       (list (qconn-err-code c) (len left) (qcong-bif (qconn-cc c)) (qspace-largest-acked sp2) (qcong-cwnd (qconn-cc c))
-            (qcnt-lost (qconn-cnt c)) (len (qspace-pending sp2)) (pn-sum left 0) (loss-deadline c 2) (pto-deadline c 2)
+            (qcnt-lost (qconn-cnt c)) (len (qspace-pending sp2)) (pn-sum left 0) (loss-deadline c 2) pto-dl
             (pending-digest (qspace-pending sp2) 0 0))))
 
   ;; Feed (dgram . (ip . port)) migration test datagrams into c.

@@ -610,8 +610,14 @@
       ((7) (if (and (fx>= b 128) (fx<= b 143)) 2 8))
       (else 8)))
 
+  ;; Advances an incomplete 3/4-byte UTF-8 boundary tail over at most 2 trailing bytes without recursing to utf8-run0.
+  (def- utf8-tail ((st i64) (s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= st 8))
+      st
+      (utf8-tail (utf8-next st (byte s i)) s (fx+ i 1) n)))
+
   ;; Ground-state UTF-8 loop over s[i..n): skips ASCII runs with SIMD bytes-find-non-ascii and decodes complete
-  ;; 2/3/4-byte sequences inline, delegating only partial sequences at fragment boundaries to utf8-run.
+  ;; 2/3/4-byte sequences inline, delegating only partial sequences at fragment boundaries to utf8-tail (O(1) stack).
   (def- utf8-run0 ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       0
@@ -636,7 +642,7 @@
                           (t (fx= (fxand b1 192) 128))))
                  (utf8-run0 s (fx+ i 3) n)
                  8))
-             (utf8-run (utf8-lead b0) s (fx+ i 1) n)))
+             (utf8-tail (utf8-lead b0) s (fx+ i 1) n)))
           ((fx<= b0 244)
            (if (fx<= (fx+ i 4) n)
              (let ((b1 (byte s (fx+ i 1)))
@@ -649,7 +655,7 @@
                           (t (fx= (fxand b1 192) 128))))
                  (utf8-run0 s (fx+ i 4) n)
                  8))
-             (utf8-run (utf8-lead b0) s (fx+ i 1) n)))
+             (utf8-tail (utf8-lead b0) s (fx+ i 1) n)))
           (t 8)))))
 
   ;; Runs the validator over s[i..n), handing ground state straight to utf8-run0.
