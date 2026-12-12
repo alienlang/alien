@@ -5267,6 +5267,7 @@ plan_exec:
             }
         }
         pl->cg_n_out = pl->n_outputs;
+        bool cg_scratch_overflow = false;
         for (int i = 0; i < pl->n_ops; ++i) {
             if (is_out[i] || !reg_h[i]) continue;
             RtSlot *rs = rt_lookup_handle(st, reg_h[i]);
@@ -5275,8 +5276,10 @@ plan_exec:
                     pl->cg_scratch_bufs[pl->cg_n_scratch].dev_ptr = rs->dev_ptr;
                     pl->cg_scratch_bufs[pl->cg_n_scratch].alloc_bytes = rs->alloc_bytes;
                     pl->cg_n_scratch++;
+                    rs->dev_ptr = 0; rs->alloc_bytes = 0; rs->nbytes = 0;
+                } else {
+                    cg_scratch_overflow = true;
                 }
-                rs->dev_ptr = 0; rs->alloc_bytes = 0; rs->nbytes = 0;
                 rt_free_slot_idx(st, rt_handle_slot(reg_h[i]));
             }
             reg_h[i] = 0;
@@ -5286,6 +5289,13 @@ plan_exec:
         pl->cg_captures++;
         rt_plan_cg_patch_attach(st, pl, graph); /* CR11-W5: takes the template graph */
         graph = NULL;
+        if (cg_scratch_overflow) {
+            failed_at = pl->n_ops;
+            strcpy(errcode, "ERR_OOM");
+            snprintf(errbuf, sizeof(errbuf), "CUDA Graph capture scratch buffer limit (%d) exceeded", RT_PLAN_MAX_CG_BUFS);
+            rt_plan_cg_destroy(st, pl); pl->cg_disabled = true;
+            goto plan_failed;
+        }
         if (!rt_plan_flush_adamw_descs(st, pl, errcode, errbuf, sizeof(errbuf))) {
             failed_at = pl->n_ops;
             rt_plan_cg_destroy(st, pl); pl->cg_disabled = true;
