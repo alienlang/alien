@@ -258,6 +258,56 @@
     ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58))))
     (t (proc-field (cdr lines) key))))
 
+;; Strip build or URL suffixes from a compiler version banner.
+(def- clean-ver ((ln str)) -> str
+  (let* ((p0 (string-find ln "(" 0))
+         (s0 (if (and (fx>= p0 0) (or (fx>= (string-find ln "://" p0) 0) (fx>= (string-find ln "/" p0) 0)))
+               (s/trim (sub ln 0 p0)) ln))
+         (i (string-find s0 "+" 0)))
+    (if (fx>= i 0) (s/trim (sub s0 0 i)) s0)))
+
+;; Write at most cap bytes of src-path to dst-path so ASan's O(N) regexec strlen check stays bounded.
+(def- write-prefix ((src-path str) (dst-path str) (cap i64)) -> str (!fs-ro !fs)
+  (let* ((raw (read-file src-path)) (n (len raw))
+         (slice (if (fx> n cap) (sub raw 0 cap) raw)))
+    (write-file dst-path slice)
+    dst-path))
+
+;; Verify the C ASan+UBSan+LSan binary on all C-supported workloads (64 KiB prefix for regexec workloads).
+(def- sanitize-works ((ws (list str)) (bin str) (dir str) (pin str) (taskset str)) -> bool (!fs-ro !fs !exec)
+  (if (null ws) t
+    (let ((w (car ws)))
+      (if (not (member w (list "regex-scan" "regex-cap" "regex-redos" "csv" "datetime")))
+        (sanitize-works (cdr ws) bin dir pin taskset)
+        (let* ((full-in (cat dir "/" (fixture-name w)))
+               (input (if (or (equal w "regex-scan") (equal w "regex-cap"))
+                        (write-prefix full-in (cat dir "/" w ".san64k.txt") 65536)
+                        full-in))
+               (vpath (cat dir "/" w ".ver.c_san"))
+               (cmd (wrap-cmd pin taskset
+                              (list "/usr/bin/env" "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1"
+                                    "UBSAN_OPTIONS=halt_on_error=1" bin w input vpath))))
+          (checked cmd (cat "c-san/" w " verification"))
+          (sanitize-works (cdr ws) bin dir pin taskset))))))
+
+;; Build and run baseline.c under ASan+UBSan+LSan (honors ALIEN_SANITIZER_CC / ALIEN_SAN_CC, default clang).
+(def- run-c-sanitizers ((ws (list str)) (src str) (dir str) (pin str) (taskset str)) -> str (!io !fs-ro !fs !exec)
+  (let* ((env0 (sh/getenv-or "ALIEN_SANITIZER_CC" ""))
+         (env1 (if (not (equal env0 "")) env0 (sh/getenv-or "ALIEN_SAN_CC" "clang")))
+         (cc (locate env1)) (bin (cat dir "/c_san")))
+    (if (equal cc "")
+      (progn (print "[SKIP] C ASan+UBSan+LSan: sanitizer compiler not found") "[SKIP] sanitizer compiler not found")
+      (let ((r (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-fno-omit-frame-pointer" "-fsanitize=address,undefined"
+                                  "-fno-sanitize-recover=all" "-no-pie" "-Wall" "-Wextra" "-Werror"
+                                  "-o" bin (cat src "/baseline.c")) "")))
+        (if (not (= (at r 0) 0))
+          (progn (print "[SKIP] C ASan+UBSan+LSan: sanitizer runtimes unavailable")
+                 "[SKIP] sanitizer runtimes unavailable")
+          (let ((ver (clean-ver (version-line cc (list "--version")))))
+            (sanitize-works ws bin dir pin taskset)
+            (print (cat "[OK] C arm ASan+UBSan+LSan clean (" ver ")"))
+            (cat "clean (" ver ")")))))))
+
 ;; Build timer, generate fixtures, run suite, and write JSON results atomically.
 (def- run-suite ((o Options) (src str) (runner str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((cc (locate "gcc"))
@@ -267,6 +317,7 @@
          (ws (if (equal (options-only o) "") (all-workloads) (s/split-char (options-only o) 44)))
          (as (build-arms src dir runner (options-against o)))
          (_ (checked (list runner "-O2" (cat src "/fixtures.aln") dir) "fixture generation"))
+         (san (run-c-sanitizers ws src dir (options-pin o) taskset))
          (uptime (locate "uptime"))
          (cpu (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name"))
          (affinity (proc-field (s/split-lines (read-file "/proc/self/status")) "Cpus_allowed_list:"))
@@ -275,7 +326,7 @@
          (u1 (checked (list uptime) "uptime"))
          (results (map "schema" 1 "cpu" cpu "cpu_affinity" affinity "pin" (options-pin o)
                        "uptime_start" u0 "uptime_end" u1 "reps" (options-reps o)
-                       "workloads" (apply vec rows))))
+                       "c_asan_ubsan_lsan" san "workloads" (apply vec rows))))
     (if (not (sh/write-atomic (options-out o) (cat (json/encode-pretty results) "\n") nil))
       (error "failed to write results json")
       (progn (print (cat "[OK] Wrote " (options-out o))) 0))))
