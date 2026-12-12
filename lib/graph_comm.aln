@@ -431,29 +431,26 @@
   ;; Places each vertex into its degree bin and records its inverse position (large-n fallback).
   (def- core-order ((off i32-vec) (adj i32-vec) (n i64) (u i64) (bin !i32-vec) (deg !i32-vec)
                    (pos !i32-vec) (vert !i32-vec)) -> i32-vec
-    (if (fx>= u n) (peel off adj n 0 (restore bin n) pos vert deg)
+    (if (fx>= u n) (peel off adj n 0 0 0 0 (restore bin n) pos vert deg)
       (let* ((d (i32-vec-ref deg u)) (p (i32-vec-ref bin d)))
         (core-order off adj n (fx+ u 1) (put bin d (fx+ p 1)) deg (put pos u p) (put vert p u)))))
 
-  ;; Inner neighbor peeling loop fallback when 4*n + 1 exceeds the packed vector ceiling.
-  (def- peel-row ((off i32-vec) (adj i32-vec) (n i64) (i i64) (du i64) (p i64) (end i64)
-                  (bin !i32-vec) (pos !i32-vec) (vert !i32-vec) (deg !i32-vec)) -> i32-vec
-    (if (fx>= p end)
-      (peel off adj n i bin pos vert deg)
-      (let* ((v (i32-vec-ref adj p)) (d (i32-vec-ref deg v)))
-        (if (fx<= d du) (peel-row off adj n i du (fx+ p 1) end bin pos vert deg)
-          (let* ((j (i32-vec-ref pos v)) (s (i32-vec-ref bin d)) (w (i32-vec-ref vert s))
-                 ((vert !i32-vec) (if (fx= j s) vert (i32-vec-set (i32-vec-set vert j w) s v)))
-                 ((pos !i32-vec) (if (fx= j s) pos (i32-vec-set (i32-vec-set pos w j) v s))))
-            (peel-row off adj n i du (fx+ p 1) end (i32-vec-set bin d (fx+ s 1)) pos vert (i32-vec-set deg v (fx- d 1))))))))
-
-  ;; Outer k-core vertex peeling driver (large-n fallback).
-  (def- peel ((off i32-vec) (adj i32-vec) (n i64) (i i64)
+  ;; Fused self-tail-recursive k-core peeling loop (large-n fallback when 4*n + 1 exceeds packed vector ceiling).
+  (def- peel ((off i32-vec) (adj i32-vec) (n i64) (i i64) (du i64) (p i64) (end i64)
               (bin !i32-vec) (pos !i32-vec) (vert !i32-vec) (deg !i32-vec)) -> i32-vec
-    (if (fx>= i n) deg
-      (let ((u (i32-vec-ref vert i)))
-        (peel-row off adj n (fx+ i 1) (i32-vec-ref deg u) (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1))
-          bin pos vert deg))))
+    (cond
+      ((fx< p end)
+       (let* ((v (i32-vec-ref adj p)) (d (i32-vec-ref deg v)))
+         (if (fx<= d du)
+           (peel off adj n i du (fx+ p 1) end bin pos vert deg)
+           (let* ((j (i32-vec-ref pos v)) (s (i32-vec-ref bin d)) (w (i32-vec-ref vert s))
+                  ((vert !i32-vec) (if (fx= j s) vert (i32-vec-set (i32-vec-set vert j w) s v)))
+                  ((pos !i32-vec) (if (fx= j s) pos (i32-vec-set (i32-vec-set pos w j) v s))))
+             (peel off adj n i du (fx+ p 1) end (i32-vec-set bin d (fx+ s 1)) pos vert (i32-vec-set deg v (fx- d 1)))))))
+      ((fx>= i n) deg)
+      (t (let ((u (i32-vec-ref vert i)))
+           (peel off adj n (fx+ i 1) (i32-vec-ref deg u) (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1))
+             bin pos vert deg)))))
 
   ;; Computes exact Batagelj-Zaversnik core numbers for simple undirected graphs.
   (def (graph-kcore a) ((raw a)) -> (r/Result i32-vec str)
@@ -661,23 +658,21 @@
                    (sweep-unit off adj nd total (fx+ u 1) n base2 sweeps t
                      (i32-vec-set lt2 u best) (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du)))))))))))
 
-  ;; Evaluates distinct neighboring communities on weighted graphs, clearing vt[n+c], then resumes the sweep.
-  (def- choose-w ((total f64) (du f64) (out f64) (score f64) (ctx LouvCtx) (u i64) (hi i64)
-                  (sweeps i64) (moved bool) (own i64) (j i64) (nt i64) (best i64) (n i64)
-                  (lt !i32-vec) (vt !f64-vec)) -> i32-vec
-    (if (fx>= j nt)
-      (if (fx= best own)
-        (sweep-w 0.0 ctx (louvctx-off ctx) (louvctx-adj ctx) (louvctx-w ctx) u n hi hi sweeps moved 0 n lt vt)
-        (let (((vt2 !f64-vec) (f64-vec-set vt own out)))
-          (sweep-w 0.0 ctx (louvctx-off ctx) (louvctx-adj ctx) (louvctx-w ctx) u n hi hi sweeps t 0 n
-            (i32-vec-set lt u best) (f64-vec-set vt2 best (f64+ (f64-vec-ref vt2 best) du)))))
-      (let* ((c (i32-vec-ref lt j)) (slot (fx+ n c)) (seen (f64-vec-ref vt slot))
+  ;; Pure read-only scan selecting the highest-gain touched community in lt[j..nt) (O(1) stack).
+  (def- choose-w-best ((total f64) (du f64) (score f64) (lt &i32-vec) (vt &f64-vec)
+                       (j i64) (nt i64) (best i64) (n i64)) -> i64
+    (if (fx>= j nt) best
+      (let* ((c (i32-vec-ref lt j)) (seen (f64-vec-ref vt (fx+ n c)))
              (s (f64- (f64/ seen total) (f64* du (f64-vec-ref vt c))))
              (improves (f64> s (f64+ score 1e-15))))
-        (choose-w total du out (if improves s score) ctx u hi sweeps moved own
-          (fx+ j 1) nt (if improves c best) n lt (f64-vec-set vt slot 0.0)))))
+        (choose-w-best total du (if improves s score) lt vt (fx+ j 1) nt (if improves c best) n))))
 
-  ;; Fused weighted Louvain sweep + incident edge scan.
+  ;; Zeroes touched accumulator slots vt[n + lt[j]] for j in [j..nt) in place.
+  (def- clear-vt ((lt &i32-vec) (vt !f64-vec) (j i64) (nt i64) (n i64)) -> !f64-vec
+    (if (fx>= j nt) vt
+      (clear-vt lt (f64-vec-set vt (fx+ n (i32-vec-ref lt j)) 0.0) (fx+ j 1) nt n)))
+
+  ;; Fused weighted Louvain sweep + incident edge scan (strictly self-tail-recursive, O(1) stack on Wasm32).
   (def- sweep-w ((own-w f64) (ctx LouvCtx) (off i32-vec) (adj i32-vec) (w f64-vec) (u i64) (n i64) (p i64) (end i64)
                  (sweeps i64) (moved bool) (own i64) (nt i64) (lt !i32-vec) (vt !f64-vec)) -> i32-vec
     (cond
@@ -696,8 +691,14 @@
       ((fx> nt n)
        (let* ((total (louvctx-total ctx)) (du (f64-vec-ref (louvctx-d ctx) u))
               (out (f64- (f64-vec-ref vt own) du))
-              (base (f64- (f64/ own-w total) (f64* du out))))
-         (choose-w total du out base ctx u end sweeps moved own n nt own n lt vt)))
+              (base (f64- (f64/ own-w total) (f64* du out)))
+              (best (choose-w-best total du base lt vt n nt own n))
+              ((vt1 !f64-vec) (clear-vt lt vt n nt n)))
+         (if (fx= best own)
+           (sweep-w 0.0 ctx off adj w u n end end sweeps moved 0 n lt vt1)
+           (let (((vt2 !f64-vec) (f64-vec-set vt1 own out)))
+             (sweep-w 0.0 ctx off adj w u n end end sweeps t 0 n
+               (i32-vec-set lt u best) (f64-vec-set vt2 best (f64+ (f64-vec-ref vt2 best) du)))))))
       (t (let ((u1 (fx+ u 1)))
            (if (fx>= u1 n)
              (if (and moved (fx> sweeps 1))
@@ -744,47 +745,79 @@
   ;; Packs read-only quotient aggregation state so inner agg rows drop 6 unused TLS-spilled parameters.
   (struct AggCtx (goff i32-vec) (gadj i32-vec) (gw f64-vec) (labels i32-vec) (heads i32-vec) (next i32-vec) (k i64))
 
-  ;; Aggregates one unweighted member's outgoing arcs into the current supervertex row.
-  (def- agg-unit-row ((ctx AggCtx) (gadj i32-vec) (labels i32-vec) (c i64) (u i64) (p i64) (end i64)
-                      (q i64) (start i64) (off !i32-vec) (a !i32-vec) (w !f64-vec) (idx !i32-vec))
+  ;; Fused self-tail-recursive unweighted quotient aggregation over communities, members, and arcs (O(1) stack).
+  (def- aggregate-unit ((ctx AggCtx) (gadj i32-vec) (labels i32-vec) (c i64) (u i64) (p i64) (end i64)
+                        (q i64) (start i64) (off !i32-vec) (a !i32-vec) (w !f64-vec) (idx !i32-vec))
     -> (values i32-vec i32-vec f64-vec i64)
-    (if (fx>= p end)
-      (agg-members ctx c (i32-vec-ref (aggctx-next ctx) u) q start off a w idx)
-      (let* ((j (i32-vec-ref labels (i32-vec-ref gadj p))) (i (i32-vec-ref idx j)))
-        (if (fx>= i start)
-          (agg-unit-row ctx gadj labels c u (fx+ p 1) end q start off a
-            (f64-vec-set w i (f64+ (f64-vec-ref w i) 1.0)) idx)
-          (agg-unit-row ctx gadj labels c u (fx+ p 1) end (fx+ q 1) start off
-            (i32-vec-set a q j) (f64-vec-set w q 1.0) (i32-vec-set idx j q))))))
+    (cond
+      ((fx< p end)
+       (let* ((j (i32-vec-ref labels (i32-vec-ref gadj p))) (i (i32-vec-ref idx j)))
+         (if (fx>= i start)
+           (aggregate-unit ctx gadj labels c u (fx+ p 1) end q start off a
+             (f64-vec-set w i (f64+ (f64-vec-ref w i) 1.0)) idx)
+           (aggregate-unit ctx gadj labels c u (fx+ p 1) end (fx+ q 1) start off
+             (i32-vec-set a q j) (f64-vec-set w q 1.0) (i32-vec-set idx j q)))))
+      ((fx>= u 0)
+       (let ((nu (i32-vec-ref (aggctx-next ctx) u)))
+         (if (fx< nu 0)
+           (let ((c1 (fx+ c 1)))
+             (if (fx>= c1 (aggctx-k ctx))
+               (values (i32-vec-set off c1 q) a w q)
+               (let* ((u0 (i32-vec-ref (aggctx-heads ctx) c1)) (goff (aggctx-goff ctx))
+                      (lo (if (fx< u0 0) 0 (i32-vec-ref goff u0)))
+                      (hi (if (fx< u0 0) 0 (i32-vec-ref goff (fx+ u0 1)))))
+                 (aggregate-unit ctx gadj labels c1 u0 lo hi q q (i32-vec-set off c1 q) a w idx))))
+           (let ((goff (aggctx-goff ctx)))
+             (aggregate-unit ctx gadj labels c nu (i32-vec-ref goff nu) (i32-vec-ref goff (fx+ nu 1))
+               q start off a w idx)))))
+      (t (let ((c1 (fx+ c 1)))
+           (if (fx>= c1 (aggctx-k ctx))
+             (values (i32-vec-set off (aggctx-k ctx) q) a w q)
+             (let* ((u0 (i32-vec-ref (aggctx-heads ctx) c1)) (goff (aggctx-goff ctx))
+                    (lo (if (fx< u0 0) 0 (i32-vec-ref goff u0)))
+                    (hi (if (fx< u0 0) 0 (i32-vec-ref goff (fx+ u0 1)))))
+               (aggregate-unit ctx gadj labels c1 u0 lo hi q q (if (fx>= c 0) (i32-vec-set off c1 q) off) a w idx)))))))
 
-  ;; Aggregates one weighted member's outgoing arcs into the current supervertex row.
-  (def- agg-w-row ((ctx AggCtx) (gadj i32-vec) (gw f64-vec) (labels i32-vec) (c i64) (u i64) (p i64) (end i64)
-                   (q i64) (start i64) (off !i32-vec) (a !i32-vec) (w !f64-vec) (idx !i32-vec))
+  ;; Fused self-tail-recursive weighted quotient aggregation over communities, members, and arcs (O(1) stack).
+  (def- aggregate-w ((ctx AggCtx) (gadj i32-vec) (gw f64-vec) (labels i32-vec) (c i64) (u i64) (p i64) (end i64)
+                     (q i64) (start i64) (off !i32-vec) (a !i32-vec) (w !f64-vec) (idx !i32-vec))
     -> (values i32-vec i32-vec f64-vec i64)
-    (if (fx>= p end)
-      (agg-members ctx c (i32-vec-ref (aggctx-next ctx) u) q start off a w idx)
-      (let* ((j (i32-vec-ref labels (i32-vec-ref gadj p))) (i (i32-vec-ref idx j)) (x (f64-vec-ref gw p)))
-        (if (fx>= i start)
-          (agg-w-row ctx gadj gw labels c u (fx+ p 1) end q start off a
-            (f64-vec-set w i (f64+ (f64-vec-ref w i) x)) idx)
-          (agg-w-row ctx gadj gw labels c u (fx+ p 1) end (fx+ q 1) start off
-            (i32-vec-set a q j) (f64-vec-set w q x) (i32-vec-set idx j q))))))
-
-  ;; Walks all members of one community, accumulating their outgoing arcs.
-  (def- agg-members ((ctx AggCtx) (c i64) (u i64) (q i64) (start i64)
-                     (off !i32-vec) (a !i32-vec) (w !f64-vec) (idx !i32-vec)) -> (values i32-vec i32-vec f64-vec i64)
-    (if (fx< u 0)
-      (aggregate ctx (fx+ c 1) q (i32-vec-set off (fx+ c 1) q) a w idx)
-      (let* ((goff (aggctx-goff ctx)) (lo (i32-vec-ref goff u)) (hi (i32-vec-ref goff (fx+ u 1))) (gw (aggctx-gw ctx)))
-        (if (fx= (len gw) 0)
-          (agg-unit-row ctx (aggctx-gadj ctx) (aggctx-labels ctx) c u lo hi q start off a w idx)
-          (agg-w-row ctx (aggctx-gadj ctx) gw (aggctx-labels ctx) c u lo hi q start off a w idx)))))
+    (cond
+      ((fx< p end)
+       (let* ((j (i32-vec-ref labels (i32-vec-ref gadj p))) (i (i32-vec-ref idx j)) (x (f64-vec-ref gw p)))
+         (if (fx>= i start)
+           (aggregate-w ctx gadj gw labels c u (fx+ p 1) end q start off a
+             (f64-vec-set w i (f64+ (f64-vec-ref w i) x)) idx)
+           (aggregate-w ctx gadj gw labels c u (fx+ p 1) end (fx+ q 1) start off
+             (i32-vec-set a q j) (f64-vec-set w q x) (i32-vec-set idx j q)))))
+      ((fx>= u 0)
+       (let ((nu (i32-vec-ref (aggctx-next ctx) u)))
+         (if (fx< nu 0)
+           (let ((c1 (fx+ c 1)))
+             (if (fx>= c1 (aggctx-k ctx))
+               (values (i32-vec-set off c1 q) a w q)
+               (let* ((u0 (i32-vec-ref (aggctx-heads ctx) c1)) (goff (aggctx-goff ctx))
+                      (lo (if (fx< u0 0) 0 (i32-vec-ref goff u0)))
+                      (hi (if (fx< u0 0) 0 (i32-vec-ref goff (fx+ u0 1)))))
+                 (aggregate-w ctx gadj gw labels c1 u0 lo hi q q (i32-vec-set off c1 q) a w idx))))
+           (let ((goff (aggctx-goff ctx)))
+             (aggregate-w ctx gadj gw labels c nu (i32-vec-ref goff nu) (i32-vec-ref goff (fx+ nu 1))
+               q start off a w idx)))))
+      (t (let ((c1 (fx+ c 1)))
+           (if (fx>= c1 (aggctx-k ctx))
+             (values (i32-vec-set off (aggctx-k ctx) q) a w q)
+             (let* ((u0 (i32-vec-ref (aggctx-heads ctx) c1)) (goff (aggctx-goff ctx))
+                    (lo (if (fx< u0 0) 0 (i32-vec-ref goff u0)))
+                    (hi (if (fx< u0 0) 0 (i32-vec-ref goff (fx+ u0 1)))))
+               (aggregate-w ctx gadj gw labels c1 u0 lo hi q q (if (fx>= c 0) (i32-vec-set off c1 q) off) a w idx)))))))
 
   ;; Aggregates parallel community arcs using the output index as a per-row stamp.
-  (def- aggregate ((ctx AggCtx) (c i64) (q i64) (off !i32-vec) (a !i32-vec) (w !f64-vec) (idx !i32-vec))
+  (def- aggregate ((ctx AggCtx) (off !i32-vec) (a !i32-vec) (w !f64-vec) (idx !i32-vec))
     -> (values i32-vec i32-vec f64-vec i64)
-    (if (fx>= c (aggctx-k ctx)) (values (i32-vec-set off (aggctx-k ctx) q) a w q)
-      (agg-members ctx c (i32-vec-ref (aggctx-heads ctx) c) q q off a w idx)))
+    (let ((gw (aggctx-gw ctx)))
+      (if (fx= (len gw) 0)
+        (aggregate-unit ctx (aggctx-gadj ctx) (aggctx-labels ctx) -1 -1 0 0 0 0 off a w idx)
+        (aggregate-w ctx (aggctx-gadj ctx) gw (aggctx-labels ctx) -1 -1 0 0 0 0 off a w idx))))
 
   ;; Trims the quotient to its aggregated arc count.
   (def- trim-arcs ((a i32-vec) (w f64-vec) (u i64) (n i64) (aa !i32-vec) (ww !f64-vec)) -> (values i32-vec f64-vec)
@@ -798,7 +831,7 @@
       (bind ((heads i32-vec) (next i32-vec)) (members labels (fx- n 1) (i32-vec-make (fx+ k 1) -1) (i32-vec-make n -1))
         (let ((ctx (make-aggctx (graph-offsets g) (graph-neighbors g) (graph-weights g) labels heads next k)))
           (bind ((off i32-vec) (a i32-vec) (w f64-vec) (cnt i64))
-            (aggregate ctx 0 0 (i32-vec-make (fx+ k 1) 0) (i32-vec-make cap 0) (f64-vec-make cap 0.0) (i32-vec-make k -1))
+            (aggregate ctx (i32-vec-make (fx+ k 1) 0) (i32-vec-make cap 0) (f64-vec-make cap 0.0) (i32-vec-make k -1))
             (bind ((aa i32-vec) (ww f64-vec)) (trim-arcs a w 0 cnt (i32-vec-make cnt 0) (f64-vec-make cnt 0.0))
               (make-analyticsgraph k off aa ww t nil (graph-limits g) (i32-vec-make 0 0))))))))
 
@@ -807,21 +840,18 @@
     (if (fx>= u n) out
       (compose old small (fx+ u 1) n (put out u (i32-vec-ref small (i32-vec-ref old u))))))
 
-  ;; Evaluates distinct touched communities using separate n-lane buffers when 2*n exceeds the vector ceiling.
-  (def- choose-split ((total f64) (du f64) (out f64) (score f64) (ctx LouvCtx) (u i64) (hi i64)
-                      (sweeps i64) (moved bool) (own i64) (j i64) (nt i64) (best i64)
-                      (labels !i32-vec) (touched !i32-vec) (vol !f64-vec) (tmp !f64-vec)) -> i32-vec
-    (if (fx>= j nt)
-      (if (fx= best own)
-        (sweep-split 0.0 ctx u hi hi sweeps moved own 0 labels touched vol tmp)
-        (let (((v1 !f64-vec) (f64-vec-set vol own out)))
-          (sweep-split 0.0 ctx u hi hi sweeps t own 0 (i32-vec-set labels u best) touched
-            (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du)) tmp)))
+  ;; Pure read-only scan selecting the highest-gain touched community in touched[j..nt) (O(1) stack).
+  (def- choose-split-best ((total f64) (du f64) (score f64) (touched &i32-vec) (vol &f64-vec) (tmp &f64-vec)
+                           (j i64) (nt i64) (best i64)) -> i64
+    (if (fx>= j nt) best
       (let* ((c (i32-vec-ref touched j)) (seen (f64-vec-ref tmp c))
              (s (f64- (f64/ seen total) (f64* du (f64-vec-ref vol c))))
              (improves (f64> s (f64+ score 1e-15))))
-        (choose-split total du out (if improves s score) ctx u hi sweeps moved own
-          (fx+ j 1) nt (if improves c best) labels touched vol (f64-vec-set tmp c 0.0)))))
+        (choose-split-best total du (if improves s score) touched vol tmp (fx+ j 1) nt (if improves c best)))))
+
+  ;; Zeroes touched accumulator slots tmp[touched[j]] for j in [j..nt) in place.
+  (def- clear-tmp ((touched &i32-vec) (tmp !f64-vec) (j i64) (nt i64)) -> !f64-vec
+    (if (fx>= j nt) tmp (clear-tmp touched (f64-vec-set tmp (i32-vec-ref touched j) 0.0) (fx+ j 1) nt)))
 
   ;; Unpacked Louvain sweep using four n-lane workspaces so graphs with n > 16,777,216 never exceed the 33,554,432 vector cap.
   (def- sweep-split ((own-w f64) (ctx LouvCtx) (u i64) (p i64) (end i64) (sweeps i64) (moved bool)
@@ -843,8 +873,14 @@
       ((fx> nt 0)
        (let* ((total (louvctx-total ctx)) (du (f64-vec-ref (louvctx-d ctx) u))
               (out (f64- (f64-vec-ref vol own) du))
-              (base (f64- (f64/ own-w total) (f64* du out))))
-         (choose-split total du out base ctx u end sweeps moved own 0 nt own labels touched vol tmp)))
+              (base (f64- (f64/ own-w total) (f64* du out)))
+              (best (choose-split-best total du base touched vol tmp 0 nt own))
+              ((tmp1 !f64-vec) (clear-tmp touched tmp 0 nt)))
+         (if (fx= best own)
+           (sweep-split 0.0 ctx u end end sweeps moved own 0 labels touched vol tmp1)
+           (let (((v1 !f64-vec) (f64-vec-set vol own out)))
+             (sweep-split 0.0 ctx u end end sweeps t own 0 (i32-vec-set labels u best) touched
+               (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du)) tmp1)))))
       (t (let ((u1 (fx+ u 1)) (n (louvctx-n ctx)))
            (if (fx>= u1 n)
              (if (and moved (fx> sweeps 1))
