@@ -71,6 +71,9 @@ static inline bool am_arena_owns(const AmArena *a, const void *p) {
 void *am_arena_alloc_raw(AmArena *a, size_t bytes);
 #else
 AM_OUT_LINK void *am_arena_alloc_raw(AmArena *a, size_t bytes) {
+    if (a == NULL || a->base == NULL || a->used > a->cap) {
+        return NULL;
+    }
     size_t need = am_align8(bytes);
     if (need < bytes || need > a->cap - a->used) {
         return NULL;
@@ -91,8 +94,12 @@ AM_OUT_LINK
 static inline
 #endif
 AmObjHdr *am_arena_alloc_obj(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
-    size_t total = 8U + am_align8((size_t)payload_len);
-    if (total > a->cap - a->used) {
+    if (a == NULL || a->base == NULL || a->used > a->cap) {
+        return NULL;
+    }
+    size_t aligned = am_align8((size_t)payload_len);
+    size_t total = 8U + aligned;
+    if (aligned < (size_t)payload_len || total < aligned || total > a->cap - a->used) {
         return NULL;
     }
     AmObjHdr *h = (AmObjHdr *)(void *)(a->base + a->used);
@@ -101,7 +108,7 @@ AmObjHdr *am_arena_alloc_obj(AmArena *a, uint8_t kind_tag, uint32_t payload_len)
     h->arena_id = a->arena_id;
     h->flags = 0;
     h->payload_len = payload_len;
-    am_memset((uint8_t *)h + 8, 0, am_align8((size_t)payload_len));
+    am_memset((uint8_t *)h + 8, 0, aligned);
     return h;
 }
 #endif
@@ -118,9 +125,12 @@ AM_OUT_LINK
 static inline
 #endif
 AmObjHdr *am_arena_alloc_obj_uninit(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
+    if (a == NULL || a->base == NULL || a->used > a->cap) {
+        return NULL;
+    }
     size_t aligned = am_align8((size_t)payload_len);
     size_t total = 8U + aligned;
-    if (total > a->cap - a->used) {
+    if (aligned < (size_t)payload_len || total < aligned || total > a->cap - a->used) {
         return NULL;
     }
     AmObjHdr *h = (AmObjHdr *)(void *)(a->base + a->used);
