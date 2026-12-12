@@ -224419,12 +224419,51 @@ RH U2 ^ !RH0 xA8w
          nil)
         (t (xa-be-x64-avx-fn-prescan (cdr xs) seen has-back))))))
 
+;; True when normalized rep string `rep` lives in an XMM/YMM register (`'fp` or `'simd`).
+(def- xa-be-x64-avx-xmm-rep-p (rep)
+  (if (null rep)
+    nil
+    (let ((rk (xa-air-ra-rep-kind rep)))
+      (or (eq rk 'fp) (eq rk 'simd)))))
+
+;; True when any entry in rep vector `v[i..n)` lives in an XMM/YMM register.
+(def- xa-be-x64-avx-vrep-vec-xmm-p (v i n)
+  (cond
+    ((fx>= i n) nil)
+    ((xa-be-x64-avx-xmm-rep-p (vec-ref v i)) t)
+    (t (xa-be-x64-avx-vrep-vec-xmm-p v (fx+ i 1) n))))
+
+;; True when any key in `ks` maps to an XMM/YMM rep in `m`.
+(def- xa-be-x64-avx-vrep-map-xmm-p (m ks)
+  (cond
+    ((null ks) nil)
+    ((xa-be-x64-avx-xmm-rep-p (get m (car ks))) t)
+    (t (xa-be-x64-avx-vrep-map-xmm-p m (cdr ks)))))
+
+;; True when any return type in `rets` lives in an XMM/YMM register.
+(def- xa-be-x64-avx-rets-xmm-p (rets)
+  (cond
+    ((null rets) nil)
+    ((xa-be-x64-avx-xmm-rep-p (xa-air-ra-norm-rep (car rets))) t)
+    (t (xa-be-x64-avx-rets-xmm-p (cdr rets)))))
+
+;; True when `air-fn` or `fr` carries any FP/SIMD parameter, return, or vreg that could stay live in XMM with zero XMM ops.
+(def- xa-be-x64-avx-fn-has-xmm-p (air-fn fr)
+  (let ((vm (if (null fr) nil (xa-be-x64-fr-vrep-m fr))))
+    (or (fx> (cdr (xa-be-x64-count-params-kinds (xa-air-fn-params air-fn) 0 0)) 0)
+        (xa-be-x64-avx-rets-xmm-p (xa-air-fn-rets air-fn))
+        (cond
+          ((null vm) nil)
+          ((vecp vm) (xa-be-x64-avx-vrep-vec-xmm-p vm 0 (vec-len vm)))
+          (t (xa-be-x64-avx-vrep-map-xmm-p vm (map-keys vm)))))))
+
 ;; True when `ir` is an eligible SysV non-runtime user function safe for Hybrid Scalar + SSE2/SSSE3 loop vectorization.
 (def xa-be-x64-avx-fn-ok-p (ir air-fn fr cmod)
   (if (or (null ir) (null air-fn) (null cmod)
           (xa-cmod-sandbox-p cmod)
           (xa-tgt-win64-abi-p (xa-cmod-target-desc cmod))
           (xa-be-x64-fr-has-simd fr)
+          (xa-be-x64-avx-fn-has-xmm-p air-fn fr)
           (xa-dws-ir-marked-p ir))
     nil
     (let ((fname (xa-air-fn-name air-fn))
@@ -228050,16 +228089,17 @@ RH U2 ^ !RH0 xA8w
                     (if (not (null r4)) r4
                       (xa-be-x64-avx-try-pure-v256-nv l-hdr latch plan info orig-rev tmp cmod 1))))))))))))
 
-;; Compute live-mask right after the first matching backedge `(5/6 cc l-hdr)` inside block `blk` (walking backward).
-(def- xa-be-x64-avx-exit-live (rev-body live l-hdr lbl-to-bid live-in-m ret-mask)
-  (if (null rev-body)
-    -1
-    (let* ((ins (car rev-body)) (op (car ins)))
-      (if (and (or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) l-hdr))
-        live
-        (xa-be-x64-avx-exit-live (cdr rev-body)
-          (xa-be-x64-lv-step ins live lbl-to-bid live-in-m nil ret-mask)
-          l-hdr lbl-to-bid live-in-m ret-mask)))))
+;; Compute live-mask right after the exact backedge `jcc` at `skip-n` instructions from the end of `rev-body`
+;; (fails closed with -1 if `skip-n < 0` or `rev-body` does not land on `jcc`, so a later backedge to the same header
+;; inside the same `lv-split` block can never mask live uses between the first and second backedges).
+(def xa-be-x64-avx-exit-live (rev-body skip-n live jcc lbl-to-bid live-in-m ret-mask)
+  (cond
+    ((or (null rev-body) (fx< skip-n 0)) -1)
+    ((fx= skip-n 0) (if (equal (car rev-body) jcc) live -1))
+    (t
+     (xa-be-x64-avx-exit-live (cdr rev-body) (fx- skip-n 1)
+       (xa-be-x64-lv-step (car rev-body) live lbl-to-bid live-in-m nil ret-mask)
+       jcc lbl-to-bid live-in-m ret-mask))))
 
 ;; Collect instructions of a single-block loop starting right after `(0 l-hdr)` up to `(5/6 cc l-hdr)`.
 ;; Returns `(cons rev-loop-insts-incl-jcc rest-after-jcc)` or nil if another label/branch/call occurs first.
@@ -228149,7 +228189,9 @@ RH U2 ^ !RH0 xA8w
                    (ft-live (if (null ft-raw) 0 ft-raw))
                    (ent-raw (xa-be-x64-lv-get live-in-m bid))
                    (entry-live (if (null ent-raw) 131071 ent-raw))
-                   (exit-live (xa-be-x64-avx-exit-live (vec-ref blk 2) ft-live lh lbl-to-bid live-in-m ret-mask))
+                   (exit-live (xa-be-x64-avx-exit-live (vec-ref blk 2)
+                                (fx- (xa-list-len (vec-ref blk 2)) (xa-list-len orig-rev))
+                                ft-live (car orig-rev) lbl-to-bid live-in-m ret-mask))
                    (latch (if (fx< exit-live 0) nil (xa-be-x64-avx-match-latch (cdr orig-rev) (car orig-rev))))
                    (plan (if (null latch) nil (xa-be-x64-avx-analyze latch exit-live)))
                    (built (cond
@@ -241887,6 +241929,18 @@ RH U2 ^ !RH0 xA8w
                   (xa-be-x64-ir-has-exact-op-p out-def (list 3 5 -96 1))
                   (xa-be-x64-ir-has-exact-op-p out-def (list 2 1 5 -96)))))
     (if ok t (error "x64 noop-tmpsave selftest failed"))))
+
+;; Verify `xa-be-x64-avx-exit-live` steps to the exact first backedge in a multi-backedge block and fails closed on mismatch.
+(def xa-be-x64-avx-exit-live-selftest ()
+  (let* ((rev '((21) (5 "g" 9) (12 7 1) (4 6 0) (23 0 6) (5 "l" 9) (10 3 8000) (11 3 8)))
+         (l2b (put (map) 9 0))
+         (lim (i64-vec-make 1 1))
+         (el (xa-be-x64-avx-exit-live rev 5 1 '(5 "l" 9) l2b lim 1))
+         (mis (xa-be-x64-avx-exit-live rev 1 1 '(5 "l" 9) l2b lim 1))
+         (neg (xa-be-x64-avx-exit-live rev -1 1 '(5 "l" 9) l2b lim 1)))
+    (if (and (not (fx= (fxand el 64) 0)) (not (fx= (fxand el 128) 0)) (fx= mis -1) (fx= neg -1))
+      t
+      (error "x64 avx-exit-live selftest failed"))))
 
 ;;; src/xa_be_x64_leaf.aln -- x86-64 AIR-L Backend Kit: TC-Free Leaf export-c Entry (section 9c: x86-64 Linux --lib Objects, direct register-only exports)
 ;;; Shard of the x86-64 AIR-L backend kit (src/xa_be_x64.aln holds the module overview and shard list);

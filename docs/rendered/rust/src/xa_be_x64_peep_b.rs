@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -14,6 +14,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -583,10 +584,10 @@ fn xa_be_x64_ext_u16_lea_loop(xs: Val, lt_m: Val, lrc_m: Val, acc: Val) -> Val {
         let ins = head(xs);
         let op = head(ins);
         let r1 = tail(xs);
-        if ((op == 143) && (!((xa_be_x64_ext_try_u16_join(ins, r1, lt_m, lrc_m)).is_none()))) {
+        if ((op == 143) && (!(xa_be_x64_ext_try_u16_join(ins, r1, lt_m, lrc_m)).is_none())) {
             let m = xa_be_x64_ext_try_u16_join(ins, r1, lt_m, lrc_m);
             xa_be_x64_ext_u16_lea_loop(tail(m), lt_m, lrc_m, append(head(m), acc))
-        } else if ((op == 148) && (!((xa_be_x64_ext_try_lea_mem(ins, r1, lt_m)).is_none()))) {
+        } else if ((op == 148) && (!(xa_be_x64_ext_try_lea_mem(ins, r1, lt_m)).is_none())) {
             let m = xa_be_x64_ext_try_lea_mem(ins, r1, lt_m);
             xa_be_x64_ext_u16_lea_loop(tail(m), lt_m, lrc_m, append(head(m), acc))
         } else {
@@ -604,7 +605,7 @@ fn xa_be_x64_ext_u16_pair_loop(xs: Val, lt_m: Val, acc: Val) -> Val {
         let ins = head(xs);
         let op = head(ins);
         let r1 = tail(xs);
-        if ((op == 143) && (!((xa_be_x64_ext_try_u16_pair(ins, r1, lt_m)).is_none()))) {
+        if ((op == 143) && (!(xa_be_x64_ext_try_u16_pair(ins, r1, lt_m)).is_none())) {
             let m = xa_be_x64_ext_try_u16_pair(ins, r1, lt_m);
             xa_be_x64_ext_u16_pair_loop(tail(m), lt_m, append(head(m), acc))
         } else {
@@ -747,7 +748,7 @@ fn xa_be_x64_ext_bs16_loop(xs: Val, lt_m: Val, lrc: Val, u8: Val, u16: Val, lo: 
             xa_be_x64_ext_bs16_loop(tail(r1), lt_m, lrc, u8, u16, lo, acc)
         } else if ((op == 56) &&
             (!(head(tail(ins)) == nth(2, ins))) &&
-            (!((xa_be_x64_ext_match_csum_fold(ins, r1, lrc)).is_none()))) {
+            (!(xa_be_x64_ext_match_csum_fold(ins, r1, lrc)).is_none())) {
             let mf = xa_be_x64_ext_match_csum_fold(ins, r1, lrc);
             let res = nth(0, mf);
             let oth = nth(1, mf);
@@ -1018,7 +1019,7 @@ fn xa_be_x64_ext_zext_dup_loop(xs: Val, lt_m: Val, p_a: Val, p_b: Val, p_cc: Val
         let ins = head(xs);
         let op = head(ins);
         let r1 = tail(xs);
-        if ((op == 4) && (!((xa_be_x64_ext_try_zext32(ins, r1, lt_m)).is_none()))) {
+        if ((op == 4) && (!(xa_be_x64_ext_try_zext32(ins, r1, lt_m)).is_none())) {
             let m = xa_be_x64_ext_try_zext32(ins, r1, lt_m);
             xa_be_x64_ext_zext_dup_loop(tail(m), lt_m, -1, -1, "", append(head(m), acc))
         } else if ((op == 22) &&
@@ -2532,7 +2533,7 @@ fn xa_be_x64_sp_post_polish(v: Val, i: Val, n: Val, lbl_m: Val, lt_m: Val, bad_m
         } else if ((op == 11) &&
             (!(head(tail(ins)) == 4)) &&
             (!(head(tail(ins)) == 5)) &&
-            (!((xa_be_x64_sp_try_add_lea_fold(v, i, n, lt_m)).is_none()))) {
+            (!(xa_be_x64_sp_try_add_lea_fold(v, i, n, lt_m)).is_none())) {
             let m = xa_be_x64_sp_try_add_lea_fold(v, i, n, lt_m);
             xa_be_x64_sp_post_polish(v, tail(m), n, lbl_m, lt_m, bad_m, append(head(m), acc))
         } else {
@@ -3221,7 +3222,7 @@ fn xa_be_x64_avx_half_rs(rs: Val, acc: Val) -> Val {
 
 /// Compute `D / 2` for an invariant affine tuple `d = (nil pos neg imm)`, or nil if not structurally even.
 pub fn xa_be_x64_avx_aff_half(d: Val) -> Val {
-    if (d.is_none() || (!((nth(0, d)).is_none())) || (!((nth(3, d) & 1) == 0))) {
+    if (d.is_none() || (!(nth(0, d)).is_none()) || (!((nth(3, d) & 1) == 0))) {
         None
     } else {
         let hp = xa_be_x64_avx_half_rs(xa_be_x64_avx_sort_ints(nth(1, d), None), None);
@@ -3305,6 +3306,67 @@ fn xa_be_x64_avx_fn_prescan(xs: Val, seen: Val, has_back: Val) -> Val {
     }
 }
 
+/// True when normalized rep string `rep` lives in an XMM/YMM register (`'fp` or `'simd`).
+// local
+fn xa_be_x64_avx_xmm_rep_p(rep: Val) -> Val {
+    if rep.is_none() {
+        None
+    } else {
+        let rk = xa_air_ra_rep_kind(rep);
+        (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")))
+    }
+}
+
+/// True when any entry in rep vector `v[i..n)` lives in an XMM/YMM register.
+// local
+fn xa_be_x64_avx_vrep_vec_xmm_p(v: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if al_truthy(&(xa_be_x64_avx_xmm_rep_p(al_vec_ref(v, i)))) {
+        true
+    } else {
+        xa_be_x64_avx_vrep_vec_xmm_p(v, al_wrap((i + 1)), n)
+    }
+}
+
+/// True when any key in `ks` maps to an XMM/YMM rep in `m`.
+// local
+fn xa_be_x64_avx_vrep_map_xmm_p(m: Val, ks: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else if al_truthy(&(xa_be_x64_avx_xmm_rep_p(m.get(head(ks))))) {
+        true
+    } else {
+        xa_be_x64_avx_vrep_map_xmm_p(m, tail(ks))
+    }
+}
+
+/// True when any return type in `rets` lives in an XMM/YMM register.
+// local
+fn xa_be_x64_avx_rets_xmm_p(rets: Val) -> Val {
+    if rets.is_none() {
+        None
+    } else if al_truthy(&(xa_be_x64_avx_xmm_rep_p(xa_air_ra_norm_rep(head(rets))))) {
+        true
+    } else {
+        xa_be_x64_avx_rets_xmm_p(tail(rets))
+    }
+}
+
+/// True when `air-fn` or `fr` carries any FP/SIMD parameter, return, or vreg that could stay live in XMM with zero XMM ops.
+// local
+fn xa_be_x64_avx_fn_has_xmm_p(air_fn: Val, fr: Val) -> Val {
+    let vm = (if fr.is_none() { None } else { xa_be_x64_fr_vrep_m(fr) });
+    if (tail(xa_be_x64_count_params_kinds(xa_air_fn_params(air_fn), 0, 0)) > 0) {
+        true
+    } else {
+        al_or(
+            xa_be_x64_avx_rets_xmm_p(xa_air_fn_rets(air_fn)),
+            || (if vm.is_none() { None } else { (if vecp(vm) { xa_be_x64_avx_vrep_vec_xmm_p(vm, 0, vm.len()) } else { xa_be_x64_avx_vrep_map_xmm_p(vm, map_keys(vm)) }) })
+        )
+    }
+}
+
 /// True when `ir` is an eligible SysV non-runtime user function safe for Hybrid Scalar + SSE2/SSSE3 loop vectorization.
 pub fn xa_be_x64_avx_fn_ok_p(ir: Val, air_fn: Val, fr: Val, cmod: Val) -> Val {
     if (ir.is_none() ||
@@ -3313,6 +3375,7 @@ pub fn xa_be_x64_avx_fn_ok_p(ir: Val, air_fn: Val, fr: Val, cmod: Val) -> Val {
         al_truthy(&(xa_cmod_sandbox_p(cmod))) ||
         al_truthy(&(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))) ||
         al_truthy(&(xa_be_x64_fr_has_simd(fr))) ||
+        al_truthy(&(xa_be_x64_avx_fn_has_xmm_p(air_fn, fr))) ||
         al_truthy(&(xa_dws_ir_marked_p(ir)))) {
         None
     } else {
@@ -4611,7 +4674,7 @@ fn xa_be_x64_lf_take_lane(xs: Val, j: i64, step: i64, cnt: Val, idx_r: Val, acc:
         } else {
             None
         }
-    } else if ((j < 3) && (!((xa_be_x64_lf_lane_hdr(xs, al_wrap((j + 1)), step, cnt, idx_r)).is_none()))) {
+    } else if ((j < 3) && (!(xa_be_x64_lf_lane_hdr(xs, al_wrap((j + 1)), step, cnt, idx_r)).is_none())) {
         cons(reverse(acc), xs)
     } else if xa_be_x64_lf_alu_rw(head(xs)).is_none() {
         None

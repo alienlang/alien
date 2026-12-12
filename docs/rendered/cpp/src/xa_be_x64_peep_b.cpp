@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 157 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -310,6 +310,12 @@ template <typename T> inline bool al_is_pair(const T& x) {
   if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }
   else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_is_sym(const T& x) {
@@ -5023,6 +5029,78 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when normalized rep string `rep` lives in an XMM/YMM register (`'fp` or `'simd`).
+// local
+[[nodiscard]] AlVal xa_be_x64_avx_xmm_rep_p(auto rep) {
+  if (al_is_null(rep)) {
+    return nullptr;
+  } else {
+    const auto rk = xa_air_ra_rep_kind(rep);
+    return (al_eq(rk, al_sym("fp")) || al_eq(rk, al_sym("simd")));
+  }
+}
+
+/// True when any entry in rep vector `v[i..n)` lives in an XMM/YMM register.
+// local
+[[nodiscard]] AlVal xa_be_x64_avx_vrep_vec_xmm_p(auto v, auto i, auto n) {
+  if (i >= n) {
+    return nullptr;
+  } else if (al_truthy(xa_be_x64_avx_xmm_rep_p(al_vec_ref(v, i)))) {
+    return true;
+  } else {
+    return xa_be_x64_avx_vrep_vec_xmm_p(v, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// True when any key in `ks` maps to an XMM/YMM rep in `m`.
+// local
+[[nodiscard]] AlVal xa_be_x64_avx_vrep_map_xmm_p(auto m, auto ks) {
+  if (al_is_null(ks)) {
+    return nullptr;
+  } else if (al_truthy(xa_be_x64_avx_xmm_rep_p(al_get(m, al_head(ks))))) {
+    return true;
+  } else {
+    return xa_be_x64_avx_vrep_map_xmm_p(m, al_tail(ks));
+  }
+}
+
+/// True when any return type in `rets` lives in an XMM/YMM register.
+// local
+[[nodiscard]] AlVal xa_be_x64_avx_rets_xmm_p(auto rets) {
+  if (al_is_null(rets)) {
+    return nullptr;
+  } else if (al_truthy(xa_be_x64_avx_xmm_rep_p(xa_air_ra_norm_rep(al_head(rets))))) {
+    return true;
+  } else {
+    return xa_be_x64_avx_rets_xmm_p(al_tail(rets));
+  }
+}
+
+/// True when `air-fn` or `fr` carries any FP/SIMD parameter, return, or vreg that could stay live in XMM with zero XMM ops.
+// local
+[[nodiscard]] AlVal xa_be_x64_avx_fn_has_xmm_p(auto air_fn, auto fr) {
+  const auto vm = al_if(al_is_null(fr), [&]() { return nullptr; }, [&]() { return xa_be_x64_fr_vrep_m(fr); });
+  return al_or(
+    (al_tail(xa_be_x64_count_params_kinds(xa_air_fn_params(air_fn), int64_t{0}, int64_t{0})) > int64_t{0}),
+    [&]() -> AlVal {
+      return al_or(
+        xa_be_x64_avx_rets_xmm_p(xa_air_fn_rets(air_fn)),
+        [&]() -> AlVal {
+          return [&]() -> AlVal {
+            if (al_is_null(vm)) {
+              return nullptr;
+            } else if (al_is_vec(vm)) {
+              return xa_be_x64_avx_vrep_vec_xmm_p(vm, int64_t{0}, al_len(vm));
+            } else {
+              return xa_be_x64_avx_vrep_map_xmm_p(vm, al_map_keys(vm));
+            }
+          }();
+        }
+      );
+    }
+  );
+}
+
 /// True when `ir` is an eligible SysV non-runtime user function safe for Hybrid Scalar + SSE2/SSSE3 loop vectorization.
 [[nodiscard]] AlVal xa_be_x64_avx_fn_ok_p(auto ir, auto air_fn, auto fr, auto cmod) {
   if (al_is_null(ir) ||
@@ -5031,6 +5109,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_truthy(xa_cmod_sandbox_p(cmod)) ||
     al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod))) ||
     al_truthy(xa_be_x64_fr_has_simd(fr)) ||
+    al_truthy(xa_be_x64_avx_fn_has_xmm_p(air_fn, fr)) ||
     al_truthy(xa_dws_ir_marked_p(ir))) {
     return nullptr;
   } else {

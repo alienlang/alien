@@ -6318,19 +6318,22 @@ function xaBeX64AvxBuildLoop(lHdr, latch, plan, origRev, entryLive, exitLive, cm
   }
 }
 
-/** Compute live-mask right after the first matching backedge `(5/6 cc l-hdr)` inside block `blk` (walking backward). */
-// local
-function xaBeX64AvxExitLive(revBody, live, lHdr, lblToBid, liveInM, retMask) {
-  if ((revBody === null)) {
+/**
+ * Compute live-mask right after the exact backedge `jcc` at `skip-n` instructions from the end of `rev-body`
+ * (fails closed with -1 if `skip-n < 0` or `rev-body` does not land on `jcc`, so a later backedge to the same header
+ * inside the same `lv-split` block can never mask live uses between the first and second backedges).
+ */
+function xaBeX64AvxExitLive(revBody, skipN, live, jcc, lblToBid, liveInM, retMask) {
+  if (((revBody === null) || (skipN < 0n))) {
     return -1n;
-  } else {
-    const ins = head(revBody);
-    const op = head(ins);
-    if ((((op === 5n) || (op === 6n)) && al_equal(nth(2n, ins), lHdr))) {
+  } else if ((skipN === 0n)) {
+    if (al_equal(head(revBody), jcc)) {
       return live;
     } else {
-      return xaBeX64AvxExitLive(tail(revBody), xaBeX64LvStep(ins, live, lblToBid, liveInM, null, retMask), lHdr, lblToBid, liveInM, retMask);
+      return -1n;
     }
+  } else {
+    return xaBeX64AvxExitLive(tail(revBody), al_wrap((skipN - 1n)), xaBeX64LvStep(head(revBody), live, lblToBid, liveInM, null, retMask), jcc, lblToBid, liveInM, retMask);
   }
 }
 
@@ -6503,7 +6506,7 @@ function xaBeX64AvxRewriteIr(xs, irAll, prevLblP, blks, nb, lblToBid, liveInM, r
         const ftLive = ((ftRaw === null) ? 0n : ftRaw);
         const entRaw = xaBeX64LvGet(liveInM, bid);
         const entryLive = ((entRaw === null) ? 131071n : entRaw);
-        const exitLive = xaBeX64AvxExitLive(al_vec_ref(blk, 2n), ftLive, lh, lblToBid, liveInM, retMask);
+        const exitLive = xaBeX64AvxExitLive(al_vec_ref(blk, 2n), al_wrap((xaListLen(al_vec_ref(blk, 2n)) - xaListLen(origRev))), ftLive, head(origRev), lblToBid, liveInM, retMask);
         const latch = ((exitLive < 0n) ? null : xaBeX64AvxMatchLatch(tail(origRev), head(origRev)));
         const plan = ((latch === null) ? null : xaBeX64AvxAnalyze(latch, exitLive));
         const built = ((!(plan === null)) ? xaBeX64AvxBuildLoop(lh, latch, plan, origRev, entryLive, exitLive, cmod) : ((exitLive < 0n) ? null : (() => {

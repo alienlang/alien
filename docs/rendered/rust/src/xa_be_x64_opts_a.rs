@@ -2068,7 +2068,7 @@ pub fn xa_be_x64_lv_rewrite_blk(rev_insts: Val, live: Val, out: Val, out_lives: 
                     (nth(2, o0) < 0) &&
                     (nth(2, o0) >= safe_slot_min) &&
                     ((l0 & 2048) == 0) &&
-                    (!((xa_be_x64_lv_retarget_prod(ins, 11, 10, true)).is_none()))) {
+                    (!(xa_be_x64_lv_retarget_prod(ins, 11, 10, true)).is_none())) {
                 xa_be_x64_lv_sc_find(tail(out), tail(out_lives), nth(2, o0), 6, l0, None)
             } else {
                 None
@@ -5036,19 +5036,20 @@ fn xa_be_x64_avx_build_loop(l_hdr: Val, latch: Val, plan: Val, orig_rev: Val, en
     }
 }
 
-/// Compute live-mask right after the first matching backedge `(5/6 cc l-hdr)` inside block `blk` (walking backward).
-// local
-fn xa_be_x64_avx_exit_live(rev_body: Val, live: Val, l_hdr: Val, lbl_to_bid: Val, live_in_m: Val, ret_mask: Val) -> Val {
-    if rev_body.is_none() {
+/// Compute live-mask right after the exact backedge `jcc` at `skip-n` instructions from the end of `rev-body`
+/// (fails closed with -1 if `skip-n < 0` or `rev-body` does not land on `jcc`, so a later backedge to the same header
+/// inside the same `lv-split` block can never mask live uses between the first and second backedges).
+pub fn xa_be_x64_avx_exit_live(rev_body: Val, skip_n: Val, live: Val, jcc: Val, lbl_to_bid: Val, live_in_m: Val, ret_mask: Val) -> Val {
+    if (rev_body.is_none() || (skip_n < 0)) {
         -1
-    } else {
-        let ins = head(rev_body);
-        let op = head(ins);
-        if (((op == 5) || (op == 6)) && (nth(2, ins) == l_hdr)) {
+    } else if (skip_n == 0) {
+        if (head(rev_body) == jcc) {
             live
         } else {
-            xa_be_x64_avx_exit_live(tail(rev_body), xa_be_x64_lv_step(ins, live, lbl_to_bid, live_in_m, None, ret_mask), l_hdr, lbl_to_bid, live_in_m, ret_mask)
+            -1
         }
+    } else {
+        xa_be_x64_avx_exit_live(tail(rev_body), al_wrap((skip_n - 1)), xa_be_x64_lv_step(head(rev_body), live, lbl_to_bid, live_in_m, None, ret_mask), jcc, lbl_to_bid, live_in_m, ret_mask)
     }
 }
 
@@ -5231,7 +5232,7 @@ fn xa_be_x64_avx_rewrite_ir(xs: Val, ir_all: Val, prev_lbl_p: Val, blks: Val, nb
                 let ft_live = (if ft_raw.is_none() { 0 } else { ft_raw });
                 let ent_raw = xa_be_x64_lv_get(live_in_m, bid);
                 let entry_live = (if ent_raw.is_none() { 131071 } else { ent_raw });
-                let exit_live = xa_be_x64_avx_exit_live(blk[2], ft_live, lh, lbl_to_bid, live_in_m, ret_mask);
+                let exit_live = xa_be_x64_avx_exit_live(blk[2], al_wrap((xa_list_len(blk[2]) - xa_list_len(orig_rev))), ft_live, head(orig_rev), lbl_to_bid, live_in_m, ret_mask);
                 let latch = (if (exit_live < 0) { None } else { xa_be_x64_avx_match_latch(tail(orig_rev), head(orig_rev)) });
                 let plan = (if latch.is_none() { None } else { xa_be_x64_avx_analyze(latch, exit_live) });
                 let built = (if (!plan.is_none()) { xa_be_x64_avx_build_loop(lh, latch, plan, orig_rev, entry_live, exit_live, cmod) } else { (if (exit_live < 0) { None } else { {

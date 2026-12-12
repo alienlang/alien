@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 98 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -381,6 +381,7 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -4646,6 +4647,57 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return true;
   } else {
     throw std::runtime_error(al_str("x64 noop-tmpsave selftest failed"));
+  }
+}
+
+/// Verify `xa-be-x64-avx-exit-live` steps to the exact first backedge in a multi-backedge block and fails closed on mismatch.
+[[nodiscard]] AlVal xa_be_x64_avx_exit_live_selftest() {
+  const auto rev = sexp(
+    sexp(int64_t{21}),
+    sexp(int64_t{5}, "g", int64_t{9}),
+    sexp(int64_t{12}, int64_t{7}, int64_t{1}),
+    sexp(int64_t{4}, int64_t{6}, int64_t{0}),
+    sexp(int64_t{23}, int64_t{0}, int64_t{6}),
+    sexp(int64_t{5}, "l", int64_t{9}),
+    sexp(int64_t{10}, int64_t{3}, int64_t{8000}),
+    sexp(int64_t{11}, int64_t{3}, int64_t{8})
+  );
+  const auto l2b = al_put(AlMap{}, int64_t{9}, int64_t{0});
+  const auto lim = al_i64_vec_make(int64_t{1}, int64_t{1});
+  const auto el = xa_be_x64_avx_exit_live(
+    rev,
+    int64_t{5},
+    int64_t{1},
+    sexp(int64_t{5}, "l", int64_t{9}),
+    l2b,
+    lim,
+    int64_t{1}
+  );
+  const auto mis = xa_be_x64_avx_exit_live(
+    rev,
+    int64_t{1},
+    int64_t{1},
+    sexp(int64_t{5}, "l", int64_t{9}),
+    l2b,
+    lim,
+    int64_t{1}
+  );
+  const auto neg = xa_be_x64_avx_exit_live(
+    rev,
+    int64_t{-1},
+    int64_t{1},
+    sexp(int64_t{5}, "l", int64_t{9}),
+    l2b,
+    lim,
+    int64_t{1}
+  );
+  if ((!((el & int64_t{64}) == int64_t{0})) &&
+    (!((el & int64_t{128}) == int64_t{0})) &&
+    (mis == int64_t{-1}) &&
+    (neg == int64_t{-1})) {
+    return true;
+  } else {
+    throw std::runtime_error(al_str("x64 avx-exit-live selftest failed"));
   }
 }
 
