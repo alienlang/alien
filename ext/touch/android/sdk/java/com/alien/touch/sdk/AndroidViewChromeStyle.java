@@ -218,11 +218,11 @@ final class AndroidViewChromeStyle {
     }
 
     static void applyRoundedClip(NodeRecord rec, AndroidViewTypes.ViewPool pool) {
-        final float rad = (rec.hasRadius && rec.radiusPx > 0f) ? rec.radiusPx : 0f;
+        final float rad = (rec.hasRadius && rec.radiusPx > 0f && usesRoundedClip(rec)) ? rec.radiusPx : 0f;
         if (rad == rec.appliedClipRadius) {
             return;
         }
-        if (rad > 0f && usesRoundedClip(rec)) {
+        if (rad > 0f) {
             ViewOutlineProvider existing = rec.view.getOutlineProvider();
             if (existing instanceof RoundRectOutlineProvider) {
                 ((RoundRectOutlineProvider) existing).radius = rad;
@@ -236,6 +236,21 @@ final class AndroidViewChromeStyle {
             rec.view.setClipToOutline(true);
             rec.dirtyFlags |= AndroidViewTypes.DIRTY_OUTLINE;
             rec.appliedClipRadius = rad;
+        } else {
+            ViewOutlineProvider existing = rec.view.getOutlineProvider();
+            if ((rec.dirtyFlags & AndroidViewTypes.DIRTY_GROUP_CLIP) != 0) {
+                rec.view.setOutlineProvider(ViewOutlineProvider.BOUNDS);
+                rec.view.setClipToOutline(true);
+                rec.dirtyFlags |= AndroidViewTypes.DIRTY_OUTLINE;
+            } else if (existing instanceof RoundRectOutlineProvider || rec.appliedClipRadius > 0f) {
+                rec.view.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+                rec.view.setClipToOutline(false);
+                rec.dirtyFlags &= ~AndroidViewTypes.DIRTY_OUTLINE;
+            }
+            if (pool != null && existing instanceof RoundRectOutlineProvider) {
+                pool.recycleOutlineProvider((RoundRectOutlineProvider) existing);
+            }
+            rec.appliedClipRadius = 0f;
         }
     }
 
@@ -259,6 +274,7 @@ final class AndroidViewChromeStyle {
                 rec.setDirty(AndroidViewTypes.DIRTY_BACKGROUND, rec.view instanceof PooledButton
                     && ((PooledButton) rec.view).defaultBackground != null);
             }
+            applyRoundedClip(rec, pool);
             return;
         }
         final int bg = rec.hasBgColor ? rec.bgColor : Color.TRANSPARENT;
