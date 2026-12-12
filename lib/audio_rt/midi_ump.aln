@@ -335,11 +335,19 @@
   (def- list-f64-at ((xs (list f64)) (i i64)) -> f64
     (cond ((null xs) 0.0) ((fx<= i 0) (car xs)) (t (list-f64-at (cdr xs) (fx- i 1)))))
 
+  ;; Tail-recursively prepend reversed prefix `pre` onto `tail` for `f64` lists.
+  (def- rev-app-f64 ((pre (list f64)) (tail (list f64))) -> (list f64)
+    (if (null pre) tail (rev-app-f64 (cdr pre) (cons (car pre) tail))))
+
+  ;; Tail-recursive loop replacing `i`-th element of an `f64` list with `v`.
+  (def- list-f64-set-loop ((xs (list f64)) (i i64) (v f64) (pre (list f64))) -> (list f64)
+    (cond ((null xs) (reverse pre))
+          ((fx= i 0) (rev-app-f64 pre (cons v (cdr xs))))
+          (t (list-f64-set-loop (cdr xs) (fx- i 1) v (cons (car xs) pre)))))
+
   ;; Replace `i`-th element of an `f64` list with `v`.
   (def- list-f64-set ((xs (list f64)) (i i64) (v f64)) -> (list f64)
-    (cond ((null xs) nil)
-          ((fx= i 0) (cons v (cdr xs)))
-          (t (cons (car xs) (list-f64-set (cdr xs) (fx- i 1) v)))))
+    (list-f64-set-loop xs i v nil))
 
   ;; Read slot `idx` from `st`, or `nil` if out of range.
   (def mpe-slot-at ((st MpeAlloc) (idx i64)) -> (? MpeSlot)
@@ -349,11 +357,19 @@
   (def- slot-at-loop ((ss (list MpeSlot)) (i i64)) -> (? MpeSlot)
     (cond ((null ss) nil) ((fx< i 0) nil) ((fx= i 0) (car ss)) (t (slot-at-loop (cdr ss) (fx- i 1)))))
 
+  ;; Tail-recursively prepend reversed prefix `pre` onto `tail` for `MpeSlot` lists.
+  (def- rev-app-slots ((pre (list MpeSlot)) (tail (list MpeSlot))) -> (list MpeSlot)
+    (if (null pre) tail (rev-app-slots (cdr pre) (cons (car pre) tail))))
+
+  ;; Tail-recursive loop replacing slot `idx` in `ss` with `ns`.
+  (def- slot-set-at-loop ((ss (list MpeSlot)) (idx i64) (ns MpeSlot) (pre (list MpeSlot))) -> (list MpeSlot)
+    (cond ((null ss) (reverse pre))
+          ((fx= idx 0) (rev-app-slots pre (cons ns (cdr ss))))
+          (t (slot-set-at-loop (cdr ss) (fx- idx 1) ns (cons (car ss) pre)))))
+
   ;; Replace slot `idx` in `ss` with `ns`.
   (def- slot-set-at ((ss (list MpeSlot)) (idx i64) (ns MpeSlot)) -> (list MpeSlot)
-    (cond ((null ss) nil)
-          ((fx= idx 0) (cons ns (cdr ss)))
-          (t (cons (car ss) (slot-set-at (cdr ss) (fx- idx 1) ns)))))
+    (slot-set-at-loop ss idx ns nil))
 
   ;; Find active slot index matching composite key `(group, channel, note)`, or `-1` if absent.
   (def mpe-find-voice ((st MpeAlloc) (group i64) (ch i64) (note i64)) -> i64

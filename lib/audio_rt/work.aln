@@ -57,9 +57,13 @@
       ((ir/XDelayRead _ d) (fx+ 1 (expr-cost d)))
       ((ir/XBlockIn _ j) (fx+ 1 (iexpr-cost j)))))
 
+  ;; Tail-recursive accumulator for the static bound of a statement list (O(1) Wasm32 stack over flat bodies).
+  (def- stmts-cost-acc ((ss (list ir/Stmt)) (acc int)) -> int
+    (if (null ss) acc (stmts-cost-acc (cdr ss) (+ acc (stmt-cost (car ss))))))
+
   ;; The static bound of a statement list: the sum of its statements' bounds (`chain`).
   (def stmts-cost ((ss (list ir/Stmt))) -> int
-    (if (null ss) 0 (+ (stmt-cost (car ss)) (stmts-cost (cdr ss)))))
+    (stmts-cost-acc ss 0))
 
   ;; The static bound of one statement.
   (def- stmt-cost ((s ir/Stmt)) -> int
@@ -76,17 +80,25 @@
   ;; The static bound of one step.
   (def step-cost ((st ir/Step)) -> int (stmts-cost (ir/step-body st)))
 
+  ;; Tail-recursive accumulator for loop trip-limit violations over a statement list (reversed order in acc).
+  (def- trips-violations-acc ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
+    (if (null ss)
+      acc
+      (let ((acc1
+              (match (car ss)
+                ((ir/SFor v n body)
+                 (trips-violations-acc body
+                   (if (fx< n 1) (cons (cat "loop '" v "' has fewer than one iteration") acc) acc)))
+                ((ir/SLoopExit v m _ body)
+                 (trips-violations-acc body
+                   (if (fx< m 1) (cons (cat "loop '" v "' has a trip limit below one") acc) acc)))
+                ((ir/SIf _ th el) (trips-violations-acc el (trips-violations-acc th acc)))
+                (_ acc))))
+        (trips-violations-acc (cdr ss) acc1))))
+
   ;; The loops of a statement list whose trip limit is below 1, as messages (their formulas would undercount).
   (def trips-violations ((ss (list ir/Stmt))) -> (list str)
-    (if (null ss)
-      nil
-      (append
-        (match (car ss)
-          ((ir/SFor v n body) (append (if (fx< n 1) (list (cat "loop '" v "' has fewer than one iteration")) nil) (trips-violations body)))
-          ((ir/SLoopExit v m _ body) (append (if (fx< m 1) (list (cat "loop '" v "' has a trip limit below one")) nil) (trips-violations body)))
-          ((ir/SIf _ th el) (append (trips-violations th) (trips-violations el)))
-          (_ nil))
-        (trips-violations (cdr ss)))))
+    (reverse (trips-violations-acc ss nil)))
 
   ;; The scheduler template's own costs: per frame and loop control (`A_seg`), per segment (`K_seg`), per
   ;; admitted unit beyond its event step (`ev`), and per call (`fixed`), in exact integers.

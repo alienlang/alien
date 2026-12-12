@@ -21,6 +21,7 @@
 (import flac_meta :as fm)
 (import flac :as flac)
 (import flac_enc :as fe)
+(import flac_lpc :as lpc)
 (import audio :as audio)
 
 ;; ---------------------------------------------------------------------------
@@ -407,6 +408,19 @@
                           (cons (fx= (pcm/pcm-sample p2 0 0) (pcm/pcm-sample p 0 0)) "w2 first sample mismatch")
                           (cons (fx= (pcm/pcm-sample p2 (fx- n 1) 0) (pcm/pcm-sample p (fx- n 1) 0)) "w2 last sample mismatch")))))))))))
 
+;; Large-argument flac_lpc/f64-cos stays finite in [-1, 1], and best-order returns 0 on an empty LpcSet.
+(def- check-w3 () -> str
+  (let* ((c1 (lpc/f64-cos 1.0e200))
+         (c2 (lpc/f64-sin -1.0e200))
+         (ls (lpc/analyze (i64-vec-make 64 0) 0 64 (lpc/tukey 64 0.5) 8))
+         (bo (lpc/best-order ls 64 16)))
+    (fails (list (cons (and (f64= (f64- c1 c1) 0.0) (not (f64< c1 -1.000001)) (not (f64> c1 1.000001)))
+                       "w3 f64-cos(1e200) not finite in [-1, 1]")
+                 (cons (and (f64= (f64- c2 c2) 0.0) (not (f64< c2 -1.000001)) (not (f64> c2 1.000001)))
+                       "w3 f64-sin(-1e200) not finite in [-1, 1]")
+                 (cons (and (fx= (lpc/lpcset-order ls) 0) (fx= bo 0))
+                       "w3 best-order on silent LpcSet must be 0")))))
+
 ;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
@@ -417,6 +431,7 @@
                                     ((equal name "h1") (check-h1)) ((equal name "h2") (check-h2)) ((equal name "h4") (check-h4))
                                     ((equal name "h5") (check-h5)) ((equal name "m1") (check-m1)) ((equal name "m3") (check-m3))
                                     ((equal name "l1") (check-l1)) ((equal name "w1") (check-w1)) ((equal name "w2") (check-w2))
+                                    ((equal name "w3") (check-w3))
                                     (t "unknown check"))))))
     (cond ((equal name "h3") (check-h3))
           ((eq (at r 0) 'ok) (at r 1))
@@ -424,7 +439,7 @@
 
 ;; All check names.
 (def- names () -> (list str)
-  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2"))
+  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3"))
 
 ;; Runs the named checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !try)
