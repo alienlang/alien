@@ -21,29 +21,29 @@
   ;; JSON conversion and small helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Convert kernel payloads to JSON-ready values (lists become arrays, principals become maps).
+  ;; Convert kernel payloads to JSON-ready values (lists become arrays, principals become maps) in O(1) stack.
   (def os-service-to-json ((x any)) -> any
-    (cond ((null x) (json/json-null))
-          ((eq x t) (json/json-true))
-          ((y/principal-p x) (map "boot_id" (y/principal-boot-id x) "dom" (y/principal-dom x) "gen" (y/principal-gen x)))
-          ((pairp x) (apply vec (list-json x nil)))
-          ((vecp x) (apply vec (list-json (y/os-vec-list x) nil)))
-          ((mapp x) (map-json (map-keys x) x (map)))
-          (t x)))
-
-  ;; Convert list elements.
-  (def- list-json ((xs (list any)) (acc (list any))) -> (list any)
-    (if (null xs) (reverse acc) (list-json (cdr xs) (cons (os-service-to-json (car xs)) acc))))
+    (svc-to-json-iter 0 x nil))
 
   ;; Map keys whose values are booleans, so `nil` serializes as `false` rather than `null`.
   (def- bool-keys () -> (list str)
     '("valid" "active" "create" "pinned" "ok"))
 
-  ;; Convert map values.
-  (def- map-json ((ks (list str)) (m (map str any)) (acc (map str any))) -> (map str any)
-    (if (null ks) acc
-      (let* ((k (car ks)) (x (get m k)))
-        (map-json (cdr ks) m (put acc k (if (and (null x) (not (null (member k (bool-keys))))) (json/json-false) (os-service-to-json x)))))))
+  ;; Fill an affine !vec backward from reversed element list xs starting at idx.
+  (def- fill-rev-vec! ((xs (list any)) (idx i64) (out (!vec any))) -> (vec any)
+    (if (null xs)
+      out
+      (fill-rev-vec! (cdr xs) (fx- idx 1) (vec-set out idx (car xs)))))
+
+  ;; Build a forward vector from a non-empty reversed list in O(1) stack without apply.
+  (def- rev-list-to-vec ((xs (list any))) -> (vec any)
+    (let ((n (len xs)))
+      (fill-rev-vec! xs (fx- n 1) (vec-make n (car xs)))))
+
+  ;; Return the raw map value for key k, mapping nil on boolean keys directly to json-false.
+  (def- map-entry-val ((m (map str any)) (k str)) -> any
+    (let ((v (get m k)))
+      (if (and (null v) (not (null (member k (bool-keys))))) (json/json-false) v)))
 
   ;; Convert an op's payload: list-valued ops serialize an empty result as `[]`.
   (def- payload-json ((op str) (ok bool) (x any)) -> any
@@ -354,4 +354,49 @@
 
   ;; Read a response on behalf of an endpoint (only the submitting endpoint gets it).
   (def os-broker-read ((b (map str any)) (endpoint str) (id i64)) -> (vec any)
-    (os-service-read (get b "svc") id endpoint)))
+    (os-service-read (get b "svc") id endpoint))
+
+  ;; Explicit frame for O(1)-stack iterative JSON conversion in os-service-to-json.
+  (data SvcJsonFrame
+    (SjfList (rem (list any)) (acc (list any)))
+    (SjfMap (src (map str any)) (ks (list str)) (key str) (acc (map str any))))
+
+  ;; Strictly self-tail-recursive O(1)-stack converter behind os-service-to-json (mode 0 = enter, 1 = reduce).
+  (def- svc-to-json-iter ((mode i64) (cur any) (stk (list SvcJsonFrame))) -> any
+    (cond
+      ((fx= mode 0)
+       (cond
+         ((null cur) (svc-to-json-iter 1 (json/json-null) stk))
+         ((eq cur t) (svc-to-json-iter 1 (json/json-true) stk))
+         ((y/principal-p cur)
+          (svc-to-json-iter 1
+            (map "boot_id" (y/principal-boot-id cur) "dom" (y/principal-dom cur) "gen" (y/principal-gen cur))
+            stk))
+         ((pairp cur) (svc-to-json-iter 0 (car cur) (cons (SjfList (cdr cur) nil) stk)))
+         ((vecp cur)
+          (let ((xs (y/os-vec-list cur)))
+            (if (null xs)
+              (svc-to-json-iter 1 (vec) stk)
+              (svc-to-json-iter 0 (car xs) (cons (SjfList (cdr xs) nil) stk)))))
+         ((mapp cur)
+          (let ((ks (map-keys cur)))
+            (if (null ks)
+              (svc-to-json-iter 1 (map) stk)
+              (let ((k (car ks)))
+                (svc-to-json-iter 0 (map-entry-val cur k) (cons (SjfMap cur (cdr ks) k (map)) stk))))))
+         (t (svc-to-json-iter 1 cur stk))))
+      ((null stk) cur)
+      (t
+       (let ((rest (cdr stk)))
+         (match (car stk)
+           ((SjfList rem acc)
+            (let ((acc1 (cons cur acc)))
+              (if (null rem)
+                (svc-to-json-iter 1 (rev-list-to-vec acc1) rest)
+                (svc-to-json-iter 0 (car rem) (cons (SjfList (cdr rem) acc1) rest)))))
+           ((SjfMap src ks k acc)
+            (let ((acc1 (put acc k cur)))
+              (if (null ks)
+                (svc-to-json-iter 1 acc1 rest)
+                (let ((k2 (car ks)))
+                  (svc-to-json-iter 0 (map-entry-val src k2) (cons (SjfMap src (cdr ks) k2 acc1) rest))))))))))))

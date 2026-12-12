@@ -140,16 +140,33 @@
                     (uidisplay-dom-counts d) (uidisplay-charges d) (uidisplay-frames d) pcfg
                     (uidisplay-acked d) (uidisplay-rates d)))
 
-  ;; Recursively bump geom_ep on every descendant of surface sid (Section 5.2).
-  (def- bump-descendants ((d UiDisplay) (cs (list i64)) (depth i64)) -> UiDisplay
-    (if (or (null cs) (fx> depth 8))
+  ;; Tag each surface id in cs with traversal depth, prepending onto tail in order.
+  (def- tag-depth-rev ((cs (list i64)) (depth i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null cs)
+      acc
+      (tag-depth-rev (cdr cs) depth (cons (cons (car cs) depth) acc))))
+
+  ;; Reverse-prepend tagged (sid . depth) pairs rev onto tail in O(1) stack.
+  (def- rev-prepend-pairs ((rev (list (pair i64 i64))) (tail (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null rev) tail (rev-prepend-pairs (cdr rev) (cons (car rev) tail))))
+
+  ;; Strictly self-tail-recursive worklist loop behind bump-descendants (O(1) stack).
+  (def- bump-descendants-work ((d UiDisplay) (work (list (pair i64 i64)))) -> UiDisplay
+    (if (null work)
       d
-      (let* ((cid (car cs)) (c (get (uidisplay-surfaces d) cid))
-             (d1 (put-surface d (with-geom c (surface-x c) (surface-y c) (surface-w c) (surface-h c)
-                                           (surface-stack-index c) (surface-mapped c) (surface-minimized c)
-                                           (surface-reserved-rects c))))
-             (d2 (bump-descendants d1 (os-display-children d1 cid) (fx+ depth 1))))
-        (bump-descendants d2 (cdr cs) depth))))
+      (let* ((item (car work)) (cid (car item)) (depth (cdr item)))
+        (if (fx> depth 8)
+          (bump-descendants-work d (cdr work))
+          (let* ((c (get (uidisplay-surfaces d) cid))
+                 (d1 (put-surface d (with-geom c (surface-x c) (surface-y c) (surface-w c) (surface-h c)
+                                               (surface-stack-index c) (surface-mapped c) (surface-minimized c)
+                                               (surface-reserved-rects c))))
+                 (kids (tag-depth-rev (os-display-children d1 cid) (fx+ depth 1) nil)))
+            (bump-descendants-work d1 (rev-prepend-pairs kids (cdr work))))))))
+
+  ;; Recursively bump geom_ep on every descendant of surface sid (Section 5.2) in O(1) stack.
+  (def- bump-descendants ((d UiDisplay) (cs (list i64)) (depth i64)) -> UiDisplay
+    (bump-descendants-work d (rev-prepend-pairs (tag-depth-rev cs depth nil) nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Construction, lookup and the cap-target view
@@ -390,16 +407,16 @@
                                                             (surface-minimized s) srects ncfg) pcfg)))
                  (res/Ok (move-children d1 cs dx dy)))))))))
 
-  ;; Translate surface s, its reserved rectangles and its whole subtree by (dx, dy), bumping geom_ep everywhere.
-  (def- move-tree ((d UiDisplay) (s Surface) (dx i64) (dy i64)) -> UiDisplay
-    (let ((d2 (put-surface d (with-geom s (fx+ (surface-x s) dx) (fx+ (surface-y s) dy) (surface-w s) (surface-h s)
-                                       (surface-stack-index s) (surface-mapped s) (surface-minimized s)
-                                       (shift-rects (surface-reserved-rects s) dx dy 0 (vec))))))
-      (move-children d2 (os-display-children d (surface-surface-id s)) dx dy)))
-
-  ;; move-tree over each child id in cs.
-  (def- move-children ((d UiDisplay) (cs (list i64)) (dx i64) (dy i64)) -> UiDisplay
-    (if (null cs) d (move-children (move-tree d (get (uidisplay-surfaces d) (car cs)) dx dy) (cdr cs) dx dy)))
+  ;; Translate every surface id in work and its whole subtree by (dx, dy), bumping geom_ep in O(1) stack.
+  (def- move-children ((d UiDisplay) (work (list i64)) (dx i64) (dy i64)) -> UiDisplay
+    (if (null work)
+      d
+      (let* ((sid (car work)) (s (get (uidisplay-surfaces d) sid))
+             (cs (os-display-children d sid))
+             (d2 (put-surface d (with-geom s (fx+ (surface-x s) dx) (fx+ (surface-y s) dy) (surface-w s) (surface-h s)
+                                           (surface-stack-index s) (surface-mapped s) (surface-minimized s)
+                                           (shift-rects (surface-reserved-rects s) dx dy 0 (vec))))))
+        (move-children d2 (append cs (cdr work)) dx dy))))
 
   ;; The flattened rectangles rs translated by (dx, dy).
   (def- shift-rects ((rs (vec i64)) (dx i64) (dy i64) (i i64) (acc (vec i64))) -> (vec i64)
@@ -533,16 +550,26 @@
   (def os-display-stack-order ((d UiDisplay)) -> (list i64)
     (sort-ids (uidisplay-surfaces d) (map-keys (uidisplay-surfaces d))))
 
+  ;; Reverse-prepend i64 list rev onto tail in O(1) stack.
+  (def- rev-prepend-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
+    (if (null rev) tail (rev-prepend-i64 (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive insertion of id k into sorted list xs in O(1) stack.
+  (def- insert-id-loop ((m (map i64 Surface)) (k i64) (xs (list i64)) (pre (list i64))) -> (list i64)
+    (cond
+      ((null xs) (rev-prepend-i64 pre (list k)))
+      ((below-p m k (car xs)) (rev-prepend-i64 pre (cons k xs)))
+      (t (insert-id-loop m k (cdr xs) (cons (car xs) pre)))))
+
+  ;; Tail-recursive insertion sort loop behind sort-ids (O(1) stack).
+  (def- sort-ids-loop ((m (map i64 Surface)) (ks (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ks)
+      acc
+      (sort-ids-loop m (cdr ks) (insert-id-loop m (car ks) acc nil))))
+
   ;; Insertion sort of ids by (layer, stacking key), where a child sorts by its root window's index then its own.
   (def- sort-ids ((m (map i64 Surface)) (ks (list i64))) -> (list i64)
-    (if (null ks) nil (insert-id m (car ks) (sort-ids m (cdr ks)))))
-
-  ;; Insert id k into the sorted list xs.
-  (def- insert-id ((m (map i64 Surface)) (k i64) (xs (list i64))) -> (list i64)
-    (cond
-      ((null xs) (list k))
-      ((below-p m k (car xs)) (cons k xs))
-      (t (cons (car xs) (insert-id m k (cdr xs))))))
+    (sort-ids-loop m ks nil))
 
   ;; The stacking index of the root window above s (s's own when it has no parent).
   (def- root-index ((m (map i64 Surface)) (s Surface) (steps i64)) -> i64
