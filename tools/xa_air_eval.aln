@@ -64,7 +64,9 @@
          (if (null rem)
            (cons nil "missing value for --fuel")
            (let* ((fs (car rem))
-                  (fv (if (fx> (len fs) 19) nil (xaire-parse-int-str fs))))
+                  (fv (if (or (fx= (len fs) 0) (fx> (len fs) 19) (fx= (char-code-at fs 0) 45))
+                        nil
+                        (xaire-parse-int-str fs))))
              (if (or (null fv) (not (fixnump fv)) (fx< fv 0))
                (cons nil (cat "invalid --fuel value: " fs))
                (xaire-parse-cli (cdr rem) (put cfg "fuel" fv))))))
