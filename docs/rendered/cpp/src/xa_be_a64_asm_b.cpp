@@ -5480,8 +5480,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }();
       const auto sig = al_if(((d < int64_t{31}) && (!(d == int64_t{29}))), [&]() { return al_list(int64_t{-1}, op, imm, hw); }, [&]() { return nullptr; });
       const auto cur = al_if((al_list_empty(sig) || al_is_null(and_m)), [&]() { return nullptr; }, [&]() { return xa_be_a64_peep_al_get(d, and_m); });
-      if (((!al_list_empty(sig)) && al_equal(cur, sig)) ||
-        ((!al_truthy(has_movk)) && (!al_is_null(cval)) && al_is_int(cur_c) && (cur_c == cval))) {
+      if ((!(al_eq(op, al_sym("movz")) &&
+          (d == int64_t{0}) &&
+          al_is_pair(r1) &&
+          al_equal(al_head(r1), sexp(al_sym("bl"), "rt_alloc")))) &&
+        (((!al_list_empty(sig)) && al_equal(cur, sig)) ||
+          ((!al_truthy(has_movk)) && (!al_is_null(cval)) && al_is_int(cur_c) && (cur_c == cval)))) {
         return xa_be_a64_peep_run_r6(
           r1,
           cfg,

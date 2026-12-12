@@ -4444,8 +4444,9 @@ private func xaBeA64PeepRunR6G6(_ cfg: Any?, _ safeSlotMin: Any?, _ fpdEnv: Any?
             let curC = ((!(hasMovk != nil) && cval != nil && d < 31 && kt.0 != nil) ? xaBeA64PeepAlGet(d, kt.0) : nil)
             let sig = ((d < 31 && !(d == 29)) ? [-1, op, imm, hw] : nil)
             let cur = ((sig == nil || andM == nil) ? nil : xaBeA64PeepAlGet(d, andM))
-            if ((sig != nil && cur == sig) ||
-                (!(hasMovk != nil) && cval != nil && numberp(curC) && curC == cval)) {
+            if (!(op == "movz" && d == 0 && pairp(r1) && r1.0 == ["bl", "rt_alloc"]) &&
+                ((sig != nil && cur == sig) ||
+                    (!(hasMovk != nil) && cval != nil && numberp(curC) && curC == cval))) {
                 return xaBeA64PeepRunR6(
                     r1,
                     cfg,

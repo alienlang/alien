@@ -3087,42 +3087,64 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
             true -> xav_a64_csp_gset(St, D, xav_a64_csp_csel_tok(A_2, tag0, al_at(Cx, 6)));
             false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
         end;
-        AlCase_3 when AlCase_3 =:= 'orr-r-lsl'; AlCase_3 =:= 'add-r-lsl'; AlCase_3 =:= 'sub-r-lsl'; AlCase_3 =:= 'eor-r-lsl'; AlCase_3 =:= 'and-r-lsl' -> A_3 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
+        AlCase_3 when AlCase_3 =:= csinc; AlCase_3 =:= csinv -> A_3 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
         B_3 = xav_a64_csp_gtok(St, xav_i3(Ins), nil),
+        case ((is_list(B_3) andalso B_3 =/= []) andalso
+            (al_car(B_3) =:= k) andalso
+            al_truthy(fixnump(al_cdr(B_3))) andalso
+            (al_cdr(B_3) >= -140737488355328) andalso
+            (al_cdr(B_3) < 140737488355327)) of
+            true ->
+                xav_a64_csp_gset(
+                    St,
+                    D,
+                    xav_a64_csp_csel_tok(
+                        A_3,
+                        al_cons(k, case (Op =:= csinc) of
+                            true -> al_wrap((al_cdr(B_3) + 1));
+                            false -> (al_cdr(B_3) bxor -1)
+                        end),
+                        al_at(Cx, 6)
+                    )
+                );
+            false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
+        end;
+        AlCase_4 when AlCase_4 =:= 'orr-r-lsl'; AlCase_4 =:= 'add-r-lsl'; AlCase_4 =:= 'sub-r-lsl'; AlCase_4 =:= 'eor-r-lsl'; AlCase_4 =:= 'and-r-lsl' -> A_4 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
+        B_4 = xav_a64_csp_gtok(St, xav_i3(Ins), nil),
         Sh = xav_i4(Ins),
-        case ((not al_truthy(xav_a64_csp_frame_tok_p(A_3))) andalso
-            (not al_truthy(xav_a64_csp_frame_tok_p(B_3))) andalso
-            (not al_truthy(xav_a64_csp_tc_tok_p(A_3))) andalso
-            (not al_truthy(xav_a64_csp_tc_tok_p(B_3))) andalso
-            (not al_truthy(xav_a64_csp_ptr_src_p(A_3, al_at(Cx, 2), al_at(Cx, 6)))) andalso
-            (not al_truthy(xav_a64_csp_ptr_src_p(B_3, al_at(Cx, 2), al_at(Cx, 6)))) andalso
+        case ((not al_truthy(xav_a64_csp_frame_tok_p(A_4))) andalso
+            (not al_truthy(xav_a64_csp_frame_tok_p(B_4))) andalso
+            (not al_truthy(xav_a64_csp_tc_tok_p(A_4))) andalso
+            (not al_truthy(xav_a64_csp_tc_tok_p(B_4))) andalso
+            (not al_truthy(xav_a64_csp_ptr_src_p(A_4, al_at(Cx, 2), al_at(Cx, 6)))) andalso
+            (not al_truthy(xav_a64_csp_ptr_src_p(B_4, al_at(Cx, 2), al_at(Cx, 6)))) andalso
             al_truthy(fixnump(Sh)) andalso
             (Sh >= 0) andalso
             (Sh < 64)) of
             true ->
                 case (((Op =:= 'add-r-lsl') orelse (Op =:= 'sub-r-lsl')) andalso
-                    (is_list(A_3) andalso A_3 =/= []) andalso
-                    (al_car(A_3) =:= k) andalso
-                    (is_list(B_3) andalso B_3 =/= []) andalso
-                    (al_car(B_3) =:= k) andalso
+                    (is_list(A_4) andalso A_4 =/= []) andalso
+                    (al_car(A_4) =:= k) andalso
+                    (is_list(B_4) andalso B_4 =/= []) andalso
+                    (al_car(B_4) =:= k) andalso
                     (Sh < 60)) of
                     true -> xav_a64_csp_gset(
                         St,
                         D,
                         al_cons(k, case (Op =:= 'add-r-lsl') of
-                            true -> al_wrap((al_cdr(A_3) + al_wrap((al_cdr(B_3) bsl (Sh band 63)))));
-                            false -> al_wrap((al_cdr(A_3) - al_wrap((al_cdr(B_3) bsl (Sh band 63)))))
+                            true -> al_wrap((al_cdr(A_4) + al_wrap((al_cdr(B_4) bsl (Sh band 63)))));
+                            false -> al_wrap((al_cdr(A_4) - al_wrap((al_cdr(B_4) bsl (Sh band 63)))))
                         end)
                     );
-                    false -> case (((Sh >= 3) orelse al_truthy(xav_a64_csp_tag0_p(B_3, al_at(Cx, 6)))) andalso
-                        ((Op =:= 'and-r-lsl') orelse al_truthy(xav_a64_csp_tag0_p(A_3, al_at(Cx, 6))))) of
+                    false -> case (((Sh >= 3) orelse al_truthy(xav_a64_csp_tag0_p(B_4, al_at(Cx, 6)))) andalso
+                        ((Op =:= 'and-r-lsl') orelse al_truthy(xav_a64_csp_tag0_p(A_4, al_at(Cx, 6))))) of
                         true -> xav_a64_csp_gset(St, D, tag0);
                         false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
                     end
                 end;
             false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
         end;
-        AlCase_4 when AlCase_4 =:= 'and-bm'; AlCase_4 =:= 'orr-bm'; AlCase_4 =:= 'eor-bm' -> C_1 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
+        AlCase_5 when AlCase_5 =:= 'and-bm'; AlCase_5 =:= 'orr-bm'; AlCase_5 =:= 'eor-bm' -> C_1 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
         case ((Op =:= 'and-bm') andalso
             (not al_truthy(xav_a64_csp_frame_tok_p(C_1))) andalso
             (not al_truthy(xav_a64_csp_tc_tok_p(C_1))) andalso
@@ -3152,7 +3174,7 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
                 false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
             end
         end;
-        AlCase_5 when AlCase_5 =:= 'orr-r'; AlCase_5 =:= 'eor-r'; AlCase_5 =:= 'and-r'; AlCase_5 =:= madd; AlCase_5 =:= msub; AlCase_5 =:= 'neg-r'; AlCase_5 =:= lslv -> S1 = xav_a64_csp_step_tag0(St, Ins, D, al_at(Cx, 2), al_at(Cx, 6)),
+        AlCase_6 when AlCase_6 =:= 'orr-r'; AlCase_6 =:= 'eor-r'; AlCase_6 =:= 'and-r'; AlCase_6 =:= madd; AlCase_6 =:= msub; AlCase_6 =:= 'neg-r'; AlCase_6 =:= lslv -> S1 = xav_a64_csp_step_tag0(St, Ins, D, al_at(Cx, 2), al_at(Cx, 6)),
         case (S1 =:= nil orelse S1 =:= []) of
             true -> xav_a64_csp_step_mem(St, Ins, J, Cx);
             false -> S1
@@ -3194,7 +3216,7 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
         end
     end
 end);
-        AlCase_6 when AlCase_6 =:= bl; AlCase_6 =:= blr -> Ci = al_map_get_or(al_at(Cx, 1), J, [8, 8, true]),
+        AlCase_7 when AlCase_7 =:= bl; AlCase_7 =:= blr -> Ci = al_map_get_or(al_at(Cx, 1), J, [8, 8, true]),
         S3 = xav_a64_csp_step_call(
             St,
             J,
@@ -3211,7 +3233,7 @@ end);
         end;
         'stp-pre' -> xav_a64_csp_step_stp_pre(St, Ins);
         'ldp-post' -> xav_a64_csp_step_ldp_post(St, Ins, J, Cx);
-        AlCase_7 when AlCase_7 =:= 'add-ext'; AlCase_7 =:= 'sub-ext' -> case (D =:= 31) of
+        AlCase_8 when AlCase_8 =:= 'add-ext'; AlCase_8 =:= 'sub-ext' -> case (D =:= 31) of
             true ->
                 al_put(St, 31, xav_a64_csp_tadd_r(
     xav_a64_csp_gtok(St, xav_i2(Ins), true),
