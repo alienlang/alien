@@ -18,6 +18,7 @@
   (let ((arity (if (null call-arity-m) nil (get call-arity-m tgt))))
     (cond
       ((or (equal tgt "rt_tail_guard_chk") (equal tgt "rt_tail_guard")) 65535)
+      ((or (equal tgt "rt_call_clo") (equal tgt "rt_call_clo_vec")) 13556)
       ((not (null arity)) (xa-be-x64-lv-arity-use-mask arity))
       ((and (stringp tgt) (fx>= (len tgt) 4) (string-eq-at tgt 0 "rt_"))
        (cond

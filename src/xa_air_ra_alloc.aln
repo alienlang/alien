@@ -955,20 +955,12 @@
         (xa-air-ra-w-dense-len vregs (fx+ i 1) n (if (fx>= vid hi) (fx+ vid 1) hi))
         -1))))
 
-;; Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
-(def- xa-air-ra-wv-depri-pwf (vregs (i i64) (n i64) (wm !i64-vec)) -> !i64-vec
-  (if (fx>= i n) wm
-    (let* ((vr (vec-ref vregs i)) (vid (vec-ref vr 0)) (nm (vec-ref vr 1)))
-      (xa-air-ra-wv-depri-pwf vregs (fx+ i 1) n
-        (if (and (stringp nm) (fx>= (len nm) 4) (string-eq-at nm 0 "pwf_")
-                 (numberp vid) (fx>= vid 0) (fx< vid (i64-vec-len wm)))
-          (let ((cur (i64-vec-ref wm vid))) (i64-vec-set wm vid (if (fx> cur 8) (fxshr cur 3) (if (fx> cur 0) 1 0))))
-          wm)))))
-
 ;; Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map).
 (def xa-air-ra-compute-weights (order blks vregs)
-  (let ((dv (xa-air-ra-loop-depths order blks)) (n (if (vecp vregs) (xa-air-ra-w-dense-len vregs 0 (vec-len vregs) 0) -1)))
-    (if (fx< n 0) (xa-air-ra-w-blks order blks dv (map))
+  (let ((dv (xa-air-ra-loop-depths order blks))
+        (n (if (vecp vregs) (xa-air-ra-w-dense-len vregs 0 (vec-len vregs) 0) -1)))
+    (if (fx< n 0)
+      (xa-air-ra-w-blks order blks dv (map))
       (xa-air-ra-wv-depri-pwf vregs 0 (vec-len vregs) (xa-air-ra-wv-blks order blks dv (i64-vec-make n 0))))))
 
 ;; Reads the accumulated spill weight for `vid` from a dense weight vector or map, defaulting to 0 when no weight

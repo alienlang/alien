@@ -1587,29 +1587,32 @@
       (xa-be-x64-collect-handler-params (cdr params) loc-map vmap fr
         (cons raloc ra-acc) (cons xloc xl-acc) (cons live-p live-acc)))))
 
-;; Emit catch-handler landing-pad prologue: restore callee-saved roots from the counted frame
-;; and receive single- or multi-value caught payloads while clearing the MV marker.
+;; Emit catch-handler landing-pad prologue: restore callee-saved roots, scrub non-payload caller-saved regs
+;; (TC catch pointers and dead thrower regs), and receive caught payloads while clearing the MV marker.
 (def xa-be-x64-emit-handler-entry (blk ctx st)
   (let* ((fr (at ctx 4))
          (loc-map (at ctx 2))
          (vmap (at ctx 3))
          (params (xa-air-blk-params blk))
          (np (xa-list-len params))
-         (st1 (xa-be-x64-restore-roots-counted (xa-be-x64-fr-saved-roots fr) 0 st)))
+         (st0 (xa-be-x64-restore-roots-counted (xa-be-x64-fr-saved-roots fr) 0 st))
+         (st1 (xa-be-x64-emit-seq '((163 6 6) (163 7 7) (163 9 9) (163 10 10)) st0)))
     (cond
       ((fx= np 0)
-       (xa-be-x64-emit (list 150 224 0) st1))
+       (xa-be-x64-emit-seq '((163 1 1) (163 2 2) (163 8 8) (150 224 0)) st1))
       ((fx= np 1)
        (let* ((p0 (car params))
               (pname (xa-air-v-param-name p0))
               (live0 (xa-be-x64-vname-live-p pname vmap (xa-be-x64-fr-live-m fr)))
+              (st1b (xa-be-x64-emit-seq '((163 1 1) (163 2 2) (163 8 8)) st1))
               (st2 (if live0
-                     (xa-be-x64-store-gpr (xa-be-x64-vreg-loc pname loc-map vmap fr) 0 st1)
-                     st1)))
+                     (xa-be-x64-store-gpr (xa-be-x64-vreg-loc pname loc-map vmap fr) 0 st1b)
+                     st1b)))
          (xa-be-x64-emit (list 150 224 0) st2)))
       (t
-       (let ((hp (xa-be-x64-collect-handler-params params loc-map vmap fr nil nil nil)))
-         (xa-be-x64-emit-mv-gpr-recv-core (nth 0 hp) (nth 1 hp) (nth 2 hp) fr nil st1))))))
+       (let* ((hp (xa-be-x64-collect-handler-params params loc-map vmap fr nil nil nil))
+              (st2 (xa-be-x64-emit-mv-gpr-recv-core (nth 0 hp) (nth 1 hp) (nth 2 hp) fr nil st1)))
+         (xa-be-x64-scrub-unused-mv-regs (nth 1 hp) (nth 2 hp) 0 st2))))))
 
 ;; Classify a narrow l.load*/l.loadx plus the single-use l.zext/l.sext of its result as one fused load: 'zext (emit
 ;; the zero-extending load) or 'sext (the plain movsx/movsxd load already sign-extends to 64 bits), else nil.
