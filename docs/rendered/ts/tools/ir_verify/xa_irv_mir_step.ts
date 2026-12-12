@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 95 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 113 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1698,7 +1698,14 @@ function xavAmirCallPostSt(ins: readonly unknown[], prevIns: unknown, st: XaiAmi
   const keep = ((wcall ^ 65535n) & 65535n);
   const nauxFx = (() => {
     const csFx = ((aux1 >> 16n) & 49160n);
-    if (al_truthy(xavRtFxRetP(tgt))) {
+    if ((al_truthy(xavRtFxRetP(tgt)) ||
+      (al_truthy(writesRax) &&
+        (!al_truthy(isF64abiTgt)) &&
+        stringp(tgt) &&
+        al_truthy((() => {
+          const fxm = xavRtTbl(rtTbls, 22n, null);
+          return (al_bool((!(fxm === null))) && al_bool(fxm.has(xavNormCalleeFn(tgt))));
+        })())))) {
       return (csFx | 1n);
     } else {
       return csFx;
@@ -3074,9 +3081,29 @@ export function xavAmirBlockSuccs(b: bigint, nb: bigint, bmap: XaiBlkVec, imap: 
   return [succs, isJtbl, err, disp];
 }
 
+/** Refine each rbp slot offset in `slots` to `'fx` when it currently holds a tagged Alien value (`nil`, `'nfx`, `'nfx-nil`, `'fx`). */
+// local
+function xavAmirRefineFxSlots(slots: XaiIntList, rs: XaiRslotsMap): XaiRslotsMap {
+  if ((slots === null)) {
+    return rs;
+  } else {
+    const off = head(slots);
+    const rtag = xavRsGet(rs, off);
+    const rs1 = (
+      ((rtag === null) ||
+        al_eq(rtag, sym("nfx")) ||
+        al_eq(rtag, sym("nfx-nil")) ||
+        al_eq(rtag, sym("fx")))
+        ? xavRsPut(rs, off, sym("fx"))
+        : rs
+    );
+    return xavAmirRefineFxSlots(tail(slots), rs1);
+  }
+}
+
 /**
  * Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance, `nfx`, value kinds and the re-tested frame
- * slot `fx-slot` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
+ * slots `fx-slots` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
  * / `mv-marker-ok` (4096) along `fall-blk`.
  */
 export function xavAmirMakeEdgesFx(succs: XaiIntList, st: XaiAmirSt, fallBlk: bigint, fxBlk: bigint, fxMask: bigint, fxSlot: unknown, zBlk: bigint, zMask: bigint, catchFallP: boolean, mvFallP: boolean, acc: XaiEdgeList): XaiEdgeList {
@@ -3106,21 +3133,9 @@ export function xavAmirMakeEdgesFx(succs: XaiIntList, st: XaiAmirSt, fallBlk: bi
           );
           const nnfx = (al_truthy(doFx) ? (al_at(st, 9n) & nfxm) : al_at(st, 9n));
           const nvk = (al_truthy(doFx) ? xavVkFxMaskLoop(al_at(st, 5n), fvm, 0n) : al_at(st, 5n));
-          const rtag = (
-            (al_truthy(doFx1) && (!(fvm === 0n)) && (!(fxSlot === null)))
-              ? xavRsGet(al_at(st, 6n), fxSlot)
-              : true
-          );
           const nrs = (
-            (al_truthy(doFx1) &&
-              (!(fvm === 0n)) &&
-              (!(fxSlot === null)) &&
-              al_truthy(xavFlagPm(fl0, 1n)) &&
-              ((rtag === null) ||
-                al_eq(rtag, sym("nfx")) ||
-                al_eq(rtag, sym("nfx-nil")) ||
-                al_eq(rtag, sym("fx"))))
-              ? xavRsPut(al_at(st, 6n), fxSlot, sym("fx"))
+            (al_truthy(doFx1) && (!(fvm === 0n)) && (!(fxSlot === null)) && al_truthy(xavFlagPm(fl0, 1n)))
+              ? xavAmirRefineFxSlots((pairp(fxSlot) ? fxSlot : [fxSlot]), al_at(st, 6n))
               : al_at(st, 6n)
           );
           const ncd0 = (() => {
@@ -3707,7 +3722,7 @@ function xavAmirWlRun(nb: bigint, bmap: XaiBlkVec, imap: XaiInstVec, llist: read
  * runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
  * with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
  * (xav-cfe-en-p; only a reader's self transfers consult it).
- * Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 22-slot vec `rt-tbls`.
+ * Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 23-slot vec `rt-tbls` (slot 22 = `fn-fxret`).
  */
 // local
 function xavAmirFnRtTbls(rtTbls: unknown, fnName: string): readonly unknown[] {
@@ -3719,6 +3734,7 @@ function xavAmirFnRtTbls(rtTbls: unknown, fnName: string): readonly unknown[] {
   const t2b = (((!(t2m === null)) && t2m.has(fnName)) ? (t2m.get(fnName) ?? null) : 0n);
   const mip = xavRtTbl(rtTbls, 13n, null);
   const inIp = (al_bool((!(mip === null))) && al_bool(mip.has(fnName)));
+  const fxr = xavRtTbl(rtTbls, 22n, null);
   if ((vecp(rtTbls) && (al_len(rtTbls) >= 22n))) {
     return [
       al_at(rtTbls, 0n),
@@ -3742,7 +3758,8 @@ function xavAmirFnRtTbls(rtTbls: unknown, fnName: string): readonly unknown[] {
       inNhr,
       inRm,
       t2b,
-      inIp
+      inIp,
+      fxr
     ];
   } else {
     return [
@@ -3767,7 +3784,8 @@ function xavAmirFnRtTbls(rtTbls: unknown, fnName: string): readonly unknown[] {
       inNhr,
       inRm,
       t2b,
-      inIp
+      inIp,
+      fxr
     ];
   }
 }
@@ -4128,6 +4146,11 @@ export function xavVerifyAirFormRt(form: unknown, rtTbls: unknown): unknown {
                 ? xavAmirComputeIpra(mirFns, mirNhr, icache)
                 : new Map()
             );
+            const fnFxret = (
+              ((!(mirFns === null)) && (dupErr === null) && (bErr === null))
+                ? xavAmirComputeFxret(mirFns, icache)
+                : new Map()
+            );
             const dumpNoTc = (
               ((!(mirFns === null)) && (dupErr === null) && (bErr === null))
                 ? xavAmirDumpNoTcP(mirFns)
@@ -4155,7 +4178,8 @@ export function xavVerifyAirFormRt(form: unknown, rtTbls: unknown): unknown {
               null,
               null,
               0n,
-              null
+              null,
+              fnFxret
             ];
             const [okM, msgM, mFns, mInsts] = ((mirFns === null) ? [true, "OK", 0n, 0n] : ((!(dupErr === null)) ? [null, dupErr, 0n, 0n] : ((!(bErr === null)) ? [null, bErr, 0n, 0n] : xavAmirVerifyFnsLoop(mirFns, fnEntries, tbls, codeLbls, 0n, 0n))));
             if ((okM === null)) {
@@ -4272,6 +4296,493 @@ export function xavVerifyLispAirRt(comp: string, lispPath: string, td: string, t
     return [null, msgD, 0n, 0n, 0n];
   } else {
     return xavVerifyAirFileRt(ap, rtTbls);
+  }
+}
+
+/** True when `v` is an exact integer (never f64) whose low 3 bits are zero (a tagged fixnum / 8-byte aligned offset). */
+// local
+function xavFxretImm8P(v: unknown): boolean {
+  return (numberp(v) && (al_bool((!f64p(v))) && al_equal(al_mod(v, 8n), 0n)));
+}
+
+/** True when GPR `r` (0..15) is marked proven low-3-bits-zero in 16-bit mask `fxm`. */
+// local
+function xavFxretHasP(fxm: bigint, r: unknown): boolean {
+  return (
+    al_truthy(fixnump(r))
+      ? (al_bool((r >= 0n)) && (al_bool((r < 16n)) && al_bool((!((fxm & xavBitm(r)) === 0n)))))
+      : null
+  );
+}
+
+/** Set GPR `r`'s bit in `fxm`, never marking rsp (4) or rbp (5) as fixnums. */
+// local
+function xavFxretSet(fxm: bigint, r: unknown): bigint {
+  if ((al_truthy(fixnump(r)) && (r >= 0n) && (r < 16n) && (!(r === 4n)) && (!(r === 5n)))) {
+    return (fxm | xavBitm(r));
+  } else {
+    return fxm;
+  }
+}
+
+/** Step `fxm` across one non-call MIR instruction (fail closed via xav-gpr-write-superset on every unmodeled opcode). */
+// local
+function xavFxretStepNoncall(ins: readonly unknown[], fxm: bigint): bigint {
+  const op = head(ins);
+  const base = (fxm & ((xavGprWriteSuperset(ins) ^ 65535n) & 65535n));
+  switch (op) {
+    case 1n:
+    {
+      if (al_truthy(xavFxretHasP(fxm, xavI2(ins)))) {
+        return xavFxretSet(base, xavI1(ins));
+      } else {
+        return base;
+      }
+    }
+    case 4n:
+    {
+      if (al_truthy(xavFxretImm8P(xavI2(ins)))) {
+        return xavFxretSet(base, xavI1(ins));
+      } else {
+        return base;
+      }
+    }
+    case 163n:
+    {
+      const d = xavI1(ins);
+      const s = xavI2(ins);
+      if ((al_equal(d, s) || (al_truthy(xavFxretHasP(fxm, d)) && al_truthy(xavFxretHasP(fxm, s))))) {
+        return xavFxretSet(base, d);
+      } else {
+        return base;
+      }
+    }
+    case 23n:
+    case 24n:
+    case 25n:
+    {
+      if ((al_truthy(xavFxretHasP(fxm, xavI1(ins))) && al_truthy(xavFxretHasP(fxm, xavI2(ins))))) {
+        return xavFxretSet(base, xavI1(ins));
+      } else {
+        return base;
+      }
+    }
+    case 26n:
+    {
+      if ((al_truthy(xavFxretHasP(fxm, xavI1(ins))) || al_truthy(xavFxretHasP(fxm, xavI2(ins))))) {
+        return xavFxretSet(base, xavI1(ins));
+      } else {
+        return base;
+      }
+    }
+    case 11n:
+    case 12n:
+    case 32n:
+    case 33n:
+    {
+      if ((al_truthy(xavFxretHasP(fxm, xavI1(ins))) && al_truthy(xavFxretImm8P(xavI2(ins))))) {
+        return xavFxretSet(base, xavI1(ins));
+      } else {
+        return base;
+      }
+    }
+    case 31n:
+    {
+      if ((al_truthy(xavFxretHasP(fxm, xavI1(ins))) || al_truthy(xavFxretImm8P(xavI2(ins))))) {
+        return xavFxretSet(base, xavI1(ins));
+      } else {
+        return base;
+      }
+    }
+    case 34n:
+    {
+      const sh = xavI2(ins);
+      if ((al_truthy(xavFxretHasP(fxm, xavI1(ins))) || (al_truthy(fixnump(sh)) && ((sh & 63n) >= 3n)))) {
+        return xavFxretSet(base, xavI1(ins));
+      } else {
+        return base;
+      }
+    }
+    case 56n:
+    {
+      if (al_truthy(xavFxretHasP(fxm, xavI1(ins)))) {
+        return xavFxretSet(base, xavI1(ins));
+      } else {
+        return base;
+      }
+    }
+    case 76n:
+    {
+      if ((al_truthy(xavFxretHasP(fxm, xavI2(ins))) && al_truthy(xavFxretHasP(fxm, xavI3(ins))))) {
+        return xavFxretSet(base, xavI2(ins));
+      } else {
+        return base;
+      }
+    }
+    case 77n:
+    {
+      if ((al_truthy(xavFxretHasP(fxm, xavI2(ins))) || al_truthy(xavFxretImm8P(xavI3(ins))))) {
+        return xavFxretSet(base, xavI1(ins));
+      } else {
+        return base;
+      }
+    }
+    case 14n:
+    {
+      if ((al_truthy(xavFxretHasP(fxm, xavI2(ins))) && al_truthy(xavFxretImm8P(xavI3(ins))))) {
+        return xavFxretSet(base, xavI1(ins));
+      } else {
+        return base;
+      }
+    }
+    case 148n:
+    {
+      const sc = xavI4(ins);
+      if ((al_truthy(xavFxretHasP(fxm, xavI2(ins))) &&
+        al_truthy(xavFxretImm8P(xavI5(ins))) &&
+        al_truthy(fixnump(sc)) &&
+        ((sc >= 3n) || al_truthy(xavFxretHasP(fxm, xavI3(ins)))))) {
+        return xavFxretSet(base, xavI1(ins));
+      } else {
+        return base;
+      }
+    }
+    default:
+    {
+      return base;
+    }
+  }
+}
+
+/** Execute basic block `[i, e)` under candidate fixnum-return set `fxset`: `(values trap-p fxm-out deps)`. */
+// local
+function xavFxretExecBlk(i: bigint, e: bigint, imap: XaiInstVec, fxm: bigint, fxset: XaiStrSet, deps: readonly unknown[]): [boolean, bigint, readonly unknown[]] {
+  if ((i >= e)) {
+    return [null, fxm, deps];
+  } else {
+    const ins = al_at(imap, i);
+    const op = head(ins);
+    if ((op === 9n)) {
+      const tgt = xavI1(ins);
+      if (al_truthy(xavTrapLabelP(tgt))) {
+        return [true, 0n, deps];
+      } else if (al_truthy(xavRtFxRetP(tgt))) {
+        return xavFxretExecBlk(al_wrap((i + 1n)), e, imap, ((fxm & 49160n) | 1n), fxset, deps);
+      } else if ((stringp(tgt) &&
+        (!(al_truthy(xavStrEndsWithP(tgt, "$f64")))) &&
+        (!(al_truthy(xavStrStartsWithP(tgt, "rt_")))) &&
+        fxset.has(xavNormCalleeFn(tgt)))) {
+        const nt = xavNormCalleeFn(tgt);
+        return xavFxretExecBlk(al_wrap((i + 1n)), e, imap, ((fxm & 49160n) | 1n), fxset, cons(nt, deps));
+      } else {
+        return xavFxretExecBlk(al_wrap((i + 1n)), e, imap, (fxm & 49160n), fxset, deps);
+      }
+    } else if ((op === 59n)) {
+      return xavFxretExecBlk(al_wrap((i + 1n)), e, imap, (fxm & 49160n), fxset, deps);
+    } else {
+      return xavFxretExecBlk(al_wrap((i + 1n)), e, imap, xavFxretStepNoncall(ins, fxm), fxset, deps);
+    }
+  }
+}
+
+/** Detect `[(25 r r2)] (13|31 r 7) [(140 cc f) (141 f)] (5|6 "e"|"ne" tgt)` at end of `[s, e)`: `(values zf-blk add-m)`. */
+// local
+function xavFxretGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiStrIntMap, fall: bigint, nb: bigint): [bigint, bigint] {
+  const i0 = al_wrap((e - 1n));
+  if ((i0 <= s)) {
+    return [-1n, 0n];
+  } else {
+    const last = al_at(imap, i0);
+    const lop = head(last);
+    if ((!((lop === 5n) || (lop === 6n)))) {
+      return [-1n, 0n];
+    } else {
+      const cc = xavI1(last);
+      const tgt = xavI2(last);
+      const zfBlk = (al_equal(cc, "e") ? al_map_get_or(l2b, xavLblKey(tgt), -1n) : (al_equal(cc, "ne") ? ((fall < nb) ? fall : -1n) : -1n));
+      if ((zfBlk < 0n)) {
+        return [-1n, 0n];
+      } else {
+        const [k, killM] = xavFxGuardPreJcc(imap, s, i0);
+        if ((k < s)) {
+          return [-1n, 0n];
+        } else {
+          const ins1 = al_at(imap, k);
+          const op1 = head(ins1);
+          const r = ((((op1 === 13n) || (op1 === 31n)) && al_equal(xavI2(ins1), 7n)) ? xavI1(ins1) : -1n);
+          if ((r < 0n)) {
+            return [-1n, 0n];
+          } else {
+            const m0 = xavFxretSet(0n, r);
+            const m1 = (
+              ((k > s) &&
+                al_truthy((() => {
+                  const p = al_at(imap, al_wrap((k - 1n)));
+                  return (al_bool((head(p) === 25n)) && al_equal(xavI1(p), r));
+                })()))
+                ? xavFxretSet(m0, xavI2(al_at(imap, al_wrap((k - 1n)))))
+                : m0
+            );
+            return [zfBlk, (m1 & ((killM ^ 65535n) & 65535n))];
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Join outgoing mask `fm` into block `sb` of `inm`, enqueueing `sb` onto `wl` when its MUST-mask changes. */
+// local
+function xavFxretPush(sb: bigint, fm: bigint, inm: readonly unknown[], wl: XaiIntList): [readonly unknown[], XaiIntList] {
+  const old = al_at(inm, sb);
+  if ((old === null)) {
+    return [mapPut(inm, sb, fm), cons(sb, wl)];
+  } else {
+    const j = (old & fm);
+    if ((j === old)) {
+      return [inm, wl];
+    } else {
+      return [mapPut(inm, sb, j), cons(sb, wl)];
+    }
+  }
+}
+
+/** Enqueue all local jump-table successors `succs` with mask `fm`. */
+// local
+function xavFxretPushAll(succs: XaiIntList, fm: bigint, inm: readonly unknown[], wl: XaiIntList): [readonly unknown[], XaiIntList] {
+  if ((succs === null)) {
+    return [inm, wl];
+  } else {
+    const [inm1, wl1] = xavFxretPush(head(succs), fm, inm, wl);
+    return xavFxretPushAll(tail(succs), fm, inm1, wl1);
+  }
+}
+
+/** Check whether a non-local tail transfer target `tgt` is a trap, proven fx runtime helper, or user fn in `fxset`. */
+// local
+function xavFxretTailOk(tgt: unknown, fxset: XaiStrSet, deps: readonly unknown[]): [boolean, readonly unknown[]] {
+  if ((al_truthy(xavTrapLabelP(tgt)) || al_truthy(xavRtFxRetP(tgt)))) {
+    return [true, deps];
+  } else if ((stringp(tgt) &&
+    (!(al_truthy(xavStrEndsWithP(tgt, "$f64")))) &&
+    (!(al_truthy(xavStrStartsWithP(tgt, "rt_")))) &&
+    fxset.has(xavNormCalleeFn(tgt)))) {
+    return [true, cons(xavNormCalleeFn(tgt), deps)];
+  } else {
+    return [null, deps];
+  }
+}
+
+/** Bounded forward MUST-dataflow worklist proving every reachable return/tail-call of one function returns a fixnum. */
+// local
+function xavFxretWl(wl: XaiIntList, nb: bigint, bmap: XaiBlkVec, imap: XaiInstVec, llist: readonly unknown[], l2b: XaiStrIntMap, fnName: string, hasJt: boolean, jmap: XaiJtblMap, fxset: XaiStrSet, inm: readonly unknown[], deps: readonly unknown[], steps: bigint): [boolean, readonly unknown[]] {
+  if ((wl === null)) {
+    return [true, deps];
+  } else if ((steps <= 0n)) {
+    return [null, null];
+  } else {
+    const b = head(wl);
+    const rem = tail(wl);
+    const rng = al_at(bmap, b);
+    const s = head(rng);
+    const e = tail(rng);
+    const fm0 = al_at(inm, b);
+    if ((s >= e)) {
+      if ((al_wrap((b + 1n)) >= nb)) {
+        return [null, null];
+      } else {
+        const [inm1, wl1] = xavFxretPush(al_wrap((b + 1n)), fm0, inm, rem);
+        return xavFxretWl(wl1, nb, bmap, imap, llist, l2b, fnName, hasJt, jmap, fxset, inm1, deps, al_wrap((steps - 1n)));
+      }
+    } else {
+      const [trapP, fm, deps1] = xavFxretExecBlk(s, e, imap, fm0, fxset, deps);
+      if (al_truthy(trapP)) {
+        return xavFxretWl(rem, nb, bmap, imap, llist, l2b, fnName, hasJt, jmap, fxset, inm, deps1, al_wrap((steps - 1n)));
+      } else {
+        const last = al_at(imap, al_wrap((e - 1n)));
+        const lop = head(last);
+        if ((lop === 21n)) {
+          if (al_truthy(xavFxretHasP(fm, 0n))) {
+            return xavFxretWl(rem, nb, bmap, imap, llist, l2b, fnName, hasJt, jmap, fxset, inm, deps1, al_wrap((steps - 1n)));
+          } else {
+            return [null, null];
+          }
+        } else if (((lop === 7n) || (lop === 8n))) {
+          const tgt = xavI1(last);
+          const tk = xavLblKey(tgt);
+          if (l2b.has(tk)) {
+            const [inm1, wl1] = xavFxretPush((l2b.get(tk) ?? null), fm, inm, rem);
+            return xavFxretWl(wl1, nb, bmap, imap, llist, l2b, fnName, hasJt, jmap, fxset, inm1, deps1, al_wrap((steps - 1n)));
+          } else {
+            const [tok, deps2] = xavFxretTailOk(tgt, fxset, deps1);
+            if (al_truthy(tok)) {
+              return xavFxretWl(rem, nb, bmap, imap, llist, l2b, fnName, hasJt, jmap, fxset, inm, deps2, al_wrap((steps - 1n)));
+            } else {
+              return [null, null];
+            }
+          }
+        } else if (((lop === 5n) || (lop === 6n))) {
+          const tgt = xavI2(last);
+          const tk = xavLblKey(tgt);
+          const fall = al_wrap((b + 1n));
+          if ((fall >= nb)) {
+            return [null, null];
+          } else {
+            const [zfBlk, addM] = xavFxretGuardEdge(imap, s, e, l2b, fall, nb);
+            const fmFall = ((fall === zfBlk) ? (fm | addM) : fm);
+            const [inm1, wl1] = xavFxretPush(fall, fmFall, inm, rem);
+            if (l2b.has(tk)) {
+              const tb = (l2b.get(tk) ?? null);
+              const fmT = ((tb === zfBlk) ? (fm | addM) : fm);
+              const [inm2, wl2] = xavFxretPush(tb, fmT, inm1, wl1);
+              return xavFxretWl(wl2, nb, bmap, imap, llist, l2b, fnName, hasJt, jmap, fxset, inm2, deps1, al_wrap((steps - 1n)));
+            } else {
+              const [tok, deps2] = xavFxretTailOk(tgt, fxset, deps1);
+              if (al_truthy(tok)) {
+                return xavFxretWl(wl1, nb, bmap, imap, llist, l2b, fnName, hasJt, jmap, fxset, inm1, deps2, al_wrap((steps - 1n)));
+              } else {
+                return [null, null];
+              }
+            }
+          }
+        } else if ((lop === 60n)) {
+          const [succs, isJt, jerr, _d] = xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJt, jmap);
+          if ((al_truthy(isJt) && (jerr === null))) {
+            const [inm1, wl1] = xavFxretPushAll(succs, fm, inm, rem);
+            return xavFxretWl(wl1, nb, bmap, imap, llist, l2b, fnName, hasJt, jmap, fxset, inm1, deps1, al_wrap((steps - 1n)));
+          } else {
+            return [null, null];
+          }
+        } else {
+          if ((al_wrap((b + 1n)) >= nb)) {
+            return [null, null];
+          } else {
+            const [inm1, wl1] = xavFxretPush(al_wrap((b + 1n)), fm, inm, rem);
+            return xavFxretWl(wl1, nb, bmap, imap, llist, l2b, fnName, hasJt, jmap, fxset, inm1, deps1, al_wrap((steps - 1n)));
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Seed worklist root blocks `ks` (entry block 0 and all address-taken handler blocks) with conservative mask 0. */
+// local
+function xavFxretSeedRoots(ks: XaiIntList, inm: readonly unknown[]): readonly unknown[] {
+  if ((ks === null)) {
+    return inm;
+  } else {
+    return xavFxretSeedRoots(tail(ks), mapPut(inm, head(ks), 0n));
+  }
+}
+
+/** Verify whether one MIR function entry `fe` always returns a fixnum under `fxset`: `(values ok deps)`. */
+// local
+function xavFxretCheckFn(fe: unknown, icache: ReadonlyMap<unknown, unknown>, fxset: XaiStrSet): [boolean, readonly unknown[]] {
+  const fnName = al_str(nth(0n, fe));
+  const idxRes = (icache.has(fnName) ? (icache.get(fnName) ?? null) : xavIndexFn(nth(4n, fe)));
+  const n = nth(0n, idxRes);
+  const imap = nth(1n, idxRes);
+  const bmap = nth(2n, idxRes);
+  const nb = nth(3n, idxRes);
+  const l2b = nth(4n, idxRes);
+  const llist = nth(5n, idxRes);
+  if (((nb <= 0n) || al_truthy(xavStrEndsWithP(fnName, "$f64")))) {
+    return [null, null];
+  } else {
+    const hasJt = al_bool((xavListLen(fe) === 6n));
+    const jmap = (
+      al_truthy(hasJt)
+        ? (() => {
+          const [jok, _je, jm, _cl] = xavAmirBuildJtblMap(nth(5n, fe), l2b, fnName, new Map(), new Map());
+          if (al_truthy(jok)) {
+            return jm;
+          } else {
+            return new Map();
+          }
+        })()
+        : new Map()
+    );
+    const roots = cons(0n, mapKeys(xavEqAddrBlks(imap, 0n, n, l2b, new Map())));
+    const inm = xavFxretSeedRoots(roots, new Array(al_idx(nb)).fill(null));
+    return xavFxretWl(roots, nb, bmap, imap, llist, l2b, fnName, hasJt, jmap, fxset, inm, null, al_wrap((1000n + al_wrap((64n * nb)))));
+  }
+}
+
+/** Seed the initial greatest-fixed-point candidate set with every non-$f64 user function entry in `fents`. */
+// local
+function xavFxretInitSet(fents: readonly unknown[], acc: XaiStrSet): XaiStrSet {
+  if ((!pairp(fents))) {
+    return acc;
+  } else if ((!pairp(head(fents)))) {
+    return xavFxretInitSet(tail(fents), acc);
+  } else {
+    const nm = al_str(nth(0n, head(fents)));
+    return xavFxretInitSet(tail(fents), (
+      (al_truthy(xavStrEndsWithP(nm, "$f64")) || al_truthy(xavStrStartsWithP(nm, "rt_")))
+        ? acc
+        : mapPut(acc, nm, true)
+    ));
+  }
+}
+
+/** True when every callee recorded in `deps` remains in `fxset`. */
+// local
+function xavFxretDepsOkP(deps: readonly unknown[], fxset: XaiStrSet): boolean {
+  if ((deps === null)) {
+    return true;
+  } else if ((!fxset.has(head(deps)))) {
+    return null;
+  } else {
+    return xavFxretDepsOkP(tail(deps), fxset);
+  }
+}
+
+/** One pruning pass of `fn-fx-ret`, re-checking only functions on pass 1 or whose recorded callee deps shrank. */
+// local
+function xavFxretPass(fents: readonly unknown[], icache: ReadonlyMap<unknown, unknown>, fxset: XaiStrSet, depm: ReadonlyMap<unknown, unknown>, firstP: boolean, chg: boolean): [XaiStrSet, ReadonlyMap<unknown, unknown>, boolean] {
+  if ((!pairp(fents))) {
+    return [fxset, depm, chg];
+  } else {
+    const fe = head(fents);
+    const nm = (pairp(fe) ? al_str(nth(0n, fe)) : "");
+    if (((!pairp(fe)) ||
+      (!fxset.has(nm)) ||
+      ((!al_truthy(firstP)) && al_truthy(xavFxretDepsOkP(al_map_get_or(depm, nm, null), fxset))))) {
+      return xavFxretPass(tail(fents), icache, fxset, depm, firstP, chg);
+    } else {
+      const [ok, deps] = xavFxretCheckFn(fe, icache, fxset);
+      if (al_truthy(ok)) {
+        return xavFxretPass(tail(fents), icache, fxset, mapPut(depm, nm, deps), firstP, chg);
+      } else {
+        return xavFxretPass(tail(fents), icache, mapDel(fxset, nm), mapDel(depm, nm), firstP, true);
+      }
+    }
+  }
+}
+
+/** Iterate greatest-fixed-point `fn-fx-ret` pruning to convergence (fail closed to empty map if unconverged). */
+// local
+function xavFxretFix(fents: readonly unknown[], icache: ReadonlyMap<unknown, unknown>, fxset: XaiStrSet, depm: ReadonlyMap<unknown, unknown>, firstP: boolean, steps: bigint): XaiStrSet {
+  if ((steps <= 0n)) {
+    return new Map();
+  } else {
+    const [fx1, dm1, chg] = xavFxretPass(fents, icache, fxset, depm, firstP, null);
+    if (al_truthy(chg)) {
+      return xavFxretFix(fents, icache, fx1, dm1, null, al_wrap((steps - 1n)));
+    } else {
+      return fx1;
+    }
+  }
+}
+
+/** Compute the sound greatest-fixed-point map of user functions in `fents` proven to always return a tagged fixnum. */
+export function xavAmirComputeFxret(fents: readonly unknown[], icache: ReadonlyMap<unknown, unknown>): XaiStrSet {
+  const s0 = xavFxretInitSet(fents, new Map());
+  if ((al_len(s0) === 0n)) {
+    return s0;
+  } else {
+    return xavFxretFix(fents, icache, s0, new Map(), true, 32n);
   }
 }
 
