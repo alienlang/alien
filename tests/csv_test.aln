@@ -339,7 +339,14 @@
                            "\"1234567\"\"x\"\n" "\"bbbbbbb\"\"\"" "q,\"1234567\"\"89abcdefghij\",r\nz,y\n"
                            "id,\"a\"\"b\",\"0123456\"\"\"\"z\"\n2,ok\n" "a\tb,c\td\n\"x\ty\",z\n"
                            (cat "w" (bytes-byte 195) (bytes-byte 169) "st,\"" (bytes-byte 195) (bytes-byte 169) ",\"\"x\"\n"
-                                (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) ",1\n"))))
+                                (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) ",1\n")
+                           (cat bom "\"lead\",a,b\n1234567,89012345,67890\n\"0123456\",x\n")
+                           "\n\n\na,\n\"\",a\n\"\"\"\",\"\"\"\"\"\"\n\"a\"\"\""
+                           "a\n12\n123\n1234\n12345\n123456\n1234567\n12345678\n"
+                           "\"\",z\n\"1\",z\n\"12\",z\n\"123\",z\n\"1234\",z\n\"12345\",z\n\"123456\",z\n\"1234567\",z\n"
+                           "\"\"\n\"1\"\n\"12\"\n\"123\"\n\"1234\"\n\"12345\"\n\"123456\"\n\"1234567\"\n"
+                           "\"a\nb\",c\n\"1234567\n8\",c\n\"123456\n78\",c\n\"0123456\"\"x\",y\n\"01234567\"\"x\",y\n"
+                           "\"01234567\"\"\"" (cat (bytes-byte 195) (bytes-byte 169) "\"bad,c\n"))))
     (and (let-check-flat tail-cases o)
          (err-has (csv/csv-parse-flat overlong-q) "max-field-bytes")
          (err-has (csv/csv-parse-flat (cat "a" (bytes-byte 31) "b,c\n")) "0x1e/0x1f")
