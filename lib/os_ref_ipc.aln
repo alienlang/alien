@@ -66,18 +66,18 @@
   (def- rev-onto ((acc (list i64)) (xs (list i64))) -> (list i64)
     (if (null acc) xs (rev-onto (cdr acc) (cons (car acc) xs))))
 
-  ;; Inserts n into the ascending list xs (no duplicates), copying only the prefix before n (depth <= frame table).
-  (def- evq-ins ((xs (list i64)) (n i64)) -> (list i64)
-    (cond ((null xs) (list n))
-          ((fx< n (car xs)) (cons n xs))
-          ((fx= n (car xs)) xs)
-          (t (cons (car xs) (evq-ins (cdr xs) n)))))
+  ;; Inserts n into the ascending list xs (no duplicates) in O(1) stack using prefix accumulator acc.
+  (def- evq-ins ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (cond ((null xs) (rev-onto acc (list n)))
+          ((fx< n (car xs)) (rev-onto acc (cons n xs)))
+          ((fx= n (car xs)) (rev-onto acc xs))
+          (t (evq-ins (cdr xs) n (cons (car xs) acc)))))
 
   ;; Records that frame fid became evictable. `evq` holds `(0 n...)`, the ascending numbers of every evictable frame,
   ;; so eviction takes the oldest one without sorting the frame table (a state without `evq` keeps the full scan).
   (def- evq-add ((st (map str any)) (fid str)) -> (map str any)
     (let ((q (get st "evq")))
-      (if (pairp q) (put st "evq" (cons 0 (evq-ins (cdr q) (frame-num fid)))) st)))
+      (if (pairp q) (put st "evq" (cons 0 (evq-ins (cdr q) (frame-num fid) nil))) st)))
 
   ;; Merge sorted evictable ids in one pass instead of repeatedly copying the old queue.
   (def- evq-merge ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
@@ -91,7 +91,7 @@
   (def- evq-add-all ((st (map str any)) (ns (list i64))) -> (map str any)
     (let ((q (get st "evq")))
       (cond ((or (null ns) (not (pairp q))) st)
-            ((null (cdr ns)) (put st "evq" (cons 0 (evq-ins (cdr q) (car ns)))))
+            ((null (cdr ns)) (put st "evq" (cons 0 (evq-ins (cdr q) (car ns) nil))))
             (t (put st "evq" (cons 0 (evq-merge (cdr q) (s/sort-i64s ns) nil)))))))
 
   ;; Evicts the oldest evictable frame from a full table: the head of `evq` when it names one; otherwise (no queue, or
