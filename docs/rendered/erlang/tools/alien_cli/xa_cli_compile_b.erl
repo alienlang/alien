@@ -87,6 +87,7 @@ xac_mc_hashed_opt_keys() ->
     [
         "target",
         "o2",
+        "opt-size",
         "o1-set",
         "shake",
         "no-shake",

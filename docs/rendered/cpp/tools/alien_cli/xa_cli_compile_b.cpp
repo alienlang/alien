@@ -573,6 +573,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   return al_list(
     "target",
     "o2",
+    "opt-size",
     "o1-set",
     "shake",
     "no-shake",

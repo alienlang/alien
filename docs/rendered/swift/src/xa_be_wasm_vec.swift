@@ -1158,7 +1158,8 @@ private func xaBeWasmCapsAllSubtypes(_ m: Any?) -> Any? {
     let __th_12 = xaBeWasmMput("has-map", true, __th_11)
     let __th_13 = xaBeWasmMput("has-vec", true, __th_12)
     let __th_14 = xaBeWasmMput("has-big", true, __th_13)
-    return xaBeWasmMput("has-pid", true, __th_14)
+    let __th_15 = xaBeWasmMput("has-pid", true, __th_14)
+    return xaBeWasmMput("has-ext-bytes", true, __th_15)
 }
 
 /// Update capability flags from an immediate `l.alloc` / `l.alloc.fill` header word.
@@ -1169,6 +1170,8 @@ private func xaBeWasmCapsAllocHdr(_ opH: Any?, _ m: Any?) -> Any? {
         let sub = xaAirVOpArg1(opH) & 248
         if sub == 24 {
             return (m.merging(["uses-heap": true]) { _, new in new }).merging(["uses-syms": true]) { _, new in new }
+        } else if sub == 48 {
+            return (m.merging(["uses-heap": true]) { _, new in new }).merging(["has-big": true]) { _, new in new }
         } else if sub == 56 {
             return (m.merging(["uses-heap": true]) { _, new in new }).merging(["has-f64v": true]) { _, new in new }
         } else if sub == 72 {
@@ -1262,7 +1265,9 @@ private func xaBeWasmCapsRtName(_ nm: Any?, _ m: Any?) -> Any? {
         let m6 = ({
             if ((xaBeWasmStrHasP(nm, "f64_vec")) != nil ||
                 (xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch")) != nil ||
-                (xaBeWasmStrHasP(nm, "ext_bytes_f32_beam_search")) != nil) {
+                (xaBeWasmStrHasP(nm, "ext_bytes_f32_beam_search")) != nil ||
+                nm == "rt_b_f32_vec_dot_batch" ||
+                nm == "rt_b_f32_vec_dot_rows") {
                 return m5.merging(["has-f64v": true]) { _, new in new }
             } else {
                 return m5
@@ -1284,7 +1289,15 @@ private func xaBeWasmCapsRtName(_ nm: Any?, _ m: Any?) -> Any? {
                 return m7
             }
         }())
-        let m9 = (((xaBeWasmStrHasP(nm, "u8_vec")) != nil || nm == "rt_b_bytes_from_tvec") ? m8.merging(["has-u8v": true]) { _, new in new } : m8)
+        let m9 = ({
+            if ((xaBeWasmStrHasP(nm, "u8_vec")) != nil ||
+                nm == "rt_b_bytes_from_tvec" ||
+                nm == "rt_b_fd_pread_u8") {
+                return m8.merging(["has-u8v": true]) { _, new in new }
+            } else {
+                return m8
+            }
+        }())
         let m10 = ((xaBeWasmStrHasP(nm, "slice")) != nil ? m9.merging(["has-slice": true]) { _, new in new } : m9)
         let m10b = ((xaBeWasmStrHasP(nm, "ext_bytes")) != nil ? m10.merging(["has-ext-bytes": true]) { _, new in new } : m10)
         let m11 = ({
@@ -1315,6 +1328,7 @@ private func xaBeWasmCapsRtName(_ nm: Any?, _ m: Any?) -> Any? {
             nm == "rt_u64_to_val" ||
             nm == "rt_w1d_u64_to_val" ||
             nm == "rt_w1d_i64_to_val" ||
+            nm == "rt_w1d_i128_to_val" ||
             (xaBeWasmStrHasP(nm, "rt_b_u64")) != nil ||
             nm == "rt_w1d_raws_at" ||
             nm == "rt_add2" ||
@@ -1322,6 +1336,10 @@ private func xaBeWasmCapsRtName(_ nm: Any?, _ m: Any?) -> Any? {
             nm == "rt_mul2" ||
             nm == "rt_div2" ||
             nm == "rt_mod2" ||
+            nm == "rt_add2_fold" ||
+            nm == "rt_sub2_fold" ||
+            nm == "rt_mul2_fold" ||
+            nm == "rt_neg" ||
             nm == "rt_b_add" ||
             nm == "rt_b_sub" ||
             nm == "rt_b_mul" ||
@@ -1332,6 +1350,10 @@ private func xaBeWasmCapsRtName(_ nm: Any?, _ m: Any?) -> Any? {
             nm == "rt_b_sys_time_ns" ||
             nm == "rt_b_bytes_u64_at" ||
             nm == "rt_b_bytes_i64_at" ||
+            nm == "rt_b_bytes_xxh64" ||
+            nm == "rt_b_i32_vec_sum" ||
+            nm == "rt_b_i32_vec_dot" ||
+            nm == "rt_vref_i64s" ||
             nm == "rt_ext_bytes_u64_at" ||
             nm == "rt_ext_bytes_i64_at" ||
             (xaBeWasmStrHasP(nm, "parse_lisp")) != nil ||
@@ -1339,6 +1361,7 @@ private func xaBeWasmCapsRtName(_ nm: Any?, _ m: Any?) -> Any? {
             nm == "rt_ffi_i64_to_val" ||
             nm == "rt_ffi_u64_to_val" ||
             nm == "rt_ffi_read_i64" ||
+            nm == "rt_ffi_read_u64_be" ||
             (xaBeWasmStrHasP(nm, "i64_vec")) != nil) {
             return m13.merging(["has-big": true]) { _, new in new }
         } else {
@@ -1386,6 +1409,16 @@ private func xaBeWasmCapsScanQval(_ wl: Any?, _ m: Any?) -> Any? {
             return xaBeWasmCapsScanQval(
                 rem,
                 (stringDowncase(String(x)) == "t" ? m : (m.merging(["uses-syms": true]) { _, new in new }).merging(["uses-heap": true]) { _, new in new })
+            )
+        } else if (pairp(x) && x.0 == "__xa_vec_lit") {
+            return xaBeWasmCapsScanQval(
+                (x.1, rem),
+                (m.merging(["has-vec": true]) { _, new in new }).merging(["uses-heap": true]) { _, new in new }
+            )
+        } else if (pairp(x) && x.0 == "__xa_map_lit") {
+            return xaBeWasmCapsScanQval(
+                (x.1, rem),
+                (m.merging(["has-map": true]) { _, new in new }).merging(["uses-heap": true]) { _, new in new }
             )
         } else if pairp(x) {
             return xaBeWasmCapsScanQval((x.0, (x.1, rem)), m.merging(["uses-heap": true]) { _, new in new })
@@ -1544,7 +1577,7 @@ private func xaBeWasmCapsExpParams(_ ps: Any?, _ m: Any?) -> Any? {
                 return (m.merging(["has-f64": true]) { _, new in new }).merging(["uses-heap": true]) { _, new in new }
             } else if (ty == "i64" || ty == "u64" || ty == "int") {
                 return (m.merging(["has-big": true]) { _, new in new }).merging(["uses-heap": true]) { _, new in new }
-            } else if ty == "c-str" {
+            } else if (ty == "c-str" || ty == "c-bytes") {
                 return m.merging(["uses-heap": true]) { _, new in new }
             } else {
                 return m

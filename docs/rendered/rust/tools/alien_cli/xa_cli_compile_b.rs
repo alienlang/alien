@@ -102,6 +102,7 @@ fn xac_mc_hashed_opt_keys() -> XacStrlist {
     vec![
         "target",
         "o2",
+        "opt-size",
         "o1-set",
         "shake",
         "no-shake",

@@ -1932,8 +1932,11 @@ pub fn xac_fast_eligible_p(opts: XacOpts) -> bool {
                                     (
                                         opts.get("verify-ir").is_none() &&
                                         (
-                                            (!(opts.get("fp-contract") == "fast")) &&
-                                            (opts.get("profile").is_none() && opts.get("debug-info").is_none())
+                                            opts.get("opt-size").is_none() &&
+                                            (
+                                                (!(opts.get("fp-contract") == "fast")) &&
+                                                (opts.get("profile").is_none() && opts.get("debug-info").is_none())
+                                            )
                                         )
                                     )
                                 )

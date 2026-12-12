@@ -1701,6 +1701,7 @@ func xacFastEligibleP(_ opts: XacOpts) -> Bool {
         opts["gc-size"] == nil &&
         opts["gc-max-heap"] == nil &&
         opts["verify-ir"] == nil &&
+        opts["opt-size"] == nil &&
         !(opts["fp-contract"] == "fast") &&
         opts["profile"] == nil &&
         opts["debug-info"] == nil)

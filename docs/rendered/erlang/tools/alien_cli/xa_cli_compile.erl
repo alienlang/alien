@@ -2237,6 +2237,7 @@ xac_fast_eligible_p(Opts) ->
         al_null(maps:get("gc-size", Opts, nil)) andalso
         al_null(maps:get("gc-max-heap", Opts, nil)) andalso
         al_null(maps:get("verify-ir", Opts, nil)) andalso
+        al_null(maps:get("opt-size", Opts, nil)) andalso
         (not (maps:get("fp-contract", Opts, nil) =:= "fast")) andalso
         al_null(maps:get("profile", Opts, nil)) andalso
         al_null(maps:get("debug-info", Opts, nil))).

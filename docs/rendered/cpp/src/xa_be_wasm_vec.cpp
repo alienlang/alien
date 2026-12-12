@@ -2081,7 +2081,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   [[maybe_unused]] const auto _x_th_12 = xa_be_wasm_mput("has-map", true, _x_th_11);
   [[maybe_unused]] const auto _x_th_13 = xa_be_wasm_mput("has-vec", true, _x_th_12);
   [[maybe_unused]] const auto _x_th_14 = xa_be_wasm_mput("has-big", true, _x_th_13);
-  return xa_be_wasm_mput("has-pid", true, _x_th_14);
+  [[maybe_unused]] const auto _x_th_15 = xa_be_wasm_mput("has-pid", true, _x_th_14);
+  return xa_be_wasm_mput("has-ext-bytes", true, _x_th_15);
 }
 
 /// Update capability flags from an immediate `l.alloc` / `l.alloc.fill` header word.
@@ -2093,6 +2094,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto sub = (xa_air_v_op_arg1(op_h) & int64_t{248});
     if (sub == int64_t{24}) {
       return al_put(al_put(m, "uses-heap", true), "uses-syms", true);
+    } else if (sub == int64_t{48}) {
+      return al_put(al_put(m, "uses-heap", true), "has-big", true);
     } else if (sub == int64_t{56}) {
       return al_put(al_put(m, "uses-heap", true), "has-f64v", true);
     } else if (sub == int64_t{72}) {
@@ -2201,7 +2204,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto m6 = [&]() -> AlVal {
       if (al_truthy(xa_be_wasm_str_has_p(nm, "f64_vec")) ||
         al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch")) ||
-        al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_beam_search"))) {
+        al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_beam_search")) ||
+        al_equal(nm, "rt_b_f32_vec_dot_batch") ||
+        al_equal(nm, "rt_b_f32_vec_dot_rows")) {
         return al_put(m5, "has-f64v", true);
       } else {
         return m5;
@@ -2223,7 +2228,15 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return m7;
       }
     }();
-    const auto m9 = al_if((al_truthy(xa_be_wasm_str_has_p(nm, "u8_vec")) || al_equal(nm, "rt_b_bytes_from_tvec")), [&]() { return al_put(m8, "has-u8v", true); }, [&]() { return m8; });
+    const auto m9 = [&]() -> AlVal {
+      if (al_truthy(xa_be_wasm_str_has_p(nm, "u8_vec")) ||
+        al_equal(nm, "rt_b_bytes_from_tvec") ||
+        al_equal(nm, "rt_b_fd_pread_u8")) {
+        return al_put(m8, "has-u8v", true);
+      } else {
+        return m8;
+      }
+    }();
     const auto m10 = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "slice")), [&]() { return al_put(m9, "has-slice", true); }, [&]() { return m9; });
     const auto m10b = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes")), [&]() { return al_put(m10, "has-ext-bytes", true); }, [&]() { return m10; });
     const auto m11 = [&]() -> AlVal {
@@ -2254,6 +2267,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_equal(nm, "rt_u64_to_val") ||
       al_equal(nm, "rt_w1d_u64_to_val") ||
       al_equal(nm, "rt_w1d_i64_to_val") ||
+      al_equal(nm, "rt_w1d_i128_to_val") ||
       al_truthy(xa_be_wasm_str_has_p(nm, "rt_b_u64")) ||
       al_equal(nm, "rt_w1d_raws_at") ||
       al_equal(nm, "rt_add2") ||
@@ -2261,6 +2275,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_equal(nm, "rt_mul2") ||
       al_equal(nm, "rt_div2") ||
       al_equal(nm, "rt_mod2") ||
+      al_equal(nm, "rt_add2_fold") ||
+      al_equal(nm, "rt_sub2_fold") ||
+      al_equal(nm, "rt_mul2_fold") ||
+      al_equal(nm, "rt_neg") ||
       al_equal(nm, "rt_b_add") ||
       al_equal(nm, "rt_b_sub") ||
       al_equal(nm, "rt_b_mul") ||
@@ -2271,6 +2289,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_equal(nm, "rt_b_sys_time_ns") ||
       al_equal(nm, "rt_b_bytes_u64_at") ||
       al_equal(nm, "rt_b_bytes_i64_at") ||
+      al_equal(nm, "rt_b_bytes_xxh64") ||
+      al_equal(nm, "rt_b_i32_vec_sum") ||
+      al_equal(nm, "rt_b_i32_vec_dot") ||
+      al_equal(nm, "rt_vref_i64s") ||
       al_equal(nm, "rt_ext_bytes_u64_at") ||
       al_equal(nm, "rt_ext_bytes_i64_at") ||
       al_truthy(xa_be_wasm_str_has_p(nm, "parse_lisp")) ||
@@ -2278,6 +2300,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_equal(nm, "rt_ffi_i64_to_val") ||
       al_equal(nm, "rt_ffi_u64_to_val") ||
       al_equal(nm, "rt_ffi_read_i64") ||
+      al_equal(nm, "rt_ffi_read_u64_be") ||
       al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec"))) {
       return al_put(m13, "has-big", true);
     } else {
@@ -2328,6 +2351,16 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return xa_be_wasm_caps_scan_qval(
         rem,
         al_if(al_equal(al_string_downcase(al_str(x)), "t"), [&]() { return m; }, [&]() { return al_put(al_put(m, "uses-syms", true), "uses-heap", true); })
+      );
+    } else if (al_is_pair(x) && al_eq(al_head(x), al_sym("__xa_vec_lit"))) {
+      return xa_be_wasm_caps_scan_qval(
+        al_cons(al_tail(x), rem),
+        al_put(al_put(m, "has-vec", true), "uses-heap", true)
+      );
+    } else if (al_is_pair(x) && al_eq(al_head(x), al_sym("__xa_map_lit"))) {
+      return xa_be_wasm_caps_scan_qval(
+        al_cons(al_tail(x), rem),
+        al_put(al_put(m, "has-map", true), "uses-heap", true)
       );
     } else if (al_is_pair(x)) {
       return xa_be_wasm_caps_scan_qval(
@@ -2503,7 +2536,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return al_put(al_put(m, "has-f64", true), "uses-heap", true);
       } else if (al_equal(ty, "i64") || al_equal(ty, "u64") || al_equal(ty, "int")) {
         return al_put(al_put(m, "has-big", true), "uses-heap", true);
-      } else if (al_equal(ty, "c-str")) {
+      } else if (al_equal(ty, "c-str") || al_equal(ty, "c-bytes")) {
         return al_put(m, "uses-heap", true);
       } else {
         return m;

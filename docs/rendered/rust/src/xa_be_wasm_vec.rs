@@ -1162,7 +1162,8 @@ fn xa_be_wasm_caps_all_subtypes(m: Val) -> Val {
     let __th_12 = xa_be_wasm_mput("has-map", true, __th_11);
     let __th_13 = xa_be_wasm_mput("has-vec", true, __th_12);
     let __th_14 = xa_be_wasm_mput("has-big", true, __th_13);
-    xa_be_wasm_mput("has-pid", true, __th_14)
+    let __th_15 = xa_be_wasm_mput("has-pid", true, __th_14);
+    xa_be_wasm_mput("has-ext-bytes", true, __th_15)
 }
 
 /// Update capability flags from an immediate `l.alloc` / `l.alloc.fill` header word.
@@ -1174,6 +1175,8 @@ fn xa_be_wasm_caps_alloc_hdr(op_h: Val, m: Val) -> Val {
         let sub = (xa_air_v_op_arg1(op_h) & 248);
         if (sub == 24) {
             map_put(map_put(m, "uses-heap", true), "uses-syms", true)
+        } else if (sub == 48) {
+            map_put(map_put(m, "uses-heap", true), "has-big", true)
         } else if (sub == 56) {
             map_put(map_put(m, "uses-heap", true), "has-f64v", true)
         } else if (sub == 72) {
@@ -1269,7 +1272,9 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
         };
         let m6 = if (al_truthy(&(xa_be_wasm_str_has_p(nm, "f64_vec"))) ||
                 al_truthy(&(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch"))) ||
-                al_truthy(&(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_beam_search")))) {
+                al_truthy(&(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_beam_search"))) ||
+                (nm == "rt_b_f32_vec_dot_batch") ||
+                (nm == "rt_b_f32_vec_dot_rows")) {
             map_put(m5, "has-f64v", true)
         } else {
             m5
@@ -1286,7 +1291,9 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
         } else {
             m7
         };
-        let m9 = if (al_truthy(&(xa_be_wasm_str_has_p(nm, "u8_vec"))) || (nm == "rt_b_bytes_from_tvec")) {
+        let m9 = if (al_truthy(&(xa_be_wasm_str_has_p(nm, "u8_vec"))) ||
+                (nm == "rt_b_bytes_from_tvec") ||
+                (nm == "rt_b_fd_pread_u8")) {
             map_put(m8, "has-u8v", true)
         } else {
             m8
@@ -1333,6 +1340,7 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
             (nm == "rt_u64_to_val") ||
             (nm == "rt_w1d_u64_to_val") ||
             (nm == "rt_w1d_i64_to_val") ||
+            (nm == "rt_w1d_i128_to_val") ||
             al_truthy(&(xa_be_wasm_str_has_p(nm, "rt_b_u64"))) ||
             (nm == "rt_w1d_raws_at") ||
             (nm == "rt_add2") ||
@@ -1340,6 +1348,10 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
             (nm == "rt_mul2") ||
             (nm == "rt_div2") ||
             (nm == "rt_mod2") ||
+            (nm == "rt_add2_fold") ||
+            (nm == "rt_sub2_fold") ||
+            (nm == "rt_mul2_fold") ||
+            (nm == "rt_neg") ||
             (nm == "rt_b_add") ||
             (nm == "rt_b_sub") ||
             (nm == "rt_b_mul") ||
@@ -1350,6 +1362,10 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
             (nm == "rt_b_sys_time_ns") ||
             (nm == "rt_b_bytes_u64_at") ||
             (nm == "rt_b_bytes_i64_at") ||
+            (nm == "rt_b_bytes_xxh64") ||
+            (nm == "rt_b_i32_vec_sum") ||
+            (nm == "rt_b_i32_vec_dot") ||
+            (nm == "rt_vref_i64s") ||
             (nm == "rt_ext_bytes_u64_at") ||
             (nm == "rt_ext_bytes_i64_at") ||
             al_truthy(&(xa_be_wasm_str_has_p(nm, "parse_lisp"))) ||
@@ -1357,6 +1373,7 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
             (nm == "rt_ffi_i64_to_val") ||
             (nm == "rt_ffi_u64_to_val") ||
             (nm == "rt_ffi_read_i64") ||
+            (nm == "rt_ffi_read_u64_be") ||
             al_truthy(&(xa_be_wasm_str_has_p(nm, "i64_vec")))) {
             map_put(m13, "has-big", true)
         } else {
@@ -1410,6 +1427,10 @@ fn xa_be_wasm_caps_scan_qval(wl: Val, m: Val) -> Val {
             } else {
                 map_put(map_put(m, "uses-syms", true), "uses-heap", true)
             })
+        } else if (pairp(x) && al_eq(head(x), sym("__xa_vec_lit"))) {
+            xa_be_wasm_caps_scan_qval(cons(tail(x), rem), map_put(map_put(m, "has-vec", true), "uses-heap", true))
+        } else if (pairp(x) && al_eq(head(x), sym("__xa_map_lit"))) {
+            xa_be_wasm_caps_scan_qval(cons(tail(x), rem), map_put(map_put(m, "has-map", true), "uses-heap", true))
         } else if pairp(x) {
             xa_be_wasm_caps_scan_qval(cons(head(x), cons(tail(x), rem)), map_put(m, "uses-heap", true))
         } else if vecp(x) {
@@ -1540,7 +1561,7 @@ fn xa_be_wasm_caps_exp_params(ps: Val, m: Val) -> Val {
         m
     } else {
         let ty = tail(head(ps)).to_string();
-        let m1 = (if ((ty == "f64") || (ty == "f32")) { map_put(map_put(m, "has-f64", true), "uses-heap", true) } else { (if ((ty == "i64") || (ty == "u64") || (ty == "int")) { map_put(map_put(m, "has-big", true), "uses-heap", true) } else { (if (ty == "c-str") { map_put(m, "uses-heap", true) } else { m }) }) });
+        let m1 = (if ((ty == "f64") || (ty == "f32")) { map_put(map_put(m, "has-f64", true), "uses-heap", true) } else { (if ((ty == "i64") || (ty == "u64") || (ty == "int")) { map_put(map_put(m, "has-big", true), "uses-heap", true) } else { (if ((ty == "c-str") || (ty == "c-bytes")) { map_put(m, "uses-heap", true) } else { m }) }) });
         xa_be_wasm_caps_exp_params(tail(ps), m1)
     }
 }

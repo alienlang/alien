@@ -11737,6 +11737,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       "rt_i64_to_val",
       "rt_u64_to_val",
       "rt_w1d_i64_to_val",
+      "rt_w1d_u64_to_val",
+      "rt_w1d_alloc_big2",
+      "rt_w1d_i128_to_val",
       "rt_big_norm",
       "rt_cstr_to_num"
     ),
@@ -11752,6 +11755,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       "rt_b_f64_vec_mask_filter",
       "rt_b_i32_vec_mask_range",
       "rt_b_sys_fd_read_bytes",
+      "rt_b_fd_pread_u8",
       "rt_ffi_read_bytes"
     ),
     visited
@@ -11803,6 +11807,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       "rt_b_f64_vec_make",
       "rt_b_f64_vec_from_list",
       "rt_w1d_f64_vec_make_slow",
+      "rt_b_f32_vec_dot_batch",
+      "rt_b_f32_vec_dot_rows",
       "rt_b_i64_vec_hash_sum",
       "rt_b_i64_vec_radix_part8",
       "rt_ffi_read_f64_vec",
@@ -11822,8 +11828,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     sexp("rt_b_spawn", "rt_b_self", "rt_b_make_pid"),
     visited
   );
-  const auto c8 = xa_be_wasm_cap_or_rt(
+  const auto c7c = xa_be_wasm_cap_or_rt(
     c7b,
+    "has-ext-bytes",
+    sexp("rt_ext_bytes_from_str", "rt_ext_bytes_slice", "rt_ffi_ext_bytes_wrap"),
+    visited
+  );
+  const auto c8 = xa_be_wasm_cap_or_rt(
+    c7c,
     "uses-syms",
     sexp(
       "rt_intern_buf",
