@@ -67,7 +67,7 @@
        (cond
          ((and (fx< si sn) (fx= (byte st si) (byte pat (fx+ pi 1))))
           (like-loop st (fx+ si 1) sn pat (fx+ pi 2) pn esc star-p star-s))
-         ((fx>= star-p 0)
+         ((and (fx>= star-p 0) (fx< star-s sn))
           (like-loop st (fx+ star-s 1) sn pat star-p pn esc star-p (fx+ star-s 1)))
          (t nil)))
       ((and (fx< pi pn) (fx= (byte pat pi) 37))
