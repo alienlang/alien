@@ -22,6 +22,7 @@
       "parquet_6m": "5/5"
     },
     "checksum_parity_verified": true,
+    "parity_policy": "exact discrete values; finite float sums within 1e-9 rel across engines; T=1 == T=8 bit-exact internal parity",
     "lean4_optimizer_proofs": 150,
     "lean4_proofs_commit": "3d8fc0b80"
   },
@@ -43,7 +44,9 @@
       "chdb": "4.5.1"
     },
     "wins": "5/5",
-    "all_result_bits_and_scan_stats_match": true,
+    "scan_stats_exact_match": true,
+    "t1_t8_result_bits_exact_match": true,
+    "cross_engine_parity": "exact discrete values; finite float sums within 1e-12 relative tolerance",
     "before_ms": {
       "PQ1_FOOTER_META": 0.375,
       "PQ2_PRUNED_5PCT": 2.936,
@@ -107,7 +110,8 @@
       "datafusion": "55.0.0"
     },
     "wins": "22/22",
-    "sha256_parity_22_of_22": true,
+    "internal_t1_t8_sha256_parity_22_of_22": true,
+    "cross_engine_parity": "row-count and checksum parity against DuckDB 2.0.1 (exact discrete; 2-decimal rounded float checksum)",
     "total_ms": 312.04,
     "rivals_total_ms": {
       "duckdb_2_0_1": 785.58,
