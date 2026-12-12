@@ -766,12 +766,13 @@
 ;; (Linear-scan state `st` is now unboxed inside `xa-air-ra-ls-loop-u` using in-place `!map`/`!vec`/`!i64-vec`.)
 
 ;; Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-;; (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
+;; (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
+;; in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
 (def- xa-air-ra-spill-cc-key (iv allow-gc-p)
   (let ((rk (xa-air-ra-rep-kind (vec-ref iv 1))))
     (cond
       ((or (eq rk 'simd) (fx< (vec-len iv) 6)) nil)
-      ((or (vec-ref iv 4) (eq (xa-air-ra-iv-xp iv) 'csp)) nil)
+      ((and allow-gc-p (or (vec-ref iv 4) (eq (xa-air-ra-iv-xp iv) 'csp))) nil)
       (t (cons (xa-air-ra-iv-class iv) (if (and allow-gc-p (eq rk 'val)) 'gc 'raw))))))
 
 ;; Precompute latest spill end per `(cls . bank)` so the first spilled member reserves the slot for the whole class.
@@ -882,7 +883,7 @@
            (bw (xa-air-ra-w-blk-bw blk bid dv))
            (minsts (vec-ref blk 4)))
       (->> wm
-        (xa-air-ra-w-vids (vec-ref blk 3) bw)
+        (xa-air-ra-w-vids (vec-ref blk 3) (if (fx>= bw 100) (fx* bw 4) bw))
         (xa-air-ra-w-insts minsts 0 (vec-len minsts) bw)
         (xa-air-ra-w-ecs (vec-ref blk 6) bw)
         (xa-air-ra-w-blks (cdr ord) blks dv)))))
@@ -942,7 +943,7 @@
       (xa-air-ra-wv-blks (cdr ord) blks dv
         (xa-air-ra-wv-ecs (vec-ref blk 6) bw
           (xa-air-ra-wv-insts minsts 0 (vec-len minsts) bw
-            (xa-air-ra-wv-vids (vec-ref blk 3) bw wm)))))))
+            (xa-air-ra-wv-vids (vec-ref blk 3) (if (fx>= bw 100) (fx* bw 4) bw) wm)))))))
 
 ;; Dense weight-vector length (one past the largest vreg id), or -1 when an id is not a non-negative fixnum or the ids
 ;; are too sparse to index densely (the map-based weights then apply).
@@ -954,14 +955,21 @@
         (xa-air-ra-w-dense-len vregs (fx+ i 1) n (if (fx>= vid hi) (fx+ vid 1) hi))
         -1))))
 
-;; Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction (natural-loop depths,
-;; xa-air-ra-loop-depths): a dense vid-indexed vector when the vreg ids of `vregs` allow it (the normal case), else a map.
+;; Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+(def- xa-air-ra-wv-depri-pwf (vregs (i i64) (n i64) (wm !i64-vec)) -> !i64-vec
+  (if (fx>= i n) wm
+    (let* ((vr (vec-ref vregs i)) (vid (vec-ref vr 0)) (nm (vec-ref vr 1)))
+      (xa-air-ra-wv-depri-pwf vregs (fx+ i 1) n
+        (if (and (stringp nm) (fx>= (len nm) 4) (string-eq-at nm 0 "pwf_")
+                 (numberp vid) (fx>= vid 0) (fx< vid (i64-vec-len wm)))
+          (let ((cur (i64-vec-ref wm vid))) (i64-vec-set wm vid (if (fx> cur 8) (fxshr cur 3) (if (fx> cur 0) 1 0))))
+          wm)))))
+
+;; Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map).
 (def xa-air-ra-compute-weights (order blks vregs)
-  (let ((dv (xa-air-ra-loop-depths order blks))
-        (n (if (vecp vregs) (xa-air-ra-w-dense-len vregs 0 (vec-len vregs) 0) -1)))
-    (if (fx< n 0)
-      (xa-air-ra-w-blks order blks dv (map))
-      (xa-air-ra-wv-blks order blks dv (i64-vec-make n 0)))))
+  (let ((dv (xa-air-ra-loop-depths order blks)) (n (if (vecp vregs) (xa-air-ra-w-dense-len vregs 0 (vec-len vregs) 0) -1)))
+    (if (fx< n 0) (xa-air-ra-w-blks order blks dv (map))
+      (xa-air-ra-wv-depri-pwf vregs 0 (vec-len vregs) (xa-air-ra-wv-blks order blks dv (i64-vec-make n 0))))))
 
 ;; Reads the accumulated spill weight for `vid` from a dense weight vector or map, defaulting to 0 when no weight
 ;; table is active.
