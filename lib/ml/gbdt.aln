@@ -57,7 +57,7 @@
     (base-score f64)
     (loss i64)
     (quant QuantSpec)
-    (trees vec))
+    (trees (vec ObliviousTree)))
 
   ;; ---------------------------------------------------------------------------
   ;; Deterministic LCG PRNG & iterative bottom-up merge sort for quantiles
@@ -357,9 +357,9 @@
     (let ((d (f64+ h l2)))
       (if (f64> d 0.0) (f64* g (f64/ g d)) 0.0)))
 
-  ;; Fast branchless Newton leaf score when h > 0 and |g| <= 1e100 are already guaranteed.
+  ;; Fast Newton leaf score using g * (g / (h + l2)) so moderate g with small h avoids g*g overflow.
   (def- leaf-score-pos ((g f64) (h f64) (l2 f64)) -> f64
-    (f64/ (f64* g g) (f64+ h l2)))
+    (f64* g (f64/ g (f64+ h l2))))
 
   (def- scan-bins-for-leaf ((hg f64-vec) (hh f64-vec) (lg f64) (lh f64) (base-s f64)
                             (gains !f64-vec) (slot-base i64) (nb i64)
@@ -476,15 +476,16 @@
   (def- pow2 ((k i64) (acc i64)) -> i64
     (if (fx<= k 0) acc (pow2 (fx- k 1) (fx* acc 2))))
 
-  ;; Normalize extreme gradient magnitudes (>1e100 or <1e-100) into [-1, 1] using precomputed max mg.
+  ;; Normalize extreme gradient magnitudes (>1e50 or <1e-50) into [-1, 1] using precomputed max mg
+  ;; so g^2 / (h + l2) stays finite even beside very small normalized Hessians.
   (def- normalize-grad ((gv f64-vec) (mg f64) (n i64)) -> vec
-    (if (and (f64> mg 0.0) (or (f64> mg 1e100) (f64< mg 1e-100)))
+    (if (and (f64> mg 0.0) (or (f64> mg 1e50) (f64< mg 1e-50)))
       (vec (scale-f64-div gv (f64-vec-make n 0.0) mg 0 n) mg)
       (vec gv 1.0)))
 
   (def- boost-loop ((qmat i64-vec) (y f64-vec) (w f64-vec) (preds f64-vec)
-                    (trees vec) (t-idx i64) (n-trees i64) (depth i64) (n-final-leaves i64)
-                    (n i64) (d i64) (nb i64) (cfg GbdtCfg) (l2 f64) (min-h f64) (rng i64)) -> vec
+                    (trees (vec ObliviousTree)) (t-idx i64) (n-trees i64) (depth i64) (n-final-leaves i64)
+                    (n i64) (d i64) (nb i64) (cfg GbdtCfg) (l2 f64) (min-h f64) (rng i64)) -> (vec ObliviousTree)
     (if (fx>= t-idx n-trees)
       trees
       (let* ((gh (grad-hess-pass preds y w (gbdtcfg-loss cfg) n))
@@ -598,7 +599,7 @@
              (dv (f64-vec-ref (oblivioustree-leaves tree) lf)))
         (pred-tree-rows qmat tree (f64-vec-set out i (f64+ (f64-vec-ref out i) dv)) n (fx+ i 1)))))
 
-  (def- pred-trees-loop ((qmat i64-vec) (trees vec) (out !f64-vec)
+  (def- pred-trees-loop ((qmat i64-vec) (trees (vec ObliviousTree)) (out !f64-vec)
                          (t-idx i64) (nt i64) (n i64)) -> f64-vec
     (if (fx>= t-idx nt)
       out
@@ -640,7 +641,7 @@
     (base-score f64)
     (loss i64)
     (quant QuantSpec)
-    (trees vec))
+    (trees (vec LeafTree)))
 
   (def- lw-build-node-hist ((qmat i64-vec) (node-id i64-vec) (g f64-vec) (h f64-vec)
                             (hg !f64-vec) (hh !f64-vec) (target-node i64)
@@ -775,8 +776,8 @@
       (copy-i64-prefix src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
 
   (def- lw-boost-loop ((qmat i64-vec) (y f64-vec) (w f64-vec) (preds f64-vec)
-                       (trees vec) (t-idx i64) (n-trees i64) (max-leaves i64) (max-nodes i64)
-                       (n i64) (d i64) (nb i64) (cfg GbdtCfg) (l2 f64) (min-h f64) (rng i64)) -> vec
+                       (trees (vec LeafTree)) (t-idx i64) (n-trees i64) (max-leaves i64) (max-nodes i64)
+                       (n i64) (d i64) (nb i64) (cfg GbdtCfg) (l2 f64) (min-h f64) (rng i64)) -> (vec LeafTree)
     (if (fx>= t-idx n-trees)
       trees
       (let* ((gh (grad-hess-pass preds y w (gbdtcfg-loss cfg) n))
@@ -866,7 +867,7 @@
              (dv (f64-vec-ref (leaftree-val tree) nd)))
         (pred-leaftree-rows qmat tree (f64-vec-set out i (f64+ (f64-vec-ref out i) dv)) n (fx+ i 1)))))
 
-  (def- pred-leaftrees-loop ((qmat i64-vec) (trees vec) (out !f64-vec)
+  (def- pred-leaftrees-loop ((qmat i64-vec) (trees (vec LeafTree)) (out !f64-vec)
                              (t-idx i64) (nt i64) (n i64)) -> f64-vec
     (if (fx>= t-idx nt)
       out

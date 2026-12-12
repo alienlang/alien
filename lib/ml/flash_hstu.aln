@@ -31,12 +31,12 @@
       (car xs)
       (nth-i64 (cdr xs) (fx- idx 1))))
 
-  ;; Computes ceiling division ceil(a / b) for positive b (at least 1 grid block).
+  ;; Computes ceiling division ceil(a / b) for positive b without fixnum addition overflow.
   (def- ceil-div ((a i64) (b i64)) -> i64
     (cond
       ((fx<= b 0) (error "flash_hstu: tile block size must be positive"))
       ((fx<= a 0) 1)
-      (t (fx/ (fx+ a (fx- b 1)) b))))
+      (t (fx+ 1 (fx/ (fx- a 1) b)))))
 
   ;; Computes an odd shared-memory row stride (head-dim + 1 when even) to avoid 32-bank conflicts.
   (def- smem-row-stride ((head-dim i64)) -> i64
