@@ -102,7 +102,16 @@
     (let ((nm (cat "X" (str i))) (pr (cat "X" (str (fx- i 1)))))
       (build-x19-gram (fx+ i 1) (strbuf-push-str! sb (cat nm " <- " pr " " pr "\n"))))))
 
-;; Runs crafted hostile review regressions (c9=H2 find-all node cap, c10=H3 64KB find-all O(N), c11=H4 SCC isolation).
+;; Nests k optional wrappers around e programmatically for O(1)-stack compiler regression.
+(def- nest-p-opt ((e peg/PegExpr) (k i64)) -> peg/PegExpr
+  (if (fx<= k 0) e (nest-p-opt (peg/p-opt e) (fx- k 1))))
+
+;; Nests k ordered choice wrappers around e programmatically for O(1)-stack compiler regression.
+(def- nest-p-choice ((e peg/PegExpr) (k i64)) -> peg/PegExpr
+  (if (fx<= k 0) e (nest-p-choice (peg/p-choice (list e (peg/p-lit "b"))) (fx- k 1))))
+
+;; Runs crafted hostile review regressions (c9=H2 find-all node cap, c10=H3 64KB find-all O(N), c11=H4 SCC isolation,
+;; c12=R661 O(1)-stack bytecode compiler & postfix quantifier depth cap).
 (def- test-crafted-review () -> bool (!io !try)
   (let* ((ok9 (timed-safe-ok?
                 (lambda () -> bool
@@ -132,10 +141,37 @@
                         (match (peg/peg-compile "A <- B 'x' / A 'a' / B\nB <- B 'b' / 'b'\n")
                           ((r/Ok g) (peg/peg-match? g (cat (rep-str "b" 2000) (rep-str "a" 2000))))
                           (_ nil))))
-                 500)))
+                 500))
+         (ok12 (timed-safe-ok?
+                 (lambda () -> bool
+                   (let ((g-opt128 (cat "S <- 'a'" (rep-str "?" 128)))
+                         (g-opt129 (cat "S <- 'a'" (rep-str "?" 129)))
+                         (g-opt5k (cat "S <- 'a'" (rep-str "?" 5000)))
+                         (g-ch120 (cat "S <- " (rep-str "(" 120) "'a'" (rep-str " / 'b')" 120))))
+                     (and (match (peg/peg-compile g-opt128)
+                            ((r/Ok g) (and (peg/peg-match? g "a") (peg/peg-match? g "") (not (peg/peg-match? g "b"))))
+                            (_ nil))
+                          (match (peg/peg-compile g-opt129)
+                            ((r/Err e) (fx>= (string-find e "nesting depth" 0) 0))
+                            (_ nil))
+                          (match (peg/peg-compile g-opt5k)
+                            ((r/Err e) (fx>= (string-find e "nesting depth" 0) 0))
+                            (_ nil))
+                          (match (peg/peg-compile g-ch120)
+                            ((r/Ok g) (and (peg/peg-match? g "a") (peg/peg-match? g "b") (not (peg/peg-match? g "c"))))
+                            (_ nil))
+                          (match (peg/peg-compile-rules (list (peg/p-rule "S" (nest-p-opt (peg/p-lit "a") 255)))
+                                   (peg/default-compile-opts))
+                            ((r/Ok g) (and (peg/peg-match? g "a") (peg/peg-match? g "")))
+                            (_ nil))
+                          (match (peg/peg-compile-rules (list (peg/p-rule "S" (nest-p-choice (peg/p-lit "a") 200)))
+                                   (peg/default-compile-opts))
+                            ((r/Ok g) (and (peg/peg-match? g "a") (peg/peg-match? g "b")))
+                            (_ nil)))))
+                 2000)))
     (print (cat "  crafted review: c9=" (if ok9 "OK" "FAIL")
-      " c10=" (if ok10 "OK" "FAIL") " c11=" (if ok11 "OK" "FAIL")))
-    (and ok9 ok10 ok11)))
+      " c10=" (if ok10 "OK" "FAIL") " c11=" (if ok11 "OK" "FAIL") " c12=" (if ok12 "OK" "FAIL")))
+    (and ok9 ok10 ok11 ok12)))
 
 ;; Runs all crafted hostile grammars, bombs, 10k parens, 100k rules, invalid byte inputs, and review regressions.
 (def- test-crafted-hostile () -> bool (!io !try)
