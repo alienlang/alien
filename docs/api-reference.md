@@ -2192,7 +2192,7 @@ Low-level positional file-descriptor operations and generation-pinned read-only 
 - **`fd-open`:**
   - **Signature:** `(fd-open path flags mode)`
   - **Cap:** `!fs`
-  - **Description:** Open file at `path` with portable flags and mode; returns fd `>= 0` or `-errno`.
+  - **Description:** Open file at `path` with portable flags (`0=RDONLY`, `1=WRONLY`, `2=RDWR`, `4=CREAT`, `8=EXCL`, `16=TRUNC`, `32=APPEND`, `64=NOFOLLOW`, `128=NONBLOCK`, `256=REGONLY` [verifies `S_IFREG` via `fstat`/`AT_EMPTY_PATH` and sets `O_NOCTTY`]; `O_CLOEXEC` always set) and mode; returns fd `>= 0` or `-errno`.
 - **`fd-close`:**
   - **Signature:** `(fd-close fd)`
   - **Cap:** `!fs`
