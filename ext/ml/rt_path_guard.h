@@ -169,14 +169,20 @@ static size_t rt_pg_match_root(const RtState *st, const char *p, char *root, siz
     return best;
 }
 
-/* Leaf names a writer may not create or replace. In our own session directory these are the daemon's socket and
- * upload blobs. Everywhere, any dot-file is refused, which covers every session's ".lock" and our temp files. */
+/* Leaf names a writer may not create or replace. In our own session directory these are the daemon's socket,
+ * shared-memory RPC ring, bulk-IO transfer/arena files, and upload blobs. Everywhere, any dot-file is refused,
+ * which covers every session's ".lock" and our temp files. */
 static bool rt_pg_reserved_leaf(const char *leaf, bool in_session_dir) {
     if (leaf[0] == '.') return true;
     if (!in_session_dir) return false;
-    if (strcmp(leaf, "rt.sock") == 0) return true;
+    if (strcmp(leaf, "rt.sock") == 0 || strcmp(leaf, "rpc.shm") == 0 ||
+        strcmp(leaf, "bulk-in.bin") == 0 || strcmp(leaf, "bulk-out.bin") == 0 ||
+        strcmp(leaf, "bulk-arena-in.bin") == 0 || strcmp(leaf, "bulk-arena-out.bin") == 0) {
+        return true;
+    }
     size_t n = strlen(leaf);
-    return n > 6 && strncmp(leaf, "b_", 2) == 0 && strcmp(leaf + n - 4, ".bin") == 0;
+    if (n > 6 && strncmp(leaf, "b_", 2) == 0 && strcmp(leaf + n - 4, ".bin") == 0) return true;
+    return n > 15 && strncmp(leaf, "bulk-ulbuf-", 11) == 0 && strcmp(leaf + n - 4, ".bin") == 0;
 }
 
 /* Resolves path for reading (for_write=false) or for atomic replacement (for_write=true). On success ref->dirfd is
