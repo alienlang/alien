@@ -10,6 +10,7 @@
           CsvStats csvstats-count csvstats-empty csvstats-sum csvstats-min csvstats-max
           CsvFlat csvflat-data csvflat-data-len csvflat-row-offs csvflat-nrows csvflat-data-str csvflat-row-str
           csv-parse-flat csv-parse-flat-opts
+          csv-flat-col-index csv-flat-stats-col csv-flat-group-count csv-flat-format-finish
           csv-parse csv-parse-opts csv-parse-records csv-parse-records-opts tsv-parse
           csv-format csv-format-opts csv-format-table csv-format-table-opts csv-format-table-finish csv-escape-formula
           csv-col csv-select csv-filter-rows csv-group-count csv-sum-col csv-stats-col csv-infer-schema)
@@ -657,13 +658,24 @@
           (res/Err "csv: flat input contains reserved 0x1e/0x1f delimiter")
           (res/Err msg)))))
 
-  ;; Cold helper to finalize CsvFlat on EOF: freezes !strbuf in place and trims row-offs to exact length nrows + 1.
+  ;; Count US(0x1F) cell terminators in data[i..n) via 8-byte u64 SWAR; only invoked when olen >= 5,000,000.
+  (def- flat-count-us ((data str) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (flat-count-us data (fx+ i 8) n (fx+ acc (i64-popcount (swar8-eq-exact (bytes-u64-at data i) 31)))))
+      ((fx< i n) (flat-count-us data (fx+ i 1) n (if (fx= (byte data i) 31) (fx+ acc 1) acc)))
+      (t acc)))
+
+  ;; Cold helper to finalize CsvFlat on EOF: freezes !strbuf, enforces 5M cell cap when olen >= 5M, and trims row-offs.
   (def- flat-finish ((nrows i64) (olen i64) (offs !i32-vec) (out !strbuf)) -> (res/Result CsvFlat str)
-    (let* (((offs1 !i32-vec) (push-row-off offs nrows olen))
-           (need (fx+ nrows 1))
-           (trimmed (if (fx= (i32-vec-len offs1) need) offs1
-                      (copy-i32-prefix offs1 (i32-vec-make need 0) 0 need))))
-      (res/Ok (make-csvflat (strbuf-to-str out) olen trimmed nrows))))
+    (let ((data (strbuf-to-str out)))
+      (if (and (fx>= olen 5000000) (fx> (flat-count-us data 0 olen 0) 5000000))
+        (res/Err "csv: input exceeds max-cells")
+        (let* (((offs1 !i32-vec) (push-row-off offs nrows olen))
+               (need (fx+ nrows 1))
+               (trimmed (if (fx= (i32-vec-len offs1) need) offs1
+                          (copy-i32-prefix offs1 (i32-vec-make need 0) 0 need))))
+          (res/Ok (make-csvflat data olen trimmed nrows))))))
 
   ;; Cold helper to grow offs when full (capped at max-rows=500000 so nr < len(offs) always proves nr < max-rows).
   (def- flat-std-grow ((s str) (i i64) (lim8 i64) (rsnr i64) (nr i64) (olen i64) (offs !i32-vec) (out !strbuf))
@@ -908,8 +920,7 @@
                ((and (fx= (byte sep 0) 44) (fx= (byte q 0) 34) (not (csvopts-strict-cols o))
                      (csvopts-strip-bom o) (fx< n 16777216)
                      (fx= max-rows 500000) (fx= (csvopts-limit-cols o) 4096)
-                     (fx= (csvopts-limit-field-bytes o) 1048576) (fx<= (fx+ n 1) (csvopts-limit-cells o))
-                     (fx<= (fx+ n 1) 5000000))
+                     (fx= (csvopts-limit-field-bytes o) 1048576) (fx= (csvopts-limit-cells o) 5000000))
                 (let* ((ocap (let ((e (fx+ (fx/ n 40) 64))) (if (fx> e max-rows) max-rows e)))
                        ((offs !i32-vec) (i32-vec-make ocap 0))
                        (dcap (fx+ n (fx+ (fxshr n 4) 64))))
@@ -1634,4 +1645,300 @@
   ;; Return the numeric sum without requiring the caller to unpack the statistics record.
   (def csv-sum-col ((table CsvTable) (name str)) -> (res/Result CsvNumber str)
     (ok-let ((stats (csv-stats-col table name)))
-      (res/Ok (csvstats-sum stats)))))
+      (res/Ok (csvstats-sum stats))))
+
+  ;; Locate the byte range (lo, hi) of column col inside a US-delimited flat row data[pos..end).
+  ;; Returns (-1, -1) if the row has fewer than col+1 columns.
+  (def- flat-cell-span ((data str) (pos i64) (end i64) (col i64)) -> (values i64 i64)
+    (if (fx>= pos end)
+      (values -1 -1)
+      (let ((us (bytes-find-byte-in data pos end 31)))
+        (cond
+          ((fx< us 0) (values -1 -1))
+          ((fx= col 0) (values pos us))
+          (t (flat-cell-span data (fx+ us 1) end (fx- col 1)))))))
+
+  ;; Scan header row 0 of a CsvFlat table for exact column name match without allocating header strings.
+  (def- flat-find-header ((data str) (pos i64) (end i64) (col i64) (name str) (nlen i64)) -> i64
+    (if (fx>= pos end)
+      -1
+      (let ((us (bytes-find-byte-in data pos end 31)))
+        (cond
+          ((fx< us 0) -1)
+          ((and (fx= (fx- us pos) nlen) (string-eq-at data pos name)) col)
+          (t (flat-find-header data (fx+ us 1) end (fx+ col 1) name nlen))))))
+
+  ;; Resolve a column name against header row 0 of a CsvFlat table.
+  (def csv-flat-col-index ((flat CsvFlat) (name str)) -> (res/Result i64 str)
+    (let ((nr (csvflat-nrows flat)))
+      (if (fx<= nr 0)
+        (res/Err "csv: missing header row")
+        (let* ((offs (csvflat-row-offs flat))
+               (lo (i32-vec-ref offs 0))
+               (hi (fx- (i32-vec-ref offs 1) 1))
+               (idx (flat-find-header (csvflat-data flat) lo hi 0 name (string-length name))))
+          (if (fx< idx 0) (res/Err "csv: unknown column") (res/Ok idx))))))
+
+  ;; Parse a small signed fixnum (<= 15 digits) directly from data[lo..hi) with zero string allocation.
+  (def- parse-small-int-span ((data str) (lo i64) (hi i64)) -> (values bool i64)
+    (let* ((b0 (byte data lo))
+           (neg (fx= b0 45))
+           (p (if (or neg (fx= b0 43)) (fx+ lo 1) lo))
+           (nd (fx- hi p)))
+      (if (and (fx> nd 0) (fx<= nd 15))
+        (bind ((mag i64) (end i64)) (scan-digits-acc data p hi 0)
+          (if (fx= end hi) (values t (if neg (fx- 0 mag) mag)) (values nil 0)))
+        (values nil 0))))
+
+  ;; Fallback float stats loop over CsvFlat starting at row r.
+  (def- flat-float-stats ((data str) (offs i32-vec) (col i64) (r i64) (nr i64) (count i64)
+                          (sum f64) (low f64) (high f64) (overflow bool)) -> (res/Result CsvStats str)
+    (if (fx>= r nr)
+      (if overflow (res/Err "csv: floating-point sum overflow")
+        (res/Ok (make-csvstats count (fx- (fx- nr 1) count) (CsvFloat sum)
+                  (res/Some (CsvFloat low)) (res/Some (CsvFloat high)))))
+      (let ((rlo (i32-vec-ref offs r)) (rhi (fx- (i32-vec-ref offs (fx+ r 1)) 1)))
+        (bind (clo chi) (flat-cell-span data rlo rhi col)
+          (cond
+            ((fx< clo 0) (res/Err "csv: inconsistent row width"))
+            ((fx= clo chi) (flat-float-stats data offs col (fx+ r 1) nr count sum low high overflow))
+            (t (bind ((ok bool) (v f64)) (parse-float-cell (sub data clo chi))
+                 (cond
+                   ((not ok) (res/Err "csv: invalid or overflowing numeric cell"))
+                   (overflow (flat-float-stats data offs col (fx+ r 1) nr count sum low high t))
+                   (t (let ((next (f64+ sum v)))
+                        (if (not (finite? next))
+                          (flat-float-stats data offs col (fx+ r 1) nr count sum low high t)
+                          (flat-float-stats data offs col (fx+ r 1) nr (fx+ count 1) next
+                            (if (or (fx= count 0) (f64< v low)) v low)
+                            (if (or (fx= count 0) (f64> v high)) v high) nil))))))))))))
+
+  ;; Fallback widened-limb integer stats over CsvFlat, promoting to float if any decimal/exponent appears.
+  (def- flat-int-stats-wide ((data str) (offs i32-vec) (col i64) (r i64) (nr i64) (count i64)
+                             (hi i64) (lo i64) (low-hi i64) (low-lo i64) (high-hi i64) (high-lo i64))
+    -> (res/Result CsvStats str)
+    (if (fx>= r nr)
+      (if (or (fx< hi -2147483648) (fx> hi 2147483647)) (res/Err "csv: integer sum overflow")
+        (res/Ok (make-csvstats count (fx- (fx- nr 1) count) (CsvInteger (from-words hi lo))
+                  (if (fx= count 0) (res/None) (res/Some (CsvInteger (from-words low-hi low-lo))))
+                  (if (fx= count 0) (res/None) (res/Some (CsvInteger (from-words high-hi high-lo)))))))
+      (let ((rlo (i32-vec-ref offs r)) (rhi (fx- (i32-vec-ref offs (fx+ r 1)) 1)))
+        (bind (clo chi) (flat-cell-span data rlo rhi col)
+          (cond
+            ((fx< clo 0) (res/Err "csv: inconsistent row width"))
+            ((fx= clo chi) (flat-int-stats-wide data offs col (fx+ r 1) nr count hi lo low-hi low-lo high-hi high-lo))
+            (t (let* ((s (sub data clo chi)) (sn (string-length s))
+                      (p (after-sign s 0 sn)) (d (digits-end s p sn)))
+                 (if (and (fx< p d) (fx= d sn))
+                   (bind ((ok bool) (shi i64) (ulo i64)) (parse-int-limbs s p sn (fx= (byte s 0) 45) 0 0)
+                     (if (not ok) (res/Err "csv: invalid or overflowing numeric cell")
+                       (let* ((l (fx+ lo ulo))
+                              (nhi (fx+ (fx+ hi shi) (fxshr l 32)))
+                              (nlo (fxand l 4294967295))
+                              (is-low (or (fx= count 0) (fx< shi low-hi) (and (fx= shi low-hi) (fx< ulo low-lo))))
+                              (is-high (or (fx= count 0) (fx> shi high-hi) (and (fx= shi high-hi) (fx> ulo high-lo)))))
+                         (flat-int-stats-wide data offs col (fx+ r 1) nr (fx+ count 1) nhi nlo
+                           (if is-low shi low-hi) (if is-low ulo low-lo)
+                           (if is-high shi high-hi) (if is-high ulo high-lo)))))
+                   (bind ((fok bool) (fv f64)) (parse-float-cell s)
+                     (if fok
+                       (if (fx= count 0)
+                         (flat-float-stats data offs col (fx+ r 1) nr 1 (f64+ 0.0 fv) fv fv nil)
+                         (flat-float-stats data offs col 1 nr 0 0.0 0.0 0.0 nil))
+                       (res/Err "csv: invalid or overflowing numeric cell")))))))))))
+
+  ;; Zero-alloc unboxed fixnum stats loop over CsvFlat rows 1..nr-1.
+  (def- flat-int-stats-fast ((data str) (offs i32-vec) (col i64) (r i64) (nr i64) (count i64)
+                             (sum i64) (low i64) (high i64)) -> (res/Result CsvStats str)
+    (if (fx>= r nr)
+      (res/Ok (make-csvstats count (fx- (fx- nr 1) count) (CsvInteger (make-csvint sum))
+                (if (fx= count 0) (res/None) (res/Some (CsvInteger (make-csvint low))))
+                (if (fx= count 0) (res/None) (res/Some (CsvInteger (make-csvint high))))))
+      (let ((rlo (i32-vec-ref offs r)) (rhi (fx- (i32-vec-ref offs (fx+ r 1)) 1)))
+        (bind (clo chi) (flat-cell-span data rlo rhi col)
+          (cond
+            ((fx< clo 0) (res/Err "csv: inconsistent row width"))
+            ((fx= clo chi) (flat-int-stats-fast data offs col (fx+ r 1) nr count sum low high))
+            (t (bind (ok v) (parse-small-int-span data clo chi)
+                 (if (and ok (fx>= sum -100000000000000000) (fx<= sum 100000000000000000))
+                   (flat-int-stats-fast data offs col (fx+ r 1) nr (fx+ count 1) (fx+ sum v)
+                     (if (or (fx= count 0) (fx< v low)) v low)
+                     (if (or (fx= count 0) (fx> v high)) v high))
+                   (flat-int-stats-wide data offs col r nr count (fxshr sum 32) (fxand sum 4294967295)
+                     (fxshr low 32) (fxand low 4294967295) (fxshr high 32) (fxand high 4294967295))))))))))
+
+  ;; Compute numeric column statistics directly over a CsvFlat table with zero per-cell string allocation.
+  (def csv-flat-stats-col ((flat CsvFlat) (name str)) -> (res/Result CsvStats str)
+    (ok-let ((col (csv-flat-col-index flat name)))
+      (flat-int-stats-fast (csvflat-data flat) (csvflat-row-offs flat) col 1 (csvflat-nrows flat) 0 0 0 0)))
+
+  ;; Search cached small-cardinality group keys [0..klen) for exact match against data[clo..chi).
+  (def- flat-find-key ((keys (vec str)) (klen i64) (j i64) (data str) (clo i64) (clen i64)) -> i64
+    (if (fx>= j klen) -1
+      (let ((k (vec-ref keys j)))
+        (if (and (fx= (string-length k) clen) (string-eq-at data clo k))
+          j
+          (flat-find-key keys klen (fx+ j 1) data clo clen)))))
+
+  ;; Convert small-cardinality cache (keys[0..klen), cnts[0..klen)) into an affine map.
+  (def- flat-cache-to-map ((keys (vec str)) (cnts i64-vec) (j i64) (klen i64) (acc (!map str i64))) -> (!map str i64)
+    (if (fx>= j klen) acc
+      (flat-cache-to-map keys cnts (fx+ j 1) klen (put acc (vec-ref keys j) (i64-vec-ref cnts j)))))
+
+  ;; High-cardinality fallback group-count loop over CsvFlat using an affine HAMT map.
+  (def- flat-group-map ((data str) (offs i32-vec) (col i64) (r i64) (nr i64) (acc (!map str i64)))
+    -> (res/Result (map str i64) str)
+    (if (fx>= r nr)
+      (let ((done acc)) (res/Ok done))
+      (let ((rlo (i32-vec-ref offs r)) (rhi (fx- (i32-vec-ref offs (fx+ r 1)) 1)))
+        (bind (clo chi) (flat-cell-span data rlo rhi col)
+          (if (fx< clo 0) (res/Err "csv: inconsistent row width")
+            (let* ((k (sub data clo chi)) (prev (get-or acc k 0)))
+              (flat-group-map data offs col (fx+ r 1) nr (put acc k (fx+ prev 1)))))))))
+
+  ;; Zero-alloc small-cardinality (<= 64 distinct keys) group-count loop over CsvFlat, spilling to map if > 64.
+  (def- flat-group-fast ((data str) (offs i32-vec) (col i64) (r i64) (nr i64)
+                         (klen i64) (keys (vec str)) (cnts !i64-vec)) -> (res/Result (map str i64) str)
+    (if (fx>= r nr)
+      (let ((done (flat-cache-to-map keys cnts 0 klen (map)))) (res/Ok done))
+      (let ((rlo (i32-vec-ref offs r)) (rhi (fx- (i32-vec-ref offs (fx+ r 1)) 1)))
+        (bind (clo chi) (flat-cell-span data rlo rhi col)
+          (if (fx< clo 0) (res/Err "csv: inconsistent row width")
+            (let ((hit (flat-find-key keys klen 0 data clo (fx- chi clo))))
+              (cond
+                ((fx>= hit 0)
+                 (flat-group-fast data offs col (fx+ r 1) nr klen keys
+                   (i64-vec-set cnts hit (fx+ (i64-vec-ref cnts hit) 1))))
+                ((fx< klen 64)
+                 (flat-group-fast data offs col (fx+ r 1) nr (fx+ klen 1)
+                   (put keys klen (sub data clo chi)) (i64-vec-set cnts klen 1)))
+                (t (flat-group-map data offs col r nr (flat-cache-to-map keys cnts 0 klen (map)))))))))))
+
+  ;; Compute a string histogram directly over a CsvFlat column with zero per-row allocations on <= 64 distinct values.
+  (def csv-flat-group-count ((flat CsvFlat) (name str)) -> (res/Result (map str i64) str)
+    (ok-let ((col (csv-flat-col-index flat name)))
+      (flat-group-fast (csvflat-data flat) (csvflat-row-offs flat) col 1 (csvflat-nrows flat)
+        0 (vec-make 64 "") (i64-vec-make 64 0))))
+
+  ;; Find the byte offset of the first comma(44), quote(34), LF(10), or CR(13) in data[i..end) via 8-byte SWAR, or -1.
+  (def- flat-find-dirty ((data str) (i i64) (end i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (let ((w (bytes-u64-at data i)))
+         (if (swar8-ge45? w)
+           (flat-find-dirty data (fx+ i 8) end)
+           (let ((h (u64-or (u64-or (swar8-eq-exact w 44) (swar8-eq-exact w 34))
+                            (u64-or (swar8-eq-exact w 10) (swar8-eq-exact w 13)))))
+             (if (u64= h 0) (flat-find-dirty data (fx+ i 8) end) (fx+ i (fxshr (i64-ctz h) 3)))))))
+      ((fx>= i end) -1)
+      (t (let ((b (byte data i)))
+           (if (or (fx= b 44) (fx= b 34) (fx= b 10) (fx= b 13)) i (flat-find-dirty data (fx+ i 1) end))))))
+
+  ;; Find the next US(31) cell terminator in data[i..end) via 8-byte SWAR (returns end if none).
+  (def- flat-find-us ((data str) (i i64) (end i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (let ((h (swar8-eq-exact (bytes-u64-at data i) 31)))
+         (if (u64= h 0) (flat-find-us data (fx+ i 8) end) (fx+ i (fxshr (i64-ctz h) 3)))))
+      ((fx>= i end) end)
+      ((fx= (byte data i) 31) i)
+      (t (flat-find-us data (fx+ i 1) end))))
+
+  ;; Scan backward from p down to lim to find the start of the cell containing p (byte after previous US(31), or lim).
+  (def- flat-cell-start ((data str) (p i64) (lim i64)) -> i64
+    (cond
+      ((fx<= p lim) lim)
+      ((fx= (byte data (fx- p 1)) 31) p)
+      (t (flat-cell-start data (fx- p 1) lim))))
+
+  ;; Emit a quoted span data[i..end) into out using pure inline u64/byte pushes (zero call.rt so caller pwf stays hoisted).
+  (def- write-quoted-u64 ((data str) (i i64) (end i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (let* ((w (bytes-u64-at data i)) (h (swar8-eq-exact w 34)))
+         (if (u64= h 0)
+           (write-quoted-u64 data (fx+ i 8) end (strbuf-push-u64! out w))
+           (let* ((k (fxshr (i64-ctz h) 3))
+                  ((o1 !strbuf) (if (fx= k 0) out (push-u64-k! out w k))))
+             (write-quoted-u64 data (fx+ (fx+ i k) 1) end (strbuf-push-u16! o1 8738))))))
+      ((fx< i end)
+       (let ((b (byte data i)))
+         (write-quoted-u64 data (fx+ i 1) end (if (fx= b 34) (strbuf-push-u16! out 8738) (strbuf-push-byte! out b)))))
+      (t (strbuf-push-byte! out 34))))
+
+  ;; Single-function 8-byte SWAR flat formatter with zero call.rt (100% hoisted strbuf writable proof across all rows).
+  ;; State: st=0 copy clean [pos..c-end), st=1 quote cell [pos..c-end) doubling quotes, st=2 load next row r.
+  (def- flat-fmt-loop ((data str) (offs i32-vec) (r i64) (nr i64)
+                       (st i64) (pos i64) (c-end i64) (r-end i64) (rhi i64) (hit i64) (out !strbuf)) -> str
+    (cond
+      ((fx= st 0)
+       (cond
+         ((fx<= (fx+ pos 8) c-end)
+          (let ((w (bytes-u64-at data pos)))
+            (if (swar8-ge45? w)
+              (flat-fmt-loop data offs r nr 0 (fx+ pos 8) c-end r-end rhi hit (strbuf-push-u64! out w))
+              (let ((m (u64-shr (swar8-eq-exact w 31) 7)))
+                (flat-fmt-loop data offs r nr 0 (fx+ pos 8) c-end r-end rhi hit
+                  (strbuf-push-u64! out (u64-xor w (u64* m 51))))))))
+         ((fx< pos c-end)
+          (let ((b (byte data pos)))
+            (flat-fmt-loop data offs r nr 0 (fx+ pos 1) c-end r-end rhi hit
+              (strbuf-push-byte! out (if (fx= b 31) 44 b)))))
+         ((fx>= hit 0)
+          (let ((us (flat-find-us data hit rhi)))
+            (flat-fmt-loop data offs r nr 1 c-end us r-end rhi us (strbuf-push-byte! out 34))))
+         (t (flat-fmt-loop data offs (fx+ r 1) nr 2 0 0 0 0 -1 (strbuf-push-byte! out 10)))))
+      ((fx= st 1)
+       (cond
+         ((fx<= (fx+ pos 8) c-end)
+          (let* ((w (bytes-u64-at data pos)) (h (swar8-eq-exact w 34)))
+            (if (u64= h 0)
+              (flat-fmt-loop data offs r nr 1 (fx+ pos 8) c-end r-end rhi hit (strbuf-push-u64! out w))
+              (let* ((k (fxshr (i64-ctz h) 3))
+                     ((o1 !strbuf) (if (fx= k 0) out (push-u64-k! out w k))))
+                (flat-fmt-loop data offs r nr 1 (fx+ (fx+ pos k) 1) c-end r-end rhi hit
+                  (strbuf-push-u16! o1 8738))))))
+         ((fx< pos c-end)
+          (let ((b (byte data pos)))
+            (flat-fmt-loop data offs r nr 1 (fx+ pos 1) c-end r-end rhi hit
+              (if (fx= b 34) (strbuf-push-u16! out 8738) (strbuf-push-byte! out b)))))
+         ((fx>= c-end r-end)
+          (flat-fmt-loop data offs (fx+ r 1) nr 2 0 0 0 0 -1 (strbuf-push-u16! out 2594)))
+         (t (let* ((nx (fx+ c-end 1))
+                   ((o1 !strbuf) (strbuf-push-u16! out 11298))
+                   (nhit (flat-find-dirty data nx r-end)))
+              (if (fx< nhit 0)
+                (flat-fmt-loop data offs r nr 0 nx r-end r-end rhi -1 o1)
+                (flat-fmt-loop data offs r nr 0 nx (flat-cell-start data nhit nx) r-end rhi nhit o1))))))
+      ((fx>= r nr) (strbuf-to-str out))
+      (t (let* ((rlo (i32-vec-ref offs r))
+                (nrhi (fx- (i32-vec-ref offs (fx+ r 1)) 1))
+                (nend (if (fx> nrhi rlo) (fx- nrhi 1) rlo))
+                (nhit (flat-find-dirty data rlo nend)))
+           (if (fx< nhit 0)
+             (flat-fmt-loop data offs r nr 0 rlo nend nend nrhi -1 out)
+             (flat-fmt-loop data offs r nr 0 rlo (flat-cell-start data nhit rlo) nend nrhi nhit out))))))
+
+  ;; Serialize a CsvFlat table directly onto an affine strbuf and finalize to a string with zero intermediate rows.
+  (def csv-flat-format-finish ((flat CsvFlat) (opts CsvOpts) (out !strbuf)) -> (res/Result str str)
+    (let ((sep (csvopts-delimiter opts)) (q (csvopts-quote-byte opts)) (nr (csvflat-nrows flat)))
+      (cond
+        ((not (valid-dialect? sep q)) (res/Err "csv: invalid delimiter or quote"))
+        ((fx> nr (csvopts-limit-rows opts)) (res/Err "csv: output exceeds max-rows"))
+        ((fx= nr 0) (res/Ok (strbuf-to-str out)))
+        ((and (fx= (byte sep 0) 44) (fx= (byte q 0) 34) (not (csvopts-quote-all opts))
+              (not (csvopts-escape-formulas opts)) (not (csvopts-crlf opts)))
+         (let ((data (csvflat-data flat)) (offs (csvflat-row-offs flat)))
+           (if (and (fx= (strbuf-len out) 0) (initial-bom? data))
+             (let* ((rlo (i32-vec-ref offs 0)) (rhi (fx- (i32-vec-ref offs 1) 1))
+                    (end (if (fx> rhi rlo) (fx- rhi 1) rlo))
+                    (us (flat-find-us data rlo rhi))
+                    ((o1 !strbuf) (write-quoted-u64 data rlo us (strbuf-push-byte! out 34))))
+               (if (fx>= us end)
+                 (res/Ok (flat-fmt-loop data offs 1 nr 2 0 0 0 0 -1 (strbuf-push-byte! o1 10)))
+                 (let ((nh (flat-find-dirty data (fx+ us 1) end)))
+                   (res/Ok (flat-fmt-loop data offs 0 nr 0 (fx+ us 1)
+                             (if (fx< nh 0) end (flat-cell-start data nh (fx+ us 1)))
+                             end rhi nh (strbuf-push-byte! o1 44))))))
+             (res/Ok (flat-fmt-loop data offs 0 nr 2 0 0 0 0 -1 out)))))
+        (t (res/Err "csv: csv-flat-format-finish supports standard comma/quote LF dialect"))))))
