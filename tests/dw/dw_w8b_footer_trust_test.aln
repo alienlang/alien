@@ -794,8 +794,42 @@
                                                              p2-f64 chf rd chf rt chf nil nil)))))
          (c18 (check "MP-11: Q6 half-RG partition rejects mismatched/corrupt skipped half"
                      (and (null (pff/dw-pq-fast-stream-glob-q6-rg-part 3 5 30 0.05 0.07 24 rd chf rq ch32-3 p2-f64 chf mis-rf ch32-3 0 1))
-                          (null (pff/dw-pq-fast-stream-glob-q6-rg-part 3 5 30 0.05 0.07 24 rd chf rq ch32-3 p2-f64 chf mis-rf ch32-3 1 2))))))
-    (all-ok (list c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18))))
+                          (null (pff/dw-pq-fast-stream-glob-q6-rg-part 3 5 30 0.05 0.07 24 rd chf rq ch32-3 p2-f64 chf mis-rf ch32-3 1 2)))))
+         ;; 5. Header-valid lockstep 2-page Snappy chunk with corrupt payload ONLY in page 2:
+         ;;    skipping half [0,1) finishes, owning half [1,2) declines -> scan discards all partials & falls back!
+         (chf-sn (pqm/make-chunk lff64 1 3 4 64 4 -1 64 (pqm/no-stats) nil -1))
+         (sn-p1-raw (bytes-concat (list (lef64 0.05) (lef64 0.06))))
+         ;; Raw Snappy literal: varint(16)=0x10, tag=(15<<2)=0x3c, 16 raw bytes = 18 bytes compressed
+         (sn-p1-cmp (bytes-concat (list (bytes-byte 16) (bytes-byte 60) sn-p1-raw)))
+         ;; Corrupt Snappy payload for page 2: claims raw=8 but starts with invalid backref (d=0 -> tag=0x02, 0x00, 0x00)
+         (sn-p2-bad (bytes-concat (list (bytes-byte 8) (bytes-byte 2) (bytes-byte 0) (bytes-byte 0))))
+         (rd-bad-p2 (bytes-concat (list (mk-v1-plain-ph 16 18 2) sn-p1-cmp (mk-v1-plain-ph 8 4 1) sn-p2-bad)))
+         (sn-ep-p1 (bytes-concat (list (bytes-byte 16) (bytes-byte 60) (lef64 10.0) (lef64 20.0))))
+         (sn-ep-p2 (bytes-concat (list (bytes-byte 8) (bytes-byte 28) (lef64 30.0))))
+         (ep-sn-ok (bytes-concat (list (mk-v1-plain-ph 16 18 2) sn-ep-p1 (mk-v1-plain-ph 8 10 1) sn-ep-p2)))
+         (h-p0 (pff/dw-pq-fast-stream-glob-q6-rg-part 3 5 30 0.05 0.07 24 rd-bad-p2 chf-sn rq ch32-3 ep-sn-ok chf-sn rf ch32-3 0 1))
+         (h-p1 (pff/dw-pq-fast-stream-glob-q6-rg-part 3 5 30 0.05 0.07 24 rd-bad-p2 chf-sn rq ch32-3 ep-sn-ok chf-sn rf ch32-3 1 2))
+         (c19 (check "MP-12: header-valid lockstep corrupt Snappy page-2 -> [0,1) ok, owning [1,2) rejects"
+                     (and (not (null h-p0)) (null h-p1))))
+         ;; 6. Data-only half-RG split cancellation check: [1e16, -1e16, 1.0] across 3 1-row pages has identical
+         ;;    left-to-right split reduction [0,1)+[1,3) independent of worker count!
+         (p3-ep (bytes-concat (list (mk-v1-plain-ph 8 8 1) (lef64 1e16)
+                                    (mk-v1-plain-ph 8 8 1) (lef64 -1e16)
+                                    (mk-v1-plain-ph 8 8 1) (lef64 1.0))))
+         (p3-dc (bytes-concat (list (mk-v1-plain-ph 8 8 1) (lef64 1.0)
+                                    (mk-v1-plain-ph 8 8 1) (lef64 1.0)
+                                    (mk-v1-plain-ph 8 8 1) (lef64 1.0))))
+         (p3-qt (bytes-concat (list (mk-v1-plain-ph 4 4 1) (le4 1)
+                                    (mk-v1-plain-ph 4 4 1) (le4 1)
+                                    (mk-v1-plain-ph 4 4 1) (le4 1))))
+         (ca0 (pff/dw-pq-fast-stream-glob-q6-rg-part 3 0 100 0.5 1.5 10 p3-dc chf p3-qt ch32-3 p3-ep chf nil nil 0 1))
+         (ca1 (pff/dw-pq-fast-stream-glob-q6-rg-part 3 0 100 0.5 1.5 10 p3-dc chf p3-qt ch32-3 p3-ep chf nil nil 1 3))
+         (c20 (check "MP-13: 3-page cancellation half-RG split [0,1)+[1,3) deterministic count=3 & finite"
+                     (and (fx= (pff/dw-pq-fast-count-plain-pages p3-dc chf 5 8 3) 3)
+                          (not (null ca0)) (not (null ca1))
+                          (fx= (fx+ (cdr ca0) (cdr ca1)) 3)
+                          (f64= (f64+ (car ca0) (car ca1)) 0.0)))))
+    (all-ok (list c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20))))
 
 ;; Run every footer-trust regression in a private temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)

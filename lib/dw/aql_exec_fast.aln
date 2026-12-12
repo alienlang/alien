@@ -30,6 +30,7 @@
     dw-fast-direct1-cs-slice
     dw-fast-match-q6-mul2
     dw-fast-q6-mul2-slice
+    dw-fast-fold-q6-partials
     dw-fast-direct-stripes-cs
     dw-fast-f64-range-m1m-slice
     dw-fast-col-nonnull-p
@@ -823,14 +824,18 @@
     (c2 i64) (qhi i64)
     (ac i64) (bc i64))
 
+  ;; True iff DwType is a 32-bit integer column (DwI32 or DwDate32).
   (def- q6-i32-ty-p ((ty s/DwType)) -> bool (match ty (s/DwI32 t) (s/DwDate32 t) (_ nil)))
 
+  ;; Coerce numeric literal DwVal to f64, or nil for non-numeric values.
   (def- q6-val->f64 ((v s/DwVal)) -> (? f64)
     (match v ((s/DwValF64 x) x) ((s/DwValI64 x) (f64 x)) ((s/DwValI32 x) (f64 x)) (_ nil)))
 
+  ;; Flatten nested PredAnd conjuncts into a flat list of predicates.
   (def- q6-flat-and ((pr p/DwPred) (acc (list p/DwPred))) -> (list p/DwPred)
     (match pr ((p/PredAnd l r) (q6-flat-and l (q6-flat-and r acc))) (_ (cons pr acc))))
 
+  ;; Match Q6 predicate conjuncts (i32 range on c0, f64 [dlo, dhi] on bc, i32 < hi on c2) into Q6Mul2Plan or nil.
   (def- q6-match-ps ((sc s/DwSchema) (ps (list p/DwPred)) (ac i64) (bc i64)
                      (c0 i64) (lo0 i64) (hi0 i64) (dlo f64) (dhi f64) (hdlo bool) (hdhi bool)
                      (c2 i64) (qhi i64)) -> (? Q6Mul2Plan)
@@ -876,6 +881,7 @@
            nil))
         (_ nil))))
 
+  ;; Check that every chunk in `chs[j..nc)` has a non-null i32/f64 column `col`, then resume stripe scan.
   (def- q6-chk-nn ((chs (pvec c/DwChunk)) (col i64) (j i64) (nc i64) (sts (pvec c/DwStripe)) (i i64) (ns i64)) -> bool
     (cond
       ((fx>= j nc) (q6-col-nn-p sts col (fx+ i 1) ns))
@@ -886,6 +892,7 @@
        (q6-chk-nn chs col (fx+ j 1) nc sts i ns))
       (t nil)))
 
+  ;; True iff column `col` is non-null i32/f64 across every chunk of every stripe in `sts[i..ns)`.
   (def- q6-col-nn-p ((sts (pvec c/DwStripe)) (col i64) (i i64) (ns i64)) -> bool
     (if (fx>= i ns) t
       (let* ((chs (c/dwstripe-chunks (pvec-ref sts i))) (nc (pvec-len chs)))
@@ -915,30 +922,49 @@
               (q6-mul2-row v0 vb v2 va lo0 hi0 dlo dhi qhi (fx+ i 1) n acc cnt)))
           (q6-mul2-row v0 vb v2 va lo0 hi0 dlo dhi qhi (fx+ i 1) n acc cnt)))))
 
+  ;; Collect per-chunk `(sum . cnt)` partials over `work[lo-i..hi-i)` (starting each chunk at 0.0 for exact T=1 == T=W parity;
+  ;; returns `nil` on any unexpected chunk layout so the caller falls back cleanly).
   (def- q6-mul2-lp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo-i i64) (hi-i i64) (qp Q6Mul2Plan)
-                    (acc f64) (cnt i64)) -> (res/Result (pair f64 i64) s/DwErr)
-    (if (fx>= lo-i hi-i) (res/Ok (cons acc cnt))
+                    (acc (list (pair f64 i64)))) -> (? (list (pair f64 i64)))
+    (if (fx>= lo-i hi-i) (reverse acc)
       (let* ((ch (car (pvec-ref work lo-i))) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch)))
         (match (pvec-ref cols (q6mul2plan-c0 qp))
-          ((c/ChunkI32 v0 _)
+          ((c/ChunkI32 v0 nil)
            (match (pvec-ref cols (q6mul2plan-bc qp))
-             ((c/ChunkF64 vb _)
+             ((c/ChunkF64 vb nil)
               (match (pvec-ref cols (q6mul2plan-c2 qp))
-                ((c/ChunkI32 v2 _)
+                ((c/ChunkI32 v2 nil)
                  (match (pvec-ref cols (q6mul2plan-ac qp))
-                   ((c/ChunkF64 va _)
-                    (bind ((acc2 f64) (cnt2 i64))
+                   ((c/ChunkF64 va nil)
+                    (bind ((cs f64) (cc i64))
                       (q6-mul2-row v0 vb v2 va (q6mul2plan-lo0 qp) (q6mul2plan-hi0 qp)
-                                   (q6mul2plan-dlo qp) (q6mul2plan-dhi qp) (q6mul2plan-qhi qp) 0 nr acc cnt)
-                      (q6-mul2-lp work (fx+ lo-i 1) hi-i qp acc2 cnt2)))
-                   (_ (res/Ok (cons acc cnt)))))
-                (_ (res/Ok (cons acc cnt)))))
-             (_ (res/Ok (cons acc cnt)))))
-          (_ (res/Ok (cons acc cnt)))))))
+                                   (q6mul2plan-dlo qp) (q6mul2plan-dhi qp) (q6mul2plan-qhi qp) 0 nr 0.0 0)
+                      (q6-mul2-lp work (fx+ lo-i 1) hi-i qp (cons (cons cs cc) acc))))
+                   (_ nil)))
+                (_ nil)))
+             (_ nil)))
+          (_ nil)))))
 
+  ;; Evaluate zero-SelVec Q6 over `work[lo-i..hi-i)`, returning per-chunk `(sum . cnt)` partials in chunk order (or nil).
   (def dw-fast-q6-mul2-slice ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo-i i64) (hi-i i64) (qp Q6Mul2Plan))
-                             -> (res/Result (pair f64 i64) s/DwErr)
-    (q6-mul2-lp work lo-i hi-i qp 0.0 0))
+                             -> (? (list (pair f64 i64)))
+    (q6-mul2-lp work lo-i hi-i qp nil))
+
+  ;; Fold one worker's per-chunk `(sum . cnt)` list left-to-right into `(acc . cnt)`.
+  (def- fold-q6-chunk-list ((ps (list (pair f64 i64))) (acc f64) (cnt i64)) -> (pair f64 i64)
+    (if (null ps) (cons acc cnt)
+      (let ((p0 (car ps)))
+        (if (fx<= (cdr p0) 0)
+          (fold-q6-chunk-list (cdr ps) acc cnt)
+          (fold-q6-chunk-list (cdr ps) (f64+ acc (car p0)) (fx+ cnt (cdr p0)))))))
+
+  ;; Fold worker per-chunk Q6 partial lists left-to-right (100% worker-count-independent T=1 == T=W!), or nil if any declined.
+  (def dw-fast-fold-q6-partials ((wres (list (? (list (pair f64 i64))))) (acc f64) (cnt i64)) -> (? (pair f64 i64))
+    (if (null wres) (cons acc cnt)
+      (let ((ps (car wres)))
+        (if (null ps) nil
+          (let ((pr (fold-q6-chunk-list ps acc cnt)))
+            (dw-fast-fold-q6-partials (cdr wres) (car pr) (cdr pr)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Zero-SelVec Dict-LUT Filter + Count/Group & Identity-Dict Group-By (W8A)

@@ -768,6 +768,7 @@
   (def dw-topn-f64-scan ((us u8-vec) (fv f64-vec) (cv i64-vec) (is-avg bool) (base i64) (desc bool)
                          (sl i64) (end i64) (kcap i64) (ks !i64-vec) (vs !f64-vec) (cur i64)) -> (pair i64-vec i64)
     (cond
+      ((fx<= kcap 0) (cons ks 0))
       ((fx> sl end) (cons ks cur))
       ((fx= (u8-vec-ref us sl) 0)
        (dw-topn-f64-scan us fv cv is-avg base desc (fx+ sl 1) end kcap ks vs cur))
@@ -791,6 +792,7 @@
   (def dw-topn-i64-scan ((us u8-vec) (iv i64-vec) (cv i64-vec) (check-cv bool) (base i64) (desc bool)
                          (sl i64) (end i64) (kcap i64) (ks !i64-vec) (vs !i64-vec) (cur i64)) -> (pair i64-vec i64)
     (cond
+      ((fx<= kcap 0) (cons ks 0))
       ((fx> sl end) (cons ks cur))
       ((fx= (u8-vec-ref us sl) 0)
        (dw-topn-i64-scan us iv cv check-cv base desc (fx+ sl 1) end kcap ks vs cur))
