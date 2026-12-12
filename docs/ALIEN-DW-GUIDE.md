@@ -18,7 +18,7 @@
 - **AlienQL (`AQL`)-only execution (vectorized, parallel, W^X sandboxed UDFs, streaming disk spill, WebAssembly edge & 8x A100 GPU)**:
   - Compile-time typed schemas (`deftable`) and staged macros (`defquery-global-agg`, `defquery-direct-group`) sit beside full homoiconic **AlienQL (`dw.aql`)** (`with` CTEs, `:having`, `:window`, `:distinct`, `union`/`intersect`/`except`, multi-key/semi/anti/left joins).
   - Executes on a fused affine-FBIP vectorized & multi-core `pmap` physical engine (`dw.aql_exec_{vec,agg,fast,ext,semi,cd,fused_join,util,par,par_ext}`), with W^X sandboxed native UDFs (`dw.udf_jit`), interactive/batch CLI/REPL (`tools/dw/alien_dw.aln`), **`42.1 KiB` raw / `16.2 KiB` gz `AlienDW-Lite`** (`--wasm-strip`) + **`1.85 MiB` raw / `565.5 KiB` gz** full `AlienDW-Wasm` + **`103.8 KiB`** AArch64 `--lib` C-ABI.
-  - Streaming disk-spilling external HashAgg & Grace Join (`dw.exec_spill`): processes 8M rows / 3M groups in **850 ms** at **107.7 MB RSS** (while DuckDB OOMs at tight RAM limits).
+  - Streaming disk-spilling external HashAgg & Grace Join (`dw.exec_spill`): processes 8M rows / 3M groups in **850 ms** at **107.7 MB RSS** (while DuckDB 1.4.5 OOMs at `48-128 MB` `memory_limit`).
   - Provides **26 statically verified Alien-S-GPU PTX kernel families**, including columnar decode and dense/jagged preprocessing.
   - Scales OLAP workloads across 1x-8x NVIDIA A100 GPUs: 600M-row SF100, 1B rows in `1.86-8.76 ms`, and 10B-row 480 GB out-of-VRAM streaming.
   - Runs zero-copy 8-GPU VRAM OLAP->Alien-ML SGD and DDP ReLU MLP training directly from GPU columns.
@@ -473,8 +473,8 @@ The four primary 53-query CPU suites (Core 1M `13/13`, TPC-H SF1 Dynamic AQL `22
 <details>
 <summary>Full scale-out, AlienQL, Parquet io_uring, disk spill & GPU benchmark breakdown</summary>
 
-- **Full 22-Query TPC-H SF1 Dynamic AQL (6M rows, T=8, 22/22 `#1`):**
-  - **Workload:** All 22 queries Q1-Q22 dynamically (`bench/dw/bench_w8a_tpch22_aql.aln`: O(1)-RAM fixed data-block zero-SelVec Q6 and 2-way cross-build equality Q5 fast paths, disjoint-stripe Top-K hash agg, fused INNER+ANTI+3-key `COUNT(DISTINCT)`, `DwIdIdx` CASE scan, band-merge Direct1 Top-K, sound side-predicate pushdown)
+- **22-Query TPC-H SF1 Dynamic AQL Suite (6M rows, adapted SF1 schema, T=8, 22/22 `#1`):**
+  - **Workload:** All 22 queries Q1-Q22 dynamically (`bench/dw/bench_w8a_tpch22_aql.aln` matching `bench/dw/bench_w5b_rivals.py`: O(1)-state fixed data-block zero-SelVec Q6 and 2-way cross-build equality Q5 fast paths, disjoint-stripe Top-K hash agg, fused INNER+ANTI+3-key `COUNT(DISTINCT)`, `DwIdIdx` CASE scan, band-merge Direct1 Top-K, sound side-predicate pushdown)
   - **AlienDW (AlienQL):** **`331.1 ms` total** (`Q1=15.19`, `Q2=3.62`, `Q3=14.14`, `Q4=8.15`, `Q5=10.37`, `Q6=3.86`, `Q7=19.10`, `Q8=15.20`, `Q9=36.44`, `Q10=19.72`, `Q11=5.41`, `Q12=12.56`, `Q13=13.87`, `Q14=5.84`, `Q15=6.17`, `Q16=5.65`, `Q17=10.89`, `Q18=24.25`, `Q19=9.66`, `Q20=16.07`, `Q21=67.39`, `Q22=7.53 ms`)
   - **DuckDB 2.0.1 / DataFusion 55.0.0:** `815.7 ms` / `1,201.8 ms` total (full per-query rival timings in [`bench/dw/results.json`](../bench/dw/results.json))
   - **Notes:** **22/22 `#1`** (**1.11x-7.85x** per query), **2.46x faster** than DuckDB 2.0.1 and **3.63x faster** than DataFusion 55.0.0 on total 22-query wall time
@@ -512,8 +512,8 @@ The four primary 53-query CPU suites (Core 1M `13/13`, TPC-H SF1 Dynamic AQL `22
   - **Best Rival (DuckDB / `chdb` / Polars / DataFusion):** `0.25-15.1 ms` (**2.0x-56x** faster)
 - **Streaming Disk-to-Disk Spill (8M rows, 3M groups):**
   - **Workload:** External HashAgg under RAM cap (`128 MB` input)
-  - **AlienDW (AlienQL):** **850.0 ms** at **107.7 MB peak RSS**
-  - **DuckDB 1.4.5:** **OOM** at `48/64/96/128 MB` limits; runs `929.4 ms` at `256 MB` (**1.09x** faster, **2.4x** less RAM)
+  - **AlienDW (AlienQL):** **850.0 ms** at **107.7 MB measured peak RSS**
+  - **DuckDB 1.4.5:** **OOM** at `48/64/96/128 MB` `memory_limit`; runs `929.4 ms` at `256 MB` `memory_limit` (**1.09x** faster, **2.4x** below DuckDB's required `memory_limit`)
 - **Zero-Copy GPU VRAM OLAP->Alien-ML SGD (NVIDIA A100):**
   - **Workload:** 15.3M rows x 4 features pack + 10-epoch CUDA SGD in HBM2e
   - **AlienDW (AlienQL):** **6.88 ms** (`2.99 ms` pack + `3.89 ms` train; MSE `3.66 -> 0.0085`)
@@ -543,7 +543,7 @@ The four primary 53-query CPU suites (Core 1M `13/13`, TPC-H SF1 Dynamic AQL `22
 
 ### Cross-Engine Open-Format Interop & Standalone Tooling
 
-- **Open-format round-trip (`bench/dw/test_w7d_open_interop.py`):** Verified round-trip Parquet, Arrow IPC, and Apache Iceberg v2 read/write value and aggregate parity across **AlienDW (pure AQL)**, **PyArrow 26.0.1**, **DuckDB 2.0.1**, and **ClickHouse (`chdb` 4.5.1)**.
+- **Open-format interop (`bench/dw/test_w7d_open_interop.py`):** Verified bidirectional Parquet and Arrow IPC value/aggregate parity with **PyArrow 26.0.1**, read parity on AlienDW-written Parquet in **DuckDB 2.0.1** and **ClickHouse (`chdb` 4.5.1)**, and AlienDW **Apache Iceberg v2** metadata/snapshot round-trip.
 - **Standalone AQL CLI / REPL (`tools/dw/alien_dw.aln`)**: Batch (`-e`, `-f`) and interactive stdin REPL supporting schema DDL, inserts, Parquet/Arrow/CSV/Iceberg load/save, parallel AlienQL queries, and parameterized `(render-sql :postgres|:duckdb|:sqlite ...)` export.
 - **Zero-Clang AArch64 AOT**: Pure AlienDW (`--target aarch64-linux --strict-types --caps none`) compiles directly to static AArch64 ELF64 binaries and passes all differential regressions under `qemu-aarch64`.
 

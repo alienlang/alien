@@ -906,11 +906,11 @@ It integrates natively with zero-C `io_uring` Parquet pushdown, Arrow/Iceberg v2
 
 - **End-to-end CPU & 8xA100 GPU analytics ([full results](docs/ALIEN-DW-GUIDE.md#scale-out-alienql-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks)):**
   - **53/53 `#1`** across all four matched CPU suites against **DuckDB 2.0.1**, **Polars 2.2.0**, **DataFusion 55.0.0**, **ClickHouse (`chdb` 4.5.1)**, and **SQLite 3.53.1**
-  - Full 22-query TPC-H SF1 Dynamic AQL (`22/22 #1`) in **331.1 ms** (**2.46x** faster than DuckDB 2.0.1 `815.7 ms`, **3.63x** DataFusion 55.0 `1,201.8 ms`, every query **1.11x-7.85x** faster)
+  - 22-query TPC-H SF1 Dynamic AQL suite (`22/22 #1`, adapted SF1 schema) in **331.1 ms** (**2.46x** faster than DuckDB 2.0.1 `815.7 ms`, **3.63x** DataFusion 55.0 `1,201.8 ms`, every query **1.11x-7.85x** faster)
   - ClickBench 1M (`13/13 #1`) in **0.003-1.09 ms** (**4.66 ms** total, **11.6x** faster than DuckDB 2.0.1 `54.3 ms` and up to **22.6x** faster than best rival)
   - Core 1M OLAP (`13/13 #1`): **1.29x-9.45x** faster than the best rival on every query (including **9.45x** faster ASOF join than Polars 2.2.0)
   - Direct-on-disk `io_uring` Parquet 6M pushdown (`5/5 #1`): **0.28 ms** footer meta, **3.58 ms** Q6 on disk (**1.17x** Polars 2.2.0), and **25.81 ms** 6M-row Q1 group-by (**1.12x** DuckDB 2.0.1)
-  - Out-of-core disk-spilling HashAgg in **2.4x** less RAM than DuckDB 1.4.5 without OOM
+  - Out-of-core disk-spilling HashAgg at **107.7 MB** peak RSS (where DuckDB 1.4.5 OOMs at `48-128 MB` `memory_limit` and runs at `256 MB`)
   - **10B-row (480 GB)** 8xA100 GPU analytics in **1.98 s** (**5.06B rows/s**) with zero-copy GPU VRAM handoff into Alien-ML
 - **Verified optimizer & lakehouse:**
   - **150** public (**159** total) [Lean 4 optimizer proofs](bench/verify/dw/DwOptProofs.lean) covering query rewrites, pruning, storage, and GPU slab/CSR safety
