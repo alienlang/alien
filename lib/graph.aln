@@ -1595,7 +1595,7 @@
                (cond
                  ((fx= err 1) (res/Err "graph: edge vertex out of range"))
                  ((fx= err 2) (res/Err "graph: flow capacity must be in 0..2147483647"))
-                 (t (let* ((base (fx+ (fx* 5 ni) 1)) (arcs (fxshl m 1))
+                 (t (let* ((base (fx+ (fx* 5 ni) 3)) (arcs (fxshl m 1))
                            (off (flow32-prefix-off deg (i32-vec-make (fx+ ni 1) 0) 0 ni 0))
                            ((cur !i32-vec) (copy-i32-n off (i32-vec-make ni 0) 0 ni)))
                       (scatter-flow32-packed u v cap 0 m base (make-flow32init ni base si ti off)

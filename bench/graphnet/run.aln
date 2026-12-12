@@ -83,7 +83,7 @@
 (def- arms ((root str) (src str) (dir str) (before str)) -> (list Arm) (!io !fs-ro !exec)
   (let ((alien (need (cat root "/build/alien"))))
     (append (list (alien-arm alien before src dir "alien-before") (alien-arm alien (cat root "/lib") src dir "alien-after"))
-      (compiled "c" "gcc" (cat src "/baseline.c") dir)
+      (compiled "c" (let ((env-cc (sh/getenv-or "ALIEN_CC" ""))) (if (not (equal env-cc "")) env-cc "gcc")) (cat src "/baseline.c") dir)
       (compiled "rust" "rustc" (cat src "/baseline.rs") dir)
       (compiled "go" "go" (cat src "/baseline.go") dir)
       (interpreted "node" (sh/getenv-or "GRAPHNET_NODE" "/usr/bin/node") (list (cat src "/baseline.js")))
