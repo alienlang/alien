@@ -334,7 +334,6 @@
                (cur-sb (ad/heapledger-sync-bytes (en/engine-heap-ledger eng)))
                (sb0 (if (fx< ret-b 0) -1 (fx+ cur-sb (if (fx> live-d 0) live-d 0))))
                (sb-new (if (fx< sb0 0) -1 (cd/add-u60 sb0 ret-b)))
-               (rel-on-pub (if (fx< ret-b 0) 0 (fx+ ret-b (if (fx< live-d 0) (fx- 0 live-d) 0))))
                (sb-cap (sync-heap-max-bytes eng)))
           (if (or (fx< sb-new 0) (and (fx> live-d 0) (fx> sb-new sb-cap)))
             (vv/make-vblkresult vc0 nil nil (res/Err (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
@@ -343,7 +342,9 @@
               ((res/Ok admw-b)
                (let* ((hms (rg/hlc-ms (sy/syncreplica-hlc new-rep)))
                       (eff-pt (if (fx> pt hms) pt hms))
-                      (sb-led (if (fx> sb-new sb-cap) sb-cap sb-new))
+                      (sb-led (if (fx> sb-new sb-cap) cur-sb sb-new))
+                      (target-sb (let ((t0 (fx+ cur-sb live-d))) (if (fx< t0 0) 0 t0)))
+                      (rel-on-pub (if (fx> sb-led target-sb) (fx- sb-led target-sb) 0))
                       (eng-sb (en/eng-with-sync-bytes eng sb-led)))
                  (match (sp/adsm-encode eff-pt admw-b crows (sy/syncreplica-schema-fp new-rep))
                    ((res/Err _) (vv/make-vblkresult vc0 nil nil (res/Err (sc/status-from-eng (en/EngFrameTooLarge)))))
@@ -459,11 +460,12 @@
                     (cur-sb (ad/heapledger-sync-bytes (en/engine-heap-ledger eng)))
                     (sb0 (if (fx< ret-b 0) -1 (fx+ cur-sb (if (fx> live-d 0) live-d 0))))
                     (sb-new (if (fx< sb0 0) -1 (cd/add-u60 sb0 ret-b)))
-                    (rel-on-pub (if (fx< ret-b 0) 0 (fx+ ret-b (if (fx< live-d 0) (fx- 0 live-d) 0))))
                     (sb-cap (sync-heap-max-bytes eng)))
                (if (or (fx< sb-new 0) (and (fx> live-d 0) (fx> sb-new sb-cap)))
                  (cons st-vc (res/Err (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
-                 (let* ((sb-led (if (fx> sb-new sb-cap) sb-cap sb-new))
+                 (let* ((sb-led (if (fx> sb-new sb-cap) cur-sb sb-new))
+                        (target-sb (let ((t0 (fx+ cur-sb live-d))) (if (fx< t0 0) 0 t0)))
+                        (rel-on-pub (if (fx> sb-led target-sb) (fx- sb-led target-sb) 0))
                         (eng-vc (en/eng-with-sync-bytes (en/eng-with-vcache eng (vv/vblkresult-vcache dvr)) sb-led))
                         (admw-r (if (null wops) (res/Ok "") (cd/admw-encode wops))))
                    (match admw-r
@@ -922,9 +924,9 @@
              so
              (let* ((sb (sy/sync-replica-est-bytes sr1))
                     (cap (sync-heap-max-bytes e1))
-                    ;; Clamp legacy/recovered sync-bytes to available headroom so opening a legacy DB never locks
-                    ;; out local writes, deletes, or checkpoints while still bounding subsequent sync growth!
-                    (sb-led (cond ((fx<= sb 0) 0) ((fx> sb cap) cap) (t sb))))
+                    ;; Clamp legacy/recovered sync-bytes (including -1 overflow) to available headroom so opening a
+                    ;; legacy DB never locks out local writes, deletes, or checkpoints while bounding sync growth!
+                    (sb-led (cond ((fx< sb 0) cap) ((fx= sb 0) 0) ((fx> sb cap) cap) (t sb))))
                (if (fx<= sb-led 0)
                  so
                  (ss/make-stepout (ss/core-state-with-eng st1 (en/eng-with-sync-bytes e1 sb-led))
