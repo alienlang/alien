@@ -101,13 +101,20 @@
   (let ((r (sh/exec-cmd (list exe) "")))
     (if (fx= (at r 0) 0) (let ((u (s/trim (at r 1)))) (print u) u) "")))
 
-;; Returns a sanitized single-line version string from an external command (stripping "+..." build metadata).
+;; Strips SemVer/PEP-440 local "+..." build metadata without truncating "++" compiler names.
+(def- strip-plus-at ((l str) (pos i64)) -> str
+  (let ((p (string-find l "+" pos)))
+    (cond ((fx< p 0) l)
+          ((and (fx< (fx+ p 1) (len l)) (fx= (byte l (fx+ p 1)) 43)) (strip-plus-at l (fx+ p 2)))
+          (t (s/trim (sub l 0 p))))))
+
+;; Returns a sanitized single-line version string from an external command (safe on empty output and "++").
 (def- probe-ver ((argv (list str))) -> str !exec
   (let* ((r (sh/exec-cmd argv ""))
          (raw (if (fx> (len (s/trim (at r 1))) 0) (at r 1) (at r 2)))
-         (l (s/trim (car (s/split-lines raw))))
-         (p (string-find l "+" 0)))
-    (if (fx< p 0) l (sub l 0 p))))
+         (xs (s/split-lines raw))
+         (l (if (null xs) "" (s/trim (car xs)))))
+    (strip-plus-at l 0)))
 
 ;; A CPU-only, stdlib-only Go baseline is compiled once outside all measured samples.
 (def- go-arm ((dir str) (in str) (out str)) -> (list Arm) (!io !fs-ro !exec)

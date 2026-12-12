@@ -97,10 +97,17 @@
 (def- cli-args ((xs (list str))) -> (list str)
   (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (cli-args (cdr xs)))))
 
+;; Strips SemVer/PEP-440 local "+..." build metadata without truncating "++" compiler names.
+(def- strip-plus-at ((l str) (pos i64)) -> str
+  (let ((p (string-find l "+" pos)))
+    (cond ((fx< p 0) l)
+          ((and (fx< (fx+ p 1) (len l)) (fx= (byte l (fx+ p 1)) 43)) (strip-plus-at l (fx+ p 2)))
+          (t (s/trim (sub l 0 p))))))
+
 ;; Strips SemVer/PEP-440 local "+..." build metadata and newlines from a live tool version string.
 (def- clean-ver ((raw str)) -> str
-  (let* ((l (s/trim (car (s/split-lines raw)))) (p (string-find l "+" 0)))
-    (if (fx< p 0) l (sub l 0 p))))
+  (let* ((xs (s/split-lines raw)) (l (if (null xs) "" (s/trim (car xs)))))
+    (strip-plus-at l 0)))
 
 ;; Probes a single tool's sanitized first version line, returning "unavailable" when absent.
 (def- tool-ver ((bin str) (flag str)) -> str !exec
