@@ -34,12 +34,12 @@
            (p (cdr it))
            (st (xal-stat-quiet p)))
       (if (not (xal-reg-stat-p st))
-        (vec 'err (cat "Source file not found or not a regular file: " p))
+        (vec 'err idx (cat "Source file not found or not a regular file: " p))
         (let* ((sz (car st))
                (mt (cadr st))
                (src (xal-read-input p)))
           (if (null src)
-            (vec 'err (cat "Cannot read source file: " p))
+            (vec 'err idx (cat "Cannot read source file: " p))
             (xal-hash-batch-loop (cdr items) (cons (vec idx p sz mt (xal-hash16 src)) acc))))))))
 
 ;; Actor worker entrypoint that hashes a batch of source files and replies to the coordinator.
@@ -76,16 +76,19 @@
     (let ((e (car ents)))
       (xal-insert-hash-batch (cdr ents) (put hmap (at e 0) e)))))
 
-;; Collect results from all spawned hashing workers, preserving the first I/O error if any.
-(def xal-recv-hash-batches ((rem i64) (hmap xal-IdxVecMap) first-err) !actors
+;; Collect results from all spawned hashing workers, preserving the lowest-index I/O error if any.
+(def xal-recv-hash-batches ((rem i64) (hmap xal-IdxVecMap) (best-idx i64) first-err) !actors
   (if (fx<= rem 0)
     (values hmap first-err)
     (let ((res (recv-match
-                 ((vec 'err msg) (cons nil msg))
-                 ((vec 'ok items) (cons t items)))))
-      (if (car res)
-        (xal-recv-hash-batches (fx- rem 1) (xal-insert-hash-batch (cdr res) hmap) first-err)
-        (xal-recv-hash-batches (fx- rem 1) hmap (or first-err (cdr res)))))))
+                 ((vec 'err idx msg) (vec nil idx msg))
+                 ((vec 'ok items) (vec t -1 items)))))
+      (if (at res 0)
+        (xal-recv-hash-batches (fx- rem 1) (xal-insert-hash-batch (at res 2) hmap) best-idx first-err)
+        (let ((eidx (at res 1)))
+          (if (or (fx< best-idx 0) (fx< eidx best-idx))
+            (xal-recv-hash-batches (fx- rem 1) hmap eidx (at res 2))
+            (xal-recv-hash-batches (fx- rem 1) hmap best-idx first-err)))))))
 
 ;; Reconstruct the manifest-ordered fstats list from the index-keyed hash result map.
 (def xal-collect-ordered-fstats ((hmap xal-IdxVecMap) (i i64) (n i64) (acc xal-VecList)) -> xal-VecList
@@ -156,7 +159,7 @@
            (let* ((nw (xal-min2 workers n))
                   (bvec (xal-split-batches-loop paths 0 nw (xal-make-nil-vec-loop nw nil))))
              (xal-spawn-hash-batches bvec 0 nw (self))
-             (bind (hmap err) (xal-recv-hash-batches nw (map) nil)
+             (bind (hmap err) (xal-recv-hash-batches nw (map) -1 nil)
                (if err
                  (values nil nil err)
                  (values (xal-collect-ordered-fstats hmap 0 n nil) nil nil)))))))
@@ -164,7 +167,7 @@
        (let* ((nw (xal-min2 workers n))
               (bvec (xal-split-batches-loop paths 0 nw (xal-make-nil-vec-loop nw nil))))
          (xal-spawn-hash-batches bvec 0 nw (self))
-         (bind (hmap err) (xal-recv-hash-batches nw (map) nil)
+         (bind (hmap err) (xal-recv-hash-batches nw (map) -1 nil)
            (if err
              (values nil nil err)
              (values (xal-collect-ordered-fstats hmap 0 n nil) nil nil))))))))
@@ -633,39 +636,79 @@
         (xal-cleanup-job-tmps job ts)
         (at tr 1)))))
 
-;; Actor worker loop executing compile/iface/mexp jobs under xa-try and reporting ok/err until nil shutdown.
+;; Tag each compile job with its manifest-order index and size for LPT scheduling with deterministic error reporting.
+(def xal-tag-comp-jobs ((jobs xal-VecList) (idx i64) (acc xal-VecList)) -> xal-VecList
+  (if (null jobs)
+    (reverse acc)
+    (let ((j (car jobs)))
+      (xal-tag-comp-jobs (cdr jobs) (fx+ idx 1) (cons (vec idx j (at j 6)) acc)))))
+
+;; Extract the lowest-index queued job strictly before `limit`, dropping all queued jobs at or after `limit`.
+(def xal-comp-take-earliest ((xs xal-VecList) (limit i64) best (rest-rev xal-VecList)) -> (pair (? vec) xal-VecList)
+  (if (null xs)
+    (cons best (reverse rest-rev))
+    (let* ((it (car xs))
+           (idx (at it 0)))
+      (cond
+        ((fx>= idx limit)
+         (xal-comp-take-earliest (cdr xs) limit best rest-rev))
+        ((or (null best) (fx< idx (at best 0)))
+         (xal-comp-take-earliest (cdr xs) limit it (if (null best) rest-rev (cons best rest-rev))))
+        (t
+         (xal-comp-take-earliest (cdr xs) limit best (cons it rest-rev)))))))
+
+;; Actor worker loop executing indexed compile/iface/mexp jobs under xa-try and reporting ok/err with job index until nil shutdown.
 (def xal-comp-worker-loop ((parent pid)) (!io !fs !exec !actors !try)
   (let ((cont (recv-match
                 (nil nil)
-                (job (let* ((ts (str (sys-time-ns)))
-                            (tr (xa-try (lambda () (xal-exec-compile-job-nt job ts))))
-                            (err (if (eq (at tr 0) 'ok)
-                                   (at tr 1)
-                                   (progn
-                                     (xal-cleanup-job-tmps job ts)
-                                     (at tr 1)))))
-                       (if err
-                         (send parent (vec 'err (self) err))
-                         (send parent (vec 'ok (self) nil)))
-                       t)))))
+                (item (let* ((idx (at item 0))
+                             (job (at item 1))
+                             (ts (str (sys-time-ns)))
+                             (tr (xa-try (lambda () (xal-exec-compile-job-nt job ts))))
+                             (err (if (eq (at tr 0) 'ok)
+                                    (at tr 1)
+                                    (progn
+                                      (xal-cleanup-job-tmps job ts)
+                                      (at tr 1)))))
+                        (if err
+                          (send parent (vec 'err (self) idx err))
+                          (send parent (vec 'ok (self) idx)))
+                        t)))))
     (if cont (xal-comp-worker-loop parent) nil)))
 
-;; Coordinator loop feeding compile jobs to workers and stopping dispatch on the first error while draining in-flight jobs.
-(def xal-comp-pool-loop ((rem-jobs xal-VecList) (pending i64) first-err) !actors
+;; Coordinator loop feeding indexed compile jobs to workers and reporting the lowest-index failing job deterministically.
+(def xal-comp-pool-loop ((rem-jobs xal-VecList) (pending i64) (best-idx i64) best-err) !actors
   (if (fx<= pending 0)
-    first-err
+    best-err
     (let* ((msg (recv-match
-                  ((vec 'err wpid err) (cons wpid err))
-                  ((vec 'ok wpid _ok) (cons wpid nil))))
-           (wpid (car msg))
-           (nerr (if (and (cdr msg) (null first-err)) (cdr msg) first-err)))
-      (if (or (null rem-jobs) nerr)
-        (progn
-          (send wpid nil)
-          (xal-comp-pool-loop rem-jobs (fx- pending 1) nerr))
-        (progn
-          (send wpid (car rem-jobs))
-          (xal-comp-pool-loop (cdr rem-jobs) pending nerr))))))
+                  ((vec 'err wpid idx err) (vec wpid idx err))
+                  ((vec 'ok wpid idx) (vec wpid idx nil))))
+           (wpid (at msg 0))
+           (idx (at msg 1))
+           (err (at msg 2))
+           (better (and (not (null err)) (or (fx< best-idx 0) (fx< idx best-idx))))
+           (nbest-idx (if better idx best-idx))
+           (nbest-err (if better err best-err)))
+      (cond
+        ((or (null rem-jobs) (fx= nbest-idx 0))
+         (progn
+           (send wpid nil)
+           (xal-comp-pool-loop nil (fx- pending 1) nbest-idx nbest-err)))
+        ((fx< nbest-idx 0)
+         (progn
+           (send wpid (car rem-jobs))
+           (xal-comp-pool-loop (cdr rem-jobs) pending nbest-idx nbest-err)))
+        (t
+         (let* ((pick (xal-comp-take-earliest rem-jobs nbest-idx nil nil))
+                (nxt (car pick))
+                (nrem (cdr pick)))
+           (if (null nxt)
+             (progn
+               (send wpid nil)
+               (xal-comp-pool-loop nil (fx- pending 1) nbest-idx nbest-err))
+             (progn
+               (send wpid nxt)
+               (xal-comp-pool-loop nrem pending nbest-idx nbest-err)))))))))
 
 ;; Execute compile jobs sequentially, stopping on the first error.
 (def xal-run-compile-seq ((jobs xal-VecList)) (!io !fs !exec !try)
@@ -680,17 +723,17 @@
     acc
     (xal-spawn-comp-workers parent (fx- n 1) (cons (spawn xal-comp-worker-loop (list parent)) acc))))
 
-;; Run compile jobs sequentially or across an LPT-sorted multicore actor pool.
+;; Run compile jobs sequentially or across an LPT-sorted multicore actor pool, reporting the lowest-index error deterministically.
 (def xal-run-compile-jobs ((jobs xal-VecList) (workers i64)) (!io !fs !exec !actors !try)
   (cond
     ((null jobs) nil)
     ((or (fx<= workers 1) (null (cdr jobs))) (xal-run-compile-seq jobs))
     (t
-     (let* ((sorted (xal-sort-vdesc jobs 6))
+     (let* ((sorted (xal-sort-vdesc (xal-tag-comp-jobs jobs 0 nil) 2))
             (nw (xal-min2 workers (xal-list-len sorted)))
             (pids (xal-spawn-comp-workers (self) nw nil)))
        (bind (rem pend) (xal-dispatch-init pids sorted 0)
-         (xal-comp-pool-loop rem pend nil))))))
+         (xal-comp-pool-loop rem pend -1 nil))))))
 
 ;;; 8c. Fast Zero-Copy Direct XAO2 Loading (O(1) per file, zero actor msg copy overhead!)
 ;; Decode cached objects in manifest order, reusing authenticated bytes from a plan-hit list or an incremental path->bytes map.
