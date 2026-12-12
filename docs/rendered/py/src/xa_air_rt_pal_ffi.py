@@ -280,22 +280,80 @@ def xa_air_rt_pal_ffi_strings_and_cleanup():
                 sym("let"),
                 [[sym("n"), sym("i64"), 0], [sym("found"), sym("i64"), 0]],
                 [
-                    sym("while"),
-                    [sym("<"), sym("n"), 16777216],
+                    sym("impl"),
                     [
-                        sym("if"),
+                        sym("wasm32"),
                         [
-                            sym("=="),
+                            sym("let"),
+                            [[sym("top"), sym("i64"), [sym("shl"), [sym("call"), "rt_wasm_memory_size"], 16]]],
                             [
-                                sym("zext"),
-                                sym("i64"),
-                                [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("p"), sym("n")]], 0]
+                                sym("if"),
+                                [sym("u>="), sym("p"), sym("top")],
+                                [
+                                    sym("progn"),
+                                    [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+                                    [sym("ret"), [None]]
+                                ]
                             ],
-                            0
-                        ],
-                        [sym("progn"), [sym("set!"), sym("found"), 1], [sym("break")]]
+                            [
+                                sym("while"),
+                                [sym("<"), sym("n"), 16777216],
+                                [
+                                    sym("if"),
+                                    [sym("u>="), sym("n"), [sym("-"), sym("top"), sym("p")]],
+                                    [
+                                        sym("progn"),
+                                        [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+                                        [sym("ret"), [None]]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("=="),
+                                        [
+                                            sym("zext"),
+                                            sym("i64"),
+                                            [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("p"), sym("n")]], 0]
+                                        ],
+                                        0
+                                    ],
+                                    [sym("progn"), [sym("set!"), sym("found"), 1], [sym("break")]]
+                                ],
+                                [sym("set!"), sym("n"), [sym("+"), sym("n"), 1]]
+                            ]
+                        ]
                     ],
-                    [sym("set!"), sym("n"), [sym("+"), sym("n"), 1]]
+                    [
+                        sym("portable"),
+                        [
+                            sym("while"),
+                            [sym("<"), sym("n"), 16777216],
+                            [
+                                sym("if"),
+                                [sym("u<"), [sym("+"), sym("p"), sym("n")], sym("p")],
+                                [
+                                    sym("progn"),
+                                    [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_ptr_ovf"]],
+                                    [sym("ret"), [None]]
+                                ]
+                            ],
+                            [
+                                sym("if"),
+                                [
+                                    sym("=="),
+                                    [
+                                        sym("zext"),
+                                        sym("i64"),
+                                        [sym("load"), sym("i8"), [sym("i64->ptr"), [sym("+"), sym("p"), sym("n")]], 0]
+                                    ],
+                                    0
+                                ],
+                                [sym("progn"), [sym("set!"), sym("found"), 1], [sym("break")]]
+                            ],
+                            [sym("set!"), sym("n"), [sym("+"), sym("n"), 1]]
+                        ]
+                    ]
                 ],
                 [
                     sym("if"),
@@ -352,6 +410,7 @@ def xa_air_rt_pal_ffi_strings_and_cleanup():
                     [sym("ret"), [None]]
                 ]
             ],
+            [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
             [
                 sym("let*"),
                 [
@@ -1768,6 +1827,7 @@ def xa_air_rt_pal_ffi_wide_scalars():
                         [sym("ret"), [None]]
                     ]
                 ],
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("addr"), 8],
                 [
                     sym("let"),
                     [[sym("x"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("addr")], 0]]],
@@ -1847,6 +1907,7 @@ def xa_air_rt_pal_ffi_wide_scalars():
                         [sym("ret"), [None]]
                     ]
                 ],
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("addr"), 8],
                 [
                     sym("let"),
                     [[sym("x"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("v")]]],
@@ -1920,6 +1981,7 @@ def xa_air_rt_pal_ffi_wide_scalars():
                         [sym("ret"), [None]]
                     ]
                 ],
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("addr"), 8],
                 [
                     sym("let"),
                     [[sym("x"), sym("f64"), [sym("load"), sym("f64"), [sym("i64->ptr"), sym("addr")], 0]]],
@@ -1993,6 +2055,7 @@ def xa_air_rt_pal_ffi_wide_scalars():
                         [sym("ret"), [None]]
                     ]
                 ],
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("addr"), 8],
                 [
                     sym("let"),
                     [[sym("x"), sym("f64"), [sym("call"), "rt_f64_unbox", sym("v")]]],
@@ -4593,6 +4656,8 @@ def xa_air_rt_pal_ffi_dot_and_allocation():
                         [sym("ret"), [sym("f"), 0.0]]
                     ]
                 ],
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("a"), [sym("shl"), sym("n"), 3]],
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("b"), [sym("shl"), sym("n"), 3]],
                 [
                     sym("if"),
                     [
@@ -4762,6 +4827,8 @@ def xa_air_rt_pal_ffi_dot_and_allocation():
                         [sym("ret"), [None], [None]]
                     ]
                 ],
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("a"), [sym("shl"), sym("n"), 3]],
+                [sym("call"), "rt_ffi_ptr_add_raw", sym("b"), [sym("shl"), sym("n"), 3]],
                 [
                     sym("if"),
                     [

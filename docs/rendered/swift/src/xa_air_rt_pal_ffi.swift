@@ -228,14 +228,52 @@ private func xaAirRtPalFfiStringsAndCleanup() -> Any? {
                 "let",
                 [["n", "i64", 0], ["found", "i64", 0]],
                 [
-                    "while",
-                    ["<", "n", 16777216],
+                    "impl",
                     [
-                        "if",
-                        ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", ["+", "p", "n"]], 0]], 0],
-                        ["progn", ["set!", "found", 1], ["break"]]
+                        "wasm32",
+                        [
+                            "let",
+                            [["top", "i64", ["shl", ["call", "rt_wasm_memory_size"], 16]]],
+                            [
+                                "if",
+                                ["u>=", "p", "top"],
+                                ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_oob"]], ["ret", [nil]]]
+                            ],
+                            [
+                                "while",
+                                ["<", "n", 16777216],
+                                [
+                                    "if",
+                                    ["u>=", "n", ["-", "top", "p"]],
+                                    ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_oob"]], ["ret", [nil]]]
+                                ],
+                                [
+                                    "if",
+                                    ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", ["+", "p", "n"]], 0]], 0],
+                                    ["progn", ["set!", "found", 1], ["break"]]
+                                ],
+                                ["set!", "n", ["+", "n", 1]]
+                            ]
+                        ]
                     ],
-                    ["set!", "n", ["+", "n", 1]]
+                    [
+                        "portable",
+                        [
+                            "while",
+                            ["<", "n", 16777216],
+                            [
+                                "if",
+                                ["u<", ["+", "p", "n"], "p"],
+                                ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_ptr_ovf"]], ["ret", [nil]]]
+                            ],
+                            [
+                                "if",
+                                ["==", ["zext", "i64", ["load", "i8", ["i64->ptr", ["+", "p", "n"]], 0]], 0],
+                                ["progn", ["set!", "found", 1], ["break"]]
+                            ],
+                            ["set!", "n", ["+", "n", 1]]
+                        ]
+                    ]
                 ],
                 [
                     "if",
@@ -272,6 +310,7 @@ private func xaAirRtPalFfiStringsAndCleanup() -> Any? {
                 ["==", "p", 0],
                 ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_null_ptr"]], ["ret", [nil]]]
             ],
+            ["call", "rt_ffi_ptr_add_raw", "p", "n"],
             [
                 "let*",
                 [
@@ -1261,6 +1300,7 @@ private func xaAirRtPalFfiWideScalars() -> Any? {
                     ["==", "addr", 0],
                     ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_null_ptr"]], ["ret", [nil]]]
                 ],
+                ["call", "rt_ffi_ptr_add_raw", "addr", 8],
                 [
                     "let",
                     [["x", "i64", ["load", "i64", ["i64->ptr", "addr"], 0]]],
@@ -1313,6 +1353,7 @@ private func xaAirRtPalFfiWideScalars() -> Any? {
                     ["==", "addr", 0],
                     ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_null_ptr"]], ["ret", [nil]]]
                 ],
+                ["call", "rt_ffi_ptr_add_raw", "addr", 8],
                 [
                     "let",
                     [["x", "i64", ["call", "rt_ffi_val_to_i64", "v"]]],
@@ -1358,6 +1399,7 @@ private func xaAirRtPalFfiWideScalars() -> Any? {
                     ["==", "addr", 0],
                     ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_null_ptr"]], ["ret", [nil]]]
                 ],
+                ["call", "rt_ffi_ptr_add_raw", "addr", 8],
                 [
                     "let",
                     [["x", "f64", ["load", "f64", ["i64->ptr", "addr"], 0]]],
@@ -1407,6 +1449,7 @@ private func xaAirRtPalFfiWideScalars() -> Any? {
                     ["==", "addr", 0],
                     ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_null_ptr"]], ["ret", [nil]]]
                 ],
+                ["call", "rt_ffi_ptr_add_raw", "addr", 8],
                 [
                     "let",
                     [["x", "f64", ["call", "rt_f64_unbox", "v"]]],
@@ -3151,6 +3194,8 @@ private func xaAirRtPalFfiDotAndAllocation() -> Any? {
                     ["or", ["==", "a", 0], ["==", "b", 0]],
                     ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_null_ptr"]], ["ret", ["f", 0.0]]]
                 ],
+                ["call", "rt_ffi_ptr_add_raw", "a", ["shl", "n", 3]],
+                ["call", "rt_ffi_ptr_add_raw", "b", ["shl", "n", 3]],
                 [
                     "if",
                     [
@@ -3257,6 +3302,8 @@ private func xaAirRtPalFfiDotAndAllocation() -> Any? {
                         ["ret", [nil], [nil]]
                     ]
                 ],
+                ["call", "rt_ffi_ptr_add_raw", "a", ["shl", "n", 3]],
+                ["call", "rt_ffi_ptr_add_raw", "b", ["shl", "n", 3]],
                 [
                     "if",
                     [
