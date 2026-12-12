@@ -385,6 +385,51 @@
        (and (>= (qk/quad-result-nsub qr) 900)
             (f64< (ab (f64- (qk/quad-result-value qr) 0.0006960408586)) 1.0e-7))))))
 
+;; Specialized QAGS macro using hostile user parameter names (a, b, c, h, fc) to verify hygiene.
+(qk/define-qags qags-hyg ((a f64) (b f64) (c f64) (h f64) (fc f64)) x
+  (f64+ (f64* h x) (f64+ (f64+ a b) (f64+ c fc))))
+
+;; Specialized QAGI macro using hostile user parameter names (u, s, t0, p, m) to verify hygiene.
+(qk/define-qagi-both qagi-hyg ((u f64) (s f64) (t0 f64) (p f64) (m f64)) x
+  (f64* (f64+ u (f64+ s (f64+ t0 (f64+ p m)))) (m/exp (f64- 0.0 (f64* x x)))))
+
+;; Specialized 3D HCubature macro verifying parity with quad-hcubature.
+(qc/define-hcubature-3d hcub3-hyg (a b c)
+  (f64+ (f64* a a) (f64+ (f64* 2.0 b) (f64* 3.0 c))))
+
+;; Specialized 4D HCubature macro verifying parity with quad-hcubature.
+(qc/define-hcubature-4d hcub4-hyg (a b c h)
+  (f64+ (f64* a b) (f64+ (f64* c c) h)))
+
+;; Verifies macro hygiene (zero capture of a/b/c/h/fc/u/s/t0/p/m) and bit-for-bit parity with checked drivers.
+(def- check-macro-hygiene-parity ((lim qk/QuadLimits)) -> bool
+  (let* ((q1 (qags-hyg 1.0 2.0 4.0 3.0 8.0 0.0 1.0 1.0e-12 1.0e-12 50 lim))
+         (q1r (qk/quad-qags (lambda ((x f64)) -> f64 (f64+ (f64* 3.0 x) 15.0)) 0.0 1.0 1.0e-12 1.0e-12 50 lim))
+         (q2 (qagi-hyg 0.5 0.25 0.125 0.0625 0.0625 1.0e-11 1.0e-11 100 lim))
+         (inf (f64/ 1.0 0.0))
+         (q2r (qk/quad-qagi (lambda ((x f64)) -> f64 (m/exp (f64- 0.0 (f64* x x)))) (f64- 0.0 inf) inf 1.0e-11 1.0e-11 100 lim))
+         (q3 (hcub3-hyg (fv 0.0 0.0 0.0) (fv 1.0 1.0 1.0) 1.0e-12 1.0e-12 100 lim))
+         (q3r (qc/quad-hcubature (lambda ((v f64-vec)) -> f64
+                                   (f64+ (f64* (f64-vec-ref v 0) (f64-vec-ref v 0))
+                                         (f64+ (f64* 2.0 (f64-vec-ref v 1)) (f64* 3.0 (f64-vec-ref v 2)))))
+                                 (fv 0.0 0.0 0.0) (fv 1.0 1.0 1.0) 1.0e-12 1.0e-12 100 lim))
+         (q4 (hcub4-hyg (fv 0.0 0.0 0.0 0.0) (fv 1.0 1.0 1.0 1.0) 1.0e-12 1.0e-12 100 lim))
+         (q4r (qc/quad-hcubature (lambda ((v f64-vec)) -> f64
+                                   (f64+ (f64* (f64-vec-ref v 0) (f64-vec-ref v 1))
+                                         (f64+ (f64* (f64-vec-ref v 2) (f64-vec-ref v 2)) (f64-vec-ref v 3))))
+                                 (fv 0.0 0.0 0.0 0.0) (fv 1.0 1.0 1.0 1.0) 1.0e-12 1.0e-12 100 lim))
+         (same (lambda ((x (r/Result qk/QuadResult str)) (y (r/Result qk/QuadResult str)) (ref f64)) -> bool
+                 (match x
+                   ((r/Err _) nil)
+                   ((r/Ok vx)
+                    (match y
+                      ((r/Err _) nil)
+                      ((r/Ok vy)
+                       (and (f64< (ab (f64- (qk/quad-result-value vx) (qk/quad-result-value vy))) 1.0e-13)
+                            (f64< (ab (f64- (qk/quad-result-value vx) ref)) 1.0e-12)))))))))
+    (and (same q1 q1r 16.5) (same q2 q2r 1.7724538509055159)
+         (same q3 q3r (f64+ (f64/ 1.0 3.0) 2.5)) (same q4 q4r (f64+ 0.75 (f64/ 1.0 3.0))))))
+
 ;; Entry point returning pass count and raw IEEE-754 SHA-256 parity digest for cross-target verification.
 (def main () -> str
   (let* ((lim (qk/quad-default-limits))
@@ -399,4 +444,5 @@
     (cond
       ((not (equal (acc-fail a6) "")) (cat "QUAD_ORACLE_FAILED: " (acc-fail a6)))
       ((not (check-hcub3d-deep lim)) "QUAD_ORACLE_FAILED: hcub3d deep Wasm32 stack check")
+      ((not (check-macro-hygiene-parity lim)) "QUAD_ORACLE_FAILED: macro hygiene/parity check")
       (t (cat "ALL_TESTS_PASSED checks=" (str (acc-passed a6)) " QUAD_SHA256=" dig)))))
