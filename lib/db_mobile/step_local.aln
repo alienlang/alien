@@ -1164,7 +1164,7 @@
                            (let* ((eng1 (en/stageresult-engine sr))
                                   (lsn (en/stageresult-lsn sr))
                                   (drops (en/stageresult-dropped-pks sr))
-                                  (swi (ss/make-stagedwriteinfo tids wops drops 0 0 nil))
+                                  (swi (ss/make-stagedwriteinfo tids wops drops 0 0 nil 0))
                                   (st0 (ss/core-state-with-r2 st-s (ss/r2-with-vcache (ss/corestate-r2 st-s)
                                                                                       (en/engine-vcache eng1))))
                                   (st1 (ss/core-state-with-ready-step st0 eng1 (ss/corestate-live st0) 0 0 0
@@ -1391,7 +1391,7 @@
                      (let* ((sr (car pr)) (fcrc (cdr pr))
                             (eng1 (en/stageresult-engine sr))
                             (lsn (en/stageresult-lsn sr))
-                            (swi (ss/make-stagedwriteinfo tids nil drops 0 0 nil))
+                            (swi (ss/make-stagedwriteinfo tids nil drops 0 0 nil 0))
                             (st-vc (ss/core-state-with-r2 st-s (ss/r2-with-vcache (ss/corestate-r2 st-s)
                                                                                   (en/engine-vcache eng1))))
                             (st1 (ss/core-state-with-ready-step st-vc eng1 (ss/corestate-live st-vc) 0 0 0

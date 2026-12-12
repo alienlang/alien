@@ -104,7 +104,60 @@
         ((and (fx> n 0) (ffi-ptr-null? dst)) (SEAL-FFI-ERR-SPAN))
         (t (progn (if (fx> n 0) (ffi-write-bytes dst n out) nil) n)))))
 
-  ;; Open a SealKeyRing using backend be from raw C-ABI key spans.
+  ;; Empty closure for SecretSlot handles imported directly from C-ABI pointers (zero GC heap key copies).
+  (def- no-box-sslot () -> str "")
+
+  ;; Validate an optional 32-byte key span BEFORE importing into SecretSlot (0 length -> absent, else exact 32 B).
+  (def- check-opt-key32-span ((ptr int) (n int)) -> i64 !ffi
+    (cond
+      ((not (fixnump n)) (SEAL-FFI-ERR-RANGE))
+      ((fx= n 0) 0)
+      ((or (not (fx= n 32)) (ffi-ptr-null? ptr)) -3)
+      (t 32)))
+
+  ;; Constant-time check that 32 foreign bytes at ptr are not all-zero (zero GC string, zero SecretSlot allocation).
+  (def- ffi-ptr-nonzero32-loop ((ptr int) (i i64) (acc i64)) -> bool !ffi
+    (if (fx>= i 32)
+      (not (fx= acc 0))
+      (ffi-ptr-nonzero32-loop ptr (fx+ i 1) (fxor acc (ffi-read-u8 (ffi-ptr-add ptr i) 0)))))
+
+  ;; Constant-time equality check between two 32-byte foreign spans (zero GC string, zero SecretSlot allocation).
+  (def- ffi-ptr-eq32-loop ((p1 int) (p2 int) (i i64) (diff i64)) -> bool !ffi
+    (if (fx>= i 32)
+      (fx= diff 0)
+      (ffi-ptr-eq32-loop p1 p2 (fx+ i 1)
+                         (fxor diff (fxxor (ffi-read-u8 (ffi-ptr-add p1 i) 0)
+                                           (ffi-read-u8 (ffi-ptr-add p2 i) 0))))))
+
+  ;; Open a native SecretSlot SealKeyRing directly from foreign C-ABI key spans without copying DEK_atrest or
+  ;; K_sync onto the GC heap; performs all span/non-zero/separation checks BEFORE allocating any SecretSlot so
+  ;; validation failures never strand a SecretSlot even on a full slab.
+  (def- open-keyring-native-sslot ((be sl/SealBackend) (did-ptr int) (did-len int) (ar-ptr int) (ar-len int)
+                                   (gid int) (sy-ptr int) (sy-len int)) -> (pair i64 (? sl/SealKeyRing)) !ffi
+    (let ((did-r (read-opt-key32 did-ptr did-len))
+          (ar-rc (check-opt-key32-span ar-ptr ar-len))
+          (sy-rc (check-opt-key32-span sy-ptr sy-len)))
+      (cond
+        ((or (not (fixnump gid)) (fx< gid 0)) (cons (SEAL-FFI-ERR-RANGE) nil))
+        ((fx< (car did-r) 0) (cons -6 nil))
+        ((fx< ar-rc 0) (cons ar-rc nil))
+        ((fx< sy-rc 0) (cons sy-rc nil))
+        ((and (fx= ar-rc 0) (fx= sy-rc 0)) (cons -3 nil))
+        ((and (fx= ar-rc 32)
+              (let ((d (cdr did-r))) (or (null d) (not (fx= (len d) 32)) (not (sl/ct-nonzero-p d)))))
+         (cons -6 nil))
+        ((and (fx= sy-rc 32) (or (fx< gid 1) (fx> gid 1152921504606846975))) (cons -3 nil))
+        ((and (fx= ar-rc 32) (not (ffi-ptr-nonzero32-loop ar-ptr 0 0))) (cons -3 nil))
+        ((and (fx= sy-rc 32) (not (ffi-ptr-nonzero32-loop sy-ptr 0 0))) (cons -3 nil))
+        ((and (fx= ar-rc 32) (fx= sy-rc 32) (ffi-ptr-eq32-loop ar-ptr sy-ptr 0 0)) (cons -2 nil))
+        (t (let ((ar-k (if (fx= ar-rc 32) (sl/make-sealkey (secret-slot-from-ffi ar-ptr 32) no-box-sslot) nil))
+                 (sy-k (if (fx= sy-rc 32) (sl/make-sealkey (secret-slot-from-ffi sy-ptr 32) no-box-sslot) nil)))
+             (match (sl/seal-keyring-new-from-keys-prechecked be (sl/ADME-SUITE-CHACHA20-POLY1305)
+                                                              (cdr did-r) ar-k gid sy-k)
+               ((res/Err e) (cons (neg-seal-err e) nil))
+               ((res/Ok kr) (cons 0 kr))))))))
+
+  ;; Open a SealKeyRing using backend be from raw C-ABI key spans (Wasm Option 6A path).
   (def- open-keyring-common ((be sl/SealBackend) (did-ptr int) (did-len int) (ar-ptr int) (ar-len int)
                              (gid int) (sy-ptr int) (sy-len int)) -> (pair i64 (? sl/SealKeyRing)) !ffi
     (let ((did-r (read-opt-key32 did-ptr did-len))
@@ -469,10 +522,11 @@
             (ffi-state-set (make-sealslottable (sealslottable-next-gen tbl) (del slots h)))
             0)))))
 
-  ;; Open a native R1 keyring handle; returns handle >= 1 or negative error.
+  ;; Open a native R1 keyring handle directly into non-moving SecretSlots (zero GC-heap root key copies);
+  ;; returns handle >= 1 or negative error.
   (def r1-seal-keyring-open ((be sl/SealBackend) (did-ptr int) (did-len int) (ar-ptr int) (ar-len int)
                              (gid int) (sy-ptr int) (sy-len int)) -> i64 !ffi
-    (let ((r (open-keyring-common be did-ptr did-len ar-ptr ar-len gid sy-ptr sy-len)))
+    (let ((r (open-keyring-native-sslot be did-ptr did-len ar-ptr ar-len gid sy-ptr sy-len)))
       (if (fx< (car r) 0)
         (car r)
         (let ((kr (cdr r)))

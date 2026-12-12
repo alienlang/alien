@@ -239,7 +239,7 @@ export function assertU60(v, label = 'u60') {
 // ---------------------------------------------------------------------------
 
 const textEncoder = new TextEncoder();
-const textDecoderFatal = new TextDecoder('utf-8', { fatal: true });
+const textDecoderFatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** Reject lone UTF-16 surrogates before UTF-8 encoding so invalid JS strings never silently become U+FFFD. */
 function assertWellFormedString(s) {

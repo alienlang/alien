@@ -11,7 +11,7 @@
     admmpayload-schema
     AdrsTableRows make-adrstablerows adrstablerows-tid adrstablerows-rows
     AdrsPayload make-adrspayload adrspayload-schema-bytes adrspayload-schema adrspayload-table-rows
-    u60-to-dec add-u60 mul-u60 sort-i64
+    u60-to-dec add-u60 mul-u60 sort-i64 adsm-v2-chunks-valid-p
     push-i61! read-i61 push-u16! u16-at push-row-vals! dec-row-vals valid-vals-p tid-in-mts-p
     adsc-encode adsc-decode
     admw-encode admw-encode-validated admw-decode adml-write-frame-encode adml-write-frame-parts
@@ -121,16 +121,54 @@
   (def- rev-onto-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
     (if (null rev) tail (rev-onto-i64 (cdr rev) (cons (car rev) tail))))
 
-  ;; Insert x into ascending sorted list rest (100% tail-recursive).
-  (def- ins-i64 ((x i64) (rest (list i64)) (pref (list i64))) -> (list i64)
+  ;; Merge two ascending i64 lists into one ascending list (100% tail-recursive).
+  (def- merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
     (cond
-      ((null rest) (rev-onto-i64 pref (list x)))
-      ((fx<= x (car rest)) (rev-onto-i64 pref (cons x rest)))
-      (t (ins-i64 x (cdr rest) (cons (car rest) pref)))))
+      ((null a) (rev-onto-i64 acc b))
+      ((null b) (rev-onto-i64 acc a))
+      ((fx<= (car a) (car b)) (merge-i64 (cdr a) b (cons (car a) acc)))
+      (t (merge-i64 a (cdr b) (cons (car b) acc)))))
 
-  ;; Sort a list of i64 keys ascending (100% tail-recursive).
+  ;; Convert a flat i64 list into ascending runs for bottom-up O(n log n) merge sort (100% tail-recursive).
+  (def- runs-i64 ((xs (list i64)) (runs (list (list i64)))) -> (list (list i64))
+    (if (null xs)
+      runs
+      (let ((x (car xs)) (t1 (cdr xs)))
+        (if (null t1)
+          (cons (list x) runs)
+          (let ((y (car t1)))
+            (runs-i64 (cdr t1) (cons (if (fx<= x y) (list x y) (list y x)) runs)))))))
+
+  ;; Merge adjacent pairs of sorted runs in one pass (100% tail-recursive).
+  (def- merge-pass-i64 ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-pass-i64 (cdr (cdr runs)) (cons (merge-i64 (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Repeatedly merge sorted runs until a single sorted list remains (O(n log n), O(1) stack on Wasm32).
+  (def- merge-all-i64 ((runs (list (list i64)))) -> (list i64)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-all-i64 (merge-pass-i64 runs nil)))))
+
+  ;; Sort a list of i64 keys ascending in O(n log n) time and O(1) stack depth (merges optional pre-sorted acc).
   (def sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
-    (if (null xs) acc (sort-i64 (cdr xs) (ins-i64 (car xs) acc nil))))
+    (let ((s (merge-all-i64 (runs-i64 xs nil))))
+      (if (null acc) s (merge-i64 s acc nil))))
+
+  ;; Validate that raw[off..end) holds exactly rem length-prefixed non-empty ADSM v2 chunks with zero trailing bytes.
+  (def adsm-v2-chunks-valid-p ((raw str) (off i64) (end i64) (rem i64)) -> bool
+    (if (fx<= rem 0)
+      (fx= off end)
+      (if (fx> (fx+ off 4) end)
+        nil
+        (let* ((cl (bytes-u32-at raw off))
+               (nxt (fx+ (fx+ off 4) cl)))
+          (if (or (fx<= cl 0) (fx> nxt end))
+            nil
+            (adsm-v2-chunks-valid-p raw nxt end (fx- rem 1)))))))
 
   ;; Push u16 little-endian into sb.
   (def push-u16! ((sb !strbuf) (v i64)) -> !strbuf

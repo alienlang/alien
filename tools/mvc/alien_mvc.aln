@@ -681,7 +681,7 @@
     "null" "number-to-string" "numberp" "pairp" "parse-lisp" "pfold" "pidp" "pmap" "pmap-vec" "print" "print-err"
     "proc-read-line" "proc-spawn" "proc-wait" "proc-write" "put" "read-file" "read-line" "recv" "recv-timeout"
     "reverse" "secret-slot-aead-open" "secret-slot-aead-seal" "secret-slot-aes128-ecb" "secret-slot-concat" "secret-slot-ct-eq"
-    "secret-slot-from-bytes" "secret-slot-hkdf-expand" "secret-slot-hkdf-iv12" "secret-slot-hmac-into" "secret-slot-len"
+    "secret-slot-from-bytes" "secret-slot-from-ffi" "secret-slot-hkdf-expand" "secret-slot-hkdf-iv12" "secret-slot-hmac-into" "secret-slot-len"
     "secret-slot-live-p" "secret-slot-random" "secret-slot-slice" "secret-slot-tls13-open" "secret-slot-tls13-seal"
     "secret-slot-wipe!" "self" "send" "sha256" "shm-ring-attach" "shm-ring-call" "shm-ring-close" "slice" "slice-eq"
     "slice-len" "slice-ref" "slice-to-string" "slice-to-symbol" "slicep" "spawn" "str" "strbuf-len" "strbuf-new"

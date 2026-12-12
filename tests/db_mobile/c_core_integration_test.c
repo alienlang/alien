@@ -2425,9 +2425,18 @@ static void run_sealed_e2e_tests(AdmShell *sh, const char *root_dir) {
     CHECK(wire_a != NULL && wire_b != NULL, "seal-sync: alloc wire buffers");
     size_t wire_a_n = 0u, wire_b_n = 0u;
     int32_t kind_a = 0, skew_a = 0, chg_b = 0, skew_b = 0;
-    CHECK(adm_db_sync_pass_sealed(dbA, "repB", 1, 16, wire_a, 256u * 1024u, &wire_a_n, &kind_a, &skew_a) == ADM_OK &&
-          kind_a == 1 && wire_a_n > 4u && memcmp(wire_a, "ADME", 4u) == 0,
-          "seal-sync: adm_db_sync_pass_sealed emitted ADME envelope");
+    /* Regression (Codex M8): undersized output buffer on adm_db_sync_pass_sealed preserves exact sealed response
+     * in pending_pump_resp and reports exact required length so adm_db_read_response drains it cleanly! */
+    {
+        uint8_t tiny[8];
+        size_t need_n = 0u;
+        int32_t sb_st = adm_db_sync_pass_sealed(dbA, "repB", 1, 16, tiny, sizeof(tiny), &need_n, &kind_a, &skew_a);
+        CHECK(sb_st == ADM_ERR_CAPACITY_EXCEEDED && need_n > sizeof(tiny) && need_n <= 256u * 1024u,
+              "seal-sync: short out buf returns CAPACITY_EXCEEDED with exact required sealed length");
+        CHECK(adm_db_read_response(dbA, wire_a, 256u * 1024u, &wire_a_n) == ADM_OK &&
+              wire_a_n == need_n && kind_a == 1 && wire_a_n > 4u && memcmp(wire_a, "ADME", 4u) == 0,
+              "seal-sync: adm_db_read_response drained exact committed ADME sealed response");
+    }
 
     for (int rt = 0; rt < 16 && kind_a == 1 && wire_a_n > 0u; rt++) {
         CHECK(adm_db_sync_step_sealed(dbB, 0, "repA", wire_a, wire_a_n, 2000 + rt, 256,

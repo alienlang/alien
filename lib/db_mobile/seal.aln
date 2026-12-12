@@ -47,12 +47,12 @@
     sealedlogscan-end-offset sealedlogscan-tail-ended
     ct-bytes-eq ct-nonzero-p
     adme-is-sealed-manifest-p adme-is-sealed-magic-p adme-check-manifest-flags
-    seal-keyring-new seal-keyring-wipe!
+    seal-keyring-new seal-keyring-new-from-keys seal-keyring-new-from-keys-prechecked seal-keyring-wipe!
     seal-manifest open-manifest seal-select-and-open-manifest
     seal-segment open-segment-header open-segment open-segment-chunk seal-segment-chunk-range
     seal-adms-segment open-adms-segment
     seal-log-header open-log-header seal-log-frame open-log-frame scan-sealed-log
-    check-sealed-higher-unlisted-log
+    check-sealed-higher-unlisted-log check-sealed-higher-unlisted-log-rekey
     seal-sync-msg open-sync-msg
     RekeyResult make-rekeyresult rekeyresult-new-ring rekeyresult-target-slot rekeyresult-new-gen
     rekeyresult-min-gen rekeyresult-manifest-bytes rekeyresult-log-hdr-bytes
@@ -435,6 +435,85 @@
     (let* ((prk (funcall (sealbackend-hkdf-expand-32 be) ks (cat "adme-v1-prk-sync" (bytes-u64 group-id))))
            (_w (funcall (sealbackend-wipe! be) ks)))
       prk))
+
+  ;; Wipe optional SealKey handles helper (ensures error paths never leak SecretSlots).
+  (def- wipe-opt-keys! ((be SealBackend) (k1 (? SealKey)) (k2 (? SealKey))) -> bool
+    (let ((wipe (sealbackend-wipe! be)))
+      (progn
+        (if (not (null k1)) (funcall wipe k1) nil)
+        (if (not (null k2)) (funcall wipe k2) nil)
+        t)))
+
+  ;; True iff a SealKey holds exactly 32 bytes (works for both closure-boxed keys and non-moving SecretSlots).
+  (def- sealkey-len-32-p ((k SealKey)) -> bool
+    (let ((b (funcall (sealkey-box k))))
+      (if (fx> (len b) 0)
+        (fx= (len b) 32)
+        (let ((id (sealkey-id k)))
+          (and (fx> id 0) (secret-slot-live-p id) (fx= (secret-slot-len id) 32))))))
+
+  ;; True iff a 32-byte SealKey is all-zero, checked in constant time with ZERO extra SecretSlot allocations
+  ;; and ZERO GC-heap exposure of the key (evaluates Poly1305 AEAD tag of empty plaintext under key vs all-zero key).
+  (def- sealkey-zero32-p ((be SealBackend) (k SealKey)) -> bool
+    (let ((b (funcall (sealkey-box k))))
+      (if (fx> (len b) 0)
+        (not (ct-nonzero-p b))
+        (let* ((ztag (bytes-chacha20-poly1305-seal (strbuf-to-str (push-zeros! (strbuf-new 32) 32))
+                                                   (zero-nonce-12) "" ""))
+               (ktag (funcall (sealbackend-aead-seal be) k (zero-nonce-12) "" "")))
+          (ct-bytes-eq ktag ztag)))))
+
+  ;; Construct a validated SealKeyRing from pre-imported, pre-validated 32-byte SealKey handles (caller already
+  ;; checked non-zero and separation in constant time without allocating extra SecretSlots; wipes keys on error/exit).
+  (def seal-keyring-new-from-keys-prechecked ((be SealBackend) (suite-id i64) (db-id (? str)) (dek-k (? SealKey))
+                                              (group-id i64) (sy-k (? SealKey))) -> (res/Result SealKeyRing SealErr)
+    (let ((has-ar (not (null dek-k)))
+          (has-sy (not (null sy-k))))
+      (cond
+        ((not (fx= suite-id (ADME-SUITE-CHACHA20-POLY1305)))
+         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealUnsupportedSuite))))
+        ((and (not has-ar) (not has-sy)) (res/Err (SealBadKey)))
+        ((and has-ar (or (null db-id) (not (fx= (len db-id) 32)) (not (ct-nonzero-p db-id))))
+         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadDbId))))
+        ((and has-sy (or (fx< group-id 1) (not (u60-valid-p group-id))))
+         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadKey))))
+        (t (let* ((did (if (and has-ar (not (null db-id))) db-id ""))
+                  (ar-prks (if (not (null dek-k))
+                             (derive-atrest-prks be dek-k did)
+                             (cons (seal-key-empty) (cons (seal-key-empty) (seal-key-empty)))))
+                  (prk-sy (if (not (null sy-k)) (derive-sync-prk be sy-k group-id) (seal-key-empty))))
+             (res/Ok (make-sealkeyring be suite-id has-ar did
+                                       (car ar-prks) (car (cdr ar-prks)) (cdr (cdr ar-prks))
+                                       has-sy (if has-sy group-id 0) prk-sy nil nil)))))))
+
+  ;; Construct a validated SealKeyRing from pre-imported 32-byte SealKey handles (zero GC-heap master key copies).
+  ;; Always wipes input keys (both on every validation failure and immediately after PRK derivation on success).
+  (def seal-keyring-new-from-keys ((be SealBackend) (suite-id i64) (db-id (? str)) (dek-k (? SealKey))
+                                   (group-id i64) (sy-k (? SealKey))) -> (res/Result SealKeyRing SealErr)
+    (let ((has-ar (not (null dek-k)))
+          (has-sy (not (null sy-k))))
+      (cond
+        ((not (fx= suite-id (ADME-SUITE-CHACHA20-POLY1305)))
+         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealUnsupportedSuite))))
+        ((and (not has-ar) (not has-sy)) (res/Err (SealBadKey)))
+        ((and has-ar (or (null db-id) (not (fx= (len db-id) 32)) (not (ct-nonzero-p db-id))))
+         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadDbId))))
+        ((and (not (null dek-k)) (or (not (sealkey-len-32-p dek-k)) (sealkey-zero32-p be dek-k)))
+         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadKey))))
+        ((and (not (null sy-k))
+              (or (not (sealkey-len-32-p sy-k)) (sealkey-zero32-p be sy-k)
+                  (fx< group-id 1) (not (u60-valid-p group-id))))
+         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealBadKey))))
+        ((and (not (null dek-k)) (not (null sy-k)) (funcall (sealbackend-ct-eq be) dek-k sy-k))
+         (progn (wipe-opt-keys! be dek-k sy-k) (res/Err (SealKeySeparationViolation))))
+        (t (let* ((did (if (and has-ar (not (null db-id))) db-id ""))
+                  (ar-prks (if (not (null dek-k))
+                             (derive-atrest-prks be dek-k did)
+                             (cons (seal-key-empty) (cons (seal-key-empty) (seal-key-empty)))))
+                  (prk-sy (if (not (null sy-k)) (derive-sync-prk be sy-k group-id) (seal-key-empty))))
+             (res/Ok (make-sealkeyring be suite-id has-ar did
+                                       (car ar-prks) (car (cdr ar-prks)) (cdr (cdr ar-prks))
+                                       has-sy (if has-sy group-id 0) prk-sy nil nil)))))))
 
   ;; Construct a validated SealKeyRing for at-rest, sync, or both; enforces suite=1, CT non-zero db_id,
   ;; group_id in 1..2^60-1, uniform 32-byte DEK_atrest / K_sync with CT separation, and immediate wipe of
@@ -926,9 +1005,13 @@
              (match (open-manifest kr slot1 min-gen)
                ((res/Err e) (res/Err e))
                ((res/Ok m) (res/Ok (make-sealedslotpick 1 m)))))
-            (t (let ((g0 (read-u60 slot0 8))
+            (t (let ((f0 (bytes-u16-at slot0 18))
+                     (f1 (bytes-u16-at slot1 18))
+                     (g0 (read-u60 slot0 8))
                      (g1 (read-u60 slot1 8)))
                  (cond
+                   ((or (not (fx= f0 (ADMN-FLAGS-SEALED-V1))) (not (fx= f1 (ADMN-FLAGS-SEALED-V1))))
+                    (res/Err (SealBadHeader)))
                    ((fx> g0 g1)
                     (match (open-manifest kr slot0 min-gen)
                       ((res/Err e) (res/Err e))
@@ -1402,15 +1485,16 @@
                    (cut? bool)) -> (res/Result SealedLogScan SealErr)
     (res/Ok (make-sealedlogscan hdr (reverse acc) last off cut?)))
 
-  ;; Handle stopping at expected LSN: error if required, else clean optional-tail truncation.
+  ;; Handle stopping at expected LSN: fail closed on SealAuthFailed even beyond required (a frame that passed
+  ;; BOTH 32-bit salted header and trailer CRCs and then failed Poly1305 AEAD indicates active tampering, not a
+  ;; torn write); allow clean optional-tail truncation on EOF/short/bad-CRC frames beyond required.
   (def- slog-stop ((hdr SealedLogHeader) (acc (list SealedLogFrame)) (expected i64) (required i64)
                    (off i64) (cut? bool) (err (? SealErr))) -> (res/Result SealedLogScan SealErr)
     (cond
+      ((and (not (null err)) (match err ((SealAuthFailed) t) (_ nil))) (res/Err (SealAuthFailed)))
       ((fx> expected required) (slog-done hdr acc (fx- expected 1) off cut?))
       ((null err) (res/Err (SealLogTruncated)))
-      (t (match err
-           ((SealAuthFailed) (res/Err (SealAuthFailed)))
-           (_ (res/Err (SealLogCorrupt)))))))
+      (t (res/Err (SealLogCorrupt)))))
 
   ;; Scan loop for a sealed log using a single derived K_log (wiped by caller).
   (def- slog-loop ((be SealBackend) (k-log SealKey) (raw str) (hdr SealedLogHeader) (off i64) (expected i64)
@@ -1473,25 +1557,35 @@
                   out))))))))
 
   ;; Tail-recursively scan every byte offset in [off .. n - 40] of a higher unlisted sealed log for ANY
-  ;; authentic sealed frame matching hdr's (did, lseq, salt) with LSN >= 1, even across damaged gaps.
+  ;; authentic sealed frame matching hdr's (did, lseq, salt) with LSN >= 1, enforcing a linear cumulative CRC
+  ;; byte budget and candidate cap so forged CRC headers cannot cause quadratic CPU amplification (fails closed).
   (def- scan-any-sealed-frame-p ((be SealBackend) (k-log SealKey) (did str) (lseq i64) (salt str)
-                                 (raw str) (off i64) (n i64)) -> bool
+                                 (raw str) (off i64) (n i64) (cand-rem i64) (byte-rem i64)) -> bool
     (if (fx> (fx+ off 40) n)
       nil
       (let ((hcrc (bytes-u32-at raw (fx+ off 12))))
-        (if (and (fx= hcrc (salted-crc salt raw off 12))
-                 (let ((cand-lsn (read-u60 raw (fx+ off 4))))
-                   (and (log-lsn-valid-p cand-lsn)
-                        (match (open-log-frame-with-key be k-log did lseq salt raw off cand-lsn)
-                          ((SLogNextFrame _) t)
-                          (_ nil)))))
-          t
-          (scan-any-sealed-frame-p be k-log did lseq salt raw (fx+ off 1) n)))))
+        (if (not (fx= hcrc (salted-crc salt raw off 12)))
+          (scan-any-sealed-frame-p be k-log did lseq salt raw (fx+ off 1) n cand-rem byte-rem)
+          (let* ((ct-len (bytes-u32-at raw off))
+                 (cand-lsn (read-u60 raw (fx+ off 4)))
+                 (fl (fx+ ct-len (ADME-LOG-FRAME-OVERHEAD))))
+            (if (or (not (log-lsn-valid-p cand-lsn)) (fx< ct-len 4)
+                    (fx> fl (ADME-MAX-LOG-FRAME-BYTES)) (fx> (fx+ off fl) n))
+              (scan-any-sealed-frame-p be k-log did lseq salt raw (fx+ off 1) n cand-rem byte-rem)
+              (let ((nc (fx- cand-rem 1))
+                    (nb (fx- byte-rem fl)))
+                (if (or (fx< nc 0) (fx< nb 0))
+                  t
+                  (match (open-log-frame-with-key be k-log did lseq salt raw off cand-lsn)
+                    ((SLogNextFrame _) t)
+                    (_ (scan-any-sealed-frame-p be k-log did lseq salt raw (fx+ off 1) n nc nb)))))))))))
 
-  ;; Verify a higher unlisted sealed log against expected-seq (from filename): fails closed on bad/tampered
-  ;; header, log_seq mismatch, oversized file, or ANY authentic frame at any offset; returns (Ok nil) iff clean.
-  (def check-sealed-higher-unlisted-log ((kr SealKeyRing) (expected-seq i64)
-                                         (raw str)) -> (res/Result bool SealErr)
+  ;; Verify a higher unlisted sealed log against expected-seq (from filename) with optional pending-new-kr for
+  ;; crash-safe recovery of an interrupted rekey rotation: if pending-new-kr is provided and raw is an exact
+  ;; 100-byte header-only log authenticated under pending-new-kr with matching seq, returns (Ok nil); otherwise
+  ;; fails closed on bad/tampered header, log_seq mismatch, oversized file, CRC budget exhaustion, or ANY frame.
+  (def check-sealed-higher-unlisted-log-rekey ((kr SealKeyRing) (pending-new-kr (? SealKeyRing))
+                                               (expected-seq i64) (raw str)) -> (res/Result bool SealErr)
     (let ((ae (check-atrest-live kr))
           (n (len raw)))
       (cond
@@ -1500,7 +1594,15 @@
         ((fx> n (ADME-MAX-LOG-BYTES)) (res/Err (SealBadLength)))
         ((fx< n (ADME-LOG-HEADER-BYTES)) (res/Ok nil))
         (t (match (open-log-header kr raw)
-             ((res/Err e) (res/Err e))
+             ((res/Err e)
+              (if (and (not (null pending-new-kr)) (fx= n (ADME-LOG-HEADER-BYTES)))
+                (match (open-log-header pending-new-kr raw)
+                  ((res/Ok nhdr)
+                   (if (fx= (sealedlogheader-log-seq nhdr) expected-seq)
+                     (res/Ok nil)
+                     (res/Err (SealBadHeader))))
+                  ((res/Err _) (res/Err e)))
+                (res/Err e)))
              ((res/Ok hdr)
               (if (not (fx= (sealedlogheader-log-seq hdr) expected-seq))
                 (res/Err (SealBadHeader))
@@ -1509,10 +1611,17 @@
                        (salt (sealedlogheader-salt hdr))
                        (k-log (funcall (sealbackend-hkdf-expand-32 be) (sealkeyring-prk-log kr)
                                        (log-key-info did expected-seq salt)))
+                       (budget (if (fx> (fx* 4 n) 65536) (fx* 4 n) 65536))
                        (found (scan-any-sealed-frame-p be k-log did expected-seq salt raw
-                                                       (ADME-LOG-HEADER-BYTES) n))
+                                                       (ADME-LOG-HEADER-BYTES) n 1024 budget))
                        (_w (funcall (sealbackend-wipe! be) k-log)))
                   (if found (res/Err (SealLogCorrupt)) (res/Ok nil))))))))))
+
+  ;; Verify a higher unlisted sealed log against expected-seq (from filename): fails closed on bad/tampered
+  ;; header, log_seq mismatch, oversized file, CRC budget exhaustion, or ANY authentic frame at any offset.
+  (def check-sealed-higher-unlisted-log ((kr SealKeyRing) (expected-seq i64)
+                                         (raw str)) -> (res/Result bool SealErr)
+    (check-sealed-higher-unlisted-log-rekey kr nil expected-seq raw))
 
   ;; ---------------------------------------------------------------------------
   ;; 9. Object Class 4: Sealed Sync Message (ADMC Envelope)
@@ -1696,6 +1805,8 @@
     (log-hdr-bytes str))
 
   ;; Check that old and new key rings are both live at-rest rings for the exact same `db-id` with distinct DEKs.
+  ;; Uses a domain-separated ephemeral AEAD probe tag under each ring's own backend so cross-backend rekey
+  ;; (e.g. Wasm 6A -> 6B or native) detects identical DEKs in constant time without exposing key bytes.
   (def- check-rekey-rings ((old-kr SealKeyRing) (new-kr SealKeyRing)) -> (? SealErr)
     (let ((e1 (check-atrest-live old-kr))
           (e2 (check-atrest-live new-kr)))
@@ -1703,10 +1814,13 @@
         ((not (null e1)) e1)
         ((not (null e2)) e2)
         ((not (ct-bytes-eq (sealkeyring-db-id old-kr) (sealkeyring-db-id new-kr))) (SealBadDbId))
-        ((funcall (sealbackend-ct-eq (sealkeyring-backend old-kr))
-                  (sealkeyring-prk-manifest old-kr) (sealkeyring-prk-manifest new-kr))
-         (SealKeySeparationViolation))
-        (t nil))))
+        (t (let* ((did (sealkeyring-db-id old-kr))
+                  (pinfo (cat "adme-v1-rekey-id-probe" did))
+                  (t1 (ephem-seal (sealkeyring-backend old-kr) (sealkeyring-prk-manifest old-kr)
+                                  pinfo (zero-nonce-12) "ADME-v1-REKEY-PROBE" ""))
+                  (t2 (ephem-seal (sealkeyring-backend new-kr) (sealkeyring-prk-manifest new-kr)
+                                  pinfo (zero-nonce-12) "ADME-v1-REKEY-PROBE" "")))
+             (if (ct-bytes-eq t1 t2) (SealKeySeparationViolation) nil))))))
 
   ;; Online ADME v1 segment DEK rotation: opens `old-env` under `old-kr` and re-seals plaintext under `new-kr`
   ;; with fresh `new-salt`, preserving `(seg-kind, filename, chunk-size)` and rejecting identical DEKs or db-id mismatch.
@@ -1727,8 +1841,9 @@
 
   ;; Online ADME v1 manifest & active-log DEK rotation: targets alternate slot `1 - old-slot`, increments
   ;; `generation = old-gen + 1` (and `min-gen = old-gen + 1` rollback floor), seals rotated empty log header +
-  ;; new 64 KiB ADMN manifest under `new-kr`. Caller persists new segments & log, atomically commits `target-slot`,
-  ;; persists `min-gen`, and wipes `old-kr` via `seal-keyring-wipe!`.
+  ;; new 64 KiB ADMN manifest under `new-kr`. To avoid stranding on crash before manifest publish, stage new-key
+  ;; objects in a sibling edition directory (atomic edition switch) OR pass `(old-kr, new-kr)` to
+  ;; `check-sealed-higher-unlisted-log-rekey` during in-place recovery; then persist `min-gen` and wipe `old-kr`.
   (def seal-rekey-manifest ((old-kr SealKeyRing) (new-kr SealKeyRing) (old-slot i64) (old-man SealedManifest)
                             (new-msalt str) (new-segs (list sg/SegEntry)) (new-log-seq i64)
                             (new-log-name str) (new-log-salt str)) -> (res/Result RekeyResult SealErr)

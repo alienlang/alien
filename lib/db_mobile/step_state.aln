@@ -6,7 +6,7 @@
     PHASE-UNINIT PHASE-OPEN-SELECTED PHASE-OPEN-INSPECTING PHASE-OPEN-LOADING
     PHASE-READY PHASE-POISONED PHASE-OPEN-FINISHING DEFAULT-MAX-SKEW-MS
     StagedWriteInfo make-stagedwriteinfo stagedwriteinfo-tids stagedwriteinfo-ops
-    stagedwriteinfo-drop-pks stagedwriteinfo-sync-rep
+    stagedwriteinfo-drop-pks stagedwriteinfo-sync-rep stagedwriteinfo-sync-delta-bytes
     R2ExtState make-r2extstate r2-ext-empty r2extstate-loaded-mapped
     r2extstate-chunk-name r2extstate-chunk-parts r2extstate-chunk-bytes
     r2extstate-open-search-defs r2extstate-ckpt-active r2extstate-ckpt-out-segs
@@ -72,7 +72,8 @@
     (drop-pks (list (pair i64 i64)))
     (sync-rep r)
     (group-id i64)
-    (is-group bool))
+    (is-group bool)
+    (sync-delta-bytes i64))
 
   ;; R2 extension state: host-mapped flags, in-flight chunked load parts, pre-replay SearchDefs, active ckpt,
   ;; and ADMS v2 persistent handle policy/verification state (owner-id, open-verify, seg-format, verified-blocks,
