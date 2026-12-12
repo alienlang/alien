@@ -144,8 +144,9 @@
 (def xaf-t15-xform-where-hdr (hdr-nd bound)
   (if (not (and (eq (at hdr-nd 0) 'list) (pairp (at hdr-nd 1))))
     (values nil hdr-nd)
-    (bind (_pre w-it ctrs) (xaf-t15-split-where (at hdr-nd 1) nil)
-      (if (and (not (null w-it))
+    (bind (pre w-it ctrs) (xaf-t15-split-where (at hdr-nd 1) nil)
+      (if (and (pairp pre)
+               (not (null w-it))
                (pairp ctrs)
                (or (xaf-node-over-col-p hdr-nd (get bound "__xaf_src__") 80)
                    (xaf-t18b-trait-hdr-change-p ctrs bound)))
@@ -212,10 +213,11 @@
       ((and (not (null inl)) (fx<= (+ col 1 (len inl)) 80)) (cat "(" (sub inl 1 (len inl)) ")"))
       (t
         (bind (pre w-it ctrs) (xaf-t15-split-where items nil)
-        (let* ((pre-inl (xaf-emit-inline-args src pre (fx+ col 1) nil))
-               (pre-s (if (not (null pre-inl))
-                        (sub pre-inl 1 (len pre-inl))
-                        (xaf-emit-lines-loop src pre (fx+ col 2) nil)))
+        (let* ((pre-inl (if (null pre) nil (xaf-emit-inline-args src pre (fx+ col 1) nil)))
+               (pre-s (cond
+                        ((null pre) "")
+                        ((and (not (null pre-inl)) (fx> (len pre-inl) 0)) (sub pre-inl 1 (len pre-inl)))
+                        (t (xaf-emit-lines-loop src pre (fx+ col 2) nil))))
                (w-s (xaf-emit-item-body src w-it (fx+ col 2)))
                (c0 (car ctrs))
                (on-same-col (+ col 3 (len pre-s) (len w-s)))
@@ -287,6 +289,9 @@
           "                                        (Show c))\n"
           "  ((x a)) -> c\n"
           "  (convert (convert x)))\n")
+        all)
+      (xaf-st-unchanged "t15-where-empty-prefix-malformed-no-corrupt"
+        "(def (:where (Show a) (Eq b) (Ord c) (Convert a b) (Convert b c) (Show d) (Show e) (Show f)) ((x a)) -> a x)\n"
         all)
       (xaf-st-unchanged "t15-nary-impl-no-fold"
         (cat

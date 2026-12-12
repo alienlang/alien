@@ -1684,3 +1684,32 @@
 (def xar-t18c-bor-head-p (s) -> bool
   (and (stringp s) (fx> (len s) 1) (fx= (at s 0) 38)
        (not (equal s "&rest")) (not (equal s "&open"))))
+
+;; Scan `s[i..last)` tracking double-quoted strings and `(open, close)` nesting depth to verify `s[0]` matches `s[last]`.
+(def xar-balanced-wrap-loop (s (i i64) (last i64) (depth i64) (open i64) (close i64) in-str esc) -> bool
+  (if (fx>= i last)
+    (fx= depth 1)
+    (let ((c (at s i)))
+      (cond
+        (in-str
+         (cond
+           (esc (xar-balanced-wrap-loop s (fx+ i 1) last depth open close t nil))
+           ((fx= c 92) (xar-balanced-wrap-loop s (fx+ i 1) last depth open close t t))
+           ((fx= c 34) (xar-balanced-wrap-loop s (fx+ i 1) last depth open close nil nil))
+           (t (xar-balanced-wrap-loop s (fx+ i 1) last depth open close t nil))))
+        ((fx= c 34) (xar-balanced-wrap-loop s (fx+ i 1) last depth open close t nil))
+        ((fx= c open) (xar-balanced-wrap-loop s (fx+ i 1) last (fx+ depth 1) open close nil nil))
+        ((fx= c close)
+         (let ((nd (fx- depth 1)))
+           (if (fx<= nd 0)
+             nil
+             (xar-balanced-wrap-loop s (fx+ i 1) last nd open close nil nil))))
+        (t (xar-balanced-wrap-loop s (fx+ i 1) last depth open close nil nil))))))
+
+;; True only when `s` is wrapped in one balanced `(open, close)` delimiter pair spanning `s[0]` to `s[n-1]`.
+(def xar-balanced-wrap-p (s (open i64) (close i64)) -> bool
+  (let ((n (len s)))
+    (and (fx>= n 2)
+         (fx= (at s 0) open)
+         (fx= (at s (fx- n 1)) close)
+         (xar-balanced-wrap-loop s 1 (fx- n 1) 1 open close nil nil))))
