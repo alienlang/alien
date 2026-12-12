@@ -240,6 +240,25 @@
            (acc1 (if first-p acc (cons "\n" acc))))
       (read-modules-acc (cdr mods) nil (cons body acc1)))))
 
+;; Return the alien CLI modules in Makefile CLI_MODULES order for isolated compilation.
+(def cli-modules ()
+  (list "tools/alien_cli/xa_cli_core.aln"
+        "tools/alien_cli/xa_cli_freestanding.aln"
+        "tools/alien_cli/xa_cli_warn_unreach.aln"
+        "tools/alien_cli/xa_cli_daemon_jit.aln"
+        "tools/alien_cli/xa_cli_compile.aln"
+        "tools/alien_cli/xa_cli_compile_b.aln"
+        "tools/alien_cli/xa_cli_bundle.aln"
+        "tools/alien_cli/xa_cli_verify.aln"
+        "tools/xa_cli.aln"))
+
+;; Assemble CLI modules into out-path with a guaranteed trailing newline.
+(def assemble-cli (out-path) !fs
+  (let* ((raw (read-modules-acc (cli-modules) t nil))
+         (n (len raw))
+         (final (if (and (fx> n 0) (fx= (at raw (fx- n 1)) 10)) raw (cat raw "\n"))))
+    (write-file out-path final)))
+
 ;; Assemble compiler modules into out-path with a guaranteed trailing newline.
 (def assemble-compiler (out-path) !fs
   (let* ((raw (read-modules-acc (compiler-modules) t nil))
@@ -407,7 +426,7 @@
             (cons seed alien-env))
           (let* ((alien-w (sh/path-join work-dir "alien"))
                  (cli-all (sh/path-join work-dir "xa_cli_all.aln"))
-                 (_ac (write-file cli-all (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n" (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" (read-file "tools/xa_cli.aln"))))
+                 (_ac (assemble-cli cli-all))
                  (cr (tk/compile-aln seed "x86-64" nil cli-all alien-w)))
             (if (not (fx= (at cr 0) 0))
               (progn
@@ -444,7 +463,7 @@
                           (_p2 (print (cat "[PASS] Stage-2 == Stage-3 fixed point (" (str sz) " B)")))
                           (alien-w (sh/path-join work-dir "alien"))
                           (cli-all (sh/path-join work-dir "xa_cli_all.aln"))
-                          (_ac (write-file cli-all (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n" (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" (read-file "tools/xa_cli.aln"))))
+                          (_ac (assemble-cli cli-all))
                           (ra (tk/compile-aln s2 "x86-64" nil cli-all alien-w)))
                      (if (not (fx= (at ra 0) 0))
                        (progn
