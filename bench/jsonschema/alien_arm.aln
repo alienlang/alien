@@ -25,13 +25,15 @@
     ((res/Ok v) v)
     ((res/Err e) (error (cat "alien_arm: " e)))))
 
-;; Parses every non-empty line of text.
-(def- parse-lines ((text str) (i i64) (acc (list jp/JVal))) -> (vec jp/JVal)
-  (if (fx>= i (len text))
+;; Parses up to lim non-empty lines of text (lim < 0 means all lines).
+(def- parse-lines ((text str) (i i64) (lim i64) (acc (list jp/JVal))) -> (vec jp/JVal)
+  (if (or (fx>= i (len text)) (fx= lim 0))
     (apply vec (reverse acc))
     (let* ((e (bytes-find-byte text i 10))
            (j (if (fx< e 0) (len text) e)))
-      (parse-lines text (fx+ j 1) (if (fx> j i) (cons (ok! (jp/jval-parse (sub text i j))) acc) acc)))))
+      (if (fx> j i)
+        (parse-lines text (fx+ j 1) (if (fx> lim 0) (fx- lim 1) lim) (cons (ok! (jp/jval-parse (sub text i j))) acc))
+        (parse-lines text (fx+ j 1) lim acc)))))
 
 ;; Canonical JSON: sorted keys, integral doubles below 2^53 as integers, shortest round-trip doubles otherwise.
 (def- canon ((v jp/JVal) (out !strbuf)) -> !strbuf
@@ -81,18 +83,18 @@
 
 ;; Diffs and re-applies every pair: (values exact-round-trips results).
 (def- run-patch ((pairs (vec jp/JVal))) -> (values i64 (list jp/JVal))
-  (patch-loop pairs 0 0 nil))
+  (patch-loop pairs (jpt/default-patch-opts) 0 0 nil))
 
-;; Round-trips pairs[i..].
-(def- patch-loop ((pairs (vec jp/JVal)) (i i64) (n i64) (acc (list jp/JVal))) -> (values i64 (list jp/JVal))
+;; Round-trips pairs[i..] using typed RFC 6902 operations (matched to C/Go diff -> ops -> apply).
+(def- patch-loop ((pairs (vec jp/JVal)) (opts jp/JPatchOpts) (i i64) (n i64) (acc (list jp/JVal))) -> (values i64 (list jp/JVal))
   (if (fx>= i (len pairs))
     (values n (reverse acc))
     (match (at pairs i)
       ((jp/JArr ab)
        (let* ((a (at ab 0))
               (b (at ab 1))
-              (r (ok! (jpt/json-patch-apply a (ok! (jpt/json-diff a b))))))
-         (patch-loop pairs (fx+ i 1) (if (jpt/json-identical? r b) (fx+ n 1) n) (cons r acc))))
+              (r (ok! (jpt/json-patch-apply-ops a (ok! (jpt/json-diff-ops a b)) opts))))
+         (patch-loop pairs opts (fx+ i 1) (if (jpt/json-identical? r b) (fx+ n 1) n) (cons r acc))))
       (_ (error "alien_arm: bad pair")))))
 
 ;; Evaluates every query on the first n orders, document-major: the list of results.
@@ -130,8 +132,11 @@
 ;; Runs one action on the fixtures in dir.
 (def main ((action str) (dir str)) -> str (!io !fs-ro)
   (let* ((schema (ok! (jp/jval-parse (read-file (cat dir "/" "schema.json")))))
-         (orders (parse-lines (read-file (cat dir "/" "orders.jsonl")) 0 nil))
-         (pairs (if (or (equal action "patch") (equal action "verify")) (parse-lines (read-file (cat dir "/" "pairs.jsonl")) 0 nil) (vec)))
+         (orders (cond
+                   ((equal action "patch") (vec))
+                   ((equal action "query") (parse-lines (read-file (cat dir "/" "orders.jsonl")) 0 2000 nil))
+                   (t (parse-lines (read-file (cat dir "/" "orders.jsonl")) 0 -1 nil))))
+         (pairs (if (or (equal action "patch") (equal action "verify")) (parse-lines (read-file (cat dir "/" "pairs.jsonl")) 0 -1 nil) (vec)))
          (t0 (sys-time-ns)))
     (cond
       ((equal action "validate") (bind ((_n i64) (_v str)) (run-validate schema orders) (ms-since t0)))
