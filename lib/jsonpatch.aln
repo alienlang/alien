@@ -151,7 +151,7 @@
       ((jp/JStr _) (if (fx>= max-n 1) 1 -1))
       ((jp/JArr xs)
        (if (or (fx<= max-d 0) (fx> (len xs) 32) (fx< max-n (fx+ 1 (len xs)))) -1
-         (fast-arr-size xs 0 (len xs) (fx- max-d 1) (fx- max-n 1) 1)))
+         (fast-arr-size xs 0 (len xs) (fx- max-d 1) max-n 1)))
       ((jp/JObj m)
        (if (or (fx<= max-d 0) (fx> (len m) 32) (fx< max-n (fx+ 1 (len m)))) -1
          (map-fold
@@ -252,7 +252,8 @@
           ((jp/PReplace p v)
            (let ((plen (len p)))
              (if (and (fx> plen 0) (fx= (byte p 0) 47) (fx< (bytes-find-byte p 0 126) 0))
-               (let ((sz (if (fx>= max-d 24) (fast-val-size v (fx- max-d 24) nodes) -1)))
+               (let* ((dr (fx- max-d 24))
+                      (sz (if (fx>= dr 0) (fast-val-size v (if (fx> dr 8) 8 dr) nodes) -1)))
                  (if (and (fx>= sz 0) (fx<= sz nodes) (fx< (fx+ 1 sz) steps))
                    (let ((rem (fx- steps (fx+ 1 sz))))
                      (bind ((d2 jp/JVal) (used i64) (ok bool)) (fast-edit doc p 1 plen 2 v 1 max-d rem)
@@ -264,7 +265,8 @@
           ((jp/PAdd p v)
            (let ((plen (len p)))
              (if (and (fx> plen 0) (fx= (byte p 0) 47) (fx< (bytes-find-byte p 0 126) 0))
-               (let ((sz (if (fx>= max-d 24) (fast-val-size v (fx- max-d 24) nodes) -1)))
+               (let* ((dr (fx- max-d 24))
+                      (sz (if (fx>= dr 0) (fast-val-size v (if (fx> dr 8) 8 dr) nodes) -1)))
                  (if (and (fx>= sz 0) (fx<= sz nodes) (fx< (fx+ 1 sz) steps))
                    (let ((rem (fx- steps (fx+ 1 sz))))
                      (bind ((d2 jp/JVal) (used i64) (ok bool)) (fast-edit doc p 1 plen 0 v 1 max-d rem)
@@ -335,10 +337,10 @@
     (DfArr (xa (vec jp/JVal)) (xb (vec jp/JVal)) (p i64) (i i64) (m i64) (ma i64) (mb i64)
            (toks (list str)) (plen i64) (depth i64)))
 
-  ;; Diffs a into b directly for depth <= 48 (zero DiffFrame allocations), delegating deeper nesting to sdiff-loop.
+  ;; Diffs a into b directly for depth <= 16 (zero DiffFrame allocations), delegating deeper nesting to sdiff-loop.
   (def- sdiff-direct ((a jp/JVal) (b jp/JVal) (toks (list str)) (plen i64) (depth i64)
                       (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
-    (if (fx> depth 48)
+    (if (fx> depth 16)
       (sdiff-loop (list (DfEnter a b toks plen depth)) acc)
       (match a
         ((jp/JObj ma)
@@ -375,7 +377,7 @@
       ((jp/JNull) (match b ((jp/JNull) t) (_ nil)))
       (_ nil)))
 
-  ;; Direct-style object member diff (sorted keys, zero DiffFrame allocations for depth <= 48).
+  ;; Direct-style object member diff (sorted keys, zero DiffFrame allocations for depth <= 16).
   (def- sdiff-obj-direct ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal) (ks (list str))
                           (toks (list str)) (plen i64) (depth i64) (shared i64)
                           (base-acc (list jp/JPatchOp)) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
@@ -401,7 +403,7 @@
                   (let ((acc1 (sdiff-direct x bv (cons k toks) kl (fx+ depth 1) acc)))
                     (sdiff-obj-direct ma mb b (cdr ks) toks plen depth (fx+ shared 1) base-acc acc1))))))))))
 
-  ;; Direct-style pairwise array middle diff (zero DiffFrame allocations for depth <= 48).
+  ;; Direct-style pairwise array middle diff (zero DiffFrame allocations for depth <= 16).
   (def- sdiff-arr-direct ((xa (vec jp/JVal)) (xb (vec jp/JVal)) (p i64) (i i64) (m i64)
                           (ma i64) (mb i64) (toks (list str)) (plen i64) (depth i64)
                           (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
@@ -416,7 +418,7 @@
             (sdiff-arr-direct xa xb p (fx+ i 1) m ma mb toks plen depth acc1))))))
 
   ;; Diffs a into b at the location whose pointer tokens are toks (innermost first, plen bytes as a pointer), pushing
-  ;; ops newest first; uses direct recursion up to depth 48 and heap continuations beyond for Wasm32 stack safety.
+  ;; ops newest first; uses direct recursion up to depth 16 and heap continuations beyond for Wasm32 stack safety.
   (def- sdiff ((a jp/JVal) (b jp/JVal) (toks (list str)) (plen i64) (depth i64) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
     (sdiff-direct a b toks plen depth acc))
 
@@ -480,11 +482,11 @@
 
   ;; Exact identity (integer versus float and the sign of zero count) without allocating beyond key lists: scalars
   ;; are compared directly and containers element by element or member by member, stopping at the first difference.
-  ;; Past 64 levels the jsonpath comparison takes over.
+  ;; Past 12 levels the iterative jsonpath comparison takes over (keeps Wasm32 --wasm-compact stack bounded).
   (def- ident? ((a jp/JVal) (b jp/JVal)) -> bool
     (ident-at? a b 0))
 
-  ;; ident? at nesting depth with pointer-equality fast paths and zero-alloc map-fold for objects.
+  ;; ident? at nesting depth with zero-alloc map-fold for objects (bounded to depth <= 12 for Wasm32 stack safety).
   (def- ident-at? ((a jp/JVal) (b jp/JVal) (depth i64)) -> bool
     (match a
       ((jp/JStr x) (match b ((jp/JStr y) (or (eq x y) (equal x y))) (_ nil)))
@@ -495,16 +497,14 @@
       ((jp/JArr xs)
        (match b
          ((jp/JArr ys)
-          (or (eq xs ys)
-              (and (fx= (len xs) (len ys))
-                   (if (fx> depth 64) (jp/jval-identical? a b) (arr-ident? xs ys 0 (fx+ depth 1))))))
+          (and (fx= (len xs) (len ys))
+               (if (fx> depth 12) (jp/jval-identical? a b) (arr-ident? xs ys 0 (fx+ depth 1)))))
          (_ nil)))
       ((jp/JObj ma)
        (match b
          ((jp/JObj mb)
-          (or (eq ma mb)
-              (and (fx= (len ma) (len mb))
-                   (if (fx> depth 64) (jp/jval-identical? a b) (obj-ident-fold? ma mb (fx+ depth 1))))))
+          (and (fx= (len ma) (len mb))
+               (if (fx> depth 12) (jp/jval-identical? a b) (obj-ident-fold? ma mb (fx+ depth 1)))))
          (_ nil)))
       (_ (jp/jval-identical? a b))))
 
