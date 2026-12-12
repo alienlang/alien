@@ -3235,7 +3235,7 @@ AdmStatus adm_store_handle_delete_file(AdmStoreHandle *h, const char *fname) {
 }
 
 AdmStatus adm_store_handle_list_engine_files(AdmStoreHandle *h, char names[][64], size_t cap, size_t *out_count) {
-    if (h == NULL || out_count == NULL) {
+    if (h == NULL || out_count == NULL || (names == NULL && cap > 0u)) {
         return ADM_ERR_BAD_ARG;
     }
     *out_count = 0u;

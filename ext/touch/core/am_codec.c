@@ -398,6 +398,7 @@ int am_amef_parse_header(const uint8_t *buf, size_t len, uint32_t *code_epoch, u
 
 int am_ammq_write_header(uint8_t *buf, uint16_t round, uint64_t token,
                          uint32_t measure_env_gen, uint32_t req_count) {
+    if (buf == NULL) return AM_ERR_INVALID;
     am_wr_u32(buf, AM_MAGIC_AMMQ);
     am_wr_u16(buf + 4, AM_PROTO_VERSION);
     am_wr_u16(buf + 6, round);
@@ -507,6 +508,11 @@ void am_pw_present_begin(AmPw *w, uint8_t depth, uint32_t total_title_bytes) {
 
 void am_pw_present_entry(AmPw *w, uint32_t screen_id, uint32_t root_id, uint8_t pres_kind,
                          const uint8_t *title, uint16_t title_len) {
+    if (w == NULL) return;
+    if (title_len != 0U && title == NULL) {
+        w->overflow = true;
+        return;
+    }
     uint8_t *p = pw_reserve(w, 11U + (uint32_t)title_len, false);
     if (p == NULL) return;
     am_wr_u32(p, screen_id);
@@ -562,6 +568,11 @@ void am_pw_set_i32(AmPw *w, uint32_t id, uint16_t prop, int32_t v) {
 }
 
 void am_pw_set_str(AmPw *w, uint32_t id, uint16_t prop, const uint8_t *s, uint16_t len) {
+    if (w == NULL) return;
+    if (len != 0U && s == NULL) {
+        w->overflow = true;
+        return;
+    }
     uint8_t *p = pw_reserve(w, 9U + (uint32_t)len, true);
     if (p == NULL) return;
     p[0] = AM_BP_SET_PROP_STR;
@@ -1088,6 +1099,7 @@ static int sd_begin(SdWalk *w, AmExecCtx *ctx, const uint8_t *desc, uint32_t des
 }
 
 int am_state_conforms(AmExecCtx *ctx, AmVal v, const uint8_t *desc, uint32_t desc_len) {
+    if (ctx == NULL || ctx->arena == NULL) return AM_ERR_INVALID;
     SdWalk w;
     size_t mark = ctx->arena->used;
     int root = sd_begin(&w, ctx, desc, desc_len);
@@ -1238,6 +1250,7 @@ static int enc_val(SdWalk *w, AmVal v, uint32_t tpos, uint32_t depth) {
 
 int am_amst_encode(AmExecCtx *ctx, AmVal state, const uint8_t *desc, uint32_t desc_len,
                    uint8_t *out, uint32_t cap, uint32_t *out_len) {
+    if (ctx == NULL || ctx->arena == NULL || out == NULL || out_len == NULL) return AM_ERR_INVALID;
     SdWalk w;
     size_t mark = ctx->arena->used;
     int root = sd_begin(&w, ctx, desc, desc_len);
@@ -1447,6 +1460,7 @@ static int dec_direct(SdWalk *w, uint32_t tpos, uint32_t depth, AmVal *out) {
 
 int am_amst_decode_direct(AmExecCtx *ctx, const uint8_t *buf, uint32_t len,
                           const uint8_t *desc, uint32_t desc_len, AmVal *out) {
+    if (ctx == NULL || ctx->arena == NULL || desc == NULL || out == NULL) return AM_ERR_INVALID;
     uint64_t sh;
     const uint8_t *edesc;
     uint32_t edl, voff;
@@ -1583,6 +1597,7 @@ static int dec_generic(SdWalk *w, uint32_t depth, AmVal *out) {
 }
 
 int am_amst_decode_amstval(AmExecCtx *ctx, const uint8_t *buf, uint32_t len, AmVal *out) {
+    if (ctx == NULL || ctx->arena == NULL || out == NULL) return AM_ERR_INVALID;
     uint64_t sh;
     const uint8_t *edesc;
     uint32_t edl, voff;
