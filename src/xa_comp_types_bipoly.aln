@@ -975,9 +975,11 @@
 
 ;; Generic return type of builtin `hn` at arity `argc`, preserving multi-value builtins like `ffi-f64-dot-norm-ptr`.
 (def xa-gtyp-bi-ret-type (hn argc)
-  (if (and (equal argc 3) (equal hn "ffi-f64-dot-norm-ptr"))
-    (list "values" (list "f64" "f64") t)
-    (xa-gtyp-norm-base (xa-typ-builtin-ret hn argc))))
+  (cond
+    ((and (equal argc 3) (equal hn "ffi-f64-dot-norm-ptr"))
+     (list "values" (list "f64" "f64") t))
+    ((and (equal argc 2) (equal hn "mod")) "int")
+    (t (xa-gtyp-norm-base (xa-typ-builtin-ret hn argc)))))
 
 ;; Collects expected normalized parameter types for a fixed-arity builtin used as a first-class value.
 (def xa-gtyp-bi-arg-types (bi arity idx acc)
