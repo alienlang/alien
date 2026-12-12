@@ -1230,54 +1230,68 @@ def acr_h3_qpack__enc_fields_static(fs: list[tuple[str, str]], acc: list[str]) -
 def acr_h3_qpack__qpack_encode_field_section_static(fields: list[tuple[str, str]]) -> str:
     return (bytes_byte(0) + bytes_byte(0) + acr_h3_qpack__enc_fields_static(fields, None))
 
-# Decode one static-only field line at off (rejecting dynamic refs and Huffman literals).
+# Decode one static-only field line at off (rejecting dynamic refs and Huffman literals), bounded by rem bytes.
 # local
-def acr_h3_qpack__dec_field_static(s: str, off: int) -> tuple[tuple[str, str], int] | None:
-    b = al_at(s, off)
-    if al_num_eq((b & 192), 192):
-        r = acr_h3_qpack__qpack_decode_int(s, off, 6)
-        if ((r is None) or (head(r) < 0) or (head(r) >= 99)):
-            return None
-        else:
-            return cons(
-                cons(acr_h3_qpack__qpack_static_name(head(r)), acr_h3_qpack__qpack_static_val(head(r))),
-                tail(r)
-            )
-    elif al_num_eq((b & 208), 80):
-        r = acr_h3_qpack__qpack_decode_int(s, off, 4)
-        if ((r is None) or (head(r) < 0) or (head(r) >= 99)):
-            return None
-        else:
-            v = acr_h3_qpack__qpack_decode_str(s, tail(r), 7, None, None, acr_h3_qpack__max_field_section_size())
-            if (v is None):
-                return None
-            else:
-                return cons(cons(acr_h3_qpack__qpack_static_name(head(r)), head(v)), tail(v))
-    elif al_num_eq((b & 224), 32):
-        nm = acr_h3_qpack__qpack_decode_str(s, off, 3, None, None, acr_h3_qpack__max_field_section_size())
-        if (nm is None):
-            return None
-        else:
-            v = acr_h3_qpack__qpack_decode_str(s, tail(nm), 7, None, None, acr_h3_qpack__max_field_section_size())
-            if (v is None):
-                return None
-            else:
-                return cons(cons(head(nm), head(v)), tail(v))
-    else:
+def acr_h3_qpack__dec_field_static(s: str, off: int, rem: int) -> tuple[tuple[str, str], int] | None:
+    if (rem < 0):
         return None
+    else:
+        b = al_at(s, off)
+        if al_num_eq((b & 192), 192):
+            r = acr_h3_qpack__qpack_decode_int(s, off, 6)
+            if ((r is None) or (head(r) < 0) or (head(r) >= 99)):
+                return None
+            else:
+                return cons(
+                    cons(acr_h3_qpack__qpack_static_name(head(r)), acr_h3_qpack__qpack_static_val(head(r))),
+                    tail(r)
+                )
+        elif al_num_eq((b & 208), 80):
+            r = acr_h3_qpack__qpack_decode_int(s, off, 4)
+            if ((r is None) or (head(r) < 0) or (head(r) >= 99)):
+                return None
+            else:
+                nm = acr_h3_qpack__qpack_static_name(head(r))
+                vbud = al_wrap((rem - al_len(nm)))
+                if (vbud < 0):
+                    return None
+                else:
+                    v = acr_h3_qpack__qpack_decode_str(s, tail(r), 7, None, None, vbud)
+                    if (v is None):
+                        return None
+                    else:
+                        return cons(cons(nm, head(v)), tail(v))
+        elif al_num_eq((b & 224), 32):
+            nm = acr_h3_qpack__qpack_decode_str(s, off, 3, None, None, rem)
+            if (nm is None):
+                return None
+            else:
+                vbud = al_wrap((rem - al_len(head(nm))))
+                if (vbud < 0):
+                    return None
+                else:
+                    v = acr_h3_qpack__qpack_decode_str(s, tail(nm), 7, None, None, vbud)
+                    if (v is None):
+                        return None
+                    else:
+                        return cons(cons(head(nm), head(v)), tail(v))
+        else:
+            return None
 
-# Decode static-only field lines enforcing RFC 9114 field section size and line limits.
+# Decode static-only field lines enforcing RFC 9114 field section size and line limits before allocating literals.
 # local
 def acr_h3_qpack__dec_fields_static(s: str, off: int, size: int, n: int, acc: list[tuple[str, str]]) -> list[tuple[str, str]] | None:
     if (off >= al_len(s)):
         return reverse(acc)
+    elif (n >= acr_h3_qpack__max_field_lines()):
+        return None
     else:
-        r = acr_h3_qpack__dec_field_static(s, off)
+        r = acr_h3_qpack__dec_field_static(s, off, al_wrap((al_wrap((acr_h3_qpack__max_field_section_size() - size)) - 32)))
         if (r is None):
             return None
         else:
             sz = al_wrap((size + al_wrap((32 + al_wrap((al_len(head(head(r))) + al_len(tail(head(r)))))))))
-            if ((sz > acr_h3_qpack__max_field_section_size()) or (n >= acr_h3_qpack__max_field_lines())):
+            if (sz > acr_h3_qpack__max_field_section_size()):
                 return None
             else:
                 return acr_h3_qpack__dec_fields_static(s, tail(r), sz, al_wrap((n + 1)), cons(head(r), acc))
@@ -1514,100 +1528,118 @@ def acr_h3_qpack__dyn_checked(tbl: AcrH3Qpack__QpackTable, abs_2: int, ric: int)
     else:
         return acr_h3_qpack__qpack_table_get_abs(tbl, abs_2)
 
-# Decode one dynamic-capable RFC 9204 Section 4.5 field line at off.
+# Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
 # local
-def acr_h3_qpack__dec_field_dyn(tbl: AcrH3Qpack__QpackTable, base: int, ric: int, s: str, off: int) -> tuple[tuple[str, str], int] | None:
-    b = al_at(s, off)
-    ht = acr_h3_qpack__qpacktable_huff(tbl)
-    lim = acr_h3_qpack__max_field_section_size()
-    if al_num_eq((b & 128), 128):
-        is_st = al_bool(al_num_eq((b & 64), 64))
-        r = acr_h3_qpack__qpack_decode_int(s, off, 6)
-        if (r is None):
-            return None
-        elif al_truthy(is_st):
-            if ((head(r) < 0) or (head(r) >= 99)):
-                return None
-            else:
-                return cons(
-                    cons(acr_h3_qpack__qpack_static_name(head(r)), acr_h3_qpack__qpack_static_val(head(r))),
-                    tail(r)
-                )
-        else:
-            e = acr_h3_qpack__dyn_checked(tbl, al_wrap((al_wrap((base - 1)) - head(r))), ric)
-            if (e is None):
-                return None
-            else:
-                return cons(cons(acr_h3_qpack__qpackentry_name(e), acr_h3_qpack__qpackentry_value(e)), tail(r))
-    elif al_num_eq((b & 240), 16):
-        r = acr_h3_qpack__qpack_decode_int(s, off, 4)
-        if (r is None):
-            return None
-        else:
-            e = acr_h3_qpack__dyn_checked(tbl, al_wrap((base + head(r))), ric)
-            if (e is None):
-                return None
-            else:
-                return cons(cons(acr_h3_qpack__qpackentry_name(e), acr_h3_qpack__qpackentry_value(e)), tail(r))
-    elif al_num_eq((b & 192), 64):
-        is_st = al_bool(al_num_eq((b & 16), 16))
-        r = acr_h3_qpack__qpack_decode_int(s, off, 4)
-        if (r is None):
-            return None
-        else:
-            v = acr_h3_qpack__qpack_decode_str(s, tail(r), 7, True, ht, lim)
-            if (v is None):
+def acr_h3_qpack__dec_field_dyn(tbl: AcrH3Qpack__QpackTable, base: int, ric: int, s: str, off: int, rem: int) -> tuple[tuple[str, str], int] | None:
+    if (rem < 0):
+        return None
+    else:
+        b = al_at(s, off)
+        ht = acr_h3_qpack__qpacktable_huff(tbl)
+        if al_num_eq((b & 128), 128):
+            is_st = al_bool(al_num_eq((b & 64), 64))
+            r = acr_h3_qpack__qpack_decode_int(s, off, 6)
+            if (r is None):
                 return None
             elif al_truthy(is_st):
                 if ((head(r) < 0) or (head(r) >= 99)):
                     return None
                 else:
-                    return cons(cons(acr_h3_qpack__qpack_static_name(head(r)), head(v)), tail(v))
+                    return cons(
+                        cons(acr_h3_qpack__qpack_static_name(head(r)), acr_h3_qpack__qpack_static_val(head(r))),
+                        tail(r)
+                    )
             else:
                 e = acr_h3_qpack__dyn_checked(tbl, al_wrap((al_wrap((base - 1)) - head(r))), ric)
                 if (e is None):
                     return None
                 else:
-                    return cons(cons(acr_h3_qpack__qpackentry_name(e), head(v)), tail(v))
-    elif al_num_eq((b & 224), 32):
-        nm = acr_h3_qpack__qpack_decode_str(s, off, 3, True, ht, lim)
-        if (nm is None):
-            return None
-        else:
-            v = acr_h3_qpack__qpack_decode_str(s, tail(nm), 7, True, ht, lim)
-            if (v is None):
+                    return cons(cons(acr_h3_qpack__qpackentry_name(e), acr_h3_qpack__qpackentry_value(e)), tail(r))
+        elif al_num_eq((b & 240), 16):
+            r = acr_h3_qpack__qpack_decode_int(s, off, 4)
+            if (r is None):
                 return None
             else:
-                return cons(cons(head(nm), head(v)), tail(v))
-    elif al_num_eq((b & 240), 0):
-        r = acr_h3_qpack__qpack_decode_int(s, off, 3)
-        if (r is None):
-            return None
-        else:
-            e = acr_h3_qpack__dyn_checked(tbl, al_wrap((base + head(r))), ric)
-            if (e is None):
-                return None
-            else:
-                v = acr_h3_qpack__qpack_decode_str(s, tail(r), 7, True, ht, lim)
-                if (v is None):
+                e = acr_h3_qpack__dyn_checked(tbl, al_wrap((base + head(r))), ric)
+                if (e is None):
                     return None
                 else:
-                    return cons(cons(acr_h3_qpack__qpackentry_name(e), head(v)), tail(v))
-    else:
-        return None
+                    return cons(cons(acr_h3_qpack__qpackentry_name(e), acr_h3_qpack__qpackentry_value(e)), tail(r))
+        elif al_num_eq((b & 192), 64):
+            is_st = al_bool(al_num_eq((b & 16), 16))
+            r = acr_h3_qpack__qpack_decode_int(s, off, 4)
+            if (r is None):
+                return None
+            else:
+                nm = (
+                    (None if ((head(r) < 0) or (head(r) >= 99)) else acr_h3_qpack__qpack_static_name(head(r)))
+                    if al_truthy(is_st)
+                    else (
+                        lambda e:
+                            (None if (e is None) else acr_h3_qpack__qpackentry_name(e))
+                    )(acr_h3_qpack__dyn_checked(tbl, al_wrap((al_wrap((base - 1)) - head(r))), ric))
+                )
+                if (nm is None):
+                    return None
+                else:
+                    vbud = al_wrap((rem - al_len(nm)))
+                    if (vbud < 0):
+                        return None
+                    else:
+                        v = acr_h3_qpack__qpack_decode_str(s, tail(r), 7, True, ht, vbud)
+                        if (v is None):
+                            return None
+                        else:
+                            return cons(cons(nm, head(v)), tail(v))
+        elif al_num_eq((b & 224), 32):
+            nm = acr_h3_qpack__qpack_decode_str(s, off, 3, True, ht, rem)
+            if (nm is None):
+                return None
+            else:
+                vbud = al_wrap((rem - al_len(head(nm))))
+                if (vbud < 0):
+                    return None
+                else:
+                    v = acr_h3_qpack__qpack_decode_str(s, tail(nm), 7, True, ht, vbud)
+                    if (v is None):
+                        return None
+                    else:
+                        return cons(cons(head(nm), head(v)), tail(v))
+        elif al_num_eq((b & 240), 0):
+            r = acr_h3_qpack__qpack_decode_int(s, off, 3)
+            if (r is None):
+                return None
+            else:
+                e = acr_h3_qpack__dyn_checked(tbl, al_wrap((base + head(r))), ric)
+                if (e is None):
+                    return None
+                else:
+                    vbud = al_wrap((rem - al_len(acr_h3_qpack__qpackentry_name(e))))
+                    if (vbud < 0):
+                        return None
+                    else:
+                        v = acr_h3_qpack__qpack_decode_str(s, tail(r), 7, True, ht, vbud)
+                        if (v is None):
+                            return None
+                        else:
+                            return cons(cons(acr_h3_qpack__qpackentry_name(e), head(v)), tail(v))
+        else:
+            return None
 
-# Decode dynamic field lines until end of section, enforcing size and line-count limits.
+# Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals.
 # local
 def acr_h3_qpack__dec_fields_dyn_loop(tbl: AcrH3Qpack__QpackTable, base: int, ric: int, s: str, off: int, size: int, n: int, acc: list[tuple[str, str]]) -> AcrH3Qpack__QpackDecRes:
     if (off >= al_len(s)):
         return acr_h3_qpack__make_qpackdecres(0, reverse(acc), ric, 0)
+    elif (n >= acr_h3_qpack__max_field_lines()):
+        return acr_h3_qpack__make_qpackdecres(2, None, 0, 512)
     else:
-        r = acr_h3_qpack__dec_field_dyn(tbl, base, ric, s, off)
+        r = acr_h3_qpack__dec_field_dyn(tbl, base, ric, s, off, al_wrap((al_wrap((acr_h3_qpack__max_field_section_size() - size)) - 32)))
         if (r is None):
             return acr_h3_qpack__make_qpackdecres(2, None, 0, 512)
         else:
             sz = al_wrap((size + al_wrap((32 + al_wrap((al_len(head(head(r))) + al_len(tail(head(r)))))))))
-            if ((sz > acr_h3_qpack__max_field_section_size()) or (n >= acr_h3_qpack__max_field_lines())):
+            if (sz > acr_h3_qpack__max_field_section_size()):
                 return acr_h3_qpack__make_qpackdecres(2, None, 0, 512)
             else:
                 return acr_h3_qpack__dec_fields_dyn_loop(tbl, base, ric, s, tail(r), sz, al_wrap((n + 1)), cons(head(r), acc))

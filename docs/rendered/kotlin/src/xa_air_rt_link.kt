@@ -857,8 +857,8 @@ fun xaAirRtSimdFact(rtn: Any?): Any? {
             rtn == "rt_fbip_ext_bytes_f32_beam_search" ||
             rtn == "rt_b_f32_vec_dot_rows" ||
             rtn == "rt_fbip_f32_vec_dot_rows" ||
-            stringEqAt(rtn, 0L, "rt_b_f64_beam_") != null ||
-            stringEqAt(rtn, 0L, "rt_fbip_f64_beam_") != null ||
+            (stringEqAt(rtn, 0L, "rt_b_f64_beam_")) != null ||
+            (stringEqAt(rtn, 0L, "rt_fbip_f64_beam_")) != null ||
             rtn == "rt_b_f32_beam_step" ||
             rtn == "rt_fbip_f32_beam_step" ||
             rtn == "rt_b_f32_beam_search" ||
@@ -879,15 +879,15 @@ fun xaAirRtSimdFact(rtn: Any?): Any? {
 fun xaAirRtNewBcloP(lbl: Any?, tbl: Any?, seen: Any?): Any? {
     return (lbl.size >= 7L &&
         charCodeAt(lbl, 0L) == 114L &&
-        stringEqAt(lbl, 0L, "rt_clo_") != null &&
-        xaSbHasP(lbl, tbl) != null &&
-        !(xaSbHasP(lbl, seen) != null))
+        (stringEqAt(lbl, 0L, "rt_clo_")) != null &&
+        (xaSbHasP(lbl, tbl)) != null &&
+        !((xaSbHasP(lbl, seen)) != null))
 }
 
 // Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
 // starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
 fun xaAirRtAddBclo(lbl: Any?, tbl: Any?, seen: Any?, acc: Any?): Any? {
-    if (stringp(lbl) && xaAirRtNewBcloP(lbl, tbl, seen) != null) {
+    if (stringp(lbl) && (xaAirRtNewBcloP(lbl, tbl, seen)) != null) {
         return Pair(xaSbPut(lbl, true, seen), Pair(lbl, acc))
     } else {
         return Pair(seen, acc)
@@ -947,7 +947,7 @@ fun xaAirRtScanListBclos(xs: Any?, stk: Any?, tbl: Any?, seen: Any?, acc: Any?):
                         val v = h2.first
                         when {
                             stringp(v) -> {
-                                if (xaAirRtNewBcloP(v, tbl, seen) != null) {
+                                if ((xaAirRtNewBcloP(v, tbl, seen)) != null) {
                                     return xaAirRtScanListBclos(tl, stk, tbl, xaSbPut(v, true, seen), Pair(v, acc))
                                 } else {
                                     return xaAirRtScanListBclos(tl, stk, tbl, seen, acc)
@@ -965,7 +965,7 @@ fun xaAirRtScanListBclos(xs: Any?, stk: Any?, tbl: Any?, seen: Any?, acc: Any?):
                     }
                 }
                 stringp(hd) -> {
-                    if (xaAirRtNewBcloP(hd, tbl, seen) != null) {
+                    if ((xaAirRtNewBcloP(hd, tbl, seen)) != null) {
                         return xaAirRtScanListBclos(tl, stk, tbl, xaSbPut(hd, true, seen), Pair(hd, acc))
                     } else {
                         return xaAirRtScanListBclos(tl, stk, tbl, seen, acc)
@@ -976,7 +976,7 @@ fun xaAirRtScanListBclos(xs: Any?, stk: Any?, tbl: Any?, seen: Any?, acc: Any?):
                         return xaAirRtScanListBclos(tl, stk, tbl, seen, acc)
                     } else {
                         val s = symbolToString(hd)
-                        if (xaAirRtNewBcloP(s, tbl, seen) != null) {
+                        if ((xaAirRtNewBcloP(s, tbl, seen)) != null) {
                             return xaAirRtScanListBclos(tl, stk, tbl, xaSbPut(s, true, seen), Pair(s, acc))
                         } else {
                             return xaAirRtScanListBclos(tl, stk, tbl, seen, acc)
@@ -1022,7 +1022,7 @@ fun xaAirRtCollectInstsBclos(insts: Any?, i: Any?, n: Any?, tbl: Any?, seen: Any
         val args = xaAirInstArgs(ins)
         if (op.size == 9L && op == "h.clo.new") {
             val lbl = xaAirRtResolveCloLbl(xaAirVCalleeName(args))
-            val res1 = if (stringp(lbl) && xaAirRtNewBcloP(lbl, tbl, seen) != null) xaAirRtScanListBclos(args, null, tbl, xaSbPut(lbl, true, seen), Pair(lbl, acc)) else xaAirRtScanListBclos(args, null, tbl, seen, acc)
+            val res1 = if (stringp(lbl) && (xaAirRtNewBcloP(lbl, tbl, seen)) != null) xaAirRtScanListBclos(args, null, tbl, xaSbPut(lbl, true, seen), Pair(lbl, acc)) else xaAirRtScanListBclos(args, null, tbl, seen, acc)
             return xaAirRtCollectInstsBclos(insts, i + 1L, n, tbl, res1.first, res1.second)
         } else {
             val res1 = xaAirRtScanListBclos(args, null, tbl, seen, acc)
@@ -1267,7 +1267,7 @@ fun xaAirRtShakeFnRefsInst(ins: Any?, acc: Any?): Any? {
                 when {
                     tg == "imm-sym" -> {
                         val s = if (stringp(v)) v else v.toString()
-                        if (s == "t" || s == "nil" || stringEqAt(s, 0L, "rt_") != null) {
+                        if (s == "t" || s == "nil" || (stringEqAt(s, 0L, "rt_")) != null) {
                             return Pair(s, acc)
                         } else {
                             return Pair("rt_intern_buf", Pair(s, acc))
@@ -1543,7 +1543,7 @@ private fun xaAirRtScanQvalLoop(stk: Any?, flags: Any?): Any? {
             }
             vecp(x) -> {
                 val n = x.size
-                val staged = (n == 0L || xaInitQvecStagedP(slot, n) != null)
+                val staged = (n == 0L || (xaInitQvecStagedP(slot, n)) != null)
                 val slot1 = run {
                     when {
                         n == 0L -> {
@@ -1572,7 +1572,7 @@ private fun xaAirRtScanQvalLoop(stk: Any?, flags: Any?): Any? {
                             error("Malformed vector literal: improper argument list")
                         } else {
                             val n = xaListLen(elems)
-                            val staged = (n == 0L || xaInitQvecStagedP(slot, n) != null)
+                            val staged = (n == 0L || (xaInitQvecStagedP(slot, n)) != null)
                             val slot1 = run {
                                 when {
                                     n == 0L -> {
@@ -1719,7 +1719,7 @@ private fun xaAirRtInstsHasImmfP(insts: Any?, i: Any?, n: Any?): Any? {
         i >= n -> {
             return null
         }
-        xaAirRtOpsHasImmfP(xaAirInstArgs(xaAirVInstAt(insts, i))) != null -> {
+        (xaAirRtOpsHasImmfP(xaAirInstArgs(xaAirVInstAt(insts, i)))) != null -> {
             return true
         }
         else -> {
@@ -1734,13 +1734,13 @@ private fun xaAirRtBlksHasImmfP(blks: Any?, i: Any?, n: Any?): Any? {
         i >= n -> {
             return null
         }
-        run {
+        (run {
             val blk = xaAirVBlkAt(blks, i)
             val insts = xaAirBlkInsts(blk)
             val tm = xaAirBlkTerm(blk)
-            (xaAirRtInstsHasImmfP(insts, 0L, xaAirVNinsts(insts)) != null ||
+            ((xaAirRtInstsHasImmfP(insts, 0L, xaAirVNinsts(insts))) != null ||
                 (tm != null && xaAirRtOpsHasImmfP(xaAirTermArgs(tm)) != null))
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -1755,10 +1755,10 @@ fun xaAirRtScanFnsImmfP(fns: Any?): Any? {
         fns == null -> {
             return null
         }
-        run {
+        (run {
             val blks = xaAirFnBlocks(fns.first)
             xaAirRtBlksHasImmfP(blks, 0L, xaAirVNblks(blks))
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -1920,7 +1920,7 @@ private fun xaAirRtRawFpxRefs(hd: Any?, target: Any?, acc: Any?): Any? {
         }
     }
     val chain = if (refs != null) xaAirRtTargetChain(target) else null
-    if (xaAirRtInListP("x86-64", chain) != null || xaAirRtInListP("wasm32", chain) != null) {
+    if ((xaAirRtInListP("x86-64", chain)) != null || (xaAirRtInListP("wasm32", chain)) != null) {
         return xaRevPrepend(refs, acc)
     } else {
         return acc
@@ -2209,8 +2209,8 @@ fun xaAirRtDropPalData(forms: Any?, palM: Any?, keepFfi: Any?, acc: Any?): Any? 
                     xaAirRtKwStr(f.first) == "data" &&
                     pairp(f.second) &&
                     stringp(nth(1L, f)) &&
-                    xaSbHasP(nth(1L, f), palM) != null &&
-                    !(keepFfi != null && xaAirRtPalFfiStrP(nth(1L, f)) != null)) {
+                    (xaSbHasP(nth(1L, f), palM)) != null &&
+                    !(keepFfi != null && (xaAirRtPalFfiStrP(nth(1L, f))) != null)) {
                     acc
                 } else {
                     Pair(f, acc)
@@ -2479,18 +2479,18 @@ private fun xaAirRtDietHasSubP(s: Any?, pat: Any?): Any? {
 // Accumulate lower 8 capability bits (flt, fut, f64v, f32v, i64v, i32v, u8v, slice) for symbol `nm`.
 private fun xaAirRtDietRefBitsLo(nm: Any?, bits: Any?): Any? {
     val b0 = run {
-        if (xaAirRtDietHasSubP(nm, "f64") != null ||
-            xaAirRtDietHasSubP(nm, "f32") != null ||
-            xaAirRtDietHasSubP(nm, "f16") != null ||
-            xaAirRtDietHasSubP(nm, "ryu") != null ||
-            xaAirRtDietHasSubP(nm, "parse_lisp") != null ||
-            xaAirRtDietHasSubP(nm, "ffi_") != null ||
-            xaAirRtDietHasSubP(nm, "json") != null ||
-            xaAirRtDietHasSubP(nm, "raws") != null ||
-            xaAirRtDietHasSubP(nm, "adc_") != null ||
-            xaAirRtDietHasSubP(nm, "beam_") != null ||
-            xaAirRtDietHasSubP(nm, "rng_") != null ||
-            xaAirRtDietHasSubP(nm, "code_rows") != null ||
+        if ((xaAirRtDietHasSubP(nm, "f64")) != null ||
+            (xaAirRtDietHasSubP(nm, "f32")) != null ||
+            (xaAirRtDietHasSubP(nm, "f16")) != null ||
+            (xaAirRtDietHasSubP(nm, "ryu")) != null ||
+            (xaAirRtDietHasSubP(nm, "parse_lisp")) != null ||
+            (xaAirRtDietHasSubP(nm, "ffi_")) != null ||
+            (xaAirRtDietHasSubP(nm, "json")) != null ||
+            (xaAirRtDietHasSubP(nm, "raws")) != null ||
+            (xaAirRtDietHasSubP(nm, "adc_")) != null ||
+            (xaAirRtDietHasSubP(nm, "beam_")) != null ||
+            (xaAirRtDietHasSubP(nm, "rng_")) != null ||
+            (xaAirRtDietHasSubP(nm, "code_rows")) != null ||
             nm == "rt_b_i64_vec_hash_sum" ||
             nm == "rt_b_i64_vec_radix_part8") {
             bits or 1L
@@ -2499,10 +2499,10 @@ private fun xaAirRtDietRefBitsLo(nm: Any?, bits: Any?): Any? {
         }
     }
     val b1 = run {
-        if (stringEqAt(nm, 0L, "rt_b_future") != null ||
-            stringEqAt(nm, 0L, "rt_b_force") != null ||
-            stringEqAt(nm, 0L, "rt_clo_future") != null ||
-            stringEqAt(nm, 0L, "rt_clo_force") != null ||
+        if ((stringEqAt(nm, 0L, "rt_b_future")) != null ||
+            (stringEqAt(nm, 0L, "rt_b_force")) != null ||
+            (stringEqAt(nm, 0L, "rt_clo_future")) != null ||
+            (stringEqAt(nm, 0L, "rt_clo_force")) != null ||
             nm == "rt_acr_future" ||
             nm == "rt_acr_force" ||
             nm == "rt_pool_exec_future") {
@@ -2512,11 +2512,11 @@ private fun xaAirRtDietRefBitsLo(nm: Any?, bits: Any?): Any? {
         }
     }
     val b2 = run {
-        if (xaAirRtDietHasSubP(nm, "f64_vec") != null ||
-            xaAirRtDietHasSubP(nm, "f64v") != null ||
-            xaAirRtDietHasSubP(nm, "adc_") != null ||
-            xaAirRtDietHasSubP(nm, "beam_") != null ||
-            xaAirRtDietHasSubP(nm, "code_rows") != null ||
+        if ((xaAirRtDietHasSubP(nm, "f64_vec")) != null ||
+            (xaAirRtDietHasSubP(nm, "f64v")) != null ||
+            (xaAirRtDietHasSubP(nm, "adc_")) != null ||
+            (xaAirRtDietHasSubP(nm, "beam_")) != null ||
+            (xaAirRtDietHasSubP(nm, "code_rows")) != null ||
             nm == "rt_b_i64_vec_hash_sum" ||
             nm == "rt_b_i64_vec_radix_part8") {
             b1 or 4L
@@ -2525,21 +2525,21 @@ private fun xaAirRtDietRefBitsLo(nm: Any?, bits: Any?): Any? {
         }
     }
     val b3 = run {
-        if (xaAirRtDietHasSubP(nm, "f32_vec") != null ||
-            xaAirRtDietHasSubP(nm, "f32v") != null ||
-            xaAirRtDietHasSubP(nm, "beam_") != null ||
-            xaAirRtDietHasSubP(nm, "rng_") != null) {
+        if ((xaAirRtDietHasSubP(nm, "f32_vec")) != null ||
+            (xaAirRtDietHasSubP(nm, "f32v")) != null ||
+            (xaAirRtDietHasSubP(nm, "beam_")) != null ||
+            (xaAirRtDietHasSubP(nm, "rng_")) != null) {
             b2 or 8L
         } else {
             b2
         }
     }
     val b4 = run {
-        if (xaAirRtDietHasSubP(nm, "i64_vec") != null ||
-            xaAirRtDietHasSubP(nm, "i64v") != null ||
-            xaAirRtDietHasSubP(nm, "ecc_") != null ||
-            xaAirRtDietHasSubP(nm, "pq_") != null ||
-            xaAirRtDietHasSubP(nm, "pqmul") != null ||
+        if ((xaAirRtDietHasSubP(nm, "i64_vec")) != null ||
+            (xaAirRtDietHasSubP(nm, "i64v")) != null ||
+            (xaAirRtDietHasSubP(nm, "ecc_")) != null ||
+            (xaAirRtDietHasSubP(nm, "pq_")) != null ||
+            (xaAirRtDietHasSubP(nm, "pqmul")) != null ||
             nm == "rt_b_i32_vec_hist") {
             b3 or 16L
         } else {
@@ -2547,9 +2547,9 @@ private fun xaAirRtDietRefBitsLo(nm: Any?, bits: Any?): Any? {
         }
     }
     val b5 = run {
-        if (xaAirRtDietHasSubP(nm, "i32_vec") != null ||
-            xaAirRtDietHasSubP(nm, "i32v") != null ||
-            xaAirRtDietHasSubP(nm, "beam_") != null ||
+        if ((xaAirRtDietHasSubP(nm, "i32_vec")) != null ||
+            (xaAirRtDietHasSubP(nm, "i32v")) != null ||
+            (xaAirRtDietHasSubP(nm, "beam_")) != null ||
             nm == "rt_b_f64_vec_filter_sel") {
             b4 or 32L
         } else {
@@ -2557,15 +2557,15 @@ private fun xaAirRtDietRefBitsLo(nm: Any?, bits: Any?): Any? {
         }
     }
     val b6 = run {
-        if (xaAirRtDietHasSubP(nm, "u8_vec") != null ||
-            xaAirRtDietHasSubP(nm, "u8v") != null ||
-            xaAirRtDietHasSubP(nm, "u8_copy") != null ||
-            xaAirRtDietHasSubP(nm, "u8_fill") != null ||
-            xaAirRtDietHasSubP(nm, "u8_set") != null ||
-            xaAirRtDietHasSubP(nm, "beam_") != null ||
-            xaAirRtDietHasSubP(nm, "code_rows") != null ||
-            xaAirRtDietHasSubP(nm, "pread_u8") != null ||
-            xaAirRtDietHasSubP(nm, "mmap_read_u8") != null ||
+        if ((xaAirRtDietHasSubP(nm, "u8_vec")) != null ||
+            (xaAirRtDietHasSubP(nm, "u8v")) != null ||
+            (xaAirRtDietHasSubP(nm, "u8_copy")) != null ||
+            (xaAirRtDietHasSubP(nm, "u8_fill")) != null ||
+            (xaAirRtDietHasSubP(nm, "u8_set")) != null ||
+            (xaAirRtDietHasSubP(nm, "beam_")) != null ||
+            (xaAirRtDietHasSubP(nm, "code_rows")) != null ||
+            (xaAirRtDietHasSubP(nm, "pread_u8")) != null ||
+            (xaAirRtDietHasSubP(nm, "mmap_read_u8")) != null ||
             nm == "rt_b_f64_vec_mask_filter" ||
             nm == "rt_b_i32_vec_mask_range" ||
             nm == "rt_b_i64_vec_count_distinct_sel" ||
@@ -2577,7 +2577,7 @@ private fun xaAirRtDietRefBitsLo(nm: Any?, bits: Any?): Any? {
             b5
         }
     }
-    if (xaAirRtDietHasSubP(nm, "slice") != null) {
+    if ((xaAirRtDietHasSubP(nm, "slice")) != null) {
         return b6 or 128L
     } else {
         return b6

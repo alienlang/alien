@@ -2795,7 +2795,9 @@ xa_air_opt_dp_keep_vl(Ks, AddM, Out) ->
             xa_air_opt_dp_keep_vl(
                 al_cdr(Ks),
                 AddM,
-                case (is_list(K) andalso (al_len(K) >= 3) andalso al_truthy(string_eq_at(K, 0, "vl:"))) of
+                case (is_list(K) andalso
+                    (al_len(K) >= 3) andalso
+                    (al_truthy(string_eq_at(K, 0, "vl:")) orelse al_truthy(string_eq_at(K, 0, "vb:")))) of
                     true -> al_put(Out, K, maps:get(K, AddM, nil));
                     false -> Out
                 end

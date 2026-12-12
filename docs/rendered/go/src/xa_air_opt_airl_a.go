@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5017,7 +5017,7 @@ func xaAirUivChkInsts(insts any, i int64, n int64, iv any, ivBits any, backVar a
 				alCons(d0, sars),
 			)
 		} else if (alTruthy(one) &&
-			alEqual(op, "l.add") &&
+			(alEqual(op, "l.add") || alEqual(op, "l.sub")) &&
 			(stepOp == nil) &&
 			pairp(args) &&
 			pairp(alTail(args)) &&
@@ -5194,7 +5194,7 @@ func xaAirUivSrcRng(src any, valtbl any) any {
 	}
 }
 
-// Prove zero 61-bit wraparound for both `iv - 1` and `iv + step` using header param range and `step-src` range.
+// Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, and `iv - step` using header param range and `step-src` range.
 // local
 func xaAirUivNowrapP(ivFs any, stepSrc any, valtbl any) any {
 	ir := xaAirOptKbParamRng(ivFs)
@@ -5203,7 +5203,9 @@ func xaAirUivNowrapP(ivFs any, stepSrc any, valtbl any) any {
 		pairp(sr) &&
 		((alHead(ir) - 1) >= -576460752303423488) &&
 		((alHead(ir) + alHead(sr)) >= -576460752303423488) &&
-		((alTail(ir) + alTail(sr)) <= 576460752303423487))
+		((alTail(ir) + alTail(sr)) <= 576460752303423487) &&
+		((alHead(ir) - alTail(sr)) >= -576460752303423488) &&
+		((alTail(ir) - alHead(sr)) <= 576460752303423487))
 }
 
 // True when `opnd` is loop-invariant wrt loop header `hbid` (defined in `pre-bid` or an immediate, or `l.val.bits` of a
@@ -5322,7 +5324,14 @@ func xaAirUivRwInsts(insts any, i int64, n int64, ivBits any, ivU any, addVar an
 				acc,
 			)
 		} else if (alTruthy(one) && alEqual(d0, addVar)) {
-			nins := xaAirMkInst(dsts, "l.add", []any{[]any{alSym("var"), ivU}, stepU}, nil, xaAirInstSrc(ins), nil)
+			nins := xaAirMkInst(
+				dsts,
+				xaAirInstOp(ins),
+				[]any{[]any{alSym("var"), ivU}, stepU},
+				nil,
+				xaAirInstSrc(ins),
+				nil,
+			)
 			return xaAirUivRwInsts(
 				insts,
 				alWrap((i + 1)),
@@ -5338,14 +5347,27 @@ func xaAirUivRwInsts(insts any, i int64, n int64, ivBits any, ivU any, addVar an
 				alCons(nins, acc),
 			)
 		} else if (alTruthy(one) && (!(alGet(sarM, d0) == nil))) {
-			nins := xaAirMkInst(
-				dsts,
-				"l.sub",
-				[]any{[]any{alSym("var"), ivU}, []any{alSym("imm-i"), 1}},
-				nil,
-				xaAirInstSrc(ins),
-				nil,
-			)
+			nins := func() any {
+				if alEq(alGet(sarM, d0), alSym("id")) {
+					return xaAirMkInst(
+						dsts,
+						"l.or",
+						[]any{[]any{alSym("var"), ivU}, []any{alSym("imm-i"), 0}},
+						nil,
+						xaAirInstSrc(ins),
+						nil,
+					)
+				} else {
+					return xaAirMkInst(
+						dsts,
+						"l.sub",
+						[]any{[]any{alSym("var"), ivU}, []any{alSym("imm-i"), 1}},
+						nil,
+						xaAirInstSrc(ins),
+						nil,
+					)
+				}
+			}()
 			return xaAirUivRwInsts(
 				insts,
 				alWrap((i + 1)),
@@ -5511,6 +5533,16 @@ func xaAirUivNoFactRefsP(vs any, fm any) any {
 	}
 }
 
+// Insert bare `(l.sar iv-bits 3)` dsts into `sar-m` mapped to `'id`.
+// local
+func xaAirUivAddIdSars(sars any, m any) any {
+	if (sars == nil) {
+		return m
+	} else {
+		return xaAirUivAddIdSars(alTail(sars), alPut(m, alHead(sars), alSym("id")))
+	}
+}
+
 // Attempt to unbox one tagged-fixnum IV parameter of a single-preheader loop header `hbid` in `fn`.
 // local
 func xaAirUivTryParam(fn any, blks any, hbid any, preBid any, pos int64, valtbl any) any {
@@ -5545,12 +5577,12 @@ func xaAirUivTryParam(fn any, blks any, hbid any, preBid any, pos int64, valtbl 
 				sub8M := nth(1, ur)
 				cmps := nth(2, ur)
 				sars := nth(3, ur)
-				sarM := xaAirUivCheckSub8s(blks, 0, alLen(blks), sub8M, map[any]any{})
+				sarM0 := xaAirUivCheckSub8s(blks, 0, alLen(blks), sub8M, map[any]any{})
+				sarM := func() any { if (sarM0 == nil) { return nil }; return xaAirUivAddIdSars(sars, sarM0) }()
 				stepSrc := xaAirUivInvSrc(stepOp, preBid, hbid, blks, valtbl)
 				limR := xaAirUivBuildCmps(cmps, preBid, hbid, blks, valtbl, nil)
 				frefs := xaAirUivFactRefs(fn, blks, 0, alLen(blks), xaAirDbpMarkPfacts(xaAirFnParams(fn), map[any]any{}))
 				if ((sarM == nil) ||
-					(!(sars == nil)) ||
 					(stepSrc == nil) ||
 					(limR == nil) ||
 					(!(alTruthy(xaAirUivNowrapP(ivFs, stepSrc, valtbl)))) ||

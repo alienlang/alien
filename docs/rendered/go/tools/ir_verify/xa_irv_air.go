@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2900,19 +2900,57 @@ func xavAirMemValueErr(dsts XaiStrPairList, op string, mty string, rem any, valT
 	}
 }
 
+// True when `op` writes memory (store or atomic RMW), forbidding static read-only `(data ...)` as its base.
+// local
+func xavAirMemWriteOpP(op string) bool {
+	return (alEqual(op, "l.store") ||
+		alEqual(op, "l.store.vol") ||
+		alEqual(op, "l.store.rel") ||
+		alEqual(op, "l.store.sc") ||
+		alEqual(op, "l.storex") ||
+		alEqual(op, "l.store.wb") ||
+		alEqual(op, "v.store") ||
+		alEqual(op, "l.cas") ||
+		alEqual(op, "l.xchg") ||
+		alEqual(op, "l.xadd"))
+}
+
+// True when `x` is a static `(data ...)` operand.
+// local
+func xavAirDataOpndP(x any) bool {
+	return (pairp(x) && alEqual(xavAirId(alHead(x)), "data"))
+}
+
+// Validate optional `scale` and `off` operands of `l.loadx` / `l.storex` are i64.
+// local
+func xavAirIdxTailErr(op string, rem any, valTy XaiStrStrMap) *string {
+	stP := alEqual(op, "l.storex")
+	nrem := xavListLen(rem)
+	scErr := func() any { if (nrem >= func() any { if alTruthy(stP) { return 4 }; return 3 }()) { return xavAirOpndInErr(xavAirNthOpnd(rem, 2), "i64", valTy, alCat(op, " scale")) }; return nil }()
+	return alOr(
+		scErr,
+		func() any {
+			return func() any { if (nrem >= func() any { if alTruthy(stP) { return 5 }; return 4 }()) { return xavAirOpndInErr(xavAirNthOpnd(rem, 3), "i64", valTy, alCat(op, " offset")) }; return nil }()
+		},
+	)
+}
+
 // Typing of memory and atomic ops (xa-air-v-check-inst-typing): a valid leading (type T) on every typed access (never
-// ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base,
-// and an i64 offset or index.
+// ptr: a raw pointer that leaves SSA escapes Rule P1), T equal to the loaded or stored value type, a val/ptr base
+// (never immutable `(data ...)` on writes), and i64 offset/index/scale operands.
 func xavAirMemTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrMap) *string {
 	mty := xavAirLeadTy(args)
 	rem := xavAirAfterTy(args)
+	baseOp := xavAirNthOpnd(rem, 0)
 	if (alTruthy(xavAirType0OpP(op)) && (mty == nil)) {
 		return alCat(op, " requires a leading (type T) operand")
 	} else if ((!(mty == nil)) && (!alTruthy(xavAirValidTyP(mty)))) {
 		return alCat(op, " has an invalid (type ", mty, ")")
+	} else if (alTruthy(xavAirMemWriteOpP(op)) && alTruthy(xavAirDataOpndP(baseOp))) {
+		return alCat(op, " illegal on immutable static data base")
 	} else {
 		return alOr(
-			xavAirOpndInErr(xavAirNthOpnd(rem, 0), "mem-base", valTy, alCat(op, " memory base")),
+			xavAirOpndInErr(baseOp, "mem-base", valTy, alCat(op, " memory base")),
 			func() any {
 				return alOr(
 					xavAirOpndInErr(
@@ -2922,7 +2960,12 @@ func xavAirMemTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrSt
 						alCat(op, func() any { if (alEqual(op, "l.loadx") || alEqual(op, "l.storex")) { return " index" }; return " offset" }()),
 					),
 					func() any {
-						return xavAirMemValueErr(dsts, op, xavAirTyName(mty), rem, valTy)
+						return alOr(
+							func() any { if (alEqual(op, "l.loadx") || alEqual(op, "l.storex")) { return xavAirIdxTailErr(op, rem, valTy) }; return nil }(),
+							func() any {
+								return xavAirMemValueErr(dsts, op, xavAirTyName(mty), rem, valTy)
+							},
+						)
 					},
 				)
 			},
@@ -3081,13 +3124,46 @@ func xavAirLMiscTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStr
 			return "l.select arm types must match its destination type"
 		}
 	} else if alEqual(op, "l.fcmp") {
-		rem := func() any { if alTruthy(xavAirSymOpndP(a0)) { return alTail(args) }; return args }()
+		hasP := xavAirSymOpndP(a0)
+		rem := func() any { if alTruthy(hasP) { return alTail(args) }; return args }()
+		p0 := func() any { if alTruthy(hasP) { return stringDowncase(alStr(nth(1, a0))) }; return "eq" }()
+		pok := (alEqual(p0, "eq") ||
+			alEqual(p0, "ne") ||
+			alEqual(p0, "lt") ||
+			alEqual(p0, "le") ||
+			alEqual(p0, "gt") ||
+			alEqual(p0, "ge") ||
+			alEqual(p0, "oeq") ||
+			alEqual(p0, "one") ||
+			alEqual(p0, "olt") ||
+			alEqual(p0, "ole") ||
+			alEqual(p0, "ogt") ||
+			alEqual(p0, "oge") ||
+			alEqual(p0, "ueq") ||
+			alEqual(p0, "une") ||
+			alEqual(p0, "ult") ||
+			alEqual(p0, "ule") ||
+			alEqual(p0, "ugt") ||
+			alEqual(p0, "uge") ||
+			alEqual(p0, "ord") ||
+			alEqual(p0, "uno") ||
+			alEqual(p0, "==") ||
+			alEqual(p0, "!=") ||
+			alEqual(p0, "<") ||
+			alEqual(p0, "<=") ||
+			alEqual(p0, ">") ||
+			alEqual(p0, ">="))
 		t0 := xavAirOpndTy(xavAirNthOpnd(rem, 0), valTy)
 		t1 := xavAirOpndTy(xavAirNthOpnd(rem, 1), valTy)
 		return alOr(
-			xavAirDst1Err(dsts, "b1", op),
+			func() any { if alTruthy(pok) { return nil }; return alCat("l.fcmp unknown predicate: ", p0) }(),
 			func() any {
-				return func() any { if (alTruthy(xavAirTyInP(t0, "float")) && alEqual(t0, t1)) { return nil }; return "l.fcmp expects matching float operands" }()
+				return alOr(
+					xavAirDst1Err(dsts, "b1", op),
+					func() any {
+						return func() any { if (alTruthy(xavAirTyInP(t0, "float")) && alEqual(t0, t1)) { return nil }; return "l.fcmp expects matching float operands" }()
+					},
+				)
 			},
 		)
 	} else if (alEqual(op, "l.fadd") ||

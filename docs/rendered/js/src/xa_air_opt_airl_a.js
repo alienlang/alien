@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 158 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2984,7 +2984,7 @@ function xaAirUivChkInsts(insts, i, n, iv, ivBits, backVar, valtbl, blks, stepOp
       (xaAirVOpArg1(nth(1n, args)) === 3n))) {
       return xaAirUivChkInsts(insts, al_wrap((i + 1n)), n, iv, ivBits, backVar, valtbl, blks, stepOp, sub8M, cmps, cons(d0, sars));
     } else if ((al_truthy(one) &&
-      al_equal(op, "l.add") &&
+      (al_equal(op, "l.add") || al_equal(op, "l.sub")) &&
       (stepOp === null) &&
       pairp(args) &&
       pairp(tail(args)) &&
@@ -3157,7 +3157,7 @@ function xaAirUivSrcRng(src, valtbl) {
   }
 }
 
-/** Prove zero 61-bit wraparound for both `iv - 1` and `iv + step` using header param range and `step-src` range. */
+/** Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, and `iv - step` using header param range and `step-src` range. */
 // local
 function xaAirUivNowrapP(ivFs, stepSrc, valtbl) {
   const ir = xaAirOptKbParamRng(ivFs);
@@ -3170,7 +3170,13 @@ function xaAirUivNowrapP(ivFs, stepSrc, valtbl) {
         al_bool(((head(ir) - 1n) >= -576460752303423488n)) &&
         (
           al_bool(((head(ir) + head(sr)) >= -576460752303423488n)) &&
-          al_bool(((tail(ir) + tail(sr)) <= 576460752303423487n))
+          (
+            al_bool(((tail(ir) + tail(sr)) <= 576460752303423487n)) &&
+            (
+              al_bool(((head(ir) - tail(sr)) >= -576460752303423488n)) &&
+              al_bool(((tail(ir) - head(sr)) <= 576460752303423487n))
+            )
+          )
         )
       )
     )
@@ -3270,10 +3276,14 @@ function xaAirUivRwInsts(insts, i, n, ivBits, ivU, addVar, stepU, backVar, sub8M
       (al_equal(d0, ivBits) || al_equal(d0, backVar) || al_truthy(xaAirH2lBceMemP(d0, sub8M))))) {
       return xaAirUivRwInsts(insts, al_wrap((i + 1n)), n, ivBits, ivU, addVar, stepU, backVar, sub8M, sarM, cmpM, acc);
     } else if ((al_truthy(one) && al_equal(d0, addVar))) {
-      const nins = xaAirMkInst(dsts, "l.add", [[sym("var"), ivU], stepU], null, xaAirInstSrc(ins), null);
+      const nins = xaAirMkInst(dsts, xaAirInstOp(ins), [[sym("var"), ivU], stepU], null, xaAirInstSrc(ins), null);
       return xaAirUivRwInsts(insts, al_wrap((i + 1n)), n, ivBits, ivU, addVar, stepU, backVar, sub8M, sarM, cmpM, cons(nins, acc));
     } else if ((al_truthy(one) && (!((sarM.get(d0) ?? null) === null)))) {
-      const nins = xaAirMkInst(dsts, "l.sub", [[sym("var"), ivU], [sym("imm-i"), 1n]], null, xaAirInstSrc(ins), null);
+      const nins = (
+        al_eq((sarM.get(d0) ?? null), sym("id"))
+          ? xaAirMkInst(dsts, "l.or", [[sym("var"), ivU], [sym("imm-i"), 0n]], null, xaAirInstSrc(ins), null)
+          : xaAirMkInst(dsts, "l.sub", [[sym("var"), ivU], [sym("imm-i"), 1n]], null, xaAirInstSrc(ins), null)
+      );
       return xaAirUivRwInsts(insts, al_wrap((i + 1n)), n, ivBits, ivU, addVar, stepU, backVar, sub8M, sarM, cmpM, cons(nins, acc));
     } else if ((al_truthy(one) && (!((cmpM.get(d0) ?? null) === null)))) {
       const nins = xaAirMkInst(
@@ -3389,6 +3399,16 @@ function xaAirUivNoFactRefsP(vs, fm) {
   }
 }
 
+/** Insert bare `(l.sar iv-bits 3)` dsts into `sar-m` mapped to `'id`. */
+// local
+function xaAirUivAddIdSars(sars, m) {
+  if ((sars === null)) {
+    return m;
+  } else {
+    return xaAirUivAddIdSars(tail(sars), mapPut(m, head(sars), sym("id")));
+  }
+}
+
 /** Attempt to unbox one tagged-fixnum IV parameter of a single-preheader loop header `hbid` in `fn`. */
 // local
 /** @param {bigint} pos */
@@ -3425,12 +3445,12 @@ function xaAirUivTryParam(fn, blks, hbid, preBid, pos, valtbl) {
         const sub8M = nth(1n, ur);
         const cmps = nth(2n, ur);
         const sars = nth(3n, ur);
-        const sarM = xaAirUivCheckSub8s(blks, 0n, al_len(blks), sub8M, new Map());
+        const sarM0 = xaAirUivCheckSub8s(blks, 0n, al_len(blks), sub8M, new Map());
+        const sarM = ((sarM0 === null) ? null : xaAirUivAddIdSars(sars, sarM0));
         const stepSrc = xaAirUivInvSrc(stepOp, preBid, hbid, blks, valtbl);
         const limR = xaAirUivBuildCmps(cmps, preBid, hbid, blks, valtbl, null);
         const frefs = xaAirUivFactRefs(fn, blks, 0n, al_len(blks), xaAirDbpMarkPfacts(xaAirFnParams(fn), new Map()));
         if (((sarM === null) ||
-          (!(sars === null)) ||
           (stepSrc === null) ||
           (limR === null) ||
           (!(al_truthy(xaAirUivNowrapP(ivFs, stepSrc, valtbl)))) ||

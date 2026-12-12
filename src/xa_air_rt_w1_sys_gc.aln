@@ -6,41 +6,41 @@
 ;;; --------------------------------------------------------------------------
 
 ;; Shared inline Cheney copy-or-forward AST form for a moving heap pointer `op` (header `chdr`, tag `tg`) stored
-;; into `[dst-base + dst-off]`. When `maj-p` is non-nil, >= 256 KiB objects return `(to_p, scan)` for LOS promotion.
+;; into `[dst-base + dst-off]`. When `maj-p` is non-nil, >= 256 KiB LOS-eligible leaves pause inside the `>= 40` arm.
 (def xa-air-rt-w1s-gc-copy-slot (op chdr tg dst-base dst-off maj-p)
   (list 'if (list '!= chdr 6152)
     (list 'if (list '!= (list 'and chdr 1) 0)
       (list 'store 'i64 (list 'i64->ptr dst-base) dst-off (list 'or (list '- chdr 1) tg))
-      (cons 'let
-        (cons (list (list 'ctot 'i64 (list 'shr chdr 8)))
-          (append
-            (if maj-p '((if (u>= ctot 262144) (ret (ptr->i64 to_p) scan))) nil)
-            (list
-              (list 'store 'i64 'to_p 0 chdr)
-              (list 'if '(u>= ctot 56)
+      (list 'let (list (list 'ctot 'i64 (list 'shr chdr 8)))
+        (list 'if '(u>= ctot 40)
+          (cons 'progn
+            (append
+              (if maj-p
+                (list
+                  (list 'if '(u>= ctot 262144)
+                    (list 'if (list '!= (list 'and (list 'shr 2156005508 (list 'shr (list 'and chdr 248) 3)) 1) 0)
+                      '(ret (ptr->i64 to_p) scan))))
+                nil)
+              (list
+                (list 'store 'i64 'to_p 0 chdr)
                 (list 'let '((off i64 (- ctot 32)))
                   (list 'while '(> off 8)
                     (list 'vstore '(vec i8 16) 'to_p 'off (list 'vload '(vec i8 16) op 'off))
                     (list 'vstore '(vec i8 16) 'to_p '(+ off 16) (list 'vload '(vec i8 16) op '(+ off 16)))
                     '(set! off (- off 32)))
                   (list 'vstore '(vec i8 16) 'to_p 8 (list 'vload '(vec i8 16) op 8))
-                  (list 'vstore '(vec i8 16) 'to_p 24 (list 'vload '(vec i8 16) op 24)))
-                (list 'if '(== ctot 24)
-                  (list 'vstore '(vec i8 16) 'to_p 8 (list 'vload '(vec i8 16) op 8))
-                  (list 'if '(== ctot 32)
-                    (list 'progn (list 'store 'i64 'to_p 8 (list 'load 'i64 op 8))
-                          (list 'vstore '(vec i8 16) 'to_p 16 (list 'vload '(vec i8 16) op 16)))
-                    (list 'if '(== ctot 40)
-                      (list 'progn (list 'vstore '(vec i8 16) 'to_p 8 (list 'vload '(vec i8 16) op 8))
-                            (list 'vstore '(vec i8 16) 'to_p 24 (list 'vload '(vec i8 16) op 24)))
-                      (list 'if '(== ctot 48)
-                        (list 'progn (list 'vstore '(vec i8 16) 'to_p 8 (list 'vload '(vec i8 16) op 8))
-                              (list 'vstore '(vec i8 16) 'to_p 24 (list 'vload '(vec i8 16) op 24))
-                              (list 'store 'i64 'to_p 40 (list 'load 'i64 op 40)))
-                        (list 'if '(== ctot 16) (list 'store 'i64 'to_p 8 (list 'load 'i64 op 8))))))))
-              (list 'store 'i64 op 0 '(or (ptr->i64 to_p) 1))
-              (list 'store 'i64 (list 'i64->ptr dst-base) dst-off (list 'or '(ptr->i64 to_p) tg))
-              '(set! to_p (ptr+ to_p ctot)))))))
+                  (list 'vstore '(vec i8 16) 'to_p 24 (list 'vload '(vec i8 16) op 24))))))
+          (list 'progn
+            (list 'store 'i64 'to_p 0 chdr)
+            (list 'if '(== ctot 24)
+              (list 'vstore '(vec i8 16) 'to_p 8 (list 'vload '(vec i8 16) op 8))
+              (list 'if '(== ctot 32)
+                (list 'progn (list 'store 'i64 'to_p 8 (list 'load 'i64 op 8))
+                      (list 'vstore '(vec i8 16) 'to_p 16 (list 'vload '(vec i8 16) op 16)))
+                (list 'if '(== ctot 16) (list 'store 'i64 'to_p 8 (list 'load 'i64 op 8)))))))
+        (list 'store 'i64 op 0 '(or (ptr->i64 to_p) 1))
+        (list 'store 'i64 (list 'i64->ptr dst-base) dst-off (list 'or '(ptr->i64 to_p) tg))
+        '(set! to_p (ptr+ to_p ctot))))
     (list 'let '((np i64 (ptr->i64 to_p)))
       '(store i64 to_p 0 6152)
       (list 'vstore '(vec i8 16) 'to_p 8 (list 'vload '(vec i8 16) op 8))
@@ -58,29 +58,47 @@
                         (chdr i64 (load i64 op 0)))
             (xa-air-rt-w1s-gc-copy-slot 'op 'chdr 'tg dst-base dst-off t)))))))
 
-;; Pair (hdr == 6152) branch of the call-free major Cheney scanner (no sbin): zero stack spills.
+;; Pair (hdr == 6152) branch of `rt_w1s_gc_scan_major_fast`: zero-spill 2x-MLP across car/cdr (3 copy-slot bodies),
+;; reloading cdr from L1 after copying car, checking car/cdr aliasing, and keeping `scan` unchanged for LOS pause.
 (def- xa-air-rt-w1s-gc-major-fast-pair ()
   (list 'progn
-    (xa-air-rt-w1s-gc-major-fast-slot '(load i64 (i64->ptr scan) 8) 'scan 8)
-    (xa-air-rt-w1s-gc-major-fast-slot '(load i64 (i64->ptr scan) 16) 'scan 16)
+    (list 'let '((ov0 i64 (load i64 (i64->ptr scan) 8)))
+      (list 'if '(and (or (u< (- ov0 os) tosz) (u< (- ov0 ns) tnsz)) (u< (- (and ov0 7) 1) 6))
+        (list 'let* '((tg0 i64 (and ov0 7))
+                      (op0 ptr (i64->ptr (and ov0 -8)))
+                      (chdr0 i64 (load i64 op0 0))
+                      (chdr1 i64 0))
+          '(let ((ov1p i64 (load i64 (i64->ptr scan) 16)))
+             (if (or (u< (- ov1p os) tosz) (u< (- ov1p ns) tnsz))
+               (if (u< (- (and ov1p 7) 1) 6)
+                 (set! chdr1 (load i64 (i64->ptr (and ov1p -8)) 0)))))
+          (xa-air-rt-w1s-gc-copy-slot 'op0 'chdr0 'tg0 'scan 8 t)
+          (list 'if '(!= chdr1 0)
+            (list 'let* '((ov1 i64 (load i64 (i64->ptr scan) 16))
+                          (tg1 i64 (and ov1 7))
+                          (op1 ptr (i64->ptr (and ov1 -8))))
+              '(if (== (ptr->i64 op1) (ptr->i64 op0))
+                 (set! chdr1 (load i64 op1 0)))
+              (xa-air-rt-w1s-gc-copy-slot 'op1 'chdr1 'tg1 'scan 16 t))))
+        (xa-air-rt-w1s-gc-major-fast-slot '(load i64 (i64->ptr scan) 16) 'scan 16)))
     '(set! scan (+ scan 24))))
 
-;; Generic (hdr != 6152) branch of the call-free major Cheney scanner (no sbin): fast-checks strings (16) and HAMT (232)
-;; and reloads totb after the inner loop so zero registers spill across the scan.
+;; Generic (hdr != 6152) branch of `rt_w1s_gc_scan_major_fast`: zero-spill 1-slot loop with fast paths for strings (16),
+;; HAMT nodes (232), maps (168, root at +16), vectors (104), and closures (32).
 (def- xa-air-rt-w1s-gc-major-fast-generic ()
   (list 'let '((sub i64 (and hdr 248)) (sb i64 0) (se i64 0))
     '(if (== sub 16) (progn (set! scan (+ scan (shr hdr 8))) (continue)))
     '(if (== sub 232)
        (progn (set! sb (+ scan 16)) (set! se (+ scan (shr hdr 8))))
-       (progn
-         (if (== (and (shr 577282360 (shr sub 3)) 1) 0)
-           (progn (set! scan (+ scan (shr hdr 8))) (continue)))
-         (if (== sub 104)
-           (let ((n i64 (load i64 (i64->ptr scan) 8)))
-             (set! sb (+ scan 16))
-             (set! se (+ (+ scan 16) (shl n 3))))
-           (if (== sub 168)
-             (progn (set! sb (+ scan 16)) (set! se (+ scan 24)))
+       (if (== sub 168)
+         (progn (set! sb (+ scan 16)) (set! se (+ scan 24)))
+         (progn
+           (if (== (and (shr 577282360 (shr sub 3)) 1) 0)
+             (progn (set! scan (+ scan (shr hdr 8))) (continue)))
+           (if (== sub 104)
+             (let ((n i64 (load i64 (i64->ptr scan) 8)))
+               (set! sb (+ scan 16))
+               (set! se (+ (+ scan 16) (shl n 3))))
              (if (== sub 32)
                (progn (set! sb (+ scan 32)) (set! se (+ scan (shr hdr 8))))
                (progn (set! sb (+ scan 8)) (set! se (+ scan 16))))))))
@@ -149,7 +167,7 @@
           (list 'if '(!= hdr 6152) gen-br pair-br)))
       '(ret (ptr->i64 to_p) 0))))
 
-;; Builds `rt_w1s_gc_scan_major_fast` and its `rt_w1s_gc_scan_major_loop` driver (no sbin checks).
+;; Builds `rt_w1s_gc_scan_major_fast` (zero-spill 2x-MLP pair + generic scanner) and its `rt_w1s_gc_scan_major_loop` driver.
 (def- xa-air-rt-w1s-rt-w1s-gc-scan-major-loop-forms ()
   (list
     (xa-air-rt-w1s-gc-wrap-major-fast "rt_w1s_gc_scan_major_fast"
@@ -220,16 +238,15 @@
         (if (u>= (- tg 1) 6)
           (ret))
         (let* ((ns i64 (tc-load nursery-start))
-               (ne i64 (tc-load nursery-end))
-               (nsz i64 (- ne ns))
+               (nsz i64 (- (tc-load nursery-end) ns))
                (adepth i64 (tc-load arena-depth)))
-          (if (and (== adepth 0) (u< (- slot_addr ns) nsz))
-            (ret))
-          (let ((obj i64 (- vw tg)))
-            (if (u>= (- obj ns) nsz)
-              (ret))
-            ;; Track cross-arena escapes in arena dirty bit
-            (if (> adepth 0)
+          (if (== adepth 0)
+            (progn
+              (if (u< (- slot_addr ns) nsz) (ret))
+              (if (u>= (- (- vw tg) ns) nsz) (ret)))
+            (let ((obj i64 (- vw tg)))
+              (if (u>= (- obj ns) nsz) (ret))
+              ;; Track cross-arena escapes in arena dirty bit
               (let* ((tc i64 (tc-load base))
                      (a0_hp i64 (load i64 (i64->ptr (+ tc 63424)) 0))
                      (cur_hp i64 (hp-get)))
@@ -238,19 +255,18 @@
                     (if (or (u< slot_addr abase) (u>= slot_addr cur_hp))
                       (let* ((top_ent i64 (+ (+ tc 63424) (shl (- adepth 1) 5)))
                              (fl i64 (load i64 (i64->ptr top_ent) 16)))
-                        (store i64 (i64->ptr top_ent) 16 (or fl 1))))))))
-            ;; If slot_addr is itself inside the nursery, no old->young entry needed
-            (if (u< (- slot_addr ns) nsz)
+                        (store i64 (i64->ptr top_ent) 16 (or fl 1)))))))
+              ;; If slot_addr is itself inside the nursery, no old->young entry needed
+              (if (u< (- slot_addr ns) nsz) (ret))))
+          (let ((cnt i64 (tc-load remset-count))
+                (cap i64 (tc-load remset-cap))
+                (buf i64 (tc-load remset-buf)))
+            (if (and (!= buf 0) (> cnt 0) (== (loadx i64 (i64->ptr buf) (- cnt 1) 8 0) slot_addr))
               (ret))
-            (let ((cnt i64 (tc-load remset-count))
-                  (cap i64 (tc-load remset-cap))
-                  (buf i64 (tc-load remset-buf)))
-              (if (and (!= buf 0) (> cnt 0) (== (loadx i64 (i64->ptr buf) (- cnt 1) 8 0) slot_addr))
-                (ret))
-              (if (or (== buf 0) (>= cnt cap))
-                (tailcall "rt_w1s_rem_grow_and_push" slot_addr))
-              (storex i64 (i64->ptr buf) cnt 8 0 slot_addr)
-              (tc-store remset-count (+ cnt 1)))))))
+            (if (or (== buf 0) (>= cnt cap))
+              (tailcall "rt_w1s_rem_grow_and_push" slot_addr))
+            (storex i64 (i64->ptr buf) cnt 8 0 slot_addr)
+            (tc-store remset-count (+ cnt 1))))))
     (routine "rt_arena_enter" () -> ()
       (attrs noguard)
       (let ((depth i64 (tc-load arena-depth)))

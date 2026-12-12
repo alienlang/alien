@@ -221,7 +221,7 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
 pub fn xa_air_rt_target_x64_sysv_p(target: Val) -> Val {
     let ch = xa_air_rt_target_chain(target);
     (
-        (!(xa_air_rt_in_list_p("x86-64", ch)).is_none()) &&
+        (!((xa_air_rt_in_list_p("x86-64", ch)).is_none())) &&
         (xa_air_rt_in_list_p("windows", ch)).is_none()
     )
 }
@@ -231,7 +231,7 @@ pub fn xa_air_rt_target_x64_sysv_p(target: Val) -> Val {
 pub fn xa_air_rt_target_a64_hw_aead_p(target: Val) -> Val {
     let ch = xa_air_rt_target_chain(target);
     (
-        (!(xa_air_rt_in_list_p("aarch64", ch)).is_none()) &&
+        (!((xa_air_rt_in_list_p("aarch64", ch)).is_none())) &&
         (
             (xa_air_rt_in_list_p("windows", ch)).is_none() &&
             (!al_truthy(&(xa_air_rt_target_apple_p(target))))
@@ -243,7 +243,7 @@ pub fn xa_air_rt_target_a64_hw_aead_p(target: Val) -> Val {
 pub fn xa_air_rt_target_x64_sysv_bmi2_p(target: Val) -> Val {
     let ch = xa_air_rt_target_chain(target);
     (
-        (!(xa_air_rt_in_list_p("x86-64", ch)).is_none()) &&
+        (!((xa_air_rt_in_list_p("x86-64", ch)).is_none())) &&
         (xa_air_rt_in_list_p("windows", ch)).is_none()
     )
 }
@@ -1783,7 +1783,7 @@ pub fn xa_air_rt_shake_worklist(wl: Val, visited: Val, alias_m: Val, fn_m: Val) 
             xa_air_rt_shake_worklist(rest, visited, alias_m, fn_m)
         } else {
             let cname = tail(ch);
-            if (!(xa_sb_get(cname, visited)).is_none()) {
+            if (!((xa_sb_get(cname, visited)).is_none())) {
                 xa_air_rt_shake_worklist(rest, visited, alias_m, fn_m)
             } else {
                 let visited1 = xa_sb_put(cname, true, visited);
@@ -2008,7 +2008,7 @@ pub fn xa_air_rt_raw_worklist(wl: Val, visited: Val, alias_m: Val, body_m: Val, 
             xa_air_rt_raw_worklist(rest, visited, alias_m, body_m, target, bclo_tbl)
         } else {
             let cname = tail(ch);
-            if (!(xa_sb_get(cname, visited)).is_none()) {
+            if (!((xa_sb_get(cname, visited)).is_none())) {
                 xa_air_rt_raw_worklist(rest, visited, alias_m, body_m, target, bclo_tbl)
             } else {
                 let visited1 = xa_sb_put(cname, true, visited);
@@ -2037,7 +2037,7 @@ pub fn xa_air_rt_raw_filter_forms(forms: Val, visited: Val, acc: Val) -> Val {
 
 /// Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).
 pub fn xa_air_rt_static_target_p(target: Val) -> Val {
-    (!(xa_air_rt_in_list_p("static", xa_air_rt_target_chain(target))).is_none())
+    (!((xa_air_rt_in_list_p("static", xa_air_rt_target_chain(target))).is_none()))
 }
 
 /// Maps every label declared by a PAL data form list to t.

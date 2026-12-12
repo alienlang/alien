@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 75 fns, 8 structs | 0 effectful]
+// [Alien pure view (cpp) | 73 fns, 8 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -600,10 +600,7 @@ struct H2SettingsVals;
 struct H2HuffTable;
 struct HuffTrieAcc;
 [[nodiscard]] std::string hpack_list_err();
-[[nodiscard]] HpDecRes hpack_decode_insert_emit(HpackCtx ctx, std::string block, int64_t pos, std::string name, std::string val, bool do_index, std::vector<std::pair<std::string, std::string>> acc, int64_t used);
 [[nodiscard]] int64_t acr_h2_max_header_list();
-[[nodiscard]] HpDecRes hpack_decode_emit(HpackCtx ctx, std::string block, int64_t pos, int64_t blen, std::string name, std::string val, std::vector<std::pair<std::string, std::string>> acc, int64_t used);
-[[nodiscard]] HpDecRes hpack_decode_loop(HpackCtx ctx, std::string block, int64_t pos, int64_t blen, int64_t upds_left, std::vector<std::pair<std::string, std::string>> acc, int64_t used);
 
 /// Return the 24-byte RFC 9113 client connection preface.
 [[nodiscard]] std::string acr_h2_preface() {
@@ -1412,7 +1409,7 @@ struct HuffTrieAcc;
   }
 }
 
-/// Encode full words without a temporary per input byte; the accumulator holds at most 61 bits.
+/// Encode full words without a temporary per input byte; keeps nbits <= 23 so nb1 <= 53 << 60 (never touches bit 60).
 // local
 [[nodiscard]] std::string huff_encode_loop(std::string s, int64_t i, int64_t n, std::vector<int64_t> codes, std::vector<int64_t> lens, int64_t acc, int64_t nbits, std::vector<std::string> out) {
   if (i >= n) {
@@ -1433,9 +1430,7 @@ struct HuffTrieAcc;
     const auto bl = al_at(lens, b);
     const auto acc1 = (al_shl(acc, bl) | al_vec_ref(codes, b));
     const auto nb1 = al_fx_add(nbits, bl);
-    if (nb1 < int64_t{32}) {
-      return huff_encode_loop(s, al_fx_add(i, int64_t{1}), n, codes, lens, acc1, nb1, out);
-    } else {
+    if (nb1 >= int64_t{32}) {
       const auto rem = al_fx_sub(nb1, int64_t{32});
       const auto word = (al_shr(acc1, rem) & int64_t{4294967295LL});
       return huff_encode_loop(
@@ -1444,10 +1439,25 @@ struct HuffTrieAcc;
         n,
         codes,
         lens,
-        (acc1 & al_fx_sub(al_shl(int64_t{1}, rem), int64_t{1})),
+        al_if((rem == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return (acc1 & al_fx_sub(al_shl(int64_t{1}, rem), int64_t{1})); }),
         rem,
         al_cons(u32_be(word), out)
       );
+    } else if (nb1 >= int64_t{24}) {
+      const auto rem = al_fx_sub(nb1, int64_t{16});
+      const auto w16 = (al_shr(acc1, rem) & int64_t{65535});
+      return huff_encode_loop(
+        s,
+        al_fx_add(i, int64_t{1}),
+        n,
+        codes,
+        lens,
+        (acc1 & al_fx_sub(al_shl(int64_t{1}, rem), int64_t{1})),
+        rem,
+        al_cons(al_cat(al_bytes_byte(al_shr(w16, int64_t{8})), al_bytes_byte((w16 & int64_t{255}))), out)
+      );
+    } else {
+      return huff_encode_loop(s, al_fx_add(i, int64_t{1}), n, codes, lens, acc1, nb1, out);
     }
   }
 }
@@ -1996,14 +2006,15 @@ struct HuffTrieAcc;
   return al_fx_sub(al_fx_sub(acr_h2_max_header_list(), used), int64_t{32});
 }
 
-/// Decode literal header field name+value (incremental, without-indexing, or never-indexed).
+/// Decode one literal header field name+value step without recursing back into hpack-decode-loop.
+/// Returns (values err-or-nil name val next-pos).
 // local
-[[nodiscard]] HpDecRes hpack_decode_literal(HpackCtx ctx, std::string block, int64_t pos, int64_t prefix_bits, bool do_index, std::vector<std::pair<std::string, std::string>> acc, int64_t used) {
+[[nodiscard]] std::tuple<std::optional<std::string>, std::string, std::string, int64_t> hpack_decode_literal_step(HpackCtx ctx, std::string block, int64_t pos, int64_t prefix_bits, int64_t used) {
   const auto ht = ctx.huff;
   const auto xar_m = hpack_int_decode(block, pos, prefix_bits);
   if (const auto* xar_v = al_get_if<HpIntErr>(xar_m)) {
     const auto detail = xar_v->detail;
-    return HpDecErr{detail};
+    return std::make_tuple(detail, "", "", pos);
   }
   if (const auto* xar_v = al_get_if<HpIntOk>(xar_m)) {
     const auto name_idx = xar_v->val;
@@ -2011,7 +2022,7 @@ struct HuffTrieAcc;
     if (name_idx > int64_t{0}) {
       const auto entry = hpack_table_get(ctx, name_idx);
       if (al_is_null(entry)) {
-        return HpDecErr{"HPACK literal name index out of bounds"};
+        return std::make_tuple("HPACK literal name index out of bounds", "", "", p1);
       } else {
         const auto xar_m_2 = hpack_decode_str(
           ht,
@@ -2021,12 +2032,12 @@ struct HuffTrieAcc;
         );
         if (const auto* xar_v_2 = al_get_if<HpackStrErr>(xar_m_2)) {
           const auto detail = xar_v_2->detail;
-          return HpDecErr{detail};
+          return std::make_tuple(detail, "", "", p1);
         }
         if (const auto* xar_v_2 = al_get_if<HpackStrOk>(xar_m_2)) {
           const auto val = xar_v_2->val;
           const auto p2 = xar_v_2->next_pos;
-          return hpack_decode_insert_emit(ctx, block, p2, al_head(entry), val, do_index, acc, used);
+          return std::make_tuple(std::nullopt, al_head(entry), val, p2);
         }
         return {};
       }
@@ -2034,7 +2045,7 @@ struct HuffTrieAcc;
       const auto xar_m_2 = hpack_decode_str(ht, block, p1, hpack_field_budget(used));
       if (const auto* xar_v_2 = al_get_if<HpackStrErr>(xar_m_2)) {
         const auto detail = xar_v_2->detail;
-        return HpDecErr{detail};
+        return std::make_tuple(detail, "", "", p1);
       }
       if (const auto* xar_v_2 = al_get_if<HpackStrOk>(xar_m_2)) {
         const auto name = xar_v_2->val;
@@ -2042,12 +2053,12 @@ struct HuffTrieAcc;
         const auto xar_m_3 = hpack_decode_str(ht, block, p2, al_fx_sub(hpack_field_budget(used), al_len(name)));
         if (const auto* xar_v_3 = al_get_if<HpackStrErr>(xar_m_3)) {
           const auto detail = xar_v_3->detail;
-          return HpDecErr{detail};
+          return std::make_tuple(detail, "", "", p2);
         }
         if (const auto* xar_v_3 = al_get_if<HpackStrOk>(xar_m_3)) {
           const auto val = xar_v_3->val;
           const auto p3 = xar_v_3->next_pos;
-          return hpack_decode_insert_emit(ctx, block, p3, name, val, do_index, acc, used);
+          return std::make_tuple(std::nullopt, name, val, p3);
         }
         return {};
       }
@@ -2057,26 +2068,6 @@ struct HuffTrieAcc;
   return {};
 }
 
-/// Check one decoded literal against the header list bound before any dynamic table insertion,
-/// then index it (when do-index) and append it.
-// local
-[[nodiscard]] HpDecRes hpack_decode_insert_emit(HpackCtx ctx, std::string block, int64_t pos, std::string name, std::string val, bool do_index, std::vector<std::pair<std::string, std::string>> acc, int64_t used) {
-  if (al_fx_add(used, hpack_entry_size(name, val)) > acr_h2_max_header_list()) {
-    return HpDecErr{hpack_list_err()};
-  } else {
-    return hpack_decode_emit(
-      al_if(do_index, [&]() { return hpack_insert(ctx, name, val); }, [&]() { return ctx; }),
-      block,
-      pos,
-      al_len(block),
-      name,
-      val,
-      acc,
-      used
-    );
-  }
-}
-
 /// Decoded header list bound (RFC 7541 Section 4.1 sizes: name + value + 32 per field). Indexed
 /// references to one large dynamic entry would otherwise expand a 256 KiB block into gigabytes of
 /// repeated fields (an HPACK bomb), so decoding fails closed past this many bytes.
@@ -2084,28 +2075,9 @@ struct HuffTrieAcc;
   return int64_t{65536};
 }
 
-/// Append one decoded field, failing closed once the decoded header list exceeds its bound.
-// local
-[[nodiscard]] HpDecRes hpack_decode_emit(HpackCtx ctx, std::string block, int64_t pos, int64_t blen, std::string name, std::string val, std::vector<std::pair<std::string, std::string>> acc, int64_t used) {
-  const auto used1 = al_fx_add(used, hpack_entry_size(name, val));
-  if (used1 > acr_h2_max_header_list()) {
-    return HpDecErr{hpack_list_err()};
-  } else {
-    return hpack_decode_loop(
-      ctx,
-      block,
-      pos,
-      blen,
-      int64_t{-1},
-      al_cons(al_cons(name, val), acc),
-      used1
-    );
-  }
-}
-
-/// Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, a bound
-/// on consecutive leading dynamic table size updates (upds-left: -1 after any field), and the
-/// acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+/// Decode an HPACK header block byte-by-byte in a single self-tail-recursive loop (O(1) Wasm32 stack), enforcing
+/// RFC 7541 rules, size update placement, a bound on consecutive leading dynamic table size updates (upds-left: -1
+/// after any field), and the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
 // local
 [[nodiscard]] HpDecRes hpack_decode_loop(HpackCtx ctx, std::string block, int64_t pos, int64_t blen, int64_t upds_left, std::vector<std::pair<std::string, std::string>> acc, int64_t used) {
   if (pos >= blen) {
@@ -2125,13 +2097,16 @@ struct HuffTrieAcc;
         if (al_is_null(entry)) {
           return HpDecErr{"HPACK indexed field out of bounds"};
         } else {
-          return hpack_decode_emit(ctx, block, p1, blen, al_head(entry), al_tail(entry), acc, used);
+          const auto used1 = al_fx_add(used, hpack_entry_size(al_head(entry), al_tail(entry)));
+          if (used1 > acr_h2_max_header_list()) {
+            return HpDecErr{hpack_list_err()};
+          } else {
+            return hpack_decode_loop(ctx, block, p1, blen, int64_t{-1}, al_cons(entry, acc), used1);
+          }
         }
       }
       return {};
-    } else if (!((b & int64_t{64}) == int64_t{0})) {
-      return hpack_decode_literal(ctx, block, pos, int64_t{6}, true, acc, used);
-    } else if (!((b & int64_t{32}) == int64_t{0})) {
+    } else if (((b & int64_t{64}) == int64_t{0}) && (!((b & int64_t{32}) == int64_t{0}))) {
       if (upds_left < int64_t{0}) {
         return HpDecErr{"HPACK dynamic table size update after header field"};
       } else if (upds_left == int64_t{0}) {
@@ -2162,7 +2137,27 @@ struct HuffTrieAcc;
         return {};
       }
     } else {
-      return hpack_decode_literal(ctx, block, pos, int64_t{4}, false, acc, used);
+      const auto do_index = (!((b & int64_t{64}) == int64_t{0}));
+      const auto pbits = ((!((b & int64_t{64}) == int64_t{0})) ? int64_t{6} : int64_t{4});
+      const auto [err, name, val, p2] = hpack_decode_literal_step(ctx, block, pos, pbits, used);
+      if (!al_is_null(err)) {
+        return HpDecErr{err};
+      } else {
+        const auto used1 = al_fx_add(used, hpack_entry_size(name, val));
+        if (used1 > acr_h2_max_header_list()) {
+          return HpDecErr{hpack_list_err()};
+        } else {
+          return hpack_decode_loop(
+            al_if(al_truthy(do_index), [&]() { return hpack_insert(ctx, name, val); }, [&]() { return ctx; }),
+            block,
+            p2,
+            blen,
+            int64_t{-1},
+            al_cons(al_cons(name, val), acc),
+            used1
+          );
+        }
+      }
     }
   }
 }

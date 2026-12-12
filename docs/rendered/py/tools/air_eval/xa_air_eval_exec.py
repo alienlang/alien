@@ -1496,6 +1496,7 @@ def xaire_simd_reduce_op_ok_p(rop: str, is_fl: bool) -> bool:
         return None
 
 # Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
+# Float add/mul accumulate in f64 (one final f32 rounding in the caller), and float min/max propagate NaN from any lane.
 def xaire_simd_reduce_loop(rop: str, ety: str, elems: XaaeAnyList, acc: Any):
     if (elems is None):
         return acc
@@ -1503,15 +1504,7 @@ def xaire_simd_reduce_loop(rop: str, ety: str, elems: XaaeAnyList, acc: Any):
         raw = head(elems)
         is_fl = (al_equal(ety, "f64") or al_equal(ety, "f32"))
         x = (xaire_simd_lane_to_f64(ety, raw) if al_truthy(is_fl) else raw)
-        nxt = ((
-            (lambda r: (xaire_round_f32(r) if al_equal(ety, "f32") else r))((acc * x))
-            if al_truthy(is_fl)
-            else xaire_int_wrap((acc * x), xaire_type_bits(ety))
-        ) if al_equal(rop, "mul") else (((x if (x < acc) else acc) if al_truthy(is_fl) else (x if (x < acc) else acc)) if al_equal(rop, "min") else (((x if (x > acc) else acc) if al_truthy(is_fl) else (x if (x > acc) else acc)) if al_equal(rop, "max") else (xaire_int_wrap(xaire_u64_and(acc, x), xaire_type_bits(ety)) if al_equal(rop, "and") else (xaire_int_wrap(xaire_u64_or(acc, x), xaire_type_bits(ety)) if al_equal(rop, "or") else (xaire_int_wrap(xaire_u64_xor(acc, x), xaire_type_bits(ety)) if al_equal(rop, "xor") else (
-            (lambda r: (xaire_round_f32(r) if al_equal(ety, "f32") else r))((acc + x))
-            if al_truthy(is_fl)
-            else xaire_int_wrap((acc + x), xaire_type_bits(ety))
-        )))))))
+        nxt = (((acc * x) if al_truthy(is_fl) else xaire_int_wrap((acc * x), xaire_type_bits(ety))) if al_equal(rop, "mul") else (((acc if (not al_num_eq(acc, acc)) else (x if (not al_num_eq(x, x)) else (x if (x < acc) else acc))) if al_truthy(is_fl) else (x if (x < acc) else acc)) if al_equal(rop, "min") else (((acc if (not al_num_eq(acc, acc)) else (x if (not al_num_eq(x, x)) else (x if (x > acc) else acc))) if al_truthy(is_fl) else (x if (x > acc) else acc)) if al_equal(rop, "max") else (xaire_int_wrap(xaire_u64_and(acc, x), xaire_type_bits(ety)) if al_equal(rop, "and") else (xaire_int_wrap(xaire_u64_or(acc, x), xaire_type_bits(ety)) if al_equal(rop, "or") else (xaire_int_wrap(xaire_u64_xor(acc, x), xaire_type_bits(ety)) if al_equal(rop, "xor") else ((acc + x) if al_truthy(is_fl) else xaire_int_wrap((acc + x), xaire_type_bits(ety)))))))))
         return xaire_simd_reduce_loop(rop, ety, tail(elems), nxt)
 
 # Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
@@ -2316,11 +2309,14 @@ def xaire_eval_simd_lanes(inst: XaaeAnyList, st: XaaeState):
                                                                                                 else (
                                                                                                     lambda init:
                                                                                                         (
-                                                                                                            lambda red:
+                                                                                                            lambda red0:
                                                                                                                 (
-                                                                                                                    lambda res:
-                                                                                                                        xaire_finish1(st, dsts, res, facts)
-                                                                                                                )((xaire_mk_f64(red) if al_truthy(is_fl) else xaire_mk_int_typed(red, ety)))
+                                                                                                                    lambda red:
+                                                                                                                        (
+                                                                                                                            lambda res:
+                                                                                                                                xaire_finish1(st, dsts, res, facts)
+                                                                                                                        )((xaire_mk_f64(red) if al_truthy(is_fl) else xaire_mk_int_typed(red, ety)))
+                                                                                                                )((xaire_round_f32(red0) if al_equal(ety, "f32") else red0))
                                                                                                         )(xaire_simd_reduce_loop(rop, ety, tail(es), init))
                                                                                                 )((xaire_simd_lane_to_f64(ety, head(es)) if al_truthy(is_fl) else head(es)))
                                                                                             )

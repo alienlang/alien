@@ -3073,6 +3073,14 @@ xrt_mt_ml_jobs(Cfg) ->
             180
         ),
         xrt_cmd_job(
+            "rt-gc-hamt-pvec-speed",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/rt_gc_hamt_pvec_speed_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
             "r2-ext-bytes",
             "",
             xrt_aln_script(Repo, "tests/multi_target/r2_ext_bytes_test.aln", nil),

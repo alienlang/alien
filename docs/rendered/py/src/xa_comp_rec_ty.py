@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 197 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 238 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2892,7 +2892,6 @@ def xa_air_sbb_ops_uses_any_p(as_, dset):
     else:
         return xa_air_sbb_ops_uses_any_p(tail(as_), dset)
 
-# local
 def xa_air_sbb_insts_uses_any_p(insts: list[Any], i: int, n: int, dset):
     if (i >= n):
         return None
@@ -3515,7 +3514,7 @@ def xa_air_bp_scan(blocks: list[Any], b: int, nb: int, blkidx, pred_cnt, len_m, 
                     xa_air_inst_src(last),
                     xa_air_inst_attrs(last)
                 )
-                ninsts = xa_air_list_to_vec(reverse(cons(nlast, xa_air_opt_gvn_prefix(insts, 0, n, None))))
+                ninsts = xa_air_list_to_vec(reverse(cons(nlast, xa_air_opt_gvn_prefix(insts, 0, al_wrap((n - 1)), None))))
                 ntm = xa_air_mk_term(
                     "br",
                     [[sym("var"), nc_nm], [sym("blk-ref"), b3nm, None], nth(2, tas)],
@@ -3525,7 +3524,6 @@ def xa_air_bp_scan(blocks: list[Any], b: int, nb: int, blkidx, pred_cnt, len_m, 
                 nblk = xa_air_mk_blk(b, xa_air_blk_name(blk), xa_air_blk_params(blk), ninsts, ntm, xa_air_blk_attrs(blk))
                 return xa_air_bp_scan(blocks, al_wrap((b + 1)), nb, blkidx, pred_cnt, len_m, valtbl, tk1, (map_put(lim_m, lkey, lm_nm) if (hit is None) else lim_m), ins_m1, map_put(edits, b, nblk), True)
 
-# local
 def xa_air_bp_apply_ins(insts, pairs):
     if (pairs is None):
         return insts
@@ -3575,4 +3573,1021 @@ def xa_air_opt_bce_pair_fn(fn):
                     return fn
                 else:
                     return xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(fn, xa_air_bp_merge(blocks, 0, nb, nth(0, r), nth(1, r), None)))
+
+# Also expose `xa-air-r1-dom-p`, `xa-air-r1-pure-sink-op-p`, `xa-air-r1-no-val-args-p` for `xa_comp_mod_m4b_b.aln`.
+def xa_air_r1_dom_p(a: int, b: int, idom, fuel: int):
+    if al_num_eq(a, b):
+        return True
+    elif ((fuel <= 0) or (b <= 0)):
+        return None
+    else:
+        p = idom.get(b)
+        if ((p is None) or al_num_eq(p, b)):
+            return None
+        else:
+            return xa_air_r1_dom_p(a, p, idom, al_wrap((fuel - 1)))
+
+# Minimum signed bit-width `w` (`1..61`) such that `k` lies in `[-2^(w-1), 2^(w-1)-1]` (requires fixnum `k`).
+# local
+def xa_air_r1_ubits(u: int, w: int) -> int:
+    if ((u <= 0) or (w >= 62)):
+        return w
+    else:
+        return xa_air_r1_ubits((u >> 1), al_wrap((w + 1)))
+
+# local
+def xa_air_r1_imm_sw(k: int) -> int:
+    if al_num_eq(k, 0):
+        return 1
+    elif (k > 0):
+        return al_wrap((xa_air_r1_ubits(k, 0) + 1))
+    elif al_num_eq(k, -1):
+        return 1
+    else:
+        return al_wrap((xa_air_r1_ubits(al_wrap((-1 - k)), 0) + 1))
+
+# Operand signed bit-width (`1..63`, or `64` if unknown/unbounded).
+# local
+def xa_air_r1_op_sw(opnd, sw_m) -> int:
+    if al_eq(xa_air_v_op_tag(opnd), sym("imm-i")):
+        k = xa_air_v_op_arg1(opnd)
+        if al_truthy(xa_air_s3_fixnum_p(k)):
+            return xa_air_r1_imm_sw(k)
+        else:
+            return 64
+    elif al_eq(xa_air_v_op_tag(opnd), sym("var")):
+        w = sw_m.get(xa_air_v_op_arg1(opnd))
+        if (w is None):
+            return 64
+        else:
+            return w
+    else:
+        return 64
+
+# True when operand is a proven multiple of 8 (`(val & 7) == 0`).
+# local
+def xa_air_r1_op_m8_p(opnd, m8_m):
+    if al_eq(xa_air_v_op_tag(opnd), sym("imm-i")):
+        k = xa_air_v_op_arg1(opnd)
+        return (al_bool(al_num_eq((k & 7), 0)) if al_truthy(xa_air_s3_fixnum_p(k)) else None)
+    elif al_eq(xa_air_v_op_tag(opnd), sym("var")):
+        return al_bool((xa_air_v_op_arg1(opnd) in m8_m))
+    else:
+        return None
+
+# Collect single-dst defs (`def-m`), `(blk . idx)` (`dpos-m`), existing `(l.sar v 3)` lists (`s3e-m`), and shifted
+# `(l.sar (l.add b 8*K) 3)` lists (`s3a-m`: `b -> (list (dn K blk idx) ...)`).
+# local
+def xa_air_r1_scan_blk(insts: list[Any], i: int, n: int, b: int, def_m, dpos_m, s3e_m, s3a_m):
+    if (i >= n):
+        return [def_m, dpos_m, s3e_m, s3a_m]
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        as_ = xa_air_inst_args(ins)
+        if (not (pairp(ds) and (tail(ds) is None))):
+            return xa_air_r1_scan_blk(insts, al_wrap((i + 1)), n, b, def_m, dpos_m, s3e_m, s3a_m)
+        else:
+            dn = xa_air_v_dst_name(head(ds))
+            op = str(xa_air_inst_op(ins))
+            is_s3 = (
+                al_equal(op, "l.sar") and
+                (
+                    al_bool(al_num_eq(xa_list_len(as_), 2)) and
+                    (
+                        al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+                        (
+                            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+                            al_equal(xa_air_v_op_arg1(nth(1, as_)), 3)
+                        )
+                    )
+                )
+            )
+            v0 = (xa_air_v_op_arg1(nth(0, as_)) if al_truthy(is_s3) else None)
+            s3e1 = (map_put(s3e_m, v0, cons([dn, b, i], s3e_m.get(v0))) if al_truthy(is_s3) else s3e_m)
+            ai = (def_m.get(v0) if al_truthy(is_s3) else None)
+            aas = (
+                xa_air_inst_args(ai)
+                if ((not (ai is None)) and al_equal(str(xa_air_inst_op(ai)), "l.add"))
+                else None
+            )
+            s3a1 = (
+                (
+                    lambda bv:
+                        map_put(s3a_m, bv, cons([dn, (xa_air_v_op_arg1(nth(1, aas)) >> 3), b, i], s3a_m.get(bv)))
+                )(xa_air_v_op_arg1(nth(0, aas)))
+                if (al_num_eq(xa_list_len(aas), 2) and
+                    al_eq(xa_air_v_op_tag(nth(0, aas)), sym("var")) and
+                    al_eq(xa_air_v_op_tag(nth(1, aas)), sym("imm-i")) and
+                    al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, aas)))) and
+                    al_num_eq((xa_air_v_op_arg1(nth(1, aas)) & 7), 0) and
+                    (xa_air_v_op_arg1(nth(1, aas)) >= -1024) and
+                    (xa_air_v_op_arg1(nth(1, aas)) <= 1024))
+                else s3a_m
+            )
+            return xa_air_r1_scan_blk(insts, al_wrap((i + 1)), n, b, map_put(def_m, dn, ins), map_put(dpos_m, dn, cons(b, i)), s3e1, s3a1)
+
+def xa_air_r1_scan_blks(blocks: list[Any], b: int, nb: int, def_m, dpos_m, s3e_m, s3a_m):
+    if (b >= nb):
+        return [def_m, dpos_m, s3e_m, s3a_m]
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        r = xa_air_r1_scan_blk(insts, 0, al_len(insts), b, def_m, dpos_m, s3e_m, s3a_m)
+        return xa_air_r1_scan_blks(blocks, al_wrap((b + 1)), nb, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
+
+# Compute signed bit-width `sw` (`1..63`, else `64`) and `m8` flag for one `i64` instruction.
+# local
+def xa_air_r1_inst_sw_m8(op, as_, sw_m, m8_m, vt):
+    na = xa_list_len(as_)
+    if (al_equal(op, "l.sext") and
+        al_num_eq(na, 2) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var"))):
+        ty = str(xa_air_v_val_type(xa_air_v_op_arg1(nth(1, as_)), vt))
+        return cons(
+            (32 if al_equal(ty, "i32") else (16 if al_equal(ty, "i16") else (8 if al_equal(ty, "i8") else 64))),
+            None
+        )
+    elif (al_equal(op, "l.zext") and
+        al_num_eq(na, 2) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var"))):
+        ty = str(xa_air_v_val_type(xa_air_v_op_arg1(nth(1, as_)), vt))
+        return cons(
+            (33 if al_equal(ty, "i32") else (17 if al_equal(ty, "i16") else (9 if al_equal(ty, "i8") else (2 if al_equal(ty, "b1") else 64)))),
+            None
+        )
+    elif (al_equal(op, "l.sar") and
+        al_num_eq(na, 2) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+        al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, as_))))):
+        k = xa_air_v_op_arg1(nth(1, as_))
+        return cons((al_wrap((64 - k)) if ((k >= 1) and (k <= 63)) else 64), None)
+    elif (al_equal(op, "l.shr") and
+        al_num_eq(na, 2) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+        al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, as_))))):
+        k = xa_air_v_op_arg1(nth(1, as_))
+        return cons((al_wrap((65 - k)) if ((k >= 2) and (k <= 63)) else 64), None)
+    elif (al_equal(op, "l.val.bits") and
+        al_num_eq(na, 1) and
+        al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var"))):
+        return cons(64, xa_air_opt_tags_has_p(xa_air_v_val_facts(xa_air_v_op_arg1(nth(0, as_)), vt), "fix"))
+    elif (al_equal(op, "l.shl") and
+        al_num_eq(na, 2) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+        al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, as_))))):
+        k = xa_air_v_op_arg1(nth(1, as_))
+        w0 = xa_air_r1_op_sw(nth(0, as_), sw_m)
+        return cons(
+            (al_wrap((w0 + k)) if ((k >= 1) and (k <= 30) and (al_wrap((w0 + k)) <= 63)) else 64),
+            (al_bool((k >= 3)) and al_bool((k <= 63)))
+        )
+    elif (al_equal(op, "l.and") and al_num_eq(na, 2)):
+        m8 = al_or(xa_air_r1_op_m8_p(nth(0, as_), m8_m), lambda: xa_air_r1_op_m8_p(nth(1, as_), m8_m))
+        k1 = (
+            xa_air_v_op_arg1(nth(1, as_))
+            if (al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+                al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, as_)))))
+            else -1
+        )
+        w = (
+            xa_air_r1_imm_sw(k1)
+            if (k1 >= 0)
+            else (
+                lambda wa, wb:
+                    ((wa if (wa >= wb) else wb) if ((wa <= 63) and (wb <= 63)) else 64)
+            )(xa_air_r1_op_sw(nth(0, as_), sw_m), xa_air_r1_op_sw(nth(1, as_), sw_m))
+        )
+        return cons(w, m8)
+    elif ((al_equal(op, "l.or") or al_equal(op, "l.xor")) and al_num_eq(na, 2)):
+        wa = xa_air_r1_op_sw(nth(0, as_), sw_m)
+        wb = xa_air_r1_op_sw(nth(1, as_), sw_m)
+        m8 = (
+            xa_air_r1_op_m8_p(nth(1, as_), m8_m)
+            if al_truthy(xa_air_r1_op_m8_p(nth(0, as_), m8_m))
+            else None
+        )
+        return cons(((wa if (wa >= wb) else wb) if ((wa <= 63) and (wb <= 63)) else 64), m8)
+    elif ((al_equal(op, "l.add") or al_equal(op, "l.sub")) and al_num_eq(na, 2)):
+        wa = xa_air_r1_op_sw(nth(0, as_), sw_m)
+        wb = xa_air_r1_op_sw(nth(1, as_), sw_m)
+        m8 = (
+            xa_air_r1_op_m8_p(nth(1, as_), m8_m)
+            if al_truthy(xa_air_r1_op_m8_p(nth(0, as_), m8_m))
+            else None
+        )
+        return cons((al_wrap(((wa if (wa >= wb) else wb) + 1)) if ((wa <= 61) and (wb <= 61)) else 64), m8)
+    else:
+        return cons(64, None)
+
+# local
+def xa_air_r1_prop_blk(insts: list[Any], i: int, n: int, sw_m, m8_m, vt):
+    if (i >= n):
+        return cons(sw_m, m8_m)
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        if (not (pairp(ds) and (tail(ds) is None) and al_equal(str(xa_air_v_dst_type(head(ds))), "i64"))):
+            return xa_air_r1_prop_blk(insts, al_wrap((i + 1)), n, sw_m, m8_m, vt)
+        else:
+            dn = xa_air_v_dst_name(head(ds))
+            r = xa_air_r1_inst_sw_m8(str(xa_air_inst_op(ins)), xa_air_inst_args(ins), sw_m, m8_m, vt)
+            w = head(r)
+            m8 = tail(r)
+            old = sw_m.get(dn)
+            sw1 = (map_put(sw_m, dn, w) if ((w < 64) and ((old is None) or (w < old))) else sw_m)
+            m81 = (map_put(m8_m, dn, True) if al_truthy(m8) else m8_m)
+            return xa_air_r1_prop_blk(insts, al_wrap((i + 1)), n, sw1, m81, vt)
+
+def xa_air_r1_prop_blks(blocks: list[Any], b: int, nb: int, sw_m, m8_m, vt):
+    if (b >= nb):
+        return cons(sw_m, m8_m)
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        r = xa_air_r1_prop_blk(insts, 0, al_len(insts), sw_m, m8_m, vt)
+        return xa_air_r1_prop_blks(blocks, al_wrap((b + 1)), nb, head(r), tail(r), vt)
+
+# Collect per-block incoming `blk-ref` edge arg lists (`in-m`: `bid -> (list args ...)`), marking `'sw` if `sw-arm`.
+# local
+def xa_air_r1_in_ops(tas, blkidx, in_m):
+    if (tas is None):
+        return in_m
+    else:
+        a = head(tas)
+        tg = xa_air_v_op_tag(a)
+        if al_eq(tg, sym("blk-ref")):
+            tid = blkidx.get(xa_air_v_op_arg1(a))
+            return xa_air_r1_in_ops(tail(tas), blkidx, (
+                in_m
+                if ((tid is None) or al_eq(in_m.get(tid), sym("sw")))
+                else map_put(in_m, tid, cons(xa_air_v_op_arg2(a), in_m.get(tid)))
+            ))
+        elif al_eq(tg, sym("sw-arm")):
+            br = xa_air_v_op_arg2(a)
+            tid = (blkidx.get(xa_air_v_op_arg1(br)) if al_eq(xa_air_v_op_tag(br), sym("blk-ref")) else None)
+            return xa_air_r1_in_ops(tail(tas), blkidx, (in_m if (tid is None) else map_put(in_m, tid, sym("sw"))))
+        else:
+            return xa_air_r1_in_ops(tail(tas), blkidx, in_m)
+
+def xa_air_r1_collect_in(blocks: list[Any], b: int, nb: int, blkidx, in_m):
+    if (b >= nb):
+        return in_m
+    else:
+        tm = xa_air_blk_term(al_vec_ref(blocks, b))
+        return xa_air_r1_collect_in(blocks, al_wrap((b + 1)), nb, blkidx, (in_m if (tm is None) else xa_air_r1_in_ops(xa_air_term_args(tm), blkidx, in_m)))
+
+# Compute max signed width across all incoming edge args at param index `pi` (ignoring self-loops `arg == pnm`).
+# local
+def xa_air_r1_bparam_sw(edges, pi: int, pnm, sw_m, mx: int) -> int:
+    if (edges is None):
+        return mx
+    else:
+        as_ = head(edges)
+        a = (nth(pi, as_) if (pi < xa_list_len(as_)) else None)
+        if (a is None):
+            return 64
+        elif (al_eq(xa_air_v_op_tag(a), sym("var")) and al_equal(xa_air_v_op_arg1(a), pnm)):
+            return xa_air_r1_bparam_sw(tail(edges), pi, pnm, sw_m, mx)
+        else:
+            w = xa_air_r1_op_sw(a, sw_m)
+            if (w >= 64):
+                return 64
+            else:
+                return xa_air_r1_bparam_sw(tail(edges), pi, pnm, sw_m, (w if (w > mx) else mx))
+
+# local
+def xa_air_r1_prop_bps_one(ps, pi: int, edges, sw_m):
+    if (ps is None):
+        return sw_m
+    else:
+        p = head(ps)
+        pnm = xa_air_v_dst_name(p)
+        pty = str(xa_air_v_dst_type(p))
+        if (not al_equal(pty, "i64")):
+            return xa_air_r1_prop_bps_one(tail(ps), al_wrap((pi + 1)), edges, sw_m)
+        else:
+            w = xa_air_r1_bparam_sw(edges, pi, pnm, sw_m, 0)
+            return xa_air_r1_prop_bps_one(tail(ps), al_wrap((pi + 1)), edges, (map_put(sw_m, pnm, w) if ((w >= 1) and (w <= 63)) else sw_m))
+
+def xa_air_r1_prop_bparams(blocks: list[Any], b: int, nb: int, in_m, sw_m):
+    if (b >= nb):
+        return sw_m
+    else:
+        ps = xa_air_blk_params(al_vec_ref(blocks, b))
+        es = in_m.get(b)
+        if (al_num_eq(b, 0) or (ps is None) or (es is None) or al_eq(es, sym("sw"))):
+            return xa_air_r1_prop_bparams(blocks, al_wrap((b + 1)), nb, in_m, sw_m)
+        else:
+            return xa_air_r1_prop_bparams(blocks, al_wrap((b + 1)), nb, in_m, xa_air_r1_prop_bps_one(ps, 0, es, sw_m))
+
+# Count total var uses (`1` vs `2` = multi-use) and per-block var use sets (`buse-m`: `bid -> map(var -> t)`).
+# local
+def xa_air_r1_ucnt_bargs(as_, ucnt, bm):
+    if (as_ is None):
+        return cons(ucnt, bm)
+    else:
+        a = head(as_)
+        if al_eq(xa_air_v_op_tag(a), sym("var")):
+            v = xa_air_v_op_arg1(a)
+            c = ucnt.get(v)
+            return xa_air_r1_ucnt_bargs(tail(as_), map_put(ucnt, v, (1 if (c is None) else 2)), map_put(bm, v, True))
+        else:
+            return xa_air_r1_ucnt_bargs(tail(as_), ucnt, bm)
+
+# local
+def xa_air_r1_ucnt_ops(as_, ucnt, bm):
+    if (as_ is None):
+        return cons(ucnt, bm)
+    else:
+        a = head(as_)
+        tg = xa_air_v_op_tag(a)
+        if al_eq(tg, sym("var")):
+            v = xa_air_v_op_arg1(a)
+            c = ucnt.get(v)
+            return xa_air_r1_ucnt_ops(tail(as_), map_put(ucnt, v, (1 if (c is None) else 2)), map_put(bm, v, True))
+        elif al_eq(tg, sym("blk-ref")):
+            r = xa_air_r1_ucnt_bargs(xa_air_v_op_arg2(a), ucnt, bm)
+            return xa_air_r1_ucnt_ops(tail(as_), head(r), tail(r))
+        elif al_eq(tg, sym("sw-arm")):
+            br = xa_air_v_op_arg2(a)
+            r = (
+                xa_air_r1_ucnt_bargs(xa_air_v_op_arg2(br), ucnt, bm)
+                if al_eq(xa_air_v_op_tag(br), sym("blk-ref"))
+                else cons(ucnt, bm)
+            )
+            return xa_air_r1_ucnt_ops(tail(as_), head(r), tail(r))
+        else:
+            return xa_air_r1_ucnt_ops(tail(as_), ucnt, bm)
+
+# local
+def xa_air_r1_ucnt_insts(insts: list[Any], i: int, n: int, ucnt, bm):
+    if (i >= n):
+        return cons(ucnt, bm)
+    else:
+        r = xa_air_r1_ucnt_ops(xa_air_inst_args(al_vec_ref(insts, i)), ucnt, bm)
+        return xa_air_r1_ucnt_insts(insts, al_wrap((i + 1)), n, head(r), tail(r))
+
+def xa_air_r1_ucnt_blks(blocks: list[Any], b: int, nb: int, ucnt, buse_m):
+    if (b >= nb):
+        return cons(ucnt, buse_m)
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        tm = xa_air_blk_term(blk)
+        r0 = xa_air_r1_ucnt_insts(insts, 0, al_len(insts), ucnt, {})
+        r1 = (r0 if (tm is None) else xa_air_r1_ucnt_ops(xa_air_term_args(tm), head(r0), tail(r0)))
+        return xa_air_r1_ucnt_blks(blocks, al_wrap((b + 1)), nb, head(r1), map_put(buse_m, b, tail(r1)))
+
+# Map `var -> single-pred true-branch block id` for every `(br (l.ult var obj_len) T F)` where `pred-cnt[T] == 1`.
+# local
+def xa_air_r1_collect_ult(blocks: list[Any], b: int, nb: int, blkidx, pred_cnt, len_m, ult_m):
+    if (b >= nb):
+        return ult_m
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        n = al_len(insts)
+        tm = xa_air_blk_term(blk)
+        if ((n < 1) or (tm is None) or (not al_equal(str(xa_air_term_op(tm)), "br"))):
+            return xa_air_r1_collect_ult(blocks, al_wrap((b + 1)), nb, blkidx, pred_cnt, len_m, ult_m)
+        else:
+            last = al_vec_ref(insts, al_wrap((n - 1)))
+            ld = xa_air_inst_dsts(last)
+            la = xa_air_inst_args(last)
+            tas = xa_air_term_args(tm)
+            ok = (
+                al_equal(str(xa_air_inst_op(last)), "l.ult") and
+                (
+                    pairp(ld) and
+                    (
+                        al_bool((tail(ld) is None)) and
+                        (
+                            al_bool(al_num_eq(xa_list_len(la), 2)) and
+                            (
+                                al_eq(xa_air_v_op_tag(nth(0, la)), sym("var")) and
+                                (
+                                    al_eq(xa_air_v_op_tag(nth(1, la)), sym("var")) and
+                                    (
+                                        al_bool((xa_air_v_op_arg1(nth(1, la)) in len_m)) and
+                                        (
+                                            al_bool(al_num_eq(xa_list_len(tas), 3)) and
+                                            (
+                                                al_eq(xa_air_v_op_tag(nth(0, tas)), sym("var")) and
+                                                (
+                                                    al_equal(xa_air_v_op_arg1(nth(0, tas)), xa_air_v_dst_name(head(ld))) and
+                                                    al_eq(xa_air_v_op_tag(nth(1, tas)), sym("blk-ref"))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            tid = (blkidx.get(xa_air_v_op_arg1(nth(1, tas))) if al_truthy(ok) else None)
+            vx = (xa_air_v_op_arg1(nth(0, la)) if al_truthy(ok) else None)
+            ult1 = (
+                map_put(ult_m, vx, tid)
+                if ((not (tid is None)) and al_equal(pred_cnt.get(tid), 1) and (not (vx in ult_m)))
+                else ult_m
+            )
+            return xa_air_r1_collect_ult(blocks, al_wrap((b + 1)), nb, blkidx, pred_cnt, len_m, ult1)
+
+# True when `v` is proven `0 <= v < obj_len < 2^56` at block `b` via a dominating single-pred `l.ult` true branch.
+# local
+def xa_air_r1_ult_dom_p(v, b: int, ult_m, idom, nb: int):
+    tb = ult_m.get(v)
+    return (xa_air_r1_dom_p(tb, b, idom, nb) if (not (tb is None)) else None)
+
+# Look up an existing dominating `(l.sar v 3)` result before `(b, idx)` without extending live ranges across unrelated blocks.
+# local
+def xa_air_r1_dom_s3_list(es, b: int, idx: int, self_dn, ctx):
+    if (es is None):
+        return None
+    else:
+        e = head(es)
+        dn = nth(0, e)
+        db = nth(1, e)
+        di = nth(2, e)
+        idom = ctx[4]
+        nb = ctx[6]
+        buse_m = ctx[8]
+        pred_cnt = ctx[9]
+        dom_ok = (
+            (al_bool((di < idx)) if al_num_eq(db, b) else xa_air_r1_dom_p(db, b, idom, nb))
+            if (not al_equal(dn, self_dn))
+            else None
+        )
+        near_ok = (
+            al_bool(al_num_eq(db, b)) or
+            (
+                al_bool(al_num_eq(db, 0)) or
+                (al_bool((dn in buse_m.get(b))) or (al_equal(idom.get(b), db) and al_equal(pred_cnt.get(b), 1)))
+            )
+        )
+        if (al_truthy(dom_ok) and al_truthy(near_ok)):
+            return dn
+        else:
+            return xa_air_r1_dom_s3_list(tail(es), b, idx, self_dn, ctx)
+
+# local
+def xa_air_r1_dom_s3(v, b: int, idx: int, self_dn, ctx):
+    return xa_air_r1_dom_s3_list(ctx[3].get(v), b, idx, self_dn, ctx)
+
+# local
+def xa_air_r1_dom_s3a_list(es, k: int, b: int, idx: int, self_dn, ctx):
+    if (es is None):
+        return None
+    else:
+        e = head(es)
+        s1 = nth(0, e)
+        k1 = nth(1, e)
+        db = nth(2, e)
+        di = nth(3, e)
+        dk = al_wrap((k - k1))
+        dom_ok = (
+            (al_bool((di < idx)) if al_num_eq(db, b) else xa_air_r1_dom_p(db, b, ctx[4], ctx[6]))
+            if (not al_equal(s1, self_dn))
+            else None
+        )
+        if (al_truthy(dom_ok) and
+            (dk >= 1) and
+            (dk <= 16) and
+            al_truthy(xa_air_r1_ult_dom_p(s1, b, ctx[5], ctx[4], ctx[6]))):
+            return [sym("bin"), "l.add", [sym("var"), s1], [sym("imm"), dk]]
+        else:
+            return xa_air_r1_dom_s3a_list(tail(es), k, b, idx, self_dn, ctx)
+
+# Non-recursive depth-3 `(l.sar opnd 3)` planner (`ctx = [def-m sw-m m8-m s3e-m idom ult-m nb ucnt buse-m pred-cnt]`).
+# local
+def xa_air_r1_plan0(opnd, b: int, idx: int, self_dn, ctx, allow_dom: int):
+    if al_eq(xa_air_v_op_tag(opnd), sym("imm-i")):
+        k = xa_air_v_op_arg1(opnd)
+        if al_truthy(xa_air_s3_fixnum_p(k)):
+            return [sym("imm"), (k >> 3)]
+        else:
+            return None
+    elif al_eq(xa_air_v_op_tag(opnd), sym("var")):
+        v = xa_air_v_op_arg1(opnd)
+        def_m = ctx[0]
+        sw_m = ctx[1]
+        ins = def_m.get(v)
+        op = ("" if (ins is None) else str(xa_air_inst_op(ins)))
+        as_ = (None if (ins is None) else xa_air_inst_args(ins))
+        if (al_equal(op, "l.shl") and
+            al_num_eq(xa_list_len(as_), 2) and
+            al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+            al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, as_))))):
+            x = xa_air_v_op_arg1(nth(0, as_))
+            k = xa_air_v_op_arg1(nth(1, as_))
+            wx = xa_air_r1_op_sw(nth(0, as_), sw_m)
+            if (al_num_eq(k, 3) and (wx <= 61)):
+                return [sym("var"), x]
+            elif ((k > 3) and (k <= 60) and (al_wrap((wx + k)) <= 64)):
+                return [sym("shl"), x, al_wrap((k - 3))]
+            else:
+                return None
+        elif ((al_equal(op, "l.add") or al_equal(op, "l.sub")) and
+            al_num_eq(xa_list_len(as_), 2) and
+            al_equal(ctx[7].get(v), 1) and
+            al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+            al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, as_)))) and
+            al_num_eq((xa_air_v_op_arg1(nth(1, as_)) & 7), 0) and
+            (xa_air_v_op_arg1(nth(1, as_)) >= -8388608) and
+            (xa_air_v_op_arg1(nth(1, as_)) <= 8388608)):
+            bv = xa_air_v_op_arg1(nth(0, as_))
+            k = (xa_air_v_op_arg1(nth(1, as_)) >> 3)
+            s = xa_air_r1_dom_s3(bv, b, idx, self_dn, ctx)
+            if ((not (s is None)) and al_truthy(xa_air_r1_ult_dom_p(s, b, ctx[5], ctx[4], ctx[6]))):
+                return [sym("bin"), op, [sym("var"), s], [sym("imm"), k]]
+            elif al_equal(op, "l.add"):
+                return xa_air_r1_dom_s3a_list(ctx[10].get(bv), k, b, idx, self_dn, ctx)
+            else:
+                return None
+        elif al_num_eq(allow_dom, 1):
+            s = xa_air_r1_dom_s3(v, b, idx, self_dn, ctx)
+            if (s is None):
+                return None
+            else:
+                return [sym("var"), s]
+        else:
+            return None
+    else:
+        return None
+
+# Allow 1-op bitwise `l.and`/`l.or`/`l.xor` of `(l.shl x 3)` + `(i 8*M)` unconditionally (even multi-use: same cost
+# as `l.sar` and kills `l.shl`/`l.and` once all `l.sar`s fold!); multi-op / arithmetic trees require single-use `ucnt == 1`.
+# local
+def xa_air_r1_cheap_bw_p(op, as_, ctx):
+    return (
+        (
+            (
+                (
+                    al_bool((not (xa_air_r1_shl3_var(nth(0, as_), ctx[0], ctx[1]) is None)))
+                    if al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, as_))))
+                    else None
+                )
+                if al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i"))
+                else None
+            )
+            if al_num_eq(xa_list_len(as_), 2)
+            else None
+        )
+        if (al_equal(op, "l.and") or al_equal(op, "l.or") or al_equal(op, "l.xor"))
+        else None
+    )
+
+# local
+def xa_air_r1_bin_ok_p(v, op, as_, ctx):
+    return (
+        al_or(
+            xa_air_r1_cheap_bw_p(op, as_, ctx),
+            lambda: (
+                (
+                    True
+                    if al_equal(op, "l.and")
+                    else (
+                        True
+                        if al_equal(op, "l.or")
+                        else (
+                            True
+                            if al_equal(op, "l.xor")
+                            else (
+                                (
+                                    (
+                                        (
+                                            al_bool((xa_air_r1_op_sw(nth(0, as_), ctx[1]) <= 62)) and
+                                            al_bool((xa_air_r1_op_sw(nth(1, as_), ctx[1]) <= 62))
+                                        )
+                                        if al_truthy(xa_air_r1_op_m8_p(nth(1, as_), ctx[2]))
+                                        else None
+                                    )
+                                    if al_truthy(xa_air_r1_op_m8_p(nth(0, as_), ctx[2]))
+                                    else None
+                                )
+                                if (al_equal(op, "l.add") or al_equal(op, "l.sub"))
+                                else None
+                            )
+                        )
+                    )
+                )
+                if al_equal(ctx[7].get(v), 1)
+                else None
+            )
+        )
+        if al_num_eq(xa_list_len(as_), 2)
+        else None
+    )
+
+# local
+def xa_air_r1_plan1(opnd, b: int, idx: int, self_dn, ctx, allow_dom: int):
+    p0 = xa_air_r1_plan0(opnd, b, idx, self_dn, ctx, allow_dom)
+    if ((not (p0 is None)) or (not al_eq(xa_air_v_op_tag(opnd), sym("var")))):
+        return p0
+    else:
+        v = xa_air_v_op_arg1(opnd)
+        ins = ctx[0].get(v)
+        if (ins is None):
+            return None
+        else:
+            op = str(xa_air_inst_op(ins))
+            as_ = xa_air_inst_args(ins)
+            if (not al_truthy(xa_air_r1_bin_ok_p(v, op, as_, ctx))):
+                return None
+            else:
+                pa = xa_air_r1_plan0(nth(0, as_), b, idx, self_dn, ctx, 1)
+                if (pa is None):
+                    return None
+                else:
+                    pb = xa_air_r1_plan0(nth(1, as_), b, idx, self_dn, ctx, 1)
+                    if (pb is None):
+                        return None
+                    else:
+                        return [sym("bin"), op, pa, pb]
+
+# local
+def xa_air_r1_plan2(opnd, b: int, idx: int, self_dn, ctx, allow_dom: int):
+    p0 = xa_air_r1_plan1(opnd, b, idx, self_dn, ctx, allow_dom)
+    if ((not (p0 is None)) or (not al_eq(xa_air_v_op_tag(opnd), sym("var")))):
+        return p0
+    else:
+        v = xa_air_v_op_arg1(opnd)
+        ins = ctx[0].get(v)
+        if (ins is None):
+            return None
+        else:
+            op = str(xa_air_inst_op(ins))
+            as_ = xa_air_inst_args(ins)
+            if (not al_truthy(xa_air_r1_bin_ok_p(v, op, as_, ctx))):
+                return None
+            else:
+                pa = xa_air_r1_plan1(nth(0, as_), b, idx, self_dn, ctx, 1)
+                if (pa is None):
+                    return None
+                else:
+                    pb = xa_air_r1_plan1(nth(1, as_), b, idx, self_dn, ctx, 1)
+                    if (pb is None):
+                        return None
+                    else:
+                        return [sym("bin"), op, pa, pb]
+
+# local
+def xa_air_r1_plan3(opnd, b: int, idx: int, self_dn, ctx):
+    p0 = xa_air_r1_plan2(opnd, b, idx, self_dn, ctx, 0)
+    if ((not (p0 is None)) or (not al_eq(xa_air_v_op_tag(opnd), sym("var")))):
+        return p0
+    else:
+        v = xa_air_v_op_arg1(opnd)
+        ins = ctx[0].get(v)
+        if (ins is None):
+            return None
+        else:
+            op = str(xa_air_inst_op(ins))
+            as_ = xa_air_inst_args(ins)
+            if (not al_truthy(xa_air_r1_bin_ok_p(v, op, as_, ctx))):
+                return None
+            else:
+                pa = xa_air_r1_plan2(nth(0, as_), b, idx, self_dn, ctx, 1)
+                if (pa is None):
+                    return None
+                else:
+                    pb = xa_air_r1_plan2(nth(1, as_), b, idx, self_dn, ctx, 1)
+                    if (pb is None):
+                        return None
+                    else:
+                        return [sym("bin"), op, pa, pb]
+
+# Non-recursive depth-3 plan emitter.
+# local
+def xa_air_r1_emit0(p, pfx, vt, taken, acc):
+    if al_eq(head(p), sym("var")):
+        return [[sym("var"), nth(1, p)], acc, taken]
+    elif al_eq(head(p), sym("imm")):
+        return [[sym("imm-i"), nth(1, p)], acc, taken]
+    elif al_eq(head(p), sym("shl")):
+        t0 = xa_air_opt_loop_fresh_blk(pfx, "_s", 0, vt, taken)
+        i0 = xa_air_mk_inst(
+            [[t0, "i64"]],
+            "l.shl",
+            [[sym("var"), nth(1, p)], [sym("imm-i"), nth(2, p)]],
+            None,
+            None,
+            None
+        )
+        return [[sym("var"), t0], cons(i0, acc), map_put(taken, t0, True)]
+    else:
+        return None
+
+# local
+def xa_air_r1_emit1(p, pfx, vt, taken, acc):
+    if (not al_eq(head(p), sym("bin"))):
+        return xa_air_r1_emit0(p, pfx, vt, taken, acc)
+    else:
+        ea = xa_air_r1_emit0(nth(2, p), (pfx + "a"), vt, taken, acc)
+        eb = xa_air_r1_emit0(nth(3, p), (pfx + "b"), vt, nth(2, ea), nth(1, ea))
+        t0 = xa_air_opt_loop_fresh_blk(pfx, "_r", 0, vt, nth(2, eb))
+        i0 = xa_air_mk_inst([[t0, "i64"]], nth(1, p), [nth(0, ea), nth(0, eb)], None, None, None)
+        return [[sym("var"), t0], cons(i0, nth(1, eb)), map_put(nth(2, eb), t0, True)]
+
+# local
+def xa_air_r1_emit2(p, pfx, vt, taken, acc):
+    if (not al_eq(head(p), sym("bin"))):
+        return xa_air_r1_emit0(p, pfx, vt, taken, acc)
+    else:
+        ea = xa_air_r1_emit1(nth(2, p), (pfx + "a"), vt, taken, acc)
+        eb = xa_air_r1_emit1(nth(3, p), (pfx + "b"), vt, nth(2, ea), nth(1, ea))
+        t0 = xa_air_opt_loop_fresh_blk(pfx, "_r", 0, vt, nth(2, eb))
+        i0 = xa_air_mk_inst([[t0, "i64"]], nth(1, p), [nth(0, ea), nth(0, eb)], None, None, None)
+        return [[sym("var"), t0], cons(i0, nth(1, eb)), map_put(nth(2, eb), t0, True)]
+
+# local
+def xa_air_r1_emit3(p, pfx, vt, taken, acc):
+    if (not al_eq(head(p), sym("bin"))):
+        return xa_air_r1_emit0(p, pfx, vt, taken, acc)
+    else:
+        ea = xa_air_r1_emit2(nth(2, p), (pfx + "a"), vt, taken, acc)
+        eb = xa_air_r1_emit2(nth(3, p), (pfx + "b"), vt, nth(2, ea), nth(1, ea))
+        t0 = xa_air_opt_loop_fresh_blk(pfx, "_r", 0, vt, nth(2, eb))
+        i0 = xa_air_mk_inst([[t0, "i64"]], nth(1, p), [nth(0, ea), nth(0, eb)], None, None, None)
+        return [[sym("var"), t0], cons(i0, nth(1, eb)), map_put(nth(2, eb), t0, True)]
+
+# Emit top-level plan (up to 4 binary levels matching `plan3` wrapping `plan0`'s 1-level `bin`) into `ds`.
+# local
+def xa_air_r1_emit_top(p, ds, ins, pfx, vt, taken, acc):
+    if al_eq(head(p), sym("var")):
+        return [
+            cons(
+                xa_air_mk_inst(
+                    ds,
+                    "l.add",
+                    [[sym("var"), nth(1, p)], [sym("imm-i"), 0]],
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                ),
+                acc
+            ),
+            taken
+        ]
+    elif al_eq(head(p), sym("imm")):
+        return [
+            cons(
+                xa_air_mk_inst(
+                    ds,
+                    "l.add",
+                    [[sym("imm-i"), nth(1, p)], [sym("imm-i"), 0]],
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                ),
+                acc
+            ),
+            taken
+        ]
+    elif al_eq(head(p), sym("shl")):
+        return [
+            cons(
+                xa_air_mk_inst(
+                    ds,
+                    "l.shl",
+                    [[sym("var"), nth(1, p)], [sym("imm-i"), nth(2, p)]],
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                ),
+                acc
+            ),
+            taken
+        ]
+    elif al_eq(head(p), sym("bin")):
+        ea = xa_air_r1_emit3(nth(2, p), (pfx + "a"), vt, taken, acc)
+        eb = xa_air_r1_emit3(nth(3, p), (pfx + "b"), vt, nth(2, ea), nth(1, ea))
+        i0 = xa_air_mk_inst(
+            ds,
+            nth(1, p),
+            [nth(0, ea), nth(0, eb)],
+            xa_air_inst_facts(ins),
+            xa_air_inst_src(ins),
+            xa_air_inst_attrs(ins)
+        )
+        return [cons(i0, nth(1, eb)), nth(2, eb)]
+    else:
+        return None
+
+# Match `v = (l.shl x (i 3))` where `sw(x) <= 61`, returning `x` else nil.
+def xa_air_r1_shl3_var(opnd, def_m, sw_m):
+    if (not al_eq(xa_air_v_op_tag(opnd), sym("var"))):
+        return None
+    else:
+        ins = def_m.get(xa_air_v_op_arg1(opnd))
+        if (ins is None):
+            return None
+        else:
+            as_ = xa_air_inst_args(ins)
+            if (al_equal(str(xa_air_inst_op(ins)), "l.shl") and
+                al_num_eq(xa_list_len(as_), 2) and
+                al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+                al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+                al_equal(xa_air_v_op_arg1(nth(1, as_)), 3) and
+                (xa_air_r1_op_sw(nth(0, as_), sw_m) <= 61)):
+                return xa_air_v_op_arg1(nth(0, as_))
+            else:
+                return None
+
+# Try folding constant positive index offset `(l.add x (i K))` into `l.loadx`/`l.storex` `disp` (`0 <= disp+S*K <= 255`).
+# local
+def xa_air_r1_try_memdisp(ins, op, as_, b: int, ctx):
+    is_ld = al_equal(op, "l.loadx")
+    is_st = al_equal(op, "l.storex")
+    na = xa_list_len(as_)
+    if (not ((al_truthy(is_ld) and al_num_eq(na, 5)) or (al_truthy(is_st) and al_num_eq(na, 6)))):
+        return None
+    else:
+        idx = nth(2, as_)
+        sc = nth(3, as_)
+        dp = nth(4, as_)
+        if (not (al_eq(xa_air_v_op_tag(idx), sym("var")) and
+            al_eq(xa_air_v_op_tag(sc), sym("imm-i")) and
+            al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(sc))) and
+            al_eq(xa_air_v_op_tag(dp), sym("imm-i")) and
+            al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(dp))))):
+            return None
+        else:
+            s = xa_air_v_op_arg1(sc)
+            d0 = xa_air_v_op_arg1(dp)
+            dins = ctx[0].get(xa_air_v_op_arg1(idx))
+            if ((dins is None) or
+                (not al_equal(str(xa_air_inst_op(dins)), "l.add")) or
+                (not (al_num_eq(s, 1) or al_num_eq(s, 2) or al_num_eq(s, 4) or al_num_eq(s, 8))) or
+                (d0 < 0)):
+                return None
+            else:
+                das = xa_air_inst_args(dins)
+                if (not (al_num_eq(xa_list_len(das), 2) and
+                    al_eq(xa_air_v_op_tag(nth(0, das)), sym("var")) and
+                    al_eq(xa_air_v_op_tag(nth(1, das)), sym("imm-i")) and
+                    al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, das)))))):
+                    return None
+                else:
+                    x = xa_air_v_op_arg1(nth(0, das))
+                    k = xa_air_v_op_arg1(nth(1, das))
+                    d1 = al_wrap((d0 + al_wrap((s * k))))
+                    if ((k >= 1) and
+                        (k <= 32) and
+                        (d1 >= d0) and
+                        (d1 <= 255) and
+                        (al_truthy(is_ld) or al_truthy(xa_air_r1_ult_dom_p(x, b, ctx[5], ctx[4], ctx[6])))):
+                        return xa_air_mk_inst(
+                            xa_air_inst_dsts(ins),
+                            op,
+                            (
+                                [nth(0, as_), nth(1, as_), [sym("var"), x], sc, [sym("imm-i"), d1]]
+                                if al_truthy(is_ld)
+                                else [nth(0, as_), nth(1, as_), [sym("var"), x], sc, [sym("imm-i"), d1], nth(5, as_)]
+                            ),
+                            xa_air_inst_facts(ins),
+                            xa_air_inst_src(ins),
+                            xa_air_inst_attrs(ins)
+                        )
+                    else:
+                        return None
+
+# Rewrite instructions of one block for R1-A (`sar3`, `cmp-shl3`, `loadx/storex` disp fold).
+# local
+def xa_air_r1_rw_insts(insts: list[Any], i: int, n: int, b: int, ctx, vt, taken, sub_m, acc, chg):
+    if (i >= n):
+        return [xa_air_list_to_vec(reverse(acc)), taken, sub_m, chg]
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        ds = xa_air_inst_dsts(ins)
+        as_ = xa_air_inst_args(ins)
+        md = xa_air_r1_try_memdisp(ins, op, as_, b, ctx)
+        if (not (md is None)):
+            return xa_air_r1_rw_insts(insts, al_wrap((i + 1)), n, b, ctx, vt, taken, sub_m, cons(md, acc), True)
+        elif (al_equal(op, "l.sar") and
+            pairp(ds) and
+            (tail(ds) is None) and
+            al_num_eq(xa_list_len(as_), 2) and
+            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+            al_equal(xa_air_v_op_arg1(nth(1, as_)), 3)):
+            plan = xa_air_r1_plan3(nth(0, as_), b, i, xa_air_v_dst_name(head(ds)), ctx)
+            if (plan is None):
+                return xa_air_r1_rw_insts(insts, al_wrap((i + 1)), n, b, ctx, vt, taken, sub_m, cons(ins, acc), chg)
+            else:
+                em = xa_air_r1_emit_top(plan, ds, ins, ("_r1s_" + number_to_string(b) + "_" + number_to_string(i)), vt, taken, acc)
+                sm1 = (
+                    map_put(sub_m, xa_air_v_dst_name(head(ds)), [sym("var"), nth(1, plan)])
+                    if al_eq(head(plan), sym("var"))
+                    else sub_m
+                )
+                return xa_air_r1_rw_insts(insts, al_wrap((i + 1)), n, b, ctx, vt, nth(1, em), sm1, nth(0, em), True)
+        elif (al_truthy(xa_air_s3_cmp_op_p(op)) and
+            pairp(ds) and
+            (tail(ds) is None) and
+            al_num_eq(xa_list_len(as_), 2)):
+            a0 = nth(0, as_)
+            a1 = nth(1, as_)
+            def_m = ctx[0]
+            sw_m = ctx[1]
+            s0 = xa_air_r1_shl3_var(a0, def_m, sw_m)
+            s1 = xa_air_r1_shl3_var(a1, def_m, sw_m)
+            nins = (xa_air_mk_inst(
+                ds,
+                op,
+                [[sym("var"), s0], [sym("var"), s1]],
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                None
+            ) if ((not (s0 is None)) and (not (s1 is None))) else (xa_air_mk_inst(
+                ds,
+                op,
+                [[sym("var"), s0], [sym("imm-i"), (xa_air_v_op_arg1(a1) >> 3)]],
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                None
+            ) if ((not (s0 is None)) and
+                al_eq(xa_air_v_op_tag(a1), sym("imm-i")) and
+                al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(a1))) and
+                al_num_eq((xa_air_v_op_arg1(a1) & 7), 0)) else (xa_air_mk_inst(
+                ds,
+                op,
+                [[sym("imm-i"), (xa_air_v_op_arg1(a0) >> 3)], [sym("var"), s1]],
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                None
+            ) if ((not (s1 is None)) and
+                al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and
+                al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(a0))) and
+                al_num_eq((xa_air_v_op_arg1(a0) & 7), 0)) else None)))
+            if (nins is None):
+                return xa_air_r1_rw_insts(insts, al_wrap((i + 1)), n, b, ctx, vt, taken, sub_m, cons(ins, acc), chg)
+            else:
+                return xa_air_r1_rw_insts(insts, al_wrap((i + 1)), n, b, ctx, vt, taken, sub_m, cons(nins, acc), True)
+        else:
+            return xa_air_r1_rw_insts(insts, al_wrap((i + 1)), n, b, ctx, vt, taken, sub_m, cons(ins, acc), chg)
+
+# local
+def xa_air_r1_rw_blks(blocks: list[Any], b: int, nb: int, ctx, vt, taken, sub_m, acc, chg):
+    if (b >= nb):
+        return [xa_air_list_to_vec(reverse(acc)), sub_m, chg]
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        r = xa_air_r1_rw_insts(insts, 0, al_len(insts), b, ctx, vt, taken, sub_m, None, None)
+        nblk = (
+            xa_air_mk_blk(
+                b,
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                nth(0, r),
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            )
+            if al_truthy(nth(3, r))
+            else blk
+        )
+        return xa_air_r1_rw_blks(blocks, al_wrap((b + 1)), nb, ctx, vt, nth(1, r), nth(2, r), cons(nblk, acc), (chg if al_truthy(chg) else nth(3, r)))
+
+# Public entry R1-A: Signed-width-aware depth-3 sar3/shl3/cmp/loadx-disp optimizer (2 rounds to expose disp folds).
+# local
+def xa_air_opt_r1_sar3_once(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = al_len(blocks)
+    blkidx = xa_air_fn_blkidx(fn)
+    vt = xa_air_fn_valtbl(fn)
+    pri = ([{}, [0], map_put({}, 0, 0)] if (nb <= 1) else xa_air_opt_blks_pri(blocks, blkidx))
+    idom = nth(2, pri)
+    sc = xa_air_r1_scan_blks(blocks, 0, nb, {}, {}, {}, {})
+    in_m = xa_air_r1_collect_in(blocks, 0, nb, blkidx, {})
+    p1 = xa_air_r1_prop_blks(blocks, 0, nb, {}, {}, vt)
+    sw1b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p1))
+    p2 = xa_air_r1_prop_blks(blocks, 0, nb, sw1b, tail(p1), vt)
+    sw2b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p2))
+    len_m = xa_air_bp_objlen_def_blk(blocks, 0, nb, vt, {})
+    pred_cnt = xa_air_opt_l_dp_pred_counts(blocks, 0, nb, blkidx, {})
+    ult_m = xa_air_r1_collect_ult(blocks, 0, nb, blkidx, pred_cnt, len_m, {})
+    ur = xa_air_r1_ucnt_blks(blocks, 0, nb, {}, {})
+    ctx = [nth(0, sc), sw2b, tail(p2), nth(2, sc), idom, ult_m, nb, head(ur), tail(ur), pred_cnt, nth(3, sc)]
+    res = xa_air_r1_rw_blks(blocks, 0, nb, ctx, vt, {}, {}, None, None)
+    if (not al_truthy(nth(2, res))):
+        return fn
+    else:
+        blks1 = nth(0, res)
+        sm = nth(1, res)
+        blks2 = (blks1 if al_num_eq(al_len(sm), 0) else xa_air_opt_apply_subst_blks(blks1, 0, nb, sm, None))
+        return xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(fn, blks2))
+
+def xa_air_opt_r1_sar3_fn(fn):
+    if (not al_truthy(xa_air_opt_loop_enabled_p(fn))):
+        return fn
+    else:
+        f1 = xa_air_opt_r1_sar3_once(fn)
+        if al_eq(f1, fn):
+            return fn
+        else:
+            return xa_air_opt_r1_sar3_once(f1)
 

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 18 fns, 2 structs | 0 effectful]
+% [Alien pure view (erlang) | 17 fns, 2 structs | 0 effectful]
 -module(acr_huff).
 -export([acr_huff_build_table/0, acr_huff_encode_with/2, acr_huff_encode/1, acr_huff_decode_range_with/5, acr_huff_decode_limit/2, acr_huff_decode/1]).
 
@@ -447,44 +447,34 @@ huff_flush_tail(Word, N, Sb) ->
         false -> huff_flush_tail((Word bsr 8), al_wrap((N - 1)), strbuf_push_byte_bang(Sb, (Word band 255)))
     end.
 
-%% Drain complete 8-bit octets from (acc, nbits) directly into !strbuf, then continue encoding s[i..n).
-%% Keeps nbits strictly in 0..7 before every codeword append (max nb1 <= 37 << 60 -> zero overflow!).
-% local
-% !unique: Sb: !strbuf
-% -spec huff_drain_and_cont(string(), integer(), integer(), list(integer()), list(integer()), integer(), integer(), strbuf()) -> string().
-huff_drain_and_cont(S, I, N, Codes, Lens, Acc, Nbits, Sb) ->
-    case (Nbits < 8) of
-        true -> huff_encode_loop(S, I, N, Codes, Lens, Acc, Nbits, Sb);
-        false ->
-            Rem = al_wrap((Nbits - 8)),
-            Oct = ((Acc bsr (Rem band 63)) band 255),
-            Acc1 = case (Rem =:= 0) of
-                true -> 0;
-                false -> (Acc band al_wrap((al_wrap((1 bsl (Rem band 63))) - 1)))
-            end,
-            huff_drain_and_cont(S, I, N, Codes, Lens, Acc1, Rem, strbuf_push_byte_bang(Sb, Oct))
-    end.
-
-%% Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (nbits strictly < 8 per byte).
+%% Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (self-tail-recursive for O(1)
+%% Wasm32 stack; drains bytes before each codeword so nbits stays strictly in 0..7 and nb1 <= 37 << 60).
 % local
 % !unique: Sb: !strbuf
 % -spec huff_encode_loop(string(), integer(), integer(), list(integer()), list(integer()), integer(), integer(), strbuf()) -> string().
 huff_encode_loop(S, I, N, Codes, Lens, Acc, Nbits, Sb) ->
-    case (I >= N) of
-        true ->
-            case (Nbits =:= 0) of
+    case (Nbits >= 8) of
+        true -> Rem = al_wrap((Nbits - 8)),
+        Oct = ((Acc bsr (Rem band 63)) band 255),
+        Acc1 = case (Rem =:= 0) of
+            true -> 0;
+            false -> (Acc band al_wrap((al_wrap((1 bsl (Rem band 63))) - 1)))
+        end,
+        huff_encode_loop(S, I, N, Codes, Lens, Acc1, Rem, strbuf_push_byte_bang(Sb, Oct));
+        false -> case (I >= N) of
+            true -> case (Nbits =:= 0) of
                 true -> strbuf_to_str(Sb);
                 false ->
                     Pad = al_wrap((8 - Nbits)),
-                    Oct = (al_wrap((Acc bsl (Pad band 63))) bor al_wrap((al_wrap((1 bsl (Pad band 63))) - 1))),
-                    strbuf_to_str(strbuf_push_byte_bang(Sb, (Oct band 255)))
+                    Oct_1 = (al_wrap((Acc bsl (Pad band 63))) bor al_wrap((al_wrap((1 bsl (Pad band 63))) - 1))),
+                    strbuf_to_str(strbuf_push_byte_bang(Sb, (Oct_1 band 255)))
             end;
-        false ->
-            B = al_at(S, I),
+            false -> B = al_at(S, I),
             Bl = al_at(Lens, B),
-            Acc1 = (al_wrap((Acc bsl (Bl band 63))) bor al_at(Codes, B)),
+            Acc1_1 = (al_wrap((Acc bsl (Bl band 63))) bor al_at(Codes, B)),
             Nb1 = al_wrap((Nbits + Bl)),
-            huff_drain_and_cont(S, al_wrap((I + 1)), N, Codes, Lens, Acc1, Nb1, Sb)
+            huff_encode_loop(S, al_wrap((I + 1)), N, Codes, Lens, Acc1_1, Nb1, Sb)
+        end
     end.
 
 %% Encode s using a caller-supplied prebuilt Huffman table.

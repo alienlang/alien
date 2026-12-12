@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 18 fns, 2 structs | 0 effectful]
+// [Alien pure view (cpp) | 17 fns, 2 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -306,10 +306,6 @@ struct HuffTrieAcc {
 [[nodiscard]] inline HuffTrieAcc make_hufftrieacc(std::vector<int64_t> left, std::vector<int64_t> right, std::vector<int64_t> syms, int64_t alloc) {
   return HuffTrieAcc{std::move(left), std::move(right), std::move(syms), std::move(alloc)};
 }
-
-struct HuffTable;
-struct HuffTrieAcc;
-[[nodiscard]] std::string huff_encode_loop(std::string s, int64_t i, int64_t n, std::vector<int64_t> codes, std::vector<int64_t> lens, int64_t acc, int64_t nbits, Strbuf sb);
 
 /// Return the 257-element RFC 7541 Appendix B Huffman code bit-length vector (0..255 + EOS=256).
 // local
@@ -739,26 +735,17 @@ struct HuffTrieAcc;
   }
 }
 
-/// Drain complete 8-bit octets from (acc, nbits) directly into !strbuf, then continue encoding s[i..n).
-/// Keeps nbits strictly in 0..7 before every codeword append (max nb1 <= 37 << 60 -> zero overflow!).
-// local
-// !unique: sb: !strbuf
-[[nodiscard]] std::string huff_drain_and_cont(std::string s, int64_t i, int64_t n, std::vector<int64_t> codes, std::vector<int64_t> lens, int64_t acc, int64_t nbits, Strbuf sb) {
-  if (nbits < int64_t{8}) {
-    return huff_encode_loop(s, i, n, codes, lens, acc, nbits, sb);
-  } else {
-    const auto rem = al_fx_sub(nbits, int64_t{8});
-    const auto oct = (al_shr(acc, rem) & int64_t{255});
-    const auto acc1 = al_if((rem == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return (acc & al_fx_sub(al_shl(int64_t{1}, rem), int64_t{1})); });
-    return huff_drain_and_cont(s, i, n, codes, lens, acc1, rem, strbuf_push_byte_bang(sb, oct));
-  }
-}
-
-/// Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (nbits strictly < 8 per byte).
+/// Encode raw bytes into RFC 7541 Appendix B Huffman bits using a single !strbuf (self-tail-recursive for O(1)
+/// Wasm32 stack; drains bytes before each codeword so nbits stays strictly in 0..7 and nb1 <= 37 << 60).
 // local
 // !unique: sb: !strbuf
 [[nodiscard]] std::string huff_encode_loop(std::string s, int64_t i, int64_t n, std::vector<int64_t> codes, std::vector<int64_t> lens, int64_t acc, int64_t nbits, Strbuf sb) {
-  if (i >= n) {
+  if (nbits >= int64_t{8}) {
+    const auto rem = al_fx_sub(nbits, int64_t{8});
+    const auto oct = (al_shr(acc, rem) & int64_t{255});
+    const auto acc1 = al_if((rem == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return (acc & al_fx_sub(al_shl(int64_t{1}, rem), int64_t{1})); });
+    return huff_encode_loop(s, i, n, codes, lens, acc1, rem, strbuf_push_byte_bang(sb, oct));
+  } else if (i >= n) {
     if (nbits == int64_t{0}) {
       return strbuf_to_str(sb);
     } else {
@@ -771,7 +758,7 @@ struct HuffTrieAcc;
     const auto bl = al_at(lens, b);
     const auto acc1 = (al_shl(acc, bl) | al_vec_ref(codes, b));
     const auto nb1 = al_fx_add(nbits, bl);
-    return huff_drain_and_cont(s, al_fx_add(i, int64_t{1}), n, codes, lens, acc1, nb1, sb);
+    return huff_encode_loop(s, al_fx_add(i, int64_t{1}), n, codes, lens, acc1, nb1, sb);
   }
 }
 

@@ -2061,6 +2061,7 @@ xaire_simd_reduce_op_ok_p(Rop, IsFl) ->
     end.
 
 %% Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
+%% Float add/mul accumulate in f64 (one final f32 rounding in the caller), and float min/max propagate NaN from any lane.
 % -spec xaire_simd_reduce_loop(string(), string(), xaae_any_list(), any()) -> any().
 xaire_simd_reduce_loop(Rop, Ety, Elems, Acc) ->
     case (Elems =:= nil orelse Elems =:= []) of
@@ -2074,19 +2075,20 @@ xaire_simd_reduce_loop(Rop, Ety, Elems, Acc) ->
             end,
             Nxt = case (Rop =:= "mul") of
                 true -> case al_truthy(IsFl) of
-                    true ->
-                        R = (Acc * X),
-                        case (Ety =:= "f32") of
-                            true -> xaire_round_f32(R);
-                            false -> R
-                        end;
+                    true -> (Acc * X);
                     false -> xaire_int_wrap((Acc * X), xaire_type_bits(Ety))
                 end;
                 false -> case (Rop =:= "min") of
                     true -> case al_truthy(IsFl) of
-                        true -> case (X < Acc) of
-                            true -> X;
-                            false -> Acc
+                        true -> case (not (Acc == Acc)) of
+                            true -> Acc;
+                            false -> case (not (X == X)) of
+                                true -> X;
+                                false -> case (X < Acc) of
+                                    true -> X;
+                                    false -> Acc
+                                end
+                            end
                         end;
                         false -> case (X < Acc) of
                             true -> X;
@@ -2095,9 +2097,15 @@ xaire_simd_reduce_loop(Rop, Ety, Elems, Acc) ->
                     end;
                     false -> case (Rop =:= "max") of
                         true -> case al_truthy(IsFl) of
-                            true -> case (X > Acc) of
-                                true -> X;
-                                false -> Acc
+                            true -> case (not (Acc == Acc)) of
+                                true -> Acc;
+                                false -> case (not (X == X)) of
+                                    true -> X;
+                                    false -> case (X > Acc) of
+                                        true -> X;
+                                        false -> Acc
+                                    end
+                                end
                             end;
                             false -> case (X > Acc) of
                                 true -> X;
@@ -2111,12 +2119,7 @@ xaire_simd_reduce_loop(Rop, Ety, Elems, Acc) ->
                                 false -> case (Rop =:= "xor") of
                                     true -> xaire_int_wrap(xaire_u64_xor(Acc, X), xaire_type_bits(Ety));
                                     false -> case al_truthy(IsFl) of
-                                        true ->
-                                            R_1 = (Acc + X),
-                                            case (Ety =:= "f32") of
-                                                true -> xaire_round_f32(R_1);
-                                                false -> R_1
-                                            end;
+                                        true -> (Acc + X);
                                         false -> xaire_int_wrap((Acc + X), xaire_type_bits(Ety))
                                     end
                                 end
@@ -3039,7 +3042,11 @@ xaire_eval_simd_lanes(Inst, St) ->
                                                 true -> xaire_simd_lane_to_f64(Ety, al_car(Es));
                                                 false -> al_car(Es)
                                             end,
-                                            Red = xaire_simd_reduce_loop(Rop, Ety, al_cdr(Es), Init),
+                                            Red0 = xaire_simd_reduce_loop(Rop, Ety, al_cdr(Es), Init),
+                                            Red = case (Ety =:= "f32") of
+                                                true -> xaire_round_f32(Red0);
+                                                false -> Red0
+                                            end,
                                             Res = case al_truthy(IsFl) of
                                                 true -> xaire_mk_f64(Red);
                                                 false -> xaire_mk_int_typed(Red, Ety)

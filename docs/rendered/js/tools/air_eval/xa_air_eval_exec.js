@@ -2229,7 +2229,10 @@ function xaireSimdReduceOpOkP(rop, isFl) {
   }
 }
 
-/** Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`. */
+/**
+ * Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
+ * Float add/mul accumulate in f64 (one final f32 rounding in the caller), and float min/max propagate NaN from any lane.
+ */
 /** @param {string} rop @param {string} ety @param {XaaeAnyList} elems @param {unknown} acc */
 function xaireSimdReduceLoop(rop, ety, elems, acc) {
   if ((elems === null)) {
@@ -2238,29 +2241,7 @@ function xaireSimdReduceLoop(rop, ety, elems, acc) {
     const raw = head(elems);
     const isFl = (al_equal(ety, "f64") || al_equal(ety, "f32"));
     const x = (al_truthy(isFl) ? xaireSimdLaneToF64(ety, raw) : raw);
-    const nxt = (al_equal(rop, "mul") ? (
-      al_truthy(isFl)
-        ? (() => {
-          const r = (acc * x);
-          if (al_equal(ety, "f32")) {
-            return xaireRoundF32(r);
-          } else {
-            return r;
-          }
-        })()
-        : xaireIntWrap((acc * x), xaireTypeBits(ety))
-    ) : (al_equal(rop, "min") ? (al_truthy(isFl) ? ((x < acc) ? x : acc) : ((x < acc) ? x : acc)) : (al_equal(rop, "max") ? (al_truthy(isFl) ? ((x > acc) ? x : acc) : ((x > acc) ? x : acc)) : (al_equal(rop, "and") ? xaireIntWrap(xaireU64And(acc, x), xaireTypeBits(ety)) : (al_equal(rop, "or") ? xaireIntWrap(xaireU64Or(acc, x), xaireTypeBits(ety)) : (al_equal(rop, "xor") ? xaireIntWrap(xaireU64Xor(acc, x), xaireTypeBits(ety)) : (
-      al_truthy(isFl)
-        ? (() => {
-          const r = (acc + x);
-          if (al_equal(ety, "f32")) {
-            return xaireRoundF32(r);
-          } else {
-            return r;
-          }
-        })()
-        : xaireIntWrap((acc + x), xaireTypeBits(ety))
-    )))))));
+    const nxt = (al_equal(rop, "mul") ? (al_truthy(isFl) ? (acc * x) : xaireIntWrap((acc * x), xaireTypeBits(ety))) : (al_equal(rop, "min") ? (al_truthy(isFl) ? ((!(acc === acc)) ? acc : ((!(x === x)) ? x : ((x < acc) ? x : acc))) : ((x < acc) ? x : acc)) : (al_equal(rop, "max") ? (al_truthy(isFl) ? ((!(acc === acc)) ? acc : ((!(x === x)) ? x : ((x > acc) ? x : acc))) : ((x > acc) ? x : acc)) : (al_equal(rop, "and") ? xaireIntWrap(xaireU64And(acc, x), xaireTypeBits(ety)) : (al_equal(rop, "or") ? xaireIntWrap(xaireU64Or(acc, x), xaireTypeBits(ety)) : (al_equal(rop, "xor") ? xaireIntWrap(xaireU64Xor(acc, x), xaireTypeBits(ety)) : (al_truthy(isFl) ? (acc + x) : xaireIntWrap((acc + x), xaireTypeBits(ety)))))))));
     return xaireSimdReduceLoop(rop, ety, tail(elems), nxt);
   }
 }
@@ -3165,7 +3146,8 @@ function xaireEvalSimdLanes(inst, st) {
                   return xaireTrap("type", ("v.reduce invalid reduction op " + rop));
                 } else {
                   const init = (al_truthy(isFl) ? xaireSimdLaneToF64(ety, head(es)) : head(es));
-                  const red = xaireSimdReduceLoop(rop, ety, tail(es), init);
+                  const red0 = xaireSimdReduceLoop(rop, ety, tail(es), init);
+                  const red = (al_equal(ety, "f32") ? xaireRoundF32(red0) : red0);
                   const res = (al_truthy(isFl) ? xaireMkF64(red) : xaireMkIntTyped(red, ety));
                   return xaireFinish1(st, dsts, res, facts);
                 }

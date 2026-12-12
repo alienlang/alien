@@ -1604,58 +1604,75 @@ pub mod acr_h3_qpack {
         concat(bytes_byte(0), bytes_byte(0), enc_fields_static(fields, None))
     }
 
-    /// Decode one static-only field line at off (rejecting dynamic refs and Huffman literals).
+    /// Decode one static-only field line at off (rejecting dynamic refs and Huffman literals), bounded by rem bytes.
     // local
-    fn dec_field_static(s: String, off: i64) -> Option<((String, String), i64)> {
-        let b = al_at(s, off);
-        if ((b & 192) == 192) {
-            let r = qpack_decode_int(s, off, 6);
-            if (r.is_none() || (head(r) < 0) || (head(r) >= 99)) {
-                None
-            } else {
-                cons(cons(qpack_static_name(head(r)), qpack_static_val(head(r))), tail(r))
-            }
-        } else if ((b & 208) == 80) {
-            let r = qpack_decode_int(s, off, 4);
-            if (r.is_none() || (head(r) < 0) || (head(r) >= 99)) {
-                None
-            } else {
-                let v = qpack_decode_str(s, tail(r), 7, None, None, max_field_section_size());
-                if v.is_none() {
-                    None
-                } else {
-                    cons(cons(qpack_static_name(head(r)), head(v)), tail(v))
-                }
-            }
-        } else if ((b & 224) == 32) {
-            let nm = qpack_decode_str(s, off, 3, None, None, max_field_section_size());
-            if nm.is_none() {
-                None
-            } else {
-                let v = qpack_decode_str(s, tail(nm), 7, None, None, max_field_section_size());
-                if v.is_none() {
-                    None
-                } else {
-                    cons(cons(head(nm), head(v)), tail(v))
-                }
-            }
-        } else {
+    fn dec_field_static(s: String, off: i64, rem: i64) -> Option<((String, String), i64)> {
+        if (rem < 0) {
             None
+        } else {
+            let b = al_at(s, off);
+            if ((b & 192) == 192) {
+                let r = qpack_decode_int(s, off, 6);
+                if (r.is_none() || (head(r) < 0) || (head(r) >= 99)) {
+                    None
+                } else {
+                    cons(cons(qpack_static_name(head(r)), qpack_static_val(head(r))), tail(r))
+                }
+            } else if ((b & 208) == 80) {
+                let r = qpack_decode_int(s, off, 4);
+                if (r.is_none() || (head(r) < 0) || (head(r) >= 99)) {
+                    None
+                } else {
+                    let nm = qpack_static_name(head(r));
+                    let vbud = al_wrap((rem - nm.len()));
+                    if (vbud < 0) {
+                        None
+                    } else {
+                        let v = qpack_decode_str(s, tail(r), 7, None, None, vbud);
+                        if v.is_none() {
+                            None
+                        } else {
+                            cons(cons(nm, head(v)), tail(v))
+                        }
+                    }
+                }
+            } else if ((b & 224) == 32) {
+                let nm = qpack_decode_str(s, off, 3, None, None, rem);
+                if nm.is_none() {
+                    None
+                } else {
+                    let vbud = al_wrap((rem - head(nm).len()));
+                    if (vbud < 0) {
+                        None
+                    } else {
+                        let v = qpack_decode_str(s, tail(nm), 7, None, None, vbud);
+                        if v.is_none() {
+                            None
+                        } else {
+                            cons(cons(head(nm), head(v)), tail(v))
+                        }
+                    }
+                }
+            } else {
+                None
+            }
         }
     }
 
-    /// Decode static-only field lines enforcing RFC 9114 field section size and line limits.
+    /// Decode static-only field lines enforcing RFC 9114 field section size and line limits before allocating literals.
     // local
     fn dec_fields_static(s: String, off: i64, size: i64, n: i64, acc: Vec<(String, String)>) -> Option<Vec<(String, String)>> {
         if (off >= s.len()) {
             reverse(acc)
+        } else if (n >= max_field_lines()) {
+            None
         } else {
-            let r = dec_field_static(s, off);
+            let r = dec_field_static(s, off, al_wrap((al_wrap((max_field_section_size() - size)) - 32)));
             if r.is_none() {
                 None
             } else {
                 let sz = al_wrap((size + al_wrap((32 + al_wrap((head(head(r)).len() + tail(head(r)).len()))))));
-                if ((sz > max_field_section_size()) || (n >= max_field_lines())) {
+                if (sz > max_field_section_size()) {
                     None
                 } else {
                     dec_fields_static(s, tail(r), sz, al_wrap((n + 1)), cons(head(r), acc))
@@ -1921,113 +1938,138 @@ pub mod acr_h3_qpack {
         }
     }
 
-    /// Decode one dynamic-capable RFC 9204 Section 4.5 field line at off.
+    /// Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
     // local
-    fn dec_field_dyn(tbl: QpackTable, base: i64, ric: i64, s: String, off: i64) -> Option<((String, String), i64)> {
-        let b = al_at(s, off);
-        let ht = qpacktable_huff(tbl);
-        let lim = max_field_section_size();
-        if ((b & 128) == 128) {
-            let is_st = ((b & 64) == 64);
-            let r = qpack_decode_int(s, off, 6);
-            if r.is_none() {
-                None
-            } else if al_truthy(&(is_st)) {
-                if ((head(r) < 0) || (head(r) >= 99)) {
-                    None
-                } else {
-                    cons(cons(qpack_static_name(head(r)), qpack_static_val(head(r))), tail(r))
-                }
-            } else {
-                let e = dyn_checked(tbl, al_wrap((al_wrap((base - 1)) - head(r))), ric);
-                if e.is_none() {
-                    None
-                } else {
-                    cons(cons(qpackentry_name(e), qpackentry_value(e)), tail(r))
-                }
-            }
-        } else if ((b & 240) == 16) {
-            let r = qpack_decode_int(s, off, 4);
-            if r.is_none() {
-                None
-            } else {
-                let e = dyn_checked(tbl, al_wrap((base + head(r))), ric);
-                if e.is_none() {
-                    None
-                } else {
-                    cons(cons(qpackentry_name(e), qpackentry_value(e)), tail(r))
-                }
-            }
-        } else if ((b & 192) == 64) {
-            let is_st = ((b & 16) == 16);
-            let r = qpack_decode_int(s, off, 4);
-            if r.is_none() {
-                None
-            } else {
-                let v = qpack_decode_str(s, tail(r), 7, true, ht, lim);
-                if v.is_none() {
+    fn dec_field_dyn(tbl: QpackTable, base: i64, ric: i64, s: String, off: i64, rem: i64) -> Option<((String, String), i64)> {
+        if (rem < 0) {
+            None
+        } else {
+            let b = al_at(s, off);
+            let ht = qpacktable_huff(tbl);
+            if ((b & 128) == 128) {
+                let is_st = ((b & 64) == 64);
+                let r = qpack_decode_int(s, off, 6);
+                if r.is_none() {
                     None
                 } else if al_truthy(&(is_st)) {
                     if ((head(r) < 0) || (head(r) >= 99)) {
                         None
                     } else {
-                        cons(cons(qpack_static_name(head(r)), head(v)), tail(v))
+                        cons(cons(qpack_static_name(head(r)), qpack_static_val(head(r))), tail(r))
                     }
                 } else {
                     let e = dyn_checked(tbl, al_wrap((al_wrap((base - 1)) - head(r))), ric);
                     if e.is_none() {
                         None
                     } else {
-                        cons(cons(qpackentry_name(e), head(v)), tail(v))
+                        cons(cons(qpackentry_name(e), qpackentry_value(e)), tail(r))
                     }
                 }
-            }
-        } else if ((b & 224) == 32) {
-            let nm = qpack_decode_str(s, off, 3, true, ht, lim);
-            if nm.is_none() {
-                None
-            } else {
-                let v = qpack_decode_str(s, tail(nm), 7, true, ht, lim);
-                if v.is_none() {
+            } else if ((b & 240) == 16) {
+                let r = qpack_decode_int(s, off, 4);
+                if r.is_none() {
                     None
                 } else {
-                    cons(cons(head(nm), head(v)), tail(v))
-                }
-            }
-        } else if ((b & 240) == 0) {
-            let r = qpack_decode_int(s, off, 3);
-            if r.is_none() {
-                None
-            } else {
-                let e = dyn_checked(tbl, al_wrap((base + head(r))), ric);
-                if e.is_none() {
-                    None
-                } else {
-                    let v = qpack_decode_str(s, tail(r), 7, true, ht, lim);
-                    if v.is_none() {
+                    let e = dyn_checked(tbl, al_wrap((base + head(r))), ric);
+                    if e.is_none() {
                         None
                     } else {
-                        cons(cons(qpackentry_name(e), head(v)), tail(v))
+                        cons(cons(qpackentry_name(e), qpackentry_value(e)), tail(r))
                     }
                 }
+            } else if ((b & 192) == 64) {
+                let is_st = ((b & 16) == 16);
+                let r = qpack_decode_int(s, off, 4);
+                if r.is_none() {
+                    None
+                } else {
+                    let nm = if al_truthy(&(is_st)) {
+                        (if ((head(r) < 0) || (head(r) >= 99)) { None } else { qpack_static_name(head(r)) })
+                    } else {
+                        {
+                            let e = dyn_checked(tbl, al_wrap((al_wrap((base - 1)) - head(r))), ric);
+                            if e.is_none() {
+                                None
+                            } else {
+                                qpackentry_name(e)
+                            }
+                        }
+                    };
+                    if nm.is_none() {
+                        None
+                    } else {
+                        let vbud = al_wrap((rem - nm.len()));
+                        if (vbud < 0) {
+                            None
+                        } else {
+                            let v = qpack_decode_str(s, tail(r), 7, true, ht, vbud);
+                            if v.is_none() {
+                                None
+                            } else {
+                                cons(cons(nm, head(v)), tail(v))
+                            }
+                        }
+                    }
+                }
+            } else if ((b & 224) == 32) {
+                let nm = qpack_decode_str(s, off, 3, true, ht, rem);
+                if nm.is_none() {
+                    None
+                } else {
+                    let vbud = al_wrap((rem - head(nm).len()));
+                    if (vbud < 0) {
+                        None
+                    } else {
+                        let v = qpack_decode_str(s, tail(nm), 7, true, ht, vbud);
+                        if v.is_none() {
+                            None
+                        } else {
+                            cons(cons(head(nm), head(v)), tail(v))
+                        }
+                    }
+                }
+            } else if ((b & 240) == 0) {
+                let r = qpack_decode_int(s, off, 3);
+                if r.is_none() {
+                    None
+                } else {
+                    let e = dyn_checked(tbl, al_wrap((base + head(r))), ric);
+                    if e.is_none() {
+                        None
+                    } else {
+                        let vbud = al_wrap((rem - qpackentry_name(e).len()));
+                        if (vbud < 0) {
+                            None
+                        } else {
+                            let v = qpack_decode_str(s, tail(r), 7, true, ht, vbud);
+                            if v.is_none() {
+                                None
+                            } else {
+                                cons(cons(qpackentry_name(e), head(v)), tail(v))
+                            }
+                        }
+                    }
+                }
+            } else {
+                None
             }
-        } else {
-            None
         }
     }
 
-    /// Decode dynamic field lines until end of section, enforcing size and line-count limits.
+    /// Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals.
     // local
     fn dec_fields_dyn_loop(tbl: QpackTable, base: i64, ric: i64, s: String, off: i64, size: i64, n: i64, acc: Vec<(String, String)>) -> QpackDecRes {
         if (off >= s.len()) {
             make_qpackdecres(0, reverse(acc), ric, 0)
+        } else if (n >= max_field_lines()) {
+            make_qpackdecres(2, None, 0, 512)
         } else {
-            let r = dec_field_dyn(tbl, base, ric, s, off);
+            let r = dec_field_dyn(tbl, base, ric, s, off, al_wrap((al_wrap((max_field_section_size() - size)) - 32)));
             if r.is_none() {
                 make_qpackdecres(2, None, 0, 512)
             } else {
                 let sz = al_wrap((size + al_wrap((32 + al_wrap((head(head(r)).len() + tail(head(r)).len()))))));
-                if ((sz > max_field_section_size()) || (n >= max_field_lines())) {
+                if (sz > max_field_section_size()) {
                     make_qpackdecres(2, None, 0, 512)
                 } else {
                     dec_fields_dyn_loop(tbl, base, ric, s, tail(r), sz, al_wrap((n + 1)), cons(head(r), acc))

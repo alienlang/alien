@@ -504,7 +504,7 @@ fun xaWordRetType(hn: Any?, argc: Any?): Any? {
             }
         }
         (argc == 4L &&
-            xaStrIn(
+            (xaStrIn(
                 hn,
                 "bytes-aes128-gcm-seal",
                 "bytes-aes256-gcm-seal",
@@ -512,20 +512,20 @@ fun xaWordRetType(hn: Any?, argc: Any?): Any? {
                 "bytes-aes256-gcm-seal-iv",
                 "bytes-chacha20-poly1305-seal",
                 "bytes-aes256-gcm-siv-seal"
-            ) != null) -> {
+            )) != null) -> {
             return "str"
         }
         (argc == 1L &&
-            xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len") != null) -> {
+            (xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len")) != null) -> {
             return 1L
         }
-        (argc == 2L && xaStrIn(hn, "secret-slot-concat", "secret-slot-from-ffi") != null) -> {
+        (argc == 2L && (xaStrIn(hn, "secret-slot-concat", "secret-slot-from-ffi")) != null) -> {
             return 1L
         }
         (argc == 3L && hn == "secret-slot-slice") -> {
             return 1L
         }
-        (argc == 5L && xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-tls13-seal") != null) -> {
+        (argc == 5L && (xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-tls13-seal")) != null) -> {
             return "str"
         }
         (argc == 7L && hn == "secret-slot-aead-seal-into") -> {
@@ -561,54 +561,54 @@ fun xaWordRetType(hn: Any?, argc: Any?): Any? {
         (argc == 1L && hn == "f64->bits") -> {
             return "int"
         }
-        (argc == 1L && xaStrIn(hn, "bits->f64", "f16-bits->f32") != null) -> {
+        (argc == 1L && (xaStrIn(hn, "bits->f64", "f16-bits->f32")) != null) -> {
             return "f64"
         }
         (argc == 1L && hn == "f32->f16-bits") -> {
             return 1L
         }
-        (argc == 3L && xaStrIn(hn, "f64-fma", "f32-fma") != null) -> {
+        (argc == 3L && (xaStrIn(hn, "f64-fma", "f32-fma")) != null) -> {
             return "f64"
         }
-        xaWordKeccakP(hn, argc) != null -> {
+        (xaWordKeccakP(hn, argc)) != null -> {
             return "str"
         }
         (argc == 1L && xaWordSha512P(hn) != null) -> {
             return "str"
         }
-        xaWordBlake2bP(hn, argc) != null -> {
+        (xaWordBlake2bP(hn, argc)) != null -> {
             return "str"
         }
-        xaWordSha1P(hn, argc) != null -> {
+        (xaWordSha1P(hn, argc)) != null -> {
             return "str"
         }
-        xaWordHmacKeyedP(hn, argc) != null -> {
+        (xaWordHmacKeyedP(hn, argc)) != null -> {
             return "str"
         }
-        xaWordModexpP(hn, argc) != null -> {
+        (xaWordModexpP(hn, argc)) != null -> {
             return "str"
         }
-        (argc == 4L && xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc") != null) -> {
+        (argc == 4L && (xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")) != null) -> {
             return "i64-vec"
         }
-        ((argc == 4L && xaStrIn(hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update") != null) ||
+        ((argc == 4L && (xaStrIn(hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update")) != null) ||
             (argc == 3L && hn == "adler32-combine")) -> {
             return 1L
         }
-        (argc == 1L && xaStrIn(hn, "u64", "u64->i64", "u64-not", "u64-bswap") != null) -> {
+        (argc == 1L && (xaStrIn(hn, "u64", "u64->i64", "u64-not", "u64-bswap")) != null) -> {
             return "int"
         }
         (argc == 2L &&
-            xaStrIn(
+            (xaStrIn(
                 hn, "u64+", "u64-", "u64*", "u64-mulhi", "u64-div", "u64-rem", "u64-and",
                 "u64-or", "u64-xor", "u64-shl", "u64-shr", "u64-sar", "u64-rotl", "u64-rotr"
-            ) != null) -> {
+            )) != null) -> {
             return "int"
         }
-        (argc == 2L && xaStrIn(hn, "u64-add-carry", "u64-sub-borrow") != null) -> {
+        (argc == 2L && (xaStrIn(hn, "u64-add-carry", "u64-sub-borrow")) != null) -> {
             return 1L
         }
-        (argc == 2L && xaStrIn(hn, "u64=", "u64<", "u64<=", "u64>", "u64>=") != null) -> {
+        (argc == 2L && (xaStrIn(hn, "u64=", "u64<", "u64<=", "u64>", "u64>=")) != null) -> {
             return "bool"
         }
         else -> {
@@ -630,7 +630,7 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                 return 1L
             }
         }
-        (argc == 2L && xaStrIn(hn, "f64-vec-make", "vec-make") != null) -> {
+        (argc == 2L && (xaStrIn(hn, "f64-vec-make", "vec-make")) != null) -> {
             if (idx == 0L) {
                 return 1L
             } else {
@@ -666,7 +666,7 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
             return "int"
         }
         (argc == 1L &&
-            xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!") != null) -> {
+            (xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!")) != null) -> {
             return 1L
         }
         (argc == 2L && hn == "secret-slot-concat") -> {
@@ -675,7 +675,7 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
         (argc == 3L && hn == "secret-slot-slice") -> {
             return 1L
         }
-        (argc == 5L && xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-aead-open") != null) -> {
+        (argc == 5L && (xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-aead-open")) != null) -> {
             if (idx < 2L) {
                 return 1L
             } else {
@@ -696,7 +696,8 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                 return "str"
             }
         }
-        (argc == 7L && xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into") != null) -> {
+        (argc == 7L &&
+            (xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into")) != null) -> {
             when {
                 (idx == 0L || idx == 5L) -> {
                     return "u8-vec"
@@ -755,7 +756,7 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                 }
             }
         }
-        (argc == 3L && xaStrIn(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12") != null) -> {
+        (argc == 3L && (xaStrIn(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12")) != null) -> {
             if (idx < 2L) {
                 return 1L
             } else {
@@ -779,10 +780,10 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
         (argc == 2L && hn == "secret-slot-ct-eq") -> {
             return 1L
         }
-        (argc == 1L && xaStrIn(hn, "bits->f64", "f16-bits->f32") != null) -> {
+        (argc == 1L && (xaStrIn(hn, "bits->f64", "f16-bits->f32")) != null) -> {
             return "int"
         }
-        xaWordKeccakP(hn, argc) != null -> {
+        (xaWordKeccakP(hn, argc)) != null -> {
             if (idx == 0L) {
                 return "str"
             } else {
@@ -792,24 +793,24 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
         (argc == 1L && xaWordSha512P(hn) != null) -> {
             return "str"
         }
-        xaWordBlake2bP(hn, argc) != null -> {
+        (xaWordBlake2bP(hn, argc)) != null -> {
             if (idx == 1L) {
                 return 1L
             } else {
                 return "str"
             }
         }
-        xaWordSha1P(hn, argc) != null -> {
+        (xaWordSha1P(hn, argc)) != null -> {
             return "str"
         }
-        xaWordHmacKeyedP(hn, argc) != null -> {
+        (xaWordHmacKeyedP(hn, argc)) != null -> {
             if ((hn == "bytes-sha256-from-midstate" && idx >= 3L) || (hn == "bytes-sha256-slice" && idx >= 2L)) {
                 return 1L
             } else {
                 return "str"
             }
         }
-        xaWordModexpP(hn, argc) != null -> {
+        (xaWordModexpP(hn, argc)) != null -> {
             return "str"
         }
         (argc == 4L && hn == "i64-vec-ntt") -> {
@@ -863,16 +864,16 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
         (argc == 3L && hn == "adler32-combine") -> {
             return 1L
         }
-        (argc == 1L && xaStrIn(hn, "u64", "u64->i64", "u64-not", "u64-bswap") != null) -> {
+        (argc == 1L && (xaStrIn(hn, "u64", "u64->i64", "u64-not", "u64-bswap")) != null) -> {
             return "int"
         }
         (argc == 2L &&
-            xaStrIn(
+            (xaStrIn(
                 hn, "u64+", "u64-", "u64*", "u64-mulhi", "u64-div", "u64-rem",
                 "u64-add-carry", "u64-sub-borrow", "u64-and", "u64-or", "u64-xor",
                 "u64-shl", "u64-shr", "u64-sar", "u64-rotl", "u64-rotr", "u64=", "u64<",
                 "u64<=", "u64>", "u64>="
-            ) != null) -> {
+            )) != null) -> {
             return "int"
         }
         else -> {
@@ -928,7 +929,7 @@ fun xaWordRtKind(rtn: Any?): Any? {
         (rtn == "rt_b_vec_make" || rtn == "rt_b_list_to_vec") -> {
             return "vec"
         }
-        xaStrIn(
+        (xaStrIn(
             rtn,
             "rt_b_bytes_ascii_upcase",
             "rt_b_bytes_ascii_downcase",
@@ -962,11 +963,11 @@ fun xaWordRtKind(rtn: Any?): Any? {
             "rt_b_bytes_modexp_ct",
             "rt_b_bytes_keccak_f1600_4x",
             "rt_b_bytes_keccak_xof4x"
-        ) != null -> {
+        )) != null -> {
             return "string"
         }
         (xaWordRtBitopP(rtn) != null ||
-            xaStrIn(
+            (xaStrIn(
                 rtn,
                 "rt_b_bytes_xxh32",
                 "rt_b_bytes_xxh64_low",
@@ -984,10 +985,10 @@ fun xaWordRtKind(rtn: Any?): Any? {
                 "rt_b_secret_slot_hkdf_expand",
                 "rt_b_u64_add_carry",
                 "rt_b_u64_sub_borrow"
-            ) != null) -> {
+            )) != null) -> {
             return "fix"
         }
-        xaStrIn(
+        (xaStrIn(
             rtn,
             "rt_b_u8_vec_set_u16",
             "rt_fbip_u8_vec_set_u16",
@@ -1019,10 +1020,10 @@ fun xaWordRtKind(rtn: Any?): Any? {
             "rt_fbip_u8_vec_png_unfilter_row",
             "rt_b_u8_vec_vp8_lpf",
             "rt_fbip_u8_vec_vp8_lpf"
-        ) != null -> {
+        )) != null -> {
             return "u8-vec"
         }
-        xaStrIn(
+        (xaStrIn(
             rtn,
             "rt_b_u8_vec_resample_h",
             "rt_fbip_u8_vec_resample_h",
@@ -1032,10 +1033,10 @@ fun xaWordRtKind(rtn: Any?): Any? {
             "rt_fbip_i32_vec_vp8l_xform",
             "rt_b_i32_vec_jpeg_idct8x8",
             "rt_fbip_i32_vec_jpeg_idct8x8"
-        ) != null -> {
+        )) != null -> {
             return "i32-vec"
         }
-        xaStrIn(rtn, "rt_b_i64_vec_jpeg_fdct8x8", "rt_fbip_i64_vec_jpeg_fdct8x8") != null -> {
+        (xaStrIn(rtn, "rt_b_i64_vec_jpeg_fdct8x8", "rt_fbip_i64_vec_jpeg_fdct8x8")) != null -> {
             return "i64-vec"
         }
         xaWordStrbufRtP(rtn) != null -> {
@@ -1051,9 +1052,9 @@ fun xaWordRtKind(rtn: Any?): Any? {
 // clears, each of which validates its builder (or allocates a fresh one) before returning it and raises otherwise.
 fun xaWordStrbufRtP(rtn: Any?): Any? {
     return (stringp(rtn) &&
-        (stringEqAt(rtn, 0L, "rt_b_strbuf_push_") != null ||
-            stringEqAt(rtn, 0L, "rt_fbip_strbuf_push_") != null ||
-            xaStrIn(rtn, "rt_b_strbuf_new", "rt_b_strbuf_clear", "rt_fbip_strbuf_clear") != null))
+        ((stringEqAt(rtn, 0L, "rt_b_strbuf_push_")) != null ||
+            (stringEqAt(rtn, 0L, "rt_fbip_strbuf_push_")) != null ||
+            (xaStrIn(rtn, "rt_b_strbuf_new", "rt_b_strbuf_clear", "rt_fbip_strbuf_clear")) != null))
 }
 
 // AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
@@ -1088,7 +1089,7 @@ fun xaWordRtNogcP(rtn: Any?): Any? {
     return (xaWordRtFixP(rtn) != null ||
         xaWordRtBitopP(rtn) != null ||
         rtn == "rt_b_i64_bit_raw" ||
-        xaStrIn(
+        (xaStrIn(
             rtn,
             "rt_w1d_strbuf_writable",
             "rt_aead_hw_probe",
@@ -1137,7 +1138,7 @@ fun xaWordRtNogcP(rtn: Any?): Any? {
             "rt_b_u64_le",
             "rt_b_u64_gt",
             "rt_b_u64_ge"
-        ) != null)
+        )) != null)
 }
 
 // Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
@@ -1147,7 +1148,7 @@ fun xaWordRtArity2P(rtn: Any?): Any? {
         xaWordPushRtWidth(rtn) > 0L ||
         xaWordPushfRtWidth(rtn) > 0L ||
         xaWordRtF64P(rtn) != null ||
-        xaStrIn(
+        (xaStrIn(
             rtn,
             "rt_b_f64_vec_make",
             "rt_b_vec_make",
@@ -1164,7 +1165,7 @@ fun xaWordRtArity2P(rtn: Any?): Any? {
             "rt_ext_bytes_i64_at",
             "rt_ext_bytes_u64_at",
             "rt_ext_bytes_eq"
-        ) != null ||
+        )) != null ||
         rtn == "rt_keccak4x_hw" ||
         rtn == "rt_keccak1x_hw" ||
         rtn == "rt_keccak1x_avx512" ||
@@ -1178,7 +1179,7 @@ fun xaWordRtArity1P(rtn: Any?): Any? {
     return (xaWordRtBitsP(rtn) != null ||
         xaWordRtBitopP(rtn) != null ||
         rtn == "rt_b_i64_bit_raw" ||
-        xaStrIn(
+        (xaStrIn(
             rtn,
             "rt_b_bytes_ascii_upcase",
             "rt_b_bytes_ascii_downcase",
@@ -1214,7 +1215,7 @@ fun xaWordRtArity1P(rtn: Any?): Any? {
             "rt_w1d_val_to_low_u64",
             "rt_w1d_u64_to_val",
             "rt_w1d_i64_to_val"
-        ) != null ||
+        )) != null ||
         xaWordU64Rt1P(rtn) != null)
 }
 
@@ -1387,45 +1388,45 @@ fun xaWordAbiArityOkP(rtn: Any?, n: Any?): Any? {
 // Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4, the float
 // appends arity 2 and the IEEE-754 bit casts arity 1; raises on any mismatch.
 fun xaWordAbiSelftest(): Any? {
-    if (xaWordAbiArityOkP("rt_b_bytes_xxh32", 4L) != null &&
-        xaWordAbiArityOkP("rt_b_bytes_xxh64", 4L) != null &&
-        xaWordAbiArityOkP("rt_b_bytes_xxh64_low", 4L) != null &&
-        xaWordAbiArityOkP("rt_b_strbuf_push_f64", 2L) != null &&
-        xaWordAbiArityOkP("rt_fbip_strbuf_push_f32", 2L) != null &&
-        xaWordAbiArityOkP("rt_b_f64_to_bits", 1L) != null &&
-        xaWordAbiArityOkP("rt_b_bits_to_f64", 1L) != null &&
-        xaWordAbiArityOkP("rt_b_i64_popcnt", 1L) != null &&
-        xaWordAbiArityOkP("rt_b_i64_ctz", 1L) != null &&
-        xaWordAbiArityOkP("rt_b_i64_clz", 1L) != null &&
-        xaWordAbiArityOkP("rt_b_i64_bit_raw", 1L) != null &&
-        xaWordAbiArityOkP("rt_b_bytes_blake2b", 3L) != null &&
-        xaWordAbiArityOkP("rt_b_bytes_blake2b_param", 5L) != null &&
-        xaWordAbiArityOkP("rt_b_bytes_sha1", 1L) != null &&
-        xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2L) != null &&
-        xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_init", 1L) != null &&
-        xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2L) != null &&
-        xaWordAbiArityOkP("rt_b_bytes_sha256_midstate", 1L) != null &&
-        xaWordAbiArityOkP("rt_b_bytes_sha256_from_midstate", 5L) != null &&
-        xaWordAbiArityOkP("rt_b_bytes_sha256_slice", 4L) != null &&
-        xaWordAbiArityOkP("rt_b_bytes_modexp_ct", 3L) != null &&
-        xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4L) != null &&
-        xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4L) != null &&
-        xaWordAbiArityOkP("rt_b_adler32_update", 4L) != null &&
-        xaWordAbiArityOkP("rt_b_adler32_combine", 3L) != null &&
-        xaWordAbiArityOkP("rt_b_u8_vec_u16_at", 2L) != null &&
-        xaWordAbiArityOkP("rt_b_u8_vec_u32_at", 2L) != null &&
-        xaWordAbiArityOkP("rt_b_u8_vec_u56_at", 2L) != null &&
-        xaWordAbiArityOkP("rt_b_u8_vec_set_u16", 3L) != null &&
-        xaWordAbiArityOkP("rt_fbip_u8_vec_set_u16", 3L) != null &&
-        xaWordAbiArityOkP("rt_b_u8_vec_set_u32", 3L) != null &&
-        xaWordAbiArityOkP("rt_fbip_u8_vec_set_u32", 3L) != null &&
-        xaWordAbiArityOkP("rt_b_u8_vec_set_u56", 3L) != null &&
-        xaWordAbiArityOkP("rt_fbip_u8_vec_set_u56", 3L) != null &&
-        xaWordAbiArityOkP("rt_b_u8_vec_copy", 5L) != null &&
-        xaWordAbiArityOkP("rt_fbip_u8_vec_copy", 5L) != null &&
-        xaWordAbiArityOkP("rt_b_u8_vec_fill", 4L) != null &&
-        xaWordAbiArityOkP("rt_fbip_u8_vec_fill", 4L) != null &&
-        xaWordAbiArityOkP("rt_b_u8_vec_eq_range", 5L) != null) {
+    if ((xaWordAbiArityOkP("rt_b_bytes_xxh32", 4L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bytes_xxh64", 4L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bytes_xxh64_low", 4L)) != null &&
+        (xaWordAbiArityOkP("rt_b_strbuf_push_f64", 2L)) != null &&
+        (xaWordAbiArityOkP("rt_fbip_strbuf_push_f32", 2L)) != null &&
+        (xaWordAbiArityOkP("rt_b_f64_to_bits", 1L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bits_to_f64", 1L)) != null &&
+        (xaWordAbiArityOkP("rt_b_i64_popcnt", 1L)) != null &&
+        (xaWordAbiArityOkP("rt_b_i64_ctz", 1L)) != null &&
+        (xaWordAbiArityOkP("rt_b_i64_clz", 1L)) != null &&
+        (xaWordAbiArityOkP("rt_b_i64_bit_raw", 1L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bytes_blake2b", 3L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bytes_blake2b_param", 5L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bytes_sha1", 1L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_init", 1L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bytes_sha256_midstate", 1L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bytes_sha256_from_midstate", 5L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bytes_sha256_slice", 4L)) != null &&
+        (xaWordAbiArityOkP("rt_b_bytes_modexp_ct", 3L)) != null &&
+        (xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4L)) != null &&
+        (xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4L)) != null &&
+        (xaWordAbiArityOkP("rt_b_adler32_update", 4L)) != null &&
+        (xaWordAbiArityOkP("rt_b_adler32_combine", 3L)) != null &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_u16_at", 2L)) != null &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_u32_at", 2L)) != null &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_u56_at", 2L)) != null &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_set_u16", 3L)) != null &&
+        (xaWordAbiArityOkP("rt_fbip_u8_vec_set_u16", 3L)) != null &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_set_u32", 3L)) != null &&
+        (xaWordAbiArityOkP("rt_fbip_u8_vec_set_u32", 3L)) != null &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_set_u56", 3L)) != null &&
+        (xaWordAbiArityOkP("rt_fbip_u8_vec_set_u56", 3L)) != null &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_copy", 5L)) != null &&
+        (xaWordAbiArityOkP("rt_fbip_u8_vec_copy", 5L)) != null &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_fill", 4L)) != null &&
+        (xaWordAbiArityOkP("rt_fbip_u8_vec_fill", 4L)) != null &&
+        (xaWordAbiArityOkP("rt_b_u8_vec_eq_range", 5L)) != null) {
         return true
     } else {
         error("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")
@@ -1435,16 +1436,16 @@ fun xaWordAbiSelftest(): Any? {
 // Byte width of an append routine (`rt_b_` or `rt_fbip_strbuf_push_uN`), or 0 for any other label.
 fun xaWordPushRtWidth(rtn: Any?): Any? {
     when {
-        xaStrIn(rtn, "rt_b_strbuf_push_u16", "rt_fbip_strbuf_push_u16") != null -> {
+        (xaStrIn(rtn, "rt_b_strbuf_push_u16", "rt_fbip_strbuf_push_u16")) != null -> {
             return 2L
         }
-        xaStrIn(rtn, "rt_b_strbuf_push_u32", "rt_fbip_strbuf_push_u32") != null -> {
+        (xaStrIn(rtn, "rt_b_strbuf_push_u32", "rt_fbip_strbuf_push_u32")) != null -> {
             return 4L
         }
-        xaStrIn(rtn, "rt_b_strbuf_push_u56", "rt_fbip_strbuf_push_u56") != null -> {
+        (xaStrIn(rtn, "rt_b_strbuf_push_u56", "rt_fbip_strbuf_push_u56")) != null -> {
             return 7L
         }
-        xaStrIn(rtn, "rt_b_strbuf_push_u64", "rt_fbip_strbuf_push_u64") != null -> {
+        (xaStrIn(rtn, "rt_b_strbuf_push_u64", "rt_fbip_strbuf_push_u64")) != null -> {
             return 8L
         }
         else -> {
@@ -1456,10 +1457,10 @@ fun xaWordPushRtWidth(rtn: Any?): Any? {
 // Byte width of a float append routine (`rt_b_` or `rt_fbip_strbuf_push_f64` / `_f32`), or 0 for any other label.
 fun xaWordPushfRtWidth(rtn: Any?): Any? {
     when {
-        xaStrIn(rtn, "rt_b_strbuf_push_f64", "rt_fbip_strbuf_push_f64") != null -> {
+        (xaStrIn(rtn, "rt_b_strbuf_push_f64", "rt_fbip_strbuf_push_f64")) != null -> {
             return 8L
         }
-        xaStrIn(rtn, "rt_b_strbuf_push_f32", "rt_fbip_strbuf_push_f32") != null -> {
+        (xaStrIn(rtn, "rt_b_strbuf_push_f32", "rt_fbip_strbuf_push_f32")) != null -> {
             return 4L
         }
         else -> {
@@ -1542,7 +1543,7 @@ fun xaAirH2lWordP(cname: Any?, args: Any?, origArgs: Any?, ak1: Any?, kmap: Any?
     return (xaListLen(args) == 3L &&
         xaAirVOpType(nth(1L, args), valtbl) == "val" &&
         xaAirVOpType(nth(2L, args), valtbl) == "val" &&
-        run {
+        (run {
             when {
                 xaWordLoadRtKind(cname) != null -> {
                     xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, "string")
@@ -1554,7 +1555,7 @@ fun xaAirH2lWordP(cname: Any?, args: Any?, origArgs: Any?, ak1: Any?, kmap: Any?
                     dst != null
                 }
                 xaWordPushRtWidth(cname) > 0L -> {
-                    (stringEqAt(cname, 0L, "rt_fbip_") != null &&
+                    ((stringEqAt(cname, 0L, "rt_fbip_")) != null &&
                         dst != null &&
                         xaAirVOpTag(nth(1L, args)) == "var")
                 }
@@ -1565,14 +1566,14 @@ fun xaAirH2lWordP(cname: Any?, args: Any?, origArgs: Any?, ak1: Any?, kmap: Any?
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Selects the affine float appends lowered inline (`rt_fbip_strbuf_push_f64` / `_f32` on a named builder, with two
 // tagged arguments and a destination). The H-to-L box-elision scan applies the same test, since such a site reads
 // its value from `f64-unbox-map` when the producer's box was elided.
 fun xaAirH2lWordPushfP(cname: Any?, args: Any?, valtbl: Any?, dst: Any?): Any? {
-    return (stringEqAt(cname, 0L, "rt_fbip_") != null &&
+    return ((stringEqAt(cname, 0L, "rt_fbip_")) != null &&
         xaWordPushfRtWidth(cname) > 0L &&
         xaListLen(args) == 3L &&
         dst != null &&
@@ -1587,8 +1588,8 @@ fun xaAirH2lWordEmit(cname: Any?, args: Any?, origArgs: Any?, ak1: Any?, ak2: An
     val a2 = nth(2L, args)
     val c2 = xaAirH2lConstFixnum(a2, valtbl, blocks)
     val kf2 = (ak2 == "fix" ||
-        xaAirH2lOpIsKindP(a2, kmap, "fix") != null ||
-        xaAirH2lOpKnownFixP(a2, valtbl, blocks) != null)
+        (xaAirH2lOpIsKindP(a2, kmap, "fix")) != null ||
+        (xaAirH2lOpKnownFixP(a2, valtbl, blocks)) != null)
     val lk = xaWordLoadRtKind(cname)
     val u8w = xaWordU8loadWidth(cname)
     when {
@@ -1606,7 +1607,7 @@ fun xaAirH2lWordEmit(cname: Any?, args: Any?, origArgs: Any?, ak1: Any?, ak2: An
             return xaAirH2lWordEmitMulhi(
                 a1,
                 a2,
-                (c1 != null || xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks) != null),
+                (c1 != null || (xaAirH2lArgFixP(1L, ak1, origArgs, args, kmap, valtbl, blocks)) != null),
                 (c2 != null || kf2 != null),
                 c1,
                 c2,
@@ -1907,13 +1908,13 @@ fun xaAirH2lWordSpan(ty: Any?): Any? {
         ty == "i8" -> {
             return 1L
         }
-        xaStrIn(ty, "i16", "be16") != null -> {
+        (xaStrIn(ty, "i16", "be16")) != null -> {
             return 2L
         }
         ty == "u56" -> {
             return 7L
         }
-        xaStrIn(ty, "i64s", "u64") != null -> {
+        (xaStrIn(ty, "i64s", "u64")) != null -> {
             return 8L
         }
         else -> {
@@ -1936,7 +1937,7 @@ fun xaAirH2lWordMem(ty: Any?): Any? {
         ty == "be32" -> {
             return Pair("i32", 14L)
         }
-        xaStrIn(ty, "i64s", "u64") != null -> {
+        (xaStrIn(ty, "i64s", "u64")) != null -> {
             return Pair("i64", 14L)
         }
         else -> {
@@ -1949,13 +1950,13 @@ fun xaAirH2lWordMem(ty: Any?): Any? {
 // the whole word): `(var . state)`.
 fun xaAirH2lWordValue(ty: Any?, mty: Any?, wv: Any?, st: Any?): Any? {
     when {
-        xaStrIn(ty, "i64s", "u64") != null -> {
+        (xaStrIn(ty, "i64s", "u64")) != null -> {
             return Pair(wv, st)
         }
         ty == "u56" -> {
             return xaAirH2lEmitFresh("i64", "l.shr", listOf(listOf("var", wv), listOf("imm-i", 8L)), st)
         }
-        xaStrIn(ty, "be16", "be32") != null -> {
+        (xaStrIn(ty, "be16", "be32")) != null -> {
             val sw = xaAirH2lEmitFresh(mty, "l.bswap", listOf(listOf("var", wv)), st)
             val zr = xaAirH2lEmitFresh(
                 "i64",
@@ -2094,7 +2095,7 @@ fun xaAirH2lEmitStrWord(sOp: Any?, idxOp: Any?, isI64Idx: Any?, knownStr: Any?, 
         knownStr != null &&
         idxKnown != null &&
         !(isI64Idx != null) &&
-        xaAirH2lVsInbP(dst, st) != null) {
+        (xaAirH2lVsInbP(dst, st)) != null) {
         val uir = xaAirH2lWordRawIdx(idxOp, null, constK, st)
         val b8r = run {
             if (hasConstK != null) {
@@ -2200,7 +2201,7 @@ fun xaAirH2lEmitStrWord(sOp: Any?, idxOp: Any?, isI64Idx: Any?, knownStr: Any?, 
             }
         }
         val zr = xaAirH2lWordValue(ty, mem.first, b8r.first, b8r.second)
-        if (xaStrIn(ty, "i64s", "u64") != null && xaSbHasP(dst, xaAirH2lStElideu64(zr.second)) != null) {
+        if ((xaStrIn(ty, "i64s", "u64")) != null && (xaSbHasP(dst, xaAirH2lStElideu64(zr.second))) != null) {
             return xaWordU64PutMap(dst, zr.first, ty == "i64s", zr.second)
         } else {
             val shr = xaAirH2lEmitFresh(
@@ -2209,7 +2210,7 @@ fun xaAirH2lEmitStrWord(sOp: Any?, idxOp: Any?, isI64Idx: Any?, knownStr: Any?, 
                 listOf(listOf("var", zr.first), listOf("imm-i", 3L)),
                 zr.second
             )
-            if (xaStrIn(ty, "i64s", "u64") != null) {
+            if ((xaStrIn(ty, "i64s", "u64")) != null) {
                 return xaAirH2lWordEmitWide(ty, zr.first, shr.first, sOp, idxOp, isI64Idx, rtn, dst, src, shr.second)
             } else {
                 return xaAirH2lEmitDst(
@@ -2454,8 +2455,8 @@ fun xaAirH2lWordEmitF64(cname: Any?, args: Any?, origArgs: Any?, ak1: Any?, ak2:
     val ck = xaAirH2lConstNonnegIdx(idxOp, null, xaAirH2lConstFixnum(idxOp, valtbl, blocks), 268435450L)
     val kf = (ck != null ||
         ak2 == "fix" ||
-        xaAirH2lOpIsKindP(idxOp, kmap, "fix") != null ||
-        xaAirH2lOpKnownFixP(idxOp, valtbl, blocks) != null)
+        (xaAirH2lOpIsKindP(idxOp, kmap, "fix")) != null ||
+        (xaAirH2lOpKnownFixP(idxOp, valtbl, blocks)) != null)
     val src = xaAirH2lStSrc(st)
     val brf = xaAirH2lFreshBlk(st)
     val brs = xaAirH2lFreshBlk(brf.second)
@@ -2512,7 +2513,7 @@ fun xaAirH2lWordF2bP(cname: Any?, args: Any?, valtbl: Any?, dst: Any?): Any? {
 // raises) and a pattern from 2^60 up (the runtime returns the exact BigInt) join from a cold `rt_b_f64_to_bits`
 // call, which re-boxes an elided operand.
 fun xaAirH2lWordEmitF2b(xOp: Any?, kf: Any?, dst: Any?, st: Any?): Any? {
-    if (kf != null && xaSbHasP(dst, xaAirH2lStElideu64(st)) != null) {
+    if (kf != null && (xaSbHasP(dst, xaAirH2lStElideu64(st))) != null) {
         val fr = xaAirH2lUnboxF64Chk(xOp, true, null, xaAirH2lStSrc(st), st)
         val br = xaAirH2lEmitFresh(
             "i64",
@@ -3293,10 +3294,10 @@ fun xaWordU64CwRtKind(rtn: Any?): Any? {
             return fk
         }
         (xaWordU64CanonRtP(rtn) != null ||
-            xaStrIn(
+            (xaStrIn(
                 rtn, "rt_b_u64_to_i64", "rt_b_bytes_u64_at", "rt_b_bytes_i64_at",
                 "rt_b_f64_to_bits", "rt_b_bytes_xxh64", "rt_b_i64_vec_ref"
-            ) != null) -> {
+            )) != null) -> {
             return "int"
         }
         else -> {
@@ -3534,7 +3535,7 @@ fun xaWordU64ConstCanon(opnd: Any?, valtbl: Any?, blocks: Any?, dkmap: Any?): An
                         }
                     }
                     atg == "imm-data" -> {
-                        if (xaSbHasP("\$u:" + xaAirVOpArg1(a0).toString(), dkmap) != null) {
+                        if ((xaSbHasP("\$u:" + xaAirVOpArg1(a0).toString(), dkmap)) != null) {
                             return "big"
                         } else {
                             return null
@@ -3616,11 +3617,11 @@ fun xaWordU64HasCallBlks(blocks: Any?, b: Any?, nb: Any?): Any? {
         b >= nb -> {
             return null
         }
-        xaWordU64HasCallInsts(
+        (xaWordU64HasCallInsts(
             xaAirBlkInsts(blocks[b.toInt()]),
             0L,
             xaAirBlkInsts(blocks[b.toInt()]).size
-        ) != null -> {
+        )) != null -> {
             return true
         }
         else -> {
@@ -3655,8 +3656,8 @@ fun xaWordU64PeelCleanBlks(blocks: Any?, b: Any?, nb: Any?): Any? {
     } else {
         val blk = blocks[b.toInt()]
         val insts = xaAirBlkInsts(blk)
-        if (xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null ||
-            !(xaWordU64PeelCleanInsts(insts, 0L, insts.size) != null)) {
+        if ((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null ||
+            !((xaWordU64PeelCleanInsts(insts, 0L, insts.size)) != null)) {
             return null
         } else {
             return xaWordU64PeelCleanBlks(blocks, b + 1L, nb)
@@ -3762,7 +3763,7 @@ fun xaWordU64PeelParamOk(edges: Any?, j: Any?, pnm: Any?, valtbl: Any?, blocks: 
             (tg == "var" && xaAirVOpArg1(a) == pnm) -> {
                 return xaWordU64PeelParamOk(edges.second, j, pnm, valtbl, blocks, dkmap, sawProd)
             }
-            (tg == "var" && xaWordU64PeelProdP(xaAirVOpArg1(a), valtbl, blocks) != null) -> {
+            (tg == "var" && (xaWordU64PeelProdP(xaAirVOpArg1(a), valtbl, blocks)) != null) -> {
                 return xaWordU64PeelParamOk(edges.second, j, pnm, valtbl, blocks, dkmap, true)
             }
             else -> {
@@ -3779,7 +3780,7 @@ fun xaWordU64PeelAnyParam(ps: Any?, j: Any?, edges: Any?, valtbl: Any?, blocks: 
     } else {
         val p = ps.first
         if ((nth(1L, p)).toString() == "val" &&
-            xaWordU64PeelParamOk(edges, j, nth(0L, p), valtbl, blocks, dkmap, null) != null) {
+            (xaWordU64PeelParamOk(edges, j, nth(0L, p), valtbl, blocks, dkmap, null)) != null) {
             return true
         } else {
             return xaWordU64PeelAnyParam(ps.second, j + 1L, edges, valtbl, blocks, dkmap)
@@ -3790,8 +3791,8 @@ fun xaWordU64PeelAnyParam(ps: Any?, j: Any?, edges: Any?, valtbl: Any?, blocks: 
 // Pick a collision-free clone suffix `_u<k>` disjoint from all names in `valtbl` and `blkidx`.
 fun xaWordU64PeelSfx(k: Any?, valtbl: Any?, blkidx: Any?): Any? {
     val s = "_u" + k.toString()
-    if (xaWordU64PeelSfxFreeP(mapKeys(valtbl), s) != null &&
-        xaWordU64PeelSfxFreeP(mapKeys(blkidx), s) != null) {
+    if ((xaWordU64PeelSfxFreeP(mapKeys(valtbl), s)) != null &&
+        (xaWordU64PeelSfxFreeP(mapKeys(blkidx), s)) != null) {
         return s
     } else {
         return xaWordU64PeelSfx(k + 1L, valtbl, blkidx)
@@ -3804,11 +3805,11 @@ fun xaWordU64PeelSfxFreeP(ks: Any?, s: Any?): Any? {
         ks == null -> {
             return true
         }
-        run {
+        (run {
             val k = ks.first
             val ls = s.size
-            (stringp(k) && k.size >= ls && stringEqAt(k, k.size - ls, s) != null)
-        } != null -> {
+            (stringp(k) && k.size >= ls && (stringEqAt(k, k.size - ls, s)) != null)
+        }) != null -> {
             return null
         }
         else -> {
@@ -4120,8 +4121,8 @@ fun xaWordU64PeelEntry(fn: Any?, dkmap: Any?): Any? {
     val nb = if (vecp(blocks)) blocks.size else 0L
     if (nb < 1L ||
         nb > 16L ||
-        !(xaWordU64HasCallBlks(blocks, 0L, nb) != null) ||
-        !(xaWordU64PeelCleanBlks(blocks, 0L, nb) != null)) {
+        !((xaWordU64HasCallBlks(blocks, 0L, nb)) != null) ||
+        !((xaWordU64PeelCleanBlks(blocks, 0L, nb)) != null)) {
         return fn
     } else {
         val b0 = blocks[0]
@@ -4130,7 +4131,7 @@ fun xaWordU64PeelEntry(fn: Any?, dkmap: Any?): Any? {
         val edges = xaWordU64PeelEdges(blocks, 0L, nb, eName, null)
         if (ps0 == null ||
             edges == null ||
-            !(xaWordU64PeelAnyParam(ps0, 0L, edges, xaAirFnValtbl(fn), blocks, dkmap) != null)) {
+            !((xaWordU64PeelAnyParam(ps0, 0L, edges, xaAirFnValtbl(fn), blocks, dkmap)) != null)) {
             return fn
         } else {
             val sfx = xaWordU64PeelSfx(0L, xaAirFnValtbl(fn), xaAirFnBlkidx(fn))
@@ -4192,24 +4193,24 @@ fun xaWordU64ProdKind(ins: Any?, subst: Any?, kmap: Any?, valtbl: Any?): Any? {
                 n == 3L &&
                 xaAirVOpType(nth(1L, args), valtbl) == "val" &&
                 xaAirVOpType(nth(2L, args), valtbl) == "val" &&
-                xaAirH2lArgKindP(1L, null, origArgs, args, kmap, "string") != null) -> {
+                (xaAirH2lArgKindP(1L, null, origArgs, args, kmap, "string")) != null) -> {
                 return "canon"
             }
             (cname == "rt_b_bytes_i64_at" &&
                 n == 3L &&
                 xaAirVOpType(nth(1L, args), valtbl) == "val" &&
                 xaAirVOpType(nth(2L, args), valtbl) == "val" &&
-                xaAirH2lArgKindP(1L, null, origArgs, args, kmap, "string") != null) -> {
+                (xaAirH2lArgKindP(1L, null, origArgs, args, kmap, "string")) != null) -> {
                 return "signed"
             }
             (cname == "rt_b_f64_to_bits" &&
                 n == 2L &&
                 xaAirVOpType(nth(1L, args), valtbl) == "val" &&
-                xaAirH2lArgKindP(1L, null, origArgs, args, kmap, "f64") != null) -> {
+                (xaAirH2lArgKindP(1L, null, origArgs, args, kmap, "f64")) != null) -> {
                 return "canon"
             }
             (xaAirH2lTvecRefKind(cname, args, origArgs, dsts, xaAirInstAttrs(ins), kmap, valtbl) == "i64" &&
-                (!(cname == "rt_b_at") || xaAirH2lArgKindP(1L, null, origArgs, args, kmap, "i64-vec") != null)) -> {
+                (!(cname == "rt_b_at") || (xaAirH2lArgKindP(1L, null, origArgs, args, kmap, "i64-vec")) != null)) -> {
                 return "signed"
             }
             else -> {
@@ -4359,9 +4360,9 @@ fun xaWordU64ParamCands(blocks: Any?, b: Any?, nb: Any?, emap: Any?, irefs: Any?
         val edges = xaSbGetVal(bn, emap)
         val ok = (pairp(ps) &&
             pairp(edges) &&
-            !(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != null) &&
+            !((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null) &&
             (xaSbGetVal(bn, irefs)) == null &&
-            xaAirH2lMpEdgesArityP(edges, xaListLen(ps)) != null)
+            (xaAirH2lMpEdgesArityP(edges, xaListLen(ps))) != null)
         return xaWordU64ParamCands(
             blocks,
             b + 1L,
@@ -4384,7 +4385,7 @@ fun xaWordU64AddBcands(ps: Any?, b: Any?, fpConv: Any?, cands: Any?): Any? {
             ps.second,
             b,
             fpConv,
-            if ((nth(1L, p)).toString() == "val" && !(xaSbHasP(nth(0L, p), fpConv) != null)) xaSbPut(nth(0L, p), b, cands) else cands
+            if ((nth(1L, p)).toString() == "val" && !((xaSbHasP(nth(0L, p), fpConv)) != null)) xaSbPut(nth(0L, p), b, cands) else cands
         )
     }
 }
@@ -4405,10 +4406,10 @@ fun xaWordU64EdgeOkP(a: Any?, sb: Any?, subst: Any?, defBlk: Any?, canonSet: Any
         else -> {
             val rv = xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0L)
             when {
-                xaSbHasP(rv, ucands) != null -> {
+                (xaSbHasP(rv, ucands)) != null -> {
                     return true
                 }
-                xaSbHasP(rv, canonSet) != null -> {
+                (xaSbHasP(rv, canonSet)) != null -> {
                     val db = xaSbGetVal(rv, defBlk)
                     return (db != null && db <= sb)
                 }
@@ -4453,7 +4454,7 @@ fun xaWordU64EdgePrunePs(ps: Any?, j: Any?, edges: Any?, subst: Any?, defBlk: An
     } else {
         val pnm = nth(0L, ps.first)
         when {
-            !(xaSbHasP(pnm, ucands) != null) -> {
+            !((xaSbHasP(pnm, ucands)) != null) -> {
                 return xaWordU64EdgePrunePs(
                     ps.second,
                     j + 1L,
@@ -4468,7 +4469,7 @@ fun xaWordU64EdgePrunePs(ps: Any?, j: Any?, edges: Any?, subst: Any?, defBlk: An
                     chg
                 )
             }
-            xaWordU64EdgesAllOk(edges, j, subst, defBlk, canonSet, ucands, valtbl, blocks, dkmap) != null -> {
+            (xaWordU64EdgesAllOk(edges, j, subst, defBlk, canonSet, ucands, valtbl, blocks, dkmap)) != null -> {
                 return xaWordU64EdgePrunePs(
                     ps.second,
                     j + 1L,
@@ -4508,7 +4509,7 @@ fun xaWordU64EdgesAllOk(edges: Any?, j: Any?, subst: Any?, defBlk: Any?, canonSe
         edges == null -> {
             return true
         }
-        xaWordU64EdgeOkP(
+        (xaWordU64EdgeOkP(
             nth(j, edges.first.second),
             edges.first.first,
             subst,
@@ -4518,7 +4519,7 @@ fun xaWordU64EdgesAllOk(edges: Any?, j: Any?, subst: Any?, defBlk: Any?, canonSe
             valtbl,
             blocks,
             dkmap
-        ) != null -> {
+        )) != null -> {
             return xaWordU64EdgesAllOk(edges.second, j, subst, defBlk, canonSet, ucands, valtbl, blocks, dkmap)
         }
         else -> {
@@ -4554,7 +4555,7 @@ fun xaWordU64MarkBox(stk: Any?, subst: Any?, ucands: Any?, acc: Any?): Any? {
                     rem,
                     subst,
                     ucands,
-                    if (xaSbHasP(rv, ucands) != null) xaSbPut(rv, true, acc) else acc
+                    if ((xaSbHasP(rv, ucands)) != null) xaSbPut(rv, true, acc) else acc
                 )
             }
             o.first == "blk-ref" -> {
@@ -4601,7 +4602,7 @@ fun xaWordU64ScanPuses(blocks: Any?, b: Any?, nb: Any?, subst: Any?, valtbl: Any
                 tm == null -> {
                     Pair(bad1, deps)
                 }
-                (ret1 != null && xaSbHasP(rv, ucands) != null) -> {
+                (ret1 != null && (xaSbHasP(rv, ucands)) != null) -> {
                     Pair(bad1, deps)
                 }
                 (top == "jump" || top == "br" || top == "switch") -> {
@@ -4625,9 +4626,9 @@ fun xaWordU64ScanPuses(blocks: Any?, b: Any?, nb: Any?, subst: Any?, valtbl: Any
             er,
             if (exitP != null) bad else r.first,
             r.second,
-            if (ret1 != null && xaSbHasP(rv, ucands) != null) xaSbPut(rv, true, rets) else rets,
+            if (ret1 != null && (xaSbHasP(rv, ucands)) != null) xaSbPut(rv, true, rets) else rets,
             if (bm == null || bm.size == 0L) mat else xaSbPut(bn, mapKeys(bm), mat),
-            if (ret1 != null && xaSbHasP(rv, ucands) != null) xaSbPut(bn, rv, r1) else r1
+            if (ret1 != null && (xaSbHasP(rv, ucands)) != null) xaSbPut(bn, rv, r1) else r1
         )
     }
 }
@@ -4646,7 +4647,7 @@ fun xaWordU64ScanPusesIs(insts: Any?, i: Any?, n: Any?, subst: Any?, valtbl: Any
         val ck = run {
             when {
                 (op == "h.check" &&
-                    xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0L, args)), nth(1L, args), kmap) != null) -> {
+                    (xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0L, args)), nth(1L, args), kmap)) != null) -> {
                     "skip"
                 }
                 else -> {
@@ -4708,9 +4709,9 @@ fun xaWordU64ScanEdgeDeps(args: Any?, qs: Any?, subst: Any?, ucands: Any?, bad: 
         val a = args.first
         val q = if (pairp(qs)) qs.first else null
         val qnm = if (pairp(q)) nth(0L, q) else null
-        if (qnm != null && xaSbHasP(qnm, ucands) != null) {
+        if (qnm != null && (xaSbHasP(qnm, ucands)) != null) {
             val rv = if (xaAirVOpTag(a) == "var") xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0L) else null
-            val nd = if (rv != null && xaSbHasP(rv, ucands) != null) xaSbPut(rv, Pair(qnm, xaSbGetVal(rv, deps)), deps) else deps
+            val nd = if (rv != null && (xaSbHasP(rv, ucands)) != null) xaSbPut(rv, Pair(qnm, xaSbGetVal(rv, deps)), deps) else deps
             return xaWordU64ScanEdgeDeps(args.second, qs.second, subst, ucands, bad, nd)
         } else {
             return xaWordU64ScanEdgeDeps(
@@ -4744,7 +4745,7 @@ fun xaWordU64FilterNames(ps: Any?, kset: Any?, acc: Any?): Any? {
         return xaWordU64FilterNames(
             ps.second,
             kset,
-            if (xaSbHasP(ps.first, kset) != null) Pair(ps.first, acc) else acc
+            if ((xaSbHasP(ps.first, kset)) != null) Pair(ps.first, acc) else acc
         )
     }
 }
@@ -4766,7 +4767,8 @@ fun xaWordU64EqEdgeOkP(a: Any?, subst: Any?, canonSet: Any?, kset: Any?, mb: Any
         }
         else -> {
             val rv = xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0L)
-            return (xaSbHasP(rv, kset) != null || (xaSbHasP(rv, canonSet) != null && !(xaSbHasP(rv, mb) != null)))
+            return ((xaSbHasP(rv, kset)) != null ||
+                ((xaSbHasP(rv, canonSet)) != null && !((xaSbHasP(rv, mb)) != null)))
         }
     }
 }
@@ -4777,7 +4779,7 @@ fun xaWordU64EqEdgesOk(edges: Any?, j: Any?, subst: Any?, canonSet: Any?, kset: 
         edges == null -> {
             return true
         }
-        xaWordU64EqEdgeOkP(nth(j, edges.first.second), subst, canonSet, kset, mb, valtbl, blocks, dkmap) != null -> {
+        (xaWordU64EqEdgeOkP(nth(j, edges.first.second), subst, canonSet, kset, mb, valtbl, blocks, dkmap)) != null -> {
             return xaWordU64EqEdgesOk(edges.second, j, subst, canonSet, kset, mb, valtbl, blocks, dkmap)
         }
         else -> {
@@ -4818,9 +4820,9 @@ fun xaWordU64EqPrunePs(ps: Any?, j: Any?, edges: Any?, subst: Any?, canonSet: An
         return Pair(kset, chg)
     } else {
         val pnm = nth(0L, ps.first)
-        if (!(xaSbHasP(pnm, need) != null) ||
-            !(xaSbHasP(pnm, kset) != null) ||
-            xaWordU64EqEdgesOk(edges, j, subst, canonSet, kset, mb, valtbl, blocks, dkmap) != null) {
+        if (!((xaSbHasP(pnm, need)) != null) ||
+            !((xaSbHasP(pnm, kset)) != null) ||
+            (xaWordU64EqEdgesOk(edges, j, subst, canonSet, kset, mb, valtbl, blocks, dkmap)) != null) {
             return xaWordU64EqPrunePs(
                 ps.second,
                 j + 1L,
@@ -4924,7 +4926,7 @@ fun xaWordU64MarkArg(opnd: Any?, origOp: Any?, b: Any?, defBlk: Any?, reqSet: An
     } else {
         val vn = xaAirVOpArg1(opnd)
         val db = xaSbGetVal(vn, defBlk)
-        if (db == null || db > b || (reqSet != null && !(xaSbHasP(vn, reqSet) != null))) {
+        if (db == null || db > b || (reqSet != null && !((xaSbHasP(vn, reqSet)) != null))) {
             return xaSbPut(vn, true, mb0)
         } else {
             return mb0
@@ -4987,7 +4989,7 @@ fun xaWordU64ScanElideIs(insts: Any?, i: Any?, n: Any?, b: Any?, valtbl: Any?, s
         val ck = run {
             when {
                 (op == "h.check" &&
-                    xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0L, args)), nth(1L, args), kmap) != null) -> {
+                    (xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0L, args)), nth(1L, args), kmap)) != null) -> {
                     "skip"
                 }
                 else -> {
@@ -5094,7 +5096,7 @@ fun xaWordU64EvBad(us: Any?, mat: Any?, r1: Any?, blocks: Any?, nb: Any?, blkidx
 // Analyze one AIR-H function for `u64` block-parameter unboxing and producer box elision; installs `elide-u64`
 // and `u64map` seed on `st` and returns `(up . st1)` where `up` is `(uconv bpm umat)` or nil.
 fun xaWordU64Init(blocks: Any?, nb: Any?, blkidx: Any?, escan: Any?, kmap: Any?, subst: Any?, valtbl: Any?, dkmap: Any?, hasReg: Any?, fpConv: Any?, st: Any?): Any? {
-    if (!(xaWordU64HasCallBlks(blocks, 0L, nb) != null)) {
+    if (!((xaWordU64HasCallBlks(blocks, 0L, nb)) != null)) {
         return Pair(null, st)
     } else {
         val pi = xaWordU64ScanProds(
@@ -5273,7 +5275,7 @@ fun xaWordU64EdgeArgs(args: Any?, qs: Any?, uconv: Any?, valtbl: Any?, blocks: A
     } else {
         val a = args.first
         val q = if (pairp(qs)) qs.first else null
-        if (pairp(q) && xaSbHasP(nth(0L, q), uconv) != null) {
+        if (pairp(q) && (xaSbHasP(nth(0L, q), uconv)) != null) {
             val r = xaWordU64EdgeArg(a, uconv, valtbl, blocks, st)
             return xaWordU64EdgeArgs(args.second, qs.second, uconv, valtbl, blocks, Pair(r.first, acc), r.second)
         } else {
@@ -5394,9 +5396,9 @@ fun xaWordU64UnboxOp(xOp: Any?, origOp: Any?, kmap: Any?, valtbl: Any?, blocks: 
             pairp(ci) -> {
                 return Pair(listOf("imm-i", ci.second), st)
             }
-            (xaAirH2lOpIsKindP(origOp, kmap, "fix") != null ||
-                xaAirH2lOpIsKindP(xOp, kmap, "fix") != null ||
-                xaAirH2lOpKnownFixP(xOp, valtbl, blocks) != null) -> {
+            ((xaAirH2lOpIsKindP(origOp, kmap, "fix")) != null ||
+                (xaAirH2lOpIsKindP(xOp, kmap, "fix")) != null ||
+                (xaAirH2lOpKnownFixP(xOp, valtbl, blocks)) != null) -> {
                 val wr = xaAirH2lEmitFresh("i64", "l.val.bits", listOf(xOp), st)
                 val sr = xaAirH2lEmitFresh(
                     "i64",
@@ -5455,7 +5457,7 @@ fun xaWordU64AsVar(opnd: Any?, st: Any?): Any? {
 fun xaWordU64BoxTo(rvar: Any?, dst: Any?, fixSafeP: Any?, signedP: Any?, st: Any?): Any? {
     val st1 = xaWordU64PutMap(dst, rvar, signedP, st)
     when {
-        xaSbHasP(dst, xaAirH2lStElideu64(st1)) != null -> {
+        (xaSbHasP(dst, xaAirH2lStElideu64(st1))) != null -> {
             return st1
         }
         fixSafeP != null -> {
@@ -5598,7 +5600,7 @@ fun xaWordU64Emit(cname: Any?, args: Any?, origArgs: Any?, kmap: Any?, valtbl: A
                 if (xaAirVOpTag(oa) == "imm-i" &&
                     xaAirVOpArg1(oa) >= 0L &&
                     xaAirVOpArg1(oa) <= 1152921504606846975L &&
-                    !(xaSbHasP(dst, xaAirH2lStElideu64(st1)) != null)) {
+                    !((xaSbHasP(dst, xaAirH2lStElideu64(st1))) != null)) {
                     return xaAirH2lEmitDst(dst, "val", "h.const", listOf(oa), null, st1)
                 } else {
                     val vr = xaWordU64AsVar(oa, st1)
@@ -5608,7 +5610,7 @@ fun xaWordU64Emit(cname: Any?, args: Any?, origArgs: Any?, kmap: Any?, valtbl: A
             cname == "rt_b_u64_to_i64" -> {
                 if (xaAirVOpTag(oa) == "imm-i" &&
                     xaAirLFixnumFits(xaAirVOpArg1(oa)) != null &&
-                    !(xaSbHasP(dst, xaAirH2lStElideu64(st1)) != null)) {
+                    !((xaSbHasP(dst, xaAirH2lStElideu64(st1))) != null)) {
                     return xaAirH2lEmitDst(dst, "val", "h.const", listOf(oa), null, st1)
                 } else {
                     val vr = xaWordU64AsVar(oa, st1)
@@ -5734,7 +5736,7 @@ private fun xaWordLAddcKey(addP: Any?, a0: Any?, a1: Any?): Any? {
         (k0 == null || k1 == null) -> {
             return null
         }
-        (addP != null && xaWordLStrLt(k1, k0, 0L, k1.size, k0.size) != null) -> {
+        (addP != null && (xaWordLStrLt(k1, k0, 0L, k1.size, k0.size)) != null) -> {
             return "a|" + k1 + "|" + k0
         }
         else -> {
@@ -5749,7 +5751,7 @@ private fun xaWordLVarUsedInP(insts: List<Any?>, i: Long, hi: Long, vn: Any?): A
         i >= hi -> {
             return null
         }
-        xaWordLOpsHasVarP(xaAirInstArgs(insts[i.toInt()]), vn) != null -> {
+        (xaWordLOpsHasVarP(xaAirInstArgs(insts[i.toInt()]), vn)) != null -> {
             return true
         }
         else -> {
@@ -5793,10 +5795,10 @@ private fun xaWordLHasAddcBlksP(blocks: List<Any?>, b: Long, nb: Long): Any? {
         b >= nb -> {
             return null
         }
-        run {
+        (run {
             val `is` = xaAirBlkInsts(blocks[b.toInt()])
             xaWordLHasAddcInstsP(`is`, 0L, `is`.size)
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -5882,7 +5884,7 @@ private fun xaWordLCseAddcScan(insts: List<Any?>, i: Long, n: Long, addM: Any?, 
                     val j = prev.first
                     val s1 = prev.second
                     val add1 = (addM - k)
-                    if (!(xaWordLVarUsedInP(insts, j + 1L, i, s1) != null)) {
+                    if (!((xaWordLVarUsedInP(insts, j + 1L, i, s1)) != null)) {
                         return xaWordLCseAddcScan(
                             insts,
                             i + 1L,
@@ -5950,8 +5952,8 @@ private fun xaWordLCseAddcBlks(blocks: List<Any?>, b: Long, nb: Long, subst: Any
         val blk = blocks[b.toInt()]
         val insts = xaAirBlkInsts(blk)
         val ni = insts.size
-        val sr = if (xaWordLHasAddcInstsP(insts, 0L, ni) != null) xaWordLCseAddcScan(insts, 0L, ni, emptyMap(), emptyMap(), emptyMap(), emptyMap(), subst, null) else listOf(emptyMap(), emptyMap(), subst, null)
-        if (nth(3L, sr) != null) {
+        val sr = if ((xaWordLHasAddcInstsP(insts, 0L, ni)) != null) xaWordLCseAddcScan(insts, 0L, ni, emptyMap(), emptyMap(), emptyMap(), emptyMap(), subst, null) else listOf(emptyMap(), emptyMap(), subst, null)
+        if ((nth(3L, sr)) != null) {
             val nblk = xaAirMkBlk(
                 xaAirBlkId(blk),
                 xaAirBlkName(blk),
@@ -5971,11 +5973,11 @@ private fun xaWordLCseAddcBlks(blocks: List<Any?>, b: Long, nb: Long, subst: Any
 fun xaWordLCseAddcFn(fn: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = if (vecp(blocks)) blocks.size else 0L
-    if (!(xaWordLHasAddcBlksP(blocks, 0L, nb) != null)) {
+    if (!((xaWordLHasAddcBlksP(blocks, 0L, nb)) != null)) {
         return fn
     } else {
         val r = xaWordLCseAddcBlks(blocks, 0L, nb, emptyMap(), null, null)
-        if (!(nth(2L, r) != null)) {
+        if (!((nth(2L, r)) != null)) {
             return fn
         } else {
             val bs0 = nth(0L, r)
@@ -6187,10 +6189,10 @@ private fun xaWordLScHcheckLossP(pfacts: Any?, vfacts: Any?, ve: Any?): Any? {
             val op = (nth(5L, ve)).toString()
             (op == "h.check" || op == "h.refine")
         } &&
-        (xaAirOptTagsHasP(pfacts, "kind") != null ||
-            xaAirOptTagsHasP(pfacts, "tag") != null ||
-            xaAirOptTagsHasP(vfacts, "kind") != null ||
-            xaAirOptTagsHasP(vfacts, "tag") != null))
+        ((xaAirOptTagsHasP(pfacts, "kind")) != null ||
+            (xaAirOptTagsHasP(pfacts, "tag")) != null ||
+            (xaAirOptTagsHasP(vfacts, "kind")) != null ||
+            (xaAirOptTagsHasP(vfacts, "tag")) != null))
 }
 
 // Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
@@ -6210,13 +6212,13 @@ fun xaWordLScResolveParam(pname: Any?, pty: Any?, pfacts: Any?, vfacts: Any?, ed
                     (ve != null &&
                         defRpo != null &&
                         defRpo < bRpo &&
-                        xaAirTypeEqP(pty, nth(1L, ve)) != null &&
-                        xaAirOptLScFactsCompatP(pfacts, nth(2L, ve)) != null &&
-                        xaAirOptLScFactsCompatP(vfacts, nth(2L, ve)) != null &&
-                        !(xaAirOptTagsHasP(nth(2L, ve), "unique") != null) &&
-                        !(xaAirOptTagsHasP(nth(2L, ve), "young") != null) &&
-                        !(xaWordLScHcheckLossP(pfacts, vfacts, ve) != null) &&
-                        xaAirOptLScImmOkP(pname, rootNm, ve, valtbl, origBlocks, mutM) != null) -> {
+                        (xaAirTypeEqP(pty, nth(1L, ve))) != null &&
+                        (xaAirOptLScFactsCompatP(pfacts, nth(2L, ve))) != null &&
+                        (xaAirOptLScFactsCompatP(vfacts, nth(2L, ve))) != null &&
+                        !((xaAirOptTagsHasP(nth(2L, ve), "unique")) != null) &&
+                        !((xaAirOptTagsHasP(nth(2L, ve), "young")) != null) &&
+                        !((xaWordLScHcheckLossP(pfacts, vfacts, ve)) != null) &&
+                        (xaAirOptLScImmOkP(pname, rootNm, ve, valtbl, origBlocks, mutM)) != null) -> {
                         return rootOp
                     }
                     (pairp(rootOp) &&

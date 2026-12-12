@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3758,13 +3758,12 @@ def xa_be_x64_lv_sext_store_sub(w, dst, src, o0):
     else:
         return None
 
-# Drop `(145 w dst src)` (`movsx` with `dst != src`) right before a narrow store consuming `dst` when `dst` dies.
+# Drop `(145 w dst src)` (`movsx`, including `dst == src`) right before a narrow store consuming `dst` when `dst` dies.
 def xa_be_x64_lv_fold_sext_store(ins, rem, o0, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
     w = nth(1, ins)
     dst = nth(2, ins)
     src = nth(3, ins)
     if ((al_num_eq(w, 8) or al_num_eq(w, 16) or al_num_eq(w, 32)) and
-        (not al_num_eq(dst, src)) and
         (not al_num_eq(dst, 4)) and
         (not al_num_eq(dst, 5)) and
         (not al_num_eq(src, 4)) and
@@ -4467,8 +4466,79 @@ def xa_be_x64_lv_sink_setcc_cold(ir_list, cold_first, lbl_to_bid, live_in_m):
                 )
                 return xa_be_x64_ssc_rw(ir_list, km, None)
 
+# Scan up to `steps` non-flag-reading ops past a zeroed reg `r` (`mov r, 0` / `xor r, r`) for `(28 r r); (5 "e"/"ne" L)`
+# when `r` is unmodified in between and flags die after the branch. Returns `(list rev-mid post-live tail-out tail-lives)`.
+# local
+def xa_be_x64_lv_ztest_ok_p(x, r_bit):
+    op = head(x)
+    return (
+        (
+            lambda rw:
+                (al_bool((rw >= 0)) and al_bool(al_num_eq((rw & r_bit), 0)))
+        )(xa_be_x64_lv_emg_rw_mask(x, 1))
+        if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 1) or al_equal(__xar_k, 2) or al_equal(__xar_k, 3) or al_equal(__xar_k, 4) or al_equal(__xar_k, 11) or al_equal(__xar_k, 12) or al_equal(__xar_k, 14) or al_equal(__xar_k, 27) or al_equal(__xar_k, 34) or al_equal(__xar_k, 35) or al_equal(__xar_k, 36) else None))(op))
+        else None
+    )
+
+# local
+def xa_be_x64_lv_ztest_scan(r, r_bit, xs, ls, steps: int, mid_rev):
+    if ((xs is None) or (tail(xs) is None)):
+        return None
+    else:
+        x = head(xs)
+        x1 = head(tail(xs))
+        l1 = head(tail(ls))
+        if (al_num_eq(head(x), 28) and
+            al_num_eq(nth(1, x), r) and
+            al_num_eq(nth(2, x), r) and
+            (al_num_eq(head(x1), 5) or al_num_eq(head(x1), 6)) and
+            (al_equal(nth(1, x1), "ne") or al_equal(nth(1, x1), "e")) and
+            al_num_eq((l1 & 65536), 0)):
+            rep = (mid_rev if al_equal(nth(1, x1), "ne") else cons([7, nth(2, x1)], mid_rev))
+            return [rep, l1, tail(tail(xs)), tail(tail(ls))]
+        elif (steps <= 0):
+            return None
+        elif al_truthy(xa_be_x64_lv_ztest_ok_p(x, r_bit)):
+            return xa_be_x64_lv_ztest_scan(r, r_bit, tail(xs), tail(ls), al_wrap((steps - 1)), cons(x, mid_rev))
+        else:
+            return None
+
+# local
+def xa_be_x64_lv_fold_zero_test(ins, rem, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask):
+    r = nth(1, ins)
+    if (al_num_eq(r, 4) or al_num_eq(r, 5)):
+        return None
+    else:
+        hit = xa_be_x64_lv_ztest_scan(r, al_wrap((1 << (r & 63))), out, out_lives, 6, None)
+        if (hit is None):
+            return None
+        else:
+            res = xa_be_x64_lv_prepend_rewritten(
+                nth(0, hit),
+                nth(1, hit),
+                nth(2, hit),
+                nth(3, hit),
+                lbl_to_bid,
+                live_in_m,
+                call_arity_m,
+                ret_mask
+            )
+            nlive = nth(0, res)
+            nout = nth(1, res)
+            nlives = nth(2, res)
+            r_live = al_bool((not al_num_eq((nlive & al_wrap((1 << (r & 63)))), 0)))
+            drop_ok = (
+                al_bool((not al_truthy(r_live))) and
+                (al_bool(al_num_eq(head(ins), 4)) or al_bool(al_num_eq((nlive & 65536), 0)))
+            )
+            if (not al_truthy(drop_ok)):
+                nl2 = xa_be_x64_lv_step(ins, nlive, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+                return [rem, nl2, cons(ins, nout), cons(nlive, nlives)]
+            else:
+                return [rem, nlive, nout, nlives]
+
 # Dispatch extra per-opcode backward liveness folds (emergency-scratch elimination, block-local raw slot promotion,
-# imm ALU/store, narrow unscaling, distributive `shl`, and dead `movsx` before narrow store).
+# imm ALU/store, zero-reg test-branch fold, narrow unscaling, distributive `shl`, and dead `movsx` before narrow store).
 def xa_be_x64_lv_rw_extra(ins, op, rem, o0, o0_op, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask, local_slot_m):
     __xar_case_k = op
     if al_equal(__xar_case_k, 3):
@@ -4482,7 +4552,20 @@ def xa_be_x64_lv_rw_extra(ins, op, rem, o0, o0_op, l0, out, out_lives, lbl_to_bi
             else:
                 return [rem, nth(0, p), nth(1, p), nth(2, p)]
     elif al_equal(__xar_case_k, 4):
-        return xa_be_x64_lv_fold_imm_alu(ins, rem, o0, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+        zt = (
+            xa_be_x64_lv_fold_zero_test(ins, rem, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+            if al_equal(nth(2, ins), 0)
+            else None
+        )
+        if (not (zt is None)):
+            return zt
+        else:
+            return xa_be_x64_lv_fold_imm_alu(ins, rem, o0, l0, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+    elif al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 163):
+        if al_num_eq(nth(1, ins), nth(2, ins)):
+            return xa_be_x64_lv_fold_zero_test(ins, rem, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+        else:
+            return None
     elif al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247):
         return xa_be_x64_lv_unscale_narrow(ins, rem, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask)
     elif al_equal(__xar_case_k, 34):

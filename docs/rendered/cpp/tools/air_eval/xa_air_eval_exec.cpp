@@ -2721,6 +2721,7 @@ template <typename A = AlVal>
 }
 
 /// Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
+/// Float add/mul accumulate in f64 (one final f32 rounding in the caller), and float min/max propagate NaN from any lane.
 [[nodiscard]] AlVal xaire_simd_reduce_loop(std::string rop, std::string ety, XaaeAnyList elems, AlVal acc) {
   if (al_is_null(elems)) {
     return acc;
@@ -2731,18 +2732,17 @@ template <typename A = AlVal>
     const auto nxt = [&]() -> AlVal {
       if (al_equal(rop, "mul")) {
         if (al_truthy(is_fl)) {
-          const auto r = (acc * x);
-          if (al_equal(ety, "f32")) {
-            return xaire_round_f32(r);
-          } else {
-            return r;
-          }
+          return (acc * x);
         } else {
           return xaire_int_wrap((acc * x), xaire_type_bits(ety));
         }
       } else if (al_equal(rop, "min")) {
         if (al_truthy(is_fl)) {
-          if (x < acc) {
+          if (!(acc == acc)) {
+            return acc;
+          } else if (!(x == x)) {
+            return x;
+          } else if (x < acc) {
             return x;
           } else {
             return acc;
@@ -2754,7 +2754,11 @@ template <typename A = AlVal>
         }
       } else if (al_equal(rop, "max")) {
         if (al_truthy(is_fl)) {
-          if (x > acc) {
+          if (!(acc == acc)) {
+            return acc;
+          } else if (!(x == x)) {
+            return x;
+          } else if (x > acc) {
             return x;
           } else {
             return acc;
@@ -2772,12 +2776,7 @@ template <typename A = AlVal>
         return xaire_int_wrap(xaire_u64_xor(acc, x), xaire_type_bits(ety));
       } else {
         if (al_truthy(is_fl)) {
-          const auto r = (acc + x);
-          if (al_equal(ety, "f32")) {
-            return xaire_round_f32(r);
-          } else {
-            return r;
-          }
+          return (acc + x);
         } else {
           return xaire_int_wrap((acc + x), xaire_type_bits(ety));
         }
@@ -3857,7 +3856,8 @@ template <typename A = AlVal>
                   return xaire_trap("type", al_cat("v.reduce invalid reduction op ", rop));
                 } else {
                   const auto init = al_if(al_truthy(is_fl), [&]() { return xaire_simd_lane_to_f64(ety, al_head(es)); }, [&]() { return al_head(es); });
-                  const auto red = xaire_simd_reduce_loop(rop, ety, al_tail(es), init);
+                  const auto red0 = xaire_simd_reduce_loop(rop, ety, al_tail(es), init);
+                  const auto red = al_if(al_equal(ety, "f32"), [&]() { return xaire_round_f32(red0); }, [&]() { return red0; });
                   const auto res = al_if(al_truthy(is_fl), [&]() { return xaire_mk_f64(red); }, [&]() { return xaire_mk_int_typed(red, ety); });
                   return xaire_finish1(st, dsts, res, facts);
                 }

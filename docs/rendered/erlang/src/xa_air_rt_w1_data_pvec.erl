@@ -5424,7 +5424,25 @@ xa_air_rt_w1d_pvec_hist() ->
                         ['if', ['>', nb, 0], [memset, dp, [trunc, i8, 0], [shl, nb, 3]]],
                         [
                             'let',
-                            [[ip, ptr, ['i64->ptr', ['+', ['val->i64', idx], 11]]], [i, i64, lo]],
+                            [[ip, ptr, ['i64->ptr', ['+', ['val->i64', idx], 11]]], [i, i64, lo], [lim4, i64, ['-', hi, 3]]],
+                            [
+                                while,
+                                ['<', i, lim4],
+                                [
+                                    'let',
+                                    [
+                                        [g0, i64, [sext, i64, [loadx, i32, ip, i, 4, 0]]],
+                                        [g1, i64, [sext, i64, [loadx, i32, ip, i, 4, 4]]],
+                                        [g2, i64, [sext, i64, [loadx, i32, ip, i, 4, 8]]],
+                                        [g3, i64, [sext, i64, [loadx, i32, ip, i, 4, 12]]]
+                                    ],
+                                    ['if', ['u<', g0, nb], [storex, i64, dp, g0, 8, 0, ['+', [loadx, i64, dp, g0, 8, 0], 1]]],
+                                    ['if', ['u<', g1, nb], [storex, i64, dp, g1, 8, 0, ['+', [loadx, i64, dp, g1, 8, 0], 1]]],
+                                    ['if', ['u<', g2, nb], [storex, i64, dp, g2, 8, 0, ['+', [loadx, i64, dp, g2, 8, 0], 1]]],
+                                    ['if', ['u<', g3, nb], [storex, i64, dp, g3, 8, 0, ['+', [loadx, i64, dp, g3, 8, 0], 1]]],
+                                    ['set!', i, ['+', i, 4]]
+                                ]
+                            ],
                             [
                                 while,
                                 ['<', i, hi],
@@ -5624,20 +5642,35 @@ xa_air_rt_w1d_pvec_radix() ->
                                 [
                                     [kp0, ptr, ['i64->ptr', ['+', ['val->i64', keys], 11]]],
                                     [cnts0, ptr, ['i64->ptr', cnts_i]],
-                                    [i, i64, lo]
+                                    [i, i64, lo],
+                                    [lim2, i64, ['-', hi, 1]]
                                 ],
                                 [
                                     while,
+                                    ['<', i, lim2],
+                                    [
+                                        'let*',
+                                        [
+                                            [k0, i64, [loadx, i64, kp0, i, 8, 0]],
+                                            [k1, i64, [loadx, i64, kp0, i, 8, 8]],
+                                            [b0, i64, [shr, ['*', ['xor', k0, [shr, k0, 32]], -7046029254386353131], 61]],
+                                            [b1, i64, [shr, ['*', ['xor', k1, [shr, k1, 32]], -7046029254386353131], 61]]
+                                        ],
+                                        [storex, i64, cnts0, b0, 8, 0, ['+', [loadx, i64, cnts0, b0, 8, 0], 1]],
+                                        [storex, i64, cnts0, b1, 8, 0, ['+', [loadx, i64, cnts0, b1, 8, 0], 1]],
+                                        ['set!', i, ['+', i, 2]]
+                                    ]
+                                ],
+                                [
+                                    'if',
                                     ['<', i, hi],
                                     [
                                         'let*',
                                         [
                                             [k, i64, [loadx, i64, kp0, i, 8, 0]],
-                                            [h, i64, ['*', ['xor', k, [shr, k, 32]], -7046029254386353131]],
-                                            [b, i64, [shr, h, 61]]
+                                            [b, i64, [shr, ['*', ['xor', k, [shr, k, 32]], -7046029254386353131], 61]]
                                         ],
-                                        [storex, i64, cnts0, b, 8, 0, ['+', [loadx, i64, cnts0, b, 8, 0], 1]],
-                                        ['set!', i, ['+', i, 1]]
+                                        [storex, i64, cnts0, b, 8, 0, ['+', [loadx, i64, cnts0, b, 8, 0], 1]]
                                     ]
                                 ]
                             ],
@@ -5686,23 +5719,49 @@ xa_air_rt_w1d_pvec_radix() ->
                                                             [dk, ptr, ['i64->ptr', ['+', ['val->i64', pks_v], 11]]],
                                                             [dv, ptr, ['i64->ptr', ['+', ['val->i64', pvs_v], 11]]],
                                                             [cur2, ptr, ['i64->ptr', cur_i]],
-                                                            [i, i64, lo]
+                                                            [i, i64, lo],
+                                                            [lim2, i64, ['-', hi, 1]]
                                                         ],
                                                         [
                                                             while,
+                                                            ['<', i, lim2],
+                                                            [
+                                                                'let*',
+                                                                [
+                                                                    [k0, i64, [loadx, i64, kp, i, 8, 0]],
+                                                                    [k1, i64, [loadx, i64, kp, i, 8, 8]],
+                                                                    [v0, f64, [loadx, f64, vp, i, 8, 0]],
+                                                                    [v1, f64, [loadx, f64, vp, i, 8, 8]],
+                                                                    [b0, i64, [shr, ['*', ['xor', k0, [shr, k0, 32]], -7046029254386353131], 61]],
+                                                                    [b1, i64, [shr, ['*', ['xor', k1, [shr, k1, 32]], -7046029254386353131], 61]],
+                                                                    [p0, i64, [loadx, i64, cur2, b0, 8, 0]]
+                                                                ],
+                                                                [storex, i64, cur2, b0, 8, 0, ['+', p0, 1]],
+                                                                [storex, i64, dk, p0, 8, 0, k0],
+                                                                [storex, f64, dv, p0, 8, 0, v0],
+                                                                [
+                                                                    'let',
+                                                                    [[p1, i64, [loadx, i64, cur2, b1, 8, 0]]],
+                                                                    [storex, i64, cur2, b1, 8, 0, ['+', p1, 1]],
+                                                                    [storex, i64, dk, p1, 8, 0, k1],
+                                                                    [storex, f64, dv, p1, 8, 0, v1]
+                                                                ],
+                                                                ['set!', i, ['+', i, 2]]
+                                                            ]
+                                                        ],
+                                                        [
+                                                            'if',
                                                             ['<', i, hi],
                                                             [
                                                                 'let*',
                                                                 [
                                                                     [k, i64, [loadx, i64, kp, i, 8, 0]],
-                                                                    [h, i64, ['*', ['xor', k, [shr, k, 32]], -7046029254386353131]],
-                                                                    [b, i64, [shr, h, 61]],
+                                                                    [b, i64, [shr, ['*', ['xor', k, [shr, k, 32]], -7046029254386353131], 61]],
                                                                     [pos, i64, [loadx, i64, cur2, b, 8, 0]]
                                                                 ],
                                                                 [storex, i64, cur2, b, 8, 0, ['+', pos, 1]],
                                                                 [storex, i64, dk, pos, 8, 0, k],
-                                                                [storex, f64, dv, pos, 8, 0, [loadx, f64, vp, i, 8, 0]],
-                                                                ['set!', i, ['+', i, 1]]
+                                                                [storex, f64, dv, pos, 8, 0, [loadx, f64, vp, i, 8, 0]]
                                                             ]
                                                         ]
                                                     ],
@@ -5848,6 +5907,76 @@ xa_air_rt_w1d_pvec_hash() ->
         ],
         [
             routine,
+            "rt_w1d_cdist_run",
+            [[kp, ptr], [sp, ptr], [hkp, ptr], [j_in, i64], [ctx, ptr]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [j, i64, j_in],
+                    [nk, i64, [load, i64, ctx, 0]],
+                    [ns, i64, [load, i64, ctx, 8]],
+                    [mask, i64, [load, i64, ctx, 16]],
+                    [salt, i64, [load, i64, ctx, 24]],
+                    [used, i64, [load, i64, ctx, 32]],
+                    [lim, i64, ['+', [shr, mask, 1], 1]]
+                ],
+                [
+                    while,
+                    ['<', j, ns],
+                    [
+                        'let',
+                        [[r, i64, [sext, i64, [loadx, i32, sp, j, 4, 0]]]],
+                        ['if', ['u>=', r, nk], [ret, -1]],
+                        [
+                            'let',
+                            [[k, i64, [loadx, i64, kp, r, 8, 0]]],
+                            [
+                                'if',
+                                ['==', k, 0],
+                                [store, i64, ctx, 40, 1],
+                                [
+                                    'let*',
+                                    [
+                                        [x0, i64, ['xor', k, salt]],
+                                        [h, i64, ['*', ['xor', x0, [shr, x0, 32]], -7046029254386353131]],
+                                        [s, i64, ['and', [shr, h, 32], mask]]
+                                    ],
+                                    [
+                                        while,
+                                        ['==', 0, 0],
+                                        [
+                                            'let',
+                                            [[ek, i64, [loadx, i64, hkp, s, 8, 0]]],
+                                            ['if', ['==', ek, k], [break]],
+                                            [
+                                                'if',
+                                                ['==', ek, 0],
+                                                [
+                                                    progn,
+                                                    [storex, i64, hkp, s, 8, 0, k],
+                                                    ['set!', used, ['+', used, 1]],
+                                                    ['if', ['>=', used, lim], [progn, [store, i64, ctx, 32, used], [ret, ['+', j, 1]]]],
+                                                    [break]
+                                                ]
+                                            ],
+                                            ['set!', s, ['and', ['+', s, 1], mask]]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    ['set!', j, ['+', j, 1]]
+                ],
+                [store, i64, ctx, 32, used],
+                [ret, j]
+            ]
+        ],
+        [
+            routine,
             "rt_b_i64_vec_count_distinct_sel",
             [[keys, val], [sel, val]],
             '->',
@@ -5872,118 +6001,87 @@ xa_air_rt_w1d_pvec_hash() ->
                     ['if', ['==', ns, 0], [ret, ['fix-word', 0]]],
                     [
                         'let',
-                        [[cap, i64, 1024]],
-                        [while, ['and', ['<', cap, 1048576], ['<', cap, ['+', ns, ns]]], ['set!', cap, [shl, cap, 1]]],
+                        [[cap, i64, 1024], [cmax, i64, ['if', ['>', ns, 262144], 1048576, 8192]]],
+                        [while, ['and', ['<', cap, cmax], ['<', cap, ['+', ns, ns]]], ['set!', cap, [shl, cap, 1]]],
                         [
                             'let*',
                             [
                                 [hk, val, [call, "rt_b_i64_vec_make", ['fix-word', [shl, cap, 3]], ['fix-word', 0]]],
-                                [occ, val, [call, "rt_b_u8_vec_make", ['fix-word', [shl, cap, 3]], ['fix-word', 0]]],
-                                [kp, ptr, ['i64->ptr', ['+', ['val->i64', keys], 11]]],
-                                [sp, ptr, ['i64->ptr', ['+', ['val->i64', sel], 11]]],
-                                [hkp, ptr, ['i64->ptr', ['+', ['val->i64', hk], 11]]],
-                                [op, ptr, ['i64->ptr', ['+', ['val->i64', occ], 11]]],
-                                [salt, i64, ['ptr->i64', [alloca, 8]]],
-                                [mask, i64, ['-', cap, 1]],
+                                [ctx_i, i64, ['ptr->i64', [alloca, 48]]],
+                                [salt, i64, ctx_i],
                                 [used, i64, 0],
                                 [j, i64, 0]
                             ],
+                            [store, i64, ['i64->ptr', ctx_i], 0, nk],
+                            [store, i64, ['i64->ptr', ctx_i], 8, ns],
+                            [store, i64, ['i64->ptr', ctx_i], 24, salt],
+                            [store, i64, ['i64->ptr', ctx_i], 32, 0],
+                            [store, i64, ['i64->ptr', ctx_i], 40, 0],
                             [
                                 while,
                                 ['<', j, ns],
+                                [store, i64, ['i64->ptr', ctx_i], 16, ['-', cap, 1]],
                                 [
-                                    'let',
-                                    [[r, i64, [sext, i64, [loadx, i32, sp, j, 4, 0]]]],
-                                    ['if', ['u>=', r, nk], [tailcall, "rt_prim_oob_val"]],
+                                    'set!',
+                                    j,
                                     [
-                                        'let*',
+                                        call,
+                                        "rt_w1d_cdist_run",
+                                        ['i64->ptr', ['+', ['val->i64', keys], 11]],
+                                        ['i64->ptr', ['+', ['val->i64', sel], 11]],
+                                        ['i64->ptr', ['+', ['val->i64', hk], 11]],
+                                        j,
+                                        ['i64->ptr', ctx_i]
+                                    ]
+                                ],
+                                ['if', ['<', j, 0], [tailcall, "rt_prim_oob_val"]],
+                                ['set!', used, [load, i64, ['i64->ptr', ctx_i], 32]],
+                                [
+                                    'if',
+                                    ['and', ['<', j, ns], ['>=', [shl, used, 1], cap]],
+                                    [
+                                        'let',
+                                        [[ncap, i64, ['if', ['>', [udiv, ['*', used, ns], j], cap], [shl, cap, 2], [shl, cap, 1]]]],
+                                        ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ncap, 3]]]],
                                         [
-                                            [k, i64, [loadx, i64, kp, r, 8, 0]],
-                                            [x0, i64, ['xor', k, salt]],
-                                            [h, i64, ['*', ['xor', x0, [shr, x0, 32]], -7046029254386353131]],
-                                            [s, i64, ['and', [shr, h, 32], mask]]
-                                        ],
-                                        [
-                                            while,
-                                            ['==', 0, 0],
+                                            'let*',
                                             [
-                                                'let',
-                                                [[o, i64, [zext, i64, [loadx, i8, op, s, 1, 0]]]],
+                                                [nmask, i64, ['-', ncap, 1]],
+                                                [nhk, val, [call, "rt_b_i64_vec_make", ['fix-word', [shl, ncap, 3]], ['fix-word', 0]]],
+                                                [nhkp, ptr, ['i64->ptr', ['+', ['val->i64', nhk], 11]]],
+                                                [ohkp, ptr, ['i64->ptr', ['+', ['val->i64', hk], 11]]],
+                                                [p, i64, 0]
+                                            ],
+                                            [
+                                                while,
+                                                ['<', p, cap],
                                                 [
-                                                    'if',
-                                                    ['==', o, 0],
+                                                    'let',
+                                                    [[ek, i64, [loadx, i64, ohkp, p, 8, 0]]],
                                                     [
-                                                        progn,
-                                                        [storex, i8, op, s, 1, 0, [trunc, i8, 1]],
-                                                        [storex, i64, hkp, s, 8, 0, k],
-                                                        ['set!', used, ['+', used, 1]],
-                                                        [break]
+                                                        'if',
+                                                        ['!=', ek, 0],
+                                                        [
+                                                            'let*',
+                                                            [
+                                                                [ex0, i64, ['xor', ek, salt]],
+                                                                [eh, i64, ['*', ['xor', ex0, [shr, ex0, 32]], -7046029254386353131]],
+                                                                [es, i64, ['and', [shr, eh, 32], nmask]]
+                                                            ],
+                                                            [while, ['!=', [loadx, i64, nhkp, es, 8, 0], 0], ['set!', es, ['and', ['+', es, 1], nmask]]],
+                                                            [storex, i64, nhkp, es, 8, 0, ek]
+                                                        ]
                                                     ]
                                                 ],
-                                                ['if', ['==', [loadx, i64, hkp, s, 8, 0], k], [break]],
-                                                ['set!', s, ['and', ['+', s, 1], mask]]
-                                            ]
-                                        ],
-                                        [
-                                            'if',
-                                            ['>=', [shl, used, 1], cap],
-                                            [
-                                                'let',
-                                                [[ncap, i64, [shl, cap, 1]]],
-                                                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ncap, 3]]]],
-                                                [
-                                                    'let*',
-                                                    [
-                                                        [nmask, i64, ['-', ncap, 1]],
-                                                        [nhk, val, [call, "rt_b_i64_vec_make", ['fix-word', [shl, ncap, 3]], ['fix-word', 0]]],
-                                                        [nocc, val, [call, "rt_b_u8_vec_make", ['fix-word', [shl, ncap, 3]], ['fix-word', 0]]],
-                                                        [nhkp, ptr, ['i64->ptr', ['+', ['val->i64', nhk], 11]]],
-                                                        [nop, ptr, ['i64->ptr', ['+', ['val->i64', nocc], 11]]],
-                                                        [ohkp, ptr, ['i64->ptr', ['+', ['val->i64', hk], 11]]],
-                                                        [oop, ptr, ['i64->ptr', ['+', ['val->i64', occ], 11]]],
-                                                        [p, i64, 0]
-                                                    ],
-                                                    [
-                                                        while,
-                                                        ['<', p, cap],
-                                                        [
-                                                            'if',
-                                                            ['!=', [zext, i64, [loadx, i8, oop, p, 1, 0]], 0],
-                                                            [
-                                                                'let*',
-                                                                [
-                                                                    [ek, i64, [loadx, i64, ohkp, p, 8, 0]],
-                                                                    [ex0, i64, ['xor', ek, salt]],
-                                                                    [eh, i64, ['*', ['xor', ex0, [shr, ex0, 32]], -7046029254386353131]],
-                                                                    [es, i64, ['and', [shr, eh, 32], nmask]]
-                                                                ],
-                                                                [
-                                                                    while,
-                                                                    ['!=', [zext, i64, [loadx, i8, nop, es, 1, 0]], 0],
-                                                                    ['set!', es, ['and', ['+', es, 1], nmask]]
-                                                                ],
-                                                                [storex, i8, nop, es, 1, 0, [trunc, i8, 1]],
-                                                                [storex, i64, nhkp, es, 8, 0, ek]
-                                                            ]
-                                                        ],
-                                                        ['set!', p, ['+', p, 1]]
-                                                    ],
-                                                    ['set!', hk, nhk],
-                                                    ['set!', occ, nocc],
-                                                    ['set!', cap, ncap],
-                                                    ['set!', mask, nmask],
-                                                    ['set!', kp, ['i64->ptr', ['+', ['val->i64', keys], 11]]],
-                                                    ['set!', sp, ['i64->ptr', ['+', ['val->i64', sel], 11]]],
-                                                    ['set!', hkp, ['i64->ptr', ['+', ['val->i64', hk], 11]]],
-                                                    ['set!', op, ['i64->ptr', ['+', ['val->i64', occ], 11]]]
-                                                ]
-                                            ]
-                                        ],
-                                        ['set!', j, ['+', j, 1]]
+                                                ['set!', p, ['+', p, 1]]
+                                            ],
+                                            ['set!', hk, nhk],
+                                            ['set!', cap, ncap]
+                                        ]
                                     ]
                                 ]
                             ],
-                            [ret, ['fix-word', [shl, used, 3]]]
+                            [ret, ['fix-word', [shl, ['+', used, [load, i64, ['i64->ptr', ctx_i], 40]], 3]]]
                         ]
                     ]
                 ]
@@ -5995,6 +6093,80 @@ xa_air_rt_w1d_pvec_hash() ->
 % local
 xa_air_rt_w1d_pvec_hash_sum() ->
     [
+        [
+            routine,
+            "rt_w1d_hash_sum_run",
+            [[kp, ptr], [vp, ptr], [hkp, ptr], [hsp, ptr], [i_in, i64], [ctx, ptr]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [i, i64, i_in],
+                    [hi, i64, [load, i64, ctx, 0]],
+                    [mask, i64, [load, i64, ctx, 8]],
+                    [salt, i64, [load, i64, ctx, 16]],
+                    [used, i64, [load, i64, ctx, 24]],
+                    [lim, i64, ['+', [shr, mask, 1], 1]]
+                ],
+                [
+                    while,
+                    ['<', i, hi],
+                    [
+                        'let',
+                        [[k, i64, [loadx, i64, kp, i, 8, 0]], [xv, f64, [loadx, f64, vp, i, 8, 0]]],
+                        [
+                            'if',
+                            ['==', k, 0],
+                            [
+                                'if',
+                                ['==', [load, i64, ctx, 32], 0],
+                                [progn, [store, i64, ctx, 32, 1], [store, f64, ctx, 40, xv]],
+                                [store, f64, ctx, 40, [fadd, [load, f64, ctx, 40], xv]]
+                            ],
+                            [
+                                'let*',
+                                [
+                                    [x0, i64, ['xor', k, salt]],
+                                    [h, i64, ['*', ['xor', x0, [shr, x0, 32]], -7046029254386353131]],
+                                    [s, i64, ['and', [shr, h, 32], mask]]
+                                ],
+                                [
+                                    while,
+                                    ['==', 0, 0],
+                                    [
+                                        'let',
+                                        [[ek, i64, [loadx, i64, hkp, s, 8, 0]]],
+                                        [
+                                            'if',
+                                            ['==', ek, k],
+                                            [progn, [storex, f64, hsp, s, 8, 0, [fadd, [loadx, f64, hsp, s, 8, 0], xv]], [break]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', ek, 0],
+                                            [
+                                                progn,
+                                                [storex, i64, hkp, s, 8, 0, k],
+                                                [storex, f64, hsp, s, 8, 0, xv],
+                                                ['set!', used, ['+', used, 1]],
+                                                ['if', ['>=', used, lim], [progn, [store, i64, ctx, 24, used], [ret, ['+', i, 1]]]],
+                                                [break]
+                                            ]
+                                        ],
+                                        ['set!', s, ['and', ['+', s, 1], mask]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [store, i64, ctx, 24, used],
+                [ret, i]
+            ]
+        ],
         [
             routine,
             "rt_b_i64_vec_hash_sum",
@@ -6043,183 +6215,167 @@ xa_air_rt_w1d_pvec_hash_sum() ->
                         ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, n, 4]]]],
                         [
                             'let',
-                            [[cap, i64, 1024]],
-                            [while, ['and', ['<', cap, 524288], ['<', cap, n]], ['set!', cap, [shl, cap, 1]]],
+                            [[cap, i64, 1024], [cmax, i64, ['if', ['>', n, 262144], 524288, 8192]]],
+                            [while, ['and', ['<', cap, cmax], ['<', cap, n]], ['set!', cap, [shl, cap, 1]]],
                             [
                                 'let*',
                                 [
                                     [hk, val, [call, "rt_b_i64_vec_make", ['fix-word', [shl, cap, 3]], ['fix-word', 0]]],
-                                    [hs_tot, i64, ['+', 16, [shl, cap, 3]]],
-                                    [hsp0, i64, [call, "rt_alloc", hs_tot]]
+                                    [htot, i64, ['+', 16, [shl, cap, 3]]],
+                                    [hsp0, i64, [call, "rt_alloc", htot]]
                                 ],
-                                [store, i64, ['i64->ptr', hsp0], 0, ['or', [shl, hs_tot, 8], 56]],
+                                [store, i64, ['i64->ptr', hsp0], 0, ['or', [shl, htot, 8], 56]],
                                 [store, i64, ['i64->ptr', hsp0], 8, cap],
-                                [memset, ['i64->ptr', ['+', hsp0, 16]], [trunc, i8, 0], [shl, cap, 3]],
                                 [
                                     'let*',
                                     [
                                         [hs, val, ['i64->val', ['or', hsp0, 5]]],
-                                        [occ, val, [call, "rt_b_u8_vec_make", ['fix-word', [shl, cap, 3]], ['fix-word', 0]]],
-                                        [kp, ptr, ['i64->ptr', ['+', ['val->i64', keys], 11]]],
-                                        [vp, ptr, ['i64->ptr', ['+', ['val->i64', vals], 11]]],
-                                        [hkp, ptr, ['i64->ptr', ['+', ['val->i64', hk], 11]]],
-                                        [hsp, ptr, ['i64->ptr', ['+', ['val->i64', hs], 11]]],
-                                        [op, ptr, ['i64->ptr', ['+', ['val->i64', occ], 11]]],
-                                        [salt, i64, ['ptr->i64', [alloca, 8]]],
-                                        [mask, i64, ['-', cap, 1]],
+                                        [ctx_i, i64, ['ptr->i64', [alloca, 48]]],
+                                        [salt, i64, ctx_i],
                                         [used, i64, 0],
                                         [i, i64, lo]
                                     ],
+                                    [store, i64, ['i64->ptr', ctx_i], 0, hi],
+                                    [store, i64, ['i64->ptr', ctx_i], 16, salt],
+                                    [store, i64, ['i64->ptr', ctx_i], 24, 0],
+                                    [store, i64, ['i64->ptr', ctx_i], 32, 0],
+                                    [store, f64, ['i64->ptr', ctx_i], 40, ['bits->f64', 0]],
                                     [
                                         while,
                                         ['<', i, hi],
+                                        [store, i64, ['i64->ptr', ctx_i], 8, ['-', cap, 1]],
                                         [
-                                            'let*',
+                                            'set!',
+                                            i,
                                             [
-                                                [k, i64, [loadx, i64, kp, i, 8, 0]],
-                                                [xv, f64, [loadx, f64, vp, i, 8, 0]],
-                                                [x0, i64, ['xor', k, salt]],
-                                                [h, i64, ['*', ['xor', x0, [shr, x0, 32]], -7046029254386353131]],
-                                                [s, i64, ['and', [shr, h, 32], mask]]
-                                            ],
+                                                call,
+                                                "rt_w1d_hash_sum_run",
+                                                ['i64->ptr', ['+', ['val->i64', keys], 11]],
+                                                ['i64->ptr', ['+', ['val->i64', vals], 11]],
+                                                ['i64->ptr', ['+', ['val->i64', hk], 11]],
+                                                ['i64->ptr', ['+', ['val->i64', hs], 11]],
+                                                i,
+                                                ['i64->ptr', ctx_i]
+                                            ]
+                                        ],
+                                        ['set!', used, [load, i64, ['i64->ptr', ctx_i], 24]],
+                                        [
+                                            'if',
+                                            ['and', ['<', i, hi], ['>=', [shl, used, 1], cap]],
                                             [
-                                                while,
-                                                ['==', 0, 0],
+                                                'let',
+                                                [[ncap, i64, ['if', ['>', [udiv, ['*', used, n], ['-', i, lo]], cap], [shl, cap, 2], [shl, cap, 1]]]],
+                                                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ncap, 3]]]],
                                                 [
-                                                    'let',
-                                                    [[o, i64, [zext, i64, [loadx, i8, op, s, 1, 0]]]],
+                                                    'let*',
                                                     [
-                                                        'if',
-                                                        ['==', o, 0],
-                                                        [
-                                                            progn,
-                                                            [storex, i8, op, s, 1, 0, [trunc, i8, 1]],
-                                                            [storex, i64, hkp, s, 8, 0, k],
-                                                            [storex, f64, hsp, s, 8, 0, xv],
-                                                            ['set!', used, ['+', used, 1]],
-                                                            [break]
-                                                        ]
+                                                        [nmask, i64, ['-', ncap, 1]],
+                                                        [nhk, val, [call, "rt_b_i64_vec_make", ['fix-word', [shl, ncap, 3]], ['fix-word', 0]]],
+                                                        [ntot, i64, ['+', 16, [shl, ncap, 3]]],
+                                                        [np0, i64, [call, "rt_alloc", ntot]]
                                                     ],
-                                                    [
-                                                        'if',
-                                                        ['==', [loadx, i64, hkp, s, 8, 0], k],
-                                                        [progn, [storex, f64, hsp, s, 8, 0, [fadd, [loadx, f64, hsp, s, 8, 0], xv]], [break]]
-                                                    ],
-                                                    ['set!', s, ['and', ['+', s, 1], mask]]
-                                                ]
-                                            ],
-                                            [
-                                                'if',
-                                                ['>=', [shl, used, 1], cap],
-                                                [
-                                                    'let',
-                                                    [[ncap, i64, [shl, cap, 1]]],
-                                                    ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ncap, 3]]]],
+                                                    [store, i64, ['i64->ptr', np0], 0, ['or', [shl, ntot, 8], 56]],
+                                                    [store, i64, ['i64->ptr', np0], 8, ncap],
                                                     [
                                                         'let*',
                                                         [
-                                                            [nmask, i64, ['-', ncap, 1]],
-                                                            [nhk, val, [call, "rt_b_i64_vec_make", ['fix-word', [shl, ncap, 3]], ['fix-word', 0]]],
-                                                            [ntot, i64, ['+', 16, [shl, ncap, 3]]],
-                                                            [np0, i64, [call, "rt_alloc", ntot]]
+                                                            [nhs, val, ['i64->val', ['or', np0, 5]]],
+                                                            [nhkp, ptr, ['i64->ptr', ['+', ['val->i64', nhk], 11]]],
+                                                            [nhsp, ptr, ['i64->ptr', ['+', ['val->i64', nhs], 11]]],
+                                                            [ohkp, ptr, ['i64->ptr', ['+', ['val->i64', hk], 11]]],
+                                                            [ohsp, ptr, ['i64->ptr', ['+', ['val->i64', hs], 11]]],
+                                                            [p, i64, 0]
                                                         ],
-                                                        [store, i64, ['i64->ptr', np0], 0, ['or', [shl, ntot, 8], 56]],
-                                                        [store, i64, ['i64->ptr', np0], 8, ncap],
-                                                        [memset, ['i64->ptr', ['+', np0, 16]], [trunc, i8, 0], [shl, ncap, 3]],
                                                         [
-                                                            'let*',
+                                                            while,
+                                                            ['<', p, cap],
                                                             [
-                                                                [nhs, val, ['i64->val', ['or', np0, 5]]],
-                                                                [nocc, val, [call, "rt_b_u8_vec_make", ['fix-word', [shl, ncap, 3]], ['fix-word', 0]]],
-                                                                [nhkp, ptr, ['i64->ptr', ['+', ['val->i64', nhk], 11]]],
-                                                                [nhsp, ptr, ['i64->ptr', ['+', ['val->i64', nhs], 11]]],
-                                                                [nop, ptr, ['i64->ptr', ['+', ['val->i64', nocc], 11]]],
-                                                                [ohkp, ptr, ['i64->ptr', ['+', ['val->i64', hk], 11]]],
-                                                                [ohsp, ptr, ['i64->ptr', ['+', ['val->i64', hs], 11]]],
-                                                                [oop, ptr, ['i64->ptr', ['+', ['val->i64', occ], 11]]],
-                                                                [p, i64, 0]
-                                                            ],
-                                                            [
-                                                                while,
-                                                                ['<', p, cap],
+                                                                'let',
+                                                                [[ek, i64, [loadx, i64, ohkp, p, 8, 0]]],
                                                                 [
                                                                     'if',
-                                                                    ['!=', [zext, i64, [loadx, i8, oop, p, 1, 0]], 0],
+                                                                    ['!=', ek, 0],
                                                                     [
                                                                         'let*',
                                                                         [
-                                                                            [ek, i64, [loadx, i64, ohkp, p, 8, 0]],
                                                                             [ev, f64, [loadx, f64, ohsp, p, 8, 0]],
                                                                             [ex0, i64, ['xor', ek, salt]],
                                                                             [eh, i64, ['*', ['xor', ex0, [shr, ex0, 32]], -7046029254386353131]],
                                                                             [es, i64, ['and', [shr, eh, 32], nmask]]
                                                                         ],
-                                                                        [
-                                                                            while,
-                                                                            ['!=', [zext, i64, [loadx, i8, nop, es, 1, 0]], 0],
-                                                                            ['set!', es, ['and', ['+', es, 1], nmask]]
-                                                                        ],
-                                                                        [storex, i8, nop, es, 1, 0, [trunc, i8, 1]],
+                                                                        [while, ['!=', [loadx, i64, nhkp, es, 8, 0], 0], ['set!', es, ['and', ['+', es, 1], nmask]]],
                                                                         [storex, i64, nhkp, es, 8, 0, ek],
                                                                         [storex, f64, nhsp, es, 8, 0, ev]
                                                                     ]
-                                                                ],
-                                                                ['set!', p, ['+', p, 1]]
+                                                                ]
                                                             ],
-                                                            ['set!', hk, nhk],
-                                                            ['set!', hs, nhs],
-                                                            ['set!', occ, nocc],
-                                                            ['set!', cap, ncap],
-                                                            ['set!', mask, nmask],
-                                                            ['set!', kp, ['i64->ptr', ['+', ['val->i64', keys], 11]]],
-                                                            ['set!', vp, ['i64->ptr', ['+', ['val->i64', vals], 11]]],
-                                                            ['set!', hkp, ['i64->ptr', ['+', ['val->i64', hk], 11]]],
-                                                            ['set!', hsp, ['i64->ptr', ['+', ['val->i64', hs], 11]]],
-                                                            ['set!', op, ['i64->ptr', ['+', ['val->i64', occ], 11]]]
-                                                        ]
+                                                            ['set!', p, ['+', p, 1]]
+                                                        ],
+                                                        ['set!', hk, nhk],
+                                                        ['set!', hs, nhs],
+                                                        ['set!', cap, ncap]
                                                     ]
                                                 ]
-                                            ],
-                                            ['set!', i, ['+', i, 1]]
+                                            ]
                                         ]
                                     ],
                                     [
                                         'let*',
                                         [
-                                            [ok, val, [call, "rt_b_i64_vec_make", ['fix-word', [shl, used, 3]], ['fix-word', 0]]],
-                                            [otot, i64, ['+', 16, [shl, used, 3]]],
-                                            [osp0, i64, [call, "rt_alloc", otot]]
+                                            [hz, i64, [load, i64, ['i64->ptr', ctx_i], 32]],
+                                            [total, i64, ['+', used, hz]],
+                                            [otot, i64, ['+', 16, [shl, total, 3]]],
+                                            [okp0, i64, [call, "rt_alloc", otot]]
                                         ],
-                                        [store, i64, ['i64->ptr', osp0], 0, ['or', [shl, otot, 8], 56]],
-                                        [store, i64, ['i64->ptr', osp0], 8, used],
+                                        [store, i64, ['i64->ptr', okp0], 0, ['or', [shl, otot, 8], 136]],
+                                        [store, i64, ['i64->ptr', okp0], 8, total],
                                         [
                                             'let*',
+                                            [[ok, val, ['i64->val', ['or', okp0, 5]]], [osp0, i64, [call, "rt_alloc", otot]]],
+                                            [store, i64, ['i64->ptr', osp0], 0, ['or', [shl, otot, 8], 56]],
+                                            [store, i64, ['i64->ptr', osp0], 8, total],
                                             [
-                                                [os, val, ['i64->val', ['or', osp0, 5]]],
-                                                [okp, ptr, ['i64->ptr', ['+', ['val->i64', ok], 11]]],
-                                                [osp, ptr, ['i64->ptr', ['+', ['val->i64', os], 11]]],
-                                                [fhkp, ptr, ['i64->ptr', ['+', ['val->i64', hk], 11]]],
-                                                [fhsp, ptr, ['i64->ptr', ['+', ['val->i64', hs], 11]]],
-                                                [fop, ptr, ['i64->ptr', ['+', ['val->i64', occ], 11]]],
-                                                [p, i64, 0],
-                                                [dst, i64, 0]
-                                            ],
-                                            [
-                                                while,
-                                                ['<', p, cap],
+                                                'let*',
+                                                [
+                                                    [os, val, ['i64->val', ['or', osp0, 5]]],
+                                                    [okp, ptr, ['i64->ptr', ['+', ['val->i64', ok], 11]]],
+                                                    [osp, ptr, ['i64->ptr', ['+', ['val->i64', os], 11]]],
+                                                    [fhkp, ptr, ['i64->ptr', ['+', ['val->i64', hk], 11]]],
+                                                    [fhsp, ptr, ['i64->ptr', ['+', ['val->i64', hs], 11]]],
+                                                    [p, i64, 0],
+                                                    [dst, i64, 0]
+                                                ],
                                                 [
                                                     'if',
-                                                    ['!=', [zext, i64, [loadx, i8, fop, p, 1, 0]], 0],
+                                                    ['!=', hz, 0],
                                                     [
                                                         progn,
-                                                        [storex, i64, okp, dst, 8, 0, [loadx, i64, fhkp, p, 8, 0]],
-                                                        [storex, f64, osp, dst, 8, 0, [loadx, f64, fhsp, p, 8, 0]],
-                                                        ['set!', dst, ['+', dst, 1]]
+                                                        [storex, i64, okp, 0, 8, 0, 0],
+                                                        [storex, f64, osp, 0, 8, 0, [load, f64, ['i64->ptr', ctx_i], 40]],
+                                                        ['set!', dst, 1]
                                                     ]
                                                 ],
-                                                ['set!', p, ['+', p, 1]]
-                                            ],
-                                            [ret, [call, "rt_b_cons", ok, os]]
+                                                [
+                                                    while,
+                                                    ['<', p, cap],
+                                                    [
+                                                        'let',
+                                                        [[ek, i64, [loadx, i64, fhkp, p, 8, 0]]],
+                                                        [
+                                                            'if',
+                                                            ['!=', ek, 0],
+                                                            [
+                                                                progn,
+                                                                [storex, i64, okp, dst, 8, 0, ek],
+                                                                [storex, f64, osp, dst, 8, 0, [loadx, f64, fhsp, p, 8, 0]],
+                                                                ['set!', dst, ['+', dst, 1]]
+                                                            ]
+                                                        ]
+                                                    ],
+                                                    ['set!', p, ['+', p, 1]]
+                                                ],
+                                                [ret, [call, "rt_b_cons", ok, os]]
+                                            ]
                                         ]
                                     ]
                                 ]
