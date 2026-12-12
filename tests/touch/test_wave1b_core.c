@@ -1189,6 +1189,19 @@ static void test_lis_kernel(void) {
         CHECK_EQ(mv, 1);
         CHECK_EQ(p[k[0]], 1); CHECK_EQ(ti[0], 0);
     }
+    /* Defensive guards: NULL pointers, out-of-range elements, duplicate positions, huge m. */
+    {
+        uint32_t p_ok[2] = { 1, 0 }, k[3], ti[3];
+        CHECK_EQ(am_lis_moves(NULL, 2, k, ti, scratch), 0);
+        CHECK_EQ(am_lis_moves(p_ok, 2, NULL, ti, scratch), 0);
+        CHECK_EQ(am_lis_moves(p_ok, 2, k, NULL, scratch), 0);
+        CHECK_EQ(am_lis_moves(p_ok, 2, k, ti, NULL), 0);
+        CHECK_EQ(am_lis_moves(p_ok, UINT32_MAX, k, ti, scratch), 0);
+        uint32_t p_oob[2] = { 50000U, 0 };
+        CHECK_EQ(am_lis_moves(p_oob, 2, k, ti, scratch), 0);
+        uint32_t p_dup[3] = { 1, 1, 0 };
+        CHECK_EQ(am_lis_moves(p_dup, 3, k, ti, scratch), 0);
+    }
 }
 
 static int64_t keys_encode(const uint32_t *k, uint32_t n) {
@@ -2828,6 +2841,31 @@ static void test_vm(void) {
         CHECK_EQ(am_amst_encode(ctx, lst, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), &al),
                  AM_ERR_STATE_TOO_LARGE);
         CHECK_EQ(am_amst_decode_direct(ctx, amst, 20, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), &back), AM_ERR_INVALID);
+        /* Public codec NULL-argument guards fail closed without dereferencing NULL. */
+        AmExecCtx no_arena;
+        am_memset(&no_arena, 0, sizeof(no_arena));
+        CHECK_EQ(am_state_conforms(NULL, AM_NIL, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_INVALID);
+        CHECK_EQ(am_state_conforms(&no_arena, AM_NIL, DESC_LIST_ADT, sizeof(DESC_LIST_ADT)), AM_ERR_INVALID);
+        CHECK_EQ(am_amst_encode(NULL, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), &al), AM_ERR_INVALID);
+        CHECK_EQ(am_amst_encode(&no_arena, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), &al), AM_ERR_INVALID);
+        CHECK_EQ(am_amst_encode(ctx, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), NULL, sizeof(amst), &al), AM_ERR_INVALID);
+        CHECK_EQ(am_amst_encode(ctx, at63, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), amst, sizeof(amst), NULL), AM_ERR_INVALID);
+        CHECK_EQ(am_amst_decode_direct(NULL, amst, al, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), &back), AM_ERR_INVALID);
+        CHECK_EQ(am_amst_decode_direct(&no_arena, amst, al, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), &back), AM_ERR_INVALID);
+        CHECK_EQ(am_amst_decode_direct(ctx, amst, al, NULL, sizeof(DESC_LIST_ADT), &back), AM_ERR_INVALID);
+        CHECK_EQ(am_amst_decode_direct(ctx, amst, al, DESC_LIST_ADT, sizeof(DESC_LIST_ADT), NULL), AM_ERR_INVALID);
+        CHECK_EQ(am_amst_decode_amstval(NULL, amst, al, &back), AM_ERR_INVALID);
+        CHECK_EQ(am_amst_decode_amstval(&no_arena, amst, al, &back), AM_ERR_INVALID);
+        CHECK_EQ(am_amst_decode_amstval(ctx, amst, al, NULL), AM_ERR_INVALID);
+        CHECK_EQ(am_ammq_write_header(NULL, 0, 1, 1, 0), AM_ERR_INVALID);
+        AmPw pw;
+        uint8_t pw_buf[64];
+        am_pw_begin(&pw, pw_buf, sizeof(pw_buf), false);
+        am_pw_set_str(&pw, 1, AM_PROP_TEXT, NULL, 4);
+        CHECK(pw.overflow);
+        am_pw_begin(&pw, pw_buf, sizeof(pw_buf), false);
+        am_pw_present_entry(&pw, 1, 1, AM_PRES_NAV, NULL, 4);
+        CHECK(pw.overflow);
     }
     am_turn_rollback(app);
     am_app_destroy(app);
