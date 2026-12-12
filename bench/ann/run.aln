@@ -3,6 +3,7 @@
 ;;; Compares Alien -O2 vs C (-O3 -march=native, ASan+UBSan+LSan verified), Rust, Go, Node V8, and Python/NumPy.
 (import sh :as sh)
 (import str :as s)
+(import sjson :as sjson)
 
 ;; Describes one language arm (nil cmd when its toolchain is unavailable).
 (struct Arm (name str) (cmd (list str)) (env (list (pair str str))))
@@ -65,7 +66,7 @@
                   (list env-cc "clang" "cc" "gcc")))
          (cc (find-san-cc repo tmp cands)))
     (if (equal cc "")
-      (progn (print "[SKIP] C ASan+UBSan+LSan check: no compiler links -fsanitize=address,undefined") t)
+      (progn (print "[SKIP] C ASan+UBSan+LSan check: no compiler links -fsanitize=address,undefined") nil)
       (let* ((sbin (sh/path-join tmp "baseline_c_san"))
              (senv (list (cons "ASAN_OPTIONS" "detect_leaks=1") (cons "UBSAN_OPTIONS" "halt_on_error=1"))))
         (checked repo nil
@@ -237,24 +238,85 @@
 (def- rec-cells ((rm (map str str)) (arms (list Arm))) -> (list str)
   (if (null arms) nil (cons (get-or rm (arm-name (car arms)) "skip") (rec-cells rm (cdr arms)))))
 
-;; Prints host uptime line.
-(def- uptime-line ((repo str) (tag str)) -> bool (!io !fs-ro !exec)
+;; Parses --out-json <path> from argv, returning (out-path . remaining-args).
+(def- split-out-json ((args (list str)) (out str) (rest (list str))) -> (pair str (list str))
+  (cond
+    ((null args) (cons out (reverse rest)))
+    ((and (equal (car args) "--out-json") (pairp (cdr args)))
+     (split-out-json (cddr args) (cadr args) rest))
+    (t (split-out-json (cdr args) out (cons (car args) rest)))))
+
+;; Captures clean portable tool versions (zero paths or host suffixes) for results.json.
+(def- ann-versions ((repo str)) -> (map str any) (!fs-ro !exec)
+  (let* ((gcc (executable "ALIEN_CC" "gcc")) (rustc (executable "ALIEN_RUSTC" "rustc"))
+         (go (executable "ALIEN_GO_BIN" "go")) (node (executable "ALIEN_NODE_BIN" "node"))
+         (py (find-numpy-python repo))
+         (cv (if (equal gcc "") "skip" (car (s/split-lines (s/trim (checked repo nil (list gcc "--version")))))))
+         (rv (if (equal rustc "") "skip" (s/trim (checked repo nil (list rustc "--version")))))
+         (gv (if (equal go "") "skip" (s/trim (checked repo nil (list go "version")))))
+         (nv (if (equal node "") "skip" (cat "Node " (s/trim (checked repo nil (list node "--version"))))))
+         (pv (if (equal py "") "skip"
+               (s/trim (checked repo nil
+                         (list py "-c" "import numpy,sys;print('Python '+'.'.join(map(str,sys.version_info[:3]))+' / NumPy '+numpy.__version__)"))))))
+    (put (put (put (put (put (map) "c" cv) "rust" rv) "go" gv) "node" nv) "python" pv)))
+
+;; Converts a list of nanosecond timings into a vector of milliseconds.
+(def- ns-to-ms-vec ((xs (list i64)) (acc (list f64))) -> (vec f64)
+  (if (null xs) (apply vec (reverse acc))
+    (ns-to-ms-vec (cdr xs) (cons (f64/ (f64 (car xs)) 1000000.0) acc))))
+
+;; Encodes per-arm median and raw samples for one ANN workload into JSON.
+(def- json-arms ((m (map str (list i64))) (arms (list Arm)) (out (map str any))) -> (map str any)
+  (if (null arms) out
+    (let* ((name (arm-name (car arms))) (ns (reverse (get-or m name nil))))
+      (if (null ns) (json-arms m (cdr arms) out)
+        (let* ((med (f64/ (f64 (at (sort-i64 ns nil) (fx/ (len ns) 2))) 1000000.0))
+               (entry (put (put (map) "median_ms" med) "samples_ms" (ns-to-ms-vec ns nil))))
+          (json-arms m (cdr arms) (put out name entry)))))))
+
+;; Writes structured results.json when out-path or ALIEN_OUT_JSON is set.
+(def- maybe-write-json ((out-path str) (c1 str) (c8 str) (rounds i64) (san? bool) (tv (map str any))
+                         (up-b str) (up-a str) (arms (list Arm))
+                         (hr (tuple (map str (list i64)) (map str (list i64)) (map str str)))
+                         (pq (pair (map str (list i64)) str))
+                         (e1r (pair (map str (list i64)) str))
+                         (e8r (pair (map str (list i64)) str))) -> i64 (!fs !exec)
+  (let ((path (if (fx> (len out-path) 0) out-path (sh/getenv-or "ALIEN_OUT_JSON" ""))))
+    (if (fx= (len path) 0) 0
+      (let* ((w0 (put (put (map) "check" "recall>=0.96") "arms" (json-arms (at hr 0) arms (map))))
+             (w1 (put (put (map) "check" (string-join (rec-cells (at hr 2) arms) "/")) "arms" (json-arms (at hr 1) arms (map))))
+             (w2 (put (put (map) "checksum" (cdr pq)) "arms" (json-arms (car pq) arms (map))))
+             (w3 (put (put (map) "checksum" (cdr e1r)) "arms" (json-arms (car e1r) arms (map))))
+             (w4 (put (put (map) "checksum" (cdr e8r)) "arms" (json-arms (car e8r) arms (map))))
+             (ws (put (put (put (put (put (map) "hnsw_build" w0) "hnsw_query" w1) "pq16_adc" w2) "exact_1c" w3) "exact_8c" w4))
+             (doc (put (put (put (put (put (put (put (put (put (map) "suite" "ann") "cpu_1c" c1) "cpu_8c" c8)
+                                                    "rounds" rounds) "c_sanitizers" (sjson/json-bool san?))
+                                          "tool_versions" tv)
+                                     "uptime_before" up-b) "uptime_after" up-a) "workloads" ws)))
+        (write-file path (cat (sjson/encode-pretty doc) "\n"))
+        0))))
+
+;; Captures and prints host uptime line.
+(def- uptime-capture ((repo str) (tag str)) -> str (!io !fs-ro !exec)
   (let ((p (sh/which "uptime")))
     (if (null p)
-      (print "[SKIP] uptime not found")
-      (print (cat "uptime (" tag "): " (s/trim (checked repo nil (list p))))))))
+      (progn (print "[SKIP] uptime not found") "")
+      (let ((u (s/trim (checked repo nil (list p)))))
+        (print (cat "uptime (" tag "): " u))
+        u))))
 
 ;; Entry point: builds all 6 arms, runs C sanitizers, executes pinned interleaved rounds, and prints Markdown table.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv)))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sp (split-out-json (cdr (sys-argv)) "" nil))
+         (out-path (car sp))
+         (args (cdr sp))
          (c1 (if (pairp args) (car args) "0"))
          (c8 (if (and (pairp args) (pairp (cdr args))) (car (cdr args)) "0-7"))
          (rounds (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
                    (parse-pos (car (cdr (cdr args))) "rounds") 3))
          (repo (sh/cwd))
          (pin (sh/which "taskset"))
-         (lim (sh/which "timeout"))
-         (gcc (executable "ALIEN_CC" "gcc")))
+         (lim (sh/which "timeout")))
     (cond
       ((null repo) (error "cannot determine repository root"))
       ((null pin) (progn (print "[SKIP] pinned benchmark: taskset not found") 1))
@@ -263,17 +325,18 @@
        (sh/with-temp-dir "ann-bench" (lambda ((tmp str)) -> i64
          (let* ((dir (sh/path-join tmp "data"))
                 (_mk (checked repo nil (list "mkdir" "-p" dir)))
+                (tv (ann-versions repo))
                 (arms (build-arms repo tmp))
                 (a-cmd (arm-cmd (car arms)))
                 (_gen (checked repo nil (append a-cmd (list "gen" dir))))
-                (_san (verify-c-sanitizers repo tmp dir))
+                (san? (verify-c-sanitizers repo tmp dir))
                 (p1 (list lim "180" pin "-c" c1))
                 (p8 (list lim "180" pin "-c" c8))
                 (e1 (list (cons "OPENBLAS_NUM_THREADS" "1") (cons "OMP_NUM_THREADS" "1")
                           (cons "MKL_NUM_THREADS" "1") (cons "GOMAXPROCS" "1")))
                 (e8 (list (cons "OPENBLAS_NUM_THREADS" "8") (cons "OMP_NUM_THREADS" "8")
-                          (cons "MKL_NUM_THREADS" "8") (cons "GOMAXPROCS" "8"))))
-           (uptime-line repo "start")
+                          (cons "MKL_NUM_THREADS" "8") (cons "GOMAXPROCS" "8")))
+                (up-b (uptime-capture repo "start")))
            (print (cat "Pinned CPU1=" c1 " CPU8=" c8 ", " (str rounds) " interleaved rounds; median ms"))
            (print "")
            (let* ((hr (rounds-hnsw repo p1 e1 arms dir rounds (map) (map) (map)))
@@ -288,5 +351,5 @@
              (print (cat "| Exact L2 top-10 (10k x 128d, 200q, 1c) | " (string-join (row-cells (car e1r) arms) " | ") " | chk=" (cdr e1r) " |"))
              (print (cat "| Exact L2 top-10 (10k x 128d, 200q, 8c) | " (string-join (row-cells (car e8r) arms) " | ") " | chk=" (cdr e8r) " |"))
              (print "")
-             (uptime-line repo "end")
-             0))))))))
+             (let ((up-a (uptime-capture repo "end")))
+               (maybe-write-json out-path c1 c8 rounds san? tv up-b up-a arms hr pq e1r e8r))))))))))

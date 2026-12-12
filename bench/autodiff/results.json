@@ -1,56 +1,212 @@
 {
-  "suite": "autodiff",
-  "cpu": "40",
+  "c_sanitizers": true,
+  "cpu": 40,
   "rounds": 5,
-  "versions": {
-    "Alien": "native -O2 --strict-types --caps io",
-    "C": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
-    "Rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
-    "Go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-    "Node": "v24.19.0",
-    "Python": "3.14.10"
+  "suite": "autodiff",
+  "tool_versions": {
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+    "node": "Node v24.19.0",
+    "python": "Python 3.14.10 / NumPy 2.5.5",
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)"
   },
-  "flags": {
-    "Alien": "-O2 --strict-types --caps io --lib-dir lib",
-    "C": "-std=c11 -O3 -march=native -ffp-contract=off -Wall -Wextra -Werror -lm",
-    "Rust": "--edition=2021 -O -C target-cpu=native",
-    "Go": "CGO_ENABLED=0",
-    "Node": "V8 typed arrays",
-    "Python/NumPy": "NumPy"
-  },
+  "uptime_after": "00:02:36 up 2 days, 12:55,  0 users,  load average: 22.81, 17.87, 19.50",
+  "uptime_before": "00:02:30 up 2 days, 12:55,  0 users,  load average: 20.57, 17.27, 19.33",
   "workloads": {
+    "fit": {
+      "arms": {
+        "Alien": {
+          "median_ms": 39.770481,
+          "samples_ms": [
+            39.57712,
+            39.55072,
+            39.770481,
+            40.102882,
+            39.857882
+          ]
+        },
+        "C": {
+          "median_ms": 9.454454,
+          "samples_ms": [
+            9.447194,
+            9.443278,
+            9.454454,
+            9.570589,
+            9.461074
+          ]
+        },
+        "Go": {
+          "median_ms": 29.240206,
+          "samples_ms": [
+            29.240206,
+            29.407127,
+            29.079334,
+            29.135968,
+            29.300556
+          ]
+        },
+        "Node": {
+          "median_ms": 99.428526,
+          "samples_ms": [
+            101.196741,
+            102.019389,
+            92.972579,
+            99.428526,
+            97.038445
+          ]
+        },
+        "NumPy": {
+          "median_ms": 89.250911,
+          "samples_ms": [
+            89.737404,
+            88.268991,
+            89.861882,
+            88.978881,
+            89.250911
+          ]
+        },
+        "Rust": {
+          "median_ms": 7.663196,
+          "samples_ms": [
+            7.594823,
+            7.91107,
+            7.663196,
+            7.667664,
+            7.642014
+          ]
+        }
+      },
+      "checksum": "40455000"
+    },
     "gradient": {
-      "checksum": "-650304968720",
-      "median_ms": {
-        "Alien": 123.742603,
-        "C": 8.370069,
-        "Rust": 7.020687,
-        "Go": 7.897558,
-        "Node": 21.499871,
-        "Python/NumPy": 22.639967
-      }
+      "arms": {
+        "Alien": {
+          "median_ms": 130.759651,
+          "samples_ms": [
+            142.400811,
+            133.744468,
+            130.759651,
+            129.874398,
+            125.503752
+          ]
+        },
+        "C": {
+          "median_ms": 8.395429,
+          "samples_ms": [
+            8.381438,
+            8.69471,
+            8.380938,
+            8.395429,
+            8.446706
+          ]
+        },
+        "Go": {
+          "median_ms": 8.230992,
+          "samples_ms": [
+            12.509428,
+            8.230992,
+            8.807499,
+            7.992832,
+            7.866422
+          ]
+        },
+        "Node": {
+          "median_ms": 25.41413,
+          "samples_ms": [
+            27.370188,
+            30.795068,
+            25.41413,
+            23.060024,
+            21.838573
+          ]
+        },
+        "NumPy": {
+          "median_ms": 22.901385,
+          "samples_ms": [
+            22.929938,
+            23.794931,
+            22.795196,
+            22.677417,
+            22.901385
+          ]
+        },
+        "Rust": {
+          "median_ms": 7.049732,
+          "samples_ms": [
+            7.033627,
+            7.331817,
+            7.12097,
+            7.049732,
+            6.954538
+          ]
+        }
+      },
+      "checksum": "-650304968720"
     },
     "hessian": {
-      "checksum": "1158122900",
-      "median_ms": {
-        "Alien": 1.691938,
-        "C": 1.191615,
-        "Rust": 1.474651,
-        "Go": 1.661644,
-        "Node": 43.436719,
-        "Python/NumPy": 53.133177
-      }
-    },
-    "fit": {
-      "checksum": "40455000",
-      "median_ms": {
-        "Alien": 37.02496,
-        "C": 9.462676,
-        "Rust": 7.608353,
-        "Go": 29.251868,
-        "Node": 103.577863,
-        "Python/NumPy": 89.822662
-      }
+      "arms": {
+        "Alien": {
+          "median_ms": 1.972943,
+          "samples_ms": [
+            1.922006,
+            1.974275,
+            1.972943,
+            2.419756,
+            1.910459
+          ]
+        },
+        "C": {
+          "median_ms": 1.195401,
+          "samples_ms": [
+            1.192256,
+            1.195401,
+            1.795275,
+            1.205276,
+            1.189162
+          ]
+        },
+        "Go": {
+          "median_ms": 1.724799,
+          "samples_ms": [
+            1.724799,
+            1.744289,
+            1.661153,
+            2.783854,
+            1.715345
+          ]
+        },
+        "Node": {
+          "median_ms": 45.268174,
+          "samples_ms": [
+            45.268174,
+            36.527275,
+            47.73496,
+            50.457061,
+            37.689686
+          ]
+        },
+        "NumPy": {
+          "median_ms": 53.231914,
+          "samples_ms": [
+            53.231914,
+            53.789913,
+            53.187967,
+            54.510359,
+            53.067204
+          ]
+        },
+        "Rust": {
+          "median_ms": 1.455664,
+          "samples_ms": [
+            1.455664,
+            1.450686,
+            1.463105,
+            1.450936,
+            1.467902
+          ]
+        }
+      },
+      "checksum": "1158122900"
     }
   }
 }

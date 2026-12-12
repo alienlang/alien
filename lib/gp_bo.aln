@@ -116,9 +116,9 @@
            (e (fxshr ki 6)))
       (f64* (f64* p tv) (bytes-f64-at (bo-pow2-neg-tab) (fxshl (fxand (fx- 0 e) 127) 3)))))
 
-  ;; Evaluates log-ei-core(mu, sd, best), skipping Mills CF + log when mathematically guaranteed strictly below finite cur.
-  ;; Since mills(x) < 1/x for x = -z > 3, ratio = sd*a/(x+a) < sd/x^2; when sd < 0.5*x^2, log(ratio) < -0.693 < 0,
-  ;; so lp <= cur proves log-ei-core < cur with 100% bit-exact winner and winning score.
+  ;; Evaluates log-ei-core(mu, sd, best), skipping Mills CF + log when mathematically guaranteed <= finite cur.
+  ;; For x = -z > 3, R(x) < x/(x^2+1) implies ratio = sd*(1 - x*R(x)) < sd/(x^2+1). Three sound guards return cur:
+  ;; (1) sd < 0.5*x^2 and lp <= cur; (2) sd <= 1.0 and lp <= cur + ln(10) (since x^2+1 > 10); (3) lp + ln(sd/(x^2+1)) <= cur.
   (def- log-ei-above ((mu f64) (sd f64) (best f64) (cur f64)) -> f64
     (if (f64= sd 0.0)
       (if (f64> mu best) (log-margin mu best) (negative-infinity))

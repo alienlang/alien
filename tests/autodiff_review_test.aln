@@ -1,6 +1,7 @@
 ;;; Review regressions: constant powers, irrelevant overflowing adjoints, and one-sided boxes.
 (import autodiff :as ad)
 (import autodiff_rev :as rev)
+(import ml.math_pure :as math)
 (import nlsq :as lm)
 (import result :as res)
 
@@ -185,8 +186,75 @@
        " active-adj=" (active-adjoints) " box=" (boxes)
        " h1=" (pow-chunk-lookup) " m4=" (fwd-rev-parity) " m5=" (ko-damping)))
 
+;; Computes ULP distance between two finite same-sign or near-zero f64 values.
+(def- ulp-diff ((a f64) (b f64)) -> i64
+  (let* ((ba (f64->bits a)) (bb (f64->bits b))
+         (d (if (u64>= ba bb) (u64- ba bb) (u64- bb ba))))
+    (if (fixnump d) (fx+ d 0) 999999)))
+
+;; Checks sincos accuracy (<= 1 ULP vs math_pure) over a list of sample angles in [-pi/4, pi/4].
+(def- sincos-loop ((ls (list f64)) (lim ad/AdLimits)) -> bool
+  (if (null ls) t
+    (let* ((x (car ls)) (rs (math/sin x)) (rc (math/cos x))
+           (ds (ad/dual-sin (ad/make-dual x 1.0))) (dc (ad/dual-cos (ad/make-dual x 1.0)))
+           (hs (ad/hyper-sin (ad/make-hyperdual x 1.0 1.0 0.0)))
+           (hc (ad/hyper-cos (ad/make-hyperdual x 1.0 1.0 0.0)))
+           (ts (match (rev/ad-rev-eval
+                        (lambda ((tp rev/Tape) (_n i64)) -> rev/TapeOutputs
+                          (let ((t1 (rev/ad-tape-sin tp 0)))
+                            (rev/make-tapeoutputs t1 (i32-vec-make 1 (rev/ad-tape-last t1)))))
+                        (one x) 1 lim)
+                 ((res/Ok v) (at v 0)) ((res/Err _) 99.0)))
+           (tc (match (rev/ad-rev-eval
+                        (lambda ((tp rev/Tape) (_n i64)) -> rev/TapeOutputs
+                          (let ((t1 (rev/ad-tape-cos tp 0)))
+                            (rev/make-tapeoutputs t1 (i32-vec-make 1 (rev/ad-tape-last t1)))))
+                        (one x) 1 lim)
+                 ((res/Ok v) (at v 0)) ((res/Err _) 99.0))))
+      (and (fx<= (ulp-diff (ad/dual-val ds) rs) 1) (fx<= (ulp-diff (ad/dual-dot ds) rc) 1)
+           (fx<= (ulp-diff (ad/dual-val dc) rc) 1) (fx<= (ulp-diff (ad/dual-dot dc) (f64- 0.0 rs)) 1)
+           (fx<= (ulp-diff (ad/hyperdual-v hs) rs) 1) (fx<= (ulp-diff (ad/hyperdual-v hc) rc) 1)
+           (fx<= (ulp-diff ts rs) 1) (fx<= (ulp-diff tc rc) 1)
+           (sincos-loop (cdr ls) lim)))))
+
+;; Verifies H1: sincos-u accuracy (<= 1 ULP vs math_pure on [-pi/4, pi/4]) and exact -0.0 sign preservation.
+(def- sincos-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         (xs (list -0.7853981633974483 -0.785 -0.5 -1.0e-5 -1.0e-12 0.0 1.0e-12 0.5 0.785 0.7853981633974483))
+         (nz (f64* -1.0 0.0)) (nzb (f64->bits nz))
+         (ds0 (ad/dual-sin (ad/make-dual nz 1.0)))
+         (hs0 (ad/hyper-sin (ad/make-hyperdual nz 1.0 1.0 0.0)))
+         (ts0 (match (rev/ad-rev-eval
+                       (lambda ((tp rev/Tape) (_n i64)) -> rev/TapeOutputs
+                         (let ((t1 (rev/ad-tape-sin tp 0)))
+                           (rev/make-tapeoutputs t1 (i32-vec-make 1 (rev/ad-tape-last t1)))))
+                       (one nz) 1 lim)
+                ((res/Ok v) (at v 0)) ((res/Err _) 1.0))))
+    (and (sincos-loop xs lim)
+         (equal (f64->bits (ad/dual-val ds0)) nzb)
+         (equal (f64->bits (ad/hyperdual-v hs0)) nzb)
+         (equal (f64->bits ts0) nzb))))
+
+;; Verifies M5: direct parity of all exported scalar-constant and squaring Dual/HyperDual helpers.
+(def- helpers-check () -> bool
+  (let* ((d (ad/make-dual 2.5 -1.25)) (h (ad/make-hyperdual 2.5 -1.25 0.75 0.5))
+         (d-eq (lambda ((a ad/Dual) (b ad/Dual)) -> bool
+                 (and (f64= (ad/dual-val a) (ad/dual-val b)) (f64= (ad/dual-dot a) (ad/dual-dot b)))))
+         (h-eq (lambda ((a ad/HyperDual) (b ad/HyperDual)) -> bool
+                 (and (f64= (ad/hyperdual-v a) (ad/hyperdual-v b)) (f64= (ad/hyperdual-d1 a) (ad/hyperdual-d1 b))
+                      (f64= (ad/hyperdual-d2 a) (ad/hyperdual-d2 b)) (f64= (ad/hyperdual-d12 a) (ad/hyperdual-d12 b))))))
+    (and (d-eq (ad/dual-scale -3.5 d) (ad/dual-mul (ad/make-dual -3.5 0.0) d))
+         (d-eq (ad/dual-sq d) (ad/dual-mul d d))
+         (d-eq (ad/dual-add-const d 4.25) (ad/dual-add d (ad/make-dual 4.25 0.0)))
+         (d-eq (ad/dual-sub-const d 4.25) (ad/dual-sub d (ad/make-dual 4.25 0.0)))
+         (d-eq (ad/dual-rsub-const 4.25 d) (ad/dual-sub (ad/make-dual 4.25 0.0) d))
+         (h-eq (ad/hyper-scale -3.5 h) (ad/hyper-mul (ad/make-hyperdual -3.5 0.0 0.0 0.0) h))
+         (h-eq (ad/hyper-sq h) (ad/hyper-mul h h))
+         (h-eq (ad/hyper-rsub-const 4.25 h) (ad/hyper-sub (ad/make-hyperdual 4.25 0.0 0.0 0.0) h)))))
+
 ;; Requires all individual review regressions and their negative controls to pass.
 (def main () -> str
   (let ((r (report)))
-    (if (equal r "pow=111111111 active-pow=111 leaf=111111111111 active-adj=11 box=1111111 h1=111 m4=1111 m5=1")
-      "AUTODIFF_REVIEW_OK" (error r))))
+    (if (and (equal r "pow=111111111 active-pow=111 leaf=111111111111 active-adj=11 box=1111111 h1=111 m4=1111 m5=1")
+             (sincos-check) (helpers-check))
+      "AUTODIFF_REVIEW_OK" (error (cat r " sc=" (bit (sincos-check)) " hlp=" (bit (helpers-check)))))))

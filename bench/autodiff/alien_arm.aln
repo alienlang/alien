@@ -74,25 +74,22 @@
   (if (fx= i 200) out
     (targets p g (fx+ i 1) (put out i (target p (f64/ (f64 i) 199.0) g)))))
 
-;; Evaluates the 200-point residual vector in unboxed forward-mode dual lanes (zero intermediate Dual allocs).
-(def- samples-loop ((p0v f64) (p0d f64) (p1v f64) (p1d f64) (p2v f64) (p2d f64) (p3v f64) (p3d f64)
+;; Evaluates the 200-point residual vector through genuine ad/dual-* library calls.
+(def- samples-loop ((p0 ad/Dual) (p1 ad/Dual) (p2 ad/Dual) (p3 ad/Dual)
                     (y f64-vec) (g bool) (i i64) (out (!vec ad/Dual))) -> (vec ad/Dual)
   (if (fx= i 200) out
     (let* ((t0 (f64/ (f64 i) 199.0))
-           (u (f64- t0 p1v))
-           (zv (if g (f64* -1.3 (f64* u u)) (f64* (f64- 0.0 p1v) t0)))
-           (zd (if g (f64* (f64* 2.6 u) p1d) (f64* (f64- 0.0 t0) p1d)))
-           (ev (math/exp zv))
-           (ed (f64* ev zd))
-           (rv (f64- (f64+ (f64* p0v ev) (f64+ p2v (f64* p3v t0))) (f64-vec-ref y i)))
-           (rd (f64+ (f64+ (f64* p0d ev) (f64* p0v ed)) (f64+ p2d (f64* p3d t0)))))
-      (samples-loop p0v p0d p1v p1d p2v p2d p3v p3d y g (fx+ i 1) (put out i (ad/make-dual rv rd))))))
+           (z (if g
+                (ad/dual-scale -1.3 (ad/dual-sq (ad/dual-rsub-const t0 p1)))
+                (ad/dual-scale (f64- 0.0 t0) p1)))
+           (pred (ad/dual-add (ad/dual-mul p0 (ad/dual-exp z))
+                   (ad/dual-add p2 (ad/dual-scale t0 p3))))
+           (r (ad/dual-sub-const pred (f64-vec-ref y i))))
+      (samples-loop p0 p1 p2 p3 y g (fx+ i 1) (put out i r)))))
 
 ;; Evaluates the 200-point residual vector with affine output writes.
 (def- samples ((p (vec ad/Dual)) (y f64-vec) (g bool) (out (!vec ad/Dual))) -> (vec ad/Dual)
-  (let ((p0 (at p 0)) (p1 (at p 1)) (p2 (at p 2)) (p3 (at p 3)))
-    (samples-loop (ad/dual-val p0) (ad/dual-dot p0) (ad/dual-val p1) (ad/dual-dot p1)
-      (ad/dual-val p2) (ad/dual-dot p2) (ad/dual-val p3) (ad/dual-dot p3) y g 0 out)))
+  (samples-loop (at p 0) (at p 1) (at p 2) (at p 3) y g 0 out))
 
 ;; This callback is invalid if the forward-mode selection is not honored.
 (def- unused ((t0 rev/Tape) (_n i64)) -> rev/TapeOutputs
