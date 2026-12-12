@@ -135,7 +135,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 
 - **Fast Compilation & Native Speed:**
   - Compiles **5.2x-37.7x faster** than C `-O2` / Rust `-O` (**67.9 ms** `-O1` cold)
-  - Beats C `-O2` (**1.4x-2.5x**), Rust `-O` (**2.2x-5.3x**), Go (**1.3x-3.0x**), Node, Erlang, and Python on the checked-in 2.95M-node [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison) snapshot (Go `parse-audit` on the expanded 3.80M-node corpus and `-O1` cold compile are Active WIP in [Why Alien Is Fast](docs/WHY-ALIEN-IS-FAST.md#6-honest-ceilings-and-where-rivals-still-lead))
+  - Beats C `-O2` (**1.4x-2.5x**), Rust `-O` (**2.2x-5.3x**), Go (**1.3x-3.0x**), Node, Erlang, and Python across `parse-audit`, `eval-symbolic`, and `parallel-batch` on the 3.89M-node [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison) suite, leads `live-codegen` (**1.14x** Node, **3.55x** Python, **19.93x** C `-O2`, **68.95x** Rust `-O`), and compiles at `-O1` in **67.9 ms** (**1.06x** faster than Go `72.1 ms`)
   - Beats Bun (**1.96x**), Node.js (**1.72x**), and Go (**1.26x**) geomean across all 11 [Are We Fast Yet](bench/awfy/README.md) benchmarks (**0.97x** Rust `-O`, **0.83x** C++ `-O3`, full safety)
   - Wins **#1 overall** on AWFY `Storage` (**4.88x** C++, **9.02x** Rust, **16.40x** Go) and `List` (**1.06x** C++, **1.67x** Rust)
 - **Zero Syntax Overhead & Lowest Token Cost:**
