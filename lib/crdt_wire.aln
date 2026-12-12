@@ -143,7 +143,7 @@
                   ((fx< b1 128) (values (fxor (fxand b0 127) (fxshl b1 7)) (fx+ i 2)))
                   (t (read-uv-more s (fx+ i 2) e 14 (fxor (fxand b0 127) (fxshl (fxand b1 127) 7))))))))))))
 
-  ;; Reads n ops from i (end e) onto acc, checking each with zero intermediate pair/struct allocations.
+  ;; Reads n ops from i (end e) onto acc in O(1) stack (self-tail-recursive for Wasm32 --wasm-no-tail-call).
   (def- read-ops ((lim rga/CrdtLimits) (s str) (i i64) (e i64) (n i64) (acc (list rga/RgaOp))) -> (res/Result (list rga/RgaOp) str)
     (cond
       ((fx<= n 0) (if (fx= i e) (res/Ok (reverse acc)) (res/Err "crdt: trailing bytes after the last op")))
@@ -165,25 +165,26 @@
                          (cond
                            ((fx< i4 0) (res/Err "crdt: malformed op field"))
                            ((fx= tag 2)
-                            (read-ops-step lim s i4 e n acc (rga/RgaDel r sq lm x)))
-                           (t (read-ops-ins lim s i4 e n acc r sq lm x)))))))))))))))
+                            (let* ((op (rga/RgaDel r sq lm x)) (bad (rga/rga-op-check lim op)))
+                              (if (null bad) (read-ops lim s i4 e (fx- n 1) (cons op acc)) (res/Err bad))))
+                           (t
+                            (bind ((op (? rga/RgaOp)) (nx i64) (err (? str))) (read-ops-ins lim s i4 e r sq lm x)
+                              (cond
+                                ((not (null err)) (res/Err err))
+                                ((null op) (res/Err "crdt: malformed op field"))
+                                (t (let ((bad (rga/rga-op-check lim op)))
+                                     (if (null bad) (read-ops lim s nx e (fx- n 1) (cons op acc)) (res/Err bad))))))))))))))))))))
 
-  ;; Validates and appends one decoded op, continuing the read-ops loop.
-  (def- read-ops-step ((lim rga/CrdtLimits) (s str) (nx i64) (e i64) (n i64) (acc (list rga/RgaOp)) (op rga/RgaOp))
-    -> (res/Result (list rga/RgaOp) str)
-    (let ((bad (rga/rga-op-check lim op)))
-      (if (null bad) (read-ops lim s nx e (fx- n 1) (cons op acc)) (res/Err bad))))
-
-  ;; Decodes the length-prefixed text of an insert op, then validates and continues read-ops.
-  (def- read-ops-ins ((lim rga/CrdtLimits) (s str) (i i64) (e i64) (n i64) (acc (list rga/RgaOp))
-                      (r i64) (sq i64) (lm i64) (o i64)) -> (res/Result (list rga/RgaOp) str)
+  ;; Decodes the length-prefixed text of one insert op, returning (values op-or-nil next-pos err-or-nil).
+  (def- read-ops-ins ((lim rga/CrdtLimits) (s str) (i i64) (e i64)
+                      (r i64) (sq i64) (lm i64) (o i64)) -> (values (? rga/RgaOp) i64 (? str))
     (bind ((ln i64) (j i64)) (read-uv s i e)
       (cond
-        ((fx< j 0) (res/Err "crdt: malformed text length"))
-        ((fx> ln (fx- e j)) (res/Err "crdt: text length past the frame"))
-        ((fx> ln (rga/crdtlimits-max-op-bytes lim)) (res/Err "crdt: insert op text exceeds max-op-bytes"))
+        ((fx< j 0) (values nil i "crdt: malformed text length"))
+        ((fx> ln (fx- e j)) (values nil i "crdt: text length past the frame"))
+        ((fx> ln (rga/crdtlimits-max-op-bytes lim)) (values nil i "crdt: insert op text exceeds max-op-bytes"))
         (t (let ((end (fx+ j ln)))
-             (read-ops-step lim s end e n acc (rga/RgaIns r sq lm o (sub s j end))))))))
+             (values (rga/RgaIns r sq lm o (sub s j end)) end nil))))))
 
   ;; Kind byte of a frame whose size, CRC and header check out, or an Err text.
   (def- check-frame ((lim rga/CrdtLimits) (s str)) -> (or str i64)

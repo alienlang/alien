@@ -190,6 +190,24 @@
        (r/ok-p (fb/finish (fb/table-obj nil)))
        (table-at-window?)))
 
+;; Builds a list of n FlatBuffers string objects for O(1)-stack builder stress testing.
+(def- mk-fb-strs ((n i64) (acc (list fb/Fb))) -> (list fb/Fb)
+  (if (fx<= n 0) acc (mk-fb-strs (fx- n 1) (cons (fb/string-obj "a") acc))))
+
+;; Verifies flatbuffers finish encodes 4,500-item reference vectors in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- wasm-stack-refs? () -> bool
+  (match (fb/finish (fb/table-obj (list (fb/ref-slot 0 (fb/refs-obj (mk-fb-strs 4500 nil))))))
+    ((r/Ok buf)
+     (match (fb/root buf 0 (len buf))
+       ((r/Ok rt)
+        (match (fb/get-vector rt 0 4)
+          ((r/Ok rv) (and (fx= (fb/span-count rv) 4500)
+                          (match (fb/vec-string rv 0) ((r/Ok s) (equal s "a")) (_ nil))
+                          (match (fb/vec-string rv 4499) ((r/Ok s) (equal s "a")) (_ nil))))
+          (_ nil)))
+       (_ nil)))
+    (_ nil)))
+
 ;; Runs every check.
 (def main () -> str
   (cond
@@ -202,4 +220,5 @@
     ((not (match (fb/finish (vector-obj)) ((r/Ok b) (truncation? b (len b))) (_ nil))) "FAIL: truncation sweep")
     ((not (cyclic?)) "FAIL: cyclic reference")
     ((not (builder-errors?)) "FAIL: builder refusals")
+    ((not (wasm-stack-refs?)) "FAIL: Wasm32 O(1)-stack refs builder")
     (t "ALL_TESTS_PASSED")))
