@@ -1159,7 +1159,7 @@
         (xa-avl-put p (if (equal pt "f64") 'f64 'gpr) kenv)
         (xa-avl-put p pt tenv)))))
 
-;; Returns the field count (1–6) if a concrete struct uses unboxed raw-f64 layout, else `0`.
+;; Returns the field count (1-6) if a concrete struct uses unboxed raw-f64 layout, else `0`.
 (def xa-o2-f64abi-st-raw-f64-nf (st stypes)
   (if (xa-typ-stypes-generic-p st stypes)
     0
@@ -1655,7 +1655,7 @@
          (ep (xa-o2-f64abi-bind-params params ptypes nil nil)))
     (xa-o2-f64abi-body-loop (xa-o2-f64abi-push-seq body 'f64 t (car ep) (cdr ep) nil) fn arity ftypes stypes funs curset hasraw)))
 
-;; Optimistically seeds unmutated, uncaptured `f64`-returning functions (1–6 params, 1–4 `f64` params) for
+;; Optimistically seeds unmutated, uncaptured `f64`-returning functions (1-6 params, 1-4 `f64` params) for
 ;; `$f64` ABI fixpoint.
 (def xa-o2-f64abi-seed (names funs ftypes cands candlist)
   (if (null names)
@@ -2222,14 +2222,23 @@
            (xa-air-r1-lh-unbox-bargs (cdr bargs) (fx+ i 1) rmap pmap def-m pfx vt (nth 2 a-raw) (nth 1 a-raw) (cons (nth 0 a-raw) b-acc))))
         (t (xa-air-r1-lh-unbox-bargs (cdr bargs) (fx+ i 1) rmap pmap def-m pfx vt taken ex-acc (cons a b-acc)))))))
 
-(def- xa-air-r1-lh-rw-tas-g (tas hnm rmap pmap def-m pfx (ei i64) vt taken ex-acc t-acc)
-  (if (null tas) (list (reverse t-acc) ex-acc taken)
+;; Rewrite `tas` for `hnm`; on conditional `br`, split any arm needing unboxing `ex` into a dedicated edge block
+;; so exit-only unboxing never bloats or runs inside a hot loop header.
+(def- xa-air-r1-lh-rw-tas-g (tas hnm rmap pmap def-m pfx (ei i64) is-br vt taken blkidx tb (nid i64) ex-acc t-acc eb-acc)
+  (if (null tas) (list (reverse t-acc) ex-acc taken tb nid eb-acc)
     (let ((a (car tas)))
       (if (and (eq (xa-air-v-op-tag a) 'blk-ref) (equal (xa-air-v-op-arg1 a) hnm))
-        (let* ((r (xa-air-r1-lh-unbox-bargs (xa-air-v-op-arg2 a) 0 rmap pmap def-m (cat pfx (number-to-string ei)) vt taken ex-acc nil))
-               (nb (list 'blk-ref hnm (nth 0 r))))
-          (xa-air-r1-lh-rw-tas-g (cdr tas) hnm rmap pmap def-m pfx (fx+ ei 1) vt (nth 2 r) (nth 1 r) (cons nb t-acc)))
-        (xa-air-r1-lh-rw-tas-g (cdr tas) hnm rmap pmap def-m pfx (fx+ ei 1) vt taken ex-acc (cons a t-acc))))))
+        (let* ((r (xa-air-r1-lh-unbox-bargs (xa-air-v-op-arg2 a) 0 rmap pmap def-m (cat pfx (number-to-string ei)) vt taken (if is-br nil ex-acc) nil))
+               (nb (list 'blk-ref hnm (nth 0 r)))
+               (rex (nth 1 r)))
+          (if (and is-br (pairp rex))
+            (let* ((enm (xa-air-opt-loop-fresh-blk (cat pfx "e") "" ei blkidx tb))
+                   (eb (xa-air-mk-blk nid enm nil (xa-air-list-to-vec (reverse rex)) (xa-air-mk-term "jump" (list nb) nil nil) nil)))
+              (xa-air-r1-lh-rw-tas-g (cdr tas) hnm rmap pmap def-m pfx (fx+ ei 1) is-br vt (nth 2 r) blkidx (put tb enm t) (fx+ nid 1)
+                ex-acc (cons (list 'blk-ref enm nil) t-acc) (cons eb eb-acc)))
+            (xa-air-r1-lh-rw-tas-g (cdr tas) hnm rmap pmap def-m pfx (fx+ ei 1) is-br vt (nth 2 r) blkidx tb nid
+              (if is-br ex-acc rex) (cons nb t-acc) eb-acc)))
+        (xa-air-r1-lh-rw-tas-g (cdr tas) hnm rmap pmap def-m pfx (fx+ ei 1) is-br vt taken blkidx tb nid ex-acc (cons a t-acc) eb-acc)))))
 
 (def- xa-air-r1-lh-rw-insts-g ((insts vec) (i i64) (n i64) pmap acc)
   (if (fx>= i n) (reverse acc)
@@ -2246,32 +2255,19 @@
     (let ((rnm (get rmap i)))
       (xa-air-r1-lh-rep-ps (cdr ps) (fx+ i 1) rmap (cons (if (null rnm) (car ps) (list rnm "i64")) acc)))))
 
-;; Splice `ex` right BEFORE the trailing `b1` compare of a `br` block (when `ex` doesn't reference that compare's dst),
-;; preserving x86-64 `cmp + jcc` macro-fusion (never emits `setcc + movzx + test + jcc`)!
-(def- xa-air-r1-lh-splice-ex (il0 ex tm)
-  (if (or (null ex) (null il0) (null tm) (not (equal (str (xa-air-term-op tm)) "br")))
-    (if (null ex) il0 (xa-append-fast il0 ex))
-    (let* ((rev0 (reverse il0)) (last (car rev0)) (lds (xa-air-inst-dsts last)) (tas (xa-air-term-args tm)))
-      (if (and (pairp lds) (null (cdr lds)) (equal (str (xa-air-v-dst-type (car lds))) "b1")
-               (not (xa-air-r1-pinned-inst-p last))
-               (pairp tas) (eq (xa-air-v-op-tag (car tas)) 'var)
-               (equal (xa-air-v-op-arg1 (car tas)) (xa-air-v-dst-name (car lds)))
-               (not (xa-air-sbb-insts-uses-any-p (xa-air-list-to-vec ex) 0 (xa-list-len ex) (put (map) (xa-air-v-dst-name (car lds)) t))))
-        (xa-append-fast (reverse (cdr rev0)) (xa-append-fast ex (list last)))
-        (xa-append-fast il0 ex)))))
-
-(def- xa-air-r1-lh-apply-g ((blocks vec) (b i64) (nb i64) (hid i64) hnm rmap pmap def-m vt taken acc)
-  (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
+(def- xa-air-r1-lh-apply-g ((blocks vec) (b i64) (nb i64) (hid i64) hnm rmap pmap def-m vt taken blkidx tb (nid i64) acc eb-acc)
+  (if (fx>= b nb) (xa-air-list-to-vec (xa-append-fast (reverse acc) (reverse eb-acc)))
     (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (tm0 (xa-air-blk-term blk))
+           (is-br (and (not (null tm0)) (equal (str (xa-air-term-op tm0)) "br")))
            (ps1 (if (fx= b hid) (xa-air-r1-lh-rep-ps (xa-air-blk-params blk) 0 rmap nil) (xa-air-blk-params blk)))
            (il0 (xa-air-r1-lh-rw-insts-g insts 0 (vec-len insts) pmap nil))
-           (tr (if (null tm0) (list nil nil taken)
-                 (xa-air-r1-lh-rw-tas-g (xa-air-term-args tm0) hnm rmap pmap def-m (cat "_r1u_" (number-to-string b) "_") 0 vt taken nil nil)))
+           (tr (if (null tm0) (list nil nil taken tb nid eb-acc)
+                 (xa-air-r1-lh-rw-tas-g (xa-air-term-args tm0) hnm rmap pmap def-m (cat "_r1u_" (number-to-string b) "_") 0 is-br vt taken blkidx tb nid nil nil eb-acc)))
            (tm1 (if (null tm0) nil (xa-air-mk-term (xa-air-term-op tm0) (nth 0 tr) (xa-air-term-src tm0) (xa-air-term-attrs tm0))))
            (ex (reverse (nth 1 tr)))
-           (i1 (xa-air-list-to-vec (xa-air-r1-lh-splice-ex il0 ex tm1)))
+           (i1 (xa-air-list-to-vec (if (null ex) il0 (xa-append-fast il0 ex))))
            (nblk (xa-air-mk-blk b (xa-air-blk-name blk) ps1 i1 tm1 (xa-air-blk-attrs blk))))
-      (xa-air-r1-lh-apply-g blocks (fx+ b 1) nb hid hnm rmap pmap def-m vt (nth 2 tr) (cons nblk acc)))))
+      (xa-air-r1-lh-apply-g blocks (fx+ b 1) nb hid hnm rmap pmap def-m vt (nth 2 tr) blkidx (nth 3 tr) (nth 4 tr) (cons nblk acc) (nth 5 tr)))))
 
 ;; Collect candidate `val (fix)` param slots of `H` that only use `l.val.bits` or pass into other `fix` slots of `H`.
 (def- xa-air-r1-lh-fix-slots (ps (pi i64) vt m)
@@ -2337,7 +2333,7 @@
            (hit (xa-air-r1-lh-scan blocks 1 nb in-m def-m vt)))
       (if (null hit) fn
         (let ((nfn (xa-air-opt-rebuild-fn fn
-                     (xa-air-r1-lh-apply-g blocks 0 nb (nth 0 hit) (nth 1 hit) (nth 2 hit) (nth 3 hit) def-m vt (map) nil))))
+                     (xa-air-r1-lh-apply-g blocks 0 nb (nth 0 hit) (nth 1 hit) (nth 2 hit) (nth 3 hit) def-m vt (map) blkidx (map) nb nil nil))))
           (xa-air-r1-lh-loop nfn (fx- rounds 1)))))))
 
 ;; Public entry: Unbox profitable `loop-header` `(p val (fix))` param groups into raw `i64` (`l.val.bits p -> l.shl p_raw 3`).
