@@ -223,11 +223,14 @@
 ;; ---------------------------------------------------------------------------
 
 ;; The rolling standard deviation of 1e200-scale values is finite and exact, a 17-sigma jump is flagged, the
-;; deviation of 1e-200-scale values does not underflow to 0, and means near the f64 maximum do not overflow.
+;; deviation of 1e-200-scale values does not underflow to 0, means near the f64 maximum do not overflow, and
+;; opposite-sign extreme finite deviations (|v - mean| > DBL_MAX) half-scale cleanly in both stddev and z-score.
 (def- m1-variance () -> bool
   (let ((big (db/make-seriesdata nil (sm-of (list 1 2 3) (list 1.0e200 2.0e200 1.0e201))))
         (tiny (db/make-seriesdata nil (sm-of (list 1 2) (list 1.0e-200 3.0e-200))))
-        (huge (db/make-seriesdata nil (sm-of (list 1 2 3) (list 1.0e308 1.0e308 1.0e308)))))
+        (huge (db/make-seriesdata nil (sm-of (list 1 2 3) (list 1.0e308 1.0e308 1.0e308))))
+        (opp1 (db/make-seriesdata nil (sm-of (list 1 2 3 4) (list -1.5e308 1.5e308 1.5e308 -1.5e308))))
+        (opp2 (db/make-seriesdata nil (sm-of (list 1 2 3) (list -1.5e308 -1.5e308 1.5e308)))))
     (and (match (db/tsdb-roll-stddev big 2)
            ((r/Ok e) (let ((vs (g/samples-vals (db/seriesdata-samples e)))) (and (near (f64-vec-ref vs 0) 5.0e199) (near (f64-vec-ref vs 1) 4.0e200))))
            (_ nil))
@@ -236,6 +239,16 @@
          (match (db/tsdb-roll-stddev huge 2) ((r/Ok e) (same (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) 0.0)) (_ nil))
          (match (db/tsdb-roll-stddev (db/make-seriesdata nil (sm-of (list 1 2) (list 1.0e308 -1.0e308))) 2)
            ((r/Ok e) (same (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) 1.0e308))
+           (_ nil))
+         (match (db/tsdb-roll-stddev opp1 3)
+           ((r/Ok e) (near (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) 1.4142135623730951e308))
+           (_ nil))
+         (match (db/tsdb-roll-stddev opp2 3)
+           ((r/Ok e) (near (f64-vec-ref (g/samples-vals (db/seriesdata-samples e)) 0) 1.4142135623730951e308))
+           (_ nil))
+         (match (db/tsdb-zscore-anomalies opp1 3 3.0) ((r/Ok an) (null an)) (_ nil))
+         (match (db/tsdb-zscore-anomalies opp1 3 1.0)
+           ((r/Ok an) (and (fx= (length an) 1) (= (q/anomaly-ts (car an)) 4) (near (q/anomaly-z (car an)) -1.4142135623730951)))
            (_ nil)))))
 
 ;; ---------------------------------------------------------------------------
