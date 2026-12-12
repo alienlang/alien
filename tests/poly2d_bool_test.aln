@@ -231,6 +231,26 @@
        (triangulation? (swiss 1)) (triangulation? (swiss 2)) (triangulation? (swiss 3))
        (triangulation? (swiss 4)) (triangulation? (swiss 5))))
 
+;; Builds a CCW axis-aligned comb of k rectangular teeth along x for deep sweep-loop/link-rings O(1)-stack testing.
+(def- deep-comb-ring ((k i64) (i i64) (acc (list b/Point))) -> b/Ring
+  (if (fx< i 0)
+    (apply vec (reverse acc))
+    (let* ((x0 (fx* 2 i)) (x1 (fx+ x0 1)))
+      (deep-comb-ring k (fx- i 1)
+        (cons (vec x0 2 1)
+          (cons (vec x0 10 1)
+            (cons (vec x1 10 1)
+              (cons (vec x1 2 1) acc))))))))
+
+;; Verifies O(1) Wasm32 --wasm-no-tail-call stack on a >640-segment polygon overlay producing 160 output rings.
+(def- sweep-deep-oracle () -> bool
+  (let* ((l (limits))
+         (a (vec (deep-comb-ring 160 159 (list (vec 320 2 1) (vec 320 0 1) (vec 0 0 1)))))
+         (b (vec (rect 0 4 320 4 t)))
+         (u (r/ok-val (b/poly2d-intersection a b l))))
+    (and (fx= (len u) 160)
+         (q/rat-eq (area u) (q/rat-from-int 640)))))
+
 ;; The transcript includes exact constructed recipes, not just the assertion count.
 (def main () -> str
   (bind (n digest) (pairs 0 457893 "poly2d-v1")
@@ -243,6 +263,7 @@
       ((not (offset-oracles)) "OFFSET_FAIL")
       ((not (minkowski-oracles)) "MINKOWSKI_FAIL")
       ((not (visibility-oracles)) "VISIBILITY_FAIL")
+      ((not (sweep-deep-oracle)) "SWEEP_DEEP_FAIL")
       (t (cat "POLY2D_OK pairs=216 interior_samples>=108000 exact_area=true overlay_sha256=" digest " "
               "bow=" (str (r/ok-val (b/poly2d-simplify (bow) (limits))))
               " obb=" (str (cdr (r/ok-val (tr/poly2d-min-obb (rotated) (limits)))))

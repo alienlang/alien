@@ -198,20 +198,20 @@
                            (r (if (f64> bd 0.0) (f64/ (mag-m (f64-vec-ref hb 0) (f64-vec-ref hb 1)) bd) 0.0)))
                       (if (fin-m r) (res/Ok r) (res/Err "poly: residual overflow"))))))))))))
 
-  ;; Adds a nonzero Newton polygon vertex, dropping slopes that are not decreasing.
-  (def- hull-add ((h !i64-vec) (logs f64-vec) (riw f64-vec) (n i64) (i i64) (nw i64)) -> (pair i64-vec i64)
-    (if (fx< n 2) (build-hull (i64-vec-set h n i) logs riw (fx+ n 1) (fx+ i 1) nw)
+  ;; Drops trailing Newton polygon hull vertices whose slopes are not decreasing before inserting vertex i.
+  (def- hull-trim ((h &i64-vec) (logs f64-vec) (n i64) (i i64)) -> i64
+    (if (fx< n 2) n
       (let* ((a (i64-vec-ref h (fx- n 2))) (b (i64-vec-ref h (fx- n 1)))
              (cross1 (f64* (f64- (f64-vec-ref logs b) (f64-vec-ref logs a)) (f64 (fx- i b))))
              (cross2 (f64* (f64- (f64-vec-ref logs i) (f64-vec-ref logs b)) (f64 (fx- b a)))))
-        (if (fle-m cross1 cross2) (hull-add h logs riw (fx- n 1) i nw)
-          (build-hull (i64-vec-set h n i) logs riw (fx+ n 1) (fx+ i 1) nw)))))
+        (if (fle-m cross1 cross2) (hull-trim h logs (fx- n 1) i) n))))
 
-  ;; Retains only nonzero Newton polygon vertices. The hull is at most degree+1 entries.
+  ;; Retains only nonzero Newton polygon vertices (pure self-tail, O(1) Wasm32 stack).
   (def- build-hull ((h !i64-vec) (logs f64-vec) (riw f64-vec) (n i64) (i i64) (nw i64)) -> (pair i64-vec i64)
     (cond ((fx= i nw) (cons h n))
       ((f64= (f64-vec-ref riw (fx+ (fx* i 3) 2)) 0.0) (build-hull h logs riw n (fx+ i 1) nw))
-      (t (hull-add h logs riw n i nw))))
+      (t (let ((n1 (hull-trim h logs n i)))
+           (build-hull (i64-vec-set h n1 i) logs riw (fx+ n1 1) (fx+ i 1) nw)))))
 
   ;; Computes log magnitudes once for initialization, skipping exactly zero coefficients.
   (def- logs-of ((riw f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
