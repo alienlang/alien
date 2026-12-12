@@ -3540,7 +3540,12 @@
                   9 4 0 0 1 3 1 1 0
                   7 5 ep-addr 3 mps-lo mps-hi bint)))
 
-;; Verify xHCI rejects hostile USB Endpoint Descriptors and NVMe pending-write lists stay O(1) stack on 3000 writes.
+;; Build n router authorization entries (1 . 1) to verify inputd-router-intersect-auth runs in O(1) stack.
+(def- mk-many-inputd-auth ((i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= i n) acc (mk-many-inputd-auth (fx+ i 1) n (cons (cons 1 1) acc))))
+
+;; Verify xHCI rejects hostile USB Endpoint/Config/Alt-Setting Descriptors, inputd intersect runs in O(1) stack,
+;; and NVMe pending-write lists stay O(1) stack on 3000 writes.
 (def- test-xhci-ep-and-nvme-stack-regressions () -> (list (pair str bool))
   (let* ((ep0 (mk-xhci-hid-cfg-ep 128 8 0 10))
          (ep-rsv (mk-xhci-hid-cfg-ep 145 8 0 10))
@@ -3548,6 +3553,22 @@
          (mps-rsv (mk-xhci-hid-cfg-ep 129 8 224 10))
          (mps-add3 (mk-xhci-hid-cfg-ep 129 8 24 10))
          (int-zero (mk-xhci-hid-cfg-ep 129 8 0 0))
+         ;; bConfigurationValue == 0 is reserved (unconfigured) and must fail closed.
+         (cfg-val0 (bytes-of (list 9 2 25 0 1 0 0 128 50
+                                   9 4 0 0 1 3 1 1 0
+                                   7 5 129 3 8 0 10)))
+         ;; Interface with bAlternateSetting == 1 only must not be selected (ERR_NOSYS).
+         (alt1-only (bytes-of (list 9 2 25 0 1 1 0 128 50
+                                    9 4 0 1 1 3 1 1 0
+                                    7 5 129 3 8 0 10)))
+         ;; Alt 1 (EP 0x82) followed by Alt 0 (EP 0x81) must select Alt 0's EP 0x81.
+         (alt1-then-0 (bytes-of (list 9 2 41 0 1 1 0 128 50
+                                      9 4 0 1 1 3 1 1 0
+                                      7 5 130 3 8 0 10
+                                      9 4 0 0 1 3 1 1 0
+                                      7 5 129 3 8 0 10)))
+         (inv1 (list (inpd/make-inventry 1 1 1 t 0 nil 0)))
+         (auth-res (inpd/inputd-router-intersect-auth (mk-many-inputd-auth 0 2500 nil) inv1))
          (qual (nvme/make-nvmequal t "" (nvme/NVME-VER-1-4) 512 4096 8 64 8 nil 0 0 nil
                                    (nvme/NVME-EVIDENCE-TWO-PHASE) 0 1000 1000))
          (st0 (nvme/nvme-fs-init qual 1 1 1 2))
@@ -3568,6 +3589,14 @@
                (match (xhci/xhci-parse-config-desc mps-rsv 25) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
                (match (xhci/xhci-parse-config-desc mps-add3 25) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
                (match (xhci/xhci-parse-config-desc int-zero 25) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))))
+      (ck "xhci-cfg-rejects-zero-cfg-val-and-nonzero-alt-setting"
+          (and (match (xhci/xhci-parse-config-desc cfg-val0 25) ((res/Err e) (equal e "ERR_CORRUPT")) (_ nil))
+               (match (xhci/xhci-parse-config-desc alt1-only 25) ((res/Err e) (equal e "ERR_NOSYS")) (_ nil))
+               (match (xhci/xhci-parse-config-desc alt1-then-0 41)
+                 ((res/Ok h) (fx= (xhci/xhcihidifc-ep-addr h) 129))
+                 (_ nil))))
+      (ck "inputd-router-intersect-auth-2500-o1-stack"
+          (fx= (length auth-res) 2500))
       (ck "nvme-3000-writes-pending-list-o1-stack"
           (and (fx= (length (nvme/nvmefsstate-pending st-end)) 3000)
                (fx= (length (nvme/nvmefsstate-pending st-ret)) 3000)
