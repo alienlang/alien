@@ -107,6 +107,11 @@ static void rt_qd_plan_decode_greedy(RtState *st, int fd, uint64_t req_id, char 
             send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "PLAN_DECODE_GREEDY metadata must be live i32 [>= 5]");
             return;
         }
+        if (meta->is_mmap || meta->is_kv_pool) {
+            free(out);
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "PLAN_DECODE_GREEDY metadata cannot be mmap or kv_pool");
+            return;
+        }
         RtQdCaptureSave sv;
         rt_qd_capture_push(st, &sv, resp, sizeof(resp) - 1);
         handle_plan_run(st, fd, req_id, ptoks, pn);
@@ -145,7 +150,7 @@ static void rt_qd_plan_decode_greedy(RtState *st, int fd, uint64_t req_id, char 
         }
         int64_t tok = (int64_t)(-v0);
         int w = snprintf(out + olen, 13, " %" PRId64, tok);
-        if (w > 0) olen += (size_t)w;
+        if (w > 0 && w < 13) olen += (size_t)w;
         count++;
         bool stop = false;
         for (int64_t i = 0; i < n_stop; ++i) stop = stop || stops[i] == tok;
