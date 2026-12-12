@@ -1,0 +1,77 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Compiler and alien-eval parity checks for if-some/when-some refinement contracts (--check-contracts)
+;; and if-some/when-some/when-match syntax validation parity.
+
+;; Runs `src` through both `./build/alien` and `./build/alien-eval` (with optional `--check-contracts`),
+;; returning `(aot-rc aot-out eval-rc eval-out)`.
+(def- run-both ((tag str) (src str) (ctr bool)) -> (list any) (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_fe_isop_" tag "_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p src))
+         (acmd (if ctr
+                 (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache"
+                   "--check-contracts" "--file" p "--run" "main")
+                 (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache"
+                   "--file" p "--run" "main")))
+         (ecmd (if ctr
+                 (list "./build/alien-eval" "--check-contracts" "--eval-file" p "--call" "main")
+                 (list "./build/alien-eval" "--eval-file" p "--call" "main")))
+         (ar (sys-exec acmd ""))
+         (er (sys-exec ecmd ""))
+         (_u (sys-unlink p)))
+    (list (car ar) (cat (cadr ar) (nth 2 ar)) (car er) (cat (cadr er) (nth 2 er)))))
+
+;; True when both AOT and alien-eval reject `src` with `aneed` / `eneed` in their respective outputs.
+(def- both-rej-p ((tag str) (src str) (ctr bool) (aneed str) (eneed str)) -> bool (!io !fs !exec)
+  (let ((r (run-both tag src ctr)))
+    (and (not (fx= (nth 0 r) 0))
+         (fx>= (string-find (nth 1 r) aneed 0) 0)
+         (not (fx= (nth 2 r) 0))
+         (fx>= (string-find (nth 3 r) eneed 0) 0))))
+
+;; True when both AOT and alien-eval succeed and print `want` on their final output line.
+(def- both-ok-p ((tag str) (src str) (ctr bool) (want str)) -> bool (!io !fs !exec)
+  (let* ((r (run-both tag src ctr))
+         (aout (nth 1 r))
+         (eout (nth 3 r))
+         (asfx (cat "\n" want "\n"))
+         (ewant (cat want "\n")))
+    (and (fx= (nth 0 r) 0)
+         (fx>= (len aout) (len asfx))
+         (equal (sub aout (fx- (len aout) (len asfx)) (len aout)) asfx)
+         (fx= (nth 2 r) 0)
+         (equal eout ewant))))
+
+;; Verifies if-some/when-some refinement contracts and binding-form syntax parity across AOT and alien-eval.
+(def main () -> (list bool) (!io !fs !exec)
+  (let ((port "(type Port (i64 p (and (>= p 1) (<= p 65535))))\n"))
+    (list
+      (both-rej-p "is_port_bad"
+        (cat port "(def f ((x (? i64))) -> i64 (if-some (((p Port) x)) p 0))\n(def main () -> i64 (f -5))\n")
+        t "Contract violation: if-some binder p" "Contract violation (if-some)")
+      (both-ok-p "is_port_ok"
+        (cat port "(def f ((x (? i64))) -> i64 (if-some (((p Port) x)) p 0))\n(def main () -> (list i64) (list (f 80) (f nil)))\n")
+        t "(80 0)")
+      (both-rej-p "is_inl_bad"
+        "(def f ((x (? i64))) -> i64 (if-some (((p (i64 q (> q 0))) x)) p 0))\n(def main () -> i64 (f -5))\n"
+        t "Contract violation: if-some binder p" "Contract violation (if-some)")
+      (both-ok-p "is_inl_ok"
+        "(def f ((x (? i64))) -> i64 (if-some (((p (i64 q (> q 0))) x)) p 0))\n(def main () -> (list i64) (list (f 42) (f nil)))\n"
+        t "(42 0)")
+      (both-rej-p "ws_port_bad"
+        (cat port "(def f ((x (? i64))) -> (? i64) (when-some (((p Port) x)) p))\n(def main () -> (? i64) (f -5))\n")
+        t "Contract violation: when-some binder p" "Contract violation (when-some)")
+      (both-ok-p "ws_port_ok"
+        (cat port "(def f ((x (? i64))) -> (? i64) (when-some (((p Port) x)) p))\n(def main () -> (list (? i64)) (list (f 80) (f nil)))\n")
+        t "(80 nil)")
+      (both-rej-p "is_seq_first"
+        (cat port "(def f ((x (? i64))) -> i64 (if-some (((p Port) x) (q (if (> p 0) 1 (error \"later\")))) (+ p q) 0))\n(def main () -> i64 (f -5))\n")
+        t "Contract violation: if-some binder p" "Contract violation (if-some)")
+      (both-rej-p "is_wild"
+        "(def main () -> i64 (if-some (_ 1) 42 0))\n"
+        nil "if-some: expected" "if-some: expected")
+      (both-rej-p "ws_empty"
+        "(def main () (when-some (x 1)))\n"
+        nil "when-some: expected" "when-some: expected")
+      (both-rej-p "wm_empty"
+        "(def main () (when-match x 1))\n"
+        nil "when-match: expected" "when-match: expected"))))

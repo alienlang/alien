@@ -1,0 +1,78 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Strict-mode soundness regression for mv-let/bind joins, catch-return/return-val opaque results,
+;; and concrete-callee apply argument/arity checking, with positive controls.
+
+;; Writes `src` to a temp file, runs `./build/alien --strict-types`, unlinks the file, and returns `(rc . out)`.
+(def- run-strict ((tag str) (src str)) -> (pair i64 str) (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_fe_smae_" tag "_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p src))
+         (r (sys-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache"
+                        "--strict-types" "--file" p "--run" "main") ""))
+         (_u (sys-unlink p)))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; True when `src` fails under `--strict-types` with `needle` in its diagnostic.
+(def- rej-p ((tag str) (src str) (needle str)) -> bool (!io !fs !exec)
+  (let ((r (run-strict tag src)))
+    (and (not (fx= (car r) 0)) (fx>= (string-find (cdr r) needle 0) 0))))
+
+;; True when `src` compiles and runs under `--strict-types`, ending with `want` on its final output line.
+(def- ok-p ((tag str) (src str) (want str)) -> bool (!io !fs !exec)
+  (let* ((r (run-strict tag src))
+         (out (cdr r))
+         (sfx (cat "\n" want "\n")))
+    (and (fx= (car r) 0)
+         (fx>= (len out) (len sfx))
+         (equal (sub out (fx- (len out) (len sfx)) (len out)) sfx))))
+
+;; Runs strict-mode soundness checks for mv-let/bind, catch-return/return-val, and apply.
+(def main () -> (list bool) (!io !fs !exec)
+  (list
+    (rej-p "mv_arity"
+      "(def f ((c bool)) -> i64 (bind ((a i64) (b str)) (if c (values 1 \"hi\") (values \"bad\")) (+ a (len b))))\n(def main () -> i64 (f nil))\n"
+      "bind/mv-let binder a expected i64, got any")
+    (rej-p "mv_nt"
+      "(newtype OrderId i64)\n(newtype UserId i64)\n(def f ((c bool) (o OrderId) (u UserId)) -> OrderId (bind ((a OrderId) (b i64)) (if c (values o 1) (values u 2)) a))\n(def main () -> i64 (orderid-val (f nil (make-orderid 1) (make-userid 99))))\n"
+      "bind variable a expected orderid, got any")
+    (rej-p "mv_pid"
+      "(def f ((c bool) (p1 (pid i64)) (p2 (pid str))) -> bool !actors (bind ((p (pid i64)) (b i64)) (if c (values p1 1) (values p2)) (progn (send p 42) t)))\n(def main () -> i64 0)\n"
+      "bind/mv-let binder p expected (pid i64), got any")
+    (rej-p "mv_fn"
+      "(def f1 ((x i64)) -> i64 (+ x 1))\n(def f2 ((s str)) -> i64 (len s))\n(def bad ((c bool)) -> i64 (bind ((g (fn (i64) i64)) (b i64)) (if c (values f1 1) (values f2)) (funcall g 42)))\n(def main () -> i64 (bad nil))\n"
+      "bind/mv-let binder g expected (fn (i64) i64), got any")
+    (rej-p "mv_vecn"
+      "(def bad ((c bool) (v4 (f64-vec 4)) (v1 (f64-vec 1))) -> f64 (bind ((v (f64-vec 4)) (b i64)) (if c (values v4 1) (values v1)) (f64-vec-ref v 3)))\n(def main () -> f64 (bad nil (f64-vec-make 4 1.0) (f64-vec-make 1 9.0)))\n"
+      "bind/mv-let binder v expected (f64-vec 4), got any")
+    (rej-p "mv_untyped"
+      "(def f ((c bool)) -> i64 (bind (a b) (if c (values 1 \"hi\") (values \"bad\")) (+ a (len b))))\n(def main () -> i64 (f nil))\n"
+      "argument to + expected numeric, got unknown")
+    (ok-p "mv_ok"
+      "(def f ((c bool)) -> i64 (bind ((a i64) (b str)) (if c (values 1 \"hi\") (values 2 \"yo\")) (+ a (len b))))\n(def main () -> i64 (f nil))\n"
+      "4")
+    (rej-p "cr_nt"
+      "(newtype OrderId i64)\n(newtype UserId i64)\n(def forge ((u UserId)) -> OrderId (catch-return (return-val u)))\n(def main () -> i64 (orderid-val (forge (make-userid 77))))\n"
+      "return expected orderid, got unknown")
+    (rej-p "cr_pid"
+      "(def forge ((p (pid str))) -> (pid i64) !actors (catch-return (return-val p)))\n(def main () -> i64 0)\n"
+      "return expected (pid i64), got unknown")
+    (rej-p "cr_scalar"
+      "(def forge () -> i64 (catch-return (return-val \"boom\")))\n(def main () -> i64 (forge))\n"
+      "return expected i64, got unknown")
+    (ok-p "cr_ok"
+      "(def safe ((x i64)) -> i64 (let ((r (catch-return (if (> x 0) (return-val (+ x 1)) 0)))) (if (fixnump r) r -1)))\n(def main () -> i64 (safe 41))\n"
+      "42")
+    (rej-p "ap_type"
+      "(def add1 ((x i64)) -> i64 (+ x 1))\n(def main () -> i64 (apply add1 (list \"bad\")))\n"
+      "argument to apply expected i64, got str")
+    (rej-p "ap_arity"
+      "(def add1 ((x i64)) -> i64 (+ x 1))\n(def main () -> i64 (apply add1 (list 1 2 3)))\n"
+      "call to apply expects 1 argument, got 3")
+    (rej-p "ap_pfx"
+      "(def add1 ((x i64)) -> i64 (+ x 1))\n(def main () -> i64 (apply add1 1 2 (list 3)))\n"
+      "call to apply expects 1 argument, got 3")
+    (rej-p "ap_list"
+      "(def add1 ((x i64)) -> i64 (+ x 1))\n(def f ((xs (list str))) -> i64 (apply add1 xs))\n(def main () -> i64 (f (list \"x\")))\n"
+      "argument to apply expected i64, got str")
+    (ok-p "ap_ok"
+      "(def add2 ((x i64) (y i64)) -> i64 (+ x y))\n(def main () -> i64 (+ (apply add2 (list 10 20)) (apply add2 5 (list 7))))\n"
+      "42")))
