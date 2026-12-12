@@ -658,18 +658,19 @@
           (res/Err "csv: flat input contains reserved 0x1e/0x1f delimiter")
           (res/Err msg)))))
 
-  ;; Count US(0x1F) cell terminators in data[i..n) via 8-byte u64 SWAR; only invoked when olen >= 5,000,000.
-  (def- flat-count-us ((data str) (i i64) (n i64) (acc i64)) -> i64
+  ;; Return t iff data[i..n) contains > 5,000,000 US(0x1F) cell terminators via 8-byte u64 SWAR.
+  (def- flat-over-5m-cells? ((data str) (i i64) (n i64) (acc int)) -> bool
     (cond
       ((fx<= (fx+ i 8) n)
-       (flat-count-us data (fx+ i 8) n (fx+ acc (i64-popcount (swar8-eq-exact (bytes-u64-at data i) 31)))))
-      ((fx< i n) (flat-count-us data (fx+ i 1) n (if (fx= (byte data i) 31) (fx+ acc 1) acc)))
-      (t acc)))
+       (let ((m (u64-shr (swar8-eq-exact (bytes-u64-at data i) 31) 7)))
+         (flat-over-5m-cells? data (fx+ i 8) n (u64+ acc (u64-shr (u64* m 72340172838076673) 56)))))
+      ((fx< i n) (flat-over-5m-cells? data (fx+ i 1) n (if (fx= (byte data i) 31) (u64+ acc 1) acc)))
+      (t (u64> acc 5000000))))
 
   ;; Cold helper to finalize CsvFlat on EOF: freezes !strbuf, enforces 5M cell cap when olen >= 5M, and trims row-offs.
   (def- flat-finish ((nrows i64) (olen i64) (offs !i32-vec) (out !strbuf)) -> (res/Result CsvFlat str)
     (let ((data (strbuf-to-str out)))
-      (if (and (fx>= olen 5000000) (fx> (flat-count-us data 0 olen 0) 5000000))
+      (if (and (fx>= olen 5000000) (flat-over-5m-cells? data 0 olen 0))
         (res/Err "csv: input exceeds max-cells")
         (let* (((offs1 !i32-vec) (push-row-off offs nrows olen))
                (need (fx+ nrows 1))

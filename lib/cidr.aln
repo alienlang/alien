@@ -963,14 +963,17 @@
              (fx+ off 6) rv))))
 
   ;; Compile a persistent (LpmTrie i64) into a flat L1-resident LpmFlat lookup table with default miss value.
+  ;; Rejects tries with >= 16777215 (2^24 - 1) nodes in either address family so 24-bit child indices never overflow.
   (def lpm-compile-i64 ((trie (LpmTrie i64)) (default-val i64)) -> LpmFlat
     (let* ((n4 (count-lpm-nodes (lpmtrie-v4 trie)))
-           (n6 (count-lpm-nodes (lpmtrie-v6 trie)))
-           (v4 (if (fx= n4 0) (i64-vec-make 0 0)
-                 (flatten-v4 (lpmtrie-v4 trie) (i64-vec-make (fx+ (fxshl n4 2) 1) 0) default-val)))
-           (v6 (if (fx= n6 0) (i64-vec-make 0 0)
-                 (flatten-v6 (lpmtrie-v6 trie) (i64-vec-make (fx+ (fx* n6 7) 1) 0) default-val))))
-      (make-lpmflat v4 v6 default-val)))
+           (n6 (count-lpm-nodes (lpmtrie-v6 trie))))
+      (if (or (fx>= n4 16777215) (fx>= n6 16777215))
+        (error "cidr: LpmTrie exceeds 24-bit compiled node limit")
+        (let ((v4 (if (fx= n4 0) (i64-vec-make 0 0)
+                    (flatten-v4 (lpmtrie-v4 trie) (i64-vec-make (fx+ (fxshl n4 2) 1) 0) default-val)))
+              (v6 (if (fx= n6 0) (i64-vec-make 0 0)
+                    (flatten-v6 (lpmtrie-v6 trie) (i64-vec-make (fx+ (fx* n6 7) 1) 0) default-val))))
+          (make-lpmflat v4 v6 default-val)))))
 
   ;; Flat IPv4 Patricia LPM loop over compiled i64-vec (zero pointer chasing, zero allocations).
   (def- flat-v4-loop ((tab i64-vec) (idx i64) (w0 i64) (known i64) (best i64)) -> i64
