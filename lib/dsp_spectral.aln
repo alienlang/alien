@@ -890,14 +890,20 @@
              (s (if slaney (f64* v (f64/ 2.0 (f64- f2 f0))) v)))
         (mel-band (f64-vec-set w (fx+ (fx* b nbins) k) s) b (fx+ k 1) k1 nbins fdelta f0 f1 f2 slaney))))
 
+  ;; Safe bin index floor(x) clamped to [0, nbins] so NaN, Inf, or extreme ratios never trap f64->int.
+  (def- mel-bin-floor ((x f64) (nbins i64)) -> i64
+    (cond
+      ((or (not (dc/dsp-finite-p x)) (f64< x 0.0)) 0)
+      ((f64> x (f64 nbins)) nbins)
+      (t (f64->int (dc/dsp-floor x)))))
+
   ;; Fills every band row over only its nonzero triangle bin range [k0, k1).
   (def- mel-rows ((w !f64-vec) (b i64) (nm i64) (nbins i64) (fdelta f64) (pts f64-vec) (slaney bool)) -> !f64-vec
     (if (fx>= b nm)
       w
       (let* ((f0 (f64-vec-ref pts b)) (f1 (f64-vec-ref pts (fx+ b 1))) (f2 (f64-vec-ref pts (fx+ b 2)))
-             (lo0 (f64->int (dc/dsp-floor (f64/ f0 fdelta))))
-             (hi0 (fx+ (f64->int (dc/dsp-floor (f64/ f2 fdelta))) 2))
-             (k0 (cond ((fx< lo0 0) 0) ((fx> lo0 nbins) nbins) (t lo0)))
+             (k0 (mel-bin-floor (f64/ f0 fdelta) nbins))
+             (hi0 (fx+ (mel-bin-floor (f64/ f2 fdelta) nbins) 2))
              (k1 (cond ((fx< hi0 k0) k0) ((fx> hi0 nbins) nbins) (t hi0))))
         (mel-rows (mel-band w b k0 k1 nbins fdelta f0 f1 f2 slaney) (fx+ b 1) nm nbins fdelta pts slaney))))
 
@@ -923,9 +929,11 @@
                (lo (dsp-hz-to-mel fmin htk)) (hi (dsp-hz-to-mel fmax htk))
                (np (fx+ n-mels 2))
                (pts (mel-points (f64-vec-make np 0.0) 0 np lo (f64/ (f64- hi lo) (f64 (fx- np 1))) hi htk))
-               (fdelta (f64/ sr (f64 n-fft)))
-               (w (mel-rows (f64-vec-make (fx* n-mels nbins) 0.0) 0 n-mels nbins fdelta pts slaney)))
-          (if (dc/dsp-all-finite-p w) (res/Ok (make-dspframes n-mels nbins w)) (err-f "dsp: mel filterbank overflow"))))))
+               (fdelta (f64/ sr (f64 n-fft))))
+          (if (or (not (dc/dsp-finite-p fdelta)) (not (f64> fdelta 0.0)))
+            (err-f "dsp: mel filterbank frequency resolution underflow")
+            (let ((w (mel-rows (f64-vec-make (fx* n-mels nbins) 0.0) 0 n-mels nbins fdelta pts slaney)))
+              (if (dc/dsp-all-finite-p w) (res/Ok (make-dspframes n-mels nbins w)) (err-f "dsp: mel filterbank overflow"))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; STFT power spectrogram, mel spectrogram, dB and MFCC

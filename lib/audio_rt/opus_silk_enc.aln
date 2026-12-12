@@ -53,12 +53,13 @@
                         (i64-vec-make 640 0) (i64-vec-make 16 0)
                         0 100 (f64-vec-make 32 0.0) 0 1.0)))
 
-  ;; Construct a fresh SILK encoder state for `channels` (`1` or `2`) and `fs-khz` (`8`, `12`, or `16`).
+  ;; Construct a fresh SILK encoder state for `channels` (`1` or `2`) and `fs-khz` (`8`, `12`, or `16`; defaults to `16`).
   (def silk-enc-new ((channels i64) (fs-khz i64)) -> SilkEncState
-    (let ((cc (if (fx= channels 2) 2 1)))
-      (make-silkencstate cc (chan-enc-new fs-khz) (chan-enc-new fs-khz)
+    (let ((cc (if (fx= channels 2) 2 1))
+          (fs (if (or (fx= fs-khz 8) (fx= fs-khz 12) (fx= fs-khz 16)) fs-khz 16)))
+      (make-silkencstate cc (chan-enc-new fs) (chan-enc-new fs)
                          (i64-vec-make 2 0) (f64-vec-make (fx* 259 cc) 0.0)
-                         (st/silk-tables-new) (build-ds-fir (fx/ 48 fs-khz))
+                         (st/silk-tables-new) (build-ds-fir (fx/ 48 fs))
                          (fill-cos256 (f64-vec-make 257 0.0) 0))))
 
   ;; Reset SILK encoder state preserving channel count, rate, and cached tables.

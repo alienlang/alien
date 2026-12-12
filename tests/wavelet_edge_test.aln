@@ -480,6 +480,23 @@
               (wf/wavelet-vec-finite? (w2/cwtcomplex-re cw))
               (wf/wavelet-vec-finite? (w2/cwtcomplex-im cw))))))))
 
+;; Verifies Morlet CWT Gaussian recurrence never produces 0*Inf NaN or drops large-step peaks, and MAD sigma avoids median sum overflow.
+(def- check-cwt-peak-and-mad-overflow () -> bool
+  (let* ((sig (f64-vec-set (f64-vec-make 256 0.0) 0 1.0))
+         (c1 (match (w2/cwt-morlet sig (f64-vec-from-list (list 2000.0)) 97.68)
+               ((res/Err _) nil)
+               ((res/Ok c) (let ((v (f64-vec-ref (w2/cwtcomplex-re c) 0))) (and (wf/wavelet-finite? v) (f64> v 0.1))))))
+         (c2 (match (w2/cwt-morlet sig (f64-vec-from-list (list 1000.0)) 48.84)
+               ((res/Err _) nil)
+               ((res/Ok c) (let ((v (f64-vec-ref (w2/cwtcomplex-re c) 0))) (and (wf/wavelet-finite? v) (f64> v 0.1))))))
+         (c3 (match (w2/cwt-morlet sig (f64-vec-from-list (list 1.0e200)) 1.0e200)
+               ((res/Err _) nil)
+               ((res/Ok c) (and (wf/wavelet-vec-finite? (w2/cwtcomplex-re c)) (wf/wavelet-vec-finite? (w2/cwtcomplex-im c))))))
+         (m1 (match (wd/wavelet-mad-sigma (f64-vec-from-list (list 1.0e308 1.0e308)))
+               ((res/Err _) nil)
+               ((res/Ok v) (and (wf/wavelet-finite? v) (f64> v 1.4e308))))))
+    (and c1 c2 c3 m1)))
+
 ;; Full hostile + wide-int + 56,000-trial fuzz entry point (--strict-types --caps none).
 (def main () -> str
   (assert! (check-wide-ints) "wide ints")
@@ -488,6 +505,7 @@
   (assert! (check-subnormal-bayesshrink) "subnormal bayesshrink")
   (assert! (check-cwt-slabs) "cwt slabs")
   (assert! (check-cwt-r4-stack-safe) "cwt r4 stack safe")
+  (assert! (check-cwt-peak-and-mad-overflow) "cwt peak and mad overflow")
   (let ((n (fuzz-loop 0 56000 20261206 (i64-vec-make 1 0))))
     (cat "WAVELET_EDGE_OK trials=" (cat (str n) " raises=0"))))
 
@@ -499,5 +517,6 @@
   (assert! (check-subnormal-bayesshrink) "subnormal bayesshrink")
   (assert! (check-cwt-slabs) "cwt slabs")
   (assert! (check-cwt-r4-stack-safe) "cwt r4 stack safe")
+  (assert! (check-cwt-peak-and-mad-overflow) "cwt peak and mad overflow")
   (let ((n (fuzz-loop 0 2000 20261206 (i64-vec-make 1 0))))
     (cat "WAVELET_EDGE_OK trials=" (cat (str n) " raises=0"))))
