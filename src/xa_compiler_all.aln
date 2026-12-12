@@ -291234,7 +291234,7 @@ RH U2 ^ !RH0 xA8w
                (q (if ok-al (/ lo 8) 999))
                (mid-ok (and ok-al (fx>= q -64) (fx<= q 63)
                             (or (not fp-only) (fx= b 29))
-                            (not (fx= r0 r2)) (fx< r0 29) (fx< r2 29)
+                            (not (fx= r0 r2)) (fx< r0 29) (fx< r2 29) (fx< b 30)
                             (not (fx= b 16)) (not (fx= b 17)) (not (fx= r0 b)) (not (fx= r2 b))
                             (or (xa-be-a64-peep-pure-reg-mid-p i1)
                                 (and (fx= b 29) (fx>= lo safe-min) (fx< lo -16)
@@ -291264,6 +291264,7 @@ RH U2 ^ !RH0 xA8w
         ((and (or (eq op 'stur-x) (eq op 'str-x)) (equal (nth 2 ins) 29))
          (let ((rv (nth 1 ins)) (off (nth 3 ins)))
            (cond
+             ((not (fx= (fxand off 7) 0)) nil)
              ((and (or (fx= off o1) (fx= off o2)) (null (get seen off))
                    (fx< rv 29) (not (fx= rv 16)) (not (fx= rv 17))
                    (fx= (fxand wmask (fxshl 1 rv)) 0))
@@ -291608,16 +291609,26 @@ RH U2 ^ !RH0 xA8w
          (tb-lv (xa-be-a64-w2-pp '((and-bm 3 1 63 0) (cbz 3 10) (movz 0 1 0) (ret) (lbl 10) (mov-rr 0 3) (ret))))
          (zs-ok (xa-be-a64-w2-pp '((movz 3 0 0) (str-w 3 1 4) (movz 0 0 0) (ret))))
          (zs-hz (xa-be-a64-w2-pp '((movz 3 0 0) (str-x 3 3 8) (movz 0 0 0) (ret))))
-         ;; 4. Gap-1 `ldp` (positive vs hostile `movk` modifying base vs `r0 == r2`) + reverse `mov-rr` cleanup.
+         ;; 4. Gap-1 `ldp` (positive vs hostile `movk` modifying base vs `r0 == r2` vs `b == 30` clobbered) + gap-1 `sp` alias + rev `mov-rr`.
          (gl-ok (xa-be-a64-pp-re-pair '((ldr-x 1 3 0) (movz 5 7 0) (ldr-x 2 3 8) (ret)) nil -128))
          (gl-mk (xa-be-a64-pp-re-pair '((ldr-x 1 3 0) (movk 3 1 16) (ldr-x 2 3 8) (ret)) nil -128))
          (gl-eq (xa-be-a64-pp-re-pair '((ldr-x 1 3 0) (movz 5 7 0) (ldr-x 1 3 8) (ret)) nil -128))
+         (gl-lr (xa-be-a64-pp-re-pair '((ldr-x 1 30 0) (add-i 30 30 8) (ldr-x 2 30 8) (ret)) nil -128))
+         (gs-sp (xa-be-a64-pp-re-pair '((str-x 1 31 0) (ldur-x 2 29 -32) (str-x 2 31 8) (ret)) nil -128))
          (rm-ok (xa-be-a64-pp-clean-rev-mov '((mov-rr 1 2) (mov-rr 2 1) (mov-rr 3 3) (ret))))
-         ;; 5. Prologue dead `nil`-slot fold (positive in prologue vs hostile post-call `[A-CSP]` scrub must NOT fold).
+         ;; 5. Prologue dead `nil`-slot fold (positive vs post-call `[A-CSP]` scrub vs unaligned overlap) + `sp`/unaligned FP reload kill.
          (df-ok (xa-be-a64-pp-fold-dead-fp-st
                   '((stp-pre 29 30 31 -2) (mov-rr 29 31) (stp-off 16 19 29 -6) (stur-x 0 29 -48) (ret)) -128))
          (df-ac (xa-be-a64-pp-fold-dead-fp-st
-                  '((stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "rt_b_vec_ref") (stp-off 16 2 29 -4) (stur-x 3 29 -32) (ret)) -128)))
+                  '((stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "rt_b_vec_ref") (stp-off 16 2 29 -4) (stur-x 3 29 -32) (ret)) -128))
+         (df-ua (xa-be-a64-pp-fold-dead-fp-st
+                  '((stp-pre 29 30 31 -2) (mov-rr 29 31) (stp-off 16 19 29 -6) (stur-x 5 29 -44) (stur-x 0 29 -48) (ret)) -128))
+         (fp-sp (xa-be-a64-pp-fwd-fp-reloads
+                  '((lbl "f") (stur-x 1 29 -32) (str-x 2 31 0) (ldur-x 3 29 -32) (ret)) -128))
+         (fp-sp2 (xa-be-a64-pp-fwd-fp-reloads
+                   '((lbl "f") (stur-x 1 29 -32) (stp-off 2 4 31 0) (ldur-x 3 29 -32) (ret)) -128))
+         (fp-ua (xa-be-a64-pp-fwd-fp-reloads
+                  '((lbl "f") (stur-x 1 29 -32) (stur-x 2 29 -28) (ldur-x 3 29 -32) (ret)) -128)))
     (and (xa-be-a64-ir-has-op-p sc-ok 'cmp-r-lsl)
          (not (xa-be-a64-ir-has-op-p sc-mi 'cmp-r-lsl))
          (not (xa-be-a64-ir-has-op-p sc-lv 'cmp-r-lsl))
@@ -291633,9 +291644,15 @@ RH U2 ^ !RH0 xA8w
          (xa-be-a64-ir-has-exact-op-p gl-ok '(ldp-off 1 2 3 0))
          (not (xa-be-a64-ir-has-op-p gl-mk 'ldp-off))
          (not (xa-be-a64-ir-has-op-p gl-eq 'ldp-off))
+         (not (xa-be-a64-ir-has-op-p gl-lr 'ldp-off))
+         (not (xa-be-a64-ir-has-op-p gs-sp 'stp-off))
          (equal rm-ok '((mov-rr 1 2) (ret)))
          (xa-be-a64-ir-has-exact-op-p df-ok '(stp-off 0 19 29 -6))
-         (xa-be-a64-ir-has-exact-op-p df-ac '(stp-off 16 2 29 -4)))))
+         (xa-be-a64-ir-has-exact-op-p df-ac '(stp-off 16 2 29 -4))
+         (xa-be-a64-ir-has-exact-op-p df-ua '(stp-off 16 19 29 -6))
+         (xa-be-a64-ir-has-exact-op-p fp-sp '(ldur-x 3 29 -32))
+         (xa-be-a64-ir-has-exact-op-p fp-sp2 '(ldur-x 3 29 -32))
+         (xa-be-a64-ir-has-exact-op-p fp-ua '(ldur-x 3 29 -32)))))
 
 ;; Wave-2 Track B unit selftest part 2: cold-diamond segment and loop base hoisting (positive + hostile-negative).
 (def- xa-be-a64-wave2-selftest-b ()
@@ -292582,7 +292599,7 @@ RH U2 ^ !RH0 xA8w
              (ok-align (and (or fwd rev) (fx= (fxand lo 7) 0)))
              (q (if ok-align (/ lo 8) 999))
              (lb (nth 2 i1)) (lo1 (nth 3 i1))
-             (disj-a (and (not (fx= b 29)) (fx= lb 29) (fx>= lo1 safe-min) (fx< lo1 -8)
+             (disj-a (and (fx< b 29) (fx= lb 29) (fx>= lo1 safe-min) (fx< lo1 -8)
                           (or (not (fx= b 28)) (fx>= lo 232))))
              (disj-b (and (fx= b 29) (fx>= lo safe-min) (fx< lo -16)
                           (fx< lb 29) (not (fx= lb 16)) (not (fx= lb 17))))
@@ -293094,8 +293111,9 @@ RH U2 ^ !RH0 xA8w
                     (cons ins acc) chg))))))
         ((and (or (eq op 'stur-x) (eq op 'str-x)) (fx= (nth 2 ins) 29))
          (let* ((rv (nth 1 ins)) (off (nth 3 ins))
-                (fm1 (del fm off))
-                (fm2 (if (and (fx>= off safe-min) (fx< off -8) (fx< rv 29) (not (fx= rv 16)) (not (fx= rv 17)))
+                (fm1 (if (not (fx= (fxand off 7) 0)) (map) (del fm off)))
+                (fm2 (if (and (fx= (fxand off 7) 0) (fx>= off safe-min) (fx< off -8)
+                              (fx< rv 29) (not (fx= rv 16)) (not (fx= rv 17)))
                        (put fm1 off rv) fm1)))
            (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min fm2 (cons ins acc) chg)))
         ((and (eq op 'stp-off) (fx= (nth 3 ins) 29))
@@ -293115,12 +293133,12 @@ RH U2 ^ !RH0 xA8w
                 (fm3 (if (and (fx>= o2 safe-min) (fx< o2 -8) (fx< rt2 29) (not (fx= rt2 16)) (not (fx= rt2 17)))
                        (put fm2 o2 rt2) fm2)))
            (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min fm3 (cons ins acc) chg)))
-        ;; Any other store to `x29`, atomic/exclusive store, unknown opcode, or write to `x29` clears `fm`; otherwise kill overwritten GPRs (incl. `movk`).
-        ((or (and (case op ((stur-w str-w stur-h str-h stur-b str-b stur-d str-d stur-s str-s stur-q str-q
+        ;; Any other store to `x29` or `sp` (`31`), atomic/exclusive store, unknown opcode, or write to `x29` clears `fm`.
+        ((or (and (case op ((stur-x str-x stur-w str-w stur-h str-h stur-b str-b stur-d str-d stur-s str-s stur-q str-q
                              str-rx str-rw str-rh str-rb str-rd str-rs str-rq stlr-x stlr-w stlr-h stlr-b) t) (else nil))
-                  (fx= (nth 2 ins) 29))
-             (and (case op ((stp-d-off stp-q-off stp-pre ldp-post) t) (else nil))
-                  (fx= (nth 3 ins) 29))
+                  (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 31)))
+             (and (case op ((stp-off stp-d-off stp-q-off stp-pre ldp-post) t) (else nil))
+                  (or (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 31)))
              (case op ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b
                         ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
                         ldsetal-x ldsetal-w ldclral-x ldclral-w adr-str-x) t) (else nil)))

@@ -1813,7 +1813,7 @@ function xaBeA64PpGap1Safe(xs, safeMin) {
     const lb = nth(2n, i1);
     const lo1 = nth(3n, i1);
     const disjA = (
-      al_bool((!(b === 29n))) &&
+      al_bool((b < 29n)) &&
       (
         al_bool((lb === 29n)) &&
         (
@@ -2976,9 +2976,14 @@ function xaBeA64PpFwdFpLoop(xs, refl, safeMin, fm, acc, chg) {
     } else if (((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) && (nth(2n, ins) === 29n))) {
       const rv = nth(1n, ins);
       const off = nth(3n, ins);
-      const fm1 = mapDel(fm, off);
+      const fm1 = ((!((off & 7n) === 0n)) ? new Map() : mapDel(fm, off));
       const fm2 = (
-        ((off >= safeMin) && (off < -8n) && (rv < 29n) && (!(rv === 16n)) && (!(rv === 17n)))
+        (((off & 7n) === 0n) &&
+          (off >= safeMin) &&
+          (off < -8n) &&
+          (rv < 29n) &&
+          (!(rv === 16n)) &&
+          (!(rv === 17n)))
           ? mapPut(fm1, off, rv)
           : fm1
       );
@@ -3020,6 +3025,8 @@ function xaBeA64PpFwdFpLoop(xs, refl, safeMin, fm, acc, chg) {
       return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm3, cons(ins, acc), chg);
     } else if (((al_truthy((() => {
           switch (op) {
+            case sym("stur-x"):
+            case sym("str-x"):
             case sym("stur-w"):
             case sym("str-w"):
             case sym("stur-h"):
@@ -3052,9 +3059,10 @@ function xaBeA64PpFwdFpLoop(xs, refl, safeMin, fm, acc, chg) {
             }
           }
         })()) &&
-        (nth(2n, ins) === 29n)) ||
+        ((nth(2n, ins) === 29n) || (nth(2n, ins) === 31n))) ||
       (al_truthy((() => {
           switch (op) {
+            case sym("stp-off"):
             case sym("stp-d-off"):
             case sym("stp-q-off"):
             case sym("stp-pre"):
@@ -3068,7 +3076,7 @@ function xaBeA64PpFwdFpLoop(xs, refl, safeMin, fm, acc, chg) {
             }
           }
         })()) &&
-        (nth(3n, ins) === 29n)) ||
+        ((nth(3n, ins) === 29n) || (nth(3n, ins) === 31n))) ||
       al_truthy((() => {
         switch (op) {
           case sym("stlxr-x"):
