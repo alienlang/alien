@@ -2803,10 +2803,10 @@
 ;; FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 ;; W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 (def xa-air-opt-l-fn-pre (fn0)
-  (let* ((f0 (xa-air-opt-l-ifconv-fn
+  (let* ((f0 (xa-air-opt-l-alg-fold-fn (xa-air-opt-l-ifconv-fn
                (xa-air-opt-l-fminmax-fn
                  (xa-air-opt-l-str-bypass-fn
-                   (xa-air-opt-l-unswitch-fn (xa-air-opt-licm-sink-fn (xa-air-opt-l-bswap-fn (xa-air-opt-l-fn-core (xa-air-wproof-peer-drop fn0)))))))))
+                   (xa-air-opt-l-unswitch-fn (xa-air-opt-licm-sink-fn (xa-air-opt-l-bswap-fn (xa-air-opt-l-fn-core (xa-air-wproof-peer-drop fn0))))))))))
          (f1 (xa-air-opt-licm-fn (xa-air-opt-licm-vsum-fn f0)))
          (caps1 (xa-air-fn-caps f1))
          (f2 (if (and (not (eq f1 f0)) (numberp caps1) (not (fx= (fxand caps1 512) 0))
