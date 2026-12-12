@@ -501,7 +501,107 @@
                                           (str del-min) ")"))
                         (list off-sum spawn-min del-min)))))))))))))
 
-;; Entry point: execute all seven Split Chase-Lev torture, scaling, wake-latency, and peer-offload phases.
+;; Phase 7 timer sleeper: keeps an armed timer heap entry on the local worker so tk&15==0 takes the locked path.
+(def- p7-timer-holder ((parent pid)) -> i64 (!actors)
+  (send parent 'ready)
+  (let ((r (recv-timeout 60000)))
+    (if (pairp r) 1 0)))
+
+;; Phase 7 local ping-pong partner: bounces tokens through runnext until 'stop arrives.
+(def- p7-pp-loop ((peer pid)) -> i64 (!actors)
+  (let ((m (recv)))
+    (if (eq m 'stop)
+      0
+      (progn
+        (send peer m)
+        (p7-pp-loop peer)))))
+
+;; Phase 7 untimed parked target woken remotely via the lock-free MPSC inbox while timer+runnext stay busy.
+(def- p7-inbox-target ((parent pid)) -> i64 (!actors)
+  (send parent 'ready)
+  (let ((m (recv)))
+    (send parent (cons 'woke m))
+    m))
+
+;; Phase 7 remote sender: sleeps briefly to let target park on its home worker, then pushes a remote wake.
+(def- p7-remote-waker ((target pid) (tok i64)) -> i64 (!actors)
+  (recv-timeout 3)
+  (send target tok)
+  tok)
+
+;; Tail loop for Phase 7: keep local runnext saturated with untimed ping-pong until the remotely woken target replies.
+(def- p7-pp-wait ((pp-b pid) (hops i64) (t0 i64)) -> i64 (!actors !io)
+  (let ((v (recv)))
+    (if (and (pairp v) (eq (car v) 'woke))
+      (cdr v)
+      (progn
+        (assert-true (< (- (sys-time-ns) t0) 5000000000)
+                     "p7 MPSC inbox starved past 5s under armed timer + runnext saturation")
+        (send pp-b (fx+ v 1))
+        (p7-pp-wait pp-b (fx+ hops 1) t0)))))
+
+;; Phase 7 driver: exercises MPSC inbox fairness under armed timer + runnext saturation (H1 regression).
+(def- p7-driver ((parent pid)) -> i64 (!actors !io)
+  (let* ((me (self))
+         (tm (spawn p7-timer-holder (list me)))
+         (tgt (spawn p7-inbox-target (list me)))
+         (_r1 (recv-timeout 5000))
+         (_r2 (recv-timeout 5000))
+         (pp-b (spawn p7-pp-loop (list me))))
+    (assert-true (and (pairp _r1) (pairp _r2)) "p7 setup actors failed to report ready")
+    ;; Hand tgt back to native main so native main spawns the waker round-robin onto a different worker.
+    (send parent (cons 'p7-tgt tgt))
+    (send pp-b 1)
+    (let ((woke (p7-pp-wait pp-b 0 (sys-time-ns))))
+      (assert-true (fx= woke 777) "p7 inbox target reply mismatch")
+      (send pp-b 'stop)
+      (send tm 'stop)
+      (send parent (cons 'p7-ok woke))
+      woke)))
+
+;; Phase 7b parked target: report ready, then reply to the first message with (p7b-woke . m).
+(def- p7b-target ((parent pid)) -> i64 (!actors)
+  (send parent 'p7b-ready)
+  (let ((m (recv)))
+    (send parent (cons 'p7b-woke m))
+    m))
+
+;; Phase 7b timer-free ping-pong partner: bounce (peer . n) through runnext until 'stop arrives.
+(def- p7b-pp () -> i64 (!actors)
+  (let ((m (recv)))
+    (if (eq m 'stop)
+      0
+      (progn
+        (send (car m) (cons (self) (fx+ (cdr m) 1)))
+        (p7b-pp)))))
+
+;; Selectively receive tag or (tag . v), leaving other messages queued; returns tag or v, or nil after ms.
+(def- p7b-await ((tag symbol) (ms i64)) -> any (!actors)
+  (recv-match
+    (msg :when (eq msg tag) msg)
+    ((cons t2 v) :when (eq t2 tag) v)
+    ((:after ms) nil)))
+
+;; Phase 7b (native main): with two timer-free ping-pong pairs saturating runnext, native main's send to an
+;; untimed parked target always takes the remote MPSC inbox path; at W=1 only the tk&15==8 inbox slot drains it.
+(def- p7b-run () -> i64 (!actors !io)
+  (let* ((me (self))
+         (tg (spawn p7b-target (list me)))
+         (_r (assert-true (eq (p7b-await 'p7b-ready 5000) 'p7b-ready) "p7b target ready"))
+         (a1 (spawn p7b-pp nil))
+         (b1 (spawn p7b-pp nil))
+         (a2 (spawn p7b-pp nil))
+         (b2 (spawn p7b-pp nil)))
+    (send a1 (cons b1 0))
+    (send a2 (cons b2 0))
+    (recv-timeout 5)
+    (send tg 777)
+    (let ((v (p7b-await 'p7b-woke 5000)))
+      (send a1 'stop) (send b1 'stop) (send a2 'stop) (send b2 'stop)
+      (assert-true (and (not (null v)) (fx= v 777)) "p7b MPSC inbox starved behind timer-free runnext saturation")
+      v)))
+
+;; Entry point: execute all Split Chase-Lev, peer-offload, MPSC inbox fairness, and wake-latency phases.
 (def run-t72 () -> i64 (!actors !io !fs-ro)
   (verify-seen-live)
   (let* ((races (env-i64 "T72_RACES" 400))
@@ -537,15 +637,27 @@
                           (assert-true (pairp r6) "p6 wake-latency driver timed out")
                           (let ((p6-res (cdr r6))
                                 (p7-res (run-p7 workers burn-reps)))
-                            (print (cat "PASS t72_acr_chaselev_steal_stress: races=" (str races)
-                                        " p1_actors=" (str p1-tot) " ovf_n=" (str ovf-n)
-                                        " ovf_sum=" (str p2-sum) " park_rounds=" (str park-r)
-                                        " park_sum=" (str p3-sum) " kill_downs=" (str p4-downs)
-                                        " p5_t1_t4_t8_ms=" (str (nth 0 p5-ms)) "/" (str (nth 1 p5-ms))
-                                        "/" (str (nth 2 p5-ms))
-                                        " p6_wake_burn_ms=" (str (car p6-res)) "/" (str (cdr p6-res))
-                                        " p7_off_sp_del=" (str (nth 0 p7-res)) "/" (str (nth 1 p7-res))
-                                        "/" (str (nth 2 p7-res))))
-                            0))))))))))))))
+                            (spawn p7-driver (list me))
+                            (let ((r7t (recv-timeout 15000)))
+                              (assert-true (and (pairp r7t) (pairp (cdr r7t)) (eq (car (cdr r7t)) 'p7-tgt))
+                                           "p7 failed to send inbox target")
+                              ;; Native main round-robins spawns across workers, placing waker on a remote worker.
+                              (spawn p7-remote-waker (list (cdr (cdr r7t)) 777))
+                              (let ((r7 (recv-timeout 15000)))
+                                (assert-true (and (pairp r7) (pairp (cdr r7)) (eq (car (cdr r7)) 'p7-ok)
+                                                  (fx= (cdr (cdr r7)) 777))
+                                             "p7 MPSC inbox fairness driver timed out")
+                                (p7b-run)
+                                (print (cat "PASS t72_acr_chaselev_steal_stress: races=" (str races)
+                                            " p1_actors=" (str p1-tot) " ovf_n=" (str ovf-n)
+                                            " ovf_sum=" (str p2-sum) " park_rounds=" (str park-r)
+                                            " park_sum=" (str p3-sum) " kill_downs=" (str p4-downs)
+                                            " p5_t1_t4_t8_ms=" (str (nth 0 p5-ms)) "/" (str (nth 1 p5-ms))
+                                            "/" (str (nth 2 p5-ms))
+                                            " p6_wake_burn_ms=" (str (car p6-res)) "/" (str (cdr p6-res))
+                                            " p7_off_sp_del=" (str (nth 0 p7-res)) "/" (str (nth 1 p7-res))
+                                            "/" (str (nth 2 p7-res))
+                                            " p7_inbox=" (str (cdr (cdr r7)))))
+                                0))))))))))))))))
 
 (run-t72)

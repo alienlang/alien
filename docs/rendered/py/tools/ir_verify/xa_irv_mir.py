@@ -3283,7 +3283,7 @@ def xav_amir_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int,
         dst = xav_i1(ins)
         base = xav_i2(ins)
         disp = xav_i3(ins)
-        if ((not al_num_eq((amask & xav_bitm(base)), 0)) and (not al_num_eq((disp & 7), 0))):
+        if ((not al_num_eq((amask & xav_bitm(base)), 0)) and numberp(disp) and (disp >= 1) and (disp <= 6)):
             return (xav_vk_set(vk, dst, 1), rslots, xav_nfx_set(nfx, dst))
         elif (al_num_eq(disp, -8) and
             (not (prev_ins is None)) and
@@ -3408,6 +3408,27 @@ def xav_amir_update_vkind_b(ins: list[Any], prev_ins, prev_vk: int, prev_aux: in
                 ), nfx)
         else:
             return (vk, rslots, nfx)
+    elif al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64):
+        r = xav_i1(ins)
+        if (al_truthy(xav_amir_adr_reg_p(0, amask, aux, fpm, cd)) or
+            al_truthy(xav_amir_adr_reg_p(r, amask, aux, fpm, cd))):
+            return (xav_vk_set(xav_vk_set(vk, 0, 2), 2, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
+        else:
+            return xav_update_vkind(
+                ins,
+                prev_ins,
+                prev_vk,
+                prev_nfx,
+                rsp,
+                framed,
+                nslots,
+                vk,
+                rslots,
+                None,
+                nfx,
+                code_lbls,
+                fpm
+            )
     else:
         return xav_update_vkind(
             ins,

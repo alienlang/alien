@@ -4251,7 +4251,7 @@ function xavAmirUpdateVkind(ins, prevIns, prevVk, prevAux, prevNfx, rsp, framed,
       const dst = xavI1(ins);
       const base = xavI2(ins);
       const disp = xavI3(ins);
-      if (((!((amask & xavBitm(base)) === 0n)) && (!((disp & 7n) === 0n)))) {
+      if (((!((amask & xavBitm(base)) === 0n)) && numberp(disp) && (disp >= 1n) && (disp <= 6n))) {
         return [xavVkSet(vk, dst, 1n), rslots, xavNfxSet(nfx, dst)];
       } else if (((disp === -8n) &&
         (!(prevIns === null)) &&
@@ -4442,6 +4442,31 @@ function xavAmirUpdateVkindB(ins, prevIns, prevVk, prevAux, prevNfx, rsp, framed
         }
       } else {
         return [vk, rslots, nfx];
+      }
+    }
+    case 63n:
+    case 64n:
+    {
+      const r = xavI1(ins);
+      if ((al_truthy(xavAmirAdrRegP(0n, amask, aux, fpm, cd)) ||
+        al_truthy(xavAmirAdrRegP(r, amask, aux, fpm, cd)))) {
+        return [xavVkSet(xavVkSet(vk, 0n, 2n), 2n, 2n), rslots, xavNfxClr(xavNfxClr(nfx, 0n), 2n)];
+      } else {
+        return xavUpdateVkind(
+          ins,
+          prevIns,
+          prevVk,
+          prevNfx,
+          rsp,
+          framed,
+          nslots,
+          vk,
+          rslots,
+          null,
+          nfx,
+          codeLbls,
+          fpm
+        );
       }
     }
     default:

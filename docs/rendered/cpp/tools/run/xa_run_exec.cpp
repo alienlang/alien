@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 72 fns, 0 structs | 57 effectful]
+// [Alien pure view (cpp) | 73 fns, 0 structs | 58 effectful]
 // effects: sys-exec=28
 
 #include <any>
@@ -1259,9 +1259,31 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Return `(cons canon-path lstat-tuple)` avoiding redundant ancestor `xar-realpath` walks when `p` is already clean & non-symlink.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xar_fast_canon_reg(std::string p) {
+  const auto st0 = al_if(al_truthy(xar_abs_clean_p(p)), [&]() { return sys_lstat(p); }, [&]() { return nullptr; });
+  if (al_truthy(xar_reg_stat_p(st0))) {
+    return al_cons(p, st0);
+  } else {
+    const auto rp = xar_realpath(p);
+    if (al_is_null(rp)) {
+      return nullptr;
+    } else {
+      const auto st = sys_lstat(rp);
+      if (al_truthy(xar_reg_stat_p(st))) {
+        return al_cons(rp, st);
+      } else {
+        return nullptr;
+      }
+    }
+  }
+}
+
 /// Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate.
 // effects: (!fs-ro !exec !try)
-[[nodiscard]] XarTagresult xar_verify_fast_warm_entry(std::string canon_dir, AlVal st_dir0, std::string sent, AlVal st_sent, std::string rp_comp, AlVal st_c1, std::string rp_cli, AlVal st_c2, std::string cand_key, XarOpts opts, std::string body_blob, std::string uid_str) {
+[[nodiscard]] XarTagresult xar_verify_fast_warm_entry(std::string canon_dir, AlVal st_dir0, std::string sent, AlVal st_sent, std::string rp_comp, AlVal st_c1, std::string rp_cli, AlVal st_c2, std::string cand_key, XarOpts opts, std::string body_sha, std::string uid_str) {
   const auto entry = xar_path_join(canon_dir, al_cat("script-", cand_key));
   const auto sidecar = al_cat(entry, ".sha256");
   const auto st_bin = sys_lstat(entry);
@@ -1292,7 +1314,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         return al_cons(al_sym("miss"), nullptr);
       } else {
         const auto tool_fp = al_cat(rp_comp, ":", al_at_c<3>(r_comp), "\n", rp_cli, ":", al_at_c<3>(r_cli));
-        const auto real_key = xar_compute_cache_key_blob(opts, tool_fp, body_blob);
+        const auto real_key = xar_compute_cache_key_sha(opts, tool_fp, body_sha);
         if (!(al_equal(real_key, cand_key))) {
           return al_cons(al_sym("miss"), nullptr);
         } else {
@@ -1343,46 +1365,48 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         ((al_nth(int64_t{2}, st_dir0) & int64_t{4095}) == int64_t{448}))) {
         return al_cons(al_sym("miss"), nullptr);
       } else {
-        const auto canon_dir = xar_realpath(clean);
+        const auto canon_dir = al_if(al_truthy(xar_abs_clean_p(clean)), [&]() { return clean; }, [&]() { return xar_realpath(clean); });
         if (al_is_null(canon_dir) || (!(al_truthy(xar_posix_dac_mount_p(mnts, canon_dir))))) {
           return al_cons(al_sym("miss"), nullptr);
         } else {
           const auto sent = xar_path_join(canon_dir, ".alien-run-v2-owner");
           const auto st_sent = sys_lstat(sent);
-          const auto rp_comp = xar_realpath(compiler);
-          const auto rp_cli = xar_realpath(cli);
-          if ((!(al_truthy(xar_reg_stat_p(st_sent)) &&
-              ((al_nth(int64_t{2}, st_sent) & int64_t{4095}) == int64_t{384}))) ||
-            al_is_null(rp_comp) ||
-            al_is_null(rp_cli)) {
+          const auto c1 = [&]() -> AlVal {
+            if (al_truthy(xar_reg_stat_p(st_sent)) &&
+              ((al_nth(int64_t{2}, st_sent) & int64_t{4095}) == int64_t{384})) {
+              return xar_fast_canon_reg(compiler);
+            } else {
+              return nullptr;
+            }
+          }();
+          const auto c2 = al_if((!al_is_null(c1)), [&]() { return xar_fast_canon_reg(cli); }, [&]() { return nullptr; });
+          if (al_is_null(c2)) {
             return al_cons(al_sym("miss"), nullptr);
           } else {
-            const auto st_c1 = sys_lstat(rp_comp);
-            const auto st_c2 = sys_lstat(rp_cli);
-            if ((!al_truthy(xar_reg_stat_p(st_c1))) || (!al_truthy(xar_reg_stat_p(st_c2)))) {
+            const auto rp_comp = al_head(c1);
+            const auto st_c1 = al_tail(c1);
+            const auto rp_cli = al_head(c2);
+            const auto st_c2 = al_tail(c2);
+            const auto body_sha = xar_build_key_body_sha(src, mods);
+            const auto hkey = xar_compute_hint_key_sha(opts, rp_comp, st_c1, rp_cli, st_c2, body_sha);
+            const auto cand_key = xar_read_valid_hint_key(canon_dir, hkey);
+            if (al_is_null(cand_key)) {
               return al_cons(al_sym("miss"), nullptr);
             } else {
-              const auto body_blob = xar_build_key_body_blob(src, mods);
-              const auto hkey = xar_compute_hint_key_blob(opts, rp_comp, st_c1, rp_cli, st_c2, body_blob);
-              const auto cand_key = xar_read_valid_hint_key(canon_dir, hkey);
-              if (al_is_null(cand_key)) {
-                return al_cons(al_sym("miss"), nullptr);
-              } else {
-                return xar_verify_fast_warm_entry(
-                  canon_dir,
-                  st_dir0,
-                  sent,
-                  st_sent,
-                  rp_comp,
-                  st_c1,
-                  rp_cli,
-                  st_c2,
-                  cand_key,
-                  opts,
-                  body_blob,
-                  uid_str
-                );
-              }
+              return xar_verify_fast_warm_entry(
+                canon_dir,
+                st_dir0,
+                sent,
+                st_sent,
+                rp_comp,
+                st_c1,
+                rp_cli,
+                st_c2,
+                cand_key,
+                opts,
+                body_sha,
+                uid_str
+              );
             }
           }
         }

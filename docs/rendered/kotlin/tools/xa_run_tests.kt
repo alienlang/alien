@@ -4006,6 +4006,18 @@ private fun xrtWave1CoreTailJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
         ),
         xrtMkJob(
             "temp-cmd",
+            "cache-conc-elf-parity",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "ccelf",
+                xrtAlnScript(repo, "tests/multi_target/cache_concurrency_elf_parity_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "p9-a64-lib-simd-ffi",
             "",
             listOf(

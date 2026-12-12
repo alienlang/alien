@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 107 fns, 0 structs | 47 effectful]
+// [Alien pure view (rust) | 135 fns, 0 structs | 49 effectful]
 // effects: sys-exec=7
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -16,6 +16,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -869,64 +870,652 @@ pub fn xal_format_sexp_lines(xs: Val, acc: Val) -> String {
     }
 }
 
-/// Load and merge all cached `.xpu` slices; returns `(values status pre-txt err)` where status is `'priv-only`, `'empty`, `'ok`, or `'full`.
-/// Falls back to `'full` whenever any unit's exported macro references a symbol publicly defined by any manifest unit.
+/// Load and merge all cached `.xpu` slices; returns `(values status pre-txt err upres-info)` where `upres-info` is
+/// `#(upres-list types-list mods-list)` when `status` is `'full`, else nil.
+// local
 // !caps: (!fs-ro !try)
-pub fn xal_upre_load_merge(entries: Val, secret: Val, tmap: Val, mseen: Val, mods_rev: Val, macseen: Val, items_rev: Val, pub_set: Val, ext_set: Val, has_exp: Val, need_full: Val) -> Val {
+fn xal_upre_load_merge_ex(entries: Val, secret: Val, tmap: Val, mseen: Val, mods_rev: Val, macseen: Val, items_rev: Val, pub_set: Val, ext_set: Val, has_exp: Val, need_full: Val, upres_rev: Val) -> Val {
     if entries.is_none() {
         let types_list = if (tmap.len() == 0) {
             None
         } else {
             xal_upre_types_list(xal_sort_str_list(map_keys(tmap)), tmap, None)
         };
+        let mods_list = reverse(mods_rev);
         let hit_pub = xal_upre_refs_hit_pub_p(map_keys(ext_set), pub_set);
         if (al_truthy(&(need_full)) || al_truthy(&(hit_pub))) {
-            (sym("full"), "", None)
+            (sym("full"), "", None, vec![reverse(upres_rev), types_list, mods_list])
         } else if (!al_truthy(&(has_exp))) {
-            let i1 = (if mods_rev.is_none() { None } else { vec![vec![sym("xao-pre-mods"), reverse(mods_rev)]] });
+            let i1 = (if mods_list.is_none() { None } else { vec![vec![sym("xao-pre-mods"), mods_list]] });
             let i2 = (if types_list.is_none() { i1 } else { cons(vec![sym("xao-pre-types"), types_list], i1) });
             if i2.is_none() {
-                (sym("empty"), "", None)
+                (sym("empty"), "", None, None)
             } else {
-                (sym("priv-only"), xal_format_sexp_lines(i2, None), None)
+                (sym("priv-only"), xal_format_sexp_lines(i2, None), None, None)
             }
         } else {
             let i0 = reverse(items_rev);
-            let i1 = (if mods_rev.is_none() { i0 } else { cons(vec![sym("xao-pre-mods"), reverse(mods_rev)], i0) });
+            let i1 = (if mods_list.is_none() { i0 } else { cons(vec![sym("xao-pre-mods"), mods_list], i0) });
             let i2 = (if types_list.is_none() { i1 } else { cons(vec![sym("xao-pre-types"), types_list], i1) });
-            (sym("ok"), xal_format_sexp_lines(i2, None), None)
+            (sym("ok"), xal_format_sexp_lines(i2, None), None, None)
         }
     } else {
         let ent = head(entries);
         let txt = (if al_eq(head(ent), sym("hit")) { tail(ent) } else { xal_read_authentic(secret, tail(ent)) });
         if txt.is_none() {
-            (sym("full"), "", concat("Cannot read cached prelude slice: ", (if al_eq(head(ent), sym("hit")) { "<hit>" } else { tail(ent) })))
+            (sym("full"), "", concat("Cannot read cached prelude slice: ", (if al_eq(head(ent), sym("hit")) { "<hit>" } else { tail(ent) })), None)
         } else {
             let f = xal_parse_upre(txt);
             if f.is_none() {
-                (sym("full"), "", "Malformed cached prelude slice")
+                (sym("full"), "", "Malformed cached prelude slice", None)
             } else {
                 let tmap2 = xal_upre_merge_types(nth(1, f), tmap);
                 let (mseen2, mods2, merr) = xal_upre_merge_mods(nth(2, f), mseen, mods_rev);
                 if al_truthy(&(merr)) {
-                    (sym("full"), "", merr)
+                    (sym("full"), "", merr, None)
                 } else {
                     let (macseen2, items2, dup_p) = xal_upre_merge_items(nth(4, f), macseen, items_rev, None);
                     let pub2 = xal_upre_put_mod_pubs(nth(2, f), xal_upre_put_strs(nth(6, f), pub_set));
                     let ext2 = xal_upre_put_strs(nth(7, f), ext_set);
-                    xal_upre_load_merge(tail(entries), secret, tmap2, mseen2, mods2, macseen2, items2, pub2, ext2, (if al_truthy(&(has_exp)) { has_exp } else { (!(nth(3, f)).is_none()) }), if al_truthy(&(need_full)) {
+                    xal_upre_load_merge_ex(tail(entries), secret, tmap2, mseen2, mods2, macseen2, items2, pub2, ext2, (if al_truthy(&(has_exp)) { has_exp } else { (!(nth(3, f)).is_none()) }), if al_truthy(&(need_full)) {
                         need_full
                     } else {
                         (if (!(nth(5, f)).is_none()) { true } else { dup_p })
-                    })
+                    }, cons(f, upres_rev))
                 }
             }
         }
     }
 }
 
+/// Load and merge all cached `.xpu` slices; returns `(values status pre-txt err)` where status is `'priv-only`, `'empty`, `'ok`, or `'full`.
+/// Falls back to `'full` whenever any unit's exported macro references a symbol publicly defined by any manifest unit.
+// !caps: (!fs-ro !try)
+pub fn xal_upre_load_merge(entries: Val, secret: Val, tmap: Val, mseen: Val, mods_rev: Val, macseen: Val, items_rev: Val, pub_set: Val, ext_set: Val, has_exp: Val, need_full: Val) -> Val {
+    let (st, pt, err, _info) = xal_upre_load_merge_ex(entries, secret, tmap, mseen, mods_rev, macseen, items_rev, pub_set, ext_set, has_exp, need_full, None);
+    (st, pt, err)
+}
+
+/// Insert a lowercased token (plus `@t:` and slash-split components for `mod/sym`) into `tok-set`.
+// local
+fn xal_pre_add_tok(tok: String, tok_set: XalStrset) -> XalStrset {
+    let low = string_downcase(tok);
+    let s1 = map_put(map_put(tok_set, low, true), concat("@t:", low), true);
+    let sl = string_find(low, "/", 0);
+    if ((sl > 0) && (al_wrap((sl + 1)) < low.len())) {
+        let mod_ = (&low[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        let mem = (&low[al_wrap((sl + 1))..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        map_put(map_put(map_put(s1, mod_, true), mem, true), concat("@t:", mem), true)
+    } else {
+        s1
+    }
+}
+
+/// Linearly scan all symbol tokens in Alien source `s` (skipping comments and string literals) into `tok-set`.
+// local
+fn xal_pre_scan_toks(s: String, i: i64, n: i64, tok_set: XalStrset) -> XalStrset {
+    if (i >= n) {
+        tok_set
+    } else {
+        let c = al_at(s, i);
+        if al_truthy(&(xal_is_lisp_ws(c))) {
+            xal_pre_scan_toks(s, bytes_skip_ws(s, i), n, tok_set)
+        } else if (c == 59) {
+            let nl = bytes_find_byte(s, al_wrap((i + 1)), 10);
+            if (nl < 0) {
+                tok_set
+            } else {
+                xal_pre_scan_toks(s, al_wrap((nl + 1)), n, tok_set)
+            }
+        } else if (c == 34) {
+            xal_pre_scan_toks(s, xal_skip_lisp_str(s, al_wrap((i + 1)), n), n, tok_set)
+        } else if (c == 124) {
+            let e = xal_skip_bar_sym(s, al_wrap((i + 1)), n);
+            let raw = (&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let nm = xal_bar_name(raw);
+            xal_pre_scan_toks(s, e, n, (if (nm.len() > 0) { xal_pre_add_tok(nm, tok_set) } else { tok_set }))
+        } else if ((c == 44) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 64)) {
+            xal_pre_scan_toks(s, al_wrap((i + 2)), n, tok_set)
+        } else if al_truthy(&(xal_is_lisp_delim(c))) {
+            xal_pre_scan_toks(s, al_wrap((i + 1)), n, tok_set)
+        } else {
+            let (e, has_up) = xal_scan_lisp_atom(s, i, n, None);
+            let tok = (&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            xal_pre_scan_toks(s, e, n, if (tok.len() > 0) {
+                xal_pre_add_tok((if al_truthy(&(has_up)) { string_downcase(tok) } else { tok }), tok_set)
+            } else {
+                tok_set
+            })
+        }
+    }
+}
+
+/// Return true if any symbol in AST worklist `stk` equals `target` (case-insensitively).
+// local
+fn xal_pre_ast_has_sym_p(stk: Vec<Val>, target: String) -> bool {
+    if stk.is_none() {
+        None
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if (symbolp(x) && (!x.is_none()) && (string_downcase(x.to_string()) == target)) {
+            true
+        } else if pairp(x) {
+            xal_pre_ast_has_sym_p(cons(head(x), cons(tail(x), rem)), target)
+        } else if vecp(x) {
+            xal_pre_ast_has_sym_p(xal_pre_push_vec(x, 0, x.len(), rem), target)
+        } else {
+            xal_pre_ast_has_sym_p(rem, target)
+        }
+    }
+}
+
+/// Push vector elements onto an iterative AST worklist.
+// local
+fn xal_pre_push_vec(v: Vec<Val>, i: i64, n: i64, stk: Vec<Val>) -> Vec<Val> {
+    if (i >= n) {
+        stk
+    } else {
+        xal_pre_push_vec(v, al_wrap((i + 1)), n, cons(al_at(v, i), stk))
+    }
+}
+
+/// Collect exported names of a `(module ...)` body from its `(export ...)` clauses (`'*` sentinel if wildcard).
+// local
+fn xal_pre_mod_exp_set(body: Val, acc: Val) -> Val {
+    if (!pairp(body)) {
+        acc
+    } else {
+        let f = head(body);
+        if (pairp(f) && symbolp(head(f)) && (string_downcase(head(f).to_string()) == "export")) {
+            let syms = tail(f);
+            if (pairp(syms) && symbolp(head(syms)) && (head(syms).to_string() == "*")) {
+                sym("star")
+            } else {
+                xal_pre_mod_exp_set(tail(body), xal_pre_put_syms(syms, acc))
+            }
+        } else {
+            xal_pre_mod_exp_set(tail(body), acc)
+        }
+    }
+}
+
+/// Insert lowercased symbols from `syms` into `acc`.
+// local
+fn xal_pre_put_syms(syms: Val, acc: Val) -> Val {
+    if (!pairp(syms)) {
+        acc
+    } else {
+        let s = head(syms);
+        xal_pre_put_syms(tail(syms), if (symbolp(s) && (!s.is_none())) {
+            map_put(acc, string_downcase(s.to_string()), true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Push elements of proper or dotted list `xs` onto AST worklist `stk` without treating list tails as call heads.
+// local
+fn xal_pre_push_list(xs: Val, stk: Vec<Val>) -> Vec<Val> {
+    if xs.is_none() {
+        stk
+    } else if pairp(xs) {
+        xal_pre_push_list(tail(xs), cons(head(xs), stk))
+    } else {
+        cons(xs, stk)
+    }
+}
+
+/// Return true if AST worklist `stk` calls `sym`/`string-to-symbol` (or passes either to `apply`/`funcall`),
+/// ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
+// local
+fn xal_pre_ast_calls_sym_p(stk: Vec<Val>) -> bool {
+    if stk.is_none() {
+        None
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if pairp(x) {
+            let hd = head(x);
+            if (symbolp(hd) && (!hd.is_none())) {
+                let hn = string_downcase(hd.to_string());
+                if ((hn == "sym") || (hn == "string-to-symbol")) {
+                    true
+                } else if ((hn == "funcall") || (hn == "apply")) {
+                    if (pairp(tail(x)) &&
+                        symbolp(head(tail(x))) &&
+                        (!head(tail(x)).is_none()) &&
+                        al_truthy(&({
+                            let fn_ = string_downcase(head(tail(x)).to_string());
+                            ((fn_ == "sym") || (fn_ == "string-to-symbol"))
+                        }))) {
+                        true
+                    } else {
+                        xal_pre_ast_calls_sym_p(xal_pre_push_list(tail(x), rem))
+                    }
+                } else {
+                    xal_pre_ast_calls_sym_p(xal_pre_push_list(tail(x), rem))
+                }
+            } else {
+                xal_pre_ast_calls_sym_p(cons(hd, xal_pre_push_list(tail(x), rem)))
+            }
+        } else if vecp(x) {
+            xal_pre_ast_calls_sym_p(xal_pre_push_vec(x, 0, x.len(), rem))
+        } else {
+            xal_pre_ast_calls_sym_p(rem)
+        }
+    }
+}
+
+/// Verify a macro-bearing unit has no macro-generating `defmacro` and no private macro paired with dynamic `(sym ...)`/`(intern ...)`.
+// local
+fn xal_pre_forms_safe_p(forms: Val, exp_set: Val, in_mod: bool, has_priv: bool, has_sym: bool) -> (bool, (bool, bool)) {
+    if (!pairp(forms)) {
+        cons((!(al_truthy(&(has_priv)) && al_truthy(&(has_sym)))), cons(has_priv, has_sym))
+    } else {
+        let f = head(forms);
+        if (!(pairp(f) && symbolp(head(f)))) {
+            xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, has_priv, (if al_truthy(&(has_sym)) { has_sym } else { xal_pre_ast_calls_sym_p(vec![f]) }))
+        } else {
+            let hn = string_downcase(head(f).to_string());
+            if ((hn == "module") && pairp(tail(f))) {
+                let es = xal_pre_mod_exp_set(tail(tail(f)), HashMap::new());
+                let sub = xal_pre_forms_safe_p(tail(tail(f)), es, true, None, None);
+                if (!al_truthy(&(head(sub)))) {
+                    cons(None, cons(true, true))
+                } else {
+                    xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, has_priv, has_sym)
+                }
+            } else if (hn == "defmacro") {
+                let body = (if (pairp(tail(f)) && pairp(tail(tail(f)))) { tail(tail(tail(f))) } else { None });
+                let mn = if (pairp(tail(f)) && symbolp(head(tail(f))) && (!head(tail(f)).is_none())) {
+                    string_downcase(head(tail(f)).to_string())
+                } else {
+                    ""
+                };
+                let is_priv = if al_truthy(&(in_mod)) {
+                    ((!(al_eq(exp_set, sym("star")))) && (!exp_set.contains_key(mn)))
+                } else {
+                    None
+                };
+                if al_truthy(&(xal_pre_ast_has_sym_p(vec![body], "defmacro"))) {
+                    cons(None, cons(true, true))
+                } else {
+                    xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, (if al_truthy(&(has_priv)) { has_priv } else { is_priv }), (if al_truthy(&(has_sym)) { has_sym } else { xal_pre_ast_calls_sym_p(vec![body]) }))
+                }
+            } else {
+                xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, has_priv, (if al_truthy(&(has_sym)) { has_sym } else { xal_pre_ast_calls_sym_p(vec![f]) }))
+            }
+        }
+    }
+}
+
+/// True when unit source `src` is safe for filtered macro-prelude extraction.
+// local
+fn xal_unit_safe_for_filtered_pre_p(src: String) -> bool {
+    if (!al_truthy(&(xal_may_have_defmacro_p(src)))) {
+        true
+    } else {
+        let pr = try_parse_lisp(src);
+        if al_eq(al_at(pr, 0), sym("ok")) {
+            head(xal_pre_forms_safe_p(al_at(pr, 1), sym("star"), None, None, None))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when any `(name arity)` pair in `types` matches `tok-set`.
+// local
+fn xal_pre_types_hit_p(ts: Val, tok_set: XalStrset) -> bool {
+    if (!pairp(ts)) {
+        None
+    } else if (pairp(head(ts)) &&
+        stringp(head(head(ts))) &&
+        al_truthy(&({
+            let nm = string_downcase(head(head(ts)));
+            (tok_set.contains_key(nm) || tok_set.contains_key(concat("@t:", nm)))
+        }))) {
+        true
+    } else {
+        xal_pre_types_hit_p(tail(ts), tok_set)
+    }
+}
+
+/// True when any module name or exported member in `mods` matches `tok-set`.
+// local
+fn xal_pre_mods_hit_p(ms: Val, tok_set: XalStrset) -> bool {
+    if (!pairp(ms)) {
+        None
+    } else {
+        let e = head(ms);
+        let mnm = (if (pairp(e) && stringp(head(e))) { string_downcase(head(e)) } else { "" });
+        let exps = (if (pairp(e) && pairp(tail(e))) { head(tail(e)) } else { None });
+        if (((mnm.len() > 0) && tok_set.contains_key(mnm)) ||
+            al_truthy(&(xal_pre_mod_exps_hit_p(mnm, exps, tok_set)))) {
+            true
+        } else {
+            xal_pre_mods_hit_p(tail(ms), tok_set)
+        }
+    }
+}
+
+/// True when any exported symbol name in `exps` (bare or `mnm/exp`) hits `tok-set`.
+// local
+fn xal_pre_mod_exps_hit_p(mnm: String, exps: Val, tok_set: XalStrset) -> bool {
+    if (!pairp(exps)) {
+        None
+    } else if (stringp(head(exps)) &&
+        al_truthy(&({
+            let nm = string_downcase(head(exps));
+            (
+                tok_set.contains_key(nm) ||
+                (
+                    tok_set.contains_key(concat(mnm, "/", nm)) ||
+                    tok_set.contains_key(concat("@t:", mnm, "/", nm))
+                )
+            )
+        }))) {
+        true
+    } else {
+        xal_pre_mod_exps_hit_p(mnm, tail(exps), tok_set)
+    }
+}
+
+/// True when any public definition name in `pdefs` hits `tok-set`.
+// local
+fn xal_pre_pdefs_hit_p(pdefs: Val, tok_set: XalStrset) -> bool {
+    if (!pairp(pdefs)) {
+        None
+    } else if (stringp(head(pdefs)) && tok_set.contains_key(string_downcase(head(pdefs)))) {
+        true
+    } else {
+        xal_pre_pdefs_hit_p(tail(pdefs), tok_set)
+    }
+}
+
+/// True when cached `.xpu` record `u` exposes any type, module, or public definition referenced in `tok-set`.
+// local
+fn xal_upre_hits_toks_p(u: Val, tok_set: XalStrset) -> bool {
+    al_or(
+        xal_pre_types_hit_p(nth(1, u), tok_set),
+        || al_or(xal_pre_mods_hit_p(nth(2, u), tok_set), || xal_pre_pdefs_hit_p(nth(6, u), tok_set))
+    )
+}
+
+/// Build index map `idx -> (cons src upre)` and seed initial macro-active unit indices from verified `.xpu` slices.
+// local
+fn xal_pre_seed_active(srcs: XalStrlist, upres: Vec<Val>, idx: i64, umap: HashMap<i64, Val>, rset: HashMap<i64, bool>, wl: XalIntlist) -> Vec<Val> {
+    if (srcs.is_none() || upres.is_none()) {
+        vec![umap, rset, wl, idx]
+    } else {
+        let s = head(srcs);
+        let u = head(upres);
+        let act = (
+            (!(nth(3, u)).is_none()) ||
+            (pairp(nth(4, u)) || ((!(nth(5, u)).is_none()) || pairp(nth(7, u))))
+        );
+        let umap1 = map_put(umap, idx, cons(s, u));
+        let rset1 = (if al_truthy(&(act)) { map_put(rset, idx, true) } else { rset });
+        let wl1 = (if al_truthy(&(act)) { cons(idx, wl) } else { wl });
+        xal_pre_seed_active(tail(srcs), tail(upres), al_wrap((idx + 1)), umap1, rset1, wl1)
+    }
+}
+
+/// Add exact compiler-computed `ext-refs` from a `need-full = nil` `.xpu` slice into `tok-set`.
+// local
+fn xal_pre_add_ext_refs(refs: Val, tok_set: XalStrset) -> XalStrset {
+    if (!pairp(refs)) {
+        tok_set
+    } else {
+        xal_pre_add_ext_refs(tail(refs), (if stringp(head(refs)) { xal_pre_add_tok(head(refs), tok_set) } else { tok_set }))
+    }
+}
+
+/// Add every symbol occurring anywhere in AST worklist `stk` (including inside quotes, matching `xa-xao-reach-all-ext` line 996) into `tok-set`.
+// local
+fn xal_pre_add_ast_syms(stk: Vec<Val>, tok_set: XalStrset) -> XalStrset {
+    if stk.is_none() {
+        tok_set
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if (symbolp(x) && (!x.is_none())) {
+            xal_pre_add_ast_syms(rem, xal_pre_add_tok(x.to_string(), tok_set))
+        } else if pairp(x) {
+            xal_pre_add_ast_syms(cons(head(x), cons(tail(x), rem)), tok_set)
+        } else if vecp(x) {
+            xal_pre_add_ast_syms(xal_pre_push_vec(x, 0, x.len(), rem), tok_set)
+        } else {
+            xal_pre_add_ast_syms(rem, tok_set)
+        }
+    }
+}
+
+/// Collect imported module names and all symbols inside every `(defmacro ...)` body (for cross-unit macro chains) into `tok-set`.
+// local
+fn xal_pre_add_form_imps_macs(forms: Val, tok_set: XalStrset) -> XalStrset {
+    if (!pairp(forms)) {
+        tok_set
+    } else {
+        let f = head(forms);
+        if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if ((hn == "import") && symbolp(head(tail(f))) && (!head(tail(f)).is_none())) {
+                xal_pre_add_form_imps_macs(tail(forms), map_put(tok_set, string_downcase(head(tail(f)).to_string()), true))
+            } else if (hn == "module") {
+                xal_pre_add_form_imps_macs(tail(forms), xal_pre_add_form_imps_macs(tail(tail(f)), tok_set))
+            } else if ((hn == "defmacro") && pairp(tail(tail(f)))) {
+                xal_pre_add_form_imps_macs(tail(forms), xal_pre_add_ast_syms(vec![tail(tail(tail(f)))], tok_set))
+            } else {
+                xal_pre_add_form_imps_macs(tail(forms), tok_set)
+            }
+        } else {
+            xal_pre_add_form_imps_macs(tail(forms), tok_set)
+        }
+    }
+}
+
+/// Collect `(import <mod> ...)` names and `defmacro` body symbols of `s` into `tok-set`.
+// local
+fn xal_pre_add_src_imps(s: String, tok_set: XalStrset) -> XalStrset {
+    let pr = try_parse_lisp(s);
+    if al_eq(al_at(pr, 0), sym("ok")) {
+        xal_pre_add_form_imps_macs(al_at(pr, 1), tok_set)
+    } else {
+        tok_set
+    }
+}
+
+/// Scan tokens of every unit index in `wl` into `tok-set` and check safety of each macro-bearing unit.
+/// Units with a complete `.xpu` slice (`need-full = nil`) contribute their exact compiler-computed `ext-refs`
+/// plus their imported module names instead of blindly scanning quoted datums (e.g. HTML5 tag lists containing `'main`).
+// local
+fn xal_pre_scan_wl(wl: XalIntlist, umap: HashMap<i64, Val>, tok_set: XalStrset, seed_p: bool) -> (bool, XalStrset) {
+    if wl.is_none() {
+        cons(true, tok_set)
+    } else {
+        let ent = umap.get(head(wl));
+        let s = head(ent);
+        let u = tail(ent);
+        if (!al_truthy(&(xal_unit_safe_for_filtered_pre_p(s)))) {
+            cons(None, tok_set)
+        } else {
+            let ts1 = if (al_truthy(&(seed_p)) && (nth(5, u)).is_none()) {
+                xal_pre_add_src_imps(s, xal_pre_add_ext_refs(nth(7, u), tok_set))
+            } else {
+                xal_pre_scan_toks(s, xal_skip_shebang(s, s.len()), s.len(), tok_set)
+            };
+            xal_pre_scan_wl(tail(wl), umap, ts1, seed_p)
+        }
+    }
+}
+
+/// Pull any non-`rset` unit `i..n-1` whose `.xpu` intersects `tok-set` into `rset` and `new-wl`.
+// local
+fn xal_pre_pull_deps(i: i64, n: i64, umap: HashMap<i64, Val>, tok_set: XalStrset, rset: HashMap<i64, bool>, new_wl: XalIntlist) -> (HashMap<i64, bool>, XalIntlist) {
+    if (i >= n) {
+        cons(rset, new_wl)
+    } else if rset.contains_key(i) {
+        xal_pre_pull_deps(al_wrap((i + 1)), n, umap, tok_set, rset, new_wl)
+    } else {
+        let u = tail(umap.get(i));
+        if al_truthy(&(xal_upre_hits_toks_p(u, tok_set))) {
+            xal_pre_pull_deps(al_wrap((i + 1)), n, umap, tok_set, map_put(rset, i, true), cons(i, new_wl))
+        } else {
+            xal_pre_pull_deps(al_wrap((i + 1)), n, umap, tok_set, rset, new_wl)
+        }
+    }
+}
+
+/// Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator is present.
+// local
+fn xal_pre_closure_loop(wl: XalIntlist, n: i64, umap: HashMap<i64, Val>, tok_set: XalStrset, rset: HashMap<i64, bool>, seed_p: bool) -> Val {
+    if wl.is_none() {
+        if (rset.len() < n) {
+            rset
+        } else {
+            None
+        }
+    } else {
+        let sc = xal_pre_scan_wl(wl, umap, tok_set, seed_p);
+        if (!al_truthy(&(head(sc)))) {
+            None
+        } else {
+            let pr = xal_pre_pull_deps(0, n, umap, tail(sc), rset, None);
+            xal_pre_closure_loop(tail(pr), n, umap, tail(sc), head(pr), None)
+        }
+    }
+}
+
+/// Skip one balanced S-expression starting at `(` at index `i`, returning index after matching `)` or -1.
+// local
+fn xal_pre_skip_balanced(s: String, i: i64, n: i64, depth: i64) -> i64 {
+    if (i >= n) {
+        -1
+    } else {
+        let c = al_at(s, i);
+        if al_truthy(&(xal_is_lisp_ws(c))) {
+            xal_pre_skip_balanced(s, bytes_skip_ws(s, i), n, depth)
+        } else if (c == 59) {
+            let nl = bytes_find_byte(s, al_wrap((i + 1)), 10);
+            if (nl < 0) {
+                -1
+            } else {
+                xal_pre_skip_balanced(s, al_wrap((nl + 1)), n, depth)
+            }
+        } else if (c == 34) {
+            xal_pre_skip_balanced(s, xal_skip_lisp_str(s, al_wrap((i + 1)), n), n, depth)
+        } else if (c == 124) {
+            xal_pre_skip_balanced(s, xal_skip_bar_sym(s, al_wrap((i + 1)), n), n, depth)
+        } else if (c == 40) {
+            xal_pre_skip_balanced(s, al_wrap((i + 1)), n, al_wrap((depth + 1)))
+        } else if (c == 41) {
+            if (depth <= 1) {
+                al_wrap((i + 1))
+            } else {
+                xal_pre_skip_balanced(s, al_wrap((i + 1)), n, al_wrap((depth - 1)))
+            }
+        } else {
+            xal_pre_skip_balanced(s, al_wrap((i + 1)), n, depth)
+        }
+    }
+}
+
+/// Strip leading `(xao-pre-types ...)` and `(xao-pre-mods ...)` forms from `raw-pre`, returning remaining `items0` text or nil on parse issue.
+// local
+fn xal_pre_strip_hdrs(s: String, i: i64, n: i64) -> Val {
+    let p = bytes_skip_ws(s, i);
+    if (p >= n) {
+        ""
+    } else if (((al_wrap((p + 15)) <= n) && al_truthy(&(string_eq_at(s, p, "(xao-pre-types ")))) ||
+        ((al_wrap((p + 14)) <= n) && al_truthy(&(string_eq_at(s, p, "(xao-pre-mods "))))) {
+        let end = xal_pre_skip_balanced(s, al_wrap((p + 1)), n, 1);
+        if (end < 0) {
+            None
+        } else {
+            xal_pre_strip_hdrs(s, end, n)
+        }
+    } else {
+        (&s[p..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Build filtered source list (`src_k` when `k` is in `rset`, `""` otherwise) and narrow memo key parts.
+// local
+fn xal_pre_filter_inputs(srcs: XalStrlist, shas: XalStrlist, idx: i64, rset: HashMap<i64, bool>, fsrcs_rev: XalStrlist, kparts_rev: XalStrlist) -> (XalStrlist, XalStrlist) {
+    if srcs.is_none() {
+        cons(reverse(fsrcs_rev), reverse(kparts_rev))
+    } else if rset.contains_key(idx) {
+        xal_pre_filter_inputs(tail(srcs), tail(shas), al_wrap((idx + 1)), rset, cons(head(srcs), fsrcs_rev), cons(concat(idx.to_string(), ":", head(shas)), kparts_rev))
+    } else {
+        xal_pre_filter_inputs(tail(srcs), tail(shas), al_wrap((idx + 1)), rset, cons("", fsrcs_rev), kparts_rev)
+    }
+}
+
+/// Extract or reuse the filtered macro prelude memo over relevant subset `rset`, then splice full `.xpu` types/mods headers.
+// local
+// !caps: (!io !fs !exec !actors !try)
+fn xal_prepare_macro_fstats_filtered(rset: HashMap<i64, bool>, all_types: Vec<Val>, all_mods: Vec<Val>, user_paths: XalStrlist, fstats: XalVeclist, src_shas: XalStrlist, srcs: XalStrlist, comp_key: String, cache_dir: String, compiler_bin: String, secret: String, nw: i64, ts: String) -> Val {
+    let fi = xal_pre_filter_inputs(srcs, src_shas, 0, rset, None, None);
+    let fsrcs = head(fi);
+    let memo_path = xal_path_join(
+        cache_dir,
+        concat("xmq_", xal_sha256_multi_hex(cons(comp_key, cons("xmpq2", cons(xal_list_len(srcs).to_string(), tail(fi))))), ".xmq")
+    );
+    let memo = xal_read_authentic(secret, memo_path);
+    let (raw_pre, perr) = if (!memo.is_none()) {
+    (memo, None)
+} else {
+    {
+        let (pt, err) = xal_extract_macro_prelude(fsrcs, compiler_bin, cache_dir, ts);
+        if al_truthy(&(err)) {
+            (None, err)
+        } else {
+            let mw = xa_try(
+                (|| {
+                    xal_atomic_write_auth_ts(secret, pt, memo_path, 420, "xmq", ts)
+                })
+            );
+            if (al_eq(al_at(mw, 0), sym("ok")) && al_truthy(&(al_at(mw, 1)))) {
+                None;
+            } else {
+                xal_cleanup_atomic_tmps(memo_path, "xmq", ts);
+            }
+            (pt, None)
+        }
+    }
+};
+    if al_truthy(&(perr)) {
+        (None, None, "", HashMap::new(), HashMap::new(), perr)
+    } else if (raw_pre.len() == 0) {
+        xal_macro_fstats_from_prelude("", user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
+    } else {
+        let items_txt = xal_pre_strip_hdrs(raw_pre, 0, raw_pre.len());
+        if items_txt.is_none() {
+            xal_prepare_macro_fstats_full(user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
+        } else if (items_txt.len() == 0) {
+            xal_macro_fstats_from_prelude("", user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
+        } else {
+            let t_hdr = if all_types.is_none() {
+                ""
+            } else {
+                concat(format_sexp(vec![sym("xao-pre-types"), all_types]), "\n")
+            };
+            let m_hdr = if all_mods.is_none() {
+                ""
+            } else {
+                concat(format_sexp(vec![sym("xao-pre-mods"), all_mods]), "\n")
+            };
+            let pre_txt = bytes_concat(vec![t_hdr, m_hdr, items_txt]);
+            xal_macro_fstats_from_prelude(pre_txt, user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
+        }
+    }
+}
+
 /// When any manifest file has a defmacro, build or assemble the prelude from cached per-unit slices (falling back to
-/// whole-manifest extraction only when exported macros reference manifest-defined helpers/overrides or macro generators)
+/// filtered or whole-manifest extraction only when exported macros reference manifest-defined helpers/overrides or macro generators)
 /// and expand affected units in parallel (.xme).
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_prepare_macro_fstats_with(user_paths: Val, fstats: Val, src_map: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, nw: Val) -> Val {
@@ -949,7 +1538,7 @@ pub fn xal_prepare_macro_fstats_with(user_paths: Val, fstats: Val, src_map: Val,
             } else if al_truthy(&(uerr)) {
                 (None, None, None, "", HashMap::new(), HashMap::new(), uerr)
             } else {
-                let (ust, pre_txt, merr) = xal_upre_load_merge(uentries, secret, HashMap::new(), HashMap::new(), None, HashMap::new(), None, HashMap::new(), HashMap::new(), None, None);
+                let (ust, pre_txt, merr, uinfo) = xal_upre_load_merge_ex(uentries, secret, HashMap::new(), HashMap::new(), None, HashMap::new(), None, HashMap::new(), HashMap::new(), None, None, None);
                 if al_truthy(&(merr)) {
                     (None, None, None, "", HashMap::new(), HashMap::new(), merr)
                 } else if al_eq(ust, sym("empty")) {
@@ -958,7 +1547,21 @@ pub fn xal_prepare_macro_fstats_with(user_paths: Val, fstats: Val, src_map: Val,
                     let (eff_p, eff_f, pt, xme_m, xme_i, err) = xal_macro_fstats_from_prelude(pre_txt, user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts);
                     (eff_p, eff_f, None, pt, xme_m, xme_i, err)
                 } else {
-                    let (eff_p, eff_f, pt, xme_m, xme_i, err) = xal_prepare_macro_fstats_full(user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts);
+                    let seed = if al_truthy(&(uinfo)) {
+                        xal_pre_seed_active(srcs, al_at(uinfo, 0), 0, HashMap::new(), HashMap::new(), None)
+                    } else {
+                        None
+                    };
+                    let rset = if al_truthy(&(seed)) {
+                        xal_pre_closure_loop(al_at(seed, 2), al_at(seed, 3), al_at(seed, 0), HashMap::new(), al_at(seed, 1), true)
+                    } else {
+                        None
+                    };
+                    let (eff_p, eff_f, pt, xme_m, xme_i, err) = if al_truthy(&(rset)) {
+    xal_prepare_macro_fstats_filtered(rset, al_at(uinfo, 1), al_at(uinfo, 2), user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
+} else {
+    xal_prepare_macro_fstats_full(user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
+};
                     (eff_p, eff_f, (if (pt.len() == 0) { src_map } else { None }), pt, xme_m, xme_i, err)
                 }
             }
