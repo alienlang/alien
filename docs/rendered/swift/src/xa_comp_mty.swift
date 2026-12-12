@@ -664,6 +664,8 @@ func xaMtyTmCoversP(_ tm: Any?, _ m: Any?, _ cls: Any?, _ ex: Any?, _ cx: Any?) 
         return nil
     } else if cls == "R" {
         return xaMtySubP(m, tm, cx)
+    } else if (cls == "SYM" && xaSymLitP(tm) != nil) {
+        return nil
     } else if (cls == "VEC" && xaMtyNom(tm) != nil) {
         return nil
     } else if (cls == "MAP" && pairp(tm) && tm.0 == "g" && xaGtrecNameP(nth(1, tm)) != nil) {

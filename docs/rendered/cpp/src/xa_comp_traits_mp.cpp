@@ -509,6 +509,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_trmp_tv_hide1(auto ty, auto tps);
 [[nodiscard]] AlVal xa_trmp_tv_unhide(auto ty);
 [[nodiscard]] AlVal xa_trmp_tv_unhide1(auto ty);
+[[nodiscard]] AlVal xa_trmp_spec_env(auto tyenv, auto ctx);
 [[nodiscard]] AlVal xa_trmp_subst_cons(auto cs, auto env, auto acc);
 [[nodiscard]] AlVal xa_trmp_subst_all(auto tys, auto env, auto acc);
 [[nodiscard]] AlVal xa_trmp_meta2_methods(auto recs, auto acc);
@@ -3730,23 +3731,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_truthy(xa_tr_abs_p(tps))) {
     [[maybe_unused]] const auto _en = xa_tr_chk_entail(cps, tyargs, tps, ctx, hn);
     [[maybe_unused]] const auto _mu = xa_trmp_chk_gcons(mu, eqs, benv, tps, ctx, hn);
+    const auto econs = xa_nth_safe(int64_t{14}, g);
+    const auto esig = al_if(al_is_null(econs), [&]() { return nullptr; }, [&]() { return xa_tref_gen_sigma(econs, benv, tps, ctx, nullptr); });
+    const auto rty1 = al_if((al_is_null(rty) || al_is_null(esig)), [&]() { return rty; }, [&]() { return xa_tref_subst(rty, esig); });
     const auto call = xa_tref_wrap_charge(
       xa_tref_gen_charge(g, benv, tps, ctx),
       al_cons(al_sym(xa_tr_chk_name(hn)), args)
     );
     const auto need_ty = al_and(
-      rty,
+      rty1,
       [&]() -> AlVal {
         return al_and(
           al_nth(int64_t{3}, g),
           [&]() -> AlVal {
             return al_and(
-              (!(al_is_pair(rty) &&
-                al_is_sym(al_head(rty)) &&
-                al_equal(al_string_downcase(al_str(al_head(rty))), "values"))),
+              (!(al_is_pair(rty1) &&
+                al_is_sym(al_head(rty1)) &&
+                al_equal(al_string_downcase(al_str(al_head(rty1))), "values"))),
               [&]() -> AlVal {
                 return al_and(
-                  xa_trmp_skolems_bound_p(al_list(rty), tps),
+                  xa_trmp_skolems_bound_p(al_list(rty1), tps),
                   [&]() -> AlVal {
                     return al_or(
                       xa_trat_has_proj_p(al_nth(int64_t{4}, g), ctx),
@@ -3763,17 +3767,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     );
     return al_list(
-      al_if(al_truthy(need_ty), [&]() { return al_list(al_sym("__xa_uniq"), nullptr, call, al_list(al_sym("quote"), rty)); }, [&]() { return call; }),
-      rty,
+      al_if(al_truthy(need_ty), [&]() { return al_list(al_sym("__xa_uniq"), nullptr, call, al_list(al_sym("quote"), rty1)); }, [&]() { return call; }),
+      rty1,
       st
     );
   } else {
     const auto idents = xa_tr_cp_idents(tyargs, cps, hn, nullptr);
     [[maybe_unused]] const auto _im = xa_tr_chk_impls(cps, tyargs, ctx);
     [[maybe_unused]] const auto _mu = xa_trmp_chk_gcons(mu, eqs, benv, tps, ctx, hn);
+    const auto effenv = xa_tref_spec_effenv(
+      xa_nth_safe(int64_t{14}, g),
+      xa_tref_bang_names(al_nth(int64_t{11}, g), nullptr),
+      xa_trmp_spec_env(tyenv, ctx),
+      hn,
+      ctx
+    );
+    const auto rty1 = al_if((al_is_null(rty) || al_is_null(effenv)), [&]() { return rty; }, [&]() { return xa_tref_subst(rty, effenv); });
     const auto spec = xa_tr_spec_name(hn, xa_tr_cp_comps(tyargs, cps, hn, nullptr));
     const auto st1 = xa_tr_enqueue(hn, spec, idents, tyargs, nullptr, xa_trxu_gen_owner(hn, ctx), st);
-    return al_list(al_cons(al_sym(spec), args), rty, st1);
+    return al_list(al_cons(al_sym(spec), args), rty1, st1);
   }
 }
 

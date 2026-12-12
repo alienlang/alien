@@ -2689,10 +2689,11 @@ fun xaNtRwBinds(bs: Any?, stbl: Any?, acc: Any?): Any? {
         }
         xaNtTypedBindP(bs.first) != null -> {
             val b = bs.first
+            val lhs = b.first
             return xaNtRwBinds(
                 bs.second,
                 stbl,
-                Pair(Pair(listOf(b.first.first, xaNtRwType(nth(1L, b.first), stbl)), xaNtRwList(b.second, stbl, null)), acc)
+                Pair(Pair(Pair(lhs.first, Pair(xaNtRwType(nth(1L, lhs), stbl), xaNtRwList(lhs.second.second, stbl, null))), xaNtRwList(b.second, stbl, null)), acc)
             )
         }
         (pairp(bs.first) && xaProperListP(bs.first) != null && xaListLen(bs.first) == 3L) -> {
@@ -2712,19 +2713,19 @@ fun xaNtRwBinds(bs: Any?, stbl: Any?, acc: Any?): Any? {
     }
 }
 
-// True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`.
+// True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`.
 fun xaNtTypedBindP(b: Any?): Any? {
     return (pairp(b) &&
         xaProperListP(b) != null &&
         xaListLen(b) == 2L &&
         pairp(b.first) &&
         xaProperListP(b.first) != null &&
-        xaListLen(b.first) == 2L &&
+        xaListLen(b.first) >= 2L &&
         symbolp(b.first.first) &&
         b.first.first != null)
 }
 
-// Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten.
+// Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten.
 fun xaNtRwExpr(e: Any?, stbl: Any?): Any? {
     val hn = xaNtHeadName(e)
     when {
@@ -2742,8 +2743,11 @@ fun xaNtRwExpr(e: Any?, stbl: Any?): Any? {
         (hn == "lambda" && pairp(e.second) && xaProperListP(nth(1L, e)) != null) -> {
             return Pair(e.first, Pair(xaNtRwParams(nth(1L, e), stbl, null), xaNtRwTail(e.second.second, stbl)))
         }
-        (xaStrIn(hn, "let", "let*") != null && pairp(e.second)) -> {
+        (xaStrIn(hn, "let", "let*", "par-let") != null && pairp(e.second)) -> {
             return Pair(e.first, Pair(xaNtRwBinds(nth(1L, e), stbl, null), xaNtRwList(e.second.second, stbl, null)))
+        }
+        (xaStrIn(hn, "bind", "mv-let") != null && pairp(e.second)) -> {
+            return Pair(e.first, Pair(xaNtRwParams(nth(1L, e), stbl, null), xaNtRwList(e.second.second, stbl, null)))
         }
         (xaStrIn(hn, "struct", "defstruct") != null && pairp(e.second) && xaNtCarrierP(e) == null) -> {
             return Pair(e.first, Pair(nth(1L, e), xaNtRwParams(e.second.second, stbl, null)))

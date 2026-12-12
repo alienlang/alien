@@ -1284,6 +1284,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return nullptr;
   } else if (al_equal(cls, "R")) {
     return xa_mty_sub_p(m, tm, cx);
+  } else if (al_equal(cls, "SYM") && al_truthy(xa_sym_lit_p(tm))) {
+    return nullptr;
   } else if (al_equal(cls, "VEC") && (!al_is_null(xa_mty_nom(tm)))) {
     return nullptr;
   } else if (al_equal(cls, "MAP") &&
