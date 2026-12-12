@@ -60,9 +60,11 @@
      (progn (print (cat "[SKIP] textfmt: " (car tools) " not found")) (needs (cdr tools) nil)))
     (t (needs (cdr tools) ok))))
 
-;; Returns the first line of a tool's version output.
+;; Returns the sanitized first line of a tool's version output (stripping local "+..." build metadata).
 (def- version ((bin str) (args (list str))) -> str !exec
-  (car (s/split-char (checked (cons bin args) "version probe") 10)))
+  (let* ((l (car (s/split-char (checked (cons bin args) "version probe") 10)))
+         (p (string-find l "+" 0)))
+    (if (fx< p 0) l (sub l 0 p))))
 
 ;; Compiles a native C (-O3), Rust (-O), or Go (stdlib) comparator arm without network access.
 (def- compiled-arm ((name str) (tool str) (src str) (dir str)) -> Arm (!fs-ro !exec)

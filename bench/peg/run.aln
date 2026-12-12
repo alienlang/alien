@@ -12,6 +12,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import sjson :as json)
 
 ;; One language arm specification.
 (struct Arm
@@ -75,29 +76,41 @@
   (let ((v (s/parse-pos-int x)))
     (if (and (numberp v) (fx> v 0)) v fb)))
 
-;; Parses CLI options (--rounds, --reps, --cpu, --work) returning (rounds reps cpu work).
-(def- parse-args ((xs (list str)) (rounds i64) (reps i64) (cpu str) (work str)) -> (tuple i64 i64 str str)
+;; Parses CLI options (--rounds, --reps, --cpu, --work, --out-json) returning #(rounds reps cpu work out-json).
+(def- parse-args ((xs (list str)) (rounds i64) (reps i64) (cpu str) (work str) (out str))
+  -> (tuple i64 i64 str str str)
   (cond
-    ((null xs) (vec rounds reps cpu work))
+    ((null xs) (vec rounds reps cpu work out))
     ((and (equal (car xs) "--rounds") (pairp (cdr xs)))
-     (parse-args (cddr xs) (parse-pos (cadr xs) rounds) reps cpu work))
+     (parse-args (cddr xs) (parse-pos (cadr xs) rounds) reps cpu work out))
     ((and (equal (car xs) "--reps") (pairp (cdr xs)))
-     (parse-args (cddr xs) rounds (parse-pos (cadr xs) reps) cpu work))
+     (parse-args (cddr xs) rounds (parse-pos (cadr xs) reps) cpu work out))
     ((and (equal (car xs) "--cpu") (pairp (cdr xs)))
-     (parse-args (cddr xs) rounds reps (cadr xs) work))
+     (parse-args (cddr xs) rounds reps (cadr xs) work out))
     ((and (equal (car xs) "--work") (pairp (cdr xs)))
-     (parse-args (cddr xs) rounds reps cpu (cadr xs)))
-    (t (parse-args (cdr xs) rounds reps cpu work))))
+     (parse-args (cddr xs) rounds reps cpu (cadr xs) out))
+    ((and (equal (car xs) "--out-json") (pairp (cdr xs)))
+     (parse-args (cddr xs) rounds reps cpu work (cadr xs)))
+    (t (parse-args (cdr xs) rounds reps cpu work out))))
 
 ;; Returns CLI args after "--" if present, else nil.
 (def- cli-args ((xs (list str))) -> (list str)
   (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (cli-args (cdr xs)))))
 
-;; Runs ASan+UBSan+LSan check on bench/peg/peg_c.c using ALIEN_SANITIZER_CC or clang/cc/gcc.
-(def- run-c-sanitizer ((root str) (dir str)) -> bool (!io !fs !exec)
+;; Strips SemVer/PEP-440 local "+..." build metadata and newlines from a live tool version string.
+(def- clean-ver ((raw str)) -> str
+  (let* ((l (s/trim (car (s/split-lines raw)))) (p (string-find l "+" 0)))
+    (if (fx< p 0) l (sub l 0 p))))
+
+;; Probes a single tool's sanitized first version line, returning "unavailable" when absent.
+(def- tool-ver ((bin str) (flag str)) -> str !exec
+  (if (equal bin "") "unavailable" (clean-ver (checked (list bin flag) "version probe"))))
+
+;; Runs ASan+UBSan+LSan check on bench/peg/peg_c.c and returns "pass" or "skip".
+(def- run-c-sanitizer ((root str) (dir str)) -> str (!io !fs !exec)
   (let ((san-cc (find-san-cc (list (env-str "ALIEN_SANITIZER_CC") "clang" "cc" "gcc") dir)))
     (if (equal san-cc "")
-      (progn (print "[SKIP] C sanitizer check: no C compiler links -fsanitize=address,undefined") t)
+      (progn (print "[SKIP] C sanitizer check: no C compiler links -fsanitize=address,undefined") "skip")
       (let* ((csan-bin (cat dir "/peg_c_san"))
              (senv (list (cons "ASAN_OPTIONS" "detect_leaks=1") (cons "UBSAN_OPTIONS" "halt_on_error=1"))))
         (checked (list san-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
@@ -106,22 +119,22 @@
         (let ((r1 (sh/exec-in-dir "." senv (list csan-bin "json" dir "1") ""))
               (r2 (sh/exec-in-dir "." senv (list csan-bin "arith" dir "1") "")))
           (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
-            (progn (print "[VERIFY PASS] C baseline ASan+UBSan+LSan clean (json + arith, 0 leaks)") t)
+            (progn (print "[VERIFY PASS] C baseline ASan+UBSan+LSan clean (json + arith, 0 leaks)") "pass")
             (error (cat "C sanitizer check failed: " (at r1 2) " " (at r2 2)))))))))
 
-;; Builds all 6 language arms into dir and verifies C baseline under ASan+UBSan+LSan.
-(def- build-arms ((root str) (dir str)) -> (list Arm) (!io !fs !exec)
+;; Builds all 6 language arms into dir and returns (arms . c-san-status).
+(def- build-arms ((root str) (dir str)) -> (pair (list Arm) str) (!io !fs !exec)
   (let* ((alien-bin (cat dir "/peg_alien"))
          (_a (checked (list (cat root "/build/alien") "-O2" "--lib-dir" (cat root "/lib")
                         "--file" (cat root "/bench/peg/peg_alien.aln") "--bin" alien-bin)
                "Alien driver build"))
          (gcc (let ((ev (env-str "CC"))) (if (and (fx> (len ev) 0) (sh/exec-p ev)) ev (locate "gcc"))))
+         (san-st (if (equal gcc "") "skip" (run-c-sanitizer root dir)))
          (c-arm (if (equal gcc "")
                   (make-arm "C -O3" nil 1 "gcc not found")
                   (let ((c-bin (cat dir "/peg_c")))
                     (checked (list gcc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror"
                                "-o" c-bin (cat root "/bench/peg/peg_c.c")) "C -O3 build")
-                    (run-c-sanitizer root dir)
                     (make-arm "C -O3" (list c-bin) 1 ""))))
          (rustc (locate "rustc"))
          (rs-arm (if (equal rustc "")
@@ -146,8 +159,9 @@
          (py-arm (if (equal py "")
                    (make-arm "Python" nil 3 "/usr/bin/python3 not found")
                    (make-arm "Python" (list py "-I" (cat root "/bench/peg/peg_py.py")) 3 ""))))
-    (list (make-arm "Alien -O2" (list alien-bin "--call" "xa-cli-main" "--") 1 "")
-          c-arm rs-arm go-arm js-arm py-arm)))
+    (cons (list (make-arm "Alien -O2" (list alien-bin "--call" "xa-cli-main" "--") 1 "")
+                c-arm rs-arm go-arm js-arm py-arm)
+          san-st)))
 
 ;; Builds the pinned argv for running arm a on workload wl with k repetitions and optional verify output file.
 (def- arm-cmd ((a Arm) (wl str) (dir str) (k i64) (vout str) (cpu str) (taskset str)) -> (list str)
@@ -235,15 +249,46 @@
       (print-arm-row (car arms) jmap amap jbytes abytes aj-ms aa-ms)
       (print-table (cdr arms) jmap amap jbytes abytes aj-ms aa-ms))))
 
+;; Maps PEG display arm names to stable lowercase JSON keys.
+(def- arm-key ((name str)) -> str
+  (cond ((equal name "Alien -O2") "alien") ((equal name "C -O3") "c")
+        ((equal name "Rust -O") "rust") ((equal name "Go") "go")
+        ((equal name "Node V8") "node") (t "python")))
+
+;; Builds the per-arm JSON map (median_ms, mib_s, samples_ms) for one PEG workload.
+(def- peg-arms-json ((arms (list Arm)) (smap (map str (list f64))) (nbytes f64) (acc (map str any))) -> (map str any)
+  (if (null arms) acc
+    (let ((a (car arms)))
+      (if (not (equal (arm-missing a) ""))
+        (peg-arms-json (cdr arms) smap nbytes acc)
+        (let* ((xs (reverse (map-get-or smap (arm-name a) nil)))
+               (med (let ((v (s/median-f64 xs))) (if (null v) -1.0 v)))
+               (mib (if (f64> med 0.0) (f64/ (f64/ nbytes 1048576.0) (f64/ med 1000.0)) 0.0)))
+          (peg-arms-json (cdr arms) smap nbytes
+            (put acc (arm-key (arm-name a))
+              (map "median_ms" med "mib_s" mib "samples_ms" (apply vec xs)))))))))
+
+;; Collects sanitized tool version strings across all 6 PEG benchmark languages.
+(def- peg-versions () -> (map str str) (!fs-ro !exec)
+  (let ((gcc (let ((ev (env-str "CC"))) (if (and (fx> (len ev) 0) (sh/exec-p ev)) ev (locate "gcc"))))
+        (py (let ((ev (env-str "ALIEN_PYTHON_BIN"))) (if (and (fx> (len ev) 0) (sh/exec-p ev)) ev (locate "/usr/bin/python3")))))
+    (map "alien" "-O2 --strict-types"
+         "c" (tool-ver gcc "--version")
+         "rust" (tool-ver (locate "rustc") "--version")
+         "go" (tool-ver (locate "go") "version")
+         "node" (tool-ver (locate "/usr/bin/node") "--version")
+         "python" (tool-ver py "--version"))))
+
 ;; Main benchmark driver entrypoint.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((a1 (cli-args (sys-argv)))
          (raw-args (if (pairp a1) a1 (cdr (sys-argv))))
-         (cfg (parse-args raw-args 7 3 "0" ""))
+         (cfg (parse-args raw-args 7 3 "0" "" (env-str "ALIEN_OUT_JSON")))
          (rounds (vec-ref cfg 0))
          (reps (vec-ref cfg 1))
          (cpu (vec-ref cfg 2))
          (work-arg (vec-ref cfg 3))
+         (out-json (vec-ref cfg 4))
          (root (let ((wd (sh/cwd))) (if (null wd) "." wd)))
          (dir (if (equal work-arg "") (let ((d (sh/mktemp-dir "peg_bench"))) (if (null d) "/tmp/peg_bench" d)) work-arg))
          (taskset (locate "taskset"))
@@ -255,11 +300,15 @@
       (checked (list (cat root "/build/alien") "-O2" "--lib-dir" (cat root "/lib")
                  "--file" (cat root "/bench/peg/fixtures.aln") "--bin" fx-bin) "fixtures build")
       (print (checked (list fx-bin "--call" "xa-cli-main" "--" dir) "fixtures gen")))
-    (let* ((arms (build-arms root dir))
+    (let* ((built (build-arms root dir))
+           (arms (car built))
+           (san-st (cdr built))
            (jsha (verify-workload arms "json" dir cpu taskset ""))
            (asha (verify-workload arms "arith" dir cpu taskset ""))
-           (jbytes (f64 (len (read-file (cat dir "/json_2m.json")))))
-           (abytes (f64 (len (read-file (cat dir "/arith_500k.txt")))))
+           (jlen (len (read-file (cat dir "/json_2m.json"))))
+           (alen (len (read-file (cat dir "/arith_500k.txt"))))
+           (jbytes (f64 jlen))
+           (abytes (f64 alen))
            (jmap (run-rounds arms "json" dir 0 rounds reps cpu taskset (map)))
            (amap (run-rounds arms "arith" dir 0 rounds reps cpu taskset (map)))
            (aj-ms (let ((v (s/median-f64 (map-get-or jmap "Alien -O2" nil)))) (if (null v) 1.0 v)))
@@ -275,5 +324,17 @@
       (print-table arms jmap amap jbytes abytes aj-ms aa-ms)
       (print "")
       (print (cat "uptime(after):  " up1))
+      (if (fx> (len out-json) 0)
+        (let ((doc (map "suite" "peg" "cpu" (int cpu) "rounds" rounds "reps" reps
+                        "c_sanitizers" san-st "tool_versions" (peg-versions)
+                        "uptime_before" up0 "uptime_after" up1
+                        "workloads" (map "json_2m" (map "bytes" jlen "nodes" 399055 "sha256" jsha
+                                                        "arms" (peg-arms-json arms jmap jbytes (map)))
+                                         "arith_500k" (map "bytes" alen "nodes" 171241 "sha256" asha
+                                                           "arms" (peg-arms-json arms amap abytes (map)))))))
+          (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
+            (error (cat "failed to write " out-json))
+            (print (cat "[OK] Wrote " out-json))))
+        nil)
       (if (equal work-arg "") (sh/rm-rf dir) nil)
       0)))

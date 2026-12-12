@@ -11,12 +11,22 @@
   (defmacro hash4-w (word)
     `(fxand (fxshr (fx* (fxxor ,word (fxshr ,word 17)) 252149039) 20) 65535))
 
-  ;; Inline unsigned/signed 32-bit lane conversions and LZMA state transitions (zero cross-module call overhead).
+  ;; Converts a signed i32-vec lane into an unsigned 32-bit fixnum.
   (defmacro as-u32 (w) `(fxand ,w 4294967295))
+
+  ;; Converts an unsigned 32-bit fixnum into a signed 32-bit i32-vec lane.
   (defmacro as-s32 (w) `(let ((as-x ,w)) (if (fx>= as-x 2147483648) (fx- as-x 4294967296) as-x)))
+
+  ;; Maps a match length (>= 2) to its LZMA distance-slot class (0..3).
   (defmacro len-st (n) `(let ((ls-n ,n)) (if (fx>= ls-n 5) 3 (fx- ls-n 2))))
+
+  ;; Advances the 12-state LZMA context after coding a literal byte.
   (defmacro lit-st (st) `(let ((lst-s ,st)) (cond ((fx< lst-s 4) 0) ((fx< lst-s 10) (fx- lst-s 3)) (t (fx- lst-s 6)))))
+
+  ;; Advances the 12-state LZMA context after coding a new-distance match.
   (defmacro mat-st (st) `(if (fx< ,st 7) 7 10))
+
+  ;; Advances the 12-state LZMA context after coding a repeated-distance match.
   (defmacro rep-st (st) `(if (fx< ,st 7) 8 11))
 
   ;; Invariant parameters for one range-encoded chunk or stream, keeping encoder loops register-lean.
@@ -34,10 +44,10 @@
       ((and (fx< n max) (fx= (byte s (fx+ p n)) (byte s (fx+ q n)))) (match-length s p q (fx+ n 1) max))
       (t n)))
 
-  ;; Bounded hash-chain search with hoisted 4-byte prefix + tail-byte rejector and single min-q window check.
+  ;; Bounded hash-chain search with 4-byte prefix + tail-byte rejector and liblzma nice-length cutoff (>= 128).
   (def- search-chain ((s str) (p i64) (start i64) (q i64) (min-q i64) (w0 i64) (b-best i64) (max i64)
                       (left i64) (best i64) (distance i64) (chain &i32-vec)) -> (values i64 i64)
-    (if (or (fx< q min-q) (fx= left 0) (fx= best max))
+    (if (or (fx< q min-q) (fx<= left 0) (fx= best max))
       (values best distance)
       (let* ((next (i32-vec-ref chain (fx+ 65536 (fxand (fx- q start) 262143))))
              (hit (and (fx= (byte s (fx+ q best)) b-best) (fx= (bytes-u32-at s q) w0))))
@@ -48,6 +58,22 @@
               (search-chain s p start next min-q w0 (if (fx< n max) (byte s (fx+ p n)) 0) max
                             (fx- left 1) n (fx- p q) chain)
               (search-chain s p start next min-q w0 b-best max (fx- left 1) best distance chain)))))))
+
+  ;; Finds the best LZMA match at position p (seeding with rep0 so chain only replaces it with strictly longer matches).
+  (def- find-match ((s str) (p i64) (start i64) (end i64) (win i64) (rep0 i64) (chain &i32-vec)) -> (values i64 i64)
+    (if (fx> (fx+ p 4) end)
+      (values 0 0)
+      (let* ((w0 (bytes-u32-at s p)) (maxm (b/min-size (fx- end p) 273))
+             (rq (fx- (fx- p 1) rep0))
+             (rm (if (and (fx>= rq start) (fx= (bytes-u32-at s rq) w0)) (match-length s p rq 4 maxm) 0)))
+        (if (and (fx> rm 3) (fx= rm maxm))
+          (values rm (fx+ rep0 1))
+          (let* ((q0 (i32-vec-ref chain (hash4-w w0)))
+                 (min-q (if (fx> (fx- p win) start) (fx- p win) start))
+                 (b0 (if (fx> rm 3) rm 3))
+                 (d0 (if (fx> rm 3) (fx+ rep0 1) 0))
+                 (bb (if (fx< b0 maxm) (byte s (fx+ p b0)) 0)))
+            (search-chain s p start q0 min-q w0 bb maxm 48 b0 d0 chain))))))
 
   ;; Inserts every position traversed by a phrase into the circular predecessor table (2x unrolled).
   (def- insert ((s str) (p i64) (start i64) (q i64) (lim4 i64) (chain !i32-vec)) -> !i32-vec
@@ -268,23 +294,7 @@
            ((and (encplan-split plan) (fx>= (fx+ olen csize) (fx- cap 64)))
             (seal-loop 5 low cache csize olen cap p out))
            (t
-            (bind ((mlen i64) (dist i64))
-              (if (fx> (fx+ p 4) end)
-                (values 0 0)
-                (let* ((w0 (bytes-u32-at s p)) (maxm (b/min-size (fx- end p) 273))
-                       (rq (fx- (fx- p 1) rep0))
-                       (rm (if (and (fx>= rq start) (fx= (bytes-u32-at s rq) w0))
-                             (match-length s p rq 4 maxm)
-                             0)))
-                  (if (fx>= rm 16)
-                    (values rm (fx+ rep0 1))
-                    (let* ((q0 (i32-vec-ref chain (hash4-w w0)))
-                           (win (encplan-window plan))
-                           (min-q (if (fx> (fx- p win) start) (fx- p win) start))
-                           (b0 (if (fx> rm 3) rm 3))
-                           (d0 (if (fx> rm 3) (fx+ rep0 1) 0))
-                           (bb (if (fx< b0 maxm) (byte s (fx+ p b0)) 0)))
-                      (search-chain s p start q0 min-q w0 bb maxm 4 b0 d0 chain)))))
+            (bind ((mlen i64) (dist i64)) (find-match s p start end (encplan-window plan) rep0 chain)
               (let* ((pos (fx- p start)) (ps (fxand pos 3)) (sp (fx+ (fxshl state 4) ps)))
                 (if (fx= dist 0)
                   (let* ((prev (if (fx= pos 0) 0 (byte s (fx- p 1))))
