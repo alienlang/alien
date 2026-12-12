@@ -466,6 +466,7 @@
 
   ;; Reload spill tag `tag` (`>= 0`: already in reg `tag`; `<= -2`: spilled at `slot = -2 - tag`) into `reload-reg`
   ;; (remapping GPR reload slots `5/6/7/* -> x2/x3/x8/x15` so `x4..x7` stay 100% free for the GPR allocator).
+  ;; Invariant: only `emit-select*` ever passes GPR `reload-reg` >= 7 (`x8`/`x15`), and `emit-select*` never clobbers `x8`/`x15`.
   (def- mat-op ((b buf/A64Buf) (ctx StepCtx) (ty ir/Ty) (tag i64) (reload-reg i64)) -> (pair buf/A64Buf i64)
     (if (fx>= tag 0)
       (cons b tag)
@@ -1447,12 +1448,14 @@
       (cons bg (cons lp (cons env (cons wrote pf))))
       (let* ((ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap))
              (cs0 (vec/cse-drop-muts (StepCtxRec-cse ctx) body))
-             (ib1 (if (fx>= n 1) (map-put (vec/csestate-ib cs0) vn (cons 0 (fx- n 1))) (map-del (vec/csestate-ib cs0) vn)))
+             (muts (vec/stmts-mutated-vars body nil))
+             (ib1 (if (and (fx>= n 1) (null (member vn muts)))
+                    (map-put (vec/csestate-ib cs0) vn (cons 0 (fx- n 1)))
+                    (map-del (vec/csestate-ib cs0) vn)))
              (pks (ra/stmts-peak-regs body))
              (pk-v (car pks)) (pk-g (cdr pks))
              (kmap (if (fx>= n 2) (vec/build-reg-info (ir/kernel-regions (sc/program-kernel (StepCtxRec-prog ctx))) (map)) (map)))
              ;; 1. Hoist `KConst` base pointers (`kregs`) and loop-invariant `KConst` `TF32x4` loads (`kvecs`) before loop
-             (muts (vec/stmts-mutated-vars body nil))
              (avail (build-avail (cons vn (map-keys env)) muts (map)))
              (sp-g0 (fx- (ra/lp-free-gregs lp1) pk-g))
              (cse-p (if (and (fx>= n 2) (fx> sp-g0 0))
@@ -1487,7 +1490,7 @@
              (b3p (car pap)) (lp3a (car (cdr pap))) (aps (cdr (cdr pap)))
              (env1 (map-put env vn sl))
              (ixc0 (vec/prune-ixc (map-keys (vec/csestate-ixc cs0)) (vec/csestate-ixc cs0) (cat "$" vn) (map)))
-             (cs-pre (vec/cse-for-enter cs0 vn n kregs1 ixc0 kvecs1))
+             (cs-pre (vec/cse-for-enter cs0 vn n muts kregs1 ixc0 kvecs1))
              (ctx-pre (stepctx-with-nn-fv-cse
                         (cond
                           ((not (null (map-keys aps))) (stepctx-with-pins ctx vc2 vn aps))
@@ -1503,7 +1506,7 @@
                     (cons b3p (cons lp3a ixc0))))
              (b3c (car cix)) (lp3 (car (cdr cix))) (ixc1 (cdr (cdr cix)))
              (ctx-b (stepctx-with-nn-fv-cse ctx-pre nil (StepCtxRec-fin-vars ctx-pre)
-                                            (vec/cse-for-enter cs0 vn n kregs1 ixc1 kvecs1)))
+                                            (vec/cse-for-enter cs0 vn n muts kregs1 ixc1 kvecs1)))
              (rb (emit-stmts-w b3c ctx-b lp3 env1 wrote body t))
              (b4 (buf/buf-def-lbl (buf/buf-b (emit-loop-inc (car rb) ctx sl) l-top) l-end))
              (lp-out (ra/lp-reset-to lp (car (cdr rb)))))
@@ -1556,8 +1559,9 @@
                   (let* ((ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap))
                          (env1 (map-put env vn sl))
                          (cs0 (vec/cse-drop-muts (StepCtxRec-cse ctx) body))
+                         (muts (vec/stmts-mutated-vars body nil))
                          (ixc0 (vec/prune-ixc (map-keys (vec/csestate-ixc cs0)) (vec/csestate-ixc cs0) (cat "$" vn) (map)))
-                         (cs-b (vec/cse-for-enter cs0 vn n (vec/csestate-kregs cs0) ixc0 (vec/csestate-kvecs cs0)))
+                         (cs-b (vec/cse-for-enter cs0 vn n muts (vec/csestate-kregs cs0) ixc0 (vec/csestate-kvecs cs0)))
                          (ctx-b (stepctx-with-nn-fv-cse
                                   (if (equal vn (StepCtxRec-aptr-vn ctx))
                                     (stepctx-with-pins ctx (StepCtxRec-vconsts ctx) "" (map))

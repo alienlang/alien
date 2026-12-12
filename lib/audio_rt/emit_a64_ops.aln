@@ -439,6 +439,7 @@
       (buf/buf-emit (buf/buf-emit b (enc/enc-subs-reg sf (enc/REG-ZR) ra rb)) (enc/enc-cset 0 dst cc))))
 
   ;; Emit `XSelect ty m a b` (`rm`, `ra`, `rb` -> `dst`) using 1-insn `bsl`/`bit`/`bif` whenever `dst` matches a source!
+  ;; Never clobbers GPR scratch `x8` (`R-SCR-G0`) or `x15` (`R-SCR-G1`), which `mat-op` may use as operand reload regs.
   (def emit-select ((b buf/A64Buf) (ty ir/Ty) (dst i64) (rm i64) (ra i64) (rb i64)) -> buf/A64Buf
     (if (ir/ty-vector-p ty)
       (cond
