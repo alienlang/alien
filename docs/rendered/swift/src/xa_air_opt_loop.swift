@@ -4527,10 +4527,19 @@ func xaAirOptLoopTry(_ kind: Any?, _ hdrs: Any?, _ fn: Any?, _ fx: Any?, _ done:
         return nil
     } else {
         let h = hdrs.0
-        let key = String(kind) + ":" + xaAirBlkName(fx[0][h])
+        let hn = xaAirBlkName(fx[0][h])
+        let bi = fx[1]
+        let key = String(kind) + ":" + hn
         let bce = (kind == "bce" || kind == "mbce")
+        let skip = ((done.index(forKey: key) != nil) ||
+            (bce != nil &&
+                ((bi.index(forKey: hn + "_lf0") != nil) ||
+                    (bi.index(forKey: hn + "_lvd0") != nil) ||
+                    (bi.index(forKey: hn + "_lve0") != nil))) ||
+            (kind == "unroll" &&
+                ((bi.index(forKey: hn + "_lu0") != nil) || (bi.index(forKey: hn + "_lvd0") != nil))))
         let ls = fx[6][h]
-        let lp = ((done.index(forKey: key) != nil) ? nil : xaAirOptLoopRecN(h, fx, (bce != nil ? 128 : 24)))
+        let lp = (skip != nil ? nil : xaAirOptLoopRecN(h, fx, (bce != nil ? 128 : 24)))
         let iv = ({
             if lp == nil {
                 return nil
@@ -4550,8 +4559,8 @@ func xaAirOptLoopTry(_ kind: Any?, _ hdrs: Any?, _ fn: Any?, _ fx: Any?, _ done:
                 )
             }
         }())
-        if (done.index(forKey: key) != nil) {
-            return xaAirOptLoopTry(kind, hdrs.1, fn, fx, done)
+        if skip != nil {
+            return xaAirOptLoopTry(kind, hdrs.1, fn, fx, done.merging([key: true]) { _, new in new })
         } else if (kind == "mbce" && lp == nil && pairp(ls.1) && xaListLen(ls) <= 4) {
             if h == 0 {
                 return [xaAirOptLoopCanonEntry(fn, fx), done, nil]

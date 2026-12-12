@@ -2573,7 +2573,12 @@ fn xav_t2_step_store_x64(ins: Val, idx: i64, mkind: i64, base: i64, disp: i64, w
         } else if ((op == 96) && (width == 8) && (xav_list_len(ins) >= 4) && al_truthy(&(fixnump(nth(3, ins))))) {
             let sk = concat("f:", (nth(3, ins)).to_string());
             map_put(td, concat("m:", lo.to_string()), (if tmap.contains_key(sk) { tmap.get(sk) } else { concat("inst:", idx.to_string()) }))
-        } else if ((op == 142) && (width == 8) && (xav_list_len(ins) >= 4) && al_truthy(&(fixnump(nth(3, ins))))) {
+        } else if ((op == 142) &&
+            (width == 8) &&
+            (xav_list_len(ins) >= 4) &&
+            al_truthy(&(fixnump(nth(3, ins)))) &&
+            (nth(3, ins) >= -2147483648) &&
+            (nth(3, ins) <= 2147483647)) {
             map_put(td, concat("m:", lo.to_string()), concat("imm:", (nth(3, ins)).to_string()))
         } else {
             td
