@@ -4603,7 +4603,7 @@ xa_air_rt_w1d_u8_2d_b() ->
                                 'let',
                                 [[src, i64, ['-', ['val->i64', v], 5]]],
                                 [memcpy, ['i64->ptr', ['+', obj, 8]], ['i64->ptr', ['+', src, 8]], ['-', total, 8]],
-                                [store, i64, ['i64->ptr', obj], 0, ['and', [load, i64, ['i64->ptr', src], 0], -5]]
+                                [store, i64, ['i64->ptr', obj], 0, ['or', [shl, total, 8], 248]]
                             ]
                         ]
                     ],
@@ -4784,7 +4784,7 @@ xa_air_rt_w1d_u8_2d_b() ->
                                 'let',
                                 [[src, i64, ['-', ['val->i64', d], 5]]],
                                 [memcpy, ['i64->ptr', ['+', obj, 8]], ['i64->ptr', ['+', src, 8]], ['-', total, 8]],
-                                [store, i64, ['i64->ptr', obj], 0, ['and', [load, i64, ['i64->ptr', src], 0], -5]]
+                                [store, i64, ['i64->ptr', obj], 0, ['or', [shl, total, 8], 248]]
                             ]
                         ]
                     ],

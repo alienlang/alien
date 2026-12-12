@@ -366,16 +366,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_sym("i64"),
           sexp(al_sym("i64->ptr"), al_sym("obj")),
           int64_t{0},
-          sexp(
-            al_sym("and"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("dsrc")),
-              int64_t{0}
-            ),
-            int64_t{-5}
-          )
+          sexp(al_sym("or"), sexp(al_sym("shl"), al_sym("total"), int64_t{8}), int64_t{136})
         ),
         sexp(
           al_sym("ret"),

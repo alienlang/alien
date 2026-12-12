@@ -5382,7 +5382,7 @@ fn xa_air_rt_w1f_clone_u8v_routine() -> Val {
                     sym("i64"),
                     vec![sym("i64->ptr"), sym("obj")],
                     0,
-                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("dsrc")], 0], -5]
+                    vec![sym("or"), vec![sym("shl"), sym("total"), 8], 248]
                 ],
                 vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("obj"), 5]]]
             ]
@@ -5430,7 +5430,7 @@ fn xa_air_rt_w1f_clone_i32v_routine() -> Val {
                     sym("i64"),
                     vec![sym("i64->ptr"), sym("obj")],
                     0,
-                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("dsrc")], 0], -5]
+                    vec![sym("or"), vec![sym("shl"), sym("total"), 8], 184]
                 ],
                 vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("obj"), 5]]]
             ]

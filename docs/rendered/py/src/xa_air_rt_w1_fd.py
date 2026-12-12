@@ -4745,7 +4745,7 @@ def xa_air_rt_w1f_clone_u8v_routine():
                     sym("i64"),
                     [sym("i64->ptr"), sym("obj")],
                     0,
-                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("dsrc")], 0], -5]
+                    [sym("or"), [sym("shl"), sym("total"), 8], 248]
                 ],
                 [sym("ret"), [sym("i64->val"), [sym("or"), sym("obj"), 5]]]
             ]
@@ -4786,7 +4786,7 @@ def xa_air_rt_w1f_clone_i32v_routine():
                     sym("i64"),
                     [sym("i64->ptr"), sym("obj")],
                     0,
-                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("dsrc")], 0], -5]
+                    [sym("or"), [sym("shl"), sym("total"), 8], 184]
                 ],
                 [sym("ret"), [sym("i64->val"), [sym("or"), sym("obj"), 5]]]
             ]

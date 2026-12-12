@@ -72,7 +72,7 @@ xa_air_rt_w1r5_clone_i64v_routine() ->
                 'let*',
                 [[obj, i64, [call, "rt_alloc", total]], [dsrc, i64, ['-', ['val->i64', dst], 5]]],
                 [memcpy, ['i64->ptr', ['+', obj, 8]], ['i64->ptr', ['+', dsrc, 8]], ['-', total, 8]],
-                [store, i64, ['i64->ptr', obj], 0, ['and', [load, i64, ['i64->ptr', dsrc], 0], -5]],
+                [store, i64, ['i64->ptr', obj], 0, ['or', [shl, total, 8], 136]],
                 [ret, ['i64->val', ['or', obj, 5]]]
             ]
         ]
