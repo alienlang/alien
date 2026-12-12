@@ -5299,7 +5299,7 @@ xa_be_x64_lf_sink1(Ins, Xs, Cnt, Moved, Acc) ->
             end
     end.
 
-%% Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` with its adjacent `sar`/`187`/latch ops (100% flag-free & terminating).
+%% Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 256/32` with its adjacent `sar`/`187`/latch ops.
 % local
 xa_be_x64_lf_norm_leas(Xs, Cnt, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -5307,7 +5307,7 @@ xa_be_x64_lf_norm_leas(Xs, Cnt, Acc) ->
         false ->
             Ins = al_car(Xs),
             R1 = al_cdr(Xs),
-            HoistP = case (al_car(Ins) =:= 14) of
+            HoistP = case case (al_car(Ins) =:= 14) of
                 true ->
                     case (al_nth(2, Ins) =:= Cnt) of
                         true ->
@@ -5320,6 +5320,12 @@ xa_be_x64_lf_norm_leas(Xs, Cnt, Acc) ->
                         false -> nil
                     end;
                 false -> nil
+            end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    ((al_car(Ins) =:= 11) andalso
+                        (al_nth(1, Ins) =:= Cnt) andalso
+                        ((al_nth(2, Ins) =:= 256) orelse (al_nth(2, Ins) =:= 32)))
             end,
             case al_truthy(HoistP) of
                 true ->

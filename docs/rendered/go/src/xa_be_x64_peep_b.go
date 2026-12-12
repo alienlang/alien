@@ -5244,7 +5244,7 @@ func xaBeX64LfSink1(ins any, xs any, cnt any, moved any, acc any) any {
 	}
 }
 
-// Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` with its adjacent `sar`/`187`/latch ops (100% flag-free & terminating).
+// Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 256/32` with its adjacent `sar`/`187`/latch ops.
 // local
 func xaBeX64LfNormLeas(xs any, cnt any, acc any) any {
 	if (xs == nil) {
@@ -5252,19 +5252,24 @@ func xaBeX64LfNormLeas(xs any, cnt any, acc any) any {
 	} else {
 		ins := alHead(xs)
 		r1 := alTail(xs)
-		hoistP := alAnd(
-			(alHead(ins) == 14),
+		hoistP := alOr(
+			alAnd(
+				(alHead(ins) == 14),
+				func() any {
+					return alAnd(
+						(nth(2, ins) == cnt),
+						func() any {
+							return func() any {
+								d := nth(1, ins)
+								k := nth(3, ins)
+								return (((d == cnt) && (k == 256)) || ((!(d == cnt)) && ((k == 64) || (k == 128) || (k == 192))))
+							}()
+						},
+					)
+				},
+			),
 			func() any {
-				return alAnd(
-					(nth(2, ins) == cnt),
-					func() any {
-						return func() any {
-							d := nth(1, ins)
-							k := nth(3, ins)
-							return (((d == cnt) && (k == 256)) || ((!(d == cnt)) && ((k == 64) || (k == 128) || (k == 192))))
-						}()
-					},
-				)
+				return ((alHead(ins) == 11) && (nth(1, ins) == cnt) && ((nth(2, ins) == 256) || (nth(2, ins) == 32)))
 			},
 		)
 		if alTruthy(hoistP) {

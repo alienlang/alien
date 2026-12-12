@@ -4824,7 +4824,7 @@ function xaBeX64LfSink1(ins: unknown, xs: unknown, cnt: unknown, moved: unknown,
   }
 }
 
-/** Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` with its adjacent `sar`/`187`/latch ops (100% flag-free & terminating). */
+/** Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 256/32` with its adjacent `sar`/`187`/latch ops. */
 // local
 function xaBeX64LfNormLeas(xs: unknown, cnt: unknown, acc: unknown): unknown {
   if ((xs === null)) {
@@ -4832,24 +4832,33 @@ function xaBeX64LfNormLeas(xs: unknown, cnt: unknown, acc: unknown): unknown {
   } else {
     const ins = head(xs);
     const r1 = tail(xs);
-    const hoistP = (
-      (head(ins) === 14n)
-        ? (
-          (nth(2n, ins) === cnt)
-            ? (() => {
-              const d = nth(1n, ins);
-              const k = nth(3n, ins);
-              return (
-                (al_bool((d === cnt)) && al_bool((k === 256n))) ||
-                (
-                  al_bool((!(d === cnt))) &&
-                  (al_bool((k === 64n)) || (al_bool((k === 128n)) || al_bool((k === 192n))))
-                )
-              );
-            })()
-            : null
+    const hoistP = al_or(
+      (
+        (head(ins) === 14n)
+          ? (
+            (nth(2n, ins) === cnt)
+              ? (() => {
+                const d = nth(1n, ins);
+                const k = nth(3n, ins);
+                return (
+                  (al_bool((d === cnt)) && al_bool((k === 256n))) ||
+                  (
+                    al_bool((!(d === cnt))) &&
+                    (al_bool((k === 64n)) || (al_bool((k === 128n)) || al_bool((k === 192n))))
+                  )
+                );
+              })()
+              : null
+          )
+          : null
+      ),
+      () => (
+        al_bool((head(ins) === 11n)) &&
+        (
+          al_bool((nth(1n, ins) === cnt)) &&
+          (al_bool((nth(2n, ins) === 256n)) || al_bool((nth(2n, ins) === 32n)))
         )
-        : null
+      )
     );
     if (al_truthy(hoistP)) {
       const sr = xaBeX64LfSink1(ins, r1, cnt, null, null);
