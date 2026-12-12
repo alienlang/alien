@@ -297,18 +297,26 @@ fun xaAirRtW1fFdPreadRoutine(): Any? {
                     )
                 ),
                 listOf(
-                    "let",
-                    listOf(listOf("oo", "i64", listOf("-", listOf("val->i64", "out"), 2L))),
-                    listOf("store", "i64", listOf("i64->ptr", "oo"), 8L, "done"),
+                    "if",
+                    listOf("<", "done", "rlen"),
                     listOf(
-                        "store",
-                        "i8",
-                        listOf("i64->ptr", listOf("+", "oo", 16L)),
-                        "done",
-                        listOf("trunc", "i8", 0L)
-                    ),
-                    listOf("ret", "out")
-                )
+                        "if",
+                        listOf("==", "done", 0L),
+                        listOf("ret", listOf("data", "rt_d_empty")),
+                        listOf(
+                            "let",
+                            listOf(listOf("shrunk", "val", listOf("call", "rt_str_alloc", "done"))),
+                            listOf(
+                                "memcpy",
+                                listOf("i64->ptr", listOf("+", listOf("-", listOf("val->i64", "shrunk"), 2L), 16L)),
+                                listOf("i64->ptr", listOf("+", listOf("-", listOf("val->i64", "out"), 2L), 16L)),
+                                "done"
+                            ),
+                            listOf("ret", "shrunk")
+                        )
+                    )
+                ),
+                listOf("ret", "out")
             )
         )
     )
@@ -528,13 +536,42 @@ fun xaAirRtW1fFdPreadU8Routine(): Any? {
                     )
                 ),
                 listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", listOf("-", listOf("val->i64", "u8v"), 5L)),
-                    8L,
-                    "done"
-                ),
-                listOf("ret", "u8v")
+                    "let*",
+                    listOf(
+                        listOf("obj0", "i64", listOf("-", listOf("val->i64", "u8v"), 5L)),
+                        listOf("totb", "i64", listOf("and", listOf("+", listOf("+", 16L, "done"), 7L), -8L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", "totb", listOf("shr", listOf("load", "i64", listOf("i64->ptr", "obj0"), 0L), 8L)),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf("p", "i64", listOf("call", "rt_alloc", "totb")),
+                                listOf("pp", "ptr", listOf("i64->ptr", "p"))
+                            ),
+                            listOf("store", "i64", "pp", 0L, listOf("or", listOf("shl", "totb", 8L), 248L)),
+                            listOf("store", "i64", "pp", 8L, "done"),
+                            listOf(
+                                "if",
+                                listOf(">", "done", 0L),
+                                listOf(
+                                    "progn",
+                                    listOf("store", "i64", "pp", listOf("-", "totb", 8L), 0L),
+                                    listOf(
+                                        "memcpy",
+                                        listOf("i64->ptr", listOf("+", "p", 16L)),
+                                        listOf("i64->ptr", listOf("+", listOf("-", listOf("val->i64", "u8v"), 5L), 16L)),
+                                        "done"
+                                    )
+                                )
+                            ),
+                            listOf("ret", listOf("i64->val", listOf("or", "p", 5L)))
+                        )
+                    ),
+                    listOf("store", "i64", listOf("i64->ptr", "obj0"), 8L, "done"),
+                    listOf("ret", "u8v")
+                )
             )
         )
     )
@@ -2905,7 +2942,7 @@ fun xaAirRtW1fU8SetWordRoutine(): Any? {
                                             "i64",
                                             listOf("i64->ptr", "obj"),
                                             0L,
-                                            listOf("and", listOf("load", "i64", listOf("i64->ptr", "src"), 0L), -5L)
+                                            listOf("or", listOf("shl", "total", 8L), 248L)
                                         )
                                     )
                                 )
@@ -3667,7 +3704,7 @@ private fun xaAirRtW1fU8CopySlowRoutine(): Any? {
                         "i64",
                         listOf("i64->ptr", "obj"),
                         0L,
-                        listOf("and", listOf("load", "i64", listOf("i64->ptr", "dsrc"), 0L), -5L)
+                        listOf("or", listOf("shl", "total", 8L), 248L)
                     ),
                     listOf(
                         "memcpy",
@@ -4180,7 +4217,7 @@ fun xaAirRtW1fU8FillRoutine(): Any? {
                                     "i64",
                                     listOf("i64->ptr", "obj"),
                                     0L,
-                                    listOf("and", listOf("load", "i64", listOf("i64->ptr", "dsrc"), 0L), -5L)
+                                    listOf("or", listOf("shl", "total", 8L), 248L)
                                 )
                             )
                         )

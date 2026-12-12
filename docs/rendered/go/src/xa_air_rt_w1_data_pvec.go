@@ -13626,7 +13626,16 @@ func xaAirRtW1dPvecHash() any {
 					[]any{alSym("mask"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ctx"), 16}},
 					[]any{alSym("salt"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ctx"), 24}},
 					[]any{alSym("used"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ctx"), 32}},
-					[]any{alSym("lim"), alSym("i64"), []any{alSym("+"), []any{alSym("shr"), alSym("mask"), 1}, 1}},
+					[]any{
+						alSym("lim"),
+						alSym("i64"),
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("mask"), 33554431},
+							[]any{alSym("+"), alSym("mask"), 2},
+							[]any{alSym("+"), []any{alSym("shr"), alSym("mask"), 1}, 1},
+						},
+					},
 				},
 				[]any{
 					alSym("while"),
@@ -13880,6 +13889,7 @@ func xaAirRtW1dPvecHash() any {
 									[]any{
 										alSym("and"),
 										[]any{alSym("<"), alSym("j"), alSym("ns")},
+										[]any{alSym("<"), alSym("cap"), 33554432},
 										[]any{alSym(">="), []any{alSym("shl"), alSym("used"), 1}, alSym("cap")},
 									},
 									[]any{
@@ -13891,9 +13901,13 @@ func xaAirRtW1dPvecHash() any {
 												[]any{
 													alSym("if"),
 													[]any{
-														alSym(">"),
-														[]any{alSym("udiv"), []any{alSym("*"), alSym("used"), alSym("ns")}, alSym("j")},
-														alSym("cap"),
+														alSym("and"),
+														[]any{alSym("<"), alSym("cap"), 16777216},
+														[]any{
+															alSym(">"),
+															[]any{alSym("udiv"), []any{alSym("*"), alSym("used"), alSym("ns")}, alSym("j")},
+															alSym("cap"),
+														},
 													},
 													[]any{alSym("shl"), alSym("cap"), 2},
 													[]any{alSym("shl"), alSym("cap"), 1},
@@ -14039,7 +14053,16 @@ func xaAirRtW1dPvecHashSum() any {
 					[]any{alSym("mask"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ctx"), 8}},
 					[]any{alSym("salt"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ctx"), 16}},
 					[]any{alSym("used"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ctx"), 24}},
-					[]any{alSym("lim"), alSym("i64"), []any{alSym("+"), []any{alSym("shr"), alSym("mask"), 1}, 1}},
+					[]any{
+						alSym("lim"),
+						alSym("i64"),
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("mask"), 33554431},
+							[]any{alSym("+"), alSym("mask"), 2},
+							[]any{alSym("+"), []any{alSym("shr"), alSym("mask"), 1}, 1},
+						},
+					},
 				},
 				[]any{
 					alSym("while"),
@@ -14363,6 +14386,7 @@ func xaAirRtW1dPvecHashSum() any {
 											[]any{
 												alSym("and"),
 												[]any{alSym("<"), alSym("i"), alSym("hi")},
+												[]any{alSym("<"), alSym("cap"), 33554432},
 												[]any{alSym(">="), []any{alSym("shl"), alSym("used"), 1}, alSym("cap")},
 											},
 											[]any{
@@ -14374,13 +14398,17 @@ func xaAirRtW1dPvecHashSum() any {
 														[]any{
 															alSym("if"),
 															[]any{
-																alSym(">"),
+																alSym("and"),
+																[]any{alSym("<"), alSym("cap"), 16777216},
 																[]any{
-																	alSym("udiv"),
-																	[]any{alSym("*"), alSym("used"), alSym("n")},
-																	[]any{alSym("-"), alSym("i"), alSym("lo")},
+																	alSym(">"),
+																	[]any{
+																		alSym("udiv"),
+																		[]any{alSym("*"), alSym("used"), alSym("n")},
+																		[]any{alSym("-"), alSym("i"), alSym("lo")},
+																	},
+																	alSym("cap"),
 																},
-																alSym("cap"),
 															},
 															[]any{alSym("shl"), alSym("cap"), 2},
 															[]any{alSym("shl"), alSym("cap"), 1},

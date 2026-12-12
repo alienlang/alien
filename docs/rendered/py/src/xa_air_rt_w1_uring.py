@@ -2120,6 +2120,72 @@ def xa_air_rt_w1u_pread_impl_routine():
                                             ]
                                         ],
                                         [sym("if"), [sym("!="), sym("use_mm"), 0], [sym("sys-void"), sym("munmap"), sym("mm_ptr"), 24576]],
+                                        [
+                                            sym("let"),
+                                            [[sym("si"), sym("i64"), 0]],
+                                            [
+                                                sym("while"),
+                                                [sym("<"), sym("si"), sym("ln")],
+                                                [
+                                                    sym("let*"),
+                                                    [
+                                                        [sym("out_p3"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out_v")], 5], 16]],
+                                                        [
+                                                            sym("u8v3"),
+                                                            sym("val"),
+                                                            [sym("load"), sym("val"), [sym("i64->ptr"), sym("out_p3")], [sym("*"), sym("si"), 8]]
+                                                        ],
+                                                        [sym("obj3"), sym("i64"), [sym("-"), [sym("val->i64"), sym("u8v3")], 5]],
+                                                        [sym("act"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj3")], 8]],
+                                                        [sym("totb"), sym("i64"), [sym("and"), [sym("+"), [sym("+"), 16, sym("act")], 7], -8]]
+                                                    ],
+                                                    [
+                                                        sym("if"),
+                                                        [
+                                                            sym("!="),
+                                                            sym("totb"),
+                                                            [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj3")], 0], 8]
+                                                        ],
+                                                        [
+                                                            sym("let*"),
+                                                            [
+                                                                [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
+                                                                [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
+                                                            ],
+                                                            [sym("store"), sym("i64"), sym("pp"), 0, [sym("or"), [sym("shl"), sym("totb"), 8], 248]],
+                                                            [sym("store"), sym("i64"), sym("pp"), 8, sym("act")],
+                                                            [
+                                                                sym("if"),
+                                                                [sym(">"), sym("act"), 0],
+                                                                [
+                                                                    sym("progn"),
+                                                                    [sym("store"), sym("i64"), sym("pp"), [sym("-"), sym("totb"), 8], 0],
+                                                                    [
+                                                                        sym("memcpy"),
+                                                                        [sym("i64->ptr"), [sym("+"), sym("p"), 16]],
+                                                                        [sym("i64->ptr"), [sym("+"), [sym("-"), [sym("val->i64"), sym("u8v3")], 5], 16]],
+                                                                        sym("act")
+                                                                    ]
+                                                                ]
+                                                            ],
+                                                            [
+                                                                sym("let"),
+                                                                [
+                                                                    [sym("nv"), sym("val"), [sym("i64->val"), [sym("or"), sym("p"), 5]]],
+                                                                    [
+                                                                        sym("slot_addr"),
+                                                                        sym("i64"),
+                                                                        [sym("+"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out_v")], 5], 16], [sym("*"), sym("si"), 8]]
+                                                                    ]
+                                                                ],
+                                                                [sym("call-void"), "rt_rem_slot", sym("slot_addr"), [sym("val->i64"), sym("nv")]]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ],
+                                                [sym("set!"), sym("si"), [sym("+"), sym("si"), 1]]
+                                            ]
+                                        ],
                                         [sym("ret"), sym("out_v")]
                                     ]
                                 ]

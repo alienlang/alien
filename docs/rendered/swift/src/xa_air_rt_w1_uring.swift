@@ -1599,6 +1599,57 @@ func xaAirRtW1uPreadImplRoutine() -> Any? {
                                             ]
                                         ],
                                         ["if", ["!=", "use_mm", 0], ["sys-void", "munmap", "mm_ptr", 24576]],
+                                        [
+                                            "let",
+                                            [["si", "i64", 0]],
+                                            [
+                                                "while",
+                                                ["<", "si", "ln"],
+                                                [
+                                                    "let*",
+                                                    [
+                                                        ["out_p3", "i64", ["+", ["-", ["val->i64", "out_v"], 5], 16]],
+                                                        ["u8v3", "val", ["load", "val", ["i64->ptr", "out_p3"], ["*", "si", 8]]],
+                                                        ["obj3", "i64", ["-", ["val->i64", "u8v3"], 5]],
+                                                        ["act", "i64", ["load", "i64", ["i64->ptr", "obj3"], 8]],
+                                                        ["totb", "i64", ["and", ["+", ["+", 16, "act"], 7], -8]]
+                                                    ],
+                                                    [
+                                                        "if",
+                                                        ["!=", "totb", ["shr", ["load", "i64", ["i64->ptr", "obj3"], 0], 8]],
+                                                        [
+                                                            "let*",
+                                                            [["p", "i64", ["call", "rt_alloc", "totb"]], ["pp", "ptr", ["i64->ptr", "p"]]],
+                                                            ["store", "i64", "pp", 0, ["or", ["shl", "totb", 8], 248]],
+                                                            ["store", "i64", "pp", 8, "act"],
+                                                            [
+                                                                "if",
+                                                                [">", "act", 0],
+                                                                [
+                                                                    "progn",
+                                                                    ["store", "i64", "pp", ["-", "totb", 8], 0],
+                                                                    [
+                                                                        "memcpy",
+                                                                        ["i64->ptr", ["+", "p", 16]],
+                                                                        ["i64->ptr", ["+", ["-", ["val->i64", "u8v3"], 5], 16]],
+                                                                        "act"
+                                                                    ]
+                                                                ]
+                                                            ],
+                                                            [
+                                                                "let",
+                                                                [
+                                                                    ["nv", "val", ["i64->val", ["or", "p", 5]]],
+                                                                    ["slot_addr", "i64", ["+", ["+", ["-", ["val->i64", "out_v"], 5], 16], ["*", "si", 8]]]
+                                                                ],
+                                                                ["call-void", "rt_rem_slot", "slot_addr", ["val->i64", "nv"]]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ],
+                                                ["set!", "si", ["+", "si", 1]]
+                                            ]
+                                        ],
                                         ["ret", "out_v"]
                                     ]
                                 ]
