@@ -29,38 +29,22 @@ All five arms load identical binary fixtures (`grid.bin`, `road.bin`, `ch.bin`) 
 
 ## Reference Results (5 Interleaved Rounds, Pinned Core)
 
-Medians of 5 interleaved rounds pinned to one core on a shared x86-64 host (load average 15.6 to 22.0, GCC 15.2.1 `-O3 -march=native`, Go 1.27.3, Node v24.19.0, Python 3.14.10; see `bench/pathfind/results.json`). Single-core `taskset` pinning serializes V8's background JIT/GC threads onto the same core as JS execution, so relative Node.js timings shift on quiet or multi-core runs:
+Medians of 5 interleaved rounds pinned to one core on a shared x86-64 host (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 24, GCC 15.2.1 `-O3 -march=native`, Go 1.27.3, Node v24.19.0, Python 3.14.10; see [`results.json`](results.json)). Single-core `taskset` pinning serializes V8's background JIT/GC threads onto the same core as JS execution, so relative Node.js timings shift on quiet or multi-core runs:
 
-- **`grid_astar` (512x512, 200 queries):**
-  - **Alien `-O2`:** 196.0 ms
-  - **C `-O3`:** 109.5 ms
-  - **Go 1.27:** 169.0 ms
-  - **Node v24:** 296.8 ms
-  - **Python 3.14:** 3,743.5 ms
-- **`grid_jps` (512x512, 200 queries):**
-  - **Alien `-O2`:** 26.0 ms
-  - **C `-O3`:** 16.3 ms
-  - **Go 1.27:** 19.6 ms
-  - **Node v24:** 90.9 ms
-  - **Python 3.14:** 1,110.1 ms
-- **`road_bidir` (50k nodes, 200 queries):**
-  - **Alien `-O2`:** 529.7 ms
-  - **C `-O3`:** 211.9 ms
-  - **Go 1.27:** 402.4 ms
-  - **Node v24:** 567.5 ms
-  - **Python 3.14:** 4,780.4 ms
-- **`road_ch` (50k nodes, 2,000 queries):**
-  - **Alien `-O2`:** 238.6 ms
-  - **C `-O3`:** 142.1 ms
-  - **Go 1.27:** 181.1 ms
-  - **Node v24:** 314.6 ms
-  - **Python 3.14:** 2,271.6 ms
+- **`grid_astar` (512x512, 200 queries, Active WIP vs C/Go):**
+  - **Alien `-O2`:** 191.0 ms (beats Node 295.6 ms, Python 3,545.2 ms; trails C 107.3 ms, Go 166.6 ms)
+- **`grid_jps` (512x512, 200 queries, Active WIP vs C/Go):**
+  - **Alien `-O2`:** 24.6 ms (beats Node 90.4 ms, Python 1,106.8 ms; trails C 15.6 ms, Go 19.8 ms)
+- **`road_bidir` (50k nodes, 200 queries, Active WIP vs C/Go):**
+  - **Alien `-O2`:** 541.1 ms (beats Node 590.2 ms, Python 4,797.7 ms; trails C 232.2 ms, Go 406.5 ms)
+- **`road_ch` (50k nodes, 2,000 queries, Active WIP vs C/Go):**
+  - **Alien `-O2`:** 254.4 ms (beats Node 340.0 ms, Python 2,464.6 ms; trails C 159.1 ms, Go 201.3 ms)
 
-In pure Alien `-O2`, JPS runs 7.52x faster than A* on the 512x512 map with identical optimal path costs, and Contraction Hierarchies runs 22.2x faster per query than Bidirectional Dijkstra on the 50,000-node road network with identical shortest-path distances and unpacked paths.
+In pure Alien `-O2`, JPS runs 7.77x faster than A* on the 512x512 map with identical optimal path costs, and Contraction Hierarchies runs 21.3x faster per query than Bidirectional Dijkstra on the 50,000-node road network with identical shortest-path distances and unpacked paths.
 
 ## Open Compiler Optimization Opportunities
 
-Hardware counter profiling (`perf stat`) on `road_bidir` shows Alien incurs 28% fewer L1 data-cache misses than C `-O3` (30.0M vs 41.4M) thanks to its single-buffer packed 1-word 4-ary heap, while executing more instructions and branches due to remaining compiler-level optimization opportunities:
+All four pathfinding workloads remain **Active WIP** vs C `-O3` and Go. Hardware counter profiling (`perf stat`) on `road_bidir` shows Alien incurs 28% fewer L1 data-cache misses than C `-O3` (30.0M vs 41.4M) thanks to its single-buffer packed 1-word 4-ary heap, while executing more instructions and branches due to remaining compiler-level optimization opportunities:
 
 - **Inter-procedural `pwf` writability propagation:** Calling small private `def-` heap/relaxation helpers (`pheap-up-at`, `pheap-dn-at`, `bidir-relax-f`, `astar-i64-push`) re-checks `rt_w1d_vec_writable` across call boundaries even when the caller already proved the single `!i64-vec` buffer writable.
 - **Small `def-` helper inlining and range-aware BCE:** Inlining compact private heap/relaxation helpers and hoisting affine bounds checks over static heap and CSR index ranges will close the remaining instruction-count gap to C `-O3`.
