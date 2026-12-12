@@ -15203,10 +15203,16 @@ static bool rt_dcn_stream_live(const RtState *st, CUstream s) {
 
 /* Makes room for n more graveyard entries (buffers a live captured graph may still reference). */
 static bool rt_dcn_grave_reserve(RtDcnProdCtx *cx, int n) {
-    if (cx->n_grave + n <= cx->cap_grave) return true;
-    int nc = cx->cap_grave ? cx->cap_grave * 2 : 4;
-    while (nc < cx->n_grave + n) nc *= 2;
-    RtDcnGrave *ng = (RtDcnGrave *)realloc(cx->grave, (size_t)nc * sizeof(RtDcnGrave));
+    if (!cx || n < 0 || cx->n_grave < 0 || cx->cap_grave < 0) return false;
+    if (n == 0) return true;
+    if (n > INT_MAX - cx->n_grave) return false;
+    int need = cx->n_grave + n;
+    if (need <= cx->cap_grave) return true;
+    int nc = cx->cap_grave > 0 ? cx->cap_grave : 4;
+    while (nc < need) nc = (nc > INT_MAX / 2) ? need : nc * 2;
+    size_t gbytes = 0;
+    if (__builtin_mul_overflow((size_t)nc, sizeof(RtDcnGrave), &gbytes)) return false;
+    RtDcnGrave *ng = (RtDcnGrave *)realloc(cx->grave, gbytes);
     if (!ng) return false;
     cx->grave = ng;
     cx->cap_grave = nc;

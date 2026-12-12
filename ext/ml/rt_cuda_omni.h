@@ -7582,29 +7582,32 @@ static uint16_t rt_omni_le16(const unsigned char *p) { return (uint16_t)(p[0] | 
 /* Parses a RIFF/WAVE image (mono PCM16 or IEEE f32); on success sets data, nsamp, fmt and rate. */
 static bool rt_omni_parse_wav(const unsigned char *buf, size_t len, const unsigned char **data, uint64_t *nsamp,
                               int *fmt, uint32_t *rate) {
-    if (len < 12 || memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) return false;
-    size_t off = 12;
+    if (!buf || !data || !nsamp || !fmt || !rate) return false;
+    if (len < 12u || memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) return false;
+    size_t off = 12u;
     bool have_fmt = false;
     uint16_t bits = 0;
-    while (off + 8 <= len) {
-        uint32_t csz = rt_omni_le32(buf + off + 4);
-        size_t body = off + 8;
+    while (len - off >= 8u) {
+        uint32_t csz = rt_omni_le32(buf + off + 4u);
+        size_t body = off + 8u;
         if ((uint64_t)csz > (uint64_t)(len - body)) return false;
         if (memcmp(buf + off, "fmt ", 4) == 0) {
-            if (csz < 16) return false;
-            uint16_t af = rt_omni_le16(buf + body), ch = rt_omni_le16(buf + body + 2);
-            *rate = rt_omni_le32(buf + body + 4);
-            bits = rt_omni_le16(buf + body + 14);
-            if (ch != 1 || !((af == 1 && bits == 16) || (af == 3 && bits == 32))) return false;
+            if (csz < 16u) return false;
+            uint16_t af = rt_omni_le16(buf + body), ch = rt_omni_le16(buf + body + 2u);
+            *rate = rt_omni_le32(buf + body + 4u);
+            bits = rt_omni_le16(buf + body + 14u);
+            if (ch != 1u || !((af == 1u && bits == 16u) || (af == 3u && bits == 32u))) return false;
             *fmt = af;
             have_fmt = true;
         } else if (memcmp(buf + off, "data", 4) == 0) {
-            if (!have_fmt || bits == 0) return false;
+            if (!have_fmt || bits == 0u) return false;
             *data = buf + body;
             *nsamp = (uint64_t)csz / (uint64_t)(bits / 8u);
             return *rate >= 8000u && *rate <= 192000u;
         }
-        off = body + (size_t)csz + (size_t)(csz & 1u);
+        size_t pad = (size_t)(csz & 1u);
+        if (pad > len - body - (size_t)csz) break;
+        off = body + (size_t)csz + pad;
     }
     return false;
 }
