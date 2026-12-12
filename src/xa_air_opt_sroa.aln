@@ -2925,9 +2925,17 @@
            (is-call (or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "call.rt")))
            (nogc-rt (and (equal op "call.rt")
                          (or (xa-air-opt-l-dp-nogc-call-p op (xa-air-inst-attrs ins))
-                             (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'sym)
+                             (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
                                   (equal (str (xa-air-v-op-arg1 (car as))) "rt_w1d_vec_writable"))))))
       (if (and is-call (not nogc-rt)) t (xa-air-uiv2-iv-gc-p iv (fx+ i 1) n)))))
+
+;; Iterates `xa-air-uiv2-pick-params` to a fixpoint so partner-slot chains (p0 -> p1 -> p2) close cleanly.
+(def- xa-air-uiv2-pick-fix (bps (h i64) bn body-set all-ks blocks (nb i64) valtbl frefs cm (only-pos i64))
+  (if (fx= (map-len cm) 0) nil
+    (let* ((sel (xa-air-uiv2-filter-pos (xa-air-uiv2-pick-params bps 0 h bn body-set all-ks blocks nb valtbl frefs cm nil) only-pos))
+           (cm1 (xa-air-uiv2-sel-pos-set sel (map))))
+      (if (or (null sel) (fx= (map-len cm1) (map-len cm))) sel
+        (xa-air-uiv2-pick-fix bps h bn body-set all-ks blocks nb valtbl frefs cm1 only-pos)))))
 
 ;; Finds the first eligible loop header or fixnum join block in `rpo` and unboxes its selected params.
 (def- xa-air-uiv2-try-rpo (fn rpo all-ks (blocks vec) preds-m idom be-m valtbl frefs inst-tgts (only-pos i64) f60-m)
@@ -2947,16 +2955,8 @@
          (let* ((body-set (xa-air-cs-loop-bfs bes h preds-m (put (map) h t)))
                 (body-ks (map-keys body-set))
                 (hot-gc (xa-air-uiv2-body-hot-gc-p body-ks blocks))
-                (cm0
-                  (cond
-                    (hot-gc (map))
-                    ((fx>= only-pos 0) (put (map) only-pos t))
-                    (t (xa-air-uiv2-cand-pos bps 0 frefs valtbl (map)))))
-                (sel0 (if (fx= (map-len cm0) 0) nil
-                        (xa-air-uiv2-filter-pos (xa-air-uiv2-pick-params bps 0 h bn body-set all-ks blocks (vec-len blocks) valtbl frefs cm0 nil) only-pos)))
-                (cm1 (xa-air-uiv2-sel-pos-set sel0 (map)))
-                (sel (if (null sel0) nil
-                       (xa-air-uiv2-filter-pos (xa-air-uiv2-pick-params bps 0 h bn body-set all-ks blocks (vec-len blocks) valtbl frefs cm1 nil) only-pos))))
+                (cm0 (cond (hot-gc (map)) ((fx>= only-pos 0) (put (map) only-pos t)) (t (xa-air-uiv2-cand-pos bps 0 frefs valtbl (map)))))
+                (sel (xa-air-uiv2-pick-fix bps h bn body-set all-ks blocks (vec-len blocks) valtbl frefs cm0 only-pos)))
            (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom be-m valtbl frefs inst-tgts only-pos f60-m)
              (xa-air-uiv2-apply-hdr fn blocks h bn body-ks sel valtbl idom f60-m))))
         (is-join
