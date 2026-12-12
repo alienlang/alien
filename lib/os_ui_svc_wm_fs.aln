@@ -188,26 +188,46 @@
                 (dfs/os-fs-desktop-new-awaiting usable-bytes))))
       (cons d0 (dfs/desktopfsstate-mount-phase d0))))
 
-  ;; Convert a list of DesktopVal items into a JSON vector.
-  (def- dv-list-to-vec ((xs (list dfs/DesktopVal)) (acc (vec any))) -> (vec any)
-    (if (null xs) acc (dv-list-to-vec (cdr xs) (vec-push acc (dv-to-json-val (car xs))))))
+  ;; Explicit frame for O(1)-stack iterative DesktopVal to JSON conversion.
+  (data DvJsonFrame
+    (DjfList (rem (list dfs/DesktopVal)) (acc (vec any)))
+    (DjfMap (src (map str dfs/DesktopVal)) (ks (list str)) (key str) (dst (map str any))))
 
-  ;; Convert a strictly-typed DesktopVal map into a JSON-serializable map.
-  (def- dv-map-loop ((ks (list str)) (src (map str dfs/DesktopVal)) (dst any)) -> any
-    (if (null ks) dst (dv-map-loop (cdr ks) src (put dst (car ks) (dv-to-json-val (get src (car ks)))))))
+  ;; Strictly self-tail-recursive O(1)-stack converter behind dv-map-to-json (mode 0 = enter, 1 = reduce).
+  (def- dv-to-json-iter ((mode i64) (cur any) (stk (list DvJsonFrame))) -> any
+    (cond
+      ((fx= mode 0)
+       (match cur
+         ((dfs/DvBool b) (dv-to-json-iter 1 (if b t (json/json-false)) stk))
+         ((dfs/DvI64 n) (dv-to-json-iter 1 n stk))
+         ((dfs/DvStr s) (dv-to-json-iter 1 s stk))
+         ((dfs/DvList xs)
+          (if (null xs)
+            (dv-to-json-iter 1 (vec) stk)
+            (dv-to-json-iter 0 (car xs) (cons (DjfList (cdr xs) (vec)) stk))))
+         ((dfs/DvMap m)
+          (let ((ks (map-keys m)))
+            (if (null ks)
+              (dv-to-json-iter 1 (map) stk)
+              (dv-to-json-iter 0 (get m (car ks)) (cons (DjfMap m (cdr ks) (car ks) (map)) stk)))))))
+      ((null stk) cur)
+      (t
+       (let ((rest (cdr stk)))
+         (match (car stk)
+           ((DjfList rem acc)
+            (let ((acc1 (vec-push acc cur)))
+              (if (null rem)
+                (dv-to-json-iter 1 acc1 rest)
+                (dv-to-json-iter 0 (car rem) (cons (DjfList (cdr rem) acc1) rest)))))
+           ((DjfMap src ks k dst)
+            (let ((dst1 (put dst k cur)))
+              (if (null ks)
+                (dv-to-json-iter 1 dst1 rest)
+                (dv-to-json-iter 0 (get src (car ks)) (cons (DjfMap src (cdr ks) (car ks) dst1) rest))))))))))
 
-  ;; Convert a strictly-typed DesktopVal into a JSON-serializable value (using json-false for nil bools).
-  (def- dv-to-json-val ((v dfs/DesktopVal)) -> any
-    (match v
-      ((dfs/DvBool b) (if b t (json/json-false)))
-      ((dfs/DvI64 n) n)
-      ((dfs/DvStr s) s)
-      ((dfs/DvList xs) (dv-list-to-vec xs (vec)))
-      ((dfs/DvMap m) (dv-map-loop (map-keys m) m (map)))))
-
-  ;; Convert a DesktopVal map to a JSON-serializable map.
+  ;; Convert a DesktopVal map to a JSON-serializable map in O(1) stack.
   (def- dv-map-to-json ((m (map str dfs/DesktopVal))) -> any
-    (dv-map-loop (map-keys m) m (map)))
+    (dv-to-json-iter 0 (dfs/DvMap m) nil))
 
   ;; Build JSON response string from a DesktopFsOut result.
   (def- dfs-out-json ((out dfs/DesktopFsOut)) -> str
