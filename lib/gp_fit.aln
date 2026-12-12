@@ -6,7 +6,7 @@
   (export GpModel gpmodel-kernel gpmodel-x gpmodel-y gpmodel-noise gpmodel-jitter gpmodel-lml
           GpPrediction gpprediction-mean gpprediction-variance gpprediction-covariance
           GpFitResult gpfitresult-model gpfitresult-trace gpfitresult-gradient gpfitresult-status GpVfe gpvfe-elbo
-          gp-fit gp-predict gp-lml-grad gp-optimize-lml gp-vfe-fit gp-vfe-predict)
+          gp-fit gp-predict gp-predict-pair-2d! gp-lml-grad gp-optimize-lml gp-vfe-fit gp-vfe-predict)
 
   ;; Inline inclusive comparisons reject unordered floating-point operands without call overhead.
   (defmacro le (a b) `(let ((_a ,a) (_b ,b)) (or (f64< _a _b) (f64= _a _b))))
@@ -16,7 +16,7 @@
 
   ;; Exact fit; only checked fits can introduce an instance.
   (struct GpModel (kernel k/GpKernel) (x f64-vec) (y f64-vec) (noise f64) (jitter f64)
-    (l f64-vec) (alpha f64-vec) (lml f64))
+    (l f64-vec) (invd f64-vec) (alpha f64-vec) (lml f64))
 
   ;; Latent predictions; covariance is empty when not requested.
   (struct GpPrediction (mean f64-vec) (variance f64-vec) (covariance f64-vec))
@@ -194,7 +194,8 @@
                   (q (f64-vec-dot y alpha))
                   (lml (f64- (f64* -0.5 q) (f64+ (log-diag 0.0 l (fx+ m 1) 0 (f64-vec-len l)) (f64* (f64 m) 0.9189385332046727)))))
              (if (and (k/gp-finite? lml) (k/gp-finite-vector? alpha))
-               (r/Ok (make-gpmodel kernel x y noise jitter l alpha lml)) (r/Err "gp: nonfinite exact fit"))))))))
+               (r/Ok (make-gpmodel kernel x y noise jitter l (inv-diag (f64-vec-make m 0.0) l m 0) alpha lml))
+               (r/Err "gp: nonfinite exact fit"))))))))
 
   ;; Computes the exact zero-mean model with specified observation variance and jitter.
   (def gp-fit ((lim k/GpLimits) (kernel k/GpKernel) (n int) (x f64-vec) (y f64-vec)
@@ -239,7 +240,7 @@
          (covariances (f64-vec-set (f64-vec-set out ij u) ji u) a v l n m i (fx+ j 1))))))
 
   ;; Fused 4x-unrolled forward solve L*x=a[ao..ao+n) + squared norm accumulation, reusing caller scratch buf x.
-  (def- fwd-sq-row ((x !f64-vec) (s f64) (sq f64) (diag f64) (a f64-vec) (ao i64) (l f64-vec)
+  (def- fwd-sq-row ((x !f64-vec) (s f64) (sq f64) (diag f64) (a f64-vec) (ao i64) (l f64-vec) (invd f64-vec)
                     (i i64) (j i64) (n i64) (ri i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ j 4) i)
@@ -249,22 +250,22 @@
               (p2 (f64* (f64-vec-ref l (fx+ k 2)) (f64-vec-ref x (fx+ j 2))))
               (p3 (f64* (f64-vec-ref l (fx+ k 3)) (f64-vec-ref x (fx+ j 3))))
               (ns (f64+ s (f64+ (f64+ p0 p1) (f64+ p2 p3)))))
-         (fwd-sq-row x ns sq diag a ao l i (fx+ j 4) n ri)))
+         (fwd-sq-row x ns sq diag a ao l invd i (fx+ j 4) n ri)))
       ((fx< j i)
        (let ((ns (f64+ s (f64* (f64-vec-ref l (fx+ ri j)) (f64-vec-ref x j)))))
-         (fwd-sq-row x ns sq diag a ao l i (fx+ j 1) n ri)))
-      (t (let* ((v (f64/ (f64- (f64-vec-ref a (fx+ ao i)) s) (f64-vec-ref l (fx+ ri i))))
+         (fwd-sq-row x ns sq diag a ao l invd i (fx+ j 1) n ri)))
+      (t (let* ((v (f64* (f64- (f64-vec-ref a (fx+ ao i)) s) (f64-vec-ref invd i)))
                 (nsq (f64+ sq (f64* v v)))
                 ((x1 !f64-vec) (f64-vec-set x i v))
                 (i1 (fx+ i 1)))
            (if (fx>= i1 n)
              (f64-vec-set x1 n (nonnegative (f64- diag nsq)))
-             (fwd-sq-row x1 0.0 nsq diag a ao l i1 0 n (fx+ ri n)))))))
+             (fwd-sq-row x1 0.0 nsq diag a ao l invd i1 0 n (fx+ ri n)))))))
 
-  ;; Fused 2-row forward solve L*[x0,x1] = [a[ao0..], a[ao1..]] reading L once for both rows (100% bit-exact).
+  ;; Fused 2-row forward solve L*[x0,x1] = [a[ao0..], a[ao1..]] reading L once for both rows using precomputed invd.
   ;; Uses buf of length 2*n + 2: x0 in [0..n), x1 in [n..2n), var0 in 2n, var1 in 2n+1.
   (def- fwd-sq-2rows ((buf !f64-vec) (s0 f64) (s1 f64) (sq0 f64) (sq1 f64) (diag f64) (a f64-vec) (ao0 i64)
-                      (l f64-vec) (i i64) (j i64) (n i64) (ri i64)) -> !f64-vec
+                      (l f64-vec) (invd f64-vec) (i i64) (j i64) (n i64) (ri i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ j 4) i)
        (let* ((k (fx+ ri j)) (jn (fx+ n j))
@@ -276,22 +277,22 @@
               (c2 (f64-vec-ref buf (fx+ jn 2))) (c3 (f64-vec-ref buf (fx+ jn 3)))
               (a1 (f64+ (f64+ (f64* l0 c0) (f64* l1 c1)) (f64+ (f64* l2 c2) (f64* l3 c3))))
               (ns0 (f64+ s0 a0)) (ns1 (f64+ s1 a1)))
-         (fwd-sq-2rows buf ns0 ns1 sq0 sq1 diag a ao0 l i (fx+ j 4) n ri)))
+         (fwd-sq-2rows buf ns0 ns1 sq0 sq1 diag a ao0 l invd i (fx+ j 4) n ri)))
       ((fx< j i)
        (let* ((lv (f64-vec-ref l (fx+ ri j)))
               (ns0 (f64+ s0 (f64* lv (f64-vec-ref buf j))))
               (ns1 (f64+ s1 (f64* lv (f64-vec-ref buf (fx+ n j))))))
-         (fwd-sq-2rows buf ns0 ns1 sq0 sq1 diag a ao0 l i (fx+ j 1) n ri)))
-      (t (let* ((lii (f64-vec-ref l (fx+ ri i)))
-                (v0 (f64/ (f64- (f64-vec-ref a (fx+ ao0 i)) s0) lii))
-                (v1 (f64/ (f64- (f64-vec-ref a (fx+ (fx+ ao0 n) i)) s1) lii))
+         (fwd-sq-2rows buf ns0 ns1 sq0 sq1 diag a ao0 l invd i (fx+ j 1) n ri)))
+      (t (let* ((il (f64-vec-ref invd i))
+                (v0 (f64* (f64- (f64-vec-ref a (fx+ ao0 i)) s0) il))
+                (v1 (f64* (f64- (f64-vec-ref a (fx+ (fx+ ao0 n) i)) s1) il))
                 (nsq0 (f64+ sq0 (f64* v0 v0))) (nsq1 (f64+ sq1 (f64* v1 v1)))
                 ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf i v0) (fx+ n i) v1))
                 (i1 (fx+ i 1)))
            (if (fx>= i1 n)
              (f64-vec-set (f64-vec-set b1 (fxshl n 1) (nonnegative (f64- diag nsq0)))
                (fx+ (fxshl n 1) 1) (nonnegative (f64- diag nsq1)))
-             (fwd-sq-2rows b1 0.0 0.0 nsq0 nsq1 diag a ao0 l i1 0 n (fx+ ri n)))))))
+             (fwd-sq-2rows b1 0.0 0.0 nsq0 nsq1 diag a ao0 l invd i1 0 n (fx+ ri n)))))))
 
   ;; Paired 2-row #505-BCE dot reading alpha[0..n) once for both a[ao0..ao0+n) and a[ao1..ao1+n) (exact left-to-right sum).
   (def- dot-k2-pair ((s0 f64) (s1 f64) (a f64-vec) (alpha f64-vec) (ao0 i64) (ao1 i64) (k i64)
@@ -304,7 +305,7 @@
         (dot-k2-pair ns0 ns1 a alpha ao0 ao1 (fx+ k 2) n2))))
 
   ;; Computes posterior mean and clipped variance in pairs (halving L and alpha reads) plus 1-row tail.
-  (def- predict-rows-fast ((buf !f64-vec) (a f64-vec) (alpha f64-vec) (l f64-vec) (diag f64) (n i64) (r i64)
+  (def- predict-rows-fast ((buf !f64-vec) (a f64-vec) (alpha f64-vec) (l f64-vec) (invd f64-vec) (diag f64) (n i64) (r i64)
                            (mm i64) (mu !f64-vec) (vs !f64-vec)) -> (values f64-vec f64-vec)
     (cond
       ((fx>= r mm) (values mu vs))
@@ -313,24 +314,24 @@
          (bind ((t0 f64) (t1 f64)) (dot-k2-pair 0.0 0.0 a alpha ao0 ao1 0 n2)
            (let* ((mr0 (if (fx< n2 n) (f64+ t0 (f64* (f64-vec-ref a (fx+ ao0 n2)) (f64-vec-ref alpha n2))) t0))
                   (mr1 (if (fx< n2 n) (f64+ t1 (f64* (f64-vec-ref a (fx+ ao1 n2)) (f64-vec-ref alpha n2))) t1))
-                  (l00 (f64-vec-ref l 0))
-                  (v0 (f64/ (f64-vec-ref a ao0) l00)) (v1 (f64/ (f64-vec-ref a ao1) l00))
+                  (il0 (f64-vec-ref invd 0))
+                  (v0 (f64* (f64-vec-ref a ao0) il0)) (v1 (f64* (f64-vec-ref a ao1) il0))
                   (s0 (f64* v0 v0)) (s1 (f64* v1 v1)) (nn2 (fxshl n 1))
                   ((b1 !f64-vec)
                    (if (fx<= n 1)
                      (f64-vec-set (f64-vec-set buf nn2 (nonnegative (f64- diag s0))) (fx+ nn2 1) (nonnegative (f64- diag s1)))
-                     (fwd-sq-2rows (f64-vec-set (f64-vec-set buf 0 v0) n v1) 0.0 0.0 s0 s1 diag a ao0 l 1 0 n n)))
+                     (fwd-sq-2rows (f64-vec-set (f64-vec-set buf 0 v0) n v1) 0.0 0.0 s0 s1 diag a ao0 l invd 1 0 n n)))
                   (vr0 (f64-vec-ref b1 nn2)) (vr1 (f64-vec-ref b1 (fx+ nn2 1))))
-             (predict-rows-fast b1 a alpha l diag n (fx+ r 2) mm
+             (predict-rows-fast b1 a alpha l invd diag n (fx+ r 2) mm
                (f64-vec-set (f64-vec-set mu r mr0) (fx+ r 1) mr1)
                (f64-vec-set (f64-vec-set vs r vr0) (fx+ r 1) vr1))))))
       (t (let* ((ao (fx* r n))
                 (mr (dot-k 0.0 a alpha ao 0 0 n))
-                (v0 (f64/ (f64-vec-ref a ao) (f64-vec-ref l 0)))
+                (v0 (f64* (f64-vec-ref a ao) (f64-vec-ref invd 0)))
                 ((b1 !f64-vec) (if (fx<= n 1) (f64-vec-set buf n (nonnegative (f64- diag (f64* v0 v0))))
-                                 (fwd-sq-row (f64-vec-set buf 0 v0) 0.0 (f64* v0 v0) diag a ao l 1 0 n n)))
+                                 (fwd-sq-row (f64-vec-set buf 0 v0) 0.0 (f64* v0 v0) diag a ao l invd 1 0 n n)))
                 (vr (f64-vec-ref b1 n)))
-           (predict-rows-fast b1 a alpha l diag n (fx+ r 1) mm (f64-vec-set mu r mr) (f64-vec-set vs r vr))))))
+           (predict-rows-fast b1 a alpha l invd diag n (fx+ r 1) mm (f64-vec-set mu r mr) (f64-vec-set vs r vr))))))
 
   ;; Inner exact posterior prediction body, eligible for arena scratch rewind when the Gram matrix fits in nursery.
   (def- gp-predict-body ((lim k/GpLimits) (model GpModel) (kernel k/GpKernel) (m int) (mm i64) (n i64)
@@ -343,7 +344,7 @@
                   (fx= (f64-vec-len (gpmodel-l model)) (fx* n n)))
            (bind ((mu f64-vec) (v f64-vec))
              (predict-rows-fast (f64-vec-make (if (fx>= mm 2) (fx+ (fxshl n 1) 2) (fx+ n 1)) 0.0)
-               a (gpmodel-alpha model) (gpmodel-l model) (k/gp-kernel-diagonal kernel)
+               a (gpmodel-alpha model) (gpmodel-l model) (gpmodel-invd model) (k/gp-kernel-diagonal kernel)
                n 0 mm (f64-vec-make mm 0.0) (f64-vec-make mm 0.0))
              (if (and (k/gp-finite-vector? mu) (k/gp-finite-vector? v))
                (r/Ok (make-gpprediction mu v empty))
@@ -361,6 +362,61 @@
                      (let ((c (covariances (f64-vec-make (fx* mm mm) 0.0) prior v l n mm 0 0)))
                        (if (k/gp-finite-vector? c) (r/Ok (make-gpprediction mu v c))
                          (r/Err "gp: nonfinite posterior covariance")))))))))))))
+
+  ;; In-place fused 2-row forward solve L*[x0,x1] = [buf[0..n), buf[n..2n)], using precomputed 1/L[i,i] (zero divsd).
+  (def- fwd-sq-2rows-inplace ((buf !f64-vec) (s0 f64) (s1 f64) (sq0 f64) (sq1 f64) (diag f64)
+                              (l f64-vec) (invd f64-vec) (i i64) (j i64) (n i64) (ri i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) i)
+       (let* ((k (fx+ ri j)) (jn (fx+ n j))
+              (l0 (f64-vec-ref l k)) (l1 (f64-vec-ref l (fx+ k 1)))
+              (l2 (f64-vec-ref l (fx+ k 2))) (l3 (f64-vec-ref l (fx+ k 3)))
+              (a0 (f64+ (f64+ (f64* l0 (f64-vec-ref buf j)) (f64* l1 (f64-vec-ref buf (fx+ j 1))))
+                        (f64+ (f64* l2 (f64-vec-ref buf (fx+ j 2))) (f64* l3 (f64-vec-ref buf (fx+ j 3))))))
+              (c0 (f64-vec-ref buf jn)) (c1 (f64-vec-ref buf (fx+ jn 1)))
+              (c2 (f64-vec-ref buf (fx+ jn 2))) (c3 (f64-vec-ref buf (fx+ jn 3)))
+              (a1 (f64+ (f64+ (f64* l0 c0) (f64* l1 c1)) (f64+ (f64* l2 c2) (f64* l3 c3))))
+              (ns0 (f64+ s0 a0)) (ns1 (f64+ s1 a1)))
+         (fwd-sq-2rows-inplace buf ns0 ns1 sq0 sq1 diag l invd i (fx+ j 4) n ri)))
+      ((fx< j i)
+       (let* ((lv (f64-vec-ref l (fx+ ri j)))
+              (ns0 (f64+ s0 (f64* lv (f64-vec-ref buf j))))
+              (ns1 (f64+ s1 (f64* lv (f64-vec-ref buf (fx+ n j))))))
+         (fwd-sq-2rows-inplace buf ns0 ns1 sq0 sq1 diag l invd i (fx+ j 1) n ri)))
+      (t (let* ((il (f64-vec-ref invd i))
+                (v0 (f64* (f64- (f64-vec-ref buf i) s0) il))
+                (v1 (f64* (f64- (f64-vec-ref buf (fx+ n i)) s1) il))
+                (nsq0 (f64+ sq0 (f64* v0 v0))) (nsq1 (f64+ sq1 (f64* v1 v1)))
+                ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf i v0) (fx+ n i) v1))
+                (i1 (fx+ i 1)))
+           (if (fx>= i1 n)
+             (let* ((nn2 (fxshl n 1))
+                    (vr0 (nonnegative (f64- diag nsq0))) (vr1 (nonnegative (f64- diag nsq1)))
+                    (ok (and (f64= (f64- vr0 vr0) 0.0) (f64= (f64- vr1 vr1) 0.0))))
+               (f64-vec-set (f64-vec-set b1 (fx+ nn2 1) (if ok vr0 (f64/ 0.0 0.0))) (fx+ nn2 3) vr1))
+             (fwd-sq-2rows-inplace b1 0.0 0.0 nsq0 nsq1 diag l invd i1 0 n (fx+ ri n)))))))
+
+  ;; Zero-alloc 2D paired posterior prediction reading (p0,p1,m0,m1) from buf[2n..2n+3] and writing mu0,var0,mu1,var1 there.
+  (def gp-predict-pair-2d! ((lim k/GpLimits) (model GpModel) (buf !f64-vec)) -> !f64-vec
+    (let* ((n (f64-vec-len (gpmodel-y model))) (nn2 (fxshl n 1)) (nan (f64/ 0.0 0.0)))
+      (if (not (and (fx> n 0) (fx>= (f64-vec-len buf) (fx+ nn2 4)) (k/gp-limits-valid? lim)
+                    (k/gp-size-ok? lim 2 n) (fx= (f64-vec-len (gpmodel-alpha model)) n)
+                    (fx= (f64-vec-len (gpmodel-l model)) (fx* n n))))
+        (if (fx>= (f64-vec-len buf) (fx+ nn2 4)) (f64-vec-set buf (fx+ nn2 1) nan) buf)
+        (let* ((ker (gpmodel-kernel model))
+               ((b1 !f64-vec) (k/gp-gram-m52-iso-2d-dot! ker (gpmodel-x model) (gpmodel-alpha model) n buf)))
+          (if (not (f64= (f64-vec-ref b1 (fx+ nn2 3)) 1.0))
+            (f64-vec-set b1 (fx+ nn2 1) nan)
+            (let* ((l (gpmodel-l model)) (invd (gpmodel-invd model))
+                   (diag (k/gp-kernel-diagonal ker)) (il0 (f64-vec-ref invd 0))
+                   (v0 (f64* (f64-vec-ref b1 0) il0)) (v1 (f64* (f64-vec-ref b1 n) il0))
+                   (s0 (f64* v0 v0)) (s1 (f64* v1 v1)))
+              (if (fx<= n 1)
+                (let* ((vr0 (nonnegative (f64- diag s0))) (vr1 (nonnegative (f64- diag s1)))
+                       (ok (and (f64= (f64- vr0 vr0) 0.0) (f64= (f64- vr1 vr1) 0.0))))
+                  (f64-vec-set (f64-vec-set b1 (fx+ nn2 1) (if ok vr0 nan)) (fx+ nn2 3) vr1))
+                (fwd-sq-2rows-inplace (f64-vec-set (f64-vec-set b1 0 v0) n v1)
+                  0.0 0.0 s0 s1 diag l invd 1 0 n n))))))))
 
   ;; Produces latent posterior mean, variance, and optional full covariance for new rows.
   ;; Skips arena entry for m < 8 so inner BO sweep calls inside suggest's arena incur zero nested evacuations.

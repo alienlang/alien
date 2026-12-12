@@ -6,53 +6,52 @@ Pinned, interleaved six-language benchmark comparing Alien (`ann`, `-O2`) agains
 2. **PQ-16 ADC Scan**: 50,000 x 128-dim vectors compressed to 16-byte Product Quantization codes (`M=16`, `K=256`, `dsub=8`), scanning all 50,000 codes across 200 queries with exact FNV-1a top-10 ID checksum parity across all 6 arms.
 3. **Exact Brute-Force L2 Top-10 (1c and 8c)**: 10,000 x 128-dim L2 brute-force top-10 across 200 queries on 1 pinned core (`taskset -c 0`) and 8 pinned cores (`taskset -c 0-7`: Alien `pmap-vec`, C pthreads, Rust scoped threads, Go goroutines, Node worker threads, NumPy 8-thread OpenBLAS), gated on identical exact top-10 ID checksums across all arms.
 
-## Latest Results (5 Interleaved Rounds, Median ms)
+## Latest Results (3 Interleaved Rounds, Median ms, `results.json`)
 
 - **HNSW build (10k x 128d, M=16, efC=128):**
-  - **Alien (`-O2`):** **434.15**
-  - **C (`-O3`, AVX2+FMA):** 584.48
-  - **Rust (AVX2+FMA):** 494.38
-  - **Go:** 1059.57
-  - **Node V8:** 1676.47
-  - **Python/NumPy:** 21195.12
+  - **Alien (`-O2`):** **499.62**
+  - **C (`-O3`, AVX2+FMA):** 633.51
+  - **Rust (AVX2+FMA):** 564.64
+  - **Go:** 1192.22
+  - **Node V8:** 2075.92
+  - **Python/NumPy:** 23107.13
   - **Check:** recall >= 0.96
 - **HNSW query (1,000 top-10, efS=64):**
-  - **Alien (`-O2`):** **25.55**
-  - **C (`-O3`, AVX2+FMA):** 38.79
-  - **Rust (AVX2+FMA):** 35.25
-  - **Go:** 72.15
-  - **Node V8:** 125.54
-  - **Python/NumPy:** 800.76
+  - **Alien (`-O2`):** **31.10**
+  - **C (`-O3`, AVX2+FMA):** 44.27
+  - **Rust (AVX2+FMA):** 40.55
+  - **Go:** 85.41
+  - **Node V8:** 158.87
+  - **Python/NumPy:** 877.44
   - **Check:** recall = 0.9938 (all 6)
 - **PQ-16 ADC scan (50k x 128d, 200 queries):**
-  - **Alien (`-O2`):** 88.52
-  - **C (`-O3`, AVX2+FMA):** **42.74**
-  - **Rust (AVX2+FMA):** 55.00
-  - **Go:** 60.28
-  - **Node V8:** 182.43
-  - **Python/NumPy:** 992.11
+  - **Alien (`-O2`):** **45.93**
+  - **C (`-O3`, AVX2+FMA):** 50.53
+  - **Rust (AVX2+FMA):** 64.04
+  - **Go:** 66.92
+  - **Node V8:** 249.08
+  - **Python/NumPy:** 1339.67
   - **Check:** chk = 3718295226
 - **Exact L2 top-10 (10k x 128d, 200q, 1c):**
-  - **Alien (`-O2`):** 21.94
-  - **C (`-O3`, AVX2+FMA):** 20.91
-  - **Rust (AVX2+FMA):** 21.02
-  - **Go:** 100.37
-  - **Node V8:** 236.04
-  - **Python/NumPy:** **13.58**
+  - **Alien (`-O2`):** 28.32
+  - **C (`-O3`, AVX2+FMA):** 22.91
+  - **Rust (AVX2+FMA):** **22.88**
+  - **Go:** 117.40
+  - **Node V8:** 316.57
+  - **Python/NumPy:** 46.85
   - **Check:** chk = 1702593292
 - **Exact L2 top-10 (10k x 128d, 200q, 8c):**
-  - **Alien (`-O2`):** 6.70
-  - **C (`-O3`, AVX2+FMA):** **4.90**
-  - **Rust (AVX2+FMA):** 5.87
-  - **Go:** 20.53
-  - **Node V8:** 122.90
-  - **Python/NumPy:** 11.06
+  - **Alien (`-O2`):** 7.16
+  - **C (`-O3`, AVX2+FMA):** **5.44**
+  - **Rust (AVX2+FMA):** 5.70
+  - **Go:** 29.85
+  - **Node V8:** 171.18
+  - **Python/NumPy:** 49.58
   - **Check:** chk = 1702593292
 
-Notes:
-- Alien leads all 6 arms on both HNSW build (1.35x vs C, 1.14x vs Rust) and HNSW query (1.52x vs C, 1.38x vs Rust) thanks to contiguous 8-lane-padded slabs, batched `f32-vec-dot-batch`, and zero-allocation generation-stamped beam search (`f32-beam-search`).
-- On Exact L2 1c, Alien matches C/Rust within 5% (NumPy uses OpenBLAS AVX-512 SGEMM `Q @ X.T` for single-core batch GEMM; on 8 cores Alien's `pmap-vec` beats NumPy by 1.65x).
-- On PQ-16 ADC scan, `u8-vec-adc-rows` stages chunk distances into a scratch buffer before `f64-beam-merge` whereas C/Rust/Go fuse the 4-way unrolled LUT gather with an inline top-10 threshold test in registers (`88.52 ms` vs C `42.74 ms`); closing that remaining gap would require a fused runtime ADC top-k builtin.
+Notes & Open Compiler Optimization Opportunities:
+- Alien leads all 6 arms on HNSW build (1.27x vs C, 1.13x vs Rust), HNSW query (1.42x vs C, 1.30x vs Rust), and PQ-16 ADC scan (1.10x vs C, 1.39x vs Rust) thanks to contiguous 8-lane-padded slabs, batched `f32-vec-dot-batch`, `u8-vec-adc-rows`, and zero-allocation generation-stamped beam search (`f32-beam-search`).
+- On Exact L2 1c and 8c, C and Rust fuse `dot_f32`, `norms[i] - 2*dot`, and the top-10 threshold test in one register pass, whereas Alien executes three separate runtime passes (`f32-vec-dot-rows` -> `f64-vec-axpy` -> `f64-beam-merge`) over an 80 KB scratch buffer plus per-row `vcvtps2pd` reduction; a fused runtime `f32-vec-l2-beam-rows` kernel is an open compiler/runtime optimization opportunity.
 
 ## Reproducing
 

@@ -446,12 +446,13 @@
       (let ((sq (h/ann-row-norm2-f64 v (fx* i dim) dim)))
         (fill-norms-f64! v (fx+ i 1) n dim (if (f64> sq mx) sq mx) (f64-vec-set out i sq)))))
 
-  ;; Computes AVX2 f32-vec-dot-at row norms into out[0..n), returning (out . max-n2).
-  (def- fill-norms-avx! ((v f32-vec) (i i64) (n i64) (dim i64) (mx f64) (out !f64-vec)) -> (pair f64-vec f64)
+  ;; Computes AVX2 f32-vec-dot-at row norms for rows [i..n) into out[0..n), returning (out, sum, max-n2).
+  (def- fill-norms-avx-stats! ((v f32-vec) (i i64) (n i64) (dim i64) (acc f64) (mx f64)
+                               (out !f64-vec)) -> (tuple f64-vec f64 f64)
     (if (fx>= i n)
-      (cons out mx)
+      (vec out acc mx)
       (let ((sq (f32-vec-dot-at v (fx* i dim) v (fx* i dim) dim)))
-        (fill-norms-avx! v (fx+ i 1) n dim (if (f64> sq mx) sq mx) (f64-vec-set out i sq)))))
+        (fill-norms-avx-stats! v (fx+ i 1) n dim (f64+ acc sq) (if (f64> sq mx) sq mx) (f64-vec-set out i sq)))))
 
   ;; Accumulates row data[roff..roff+dim) into f64-vec mu[0..dim).
   (def- sample-accum! ((data f32-vec) (roff i64) (j i64) (dim i64) (mu !f64-vec)) -> !f64-vec
@@ -685,8 +686,8 @@
     (if (fx<= nq 0) (apply vec acc) (empty-exact-batch (fx- nq 1) (cons (vec) acc))))
 
   ;; Executes ExactCtx over queries either serially (nt <= 1) or in pmap-vec parallel chunks (bit-exact).
-  (def- run-exact-ctx ((ctx ExactCtx) (queries f32-vec) (qnorms f64-vec) (nq i64) (nt i64) (zlanes i64))
-      -> (res/Result (vec (vec AnnHit)) str)
+  (def- run-exact-ctx ((ctx ExactCtx) (queries f32-vec) (qnorms f64-vec) (nq i64) (nt i64)
+                       (zlanes i64) (_max-l i64)) -> (res/Result (vec (vec AnnHit)) str)
     (let ((d (exactctx-dim ctx)))
       (if (or (fx<= nt 1) (fx<= nq 1))
         (res/Ok (apply vec (exact-fast-chunk (f64-vec-make zlanes 0.0) (f32-vec-make d 0.0)
@@ -714,13 +715,11 @@
           (res/Ok (flatten-exact-chunks parts 0 (len parts) nil))))))
 
   ;; Selects the optimal certified AVX2 (zero-copy, centered+scaled, or unit-cosine) or f64 path for n > 64.
-  (def- dispatch-exact-fast ((mc i64) (data f32-vec) (queries f32-vec) (dsum f64) (qsum f64)
-                             (n i64) (nq i64) (d i64) (ki i64) (nt i64) (max-l i64))
+  (def- dispatch-exact-fast ((mc i64) (data f32-vec) (queries f32-vec) (dn-v f64-vec) (dsum f64)
+                             (dmax f64) (qsum f64) (n i64) (nq i64) (d i64) (ki i64) (nt i64)
+                             (kcand i64) (b i64) (zlanes i64) (max-l i64))
       -> (res/Result (vec (vec AnnHit)) str)
-    (let* ((kcand (imin n (imax (fx+ ki 8) (fx* ki 2))))
-           (b (fx+ n 8))
-           (zlanes (fx+ b (fx+ 4 (fx* 2 kcand))))
-           (normal-scale (and (not (f64< dsum (f64* 1.0e-10 (f64 n))))
+    (let* ((normal-scale (and (not (f64< dsum (f64* 1.0e-10 (f64 n))))
                               (not (f64> dsum (f64* 1.0e12 (f64 n))))
                               (not (f64< qsum (f64* 1.0e-10 (f64 nq))))
                               (not (f64> qsum (f64* 1.0e12 (f64 nq))))))
@@ -735,10 +734,9 @@
                 (qnorms (car (fill-norms-f64! queries 0 nq d 0.0 (f64-vec-make nq 0.0)))))
            (cond
              ((and normal-scale (not (f64> mu-n2 (f64* 4.0 var-est))))
-              (let* ((dn (fill-norms-avx! data 0 n d 0.0 (f64-vec-make zlanes 0.0)))
-                     (ctx (make-exactctx 0 n d d b ki kcand data (car dn) data (car dn)
-                            empty-c 1.0 (f64sqrt (cdr dn)))))
-                (run-exact-ctx ctx queries qnorms nq nt zlanes)))
+              (let ((ctx (make-exactctx 0 n d d b ki kcand data dn-v data dn-v
+                           empty-c 1.0 (f64sqrt dmax))))
+                (run-exact-ctx ctx queries qnorms nq nt zlanes max-l)))
              ((f64> mu-n2 (f64* 4.0 var-est))
               (let* ((max-cn2 (all-max-shift-n2 data mu 0 n d 0.0))
                      (sc (h/ann-pow2-scale max-cn2))
@@ -751,7 +749,7 @@
                                (f64-vec-make zlanes 0.0)))
                          (ctx (make-exactctx 0 n d d b ki kcand data dn (car sm) (cdr sm)
                                 mu sc (f64sqrt (f64* max-cn2 s2)))))
-                    (run-exact-ctx ctx queries qnorms nq nt zlanes)))))
+                    (run-exact-ctx ctx queries qnorms nq nt zlanes max-l)))))
              (t
               (let* ((dn (fill-norms-f64! data 0 n d 0.0 (f64-vec-make n 0.0)))
                      (sc (h/ann-pow2-scale (cdr dn)))
@@ -763,7 +761,7 @@
                                (f32-vec-make (fx* n d) 0.0) (f64-vec-make zlanes 0.0)))
                          (ctx (make-exactctx 0 n d d b ki kcand data (car dn) (car sm) (cdr sm)
                                 empty-c sc (f64sqrt (f64* (cdr dn) s2)))))
-                    (run-exact-ctx ctx queries qnorms nq nt zlanes))))))))
+                    (run-exact-ctx ctx queries qnorms nq nt zlanes max-l))))))))
         ((fx= mc 1)
          (if (not (h/ann-fits-mul? n d max-l))
            (run-exact-f64 1 data queries n nq d ki nt)
@@ -772,15 +770,14 @@
                   (um (build-scaled-mat! data dn 1.0 t 0 n d 0
                         (f32-vec-make (fx* n d) 0.0) (f64-vec-make n 0.0)))
                   (ctx (make-exactctx 1 n d d b ki kcand data dn (car um) (cdr um) empty-c 1.0 1.0)))
-             (run-exact-ctx ctx queries qnorms nq nt zlanes))))
+             (run-exact-ctx ctx queries qnorms nq nt zlanes max-l))))
         (t
          (if (not normal-scale)
            (run-exact-f64 2 data queries n nq d ki nt)
-           (let* ((dn (fill-norms-avx! data 0 n d 0.0 (f64-vec-make n 0.0)))
-                  (qnorms (car (fill-norms-f64! queries 0 nq d 0.0 (f64-vec-make nq 0.0))))
-                  (ctx (make-exactctx 2 n d d b ki kcand data (car dn) data (car dn)
-                         empty-c 1.0 (f64sqrt (cdr dn)))))
-             (run-exact-ctx ctx queries qnorms nq nt zlanes)))))))
+           (let* ((qnorms (car (fill-norms-f64! queries 0 nq d 0.0 (f64-vec-make nq 0.0))))
+                  (ctx (make-exactctx 2 n d d b ki kcand data dn-v data dn-v
+                         empty-c 1.0 (f64sqrt dmax))))
+             (run-exact-ctx ctx queries qnorms nq nt zlanes max-l)))))))
 
   ;; Shared exact brute-force batch driver (serial when threads == 1, pmap-vec when threads > 1, bit-exact).
   (def- exact-batch-core ((data f32-vec) (dim int) (queries f32-vec) (k int)
@@ -806,23 +803,36 @@
                (t
                 (let* ((n (fx/ dtot d))
                        (nq (fx/ qtot d))
-                       (mc (h/ann-metric-code metric)))
+                       (mc (h/ann-metric-code metric))
+                       (nt (h/ann-fix threads)))
                   (cond
                     ((fx> n max-v) (res/Err "ann: vector count exceeds AnnLimits max-vecs"))
                     ((fx> nq max-v) (res/Err "ann: query count exceeds AnnLimits max-vecs"))
                     (t
-                     (let ((qsum (f32-vec-dot queries queries))
-                           (dsum (f32-vec-dot data data)))
+                     (let ((qsum (f32-vec-dot queries queries)))
                        (cond
-                         ((or (not (h/ann-finite? qsum)) (not (h/ann-finite? dsum)))
+                         ((not (h/ann-finite? qsum))
                           (res/Err "ann: non-finite vector entry"))
-                         ((fx= nq 0) (res/Ok (vec)))
-                         ((fx= n 0) (res/Ok (empty-exact-batch nq nil)))
                          ((fx<= n 64)
-                          (run-exact-f64 mc data queries n nq d (imin (h/ann-fix k) n) (h/ann-fix threads)))
+                          (let ((dsum (f32-vec-dot data data)))
+                            (cond
+                              ((not (h/ann-finite? dsum)) (res/Err "ann: non-finite vector entry"))
+                              ((fx= nq 0) (res/Ok (vec)))
+                              ((fx= n 0) (res/Ok (empty-exact-batch nq nil)))
+                              (t (run-exact-f64 mc data queries n nq d (imin (h/ann-fix k) n) nt)))))
                          (t
-                          (dispatch-exact-fast mc data queries dsum qsum n nq d
-                            (imin (h/ann-fix k) n) (h/ann-fix threads) max-l)))))))))))))))
+                          (let* ((ki (imin (h/ann-fix k) n))
+                                 (kcand (imin n (imax (fx+ ki 8) (fx* ki 2))))
+                                 (b (fx+ n 8))
+                                 (zlanes (fx+ b (fx+ 4 (fx* 2 kcand))))
+                                 (dn (fill-norms-avx-stats! data 0 n d 0.0 0.0
+                                       (f64-vec-make (if (fx<= zlanes max-l) zlanes n) 0.0)))
+                                 (dsum (at dn 1)))
+                            (cond
+                              ((not (h/ann-finite? dsum)) (res/Err "ann: non-finite vector entry"))
+                              ((fx= nq 0) (res/Ok (vec)))
+                              (t (dispatch-exact-fast mc data queries (at dn 0) dsum (at dn 2)
+                                   qsum n nq d ki nt kcand b zlanes max-l))))))))))))))))))
 
   ;; Exact brute-force top-k search for one query across flat f32-vec data (L2, Cosine, or Dot).
   (def ann-exact-topk ((data f32-vec) (dim int) (query f32-vec) (k int)
