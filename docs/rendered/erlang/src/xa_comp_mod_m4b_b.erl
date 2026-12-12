@@ -2228,16 +2228,16 @@ xa_air_m4b_inline_thin_phase(Fns, Tc, Thin, RtEst) ->
         true -> nil;
         false ->
             Room = al_wrap(al_div(al_wrap((6 * al_wrap((xa_air_m4b_fns_insts(Fns, 0) + RtEst)))), 100)),
-            case (xa_list_len(Fns) < 64) of
-                true ->
-                    P1 = xa_air_m4b_thin_pass(Fns, Tc, Thin, true, Room, nil, nil),
+            case (Room =< 0) of
+                true -> nil;
+                false -> case (xa_list_len(Fns) < 64) of
+                    true -> P1 = xa_air_m4b_thin_pass(Fns, Tc, Thin, true, Room, nil, nil),
                     P2 = xa_air_m4b_thin_pass(al_nth(0, P1), Tc, Thin, nil, al_nth(1, P1), al_nth(2, P1), nil),
                     case al_truthy(al_nth(2, P2)) of
                         true -> al_nth(0, P2);
                         false -> nil
                     end;
-                false ->
-                    Bks = xa_air_lpt_partition(xa_air_m4b_inl_weight_idx(Fns, 0, nil), 16),
+                    false -> Bks = xa_air_lpt_partition(xa_air_m4b_inl_weight_idx(Fns, 0, nil), 16),
                     Rv = pmap_vec(fun xa_air_m4b_air_inl_worker/1, xa_air_m4b_air_inl_tasks(Bks, Tc, Thin, nil)),
                     Emap = xa_air_m4b_inl_collect_edits(Rv, 0, al_len(Rv), #{}),
                     case (al_len(Emap) =:= 0) of
@@ -2250,6 +2250,7 @@ xa_air_m4b_inline_thin_phase(Fns, Tc, Thin, RtEst) ->
                                 false -> nil
                             end
                     end
+                end
             end
     end.
 

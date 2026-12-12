@@ -3807,13 +3807,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
+/// Partition weighted items into up to `nchunks` (clamped >= 1) deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 [[nodiscard]] AlVal xa_air_lpt_partition(auto witems, auto nchunks) {
   if (al_is_null(witems)) {
     return nullptr;
   } else {
     const auto n = xa_list_len(witems);
-    const auto k = al_if((n < nchunks), [&]() { return n; }, [&]() { return nchunks; });
+    const auto nc = al_if((nchunks < int64_t{1}), [&]() { return int64_t{1}; }, [&]() { return nchunks; });
+    const auto k = al_if((n < nc), [&]() { return n; }, [&]() { return nc; });
     const auto sorted = xa_air_wsort_desc(witems);
     const std::vector<int64_t> loads = al_i64_vec_make(k, int64_t{0}); // !unique
     const AlMap bmap = {}; // !unique

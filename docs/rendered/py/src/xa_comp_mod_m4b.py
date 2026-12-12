@@ -2253,13 +2253,14 @@ def xa_air_lpt_assign_u(witems, loads: list[int], bmap: dict[Any, Any], k: int):
         v0 = loads[0]
         return xa_air_lpt_scan_u(witems, loads, bmap, 1, k, 0, v0)
 
-# Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
+# Partition weighted items into up to `nchunks` (clamped >= 1) deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 def xa_air_lpt_partition(witems, nchunks):
     if (witems is None):
         return None
     else:
         n = xa_list_len(witems)
-        k = (n if (n < nchunks) else nchunks)
+        nc = (1 if (nchunks < 1) else nchunks)
+        k = (n if (n < nc) else nc)
         sorted = xa_air_wsort_desc(witems)
         loads: list[int] = ([0] * k)  # !unique
         bmap: dict[Any, Any] = {}  # !unique

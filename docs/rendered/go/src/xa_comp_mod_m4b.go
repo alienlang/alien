@@ -3045,13 +3045,14 @@ func xaAirLptAssignU(witems any, loads []int64, bmap map[any]any, k int64) any {
 	}
 }
 
-// Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
+// Partition weighted items into up to `nchunks` (clamped >= 1) deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 func xaAirLptPartition(witems any, nchunks any) any {
 	if (witems == nil) {
 		return nil
 	} else {
 		n := xaListLen(witems)
-		k := func() any { if (n < nchunks) { return n }; return nchunks }()
+		nc := func() any { if (nchunks < 1) { return 1 }; return nchunks }()
+		k := func() any { if (n < nc) { return n }; return nc }()
 		sorted := xaAirWsortDesc(witems)
 		var loads []int64 = i64VecMake(k, 0) // !unique
 		var bmap map[any]any = map[any]any{} // !unique
