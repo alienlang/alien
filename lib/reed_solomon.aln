@@ -80,6 +80,16 @@
     (if (fx= i n) (sub p 0 n)
       (generator ex lg fcr (fx+ i 1) n (factor ex lg p (mod255 (fx+ fcr i)) 0 0 (u8-vec-make (fx+ i 2) 0)))))
 
+  ;; Builds a lean one-shot codec without eager mul-root/LFSR tables for single-block rs-encode/rs-decode calls.
+  (def- rs-default-lean ((nsym int)) -> (res/Result RsCodec str)
+    (if (and (fixnump nsym) (fx>= nsym 1) (fx<= nsym 254))
+      (let ((f (g/gf-default)))
+        (bind ((ex u8-vec) (lg i32-vec)) (fill-tables f 0 (u8-vec-make 1024 0) (i32-vec-make 256 510))
+          (let* ((gen (generator ex lg 0 0 nsym (bytes-byte 1)))
+                 (glg (fill-gen-lg gen lg 0 nsym (i32-vec-make nsym 510))))
+            (res/Ok (make-rscodec f 0 nsym gen ex lg glg (u8-vec-make 0 0) (i64-vec-make 0 0))))))
+      (res/Err "reed-solomon: expected 1..254 parity symbols and first root in 0..254")))
+
   ;; Prepares a reusable codec for a validated field and first root in 0..254.
   (def rs-codec ((f g/GfField) (nsym int) (fcr int)) -> (res/Result RsCodec str)
     (if (and (fixnump nsym) (fx>= nsym 1) (fx<= nsym 254) (fixnump fcr) (fx>= fcr 0) (fx<= fcr 254))
@@ -140,7 +150,7 @@
       (cond
         ((or (fx= n 0) (fx> n (fx- 255 s)))
          (res/Err "reed-solomon: invalid message length"))
-        ((fx<= s 35)
+        ((and (fx<= s 35) (fx> (i64-vec-len (rscodec-gen-mul56 c)) 0))
          (bind ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64))
            (encode-lfsr56 (rscodec-gen-mul56 c) msg 0 n 0 0 0 0 0)
            (let* ((tot (fx+ n s))
@@ -156,11 +166,23 @@
                                (u8-vec-copy-str (u8-vec-make (fx+ n s) 0) 0 msg))))
            (res/Ok (cat msg (bytes-from-tvec r n s))))))))
 
-  ;; Encodes one systematic word with the default polynomial and first root.
+  ;; Encodes one systematic word with the default polynomial and first root without building batch tables.
   (def rs-encode ((msg str) (nsym int)) -> (res/Result str str)
-    (match (rs-default-codec nsym)
+    (match (rs-default-lean nsym)
       ((res/Ok c) (rs-encode-with c msg))
       ((res/Err e) (res/Err e))))
+
+  ;; Evaluates a received word at alpha^lx using exp/log tables directly (used by lean one-shot rs-decode).
+  (def- word-at-lg ((ex u8-vec) (lg i32-vec) (s str) (n i64) (lx i64) (i i64) (a i64)) -> i64
+    (if (fx>= i n) a
+      (word-at-lg ex lg s n lx (fx+ i 1) (fxxor (u8-vec-ref ex (fx+ (i32-vec-ref lg a) lx)) (byte s i)))))
+
+  ;; Collects syndromes without mul-root table for lean one-shot decoding.
+  (def- syndromes-lg ((ex u8-vec) (lg i32-vec) (fcr i64) (s str) (n i64) (j i64) (nsym i64)
+                      (acc i64) (out !u8-vec)) -> (values u8-vec i64)
+    (if (fx>= j nsym) (values out acc)
+      (let ((a (word-at-lg ex lg s n (mod255 (fx+ fcr j)) 0 0)))
+        (syndromes-lg ex lg fcr s n (fx+ j 1) nsym (fxor acc a) (u8-vec-set out j a)))))
 
   ;; Evaluates a received word at one root via single-table lookup mul_root[off + a].
   (def- word-at-mr ((mr u8-vec) (s str) (n i64) (off i64) (i i64) (a i64)) -> i64
@@ -436,7 +458,10 @@
         ((or (fx> (len es) s)
              (and (fx> (len es) 0) (not (erasure-ok? es 0 n (u8-vec-make n 0)))))
          (res/Err "reed-solomon: invalid erasures"))
-        (t (bind ((syn u8-vec) (nz i64)) (syndromes-mr mr word n 0 s 0 (u8-vec-make s 0))
+        (t (bind ((syn u8-vec) (nz i64))
+             (if (fx> (u8-vec-len mr) 0)
+               (syndromes-mr mr word n 0 s 0 (u8-vec-make s 0))
+               (syndromes-lg ex lg b word n 0 s 0 (u8-vec-make s 0)))
              (if (fx= nz 0)
                (res/Ok (sub word 0 (fx- n s)))
                (recover-ip ex lg b syn s word es)))))))
@@ -446,8 +471,8 @@
     (if (and (fixnump expected) (fx= (len word) expected)) (rs-decode-with c word es)
       (res/Err "reed-solomon: unexpected codeword length")))
 
-  ;; Decodes with the default polynomial and first root, validating optional erasure positions.
+  ;; Decodes with the default polynomial and first root without building batch tables.
   (def rs-decode ((word str) (nsym int) (es i64-vec)) -> (res/Result str str)
-    (match (rs-default-codec nsym)
+    (match (rs-default-lean nsym)
       ((res/Ok c) (rs-decode-with c word es))
       ((res/Err e) (res/Err e)))))

@@ -155,13 +155,25 @@
               (,kb db-b))
          ,body)))
 
-  ;; Inline unsigned/signed 32-bit lane conversions and LZMA state transitions (zero cross-module call overhead).
+  ;; Converts a signed i32-vec lane into an unsigned 32-bit fixnum.
   (defmacro as-u32 (w) `(fxand ,w 4294967295))
+
+  ;; Converts an unsigned 32-bit fixnum into a signed 32-bit i32-vec lane.
   (defmacro as-s32 (w) `(let ((as-x ,w)) (if (fx>= as-x 2147483648) (fx- as-x 4294967296) as-x)))
+
+  ;; Maps a match length (>= 2) to its LZMA distance-slot class (0..3).
   (defmacro len-st (n) `(let ((ls-n ,n)) (if (fx>= ls-n 5) 3 (fx- ls-n 2))))
+
+  ;; Advances the 12-state LZMA context after decoding a literal byte.
   (defmacro lit-st (st) `(let ((lst-s ,st)) (cond ((fx< lst-s 4) 0) ((fx< lst-s 10) (fx- lst-s 3)) (t (fx- lst-s 6)))))
+
+  ;; Advances the 12-state LZMA context after decoding a new-distance match.
   (defmacro mat-st (st) `(if (fx< ,st 7) 7 10))
+
+  ;; Advances the 12-state LZMA context after decoding a long repeated-distance match.
   (defmacro rep-st (st) `(if (fx< ,st 7) 8 11))
+
+  ;; Advances the 12-state LZMA context after decoding a 1-byte rep0 match.
   (defmacro short-st (st) `(if (fx< ,st 7) 9 11))
 
   ;; Stores post-tree (p, range, code, result) once into v[0..3] after an entire multi-bit tree completes in registers.

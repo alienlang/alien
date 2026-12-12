@@ -6,45 +6,164 @@
   "queries": 20000,
   "rounds": 3,
   "suite": "jsonschema",
-  "tools": {
+  "tool_versions": {
     "alien": "-O2 --strict-types",
-    "c": "gcc 15.2.1 -O3",
-    "go": "go1.27.3",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
     "node": "v24.19.0",
     "python": "Python 3.14.10"
   },
-  "uptime_after": "23:52:34 up 2 days, 12:45,  0 users,  load average: 14.57, 19.49, 22.23",
-  "uptime_before": "23:51:55 up 2 days, 12:45,  0 users,  load average: 13.94, 20.08, 22.53",
+  "uptime_after": "01:05:10 up 2 days, 13:58,  0 users,  load average: 11.97, 13.10, 14.05",
+  "uptime_before": "01:04:29 up 2 days, 13:57,  0 users,  load average: 13.54, 13.51, 14.22",
   "workloads": {
     "patch": {
-      "arms_ms": {
-        "alien": 75.3,
-        "c": 68.2,
-        "go": 184.2,
-        "node": 299.2,
-        "python_lib": 1493.0,
-        "python_stdlib": 403.4
+      "arms": {
+        "alien": {
+          "median_ms": 73.871,
+          "samples_ms": [
+            73.871,
+            69.55,
+            74.61
+          ]
+        },
+        "c": {
+          "median_ms": 67.015,
+          "samples_ms": [
+            67.015,
+            67.477,
+            66.455
+          ]
+        },
+        "go": {
+          "median_ms": 177.287,
+          "samples_ms": [
+            200.668,
+            169.056,
+            177.287
+          ]
+        },
+        "node": {
+          "median_ms": 296.059,
+          "samples_ms": [
+            311.39,
+            291.805,
+            296.059
+          ]
+        },
+        "python_lib": {
+          "median_ms": 1480.684,
+          "samples_ms": [
+            1480.684,
+            1473.491,
+            1481.913
+          ]
+        },
+        "python_stdlib": {
+          "median_ms": 399.993,
+          "samples_ms": [
+            399.993,
+            428.074,
+            395.361
+          ]
+        }
       },
       "sha256": "b882dd767038726b371cf233eef0741e5f201128a123225263b8a586a736c62f"
     },
     "query": {
-      "arms_ms": {
-        "alien": 5.5,
-        "c": 3.7,
-        "go": 4.4,
-        "node": 11.8,
-        "python_stdlib": 17.1
+      "arms": {
+        "alien": {
+          "median_ms": 6.123,
+          "samples_ms": [
+            5.624,
+            72.5,
+            6.123
+          ]
+        },
+        "c": {
+          "median_ms": 3.85,
+          "samples_ms": [
+            3.753,
+            3.871,
+            3.85
+          ]
+        },
+        "go": {
+          "median_ms": 4.338,
+          "samples_ms": [
+            4.312,
+            4.414,
+            4.338
+          ]
+        },
+        "node": {
+          "median_ms": 15.281,
+          "samples_ms": [
+            15.444,
+            14.732,
+            15.281
+          ]
+        },
+        "python_stdlib": {
+          "median_ms": 17.832,
+          "samples_ms": [
+            17.583,
+            17.832,
+            18.011
+          ]
+        }
       },
       "sha256": "9432bbc41321b691e0ee4938e4537a0ceda1ad5671c191e742d3dec97cc5a0fe"
     },
     "validate": {
-      "arms_ms": {
-        "alien": 119.3,
-        "c": 56.0,
-        "go": 74.4,
-        "node": 109.6,
-        "python_lib": 3668.4,
-        "python_stdlib": 556.6
+      "arms": {
+        "alien": {
+          "median_ms": 90.232,
+          "samples_ms": [
+            90.232,
+            115.909,
+            77.756
+          ]
+        },
+        "c": {
+          "median_ms": 56.334,
+          "samples_ms": [
+            57.201,
+            56.334,
+            55.96
+          ]
+        },
+        "go": {
+          "median_ms": 73.313,
+          "samples_ms": [
+            73.313,
+            73.841,
+            72.583
+          ]
+        },
+        "node": {
+          "median_ms": 108.462,
+          "samples_ms": [
+            113.417,
+            108.462,
+            106.648
+          ]
+        },
+        "python_lib": {
+          "median_ms": 3625.948,
+          "samples_ms": [
+            3625.948,
+            3712.393,
+            3602.67
+          ]
+        },
+        "python_stdlib": {
+          "median_ms": 559.756,
+          "samples_ms": [
+            557.129,
+            559.756,
+            562.652
+          ]
+        }
       },
       "sha256": "f73442e9b8f9f1e67ca18c0f1938982b57361416942c15394c9647a2d9e4f62a"
     }
