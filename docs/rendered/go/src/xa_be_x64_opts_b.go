@@ -3026,7 +3026,7 @@ func xaBeX64SwFallback(ir any, prePro any, pro any, rest any, fr any, spillM any
 	}
 }
 
-// Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks.
+// Rotation pin: `(t t t t t)` for header-loaded slot kept, exit-only store sunk, and `mov`/`lea rbp` escapes fail closed.
 func xaBeX64LrSelftest() any {
 	a := []any{
 		[]any{18, 5},
@@ -3071,8 +3071,52 @@ func xaBeX64LrSelftest() any {
 		[]any{19, 5},
 		[]any{21},
 	}
+	c := []any{
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 32},
+		[]any{1, 10, 5},
+		[]any{4, 6, 10},
+		[]any{4, 0, 0},
+		[]any{0, 1},
+		[]any{3, 5, -24, 7},
+		[]any{22, 7, 6},
+		[]any{5, "ge", 2},
+		[]any{2, 8, 10, -24},
+		[]any{23, 0, 8},
+		[]any{11, 7, 1},
+		[]any{7, 1},
+		[]any{0, 2},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
+	d := []any{
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 0},
+		[]any{12, 4, 32},
+		[]any{14, 10, 5, -8},
+		[]any{4, 6, 10},
+		[]any{4, 0, 0},
+		[]any{0, 1},
+		[]any{3, 5, -24, 7},
+		[]any{22, 7, 6},
+		[]any{5, "ge", 2},
+		[]any{2, 8, 10, -16},
+		[]any{23, 0, 8},
+		[]any{11, 7, 1},
+		[]any{7, 1},
+		[]any{0, 2},
+		[]any{1, 4, 5},
+		[]any{19, 5},
+		[]any{21},
+	}
 	ra := xaBeX64LivenessOptR3(a, xaBeX64CollectRefLbls(a, map[any]any{}), nil, nil, -1000000000, nil)
 	rb := xaBeX64LivenessOptR3(b, xaBeX64CollectRefLbls(b, map[any]any{}), nil, nil, -1000000000, nil)
+	rc := xaBeX64LivenessOptR3(c, xaBeX64CollectRefLbls(c, map[any]any{}), nil, nil, -1000000000, nil)
+	rd := xaBeX64LivenessOptR3(d, xaBeX64CollectRefLbls(d, map[any]any{}), nil, nil, -1000000000, nil)
 	return []any{
 		(member([]any{0, ".Llrx_1"}, ra) == nil),
 		(!(member(
@@ -3080,6 +3124,8 @@ func xaBeX64LrSelftest() any {
 			member([]any{3, 5, -24, 2}, alTail(member([]any{3, 5, -24, 2}, ra))),
 		) == nil)),
 		alEqual(alHead(alTail(member([]any{0, ".Llrx_1"}, rb))), []any{3, 5, -24, 2}),
+		(member([]any{0, ".Llrx_1"}, rc) == nil),
+		(member([]any{0, ".Llrx_1"}, rd) == nil),
 	}
 }
 

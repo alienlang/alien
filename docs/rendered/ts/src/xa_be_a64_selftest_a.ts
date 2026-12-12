@@ -2681,6 +2681,22 @@ export function xaBeA64TdX1617Selftest(): unknown {
   const ownOin = [o4, o5, o6, [6n, 7n, null], o8, o10, o10];
   const ownOut = [iSt, [sym("ldr-x"), 19n, 0n, 24n], [sym("add-i"), 20n, 20n, 8n], iB];
   const ownRes = xaBeA64OwnStep(ownIn, ownOin, ownOut);
+  const o56 = [56n, 0n, null];
+  const o57 = [57n, 0n, null];
+  const o59 = [59n, 0n, null];
+  const ldIn = [
+    iSt,
+    [sym("ldur-x"), 0n, 21n, 35n],
+    [sym("ldur-x"), 1n, 21n, 43n],
+    [sym("mov-rr"), 2n, 1n],
+    [sym("mov-rr"), 1n, 0n],
+    iB
+  ];
+  const ldRes = xaBeA64OwnStep(
+    ldIn,
+    [o4, o56, o57, o59, o59, o10],
+    [iSt, [sym("ldur-x"), 1n, 21n, 35n], [sym("ldur-x"), 2n, 21n, 43n], iB]
+  );
   return (
     al_bool((xaBeA64PeepFoldTailDiamond(br, tdX16, 10n, ref, bm) === null)) &&
     (
@@ -2693,7 +2709,13 @@ export function xaBeA64TdX1617Selftest(): unknown {
             pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16k, 10n, ref, bm)) &&
             (
               pairp(xaBeA64PeepFoldTailDiamond(br, tdOk, 10n, ref, bm)) &&
-              (al_equal(nth(1n, ownRes), o6) && al_equal(nth(2n, ownRes), o8))
+              (
+                al_equal(nth(1n, ownRes), o6) &&
+                (
+                  al_equal(nth(2n, ownRes), o8) &&
+                  (al_equal(nth(1n, ldRes), o56) && al_equal(nth(2n, ldRes), o57))
+                )
+              )
             )
           )
         )

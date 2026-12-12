@@ -2219,6 +2219,10 @@ def xa_be_a64_own_source(ins, iv, dv, nth):
     k = (k0 if (k0 >= 0) else xa_be_a64_own_last_op(head(ins), iv, dv, al_len(dv)))
     if (al_truthy(member(head(ins), [sym("mov-rr"), sym("fmov-dd")])) and (kw >= 0)):
         return kw
+    elif ((kw >= 0) and al_equal(al_at(iv, kw), ins)):
+        return kw
+    elif (km0 >= 0):
+        return km0
     elif ((kw >= 0) and al_eq(head(al_at(iv, kw)), head(ins))):
         return kw
     elif (km >= 0):

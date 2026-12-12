@@ -4622,7 +4622,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks.
+/// Rotation pin: `(t t t t t)` for header-loaded slot kept, exit-only store sunk, and `mov`/`lea rbp` escapes fail closed.
 [[nodiscard]] AlVal xa_be_x64_lr_selftest() {
   const auto a = sexp(
     sexp(int64_t{18}, int64_t{5}),
@@ -4667,6 +4667,48 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     sexp(int64_t{19}, int64_t{5}),
     sexp(int64_t{21})
   );
+  const auto c = sexp(
+    sexp(int64_t{18}, int64_t{5}),
+    sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+    sexp(int64_t{20}, int64_t{0}),
+    sexp(int64_t{12}, int64_t{4}, int64_t{32}),
+    sexp(int64_t{1}, int64_t{10}, int64_t{5}),
+    sexp(int64_t{4}, int64_t{6}, int64_t{10}),
+    sexp(int64_t{4}, int64_t{0}, int64_t{0}),
+    sexp(int64_t{0}, int64_t{1}),
+    sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{7}),
+    sexp(int64_t{22}, int64_t{7}, int64_t{6}),
+    sexp(int64_t{5}, "ge", int64_t{2}),
+    sexp(int64_t{2}, int64_t{8}, int64_t{10}, int64_t{-24}),
+    sexp(int64_t{23}, int64_t{0}, int64_t{8}),
+    sexp(int64_t{11}, int64_t{7}, int64_t{1}),
+    sexp(int64_t{7}, int64_t{1}),
+    sexp(int64_t{0}, int64_t{2}),
+    sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+    sexp(int64_t{19}, int64_t{5}),
+    sexp(int64_t{21})
+  );
+  const auto d = sexp(
+    sexp(int64_t{18}, int64_t{5}),
+    sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+    sexp(int64_t{20}, int64_t{0}),
+    sexp(int64_t{12}, int64_t{4}, int64_t{32}),
+    sexp(int64_t{14}, int64_t{10}, int64_t{5}, int64_t{-8}),
+    sexp(int64_t{4}, int64_t{6}, int64_t{10}),
+    sexp(int64_t{4}, int64_t{0}, int64_t{0}),
+    sexp(int64_t{0}, int64_t{1}),
+    sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{7}),
+    sexp(int64_t{22}, int64_t{7}, int64_t{6}),
+    sexp(int64_t{5}, "ge", int64_t{2}),
+    sexp(int64_t{2}, int64_t{8}, int64_t{10}, int64_t{-16}),
+    sexp(int64_t{23}, int64_t{0}, int64_t{8}),
+    sexp(int64_t{11}, int64_t{7}, int64_t{1}),
+    sexp(int64_t{7}, int64_t{1}),
+    sexp(int64_t{0}, int64_t{2}),
+    sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+    sexp(int64_t{19}, int64_t{5}),
+    sexp(int64_t{21})
+  );
   const auto ra = xa_be_x64_liveness_opt_r3(
     a,
     xa_be_x64_collect_ref_lbls(a, AlMap{}),
@@ -4683,10 +4725,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     int64_t{-1000000000},
     nullptr
   );
+  const auto rc = xa_be_x64_liveness_opt_r3(
+    c,
+    xa_be_x64_collect_ref_lbls(c, AlMap{}),
+    nullptr,
+    nullptr,
+    int64_t{-1000000000},
+    nullptr
+  );
+  const auto rd = xa_be_x64_liveness_opt_r3(
+    d,
+    xa_be_x64_collect_ref_lbls(d, AlMap{}),
+    nullptr,
+    nullptr,
+    int64_t{-1000000000},
+    nullptr
+  );
   return al_list(
     al_is_null(al_member(sexp(int64_t{0}, ".Llrx_1"), ra)),
     (!(al_is_null(al_member(sexp(int64_t{5}, "l", ".Llrb_1"), al_member(sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{2}), al_tail(al_member(sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{2}), ra))))))),
-    al_equal(al_head(al_tail(al_member(sexp(int64_t{0}, ".Llrx_1"), rb))), sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{2}))
+    al_equal(al_head(al_tail(al_member(sexp(int64_t{0}, ".Llrx_1"), rb))), sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{2})),
+    al_is_null(al_member(sexp(int64_t{0}, ".Llrx_1"), rc)),
+    al_is_null(al_member(sexp(int64_t{0}, ".Llrx_1"), rd))
   );
 }
 

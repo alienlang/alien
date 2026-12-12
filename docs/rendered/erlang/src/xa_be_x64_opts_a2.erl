@@ -5773,7 +5773,7 @@ xa_be_x64_lv_rw_extra(Ins, Op, Rem, O0, O0Op, L0, Out, OutLives, LblToBid, LiveI
     end.
 
 %% Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
-%% proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
+%% proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` escapes or aliasing ops.
 xa_be_x64_lr_fn_ok(Xs, GcLo, SafeMin, SlotOk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_cons(true, SlotOk);
@@ -5784,51 +5784,59 @@ xa_be_x64_lr_fn_ok(Xs, GcLo, SafeMin, SlotOk) ->
                 true -> nil;
                 false -> case (not al_truthy(SlotOk)) of
                     true -> xa_be_x64_lr_fn_ok(al_cdr(Xs), GcLo, SafeMin, nil);
-                    false -> case (((Op =:= 2) orelse (Op =:= 3) orelse (Op =:= 142)) andalso
-                        (case (Op =:= 2) of
-                            true -> al_nth(2, Ins);
-                            false -> al_nth(1, Ins)
-                        end =:= 5) andalso
-                        (not ((Op =:= 3) andalso (al_nth(3, Ins) =:= 5)))) of
-                        true -> Off = case (Op =:= 2) of
-                            true -> al_nth(3, Ins);
-                            false -> al_nth(2, Ins)
-                        end,
-                        xa_be_x64_lr_fn_ok(
-                            al_cdr(Xs),
-                            GcLo,
-                            SafeMin,
-                            ((Off >= GcLo) orelse ((Off >= SafeMin) andalso ((Off band 7) =:= 0)))
-                        );
-                        false -> case (al_truthy(case Op of
-                                AlCase_1 when AlCase_1 =:= 54; AlCase_1 =:= 55; AlCase_1 =:= 243; AlCase_1 =:= 244 -> true;
-                                _ -> nil
-                            end) orelse
-                            ((Op =:= 1) andalso (not (al_nth(1, Ins) =:= 4)) andalso (al_nth(2, Ins) =:= 5)) orelse
-                            ((Op =:= 3) andalso (al_nth(3, Ins) =:= 5)) orelse
-                            ((Op =:= 14) andalso (al_nth(2, Ins) =:= 5) andalso (al_nth(3, Ins) < GcLo)) orelse
-                            (al_truthy(case Op of
-                                    AlCase_2 when AlCase_2 =:= 40; AlCase_2 =:= 42; AlCase_2 =:= 44; AlCase_2 =:= 120; AlCase_2 =:= 148; AlCase_2 =:= 187; AlCase_2 =:= 196; AlCase_2 =:= 197; AlCase_2 =:= 210; AlCase_2 =:= 246; AlCase_2 =:= 247 -> true;
+                    false -> case (al_truthy(case Op of
+                            AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 21; AlCase_1 =:= 59 -> true;
+                            _ -> nil
+                        end) orelse
+                        (Ins =:= [18, 5]) orelse
+                        (Ins =:= [19, 5]) orelse
+                        (Ins =:= [1, 5, 4]) orelse
+                        (Ins =:= [1, 4, 5]) orelse
+                        ((Ins =:= [14, 11, 5, 16]) andalso
+                            al_pairp(al_cdr(Xs)) andalso
+                            (al_car(al_cdr(Xs)) =:= [71, 224, 11])) orelse
+                        ((Op =:= 14) andalso
+                            (al_nth(2, Ins) =:= 5) andalso
+                            (al_nth(3, Ins) >= GcLo) andalso
+                            al_pairp(al_cdr(Xs)) andalso
+                            ((al_car(al_car(al_cdr(Xs))) =:= 9) orelse
+                                ((al_car(al_cdr(Xs)) =:= [163, 11, 11]) andalso
+                                    al_pairp(al_cdr(al_cdr(Xs))) andalso
+                                    (al_nth(2, Xs) =:= [71, 224, 11]) andalso
+                                    al_pairp(al_cdr(al_cdr(al_cdr(Xs)))) andalso
+                                    (al_car(al_nth(3, Xs)) =:= 9))))) of
+                        true -> xa_be_x64_lr_fn_ok(al_cdr(Xs), GcLo, SafeMin, SlotOk);
+                        false -> case (((Op =:= 2) orelse (Op =:= 3) orelse (Op =:= 142)) andalso
+                            (case (Op =:= 2) of
+                                true -> al_nth(2, Ins);
+                                false -> al_nth(1, Ins)
+                            end =:= 5) andalso
+                            (not ((Op =:= 3) andalso (al_nth(3, Ins) =:= 5))) andalso
+                            (not ((Op =:= 2) andalso (al_nth(1, Ins) =:= 5)))) of
+                            true -> Off = case (Op =:= 2) of
+                                true -> al_nth(3, Ins);
+                                false -> al_nth(2, Ins)
+                            end,
+                            xa_be_x64_lr_fn_ok(
+                                al_cdr(Xs),
+                                GcLo,
+                                SafeMin,
+                                (((Off band 7) =:= 0) andalso ((Off >= GcLo) orelse (Off >= SafeMin)))
+                            );
+                            false -> case (al_truthy(case Op of
+                                    AlCase_2 when AlCase_2 =:= 54; AlCase_2 =:= 55; AlCase_2 =:= 243; AlCase_2 =:= 244 -> true;
                                     _ -> nil
-                                end) andalso
-                                ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5))) orelse
-                            (al_truthy(case Op of
-                                    AlCase_3 when AlCase_3 =:= 41; AlCase_3 =:= 43; AlCase_3 =:= 45; AlCase_3 =:= 188; AlCase_3 =:= 190; AlCase_3 =:= 211; AlCase_3 =:= 248 -> true;
-                                    _ -> nil
-                                end) andalso
-                                ((al_nth(1, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 5))) orelse
-                            (al_truthy(case Op of
-                                    AlCase_4 when AlCase_4 =:= 38; AlCase_4 =:= 81; AlCase_4 =:= 95; AlCase_4 =:= 97; AlCase_4 =:= 106; AlCase_4 =:= 111; AlCase_4 =:= 114; AlCase_4 =:= 121; AlCase_4 =:= 126; AlCase_4 =:= 127; AlCase_4 =:= 134; AlCase_4 =:= 135; AlCase_4 =:= 143; AlCase_4 =:= 171; AlCase_4 =:= 245 -> true;
-                                    _ -> nil
-                                end) andalso
-                                (al_nth(2, Ins) =:= 5)) orelse
-                            (al_truthy(case Op of
-                                    AlCase_5 when AlCase_5 =:= 39; AlCase_5 =:= 72; AlCase_5 =:= 73; AlCase_5 =:= 74; AlCase_5 =:= 96; AlCase_5 =:= 98; AlCase_5 =:= 107; AlCase_5 =:= 115; AlCase_5 =:= 122; AlCase_5 =:= 128; AlCase_5 =:= 136; AlCase_5 =:= 144; AlCase_5 =:= 151 -> true;
-                                    _ -> nil
-                                end) andalso
-                                (al_nth(1, Ins) =:= 5))) of
-                            true -> xa_be_x64_lr_fn_ok(al_cdr(Xs), GcLo, SafeMin, nil);
-                            false -> xa_be_x64_lr_fn_ok(al_cdr(Xs), GcLo, SafeMin, SlotOk)
+                                end) orelse
+                                (((Op =:= 2) orelse (Op =:= 3) orelse (Op =:= 142)) andalso
+                                    (case (Op =:= 2) of
+                                        true -> al_nth(2, Ins);
+                                        false -> al_nth(1, Ins)
+                                    end =:= 4)) orelse
+                                (not ((xa_be_x64_lv_step(Ins, 0, nil, nil, nil, 0) band 32) =:= 0)) orelse
+                                ((xa_be_x64_lv_step(Ins, 131071, nil, nil, nil, 65535) band 32) =:= 0)) of
+                                true -> xa_be_x64_lr_fn_ok(al_cdr(Xs), GcLo, SafeMin, nil);
+                                false -> xa_be_x64_lr_fn_ok(al_cdr(Xs), GcLo, SafeMin, SlotOk)
+                            end
                         end
                     end
                 end

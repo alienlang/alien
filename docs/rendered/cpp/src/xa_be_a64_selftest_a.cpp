@@ -3941,6 +3941,27 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     i_b
   );
   const auto own_res = xa_be_a64_own_step(own_in, own_oin, own_out);
+  const auto o56 = std::vector<AlVal>{int64_t{56}, int64_t{0}, nullptr};
+  const auto o57 = std::vector<AlVal>{int64_t{57}, int64_t{0}, nullptr};
+  const auto o59 = std::vector<AlVal>{int64_t{59}, int64_t{0}, nullptr};
+  const auto ld_in = al_list(
+    i_st,
+    al_list(al_sym("ldur-x"), int64_t{0}, int64_t{21}, int64_t{35}),
+    al_list(al_sym("ldur-x"), int64_t{1}, int64_t{21}, int64_t{43}),
+    al_list(al_sym("mov-rr"), int64_t{2}, int64_t{1}),
+    al_list(al_sym("mov-rr"), int64_t{1}, int64_t{0}),
+    i_b
+  );
+  const auto ld_res = xa_be_a64_own_step(
+    ld_in,
+    al_list(o4, o56, o57, o59, o59, o10),
+    al_list(
+      i_st,
+      al_list(al_sym("ldur-x"), int64_t{1}, int64_t{21}, int64_t{35}),
+      al_list(al_sym("ldur-x"), int64_t{2}, int64_t{21}, int64_t{43}),
+      i_b
+    )
+  );
   return (al_is_null(xa_be_a64_peep_fold_tail_diamond(br, td_x16, int64_t{10}, ref, bm)) &&
     al_is_null(xa_be_a64_peep_fold_tail_diamond(br, td_x17, int64_t{10}, ref, bm)) &&
     al_is_null(xa_be_a64_peep_fold_tail_diamond(br, td_movk, int64_t{10}, ref, bm)) &&
@@ -3948,7 +3969,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_is_pair(xa_be_a64_peep_fold_tail_diamond(br, td_def16k, int64_t{10}, ref, bm)) &&
     al_is_pair(xa_be_a64_peep_fold_tail_diamond(br, td_ok, int64_t{10}, ref, bm)) &&
     al_equal(al_nth(int64_t{1}, own_res), o6) &&
-    al_equal(al_nth(int64_t{2}, own_res), o8));
+    al_equal(al_nth(int64_t{2}, own_res), o8) &&
+    al_equal(al_nth(int64_t{1}, ld_res), o56) &&
+    al_equal(al_nth(int64_t{2}, ld_res), o57));
 }
 
 /// Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
