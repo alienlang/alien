@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 238 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4551,6 +4551,22 @@ func xaBeA64EvStraightP(v any, j any, e any) any {
 	}
 }
 
+// End of a cold sub-run in `ov` starting at `j` with owner `o`, splitting at any `(lbl _)` after `ret`/`brk`/`b`.
+// local
+func xaBeA64EvColdRunEnd(v any, ov any, k any, lim any, o any) any {
+	if ((k >= lim) || (!(alEqual(alAt(ov, k), o)))) {
+		return k
+	} else if (alEq(alHead(alAt(v, k)), alSym("lbl")) &&
+		alTruthy(member(
+			alHead(alAt(v, alWrap((k - 1)))),
+			[]any{alSym("ret"), alSym("brk"), alSym("b"), alSym("b-far")},
+		))) {
+		return k
+	} else {
+		return xaBeA64EvColdRunEnd(v, ov, alWrap((k + 1)), lim, o)
+	}
+}
+
 // Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
 // its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
 // to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
@@ -4562,7 +4578,7 @@ func xaBeA64EvFixColdOwners(v any, ov any, j any, n any, cset any, bmap any, acc
 		if (!(vecp(o) && alTruthy(alAt(o, 2)) && (alAt(o, 0) >= 0))) {
 			return xaBeA64EvFixColdOwners(v, ov, alWrap((j + 1)), n, cset, bmap, alCons(o, acc))
 		} else {
-			e := xaBeA64EvSameRun(ov, j, n, o)
+			e := xaBeA64EvColdRunEnd(v, ov, alWrap((j + 1)), n, o)
 			l0 := alAt(v, j)
 			lbl := func() any { if alEq(alHead(l0), alSym("lbl")) { return nth(1, l0) }; return nil }()
 			hos := func() any { if (lbl == nil) { return nil }; return alGet(bmap, lbl) }()
@@ -6113,25 +6129,30 @@ func xaBeA64EvFusedNextP(afn any, hs any, bind any, o any, rloc any, v any, h an
 								(xaBeA64EvCopySrc(nx) == nil),
 								func() any {
 									return alAnd(
-										(!alTruthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(nx))))),
+										(!(alEqual(alStr(xaAirVDstType(alHead(ds))), "b1"))),
 										func() any {
-											return alOr(
-												((!(alEqual(rn, ""))) && alEqual(rn, rloc)),
+											return alAnd(
+												(!alTruthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(nx))))),
 												func() any {
 													return alOr(
-														((!(alEqual(rn, ""))) &&
-															(xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rn) > func() any { if alEqual(rloc, "") { return -1 }; return xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rloc) }())),
+														((!(alEqual(rn, ""))) && alEqual(rn, rloc)),
 														func() any {
-															return func() any {
-																jw := xaBeA64EvLastDef(v, nth(1, h), nth(2, h), "")
-																return ((!(alEqual(rloc, ""))) &&
-																	(xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rloc) < 0) &&
-																	(jw >= 0) &&
-																	(jw == alWrap((nth(2, h) - 1))) &&
-																	(!(alTruthy(member(xaBeA64EvAnchorReg(alAt(v, jw), ""), []any{"x16", "x17"})))) &&
-																	(!(alTruthy(xaBeA64EvHasCallP(v, nth(1, h), nth(2, h))))) &&
-																	(!(alTruthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(xaBeA64EvAirIns(afn, alAt(o, 0), alAt(o, 1)))))))))
-															}()
+															return alOr(
+																((!(alEqual(rn, ""))) &&
+																	(xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rn) > func() any { if alEqual(rloc, "") { return -1 }; return xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rloc) }())),
+																func() any {
+																	return func() any {
+																		jw := xaBeA64EvLastDef(v, nth(1, h), nth(2, h), "")
+																		return ((!(alEqual(rloc, ""))) &&
+																			(xaBeA64EvLastDef(v, nth(1, h), nth(2, h), rloc) < 0) &&
+																			(jw >= 0) &&
+																			(jw == alWrap((nth(2, h) - 1))) &&
+																			(!(alTruthy(member(xaBeA64EvAnchorReg(alAt(v, jw), ""), []any{"x16", "x17"})))) &&
+																			(!(alTruthy(xaBeA64EvHasCallP(v, nth(1, h), nth(2, h))))) &&
+																			(!(alTruthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(xaBeA64EvAirIns(afn, alAt(o, 0), alAt(o, 1)))))))))
+																	}()
+																},
+															)
 														},
 													)
 												},

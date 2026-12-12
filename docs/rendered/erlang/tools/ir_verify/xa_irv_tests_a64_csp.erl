@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 53 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 54 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_t_ev/1, xav_a64_csp_real_cases/2]).
 
@@ -454,6 +454,89 @@ xav_a64_csp_pos_cases() ->
                     [lbl, ".Lskip"],
                     ['ldur-x', 19, 29, -16],
                     ['ldur-x', 25, 29, -32],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-r672-pos-tcb-store-keeps-slot-alias",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_r672p1",
+                2,
+                [
+                    [lbl, "xfn_r672p1"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['stur-x', 0, 29, -24],
+                    ['ldur-x', 1, 29, -24],
+                    ['str-x', 31, 28, 200],
+                    ['tst-bm', 1, 0, 2],
+                    [bcond, "ne", ".Lskip"],
+                    ['ldur-x', 2, 29, -24],
+                    ['add-i', 19, 2, 8],
+                    [bl, "rt_b_cons"],
+                    [lbl, ".Lskip"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-r672-pos-movz-csel-pfix",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_r672p2",
+                2,
+                [
+                    [lbl, "xfn_r672p2"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['tst-bm', 0, 0, 2],
+                    [movz, 2, 0, 0],
+                    [csel, 0, 0, 2, "eq"],
+                    ['add-i', 19, 0, 8],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
+            "a64-r672-pos-orrbm-tag0-gcslot",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_r672p3",
+                2,
+                [
+                    [lbl, "xfn_r672p3"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['orr-bm', 16, 31, 61, 51],
+                    ['stur-x', 16, 29, -24],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
                     ['mov-rr', 31, 29],
                     ['ldp-post', 29, 30, 31, 2],
                     [ret]
@@ -2888,11 +2971,103 @@ xav_a64_neg_gc_csop_cases() ->
         ]
     ].
 
+%% R672 negative soundness pins for stack-alias kill, wrong `csel` cc after `tst-bm`, and non-tag0 `orr-bm` in GC slot.
+% local
+% -spec xav_a64_neg_r672_cases() -> list().
+xav_a64_neg_r672_cases() ->
+    [
+        [
+            "a64-r672-neg-stk-store-kills-slot-alias",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r672n1",
+                2,
+                [
+                    [lbl, "xfn_r672n1"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['stur-x', 0, 29, -24],
+                    ['ldur-x', 1, 29, -24],
+                    [movz, 5, 5, 0],
+                    ['stur-x', 5, 29, -24],
+                    ['tst-bm', 1, 0, 2],
+                    [bcond, "ne", ".Lskip"],
+                    [bl, "rt_b_cons"],
+                    [lbl, ".Lskip"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r672-neg-csel-wrong-cc-raw",
+            nil,
+            xav_a64_r14_v1(
+                "xfn_r672n2",
+                2,
+                [
+                    [lbl, "xfn_r672n2"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['tst-bm', 0, 0, 2],
+                    [movz, 2, 0, 0],
+                    [csel, 0, 0, 2, "ne"],
+                    ['add-i', 19, 0, 8],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-r672-neg-orrbm-tag7-gcslot",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_r672n3",
+                2,
+                [
+                    [lbl, "xfn_r672n3"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['orr-bm', 16, 31, 0, 51],
+                    ['stur-x', 16, 29, -24],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "stur-x stores the raw constant 4503599627370495 into a GC slot"
+        ]
+    ].
+
 %% All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 % local
 % -spec xav_a64_neg_csp_cases() -> list().
 xav_a64_neg_csp_cases() ->
-    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_gc_csop_cases() ++ (xav_a64_neg_l2_cases() ++ xav_a64_neg_x27_pin_cases()))))))).
+    (xav_a64_neg_csp_cases_a() ++ (xav_a64_neg_csp_cases_b() ++ (xav_a64_neg_csp_cases_c() ++ (xav_a64_neg_gc_r14_cases() ++ (xav_a64_neg_gc_r14_cases_b() ++ (xav_a64_neg_gc_csop_cases() ++ (xav_a64_neg_r672_cases() ++ (xav_a64_neg_l2_cases() ++ xav_a64_neg_x27_pin_cases())))))))).
 
 %% `xs` without its first `k` elements.
 % local

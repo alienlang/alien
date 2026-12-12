@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 223 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 226 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_amir_top_entry_lbl_p/1, xav_env_ext_entry_p/1, xav_env_ext_call_p/1, xav_a64_fn_lbl_ok_p/2, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_env_unbounded/0, xav_env_a_clo_use/5, xav_a64_env_extents/3, xav_a64_blk_reg_src/5, xav_a64_arena_uw_bracket_p/3, xav_a64_cg_order_callers/2, xav_a64_arg_masks/1, xav_a64_alloc_roots_with_am/6, xav_a64_alloc_roots/5, xav_a64_alloc_roots_am/5, xav_a64_arg_mask_for/2, xav_amir_fn_same_unit_p/1, xav_a64_env_cfgs/3, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4, xav_amir_compute_ipra/3, xav_a64_tc_wr_overlap_p/2, xav_a64_tcf_has_sa_p/1, xav_a64_sa_sink_msg/4, xav_a64_tcf_clr_ovr/1, xav_a64_tcf_hits_rd_p/2, xav_a64_p_get/7, xav_a64_p_put_w/3, xav_a64_p_set/8, xav_a64_p_read_mask/8, xav_a64_p_set_mask/8, xav_a64_fp_get/4, xav_a64_fp_read_mask/5, xav_a64_fp_set/5, xav_a64_fp_set_mask/5, xav_a64_fp_caller_union/3, xav_a64_sa_apply_dep/5, xav_a64_sa_stk_read/4, xav_a64_sa_stk_all/2, xav_a64_sa_stk_put/3, xav_a64_sa_stk_join/2, xav_a64_sa_stk_eq_p/2, xav_a64_sa_acc_gpr/5, xav_a64_sa_acc_fp/5, xav_a64_sa_tc_out/1, xav_a64_sa_tc_rd_bit/2, xav_a64_sa_tc_arg_for/5, xav_a64_sa_tc_read_info/4, xav_a64_sa_tc_put/3, xav_a64_sa_tc_or_unk/2, xav_a64_sa_tc_join/2, xav_a64_sa_tc_eq_p/2, xav_a64_sa_errk_join/2, xav_a64_sa_step_x0k/3]).
+-export([xav_amir_top_entry_lbl_p/1, xav_env_ext_entry_p/1, xav_env_ext_call_p/1, xav_a64_fn_lbl_ok_p/2, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_env_unbounded/0, xav_env_a_clo_use/5, xav_a64_env_extents/3, xav_a64_blk_reg_src/5, xav_a64_arena_uw_bracket_p/3, xav_a64_cg_order_callers/2, xav_a64_arg_masks/1, xav_a64_alloc_roots_with_am/6, xav_a64_alloc_roots/5, xav_a64_alloc_roots_am/5, xav_a64_arg_mask_for/2, xav_amir_fn_same_unit_p/1, xav_a64_env_cfgs/3, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4, xav_amir_compute_ipra/3, xav_a64_tc_wr_overlap_p/2, xav_a64_tcf_has_sa_p/1, xav_a64_sa_sink_msg/4, xav_a64_tcf_clr_ovr/1, xav_a64_sa_tr_or/2, xav_a64_tcf_hits_rd_p/2, xav_a64_p_get/7, xav_a64_p_put_w/3, xav_a64_p_set/8, xav_a64_p_read_mask/8, xav_a64_p_set_mask/8, xav_a64_fp_get/4, xav_a64_fp_read_mask/5, xav_a64_fp_set/5, xav_a64_fp_set_mask/5, xav_a64_fp_caller_union/3, xav_a64_sa_apply_dep/5, xav_a64_sa_stk_read/4, xav_a64_sa_stk_all/2, xav_a64_sa_stk_put/3, xav_a64_sa_stk_join/2, xav_a64_sa_stk_eq_p/2, xav_a64_sa_acc_gpr/5, xav_a64_sa_acc_fp/5, xav_a64_sa_tc_out/1, xav_a64_sa_tc_rd_bit/2, xav_a64_sa_tc_arg_for/5, xav_a64_sa_tc_read_info/4, xav_a64_sa_tc_put/3, xav_a64_sa_tc_or_unk/2, xav_a64_sa_tc_join/2, xav_a64_sa_tc_eq_p/2, xav_a64_sa_errk_join/2, xav_a64_sa_step_x0k/3]).
 
 %% SysV GPR argument mask for a fixed arity `n` (rdi, rsi, rdx, rcx, r8, r9 in order; 6 or more means all six).
 % local
@@ -5463,20 +5463,55 @@ xav_a64_tcf_clr_ovr(Tcf) ->
     end end, Tcf, Tcf)
     end.
 
-%% True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = any other);
-%% respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
-% -spec xav_a64_tcf_hits_rd_p(xai_int_int_map(), integer()) -> boolean().
-xav_a64_tcf_hits_rd_p(Tcf, Tcrd) ->
-    case ((Tcrd =:= 0) orelse (al_len(Tcf) =:= 0)) of
+%% Join two packed TC-read masks `a` and `b`: bitwise OR on bits 0..50 and `max` on the 8-bit `hi-n` slot count (bits 51..58).
+% -spec xav_a64_sa_tr_or(integer(), integer()) -> integer().
+xav_a64_sa_tr_or(A, B) ->
+    Ha = ((A bsr 51) band 255),
+    Hb = ((B bsr 51) band 255),
+    Hm = case (Ha > Hb) of
+        true -> Ha;
+        false -> Hb
+    end,
+    (((A band 2251799813685247) bor (B band 2251799813685247)) bor al_wrap((Hm bsl 51))).
+
+%% True when `tcf` has static-label taint on any high TC extra-arg slot `k` in `[k, end)` (`[512+8*k]`).
+% local
+% -spec xav_a64_tcf_hits_hi_p(xai_int_int_map(), integer(), integer()) -> boolean().
+xav_a64_tcf_hits_hi_p(Tcf, K, End) ->
+    case (K >= End) of
         true -> nil;
-        false -> case (not ((Tcrd band 4294967296) =:= 0)) of
-            true -> xav_a64_tcf_has_sa_p(Tcf);
-            false -> K = xav_a64_first_bit(Tcrd, 0),
+        false ->
             Lo = al_wrap((512 + al_wrap((K * 8)))),
             V = al_map_get_or(Tcf, Lo, 0),
             case ((not ((V band 2) =:= 0)) orelse (maps:is_key(-16, Tcf) andalso ((V band 16) =:= 0))) of
                 true -> true;
-                false -> xav_a64_tcf_hits_rd_p(Tcf, (Tcrd band al_wrap((Tcrd - 1))))
+                false -> xav_a64_tcf_hits_hi_p(Tcf, al_wrap((K + 1)), End)
+            end
+    end.
+
+%% True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = wildcard,
+%% bits 51..58 = high slots `32..32+hi-n-1`); respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
+% -spec xav_a64_tcf_hits_rd_p(xai_int_int_map(), integer()) -> boolean().
+xav_a64_tcf_hits_rd_p(Tcf, Tcrd) ->
+    Hn = ((Tcrd bsr 51) band 255),
+    case ((Tcrd =:= 0) orelse (al_len(Tcf) =:= 0)) of
+        true -> nil;
+        false -> case (not ((Tcrd band 4294967296) =:= 0)) of
+            true -> xav_a64_tcf_has_sa_p(Tcf);
+            false -> case ((Hn > 0) andalso al_truthy(xav_a64_tcf_hits_hi_p(Tcf, 32, al_wrap((32 + Hn))))) of
+                true -> true;
+                false -> Lo32 = (Tcrd band 4294967295),
+                case (Lo32 =:= 0) of
+                    true -> nil;
+                    false ->
+                        K = xav_a64_first_bit(Lo32, 0),
+                        Lo = al_wrap((512 + al_wrap((K * 8)))),
+                        V = al_map_get_or(Tcf, Lo, 0),
+                        case ((not ((V band 2) =:= 0)) orelse (maps:is_key(-16, Tcf) andalso ((V band 16) =:= 0))) of
+                            true -> true;
+                            false -> xav_a64_tcf_hits_rd_p(Tcf, (Lo32 band al_wrap((Lo32 - 1))))
+                        end
+                end
             end
         end
     end.
@@ -5836,9 +5871,43 @@ xav_a64_sa_tc_rd_bit(Lo, W) ->
             true -> 0;
             false -> case ((W =:= 8) andalso (Lo >= 512) andalso (Lo < 768) andalso ((Lo band 7) =:= 0)) of
                 true -> xav_bit((al_wrap((Lo - 512)) bsr 3));
-                false -> 4294967296
+                false -> case ((W =:= 8) andalso (Lo >= 768) andalso (Lo < 2808) andalso ((Lo band 7) =:= 0)) of
+                    true -> al_wrap((al_wrap(((al_wrap((Lo - 512)) bsr 3) - 31)) bsl 51));
+                    false -> 4294967296
+                end
             end
         end
+    end.
+
+%% Fold high TC extra-arg slots `k` in `[k, end)` (`lo = 512 + 8*k >= 768`) against caller TC state `tc`.
+% local
+% -spec xav_a64_sa_tc_arg_hi(any(), integer(), integer(), integer(), integer()) -> {integer(), integer()}.
+xav_a64_sa_tc_arg_hi(Tc, K, End, AccV, AccR) ->
+    case (K >= End) of
+        true -> {values, AccV, AccR};
+        false ->
+            Lo = al_wrap((512 + al_wrap((K * 8)))),
+            case ((not (Tc =:= nil orelse Tc =:= [])) andalso maps:is_key(Lo, al_car(Tc))) of
+                true ->
+                    xav_a64_sa_tc_arg_hi(
+                        Tc,
+                        al_wrap((K + 1)),
+                        End,
+                        (AccV bor (maps:get(Lo, al_car(Tc), nil) bor al_cdr(Tc))),
+                        AccR
+                    );
+                false ->
+                    xav_a64_sa_tc_arg_hi(
+                        Tc,
+                        al_wrap((K + 1)),
+                        End,
+                        (AccV bor (512 bor case (Tc =:= nil orelse Tc =:= []) of
+                            true -> 0;
+                            false -> al_cdr(Tc)
+                        end)),
+                        xav_a64_sa_tr_or(AccR, al_wrap((al_wrap((K - 31)) bsl 51)))
+                    )
+            end
     end.
 
 %% Compute `(values atc pass-tcrd)` for a callee reading TC slot mask `tcrd` under caller TC state `tc`: slots
@@ -5846,40 +5915,45 @@ xav_a64_sa_tc_rd_bit(Lo, W) ->
 %% `1 << k` when `tc-probe` is set for `k < 8`) and propagate upward.
 % -spec xav_a64_sa_tc_arg_for(any(), integer(), integer(), integer(), integer()) -> {integer(), integer()}.
 xav_a64_sa_tc_arg_for(Tc, Tcrd, AccV, AccR, TcProbe) ->
+    Hn = ((Tcrd bsr 51) band 255),
     case (Tcrd =:= 0) of
         true -> {values, AccV, AccR};
         false -> case (not ((Tcrd band 4294967296) =:= 0)) of
-            true -> {values, (AccV bor (512 bor xav_a64_sa_tc_out(Tc))), (AccR bor 4294967296)};
-            false -> K = xav_a64_first_bit(Tcrd, 0),
-            Lo = al_wrap((512 + al_wrap((K * 8)))),
-            Rest = (Tcrd band al_wrap((Tcrd - 1))),
-            Ib = case ((TcProbe =:= 1) andalso (K < 8)) of
-                true -> xav_bit(K);
-                false -> case ((TcProbe =:= 2) andalso (K >= 8) andalso (K < 16)) of
-                    true -> xav_bit(al_wrap((K - 8)));
-                    false -> 512
+            true -> {values, (AccV bor (512 bor xav_a64_sa_tc_out(Tc))), xav_a64_sa_tr_or(AccR, 4294967296)};
+            false -> case (Hn > 0) of
+                true -> {values, Av1, Ar1} = xav_a64_sa_tc_arg_hi(Tc, 32, al_wrap((32 + Hn)), AccV, AccR),
+                xav_a64_sa_tc_arg_for(Tc, (Tcrd band 4294967295), Av1, Ar1, TcProbe);
+                false -> K = xav_a64_first_bit(Tcrd, 0),
+                Lo = al_wrap((512 + al_wrap((K * 8)))),
+                Rest = (Tcrd band al_wrap((Tcrd - 1))),
+                Ib = case ((TcProbe =:= 1) andalso (K < 8)) of
+                    true -> xav_bit(K);
+                    false -> case ((TcProbe =:= 2) andalso (K >= 8) andalso (K < 16)) of
+                        true -> xav_bit(al_wrap((K - 8)));
+                        false -> 512
+                    end
+                end,
+                case ((not (Tc =:= nil orelse Tc =:= [])) andalso maps:is_key(Lo, al_car(Tc))) of
+                    true ->
+                        xav_a64_sa_tc_arg_for(
+                            Tc,
+                            Rest,
+                            (AccV bor (maps:get(Lo, al_car(Tc), nil) bor al_cdr(Tc))),
+                            AccR,
+                            TcProbe
+                        );
+                    false ->
+                        xav_a64_sa_tc_arg_for(
+                            Tc,
+                            Rest,
+                            (AccV bor (Ib bor case (Tc =:= nil orelse Tc =:= []) of
+                                true -> 0;
+                                false -> al_cdr(Tc)
+                            end)),
+                            xav_a64_sa_tr_or(AccR, xav_bit(K)),
+                            TcProbe
+                        )
                 end
-            end,
-            case ((not (Tc =:= nil orelse Tc =:= [])) andalso maps:is_key(Lo, al_car(Tc))) of
-                true ->
-                    xav_a64_sa_tc_arg_for(
-                        Tc,
-                        Rest,
-                        (AccV bor (maps:get(Lo, al_car(Tc), nil) bor al_cdr(Tc))),
-                        AccR,
-                        TcProbe
-                    );
-                false ->
-                    xav_a64_sa_tc_arg_for(
-                        Tc,
-                        Rest,
-                        (AccV bor (Ib bor case (Tc =:= nil orelse Tc =:= []) of
-                            true -> 0;
-                            false -> al_cdr(Tc)
-                        end)),
-                        (AccR bor xav_bit(K)),
-                        TcProbe
-                    )
             end
         end
     end.

@@ -1036,7 +1036,7 @@ private func xavA64CspEdgeMovSync(_ st: [Any], _ v: [Any], _ cfg: [Any], _ p: In
 }
 
 /// Refine GPR `r` in `st` to a proven tag-000 word: named tokens upgrade losslessly to `(f0 . ns)` across every GPR
-/// holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
+/// and stack slot holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
 private func xavA64CspRefineTag0(_ st: [Any], _ r: Int64, _ gcs: [AnyHashable: Any]) -> [Any] {
     if (r < 0 || r >= 31) {
         return st
@@ -1046,7 +1046,7 @@ private func xavA64CspRefineTag0(_ st: [Any], _ r: Int64, _ gcs: [AnyHashable: A
             return st
         } else if pairp(xavA64CspTnames(cur)) {
             let nw = ("f0", cur.1)
-            return xavA64CspStMapRegs(
+            let s1 = xavA64CspStMapRegs(
                 st,
                 0,
                 { (x) -> Any in
@@ -1057,6 +1057,15 @@ private func xavA64CspRefineTag0(_ st: [Any], _ r: Int64, _ gcs: [AnyHashable: A
                     }
                 }
             )
+            let sm = s1[64]
+            let sm1 = ({ let mf_fn = { (m: [AnyHashable: Any], k: Int64, v) -> [AnyHashable: Any] in
+                if v == cur {
+                    return m.merging([k: nw]) { _, new in new }
+                } else {
+                    return m
+                }
+            }; let mf_init = sm; let mf_map = sm; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
+            return s1.merging([64: sm1]) { _, new in new }
         } else if xavA64CspTag0P(cur, gcs) {
             return st
         } else {
@@ -4707,7 +4716,7 @@ func xavA64SaCallEffect(_ sv: Any?, _ rtPm: Int64, _ p0: Int64, _ p1: Int64, _ f
     } else {
         let afp = xavA64FpCallerUnion(fp0, fp1, fph)
         let trRaw = (Int64(sv.count) >= 8 ? sv[7] : 8589934591)
-        let tcrd = trRaw & 8589934591
+        let tcrd = (trRaw & 8589934591) | (((trRaw >> 51) & 255) << 51)
         let tsink = xavA64SaTsinkMask(trRaw)
         let (atc, ptcr) = xavA64SaTcArgFor(tc, tcrd, 0, 0, tcProbe)
         let (atcSt, _ps) = (tsink == tcrd ? (atc, ptcr) : xavA64SaTcArgFor(tc, tsink, 0, 0, tcProbe))
@@ -4880,12 +4889,13 @@ func xavA64SpoffJoin(_ a: Any?, _ b: Any?) -> Any? {
     }
 }
 
-/// Extract the effective 33-bit TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set
-/// and probed `tsink[8..15]` when bit 50 is set, falling back to raw `tcrd` bits otherwise).
+/// Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
+/// probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
 func xavA64SaTsinkMask(_ tr: Int64) -> Int64 {
     let lo = (!((tr & 2199023255552) == 0) ? (tr >> 33) & 255 : tr & 255)
     let hi = (!((tr & 1125899906842624) == 0) ? ((tr >> 42) & 255) << 8 : tr & 65280)
-    return lo | (hi | (tr & 8589869056))
+    let hn = ((tr >> 51) & 255) << 51
+    return lo | (hi | (hn | (tr & 8589869056)))
 }
 
 /// Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when

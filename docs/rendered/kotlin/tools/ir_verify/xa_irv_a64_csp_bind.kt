@@ -1229,7 +1229,7 @@ private fun xavA64CspEdgeMovSync(st: List<Any?>, v: List<Any?>, cfg: List<Any?>,
 }
 
 // Refine GPR `r` in `st` to a proven tag-000 word: named tokens upgrade losslessly to `(f0 . ns)` across every GPR
-// holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
+// and stack slot holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
 private fun xavA64CspRefineTag0(st: List<Any?>, r: Long, gcs: Map<Any?, Any?>): List<Any?> {
     if (r < 0L || r >= 31L) {
         return st
@@ -1241,7 +1241,7 @@ private fun xavA64CspRefineTag0(st: List<Any?>, r: Long, gcs: Map<Any?, Any?>): 
             }
             pairp(xavA64CspTnames(cur)) -> {
                 val nw = Pair("f0", cur.second)
-                return xavA64CspStMapRegs(
+                val s1 = xavA64CspStMapRegs(
                     st,
                     0L,
                     { x ->
@@ -1252,6 +1252,15 @@ private fun xavA64CspRefineTag0(st: List<Any?>, r: Long, gcs: Map<Any?, Any?>): 
                         }
                     }
                 )
+                val sm = s1[64]
+                val sm1 = run { val mf_fn = { m: Map<Any?, Any?>, k: Long, v ->
+                    if (v == cur) {
+                        (m + (k to nw))
+                    } else {
+                        m
+                    }
+                }; val mf_init = sm; val mf_map = sm; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
+                return (s1 + (64L to sm1))
             }
             xavA64CspTag0P(cur, gcs) -> {
                 return st
@@ -5362,7 +5371,7 @@ fun xavA64SaCallEffect(sv: Any?, rtPm: Long, p0: Long, p1: Long, fp0: Long, fp1:
         else -> {
             val afp = xavA64FpCallerUnion(fp0, fp1, fph)
             val trRaw = if (sv.size >= 8L) sv[7] else 8589934591L
-            val tcrd = trRaw and 8589934591L
+            val tcrd = (trRaw and 8589934591L) or (((trRaw shr 51L) and 255L) shl 51L)
             val tsink = xavA64SaTsinkMask(trRaw)
             val (atc, ptcr) = xavA64SaTcArgFor(tc, tcrd, 0L, 0L, tcProbe)
             val (atcSt, _ps) = if (tsink == tcrd) Pair(atc, ptcr) else xavA64SaTcArgFor(tc, tsink, 0L, 0L, tcProbe)
@@ -5552,12 +5561,13 @@ fun xavA64SpoffJoin(a: Any?, b: Any?): Any? {
     }
 }
 
-// Extract the effective 33-bit TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set
-// and probed `tsink[8..15]` when bit 50 is set, falling back to raw `tcrd` bits otherwise).
+// Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
+// probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
 fun xavA64SaTsinkMask(tr: Long): Long {
     val lo = if (!((tr and 2199023255552L) == 0L)) (tr shr 33L) and 255L else tr and 255L
     val hi = if (!((tr and 1125899906842624L) == 0L)) ((tr shr 42L) and 255L) shl 8L else tr and 65280L
-    return lo or (hi or (tr and 8589869056L))
+    val hn = ((tr shr 51L) and 255L) shl 51L
+    return lo or (hi or (hn or (tr and 8589869056L)))
 }
 
 // Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when

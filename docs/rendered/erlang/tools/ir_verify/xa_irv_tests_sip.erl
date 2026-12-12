@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 49 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 50 fns, 0 structs | 4 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
 -export([xav_sip_selftest/2, xav_pol_pos_vscr_ext_cases/0, xav_pol_neg_vscr_ext_cases/0, xav_run_vscr_unit_tests/0, xav_pol_neg_r191_low4_cases/0, xav_a64_neg_r191d_cases_a/0, xav_a64_neg_r191d_cases_b/0, xav_a64_r191d_pos_cases/0, xav_a64_neg_r191e_cases_a/0, xav_a64_neg_r191e_cases_b/0, xav_a64_r191e_pos_cases/0, xav_a64_neg_r191f_cases_a/0, xav_a64_neg_r191f_cases_b/0, xav_a64_r191f_pos_cases/0, xav_a64_neg_r191g_cases_a/0, xav_a64_neg_r191g_cases_b/0, xav_a64_r191g_pos_cases/0, xav_a64_neg_r191h_cases_a/0, xav_a64_neg_r191h_cases_b/0, xav_a64_neg_r191h_cases_c/0, xav_a64_neg_r191i_cases/0, xav_a64_neg_r536_cases/1, xav_a64_r191h_pos_cases/0]).
@@ -9264,7 +9264,7 @@ xav_a64_neg_r191i_cases() ->
         ],
         "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
     ]
-] ++ xav_a64_neg_r536_cases(LtmSink)).
+] ++ (xav_a64_neg_r536_cases(LtmSink) ++ xav_a64_neg_r672_sip_cases())).
 
 %% Negative AArch64 fixtures (R536): pin `393` join disagreement, `.Ltm` x0/x1 rewrites, Err1/Ok/Err2 order, and `390`.
 % -spec xav_a64_neg_r536_cases(list()) -> list().
@@ -9841,6 +9841,58 @@ xav_a64_neg_r536_cases(LtmSink) ->
         ]
     ].
 
+%% R672 negative SIP fixtures: high TC slot `TCB+768` (`k=32`) exact pass-through.
+% local
+% -spec xav_a64_neg_r672_sip_cases() -> list().
+xav_a64_neg_r672_sip_cases() ->
+    [
+        [
+            "a64-neg-r672-hi-tc-slot-exact",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_r672tcnc",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_r672tcnc"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['adr-lbl-add', 1, "xstr_7", 2],
+                            ['str-x', 1, 28, 768],
+                            [bl, "xfn_r672tcng"],
+                            [movz, 0, 7, 0],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "xfn_r672tcng",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_r672tcng"],
+                            ['ldr-x', 2, 28, 768],
+                            [movz, 5, 7, 0],
+                            ['stur-x', 5, 2, 3],
+                            [movz, 0, 7, 0],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_r672tcnc@5: forbidden static code/data label address passed in tc to xfn_r672tcng"
+        ]
+    ].
+
 %% Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, and `-O2` `.Ltm` MV epilogue.
 % -spec xav_a64_r191h_pos_cases() -> list().
 xav_a64_r191h_pos_cases() ->
@@ -10325,6 +10377,52 @@ xav_a64_r191h_pos_cases() ->
                         32,
                         true,
                         [[lbl, "xfn_r581qs"], [movz, 5, 7, 0], ['stur-x', 5, 0, 3], [movz, 0, 7, 0], [ret]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "a64-pos-r672-hi-tc-slot-exact",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_r672tcpc",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_r672tcpc"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['adr-lbl-add', 1, "xstr_7", 2],
+                            ['str-x', 1, 28, 512],
+                            [movz, 2, 7, 0],
+                            ['str-x', 2, 28, 768],
+                            [bl, "xfn_r672tcpg"],
+                            [movz, 0, 7, 0],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "xfn_r672tcpg",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_r672tcpg"],
+                            ['ldr-x', 2, 28, 768],
+                            [movz, 5, 7, 0],
+                            ['stur-x', 5, 2, 3],
+                            [movz, 0, 7, 0],
+                            [ret]
+                        ]
                     ]
                 ]
             ]

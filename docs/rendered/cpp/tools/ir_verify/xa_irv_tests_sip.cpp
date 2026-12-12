@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 49 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 50 fns, 0 structs | 4 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -389,6 +389,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
 [[nodiscard]] std::vector<AlVal> xav_sip_test_dead_dump();
 [[nodiscard]] std::vector<AlVal> xav_a64_r159_recv(std::vector<AlVal> pre, std::vector<AlVal> lanes);
 [[nodiscard]] std::vector<AlVal> xav_a64_neg_r536_cases(std::vector<AlVal> ltm_sink);
+[[nodiscard]] std::vector<AlVal> xav_a64_neg_r672_sip_cases();
 
 /// Two verified user functions with distinct tables, including a two-slot table with distinct local targets.
 // local
@@ -10658,7 +10659,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
       ),
       "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
     )
-  ), xav_a64_neg_r536_cases(ltm_sink));
+  ), al_append(xav_a64_neg_r536_cases(ltm_sink), xav_a64_neg_r672_sip_cases()));
 }
 
 /// Negative AArch64 fixtures (R536): pin `393` join disagreement, `.Ltm` x0/x1 rewrites, Err1/Ok/Err2 order, and `390`.
@@ -11236,6 +11237,58 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
   };
 }
 
+/// R672 negative SIP fixtures: high TC slot `TCB+768` (`k=32`) exact pass-through.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_neg_r672_sip_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "a64-neg-r672-hi-tc-slot-exact",
+      true,
+      al_list(
+        al_sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "xfn_r672tcnc",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_r672tcnc"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("adr-lbl-add"), int64_t{1}, "xstr_7", int64_t{2}),
+              sexp(al_sym("str-x"), int64_t{1}, int64_t{28}, int64_t{768}),
+              sexp(al_sym("bl"), "xfn_r672tcng"),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          al_list(
+            "xfn_r672tcng",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_r672tcng"),
+              sexp(al_sym("ldr-x"), int64_t{2}, int64_t{28}, int64_t{768}),
+              sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("stur-x"), int64_t{5}, int64_t{2}, int64_t{3}),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("ret"))
+            )
+          )
+        )
+      ),
+      "xfn_r672tcnc@5: forbidden static code/data label address passed in tc to xfn_r672tcng"
+    ),
+  };
+}
+
 /// Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, and `-O2` `.Ltm` MV epilogue.
 [[nodiscard]] std::vector<AlVal> xav_a64_r191h_pos_cases() {
   return std::vector<AlVal>{
@@ -11745,6 +11798,52 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
               sexp(al_sym("lbl"), "xfn_r581qs"),
               sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
               sexp(al_sym("stur-x"), int64_t{5}, int64_t{0}, int64_t{3}),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("ret"))
+            )
+          )
+        )
+      )
+    ),
+    al_list(
+      "a64-pos-r672-hi-tc-slot-exact",
+      true,
+      al_list(
+        al_sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        nullptr,
+        nullptr,
+        al_list(
+          al_list(
+            "xfn_r672tcpc",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_r672tcpc"),
+              sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+              sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+              sexp(al_sym("adr-lbl-add"), int64_t{1}, "xstr_7", int64_t{2}),
+              sexp(al_sym("str-x"), int64_t{1}, int64_t{28}, int64_t{512}),
+              sexp(al_sym("movz"), int64_t{2}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("str-x"), int64_t{2}, int64_t{28}, int64_t{768}),
+              sexp(al_sym("bl"), "xfn_r672tcpg"),
+              sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+              sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+              sexp(al_sym("ret"))
+            )
+          ),
+          al_list(
+            "xfn_r672tcpg",
+            int64_t{0},
+            int64_t{32},
+            true,
+            sexp(
+              sexp(al_sym("lbl"), "xfn_r672tcpg"),
+              sexp(al_sym("ldr-x"), int64_t{2}, int64_t{28}, int64_t{768}),
+              sexp(al_sym("movz"), int64_t{5}, int64_t{7}, int64_t{0}),
+              sexp(al_sym("stur-x"), int64_t{5}, int64_t{2}, int64_t{3}),
               sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
               sexp(al_sym("ret"))
             )

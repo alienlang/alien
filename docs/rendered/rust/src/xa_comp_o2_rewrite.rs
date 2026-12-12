@@ -3953,7 +3953,7 @@ fn xa_air_r1_sbr_user_moves_p(insts: Vec<Val>, i: i64, n: i64, tb: i64, dset: Va
 
 /// Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks.
 // local
-fn xa_air_r1_sbr_scan(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, lm: Val, um: Val, idom: Val, lh_m: Val, vt: Val, nb: i64, taken: Val, sink_m: Val, csub_m: Val, sunk_from: Val, kept: Val, chg: Val) -> Val {
+fn xa_air_r1_sbr_scan(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, lm: Val, um: Val, idom: Val, lh_m: Val, vt: Val, raw_m: Val, nb: i64, taken: Val, sink_m: Val, csub_m: Val, sunk_from: Val, kept: Val, chg: Val) -> Val {
     if (i < 0) {
         vec![xa_air_list_to_vec(kept), taken, sink_m, csub_m, chg]
     } else {
@@ -3965,7 +3965,11 @@ fn xa_air_r1_sbr_scan(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, lm: Val
         let can = if (!dn.is_none()) {
             if (!csub_m.contains_key(b)) {
                 if al_truthy(&(xa_air_r1_pure_sink_op_p(op))) {
-                    xa_air_r1_no_val_args_p(xa_air_inst_args(ins), vt)
+                    if al_truthy(&(xa_air_r1_no_val_args_p(xa_air_inst_args(ins), vt))) {
+                        (!(al_truthy(&(xa_air_r3sd_ops_in_p(xa_air_inst_args(ins), raw_m)))))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -3982,7 +3986,7 @@ fn xa_air_r1_sbr_scan(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, lm: Val
             al_truthy(&(xa_air_r1_dom_p(b, lca, idom, nb))) &&
             al_truthy(&(xa_air_r1_no_lh_path_p(lca, b, idom, lh_m, nb))) &&
             (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, lca, dn)))))) {
-            xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, map_put(sink_m, lca, cons(ins, sink_m.get(lca))), csub_m, sunk_from, kept, true)
+            xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, raw_m, nb, taken, map_put(sink_m, lca, cons(ins, sink_m.get(lca))), csub_m, sunk_from, kept, true)
         } else if (al_truthy(&(can)) &&
             lh_m.contains_key(b) &&
             (op == "l.shl") &&
@@ -4080,22 +4084,22 @@ fn xa_air_r1_sbr_scan(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, lm: Val
             let sm1 = map_put(sink_m, t0, cons(ins, sink_m.get(t0)));
             let sm2 = map_put(sm1, t1, cons(ins2, sm1.get(t1)));
             let cs1 = map_put(csub_m, t1, map_put((if csub_m.contains_key(t1) { csub_m.get(t1) } else { HashMap::new() }), dn, vec![sym("var"), dn2]));
-            xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, map_put(taken, dn2, true), sm2, cs1, sunk_from, kept, true)
+            xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, raw_m, nb, map_put(taken, dn2, true), sm2, cs1, sunk_from, kept, true)
         } else {
-            xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, sunk_from, cons(ins, kept), chg)
+            xa_air_r1_sbr_scan(blocks, insts, al_wrap((i - 1)), b, lm, um, idom, lh_m, vt, raw_m, nb, taken, sink_m, csub_m, sunk_from, cons(ins, kept), chg)
         }
     }
 }
 
 // local
-fn xa_air_r1_sbr_blks(blocks: Vec<Val>, rrpo: Val, nb: i64, lm: Val, um: Val, idom: Val, lh_m: Val, vt: Val, taken: Val, sink_m: Val, csub_m: Val, sunk_from: Val, edits: Val, chg: Val) -> Val {
+fn xa_air_r1_sbr_blks(blocks: Vec<Val>, rrpo: Val, nb: i64, lm: Val, um: Val, idom: Val, lh_m: Val, vt: Val, raw_m: Val, taken: Val, sink_m: Val, csub_m: Val, sunk_from: Val, edits: Val, chg: Val) -> Val {
     if rrpo.is_none() {
         vec![edits, sink_m, csub_m, chg]
     } else {
         let b = head(rrpo);
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
-        let r = xa_air_r1_sbr_scan(blocks, insts, al_wrap((insts.len() - 1)), b, lm, um, idom, lh_m, vt, nb, taken, sink_m, csub_m, sunk_from, None, None);
+        let r = xa_air_r1_sbr_scan(blocks, insts, al_wrap((insts.len() - 1)), b, lm, um, idom, lh_m, vt, raw_m, nb, taken, sink_m, csub_m, sunk_from, None, None);
         let bchg = nth(4, r);
         let ed1 = if al_truthy(&(bchg)) {
             map_put(edits, b, xa_air_mk_blk(
@@ -4109,7 +4113,7 @@ fn xa_air_r1_sbr_blks(blocks: Vec<Val>, rrpo: Val, nb: i64, lm: Val, um: Val, id
         } else {
             edits
         };
-        xa_air_r1_sbr_blks(blocks, tail(rrpo), nb, lm, um, idom, lh_m, vt, nth(1, r), nth(2, r), nth(3, r), (if al_truthy(&(bchg)) { map_put(sunk_from, b, true) } else { sunk_from }), ed1, (if al_truthy(&(chg)) { chg } else { bchg }))
+        xa_air_r1_sbr_blks(blocks, tail(rrpo), nb, lm, um, idom, lh_m, vt, raw_m, nth(1, r), nth(2, r), nth(3, r), (if al_truthy(&(bchg)) { map_put(sunk_from, b, true) } else { sunk_from }), ed1, (if al_truthy(&(chg)) { chg } else { bchg }))
     }
 }
 
@@ -4131,7 +4135,8 @@ fn xa_air_opt_r1_sink_br_once(fn_: Val) -> Val {
             let lh_m = xa_air_r1_lh_set(blocks, 0, nb, HashMap::new());
             let lm = xa_air_r1_lca_blks(blocks, 0, nb, HashMap::new(), idom);
             let um = xa_air_r1_uses_blks(blocks, 0, nb, HashMap::new());
-            let r = xa_air_r1_sbr_blks(blocks, reverse(rpo), nb, lm, um, idom, lh_m, vt, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None);
+            let raw_m = xa_air_r3sd_raw_blks(rpo, blocks, vt, HashMap::new());
+            let r = xa_air_r1_sbr_blks(blocks, reverse(rpo), nb, lm, um, idom, lh_m, vt, raw_m, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None);
             if (!(al_truthy(&(nth(3, r))))) {
                 fn_
             } else {

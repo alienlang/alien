@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 223 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 226 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -5345,23 +5345,55 @@ export function xavA64TcfClrOvr(tcf: XaiIntIntMap): XaiIntIntMap {
   }
 }
 
-/**
- * True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = any other);
- * respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
- */
-export function xavA64TcfHitsRdP(tcf: XaiIntIntMap, tcrd: bigint): boolean {
-  if (((tcrd === 0n) || (al_len(tcf) === 0n))) {
+/** Join two packed TC-read masks `a` and `b`: bitwise OR on bits 0..50 and `max` on the 8-bit `hi-n` slot count (bits 51..58). */
+export function xavA64SaTrOr(a: bigint, b: bigint): bigint {
+  const ha = ((a >> 51n) & 255n);
+  const hb = ((b >> 51n) & 255n);
+  const hm = ((ha > hb) ? ha : hb);
+  return (((a & 2251799813685247n) | (b & 2251799813685247n)) | al_wrap((hm << 51n)));
+}
+
+/** True when `tcf` has static-label taint on any high TC extra-arg slot `k` in `[k, end)` (`[512+8*k]`). */
+// local
+function xavA64TcfHitsHiP(tcf: XaiIntIntMap, k: bigint, end: bigint): boolean {
+  if ((k >= end)) {
     return null;
-  } else if ((!((tcrd & 4294967296n) === 0n))) {
-    return xavA64TcfHasSaP(tcf);
   } else {
-    const k = xavA64FirstBit(tcrd, 0n);
     const lo = al_wrap((512n + al_wrap((k * 8n))));
     const v = al_map_get_or(tcf, lo, 0n);
     if (((!((v & 2n) === 0n)) || (tcf.has(-16n) && ((v & 16n) === 0n)))) {
       return true;
     } else {
-      return xavA64TcfHitsRdP(tcf, (tcrd & al_wrap((tcrd - 1n))));
+      return xavA64TcfHitsHiP(tcf, al_wrap((k + 1n)), end);
+    }
+  }
+}
+
+/**
+ * True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = wildcard,
+ * bits 51..58 = high slots `32..32+hi-n-1`); respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
+ */
+export function xavA64TcfHitsRdP(tcf: XaiIntIntMap, tcrd: bigint): boolean {
+  const hn = ((tcrd >> 51n) & 255n);
+  if (((tcrd === 0n) || (al_len(tcf) === 0n))) {
+    return null;
+  } else if ((!((tcrd & 4294967296n) === 0n))) {
+    return xavA64TcfHasSaP(tcf);
+  } else if (((hn > 0n) && al_truthy(xavA64TcfHitsHiP(tcf, 32n, al_wrap((32n + hn)))))) {
+    return true;
+  } else {
+    const lo32 = (tcrd & 4294967295n);
+    if ((lo32 === 0n)) {
+      return null;
+    } else {
+      const k = xavA64FirstBit(lo32, 0n);
+      const lo = al_wrap((512n + al_wrap((k * 8n))));
+      const v = al_map_get_or(tcf, lo, 0n);
+      if (((!((v & 2n) === 0n)) || (tcf.has(-16n) && ((v & 16n) === 0n)))) {
+        return true;
+      } else {
+        return xavA64TcfHitsRdP(tcf, (lo32 & al_wrap((lo32 - 1n))));
+      }
     }
   }
 }
@@ -5668,8 +5700,25 @@ export function xavA64SaTcRdBit(lo: bigint, w: bigint): bigint {
     return 0n;
   } else if (((w === 8n) && (lo >= 512n) && (lo < 768n) && ((lo & 7n) === 0n))) {
     return xavBit((al_wrap((lo - 512n)) >> 3n));
+  } else if (((w === 8n) && (lo >= 768n) && (lo < 2808n) && ((lo & 7n) === 0n))) {
+    return al_wrap((al_wrap(((al_wrap((lo - 512n)) >> 3n) - 31n)) << 51n));
   } else {
     return 4294967296n;
+  }
+}
+
+/** Fold high TC extra-arg slots `k` in `[k, end)` (`lo = 512 + 8*k >= 768`) against caller TC state `tc`. */
+// local
+function xavA64SaTcArgHi(tc: unknown, k: bigint, end: bigint, accV: bigint, accR: bigint): [bigint, bigint] {
+  if ((k >= end)) {
+    return [accV, accR];
+  } else {
+    const lo = al_wrap((512n + al_wrap((k * 8n))));
+    if (((!(tc === null)) && head(tc).has(lo))) {
+      return xavA64SaTcArgHi(tc, al_wrap((k + 1n)), end, (accV | ((head(tc).get(lo) ?? null) | tail(tc))), accR);
+    } else {
+      return xavA64SaTcArgHi(tc, al_wrap((k + 1n)), end, (accV | (512n | ((tc === null) ? 0n : tail(tc)))), xavA64SaTrOr(accR, al_wrap((al_wrap((k - 31n)) << 51n))));
+    }
   }
 }
 
@@ -5679,10 +5728,14 @@ export function xavA64SaTcRdBit(lo: bigint, w: bigint): bigint {
  * `1 << k` when `tc-probe` is set for `k < 8`) and propagate upward.
  */
 export function xavA64SaTcArgFor(tc: unknown, tcrd: bigint, accV: bigint, accR: bigint, tcProbe: bigint): [bigint, bigint] {
+  const hn = ((tcrd >> 51n) & 255n);
   if ((tcrd === 0n)) {
     return [accV, accR];
   } else if ((!((tcrd & 4294967296n) === 0n))) {
-    return [(accV | (512n | xavA64SaTcOut(tc))), (accR | 4294967296n)];
+    return [(accV | (512n | xavA64SaTcOut(tc))), xavA64SaTrOr(accR, 4294967296n)];
+  } else if ((hn > 0n)) {
+    const [av1, ar1] = xavA64SaTcArgHi(tc, 32n, al_wrap((32n + hn)), accV, accR);
+    return xavA64SaTcArgFor(tc, (tcrd & 4294967295n), av1, ar1, tcProbe);
   } else {
     const k = xavA64FirstBit(tcrd, 0n);
     const lo = al_wrap((512n + al_wrap((k * 8n))));
@@ -5691,7 +5744,7 @@ export function xavA64SaTcArgFor(tc: unknown, tcrd: bigint, accV: bigint, accR: 
     if (((!(tc === null)) && head(tc).has(lo))) {
       return xavA64SaTcArgFor(tc, rest, (accV | ((head(tc).get(lo) ?? null) | tail(tc))), accR, tcProbe);
     } else {
-      return xavA64SaTcArgFor(tc, rest, (accV | (ib | ((tc === null) ? 0n : tail(tc)))), (accR | xavBit(k)), tcProbe);
+      return xavA64SaTcArgFor(tc, rest, (accV | (ib | ((tc === null) ? 0n : tail(tc)))), xavA64SaTrOr(accR, xavBit(k)), tcProbe);
     }
   }
 }

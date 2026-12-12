@@ -1283,7 +1283,7 @@ xav_a64_csp_edge_mov_sync(St, V, Cfg, P) ->
     end.
 
 %% Refine GPR `r` in `st` to a proven tag-000 word: named tokens upgrade losslessly to `(f0 . ns)` across every GPR
-%% holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
+%% and stack slot holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
 % local
 % -spec xav_a64_csp_refine_tag0(list(), integer(), map()) -> list().
 xav_a64_csp_refine_tag0(St, R, Gcs) ->
@@ -1295,14 +1295,20 @@ xav_a64_csp_refine_tag0(St, R, Gcs) ->
                 true -> St;
                 false -> case al_pairp(xav_a64_csp_tnames(Cur)) of
                     true -> Nw = al_cons(f0, al_cdr(Cur)),
-                    xav_a64_csp_st_map_regs(
+                    S1 = xav_a64_csp_st_map_regs(
                         St,
                         0,
                         fun(X) -> case (X =:= Cur) of
                                 true -> Nw;
                                 false -> X
                             end end
-                    );
+                    ),
+                    Sm = al_at(S1, 64),
+                    Sm1 = al_map_fold(fun(M, K, V) -> case (V =:= Cur) of
+        true -> al_put(M, K, Nw);
+        false -> M
+    end end, Sm, Sm),
+                    al_put(S1, 64, Sm1);
                     false -> case al_truthy(xav_a64_csp_tag0_p(Cur, Gcs)) of
                         true -> St;
                         false -> al_put(St, R, tag0)
@@ -5768,7 +5774,7 @@ xav_a64_sa_call_effect(Sv, RtPm, P0, P1, Fp0, Fp1, Fph, Tc, StagedP, SpStaged, T
                 true -> al_at(Sv, 7);
                 false -> 8589934591
             end,
-            Tcrd = (TrRaw band 8589934591),
+            Tcrd = ((TrRaw band 8589934591) bor al_wrap((((TrRaw bsr 51) band 255) bsl 51))),
             Tsink = xav_a64_sa_tsink_mask(TrRaw),
             {values, Atc, Ptcr} = xav_a64_sa_tc_arg_for(Tc, Tcrd, 0, 0, TcProbe),
             {values, AtcSt, _Ps} = case (Tsink =:= Tcrd) of
@@ -6032,8 +6038,8 @@ end);
         end
     end.
 
-%% Extract the effective 33-bit TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set
-%% and probed `tsink[8..15]` when bit 50 is set, falling back to raw `tcrd` bits otherwise).
+%% Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
+%% probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
 % -spec xav_a64_sa_tsink_mask(integer()) -> integer().
 xav_a64_sa_tsink_mask(Tr) ->
     Lo = case (not ((Tr band 2199023255552) =:= 0)) of
@@ -6044,7 +6050,8 @@ xav_a64_sa_tsink_mask(Tr) ->
         true -> al_wrap((((Tr bsr 42) band 255) bsl 8));
         false -> (Tr band 65280)
     end,
-    (Lo bor (Hi bor (Tr band 8589869056))).
+    Hn = al_wrap((((Tr bsr 51) band 255) bsl 51)),
+    (Lo bor (Hi bor (Hn bor (Tr band 8589869056)))).
 
 %% Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
 %% the spilled register actually carries `gen` (bit 10) AND `nt5` in `tcm`.

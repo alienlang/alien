@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 203 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 207 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -790,8 +790,71 @@ def xa_air_r3sd_path_ok(cur: int, src: int, blocks, idom, inst_tgts, fuel: int):
             else:
                 return xa_air_r3sd_path_ok(p, src, blocks, idom, inst_tgts, al_wrap((fuel - 1)))
 
+# True when operand list `ops` references any variable present in map `m`.
+def xa_air_r3sd_ops_in_p(ops, m):
+    if (ops is None):
+        return None
+    elif (al_eq(xa_air_v_op_tag(head(ops)), sym("var")) and (xa_air_v_op_arg1(head(ops)) in m)):
+        return True
+    else:
+        return xa_air_r3sd_ops_in_p(tail(ops), m)
+
+# Mark any block parameter of type `ptr` into `m`.
 # local
-def xa_air_r3sd_scan_blk(iv: list[Any], i: int, n: int, src: int, blocks, idom, inst_tgts, um, frefs, kept, moved_m):
+def xa_air_r3sd_raw_ps(ps, m):
+    if (ps is None):
+        return m
+    else:
+        p = head(ps)
+        return xa_air_r3sd_raw_ps(tail(ps), (
+            map_put(m, xa_air_v_param_name(p), True)
+            if al_equal(str(xa_air_v_param_type(p)), "ptr")
+            else m
+        ))
+
+# Mark dsts of `iv[i..n)` that are `ptr`, `l.val.bits` of a non-fixnum `val`, or `i64` derived from `m`.
+# local
+def xa_air_r3sd_raw_is(iv: list[Any], i: int, n: int, vt, m):
+    if (i >= n):
+        return m
+    else:
+        ins = al_vec_ref(iv, i)
+        op = str(xa_air_inst_op(ins))
+        ds = xa_air_inst_dsts(ins)
+        as_ = xa_air_inst_args(ins)
+        one = (pairp(ds) and al_bool((tail(ds) is None)))
+        dn = (xa_air_v_dst_name(head(ds)) if al_truthy(one) else None)
+        dty = (str(xa_air_v_dst_type(head(ds))) if al_truthy(one) else "")
+        bad = (
+            (
+                True
+                if al_equal(dty, "ptr")
+                else (
+                    True
+                    if (al_equal(op, "l.val.bits") and
+                        (not (pairp(as_) and
+                            al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and
+                            al_truthy(xa_air_opt_licm_tag_p(xa_air_v_val_facts(xa_air_v_op_arg1(head(as_)), vt), "fix")))))
+                    else (xa_air_r3sd_ops_in_p(as_, m) if al_equal(dty, "i64") else None)
+                )
+            )
+            if al_truthy(one)
+            else None
+        )
+        return xa_air_r3sd_raw_is(iv, al_wrap((i + 1)), n, vt, (map_put(m, dn, True) if al_truthy(bad) else m))
+
+# Collect variables holding raw heap pointers or non-fixnum `l.val.bits` (never sink their consumers across safepoints).
+def xa_air_r3sd_raw_blks(rpo, blocks: list[Any], vt, m):
+    if (rpo is None):
+        return m
+    else:
+        blk = al_vec_ref(blocks, head(rpo))
+        m1 = xa_air_r3sd_raw_ps(xa_air_blk_params(blk), m)
+        iv = xa_air_blk_insts(blk)
+        return xa_air_r3sd_raw_blks(tail(rpo), blocks, vt, xa_air_r3sd_raw_is(iv, 0, al_len(iv), vt, m1))
+
+# local
+def xa_air_r3sd_scan_blk(iv: list[Any], i: int, n: int, src: int, blocks, idom, inst_tgts, um, frefs, raw_m, kept, moved_m):
     if (i >= n):
         return cons(xa_air_list_to_vec(reverse(kept)), moved_m)
     else:
@@ -811,7 +874,11 @@ def xa_air_r3sd_scan_blk(iv: list[Any], i: int, n: int, src: int, blocks, idom, 
                                 (
                                     (
                                         (
-                                            xa_air_r3sd_path_ok(tgt, src, blocks, idom, inst_tgts, 16)
+                                            (
+                                                xa_air_r3sd_path_ok(tgt, src, blocks, idom, inst_tgts, 16)
+                                                if (not al_truthy(xa_air_r3sd_ops_in_p(xa_air_inst_args(ins), raw_m)))
+                                                else None
+                                            )
                                             if (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, tgt, dn)))
                                             else None
                                         )
@@ -840,12 +907,12 @@ def xa_air_r3sd_scan_blk(iv: list[Any], i: int, n: int, src: int, blocks, idom, 
             else None
         )
         if al_truthy(ok):
-            return xa_air_r3sd_scan_blk(iv, al_wrap((i + 1)), n, src, blocks, idom, inst_tgts, um, frefs, kept, map_put(moved_m, tgt, cons(ins, moved_m.get(tgt))))
+            return xa_air_r3sd_scan_blk(iv, al_wrap((i + 1)), n, src, blocks, idom, inst_tgts, um, frefs, raw_m, kept, map_put(moved_m, tgt, cons(ins, moved_m.get(tgt))))
         else:
-            return xa_air_r3sd_scan_blk(iv, al_wrap((i + 1)), n, src, blocks, idom, inst_tgts, um, frefs, cons(ins, kept), moved_m)
+            return xa_air_r3sd_scan_blk(iv, al_wrap((i + 1)), n, src, blocks, idom, inst_tgts, um, frefs, raw_m, cons(ins, kept), moved_m)
 
 # local
-def xa_air_r3sd_pass(rpo, blocks: list[Any], idom, inst_tgts, um, frefs, strip_m, moved_m, chg):
+def xa_air_r3sd_pass(rpo, blocks: list[Any], idom, inst_tgts, um, frefs, raw_m, strip_m, moved_m, chg):
     if (rpo is None):
         return [strip_m, moved_m, chg]
     else:
@@ -853,12 +920,12 @@ def xa_air_r3sd_pass(rpo, blocks: list[Any], idom, inst_tgts, um, frefs, strip_m
         blk = al_vec_ref(blocks, b)
         at = xa_air_blk_attrs(blk)
         if (al_truthy(xa_air_v_has_attr_p(at, "handler")) or (str(xa_air_blk_name(blk)) in inst_tgts)):
-            return xa_air_r3sd_pass(tail(rpo), blocks, idom, inst_tgts, um, frefs, strip_m, moved_m, chg)
+            return xa_air_r3sd_pass(tail(rpo), blocks, idom, inst_tgts, um, frefs, raw_m, strip_m, moved_m, chg)
         else:
             iv = xa_air_blk_insts(blk)
-            r = xa_air_r3sd_scan_blk(iv, 0, al_len(iv), b, blocks, idom, inst_tgts, um, frefs, None, moved_m)
+            r = xa_air_r3sd_scan_blk(iv, 0, al_len(iv), b, blocks, idom, inst_tgts, um, frefs, raw_m, None, moved_m)
             bchg = al_bool((not al_num_eq(al_len(head(r)), al_len(iv))))
-            return xa_air_r3sd_pass(tail(rpo), blocks, idom, inst_tgts, um, frefs, (map_put(strip_m, b, head(r)) if al_truthy(bchg) else strip_m), tail(r), (chg if al_truthy(chg) else bchg))
+            return xa_air_r3sd_pass(tail(rpo), blocks, idom, inst_tgts, um, frefs, raw_m, (map_put(strip_m, b, head(r)) if al_truthy(bchg) else strip_m), tail(r), (chg if al_truthy(chg) else bchg))
 
 # True when no block in `blocks[b..nb)` contains an arena/catch region op (prevents sinking across `h.arena.exit`).
 # local
@@ -916,7 +983,8 @@ def xa_air_r3sd_rounds(fn, rem: int):
                 it = xa_air_dbp_inst_tgts_blks(blocks, 0, nb, {})
                 um = xa_air_r3sd_ublks(blocks, 0, nb, idom, {})
                 frefs = xa_air_uiv_fact_refs(fn, blocks, 0, nb, xa_air_dbp_mark_pfacts(xa_air_fn_params(fn), {}))
-                pr = xa_air_r3sd_pass(rpo, blocks, idom, it, um, frefs, {}, {}, None)
+                raw_m = xa_air_r3sd_raw_blks(rpo, blocks, xa_air_fn_valtbl(fn), {})
+                pr = xa_air_r3sd_pass(rpo, blocks, idom, it, um, frefs, raw_m, {}, {}, None)
                 if (not al_truthy(nth(2, pr))):
                     return fn
                 else:

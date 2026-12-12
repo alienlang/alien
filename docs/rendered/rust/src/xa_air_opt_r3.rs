@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 207 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -883,8 +883,79 @@ fn xa_air_r3sd_path_ok(cur: i64, src: i64, blocks: Val, idom: Val, inst_tgts: Va
     }
 }
 
+/// True when operand list `ops` references any variable present in map `m`.
+pub fn xa_air_r3sd_ops_in_p(ops: Val, m: Val) -> Val {
+    if ops.is_none() {
+        None
+    } else if (al_eq(xa_air_v_op_tag(head(ops)), sym("var")) && m.contains_key(xa_air_v_op_arg1(head(ops)))) {
+        true
+    } else {
+        xa_air_r3sd_ops_in_p(tail(ops), m)
+    }
+}
+
+/// Mark any block parameter of type `ptr` into `m`.
 // local
-fn xa_air_r3sd_scan_blk(iv: Vec<Val>, i: i64, n: i64, src: i64, blocks: Val, idom: Val, inst_tgts: Val, um: Val, frefs: Val, kept: Val, moved_m: Val) -> Val {
+fn xa_air_r3sd_raw_ps(ps: Val, m: Val) -> Val {
+    if ps.is_none() {
+        m
+    } else {
+        let p = head(ps);
+        xa_air_r3sd_raw_ps(tail(ps), if (xa_air_v_param_type(p).to_string() == "ptr") {
+            map_put(m, xa_air_v_param_name(p), true)
+        } else {
+            m
+        })
+    }
+}
+
+/// Mark dsts of `iv[i..n)` that are `ptr`, `l.val.bits` of a non-fixnum `val`, or `i64` derived from `m`.
+// local
+fn xa_air_r3sd_raw_is(iv: Vec<Val>, i: i64, n: i64, vt: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        let ins = al_vec_ref(iv, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let ds = xa_air_inst_dsts(ins);
+        let as_ = xa_air_inst_args(ins);
+        let one = (pairp(ds) && tail(ds).is_none());
+        let dn = (if al_truthy(&(one)) { xa_air_v_dst_name(head(ds)) } else { None });
+        let dty = (if al_truthy(&(one)) { xa_air_v_dst_type(head(ds)).to_string() } else { "" });
+        let bad = if al_truthy(&(one)) {
+            if (dty == "ptr") {
+                true
+            } else {
+                if ((op == "l.val.bits") &&
+                        (!(pairp(as_) &&
+                            al_eq(xa_air_v_op_tag(head(as_)), sym("var")) &&
+                            al_truthy(&(xa_air_opt_licm_tag_p(xa_air_v_val_facts(xa_air_v_op_arg1(head(as_)), vt), "fix")))))) {
+                    true
+                } else {
+                    (if (dty == "i64") { xa_air_r3sd_ops_in_p(as_, m) } else { None })
+                }
+            }
+        } else {
+            None
+        };
+        xa_air_r3sd_raw_is(iv, al_wrap((i + 1)), n, vt, (if al_truthy(&(bad)) { map_put(m, dn, true) } else { m }))
+    }
+}
+
+/// Collect variables holding raw heap pointers or non-fixnum `l.val.bits` (never sink their consumers across safepoints).
+pub fn xa_air_r3sd_raw_blks(rpo: Val, blocks: Vec<Val>, vt: Val, m: Val) -> Val {
+    if rpo.is_none() {
+        m
+    } else {
+        let blk = al_vec_ref(blocks, head(rpo));
+        let m1 = xa_air_r3sd_raw_ps(xa_air_blk_params(blk), m);
+        let iv = xa_air_blk_insts(blk);
+        xa_air_r3sd_raw_blks(tail(rpo), blocks, vt, xa_air_r3sd_raw_is(iv, 0, iv.len(), vt, m1))
+    }
+}
+
+// local
+fn xa_air_r3sd_scan_blk(iv: Vec<Val>, i: i64, n: i64, src: i64, blocks: Val, idom: Val, inst_tgts: Val, um: Val, frefs: Val, raw_m: Val, kept: Val, moved_m: Val) -> Val {
     if (i >= n) {
         cons(xa_air_list_to_vec(reverse(kept)), moved_m)
     } else {
@@ -904,7 +975,11 @@ fn xa_air_r3sd_scan_blk(iv: Vec<Val>, i: i64, n: i64, src: i64, blocks: Val, ido
                                 if xa_air_inst_attrs(ins).is_none() {
                                     if (!frefs.contains_key(dn)) {
                                         if (!(al_truthy(&(xa_air_r1_blk_pinned_uses_p(blocks, tgt, dn))))) {
-                                            xa_air_r3sd_path_ok(tgt, src, blocks, idom, inst_tgts, 16)
+                                            if (!(al_truthy(&(xa_air_r3sd_ops_in_p(xa_air_inst_args(ins), raw_m))))) {
+                                                xa_air_r3sd_path_ok(tgt, src, blocks, idom, inst_tgts, 16)
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }
@@ -933,15 +1008,15 @@ fn xa_air_r3sd_scan_blk(iv: Vec<Val>, i: i64, n: i64, src: i64, blocks: Val, ido
             None
         };
         if al_truthy(&(ok)) {
-            xa_air_r3sd_scan_blk(iv, al_wrap((i + 1)), n, src, blocks, idom, inst_tgts, um, frefs, kept, map_put(moved_m, tgt, cons(ins, moved_m.get(tgt))))
+            xa_air_r3sd_scan_blk(iv, al_wrap((i + 1)), n, src, blocks, idom, inst_tgts, um, frefs, raw_m, kept, map_put(moved_m, tgt, cons(ins, moved_m.get(tgt))))
         } else {
-            xa_air_r3sd_scan_blk(iv, al_wrap((i + 1)), n, src, blocks, idom, inst_tgts, um, frefs, cons(ins, kept), moved_m)
+            xa_air_r3sd_scan_blk(iv, al_wrap((i + 1)), n, src, blocks, idom, inst_tgts, um, frefs, raw_m, cons(ins, kept), moved_m)
         }
     }
 }
 
 // local
-fn xa_air_r3sd_pass(rpo: Val, blocks: Vec<Val>, idom: Val, inst_tgts: Val, um: Val, frefs: Val, strip_m: Val, moved_m: Val, chg: Val) -> Val {
+fn xa_air_r3sd_pass(rpo: Val, blocks: Vec<Val>, idom: Val, inst_tgts: Val, um: Val, frefs: Val, raw_m: Val, strip_m: Val, moved_m: Val, chg: Val) -> Val {
     if rpo.is_none() {
         vec![strip_m, moved_m, chg]
     } else {
@@ -950,12 +1025,12 @@ fn xa_air_r3sd_pass(rpo: Val, blocks: Vec<Val>, idom: Val, inst_tgts: Val, um: V
         let at = xa_air_blk_attrs(blk);
         if (al_truthy(&(xa_air_v_has_attr_p(at, "handler"))) ||
             inst_tgts.contains_key(xa_air_blk_name(blk).to_string())) {
-            xa_air_r3sd_pass(tail(rpo), blocks, idom, inst_tgts, um, frefs, strip_m, moved_m, chg)
+            xa_air_r3sd_pass(tail(rpo), blocks, idom, inst_tgts, um, frefs, raw_m, strip_m, moved_m, chg)
         } else {
             let iv = xa_air_blk_insts(blk);
-            let r = xa_air_r3sd_scan_blk(iv, 0, iv.len(), b, blocks, idom, inst_tgts, um, frefs, None, moved_m);
+            let r = xa_air_r3sd_scan_blk(iv, 0, iv.len(), b, blocks, idom, inst_tgts, um, frefs, raw_m, None, moved_m);
             let bchg = (!(head(r).len() == iv.len()));
-            xa_air_r3sd_pass(tail(rpo), blocks, idom, inst_tgts, um, frefs, (if al_truthy(&(bchg)) { map_put(strip_m, b, head(r)) } else { strip_m }), tail(r), (if al_truthy(&(chg)) { chg } else { bchg }))
+            xa_air_r3sd_pass(tail(rpo), blocks, idom, inst_tgts, um, frefs, raw_m, (if al_truthy(&(bchg)) { map_put(strip_m, b, head(r)) } else { strip_m }), tail(r), (if al_truthy(&(chg)) { chg } else { bchg }))
         }
     }
 }
@@ -1027,7 +1102,8 @@ fn xa_air_r3sd_rounds(fn_: Val, rem: i64) -> Val {
                     nb,
                     xa_air_dbp_mark_pfacts(xa_air_fn_params(fn_), HashMap::new())
                 );
-                let pr = xa_air_r3sd_pass(rpo, blocks, idom, it, um, frefs, HashMap::new(), HashMap::new(), None);
+                let raw_m = xa_air_r3sd_raw_blks(rpo, blocks, xa_air_fn_valtbl(fn_), HashMap::new());
+                let pr = xa_air_r3sd_pass(rpo, blocks, idom, it, um, frefs, raw_m, HashMap::new(), HashMap::new(), None);
                 if (!(al_truthy(&(nth(2, pr))))) {
                     fn_
                 } else {
