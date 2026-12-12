@@ -70,7 +70,7 @@
            (d (if (fx< m 0) (fx+ m 360) m)))
       (if (fx<= d 180) (sin-q12-0-180 d) (fx- 0 (sin-q12-0-180 (fx- d 180))))))
 
-  (def v18-cos-q12 ((deg i64)) -> i64 (v18-sin-q12 (fx+ deg 90)))
+  (def v18-cos-q12 ((deg i64)) -> i64 (v18-sin-q12 (fx+ (fxmod deg 360) 90)))
 
   ;; --- Compact ASCII & hex color helpers ---
 

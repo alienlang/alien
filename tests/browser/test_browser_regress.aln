@@ -64,6 +64,8 @@
 (import browser.storage_sync :as bsync)
 (import browser.subresource :as subr)
 (import browser.csp :as csp)
+(import browser.aml_sexp :as sx)
+(import browser.web_media_scan :as wms)
 (import browser.cors :as cors)
 (import raster :as r)
 (import unicode :as uc)
@@ -2547,6 +2549,50 @@
          (p (check (fx= (len cmds) 4000) "r536-text-selection-cmds-4000-lines-o1-stack" p)))
     p))
 
+;; Helper: repeat string `s` `n` times in O(1) stack.
+(def- rep-str-r493 ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str-r493 s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Wasm32 --wasm-no-tail-call O(1)-stack & V18 gradient/trig 61-bit overflow seals.
+(def test-r493-wasm-stack-and-v18-seals ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; 1. css_core/extract-all-urls-loop O(1)-stack on 6,000 CSS identifiers with url().
+         (css-big (cat "a{background:" (rep-str-r493 "a " 6000 (strbuf-new 12000)) "url(https://example.com/bg.png);}"))
+         (p (check (match (css/css-parse-stylesheet css-big 800 nil lims)
+                     ((res/Ok st) (fx= (len (css/csssheet-urls-found st)) 1))
+                     (_ nil))
+                   "r493-css-extract-urls-o1-stack" p0))
+         ;; 2. aml_sexp/skip-ws-cmt O(1)-stack on 8,000 ';' comment lines.
+         (aml-big (cat (rep-str-r493 ";c\n" 8000 (strbuf-new 24000)) "(ok)"))
+         (p (check (res/ok-p (sx/sx-parse aml-big lims)) "r493-aml-sexp-comments-o1-stack" p))
+         ;; 3. js_compile_emit/skip-ws O(1)-stack on 8,000 '//' comments + js_compile OP-LOOP-ADD1 O(1)-stack.
+         (js-big (cat (rep-str-r493 "//c\n" 8000 (strbuf-new 32000)) "var s=0; for(var i=0; i<100; i=i+1){ s=s+i; }"))
+         (r0 (js/js-realm-new-web (map)))
+         (p (check (match (jc/js-exec-fast js-big r0 lims)
+                     ((res/Ok pr) (equal (js/js-val-to-str (get (js/jsrealm-vars (cdr pr)) "s")) "4950"))
+                     (_ nil))
+                   "r493-js-compile-comments-and-loop-add1-o1-stack" p))
+         ;; 4. subresource/html-attr-loop O(1)-stack on 6,000 HTML attributes.
+         (html-attr (cat "<img " (rep-str-r493 "a=1 " 6000 (strbuf-new 24000)) "src=\"https://example.com/a.png\">"))
+         (rep (subr/subresource-plan-html "https://example.com/" html-attr (u/url-default-policy) t t 8 24))
+         (p (check (fx= (len (subr/subreport-allowed rep)) 1) "r493-subresource-attrs-o1-stack" p))
+         ;; 5. web_media_scan/scan-inline-media O(1)-stack on 6,000 <img> tags.
+         (html-imgs (rep-str-r493 "<img alt=\"x\">" 6000 (strbuf-new 78000)))
+         (p (check (equal (wms/web-collect-inline-media-json html-imgs 8) "[]") "r493-media-scan-o1-stack" p))
+         ;; 6. web_v18: v18-cos-q12 near FX_MAX without 61-bit wrap & v18-paint-gradient-box-clip! extreme coords fail-closed.
+         (c-hi (w18/v18-cos-q12 1152921504606846975))
+         (c-lo (w18/v18-cos-q12 (fxmod 1152921504606846975 360)))
+         (g0 (w18/v18-parse-gradient "linear-gradient(90deg, #ff0000, #0000ff)"))
+         ((fb0 !u8-vec) (if (null g0) (u8-vec-make 64 0)
+                          (w18/v18-paint-gradient-box-clip! (u8-vec-make 64 0) 4 4 0 0 1152921504606846975 4 g0 255 0 0 4 4)))
+         ((fb1 !u8-vec) (if (null g0) (u8-vec-make 64 0)
+                          (w18/v18-paint-gradient-box-clip! (u8-vec-make 64 0) 4 4 1000000000 0 4 4 g0 255 0 0 4 4)))
+         (p (check (and (fx= c-hi c-lo)
+                        (fx= (u8-vec-ref fb0 3) 0)
+                        (fx= (u8-vec-ref fb1 3) 0))
+                   "r493-v18-cos-and-grad-clip-61bit-seals" p)))
+    p))
+
 ;; main.
 (def main () -> i64 (!io !try)
   (let* ((p1 (test-css 0))
@@ -2569,7 +2615,7 @@
          (p20 (test-blit2d-overflow-and-bounds p19))
          (p21 (test-v9-media-forms-find-hardening p20))
          (p22 (test-v13-r218d-seals (test-v12-r218b-seals (test-v12-audit-regressions p21))))
-         (p23 (test-r536-wasm-stack-seals (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22))))))))))
+         (p23 (test-r493-wasm-stack-and-v18-seals (test-r536-wasm-stack-seals (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22)))))))))))
     (if (< p23 0)
       (error "FAIL: test_browser_regress failed")
       (progn (print (cat "[PASS] test_browser_regress: " (str p23) "/" (str p23) " regression checks PASSED\n")) 0))))

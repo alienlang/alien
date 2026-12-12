@@ -691,18 +691,19 @@
          (make-hattrs (hattrs-rel a) (hattrs-href a) v (fxor seen 4) end))
         (t (make-hattrs (hattrs-rel a) (hattrs-href a) (hattrs-src a) seen end)))))
 
-  ;; Parse one attribute value starting at `vs` (quoted or unquoted) and continue the attribute loop.
-  (def- html-attr-value ((s str) (lo str) (vs i64) (n i64) (name str) (a HAttrs)) -> HAttrs
+  ;; Parse one attribute value starting at `vs` (quoted or unquoted), returning `(values next-i updated-hattrs)`
+  ;; with `next-i = -1` on EOF/unterminated quote so `html-attr-loop` stays strictly self-tail-recursive in Wasm32.
+  (def- html-attr-value ((s str) (vs i64) (n i64) (name str) (a HAttrs)) -> (values i64 HAttrs)
     (if (fx>= vs n)
-      (make-hattrs (hattrs-rel a) (hattrs-href a) (hattrs-src a) (hattrs-seen a) n)
+      (values -1 (make-hattrs (hattrs-rel a) (hattrs-href a) (hattrs-src a) (hattrs-seen a) n))
       (let ((q (byte s vs)))
         (if (or (fx= q 34) (fx= q 39))
           (let ((close (bytes-find-byte s (fx+ vs 1) q)))
             (if (or (fx< close 0) (fx>= close n))
-              (make-hattrs (hattrs-rel a) (hattrs-href a) (hattrs-src a) (hattrs-seen a) n)
-              (html-attr-loop s lo (fx+ close 1) n (hattrs-record a name (sub s (fx+ vs 1) close) close))))
+              (values -1 (make-hattrs (hattrs-rel a) (hattrs-href a) (hattrs-src a) (hattrs-seen a) n))
+              (values (fx+ close 1) (hattrs-record a name (sub s (fx+ vs 1) close) close))))
           (let ((e (html-unq-end s vs n)))
-            (html-attr-loop s lo e n (hattrs-record a name (sub s vs e) e)))))))
+            (values e (hattrs-record a name (sub s vs e) e)))))))
 
   ;; Walk start-tag attributes until `>` (setting seen bit 8 when closed), capturing rel/href/src in `a`.
   (def- html-attr-loop ((s str) (lo str) (i0 i64) (n i64) (a HAttrs)) -> HAttrs
@@ -718,7 +719,8 @@
              (let* ((name (sub lo i k))
                     (j (html-skip-ws s k n)))
                (if (and (fx< j n) (fx= (byte s j) 61))
-                 (html-attr-value s lo (html-skip-ws s (fx+ j 1) n) n name a)
+                 (bind (ni na) (html-attr-value s (html-skip-ws s (fx+ j 1) n) n name a)
+                   (if (fx< ni 0) na (html-attr-loop s lo ni n na)))
                  (html-attr-loop s lo j n (hattrs-record a name "" j))))))))))
 
   ;; True when a whitespace-separated, already-lowercased `rel` token list contains token `want`.

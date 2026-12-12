@@ -113,32 +113,25 @@
             (put vm (at vnames i) (js/JNum (f64 v))))))))
 
   ;; Exact step fallback for negative values, huge trip counts, integer overflow or mid-loop fuel exhaustion.
-  (def- exec-loop-add1-step! ((code i64-vec) (strs (vec str)) (vnames (vec str)) (vregs i64-vec) (regs !i64-vec)
-                              (pc i64) (d i64) (a i64) (acc i64) (iv i64) (lim-v i64) (fuel i64) (fuel-start i64)
-                              (dom (map str js/JsDomNode)) (muts i64) (max-muts i64)
-                              (heap i64) (max-heap i64) (realm js/JsRealm)) -> (res/Result js/JsRealm str)
+  ;; Returns `(values status final-acc final-iv rem-fuel)` (status: 0=ok, 1=fuel, 2=bail) so `exec-jbc-loop!` stays O(1)-stack in Wasm32.
+  (def- exec-loop-add1-step ((acc i64) (iv i64) (lim-v i64) (fuel i64)) -> (values i64 i64 i64 i64)
     (cond
-      ((fx<= fuel 0) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded"))
-      ((fx= iv (je/UNDEF-SENTINEL)) (res/Err "BAIL"))
-      ((fx>= iv lim-v)
-       (let* (((r1 !i64-vec) (i64-vec-set regs d acc))
-              ((r2 !i64-vec) (i64-vec-set r1 a iv)))
-         (exec-jbc-loop! code strs vnames vregs r2 (fx+ pc 1) (fx- fuel 1) fuel-start
-           dom muts max-muts heap max-heap realm)))
-      ((fx<= fuel 1) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded"))
-      ((fx= acc (je/UNDEF-SENTINEL)) (res/Err "BAIL"))
+      ((fx<= fuel 0) (values 1 0 0 0))
+      ((fx= iv (je/UNDEF-SENTINEL)) (values 2 0 0 0))
+      ((fx>= iv lim-v) (values 0 acc iv (fx- fuel 1)))
+      ((fx<= fuel 1) (values 1 0 0 0))
+      ((fx= acc (je/UNDEF-SENTINEL)) (values 2 0 0 0))
       (t
        (let ((na (fx+ acc iv)))
          (cond
-           ((not (je/safe-int? na)) (res/Err "BAIL"))
-           ((fx<= fuel 2) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded"))
+           ((not (je/safe-int? na)) (values 2 0 0 0))
+           ((fx<= fuel 2) (values 1 0 0 0))
            (t
             (let ((ni (fx+ iv 1)))
               (cond
-                ((not (je/safe-int? ni)) (res/Err "BAIL"))
-                ((fx<= fuel 4) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded"))
-                (t (exec-loop-add1-step! code strs vnames vregs regs pc d a na ni lim-v (fx- fuel 4) fuel-start
-                     dom muts max-muts heap max-heap realm))))))))))
+                ((not (je/safe-int? ni)) (values 2 0 0 0))
+                ((fx<= fuel 4) (values 1 0 0 0))
+                (t (exec-loop-add1-step na ni lim-v (fx- fuel 4)))))))))))
 
   ;; Guard the closed form: monotone nonnegative additions with bounded products and trip counts.
   (defmacro closed-loop? (iv acc k)
@@ -148,21 +141,15 @@
   (defmacro loop-sum (iv acc k)
     `(fx+ ,acc (fxshr (fx* ,k (fx+ (fxshl ,iv 1) (fx- ,k 1))) 1)))
 
-  ;; Continue a verified summation loop using the closed form (Lean: jbc_loop_add1_closed_form_equiv),
-  ;; or finish with exact step order on corner cases. Either path consumes 4*k + 1 on success.
-  (def- exec-loop-add1-cont! ((code i64-vec) (strs (vec str)) (vnames (vec str)) (vregs i64-vec) (regs !i64-vec)
-                              (pc i64) (d i64) (a i64) (stop i64) (fuel i64) (fuel-start i64)
-                              (dom (map str js/JsDomNode)) (muts i64) (max-muts i64)
-                              (heap i64) (max-heap i64) (realm js/JsRealm)) -> (res/Result js/JsRealm str)
-    (let* ((acc (i64-vec-ref regs d)) (iv (i64-vec-ref regs a)) (k (fx- stop iv))
+  ;; Evaluate a verified summation loop using the closed form (Lean: jbc_loop_add1_closed_form_equiv),
+  ;; or exact step order on corner cases. Either path consumes 4*k + 1 on success and returns `(values status acc iv fuel)`.
+  (def- exec-loop-add1-eval ((acc i64) (iv i64) (stop i64) (fuel i64)) -> (values i64 i64 i64 i64)
+    (let* ((k (fx- stop iv))
            (cost (if (closed-loop? iv acc k) (fx+ (fxshl k 2) 1) 0))
            (sum (if (and (fx> cost 0) (fx>= fuel cost)) (loop-sum iv acc k) (je/UNDEF-SENTINEL))))
       (if (je/safe-int? sum)
-        (let* (((r1 !i64-vec) (i64-vec-set regs d sum)) ((r2 !i64-vec) (i64-vec-set r1 a stop)))
-          (exec-jbc-loop! code strs vnames vregs r2 (fx+ pc 1) (fx- fuel cost) fuel-start
-            dom muts max-muts heap max-heap realm))
-        (exec-loop-add1-step! code strs vnames vregs regs pc d a acc iv stop fuel fuel-start
-          dom muts max-muts heap max-heap realm))))
+        (values 0 sum stop (fx- fuel cost))
+        (exec-loop-add1-step acc iv stop fuel))))
 
   ;; Publish staged writes at HALT, after checking that HALT itself had fuel (but not charging it).
   (def- finish-jbc ((vnames (vec str)) (vregs i64-vec) (regs i64-vec) (fuel i64) (fuel-start i64)
@@ -199,7 +186,15 @@
                    (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d va) (fx+ pc 1) (fx- fuel 1) fuel-start
                      dom muts max-muts heap max-heap realm))))
           ((fx= op (je/OP-LOOP-ADD1))
-           (exec-loop-add1-cont! code strs vnames vregs regs pc d a b fuel fuel-start dom muts max-muts heap max-heap realm))
+           (bind (st na ni nf) (exec-loop-add1-eval (i64-vec-ref regs d) (i64-vec-ref regs a) b fuel)
+             (cond
+               ((fx= st 1) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded"))
+               ((fx= st 2) (res/Err "BAIL"))
+               (t
+                (let* (((r1 !i64-vec) (i64-vec-set regs d na))
+                       ((r2 !i64-vec) (i64-vec-set r1 a ni)))
+                  (exec-jbc-loop! code strs vnames vregs r2 (fx+ pc 1) nf fuel-start
+                    dom muts max-muts heap max-heap realm))))))
           ((fx= op (je/OP-JGE-I))
            (let ((vd (i64-vec-ref regs d)))
              (cond
