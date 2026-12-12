@@ -112,8 +112,30 @@
         (fuzz (fx+ i 1) (fxmod (fx+ (fx* seed 1664525) 1013904223) 2147483648) o lim)
         (cat "FAIL case=" (str kind) " trial=" (str i) " seed=" (str seed))))))
 
+;; Simple decay RHS y' = -y for multi-thousand-step Wasm32 --wasm-no-tail-call O(1)-stack verification.
+(def- decay-rhs ((t0 f64) (y f64-vec)) -> f64-vec (f64-vec-make 1 (f64- 0.0 (f64-vec-ref y 0))))
+
+;; Verifies both stiff-bdf and stiff-radau execute 3,000+ steps in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- deep-steps-ok? () -> bool
+  (match (s/stiff-options 1.0e-8 1.0e-10 0.0005 0.0 0.0005)
+    ((r/Err _) nil)
+    ((r/Ok opt)
+     (let ((y0 (f64-vec-make 1 1.0)) (empty (f64-vec-make 0 0.0)) (lim (s/stiff-default-limits))
+           (ref 0.22313016014842982))
+       (and
+         (match (bdf/stiff-bdf decay-rhs 0.0 1.5 y0 opt lim)
+           ((r/Err _) nil)
+           ((r/Ok r) (and (>= (at r 2) 2900)
+                          (f64< (let ((d (f64- (f64-vec-ref (at r 1) 0) ref))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-6))))
+         (match (rad/stiff-radau decay-rhs 0.0 1.5 y0 empty opt lim)
+           ((r/Err _) nil)
+           ((r/Ok r) (and (>= (at r 2) 2900)
+                          (f64< (let ((d (f64- (f64-vec-ref (at r 1) 0) ref))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-6)))))))))
+
 ;; Strict zero-capability corpus: any raise or missing result marker is a failure.
 (def main () -> str
-  (match (s/stiff-tolerances 1.0e-8 1.0e-10)
-    ((r/Err e) e)
-    ((r/Ok o) (fuzz 0 5381 o (s/stiff-default-limits)))))
+  (if (not (deep-steps-ok?))
+    "FAIL deep-steps"
+    (match (s/stiff-tolerances 1.0e-8 1.0e-10)
+      ((r/Err e) e)
+      ((r/Ok o) (fuzz 0 5381 o (s/stiff-default-limits))))))
