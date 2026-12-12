@@ -757,24 +757,14 @@ def xac_build_xao(opts: XacOpts, compiler: str, self_dir: str, bin_path: str, t0
                 if al_truthy(xac_output_alias_p(bin_path, linker))
                 else (
                     lambda man_opt:
-                        xac_let_ok_with(
-                            e(xac_err_opts(opts, "compile", e, 1, t0)),
-                            (tmp_dir((xac_mktemp_dir("xa_cli_man") if (man_opt is None) else cons(True, None))))(),
-                            (
-                                lambda tmp_man:
+                        (
+                            lambda mtxt:
+                                xac_let_ok_with(
+                                    e(xac_err_opts(opts, "compile", e, 1, t0)),
+                                    (man_stage((xac_stage_source(mtxt) if (man_opt is None) else cons(True, None))))(),
                                     (
                                         lambda man_path:
-                                            ((
-                                                (
-                                                    lambda xfiles:
-                                                        (
-                                                            lambda mtxt:
-                                                                write_file(tmp_man, mtxt)
-                                                        )(((opts.get("file") + "\n") if (xfiles is None) else (string_join(xfiles, "\n") + "\n")))
-                                                )(opts.get("xao-files"))
-                                                if (not (tmp_man is None))
-                                                else None
-                                            ), (
+                                            (
                                                 lambda workers_s:
                                                     (
                                                         lambda r0:
@@ -820,7 +810,7 @@ def xac_build_xao(opts: XacOpts, compiler: str, self_dir: str, bin_path: str, t0
                                                                                                                                                                                                                         lambda out:
                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                 lambda err:
-                                                                                                                                                                                                                                    (xac_rm_temp_dir(tmp_dir), (-2 if ((not al_num_eq(rc, 0)) and
+                                                                                                                                                                                                                                    (xac_cleanup_source_stage(man_stage), (-2 if ((not al_num_eq(rc, 0)) and
                                                                                                                                                                                                                                         al_truthy(xac_elf_exe_target_p(opts)) and
                                                                                                                                                                                                                                         al_truthy(opts.get("xao-nan-fallback")) and
                                                                                                                                                                                                                                         (man_opt is None) and
@@ -904,10 +894,17 @@ def xac_build_xao(opts: XacOpts, compiler: str, self_dir: str, bin_path: str, t0
                                                                 xao_dir
                                                             ]
                                                         ))
-                                            )(opts.get("workers")))[-1]
-                                    )((tmp_man if (man_opt is None) else man_opt))
-                            )((xac_path_join(tmp_dir, "tmp.manifest") if (man_opt is None) else None))
-                        )
+                                            )(opts.get("workers"))
+                                    )((tail(man_stage) if (man_opt is None) else man_opt))
+                                )
+                        )((
+                                (
+                                    lambda xfiles:
+                                        ((opts.get("file") + "\n") if (xfiles is None) else (string_join(xfiles, "\n") + "\n"))
+                                )(opts.get("xao-files"))
+                                if (man_opt is None)
+                                else None
+                            ))
                 )(opts.get("manifest"))
             )
         )

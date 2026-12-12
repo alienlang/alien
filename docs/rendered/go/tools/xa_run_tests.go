@@ -4172,6 +4172,18 @@ func xrtWave1CoreTailJobs(repo any, needCd any, envS any) any {
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"cache-conc-elf-parity",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"ccelf",
+				xrtAlnScript(repo, "tests/multi_target/cache_concurrency_elf_parity_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"p9-a64-lib-simd-ffi",
 			"",
 			[]any{
