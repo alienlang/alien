@@ -465,10 +465,16 @@ func validateH2Frame(frame H2Frame) *struct{ Head int64; Tail string } {
 			return nil
 		}
 	} else if (ftype == 5) {
+		padded := (!((flags & 8) == 0))
+		hdr := func() any { if alTruthy(padded) { return 5 }; return 4 }()
 		if (sid == 0) {
 			return alCons(1, "PUSH_PROMISE frame on stream 0")
+		} else if (plen < hdr) {
+			return alCons(6, "PUSH_PROMISE frame too short")
+		} else if (alTruthy(padded) && (alWrap((hdr + alAt(payload, 0))) > plen)) {
+			return alCons(1, "PUSH_PROMISE padding exceeds payload")
 		} else {
-			panic("non-exhaustive")
+			return nil
 		}
 	} else if (ftype == 6) {
 		if (!(sid == 0)) {
@@ -658,11 +664,13 @@ func hpackIntDecLoop(s string, pos int64, end int64, acc int64, shift int64) HpI
 	}
 }
 
-// Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos.
+// Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos (1 <= n <= 8, 0 <= pos < len s).
 func hpackIntDecode(s string, pos int64, n int64) HpIntRes {
 	end := alLen(s)
-	if (pos >= end) {
+	if ((pos < 0) || (pos >= end)) {
 		return HpIntErr{Detail: "empty input for HPACK integer"}
+	} else if ((n < 1) || (n > 8)) {
+		return HpIntErr{Detail: "invalid HPACK integer prefix bits"}
 	} else {
 		maxP := alWrap((alWrap(alShl(1, n)) - 1))
 		val := (alAt(s, pos) & maxP)
@@ -1403,13 +1411,14 @@ func hpackEvict(entries []struct{ Head string; Tail string }, sz int64, targetMa
 	}
 }
 
-// Update the HPACK context's active max dynamic table size, evicting entries as needed.
+// Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
 func acrH2HpackSetMaxSize(ctx HpackCtx, newMax int64) HpackCtx {
-	ev := hpackEvict(hpackctxEntries(ctx), hpackctxSize(ctx), newMax)
+	nm := func() any { if (newMax < 0) { return 0 }; return newMax }()
+	ev := hpackEvict(hpackctxEntries(ctx), hpackctxSize(ctx), nm)
 	return makeHpackctx(
 		alHead(ev),
 		alTail(ev),
-		newMax,
+		nm,
 		hpackctxProtoMaxSize(ctx),
 		hpackctxHuff(ctx),
 		hpackctxPendingUpd(ctx),

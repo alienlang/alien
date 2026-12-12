@@ -937,16 +937,28 @@ enum AcrH3 {
         )
     }
 
-    /// Drop pseudo-headers, content-length and connection-specific fields from application headers so
-    /// the library-generated message stays well formed.
+    /// Drop pseudo-headers, content-length, connection-specific, and invalid/CTL-bearing fields so
+    /// the library-generated message stays well formed and immune to header injection.
     private static func userHeaders(_ hs: [(String, String)], _ acc: [(String, String)]) -> [(String, String)] {
         if hs == nil {
             return reverse(acc)
         } else {
             let n = hs.0.0
+            let v = hs.0.1
             return userHeaders(
                 hs.1,
-                ((pseudoP(n) || n == "content-length" || n == "te" || connSpecific(n, hs.0.1)) ? acc : (hs.0, acc))
+                ({
+                    if (pseudoP(n) ||
+                        !nameOk(n) ||
+                        hasCtl(v) ||
+                        n == "content-length" ||
+                        n == "te" ||
+                        connSpecific(n, v)) {
+                        return acc
+                    } else {
+                        return (hs.0, acc)
+                    }
+                }())
             )
         }
     }

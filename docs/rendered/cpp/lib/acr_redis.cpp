@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 97 fns, 12 structs | 43 effectful]
+// [Alien pure view (cpp) | 99 fns, 13 structs | 43 effectful]
 // effects: spawn=3
 
 #include <any>
@@ -259,6 +259,12 @@ template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
   } else { return al_div(a, b); }
+}
+template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
 }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -716,6 +722,26 @@ struct RedisPool {
   return RedisPool{std::move(actor)};
 }
 
+/// Explicit continuation frame for O(1)-stack RESP3 aggregate decoding under Wasm32 --wasm-no-tail-call.
+/// DecSeq kind: 0 = RespArray, 1 = RespSet, 2 = RespPush.
+struct DecSeq {
+  int64_t kind;
+  int64_t rem;
+  std::vector<RespVal> items;
+};
+
+struct DecMap {
+  int64_t rem;
+  std::optional<RespVal> key;
+  std::vector<std::pair<RespVal, RespVal>> entries;
+};
+
+struct DecAttr {
+  int64_t rem_vals;
+};
+
+using RespDecFrame = std::variant<DecSeq, DecMap, DecAttr>;
+
 /// Static pool configuration used by background connector actors.
 struct PoolCfg {
   std::string host;
@@ -772,10 +798,8 @@ struct PoolCfg;
 struct PoolWaiter;
 struct PoolLease;
 struct PoolSt;
-[[nodiscard]] Result<std::vector<std::string>, std::string> encode_depth_acc(RespVal v, int64_t depth, std::vector<std::string> acc);
 [[nodiscard]] bool valid_bignum_p(std::string s);
 [[nodiscard]] Result<double, std::string> parse_resp_double(std::string s);
-[[nodiscard]] Result<std::pair<RespVal, int64_t>, std::string> decode_resp_depth(std::string buf, int64_t n, int64_t pos, int64_t depth);
 
 /// Maximum aggregate nesting depth allowed during RESP3/RESP2 encoding and decoding.
 [[nodiscard]] int64_t resp_max_depth() {
@@ -937,168 +961,189 @@ template <typename M = AlVal>
   }
 }
 
-/// Encode a list of RespVal items at depth onto reversed chunk list acc, failing on any item.
+/// Prepend reversed RespVal items tagged with depth onto worklist rest in wire order (O(1) stack).
 // local
-[[nodiscard]] Result<std::vector<std::string>, std::string> encode_items_acc(std::vector<RespVal> xs, int64_t depth, std::vector<std::string> acc) {
-  if (al_list_empty(xs)) {
-    return ok(acc);
+[[nodiscard]] std::vector<std::pair<RespVal, int64_t>> push_enc_items_rev(std::vector<RespVal> rxs, int64_t depth, std::vector<std::pair<RespVal, int64_t>> rest) {
+  if (al_list_empty(rxs)) {
+    return rest;
   } else {
-    (void)(encode_depth_acc(al_head(xs), depth, acc));
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      return encode_items_acc(al_tail(xs), depth, acc1);
-    }
-    return {};
+    return push_enc_items_rev(al_tail(rxs), depth, al_cons(al_cons(al_head(rxs), depth), rest));
   }
 }
 
-/// Encode a list of key-value RespVal pairs at depth onto reversed chunk list acc.
+/// Prepend reversed (key . val) RespVal pairs tagged with depth onto worklist rest so keys precede values (O(1) stack).
 // local
-[[nodiscard]] Result<std::vector<std::string>, std::string> encode_pairs_acc(std::vector<std::pair<RespVal, RespVal>> xs, int64_t depth, std::vector<std::string> acc) {
-  if (al_list_empty(xs)) {
-    return ok(acc);
+[[nodiscard]] std::vector<std::pair<RespVal, int64_t>> push_enc_pairs_rev(std::vector<std::pair<RespVal, RespVal>> rxs, int64_t depth, std::vector<std::pair<RespVal, int64_t>> rest) {
+  if (al_list_empty(rxs)) {
+    return rest;
   } else {
-    const auto kv = al_head(xs);
-    (void)(encode_depth_acc(al_head(kv), depth, acc));
-    if (false) {
-      return err(e);
-    }
-    if (false) {
-      (void)(encode_depth_acc(al_tail(kv), depth, acc1));
-      if (false) {
-        return err(e);
-      }
-      if (false) {
-        return encode_pairs_acc(al_tail(xs), depth, acc2);
-      }
-      return {};
-    }
-    return {};
-  }
-}
-
-/// Encode an aggregate header (prefix + count) and its items onto reversed chunk list acc.
-// local
-[[nodiscard]] Result<std::vector<std::string>, std::string> encode_aggregate_acc(std::string prefix, std::vector<RespVal> items, int64_t depth, std::vector<std::string> acc) {
-  const auto cnt = al_len(items);
-  if (cnt > int64_t{65536}) {
-    return err("limit: RESP aggregate exceeds 65536 elements");
-  } else {
-    return encode_items_acc(
-      items,
-      al_fx_add(depth, int64_t{1}),
-      al_cons("\r\n", al_cons(int_str(cnt), al_cons(prefix, acc)))
+    const auto kv = al_head(rxs);
+    return push_enc_pairs_rev(
+      al_tail(rxs),
+      depth,
+      al_cons(al_cons(al_head(kv), depth), al_cons(al_cons(al_tail(kv), depth), rest))
     );
   }
 }
 
-/// Encode one RespVal at nesting depth onto reversed chunk list acc, failing closed on CR/LF in
-/// line types, invalid bignums, non-3-byte verbatim encodings, oversized payloads, or depth > 64.
+/// Strictly self-tail-recursive explicit-worklist RESP3 encoder (O(1) stack under Wasm32 --wasm-no-tail-call).
 // local
-[[nodiscard]] Result<std::vector<std::string>, std::string> encode_depth_acc(RespVal v, int64_t depth, std::vector<std::string> acc) {
-  if (depth > int64_t{64}) {
-    return err("limit: RESP nesting depth exceeds 64");
+[[nodiscard]] Result<std::vector<std::string>, std::string> encode_stack_loop(std::vector<std::pair<RespVal, int64_t>> work, std::vector<std::string> acc) {
+  if (al_list_empty(work)) {
+    return ok(acc);
   } else {
-    const auto xar_m = v;
-    if (const auto* xar_v = std::get_if<RespSimple>(&xar_m)) {
-      const auto s = xar_v->val;
-      if (line_safe_p(s)) {
-        return ok(al_cons("\r\n", al_cons(s, al_cons("+", acc))));
-      } else {
-        return err("protocol: CR/LF in RESP simple string");
+    const auto item = al_head(work);
+    const auto v = al_head(item);
+    const auto depth = al_tail(item);
+    const auto tail = al_tail(work);
+    if (depth > int64_t{64}) {
+      return err("limit: RESP nesting depth exceeds 64");
+    } else {
+      const auto xar_m = v;
+      if (const auto* xar_v = al_get_if<RespSimple>(xar_m)) {
+        const auto s = xar_v->val;
+        if (line_safe_p(s)) {
+          return encode_stack_loop(tail, al_cons("\r\n", al_cons(s, al_cons("+", acc))));
+        } else {
+          return err("protocol: CR/LF in RESP simple string");
+        }
       }
-    }
-    if (const auto* xar_v = std::get_if<RespError>(&xar_m)) {
-      const auto s = xar_v->val;
-      if (line_safe_p(s)) {
-        return ok(al_cons("\r\n", al_cons(s, al_cons("-", acc))));
-      } else {
-        return err("protocol: CR/LF in RESP simple error");
+      if (const auto* xar_v = al_get_if<RespError>(xar_m)) {
+        const auto s = xar_v->val;
+        if (line_safe_p(s)) {
+          return encode_stack_loop(tail, al_cons("\r\n", al_cons(s, al_cons("-", acc))));
+        } else {
+          return err("protocol: CR/LF in RESP simple error");
+        }
       }
-    }
-    if (const auto* xar_v = std::get_if<RespInt>(&xar_m)) {
-      const auto n = xar_v->val;
-      return ok(al_cons("\r\n", al_cons(int_str(n), al_cons(":", acc))));
-    }
-    if (const auto* xar_v = std::get_if<RespBulk>(&xar_m)) {
-      const auto s = xar_v->val;
-      return push_blob("$", s, acc);
-    }
-    if (const auto* xar_v = std::get_if<RespNull>(&xar_m)) {
-      (void)xar_v;
-      return ok(al_cons("_\r\n", acc));
-    }
-    if (const auto* xar_v = std::get_if<RespBool>(&xar_m)) {
-      const auto b = xar_v->val;
-      return ok(al_cons((al_truthy(b) ? "#t\r\n" : "#f\r\n"), acc));
-    }
-    if (const auto* xar_v = std::get_if<RespDouble>(&xar_m)) {
-      const auto d = xar_v->val;
-      const auto s = al_str(d);
-      (void)(parse_resp_double(s));
-      if (false) {
-        return err("protocol: RESP3 double has no valid wire form");
+      if (const auto* xar_v = al_get_if<RespInt>(xar_m)) {
+        const auto n = xar_v->val;
+        return encode_stack_loop(tail, al_cons("\r\n", al_cons(int_str(n), al_cons(":", acc))));
       }
-      if (false) {
-        return ok(al_cons("\r\n", al_cons(s, al_cons(",", acc))));
+      if (const auto* xar_v = al_get_if<RespBulk>(xar_m)) {
+        const auto s = xar_v->val;
+        (void)(push_blob("$", s, acc));
+        if (false) {
+          return err(e);
+        }
+        if (false) {
+          return encode_stack_loop(tail, acc1);
+        }
+        return {};
+      }
+      if (const auto* xar_v = al_get_if<RespNull>(xar_m)) {
+        (void)xar_v;
+        return encode_stack_loop(tail, al_cons("_\r\n", acc));
+      }
+      if (const auto* xar_v = al_get_if<RespBool>(xar_m)) {
+        const auto b = xar_v->val;
+        return encode_stack_loop(tail, al_cons((al_truthy(b) ? "#t\r\n" : "#f\r\n"), acc));
+      }
+      if (const auto* xar_v = al_get_if<RespDouble>(xar_m)) {
+        const auto d = xar_v->val;
+        const auto s = al_str(d);
+        (void)(parse_resp_double(s));
+        if (false) {
+          return err("protocol: RESP3 double has no valid wire form");
+        }
+        if (false) {
+          return encode_stack_loop(tail, al_cons("\r\n", al_cons(s, al_cons(",", acc))));
+        }
+        return {};
+      }
+      if (const auto* xar_v = al_get_if<RespBigNum>(xar_m)) {
+        const auto s = xar_v->val;
+        if (line_safe_p(s) && valid_bignum_p(s)) {
+          return encode_stack_loop(tail, al_cons("\r\n", al_cons(s, al_cons("(", acc))));
+        } else {
+          return err("protocol: invalid RESP3 bignum");
+        }
+      }
+      if (const auto* xar_v = al_get_if<RespBlobError>(xar_m)) {
+        const auto s = xar_v->val;
+        (void)(push_blob("!", s, acc));
+        if (false) {
+          return err(e);
+        }
+        if (false) {
+          return encode_stack_loop(tail, acc1);
+        }
+        return {};
+      }
+      if (const auto* xar_v = al_get_if<RespVerbatim>(xar_m)) {
+        const auto enc = xar_v->enc;
+        const auto s = xar_v->val;
+        if (!(al_len(enc) == int64_t{3})) {
+          return err("protocol: RESP3 verbatim encoding must be 3 bytes");
+        } else {
+          const auto n = al_fx_add(int64_t{4}, al_len(s));
+          if (n > int64_t{16777216}) {
+            return err("limit: RESP bulk payload exceeds 16 MiB");
+          } else {
+            return encode_stack_loop(
+              tail,
+              al_cons("\r\n", al_cons(s, al_cons(":", al_cons(enc, al_cons("\r\n", al_cons(int_str(n), al_cons("=", acc)))))))
+            );
+          }
+        }
+      }
+      if (const auto* xar_v = al_get_if<RespArray>(xar_m)) {
+        const auto items = xar_v->items;
+        const auto cnt = al_len(items);
+        if (cnt > int64_t{65536}) {
+          return err("limit: RESP aggregate exceeds 65536 elements");
+        } else {
+          return encode_stack_loop(
+            push_enc_items_rev(al_reverse(items), al_fx_add(depth, int64_t{1}), tail),
+            al_cons("\r\n", al_cons(int_str(cnt), al_cons("*", acc)))
+          );
+        }
+      }
+      if (const auto* xar_v = al_get_if<RespMap>(xar_m)) {
+        const auto entries = xar_v->entries;
+        const auto cnt = al_len(entries);
+        if (cnt > int64_t{65536}) {
+          return err("limit: RESP aggregate exceeds 65536 elements");
+        } else {
+          return encode_stack_loop(
+            push_enc_pairs_rev(al_reverse(entries), al_fx_add(depth, int64_t{1}), tail),
+            al_cons("\r\n", al_cons(int_str(cnt), al_cons("%", acc)))
+          );
+        }
+      }
+      if (const auto* xar_v = al_get_if<RespSet>(xar_m)) {
+        const auto items = xar_v->items;
+        const auto cnt = al_len(items);
+        if (cnt > int64_t{65536}) {
+          return err("limit: RESP aggregate exceeds 65536 elements");
+        } else {
+          return encode_stack_loop(
+            push_enc_items_rev(al_reverse(items), al_fx_add(depth, int64_t{1}), tail),
+            al_cons("\r\n", al_cons(int_str(cnt), al_cons("~", acc)))
+          );
+        }
+      }
+      if (const auto* xar_v = al_get_if<RespPush>(xar_m)) {
+        const auto items = xar_v->items;
+        const auto cnt = al_len(items);
+        if (cnt > int64_t{65536}) {
+          return err("limit: RESP aggregate exceeds 65536 elements");
+        } else {
+          return encode_stack_loop(
+            push_enc_items_rev(al_reverse(items), al_fx_add(depth, int64_t{1}), tail),
+            al_cons("\r\n", al_cons(int_str(cnt), al_cons(">", acc)))
+          );
+        }
       }
       return {};
     }
-    if (const auto* xar_v = std::get_if<RespBigNum>(&xar_m)) {
-      const auto s = xar_v->val;
-      if (line_safe_p(s) && valid_bignum_p(s)) {
-        return ok(al_cons("\r\n", al_cons(s, al_cons("(", acc))));
-      } else {
-        return err("protocol: invalid RESP3 bignum");
-      }
-    }
-    if (const auto* xar_v = std::get_if<RespBlobError>(&xar_m)) {
-      const auto s = xar_v->val;
-      return push_blob("!", s, acc);
-    }
-    if (const auto* xar_v = std::get_if<RespVerbatim>(&xar_m)) {
-      const auto enc = xar_v->enc;
-      const auto s = xar_v->val;
-      if (!(al_len(enc) == int64_t{3})) {
-        return err("protocol: RESP3 verbatim encoding must be 3 bytes");
-      } else {
-        const auto n = al_fx_add(int64_t{4}, al_len(s));
-        if (n > int64_t{16777216}) {
-          return err("limit: RESP bulk payload exceeds 16 MiB");
-        } else {
-          return ok(al_cons("\r\n", al_cons(s, al_cons(":", al_cons(enc, al_cons("\r\n", al_cons(int_str(n), al_cons("=", acc))))))));
-        }
-      }
-    }
-    if (const auto* xar_v = std::get_if<RespArray>(&xar_m)) {
-      const auto items = xar_v->items;
-      return encode_aggregate_acc("*", items, depth, acc);
-    }
-    if (const auto* xar_v = std::get_if<RespMap>(&xar_m)) {
-      const auto entries = xar_v->entries;
-      const auto cnt = al_len(entries);
-      if (cnt > int64_t{65536}) {
-        return err("limit: RESP aggregate exceeds 65536 elements");
-      } else {
-        return encode_pairs_acc(
-          entries,
-          al_fx_add(depth, int64_t{1}),
-          al_cons("\r\n", al_cons(int_str(cnt), al_cons("%", acc)))
-        );
-      }
-    }
-    if (const auto* xar_v = std::get_if<RespSet>(&xar_m)) {
-      const auto items = xar_v->items;
-      return encode_aggregate_acc("~", items, depth, acc);
-    }
-    if (const auto* xar_v = std::get_if<RespPush>(&xar_m)) {
-      const auto items = xar_v->items;
-      return encode_aggregate_acc(">", items, depth, acc);
-    }
-    return {};
   }
+}
+
+/// Encode one RespVal at nesting depth onto reversed chunk list acc using O(1) call stack.
+// local
+[[nodiscard]] Result<std::vector<std::string>, std::string> encode_depth_acc(RespVal v, int64_t depth, std::vector<std::string> acc) {
+  return encode_stack_loop(std::vector<std::pair<RespVal, int64_t>>{al_cons(v, depth)}, acc);
 }
 
 /// Encode any RespVal into canonical RESP3 wire bytes in a single pass, or (Err msg) on error.
@@ -1496,91 +1541,68 @@ template <typename M = AlVal>
   );
 }
 
-/// Decode a length-bounded RESP collection (Map/Set/Push) of items or pairs and wrap with ctor.
-// macro
-[[nodiscard]] AlVal decode_resp_coll(auto buf, auto n, auto lstart, auto cr, auto next, auto depth, auto label, auto dec_fn, auto ctor) {
-  return al_list(
-    al_sym("let-ok"),
-    al_list(
-      al_list(
-        al_sym("__cnt"),
-        al_list(al_sym("parse-resp-len-range"), buf, lstart, cr, nullptr)
-      )
-    ),
-    al_list(
-      al_sym("if"),
-      sexp(
-        al_sym("or"),
-        sexp(al_sym("fx<"), al_sym("__cnt"), int64_t{0}),
-        sexp(al_sym("fx>"), al_sym("__cnt"), int64_t{65536})
-      ),
-      al_list(al_sym("err"), al_cat("limit: ", label, " length out of bounds")),
-      al_list(
-        al_sym("let-ok"),
-        al_list(
-          al_list(
-            al_sym("__p"),
-            al_list(
-              dec_fn,
-              buf,
-              n,
-              next,
-              al_sym("__cnt"),
-              al_list(al_sym("fx+"), depth, int64_t{1}),
-              nullptr
-            )
-          )
-        ),
-        al_list(
-          al_sym("ok"),
-          al_list(
-            al_sym("cons"),
-            al_list(ctor, sexp(al_sym("car"), al_sym("__p"))),
-            sexp(al_sym("cdr"), al_sym("__p"))
-          )
-        )
-      )
-    )
-  );
-}
-
-/// Decode count consecutive RESP values at depth+1 into a list.
+/// Wrap a completed sequence of RESP items according to DecSeq kind (0=Array, 1=Set, 2=Push).
 // local
-[[nodiscard]] Result<std::pair<std::vector<RespVal>, int64_t>, std::string> decode_n_items(std::string buf, int64_t n, int64_t pos, int64_t rem, int64_t depth, std::vector<RespVal> acc) {
-  if (rem == int64_t{0}) {
-    return ok(al_cons(al_reverse(acc), pos));
+[[nodiscard]] RespVal wrap_seq_val(int64_t kind, std::vector<RespVal> items) {
+  if (kind == int64_t{0}) {
+    return RespArray{items};
+  } else if (kind == int64_t{1}) {
+    return RespSet{items};
   } else {
-    return let_ok(
-      (p(decode_resp_depth(buf, n, pos, depth)))(),
-      decode_n_items(
-        buf,
-        n,
-        al_tail(p),
-        al_fx_sub(rem, int64_t{1}),
-        depth,
-        al_cons(al_head(p), acc)
-      )
-    );
+    return RespPush{items};
   }
 }
 
-/// Decode count consecutive RESP key-value pairs at depth+1 into a list of pairs.
+/// Unwind completed aggregate frames after decoding one RespVal; returns (values done? top-val frames depth).
 // local
-[[nodiscard]] Result<std::pair<std::vector<std::pair<RespVal, RespVal>>, int64_t>, std::string> decode_n_pairs(std::string buf, int64_t n, int64_t pos, int64_t rem, int64_t depth, std::vector<std::pair<RespVal, RespVal>> acc) {
-  if (rem == int64_t{0}) {
-    return ok(al_cons(al_reverse(acc), pos));
+[[nodiscard]] std::tuple<bool, RespVal, std::vector<RespDecFrame>, int64_t> deliver_resp_frames(RespVal val, std::vector<RespDecFrame> frames, int64_t depth) {
+  if (al_list_empty(frames)) {
+    return std::make_tuple(true, val, {}, depth);
   } else {
-    return let_ok(
-      (kp(decode_resp_depth(buf, n, pos, depth)))(vp(decode_resp_depth(buf, n, al_tail(kp), depth))),
-      decode_n_pairs(
-        buf,
-        n,
-        al_tail(vp),
-        al_fx_sub(rem, int64_t{1}),
-        depth,
-        al_cons(al_cons(al_head(kp), al_head(vp)), acc)
-      )
-    );
+    const auto top = al_head(frames);
+    const auto rest = al_tail(frames);
+    const auto xar_m = top;
+    if (const auto* xar_v = al_get_if<DecSeq>(xar_m)) {
+      const auto kind = xar_v->kind;
+      const auto rem = xar_v->rem;
+      const auto items = xar_v->items;
+      const auto items1 = al_cons(val, items);
+      const auto rem1 = al_fx_sub(rem, int64_t{1});
+      if (rem1 == int64_t{0}) {
+        return deliver_resp_frames(
+          wrap_seq_val(kind, al_reverse(items1)),
+          rest,
+          al_fx_sub(depth, int64_t{1})
+        );
+      } else {
+        return std::make_tuple(false, val, al_cons(DecSeq{kind, rem1, items1}, rest), depth);
+      }
+    }
+    if (const auto* xar_v = al_get_if<DecMap>(xar_m)) {
+      const auto rem = xar_v->rem;
+      const auto key = xar_v->key;
+      const auto entries = xar_v->entries;
+      if (al_is_null(key)) {
+        return std::make_tuple(false, val, al_cons(DecMap{rem, val, entries}, rest), depth);
+      } else {
+        const auto entries1 = al_cons(al_cons(key, val), entries);
+        const auto rem1 = al_fx_sub(rem, int64_t{1});
+        if (rem1 == int64_t{0}) {
+          return deliver_resp_frames(RespMap{al_reverse(entries1)}, rest, al_fx_sub(depth, int64_t{1}));
+        } else {
+          return std::make_tuple(false, val, al_cons(DecMap{rem1, std::nullopt, entries1}, rest), depth);
+        }
+      }
+    }
+    if (const auto* xar_v = al_get_if<DecAttr>(xar_m)) {
+      const auto rem_vals = xar_v->rem_vals;
+      if (rem_vals == int64_t{0}) {
+        return deliver_resp_frames(val, rest, al_fx_sub(depth, int64_t{1}));
+      } else {
+        return std::make_tuple(false, val, al_cons(DecAttr{al_fx_sub(rem_vals, int64_t{1})}, rest), depth);
+      }
+    }
+    return {};
   }
 }
 
@@ -1636,9 +1658,80 @@ template <typename M = AlVal>
   }
 }
 
-/// Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard and zero-copy header parsing.
+/// Decode one leaf (non-aggregate) RESP3/RESP2 frame whose header line spans buf[lstart..cr).
 // local
-[[nodiscard]] Result<std::pair<RespVal, int64_t>, std::string> decode_resp_depth(std::string buf, int64_t n, int64_t pos, int64_t depth) {
+[[nodiscard]] Result<std::pair<RespVal, int64_t>, std::string> decode_leaf_frame(int64_t prefix, std::string buf, int64_t n, int64_t lstart, int64_t cr, int64_t next) {
+  if (prefix == int64_t{43}) {
+    return ok(al_cons(RespSimple{al_sub(buf, lstart, cr)}, next));
+  } else if (prefix == int64_t{58}) {
+    return let_ok((v(parse_strict_int_range(buf, lstart, cr)))(), ok(al_cons(RespInt{v}, next)));
+  } else if (prefix == int64_t{45}) {
+    return ok(al_cons(RespError{al_sub(buf, lstart, cr)}, next));
+  } else if (prefix == int64_t{95}) {
+    if (cr == lstart) {
+      return ok(al_cons(RespNull{}, next));
+    } else {
+      return err("protocol: non-empty RESP3 null frame");
+    }
+  } else if (prefix == int64_t{35}) {
+    if (al_fx_sub(cr, lstart) == int64_t{1}) {
+      const auto bc = al_at(buf, lstart);
+      if (bc == int64_t{116}) {
+        return ok(al_cons(RespBool{true}, next));
+      } else if (bc == int64_t{102}) {
+        return ok(al_cons(RespBool{false}, next));
+      } else {
+        return err("protocol: invalid RESP3 boolean (expected t or f)");
+      }
+    } else {
+      return err("protocol: invalid RESP3 boolean (expected t or f)");
+    }
+  } else if (prefix == int64_t{44}) {
+    return let_ok(
+      (d(parse_resp_double(al_sub(buf, lstart, cr))))(),
+      ok(al_cons(RespDouble{d}, next))
+    );
+  } else if (prefix == int64_t{40}) {
+    const auto line = al_sub(buf, lstart, cr);
+    if (valid_bignum_p(line)) {
+      return ok(al_cons(RespBigNum{line}, next));
+    } else {
+      return err("protocol: invalid RESP3 bignum");
+    }
+  } else if (prefix == int64_t{33}) {
+    return let_ok(
+      (blen(parse_resp_len_range(buf, lstart, cr, false)))(p(decode_bulk_payload(buf, n, next, blen))),
+      ok(al_cons(RespBlobError{al_head(p)}, al_tail(p)))
+    );
+  } else if (prefix == int64_t{61}) {
+    return let_ok(
+      (blen(parse_resp_len_range(buf, lstart, cr, false)))(),
+      [&]() -> AlVal {
+        if (blen < int64_t{4}) {
+          return err("protocol: RESP3 verbatim length < 4");
+        } else {
+          return let_ok(
+            (p(decode_bulk_payload(buf, n, next, blen)))(),
+            [&]() -> AlVal {
+              const auto body = al_head(p);
+              if (!(al_at_c<3>(body) == int64_t{58})) {
+                return err("protocol: RESP3 verbatim missing ':' separator");
+              } else {
+                return ok(al_cons(RespVerbatim{al_sub(body, int64_t{0}, int64_t{3}), al_sub(body, int64_t{4}, al_len(body))}, al_tail(p)));
+              }
+            }()
+          );
+        }
+      }()
+    );
+  } else {
+    return err("protocol: unknown RESP prefix byte");
+  }
+}
+
+/// Strictly self-tail-recursive explicit-stack RESP3/RESP2 decoder (O(1) stack on Wasm32 --wasm-no-tail-call).
+// local
+[[nodiscard]] Result<std::pair<RespVal, int64_t>, std::string> decode_resp_loop(std::string buf, int64_t n, int64_t pos, int64_t depth, std::vector<RespDecFrame> frames) {
   if (depth > int64_t{64}) {
     return err("limit: RESP nesting depth exceeds 64");
   } else if (pos >= n) {
@@ -1647,7 +1740,17 @@ template <typename M = AlVal>
     const auto prefix = al_at(buf, pos);
     const auto lstart = al_fx_add(pos, int64_t{1});
     if (prefix == int64_t{36}) {
-      return decode_bulk_fast(buf, n, lstart);
+      return let_ok(
+        (p(decode_bulk_fast(buf, n, lstart)))(),
+        [&]() -> AlVal {
+          const auto [done, v, fs, d1] = deliver_resp_frames(al_head(p), frames, depth);
+          if (al_truthy(done)) {
+            return ok(al_cons(v, al_tail(p)));
+          } else {
+            return decode_resp_loop(buf, n, al_tail(p), d1, fs);
+          }
+        }()
+      );
     } else {
       return with_crlf(
         cr,
@@ -1656,100 +1759,88 @@ template <typename M = AlVal>
         lstart,
         [&]() -> AlVal {
           const auto next = al_fx_add(cr, int64_t{2});
-          if (prefix == int64_t{42}) {
+          if ((prefix == int64_t{42}) || (prefix == int64_t{126}) || (prefix == int64_t{62})) {
             return let_ok(
-              (cnt(parse_resp_len_range(buf, lstart, cr, true)))(),
+              (cnt(parse_resp_len_range(buf, lstart, cr, (prefix == int64_t{42}))))(),
               [&]() -> AlVal {
-                if (cnt == int64_t{-1}) {
-                  return ok(al_cons(RespNull{}, next));
+                if ((prefix == int64_t{42}) && (cnt == int64_t{-1})) {
+                  const auto [done, v, fs, d1] = deliver_resp_frames(RespNull{}, frames, depth);
+                  if (al_truthy(done)) {
+                    return ok(al_cons(v, next));
+                  } else {
+                    return decode_resp_loop(buf, n, next, d1, fs);
+                  }
                 } else if ((cnt < int64_t{0}) || (cnt > int64_t{65536})) {
-                  return err("limit: RESP array length out of bounds");
-                } else {
-                  return let_ok(
-                    (p(decode_n_items(buf, n, next, cnt, al_fx_add(depth, int64_t{1}), {})))(),
-                    ok(al_cons(RespArray{al_head(p)}, al_tail(p)))
-                  );
-                }
-              }()
-            );
-          } else if (prefix == int64_t{43}) {
-            return ok(al_cons(RespSimple{al_sub(buf, lstart, cr)}, next));
-          } else if (prefix == int64_t{58}) {
-            return let_ok((v(parse_strict_int_range(buf, lstart, cr)))(), ok(al_cons(RespInt{v}, next)));
-          } else if (prefix == int64_t{45}) {
-            return ok(al_cons(RespError{al_sub(buf, lstart, cr)}, next));
-          } else if (prefix == int64_t{95}) {
-            if (cr == lstart) {
-              return ok(al_cons(RespNull{}, next));
-            } else {
-              return err("protocol: non-empty RESP3 null frame");
-            }
-          } else if (prefix == int64_t{35}) {
-            if (al_fx_sub(cr, lstart) == int64_t{1}) {
-              const auto bc = al_at(buf, lstart);
-              if (bc == int64_t{116}) {
-                return ok(al_cons(RespBool{true}, next));
-              } else if (bc == int64_t{102}) {
-                return ok(al_cons(RespBool{false}, next));
-              } else {
-                return err("protocol: invalid RESP3 boolean (expected t or f)");
-              }
-            } else {
-              return err("protocol: invalid RESP3 boolean (expected t or f)");
-            }
-          } else if (prefix == int64_t{37}) {
-            return decode_resp_coll(buf, n, lstart, cr, next, depth, "RESP3 map", decode_n_pairs, respmap);
-          } else if (prefix == int64_t{44}) {
-            return let_ok(
-              (d(parse_resp_double(al_sub(buf, lstart, cr))))(),
-              ok(al_cons(RespDouble{d}, next))
-            );
-          } else if (prefix == int64_t{40}) {
-            const auto line = al_sub(buf, lstart, cr);
-            if (valid_bignum_p(line)) {
-              return ok(al_cons(RespBigNum{line}, next));
-            } else {
-              return err("protocol: invalid RESP3 bignum");
-            }
-          } else if (prefix == int64_t{33}) {
-            return let_ok(
-              (blen(parse_resp_len_range(buf, lstart, cr, false)))(p(decode_bulk_payload(buf, n, next, blen))),
-              ok(al_cons(RespBlobError{al_head(p)}, al_tail(p)))
-            );
-          } else if (prefix == int64_t{61}) {
-            return let_ok(
-              (blen(parse_resp_len_range(buf, lstart, cr, false)))(),
-              [&]() -> AlVal {
-                if (blen < int64_t{4}) {
-                  return err("protocol: RESP3 verbatim length < 4");
-                } else {
-                  return let_ok(
-                    (p(decode_bulk_payload(buf, n, next, blen)))(),
+                  return err(
                     [&]() -> AlVal {
-                      const auto body = al_head(p);
-                      if (!(al_at_c<3>(body) == int64_t{58})) {
-                        return err("protocol: RESP3 verbatim missing ':' separator");
+                      if (prefix == int64_t{42}) {
+                        return "limit: RESP array length out of bounds";
+                      } else if (prefix == int64_t{126}) {
+                        return "limit: RESP3 set length out of bounds";
                       } else {
-                        return ok(al_cons(RespVerbatim{al_sub(body, int64_t{0}, int64_t{3}), al_sub(body, int64_t{4}, al_len(body))}, al_tail(p)));
+                        return "limit: RESP3 push length out of bounds";
                       }
                     }()
                   );
+                } else if (cnt == int64_t{0}) {
+                  const auto empty_v = [&]() -> AlVal {
+                    if (prefix == int64_t{42}) {
+                      return RespArray{{}};
+                    } else if (prefix == int64_t{126}) {
+                      return RespSet{{}};
+                    } else {
+                      return RespPush{{}};
+                    }
+                  }();
+                  const auto [done, v, fs, d1] = deliver_resp_frames(empty_v, frames, depth);
+                  if (al_truthy(done)) {
+                    return ok(al_cons(v, next));
+                  } else {
+                    return decode_resp_loop(buf, n, next, d1, fs);
+                  }
+                } else {
+                  const auto kind = [&]() -> AlVal {
+                    if (prefix == int64_t{42}) {
+                      return int64_t{0};
+                    } else if (prefix == int64_t{126}) {
+                      return int64_t{1};
+                    } else {
+                      return int64_t{2};
+                    }
+                  }();
+                  return decode_resp_loop(
+                    buf,
+                    n,
+                    next,
+                    al_fx_add(depth, int64_t{1}),
+                    al_cons(DecSeq{kind, cnt, {}}, frames)
+                  );
                 }
               }()
             );
-          } else if (prefix == int64_t{126}) {
-            return decode_resp_coll(buf, n, lstart, cr, next, depth, "RESP3 set", decode_n_items, respset);
-          } else if (prefix == int64_t{62}) {
-            return decode_resp_coll(
-              buf,
-              n,
-              lstart,
-              cr,
-              next,
-              depth,
-              "RESP3 push",
-              decode_n_items,
-              resppush
+          } else if (prefix == int64_t{37}) {
+            return let_ok(
+              (cnt(parse_resp_len_range(buf, lstart, cr, false)))(),
+              [&]() -> AlVal {
+                if ((cnt < int64_t{0}) || (cnt > int64_t{65536})) {
+                  return err("limit: RESP3 map length out of bounds");
+                } else if (cnt == int64_t{0}) {
+                  const auto [done, v, fs, d1] = deliver_resp_frames(RespMap{{}}, frames, depth);
+                  if (al_truthy(done)) {
+                    return ok(al_cons(v, next));
+                  } else {
+                    return decode_resp_loop(buf, n, next, d1, fs);
+                  }
+                } else {
+                  return decode_resp_loop(
+                    buf,
+                    n,
+                    next,
+                    al_fx_add(depth, int64_t{1}),
+                    al_cons(DecMap{cnt, std::nullopt, {}}, frames)
+                  );
+                }
+              }()
             );
           } else if (prefix == int64_t{124}) {
             return let_ok(
@@ -1758,20 +1849,39 @@ template <typename M = AlVal>
                 if ((cnt < int64_t{0}) || (cnt > int64_t{65536})) {
                   return err("limit: RESP3 attribute length out of bounds");
                 } else {
-                  return let_ok(
-                    (p(decode_n_pairs(buf, n, next, cnt, al_fx_add(depth, int64_t{1}), {})))(),
-                    decode_resp_depth(buf, n, al_tail(p), al_fx_add(depth, int64_t{1}))
+                  return decode_resp_loop(
+                    buf,
+                    n,
+                    next,
+                    al_fx_add(depth, int64_t{1}),
+                    al_cons(DecAttr{al_shl(cnt, int64_t{1})}, frames)
                   );
                 }
               }()
             );
           } else {
-            return err("protocol: unknown RESP prefix byte");
+            return let_ok(
+              (p(decode_leaf_frame(prefix, buf, n, lstart, cr, next)))(),
+              [&]() -> AlVal {
+                const auto [done, v, fs, d1] = deliver_resp_frames(al_head(p), frames, depth);
+                if (al_truthy(done)) {
+                  return ok(al_cons(v, al_tail(p)));
+                } else {
+                  return decode_resp_loop(buf, n, al_tail(p), d1, fs);
+                }
+              }()
+            );
           }
         }()
       );
     }
   }
+}
+
+/// Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard in O(1) call stack.
+// local
+[[nodiscard]] Result<std::pair<RespVal, int64_t>, std::string> decode_resp_depth(std::string buf, int64_t n, int64_t pos, int64_t depth) {
+  return decode_resp_loop(buf, n, pos, depth, {});
 }
 
 /// Decode one RESP3/RESP2 frame starting at pos, returning (Ok (cons RespVal next-pos)).

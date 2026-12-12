@@ -2389,7 +2389,7 @@ struct QEp;
 // local
 [[nodiscard]] int64_t pto_deadline(QConn c, int64_t i) {
   const auto sp = cspace(c, i);
-  return qtx::pto_deadline_val(sn_tmax(sp.sent), keys_ok(sp.tx), c.cc, i);
+  return qtx::pto_deadline_val(sn_tmax(sp.sent), space_tx_ok(c, i), c.cc, i);
 }
 
 /// Earliest PTO deadline across spaces.
@@ -2406,7 +2406,7 @@ struct QEp;
 [[nodiscard]] QConn probe_space(QConn c, int64_t i) {
   const auto sp = cspace(c, i);
   const auto p = sn_min(sp.sent);
-  if (al_is_null(p) || (!keys_ok(sp.tx))) {
+  if (al_is_null(p) || (!(space_tx_ok(c, i)))) {
     return c;
   } else {
     const auto c1 = cset(c, i, qspace_with_sent(sp, sn_drop_min(sp.sent)));
@@ -3477,6 +3477,7 @@ struct QEp;
   const auto c = debug_ptos(frames_loop(c1, int64_t{2}, fs, now), ptos);
   const auto sp2 = cspace(c, int64_t{2});
   const auto left = sn_all(sp2.sent, nullptr);
+  const auto pto_dl = pto_deadline(c, int64_t{2});
   [[maybe_unused]] const auto _w = qtx::sku_wipe_bang(c.ku);
   return std::vector<int64_t>{
     c.err_code,
@@ -3488,7 +3489,7 @@ struct QEp;
     al_len(sp2.pending),
     pn_sum(left, int64_t{0}),
     loss_deadline(c, int64_t{2}),
-    pto_deadline(c, int64_t{2}),
+    pto_dl,
     pending_digest(sp2.pending, int64_t{0}, int64_t{0}),
   };
 }

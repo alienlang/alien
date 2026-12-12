@@ -1002,31 +1002,37 @@ reasm_drain(Ck, Rxo, Acc) ->
 
 %% Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
 %% trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-%% held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-%% buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
-%% included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
+%% held (ok nil when an insert would exceed it or off + len(d) would wrap past 2^60-1); empty data
+%% is a no-op so it never replaces a buffered chunk or spends the chunk cap. The ordered chunk tree
+%% keeps every frame, duplicates included, at O(log n) plus the chunks it overlaps, never a pass
+%% over every buffered chunk.
 % -spec reasm_insert(chunktree(), integer(), integer(), string(), integer()) -> rxins().
 reasm_insert(Chunks, Rxo, Off, D, Cap) ->
-    End = al_wrap((Off + al_len(D))),
-    case ((al_len(D) =:= 0) orelse (End =< Rxo)) of
-        true -> make_rxins(Chunks, Rxo, nil, true);
-        false -> case (Off =< Rxo) of
-            true -> Head = al_sub(D, al_wrap((Rxo - Off)), al_len(D)),
-            Ab = absorb(Chunks, End, ""),
-            First = case (al_len(al_cdr(Ab)) =:= 0) of
-                true -> [Head];
-                false -> [al_cdr(Ab), Head]
-            end,
-            reasm_drain(al_car(Ab), al_wrap((End + al_len(al_cdr(Ab)))), First);
-            false -> Ps = uncovered_pieces(Chunks, Off, D),
-            case (Ps =:= nil orelse Ps =:= []) of
+    Dlen = al_len(D),
+    case ((Off < 0) orelse (Off > al_wrap((vlq_ceiling() - Dlen)))) of
+        true -> make_rxins(Chunks, Rxo, nil, nil);
+        false ->
+            End = al_wrap((Off + Dlen)),
+            case ((Dlen =:= 0) orelse (End =< Rxo)) of
                 true -> make_rxins(Chunks, Rxo, nil, true);
-                false -> case (al_wrap((ck_count(Chunks) + al_len(Ps))) > Cap) of
-                    true -> make_rxins(Chunks, Rxo, nil, nil);
-                    false -> make_rxins(put_pieces(Chunks, Ps), Rxo, nil, true)
+                false -> case (Off =< Rxo) of
+                    true -> Head = al_sub(D, al_wrap((Rxo - Off)), Dlen),
+                    Ab = absorb(Chunks, End, ""),
+                    First = case (al_len(al_cdr(Ab)) =:= 0) of
+                        true -> [Head];
+                        false -> [al_cdr(Ab), Head]
+                    end,
+                    reasm_drain(al_car(Ab), al_wrap((End + al_len(al_cdr(Ab)))), First);
+                    false -> Ps = uncovered_pieces(Chunks, Off, D),
+                    case (Ps =:= nil orelse Ps =:= []) of
+                        true -> make_rxins(Chunks, Rxo, nil, true);
+                        false -> case (al_wrap((ck_count(Chunks) + al_len(Ps))) > Cap) of
+                            true -> make_rxins(Chunks, Rxo, nil, nil);
+                            false -> make_rxins(put_pieces(Chunks, Ps), Rxo, nil, true)
+                        end
+                    end
                 end
             end
-        end
     end.
 
 %% Total length of byte chunks.
@@ -1523,10 +1529,11 @@ sn_all(St, Acc) ->
         _ -> Acc
     end.
 
-%% Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
+%% Time-threshold loss delay: 9/8 of the larger RTT estimate without 61-bit multiply wrap, at least 1 ms.
 % -spec loss_delay(qcong()) -> integer().
 loss_delay(Cc) ->
-    imax(1000000, al_wrap(al_div(al_wrap((9 * imax(qcong_srtt(Cc), qcong_latest(Cc)))), 8))).
+    R = imax(qcong_srtt(Cc), qcong_latest(Cc)),
+    imax(1000000, al_wrap((R + al_wrap(al_div(R, 8))))).
 
 %% Probe timeout period for space i, before exponential backoff.
 % -spec pto_period(qcong(), integer()) -> integer().
@@ -1536,22 +1543,24 @@ pto_period(Cc, I) ->
     false -> 0
 end)))).
 
-%% Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3).
+%% Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3) without 61-bit multiply wrap.
 % -spec rtt_update(qcong(), integer()) -> qcong().
 rtt_update(Cc, Sample) ->
     S = imax(Sample, 1000),
     case (qcong_latest(Cc) =:= 0) of
         true -> qcong_with_latest(qcong_with_rttvar(qcong_with_srtt(Cc, S), al_wrap(al_div(S, 2))), S);
         false ->
-            Var = al_wrap((al_wrap(al_div(al_wrap((3 * qcong_rttvar(Cc))), 4)) + al_wrap(al_div(imax(al_wrap((qcong_srtt(Cc) - S)), al_wrap((S - qcong_srtt(Cc)))), 4)))),
+            Srtt = qcong_srtt(Cc),
+            Rv = qcong_rttvar(Cc),
+            Diff = case (Srtt >= S) of
+                true -> al_wrap((Srtt - S));
+                false -> al_wrap((S - Srtt))
+            end,
+            Rv34 = al_wrap((al_wrap((al_wrap(al_div(Rv, 4)) * 3)) + al_wrap(al_div(al_wrap(((Rv band 3) * 3)), 4)))),
+            Var = al_wrap((Rv34 + al_wrap(al_div(Diff, 4)))),
+            Sr78 = al_wrap((al_wrap((al_wrap(al_div(Srtt, 8)) * 7)) + al_wrap(al_div(al_wrap(((Srtt band 7) * 7)), 8)))),
             qcong_with_latest(
-                qcong_with_rttvar(
-                    qcong_with_srtt(
-                        Cc,
-                        al_wrap((al_wrap(al_div(al_wrap((7 * qcong_srtt(Cc))), 8)) + al_wrap(al_div(S, 8))))
-                    ),
-                    Var
-                ),
+                qcong_with_rttvar(qcong_with_srtt(Cc, al_wrap((Sr78 + al_wrap(al_div(S, 8))))), Var),
                 S
             )
     end.
@@ -1842,7 +1851,7 @@ pn_decode(Largest, Truncated, Nbits) ->
     Win = al_wrap((1 bsl (imax(1, imin(32, Nbits)) band 63))),
     Hwin = (Win bsr 1),
     Mask = al_wrap((Win - 1)),
-    Cand = (al_wrap((Expected - (Expected band Mask))) bor Truncated),
+    Cand = (al_wrap((Expected - (Expected band Mask))) bor (Truncated band Mask)),
     case ((Cand =< al_wrap((Expected - Hwin))) andalso (Cand < al_wrap((vlq_ceiling() - Win)))) of
         true -> al_wrap((Cand + Win));
         false -> case ((al_wrap((Cand - Hwin)) > Expected) andalso (Cand >= Win)) of
@@ -2342,7 +2351,8 @@ stream_reset_step(St, Fl, Code, Final) ->
         end
     end.
 
-%% Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0).
+%% Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0),
+%% clamping at max-stream-count without 61-bit overflow.
 % -spec flow_credit_streams(qflow(), integer(), boolean()) -> {qflow(), integer()}.
 flow_credit_streams(Fl, W, Uni) ->
     Closed = al_wrap((1 + case al_truthy(Uni) of
@@ -2360,14 +2370,23 @@ end)),
     case (al_wrap((Lim - Closed)) >= imax(1, al_wrap(al_div(W, 2)))) of
         true -> al_cons(Fl1, 0);
         false ->
-            Nl = al_wrap((Closed + W)),
-            al_cons(case al_truthy(Uni) of
+            Cap = max_stream_count(),
+            Wpos = imax(0, W),
+            Nl = case ((Closed >= Cap) orelse (Wpos > al_wrap((Cap - Closed)))) of
+                true -> Cap;
+                false -> al_wrap((Closed + Wpos))
+            end,
+            case (Nl =< Lim) of
+                true -> al_cons(Fl1, 0);
+                false ->
+                    al_cons(case al_truthy(Uni) of
     true -> qflow_with_our_max_uni(Fl1, Nl);
     false -> qflow_with_our_max_bidi(Fl1, Nl)
 end, Nl)
+            end
     end.
 
-%% Open the next local stream in fl if within peer limits, returning (updated-flow . new-stream) or nil.
+%% Open the next local stream in fl if within peer limits and max-stream-count, returning (updated-flow . new-stream) or nil.
 % -spec flow_open_stream(qflow(), boolean(), boolean(), integer()) -> {qflow(), qstream()} | nil.
 flow_open_stream(Fl, Client, Bidi, RxMax) ->
     N = case al_truthy(Bidi) of
@@ -2378,16 +2397,16 @@ flow_open_stream(Fl, Client, Bidi, RxMax) ->
         true -> qflow_peer_max_bidi(Fl);
         false -> qflow_peer_max_uni(Fl)
     end,
-    Sid = al_wrap((al_wrap((N * 4)) + al_wrap((case al_truthy(Client) of
+    case ((N < 0) orelse (N >= Lim) orelse (N >= max_stream_count())) of
+        true -> nil;
+        false ->
+            Sid = al_wrap((al_wrap((N * 4)) + al_wrap((case al_truthy(Client) of
     true -> 0;
     false -> 1
 end + case al_truthy(Bidi) of
     true -> 0;
     false -> 2
 end)))),
-    case (N >= Lim) of
-        true -> nil;
-        false ->
             al_cons(case al_truthy(Bidi) of
     true -> qflow_with_next_bidi(Fl, al_wrap((N + 1)));
     false -> qflow_with_next_uni(Fl, al_wrap((N + 1)))

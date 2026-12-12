@@ -1189,26 +1189,32 @@ func reasmDrain(ck ChunkTree, rxo int64, acc []string) RxIns {
 
 // Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
 // trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-// held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-// buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
-// included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
+// held (ok nil when an insert would exceed it or off + len(d) would wrap past 2^60-1); empty data
+// is a no-op so it never replaces a buffered chunk or spends the chunk cap. The ordered chunk tree
+// keeps every frame, duplicates included, at O(log n) plus the chunks it overlaps, never a pass
+// over every buffered chunk.
 func reasmInsert(chunks ChunkTree, rxo int64, off int64, d string, cap_2 int64) RxIns {
-	end := alWrap((off + alLen(d)))
-	if ((alLen(d) == 0) || (end <= rxo)) {
-		return makeRxins(chunks, rxo, nil, true)
-	} else if (off <= rxo) {
-		head := alSub(d, alWrap((rxo - off)), alLen(d))
-		ab := absorb(chunks, end, "")
-		first := func() any { if (alLen(alTail(ab)) == 0) { return []any{head} }; return []any{alTail(ab), head} }()
-		return reasmDrain(alHead(ab), alWrap((end + alLen(alTail(ab)))), first)
+	dlen := alLen(d)
+	if ((off < 0) || (off > alWrap((vlqCeiling() - dlen)))) {
+		return makeRxins(chunks, rxo, nil, nil)
 	} else {
-		ps := uncoveredPieces(chunks, off, d)
-		if (ps == nil) {
+		end := alWrap((off + dlen))
+		if ((dlen == 0) || (end <= rxo)) {
 			return makeRxins(chunks, rxo, nil, true)
-		} else if (alWrap((ckCount(chunks) + alLen(ps))) > cap_2) {
-			return makeRxins(chunks, rxo, nil, nil)
+		} else if (off <= rxo) {
+			head := alSub(d, alWrap((rxo - off)), dlen)
+			ab := absorb(chunks, end, "")
+			first := func() any { if (alLen(alTail(ab)) == 0) { return []any{head} }; return []any{alTail(ab), head} }()
+			return reasmDrain(alHead(ab), alWrap((end + alLen(alTail(ab)))), first)
 		} else {
-			return makeRxins(putPieces(chunks, ps), rxo, nil, true)
+			ps := uncoveredPieces(chunks, off, d)
+			if (ps == nil) {
+				return makeRxins(chunks, rxo, nil, true)
+			} else if (alWrap((ckCount(chunks) + alLen(ps))) > cap_2) {
+				return makeRxins(chunks, rxo, nil, nil)
+			} else {
+				return makeRxins(putPieces(chunks, ps), rxo, nil, true)
+			}
 		}
 	}
 }
@@ -1821,9 +1827,10 @@ func snAll[F any](st SentTree[F], acc []QSent[F]) []QSent[F] {
 	return acc
 }
 
-// Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
+// Time-threshold loss delay: 9/8 of the larger RTT estimate without 61-bit multiply wrap, at least 1 ms.
 func lossDelay(cc QCong) int64 {
-	return imax(1000000, alWrap(alDiv(alWrap((9 * imax(qcongSrtt(cc), qcongLatest(cc)))), 8)))
+	r := imax(qcongSrtt(cc), qcongLatest(cc))
+	return imax(1000000, alWrap((r + alWrap(alDiv(r, 8)))))
 }
 
 // Probe timeout period for space i, before exponential backoff.
@@ -1831,18 +1838,20 @@ func ptoPeriod(cc QCong, i int64) int64 {
 	return alWrap((qcongSrtt(cc) + alWrap((imax(alWrap((4 * qcongRttvar(cc))), 1000000) + func() any { if (i == 2) { return 5000000 }; return 0 }()))))
 }
 
-// Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3).
+// Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3) without 61-bit multiply wrap.
 func rttUpdate(cc QCong, sample int64) QCong {
 	s := imax(sample, 1000)
 	if (qcongLatest(cc) == 0) {
 		return qcongWithLatest(qcongWithRttvar(qcongWithSrtt(cc, s), alWrap(alDiv(s, 2))), s)
 	} else {
-		var_ := alWrap((alWrap(alDiv(alWrap((3 * qcongRttvar(cc))), 4)) + alWrap(alDiv(imax(alWrap((qcongSrtt(cc) - s)), alWrap((s - qcongSrtt(cc)))), 4))))
+		srtt := qcongSrtt(cc)
+		rv := qcongRttvar(cc)
+		diff := func() any { if (srtt >= s) { return alWrap((srtt - s)) }; return alWrap((s - srtt)) }()
+		rv34 := alWrap((alWrap((alWrap(alDiv(rv, 4)) * 3)) + alWrap(alDiv(alWrap(((rv & 3) * 3)), 4))))
+		var_ := alWrap((rv34 + alWrap(alDiv(diff, 4))))
+		sr78 := alWrap((alWrap((alWrap(alDiv(srtt, 8)) * 7)) + alWrap(alDiv(alWrap(((srtt & 7) * 7)), 8))))
 		return qcongWithLatest(
-			qcongWithRttvar(
-				qcongWithSrtt(cc, alWrap((alWrap(alDiv(alWrap((7 * qcongSrtt(cc))), 8)) + alWrap(alDiv(s, 8))))),
-				var_,
-			),
+			qcongWithRttvar(qcongWithSrtt(cc, alWrap((sr78 + alWrap(alDiv(s, 8))))), var_),
 			s,
 		)
 	}
@@ -2107,7 +2116,7 @@ func pnDecode(largest int64, truncated int64, nbits int64) int64 {
 	win := alWrap(alShl(1, imax(1, imin(32, nbits))))
 	hwin := alShr(win, 1)
 	mask := alWrap((win - 1))
-	cand := (alWrap((expected - (expected & mask))) | truncated)
+	cand := (alWrap((expected - (expected & mask))) | (truncated & mask))
 	if ((cand <= alWrap((expected - hwin))) && (cand < alWrap((vlqCeiling() - win)))) {
 		return alWrap((cand + win))
 	} else if ((alWrap((cand - hwin)) > expected) && (cand >= win)) {
@@ -2536,7 +2545,8 @@ func streamResetStep(st QStream, fl QFlow, code int64, final int64) StreamResetR
 	}
 }
 
-// Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0).
+// Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0),
+// clamping at max-stream-count without 61-bit overflow.
 func flowCreditStreams(fl QFlow, w int64, uni bool) struct{ Head QFlow; Tail int64 } {
 	closed := alWrap((1 + func() any { if alTruthy(uni) { return qflowPeerUniClosed(fl) }; return qflowPeerBidiClosed(fl) }()))
 	lim := func() any { if alTruthy(uni) { return qflowOurMaxUni(fl) }; return qflowOurMaxBidi(fl) }()
@@ -2544,19 +2554,25 @@ func flowCreditStreams(fl QFlow, w int64, uni bool) struct{ Head QFlow; Tail int
 	if (alWrap((lim - closed)) >= imax(1, alWrap(alDiv(w, 2)))) {
 		return struct{ Head QFlow; Tail int64 }{Head: fl1, Tail: 0}
 	} else {
-		nl := alWrap((closed + w))
-		return struct{ Head QFlow; Tail int64 }{Head: func() any { if alTruthy(uni) { return qflowWithOurMaxUni(fl1, nl) }; return qflowWithOurMaxBidi(fl1, nl) }(), Tail: nl}
+		cap_2 := maxStreamCount()
+		wpos := imax(0, w)
+		nl := func() any { if ((closed >= cap_2) || (wpos > alWrap((cap_2 - closed)))) { return cap_2 }; return alWrap((closed + wpos)) }()
+		if (nl <= lim) {
+			return struct{ Head QFlow; Tail int64 }{Head: fl1, Tail: 0}
+		} else {
+			return struct{ Head QFlow; Tail int64 }{Head: func() any { if alTruthy(uni) { return qflowWithOurMaxUni(fl1, nl) }; return qflowWithOurMaxBidi(fl1, nl) }(), Tail: nl}
+		}
 	}
 }
 
-// Open the next local stream in fl if within peer limits, returning (updated-flow . new-stream) or nil.
+// Open the next local stream in fl if within peer limits and max-stream-count, returning (updated-flow . new-stream) or nil.
 func flowOpenStream(fl QFlow, client bool, bidi bool, rxMax int64) *struct{ Head QFlow; Tail QStream } {
 	n := func() any { if alTruthy(bidi) { return qflowNextBidi(fl) }; return qflowNextUni(fl) }()
 	lim := func() any { if alTruthy(bidi) { return qflowPeerMaxBidi(fl) }; return qflowPeerMaxUni(fl) }()
-	sid := alWrap((alWrap((n * 4)) + alWrap((func() any { if alTruthy(client) { return 0 }; return 1 }() + func() any { if alTruthy(bidi) { return 0 }; return 2 }()))))
-	if (n >= lim) {
+	if ((n < 0) || (n >= lim) || (n >= maxStreamCount())) {
 		return nil
 	} else {
+		sid := alWrap((alWrap((n * 4)) + alWrap((func() any { if alTruthy(client) { return 0 }; return 1 }() + func() any { if alTruthy(bidi) { return 0 }; return 2 }()))))
 		return alCons(func() any { if alTruthy(bidi) { return qflowWithNextBidi(fl, alWrap((n + 1))) }; return qflowWithNextUni(fl, alWrap((n + 1))) }(), newStream(
 			sid,
 			func() any { if alTruthy(bidi) { return qflowPeerSdBr(fl) }; return qflowPeerSdUni(fl) }(),

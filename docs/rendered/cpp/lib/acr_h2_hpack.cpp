@@ -772,8 +772,14 @@ struct HuffTrieAcc;
       return std::nullopt;
     }
   } else if (ftype == int64_t{5}) {
+    const auto padded = (!((flags & int64_t{8}) == int64_t{0}));
+    const auto hdr = (al_truthy(padded) ? int64_t{5} : int64_t{4});
     if (sid == int64_t{0}) {
       return al_cons(int64_t{1}, "PUSH_PROMISE frame on stream 0");
+    } else if (plen < hdr) {
+      return al_cons(int64_t{6}, "PUSH_PROMISE frame too short");
+    } else if (al_truthy(padded) && (al_fx_add(hdr, al_at_c<0>(payload)) > plen)) {
+      return al_cons(int64_t{1}, "PUSH_PROMISE padding exceeds payload");
     } else {
       return std::nullopt;
     }
@@ -977,11 +983,13 @@ struct HuffTrieAcc;
   }
 }
 
-/// Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos.
+/// Decode an RFC 7541 N-bit prefix-coded integer from s starting at pos (1 <= n <= 8, 0 <= pos < len s).
 [[nodiscard]] HpIntRes hpack_int_decode(std::string s, int64_t pos, int64_t n) {
   const auto end = al_len(s);
-  if (pos >= end) {
+  if ((pos < int64_t{0}) || (pos >= end)) {
     return HpIntErr{"empty input for HPACK integer"};
+  } else if ((n < int64_t{1}) || (n > int64_t{8})) {
+    return HpIntErr{"invalid HPACK integer prefix bits"};
   } else {
     const auto max_p = al_fx_sub(al_shl(int64_t{1}, n), int64_t{1});
     const auto val = (al_at(s, pos) & max_p);
@@ -1755,13 +1763,14 @@ struct HuffTrieAcc;
   }
 }
 
-/// Update the HPACK context's active max dynamic table size, evicting entries as needed.
+/// Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
 [[nodiscard]] HpackCtx acr_h2_hpack_set_max_size(HpackCtx ctx, int64_t new_max) {
-  const auto ev = hpack_evict(ctx.entries, ctx.size, new_max);
+  const auto nm = ((new_max < int64_t{0}) ? int64_t{0} : new_max);
+  const auto ev = hpack_evict(ctx.entries, ctx.size, nm);
   return make_hpackctx(
     al_head(ev),
     al_tail(ev),
-    new_max,
+    nm,
     ctx.proto_max_size,
     ctx.huff,
     ctx.pending_upd,

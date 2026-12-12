@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 77 fns, 10 structs | 9 effectful]
+// [Alien pure view (js) | 78 fns, 10 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1633,6 +1633,13 @@ function acr_quic_tx__appFrameRoom(maxDgram, peerMaxUdp) {
   }
 }
 
+/** Convert idle-ms to nanoseconds, clamped to [0, 57646075230] ms (~1.8 yr) so 61-bit ns math never wraps. */
+// local
+/** @param {bigint} idleMs @returns {bigint} */
+function acr_quic_tx__idleTimeoutNs(idleMs) {
+  return al_wrap((w.imax(0n, w.imin(idleMs, 57646075230n)) * 1000000n));
+}
+
 /** Compute earliest connection timer deadline across calls, close, handshake, idle, PTO, and loss. */
 /** @param {bigint} state @param {boolean} client @param {bigint} calls @param {bigint} crd @param {bigint} linger @param {bigint} born @param {bigint} hsTmo @param {bigint} lastRx @param {bigint} idleMs @param {bigint} pto @param {bigint} l0 @param {bigint} l1 @param {bigint} l2 @returns {bigint} */
 function acr_quic_tx__kuNextDeadline(state, client, calls, crd, linger, born, hsTmo, lastRx, idleMs, pto, l0, l1, l2) {
@@ -1644,7 +1651,7 @@ function acr_quic_tx__kuNextDeadline(state, client, calls, crd, linger, born, hs
       w.dlMin(
         ((al_truthy(client) || (!(state === 0n))) ? -1n : al_wrap((born + hsTmo))),
         w.dlMin(
-          al_wrap((lastRx + al_wrap((idleMs * 1000000n)))),
+          al_wrap((lastRx + acr_quic_tx__idleTimeoutNs(idleMs))),
           w.dlMin(pto, w.dlMin(l0, w.dlMin(l1, l2)))
         )
       )
@@ -1725,7 +1732,7 @@ function acr_quic_tx__initialSecretsRaw(odcid) {
 /** @param {bigint} now @param {bigint} lastRx @param {bigint} idleMs @param {boolean} client @param {bigint} state @param {bigint} born @param {bigint} hsTmo @returns {boolean} */
 function acr_quic_tx__connIdleExpired(now, lastRx, idleMs, client, state, born, hsTmo) {
   return (
-    al_bool((al_wrap((now - lastRx)) >= al_wrap((idleMs * 1000000n)))) ||
+    al_bool((al_wrap((now - lastRx)) >= acr_quic_tx__idleTimeoutNs(idleMs))) ||
     (
       al_bool((!al_truthy(client))) &&
       (al_bool((state === 0n)) && al_bool((al_wrap((now - born)) >= hsTmo)))

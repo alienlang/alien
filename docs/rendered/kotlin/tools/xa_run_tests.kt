@@ -4166,6 +4166,18 @@ private fun xrtWave1CoreTailJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
         ),
         xrtMkJob(
             "temp-cmd",
+            "o2-loop-vec-fma-mv",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "o2lvfmamv",
+                xrtAlnScript(repo, "tests/multi_target/o2_loop_vec_fma_mv_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "r434-frontend-soundness-hygiene",
             "",
             listOf(

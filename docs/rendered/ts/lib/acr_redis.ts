@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 97 fns, 12 structs | 43 effectful]
+// [Alien pure view (ts) | 99 fns, 13 structs | 43 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -238,161 +238,169 @@ export namespace acr_redis {
     }
   }
 
-  /** Encode a list of RespVal items at depth onto reversed chunk list acc, failing on any item. */
+  /** Prepend reversed RespVal items tagged with depth onto worklist rest in wire order (O(1) stack). */
   // local
-  function encodeItemsAcc(xs: readonly RespVal[], depth: bigint, acc: readonly string[]): Result<readonly string[], string> {
-    if ((xs === null)) {
+  function pushEncItemsRev(rxs: readonly RespVal[], depth: bigint, rest: readonly [RespVal, bigint][]): readonly [RespVal, bigint][] {
+    if ((rxs === null)) {
+      return rest;
+    } else {
+      return pushEncItemsRev(tail(rxs), depth, cons(cons(head(rxs), depth), rest));
+    }
+  }
+
+  /** Prepend reversed (key . val) RespVal pairs tagged with depth onto worklist rest so keys precede values (O(1) stack). */
+  // local
+  function pushEncPairsRev(rxs: readonly [RespVal, RespVal][], depth: bigint, rest: readonly [RespVal, bigint][]): readonly [RespVal, bigint][] {
+    if ((rxs === null)) {
+      return rest;
+    } else {
+      const kv = head(rxs);
+      return pushEncPairsRev(tail(rxs), depth, cons(cons(kv[0], depth), cons(cons(kv[1], depth), rest)));
+    }
+  }
+
+  /** Strictly self-tail-recursive explicit-worklist RESP3 encoder (O(1) stack under Wasm32 --wasm-no-tail-call). */
+  // local
+  function encodeStackLoop(work: readonly [RespVal, bigint][], acc: readonly string[]): Result<readonly string[], string> {
+    if ((work === null)) {
       return ok(acc);
     } else {
-      const __xar_m = encodeDepthAcc(head(xs), depth, acc);
-      if (false) {
-        return err(e);
-      }
-      if (false) {
-        return encodeItemsAcc(tail(xs), depth, acc1);
-      }
-      return null;
-    }
-  }
-
-  /** Encode a list of key-value RespVal pairs at depth onto reversed chunk list acc. */
-  // local
-  function encodePairsAcc(xs: readonly [RespVal, RespVal][], depth: bigint, acc: readonly string[]): Result<readonly string[], string> {
-    if ((xs === null)) {
-      return ok(acc);
-    } else {
-      const kv = head(xs);
-      const __xar_m = encodeDepthAcc(kv[0], depth, acc);
-      if (false) {
-        return err(e);
-      }
-      if (false) {
-        const __xar_m_2 = encodeDepthAcc(kv[1], depth, acc1);
-        if (false) {
-          return err(e);
-        }
-        if (false) {
-          return encodePairsAcc(tail(xs), depth, acc2);
-        }
-        return null;
-      }
-      return null;
-    }
-  }
-
-  /** Encode an aggregate header (prefix + count) and its items onto reversed chunk list acc. */
-  // local
-  function encodeAggregateAcc(prefix: string, items: readonly RespVal[], depth: bigint, acc: readonly string[]): Result<readonly string[], string> {
-    const cnt = al_len(items);
-    if ((cnt > 65536n)) {
-      return err("limit: RESP aggregate exceeds 65536 elements");
-    } else {
-      return encodeItemsAcc(items, al_wrap((depth + 1n)), cons("\r\n", cons(intStr(cnt), cons(prefix, acc))));
-    }
-  }
-
-  /**
-   * Encode one RespVal at nesting depth onto reversed chunk list acc, failing closed on CR/LF in
-   * line types, invalid bignums, non-3-byte verbatim encodings, oversized payloads, or depth > 64.
-   */
-  // local
-  function encodeDepthAcc(v: RespVal, depth: bigint, acc: readonly string[]): Result<readonly string[], string> {
-    if ((depth > 64n)) {
-      return err("limit: RESP nesting depth exceeds 64");
-    } else {
-      const __xar_m = v;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespSimple")) {
-        const s = __xar_m.val;
-        if (al_truthy(lineSafeP(s))) {
-          return ok(cons("\r\n", cons(s, cons("+", acc))));
-        } else {
-          return err("protocol: CR/LF in RESP simple string");
-        }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespError")) {
-        const s = __xar_m.val;
-        if (al_truthy(lineSafeP(s))) {
-          return ok(cons("\r\n", cons(s, cons("-", acc))));
-        } else {
-          return err("protocol: CR/LF in RESP simple error");
-        }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespInt")) {
-        const n = __xar_m.val;
-        return ok(cons("\r\n", cons(intStr(n), cons(":", acc))));
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespBulk")) {
-        const s = __xar_m.val;
-        return pushBlob("$", s, acc);
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespNull")) {
-        return ok(cons("_\r\n", acc));
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespBool")) {
-        const b = __xar_m.val;
-        return ok(cons((al_truthy(b) ? "#t\r\n" : "#f\r\n"), acc));
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespDouble")) {
-        const d = __xar_m.val;
-        const s = f64ToStr(d);
-        const __xar_m_2 = parseRespDouble(s);
-        if (false) {
-          return err("protocol: RESP3 double has no valid wire form");
-        }
-        if (false) {
-          return ok(cons("\r\n", cons(s, cons(",", acc))));
-        }
-        return null;
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespBigNum")) {
-        const s = __xar_m.val;
-        if ((al_truthy(lineSafeP(s)) && al_truthy(validBignumP(s)))) {
-          return ok(cons("\r\n", cons(s, cons("(", acc))));
-        } else {
-          return err("protocol: invalid RESP3 bignum");
-        }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespBlobError")) {
-        const s = __xar_m.val;
-        return pushBlob("!", s, acc);
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespVerbatim")) {
-        const enc = __xar_m.enc;
-        const s = __xar_m.val;
-        if ((!(al_len(enc) === 3n))) {
-          return err("protocol: RESP3 verbatim encoding must be 3 bytes");
-        } else {
-          const n = al_wrap((4n + al_len(s)));
-          if ((n > 16777216n)) {
-            return err("limit: RESP bulk payload exceeds 16 MiB");
+      const item = head(work);
+      const v = item[0];
+      const depth = item[1];
+      const tail_2 = tail(work);
+      if ((depth > 64n)) {
+        return err("limit: RESP nesting depth exceeds 64");
+      } else {
+        const __xar_m = v;
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespSimple")) {
+          const s = __xar_m.val;
+          if (al_truthy(lineSafeP(s))) {
+            return encodeStackLoop(tail_2, cons("\r\n", cons(s, cons("+", acc))));
           } else {
-            return ok(cons("\r\n", cons(s, cons(":", cons(enc, cons("\r\n", cons(intStr(n), cons("=", acc))))))));
+            return err("protocol: CR/LF in RESP simple string");
           }
         }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespArray")) {
-        const items = __xar_m.items;
-        return encodeAggregateAcc("*", items, depth, acc);
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespMap")) {
-        const entries = __xar_m.entries;
-        const cnt = al_len(entries);
-        if ((cnt > 65536n)) {
-          return err("limit: RESP aggregate exceeds 65536 elements");
-        } else {
-          return encodePairsAcc(entries, al_wrap((depth + 1n)), cons("\r\n", cons(intStr(cnt), cons("%", acc))));
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespError")) {
+          const s = __xar_m.val;
+          if (al_truthy(lineSafeP(s))) {
+            return encodeStackLoop(tail_2, cons("\r\n", cons(s, cons("-", acc))));
+          } else {
+            return err("protocol: CR/LF in RESP simple error");
+          }
         }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespInt")) {
+          const n = __xar_m.val;
+          return encodeStackLoop(tail_2, cons("\r\n", cons(intStr(n), cons(":", acc))));
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespBulk")) {
+          const s = __xar_m.val;
+          const __xar_m_2 = pushBlob("$", s, acc);
+          if (false) {
+            return err(e);
+          }
+          if (false) {
+            return encodeStackLoop(tail_2, acc1);
+          }
+          return null;
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespNull")) {
+          return encodeStackLoop(tail_2, cons("_\r\n", acc));
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespBool")) {
+          const b = __xar_m.val;
+          return encodeStackLoop(tail_2, cons((al_truthy(b) ? "#t\r\n" : "#f\r\n"), acc));
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespDouble")) {
+          const d = __xar_m.val;
+          const s = f64ToStr(d);
+          const __xar_m_2 = parseRespDouble(s);
+          if (false) {
+            return err("protocol: RESP3 double has no valid wire form");
+          }
+          if (false) {
+            return encodeStackLoop(tail_2, cons("\r\n", cons(s, cons(",", acc))));
+          }
+          return null;
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespBigNum")) {
+          const s = __xar_m.val;
+          if ((al_truthy(lineSafeP(s)) && al_truthy(validBignumP(s)))) {
+            return encodeStackLoop(tail_2, cons("\r\n", cons(s, cons("(", acc))));
+          } else {
+            return err("protocol: invalid RESP3 bignum");
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespBlobError")) {
+          const s = __xar_m.val;
+          const __xar_m_2 = pushBlob("!", s, acc);
+          if (false) {
+            return err(e);
+          }
+          if (false) {
+            return encodeStackLoop(tail_2, acc1);
+          }
+          return null;
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespVerbatim")) {
+          const enc = __xar_m.enc;
+          const s = __xar_m.val;
+          if ((!(al_len(enc) === 3n))) {
+            return err("protocol: RESP3 verbatim encoding must be 3 bytes");
+          } else {
+            const n = al_wrap((4n + al_len(s)));
+            if ((n > 16777216n)) {
+              return err("limit: RESP bulk payload exceeds 16 MiB");
+            } else {
+              return encodeStackLoop(tail_2, cons("\r\n", cons(s, cons(":", cons(enc, cons("\r\n", cons(intStr(n), cons("=", acc))))))));
+            }
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespArray")) {
+          const items = __xar_m.items;
+          const cnt = al_len(items);
+          if ((cnt > 65536n)) {
+            return err("limit: RESP aggregate exceeds 65536 elements");
+          } else {
+            return encodeStackLoop(pushEncItemsRev(reverse(items), al_wrap((depth + 1n)), tail_2), cons("\r\n", cons(intStr(cnt), cons("*", acc))));
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespMap")) {
+          const entries = __xar_m.entries;
+          const cnt = al_len(entries);
+          if ((cnt > 65536n)) {
+            return err("limit: RESP aggregate exceeds 65536 elements");
+          } else {
+            return encodeStackLoop(pushEncPairsRev(reverse(entries), al_wrap((depth + 1n)), tail_2), cons("\r\n", cons(intStr(cnt), cons("%", acc))));
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespSet")) {
+          const items = __xar_m.items;
+          const cnt = al_len(items);
+          if ((cnt > 65536n)) {
+            return err("limit: RESP aggregate exceeds 65536 elements");
+          } else {
+            return encodeStackLoop(pushEncItemsRev(reverse(items), al_wrap((depth + 1n)), tail_2), cons("\r\n", cons(intStr(cnt), cons("~", acc))));
+          }
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespPush")) {
+          const items = __xar_m.items;
+          const cnt = al_len(items);
+          if ((cnt > 65536n)) {
+            return err("limit: RESP aggregate exceeds 65536 elements");
+          } else {
+            return encodeStackLoop(pushEncItemsRev(reverse(items), al_wrap((depth + 1n)), tail_2), cons("\r\n", cons(intStr(cnt), cons(">", acc))));
+          }
+        }
+        return null;
       }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespSet")) {
-        const items = __xar_m.items;
-        return encodeAggregateAcc("~", items, depth, acc);
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RespPush")) {
-        const items = __xar_m.items;
-        return encodeAggregateAcc(">", items, depth, acc);
-      }
-      return null;
     }
+  }
+
+  /** Encode one RespVal at nesting depth onto reversed chunk list acc using O(1) call stack. */
+  // local
+  function encodeDepthAcc(v: RespVal, depth: bigint, acc: readonly string[]): Result<readonly string[], string> {
+    return encodeStackLoop([cons(v, depth)], acc);
   }
 
   /** Encode any RespVal into canonical RESP3 wire bytes in a single pass, or (Err msg) on error. */
@@ -766,42 +774,73 @@ export namespace acr_redis {
     ];
   }
 
-  /** Decode a length-bounded RESP collection (Map/Set/Push) of items or pairs and wrap with ctor. */
-  // macro
-  export function decodeRespColl(buf: unknown, n: unknown, lstart: unknown, cr: unknown, next: unknown, depth: unknown, label: unknown, decFn: unknown, ctor: unknown): unknown {
-    return [
-      sym("let-ok"),
-      [[sym("__cnt"), [sym("parse-resp-len-range"), buf, lstart, cr, null]]],
-      [
-        sym("if"),
-        [sym("or"), [sym("fx<"), sym("__cnt"), 0n], [sym("fx>"), sym("__cnt"), 65536n]],
-        [sym("err"), ("limit: " + label + " length out of bounds")],
-        [
-          sym("let-ok"),
-          [[sym("__p"), [decFn, buf, n, next, sym("__cnt"), [sym("fx+"), depth, 1n], null]]],
-          [sym("ok"), [sym("cons"), [ctor, [sym("car"), sym("__p")]], [sym("cdr"), sym("__p")]]]
-        ]
-      ]
-    ];
-  }
+  /**
+   * Explicit continuation frame for O(1)-stack RESP3 aggregate decoding under Wasm32 --wasm-no-tail-call.
+   * DecSeq kind: 0 = RespArray, 1 = RespSet, 2 = RespPush.
+   */
+  export type RespDecFrame = { tag: "DecSeq"; kind: bigint; rem: bigint; items: readonly RespVal[] } | { tag: "DecMap"; rem: bigint; key: RespVal | null; entries: readonly [RespVal, RespVal][] } | { tag: "DecAttr"; remVals: bigint };
+  export function DecSeq(kind: bigint, rem: bigint, items: readonly RespVal[]): RespDecFrame { return { tag: "DecSeq", kind, rem, items }; }
+  export function DecMap(rem: bigint, key: RespVal | null, entries: readonly [RespVal, RespVal][]): RespDecFrame { return { tag: "DecMap", rem, key, entries }; }
+  export function DecAttr(remVals: bigint): RespDecFrame { return { tag: "DecAttr", remVals }; }
 
-  /** Decode count consecutive RESP values at depth+1 into a list. */
+  /** Wrap a completed sequence of RESP items according to DecSeq kind (0=Array, 1=Set, 2=Push). */
   // local
-  function decodeNItems(buf: string, n: bigint, pos: bigint, rem: bigint, depth: bigint, acc: readonly RespVal[]): Result<[readonly RespVal[], bigint], string> {
-    if ((rem === 0n)) {
-      return ok(cons(reverse(acc), pos));
+  function wrapSeqVal(kind: bigint, items: readonly RespVal[]): RespVal {
+    if ((kind === 0n)) {
+      return RespArray(items);
+    } else if ((kind === 1n)) {
+      return RespSet(items);
     } else {
-      return letOk((p(decodeRespDepth(buf, n, pos, depth)))(), decodeNItems(buf, n, tail(p), al_wrap((rem - 1n)), depth, cons(head(p), acc)));
+      return RespPush(items);
     }
   }
 
-  /** Decode count consecutive RESP key-value pairs at depth+1 into a list of pairs. */
+  /** Unwind completed aggregate frames after decoding one RespVal; returns (values done? top-val frames depth). */
   // local
-  function decodeNPairs(buf: string, n: bigint, pos: bigint, rem: bigint, depth: bigint, acc: readonly [RespVal, RespVal][]): Result<[readonly [RespVal, RespVal][], bigint], string> {
-    if ((rem === 0n)) {
-      return ok(cons(reverse(acc), pos));
+  function deliverRespFrames(val: RespVal, frames: readonly RespDecFrame[], depth: bigint): [boolean, RespVal, readonly RespDecFrame[], bigint] {
+    if ((frames === null)) {
+      return [true, val, null, depth];
     } else {
-      return letOk((kp(decodeRespDepth(buf, n, pos, depth)))(vp(decodeRespDepth(buf, n, tail(kp), depth))), decodeNPairs(buf, n, tail(vp), al_wrap((rem - 1n)), depth, cons(cons(head(kp), head(vp)), acc)));
+      const top = head(frames);
+      const rest = tail(frames);
+      const __xar_m = top;
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DecSeq")) {
+        const kind = __xar_m.kind;
+        const rem = __xar_m.rem;
+        const items = __xar_m.items;
+        const items1 = cons(val, items);
+        const rem1 = al_wrap((rem - 1n));
+        if ((rem1 === 0n)) {
+          return deliverRespFrames(wrapSeqVal(kind, reverse(items1)), rest, al_wrap((depth - 1n)));
+        } else {
+          return [null, val, cons(DecSeq(kind, rem1, items1), rest), depth];
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DecMap")) {
+        const rem = __xar_m.rem;
+        const key = __xar_m.key;
+        const entries = __xar_m.entries;
+        if ((key === null)) {
+          return [null, val, cons(DecMap(rem, val, entries), rest), depth];
+        } else {
+          const entries1 = cons(cons(key, val), entries);
+          const rem1 = al_wrap((rem - 1n));
+          if ((rem1 === 0n)) {
+            return deliverRespFrames(RespMap(reverse(entries1)), rest, al_wrap((depth - 1n)));
+          } else {
+            return [null, val, cons(DecMap(rem1, null, entries1), rest), depth];
+          }
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "DecAttr")) {
+        const remVals = __xar_m.remVals;
+        if ((remVals === 0n)) {
+          return deliverRespFrames(val, rest, al_wrap((depth - 1n)));
+        } else {
+          return [null, val, cons(DecAttr(al_wrap((remVals - 1n))), rest), depth];
+        }
+      }
+      return null;
     }
   }
 
@@ -840,9 +879,66 @@ export namespace acr_redis {
     }
   }
 
-  /** Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard and zero-copy header parsing. */
+  /** Decode one leaf (non-aggregate) RESP3/RESP2 frame whose header line spans buf[lstart..cr). */
   // local
-  function decodeRespDepth(buf: string, n: bigint, pos: bigint, depth: bigint): Result<[RespVal, bigint], string> {
+  function decodeLeafFrame(prefix: bigint, buf: string, n: bigint, lstart: bigint, cr: bigint, next: bigint): Result<[RespVal, bigint], string> {
+    if ((prefix === 43n)) {
+      return ok(cons(RespSimple(al_sub(buf, lstart, cr)), next));
+    } else if ((prefix === 58n)) {
+      return letOk((v(parseStrictIntRange(buf, lstart, cr)))(), ok(cons(RespInt(v), next)));
+    } else if ((prefix === 45n)) {
+      return ok(cons(RespError(al_sub(buf, lstart, cr)), next));
+    } else if ((prefix === 95n)) {
+      if ((cr === lstart)) {
+        return ok(cons(RespNull(), next));
+      } else {
+        return err("protocol: non-empty RESP3 null frame");
+      }
+    } else if ((prefix === 35n)) {
+      if ((al_wrap((cr - lstart)) === 1n)) {
+        const bc = al_at(buf, lstart);
+        if ((bc === 116n)) {
+          return ok(cons(RespBool(true), next));
+        } else if ((bc === 102n)) {
+          return ok(cons(RespBool(null), next));
+        } else {
+          return err("protocol: invalid RESP3 boolean (expected t or f)");
+        }
+      } else {
+        return err("protocol: invalid RESP3 boolean (expected t or f)");
+      }
+    } else if ((prefix === 44n)) {
+      return letOk((d(parseRespDouble(al_sub(buf, lstart, cr))))(), ok(cons(RespDouble(d), next)));
+    } else if ((prefix === 40n)) {
+      const line = al_sub(buf, lstart, cr);
+      if (al_truthy(validBignumP(line))) {
+        return ok(cons(RespBigNum(line), next));
+      } else {
+        return err("protocol: invalid RESP3 bignum");
+      }
+    } else if ((prefix === 33n)) {
+      return letOk((blen(parseRespLenRange(buf, lstart, cr, null)))(p(decodeBulkPayload(buf, n, next, blen))), ok(cons(RespBlobError(head(p)), tail(p))));
+    } else if ((prefix === 61n)) {
+      return letOk((blen(parseRespLenRange(buf, lstart, cr, null)))(), (
+        (blen < 4n)
+          ? err("protocol: RESP3 verbatim length < 4")
+          : letOk((p(decodeBulkPayload(buf, n, next, blen)))(), (() => {
+            const body = head(p);
+            if ((!(al_at(body, 3n) === 58n))) {
+              return err("protocol: RESP3 verbatim missing ':' separator");
+            } else {
+              return ok(cons(RespVerbatim(al_sub(body, 0n, 3n), al_sub(body, 4n, al_len(body))), tail(p)));
+            }
+          })())
+      ));
+    } else {
+      return err("protocol: unknown RESP prefix byte");
+    }
+  }
+
+  /** Strictly self-tail-recursive explicit-stack RESP3/RESP2 decoder (O(1) stack on Wasm32 --wasm-no-tail-call). */
+  // local
+  function decodeRespLoop(buf: string, n: bigint, pos: bigint, depth: bigint, frames: readonly RespDecFrame[]): Result<[RespVal, bigint], string> {
     if ((depth > 64n)) {
       return err("limit: RESP nesting depth exceeds 64");
     } else if ((pos >= n)) {
@@ -851,79 +947,71 @@ export namespace acr_redis {
       const prefix = al_at(buf, pos);
       const lstart = al_wrap((pos + 1n));
       if ((prefix === 36n)) {
-        return decodeBulkFast(buf, n, lstart);
+        return letOk((p(decodeBulkFast(buf, n, lstart)))(), (() => {
+          const [done, v, fs, d1]: [boolean, RespVal, readonly RespDecFrame[], bigint] = deliverRespFrames(head(p), frames, depth);
+          if (al_truthy(done)) {
+            return ok(cons(v, tail(p)));
+          } else {
+            return decodeRespLoop(buf, n, tail(p), d1, fs);
+          }
+        })());
       } else {
         return withCrlf(cr, buf, n, lstart, (() => {
           const next = al_wrap((cr + 2n));
-          if ((prefix === 42n)) {
-            return letOk((cnt(parseRespLenRange(buf, lstart, cr, true)))(), ((cnt === -1n) ? ok(cons(RespNull(), next)) : (((cnt < 0n) || (cnt > 65536n)) ? err("limit: RESP array length out of bounds") : letOk((p(decodeNItems(buf, n, next, cnt, al_wrap((depth + 1n)), null)))(), ok(cons(RespArray(head(p)), tail(p)))))));
-          } else if ((prefix === 43n)) {
-            return ok(cons(RespSimple(al_sub(buf, lstart, cr)), next));
-          } else if ((prefix === 58n)) {
-            return letOk((v(parseStrictIntRange(buf, lstart, cr)))(), ok(cons(RespInt(v), next)));
-          } else if ((prefix === 45n)) {
-            return ok(cons(RespError(al_sub(buf, lstart, cr)), next));
-          } else if ((prefix === 95n)) {
-            if ((cr === lstart)) {
-              return ok(cons(RespNull(), next));
-            } else {
-              return err("protocol: non-empty RESP3 null frame");
-            }
-          } else if ((prefix === 35n)) {
-            if ((al_wrap((cr - lstart)) === 1n)) {
-              const bc = al_at(buf, lstart);
-              if ((bc === 116n)) {
-                return ok(cons(RespBool(true), next));
-              } else if ((bc === 102n)) {
-                return ok(cons(RespBool(null), next));
+          if (((prefix === 42n) || (prefix === 126n) || (prefix === 62n))) {
+            return letOk((cnt(parseRespLenRange(buf, lstart, cr, al_bool((prefix === 42n)))))(), (((prefix === 42n) && (cnt === -1n)) ? (() => {
+              const [done, v, fs, d1]: [boolean, RespVal, readonly RespDecFrame[], bigint] = deliverRespFrames(RespNull(), frames, depth);
+              if (al_truthy(done)) {
+                return ok(cons(v, next));
               } else {
-                return err("protocol: invalid RESP3 boolean (expected t or f)");
+                return decodeRespLoop(buf, n, next, d1, fs);
               }
-            } else {
-              return err("protocol: invalid RESP3 boolean (expected t or f)");
-            }
+            })() : (((cnt < 0n) || (cnt > 65536n)) ? err(((prefix === 42n) ? "limit: RESP array length out of bounds" : ((prefix === 126n) ? "limit: RESP3 set length out of bounds" : "limit: RESP3 push length out of bounds"))) : ((cnt === 0n) ? (() => {
+              const emptyV = ((prefix === 42n) ? RespArray(null) : ((prefix === 126n) ? RespSet(null) : RespPush(null)));
+              const [done, v, fs, d1]: [boolean, RespVal, readonly RespDecFrame[], bigint] = deliverRespFrames(emptyV, frames, depth);
+              if (al_truthy(done)) {
+                return ok(cons(v, next));
+              } else {
+                return decodeRespLoop(buf, n, next, d1, fs);
+              }
+            })() : (() => {
+              const kind = ((prefix === 42n) ? 0n : ((prefix === 126n) ? 1n : 2n));
+              return decodeRespLoop(buf, n, next, al_wrap((depth + 1n)), cons(DecSeq(kind, cnt, null), frames));
+            })()))));
           } else if ((prefix === 37n)) {
-            return decodeRespColl(buf, n, lstart, cr, next, depth, "RESP3 map", decodeNPairs, respmap);
-          } else if ((prefix === 44n)) {
-            return letOk((d(parseRespDouble(al_sub(buf, lstart, cr))))(), ok(cons(RespDouble(d), next)));
-          } else if ((prefix === 40n)) {
-            const line = al_sub(buf, lstart, cr);
-            if (al_truthy(validBignumP(line))) {
-              return ok(cons(RespBigNum(line), next));
-            } else {
-              return err("protocol: invalid RESP3 bignum");
-            }
-          } else if ((prefix === 33n)) {
-            return letOk((blen(parseRespLenRange(buf, lstart, cr, null)))(p(decodeBulkPayload(buf, n, next, blen))), ok(cons(RespBlobError(head(p)), tail(p))));
-          } else if ((prefix === 61n)) {
-            return letOk((blen(parseRespLenRange(buf, lstart, cr, null)))(), (
-              (blen < 4n)
-                ? err("protocol: RESP3 verbatim length < 4")
-                : letOk((p(decodeBulkPayload(buf, n, next, blen)))(), (() => {
-                  const body = head(p);
-                  if ((!(al_at(body, 3n) === 58n))) {
-                    return err("protocol: RESP3 verbatim missing ':' separator");
-                  } else {
-                    return ok(cons(RespVerbatim(al_sub(body, 0n, 3n), al_sub(body, 4n, al_len(body))), tail(p)));
-                  }
-                })())
-            ));
-          } else if ((prefix === 126n)) {
-            return decodeRespColl(buf, n, lstart, cr, next, depth, "RESP3 set", decodeNItems, respset);
-          } else if ((prefix === 62n)) {
-            return decodeRespColl(buf, n, lstart, cr, next, depth, "RESP3 push", decodeNItems, resppush);
+            return letOk((cnt(parseRespLenRange(buf, lstart, cr, null)))(), (((cnt < 0n) || (cnt > 65536n)) ? err("limit: RESP3 map length out of bounds") : ((cnt === 0n) ? (() => {
+              const [done, v, fs, d1]: [boolean, RespVal, readonly RespDecFrame[], bigint] = deliverRespFrames(RespMap(null), frames, depth);
+              if (al_truthy(done)) {
+                return ok(cons(v, next));
+              } else {
+                return decodeRespLoop(buf, n, next, d1, fs);
+              }
+            })() : decodeRespLoop(buf, n, next, al_wrap((depth + 1n)), cons(DecMap(cnt, null, null), frames)))));
           } else if ((prefix === 124n)) {
             return letOk((cnt(parseRespLenRange(buf, lstart, cr, null)))(), (
               ((cnt < 0n) || (cnt > 65536n))
                 ? err("limit: RESP3 attribute length out of bounds")
-                : letOk((p(decodeNPairs(buf, n, next, cnt, al_wrap((depth + 1n)), null)))(), decodeRespDepth(buf, n, tail(p), al_wrap((depth + 1n))))
+                : decodeRespLoop(buf, n, next, al_wrap((depth + 1n)), cons(DecAttr(al_wrap((cnt << 1n))), frames))
             ));
           } else {
-            return err("protocol: unknown RESP prefix byte");
+            return letOk((p(decodeLeafFrame(prefix, buf, n, lstart, cr, next)))(), (() => {
+              const [done, v, fs, d1]: [boolean, RespVal, readonly RespDecFrame[], bigint] = deliverRespFrames(head(p), frames, depth);
+              if (al_truthy(done)) {
+                return ok(cons(v, tail(p)));
+              } else {
+                return decodeRespLoop(buf, n, tail(p), d1, fs);
+              }
+            })());
           }
         })());
       }
     }
+  }
+
+  /** Decode one RESP3/RESP2 frame at pos with explicit nesting depth guard in O(1) call stack. */
+  // local
+  function decodeRespDepth(buf: string, n: bigint, pos: bigint, depth: bigint): Result<[RespVal, bigint], string> {
+    return decodeRespLoop(buf, n, pos, depth, null);
   }
 
   /** Decode one RESP3/RESP2 frame starting at pos, returning (Ok (cons RespVal next-pos)). */
