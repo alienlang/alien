@@ -1540,7 +1540,8 @@ def xa_be_x64_tramp_rest_tc_opt(tc_offs, base_off, out_p, acc):
     else:
         return xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, acc)
 
-# Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`).
+# Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`). Every arm (the `tc-r15` export and
+# callback entry included) clears ffi-last-err through `xa-be-x64-tramp-clear-err-onto`, keeping rt_lib_err_active balanced.
 def xa_be_x64_tramp_sysv_entry_onto_opt(c_sym, tc_offs, base_off, tc_r15_p, out_p, acc):
     l_catch_r = (".Ltramp_catr_" + c_sym)
     if al_truthy(tc_r15_p):
@@ -1556,7 +1557,7 @@ def xa_be_x64_tramp_sysv_entry_onto_opt(c_sym, tc_offs, base_off, tc_r15_p, out_
         __th_4 = cons([150, 320, 3], __th_3)
         __th_5 = cons([150, 200, 0], __th_4)
         __th_6 = cons([150, 224, 0], __th_5)
-        __th_7 = cons([150, 70048, 0], __th_6)
+        __th_7 = xa_be_x64_tramp_clear_err_onto((".Ltramp_clr15i_" + c_sym), __th_6)
         __th_8 = cons([71, 344, 5], __th_7)
         __th_9 = cons([71, 352, 4], __th_8)
         __th_10 = cons([15, 11, l_catch_r], __th_9)
@@ -1691,7 +1692,8 @@ def xa_be_x64_tramp_sysv_entry_onto_opt(c_sym, tc_offs, base_off, tc_r15_p, out_
 def xa_be_x64_tramp_sysv_entry_onto(c_sym, tc_offs, base_off, tc_r15_p, acc):
     return xa_be_x64_tramp_sysv_entry_onto_opt(c_sym, tc_offs, base_off, tc_r15_p, None, acc)
 
-# Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`).
+# Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`). Every arm (the
+# `tc-r15` export and callback exit included) clears ffi-last-err through the balanced `xa-be-x64-tramp-clear-err-onto`.
 def xa_be_x64_tramp_sysv_exit_onto_opt(c_sym, tc_offs, base_off, outer_off, nparams, tc_r15_p, out_p, acc):
     l_cln_r = (".Ltramp_clnr_" + c_sym)
     if al_truthy(tc_r15_p):
@@ -1712,7 +1714,7 @@ def xa_be_x64_tramp_sysv_exit_onto_opt(c_sym, tc_offs, base_off, outer_off, npar
                 )(cons([2, 7, 5, al_wrap((base_off - 112))], __th_1))
         )(acc)
         __th_2 = xa_be_x64_tramp_rest_tc_opt(tc_offs, base_off, out_p, __th_1)
-        __th_3 = cons([150, 70048, 0], __th_2)
+        __th_3 = xa_be_x64_tramp_clear_err_onto((".Ltramp_clr15x_" + c_sym), __th_2)
         __th_4 = cons([71, 70016, 12], __th_3)
         __th_5 = cons([71, 70024, 13], __th_4)
         __th_6 = cons([70, 11, 70040], __th_5)
@@ -2245,6 +2247,7 @@ def xa_be_x64_tramp_catch_barrier_onto(c_sym, acc):
 # Clear this thread's ffi-last-err (TC[70048]) and, only on its 1 -> 0 transition, lock-decrement rt_lib_err_active
 # inline (r10/r11 scratch, flags clobbered) as rt_ffi_clear_last_err does, with no call or extra runtime root: the
 # count then equals the number of TCs holding an unread alien_last_error, which the TC-free leaf entry guard needs.
+# Every SysV v2 entry and normal exit (`gs:` and `tc-r15`, exports and static callbacks) clears through it.
 def xa_be_x64_tramp_clear_err_onto(l_skip, acc):
     __th_1 = acc
     __th_2 = cons([70, 11, 70048], __th_1)
@@ -2861,6 +2864,85 @@ def xa_be_x64_dss_nhr_selftest():
     emg_out = xa_be_x64_liveness_opt_r3(emg_ir, None, None, None, -1000000000, None)
     dss_gc_lea = xa_be_x64_dss_scan_ex([[14, 6, 5, -24], [3, 5, -48, 1], [21]], -24, -1000000000, {})
     dss_raw_lea = xa_be_x64_dss_scan_ex([[14, 6, 5, -48], [3, 5, -48, 1], [21]], -24, -1000000000, {})
+    dss_fr = [
+        sym("x64-frame"),
+        True,
+        None,
+        4,
+        0,
+        5,
+        0,
+        None,
+        None,
+        {},
+        -80,
+        -96,
+        -112,
+        -128,
+        144,
+        144,
+        {},
+        None,
+        {},
+        None,
+        0,
+        0,
+        {},
+        0,
+        0,
+        {},
+        None,
+        0,
+        True
+    ]
+    dss_catch_str = xa_be_x64_dead_slot_stores(
+        [
+            [0, "f_dss_catch_s"],
+            [3, 5, -56, 3],
+            [15, 0, ".Lh"],
+            [9, "xfn_risky"],
+            [7, ".Lok"],
+            [0, ".Lok"],
+            [21],
+            [0, ".Lh"],
+            [2, 0, 5, -56],
+            [21]
+        ],
+        dss_fr,
+        -1000000000,
+        None
+    )
+    dss_catch_int = xa_be_x64_dead_slot_stores(
+        [
+            [0, "f_dss_catch_i"],
+            [3, 5, -56, 3],
+            [15, 0, 7],
+            [9, "xfn_risky"],
+            [7, 8],
+            [0, 8],
+            [21],
+            [0, 7],
+            [2, 0, 5, -56],
+            [21]
+        ],
+        dss_fr,
+        -1000000000,
+        None
+    )
+    dss_cfg_dead = xa_be_x64_dead_slot_stores(
+        [
+            [0, "f_dss_cfg_dead"],
+            [3, 5, -56, 3],
+            [7, ".Lb1"],
+            [0, ".Lb1"],
+            [3, 5, -56, 1],
+            [2, 0, 5, -56],
+            [21]
+        ],
+        dss_fr,
+        -1000000000,
+        None
+    )
     if (al_equal(xa_be_x64_st_dss_nhr_kept(1515870806), [True, True, None]) and
         al_equal(xa_be_x64_st_dss_nhr_kept(1515870800), [True, None, None]) and
         al_equal(xa_be_x64_st_dss_nhr_kept(1515870726), [None, True, None]) and
@@ -2868,7 +2950,11 @@ def xa_be_x64_dss_nhr_selftest():
         (not al_truthy(xa_be_x64_ir_has_exact_op_p(emg_out, [3, 5, -48, 1]))) and
         (not al_truthy(xa_be_x64_ir_has_exact_op_p(emg_out, [2, 1, 5, -48]))) and
         (not al_eq(dss_gc_lea, sym("bail"))) and
-        al_eq(dss_raw_lea, sym("bail"))):
+        al_eq(dss_raw_lea, sym("bail")) and
+        al_truthy(xa_be_x64_ir_has_exact_op_p(dss_catch_str, [3, 5, -56, 3])) and
+        al_truthy(xa_be_x64_ir_has_exact_op_p(dss_catch_int, [3, 5, -56, 3])) and
+        (not al_truthy(xa_be_x64_ir_has_exact_op_p(dss_cfg_dead, [3, 5, -56, 3]))) and
+        al_truthy(xa_be_x64_ir_has_exact_op_p(dss_cfg_dead, [3, 5, -56, 1]))):
         return True
     else:
         raise RuntimeError("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed")

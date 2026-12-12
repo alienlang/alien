@@ -1157,7 +1157,8 @@
     (cons '(9 "__xa_x64_tramp_tc_rest") (cons (list 14 7 5 base-off) acc))
     (xa-be-x64-tramp-restore-tc tc-offs 0 base-off acc)))
 
-;; Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`).
+;; Emit SysV FFI v2 TC entry setup with optional outlined TC-save helper (`out-p`). Every arm (the `tc-r15` export and
+;; callback entry included) clears ffi-last-err through `xa-be-x64-tramp-clear-err-onto`, keeping rt_lib_err_active balanced.
 (def xa-be-x64-tramp-sysv-entry-onto-opt (c-sym tc-offs base-off tc-r15-p out-p acc)
   (let ((l-catch-r (cat ".Ltramp_catr_" c-sym)))
     (if tc-r15-p
@@ -1171,7 +1172,7 @@
         (cons (list 150 320 3))
         (cons (list 150 200 0))
         (cons (list 150 224 0))
-        (cons (list 150 70048 0))
+        (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_clr15i_" c-sym))
         (cons (list 71 344 5))
         (cons (list 71 352 4))
         (cons (list 15 11 l-catch-r))
@@ -1237,7 +1238,8 @@
 (def xa-be-x64-tramp-sysv-entry-onto (c-sym tc-offs base-off tc-r15-p acc)
   (xa-be-x64-tramp-sysv-entry-onto-opt c-sym tc-offs base-off tc-r15-p nil acc))
 
-;; Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`).
+;; Emit SysV FFI v2 normal-return TC restoration with optional outlined TC-restore helper (`out-p`). Every arm (the
+;; `tc-r15` export and callback exit included) clears ffi-last-err through the balanced `xa-be-x64-tramp-clear-err-onto`.
 (def xa-be-x64-tramp-sysv-exit-onto-opt (c-sym tc-offs base-off outer-off nparams tc-r15-p out-p acc)
   (let ((l-cln-r (cat ".Ltramp_clnr_" c-sym)))
     (if tc-r15-p
@@ -1250,7 +1252,7 @@
           (cons (list 9 "rt_ffi_cleanup_unwind"))
           (cons (list 0 l-cln-r)))
         (xa-be-x64-tramp-rest-tc-opt tc-offs base-off out-p)
-        (cons (list 150 70048 0))
+        (xa-be-x64-tramp-clear-err-onto (cat ".Ltramp_clr15x_" c-sym))
         (cons (list 71 70016 12))
         (cons (list 71 70024 13))
         (cons (list 70 11 70040))
@@ -1548,6 +1550,7 @@
 ;; Clear this thread's ffi-last-err (TC[70048]) and, only on its 1 -> 0 transition, lock-decrement rt_lib_err_active
 ;; inline (r10/r11 scratch, flags clobbered) as rt_ffi_clear_last_err does, with no call or extra runtime root: the
 ;; count then equals the number of TCs holding an unread alien_last_error, which the TC-free leaf entry guard needs.
+;; Every SysV v2 entry and normal exit (`gs:` and `tc-r15`, exports and static callbacks) clears through it.
 (def xa-be-x64-tramp-clear-err-onto (l-skip acc)
   (->> acc
     (cons (list 70 11 70048))
