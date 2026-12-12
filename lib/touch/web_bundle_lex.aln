@@ -150,68 +150,70 @@
           ((= c q) (fx+ i 1))
           (t (scan-quoted-end src (fx+ i 1) q))))))
 
-  ;; Fast inner loop for template literal text outside ${...} interpolations.
-  (def- scan-template-text ((src str) (i i64) (n i64)) -> i64
+  ;; Strictly self-tail-recursive template literal scanner handling both flat and arbitrarily nested ${...}/`...`
+  ;; in O(1) stack on Wasm32 --wasm-no-tail-call via an explicit outer brace-depth stack `stk`.
+  (def- scan-template-loop ((src str) (i i64) (n i64) (in-expr bool) (depth i64) (prev-c i64) (stk (list i64))) -> i64
     (if (>= i n)
       n
       (let ((c (byte src i)))
         (cond
-          ((= c 96) (fx+ i 1))
-          ((= c 36)
-           (if (and (< (fx+ i 1) n) (= (byte src (fx+ i 1)) 123))
-             (scan-template-expr src (fx+ i 2) n 1 123)
-             (scan-template-text src (fx+ i 1) n)))
-          ((= c 92) (scan-template-text src (fx+ i 2) n))
-          (t (scan-template-text src (fx+ i 1) n))))))
-
-  ;; Inner scanner for ${...} template expressions; tracks strings, nested templates, comments, and regexes
-  ;; with prev-c=10 encoding both statement-boundary newlines and regex-allowing keywords (never after '.').
-  (def- scan-template-expr ((src str) (i i64) (n i64) (depth i64) (prev-c i64)) -> i64
-    (if (>= i n)
-      n
-      (let ((c (byte src i)))
-        (cond
+          ((not in-expr)
+           (cond
+             ((= c 96)
+              (if (null stk)
+                (fx+ i 1)
+                (scan-template-loop src (fx+ i 1) n t (car stk) 96 (cdr stk))))
+             ((= c 36)
+              (if (and (< (fx+ i 1) n) (= (byte src (fx+ i 1)) 123))
+                (scan-template-loop src (fx+ i 2) n t 1 123 stk)
+                (scan-template-loop src (fx+ i 1) n nil 0 0 stk)))
+             ((= c 92) (scan-template-loop src (fx+ i 2) n nil 0 0 stk))
+             (t (scan-template-loop src (fx+ i 1) n nil 0 0 stk))))
           ((ident-byte? c)
            (let* ((j (scan-ident-end src (fx+ i 1) n))
                   (np (if (and (not (= prev-c 46)) (regex-after-kw-at? src i (fx- j i))) 10 (byte src (fx- j 1)))))
-             (scan-template-expr src j n depth np)))
+             (scan-template-loop src j n t depth np stk)))
           ((= c 125)
            (if (= depth 1)
-             (scan-template-text src (fx+ i 1) n)
-             (scan-template-expr src (fx+ i 1) n (fx- depth 1) 125)))
+             (scan-template-loop src (fx+ i 1) n nil 0 0 stk)
+             (scan-template-loop src (fx+ i 1) n t (fx- depth 1) 125 stk)))
           ((or (= c 32) (= c 9) (= c 11) (= c 12))
-           (scan-template-expr src (fx+ i 1) n depth prev-c))
+           (scan-template-loop src (fx+ i 1) n t depth prev-c stk))
           ((or (= c 34) (= c 39))
-           (scan-template-expr src (scan-quoted-end src (fx+ i 1) c) n depth c))
+           (scan-template-loop src (scan-quoted-end src (fx+ i 1) c) n t depth c stk))
           ((= c 96)
-           (scan-template-expr src (scan-template-text src (fx+ i 1) n) n depth 96))
+           (scan-template-loop src (fx+ i 1) n nil 0 0 (cons depth stk)))
           ((= c 47)
            (let ((nxt (if (< (fx+ i 1) n) (byte src (fx+ i 1)) 0)))
              (cond
-               ((= nxt 47) (scan-template-expr src (skip-line-cmt src (fx+ i 2)) n depth prev-c))
+               ((= nxt 47) (scan-template-loop src (skip-line-cmt src (fx+ i 2)) n t depth prev-c stk))
                ((= nxt 42)
                 (let ((info (skip-blk-cmt-info src (fx+ i 2) nil)))
-                  (scan-template-expr src (car info) n depth (if (cdr info) (nl-next-prev prev-c "") prev-c))))
+                  (scan-template-loop src (car info) n t depth (if (cdr info) (nl-next-prev prev-c "") prev-c) stk)))
                ((regex-after-byte? prev-c)
-                (scan-template-expr src (scan-regex-end src (fx+ i 1) nil) n depth 4))
-               (t (scan-template-expr src (fx+ i 1) n depth 47)))))
+                (scan-template-loop src (scan-regex-end src (fx+ i 1) nil) n t depth 4 stk))
+               (t (scan-template-loop src (fx+ i 1) n t depth 47 stk)))))
           ((or (= c 10) (= c 13))
-           (scan-template-expr src (fx+ i 1) n depth (nl-next-prev prev-c "")))
+           (scan-template-loop src (fx+ i 1) n t depth (nl-next-prev prev-c "") stk))
           ((and (or (= c 43) (= c 45)) (< (fx+ i 1) n) (= (byte src (fx+ i 1)) c))
-           (scan-template-expr src (fx+ i 2) n depth 1))
+           (scan-template-loop src (fx+ i 2) n t depth 1 stk))
           ((= c 123)
-           (scan-template-expr src (fx+ i 1) n (fx+ depth 1) 123))
+           (scan-template-loop src (fx+ i 1) n t (fx+ depth 1) 123 stk))
           ((and (= c 226) (< (fx+ i 2) n) (= (byte src (fx+ i 1)) 128)
                 (or (= (byte src (fx+ i 2)) 168) (= (byte src (fx+ i 2)) 169)))
-           (scan-template-expr src (fx+ i 3) n depth (nl-next-prev prev-c "")))
-          (t (scan-template-expr src (fx+ i 1) n depth c))))))
+           (scan-template-loop src (fx+ i 3) n t depth (nl-next-prev prev-c "") stk))
+          (t (scan-template-loop src (fx+ i 1) n t depth c stk))))))
+
+  ;; Entry helper scanning template text from index i with O(1) stack.
+  (def- scan-template-text ((src str) (i i64) (n i64)) -> i64
+    (scan-template-loop src i n nil 0 0 nil))
 
   ;; Return index just past template literal (`...`) starting after opening "`" at index i (respecting ${...} nesting).
   (def scan-template-end ((src str) (i i64) (expr-depth i64)) -> i64
     (let ((n (len src)))
       (if (> expr-depth 0)
-        (scan-template-expr src i n expr-depth 123)
-        (scan-template-text src i n))))
+        (scan-template-loop src i n t expr-depth 123 nil)
+        (scan-template-loop src i n nil 0 0 nil))))
 
   ;; Advance past a line comment // ... up to (not consuming) LF, CR, or UTF-8 U+2028/U+2029.
   (def skip-line-cmt ((src str) (i i64)) -> i64
