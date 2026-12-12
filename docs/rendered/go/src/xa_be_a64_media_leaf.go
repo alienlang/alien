@@ -1251,41 +1251,46 @@ func xaBeA64PpGap1Load(xs any, fpOnly any, safeMin any) any {
 																(r2 < 29),
 																func() any {
 																	return alAnd(
-																		(!(b == 16)),
+																		(b < 30),
 																		func() any {
 																			return alAnd(
-																				(!(b == 17)),
+																				(!(b == 16)),
 																				func() any {
 																					return alAnd(
-																						(!(r0 == b)),
+																						(!(b == 17)),
 																						func() any {
 																							return alAnd(
-																								(!(r2 == b)),
+																								(!(r0 == b)),
 																								func() any {
-																									return alOr(
-																										xaBeA64PeepPureRegMidP(i1),
+																									return alAnd(
+																										(!(r2 == b)),
 																										func() any {
-																											return alAnd(
-																												(b == 29),
+																											return alOr(
+																												xaBeA64PeepPureRegMidP(i1),
 																												func() any {
 																													return alAnd(
-																														(lo >= safeMin),
+																														(b == 29),
 																														func() any {
 																															return alAnd(
-																																(lo < -16),
+																																(lo >= safeMin),
 																																func() any {
 																																	return alAnd(
+																																		(lo < -16),
 																																		func() any {
-																																			__xar_case_k := alHead(i1)
-																																			switch __xar_case_k {
-																																			case alSym("str-x"), alSym("stur-x"), alSym("str-w"), alSym("stur-w"), alSym("str-h"), alSym("stur-h"), alSym("str-b"), alSym("stur-b"):
-																																				return true
-																																			default:
-																																				return nil
-																																			}
-																																		}(),
-																																		func() any {
-																																			return ((nth(2, i1) < 29) && (!(nth(2, i1) == 16)) && (!(nth(2, i1) == 17)))
+																																			return alAnd(
+																																				func() any {
+																																					__xar_case_k := alHead(i1)
+																																					switch __xar_case_k {
+																																					case alSym("str-x"), alSym("stur-x"), alSym("str-w"), alSym("stur-w"), alSym("str-h"), alSym("stur-h"), alSym("str-b"), alSym("stur-b"):
+																																						return true
+																																					default:
+																																						return nil
+																																					}
+																																				}(),
+																																				func() any {
+																																					return ((nth(2, i1) < 29) && (!(nth(2, i1) == 16)) && (!(nth(2, i1) == 17)))
+																																				},
+																																			)
 																																		},
 																																	)
 																																},
@@ -1354,7 +1359,9 @@ func xaBeA64DfpScan(xs any, o1 any, o2 any, wmask any, seen any, rem any, prev a
 		if ((alEq(op, alSym("stur-x")) || alEq(op, alSym("str-x"))) && alEqual(nth(2, ins), 29)) {
 			rv := nth(1, ins)
 			off := nth(3, ins)
-			if (((off == o1) || (off == o2)) &&
+			if (!((off & 7) == 0)) {
+				return nil
+			} else if (((off == o1) || (off == o2)) &&
 				(alGet(seen, off) == nil) &&
 				(rv < 29) &&
 				(!(rv == 16)) &&
@@ -2351,6 +2358,26 @@ func xaBeA64Wave2SelftestA() any {
 		nil,
 		-128,
 	)
+	glLr := xaBeA64PpRePair(
+		[]any{
+			[]any{alSym("ldr-x"), 1, 30, 0},
+			[]any{alSym("add-i"), 30, 30, 8},
+			[]any{alSym("ldr-x"), 2, 30, 8},
+			[]any{alSym("ret")},
+		},
+		nil,
+		-128,
+	)
+	gsSp := xaBeA64PpRePair(
+		[]any{
+			[]any{alSym("str-x"), 1, 31, 0},
+			[]any{alSym("ldur-x"), 2, 29, -32},
+			[]any{alSym("str-x"), 2, 31, 8},
+			[]any{alSym("ret")},
+		},
+		nil,
+		-128,
+	)
 	rmOk := xaBeA64PpCleanRevMov(
 		[]any{
 			[]any{alSym("mov-rr"), 1, 2},
@@ -2376,6 +2403,47 @@ func xaBeA64Wave2SelftestA() any {
 			[]any{alSym("bl"), "rt_b_vec_ref"},
 			[]any{alSym("stp-off"), 16, 2, 29, -4},
 			[]any{alSym("stur-x"), 3, 29, -32},
+			[]any{alSym("ret")},
+		},
+		-128,
+	)
+	dfUa := xaBeA64PpFoldDeadFpSt(
+		[]any{
+			[]any{alSym("stp-pre"), 29, 30, 31, -2},
+			[]any{alSym("mov-rr"), 29, 31},
+			[]any{alSym("stp-off"), 16, 19, 29, -6},
+			[]any{alSym("stur-x"), 5, 29, -44},
+			[]any{alSym("stur-x"), 0, 29, -48},
+			[]any{alSym("ret")},
+		},
+		-128,
+	)
+	fpSp := xaBeA64PpFwdFpReloads(
+		[]any{
+			[]any{alSym("lbl"), "f"},
+			[]any{alSym("stur-x"), 1, 29, -32},
+			[]any{alSym("str-x"), 2, 31, 0},
+			[]any{alSym("ldur-x"), 3, 29, -32},
+			[]any{alSym("ret")},
+		},
+		-128,
+	)
+	fpSp2 := xaBeA64PpFwdFpReloads(
+		[]any{
+			[]any{alSym("lbl"), "f"},
+			[]any{alSym("stur-x"), 1, 29, -32},
+			[]any{alSym("stp-off"), 2, 4, 31, 0},
+			[]any{alSym("ldur-x"), 3, 29, -32},
+			[]any{alSym("ret")},
+		},
+		-128,
+	)
+	fpUa := xaBeA64PpFwdFpReloads(
+		[]any{
+			[]any{alSym("lbl"), "f"},
+			[]any{alSym("stur-x"), 1, 29, -32},
+			[]any{alSym("stur-x"), 2, 29, -28},
+			[]any{alSym("ldur-x"), 3, 29, -32},
 			[]any{alSym("ret")},
 		},
 		-128,
@@ -2426,12 +2494,42 @@ func xaBeA64Wave2SelftestA() any {
 																														(!(alTruthy(xaBeA64IrHasOpP(glEq, alSym("ldp-off"))))),
 																														func() any {
 																															return alAnd(
-																																alEqual(rmOk, []any{[]any{alSym("mov-rr"), 1, 2}, []any{alSym("ret")}}),
+																																(!(alTruthy(xaBeA64IrHasOpP(glLr, alSym("ldp-off"))))),
 																																func() any {
 																																	return alAnd(
-																																		xaBeA64IrHasExactOpP(dfOk, []any{alSym("stp-off"), 0, 19, 29, -6}),
+																																		(!(alTruthy(xaBeA64IrHasOpP(gsSp, alSym("stp-off"))))),
 																																		func() any {
-																																			return xaBeA64IrHasExactOpP(dfAc, []any{alSym("stp-off"), 16, 2, 29, -4})
+																																			return alAnd(
+																																				alEqual(rmOk, []any{[]any{alSym("mov-rr"), 1, 2}, []any{alSym("ret")}}),
+																																				func() any {
+																																					return alAnd(
+																																						xaBeA64IrHasExactOpP(dfOk, []any{alSym("stp-off"), 0, 19, 29, -6}),
+																																						func() any {
+																																							return alAnd(
+																																								xaBeA64IrHasExactOpP(dfAc, []any{alSym("stp-off"), 16, 2, 29, -4}),
+																																								func() any {
+																																									return alAnd(
+																																										xaBeA64IrHasExactOpP(dfUa, []any{alSym("stp-off"), 16, 19, 29, -6}),
+																																										func() any {
+																																											return alAnd(
+																																												xaBeA64IrHasExactOpP(fpSp, []any{alSym("ldur-x"), 3, 29, -32}),
+																																												func() any {
+																																													return alAnd(
+																																														xaBeA64IrHasExactOpP(fpSp2, []any{alSym("ldur-x"), 3, 29, -32}),
+																																														func() any {
+																																															return xaBeA64IrHasExactOpP(fpUa, []any{alSym("ldur-x"), 3, 29, -32})
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
 																																		},
 																																	)
 																																},

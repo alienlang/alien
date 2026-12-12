@@ -3113,7 +3113,7 @@ def xa_be_a64_pp_gap1_safe(xs, safe_min):
         lb = nth(2, i1)
         lo1 = nth(3, i1)
         disj_a = (
-            al_bool((not al_num_eq(b, 29))) and
+            al_bool((b < 29)) and
             (
                 al_bool(al_num_eq(lb, 29)) and
                 (
@@ -4017,10 +4017,11 @@ def xa_be_a64_pp_fwd_fp_loop(xs, refl, safe_min, fm, acc, chg):
         elif ((al_eq(op, sym("stur-x")) or al_eq(op, sym("str-x"))) and al_num_eq(nth(2, ins), 29)):
             rv = nth(1, ins)
             off = nth(3, ins)
-            fm1 = map_del(fm, off)
+            fm1 = ({} if (not al_num_eq((off & 7), 0)) else map_del(fm, off))
             fm2 = (
                 map_put(fm1, off, rv)
-                if ((off >= safe_min) and
+                if (al_num_eq((off & 7), 0) and
+                    (off >= safe_min) and
                     (off < -8) and
                     (rv < 29) and
                     (not al_num_eq(rv, 16)) and
@@ -4083,10 +4084,10 @@ def xa_be_a64_pp_fwd_fp_loop(xs, refl, safe_min, fm, acc, chg):
                 else fm2
             )
             return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm3, cons(ins, acc), chg)
-        elif ((al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("stur-w")) or al_equal(__xar_k, sym("str-w")) or al_equal(__xar_k, sym("stur-h")) or al_equal(__xar_k, sym("str-h")) or al_equal(__xar_k, sym("stur-b")) or al_equal(__xar_k, sym("str-b")) or al_equal(__xar_k, sym("stur-d")) or al_equal(__xar_k, sym("str-d")) or al_equal(__xar_k, sym("stur-s")) or al_equal(__xar_k, sym("str-s")) or al_equal(__xar_k, sym("stur-q")) or al_equal(__xar_k, sym("str-q")) or al_equal(__xar_k, sym("str-rx")) or al_equal(__xar_k, sym("str-rw")) or al_equal(__xar_k, sym("str-rh")) or al_equal(__xar_k, sym("str-rb")) or al_equal(__xar_k, sym("str-rd")) or al_equal(__xar_k, sym("str-rs")) or al_equal(__xar_k, sym("str-rq")) or al_equal(__xar_k, sym("stlr-x")) or al_equal(__xar_k, sym("stlr-w")) or al_equal(__xar_k, sym("stlr-h")) or al_equal(__xar_k, sym("stlr-b")) else None))(op)) and
-                al_num_eq(nth(2, ins), 29)) or
-            (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("stp-d-off")) or al_equal(__xar_k, sym("stp-q-off")) or al_equal(__xar_k, sym("stp-pre")) or al_equal(__xar_k, sym("ldp-post")) else None))(op)) and
-                al_num_eq(nth(3, ins), 29)) or
+        elif ((al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("stur-x")) or al_equal(__xar_k, sym("str-x")) or al_equal(__xar_k, sym("stur-w")) or al_equal(__xar_k, sym("str-w")) or al_equal(__xar_k, sym("stur-h")) or al_equal(__xar_k, sym("str-h")) or al_equal(__xar_k, sym("stur-b")) or al_equal(__xar_k, sym("str-b")) or al_equal(__xar_k, sym("stur-d")) or al_equal(__xar_k, sym("str-d")) or al_equal(__xar_k, sym("stur-s")) or al_equal(__xar_k, sym("str-s")) or al_equal(__xar_k, sym("stur-q")) or al_equal(__xar_k, sym("str-q")) or al_equal(__xar_k, sym("str-rx")) or al_equal(__xar_k, sym("str-rw")) or al_equal(__xar_k, sym("str-rh")) or al_equal(__xar_k, sym("str-rb")) or al_equal(__xar_k, sym("str-rd")) or al_equal(__xar_k, sym("str-rs")) or al_equal(__xar_k, sym("str-rq")) or al_equal(__xar_k, sym("stlr-x")) or al_equal(__xar_k, sym("stlr-w")) or al_equal(__xar_k, sym("stlr-h")) or al_equal(__xar_k, sym("stlr-b")) else None))(op)) and
+                (al_num_eq(nth(2, ins), 29) or al_num_eq(nth(2, ins), 31))) or
+            (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("stp-off")) or al_equal(__xar_k, sym("stp-d-off")) or al_equal(__xar_k, sym("stp-q-off")) or al_equal(__xar_k, sym("stp-pre")) or al_equal(__xar_k, sym("ldp-post")) else None))(op)) and
+                (al_num_eq(nth(3, ins), 29) or al_num_eq(nth(3, ins), 31))) or
             al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("stlxr-x")) or al_equal(__xar_k, sym("stlxr-w")) or al_equal(__xar_k, sym("stlxr-h")) or al_equal(__xar_k, sym("stlxr-b")) or al_equal(__xar_k, sym("casal-x")) or al_equal(__xar_k, sym("casal-w")) or al_equal(__xar_k, sym("casal-h")) or al_equal(__xar_k, sym("casal-b")) or al_equal(__xar_k, sym("ldaddal-x")) or al_equal(__xar_k, sym("ldaddal-w")) or al_equal(__xar_k, sym("ldaddal-h")) or al_equal(__xar_k, sym("ldaddal-b")) or al_equal(__xar_k, sym("swpal-x")) or al_equal(__xar_k, sym("swpal-w")) or al_equal(__xar_k, sym("swpal-h")) or al_equal(__xar_k, sym("swpal-b")) or al_equal(__xar_k, sym("ldsetal-x")) or al_equal(__xar_k, sym("ldsetal-w")) or al_equal(__xar_k, sym("ldclral-x")) or al_equal(__xar_k, sym("ldclral-w")) or al_equal(__xar_k, sym("adr-str-x")) else None))(op))):
             return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, {}, cons(ins, acc), chg)
         else:
