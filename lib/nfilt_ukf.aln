@@ -201,10 +201,37 @@
              (up (f64+ (f64-vec-ref a ji) (f64-vec-ref b ji)))
              (v (if (f64= lo up) lo (f64+ (f64* 0.5 lo) (f64* 0.5 up)))))
         (add-sym-self-row! (f64-vec-set (f64-vec-set a ij v) ji v) b n ri i (fx+ j 1) (fx+ ji n)))))
-  ;; Fused in-place a <- sym(a + b) for square n x n matrices (zero intermediate allocation, zero imul).
+  ;; Expands straight-line in-place sym(a + b) for fixed small square dimension n (zero loop calls, zero imul).
+  (defmacro add-sym-fixed-body (a b n)
+    (let ((gen (lambda (self i j cur acc)
+                 (cond
+                   ((fx>= i n) `(let* ,(reverse acc) ,cur))
+                   ((fx> j i) (self self (fx+ i 1) 0 cur acc))
+                   ((fx= i j)
+                    (let* ((d (fx+ (fx* i n) i)) (nx (sym (cat "s#" (str d)))))
+                      (self self i (fx+ j 1) nx
+                        (cons (list (list nx '!f64-vec)
+                                `(f64-vec-set ,cur ,d (f64+ (f64-vec-ref ,cur ,d) (f64-vec-ref ,b ,d)))) acc))))
+                   (t
+                    (let* ((ij (fx+ (fx* i n) j)) (ji (fx+ (fx* j n) i)) (nx (sym (cat "s#" (str ij)))))
+                      (self self i (fx+ j 1) nx
+                        (cons (list (list nx '!f64-vec)
+                                `(let* ((lo# (f64+ (f64-vec-ref ,cur ,ij) (f64-vec-ref ,b ,ij)))
+                                        (up# (f64+ (f64-vec-ref ,cur ,ji) (f64-vec-ref ,b ,ji)))
+                                        (v# (if (f64= lo# up#) lo# (f64+ (f64* 0.5 lo#) (f64* 0.5 up#)))))
+                                   (f64-vec-set (f64-vec-set ,cur ,ij v#) ,ji v#))) acc))))))))
+      (gen gen 0 0 a nil)))
+  ;; Straight-line in-place sym(a + b) for 5x5 matrices (zero loop/call overhead).
+  (def- add-sym-self-5! ((a !f64-vec) (b &f64-vec)) -> !f64-vec (add-sym-fixed-body a b 5))
+  ;; Straight-line in-place sym(a + b) for 6x6 matrices (zero loop/call overhead).
+  (def- add-sym-self-6! ((a !f64-vec) (b &f64-vec)) -> !f64-vec (add-sym-fixed-body a b 6))
+  ;; Fused in-place a <- sym(a + b) for square n x n matrices, dispatching straight-line kernels for n == 5, 6.
   (def- add-sym-self! ((a !f64-vec) (b &f64-vec) (n i64) (i i64) (ri i64)) -> !f64-vec
-    (if (fx>= i n) a
-      (add-sym-self! (add-sym-self-row! a b n ri i 0 i) b n (fx+ i 1) (fx+ ri n))))
+    (cond
+      ((and (fx= i 0) (fx= n 5)) (add-sym-self-5! a b))
+      ((and (fx= i 0) (fx= n 6)) (add-sym-self-6! a b))
+      ((fx>= i n) a)
+      (t (add-sym-self! (add-sym-self-row! a b n ri i 0 i) b n (fx+ i 1) (fx+ ri n)))))
   ;; Inner row sweep for add-sym-in! using additive ji (zero imul per element).
   (def- add-sym-in-row! ((out !f64-vec) (a f64-vec) (b f64-vec) (n i64) (ri i64) (i i64) (j i64) (ji i64)) -> !f64-vec
     (if (fx>= j i)
@@ -975,12 +1002,12 @@
     (if (fx>= c p) out
       (let ((neg (f64< (f64-vec-ref a (fx+ cp c)) 0.0)))
         (qr-lower! a p (fx+ c 1) (fx+ cp p) (qr-lower-col! a p c cp c neg out)))))
-  ;; Applies one elliptic (+) or hyperbolic (-) rotation down the current Cholesky column, mutating l and x in place.
-  (def- rank-tail! ((l !f64-vec) (x !f64-vec) (n i64) (j i64) (i i64) (c f64) (s f64) (sgn f64)) -> !f64-vec
+  ;; Applies one elliptic (+) or hyperbolic (-) rotation down column j with additive k0 += n (zero imul in loop).
+  (def- rank-tail! ((l !f64-vec) (x !f64-vec) (n i64) (j i64) (i i64) (k0 i64) (c f64) (s f64) (sgn f64)) -> !f64-vec
     (if (fx= i n) (rank-pivots! l x n (fx+ j 1) sgn)
-      (let* ((k0 (ix n i j)) (old (f64-vec-ref l k0)) (v (f64-vec-ref x i))
+      (let* ((old (f64-vec-ref l k0)) (v (f64-vec-ref x i))
              (l1 (f64+ (f64* c old) (f64* (f64* sgn s) v))) (x1 (f64- (f64* c v) (f64* s old))))
-        (rank-tail! (f64-vec-set l k0 l1) (f64-vec-set x i x1) n j (fx+ i 1) c s sgn))))
+        (rank-tail! (f64-vec-set l k0 l1) (f64-vec-set x i x1) n j (fx+ i 1) (fx+ k0 n) c s sgn))))
   ;; Copies an immutable packed value back into affine scratch when starting a rotation sweep.
   (def- own-copy! ((a f64-vec)) -> !f64-vec (copy! (f64-vec-make (len a) 0.0) a 0 0 (len a)))
   ;; Tests |x| < d before a hyperbolic rotation; uses fast single-sqrt path on normal scales (< 1e150) with safe fallback.
@@ -1009,9 +1036,9 @@
                  ((fx= (fx+ j 1) n) (f64-vec-set l k0 r0))
                  ((and (f64> r0 1.0e-300) (f64< r0 1.0e300))
                   (let ((inv-r (f64/ 1.0 r0)))
-                    (rank-tail! (f64-vec-set l k0 r0) x n j (fx+ j 1) (f64* d inv-r) (f64* a inv-r) sgn)))
+                    (rank-tail! (f64-vec-set l k0 r0) x n j (fx+ j 1) (fx+ k0 n) (f64* d inv-r) (f64* a inv-r) sgn)))
                  (t
-                  (rank-tail! (f64-vec-set l k0 r0) x n j (fx+ j 1) (f64/ d r0) (f64/ a r0) sgn)))
+                  (rank-tail! (f64-vec-set l k0 r0) x n j (fx+ j 1) (fx+ k0 n) (f64/ d r0) (f64/ a r0) sgn)))
                (f64-vec-make 0 0.0))))))))
   ;; Writes scaled central residual d[0..p-1] * sc into unique scratch out (eliminates row + scale + own-copy allocs).
   (def- scale-head! ((d f64-vec) (sc f64) (i i64) (p i64) (out !f64-vec)) -> !f64-vec

@@ -60,9 +60,11 @@
     (if (sh/exec-p tool) tool "")
     (let ((p (sh/which tool))) (if (stringp p) p ""))))
 
-;; Capture the first version line of a tool without leaking host paths.
+;; Capture the first version line of a tool without leaking host paths or build suffixes.
 (def- version-line ((bin str) (args (list str))) -> str !exec
-  (car (s/split-char (checked (cons bin args) "version probe") 10)))
+  (let* ((ln (car (s/split-char (checked (cons bin args) "version probe") 10)))
+         (i (string-find ln "+" 0)))
+    (if (fx>= i 0) (sub ln 0 i) ln)))
 
 ;; Build one compiled comparator arm (C -O3, Rust -O, or Go stdlib).
 (def- compiled-arm ((name str) (tool str) (works (list str)) (src str) (dir str)) -> Arm (!fs-ro !exec)
@@ -97,8 +99,8 @@
                (list "regex-scan" "regex-cap" "regex-redos" "csv" "datetime") (cat src "/baseline.c") dir)
              (compiled-arm "rust" "rustc" (list "regex-scan" "regex-cap" "regex-redos" "csv" "datetime") (cat src "/baseline.rs") dir)
              (compiled-arm "go" "go" ws (cat src "/baseline.go") dir)
-             (interp-arm "node" "/usr/bin/node" ws (cat src "/baseline.js"))
-             (interp-arm "python" "/usr/bin/python3" ws (cat src "/baseline.py")))))
+             (interp-arm "node" (sh/getenv-or "ALIEN_NODE_BIN" "/usr/bin/node") ws (cat src "/baseline.js"))
+             (interp-arm "python" (sh/getenv-or "ALIEN_PYTHON_BIN" "/usr/bin/python3") ws (cat src "/baseline.py")))))
     (cond
       ((equal against "") (cons main others))
       ((sh/exec-p against) (cons (make-arm "alien-before" (list (sh/abs-path against)) ws "" "before -O2" t) (cons main others)))

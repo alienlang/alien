@@ -2,79 +2,79 @@
   "arms": [
     {
       "arm": "alien",
-      "cpu_us_median": 567038,
-      "entries_per_sec": 536009,
-      "kernel_ns_best": 185816900,
-      "kernel_ns_median": 186563831,
+      "cpu_us_median": 623473,
+      "entries_per_sec": 491065,
+      "kernel_ns_best": 203009635,
+      "kernel_ns_median": 203638743,
       "max_rss_kib_median": 100832,
       "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
       "runs": 5,
       "version": "-O2",
-      "wall_ns_median": 572401384
+      "wall_ns_median": 630042020
     },
     {
       "arm": "c",
-      "cpu_us_median": 261727,
-      "entries_per_sec": 1139135,
-      "kernel_ns_best": 87478102,
-      "kernel_ns_median": 87785896,
+      "cpu_us_median": 279057,
+      "entries_per_sec": 1069961,
+      "kernel_ns_best": 91240235,
+      "kernel_ns_median": 93461347,
       "max_rss_kib_median": 12464,
       "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
       "runs": 5,
       "version": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
-      "wall_ns_median": 264260919
+      "wall_ns_median": 281952445
     },
     {
       "arm": "rust",
-      "cpu_us_median": 323229,
-      "entries_per_sec": 961995,
-      "kernel_ns_best": 103642810,
-      "kernel_ns_median": 103950593,
-      "max_rss_kib_median": 24156,
+      "cpu_us_median": 366136,
+      "entries_per_sec": 839570,
+      "kernel_ns_best": 118127481,
+      "kernel_ns_median": 119108469,
+      "max_rss_kib_median": 24148,
       "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
       "runs": 5,
       "version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
-      "wall_ns_median": 325903134
+      "wall_ns_median": 369340121
     },
     {
       "arm": "go",
-      "cpu_us_median": 251445,
-      "entries_per_sec": 1211820,
-      "kernel_ns_best": 82263380,
-      "kernel_ns_median": 82520490,
-      "max_rss_kib_median": 45864,
+      "cpu_us_median": 286061,
+      "entries_per_sec": 1097498,
+      "kernel_ns_best": 89652741,
+      "kernel_ns_median": 91116316,
+      "max_rss_kib_median": 38652,
       "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
       "runs": 5,
       "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-      "wall_ns_median": 254234019
+      "wall_ns_median": 290225003
     },
     {
       "arm": "node",
-      "cpu_us_median": 1741465,
-      "entries_per_sec": 190400,
-      "kernel_ns_best": 511623965,
-      "kernel_ns_median": 525209077,
-      "max_rss_kib_median": 300512,
+      "cpu_us_median": 1985517,
+      "entries_per_sec": 168519,
+      "kernel_ns_best": 583447826,
+      "kernel_ns_median": 593402471,
+      "max_rss_kib_median": 300348,
       "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
       "runs": 5,
       "version": "v24.19.0",
-      "wall_ns_median": 1755255120
+      "wall_ns_median": 2004717676
     },
     {
       "arm": "python",
-      "cpu_us_median": 1924640,
-      "entries_per_sec": 52018,
-      "kernel_ns_best": 1881040031,
-      "kernel_ns_median": 1922395349,
-      "max_rss_kib_median": 66552,
+      "cpu_us_median": 1538984,
+      "entries_per_sec": 65238,
+      "kernel_ns_best": 1520266208,
+      "kernel_ns_median": 1532837599,
+      "max_rss_kib_median": 70660,
       "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
       "runs": 5,
-      "version": "Python 3.9.25",
-      "wall_ns_median": 1938776005
+      "version": "Python 3.14.10",
+      "wall_ns_median": 1553713684
     }
   ],
   "cpu": "AMD EPYC-Genoa Processor",
-  "cpu_pin": "72",
+  "cpu_pin": "0",
   "entries": 100000,
   "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
   "reps": 3,
@@ -82,16 +82,7 @@
   "schema": 1,
   "skips": [],
   "timing_method": "wait4 + in-process best kernel",
-  "uptime_end": "23:30:50 up 2 days, 12:23,  0 users,  load average: 18.43, 20.35, 20.78",
-  "uptime_start": "23:30:21 up 2 days, 12:23,  0 users,  load average: 18.40, 20.55, 20.86",
-  "workload": "3-node-raft-commit-100k",
-  "tool_versions": {
-    "alien": "-O2 --strict-types",
-    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
-    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
-    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
-    "node": "v24.19.0",
-    "python": "Python 3.14.10"
-  },
-  "c_asan_ubsan_lsan": "pass"
+  "uptime_end": "01:45:22 up 2 days, 14:38,  0 users,  load average: 18.21, 18.92, 15.76",
+  "uptime_start": "01:44:53 up 2 days, 14:38,  0 users,  load average: 20.69, 19.39, 15.80",
+  "workload": "3-node-raft-commit-100k"
 }
