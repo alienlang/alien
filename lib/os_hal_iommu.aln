@@ -1361,15 +1361,23 @@
                           (list (ht/Fence (ht/FENCE-WRITE))))))
                (res/Ok (cons pl hres)))))))))
 
-  ;; Remove exact mapping (iova, len) from es, returning (removed-p . rest).
-  (def- drop-mapping ((es (list IommuMapEntry)) (iova i64) (len i64)) -> (pair bool (list IommuMapEntry))
+  ;; Prepend reversed prefix rev onto tail in O(1) stack.
+  (def- rev-onto-maps ((rev (list IommuMapEntry)) (tail (list IommuMapEntry))) -> (list IommuMapEntry)
+    (if (null rev) tail (rev-onto-maps (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive loop behind drop-mapping (O(1) stack).
+  (def- drop-mapping-loop ((es (list IommuMapEntry)) (iova i64) (len i64)
+                           (rev (list IommuMapEntry))) -> (pair bool (list IommuMapEntry))
     (if (null es)
-      (cons nil nil)
+      (cons nil (reverse rev))
       (let ((e (car es)))
         (if (and (fx= (iommumapentry-iova e) iova) (fx= (iommumapentry-len e) len))
-          (cons t (cdr es))
-          (let ((r (drop-mapping (cdr es) iova len)))
-            (cons (car r) (cons e (cdr r))))))))
+          (cons t (rev-onto-maps rev (cdr es)))
+          (drop-mapping-loop (cdr es) iova len (cons e rev))))))
+
+  ;; Remove exact mapping (iova, len) from es, returning (removed-p . rest).
+  (def- drop-mapping ((es (list IommuMapEntry)) (iova i64) (len i64)) -> (pair bool (list IommuMapEntry))
+    (drop-mapping-loop es iova len nil))
 
   ;; True iff any DevInstalled IOVA in ds overlaps [iova, iova + len) (specifically contained in it).
   (def- iova-matches-any-p ((ds (list hc/DevInstalled)) (iova i64) (len i64)) -> bool
