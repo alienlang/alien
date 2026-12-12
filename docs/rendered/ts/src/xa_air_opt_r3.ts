@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 203 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -805,12 +805,62 @@ function xaAirR3sdUblks(blocks: readonly unknown[], b: bigint, nb: bigint, idom:
   }
 }
 
+/** Mark every SSA var referenced in a pinned op's operands or `imm-fact` payload as un-sinkable (`-1`). */
+// local
+function xaAirR3sdPinFact(stk: unknown, um: unknown): unknown {
+  if ((stk === null)) {
+    return um;
+  } else {
+    const x = head(stk);
+    const tl = tail(stk);
+    if (pairp(x)) {
+      return xaAirR3sdPinFact(cons(head(x), cons(tail(x), tl)), um);
+    } else if (stringp(x)) {
+      return xaAirR3sdPinFact(tl, mapPut(um, x, -1n));
+    } else if (symbolp(x)) {
+      return xaAirR3sdPinFact(tl, mapPut(um, al_str(x), -1n));
+    } else {
+      return xaAirR3sdPinFact(tl, um);
+    }
+  }
+}
+
+/** Mark all operands of a pinned instruction (`h.refine`) as un-sinkable (`-1`) so defs never sink past it. */
+// local
+function xaAirR3sdPinOps(ops: unknown, um: unknown): unknown {
+  if ((ops === null)) {
+    return um;
+  } else {
+    const o = head(ops);
+    const tg = xaAirVOpTag(o);
+    if (al_eq(tg, sym("var"))) {
+      return xaAirR3sdPinOps(tail(ops), mapPut(um, xaAirVOpArg1(o), -1n));
+    } else if (al_eq(tg, sym("imm-fact"))) {
+      return xaAirR3sdPinOps(tail(ops), xaAirR3sdPinFact([xaAirVOpArg1(o)], um));
+    } else {
+      return xaAirR3sdPinOps(tail(ops), um);
+    }
+  }
+}
+
 // local
 function xaAirR3sdUinsts(iv: readonly unknown[], i: bigint, n: bigint, b: bigint, idom: unknown, um: unknown): unknown {
   if ((i >= n)) {
     return um;
   } else {
-    return xaAirR3sdUinsts(iv, al_wrap((i + 1n)), n, b, idom, xaAirR3sdMarkOps(xaAirInstArgs(al_vec_ref(iv, i)), b, idom, um));
+    const ins = al_vec_ref(iv, i);
+    const op = al_str(xaAirInstOp(ins));
+    const info = xaAirOpInfo(op);
+    const pinned = (
+      al_equal(op, "h.refine") ||
+      (al_bool((!(info === null))) && al_bool((!((nth(5n, info) & 4n) === 0n))))
+    );
+    const u1 = (
+      al_truthy(pinned)
+        ? xaAirR3sdPinOps(xaAirInstArgs(ins), um)
+        : xaAirR3sdMarkOps(xaAirInstArgs(ins), b, idom, um)
+    );
+    return xaAirR3sdUinsts(iv, al_wrap((i + 1n)), n, b, idom, u1);
   }
 }
 
@@ -910,6 +960,21 @@ function xaAirR3sdPass(rpo: unknown, blocks: readonly unknown[], idom: unknown, 
       const r = xaAirR3sdScanBlk(iv, 0n, al_len(iv), b, blocks, idom, instTgts, um, frefs, null, movedM);
       const bchg = al_bool((!(al_len(head(r)) === al_len(iv))));
       return xaAirR3sdPass(tail(rpo), blocks, idom, instTgts, um, frefs, (al_truthy(bchg) ? mapPut(stripM, b, head(r)) : stripM), tail(r), (al_truthy(chg) ? chg : bchg));
+    }
+  }
+}
+
+/** True when no block in `blocks[b..nb)` contains an arena/catch region op (prevents sinking across `h.arena.exit`). */
+// local
+function xaAirR3sdNoRegBlks(blocks: readonly unknown[], b: bigint, nb: bigint): unknown {
+  if ((b >= nb)) {
+    return true;
+  } else {
+    const iv = xaAirBlkInsts(al_vec_ref(blocks, b));
+    if (al_truthy(xaAirR2rlNoRegP(iv, 0n, al_len(iv)))) {
+      return xaAirR3sdNoRegBlks(blocks, al_wrap((b + 1n)), nb);
+    } else {
+      return null;
     }
   }
 }
@@ -1452,7 +1517,11 @@ function xaAirOptR2PostModLoop(fns: unknown, acc: unknown): unknown {
 
 export function xaAirOptR3SinkDomFn(fn: unknown): unknown {
   if (((!al_truthy(xaAirOptLoopEnabledP(fn))) ||
-    al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "ffi-export")))) {
+    al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "ffi-export")) ||
+    al_truthy((() => {
+      const blks = xaAirFnBlocks(fn);
+      return al_bool((!(al_truthy(xaAirR3sdNoRegBlks(blks, 0n, al_len(blks))))));
+    })()))) {
     return fn;
   } else {
     return xaAirR3sdRounds(fn, 3n);
@@ -5558,7 +5627,8 @@ function xaAirR3wgB0Ult(iv: readonly unknown[], i: bigint, n: bigint, b0: bigint
             ? true
             : ((lp === null) ? true : ((!(head(lp) === b0)) ? xaAirR1DomP(head(lp), b0, idom, nb) : null))
         );
-        return [((al_truthy(bDom) && al_truthy(lDom)) ? 0n : i), base, lim, lk];
+        const pfx = xaAirOptLicmSinkPfx(iv, 0n, n);
+        return [((al_truthy(bDom) && al_truthy(lDom)) ? pfx : i), base, lim, lk];
       } else {
         return xaAirR3wgB0Ult(iv, al_wrap((i + 1n)), n, b0, dposM, idom, nb, defM, lenM);
       }

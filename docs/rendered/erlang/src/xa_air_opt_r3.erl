@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 200 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 203 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_r3_unbox_cbound_iv_fn/1, xa_air_opt_r3_order_latch_fn/1, xa_air_r3_ptw_twins_map/1, xa_air_r3ip_pwf_name_p/1, xa_air_opt_r3_inl_pwf_fns/1, xa_air_opt_r2_post_fn/1, xa_air_opt_r2_post_mod/1, xa_air_opt_r3_sink_dom_fn/1, xa_air_opt_r3_split_dom_ule_fn/1, xa_air_opt_r3_prop_len_ret_fns/1, xa_air_opt_r3_dead_storex_fn/1, xa_air_opt_r3_fold_i32_cmp_fn/1, xa_air_opt_r3_pred_st_fwd_fn/1, xa_air_opt_r3_dom_sar3_fn/1, xa_air_opt_r3_wrap_cse_fn/1, xa_air_r2v_f64_lim_scan/3, xa_air_r2v_build_ld_maps/7, xa_air_opt_r3_fix_i32_param_fn/1, xa_air_r1_shl_imm_add_p/3, xa_air_opt_r3_ipa_i32_pwf_fns/1, xa_air_opt_r3_win_guard_fn/1]).
 
@@ -973,20 +973,59 @@ xa_air_r3sd_ublks(Blocks, B, Nb, Idom, Um) ->
             xa_air_r3sd_ublks(Blocks, al_wrap((B + 1)), Nb, Idom, U2)
     end.
 
+%% Mark every SSA var referenced in a pinned op's operands or `imm-fact` payload as un-sinkable (`-1`).
+% local
+xa_air_r3sd_pin_fact(Stk, Um) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Um;
+        false ->
+            X = al_car(Stk),
+            Tl = al_cdr(Stk),
+            case (is_list(X) andalso X =/= []) of
+                true -> xa_air_r3sd_pin_fact([al_car(X) | al_cons(al_cdr(X), Tl)], Um);
+                false -> case is_list(X) of
+                    true -> xa_air_r3sd_pin_fact(Tl, al_put(Um, X, -1));
+                    false -> case is_atom(X) of
+                        true -> xa_air_r3sd_pin_fact(Tl, al_put(Um, al_str(X), -1));
+                        false -> xa_air_r3sd_pin_fact(Tl, Um)
+                    end
+                end
+            end
+    end.
+
+%% Mark all operands of a pinned instruction (`h.refine`) as un-sinkable (`-1`) so defs never sink past it.
+% local
+xa_air_r3sd_pin_ops(Ops, Um) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Um;
+        false ->
+            O = al_car(Ops),
+            Tg = xa_air_v_op_tag(O),
+            case (Tg =:= var) of
+                true -> xa_air_r3sd_pin_ops(al_cdr(Ops), al_put(Um, xa_air_v_op_arg1(O), -1));
+                false -> case (Tg =:= 'imm-fact') of
+                    true -> xa_air_r3sd_pin_ops(al_cdr(Ops), xa_air_r3sd_pin_fact([xa_air_v_op_arg1(O)], Um));
+                    false -> xa_air_r3sd_pin_ops(al_cdr(Ops), Um)
+                end
+            end
+    end.
+
 % local
 % -spec xa_air_r3sd_uinsts(list(), integer(), integer(), integer(), any(), any()) -> any().
 xa_air_r3sd_uinsts(Iv, I, N, B, Idom, Um) ->
     case (I >= N) of
         true -> Um;
         false ->
-            xa_air_r3sd_uinsts(
-                Iv,
-                al_wrap((I + 1)),
-                N,
-                B,
-                Idom,
-                xa_air_r3sd_mark_ops(xa_air_inst_args(al_at(Iv, I)), B, Idom, Um)
-            )
+            Ins = al_at(Iv, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Info = xa_air_op_info(Op),
+            Pinned = ((Op =:= "h.refine") orelse
+                ((not (Info =:= nil orelse Info =:= [])) andalso (not ((al_nth(5, Info) band 4) =:= 0)))),
+            U1 = case al_truthy(Pinned) of
+                true -> xa_air_r3sd_pin_ops(xa_air_inst_args(Ins), Um);
+                false -> xa_air_r3sd_mark_ops(xa_air_inst_args(Ins), B, Idom, Um)
+            end,
+            xa_air_r3sd_uinsts(Iv, al_wrap((I + 1)), N, B, Idom, U1)
     end.
 
 % local
@@ -1133,6 +1172,20 @@ xa_air_r3sd_pass(Rpo, Blocks, Idom, InstTgts, Um, Frefs, StripM, MovedM, Chg) ->
                         al_cdr(R),
                         case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Bchg end
                     )
+            end
+    end.
+
+%% True when no block in `blocks[b..nb)` contains an arena/catch region op (prevents sinking across `h.arena.exit`).
+% local
+% -spec xa_air_r3sd_no_reg_blks(list(), integer(), integer()) -> any().
+xa_air_r3sd_no_reg_blks(Blocks, B, Nb) ->
+    case (B >= Nb) of
+        true -> true;
+        false ->
+            Iv = xa_air_blk_insts(al_at(Blocks, B)),
+            case al_truthy(xa_air_r2rl_no_reg_p(Iv, 0, al_len(Iv))) of
+                true -> xa_air_r3sd_no_reg_blks(Blocks, al_wrap((B + 1)), Nb);
+                false -> nil
             end
     end.
 
@@ -1729,7 +1782,11 @@ xa_air_opt_r2_post_mod_loop(Fns, Acc) ->
 
 xa_air_opt_r3_sink_dom_fn(Fn) ->
     case ((not al_truthy(xa_air_opt_loop_enabled_p(Fn))) orelse
-        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "ffi-export"))) of
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "ffi-export")) orelse
+        al_truthy(begin
+            Blks = xa_air_fn_blocks(Fn),
+            (not al_truthy(xa_air_r3sd_no_reg_blks(Blks, 0, al_len(Blks))))
+        end)) of
         true -> Fn;
         false -> xa_air_r3sd_rounds(Fn, 3)
     end.
@@ -6507,9 +6564,10 @@ xa_air_r3wg_b0_ult(Iv, I, N, B0, DposM, Idom, Nb, DefM, LenM) ->
                                             end
                                     end
                             end,
+                            Pfx = xa_air_opt_licm_sink_pfx(Iv, 0, N),
                             [
                                 case (al_truthy(BDom) andalso al_truthy(LDom)) of
-                                    true -> 0;
+                                    true -> Pfx;
                                     false -> I
                                 end,
                                 Base,

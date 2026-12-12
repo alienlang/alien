@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 203 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -346,6 +346,12 @@ template <typename T> inline bool al_is_pair(const T& x) {
   if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }
   else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_sym(const T& x) {
+  if constexpr (requires { x.is_sym(); }) return x.is_sym();
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_is_str(const T& x) {
@@ -1682,19 +1688,59 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Mark every SSA var referenced in a pinned op's operands or `imm-fact` payload as un-sinkable (`-1`).
+// local
+[[nodiscard]] AlVal xa_air_r3sd_pin_fact(auto stk, auto um) {
+  if (al_is_null(stk)) {
+    return um;
+  } else {
+    const auto x = al_head(stk);
+    const auto tl = al_tail(stk);
+    if (al_is_pair(x)) {
+      return xa_air_r3sd_pin_fact(al_cons(al_head(x), al_cons(al_tail(x), tl)), um);
+    } else if (al_is_str(x)) {
+      return xa_air_r3sd_pin_fact(tl, al_put(um, x, int64_t{-1}));
+    } else if (al_is_sym(x)) {
+      return xa_air_r3sd_pin_fact(tl, al_put(um, al_str(x), int64_t{-1}));
+    } else {
+      return xa_air_r3sd_pin_fact(tl, um);
+    }
+  }
+}
+
+/// Mark all operands of a pinned instruction (`h.refine`) as un-sinkable (`-1`) so defs never sink past it.
+// local
+[[nodiscard]] AlVal xa_air_r3sd_pin_ops(auto ops, auto um) {
+  if (al_is_null(ops)) {
+    return um;
+  } else {
+    const auto o = al_head(ops);
+    const auto tg = xa_air_v_op_tag(o);
+    if (al_eq(tg, al_sym("var"))) {
+      return xa_air_r3sd_pin_ops(al_tail(ops), al_put(um, xa_air_v_op_arg1(o), int64_t{-1}));
+    } else if (al_eq(tg, al_sym("imm-fact"))) {
+      return xa_air_r3sd_pin_ops(
+        al_tail(ops),
+        xa_air_r3sd_pin_fact(al_list(xa_air_v_op_arg1(o)), um)
+      );
+    } else {
+      return xa_air_r3sd_pin_ops(al_tail(ops), um);
+    }
+  }
+}
+
 // local
 [[nodiscard]] AlVal xa_air_r3sd_uinsts(std::vector<AlVal> iv, int64_t i, int64_t n, int64_t b, auto idom, auto um) {
   if (i >= n) {
     return um;
   } else {
-    return xa_air_r3sd_uinsts(
-      iv,
-      al_fx_add(i, int64_t{1}),
-      n,
-      b,
-      idom,
-      xa_air_r3sd_mark_ops(xa_air_inst_args(al_vec_ref(iv, i)), b, idom, um)
-    );
+    const auto ins = al_vec_ref(iv, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    const auto info = xa_air_op_info(op);
+    const auto pinned = (al_equal(op, "h.refine") ||
+      ((!al_is_null(info)) && (!((al_nth(int64_t{5}, info) & int64_t{4}) == int64_t{0}))));
+    const auto u1 = al_if(al_truthy(pinned), [&]() { return xa_air_r3sd_pin_ops(xa_air_inst_args(ins), um); }, [&]() { return xa_air_r3sd_mark_ops(xa_air_inst_args(ins), b, idom, um); });
+    return xa_air_r3sd_uinsts(iv, al_fx_add(i, int64_t{1}), n, b, idom, u1);
   }
 }
 
@@ -1860,6 +1906,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_tail(r),
         al_or(chg, [&]() -> AlVal { return bchg; })
       );
+    }
+  }
+}
+
+/// True when no block in `blocks[b..nb)` contains an arena/catch region op (prevents sinking across `h.arena.exit`).
+// local
+[[nodiscard]] AlVal xa_air_r3sd_no_reg_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb) {
+  if (b >= nb) {
+    return true;
+  } else {
+    const auto iv = xa_air_blk_insts(al_vec_ref(blocks, b));
+    if (al_truthy(xa_air_r2rl_no_reg_p(iv, int64_t{0}, al_len(iv)))) {
+      return xa_air_r3sd_no_reg_blks(blocks, al_fx_add(b, int64_t{1}), nb);
+    } else {
+      return nullptr;
     }
   }
 }
@@ -2496,7 +2557,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 [[nodiscard]] AlVal xa_air_opt_r3_sink_dom_fn(auto fn) {
   if ((!al_truthy(xa_air_opt_loop_enabled_p(fn))) ||
-    al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "ffi-export"))) {
+    al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "ffi-export")) ||
+    al_truthy([&]() -> AlVal {
+      const auto blks = xa_air_fn_blocks(fn);
+      return (!(al_truthy(xa_air_r3sd_no_reg_blks(blks, int64_t{0}, al_len(blks)))));
+    }())) {
     return fn;
   } else {
     return xa_air_r3sd_rounds(fn, int64_t{3});
@@ -7767,7 +7832,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             );
           }
         );
-        return al_list(((al_truthy(b_dom) && al_truthy(l_dom)) ? int64_t{0} : i), base, lim, lk);
+        const auto pfx = xa_air_opt_licm_sink_pfx(iv, int64_t{0}, n);
+        return al_list(
+          al_if((al_truthy(b_dom) && al_truthy(l_dom)), [&]() { return pfx; }, [&]() { return i; }),
+          base,
+          lim,
+          lk
+        );
       } else {
         return xa_air_r3wg_b0_ult(iv, al_fx_add(i, int64_t{1}), n, b0, dpos_m, idom, nb, def_m, len_m);
       }

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 203 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -803,12 +803,59 @@ fn xa_air_r3sd_ublks(blocks: Vec<Val>, b: i64, nb: i64, idom: Val, um: Val) -> V
     }
 }
 
+/// Mark every SSA var referenced in a pinned op's operands or `imm-fact` payload as un-sinkable (`-1`).
+// local
+fn xa_air_r3sd_pin_fact(stk: Val, um: Val) -> Val {
+    if stk.is_none() {
+        um
+    } else {
+        let x = head(stk);
+        let tl = tail(stk);
+        if pairp(x) {
+            xa_air_r3sd_pin_fact(cons(head(x), cons(tail(x), tl)), um)
+        } else if stringp(x) {
+            xa_air_r3sd_pin_fact(tl, map_put(um, x, -1))
+        } else if symbolp(x) {
+            xa_air_r3sd_pin_fact(tl, map_put(um, x.to_string(), -1))
+        } else {
+            xa_air_r3sd_pin_fact(tl, um)
+        }
+    }
+}
+
+/// Mark all operands of a pinned instruction (`h.refine`) as un-sinkable (`-1`) so defs never sink past it.
+// local
+fn xa_air_r3sd_pin_ops(ops: Val, um: Val) -> Val {
+    if ops.is_none() {
+        um
+    } else {
+        let o = head(ops);
+        let tg = xa_air_v_op_tag(o);
+        if al_eq(tg, sym("var")) {
+            xa_air_r3sd_pin_ops(tail(ops), map_put(um, xa_air_v_op_arg1(o), -1))
+        } else if al_eq(tg, sym("imm-fact")) {
+            xa_air_r3sd_pin_ops(tail(ops), xa_air_r3sd_pin_fact(vec![xa_air_v_op_arg1(o)], um))
+        } else {
+            xa_air_r3sd_pin_ops(tail(ops), um)
+        }
+    }
+}
+
 // local
 fn xa_air_r3sd_uinsts(iv: Vec<Val>, i: i64, n: i64, b: i64, idom: Val, um: Val) -> Val {
     if (i >= n) {
         um
     } else {
-        xa_air_r3sd_uinsts(iv, al_wrap((i + 1)), n, b, idom, xa_air_r3sd_mark_ops(xa_air_inst_args(al_vec_ref(iv, i)), b, idom, um))
+        let ins = al_vec_ref(iv, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let info = xa_air_op_info(op);
+        let pinned = ((op == "h.refine") || ((!info.is_none()) && (!((nth(5, info) & 4) == 0))));
+        let u1 = if al_truthy(&(pinned)) {
+            xa_air_r3sd_pin_ops(xa_air_inst_args(ins), um)
+        } else {
+            xa_air_r3sd_mark_ops(xa_air_inst_args(ins), b, idom, um)
+        };
+        xa_air_r3sd_uinsts(iv, al_wrap((i + 1)), n, b, idom, u1)
     }
 }
 
@@ -909,6 +956,21 @@ fn xa_air_r3sd_pass(rpo: Val, blocks: Vec<Val>, idom: Val, inst_tgts: Val, um: V
             let r = xa_air_r3sd_scan_blk(iv, 0, iv.len(), b, blocks, idom, inst_tgts, um, frefs, None, moved_m);
             let bchg = (!(head(r).len() == iv.len()));
             xa_air_r3sd_pass(tail(rpo), blocks, idom, inst_tgts, um, frefs, (if al_truthy(&(bchg)) { map_put(strip_m, b, head(r)) } else { strip_m }), tail(r), (if al_truthy(&(chg)) { chg } else { bchg }))
+        }
+    }
+}
+
+/// True when no block in `blocks[b..nb)` contains an arena/catch region op (prevents sinking across `h.arena.exit`).
+// local
+fn xa_air_r3sd_no_reg_blks(blocks: Vec<Val>, b: i64, nb: i64) -> Val {
+    if (b >= nb) {
+        true
+    } else {
+        let iv = xa_air_blk_insts(al_vec_ref(blocks, b));
+        if al_truthy(&(xa_air_r2rl_no_reg_p(iv, 0, iv.len()))) {
+            xa_air_r3sd_no_reg_blks(blocks, al_wrap((b + 1)), nb)
+        } else {
+            None
         }
     }
 }
@@ -1481,7 +1543,11 @@ fn xa_air_opt_r2_post_mod_loop(fns: Val, acc: Val) -> Val {
 
 pub fn xa_air_opt_r3_sink_dom_fn(fn_: Val) -> Val {
     if ((!al_truthy(&(xa_air_opt_loop_enabled_p(fn_)))) ||
-        al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "ffi-export")))) {
+        al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "ffi-export"))) ||
+        al_truthy(&({
+            let blks = xa_air_fn_blocks(fn_);
+            (!(al_truthy(&(xa_air_r3sd_no_reg_blks(blks, 0, blks.len())))))
+        }))) {
         fn_
     } else {
         xa_air_r3sd_rounds(fn_, 3)
@@ -5757,7 +5823,8 @@ fn xa_air_r3wg_b0_ult(iv: Vec<Val>, i: i64, n: i64, b0: i64, dpos_m: Val, idom: 
                         (if (!(head(lp) == b0)) { xa_air_r1_dom_p(head(lp), b0, idom, nb) } else { None })
                     }
                 };
-                vec![(if (al_truthy(&(b_dom)) && al_truthy(&(l_dom))) { 0 } else { i }), base, lim, lk]
+                let pfx = xa_air_opt_licm_sink_pfx(iv, 0, n);
+                vec![(if (al_truthy(&(b_dom)) && al_truthy(&(l_dom))) { pfx } else { i }), base, lim, lk]
             } else {
                 xa_air_r3wg_b0_ult(iv, al_wrap((i + 1)), n, b0, dpos_m, idom, nb, def_m, len_m)
             }

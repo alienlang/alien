@@ -4476,6 +4476,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// --- -O2 Exact Multi-Value Producer Detector ---
 /// Returns the tail (result-producing) expression of a non-empty sequence for multi-value return analysis.
 [[nodiscard]] AlVal xa_o2_mv_last_expr(auto xs) {
   if (al_is_null(al_tail(xs))) {
@@ -4500,8 +4501,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks a
-/// `t` default.
+/// Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks `t`.
 [[nodiscard]] AlVal xa_o2_mv_push_cond(auto cls, auto curfn, auto depth, auto shad, auto stk) {
   if (al_is_null(cls)) {
     return nullptr;
@@ -4544,10 +4544,6 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Single-value return inference for undeclared callees: true when every tail
-/// leaf of the (transitively inlined) body yields exactly one value. Forms that
-/// may return several values (funcall, apply, nonlocal returns, ...) and
-/// unknown shapes fail closed.
 /// Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
 [[nodiscard]] AlVal xa_o2_single_ret_opaque_p(auto hn) {
   const auto bn = xa_bi_name(hn);
@@ -4557,8 +4553,7 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(bn, "return-val"));
 }
 
-/// Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
-/// declared arity or transitive body inspection with cycle guard.
+/// Checks whether a direct/known-fn tail call provably returns 1 value via declared arity or cycle-guarded body check.
 [[nodiscard]] AlVal xa_o2_single_ret_call_target(auto hn, auto check_arity, auto argc, auto stk, auto seen, auto tables) {
   const auto frec = xa_sb_get_val(hn, al_head(tables));
   const auto declared = xa_sb_get_val(hn, al_nth(int64_t{2}, tables));
@@ -4599,8 +4594,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
-/// body inspection with cycle guard.
+/// Checks whether a direct tail call provably returns 1 value via declared arity or transitive body inspection.
 [[nodiscard]] AlVal xa_o2_single_ret_call(auto hn, auto args, auto stk, auto seen, auto tables) {
   return xa_o2_single_ret_call_target(hn, true, xa_list_len(args), stk, seen, tables);
 }
@@ -4619,8 +4613,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Explicit-stack verifier proving every tail leaf of an undeclared callee returns exactly one value
-/// (failing closed on opaque ops).
+/// Explicit-stack verifier proving every tail leaf of an undeclared callee returns 1 value (failing closed on opaque ops).
 [[nodiscard]] AlVal xa_o2_single_ret_loop(auto stk, auto seen, auto tables) {
   if (al_is_null(stk)) {
     return true;
@@ -4816,6 +4809,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// === Post-PWF R1-D: Derived block-param elimination (`xa-air-opt-r1-dedup-phi-fn`) & loop-header fixnum unboxing (`xa-air-opt-r1-unbox-lh-fn`) ===
 /// Drop element at index `drop-i` from list `xs`.
 // local
 [[nodiscard]] AlVal xa_air_r1_drop_nth(auto xs, int64_t i, int64_t drop_i, auto acc) {
@@ -5176,6 +5170,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// --- General non-counted loop-header `val (fix)` -> `i64` raw parameter unboxer ---
 /// Check that `pnm` is ONLY used in `l.val.bits pnm` or pass-through into `hnm` at any `fix`-typed slot in `ok-slots`.
 // local
 [[nodiscard]] AlVal xa_air_r1_lh_ops_ok_p(auto as, auto pnm, auto hnm, auto ok_slots) {
@@ -5293,9 +5288,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Profitability check: true if any `b in bmap` is used in `(l.sar b 3)`, OR if at least one non-self incoming arg
-/// cancels `shl 3` (e.g. `l.fix.word (l.shl _ 3)` or `l.fix.word (l.and (l.shl _ 3) _)` or `h.const`) AND every
-/// use of `b in bmap` is a compare/sar/and (never an uncancelled hot `l.add`/`l.sub`).
+/// Profitability: true if any `b in bmap` feeds `(l.sar b 3)`, or an incoming arg cancels `shl 3` with cmp/sar/and uses only.
 // local
 [[nodiscard]] AlVal xa_air_r1_lh_arg_cancellable_p(auto arg, auto def_m) {
   if (!(al_eq(xa_air_v_op_tag(arg), al_sym("var")))) {
@@ -5569,8 +5562,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Rewrite `tas` for `hnm`; on conditional `br`, split any arm needing unboxing `ex` into a dedicated edge block
-/// so exit-only unboxing never bloats or runs inside a hot loop header.
+/// Rewrite `tas` for `hnm`, splitting conditional `br` arms that need unboxing `ex` into edge blocks off hot loop headers.
 // local
 [[nodiscard]] AlVal xa_air_r1_lh_rw_tas_g(auto tas, auto hnm, auto rmap, auto pmap, auto def_m, auto pfx, int64_t ei, auto is_br, auto vt, auto taken, auto blkidx, auto tb, int64_t nid, auto ex_acc, auto t_acc, auto eb_acc) {
   if (al_is_null(tas)) {
@@ -5985,6 +5977,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// === R1-E: LCA-dominator pure non-val-arg branch sinking (`xa-air-opt-r1-sink-br-fn`, sinks `l.shl/add/sub/and/fix.word` to use LCA) ===
 // local
 [[nodiscard]] int64_t xa_air_r1_lca2(int64_t a, int64_t b, auto idom, int64_t nb) {
   if (a == b) {
@@ -6128,8 +6121,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// True when an instruction of block `tb` (`insts[i..n)`) reads a var of `dset` and is itself a sink candidate whose result's
-/// use LCA (`lm`) lies outside `tb`: it may move out of `tb` this round, past the clone the `l.shl` rule substitutes in `tb`.
+/// True when an inst in `tb` (`insts[i..n)`) reads `dset` and is itself a sink candidate with use LCA outside `tb`.
 // local
 [[nodiscard]] AlVal xa_air_r1_sbr_user_moves_p(std::vector<AlVal> insts, int64_t i, int64_t n, int64_t tb, auto dset, auto lm, auto vt) {
   if (i >= n) {
@@ -6151,8 +6143,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
-/// non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
+/// Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks.
 // local
 [[nodiscard]] AlVal xa_air_r1_sbr_scan(std::vector<AlVal> blocks, std::vector<AlVal> insts, int64_t i, int64_t b, auto lm, auto um, auto idom, auto lh_m, auto vt, int64_t nb, auto taken, auto sink_m, auto csub_m, auto sunk_from, auto kept, auto chg) {
   if (i < int64_t{0}) {
@@ -6482,8 +6473,8 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// True when `v` is proven in `[0, 2^56)`: either directly in `len-m` (object length `< 2^56`), or saturating
-/// subtraction `(l.select c (l.sub ln rhs) (i 0))` where `c = (l.uge ln rhs)` on the exact same `ln in len-m` and `rhs`.
+/// === R1-F: Exact `l.ult`-guarded `(l.sar (l.add (l.shl x 3) (i 8*K)) 3) -> (l.add x (i K))` for `sw(x)<=61, 1<=K<=16, lim<2^56` ===
+/// True when `v` is proven in `[0, 2^56)` (directly in `len-m` or saturating `l.select (l.uge ln rhs) (l.sub ln rhs) 0`).
 // local
 [[nodiscard]] AlVal xa_air_r1_lim56_p(auto v, auto len_m, auto def_m) {
   return al_or(
@@ -6560,9 +6551,7 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// True when block `b` only uses `dn` safely: either `b` is dominated by a `true`-arm of `(br (l.ult dn lim56) T F)`
-/// (passed in `safe-m`), OR every instruction in `b` using `dn` is `(l.ult dn lim56)` or `(l.add dn len)` -> `(l.ult _ len)`,
-/// and `b`'s terminator only passes `dn` on the true-arm of `(br (l.ult dn lim56) (T ... dn ...) F)`.
+/// True when `b` only uses `dn` safely (dominated by `safe-m` or only in `l.ult dn lim56` / wrap-len check + true-arm pass).
 // local
 [[nodiscard]] AlVal xa_air_r1_ua_blk_ok_p(std::vector<AlVal> blocks, int64_t nb, std::vector<AlVal> blk, int64_t b, auto dn, auto safe_m, auto len_m, auto def_m) {
   if (al_has(safe_m, b)) {
@@ -6816,8 +6805,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Scan block `b` for `dn = (l.sar v 3)` where `v = (l.add (l.shl x 3) (i 8*K))`, `sw(x) <= 61`, `1 <= K <= 16`,
-/// and `b` ends with `(br (l.ult dn lim56) T F)`.
+/// Scan `b` for `dn = (l.sar (l.add (l.shl x 3) (i 8*K)) 3)` with `sw(x)<=61, 1<=K<=16` ending in `(br (l.ult dn lim56) T F)`.
 // local
 [[nodiscard]] AlVal xa_air_r1_ua_rw_blk(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto blkidx, auto pred_cnt, auto idom, auto len_m, auto def_m, auto sw_m) {
   const auto blk = al_vec_ref(blocks, b);
@@ -7054,6 +7042,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// === R1-G: Multi-use untagged-mirror rewrite (`xa-air-opt-r1-untag-use-fn`, rewrites dominated `l.and/xor v 8*M` to `s=sar v 3`) ===
 // local
 [[nodiscard]] AlVal xa_air_r1_ut_ok_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto v, auto s, int64_t b, int64_t db, auto idom, int64_t nb) {
   if (i >= n) {
@@ -7420,6 +7409,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// === R1-H: Speculative 2-load window fusion (`xa-air-opt-r1-load2-win-fn`, fuses B1->B2->B3 checks into `x <u max(len-K, 0)`) ===
 /// Match `(ld = l.loadx ty m p S D; ex = l.sext/l.zext i64 ld)` at indices `off, off+1` of `insts`.
 // local
 [[nodiscard]] AlVal xa_air_r1_l2_match_ld2_at(std::vector<AlVal> insts, int64_t off, auto pnm) {
@@ -7630,9 +7620,7 @@ inline std::string al_string_downcase(std::string s) {
     (!(al_has(inst_tgts, al_str(xa_air_blk_name(blk))))));
 }
 
-/// Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
-/// neither `B2` nor `B3` is a loop-header/handler or re-entered from `b3dom`, and all uses of `ex1`/`ex2` outside
-/// `B2`/`B3` lie strictly in blocks dominated by `B3`).
+/// Find one `B1 -> B2 -> B3` 2-load window candidate (dominance, non-loop/non-reentered B2/B3, and B3-dominated ex1/ex2 uses).
 // local
 [[nodiscard]] AlVal xa_air_r1_l2_find(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto blkidx, auto idom, auto preds_m, auto inst_tgts, auto len_m, auto vdb) {
   if (b >= nb) {
