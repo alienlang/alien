@@ -336,6 +336,42 @@
                 (want (not (gg/point-on-segment? 0.0 0.0 1.0e+309 1.0e+309 1.0 1.0)) "point-on-segment with an infinite endpoint")
                 (want (fx= (gp/orient2d 0.0 0.0 1.0e+309 1.0 1.0 -1.0e+309) 0) "orient2d with infinities"))))
 
+;; Builds a 5,000-key flat GeoJSON object string for Wasm32 --wasm-no-tail-call O(1)-stack regression.
+(def- build-wide-geojson ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse (cons "\"type\":\"Point\",\"coordinates\":[1.0,2.0]}" acc)))
+    (build-wide-geojson (fx+ i 1) n (cons (cat "\"k" (str i) "\":1,") acc))))
+
+;; Builds n near-cocircular points along a unit circle (shrinking by 1e-15/step) to stress Delaunay legalize-cold.
+(def- fill-near-circ ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((t0 (f64/ (f64- (f64 i) (f64* 0.5 (f64 n))) (f64* 0.1 (f64 n))))
+           (t2 (f64* t0 t0)) (den (f64+ 1.0 t2))
+           (rad (f64- 1.0 (f64* 1.0e-15 (f64 i)))) (k (fx* i 2)))
+      (fill-near-circ (f64-vec-set (f64-vec-set v k (f64* rad (f64/ (f64- 1.0 t2) den)))
+                                   (fx+ k 1) (f64* rad (f64/ (f64* 2.0 t0) den)))
+                      (fx+ i 1) n))))
+
+;; Builds an n-vertex alternating duplicate bow-tie ring exercising e-split-find in O(1) stack on Wasm32.
+(def- fill-dup-ring ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((k (fx* i 2)) (m (fxand i 3))
+           (x (cond ((fx= m 0) 0.0) ((fx= m 1) 1.0) ((fx= m 2) 0.0) (t -1.0)))
+           (y (cond ((fx= m 0) 0.0) ((fx= m 1) 1.0) ((fx= m 2) 0.0) (t 1.0))))
+      (fill-dup-ring (f64-vec-set (f64-vec-set v k x) (fx+ k 1) y) (fx+ i 1) n))))
+
+;; Wasm32 --wasm-no-tail-call O(1)-stack regressions: 5,000-key GeoJSON object, near-cocircular Delaunay, and earcut split.
+(def- check-wasm-stack () -> str
+  (let* ((gj-ok (match (gx/geojson-parse (build-wide-geojson 0 5000 (list "{")))
+                  ((r/Ok _) t) ((r/Err _) nil)))
+         (del-ok (match (gt/delaunay-triangulate (fill-near-circ (f64-vec-make 8000 0.0) 0 4000))
+                   ((r/Ok d) (fx> (gt/delaunay-triangle-count d) 3000)) ((r/Err _) nil)))
+         (ear-ok (match (gt/triangulate-flat (fill-dup-ring (f64-vec-make 12000 0.0) 0 6000))
+                   ((r/Ok _) t) ((r/Err _) t))))
+    (all-of (list (want gj-ok "5000-key GeoJSON object O(1) stack")
+                  (want del-ok "4000-pt near-cocircular Delaunay O(1) stack")
+                  (want ear-ok "6000-vertex bow-tie earcut split O(1) stack")))))
+
 ;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
@@ -347,12 +383,13 @@
                                       ((equal name "h4") (check-h4)) ((equal name "h5") (check-h5)) ((equal name "h6") (check-h6))
                                       ((equal name "m1") (check-m1)) ((equal name "m2") (check-m2)) ((equal name "m3") (check-m3))
                                       ((equal name "l2") (check-l2)) ((equal name "l3") (check-l3))
-                                      ((equal name "rtree-hard") (check-rtree-hard)) (t "unknown check"))))))
+                                      ((equal name "rtree-hard") (check-rtree-hard))
+                                      ((equal name "wasm-stack") (check-wasm-stack)) (t "unknown check"))))))
     (if (eq (at res 0) 'ok) (at res 1) (cat "raised: " (str (at res 1))))))
 
 ;; Every check name.
 (def- names () -> (list str)
-  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "h6" "m1" "m2" "m3" "l2" "l3" "rtree-hard"))
+  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "h6" "m1" "m2" "m3" "l2" "l3" "rtree-hard" "wasm-stack"))
 
 ;; Runs the checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !fs-ro !try)
