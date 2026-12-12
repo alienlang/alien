@@ -6082,7 +6082,7 @@ private fun xaBeX64StBuildPipe(lh: Any?, st: Any?, exitLive: Any?, origRev: Any?
             }
         }
         val e1_2 = Pair(listOf(105L), Pair(listOf(11L, cnt, step), ep0))
-        val e1b = if (kind == "jl-m" && !((exitLive and (1L shl limR)) == 0L)) Pair(listOf(11L, limR, step), e1_2) else e1_2
+        val e1b = if (kind == "jl-m" && !((exitLive and (1L shl limR)) == 0L)) Pair(listOf(2L, limR, 5L, lim.first), e1_2) else e1_2
         val e2_2 = if (copyR >= 0L && !((exitLive and (1L shl copyR)) == 0L)) Pair(listOf(1L, copyR, cnt), e1b) else e1b
         val e3_2 = if (idxR >= 0L && !((exitLive and (1L shl idxR)) == 0L)) Pair(listOf(36L, idxR, 3L), Pair(listOf(1L, idxR, cnt), e2_2)) else e2_2
         val sc = Pair(listOf(0L, lSc), xaAppendFast(xaBeX64AvxRetargetSc(origRev, lSc), listOf(listOf(0L, lDone))))

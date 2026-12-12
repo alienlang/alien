@@ -3975,14 +3975,14 @@ def xa_be_x64_avx_analyze(latch, exit_live):
                     else:
                         return [tdag, iv_vecs, inv_consts, acc_roots, ivs, u, def_m, use_m]
 
-# Count how many branches (`5/6/7/8/9`) in `ir` target label `lh`.
+# Count how many branches or label references (`5/6/7/8/9/15/16/47`) in `ir` target label `lh`.
 def xa_be_x64_lf_count_refs(ir, lh, n: int) -> int:
     if (ir is None):
         return n
     else:
         ins = head(ir)
         op = head(ins)
-        hit = (al_equal(nth(2, ins), lh) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else (al_equal(nth(1, ins), lh) if (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) else None))
+        hit = (al_equal(nth(2, ins), lh) if (al_num_eq(op, 5) or al_num_eq(op, 6) or al_num_eq(op, 15) or al_num_eq(op, 16)) else (al_equal(nth(1, ins), lh) if (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9) or al_num_eq(op, 47)) else None))
         return xa_be_x64_lf_count_refs(tail(ir), lh, (al_wrap((n + 1)) if al_truthy(hit) else n))
 
 # True when reversed prefix `acc` immediately before `(0 lh)` defines `idx-r = cnt >> 3` via `(1 idx-r cnt) (36 idx-r 3)`.
