@@ -849,50 +849,47 @@
       -> (res/Result (list a) core/RepoErr) !e
     (match r ((res/Err e) (res/Err e)) ((res/Ok cs) (dec-list-chunks-loop cs dec nil))))
 
-  ;; Decode whole-group kind-4 chunks into ONE single affine !map across all chunks (zero intermediate copies).
-  (def- (dec-groups-chunks-go a !e) ((s str) (p i64) (k i64) (rest (list str)) (dec (fn (str i64) (res/Result a str) !e))
-                                     (acc (!map i64 (list a)))) -> (res/Result (map i64 (list a)) core/RepoErr) !e
+  ;; Decode whole-group kind-4 chunks into ONE single affine !map across all chunks in O(1) stack.
+  (def- (dec-groups-chunks-loop a !e) ((s str) (p i64) (k i64) (cs (list str)) (dec (fn (str i64) (res/Result a str) !e))
+                                       (acc (!map i64 (list a)))) -> (res/Result (map i64 (list a)) core/RepoErr) !e
     (cond
-      ((fx<= k 0) (if (fx= p (len s)) (dec-groups-chunks-loop rest dec acc) (res/Err (core/RepoErrInternal "trailing packed group bytes"))))
-      ((or (fx> (fx+ p 12) (len s)) (not (rp/rowpack-i64-ok s p))) (res/Err (core/RepoErrInternal "truncated packed group")))
-      (t (match (dec-packed-rows s (fx+ p 12) (bytes-u32-at s (fx+ p 8)) dec nil)
+      ((fx> k 0)
+       (if (or (fx> (fx+ p 12) (len s)) (not (rp/rowpack-i64-ok s p)))
+         (res/Err (core/RepoErrInternal "truncated packed group"))
+         (match (dec-packed-rows s (fx+ p 12) (bytes-u32-at s (fx+ p 8)) dec nil)
            ((res/Err e) (res/Err e))
-           ((res/Ok pr) (dec-groups-chunks-go s (cdr pr) (fx- k 1) rest dec (put acc (bytes-i64-at s p) (car pr))))))))
-
-  (def- (dec-groups-chunks-loop a !e) ((cs (list str)) (dec (fn (str i64) (res/Result a str) !e)) (acc (!map i64 (list a))))
-      -> (res/Result (map i64 (list a)) core/RepoErr) !e
-    (if (null cs) (res/Ok acc)
-      (let ((s (car cs)))
-        (case (packed-kind s)
-          (-1 (dec-groups-chunks-loop (cdr cs) dec acc))
-          (4 (dec-groups-chunks-go s 9 (bytes-u32-at s 5) (cdr cs) dec acc))
-          (else (res/Err (core/RepoErrInternal "expected grouped rows")))))))
+           ((res/Ok pr) (dec-groups-chunks-loop s (cdr pr) (fx- k 1) cs dec (put acc (bytes-i64-at s p) (car pr)))))))
+      ((not (fx= p (len s))) (res/Err (core/RepoErrInternal "trailing packed group bytes")))
+      ((null cs) (res/Ok acc))
+      (t (let ((nxt (car cs)))
+           (case (packed-kind nxt)
+             (-1 (dec-groups-chunks-loop "" 0 0 (cdr cs) dec acc))
+             (4 (dec-groups-chunks-loop nxt 9 (bytes-u32-at nxt 5) (cdr cs) dec acc))
+             (else (res/Err (core/RepoErrInternal "expected grouped rows"))))))))
 
   (def (dec-packed-groups-chunks-pub a !e) ((r (res/Result (list str) core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)))
       -> (res/Result (map i64 (list a)) core/RepoErr) !e
-    (match r ((res/Err e) (res/Err e)) ((res/Ok cs) (dec-groups-chunks-loop cs dec (map)))))
+    (match r ((res/Err e) (res/Err e)) ((res/Ok cs) (dec-groups-chunks-loop "" 0 0 cs dec (map)))))
 
-  ;; Decode whole-row kind-2 chunks into ONE single affine !map across all chunks (zero intermediate copies).
-  (def- (dec-map-chunks-go a !e) ((s str) (p i64) (k i64) (rest (list str)) (dec (fn (str i64) (res/Result a str) !e))
-                                  (acc (!map i64 a))) -> (res/Result (map i64 a) core/RepoErr) !e
-    (if (fx<= k 0)
-      (if (fx= p (len s)) (dec-map-chunks-loop rest dec acc) (res/Err (core/RepoErrInternal "trailing packed map bytes")))
-      (let ((e (packed-row-end s p)))
-        (if (or (fx< e 0) (not (rp/rowpack-i64-ok s p))) (res/Err (core/RepoErrInternal "truncated packed row"))
-          (match (funcall dec s p)
-            ((res/Err m) (res/Err (core/RepoErrDecode m)))
-            ((res/Ok v) (dec-map-chunks-go s e (fx- k 1) rest dec (put acc (rp/rowpack-row-pk s p) v))))))))
-
-  (def- (dec-map-chunks-loop a !e) ((cs (list str)) (dec (fn (str i64) (res/Result a str) !e)) (acc (!map i64 a)))
-      -> (res/Result (map i64 a) core/RepoErr) !e
-    (if (null cs) (res/Ok acc)
-      (let ((s (car cs)))
-        (if (not (fx= (packed-kind s) 2)) (res/Err (core/RepoErrInternal "bad rows"))
-          (dec-map-chunks-go s 9 (bytes-u32-at s 5) (cdr cs) dec acc)))))
+  ;; Decode whole-row kind-2 chunks into ONE single affine !map across all chunks in O(1) stack.
+  (def- (dec-map-chunks-loop a !e) ((s str) (p i64) (k i64) (cs (list str)) (dec (fn (str i64) (res/Result a str) !e))
+                                    (acc (!map i64 a))) -> (res/Result (map i64 a) core/RepoErr) !e
+    (cond
+      ((fx> k 0)
+       (let ((e (packed-row-end s p)))
+         (if (or (fx< e 0) (not (rp/rowpack-i64-ok s p))) (res/Err (core/RepoErrInternal "truncated packed row"))
+           (match (funcall dec s p)
+             ((res/Err m) (res/Err (core/RepoErrDecode m)))
+             ((res/Ok v) (dec-map-chunks-loop s e (fx- k 1) cs dec (put acc (rp/rowpack-row-pk s p) v)))))))
+      ((not (fx= p (len s))) (res/Err (core/RepoErrInternal "trailing packed map bytes")))
+      ((null cs) (res/Ok acc))
+      (t (let ((nxt (car cs)))
+           (if (not (fx= (packed-kind nxt) 2)) (res/Err (core/RepoErrInternal "bad rows"))
+             (dec-map-chunks-loop nxt 9 (bytes-u32-at nxt 5) (cdr cs) dec acc))))))
 
   (def (dec-packed-map-chunks-pub a !e) ((r (res/Result (list str) core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)))
       -> (res/Result (map i64 a) core/RepoErr) !e
-    (match r ((res/Err e) (res/Err e)) ((res/Ok cs) (dec-map-chunks-loop cs dec (map)))))
+    (match r ((res/Err e) (res/Err e)) ((res/Ok cs) (dec-map-chunks-loop "" 0 0 cs dec (map)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure Transaction, Metadata & Decode Helpers (Moved Out of mvc.model)
