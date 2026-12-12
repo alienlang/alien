@@ -200,6 +200,21 @@
                       " MAP=" (str m) " IMPOSSIBLE=" (str zero))))
        (if (and ess rhat q j m zero) (cat "PROB_REVIEW_OK " status) status)))))
 
+;; Simple 2D standard normal target for multi-chunk HMC arena-exit and O(1)-stack regression.
+(def- hmc-chunk-target ((q f64-vec)) -> (pair f64 f64-vec)
+  (let* ((x (f64-vec-ref q 0)) (y (f64-vec-ref q 1))
+         ((g !f64-vec) (f64-vec-make 2 0.0)))
+    (cons (f64* -0.5 (f64+ (f64* x x) (f64* y y)))
+          (f64-vec-set (f64-vec-set g 0 (f64- 0.0 x)) 1 (f64- 0.0 y)))))
+
+;; Exercises multi-chunk HMC across the 256-draw arena boundary (O(1) Wasm32 stack and --verify-ir arena exit).
+(def- hmc-chunk-ok? () -> bool
+  (let ((opts (mc/mcmc-hmc-options 50 300 0.1 4 t))
+        (lim (p/prob-limits)))
+    (match (mc/mcmc-hmc hmc-chunk-target (f64-vec-make 2 0.25) opts 77 0 lim)
+      ((r/Ok ch) (and (fx= (f64-vec-len (mc/mcmcchain-draws ch)) 600) (fx> (mc/mcmcchain-accepted ch) 200)))
+      ((r/Err _) nil))))
+
 ;; Runs every invalid trial under a pure compilation; any raise fails the enclosing process.
 (def main () -> str
   (let ((review (main-review)))
@@ -208,6 +223,7 @@
       ((not (divergent)) "nonfinite proposal regression")
       ((not (ties)) "tie witness regression")
       ((not (below-floor?)) "variance floor regression")
+      ((not (hmc-chunk-ok?)) "hmc multi-chunk arena regression")
       ((or (fx< (len review) 14) (not (equal (sub review 0 14) "PROB_REVIEW_OK"))) review)
       (t (let ((done (fuzz 0 60000 (rng/rng-from-seed 9037021))))
            (if (fx= done 60000) "PROB_EDGE_OK 60000 invalid trials; 0 raises"

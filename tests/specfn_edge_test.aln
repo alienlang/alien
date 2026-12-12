@@ -146,11 +146,17 @@
     ((check-unboxed-one i s) (check-unboxed (fx+ i 1) (fxand 2147483647 (fx+ 12345 (fx* s 1103515245)))))
     (t (error (cat "specfn unboxed API parity mismatch at trial " (str i))))))
 
+;; Verifies extreme-ratio Carlson RJ duplication (1e-200 / 1e200) runs cleanly in O(1) stack.
+(def- check-rj-extreme () -> bool
+  (let ((v (e/specfn-carlson-rj-f64 1.0e-200 1.0e-200 1.0e200 1.0e-200)))
+    (and (f64> v 1.0e99) (f64< v 2.0e100))))
+
 ;; Deliberately keeps the allocations tiny, checking the guarded caps separately from allocation.
 (def main () -> str
   (let* ((v (f64-vec-make 5 0.5)) (lim (match (b/specfn-limits 8) ((r/Ok p) p) ((r/Err msg) (error msg))))
          (tiny (match (b/specfn-limits 4) ((r/Ok p) p) ((r/Err msg) (error msg))))
          (count (trials 0 32761 v lim tiny)))
-    (if (and (fx= count 57600) (check-unboxed 0 9137) (r/ok-p (b/specfn-limits 33554432)) (r/err-p (b/specfn-limits 0)))
+    (if (and (fx= count 57600) (check-unboxed 0 9137) (check-rj-extreme)
+             (r/ok-p (b/specfn-limits 33554432)) (r/err-p (b/specfn-limits 0)))
       "SPECFN_EDGE_OK trials=57600 ok=7200 err=50400 raises=0"
       (error "special-function policy endpoints"))))
