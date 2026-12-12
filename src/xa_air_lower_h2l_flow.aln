@@ -2338,11 +2338,13 @@
     (let ((nc (- 0 (cdr (car bts)))))
       (if (xa-air-lin-ok-p nc) (xa-air-lin-sub-ts (cdr bts) (xa-air-lin-add-term (car (car bts)) nc ts nil)) 'bad))))
 
-;; Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow.
+;; Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on missing operand or budget overflow.
 (def xa-air-lin-sub (ea eb cshift)
-  (let* ((c0 (- (- (car ea) (car eb)) cshift))
-         (ts (if (xa-air-lin-ok-p c0) (xa-air-lin-sub-ts (cdr eb) (cdr ea)) 'bad)))
-    (if (eq ts 'bad) nil (cons c0 ts))))
+  (if (or (null ea) (null eb))
+    nil
+    (let* ((c0 (- (- (car ea) (car eb)) cshift))
+           (ts (if (xa-air-lin-ok-p c0) (xa-air-lin-sub-ts (cdr eb) (cdr ea)) 'bad)))
+      (if (eq ts 'bad) nil (cons c0 ts)))))
 
 ;; Partition term alist `ts` into `(pos . neg)` with positive magnitudes on both sides.
 (def- xa-air-lin-split (ts pos neg)
