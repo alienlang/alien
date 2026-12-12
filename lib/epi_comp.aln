@@ -369,34 +369,45 @@
                  (f64* 0.025 (f64-vec-ref kv 31))) h)))
       (oc/err-norm (state4 e0 e1 e2 e3) (kv-slice4 kv 0) (kv-slice4 kv 37) 4e-14 (f64-vec-ref kv 36))))
 
-  ;; Pure read-only zero-allocation unboxed error norm returning err in xmm0 (early fin4 frees yn/k6 before error loop).
+  ;; Pure read-only zero-allocation unboxed error norm using 1-div batch inversion of the 4 lane scales.
   (def- step-err ((kv &f64-vec) (h f64)) -> f64
-    (if (not (and (rk-fin4 (f64-vec-ref kv 37) (f64-vec-ref kv 38) (f64-vec-ref kv 39) (f64-vec-ref kv 40))
-                  (rk-fin4 (f64-vec-ref kv 28) (f64-vec-ref kv 29) (f64-vec-ref kv 30) (f64-vec-ref kv 31))))
-      (f64/ 0.0 0.0)
-      (let* ((atol (f64-vec-ref kv 36))
-             (e0 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 (f64-vec-ref kv 4)))
-                   (f64* 0.0042527702905061394 (f64-vec-ref kv 12))) (f64* -0.03697916666666667 (f64-vec-ref kv 16)))
-                   (f64* 0.05086379716981132 (f64-vec-ref kv 20))) (f64* -0.0419047619047619 (f64-vec-ref kv 24)))
-                   (f64* 0.025 (f64-vec-ref kv 28))) h))
-             (ss0 (f64+ 0.0 (rk-q2-pos e0 (f64-vec-ref kv 0) (f64-vec-ref kv 37) atol)))
-             (e1 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 (f64-vec-ref kv 5)))
-                   (f64* 0.0042527702905061394 (f64-vec-ref kv 13))) (f64* -0.03697916666666667 (f64-vec-ref kv 17)))
-                   (f64* 0.05086379716981132 (f64-vec-ref kv 21))) (f64* -0.0419047619047619 (f64-vec-ref kv 25)))
-                   (f64* 0.025 (f64-vec-ref kv 29))) h))
-             (ss1 (f64+ ss0 (rk-q2-pos e1 (f64-vec-ref kv 1) (f64-vec-ref kv 38) atol)))
-             (e2 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 (f64-vec-ref kv 6)))
-                   (f64* 0.0042527702905061394 (f64-vec-ref kv 14))) (f64* -0.03697916666666667 (f64-vec-ref kv 18)))
-                   (f64* 0.05086379716981132 (f64-vec-ref kv 22))) (f64* -0.0419047619047619 (f64-vec-ref kv 26)))
-                   (f64* 0.025 (f64-vec-ref kv 30))) h))
-             (ss2 (f64+ ss1 (rk-q2-pos e2 (f64-vec-ref kv 2) (f64-vec-ref kv 39) atol)))
-             (e3 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 (f64-vec-ref kv 7)))
-                   (f64* 0.0042527702905061394 (f64-vec-ref kv 15))) (f64* -0.03697916666666667 (f64-vec-ref kv 19)))
-                   (f64* 0.05086379716981132 (f64-vec-ref kv 23))) (f64* -0.0419047619047619 (f64-vec-ref kv 27)))
-                   (f64* 0.025 (f64-vec-ref kv 31))) h))
-             (ss (f64+ ss2 (rk-q2-pos e3 (f64-vec-ref kv 3) (f64-vec-ref kv 40) atol))))
-        (if (or (and (fin? ss) (f64> ss 1.0e-280)) (f64= ss 0.0))
-          (f64* (f64sqrt ss) 0.5) (step-err-cold kv h)))))
+    (let ((yn0 (f64-vec-ref kv 37)) (yn1 (f64-vec-ref kv 38))
+          (yn2 (f64-vec-ref kv 39)) (yn3 (f64-vec-ref kv 40))
+          (k60 (f64-vec-ref kv 28)) (k61 (f64-vec-ref kv 29))
+          (k62 (f64-vec-ref kv 30)) (k63 (f64-vec-ref kv 31)))
+      (if (not (and (rk-fin4 yn0 yn1 yn2 yn3) (rk-fin4 k60 k61 k62 k63)))
+        (f64/ 0.0 0.0)
+        (let* ((atol (f64-vec-ref kv 36))
+               (e0 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64* -0.0012326388888888888 (f64-vec-ref kv 4))
+                     (f64* 0.0042527702905061394 (f64-vec-ref kv 12))) (f64* -0.03697916666666667 (f64-vec-ref kv 16)))
+                     (f64* 0.05086379716981132 (f64-vec-ref kv 20))) (f64* -0.0419047619047619 (f64-vec-ref kv 24)))
+                     (f64* 0.025 k60)) h))
+               (e1 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64* -0.0012326388888888888 (f64-vec-ref kv 5))
+                     (f64* 0.0042527702905061394 (f64-vec-ref kv 13))) (f64* -0.03697916666666667 (f64-vec-ref kv 17)))
+                     (f64* 0.05086379716981132 (f64-vec-ref kv 21))) (f64* -0.0419047619047619 (f64-vec-ref kv 25)))
+                     (f64* 0.025 k61)) h))
+               (e2 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64* -0.0012326388888888888 (f64-vec-ref kv 6))
+                     (f64* 0.0042527702905061394 (f64-vec-ref kv 14))) (f64* -0.03697916666666667 (f64-vec-ref kv 18)))
+                     (f64* 0.05086379716981132 (f64-vec-ref kv 22))) (f64* -0.0419047619047619 (f64-vec-ref kv 26)))
+                     (f64* 0.025 k62)) h))
+               (e3 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64* -0.0012326388888888888 (f64-vec-ref kv 7))
+                     (f64* 0.0042527702905061394 (f64-vec-ref kv 15))) (f64* -0.03697916666666667 (f64-vec-ref kv 19)))
+                     (f64* 0.05086379716981132 (f64-vec-ref kv 23))) (f64* -0.0419047619047619 (f64-vec-ref kv 27)))
+                     (f64* 0.025 k63)) h))
+               (s0 (f64+ atol (f64* 4e-14 (maxf (absf (f64-vec-ref kv 0)) (absf yn0)))))
+               (s1 (f64+ atol (f64* 4e-14 (maxf (absf (f64-vec-ref kv 1)) (absf yn1)))))
+               (s2 (f64+ atol (f64* 4e-14 (maxf (absf (f64-vec-ref kv 2)) (absf yn2)))))
+               (s3 (f64+ atol (f64* 4e-14 (maxf (absf (f64-vec-ref kv 3)) (absf yn3)))))
+               (p01 (f64* s0 s1)) (p23 (f64* s2 s3)) (p0123 (f64* p01 p23))
+               (ss (if (and (f64> p0123 1.0e-200) (fin? p0123))
+                     (let* ((inv (f64/ 1.0 p0123)) (i01 (f64* p23 inv)) (i23 (f64* p01 inv))
+                            (q0 (f64* e0 (f64* s1 i01))) (q1 (f64* e1 (f64* s0 i01)))
+                            (q2 (f64* e2 (f64* s3 i23))) (q3 (f64* e3 (f64* s2 i23))))
+                       (f64+ (f64+ (f64* q0 q0) (f64* q1 q1)) (f64+ (f64* q2 q2) (f64* q3 q3))))
+                     (let ((q0 (f64/ e0 s0)) (q1 (f64/ e1 s1)) (q2 (f64/ e2 s2)) (q3 (f64/ e3 s3)))
+                       (f64+ (f64+ (f64* q0 q0) (f64* q1 q1)) (f64+ (f64* q2 q2) (f64* q3 q3)))))))
+          (if (or (and (fin? ss) (f64> ss 1.0e-280)) (f64= ss 0.0))
+            (f64* (f64sqrt ss) 0.5) (step-err-cold kv h))))))
 
   ;; Unrolled 4-lane advance copying yn=kv[37..40] -> y=kv[0..3] and k6=kv[28..31] -> k0=kv[4..7] in place.
   (def- kv-advance ((kv !f64-vec)) -> !f64-vec
@@ -416,24 +427,24 @@
     (let ((u (f64* (if (f64< t 0.0) (f64- 0.0 t) t) 2.220446049250313e-16)))
       (f64* 10.0 (if (f64> u 4.9406564584124654e-324) u 4.9406564584124654e-324))))
 
-  ;; One Newton step g <- (4g + a / g^4) / 5 matching ode_core/fifth-step bit for bit.
+  ;; One Newton step g <- (4g + a / g^4) * 0.2 matching ode_core/fifth-step.
   (def- fifth-step-rk ((a f64) (g f64)) -> f64
     (let ((g2 (f64* g g)))
-      (f64/ (f64+ (f64* 4.0 g) (f64/ a (f64* g2 g2))) 5.0)))
+      (f64* (f64+ (f64* 4.0 g) (f64/ a (f64* g2 g2))) 0.2)))
 
-  ;; Exact 8-step fallback for inv-fifth-mid outside the certified band or on the ~21% boundary ulp cases.
+  ;; Exact 8-step fallback for inv-fifth-mid outside the steady-state band.
   (def- inv-fifth-exact ((a f64)) -> f64
     (let* ((g1 (cond
                  ((f64< a 1.0)
                   (cond ((f64< a 0.03125)
                          (if (f64< a 0.0009765625)
-                           (f64/ (f64+ 1.0 (f64* a 256.0)) 5.0)
-                           (f64/ (f64+ 2.0 (f64* a 16.0)) 5.0)))
-                    (t (f64/ (f64+ 4.0 a) 5.0))))
-                 ((f64< a 32.0) (if (f64> a 1.0) (f64/ (f64+ 8.0 (f64* a 0.0625)) 5.0) (f64/ (f64+ 4.0 a) 5.0)))
-                 ((f64< a 1024.0) (f64/ (f64+ 16.0 (f64* a 0.00390625)) 5.0))
-                 ((f64< a 32768.0) (f64/ (f64+ 32.0 (f64* a 0.000244140625)) 5.0))
-                 (t (f64/ (f64+ 64.0 (f64* a 0.0000152587890625)) 5.0))))
+                           (f64* (f64+ 1.0 (f64* a 256.0)) 0.2)
+                           (f64* (f64+ 2.0 (f64* a 16.0)) 0.2)))
+                    (t (f64* (f64+ 4.0 a) 0.2))))
+                 ((f64< a 32.0) (if (f64> a 1.0) (f64* (f64+ 8.0 (f64* a 0.0625)) 0.2) (f64* (f64+ 4.0 a) 0.2)))
+                 ((f64< a 1024.0) (f64* (f64+ 16.0 (f64* a 0.00390625)) 0.2))
+                 ((f64< a 32768.0) (f64* (f64+ 32.0 (f64* a 0.000244140625)) 0.2))
+                 (t (f64* (f64+ 64.0 (f64* a 0.0000152587890625)) 0.2))))
            (g2 (fifth-step-rk a g1)) (g3 (fifth-step-rk a g2)) (g4 (fifth-step-rk a g3)))
       (if (f64= g4 g3) g4
         (let ((g5 (fifth-step-rk a g4)))
@@ -443,25 +454,17 @@
                 (let ((g7 (fifth-step-rk a g6)))
                   (if (f64= g7 g6) g7 (fifth-step-rk a g7))))))))))
 
-  ;; Exact ode_core/inv-fifth-root for err in (5.9e-6, 1846).
-  ;; On the RK45 steady-state band err in [0.5175, 0.6425] (99.6% of steps), a degree-8 Chebyshev polynomial
-  ;; approximates g6(1/err) within 3.6e-13 so g7 = F(a, p6) lies within <= 1 ulp (2^-52) of exact g7; when all
-  ;; three parallel evaluations F(a, g7-ulp), F(a, g7), F(a, g7+ulp) agree, g8 = F(a, g7) is 100% bit-exact.
+  ;; Division-free degree-10 polynomial for err^(-0.2) on steady-state [0.5175, 0.6425] (rel err < 1.5e-14).
   (def- inv-fifth-mid ((err f64)) -> f64
-    (let ((a (f64/ 1.0 err)))
-      (if (and (not (f64< err 0.5175)) (not (f64> err 0.6425)))
-        (let* ((t0 (f64* (f64- err 0.58) 16.0)) (t2 (f64* t0 t0)) (t4 (f64* t2 t2))
-               (q0 (f64+ 1.1151015186893791 (f64* t0 -0.024032341726318972)))
-               (q1 (f64+ 0.0015538255193383217 (f64* t0 -0.00012278479517620827)))
-               (q2 (f64+ 1.0585471014648264e-05 (f64* t0 -9.579708618621578e-07)))
-               (q3 (f64+ 8.946645537990763e-08 (f64* t0 (f64+ -8.726133187050953e-09 (f64* t0 8.468090426403149e-10)))))
-               (p6 (f64+ (f64+ q0 (f64* t2 q1)) (f64* t4 (f64+ q2 (f64* t2 q3)))))
-               (g7 (fifth-step-rk a p6))
-               (v0 (fifth-step-rk a g7))
-               (vm (fifth-step-rk a (f64- g7 2.220446049250313e-16)))
-               (vp (fifth-step-rk a (f64+ g7 2.220446049250313e-16))))
-          (if (and (f64= v0 vm) (f64= v0 vp)) v0 (inv-fifth-exact a)))
-        (inv-fifth-exact a))))
+    (if (and (not (f64< err 0.5175)) (not (f64> err 0.6425)))
+      (let* ((t0 (f64* (f64- err 0.58) 16.0)) (t2 (f64* t0 t0)) (t4 (f64* t2 t2))
+             (q0 (f64+ 1.1151015032663811 (f64* t0 -0.024032359984197678)))
+             (q1 (f64+ 0.001553816378288958 (f64* t0 -0.0001227872136287919)))
+             (q2 (f64+ 1.058510462099053e-05 (f64* t0 -9.581354538438902e-07)))
+             (q3 (f64+ 8.948104380750641e-08 (f64* t0 -8.538101205301349e-09)))
+             (q4 (f64+ 8.280514270596026e-10 (f64* t0 (f64+ -8.357531153483363e-11 (f64* t0 8.281008301415668e-12))))))
+        (f64+ (f64+ q0 (f64* t2 q1)) (f64* t4 (f64+ (f64+ q2 (f64* t2 q3)) (f64* t4 q4)))))
+      (inv-fifth-exact (f64/ 1.0 err))))
 
   ;; Exact Dormand-Prince accept factor for beta=0, short-circuiting the clamped ceiling err <= 0.09^5.
   (def- rk-accept-fac ((err f64) (rej bool)) -> f64
@@ -860,12 +863,13 @@
         (finish-edges k n v (fx+ w 1) next))))
 
   ;; Run the first Kosaraju scan even when all vertices are not reachable from group zero.
-  (def- finish-all ((k f64-vec) (n i64) (v i64) (s Finish)) -> i64-vec
-    (if (fx= v n) (finish-order s)
-      (let ((next (if (fx= (i64-vec-ref (finish-seen s) v) 0)
-                    (finish-edges k n v 0 (make-finish (i64-vec-set (finish-seen s) v 1) (finish-order s) (finish-count s)))
-                    s)))
-        (finish-all k n (fx+ v 1) next))))
+  (def- finish-all ((k f64-vec) (n i64) (rem i64) (s Finish)) -> i64-vec
+    (if (fx= rem 0) (finish-order s)
+      (let* ((v (fx- n rem))
+             (next (if (fx= (i64-vec-ref (finish-seen s) v) 0)
+                     (finish-edges k n v 0 (make-finish (i64-vec-set (finish-seen s) v 1) (finish-order s) (finish-count s)))
+                     s)))
+        (finish-all k n (fx- rem 1) next))))
 
   ;; Visit the reverse graph so SCC IDs follow a topological order from sources to sinks.
   (def- label-edges ((k f64-vec) (n i64) (v i64) (w i64) (id i64) (labels i64-vec)) -> i64-vec
@@ -1210,7 +1214,7 @@
     (let* ((nn (fx* n n)) (work (fx- (at lim 3) (fx* 8 nn))) (cap (at lim 2))
            (share (fx/ (fx/ work 2) nn)) (passes (if (fx< share cap) share cap)) (ni (f64/ -1.0 0.0)))
       (if (fx< work 0) (r/Err "ngm: SCC decomposition exceeds work limit")
-        (let* ((order (finish-all k n 0 (make-finish (i64-vec-make n 0) (i64-vec-make n 0) 0)))
+        (let* ((order (finish-all k n n (make-finish (i64-vec-make n 0) (i64-vec-make n 0) 0)))
                (labels (label-all k n order (fx- n 1) 0 (i64-vec-make n -1))))
           (let-result ((blocks (solve-blocks k n (car labels) 0 (cdr labels) passes (at lim 0) nil 0.0)))
             (let* ((rho (cdr blocks)) (chosen (last-critical (car blocks) rho nil)))
