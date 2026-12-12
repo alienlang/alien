@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 95 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 113 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xav_amir_mk_stf/20, xav_amir_st_fin/7, xav_amir_xidx_taint_p/5, xav_amir_step_inst/14, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/5, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_jtbl_fns/2, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_dump_pre/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6]).
+-export([xav_amir_mk_stf/20, xav_amir_st_fin/7, xav_amir_xidx_taint_p/5, xav_amir_step_inst/14, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/5, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_jtbl_fns/2, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_dump_pre/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6, xav_amir_compute_fxret/2]).
 
 %% Inline fast-path macro for `xav-amir-step-fpm-fast`: uses precomputed `bare` (`xav-fpm-bare-p fpm`) to avoid
 %% redundant `fpm` probes and 10-arg calls on ~85% of instructions.
@@ -2418,7 +2418,14 @@ end, 0, 0};
     Keep = ((Wcall bxor 65535) band 65535),
     NauxFx = begin
         CsFx = ((Aux1 bsr 16) band 49160),
-        case al_truthy(xav_rt_fx_ret_p(Tgt)) of
+        case (al_truthy(xav_rt_fx_ret_p(Tgt)) orelse
+            (al_truthy(WritesRax) andalso
+                (not al_truthy(IsF64abiTgt)) andalso
+                is_list(Tgt) andalso
+                al_truthy(begin
+                    Fxm = xav_rt_tbl(RtTbls, 22, nil),
+                    ((not (Fxm =:= nil orelse Fxm =:= [])) andalso maps:is_key(xav_norm_callee_fn(Tgt), Fxm))
+                end))) of
             true -> (CsFx bor 1);
             false -> CsFx
         end
@@ -4139,8 +4146,27 @@ xav_amir_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap
     {values, Succs, IsJtbl, Err, Disp, _Jlidx} = xav_amir_block_succs_site(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap),
     {values, Succs, IsJtbl, Err, Disp}.
 
+%% Refine each rbp slot offset in `slots` to `'fx` when it currently holds a tagged Alien value (`nil`, `'nfx`, `'nfx-nil`, `'fx`).
+% local
+% -spec xav_amir_refine_fx_slots(xai_int_list(), xai_rslots_map()) -> xai_rslots_map().
+xav_amir_refine_fx_slots(Slots, Rs) ->
+    case (Slots =:= nil orelse Slots =:= []) of
+        true -> Rs;
+        false ->
+            Off = al_car(Slots),
+            Rtag = xav_rs_get(Rs, Off),
+            Rs1 = case ((Rtag =:= nil orelse Rtag =:= []) orelse
+                (Rtag =:= nfx) orelse
+                (Rtag =:= 'nfx-nil') orelse
+                (Rtag =:= fx)) of
+                true -> xav_rs_put(Rs, Off, fx);
+                false -> Rs
+            end,
+            xav_amir_refine_fx_slots(al_cdr(Slots), Rs1)
+    end.
+
 %% Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance, `nfx`, value kinds and the re-tested frame
-%% slot `fx-slot` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
+%% slots `fx-slots` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
 %% / `mv-marker-ok` (4096) along `fall-blk`.
 % -spec xav_amir_make_edges_fx(xai_int_list(), xai_amir_st(), integer(), integer(), integer(), any(), integer(), integer(), boolean(), boolean(), xai_edge_list()) -> xai_edge_list().
 xav_amir_make_edges_fx(Succs, St, FallBlk, FxBlk, FxMask, FxSlot, ZBlk, ZMask, CatchFallP, MvFallP, Acc) ->
@@ -4194,19 +4220,18 @@ xav_amir_make_edges_fx(Succs, St, FallBlk, FxBlk, FxMask, FxSlot, ZBlk, ZMask, C
                         true -> xav_vk_fx_mask_loop(al_at(St, 5), Fvm, 0);
                         false -> al_at(St, 5)
                     end,
-                    Rtag = case (al_truthy(DoFx1) andalso (not (Fvm =:= 0)) andalso (not (FxSlot =:= nil orelse FxSlot =:= []))) of
-                        true -> xav_rs_get(al_at(St, 6), FxSlot);
-                        false -> true
-                    end,
                     Nrs = case (al_truthy(DoFx1) andalso
                         (not (Fvm =:= 0)) andalso
                         (not (FxSlot =:= nil orelse FxSlot =:= [])) andalso
-                        al_truthy(xav_flag_pm(Fl0, 1)) andalso
-                        ((Rtag =:= nil orelse Rtag =:= []) orelse
-                            (Rtag =:= nfx) orelse
-                            (Rtag =:= 'nfx-nil') orelse
-                            (Rtag =:= fx))) of
-                        true -> xav_rs_put(al_at(St, 6), FxSlot, fx);
+                        al_truthy(xav_flag_pm(Fl0, 1))) of
+                        true ->
+                            xav_amir_refine_fx_slots(
+                                case (is_list(FxSlot) andalso FxSlot =/= []) of
+                                    true -> FxSlot;
+                                    false -> [FxSlot]
+                                end,
+                                al_at(St, 6)
+                            );
                         false -> al_at(St, 6)
                     end,
                     Ncd0 = begin
@@ -4974,7 +4999,7 @@ end}
 %% runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
 %% with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
 %% (xav-cfe-en-p; only a reader's self transfers consult it).
-%% Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 22-slot vec `rt-tbls`.
+%% Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 23-slot vec `rt-tbls` (slot 22 = `fn-fxret`).
 % local
 % -spec xav_amir_fn_rt_tbls(any(), string()) -> list().
 xav_amir_fn_rt_tbls(RtTbls, FnName) ->
@@ -4989,6 +5014,7 @@ xav_amir_fn_rt_tbls(RtTbls, FnName) ->
     end,
     Mip = xav_rt_tbl(RtTbls, 13, nil),
     InIp = ((not (Mip =:= nil orelse Mip =:= [])) andalso maps:is_key(FnName, Mip)),
+    Fxr = xav_rt_tbl(RtTbls, 22, nil),
     case ((is_tuple(RtTbls) andalso element(1, RtTbls) =:= al_vec) andalso (al_len(RtTbls) >= 22)) of
         true ->
             al_vec([
@@ -5013,7 +5039,8 @@ xav_amir_fn_rt_tbls(RtTbls, FnName) ->
                 InNhr,
                 InRm,
                 T2b,
-                InIp
+                InIp,
+                Fxr
             ]);
         false ->
             al_vec([
@@ -5038,7 +5065,8 @@ xav_amir_fn_rt_tbls(RtTbls, FnName) ->
                 InNhr,
                 InRm,
                 T2b,
-                InIp
+                InIp,
+                Fxr
             ])
     end.
 
@@ -5500,6 +5528,12 @@ end),
                                                         true -> xav_amir_compute_ipra(MirFns, MirNhr, Icache);
                                                         false -> #{}
                                                     end,
+                                                    FnFxret = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
+                                                        (DupErr =:= nil orelse DupErr =:= []) andalso
+                                                        (BErr =:= nil orelse BErr =:= [])) of
+                                                        true -> xav_amir_compute_fxret(MirFns, Icache);
+                                                        false -> #{}
+                                                    end,
                                                     DumpNoTc = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
                                                         (DupErr =:= nil orelse DupErr =:= []) andalso
                                                         (BErr =:= nil orelse BErr =:= [])) of
@@ -5528,7 +5562,8 @@ end),
                                                         nil,
                                                         nil,
                                                         0,
-                                                        nil
+                                                        nil,
+                                                        FnFxret
                                                     ]),
                                                     {values, OkM, MsgM, MFns, MInsts} = case (MirFns =:= nil orelse MirFns =:= []) of
                                                         true -> {values, true, "OK", 0, 0};
@@ -5661,6 +5696,605 @@ xav_verify_lisp_air_rt(Comp, LispPath, Td, Tag, M4bP, RtTbls) ->
     case (OkD =:= nil orelse OkD =:= []) of
         true -> {values, nil, MsgD, 0, 0, 0};
         false -> xav_verify_air_file_rt(Ap, RtTbls)
+    end.
+
+%% True when `v` is an exact integer (never f64) whose low 3 bits are zero (a tagged fixnum / 8-byte aligned offset).
+% local
+% -spec xav_fxret_imm8_p(any()) -> boolean().
+xav_fxret_imm8_p(V) ->
+    (is_number(V) andalso (not is_float(V)) andalso (al_mod(V, 8) =:= 0)).
+
+%% True when GPR `r` (0..15) is marked proven low-3-bits-zero in 16-bit mask `fxm`.
+% local
+% -spec xav_fxret_has_p(integer(), any()) -> boolean().
+xav_fxret_has_p(Fxm, R) ->
+    case al_truthy(fixnump(R)) of
+        true ->
+            ((R >= 0) andalso (R < 16) andalso (not ((Fxm band xav_bitm(R)) =:= 0)));
+        false -> nil
+    end.
+
+%% Set GPR `r`'s bit in `fxm`, never marking rsp (4) or rbp (5) as fixnums.
+% local
+% -spec xav_fxret_set(integer(), any()) -> integer().
+xav_fxret_set(Fxm, R) ->
+    case (al_truthy(fixnump(R)) andalso
+        (R >= 0) andalso
+        (R < 16) andalso
+        (not (R =:= 4)) andalso
+        (not (R =:= 5))) of
+        true -> (Fxm bor xav_bitm(R));
+        false -> Fxm
+    end.
+
+%% Step `fxm` across one non-call MIR instruction (fail closed via xav-gpr-write-superset on every unmodeled opcode).
+% local
+% -spec xav_fxret_step_noncall(list(), integer()) -> integer().
+xav_fxret_step_noncall(Ins, Fxm) ->
+    Op = al_car(Ins),
+    Base = (Fxm band ((xav_gpr_write_superset(Ins) bxor 65535) band 65535)),
+    case Op of
+        1 -> case al_truthy(xav_fxret_has_p(Fxm, xav_i2(Ins))) of
+            true -> xav_fxret_set(Base, xav_i1(Ins));
+            false -> Base
+        end;
+        4 -> case al_truthy(xav_fxret_imm8_p(xav_i2(Ins))) of
+            true -> xav_fxret_set(Base, xav_i1(Ins));
+            false -> Base
+        end;
+        163 -> D = xav_i1(Ins),
+        S = xav_i2(Ins),
+        case ((D =:= S) orelse
+            (al_truthy(xav_fxret_has_p(Fxm, D)) andalso al_truthy(xav_fxret_has_p(Fxm, S)))) of
+            true -> xav_fxret_set(Base, D);
+            false -> Base
+        end;
+        AlCase_1 when AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25 -> case (al_truthy(xav_fxret_has_p(Fxm, xav_i1(Ins))) andalso
+            al_truthy(xav_fxret_has_p(Fxm, xav_i2(Ins)))) of
+            true -> xav_fxret_set(Base, xav_i1(Ins));
+            false -> Base
+        end;
+        26 -> case (al_truthy(xav_fxret_has_p(Fxm, xav_i1(Ins))) orelse
+            al_truthy(xav_fxret_has_p(Fxm, xav_i2(Ins)))) of
+            true -> xav_fxret_set(Base, xav_i1(Ins));
+            false -> Base
+        end;
+        AlCase_2 when AlCase_2 =:= 11; AlCase_2 =:= 12; AlCase_2 =:= 32; AlCase_2 =:= 33 -> case (al_truthy(xav_fxret_has_p(Fxm, xav_i1(Ins))) andalso al_truthy(xav_fxret_imm8_p(xav_i2(Ins)))) of
+            true -> xav_fxret_set(Base, xav_i1(Ins));
+            false -> Base
+        end;
+        31 -> case (al_truthy(xav_fxret_has_p(Fxm, xav_i1(Ins))) orelse al_truthy(xav_fxret_imm8_p(xav_i2(Ins)))) of
+            true -> xav_fxret_set(Base, xav_i1(Ins));
+            false -> Base
+        end;
+        34 -> Sh = xav_i2(Ins),
+        case (al_truthy(xav_fxret_has_p(Fxm, xav_i1(Ins))) orelse
+            (al_truthy(fixnump(Sh)) andalso ((Sh band 63) >= 3))) of
+            true -> xav_fxret_set(Base, xav_i1(Ins));
+            false -> Base
+        end;
+        56 -> case al_truthy(xav_fxret_has_p(Fxm, xav_i1(Ins))) of
+            true -> xav_fxret_set(Base, xav_i1(Ins));
+            false -> Base
+        end;
+        76 -> case (al_truthy(xav_fxret_has_p(Fxm, xav_i2(Ins))) andalso
+            al_truthy(xav_fxret_has_p(Fxm, xav_i3(Ins)))) of
+            true -> xav_fxret_set(Base, xav_i2(Ins));
+            false -> Base
+        end;
+        77 -> case (al_truthy(xav_fxret_has_p(Fxm, xav_i2(Ins))) orelse al_truthy(xav_fxret_imm8_p(xav_i3(Ins)))) of
+            true -> xav_fxret_set(Base, xav_i1(Ins));
+            false -> Base
+        end;
+        14 -> case (al_truthy(xav_fxret_has_p(Fxm, xav_i2(Ins))) andalso al_truthy(xav_fxret_imm8_p(xav_i3(Ins)))) of
+            true -> xav_fxret_set(Base, xav_i1(Ins));
+            false -> Base
+        end;
+        148 -> Sc = xav_i4(Ins),
+        case (al_truthy(xav_fxret_has_p(Fxm, xav_i2(Ins))) andalso
+            al_truthy(xav_fxret_imm8_p(xav_i5(Ins))) andalso
+            al_truthy(fixnump(Sc)) andalso
+            ((Sc >= 3) orelse al_truthy(xav_fxret_has_p(Fxm, xav_i3(Ins))))) of
+            true -> xav_fxret_set(Base, xav_i1(Ins));
+            false -> Base
+        end;
+        _ -> Base
+    end.
+
+%% Execute basic block `[i, e)` under candidate fixnum-return set `fxset`: `(values trap-p fxm-out deps)`.
+% local
+% -spec xav_fxret_exec_blk(integer(), integer(), xai_inst_vec(), integer(), xai_str_set(), list()) -> {boolean(), integer(), list()}.
+xav_fxret_exec_blk(I, E, Imap, Fxm, Fxset, Deps) ->
+    case (I >= E) of
+        true -> {values, nil, Fxm, Deps};
+        false ->
+            Ins = al_at(Imap, I),
+            Op = al_car(Ins),
+            case (Op =:= 9) of
+                true -> Tgt = xav_i1(Ins),
+                case al_truthy(xav_trap_label_p(Tgt)) of
+                    true -> {values, true, 0, Deps};
+                    false -> case al_truthy(xav_rt_fx_ret_p(Tgt)) of
+                        true -> xav_fxret_exec_blk(al_wrap((I + 1)), E, Imap, ((Fxm band 49160) bor 1), Fxset, Deps);
+                        false -> case (is_list(Tgt) andalso
+                            (not al_truthy(xav_str_ends_with_p(Tgt, "$f64"))) andalso
+                            (not al_truthy(xav_str_starts_with_p(Tgt, "rt_"))) andalso
+                            maps:is_key(xav_norm_callee_fn(Tgt), Fxset)) of
+                            true -> Nt = xav_norm_callee_fn(Tgt),
+                            xav_fxret_exec_blk(al_wrap((I + 1)), E, Imap, ((Fxm band 49160) bor 1), Fxset, al_cons(Nt, Deps));
+                            false -> xav_fxret_exec_blk(al_wrap((I + 1)), E, Imap, (Fxm band 49160), Fxset, Deps)
+                        end
+                    end
+                end;
+                false -> case (Op =:= 59) of
+                    true -> xav_fxret_exec_blk(al_wrap((I + 1)), E, Imap, (Fxm band 49160), Fxset, Deps);
+                    false -> xav_fxret_exec_blk(al_wrap((I + 1)), E, Imap, xav_fxret_step_noncall(Ins, Fxm), Fxset, Deps)
+                end
+            end
+    end.
+
+%% Detect `[(25 r r2)] (13|31 r 7) [(140 cc f) (141 f)] (5|6 "e"|"ne" tgt)` at end of `[s, e)`: `(values zf-blk add-m)`.
+% local
+% -spec xav_fxret_guard_edge(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer(), integer()) -> {integer(), integer()}.
+xav_fxret_guard_edge(Imap, S, E, L2b, Fall, Nb) ->
+    I0 = al_wrap((E - 1)),
+    case (I0 =< S) of
+        true -> {values, -1, 0};
+        false ->
+            Last = al_at(Imap, I0),
+            Lop = al_car(Last),
+            case (not ((Lop =:= 5) orelse (Lop =:= 6))) of
+                true -> {values, -1, 0};
+                false ->
+                    Cc = xav_i1(Last),
+                    Tgt = xav_i2(Last),
+                    ZfBlk = case (Cc =:= "e") of
+                        true -> al_map_get_or(L2b, xav_lbl_key(Tgt), -1);
+                        false -> case (Cc =:= "ne") of
+                            true -> case (Fall < Nb) of
+                                true -> Fall;
+                                false -> -1
+                            end;
+                            false -> -1
+                        end
+                    end,
+                    case (ZfBlk < 0) of
+                        true -> {values, -1, 0};
+                        false ->
+                            {values, K, KillM} = xav_fx_guard_pre_jcc(Imap, S, I0),
+                            case (K < S) of
+                                true -> {values, -1, 0};
+                                false ->
+                                    Ins1 = al_at(Imap, K),
+                                    Op1 = al_car(Ins1),
+                                    R = case (((Op1 =:= 13) orelse (Op1 =:= 31)) andalso (xav_i2(Ins1) =:= 7)) of
+                                        true -> xav_i1(Ins1);
+                                        false -> -1
+                                    end,
+                                    case (R < 0) of
+                                        true -> {values, -1, 0};
+                                        false ->
+                                            M0 = xav_fxret_set(0, R),
+                                            M1 = case ((K > S) andalso
+                                                al_truthy(begin
+                                                    P = al_at(Imap, al_wrap((K - 1))),
+                                                    ((al_car(P) =:= 25) andalso (xav_i1(P) =:= R))
+                                                end)) of
+                                                true -> xav_fxret_set(M0, xav_i2(al_at(Imap, al_wrap((K - 1)))));
+                                                false -> M0
+                                            end,
+                                            {values, ZfBlk, (M1 band ((KillM bxor 65535) band 65535))}
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Join outgoing mask `fm` into block `sb` of `inm`, enqueueing `sb` onto `wl` when its MUST-mask changes.
+% local
+% -spec xav_fxret_push(integer(), integer(), list(), xai_int_list()) -> {list(), xai_int_list()}.
+xav_fxret_push(Sb, Fm, Inm, Wl) ->
+    Old = al_at(Inm, Sb),
+    case (Old =:= nil orelse Old =:= []) of
+        true -> {values, al_put(Inm, Sb, Fm), al_cons(Sb, Wl)};
+        false -> J = (Old band Fm),
+        case (J =:= Old) of
+            true -> {values, Inm, Wl};
+            false -> {values, al_put(Inm, Sb, J), al_cons(Sb, Wl)}
+        end
+    end.
+
+%% Enqueue all local jump-table successors `succs` with mask `fm`.
+% local
+% -spec xav_fxret_push_all(xai_int_list(), integer(), list(), xai_int_list()) -> {list(), xai_int_list()}.
+xav_fxret_push_all(Succs, Fm, Inm, Wl) ->
+    case (Succs =:= nil orelse Succs =:= []) of
+        true -> {values, Inm, Wl};
+        false ->
+            {values, Inm1, Wl1} = xav_fxret_push(al_car(Succs), Fm, Inm, Wl),
+            xav_fxret_push_all(al_cdr(Succs), Fm, Inm1, Wl1)
+    end.
+
+%% Check whether a non-local tail transfer target `tgt` is a trap, proven fx runtime helper, or user fn in `fxset`.
+% local
+% -spec xav_fxret_tail_ok(any(), xai_str_set(), list()) -> {boolean(), list()}.
+xav_fxret_tail_ok(Tgt, Fxset, Deps) ->
+    case (al_truthy(xav_trap_label_p(Tgt)) orelse al_truthy(xav_rt_fx_ret_p(Tgt))) of
+        true -> {values, true, Deps};
+        false -> case (is_list(Tgt) andalso
+            (not al_truthy(xav_str_ends_with_p(Tgt, "$f64"))) andalso
+            (not al_truthy(xav_str_starts_with_p(Tgt, "rt_"))) andalso
+            maps:is_key(xav_norm_callee_fn(Tgt), Fxset)) of
+            true -> {values, true, al_cons(xav_norm_callee_fn(Tgt), Deps)};
+            false -> {values, nil, Deps}
+        end
+    end.
+
+%% Bounded forward MUST-dataflow worklist proving every reachable return/tail-call of one function returns a fixnum.
+% local
+% -spec xav_fxret_wl(xai_int_list(), integer(), xai_blk_vec(), xai_inst_vec(), list(), xai_str_int_map(), string(), boolean(), xai_jtbl_map(), xai_str_set(), list(), list(), integer()) -> {boolean(), list()}.
+xav_fxret_wl(Wl, Nb, Bmap, Imap, Llist, L2b, FnName, HasJt, Jmap, Fxset, Inm, Deps, Steps) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> {values, true, Deps};
+        false -> case (Steps =< 0) of
+            true -> {values, nil, nil};
+            false -> B = al_car(Wl),
+            Rem = al_cdr(Wl),
+            Rng = al_at(Bmap, B),
+            S = al_car(Rng),
+            E = al_cdr(Rng),
+            Fm0 = al_at(Inm, B),
+            case (S >= E) of
+                true ->
+                    case (al_wrap((B + 1)) >= Nb) of
+                        true -> {values, nil, nil};
+                        false ->
+                            {values, Inm1, Wl1} = xav_fxret_push(al_wrap((B + 1)), Fm0, Inm, Rem),
+                            xav_fxret_wl(
+                                Wl1,
+                                Nb,
+                                Bmap,
+                                Imap,
+                                Llist,
+                                L2b,
+                                FnName,
+                                HasJt,
+                                Jmap,
+                                Fxset,
+                                Inm1,
+                                Deps,
+                                al_wrap((Steps - 1))
+                            )
+                    end;
+                false ->
+                    {values, TrapP, Fm, Deps1} = xav_fxret_exec_blk(S, E, Imap, Fm0, Fxset, Deps),
+                    case al_truthy(TrapP) of
+                        true ->
+                            xav_fxret_wl(
+                                Rem,
+                                Nb,
+                                Bmap,
+                                Imap,
+                                Llist,
+                                L2b,
+                                FnName,
+                                HasJt,
+                                Jmap,
+                                Fxset,
+                                Inm,
+                                Deps1,
+                                al_wrap((Steps - 1))
+                            );
+                        false ->
+                            Last = al_at(Imap, al_wrap((E - 1))),
+                            Lop = al_car(Last),
+                            case (Lop =:= 21) of
+                                true -> case al_truthy(xav_fxret_has_p(Fm, 0)) of
+                                    true ->
+                                        xav_fxret_wl(
+                                            Rem,
+                                            Nb,
+                                            Bmap,
+                                            Imap,
+                                            Llist,
+                                            L2b,
+                                            FnName,
+                                            HasJt,
+                                            Jmap,
+                                            Fxset,
+                                            Inm,
+                                            Deps1,
+                                            al_wrap((Steps - 1))
+                                        );
+                                    false -> {values, nil, nil}
+                                end;
+                                false -> case ((Lop =:= 7) orelse (Lop =:= 8)) of
+                                    true -> Tgt = xav_i1(Last),
+                                    Tk = xav_lbl_key(Tgt),
+                                    case maps:is_key(Tk, L2b) of
+                                        true ->
+                                            {values, Inm1_1, Wl1_1} = xav_fxret_push(maps:get(Tk, L2b, nil), Fm, Inm, Rem),
+                                            xav_fxret_wl(
+                                                Wl1_1,
+                                                Nb,
+                                                Bmap,
+                                                Imap,
+                                                Llist,
+                                                L2b,
+                                                FnName,
+                                                HasJt,
+                                                Jmap,
+                                                Fxset,
+                                                Inm1_1,
+                                                Deps1,
+                                                al_wrap((Steps - 1))
+                                            );
+                                        false ->
+                                            {values, Tok, Deps2} = xav_fxret_tail_ok(Tgt, Fxset, Deps1),
+                                            case al_truthy(Tok) of
+                                                true ->
+                                                    xav_fxret_wl(
+                                                        Rem,
+                                                        Nb,
+                                                        Bmap,
+                                                        Imap,
+                                                        Llist,
+                                                        L2b,
+                                                        FnName,
+                                                        HasJt,
+                                                        Jmap,
+                                                        Fxset,
+                                                        Inm,
+                                                        Deps2,
+                                                        al_wrap((Steps - 1))
+                                                    );
+                                                false -> {values, nil, nil}
+                                            end
+                                    end;
+                                    false -> case ((Lop =:= 5) orelse (Lop =:= 6)) of
+                                        true -> Tgt_1 = xav_i2(Last),
+                                        Tk_1 = xav_lbl_key(Tgt_1),
+                                        Fall = al_wrap((B + 1)),
+                                        case (Fall >= Nb) of
+                                            true -> {values, nil, nil};
+                                            false ->
+                                                {values, ZfBlk, AddM} = xav_fxret_guard_edge(Imap, S, E, L2b, Fall, Nb),
+                                                FmFall = case (Fall =:= ZfBlk) of
+                                                    true -> (Fm bor AddM);
+                                                    false -> Fm
+                                                end,
+                                                {values, Inm1_2, Wl1_2} = xav_fxret_push(Fall, FmFall, Inm, Rem),
+                                                case maps:is_key(Tk_1, L2b) of
+                                                    true ->
+                                                        Tb = maps:get(Tk_1, L2b, nil),
+                                                        FmT = case (Tb =:= ZfBlk) of
+                                                            true -> (Fm bor AddM);
+                                                            false -> Fm
+                                                        end,
+                                                        {values, Inm2, Wl2} = xav_fxret_push(Tb, FmT, Inm1_2, Wl1_2),
+                                                        xav_fxret_wl(
+                                                            Wl2,
+                                                            Nb,
+                                                            Bmap,
+                                                            Imap,
+                                                            Llist,
+                                                            L2b,
+                                                            FnName,
+                                                            HasJt,
+                                                            Jmap,
+                                                            Fxset,
+                                                            Inm2,
+                                                            Deps1,
+                                                            al_wrap((Steps - 1))
+                                                        );
+                                                    false ->
+                                                        {values, Tok_1, Deps2_1} = xav_fxret_tail_ok(Tgt_1, Fxset, Deps1),
+                                                        case al_truthy(Tok_1) of
+                                                            true ->
+                                                                xav_fxret_wl(
+                                                                    Wl1_2,
+                                                                    Nb,
+                                                                    Bmap,
+                                                                    Imap,
+                                                                    Llist,
+                                                                    L2b,
+                                                                    FnName,
+                                                                    HasJt,
+                                                                    Jmap,
+                                                                    Fxset,
+                                                                    Inm1_2,
+                                                                    Deps2_1,
+                                                                    al_wrap((Steps - 1))
+                                                                );
+                                                            false -> {values, nil, nil}
+                                                        end
+                                                end
+                                        end;
+                                        false -> case (Lop =:= 60) of
+                                            true -> {values, Succs, IsJt, Jerr, _D} = xav_amir_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJt, Jmap),
+                                            case (al_truthy(IsJt) andalso (Jerr =:= nil orelse Jerr =:= [])) of
+                                                true ->
+                                                    {values, Inm1_3, Wl1_3} = xav_fxret_push_all(Succs, Fm, Inm, Rem),
+                                                    xav_fxret_wl(
+                                                        Wl1_3,
+                                                        Nb,
+                                                        Bmap,
+                                                        Imap,
+                                                        Llist,
+                                                        L2b,
+                                                        FnName,
+                                                        HasJt,
+                                                        Jmap,
+                                                        Fxset,
+                                                        Inm1_3,
+                                                        Deps1,
+                                                        al_wrap((Steps - 1))
+                                                    );
+                                                false -> {values, nil, nil}
+                                            end;
+                                            false -> case (al_wrap((B + 1)) >= Nb) of
+                                                true -> {values, nil, nil};
+                                                false ->
+                                                    {values, Inm1_4, Wl1_4} = xav_fxret_push(al_wrap((B + 1)), Fm, Inm, Rem),
+                                                    xav_fxret_wl(
+                                                        Wl1_4,
+                                                        Nb,
+                                                        Bmap,
+                                                        Imap,
+                                                        Llist,
+                                                        L2b,
+                                                        FnName,
+                                                        HasJt,
+                                                        Jmap,
+                                                        Fxset,
+                                                        Inm1_4,
+                                                        Deps1,
+                                                        al_wrap((Steps - 1))
+                                                    )
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                    end
+            end
+        end
+    end.
+
+%% Seed worklist root blocks `ks` (entry block 0 and all address-taken handler blocks) with conservative mask 0.
+% local
+% -spec xav_fxret_seed_roots(xai_int_list(), list()) -> list().
+xav_fxret_seed_roots(Ks, Inm) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Inm;
+        false -> xav_fxret_seed_roots(al_cdr(Ks), al_put(Inm, al_car(Ks), 0))
+    end.
+
+%% Verify whether one MIR function entry `fe` always returns a fixnum under `fxset`: `(values ok deps)`.
+% local
+% -spec xav_fxret_check_fn(any(), map(), xai_str_set()) -> {boolean(), list()}.
+xav_fxret_check_fn(Fe, Icache, Fxset) ->
+    FnName = al_str(al_nth(0, Fe)),
+    IdxRes = case maps:is_key(FnName, Icache) of
+        true -> maps:get(FnName, Icache, nil);
+        false -> xav_index_fn(al_nth(4, Fe))
+    end,
+    N = al_nth(0, IdxRes),
+    Imap = al_nth(1, IdxRes),
+    Bmap = al_nth(2, IdxRes),
+    Nb = al_nth(3, IdxRes),
+    L2b = al_nth(4, IdxRes),
+    Llist = al_nth(5, IdxRes),
+    case ((Nb =< 0) orelse al_truthy(xav_str_ends_with_p(FnName, "$f64"))) of
+        true -> {values, nil, nil};
+        false ->
+            HasJt = (xav_list_len(Fe) =:= 6),
+            Jmap = case al_truthy(HasJt) of
+                true ->
+                    {values, Jok, _Je, Jm, _Cl} = xav_amir_build_jtbl_map(al_nth(5, Fe), L2b, FnName, #{}, #{}),
+                    case al_truthy(Jok) of
+                        true -> Jm;
+                        false -> #{}
+                    end;
+                false -> #{}
+            end,
+            Roots = al_cons(0, maps:keys(xav_eq_addr_blks(Imap, 0, N, L2b, #{}))),
+            Inm = xav_fxret_seed_roots(Roots, al_vec(lists:duplicate(Nb, nil))),
+            xav_fxret_wl(
+                Roots,
+                Nb,
+                Bmap,
+                Imap,
+                Llist,
+                L2b,
+                FnName,
+                HasJt,
+                Jmap,
+                Fxset,
+                Inm,
+                nil,
+                al_wrap((1000 + al_wrap((64 * Nb))))
+            )
+    end.
+
+%% Seed the initial greatest-fixed-point candidate set with every non-$f64 user function entry in `fents`.
+% local
+% -spec xav_fxret_init_set(list(), xai_str_set()) -> xai_str_set().
+xav_fxret_init_set(Fents, Acc) ->
+    case (not (is_list(Fents) andalso Fents =/= [])) of
+        true -> Acc;
+        false -> case (not al_pairp(al_car(Fents))) of
+            true -> xav_fxret_init_set(al_cdr(Fents), Acc);
+            false -> Nm = al_str(al_nth(0, al_car(Fents))),
+            xav_fxret_init_set(
+                al_cdr(Fents),
+                case (al_truthy(xav_str_ends_with_p(Nm, "$f64")) orelse al_truthy(xav_str_starts_with_p(Nm, "rt_"))) of
+                    true -> Acc;
+                    false -> al_put(Acc, Nm, true)
+                end
+            )
+        end
+    end.
+
+%% True when every callee recorded in `deps` remains in `fxset`.
+% local
+% -spec xav_fxret_deps_ok_p(list(), xai_str_set()) -> boolean().
+xav_fxret_deps_ok_p(Deps, Fxset) ->
+    case (Deps =:= nil orelse Deps =:= []) of
+        true -> true;
+        false -> case (not maps:is_key(al_car(Deps), Fxset)) of
+            true -> nil;
+            false -> xav_fxret_deps_ok_p(al_cdr(Deps), Fxset)
+        end
+    end.
+
+%% One pruning pass of `fn-fx-ret`, re-checking only functions on pass 1 or whose recorded callee deps shrank.
+% local
+% -spec xav_fxret_pass(list(), map(), xai_str_set(), map(), boolean(), boolean()) -> {xai_str_set(), map(), boolean()}.
+xav_fxret_pass(Fents, Icache, Fxset, Depm, FirstP, Chg) ->
+    case (not (is_list(Fents) andalso Fents =/= [])) of
+        true -> {values, Fxset, Depm, Chg};
+        false ->
+            Fe = al_car(Fents),
+            Nm = case (is_list(Fe) andalso Fe =/= []) of
+                true -> al_str(al_nth(0, Fe));
+                false -> ""
+            end,
+            case ((not (is_list(Fe) andalso Fe =/= [])) orelse
+                (not maps:is_key(Nm, Fxset)) orelse
+                ((not al_truthy(FirstP)) andalso
+                    al_truthy(xav_fxret_deps_ok_p(al_map_get_or(Depm, Nm, nil), Fxset)))) of
+                true -> xav_fxret_pass(al_cdr(Fents), Icache, Fxset, Depm, FirstP, Chg);
+                false ->
+                    {values, Ok, Deps} = xav_fxret_check_fn(Fe, Icache, Fxset),
+                    case al_truthy(Ok) of
+                        true -> xav_fxret_pass(al_cdr(Fents), Icache, Fxset, al_put(Depm, Nm, Deps), FirstP, Chg);
+                        false -> xav_fxret_pass(al_cdr(Fents), Icache, maps:remove(Nm, Fxset), maps:remove(Nm, Depm), FirstP, true)
+                    end
+            end
+    end.
+
+%% Iterate greatest-fixed-point `fn-fx-ret` pruning to convergence (fail closed to empty map if unconverged).
+% local
+% -spec xav_fxret_fix(list(), map(), xai_str_set(), map(), boolean(), integer()) -> xai_str_set().
+xav_fxret_fix(Fents, Icache, Fxset, Depm, FirstP, Steps) ->
+    case (Steps =< 0) of
+        true -> #{};
+        false ->
+            {values, Fx1, Dm1, Chg} = xav_fxret_pass(Fents, Icache, Fxset, Depm, FirstP, nil),
+            case al_truthy(Chg) of
+                true -> xav_fxret_fix(Fents, Icache, Fx1, Dm1, nil, al_wrap((Steps - 1)));
+                false -> Fx1
+            end
+    end.
+
+%% Compute the sound greatest-fixed-point map of user functions in `fents` proven to always return a tagged fixnum.
+% -spec xav_amir_compute_fxret(list(), map()) -> xai_str_set().
+xav_amir_compute_fxret(Fents, Icache) ->
+    S0 = xav_fxret_init_set(Fents, #{}),
+    case (al_len(S0) =:= 0) of
+        true -> S0;
+        false -> xav_fxret_fix(Fents, Icache, S0, #{}, true, 32)
     end.
 
 %% Alien semantics helpers
