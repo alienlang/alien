@@ -134,7 +134,7 @@
        ((res/Ok _) (car pr))))))
 
 ;; True when r is a Result Err matching the expected DbErr message prefix.
-(def- err-has-p ((r (res/Result any dbt/DbErr)) (needle str)) -> bool
+(def- (err-has-p a) ((r (res/Result a dbt/DbErr)) (needle str)) -> bool
   (match r
     ((res/Ok _) nil)
     ((res/Err e) (fx>= (string-find (dbt/db-err-msg e) needle 0) 0))))
