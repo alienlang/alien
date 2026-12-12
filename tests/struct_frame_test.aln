@@ -424,6 +424,18 @@
          (u (ok (f/struct-factor-solve l (f64-vec-set (f64-vec-make n 0.0) (fx- n 2) 1.0) (lim)))))
     (near (f64-vec-ref u (fx- n 2)) 0.3333333333333333 1.0e-5 "500-element cantilever tip")))
 
+;; Checks public struct-cholesky-sym input validation and exact diagonal vs solve-overflow errors.
+(def review-cholesky-sym () -> bool
+  (let ((bad-nan (f64-vec-from-list (list 1.0 (f64/ 0.0 0.0) 0.0 1.0)))
+        (tiny-l (f64-vec-from-list (list 1.0e-300)))
+        (huge-f (f64-vec-from-list (list 1.0e300))))
+    (check (r/err-p (f/struct-cholesky-sym (f64-vec-make 0 0.0) -1)) "struct-cholesky-sym negative n")
+    (check (r/err-p (f/struct-cholesky-sym (f64-vec-make 0 0.0) 2)) "struct-cholesky-sym length mismatch")
+    (check (r/err-p (f/struct-cholesky-sym bad-nan 2)) "struct-cholesky-sym upper-triangle NaN")
+    (check (equal (f/struct-factor-solve tiny-l huge-f (lim)) (r/Err "struct: non-finite linear solve"))
+      "struct-factor-solve overflow reports linear solve error")
+    t))
+
 ;; Hashes actual IEEE outputs rather than only pass booleans or hardcoded oracle values.
 (def main () -> str
   (review-mechanism)
@@ -431,4 +443,5 @@
   (review-hidden-pivot)
   (review-hinge)
   (review-slender)
+  (review-cholesky-sym)
   (cat "STRUCT_FRAME_OK SHA256=" (digest (measurements)) " ALL_TESTS_PASSED"))
