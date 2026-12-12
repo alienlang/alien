@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 155 fns, 0 structs | 9 effectful]
+// [Alien pure view (rust) | 156 fns, 0 structs | 9 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3330,39 +3330,49 @@ pub fn xa_be_a64_leaf_index(funcs: Val, irs: Val, idx: Val) -> Val {
     }
 }
 
-/// Keep the ordinary trampoline unless both independent proofs pass. Only
-/// --lib object callers supply an index; static callbacks never use this path.
-pub fn xa_be_a64_leaf_tramp(d: Val, flbl: Val, idx: Val, general: Val) -> Val {
+/// Build the verified AArch64 register-only leaf body clone of export d (target label flbl) from idx, or nil.
+pub fn xa_be_a64_leaf_clone_try(d: Val, flbl: Val, idx: Val) -> Val {
     let hit = (if idx.is_none() { None } else { idx.get(flbl) });
     let c_sym = xa_ffi_exp_c_sym(d);
     let ps = xa_ffi_exp_params(d);
     let rt = xa_ffi_exp_ret(d).to_string();
     let has_f64 = (if (rt == "f64") { true } else { xa_be_leaf_has_f64_p(ps) });
     let ok_hdr = if pairp(hit) {
-        if (head(general) == vec![sym("lbl"), c_sym]) {
-            if al_truthy(&(xa_be_a64_leaf_sig_ok_p(ps, rt, 0))) {
-                (string_downcase(xa_air_fn_name(head(hit)).to_string()) == string_downcase(xa_ffi_exp_alien_fn(d).to_string()))
-            } else {
-                None
-            }
+        if al_truthy(&(xa_be_a64_leaf_sig_ok_p(ps, rt, 0))) {
+            (string_downcase(xa_air_fn_name(head(hit)).to_string()) == string_downcase(xa_ffi_exp_alien_fn(d).to_string()))
         } else {
             None
         }
     } else {
         None
     };
-    let clone = (if (!al_truthy(&(ok_hdr))) { None } else { (if al_truthy(&(has_f64)) { {
+    if (!al_truthy(&(ok_hdr))) {
+        None
+    } else if al_truthy(&(has_f64)) {
         let lfn = xa_be_leaf_unbox_air(head(hit), ps, rt);
         if lfn.is_none() {
             None
         } else {
             xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, ps, rt)
         }
-    } } else { (if al_truthy(&(xa_be_x64_leaf_air_ok_p(head(hit), ps, rt))) { xa_be_a64_leaf_clone(tail(hit), flbl, c_sym, xa_be_a64_leaf_fix_regs(ps, 0, None), xa_list_len(ps), rt) } else { None }) }) });
+    } else if al_truthy(&(xa_be_x64_leaf_air_ok_p(head(hit), ps, rt))) {
+        xa_be_a64_leaf_clone(tail(hit), flbl, c_sym, xa_be_a64_leaf_fix_regs(ps, 0, None), xa_list_len(ps), rt)
+    } else {
+        None
+    }
+}
+
+/// Keep the ordinary trampoline unless both independent proofs pass.
+pub fn xa_be_a64_leaf_tramp(d: Val, flbl: Val, idx: Val, general: Val) -> Val {
+    let clone = if (pairp(general) && (head(general) == vec![sym("lbl"), xa_ffi_exp_c_sym(d)])) {
+        xa_be_a64_leaf_clone_try(d, flbl, idx)
+    } else {
+        None
+    };
     if clone.is_none() {
         general
     } else {
-        xa_be_a64_leaf_entry(c_sym, ps, clone, general)
+        xa_be_a64_leaf_entry(xa_ffi_exp_c_sym(d), xa_ffi_exp_params(d), clone, general)
     }
 }
 

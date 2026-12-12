@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 155 fns, 0 structs | 9 effectful]
+# [Alien pure view (python) | 156 fns, 0 structs | 9 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3335,9 +3335,8 @@ def xa_be_a64_leaf_index(funcs, irs, idx):
             else idx
         ))
 
-# Keep the ordinary trampoline unless both independent proofs pass. Only
-# --lib object callers supply an index; static callbacks never use this path.
-def xa_be_a64_leaf_tramp(d, flbl, idx, general):
+# Build the verified AArch64 register-only leaf body clone of export d (target label flbl) from idx, or nil.
+def xa_be_a64_leaf_clone_try(d, flbl, idx):
     hit = (None if (idx is None) else idx.get(flbl))
     c_sym = xa_ffi_exp_c_sym(d)
     ps = xa_ffi_exp_params(d)
@@ -3345,25 +3344,37 @@ def xa_be_a64_leaf_tramp(d, flbl, idx, general):
     has_f64 = (True if al_equal(rt, "f64") else xa_be_leaf_has_f64_p(ps))
     ok_hdr = (
         (
-            (
-                al_equal(string_downcase(str(xa_air_fn_name(head(hit)))), string_downcase(str(xa_ffi_exp_alien_fn(d))))
-                if al_truthy(xa_be_a64_leaf_sig_ok_p(ps, rt, 0))
-                else None
-            )
-            if al_equal(head(general), [sym("lbl"), c_sym])
+            al_equal(string_downcase(str(xa_air_fn_name(head(hit)))), string_downcase(str(xa_ffi_exp_alien_fn(d))))
+            if al_truthy(xa_be_a64_leaf_sig_ok_p(ps, rt, 0))
             else None
         )
         if pairp(hit)
         else None
     )
-    clone = (None if (not al_truthy(ok_hdr)) else ((
-        lambda lfn:
-            (None if (lfn is None) else xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, ps, rt))
-    )(xa_be_leaf_unbox_air(head(hit), ps, rt)) if al_truthy(has_f64) else (xa_be_a64_leaf_clone(tail(hit), flbl, c_sym, xa_be_a64_leaf_fix_regs(ps, 0, None), xa_list_len(ps), rt) if al_truthy(xa_be_x64_leaf_air_ok_p(head(hit), ps, rt)) else None)))
+    if (not al_truthy(ok_hdr)):
+        return None
+    elif al_truthy(has_f64):
+        lfn = xa_be_leaf_unbox_air(head(hit), ps, rt)
+        if (lfn is None):
+            return None
+        else:
+            return xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, ps, rt)
+    elif al_truthy(xa_be_x64_leaf_air_ok_p(head(hit), ps, rt)):
+        return xa_be_a64_leaf_clone(tail(hit), flbl, c_sym, xa_be_a64_leaf_fix_regs(ps, 0, None), xa_list_len(ps), rt)
+    else:
+        return None
+
+# Keep the ordinary trampoline unless both independent proofs pass.
+def xa_be_a64_leaf_tramp(d, flbl, idx, general):
+    clone = (
+        xa_be_a64_leaf_clone_try(d, flbl, idx)
+        if (pairp(general) and al_equal(head(general), [sym("lbl"), xa_ffi_exp_c_sym(d)]))
+        else None
+    )
     if (clone is None):
         return general
     else:
-        return xa_be_a64_leaf_entry(c_sym, ps, clone, general)
+        return xa_be_a64_leaf_entry(xa_ffi_exp_c_sym(d), xa_ffi_exp_params(d), clone, general)
 
 # Common entry shape for MIR mutation cases, with a genuinely dead failure block.
 def xa_be_a64_leaf_st_ir(mid):

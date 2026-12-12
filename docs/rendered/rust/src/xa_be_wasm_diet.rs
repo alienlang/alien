@@ -1251,138 +1251,146 @@ fn xa_be_wasm_diet_sym_routines(has_cstr_num: Val) -> Val {
     )
 }
 
-/// Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil
-/// and skips unused nursery mmap when `uses-heap` is nil.
+/// Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil,
+/// skips unused nursery mmap when `uses-heap` is nil, and skips high-TC (>4 KiB) FFI slots in 1-page MCU mode.
 // local
-fn xa_be_wasm_diet_init_tc_routine(uses_syms: Val, uses_heap: Val) -> Val {
-    vec![
-        sym("routine"),
-        "rt_init_main_tc",
+fn xa_be_wasm_diet_init_tc_routine(uses_syms: Val, uses_heap: Val, mcu_p: Val) -> Val {
+    xa_append_fast(
         vec![
-            vec![sym("argc"), sym("i64")],
-            vec![sym("argv"), sym("i64")],
-            vec![sym("nursery_bytes"), sym("i64")]
-        ],
-        sym("->"),
-        None,
-        vec![sym("attrs"), sym("noguard")],
-        if al_truthy(&(uses_heap)) {
+            sym("routine"),
+            "rt_init_main_tc",
             vec![
-                sym("let"),
-                vec![vec![sym("nur"), sym("i64"), vec![sym("call"), "rt_pal_mmap_anon_raw", sym("nursery_bytes")]]],
+                vec![sym("argc"), sym("i64")],
+                vec![sym("argv"), sym("i64")],
+                vec![sym("nursery_bytes"), sym("i64")]
+            ],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            if al_truthy(&(uses_heap)) {
                 vec![
-                    sym("if"),
-                    vec![sym("or"), vec![sym("<="), sym("nur"), 0], vec![sym("u>"), sym("nur"), -4096]],
-                    vec![sym("call-void"), "rt_pal_exit", 1]
-                ],
+                    sym("let"),
+                    vec![vec![sym("nur"), sym("i64"), vec![sym("call"), "rt_pal_mmap_anon_raw", sym("nursery_bytes")]]],
+                    vec![
+                        sym("if"),
+                        vec![sym("or"), vec![sym("<="), sym("nur"), 0], vec![sym("u>"), sym("nur"), -4096]],
+                        vec![sym("call-void"), "rt_pal_exit", 1]
+                    ],
+                    vec![
+                        sym("store"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_semi_size"]],
+                        0,
+                        sym("nursery_bytes")
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("end"), sym("i64"), vec![sym("+"), sym("nur"), sym("nursery_bytes")]]],
+                        vec![sym("tc-store"), sym("nursery-start"), sym("nur")],
+                        vec![sym("tc-store"), sym("nursery-end"), sym("end")],
+                        vec![sym("tc-store"), sym("nursery-size"), sym("nursery_bytes")],
+                        vec![sym("tc-store"), sym("semi-size"), sym("nursery_bytes")],
+                        vec![sym("tc-store"), sym("ffi-saved-hp"), sym("nur")],
+                        vec![sym("tc-store"), sym("ffi-saved-hl"), sym("end")],
+                        vec![sym("hp-set"), sym("nur")],
+                        vec![sym("hl-set"), sym("end")]
+                    ]
+                ]
+            } else {
                 vec![
                     sym("store"),
                     sym("i64"),
                     vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_semi_size"]],
                     0,
                     sym("nursery_bytes")
-                ],
-                vec![
-                    sym("let"),
-                    vec![vec![sym("end"), sym("i64"), vec![sym("+"), sym("nur"), sym("nursery_bytes")]]],
-                    vec![sym("tc-store"), sym("nursery-start"), sym("nur")],
-                    vec![sym("tc-store"), sym("nursery-end"), sym("end")],
-                    vec![sym("tc-store"), sym("nursery-size"), sym("nursery_bytes")],
-                    vec![sym("tc-store"), sym("semi-size"), sym("nursery_bytes")],
-                    vec![sym("tc-store"), sym("ffi-saved-hp"), sym("nur")],
-                    vec![sym("tc-store"), sym("ffi-saved-hl"), sym("end")],
-                    vec![sym("hp-set"), sym("nur")],
-                    vec![sym("hl-set"), sym("end")]
                 ]
-            ]
-        } else {
+            },
             vec![
                 sym("store"),
                 sym("i64"),
-                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_semi_size"]],
+                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_hash_seed"]],
                 0,
-                sym("nursery_bytes")
-            ]
-        },
-        vec![
-            sym("store"),
-            sym("i64"),
-            vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_hash_seed"]],
-            0,
-            -7046029254386353131
-        ],
-        vec![
-            sym("store"),
-            sym("i64"),
-            vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_val_empty_str"]],
-            0,
-            vec![sym("+"), vec![sym("sym-addr"), "rt_str_empty"], 2]
-        ],
-        if al_truthy(&(uses_syms)) {
+                -7046029254386353131
+            ],
             vec![
-                sym("progn"),
+                sym("store"),
+                sym("i64"),
+                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_val_empty_str"]],
+                0,
+                vec![sym("+"), vec![sym("sym-addr"), "rt_str_empty"], 2]
+            ],
+            if al_truthy(&(uses_syms)) {
                 vec![
-                    sym("let"),
-                    vec![vec![sym("tab"), sym("i64"), vec![sym("call"), "rt_pal_mmap_anon_raw", 135168]]],
+                    sym("progn"),
                     vec![
-                        sym("if"),
-                        vec![sym("or"), vec![sym("<="), sym("tab"), 0], vec![sym("u>"), sym("tab"), -4096]],
-                        vec![sym("call-void"), "rt_pal_exit", 1]
+                        sym("let"),
+                        vec![vec![sym("tab"), sym("i64"), vec![sym("call"), "rt_pal_mmap_anon_raw", 135168]]],
+                        vec![
+                            sym("if"),
+                            vec![sym("or"), vec![sym("<="), sym("tab"), 0], vec![sym("u>"), sym("tab"), -4096]],
+                            vec![sym("call-void"), "rt_pal_exit", 1]
+                        ],
+                        vec![
+                            sym("store"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_sym_buckets"]],
+                            0,
+                            sym("tab")
+                        ]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("tv"),
+                                sym("val"),
+                                vec![
+                                    sym("call"),
+                                    "rt_intern_buf_ptr",
+                                    vec![sym("+"), vec![sym("sym-addr"), "rt_wasm_static_str_t"], 16],
+                                    1
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("store"),
+                            sym("val"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_val_t"]],
+                            0,
+                            sym("tv")
+                        ]
+                    ]
+                ]
+            } else {
+                vec![
+                    sym("progn"),
+                    vec![
+                        sym("store"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_wasm_static_sym_t"]],
+                        8,
+                        vec![sym("+"), vec![sym("sym-addr"), "rt_wasm_static_str_t"], 2]
                     ],
                     vec![
                         sym("store"),
                         sym("i64"),
-                        vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_sym_buckets"]],
-                        0,
-                        sym("tab")
-                    ]
-                ],
-                vec![
-                    sym("let"),
-                    vec![
-                        vec![
-                            sym("tv"),
-                            sym("val"),
-                            vec![
-                                sym("call"),
-                                "rt_intern_buf_ptr",
-                                vec![sym("+"), vec![sym("sym-addr"), "rt_wasm_static_str_t"], 16],
-                                1
-                            ]
-                        ]
-                    ],
-                    vec![
-                        sym("store"),
-                        sym("val"),
                         vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_val_t"]],
                         0,
-                        sym("tv")
+                        vec![sym("+"), vec![sym("sym-addr"), "rt_wasm_static_sym_t"], 3]
                     ]
                 ]
-            ]
+            }
+        ],
+        if al_truthy(&(mcu_p)) {
+            None
         } else {
             vec![
-                sym("progn"),
-                vec![
-                    sym("store"),
-                    sym("i64"),
-                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_wasm_static_sym_t"]],
-                    8,
-                    vec![sym("+"), vec![sym("sym-addr"), "rt_wasm_static_str_t"], 2]
-                ],
-                vec![
-                    sym("store"),
-                    sym("i64"),
-                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_val_t"]],
-                    0,
-                    vec![sym("+"), vec![sym("sym-addr"), "rt_wasm_static_sym_t"], 3]
-                ]
+                vec![sym("tc-store"), sym("ffi-saved-hp"), vec![sym("hp-get")]],
+                vec![sym("tc-store"), sym("ffi-saved-hl"), vec![sym("hl-get")]],
+                vec![sym("tc-store"), sym("ffi-tramp-prev"), 1]
             ]
-        },
-        vec![sym("tc-store"), sym("ffi-saved-hp"), vec![sym("hp-get")]],
-        vec![sym("tc-store"), sym("ffi-saved-hl"), vec![sym("hl-get")]],
-        vec![sym("tc-store"), sym("ffi-tramp-prev"), 1]
-    ]
+        }
+    )
 }
 
 /// Compact `rt_b_number_to_string` (dropping the 2.4 KiB `rt_d_w1n_i100_strs` table and pruning `rt_w1n_fmt_big` when
@@ -7964,7 +7972,7 @@ fn xa_be_wasm_diet_ffi_fix_routines() -> Val {
 
 /// Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 // local
-fn xa_be_wasm_rt_diet_overrides_for(caps: Val, rt_set: Val, compact_p: Val, ffi_fix_p: Val) -> Val {
+fn xa_be_wasm_rt_diet_overrides_for(caps: Val, rt_set: Val, compact_p: Val, ffi_fix_p: Val, mcu_p: Val) -> Val {
     let uses_syms = (!caps.get("uses-syms").is_none());
     let uses_heap = (!caps.get("uses-heap").is_none());
     let has_big = (!caps.get("has-big").is_none());
@@ -7986,7 +7994,7 @@ fn xa_be_wasm_rt_diet_overrides_for(caps: Val, rt_set: Val, compact_p: Val, ffi_
             vec![sym("ret")]
         ],
         cons(
-            xa_be_wasm_diet_init_tc_routine(uses_syms, uses_heap),
+            xa_be_wasm_diet_init_tc_routine(uses_syms, uses_heap, mcu_p),
             xa_append_fast(
                 xa_be_wasm_diet_gc_hooks(uses_syms, rt_set, compact_p),
                 xa_append_fast(
@@ -8862,14 +8870,14 @@ fn xa_be_wasm_eb_zb_loop(nms: Val, base_fmap: Val, ovrmap: Val, acc: Val) -> Val
 
 /// Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
 // local
-fn xa_be_wasm_rt_fixpoint(rem: Val, caps: Val, vis: Val, st0: Val, rt_full_set: Val, own_base: Val, base_roots: Val, td: Val, bclo_tbl: Val, compact_p: Val, eb_fmap: Val, ffi_fix_p: Val) -> Val {
+fn xa_be_wasm_rt_fixpoint(rem: Val, caps: Val, vis: Val, st0: Val, rt_full_set: Val, own_base: Val, base_roots: Val, td: Val, bclo_tbl: Val, compact_p: Val, eb_fmap: Val, ffi_fix_p: Val, mcu_p: Val) -> Val {
     let ovrs0 = xa_append_fast(
         own_base,
         xa_append_fast(
             xa_be_wasm_rt_override_routines(),
             xa_append_fast(
                 xa_be_wasm_bulk_rt_overrides(),
-                xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p, ffi_fix_p)
+                xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p, ffi_fix_p, mcu_p)
             )
         )
     );
@@ -8886,7 +8894,7 @@ fn xa_be_wasm_rt_fixpoint(rem: Val, caps: Val, vis: Val, st0: Val, rt_full_set: 
     } else if (rem <= 1) {
         panic!("{}", "xa-be-wasm: runtime capability/shaking fixpoint did not converge");
     } else {
-        xa_be_wasm_rt_fixpoint(al_wrap((rem - 1)), caps_next, vis_next, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p)
+        xa_be_wasm_rt_fixpoint(al_wrap((rem - 1)), caps_next, vis_next, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p, mcu_p)
     }
 }
 
@@ -9083,9 +9091,8 @@ fn xa_be_wasm_find_fn(nm: Val, fns: Val) -> Val {
     }
 }
 
-/// Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
-/// Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
-pub fn xa_be_wasm_build_rt(td: Val, lmod: Val, cmod: Val, dm: Val, bclo_flbls: Val, bclo_refs0: Val, exps: Val, exts: Val, caps0: Val) -> Val {
+/// Build and tree-shake the Wasm runtime with optional MCU zero-pointer-FFI shaking (`allow-mcu`).
+pub fn xa_be_wasm_build_rt_mode(td: Val, lmod: Val, cmod: Val, dm: Val, bclo_flbls: Val, bclo_refs0: Val, exps: Val, exts: Val, caps0: Val, lib_p: Val, allow_mcu: Val) -> Val {
     let bclo_tbl = xa_air_rt_bclo_table();
     let ufns = xa_air_mod_funcs(lmod);
     let ffi_fix_p = (if pairp(exps) { xa_be_wasm_exps_fix_p(exps, ufns) } else { None });
@@ -9094,7 +9101,17 @@ pub fn xa_be_wasm_build_rt(td: Val, lmod: Val, cmod: Val, dm: Val, bclo_flbls: V
     } else {
         caps0
     };
-    let r0 = xa_be_wasm_root_fns(ufns, dm, xa_append_fast(bclo_flbls, vec!["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"]));
+    let mcu_p = if al_truthy(&(allow_mcu)) {
+        xa_be_wasm_mcu_cand_p(td, lib_p, caps_in, exps, exts, bclo_flbls, ufns)
+    } else {
+        None
+    };
+    let seed_rt = if al_truthy(&(mcu_p)) {
+        vec!["rt_init_main_tc"]
+    } else {
+        vec!["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"]
+    };
+    let r0 = xa_be_wasm_root_fns(ufns, dm, xa_append_fast(bclo_flbls, seed_rt));
     let r1 = (if pairp(bclo_flbls) { cons("rt_err_arity_clo", r0) } else { r0 });
     let r2 = (if pairp(exps) { xa_be_wasm_exp_roots(exps, r1) } else { r1 });
     let r3a = if (pairp(exts) || al_truthy(&(caps_in.get("uses-ffi-cleanup")))) {
@@ -9151,7 +9168,7 @@ pub fn xa_be_wasm_build_rt(td: Val, lmod: Val, cmod: Val, dm: Val, bclo_flbls: V
     );
     let fast_forms = if al_truthy(&(fast_try)) {
         cons(
-            xa_be_wasm_diet_init_tc_routine(None, None),
+            xa_be_wasm_diet_init_tc_routine(None, None, None),
             cons(
                 vec![
                     sym("routine"),
@@ -9200,15 +9217,15 @@ pub fn xa_be_wasm_build_rt(td: Val, lmod: Val, cmod: Val, dm: Val, bclo_flbls: V
     if (al_truthy(&(fast_try)) && al_truthy(&(xa_be_wasm_all_fast_ok_p(map_keys(fvis), nth(1, fst))))) {
         let ofrms = xa_be_wasm_pick_own(map_keys(nth(5, fst)), fvis, nth(4, fst), HashMap::new(), None);
         let ofns = xa_air_rt_lower_routines(ofrms, td, nth(2, fst));
-        vec![None, ofns, HashMap::new(), HashMap::new(), None, caps_in, bclo_refs0]
+        vec![None, ofns, HashMap::new(), HashMap::new(), None, caps_in, bclo_refs0, None]
     } else {
-        xa_be_wasm_build_rt_general(td, cmod, r6, own_base, bclo_refs0, bclo_tbl, caps_in, ffi_fix_p)
+        xa_be_wasm_build_rt_general(td, cmod, r6, own_base, bclo_refs0, bclo_tbl, caps_in, ffi_fix_p, mcu_p)
     }
 }
 
 /// General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
 // local
-fn xa_be_wasm_build_rt_general(td: Val, cmod: Val, roots: Val, own_base: Val, bclo_refs0: Val, bclo_tbl: Val, caps0: Val, ffi_fix_p: Val) -> Val {
+fn xa_be_wasm_build_rt_general(td: Val, cmod: Val, roots: Val, own_base: Val, bclo_refs0: Val, bclo_tbl: Val, caps0: Val, ffi_fix_p: Val, mcu_p: Val) -> Val {
     let wo = nth(8, td);
     let compact_p = ((!wo.is_none()) && (!wo.get("compact").is_none()));
     let forms = xa_air_rt_full_merged_forms_for(td);
@@ -9237,7 +9254,7 @@ fn xa_be_wasm_build_rt_general(td: Val, cmod: Val, roots: Val, own_base: Val, bc
     ];
     let base_roots = xa_append_fast(sys_roots, roots);
     let eb_fmap = xa_be_wasm_eb_collect_forms(forms, HashMap::new());
-    let fp = xa_be_wasm_rt_fixpoint(16, caps0, None, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p);
+    let fp = xa_be_wasm_rt_fixpoint(16, caps0, None, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p, mcu_p);
     let caps = nth(0, fp);
     let vis = nth(1, fp);
     let st = nth(2, fp);
@@ -9251,7 +9268,7 @@ fn xa_be_wasm_build_rt_general(td: Val, cmod: Val, roots: Val, own_base: Val, bc
     let bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod));
     let rt_dm = xa_air_build_data_map_loop(rt_mod_data, HashMap::new());
     let rt_lbl_map = xa_air_rt_add_tramp_lbls(nth(3, st));
-    vec![rfns, own_fns, rt_dm, rt_lbl_map, rt_mod_data, caps, bclo_refs1]
+    vec![rfns, own_fns, rt_dm, rt_lbl_map, rt_mod_data, caps, bclo_refs1, mcu_p]
 }
 
 /// Return the first missing runtime dependency name for stub `nm` in `mc`, or nil when all required helpers exist.

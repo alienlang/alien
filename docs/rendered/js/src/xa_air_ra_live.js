@@ -4397,7 +4397,7 @@ function xaAirRaLxRelocFixed(fi, rs, s, cx, active, pm, used) {
     return null;
   } else {
     const v = tail(tail(ent));
-    if (((al_vec_ref(v, 2n) < 0n) ||
+    if (((al_vec_ref(v, 2n) <= 0n) ||
       (!(al_vec_ref(v, 6n) === null)) ||
       (!(xaAirRaIvEin(v) === null)) ||
       (!(xaAirRaIvEout(v) === null)) ||
