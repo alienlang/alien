@@ -5657,7 +5657,7 @@ fun xaAirPtwPostFnsData(fns: Any?, modData: Any?): Any? {
     val fns1b = xaAirOptLInlineRoLoopFns(fns1)
     val fns2 = xaAirIpaSvnmPromoteX64(fns1b)
     val roFns = xaAirPwfRoFns(fns2, emptyMap())
-    return xaAirPtwPostFnsRo(fns2, roFns, null)
+    return xaAirOptLInlineStraightMod(xaAirPtwPostFnsRo(fns2, roFns, null))
 }
 
 fun xaAirPtwPostFnsRo(fns: Any?, roFns: Any?, acc: Any?): Any? {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 109 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 111 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2404,11 +2404,59 @@ pub fn xa_be_x64_leaf_chk_loop_td(params: Val, pos: Val, gi: Val, win64_p: Val, 
     }
 }
 
+/// Count total non-f64 (GPR) parameters in `params`.
+// local
+fn xa_be_x64_leaf_cnt_gpr(params: Val, n: Val) -> Val {
+    if params.is_none() {
+        n
+    } else {
+        xa_be_x64_leaf_cnt_gpr(tail(params), (if (xa_be_x64_param_fty(head(params)) == "f64") { n } else { al_wrap((n + 1)) }))
+    }
+}
+
+/// Fast SysV path for 2..5 GPR params with >=2 `i64`/`int` args: accumulate `(arg + 2^60)` via OR into `rax`
+/// (using unused volatile `r9`) and perform ONE `shr rax, 61; or r11, rax` instead of N serial shifts.
+// local
+fn xa_be_x64_leaf_chk_i64_or_loop(params: Val, gi: Val, seen_i64: Val, acc: Val) -> Val {
+    if params.is_none() {
+        if al_truthy(&(seen_i64)) {
+            cons(vec![25, 11, 0], cons(vec![35, 0, 61], acc))
+        } else {
+            acc
+        }
+    } else {
+        let fty = xa_be_x64_param_fty(head(params));
+        if (fty == "f64") {
+            xa_be_x64_leaf_chk_i64_or_loop(tail(params), gi, seen_i64, acc)
+        } else {
+            let reg = nth(gi, vec![7, 6, 2, 1, 8, 9]);
+            if ((fty == "i64") || (fty == "int")) {
+                let a1 = if al_truthy(&(seen_i64)) {
+                    cons(vec![25, 0, 9], cons(vec![148, 9, reg, 10, 0, 0], acc))
+                } else {
+                    cons(vec![148, 0, reg, 10, 0, 0], acc)
+                };
+                xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), true, a1)
+            } else if ((fty == "u64") || (fty == "c-ptr")) {
+                let a1 = cons(vec![25, 11, 9], cons(vec![35, 9, 60], cons(vec![1, 9, reg], acc)));
+                xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), seen_i64, a1)
+            } else {
+                xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), seen_i64, acc)
+            }
+        }
+    }
+}
+
 /// Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
 pub fn xa_be_x64_leaf_chk_args_td(params: Val, win64_p: Val, acc: Val) -> Val {
-    let use_bias = (xa_be_x64_leaf_cnt_i64(params, 0) >= 2);
+    let ni64 = xa_be_x64_leaf_cnt_i64(params, 0);
+    let use_bias = (ni64 >= 2);
     let a0 = (if al_truthy(&(use_bias)) { cons(vec![4, 10, 1152921504606846976], acc) } else { acc });
-    xa_be_x64_leaf_chk_loop_td(params, 0, 0, win64_p, use_bias, a0)
+    if (al_truthy(&(use_bias)) && (!al_truthy(&(win64_p))) && (xa_be_x64_leaf_cnt_gpr(params, 0) <= 5)) {
+        xa_be_x64_leaf_chk_i64_or_loop(params, 0, None, a0)
+    } else {
+        xa_be_x64_leaf_chk_loop_td(params, 0, 0, win64_p, use_bias, a0)
+    }
 }
 
 /// Pack Win64 positional arguments (`pos -> gi` for GPRs, `pos -> fi` for XMMs; always `gi <= pos` and `fi <= pos` so

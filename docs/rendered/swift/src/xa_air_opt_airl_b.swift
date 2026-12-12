@@ -4964,7 +4964,7 @@ func xaAirOptLKindGuardFold(_ fn: Any?) -> Any? {
 /// FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 /// W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 func xaAirOptLFnPre(_ fn0: Any?) -> Any? {
-    let f0 = xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))))
+    let f0 = xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))))
     let f1 = xaAirOptLicmFn(xaAirOptLicmVsumFn(f0))
     let caps1 = xaAirFnCaps(f1)
     let f2 = ({

@@ -2961,7 +2961,7 @@
     (if (not (pairp ent))
       nil
       (let ((v (cdr (cdr ent))))
-        (if (or (fx< (vec-ref v 2) 0) (not (null (vec-ref v 6)))
+        (if (or (fx<= (vec-ref v 2) 0) (not (null (vec-ref v 6)))
                 (not (null (xa-air-ra-iv-ein v))) (not (null (xa-air-ra-iv-eout v)))
                 (not (null (xa-air-ra-iv-croot v))))
           nil

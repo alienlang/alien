@@ -2186,7 +2186,8 @@ export function xacAppleAcrObjArgv(opts: XacOpts, compiler: string, objPath: str
   const rTc = xacPushOptFlag(rBase, "--strict-types", (opts.get("strict-types") ?? null));
   const r0 = append([objPath, "--out-obj", xacTargetName(opts), "--target", "--"], rTc);
   const r1 = xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts));
-  const r2 = xacPushOptKv(r1, "--lib-prefix", (opts.get("lib-prefix") ?? null));
+  const r1f = xacPushOptFlag(r1, "--freestanding", (opts.get("freestanding") ?? null));
+  const r2 = xacPushOptKv(r1f, "--lib-prefix", (opts.get("lib-prefix") ?? null));
   const r2a = xacPushOptKv(r2, "--gc-size", (opts.get("gc-size") ?? null));
   const r2b = xacPushOptKv(r2a, "--emit-header", (opts.get("emit-header") ?? null));
   const r2c = xacPushOptKv(r2b, "--emit-modulemap", (opts.get("emit-modulemap") ?? null));
@@ -2226,7 +2227,8 @@ export function xacStockObjCompileArgv(opts: XacOpts, compiler: string, objPath:
     ]
   );
   const r1 = xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts));
-  const r2 = xacPushOptKv(r1, "--lib-prefix", (opts.get("lib-prefix") ?? null));
+  const r1f = xacPushOptFlag(r1, "--freestanding", (opts.get("freestanding") ?? null));
+  const r2 = xacPushOptKv(r1f, "--lib-prefix", (opts.get("lib-prefix") ?? null));
   const r3a = xacPushOptKv(r2, "--emit-header", (opts.get("emit-header") ?? null));
   const r3 = xacPushOptKv(r3a, "--emit-modulemap", (opts.get("emit-modulemap") ?? null));
   const r4 = xacPushOptKv(r3, "--minos", (opts.get("minos") ?? null));

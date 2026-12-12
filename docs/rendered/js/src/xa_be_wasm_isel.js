@@ -2594,7 +2594,7 @@ function xaBeWasmHostEnter(fx, mc, acc) {
     i64(xaBeWasmHostRecSize()),
     op(125n),
     ltee(ta),
-    i64(xaBeWasmShadowSoft()),
+    i64(xaBeWasmShadowSoftMc(mc)),
     op(83n),
     trapIf("rt_sb_stack_err", mc),
     lget(ta),
