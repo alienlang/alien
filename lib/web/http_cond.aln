@@ -436,9 +436,13 @@
              ((fx<= total 0) (RangeNone))
              (t (RangeOk (if (fx>= k total) 0 (fx- total k)) (fx- total 1)))))
       ((RangeFrom st)
-       (if (or (fx<= total 0) (fx>= st total)) (RangeNotSatisfiable) (RangeOk st (fx- total 1))))
+       (cond ((fx< st 0) (RangeNone))
+             ((or (fx<= total 0) (fx>= st total)) (RangeNotSatisfiable))
+             (t (RangeOk st (fx- total 1)))))
       ((RangeFromTo st en)
-       (if (or (fx<= total 0) (fx>= st total)) (RangeNotSatisfiable) (RangeOk st (if (fx>= en total) (fx- total 1) en))))))
+       (cond ((or (fx< st 0) (fx< en st)) (RangeNone))
+             ((or (fx<= total 0) (fx>= st total)) (RangeNotSatisfiable))
+             (t (RangeOk st (if (fx>= en total) (fx- total 1) en)))))))
 
   ;; The one Range field line of a request, or nil when absent or repeated: RFC 9110 5.3 joins repeated lines into one
   ;; comma list, which is a multi-range (or malformed) field and is ignored.

@@ -70,6 +70,12 @@
 (import raster :as r)
 (import unicode :as uc)
 (import browser.text_engine :as te)
+(import browser.bitmap_types :as bt)
+(import browser.web_wasm_bridge :as wb)
+(import browser.js_dom_v11 :as d11)
+(import browser.js_builtins :as bi)
+(import browser.storage :as bst)
+(import browser.web_style :as ws)
 
 ;; Counts a passing check, or prints the case name and poisons the count.
 (def check ((ok bool) (name str) (passed i64)) -> i64 !io
@@ -2659,6 +2665,111 @@
                    "r627-grid-span-bounds" p)))
     p))
 
+;; Wrapper ADT for testing O(1)-stack deeply nested arrays in `js_dom_v11/join-array-p`.
+(data R677Box (R677Leaf (s str)) (R677Arr (xs (vec R677Box))))
+
+;; Build a depth-k nested R677Arr chain around acc.
+(def- mk-deep-arr-r677 ((k i64) (acc R677Box)) -> R677Box
+  (if (fx<= k 0) acc (mk-deep-arr-r677 (fx- k 1) (R677Arr (vec acc)))))
+
+;; Build a depth-k nested LegacyNode chain around leaf.
+(def- mk-deep-ln-r677 ((k i64) (acc lp/LegacyNode)) -> lp/LegacyNode
+  (if (fx<= k 0) acc (mk-deep-ln-r677 (fx- k 1) (lp/make-legacynode "div" (map) "" (list acc) k))))
+
+;; Record k distinct history items into BrowserStorage to exercise O(1)-stack list maintenance.
+(def- fill-hist-r677 ((s bst/BrowserStorage) (k i64)) -> bst/BrowserStorage
+  (if (fx<= k 0)
+    s
+    (match (bst/storage-history-record s (cat "https://example.com/" (str k)) "t" k)
+      ((res/Ok s1) (fill-hist-r677 s1 (fx- k 1)))
+      ((res/Err _) s))))
+
+;; O(1)-stack Wasm32 --wasm-no-tail-call seals across web_media_scan, js_builtins, js_dom_v11, storage, web_style, and web_grid_table.
+(def- test-r677-browser-stack-seals ((p0 i64)) -> i64 !io
+  (let* (;; 1. web_media_scan: 4000 flat <script></script> tags + 1 image stays O(1) stack.
+         (h4k (cat (rep-str "<script></script>" 4000 (strbuf-new 70000)) "<img src=\"https://example.com/a.png\">"))
+         (sr (wms/web-extract-all-subresources "https://example.com/" h4k 8 24 16))
+         (p (check (and (fx= (len (at sr 0)) 0) (fx= (len (at sr 1)) 1))
+                   "r677-web-media-scan-o1-stack" p0))
+         ;; 2. js_builtins/body-end: 3000 nested if(0)...x=1; never overflows stack, plus linear class-update remove.
+         (if3k (cat (rep-str "if(0)" 3000 (strbuf-new 16000)) "x=1;"))
+         (jr (js/js-exec-source if3k (js/js-realm-new (map)) (lim/browser-default-limits)))
+         (p (check (and (res/err-p jr)
+                        (equal (bi/class-update "a b c b d" "remove" "b") "a c d"))
+                   "r677-js-body-end-o1-stack-and-class-remove" p))
+         ;; 3. js_dom_v11/join-array-p: 2000-deep nested array + mixed separators + cap enforcement.
+         (deep-a (mk-deep-arr-r677 2000 (R677Leaf "ok")))
+         (is-a (lambda ((b R677Box)) -> (? (vec R677Box)) (match b ((R677Arr xs) xs) ((R677Leaf _) nil))))
+         (is-n (lambda ((b R677Box)) -> bool nil))
+         (to-s (lambda ((b R677Box)) -> str (match b ((R677Leaf s) s) ((R677Arr _) ""))))
+         (j-deep (d11/join-array-p (vec deep-a) 0 "-" (strbuf-new 16) 65536 is-a is-n to-s))
+         (j-mix (d11/join-array-p (vec (R677Arr (vec)) (R677Leaf "a") (R677Arr (vec (R677Leaf "b") (R677Arr (vec (R677Leaf "c"))))))
+                                  0 "-" (strbuf-new 16) 65536 is-a is-n to-s))
+         (p (check (and (equal j-deep (res/Ok "ok")) (equal j-mix (res/Ok "-a-b,c")))
+                   "r677-join-array-p-o1-stack" p))
+         ;; 4. storage: 1100 history records stay O(1) stack and cap cleanly at 1024.
+         (st1 (fill-hist-r677 (bst/storage-new) 1100))
+         (p (check (and (fx= (len (bst/browserstorage-history st1)) 1024)
+                        (fx= (len (bst/storage-history-search st1 "example.com/1" 10)) 10))
+                   "r677-storage-history-o1-stack" p))
+         ;; 5. web_style & web_grid_table: 2000-deep LegacyNode tree stays O(1) stack.
+         (ln2k (mk-deep-ln-r677 2000 (lp/make-legacynode "#text" (map) "hi" nil 0)))
+         (wk (wgt/walk-dom-keys-nojs nil nil (list ln2k) (map) 0))
+         (p (check (and (equal (ws/text-of-cap ln2k 64) "hi")
+                        (fx= (ws/text-len-cap (list ln2k) 0 64) 2)
+                        (fx= (wgt/count-ignored (list ln2k) 0) 0)
+                        (fx= (cdr wk) 0))
+                   "r677-dom-walkers-o1-stack" p)))
+    p))
+
+;; 61-bit overflow, div-by-zero, and URL host/origin security seals.
+(def- test-r677-browser-seals ((p0 i64)) -> i64 (!io !try)
+  (let* ((p (test-r677-browser-stack-seals p0))
+         ;; 6. bitmap_types/blit-bitmap-xy! rejects w=2^30, h=2^30 before (fxshl (fx* w h) 2) wraps to 0.
+         (b-ovf (res/from-try (xa-try (lambda ()
+                  (let* (((b !u8-vec) (u8-vec-make 16 0))
+                         (src (u8-vec-make 16 255))
+                         ((b2 !u8-vec) (bt/blit-bitmap-xy! b 1073741824 1073741824 (r/clip-rect 0 0 8 8) 0 0 8 8 src 2 2)))
+                    (u8-vec-len b2))))))
+         (p (check (match b-ovf ((res/Ok n) (fx= n 16)) ((res/Err _) nil))
+                   "r677-blit-bitmap-xy-61bit-overflow" p))
+         ;; 7. web_v16_fx/v16-filter-layer-composite-fb! & v16-paint-transformed-solid! guard dev-w*dev-h 61-bit wrap.
+         (fx-ovf (res/from-try (xa-try (lambda ()
+                   (let* (((fb !u8-vec) (u8-vec-make 16 0))
+                          (ly (w16fx/make-filterlayerv16 0 0 2 2 (u8-vec-make 16 255) (u8-vec-make 4 255) t))
+                          ((fb2 !u8-vec) (w16fx/v16-filter-layer-composite-fb! fb 1073741824 1073741824 ly)))
+                     (u8-vec-len fb2))))))
+         (p (check (match fx-ovf ((res/Ok n) (fx= n 16)) ((res/Err _) nil))
+                   "r677-v16fx-composite-61bit-overflow" p))
+         ;; 8. web_wasm_bridge/wb-strip-rows guards u <= 0 against division by zero.
+         (p (check (and (fx> (wb/wb-strip-rows 800 0) 0) (fx> (wb/wb-strip-rows 800 -4) 0))
+                   "r677-wb-strip-rows-div0-guard" p))
+         ;; 9. web_v17/v17-find-step-idx stays exact for matches > 2^59 without 61-bit wrap.
+         (p (check (and (fx= (w17/v17-find-step-idx 1000000000000000000 900000000000000000 1) 900000000000000001)
+                        (fx= (w17/v17-find-step-idx 1000000000000000000 0 -1) 999999999999999999))
+                   "r677-v17-find-step-idx-61bit-exact" p))
+         ;; 10. web_v16/v16-parse-grid-tracks avoids 61-bit wrap on large avail * milli-fr and large avail * pct.
+         (gt-fr (w16/v16-parse-grid-tracks "1000000fr" 2000000000 0))
+         (gt-pct (w16/v16-parse-grid-tracks "50%" 20000000000 0))
+         (p (check (and (fx= (at (car gt-fr) 0) 2000000000)
+                        (fx= (at (car gt-pct) 0) 10000000000))
+                   "r677-v16-grid-tracks-61bit-safe" p))
+         ;; 11. js_dom_v15/v15-url-parse rejects forbidden host chars & malformed IPv6, opaque origin for javascript:.
+         (u-js (d15/v15-url-parse "javascript://example.com/%0aalert(1)" ""))
+         (u-js-ok (match u-js
+                    ((res/Ok u)
+                     (let ((rb (d15/v15-url-rebuild-with-search u "a=1")))
+                       (and (equal (d15/parsedurl-origin u) "null")
+                            (equal (d15/parsedurl-origin rb) "null")
+                            (equal (d15/parsedurl-href rb) "javascript://example.com/%0aalert(1)?a=1"))))
+                    ((res/Err _) nil)))
+         (p (check (and (res/err-p (d15/v15-url-parse "https://evil.com <script>/" ""))
+                        (res/err-p (d15/v15-url-parse "https://evil.com\"x/" ""))
+                        (res/err-p (d15/v15-url-parse "https://[not-ipv6]/" ""))
+                        u-js-ok)
+                   "r677-v15-url-host-and-opaque-origin" p)))
+    p))
+
 ;; main.
 (def main () -> i64 (!io !try)
   (let* ((p1 (test-css 0))
@@ -2681,7 +2792,7 @@
          (p20 (test-blit2d-overflow-and-bounds p19))
          (p21 (test-v9-media-forms-find-hardening p20))
          (p22 (test-v13-r218d-seals (test-v12-r218b-seals (test-v12-audit-regressions p21))))
-         (p23 (test-r627-browser-seals (test-r493-wasm-stack-and-v18-seals (test-r536-wasm-stack-seals (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22))))))))))))
+         (p23 (test-r677-browser-seals (test-r627-browser-seals (test-r493-wasm-stack-and-v18-seals (test-r536-wasm-stack-seals (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22)))))))))))))
     (if (< p23 0)
       (error "FAIL: test_browser_regress failed")
       (progn (print (cat "[PASS] test_browser_regress: " (str p23) "/" (str p23) " regression checks PASSED\n")) 0))))

@@ -117,7 +117,8 @@
            (y1 (if (fx< ry1 (sc/cliprect-y1 clip)) ry1 (sc/cliprect-y1 clip)))
            (x0c (if (fx< x0 0) 0 x0)) (y0c (if (fx< y0 0) 0 y0))
            (x1c (if (fx> x1 w) w x1)) (y1c (if (fx> y1 h) h y1)))
-      (if (or (fx<= w 0) (fx<= h 0) (fx< (u8-vec-len buf) (fxshl (fx* w h) 2))
+      (if (or (fx<= w 0) (fx<= h 0) (fx> w 65536) (fx> h 65536) (fx> (fx* w h) 67108864)
+              (fx< (u8-vec-len buf) (fxshl (fx* w h) 2))
               (fx>= x0c x1c) (fx>= y0c y1c) (fx<= sw 0) (fx<= sh 0)
               (fx> sw 16384) (fx> sh 16384) (fx< (u8-vec-len src) (fxshl (fx* sw sh) 2)))
         buf
