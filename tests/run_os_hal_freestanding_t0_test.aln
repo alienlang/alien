@@ -711,6 +711,29 @@
                       "[PASS] NEG-11: x64 -8192(%rbp) red-zone rejected")) t)
       (progn (print-err "[FAIL] NEG-11: %rbp red-zone or a64 negative post-index not rejected") nil))))
 
+;; NEG-12: pre-FP push red-zone (-24(%rbp) with 0 below-%rbp frame) and mutated FP->SP restores (x64+a64) must be rejected.
+(def- run-neg12-fp-anchor-and-clobber ((clang str) (lld str) (work str) (has-a64 bool)) -> bool (!io !fs !exec)
+  (let* ((ok-pre (audit-asm-must-fail clang lld work "neg12pre" "x64"
+                   (cat ".text\n.globl _start\n.type _start, %function\n_start:\n"
+                        "  push %r12\n  push %r13\n  push %rbp\n  mov %rsp, %rbp\n"
+                        "  movq %rax, -24(%rbp)\n  pop %rbp\n  pop %r13\n  pop %r12\n  ret\n")
+                   "below-%rbp"))
+         (ok-mx (audit-asm-must-fail clang lld work "neg12mx" "x64"
+                  (cat ".text\n.globl _start\n.type _start, %function\n_start:\n"
+                       "  mov %rsp, %rbp\n  sub $8192, %rbp\n  mov %rbp, %rsp\n  ret\n")
+                  "frame-pointer restore"))
+         (ok-ma (if (not has-a64)
+                  t
+                  (audit-asm-must-fail clang lld work "neg12ma" "a64"
+                    (cat ".text\n.globl _start\n.type _start, %function\n_start:\n"
+                         "  sub x29, sp, #4096\n  sub x29, x29, #4096\n  mov sp, x29\n  ret\n")
+                    "frame-pointer restore"))))
+    (if (and ok-pre ok-mx ok-ma)
+      (progn (print (if has-a64
+                      "[PASS] NEG-12: x64 pre-FP push red-zone and mutated FP->SP restore (x64+a64) rejected"
+                      "[PASS] NEG-12: x64 pre-FP push red-zone and mutated FP->SP restore (x64) rejected")) t)
+      (progn (print-err "[FAIL] NEG-12: pre-FP push red-zone or mutated FP->SP restore not rejected") nil))))
+
 ;; ---------------------------------------------------------------------------
 ;; 5. Main Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -795,7 +818,8 @@
                        (n8 (run-neg8-tailcall clang lld work))
                        (n9 (run-neg9-unmodelled clang lld work has-a64))
                        (n10 (run-neg10-redzone-condbr-spinor clang lld work has-a64))
-                       (n11 (run-neg11-rbp-and-a64-postidx clang lld work has-a64)))
-                  (if (and ok1 ok2 ok3 ok4 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11)
+                       (n11 (run-neg11-rbp-and-a64-postidx clang lld work has-a64))
+                       (n12 (run-neg12-fp-anchor-and-clobber clang lld work has-a64)))
+                  (if (and ok1 ok2 ok3 ok4 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11 n12)
                     (progn (print "=== T0 FREESTANDING HW-HAL SUITE: ALL CHECKS PASSED ===") 0)
                     (progn (print-err "=== T0 FREESTANDING HW-HAL SUITE: FAILED ===") 1)))))))))))
