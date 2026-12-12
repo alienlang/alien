@@ -1470,7 +1470,15 @@ fn xa_air_rt_w2p_lock_part_05() -> Val {
                                                 vec![sym("nv"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 8]],
                                                 vec![sym("fnv"), sym("i64"), vec![sym("call"), "rt_w1s_freeze_val", sym("nv")]]
                                             ],
-                                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 8, sym("fnv")],
+                                            vec![
+                                                sym("if"),
+                                                vec![sym("!="), sym("fnv"), sym("nv")],
+                                                vec![
+                                                    sym("progn"),
+                                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cur")], 8, sym("fnv")],
+                                                    vec![sym("set!"), sym("need_gc"), 1]
+                                                ]
+                                            ],
                                             vec![sym("set!"), sym("pa"), vec![sym("+"), sym("cur"), 24]]
                                         ]
                                     ],
@@ -1555,6 +1563,7 @@ fn xa_air_rt_w2p_lock_part_05() -> Val {
                                                 vec![sym("loadx"), sym("i64"), vec![sym("i64->ptr"), sym("bkts")], sym("wbkt"), 8, 0]
                                             ]
                                         ],
+                                        vec![sym("if"), vec![sym("!="), sym("fnv"), sym("nv")], vec![sym("set!"), sym("need_gc"), 1]],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("wcur")], 8, sym("fnv")],
                                         vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("wcur")], 24, sym("head")],
                                         vec![sym("storex"), sym("i64"), vec![sym("i64->ptr"), sym("bkts")], sym("wbkt"), 8, 0, sym("wcur")]

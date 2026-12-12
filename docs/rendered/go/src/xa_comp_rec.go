@@ -5646,7 +5646,7 @@ func xaAirPtwPostFnsData(fns any, modData any) any {
 	fns1b := xaAirOptLInlineRoLoopFns(fns1)
 	fns2 := xaAirIpaSvnmPromoteX64(fns1b)
 	roFns := xaAirPwfRoFns(fns2, map[any]any{})
-	return xaAirOptLInlineStraightMod(xaAirPtwPostFnsRo(fns2, roFns, nil))
+	return xaAirWproofLCheckPreIpa(xaAirOptLInlineStraightMod(xaAirPtwPostFnsRo(fns2, roFns, nil)), nil)
 }
 
 func xaAirPtwPostFnsRo(fns any, roFns any, acc any) any {

@@ -832,7 +832,7 @@ xa_air_rt_w2p_lock_part_05() ->
                                         [
                                             'let*',
                                             [[nv, i64, [load, i64, ['i64->ptr', cur], 8]], [fnv, i64, [call, "rt_w1s_freeze_val", nv]]],
-                                            [store, i64, ['i64->ptr', cur], 8, fnv],
+                                            ['if', ['!=', fnv, nv], [progn, [store, i64, ['i64->ptr', cur], 8, fnv], ['set!', need_gc, 1]]],
                                             ['set!', pa, ['+', cur, 24]]
                                         ]
                                     ],
@@ -891,6 +891,7 @@ xa_air_rt_w2p_lock_part_05() ->
                                             [fnv, i64, [call, "rt_w1s_freeze_val", nv]],
                                             [head, i64, [loadx, i64, ['i64->ptr', bkts], wbkt, 8, 0]]
                                         ],
+                                        ['if', ['!=', fnv, nv], ['set!', need_gc, 1]],
                                         [store, i64, ['i64->ptr', wcur], 8, fnv],
                                         [store, i64, ['i64->ptr', wcur], 24, head],
                                         [storex, i64, ['i64->ptr', bkts], wbkt, 8, 0, wcur]
