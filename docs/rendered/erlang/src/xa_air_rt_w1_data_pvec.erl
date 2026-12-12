@@ -5921,7 +5921,7 @@ xa_air_rt_w1d_pvec_hash() ->
                     [mask, i64, [load, i64, ctx, 16]],
                     [salt, i64, [load, i64, ctx, 24]],
                     [used, i64, [load, i64, ctx, 32]],
-                    [lim, i64, ['+', [shr, mask, 1], 1]]
+                    [lim, i64, ['if', ['==', mask, 33554431], ['+', mask, 2], ['+', [shr, mask, 1], 1]]]
                 ],
                 [
                     while,
@@ -6038,10 +6038,21 @@ xa_air_rt_w1d_pvec_hash() ->
                                 ['set!', used, [load, i64, ['i64->ptr', ctx_i], 32]],
                                 [
                                     'if',
-                                    ['and', ['<', j, ns], ['>=', [shl, used, 1], cap]],
+                                    ['and', ['<', j, ns], ['<', cap, 33554432], ['>=', [shl, used, 1], cap]],
                                     [
                                         'let',
-                                        [[ncap, i64, ['if', ['>', [udiv, ['*', used, ns], j], cap], [shl, cap, 2], [shl, cap, 1]]]],
+                                        [
+                                            [
+                                                ncap,
+                                                i64,
+                                                [
+                                                    'if',
+                                                    ['and', ['<', cap, 16777216], ['>', [udiv, ['*', used, ns], j], cap]],
+                                                    [shl, cap, 2],
+                                                    [shl, cap, 1]
+                                                ]
+                                            ]
+                                        ],
                                         ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ncap, 3]]]],
                                         [
                                             'let*',
@@ -6108,7 +6119,7 @@ xa_air_rt_w1d_pvec_hash_sum() ->
                     [mask, i64, [load, i64, ctx, 8]],
                     [salt, i64, [load, i64, ctx, 16]],
                     [used, i64, [load, i64, ctx, 24]],
-                    [lim, i64, ['+', [shr, mask, 1], 1]]
+                    [lim, i64, ['if', ['==', mask, 33554431], ['+', mask, 2], ['+', [shr, mask, 1], 1]]]
                 ],
                 [
                     while,
@@ -6261,10 +6272,21 @@ xa_air_rt_w1d_pvec_hash_sum() ->
                                         ['set!', used, [load, i64, ['i64->ptr', ctx_i], 24]],
                                         [
                                             'if',
-                                            ['and', ['<', i, hi], ['>=', [shl, used, 1], cap]],
+                                            ['and', ['<', i, hi], ['<', cap, 33554432], ['>=', [shl, used, 1], cap]],
                                             [
                                                 'let',
-                                                [[ncap, i64, ['if', ['>', [udiv, ['*', used, n], ['-', i, lo]], cap], [shl, cap, 2], [shl, cap, 1]]]],
+                                                [
+                                                    [
+                                                        ncap,
+                                                        i64,
+                                                        [
+                                                            'if',
+                                                            ['and', ['<', cap, 16777216], ['>', [udiv, ['*', used, n], ['-', i, lo]], cap]],
+                                                            [shl, cap, 2],
+                                                            [shl, cap, 1]
+                                                        ]
+                                                    ]
+                                                ],
                                                 ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ncap, 3]]]],
                                                 [
                                                     'let*',
