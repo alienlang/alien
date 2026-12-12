@@ -661,6 +661,34 @@
                       "[PASS] NEG-9: unmodelled x64 add $-8192, %rsp rejected")) t)
       (progn (print-err "[FAIL] NEG-9: unmodelled stack add or .word in .text not rejected") nil))))
 
+;; NEG-10: x86-64 red-zone access, cross-function conditional branch overflow (x64+a64), and spi_nor_page_program.
+(def- run-neg10-redzone-condbr-spinor ((clang str) (lld str) (work str) (has-a64 bool)) -> bool (!io !fs !exec)
+  (let* ((ok-rz (audit-asm-must-fail clang lld work "neg10rz" "x64"
+                  ".text\n.globl _start\n.type _start, %function\n_start:\n  movq %rax, -8192(%rsp)\n  ret\n"
+                  "red-zone"))
+         (ok-sn (audit-asm-must-fail clang lld work "neg10sn" "x64"
+                  (cat ".text\n.globl _start\n.type _start, %function\n_start:\n  call hal_spi_nor_page_program\n  ret\n"
+                       ".globl hal_spi_nor_page_program\n.type hal_spi_nor_page_program, %function\n"
+                       "hal_spi_nor_page_program:\n  ret\n")
+                  "forbidden"))
+         (ok-cx (audit-asm-must-fail clang lld work "neg10cx" "x64"
+                  (cat ".text\n.globl _start\n.type _start, %function\n_start:\n"
+                       "  sub $2048, %rsp\n  test %rdi, %rdi\n  jne big\n  add $2048, %rsp\n  ret\n"
+                       ".globl big\n.type big, %function\nbig:\n  sub $2560, %rsp\n  add $2560, %rsp\n  ret\n")
+                  "stack exceeds 4 KiB"))
+         (ok-ca (if (not has-a64)
+                  t
+                  (audit-asm-must-fail clang lld work "neg10ca" "a64"
+                    (cat ".text\n.globl _start\n.type _start, %function\n_start:\n"
+                         "  sub sp, sp, #2048\n  cbnz x0, big\n  add sp, sp, #2048\n  ret\n"
+                         ".globl big\n.type big, %function\nbig:\n  sub sp, sp, #2560\n  add sp, sp, #2560\n  ret\n")
+                    "stack exceeds 4 KiB"))))
+    (if (and ok-rz ok-sn ok-cx ok-ca)
+      (progn (print (if has-a64
+                      "[PASS] NEG-10: red-zone -8192(%rsp), hal_spi_nor_page_program, and cross-fn cond-branch >4 KiB (x64+a64) rejected"
+                      "[PASS] NEG-10: red-zone -8192(%rsp), hal_spi_nor_page_program, and cross-fn cond-branch >4 KiB (x64) rejected")) t)
+      (progn (print-err "[FAIL] NEG-10: red-zone, spi_nor, or cross-fn cond-branch not rejected") nil))))
+
 ;; ---------------------------------------------------------------------------
 ;; 5. Main Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -743,7 +771,8 @@
                        (n6 (run-neg6-enter clang lld work))
                        (n7 (run-neg7-indirect clang lld work has-a64))
                        (n8 (run-neg8-tailcall clang lld work))
-                       (n9 (run-neg9-unmodelled clang lld work has-a64)))
-                  (if (and ok1 ok2 ok3 ok4 n1 n2 n3 n4 n5 n6 n7 n8 n9)
+                       (n9 (run-neg9-unmodelled clang lld work has-a64))
+                       (n10 (run-neg10-redzone-condbr-spinor clang lld work has-a64)))
+                  (if (and ok1 ok2 ok3 ok4 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10)
                     (progn (print "=== T0 FREESTANDING HW-HAL SUITE: ALL CHECKS PASSED ===") 0)
                     (progn (print-err "=== T0 FREESTANDING HW-HAL SUITE: FAILED ===") 1)))))))))))

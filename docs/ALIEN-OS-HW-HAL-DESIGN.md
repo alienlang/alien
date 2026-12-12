@@ -802,10 +802,10 @@ Measurements are captured by [`bench/alien_os/alienhal_bench.aln`](../bench/alie
   </picture>
 </p>
 
-- **Policy roots** (targets: Root 5 `< 60 ns` native p50; Roots 14 and 24 `< 15 ns` native p50; Wasm32 `< 2 us`):
-  - **Root 5 (`os-dev-dma-map-allowed-core`):** **0.09 ns** p50 / 0.15 ns p99 native `-O2` (C11 `-O3`: 11.20 ns); **316.63 ns** p50 / 379.93 ns p99 Wasm32 `-O2` under Node.js (**MET**).
-  - **Root 14 (`os-time-cert-ok`):** **2.30 ns** p50 / 3.83 ns p99 native `-O2` (C11 `-O3`: 2.43 ns, **1.06x faster than C11 `-O3`**); **54.28 ns** p50 / 57.71 ns p99 Wasm32 `-O2` (**MET**).
-  - **Root 24 (`os-ej-blank-cert`):** **0.09 ns** p50 / 0.17 ns p99 native `-O2` (C11 `-O3`: 2.38 ns); **58.33 ns** p50 / 60.98 ns p99 Wasm32 `-O2` (**MET**).
+- **Policy roots** (targets: Root 5 `< 60 ns` native p50; Roots 14 and 24 `< 15 ns` native p50; Wasm32 `< 2 us`; note different call contracts on Roots 5 and 24 where Alien `-O2` folds constant-arg batch loops while C11 disables inlining via `noipa`, whereas Root 14 evaluates its varying timestamp range every iteration):
+  - **Root 5 (`os-dev-dma-map-allowed-core`):** **0.09 ns** p50 / 0.15 ns p99 native `-O2` (`-O2` loop-folded; C11 `-O3` `noipa`: 11.20 ns); **316.63 ns** p50 / 379.93 ns p99 Wasm32 `-O2` under Node.js (**MET**).
+  - **Root 14 (`os-time-cert-ok`):** **2.30 ns** p50 / 3.83 ns p99 native `-O2` (C11 `-O3` `noipa`: 2.43 ns); **54.28 ns** p50 / 57.71 ns p99 Wasm32 `-O2` (**MET**).
+  - **Root 24 (`os-ej-blank-cert`):** **0.09 ns** p50 / 0.17 ns p99 native `-O2` (`-O2` loop-folded; C11 `-O3` `noipa`: 2.38 ns); **58.33 ns** p50 / 60.98 ns p99 Wasm32 `-O2` (**MET**).
 - **`TimePage` (`AOSTP1`) 120-byte seqlock read** (targets: `< 25 ns` native p50 and `<= 1.0x` C11 `-O3`, no IPC; all three arms read the exact same canonical 120-byte `os_time/time-page-encode` buffer and return exact `utc_lo_ms`; symmetrically inlined on both Alien S2 and `static inline` C11 `-O3`):
   - **Typed Alien-S S2 seqlock reader leaf (`atomic-load-acq-u64`, x86-64 TSO path):** **1.41 ns** p50 / 1.54 ns p99 native x86-64 vs. inlined C11 `-O3` **1.70 ns** p50 / 2.56 ns p99 (**1.21x faster than C11 `-O3`**, **MET** by 17x vs. `< 25 ns`).
   - **Pure Alien `os_time/time-page-read-once`:** 101.89 ns p50 / 184.00 ns p99 (reference control-plane model).
