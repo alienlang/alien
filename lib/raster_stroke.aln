@@ -467,16 +467,17 @@
     (se-quad-step! ebuf ecap 4 (f64- x0 nx) (f64- y0 ny) (f64- x1 nx) (f64- y1 ny)
       (f64+ x1 nx) (f64+ y1 ny) (f64+ x0 nx) (f64+ y0 ny)))
 
-  ;; Emits arc chord edges from step i..k directly into ebuf and closes back to (ex, ey) (0 intermediate allocations).
-  (def- se-fan-loop! ((ebuf !f64-vec) (ecap i64) (i i64) (k i64) (cx f64) (cy f64)
-                      (r f64) (start f64) (step f64) (px f64) (py f64) (ex f64) (ey f64)) -> !f64-vec
+  ;; Emits arc chord edges from step i..k directly into ebuf via 2-mul rotation step (dx', dy') = (dx*cd - dy*sd, dx*sd + dy*cd).
+  (def- se-fan-rot! ((ebuf !f64-vec) (ecap i64) (i i64) (k i64) (cx f64) (cy f64)
+                     (cd f64) (sd f64) (dx f64) (dy f64) (px f64) (py f64) (ex f64) (ey f64)) -> !f64-vec
     (if (fx> i k)
       (se-edge! ebuf ecap px py ex ey)
-      (let* ((ang (f64+ start (f64* (f64 i) step)))
-             (nx (f64+ cx (f64* r (m/f64-cos ang))))
-             (ny (f64+ cy (f64* r (m/f64-sin ang))))
+      (let* ((ndx (f64- (f64* dx cd) (f64* dy sd)))
+             (ndy (f64+ (f64* dx sd) (f64* dy cd)))
+             (nx (f64+ cx ndx))
+             (ny (f64+ cy ndy))
              ((ebuf !f64-vec) (se-edge! ebuf ecap px py nx ny)))
-        (se-fan-loop! ebuf ecap (fx+ i 1) k cx cy r start step nx ny ex ey))))
+        (se-fan-rot! ebuf ecap (fx+ i 1) k cx cy cd sd ndx ndy nx ny ex ey))))
 
   ;; Emits a positively-oriented circular arc fan directly into ebuf without building any vertex list or Subpath.
   (def- se-fan! ((ebuf !f64-vec) (ecap i64) (cx f64) (cy f64) (r f64) (a0 f64) (da f64)
@@ -486,11 +487,41 @@
            (k (if (fx< k0 2) 2 k0))
            (start (if (f64< da 0.0) (f64+ a0 da) a0))
            (step (f64/ ada (f64 k)))
-           (x0 (f64+ cx (f64* r (m/f64-cos start))))
-           (y0 (f64+ cy (f64* r (m/f64-sin start)))))
+           (cd (m/f64-cos step))
+           (sd (m/f64-sin step))
+           (dx0 (f64* r (m/f64-cos start)))
+           (dy0 (f64* r (m/f64-sin start)))
+           (x0 (f64+ cx dx0))
+           (y0 (f64+ cy dy0)))
       (if include-center
-        (se-fan-loop! (se-edge! ebuf ecap cx cy x0 y0) ecap 1 k cx cy r start step x0 y0 cx cy)
-        (se-fan-loop! ebuf ecap 1 k cx cy r start step x0 y0 x0 y0))))
+        (se-fan-rot! (se-edge! ebuf ecap cx cy x0 y0) ecap 1 k cx cy cd sd dx0 dy0 x0 y0 cx cy)
+        (se-fan-rot! ebuf ecap 1 k cx cy cd sd dx0 dy0 x0 y0 x0 y0))))
+
+  ;; Emits a round join fan directly from unit normals (s0x, s0y) -> (s1x, s1y) oriented CCW by angle ada in (0, pi]:
+  ;; uses zero-trig bisector for k == 2 (common smooth-curve join) and 2-mul rotation stepping for k > 2.
+  (def- se-join-round! ((ebuf !f64-vec) (ecap i64) (vx f64) (vy f64) (hw f64)
+                        (s0x f64) (s0y f64) (s1x f64) (s1y f64) (dot f64)) -> !f64-vec
+    (let* ((x0 (f64+ vx (f64* hw s0x))) (y0 (f64+ vy (f64* hw s0y)))
+           (x1 (f64+ vx (f64* hw s1x))) (y1 (f64+ vy (f64* hw s1y)))
+           (bx (f64+ s0x s1x)) (by (f64+ s0y s1y))
+           (b2 (f64+ (f64* bx bx) (f64* by by))))
+      (if (and (f64> dot 0.0) (f64> b2 1.0e-12)
+               (let ((sin-h (f64sqrt (f64* 0.5 (f64- 1.0 (m/f64-min dot 1.0))))))
+                 (not (f64> (f64* (f64* 2.2 sin-h) (f64* 0.5 (f64sqrt (m/f64-max hw 1.0)))) 2.0))))
+        (let* ((inv (f64/ hw (f64sqrt b2)))
+               (mx (f64+ vx (f64* bx inv))) (my (f64+ vy (f64* by inv)))
+               ((ebuf !f64-vec) (se-edge! ebuf ecap vx vy x0 y0))
+               ((ebuf !f64-vec) (se-edge! ebuf ecap x0 y0 mx my))
+               ((ebuf !f64-vec) (se-edge! ebuf ecap mx my x1 y1)))
+          (se-edge! ebuf ecap x1 y1 vx vy))
+        (let* ((crs (f64- (f64* s0x s1y) (f64* s0y s1x)))
+               (ada (m/f64-atan2 (m/f64-abs crs) dot))
+               (k0 (m/safe-ceil-i64 (f64* ada (f64* 0.5 (f64sqrt (m/f64-max hw 1.0)))) 2 24))
+               (k (if (fx< k0 2) 2 k0))
+               (step (f64/ ada (f64 k)))
+               (cd (m/f64-cos step)) (sd (m/f64-sin step)))
+          (se-fan-rot! (se-edge! ebuf ecap vx vy x0 y0) ecap 1 k vx vy cd sd
+                       (f64* hw s0x) (f64* hw s0y) x0 y0 vx vy)))))
 
   ;; Emits an endpoint cap directly into ebuf at (px, py) pointing outward along unit direction (tx, ty).
   (def- se-cap! ((ebuf !f64-vec) (ecap i64) (px f64) (py f64) (tx f64) (ty f64)
@@ -517,14 +548,9 @@
                (p1x (f64+ vx (f64* hw n1x))) (p1y (f64+ vy (f64* hw n1y))))
           (cond
             ((eq join 'round)
-             (let* ((a0 (m/f64-atan2 n0y n0x))
-                    (a1 (m/f64-atan2 n1y n1x))
-                    (da0 (f64- a1 a0))
-                    (da (cond
-                          ((and (f64> cross 0.0) (f64< da0 0.0)) (f64+ da0 (m/two-pi)))
-                          ((and (f64< cross 0.0) (f64> da0 0.0)) (f64- da0 (m/two-pi)))
-                          (t da0))))
-               (se-fan! ebuf ecap vx vy hw a0 da t)))
+             (if (f64< cross 0.0)
+               (se-join-round! ebuf ecap vx vy hw n1x n1y n0x n0y dot)
+               (se-join-round! ebuf ecap vx vy hw n0x n0y n1x n1y dot)))
             ((eq join 'miter)
              (let* ((bx (f64+ n0x n1x)) (by (f64+ n0y n1y))
                     (b2 (f64+ (f64* bx bx) (f64* by by))))
