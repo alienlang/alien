@@ -360,7 +360,8 @@ Alien has three integer-or-number annotations. They share one runtime representa
 (def fact ((n int)) -> int
   (if (<= n 1) 1 (* n (fact (- n 1)))))
 
-(def scale ((x num) (k num)) -> num (* x k))
+(def double-num ((x num)) -> num
+  (if (f64p x) (* x 2.0) (* x 2)))
 
 (def total ((xs (list int))) -> int (apply + xs))
 ```
