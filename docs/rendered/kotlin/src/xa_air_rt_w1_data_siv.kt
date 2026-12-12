@@ -1157,6 +1157,78 @@ private fun xaAirRtW1dSslotRead(): Any? {
                     )
                 )
             )
+        ),
+        listOf(
+            "routine",
+            "rt_w1d_sslot_borrow",
+            listOf(listOf("h", "i64"), listOf("want", "i64"), listOf("kbuf", "ptr")),
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard"),
+            listOf("if", listOf("<=", "h", 0L), listOf("ret", 0L)),
+            listOf(
+                "let",
+                listOf(
+                    listOf(
+                        "tbl",
+                        "i64",
+                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("call", "rt_w1d_sslot_hdr")), 8L)
+                    ),
+                    listOf("mc", "i64", 0L)
+                ),
+                listOf(
+                    "impl",
+                    listOf("wasm32", listOf("progn")),
+                    listOf(
+                        "portable",
+                        listOf(
+                            "set!",
+                            "mc",
+                            listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_multicore_active")), 0L)
+                        )
+                    )
+                ),
+                listOf(
+                    "if",
+                    listOf("==", "mc", 0L),
+                    listOf(
+                        "progn",
+                        listOf(
+                            "if",
+                            listOf("!=", "tbl", 0L),
+                            listOf(
+                                "let",
+                                listOf(
+                                    listOf(
+                                        "sp",
+                                        "ptr",
+                                        listOf("i64->ptr", listOf("+", "tbl", listOf("shl", listOf("and", "h", 4095L), 7L)))
+                                    ),
+                                    listOf("gen", "i64", listOf("shr", "h", 12L))
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf(
+                                        "and",
+                                        listOf(">", "gen", 0L),
+                                        listOf("==", listOf("load", "i64", "sp", 0L), "gen"),
+                                        listOf("==", listOf("load", "i64", "sp", 8L), "want")
+                                    ),
+                                    listOf("ret", listOf("+", listOf("ptr->i64", "sp"), 16L))
+                                )
+                            )
+                        ),
+                        listOf("ret", 0L)
+                    )
+                )
+            ),
+            listOf(
+                "if",
+                listOf("==", listOf("call", "rt_w1d_sslot_read", "h", "kbuf"), "want"),
+                listOf("ret", listOf("ptr->i64", "kbuf"))
+            ),
+            listOf("call-void", "rt_w1d_aead_zero_buf", "kbuf", 96L),
+            listOf("ret", 0L)
         )
     )
 }
@@ -2446,22 +2518,16 @@ private fun xaAirRtW1dSslotAead(): Any? {
                 listOf(
                     "let",
                     listOf(
-                        listOf("klen", "i64", listOf("call", "rt_w1d_sslot_read", "h", "kbuf")),
-                        listOf("kp", "i64", listOf("ptr->i64", "kbuf")),
+                        listOf("kp", "i64", listOf("call", "rt_w1d_sslot_borrow", "h", 32L, "kbuf")),
                         listOf("ok", "i64", 0L)
                     ),
-                    listOf(
-                        "if",
-                        listOf("!=", "klen", 32L),
-                        listOf("progn", listOf("call-void", "rt_w1d_aead_zero_buf", "kbuf", 96L), listOf("ret", -1L))
-                    ),
+                    listOf("if", listOf("==", "kp", 0L), listOf("ret", -1L)),
                     listOf(
                         "if",
                         listOf("==", "alg", 3L),
                         listOf(
                             "let",
                             listOf(listOf("otk", "ptr", listOf("alloca", 64L)), listOf("tried", "i64", 0L)),
-                            listOf("call-void", "rt_w1d_chacha20_block_sw", "kp", "np", 0L, "otk"),
                             listOf(
                                 "if",
                                 listOf("!=", listOf("and", listOf("call", "rt_w1d_aead_hw_flags"), 68L), 0L),
@@ -2469,13 +2535,14 @@ private fun xaAirRtW1dSslotAead(): Any? {
                                     "let",
                                     listOf(listOf("ctx", "ptr", listOf("alloca", 88L))),
                                     listOf("call-void", "rt_w1d_cc_ctx_init", "ctx", "kp", "np", "ap", "alen"),
-                                    listOf(
-                                        "set!",
-                                        "ok",
-                                        listOf("call", "rt_w1d_cc_aead_hw", "ctx", "ip", "plen", "op", "isdec", "otk")
-                                    ),
+                                    listOf("set!", "ok", listOf("call", "rt_w1d_cc_aead_hw", "ctx", "ip", "plen", "op", "isdec")),
                                     listOf("set!", "tried", 1L)
                                 )
+                            ),
+                            listOf(
+                                "if",
+                                listOf("==", "tried", 0L),
+                                listOf("call-void", "rt_w1d_chacha20_block_sw", "kp", "np", 0L, "otk")
                             ),
                             listOf(
                                 "if",
@@ -2523,7 +2590,7 @@ private fun xaAirRtW1dSslotAead(): Any? {
                                     )
                                 )
                             ),
-                            listOf("call-void", "rt_w1d_aead_zero_buf", "otk", 64L)
+                            listOf("if", listOf("==", "tried", 0L), listOf("call-void", "rt_w1d_aead_zero_buf", "otk", 64L))
                         ),
                         listOf(
                             "set!",
@@ -2543,7 +2610,11 @@ private fun xaAirRtW1dSslotAead(): Any? {
                             )
                         )
                     ),
-                    listOf("call-void", "rt_w1d_aead_zero_buf", "kbuf", 32L),
+                    listOf(
+                        "if",
+                        listOf("==", "kp", listOf("ptr->i64", "kbuf")),
+                        listOf("call-void", "rt_w1d_aead_zero_buf", "kbuf", 32L)
+                    ),
                     listOf("ret", "ok")
                 )
             )
@@ -2966,19 +3037,7 @@ private fun xaAirRtW1dSslotAeadInto(): Any? {
                                         listOf("==", listOf("call", "rt_w1d_vec_writable", "dobj"), 1L)
                                     )
                                 ),
-                                listOf(
-                                    "if",
-                                    listOf(
-                                        "not",
-                                        listOf(
-                                            "and",
-                                            listOf("==", "alg", 3L),
-                                            listOf("==", "isdec", 1L),
-                                            listOf("==", listOf("val->i64", "src"), listOf("val->i64", "dst"))
-                                        )
-                                    ),
-                                    listOf("set!", "reuse", 1L)
-                                )
+                                listOf("set!", "reuse", 1L)
                             ),
                             listOf(
                                 "if",
@@ -3068,7 +3127,7 @@ private fun xaAirRtW1dSslotAeadInto(): Any? {
                                 listOf("if", listOf("==", "rc", 1L), listOf("ret", "res")),
                                 listOf(
                                     "if",
-                                    listOf(">", "plen", 0L),
+                                    listOf("and", listOf(">", "plen", 0L), listOf("!=", "alg", 3L)),
                                     listOf("call-void", "rt_w1d_sslot_zero_bytes", listOf("i64->ptr", "op"), "plen")
                                 ),
                                 listOf("ret", listOf(null))
@@ -3694,7 +3753,6 @@ private fun xaAirRtW1dSslotTls13Ops(): Any? {
                                     listOf("otk", "ptr", listOf("alloca", 64L)),
                                     listOf("tried", "i64", 0L)
                                 ),
-                                listOf("call-void", "rt_w1d_chacha20_block_sw", "kp", "np", 0L, "otk"),
                                 listOf(
                                     "if",
                                     listOf("!=", listOf("and", "fl", 68L), 0L),
@@ -3705,10 +3763,15 @@ private fun xaAirRtW1dSslotTls13Ops(): Any? {
                                         listOf(
                                             "set!",
                                             "ok",
-                                            listOf("call", "rt_w1d_cc_aead_hw", "ctx", "e_ip", "e_plen", "op", "isdec", "otk")
+                                            listOf("call", "rt_w1d_cc_aead_hw", "ctx", "e_ip", "e_plen", "op", "isdec")
                                         ),
                                         listOf("set!", "tried", 1L)
                                     )
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf("==", "tried", 0L),
+                                    listOf("call-void", "rt_w1d_chacha20_block_sw", "kp", "np", 0L, "otk")
                                 ),
                                 listOf(
                                     "if",
@@ -3756,7 +3819,7 @@ private fun xaAirRtW1dSslotTls13Ops(): Any? {
                                         )
                                     )
                                 ),
-                                listOf("call-void", "rt_w1d_aead_zero_buf", "otk", 64L)
+                                listOf("if", listOf("==", "tried", 0L), listOf("call-void", "rt_w1d_aead_zero_buf", "otk", 64L))
                             )
                         )
                     ),
@@ -4537,11 +4600,17 @@ private fun xaAirRtW1dSslotKdf(): Any? {
                         listOf("bp", "i64", listOf("+", listOf("-", listOf("val->i64", "blk"), 2L), 16L)),
                         listOf("fl", "i64", listOf("call", "rt_w1d_aead_hw_flags")),
                         listOf("kbuf", "ptr", listOf("alloca", 96L)),
-                        listOf("info", "ptr", listOf("alloca", 16L))
+                        listOf("info", "ptr", listOf("alloca", 16L)),
+                        listOf("c5", "i64", 0L)
+                    ),
+                    listOf(
+                        "impl",
+                        listOf("x86-64", listOf("set!", "c5", 1L)),
+                        listOf("portable", listOf("set!", "c5", 0L))
                     ),
                     listOf(
                         "if",
-                        listOf("!=", listOf("and", "fl", 2L), 0L),
+                        listOf("and", listOf("!=", listOf("and", "fl", 2L), 0L), listOf("!=", "c5", 0L)),
                         listOf(
                             "let",
                             listOf(listOf("klen", "i64", listOf("call", "rt_w1d_sslot_gcm_acquire", "h", 5L, "fl", "kbuf", "info"))),
@@ -4601,24 +4670,42 @@ private fun xaAirRtW1dSslotKdf(): Any? {
                     ),
                     listOf(
                         "let",
-                        listOf(
-                            listOf("klen", "i64", listOf("call", "rt_w1d_sslot_read", "h", "kbuf")),
-                            listOf("rk", "ptr", listOf("alloca", 176L))
-                        ),
+                        listOf(listOf("kp", "i64", listOf("call", "rt_w1d_sslot_borrow", "h", 16L, "kbuf"))),
                         listOf(
                             "if",
-                            listOf("!=", "klen", 16L),
+                            listOf("==", "kp", 0L),
                             listOf(
                                 "progn",
-                                listOf("call-void", "rt_w1d_aead_zero_buf", "kbuf", 96L),
                                 listOf("call-void", "rt_fatal_str", listOf("data", "rt_d_sslot_bad")),
                                 listOf("ret", listOf(null))
                             )
                         ),
-                        listOf("call-void", "rt_w1d_aes128_expand_sw", listOf("ptr->i64", "kbuf"), "rk"),
-                        listOf("call-void", "rt_w1d_aes_enc_sw", "rk", 10L, "bp", "op"),
-                        listOf("call-void", "rt_w1d_aead_zero_buf", "rk", 176L),
-                        listOf("call-void", "rt_w1d_aead_zero_buf", "kbuf", 16L),
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("and", "fl", 2L), 0L),
+                            listOf(
+                                "let",
+                                listOf(listOf("ctx", "ptr", listOf("alloca", 40L))),
+                                listOf("store", "i64", "ctx", 0L, "kp"),
+                                listOf("store", "i64", "ctx", 8L, "bp"),
+                                listOf("store", "i64", "ctx", 16L, "op"),
+                                listOf("store", "i64", "ctx", 24L, 0L),
+                                listOf("store", "i64", "ctx", 32L, 0L),
+                                listOf("call", "rt_aead_aes128_ecb_hw", listOf("ptr->i64", "ctx"))
+                            ),
+                            listOf(
+                                "let",
+                                listOf(listOf("rk", "ptr", listOf("alloca", 176L))),
+                                listOf("call-void", "rt_w1d_aes128_expand_sw", "kp", "rk"),
+                                listOf("call-void", "rt_w1d_aes_enc_sw", "rk", 10L, "bp", "op"),
+                                listOf("call-void", "rt_w1d_aead_zero_buf", "rk", 176L)
+                            )
+                        ),
+                        listOf(
+                            "if",
+                            listOf("==", "kp", listOf("ptr->i64", "kbuf")),
+                            listOf("call-void", "rt_w1d_aead_zero_buf", "kbuf", 16L)
+                        ),
                         listOf("ret", "out")
                     )
                 )

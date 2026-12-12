@@ -4456,8 +4456,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         sexp(al_sym("inp"), al_sym("i64")),
         sexp(al_sym("ilen"), al_sym("i64")),
         sexp(al_sym("outp"), al_sym("i64")),
-        sexp(al_sym("isdec"), al_sym("i64")),
-        sexp(al_sym("otk"), al_sym("ptr"))
+        sexp(al_sym("isdec"), al_sym("i64"))
       ),
       al_sym("->"),
       sexp(al_sym("i64")),
@@ -4478,13 +4477,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{64}, al_sym("isdec")),
-      sexp(
-        al_sym("store"),
-        al_sym("i64"),
-        al_sym("ctx"),
-        int64_t{72},
-        sexp(al_sym("ptr->i64"), al_sym("otk"))
-      ),
+      sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{72}, int64_t{0}),
       sexp(
         al_sym("let"),
         sexp(
@@ -4494,7 +4487,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
         sexp(al_sym("store"), al_sym("i64"), al_sym("ctx"), int64_t{80}, al_sym("fl")),
         sexp(
           al_sym("if"),
-          sexp(al_sym("!="), sexp(al_sym("and"), al_sym("fl"), int64_t{16}), int64_t{0}),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym("!="), sexp(al_sym("and"), al_sym("fl"), int64_t{16}), int64_t{0}),
+            sexp(al_sym(">"), al_sym("ilen"), int64_t{512})
+          ),
           sexp(
             al_sym("set!"),
             al_sym("rc"),
@@ -4510,14 +4507,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(al_sym("call"), "rt_aead_chacha20_avx2", sexp(al_sym("ptr->i64"), al_sym("ctx")))
           )
         ),
-        sexp(al_sym("store"), al_sym("i64"), al_sym("otk"), int64_t{0}, int64_t{0}),
-        sexp(al_sym("store"), al_sym("i64"), al_sym("otk"), int64_t{8}, int64_t{0}),
-        sexp(al_sym("store"), al_sym("i64"), al_sym("otk"), int64_t{16}, int64_t{0}),
-        sexp(al_sym("store"), al_sym("i64"), al_sym("otk"), int64_t{24}, int64_t{0}),
-        sexp(al_sym("store"), al_sym("i64"), al_sym("otk"), int64_t{32}, int64_t{0}),
-        sexp(al_sym("store"), al_sym("i64"), al_sym("otk"), int64_t{40}, int64_t{0}),
-        sexp(al_sym("store"), al_sym("i64"), al_sym("otk"), int64_t{48}, int64_t{0}),
-        sexp(al_sym("store"), al_sym("i64"), al_sym("otk"), int64_t{56}, int64_t{0}),
         sexp(al_sym("ret"), al_sym("rc"))
       )
     ),
@@ -4717,14 +4706,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(al_sym("otk"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{64}))
             ),
             sexp(
-              al_sym("call-void"),
-              "rt_w1d_chacha20_block_sw",
-              al_sym("kp"),
-              al_sym("np"),
-              int64_t{0},
-              al_sym("otk")
-            ),
-            sexp(
               al_sym("if"),
               sexp(
                 al_sym("!="),
@@ -4754,8 +4735,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                       al_sym("pp"),
                       al_sym("plen"),
                       al_sym("op"),
-                      int64_t{0},
-                      al_sym("otk")
+                      int64_t{0}
                     ),
                     int64_t{1}
                   ),
@@ -4763,6 +4743,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   sexp(al_sym("ret"), sexp(nullptr))
                 )
               )
+            ),
+            sexp(
+              al_sym("call-void"),
+              "rt_w1d_chacha20_block_sw",
+              al_sym("kp"),
+              al_sym("np"),
+              int64_t{0},
+              al_sym("otk")
             ),
             sexp(
               al_sym("if"),
@@ -4973,14 +4961,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("tag"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{16}))
               ),
               sexp(
-                al_sym("call-void"),
-                "rt_w1d_chacha20_block_sw",
-                al_sym("kp"),
-                al_sym("np"),
-                int64_t{0},
-                al_sym("otk")
-              ),
-              sexp(
                 al_sym("if"),
                 sexp(
                   al_sym("!="),
@@ -5010,8 +4990,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                         al_sym("cp"),
                         al_sym("clen"),
                         al_sym("op"),
-                        int64_t{1},
-                        al_sym("otk")
+                        int64_t{1}
                       ),
                       int64_t{1}
                     ),
@@ -5019,6 +4998,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
                     sexp(al_sym("ret"), sexp(nullptr))
                   )
                 )
+              ),
+              sexp(
+                al_sym("call-void"),
+                "rt_w1d_chacha20_block_sw",
+                al_sym("kp"),
+                al_sym("np"),
+                int64_t{0},
+                al_sym("otk")
               ),
               sexp(
                 al_sym("call-void"),

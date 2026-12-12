@@ -1697,14 +1697,7 @@ private func xaAirRtW1dAeadCcBuiltins() -> Any? {
         [
             "routine",
             "rt_w1d_cc_aead_hw",
-            [
-                ["ctx", "ptr"],
-                ["inp", "i64"],
-                ["ilen", "i64"],
-                ["outp", "i64"],
-                ["isdec", "i64"],
-                ["otk", "ptr"]
-            ],
+            [["ctx", "ptr"], ["inp", "i64"], ["ilen", "i64"], ["outp", "i64"], ["isdec", "i64"]],
             "->",
             ["i64"],
             ["attrs", "noguard"],
@@ -1719,25 +1712,17 @@ private func xaAirRtW1dAeadCcBuiltins() -> Any? {
                 ["if", ["==", "isdec", 0], ["+", "outp", "ilen"], ["+", "inp", "ilen"]]
             ],
             ["store", "i64", "ctx", 64, "isdec"],
-            ["store", "i64", "ctx", 72, ["ptr->i64", "otk"]],
+            ["store", "i64", "ctx", 72, 0],
             [
                 "let",
                 [["fl", "i64", ["call", "rt_w1d_aead_hw_flags"]], ["rc", "i64", -1]],
                 ["store", "i64", "ctx", 80, "fl"],
                 [
                     "if",
-                    ["!=", ["and", "fl", 16], 0],
+                    ["and", ["!=", ["and", "fl", 16], 0], [">", "ilen", 512]],
                     ["set!", "rc", ["call", "rt_aead_chacha20_avx512", ["ptr->i64", "ctx"]]]
                 ],
                 ["if", ["<", "rc", 0], ["set!", "rc", ["call", "rt_aead_chacha20_avx2", ["ptr->i64", "ctx"]]]],
-                ["store", "i64", "otk", 0, 0],
-                ["store", "i64", "otk", 8, 0],
-                ["store", "i64", "otk", 16, 0],
-                ["store", "i64", "otk", 24, 0],
-                ["store", "i64", "otk", 32, 0],
-                ["store", "i64", "otk", 40, 0],
-                ["store", "i64", "otk", 48, 0],
-                ["store", "i64", "otk", 56, 0],
                 ["ret", "rc"]
             ]
         ],
@@ -1817,7 +1802,6 @@ private func xaAirRtW1dAeadCcBuiltins() -> Any? {
                             ["op", "i64", ["+", ["-", ["val->i64", "out"], 2], 16]],
                             ["otk", "ptr", ["alloca", 64]]
                         ],
-                        ["call-void", "rt_w1d_chacha20_block_sw", "kp", "np", 0, "otk"],
                         [
                             "if",
                             ["!=", ["and", ["call", "rt_w1d_aead_hw_flags"], 68], 0],
@@ -1827,12 +1811,13 @@ private func xaAirRtW1dAeadCcBuiltins() -> Any? {
                                 ["call-void", "rt_w1d_cc_ctx_init", "ctx", "kp", "np", "ap", "alen"],
                                 [
                                     "if",
-                                    ["==", ["call", "rt_w1d_cc_aead_hw", "ctx", "pp", "plen", "op", 0, "otk"], 1],
+                                    ["==", ["call", "rt_w1d_cc_aead_hw", "ctx", "pp", "plen", "op", 0], 1],
                                     ["ret", "out"],
                                     ["ret", [nil]]
                                 ]
                             ]
                         ],
+                        ["call-void", "rt_w1d_chacha20_block_sw", "kp", "np", 0, "otk"],
                         [
                             "if",
                             [">", "plen", 0],
@@ -1910,7 +1895,6 @@ private func xaAirRtW1dAeadCcBuiltins() -> Any? {
                                 ["otk", "ptr", ["alloca", 64]],
                                 ["tag", "ptr", ["alloca", 16]]
                             ],
-                            ["call-void", "rt_w1d_chacha20_block_sw", "kp", "np", 0, "otk"],
                             [
                                 "if",
                                 ["!=", ["and", ["call", "rt_w1d_aead_hw_flags"], 68], 0],
@@ -1920,12 +1904,13 @@ private func xaAirRtW1dAeadCcBuiltins() -> Any? {
                                     ["call-void", "rt_w1d_cc_ctx_init", "ctx", "kp", "np", "ap", "alen"],
                                     [
                                         "if",
-                                        ["==", ["call", "rt_w1d_cc_aead_hw", "ctx", "cp", "clen", "op", 1, "otk"], 1],
+                                        ["==", ["call", "rt_w1d_cc_aead_hw", "ctx", "cp", "clen", "op", 1], 1],
                                         ["ret", "out"],
                                         ["ret", [nil]]
                                     ]
                                 ]
                             ],
+                            ["call-void", "rt_w1d_chacha20_block_sw", "kp", "np", 0, "otk"],
                             ["call-void", "rt_w1d_poly1305_aead", "otk", "ap", "alen", "cp", "clen", ["ptr->i64", "tag"]],
                             ["call-void", "rt_w1d_aead_zero_buf", "otk", 64],
                             [
