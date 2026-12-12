@@ -1895,7 +1895,7 @@ def xa_fs_x64_peep_mul10(xs, acc):
                                                                                                                                                         al_equal(nth(1, i7), "nz"))
                                                                                                                                                     else None
                                                                                                                                                 )
-                                                                                                                                                if (al_num_eq(head(i7), 5) or al_num_eq(head(i7), 6) or al_num_eq(head(i7), 76))
+                                                                                                                                                if al_num_eq(head(i7), 76)
                                                                                                                                                 else None
                                                                                                                                             )
                                                                                                                                             if pairp(i7)
@@ -4153,6 +4153,7 @@ def xa_fs_hl_pre_defs(iv, i, n, m):
             xa_air_v_op_arg1(nth(0, args))
             if (al_equal(op, "l.add") and
                 pairp(dsts) and
+                al_equal(str(xa_air_v_dst_type(head(dsts))), "i64") and
                 pairp(args) and
                 pairp(tail(args)) and
                 al_equal(nth(1, args), [sym("imm-i"), 0]) and
@@ -4183,21 +4184,22 @@ def xa_fs_hl_pick_best(ks, cnt_m, taken, best_k, best_w):
             return xa_fs_hl_pick_best(tail(ks), cnt_m, taken, best_k, best_w)
 
 # Select up to `rem` constants to hoist into preheader, reusing preheader defs in `pre-m` when present.
+# Returns `(list km pins-km pins id)` where `pins-km` holds only newly prepended constants (dominating all of `pre`).
 # local
-def xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, rem, id, km, ins_acc):
+def xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, rem, id, km, pkm, ins_acc):
     if (rem <= 0):
-        return [km, reverse(ins_acc), id]
+        return [km, pkm, reverse(ins_acc), id]
     else:
         bk = xa_fs_hl_pick_best(ks, cnt_m, km, None, 0)
         if (bk is None):
-            return [km, reverse(ins_acc), id]
+            return [km, pkm, reverse(ins_acc), id]
         elif (bk in pre_m):
-            return xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, al_wrap((rem - 1)), id, map_put(km, bk, pre_m.get(bk)), ins_acc)
+            return xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, al_wrap((rem - 1)), id, map_put(km, bk, pre_m.get(bk)), pkm, ins_acc)
         else:
             fr = xa_air_opt_fresh_var("_fshk_", id, valtbl)
             vn = head(fr)
             mi = xa_air_mk_inst([[vn, "i64"]], "l.add", [[sym("imm-i"), bk], [sym("imm-i"), 0]], None, None, None)
-            return xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, al_wrap((rem - 1)), tail(fr), map_put(km, bk, vn), cons(mi, ins_acc))
+            return xa_fs_hl_pick_n(ks, cnt_m, pre_m, valtbl, al_wrap((rem - 1)), tail(fr), map_put(km, bk, vn), map_put(pkm, bk, vn), cons(mi, ins_acc))
 
 # Rewrite hoisted immediate operands in `insts[i..n)` to `(var vn)` according to `km`; returns new vec or `nil`.
 # local
@@ -4272,30 +4274,40 @@ def xa_fs_hl_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry
             return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, id, is_x64, chg)
         else:
             cr = xa_fs_hl_count_blks(bids, bm, is_x64, {}, None)
-            e0 = bm.get(0)
-            pm0 = xa_fs_hl_pre_defs(e0, 0, al_len(e0), {})
             pre_m = (
-                (lambda pv0: xa_fs_hl_pre_defs(pv0, 0, al_len(pv0), pm0))(bm.get(pre))
-                if (numberp(pre) and (not al_num_eq(pre, 0)))
-                else pm0
+                {}
+                if al_eq(pre, sym("entry"))
+                else (
+                    lambda e0:
+                        (
+                            lambda pm0:
+                                (
+                                    (lambda pv0: xa_fs_hl_pre_defs(pv0, 0, al_len(pv0), pm0))(bm.get(pre))
+                                    if (numberp(pre) and (not al_num_eq(pre, 0)))
+                                    else pm0
+                                )
+                        )(xa_fs_hl_pre_defs(e0, 0, al_len(e0), {}))
+                )(bm.get(0))
             )
-            pr = xa_fs_hl_pick_n(tail(cr), head(cr), pre_m, valtbl, 4, id, {}, None)
+            pr = xa_fs_hl_pick_n(tail(cr), head(cr), pre_m, valtbl, 4, id, {}, {}, None)
             km = nth(0, pr)
-            pins = nth(1, pr)
+            pkm = nth(1, pr)
+            pins = nth(2, pr)
+            nid = nth(3, pr)
             if al_num_eq(al_len(km), 0):
-                return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, nth(2, pr), is_x64, chg)
+                return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm, entry_ins, nid, is_x64, chg)
             else:
                 bm1 = xa_fs_hl_rw_blks(bids, bm, is_x64, km)
                 if (pins is None):
-                    return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, entry_ins, nth(2, pr), is_x64, True)
+                    return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, entry_ins, nid, is_x64, True)
                 elif al_eq(pre, sym("entry")):
-                    return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, xa_append_fast(entry_ins, pins), nth(2, pr), is_x64, True)
+                    return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, bm1, xa_append_fast(entry_ins, pins), nid, is_x64, True)
                 else:
                     pv = bm1.get(pre)
-                    pv_rw = xa_fs_hl_rw_insts(pv, 0, al_len(pv), is_x64, km, None, None)
+                    pv_rw = xa_fs_hl_rw_insts(pv, 0, al_len(pv), is_x64, pkm, None, None)
                     pv2 = (pv if (pv_rw is None) else pv_rw)
                     npv = xa_fs_hl_vec_prepend(pins, pv2, 0, al_len(pv2), None)
-                    return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, map_put(bm1, pre, npv), entry_ins, nth(2, pr), is_x64, True)
+                    return xa_fs_hl_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, map_put(bm1, pre, npv), entry_ins, nid, is_x64, True)
 
 # Compute nearest common dominator of block ids `a` and `b` using immediate-dominator map `idom` and RPO numbering `rn`.
 # local
@@ -4315,11 +4327,13 @@ def xa_fs_hl_lca(a, b, idom, rn):
         else:
             return xa_fs_hl_lca(a, pb, idom, rn)
 
-# Collect per-constant `(lca-blk . use-count)` across all blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
+# Collect per-constant `(lca-blk . use-count)` across reachable blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
 # local
 def xa_fs_hl_scan_const_blks(bm, b, nb, is_x64, idom, rn, lca_m, cnt_m, ks):
     if (b >= nb):
         return [lca_m, cnt_m, ks]
+    elif (not (b in rn)):
+        return xa_fs_hl_scan_const_blks(bm, al_wrap((b + 1)), nb, is_x64, idom, rn, lca_m, cnt_m, ks)
     else:
         iv = bm.get(b)
         cm = head(xa_fs_hl_count_insts(iv, 0, al_len(iv), is_x64, {}, None))
@@ -4370,6 +4384,7 @@ def xa_fs_hl_drop_dups(iv, i, n, km, acc, subst):
             xa_air_v_op_arg1(nth(0, args))
             if (al_equal(op, "l.add") and
                 pairp(dsts) and
+                al_equal(str(xa_air_v_dst_type(head(dsts))), "i64") and
                 pairp(args) and
                 pairp(tail(args)) and
                 al_equal(nth(1, args), [sym("imm-i"), 0]) and

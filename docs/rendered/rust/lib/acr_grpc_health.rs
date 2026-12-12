@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 25 fns, 7 structs | 11 effectful]
+// [Alien pure view (rust) | 30 fns, 7 structs | 16 effectful]
 // effects: spawn=2
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -402,6 +402,18 @@ pub mod acr_grpc_health {
         GrpcHealthCheckRes { grpc_status, serving_status, message }
     }
 
+    /// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+    // local
+    // !caps: !actors
+    fn __acr_rt_pid_alive<M>(p: Pid<M>) -> bool {
+        let _s = self_();
+        if al_eq(p, _s) {
+            true
+        } else {
+            pidp(p)
+        }
+    }
+
     /// Monotonic token counter loop; exits when the registry actor stops or HTokStop arrives.
     // local
     // !caps: !actors
@@ -422,21 +434,158 @@ pub mod acr_grpc_health {
         }
     }
 
-    /// Allocate the next monotonic correlation token for health registry h, or -1 if stopped.
+    /// Wait up to rem-ms for an HTokVal reply, checking tok-gen liveness on short slices so a stopped registry never stalls.
+    // local
+    // !caps: !actors
+    fn await_htok(tg: Pid<HTokCmd>, slice: i64, rem: i64) -> i64 {
+        let w = (if (rem < slice) { rem } else { slice });
+        let got = {
+            let __xar_msg = recv_timeout(w); // recv-match
+            match __xar_msg {
+                None => {
+                    -1
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_grpc_health::HTokReply::HTokVal(t0) => {
+                            t0
+                        }
+                    }
+                }
+            }
+        };
+        if (got >= 0) {
+            got
+        } else if (al_wrap((rem - w)) <= 0) {
+            -1
+        } else if al_truthy(&(__acr_rt_pid_alive(tg))) {
+            await_htok(tg, (if (slice < 250) { al_wrap((slice * 2)) } else { 500 }), al_wrap((rem - w)))
+        } else {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    -1
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_grpc_health::HTokReply::HTokVal(t0) => {
+                            t0
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Allocate the next monotonic correlation token for health registry h, or -1 immediately if stopped.
     // local
     // !caps: !actors
     fn next_health_tok(h: GrpcHealth) -> i64 {
-        let me: Pid<HTokReply> = self_();
-        send(grpchealth_tok_gen(h), acr_grpc_health::HTokCmd::HTokNext(me));
-        let __xar_msg = recv_timeout(2000); // recv-match
-        match __xar_msg {
-            None => {
-                -1
+        let tg = grpchealth_tok_gen(h);
+        if (!al_truthy(&(__acr_rt_pid_alive(tg)))) {
+            -1
+        } else {
+            let me: Pid<HTokReply> = self_();
+            send(tg, acr_grpc_health::HTokCmd::HTokNext(me));
+            await_htok(tg, 25, 2000)
+        }
+    }
+
+    /// Wait up to rem-ms for HealthAck(tok), fast-failing if hp dies mid-request (zero leaked monitors).
+    // local
+    // !caps: !actors
+    fn await_health_ack(hp: Pid<HealthCmd>, tok: i64, slice: i64, rem: i64) -> bool {
+        let w = (if (rem < slice) { rem } else { slice });
+        let got = {
+            let __xar_msg = recv_timeout(w); // recv-match
+            match __xar_msg {
+                None => {
+                    cons(None, None)
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_grpc_health::HealthReply::HealthAck(t0, ok) if (t0 == tok) => {
+                            cons(true, ok)
+                        }
+                        _ => None
+                    }
+                }
             }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_grpc_health::HTokReply::HTokVal(t0) => {
-                        t0
+        };
+        if al_truthy(&(head(got))) {
+            tail(got)
+        } else if (al_wrap((rem - w)) <= 0) {
+            None
+        } else if al_truthy(&(__acr_rt_pid_alive(hp))) {
+            await_health_ack(hp, tok, (if (slice < 250) { al_wrap((slice * 2)) } else { 500 }), al_wrap((rem - w)))
+        } else {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_grpc_health::HealthReply::HealthAck(t0, ok) if (t0 == tok) => {
+                            ok
+                        }
+                        _ => None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wait up to rem-ms for HealthVal(tok), fast-failing if hp dies mid-request (zero leaked monitors).
+    // local
+    // !caps: !actors
+    fn await_health_val(hp: Pid<HealthCmd>, tok: i64, slice: i64, rem: i64) -> HealthLookupRes {
+        let w = (if (rem < slice) { rem } else { slice });
+        let got = {
+            let __xar_msg = recv_timeout(w); // recv-match
+            match __xar_msg {
+                None => {
+                    cons(None, acr_grpc_health::HealthLookupRes::HealthUnavailable)
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_grpc_health::HealthReply::HealthVal(t0, found, st) if (t0 == tok) => {
+                            cons(
+                                true,
+                                if al_truthy(&(found)) {
+                                    acr_grpc_health::HealthLookupRes::HealthFound(st)
+                                } else {
+                                    acr_grpc_health::HealthLookupRes::HealthNotFound
+                                }
+                            )
+                        }
+                        _ => None
+                    }
+                }
+            }
+        };
+        if al_truthy(&(head(got))) {
+            tail(got)
+        } else if (al_wrap((rem - w)) <= 0) {
+            acr_grpc_health::HealthLookupRes::HealthUnavailable
+        } else if al_truthy(&(__acr_rt_pid_alive(hp))) {
+            await_health_val(hp, tok, (if (slice < 250) { al_wrap((slice * 2)) } else { 500 }), al_wrap((rem - w)))
+        } else {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    acr_grpc_health::HealthLookupRes::HealthUnavailable
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_grpc_health::HealthReply::HealthVal(t0, found, st) if (t0 == tok) => {
+                            if al_truthy(&(found)) {
+                                acr_grpc_health::HealthLookupRes::HealthFound(st)
+                            } else {
+                                acr_grpc_health::HealthLookupRes::HealthNotFound
+                            }
+                        }
+                        _ => None
                     }
                 }
             }
@@ -489,25 +638,17 @@ pub mod acr_grpc_health {
     /// Set the serving status for service ("" for overall server health); returns t on acknowledgement.
     // !caps: !actors
     pub fn grpc_health_set(h: GrpcHealth, service: String, status: i64) -> bool {
-        let me: Pid<HealthReply> = self_();
-        let tok = next_health_tok(h);
-        if (tok < 0) {
+        let hp = grpchealth_pid(h);
+        if (!al_truthy(&(__acr_rt_pid_alive(hp)))) {
             None
         } else {
-            send(grpchealth_pid(h), acr_grpc_health::HealthCmd::HealthSet(tok, service, status, me));
-            let __xar_msg = recv_timeout(5000); // recv-match
-            match __xar_msg {
-                None => {
-                    None
-                }
-                Some(__xar_m) => {
-                    match __xar_m {
-                        acr_grpc_health::HealthReply::HealthAck(t0, ok) if (t0 == tok) => {
-                            ok
-                        }
-                        _ => None
-                    }
-                }
+            let me: Pid<HealthReply> = self_();
+            let tok = next_health_tok(h);
+            if (tok < 0) {
+                None
+            } else {
+                send(hp, acr_grpc_health::HealthCmd::HealthSet(tok, service, status, me));
+                await_health_ack(hp, tok, 25, 5000)
             }
         }
     }
@@ -515,25 +656,17 @@ pub mod acr_grpc_health {
     /// Remove service from the health registry (subsequent checks report unknown service).
     // !caps: !actors
     pub fn grpc_health_del(h: GrpcHealth, service: String) -> bool {
-        let me: Pid<HealthReply> = self_();
-        let tok = next_health_tok(h);
-        if (tok < 0) {
+        let hp = grpchealth_pid(h);
+        if (!al_truthy(&(__acr_rt_pid_alive(hp)))) {
             None
         } else {
-            send(grpchealth_pid(h), acr_grpc_health::HealthCmd::HealthDel(tok, service, me));
-            let __xar_msg = recv_timeout(5000); // recv-match
-            match __xar_msg {
-                None => {
-                    None
-                }
-                Some(__xar_m) => {
-                    match __xar_m {
-                        acr_grpc_health::HealthReply::HealthAck(t0, ok) if (t0 == tok) => {
-                            ok
-                        }
-                        _ => None
-                    }
-                }
+            let me: Pid<HealthReply> = self_();
+            let tok = next_health_tok(h);
+            if (tok < 0) {
+                None
+            } else {
+                send(hp, acr_grpc_health::HealthCmd::HealthDel(tok, service, me));
+                await_health_ack(hp, tok, 25, 5000)
             }
         }
     }
@@ -542,29 +675,17 @@ pub mod acr_grpc_health {
     // local
     // !caps: !actors
     fn health_lookup(h: GrpcHealth, service: String) -> HealthLookupRes {
-        let me: Pid<HealthReply> = self_();
-        let tok = next_health_tok(h);
-        if (tok < 0) {
+        let hp = grpchealth_pid(h);
+        if (!al_truthy(&(__acr_rt_pid_alive(hp)))) {
             acr_grpc_health::HealthLookupRes::HealthUnavailable
         } else {
-            send(grpchealth_pid(h), acr_grpc_health::HealthCmd::HealthLookup(tok, service, me));
-            let __xar_msg = recv_timeout(5000); // recv-match
-            match __xar_msg {
-                None => {
-                    acr_grpc_health::HealthLookupRes::HealthUnavailable
-                }
-                Some(__xar_m) => {
-                    match __xar_m {
-                        acr_grpc_health::HealthReply::HealthVal(t0, found, st) if (t0 == tok) => {
-                            if al_truthy(&(found)) {
-                                acr_grpc_health::HealthLookupRes::HealthFound(st)
-                            } else {
-                                acr_grpc_health::HealthLookupRes::HealthNotFound
-                            }
-                        }
-                        _ => None
-                    }
-                }
+            let me: Pid<HealthReply> = self_();
+            let tok = next_health_tok(h);
+            if (tok < 0) {
+                acr_grpc_health::HealthLookupRes::HealthUnavailable
+            } else {
+                send(hp, acr_grpc_health::HealthCmd::HealthLookup(tok, service, me));
+                await_health_val(hp, tok, 25, 5000)
             }
         }
     }
@@ -585,16 +706,46 @@ pub mod acr_grpc_health {
         }
     }
 
-    /// Stop the health registry actor cleanly.
+    /// Stop the token generator actor synchronously if still alive, consuming its DOWN notice.
+    // local
+    // !caps: !actors
+    fn stop_htok(tg: Pid<HTokCmd>) -> bool {
+        if (!al_truthy(&(__acr_rt_pid_alive(tg)))) {
+            true
+        } else {
+            monitor(tg);
+            send(tg, acr_grpc_health::HTokCmd::HTokStop);
+            let __xar_msg = recv_timeout(2000); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                        (|p| (p == tg))(head(tail(__xar_m)))) {
+                        let p = head(tail(__xar_m));
+                        true
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stop the health registry actor cleanly and idempotently, consuming all DOWN notices with zero stale mail.
     // !caps: !actors
     pub fn grpc_health_stop(h: GrpcHealth) -> bool {
         let me: Pid<HealthReply> = self_();
         let hp = grpchealth_pid(h);
-        let tok = next_health_tok(h);
-        monitor(hp);
-        if (tok < 0) {
+        let tg = grpchealth_tok_gen(h);
+        if (!al_truthy(&(__acr_rt_pid_alive(hp)))) {
+            stop_htok(tg);
             true
         } else {
+            let tok0 = next_health_tok(h);
+            let tok = (if (tok0 < 0) { 0 } else { tok0 });
+            monitor(hp);
             send(hp, acr_grpc_health::HealthCmd::HealthStop(tok, me));
             let ok = {
                 let __xar_msg = recv_timeout(5000); // recv-match
@@ -633,7 +784,7 @@ pub mod acr_grpc_health {
                     }
                 }
             };
-            send(grpchealth_tok_gen(h), acr_grpc_health::HTokCmd::HTokStop);
+            stop_htok(tg);
             ok
         }
     }

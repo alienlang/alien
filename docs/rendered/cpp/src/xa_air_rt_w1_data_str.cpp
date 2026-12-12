@@ -13985,7 +13985,11 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
       sexp(
         al_sym("let*"),
         sexp(
-          sexp(al_sym("p"), al_sym("i64"), sexp(al_sym("call"), "rt_alloc", al_sym("size"))),
+          sexp(
+            al_sym("p"),
+            al_sym("i64"),
+            sexp(al_sym("call"), "rt_w1s_pfree_large_alloc", al_sym("size"))
+          ),
           sexp(al_sym("pp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("p")))
         ),
         sexp(

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 229 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 231 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3055,7 +3055,25 @@ export function xaeT18bInferTy(e: unknown, env: unknown, tpset: unknown, ctx: un
   }
 }
 
-/** Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`. */
+/**
+ * Joins two branch types, preserving an `(or ...)` union whenever either branch carries a `(dyn Trait)` type so
+ * opacity checks still see dyn values flowing through mixed-type conditionals.
+ */
+// local
+function xaeT18bJoinDyn(t1: unknown, t2: unknown, smap: unknown, tpset: unknown): unknown {
+  if (((!(t1 === null)) &&
+    (!(t2 === null)) &&
+    al_equal(stringDowncase(xaeFormatSexp(t1)), stringDowncase(xaeFormatSexp(t2))))) {
+    return t1;
+  } else if (((!(xaeT18bDynTraitIn(t1, smap, tpset, 0n) === null)) ||
+    (!(xaeT18bDynTraitIn(t2, smap, tpset, 0n) === null)))) {
+    return [sym("or"), ((t1 === null) ? sym("any") : t1), ((t2 === null) ? sym("any") : t2)];
+  } else {
+    return null;
+  }
+}
+
+/** Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`, keeping dyn unions. */
 // local
 function xaeT18bInferCond(cls: unknown, env: unknown, tpset: unknown, ctx: unknown, first: unknown): unknown {
   if ((!pairp(cls))) {
@@ -3067,10 +3085,8 @@ function xaeT18bInferCond(cls: unknown, env: unknown, tpset: unknown, ctx: unkno
       return null;
     } else {
       const ty = xaeT18bInferSeq(tail(cl), env, tpset, ctx);
-      if ((ty === null)) {
-        return null;
-      } else if (((!(first === null)) &&
-        (!(al_equal(stringDowncase(xaeFormatSexp(ty)), stringDowncase(xaeFormatSexp(first))))))) {
+      const acc = ((first === null) ? ty : xaeT18bJoinDyn(first, ty, al_at(ctx, 0n), tpset));
+      if ((acc === null)) {
         return null;
       } else if ((rem === null)) {
         if ((symbolp(head(cl)) &&
@@ -3079,18 +3095,20 @@ function xaeT18bInferCond(cls: unknown, env: unknown, tpset: unknown, ctx: unkno
             const s = stringDowncase(al_str(head(cl)));
             return ((al_equal(s, "t") || al_equal(s, "else")) && al_bool((!env.has(s))));
           })()))) {
-          return ty;
+          return acc;
+        } else if ((!(xaeT18bDynTraitIn(acc, al_at(ctx, 0n), tpset, 0n) === null))) {
+          return [sym("?"), acc];
         } else {
           return null;
         }
       } else {
-        return xaeT18bInferCond(rem, env, tpset, ctx, ((first === null) ? ty : first));
+        return xaeT18bInferCond(rem, env, tpset, ctx, acc);
       }
     }
   }
 }
 
-/** Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`. */
+/** Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`, keeping dyn unions. */
 // local
 function xaeT18bInferMatch(cls: unknown, env: unknown, tpset: unknown, ctx: unknown, first: unknown): unknown {
   if ((!pairp(cls))) {
@@ -3112,13 +3130,32 @@ function xaeT18bInferMatch(cls: unknown, env: unknown, tpset: unknown, ctx: unkn
           : rest
       );
       const ty = xaeT18bInferSeq(body, env2, tpset, ctx);
-      if ((ty === null)) {
-        return null;
-      } else if (((!(first === null)) &&
-        (!(al_equal(stringDowncase(xaeFormatSexp(ty)), stringDowncase(xaeFormatSexp(first))))))) {
+      const acc = ((first === null) ? ty : xaeT18bJoinDyn(first, ty, al_at(ctx, 0n), tpset));
+      if ((acc === null)) {
         return null;
       } else {
-        return xaeT18bInferMatch(tail(cls), env, tpset, ctx, ((first === null) ? ty : first));
+        return xaeT18bInferMatch(tail(cls), env, tpset, ctx, acc);
+      }
+    }
+  }
+}
+
+/** Infers the joined raw surface type of a `case` form under `xae-t18b-infer-ty`, keeping dyn unions. */
+// local
+function xaeT18bInferCase(cls: unknown, env: unknown, tpset: unknown, ctx: unknown, first: unknown): unknown {
+  if ((!pairp(cls))) {
+    return first;
+  } else {
+    const cl = head(cls);
+    if ((!(pairp(cl) && al_truthy(xaeProperListP(cl)) && pairp(tail(cl))))) {
+      return null;
+    } else {
+      const ty = xaeT18bInferSeq(tail(cl), env, tpset, ctx);
+      const acc = ((first === null) ? ty : xaeT18bJoinDyn(first, ty, al_at(ctx, 0n), tpset));
+      if ((acc === null)) {
+        return null;
+      } else {
+        return xaeT18bInferCase(tail(cls), env, tpset, ctx, acc);
       }
     }
   }
@@ -3157,19 +3194,24 @@ function xaeT18bInferCall(h: string, args: unknown, env: unknown, tpset: unknown
   } else if ((al_equal(h, "if") && (xaeProperListLenLoop(args, 0n) === 3n))) {
     const t1 = xaeT18bInferTy(head(tail(args)), env, tpset, ctx);
     const t2 = xaeT18bInferTy(nth(2n, args), env, tpset, ctx);
-    if (((!(t1 === null)) &&
-      (!(t2 === null)) &&
-      al_equal(stringDowncase(xaeFormatSexp(t1)), stringDowncase(xaeFormatSexp(t2))))) {
-      return t1;
-    } else if (((!(t1 === null)) && (nth(2n, args) === null))) {
+    if (((!(t1 === null)) && (nth(2n, args) === null))) {
       return [sym("?"), t1];
     } else if (((head(tail(args)) === null) && (!(t2 === null)))) {
       return [sym("?"), t2];
+    } else {
+      return xaeT18bJoinDyn(t1, t2, smap, tpset);
+    }
+  } else if ((al_equal(h, "if") && (xaeProperListLenLoop(args, 0n) === 2n))) {
+    const t1 = xaeT18bInferTy(head(tail(args)), env, tpset, ctx);
+    if ((!(xaeT18bDynTraitIn(t1, smap, tpset, 0n) === null))) {
+      return [sym("?"), t1];
     } else {
       return null;
     }
   } else if (al_equal(h, "cond")) {
     return xaeT18bInferCond(args, env, tpset, ctx, null);
+  } else if ((al_equal(h, "case") && pairp(args) && pairp(tail(args)))) {
+    return xaeT18bInferCase(tail(args), env, tpset, ctx, null);
   } else if ((al_equal(h, "match") && pairp(args) && pairp(tail(args)))) {
     return xaeT18bInferMatch(tail(args), env, tpset, ctx, null);
   } else if ((al_equal(h, "car") ||

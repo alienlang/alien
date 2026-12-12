@@ -1,24 +1,24 @@
 {
   "alien_o2": {
     "aoswl1_v2_checksum": 1215000,
-    "aoswl1_v2_codec_validate_ns": 38.13,
-    "ble_4slot_40frag_ns": 209.62,
+    "aoswl1_v2_codec_validate_ns": 38.73,
+    "ble_4slot_40frag_ns": 221.74,
     "ble_checksum": 3100000,
     "wl4_r5_accept_chk": 100000,
-    "wl4_r5_accept_ns": 0.68,
+    "wl4_r5_accept_ns": 1.02,
     "wl4_r5_reject_chk": 0,
     "wl4_r5_reject_ns": 1.02
   },
   "arch": "x86-64",
   "benchmarks": {
     "aoswl1_v2_checksum": 1215000,
-    "aoswl1_v2_codec_validate_ns": 41.63,
-    "ble_4slot_40frag_ns": 222.63,
+    "aoswl1_v2_codec_validate_ns": 38.73,
+    "ble_4slot_40frag_ns": 221.74,
     "ble_checksum": 3100000,
     "wl4_r5_accept_chk": 100000,
-    "wl4_r5_accept_ns": 1.03,
+    "wl4_r5_accept_ns": 1.02,
     "wl4_r5_reject_chk": 0,
-    "wl4_r5_reject_ns": 1.03
+    "wl4_r5_reject_ns": 1.02
   },
   "footprint": {
     "t1_stripped_o2_bytes": 4738320,
@@ -29,13 +29,13 @@
     "c11_o3": {
       "benchmarks": {
         "aoswl1_v2_checksum": 1215000,
-        "aoswl1_v2_codec_validate_ns": 38.55,
-        "ble_4slot_40frag_ns": 294.85,
+        "aoswl1_v2_codec_validate_ns": 38.97,
+        "ble_4slot_40frag_ns": 299.84,
         "ble_checksum": 3100000,
         "wl4_r5_accept_chk": 100000,
-        "wl4_r5_accept_ns": 4.16,
+        "wl4_r5_accept_ns": 4.23,
         "wl4_r5_reject_chk": 0,
-        "wl4_r5_reject_ns": 3.8
+        "wl4_r5_reject_ns": 3.9
       },
       "flags": "gcc -O3 -march=native",
       "source": "bench/alien_os/aliennet_wireless_v4_c_ref.c"
@@ -43,13 +43,13 @@
     "rust_o3": {
       "benchmarks": {
         "aoswl1_v2_checksum": 1215000,
-        "aoswl1_v2_codec_validate_ns": 53.99,
-        "ble_4slot_40frag_ns": 238.48,
+        "aoswl1_v2_codec_validate_ns": 54.67,
+        "ble_4slot_40frag_ns": 241.74,
         "ble_checksum": 3100000,
         "wl4_r5_accept_chk": 100000,
-        "wl4_r5_accept_ns": 1.7,
+        "wl4_r5_accept_ns": 1.73,
         "wl4_r5_reject_chk": 0,
-        "wl4_r5_reject_ns": 1.7
+        "wl4_r5_reject_ns": 1.73
       },
       "flags": "rustc -C opt-level=3 -C target-cpu=native",
       "source": "bench/alien_os/aliennet_wireless_v4_rs_ref.rs"

@@ -75,6 +75,13 @@
       ((ir/XSelect _ m a b) (collect-expr-loads b vn (collect-expr-loads a vn (collect-expr-loads m vn acc))))
       ((ir/XGuard _ a r) (collect-expr-loads r vn (collect-expr-loads a vn acc)))
       ((ir/XSplat _ a) (collect-expr-loads a vn acc))
+      ((ir/XExtract _ _ a) (collect-expr-loads a vn acc))
+      ((ir/XInsert _ _ a v) (collect-expr-loads v vn (collect-expr-loads a vn acc)))
+      ((ir/XHadd _ a) (collect-expr-loads a vn acc))
+      ((ir/XCvt _ _ _ a) (collect-expr-loads a vn acc))
+      ((ir/XIBin _ _ a b) (collect-expr-loads b vn (collect-expr-loads a vn acc)))
+      ((ir/XIUn _ _ a) (collect-expr-loads a vn acc))
+      ((ir/XICmp _ _ a b) (collect-expr-loads b vn (collect-expr-loads a vn acc)))
       (_ acc)))
 
   ;; Collect `(writes . all-accesses)` across `ss` as `(region . base-offset)` pairs for loop-carried dependence checking.

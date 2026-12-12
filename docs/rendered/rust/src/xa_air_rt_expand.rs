@@ -3191,10 +3191,14 @@ fn xa_air_rt_s_unroll_body_ok_p(wl: Val, v: Val, lim: i64) -> Val {
                         sym("load-u16"),
                         sym("load-u32"),
                         sym("load-u64"),
-                        sym("put-u8!"),
+                        sym("put!"),
                         sym("put-u16!"),
                         sym("put-u32!"),
-                        sym("put-u64!")
+                        sym("put-u64!"),
+                        sym("atomic-load-acq-u64"),
+                        sym("atomic-store-rel-u64!"),
+                        sym("atomic-xadd-u64!"),
+                        sym("atomic-cas-u64!")
                     ]
                 ))) &&
                 pairp(tail(f)) &&
@@ -3225,10 +3229,14 @@ fn xa_air_rt_s_subst_keep_n(hd: Val) -> Val {
             sym("load-u16"),
             sym("load-u32"),
             sym("load-u64"),
-            sym("put-u8!"),
+            sym("put!"),
             sym("put-u16!"),
             sym("put-u32!"),
-            sym("put-u64!")
+            sym("put-u64!"),
+            sym("atomic-load-acq-u64"),
+            sym("atomic-store-rel-u64!"),
+            sym("atomic-xadd-u64!"),
+            sym("atomic-cas-u64!")
         ]
     ))) {
         2
@@ -3263,7 +3271,7 @@ fn xa_air_rt_s_push_tagged_rev(rxs: Val, rest: Val) -> Val {
     }
 }
 
-/// Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+/// Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
 // local
 fn xa_air_rt_s_push_binds(binds: Val, rest: Val) -> Val {
     xa_air_rt_s_push_binds_rev(reverse(binds), cons(cons(sym("up"), xa_list_len(binds)), rest))
@@ -3277,7 +3285,10 @@ fn xa_air_rt_s_push_binds_rev(rbs: Val, rest: Val) -> Val {
     } else {
         let b = head(rbs);
         xa_air_rt_s_push_binds_rev(tail(rbs), if (pairp(b) && pairp(tail(b))) {
-            xa_air_rt_s_push_form(b, 1, cons(cons(sym("up"), xa_list_len(b)), rest))
+            {
+                let n = xa_list_len(b);
+                xa_air_rt_s_push_form(b, (if (n >= 3) { 2 } else { 1 }), cons(cons(sym("up"), n), rest))
+            }
         } else {
             cons(cons(sym("lit"), b), rest)
         })
@@ -3923,11 +3934,7 @@ fn xa_air_rt_s_try_unroll_2x(i_sym: Val, k: Val, b_form: Val, b_exp: Val, b_atom
             let bot2 = tail(ub);
             let k2 = al_wrap((k * 2));
             let inv1 = string_to_symbol(concat("xa-s-inv-", depth.to_string(), "-0"));
-            let wrap_e = if ((k & al_wrap((k - 1))) == 0) {
-                vec![sym("+"), b_exp, k]
-            } else {
-                vec![sym("+"), i_sym, k]
-            };
+            let wrap_e = vec![sym("+"), i_sym, k];
             let r1_body = tail(tail(head(r1)));
             let tail1 = if al_truthy(&(head(sb))) {
                 vec![sym("if"), vec![sym("<="), i_sym, inv1], cons(sym("progn"), r1_body)]
@@ -4000,8 +4007,7 @@ fn xa_air_rt_s_try_zero_slow_add(x: Val, env: Val, env2: Val, fs: Val, assigned:
                         vec![u2, xa_air_rt_s_join(fs, nth(1, r2)), None, brk]
                     } else {
                         let inv_sym = string_to_symbol(concat("xa-s-inv-", depth.to_string(), "-0"));
-                        let pow2_p = ((k & al_wrap((k - 1))) == 0);
-                        let wrap_e = (if al_truthy(&(pow2_p)) { vec![sym("+"), b_exp, k] } else { vec![sym("+"), i_sym, k] });
+                        let wrap_e = vec![sym("+"), i_sym, k];
                         let exit_chk = vec![
                             sym("if"),
                             vec![sym(">"), i_sym, inv_sym],

@@ -3510,7 +3510,9 @@ private fun xaAirRtSUnrollBodyOkP(wl: Any?, v: Any?, lim: Long): Any? {
                                 hd,
                                 listOf(
                                     "sizeof", "offsetof", "len", "at", "at-unchecked", "load-u16", "load-u32",
-                                    "load-u64", "put-u8!", "put-u16!", "put-u32!", "put-u64!"
+                                    "load-u64", "put!", "put-u16!", "put-u32!", "put-u64!",
+                                    "atomic-load-acq-u64", "atomic-store-rel-u64!", "atomic-xadd-u64!",
+                                    "atomic-cas-u64!"
                                 )
                             ) != null &&
                             pairp(f.second) &&
@@ -3542,8 +3544,9 @@ private fun xaAirRtSSubstKeepN(hd: Any?): Any? {
         xaAirRtInListP(
             hd,
             listOf(
-                "len", "at", "at-unchecked", "load-u16", "load-u32", "load-u64", "put-u8!",
-                "put-u16!", "put-u32!", "put-u64!"
+                "len", "at", "at-unchecked", "load-u16", "load-u32", "load-u64", "put!",
+                "put-u16!", "put-u32!", "put-u64!", "atomic-load-acq-u64",
+                "atomic-store-rel-u64!", "atomic-xadd-u64!", "atomic-cas-u64!"
             )
         ) != null -> {
             return 2L
@@ -3581,7 +3584,7 @@ private fun xaAirRtSPushTaggedRev(rxs: Any?, rest: Any?): Any? {
     }
 }
 
-// Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+// Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
 private fun xaAirRtSPushBinds(binds: Any?, rest: Any?): Any? {
     return xaAirRtSPushBindsRev(reverse(binds), Pair(Pair("up", xaListLen(binds)), rest))
 }
@@ -3594,7 +3597,14 @@ private fun xaAirRtSPushBindsRev(rbs: Any?, rest: Any?): Any? {
         val b = rbs.first
         return xaAirRtSPushBindsRev(
             rbs.second,
-            if (pairp(b) && pairp(b.second)) xaAirRtSPushForm(b, 1L, Pair(Pair("up", xaListLen(b)), rest)) else Pair(Pair("lit", b), rest)
+            run {
+                if (pairp(b) && pairp(b.second)) {
+                    val n = xaListLen(b)
+                    xaAirRtSPushForm(b, if (n >= 3L) 2L else 1L, Pair(Pair("up", n), rest))
+                } else {
+                    Pair(Pair("lit", b), rest)
+                }
+            }
         )
     }
 }
@@ -4204,7 +4214,7 @@ private fun xaAirRtSTryUnroll2x(iSym: Any?, k: Any?, bForm: Any?, bExp: Any?, bA
             val bot2 = ub.second
             val k2 = k * 2L
             val inv1 = stringToSymbol("xa-s-inv-" + depth.toString() + "-0")
-            val wrapE = if ((k and (k - 1L)) == 0L) listOf("+", bExp, k) else listOf("+", iSym, k)
+            val wrapE = listOf("+", iSym, k)
             val r1Body = r1.first.second.second
             val tail1 = if (sb.first != null) listOf("if", listOf("<=", iSym, inv1), Pair("progn", r1Body)) else Pair("while", Pair(listOf("<=", iSym, inv1), r1Body))
             val u2If = listOf(
@@ -4272,8 +4282,7 @@ private fun xaAirRtSTryZeroSlowAdd(x: Any?, env: Any?, env2: Any?, fs: Any?, ass
                         return listOf(u2, xaAirRtSJoin(fs, nth(1L, r2)), null, brk)
                     } else {
                         val invSym = stringToSymbol("xa-s-inv-" + depth.toString() + "-0")
-                        val pow2P = (k and (k - 1L)) == 0L
-                        val wrapE = if (pow2P != null) listOf("+", bExp, k) else listOf("+", iSym, k)
+                        val wrapE = listOf("+", iSym, k)
                         val exitChk = listOf(
                             "if",
                             listOf(">", iSym, invSym),

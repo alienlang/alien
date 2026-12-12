@@ -223,7 +223,7 @@
       (match ix
         ((ir/IConst c) (and (fx>= c 0) (fx<= c 2147483647)))
         ((ir/IMask k _) (and (fx>= k 0) (fx<= k 30)))
-        ((ir/IClamp lo hi _) (and (fx>= lo 0) (fx>= hi 0)))
+        ((ir/IClamp lo hi _) (and (fx>= lo 0) (fx<= lo hi) (fx<= hi 2147483647)))
         (_ nil))))
 
   ;; Simplify `IExpr` by folding constant arithmetic, constant `IVar` bounds (`lo == hi`), and in-bounds `IClamp`.
@@ -741,8 +741,8 @@
         (if (ra/LocSlot-is-reg sl)
           (let* ((vr (ra/LocSlot-idx sl))
                  (kr (or (map-get kregs rn) -1))
-                 (b1 (if (fx>= kr 0) b (buf/b-load-sym b 16 (cat "Lconst_" rn))))
-                 (base (if (fx>= kr 0) kr 16))
+                 (b1 (if (fx>= kr 0) b (buf/b-load-sym b 17 (cat "Lconst_" rn))))
+                 (base (if (fx>= kr 0) kr 17))
                  (b2 (buf/b-ldr-fp-mem b1 16 vr base boff 16)))
             (emit-hoist-kvecs b2 lp1 (cdr keys) kregs (map-put kvecs k vr)))
           (cons b (cons lp kvecs))))))

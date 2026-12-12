@@ -7582,7 +7582,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto args = al_if(al_is_null(ins), [&]() { return nullptr; }, [&]() { return xa_air_inst_args(ins); });
       return (!(al_is_pair(args) &&
         al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")) &&
-        al_equal(al_str(xa_air_v_op_arg1(al_head(args))), "rt_b_f64")));
+        (al_equal(al_str(xa_air_v_op_arg1(al_head(args))), "rt_b_f64") ||
+          al_equal(al_str(xa_air_v_op_arg1(al_head(args))), "rt_b_f64_i64"))));
     } else {
       return true;
     }

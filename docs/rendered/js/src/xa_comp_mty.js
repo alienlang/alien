@@ -802,6 +802,8 @@ function xaMtyTmCoversP(tm, m, cls, ex, cx) {
     return null;
   } else if (al_equal(cls, "R")) {
     return xaMtySubP(m, tm, cx);
+  } else if ((al_equal(cls, "SYM") && al_truthy(xaSymLitP(tm)))) {
+    return null;
   } else if ((al_equal(cls, "VEC") && (!(xaMtyNom(tm) === null)))) {
     return null;
   } else if ((al_equal(cls, "MAP") &&

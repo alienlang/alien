@@ -1991,62 +1991,115 @@ def xa_be_x64_sw_rewrite_pfx(xs, pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_
 # straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible
 # single-value 1-call fast-return continuations with a minimal zero-callee-save counted GC frame.
 def xa_be_x64_shrink_wrap_ex(ir, air_l_fn, fr, fn_lbl, noguard_p, sv_m, use_cnt_m, cmod):
-    if ((ir is None) or
-        al_truthy(xa_be_x64_fr_frameless_p(fr)) or
-        (not (xa_be_x64_fr_prof_fid(fr) is None)) or
-        (xa_be_x64_fr_alloca_base(fr) < 0) or
-        al_truthy(xa_cmod_sandbox_p(cmod))):
-        return cons(ir, cmod)
-    else:
-        sp = xa_be_x64_sw_split_pro(ir, 0, None, None, 0, 0)
-        if (sp is None):
-            return cons(ir, cmod)
-        else:
-            pre_pro = nth(0, sp)
-            pro = nth(1, sp)
-            rest = nth(2, sp)
-            spill_m = nth(3, sp)
-            forbid_wm = (61496 | spill_m)
-            cand_m = xa_be_x64_sw_prefix_cands(rest, {}, forbid_wm, 0, None)
-            if ((cand_m is None) or
-                ((not (cmod is None)) and al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod))))):
-                return xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
-            else:
-                allow_et = (
+    return xa_be_x64_avx2_vec_wrap(
+        (
+            cons(ir, cmod)
+            if ((ir is None) or
+                al_truthy(xa_be_x64_fr_frameless_p(fr)) or
+                (not (xa_be_x64_fr_prof_fid(fr) is None)) or
+                (xa_be_x64_fr_alloca_base(fr) < 0) or
+                al_truthy(xa_cmod_sandbox_p(cmod)))
+            else (
+                lambda sp:
                     (
-                        stringp(fn_lbl) and
-                        (
-                            al_bool((al_len(fn_lbl) >= 3)) and
-                            (
-                                al_bool(al_num_eq(al_at(fn_lbl, 0), 114)) and
-                                (al_bool(al_num_eq(al_at(fn_lbl, 1), 116)) and al_bool(al_num_eq(al_at(fn_lbl, 2), 95)))
-                            )
-                        )
+                        cons(ir, cmod)
+                        if (sp is None)
+                        else (
+                            lambda pre_pro:
+                                (
+                                    lambda pro:
+                                        (
+                                            lambda rest:
+                                                (
+                                                    lambda spill_m:
+                                                        (
+                                                            lambda forbid_wm:
+                                                                (
+                                                                    lambda cand_m:
+                                                                        (
+                                                                            xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
+                                                                            if ((cand_m is None) or
+                                                                                ((not (cmod is None)) and al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))))
+                                                                            else (
+                                                                                lambda allow_et:
+                                                                                    (
+                                                                                        lambda allow_split:
+                                                                                            (
+                                                                                                lambda clean_exits:
+                                                                                                    (
+                                                                                                        xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
+                                                                                                        if al_num_eq(al_len(clean_exits), 0)
+                                                                                                        else (
+                                                                                                            lambda cut:
+                                                                                                                (
+                                                                                                                    xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
+                                                                                                                    if (cut is None)
+                                                                                                                    else (
+                                                                                                                        lambda rem:
+                                                                                                                            (
+                                                                                                                                lambda sunk_movs:
+                                                                                                                                    (
+                                                                                                                                        lambda rw:
+                                                                                                                                            (
+                                                                                                                                                lambda pfx_rw:
+                                                                                                                                                    (
+                                                                                                                                                        lambda stubs:
+                                                                                                                                                            (
+                                                                                                                                                                lambda inj_m:
+                                                                                                                                                                    (
+                                                                                                                                                                        lambda cmod1:
+                                                                                                                                                                            (
+                                                                                                                                                                                lambda rem1:
+                                                                                                                                                                                    (
+                                                                                                                                                                                        lambda body_tail:
+                                                                                                                                                                                            (
+                                                                                                                                                                                                lambda pro_tail:
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        lambda ir1:
+                                                                                                                                                                                                            cons(ir1, cmod1)
+                                                                                                                                                                                                    )(xa_append_fast(pre_pro, xa_append_fast(pfx_rw, xa_append_fast(pro, pro_tail))))
+                                                                                                                                                                                            )((body_tail if (sunk_movs is None) else xa_append_fast(sunk_movs, body_tail)))
+                                                                                                                                                                                    )((rem1 if (stubs is None) else xa_append_fast(rem1, stubs)))
+                                                                                                                                                                            )((rem if al_num_eq(al_len(inj_m), 0) else xa_be_x64_sw_inject_lbls(rem, 0, inj_m, None)))
+                                                                                                                                                                    )(nth(3, rw))
+                                                                                                                                                            )(nth(2, rw))
+                                                                                                                                                    )(nth(1, rw))
+                                                                                                                                            )(nth(0, rw))
+                                                                                                                                    )(xa_be_x64_sw_rewrite_pfx(reverse(nth(0, cut)), pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_m, {}, {}, cmod, None, None))
+                                                                                                                            )(nth(2, cut))
+                                                                                                                    )(nth(1, cut))
+                                                                                                                )
+                                                                                                        )(xa_be_x64_sw_scan_prefix(rest, clean_exits, {}, None, forbid_wm, 0, allow_et, None, None))
+                                                                                                    )
+                                                                                            )(xa_be_x64_sw_collect_exits(rest, rest, cand_m, allow_et, allow_split, None, {}))
+                                                                                    )(al_bool((xa_list_len(pro) <= 16)))
+                                                                            )((
+                                                                                    (
+                                                                                        stringp(fn_lbl) and
+                                                                                        (
+                                                                                            al_bool((al_len(fn_lbl) >= 3)) and
+                                                                                            (
+                                                                                                al_bool(al_num_eq(al_at(fn_lbl, 0), 114)) and
+                                                                                                (al_bool(al_num_eq(al_at(fn_lbl, 1), 116)) and al_bool(al_num_eq(al_at(fn_lbl, 2), 95)))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                    if al_truthy(noguard_p)
+                                                                                    else None
+                                                                                ))
+                                                                        )
+                                                                )(xa_be_x64_sw_prefix_cands(rest, {}, forbid_wm, 0, None))
+                                                        )((61496 | spill_m))
+                                                )(nth(3, sp))
+                                        )(nth(2, sp))
+                                )(nth(1, sp))
+                        )(nth(0, sp))
                     )
-                    if al_truthy(noguard_p)
-                    else None
-                )
-                allow_split = al_bool((xa_list_len(pro) <= 16))
-                clean_exits = xa_be_x64_sw_collect_exits(rest, rest, cand_m, allow_et, allow_split, None, {})
-                if al_num_eq(al_len(clean_exits), 0):
-                    return xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
-                else:
-                    cut = xa_be_x64_sw_scan_prefix(rest, clean_exits, {}, None, forbid_wm, 0, allow_et, None, None)
-                    if (cut is None):
-                        return xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
-                    else:
-                        rem = nth(1, cut)
-                        sunk_movs = nth(2, cut)
-                        rw = xa_be_x64_sw_rewrite_pfx(reverse(nth(0, cut)), pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_m, {}, {}, cmod, None, None)
-                        pfx_rw = nth(0, rw)
-                        stubs = nth(1, rw)
-                        inj_m = nth(2, rw)
-                        cmod1 = nth(3, rw)
-                        rem1 = (rem if al_num_eq(al_len(inj_m), 0) else xa_be_x64_sw_inject_lbls(rem, 0, inj_m, None))
-                        body_tail = (rem1 if (stubs is None) else xa_append_fast(rem1, stubs))
-                        pro_tail = (body_tail if (sunk_movs is None) else xa_append_fast(sunk_movs, body_tail))
-                        ir1 = xa_append_fast(pre_pro, xa_append_fast(pfx_rw, xa_append_fast(pro, pro_tail)))
-                        return cons(ir1, cmod1)
+            )(xa_be_x64_sw_split_pro(ir, 0, None, None, 0, 0))
+        ),
+        air_l_fn,
+        fr
+    )
 
 # Backwards-compatible 5-argument entry point for early-exit prologue shrink-wrapping.
 def xa_be_x64_shrink_wrap(ir, fr, fn_lbl, noguard_p, cmod):

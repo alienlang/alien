@@ -1469,13 +1469,13 @@ inline std::string al_string_ref(const std::string& s, int64_t idx) {
   }
 }
 
-/// Wraps pending prefixes and adds a non-dot value to the current frame.
+/// Wraps pending prefixes and adds a non-dot value to the current frame (kept for bootstrap stdlib parity).
 [[nodiscard]] std::tuple<AlSym, AlVal> xa_std_attach(auto val, std::string s, int64_t idx, int64_t n, auto items, auto pfx, int64_t kind, auto parents) {
   const auto v = al_if(al_is_null(pfx), [&]() { return val; }, [&]() { return xa_std_wrap_quotes(val, pfx); });
   return xa_std_parse_loop(s, idx, n, al_cons(v, items), nullptr, kind, parents);
 }
 
-/// Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+/// Closes the active frame (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 [[nodiscard]] std::tuple<AlSym, AlVal> xa_std_parse_rparen(std::string s, int64_t idx, int64_t n, auto items, auto pfx, int64_t kind, auto parents) {
   if (al_is_null(parents)) {
     return xa_std_tok_loop(s, idx, n, "Unexpected ')'");
@@ -1500,7 +1500,7 @@ inline std::string al_string_ref(const std::string& s, int64_t idx) {
   }
 }
 
-/// Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+/// Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 [[nodiscard]] std::tuple<AlSym, AlVal> xa_std_parse_delimited(std::string s, int64_t idx, int64_t n, auto items, auto pfx, int64_t kind, auto parents, int64_t cc) {
   const auto [nidx, sv] = xa_std_read_delimited(s, idx, n, cc);
   if (al_is_null(nidx)) {
@@ -1520,6 +1520,7 @@ inline std::string al_string_ref(const std::string& s, int64_t idx) {
 }
 
 /// Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
+/// Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
 [[nodiscard]] std::tuple<AlSym, AlVal> xa_std_parse_loop(std::string s, int64_t idx, int64_t n, auto items, auto pfx, int64_t kind, auto parents) {
   const auto idx_2 = xa_std_skip_ws(s, idx, n);
   if (idx_2 >= n) {
@@ -1542,7 +1543,28 @@ inline std::string al_string_ref(const std::string& s, int64_t idx) {
         al_cons(al_cons(al_cons(kind, items), pfx), parents)
       );
     } else if (cc == int64_t{41}) {
-      return xa_std_parse_rparen(s, next, n, items, pfx, kind, parents);
+      if (al_is_null(parents)) {
+        return xa_std_tok_loop(s, next, n, "Unexpected ')'");
+      } else if (!al_is_null(pfx)) {
+        return xa_std_tok_loop(s, next, n, "Dangling quote before ')'");
+      } else if ((kind == int64_t{6}) && al_truthy(xa_std_dot_penult_p(items))) {
+        return xa_std_tok_loop(s, next, n, "Dotted pair syntax not allowed inside vector literal");
+      } else {
+        const auto val = xa_std_close_frame(kind, al_narrow<std::vector<AlVal>>(items));
+        const auto parent = al_head(parents);
+        const auto head = al_head(parent);
+        const auto ppfx = al_tail(parent);
+        const auto v = al_if(al_is_null(ppfx), [&]() { return val; }, [&]() { return xa_std_wrap_quotes(val, ppfx); });
+        return xa_std_parse_loop(
+          s,
+          next,
+          n,
+          al_cons(v, al_tail(head)),
+          nullptr,
+          al_head(head),
+          al_tail(parents)
+        );
+      }
     } else if (cc == int64_t{59}) {
       return xa_std_parse_loop(s, xa_std_skip_comment(s, next, n), n, items, pfx, kind, parents);
     } else if ((cc == int64_t{35}) && (next < n) && (al_at(s, next) == int64_t{40})) {
@@ -1574,7 +1596,14 @@ inline std::string al_string_ref(const std::string& s, int64_t idx) {
         return xa_std_parse_loop(s, next, n, items, al_cons(al_sym("unquote"), pfx), kind, parents);
       }
     } else if ((cc == int64_t{34}) || (cc == int64_t{124})) {
-      return xa_std_parse_delimited(s, next, n, items, pfx, kind, parents, cc);
+      const auto [nidx, sv] = xa_std_read_delimited(s, next, n, cc);
+      if (al_is_null(nidx)) {
+        return std::make_tuple(al_sym("err"), sv);
+      } else {
+        const auto val = al_if((cc == int64_t{124}), [&]() { return al_sym(sv); }, [&]() { return sv; });
+        const auto v = al_if(al_is_null(pfx), [&]() { return val; }, [&]() { return xa_std_wrap_quotes(val, pfx); });
+        return xa_std_parse_loop(s, nidx, n, al_cons(v, items), nullptr, kind, parents);
+      }
     } else {
       const auto end = xa_std_scan_atom(s, next, n);
       if ((end == next) && (cc == int64_t{46})) {

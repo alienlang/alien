@@ -309,32 +309,29 @@
         (key-hash mem (fx+ i 1) end (fxand (fx+ (fx* h 1000003) w) 1073741823)))))
 
   ;; Sets h-t2 to the index slot holding the state whose key is the n words at k, or the empty slot where it
-  ;; belongs, probing from slot i.
-  (def- probe ((mem !i32-vec) (k i64) (n i64) (i i64)) -> !i32-vec
-    (let ((id (at mem (fx+ (at mem (h-hash)) i))))
-      (if (fx< id 0)
-        (put mem (h-t2) i)
-        (let* ((io (fx+ (at mem (h-info)) (fx* 2 id)))
-               (same-len (fx= (at mem (fx+ io 1)) n))
-               (ko (fx+ (at mem (h-arena)) (at mem io)))
-               (mask (fx- (at mem (h-hsz)) 1)))
-          (if same-len (probe-cmp mem k n i ko 0) (probe mem k n (fxand (fx+ i 1) mask)))))))
-
-  ;; Compares the key at k with the stored key at ko from word j: equal keys end the probe at slot i, a difference
-  ;; continues it at the next slot.
-  (def- probe-cmp ((mem !i32-vec) (k i64) (n i64) (i i64) (ko i64) (j i64)) -> !i32-vec
+  ;; belongs, probing from slot i (j < 0 inspects slot i; j >= 0 compares word j against stored key at ko; O(1) stack).
+  (def- probe ((mem !i32-vec) (k i64) (n i64) (i i64) (ko i64) (j i64)) -> !i32-vec
     (cond
+      ((fx< j 0)
+       (let ((id (at mem (fx+ (at mem (h-hash)) i))))
+         (if (fx< id 0)
+           (put mem (h-t2) i)
+           (let* ((io (fx+ (at mem (h-info)) (fx* 2 id)))
+                  (same-len (fx= (at mem (fx+ io 1)) n))
+                  (ko1 (fx+ (at mem (h-arena)) (at mem io)))
+                  (mask (fx- (at mem (h-hsz)) 1)))
+             (if same-len (probe mem k n i ko1 0) (probe mem k n (fxand (fx+ i 1) mask) 0 -1))))))
       ((fx>= j n) (put mem (h-t2) i))
-      ((fx= (at mem (fx+ k j)) (at mem (fx+ ko j))) (probe-cmp mem k n i ko (fx+ j 1)))
+      ((fx= (at mem (fx+ k j)) (at mem (fx+ ko j))) (probe mem k n i ko (fx+ j 1)))
       (t (let ((mask (fx- (at mem (h-hsz)) 1)))
-           (probe mem k n (fxand (fx+ i 1) mask))))))
+           (probe mem k n (fxand (fx+ i 1) mask) 0 -1)))))
 
   ;; Sets h-t2 to the index slot of the key of n words at k (see probe).
   (def- slot-of ((mem !i32-vec) (k i64) (n i64)) -> !i32-vec
     (let* (((m1 !i32-vec) (key-hash mem k (fx+ k n) 0))
            (h (at m1 (h-t1)))
            (mask (fx- (at m1 (h-hsz)) 1)))
-      (probe m1 k n (fxand h mask))))
+      (probe m1 k n (fxand h mask) 0 -1)))
 
   ;; Re-enters states id..nst-1 into a fresh index.
   (def- reindex ((mem !i32-vec) (id i64) (nst i64)) -> !i32-vec

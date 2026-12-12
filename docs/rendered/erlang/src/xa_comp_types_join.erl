@@ -384,8 +384,12 @@ xa_gtyp_join_strs(D1, D2) ->
             true -> xa_gtyp_num_join_base(S1, S2);
             false -> case (((S1 =:= "pair") andalso (S2 =:= "list")) orelse ((S2 =:= "pair") andalso (S1 =:= "list"))) of
                 true -> "list";
-                false -> case (((S1 =:= "vec") andalso al_truthy(xa_typ_is_struct_p(S2))) orelse
-                    ((S2 =:= "vec") andalso al_truthy(xa_typ_is_struct_p(S1)))) of
+                false -> case (((S1 =:= "vec") andalso
+                        al_truthy(xa_typ_is_struct_p(S2)) andalso
+                        al_null(xa_trdyn_cty_name(S2))) orelse
+                    ((S2 =:= "vec") andalso
+                        al_truthy(xa_typ_is_struct_p(S1)) andalso
+                        al_null(xa_trdyn_cty_name(S1)))) of
                     true -> "vec";
                     false -> nil
                 end

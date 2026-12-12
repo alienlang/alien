@@ -3156,10 +3156,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xa_rev_prepend(acc, bs);
   } else if (al_truthy(xa_nt_typed_bind_p(al_head(bs)))) {
     const auto b = al_head(bs);
+    const auto lhs = al_head(b);
     return xa_nt_rw_binds(
       al_tail(bs),
       stbl,
-      al_cons(al_cons(al_list(al_head(al_head(b)), xa_nt_rw_type(al_nth(int64_t{1}, al_head(b)), stbl)), xa_nt_rw_list(al_tail(b), stbl, nullptr)), acc)
+      al_cons(al_cons(al_cons(al_head(lhs), al_cons(xa_nt_rw_type(al_nth(int64_t{1}, lhs), stbl), xa_nt_rw_list(al_tail(al_tail(lhs)), stbl, nullptr))), xa_nt_rw_list(al_tail(b), stbl, nullptr)), acc)
     );
   } else if (al_is_pair(al_head(bs)) &&
     al_truthy(xa_proper_list_p(al_head(bs))) &&
@@ -3185,7 +3186,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`.
+/// True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`.
 [[nodiscard]] AlVal xa_nt_typed_bind_p(auto b) {
   return al_and(
     al_is_pair(b),
@@ -3202,7 +3203,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                   return al_and(
                     xa_proper_list_p(al_head(b)),
                     [&]() -> AlVal {
-                      return (al_equal(xa_list_len(al_head(b)), int64_t{2}) &&
+                      return ((xa_list_len(al_head(b)) >= int64_t{2}) &&
                         al_is_sym(al_head(al_head(b))) &&
                         (!al_is_null(al_head(al_head(b)))));
                     }
@@ -3217,7 +3218,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten.
+/// Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten.
 [[nodiscard]] AlVal xa_nt_rw_expr(auto e, auto stbl) {
   const auto hn = xa_nt_head_name(e);
   if (al_is_null(al_is_pair(e))) {
@@ -3232,8 +3233,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_is_pair(al_tail(e)) &&
     al_truthy(xa_proper_list_p(al_nth(int64_t{1}, e)))) {
     return al_cons(al_head(e), al_cons(xa_nt_rw_params(al_nth(int64_t{1}, e), stbl, nullptr), xa_nt_rw_tail(al_tail(al_tail(e)), stbl)));
-  } else if (al_truthy(xa_str_in(hn, "let", "let*")) && al_is_pair(al_tail(e))) {
+  } else if (al_truthy(xa_str_in(hn, "let", "let*", "par-let")) && al_is_pair(al_tail(e))) {
     return al_cons(al_head(e), al_cons(xa_nt_rw_binds(al_nth(int64_t{1}, e), stbl, nullptr), xa_nt_rw_list(al_tail(al_tail(e)), stbl, nullptr)));
+  } else if (al_truthy(xa_str_in(hn, "bind", "mv-let")) && al_is_pair(al_tail(e))) {
+    return al_cons(al_head(e), al_cons(xa_nt_rw_params(al_nth(int64_t{1}, e), stbl, nullptr), xa_nt_rw_list(al_tail(al_tail(e)), stbl, nullptr)));
   } else if (al_truthy(xa_str_in(hn, "struct", "defstruct")) &&
     al_is_pair(al_tail(e)) &&
     al_is_null(xa_nt_carrier_p(e))) {

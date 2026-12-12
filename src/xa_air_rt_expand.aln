@@ -1902,7 +1902,8 @@
                     (or (eq (nth 1 f) v) (eq (nth 2 f) v) (eq (nth 3 f) v)))
                nil)
               ((and (xa-air-rt-in-list-p hd '(sizeof offsetof len at at-unchecked load-u16 load-u32 load-u64
-                                              put-u8! put-u16! put-u32! put-u64!))
+                                              put! put-u16! put-u32! put-u64! atomic-load-acq-u64
+                                              atomic-store-rel-u64! atomic-xadd-u64! atomic-cas-u64!))
                     (pairp (cdr f)) (eq (nth 1 f) v))
                nil)
               ((pairp hd) (xa-air-rt-s-unroll-body-ok-p (cons hd (xa-append-fast (cdr f) (cdr wl))) v (fx- lim 1)))
@@ -1913,7 +1914,8 @@
   (cond
     ((or (eq hd 'field-get) (eq hd 'field-put!)) 4)
     ((eq hd 'set!) 2)
-    ((xa-air-rt-in-list-p hd '(len at at-unchecked load-u16 load-u32 load-u64 put-u8! put-u16! put-u32! put-u64!)) 2)
+    ((xa-air-rt-in-list-p hd '(len at at-unchecked load-u16 load-u32 load-u64 put! put-u16! put-u32! put-u64!
+                               atomic-load-acq-u64 atomic-store-rel-u64! atomic-xadd-u64! atomic-cas-u64!)) 2)
     (t 1)))
 
 ;; Pushes `('lit . elem)` for the first `keep` items of `xs` and `('down . elem)` for the remaining expression items.
@@ -1931,18 +1933,17 @@
 (def- xa-air-rt-s-push-tagged-rev (rxs rest)
   (if (null rxs) rest (xa-air-rt-s-push-tagged-rev (cdr rxs) (cons (car rxs) rest))))
 
-;; Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+;; Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
 (def- xa-air-rt-s-push-binds (binds rest)
   (xa-air-rt-s-push-binds-rev (reverse binds) (cons (cons 'up (xa-list-len binds)) rest)))
 
 ;; Reversed helper for `xa-air-rt-s-push-binds`.
 (def- xa-air-rt-s-push-binds-rev (rbs rest)
-  (if (null rbs)
-    rest
+  (if (null rbs) rest
     (let ((b (car rbs)))
       (xa-air-rt-s-push-binds-rev (cdr rbs)
         (if (and (pairp b) (pairp (cdr b)))
-          (xa-air-rt-s-push-form b 1 (cons (cons 'up (xa-list-len b)) rest))
+          (let ((n (xa-list-len b))) (xa-air-rt-s-push-form b (if (fx>= n 3) 2 1) (cons (cons 'up n) rest)))
           (cons (cons 'lit b) rest))))))
 
 ;; Expression-position-only substitution of `v -> k` inside a statement list (skips quotes, binders, and name slots).
@@ -2258,7 +2259,7 @@
         (if (null ub) nil
           (let* ((inv2 (car ub)) (bot2 (cdr ub)) (k2 (fx* k 2))
                  (inv1 (string-to-symbol (cat "xa-s-inv-" (str depth) "-0")))
-                 (wrap-e (if (fx= (fxand k (fx- k 1)) 0) (list '+ b-exp k) (list '+ i-sym k)))
+                 (wrap-e (list '+ i-sym k))
                  (r1-body (cdr (cdr (car r1))))
                  (tail1 (if (car sb)
                           (list 'if (list '<= i-sym inv1) (cons 'progn r1-body))
@@ -2296,8 +2297,7 @@
                     (if (not (null u2))
                       (list u2 (xa-air-rt-s-join fs (nth 1 r2)) nil brk)
                       (let* ((inv-sym (string-to-symbol (cat "xa-s-inv-" (str depth) "-0")))
-                             (pow2-p (fx= (fxand k (fx- k 1)) 0))
-                             (wrap-e (if pow2-p (list '+ b-exp k) (list '+ i-sym k)))
+                             (wrap-e (list '+ i-sym k))
                              (exit-chk (list 'if (list '> i-sym inv-sym)
                                              (list 'progn (list 'if (list '< wrap-e 0) '(trap bounds)) '(break))))
                              (bot-loop (cons 'while (cons '(== 1 1) (append (cdr (cdr (car r2))) (list exit-chk)))))

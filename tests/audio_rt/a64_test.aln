@@ -333,6 +333,7 @@
                      (not (vec/ix-nonneg-p (map) (ir/IAdd (ir/IMask 30 (ir/IVar "x"))
                                                           (ir/IAdd (ir/IMask 30 (ir/IVar "y"))
                                                                    (ir/IMask 30 (ir/IVar "z"))))))
+                     (not (vec/ix-nonneg-p (map) (ir/IClamp 5 2 (ir/IConst 3))))
                      (vec/ix-nonneg-p (map) (ir/IAdd (ir/IMask 30 (ir/IVar "x")) (ir/IMask 30 (ir/IVar "y"))))))
          ;; MED-4: injective `iexpr-key` distinguishes `a + b,$c` from `a,$b + c`, exact `prune-ixc` avoids
          ;; prefix over-pruning (`i` vs `i0`), and a kernel with those bindings compiles + passes audit cleanly!

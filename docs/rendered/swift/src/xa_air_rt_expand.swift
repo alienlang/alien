@@ -3042,10 +3042,14 @@ private func xaAirRtSUnrollBodyOkP(_ wl: Any?, _ v: Any?, _ lim: Int64) -> Any? 
                         "load-u16",
                         "load-u32",
                         "load-u64",
-                        "put-u8!",
+                        "put!",
                         "put-u16!",
                         "put-u32!",
-                        "put-u64!"
+                        "put-u64!",
+                        "atomic-load-acq-u64",
+                        "atomic-store-rel-u64!",
+                        "atomic-xadd-u64!",
+                        "atomic-cas-u64!"
                     ]
                 ) != nil &&
                 pairp(f.1) &&
@@ -3075,10 +3079,14 @@ private func xaAirRtSSubstKeepN(_ hd: Any?) -> Any? {
             "load-u16",
             "load-u32",
             "load-u64",
-            "put-u8!",
+            "put!",
             "put-u16!",
             "put-u32!",
-            "put-u64!"
+            "put-u64!",
+            "atomic-load-acq-u64",
+            "atomic-store-rel-u64!",
+            "atomic-xadd-u64!",
+            "atomic-cas-u64!"
         ]
     ) != nil {
         return 2
@@ -3110,7 +3118,7 @@ private func xaAirRtSPushTaggedRev(_ rxs: Any?, _ rest: Any?) -> Any? {
     }
 }
 
-/// Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+/// Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
 private func xaAirRtSPushBinds(_ binds: Any?, _ rest: Any?) -> Any? {
     return xaAirRtSPushBindsRev(reverse(binds), (("up", xaListLen(binds)), rest))
 }
@@ -3123,7 +3131,14 @@ private func xaAirRtSPushBindsRev(_ rbs: Any?, _ rest: Any?) -> Any? {
         let b = rbs.0
         return xaAirRtSPushBindsRev(
             rbs.1,
-            ((pairp(b) && pairp(b.1)) ? xaAirRtSPushForm(b, 1, (("up", xaListLen(b)), rest)) : (("lit", b), rest))
+            ({
+                if (pairp(b) && pairp(b.1)) {
+                    let n = xaListLen(b)
+                    return xaAirRtSPushForm(b, (n >= 3 ? 2 : 1), (("up", n), rest))
+                } else {
+                    return (("lit", b), rest)
+                }
+            }())
         )
     }
 }
@@ -3685,7 +3700,7 @@ private func xaAirRtSTryUnroll2x(_ iSym: Any?, _ k: Any?, _ bForm: Any?, _ bExp:
             let bot2 = ub.1
             let k2 = k * 2
             let inv1 = stringToSymbol("xa-s-inv-" + String(depth) + "-0")
-            let wrapE = ((k & (k - 1)) == 0 ? ["+", bExp, k] : ["+", iSym, k])
+            let wrapE = ["+", iSym, k]
             let r1Body = r1.0.1.1
             let tail1 = (sb.0 != nil ? ["if", ["<=", iSym, inv1], ("progn", r1Body)] : ("while", (["<=", iSym, inv1], r1Body)))
             let u2If = ["if", [">=", bExp, k2], ["let", [[inv2, "i64", ["-", inv1, k]]], bot2]]
@@ -3745,8 +3760,7 @@ private func xaAirRtSTryZeroSlowAdd(_ x: Any?, _ env: Any?, _ env2: Any?, _ fs: 
                         return [u2, xaAirRtSJoin(fs, nth(1, r2)), nil, brk]
                     } else {
                         let invSym = stringToSymbol("xa-s-inv-" + String(depth) + "-0")
-                        let pow2P = (k & (k - 1)) == 0
-                        let wrapE = (pow2P != nil ? ["+", bExp, k] : ["+", iSym, k])
+                        let wrapE = ["+", iSym, k]
                         let exitChk = ["if", [">", iSym, invSym], ["progn", ["if", ["<", wrapE, 0], ["trap", "bounds"]], ["break"]]]
                         let botLoop = ("while", (["==", 1, 1], append(r2.0.1.1, [exitChk])))
                         let stmt = ["if", [">=", bExp, k], ["let", [[invSym, "i64", ["-", bExp, k]]], botLoop]]

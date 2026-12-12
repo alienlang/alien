@@ -1702,11 +1702,7 @@ fn xa_obj_elf_emit_x64_trelocs_fast(trelocs: Val, text_sz: Val, local_m: Val, ex
             let is_ext = (al_eq(skind, sym("ext")) || (skind == "ext"));
             let lr = (if al_truthy(&(is_ext)) { None } else { xa_obj_elf_resolve_local_fast(skind, sname, local_m) });
             let sidx = (if al_truthy(&(is_ext)) { xa_obj_elf_resolve_ext(sname, ext_idx_m) } else { head(lr) });
-            let ra = if al_truthy(&(is_ext)) {
-                al_wrap((addend - delta))
-            } else {
-                al_wrap(((tail(lr) + addend) - delta))
-            };
+            let ra = (if al_truthy(&(is_ext)) { (addend - delta) } else { ((tail(lr) + addend) - delta) });
             let _chk = xa_obj_elf_chk_pic_addend(ra, sname);
             let flush = (nblk >= 512);
             let done1 = (if al_truthy(&(flush)) { xa_obj_elf_close_blk(blk, done) } else { done });
@@ -1883,7 +1879,13 @@ pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
     let shs = xa_obj_elf_build_shstr(text_sec_name);
     let shstr_str = nth(0, shs);
     let shstr_sz = shstr_str.len();
-    let text_off = 64;
+    let _achk = if ((text_align & al_wrap((text_align - 1))) == 0) {
+        true
+    } else {
+        panic!("{}", concat("xa-obj-elf-emit: text section alignment must be a power of two: ", text_align.to_string()))
+    };
+    let text_off = xa_obj_elf_align(64, text_align);
+    let pad_ehdr = al_wrap((text_off - 64));
     let data_off = xa_obj_elf_align(al_wrap((text_off + text_sz)), 16);
     let pad_text = al_wrap((data_off - al_wrap((text_off + text_sz))));
     let after_data = al_wrap((data_off + data_sz));
@@ -1915,6 +1917,7 @@ pub fn xa_obj_elf_emit(bundle0: Val) -> Val {
     bytes_concat(
         vec![
             ehdr_str,
+            xa_obj_elf_zeros_str(pad_ehdr),
             text_str,
             xa_obj_elf_zeros_str(pad_text),
             data_str,

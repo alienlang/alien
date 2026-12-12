@@ -4315,10 +4315,17 @@ pub fn xa_be_x64_chk_local_refs(refs: Val, defined_lbls: Val, errs: Val) -> Val 
 
 /// Run post-emission structural verification on a compiled x86-64 IR function with an explicit minimum guard size.
 pub fn xa_be_x64_check_ir_full(x86_ir_list: Val, counted_p: Val, n_gc_slots: Val, noguard_p: Val, min_frame: Val) -> Val {
-    if (x86_ir_list.is_none() || (!pairp(head(x86_ir_list))) || (!(head(head(x86_ir_list)) == 0))) {
+    let body = if (pairp(x86_ir_list) &&
+            pairp(head(x86_ir_list)) &&
+            ((head(head(x86_ir_list)) == 51) || (head(head(x86_ir_list)) == 191))) {
+        tail(x86_ir_list)
+    } else {
+        x86_ir_list
+    };
+    if (body.is_none() || (!pairp(head(body))) || (!(head(head(body)) == 0))) {
         cons(None, vec!["x86-ir-list must start with (0 fn-lbl)"])
     } else {
-        let sr = xa_be_x64_chk_scan_loop(x86_ir_list, 0, None, None, None, None, None, HashMap::new(), None, None, min_frame);
+        let sr = xa_be_x64_chk_scan_loop(body, 0, None, None, None, None, None, HashMap::new(), None, None, min_frame);
         let has_guard = nth(0, sr);
         let has_push = nth(1, sr);
         let has_mov = nth(2, sr);

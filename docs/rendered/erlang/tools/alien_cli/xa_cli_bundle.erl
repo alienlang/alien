@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 215 fns, 0 structs | 89 effectful]
+% [Alien pure view (erlang) | 216 fns, 0 structs | 89 effectful]
 % effects: sys-exec=5, io=2
 -module(alien_mod).
 -export([xac_ascii_tolower/1, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_macro_digest/1, xac_cleanup_source_stage/1, xac_stage_source/1, xac_cleanup_mac/1, xac_maybe_expand_macros/4, xac_find_bad_opt_key/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_find_import_case/4, xac_skip_str_body/3, xac_src_may_have_import_code_p/1, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_dir_p/1, xac_proc_env_find_loop/5, xac_getenv/1, xac_has_dot_seg_p/1, xac_logical_cwd/0, xac_walk_abs_symlink_stack/2, xac_walk_rel_symlink_stack/2, xac_check_abs_symlink_hit/1, xac_check_rel_symlink_hit/1, xac_mod_path_symlink_hit/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_probe_mod_segs_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_mc_resolve_dir_checked/1, xac_mc_dual_fps/2, xac_mc_comp_fp/2, xac_mc_self_fp/1, xac_mc_prune_dir/2, xac_scan_file_imports/2, xac_resolve_dfs_loop/9, xac_module_output_alias_loop/3, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/3, xac_cleanup_bundle/1]).
@@ -5312,6 +5312,17 @@ xac_mac_commit_wave(Jobs, ResM, AmbTyps, OutM, CleanDeps, ConflictDeps, DoneSet)
             )
     end.
 
+%% Populate any remaining stalled wave items with their raw `(path . src)` pairs so `out-m` never has missing indices.
+% local
+% -spec xac_mac_fill_raw(list({integer(), any()}), #{integer() => xac_strpair()}) -> #{integer() => xac_strpair()}.
+xac_mac_fill_raw(Rem, OutM) ->
+    case (Rem =:= nil orelse Rem =:= []) of
+        true -> OutM;
+        false ->
+            Ip = al_car(Rem),
+            xac_mac_fill_raw(al_cdr(Rem), al_put(OutM, al_car(Ip), al_at(al_cdr(Ip), 0)))
+    end.
+
 %% Execute Tier-1 private-macro pre-expansion in parallel topological waves while preserving exact bundle order.
 % local
 % !caps: (!fs !exec !try)
@@ -5326,7 +5337,7 @@ xac_macro_modules_waves(Runner, Ctx, Rem, Amb, OutM, CleanDeps, ConflictDeps, Do
             case (Jobs =:= nil orelse Jobs =:= []) of
                 true ->
                     case ((Later =:= nil orelse Later =:= []) orelse (al_len(Later) =:= al_len(Rem))) of
-                        true -> al_at(Ws, 0);
+                        true -> xac_mac_fill_raw(Later, al_at(Ws, 0));
                         false ->
                             xac_macro_modules_waves(
                                 Runner,

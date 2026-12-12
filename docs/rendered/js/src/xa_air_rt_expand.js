@@ -3222,10 +3222,14 @@ function xaAirRtSUnrollBodyOkP(wl, v, lim) {
             sym("load-u16"),
             sym("load-u32"),
             sym("load-u64"),
-            sym("put-u8!"),
+            sym("put!"),
             sym("put-u16!"),
             sym("put-u32!"),
-            sym("put-u64!")
+            sym("put-u64!"),
+            sym("atomic-load-acq-u64"),
+            sym("atomic-store-rel-u64!"),
+            sym("atomic-xadd-u64!"),
+            sym("atomic-cas-u64!")
           ]
         )) &&
         pairp(tail(f)) &&
@@ -3256,10 +3260,14 @@ function xaAirRtSSubstKeepN(hd) {
       sym("load-u16"),
       sym("load-u32"),
       sym("load-u64"),
-      sym("put-u8!"),
+      sym("put!"),
       sym("put-u16!"),
       sym("put-u32!"),
-      sym("put-u64!")
+      sym("put-u64!"),
+      sym("atomic-load-acq-u64"),
+      sym("atomic-store-rel-u64!"),
+      sym("atomic-xadd-u64!"),
+      sym("atomic-cas-u64!")
     ]
   ))) {
     return 2n;
@@ -3296,7 +3304,7 @@ function xaAirRtSPushTaggedRev(rxs, rest) {
   }
 }
 
-/** Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`. */
+/** Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`. */
 // local
 function xaAirRtSPushBinds(binds, rest) {
   return xaAirRtSPushBindsRev(reverse(binds), cons(cons(sym("up"), xaListLen(binds)), rest));
@@ -3311,7 +3319,10 @@ function xaAirRtSPushBindsRev(rbs, rest) {
     const b = head(rbs);
     return xaAirRtSPushBindsRev(tail(rbs), (
       (pairp(b) && pairp(tail(b)))
-        ? xaAirRtSPushForm(b, 1n, cons(cons(sym("up"), xaListLen(b)), rest))
+        ? (() => {
+          const n = xaListLen(b);
+          return xaAirRtSPushForm(b, ((n >= 3n) ? 2n : 1n), cons(cons(sym("up"), n), rest));
+        })()
         : cons(cons(sym("lit"), b), rest)
     ));
   }
@@ -3962,7 +3973,7 @@ function xaAirRtSTryUnroll2x(iSym, k, bForm, bExp, bAtom, body, env, env2, fs, a
       const bot2 = tail(ub);
       const k2 = al_wrap((k * 2n));
       const inv1 = stringToSymbol(("xa-s-inv-" + al_str(depth) + "-0"));
-      const wrapE = (((k & al_wrap((k - 1n))) === 0n) ? [sym("+"), bExp, k] : [sym("+"), iSym, k]);
+      const wrapE = [sym("+"), iSym, k];
       const r1Body = tail(tail(head(r1)));
       const tail1 = (
         al_truthy(head(sb))
@@ -4033,8 +4044,7 @@ function xaAirRtSTryZeroSlowAdd(x, env, env2, fs, assigned, depth, brk) {
             return [u2, xaAirRtSJoin(fs, nth(1n, r2)), null, brk];
           } else {
             const invSym = stringToSymbol(("xa-s-inv-" + al_str(depth) + "-0"));
-            const pow2P = al_bool(((k & al_wrap((k - 1n))) === 0n));
-            const wrapE = (al_truthy(pow2P) ? [sym("+"), bExp, k] : [sym("+"), iSym, k]);
+            const wrapE = [sym("+"), iSym, k];
             const exitChk = [
               sym("if"),
               [sym(">"), iSym, invSym],

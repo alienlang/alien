@@ -206,7 +206,7 @@ xae_t18_leaf_test(S, Val) ->
         case (not is_float(Val)) of true -> xae_fix61p(Val); false -> nil end;
     false -> nil
 end);
-        false -> case (S =:= "int") of
+        false -> case ((S =:= "int") orelse (S =:= "integer")) of
             true -> al_cons(ok, (is_number(Val) andalso (not is_float(Val))));
             false -> case ((S =:= "num") orelse (S =:= "number")) of
                 true -> al_cons(ok, (is_number(Val) orelse is_float(Val)));
@@ -226,7 +226,7 @@ end);
                                             true -> al_cons(ok, ((Val =:= nil orelse Val =:= []) orelse (is_list(Val) andalso Val =/= [])));
                                             false -> case (S =:= "pair") of
                                                 true -> al_cons(ok, (is_list(Val) andalso Val =/= []));
-                                                false -> case ((S =:= "vec") orelse (S =:= "vector")) of
+                                                false -> case ((S =:= "vec") orelse (S =:= "vector") orelse (S =:= "tuple")) of
                                                     true -> al_cons(ok, xae_vecp(Val));
                                                     false -> case (S =:= "pvec") of
                                                         true -> al_cons(ok, case al_truthy(xae_plain_vec_p(Val)) of true -> al_vecp(Val); false -> nil end);
@@ -375,11 +375,15 @@ xae_t18_compound_type_test(Ty, RawTy, Val, Smap, Tpset) ->
     N = xae_proper_list_len_loop(Args, 0),
     case (N < 0) of
         true -> xae_raise(("Match error: type pattern cannot test " ++ xae_format_sexp(RawTy)));
-        false -> case ((Hs =:= "quote") andalso
-            (N =:= 1) andalso
-            is_atom(al_car(Args)) andalso
-            (not al_null(al_car(Args)))) of
-            true -> (Val =:= al_car(Args));
+        false -> case ((Hs =:= "quote") andalso (N =:= 1)) of
+            true -> Qv = al_car(Args),
+            case (is_atom(Qv) andalso
+                (not (Qv =:= nil orelse Qv =:= [])) andalso
+                (not (Qv =:= true)) andalso
+                (al_len(al_str(Qv)) > 0)) of
+                true -> (Val =:= Qv);
+                false -> xae_raise(("Type error: invalid quoted type '" ++ xae_format_sexp(Qv) ++ ", expected a symbol literal"))
+            end;
             false -> case ((Hs =:= "?") andalso (N =:= 1)) of
                 true -> case (Val =:= nil orelse Val =:= []) of
                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -529,11 +533,15 @@ xae_t18_chk_compound_ty(Ty, RawTy, NomP, RefineP, RecChk) ->
     N = xae_proper_list_len_loop(Args, 0),
     case (N < 0) of
         true -> xae_raise(("Match error: type pattern cannot test " ++ xae_format_sexp(RawTy)));
-        false -> case ((Hs =:= "quote") andalso
-            (N =:= 1) andalso
-            is_atom(al_car(Args)) andalso
-            (not al_null(al_car(Args)))) of
-            true -> true;
+        false -> case ((Hs =:= "quote") andalso (N =:= 1)) of
+            true -> Qv = al_car(Args),
+            case (is_atom(Qv) andalso
+                (not (Qv =:= nil orelse Qv =:= [])) andalso
+                (not (Qv =:= true)) andalso
+                (al_len(al_str(Qv)) > 0)) of
+                true -> true;
+                false -> xae_raise(("Type error: invalid quoted type '" ++ xae_format_sexp(Qv) ++ ", expected a symbol literal"))
+            end;
             false -> case ((Hs =:= "?") andalso (N =:= 1)) of
                 true -> RecChk(al_car(Args));
                 false -> case ((Hs =:= "or") andalso (N >= 1)) of
@@ -2310,6 +2318,17 @@ xae_t18b_chk_bi_opaque(H, Args, Env, Tpset, Ctx) ->
                 (H =:= "hash") orelse
                 (H =:= "vec->list") orelse
                 (H =:= "vec-slice") orelse
+                (H =:= "vec-sub") orelse
+                (H =:= "vec-append") orelse
+                (H =:= "vec-take") orelse
+                (H =:= "vec-drop") orelse
+                (H =:= "vec-tail") orelse
+                (H =:= "vec-copy") orelse
+                (H =:= "vec-concat") orelse
+                (H =:= "pvec-ref") orelse
+                (H =:= "pvec-get") orelse
+                (H =:= "pvec-get-or") orelse
+                (H =:= "pvec-len") orelse
                 (H =:= "slice") orelse
                 (H =:= "sub") orelse
                 (H =:= "car") orelse
@@ -2333,9 +2352,27 @@ xae_t18b_chk_bi_opaque(H, Args, Env, Tpset, Ctx) ->
                     (H =:= "vec-set") orelse
                     (H =:= "vec-get-or")) of
                     true -> xae_t18b_chk_opaque_args(Args, 0, 2, Env, Tpset, Ctx);
-                    false -> case (H =:= "map") of
-                        true -> xae_t18b_chk_opaque_keys(Args, Env, Tpset, Ctx);
-                        false -> true
+                    false -> case ((H =:= "vec-push") orelse (H =:= "pvec-push") orelse (H =:= "pvec-set")) of
+                        true -> xae_t18b_chk_opaque_args(Args, 0, 1, Env, Tpset, Ctx);
+                        false -> case (H =:= "pmap-vec") of
+                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                true -> xae_t18b_chk_opaque_args(al_cdr(Args), 0, 1, Env, Tpset, Ctx);
+                                false -> true
+                            end;
+                            false -> case (H =:= "pfold") of
+                                true -> case ((is_list(Args) andalso Args =/= []) andalso
+                                    al_pairp(al_cdr(Args)) andalso
+                                    al_pairp(al_cdr(al_cdr(Args))) andalso
+                                    al_pairp(al_cdr(al_cdr(al_cdr(Args))))) of
+                                    true -> xae_t18b_chk_opaque_args(al_cdr(al_cdr(al_cdr(Args))), 0, 1, Env, Tpset, Ctx);
+                                    false -> true
+                                end;
+                                false -> case (H =:= "map") of
+                                    true -> xae_t18b_chk_opaque_keys(Args, Env, Tpset, Ctx);
+                                    false -> true
+                                end
+                            end
+                        end
                     end
                 end
             end

@@ -16,6 +16,7 @@
 
 (import acr_quic :as q)
 (import acr_h3 :as h3)
+(import result :as res)
 
 ;; Abort the test with label unless ok holds.
 (def- check ((label str) (ok bool)) -> bool
@@ -191,6 +192,33 @@
                    (funcall mk-hdr (list (cons "te" "trailers")))))))
     t))
 
+;; Regression: 61-bit fx* timeout clamping in H3 request + QPACK probe and dead-client fast-fail after close.
+(def- test-h3-timeout-and-dead-client ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro !dyn)
+  (let* ((hdr (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons ":status" "200"))))))
+         (pr (h3/h3-qpack-parse-probe hdr 5 2305843008213693)))
+    (check "h3-qpack-parse-probe clamps 61-bit fx* us overflow"
+      (and (fx= (cdr pr) 1) (match (car pr) ((res/Ok r) (fx= (h3/h3response-status r) 200)) (_ nil)))))
+  (let* ((srv (need "h3 clamp server" (h3/acr-h3-start "127.0.0.1" 0 (q/quic-server-config id "h3") handle)))
+         (cl (need "h3 clamp client" (h3/acr-h3-connect "127.0.0.1" (h3/acr-h3-port srv)
+                                       (q/quic-client-config (q/quicidentity-pub id) "h3") 10000)))
+         (resp (h3/acr-h3-request cl "GET" "/" nil "" 2305842009213)))
+    (check "acr-h3-request clamps 61-bit fx* ms overflow"
+      (and (not (null resp)) (fx= (h3/h3response-status resp) 200)))
+    (h3/acr-h3-close cl)
+    (let* ((t0 (sys-time-ns))
+           (ga (h3/acr-h3-goaway cl))
+           (qs (h3/acr-h3-qpack-stats cl))
+           (pl (h3/acr-h3-client-polling cl))
+           (_c2 (h3/acr-h3-close cl))
+           (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (stale (recv-match ((list 'down _ _) t) ((:after 0) nil))))
+      (check "h3 closed goaway=-1" (fx= ga -1))
+      (check "h3 closed qpack-stats=(0 . 0)" (and (fx= (car qs) 0) (fx= (cdr qs) 0)))
+      (check "h3 closed polling=-1" (fx= pl -1))
+      (check "h3 post-close RPCs fast-fail (< 500ms)" (fx< dt-ms 500))
+      (check "h3 close leaves zero stale DOWN mail" (not stale)))
+    (check "h3 clamp server stop" (h3/acr-h3-stop srv))))
+
 ;; Start a 256 KiB-budget HTTP/3 server on an ephemeral loopback port, run the phases and stop it.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !dyn)
   (test-h3-header-hardening)
@@ -199,5 +227,6 @@
          (summary (run-small-cap (h3/acr-h3-port srv) (q/quicidentity-pub id))))
     (check "server stop" (h3/acr-h3-stop srv))
     (run-default id)
+    (test-h3-timeout-and-dead-client id)
     (print (cat "PASS t_r76_h3_conn_budget: " summary " default=2MiB"))
     0))

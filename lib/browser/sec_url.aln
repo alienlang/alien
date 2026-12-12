@@ -370,7 +370,50 @@
              (let ((ps (split-byte h 46)))
                (if (parts-numeric-like? ps) t nil))))))))
 
-  ;; Alias for host-level SSRF/private check (blocks localhost, *.localhost, numeric IPv4, private/link-local IPs, with or without trailing dot).
+  ;; Format one 16-bit IPv6 hextet in minimal lowercase hex without leading zeros.
+  (def- hex-lo-byte ((nib i64)) -> i64 (if (fx< nib 10) (fx+ 48 nib) (fx+ 87 nib)))
+
+  (def- push-hex16! ((sb !strbuf) (v i64)) -> !strbuf
+    (let* ((d3 (fxand (fxshr v 12) 15))
+           (d2 (fxand (fxshr v 8) 15))
+           (d1 (fxand (fxshr v 4) 15))
+           (d0 (fxand v 15))
+           ((b1 !strbuf) (if (fx> d3 0) (strbuf-push-byte! sb (hex-lo-byte d3)) sb))
+           ((b2 !strbuf) (if (or (fx> d3 0) (fx> d2 0)) (strbuf-push-byte! b1 (hex-lo-byte d2)) b1))
+           ((b3 !strbuf) (if (or (fx> d3 0) (fx> d2 0) (fx> d1 0)) (strbuf-push-byte! b2 (hex-lo-byte d1)) b2)))
+      (strbuf-push-byte! b3 (hex-lo-byte d0))))
+
+  ;; Find longest run of >= 2 consecutive zero hextets (RFC 5952 §4.2.2: leftmost tie-break).
+  (def- v6-best-zeros ((v (vec i64)) (i i64) (cur-s i64) (cur-l i64) (best-s i64) (best-l i64)) -> (pair i64 i64)
+    (cond
+      ((fx>= i 8)
+       (if (and (fx> cur-l best-l) (fx>= cur-l 2)) (cons cur-s cur-l) (cons best-s best-l)))
+      ((fx= (at v i) 0)
+       (let ((ns (if (fx= cur-l 0) i cur-s)) (nl (fx+ cur-l 1)))
+         (v6-best-zeros v (fx+ i 1) ns nl best-s best-l)))
+      (t
+       (let ((nb-s (if (and (fx> cur-l best-l) (fx>= cur-l 2)) cur-s best-s))
+             (nb-l (if (and (fx> cur-l best-l) (fx>= cur-l 2)) cur-l best-l)))
+         (v6-best-zeros v (fx+ i 1) -1 0 nb-s nb-l)))))
+
+  (def- format-ipv6-go! ((v (vec i64)) (i i64) (zs i64) (ze i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= i 8) (strbuf-to-str (strbuf-push-byte! sb 93)))
+      ((and (fx>= zs 0) (fx= i zs))
+       (format-ipv6-go! v ze zs ze (strbuf-push-str! sb "::")))
+      (t
+       (let* (((b1 !strbuf) (if (and (fx> i 0) (not (fx= i ze))) (strbuf-push-byte! sb 58) sb))
+              ((b2 !strbuf) (push-hex16! b1 (at v i))))
+         (format-ipv6-go! v (fx+ i 1) zs ze b2)))))
+
+  ;; Serialize parsed 8-hextet IPv6 into RFC 5952 canonical bracketed form `[...]` for SOP origin equivalence.
+  (def- format-ipv6-canon ((v (vec i64))) -> str
+    (let* ((bz (v6-best-zeros v 0 -1 0 -1 0))
+           (zs (car bz))
+           (zl (cdr bz)))
+      (format-ipv6-go! v 0 zs (if (fx>= zs 0) (fx+ zs zl) -1) (strbuf-push-byte! (strbuf-new 48) 91))))
+
+  ;; Alias for host-level SSRF/private check (blocks localhost, *.localhost, *.localhost.localdomain, cloud metadata *.internal, numeric/private IPs).
   (def sec-host-is-private? ((host str)) -> bool
     (let* ((h0 (bytes-ascii-downcase host))
            (h (if (fx>= (find-byte h0 0 (len h0) 58) 0) h0 (strip-one-dot h0)))
@@ -378,6 +421,9 @@
       (cond
         ((sec-ip-blocked? h) t)
         ((and (fx>= n 10) (equal (sub h (fx- n 10) n) ".localhost")) t)
+        ((and (fx>= n 22) (equal (sub h (fx- n 22) n) ".localhost.localdomain")) t)
+        ((or (equal h "metadata.google.internal") (equal h "metadata.goog")) t)
+        ((and (fx>= n 9) (equal (sub h (fx- n 9) n) ".internal")) t)
         (t nil))))
 
   ;; RFC 3492 Punycode basic-digit decode (a-z -> 0..25, 0-9 -> 26..35, else -1).
@@ -462,7 +508,7 @@
               (puny-loop s nxt-pos nlen new-cp (fx+ ins-idx 1) new-bias
                          (list-insert-at out ins-idx new-cp) new-len))))))))
 
-  ;; Decode an `xn--` Punycode label into Unicode code points (RFC 3492 validation).
+  ;; Decode an `xn--` Punycode label into Unicode code points (RFC 3492 validation; requires >= 1 non-ASCII insertion).
   (def sec-punycode-decode-label ((label str)) -> (res/Result (list i64) str)
     (let ((n (len label)))
       (if (or (fx< n 5) (fx> n 63) (not (equal (bytes-ascii-downcase (sub label 0 4)) "xn--")))
@@ -472,10 +518,12 @@
                (dash (find-last-dash body (fx- bn 1)))
                (basic-end (if (fx< dash 0) 0 dash))
                (start (if (fx< dash 0) 0 (fx+ dash 1))))
-          (match (puny-basic-cps body 0 basic-end nil)
-            ((res/Err e) (res/Err e))
-            ((res/Ok basic)
-             (puny-loop body start bn 128 0 72 basic (len basic))))))))
+          (if (fx>= start bn)
+            (res/Err "ERR_INVALID_HOST: punycode missing non-ASCII payload")
+            (match (puny-basic-cps body 0 basic-end nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok basic)
+               (puny-loop body start bn 128 0 72 basic (len basic)))))))))
 
   ;; Compact Unicode script bucket ID for IDN homograph detection (0 = Common/Inherited/Unknown;
   ;; distinct positive IDs per script block so cross-script labels fail closed without 40 KiB data tables).
@@ -519,14 +567,18 @@
           ((fx= sc seen) (cps-mixed-script? (cdr cps) seen))
           (t t)))))
 
-  ;; Check whether any code point in a decoded Punycode label is a disallowed control/BiDi override.
+  ;; Check whether any code point in a decoded Punycode label is a disallowed control, invisible format, or BiDi codepoint.
   (def- cps-has-disallowed? ((cps (list i64))) -> bool
     (if (null cps)
       nil
       (let ((cp (car cps)))
         (if (or (fx<= cp 31) (fx= cp 127)
-                (and (fx>= cp 8234) (fx<= cp 8238))
-                (and (fx>= cp 8294) (fx<= cp 8297)))
+                (and (fx>= cp 128) (fx<= cp 159))
+                (fx= cp 1564)
+                (and (fx>= cp 8203) (fx<= cp 8207))
+                (and (fx>= cp 8232) (fx<= cp 8238))
+                (and (fx>= cp 8288) (fx<= cp 8297))
+                (fx= cp 65279))
           t
           (cps-has-disallowed? (cdr cps))))))
 
@@ -586,7 +638,7 @@
              ((res/Ok v6)
               (if (and (not allow-loopback) (not is-aml) (ipv6-hextets-blocked? v6))
                 (res/Err "ERR_SSRF: blocked private/loopback IPv6 literal")
-                (res/Ok (cons h0 nil)))))))
+                (res/Ok (cons (format-ipv6-canon v6) nil)))))))
         (t
          ;; Strip optional single trailing DNS root dot for origin normalization.
          (let* ((h (if (and (fx> n0 1) (fx= (byte h0 (fx- n0 1)) 46)) (sub h0 0 (fx- n0 1)) h0))

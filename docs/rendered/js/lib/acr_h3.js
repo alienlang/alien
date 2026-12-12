@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 162 fns, 16 structs | 59 effectful]
+// [Alien pure view (js) | 167 fns, 16 structs | 62 effectful]
 // effects: spawn=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2518,6 +2518,42 @@ function acr_h3__probeOwnerLoop(delayMs, n) {
   }
 }
 
+/** Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p). */
+// local
+/** @template M @param {Pid<M>} p @caps !actors @returns {boolean} */
+function acr_h3____acr_rt_pid_alive(p) {
+  const _s = self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return pidp(p);
+  }
+}
+
+/** Clamp a non-negative timeout in ms to [0, 86400000] so ms->ns conversion never overflows 61-bit fixnums. */
+// local
+/** @param {bigint} ms @returns {bigint} */
+function acr_h3__h3ClampMs(ms) {
+  if ((ms <= 0n)) {
+    return 0n;
+  } else if ((ms > 86400000n)) {
+    return 86400000n;
+  } else {
+    return ms;
+  }
+}
+
+/** Clamp a positive microsecond deadline to [1, 86400000000] so us->ns conversion never overflows 61-bit fixnums. */
+// local
+/** @param {bigint} us @returns {bigint} */
+function acr_h3__h3ClampUs(us) {
+  if ((us > 86400000000n)) {
+    return 86400000000n;
+  } else {
+    return us;
+  }
+}
+
 /**
  * Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
  * every field section after delay-ms, under a deadline dl-us microseconds from now (0 for none); returns
@@ -2531,7 +2567,7 @@ function acr_h3__h3QpackParseProbe(wire, delayMs, dlUs) {
     }),
     null
   );
-  const dl = ((dlUs <= 0n) ? 0n : al_wrap((sysTimeNs() + al_wrap((dlUs * 1000n)))));
+  const dl = ((dlUs <= 0n) ? 0n : al_wrap((sysTimeNs() + al_wrap((acr_h3__h3ClampUs(dlUs) * 1000n)))));
   const parsed = acr_h3__parseMessageOpt(wire, 0n, owner, true, true, dl);
   const code = acr_h3__h3parsedCode(parsed);
   const pr = acr_h3__parsedResponse(parsed, null);
@@ -3577,70 +3613,137 @@ function acr_h3__acrH3ClientWithAuthority(cl, authority) {
   return acr_h3__h3clientWithHost(cl, authority);
 }
 
-/** Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection. */
-/** @param {AcrH3__H3Client} cl @caps (!io !actors) @returns {[bigint, bigint]} */
-function acr_h3__acrH3QpackStats(cl) {
-  const tag = sysTimeNs();
-  send(acr_h3__h3clientCtl(cl), AcrH3__H3QpackStats(self(), tag));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
-    return cons(0n, 0n);
-  } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Pair")) {
-      const tg = __xar_m.tag;
-      const a = __xar_m.a;
-      const b = __xar_m.b;
-      if ((tg === tag)) {
-        return cons(a, b);
+/** Wait up to rem-ms for H3Pair(tag) from ctl, fast-failing if ctl exits (zero leaked monitors). */
+// local
+/** @param {Pid<AcrH3__H3Ctl>} ctl @param {bigint} tag @param {bigint} slice @param {bigint} rem @caps !actors @returns {[bigint, bigint]} */
+function acr_h3__h3AwaitPair(ctl, tag, slice, rem) {
+  const w = ((rem <= 0n) ? 0n : ((rem < slice) ? rem : slice));
+  const got = (() => {
+    const __xar_msg = recvTimeout(w); // recv-match
+    if (__xar_msg === null) {
+      return cons(null, cons(0n, 0n));
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Pair")) {
+        const tg = __xar_m.tag;
+        const a = __xar_m.a;
+        const b = __xar_m.b;
+        if ((tg === tag)) {
+          return cons(true, cons(a, b));
+        }
       }
+      return null;
     }
-    return null;
+  })();
+  if (al_truthy(head(got))) {
+    return tail(got);
+  } else if ((al_wrap((rem - w)) <= 0n)) {
+    return cons(0n, 0n);
+  } else if (al_truthy(acr_h3____acr_rt_pid_alive(ctl))) {
+    return acr_h3__h3AwaitPair(ctl, tag, ((slice < 250n) ? al_wrap((slice * 2n)) : 500n), al_wrap((rem - w)));
+  } else {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
+      return cons(0n, 0n);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Pair")) {
+        const tg = __xar_m.tag;
+        const a = __xar_m.a;
+        const b = __xar_m.b;
+        if ((tg === tag)) {
+          return cons(a, b);
+        }
+      }
+      return null;
+    }
   }
 }
 
-/** GOAWAY stream id received from the server, or -1 when none arrived yet. */
+/** Wait up to rem-ms for H3Ok(tag) from ctl, fast-failing if ctl exits (zero leaked monitors). */
+// local
+/** @param {Pid<AcrH3__H3Ctl>} ctl @param {bigint} tag @param {bigint} slice @param {bigint} rem @caps !actors @returns {bigint} */
+function acr_h3__h3AwaitOk(ctl, tag, slice, rem) {
+  const w = ((rem <= 0n) ? 0n : ((rem < slice) ? rem : slice));
+  const got = (() => {
+    const __xar_msg = recvTimeout(w); // recv-match
+    if (__xar_msg === null) {
+      return cons(null, -1n);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Ok")) {
+        const tg = __xar_m.tag;
+        const v = __xar_m.v;
+        if ((tg === tag)) {
+          return cons(true, v);
+        }
+      }
+      return null;
+    }
+  })();
+  if (al_truthy(head(got))) {
+    return tail(got);
+  } else if ((al_wrap((rem - w)) <= 0n)) {
+    return -1n;
+  } else if (al_truthy(acr_h3____acr_rt_pid_alive(ctl))) {
+    return acr_h3__h3AwaitOk(ctl, tag, ((slice < 250n) ? al_wrap((slice * 2n)) : 500n), al_wrap((rem - w)));
+  } else {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
+      return -1n;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Ok")) {
+        const tg = __xar_m.tag;
+        const v = __xar_m.v;
+        if ((tg === tag)) {
+          return v;
+        }
+      }
+      return null;
+    }
+  }
+}
+
+/** Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection (fast-fails if closed). */
+/** @param {AcrH3__H3Client} cl @caps (!io !actors) @returns {[bigint, bigint]} */
+function acr_h3__acrH3QpackStats(cl) {
+  const ctl = acr_h3__h3clientCtl(cl);
+  if ((!al_truthy(acr_h3____acr_rt_pid_alive(ctl)))) {
+    return cons(0n, 0n);
+  } else {
+    const tag = sysTimeNs();
+    send(ctl, AcrH3__H3QpackStats(self(), tag));
+    return acr_h3__h3AwaitPair(ctl, tag, 25n, 5000n);
+  }
+}
+
+/** GOAWAY stream id received from the server, or -1 when none arrived yet or the client is closed. */
 /** @param {AcrH3__H3Client} cl @caps (!io !actors) @returns {bigint} */
 function acr_h3__acrH3Goaway(cl) {
-  const tag = sysTimeNs();
-  send(acr_h3__h3clientCtl(cl), AcrH3__H3Query(self(), tag));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
+  const ctl = acr_h3__h3clientCtl(cl);
+  if ((!al_truthy(acr_h3____acr_rt_pid_alive(ctl)))) {
     return -1n;
   } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Ok")) {
-      const tg = __xar_m.tag;
-      const v = __xar_m.v;
-      if ((tg === tag)) {
-        return v;
-      }
-    }
-    return null;
+    const tag = sysTimeNs();
+    send(ctl, AcrH3__H3Query(self(), tag));
+    return acr_h3__h3AwaitOk(ctl, tag, 25n, 5000n);
   }
 }
 
 /**
  * Diagnostic hook: 1 while the client helper still polls the QUIC connection for peer streams, 0
- * once it noticed the connection is gone, -1 when the helper does not answer.
+ * once it noticed the connection is gone, -1 when the helper does not answer or is closed.
  */
 /** @param {AcrH3__H3Client} cl @caps (!io !actors) @returns {bigint} */
 function acr_h3__acrH3ClientPolling(cl) {
-  const tag = sysTimeNs();
-  send(acr_h3__h3clientCtl(cl), AcrH3__H3Polling(self(), tag));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
+  const ctl = acr_h3__h3clientCtl(cl);
+  if ((!al_truthy(acr_h3____acr_rt_pid_alive(ctl)))) {
     return -1n;
   } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Ok")) {
-      const tg = __xar_m.tag;
-      const v = __xar_m.v;
-      if ((tg === tag)) {
-        return v;
-      }
-    }
-    return null;
+    const tag = sysTimeNs();
+    send(ctl, AcrH3__H3Polling(self(), tag));
+    return acr_h3__h3AwaitOk(ctl, tag, 25n, 5000n);
   }
 }
 
@@ -3690,11 +3793,12 @@ function acr_h3__acrH3RequestCapResult(cl, method, path, headers, body, tmo, max
       ? ((tail_2 === null) ? base : append(base, tail_2))
       : append(base, acr_h3__userHeaders(acr_h3__lowerHeaders(headers, null), null), tail_2)
   );
-  const deadline = al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n))));
+  const tmoC = acr_h3__h3ClampMs(tmo);
+  const deadline = al_wrap((sysTimeNs() + al_wrap((tmoC * 1000000n))));
   const sc0 = acr_h3__makeH3scan(-1n, 0n, 0n, "", acr_h3__ignorableFrameLimit(), 0n, 0n);
   if ((!al_truthy(qon))) {
     const wire = acr_h3__h3EncodeFrames(cons(AcrH3__H3Headers(acr_h3__qpackEncodeFieldSection(fields)), acr_h3__dataFrames(body, 0n, null)));
-    const r0 = q.quicStreamRpc(c, wire, tmo);
+    const r0 = q.quicStreamRpc(c, wire, tmoC);
     if ((r0 === null)) {
       return res.err(sym("transport"));
     } else {
@@ -3754,14 +3858,16 @@ function acr_h3__finishResponse(cl, sid, rr, head_2, deadline) {
   }
 }
 
-/** Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR. */
+/** Close the client: GOAWAY on the control stream, stop the helper (consuming its DOWN), then close QUIC. */
 /** @param {AcrH3__H3Client} cl @caps (!io !actors) @returns {boolean} */
 function acr_h3__acrH3Close(cl) {
   const c = acr_h3__h3clientConn(cl);
-  const tag = sysTimeNs();
-  q.quicStreamSend(c, acr_h3__h3clientCtlSid(cl), acr_h3__h3EncodeFrame(AcrH3__H3Goaway(0n)), null);
-  send(acr_h3__h3clientCtl(cl), AcrH3__H3Stop(self(), tag));
-  {
+  const ctl = acr_h3__h3clientCtl(cl);
+  if (al_truthy(acr_h3____acr_rt_pid_alive(ctl))) {
+    const tag = sysTimeNs();
+    q.quicStreamSend(c, acr_h3__h3clientCtlSid(cl), acr_h3__h3EncodeFrame(AcrH3__H3Goaway(0n)), null);
+    monitor(ctl);
+    send(ctl, AcrH3__H3Stop(self(), tag));
     const __xar_msg = recvTimeout(2000n); // recv-match
     if (__xar_msg === null) {
       null;
@@ -3770,6 +3876,23 @@ function acr_h3__acrH3Close(cl) {
       if (((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Ok") &&
         ((tg) => (tg === tag))(__xar_m.tag))) {
         const tg = __xar_m.tag;
+        {
+          const __xar_msg_2 = recvTimeout(2000n); // recv-match
+          if (__xar_msg_2 === null) {
+            null;
+          } else {
+            const __xar_m_2 = __xar_msg_2[1];
+            if (((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null)))) &&
+              ((p) => al_equal(p, ctl))(head(tail(__xar_m_2))))) {
+              const p = head(tail(__xar_m_2));
+              true;
+            }
+          }
+        }
+        true;
+      } else if (((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) &&
+        ((p) => al_equal(p, ctl))(head(tail(__xar_m))))) {
+        const p = head(tail(__xar_m));
         true;
       }
     }

@@ -203,6 +203,7 @@
     (let* ((m (car ms))
            (sub (cond ((equal m "OsWholeSystemSafetyV2") "bench/verify/whole_v2/")
                       ((equal m "OsWholeSystemSafetyV3") "bench/verify/whole_v3/")
+                      ((or (equal m "OsWholeSystemV4Extracted") (equal m "OsWholeSystemSafetyV4")) "bench/verify/whole_v4/")
                       (t "bench/verify/os/"))))
       (verify-jobs root lean-bin tdir (cdr ms)
                    (cons (cat "( VERIFY_STEP_TIMEOUT=3600 " (q (sh/path-join root "build/alien-run")) " --lib-dir "
@@ -311,11 +312,14 @@
                r1)))
     (if (fx= (at r2 0) 0) t (progn (print-err (cat "[INFO] extraction failed in " dir ": " (at r2 1) (at r2 2))) nil))))
 
-;; The dependency stages of the base oleans (OsWholeSystemSafety's direct imports and their closure).
+;; The dependency stages of the base oleans (OsWholeSystemSafety + OsWholeSystemSafetyV4 direct imports and their closure).
 (def- base-stages () -> (list (list str))
   (list (list "AlienPrelude")
         (list "os/OsAccessExtracted" "os/OsNetAccessExtracted" "os/OsUiAccessExtracted" "os/OsDevAccessExtracted"
-              "os/OsBootAccessExtracted" "os/OsNetWlExtracted" "vault/OsVaultExtracted")
+              "os/OsBootAccessExtracted" "os/OsNetWlExtracted" "vault/OsVaultExtracted"
+              "vault/OsVaultPqExtracted" "os/OsNetWlV4Extracted" "os/OsNetTcpExtracted" "os/OsNetTlsNativeExtracted"
+              "os/OsNetQuicExtracted" "os/OsNetH3Extracted" "os/OsBootM5SmExtracted"
+              "os/OsUiMediaSmExtracted" "os/OsUiSessionSmExtracted")
         (list "os/OsAccessSafety" "os/OsNetAccessSafety" "os/OsNetAccessBridge" "os/OsUiAccessSafety" "os/OsDevAccessSafety"
               "os/OsBootAccessSafety")))
 
@@ -468,7 +472,9 @@
               "wos_inspector_no_network_no_devices")
         (list "HostEscapeCert" (list "--manifest" "tests/fixtures/os_whole/host_escape.aosw1") "wos_held_matches_rows")
         (list "AlienOsWholeSystemCert_v3" (list "--manifest" "tests/fixtures/os_whole/v3_tcp_srv.aosw3" "--require-v3")
-              "wos_v3_tcp_srv_policy_sound")))
+              "wos_v3_tcp_srv_policy_sound")
+        (list "AlienOsWholeSystemCert_v4" (list "--manifest" "tests/fixtures/os_whole/v4_full_os.aosw4" "--require-v4")
+              "wos_v4_domains_all_closed")))
 
 ;; Emit every certificate of es into dir (t when every emission succeeded with exactly its module name).
 (def- emit-all ((root str) (dir str) (es (list (list any))) (ok bool)) -> bool (!io !fs !exec !try)
@@ -504,11 +510,11 @@
     ((and (symbolp (car e)) (equal (str (car e)) "host") (pairp (cdr e)) (stringp (car (cdr e)))) (cons (car (cdr e)) acc))
     (t (host-strings (cdr e) (host-strings (car e) acc)))))
 
-;; Compile every emitted certificate against the control Safety (in parallel), then the round-trip check; each must
-;; compile under -DwarningAsError=true with every #print axioms report within propext, Classical.choice, Quot.sound.
-(def- test-emitted ((root str) (lean-bin str) (tdir str) (ctl str) (base str)) -> bool (!io !fs !exec !try)
+;; Compile every emitted certificate against the control Safety and V4 extraction (in parallel), then the round-trip
+;; check; each must compile under -DwarningAsError=true with every #print axioms report within propext/Classical.choice/Quot.sound.
+(def- test-emitted ((root str) (lean-bin str) (tdir str) (ctl str) (ctl-v4 str) (base str)) -> bool (!io !fs !exec !try)
   (let* ((dir (sh/path-join tdir "emitted")) (_ (sh/mkdir-p dir)) (es (emitted)) (ok (emit-all root dir es t))
-         (lp (cat dir ":" ctl ":" base))
+         (lp (cat dir ":" ctl ":" ctl-v4 ":" base))
          (_ (run-jobs tdir (lmap-s (lambda ((e (list any))) -> str
                                      (cat "( cd " (q dir) " && env LEAN_PATH=" (q lp) " " (q lean-bin) " -j 4 -DwarningAsError=true -R . -o "
                                           (at e 0) ".olean " (at e 0) ".lean > " (at e 0) ".out 2>&1; echo $? > " (at e 0) ".rc )"))
@@ -518,7 +524,7 @@
          (rt (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin "-j" "4" "-DwarningAsError=true" (sh/path-join dir "RoundTrip.lean")) "")))
     (if (chk (and (fx= (at rt 0) 0) (s/contains (slurp (sh/path-join dir "RoundTrip.lean")) "by decide"))
              (cat "the host_escape certificate's compiled host literals equal the manifest bytes: " (at rt 1)) ok)
-      (progn (print (cat "[OK] os_whole_proof: " (str (len es)) " emitted certificates (MicFixture, 4 per-app, host escape) compile with "
+      (progn (print (cat "[OK] os_whole_proof: " (str (len es)) " emitted certificates (MicFixture, 4 per-app, host escape, V3, V4) compile with "
                          "audited axioms; host literals round-trip"))
              t)
       nil)))
@@ -564,28 +570,161 @@
 (def- last-seg ((p str)) -> str
   (car (reverse (s/split-char p 47))))
 
-;; Section 7 items 4 and 5 after the verify batch: the control (extraction, Safety, obligations), the 12 kernel
-;; mutants and the 2 obligation mutants compile in parallel; then the judgements and the emitted certificates.
+;; Match the 12 V4 composed roots in run_verify.aln.
+(def- v4-roots-arg () -> str
+  (cat "os_whole_v4_access/os-whole-v4-vault-pq-op-ok,"
+       "os_whole_v4_access/os-whole-v4-wl-wifi-roam-ok,"
+       "os_whole_v4_access/os-whole-v4-wl-ble-bond-ok,"
+       "os_whole_v4_access/os-whole-v4-wl-usb-failover-ok,"
+       "os_whole_v4_access/os-whole-v4-net-tcp-tls-ok,"
+       "os_whole_v4_access/os-whole-v4-net-quic-h3-ok,"
+       "os_whole_v4_access/os-whole-v4-boot-m5-agg-ok,"
+       "os_whole_v4_access/os-whole-v4-boot-m5-unlock-ok,"
+       "os_whole_v4_access/os-whole-v4-media-capture-ok,"
+       "os_whole_v4_access/os-whole-v4-ui-session-sak-ok,"
+       "os_whole_v4_access/os-whole-v4-flash-silicon-write-ok,"
+       "os_whole_v4_access/os-whole-v4-manifest-domain-ok"))
+
+;; Expand and extract the V4 module text src into dir/OsWholeSystemV4Extracted.lean; t on success.
+(def- extract-v4-to ((root str) (src str) (dir str)) -> bool (!io !fs !exec !try)
+  (let* ((mod (sh/path-join dir "os_whole_v4_access.aln")) (ex (sh/path-join dir "os_whole_v4_access.expanded.aln"))
+         (_ (write-file mod src))
+         (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--file" mod "--lib-dir"
+                                (sh/path-join root "lib") "--out" ex) ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" ex "--roots" (v4-roots-arg) "--module"
+                                  "OsWholeSystemV4Extracted" "--import-prelude" "--out" (sh/path-join dir "OsWholeSystemV4Extracted.lean")) "")
+               r1)))
+    (if (fx= (at r2 0) 0) t (progn (print-err (cat "[INFO] V4 extraction failed in " dir ": " (at r2 1) (at r2 2))) nil))))
+
+;; Eight V4 kernel mutations covering W13..W16: (name pattern replacement theorem premise conclusion).
+(def- v4-mutations () -> (list (list str))
+  (list
+    (list "V4: drop lock-fence-unlocked-p from Root 45 (PQ)"
+          "(fx= (fxand held-v4 1098666405944) 0)\n         (lock-fence-unlocked-p m5-lock-st ssm-lock-st boot-eq ep-eq framed-ro quarantined pending-handoff)"
+          "(fx= (fxand held-v4 1098666405944) 0)\n         t"
+          "W13_root45_pq_requires_unlocked_fence"
+          "os_whole_v4_access_os_whole_v4_vault_pq_op_ok_typed 1 268435456 321 0 0 0 2 2 1 1 0 0 1 1 1 1 1 0 32 1 1 1088 12 48 1 1 1 3 2 2 0 0 1 1 1 1 1 1 0 0 1 = true"
+          "(2 : Int) = 1")
+    (list "V4: drop lock-fence-unlocked-p from Root 53 (Media)"
+          "(fx= quarantined 0) (fx= framed-ro 0) (fx= screen-locked 0)\n         (lock-fence-unlocked-p m5-lock-st ssm-lock-st boot-eq ep-eq framed-ro quarantined pending-handoff)"
+          "(fx= quarantined 0) (fx= framed-ro 0) (fx= screen-locked 0)\n         t"
+          "W13_root53_media_lock_fence_and_indicator"
+          "os_whole_v4_access_os_whole_v4_media_capture_ok_typed 1 137438953984 384 0 0 2 2 1 1 0 3 2 2 1 1 5 5 1 1 1 1 1 100 200 1 10 10 0 1024 4096 1 960 1 2 1 1 0 = true"
+          "(2 : Int) = 1")
+    (list "V4: drop endpoint-dial-ok from Root 49 (TCP)"
+          "(fx= endpoint-dial-ok 1)" "t"
+          "W14a_root49_tcp_requires_endpoint_dial"
+          "os_whole_v4_access_os_whole_v4_net_tcp_tls_ok_typed 1 8589934592 4 0 0 3 0 0 0 1 24 0 1 1 4 0 0 16 0 3 1 1 1 0 1 10 1000 1000 1 1 1 100 500 200 250 3 = true"
+          "(0 : Int) = 1")
+    (list "V4: drop suite=4865 from Root 50 (QUIC/H3)"
+          "(fx= suite 4865)" "t"
+          "W14c_root50_quic_h3_guards"
+          "os_whole_v4_access_os_whole_v4_net_quic_h3_ok_typed 17179869184 48 0 0 3 1 1 0 1 24 3 1 1 1 1 4866 10 1000 0 1 (-2) = true"
+          "(4866 : Int) = 4865")
+    (list "V4: drop frz=0 from Root 51 (Boot M5)"
+          "(fx= quarantined 0) (fx= framed-ro 0) (fx= frz 0)"
+          "(fx= quarantined 0) (fx= framed-ro 0) t"
+          "W15a_root51_m5_frozen_and_reserve_bounds"
+          "os_whole_v4_access_os_whole_v4_boot_m5_agg_ok_typed 3 34359738368 64 0 0 0 1 1 0 0 1 1 1 100 1 = true"
+          "(1 : Int) = 0")
+    (list "V4: drop quiesce-fenced=0 from Root 55 (Flash Silicon Qual)"
+          "(fx= attach-gen-eq 1) (fx= quiesce-fenced 0) (fx= key-preflight-ok 1)"
+          "(fx= attach-gen-eq 1) t (fx= key-preflight-ok 1)"
+          "W15c_root55_flash_silicon_qual_disjoint"
+          "os_whole_v4_access_os_whole_v4_flash_silicon_write_ok_typed 549755813888 8 0 0 2 0 5 5 1 1 1 4 0 0 0 0 0 2 0 16 4096 16 256 65536 0 0 0 1 0 0 0 0 0 = true"
+          "(1 : Int) = 0")
+    (list "V4: drop sys-priv TC-TCB eligibility from Root 56 (Manifest Closure)"
+          "(or (not has-sys-priv) (and (fx= untrusted 0) (fx= trust-class 0)))" "t"
+          "W16b_root56_eligibility_and_confinement"
+          "os_whole_v4_access_os_whole_v4_manifest_domain_ok_typed 19 34359738368 1 0 0 0 0 0 64 = true"
+          "aFxAndInt 34359738368 927712935936 = 0")
+    (list "V4: drop framed_ro non-promotion from Root 54 (UI Session SAK)"
+          "(or (fx= next-framed 0) (not (fx= next-lock-st 1)))" "t"
+          "W16c_root54_sticky_framed_ro_and_non_promotion"
+          "os_whole_v4_access_os_whole_v4_ui_session_sak_ok_typed 2 192 256 0 1 64 1 1 1 1 1 1 1 0 0 0 0 0 0 1 1 0 1 1 1 1 0 0 1 0 0 0 = true"
+          "Not ((1 : Int) = 1)")))
+
+;; The compile job of a V4 mutant directory: extract olean, then OsWholeSystemSafetyV4.lean (with #print axioms appended).
+(def- mutant-v4-job ((lean-bin str) (dir str) (base str)) -> str
+  (let ((lp (cat dir ":" base)))
+    (cat "( cd " (q dir) " && env LEAN_PATH=" (q lp) " " (q lean-bin) " -j 4 -R . -o OsWholeSystemV4Extracted.olean OsWholeSystemV4Extracted.lean"
+         " > ext.out 2>&1 && env LEAN_PATH=" (q lp) " " (q lean-bin) " -j 4 -DwarningAsError=true -R . -o OsWholeSystemSafetyV4.olean"
+         " OsWholeSystemSafetyV4.lean > saf.out 2>&1; echo $? > saf.rc )")))
+
+;; True when Lean proves the literal V4 proposition prop by decide against OsWholeSystemV4Extracted in dir.
+(def- lean-v4-holds ((prop str) (dir str) (base str) (lean-bin str) (tag str)) -> bool (!io !fs !exec !try)
+  (let ((f (sh/path-join dir (cat "CxV4_" tag ".lean"))))
+    (progn (write-file f (cat "import AlienPrelude\nimport OsWholeSystemV4Extracted\nopen AlienPrelude\n"
+                              "open OsWholeSystemV4Extracted\n\nexample : " prop " := by decide\n"))
+           (fx= (at (sh/exec-cmd (list "env" (cat "LEAN_PATH=" dir ":" base) lean-bin "-j" "4" f) "") 0) 0))))
+
+;; Prepare every V4 kernel mutant directory (pattern once, extraction, OsWholeSystemSafetyV4 + #print axioms).
+(def- prep-v4-mutants ((root str) (src str) (saf4 str) (lean-bin str) (tdir str) (base str)
+                       (ms (list (list str))) (k i64) (acc (list str))) -> (? (list str)) (!io !fs !exec !try)
+  (if (null ms)
+    (reverse acc)
+    (let* ((m (car ms)) (dir (sh/path-join tdir (cat "v4m" (str k))))
+           (_ (sh/mkdir-p dir))
+           (ok (and (once-p src (at m 1)) (extract-v4-to root (s/replace-all src (at m 1) (at m 2)) dir)))
+           (_ (if ok (write-file (sh/path-join dir "OsWholeSystemSafetyV4.lean")
+                                 (cat saf4 "\n#print axioms OsWholeSystemSafetyV4." (at m 3) "\n")) nil)))
+      (if ok
+        (prep-v4-mutants root src saf4 lean-bin tdir base (cdr ms) (fx+ k 1) (cons (mutant-v4-job lean-bin dir base) acc))
+        (progn (print-err (cat "[FAIL] os_whole_proof: V4 mutation '" (at m 0) "' pattern not found once or extraction failed")) nil)))))
+
+;; Judge each V4 kernel mutant: Lean fails inside the theorem's own span, its axiom audit reports sorryAx,
+;; and mutant decides premise /\ Not conclusion while control decides Not premise \/ conclusion.
+(def- judge-v4 ((tdir str) (ctl-v4 str) (base str) (lean-bin str) (saf4-lines (list str))
+                (ms (list (list str))) (k i64) (ok bool)) -> bool (!io !fs !exec !try)
+  (if (null ms)
+    ok
+    (let* ((m (car ms)) (dir (sh/path-join tdir (cat "v4m" (str k))))
+           (rc (s/trim (slurp (sh/path-join dir "saf.rc")))) (out (slurp (sh/path-join dir "saf.out")))
+           (ax (axiom-line out (cat "OsWholeSystemSafetyV4." (at m 3))))
+           (in-sp (error-in-span out "OsWholeSystemSafetyV4.lean" (thm-span saf4-lines (at m 3))))
+           (failed (and (not (equal rc "0")) (not (equal rc "")) in-sp (s/contains ax "sorryAx")))
+           (cx-c (lean-v4-holds (cat "Not (" (at m 4) ") \\/ (" (at m 5) ")") ctl-v4 base lean-bin (str k)))
+           (cx-m (lean-v4-holds (cat "(" (at m 4) ") /\\ Not (" (at m 5) ")") dir base lean-bin (str k))))
+      (judge-v4 tdir ctl-v4 base lean-bin saf4-lines (cdr ms) (fx+ k 1)
+                (chk (and failed cx-c cx-m)
+                     (cat "mutation '" (at m 0) "' fails " (at m 3) " in-span=" (if in-sp "t" "nil")
+                          " (lean rc " rc ", audit: " (s/trim ax) ") and falsifies an instance (control "
+                          (if cx-c "t" "nil") ", mutant " (if cx-m "t" "nil") ")")
+                     ok)))))
+
+;; Section 7 items 4 and 5 after the verify batch: V1-V3 control + 12 kernel mutants + 2 obligation mutants,
+;; V4 control + 8 V4 kernel mutants, then judgements and emitted certificates (including V3 and V4).
 (def- test-mutations ((root str) (lean-bin str) (tdir str) (base str)) -> bool (!io !fs !exec !try)
   (let* ((ctl (sh/path-join tdir "control")) (_ (sh/mkdir-p ctl))
+         (ctl-v4 (sh/path-join tdir "control_v4")) (_ (sh/mkdir-p ctl-v4))
          (src (read-file (sh/path-join root "lib/os_whole_access.aln")))
-         (ctl-x (and (base-ok base) (extract-to root src ctl)))
+         (src4 (read-file (sh/path-join root "lib/os_whole_v4_access.aln")))
+         (saf4 (read-file (sh/path-join root "bench/verify/whole_v4/OsWholeSystemSafetyV4.lean")))
+         (ctl-x (and (base-ok base) (extract-to root src ctl) (extract-v4-to root src4 ctl-v4)))
          (_ (if ctl-x (write-file (sh/path-join ctl "OsWholeSystemSafety.lean") (read-file (sh/path-join root "bench/verify/os/OsWholeSystemSafety.lean"))) nil))
-         (ok (chk ctl-x "positive control: the base oleans compile and the unmutated module extracts" t))
+         (_ (if ctl-x (write-file (sh/path-join ctl-v4 "OsWholeSystemSafetyV4.lean") saf4) nil))
+         (ok (chk ctl-x "positive control: the base oleans compile and the unmutated V1-V3 + V4 modules extract" t))
          (km (if ok (prep-mutants root src lean-bin tdir base (mutations) 0 nil) nil))
-         (om (if ok (prep-obl root ctl lean-bin tdir base (obl-mutations) 0 nil) nil)))
-    (if (or (null km) (null om))
+         (om (if ok (prep-obl root ctl lean-bin tdir base (obl-mutations) 0 nil) nil))
+         (v4m (if ok (prep-v4-mutants root src4 saf4 lean-bin tdir base (v4-mutations) 0 nil) nil)))
+    (if (or (null km) (null om) (null v4m))
       nil
-      (let* ((_ (run-jobs tdir (cons (mutant-job lean-bin ctl base (sh/path-join root "bench/verify/os/OsWholeSystemObligations.lean"))
-                                     (append km om))))
-             (ok (chk (and (equal (s/trim (slurp (sh/path-join ctl "saf.rc"))) "0") (equal (s/trim (slurp (sh/path-join ctl "obl.rc"))) "0"))
-                      (cat "positive control: the unmutated Safety and obligations compile:\n" (slurp (sh/path-join ctl "saf.out"))
-                           (slurp (sh/path-join ctl "obl.out")))
+      (let* ((_ (run-jobs tdir (append (list (mutant-job lean-bin ctl base (sh/path-join root "bench/verify/os/OsWholeSystemObligations.lean"))
+                                             (mutant-v4-job lean-bin ctl-v4 base))
+                                       (append km (append om v4m)))))
+             (ok (chk (and (equal (s/trim (slurp (sh/path-join ctl "saf.rc"))) "0")
+                           (equal (s/trim (slurp (sh/path-join ctl "obl.rc"))) "0")
+                           (equal (s/trim (slurp (sh/path-join ctl-v4 "saf.rc"))) "0"))
+                      (cat "positive control: unmutated V1-V3 Safety, obligations, and V4 Safety compile:\n"
+                           (slurp (sh/path-join ctl "saf.out")) (slurp (sh/path-join ctl "obl.out"))
+                           (slurp (sh/path-join ctl-v4 "saf.out")))
                       ok))
              (r (judge tdir ctl base lean-bin (mutations) 0 ok))
              (r (judge-obl tdir (s/split-lines (read-file (sh/path-join root "bench/verify/os/OsWholeSystemObligations.lean"))) (obl-mutations) 0 r))
-             (_ (if r (print "[OK] os_whole_proof: all 12 Section 7 item 5 mutations falsify an instance of their theorem and fail its axiom audit; both Safety-side obligation mutations are rejected") nil)))
-        (and r (test-emitted root lean-bin tdir ctl base))))))
+             (r (judge-v4 tdir ctl-v4 base lean-bin (s/split-lines saf4) (v4-mutations) 0 r))
+             (_ (if r (print "[OK] os_whole_proof: all 12 V1-V3 + 8 V4 mutations falsify an instance of their theorem and fail its axiom audit; both Safety-side obligation mutations are rejected") nil)))
+        (and r (test-emitted root lean-bin tdir ctl ctl-v4 base))))))
 
 ;; Write an executable wrapper that forwards `-j 4` to lean-bin so run_verify.aln dependency builds also cap threads.
 (def- make-lean-j4 ((tdir str) (lean-bin str)) -> str (!fs !exec !try)
@@ -610,26 +749,81 @@
               (let* ((base (sh/path-join tdir "base")) (_ (sh/mkdir-p base))
                      (lean-j4 (make-lean-j4 tdir lean-bin))
                      (mods (list "OsWholeSystemExtracted" "OsWholeSystemSafety" "OsWholeSystemSafetyV2"
-                                 "OsWholeSystemSafetyV3" "OsWholeSystemObligations" "AlienOsWholeSystemCert"))
+                                 "OsWholeSystemSafetyV3" "OsWholeSystemV4Extracted" "OsWholeSystemSafetyV4"
+                                 "OsWholeSystemObligations" "AlienOsWholeSystemCert"))
                      (_ (run-jobs tdir (append (verify-jobs root lean-j4 tdir mods nil) (list (base-job root lean-bin base)))))
                      (v (verify-results tdir mods t))
                      (mu (test-mutations root lean-bin tdir base))
                      (_ (sh/rm-rf tdir)))
                 (if (and v mu) 1 -1)))))))))
 
-;; CLI entry point; --require-lean fails closed without Lean.
+;; Emit, compile (-DwarningAsError=true), and axiom-audit AlienOsWholeSystemCert_v4.lean against ctl-v4 + base.
+(def- test-emitted-v4 ((root str) (lean-bin str) (tdir str) (ctl-v4 str) (base str)) -> bool (!io !fs !exec !try)
+  (let* ((dir (sh/path-join tdir "emitted_v4")) (_ (sh/mkdir-p dir))
+         (es (list (list "AlienOsWholeSystemCert_v4" (list "--manifest" "tests/fixtures/os_whole/v4_full_os.aosw4" "--require-v4")
+                         "wos_v4_domains_all_closed")))
+         (ok (emit-all root dir es t))
+         (_ (write-file (sh/path-join dir "OsWholeSystemExtracted.lean")
+                        (read-file (sh/path-join root "bench/verify/os/OsWholeSystemExtracted.lean"))))
+         (lp (cat dir ":" ctl-v4 ":" base))
+         (_ (run-jobs tdir (list (cat "( cd " (q dir) " && env LEAN_PATH=" (q lp) " " (q lean-bin)
+                                      " -j 4 -R . -o OsWholeSystemExtracted.olean OsWholeSystemExtracted.lean > ext1.out 2>&1"
+                                      " && env LEAN_PATH=" (q lp) " " (q lean-bin)
+                                      " -j 4 -DwarningAsError=true -R . -o AlienOsWholeSystemCert_v4.olean AlienOsWholeSystemCert_v4.lean"
+                                      " > AlienOsWholeSystemCert_v4.out 2>&1; echo $? > AlienOsWholeSystemCert_v4.rc )"))))
+         (ok (emitted-ok dir es ok)))
+    (if ok (progn (print "[OK] os_whole_proof: emitted AlienOsWholeSystemCert_v4 compiles under -DwarningAsError=true with audited axioms") t) nil)))
+
+;; Run ONLY the V4 Lean 4 gate (OsWholeSystemV4Extracted + OsWholeSystemSafetyV4 + 8 V4 kernel mutations + V4 cert).
+(def- test-lean-v4-only ((root str) (require-lean bool)) -> i64 (!io !fs !exec !try)
+  (let ((lean-bin (sh/find-lean)))
+    (if (null lean-bin)
+      (if require-lean
+        (progn (print-err "[FAIL] os_whole_proof: lean not found (--require-lean)") -1)
+        (progn (print "[SKIP] os_whole_proof V4 Lean gate: lean not found") 0))
+      (let ((ver (sh/exec-cmd (list lean-bin "--version") "")))
+        (if (not (and (fx= (at ver 0) 0) (exact-lean-4360-p (at ver 1))))
+          (progn (print-err (cat "[FAIL] os_whole_proof: expected exact Lean 4.36.0, got: " (at ver 1))) -1)
+          (let ((tdir (sh/mktemp-dir "os_whole_proof_v4")))
+            (if (null tdir)
+              -1
+              (let* ((base (sh/path-join tdir "base")) (_ (sh/mkdir-p base))
+                     (ctl-v4 (sh/path-join tdir "control_v4")) (_ (sh/mkdir-p ctl-v4))
+                     (lean-j4 (make-lean-j4 tdir lean-bin))
+                     (mods (list "OsWholeSystemV4Extracted" "OsWholeSystemSafetyV4"))
+                     (_ (run-jobs tdir (append (verify-jobs root lean-j4 tdir mods nil) (list (base-job root lean-bin base)))))
+                     (v (verify-results tdir mods t))
+                     (src4 (read-file (sh/path-join root "lib/os_whole_v4_access.aln")))
+                     (saf4 (read-file (sh/path-join root "bench/verify/whole_v4/OsWholeSystemSafetyV4.lean")))
+                     (ctl-x (and (base-ok base) (extract-v4-to root src4 ctl-v4)))
+                     (_ (if ctl-x (write-file (sh/path-join ctl-v4 "OsWholeSystemSafetyV4.lean") saf4) nil))
+                     (ok (chk ctl-x "V4 positive control: base oleans compile and unmutated V4 extracts" v))
+                     (v4m (if ok (prep-v4-mutants root src4 saf4 lean-bin tdir base (v4-mutations) 0 nil) nil))
+                     (ok (if (null v4m) nil
+                           (let* ((_ (run-jobs tdir (cons (mutant-v4-job lean-bin ctl-v4 base) v4m)))
+                                  (okc (chk (equal (s/trim (slurp (sh/path-join ctl-v4 "saf.rc"))) "0")
+                                            (cat "V4 positive control Safety compiles:\n" (slurp (sh/path-join ctl-v4 "saf.out"))) ok))
+                                  (r (judge-v4 tdir ctl-v4 base lean-bin (s/split-lines saf4) (v4-mutations) 0 okc))
+                                  (_ (if r (print "[OK] os_whole_proof: all 8 V4 mutations falsify an instance of their theorem, fail in-span, and report sorryAx") nil)))
+                             (and r (test-emitted-v4 root lean-bin tdir ctl-v4 base)))))
+                     (_ (sh/rm-rf tdir)))
+                (if ok 1 -1)))))))))
+
+;; CLI entry point; --require-lean fails closed without Lean; --v4-only runs the V4 Lean + 8-mutation + V4 cert gate.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
          (req (not (null (member "--require-lean" args))))
          (no-lean (not (null (member "--no-lean" args))))
+         (v4-only (not (null (member "--v4-only" args))))
          (cwd0 (sh/cwd))
          (root (if (null cwd0) "." cwd0)))
-    (if (and req no-lean)
-      (progn (print-err "usage: --require-lean and --no-lean are mutually exclusive") 2)
+    (if (and no-lean (or req v4-only))
+      (progn (print-err "usage: --no-lean cannot be combined with --require-lean or --v4-only") 2)
       (let* ((ok1 (test-structure root))
-             (lg (if no-lean 0 (test-lean root req))))
+             (lg (cond (no-lean 0) (v4-only (test-lean-v4-only root req)) (t (test-lean root req)))))
         (if (and ok1 (fx>= lg 0))
-          (progn (print (cond ((fx= lg 1) "[PASS] run_os_whole_proof_test: structure, 6 verified Lean modules (V1+V2+V3), emitted certificates and 12 mutations OK")
+          (progn (print (cond ((and v4-only (fx= lg 1)) "[PASS] run_os_whole_proof_test: structure, V4 Lean modules, V4 cert and 8 V4 mutations OK")
+                              ((fx= lg 1) "[PASS] run_os_whole_proof_test: structure, 8 verified Lean modules (V1+V2+V3+V4), 8 emitted certificates and 20 mutations (12 V1-V3 + 8 V4) OK")
                               (no-lean "[PASS] run_os_whole_proof_test: structure OK (Lean-free subset, --no-lean: Lean not invoked)")
                               (t "[PASS] run_os_whole_proof_test: structure OK (Lean gate SKIPPED)")))
                  0)
