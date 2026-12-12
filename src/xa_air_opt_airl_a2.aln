@@ -1627,6 +1627,17 @@
      t)
     (t (xa-air-dp-vec-kind-p (cdr fs)))))
 
+;; True when `fs` proves a packed vector kind (excluding plain `vec` which admits raw structs 120/152) whose element count always lives at `+3`.
+(def- xa-air-dp-packed-vec-kind-p (fs)
+  (cond
+    ((null fs) nil)
+    ((and (pairp (car fs)) (equal (str (car (car fs))) "kind") (pairp (cdr (car fs)))
+          (let ((k (str (nth 1 (car fs)))))
+            (or (equal k "i64-vec") (equal k "i32-vec")
+                (equal k "f64-vec") (equal k "f32-vec") (equal k "u8-vec"))))
+     t)
+    (t (xa-air-dp-packed-vec-kind-p (cdr fs)))))
+
 ;; Largest power-of-two factor <= 2^16 dividing nonzero mask `m` (so every value matching `m` is a multiple of it).
 (def xa-air-opt-kb-low-step (m (step i64))
   (if (or (fx>= step 65536) (not (= (mod m (fx* step 2)) 0)))
@@ -1660,8 +1671,9 @@
             (k (if vk (xa-air-dp-len-is-fact fs) nil)))
        (cond
          ((not (null k)) (cons 'imm k))
-         ((or vk (and (fx> (map-len ptr-m) 0)
-                      (or (has ptr-m (cat "s104:" vn)) (has ptr-m (cat "s104:" rv)))))
+         ((or (xa-air-dp-packed-vec-kind-p fs)
+              (and (fx> (map-len ptr-m) 0)
+                   (or (has ptr-m (cat "s104:" vn)) (has ptr-m (cat "s104:" rv)))))
           (let* ((ck (cat "vl:" rv)) (hit (get add-m0 ck)))
             (if (null hit) (cons 'rec ck) (cons 'hit hit))))
          (t nil))))
