@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import {
@@ -305,6 +306,66 @@ async function splitMediaDecodeAndPaintE2e() {
     assert.equal(decodeImageViaMediaWasm(M, pngBytes, false), null, "media.wasm must reject raw image decoding (sandboxed to imgdec)");
     const decPng = decodeImageViaImgdecWasm(I, pngBytes, false);
     assert.ok(decPng && decPng.w > 0 && decPng.h > 0 && decPng.rgba.length === decPng.w * decPng.h * 4);
+
+    // 1b. Regression: 1024x1024 flat & Adam7 RGB8 PNGs (>512 KiB R5 direct-stream/u8-r5 threshold) must decode cleanly
+    // inside the 64 MiB imgdec sandbox without speculative R5/with-arena FBIP-clone OOM traps.
+    const pngCrc = (buf) => {
+      let c = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) {
+        c ^= buf[i];
+        for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+      }
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const pngChunk = (ty, data) => {
+      const b = Buffer.alloc(12 + data.length);
+      b.writeUInt32BE(data.length, 0);
+      b.write(ty, 4, 4, "ascii");
+      data.copy(b, 8);
+      b.writeUInt32BE(pngCrc(b.subarray(4, 8 + data.length)), 8 + data.length);
+      return b;
+    };
+    const mkRgbPng = (w, h, adam7) => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2; ihdr[12] = adam7 ? 1 : 0;
+      const parts = [];
+      if (!adam7) {
+        const buf = Buffer.alloc(h * (1 + w * 3));
+        for (let y = 0; y < h; y++) {
+          const o = y * (1 + w * 3);
+          for (let x = 0; x < w; x++) { buf[o + 1 + x * 3] = (x + y) & 255; buf[o + 2 + x * 3] = (x * 3) & 255; buf[o + 3 + x * 3] = (y * 5) & 255; }
+        }
+        parts.push(buf);
+      } else {
+        const x0 = [0, 4, 0, 2, 0, 1, 0], dx = [8, 8, 4, 4, 2, 2, 1], y0 = [0, 0, 4, 0, 2, 0, 1], dy = [8, 8, 8, 4, 4, 2, 2];
+        for (let p = 0; p < 7; p++) {
+          const pw = w > x0[p] ? Math.floor((w - 1 - x0[p]) / dx[p]) + 1 : 0;
+          const ph = h > y0[p] ? Math.floor((h - 1 - y0[p]) / dy[p]) + 1 : 0;
+          if (!pw || !ph) continue;
+          const rb = 1 + pw * 3, buf = Buffer.alloc(ph * rb);
+          for (let py = 0; py < ph; py++) {
+            const gy = y0[p] + py * dy[p], o = py * rb;
+            for (let px = 0; px < pw; px++) {
+              const gx = x0[p] + px * dx[p];
+              buf[o + 1 + px * 3] = (gx + gy) & 255; buf[o + 2 + px * 3] = (gx * 3) & 255; buf[o + 3 + px * 3] = (gy * 5) & 255;
+            }
+          }
+          parts.push(buf);
+        }
+      }
+      return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk("IHDR", ihdr), pngChunk("IDAT", zlib.deflateSync(Buffer.concat(parts))), pngChunk("IEND", Buffer.alloc(0))]);
+    };
+    for (const adam7 of [false, true]) {
+      const bigInst = new AlienWasm((await WebAssembly.instantiate(im, {})).exports);
+      const bigDec = decodeImageViaImgdecWasm(bigInst, mkRgbPng(1024, 1024, adam7), false);
+      assert.ok(bigDec && bigDec.w === 1024 && bigDec.h === 1024 && bigDec.rgba.length === 1024 * 1024 * 4,
+        `1024x1024 ${adam7 ? "Adam7" : "flat"} PNG must decode inside 64 MiB imgdec sandbox`);
+      const sampleOff = (17 * 1024 + 29) * 4;
+      assert.equal(bigDec.rgba[sampleOff], (29 + 17) & 255);
+      assert.equal(bigDec.rgba[sampleOff + 1], (29 * 3) & 255);
+      assert.equal(bigDec.rgba[sampleOff + 2], (17 * 5) & 255);
+      assert.equal(bigDec.rgba[sampleOff + 3], 255);
+    }
 
     // 2. Decode an inline SVG and a data:image/svg+xml URI via 64 MiB imgdec sandbox
     const redSvg = '<svg width="24" height="24"><rect width="24" height="24" fill="#ff0000"/></svg>';

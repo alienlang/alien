@@ -900,7 +900,7 @@
                 (u8-vec-png-unfilter-row 13 0 o4 expected src end tab 0 0))
               out)))
       (if (and try-hw (fx= (get-i64-le o0 (fx+ expected 32)) 0))
-        (r5-save-st! o0 expected 0 0 0 0 0)
+        o0
         (let* ((bp1 (if try-hw (get-i64-le o0 expected) 0))
                (ol1 (if try-hw (get-i64-le o0 (fx+ expected 8)) olen))
                (hp (fxshr bp1 3)) (hsh (fxand bp1 7))
@@ -1001,15 +1001,25 @@
               (got (adler32-update-u8 1 ov expected)))
           (if (fx= want got) (R5InfOk ov) (R5InfFallback))))))
 
+  ;; Probes whether runtime HW flt=13 fast inflate is available (false on Wasm32/AArch64/Windows/no-SIMD).
+  ;; Prevents multi-MB speculative scratch allocations in bounded Wasm32 sandboxes when HW flt=13 is absent.
+  (def- r5-hw-inflate-ok? () -> bool
+    (let* (((o0 !u8-vec) (u8-vec-make 328 0))
+           ((o1 !u8-vec) (u8-vec-png-unfilter-row 13 0 o0 288 "01234567" 8 (u8-vec-make 16384 0) 0 0)))
+      (fx= (u8-vec-ref o1 320) 1)))
+
   ;; Attempts fast R5 direct-to-u8-vec zlib inflate over src[start..end) when expected >= 288.
+  ;; Skips multi-MB speculative output allocation on Huffman-first streams when HW flt=13 is absent.
   (def- zlib-inflate-u8-r5 ((src str) (start i64) (end i64) (expected i64)) -> R5InfRes
     (if (or (fx< expected 288) (fx< (fx- end start) 14))
       (R5InfFallback)
-      (let ((cmf (byte src start)) (flg (byte src (fx+ start 1))))
+      (let ((cmf (byte src start)) (flg (byte src (fx+ start 1)))
+            (ty0 (fxand (fxshr (byte src (fx+ start 2)) 1) 3)))
         ;; Require standard 32 KiB window (CINFO == 7) so smaller-window checks go through deflate fallback.
         (if (or (not (fx= (fxand cmf 15) 8)) (not (fx= (fxshr cmf 4) 7))
                 (not (fx= (fxmod (fx+ (fx* cmf 256) flg) 31) 0))
-                (fx= (fxand flg 32) 32))
+                (fx= (fxand flg 32) 32)
+                (and (not (fx= ty0 0)) (not (r5-hw-inflate-ok?))))
           (R5InfFallback)
           (r5-block src end (fx+ start 2) 0 0 (u8-vec-make (fx+ expected 40) 0) 0 expected)))))
 
@@ -1069,7 +1079,7 @@
                      (u8-vec-png-unfilter-row 13 0 w4 262144 src end tab 0 0))
                    win)))
            (if (and try-hw (fx= (get-i64-le w0 262176) 0))
-             (r5-save-st! w0 262144 0 0 0 0 0)
+             w0
              (let* ((bp1 (if try-hw (get-i64-le w0 262144) 0))
                     (ol1 (if try-hw (get-i64-le w0 262152) olen))
                     (hp (fxshr bp1 3)) (hsh (fxand bp1 7))
@@ -1257,11 +1267,13 @@
                           (en (if (fx= ne 1) (cdr (first-nonempty-slice slices)) (len s1))))
                      (if (fx< (fx- en st) 14)
                        (res/Err "")
-                       (let ((cmf (byte s1 st)) (flg (byte s1 (fx+ st 1))))
+                       (let ((cmf (byte s1 st)) (flg (byte s1 (fx+ st 1)))
+                             (ty0 (fxand (fxshr (byte s1 (fx+ st 2)) 1) 3)))
                          ;; Require standard 32 KiB window (CINFO == 7) so smaller-window checks go through deflate fallback.
                          (if (or (not (fx= (fxand cmf 15) 8)) (not (fx= (fxshr cmf 4) 7))
                                  (not (fx= (fxmod (fx+ (fx* cmf 256) flg) 31) 0))
-                                 (fx= (fxand flg 32) 32))
+                                 (fx= (fxand flg 32) 32)
+                                 (and (not (fx= ty0 0)) (not (r5-hw-inflate-ok?))))
                            (res/Err "")
                            (let ((sp (make-streamspec s1 en expected h rb bpp))
                                  (init-sh (make-streamhuff (i64-vec-make 0 0) 0 0 (u8-vec-make 0 0) nil)))
