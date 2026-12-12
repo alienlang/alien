@@ -1611,6 +1611,8 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
         elif al_equal(__xar_case_k, 102):
             if (al_equal(argc, 1) and al_equal(hn, "ffi-ext-bytes-wrap")):
                 return 1
+            elif (al_equal(argc, 3) and al_truthy(xa_str_in(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr"))):
+                return "int"
             elif ((al_equal(hn, "fx-") and (al_equal(argc, 1) or al_equal(argc, 2))) or
                 (al_equal(argc, 2) and
                     al_truthy(xa_str_in(

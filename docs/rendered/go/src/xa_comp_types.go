@@ -2126,6 +2126,8 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 		case 102:
 			if (alEqual(argc, 1) && alEqual(hn, "ffi-ext-bytes-wrap")) {
 				return 1
+			} else if (alEqual(argc, 3) && alTruthy(xaStrIn(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr"))) {
+				return "int"
 			} else if ((alEqual(hn, "fx-") && (alEqual(argc, 1) || alEqual(argc, 2))) ||
 				(alEqual(argc, 2) &&
 					alTruthy(xaStrIn(

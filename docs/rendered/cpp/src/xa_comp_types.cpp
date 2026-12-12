@@ -2660,6 +2660,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         {
           if (al_equal(argc, int64_t{1}) && al_equal(hn, "ffi-ext-bytes-wrap")) {
             return int64_t{1};
+          } else if (al_equal(argc, int64_t{3}) &&
+            al_truthy(xa_str_in(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr"))) {
+            return "int";
           } else if ((al_equal(hn, "fx-") && (al_equal(argc, int64_t{1}) || al_equal(argc, int64_t{2}))) ||
             (al_equal(argc, int64_t{2}) &&
               al_truthy(xa_str_in(

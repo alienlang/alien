@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 122 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1224,6 +1224,13 @@ def xa_gtyp_mk_nils(n: int, acc: list[Any]) -> list[Any]:
         return acc
     else:
         return xa_gtyp_mk_nils((n - 1), cons(None, acc))
+
+# Generic return type of builtin `hn` at arity `argc`, preserving multi-value builtins like `ffi-f64-dot-norm-ptr`.
+def xa_gtyp_bi_ret_type(hn, argc):
+    if (al_equal(argc, 3) and al_equal(hn, "ffi-f64-dot-norm-ptr")):
+        return ["values", ["f64", "f64"], True]
+    else:
+        return xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc))
 
 # Collects expected normalized parameter types for a fixed-arity builtin used as a first-class value.
 def xa_gtyp_bi_arg_types(bi, arity, idx, acc):
@@ -2759,7 +2766,7 @@ def xa_gtyp_fn_ref_type(nm, state, dyn):
         else:
             ar = head(binfo)
             ps = xa_gtyp_bi_arg_types(bi, ar, 0, None)
-            rt = xa_gtyp_norm_base(xa_typ_builtin_ret(bi, ar))
+            rt = xa_gtyp_bi_ret_type(bi, ar)
             rc = xa_op_required_cap(bi)
             beff = (
                 None

@@ -2148,63 +2148,66 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                 end;
                 102 -> case ((Argc =:= 1) andalso (Hn =:= "ffi-ext-bytes-wrap")) of
                     true -> 1;
-                    false -> case (((Hn =:= "fx-") andalso ((Argc =:= 1) orelse (Argc =:= 2))) orelse
-                        ((Argc =:= 2) andalso
-                            al_truthy(xa_str_in(
-                                Hn,
-                                "fx+",
-                                "fx*",
-                                "fx/",
-                                "fxmod",
-                                "fx<",
-                                "fx>",
-                                "fx<=",
-                                "fx>=",
-                                "fx=",
-                                "fxand",
-                                "fxor",
-                                "fxxor",
-                                "fxshl",
-                                "fxshr",
-                                "fxmulhi"
-                            )))) of
-                        true -> 1;
-                        false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "f64sqrt", "f64->int", "f64->str", "f64->bits"))) orelse
+                    false -> case ((Argc =:= 3) andalso al_truthy(xa_str_in(Hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr"))) of
+                        true -> "int";
+                        false -> case (((Hn =:= "fx-") andalso ((Argc =:= 1) orelse (Argc =:= 2))) orelse
                             ((Argc =:= 2) andalso
-                                al_truthy(xa_str_in(Hn, "f64+", "f64-", "f64*", "f64/", "f64<", "f64>", "f64=")))) of
-                            true -> "f64";
-                            false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "f64-vec-len", "f64-vec-sum"))) orelse
-                                ((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "f64-vec-dot", "f64-vec-add", "f64-vec-mul")))) of
-                                true -> "f64-vec";
-                                false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-scale")) of
-                                    true -> case (Idx =:= 0) of
-                                        true -> "f64-vec";
-                                        false -> "f64"
-                                    end;
-                                    false -> case ((Argc =:= 3) andalso (Hn =:= "f64-vec-set")) of
+                                al_truthy(xa_str_in(
+                                    Hn,
+                                    "fx+",
+                                    "fx*",
+                                    "fx/",
+                                    "fxmod",
+                                    "fx<",
+                                    "fx>",
+                                    "fx<=",
+                                    "fx>=",
+                                    "fx=",
+                                    "fxand",
+                                    "fxor",
+                                    "fxxor",
+                                    "fxshl",
+                                    "fxshr",
+                                    "fxmulhi"
+                                )))) of
+                            true -> 1;
+                            false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "f64sqrt", "f64->int", "f64->str", "f64->bits"))) orelse
+                                ((Argc =:= 2) andalso
+                                    al_truthy(xa_str_in(Hn, "f64+", "f64-", "f64*", "f64/", "f64<", "f64>", "f64=")))) of
+                                true -> "f64";
+                                false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "f64-vec-len", "f64-vec-sum"))) orelse
+                                    ((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "f64-vec-dot", "f64-vec-add", "f64-vec-mul")))) of
+                                    true -> "f64-vec";
+                                    false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-scale")) of
                                         true -> case (Idx =:= 0) of
                                             true -> "f64-vec";
-                                            false -> case (Idx =:= 1) of
-                                                true -> 1;
-                                                false -> 0
-                                            end
+                                            false -> "f64"
                                         end;
-                                        false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-ref")) of
+                                        false -> case ((Argc =:= 3) andalso (Hn =:= "f64-vec-set")) of
                                             true -> case (Idx =:= 0) of
                                                 true -> "f64-vec";
-                                                false -> 1
-                                            end;
-                                            false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-make")) of
-                                                true -> case (Idx =:= 0) of
+                                                false -> case (Idx =:= 1) of
                                                     true -> 1;
                                                     false -> 0
+                                                end
+                                            end;
+                                            false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-ref")) of
+                                                true -> case (Idx =:= 0) of
+                                                    true -> "f64-vec";
+                                                    false -> 1
                                                 end;
-                                                false -> case ((Argc =:= 1) andalso (Hn =:= "force")) of
-                                                    true -> "future";
-                                                    false -> Ty = xa_typ_builtin_vec3_arg(Hn, Argc, Idx),
-                                                    case (Ty =:= nil orelse Ty =:= []) of
-                                                        true -> 0;
-                                                        false -> Ty
+                                                false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-make")) of
+                                                    true -> case (Idx =:= 0) of
+                                                        true -> 1;
+                                                        false -> 0
+                                                    end;
+                                                    false -> case ((Argc =:= 1) andalso (Hn =:= "force")) of
+                                                        true -> "future";
+                                                        false -> Ty = xa_typ_builtin_vec3_arg(Hn, Argc, Idx),
+                                                        case (Ty =:= nil orelse Ty =:= []) of
+                                                            true -> 0;
+                                                            false -> Ty
+                                                        end
                                                     end
                                                 end
                                             end
