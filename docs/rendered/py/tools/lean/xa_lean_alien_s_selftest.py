@@ -496,6 +496,12 @@ def xal_as_st_cli_check(as_dir: str, src: str) -> bool:
         if (not al_num_eq(nth(0, ex_ali), 0))
         else None
     )
+    col_dir = (as_dir + "/c:dir")
+    col_src = (col_dir + "/col_src.aln")
+    _mkc = sys_mkdir(col_dir)
+    _wc = write_file(col_src, src)
+    ex_cali = xal_as_exec_self(["--alien-s", "--source", (col_src + ":add_one"), "--out", col_src])
+    cali_ok = (al_bool((not al_num_eq(nth(0, ex_cali), 0))) and al_equal(read_file(col_src), src))
     ex_dir = xal_as_exec_self(["--file", pure_p, "--out", as_dir])
     dir_ok = (
         al_bool((not al_num_eq(nth(0, ex_dir), 0))) and
@@ -511,7 +517,11 @@ def xal_as_st_cli_check(as_dir: str, src: str) -> bool:
                         (
                             (
                                 (
-                                    ((dd_ok if al_truthy(dir_ok) else None) if al_truthy(ali_ok) else None)
+                                    (
+                                        ((dd_ok if al_truthy(dir_ok) else None) if al_truthy(cali_ok) else None)
+                                        if al_truthy(ali_ok)
+                                        else None
+                                    )
                                     if al_truthy(sym_ok)
                                     else None
                                 )

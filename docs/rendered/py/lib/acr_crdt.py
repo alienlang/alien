@@ -202,13 +202,13 @@ def acr_crdt__msort_str_all(runs: list[list[str]]) -> list[str]:
 def acr_crdt__sort_strings(xs: list[str]) -> list[str]:
     return acr_crdt__msort_str_all(acr_crdt__msort_str_init(xs, None))
 
-# Join a reversed list of string chunks into one string.
+# Join a reversed list of string chunks into one string in O(N) total time via bytes-concat.
 # local
 def acr_crdt__join_chunks(chunks: list[str], acc: str) -> str:
-    if (chunks is None):
-        return acc
+    if al_num_eq(al_len(acc), 0):
+        return bytes_concat(reverse(chunks))
     else:
-        return acr_crdt__join_chunks(tail(chunks), (head(chunks) + acc))
+        return bytes_concat(reverse(cons(acc, chunks)))
 
 # Pointwise maximum merge of keys from ks in src into dst (keeping only positive entries).
 # local

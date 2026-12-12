@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 231 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 237 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1108,7 +1108,33 @@ def xa_air_opt_licm_one(h, hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl, g
             return gs
         else:
             dd = xa_air_opt_licm_dedupe(kept, {}, {}, {}, None)
-            return xa_air_opt_licm_commit(pre, nth(1, li), dd, xa_air_opt_licm_optional(nth(0, dd), nth(2, st), nth(3, st)), bm, cx, gs)
+            nomv = ((al_bool((not al_truthy(cx[11]))) if al_truthy(gs[5]) else None) if (al_len(gs) > 5) else None)
+            late1 = (xa_air_opt_licm_drop_vl_late(nth(0, dd), nth(3, st), cx[3]) if al_truthy(nomv) else nth(3, st))
+            return xa_air_opt_licm_commit(pre, nth(1, li), dd, xa_air_opt_licm_optional(nth(0, dd), nth(2, st), late1), bm, cx, gs)
+
+# Removes immutable vector/string length loads from the optional `late` set in call-free `sv-nomv` loops.
+# local
+def xa_air_opt_licm_drop_vl_late(insts, late, valtbl):
+    if ((insts is None) or al_num_eq(al_len(late), 0)):
+        return late
+    else:
+        ins = head(insts)
+        ds = xa_air_inst_dsts(ins)
+        dn = (nth(0, head(ds)) if pairp(ds) else None)
+        is_vl = (
+            (
+                (
+                    xa_air_opt_licm_vec_len_args_p(xa_air_inst_args(ins), valtbl)
+                    if al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.load")
+                    else None
+                )
+                if (dn in late)
+                else None
+            )
+            if (not (dn is None))
+            else None
+        )
+        return xa_air_opt_licm_drop_vl_late(tail(insts), (map_del(late, dn) if al_truthy(is_vl) else late), valtbl)
 
 # Names of the optional moves of a deduplicated kept list: the new-kind length loads (`late`) and the wanted `f64`
 # constants (`want`) that no other kept instruction reads (after merging, so a constant whose duplicate is read is
@@ -1149,7 +1175,7 @@ def xa_air_opt_licm_commit(pre, bids, dd, opt, bm, cx, gs):
         merged = xa_air_opt_licm_merge_kept(us, groups, gs[4])
         cnt = al_wrap((gs[3] + xa_list_len(names)))
         if al_eq(pre, sym("entry")):
-            return [bm1, gs[1], us, cnt, merged]
+            return [bm1, gs[1], us, cnt, merged, (gs[5] if (al_len(gs) > 5) else None)]
         else:
             pv = bm1.get(pre)
             return [
@@ -1157,7 +1183,8 @@ def xa_air_opt_licm_commit(pre, bids, dd, opt, bm, cx, gs):
                 xa_air_opt_licm_move_names(names, pre, gs[1]),
                 gs[2],
                 cnt,
-                merged
+                merged,
+                (gs[5] if (al_len(gs) > 5) else None)
             ]
 
 # Runs xa-air-opt-licm-one over the headers (inner loops first, the entry loop last).
@@ -1258,7 +1285,14 @@ def xa_air_opt_licm_run(fn, blocks, blkidx, valtbl):
         return fn
     else:
         rn = xa_air_opt_build_rpo_num(rpo, 0, {})
-        gs = xa_air_opt_licm_loops(xa_air_opt_licm_headers(rpo, hm, None), hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl, [xa_air_opt_licm_bm_init(blocks, 0, nb, {}), {}, None, 0, {}])
+        gs = xa_air_opt_licm_loops(xa_air_opt_licm_headers(rpo, hm, None), hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl, [
+            xa_air_opt_licm_bm_init(blocks, 0, nb, {}),
+            {},
+            None,
+            0,
+            {},
+            xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "sv-nomv")
+        ])
         if al_num_eq(gs[3], 0):
             return fn
         else:
@@ -3433,14 +3467,50 @@ def xa_air_ni_trunc_key(v, valtbl, blocks):
         else:
             return ("v:" + v)
 
-# Inspect `B_fast` for a single pure `l.storex` using `idx` (no other uses of `idx`, no calls/traps).
+# Extract `(base . k)` if `v` is defined by `(l.add (var base) (imm-i k))`, else nil.
 # local
-def xa_air_ni_fast_store(blk, idx):
+def xa_air_ni_addk(v, valtbl, blocks):
+    site = xa_air_opt_licm_site(v, valtbl, blocks)
+    if ((site is None) or (nth(1, site) is None)):
+        return None
+    else:
+        ins = nth(1, site)
+        as_ = xa_air_inst_args(ins)
+        if (al_equal(str(xa_air_inst_op(ins)), "l.add") and
+            al_num_eq(xa_list_len(as_), 2) and
+            al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i"))):
+            return cons(xa_air_v_op_arg1(nth(0, as_)), xa_air_v_op_arg1(nth(1, as_)))
+        else:
+            return None
+
+# True when `ci` and `idx` denote the exact same i64 index expression (same var, same `sar3`, or same `l.add base k`).
+# local
+def xa_air_ni_same_idx_p(ci, idx, valtbl, blocks):
+    return (
+        True
+        if al_equal(ci, idx)
+        else al_or(
+            (
+                lambda s1, s2:
+                    (al_bool((not (s1 is None))) and al_equal(s1, s2))
+            )(xa_air_ni_sar3_src(ci, valtbl, blocks), xa_air_ni_sar3_src(idx, valtbl, blocks)),
+            lambda: (
+                lambda a1, a2:
+                    (al_bool((not (a1 is None))) and al_equal(a1, a2))
+            )(xa_air_ni_addk(ci, valtbl, blocks), xa_air_ni_addk(idx, valtbl, blocks))
+        )
+    )
+
+# Inspect `B_fast` for a single pure `l.storex` using `idx` (or `idx = base + k` folded into `disp = disp0 + k*sc`).
+# local
+def xa_air_ni_fast_store(blk, idx, valtbl, blocks):
     insts = xa_air_blk_insts(blk)
-    return xa_air_ni_fast_store_loop(insts, 0, al_len(insts), idx, None)
+    ak = xa_air_ni_addk(idx, valtbl, blocks)
+    return xa_air_ni_fast_store_loop(insts, 0, al_len(insts), idx, ak, None)
 
 # local
-def xa_air_ni_fast_store_loop(insts: list[Any], i: int, n: int, idx, found):
+def xa_air_ni_fast_store_loop(insts: list[Any], i: int, n: int, idx, ak, found):
     if (i >= n):
         return found
     else:
@@ -3453,20 +3523,26 @@ def xa_air_ni_fast_store_loop(insts: list[Any], i: int, n: int, idx, found):
                 (not al_eq(xa_air_v_op_tag(nth(0, as_)), sym("imm-type"))) or
                 (not al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var"))) or
                 (not al_eq(xa_air_v_op_tag(nth(2, as_)), sym("var"))) or
-                (not al_equal(xa_air_v_op_arg1(nth(2, as_)), idx)) or
                 (not al_eq(xa_air_v_op_tag(nth(3, as_)), sym("imm-i"))) or
                 (not al_eq(xa_air_v_op_tag(nth(4, as_)), sym("imm-i"))) or
                 (not al_eq(xa_air_v_op_tag(nth(5, as_)), sym("var")))):
                 return None
             else:
-                return xa_air_ni_fast_store_loop(insts, al_wrap((i + 1)), n, idx, [
-                    i,
-                    str(xa_air_v_op_arg1(nth(0, as_))),
-                    xa_air_v_op_arg1(nth(1, as_)),
-                    xa_air_v_op_arg1(nth(3, as_)),
-                    xa_air_v_op_arg1(nth(4, as_)),
-                    xa_air_v_op_arg1(nth(5, as_))
-                ])
+                iv = xa_air_v_op_arg1(nth(2, as_))
+                sc = xa_air_v_op_arg1(nth(3, as_))
+                dp = xa_air_v_op_arg1(nth(4, as_))
+                ndp = (dp if al_equal(iv, idx) else ((dp - (tail(ak) * sc)) if (pairp(ak) and al_equal(iv, head(ak)) and numberp(sc) and numberp(dp) and numberp(tail(ak))) else None))
+                if (ndp is None):
+                    return None
+                else:
+                    return xa_air_ni_fast_store_loop(insts, al_wrap((i + 1)), n, idx, ak, [
+                        i,
+                        str(xa_air_v_op_arg1(nth(0, as_))),
+                        xa_air_v_op_arg1(nth(1, as_)),
+                        sc,
+                        ndp,
+                        xa_air_v_op_arg1(nth(5, as_))
+                    ])
         elif (al_equal(op, "l.sar") or
             al_equal(op, "l.trunc") or
             al_equal(op, "l.and") or
@@ -3474,7 +3550,7 @@ def xa_air_ni_fast_store_loop(insts: list[Any], i: int, n: int, idx, found):
             if al_truthy(xa_air_ni_ops_has_var_p(as_, idx)):
                 return None
             else:
-                return xa_air_ni_fast_store_loop(insts, al_wrap((i + 1)), n, idx, found)
+                return xa_air_ni_fast_store_loop(insts, al_wrap((i + 1)), n, idx, ak, found)
         else:
             return None
 
@@ -3662,7 +3738,79 @@ def xa_air_ni_i32_rok_p(cn, st_val, valtbl, blocks):
                 )
             )
 
-# Verify cold PTW fallback chain `B_cold -> ptw_neg -> ptw_ng2 -> ptw_cv -> ptw_st` is strictly pure & matches `B_fast`.
+# Verify `ptw_neg -> ptw_ng2 -> ptw_cv -> ptw_st` tail matches `B_fast` (shared by 2-hop `B_cold` and direct `ptw_neg`).
+# local
+def xa_air_ni_ptw_neg_tail_ok_p(ng_blk, ci, ln, cv_id0, f_info, f_term, blocks, blkidx, valtbl):
+    ng_tm = xa_air_blk_term(ng_blk)
+    ng_as = (None if (ng_tm is None) else xa_air_term_args(ng_tm))
+    ng2_id = (
+        blkidx.get(xa_air_v_op_arg1(nth(1, ng_as)))
+        if (al_truthy(xa_air_ni_blk_pure_p(ng_blk)) and
+            (not (ng_tm is None)) and
+            al_equal(str(xa_air_term_op(ng_tm)), "br") and
+            pairp(ng_as) and
+            pairp(tail(ng_as)) and
+            al_eq(xa_air_v_op_tag(nth(0, ng_as)), sym("var")) and
+            al_truthy(xa_air_ni_lt0_p(xa_air_v_op_arg1(nth(0, ng_as)), ci, valtbl, blocks)) and
+            al_eq(xa_air_v_op_tag(nth(1, ng_as)), sym("blk-ref")))
+        else None
+    )
+    ng2_blk = (None if (ng2_id is None) else al_vec_ref(blocks, ng2_id))
+    ng2_tm = (None if (ng2_blk is None) else xa_air_blk_term(ng2_blk))
+    ng2_as = (None if (ng2_tm is None) else xa_air_term_args(ng2_tm))
+    cv_id = (cv_id0 if (not (cv_id0 is None)) else (blkidx.get(xa_air_v_op_arg1(nth(1, ng2_as))) if ((not (ng2_tm is None)) and
+        al_equal(str(xa_air_term_op(ng2_tm)), "br") and
+        pairp(ng2_as) and
+        pairp(tail(ng2_as)) and
+        al_eq(xa_air_v_op_tag(nth(1, ng2_as)), sym("blk-ref"))) else None))
+    if ((ng2_blk is None) or (cv_id is None)):
+        return None
+    else:
+        cv_blk = al_vec_ref(blocks, cv_id)
+        cv_ps = xa_air_blk_params(cv_blk)
+        bi_nm = (xa_air_v_dst_name(head(cv_ps)) if (pairp(cv_ps) and (tail(cv_ps) is None)) else None)
+        cv_tm = xa_air_blk_term(cv_blk)
+        cv_op = ("" if (cv_tm is None) else str(xa_air_term_op(cv_tm)))
+        cv_as = (None if (cv_tm is None) else xa_air_term_args(cv_tm))
+        st_id = (blkidx.get(xa_air_v_op_arg1(nth(1, cv_as))) if (al_equal(cv_op, "br") and
+            pairp(cv_as) and
+            pairp(tail(cv_as)) and
+            al_eq(xa_air_v_op_tag(nth(0, cv_as)), sym("var")) and
+            al_eq(xa_air_v_op_tag(nth(1, cv_as)), sym("blk-ref")) and
+            al_truthy(xa_air_ni_val_fits_p(nth(5, f_info), nth(1, f_info), valtbl, blocks))) else (blkidx.get(xa_air_v_op_arg1(nth(0, cv_as))) if (al_equal(cv_op, "jump") and
+            pairp(cv_as) and
+            al_eq(xa_air_v_op_tag(nth(0, cv_as)), sym("blk-ref"))) else None))
+        st_blk = (None if (st_id is None) else al_vec_ref(blocks, st_id))
+        return (
+            (
+                (
+                    (
+                        (
+                            (
+                                True
+                                if al_equal(cv_op, "jump")
+                                else (
+                                    lambda st_as:
+                                        xa_air_ni_i32_rok_p(xa_air_v_op_arg1(nth(0, cv_as)), xa_air_v_op_arg1(nth(5, st_as)), valtbl, blocks)
+                                )(xa_air_inst_args(xa_air_blk_insts(st_blk)[0]))
+                            )
+                            if al_truthy(xa_air_ni_check_ptw_st(st_blk, bi_nm, f_info, f_term, valtbl, blocks))
+                            else None
+                        )
+                        if al_truthy(xa_air_ni_neg_step_p(ng2_blk, ci, ln, xa_air_blk_name(cv_blk), valtbl, blocks))
+                        else None
+                    )
+                    if al_truthy(xa_air_ni_blk_pure_p(cv_blk))
+                    else None
+                )
+                if (not (bi_nm is None))
+                else None
+            )
+            if (not (st_blk is None))
+            else None
+        )
+
+# Verify cold PTW fallback chain (`B_cold -> ptw_neg -> ...` OR direct `ptw_neg -> ...`) is strictly pure & matches `B_fast`.
 # local
 def xa_air_ni_ptw_cold_ok_p(c_blk, idx, ln, f_info, f_term, blocks, blkidx, valtbl):
     tm = xa_air_blk_term(c_blk)
@@ -3678,113 +3826,36 @@ def xa_air_ni_ptw_cold_ok_p(c_blk, idx, ln, f_info, f_term, blocks, blkidx, valt
             (not al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")))):
             return None
         else:
-            up = xa_air_ni_ult_pair(xa_air_v_op_arg1(nth(0, as_)), valtbl, blocks)
-            tr = nth(1, as_)
-            fr = nth(2, as_)
-            ci = (None if (up is None) else head(up))
-            i_ok = (
-                (
-                    (
-                        True
-                        if al_equal(ci, idx)
-                        else (
-                            lambda s1, s2:
-                                (al_bool((not (s1 is None))) and al_equal(s1, s2))
-                        )(xa_air_ni_sar3_src(ci, valtbl, blocks), xa_air_ni_sar3_src(idx, valtbl, blocks))
-                    )
-                    if al_equal(tail(up), ln)
-                    else None
-                )
-                if (not (up is None))
-                else None
-            )
-            cv_id = (
-                blkidx.get(xa_air_v_op_arg1(tr))
-                if (al_truthy(i_ok) and al_eq(xa_air_v_op_tag(tr), sym("blk-ref")))
-                else None
-            )
-            ng_id = (
-                blkidx.get(xa_air_v_op_arg1(fr))
-                if (al_truthy(i_ok) and al_eq(xa_air_v_op_tag(fr), sym("blk-ref")))
-                else None
-            )
-            if ((cv_id is None) or (ng_id is None)):
-                return None
-            else:
-                cv_blk = al_vec_ref(blocks, cv_id)
-                ng_blk = al_vec_ref(blocks, ng_id)
-                cv_ps = xa_air_blk_params(cv_blk)
-                bi_nm = (xa_air_v_dst_name(head(cv_ps)) if (pairp(cv_ps) and (tail(cv_ps) is None)) else None)
-                ng_tm = xa_air_blk_term(ng_blk)
-                ng_as = (None if (ng_tm is None) else xa_air_term_args(ng_tm))
-                ng2_id = (
-                    blkidx.get(xa_air_v_op_arg1(nth(1, ng_as)))
-                    if ((not (ng_tm is None)) and
-                        al_equal(str(xa_air_term_op(ng_tm)), "br") and
-                        pairp(ng_as) and
-                        pairp(tail(ng_as)) and
-                        al_eq(xa_air_v_op_tag(nth(0, ng_as)), sym("var")) and
-                        al_truthy(xa_air_ni_lt0_p(xa_air_v_op_arg1(nth(0, ng_as)), ci, valtbl, blocks)) and
-                        al_eq(xa_air_v_op_tag(nth(1, ng_as)), sym("blk-ref")))
-                    else None
-                )
-                cv_tm = xa_air_blk_term(cv_blk)
-                cv_op = ("" if (cv_tm is None) else str(xa_air_term_op(cv_tm)))
-                cv_as = (None if (cv_tm is None) else xa_air_term_args(cv_tm))
-                st_id = (blkidx.get(xa_air_v_op_arg1(nth(1, cv_as))) if (al_equal(cv_op, "br") and
-                    pairp(cv_as) and
-                    pairp(tail(cv_as)) and
-                    al_eq(xa_air_v_op_tag(nth(0, cv_as)), sym("var")) and
-                    al_eq(xa_air_v_op_tag(nth(1, cv_as)), sym("blk-ref")) and
-                    al_truthy(xa_air_ni_val_fits_p(nth(5, f_info), nth(1, f_info), valtbl, blocks))) else (blkidx.get(xa_air_v_op_arg1(nth(0, cv_as))) if (al_equal(cv_op, "jump") and
-                    pairp(cv_as) and
-                    al_eq(xa_air_v_op_tag(nth(0, cv_as)), sym("blk-ref"))) else None))
-                st_blk = (None if (st_id is None) else al_vec_ref(blocks, st_id))
-                st_ok = (
-                    (
-                        (
-                            (
-                                (
-                                    (
-                                        xa_air_ni_check_ptw_st(st_blk, bi_nm, f_info, f_term, valtbl, blocks)
-                                        if al_truthy(xa_air_ni_neg_step_p(al_vec_ref(blocks, ng2_id), ci, ln, xa_air_blk_name(cv_blk), valtbl, blocks))
-                                        else None
-                                    )
-                                    if al_truthy(xa_air_ni_blk_pure_p(cv_blk))
-                                    else None
-                                )
-                                if al_truthy(xa_air_ni_blk_pure_p(ng_blk))
-                                else None
-                            )
-                            if (not (ng2_id is None))
-                            else None
-                        )
-                        if (not (bi_nm is None))
-                        else None
-                    )
-                    if (not (st_blk is None))
-                    else None
-                )
+            cn = xa_air_v_op_arg1(nth(0, as_))
+            up = xa_air_ni_ult_pair(cn, valtbl, blocks)
+            if ((not (up is None)) and
+                al_equal(tail(up), ln) and
+                al_truthy(xa_air_ni_same_idx_p(head(up), idx, valtbl, blocks)) and
+                al_eq(xa_air_v_op_tag(nth(1, as_)), sym("blk-ref")) and
+                al_eq(xa_air_v_op_tag(nth(2, as_)), sym("blk-ref"))):
+                cv_id = blkidx.get(xa_air_v_op_arg1(nth(1, as_)))
+                ng_id = blkidx.get(xa_air_v_op_arg1(nth(2, as_)))
                 return (
                     (
-                        True
-                        if al_equal(cv_op, "jump")
-                        else (
-                            lambda st_as:
-                                xa_air_ni_i32_rok_p(xa_air_v_op_arg1(nth(0, cv_as)), xa_air_v_op_arg1(nth(5, st_as)), valtbl, blocks)
-                        )(xa_air_inst_args(xa_air_blk_insts(st_blk)[0]))
+                        xa_air_ni_ptw_neg_tail_ok_p(al_vec_ref(blocks, ng_id), head(up), ln, cv_id, f_info, f_term, blocks, blkidx, valtbl)
+                        if (not (ng_id is None))
+                        else None
                     )
-                    if al_truthy(st_ok)
+                    if (not (cv_id is None))
                     else None
                 )
+            elif al_truthy(xa_air_ni_lt0_p(cn, idx, valtbl, blocks)):
+                return xa_air_ni_ptw_neg_tail_ok_p(c_blk, idx, ln, None, f_info, f_term, blocks, blkidx, valtbl)
+            else:
+                return None
 
-# Rewrite index of `l.storex` at `si` in `blk` from `idx` to `jidx`.
+# Rewrite index (and canonical `disp`) of `l.storex` at `si` in `blk` to `jidx`.
 # local
-def xa_air_ni_rw_fast_blk(blk, si: int, jidx):
+def xa_air_ni_rw_fast_blk(blk, si: int, jidx, disp):
     insts = xa_air_blk_insts(blk)
     ins = al_vec_ref(insts, si)
     as_ = xa_air_inst_args(ins)
-    nas = [nth(0, as_), nth(1, as_), [sym("var"), jidx], nth(3, as_), nth(4, as_), nth(5, as_)]
+    nas = [nth(0, as_), nth(1, as_), [sym("var"), jidx], nth(3, as_), [sym("imm-i"), disp], nth(5, as_)]
     nins = xa_air_mk_inst(
         None,
         "l.storex",
@@ -3904,7 +3975,7 @@ def xa_air_ni_rpo(rpo, blocks, blkidx, pred_cnt, idom, valtbl, join_m, env_m, ed
                                                                                                 (
                                                                                                     (
                                                                                                         lambda nt:
-                                                                                                            map_put(map_put(edits, tid, xa_air_ni_rw_fast_blk(fblk, nth(0, finfo), jidx)), b, xa_air_mk_blk(
+                                                                                                            map_put(map_put(edits, tid, xa_air_ni_rw_fast_blk(fblk, nth(0, finfo), jidx, nth(4, finfo))), b, xa_air_mk_blk(
                                                                                                                 b,
                                                                                                                 xa_air_blk_name(blk),
                                                                                                                 xa_air_blk_params(blk),
@@ -3923,7 +3994,7 @@ def xa_air_ni_rpo(rpo, blocks, blkidx, pred_cnt, idom, valtbl, join_m, env_m, ed
                                                                                                     else edits
                                                                                                 )
                                                                                         )((
-                                                                                                xa_air_ni_fast_store(fblk, head(up))
+                                                                                                xa_air_ni_fast_store(fblk, head(up), valtbl, blocks)
                                                                                                 if ((not (fblk is None)) and (not (cblk is None)))
                                                                                                 else None
                                                                                             ))
@@ -3978,4 +4049,66 @@ def xa_air_opt_l_norm_idx_fn(fn):
                 return fn
             else:
                 return xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn_bi(fn, xa_air_opt_h_merge_blks(blocks, 0, nb, edits, None), blkidx))
+
+# Stamp `"fix"` onto any `val` param whose closed-world KD seed is a singleton tagged-fixnum constant `(w . w)` with `(w & 7) == 0`.
+# local
+def xa_air_opt_kd_stamp_fix_ps(ps, tup, acc, chg):
+    if ((ps is None) or (tup is None)):
+        return cons(reverse(acc), chg)
+    else:
+        p = head(ps)
+        iv = head(tup)
+        fs = xa_air_v_param_facts(p)
+        add_p = (
+            pairp(iv) and
+            (
+                al_equal(str(xa_air_v_param_type(p)), "val") and
+                (
+                    al_bool(al_num_eq(head(iv), tail(iv))) and
+                    (
+                        al_bool(al_num_eq(xa_air_opt_kb_and(head(iv), 7), 0)) and
+                        al_bool((not al_truthy(xa_air_v_has_fact_p(fs, "fix"))))
+                    )
+                )
+            )
+        )
+        np = ([xa_air_v_param_name(p), xa_air_v_param_type(p), cons("fix", fs)] if al_truthy(add_p) else p)
+        return xa_air_opt_kd_stamp_fix_ps(tail(ps), tail(tup), cons(np, acc), (chg if al_truthy(chg) else add_p))
+
+# Sync proven singleton-fixnum KD entry seeds onto `fn` and entry-block params when entry has no internal predecessors.
+def xa_air_opt_kd_stamp_fix_fn(fn, tup):
+    blks = xa_air_fn_blocks(fn)
+    nb = al_len(blks)
+    if (al_num_eq(nb, 0) or
+        al_truthy(xa_air_opt_h_inline_entry_has_pred_p(blks, 0, nb, xa_air_fn_blkidx(fn)))):
+        return fn
+    else:
+        b0 = blks[0]
+        fp = xa_air_opt_kd_stamp_fix_ps(xa_air_fn_params(fn), tup, None, None)
+        bp = xa_air_opt_kd_stamp_fix_ps(xa_air_blk_params(b0), tup, None, None)
+        if ((not al_truthy(tail(fp))) and (not al_truthy(tail(bp)))):
+            return fn
+        else:
+            nb0 = xa_air_mk_blk(
+                0,
+                xa_air_blk_name(b0),
+                head(bp),
+                xa_air_blk_insts(b0),
+                xa_air_blk_term(b0),
+                xa_air_blk_attrs(b0)
+            )
+            nblks = xa_air_opt_h_merge_blks(blks, 0, nb, map_put({}, 0, nb0), None)
+            fn1 = xa_air_mk_fn(
+                xa_air_fn_name(fn),
+                head(fp),
+                xa_air_fn_rets(fn),
+                xa_air_fn_effects(fn),
+                xa_air_fn_caps(fn),
+                nblks,
+                {},
+                None,
+                {},
+                xa_air_fn_attrs(fn)
+            )
+            return xa_air_opt_rebuild_fn(fn1, nblks)
 

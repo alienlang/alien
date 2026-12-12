@@ -173,12 +173,12 @@ object AcrCrdt {
         return msortStrAll(msortStrInit(xs, null))
     }
 
-    // Join a reversed list of string chunks into one string.
+    // Join a reversed list of string chunks into one string in O(N) total time via bytes-concat.
     private fun joinChunks(chunks: List<String>, acc: String): String {
-        if (chunks == null) {
-            return acc
+        if (acc.length == 0L) {
+            return bytesConcat(reverse(chunks))
         } else {
-            return joinChunks(chunks.second, chunks.first + acc)
+            return bytesConcat(reverse(Pair(acc, chunks)))
         }
     }
 

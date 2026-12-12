@@ -4072,7 +4072,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         const auto nconsts = [&]() -> AlVal {
           const auto nc1 = al_if(((!al_truthy(nonst_gpr)) && al_has(nconsts1, int64_t{4000})), [&]() { return xav_a64_consts_slot_inval(nconsts1, ins, st); }, [&]() { return nconsts1; });
           const auto xar_case_k = op;
-          if (al_equal(xar_case_k, al_sym("bl")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("stp-off")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("adr-lbl-add"))) {
+          if (al_equal(xar_case_k, al_sym("bl")) || al_equal(xar_case_k, al_sym("csel")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("stp-off")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("adr-lbl-add"))) {
             return xav_a64_step_consts_extra(op, ins, st, ctx, csa, nc1, idx);
           } else {
             return nc1;

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 219 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -563,6 +563,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
 [[nodiscard]] AlVal xa_air_opt_licm_st_sink_fns(auto fns, auto acc);
 [[nodiscard]] AlVal xa_air_pwf_ro_gfp_loop(auto m, auto rounds);
 [[nodiscard]] AlVal xa_air_ptw_mark_vp(auto vps, auto cv, auto used);
+[[nodiscard]] AlVal xa_air_opt_dp_all_be_id_p(auto bps, int64_t j, auto pn, auto tname, auto blocks);
 
 /// Wraps an integer modulo 2^61 into the signed 61-bit fixnum range [-2^60, 2^60-1].
 /// Used by AIR-H constant folding to preserve wrapping h.fx.* arithmetic semantics.
@@ -5287,6 +5288,72 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
     } else {
       return pl0;
     }
+  }
+}
+
+/// Propagate `ref:`/`lbv:` on single-pred params (`bps` = nil) or loop-invariant header params (`bps` = back-edge preds).
+[[nodiscard]] AlVal xa_air_opt_dp_bind_rel(auto params, auto ea, int64_t j, auto bps, auto tname, auto blocks, auto pm0, auto pm) {
+  if (al_is_null(params) || al_is_null(ea)) {
+    return pm;
+  } else {
+    const auto pn = xa_air_v_param_name(al_head(params));
+    const auto a = al_head(ea);
+    const auto ok = al_and(
+      al_equal(al_str(xa_air_v_param_type(al_head(params))), "val"),
+      [&]() -> AlVal {
+        return al_and(
+          al_eq(xa_air_v_op_tag(a), al_sym("var")),
+          [&]() -> AlVal {
+            return al_or(
+              al_is_null(bps),
+              [&]() -> AlVal {
+                return xa_air_opt_dp_all_be_id_p(bps, j, pn, tname, blocks);
+              }
+            );
+          }
+        );
+      }
+    );
+    const auto av = al_if(al_truthy(ok), [&]() { return xa_air_v_op_arg1(a); }, [&]() { return nullptr; });
+    const auto pm1 = al_if(al_is_null(av), [&]() { return pm; }, [&]() { return al_put(pm, al_cat("ref:", pn), xa_air_opt_dp_ref_get(av, pm0)); });
+    const auto lbv = al_if(al_is_null(av), [&]() { return nullptr; }, [&]() { return al_get(pm0, al_cat("lbv:", av)); });
+    const auto pm2 = al_if(al_is_null(lbv), [&]() { return pm1; }, [&]() { return al_put(pm1, al_cat("lbv:", pn), lbv); });
+    return xa_air_opt_dp_bind_rel(
+      al_tail(params),
+      al_tail(ea),
+      al_fx_add(j, int64_t{1}),
+      bps,
+      tname,
+      blocks,
+      pm0,
+      pm2
+    );
+  }
+}
+
+/// True when every back-edge pred in `bps` passes `(var pn)` unchanged at param index `j` of `tname`.
+// local
+[[nodiscard]] AlVal xa_air_opt_dp_all_be_id_p(auto bps, int64_t j, auto pn, auto tname, auto blocks) {
+  if (al_is_null(bps)) {
+    return true;
+  } else {
+    const auto ea = xa_air_opt_dp_pred_eargs(al_head(bps), tname, blocks);
+    return al_and(
+      al_is_pair(ea),
+      [&]() -> AlVal {
+        return al_and(
+          (j < xa_list_len(ea)),
+          [&]() -> AlVal {
+            return al_and(
+              al_equal(al_nth(j, ea), al_list(al_sym("var"), pn)),
+              [&]() -> AlVal {
+                return xa_air_opt_dp_all_be_id_p(al_tail(bps), j, pn, tname, blocks);
+              }
+            );
+          }
+        );
+      }
+    );
   }
 }
 

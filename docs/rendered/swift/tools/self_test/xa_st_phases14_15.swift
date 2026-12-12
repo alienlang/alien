@@ -320,6 +320,21 @@ func xatSecToolchainA5(_ cliBin: Any?) -> Any? {
                 ),
                 ("positive decimal")(),
                 "SecA5 --max-bytes huge"
+            ),
+            _fail(
+                cliBin("--file", "a.aln", "--workers", "2305843009213693954", "--json"),
+                ("invalid non-negative integer")(),
+                "SecA5 --workers fixnum overflow"
+            ),
+            _fail(
+                cliBin("--file", "a.aln", "--bench", "2305843009213693954", "--json"),
+                ("invalid non-negative integer")(),
+                "SecA5 --bench fixnum overflow"
+            ),
+            _fail(
+                cliBin("--file", "a.aln", "--gc-size", "99999999999999999999", "--json"),
+                ("invalid --gc-size")(),
+                "SecA5 --gc-size fixnum overflow"
             )
         )
     }

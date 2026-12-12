@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 219 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4018,6 +4018,55 @@ function xaAirPtwInferCallerPl(cs, cands, vps, pl0, sites, nnp) {
     } else {
       return pl0;
     }
+  }
+}
+
+/** Propagate `ref:`/`lbv:` on single-pred params (`bps` = nil) or loop-invariant header params (`bps` = back-edge preds). */
+/** @param {bigint} j */
+function xaAirOptDpBindRel(params, ea, j, bps, tname, blocks, pm0, pm) {
+  if (((params === null) || (ea === null))) {
+    return pm;
+  } else {
+    const pn = xaAirVParamName(head(params));
+    const a = head(ea);
+    const ok = (
+      al_equal(al_str(xaAirVParamType(head(params))), "val")
+        ? (
+          al_eq(xaAirVOpTag(a), sym("var"))
+            ? ((bps === null) ? true : xaAirOptDpAllBeIdP(bps, j, pn, tname, blocks))
+            : null
+        )
+        : null
+    );
+    const av = (al_truthy(ok) ? xaAirVOpArg1(a) : null);
+    const pm1 = ((av === null) ? pm : mapPut(pm, ("ref:" + pn), xaAirOptDpRefGet(av, pm0)));
+    const lbv = ((av === null) ? null : (pm0.get(("lbv:" + av)) ?? null));
+    const pm2 = ((lbv === null) ? pm1 : mapPut(pm1, ("lbv:" + pn), lbv));
+    return xaAirOptDpBindRel(tail(params), tail(ea), al_wrap((j + 1n)), bps, tname, blocks, pm0, pm2);
+  }
+}
+
+/** True when every back-edge pred in `bps` passes `(var pn)` unchanged at param index `j` of `tname`. */
+// local
+/** @param {bigint} j */
+function xaAirOptDpAllBeIdP(bps, j, pn, tname, blocks) {
+  if ((bps === null)) {
+    return true;
+  } else {
+    const ea = xaAirOptDpPredEargs(head(bps), tname, blocks);
+    return (
+      pairp(ea)
+        ? (
+          (j < xaListLen(ea))
+            ? (
+              al_equal(nth(j, ea), [sym("var"), pn])
+                ? xaAirOptDpAllBeIdP(tail(bps), j, pn, tname, blocks)
+                : null
+            )
+            : null
+        )
+        : null
+    );
   }
 }
 

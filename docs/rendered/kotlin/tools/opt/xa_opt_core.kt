@@ -578,14 +578,19 @@ fun xaoFormatMs(dtNs: Any?): Any? {
     return whole.toString() + "." + frac.toString()
 }
 
-// Accumulate an unsigned decimal integer from ASCII digit bytes, returning nil on invalid bytes.
+// Accumulate an unsigned decimal integer in signed 61-bit fixnum range, returning nil on invalid bytes or overflow.
 fun xaoParseUintLoop(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
         val c = s[i.toInt()]
         if (c >= 48L && c <= 57L) {
-            return xaoParseUintLoop(s, i + 1L, n, (acc * 10L) + (c - 48L))
+            val d = c - 48L
+            if (acc > 115292150460684697L || (acc == 115292150460684697L && d > 5L)) {
+                return null
+            } else {
+                return xaoParseUintLoop(s, i + 1L, n, (acc * 10L) + d)
+            }
         } else {
             return null
         }

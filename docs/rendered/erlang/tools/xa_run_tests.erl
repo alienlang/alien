@@ -1758,6 +1758,7 @@ xrt_compiler_modules() ->
         "src/xa_comp_o2.aln",
         "src/xa_comp_o2_rewrite.aln",
         "src/xa_comp_o2_fbip.aln",
+        "src/xa_air_opt_r2.aln",
         "src/xa_comp_o2_noalloc.aln",
         "src/xa_comp_caps.aln",
         "src/xa_comp_caps_check.aln",
@@ -4124,6 +4125,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
                 NeedCd,
                 "o2airmid",
                 xrt_aln_script(Repo, "tests/multi_target/o2_air_midlevel_opt_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "o2-air-rel-bce-uiv",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "o2airrelbce",
+                xrt_aln_script(Repo, "tests/multi_target/o2_air_rel_bce_uiv_test.aln", nil),
                 EnvS
             ])
         ),

@@ -4,9 +4,58 @@ package alien
 // Alien semantics helpers used below
 type AlSym string
 
+type AlPair struct {
+	Head any
+	Tail any
+}
+
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
+	default:
+		return alEq(a, b)
+	}
+}
 
 // Suite 20: Wave-T18 Pillar B reference-evaluator tests, split into focused groups below the function cap.
 // !caps: (!io !fs !net !exec !actors !jit !try)
@@ -273,11 +322,41 @@ func xaeTestT18bDynRt() any {
 									xaeMakeEnv(),
 								),
 								func() any {
-									return xaeAssertErrMsg(
-										"t18b-dyn-forged-rt-guard",
-										"(trait (Step s) (step ((x s)) -> i64))\n       (def use-d ((d (dyn Step))) -> i64 (step d))\n       (use-d (vec 'wrong 1 2))",
-										"Runtime type error",
-										xaeMakeEnv(),
+									return alAnd(
+										xaeAssertErrMsg(
+											"t18b-dyn-forged-rt-guard",
+											"(trait (Step s) (step ((x s)) -> i64))\n       (def use-d ((d (dyn Step))) -> i64 (step d))\n       (use-d (vec 'wrong 1 2))",
+											"Runtime type error",
+											xaeMakeEnv(),
+										),
+										func() any {
+											return alAnd(
+												xaeAssertErrMsg(
+													"t18b-dyn-unnom-fixnum-wrap-rej",
+													"(trait (Step s) (step ((x s)) -> i64))\n       (def run ((x any)) -> i64 (step x))\n       (run (vec (sym \"__struct_ dyn:|2305843009213693956:step\") 1 (lambda ((a any)) -> i64 99)))",
+													"does not implement trait step",
+													xaeMakeEnv(),
+												),
+												func() any {
+													return alAnd(
+														xaeAssertErrMsg(
+															"t18b-dyn-unnom-max-fixnum-add-overflow-rej",
+															"(trait (Step s) (step ((x s)) -> i64))\n       (def run ((x any)) -> i64 (step x))\n       (run (vec (sym \"__struct_ dyn:|1152921504606846975:step\") 1 (lambda ((a any)) -> i64 99)))",
+															"does not implement trait step",
+															xaeMakeEnv(),
+														),
+														func() any {
+															return ((xaeParseUintLoop("1152921504606846975", 0, 19, 0) == 1152921504606846975) &&
+																(xaeParseUintLoop("1152921504606846976", 0, 19, 0) == -1) &&
+																(xaeParseUintLoop("2305843009213693956", 0, 19, 0) == -1) &&
+																alEqual(xaeT18bDynUnnom("|2305843009213693956:step"), "|2305843009213693956:step") &&
+																alEqual(xaeT18bDynUnnom("|1152921504606846975:step"), "|1152921504606846975:step") &&
+																(!(alTruthy(xaeTypeOkP("vecn:2305843009213693954", []any{1, 2}, map[any]any{})))))
+														},
+													)
+												},
+											)
+										},
 									)
 								},
 							)

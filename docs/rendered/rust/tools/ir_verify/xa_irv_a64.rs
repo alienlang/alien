@@ -3701,7 +3701,7 @@ fn xav_a64_step_inst(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_l
                         nconsts1
                     };
                     let __xar_case_k = op;
-                    if __xar_case_k == sym("bl") || __xar_case_k == sym("cset") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldp-off") || __xar_case_k == sym("adr-lbl-add") {
+                    if __xar_case_k == sym("bl") || __xar_case_k == sym("csel") || __xar_case_k == sym("cset") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldp-off") || __xar_case_k == sym("adr-lbl-add") {
                         xav_a64_step_consts_extra(op, ins, st, ctx, csa, nc1, idx)
                     } else {
                         nc1

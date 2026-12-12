@@ -828,14 +828,19 @@ export function xacFormatMs(dtNs: bigint): string {
   return (al_str(whole) + "." + al_str(frac));
 }
 
-/** Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits. */
-export function xacParseUintLoop(s: string, i: bigint, n: bigint, acc: unknown): unknown {
+/** Tail-recursively parse unsigned base-10 ASCII digits in signed 61-bit fixnum range, returning nil on non-digits or overflow. */
+export function xacParseUintLoop(s: string, i: bigint, n: bigint, acc: bigint): unknown {
   if ((i >= n)) {
     return acc;
   } else {
     const c = al_at(s, i);
     if (((c >= 48n) && (c <= 57n))) {
-      return xacParseUintLoop(s, al_wrap((i + 1n)), n, ((acc * 10n) + al_wrap((c - 48n))));
+      const d = al_wrap((c - 48n));
+      if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
+        return null;
+      } else {
+        return xacParseUintLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
+      }
     } else {
       return null;
     }
@@ -1987,7 +1992,11 @@ export function xacTakeUint(flag: string, rest: XacStrList, opts: XacOpts, key: 
     const raw = head(rest);
     const val = xacParseUint(raw);
     if ((val === null)) {
-      return cons(null, ("invalid non-negative integer for " + flag + ": " + raw));
+      if ((al_equal(key, "max-bytes") || al_equal(key, "max-steps") || al_equal(key, "timeout-ms"))) {
+        return cons(null, (flag + " must be a positive decimal integer (in 61-bit range): " + raw));
+      } else {
+        return cons(null, ("invalid non-negative integer for " + flag + ": " + raw));
+      }
     } else {
       return xacParseArgsLoop(tail(rest), mapPut(opts, key, raw));
     }

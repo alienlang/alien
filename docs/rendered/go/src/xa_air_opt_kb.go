@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 264 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -173,6 +173,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Modulus 2^64 of AIR-L integer arithmetic.
@@ -5266,6 +5273,604 @@ func xaAirOptKbSpGuard(tst any, env any, thnB any, st any) any {
 		)
 	} else {
 		return st
+	}
+}
+
+// True when `op` is a 100% pure, non-memory, non-trapping AIR-L op safe to sink down the dominator tree.
+// local
+func xaAirCsPureOpP(op any) any {
+	n := alLen(op)
+	if (n < 4) {
+		return nil
+	} else {
+		c0 := alAt(op, 0)
+		c2 := alAt(op, 2)
+		if (c0 == 104) {
+			return alEqual(op, "h.const")
+		} else if (!((c0 == 108) && (alAt(op, 1) == 46))) {
+			return nil
+		} else if (c2 == 97) {
+			return (alEqual(op, "l.add") || alEqual(op, "l.and"))
+		} else if (c2 == 101) {
+			return alEqual(op, "l.eq")
+		} else if (c2 == 102) {
+			return alEqual(op, "l.fix.word")
+		} else if (c2 == 103) {
+			return (alEqual(op, "l.gt") || alEqual(op, "l.ge"))
+		} else if (c2 == 108) {
+			return (alEqual(op, "l.lt") || alEqual(op, "l.le"))
+		} else if (c2 == 110) {
+			return (alEqual(op, "l.ne") || alEqual(op, "l.neg") || alEqual(op, "l.not"))
+		} else if (c2 == 111) {
+			return alEqual(op, "l.or")
+		} else if (c2 == 115) {
+			return (alEqual(op, "l.shl") ||
+				alEqual(op, "l.sar") ||
+				alEqual(op, "l.shr") ||
+				alEqual(op, "l.sub") ||
+				alEqual(op, "l.sext"))
+		} else if (c2 == 116) {
+			return alEqual(op, "l.trunc")
+		} else if (c2 == 117) {
+			return (alEqual(op, "l.ult") || alEqual(op, "l.ule") || alEqual(op, "l.ugt") || alEqual(op, "l.uge"))
+		} else if (c2 == 118) {
+			return alEqual(op, "l.val.bits")
+		} else if (c2 == 120) {
+			return alEqual(op, "l.xor")
+		} else if (c2 == 122) {
+			return alEqual(op, "l.zext")
+		} else {
+			return nil
+		}
+	}
+}
+
+// Count `'var` operands in `ops`.
+// local
+func xaAirCsVarCnt(ops any, acc int64) any {
+	if (ops == nil) {
+		return acc
+	} else if alEq(xaAirVOpTag(alHead(ops)), alSym("var")) {
+		return xaAirCsVarCnt(alTail(ops), alWrap((acc + 1)))
+	} else {
+		return xaAirCsVarCnt(alTail(ops), acc)
+	}
+}
+
+// Update `ub-m` (`var -> (map blk-id -> count)`) adding `delta` (`+1` or `-1`) at block `b` for each `'var` in `ops`.
+// local
+func xaAirCsAddOps(ops any, b int64, delta int64, ubM any) any {
+	if (ops == nil) {
+		return ubM
+	} else {
+		op := alHead(ops)
+		tg := xaAirVOpTag(op)
+		if alEq(tg, alSym("var")) {
+			vn := xaAirVOpArg1(op)
+			bm0 := alGet(ubM, vn)
+			bm := func() any { if (bm0 == nil) { return map[any]any{} }; return bm0 }()
+			c0 := func() any {
+				v := alGet(bm, b)
+				if (v == nil) {
+					return 0
+				} else {
+					return v
+				}
+			}()
+			c1 := alWrap((c0 + delta))
+			bm1 := func() any { if (c1 <= 0) { return alDel(bm, b) }; return alPut(bm, b, c1) }()
+			return xaAirCsAddOps(alTail(ops), b, delta, alPut(ubM, vn, bm1))
+		} else if alEq(tg, alSym("blk-ref")) {
+			return xaAirCsAddOps(xaAppendFast(nth(2, op), alTail(ops)), b, delta, ubM)
+		} else if alEq(tg, alSym("sw-arm")) {
+			return xaAirCsAddOps(alCons(nth(2, op), alTail(ops)), b, delta, ubM)
+		} else {
+			return xaAirCsAddOps(alTail(ops), b, delta, ubM)
+		}
+	}
+}
+
+// Build initial `ub-m` across all blocks in `rpo`.
+// local
+func xaAirCsBuildUb(rpo any, blocks []any, ubM any) any {
+	if (rpo == nil) {
+		return ubM
+	} else {
+		b := alHead(rpo)
+		blk := alVecRef(blocks, b)
+		iv := xaAirBlkInsts(blk)
+		m1 := xaAirCsBuildUbIs(iv, 0, alLen(iv), b, ubM)
+		tm := xaAirBlkTerm(blk)
+		m2 := func() any { if (tm == nil) { return m1 }; return xaAirCsAddOps(xaAirTermArgs(tm), b, 1, m1) }()
+		return xaAirCsBuildUb(alTail(rpo), blocks, m2)
+	}
+}
+
+// Records per-block operand use counts from instruction vector `iv` into `ub-m`.
+// local
+func xaAirCsBuildUbIs(iv []any, i int64, n int64, b int64, ubM any) any {
+	if (i >= n) {
+		return ubM
+	} else {
+		return xaAirCsBuildUbIs(
+			iv,
+			alWrap((i + 1)),
+			n,
+			b,
+			xaAirCsAddOps(xaAirInstArgs(alVecRef(iv, i)), b, 1, ubM),
+		)
+	}
+}
+
+// Collect natural-loop back-edge sources grouped by header block ID `h -> (list u ...)`.
+// local
+func xaAirCsBackEdges(rpo any, blocks []any, blkidx any, idom any, acc any) any {
+	if (rpo == nil) {
+		return acc
+	} else {
+		u := alHead(rpo)
+		tm := xaAirBlkTerm(alVecRef(blocks, u))
+		acc1 := func() any { if (tm == nil) { return acc }; return xaAirCsBeOps(xaAirTermArgs(tm), u, blkidx, idom, acc) }()
+		return xaAirCsBackEdges(alTail(rpo), blocks, blkidx, idom, acc1)
+	}
+}
+
+// Collects retreating back-edges `b -> h` from terminator operands `ops` using dominator relation `idom`.
+// local
+func xaAirCsBeOps(ops any, u int64, blkidx any, idom any, acc any) any {
+	if (ops == nil) {
+		return acc
+	} else {
+		op := alHead(ops)
+		tg := xaAirVOpTag(op)
+		if alEq(tg, alSym("blk-ref")) {
+			h := alGet(blkidx, alStr(xaAirVOpArg1(op)))
+			return xaAirCsBeOps(
+				alTail(ops),
+				u,
+				blkidx,
+				idom,
+				func() any { if ((!(h == nil)) && alTruthy(xaAirVDomP(h, u, idom))) { return alPut(acc, h, alCons(u, alGet(acc, h))) }; return acc }(),
+			)
+		} else if alEq(tg, alSym("sw-arm")) {
+			return xaAirCsBeOps(alCons(nth(2, op), alTail(ops)), u, blkidx, idom, acc)
+		} else {
+			return xaAirCsBeOps(alTail(ops), u, blkidx, idom, acc)
+		}
+	}
+}
+
+// Compute exact natural-loop nesting depth per block ID from header -> back-edge-srcs map `be-m`.
+// local
+func xaAirCsLoopDepths(hdrs any, beM any, predsM any, dm any) any {
+	if (hdrs == nil) {
+		return dm
+	} else {
+		h := alHead(hdrs)
+		body := xaAirCsLoopBfs(alGet(beM, h), h, predsM, alPut(map[any]any{}, h, true))
+		return xaAirCsLoopDepths(alTail(hdrs), beM, predsM, xaAirCsIncDepth(mapKeys(body), dm))
+	}
+}
+
+// Computes the natural-loop block set of header `h` by reverse BFS from its back-edge sources.
+// local
+func xaAirCsLoopBfs(wl any, h int64, predsM any, seen any) any {
+	if (wl == nil) {
+		return seen
+	} else {
+		x := alHead(wl)
+		if alHas(seen, x) {
+			return xaAirCsLoopBfs(alTail(wl), h, predsM, seen)
+		} else {
+			return xaAirCsLoopBfs(xaAppendFast(alGet(predsM, x), alTail(wl)), h, predsM, alPut(seen, x, true))
+		}
+	}
+}
+
+// Increments loop nesting depth in `dm` for every block in one natural loop body.
+// local
+func xaAirCsIncDepth(ks any, dm any) any {
+	if (ks == nil) {
+		return dm
+	} else {
+		k := alHead(ks)
+		return xaAirCsIncDepth(
+			alTail(ks),
+			alPut(dm, k, alWrap((func() any {
+				v := alGet(dm, k)
+				if (v == nil) {
+					return 0
+				} else {
+					return v
+				}
+			}() + 1))),
+		)
+	}
+}
+
+// Dominator-tree LCA of block IDs `a` and `b` using `idom` and `rpo-pos`.
+// local
+func xaAirCsLca2(a int64, b int64, idom any, rpoPos any) any {
+	if (a == b) {
+		return a
+	} else if (alGet(rpoPos, a) > alGet(rpoPos, b)) {
+		return xaAirCsLca2(alGet(idom, a), b, idom, rpoPos)
+	} else {
+		return xaAirCsLca2(a, alGet(idom, b), idom, rpoPos)
+	}
+}
+
+// Computes the dominator-tree LCA of a non-empty list of user block ids.
+// local
+func xaAirCsLcaList(bs any, cur any, idom any, rpoPos any) any {
+	if (bs == nil) {
+		return cur
+	} else {
+		return xaAirCsLcaList(alTail(bs), xaAirCsLca2(cur, alHead(bs), idom, rpoPos), idom, rpoPos)
+	}
+}
+
+// Sink pure instructions in reverse-RPO + reverse-inst order down to their dominator-tree LCA target `T`.
+// True when `iv` contains a `call.rt` to `rt_fbip_*_vec_set` (never sink into PTW vector-set fallback blocks before PTW runs!).
+// local
+func xaAirCsHasFbipP(iv []any, i int64, n int64) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(iv, i)
+		op := xaAirOptLicmOpstr(xaAirInstOp(ins))
+		as := xaAirInstArgs(ins)
+		if (alEqual(op, "call.rt") &&
+			pairp(as) &&
+			alEq(xaAirVOpTag(alHead(as)), alSym("imm-sym")) &&
+			alTruthy(func() any {
+				rn := alStr(xaAirVOpArg1(alHead(as)))
+				return (alEqual(rn, "rt_fbip_i32_vec_set") ||
+					alEqual(rn, "rt_fbip_i64_vec_set") ||
+					alEqual(rn, "rt_fbip_u8_vec_set") ||
+					alEqual(rn, "rt_fbip_f64_vec_set") ||
+					alEqual(rn, "rt_fbip_f32_vec_set") ||
+					alEqual(rn, "rt_fbip_vec_set"))
+			}())) {
+			return true
+		} else {
+			return xaAirCsHasFbipP(iv, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// True when `attrs` contains only ordinary fixnum/tag0 annotations (excludes CT/secret or special attributes).
+// local
+func xaAirCsAttrsOkP(attrs any) any {
+	if (attrs == nil) {
+		return true
+	} else if (pairp(alHead(attrs)) &&
+		alTruthy(func() any {
+			k := alStr(alHead(alHead(attrs)))
+			return (alEqual(k, "k0") || alEqual(k, "k1") || alEqual(k, "tag0"))
+		}())) {
+		return xaAirCsAttrsOkP(alTail(attrs))
+	} else {
+		return nil
+	}
+}
+
+// True when any block in `blocks[b..nb)` contains `h.arena.exit` (prevents sinking any load across an arena exit).
+// local
+func xaAirCsHasAexitP(blocks []any, b int64, nb int64) any {
+	if (b >= nb) {
+		return nil
+	} else {
+		iv := xaAirBlkInsts(alVecRef(blocks, b))
+		if alTruthy(xaAirCsBlkAexitP(iv, 0, alLen(iv))) {
+			return true
+		} else {
+			return xaAirCsHasAexitP(blocks, alWrap((b + 1)), nb)
+		}
+	}
+}
+
+// Scans one block's instructions for `h.arena.exit`.
+// local
+func xaAirCsBlkAexitP(iv []any, i int64, n int64) any {
+	if (i >= n) {
+		return nil
+	} else if alEqual(xaAirOptLicmOpstr(xaAirInstOp(alVecRef(iv, i))), "h.arena.exit") {
+		return true
+	} else {
+		return xaAirCsBlkAexitP(iv, alWrap((i + 1)), n)
+	}
+}
+
+// Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA.
+// local
+func xaAirCsRrpo(rrpo any, blocks []any, valtbl any, nomv any, hasAexit any, idom any, rpoPos any, dm any, frefs any, ubM any, sunkM any, keepM any, chg any) any {
+	if (rrpo == nil) {
+		return []any{sunkM, keepM, chg}
+	} else {
+		b := alHead(rrpo)
+		blk := alVecRef(blocks, b)
+		iv := xaAirBlkInsts(blk)
+		db := func() any {
+			v := alGet(dm, b)
+			if (v == nil) {
+				return 0
+			} else {
+				return v
+			}
+		}()
+		r := xaAirCsScanBlk(
+			iv,
+			alWrap((alLen(iv) - 1)),
+			b,
+			db,
+			blocks,
+			valtbl,
+			nomv,
+			hasAexit,
+			idom,
+			rpoPos,
+			dm,
+			frefs,
+			ubM,
+			sunkM,
+			nil,
+			nil,
+		)
+		return xaAirCsRrpo(
+			alTail(rrpo),
+			blocks,
+			valtbl,
+			nomv,
+			hasAexit,
+			idom,
+			rpoPos,
+			dm,
+			frefs,
+			nth(0, r),
+			nth(1, r),
+			func() any { if alTruthy(nth(3, r)) { return alPut(keepM, b, nth(2, r)) }; return keepM }(),
+			alOr(chg, func() any { return nth(3, r) }),
+		)
+	}
+}
+
+// Scans block `b` backward and sinks pure single-result instructions into dominated colder/lower-depth blocks.
+// local
+func xaAirCsScanBlk(iv []any, i int64, b int64, db int64, blocks []any, valtbl any, nomv any, hasAexit any, idom any, rpoPos any, dm any, frefs any, ubM any, sunkM any, kept any, bchg any) any {
+	if (i < 0) {
+		return []any{ubM, sunkM, kept, bchg}
+	} else {
+		ins := alVecRef(iv, i)
+		dsts := xaAirInstDsts(ins)
+		op := xaAirOptLicmOpstr(xaAirInstOp(ins))
+		as := xaAirInstArgs(ins)
+		immStrLen := alAnd(
+			(!alTruthy(hasAexit)),
+			func() any {
+				return alAnd(
+					alEqual(op, "l.load"),
+					func() any {
+						return alAnd(
+							(xaListLen(as) == 3),
+							func() any {
+								return alAnd(
+									alEqual(nth(2, as), []any{alSym("imm-i"), 6}),
+									func() any {
+										return xaAirOptLicmVecLenArgsP(as, valtbl)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		one := alAnd(
+			pairp(dsts),
+			func() any {
+				return alAnd(
+					(alTail(dsts) == nil),
+					func() any {
+						return alAnd(
+							(xaAirInstFacts(ins) == nil),
+							func() any {
+								return alAnd(
+									xaAirCsAttrsOkP(xaAirInstAttrs(ins)),
+									func() any {
+										return alOr(xaAirCsPureOpP(op), func() any { return immStrLen })
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		d0 := func() any { if alTruthy(one) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		dty := func() any { if alTruthy(one) { return alStr(xaAirVDstType(alHead(dsts))) }; return "" }()
+		bm := func() any { if (alTruthy(one) && (!(alHas(frefs, d0)))) { return alGet(ubM, d0) }; return nil }()
+		uks := func() any { if ((!(bm == nil)) && (alLen(bm) > 0)) { return mapKeys(bm) }; return nil }()
+		tgt := func() any { if pairp(uks) { return xaAirCsLcaList(alTail(uks), alHead(uks), idom, rpoPos) }; return nil }()
+		dt := func() any {
+			if (tgt == nil) {
+				return 9999
+			} else {
+				v := alGet(dm, tgt)
+				if (v == nil) {
+					return 0
+				} else {
+					return v
+				}
+			}
+		}()
+		tblk := func() any { if (tgt == nil) { return nil }; return alVecRef(blocks, tgt) }()
+		tattrs := func() any { if (tblk == nil) { return nil }; return xaAirBlkAttrs(tblk) }()
+		ok := alAnd(
+			(!(tgt == nil)),
+			func() any {
+				return alAnd(
+					(!(tgt == b)),
+					func() any {
+						return alAnd(
+							(dt <= db),
+							func() any {
+								return alAnd(
+									xaAirVDomP(b, tgt, idom),
+									func() any {
+										return alAnd(
+											alOr(nomv, func() any { return ((dt < db) || (!(alEqual(dty, "val")))) }),
+											func() any {
+												return alAnd(
+													(!(alTruthy(xaAirVHasAttrP(tattrs, "handler")))),
+													func() any {
+														return alAnd(
+															(!(alTruthy(xaAirCsHasFbipP(xaAirBlkInsts(tblk), 0, alLen(xaAirBlkInsts(tblk)))))),
+															func() any {
+																return alOr(
+																	(dt < db),
+																	func() any {
+																		return alOr(xaAirVHasAttrP(tattrs, "cold"), func() any { return xaAirVHasAttrP(tattrs, "pwf-cold") })
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		if alTruthy(ok) {
+			ub1 := xaAirCsAddOps(as, tgt, 1, xaAirCsAddOps(as, b, -1, ubM))
+			sm1 := alPut(sunkM, tgt, alCons(ins, alGet(sunkM, tgt)))
+			return xaAirCsScanBlk(
+				iv,
+				alWrap((i - 1)),
+				b,
+				db,
+				blocks,
+				valtbl,
+				nomv,
+				hasAexit,
+				idom,
+				rpoPos,
+				dm,
+				frefs,
+				ub1,
+				sm1,
+				kept,
+				true,
+			)
+		} else {
+			return xaAirCsScanBlk(
+				iv,
+				alWrap((i - 1)),
+				b,
+				db,
+				blocks,
+				valtbl,
+				nomv,
+				hasAexit,
+				idom,
+				rpoPos,
+				dm,
+				frefs,
+				ubM,
+				sunkM,
+				alCons(ins, kept),
+				bchg,
+			)
+		}
+	}
+}
+
+// Rebuilds the block vector by removing sunk instructions from source blocks and prepending them at targets.
+// local
+func xaAirCsRebuildBlks(blocks []any, b int64, nb int64, sunkM any, keepM any, acc any) any {
+	if (b >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		blk := alVecRef(blocks, b)
+		sk := alGet(sunkM, b)
+		hasK := alHas(keepM, b)
+		return xaAirCsRebuildBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			sunkM,
+			keepM,
+			alCons(func() any {
+				if ((sk == nil) && (!alTruthy(hasK))) {
+					return blk
+				} else {
+					body := func() any { if alTruthy(hasK) { return alGet(keepM, b) }; return reverse(xaAirOptGvnPrefix(xaAirBlkInsts(blk), 0, alLen(xaAirBlkInsts(blk)), nil)) }()
+					nins := xaAirListToVec(func() any { if (sk == nil) { return body }; return xaAppendFast(sk, body) }())
+					return xaAirMkBlk(
+						b,
+						xaAirBlkName(blk),
+						xaAirBlkParams(blk),
+						nins,
+						xaAirBlkTerm(blk),
+						xaAirBlkAttrs(blk),
+					)
+				}
+			}(), acc),
+		)
+	}
+}
+
+// `-O2` general pure cold/exit code sinking pass: sinks pure non-memory ops to dominator-tree LCA (`depth[T] <= depth[B]`).
+func xaAirOptLColdSinkFn(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := func() any { if vecp(blocks) { return alLen(blocks) }; return 0 }()
+	if ((nb <= 2) ||
+		(!alTruthy(xaAirOptLoopEnabledP(fn))) ||
+		alTruthy(xaAirOptHasHandlerP(blocks, 0, nb))) {
+		return fn
+	} else {
+		blkidx := xaAirFnBlkidx(fn)
+		pri := xaAirOptBlksPri(blocks, blkidx)
+		predsM := nth(0, pri)
+		rpo := nth(1, pri)
+		idom := nth(2, pri)
+		if alTruthy(xaAirOptRpoHasHcaseP(rpo, blocks)) {
+			return fn
+		} else {
+			rpoPos := xaAirOptBuildRpoNum(rpo, 0, map[any]any{})
+			beM := xaAirCsBackEdges(rpo, blocks, blkidx, idom, map[any]any{})
+			dm := xaAirCsLoopDepths(mapKeys(beM), beM, predsM, map[any]any{})
+			frefs := xaAirUivFactRefs(fn, blocks, 0, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), map[any]any{}))
+			ubM := xaAirCsBuildUb(rpo, blocks, map[any]any{})
+			nomv := xaAirVHasAttrP(xaAirFnAttrs(fn), "sv-nomv")
+			hasAexit := xaAirCsHasAexitP(blocks, 0, nb)
+			r := xaAirCsRrpo(
+				reverse(rpo),
+				blocks,
+				xaAirFnValtbl(fn),
+				nomv,
+				hasAexit,
+				idom,
+				rpoPos,
+				dm,
+				frefs,
+				ubM,
+				map[any]any{},
+				map[any]any{},
+				nil,
+			)
+			if (!(alTruthy(nth(2, r)))) {
+				return fn
+			} else {
+				return xaAirOptRebuildFnBi(fn, xaAirCsRebuildBlks(blocks, 0, nb, nth(0, r), nth(1, r), nil), blkidx)
+			}
+		}
 	}
 }
 

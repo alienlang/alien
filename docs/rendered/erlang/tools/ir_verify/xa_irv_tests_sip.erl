@@ -9673,6 +9673,171 @@ xav_a64_neg_r536_cases(LtmSink) ->
                 ]
             ],
             "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
+        ],
+        [
+            "a64-neg-r581-disc-clobber-no-copy",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_r581nc",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_r581nc"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['str-x', 31, 28, 224],
+                            [bl, "xfn_r581ng"],
+                            ['ldp-off', 17, 16, 28, 27],
+                            ['cmp-r', 16, 29],
+                            [movz, 16, 7, 0],
+                            ['ccmp-i', 17, 1, 4, "eq"],
+                            [csel, 1, 1, 16, "gt"],
+                            ['mov-rr', 0, 1],
+                            [movz, 16, 12096, 0],
+                            [movk, 16, 341, 1],
+                            ['cmp-r', 2, 16],
+                            [bcond, "ne", ".Lskip"],
+                            [bl, "xfn_jws"],
+                            [lbl, ".Lskip"],
+                            [movz, 0, 7, 0],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "xfn_r581ng",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_r581ng"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            [cbz, 0, ".Lok"],
+                            [movz, 0, 12104, 0],
+                            [movk, 0, 341, 1],
+                            ['adr-lbl-add', 1, "xstr_7", 2],
+                            [b, ".Ltm"],
+                            [lbl, ".Lok"],
+                            [movz, 0, 12096, 0],
+                            [movk, 0, 341, 1],
+                            [movz, 1, 7, 0],
+                            [lbl, ".Ltm"],
+                            [movz, 16, 2, 0],
+                            ['str-x', 16, 28, 216],
+                            ['ldr-x', 16, 29, 0],
+                            ['str-x', 16, 28, 224],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    ["xfn_jws", 0, 32, true, LtmSink]
+                ]
+            ],
+            "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
+        ],
+        [
+            "a64-neg-r581-paired-csel-diff-cc",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_r581dc",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_r581dc"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['stur-x', 21, 29, -16],
+                            ['adr-lbl-add', 2, "xstr_7", 2],
+                            ['cmp-i', 0, 8],
+                            [movz, 3, 12096, 0],
+                            [movk, 3, 341, 1],
+                            [movz, 4, 12104, 0],
+                            [movk, 4, 341, 1],
+                            [csel, 3, 3, 4, "ne"],
+                            [csel, 21, 0, 2, "eq"],
+                            [movz, 16, 12096, 0],
+                            [movk, 16, 341, 1],
+                            ['cmp-r', 3, 16],
+                            [bcond, "ne", ".Lskip"],
+                            ['mov-rr', 0, 21],
+                            [bl, "xfn_jws"],
+                            [lbl, ".Lskip"],
+                            [movz, 0, 7, 0],
+                            ['ldur-x', 21, 29, -16],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    ["xfn_jws", 0, 32, true, LtmSink]
+                ]
+            ],
+            "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
+        ],
+        [
+            "a64-neg-r581-paired-csel-same-k",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_r581sk",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_r581sk"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['stur-x', 21, 29, -16],
+                            ['adr-lbl-add', 2, "xstr_7", 2],
+                            ['cmp-i', 0, 8],
+                            [movz, 3, 12104, 0],
+                            [movk, 3, 341, 1],
+                            [movz, 4, 12104, 0],
+                            [movk, 4, 341, 1],
+                            [csel, 3, 3, 4, "ne"],
+                            [csel, 21, 0, 2, "ne"],
+                            [movz, 16, 12096, 0],
+                            [movk, 16, 341, 1],
+                            ['cmp-r', 3, 16],
+                            [bcond, "ne", ".Lskip"],
+                            ['mov-rr', 0, 21],
+                            [bl, "xfn_jws"],
+                            [lbl, ".Lskip"],
+                            [movz, 0, 7, 0],
+                            ['ldur-x', 21, 29, -16],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    ["xfn_jws", 0, 32, true, LtmSink]
+                ]
+            ],
+            "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
         ]
     ].
 
@@ -9978,6 +10143,188 @@ xav_a64_r191h_pos_cases() ->
                         32,
                         true,
                         [[lbl, "xfn_jp2s"], [movz, 5, 7, 0], ['stur-x', 5, 0, 3], [movz, 0, 7, 0], [ret]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "a64-pos-r581-disc-movrr-dreg-diamond",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_r581pc",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_r581pc"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            [cbz, 0, ".Lalt"],
+                            ['str-x', 31, 28, 224],
+                            [bl, "xfn_r581pg"],
+                            ['ldp-off', 17, 16, 28, 27],
+                            ['cmp-r', 16, 29],
+                            [movz, 16, 7, 0],
+                            ['ccmp-i', 17, 1, 4, "eq"],
+                            [csel, 1, 1, 16, "gt"],
+                            ['mov-rr', 2, 0],
+                            ['mov-rr', 0, 1],
+                            [b, ".Lj"],
+                            [lbl, ".Lalt"],
+                            [movz, 2, 12096, 0],
+                            [movk, 2, 341, 1],
+                            [movz, 0, 7, 0],
+                            [lbl, ".Lj"],
+                            [movz, 16, 12096, 0],
+                            [movk, 16, 341, 1],
+                            ['cmp-r', 2, 16],
+                            [bcond, "ne", ".Lskip"],
+                            [bl, "xfn_r581ps"],
+                            [lbl, ".Lskip"],
+                            [movz, 0, 7, 0],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "xfn_r581pg",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_r581pg"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            [cbz, 0, ".Lok"],
+                            [movz, 0, 12104, 0],
+                            [movk, 0, 341, 1],
+                            ['adr-lbl-add', 1, "xstr_7", 2],
+                            [b, ".Ltm"],
+                            [lbl, ".Lok"],
+                            [movz, 0, 12096, 0],
+                            [movk, 0, 341, 1],
+                            [movz, 1, 7, 0],
+                            [lbl, ".Ltm"],
+                            [movz, 16, 2, 0],
+                            ['str-x', 16, 28, 216],
+                            ['ldr-x', 16, 29, 0],
+                            ['str-x', 16, 28, 224],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "xfn_r581ps",
+                        0,
+                        32,
+                        true,
+                        [[lbl, "xfn_r581ps"], [movz, 5, 7, 0], ['stur-x', 5, 0, 3], [movz, 0, 7, 0], [ret]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "a64-pos-r581-paired-csel-disc",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_r581qc",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_r581qc"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['str-x', 31, 28, 224],
+                            [bl, "xfn_r581qg"],
+                            ['ldp-off', 17, 16, 28, 27],
+                            ['cmp-r', 16, 29],
+                            [movz, 16, 7, 0],
+                            ['ccmp-i', 17, 1, 4, "eq"],
+                            [csel, 1, 1, 16, "gt"],
+                            [movz, 16, 12096, 0],
+                            [movk, 16, 341, 1],
+                            ['cmp-r', 0, 16],
+                            [bcond, "ne", ".Lskip"],
+                            ['mov-rr', 0, 1],
+                            [bl, "xfn_r581qs"],
+                            [lbl, ".Lskip"],
+                            [movz, 0, 7, 0],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "xfn_r581qg",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_r581qg"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 32],
+                            ['stur-x', 19, 29, -16],
+                            ['adr-lbl-add', 3, "xstr_7", 2],
+                            [cbnz, 2, ".Lerr"],
+                            [movz, 4, 12096, 0],
+                            [movk, 4, 341, 1],
+                            [movz, 5, 12104, 0],
+                            [movk, 5, 341, 1],
+                            ['cmp-i', 0, 8],
+                            [csel, 4, 4, 5, "ls"],
+                            [csel, 19, 1, 3, "ls"],
+                            ['mov-rr', 1, 4],
+                            [b, ".Lj"],
+                            [lbl, ".Lerr"],
+                            [movz, 1, 12104, 0],
+                            [movk, 1, 341, 1],
+                            ['mov-rr', 19, 3],
+                            [lbl, ".Lj"],
+                            [movz, 16, 12096, 0],
+                            [movk, 16, 341, 1],
+                            ['cmp-r', 1, 16],
+                            [bcond, "eq", ".Lok"],
+                            [movz, 0, 12104, 0],
+                            [movk, 0, 341, 1],
+                            ['mov-rr', 1, 19],
+                            [b, ".Ltm"],
+                            [lbl, ".Lok"],
+                            [movz, 0, 12096, 0],
+                            [movk, 0, 341, 1],
+                            ['mov-rr', 1, 19],
+                            [lbl, ".Ltm"],
+                            [movz, 16, 2, 0],
+                            ['str-x', 16, 28, 216],
+                            ['ldr-x', 16, 29, 0],
+                            ['str-x', 16, 28, 224],
+                            ['ldur-x', 19, 29, -16],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "xfn_r581qs",
+                        0,
+                        32,
+                        true,
+                        [[lbl, "xfn_r581qs"], [movz, 5, 7, 0], ['stur-x', 5, 0, 3], [movz, 0, 7, 0], [ret]]
                     ]
                 ]
             ]

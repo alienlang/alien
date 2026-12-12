@@ -331,9 +331,11 @@ func xavDefaultCfg() XaiCfgMap {
 	return m_25
 }
 
-// Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
+// Parse a strictly positive decimal integer string for --jobs (capped at 16 to avoid 61-bit wraparound), returning nil on non-digits or overflow.
 func xavParsePosIntLoop(s string, i int64, n int64, acc int64) any {
-	if (i >= n) {
+	if (acc > 16) {
+		return nil
+	} else if (i >= n) {
 		return acc
 	} else {
 		c := alAt(s, i)

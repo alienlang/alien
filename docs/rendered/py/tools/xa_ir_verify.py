@@ -171,9 +171,11 @@ def xav_default_cfg() -> XaiCfgMap:
     m_25 = map_put(m_24, "leaves", None)
     return m_25
 
-# Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
+# Parse a strictly positive decimal integer string for --jobs (capped at 16 to avoid 61-bit wraparound), returning nil on non-digits or overflow.
 def xav_parse_pos_int_loop(s: str, i: int, n: int, acc: int):
-    if (i >= n):
+    if (acc > 16):
+        return None
+    elif (i >= n):
         return acc
     else:
         c = al_at(s, i)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 271 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 282 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1767,12 +1767,13 @@ def xa_air_pwf_any_elim_p(decs):
 def xa_air_opt_pwf_fn_ro(fn, ro_fns):
     blocks = xa_air_fn_blocks(fn)
     nb = (al_len(blocks) if vecp(blocks) else 0)
-    if ((nb < 4) or (not al_truthy(xa_air_pwf_any_probe_p(blocks, 0, nb)))):
-        return fn
-    elif (not al_truthy(xa_air_pwf_entry_loop_p(blocks, 0, nb, xa_air_blk_name(blocks[0])))):
-        return xa_air_pwf_run(fn, blocks, nb, ro_fns)
-    else:
-        fn1 = xa_air_opt_rebuild_fn(
+    res = (fn if ((nb < 4) or (not al_truthy(xa_air_pwf_any_probe_p(blocks, 0, nb)))) else (xa_air_pwf_run(fn, blocks, nb, ro_fns) if (not al_truthy(xa_air_pwf_entry_loop_p(blocks, 0, nb, xa_air_blk_name(blocks[0])))) else (
+        lambda fn1:
+            (
+                lambda b1:
+                    (lambda fn2: (fn if al_eq(fn2, fn1) else fn2))(xa_air_pwf_run(fn1, b1, al_len(b1), ro_fns))
+            )(xa_air_fn_blocks(fn1))
+    )(xa_air_opt_rebuild_fn(
             fn,
             xa_air_list_to_vec(
                 xa_air_opt_licm_entry_pre(
@@ -1782,13 +1783,12 @@ def xa_air_opt_pwf_fn_ro(fn, ro_fns):
                     xa_air_fn_valtbl(fn)
                 )
             )
-        )
-        b1 = xa_air_fn_blocks(fn1)
-        fn2 = xa_air_pwf_run(fn1, b1, al_len(b1), ro_fns)
-        if al_eq(fn2, fn1):
-            return fn
-        else:
-            return fn2
+        ))))
+    nm = str(xa_air_fn_name(res))
+    if (al_truthy(xa_air_opt_loop_enabled_p(res)) and al_equal(nm, xa_air_opt_kd_base_nm(nm))):
+        return xa_air_opt_l_shl_factor_fn(res)
+    else:
+        return res
 
 def xa_air_opt_pwf_fn(fn):
     return xa_air_opt_pwf_fn_ro(fn, None)
@@ -4146,103 +4146,60 @@ def xa_air_opt_kd_apply_mod_fns(fns, kd_ctx, acc):
     else:
         return xa_air_opt_kd_apply_mod_fns(tail(fns), kd_ctx, cons(xa_air_opt_kd_apply_one(head(fns), kd_ctx), acc))
 
-# Collect `(esc-m . seed-m)` for closed-world `mod-local` functions once across a module's functions + data.
+# Collect `(esc-m . seed-m)` for closed-world `mod-local` functions once across a module's functions + data,
+# attaching AIR-H relational `(prng . lsub)` IPA seeds under `'__hrel_ipa__` in `esc-m` when `fns` are AIR-H.
 def xa_air_opt_kd_collect_seeds(fns, data):
-    return xa_air_opt_kd_scan_fns(fns, xa_air_opt_kd_scan_data_stk(data, {}), {})
-
-# Stamp `"fix"` onto any `val` param whose closed-world KD seed is a singleton tagged-fixnum constant `(w . w)` with `(w & 7) == 0`.
-# local
-def xa_air_opt_kd_stamp_fix_ps(ps, tup, acc, chg):
-    if ((ps is None) or (tup is None)):
-        return cons(reverse(acc), chg)
+    sr = xa_air_opt_kd_scan_fns(fns, xa_air_opt_kd_scan_data_stk(data, {}), {})
+    hr = xa_air_ipa_hrel_mod(fns, data)
+    if (hr is None):
+        return sr
     else:
-        p = head(ps)
-        iv = head(tup)
-        fs = xa_air_v_param_facts(p)
-        add_p = (
-            pairp(iv) and
-            (
-                al_equal(str(xa_air_v_param_type(p)), "val") and
-                (
-                    al_bool(al_num_eq(head(iv), tail(iv))) and
-                    (
-                        al_bool(al_num_eq(xa_air_opt_kb_and(head(iv), 7), 0)) and
-                        al_bool((not al_truthy(xa_air_v_has_fact_p(fs, "fix"))))
-                    )
-                )
-            )
-        )
-        np = ([xa_air_v_param_name(p), xa_air_v_param_type(p), cons("fix", fs)] if al_truthy(add_p) else p)
-        return xa_air_opt_kd_stamp_fix_ps(tail(ps), tail(tup), cons(np, acc), (chg if al_truthy(chg) else add_p))
+        return cons(map_put(head(sr), sym("__hrel_ipa__"), hr), tail(sr))
 
-# Sync proven singleton-fixnum KD entry seeds onto `fn` and entry-block params when entry has no internal predecessors.
+# Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key.
 # local
-def xa_air_opt_kd_stamp_fix_fn(fn, tup):
-    blks = xa_air_fn_blocks(fn)
-    nb = al_len(blks)
-    if (al_num_eq(nb, 0) or
-        al_truthy(xa_air_opt_h_inline_entry_has_pred_p(blks, 0, nb, xa_air_fn_blkidx(fn)))):
-        return fn
+def xa_air_opt_kd_base_nm(nm):
+    n = al_len(nm)
+    if ((n > 5) and al_truthy(string_eq_at(nm, al_wrap((n - 5)), "__pwf"))):
+        return al_sub(nm, 0, al_wrap((n - 5)))
     else:
-        b0 = blks[0]
-        fp = xa_air_opt_kd_stamp_fix_ps(xa_air_fn_params(fn), tup, None, None)
-        bp = xa_air_opt_kd_stamp_fix_ps(xa_air_blk_params(b0), tup, None, None)
-        if ((not al_truthy(tail(fp))) and (not al_truthy(tail(bp)))):
-            return fn
-        else:
-            nb0 = xa_air_mk_blk(
-                0,
-                xa_air_blk_name(b0),
-                head(bp),
-                xa_air_blk_insts(b0),
-                xa_air_blk_term(b0),
-                xa_air_blk_attrs(b0)
-            )
-            nblks = xa_air_opt_h_merge_blks(blks, 0, nb, map_put({}, 0, nb0), None)
-            fn1 = xa_air_mk_fn(
-                xa_air_fn_name(fn),
-                head(fp),
-                xa_air_fn_rets(fn),
-                xa_air_fn_effects(fn),
-                xa_air_fn_caps(fn),
-                nblks,
-                {},
-                None,
-                {},
-                xa_air_fn_attrs(fn)
-            )
-            return xa_air_opt_rebuild_fn(fn1, nblks)
+        return nm
 
-# Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`.
+# Apply `xa-air-opt-kd-fn-seeded` (plus singleton-fix stamp and AIR-H relational/range seeds if present) to one AIR-L function `fn`.
 def xa_air_opt_kd_apply_one(fn, kd_ctx):
-    if ((kd_ctx is None) or al_num_eq(al_len(tail(kd_ctx)), 0)):
+    if (kd_ctx is None):
         return fn
     else:
         nm = str(xa_air_fn_name(fn))
-        tup = (
-            tail(kd_ctx).get(nm)
-            if (al_truthy(xa_air_opt_kd_mod_local_ok_p(fn)) and
-                (not (nm in head(kd_ctx))) and
-                (nm in tail(kd_ctx)))
+        bnm = xa_air_opt_kd_base_nm(nm)
+        ok_esc = (al_bool((not (nm in head(kd_ctx)))) and al_bool((not (bnm in head(kd_ctx)))))
+        ok_ml = (xa_air_opt_kd_mod_local_ok_p(fn) if al_truthy(ok_esc) else None)
+        fn1 = (
+            fn
+            if ((not al_truthy(ok_ml)) or al_num_eq(al_len(tail(kd_ctx)), 0) or (not (nm in tail(kd_ctx))))
+            else (
+                lambda tup:
+                    (
+                        (
+                            lambda f0:
+                                (fn if al_eq(f0, fn) else xa_air_opt_kd_stamp_fix_fn(f0, tup))
+                        )(xa_air_opt_kd_fn_seeded(fn, tup))
+                        if (pairp(tup) and
+                            al_num_eq(xa_list_len(tup), xa_list_len(xa_air_fn_params(fn))) and
+                            al_truthy(xa_air_opt_kd_has_nonnil_p(tup)))
+                        else fn
+                    )
+            )(tail(kd_ctx).get(nm))
+        )
+        hr = (
+            head(kd_ctx).get(sym("__hrel_ipa__"))
+            if (al_truthy(ok_esc) and (al_truthy(ok_ml) or (not al_equal(nm, bnm))))
             else None
         )
-        ok = (
-            (
-                xa_air_opt_kd_has_nonnil_p(tup)
-                if al_num_eq(xa_list_len(tup), xa_list_len(xa_air_fn_params(fn)))
-                else None
-            )
-            if pairp(tup)
-            else None
-        )
-        if (not al_truthy(ok)):
-            return fn
+        if (hr is None):
+            return fn1
         else:
-            fn1 = xa_air_opt_kd_fn_seeded(fn, tup)
-            if al_eq(fn1, fn):
-                return fn
-            else:
-                return xa_air_opt_kd_stamp_fix_fn(fn1, tup)
+            return xa_air_ipa_hrel_apply_one(fn1, bnm, hr)
 
 # Module-level pass: propagate closed-world external call-site constant ranges into non-escaping `mod-local` functions.
 def xa_air_opt_kd_mod_pass(fns, data):
@@ -4405,4 +4362,223 @@ def xa_air_opt_kd_st_hoist_sub64_ok():
     else:
         fn0 = head(xa_air_mod_funcs(tail(p1)))
         return (al_eq(xa_air_opt_l_hoist_imm64_fn(fn0), fn0) and al_eq(xa_be_a64_hoist_loop_consts(fn0), fn0))
+
+# Meet two relational `len-sub` entries `(s_idx . K)` (`nil` = top, `'bot` = conflict).
+# local
+def xa_air_ipa_lsub_meet(old, new):
+    if (old is None):
+        return new
+    elif (al_eq(old, sym("bot")) or al_eq(new, sym("bot"))):
+        return sym("bot")
+    elif (pairp(old) and pairp(new) and al_num_eq(head(old), head(new))):
+        return cons(head(old), (tail(old) if (tail(old) < tail(new)) else tail(new)))
+    else:
+        return sym("bot")
+
+# Find arg index `si` in `args` whose `ref:` root in `st` equals `rv`, or -1.
+# local
+def xa_air_ipa_lsub_find_ref(args, si: int, rv, st):
+    if (args is None):
+        return -1
+    elif (al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+        al_equal(xa_air_opt_dp_ref_get(xa_air_v_op_arg1(head(args)), st), rv)):
+        return si
+    else:
+        return xa_air_ipa_lsub_find_ref(tail(args), al_wrap((si + 1)), rv, st)
+
+# Merge one call/tailcall site's `lbv:` bounds into candidate `tgt` (and its wproof partner if any).
+# local
+def xa_air_ipa_lsub_merge_args(tgt, all_args, rem, j: int, st, nrel, chg):
+    if (rem is None):
+        return cons(nrel, chg)
+    else:
+        a = head(rem)
+        k = (tgt + ":" + str(j))
+        old = nrel.get(k)
+        lbv = (st.get(("lbv:" + xa_air_v_op_arg1(a))) if al_eq(xa_air_v_op_tag(a), sym("var")) else None)
+        si = (xa_air_ipa_lsub_find_ref(all_args, 0, head(lbv), st) if pairp(lbv) else -1)
+        nv = (
+            old
+            if al_eq(lbv, sym("top"))
+            else xa_air_ipa_lsub_meet(old, (cons(si, tail(lbv)) if (si >= 0) else sym("bot")))
+        )
+        c1 = al_bool((not al_equal(old, nv)))
+        return xa_air_ipa_lsub_merge_args(tgt, all_args, tail(rem), al_wrap((j + 1)), st, (map_put(nrel, k, nv) if al_truthy(c1) else nrel), (chg if al_truthy(chg) else c1))
+
+# Public site merger for relational `len-sub` IPA (`xa-air-ipa-lsub-mod` and `xa-air-ipa-hrel-mod`).
+def xa_air_ipa_lsub_site(tgt, args, cands, st, nrel, chg):
+    r1 = (
+        xa_air_ipa_lsub_merge_args(tgt, args, args, 0, st, nrel, chg)
+        if (tgt in cands)
+        else cons(nrel, chg)
+    )
+    pt = xa_air_wproof_partner(tgt)
+    if ((not (pt is None)) and (pt in cands)):
+        return xa_air_ipa_lsub_merge_args(pt, args, args, 0, st, head(r1), tail(r1))
+    else:
+        return r1
+
+# Seed block-0 `lbv:` entries for candidate `fn` from `rel-m` (`top-p` seeds unseen fixnum params as `'top` during fixpoint).
+def xa_air_ipa_lsub_seed_ps(nm, ps, j: int, all_ps, rel_m, top_p, st):
+    if (ps is None):
+        return st
+    else:
+        p = head(ps)
+        pn = xa_air_v_param_name(p)
+        v = rel_m.get((nm + ":" + str(j)))
+        fix_p = xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix")
+        sp = (
+            nth(head(v), all_ps)
+            if (al_truthy(fix_p) and pairp(v) and (head(v) >= 0) and (head(v) < xa_list_len(all_ps)))
+            else None
+        )
+        ok = (
+            (
+                lambda sfs:
+                    al_or(xa_air_opt_licm_str_kind_p(sfs), lambda: xa_air_opt_licm_pvec_kind_p(sfs))
+            )(xa_air_v_param_facts(sp))
+            if (not (sp is None))
+            else None
+        )
+        st1 = (map_put(st, ("lbv:" + pn), cons(xa_air_v_param_name(sp), tail(v))) if al_truthy(ok) else (map_put(st, ("lbv:" + pn), sym("top")) if (al_truthy(top_p) and al_truthy(fix_p) and (v is None)) else st))
+        return xa_air_ipa_lsub_seed_ps(nm, tail(ps), al_wrap((j + 1)), all_ps, rel_m, top_p, st1)
+
+# Transfer instructions of one block for relational `len-sub` IPA.
+# local
+def xa_air_ipa_lsub_insts(insts, i: int, n: int, valtbl, cands, st, nrel, chg):
+    if (i >= n):
+        return [st, nrel, chg]
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        dsts = xa_air_inst_dsts(ins)
+        one = (pairp(dsts) and al_bool((tail(dsts) is None)))
+        d0 = (xa_air_v_dst_name(head(dsts)) if al_truthy(one) else None)
+        dty = (str(xa_air_v_dst_type(head(dsts))) if al_truthy(one) else "")
+        st1 = (st if (not al_truthy(one)) else ((
+            lambda av:
+                (
+                    lambda s1:
+                        (lambda lb: (s1 if (lb is None) else map_put(s1, ("lbv:" + d0), lb)))(st.get(("lbv:" + av)))
+                )(map_put(st, ("ref:" + d0), xa_air_opt_dp_ref_get(av, st)))
+        )(xa_air_v_op_arg1(head(args))) if (al_equal(op, "h.refine") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))) else xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, st)))
+        mr = (
+            xa_air_ipa_lsub_site(str(xa_air_v_op_arg1(head(args))), tail(args), cands, st1, nrel, chg)
+            if ((al_equal(op, "call") or al_equal(op, "call.u")) and
+                pairp(args) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+            else cons(nrel, chg)
+        )
+        return xa_air_ipa_lsub_insts(insts, al_wrap((i + 1)), n, valtbl, cands, st1, head(mr), tail(mr))
+
+# Whole-module relational `len-sub` IPA fixpoint (`lim <= len(s) - K`, `0 <= K <= 64`) over non-escaping `cands`.
+def xa_air_ipa_lsub_mod(fns, pris, cands):
+    return xa_air_ipa_lsub_fp(fns, pris, cands, {}, 0)
+
+# Iterates AIR-L inter-procedural `len(s) - K` relational fixpoint (fail-closed at 12 rounds).
+# local
+def xa_air_ipa_lsub_fp(fns, pris, cands, rel_m, rnd: int):
+    if (rnd >= 12):
+        return {}
+    else:
+        r = xa_air_ipa_lsub_round(fns, pris, cands, rel_m, rel_m, None)
+        if al_truthy(tail(r)):
+            return xa_air_ipa_lsub_fp(fns, pris, cands, head(r), al_wrap((rnd + 1)))
+        else:
+            return head(r)
+
+# Runs one whole-module AIR-L `len(s) - K` propagation round across all functions.
+# local
+def xa_air_ipa_lsub_round(fns, pris, cands, rel_m, nrel, chg):
+    if (fns is None):
+        return cons(nrel, chg)
+    else:
+        fn = head(fns)
+        pi = pris.get(str(xa_air_fn_name(fn)))
+        blks = xa_air_fn_blocks(fn)
+        pc = (
+            None
+            if (pi is None)
+            else xa_air_opt_l_dp_pred_counts(blks, 0, al_len(blks), xa_air_fn_blkidx(fn), {})
+        )
+        r = (
+            cons(nrel, chg)
+            if (pi is None)
+            else xa_air_ipa_lsub_rpo(fn, nth(0, pi), pi, pc, cands, rel_m, {}, nrel, chg)
+        )
+        return xa_air_ipa_lsub_round(tail(fns), pris, cands, rel_m, head(r), tail(r))
+
+# Merges any terminator edges (`jump`/`br`/`switch`) targeting block 0 (`b0n`) into `rel-m` for candidate `nm`.
+# local
+def xa_air_ipa_lsub_b0_ops(ops, nm, b0n, cands, st, nrel, chg):
+    if (ops is None):
+        return cons(nrel, chg)
+    else:
+        op = head(ops)
+        tg = xa_air_v_op_tag(op)
+        if (al_eq(tg, sym("blk-ref")) and al_equal(str(xa_air_v_op_arg1(op)), b0n)):
+            r = xa_air_ipa_lsub_site(nm, xa_air_v_op_arg2(op), cands, st, nrel, chg)
+            return xa_air_ipa_lsub_b0_ops(tail(ops), nm, b0n, cands, st, head(r), tail(r))
+        elif al_eq(tg, sym("sw-arm")):
+            return xa_air_ipa_lsub_b0_ops(cons(nth(2, op), tail(ops)), nm, b0n, cands, st, nrel, chg)
+        else:
+            return xa_air_ipa_lsub_b0_ops(tail(ops), nm, b0n, cands, st, nrel, chg)
+
+# Propagates `len(s) - K` relational facts across one function's RPO blocks, call sites, and block-0 back-edges.
+# local
+def xa_air_ipa_lsub_rpo(fn, rpo, pi, pred_cnt, cands, rel_m, ex_m, nrel, chg):
+    if (rpo is None):
+        return cons(nrel, chg)
+    else:
+        b = head(rpo)
+        blks = xa_air_fn_blocks(fn)
+        blk = al_vec_ref(blks, b)
+        bn = str(xa_air_blk_name(blk))
+        b0n = str(xa_air_blk_name(blks[0]))
+        idom = nth(1, pi)
+        be_m = nth(2, pi)
+        it = nth(3, pi)
+        nm = str(xa_air_fn_name(fn))
+        bad = al_or(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"), lambda: al_bool((bn in it)))
+        d = (idom.get(b) if ((b > 0) and (not al_truthy(bad))) else None)
+        st0 = ({} if al_truthy(bad) else ((
+            xa_air_ipa_lsub_seed_ps(nm, xa_air_blk_params(blk), 0, xa_air_blk_params(blk), rel_m, True, {})
+            if (nm in cands)
+            else {}
+        ) if al_num_eq(b, 0) else ({} if (d is None) else (
+            lambda dst:
+                (
+                    lambda bps:
+                        (
+                            lambda ea:
+                                (
+                                    lambda aps:
+                                        (
+                                            lambda pc_ok:
+                                                (xa_air_opt_dp_bind_rel(bps, ea, 0, None, bn, blks, dst, dst) if (pairp(ea) and al_truthy(pc_ok) and (tail(aps) is None)) else (xa_air_opt_dp_bind_rel(bps, ea, 0, xa_air_opt_l_dp_back_preds(aps, d, None), bn, blks, dst, dst) if (pairp(ea) and
+                                                    al_truthy(pc_ok) and
+                                                    (b in be_m) and
+                                                    al_truthy(xa_air_opt_l_dp_all_entry_or_be_p(aps, d, b, idom))) else dst))
+                                        )((pairp(aps) and al_equal(pred_cnt.get(b), xa_list_len(aps))))
+                                )((xa_air_ipa_lsub_preds(blks, 0, al_len(blks), bn, None) if pairp(ea) else None))
+                        )((xa_air_opt_dp_pred_eargs(d, bn, blks) if pairp(bps) else None))
+                )(xa_air_blk_params(blk))
+        )((lambda v: ({} if (v is None) else v))(ex_m.get(d))))))
+        ir = xa_air_ipa_lsub_insts(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), xa_air_fn_valtbl(fn), cands, st0, nrel, chg)
+        tm = xa_air_blk_term(blk)
+        top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+        tas = (None if (tm is None) else xa_air_term_args(tm))
+        mr = (xa_air_ipa_lsub_site(str(xa_air_v_op_arg1(head(tas))), tail(tas), cands, nth(0, ir), nth(1, ir), nth(2, ir)) if ((al_equal(top, "tailcall") or al_equal(top, "tailcall.u")) and
+            pairp(tas) and
+            al_eq(xa_air_v_op_tag(head(tas)), sym("imm-sym"))) else (xa_air_ipa_lsub_b0_ops(tas, nm, b0n, cands, nth(0, ir), nth(1, ir), nth(2, ir)) if ((nm in cands) and (al_equal(top, "jump") or al_equal(top, "br") or al_equal(top, "switch"))) else cons(nth(1, ir), nth(2, ir))))
+        return xa_air_ipa_lsub_rpo(fn, tail(rpo), pi, pred_cnt, cands, rel_m, map_put(ex_m, b, nth(0, ir)), head(mr), tail(mr))
+
+# Builds block predecessor-count map for single-predecessor relational inheritance.
+# local
+def xa_air_ipa_lsub_preds(blks, b: int, nb: int, bn, acc):
+    if (b >= nb):
+        return acc
+    else:
+        return xa_air_ipa_lsub_preds(blks, al_wrap((b + 1)), nb, bn, (acc if (xa_air_opt_dp_pred_eargs(b, bn, blks) is None) else cons(b, acc)))
 

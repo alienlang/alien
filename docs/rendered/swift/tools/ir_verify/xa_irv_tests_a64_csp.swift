@@ -379,6 +379,67 @@ private func xavA64CspPosCases() -> [Any] {
                     ["ret"]
                 ]
             )
+        ],
+        [
+            "a64-r14-pos-ccmp-fixnum-guard",
+            nil,
+            xavA64CspTDump(
+                "xfn_r581p1",
+                3,
+                [
+                    ["lbl", "xfn_r581p1"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 48],
+                    ["movz", 16, 3, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["stp-off", 21, 20, 29, -4],
+                    ["mov-rr", 19, 0],
+                    ["tst-bm", 19, 0, 2],
+                    ["ccmp-i", 19, 0, 4, "eq"],
+                    ["bcond", "le", ".Lskip"],
+                    ["sbfm", 1, 19, 3, 63],
+                    ["mul", 1, 1, 19],
+                    ["add-r-lsl", 21, 1, 1, 1],
+                    ["bl", "rt_b_cons"],
+                    ["lbl", ".Lskip"],
+                    ["ldp-off", 20, 19, 29, -3],
+                    ["ldur-x", 21, 29, -32],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            )
+        ],
+        [
+            "a64-r14-pos-x25-copy-fixnum-guard",
+            nil,
+            xavA64CspTDump(
+                "xfn_r581p2",
+                2,
+                [
+                    ["lbl", "xfn_r581p2"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 48],
+                    ["movz", 16, 2, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["movz", 16, 7, 0],
+                    ["stur-x", 16, 29, -24],
+                    ["stur-x", 25, 29, -32],
+                    ["mov-rr", 25, 2],
+                    ["tst-bm", 2, 0, 2],
+                    ["bcond", "ne", ".Lskip"],
+                    ["add-i", 19, 25, 8],
+                    ["bl", "rt_b_cons"],
+                    ["lbl", ".Lskip"],
+                    ["ldur-x", 19, 29, -16],
+                    ["ldur-x", 25, 29, -32],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            )
         ]
     ]
 }
@@ -2614,6 +2675,94 @@ private func xavA64NegGcR14CasesB() -> [Any] {
                     ["csel", 5, 5, 16, "gt"],
                     ["add-i", 19, 5, 8],
                     ["bl", "rt_b_cons"],
+                    ["ldur-x", 19, 29, -16],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-r14-neg-r1-ccmp-wrong-nzcv",
+            nil,
+            xavA64R14V1(
+                "xfn_r581n1",
+                2,
+                [
+                    ["lbl", "xfn_r581n1"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 32],
+                    ["movz", 16, 2, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["movz", 16, 7, 0],
+                    ["stur-x", 16, 29, -24],
+                    ["mov-rr", 19, 0],
+                    ["tst-bm", 19, 0, 2],
+                    ["ccmp-i", 19, 0, 0, "eq"],
+                    ["bcond", "le", ".Lskip"],
+                    ["add-i", 19, 19, 8],
+                    ["bl", "rt_b_cons"],
+                    ["lbl", ".Lskip"],
+                    ["ldur-x", 19, 29, -16],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-r14-neg-r1-ccmp-wrong-cond",
+            nil,
+            xavA64R14V1(
+                "xfn_r581n2",
+                2,
+                [
+                    ["lbl", "xfn_r581n2"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 32],
+                    ["movz", 16, 2, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["movz", 16, 7, 0],
+                    ["stur-x", 16, 29, -24],
+                    ["mov-rr", 19, 0],
+                    ["tst-bm", 19, 0, 2],
+                    ["ccmp-i", 19, 0, 4, "ne"],
+                    ["bcond", "le", ".Lskip"],
+                    ["add-i", 19, 19, 8],
+                    ["bl", "rt_b_cons"],
+                    ["lbl", ".Lskip"],
+                    ["ldur-x", 19, 29, -16],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            ),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-r14-neg-r1-x30-lr-fixnum-guard",
+            nil,
+            xavA64R14V1(
+                "xfn_r581n3",
+                2,
+                [
+                    ["lbl", "xfn_r581n3"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 32],
+                    ["movz", 16, 2, 0],
+                    ["stp-off", 19, 16, 29, -2],
+                    ["movz", 16, 7, 0],
+                    ["stur-x", 16, 29, -24],
+                    ["tst-bm", 30, 0, 2],
+                    ["bcond", "ne", ".Lskip"],
+                    ["add-i", 19, 30, 8],
+                    ["bl", "rt_b_cons"],
+                    ["lbl", ".Lskip"],
                     ["ldur-x", 19, 29, -16],
                     ["mov-rr", 31, 29],
                     ["ldp-post", 29, 30, 31, 2],

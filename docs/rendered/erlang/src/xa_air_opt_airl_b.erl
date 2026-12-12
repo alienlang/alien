@@ -5864,8 +5864,8 @@ xa_air_opt_l_fn_pre(Fn0) ->
         false -> F1
     end,
     case al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(F2), "opt-size")) of
-        true -> xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_pre(F2))));
-        false -> xa_air_opt_l_o2_post(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(F2)))))))
+        true -> xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_l_o2_pre(F2))));
+        false -> xa_air_opt_l_o2_post_pre(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(F2)))))))
     end.
 
 xa_air_opt_l_fn(Fn0) ->

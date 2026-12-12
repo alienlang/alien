@@ -1834,6 +1834,7 @@ function xrtCompilerModules() {
     "src/xa_comp_o2.aln",
     "src/xa_comp_o2_rewrite.aln",
     "src/xa_comp_o2_fbip.aln",
+    "src/xa_air_opt_r2.aln",
     "src/xa_comp_o2_noalloc.aln",
     "src/xa_comp_caps.aln",
     "src/xa_comp_caps_check.aln",
@@ -3247,6 +3248,13 @@ function xrtWave1CoreTailJobs(repo, needCd, envS) {
       needCd,
       "o2airmid",
       xrtAlnScript(repo, "tests/multi_target/o2_air_midlevel_opt_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "o2-air-rel-bce-uiv", "", [
+      repo,
+      needCd,
+      "o2airrelbce",
+      xrtAlnScript(repo, "tests/multi_target/o2_air_rel_bce_uiv_test.aln", null),
       envS
     ]),
     xrtMkJob(sym("temp-cmd"), "x64-uarch-codegen", "", [

@@ -5413,6 +5413,7 @@ function xavA64StepInst(ins: readonly unknown[], st: readonly unknown[], fnEntri
           );
           switch (op) {
             case sym("bl"):
+            case sym("csel"):
             case sym("cset"):
             case sym("stur-x"):
             case sym("str-x"):
