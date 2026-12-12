@@ -4963,9 +4963,9 @@ static int32_t db_read_response_locked(AdmDbHandle *h, uint8_t *resp_buf, size_t
         return st;
     }
     if (got <= -(int64_t)ADM_ADMP_MIN_BYTES) {
-        /* Engine kept ResponsePending and returned -pending_len; caller may retry with larger buffer. */
-        uint64_t need = (uint64_t)(-got);
-        *out_resp_len = (size_t)need;
+        /* Engine kept ResponsePending and returned -pending_len; avoid -INT64_MIN signed-negation UB. */
+        uint64_t need = (uint64_t)(-(got + 1)) + 1u;
+        *out_resp_len = (need > ADM_ADMR_MAX_BYTES) ? 0u : (size_t)need;
         return ADM_ERR_CAPACITY_EXCEEDED;
     }
     if (got < 0) {
