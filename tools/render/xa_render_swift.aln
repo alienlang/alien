@@ -584,12 +584,11 @@
   (let ((n (len s)))
     (if (fx= n 0)
       "nil"
-      (let ((c0 (at s 0))
-            (c1 (at s (fx- n 1))))
+      (let ((c0 (at s 0)))
         (if (or (fx= c0 45)
                 (and (xar-str-contains-p s " ")
-                     (not (and (fx= c0 40) (fx= c1 41)))
-                     (not (and (fx= c0 91) (fx= c1 93)))))
+                     (not (xar-balanced-wrap-p s 40 41))
+                     (not (xar-balanced-wrap-p s 91 93))))
           (cat "(" s ")")
           s)))))
 
@@ -656,7 +655,7 @@
          (if (equal hn "and") "&&" "||") "    " 96))
       (t
        (let ((s (xar-sw-render-expr expr env stbl)))
-         (if (xar-sw-bool-expr-p expr env stbl) s (cat s " != nil")))))))
+         (if (xar-sw-bool-expr-p expr env stbl) s (cat (xar-sw-wrap-recv s) " != nil")))))))
 
 ;; Map Alien arithmetic, bitwise, and comparison primitives to Swift infix operators.
 (def- xar-sw-infix-op ((hn str))
@@ -904,8 +903,10 @@
     ((and (equal hn "not") (fx= n 1)) (xar-sw-render-cond (cons 'not args) env stbl))
     ((and (equal hn "null") (fx= n 1)) (cat (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) " == nil"))
     ((or (equal hn "string-append") (equal hn "cat") (equal hn "str-cat"))
-     (let ((vals (xar-sw-render-expr-list args env stbl nil)))
-       (cond ((null vals) "\"\"") ((null (cdr vals)) (car vals)) (t (string-join vals " + ")))))
+     (cond
+       ((null args) "\"\"")
+       ((null (cdr args)) (xar-sw-render-expr (car args) env stbl))
+       (t (string-join (xar-sw-render-infix-args args env stbl nil) " + "))))
     ((and (or (equal hn "str") (equal hn "int->str") (equal hn "number-to-string")) (fx= n 1))
      (cat "String(" (xar-sw-render-expr (car args) env stbl) ")"))
     ((and (equal hn "string-to-number") (fx= n 1))
