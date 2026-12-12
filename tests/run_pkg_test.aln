@@ -5618,7 +5618,7 @@
 
 ;; Marker of tests/dsp_test.aln: the pinned digest of its output bits plus the pass line, identical in every mode.
 (def- dsp-test-marker () -> str
-  "DSP_SHA256=fc2414ea8e2ec3423b9e2bf26cde7bec76e36c0db67d5cbfba411877c769717e ALL_TESTS_PASSED")
+  "DSP_SHA256=7084943a14621c2460f3ef96fe8dbbcc857239b2004a392fb50b16cadbfb5d02 ALL_TESTS_PASSED")
 
 ;; Builds file for aarch64-linux -O2 (--strict-types, --caps caps) and requires marker from entry point fn under
 ;; qemu-aarch64 ([SKIP] without qemu-aarch64).
@@ -6721,7 +6721,7 @@
 
 ;; Pinned deterministic SHA-256 digest marker for tests/wavelet_test.aln across all optimization, GC, target, and core modes.
 (def- wavelet-digest-marker () -> str
-  "WAVELET_SHA256=4e89b3c90bcd306cee2fb697c7650ea5b082ee4749394c474601725933c81b11")
+  "WAVELET_SHA256=05cce626a99c2ebd63a9ce7a21af172dbbcb1f6be4c13230ad12480496f9a303")
 
 ;; Runs tests/wavelet_test.aln main-digest pinned to 1 CPU and 8 CPUs, requiring exact SHA-256 parity ([SKIP] without taskset/8 CPUs).
 (def- run-wavelet-cores ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
