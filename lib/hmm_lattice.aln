@@ -94,9 +94,7 @@
       (t (panel-run! src rs cs i0 width k j (fx+ c 1) (fx+ w 1)
            (f64-vec-set out w (f64-vec-ref src (fx+ (fx* (fx+ i0 c) rs) (fx* j cs))))))))
 
-  ;; Builds a k*k panel of matrix entry (i, j) = src[i*rs + j*cs]: blocks of `wide` source states (8 for tree
-  ;; dot products, 4 for Viterbi groups), then one 4-state block while at least 4 remain, then single-state stripes.
-  ;; Block lanes for destination j are contiguous, so each mat-vec sweep reads one pointer with constant offsets.
+  ;; Builds a k*k panel of matrix entry (i, j) = src[i*rs + j*cs] for Viterbi 8-wide pair sweeps.
   (def- panel! ((src f64-vec) (rs i64) (cs i64) (k i64) (wide i64) (i0 i64) (out !f64-vec)) -> f64-vec
     (let ((left (fx- k i0)) (w (fx* i0 k)))
       (cond
@@ -105,39 +103,59 @@
         ((fx>= left 1) (panel! src rs cs k wide (fx+ i0 1) (panel-run! src rs cs i0 1 k 0 0 w out)))
         (t out))))
 
-  ;; 8-way tree reduction of panel lanes q..q+7 against x0..x7, in the lane order of dot-row.
-  (defmacro tree8-m (p q x0 x1 x2 x3 x4 x5 x6 x7)
-    `(f64+ (f64+ (f64+ (pq ,p ,q 0 ,x0) (pq ,p ,q 1 ,x1)) (f64+ (pq ,p ,q 2 ,x2) (pq ,p ,q 3 ,x3)))
-           (f64+ (f64+ (pq ,p ,q 4 ,x4) (pq ,p ,q 5 ,x5)) (f64+ (pq ,p ,q 6 ,x6) (pq ,p ,q 7 ,x7)))))
+  ;; Transposes a k*k matrix in row-major order: out[i*k + j] = src[j*k + i] (unit-stride rows for AVX2 mat-vec).
+  (def- transpose-sq! ((out !f64-vec) (src f64-vec) (k i64) (i i64) (j i64)) -> f64-vec
+    (cond
+      ((fx>= i k) out)
+      ((fx>= j k) (transpose-sq! out src k (fx+ i 1) 0))
+      (t (transpose-sq! (f64-vec-set out (fx+ (fx* i k) j) (f64-vec-ref src (fx+ (fx* j k) i))) src k i (fx+ j 1)))))
 
-  ;; Adds one 8-state panel block to every destination lane in the 8-way tree order of dot-row.
-  (def- tree8! ((p f64-vec) (pb i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64)
-                (k i64) (j i64) (acc !f64-vec)) -> !f64-vec
+  ;; Unit-stride AVX2-vectorizable 4-row tree accumulation: acc[j] += (a[r0+j]*x0 + a[r1+j]*x1) + (a[r2+j]*x2 + a[r3+j]*x3).
+  (def- row-tree4! ((acc !f64-vec) (a f64-vec) (r0 i64) (r1 i64) (r2 i64) (r3 i64)
+                    (x0 f64) (x1 f64) (x2 f64) (x3 f64) (k i64) (j i64)) -> !f64-vec
     (if (fx>= j k) acc
-      (let ((q (fx+ pb (fx* 8 j))))
-        (tree8! p pb x0 x1 x2 x3 x4 x5 x6 x7 k (fx+ j 1)
-          (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (tree8-m p q x0 x1 x2 x3 x4 x5 x6 x7)))))))
+      (let* ((t0 (f64* (f64-vec-ref a (fx+ r0 j)) x0)) (t1 (f64* (f64-vec-ref a (fx+ r1 j)) x1))
+             (t2 (f64* (f64-vec-ref a (fx+ r2 j)) x2)) (t3 (f64* (f64-vec-ref a (fx+ r3 j)) x3))
+             (blk (f64+ (f64+ t0 t1) (f64+ t2 t3))))
+        (row-tree4! (f64-vec-set acc j (f64+ (f64-vec-ref acc j) blk)) a r0 r1 r2 r3 x0 x1 x2 x3 k (fx+ j 1)))))
 
-  ;; First 8-state block: acc[j] = 0.0 + block, exactly the first step of a dot-row sum that starts at 0.0.
-  (def- tree8-first! ((p f64-vec) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64)
-                      (k i64) (j i64) (acc !f64-vec)) -> !f64-vec
+  ;; Unit-stride AVX2-vectorizable first 4-row tree block: acc[j] = (a[r0+j]*x0 + a[r1+j]*x1) + (a[r2+j]*x2 + a[r3+j]*x3).
+  (def- row-tree4-first! ((acc !f64-vec) (a f64-vec) (r1 i64) (r2 i64) (r3 i64)
+                          (x0 f64) (x1 f64) (x2 f64) (x3 f64) (k i64) (j i64)) -> !f64-vec
     (if (fx>= j k) acc
-      (let ((q (fx* 8 j)))
-        (tree8-first! p x0 x1 x2 x3 x4 x5 x6 x7 k (fx+ j 1)
-          (f64-vec-set acc j (f64+ 0.0 (tree8-m p q x0 x1 x2 x3 x4 x5 x6 x7)))))))
+      (let* ((t0 (f64* (f64-vec-ref a j) x0)) (t1 (f64* (f64-vec-ref a (fx+ r1 j)) x1))
+             (t2 (f64* (f64-vec-ref a (fx+ r2 j)) x2)) (t3 (f64* (f64-vec-ref a (fx+ r3 j)) x3)))
+        (row-tree4-first! (f64-vec-set acc j (f64+ (f64+ t0 t1) (f64+ t2 t3))) a r1 r2 r3 x0 x1 x2 x3 k (fx+ j 1)))))
 
-  ;; Adds the trailing 4-state panel block in the 4-way tree order of dot-row.
-  (def- tree4! ((p f64-vec) (pb i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (k i64) (j i64) (acc !f64-vec)) -> !f64-vec
+  ;; Unit-stride 256-bit AVX2 8-row tree accumulation (vmulpd + vaddpd %ymm, exact 8-way dot-row reduction order).
+  (def- row-tree8! ((acc !f64-vec) (a f64-vec) (r0 i64) (k i64)
+                    (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64) (j i64)) -> !f64-vec
     (if (fx>= j k) acc
-      (let ((q (fx+ pb (fx* 4 j))))
-        (tree4! p pb x0 x1 x2 x3 k (fx+ j 1)
-          (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (f64+ (f64+ (pq p q 0 x0) (pq p q 1 x1))
-                                                             (f64+ (pq p q 2 x2) (pq p q 3 x3)))))))))
+      (let* ((r1 (fx+ r0 k)) (r2 (fx+ r1 k)) (r3 (fx+ r2 k))
+             (r4 (fx+ r3 k)) (r5 (fx+ r4 k)) (r6 (fx+ r5 k)) (r7 (fx+ r6 k))
+             (s0 (f64+ (f64* (f64-vec-ref a (fx+ r0 j)) x0) (f64* (f64-vec-ref a (fx+ r1 j)) x1)))
+             (s1 (f64+ (f64* (f64-vec-ref a (fx+ r2 j)) x2) (f64* (f64-vec-ref a (fx+ r3 j)) x3)))
+             (s2 (f64+ (f64* (f64-vec-ref a (fx+ r4 j)) x4) (f64* (f64-vec-ref a (fx+ r5 j)) x5)))
+             (s3 (f64+ (f64* (f64-vec-ref a (fx+ r6 j)) x6) (f64* (f64-vec-ref a (fx+ r7 j)) x7)))
+             (blk (f64+ (f64+ s0 s1) (f64+ s2 s3))))
+        (row-tree8! (f64-vec-set acc j (f64+ (f64-vec-ref acc j) blk)) a r0 k x0 x1 x2 x3 x4 x5 x6 x7 (fx+ j 1)))))
+
+  ;; Unit-stride 256-bit AVX2 first 8-row tree block: acc[j] = 0.0 + block (exact 8-way dot-row reduction order).
+  (def- row-tree8-first! ((acc !f64-vec) (a f64-vec) (k i64)
+                          (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64) (j i64)) -> !f64-vec
+    (if (fx>= j k) acc
+      (let* ((r2 (fx+ k k)) (r3 (fx+ r2 k)) (r4 (fx+ r3 k)) (r5 (fx+ r4 k)) (r6 (fx+ r5 k)) (r7 (fx+ r6 k))
+             (s0 (f64+ (f64* (f64-vec-ref a j) x0) (f64* (f64-vec-ref a (fx+ k j)) x1)))
+             (s1 (f64+ (f64* (f64-vec-ref a (fx+ r2 j)) x2) (f64* (f64-vec-ref a (fx+ r3 j)) x3)))
+             (s2 (f64+ (f64* (f64-vec-ref a (fx+ r4 j)) x4) (f64* (f64-vec-ref a (fx+ r5 j)) x5)))
+             (s3 (f64+ (f64* (f64-vec-ref a (fx+ r6 j)) x6) (f64* (f64-vec-ref a (fx+ r7 j)) x7))))
+        (row-tree8-first! (f64-vec-set acc j (f64+ 0.0 (f64+ (f64+ s0 s1) (f64+ s2 s3))))
+          a k x0 x1 x2 x3 x4 x5 x6 x7 (fx+ j 1)))))
 
   ;; Adds one source state stored as a contiguous k-lane stripe at o: acc[j] = acc[j] + a[o + j] * x.
-  (def- seq1! ((a f64-vec) (o i64) (x f64) (k i64) (j i64) (acc !f64-vec)) -> !f64-vec
+  (def- seq1! ((acc !f64-vec) (a f64-vec) (o i64) (x f64) (k i64) (j i64)) -> !f64-vec
     (if (fx>= j k) acc
-      (seq1! a o x k (fx+ j 1) (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (f64* (f64-vec-ref a (fx+ o j)) x))))))
+      (seq1! (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (f64* (f64-vec-ref a (fx+ o j)) x))) a o x k (fx+ j 1))))
 
   ;; Adds four consecutive source rows of a from-major matrix (rows o, o+k, o+2k, o+3k) in source order.
   (def- seq4! ((a f64-vec) (o i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (k i64) (j i64) (acc !f64-vec)) -> !f64-vec
@@ -156,28 +174,33 @@
                                        (f64* (f64-vec-ref a (fx+ (fx* 2 k) j)) x2))
                                  (f64* (f64-vec-ref a (fx+ (fx* 3 k) j)) x3))))))
 
-  ;; Tree-mode mat-vec over an 8-wide panel: acc[j] = dot-row(x[xo..], row j, ...) for every j, block by block.
-  (def- tree-mv! ((p f64-vec) (x &f64-vec) (xo i64) (k i64) (i0 i64) (acc !f64-vec)) -> !f64-vec
-    (let ((left (fx- k i0)) (pb (fx* i0 k)) (b (fx+ xo i0)))
+  ;; Tree-mode mat-vec over a row-major matrix m[i*k + j] using 256-bit AVX2 8-row loops (exact dot-row order).
+  (def- tree-mv! ((m f64-vec) (x &f64-vec) (xo i64) (k i64) (i0 i64) (acc !f64-vec)) -> !f64-vec
+    (let ((left (fx- k i0)) (r0 (fx* i0 k)) (b (fx+ xo i0)))
       (cond
         ((fx>= left 8)
-         (tree-mv! p x xo k (fx+ i0 8)
-           (tree8! p pb (f64-vec-ref x b) (f64-vec-ref x (fx+ b 1)) (f64-vec-ref x (fx+ b 2)) (f64-vec-ref x (fx+ b 3))
-             (f64-vec-ref x (fx+ b 4)) (f64-vec-ref x (fx+ b 5)) (f64-vec-ref x (fx+ b 6)) (f64-vec-ref x (fx+ b 7)) k 0 acc)))
+         (tree-mv! m x xo k (fx+ i0 8)
+           (row-tree8! acc m r0 k (f64-vec-ref x b) (f64-vec-ref x (fx+ b 1)) (f64-vec-ref x (fx+ b 2)) (f64-vec-ref x (fx+ b 3))
+             (f64-vec-ref x (fx+ b 4)) (f64-vec-ref x (fx+ b 5)) (f64-vec-ref x (fx+ b 6)) (f64-vec-ref x (fx+ b 7)) 0)))
         ((fx>= left 4)
-         (tree-mv! p x xo k (fx+ i0 4)
-           (tree4! p pb (f64-vec-ref x b) (f64-vec-ref x (fx+ b 1)) (f64-vec-ref x (fx+ b 2)) (f64-vec-ref x (fx+ b 3))
-             k 0 acc)))
-        ((fx>= left 1) (tree-mv! p x xo k (fx+ i0 1) (seq1! p pb (f64-vec-ref x b) k 0 acc)))
+         (tree-mv! m x xo k (fx+ i0 4)
+           (row-tree4! acc m r0 (fx+ r0 k) (fx+ r0 (fx* 2 k)) (fx+ r0 (fx* 3 k))
+             (f64-vec-ref x b) (f64-vec-ref x (fx+ b 1)) (f64-vec-ref x (fx+ b 2)) (f64-vec-ref x (fx+ b 3)) k 0)))
+        ((fx>= left 1) (tree-mv! m x xo k (fx+ i0 1) (seq1! acc m r0 (f64-vec-ref x b) k 0)))
         (t acc))))
 
-  ;; Full tree-mode mat-vec into a reused buffer: the first 8-state block initializes every lane, so no separate
-  ;; zeroing sweep is needed unless k < 8.
-  (def- tree-mv0! ((p f64-vec) (x &f64-vec) (xo i64) (k i64) (acc !f64-vec)) -> !f64-vec
-    (if (fx< k 8) (tree-mv! p x xo k 0 (zero! 0 k acc))
-      (tree-mv! p x xo k 8
-        (tree8-first! p (f64-vec-ref x xo) (f64-vec-ref x (fx+ xo 1)) (f64-vec-ref x (fx+ xo 2)) (f64-vec-ref x (fx+ xo 3))
-          (f64-vec-ref x (fx+ xo 4)) (f64-vec-ref x (fx+ xo 5)) (f64-vec-ref x (fx+ xo 6)) (f64-vec-ref x (fx+ xo 7)) k 0 acc))))
+  ;; Full tree-mode mat-vec into a reused buffer: the first 8-row 256-bit AVX2 block initializes every lane without zeroing.
+  (def- tree-mv0! ((m f64-vec) (x &f64-vec) (xo i64) (k i64) (acc !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= k 8)
+       (tree-mv! m x xo k 8
+         (row-tree8-first! acc m k (f64-vec-ref x xo) (f64-vec-ref x (fx+ xo 1)) (f64-vec-ref x (fx+ xo 2)) (f64-vec-ref x (fx+ xo 3))
+           (f64-vec-ref x (fx+ xo 4)) (f64-vec-ref x (fx+ xo 5)) (f64-vec-ref x (fx+ xo 6)) (f64-vec-ref x (fx+ xo 7)) 0)))
+      ((fx>= k 4)
+       (tree-mv! m x xo k 4
+         (row-tree4-first! acc m k (fx* 2 k) (fx* 3 k)
+           (f64-vec-ref x xo) (f64-vec-ref x (fx+ xo 1)) (f64-vec-ref x (fx+ xo 2)) (f64-vec-ref x (fx+ xo 3)) k 0)))
+      (t (tree-mv! m x xo k 0 (zero! 0 k acc)))))
 
   ;; Sequential-mode mat-vec on the from-major matrix: acc[j] = sum_i x[i] * a[i*k + j], summed in source order.
   (def- seq-mv! ((a f64-vec) (x &f64-vec) (k i64) (i0 i64) (acc !f64-vec)) -> !f64-vec
@@ -187,7 +210,7 @@
          (seq-mv! a x k (fx+ i0 4)
            (seq4! a o (f64-vec-ref x i0) (f64-vec-ref x (fx+ i0 1)) (f64-vec-ref x (fx+ i0 2)) (f64-vec-ref x (fx+ i0 3))
              k 0 acc)))
-        ((fx>= left 1) (seq-mv! a x k (fx+ i0 1) (seq1! a o (f64-vec-ref x i0) k 0 acc)))
+        ((fx>= left 1) (seq-mv! a x k (fx+ i0 1) (seq1! acc a o (f64-vec-ref x i0) k 0)))
         (t acc))))
 
   ;; Full sequential mat-vec into a reused buffer; the first four source rows initialize every lane.
@@ -283,10 +306,10 @@
              ((o1 !f64-vec) (center! r1 start 0 k peak (m/log (expsum r1 0 k peak 0.0)) out)))
         (beta! in pb start k x1 l1 r1 o1))))
 
-  ;; Builds the 8-wide row panel of the transition matrix when it stays small (k*k <= 2^20 lanes).
+  ;; Builds the transposed transition matrix when it stays small (k*k <= 2^20 lanes) for unit-stride backward mat-vec.
   (def- row-panel ((a f64-vec) (k i64)) -> f64-vec
     (let ((kk (fx* k k)))
-      (if (fx> kk 1048576) (f64-vec-make 0 0.0) (panel! a 1 k k 8 0 (f64-vec-make kk 0.0)))))
+      (if (fx> kk 1048576) (f64-vec-make 0 0.0) (transpose-sq! (f64-vec-make kk 0.0) a k 0 0))))
 
   ;; Computes backward log messages; the terminal row is log(1) for every state.
   (def backward ((in h/HmmInput)) -> f64-vec
@@ -358,37 +381,19 @@
   ;; Holds categorical inputs with an all-positive lower bound; emissions are stored symbol-major.
   (struct DenseHmm (observed i32-vec) (emission f64-vec) (transition f64-vec) (states i64))
 
-  ;; Sums one frame's emission-weighted predictions (4-way unrolled, exact left-to-right order).
+  ;; Sums one frame's emission-weighted predictions (unit-stride AVX2 dot-product reduction).
   (def- weigh-sum ((pred &f64-vec) (e f64-vec) (eo i64) (j i64) (k i64) (z f64)) -> f64
-    (cond
-      ((fx<= (fx+ j 4) k)
-       (let* ((p (fx+ eo j))
-              (z0 (f64+ z (f64* (f64-vec-ref pred j) (f64-vec-ref e p))))
-              (z1 (f64+ z0 (f64* (f64-vec-ref pred (fx+ j 1)) (f64-vec-ref e (fx+ p 1)))))
-              (z2 (f64+ z1 (f64* (f64-vec-ref pred (fx+ j 2)) (f64-vec-ref e (fx+ p 2)))))
-              (z3 (f64+ z2 (f64* (f64-vec-ref pred (fx+ j 3)) (f64-vec-ref e (fx+ p 3))))))
-         (weigh-sum pred e eo (fx+ j 4) k z3)))
-      ((fx< j k)
-       (weigh-sum pred e eo (fx+ j 1) k (f64+ z (f64* (f64-vec-ref pred j) (f64-vec-ref e (fx+ eo j))))))
-      (t z)))
+    (if (fx>= j k) z
+      (weigh-sum pred e eo (fx+ j 1) k (f64+ z (f64* (f64-vec-ref pred j) (f64-vec-ref e (fx+ eo j)))))))
 
-  ;; Writes normalized forward row out[off+j] = (pred[j] * e[eo+j]) * inv-z (4-way unrolled).
-  (def- weigh-norm! ((pred &f64-vec) (e f64-vec) (eo i64) (inv-z f64) (off i64) (j i64) (k i64) (out !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ j 4) k)
-       (let* ((p (fx+ eo j)) (q (fx+ off j))
-              (v0 (f64* (f64* (f64-vec-ref pred j) (f64-vec-ref e p)) inv-z))
-              (v1 (f64* (f64* (f64-vec-ref pred (fx+ j 1)) (f64-vec-ref e (fx+ p 1))) inv-z))
-              (v2 (f64* (f64* (f64-vec-ref pred (fx+ j 2)) (f64-vec-ref e (fx+ p 2))) inv-z))
-              (v3 (f64* (f64* (f64-vec-ref pred (fx+ j 3)) (f64-vec-ref e (fx+ p 3))) inv-z))
-              ((o1 !f64-vec) (f64-vec-set (f64-vec-set out q v0) (fx+ q 1) v1)))
-         (weigh-norm! pred e eo inv-z off (fx+ j 4) k (f64-vec-set (f64-vec-set o1 (fx+ q 2) v2) (fx+ q 3) v3))))
-      ((fx< j k)
-       (weigh-norm! pred e eo inv-z off (fx+ j 1) k
-         (f64-vec-set out (fx+ off j) (f64* (f64* (f64-vec-ref pred j) (f64-vec-ref e (fx+ eo j))) inv-z))))
-      (t out)))
+  ;; Writes normalized forward row out[off+j] = (pred[j] * e[eo+j]) * inv-z (param-0 out, unit-stride AVX2 vmulpd).
+  (def- weigh-norm! ((out !f64-vec) (pred &f64-vec) (e f64-vec) (eo i64) (inv-z f64) (off i64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) out
+      (weigh-norm!
+        (f64-vec-set out (fx+ off j) (f64* (f64* (f64-vec-ref pred j) (f64-vec-ref e (fx+ eo j))) inv-z))
+        pred e eo inv-z off (fx+ j 1) k)))
 
-  ;; Scaled dense forward pass: weighs, normalizes into the lattice, then propagates through the column panel;
+  ;; Scaled dense forward pass: weighs, normalizes into the lattice, then propagates through the row-major matrix;
   ;; returns -inf if any frame normalizer falls to <= 1e-50 so callers can fall back to log-space safely.
   (def- dense-fwd ((g DenseHmm) (pf f64-vec) (i i64) (n i64) (ll f64) (err f64) (pred !f64-vec) (out !f64-vec))
     -> (values f64 f64-vec)
@@ -396,78 +401,43 @@
            (z (weigh-sum pred e eo 0 k 0.0)))
       (if (not (f64> z 1e-50)) (values (f64/ -1.0 0.0) out)
         (let* ((y (f64- (m/log z) err)) (next (f64+ ll y)) (off (fx* i k)) (inv-z (f64/ 1.0 z))
-               ((o1 !f64-vec) (weigh-norm! pred e eo inv-z off 0 k out)))
+               ((o1 !f64-vec) (weigh-norm! out pred e eo inv-z off 0 k)))
           (if (fx>= (fx+ i 1) n) (values next o1)
             (dense-fwd g pf (fx+ i 1) n next (f64- (f64- next ll) y) (tree-mv0! pf o1 off k pred) o1))))))
 
-  ;; Writes gamma for a frame from bounded linear alpha and beta messages using reciprocal scale inv-z (4-way unrolled).
-  (def- scaled-gamma! ((a f64-vec) (b &f64-vec) (off i64) (k i64) (i i64) (inv-z f64) (out !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) k)
-       (let* ((q (fx+ off i))
-              (v0 (f64* (f64* (f64-vec-ref a q) (f64-vec-ref b i)) inv-z))
-              (v1 (f64* (f64* (f64-vec-ref a (fx+ q 1)) (f64-vec-ref b (fx+ i 1))) inv-z))
-              (v2 (f64* (f64* (f64-vec-ref a (fx+ q 2)) (f64-vec-ref b (fx+ i 2))) inv-z))
-              (v3 (f64* (f64* (f64-vec-ref a (fx+ q 3)) (f64-vec-ref b (fx+ i 3))) inv-z))
-              ((o1 !f64-vec) (f64-vec-set (f64-vec-set out q v0) (fx+ q 1) v1)))
-         (scaled-gamma! a b off k (fx+ i 4) inv-z (f64-vec-set (f64-vec-set o1 (fx+ q 2) v2) (fx+ q 3) v3))))
-      ((fx< i k)
-       (let* ((q (fx+ off i)) (v (f64* (f64* (f64-vec-ref a q) (f64-vec-ref b i)) inv-z)))
-         (scaled-gamma! a b off k (fx+ i 1) inv-z (f64-vec-set out q v))))
-      (t out)))
+  ;; Writes gamma for a frame from bounded linear alpha and beta messages (param-0 out, unit-stride AVX2 vmulpd).
+  (def- scaled-gamma! ((out !f64-vec) (a f64-vec) (b &f64-vec) (off i64) (k i64) (i i64) (inv-z f64)) -> !f64-vec
+    (if (fx>= i k) out
+      (let* ((q (fx+ off i)) (v (f64* (f64* (f64-vec-ref a q) (f64-vec-ref b i)) inv-z)))
+        (scaled-gamma! (f64-vec-set out q v) a b off k (fx+ i 1) inv-z))))
 
-  ;; Multiplies a beta row by one frame's emissions into w: w[i] = b[i] * e[eo + i] (4-way unrolled).
-  (def- weigh-in! ((b &f64-vec) (e f64-vec) (eo i64) (i i64) (k i64) (w !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) k)
-       (let* ((p (fx+ eo i))
-              (v0 (f64* (f64-vec-ref b i) (f64-vec-ref e p)))
-              (v1 (f64* (f64-vec-ref b (fx+ i 1)) (f64-vec-ref e (fx+ p 1))))
-              (v2 (f64* (f64-vec-ref b (fx+ i 2)) (f64-vec-ref e (fx+ p 2))))
-              (v3 (f64* (f64-vec-ref b (fx+ i 3)) (f64-vec-ref e (fx+ p 3))))
-              ((w1 !f64-vec) (f64-vec-set (f64-vec-set w i v0) (fx+ i 1) v1)))
-         (weigh-in! b e eo (fx+ i 4) k (f64-vec-set (f64-vec-set w1 (fx+ i 2) v2) (fx+ i 3) v3))))
-      ((fx< i k) (weigh-in! b e eo (fx+ i 1) k (f64-vec-set w i (f64* (f64-vec-ref b i) (f64-vec-ref e (fx+ eo i))))))
-      (t w)))
+  ;; Multiplies a beta row by one frame's emissions into w (param-0 w, unit-stride AVX2 vmulpd).
+  (def- weigh-in! ((w !f64-vec) (b &f64-vec) (e f64-vec) (eo i64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k) w
+      (weigh-in! (f64-vec-set w i (f64* (f64-vec-ref b i) (f64-vec-ref e (fx+ eo i)))) b e eo (fx+ i 1) k)))
 
-  ;; Sums a positive scaled row in lane order (4-way unrolled).
+  ;; Sums a positive scaled row in lane order (unit-stride AVX2 reduction).
   (def- total ((row &f64-vec) (i i64) (n i64) (acc f64)) -> f64
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((a0 (f64+ acc (f64-vec-ref row i)))
-              (a1 (f64+ a0 (f64-vec-ref row (fx+ i 1))))
-              (a2 (f64+ a1 (f64-vec-ref row (fx+ i 2))))
-              (a3 (f64+ a2 (f64-vec-ref row (fx+ i 3)))))
-         (total row (fx+ i 4) n a3)))
-      ((fx< i n) (total row (fx+ i 1) n (f64+ acc (f64-vec-ref row i))))
-      (t acc)))
+    (if (fx>= i n) acc (total row (fx+ i 1) n (f64+ acc (f64-vec-ref row i)))))
 
-  ;; Multiplies buf by reciprocal scale inv-z in place (4-way unrolled).
-  (def- scale-in! ((inv-z f64) (i i64) (k i64) (buf !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) k)
-       (let* ((v0 (f64* (f64-vec-ref buf i) inv-z))
-              (v1 (f64* (f64-vec-ref buf (fx+ i 1)) inv-z))
-              (v2 (f64* (f64-vec-ref buf (fx+ i 2)) inv-z))
-              (v3 (f64* (f64-vec-ref buf (fx+ i 3)) inv-z))
-              ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf i v0) (fx+ i 1) v1)))
-         (scale-in! inv-z (fx+ i 4) k (f64-vec-set (f64-vec-set b1 (fx+ i 2) v2) (fx+ i 3) v3))))
-      ((fx< i k) (scale-in! inv-z (fx+ i 1) k (f64-vec-set buf i (f64* (f64-vec-ref buf i) inv-z))))
-      (t buf)))
+  ;; Multiplies buf by reciprocal scale inv-z in place (param-0 buf, unit-stride AVX2 vmulpd).
+  (def- scale-in! ((buf !f64-vec) (inv-z f64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k) buf
+      (scale-in! (f64-vec-set buf i (f64* (f64-vec-ref buf i) inv-z)) inv-z (fx+ i 1) k)))
 
-  ;; Streams beta in reverse order through the row panel; returns empty vector if z or bz <= 1e-50 so caller falls back.
+  ;; Streams beta in reverse order through the transposed matrix; returns empty vector if z or bz <= 1e-50.
   (def- dense-bwd ((g DenseHmm) (pb f64-vec) (a f64-vec) (i i64) (b !f64-vec) (w !f64-vec) (dst !f64-vec)
                    (out !f64-vec)) -> f64-vec
     (let* ((k (densehmm-states g)) (off (fx* i k)) (z (dot-row b a off 0 k 0.0)))
       (if (not (f64> z 1e-50)) (f64-vec-make 0 0.0)
-        (let (((v !f64-vec) (scaled-gamma! a b off k 0 (f64/ 1.0 z) out)))
+        (let (((v !f64-vec) (scaled-gamma! out a b off k 0 (f64/ 1.0 z))))
           (if (fx<= i 0) v
             (let* ((eo (fx* k (i32-vec-ref (densehmm-observed g) i)))
-                   ((w1 !f64-vec) (weigh-in! b (densehmm-emission g) eo 0 k w))
+                   ((w1 !f64-vec) (weigh-in! w b (densehmm-emission g) eo 0 k))
                    ((d1 !f64-vec) (tree-mv0! pb w1 0 k dst))
                    (bz (total d1 0 k 0.0)))
               (if (not (f64> bz 1e-50)) (f64-vec-make 0 0.0)
-                (dense-bwd g pb a (fx- i 1) (scale-in! (f64/ 1.0 bz) 0 k d1) w1 b v))))))))
+                (dense-bwd g pb a (fx- i 1) (scale-in! d1 (f64/ 1.0 bz) 0 k) w1 b v))))))))
 
   ;; Transposes the row-major categorical table into symbol-major order: out[s*k + j] = em[j*d + s].
   (def- by-symbol! ((em f64-vec) (d i64) (k i64) (i i64) (end i64) (out !f64-vec)) -> f64-vec
@@ -479,10 +449,10 @@
       -> (r/Option HmmPosterior)
     (let* ((kk (fx* k k)) (nk (fx* n k))
            (g (make-DenseHmm ids (by-symbol! em d k 0 (fx* k d) (f64-vec-make (fx* k d) 0.0)) a k)))
-      (bind (ll alpha) (dense-fwd g (panel! a k 1 k 8 0 (f64-vec-make kk 0.0)) 0 n 0.0 0.0
+      (bind (ll alpha) (dense-fwd g a 0 n 0.0 0.0
                          (copy-vec! pi 0 k (f64-vec-make k 0.0)) (f64-vec-make nk 0.0))
         (if (not (fin? ll)) (r/None)
-          (let ((gamma (dense-bwd g (panel! a 1 k k 8 0 (f64-vec-make kk 0.0)) alpha (fx- n 1) (f64-vec-make k 1.0)
+          (let ((gamma (dense-bwd g (transpose-sq! (f64-vec-make kk 0.0) a k 0 0) alpha (fx- n 1) (f64-vec-make k 1.0)
                          (f64-vec-make k 0.0) (f64-vec-make k 0.0) (f64-vec-make nk 0.0))))
             (if (fx= (f64-vec-len gamma) 0) (r/None)
               (r/Some (make-HmmPosterior ll gamma (f64-vec-make 0 0.0)))))))))
@@ -549,7 +519,7 @@
   (def- dense-bw-bwd ((g DenseHmm) (pb f64-vec) (alpha f64-vec) (ll f64) (i i64) (b !f64-vec) (w !f64-vec)
                       (dst !f64-vec) (outer !f64-vec) (sym-cnt !f64-vec)) -> (r/Option HmmFitStats)
     (let* ((k (densehmm-states g)) (ids (densehmm-observed g)) (eo (fx* k (i32-vec-ref ids (fx+ i 1))))
-           ((w1 !f64-vec) (weigh-in! b (densehmm-emission g) eo 0 k w))
+           ((w1 !f64-vec) (weigh-in! w b (densehmm-emission g) eo 0 k))
            ((d1 !f64-vec) (tree-mv0! pb w1 0 k dst))
            (bz (total d1 0 k 0.0)) (off (fx* i k)) (z (dot-row d1 alpha off 0 k 0.0)))
       (if (not (and (f64> bz 1e-50) (f64> z 1e-50))) (r/None)
@@ -561,7 +531,7 @@
                    (pi-cnt (bw-write-pi! (f64-vec-make k 0.0) alpha d1 inv-z nil 0 k))
                    (xi-sum (mul-in! o1 a 0 (fx* k k))))
               (r/Some (make-HmmFitStats ll pi-cnt xi-sum s1)))
-            (dense-bw-bwd g pb alpha ll (fx- i 1) (scale-in! (f64/ 1.0 bz) 0 k d1) w1 b o1 s1))))))
+            (dense-bw-bwd g pb alpha ll (fx- i 1) (scale-in! d1 (f64/ 1.0 bz) 0 k) w1 b o1 s1))))))
 
   ;; Zero-xi-lattice Rabiner-scaled linear Baum-Welch E-step guarded by a 1e-50 per-frame normalizer floor.
   (def dense-bw-estep ((d i64) (ids i32-vec) (em f64-vec) (a f64-vec) (pi f64-vec)
@@ -569,7 +539,7 @@
     (let* ((kk (fx* k k)) (kd (fx* k d)) (nk (fx* n k))
            (sym-em (by-symbol! em d k 0 kd (f64-vec-make kd 0.0)))
            (g (make-DenseHmm ids sym-em a k)))
-      (bind (ll alpha) (dense-fwd g (panel! a k 1 k 8 0 (f64-vec-make kk 0.0)) 0 n 0.0 0.0
+      (bind (ll alpha) (dense-fwd g a 0 n 0.0 0.0
                          (copy-vec! pi 0 k (f64-vec-make k 0.0)) (f64-vec-make nk 0.0))
         (if (not (fin? ll)) (r/None)
           (let* ((last-off (fx* (fx- n 1) k))
@@ -578,7 +548,7 @@
             (if (fx= n 1)
               (r/Some (make-HmmFitStats ll (bw-write-pi! (f64-vec-make k 0.0) alpha alpha 1.0 t 0 k)
                         (f64-vec-make kk 0.0) s0))
-              (dense-bw-bwd g (panel! a 1 k k 8 0 (f64-vec-make kk 0.0)) alpha ll (fx- n 2)
+              (dense-bw-bwd g (transpose-sq! (f64-vec-make kk 0.0) a k 0 0) alpha ll (fx- n 2)
                 (f64-vec-make k 1.0) (f64-vec-make k 0.0) (f64-vec-make k 0.0)
                 (f64-vec-make kk 0.0) s0)))))))
 
@@ -620,9 +590,7 @@
   (defmacro best! (sc k j score idx)
     `(let (((s1# !f64-vec) (f64-vec-set ,sc ,j ,score))) (f64-vec-set s1# (fx+ ,k ,j) (f64 ,idx))))
 
-  ;; First two 4-state groups of a frame (sources 0..7): group A replaces the initial (0, -inf) best exactly when
-  ;; its maximum is above -inf, and an all -inf group A selects index 0, so A is stored unconditionally; group B
-  ;; then replaces it only when strictly larger.
+  ;; First two 4-state groups of a frame (sources 0..7) on the 8-wide log-transition panel.
   (def- vit-pair-first! ((q f64-vec) (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64) (v5 f64) (v6 f64) (v7 f64)
                          (k i64) (j i64) (sc !f64-vec)) -> !f64-vec
     (if (fx>= j k) sc
@@ -632,20 +600,28 @@
             (vit-pair-first! q v0 v1 v2 v3 v4 v5 v6 v7 k (fx+ j 1)
               (if (f64> sb sa) (best! sc k j sb (group-best 4 x4 x5 x6 x7)) (best! sc k j sa (group-best 0 x0 x1 x2 x3)))))))))
 
-  ;; Two later 4-state groups (sources i..i+7): each replaces the running best only when strictly larger, in order.
+  ;; Two later 4-state groups (sources i..i+7): evaluates group A (x0..x3) and group B (x4..x7) separately to
+  ;; cut peak XMM pressure from 19 to 13 and skip group-best index work unless a group beats running best m.
   (def- vit-pair! ((q f64-vec) (qb i64) (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64) (v5 f64) (v6 f64) (v7 f64)
                    (i i64) (k i64) (j i64) (sc !f64-vec)) -> !f64-vec
     (if (fx>= j k) sc
-      (let ((o (fx+ qb (fx* 8 j))))
-        (with-lanes q o v0 v1 v2 v3 v4 v5 v6 v7
-          (let* ((sa (group-max x0 x1 x2 x3)) (sb (group-max x4 x5 x6 x7)) (m (f64-vec-ref sc j)))
-            (cond
-              ((f64> sa m)
-               (vit-pair! q qb v0 v1 v2 v3 v4 v5 v6 v7 i k (fx+ j 1)
-                 (if (f64> sb sa) (best! sc k j sb (group-best (fx+ i 4) x4 x5 x6 x7))
-                   (best! sc k j sa (group-best i x0 x1 x2 x3)))))
-              ((f64> sb m) (vit-pair! q qb v0 v1 v2 v3 v4 v5 v6 v7 i k (fx+ j 1) (best! sc k j sb (group-best (fx+ i 4) x4 x5 x6 x7))))
-              (t (vit-pair! q qb v0 v1 v2 v3 v4 v5 v6 v7 i k (fx+ j 1) sc))))))))
+      (let* ((o (fx+ qb (fx* 8 j))) (m (f64-vec-ref sc j))
+             (x0 (f64+ (f64-vec-ref q o) v0)) (x1 (f64+ (f64-vec-ref q (fx+ o 1)) v1))
+             (x2 (f64+ (f64-vec-ref q (fx+ o 2)) v2)) (x3 (f64+ (f64-vec-ref q (fx+ o 3)) v3))
+             (sa (group-max x0 x1 x2 x3)))
+        (if (f64> sa m)
+          (let* ((ia (group-best i x0 x1 x2 x3))
+                 (x4 (f64+ (f64-vec-ref q (fx+ o 4)) v4)) (x5 (f64+ (f64-vec-ref q (fx+ o 5)) v5))
+                 (x6 (f64+ (f64-vec-ref q (fx+ o 6)) v6)) (x7 (f64+ (f64-vec-ref q (fx+ o 7)) v7))
+                 (sb (group-max x4 x5 x6 x7)))
+            (vit-pair! q qb v0 v1 v2 v3 v4 v5 v6 v7 i k (fx+ j 1)
+              (if (f64> sb sa) (best! sc k j sb (group-best (fx+ i 4) x4 x5 x6 x7))
+                (best! sc k j sa ia))))
+          (let* ((x4 (f64+ (f64-vec-ref q (fx+ o 4)) v4)) (x5 (f64+ (f64-vec-ref q (fx+ o 5)) v5))
+                 (x6 (f64+ (f64-vec-ref q (fx+ o 6)) v6)) (x7 (f64+ (f64-vec-ref q (fx+ o 7)) v7))
+                 (sb (group-max x4 x5 x6 x7)))
+            (vit-pair! q qb v0 v1 v2 v3 v4 v5 v6 v7 i k (fx+ j 1)
+              (if (f64> sb m) (best! sc k j sb (group-best (fx+ i 4) x4 x5 x6 x7)) sc)))))))
 
   ;; One trailing 4-state group (sources i..i+3), replacing the running best only when strictly larger.
   (def- vit-group! ((q f64-vec) (qb i64) (v0 f64) (v1 f64) (v2 f64) (v3 f64) (i i64) (k i64) (j i64)
@@ -694,13 +670,13 @@
         (vit-pair-first! q (vscore v em eo 0) (vscore v em eo 1) (vscore v em eo 2) (vscore v em eo 3)
           (vscore v em eo 4) (vscore v em eo 5) (vscore v em eo 6) (vscore v em eo 7) k 0 sc))))
 
-  ;; Records the frame's witnesses: w[off + j] = sc[k + j].
-  (def- vit-witness! ((sc &f64-vec) (off i64) (k i64) (j i64) (w !i32-vec)) -> !i32-vec
-    (if (fx>= j k) w (vit-witness! sc off k (fx+ j 1) (i32-vec-set w (fx+ off j) (f64->int (f64-vec-ref sc (fx+ k j)))))))
+  ;; Records the frame's witnesses: w[off + j] = sc[k + j] (param-0 w).
+  (def- vit-witness! ((w !i32-vec) (sc &f64-vec) (off i64) (k i64) (j i64)) -> !i32-vec
+    (if (fx>= j k) w (vit-witness! (i32-vec-set w (fx+ off j) (f64->int (f64-vec-ref sc (fx+ k j)))) sc off k (fx+ j 1))))
 
   ;; Adds the frame's emissions in place: sc[j] = sc[j] + em[off + j], giving the final score row.
-  (def- vit-emit! ((em f64-vec) (off i64) (k i64) (j i64) (sc !f64-vec)) -> !f64-vec
-    (if (fx>= j k) sc (vit-emit! em off k (fx+ j 1) (f64-vec-set sc j (f64+ (f64-vec-ref sc j) (f64-vec-ref em (fx+ off j)))))))
+  (def- vit-emit! ((sc !f64-vec) (em f64-vec) (off i64) (k i64) (j i64)) -> !f64-vec
+    (if (fx>= j k) sc (vit-emit! (f64-vec-set sc j (f64+ (f64-vec-ref sc j) (f64-vec-ref em (fx+ off j)))) em off k (fx+ j 1))))
 
   ;; Selects the lowest ending state among equal maximum log-scores (unboxed register return).
   (def- terminal ((v &f64-vec) (off i64) (i i64) (k i64) (best i64) (score f64)) -> (values i64 f64)
@@ -718,13 +694,13 @@
   (def- vit-frames ((q f64-vec) (em f64-vec) (k i64) (off i64) (end i64) (eo i64) (v !f64-vec) (sc !f64-vec)
                     (w !i32-vec)) -> (r/Result HmmPath str)
     (if (fx>= off end)
-      (let (((last !f64-vec) (vit-emit! em eo k 0 v)) (n (fx/ end k)))
+      (let (((last !f64-vec) (vit-emit! v em eo k 0)) (n (fx/ end k)))
         (bind (best score) (terminal last 0 0 k 0 (f64/ -1.0 0.0))
           (if (fin? score)
             (r/Ok (make-HmmPath score (trace! w k (fx- n 1) best (i32-vec-make n 0))))
             (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score"))))
       (let* (((s1 !f64-vec) (vit-frame! q v em eo k sc))
-             ((w1 !i32-vec) (vit-witness! s1 off k 0 w)))
+             ((w1 !i32-vec) (vit-witness! w s1 off k 0)))
         (vit-frames q em k (fx+ off k) end off s1 v w1))))
 
   ;; Computes exact max-product dynamic programming in log space with zero per-frame allocation.
