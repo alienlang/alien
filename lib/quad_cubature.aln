@@ -6,12 +6,15 @@
 ;;; integrands, initial per-axis split grids, and deterministic pmap-vec parallel multi-box refinement.
 
 (module quad_cubature
-  (export QuadNdFn QuadNdVecFn
+  (export QuadNdFn QuadNdVecFn QuadBox3Fn QuadBox4Fn
           QuadVecResult quad-vec-result-valid? quad-vec-result-check
           quad-vec-result-values quad-vec-result-abserrs quad-vec-result-neval
           quad-vec-result-nsub quad-vec-result-converged? quad-vec-result-status
           quad-gm7 quad-hcubature quad-hcubature-vec
-          quad-hcubature-par quad-hcubature-vec-par quad-hcubature-grid)
+          quad-hcubature-par quad-hcubature-vec-par quad-hcubature-grid
+          quad-gm7-finish-3d quad-gm7-finish-4d
+          quad-hcubature-3d-box quad-hcubature-4d-box
+          define-hcubature-3d define-hcubature-4d)
 
   (import result :as r)
   (import quad_gk :as qk)
@@ -21,6 +24,12 @@
 
   ;; Vector-valued N-dimensional integrand f(x) -> f64-vec of length ncomp.
   (type QuadNdVecFn (fn (f64-vec) f64-vec))
+
+  ;; Specialized 3D box evaluator returning (val, err, ax, ok).
+  (type QuadBox3Fn (fn (f64 f64 f64 f64 f64 f64) (values f64 f64 i64 bool)))
+
+  ;; Specialized 4D box evaluator returning (val, err, ax, ok).
+  (type QuadBox4Fn (fn (f64 f64 f64 f64 f64 f64 f64 f64) (values f64 f64 i64 bool)))
 
   ;; Hard ceilings matching runtime packed vectors and Genz-Malik dimension range.
   (def- vec-cap () -> i64 33554432)
@@ -815,7 +824,6 @@
                           ((hp2 !f64-vec) (iheap-push hp1 (fx- n 1) el (f64 top)))
                           ((hp3 !f64-vec) (iheap-push hp2 n er (f64 n))))
                      (hcub-finish-m f d stride npts atol rtol cap max-ev buf2 hp3 ncap n1 nev1 area1 esum1 ebnd)))))))))))
-
   ;; Reads d <= 12 contiguous lanes from !f64-vec buf[off..] via direct f64-vec-set (zero cons allocs, borrows buf).
   (defmacro read-d (buf off d)
     `(let ((rb-o# ,off) (rb-d# ,d))
@@ -991,6 +999,16 @@
         ((not (qk/quad-tol-valid? atol rtol)) (r/Err "quad-hcubature: invalid tolerances"))
         ((not (int-in? max-subdiv 1 (to-fx (qk/quad-limits-max-subdiv raw-lim))))
          (r/Err "quad-hcubature: max-subdiv out of range"))
+        ((fx= d 3)
+         (quad-hcubature-3d-box
+           (lambda ((c0 f64) (c1 f64) (c2 f64) (h0 f64) (h1 f64) (h2 f64)) -> (values f64 f64 i64 bool)
+             (gm7-box-3d f c0 c1 c2 h0 h1 h2))
+           a b atol rtol max-subdiv raw-lim))
+        ((fx= d 4)
+         (quad-hcubature-4d-box
+           (lambda ((c0 f64) (c1 f64) (c2 f64) (c3 f64) (h0 f64) (h1 f64) (h2 f64) (h3 f64)) -> (values f64 f64 i64 bool)
+             (gm7-box-4d f c0 c1 c2 c3 h0 h1 h2 h3))
+           a b atol rtol max-subdiv raw-lim))
         (t
          (let* ((cap (to-fx max-subdiv)) (stride (fx+ (fx* 2 d) 3)) (npts (gm-npts d))
                 (max-ev (to-fx (qk/quad-limits-max-evals raw-lim)))
@@ -1672,4 +1690,327 @@
                           (t
                            (let ((hp (vec-make cap (make-boxvecres c0 h0 v0 e0 em0 ax0 t))))
                              (hcub-vec-par-loop f d m npts atol rtol cap max-ev (to-fx workers)
-                               hp 1 npts))))))))))))))))))
+                               hp 1 npts)))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-Alloc Compile-Time Specialized 3D & 4D Genz-Malik HCubature
+  ;; ---------------------------------------------------------------------------
+
+  ;; Combines 3D Genz-Malik orbit sums (s1..s5) into (val, err, ax, ok).
+  (def quad-gm7-finish-3d ((s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64)
+                           (h0 f64) (h1 f64) (h2 f64) (ax i64)) -> (values f64 f64 i64 bool)
+    (let* ((vol (f64* (f64* (f64* 2.0 h0) (f64* 2.0 h1)) (f64* 2.0 h2)))
+           (r7 (f64+ (f64+ (f64+ (f64+ (f64* -0.5556063608189808 s1) (f64* 0.14936747447035513 s2))
+                                 (f64* 0.03149926332368033 s3))
+                           (f64* 0.010161052685058172 s4)) (f64* 0.04355916272925875 s5)))
+           (r5 (f64+ (f64+ (f64+ (f64* -2.2921810699588477 s1) (f64* 0.5041152263374485 s2))
+                           (f64* -0.02400548696844993 s3)) (f64* 0.03429355281207133 s4)))
+           (i7 (if (f64= vol 0.0) (f64* (f64* (f64* r7 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* vol r7)))
+           (i5 (if (f64= vol 0.0) (f64* (f64* (f64* r5 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* vol r5)))
+           (err (ab (f64- i7 i5))))
+      (if (and (fin i7) (fin err)) (values i7 err ax t) (values 0.0 0.0 -1 nil))))
+
+  ;; Combines 4D Genz-Malik orbit sums (s1..s5) into (val, err, ax, ok).
+  (def quad-gm7-finish-4d ((s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64)
+                           (h0 f64) (h1 f64) (h2 f64) (h3 f64) (ax i64)) -> (values f64 f64 i64 bool)
+    (let* ((vol (f64* (f64* (f64* (f64* 2.0 h0) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* 2.0 h3)))
+           (r7 (f64+ (f64+ (f64+ (f64+ (f64* -0.876695625666819 s1) (f64* 0.14936747447035513 s2))
+                                 (f64* 0.011177157953563989 s3))
+                           (f64* 0.010161052685058172 s4)) (f64* 0.021779581364629374 s5)))
+           (r5 (f64+ (f64+ (f64+ (f64* -3.1152263374485595 s1) (f64* 0.5041152263374485 s2))
+                           (f64* -0.09259259259259259 s3)) (f64* 0.03429355281207133 s4)))
+           (i7 (if (f64= vol 0.0) (f64* (f64* (f64* (f64* r7 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* 2.0 h3)) (f64* vol r7)))
+           (i5 (if (f64= vol 0.0) (f64* (f64* (f64* (f64* r5 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* 2.0 h3)) (f64* vol r5)))
+           (err (ab (f64- i7 i5))))
+      (if (and (fin i7) (fin err)) (values i7 err ax t) (values 0.0 0.0 -1 nil))))
+
+  ;; Adaptive 3D indexed-heap loop calling a specialized zero-alloc QuadBox3Fn.
+  (def- hcub-3d-loop ((bfn QuadBox3Fn) (atol f64) (rtol f64) (cap i64) (max-ev i64)
+                      (buf !f64-vec) (hp !f64-vec) (bcap i64) (n i64) (neval i64)
+                      (area f64) (errsum f64)) -> (r/Result qk/QuadResult str)
+    (let* ((e0 (f64-vec-ref hp 0)) (top (to-fx (f64->int (f64-vec-ref hp 1))))
+           (off (fx* top 9)) (v0 (f64-vec-ref buf (fx+ off 6)))
+           (ax (to-fx (f64->int (f64-vec-ref buf (fx+ off 8))))))
+      (if (fx< ax 0)
+        (bind ((sv f64) (se f64)) (iheap-resum buf hp 0 n 9 6 0.0 0.0)
+          (qk/quad-make-result sv se neval n nil 'roundoff))
+        (let* ((c0 (f64-vec-ref buf off)) (c1 (f64-vec-ref buf (fx+ off 1))) (c2 (f64-vec-ref buf (fx+ off 2)))
+               (h0 (f64-vec-ref buf (fx+ off 3))) (h1 (f64-vec-ref buf (fx+ off 4))) (h2 (f64-vec-ref buf (fx+ off 5)))
+               (nh0 (if (fx= ax 0) (f64* 0.5 h0) h0)) (nh1 (if (fx= ax 1) (f64* 0.5 h1) h1))
+               (nh2 (if (fx= ax 2) (f64* 0.5 h2) h2))
+               (l0 (if (fx= ax 0) (f64- c0 nh0) c0)) (r0 (if (fx= ax 0) (f64+ c0 nh0) c0))
+               (l1 (if (fx= ax 1) (f64- c1 nh1) c1)) (r1 (if (fx= ax 1) (f64+ c1 nh1) c1))
+               (l2 (if (fx= ax 2) (f64- c2 nh2) c2)) (r2 (if (fx= ax 2) (f64+ c2 nh2) c2)))
+          (bind ((vl f64) (el f64) (axl i64) (okl bool)) (bfn l0 l1 l2 nh0 nh1 nh2)
+            (if (not okl) (r/Err "quad-hcubature: non-finite integrand")
+              (bind ((vr f64) (er f64) (axr i64) (okr bool)) (bfn r0 r1 r2 nh0 nh1 nh2)
+                (if (not okr) (r/Err "quad-hcubature: non-finite integrand")
+                  (let* ((n1 (fx+ n 1)) (nev1 (fx+ neval 66))
+                         (area1 (f64+ area (f64- (f64+ vl vr) v0)))
+                         (esum1 (fmax2 0.0 (f64+ errsum (f64- (f64+ el er) e0))))
+                         (ebnd (fmax2 atol (f64* rtol (ab area1))))
+                         (grow (fx> n1 bcap))
+                         (ncap (if grow (let ((d2 (fxshl bcap 1))) (if (fx< d2 cap) d2 cap)) bcap))
+                         ((buf0 !f64-vec) (if grow (copy-lanes (f64-vec-make (fx* ncap 9) 0.0) 0 buf 0 0 (fx* n 9)) buf))
+                         ((hp0 !f64-vec) (if grow (copy-lanes (f64-vec-make (fxshl ncap 1) 0.0) 0 hp 0 0 (fxshl n 1)) hp))
+                         ((buf1 !f64-vec) (box3-put buf0 off l0 l1 l2 nh0 nh1 nh2 vl el axl))
+                         ((buf2 !f64-vec) (box3-put buf1 (fx* n 9) r0 r1 r2 nh0 nh1 nh2 vr er axr))
+                         ((hp1 !f64-vec) (iheap-drop hp0 n))
+                         ((hp2 !f64-vec) (iheap-push hp1 (fx- n 1) el (f64 top)))
+                         ((hp3 !f64-vec) (iheap-push hp2 n er (f64 n))))
+                    (cond
+                      ((fle esum1 ebnd)
+                       (bind ((sv f64) (se f64)) (iheap-resum buf2 hp3 0 n1 9 6 0.0 0.0)
+                         (cond
+                           ((fle se (fmax2 atol (f64* rtol (ab sv)))) (qk/quad-make-result sv se nev1 n1 t 'ok))
+                           ((or (fx>= n1 cap) (fx> (fx+ nev1 66) max-ev))
+                            (qk/quad-make-result sv se nev1 n1 nil (if (fx>= n1 cap) 'max-subdiv 'max-evals)))
+                           (t (hcub-3d-loop bfn atol rtol cap max-ev buf2 hp3 ncap n1 nev1 sv se)))))
+                      ((or (fx>= n1 cap) (fx> (fx+ nev1 66) max-ev))
+                       (bind ((sv f64) (se f64)) (iheap-resum buf2 hp3 0 n1 9 6 0.0 0.0)
+                         (qk/quad-make-result sv se nev1 n1 nil (if (fx>= n1 cap) 'max-subdiv 'max-evals))))
+                      (t (hcub-3d-loop bfn atol rtol cap max-ev buf2 hp3 ncap n1 nev1 area1 esum1))))))))))))
+
+  ;; Adaptive 4D indexed-heap loop calling a specialized zero-alloc QuadBox4Fn.
+  (def- hcub-4d-loop ((bfn QuadBox4Fn) (atol f64) (rtol f64) (cap i64) (max-ev i64)
+                      (buf !f64-vec) (hp !f64-vec) (bcap i64) (n i64) (neval i64)
+                      (area f64) (errsum f64)) -> (r/Result qk/QuadResult str)
+    (let* ((e0 (f64-vec-ref hp 0)) (top (to-fx (f64->int (f64-vec-ref hp 1))))
+           (off (fx* top 11)) (v0 (f64-vec-ref buf (fx+ off 8)))
+           (ax (to-fx (f64->int (f64-vec-ref buf (fx+ off 10))))))
+      (if (fx< ax 0)
+        (bind ((sv f64) (se f64)) (iheap-resum buf hp 0 n 11 8 0.0 0.0)
+          (qk/quad-make-result sv se neval n nil 'roundoff))
+        (let* ((c0 (f64-vec-ref buf off)) (c1 (f64-vec-ref buf (fx+ off 1)))
+               (c2 (f64-vec-ref buf (fx+ off 2))) (c3 (f64-vec-ref buf (fx+ off 3)))
+               (h0 (f64-vec-ref buf (fx+ off 4))) (h1 (f64-vec-ref buf (fx+ off 5)))
+               (h2 (f64-vec-ref buf (fx+ off 6))) (h3 (f64-vec-ref buf (fx+ off 7)))
+               (nh0 (if (fx= ax 0) (f64* 0.5 h0) h0)) (nh1 (if (fx= ax 1) (f64* 0.5 h1) h1))
+               (nh2 (if (fx= ax 2) (f64* 0.5 h2) h2)) (nh3 (if (fx= ax 3) (f64* 0.5 h3) h3))
+               (l0 (if (fx= ax 0) (f64- c0 nh0) c0)) (r0 (if (fx= ax 0) (f64+ c0 nh0) c0))
+               (l1 (if (fx= ax 1) (f64- c1 nh1) c1)) (r1 (if (fx= ax 1) (f64+ c1 nh1) c1))
+               (l2 (if (fx= ax 2) (f64- c2 nh2) c2)) (r2 (if (fx= ax 2) (f64+ c2 nh2) c2))
+               (l3 (if (fx= ax 3) (f64- c3 nh3) c3)) (r3 (if (fx= ax 3) (f64+ c3 nh3) c3)))
+          (bind ((vl f64) (el f64) (axl i64) (okl bool)) (bfn l0 l1 l2 l3 nh0 nh1 nh2 nh3)
+            (if (not okl) (r/Err "quad-hcubature: non-finite integrand")
+              (bind ((vr f64) (er f64) (axr i64) (okr bool)) (bfn r0 r1 r2 r3 nh0 nh1 nh2 nh3)
+                (if (not okr) (r/Err "quad-hcubature: non-finite integrand")
+                  (let* ((n1 (fx+ n 1)) (nev1 (fx+ neval 114))
+                         (area1 (f64+ area (f64- (f64+ vl vr) v0)))
+                         (esum1 (fmax2 0.0 (f64+ errsum (f64- (f64+ el er) e0))))
+                         (ebnd (fmax2 atol (f64* rtol (ab area1))))
+                         (grow (fx> n1 bcap))
+                         (ncap (if grow (let ((d2 (fxshl bcap 1))) (if (fx< d2 cap) d2 cap)) bcap))
+                         ((buf0 !f64-vec) (if grow (copy-lanes (f64-vec-make (fx* ncap 11) 0.0) 0 buf 0 0 (fx* n 11)) buf))
+                         ((hp0 !f64-vec) (if grow (copy-lanes (f64-vec-make (fxshl ncap 1) 0.0) 0 hp 0 0 (fxshl n 1)) hp))
+                         ((buf1 !f64-vec) (box4-put buf0 off l0 l1 l2 l3 nh0 nh1 nh2 nh3 vl el axl))
+                         ((buf2 !f64-vec) (box4-put buf1 (fx* n 11) r0 r1 r2 r3 nh0 nh1 nh2 nh3 vr er axr))
+                         ((hp1 !f64-vec) (iheap-drop hp0 n))
+                         ((hp2 !f64-vec) (iheap-push hp1 (fx- n 1) el (f64 top)))
+                         ((hp3 !f64-vec) (iheap-push hp2 n er (f64 n))))
+                    (cond
+                      ((fle esum1 ebnd)
+                       (bind ((sv f64) (se f64)) (iheap-resum buf2 hp3 0 n1 11 8 0.0 0.0)
+                         (cond
+                           ((fle se (fmax2 atol (f64* rtol (ab sv)))) (qk/quad-make-result sv se nev1 n1 t 'ok))
+                           ((or (fx>= n1 cap) (fx> (fx+ nev1 114) max-ev))
+                            (qk/quad-make-result sv se nev1 n1 nil (if (fx>= n1 cap) 'max-subdiv 'max-evals)))
+                           (t (hcub-4d-loop bfn atol rtol cap max-ev buf2 hp3 ncap n1 nev1 sv se)))))
+                      ((or (fx>= n1 cap) (fx> (fx+ nev1 114) max-ev))
+                       (bind ((sv f64) (se f64)) (iheap-resum buf2 hp3 0 n1 11 8 0.0 0.0)
+                         (qk/quad-make-result sv se nev1 n1 nil (if (fx>= n1 cap) 'max-subdiv 'max-evals))))
+                      (t (hcub-4d-loop bfn atol rtol cap max-ev buf2 hp3 ncap n1 nev1 area1 esum1))))))))))))
+
+  ;; Checked 3D HCubature driver accepting a compile-time specialized QuadBox3Fn.
+  (def (quad-hcubature-3d-box a) ((bfn QuadBox3Fn) (a f64-vec) (b f64-vec) (atol f64) (rtol f64)
+                                  (max-subdiv int) (raw-lim a)) -> (r/Result qk/QuadResult str)
+    (cond
+      ((not (qk/quad-limits-valid? raw-lim)) (r/Err "quad-hcubature: invalid limits"))
+      ((or (not (fx= (len a) 3)) (not (fx= (len b) 3))) (r/Err "quad-hcubature: expected 3D bounds"))
+      ((not (and (qk/quad-f64-vec-finite? a) (qk/quad-f64-vec-finite? b))) (r/Err "quad-hcubature: non-finite bounds"))
+      ((not (qk/quad-tol-valid? atol rtol)) (r/Err "quad-hcubature: invalid tolerances"))
+      ((not (int-in? max-subdiv 1 (to-fx (qk/quad-limits-max-subdiv raw-lim)))) (r/Err "quad-hcubature: max-subdiv out of range"))
+      (t (let* ((cap (to-fx max-subdiv)) (max-ev (to-fx (qk/quad-limits-max-evals raw-lim)))
+                (max-ln (to-fx (qk/quad-limits-max-lanes raw-lim))))
+           (cond
+             ((or (fx> (fx* cap 9) max-ln) (fx> (fx* cap 9) (vec-cap))) (r/Err "quad-hcubature: workspace exceeds max-lanes limit"))
+             ((fx< max-ev 33) (r/Err "quad-hcubature: max-evals below single box"))
+             (t (let* ((a0 (f64-vec-ref a 0)) (b0 (f64-vec-ref b 0)) (a1 (f64-vec-ref a 1)) (b1 (f64-vec-ref b 1))
+                       (a2 (f64-vec-ref a 2)) (b2 (f64-vec-ref b 2))
+                       (c0 (f64+ (f64* 0.5 a0) (f64* 0.5 b0))) (h0 (f64- (f64* 0.5 b0) (f64* 0.5 a0)))
+                       (c1 (f64+ (f64* 0.5 a1) (f64* 0.5 b1))) (h1 (f64- (f64* 0.5 b1) (f64* 0.5 a1)))
+                       (c2 (f64+ (f64* 0.5 a2) (f64* 0.5 b2))) (h2 (f64- (f64* 0.5 b2) (f64* 0.5 a2)))
+                       (vol (f64* (f64* (f64- b0 a0) (f64- b1 a1)) (f64- b2 a2))))
+                  (cond
+                    ((not (fin vol)) (r/Err "quad-hcubature: box volume overflow"))
+                    ((or (f64= a0 b0) (f64= a1 b1) (f64= a2 b2)) (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
+                    (t (bind ((v0 f64) (e0 f64) (ax0 i64) (ok0 bool)) (bfn c0 c1 c2 h0 h1 h2)
+                         (if (not ok0) (r/Err "quad-hcubature: non-finite integrand")
+                           (let ((ebnd (fmax2 atol (f64* rtol (ab v0)))))
+                             (cond
+                               ((fle e0 ebnd) (qk/quad-make-result v0 e0 33 1 t 'ok))
+                               ((or (fx<= cap 1) (fx> 99 max-ev))
+                                (qk/quad-make-result v0 e0 33 1 nil (if (fx<= cap 1) 'max-subdiv 'max-evals)))
+                               (t (let* ((bcap (if (fx< cap 64) cap 64))
+                                         ((buf !f64-vec) (box3-put (f64-vec-make (fx* bcap 9) 0.0) 0 c0 c1 c2 h0 h1 h2 v0 e0 ax0))
+                                         ((hp !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make (fxshl bcap 1) 0.0) 0 e0) 1 0.0)))
+                                    (hcub-3d-loop bfn atol rtol cap max-ev buf hp bcap 1 33 v0 e0))))))))))))))))
+
+  ;; Checked 4D HCubature driver accepting a compile-time specialized QuadBox4Fn.
+  (def (quad-hcubature-4d-box a) ((bfn QuadBox4Fn) (a f64-vec) (b f64-vec) (atol f64) (rtol f64)
+                                  (max-subdiv int) (raw-lim a)) -> (r/Result qk/QuadResult str)
+    (cond
+      ((not (qk/quad-limits-valid? raw-lim)) (r/Err "quad-hcubature: invalid limits"))
+      ((or (not (fx= (len a) 4)) (not (fx= (len b) 4))) (r/Err "quad-hcubature: expected 4D bounds"))
+      ((not (and (qk/quad-f64-vec-finite? a) (qk/quad-f64-vec-finite? b))) (r/Err "quad-hcubature: non-finite bounds"))
+      ((not (qk/quad-tol-valid? atol rtol)) (r/Err "quad-hcubature: invalid tolerances"))
+      ((not (int-in? max-subdiv 1 (to-fx (qk/quad-limits-max-subdiv raw-lim)))) (r/Err "quad-hcubature: max-subdiv out of range"))
+      (t (let* ((cap (to-fx max-subdiv)) (max-ev (to-fx (qk/quad-limits-max-evals raw-lim)))
+                (max-ln (to-fx (qk/quad-limits-max-lanes raw-lim))))
+           (cond
+             ((or (fx> (fx* cap 11) max-ln) (fx> (fx* cap 11) (vec-cap))) (r/Err "quad-hcubature: workspace exceeds max-lanes limit"))
+             ((fx< max-ev 57) (r/Err "quad-hcubature: max-evals below single box"))
+             (t (let* ((a0 (f64-vec-ref a 0)) (b0 (f64-vec-ref b 0)) (a1 (f64-vec-ref a 1)) (b1 (f64-vec-ref b 1))
+                       (a2 (f64-vec-ref a 2)) (b2 (f64-vec-ref b 2)) (a3 (f64-vec-ref a 3)) (b3 (f64-vec-ref b 3))
+                       (c0 (f64+ (f64* 0.5 a0) (f64* 0.5 b0))) (h0 (f64- (f64* 0.5 b0) (f64* 0.5 a0)))
+                       (c1 (f64+ (f64* 0.5 a1) (f64* 0.5 b1))) (h1 (f64- (f64* 0.5 b1) (f64* 0.5 a1)))
+                       (c2 (f64+ (f64* 0.5 a2) (f64* 0.5 b2))) (h2 (f64- (f64* 0.5 b2) (f64* 0.5 a2)))
+                       (c3 (f64+ (f64* 0.5 a3) (f64* 0.5 b3))) (h3 (f64- (f64* 0.5 b3) (f64* 0.5 a3)))
+                       (vol (f64* (f64* (f64- b0 a0) (f64- b1 a1)) (f64* (f64- b2 a2) (f64- b3 a3)))))
+                  (cond
+                    ((not (fin vol)) (r/Err "quad-hcubature: box volume overflow"))
+                    ((or (f64= a0 b0) (f64= a1 b1) (f64= a2 b2) (f64= a3 b3)) (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
+                    (t (bind ((v0 f64) (e0 f64) (ax0 i64) (ok0 bool)) (bfn c0 c1 c2 c3 h0 h1 h2 h3)
+                         (if (not ok0) (r/Err "quad-hcubature: non-finite integrand")
+                           (let ((ebnd (fmax2 atol (f64* rtol (ab v0)))))
+                             (cond
+                               ((fle e0 ebnd) (qk/quad-make-result v0 e0 57 1 t 'ok))
+                               ((or (fx<= cap 1) (fx> 171 max-ev))
+                                (qk/quad-make-result v0 e0 57 1 nil (if (fx<= cap 1) 'max-subdiv 'max-evals)))
+                               (t (let* ((bcap (if (fx< cap 64) cap 64))
+                                         ((buf !f64-vec) (box4-put (f64-vec-make (fx* bcap 11) 0.0) 0 c0 c1 c2 c3 h0 h1 h2 h3 v0 e0 ax0))
+                                         ((hp !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make (fxshl bcap 1) 0.0) 0 e0) 1 0.0)))
+                                    (hcub-4d-loop bfn atol rtol cap max-ev buf hp bcap 1 57 v0 e0))))))))))))))))
+
+  ;; Generates a zero-alloc compile-time specialized 3D Genz-Malik HCubature solver over raw unboxed (x0, x1, x2).
+  (defmacro define-hcubature-3d (name vars body)
+    (let* ((x0 (nth 0 vars)) (x1 (nth 1 vars)) (x2 (nth 2 vars))
+           (fev (sym (cat (str name) "-ev"))) (fs4 (sym (cat (str name) "-s4")))
+           (fs5 (sym (cat (str name) "-s5"))) (fbox (sym (cat (str name) "-box")))
+           (finx (lambda (e) `(let ((fn# ,e)) (f64= (f64- fn# fn#) 0.0))))
+           (absx (lambda (e) `(let ((ab# ,e)) (if (f64< ab# 0.0) (f64- 0.0 ab#) ab#))))
+           (pick (lambda (idx ci hi s1 v2 v3 bax bd4 bhw nax nd4 nhw inner)
+                   `(let* ((ahi# ,(absx hi)) (ts1# (f64* 2.0 ,s1))
+                           (d4# ,(absx `(f64- (f64- ,v3 ts1#) (f64* 7.0 (f64- ,v2 ts1#)))))
+                           (hh# (f64* 0.5 ahi#))
+                           (can# (and (f64> ahi# (f64+ (f64* 2.220446049250313e-14 (f64+ ,(absx ci) ahi#)) 2.2250738585072014e-305))
+                                      (not (f64= (f64- ,ci hh#) ,ci)) (not (f64= (f64+ ,ci hh#) ,ci))))
+                           (take# (and can# (or (fx< ,bax 0) (f64> d4# (f64* 1.1 ,bd4))
+                                                (and (not (f64< d4# (f64* 0.9 ,bd4))) (f64> ahi# ,bhw)))))
+                           (,nax (if take# ,idx ,bax)) (,nd4 (if take# d4# ,bd4)) (,nhw (if take# ahi# ,bhw)))
+                      ,inner))))
+      `(progn
+         (def- ,fev ((,x0 f64) (,x1 f64) (,x2 f64)) -> f64 ,body)
+         (def- ,fs4 ((c0 f64) (c1 f64) (c2 f64) (e0 f64) (e1 f64) (e2 f64)) -> f64
+           (let* ((p0 (f64+ c0 e0)) (m0 (f64- c0 e0)) (p1 (f64+ c1 e1)) (m1 (f64- c1 e1))
+                  (p2 (f64+ c2 e2)) (m2 (f64- c2 e2))
+                  (a0 (,fev p0 p1 c2)) (a1 (,fev p0 m1 c2)) (a2 (,fev m0 p1 c2)) (a3 (,fev m0 m1 c2))
+                  (b0 (,fev p0 c1 p2)) (b1 (,fev p0 c1 m2)) (b2 (,fev m0 c1 p2)) (b3 (,fev m0 c1 m2))
+                  (d0 (,fev c0 p1 p2)) (d1 (,fev c0 p1 m2)) (d2 (,fev c0 m1 p2)) (d3 (,fev c0 m1 m2)))
+             (f64+ (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ b0 b1) (f64+ b2 b3)))
+                   (f64+ (f64+ d0 d1) (f64+ d2 d3)))))
+         (def- ,fs5 ((m0 f64) (p0 f64) (m1 f64) (p1 f64) (m2 f64) (p2 f64)) -> f64
+           (f64+ (f64+ (f64+ (f64+ (,fev m0 m1 m2) (,fev p0 m1 m2)) (f64+ (,fev p0 p1 m2) (,fev m0 p1 m2)))
+                       (f64+ (,fev m0 p1 p2) (,fev p0 p1 p2)))
+                 (f64+ (,fev p0 m1 p2) (,fev m0 m1 p2))))
+         (def- ,fbox ((c0 f64) (c1 f64) (c2 f64) (h0 f64) (h1 f64) (h2 f64)) -> (values f64 f64 i64 bool)
+           (let* ((s1 (,fev c0 c1 c2))
+                  (q0 (f64* 0.35856858280031806 h0)) (e0 (f64* 0.9486832980505138 h0))
+                  (va2 (f64+ (,fev (f64+ c0 q0) c1 c2) (,fev (f64- c0 q0) c1 c2)))
+                  (va3 (f64+ (,fev (f64+ c0 e0) c1 c2) (,fev (f64- c0 e0) c1 c2)))
+                  (q1 (f64* 0.35856858280031806 h1)) (e1 (f64* 0.9486832980505138 h1))
+                  (vb2 (f64+ (,fev c0 (f64+ c1 q1) c2) (,fev c0 (f64- c1 q1) c2)))
+                  (vb3 (f64+ (,fev c0 (f64+ c1 e1) c2) (,fev c0 (f64- c1 e1) c2)))
+                  (q2 (f64* 0.35856858280031806 h2)) (e2 (f64* 0.9486832980505138 h2))
+                  (vg2 (f64+ (,fev c0 c1 (f64+ c2 q2)) (,fev c0 c1 (f64- c2 q2))))
+                  (vg3 (f64+ (,fev c0 c1 (f64+ c2 e2)) (,fev c0 c1 (f64- c2 e2))))
+                  (s2 (f64+ (f64+ va2 vb2) vg2)) (s3 (f64+ (f64+ va3 vb3) vg3))
+                  (s4 (,fs4 c0 c1 c2 e0 e1 e2))
+                  (u0 (f64* 0.6882472016116853 h0)) (u1 (f64* 0.6882472016116853 h1)) (u2 (f64* 0.6882472016116853 h2))
+                  (s5 (,fs5 (f64- c0 u0) (f64+ c0 u0) (f64- c1 u1) (f64+ c1 u1) (f64- c2 u2) (f64+ c2 u2))))
+             (if (not (and ,(finx 's1) ,(finx 's2) ,(finx 's3) ,(finx 's4) ,(finx 's5)))
+               (values 0.0 0.0 -1 nil)
+               ,(pick 0 'c0 'h0 's1 'va2 'va3 -1 -1.0 -1.0 'ax0 'd40 'hw0
+                  (pick 1 'c1 'h1 's1 'vb2 'vb3 'ax0 'd40 'hw0 'ax1 'd41 'hw1
+                    (pick 2 'c2 'h2 's1 'vg2 'vg3 'ax1 'd41 'hw1 'ax '_d42 '_hw2
+                      `(quad_cubature/quad-gm7-finish-3d s1 s2 s3 s4 s5 h0 h1 h2 ax)))))))
+         (def- ,name ((a f64-vec) (b f64-vec) (atol f64) (rtol f64) (max-subdiv int) (lim quad_gk/QuadLimits))
+           -> (result/Result quad_gk/QuadResult str)
+           (quad_cubature/quad-hcubature-3d-box ,fbox a b atol rtol max-subdiv lim)))))
+
+  ;; Generates a zero-alloc compile-time specialized 4D Genz-Malik HCubature solver over raw unboxed (x0, x1, x2, x3).
+  (defmacro define-hcubature-4d (name vars body)
+    (let* ((x0 (nth 0 vars)) (x1 (nth 1 vars)) (x2 (nth 2 vars)) (x3 (nth 3 vars))
+           (fev (sym (cat (str name) "-ev"))) (fs4a (sym (cat (str name) "-s4a")))
+           (fs4b (sym (cat (str name) "-s4b"))) (fs5h (sym (cat (str name) "-s5h")))
+           (fbox (sym (cat (str name) "-box")))
+           (finx (lambda (e) `(let ((fn# ,e)) (f64= (f64- fn# fn#) 0.0))))
+           (absx (lambda (e) `(let ((ab# ,e)) (if (f64< ab# 0.0) (f64- 0.0 ab#) ab#))))
+           (pick (lambda (idx ci hi s1 v2 v3 bax bd4 bhw nax nd4 nhw inner)
+                   `(let* ((ahi# ,(absx hi)) (ts1# (f64* 2.0 ,s1))
+                           (d4# ,(absx `(f64- (f64- ,v3 ts1#) (f64* 7.0 (f64- ,v2 ts1#)))))
+                           (hh# (f64* 0.5 ahi#))
+                           (can# (and (f64> ahi# (f64+ (f64* 2.220446049250313e-14 (f64+ ,(absx ci) ahi#)) 2.2250738585072014e-305))
+                                      (not (f64= (f64- ,ci hh#) ,ci)) (not (f64= (f64+ ,ci hh#) ,ci))))
+                           (take# (and can# (or (fx< ,bax 0) (f64> d4# (f64* 1.1 ,bd4))
+                                                (and (not (f64< d4# (f64* 0.9 ,bd4))) (f64> ahi# ,bhw)))))
+                           (,nax (if take# ,idx ,bax)) (,nd4 (if take# d4# ,bd4)) (,nhw (if take# ahi# ,bhw)))
+                      ,inner))))
+      `(progn
+         (def- ,fev ((,x0 f64) (,x1 f64) (,x2 f64) (,x3 f64)) -> f64 ,body)
+         (def- ,fs4a ((c0 f64) (c1 f64) (c2 f64) (c3 f64) (e0 f64) (e1 f64) (e2 f64) (e3 f64)) -> f64
+           (let* ((p0 (f64+ c0 e0)) (m0 (f64- c0 e0)) (p1 (f64+ c1 e1)) (m1 (f64- c1 e1))
+                  (p2 (f64+ c2 e2)) (m2 (f64- c2 e2)) (p3 (f64+ c3 e3)) (m3 (f64- c3 e3)))
+             (f64+ (f64+ (f64+ (f64+ (,fev p0 p1 c2 c3) (,fev p0 m1 c2 c3)) (f64+ (,fev m0 p1 c2 c3) (,fev m0 m1 c2 c3)))
+                         (f64+ (f64+ (,fev p0 c1 p2 c3) (,fev p0 c1 m2 c3)) (f64+ (,fev m0 c1 p2 c3) (,fev m0 c1 m2 c3))))
+                   (f64+ (f64+ (,fev p0 c1 c2 p3) (,fev p0 c1 c2 m3)) (f64+ (,fev m0 c1 c2 p3) (,fev m0 c1 c2 m3))))))
+         (def- ,fs4b ((c0 f64) (c1 f64) (c2 f64) (c3 f64) (e1 f64) (e2 f64) (e3 f64)) -> f64
+           (let* ((p1 (f64+ c1 e1)) (m1 (f64- c1 e1)) (p2 (f64+ c2 e2)) (m2 (f64- c2 e2))
+                  (p3 (f64+ c3 e3)) (m3 (f64- c3 e3)))
+             (f64+ (f64+ (f64+ (f64+ (,fev c0 p1 p2 c3) (,fev c0 p1 m2 c3)) (f64+ (,fev c0 m1 p2 c3) (,fev c0 m1 m2 c3)))
+                         (f64+ (f64+ (,fev c0 p1 c2 p3) (,fev c0 p1 c2 m3)) (f64+ (,fev c0 m1 c2 p3) (,fev c0 m1 c2 m3))))
+                   (f64+ (f64+ (,fev c0 c1 p2 p3) (,fev c0 c1 p2 m3)) (f64+ (,fev c0 c1 m2 p3) (,fev c0 c1 m2 m3))))))
+         (def- ,fs5h ((m0 f64) (p0 f64) (m1 f64) (p1 f64) (z2a f64) (z2b f64) (z4 f64)) -> f64
+           (f64+ (f64+ (f64+ (,fev m0 m1 z2a z4) (,fev p0 m1 z2a z4)) (f64+ (,fev p0 p1 z2a z4) (,fev m0 p1 z2a z4)))
+                 (f64+ (f64+ (,fev m0 p1 z2b z4) (,fev p0 p1 z2b z4)) (f64+ (,fev p0 m1 z2b z4) (,fev m0 m1 z2b z4)))))
+         (def- ,fbox ((c0 f64) (c1 f64) (c2 f64) (c3 f64) (h0 f64) (h1 f64) (h2 f64) (h3 f64)) -> (values f64 f64 i64 bool)
+           (let* ((s1 (,fev c0 c1 c2 c3))
+                  (q0 (f64* 0.35856858280031806 h0)) (e0 (f64* 0.9486832980505138 h0))
+                  (va2 (f64+ (,fev (f64+ c0 q0) c1 c2 c3) (,fev (f64- c0 q0) c1 c2 c3)))
+                  (va3 (f64+ (,fev (f64+ c0 e0) c1 c2 c3) (,fev (f64- c0 e0) c1 c2 c3)))
+                  (q1 (f64* 0.35856858280031806 h1)) (e1 (f64* 0.9486832980505138 h1))
+                  (vb2 (f64+ (,fev c0 (f64+ c1 q1) c2 c3) (,fev c0 (f64- c1 q1) c2 c3)))
+                  (vb3 (f64+ (,fev c0 (f64+ c1 e1) c2 c3) (,fev c0 (f64- c1 e1) c2 c3)))
+                  (q2 (f64* 0.35856858280031806 h2)) (e2 (f64* 0.9486832980505138 h2))
+                  (vg2 (f64+ (,fev c0 c1 (f64+ c2 q2) c3) (,fev c0 c1 (f64- c2 q2) c3)))
+                  (vg3 (f64+ (,fev c0 c1 (f64+ c2 e2) c3) (,fev c0 c1 (f64- c2 e2) c3)))
+                  (q3 (f64* 0.35856858280031806 h3)) (e3 (f64* 0.9486832980505138 h3))
+                  (vk2 (f64+ (,fev c0 c1 c2 (f64+ c3 q3)) (,fev c0 c1 c2 (f64- c3 q3))))
+                  (vk3 (f64+ (,fev c0 c1 c2 (f64+ c3 e3)) (,fev c0 c1 c2 (f64- c3 e3))))
+                  (s2 (f64+ (f64+ va2 vb2) (f64+ vg2 vk2))) (s3 (f64+ (f64+ va3 vb3) (f64+ vg3 vk3)))
+                  (s4 (f64+ (,fs4a c0 c1 c2 c3 e0 e1 e2 e3) (,fs4b c0 c1 c2 c3 e1 e2 e3)))
+                  (u0 (f64* 0.6882472016116853 h0)) (u1 (f64* 0.6882472016116853 h1))
+                  (u2 (f64* 0.6882472016116853 h2)) (u3 (f64* 0.6882472016116853 h3))
+                  (m0 (f64- c0 u0)) (p0 (f64+ c0 u0)) (m1 (f64- c1 u1)) (p1 (f64+ c1 u1))
+                  (m2 (f64- c2 u2)) (p2 (f64+ c2 u2))
+                  (s5 (f64+ (,fs5h m0 p0 m1 p1 m2 p2 (f64- c3 u3)) (,fs5h m0 p0 m1 p1 p2 m2 (f64+ c3 u3)))))
+             (if (not (and ,(finx 's1) ,(finx 's2) ,(finx 's3) ,(finx 's4) ,(finx 's5)))
+               (values 0.0 0.0 -1 nil)
+               ,(pick 0 'c0 'h0 's1 'va2 'va3 -1 -1.0 -1.0 'ax0 'd40 'hw0
+                  (pick 1 'c1 'h1 's1 'vb2 'vb3 'ax0 'd40 'hw0 'ax1 'd41 'hw1
+                    (pick 2 'c2 'h2 's1 'vg2 'vg3 'ax1 'd41 'hw1 'ax2 'd42 'hw2
+                      (pick 3 'c3 'h3 's1 'vk2 'vk3 'ax2 'd42 'hw2 'ax '_d43 '_hw3
+                        `(quad_cubature/quad-gm7-finish-4d s1 s2 s3 s4 s5 h0 h1 h2 h3 ax))))))))
+         (def- ,name ((a f64-vec) (b f64-vec) (atol f64) (rtol f64) (max-subdiv int) (lim quad_gk/QuadLimits))
+           -> (result/Result quad_gk/QuadResult str)
+           (quad_cubature/quad-hcubature-4d-box ,fbox a b atol rtol max-subdiv lim))))))

@@ -75,10 +75,70 @@
       (t (let* ((lx (m/log x)) (w (if (f64< lx 2.0) 1.0 (f64- lx (m/log lx)))))
            (log-halley-w lx w 40 (f64/ 0.0 0.0))))))
 
+  ;; Halley step on w*exp(w) - x with cubic convergence stopping: when |step|^3 <= 1e-17 * a^2 * |v|, v is already < 1 ULP.
+  (def- halley-w-fast ((x f64) (w f64) (left i64) (wp f64)) -> f64
+    (let* ((a (f64+ 1.0 w)) (r0 (f64- w (f64* x (m/exp (f64* -1.0 w)))))
+           (step (f64/ r0 (f64- a (f64* (f64/ (f64+ w 2.0) (f64* 2.0 a)) r0)))) (v (f64- w step))
+           (as (if (f64< step 0.0) (f64- 0.0 step) step))
+           (av (if (f64< v 0.0) (f64- 0.0 v) v)))
+      (cond
+        ((or (fx= left 0) (not (f64> as (f64* 4e-16 av)))
+             (f64< (f64* as (f64* as as)) (f64* 1e-17 (f64* (f64* a a) av)))) v)
+        ((and (f64= v wp) (not (f64= v 0.0))) (if (fx= (fxand left 1) 1) w v))
+        (t (halley-w-fast x v (fx- left 1) w)))))
+
+  ;; Log-space Halley step w + ln(|w|) = ln(|x|) with cubic convergence stopping.
+  (def- log-halley-w-fast ((lx f64) (w f64) (left i64) (wp f64)) -> f64
+    (let* ((a (f64+ w 1.0)) (d (f64+ (f64- w lx) (m/log (if (f64< w 0.0) (f64- 0.0 w) w))))
+           (step (f64/ (f64* w d) (f64+ a (f64/ d (f64* 2.0 a))))) (z (f64- w step))
+           (as (if (f64< step 0.0) (f64- 0.0 step) step))
+           (az (if (f64< z 0.0) (f64- 0.0 z) z)))
+      (cond
+        ((or (fx= left 0) (not (f64> as (f64* 4e-16 az)))
+             (f64< (f64* as (f64* as as)) (f64* 1e-17 (f64* (f64* a a) az)))) z)
+        ((and (f64= z wp) (not (f64= z 0.0))) (if (fx= (fxand left 1) 1) w z))
+        (t (log-halley-w-fast lx z (fx- left 1) w)))))
+
+  ;; Alien-only Lambert W kernel with high-accuracy minimax seeds so Halley converges in 1 step on (-1/e, 0).
+  (def- lambert-kernel-fast ((x f64) (lower bool)) -> f64
+    (cond
+      ((f64= x -0.36787944117144233) -1.0)
+      ((f64= x 0.0) x)
+      ((f64< x -0.36777944117144233)
+       (branch-w (f64- (f64+ x 0.36787944117144233) 1.2428753672788363e-17) (if lower -1.0 1.0)))
+      (lower
+       (let ((lx (m/log (f64* -1.0 x))))
+         (if (f64< x -0.015)
+           (let* ((q (f64sqrt (f64- -1.0 lx)))
+                  (w (horner q -1.0000000004188507 -1.4142136355043458 -0.6666651267282515
+                       -0.07857860996695386 0.014855435058574711 -0.0013939734778114208
+                       -0.0003637843676285214 0.00020799292159696267 -4.5727326021026546e-05
+                       4.2089793372575e-06)))
+             (log-halley-w-fast lx w 40 (f64/ 0.0 0.0)))
+           (let* ((llx (m/log (f64* -1.0 lx))) (invlx (f64/ 1.0 lx))
+                  (w (f64+ (f64- lx llx) (f64* (f64* llx invlx) (f64+ 1.0 (f64* (f64- (f64* 0.5 llx) 1.0) invlx))))))
+             (log-halley-w-fast lx w 40 (f64/ 0.0 0.0))))))
+      ((f64< x -0.02)
+       (let* ((delta (f64- (f64+ x 0.36787944117144233) 1.2428753672788363e-17))
+              (p (f64sqrt (f64* 5.43656365691809 delta)))
+              (w (f64+ -1.0 (f64* p (f64+ 1.0 (f64* p (horner p -0.33333164000994114 0.15274537848878286
+                                                        -0.07938048998033952 0.04345891311643929
+                                                        -0.023281478398950138 0.010977252179923307
+                                                        -0.003979885284923016 0.000933952730684037
+                                                        -0.0001029566364388105)))))))
+         (halley-w-fast x w 40 (f64/ 0.0 0.0))))
+      ((f64< x 0.0)
+       (let ((w (f64/ (f64* x (f64+ 1.0 (f64* 1.3333333333333333 x)))
+                      (f64+ 1.0 (f64* x (f64+ 2.3333333333333335 (f64* 0.8333333333333334 x)))))))
+         (halley-w-fast x w 40 (f64/ 0.0 0.0))))
+      ((f64< x 2.0) (halley-w-fast x (f64/ x (f64+ 1.0 x)) 40 (f64/ 0.0 0.0)))
+      (t (let* ((lx (m/log x)) (w (if (f64< lx 2.0) 1.0 (f64- lx (m/log lx)))))
+           (log-halley-w-fast lx w 40 (f64/ 0.0 0.0))))))
+
   ;; Rejects out-of-domain arguments before evaluating a real branch.
   (def- lambert ((x f64) (lower bool)) -> (r/Result f64 str)
     (if (and (finite? x) (or (f64> x -0.36787944117144233) (f64= x -0.36787944117144233)) (or (not lower) (f64< x 0.0)))
-      (finite-result (lambert-kernel x lower)) (r/Err "Lambert W: argument outside the selected real branch")))
+      (finite-result (lambert-kernel-fast x lower)) (r/Err "Lambert W: argument outside the selected real branch")))
 
   ;; Evaluates the principal real Lambert branch, including zero and the branch point.
   (def specfn-lambert-w0 ((x f64)) -> (r/Result f64 str) (lambert x nil))
@@ -209,9 +269,71 @@
   (def- zeta-sum ((s f64) (a f64) (k i64) (sum f64) (err f64)) -> f64
     (zeta-loop s (f64* -1.0 s) a k sum err))
 
+  ;; Division-free Euler-Maclaurin tail k=7..12 using precomputed invb2 = 1/b^2 (frameless scalar f64).
+  (def- zeta-tail-hi-fast ((s f64) (invb2 f64) (term f64) (sum f64)) -> f64
+    (let ((v7 (f64+ sum (f64* term 1.3382536530684679e-11))))
+      (if (f64= v7 sum) v7
+        (let* ((t8 (f64* term (f64* (f64* (f64+ s 14.0) (f64+ s 13.0)) invb2)))
+               (v8 (f64+ v7 (f64* t8 -3.3896802963225827e-13))))
+          (if (f64= v8 v7) v8
+            (let* ((t9 (f64* t8 (f64* (f64* (f64+ s 16.0) (f64+ s 15.0)) invb2)))
+                   (v9 (f64+ v8 (f64* t9 8.586062056277845e-15))))
+              (if (f64= v9 v8) v9
+                (let* ((t10 (f64* t9 (f64* (f64* (f64+ s 18.0) (f64+ s 17.0)) invb2)))
+                       (v10 (f64+ v9 (f64* t10 -2.174868698558062e-16))))
+                  (if (f64= v10 v9) v10
+                    (let* ((t11 (f64* t10 (f64* (f64* (f64+ s 20.0) (f64+ s 19.0)) invb2)))
+                           (v11 (f64+ v10 (f64* t11 5.5090028283602295e-18))))
+                      (if (f64= v11 v10) v11
+                        (let ((t12 (f64* t11 (f64* (f64* (f64+ s 22.0) (f64+ s 21.0)) invb2))))
+                          (f64+ v11 (f64* t12 -1.3954464685812523e-19))))))))))))))
+
+  ;; Division-free Euler-Maclaurin tail k=1..6 (one invb2 replaces 24 divisions on normal b).
+  (def- zeta-tail-fast ((s f64) (b f64) (term f64) (sum f64)) -> f64
+    (if (or (f64> b 1e140) (f64< b 1e-140)) (zeta-tail s b term sum)
+      (let* ((invb (f64/ 1.0 b)) (invb2 (f64* invb invb))
+             (v1 (f64+ sum (f64* term 0.08333333333333333))))
+        (if (f64= v1 sum) v1
+          (let* ((t2 (f64* term (f64* (f64* (f64+ s 2.0) (f64+ s 1.0)) invb2)))
+                 (v2 (f64+ v1 (f64* t2 -0.001388888888888889))))
+            (if (f64= v2 v1) v2
+              (let* ((t3 (f64* t2 (f64* (f64* (f64+ s 4.0) (f64+ s 3.0)) invb2)))
+                     (v3 (f64+ v2 (f64* t3 0.00003306878306878307))))
+                (if (f64= v3 v2) v3
+                  (let* ((t4 (f64* t3 (f64* (f64* (f64+ s 6.0) (f64+ s 5.0)) invb2)))
+                         (v4 (f64+ v3 (f64* t4 -8.267195767195768e-7))))
+                    (if (f64= v4 v3) v4
+                      (let* ((t5 (f64* t4 (f64* (f64* (f64+ s 8.0) (f64+ s 7.0)) invb2)))
+                             (v5 (f64+ v4 (f64* t5 2.08767569878681e-8))))
+                        (if (f64= v5 v4) v5
+                          (let* ((t6 (f64* t5 (f64* (f64* (f64+ s 10.0) (f64+ s 9.0)) invb2)))
+                                 (v6 (f64+ v5 (f64* t6 -5.284190138687493e-10))))
+                            (if (f64= v6 v5) v6
+                              (zeta-tail-hi-fast s invb2
+                                (f64* t6 (f64* (f64* (f64+ s 12.0) (f64+ s 11.0)) invb2)) v6)))))))))))))))
+
+  ;; Hurwitz zeta direct summation with adaptive 12-term Euler-Maclaurin cutoff (x >= 0.65*s + 5.5 -> < 1.6e-15).
+  (def- zeta-loop-fast ((s f64) (ns f64) (xmin f64) (a f64) (k i64) (sum f64) (err f64)) -> f64
+    (let* ((x (f64+ a (f64 k))) (p (m/pow x ns)))
+      (cond
+        ((not (f64= (f64- p p) 0.0)) p)
+        ((or (not (f64< x xmin)) (fx>= k 24))
+         (let ((q (f64/ s x))
+               (integ (if (f64> p 2.2250738585072014e-308) (f64* p (f64/ x (f64- s 1.0)))
+                        (f64/ (m/pow x (f64- 1.0 s)) (f64- s 1.0)))))
+           (cond
+             ((not (f64> (f64+ integ p) (f64* 6e-17 sum))) sum)
+             ((or (f64< q 0.75) (fx>= k 128))
+              (f64+ sum (zeta-tail-fast s x (f64* q p) (f64+ integ (f64* 0.5 p)))))
+             (t (let* ((v (f64- p err)) (z (f64+ sum v)))
+                  (if (f64= (f64- z z) 0.0) (zeta-loop-fast s ns xmin a (fx+ k 1) z (f64- (f64- z sum) v)) z))))))
+        (t (let* ((v (f64- p err)) (z (f64+ sum v)))
+             (if (f64= (f64- z z) 0.0) (zeta-loop-fast s ns xmin a (fx+ k 1) z (f64- (f64- z sum) v)) z))))))
+
   ;; Computes real Hurwitz zeta in its absolutely convergent domain.
   (def specfn-zeta ((s f64) (a f64)) -> (r/Result f64 str)
-    (if (and (finite? s) (finite? a) (f64> s 1.0) (f64> a 0.0)) (finite-result (zeta-sum s a 0 0.0 0.0))
+    (if (and (finite? s) (finite? a) (f64> s 1.0) (f64> a 0.0))
+      (finite-result (zeta-loop-fast s (f64* -1.0 s) (f64+ (f64* 0.65 s) 5.5) a 0 0.0 0.0))
       (r/Err "zeta: expected s > 1 and a > 0")))
 
   ;; Specializes the Hurwitz series at a=1 (real s>1).

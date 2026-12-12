@@ -134,13 +134,19 @@
     (if (fx= i (len axes)) out
       (framed-axes axes e (fx+ i 1) (put out i (s/interp-scaled (at axes i) (i64-vec-ref e i))))))
 
+  ;; Pre-built error result helper (loaded from a vector so build-grid's error paths stay cold).
+  (def- grid-err ((code i64)) -> (r/Result InterpGrid str)
+    (let ((errs (vec (r/Err "interp: invalid grid, axis, boundary policy or packed extent")
+                     (r/Err "interp: tensor spline solve overflow"))))
+      (at errs code)))
+
   ;; Validates shape and values before the first tensor allocation. Slope and mixed-derivative fields carry units
   ;; such as y/(x1 x2) that overflow or underflow at extreme uniform scales, so the tensor is fitted in an exact
   ;; power-of-two frame; ordinary data has a zero frame and is fitted exactly as before.
   (def- (build-grid a) ((axes (vec f64-vec)) (values f64-vec) (k i64) (bc sym) (policy sym) (limits a)) -> (r/Result InterpGrid str)
     (let ((n (extent axes k (s/interp-lane-cap limits))))
       (if (or (fx= n 0) (not (policy? policy)) (not (fx= n (f64-vec-len values))) (not (finite-vec? values)))
-        (r/Err "interp: invalid grid, axis, boundary policy or packed extent")
+        (grid-err 0)
         (let* ((d (len axes)) ((e0 !i64-vec) (axis-exps axes 0 (i64-vec-make (fx+ d 1) 0)))
                (ev (s/interp-frame-exp values)) (e (i64-vec-set e0 d ev))
                (fa (framed-axes axes e 0 (vec-make d (f64-vec-make 0 0.0)))) (fv (s/interp-scaled values ev)))
@@ -150,7 +156,7 @@
                    (fields (derive-axes fa 0 n 1 n bc (as-limits limits) (put f 0 fv))))
               (if (fx= (f64-vec-len (at fields (fx- count 1))) n)
                 (r/Ok (make-interpgrid fa fields 3 policy (as-limits limits) e))
-                (r/Err "interp: tensor spline solve overflow"))))))))
+                (grid-err 1))))))))
 
   ;; Fits degree 1 (multilinear) or 3 (tensor not-a-knot cubic) on one to six increasing axes.
   (def (interp-grid-nd a) ((axes (vec f64-vec)) (values f64-vec) (degree int) (policy sym) (limits a)) -> (r/Result InterpGrid str)
@@ -340,17 +346,12 @@
             (if (finite-vec? out) (r/Ok out) (r/Err "interp: grid coordinate outside domain or overflow")))
           (r/Err "interp: invalid query extent or partial order")))))
 
-  ;; Hermite contraction of one field pair along y at rows i and j = i + 1 (bicubic-y's operand order).
-  (defmacro hermite-y (base dy i j w0 w1 w2 w3)
-    `(f64+ (f64+ (f64* ,w0 (f64-vec-ref ,base ,i)) (f64* ,w2 (f64-vec-ref ,base ,j)))
-           (f64+ (f64* ,w1 (f64-vec-ref ,dy ,i)) (f64* ,w3 (f64-vec-ref ,dy ,j)))))
+  ;; Hermite contraction of one 2-element field pair along y (exact bicubic-y operand order).
+  (defmacro hermite4 (w0 w1 w2 w3 v0 d0 v1 d1)
+    `(f64+ (f64+ (f64* ,w0 ,v0) (f64* ,w2 ,v1)) (f64+ (f64* ,w1 ,d0) (f64* ,w3 ,d1))))
 
-  ;; The x contraction is shared by value and gradient components.
-  (defmacro hermite-x (w0 w1 w2 w3 a b c d)
-    `(f64+ (f64+ (f64* ,w0 ,a) (f64* ,w2 ,c)) (f64+ (f64* ,w1 ,b) (f64* ,w3 ,d))))
-
-  ;; Contracts [value, fx, fy, fxy] of the cell at brackets iu, iv into out[o..o+4). A clamped coordinate keeps its
-  ;; zero slope weights so every product is formed exactly as in the unclamped case.
+  ;; Contracts [value, fx, fy, fxy] of the cell at brackets iu, iv into out[o..o+4), loading each of the
+  ;; 16 nodal field entries once instead of twice. Clamped coordinates keep zero slope weights.
   (def- patch-cell ((f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (ny i64) (iu i64) (tu f64) (hu f64) (cu bool)
                     (iv i64) (tv f64) (hv f64) (cv bool) (o i64) (out !f64-vec)) -> !f64-vec
     (value-weights tu hu wx0 wx1 wx2 wx3
@@ -360,12 +361,80 @@
             (let* ((du0 (if cu 0.0 su0)) (du1 (if cu 0.0 su1)) (du2 (if cu 0.0 su2)) (du3 (if cu 0.0 su3))
                    (dv0 (if cv 0.0 sv0)) (dv1 (if cv 0.0 sv1)) (dv2 (if cv 0.0 sv2)) (dv3 (if cv 0.0 sv3))
                    (i (fx+ (fx* iu ny) iv)) (i1 (fx+ i 1)) (j (fx+ i ny)) (j1 (fx+ j 1))
-                   (a0 (hermite-y f0 f2 i i1 wy0 wy1 wy2 wy3)) (a1 (hermite-y f1 f3 i i1 wy0 wy1 wy2 wy3))
-                   (b0 (hermite-y f0 f2 j j1 wy0 wy1 wy2 wy3)) (b1 (hermite-y f1 f3 j j1 wy0 wy1 wy2 wy3))
-                   (c0 (hermite-y f0 f2 i i1 dv0 dv1 dv2 dv3)) (c1 (hermite-y f1 f3 i i1 dv0 dv1 dv2 dv3))
-                   (d0 (hermite-y f0 f2 j j1 dv0 dv1 dv2 dv3)) (d1 (hermite-y f1 f3 j j1 dv0 dv1 dv2 dv3)))
-              (put4 out o (hermite-x wx0 wx1 wx2 wx3 a0 a1 b0 b1) (hermite-x du0 du1 du2 du3 a0 a1 b0 b1)
-                    (hermite-x wx0 wx1 wx2 wx3 c0 c1 d0 d1) (hermite-x du0 du1 du2 du3 c0 c1 d0 d1))))))))
+                   (v00 (f64-vec-ref f0 i)) (v01 (f64-vec-ref f0 i1))
+                   (v10 (f64-vec-ref f0 j)) (v11 (f64-vec-ref f0 j1))
+                   (x00 (f64-vec-ref f1 i)) (x01 (f64-vec-ref f1 i1))
+                   (x10 (f64-vec-ref f1 j)) (x11 (f64-vec-ref f1 j1))
+                   (y00 (f64-vec-ref f2 i)) (y01 (f64-vec-ref f2 i1))
+                   (y10 (f64-vec-ref f2 j)) (y11 (f64-vec-ref f2 j1))
+                   (m00 (f64-vec-ref f3 i)) (m01 (f64-vec-ref f3 i1))
+                   (m10 (f64-vec-ref f3 j)) (m11 (f64-vec-ref f3 j1))
+                   (a0 (hermite4 wy0 wy1 wy2 wy3 v00 y00 v01 y01)) (a1 (hermite4 wy0 wy1 wy2 wy3 x00 m00 x01 m01))
+                   (b0 (hermite4 wy0 wy1 wy2 wy3 v10 y10 v11 y11)) (b1 (hermite4 wy0 wy1 wy2 wy3 x10 m10 x11 m11))
+                   (c0 (hermite4 dv0 dv1 dv2 dv3 v00 y00 v01 y01)) (c1 (hermite4 dv0 dv1 dv2 dv3 x00 m00 x01 m01))
+                   (d0 (hermite4 dv0 dv1 dv2 dv3 v10 y10 v11 y11)) (d1 (hermite4 dv0 dv1 dv2 dv3 x10 m10 x11 m11)))
+              (put4 out o (hermite4 wx0 wx1 wx2 wx3 a0 a1 b0 b1) (hermite4 du0 du1 du2 du3 a0 a1 b0 b1)
+                    (hermite4 wx0 wx1 wx2 wx3 c0 c1 d0 d1) (hermite4 du0 du1 du2 du3 c0 c1 d0 d1))))))))
+
+  ;; Unclamped 16-load cell contraction for 'error policy queries (no clamp branches).
+  (def- patch-cell-raw ((f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (ny i64) (iu i64) (tu f64) (hu f64)
+                        (iv i64) (tv f64) (hv f64) (o i64) (out !f64-vec)) -> !f64-vec
+    (value-weights tu hu wx0 wx1 wx2 wx3
+      (value-weights tv hv wy0 wy1 wy2 wy3
+        (slope-weights tu hu du0 du1 du2 du3
+          (slope-weights tv hv dv0 dv1 dv2 dv3
+            (let* ((i (fx+ (fx* iu ny) iv)) (i1 (fx+ i 1)) (j (fx+ i ny)) (j1 (fx+ j 1))
+                   (v00 (f64-vec-ref f0 i)) (v01 (f64-vec-ref f0 i1))
+                   (v10 (f64-vec-ref f0 j)) (v11 (f64-vec-ref f0 j1))
+                   (x00 (f64-vec-ref f1 i)) (x01 (f64-vec-ref f1 i1))
+                   (x10 (f64-vec-ref f1 j)) (x11 (f64-vec-ref f1 j1))
+                   (y00 (f64-vec-ref f2 i)) (y01 (f64-vec-ref f2 i1))
+                   (y10 (f64-vec-ref f2 j)) (y11 (f64-vec-ref f2 j1))
+                   (m00 (f64-vec-ref f3 i)) (m01 (f64-vec-ref f3 i1))
+                   (m10 (f64-vec-ref f3 j)) (m11 (f64-vec-ref f3 j1))
+                   (a0 (hermite4 wy0 wy1 wy2 wy3 v00 y00 v01 y01)) (a1 (hermite4 wy0 wy1 wy2 wy3 x00 m00 x01 m01))
+                   (b0 (hermite4 wy0 wy1 wy2 wy3 v10 y10 v11 y11)) (b1 (hermite4 wy0 wy1 wy2 wy3 x10 m10 x11 m11))
+                   (c0 (hermite4 dv0 dv1 dv2 dv3 v00 y00 v01 y01)) (c1 (hermite4 dv0 dv1 dv2 dv3 x00 m00 x01 m01))
+                   (d0 (hermite4 dv0 dv1 dv2 dv3 v10 y10 v11 y11)) (d1 (hermite4 dv0 dv1 dv2 dv3 x10 m10 x11 m11)))
+              (put4 out o (hermite4 wx0 wx1 wx2 wx3 a0 a1 b0 b1) (hermite4 du0 du1 du2 du3 a0 a1 b0 b1)
+                    (hermite4 wx0 wx1 wx2 wx3 c0 c1 d0 d1) (hermite4 du0 du1 du2 du3 c0 c1 d0 d1))))))))
+
+  ;; Exact binary search for q in [ax[0], ax[hi+1]], returning largest k in [0, hi] with ax[k] <= q (or hi at right end).
+  (def- bsearch-axis ((ax f64-vec) (q f64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((m (fxshr (fx+ (fx+ lo hi) 1) 1)))
+        (if (f64> (f64-vec-ref ax m) q) (bsearch-axis ax q lo (fx- m 1)) (bsearch-axis ax q m hi)))))
+
+  ;; Advances monotonic cursor k to the bracket of target t in [ax[0], ax[last]].
+  (def- lut-advance ((ax f64-vec) (tval f64) (k i64) (hi i64)) -> i64
+    (if (and (fx< k hi) (not (f64> (f64-vec-ref ax (fx+ k 1)) tval)))
+      (lut-advance ax tval (fx+ k 1) hi) k))
+
+  ;; Fills a uniform bucket hint table of nb+1 entries in O(nb + nx) time for O(1) unsorted axis lookups.
+  (def- build-lut-loop ((ax f64-vec) (lo f64) (step f64) (b i64) (nb i64) (k i64) (hi i64) (out !i64-vec)) -> i64-vec
+    (if (fx> b nb) out
+      (let ((k1 (lut-advance ax (f64+ lo (f64* (f64 b) step)) k hi)))
+        (build-lut-loop ax lo step (fx+ b 1) nb k1 hi (i64-vec-set out b k1)))))
+
+  ;; Bucket count for an axis of length nx: 4x knots clamped to [64, 2048].
+  (def- lut-buckets ((nx i64)) -> i64
+    (let ((b (fxshl (fx- nx 1) 2)))
+      (cond ((fx< b 64) 64) ((fx> b 2048) 2048) (t b))))
+
+  ;; O(1) verified bracket lookup for q in [lo, hi] using bucket hint table lut; falls back to exact binary search.
+  (def- find-lut ((ax f64-vec) (lut i64-vec) (q f64) (lo f64) (inv f64) (nb i64) (last i64)) -> i64
+    (let* ((bi (f64->int (f64* (f64- q lo) inv)))
+           (b (cond ((not (fixnump bi)) 0) ((fx< bi 0) 0) ((fx> bi nb) nb) (t bi)))
+           (k (i64-vec-ref lut b))
+           (xk (f64-vec-ref ax k))
+           (xk1 (f64-vec-ref ax (fx+ k 1))))
+      (cond
+        ((and (not (f64< q xk)) (or (f64< q xk1) (fx= k last))) k)
+        ((and (fx< k last) (not (f64< q xk1))
+              (or (f64< q (f64-vec-ref ax (fx+ k 2))) (fx= (fx+ k 1) last)))
+         (fx+ k 1))
+        ((and (fx> k 0) (f64< q xk) (not (f64< q (f64-vec-ref ax (fx- k 1))))) (fx- k 1))
+        (t (bsearch-axis ax q 0 last)))))
 
   ;; Evaluates [value, fx, fy, fxy] at (x, y) into out[o..o+4), or four NaNs outside an 'error domain.
   (def- patch-into ((ax f64-vec) (ay f64-vec) (f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (p sym)
@@ -403,13 +472,48 @@
           (r/Ok v) (r/Err "interp: grid coordinate outside domain or overflow")))
       (r/Err "interp: invalid bicubic grid")))
 
-  ;; Packs one value/gradient row per query point; the axes, fields and policy are unpacked once per batch.
+  ;; Fast 'error-policy batch loop with hoisted domain bounds and O(1) bucket-hint bracket lookup.
+  (def- patch-batch-err ((ax f64-vec) (ay f64-vec) (lx i64-vec) (ly i64-vec) (f0 f64-vec) (f1 f64-vec)
+                         (f2 f64-vec) (f3 f64-vec) (lox f64) (hix f64) (invx f64) (nbx i64) (lastx i64)
+                         (loy f64) (hiy f64) (invy f64) (nby i64) (lasty i64) (ny i64)
+                         (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((j (fxshl i 1)) (x (f64-vec-ref q j)) (y (f64-vec-ref q (fx+ j 1))) (o (fxshl i 2)))
+        (if (or (f64< x lox) (f64> x hix) (f64< y loy) (f64> y hiy) (not (f64= x x)) (not (f64= y y)))
+          (let ((nan (f64/ 0.0 0.0)))
+            (patch-batch-err ax ay lx ly f0 f1 f2 f3 lox hix invx nbx lastx loy hiy invy nby lasty ny
+                             q (fx+ i 1) n (put4 out o nan nan nan nan)))
+          (let* ((iu (find-lut ax lx x lox invx nbx lastx))
+                 (iv (find-lut ay ly y loy invy nby lasty))
+                 (xu (f64-vec-ref ax iu)) (hu (f64- (f64-vec-ref ax (fx+ iu 1)) xu)) (tu (f64/ (f64- x xu) hu))
+                 (yv (f64-vec-ref ay iv)) (hv (f64- (f64-vec-ref ay (fx+ iv 1)) yv)) (tv (f64/ (f64- y yv) hv)))
+            (patch-batch-err ax ay lx ly f0 f1 f2 f3 lox hix invx nbx lastx loy hiy invy nby lasty ny
+                             q (fx+ i 1) n (patch-cell-raw f0 f1 f2 f3 ny iu tu hu iv tv hv o out)))))))
+
+  ;; Packs one value/gradient row per query point; uses O(1) bucket LUT for 'error batches with n >= 32.
   (def- patch-batch ((ax f64-vec) (ay f64-vec) (f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (p sym)
                      (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (and (eq p 'error) (fx= i 0) (fx>= n 32))
+      (let* ((nx (f64-vec-len ax)) (ny (f64-vec-len ay)) (lastx (fx- nx 2)) (lasty (fx- ny 2))
+             (lox (f64-vec-ref ax 0)) (hix (f64-vec-ref ax (fx- nx 1))) (spanx (f64- hix lox))
+             (loy (f64-vec-ref ay 0)) (hiy (f64-vec-ref ay (fx- ny 1))) (spany (f64- hiy loy))
+             (nbx (lut-buckets nx)) (nby (lut-buckets ny))
+             (invx (f64/ (f64 nbx) spanx)) (invy (f64/ (f64 nby) spany)))
+        (if (and (finite? spanx) (f64> spanx 0.0) (finite? invx) (finite? spany) (f64> spany 0.0) (finite? invy))
+          (let* ((lx (build-lut-loop ax lox (f64/ spanx (f64 nbx)) 0 nbx 0 lastx (i64-vec-make (fx+ nbx 1) 0)))
+                 (ly (if (eq ax ay) lx
+                       (build-lut-loop ay loy (f64/ spany (f64 nby)) 0 nby 0 lasty (i64-vec-make (fx+ nby 1) 0)))))
+            (patch-batch-err ax ay lx ly f0 f1 f2 f3 lox hix invx nbx lastx loy hiy invy nby lasty ny q 0 n out))
+          (patch-batch-gen ax ay f0 f1 f2 f3 p q 0 n out)))
+      (patch-batch-gen ax ay f0 f1 f2 f3 p q i n out)))
+
+  ;; General fallback batch loop supporting all boundary policies and degenerate span ranges.
+  (def- patch-batch-gen ((ax f64-vec) (ay f64-vec) (f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (p sym)
+                         (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (fx= i n) out
       (let ((j (fx* i 2)))
-        (patch-batch ax ay f0 f1 f2 f3 p q (fx+ i 1) n
-                     (patch-into ax ay f0 f1 f2 f3 p (f64-vec-ref q j) (f64-vec-ref q (fx+ j 1)) (fx* i 4) out)))))
+        (patch-batch-gen ax ay f0 f1 f2 f3 p q (fx+ i 1) n
+                         (patch-into ax ay f0 f1 f2 f3 p (f64-vec-ref q j) (f64-vec-ref q (fx+ j 1)) (fx* i 4) out)))))
 
   ;; Packs rows for a grid with a nonzero frame, scaling each point in and its row out.
   (def- framed-patch-batch ((g InterpGrid) (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec

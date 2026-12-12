@@ -10,11 +10,13 @@
           QuadResult quad-make-result quad-result-valid? quad-result-check
           quad-result-value quad-result-abserr quad-result-neval quad-result-nsub
           quad-result-converged? quad-result-status
-          QuadFn QuadDistFn
+          QuadFn QuadDistFn QuadPanelFn PanelOut make-panelout
           quad-finite? quad-f64-vec-finite? quad-i64-vec-fixnums? quad-tol-valid?
-          quad-gk15-raw quad-gk21-raw quad-gk15 quad-gk21
+          quad-gk15-raw quad-gk21-raw quad-gk15 quad-gk21 quad-qk-error
           quad-wynn-step
-          quad-qags quad-qagp quad-qagi quad-tanh-sinh quad-tanh-sinh-dist)
+          quad-qags quad-qags-panel quad-qagp quad-qagi quad-qagi-both-panel
+          quad-tanh-sinh quad-tanh-sinh-dist
+          define-qags define-qagi-both)
 
   (import result :as r)
   (import ml.math_pure :as mp)
@@ -24,6 +26,12 @@
 
   ;; Endpoint-distance 1D integrand f(x, x - a, b - x) avoiding cancellation near a and b.
   (type QuadDistFn (fn (f64 f64 f64) f64))
+
+  ;; Raw 4-f64 GK21 panel result (NaN val signals non-finite failure; zero f64 boxing across closure calls).
+  (struct PanelOut (val f64) (err f64) (rabs f64) (rasc f64))
+
+  ;; Specialized GK21 panel callback returning a raw PanelOut struct.
+  (type QuadPanelFn (fn (f64 f64) PanelOut))
 
   ;; Hard runtime packed-vector ceiling (33,554,432 lanes).
   (def- vec-cap () -> i64 33554432)
@@ -212,13 +220,16 @@
   ;; ---------------------------------------------------------------------------
 
   ;; QUADPACK (200 * |I_K - I_G| / resasc)^(3/2) * resasc error estimate with 50*eps*resabs floor.
-  (def- qk-error ((err0 f64) (resasc f64) (resabs f64)) -> f64
+  (def quad-qk-error ((err0 f64) (resasc f64) (resabs f64)) -> f64
     (let* ((e1 (if (and (not (f64= resasc 0.0)) (not (f64= err0 0.0)))
                  (let ((q (f64/ (f64* 200.0 err0) resasc)))
                    (f64* resasc (if (f64< q 1.0) (f64* q (f64sqrt q)) 1.0)))
                  err0))
            (fl (f64* (f64* 50.0 (eps-f64)) resabs)))
       (if (and (f64> resabs (f64/ (uflow-f64) (f64* 50.0 (eps-f64)))) (f64> fl e1)) fl e1)))
+
+  ;; Internal alias for quad-qk-error.
+  (def- qk-error ((err0 f64) (resasc f64) (resabs f64)) -> f64 (quad-qk-error err0 resasc resabs))
 
   ;; Weighted symmetric deviation w * (|f1 - mean| + |f2 - mean|), expanded inline in the panel sums (arguments
   ;; are literals or variables).
@@ -648,7 +659,7 @@
       (copy-held-hi d1 buf 0 dsz old-cap new-cap)))
 
   ;; Runs one Wynn epsilon extrapolation step inline inside qags-loop (zero mutual recursion, preserves affine buf/wb/ib).
-  (defmacro qags-extrap-m (f buf bcap wb ib)
+  (defmacro qags-extrap-m (panel buf bcap wb ib)
     `(let* ((epn# (fx+ (i64-vec-ref ,ib 4) 1))
             (area# (f64-vec-ref ,wb 60)) (esum# (f64-vec-ref ,wb 61))
             (rb0# (f64-vec-ref ,wb 62)) (eb0# (f64-vec-ref ,wb 63))
@@ -679,10 +690,10 @@
                  ((buf1# !f64-vec) (merge-held ,buf hsz0# dsz0# ,bcap))
                  ((wb3# !f64-vec) (f64-vec-set (f64-vec-set wb2# 64 esum#) 66 sm1#))
                  ((ib2# !i64-vec) (i64-vec-set (i64-vec-set ib1# 1 (fx+ hsz0# dsz0#)) 2 0)))
-            (qags-loop ,f buf1# ,bcap wb3# ib2#))))))
+            (qags-loop ,panel buf1# ,bcap wb3# ib2#))))))
 
   ;; Bisects popped interval (a1, b2, r-old, e-old) inline inside qags-loop (zero mutual recursion, preserves affine buf/wb/ib).
-  (defmacro qags-bisect-m (f buf bcap wb ib a1 b2 r-old e-old hsz1 dsz1)
+  (defmacro qags-bisect-m (panel buf bcap wb ib a1 b2 r-old e-old hsz1 dsz1)
     `(let ((mid# (f64+ (f64* 0.5 ,a1) (f64* 0.5 ,b2))))
        (if (or (f64= mid# ,a1) (f64= mid# ,b2)
                (fle (ab (f64- ,b2 ,a1))
@@ -690,17 +701,16 @@
          (let* ((buf1# (heap-push ,buf ,hsz1 ,a1 ,b2 ,r-old ,e-old))
                 ((ib1# !i64-vec) (i64-vec-set (i64-vec-set ,ib 1 (fx+ ,hsz1 1)) 2 ,dsz1)))
            (qags-finalize buf1# ,bcap ,wb ib1# nil 'roundoff))
-         (let* ((mode# (fxand (fxshr (i64-vec-ref ,ib 15) 1) 3)) (bnd# (f64-vec-ref ,wb 71))
-                ((wb1# !f64-vec) (gk21-mode-in ,f mode# bnd# ,a1 mid# ,wb)))
-           (if (f64< (f64-vec-ref wb1# 76) 0.5) (r/Err "quad-qags: non-finite integrand")
-             (let* ((v1# (f64-vec-ref wb1# 72)) (e1# (f64-vec-ref wb1# 73)) (sc1# (f64-vec-ref wb1# 75))
-                    ((wb2# !f64-vec) (gk21-mode-in ,f mode# bnd# mid# ,b2 wb1#)))
-               (if (f64< (f64-vec-ref wb2# 76) 0.5) (r/Err "quad-qags: non-finite integrand")
-                 (let* ((v2# (f64-vec-ref wb2# 72)) (e2# (f64-vec-ref wb2# 73)) (sc2# (f64-vec-ref wb2# 75))
+         (let* ((po1# (,panel ,a1 mid#)) (v1# (panelout-val po1#)))
+           (if (not (fin v1#)) (r/Err "quad-qags: non-finite integrand")
+             (let* ((e1# (panelout-err po1#)) (sc1# (panelout-rasc po1#))
+                    (po2# (,panel mid# ,b2)) (v2# (panelout-val po2#)))
+               (if (not (fin v2#)) (r/Err "quad-qags: non-finite integrand")
+                 (let* ((e2# (panelout-err po2#)) (sc2# (panelout-rasc po2#))
                         (a12# (f64+ v1# v2#)) (e12# (f64+ e1# e2#))
                         (n0# (i64-vec-ref ,ib 0)) (n1# (fx+ n0# 1)) (nev1# (fx+ (i64-vec-ref ,ib 3) 42))
-                        (area1# (f64+ (f64-vec-ref wb2# 60) (f64- a12# ,r-old)))
-                        (esum1# (fmax2 0.0 (f64+ (f64-vec-ref wb2# 61) (f64- e12# ,e-old))))
+                        (area1# (f64+ (f64-vec-ref ,wb 60) (f64- a12# ,r-old)))
+                        (esum1# (fmax2 0.0 (f64+ (f64-vec-ref ,wb 61) (f64- e12# ,e-old))))
                         (same-sc# (and (not (f64= sc1# e1#)) (not (f64= sc2# e2#))))
                         (rcond# (and same-sc# (fle (ab (f64- ,r-old a12#)) (f64* 1.0e-5 (ab a12#)))
                                     (fge e12# (f64* 0.99 ,e-old))))
@@ -709,17 +719,17 @@
                         (ir2# (if (and rcond# extp#) (fx+ (i64-vec-ref ,ib 8) 1) (i64-vec-ref ,ib 8)))
                         (ir3# (if (and same-sc# (fx> n0# 10) (f64> e12# ,e-old)) (fx+ (i64-vec-ref ,ib 9) 1) (i64-vec-ref ,ib 9)))
                         (ierro1# (if (fx>= ir2# 5) 3 (i64-vec-ref ,ib 10)))
-                        (ebnd# (fmax2 (f64-vec-ref wb2# 68) (f64* (f64-vec-ref wb2# 69) (ab area1#))))
+                        (ebnd# (fmax2 (f64-vec-ref ,wb 68) (f64* (f64-vec-ref ,wb 69) (ab area1#))))
                         (hw# (ab (f64- mid# ,a1)))
-                        (erl0# (fmax2 0.0 (f64- (f64-vec-ref wb2# 64) ,e-old)))
-                        (erl1# (if (f64> hw# (f64-vec-ref wb2# 66)) (f64+ erl0# e12#) erl0#))
+                        (erl0# (fmax2 0.0 (f64- (f64-vec-ref ,wb 64) ,e-old)))
+                        (erl1# (if (f64> hw# (f64-vec-ref ,wb 66)) (f64+ erl0# e12#) erl0#))
                         (cap# (i64-vec-ref ,ib 13)) (max-ev# (i64-vec-ref ,ib 14))
                         (need-grow# (fx> (fx+ (fx+ ,hsz1 2) ,dsz1) ,bcap))
                         (ncap# (if need-grow# (let ((d2# (fxshl ,bcap 1))) (if (fx< d2# cap#) d2# cap#)) ,bcap))
                         ((buf0# !f64-vec) (if need-grow# (grow-buf ,buf ,hsz1 ,dsz1 ,bcap ncap#) ,buf))
                         ((buf1# !f64-vec) (heap-push buf0# ,hsz1 ,a1 mid# v1# e1#))
                         ((buf2# !f64-vec) (heap-push buf1# (fx+ ,hsz1 1) mid# ,b2 v2# e2#))
-                        ((wb3# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set wb2# 60 area1#) 61 esum1#) 64 erl1#) 65 ebnd#))
+                        ((wb3# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,wb 60 area1#) 61 esum1#) 64 erl1#) 65 ebnd#))
                         ((ib1# !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
                                           (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set ,ib 0 n1#)
                                             1 (fx+ ,hsz1 2)) 2 ,dsz1) 3 nev1#) 7 ir1#) 8 ir2#) 9 ir3#) 10 ierro1#)))
@@ -728,10 +738,10 @@
                      ((or (fx>= (fx+ ir1# ir2#) 10) (fx>= ir3# 20)) (qags-finalize buf2# ncap# wb3# ib1# nil 'roundoff))
                      ((fx>= n1# cap#) (qags-finalize buf2# ncap# wb3# ib1# nil 'max-subdiv))
                      ((fx> (fx+ nev1# 42) max-ev#) (qags-finalize buf2# ncap# wb3# ib1# nil 'max-evals))
-                     (t (qags-loop ,f buf2# ncap# wb3# ib1#)))))))))))
+                     (t (qags-loop ,panel buf2# ncap# wb3# ib1#)))))))))))
 
   ;; Main adaptive QAGS loop deciding between standard bisection, large-interval deferral, and Wynn extrapolation (pure self-tail, O(1) stack).
-  (def- qags-loop ((f QuadFn) (buf !f64-vec) (bcap i64) (wb !f64-vec) (ib !i64-vec))
+  (def- qags-loop ((panel QuadPanelFn) (buf !f64-vec) (bcap i64) (wb !f64-vec) (ib !i64-vec))
     -> (r/Result QuadResult str)
     (let ((hsz (i64-vec-ref ib 1)) (dsz (i64-vec-ref ib 2)))
       (cond
@@ -740,25 +750,25 @@
            (qags-finalize buf bcap wb ib nil 'roundoff)
            (let ((a1 (f64-vec-ref buf 0)) (b2 (f64-vec-ref buf 1))
                  (r0 (f64-vec-ref buf 2)) (e0 (f64-vec-ref buf 3)))
-             (qags-bisect-m f (heap-pop-drop buf hsz) bcap wb ib a1 b2 r0 e0 (fx- hsz 1) dsz))))
+             (qags-bisect-m panel (heap-pop-drop buf hsz) bcap wb ib a1 b2 r0 e0 (fx- hsz 1) dsz))))
         ((not (fx= (i64-vec-ref ib 11) 0))
          (cond
            ((or (fx>= (i64-vec-ref ib 10) 3) (fle (f64-vec-ref wb 64) (f64-vec-ref wb 65)))
-            (qags-extrap-m f buf bcap wb ib))
+            (qags-extrap-m panel buf bcap wb ib))
            ((fx= hsz 0)
             (let (((ib0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set ib 1 0) 2 dsz) 11 1) 12 0)))
-              (qags-extrap-m f buf bcap wb ib0)))
+              (qags-extrap-m panel buf bcap wb ib0)))
            (t
             (let* ((a1 (f64-vec-ref buf 0)) (b2 (f64-vec-ref buf 1))
                    (r0 (f64-vec-ref buf 2)) (e0 (f64-vec-ref buf 3))
                    ((buf1 !f64-vec) (heap-pop-drop buf hsz))
                    (hsz1 (fx- hsz 1)))
               (if (f64> (ab (f64- b2 a1)) (f64-vec-ref wb 66))
-                (qags-bisect-m f buf1 bcap wb ib a1 b2 r0 e0 hsz1 dsz)
+                (qags-bisect-m panel buf1 bcap wb ib a1 b2 r0 e0 hsz1 dsz)
                 (let* ((dst (fx- (fx- bcap dsz) 1))
                        ((buf2 !f64-vec) (slot-set buf1 dst a1 b2 r0 e0))
                        ((ib1 !i64-vec) (i64-vec-set (i64-vec-set ib 1 hsz1) 2 (fx+ dsz 1))))
-                  (qags-loop f buf2 bcap wb ib1)))))))
+                  (qags-loop panel buf2 bcap wb ib1)))))))
         (t
          (if (fx= hsz 0)
            (qags-finalize buf bcap wb ib nil 'roundoff)
@@ -770,21 +780,21 @@
                (let* ((dst (fx- (fx- bcap dsz) 1))
                       ((buf2 !f64-vec) (slot-set buf1 dst a1 b2 r0 e0))
                       ((ib1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set ib 1 hsz1) 2 (fx+ dsz 1)) 11 1) 12 0)))
-                 (qags-loop f buf2 bcap wb ib1))
-               (qags-bisect-m f buf1 bcap wb ib a1 b2 r0 e0 hsz1 dsz))))))))
+                 (qags-loop panel buf2 bcap wb ib1))
+               (qags-bisect-m panel buf1 bcap wb ib a1 b2 r0 e0 hsz1 dsz))))))))
 
-  ;; Shared checked QAGS/QAGI driver over validated budgets with direct transform mode (zero closure or state alloc).
-  (def- qags-core ((f QuadFn) (a f64) (b f64) (atol f64) (rtol f64) (cap i64) (max-ev i64) (max-ln i64)
-                   (mode i64) (bnd f64) (out-sgn f64) (ev-mult2 bool)) -> (r/Result QuadResult str)
+  ;; Shared checked QAGS/QAGI driver taking a specialized GK21 panel callback.
+  (def- qags-panel-core ((panel QuadPanelFn) (a f64) (b f64) (atol f64) (rtol f64) (cap i64) (max-ev i64)
+                         (max-ln i64) (out-sgn f64) (ev-mult2 bool)) -> (r/Result QuadResult str)
     (cond
       ((or (fx> (fx* cap 4) max-ln) (fx> (fx* cap 4) (vec-cap)))
        (r/Err "quad-qags: workspace exceeds max-lanes limit"))
       ((fx< max-ev 21) (r/Err "quad-qags: max-evals below single GK21 panel"))
       (t
-       (let* (((wb0 !f64-vec) (gk21-mode-in f mode bnd a b (f64-vec-make 80 0.0))))
-         (if (f64< (f64-vec-ref wb0 76) 0.5)
+       (let* ((po0 (panel a b)) (v0 (panelout-val po0)))
+         (if (not (fin v0))
            (r/Err "quad-qags: non-finite integrand")
-           (let* ((v0 (f64-vec-ref wb0 72)) (e0 (f64-vec-ref wb0 73)) (rabs0 (f64-vec-ref wb0 74))
+           (let* ((e0 (panelout-err po0)) (rabs0 (panelout-rabs po0))
                   (ebnd (fmax2 atol (f64* rtol (ab v0))))
                   (ne0 (if ev-mult2 42 21))
                   (sv0 (f64* out-sgn v0)))
@@ -793,17 +803,182 @@
                ((or (fx<= cap 1) (fx< max-ev 63))
                 (quad-make-result sv0 e0 ne0 1 nil (if (fx<= cap 1) 'max-subdiv 'max-evals)))
                (t
-                (let* ((bcap (if (fx< cap 32) cap 32))
+                (let* ((bcap (if (fx< cap 16) cap 16))
                        ((buf !f64-vec) (slot-set (f64-vec-make (fxshl bcap 2) 0.0) 0 a b v0 e0))
                        (csgn (if (fge (ab v0) (f64* (f64- 1.0 (f64* 50.0 (eps-f64))) rabs0)) 1 0))
-                       (flags (fxor csgn (fxor (fxshl mode 1) (if ev-mult2 8 0))))
+                       (flags (fxor csgn (if ev-mult2 8 0)))
                        ((wb1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-                                         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-                                           (f64-vec-set wb0 0 v0) 60 v0) 61 e0) 62 v0) 63 (oflow-f64)) 64 e0) 65 ebnd)
-                                         66 (f64* (ab (f64- b a)) 0.375)) 68 atol) 69 rtol) 70 rabs0) 71 bnd) 77 out-sgn))
+                                         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                                           (f64-vec-set (f64-vec-make 80 0.0) 0 v0) 60 v0) 61 e0) 62 v0) 63 (oflow-f64))
+                                         64 e0) 65 ebnd) 66 (f64* (ab (f64- b a)) 0.375)) 68 atol) 69 rtol) 70 rabs0) 77 out-sgn))
                        ((ib !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
                                         (i64-vec-set (i64-vec-make 16 0) 0 1) 1 1) 3 21) 4 1) 13 cap) 14 max-ev) 15 flags)))
-                  (qags-loop f buf bcap wb1 ib))))))))))
+                  (qags-loop panel buf bcap wb1 ib))))))))))
+
+  ;; Packs GK21 outputs into a raw PanelOut struct.
+  (defmacro gk-ret-po (v e ra sc) `(make-panelout ,v ,e ,ra ,sc))
+
+  ;; Unboxed GK21 panel for finite QAGS returning PanelOut.
+  (def- gk21-direct-po ((f QuadFn) (a f64) (b f64)) -> PanelOut
+    (gk21-eval-body gk-call-direct (make-panelout (f64/ 0.0 0.0) 0.0 0.0 0.0) gk-ret-po))
+
+  ;; Unboxed GK21 panel for doubly-infinite QAGI returning PanelOut.
+  (def- gk21-both-po ((f QuadFn) (a f64) (b f64)) -> PanelOut
+    (gk21-eval-body gk-call-both (make-panelout (f64/ 0.0 0.0) 0.0 0.0 0.0) gk-ret-po))
+
+  ;; Unboxed GK21 panel for semi-infinite QAGI returning PanelOut.
+  (def- gk21-semi-po ((f QuadFn) (bnd f64) (sgn f64) (a f64) (b f64)) -> PanelOut
+    (gk21-eval-body gk-call-semi (make-panelout (f64/ 0.0 0.0) 0.0 0.0 0.0) gk-ret-po))
+
+  ;; Dispatches runtime QuadFn + transform mode through qags-panel-core.
+  (def- qags-core ((f QuadFn) (a f64) (b f64) (atol f64) (rtol f64) (cap i64) (max-ev i64) (max-ln i64)
+                   (mode i64) (bnd f64) (out-sgn f64) (ev-mult2 bool)) -> (r/Result QuadResult str)
+    (let ((panel (case mode
+                   (0 (lambda ((pa f64) (pb f64)) -> PanelOut (gk21-direct-po f pa pb)))
+                   (3 (lambda ((pa f64) (pb f64)) -> PanelOut (gk21-both-po f pa pb)))
+                   (1 (lambda ((pa f64) (pb f64)) -> PanelOut (gk21-semi-po f bnd 1.0 pa pb)))
+                   (t (lambda ((pa f64) (pb f64)) -> PanelOut (gk21-semi-po f bnd -1.0 pa pb))))))
+      (qags-panel-core panel a b atol rtol cap max-ev max-ln out-sgn ev-mult2)))
+
+  ;; Checked finite QAGS driver accepting a compile-time specialized GK21 panel callback.
+  (def (quad-qags-panel a) ((panel QuadPanelFn) (a f64) (b f64) (atol f64) (rtol f64) (max-subdiv int) (raw-lim a))
+    -> (r/Result QuadResult str)
+    (if (not (quad-limits-valid? raw-lim))
+      (r/Err "quad-qags: invalid limits")
+      (let* (((lim QuadLimits) (narrow raw-lim))
+             (lim-sub (to-fx (quadlimits-max-subdiv lim))))
+        (cond
+          ((not (and (fin a) (fin b))) (r/Err "quad-qags: non-finite bounds"))
+          ((not (quad-tol-valid? atol rtol)) (r/Err "quad-qags: invalid tolerances"))
+          ((not (int-in? max-subdiv 1 lim-sub)) (r/Err "quad-qags: max-subdiv out of range"))
+          ((f64= a b) (quad-make-result 0.0 0.0 0 0 t 'ok))
+          (t (qags-panel-core panel a b atol rtol (to-fx max-subdiv) (to-fx (quadlimits-max-evals lim))
+               (to-fx (quadlimits-max-lanes lim)) 1.0 nil))))))
+
+  ;; Checked doubly-infinite (-Inf, +Inf) QAGI driver accepting a compile-time specialized GK21 panel callback.
+  (def (quad-qagi-both-panel a) ((panel QuadPanelFn) (atol f64) (rtol f64) (max-subdiv int) (raw-lim a))
+    -> (r/Result QuadResult str)
+    (if (not (quad-limits-valid? raw-lim))
+      (r/Err "quad-qagi: invalid limits")
+      (let* (((lim QuadLimits) (narrow raw-lim))
+             (lim-sub (to-fx (quadlimits-max-subdiv lim)))
+             (ev-half (fxshr (to-fx (quadlimits-max-evals lim)) 1)))
+        (cond
+          ((not (quad-tol-valid? atol rtol)) (r/Err "quad-qagi: invalid tolerances"))
+          ((not (int-in? max-subdiv 1 lim-sub)) (r/Err "quad-qagi: max-subdiv out of range"))
+          ((fx< ev-half 21) (r/Err "quad-qagi: max-evals below single doubly-infinite panel"))
+          (t (qags-panel-core panel 0.0 1.0 atol rtol (to-fx max-subdiv) ev-half
+               (to-fx (quadlimits-max-lanes lim)) 1.0 t))))))
+
+  ;; Generates a compile-time specialized GK21 QAGS solver with zero indirect calls or f64 boxing.
+  (defmacro define-qags (name params xvar body)
+    (let* ((fn-eval (sym (cat (str name) "-eval")))
+           (fn-pan (sym (cat (str name) "-panel")))
+           (pnames ((lambda (self ps) (if (null ps) nil (cons (car (car ps)) (self self (cdr ps)))))
+                    (lambda (self ps) (if (null ps) nil (cons (car (car ps)) (self self (cdr ps))))) params))
+           (ev-call (lambda (xv) `(,fn-eval ,@pnames ,xv)))
+           (abs-ex (lambda (e) `(let ((ab# ,e)) (if (f64< ab# 0.0) (f64- 0.0 ab#) ab#))))
+           (fin-ex (lambda (e) `(let ((fn# ,e)) (f64= (f64- fn# fn#) 0.0))))
+           (dev-ex (lambda (w x1 x2 m) `(f64* ,w (f64+ ,(abs-ex `(f64- ,x1 ,m)) ,(abs-ex `(f64- ,x2 ,m)))))))
+      `(progn
+         (def- ,fn-eval (,@params (,xvar f64)) -> f64 ,body)
+         (def- ,fn-pan (,@params (a f64) (b f64)) -> quad_gk/PanelOut
+           (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b))) (h (f64- (f64* 0.5 b) (f64* 0.5 a))) (dh ,(abs-ex 'h))
+                  (fc ,(ev-call 'c))
+                  (u0 (f64* h 0.995657163025808080735527280689003)) (a0 ,(ev-call '(f64- c u0))) (b0 ,(ev-call '(f64+ c u0)))
+                  (u1 (f64* h 0.973906528517171720077964012084452)) (a1 ,(ev-call '(f64- c u1))) (b1 ,(ev-call '(f64+ c u1)))
+                  (u2 (f64* h 0.930157491355708226001207180059508)) (a2 ,(ev-call '(f64- c u2))) (b2 ,(ev-call '(f64+ c u2)))
+                  (u3 (f64* h 0.865063366688984510732096688423493)) (a3 ,(ev-call '(f64- c u3))) (b3 ,(ev-call '(f64+ c u3)))
+                  (u4 (f64* h 0.780817726586416897063717578345042)) (a4 ,(ev-call '(f64- c u4))) (b4 ,(ev-call '(f64+ c u4)))
+                  (u5 (f64* h 0.679409568299024406234327365114874)) (a5 ,(ev-call '(f64- c u5))) (b5 ,(ev-call '(f64+ c u5)))
+                  (u6 (f64* h 0.562757134668604683339000099272694)) (a6 ,(ev-call '(f64- c u6))) (b6 ,(ev-call '(f64+ c u6)))
+                  (u7 (f64* h 0.433395394129247190799265943165784)) (a7 ,(ev-call '(f64- c u7))) (b7 ,(ev-call '(f64+ c u7)))
+                  (u8 (f64* h 0.294392862701460198131126603103866)) (a8 ,(ev-call '(f64- c u8))) (b8 ,(ev-call '(f64+ c u8)))
+                  (u9 (f64* h 0.148874338981631210884826001129720)) (a9 ,(ev-call '(f64- c u9))) (b9 ,(ev-call '(f64+ c u9)))
+                  (ok (and ,(fin-ex 'fc) ,(fin-ex 'a0) ,(fin-ex 'b0) ,(fin-ex 'a1) ,(fin-ex 'b1) ,(fin-ex 'a2) ,(fin-ex 'b2)
+                           ,(fin-ex 'a3) ,(fin-ex 'b3) ,(fin-ex 'a4) ,(fin-ex 'b4) ,(fin-ex 'a5) ,(fin-ex 'b5)
+                           ,(fin-ex 'a6) ,(fin-ex 'b6) ,(fin-ex 'a7) ,(fin-ex 'b7) ,(fin-ex 'a8) ,(fin-ex 'b8)
+                           ,(fin-ex 'a9) ,(fin-ex 'b9))))
+             (if (not ok) (quad_gk/make-panelout (f64/ 0.0 0.0) 0.0 0.0 0.0)
+               (let* ((s0 (f64+ a0 b0)) (s1 (f64+ a1 b1)) (s2 (f64+ a2 b2)) (s3 (f64+ a3 b3)) (s4 (f64+ a4 b4))
+                      (s5 (f64+ a5 b5)) (s6 (f64+ a6 b6)) (s7 (f64+ a7 b7)) (s8 (f64+ a8 b8)) (s9 (f64+ a9 b9))
+                      (rk-a (f64+ (f64+ (f64+ (f64+ (f64* fc 0.149445554002916905664936468389821)
+                              (f64* 0.011694638867371874278064396062192 s0))
+                              (f64* 0.032558162307964727478818972459390 s1))
+                              (f64* 0.054755896574351996031381300244580 s2))
+                              (f64* 0.075039674810919952767043140916190 s3)))
+                      (rk-b (f64+ (f64+ (f64+ (f64+ (f64+
+                              (f64* 0.093125454583697605535065465083366 s4)
+                              (f64* 0.109387158802297641899210590325805 s5))
+                              (f64* 0.123491976262065851077958109831074 s6))
+                              (f64* 0.134709217311473325928054001771707 s7))
+                              (f64* 0.142775938577060080797094273138717 s8))
+                              (f64* 0.147739104901338491374841515972068 s9)))
+                      (resk (f64+ rk-a rk-b))
+                      (resg (f64+ (f64+ (f64+ (f64+
+                              (f64* 0.066671344308688137593568809893332 s1)
+                              (f64* 0.149451349150580593145776339657697 s3))
+                              (f64* 0.219086362515982043995534934228163 s5))
+                              (f64* 0.269266719309996355091226921569469 s7))
+                              (f64* 0.295524224714752870173892994651338 s9)))
+                      (ra-a (f64+ (f64+ (f64+ (f64+ (f64* ,(abs-ex 'fc) 0.149445554002916905664936468389821)
+                              (f64* 0.011694638867371874278064396062192 (f64+ ,(abs-ex 'a0) ,(abs-ex 'b0))))
+                              (f64* 0.032558162307964727478818972459390 (f64+ ,(abs-ex 'a1) ,(abs-ex 'b1))))
+                              (f64* 0.054755896574351996031381300244580 (f64+ ,(abs-ex 'a2) ,(abs-ex 'b2))))
+                              (f64* 0.075039674810919952767043140916190 (f64+ ,(abs-ex 'a3) ,(abs-ex 'b3)))))
+                      (ra-b (f64+ (f64+ (f64+ (f64+ (f64+
+                              (f64* 0.093125454583697605535065465083366 (f64+ ,(abs-ex 'a4) ,(abs-ex 'b4)))
+                              (f64* 0.109387158802297641899210590325805 (f64+ ,(abs-ex 'a5) ,(abs-ex 'b5))))
+                              (f64* 0.123491976262065851077958109831074 (f64+ ,(abs-ex 'a6) ,(abs-ex 'b6))))
+                              (f64* 0.134709217311473325928054001771707 (f64+ ,(abs-ex 'a7) ,(abs-ex 'b7))))
+                              (f64* 0.142775938577060080797094273138717 (f64+ ,(abs-ex 'a8) ,(abs-ex 'b8))))
+                              (f64* 0.147739104901338491374841515972068 (f64+ ,(abs-ex 'a9) ,(abs-ex 'b9)))))
+                      (rabs (f64* dh (f64+ ra-a ra-b))) (m (f64* resk 0.5))
+                      (sc-a (f64+ (f64+ (f64+ (f64+ (f64* 0.149445554002916905664936468389821 ,(abs-ex '(f64- fc m)))
+                              ,(dev-ex 0.011694638867371874278064396062192 'a0 'b0 'm))
+                              ,(dev-ex 0.032558162307964727478818972459390 'a1 'b1 'm))
+                              ,(dev-ex 0.054755896574351996031381300244580 'a2 'b2 'm))
+                              ,(dev-ex 0.075039674810919952767043140916190 'a3 'b3 'm)))
+                      (sc-b (f64+ (f64+ (f64+ (f64+ (f64+
+                              ,(dev-ex 0.093125454583697605535065465083366 'a4 'b4 'm)
+                              ,(dev-ex 0.109387158802297641899210590325805 'a5 'b5 'm))
+                              ,(dev-ex 0.123491976262065851077958109831074 'a6 'b6 'm))
+                              ,(dev-ex 0.134709217311473325928054001771707 'a7 'b7 'm))
+                              ,(dev-ex 0.142775938577060080797094273138717 'a8 'b8 'm))
+                              ,(dev-ex 0.147739104901338491374841515972068 'a9 'b9 'm)))
+                      (rasc (f64* dh (f64+ sc-a sc-b))) (val (f64* resk h))
+                      (err (quad_gk/quad-qk-error ,(abs-ex '(f64* (f64- resk resg) h)) rasc rabs)))
+                 (if (and ,(fin-ex 'val) ,(fin-ex 'err) ,(fin-ex 'rabs) ,(fin-ex 'rasc))
+                   (quad_gk/make-panelout val err rabs rasc)
+                   (quad_gk/make-panelout (f64/ 0.0 0.0) 0.0 0.0 0.0))))))
+         (def- ,name (,@params (a f64) (b f64) (atol f64) (rtol f64) (max-subdiv int) (lim quad_gk/QuadLimits))
+           -> (result/Result quad_gk/QuadResult str)
+           (quad_gk/quad-qags-panel
+             (lambda ((pa f64) (pb f64)) -> quad_gk/PanelOut (,fn-pan ,@pnames pa pb))
+             a b atol rtol max-subdiv lim)))))
+
+  ;; Generates a compile-time specialized doubly-infinite (-Inf, +Inf) QAGI solver (zero indirect calls or f64 boxing).
+  (defmacro define-qagi-both (name params xvar body)
+    (let* ((fn-raw (sym (cat (str name) "-raw")))
+           (fn-tx (sym (cat (str name) "-tx")))
+           (pnames ((lambda (self ps) (if (null ps) nil (cons (car (car ps)) (self self (cdr ps)))))
+                    (lambda (self ps) (if (null ps) nil (cons (car (car ps)) (self self (cdr ps))))) params)))
+      `(progn
+         (def- ,fn-raw (,@params (,xvar f64)) -> f64 ,body)
+         (quad_gk/define-qags ,fn-tx ,params t0
+           (if (not (f64> t0 0.0)) (f64/ 0.0 0.0)
+             (let ((u (f64/ (f64- 1.0 t0) t0)))
+               (if (not (f64= (f64- u u) 0.0)) (f64/ 0.0 0.0)
+                 (let ((p (,fn-raw ,@pnames u)) (m (,fn-raw ,@pnames (f64- 0.0 u))))
+                   (if (and (f64= (f64- p p) 0.0) (f64= (f64- m m) 0.0))
+                     (let ((s (f64+ p m)))
+                       (cond ((not (f64= (f64- s s) 0.0)) s) ((f64= s 0.0) 0.0) (t (f64/ (f64/ s t0) t0))))
+                     (f64/ 0.0 0.0)))))))
+         (def- ,name (,@params (atol f64) (rtol f64) (max-subdiv int) (lim quad_gk/QuadLimits))
+           -> (result/Result quad_gk/QuadResult str)
+           (quad_gk/quad-qagi-both-panel
+             (lambda ((pa f64) (pb f64)) -> quad_gk/PanelOut (,(sym (cat (str fn-tx) "-panel")) ,@pnames pa pb))
+             atol rtol max-subdiv lim)))))
 
   ;; Adaptive G10-K21 quadrature with max-heap subdivision and Wynn epsilon extrapolation (QUADPACK QAGS).
   (def (quad-qags a) ((f QuadFn) (a f64) (b f64) (atol f64) (rtol f64) (max-subdiv int) (raw-lim a))
