@@ -37,8 +37,9 @@ typedef void (*ampk_dot_qa8_l1_mt_fn)(const uint8_t *wq, const uint8_t *ws, cons
 typedef void (*ampk_dot_qa8_l2_fn)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                    size_t m, size_t nb, float *out);
 
-/* Optional batched multi-row-group Layout-2 Q8_0 GEMM microkernel (n_rg <= 4, m <= 8) with pre-packed
- * 2x8 activation tiles (NULL when tier uses single-row-group dot_q8_0_l2). Writes out[(rg * m + t) * 8 + l]. */
+/* Optional batched multi-row-group Layout-2 Q8_0 GEMM microkernel with pre-packed 2x8 activation tiles
+ * (fast path: m == 4 with n_rg <= 16 for nb <= 32 or n_rg <= 8 for nb > 32; NULL when absent).
+ * Writes out[(rg * m + t) * 8 + l]. */
 typedef void (*ampk_dot_qa8_l2_rg_fn)(const uint8_t *wq, const uint8_t *ws,
                                       size_t q_rg_bytes, size_t s_rg_bytes, size_t n_rg,
                                       const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out);
