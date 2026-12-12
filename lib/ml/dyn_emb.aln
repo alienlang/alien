@@ -130,16 +130,19 @@
            ((v !f32-vec) (f32-vec-make dim 0.0)))
       (init-row-loop v (num/u64-lo id-u) (num/u64-hi id-u) key-pair scale-f32 dt 0 dim)))
 
-  ;; Creates an empty pure DynEmbRef table for cfg.
+  ;; Validates cfg via dyn-emb-config-validate and creates an empty pure DynEmbRef table (fails closed on bad cfg).
   (def dyn-emb-ref-create ((cfg DynEmbConfig)) -> DynEmbRef
-    (make-dynembref cfg
-                    (map)
-                    (map)
-                    (map)
-                    (map)
-                    '()
-                    0
-                    (make-dynembstats 0 (dynembconfig-max-rows cfg) 0 0 0 0)))
+    (let ((vr (dyn-emb-config-validate cfg)))
+      (if (eq (car vr) 'err)
+        (error (str (cdr vr)))
+        (make-dynembref cfg
+                        (map)
+                        (map)
+                        (map)
+                        (map)
+                        '()
+                        0
+                        (make-dynembstats 0 (dynembconfig-max-rows cfg) 0 0 0 0)))))
 
   ;; Returns the current DynEmbStats snapshot of ref.
   (def dyn-emb-ref-stats ((ref DynEmbRef)) -> DynEmbStats
@@ -308,14 +311,41 @@
                      out1)))
         (lookup-bags-loop ref1 ids offsets (fx+ b 1) batch dim mode insert-missing out2))))
 
+  ;; Verifies CSR offsets[0..batch] are monotonic and within [0, n-ids], failing closed before any vector indexing.
+  (def- check-csr-offsets-loop ((ctx str) (offsets i64-vec) (i i64) (batch i64) (n-ids i64)) -> bool
+    (if (fx>= i batch)
+      t
+      (let ((s0 (i64-vec-ref offsets i))
+            (s1 (i64-vec-ref offsets (fx+ i 1))))
+        (if (or (fx< s0 0) (fx< s1 s0) (fx> s1 n-ids))
+          (error (cat ctx ": invalid or out-of-bounds CSR bag offsets"))
+          (check-csr-offsets-loop ctx offsets (fx+ i 1) batch n-ids)))))
+
+  ;; Validates CSR offsets, pooling mode, and overflow-free batch * dim product before lookup/backward.
+  (def- validate-csr-inputs ((ctx str) (ids i64-vec) (offsets i64-vec) (dim i64) (mode sym)) -> i64
+    (let ((olen (i64-vec-len offsets)))
+      (cond
+        ((not (or (eq mode 'sum) (eq mode 'mean)))
+         (error (cat ctx ": pooling mode must be 'sum or 'mean")))
+        ((fx< olen 1)
+         (error (cat ctx ": offsets must contain at least 1 boundary element")))
+        (t
+         (let ((batch (fx- olen 1)))
+           (cond
+             ((and (fx> batch 0) (fx> batch (fx/ 134217724 dim)))
+              (error (cat ctx ": batch * dim exceeds f32-vec limit")))
+             (t
+              (let ((_ok (check-csr-offsets-loop ctx offsets 0 batch (i64-vec-len ids))))
+                batch))))))))
+
   ;; Pure reference for DYN_EMB_LOOKUP returning (cons updated-ref pooled-[B*D]-f32-vec).
   (def dyn-emb-ref-lookup ((ref DynEmbRef)
                            (ids i64-vec)
                            (offsets i64-vec)
                            (mode sym)
                            (insert-missing bool)) -> (pair DynEmbRef f32-vec)
-    (let* ((batch (fx- (i64-vec-len offsets) 1))
-           (dim (dynembconfig-dim (dynembref-cfg ref)))
+    (let* ((dim (dynembconfig-dim (dynembref-cfg ref)))
+           (batch (validate-csr-inputs "dyn-emb-ref-lookup" ids offsets dim mode))
            (out (f32-vec-make (fx* batch dim) 0.0)))
       (lookup-bags-loop ref ids offsets 0 batch dim mode insert-missing out)))
 
@@ -442,26 +472,36 @@
     (let* ((cfg (dynembref-cfg ref))
            (dim (dynembconfig-dim cfg))
            (dt (dynembconfig-dtype cfg))
-           (batch (fx- (i64-vec-len offsets) 1))
-           (acc-r (bwd-bags-loop (dynembref-weights ref) ids offsets dout 0 batch dim mode (map) '()))
-           (gmap (car acc-r))
-           (active-keys (cdr acc-r))
-           (n-act (length active-keys))
-           (lrf (num/f32-round lr))
-           (epsf (num/f32-round eps))
-           (wdf (num/f32-round wd))
-           (inv-d (num/f32-round (f64/ 1.0 (f64 dim))))
-           (upd (apply-adagrad-loop active-keys gmap (dynembref-weights ref) (dynembref-acc ref)
-                                    dim dt lrf epsf wdf inv-d))
-           (ref1 (make-dynembref cfg
-                                 (car upd)
-                                 (cdr upd)
-                                 (dynembref-freq ref)
-                                 (dynembref-tick ref)
-                                 (dynembref-keys ref)
-                                 (dynembref-clock ref)
-                                 (dynembref-stats ref))))
-      (cons ref1 n-act)))
+           (batch (validate-csr-inputs "dyn-emb-ref-bwd-adagrad" ids offsets dim mode)))
+      (cond
+        ((fx< (f32-vec-len dout) (fx* batch dim))
+         (error "dyn-emb-ref-bwd-adagrad: dout length is smaller than batch * dim"))
+        ((or (not (num/f64-finite-p lr)) (f64< lr 0.0))
+         (error "dyn-emb-ref-bwd-adagrad: lr must be finite and non-negative"))
+        ((or (not (num/f64-finite-p eps)) (not (f64> eps 0.0)))
+         (error "dyn-emb-ref-bwd-adagrad: eps must be finite and positive"))
+        ((or (not (num/f64-finite-p wd)) (f64< wd 0.0))
+         (error "dyn-emb-ref-bwd-adagrad: wd must be finite and non-negative"))
+        (t
+         (let* ((acc-r (bwd-bags-loop (dynembref-weights ref) ids offsets dout 0 batch dim mode (map) '()))
+                (gmap (car acc-r))
+                (active-keys (cdr acc-r))
+                (n-act (length active-keys))
+                (lrf (num/f32-round lr))
+                (epsf (num/f32-round eps))
+                (wdf (num/f32-round wd))
+                (inv-d (num/f32-round (f64/ 1.0 (f64 dim))))
+                (upd (apply-adagrad-loop active-keys gmap (dynembref-weights ref) (dynembref-acc ref)
+                                         dim dt lrf epsf wdf inv-d))
+                (ref1 (make-dynembref cfg
+                                      (car upd)
+                                      (cdr upd)
+                                      (dynembref-freq ref)
+                                      (dynembref-tick ref)
+                                      (dynembref-keys ref)
+                                      (dynembref-clock ref)
+                                      (dynembref-stats ref))))
+           (cons ref1 n-act))))))
 
   ;; Copies row-v[0..dim-1] into flat[base..base+dim-1].
   (def- write-flat-row-loop ((flat !f32-vec) (base i64) (row-v f32-vec)
@@ -521,10 +561,12 @@
           (import-rows-loop (insert-or-evict-row ref k row-v nil)
                             keys flat (fx+ i 1) n dim dt)))))
 
-  ;; Imports key/weight pairs into ref (overwriting existing keys, evicting when full).
+  ;; Imports key/weight pairs into ref (overwriting existing keys, evicting when full); fails closed on short weights.
   (def dyn-emb-ref-import ((ref DynEmbRef) (keys i64-vec) (weights f32-vec)) -> DynEmbRef
     (let* ((cfg (dynembref-cfg ref))
            (dim (dynembconfig-dim cfg))
            (dt (dynembconfig-dtype cfg))
            (n (i64-vec-len keys)))
-      (import-rows-loop ref keys weights 0 n dim dt))))
+      (if (and (fx> n 0) (fx> n (fx/ (f32-vec-len weights) dim)))
+        (error "dyn-emb-ref-import: weights length is smaller than keys * dim")
+        (import-rows-loop ref keys weights 0 n dim dt)))))

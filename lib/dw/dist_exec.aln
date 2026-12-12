@@ -173,16 +173,17 @@
           (local-dense-pos-tail uk av (fx+ i 1) n base span sums)))))
 
   ;; Extract Top-N directly from positive-sum dense `sums` array (skipping 0.0 unseen entries!).
+  ;; Extract Top-N from positive-only dense sums in O(span) with total NaN/-Inf ordering.
   (def- dense-pos-topn-loop ((sums f64-vec) (i i64) (span i64) (base i64) (lim i64)
                              (min-v f64) (len-a i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (fx>= i span)
       acc
       (let ((v (f64-vec-ref sums i)))
-        (if (or (f64= v 0.0) (and (fx>= len-a lim) (f64< v min-v)))
+        (if (or (f64= v 0.0) (and (fx>= len-a lim) (fx< (s/dw-f64-cmp-total v min-v) 0)))
           (dense-pos-topn-loop sums (fx+ i 1) span base lim min-v len-a acc)
           (let* ((acc2 (topn-ins (fx+ base i) v acc lim))
                  (nl (if (fx< len-a lim) (fx+ len-a 1) lim))
-                 (nm (if (fx>= nl lim) (cdr (nth (fx- lim 1) acc2)) min-v)))
+                 (nm (if (fx>= nl lim) (list-last-val acc2) min-v)))
             (dense-pos-topn-loop sums (fx+ i 1) span base lim nm nl acc2))))))
 
   ;; 4x-unrolled dense local pre-aggregation loop (100% certified affine FBIP in-place!).
@@ -224,7 +225,7 @@
     (let ((k (fx- hi lo)))
       (if (fx<= k 0) (u8-vec-make 0 0) (u8-vec-copy-str (u8-vec-make k 0) 0 (bytes-from-tvec v lo k)))))
 
-  ;; Extract Top-N directly from dense (sums, seen) arrays in O(span) without compacting!
+  ;; Extract Top-N directly from dense (sums, seen) arrays in O(span) with total NaN/-Inf ordering.
   (def- dense-topn-loop ((sums f64-vec) (seen u8-vec) (i i64) (span i64) (base i64) (lim i64)
                          (min-v f64) (len-a i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (cond
@@ -232,11 +233,11 @@
       ((fx= (u8-vec-ref seen i) 0) (dense-topn-loop sums seen (fx+ i 1) span base lim min-v len-a acc))
       (t
        (let ((v (f64-vec-ref sums i)))
-         (if (and (fx>= len-a lim) (f64< v min-v))
+         (if (and (fx>= len-a lim) (fx< (s/dw-f64-cmp-total v min-v) 0))
            (dense-topn-loop sums seen (fx+ i 1) span base lim min-v len-a acc)
            (let* ((acc2 (topn-ins (fx+ base i) v acc lim))
                   (nl (if (fx< len-a lim) (fx+ len-a 1) lim))
-                  (nm (if (fx>= nl lim) (cdr (nth (fx- lim 1) acc2)) min-v)))
+                  (nm (if (fx>= nl lim) (list-last-val acc2) min-v)))
              (dense-topn-loop sums seen (fx+ i 1) span base lim nm nl acc2)))))))
 
   ;; True iff every value in av[i..n) is strictly positive (> 0.0), enabling zero-seen dense scatter!
@@ -307,34 +308,40 @@
       (let* ((v (car xs)) (n (f64-vec-len v)))
         (concat-f64-fast (cdr xs) tot (if (fx> n 0) (cons (bytes-from-tvec v 0 n) acc) acc)))))
 
+  ;; Total-order comparison for descending Top-N (NaN > +Inf > finite > -Inf, ties broken by ascending key).
+  (def- topn-better-p ((k i64) (v f64) (hk i64) (hv f64)) -> bool
+    (let ((cs (s/dw-f64-cmp-total v hv)))
+      (or (fx> cs 0) (and (fx= cs 0) (fx< k hk)))))
+
+  ;; Return the last element's f64 value from a non-empty list in O(1) stack.
+  (def- list-last-val ((xs (list (pair i64 f64)))) -> f64
+    (if (null (cdr xs)) (cdr (car xs)) (list-last-val (cdr xs))))
+
+  ;; Self-tail bounded Top-N insertion loop (O(1) Wasm32 stack, total NaN-safe ordering).
+  (def- topn-ins-lp ((k i64) (v f64) (xs (list (pair i64 f64))) (rem i64)
+                     (done bool) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (cond
+      ((fx<= rem 0) (reverse acc))
+      ((null xs) (reverse (if done acc (cons (cons k v) acc))))
+      ((and (not done) (topn-better-p k v (car (car xs)) (cdr (car xs))))
+       (topn-ins-lp k v xs (fx- rem 1) t (cons (cons k v) acc)))
+      (t (topn-ins-lp k v (cdr xs) (fx- rem 1) done (cons (car xs) acc)))))
+
   ;; Insert (key . sum) into descending-by-sum Top-N sorted list (ties broken by ascending key).
   (def- topn-ins ((k i64) (v f64) (xs (list (pair i64 f64))) (lim i64)) -> (list (pair i64 f64))
-    (cond
-      ((fx<= lim 0) nil)
-      ((null xs) (list (cons k v)))
-      (t
-       (let* ((hd (car xs))
-              (hk (car hd))
-              (hv (cdr hd)))
-         (if (or (f64> v hv) (and (f64= v hv) (fx< k hk)))
-           (cons (cons k v) (take-n xs (fx- lim 1)))
-           (cons hd (topn-ins k v (cdr xs) (fx- lim 1))))))))
+    (if (fx<= lim 0) nil (topn-ins-lp k v xs lim nil nil)))
 
-  ;; Take at most n pairs from list.
-  (def- take-n ((xs (list (pair i64 f64))) (n i64)) -> (list (pair i64 f64))
-    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
-
-  ;; Extract Top-N from compact (keys . sums) pair.
+  ;; Extract Top-N from compact (keys . sums) pair with total NaN/-Inf ordering.
   (def- pair-topn-loop ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (lim i64)
                         (min-v f64) (len-a i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (fx>= i n)
       acc
       (let ((v (f64-vec-ref vs i)))
-        (if (and (fx>= len-a lim) (f64< v min-v))
+        (if (and (fx>= len-a lim) (fx< (s/dw-f64-cmp-total v min-v) 0))
           (pair-topn-loop ks vs (fx+ i 1) n lim min-v len-a acc)
           (let* ((acc2 (topn-ins (i64-vec-ref ks i) v acc lim))
                  (nl (if (fx< len-a lim) (fx+ len-a 1) lim))
-                 (nm (if (fx>= nl lim) (cdr (nth (fx- lim 1) acc2)) min-v)))
+                 (nm (if (fx>= nl lim) (list-last-val acc2) min-v)))
             (pair-topn-loop ks vs (fx+ i 1) n lim nm nl acc2))))))
 
   ;; Merge local Top-N list into global Top-N list.
@@ -406,10 +413,10 @@
                      (let* ((span (fx+ (fx- mx mn) 1))
                             (pr (node-dense-preagg sh uid32 mn span pos-only)))
                        (if pos-only
-                         (dense-pos-topn-loop (car pr) 0 span mn top-n -1e308 0 nil)
-                         (dense-topn-loop (car pr) (cdr pr) 0 span mn top-n -1e308 0 nil)))
+                         (dense-pos-topn-loop (car pr) 0 span mn top-n (f64/ -1.0 0.0) 0 nil)
+                         (dense-topn-loop (car pr) (cdr pr) 0 span mn top-n (f64/ -1.0 0.0) 0 nil)))
                      (let ((pre (node-local-preagg sh)))
-                       (pair-topn-loop (car pre) (cdr pre) 0 (i64-vec-len (car pre)) top-n -1e308 0 nil))))
+                       (pair-topn-loop (car pre) (cdr pre) 0 (i64-vec-len (car pre)) top-n (f64/ -1.0 0.0) 0 nil))))
               (_s (send rp top)))
          (dist-worker-loop sh uid32)))
       ((WorkerStop rp)
@@ -460,11 +467,12 @@
                  (nhi (if (or (fx= has 0) (fx> zhi hi)) zhi hi)))
             (collect-bounds (fx- rem 1) 1 nlo nhi np))))))
 
-  ;; Start a P-node persistent distributed cluster holding `tot-rows` partitioned across P worker actors!
+  ;; Start a P-node persistent distributed cluster holding `tot-rows` (>= 0) partitioned across P worker actors!
   (def dw-dist-cluster-start-synth ((n-nodes i64) (tot-rows i64)) -> DwDistCluster !actors
     (let* ((np (if (fx< n-nodes 1) 1 n-nodes))
+           (tot (if (fx< tot-rows 0) 0 tot-rows))
            (me (self))
-           (ws (spawn-synth-workers 0 np tot-rows me (pvec-empty)))
+           (ws (spawn-synth-workers 0 np tot me (pvec-empty)))
            (kb (collect-bounds np 0 0 0 1)))
       (make-dwdistcluster np ws (vec-ref kb 1) (vec-ref kb 2) (fx= (vec-ref kb 3) 1))))
 
@@ -511,13 +519,11 @@
            (_b (bcast-q1 (dwdistcluster-workers cl) 0 np ts-lo ts-hi reg-eq min-a me)))
       (collect-q1 np (make-dwdistq1res 0 0.0 0 0 0))))
 
-  ;; Bitwise OR u8-vec src into affine dst and tail-call dense-reducer-loop.
-  (def- or-u8-dense-red ((src u8-vec) (dst !u8-vec) (i i64) (n i64) (rem i64) (base i64)
-                         (sums f64-vec) (pos-only bool) (top-n i64) (coord (pid (list (pair i64 f64))))) -> i64 !actors
+  ;; Bitwise OR u8-vec src into affine dst (self-tail leaf returning !u8-vec, 0 mutual recursion -> O(1) stack).
+  (def- or-u8-dense-red ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
     (if (fx>= i n)
-      (dense-reducer-loop rem t base sums dst pos-only top-n coord)
-      (or-u8-dense-red src (if (fx= (u8-vec-ref src i) 0) dst (u8-vec-set dst i 1))
-                       (fx+ i 1) n rem base sums pos-only top-n coord)))
+      dst
+      (or-u8-dense-red src (if (fx= (u8-vec-ref src i) 0) dst (u8-vec-set dst i 1)) (fx+ i 1) n)))
 
   ;; Dense range-partitioned reducer actor (uniform cluster-wide `pos-only` flag eliminates mixed-sign ambiguity!).
   (def- dense-reducer-loop ((rem i64) (has bool) (base i64) (sums f64-vec) (seen !u8-vec) (pos-only bool)
@@ -525,8 +531,8 @@
     (if (fx<= rem 0)
       (let* ((top (cond
                     ((not has) nil)
-                    (pos-only (dense-pos-topn-loop sums 0 (f64-vec-len sums) base top-n -1e308 0 nil))
-                    (t (dense-topn-loop sums seen 0 (f64-vec-len sums) base top-n -1e308 0 nil))))
+                    (pos-only (dense-pos-topn-loop sums 0 (f64-vec-len sums) base top-n (f64/ -1.0 0.0) 0 nil))
+                    (t (dense-topn-loop sums seen 0 (f64-vec-len sums) base top-n (f64/ -1.0 0.0) 0 nil))))
              (_s (send coord top)))
         0)
       (match (recv)
@@ -537,8 +543,11 @@
              (pos-only
               (dense-reducer-loop (fx- rem 1) t (if (not has) pb base) ns seen pos-only top-n coord))
              ((not has)
-              (or-u8-dense-red sb (u8-vec-make n 0) 0 n (fx- rem 1) pb ns pos-only top-n coord))
-             (t (or-u8-dense-red sb seen 0 n (fx- rem 1) base ns pos-only top-n coord)))))
+              (let (((s1 !u8-vec) (or-u8-dense-red sb (u8-vec-make n 0) 0 n)))
+                (dense-reducer-loop (fx- rem 1) t pb ns s1 pos-only top-n coord)))
+             (t
+              (let (((s1 !u8-vec) (or-u8-dense-red sb seen 0 n)))
+                (dense-reducer-loop (fx- rem 1) t base ns s1 pos-only top-n coord))))))
         (_ (dense-reducer-loop (fx- rem 1) has base sums seen pos-only top-n coord)))))
 
   ;; Sparse radix-hash reducer actor: receives `n-mappers` hash-partitioned slices & collapses via i64-vec-hash-sum!
@@ -548,7 +557,7 @@
       (let* ((ak (concat-i64-fast kl tot nil))
              (av (concat-f64-fast vl tot nil))
              (pr (i64-vec-hash-sum ak av 0 tot))
-             (top (pair-topn-loop (car pr) (cdr pr) 0 (i64-vec-len (car pr)) top-n -1e308 0 nil))
+             (top (pair-topn-loop (car pr) (cdr pr) 0 (i64-vec-len (car pr)) top-n (f64/ -1.0 0.0) 0 nil))
              (_s (send coord top)))
         0)
       (match (recv)

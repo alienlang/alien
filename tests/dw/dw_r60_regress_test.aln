@@ -16,6 +16,13 @@
 (import dw.storage :as st)
 (import dw.exec_stream :as es)
 (import dw.exec_agg :as ea)
+(import dw.exec_join :as ej)
+(import dw.ml_bridge :as mb)
+(import dw.query_dsl :as qd)
+(import dw.aql_exec_cd :as cd)
+(import dw.aql_exec_ext :as ext)
+(import dw.aql_exec_fast :as fast)
+(import dw.plan :as pl)
 (import dw.db_bridge :as dwb)
 (import dw.db_cdc_actor :as cdc)
 
@@ -1098,7 +1105,151 @@
          (ok-dlen (check-w5b-raw-dlen-m2 wdir)))
     (chk "r71-sparse-hostile-keys-and-raw-dlen" (and ok-a ok-b ok-f ok-dlen))))
 
-;; Run all 12 Round-60/64/67/69/71 adversarial regression suites inside a TMPDIR-aware temp warehouse cleaned up on exit.
+;; Build n single-row (DwI32, DwF64) chunks for O(1)-stack chunk-loop regression testing.
+(def- mk-i32-f64-chs ((i i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= i n) acc
+    (let* ((c0 (c/ChunkI32 (i32-vec-make 1 (fxmod i 4)) nil))
+           (c1 (c/ChunkF64 (f64-vec-make 1 1.0) nil))
+           (ch (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-empty) c0) c1))))
+      (mk-i32-f64-chs (fx+ i 1) n (pvec-push acc ch)))))
+
+;; Build n single-row (DwI64, DwF64) chunks for O(1)-stack Q3 dense regression testing.
+(def- mk-i64-f64-chs ((i i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= i n) acc
+    (let* ((c0 (c/ChunkI64 (i64-vec-make 1 (fxmod i 4)) nil))
+           (c1 (c/ChunkF64 (f64-vec-make 1 1.0) nil))
+           (ch (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-empty) c0) c1))))
+      (mk-i64-f64-chs (fx+ i 1) n (pvec-push acc ch)))))
+
+;; Build n single-row (DwI64, DwI64) work items for O(1)-stack COUNT(DISTINCT) flat extraction testing.
+(def- mk-cd-items ((i i64) (n i64) (acc (pvec (pair c/DwChunk (? c/DwSelVec)))))
+                  -> (pvec (pair c/DwChunk (? c/DwSelVec)))
+  (if (fx>= i n) acc
+    (let* ((c0 (c/ChunkI64 (i64-vec-make 1 1) nil))
+           (c1 (c/ChunkI64 (i64-vec-make 1 i) nil))
+           (ch (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-empty) c0) c1))))
+      (mk-cd-items (fx+ i 1) n (pvec-push acc (cons ch nil))))))
+
+;; Build n single-row (DwI32, DwF64) work items for O(1)-stack Direct1 CS regression testing.
+(def- mk-d1-work ((i i64) (n i64) (acc (pvec (pair c/DwChunk (? pl/DwPred)))))
+                 -> (pvec (pair c/DwChunk (? pl/DwPred)))
+  (if (fx>= i n) acc
+    (let* ((c0 (c/ChunkI32 (i32-vec-make 1 0) nil))
+           (c1 (c/ChunkF64 (f64-vec-make 1 1.0) nil))
+           (ch (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-empty) c0) c1))))
+      (mk-d1-work (fx+ i 1) n (pvec-push acc (cons ch nil))))))
+
+;; Build n single-row F32 stripes for O(1)-stack ml_bridge export regression testing.
+(def- mk-f32-stripes ((sc s/DwSchema) (i i64) (n i64) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+  (if (fx>= i n) acc
+    (let* ((col (c/ChunkF32 (f32-vec-make 1 (f64 i)) nil))
+           (ch (c/make-dwchunk 1 (pvec-push (pvec-empty) col)))
+           (st (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0)))
+      (mk-f32-stripes sc (fx+ i 1) n (pvec-push acc st)))))
+
+;; Build n single-row (ts, uid, amt) chunks for O(1)-stack Q4 star-join regression testing.
+(def- mk-q4-ev-chs ((i i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= i n) acc
+    (let* ((c0 (c/ChunkI64 (i64-vec-make 1 100) nil))
+           (c1 (c/ChunkI64 (i64-vec-make 1 (fxmod i 4)) nil))
+           (c2 (c/ChunkF64 (f64-vec-make 1 1.0) nil))
+           (ch (c/make-dwchunk 1 (pvec-push (pvec-push (pvec-push (pvec-empty) c0) c1) c2))))
+      (mk-q4-ev-chs (fx+ i 1) n (pvec-push acc ch)))))
+
+;; Fill i64-vec with 0..n-1.
+(def- fill-seq-i64 ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (fill-seq-i64 (i64-vec-set v i i) (fx+ i 1) n)))
+
+;; Fill f32-vec with descending scores n..1.
+(def- fill-desc-f32 ((v !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) v (fill-desc-f32 (f32-vec-set v i (f64 (fx- n i))) (fx+ i 1) n)))
+
+;; Verify ml_bridge NaN order-independence, 61-bit IVF wrap guard, and O(1)-stack Top-K / stripe export.
+(def- check-ml-bridge-regressions () -> bool
+  (let* ((nan (f64/ 0.0 0.0))
+         (ids (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 10) 1 20) 2 30))
+         (cats (i32-vec-make 3 1))
+         (q (f32-vec-make 1 1.0))
+         (f-first (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 3 0.0) 0 nan) 1 5.0) 2 100.0))
+         (f-last (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 3 0.0) 0 5.0) 1 100.0) 2 nan))
+         (r-first (mb/dw-ann-exact-simd-topk ids cats f-first 1 0 10 q 2))
+         (r-last (mb/dw-ann-exact-simd-topk ids cats f-last 1 0 10 q 2))
+         ;; Under dw-f64-cmp-total DESC, NaN sorts first regardless of input position, followed by 100.0.
+         (nan-ok (and (fx= (car (car r-first)) 10) (fx= (car (car (cdr r-first))) 30)
+                      (fx= (car (car r-last)) 30) (fx= (car (car (cdr r-last))) 20)))
+         ;; 61-bit n * d wrap in dw-ann-ivf-build must return empty index cleanly without crashing.
+         (ivf-wrap (mb/dw-ann-ivf-build (i64-vec-make 2 1) (i32-vec-make 2 0) (f32-vec-make 2 1.0) (fxshl 1 59) 1))
+         (wrap-ok (fx= (mb/dwannivfindex-nlist ivf-wrap) 0))
+         ;; Large k=2500 Top-K must stay O(1) stack.
+         (nk 2500)
+         (rk (mb/dw-ann-exact-simd-topk (fill-seq-i64 (i64-vec-make nk 0) 0 nk)
+                                        (i32-vec-make nk 1) (fill-desc-f32 (f32-vec-make nk 0.0) 0 nk)
+                                        1 0 10 q nk))
+         (topk-ok (fx= (length rk) nk))
+         ;; 2500-stripe export must stay O(1) stack.
+         (sc-f (match (s/dw-make-schema "mf" (pvec-push (pvec-empty) (s/make-dwcoldef "x" (s/DwF32) nil)) (pvec-empty))
+                 ((res/Ok x) x) ((res/Err _) (error "sc-f"))))
+         (t-exp (mb/dw-table-export-f32-matrix (c/dw-table-from-stripes sc-f (mk-f32-stripes sc-f 0 2500 (pvec-empty)))
+                                               (pvec-push (pvec-empty) 0)))
+         (exp-ok (fx= (mb/dwmltensor-rows t-exp) 2500)))
+    (and nan-ok wrap-ok topk-ok exp-ok)))
+
+;; Group 12: ml_bridge NaN/61b/O(1)-stack + query_dsl/aql_exec_cd/aql_exec_ext/aql_exec_fast/exec_agg/exec_join O(1)-stack loops.
+(def- test-dw-wasm32-nan-wrap-regressions () -> i64 (!io)
+  (let* ((ok-mb (check-ml-bridge-regressions))
+         (nch 2500)
+         (sc-qd (match (s/dw-make-schema "qd"
+                         (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI32) nil))
+                                    (s/make-dwcoldef "a" (s/DwF64) nil)) (pvec-empty))
+                  ((res/Ok x) x) ((res/Err _) (error "sc-qd"))))
+         (st-qd (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc-qd (mk-i32-f64-chs 0 nch (pvec-empty)) 0))
+         (tbl-qd (c/dw-table-from-stripes sc-qd (pvec-push (pvec-empty) st-qd)))
+         (ok-qd (and (res/err-p (qd/dw-qdg-run sc-qd tbl-qd 0 1 0))
+                     (res/err-p (qd/dw-qdg-run sc-qd tbl-qd 0 1 -5))
+                     (match (qd/dw-qdg-run sc-qd tbl-qd 0 1 4)
+                       ((res/Ok tup) (fx= (i64-vec-ref (vec-ref tup 0) 0) 625))
+                       ((res/Err _) nil))))
+         (raw-cd (cd/dw-cd-slice-flat 1 0 0 0 1 0 0 1 0 1 (mk-cd-items 0 nch (pvec-empty)) 0 nch))
+         (ok-cd (fx= (cd/dwcdraw-p-cnt raw-cd) nch))
+         (sc-q3 (match (s/dw-make-schema "q3"
+                         (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI64) nil))
+                                    (s/make-dwcoldef "a" (s/DwF64) nil)) (pvec-empty))
+                  ((res/Ok x) x) ((res/Err _) (error "sc-q3"))))
+         (chs-q3 (mk-i64-f64-chs 0 nch (pvec-empty)))
+         (tbl-nozm (c/dw-table-from-stripes sc-q3
+                     (pvec-push (pvec-empty) (c/make-dwstripe nch chs-q3 (pvec-empty) (pvec-empty) (pvec-empty)))))
+         (ok-ext (not (null (ext/dw-ext-build-bitset-join tbl-nozm 0))))
+         (pr-d1 (fast/dw-fast-direct1-cs-slice (mk-d1-work 0 nch (pvec-empty)) 0 nch 0 1 0 4))
+         (ok-fast (fx= (i64-vec-ref (car pr-d1) 0) nch))
+         (cfg (s/make-dwexecconfig 16777216 134217728 10000000 1000000 42 t nil 1))
+         (tbl-q3 (c/dw-table-from-stripes sc-q3
+                   (pvec-push (pvec-empty) (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc-q3 chs-q3 0))))
+         (top-q3 (ea/dw-exec-radix-group-topn (i64-vec-make 0 0) cfg tbl-q3 0 1 4))
+         (ok-q3 (and (not (null top-q3)) (f64= (cdr (car top-q3)) 625.0)))
+         (sc-u (match (s/dw-make-schema "u"
+                        (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "uid" (s/DwI64) nil))
+                                              (s/make-dwcoldef "seg" (s/DwI32) nil))
+                                   (s/make-dwcoldef "tier" (s/DwI32) nil)) (pvec-empty))
+                 ((res/Ok x) x) ((res/Err _) (error "sc-u"))))
+         (sc-e (match (s/dw-make-schema "e"
+                        (pvec-push (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "ts" (s/DwI64) nil))
+                                              (s/make-dwcoldef "uid" (s/DwI64) nil))
+                                   (s/make-dwcoldef "amt" (s/DwF64) nil)) (pvec-empty))
+                 ((res/Ok x) x) ((res/Err _) (error "sc-e"))))
+         (uch (c/make-dwchunk 4
+                (pvec-push (pvec-push (pvec-push (pvec-empty)
+                                                 (c/ChunkI64 (fill-seq-i64 (i64-vec-make 4 0) 0 4) nil))
+                                      (c/ChunkI32 (i32-vec-make 4 0) nil))
+                           (c/ChunkI32 (i32-vec-make 4 5) nil))))
+         (utbl (c/dw-table-from-stripes sc-u
+                 (pvec-push (pvec-empty) (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc-u (pvec-push (pvec-empty) uch) 0))))
+         (etbl (c/dw-table-from-stripes sc-e
+                 (pvec-push (pvec-empty) (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc-e (mk-q4-ev-chs 0 nch (pvec-empty)) 0))))
+         (pr-q4 (ej/dw-exec-q4-star-join (i64-vec-make 0 0) cfg etbl utbl 0 1 2 0 1 2 1 50 4))
+         (ok-q4 (fx= (i64-vec-ref (car pr-q4) 0) nch)))
+    (chk "dw-wasm32-nan-wrap-regressions" (and ok-mb ok-qd ok-cd ok-ext ok-fast ok-q3 ok-q4))))
+
+;; Run all 13 adversarial regression suites inside a TMPDIR-aware temp warehouse cleaned up on exit.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_r60"
     (lambda ((wdir str)) -> i64
@@ -1114,6 +1265,7 @@
              (p9 (test-r67-dense-worker-error-lease wdir))
              (p10 (test-r69-topn-large-limit wdir))
              (p11 (test-r71-sparse-hostile-and-dlen wdir))
-             (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p4b (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 p11)))))))))))))
-        (print "ALIEN-DW R60 REGRESSION SUITE:" tot "/ 12 PASS")
-        (if (fx= tot 12) 0 1)))))
+             (p12 (test-dw-wasm32-nan-wrap-regressions))
+             (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p4b (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 p12))))))))))))))
+        (print "ALIEN-DW R60 REGRESSION SUITE:" tot "/ 13 PASS")
+        (if (fx= tot 13) 0 1)))))
