@@ -334,9 +334,10 @@ func xaAirOptLDmLzBlks(blocks any, b any, nb any, blkidx any, valtbl any, lzm an
 	} else {
 		blk := alVecRef(blocks, b)
 		insts := xaAirBlkInsts(blk)
-		l1 := xaAirOptLDmLzInsts(insts, 0, alLen(insts), valtbl, lzm)
-		l2 := xaAirOptLDmLzGuard(blk, blocks, blkidx, l1)
-		return xaAirOptLDmLzBlks(blocks, alWrap((b + 1)), nb, blkidx, valtbl, l2)
+		__th_1 := lzm
+		__th_2 := xaAirOptLDmLzInsts(insts, 0, alLen(insts), valtbl, __th_1)
+		__th_3 := xaAirOptLDmLzGuard(blk, blocks, blkidx, __th_2)
+		return xaAirOptLDmLzBlks(blocks, alWrap((b + 1)), nb, blkidx, valtbl, __th_3)
 	}
 }
 
@@ -830,7 +831,10 @@ func xaAirOptLSlCandDesc(fn any) any {
 	blks := xaAirFnBlocks(fn)
 	nb := alLen(blks)
 	attrs := xaAirFnAttrs(fn)
-	if ((nb <= 0) || alTruthy(xaAirVHasAttrP(attrs, "entry")) || (!(xaListLen(xaAirFnRets(fn)) == 1))) {
+	if ((nb <= 0) ||
+		(!mapp(xaAirFnBlkidx(fn))) ||
+		alTruthy(xaAirVHasAttrP(attrs, "entry")) ||
+		(!(xaListLen(xaAirFnRets(fn)) == 1))) {
 		return nil
 	} else {
 		r := xaAirOptLSlPeelGuards(0, blks, xaAirFnBlkidx(fn), 8, map[any]any{}, nil)
@@ -1281,7 +1285,9 @@ func xaAirOptLSlFlattenSm(ks any, sm any, lim any, out any) any {
 // Inline straight-line pure-ALU helpers across one caller function, then run demanded-mask cleanup.
 // local
 func xaAirOptLSlInlineFn(fn any, cands any) any {
-	if (!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")))) {
+	if ((!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")))) ||
+		(!mapp(xaAirFnValtbl(fn))) ||
+		(!mapp(xaAirFnBlkidx(fn)))) {
 		return fn
 	} else {
 		blks := xaAirFnBlocks(fn)
@@ -1692,7 +1698,10 @@ func xaAirOptLSlFindNtLoop(insts any, i any, n any, lcands any, selfNm any) any 
 // Splice pure-scalar multi-block loop tailcalls and single-site non-tail loop calls into `fn`.
 // local
 func xaAirOptLSlTailLoopFn(fn any, lcands any) any {
-	if ((!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")))) || (alLen(xaAirFnBlocks(fn)) > 56)) {
+	if ((!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")))) ||
+		(!mapp(xaAirFnValtbl(fn))) ||
+		(!mapp(xaAirFnBlkidx(fn))) ||
+		(alLen(xaAirFnBlocks(fn)) > 56)) {
 		return fn
 	} else {
 		blks := xaAirFnBlocks(fn)
@@ -2319,16 +2328,18 @@ func xaAirOptLIcSpliceInsts(pInsts any, cName any, tInsts any, eInsts any, selIn
 	if alTruthy(hoistBeforeCmp) {
 		a0 := xaAirOptLIcPushVec(pInsts, 0, alWrap((np - 1)), nil)
 		a1 := func() any { if (nt == 0) { return a0 }; return xaAirOptLIcPushArm(tInsts, 0, nt, a0) }()
-		a2 := func() any { if (ne == 0) { return a1 }; return xaAirOptLIcPushArm(eInsts, 0, ne, a1) }()
-		a3 := alCons(lastI, a2)
-		a4 := xaAirOptLIcPushList(selInsts, a3)
-		return xaAirListToVec(reverse(a4))
+		__th_1 := func() any { if (ne == 0) { return a1 }; return xaAirOptLIcPushArm(eInsts, 0, ne, a1) }()
+		__th_2 := alCons(lastI, __th_1)
+		__th_3 := xaAirOptLIcPushList(selInsts, __th_2)
+		__th_4 := reverse(__th_3)
+		return xaAirListToVec(__th_4)
 	} else {
 		a0 := xaAirOptLIcPushVec(pInsts, 0, np, nil)
 		a1 := func() any { if (nt == 0) { return a0 }; return xaAirOptLIcPushArm(tInsts, 0, nt, a0) }()
-		a2 := func() any { if (ne == 0) { return a1 }; return xaAirOptLIcPushArm(eInsts, 0, ne, a1) }()
-		a3 := xaAirOptLIcPushList(selInsts, a2)
-		return xaAirListToVec(reverse(a3))
+		__th_1 := func() any { if (ne == 0) { return a1 }; return xaAirOptLIcPushArm(eInsts, 0, ne, a1) }()
+		__th_2 := xaAirOptLIcPushList(selInsts, __th_1)
+		__th_3 := reverse(__th_2)
+		return xaAirListToVec(__th_3)
 	}
 }
 

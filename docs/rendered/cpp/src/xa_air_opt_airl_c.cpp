@@ -326,6 +326,11 @@ template <typename T> inline bool al_is_f64(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -631,9 +636,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto blk = al_vec_ref(blocks, b);
     const auto insts = xa_air_blk_insts(blk);
-    const auto l1 = xa_air_opt_l_dm_lz_insts(insts, int64_t{0}, al_len(insts), valtbl, lzm);
-    const auto l2 = xa_air_opt_l_dm_lz_guard(blk, blocks, blkidx, l1);
-    return xa_air_opt_l_dm_lz_blks(blocks, al_fx_add(b, int64_t{1}), nb, blkidx, valtbl, l2);
+    [[maybe_unused]] const auto _x_th_1 = lzm;
+    [[maybe_unused]] const auto _x_th_2 = xa_air_opt_l_dm_lz_insts(insts, int64_t{0}, al_len(insts), valtbl, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_air_opt_l_dm_lz_guard(blk, blocks, blkidx, _x_th_2);
+    return xa_air_opt_l_dm_lz_blks(blocks, al_fx_add(b, int64_t{1}), nb, blkidx, valtbl, _x_th_3);
   }
 }
 
@@ -1168,6 +1174,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto nb = al_len(blks);
   const auto attrs = xa_air_fn_attrs(fn);
   if ((nb <= int64_t{0}) ||
+    (!al_is_map(xa_air_fn_blkidx(fn))) ||
     al_truthy(xa_air_v_has_attr_p(attrs, "entry")) ||
     (!(xa_list_len(xa_air_fn_rets(fn)) == int64_t{1}))) {
     return nullptr;
@@ -1641,7 +1648,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Inline straight-line pure-ALU helpers across one caller function, then run demanded-mask cleanup.
 // local
 [[nodiscard]] AlVal xa_air_opt_l_sl_inline_fn(auto fn, auto cands) {
-  if (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt")))) {
+  if ((!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt")))) ||
+    (!al_is_map(xa_air_fn_valtbl(fn))) ||
+    (!al_is_map(xa_air_fn_blkidx(fn)))) {
     return fn;
   } else {
     const auto blks = xa_air_fn_blocks(fn);
@@ -2107,6 +2116,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 // local
 [[nodiscard]] AlVal xa_air_opt_l_sl_tail_loop_fn(auto fn, auto lcands) {
   if ((!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt")))) ||
+    (!al_is_map(xa_air_fn_valtbl(fn))) ||
+    (!al_is_map(xa_air_fn_blkidx(fn))) ||
     (al_len(xa_air_fn_blocks(fn)) > int64_t{56})) {
     return fn;
   } else {
@@ -2817,16 +2828,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_truthy(hoist_before_cmp)) {
     const auto a0 = xa_air_opt_l_ic_push_vec(p_insts, int64_t{0}, al_fx_sub(np, int64_t{1}), nullptr);
     const auto a1 = al_if((nt == int64_t{0}), [&]() { return a0; }, [&]() { return xa_air_opt_l_ic_push_arm(t_insts, int64_t{0}, nt, a0); });
-    const auto a2 = al_if((ne == int64_t{0}), [&]() { return a1; }, [&]() { return xa_air_opt_l_ic_push_arm(e_insts, int64_t{0}, ne, a1); });
-    const auto a3 = al_cons(last_i, a2);
-    const auto a4 = xa_air_opt_l_ic_push_list(sel_insts, a3);
-    return xa_air_list_to_vec(al_reverse(a4));
+    [[maybe_unused]] const auto _x_th_1 = al_if((ne == int64_t{0}), [&]() { return a1; }, [&]() { return xa_air_opt_l_ic_push_arm(e_insts, int64_t{0}, ne, a1); });
+    [[maybe_unused]] const auto _x_th_2 = al_cons(last_i, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_air_opt_l_ic_push_list(sel_insts, _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_reverse(_x_th_3);
+    return xa_air_list_to_vec(_x_th_4);
   } else {
     const auto a0 = xa_air_opt_l_ic_push_vec(p_insts, int64_t{0}, np, nullptr);
     const auto a1 = al_if((nt == int64_t{0}), [&]() { return a0; }, [&]() { return xa_air_opt_l_ic_push_arm(t_insts, int64_t{0}, nt, a0); });
-    const auto a2 = al_if((ne == int64_t{0}), [&]() { return a1; }, [&]() { return xa_air_opt_l_ic_push_arm(e_insts, int64_t{0}, ne, a1); });
-    const auto a3 = xa_air_opt_l_ic_push_list(sel_insts, a2);
-    return xa_air_list_to_vec(al_reverse(a3));
+    [[maybe_unused]] const auto _x_th_1 = al_if((ne == int64_t{0}), [&]() { return a1; }, [&]() { return xa_air_opt_l_ic_push_arm(e_insts, int64_t{0}, ne, a1); });
+    [[maybe_unused]] const auto _x_th_2 = xa_air_opt_l_ic_push_list(sel_insts, _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_reverse(_x_th_2);
+    return xa_air_list_to_vec(_x_th_3);
   }
 }
 

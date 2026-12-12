@@ -179,9 +179,10 @@ private fun xaAirOptLDmLzBlks(blocks: Any?, b: Any?, nb: Any?, blkidx: Any?, val
     } else {
         val blk = blocks[b.toInt()]
         val insts = xaAirBlkInsts(blk)
-        val l1 = xaAirOptLDmLzInsts(insts, 0L, insts.size, valtbl, lzm)
-        val l2 = xaAirOptLDmLzGuard(blk, blocks, blkidx, l1)
-        return xaAirOptLDmLzBlks(blocks, b + 1L, nb, blkidx, valtbl, l2)
+        val __th_1 = lzm
+        val __th_2 = xaAirOptLDmLzInsts(insts, 0L, insts.size, valtbl, __th_1)
+        val __th_3 = xaAirOptLDmLzGuard(blk, blocks, blkidx, __th_2)
+        return xaAirOptLDmLzBlks(blocks, b + 1L, nb, blkidx, valtbl, __th_3)
     }
 }
 
@@ -653,7 +654,10 @@ private fun xaAirOptLSlCandDesc(fn: Any?): Any? {
     val blks = xaAirFnBlocks(fn)
     val nb = blks.size
     val attrs = xaAirFnAttrs(fn)
-    if (nb <= 0L || xaAirVHasAttrP(attrs, "entry") != null || !(xaListLen(xaAirFnRets(fn)) == 1L)) {
+    if (nb <= 0L ||
+        !mapp(xaAirFnBlkidx(fn)) ||
+        xaAirVHasAttrP(attrs, "entry") != null ||
+        !(xaListLen(xaAirFnRets(fn)) == 1L)) {
         return null
     } else {
         val r = xaAirOptLSlPeelGuards(0L, blks, xaAirFnBlkidx(fn), 8L, emptyMap(), null)
@@ -1075,7 +1079,9 @@ private fun xaAirOptLSlFlattenSm(ks: Any?, sm: Any?, lim: Any?, out: Any?): Any?
 
 // Inline straight-line pure-ALU helpers across one caller function, then run demanded-mask cleanup.
 private fun xaAirOptLSlInlineFn(fn: Any?, cands: Any?): Any? {
-    if (!(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt") != null)) {
+    if (!(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt") != null) ||
+        !mapp(xaAirFnValtbl(fn)) ||
+        !mapp(xaAirFnBlkidx(fn))) {
         return fn
     } else {
         val blks = xaAirFnBlocks(fn)
@@ -1415,7 +1421,10 @@ private fun xaAirOptLSlFindNtLoop(insts: Any?, i: Any?, n: Any?, lcands: Any?, s
 
 // Splice pure-scalar multi-block loop tailcalls and single-site non-tail loop calls into `fn`.
 private fun xaAirOptLSlTailLoopFn(fn: Any?, lcands: Any?): Any? {
-    if (!(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt") != null) || xaAirFnBlocks(fn).size > 56L) {
+    if (!(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt") != null) ||
+        !mapp(xaAirFnValtbl(fn)) ||
+        !mapp(xaAirFnBlkidx(fn)) ||
+        xaAirFnBlocks(fn).size > 56L) {
         return fn
     } else {
         val blks = xaAirFnBlocks(fn)
@@ -1777,12 +1786,16 @@ private fun xaAirOptLIcVarTy(opnd: Any?, valtbl: Any?, tm: Any?): Any? {
             return t0
         } else {
             val ty = xaAirVOpType(opnd, valtbl)
-            if (ty == null) {
-                return null
-            } else if (stringp(ty)) {
-                return ty
-            } else {
-                return ty.toString()
+            when {
+                ty == null -> {
+                    return null
+                }
+                stringp(ty) -> {
+                    return ty
+                }
+                else -> {
+                    return ty.toString()
+                }
             }
         }
     }
@@ -1835,46 +1848,18 @@ private fun xaAirOptLIcArmFix(insts: Any?, i: Any?, n: Any?, valtbl: Any?, fm: A
 // Build select instructions and final arg list for join parameters `jps`, true-args `tas`, false-args `fas`.
 // Returns `(list sel-insts-fwd final-args next-n used1)` or nil if any operand pair is incompatible.
 private fun xaAirOptLIcBuildSels(cOp: Any?, jps: Any?, tas: Any?, fas: Any?, src: Any?, valtbl: Any?, blkidx: Any?, tm: Any?, fm: Any?, n: Any?, used: Any?, sels: Any?, args: Any?): Any? {
-    if (jps == null) {
-        return listOf(reverse(sels), reverse(args), n, used)
-    } else if (tas == null || fas == null) {
-        return null
-    } else {
-        val ta = tas.first
-        val fa = fas.first
-        val pty = if (stringp(jps.first)) jps.first else xaAirVParamType(jps.first).toString()
-        if (ta == fa) {
-            return xaAirOptLIcBuildSels(
-                cOp,
-                jps.second,
-                tas.second,
-                fas.second,
-                src,
-                valtbl,
-                blkidx,
-                tm,
-                fm,
-                n,
-                used,
-                sels,
-                Pair(ta, args)
-            )
-        } else {
-            val tt = xaAirOptLIcVarTy(ta, valtbl, tm)
-            val ft = xaAirOptLIcVarTy(fa, valtbl, tm)
-            if (stringp(tt) && stringp(ft) && tt == pty && ft == pty && xaAirOptLIcSelTyP(pty) != null) {
-                val fr = xaAirOptLIcFresh(n, valtbl, blkidx, used)
-                val snm = fr.first
-                val fcts = run {
-                    if (pty == "val" &&
-                        xaAirOptLIcFixP(ta, valtbl, fm) != null &&
-                        xaAirOptLIcFixP(fa, valtbl, fm) != null) {
-                        listOf("fix")
-                    } else {
-                        null
-                    }
-                }
-                val si = xaAirMkInst(listOf(listOf(snm, pty)), "l.select", listOf(cOp, ta, fa), fcts, src, null)
+    when {
+        jps == null -> {
+            return listOf(reverse(sels), reverse(args), n, used)
+        }
+        (tas == null || fas == null) -> {
+            return null
+        }
+        else -> {
+            val ta = tas.first
+            val fa = fas.first
+            val pty = if (stringp(jps.first)) jps.first else xaAirVParamType(jps.first).toString()
+            if (ta == fa) {
                 return xaAirOptLIcBuildSels(
                     cOp,
                     jps.second,
@@ -1884,14 +1869,46 @@ private fun xaAirOptLIcBuildSels(cOp: Any?, jps: Any?, tas: Any?, fas: Any?, src
                     valtbl,
                     blkidx,
                     tm,
-                    if (pairp(fcts)) (fm + (snm to true)) else fm,
-                    fr.second,
-                    (used + (snm to true)),
-                    Pair(si, sels),
-                    Pair(listOf("var", snm), args)
+                    fm,
+                    n,
+                    used,
+                    sels,
+                    Pair(ta, args)
                 )
             } else {
-                return null
+                val tt = xaAirOptLIcVarTy(ta, valtbl, tm)
+                val ft = xaAirOptLIcVarTy(fa, valtbl, tm)
+                if (stringp(tt) && stringp(ft) && tt == pty && ft == pty && xaAirOptLIcSelTyP(pty) != null) {
+                    val fr = xaAirOptLIcFresh(n, valtbl, blkidx, used)
+                    val snm = fr.first
+                    val fcts = run {
+                        if (pty == "val" &&
+                            xaAirOptLIcFixP(ta, valtbl, fm) != null &&
+                            xaAirOptLIcFixP(fa, valtbl, fm) != null) {
+                            listOf("fix")
+                        } else {
+                            null
+                        }
+                    }
+                    val si = xaAirMkInst(listOf(listOf(snm, pty)), "l.select", listOf(cOp, ta, fa), fcts, src, null)
+                    return xaAirOptLIcBuildSels(
+                        cOp,
+                        jps.second,
+                        tas.second,
+                        fas.second,
+                        src,
+                        valtbl,
+                        blkidx,
+                        tm,
+                        if (pairp(fcts)) (fm + (snm to true)) else fm,
+                        fr.second,
+                        (used + (snm to true)),
+                        Pair(si, sels),
+                        Pair(listOf("var", snm), args)
+                    )
+                } else {
+                    return null
+                }
             }
         }
     }
@@ -1954,16 +1971,18 @@ private fun xaAirOptLIcSpliceInsts(pInsts: Any?, cName: Any?, tInsts: Any?, eIns
     if (hoistBeforeCmp != null) {
         val a0 = xaAirOptLIcPushVec(pInsts, 0L, np - 1L, null)
         val a1 = if (nt == 0L) a0 else xaAirOptLIcPushArm(tInsts, 0L, nt, a0)
-        val a2 = if (ne == 0L) a1 else xaAirOptLIcPushArm(eInsts, 0L, ne, a1)
-        val a3 = Pair(lastI, a2)
-        val a4 = xaAirOptLIcPushList(selInsts, a3)
-        return xaAirListToVec(reverse(a4))
+        val __th_1 = if (ne == 0L) a1 else xaAirOptLIcPushArm(eInsts, 0L, ne, a1)
+        val __th_2 = Pair(lastI, __th_1)
+        val __th_3 = xaAirOptLIcPushList(selInsts, __th_2)
+        val __th_4 = reverse(__th_3)
+        return xaAirListToVec(__th_4)
     } else {
         val a0 = xaAirOptLIcPushVec(pInsts, 0L, np, null)
         val a1 = if (nt == 0L) a0 else xaAirOptLIcPushArm(tInsts, 0L, nt, a0)
-        val a2 = if (ne == 0L) a1 else xaAirOptLIcPushArm(eInsts, 0L, ne, a1)
-        val a3 = xaAirOptLIcPushList(selInsts, a2)
-        return xaAirListToVec(reverse(a3))
+        val __th_1 = if (ne == 0L) a1 else xaAirOptLIcPushArm(eInsts, 0L, ne, a1)
+        val __th_2 = xaAirOptLIcPushList(selInsts, __th_1)
+        val __th_3 = reverse(__th_2)
+        return xaAirListToVec(__th_3)
     }
 }
 
