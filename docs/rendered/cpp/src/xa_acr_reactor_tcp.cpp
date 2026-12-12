@@ -168,6 +168,8 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
   if constexpr (std::is_void_v<E>) { ((void)xs, ...); return AlVal{}; }
   else return std::vector<E>{E(std::forward<Args>(xs))...};
 }
+inline AlVal al_quasiquote(AlVal x) { return x; }
+inline AlVal al_unquote(AlVal x) { return x; }
 
 /// Return Alien-S v2 routines for the worker-local hazard-pinned TCP read fast path.
 // local
@@ -816,7 +818,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
 /// Return Alien-S v2 routines for the worker-local hazard-pinned io_uring pbuf read fast path.
 // local
 [[nodiscard]] AlVal xa_acr_reactor_tcp_upb_pinned_routines() {
-  return sexp(
+  return al_quasiquote(sexp(
     sexp(
       al_sym("routine"),
       "rt_acr_upb_read_pinned",
@@ -1266,23 +1268,74 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                       )
                     ),
                     sexp(
-                      al_sym("progn"),
+                      al_sym("let"),
                       sexp(
-                        al_sym("if"),
                         sexp(
-                          al_sym("and"),
+                          al_sym("q_empty"),
+                          al_sym("i64"),
                           sexp(
-                            al_sym("=="),
-                            sexp(al_sym("call"), "rt_acr_uring_cq_ready", al_sym("r")),
-                            int64_t{0}
-                          ),
-                          sexp(
-                            al_sym("!="),
-                            sexp(al_sym("call"), "rt_acr_uring_needs_enter", al_sym("r")),
+                            al_sym("if"),
+                            sexp(
+                              al_sym("and"),
+                              sexp(
+                                al_sym("=="),
+                                sexp(
+                                  al_sym("load-acq"),
+                                  al_sym("i64"),
+                                  sexp(al_sym("i64->ptr"), al_sym("cw")),
+                                  int64_t{8}
+                                ),
+                                int64_t{0}
+                              ),
+                              sexp(
+                                al_sym("=="),
+                                sexp(
+                                  al_sym("load-acq"),
+                                  al_sym("i64"),
+                                  sexp(al_sym("i64->ptr"), al_sym("cw")),
+                                  int64_t{80}
+                                ),
+                                int64_t{0}
+                              )
+                            ),
+                            int64_t{1},
                             int64_t{0}
                           )
                         ),
-                        sexp(al_sym("call-void"), "rt_acr_uring_wait", al_sym("r"), int64_t{0})
+                        sexp(
+                          al_sym("pend"),
+                          al_sym("i64"),
+                          sexp(al_sym("call"), "rt_acr_uring_pending", al_sym("r"))
+                        )
+                      ),
+                      sexp(
+                        al_sym("if"),
+                        sexp(al_sym("!="), al_sym("pend"), int64_t{0}),
+                        sexp(
+                          al_sym("call-void"),
+                          "rt_acr_uring_submit_wait",
+                          al_sym("r"),
+                          al_sym("pend"),
+                          int64_t{0}
+                        ),
+                        sexp(
+                          al_sym("if"),
+                          sexp(
+                            al_sym("and"),
+                            sexp(al_sym("!="), al_sym("q_empty"), int64_t{0}),
+                            sexp(
+                              al_sym("=="),
+                              sexp(al_sym("call"), "rt_acr_uring_cq_ready", al_sym("r")),
+                              int64_t{0}
+                            ),
+                            sexp(
+                              al_sym("!="),
+                              sexp(al_sym("call"), "rt_acr_uring_needs_enter", al_sym("r")),
+                              int64_t{0}
+                            )
+                          ),
+                          sexp(al_sym("call-void"), "rt_acr_uring_wait", al_sym("r"), int64_t{0})
+                        )
                       ),
                       sexp(
                         al_sym("if"),
@@ -1302,6 +1355,47 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                               int64_t{216}
                             ),
                             int64_t{0}
+                          ),
+                          sexp(
+                            al_sym("or"),
+                            sexp(al_sym("!="), al_sym("q_empty"), int64_t{0}),
+                            sexp(
+                              al_sym(">="),
+                              sexp(
+                                al_sym("and"),
+                                sexp(
+                                  al_sym("-"),
+                                  sexp(
+                                    al_sym("zext"),
+                                    al_sym("i64"),
+                                    sexp(
+                                      al_sym("load-acq"),
+                                      al_sym("i32"),
+                                      sexp(
+                                        al_sym("i64->ptr"),
+                                        sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("r")), int64_t{104})
+                                      ),
+                                      int64_t{0}
+                                    )
+                                  ),
+                                  sexp(
+                                    al_sym("zext"),
+                                    al_sym("i64"),
+                                    sexp(
+                                      al_sym("load"),
+                                      al_sym("i32"),
+                                      sexp(
+                                        al_sym("i64->ptr"),
+                                        sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("r")), int64_t{96})
+                                      ),
+                                      int64_t{0}
+                                    )
+                                  )
+                                ),
+                                int64_t{4294967295LL}
+                              ),
+                              int64_t{16}
+                            )
                           )
                         ),
                         sexp(
@@ -1716,7 +1810,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                         int64_t{0}
                       )
                     ),
-                    sexp(al_sym("call-void"), "rt_acr_park_wait_io", al_sym("act")),
+                    al_unquote(xa_acr_links_io_fast_handoff_form(int64_t{63})),
                     sexp(
                       al_sym("while"),
                       sexp(
@@ -1805,7 +1899,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
         )
       )
     )
-  );
+  ));
 }
 
 /// Return Alien-S v2 routines for owned-handle TCP reads: the worker scratch-region lookup, the stack-buffer entry for

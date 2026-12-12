@@ -637,13 +637,16 @@
   `(let* ((stc i64 (load i64 (i64->ptr w) 48))
           (th0 i64 (load-acq i64 (i64->ptr w) 24))
           (slim i64 (if (or (!= (load i64 (i64->ptr (+ stc 126472)) 0) 0)
-                            (and (!= th0 0) (!= (load-acq i64 (i64->ptr th0) 0) 0))) 15 63)))
+                            (and (!= th0 0) (!= (load-acq i64 (i64->ptr th0) 0) 0))) 15
+                      (if (and (== (load-acq i64 (i64->ptr w) 80) 0)
+                               (== (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0)) 127 63))))
      (if (and (== (load i64 (i64->ptr w) 184) 0) (< streak slim) (== (load i64 (i64->ptr act) 144) 0))
        (progn
          ;; 1. If local queues are completely empty, try ONE inline shard poll (take_first=1) to hand off directly.
          (impl (acr-no-reactor (progn)) (portable
            (if (and (== (load-acq i64 (i64->ptr w) 8) 0)
                     (== (load-acq i64 (i64->ptr w) 80) 0)
+                    (== (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0)
                     (== (load-acq i64 (i64->ptr act) 192) 0)
                     (<= (load i64 (i64->ptr (+ stc 128064)) 0) (load i64 (i64->ptr (+ stc 128072)) 0))
                     (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
@@ -1927,13 +1930,13 @@
 ;; Verify rt_acr_spawn and rt_acr_deliver_msg preserve the ql <= 2 Dekker StoreLoad + napping-peer wake trigger.
 (def- xa-acr-c-check-dekker-peer-wake ()
   (let* ((rforms (xa-acr-man-rt-forms (xa-acr-rt-manifest)))
-         (sp (xa-acr-c-find-routine rforms "rt_acr_spawn"))
+         (sp (xa-acr-c-find-routine rforms "rt_acr_spawn_enqueue"))
          (dl (xa-acr-c-find-routine rforms "rt_acr_deliver_msg"))
          (ql-pat '(<= ql 2)))
     (if (not (and (not (null sp)) (not (null dl))
                   (xa-acr-c-form-has-sub-p (list sp) ql-pat)
                   (xa-acr-c-form-has-sub-p (list dl) ql-pat)))
-      (error "acr-selftest: rt_acr_spawn or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate")
+      (error "acr-selftest: rt_acr_spawn_enqueue or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate")
       t)))
 
 ;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,

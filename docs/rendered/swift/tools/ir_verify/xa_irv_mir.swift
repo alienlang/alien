@@ -2918,7 +2918,7 @@ func xavAmirUpdateVkind(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ prevAu
         let dst = xavI1(ins)
         let base = xavI2(ins)
         let disp = xavI3(ins)
-        if (!((amask & xavBitm(base)) == 0) && !((disp & 7) == 0)) {
+        if (!((amask & xavBitm(base)) == 0) && numberp(disp) && disp >= 1 && disp <= 6) {
             return (xavVkSet(vk, dst, 1), rslots, xavNfxSet(nfx, dst))
         } else if (disp == -8 &&
             prevIns != nil &&
@@ -3085,6 +3085,27 @@ private func xavAmirUpdateVkindB(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64,
             }
         } else {
             return (vk, rslots, nfx)
+        }
+    case 63, 64:
+        let r = xavI1(ins)
+        if (xavAmirAdrRegP(0, amask, aux, fpm, cd) != nil || xavAmirAdrRegP(r, amask, aux, fpm, cd) != nil) {
+            return (xavVkSet(xavVkSet(vk, 0, 2), 2, 2), rslots, xavNfxClr(xavNfxClr(nfx, 0), 2))
+        } else {
+            return xavUpdateVkind(
+                ins,
+                prevIns,
+                prevVk,
+                prevNfx,
+                rsp,
+                framed,
+                nslots,
+                vk,
+                rslots,
+                nil,
+                nfx,
+                codeLbls,
+                fpm
+            )
         }
     default:
         return xavUpdateVkind(
