@@ -687,38 +687,57 @@
           (hdr-u64 (fxor (rd-u32-le raw 0) (fxshl (rd-u32-le raw 4) 32))))
       (cat
         "(def xa-tp-s2-src ()\n"
-        "  '((def tp_init ((pg (slice u8 mut))) -> i64\n"
-        init-body
-        "      (fence-rel)\n"
-        "      (return 0))\n"
+        "  '(\n"
         "    ;; x86-64 TSO only: atomic-load-acq-u64 on s1/s2 prevents CSE/reordering and hardware TSO\n"
         "    ;; orders payload loads before s2, matching GCC -O3 zero-instruction acquire fence on x86-64.\n"
         "    ;; Weakly-ordered targets (e.g. AArch64) require an explicit dmb ishld / acquire fence.\n"
         "    (def tp_read_seqlock ((pg (slice u8)) (now_us i64)) -> i64\n"
         "      (if (< (len pg) 120) (return -1))\n"
-        "      (let ((s1 i64 (atomic-load-acq-u64 pg 8)))\n"
-        "        (if (!= (bit-and s1 1) 0) (return -1))\n"
-        "        (let* ((hdr i64 (load-u64 pg 0))\n"
-        "               (lo i64 (load-u64 pg 56))\n"
-        "               (hi i64 (load-u64 pg 64))\n"
-        "               (fl i64 (load-u64 pg 72))\n"
-        "               (vu i64 (load-u64 pg 96))\n"
-        "               (s2 i64 (atomic-load-acq-u64 pg 8)))\n"
-        "          (if (or (!= s1 s2) (!= hdr " (str hdr-u64) ") (> now_us vu) (> lo hi) (<= fl 0)) (return -1))\n"
-        "          (return lo))))\n"
+        "      (let* ((s1 i64 (atomic-load-acq-u64 pg 8))\n"
+        "             (bad0 i64 (bit-xor (load-u64 pg 0) " (str hdr-u64) "))\n"
+        "             (lo i64 (load-u64 pg 56))\n"
+        "             (hi i64 (load-u64 pg 64))\n"
+        "             (fl i64 (load-u64 pg 72))\n"
+        "             (vu i64 (load-u64 pg 96))\n"
+        "             (s2 i64 (atomic-load-acq-u64 pg 8))\n"
+        "             (bad1 i64 (bit-or bad0 (bit-xor s1 s2))))\n"
+        "        (if (!= (bit-or bad1 (bit-and s1 1)) 0) (return -1))\n"
+        "        (if (or (> now_us vu) (> lo hi) (<= fl 0)) (return -1))\n"
+        "        (return lo)))\n"
         "    (def tp_bench ((pg (slice u8)) (n i64)) -> i64\n"
         "      (let ((i i64 0) (acc i64 0))\n"
         "        (while (< i n)\n"
         "          (set! acc (+ acc (call-leaf tp_read_seqlock pg (+ 5000000 (bit-and i 15)))))\n"
         "          (set! i (+ i 1)))\n"
         "        (return acc)))\n"
+        "    (def tp_init ((pg (slice u8 mut))) -> i64\n"
+        init-body
+        "      (fence-rel)\n"
+        "      (return 0))\n"
         "    (def tp_verify ((pg (slice u8 mut)) (acc i64)) -> i64\n"
         "      (if (!= acc (* " (str iters) " " (str expect-val) ")) (return -1))\n"
         "      (if (!= (call-leaf tp_read_seqlock pg " (str (fx+ valid-until 1)) ") -1) (return -1))\n"
-        "      (let ((s0 i64 (atomic-load-acq-u64 pg 8)))\n"
+        "      (let ((s0 i64 (atomic-load-acq-u64 pg 8))\n"
+        "            (h0 i64 (load-u64 pg 0))\n"
+        "            (lo0 i64 (load-u64 pg 56))\n"
+        "            (hi0 i64 (load-u64 pg 64))\n"
+        "            (fl0 i64 (load-u64 pg 72)))\n"
         "        (atomic-store-rel-u64! pg 8 (+ s0 1))\n"
         "        (if (!= (call-leaf tp_read_seqlock pg 5000000) -1) (return -1))\n"
-        "        (atomic-store-rel-u64! pg 8 s0))\n"
+        "        (atomic-store-rel-u64! pg 8 s0)\n"
+        "        (put-u64! pg 0 (bit-xor h0 1))\n"
+        "        (if (!= (call-leaf tp_read_seqlock pg 5000000) -1) (return -1))\n"
+        "        (put-u64! pg 0 (bit-xor h0 4294967296))\n"
+        "        (if (!= (call-leaf tp_read_seqlock pg 5000000) -1) (return -1))\n"
+        "        (put-u64! pg 0 h0)\n"
+        "        (put-u64! pg 56 (+ hi0 1))\n"
+        "        (if (!= (call-leaf tp_read_seqlock pg 5000000) -1) (return -1))\n"
+        "        (put-u64! pg 56 lo0)\n"
+        "        (put-u64! pg 72 0)\n"
+        "        (if (!= (call-leaf tp_read_seqlock pg 5000000) -1) (return -1))\n"
+        "        (put-u64! pg 72 -1)\n"
+        "        (if (!= (call-leaf tp_read_seqlock pg 5000000) -1) (return -1))\n"
+        "        (put-u64! pg 72 fl0))\n"
         "      (return 0))\n"
         (s2-fmt-helpers-src)
         "))\n"
@@ -726,11 +745,14 @@
         "  (reverse (xa-asm nil\n"
         "    (label \"_start\")\n"
         "    (lea-rip 7 \"tp_buf\") (mov-ri 6 120) (call \"tp_init\")\n"
+        "    (lea-rip 7 \"tp_buf\") (mov-ri 6 120) (mov-ri 2 50000) (call \"tp_bench\")\n"
         "    (lea-rip 6 \"tp_t0\") (call \"tp_now\")\n"
         "    (lea-rip 7 \"tp_buf\") (mov-ri 6 120) (mov-ri 2 " (str iters) ") (call \"tp_bench\") (mov-rr 13 0)\n"
         "    (lea-rip 6 \"tp_t1\") (call \"tp_now\")\n"
         "    (lea-rip 7 \"tp_buf\") (mov-ri 6 120) (mov-rr 2 13) (call \"tp_verify\")\n"
         "    (cmp-ri 0 0) (jcc \"l\" \"tp_fail\")\n"
+        "    (lea-rip 7 \"tp_buf\") (mov-ri 6 119) (mov-ri 2 5000000) (call \"tp_read_seqlock\")\n"
+        "    (cmp-ri 0 -1) (jcc \"ne\" \"tp_fail\")\n"
         "    (lea-rip 7 \"tp_t0\") (mov-ri 6 32) (lea-rip 2 \"tp_out\") (mov-ri 1 32) (call \"tp_fmt\")\n"
         "    (cmp-ri 0 0) (jcc \"l\" \"tp_fail\")\n"
         "    (lea-rip 6 \"tp_out\") (add-rr 6 0) (mov-ri 2 32) (sub-rr 2 0)\n"
@@ -738,7 +760,9 @@
         "    (mov-ri 7 0) (jmp \"tp_exit\")\n"
         "    (label \"tp_fail\") (mov-ri 7 1)\n"
         "    (label \"tp_exit\") (mov-ri 0 60) (syscall)\n"
-        "    (label \"tp_now\") (mov-ri 7 1) (mov-ri 0 228) (syscall) (ret))))\n"
+        "    (label \"tp_now\") (mov-ri 7 1) (mov-ri 0 228) (syscall) (ret)\n"
+        "    ;; Align tp_read_seqlock to 0x..e0 (32 mod 64) so tp_bench loop fits inside one 64B fetch line.\n"
+        "    (align16) (ret) (align16) (ret))))\n"
         "(def xa-tp-emit (out) !fs-rw\n"
         "  (let* ((rs (xa-air-rt-s-expand-mod (xa-tp-s2-src)))\n"
         "         (m (xa-os-s-lower-and-verify rs \"x86-64\"))\n"
@@ -1327,10 +1351,19 @@
        ",\"t0_hal_text_le_24kib\":" (jbool (get m "t0_hal_text_le_24kib"))
        ",\"t0_hal_data_le_8kib\":" (jbool (get m "t0_hal_data_le_8kib")) "}"))
 
-;; Serialize the full alienhal_results.json payload with explicit JSON booleans and baseline notes.
+;; Read existing flash_journal_ram JSON object from path if present, else return "".
+(def- read-existing-flash-journal-ram ((path str)) -> str !fs-ro
+  (if (not (sh/file-p path))
+    ""
+    (let ((pr (json/parse-unique (read-file path))))
+      (if (and (car pr) (mapp (cdr pr)) (has (cdr pr) "flash_journal_ram"))
+        (json/stringify (get (cdr pr) "flash_journal_ram"))
+        ""))))
+
+;; Serialize the full alienhal_results.json payload with explicit JSON booleans, baseline notes, and optional flash_journal_ram.
 (def- emit-results-json ((cc str) (dtb-len i64) (nat (map str any)) (s2 (map str any))
                          (wm (map str any)) (c-m (map str any)) (fp (map str any))
-                         (targets (map str bool))) -> str
+                         (targets (map str bool)) (fjr-json str)) -> str
   (cat "{\"schema\":\"alien-os-hw-hal-bench-v1\",\"c_compiler\":" (json/stringify cc)
        ",\"dtb_bytes\":" (str dtb-len)
        ",\"percentile_formula\":\"idx=(n-1)*num/den\""
@@ -1347,7 +1380,9 @@
        ",\"c11_o3_native\":" (json/stringify c-m)
        ",\"hardware_legs\":{\"nvme_pcie_qd1\":\"SKIP: no real NVMe PCIe controller in environment\"}"
        ",\"footprint\":" (json/stringify fp)
-       ",\"targets_status\":" (jtargets targets) "}\n"))
+       ",\"targets_status\":" (jtargets targets)
+       (if (fx> (len fjr-json) 0) (cat ",\"flash_journal_ram\":" fjr-json) "")
+       "}\n"))
 
 ;; Render one bar pair row inside the 386px viewBox SVG card.
 (def- svg-bar ((fg str) (al str) (mut str) (trk str) (ot str)
@@ -1725,12 +1760,21 @@
                     "t0_hal_text_le_24kib" (json/json-true-p (get ts "t0_hal_text_le_24kib"))
                     "t0_hal_data_le_8kib" (json/json-true-p (get ts "t0_hal_data_le_8kib"))))
          (jsyn (emit-results-json (get m "c_compiler") (get m "dtb_bytes")
-                                  nat s2-in wm-in c11 (get m "footprint") tmap)))
+                                  nat s2-in wm-in c11 (get m "footprint") tmap ""))
+         (fjr-str (if (has m "flash_journal_ram") (json/stringify (get m "flash_journal_ram")) ""))
+         (jsyn-fjr (emit-results-json (get m "c_compiler") (get m "dtb_bytes")
+                                      nat s2-in wm-in c11 (get m "footprint") tmap fjr-str))
+         (fjr-ok (match (validate-results-json-str jsyn-fjr)
+                   ((res/None) nil)
+                   ((res/Some mf) (or (fx= (len fjr-str) 0)
+                                      (and (has mf "flash_journal_ram")
+                                           (equal (json/stringify (get mf "flash_journal_ram")) fjr-str)))))))
     (match (validate-results-json-str jsyn)
       ((res/None) nil)
       ((res/Some msyn)
        (let ((ssyn (canonical-svg-from-json nil msyn)))
-         (and (validate-svg-str ssyn nil msyn)
+         (and fjr-ok
+              (validate-svg-str ssyn nil msyn)
               (check-json-svg-neg-pair jsyn ssyn msyn)))))))
 
 ;; Verify synthetic valid 65 ns fixtures (distinct Root 14 and equal-timing 65 ns Root 14) pass all checks.
@@ -2333,8 +2377,9 @@
              (s2-nv-p50 (f64 (get (get s2-m "nvme_4k_qd1_ns") "p50")))
              (s2-fdt-p50 (f64 (get (get s2-m "fdt_64k_us") "p50")))
              (s2-ac-p50 (f64 (get (get s2-m "acpi_walk_us") "p50")))
+             (fjr-json (read-existing-flash-journal-ram "bench/alien_os/alienhal_results.json"))
              (_wj (write-file "bench/alien_os/alienhal_results.json"
-                    (emit-results-json cc (len dtb) nat-m s2-m wm-m c-m fp-m targets)))
+                    (emit-results-json cc (len dtb) nat-m s2-m wm-m c-m fp-m targets fjr-json)))
              (_wl (write-file "bench/alien_os/alienhal_bench_light.svg"
                     (render-svg nil (get m-r5 "p50") (f64 (get (get c-m "root5_ns") "p50"))
                                 (get m-r14 "p50") (f64 (get (get c-m "root14_ns") "p50"))
