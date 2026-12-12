@@ -555,8 +555,15 @@
              (cons "Content-Encoding gzip rejected" "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n")
              (cons "duplicate Location rejected" "HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\n\r\n")
              (cons "truncated body rejected" "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort")
+             (cons "invalid Connection token rejected" "HTTP/1.1 200 OK\r\nConnection: keep-alive/bad\r\nContent-Length: 2\r\n\r\nhi")
+             (cons "space in Connection value rejected" "HTTP/1.1 200 OK\r\nConnection: keep alive\r\nContent-Length: 2\r\n\r\nhi")
              (cons "oversized unterminated status line" (cat "HTTP/1.1 200 " (repeat-str "A" 9000)))))
          (ok (test-bad-span-cases bad-cases ok))
+         ;; Head > 57 KiB followed by malformed header without colon and large trailing body must fail closed within 64 KiB cap
+         (h8-pad (repeat-str (cat "X-H: " (repeat-str "C" 7300) "\r\n") 8))
+         (raw-over-cap (cat "HTTP/1.1 200 OK\r\n" h8-pad (repeat-str "A" 200000)))
+         ((sp-oc !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-over-cap (i64-vec-make 64 0)))
+         (ok (chk (fx= (i64-vec-ref sp-oc 0) -1) "parse-spans! bounds colon scan at 64 KiB head cap on large bodies" ok))
          ;; Undersized 1-elem spans vec initialized to 200 must write -1 sentinel
          ((sp-small !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-ok (i64-vec-make 1 200)))
          (ok (chk (fx= (i64-vec-ref sp-small 0) -1) "parse-spans! writes -1 for undersized 1-elem spans" ok))
