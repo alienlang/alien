@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 100 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 101 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1416,16 +1416,31 @@ pub fn xa_dws_merge(xs: Val, m: Val, acc: Val) -> Val {
     }
 }
 
+/// Split leading `(51)`/`(191)` alignment ops off `insts`, returning `(rev-lead . rest)`.
+pub fn xa_dws_split_align_prefix(insts: Val, acc: Val) -> Val {
+    if (pairp(insts) &&
+        pairp(head(insts)) &&
+        ((head(insts) == vec![51]) || (head(insts) == vec![191]))) {
+        xa_dws_split_align_prefix(tail(insts), cons(head(insts), acc))
+    } else {
+        cons(acc, insts)
+    }
+}
+
 /// The `-O2` (`o2` true) or `-O1` production peephole of marked IR `insts`, statement labels kept in place.
 pub fn xa_dws_peep(insts: Val, o2: Val) -> Val {
-    let sp = xa_dws_split(tail(tail(insts)), None, None, HashMap::new());
-    let plain = cons(head(insts), head(sp));
+    let ap = xa_dws_split_align_prefix(insts, None);
+    let lead = head(ap);
+    let body = tail(ap);
+    let sp = xa_dws_split(tail(tail(body)), None, None, HashMap::new());
+    let plain = cons(head(body), head(sp));
     let res = (if al_truthy(&(o2)) { xa_peephole_o2(plain) } else { xa_peephole(plain) });
-    if pairp(res) {
-        cons(head(res), cons(head(tail(insts)), xa_dws_merge(tail(res), tail(sp), None)))
+    let out = if pairp(res) {
+        cons(head(res), cons(head(tail(body)), xa_dws_merge(tail(res), tail(sp), None)))
     } else {
         res
-    }
+    };
+    xa_rev_prepend(lead, out)
 }
 
 /// Checkpoint at the end of an AArch64 block's separately lowered instructions: the first instruction fused into the

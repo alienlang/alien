@@ -1051,9 +1051,13 @@ func xaMachoBuildExts(_ exts: Any?, _ idx: Any?, _ globSeen: Any?, _ extMap: Any
     }
 }
 
-/// Pack the second 32-bit word of a Mach-O relocation_info entry.
+/// Pack the second 32-bit word of a Mach-O relocation_info entry, failing closed on 24-bit symbol/addend overflow.
 func xaMachoRelocWord1(_ symnum: Any?, _ pcrel: Any?, _ rlen: Any?, _ ext: Any?, _ rtype: Any?) -> Any? {
-    return (symnum & 16777215) | (((pcrel & 1) << 24) | (((rlen & 3) << 25) | (((ext & 1) << 27) | ((rtype & 15) << 28))))
+    if (symnum < 0 || symnum > 16777215) {
+        fatalError("xa-obj-macho-emit: relocation symbol/addend out of 24-bit range: " + String(symnum))
+    } else {
+        return (symnum & 16777215) | (((pcrel & 1) << 24) | (((rlen & 3) << 25) | (((ext & 1) << 27) | ((rtype & 15) << 28))))
+    }
 }
 
 /// Validate that a signed addend fits in ARM64_RELOC_ADDEND's 24-bit signed field [-8388608, 8388607].

@@ -2136,7 +2136,9 @@ fun xaObjElfEmit(bundle0: Any?): Any? {
     val shs = xaObjElfBuildShstr(textSecName)
     val shstrStr = nth(0L, shs)
     val shstrSz = shstrStr.size
-    val textOff = 64L
+    val _achk = if ((textAlign and (textAlign - 1L)) == 0L) true else error("xa-obj-elf-emit: text section alignment must be a power of two: " + textAlign.toString())
+    val textOff = xaObjElfAlign(64L, textAlign)
+    val padEhdr = textOff - 64L
     val dataOff = xaObjElfAlign(textOff + textSz, 16L)
     val padText = dataOff - (textOff + textSz)
     val afterData = dataOff + dataSz
@@ -2173,6 +2175,7 @@ fun xaObjElfEmit(bundle0: Any?): Any? {
     return bytesConcat(
         listOf(
             ehdrStr,
+            xaObjElfZerosStr(padEhdr),
             textStr,
             xaObjElfZerosStr(padText),
             dataStr,

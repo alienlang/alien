@@ -2465,14 +2465,14 @@ function xaDwlFnVars(recs, fstarts, flo, fhi, img, vb, pos, loc, rels, a64, rel1
 }
 
 /** Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`. */
-function xaDwlParamLocRels(rs, pos, rel1, ptrP, acc) {
+function xaDwlParamLocRels(rs, pos, rel1, a64, ptrP, acc) {
   if (((rs === null) || (rel1 === null))) {
     return acc;
   } else {
     const r = head(rs);
-    const e = xaDwlHomeExpr(nth(2n, r), true, ptrP);
+    const e = xaDwlHomeExpr(nth(2n, r), a64, ptrP);
     const esz = al_wrap((18n + al_len(e)));
-    return xaDwlParamLocRels(tail(rs), al_wrap((pos + esz)), rel1, ptrP, cons(cons(al_wrap((pos + 8n)), rel1), cons(cons(pos, rel1), acc)));
+    return xaDwlParamLocRels(tail(rs), al_wrap((pos + esz)), rel1, a64, ptrP, cons(cons(al_wrap((pos + 8n)), rel1), cons(cons(pos, rel1), acc)));
   }
 }
 
@@ -2520,7 +2520,7 @@ function xaDwlFnParamsRel(names, ptys, ranges, base, pos, loc, rels, acc, a64, r
     } else {
       const ptrP = xaDwlPtrTypeP(tk);
       const ll = xaDwlLoclist(rs, base, null, a64, ptrP);
-      const pr = xaDwlParamLocRels(rs, pos, rel1, ptrP, rels);
+      const pr = xaDwlParamLocRels(rs, pos, rel1, a64, ptrP, rels);
       return xaDwlFnParamsRel(tail(names), pt1, tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), pr, cons([head(names), pos, tk], acc), a64, rel1);
     }
   }

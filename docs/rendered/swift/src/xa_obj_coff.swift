@@ -476,9 +476,14 @@ func xaObjCoffProcTrelocs(_ trelocs: Any?, _ textSz: Any?, _ localM: Any?, _ ext
                     fatalError("xa-obj-coff-emit: undefined local symbol: " + sname)
                 } else {
                     let sidx = hit.0
-                    let inl = xaObjCoffChkRel32(hit.1 + addend, sname)
-                    let pm1 = xaObjCoffPatchU32(patchM, off, inl)
-                    return xaObjCoffProcTrelocs(trelocs.1, textSz, localM, extM, pm1, ([off, sidx, rtype], acc))
+                    let want = xaObjCoffSecSymIdx(skind)
+                    if !(sidx == want) {
+                        fatalError("xa-obj-coff-emit: section mismatch for local symbol: " + sname)
+                    } else {
+                        let inl = xaObjCoffChkRel32(hit.1 + addend, sname)
+                        let pm1 = xaObjCoffPatchU32(patchM, off, inl)
+                        return xaObjCoffProcTrelocs(trelocs.1, textSz, localM, extM, pm1, ([off, sidx, rtype], acc))
+                    }
                 }
             }
         }
@@ -511,9 +516,14 @@ func xaObjCoffProcDrelocs(_ drelocs: Any?, _ dataSz: Any?, _ localM: Any?, _ ext
                 fatalError("xa-obj-coff-emit: undefined local .data symbol: " + sname)
             } else {
                 let sidx = hit.0
-                let inl = hit.1 + addend
-                let pm1 = xaObjCoffPatchU64(patchM, off, inl)
-                return xaObjCoffProcDrelocs(drelocs.1, dataSz, localM, extM, pm1, ([off, sidx, 1], acc))
+                let want = xaObjCoffSecSymIdx(skind)
+                if !(sidx == want) {
+                    fatalError("xa-obj-coff-emit: section mismatch for local .data symbol: " + sname)
+                } else {
+                    let inl = hit.1 + addend
+                    let pm1 = xaObjCoffPatchU64(patchM, off, inl)
+                    return xaObjCoffProcDrelocs(drelocs.1, dataSz, localM, extM, pm1, ([off, sidx, 1], acc))
+                }
             }
         }
     }

@@ -491,9 +491,14 @@ pub fn xa_obj_coff_proc_trelocs(trelocs: Val, text_sz: Val, local_m: Val, ext_m:
                     panic!("{}", concat("xa-obj-coff-emit: undefined local symbol: ", sname));
                 } else {
                     let sidx = head(hit);
-                    let inl = xa_obj_coff_chk_rel32((tail(hit) + addend), sname);
-                    let pm1 = xa_obj_coff_patch_u32(patch_m, off, inl);
-                    xa_obj_coff_proc_trelocs(tail(trelocs), text_sz, local_m, ext_m, pm1, cons(vec![off, sidx, rtype], acc))
+                    let want = xa_obj_coff_sec_sym_idx(skind);
+                    if (!(sidx == want)) {
+                        panic!("{}", concat("xa-obj-coff-emit: section mismatch for local symbol: ", sname));
+                    } else {
+                        let inl = xa_obj_coff_chk_rel32((tail(hit) + addend), sname);
+                        let pm1 = xa_obj_coff_patch_u32(patch_m, off, inl);
+                        xa_obj_coff_proc_trelocs(tail(trelocs), text_sz, local_m, ext_m, pm1, cons(vec![off, sidx, rtype], acc))
+                    }
                 }
             }
         }
@@ -526,9 +531,14 @@ pub fn xa_obj_coff_proc_drelocs(drelocs: Val, data_sz: Val, local_m: Val, ext_m:
                 panic!("{}", concat("xa-obj-coff-emit: undefined local .data symbol: ", sname));
             } else {
                 let sidx = head(hit);
-                let inl = (tail(hit) + addend);
-                let pm1 = xa_obj_coff_patch_u64(patch_m, off, inl);
-                xa_obj_coff_proc_drelocs(tail(drelocs), data_sz, local_m, ext_m, pm1, cons(vec![off, sidx, 1], acc))
+                let want = xa_obj_coff_sec_sym_idx(skind);
+                if (!(sidx == want)) {
+                    panic!("{}", concat("xa-obj-coff-emit: section mismatch for local .data symbol: ", sname));
+                } else {
+                    let inl = (tail(hit) + addend);
+                    let pm1 = xa_obj_coff_patch_u64(patch_m, off, inl);
+                    xa_obj_coff_proc_drelocs(tail(drelocs), data_sz, local_m, ext_m, pm1, cons(vec![off, sidx, 1], acc))
+                }
             }
         }
     }
