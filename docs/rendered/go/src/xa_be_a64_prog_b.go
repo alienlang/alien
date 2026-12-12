@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 155 fns, 0 structs | 9 effectful]
+// [Alien pure view (go) | 156 fns, 0 structs | 9 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3847,9 +3847,8 @@ func xaBeA64LeafIndex(funcs any, irs any, idx any) any {
 	}
 }
 
-// Keep the ordinary trampoline unless both independent proofs pass. Only
-// --lib object callers supply an index; static callbacks never use this path.
-func xaBeA64LeafTramp(d any, flbl any, idx any, general any) any {
+// Build the verified AArch64 register-only leaf body clone of export d (target label flbl) from idx, or nil.
+func xaBeA64LeafCloneTry(d any, flbl any, idx any) any {
 	hit := func() any { if (idx == nil) { return nil }; return alGet(idx, flbl) }()
 	cSym := xaFfiExpCSym(d)
 	ps := xaFfiExpParams(d)
@@ -3859,38 +3858,36 @@ func xaBeA64LeafTramp(d any, flbl any, idx any, general any) any {
 		pairp(hit),
 		func() any {
 			return alAnd(
-				alEqual(alHead(general), []any{alSym("lbl"), cSym}),
+				xaBeA64LeafSigOkP(ps, rt, 0),
 				func() any {
-					return alAnd(
-						xaBeA64LeafSigOkP(ps, rt, 0),
-						func() any {
-							return alEqual(stringDowncase(alStr(xaAirFnName(alHead(hit)))), stringDowncase(alStr(xaFfiExpAlienFn(d))))
-						},
-					)
+					return alEqual(stringDowncase(alStr(xaAirFnName(alHead(hit)))), stringDowncase(alStr(xaFfiExpAlienFn(d))))
 				},
 			)
 		},
 	)
-	clone := func() any {
-		if (!alTruthy(okHdr)) {
+	if (!alTruthy(okHdr)) {
+		return nil
+	} else if alTruthy(hasF64) {
+		lfn := xaBeLeafUnboxAir(alHead(hit), ps, rt)
+		if (lfn == nil) {
 			return nil
-		} else if alTruthy(hasF64) {
-			lfn := xaBeLeafUnboxAir(alHead(hit), ps, rt)
-			if (lfn == nil) {
-				return nil
-			} else {
-				return xaBeA64LeafCompileClone(lfn, flbl, cSym, ps, rt)
-			}
-		} else if alTruthy(xaBeX64LeafAirOkP(alHead(hit), ps, rt)) {
-			return xaBeA64LeafClone(alTail(hit), flbl, cSym, xaBeA64LeafFixRegs(ps, 0, nil), xaListLen(ps), rt)
 		} else {
-			return nil
+			return xaBeA64LeafCompileClone(lfn, flbl, cSym, ps, rt)
 		}
-	}()
+	} else if alTruthy(xaBeX64LeafAirOkP(alHead(hit), ps, rt)) {
+		return xaBeA64LeafClone(alTail(hit), flbl, cSym, xaBeA64LeafFixRegs(ps, 0, nil), xaListLen(ps), rt)
+	} else {
+		return nil
+	}
+}
+
+// Keep the ordinary trampoline unless both independent proofs pass.
+func xaBeA64LeafTramp(d any, flbl any, idx any, general any) any {
+	clone := func() any { if (pairp(general) && alEqual(alHead(general), []any{alSym("lbl"), xaFfiExpCSym(d)})) { return xaBeA64LeafCloneTry(d, flbl, idx) }; return nil }()
 	if (clone == nil) {
 		return general
 	} else {
-		return xaBeA64LeafEntry(cSym, ps, clone, general)
+		return xaBeA64LeafEntry(xaFfiExpCSym(d), xaFfiExpParams(d), clone, general)
 	}
 }
 
