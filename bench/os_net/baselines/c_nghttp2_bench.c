@@ -21,7 +21,10 @@
 
 static inline uint64_t now_ns(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        perror("clock_gettime");
+        exit(2);
+    }
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
@@ -95,7 +98,8 @@ static int run_step(nghttp2_hd_deflater *def, nghttp2_hd_inflater *inf,
     uint8_t ftype = fbuf[3];
     if (ftype != 0 || plen != DATA_BYTES) return -5;
     memcpy(out16k, fbuf + 9, plen);
-    return decoded + (int)plen;
+    __asm__ volatile("" : : "r"(out16k) : "memory");
+    return decoded + (int)plen + (int)(out16k[0] ^ out16k[DATA_BYTES - 1]);
 }
 
 int main(void) {

@@ -13,7 +13,21 @@
     os-net-quic-reasm-step
     os-net-quic-ct-eq-str
     os-net-quic-make-zeros
-    os-net-quic-compute-pto-from-rtt)
+    os-net-quic-compute-pto-from-rtt
+    os-net-quic-cc-ack-fields
+    os-net-quic-ack-credit-pkts
+    os-net-quic-ack-credit-ranges
+    os-net-quic-sum-pkts
+    os-net-quic-drop-oldest-pkts
+    os-net-quic-record-tx-pkt
+    os-net-quic-replay-mark-fields
+    os-net-quic-extract-hdr-scid
+    os-net-quic-extract-hdr-scid-opt
+    os-net-quic-count-padding
+    os-net-quic-build-short-hdr
+    os-net-quic-build-long-hdr
+    os-net-quic-pad-initial-hdr-pt
+    os-net-quic-xor-hp-mask)
 
   (import result :as res)
 
@@ -163,4 +177,194 @@
         (cond
           ((fx< raw 1) 1)
           ((fx> raw max-pto-ms) max-pto-ms)
-          (t raw))))))
+          (t raw)))))
+
+  ;; Pure RFC 9002 ACK RTT/cwnd/PTO update returning (vec cwnd1 infl1 srtt1 rvar1 minr pto1).
+  (def os-net-quic-cc-ack-fields ((cwnd0 i64) (ssth i64) (infl0 i64) (srtt0 i64) (rvar0 i64)
+                                  (minr0 i64) (acked-bytes i64) (rtt-ms i64)
+                                  (max-pto-ms i64)) -> (vec i64)
+    (let* ((ack-b (if (fx> acked-bytes 0) acked-bytes 0))
+           (infl1 (if (fx> infl0 ack-b) (fx- infl0 ack-b) 0))
+           (minr (if (and (fx> rtt-ms 0) (fx< rtt-ms minr0)) rtt-ms minr0))
+           (srtt1 (if (fx> rtt-ms 0) (fx/ (fx+ (fx* 7 srtt0) rtt-ms) 8) srtt0))
+           (diff (if (fx>= srtt1 rtt-ms) (fx- srtt1 rtt-ms) (fx- rtt-ms srtt1)))
+           (rvar1 (if (fx> rtt-ms 0) (fx/ (fx+ (fx* 3 rvar0) diff) 4) rvar0))
+           (cwnd1 (if (fx< cwnd0 ssth) (fx+ cwnd0 ack-b)
+                    (fx+ cwnd0 (fx/ (fx* 1200 ack-b) (if (fx> cwnd0 0) cwnd0 1200)))))
+           (pto1 (os-net-quic-compute-pto-from-rtt srtt1 rvar1 0 max-pto-ms)))
+      (vec cwnd1 infl1 srtt1 rvar1 minr pto1)))
+
+  ;; Record one transmitted packet (pn . bytes) in a space's unacked packet list.
+  ;; Never silently drops unacked bytes while cwnd bounds outstanding packets.
+  (def os-net-quic-record-tx-pkt ((pkts (list (pair i64 i64))) (pn i64)
+                                  (nbytes i64)) -> (list (pair i64 i64))
+    (cons (cons pn nbytes) pkts))
+
+  ;; Credit exact bytes for packets in [lo-pn .. hi-pn] within one packet-number space,
+  ;; returning (acked-bytes . remaining-unacked-pkts) so sparse ACKs never over-credit.
+  (def- ack-credit-loop ((pkts (list (pair i64 i64))) (lo-pn i64) (hi-pn i64) (acked i64)
+                         (rem (list (pair i64 i64)))) -> (pair i64 (list (pair i64 i64)))
+    (if (null pkts)
+      (cons acked (reverse rem))
+      (let* ((p (car pkts)) (pn (car p)) (nb (cdr p)))
+        (if (and (fx>= pn lo-pn) (fx<= pn hi-pn))
+          (ack-credit-loop (cdr pkts) lo-pn hi-pn (fx+ acked nb) rem)
+          (ack-credit-loop (cdr pkts) lo-pn hi-pn acked (cons p rem))))))
+
+  ;; Extract newly acknowledged bytes from a single space's unacked packet list for [lo-pn .. hi-pn].
+  (def os-net-quic-ack-credit-pkts ((pkts (list (pair i64 i64))) (lo-pn i64)
+                                    (hi-pn i64)) -> (pair i64 (list (pair i64 i64)))
+    (ack-credit-loop pkts lo-pn hi-pn 0 nil))
+
+  ;; Sum total bytes currently tracked in a space's unacked packet list.
+  (def- sum-pkts-loop ((pkts (list (pair i64 i64))) (acc i64)) -> i64
+    (if (null pkts) acc (sum-pkts-loop (cdr pkts) (fx+ acc (cdr (car pkts))))))
+
+  ;; Sum total unacked bytes in pkts (used when discarding Initial packet-number space).
+  (def os-net-quic-sum-pkts ((pkts (list (pair i64 i64)))) -> i64
+    (sum-pkts-loop pkts 0))
+
+  ;; Drop oldest unacked packets from reversed (oldest-first) list strictly within rem-b budget
+  ;; (only removing a packet when nb <= rem-b), returning (dropped-bytes . remaining-newest-first-list).
+  (def- drop-oldest-loop ((old-first (list (pair i64 i64))) (rem-b i64) (dropped i64))
+    -> (pair i64 (list (pair i64 i64)))
+    (if (or (null old-first) (fx<= rem-b 0))
+      (cons dropped (reverse old-first))
+      (let ((nb (cdr (car old-first))))
+        (if (fx> nb rem-b)
+          (cons dropped (reverse old-first))
+          (drop-oldest-loop (cdr old-first) (fx- rem-b nb) (fx+ dropped nb))))))
+
+  ;; Drop oldest unacked packets covering up to target-bytes from newest-first pkts.
+  (def os-net-quic-drop-oldest-pkts ((pkts (list (pair i64 i64)))
+                                     (target-bytes i64)) -> (pair i64 (list (pair i64 i64)))
+    (if (or (null pkts) (fx<= target-bytes 0))
+      (cons 0 pkts)
+      (drop-oldest-loop (reverse pkts) target-bytes 0)))
+
+  ;; Credit exact bytes across a list of validated (lo . hi) ACK ranges within one packet-number space.
+  (def os-net-quic-ack-credit-ranges ((pkts (list (pair i64 i64))) (ranges (list (pair i64 i64)))
+                                      (acc-b i64)) -> (pair i64 (list (pair i64 i64)))
+    (if (null ranges)
+      (cons acc-b pkts)
+      (let* ((rg (car ranges))
+             (pr (ack-credit-loop pkts (car rg) (cdr rg) 0 nil)))
+        (os-net-quic-ack-credit-ranges (cdr pr) (cdr ranges) (fx+ acc-b (car pr))))))
+
+  ;; Pure 64-packet split-limb replay window update returning (vec new-lpn new-lo new-hi).
+  (def os-net-quic-replay-mark-fields ((lpn i64) (lo i64) (hi i64) (pn i64)) -> (vec i64)
+    (cond
+      ((fx= lpn -1) (vec pn 1 0))
+      ((fx> pn lpn)
+       (let* ((sh (fx- pn lpn))
+              (nlo (if (fx>= sh 32) 1 (fxand (fxor (fxshl lo sh) 1) 4294967295)))
+              (nhi (cond
+                     ((fx>= sh 64) 0)
+                     ((fx>= sh 32) (fxand (fxshl lo (fx- sh 32)) 4294967295))
+                     (t (fxand (fxor (fxshl hi sh) (fxshr lo (fx- 32 sh))) 4294967295)))))
+         (vec pn nlo nhi)))
+      (t
+       (let* ((d (fx- lpn pn))
+              (nlo (if (fx< d 32) (fxor lo (fxshl 1 d)) lo))
+              (nhi (if (and (fx>= d 32) (fx< d 64)) (fxor hi (fxshl 1 (fx- d 32))) hi)))
+         (vec lpn nlo nhi)))))
+
+  ;; Push 32-bit big-endian integer into !strbuf.
+  (def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+      (strbuf-push-byte! s3 (fxand v 255))))
+
+  ;; Push small RFC 9000 VLQ length (0 <= v <= 1073741823) into !strbuf.
+  (def- push-vlq-len ((sb !strbuf) (v i64)) -> !strbuf
+    (cond
+      ((fx< v 64) (strbuf-push-byte! sb v))
+      ((fx< v 16384)
+       (strbuf-push-byte! (strbuf-push-byte! sb (fxor 64 (fxshr v 8))) (fxand v 255)))
+      (t (push-be32 sb (fxor 2147483648 v)))))
+
+  ;; Count contiguous PADDING (0x00) bytes starting at off.
+  (def os-net-quic-count-padding ((buf str) (off i64) (n i64)) -> i64
+    (if (and (fx< off n) (fx= (byte buf off) 0))
+      (os-net-quic-count-padding buf (fx+ off 1) n)
+      off))
+
+  ;; Extract Server Initial SCID from an RFC 9000 Long Header or "SCID:<bytes>" test header.
+  ;; Returns nil on parse failure vs "" for a valid zero-length SCID (RFC 9000 §7.2).
+  (def os-net-quic-extract-hdr-scid-opt ((hdr str)) -> (? str)
+    (let ((n (len hdr)))
+      (cond
+        ((and (fx>= n 7) (fx>= (byte hdr 0) 128))
+         (let ((dlen (byte hdr 5)))
+           (if (fx>= (fx+ 6 dlen) n)
+             nil
+             (let ((slen (byte hdr (fx+ 6 dlen))))
+               (if (fx> (fx+ 7 (fx+ dlen slen)) n)
+                 nil
+                 (sub hdr (fx+ 7 dlen) (fx+ 7 (fx+ dlen slen))))))))
+        ((and (fx>= n 5) (equal (sub hdr 0 5) "SCID:")) (sub hdr 5 n))
+        (t nil))))
+
+  ;; Extract Server Initial SCID as string (returning "" if absent or unparseable).
+  (def os-net-quic-extract-hdr-scid ((hdr str)) -> str
+    (let ((r (os-net-quic-extract-hdr-scid-opt hdr)))
+      (if (null r) "" r)))
+
+  ;; Encode an RFC 9000 v1 1-RTT Short Header (fixed bit 0x40, key phase bit 0x04, 4-byte PN 0x03).
+  (def os-net-quic-build-short-hdr ((dcid str) (tx-phase i64) (pn i64)) -> str
+    (let* ((b0 (fxor 67 (fxshl (fxand tx-phase 1) 2)))
+           ((sb !strbuf) (strbuf-new (fx+ 5 (len dcid))))
+           ((s1 !strbuf) (strbuf-push-byte! sb b0))
+           ((s2 !strbuf) (strbuf-push-str! s1 dcid)))
+      (strbuf-to-str (push-be32 s2 pn))))
+
+  ;; Encode an RFC 9000 v1 Long Header (Initial type=0 -> 0xc3, Handshake type=2 -> 0xe3, version=1, 4B PN).
+  (def os-net-quic-build-long-hdr ((pkt-type i64) (dcid str) (scid str) (tok str)
+                                   (payload-plus-tag-len i64) (pn i64)) -> str
+    (let* ((b0 (fxor 195 (fxshl (fxand pkt-type 3) 4)))
+           ((sb !strbuf) (strbuf-new (fx+ 32 (fx+ (len dcid) (fx+ (len scid) (len tok))))))
+           ((s1 !strbuf) (strbuf-push-byte! sb b0))
+           ((s2 !strbuf) (push-be32 s1 1))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (len dcid) 255)))
+           ((s4 !strbuf) (strbuf-push-str! s3 dcid))
+           ((s5 !strbuf) (strbuf-push-byte! s4 (fxand (len scid) 255)))
+           ((s6 !strbuf) (strbuf-push-str! s5 scid))
+           ((s7 !strbuf) (if (fx= pkt-type 0)
+                           (strbuf-push-str! (push-vlq-len s6 (len tok)) tok)
+                           s6))
+           ((s8 !strbuf) (push-vlq-len s7 (fx+ 4 payload-plus-tag-len))))
+      (strbuf-to-str (push-be32 s8 pn))))
+
+  ;; Pad a Client Initial plaintext so hdr || ct reaches >= min-dgram bytes (RFC 9000 §14.1), returning (hdr . pt).
+  ;; Handles the edge case where a huge Retry token makes 4+len(pt)+16 < 64 (1B VLQ vs 2B probe VLQ).
+  (def os-net-quic-pad-initial-hdr-pt ((dcid str) (scid str) (tok str) (pn i64)
+                                       (body str) (min-dgram i64)) -> (pair str str)
+    (let* ((probe (os-net-quic-build-long-hdr 0 dcid scid tok min-dgram pn))
+           (min-pt (fx- min-dgram (fx+ (len probe) 16)))
+           (pad-len (if (fx> min-pt (len body)) (fx- min-pt (len body)) 0))
+           (pt0 (if (fx> pad-len 0) (cat body (os-net-quic-make-zeros pad-len)) body))
+           (hdr0 (os-net-quic-build-long-hdr 0 dcid scid tok (fx+ (len pt0) 16) pn))
+           (short (fx- min-dgram (fx+ (len hdr0) (fx+ (len pt0) 16)))))
+      (if (fx> short 0)
+        (let* ((pt1 (cat pt0 (os-net-quic-make-zeros short)))
+               (hdr1 (os-net-quic-build-long-hdr 0 dcid scid tok (fx+ (len pt1) 16) pn)))
+          (cons hdr1 pt1))
+        (cons hdr0 pt0))))
+
+  ;; Apply RFC 9001 §5.4.1 5-byte header protection XOR mask to hdr || ct (0x0f long / 0x1f short + 4B PN).
+  (def os-net-quic-xor-hp-mask ((hdr str) (ct str) (m5 str)) -> str
+    (let* ((hlen (len hdr))
+           (clen (len ct))
+           (is-long (fx>= (byte hdr 0) 128))
+           (b0-mask (if is-long 15 31))
+           (b0 (fxxor (byte hdr 0) (fxand (byte m5 0) b0-mask)))
+           (pn-off (fx- hlen 4))
+           ((sb !strbuf) (strbuf-new (fx+ hlen clen)))
+           ((s1 !strbuf) (strbuf-push-byte! sb b0))
+           ((s2 !strbuf) (strbuf-push-str! s1 (sub hdr 1 pn-off)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxxor (byte hdr pn-off) (byte m5 1))))
+           ((s4 !strbuf) (strbuf-push-byte! s3 (fxxor (byte hdr (fx+ pn-off 1)) (byte m5 2))))
+           ((s5 !strbuf) (strbuf-push-byte! s4 (fxxor (byte hdr (fx+ pn-off 2)) (byte m5 3))))
+           ((s6 !strbuf) (strbuf-push-byte! s5 (fxxor (byte hdr (fx+ pn-off 3)) (byte m5 4)))))
+      (strbuf-to-str (strbuf-push-str! s6 ct)))))
