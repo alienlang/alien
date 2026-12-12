@@ -1,5 +1,6 @@
 ;;; Pure BPE and WordPiece regressions. Run at -O1/-O2, GC64K and on AArch64.
 (import bpe :as b)
+(import bpe_hf_guard :as bhg)
 (import bpe_model :as m)
 (import bpe_pretok :as pre)
 (import wordpiece :as wp)
@@ -223,7 +224,22 @@
 (def- rep-buf-bpe ((unit str) (n i64) (out !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str out) (rep-buf-bpe unit (fx- n 1) (strbuf-push-str! out unit))))
 
-;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety for 3,500-word WordPiece and 3,500-special-token BPE encoding.
+;; Builds n distinct valid 4-char Base64 .tiktoken rank lines starting at ID 1000 for O(1)-stack loader stress.
+(def- mk-tiktoken-lines ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((a (fx+ 65 (fxmod i 26))) (b0 (fx+ 65 (fxmod (fx/ i 26) 26))) (c (fx+ 65 (fxmod (fx/ i 676) 26)))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb a) b0) c) 65))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 " ") (str (fx+ i 1000))) "\n")))
+      (mk-tiktoken-lines (fx+ i 1) n s2))))
+
+;; Builds a HuggingFace tokenizer.json string with n vocab entries for O(1)-stack preflight stress.
+(def- mk-hf-vocab ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb "}}}"))
+    (let* (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 "\"t") (str i)) "\":") (str i))))
+      (mk-hf-vocab (fx+ i 1) n s2))))
+
+;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety for WordPiece, BPE specials, 4,000-line tiktoken, and HF preflight.
 (def- wasm-o1-stack () -> bool
   (let* ((v (put (put (put (put (map) "[UNK]" 0) "play" 1) "##ing" 2) "!" 3))
          (wp (ok (wp/wordpiece-new v "[UNK]" 64 t)))
@@ -232,13 +248,18 @@
          (base (ok (b/bpe-train "" 256 (pre/Raw) (b/bpe-default-limits))))
          (ms (ok (b/bpe-with-specials base (list (cons "<|end|>" 300)))))
          (sdoc (rep-buf-bpe "a<|end|>" 3500 (strbuf-new 30000)))
-         (sids (ok (b/bpe-encode-with-special ms sdoc (b/AllowAll)))))
+         (sids (ok (b/bpe-encode-with-special ms sdoc (b/AllowAll))))
+         (tlines (cat (ranks 0 (strbuf-new 2048)) (mk-tiktoken-lines 0 4000 (strbuf-new 65536))))
+         (tmod (ok (b/bpe-load-tiktoken tlines (pre/Raw) (b/bpe-default-limits))))
+         (hfjson (mk-hf-vocab 0 4000 (strbuf-push-str! (strbuf-new 65536) "{\"model\":{\"vocab\":{"))))
     (and (check (fx= (i32-vec-len wids) 10500) "wordpiece 3500-word O(1)-stack count")
          (check (and (fx= (i32-vec-ref wids 0) 1) (fx= (i32-vec-ref wids 1) 2) (fx= (i32-vec-ref wids 2) 3)
                      (fx= (i32-vec-ref wids 10499) 3)) "wordpiece 3500-word O(1)-stack values")
          (check (fx= (i32-vec-len sids) 7000) "bpe 3500-special O(1)-stack count")
          (check (and (fx= (i32-vec-ref sids 0) 97) (fx= (i32-vec-ref sids 1) 300)
-                     (fx= (i32-vec-ref sids 6999) 300)) "bpe 3500-special O(1)-stack values"))))
+                     (fx= (i32-vec-ref sids 6999) 300)) "bpe 3500-special O(1)-stack values")
+         (check (fx= (len (ok (b/bpe-decode-bytes tmod (i32-vec-make 1 4999)))) 3) "bpe_wire 4000-line tiktoken O(1)-stack")
+         (check (bhg/preflight hfjson (b/bpe-default-limits)) "bpe_hf_guard 4000-entry vocab O(1)-stack"))))
 
 ;; Runs all cases under the same no-capabilities compile and execution path.
 (def main () -> str

@@ -844,6 +844,31 @@
                      (match (bf/binfmtresolution-symbol r2) ((r/Some s) (equal s "fib")) (_ nil)))))
              (_ nil)) "M2 AArch64 $x/$d & inner zero-size label do not shadow fib"))))
 
+;; Appends k DW_LNS_fixed_advance_pc(1) opcodes to sb for O(1)-stack DWARF interpreter verification.
+(def- push-dwarf-fixed-adv ((k i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= k 0) sb
+    (push-dwarf-fixed-adv (fx- k 1) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 9) 1) 0))))
+
+;; Appends byte list xs to sb.
+(def- push-u8-list ((xs (list i64)) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb (push-u8-list (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Builds a DWARF v4 .debug_line unit with nops DW_LNS_fixed_advance_pc opcodes ending in DW_LNE_end_sequence.
+(def- mk-dwarf-o1-unit ((nops i64)) -> str
+  (let* ((prog-len (fx+ (fx* nops 3) 3)) (unit-len (fx+ 33 prog-len))
+         ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u32! (strbuf-new (fx+ unit-len 16)) unit-len) 4) 27))
+         ((sb !strbuf) (push-u8-list (list 1 1 1 251 14 13 0 1 1 1 1 0 0 0 1 0 0 1 0 97 46 99 0 0 0 0 0) sb))
+         ((sb !strbuf) (push-dwarf-fixed-adv nops sb)))
+    (strbuf-to-str (push-u8-list (list 0 1 1) sb))))
+
+;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety on 4,000 cold DWARF standard opcodes.
+(def- test-dwarf-o1-stack ((fails (list str))) -> (list str)
+  (let ((dl (mk-dwarf-o1-unit 4000)))
+    (->> fails
+      (chk (match (dw/dwarf-line-parse dl nil 8 (w/binfmt-default-limits))
+             ((r/Ok _) t) (_ nil))
+           "DWARF 4000 DW_LNS_fixed_advance_pc opcodes O(1)-stack"))))
+
 ;; Entry point running all pure unit tests.
 (def main () -> str
   (let* ((f0 nil)
@@ -853,7 +878,8 @@
          (f4 (test-macho f3))
          (f5 (test-pe f4))
          (f6 (test-facade f5))
-         (f7 (test-regressions f6)))
-    (if (null f7)
+         (f7 (test-regressions f6))
+         (f8 (test-dwarf-o1-stack f7)))
+    (if (null f8)
       "ALL_TESTS_PASSED"
-      (cat "FAIL: " (string-join (reverse f7) "; ")))))
+      (cat "FAIL: " (string-join (reverse f8) "; ")))))
