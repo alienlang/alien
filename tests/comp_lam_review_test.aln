@@ -113,8 +113,32 @@
       (agree "Dugdale 1-1e-15" d1 637129015469183.2)
       (agree "Dugdale 1-ulp" d2 5.734161139222657e15))))
 
+;; Verifies fast failure paths reject subnormal reciprocal +Inf and silent square underflow across all criteria.
+(def review-fast-guards () -> (list f64)
+  (let* ((lim (l/comp-default-limits))
+         (lam (ok (l/comp-lamina 1.0 1.0 1.0 0.0)))
+         (ply (ok (l/comp-ply lam 0.0 1.0 0.0 0.0 0.0 0.0)))
+         (env0 (f64-vec-make 4 0.0))
+         (st1 (ok (l/comp-strength 1.0e90 1.0e90 1.0e90 2.0e90 1.0e90 1.0e90)))
+         (u1 (f64-vec-from-list (list -1.0e-220 1.0e-79 0.0 0.0 0.0 0.0)))
+         (f1 (ok (l/comp-first-ply-factors (list ply) u1 env0 st1 0.0 lim)))
+         (st2 (ok (l/comp-strength 1.0e90 2.0e90 1.0e90 1.0e90 1.0e90 1.0e90)))
+         (u2 (f64-vec-from-list (list 1.0e-75 0.0 0.0 0.0 0.0 0.0)))
+         (f2 (ok (l/comp-first-ply-factors (list ply) u2 env0 st2 0.0 lim)))
+         (pf2 (ok (l/comp-ply-failure st2 1.0e-75 0.0 0.0 0.0)))
+         (st3 (ok (l/comp-strength 1.0 1.0 1.0 1.0 1.0 1.0)))
+         (pf3 (ok (l/comp-ply-failure st3 1.0e-160 1.0 0.0 0.0))))
+    (list (agree "membrane subnormal-a Hashin" (f64-vec-ref f1 3) 1.0e169)
+      (agree "membrane underflow Tsai-Hill" (f64-vec-ref f2 1) 1.0e165)
+      (agree "membrane underflow Tsai-Wu" (f64-vec-ref f2 2) 1.0e165)
+      (agree "membrane underflow Hashin" (f64-vec-ref f2 3) 1.0e165)
+      (agree "ply underflow Tsai-Hill" (f64-vec-ref pf2 1) 1.0e165)
+      (agree "ply underflow Tsai-Wu" (f64-vec-ref pf2 2) 1.0e165)
+      (agree "ply underflow Hashin" (f64-vec-ref pf2 3) 1.0e165)
+      (agree "ply tiny-a active fiber" (f64-vec-ref pf3 4) 1.0e160))))
+
 ;; Retains the full error vector for exact comparison of the four target/heap modes.
 (def main () -> (pair str (list (list f64)))
   (cons "COMP_LAM_REVIEW_OK ALL_TESTS_PASSED"
     (list (review-levy) (review-auxetic) (review-hashin) (review-tsai-hill)
-      (review-sfsf-narrow) (review-extremes))))
+      (review-sfsf-narrow) (review-extremes) (review-fast-guards))))
