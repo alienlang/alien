@@ -860,9 +860,9 @@ private func xaAirOptLSlBlksFix(_ blks: Any?, _ b: Any?, _ nb: Any?, _ fm: Any?)
 private func xaAirOptLSlCallerFixMap(_ fn: Any?, _ blks: Any?, _ nb: Any?) -> Any? {
     let bi = xaAirFnBlkidx(fn)
     let ic = xaAirOptLIcIncnts(blks, 0, nb, bi, [:])
-    let fm0 = ((nb > 0 && !((xaAirOptHasHandlerP(blks, 0, nb)) != nil)) ? xaAirOptLSlEntryFixWalk(0, blks, bi, ic, [:], 8, [:]) : [:])
-    let fm1 = xaAirOptLSlBlksFix(blks, 0, nb, fm0)
-    return xaAirOptLSlBlksFix(blks, 0, nb, fm1)
+    let __th_1 = ((nb > 0 && !((xaAirOptHasHandlerP(blks, 0, nb)) != nil)) ? xaAirOptLSlEntryFixWalk(0, blks, bi, ic, [:], 8, [:]) : [:])
+    let __th_2 = xaAirOptLSlBlksFix(blks, 0, nb, __th_1)
+    return xaAirOptLSlBlksFix(blks, 0, nb, __th_2)
 }
 
 /// Check that every guarded or `(fix)`-annotated parameter in `gp-m` receives a caller argument proven `fix` in `caller-vt` or `caller-fm`.
@@ -1981,7 +1981,12 @@ private func xaAirOptLSlLoopBlksOkP(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ tot:
         if (tok != nil &&
             ir.0 != nil &&
             xaAirOptLSlParamsFixOnlyP(xaAirBlkParams(blk)) != nil &&
-            !((xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")) != nil)) {
+            ({
+                let ba = xaAirBlkAttrs(blk)
+                return !((xaAirOptTagsHasP(ba, "handler")) != nil ||
+                    (xaAirOptTagsHasP(ba, "lv-wfh")) != nil ||
+                    (xaAirOptTagsHasP(ba, "lv-wdisp")) != nil)
+            }())) {
             return xaAirOptLSlLoopBlksOkP(blks, bi + 1, nb, tot + ni, maxIns, allowMemP, ir.1)
         } else {
             return (nil, "bad")
@@ -3738,7 +3743,15 @@ private func xaAirOptLAfTryShbit(_ ins: Any?, _ op: Any?, _ d0: Any?, _ fdef: An
                     } else {
                         let fr = xaAirOptLAfFresh("_af_", k, valtbl, used)
                         let src = xaAirInstSrc(ins)
-                        let nop = (kv == 0 ? op : (op == "l.eq" ? "l.ne" : "l.eq"))
+                        let nop = ({
+                            if kv == 0 {
+                                return op
+                            } else if op == "l.eq" {
+                                return "l.ne"
+                            } else {
+                                return "l.eq"
+                            }
+                        }())
                         let i1 = xaAirMkInst([[nth(0, fr), "i64"]], "l.and", [["var", xv], ["imm-i", m2]], nil, src, nil)
                         let i2 = xaAirMkInst(xaAirInstDsts(ins), nop, [["var", nth(0, fr)], ["imm-i", 0]], nil, src, nil)
                         return [[i2, i1], nth(1, fr), nth(2, fr)]

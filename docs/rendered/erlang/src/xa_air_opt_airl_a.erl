@@ -5688,7 +5688,7 @@ xa_air_uiv_apply(Fn, Blks, Hbid, PreBid, BackBid, Pos, Iv, IvBits, InitOp, AddVa
     R0 = xa_air_uiv_emit_pre(
         al_cons('pre-val', InitOp),
         ("uivi_" ++ Iv),
-        lists:reverse(xa_air_opt_gvn_prefix(Pinsts, 0, al_len(Pinsts), nil))
+        xa_air_opt_gvn_prefix(Pinsts, 0, al_len(Pinsts), nil)
     ),
     InitU = al_car(R0),
     R1 = xa_air_uiv_emit_pre(StepSrc, ("uivs_" ++ Iv), al_cdr(R0)),

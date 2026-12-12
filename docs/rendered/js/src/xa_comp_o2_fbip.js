@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 134 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2969,9 +2969,83 @@ function xaAirR1NoValArgsP(as, vt) {
   }
 }
 
+/** True when instruction `ins` is a pinned op (such as `h.refine`) that must stay in the leading prefix of its block. */
+function xaAirR1PinnedInstP(ins) {
+  const op = xaAirInstOp(ins);
+  const opstr = (stringp(op) ? op : al_str(op));
+  if (al_equal(opstr, "h.refine")) {
+    return true;
+  } else {
+    const info = xaAirOpInfo(opstr);
+    return (al_bool((!(info === null))) && al_bool((!((nth(5n, info) & 4n) === 0n))));
+  }
+}
+
+/** Strictly tail-recursive check whether variable name `dn` appears in fact S-expression worklist `wl`. */
 // local
-/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} b */
-function xaAirR1SinkScanBlk(insts, i, b, coldM, um, vt, taken, sinkM, csubM, kept, chg) {
+function xaAirR1SexpHasVarWl(wl, dn) {
+  if ((wl === null)) {
+    return null;
+  } else if (pairp(head(wl))) {
+    return xaAirR1SexpHasVarWl(cons(head(head(wl)), cons(tail(head(wl)), tail(wl))), dn);
+  } else if (((stringp(head(wl)) || symbolp(head(wl))) && al_equal(al_str(head(wl)), dn))) {
+    return true;
+  } else {
+    return xaAirR1SexpHasVarWl(tail(wl), dn);
+  }
+}
+
+/** True when any leading pinned instruction in `v` references `dn` in its operands or facts. */
+/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n */
+function xaAirR1PinnedUsesVarP(v, i, n, dn) {
+  if (((i >= n) || (!(al_truthy(xaAirR1PinnedInstP(al_vec_ref(v, i))))))) {
+    return null;
+  } else {
+    const ins = al_vec_ref(v, i);
+    const hit = al_or(
+      xaAirSbbOpsUsesAnyP(xaAirInstArgs(ins), mapPut(new Map(), dn, true)),
+      () => xaAirR1SexpHasVarWl(xaAirInstFacts(ins), dn)
+    );
+    if (al_truthy(hit)) {
+      return true;
+    } else {
+      return xaAirR1PinnedUsesVarP(v, al_wrap((i + 1n)), n, dn);
+    }
+  }
+}
+
+/** True when block `tid`'s leading pinned-op prefix references variable `dn`. */
+/** @param {readonly unknown[]} blocks @param {bigint} tid */
+function xaAirR1BlkPinnedUsesP(blocks, tid, dn) {
+  const insts = xaAirBlkInsts(al_vec_ref(blocks, tid));
+  return xaAirR1PinnedUsesVarP(insts, 0n, al_len(insts), dn);
+}
+
+/** Append remaining instructions `v[i..n)` onto reverse accumulator `acc` and return a forward vector. */
+// local
+/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n */
+function xaAirR1CopyTail(v, i, n, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaAirR1CopyTail(v, al_wrap((i + 1n)), n, cons(al_vec_ref(v, i), acc));
+  }
+}
+
+/** Push leading pinned instructions `v[i..p)` in reverse onto `acc`, returning `(cons p acc)`. */
+// local
+/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n */
+function xaAirR1PushPinned(v, i, n, acc) {
+  if (((i >= n) || (!(al_truthy(xaAirR1PinnedInstP(al_vec_ref(v, i))))))) {
+    return cons(i, acc);
+  } else {
+    return xaAirR1PushPinned(v, al_wrap((i + 1n)), n, cons(al_vec_ref(v, i), acc));
+  }
+}
+
+// local
+/** @param {readonly unknown[]} blocks @param {readonly unknown[]} insts @param {bigint} i @param {bigint} b */
+function xaAirR1SinkScanBlk(blocks, insts, i, b, coldM, um, vt, taken, sinkM, csubM, kept, chg) {
   if ((i < 0n)) {
     return [xaAirListToVec(kept), taken, sinkM, csubM, chg];
   } else {
@@ -2989,16 +3063,22 @@ function xaAirR1SinkScanBlk(insts, i, b, coldM, um, vt, taken, sinkM, csubM, kep
         )
         : null
     );
-    if ((al_truthy(can) && (tail(tgts) === null) && (!(head(tgts) === b)) && coldM.has(head(tgts)))) {
+    if ((al_truthy(can) &&
+      (tail(tgts) === null) &&
+      (!(head(tgts) === b)) &&
+      coldM.has(head(tgts)) &&
+      (!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, head(tgts), dn)))))) {
       const t0 = head(tgts);
-      return xaAirR1SinkScanBlk(insts, al_wrap((i - 1n)), b, coldM, um, vt, taken, mapPut(sinkM, t0, cons(ins, (sinkM.get(t0) ?? null))), csubM, kept, true);
+      return xaAirR1SinkScanBlk(blocks, insts, al_wrap((i - 1n)), b, coldM, um, vt, taken, mapPut(sinkM, t0, cons(ins, (sinkM.get(t0) ?? null))), csubM, kept, true);
     } else if ((al_truthy(can) &&
       pairp(tail(tgts)) &&
       (tail(tail(tgts)) === null) &&
       (!(head(tgts) === b)) &&
       (!(head(tail(tgts)) === b)) &&
       coldM.has(head(tgts)) &&
-      coldM.has(head(tail(tgts))))) {
+      coldM.has(head(tail(tgts))) &&
+      (!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, head(tgts), dn)))) &&
+      (!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, head(tail(tgts)), dn)))))) {
       const t0 = head(tgts);
       const t1 = head(tail(tgts));
       const dn2 = xaAirOptLoopFreshBlk(("_r1c_" + dn + "_"), "", t1, vt, taken);
@@ -3014,9 +3094,9 @@ function xaAirR1SinkScanBlk(insts, i, b, coldM, um, vt, taken, sinkM, csubM, kep
       const sm1 = mapPut(sinkM, t0, cons(ins, (sinkM.get(t0) ?? null)));
       const sm2 = mapPut(sm1, t1, cons(ins2, (sm1.get(t1) ?? null)));
       const cs1 = mapPut(csubM, t1, mapPut((csubM.has(t1) ? (csubM.get(t1) ?? null) : new Map()), dn, [sym("var"), dn2]));
-      return xaAirR1SinkScanBlk(insts, al_wrap((i - 1n)), b, coldM, um, vt, mapPut(taken, dn2, true), sm2, cs1, kept, true);
+      return xaAirR1SinkScanBlk(blocks, insts, al_wrap((i - 1n)), b, coldM, um, vt, mapPut(taken, dn2, true), sm2, cs1, kept, true);
     } else {
-      return xaAirR1SinkScanBlk(insts, al_wrap((i - 1n)), b, coldM, um, vt, taken, sinkM, csubM, cons(ins, kept), chg);
+      return xaAirR1SinkScanBlk(blocks, insts, al_wrap((i - 1n)), b, coldM, um, vt, taken, sinkM, csubM, cons(ins, kept), chg);
     }
   }
 }
@@ -3042,7 +3122,7 @@ function xaAirR1SinkBlks(blocks, b, nb, coldM, um, vt, taken, sinkM, csubM, edit
   } else {
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
-    const r = xaAirR1SinkScanBlk(insts, al_wrap((al_len(insts) - 1n)), b, coldM, um, vt, taken, sinkM, csubM, null, null);
+    const r = xaAirR1SinkScanBlk(blocks, insts, al_wrap((al_len(insts) - 1n)), b, coldM, um, vt, taken, sinkM, csubM, null, null);
     const ed1 = (
       al_truthy(nth(4n, r))
         ? mapPut(edits, b, xaAirMkBlk(
@@ -3059,13 +3139,13 @@ function xaAirR1SinkBlks(blocks, b, nb, coldM, um, vt, taken, sinkM, csubM, edit
   }
 }
 
+/** Insert forward-ordered instructions `xs` immediately after the leading pinned-op prefix of `v`. */
 /** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n */
 function xaAirR1PrependVec(xs, v, i, n, acc) {
-  if ((i >= n)) {
-    return xaAirListToVec(reverse(acc));
-  } else {
-    return xaAirR1PrependVec(xs, v, al_wrap((i + 1n)), n, cons(al_vec_ref(v, i), acc));
-  }
+  const pr = xaAirR1PushPinned(v, i, n, null);
+  const p = head(pr);
+  const a1 = xaRevPrepend(xs, tail(pr));
+  return xaAirR1CopyTail(v, p, n, a1);
 }
 
 // local
@@ -3447,12 +3527,16 @@ function xaAirR1BceScan(blocks, b, nb, blkidx, idom, predCnt, lenM, defM, vt, ta
                                   (!preM.has(b3id))
                                     ? (
                                       (!skipM.has(b3id))
-                                        ? xaAirSbbNoEscapeP(
-                                          blocks,
-                                          0n,
-                                          nb,
-                                          mapPut(xaAirR1DomSet(blocks, 0n, nb, b3id, idom, new Map()), b2id, true),
-                                          mapPut(new Map(), v2nm, true)
+                                        ? (
+                                          (!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, b3id, v2nm))))
+                                            ? xaAirSbbNoEscapeP(
+                                              blocks,
+                                              0n,
+                                              nb,
+                                              mapPut(xaAirR1DomSet(blocks, 0n, nb, b3id, idom, new Map()), b2id, true),
+                                              mapPut(new Map(), v2nm, true)
+                                            )
+                                            : null
                                         )
                                         : null
                                     )

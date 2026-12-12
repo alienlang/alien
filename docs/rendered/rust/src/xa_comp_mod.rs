@@ -307,14 +307,31 @@ pub fn xa_cflags_tc_core(cflags: Val, no_tc: Val, strict_tc: Val, pend: Val, mt:
     }
 }
 
-/// `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
-/// `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+/// Re-attach slot 10 (`acr-preempt`) and slot 11 (`fp-contract=fast`) from `cf` onto `ncf`, keeping defaults byte-identical.
 pub fn xa_cflags_keep11(ncf: Val, cf: Val) -> Val {
+    let a10 = xa_nth_safe(10, cf);
+    let ncf1 = if ((!a10.is_none()) && (xa_nth_safe(10, ncf)).is_none()) {
+        vec![
+            xa_nth_safe(0, ncf),
+            xa_nth_safe(1, ncf),
+            xa_nth_safe(2, ncf),
+            xa_nth_safe(3, ncf),
+            xa_nth_safe(4, ncf),
+            xa_nth_safe(5, ncf),
+            xa_nth_safe(6, ncf),
+            xa_nth_safe(7, ncf),
+            xa_nth_safe(8, ncf),
+            xa_nth_safe(9, ncf),
+            a10
+        ]
+    } else {
+        ncf
+    };
     let k = xa_nth_safe(11, cf);
     if k.is_none() {
-        ncf
+        ncf1
     } else {
-        xa_xao_cflags_put11(ncf, 0, k, None)
+        xa_xao_cflags_put11(ncf1, 0, k, None)
     }
 }
 

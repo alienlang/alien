@@ -4741,7 +4741,7 @@ private func xaAirUivApply(_ fn: Any?, _ blks: Any?, _ hbid: Any?, _ preBid: Any
     let r0 = xaAirUivEmitPre(
         ("pre-val", initOp),
         "uivi_" + iv,
-        reverse(xaAirOptGvnPrefix(pinsts, 0, Int64(pinsts.count), nil))
+        xaAirOptGvnPrefix(pinsts, 0, Int64(pinsts.count), nil)
     )
     let initU = r0.0
     let r1 = xaAirUivEmitPre(stepSrc, "uivs_" + iv, r0.1)
