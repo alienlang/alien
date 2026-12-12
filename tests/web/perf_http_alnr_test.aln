@@ -12,6 +12,10 @@
 (import web.server :as srv)
 (import web.types :as wt)
 
+;; Top-level 1-field RId variant pinning that web.router/match-fast-root never binds bare `rid` in a match pattern.
+(data RIdCollisionProbe
+  (RId (val i64)))
+
 ;; Fail with the name of the violated wire contract.
 (def- check ((label str) (ok bool)) -> bool
   (if ok t (error (cat "FAIL: " label))))
@@ -325,7 +329,7 @@
        (target-bytes-loop b (cdr offs))))))
 
 ;; Parse checks for the word-compare fast paths: bare CR, version words, and Host / Connection literals.
-(def- test-parse-fast-paths () -> bool
+(def- test-parse-fast-paths () -> bool !dyn
   (let ((parse (lambda ((w str)) -> i64
                  (match (srv/web-parse-h1-request w (string-find w "\r\n\r\n" 0))
                    ((res/Ok hd) (if (srv/h1head-keep-alive hd) 1 2))
@@ -386,7 +390,7 @@
     ((wr/RouteMethodNotAllowed a) (cat "405 " a))))
 
 ;; Hits imply canonical paths now that the trie checks segments on the way down: non-canonical spellings stay 404.
-(def- test-router-canonical () -> bool
+(def- test-router-canonical () -> bool !dyn
   (match (wr/router-build
            (list (wr/make-routespec "GET" "/a//b" 1) (wr/make-routespec "GET" "/u/:id<i64>" 2)
                  (wr/make-routespec "GET" "/files/*rest" 3) (wr/make-routespec "POST" "/p/:x" 4)
@@ -429,7 +433,7 @@
        (check "terminal param no-handler 404" (equal (funcall rd "GET" "/onlydeep/42") "404"))))))
 
 ;; Exercise the 1-hop static-then-leaf-param fast path (/prefix/:param) and sibling static > param precedence.
-(def- test-router-static-leaf-param () -> bool
+(def- test-router-static-leaf-param () -> bool !dyn
   (match (wr/router-build
            (list (wr/make-routespec "GET" "/kv/:id<i64>" 20)
                  (wr/make-routespec "GET" "/posts/new" 21)
@@ -732,7 +736,7 @@
 
 ;; Test fast-get-h11-hm0 after >= 4 dynamic misses: query-less, query, percent-encoding, pipelining with hm0 hot,
 ;; hm1/unknown header switch, HEAD, and fail-closed error parity (505 space, 400 bad %ZZ, 414 oversized request line).
-(def- test-fast-get-h11-hm0 ((p i64)) -> bool !io
+(def- test-fast-get-h11-hm0 ((p i64)) -> bool (!io !dyn)
   (let* ((pct "text/plain; charset=utf-8")
          (ok200 (lambda ((body str) (head bool)) -> str (v2-wire "HTTP/1.1 200 OK" pct "" body t head)))
          (fd (connect p)))
@@ -784,7 +788,7 @@
       (expect-closed fd-long))))
 
 ;; Run the ka-heads cache and fast-get-h11-hm0 regressions against one live server.
-(def- test-http-v2-perf-paths () -> bool (!io !fs-ro !actors)
+(def- test-http-v2-perf-paths () -> bool (!io !fs-ro !actors !dyn)
   (let* ((big-val (sub (doubled "01234567" 7) 0 600))
          (plain-hs (list (cons "content-type" "text/plain; charset=utf-8")))
          (json-hs (list (cons "content-type" "application/json; charset=utf-8") (cons "x-hdr" "v2")))
@@ -858,7 +862,7 @@
              (null (wt/req-query-get qreq2 "a&b")))))))
 
 ;; Pin conn-loop-exact (small + medium 128..4095B replies) and exact max-ka close boundary for both fast loops.
-(def- test-conn-loop-exact-and-max-ka () -> bool (!io !fs-ro !actors)
+(def- test-conn-loop-exact-and-max-ka () -> bool (!io !fs-ro !actors !dyn)
   (let* ((plain-hs (list (cons "content-type" "text/plain; charset=utf-8")))
          (med-body (sub (doubled "0123456789abcdef" 6) 0 400))
          (opts-exact (srv/make-webserveropts 1 3 5000 5000 5000 65536 (wt/default-socket-budget) (map)))
@@ -891,12 +895,33 @@
          (expect-closed fd)
          (srv/web-server-stop s2))))))
 
+;; Return an escaping effectful closure so the module triggers strict !dyn checking on every pure dynamic call.
+(def- make-io-probe () -> (fn (i64) i64 !io) (!io !dyn)
+  (lambda ((x i64)) -> i64 (fx+ x (fxand (sys-time-ns) 0))))
+
+;; Pin deferred TablePage rendering when the program also has an escaping effectful closure (regression for
+;; web.html/table-rows-safe-loop preserving TablePage !pure) and verify the RId variant coexists with FastRootRoute.
+(def- test-deferred-table-and-rid-coexist () -> bool (!io !dyn)
+  (let* ((eff-fn (make-io-probe))
+         (doc (wh/html-render-table-page-safe "Rows" 1 2
+                (lambda ((u i64)) -> str (cat "U<" (str u) ">"))
+                (lambda ((u i64)) -> str (cat "/u/" (str u)))
+                "view"))
+         (html (wh/safehtml-bytes doc))
+         (probe (RId (funcall eff-fn 42))))
+    (and (check "deferred-table-escaped-with-eff-closure"
+           (and (fx>= (string-find html "U&lt;1&gt;" 0) 0)
+                (fx>= (string-find html "/u/2" 0) 0)))
+         (check "rid-variant-coexists-with-router"
+           (match probe ((RId v) (fx= v 42)))))))
+
 ;; Run both transports through the same loopback regression gate.
-(def main () -> i64 (!io !fs-ro !actors)
+(def main () -> i64 (!io !fs-ro !actors !dyn)
   (test-parse-fast-paths)
   (test-router-canonical)
   (test-router-static-leaf-param)
   (test-fast-root-routes)
+  (test-deferred-table-and-rid-coexist)
   (test-http)
   (test-http-hdr-cache)
   (test-http-bad-status)
