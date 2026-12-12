@@ -1773,6 +1773,68 @@
          nil))
       (else nil))))
 
+;; Decode 64-bit signed constant from 1-insn `(movz/movn r imm 0)` with `0 <= r <= 28`, or nil.
+(def- xa-be-a64-pp-movw0-val (ins)
+  (let ((op (car ins)))
+    (if (and (or (eq op 'movz) (eq op 'movn)) (fx>= (nth 1 ins) 0) (fx< (nth 1 ins) 29) (fx= (nth 3 ins) 0))
+      (if (eq op 'movz) (nth 2 ins) (fx- -1 (nth 2 ins)))
+      nil)))
+
+;; True when `cmp-r`/`cmp-i` instruction `ins` reads GPR `r`.
+(def- xa-be-a64-pp-cmp-uses-p (ins r)
+  (or (fx= (nth 1 ins) r) (and (eq (car ins) 'cmp-r) (fx= (nth 2 ins) r))))
+
+;; Try to fold `(movz/movn rA kA 0); (movz/movn rB kB 0); (cmp-r/cmp-i ...); (csel d rA rB cc)` into 3 insns
+;; (`movz/movn keep; cmp; csinc/csneg/csinv`) when the dropped constant reg is unused by `cmp` and dead after `csel`.
+(def- xa-be-a64-pp-fold-mov2-csel (i0 i1 i2 i3 tail lbl-m lin-m call-use-m single-ret-p raw-mv-p)
+  (let* ((v0 (xa-be-a64-pp-movw0-val i0))
+         (v1 (xa-be-a64-pp-movw0-val i1))
+         (op2 (car i2)))
+    (if (or (null v0) (null v1) (fx= (nth 1 i0) (nth 1 i1))
+            (not (or (eq op2 'cmp-r) (eq op2 'cmp-i)))
+            (not (eq (car i3) 'csel)) (fx< (nth 1 i3) 0) (fx>= (nth 1 i3) 29))
+      nil
+      (let* ((r0 (nth 1 i0))
+             (r1 (nth 1 i1))
+             (d (nth 1 i3))
+             (a (nth 2 i3))
+             (b (nth 3 i3))
+             (cc (nth 4 i3))
+             (inv (if (fx< (xa-be-a64-cc-code cc) 14) (xa-be-a64-invert-cc cc) nil)))
+        (cond
+          ((null inv) nil)
+          ((and (fx= a r0) (fx= b r1))
+           (let* ((r1-ok (and (not (xa-be-a64-pp-cmp-uses-p i2 r1))
+                              (or (fx= d r1)
+                                  (xa-be-a64-pp-dead-after-p r1 tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32))))
+                  (r0-ok (and (not (xa-be-a64-pp-cmp-uses-p i2 r0))
+                              (or (fx= d r0)
+                                  (xa-be-a64-pp-dead-after-p r0 tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32)))))
+             (cond
+               ((and r1-ok (fx= v1 (fx- 0 v0))) (list i0 i2 (list 'csneg d r0 r0 cc)))
+               ((and r1-ok (fx= v1 (fx- -1 v0))) (list i0 i2 (list 'csinv d r0 r0 cc)))
+               ((and r1-ok (fx= v1 (fx+ v0 1))) (list i0 i2 (list 'csinc d r0 r0 cc)))
+               ((and r0-ok (fx= v0 (fx- 0 v1))) (list i1 i2 (list 'csneg d r1 r1 inv)))
+               ((and r0-ok (fx= v0 (fx- -1 v1))) (list i1 i2 (list 'csinv d r1 r1 inv)))
+               ((and r0-ok (fx= v0 (fx+ v1 1))) (list i1 i2 (list 'csinc d r1 r1 inv)))
+               (t nil))))
+          ((and (fx= a r1) (fx= b r0))
+           (let* ((r0-ok (and (not (xa-be-a64-pp-cmp-uses-p i2 r0))
+                              (or (fx= d r0)
+                                  (xa-be-a64-pp-dead-after-p r0 tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32))))
+                  (r1-ok (and (not (xa-be-a64-pp-cmp-uses-p i2 r1))
+                              (or (fx= d r1)
+                                  (xa-be-a64-pp-dead-after-p r1 tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32)))))
+             (cond
+               ((and r0-ok (fx= v0 (fx- 0 v1))) (list i1 i2 (list 'csneg d r1 r1 cc)))
+               ((and r0-ok (fx= v0 (fx- -1 v1))) (list i1 i2 (list 'csinv d r1 r1 cc)))
+               ((and r0-ok (fx= v0 (fx+ v1 1))) (list i1 i2 (list 'csinc d r1 r1 cc)))
+               ((and r1-ok (fx= v1 (fx- 0 v0))) (list i0 i2 (list 'csneg d r0 r0 inv)))
+               ((and r1-ok (fx= v1 (fx- -1 v0))) (list i0 i2 (list 'csinv d r0 r0 inv)))
+               ((and r1-ok (fx= v1 (fx+ v0 1))) (list i0 i2 (list 'csinc d r0 r0 inv)))
+               (t nil))))
+          (t nil))))))
+
 ;; Post-liveness AArch64 micro-peepholes (`mvn+and -> bic`, dead `sbfm`/`ubfm`/`movz 0` before narrow store, `cmp+bcond+sub -> subs+bcond`,
 ;; `add1/neg/mvn + csel`, `cset+cmp0+csel*`, `cset+cbz/cbnz -> bcond/cbz/tbz`, `and+cmp0 -> tst/tbz`, and dead `add-i 16`).
 (def- xa-be-a64-post-peep-loop (xs lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p acc)
@@ -1822,6 +1884,14 @@
                   (xa-be-a64-pp-dead-after-p (nth 1 ins) (cdr r1) lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32)))
          (xa-be-a64-post-peep-loop (cdr r1) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p
            (cons (xa-be-a64-peep-fold-csel-op ins (car r1)) acc)))
+        ;; (5b) `(movz/movn rA kA 0); (movz/movn rB kB 0); (cmp-r/cmp-i ...); (csel d rA rB cc)` -> 3-insn `csinc/csneg/csinv`.
+        ((and (or (eq op 'movz) (eq op 'movn)) (pairp r1) (pairp (cdr r1)) (pairp (cddr r1))
+              (not (null (xa-be-a64-pp-fold-mov2-csel ins (car r1) (cadr r1) (car (cddr r1)) (cdr (cddr r1))
+                           lbl-m lin-m call-use-m single-ret-p raw-mv-p))))
+         (let ((rep (xa-be-a64-pp-fold-mov2-csel ins (car r1) (cadr r1) (car (cddr r1)) (cdr (cddr r1))
+                      lbl-m lin-m call-use-m single-ret-p raw-mv-p)))
+           (xa-be-a64-post-peep-loop (cdr (cddr r1)) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p
+             (xa-rev-prepend rep acc))))
         ;; (6) Dead `(add-i d s 16)` orphaned after paired `ldr-rq`/`str-rq` -> `ldp-q-off`/`stp-q-off`.
         ((and (eq op 'add-i) (equal (nth 3 ins) 16) (fx< (nth 1 ins) 26)
               (xa-be-a64-pp-dead-after-p (nth 1 ins) r1 lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 48))
