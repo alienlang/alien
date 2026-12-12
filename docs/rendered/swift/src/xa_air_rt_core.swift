@@ -1175,11 +1175,11 @@ private func xaAirRtCoreIoErrPart4() -> Any? {
             ["val"],
             [
                 "let",
-                [["buf", "ptr", ["alloca", 24]], ["i", "i64", 24], ["v", "i64", "u"]],
+                [["buf_i", "i64", ["ptr->i64", ["alloca", 24]]], ["i", "i64", 24], ["v", "i64", "u"]],
                 [
                     "if",
                     ["==", "v", 0],
-                    ["progn", ["set!", "i", 23], ["store", "i8", "buf", 23, ["trunc", "i8", 48]]],
+                    ["progn", ["set!", "i", 23], ["store", "i8", ["i64->ptr", "buf_i"], 23, ["trunc", "i8", 48]]],
                     [
                         "while",
                         ["!=", "v", 0],
@@ -1187,7 +1187,7 @@ private func xaAirRtCoreIoErrPart4() -> Any? {
                             "let",
                             [["q", "i64", ["udiv", "v", 10]], ["r", "i64", ["urem", "v", 10]]],
                             ["set!", "i", ["-", "i", 1]],
-                            ["store", "i8", "buf", "i", ["trunc", "i8", ["+", 48, "r"]]],
+                            ["store", "i8", ["i64->ptr", "buf_i"], "i", ["trunc", "i8", ["+", 48, "r"]]],
                             ["set!", "v", "q"]
                         ]
                     ]
@@ -1195,7 +1195,12 @@ private func xaAirRtCoreIoErrPart4() -> Any? {
                 [
                     "let*",
                     [["n", "i64", ["-", 24, "i"]], ["s", "val", ["call", "rt_str_alloc", "n"]]],
-                    ["memcpy", ["i64->ptr", ["+", ["-", ["val->i64", "s"], 2], 16]], ["ptr+", "buf", "i"], "n"],
+                    [
+                        "memcpy",
+                        ["i64->ptr", ["+", ["-", ["val->i64", "s"], 2], 16]],
+                        ["i64->ptr", ["+", "buf_i", "i"]],
+                        "n"
+                    ],
                     ["ret", "s"]
                 ]
             ]

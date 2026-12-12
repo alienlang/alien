@@ -1418,7 +1418,7 @@ def xa_air_rt_core_io_err_part_4():
             [
                 sym("let"),
                 [
-                    [sym("buf"), sym("ptr"), [sym("alloca"), 24]],
+                    [sym("buf_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 24]]],
                     [sym("i"), sym("i64"), 24],
                     [sym("v"), sym("i64"), sym("u")]
                 ],
@@ -1428,7 +1428,7 @@ def xa_air_rt_core_io_err_part_4():
                     [
                         sym("progn"),
                         [sym("set!"), sym("i"), 23],
-                        [sym("store"), sym("i8"), sym("buf"), 23, [sym("trunc"), sym("i8"), 48]]
+                        [sym("store"), sym("i8"), [sym("i64->ptr"), sym("buf_i")], 23, [sym("trunc"), sym("i8"), 48]]
                     ],
                     [
                         sym("while"),
@@ -1440,7 +1440,13 @@ def xa_air_rt_core_io_err_part_4():
                                 [sym("r"), sym("i64"), [sym("urem"), sym("v"), 10]]
                             ],
                             [sym("set!"), sym("i"), [sym("-"), sym("i"), 1]],
-                            [sym("store"), sym("i8"), sym("buf"), sym("i"), [sym("trunc"), sym("i8"), [sym("+"), 48, sym("r")]]],
+                            [
+                                sym("store"),
+                                sym("i8"),
+                                [sym("i64->ptr"), sym("buf_i")],
+                                sym("i"),
+                                [sym("trunc"), sym("i8"), [sym("+"), 48, sym("r")]]
+                            ],
                             [sym("set!"), sym("v"), sym("q")]
                         ]
                     ]
@@ -1454,7 +1460,7 @@ def xa_air_rt_core_io_err_part_4():
                     [
                         sym("memcpy"),
                         [sym("i64->ptr"), [sym("+"), [sym("-"), [sym("val->i64"), sym("s")], 2], 16]],
-                        [sym("ptr+"), sym("buf"), sym("i")],
+                        [sym("i64->ptr"), [sym("+"), sym("buf_i"), sym("i")]],
                         sym("n")
                     ],
                     [sym("ret"), sym("s")]

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 263 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3837,95 +3837,6 @@ func xaAirOptLoopFoldIvSar(cblks any, fh any, iv any, fn any, fx any, rids any, 
 				return cblks
 			}
 		}
-	}
-}
-
-// Rewrite the cloned `l.eq`/`l.ne` loop guard `cn` in `gbn` to `l.uge`/`l.ult` (with IV `xn` on the left) once the
-// fast-clone dispatch proved `0 <= b0 < lim`, `lim + c > lim`, and `(lim - b0) & (c - 1) = 0` (exact landing):
-// bit-exact on every iteration and exposes `0 <=u iv <u lim` directly to AIR-L and MIR verifiers.
-// local
-func xaAirOptLoopEq2uInsts(insts any, i int64, n int64, cn any, xn any, eop any, nop any, acc any) any {
-	if (i >= n) {
-		return xaAirListToVec(reverse(acc))
-	} else {
-		ins := alVecRef(insts, i)
-		ds := xaAirInstDsts(ins)
-		d0 := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return xaAirVDstName(alHead(ds)) }; return nil }()
-		op := func() any { if alEqual(d0, cn) { return xaAirOptLicmOpstr(xaAirInstOp(ins)) }; return nil }()
-		as := func() any { if alEqual(op, eop) { return xaAirInstArgs(ins) }; return nil }()
-		nins := func() any {
-			if ((xaListLen(as) == 2) &&
-				alTruthy(xaAirOptLicmVarP(nth(0, as))) &&
-				alEqual(nth(1, nth(0, as)), xn)) {
-				return xaAirMkInst(ds, nop, as, xaAirInstFacts(ins), xaAirInstSrc(ins), nil)
-			} else if ((xaListLen(as) == 2) &&
-				alTruthy(xaAirOptLicmVarP(nth(1, as))) &&
-				alEqual(nth(1, nth(1, as)), xn)) {
-				return xaAirMkInst(ds, nop, []any{nth(1, as), nth(0, as)}, xaAirInstFacts(ins), xaAirInstSrc(ins), nil)
-			} else {
-				return ins
-			}
-		}()
-		return xaAirOptLoopEq2uInsts(insts, alWrap((i + 1)), n, cn, xn, eop, nop, alCons(nins, acc))
-	}
-}
-
-// local
-func xaAirOptLoopEq2uBlks(blks any, gbn any, cn any, xn any, eop any, nop any, acc any) any {
-	if (blks == nil) {
-		return reverse(acc)
-	} else {
-		b := alHead(blks)
-		b1 := func() any {
-			if alEqual(xaAirBlkName(b), gbn) {
-				is := xaAirBlkInsts(b)
-				return xaAirMkBlk(
-					xaAirBlkId(b),
-					xaAirBlkName(b),
-					xaAirBlkParams(b),
-					xaAirOptLoopEq2uInsts(is, 0, alLen(is), cn, xn, eop, nop, nil),
-					xaAirBlkTerm(b),
-					xaAirBlkAttrs(b),
-				)
-			} else {
-				return b
-			}
-		}()
-		return xaAirOptLoopEq2uBlks(alTail(blks), gbn, cn, xn, eop, nop, alCons(b1, acc))
-	}
-}
-
-// local
-func xaAirOptLoopEqToU(cblks any, lp any, iv any, dk any, fx any, blocks any, bmap any, vmap any) any {
-	gbn := func() any { if (alTruthy(alVecRef(iv, 15)) && (alVecRef(iv, 13) == nil) && (alVecRef(iv, 14) == 0)) { return alGet(bmap, xaAirBlkName(alVecRef(blocks, alVecRef(iv, 12)))) }; return nil }()
-	cv := func() any { if (gbn == nil) { return nil }; return alGet(vmap, alVecRef(iv, 10)) }()
-	cn := func() any { if alTruthy(xaAirOptLicmVarP(cv)) { return nth(1, cv) }; return nil }()
-	x := alVecRef(iv, 3)
-	xn := func() any {
-		if ((!(cn == nil)) && alTruthy(xaAirOptLicmVarP(x))) {
-			rx := alGet(vmap, nth(1, x))
-			if alTruthy(xaAirOptLicmVarP(rx)) {
-				return nth(1, rx)
-			} else {
-				return nth(1, x)
-			}
-		} else {
-			return nil
-		}
-	}()
-	if (xn == nil) {
-		return cblks
-	} else {
-		inv := alVecRef(iv, 11)
-		return xaAirOptLoopEq2uBlks(
-			cblks,
-			gbn,
-			cn,
-			xn,
-			func() any { if alTruthy(inv) { return "l.eq" }; return "l.ne" }(),
-			func() any { if alTruthy(inv) { return "l.uge" }; return "l.ult" }(),
-			nil,
-		)
 	}
 }
 

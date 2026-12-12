@@ -1652,7 +1652,7 @@ fn xa_air_rt_core_io_err_part_4() -> Val {
             vec![
                 sym("let"),
                 vec![
-                    vec![sym("buf"), sym("ptr"), vec![sym("alloca"), 24]],
+                    vec![sym("buf_i"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 24]]],
                     vec![sym("i"), sym("i64"), 24],
                     vec![sym("v"), sym("i64"), sym("u")]
                 ],
@@ -1662,7 +1662,13 @@ fn xa_air_rt_core_io_err_part_4() -> Val {
                     vec![
                         sym("progn"),
                         vec![sym("set!"), sym("i"), 23],
-                        vec![sym("store"), sym("i8"), sym("buf"), 23, vec![sym("trunc"), sym("i8"), 48]]
+                        vec![
+                            sym("store"),
+                            sym("i8"),
+                            vec![sym("i64->ptr"), sym("buf_i")],
+                            23,
+                            vec![sym("trunc"), sym("i8"), 48]
+                        ]
                     ],
                     vec![
                         sym("while"),
@@ -1677,7 +1683,7 @@ fn xa_air_rt_core_io_err_part_4() -> Val {
                             vec![
                                 sym("store"),
                                 sym("i8"),
-                                sym("buf"),
+                                vec![sym("i64->ptr"), sym("buf_i")],
                                 sym("i"),
                                 vec![sym("trunc"), sym("i8"), vec![sym("+"), 48, sym("r")]]
                             ],
@@ -1694,7 +1700,7 @@ fn xa_air_rt_core_io_err_part_4() -> Val {
                     vec![
                         sym("memcpy"),
                         vec![sym("i64->ptr"), vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("s")], 2], 16]],
-                        vec![sym("ptr+"), sym("buf"), sym("i")],
+                        vec![sym("i64->ptr"), vec![sym("+"), sym("buf_i"), sym("i")]],
                         sym("n")
                     ],
                     vec![sym("ret"), sym("s")]
