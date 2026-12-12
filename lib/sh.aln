@@ -1130,7 +1130,8 @@
 
   ;; Split env-pairs into validated unset flags (`-u KEY`) and assignments (`KEY=VAL`) for /usr/bin/env. Every pair is
   ;; validated in order, but only the last pair naming a variable is emitted: /usr/bin/env applies all -u flags before
-  ;; any assignment, so emitting both would let an earlier set override a later unset.
+  ;; any assignment, so emitting both would let an earlier set override a later unset. Strictly self-tail-recursive so
+  ;; large env lists stay O(1) stack without TCO, checking improper tails explicitly before recurring.
   (def- build-env-args ((pairs (? EnvPairs)) (i i64) (last-idx (map str i64)) (unsets ArgvList) (sets ArgvList)) -> EnvArgsBuilt
     (cond
       ((null pairs) (vec t (reverse unsets) (reverse sets) ""))
@@ -1146,20 +1147,17 @@
                 (vec nil nil nil (cat "exec-env: invalid environment variable name: " (str k))))
                ((and (not (null v)) (not (valid-str-p v)))
                 (vec nil nil nil (cat "exec-env: invalid value for " k)))
-               ((not (fx= (get-or last-idx k -1) i))
-                (build-env-next pairs (fx+ i 1) last-idx unsets sets))
-               ((null v)
-                (build-env-next pairs (fx+ i 1) last-idx (cons k (cons "-u" unsets)) sets))
                (t
-                (build-env-next pairs (fx+ i 1) last-idx unsets (cons (cat k "=" v) sets))))))))))
-
-  ;; Step to the next entry once the current one validated, reporting a non-nil improper tail exactly as the
-  ;; untyped scan did (the typed parameter would otherwise reject that tail with a bare runtime type error).
-  (def- build-env-next ((pairs EnvPairs) (i i64) (last-idx (map str i64)) (unsets ArgvList) (sets ArgvList)) -> EnvArgsBuilt
-    (let ((rest (cdr pairs)))
-      (if (and (not (null rest)) (not (pairp rest)))
-        (vec nil nil nil "exec-env: env-pairs must be a proper list")
-        (build-env-args rest i last-idx unsets sets))))
+                (let ((rest (cdr pairs)))
+                  (cond
+                    ((and (not (null rest)) (not (pairp rest)))
+                     (vec nil nil nil "exec-env: env-pairs must be a proper list"))
+                    ((not (fx= (get-or last-idx k -1) i))
+                     (build-env-args rest (fx+ i 1) last-idx unsets sets))
+                    ((null v)
+                     (build-env-args rest (fx+ i 1) last-idx (cons k (cons "-u" unsets)) sets))
+                    (t
+                     (build-env-args rest (fx+ i 1) last-idx unsets (cons (cat k "=" v) sets)))))))))))))
 
   ;; Validates env-pairs and builds the /usr/bin/env arguments, applying the pairs in order (the last one per name wins).
   (def- env-args ((pairs (? EnvPairs))) -> EnvArgsBuilt

@@ -199,7 +199,7 @@
   (def (csrf-middleware !e) ((cfg CsrfCfg) (session-fn (fn (wt/WebReq) (? str) !pure))) -> (mw/PureMiddleware !e) !e
     (let* ((exp-orig (csrfcfg-expected-origin cfg))
            (cname (csrfcfg-cookie-name cfg))
-           (hname (csrfcfg-header-name cfg))
+           (hname (wt/ascii-lower (csrfcfg-header-name cfg)))
            (hnlen (len hname))
            (bad-orig (or (fx= (len exp-orig) 0) (equal exp-orig "null"))))
       (lambda ((next (mw/WebHandler !e))) -> (mw/WebHandler !e)
