@@ -296,53 +296,71 @@
     (let ((m (limits-max-objects lim)))
       (cond ((fx< m 4096) 4096) ((fx> m 262144) 262144) (t m))))
 
-  ;; Packs parser offset q (< 2^30) and remaining element budget rem into one 61-bit fixnum.
-  (def- pack-qr ((q i64) (rem i64)) -> i64 (fxor (fxshl rem 30) q))
+  ;; Explicit heap frame for O(1)-stack container parsing under Wasm32 --wasm-no-tail-call.
+  (data ParseFrame
+    (PFArr (acc (list Obj)))
+    (PFDictKey (acc (list (pair str Obj))))
+    (PFDictVal (key str) (acc (list (pair str Obj)))))
 
-  ;; Array elements until ']', spending one unit of budget rem per element across nested containers.
-  (def- arr-loop ((s str) (i i64) (n i64) (depth i64) (lim Limits) (rem i64) (acc (list Obj))) -> (values Obj i64)
-    (let ((p (skip-ws s i n)))
-      (cond
-        ((fx>= p n) (values (PErr "pdf: unterminated array") (pack-qr n rem)))
-        ((fx= (byte s p) 93) (values (PArr (apply vec (reverse acc))) (pack-qr (fx+ p 1) rem)))
-        ((fx<= rem 0) (values (PErr "pdf: container exceeds element limit") (pack-qr p 0)))
-        (t (bind ((o Obj) (qr i64)) (parse-val s p n depth lim (fx- rem 1))
-             (match o
-               ((PErr _) (values o qr))
-               ((POp w) (values (PErr (cat "pdf: unexpected keyword in array: " (clip w))) qr))
-               (_ (arr-loop s (fxand qr 1073741823) n depth lim (fxshr qr 30) (cons o acc)))))))))
-
-  ;; Dictionary entries until '>>'; keys must be names, spending one unit of budget rem per entry.
-  (def- dict-loop ((s str) (i i64) (n i64) (depth i64) (lim Limits) (rem i64) (acc (list (pair str Obj)))) -> (values Obj i64)
-    (let ((p (skip-ws s i n)))
-      (cond
-        ((fx>= p n) (values (PErr "pdf: unterminated dictionary") (pack-qr n rem)))
-        ((and (fx= (byte s p) 62) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 62)) (values (PDict (reverse acc)) (pack-qr (fx+ p 2) rem)))
-        ((not (fx= (byte s p) 47)) (values (PErr "pdf: dictionary key is not a name") (pack-qr p rem)))
-        ((fx<= rem 0) (values (PErr "pdf: container exceeds element limit") (pack-qr p 0)))
-        (t (bind ((k Obj) (q i64)) (parse-name-at s (fx+ p 1) n)
-             (bind ((v Obj) (qr i64)) (parse-val s q n depth lim (fx- rem 1))
-               (if (bad-member? v) (values (if (err? v) v (PErr "pdf: invalid dictionary value")) qr)
-                 (dict-loop s (fxand qr 1073741823) n depth lim (fxshr qr 30) (cons (cons (obj-name k) v) acc)))))))))
-
-  ;; Parses one object at i within nesting depth and remaining container element budget rem (returns packed offset|rem).
-  (def- parse-val ((s str) (i i64) (n i64) (depth i64) (lim Limits) (rem i64)) -> (values Obj i64)
-    (let ((p (skip-ws s i n)))
-      (if (fx>= p n) (values (PErr "pdf: unexpected end of data") (pack-qr n rem))
-        (case (byte s p)
-          ((47) (bind ((o Obj) (q i64)) (parse-name-at s (fx+ p 1) n) (values o (pack-qr q rem))))
-          ((40) (bind ((o Obj) (q i64)) (parse-literal-at s (fx+ p 1) n) (values o (pack-qr q rem))))
-          ((60) (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 60))
-                  (if (fx>= depth (limits-max-depth lim)) (values (PErr "pdf: nesting too deep") (pack-qr p rem))
-                    (dict-loop s (fx+ p 2) n (fx+ depth 1) lim rem nil))
-                  (bind ((o Obj) (q i64)) (parse-hex-at s (fx+ p 1) n) (values o (pack-qr q rem)))))
-          ((91) (if (fx>= depth (limits-max-depth lim)) (values (PErr "pdf: nesting too deep") (pack-qr p rem))
-                  (arr-loop s (fx+ p 1) n (fx+ depth 1) lim rem nil)))
-          ((41 62 93 123 125) (values (PErr "pdf: unexpected delimiter") (pack-qr p rem)))
-          (else (bind ((o Obj) (q i64)) (parse-atom s p n) (values o (pack-qr q rem))))))))
+  ;; Unified self-tail-recursive container parser (phase: 0=read value, 1=deliver val, 2=step top container).
+  (def- parse-val-loop ((s str) (i i64) (n i64) (depth i64) (max-d i64) (rem i64)
+                        (st (list ParseFrame)) (phase i64) (val Obj)) -> (values Obj i64)
+    (cond
+      ((fx= phase 0)
+       (let ((p (skip-ws s i n)))
+         (if (fx>= p n) (values (PErr "pdf: unexpected end of data") n)
+           (case (byte s p)
+             ((47) (bind ((o Obj) (q i64)) (parse-name-at s (fx+ p 1) n)
+                     (parse-val-loop s q n depth max-d rem st 1 o)))
+             ((40) (bind ((o Obj) (q i64)) (parse-literal-at s (fx+ p 1) n)
+                     (parse-val-loop s q n depth max-d rem st 1 o)))
+             ((60) (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 60))
+                     (if (fx>= depth max-d) (values (PErr "pdf: nesting too deep") p)
+                       (parse-val-loop s (fx+ p 2) n (fx+ depth 1) max-d rem (cons (PFDictKey nil) st) 2 val))
+                     (bind ((o Obj) (q i64)) (parse-hex-at s (fx+ p 1) n)
+                       (parse-val-loop s q n depth max-d rem st 1 o))))
+             ((91) (if (fx>= depth max-d) (values (PErr "pdf: nesting too deep") p)
+                     (parse-val-loop s (fx+ p 1) n (fx+ depth 1) max-d rem (cons (PFArr nil) st) 2 val)))
+             ((41 62 93 123 125) (values (PErr "pdf: unexpected delimiter") p))
+             (else (bind ((o Obj) (q i64)) (parse-atom s p n)
+                     (parse-val-loop s q n depth max-d rem st 1 o)))))))
+      ((fx= phase 1)
+       (if (null st)
+         (values val i)
+         (match (car st)
+           ((PFArr acc)
+            (match val
+              ((PErr _) (values val i))
+              ((POp w) (values (PErr (cat "pdf: unexpected keyword in array: " (clip w))) i))
+              (_ (parse-val-loop s i n depth max-d rem (cons (PFArr (cons val acc)) (cdr st)) 2 val))))
+           ((PFDictVal key acc)
+            (if (bad-member? val)
+              (values (if (err? val) val (PErr "pdf: invalid dictionary value")) i)
+              (parse-val-loop s i n depth max-d rem (cons (PFDictKey (cons (cons key val) acc)) (cdr st)) 2 val)))
+           ((PFDictKey _) (values (PErr "pdf: internal parser state") i)))))
+      (t
+       (let ((p (skip-ws s i n)))
+         (match (car st)
+           ((PFArr acc)
+            (cond
+              ((fx>= p n) (values (PErr "pdf: unterminated array") n))
+              ((fx= (byte s p) 93)
+               (parse-val-loop s (fx+ p 1) n (fx- depth 1) max-d rem (cdr st) 1 (PArr (apply vec (reverse acc)))))
+              ((fx<= rem 0) (values (PErr "pdf: container exceeds element limit") p))
+              (t (parse-val-loop s p n depth max-d (fx- rem 1) st 0 val))))
+           ((PFDictKey acc)
+            (cond
+              ((fx>= p n) (values (PErr "pdf: unterminated dictionary") n))
+              ((and (fx= (byte s p) 62) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 62))
+               (parse-val-loop s (fx+ p 2) n (fx- depth 1) max-d rem (cdr st) 1 (PDict (reverse acc))))
+              ((not (fx= (byte s p) 47)) (values (PErr "pdf: dictionary key is not a name") p))
+              ((fx<= rem 0) (values (PErr "pdf: container exceeds element limit") p))
+              (t (bind ((k Obj) (q i64)) (parse-name-at s (fx+ p 1) n)
+                   (parse-val-loop s q n depth max-d (fx- rem 1) (cons (PFDictVal (obj-name k) acc) (cdr st)) 0 val)))))
+           ((PFDictVal _ _) (values (PErr "pdf: internal parser state") p)))))))
 
   ;; Parses one object at i: nested containers are bounded by depth and element caps. Returns PErr on malformed input.
-  ;; Scalars take the direct path; only containers pay for the packed element budget.
+  ;; Scalars take the direct path; containers use O(1)-stack explicit frames.
   (def parse-value ((s str) (i i64) (n i64) (depth i64) (lim Limits)) -> (values Obj i64)
     (parse-value-mode s i n depth lim t))
 
@@ -358,9 +376,9 @@
           ((47) (parse-name-at s (fx+ p 1) n))
           ((40) (parse-literal-at s (fx+ p 1) n))
           ((60) (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 60))
-                  (bind ((o Obj) (qr i64)) (parse-val s p n depth lim (elem-cap lim)) (values o (fxand qr 1073741823)))
+                  (parse-val-loop s p n depth (limits-max-depth lim) (elem-cap lim) nil 0 (PNull))
                   (parse-hex-at s (fx+ p 1) n)))
-          ((91) (bind ((o Obj) (qr i64)) (parse-val s p n depth lim (elem-cap lim)) (values o (fxand qr 1073741823))))
+          ((91) (parse-val-loop s p n depth (limits-max-depth lim) (elem-cap lim) nil 0 (PNull)))
           ((41 62 93 123 125) (values (PErr "pdf: unexpected delimiter") p))
           (else (parse-atom-mode s p n allow-ref))))))
 
@@ -554,36 +572,50 @@
     (if (fx>= i (len s)) sb
       (hex-into (strbuf-push-byte! (strbuf-push-byte! sb (hex-digit (fxshr (byte s i) 4))) (hex-digit (fxand (byte s i) 15))) s (fx+ i 1))))
 
-  ;; Serializes array elements separated by single spaces.
-  (def- arr-into ((sb !strbuf) (xs (vec Obj)) (i i64)) -> !strbuf
-    (if (fx>= i (len xs)) sb
-      (arr-into (serialize-into (if (fx> i 0) (strbuf-push-byte! sb 32) sb) (at xs i)) xs (fx+ i 1))))
+  ;; Explicit heap worklist item for O(1)-stack serialization under Wasm32 --wasm-no-tail-call.
+  (data SerItem
+    (SObj (o Obj))
+    (SArr (xs (vec Obj)) (i i64))
+    (SDict (kv (list (pair str Obj))))
+    (SLit (s str)))
 
-  ;; Serializes dictionary entries as "/Key value" pairs.
-  (def- dict-into ((sb !strbuf) (kv (list (pair str Obj)))) -> !strbuf
-    (if (null kv) sb
-      (dict-into (serialize-into (strbuf-push-byte! (name-into (strbuf-push-byte! (strbuf-push-byte! sb 32) 47) (car (car kv)) 0) 32)
-                                 (cdr (car kv)))
-                 (cdr kv))))
+  ;; Self-tail-recursive serializer over an explicit worklist stack (O(1) Wasm32 stack at any nesting depth).
+  (def- ser-loop ((sb !strbuf) (st (list SerItem))) -> !strbuf
+    (if (null st) sb
+      (let ((rest (cdr st)))
+        (match (car st)
+          ((SLit s) (ser-loop (strbuf-push-str! sb s) rest))
+          ((SArr xs i)
+           (if (fx>= i (len xs))
+             (ser-loop (strbuf-push-byte! sb 93) rest)
+             (ser-loop (if (fx> i 0) (strbuf-push-byte! sb 32) sb)
+                       (cons (SObj (at xs i)) (cons (SArr xs (fx+ i 1)) rest)))))
+          ((SDict kv)
+           (if (null kv)
+             (ser-loop (strbuf-push-str! sb " >>") rest)
+             (let (((sb1 !strbuf) (strbuf-push-byte! (name-into (strbuf-push-byte! (strbuf-push-byte! sb 32) 47) (car (car kv)) 0) 32)))
+               (ser-loop sb1 (cons (SObj (cdr (car kv))) (cons (SDict (cdr kv)) rest))))))
+          ((SObj o)
+           (match o
+             ((PNull) (ser-loop (strbuf-push-str! sb "null") rest))
+             ((PBool v) (ser-loop (strbuf-push-str! sb (if v "true" "false")) rest))
+             ((PInt v) (ser-loop (strbuf-push-i64! sb v) rest))
+             ((PReal v) (ser-loop (fmt-real-into! sb v) rest))
+             ((PName v) (ser-loop (name-into (strbuf-push-byte! sb 47) v 0) rest))
+             ((PStr v) (ser-loop (strbuf-push-byte! (lit-into (strbuf-push-byte! sb 40) v 0) 41) rest))
+             ((PArr xs) (ser-loop (strbuf-push-byte! sb 91) (cons (SArr xs 0) rest)))
+             ((PDict kv) (ser-loop (strbuf-push-str! sb "<<") (cons (SDict kv) rest)))
+             ((PRef num gen) (ser-loop (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! sb num) 32) gen) " R") rest))
+             ((PStream kv raw)
+              (ser-loop sb (cons (SObj (PDict (kv-put kv "Length" (PInt (len raw)))))
+                                 (cons (SLit "\nstream\n") (cons (SLit raw) (cons (SLit "\nendstream") rest))))))
+             ((POp v) (ser-loop (strbuf-push-str! sb v) rest))
+             ((PErr _) (ser-loop (strbuf-push-str! sb "null") rest))))))))
 
-  ;; Appends the serialized form of an object. Streams write their dictionary with /Length set to the raw byte
-  ;; count, then the data framed by "stream\n" and "\nendstream".
+  ;; Appends the serialized form of an object in O(1) call stack. Streams write their dictionary with /Length set to
+  ;; the raw byte count, then the data framed by "stream\n" and "\nendstream".
   (def serialize-into ((sb !strbuf) (o Obj)) -> !strbuf
-    (match o
-      ((PNull) (strbuf-push-str! sb "null"))
-      ((PBool v) (strbuf-push-str! sb (if v "true" "false")))
-      ((PInt v) (strbuf-push-i64! sb v))
-      ((PReal v) (fmt-real-into! sb v))
-      ((PName v) (name-into (strbuf-push-byte! sb 47) v 0))
-      ((PStr v) (strbuf-push-byte! (lit-into (strbuf-push-byte! sb 40) v 0) 41))
-      ((PArr xs) (strbuf-push-byte! (arr-into (strbuf-push-byte! sb 91) xs 0) 93))
-      ((PDict kv) (strbuf-push-str! (dict-into (strbuf-push-str! sb "<<") kv) " >>"))
-      ((PRef num gen) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! sb num) 32) gen) " R"))
-      ((PStream kv raw)
-       (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (serialize-into sb (PDict (kv-put kv "Length" (PInt (len raw))))) "\nstream\n") raw)
-                         "\nendstream"))
-      ((POp v) (strbuf-push-str! sb v))
-      ((PErr _) (strbuf-push-str! sb "null"))))
+    (ser-loop sb (list (SObj o))))
 
   ;; The serialized form of an object.
   (def serialize ((o Obj)) -> str (strbuf-to-str (serialize-into (strbuf-new 64) o)))

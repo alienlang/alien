@@ -489,9 +489,91 @@
       ((XCData body) (if (xmlopts-cdata o) (values (cons node (flush-text pending rev)) nil) (values rev (add-text body pending))))
       (_ (values (cons node (flush-text pending rev)) nil))))
 
-  ;; Consume mixed content with one decreasing node budget shared by the whole document.
-  (def- read-children ((s str) (i i64) (n i64) (o XmlOpts) (depth i64) (left i64) (name str)
-    (attrs (list XmlAttr)) (rev (list XmlNode)) (pending (list str))) -> (values (? XmlNode) str i64 i64)
+  ;; Explicit heap frame for O(1)-stack element parsing under Wasm32 --wasm-no-tail-call.
+  (struct ElemFrame (name str) (attrs (list XmlAttr)) (rev (list XmlNode)) (pending (list str)))
+
+  ;; Returns t when key already appears in the small attribute list rev.
+  (def- attr-in-list? ((rev (list XmlAttr)) (key str)) -> bool
+    (cond
+      ((null rev) nil)
+      ((equal (xmlattr-name (car rev)) key) t)
+      (t (attr-in-list? (cdr rev) key))))
+
+  ;; Builds a duplicate-check map from rev when an element exceeds 8 attributes.
+  (def- attrs-to-map ((rev (list XmlAttr)) (acc (map str bool))) -> (map str bool)
+    (if (null rev) acc (attrs-to-map (cdr rev) (put acc (xmlattr-name (car rev)) t))))
+
+  ;; Accumulate up to 8 ordered unique attributes without allocating a HAMT map; promotes to read-attrs-map beyond 8.
+  (def- read-attrs-small ((s str) (i i64) (n i64) (left i64) (remaining i64) (cnt i64) (rev (list XmlAttr)))
+    -> (values bool (list XmlAttr) str i64 i64)
+    (let* ((j (skip-s s i n))
+           (b (if (fx< j n) (byte s j) -1)))
+      (cond
+        ((or (fx= b 62) (fx= b 47)) (values t (reverse rev) "" j left))
+        ((fx= i j) (values nil nil "xml: expected whitespace before attribute" 0 0))
+        ((fx= remaining 0) (values nil nil "xml: element exceeds max-attrs" 0 0))
+        ((fx= left 0) (values nil nil "xml: input exceeds max-nodes" 0 0))
+        (t
+         (let ((k (name-end s j n)))
+           (if (fx= j k) (values nil nil "xml: invalid attribute name" 0 0)
+             (let ((key (sub s j k)))
+               (if (attr-in-list? rev key) (values nil nil "xml: duplicate attribute" 0 0)
+                 (bind (ok value end) (read-attr-value s k n)
+                   (if (not ok) (values nil nil value 0 0)
+                     (let ((rev1 (cons (make-xmlattr key value) rev))
+                           (cnt1 (fx+ cnt 1)))
+                       (if (fx< cnt1 8)
+                         (read-attrs-small s (fx+ end 1) n (fx- left 1) (fx- remaining 1) cnt1 rev1)
+                         (read-attrs-map s (fx+ end 1) n (fx- left 1) (fx- remaining 1)
+                           (attrs-to-map rev1 (make-map)) rev1)))))))))))))
+
+  ;; Accumulate > 8 ordered unique attributes backed by a HAMT map for O(1) duplicate checks.
+  (def- read-attrs-map ((s str) (i i64) (n i64) (left i64) (remaining i64) (seen (map str bool)) (rev (list XmlAttr)))
+    -> (values bool (list XmlAttr) str i64 i64)
+    (let* ((j (skip-s s i n))
+           (b (if (fx< j n) (byte s j) -1)))
+      (cond
+        ((or (fx= b 62) (fx= b 47)) (values t (reverse rev) "" j left))
+        ((fx= i j) (values nil nil "xml: expected whitespace before attribute" 0 0))
+        ((fx= remaining 0) (values nil nil "xml: element exceeds max-attrs" 0 0))
+        ((fx= left 0) (values nil nil "xml: input exceeds max-nodes" 0 0))
+        (t
+         (let ((k (name-end s j n)))
+           (if (fx= j k) (values nil nil "xml: invalid attribute name" 0 0)
+             (let ((key (sub s j k)))
+               (if (has seen key) (values nil nil "xml: duplicate attribute" 0 0)
+                 (bind (ok value end) (read-attr-value s k n)
+                   (if (not ok) (values nil nil value 0 0)
+                     (read-attrs-map s (fx+ end 1) n (fx- left 1) (fx- remaining 1)
+                       (put seen key t) (cons (make-xmlattr key value) rev))))))))))))
+
+  ;; Parses an opening start-tag `<name attrs>` or `<name attrs/>` in O(1) stack.
+  ;; Returns (values kind msg-or-name attrs next-pos left) with kind: 0=err, 1=self-closing, 2=open.
+  (def- open-elem-tag ((s str) (i i64) (n i64) (o XmlOpts) (depth i64) (left i64))
+    -> (values i64 str (list XmlAttr) i64 i64)
+    (if (fx> depth (xmlopts-depth o))
+      (values 0 "xml: input exceeds max-depth" nil 0 0)
+      (let* ((start (fx+ i 1)) (end (name-end s start n)))
+        (if (fx= start end)
+          (values 0 "xml: invalid element name" nil 0 0)
+          (let ((name (sub s start end)))
+            (bind (aok attrs aerr j left1)
+              (if (and (fx< end n) (ws? (byte s end)))
+                (read-attrs-small s end n left (xmlopts-attrs o) 0 nil)
+                (values t nil "" end left))
+              (if (not aok)
+                (values 0 aerr nil 0 0)
+                (let ((b (if (fx< j n) (byte s j) -1)))
+                  (cond
+                    ((fx= b 62) (values 2 name attrs (fx+ j 1) left1))
+                    ((and (fx= b 47) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 62))
+                     (values 1 name attrs (fx+ j 2) left1))
+                    (t (values 0 "xml: malformed start tag" nil 0 0)))))))))))
+
+  ;; Self-tail-recursive mixed-content parser using an explicit ElemFrame stack (O(1) Wasm32 stack at any depth).
+  (def- parse-elem-loop ((s str) (i i64) (n i64) (o XmlOpts) (depth i64) (left i64) (name str)
+    (attrs (list XmlAttr)) (rev (list XmlNode)) (pending (list str)) (st (list ElemFrame)))
+    -> (values (? XmlNode) str i64 i64)
     (if (fx>= i n)
       (values nil "xml: missing closing tag" 0 0)
       (let ((b (byte s i)))
@@ -506,13 +588,24 @@
                        (fx= (byte s next) 60) (fx= (byte s (fx+ next 1)) 47))
                   (let ((end (close-end s (fx+ next 2) n name)))
                     (if (fx< end 0) (values nil "xml: mismatched or malformed closing tag" 0 0)
-                      (values (XElem name attrs (if (fx= (len body) 0) nil (list (XText body)))) "" end (fx- left 1)))))
+                      (let ((el (XElem name attrs (if (fx= (len body) 0) nil (list (XText body)))))
+                            (l1 (fx- left 1)))
+                        (if (null st)
+                          (values el "" end l1)
+                          (let ((fr (car st)))
+                            (parse-elem-loop s end n o (fx- depth 1) l1 (elemframe-name fr) (elemframe-attrs fr)
+                              (cons el (elemframe-rev fr)) (elemframe-pending fr) (cdr st))))))))
                  (t
-                  (read-children s next n o depth (fx- left 1) name attrs rev (add-text body pending)))))))
+                  (parse-elem-loop s next n o depth (fx- left 1) name attrs rev (add-text body pending) st))))))
           ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
            (let ((end (close-end s (fx+ i 2) n name)))
              (if (fx< end 0) (values nil "xml: mismatched or malformed closing tag" 0 0)
-               (values (XElem name attrs (reverse (flush-text pending rev))) "" end left))))
+               (let ((el (XElem name attrs (reverse (flush-text pending rev)))))
+                 (if (null st)
+                   (values el "" end left)
+                   (let ((fr (car st)))
+                     (parse-elem-loop s end n o (fx- depth 1) left (elemframe-name fr) (elemframe-attrs fr)
+                       (cons el (elemframe-rev fr)) (elemframe-pending fr) (cdr st))))))))
           ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 33)
                 (not (or (string-eq-at s i "<!--") (string-eq-at s i "<![CDATA["))))
            (values nil (declaration-error s i) 0 0))
@@ -525,91 +618,30 @@
                 (bind (nd msg nx rem) (read-pi s i n rest)
                   (if (null nd) (values nil msg 0 0)
                     (bind (rev1 pend1) (apply-child o rev pending nd)
-                      (read-children s nx n o depth rem name attrs rev1 pend1)))))
+                      (parse-elem-loop s nx n o depth rem name attrs rev1 pend1 st)))))
                ((fx= next 33)
                 (bind (nd msg nx rem) (if (string-eq-at s i "<!--") (read-comment s i rest) (read-cdata s i rest))
                   (if (null nd) (values nil msg 0 0)
                     (bind (rev1 pend1) (apply-child o rev pending nd)
-                      (read-children s nx n o depth rem name attrs rev1 pend1)))))
+                      (parse-elem-loop s nx n o depth rem name attrs rev1 pend1 st)))))
                (t
-                (bind (nd msg end remaining) (read-element s i n o (fx+ depth 1) rest)
-                  (if (null nd) (values nil msg 0 0)
-                    (read-children s end n o depth remaining name attrs (cons nd (flush-text pending rev)) nil)))))))))))
+                (bind (kind cn ca nx rem) (open-elem-tag s i n o (fx+ depth 1) rest)
+                  (cond
+                    ((fx= kind 0) (values nil cn 0 0))
+                    ((fx= kind 1)
+                     (parse-elem-loop s nx n o depth rem name attrs
+                       (cons (XElem cn ca nil) (flush-text pending rev)) nil st))
+                    (t
+                     (parse-elem-loop s nx n o (fx+ depth 1) rem cn ca nil nil
+                       (cons (make-elemframe name attrs (flush-text pending rev) nil) st)))))))))))))
 
-  ;; Finish a checked opening name/attribute sequence at > or />, without building an empty stack frame.
-  (def- start-tail ((s str) (i i64) (n i64) (o XmlOpts) (depth i64) (left i64) (name str)
-    (attrs (list XmlAttr))) -> (values (? XmlNode) str i64 i64)
-    (let ((b (if (fx< i n) (byte s i) -1)))
-      (cond
-        ((fx= b 62) (read-children s (fx+ i 1) n o depth left name attrs nil nil))
-        ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 62))
-         (values (XElem name attrs nil) "" (fx+ i 2) left))
-        (t (values nil "xml: malformed start tag" 0 0)))))
-
-  ;; Returns t when key already appears in the small attribute list rev.
-  (def- attr-in-list? ((rev (list XmlAttr)) (key str)) -> bool
-    (cond
-      ((null rev) nil)
-      ((equal (xmlattr-name (car rev)) key) t)
-      (t (attr-in-list? (cdr rev) key))))
-
-  ;; Builds a duplicate-check map from rev when an element exceeds 8 attributes.
-  (def- attrs-to-map ((rev (list XmlAttr)) (acc (map str bool))) -> (map str bool)
-    (if (null rev) acc (attrs-to-map (cdr rev) (put acc (xmlattr-name (car rev)) t))))
-
-  ;; Accumulate up to 8 ordered unique attributes without allocating a HAMT map; promotes to read-attrs-map beyond 8.
-  (def- read-attrs-small ((s str) (i i64) (n i64) (o XmlOpts) (depth i64) (left i64) (name str)
-    (remaining i64) (cnt i64) (rev (list XmlAttr))) -> (values (? XmlNode) str i64 i64)
-    (let* ((j (skip-s s i n))
-           (b (if (fx< j n) (byte s j) -1)))
-      (cond
-        ((or (fx= b 62) (fx= b 47)) (start-tail s j n o depth left name (reverse rev)))
-        ((fx= i j) (values nil "xml: expected whitespace before attribute" 0 0))
-        ((fx= remaining 0) (values nil "xml: element exceeds max-attrs" 0 0))
-        ((fx= left 0) (values nil "xml: input exceeds max-nodes" 0 0))
-        (t
-         (let ((k (name-end s j n)))
-           (if (fx= j k) (values nil "xml: invalid attribute name" 0 0)
-             (let ((key (sub s j k)))
-               (if (attr-in-list? rev key) (values nil "xml: duplicate attribute" 0 0)
-                 (bind (ok value end) (read-attr-value s k n)
-                   (if (not ok) (values nil value 0 0)
-                     (let ((rev1 (cons (make-xmlattr key value) rev))
-                           (cnt1 (fx+ cnt 1)))
-                       (if (fx< cnt1 8)
-                         (read-attrs-small s (fx+ end 1) n o depth (fx- left 1) name (fx- remaining 1) cnt1 rev1)
-                         (read-attrs-map s (fx+ end 1) n o depth (fx- left 1) name (fx- remaining 1)
-                           (attrs-to-map rev1 (make-map)) rev1)))))))))))))
-
-  ;; Accumulate > 8 ordered unique attributes backed by a HAMT map for O(1) duplicate checks.
-  (def- read-attrs-map ((s str) (i i64) (n i64) (o XmlOpts) (depth i64) (left i64) (name str)
-    (remaining i64) (seen (map str bool)) (rev (list XmlAttr))) -> (values (? XmlNode) str i64 i64)
-    (let* ((j (skip-s s i n))
-           (b (if (fx< j n) (byte s j) -1)))
-      (cond
-        ((or (fx= b 62) (fx= b 47)) (start-tail s j n o depth left name (reverse rev)))
-        ((fx= i j) (values nil "xml: expected whitespace before attribute" 0 0))
-        ((fx= remaining 0) (values nil "xml: element exceeds max-attrs" 0 0))
-        ((fx= left 0) (values nil "xml: input exceeds max-nodes" 0 0))
-        (t
-         (let ((k (name-end s j n)))
-           (if (fx= j k) (values nil "xml: invalid attribute name" 0 0)
-             (let ((key (sub s j k)))
-               (if (has seen key) (values nil "xml: duplicate attribute" 0 0)
-                 (bind (ok value end) (read-attr-value s k n)
-                   (if (not ok) (values nil value 0 0)
-                     (read-attrs-map s (fx+ end 1) n o depth (fx- left 1) name (fx- remaining 1)
-                       (put seen key t) (cons (make-xmlattr key value) rev))))))))))))
-
-  ;; Enforce nesting before descending. The no-attribute path does not allocate a lookup table.
+  ;; Enforce nesting before descending. Self-closing roots return directly; open roots enter O(1)-stack loop.
   (def- read-element ((s str) (i i64) (n i64) (o XmlOpts) (depth i64) (left i64)) -> (values (? XmlNode) str i64 i64)
-    (if (fx> depth (xmlopts-depth o)) (values nil "xml: input exceeds max-depth" 0 0)
-      (let* ((start (fx+ i 1)) (end (name-end s start n)))
-        (if (fx= start end) (values nil "xml: invalid element name" 0 0)
-          (let ((name (sub s start end)))
-            (if (and (fx< end n) (ws? (byte s end)))
-              (read-attrs-small s end n o depth left name (xmlopts-attrs o) 0 nil)
-              (start-tail s end n o depth left name nil)))))))
+    (bind (kind name attrs nx rem) (open-elem-tag s i n o depth left)
+      (cond
+        ((fx= kind 0) (values nil name 0 0))
+        ((fx= kind 1) (values (XElem name attrs nil) "" nx rem))
+        (t (parse-elem-loop s nx n o depth rem name attrs nil nil nil)))))
 
   ;; Parse the prolog or epilog's whitespace, comments and PIs, enforcing the shared budget.
   (def- read-misc ((s str) (i i64) (n i64) (o XmlOpts) (left i64) (rev (list XmlNode)))
@@ -693,26 +725,33 @@
       ((equal name (xmlattr-name (car attrs))) (res/Some (xmlattr-value (car attrs))))
       (t (attr-value (cdr attrs) name))))
 
-  ;; Counts total character-data bytes across descendant text/CDATA nodes without scanning bytes.
-  (def- text-len-nodes ((nodes (list XmlNode)) (acc i64)) -> i64
-    (if (null nodes) acc
-      (text-len-nodes (cdr nodes)
+  ;; Counts total character-data bytes across descendant text/CDATA nodes in O(1) call stack.
+  (def- text-len-nodes ((nodes (list XmlNode)) (rest (list (list XmlNode))) (acc i64)) -> i64
+    (if (null nodes)
+      (if (null rest) acc (text-len-nodes (car rest) (cdr rest) acc))
+      (let ((tail (cdr nodes)))
         (match (car nodes)
-          ((XElem _ _ children) (text-len-nodes children acc))
-          ((XText body) (fx+ acc (len body)))
-          ((XCData body) (fx+ acc (len body)))
-          (_ acc)))))
+          ((XElem _ _ children)
+           (if (null children)
+             (text-len-nodes tail rest acc)
+             (text-len-nodes children (if (null tail) rest (cons tail rest)) acc)))
+          ((XText body) (text-len-nodes tail rest (fx+ acc (len body))))
+          ((XCData body) (text-len-nodes tail rest (fx+ acc (len body))))
+          (_ (text-len-nodes tail rest acc))))))
 
-  ;; Appends descendant character data directly onto one pre-sized affine strbuf in document order.
-  (def- text-push-nodes! ((nodes (list XmlNode)) (out !strbuf)) -> !strbuf
-    (if (null nodes) out
-      (let (((out1 !strbuf)
-             (match (car nodes)
-               ((XElem _ _ children) (text-push-nodes! children out))
-               ((XText body) (strbuf-push-str! out body))
-               ((XCData body) (strbuf-push-str! out body))
-               (_ out))))
-        (text-push-nodes! (cdr nodes) out1))))
+  ;; Appends descendant character data directly onto one pre-sized affine strbuf in O(1) call stack.
+  (def- text-push-nodes! ((nodes (list XmlNode)) (rest (list (list XmlNode))) (out !strbuf)) -> !strbuf
+    (if (null nodes)
+      (if (null rest) out (text-push-nodes! (car rest) (cdr rest) out))
+      (let ((tail (cdr nodes)))
+        (match (car nodes)
+          ((XElem _ _ children)
+           (if (null children)
+             (text-push-nodes! tail rest out)
+             (text-push-nodes! children (if (null tail) rest (cons tail rest)) out)))
+          ((XText body) (text-push-nodes! tail rest (strbuf-push-str! out body)))
+          ((XCData body) (text-push-nodes! tail rest (strbuf-push-str! out body)))
+          (_ (text-push-nodes! tail rest out))))))
 
   ;; Concatenate descendant text and CDATA directly into one exact-sized affine strbuf (zero copy for single leaf).
   (def xml-text ((node XmlNode)) -> str
@@ -726,39 +765,47 @@
           (match (car children)
             ((XText body) body)
             ((XCData body) body)
-            (_ (let ((n (text-len-nodes children 0)))
-                 (if (fx= n 0) "" (strbuf-to-str (text-push-nodes! children (strbuf-new n))))))))
-         (t (let ((n (text-len-nodes children 0)))
-              (if (fx= n 0) "" (strbuf-to-str (text-push-nodes! children (strbuf-new n))))))))
+            (_ (let ((n (text-len-nodes children nil 0)))
+                 (if (fx= n 0) "" (strbuf-to-str (text-push-nodes! children nil (strbuf-new n))))))))
+         (t (let ((n (text-len-nodes children nil 0)))
+              (if (fx= n 0) "" (strbuf-to-str (text-push-nodes! children nil (strbuf-new n))))))))
       (_ "")))
 
-  ;; Visit matching elements in preorder, accumulating safely across wide sibling lists.
-  (def- find-all ((nodes (list XmlNode)) (tag str) (rev (list XmlNode))) -> (list XmlNode)
-    (if (null nodes) rev
-      (let ((node (car nodes)))
-        (find-all (cdr nodes) tag
-          (match node
-            ((XElem name _ children) (find-all children tag (if (equal name tag) (cons node rev) rev)))
-            (_ rev))))))
+  ;; Visit matching elements in preorder in O(1) call stack, accumulating safely across wide and deep trees.
+  (def- find-all ((nodes (list XmlNode)) (rest (list (list XmlNode))) (tag str) (rev (list XmlNode))) -> (list XmlNode)
+    (if (null nodes)
+      (if (null rest) rev (find-all (car rest) (cdr rest) tag rev))
+      (let ((node (car nodes)) (tail (cdr nodes)))
+        (match node
+          ((XElem name _ children)
+           (let ((rev1 (if (equal name tag) (cons node rev) rev)))
+             (if (null children)
+               (find-all tail rest tag rev1)
+               (find-all children (if (null tail) rest (cons tail rest)) tag rev1))))
+          (_ (find-all tail rest tag rev))))))
 
   ;; Select elements by lexical tag, including the root, in document order.
   (def xml-find-all ((doc XmlDoc) (tag str)) -> (list XmlNode)
-    (reverse (find-all (list (xmldoc-root doc)) tag nil)))
+    (reverse (find-all (list (xmldoc-root doc)) nil tag nil)))
 
-  ;; Follow each path component through immediate element children only.
-  (def- find-path ((nodes (list XmlNode)) (path (list str)) (rev (list XmlNode))) -> (list XmlNode)
-    (if (or (null nodes) (null path)) rev
-      (let ((node (car nodes)))
-        (find-path (cdr nodes) path
-          (match node
-            ((XElem name _ children)
-             (cond ((not (equal name (car path))) rev) ((null (cdr path)) (cons node rev))
-               (t (find-path children (cdr path) rev))))
-            (_ rev))))))
+  ;; Follow each path component through immediate element children only, in O(1) call stack.
+  (def- find-path ((nodes (list XmlNode)) (path (list str))
+                   (st (list (pair (list XmlNode) (list str)))) (rev (list XmlNode))) -> (list XmlNode)
+    (if (or (null nodes) (null path))
+      (if (null st) rev (find-path (car (car st)) (cdr (car st)) (cdr st) rev))
+      (let ((node (car nodes)) (tail (cdr nodes)))
+        (match node
+          ((XElem name _ children)
+           (cond
+             ((not (equal name (car path))) (find-path tail path st rev))
+             ((null (cdr path)) (find-path tail path st (cons node rev)))
+             ((null children) (find-path tail path st rev))
+             (t (find-path children (cdr path) (if (null tail) st (cons (cons tail path) st)) rev))))
+          (_ (find-path tail path st rev))))))
 
   ;; Select exact root-anchored tag paths in document order; an empty path selects nothing.
   (def xml-find-path ((doc XmlDoc) (path (list str))) -> (list XmlNode)
-    (reverse (find-path (list (xmldoc-root doc)) path nil)))
+    (reverse (find-path (list (xmldoc-root doc)) path nil nil)))
 
   ;; Compare ordered attributes without relying on identity of the struct allocations.
   (def- equal-attrs? ((a (list XmlAttr)) (b (list XmlAttr))) -> bool
@@ -766,25 +813,33 @@
       (and (equal (xmlattr-name (car a)) (xmlattr-name (car b)))
         (equal (xmlattr-value (car a)) (xmlattr-value (car b))) (equal-attrs? (cdr a) (cdr b)))))
 
-  ;; Compare node kinds, lexical names and data before comparing descendants.
-  (def- equal-node? ((a XmlNode) (b XmlNode)) -> bool
-    (match a
-      ((XElem an aa ac)
-       (match b ((XElem bn ba bc) (and (equal an bn) (equal-attrs? aa ba) (equal-nodes? ac bc))) (_ nil)))
-      ((XText x) (match b ((XText y) (equal x y)) (_ nil)))
-      ((XCData x) (match b ((XCData y) (equal x y)) (_ nil)))
-      ((XComment x) (match b ((XComment y) (equal x y)) (_ nil)))
-      ((XPi ap ax) (match b ((XPi bp bx) (and (equal ap bp) (equal ax bx))) (_ nil)))))
-
-  ;; Compare sibling sequences with a tail walk independent of list width.
-  (def- equal-nodes? ((a (list XmlNode)) (b (list XmlNode))) -> bool
-    (if (or (null a) (null b)) (and (null a) (null b))
-      (and (equal-node? (car a) (car b)) (equal-nodes? (cdr a) (cdr b)))))
+  ;; Compare sibling sequences and descendants in O(1) call stack using an explicit pair worklist.
+  (def- equal-loop ((a (list XmlNode)) (b (list XmlNode))
+                    (st (list (pair (list XmlNode) (list XmlNode))))) -> bool
+    (cond
+      ((and (null a) (null b))
+       (if (null st) t (equal-loop (car (car st)) (cdr (car st)) (cdr st))))
+      ((or (null a) (null b)) nil)
+      (t
+       (let ((na (car a)) (nb (car b)) (ta (cdr a)) (tb (cdr b)))
+         (match na
+           ((XElem an aa ac)
+            (match nb
+              ((XElem bn ba bc)
+               (if (and (equal an bn) (equal-attrs? aa ba))
+                 (equal-loop ac bc (if (and (null ta) (null tb)) st (cons (cons ta tb) st)))
+                 nil))
+              (_ nil)))
+           ((XText x) (match nb ((XText y) (and (equal x y) (equal-loop ta tb st))) (_ nil)))
+           ((XCData x) (match nb ((XCData y) (and (equal x y) (equal-loop ta tb st))) (_ nil)))
+           ((XComment x) (match nb ((XComment y) (and (equal x y) (equal-loop ta tb st))) (_ nil)))
+           ((XPi ap ax) (match nb ((XPi bp bx) (and (equal ap bp) (equal ax bx) (equal-loop ta tb st))) (_ nil))))))))
 
   ;; Compare the complete document, including ordered attributes, comments, CDATA and PIs.
   (def xml-equal? ((a XmlDoc) (b XmlDoc)) -> bool
-    (and (equal-node? (xmldoc-root a) (xmldoc-root b))
-      (equal-nodes? (xmldoc-before a) (xmldoc-before b)) (equal-nodes? (xmldoc-after a) (xmldoc-after b))))
+    (and (equal-loop (list (xmldoc-root a)) (list (xmldoc-root b)) nil)
+      (equal-loop (xmldoc-before a) (xmldoc-before b) nil)
+      (equal-loop (xmldoc-after a) (xmldoc-after b) nil)))
 
   ;; Use one escape table for all XML text and attribute special bytes.
   (def- escape ((b i64) (attr bool)) -> str
@@ -850,30 +905,33 @@
                 (l1 (fx- left (fx+ 4 (fx+ (len (xmlattr-name a)) vn)))))
            (attrs-left (cdr attrs) (if (or (fx< l1 0) (fx= vn 0)) l1 (esc-size-loop v 0 vn t l1)))))))
 
-  ;; Charges exact serialized byte length of one XML node against remaining budget left (< 0 on overflow).
-  (def- node-left ((node XmlNode) (left i64)) -> i64
-    (if (fx< left 0)
-      left
-      (match node
-        ((XElem name attrs children)
-         (let* ((nl (len name))
-                (l0 (fx- left (if (null children) (fx+ nl 3) (fx+ (fx* nl 2) 5))))
-                (l1 (if (null attrs) l0 (attrs-left attrs l0))))
-           (if (or (fx< l1 0) (null children)) l1 (nodes-left children l1))))
-        ((XText body)
-         (let* ((n (len body)) (l1 (fx- left n)))
-           (if (or (fx< l1 0) (fx= n 0)) l1 (esc-size-loop body 0 n nil l1))))
-        ((XCData body) (fx- left (fx+ 12 (len body))))
-        ((XComment body) (fx- left (fx+ 7 (len body))))
-        ((XPi target body)
-         (let ((bl (len body)))
-           (fx- left (fx+ (fx+ 4 (len target)) (fx+ bl (if (fx= bl 0) 0 1)))))))))
+  ;; Charges exact serialized byte length of XML node lists in O(1) call stack (< 0 on overflow).
+  (def- nodes-left-loop ((nodes (list XmlNode)) (rest (list (list XmlNode))) (left i64)) -> i64
+    (cond
+      ((fx< left 0) left)
+      ((null nodes) (if (null rest) left (nodes-left-loop (car rest) (cdr rest) left)))
+      (t
+       (let ((tail (cdr nodes)))
+         (match (car nodes)
+           ((XElem name attrs children)
+            (let* ((nl (len name))
+                   (l0 (fx- left (if (null children) (fx+ nl 3) (fx+ (fx* nl 2) 5))))
+                   (l1 (if (null attrs) l0 (attrs-left attrs l0))))
+              (cond
+                ((fx< l1 0) l1)
+                ((null children) (nodes-left-loop tail rest l1))
+                (t (nodes-left-loop children (if (null tail) rest (cons tail rest)) l1)))))
+           ((XText body)
+            (let* ((n (len body)) (l1 (fx- left n))
+                   (l2 (if (or (fx< l1 0) (fx= n 0)) l1 (esc-size-loop body 0 n nil l1))))
+              (nodes-left-loop tail rest l2)))
+           ((XCData body) (nodes-left-loop tail rest (fx- left (fx+ 12 (len body)))))
+           ((XComment body) (nodes-left-loop tail rest (fx- left (fx+ 7 (len body)))))
+           ((XPi target body)
+            (let ((bl (len body)))
+              (nodes-left-loop tail rest (fx- left (fx+ (fx+ 4 (len target)) (fx+ bl (if (fx= bl 0) 0 1))))))))))))
 
-  ;; Charges exact serialized byte length of sibling nodes against remaining budget left.
-  (def- nodes-left ((nodes (list XmlNode)) (left i64)) -> i64
-    (if (or (fx< left 0) (null nodes)) left (nodes-left (cdr nodes) (node-left (car nodes) left))))
-
-  ;; Unchecked fast escaped string writer (output length was pre-verified and exact-sized by nodes-left).
+  ;; Unchecked fast escaped string writer (output length was pre-verified and exact-sized by nodes-left-loop).
   (def- emit-escaped-fast ((s str) (i i64) (n i64) (attr bool) (out !strbuf)) -> !strbuf
     (if (fx>= i n)
       out
@@ -892,40 +950,49 @@
              ((o2 !strbuf) (emit-escaped-fast v 0 (len v) t o1)))
         (emit-attrs-fast (cdr attrs) (strbuf-push-byte! o2 34)))))
 
-  ;; Unchecked fast node writer into exact-sized strbuf (zero strbuf-len checks or buffer doubling).
-  (def- emit-node-fast ((node XmlNode) (out !strbuf)) -> !strbuf
-    (match node
-      ((XElem name attrs children)
-       (let* (((o1 !strbuf) (strbuf-push-str! (strbuf-push-byte! out 60) name))
-              ((o2 !strbuf) (if (null attrs) o1 (emit-attrs-fast attrs o1))))
-         (if (null children)
-           (strbuf-push-str! o2 "/>")
-           (let (((o3 !strbuf) (emit-nodes-fast children (strbuf-push-byte! o2 62))))
-             (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! o3 "</") name) 62)))))
-      ((XText body) (emit-escaped-fast body 0 (len body) nil out))
-      ((XCData body) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! out "<![CDATA[") body) "]]>"))
-      ((XComment body) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! out "<!--") body) "-->"))
-      ((XPi target body)
-       (let (((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! out "<?") target)))
-         (if (fx= (len body) 0) (strbuf-push-str! o1 "?>")
-           (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! o1 32) body) "?>"))))))
+  ;; Explicit worklist step for O(1)-stack XML emission under Wasm32 --wasm-no-tail-call.
+  (data EmitStep (ENodes (xs (list XmlNode))) (EClose (name str)))
 
-  ;; Unchecked fast sibling writer into exact-sized strbuf.
-  (def- emit-nodes-fast ((nodes (list XmlNode)) (out !strbuf)) -> !strbuf
-    (if (null nodes) out (emit-nodes-fast (cdr nodes) (emit-node-fast (car nodes) out))))
+  ;; Self-tail-recursive XML serializer into one exact-sized strbuf (O(1) Wasm32 call stack at any depth).
+  (def- emit-loop ((st (list EmitStep)) (out !strbuf)) -> !strbuf
+    (if (null st)
+      out
+      (let ((rest (cdr st)))
+        (match (car st)
+          ((EClose name)
+           (emit-loop rest (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! out "</") name) 62)))
+          ((ENodes nodes)
+           (if (null nodes)
+             (emit-loop rest out)
+             (let* ((tail (cdr nodes))
+                    (next-st (if (null tail) rest (cons (ENodes tail) rest))))
+               (match (car nodes)
+                 ((XElem name attrs children)
+                  (let* (((o1 !strbuf) (strbuf-push-str! (strbuf-push-byte! out 60) name))
+                         ((o2 !strbuf) (if (null attrs) o1 (emit-attrs-fast attrs o1))))
+                    (if (null children)
+                      (emit-loop next-st (strbuf-push-str! o2 "/>"))
+                      (emit-loop (cons (ENodes children) (cons (EClose name) next-st)) (strbuf-push-byte! o2 62)))))
+                 ((XText body) (emit-loop next-st (emit-escaped-fast body 0 (len body) nil out)))
+                 ((XCData body) (emit-loop next-st (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! out "<![CDATA[") body) "]]>")))
+                 ((XComment body) (emit-loop next-st (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! out "<!--") body) "-->")))
+                 ((XPi target body)
+                  (let (((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! out "<?") target)))
+                    (emit-loop next-st
+                      (if (fx= (len body) 0) (strbuf-push-str! o1 "?>")
+                        (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! o1 32) body) "?>")))))))))))))
 
   ;; Serialize deterministically: exact SIMD/SWAR7 size pre-pass allocates the exact strbuf once with zero doubling.
   (def xml-format-opts ((doc XmlDoc) (o XmlOpts)) -> (res/Result str str)
     (let* ((cap (xmlopts-bytes o)) (bef (xmldoc-before doc)) (aft (xmldoc-after doc))
-           (l0 (nodes-left bef cap))
-           (l1 (node-left (xmldoc-root doc) l0))
-           (l2 (nodes-left aft l1)))
+           (l0 (nodes-left-loop bef nil cap))
+           (l1 (nodes-left-loop (list (xmldoc-root doc)) nil l0))
+           (l2 (nodes-left-loop aft nil l1)))
       (if (fx< l2 0)
         (res/Err "xml: output exceeds max-bytes")
         (res/Ok (strbuf-to-str
-                  (emit-nodes-fast aft
-                    (emit-node-fast (xmldoc-root doc)
-                      (emit-nodes-fast bef (strbuf-new (fx- cap l2))))))))))
+                  (emit-loop (list (ENodes bef) (ENodes (list (xmldoc-root doc))) (ENodes aft))
+                    (strbuf-new (fx- cap l2))))))))
 
   ;; Produce canonical library spelling, not W3C Canonical XML, under the 64 MiB cap.
   (def xml-format ((doc XmlDoc)) -> (res/Result str str)
@@ -1084,20 +1151,53 @@
                       (ns-attrs-map (cdr attrs) scope has-decl? (put seen key t)
                         (cons (make-xmlnsattr xnm (xmlattr-value a)) rev))))))))))))
 
-  ;; Resolve descendants under their parent's immutable scope without leaking sibling bindings.
-  (def- ns-children ((nodes (list XmlNode)) (scope NsScope) (rev (list XmlNsElem)))
-    -> (values bool (list XmlNsElem) str)
-    (if (null nodes) (values t (reverse rev) "")
-      (let ((node (car nodes)))
+  ;; Explicit heap frame for O(1)-stack namespace resolution under Wasm32 --wasm-no-tail-call.
+  (struct NsFrame (name XmlName) (attrs (list XmlNsAttr)) (source XmlNode)
+                  (siblings (list XmlNode)) (pscope NsScope) (rev (list XmlNsElem)))
+
+  ;; Resolves one element's own scope, expanded name, and attributes without descending into children.
+  (def- ns-prepare-elem ((name str) (attrs (list XmlAttr)) (scope NsScope))
+    -> (values (? XmlName) (list XmlNsAttr) NsScope str)
+    (bind (local smsg has-decl?) (if (null attrs) (values scope "" nil) (ns-scope attrs scope nil))
+      (if (null local) (values nil nil scope smsg)
+        (let ((colon (find-colon name 0)))
+          (bind (xnm _ emsg) (if (fx< colon 0)
+                               (values (make-xmlname (nsscope-def-uri local) name) 0 "")
+                               (expand-prefixed name colon local))
+            (if (null xnm) (values nil nil scope emsg)
+              (bind (aok attributes amsg) (if (null attrs) (values t nil "")
+                                            (ns-attrs-fast attrs local has-decl? -1 "" nil))
+                (if (not aok) (values nil nil scope amsg)
+                  (values xnm attributes local "")))))))))
+
+  ;; Self-tail-recursive namespace tree resolver over an explicit NsFrame stack (O(1) Wasm32 call stack).
+  (def- ns-loop ((cur-name XmlName) (cur-attrs (list XmlNsAttr)) (cur-src XmlNode)
+                 (nodes (list XmlNode)) (scope NsScope) (rev (list XmlNsElem)) (st (list NsFrame))) -> (values (? XmlNsElem) str)
+    (if (null nodes)
+      (let ((el (make-xmlnselem cur-name cur-attrs (reverse rev) cur-src)))
+        (if (null st)
+          (values el "")
+          (let ((fr (car st)))
+            (ns-loop (nsframe-name fr) (nsframe-attrs fr) (nsframe-source fr)
+                     (nsframe-siblings fr) (nsframe-pscope fr) (cons el (nsframe-rev fr)) (cdr st)))))
+      (let ((node (car nodes))
+            (tail (cdr nodes)))
         (match node
           ((XElem name attrs children)
-           (bind (resolved msg) (ns-element node name attrs children scope)
-             (if (null resolved) (values nil nil msg)
-               (ns-children (cdr nodes) scope (cons resolved rev)))))
+            (bind (xnm xattrs local msg) (ns-prepare-elem name attrs scope)
+              (cond
+                ((null xnm) (values nil msg))
+                ((null children)
+                 (ns-loop cur-name cur-attrs cur-src tail scope
+                          (cons (make-xmlnselem xnm xattrs nil node) rev) st))
+                (t
+                 (ns-loop xnm xattrs node children local nil
+                          (cons (make-nsframe cur-name cur-attrs cur-src tail scope rev) st))))))
           ((XPi target _)
-           (if (nc-target? target) (ns-children (cdr nodes) scope rev)
-             (values nil nil "xml: namespace PI target must be an NCName")))
-          (_ (ns-children (cdr nodes) scope rev))))))
+           (if (nc-target? target)
+             (ns-loop cur-name cur-attrs cur-src tail scope rev st)
+             (values nil "xml: namespace PI target must be an NCName")))
+          (_ (ns-loop cur-name cur-attrs cur-src tail scope rev st))))))
 
   ;; Namespaces in XML requires PI targets to be NCNames rather than general XML Names.
   (def- nc-target? ((target str)) -> bool
@@ -1109,23 +1209,6 @@
       (and (match (car nodes) ((XPi target _) (nc-target? target)) (_ t))
         (ns-misc-ok? (cdr nodes)))))
 
-  ;; Resolve one element and its entire subtree, returning (values elem-or-nil err).
-  (def- ns-element ((node XmlNode) (name str) (attrs (list XmlAttr)) (children (list XmlNode)) (scope NsScope))
-    -> (values (? XmlNsElem) str)
-    (bind (local smsg has-decl?) (if (null attrs) (values scope "" nil) (ns-scope attrs scope nil))
-      (if (null local) (values nil smsg)
-        (let ((colon (find-colon name 0)))
-          (bind (xnm _ emsg) (if (fx< colon 0)
-                               (values (make-xmlname (nsscope-def-uri local) name) 0 "")
-                               (expand-prefixed name colon local))
-            (if (null xnm) (values nil emsg)
-              (bind (aok attributes amsg) (if (null attrs) (values t nil "")
-                                            (ns-attrs-fast attrs local has-decl? -1 "" nil))
-                (if (not aok) (values nil amsg)
-                  (bind (cok kids cmsg) (if (null children) (values t nil "") (ns-children children local nil))
-                    (if (not cok) (values nil cmsg)
-                      (values (make-xmlnselem xnm attributes kids node) "")))))))))))
-
   ;; Check Namespaces in XML 1.0 independently of lexical parsing, without resolving any URI over I/O.
   (def xml-resolve-ns ((doc XmlDoc)) -> (res/Result XmlNsElem str)
     (if (and (ns-misc-ok? (xmldoc-before doc)) (ns-misc-ok? (xmldoc-after doc)))
@@ -1133,7 +1216,10 @@
         (match root
           ((XElem name attrs children)
            (let ((base (bind-ns (bind-ns (make-nsscope (make-map) (make-map) 0 "" "" "" -1) "" "") "xml" (xml-uri))))
-             (bind (el msg) (ns-element root name attrs children base)
-               (if (null el) (res/Err msg) (res/Ok el)))))
+             (bind (xnm xattrs local msg) (ns-prepare-elem name attrs base)
+               (if (null xnm)
+                 (res/Err msg)
+                 (bind (el emsg) (ns-loop xnm xattrs root children local nil nil)
+                   (if (null el) (res/Err emsg) (res/Ok el)))))))
           (_ (res/Err "xml: expected a root element"))))
       (res/Err "xml: namespace PI target must be an NCName"))))
