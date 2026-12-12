@@ -2813,7 +2813,10 @@ function xaAirRaAePostAbnSuf(minsts, i, n, cstk, ceRem, abnAcc) {
       return xaAirRaAePostAbnSuf(minsts, al_wrap((i + 1n)), n, cons(hid, cstk), ceNext, cons(hid, abnAcc));
     } else if ((!((fl & 128n) === 0n))) {
       return xaAirRaAePostAbnSuf(minsts, al_wrap((i + 1n)), n, (pairp(cstk) ? tail(cstk) : null), ceNext, abnAcc);
-    } else if ((pairp(cstk) && ((!((fl & 2n) === 0n)) || al_equal(al_vec_ref(mi, 0n), "h.catch-ret")))) {
+    } else if ((pairp(cstk) &&
+      ((!((fl & 19n) === 0n)) ||
+        al_equal(al_vec_ref(mi, 0n), "h.catch-ret") ||
+        al_equal(al_vec_ref(mi, 0n), "trap")))) {
       return xaAirRaAePostAbnSuf(minsts, al_wrap((i + 1n)), n, cstk, ceNext, xaAppendFast(cstk, abnAcc));
     } else {
       return xaAirRaAePostAbnSuf(minsts, al_wrap((i + 1n)), n, cstk, ceNext, abnAcc);

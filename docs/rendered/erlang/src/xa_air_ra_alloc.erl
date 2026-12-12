@@ -3409,7 +3409,9 @@ xa_air_ra_ae_post_abn_suf(Minsts, I, N, Cstk, CeRem, AbnAcc) ->
                         AbnAcc
                     );
                     false -> case ((is_list(Cstk) andalso Cstk =/= []) andalso
-                        ((not ((Fl band 2) =:= 0)) orelse (al_at(Mi, 0) =:= "h.catch-ret"))) of
+                        ((not ((Fl band 19) =:= 0)) orelse
+                            (al_at(Mi, 0) =:= "h.catch-ret") orelse
+                            (al_at(Mi, 0) =:= "trap"))) of
                         true -> xa_air_ra_ae_post_abn_suf(Minsts, al_wrap((I + 1)), N, Cstk, CeNext, xa_append_fast(Cstk, AbnAcc));
                         false -> xa_air_ra_ae_post_abn_suf(Minsts, al_wrap((I + 1)), N, Cstk, CeNext, AbnAcc)
                     end
