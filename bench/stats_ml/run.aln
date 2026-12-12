@@ -54,13 +54,19 @@
       (checked (cons exe flags) env)
       (list (make-arm name (list path) nil)))))
 
-;; Portable sanitizer compiler banner stripped of paths, URLs, and build tags.
+;; Portable sanitizer compiler banner stripped of paths, vendor prefixes, URLs, and build tags.
 (def- san-ver ((cc str)) -> str (!fs-ro !exec)
   (let* ((line (first-ver (list cc "--version")))
          (p (s/index-of line " ("))
          (s1 (if (fx>= p 0) (s/trim (sub line 0 p)) line))
-         (xs (s/split-str s1 " ")))
-    (if (s/contains s1 "clang version") (cat "clang version " (car (s/split-str (nth 2 xs) "+"))) s1)))
+         (cv (s/index-of s1 "clang version ")))
+    (cond
+      ((fx>= cv 0)
+       (let ((xs (s/split-str (sub s1 cv (len s1)) " ")))
+         (if (fx>= (len xs) 3) (cat "clang version " (car (s/split-str (nth 2 xs) "+"))) s1)))
+      ((or (s/contains s1 "gcc") (s/contains s1 "GCC"))
+       (cat "gcc " (car (s/split-str (first-ver (list cc "-dumpfullversion")) "+"))))
+      (t (car (s/split-str s1 "+"))))))
 
 ;; Runs the C baseline under ASan+UBSan+LSan across all four workloads; returns clean compiler banner or empty string.
 (def- run-c-san ((tmp str) (taskset str) (cpu str)) -> str (!io !fs-ro !exec)
