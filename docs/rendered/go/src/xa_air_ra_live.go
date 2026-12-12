@@ -5847,16 +5847,28 @@ func xaAirRaLxConflicts(occ any, rs any, s int64, acc any) any {
 	}
 }
 
-// Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`.
+// Sums weight, hot active length from `s`, max span end, and `ptr`/safepoint-crossing flag across conflicts in `occ`.
 // local
-func xaAirRaEvictManyLoop(occ any, rs any, s int64, hotEnd int64, weightM any, wsum int64, lsum int64, mend int64) any {
+func xaAirRaEvictManyLoop(occ any, rs any, s int64, hotEnd int64, weightM any, wsum int64, lsum int64, mend int64, keep any) any {
 	if (occ == nil) {
-		return []any{wsum, lsum, mend}
+		return []any{wsum, lsum, mend, keep}
 	} else if ((alHead(alHead(occ)) >= s) && alTruthy(xaAirRaRangesMeetP(alHead(alTail(alHead(occ))), rs))) {
 		ent := alHead(occ)
 		other := alTail(alTail(ent))
 		w := xaAirRaIvWeight(alVecRef(other, 0), weightM)
 		rl := xaAirRaRangesLenHot(alHead(alTail(ent)), s, hotEnd)
+		k1 := alOr(
+			keep,
+			func() any {
+				return alOr(
+					alAnd((alLen(other) > 4), func() any { return alVecRef(other, 4) }),
+					func() any {
+						return (alEqual(alVecRef(other, 1), "ptr") ||
+							(!(alEq(xaAirRaRepKind(alVecRef(other, 1)), alSym("raw-int")))))
+					},
+				)
+			},
+		)
 		return xaAirRaEvictManyLoop(
 			alTail(occ),
 			rs,
@@ -5866,18 +5878,19 @@ func xaAirRaEvictManyLoop(occ any, rs any, s int64, hotEnd int64, weightM any, w
 			alWrap((wsum + w)),
 			alWrap((lsum + rl)),
 			xaAirRaMax2(mend, alHead(ent)),
+			k1,
 		)
 	} else {
-		return xaAirRaEvictManyLoop(alTail(occ), rs, s, hotEnd, weightM, wsum, lsum, mend)
+		return xaAirRaEvictManyLoop(alTail(occ), rs, s, hotEnd, weightM, wsum, lsum, mend, keep)
 	}
 }
 
 // Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil.
 func xaAirRaEvictMany(occ any, rs any, s int64, hotEnd int64, ivD int64, ivW int64, weightM any) any {
-	sm := xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, 0, 0, -1)
+	sm := xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, 0, 0, -1, nil)
 	ws := alVecRef(sm, 0)
 	ow := xaAirRaDensityLen(ws, alVecRef(sm, 1))
-	if ((ws < ivW) && (ow < ivD)) {
+	if (((ws < 100) && (ivW >= 100) && (!(alTruthy(alVecRef(sm, 3))))) || ((ws < ivW) && (ow < ivD))) {
 		return alCons(ow, alVecRef(sm, 2))
 	} else {
 		return nil

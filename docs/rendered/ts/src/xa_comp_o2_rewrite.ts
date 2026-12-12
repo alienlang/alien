@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 178 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3965,6 +3965,31 @@ function xaAirR1LhSet(blocks: readonly unknown[], b: bigint, nb: bigint, m: unkn
 }
 
 /**
+ * True when an instruction of block `tb` (`insts[i..n)`) reads a var of `dset` and is itself a sink candidate whose result's
+ * use LCA (`lm`) lies outside `tb`: it may move out of `tb` this round, past the clone the `l.shl` rule substitutes in `tb`.
+ */
+// local
+function xaAirR1SbrUserMovesP(insts: readonly unknown[], i: bigint, n: bigint, tb: bigint, dset: unknown, lm: unknown, vt: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const ds = xaAirInstDsts(ins);
+    const as = xaAirInstArgs(ins);
+    const l = ((pairp(ds) && (tail(ds) === null)) ? (lm.get(xaAirVDstName(head(ds))) ?? null) : null);
+    if (((!(l === null)) &&
+      (!(l === tb)) &&
+      al_truthy(xaAirSbbOpsUsesAnyP(as, dset)) &&
+      al_truthy(xaAirR1PureSinkOpP(al_str(xaAirInstOp(ins)))) &&
+      al_truthy(xaAirR1NoValArgsP(as, vt)))) {
+      return true;
+    } else {
+      return xaAirR1SbrUserMovesP(insts, al_wrap((i + 1n)), n, tb, dset, lm, vt);
+    }
+  }
+}
+
+/**
  * Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
  * non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
  */
@@ -4033,8 +4058,16 @@ function xaAirR1SbrScan(blocks: readonly unknown[], insts: readonly unknown[], i
                                                                     ? (
                                                                       al_truthy(xaAirR1NoLhPathP(head(tail(us)), b, idom, lhM, nb))
                                                                         ? (
-                                                                          al_bool((!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, head(us), dn))))) &&
-                                                                          al_bool((!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, head(tail(us)), dn)))))
+                                                                          (!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, head(us), dn))))
+                                                                            ? (
+                                                                              (!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, head(tail(us)), dn))))
+                                                                                ? (() => {
+                                                                                  const ti = xaAirBlkInsts(al_vec_ref(blocks, head(tail(us))));
+                                                                                  return al_bool((!(al_truthy(xaAirR1SbrUserMovesP(ti, 0n, al_len(ti), head(tail(us)), mapPut(new Map(), dn, true), lm, vt)))));
+                                                                                })()
+                                                                                : null
+                                                                            )
+                                                                            : null
                                                                         )
                                                                         : null
                                                                     )

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 178 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6128,6 +6128,29 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// True when an instruction of block `tb` (`insts[i..n)`) reads a var of `dset` and is itself a sink candidate whose result's
+/// use LCA (`lm`) lies outside `tb`: it may move out of `tb` this round, past the clone the `l.shl` rule substitutes in `tb`.
+// local
+[[nodiscard]] AlVal xa_air_r1_sbr_user_moves_p(std::vector<AlVal> insts, int64_t i, int64_t n, int64_t tb, auto dset, auto lm, auto vt) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto ds = xa_air_inst_dsts(ins);
+    const auto as = xa_air_inst_args(ins);
+    const auto l = al_if((al_is_pair(ds) && al_is_null(al_tail(ds))), [&]() { return al_get(lm, xa_air_v_dst_name(al_head(ds))); }, [&]() { return nullptr; });
+    if ((!al_is_null(l)) &&
+      (!(l == tb)) &&
+      al_truthy(xa_air_sbb_ops_uses_any_p(as, dset)) &&
+      al_truthy(xa_air_r1_pure_sink_op_p(al_str(xa_air_inst_op(ins)))) &&
+      al_truthy(xa_air_r1_no_val_args_p(as, vt))) {
+      return true;
+    } else {
+      return xa_air_r1_sbr_user_moves_p(insts, al_fx_add(i, int64_t{1}), n, tb, dset, lm, vt);
+    }
+  }
+}
+
 /// Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
 /// non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
 // local
@@ -6234,8 +6257,28 @@ inline std::string al_string_downcase(std::string s) {
                                                                     return al_and(
                                                                       xa_air_r1_no_lh_path_p(al_head(al_tail(us)), b, idom, lh_m, nb),
                                                                       [&]() -> AlVal {
-                                                                        return ((!(al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, al_head(us), dn)))) &&
-                                                                          (!(al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, al_head(al_tail(us)), dn)))));
+                                                                        return al_and(
+                                                                          (!(al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, al_head(us), dn)))),
+                                                                          [&]() -> AlVal {
+                                                                            return al_and(
+                                                                              (!(al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, al_head(al_tail(us)), dn)))),
+                                                                              [&]() -> AlVal {
+                                                                                return [&]() -> AlVal {
+                                                                                  const auto ti = xa_air_blk_insts(al_vec_ref(blocks, al_head(al_tail(us))));
+                                                                                  return (!(al_truthy(xa_air_r1_sbr_user_moves_p(
+                                                                                    ti,
+                                                                                    int64_t{0},
+                                                                                    al_len(ti),
+                                                                                    al_head(al_tail(us)),
+                                                                                    al_put(AlMap{}, dn, true),
+                                                                                    lm,
+                                                                                    vt
+                                                                                  ))));
+                                                                                }();
+                                                                              }
+                                                                            );
+                                                                          }
+                                                                        );
                                                                       }
                                                                     );
                                                                   }

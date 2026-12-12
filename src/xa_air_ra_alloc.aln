@@ -9,18 +9,13 @@
 ;; Returns true when a parallel-copy location is a stack/memory slot (`gc-slot`, `raw-slot`, `simd-slot`, or `scratch-slot`).
 (def xa-air-ra-parcopy-slot-p (loc)
   (and (pairp loc)
-       (or (eq (car loc) 'gc-slot)
-           (eq (car loc) 'raw-slot)
-           (eq (car loc) 'simd-slot)
-           (eq (car loc) 'scratch-slot))))
+       (or (eq (car loc) 'gc-slot) (eq (car loc) 'raw-slot) (eq (car loc) 'simd-slot) (eq (car loc) 'scratch-slot))))
 
 ;; Prefix-matching helper used to classify FP and SIMD register names (non-allocating).
-(def xa-air-ra-parcopy-starts-with-p (s pfx)
-  (string-eq-at s 0 pfx))
+(def xa-air-ra-parcopy-starts-with-p (s pfx) (string-eq-at s 0 pfx))
 
 ;; Checks whether an ASCII code point is a decimal digit `'0'..'9'`.
-(def xa-air-ra-parcopy-digit-p (cc)
-  (and (fx>= cc 48) (fx<= cc 57)))
+(def xa-air-ra-parcopy-digit-p (cc) (and (fx>= cc 48) (fx<= cc 57)))
 
 ;; Identifies 128-bit+ SIMD locations (tagged SIMD slots, `ymm*`/`zmm*`, or AArch64 `q*`/`v*` regs).
 (def xa-air-ra-parcopy-simd-loc-p (loc)
@@ -29,59 +24,39 @@
      (or (eq (car loc) 'simd-slot)
          (and (eq (car loc) 'raw-slot) (pairp (cdr (cdr loc))) (eq (nth 2 loc) 'simd))))
     ((stringp loc)
-     (or (xa-air-ra-parcopy-starts-with-p loc "ymm")
-         (xa-air-ra-parcopy-starts-with-p loc "zmm")
-         (and (fx>= (len loc) 2)
-              (or (fx= (char-code-at loc 0) 113) (fx= (char-code-at loc 0) 118))
+     (or (xa-air-ra-parcopy-starts-with-p loc "ymm") (xa-air-ra-parcopy-starts-with-p loc "zmm")
+         (and (fx>= (len loc) 2) (or (fx= (char-code-at loc 0) 113) (fx= (char-code-at loc 0) 118))
               (xa-air-ra-parcopy-digit-p (char-code-at loc 1)))))
     (t nil)))
 
 ;; True when the list `xs` has at most `k` elements; walks at most k+1 cells.
 (def xa-air-ra-len-le-p (xs k)
-  (cond
-    ((null xs) t)
-    ((fx<= k 0) nil)
-    (t (xa-air-ra-len-le-p (cdr xs) (fx- k 1)))))
+  (cond ((null xs) t) ((fx<= k 0) nil) (t (xa-air-ra-len-le-p (cdr xs) (fx- k 1)))))
 
 ;; xa-air-ra-parcopy-validate for a short copy list: the destinations seen so far live in a list compared with `equal`,
 ;; as the map keys compare, so the verdict and its order are unchanged without hashing every location.
 (def xa-air-ra-parcopy-validate-l (copies tmp-reg seen)
-  (if (null copies)
-    nil
-    (let* ((p (car copies))
-           (d (car p))
-           (s (cdr p)))
+  (if (null copies) nil
+    (let* ((p (car copies)) (d (car p)) (s (cdr p)))
       (cond
-        ((or (equal d tmp-reg) (equal s tmp-reg))
-         (list 'err (cat "parcopy tmp-reg conflict: " (format-sexp tmp-reg))))
-        ((xa-air-ra-in-list-p d seen)
-         (list 'err (cat "parcopy duplicate destination: " (format-sexp d))))
+        ((or (equal d tmp-reg) (equal s tmp-reg)) (list 'err (cat "parcopy tmp-reg conflict: " (format-sexp tmp-reg))))
+        ((xa-air-ra-in-list-p d seen) (list 'err (cat "parcopy duplicate destination: " (format-sexp d))))
         (t (xa-air-ra-parcopy-validate-l (cdr copies) tmp-reg (cons d seen)))))))
 
 ;; Rejects parallel copies that touch the reserved cycle-break temp register or assign the same destination twice.
 (def xa-air-ra-parcopy-validate (copies tmp-reg dsts)
-  (if (null copies)
-    nil
-    (let* ((p (car copies))
-           (d (car p))
-           (s (cdr p)))
+  (if (null copies) nil
+    (let* ((p (car copies)) (d (car p)) (s (cdr p)))
       (cond
-        ((or (equal d tmp-reg) (equal s tmp-reg))
-         (list 'err (cat "parcopy tmp-reg conflict: " (format-sexp tmp-reg))))
-        ((has dsts d)
-         (list 'err (cat "parcopy duplicate destination: " (format-sexp d))))
+        ((or (equal d tmp-reg) (equal s tmp-reg)) (list 'err (cat "parcopy tmp-reg conflict: " (format-sexp tmp-reg))))
+        ((has dsts d) (list 'err (cat "parcopy duplicate destination: " (format-sexp d))))
         (t (xa-air-ra-parcopy-validate (cdr copies) tmp-reg (put dsts d t)))))))
 
 ;; Drops trivial `dst == src` identity moves before parallel-copy scheduling.
 (def xa-air-ra-parcopy-filter-self (copies acc)
-  (if (null copies)
-    (reverse acc)
-    (let* ((p (car copies))
-           (d (car p))
-           (s (cdr p)))
-      (if (equal d s)
-        (xa-air-ra-parcopy-filter-self (cdr copies) acc)
-        (xa-air-ra-parcopy-filter-self (cdr copies) (cons p acc))))))
+  (if (null copies) (reverse acc)
+    (let ((p (car copies)))
+      (xa-air-ra-parcopy-filter-self (cdr copies) (if (equal (car p) (cdr p)) acc (cons p acc))))))
 
 ;; Classifies any location belonging to the unified FP/SIMD register-and-slot partition: SIMD slots and the register
 ;; names `xmm*`/`ymm*`/`zmm*` and `d`/`q`/`v` followed by a digit (`simd-loc-p` or `fp-reg-p`, dispatched on the
@@ -124,88 +99,50 @@
 
 ;; Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
 (def xa-air-ra-parcopy-seed (copies fp-locs fp-simd-acc gpr-acc)
-  (if (null copies)
-    (list fp-locs fp-simd-acc (reverse gpr-acc))
-    (let* ((p (car copies))
-           (d (car p))
-           (s (cdr p)))
+  (if (null copies) (list fp-locs fp-simd-acc (reverse gpr-acc))
+    (let* ((p (car copies)) (d (car p)) (s (cdr p)))
       (if (or (xa-air-ra-parcopy-fp-simd-p d) (xa-air-ra-parcopy-fp-simd-p s))
-        (xa-air-ra-parcopy-seed
-          (cdr copies)
-          (put (put fp-locs d t) s t)
-          (cons p fp-simd-acc)
-          gpr-acc)
-        (xa-air-ra-parcopy-seed
-          (cdr copies)
-          fp-locs
-          fp-simd-acc
-          (cons p gpr-acc))))))
+        (xa-air-ra-parcopy-seed (cdr copies) (put (put fp-locs d t) s t) (cons p fp-simd-acc) gpr-acc)
+        (xa-air-ra-parcopy-seed (cdr copies) fp-locs fp-simd-acc (cons p gpr-acc))))))
 
 ;; Iterates transitive closure over shared slots so any move touching an FP/SIMD-connected slot stays in the FP/SIMD partition.
 (def xa-air-ra-parcopy-expand (rem fp-locs fp-simd-acc gpr-acc changed)
   (if (null rem)
-    (if changed
-      (xa-air-ra-parcopy-expand (reverse gpr-acc) fp-locs fp-simd-acc nil nil)
+    (if changed (xa-air-ra-parcopy-expand (reverse gpr-acc) fp-locs fp-simd-acc nil nil)
       (list (reverse gpr-acc) (reverse fp-simd-acc)))
-    (let* ((p (car rem))
-           (d (car p))
-           (s (cdr p)))
-      (if (or (has fp-locs d)
-              (has fp-locs s))
-        (xa-air-ra-parcopy-expand
-          (cdr rem)
-          (put (put fp-locs d t) s t)
-          (cons p fp-simd-acc)
-          gpr-acc
-          t)
-        (xa-air-ra-parcopy-expand
-          (cdr rem)
-          fp-locs
-          fp-simd-acc
-          (cons p gpr-acc)
-          changed)))))
+    (let* ((p (car rem)) (d (car p)) (s (cdr p)))
+      (if (or (has fp-locs d) (has fp-locs s))
+        (xa-air-ra-parcopy-expand (cdr rem) (put (put fp-locs d t) s t) (cons p fp-simd-acc) gpr-acc t)
+        (xa-air-ra-parcopy-expand (cdr rem) fp-locs fp-simd-acc (cons p gpr-acc) changed)))))
 
 ;; Partition GPR vs unified FP/SIMD moves (with transitive slot-closure so shared raw-slots stay together); without an
 ;; FP/SIMD move no location can join that partition, so the closure is skipped.
 (def xa-air-ra-parcopy-partition (copies)
   (let ((seeded (xa-air-ra-parcopy-seed copies (map) nil nil)))
-    (if (null (nth 1 seeded))
-      (list (nth 2 seeded) nil)
+    (if (null (nth 1 seeded)) (list (nth 2 seeded) nil)
       (xa-air-ra-parcopy-expand (nth 2 seeded) (nth 0 seeded) (nth 1 seeded) nil nil))))
 
 ;; Counts how many pending parallel copies still read each source location to find safe overwrite targets.
 (def xa-air-ra-parcopy-src-counts (rem counts)
-  (if (null rem)
-    counts
-    (let* ((s (cdr (car rem)))
-           (c0 (get counts s))
-           (c (if (null c0) 0 c0)))
-      (xa-air-ra-parcopy-src-counts (cdr rem) (put counts s (fx+ c 1))))))
+  (if (null rem) counts
+    (let* ((s (cdr (car rem))) (c0 (get counts s)))
+      (xa-air-ra-parcopy-src-counts (cdr rem) (put counts s (fx+ (if (null c0) 0 c0) 1))))))
 
 ;; Finds a pending copy whose destination has zero remaining readers so it can be emitted without clobbering live inputs.
 (def xa-air-ra-parcopy-find-ready (rem counts prev-rev)
-  (if (null rem)
-    nil
-    (let* ((p (car rem))
-           (d (car p))
-           (c0 (get counts d))
-           (c (if (null c0) 0 c0)))
-      (if (fx= c 0)
-        (cons p (xa-rev-prepend prev-rev (cdr rem)))
+  (if (null rem) nil
+    (let* ((p (car rem)) (c0 (get counts (car p))))
+      (if (fx= (if (null c0) 0 c0) 0) (cons p (xa-rev-prepend prev-rev (cdr rem)))
         (xa-air-ra-parcopy-find-ready (cdr rem) counts (cons p prev-rev))))))
 
 ;; True when some pending copy of `rem` reads location `d`.
 (def xa-air-ra-parcopy-read-p (rem d)
-  (cond
-    ((null rem) nil)
-    ((equal (cdr (car rem)) d) t)
-    (t (xa-air-ra-parcopy-read-p (cdr rem) d))))
+  (cond ((null rem) nil) ((equal (cdr (car rem)) d) t) (t (xa-air-ra-parcopy-read-p (cdr rem) d))))
 
 ;; xa-air-ra-parcopy-find-ready for a short pending list `all`: a copy is ready when no pending copy reads its
 ;; destination (a zero source count), found by scanning instead of building the count map; same pick and order.
 (def xa-air-ra-parcopy-find-ready-l (rem all prev-rev)
-  (if (null rem)
-    nil
+  (if (null rem) nil
     (let ((p (car rem)))
       (if (xa-air-ra-parcopy-read-p all (car p))
         (xa-air-ra-parcopy-find-ready-l (cdr rem) all (cons p prev-rev))
@@ -213,19 +150,14 @@
 
 ;; Picks a slot-targeted copy within a cycle so x86-64 can break memory cycles via `scratch-slot` instead of starving `r11`.
 (def xa-air-ra-parcopy-find-slot-pair (rem)
-  (cond
-    ((null rem) nil)
-    ((xa-air-ra-parcopy-slot-p (car (car rem))) (car rem))
-    (t (xa-air-ra-parcopy-find-slot-pair (cdr rem)))))
+  (cond ((null rem) nil) ((xa-air-ra-parcopy-slot-p (car (car rem))) (car rem)) (t (xa-air-ra-parcopy-find-slot-pair (cdr rem)))))
 
 ;; Redirects all pending copies reading `old-src` to read from the cycle-break temporary `new-src`.
 (def xa-air-ra-parcopy-rewrite-src (rem old-src new-src acc)
-  (if (null rem)
-    (reverse acc)
+  (if (null rem) (reverse acc)
     (let ((p (car rem)))
-      (if (equal (cdr p) old-src)
-        (xa-air-ra-parcopy-rewrite-src (cdr rem) old-src new-src (cons (cons (car p) new-src) acc))
-        (xa-air-ra-parcopy-rewrite-src (cdr rem) old-src new-src (cons p acc))))))
+      (xa-air-ra-parcopy-rewrite-src (cdr rem) old-src new-src
+        (cons (if (equal (cdr p) old-src) (cons (car p) new-src) p) acc)))))
 
 ;; Emit move lowering mem-to-mem via `mem-tmp` (never emitting mem-to-mem directly!)
 (def xa-air-ra-parcopy-emit-mov (dst src mem-tmp acc)
@@ -235,10 +167,7 @@
 
 ;; The pending copy of `rem` reading location `loc`, or nil.
 (def xa-air-ra-parcopy-reader (rem loc)
-  (cond
-    ((null rem) nil)
-    ((equal (cdr (car rem)) loc) (car rem))
-    (t (xa-air-ra-parcopy-reader (cdr rem) loc))))
+  (cond ((null rem) nil) ((equal (cdr (car rem)) loc) (car rem)) (t (xa-air-ra-parcopy-reader (cdr rem) loc))))
 
 ;; True when the cycle from copy `p` (each destination read by the next pending copy, back to `p0`, at most `k` steps)
 ;; holds a slot-to-slot copy, or is no simple cycle, so the memory temp `r11` cannot hold its broken value.
@@ -736,34 +665,74 @@
     (let ((i (xa-air-ra-lx-free-pass cands active rs s cm softv vid)))
       (if (fx< i 0) (xa-air-ra-lx-free-pass cands active rs s cm nil vid) i))))
 
-;; Moves stack slots whose active intervals ended strictly before `s` from the active min-heap to the free-slot heap.
-(def xa-air-ra-expire-slots (act-heap free-heap s)
-  (if (or (null act-heap) (fx>= (xa-air-ra-heap-min-key act-heap) s))
-    (cons act-heap free-heap)
-    (let ((slot (xa-air-ra-heap-min-val act-heap)))
-      (xa-air-ra-expire-slots
-        (xa-air-ra-heap-pop act-heap)
-        (xa-air-ra-heap-push free-heap slot slot)
-        s))))
+;; Lazy-deletion expiration for a hole-aware spill bank `#(act free nx end-m occ-m arid-m)`: moves slots whose
+;; current `end-m` ended strictly before `s` to `free` (marking `end-m = -2` and clearing `occ-m`/`arid-m`).
+(def- xa-air-ra-sb-expire (act free (nx i64) end-m occ-m arid-m (s i64))
+  (if (or (null act) (fx>= (xa-air-ra-heap-min-key act) s))
+    (vec act free nx end-m occ-m arid-m)
+    (let* ((k (xa-air-ra-heap-min-key act)) (slot (xa-air-ra-heap-min-val act)) (act1 (xa-air-ra-heap-pop act))
+           (cur (get end-m slot)))
+      (if (and (numberp cur) (fx= cur k))
+        (xa-air-ra-sb-expire act1 (xa-air-ra-heap-push free slot slot) nx
+          (put end-m slot -2) (del occ-m slot) (del arid-m slot) s)
+        (xa-air-ra-sb-expire act1 free nx end-m occ-m arid-m s)))))
 
-;; Allocates the lowest-indexed recycled stack slot available at `s`, or allocates a fresh slot index.
-(def xa-air-ra-alloc-slot (act-heap free-heap next-idx s e)
-  (let* ((exp (xa-air-ra-expire-slots act-heap free-heap s))
-         (act1 (car exp))
-         (free1 (cdr exp)))
-    (if (not (null free1))
-      (let* ((slot (xa-air-ra-heap-min-val free1))
-             (free2 (xa-air-ra-heap-pop free1))
-             (act2 (xa-air-ra-heap-push act1 e slot)))
-        (list slot act2 free2 next-idx))
-      (let ((act2 (xa-air-ra-heap-push act1 e next-idx)))
-        (list next-idx act2 free1 (fx+ next-idx 1))))))
+;; Pops the lowest-index still-free (`end-m == -2`) slot from `free`, skipping entries already taken by coalescing.
+(def- xa-air-ra-sb-pop-free (free end-m)
+  (if (null free) (cons -1 nil)
+    (let ((slot (xa-air-ra-heap-min-val free)) (f1 (xa-air-ra-heap-pop free)))
+      (if (equal (get end-m slot) -2) (cons slot f1) (xa-air-ra-sb-pop-free f1 end-m)))))
 
-;; Linear scan records register locations immediately and queues spills for a separate, start-ordered slot pass.
-;; An eviction spills the occupant's whole interval, including its history before the current scan position.
-;; State: `(vec loc-map active spills wst used pmax)`; only a weighted eviction materializes the lazy spill weights, and
-;; `pmax[i]` is the latest end of the occupants dropped from register i's list (xa-air-ra-lx-relocate).
-;; (Linear-scan state `st` is now unboxed inside `xa-air-ra-ls-loop-u` using in-place `!map`/`!vec`/`!i64-vec`.)
+;; Commits spilled interval `iv` (ranges `rs`, `[s, e]`, arena-born `arid-p`) into `slot` of bank `bk`; returns `(slot . bk1)`.
+(def- xa-air-ra-sb-commit (bk (slot i64) iv rs (s i64) (e i64) arid-p)
+  (let* ((act (vec-ref bk 0)) (free (vec-ref bk 1)) (nx (vec-ref bk 2))
+         (end-m (vec-ref bk 3)) (occ-m (vec-ref bk 4)) (arid-m (vec-ref bk 5))
+         (oe0 (get end-m slot)) (oe (if (numberp oe0) oe0 -2))
+         (ne (if (or (fx= oe -2) (fx> e oe)) e oe))
+         (act1 (if (or (fx= oe -2) (fx> ne oe)) (xa-air-ra-heap-push act ne slot) act))
+         (occ0 (if (or (fx= oe -2) (fx< s 0)) nil (xa-air-ra-occ-live (get occ-m slot) s nil)))
+         (occ1 (if (fx< s 0) occ-m (put occ-m slot (cons (cons e (cons rs iv)) occ0)))))
+    (cons slot (vec act1 free (if (fx>= slot nx) (fx+ slot 1) nx)
+                 (put end-m slot ne) occ1 (if arid-p (put arid-m slot t) arid-m)))))
+
+;; Finds an already-assigned same-bank spill slot among edge-copy partners `ps` whose ranges do not meet `rs`, or -1.
+(def- xa-air-ra-sb-partner (ps locs gc-p rs (s i64) end-m occ-m arid-m) -> i64
+  (if (null ps) -1
+    (let* ((pl (get locs (car ps)))
+           (same (if gc-p (xa-air-ra-gc-slot-p pl) (xa-air-ra-raw-slot-p pl)))
+           (slot (if same (nth 1 pl) -1))
+           (oe (if (fx>= slot 0) (get end-m slot) nil))
+           (ok (and (fx>= slot 0)
+                    (or (equal oe -2)
+                        (and gc-p (not (has arid-m slot))
+                             (xa-air-ra-lx-fits-p (get occ-m slot) rs s))))))
+      (if ok slot (xa-air-ra-sb-partner (cdr ps) locs gc-p rs s end-m occ-m arid-m)))))
+
+;; Scans active GC slots `[i, lim)` for a dead-interval lifetime-hole fit (disjoint ranges), or -1.
+(def- xa-air-ra-sb-hole ((i i64) (lim i64) gc-p rs (s i64) occ-m arid-m) -> i64
+  (cond
+    ((or (not gc-p) (fx>= i lim)) -1)
+    ((and (not (has arid-m i)) (xa-air-ra-lx-fits-p (get occ-m i) rs s)) i)
+    (t (xa-air-ra-sb-hole (fx+ i 1) lim gc-p rs s occ-m arid-m))))
+
+;; Allocates a same-bank spill slot: optional partner coalescing, expired-slot reuse, optional bounded hole reuse, or fresh.
+(def- xa-air-ra-sb-alloc (bk iv rs (s i64) (e i64) gc-p locs hole-ok)
+  (let* ((arid-p (and gc-p (fx> (vec-len iv) 8) (not (null (vec-ref iv 8)))))
+         (bk1 (xa-air-ra-sb-expire (vec-ref bk 0) (vec-ref bk 1) (vec-ref bk 2) (vec-ref bk 3) (vec-ref bk 4) (vec-ref bk 5) s))
+         (nx (vec-ref bk1 2)) (end-m (vec-ref bk1 3)) (occ-m (vec-ref bk1 4)) (arid-m (vec-ref bk1 5))
+         (p0 (if (or (not hole-ok) (fx< s 0) arid-p) -1 (xa-air-ra-sb-partner (xa-air-ra-iv-ein iv) locs gc-p rs s end-m occ-m arid-m)))
+         (ps (if (or (not hole-ok) (fx>= p0 0) (fx< s 0) arid-p) p0
+               (xa-air-ra-sb-partner (xa-air-ra-iv-eout iv) locs gc-p rs s end-m occ-m arid-m))))
+    (if (fx>= ps 0)
+      (xa-air-ra-sb-commit bk1 ps iv rs s e arid-p)
+      (let* ((pf (xa-air-ra-sb-pop-free (vec-ref bk1 1) end-m))
+             (fs (car pf))
+             (bk2 (vec (vec-ref bk1 0) (cdr pf) nx end-m occ-m arid-m)))
+        (if (fx>= fs 0)
+          (xa-air-ra-sb-commit bk2 fs iv rs s e arid-p)
+          (let ((hs (if (or (not hole-ok) (fx< s 0) arid-p (fx<= nx 0)) -1
+                      (xa-air-ra-sb-hole 0 (xa-air-ra-min2 nx 32) gc-p rs s occ-m arid-m))))
+            (xa-air-ra-sb-commit bk2 (if (fx>= hs 0) hs nx) iv rs s e arid-p)))))))
 
 ;; Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
 ;; (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
@@ -775,52 +744,85 @@
       ((or (vec-ref iv 4) (eq (xa-air-ra-iv-xp iv) 'csp)) nil)
       (t (cons (xa-air-ra-iv-class iv) (if (and allow-gc-p (eq rk 'val)) 'gc 'raw))))))
 
-;; Precompute latest spill end per `(cls . bank)` so the first spilled member reserves the slot for the whole class.
+;; Precompute `(max-end . multi-p)` per `(cls . bank)` so multi-member copy classes reserve their full `[s, e_cls]`
+;; span while single-member intervals keep their exact hole-aware live ranges for dead-interval slot reuse.
 (def- xa-air-ra-spill-cc-ends (ivs allow-gc-p acc)
-  (if (null ivs)
-    acc
-    (let* ((iv (car ivs))
-           (k (xa-air-ra-spill-cc-key iv allow-gc-p))
-           (e (vec-ref iv 3))
-           (cur (if (null k) nil (get acc k))))
+  (if (null ivs) acc
+    (let* ((iv (car ivs)) (k (xa-air-ra-spill-cc-key iv allow-gc-p))
+           (e (vec-ref iv 3)) (cur (if (null k) nil (get acc k))))
       (xa-air-ra-spill-cc-ends (cdr ivs) allow-gc-p
-        (if (and (not (null k)) (or (null cur) (fx> e cur))) (put acc k e) acc)))))
+        (cond
+          ((null k) acc)
+          ((null cur) (put acc k (cons e nil)))
+          (t (put acc k (cons (if (fx> e (car cur)) e (car cur)) t))))))))
 
-;; Pack spill homes by closed intervals, never reusing a slot at a touching boundary, while sharing one stack slot
-;; across co-spilled pure-copy class members in the same bank (`cends` / `cslots`).
-(def xa-air-ra-pack-spill-slots (ivs allow-gc-p locs ga gf gn ra rf rn sizes cends cslots)
+;; Pack spill homes by strictly separated GC/raw banks with optional partner/hole reuse, expired reuse, and copy-class sharing.
+(def xa-air-ra-pack-spill-slots (ivs allow-gc-p locs gbk rbk sizes cends cslots hole-ok)
   (if (null ivs)
-    (vec locs gn rn sizes)
-    (let* ((iv (car ivs))
-           (vid (vec-ref iv 0))
-           (rk (xa-air-ra-rep-kind (vec-ref iv 1)))
-           (s (vec-ref iv 2))
-           (ck (xa-air-ra-spill-cc-key iv allow-gc-p))
+    (vec locs (vec-ref gbk 2) (vec-ref rbk 2) sizes)
+    (let* ((iv (car ivs)) (vid (vec-ref iv 0)) (rk (xa-air-ra-rep-kind (vec-ref iv 1)))
+           (s (vec-ref iv 2)) (ck0 (xa-air-ra-spill-cc-key iv allow-gc-p))
+           (ce (if (null ck0) nil (get cends ck0)))
+           (ck (if (and (pairp ce) (cdr ce)) ck0 nil))
            (hit (if (null ck) nil (get cslots ck))))
       (if (not (null hit))
-        (xa-air-ra-pack-spill-slots (cdr ivs) allow-gc-p (put locs vid hit) ga gf gn ra rf rn sizes cends cslots)
+        (xa-air-ra-pack-spill-slots (cdr ivs) allow-gc-p (put locs vid hit) gbk rbk sizes cends cslots hole-ok)
         (let* ((e0 (vec-ref iv 3))
-               (e (if (and (not (null ck)) (has cends ck)) (get cends ck) e0)))
+               (e (if (null ck) e0 (car ce)))
+               (rs (if (null ck) (xa-air-ra-iv-ranges iv) (list (cons s e)))))
           (if (and allow-gc-p (eq rk 'val))
-            (let* ((a (xa-air-ra-alloc-slot ga gf gn s e))
-                   (loc (list 'gc-slot (car a))))
-              (xa-air-ra-pack-spill-slots (cdr ivs) allow-gc-p (put locs vid loc)
-                (nth 1 a) (nth 2 a) (nth 3 a) ra rf rn sizes cends (if (null ck) cslots (put cslots ck loc))))
-            (let* ((a (xa-air-ra-alloc-slot ra rf rn s e))
-                   (slot (car a))
-                   (loc (list 'raw-slot slot)))
-              (xa-air-ra-pack-spill-slots (cdr ivs) allow-gc-p (put locs vid loc)
-                ga gf gn (nth 1 a) (nth 2 a) (nth 3 a) (if (eq rk 'simd) (put sizes slot 16) sizes)
-                cends (if (null ck) cslots (put cslots ck loc))))))))))
+            (let* ((a (xa-air-ra-sb-alloc gbk iv rs s e t locs hole-ok)) (loc (list 'gc-slot (car a))))
+              (xa-air-ra-pack-spill-slots (cdr ivs) allow-gc-p (put locs vid loc) (cdr a) rbk sizes cends
+                (if (null ck) cslots (put cslots ck loc)) hole-ok))
+            (let* ((a (xa-air-ra-sb-alloc rbk iv rs s e nil locs hole-ok)) (slot (car a)) (loc (list 'raw-slot slot)))
+              (xa-air-ra-pack-spill-slots (cdr ivs) allow-gc-p (put locs vid loc) gbk (cdr a)
+                (if (eq rk 'simd) (put sizes slot 16) sizes) cends (if (null ck) cslots (put cslots ck loc)) hole-ok))))))))
 
-;; Build the final spill map only after register choices are fixed; keep the no-spill path allocation-free.
-(def xa-air-ra-lx-spill-homes (st allow-gc-p)
+;; Build the final spill map with optional hole/partner reuse (`hole-ok = nil` on AArch64 to preserve `[A-CSP]` anchor proofs).
+(def xa-air-ra-lx-spill-homes-opt (st allow-gc-p hole-ok)
   (let ((spills (vec-ref st 2)) (locs (vec-ref st 0)))
     (if (null spills)
       (vec locs 0 0 (map))
       (let* ((sorted (xa-air-ra-sort spills 'iv-start))
-             (cends (xa-air-ra-spill-cc-ends sorted allow-gc-p (map))))
-        (xa-air-ra-pack-spill-slots sorted allow-gc-p locs nil nil 0 nil nil 0 (map) cends (map))))))
+             (cends (xa-air-ra-spill-cc-ends sorted allow-gc-p (map)))
+             (ebk (vec nil nil 0 (map) (map) (map))))
+        (xa-air-ra-pack-spill-slots sorted allow-gc-p locs ebk ebk (map) cends (map) hole-ok)))))
+
+;; Build the final spill map with hole/partner reuse enabled (default x86-64/Wasm32 and selftests).
+(def xa-air-ra-lx-spill-homes (st allow-gc-p) (xa-air-ra-lx-spill-homes-opt st allow-gc-p t))
+
+;; Unit selftest for hole-aware GC spill reuse, GC/raw isolation, copy-class hull guard, cold eviction, and bucket verifier.
+(def xa-air-ra-spill-reuse-selftest ()
+  (let* ((h0 (vec 0 "val" 0 50 nil nil nil nil nil nil nil nil nil nil (list (cons 0 10) (cons 40 50)) nil))
+         (h1 (vec 1 "val" 15 30 nil nil nil nil nil nil nil nil nil nil (list (cons 15 30)) nil))
+         (h2 (vec 2 "i64" 15 30 nil nil nil nil nil nil nil nil nil nil (list (cons 15 30)) nil))
+         (r1 (xa-air-ra-lx-spill-homes (vec (map) nil (list h0 h1 h2) nil 0) t))
+         (c1 (vec 1 "val" 20 30 nil nil nil nil nil nil nil nil nil nil (list (cons 20 30)) 0))
+         (c2 (vec 2 "val" 15 35 nil nil nil nil nil nil nil nil nil nil (list (cons 15 35)) nil))
+         (r2 (xa-air-ra-lx-spill-homes (vec (map) nil (list h0 c1 c2) nil 0) t))
+         (wm90 (put (map) 0 90)) (wm100 (put (map) 0 100))
+         (e-sh (cons 29 (cons (list (cons 10 29)) (vec 0 "i64" 10 29 nil))))
+         (e-lg (cons 209 (cons (list (cons 10 209)) (vec 0 "i64" 10 209 nil))))
+         (e-ptr (cons 29 (cons (list (cons 10 29)) (vec 0 "ptr" 10 29 nil))))
+         (d-sh (xa-air-ra-evict-one-w e-sh 10 500 200 1000 200 wm90))
+         (d-lg (xa-air-ra-evict-one-w e-lg 10 500 200 1000 200 wm90))
+         (d-no (xa-air-ra-evict-one-w e-sh 10 500 200 1000 200 wm100))
+         (d-pt (xa-air-ra-evict-one-w e-ptr 10 500 200 1000 200 wm90))
+         (ov (vec 3 "i64" 35 45 nil nil nil nil nil nil nil nil nil nil (list (cons 35 45)) nil))
+         (tc (vec 4 "i64" 50 60 nil nil nil nil nil nil nil nil nil nil (list (cons 50 60)) nil)))
+    (list (and (fx= (vec-ref r1 1) 1) (fx= (vec-ref r1 2) 1)
+               (equal (get (vec-ref r1 0) 0) (list 'gc-slot 0))
+               (equal (get (vec-ref r1 0) 1) (list 'gc-slot 0))
+               (equal (get (vec-ref r1 0) 2) (list 'raw-slot 0)))
+          (and (fx= (vec-ref r2 1) 2) (fx= (vec-ref r2 2) 0)
+               (equal (get (vec-ref r2 0) 0) (list 'gc-slot 0))
+               (equal (get (vec-ref r2 0) 1) (list 'gc-slot 0))
+               (equal (get (vec-ref r2 0) 2) (list 'gc-slot 1)))
+          (and (fx> d-lg 0) (fx> d-sh d-lg) (fx= d-no -1) (fx= d-pt -1)
+               (null (xa-air-ra-chk-bucket-sorted (list h0 h1) nil '(raw-slot 0) (map) nil nil))
+               (pairp (xa-air-ra-chk-bucket-sorted (list h0 ov) nil '(raw-slot 0) (map) nil nil))
+               (pairp (xa-air-ra-chk-bucket-sorted (list h0 tc) nil '(raw-slot 0) (map) nil nil))
+               (null (xa-air-ra-chk-bucket-sorted (list h0 tc) nil '(raw-slot 0) (put (map) (cons 4 0) t) nil nil))))))
 
 ;; Adds `delta` to `vid`'s accumulated spill weight in `wm`.
 (def xa-air-ra-w-add (vid delta wm)
@@ -868,52 +870,42 @@
 ;; Spill weight of one operand of block `bid` (natural-loop depths `dv`, nil without loops): 1 in a cold block, else
 ;; 10^(min(d, 4) + 1) at depth d, so a reload or store inside a loop costs ten times one outside it.
 (def xa-air-ra-w-blk-bw (blk bid dv)
-  (if (vec-ref blk 2)
-    1
+  (if (vec-ref blk 2) 1
     (let ((d (if (null dv) 0 (i64-vec-ref dv bid))))
       (cond ((fx<= d 0) 10) ((fx= d 1) 100) ((fx= d 2) 1000) ((fx= d 3) 10000) (t 100000)))))
 
 ;; Accumulates loop-depth-weighted spill costs for all vregs across `order`: every operand, block parameter (its
 ;; incoming move) and edge-copy end costs its block's weight.
 (def xa-air-ra-w-blks (ord blks dv wm)
-  (if (null ord)
-    wm
-    (let* ((bid (car ord))
-           (blk (vec-ref blks bid))
-           (bw (xa-air-ra-w-blk-bw blk bid dv))
-           (minsts (vec-ref blk 4)))
+  (if (null ord) wm
+    (let* ((bid (car ord)) (blk (vec-ref blks bid))
+           (bw (xa-air-ra-w-blk-bw blk bid dv)) (minsts (vec-ref blk 4)))
       (->> wm
         (xa-air-ra-w-vids (vec-ref blk 3) (if (fx>= bw 100) (fx* bw 4) bw))
         (xa-air-ra-w-insts minsts 0 (vec-len minsts) bw)
         (xa-air-ra-w-ecs (vec-ref blk 6) bw)
         (xa-air-ra-w-blks (cdr ord) blks dv)))))
 
-;; Dense twin of xa-air-ra-w-add on a unique vid-indexed weight vector, updated in place. A vid outside the vector
-;; names no vreg record (the length covers every vreg id), so it owns no interval and its weight is never read.
+;; Dense twin of xa-air-ra-w-add on a unique vid-indexed weight vector, updated in place.
 (def- xa-air-ra-wv-add (vid delta (wm !i64-vec)) -> !i64-vec
   (if (and (numberp vid) (fx>= vid 0) (fx< vid (i64-vec-len wm)))
-    (i64-vec-set wm vid (fx+ (i64-vec-ref wm vid) delta))
-    wm))
+    (i64-vec-set wm vid (fx+ (i64-vec-ref wm vid) delta)) wm))
 
 ;; Dense twin of xa-air-ra-w-opnds (operand vids read in place, each added as xa-air-ra-wv-add does).
 (def- xa-air-ra-wv-opnds (opnds delta (wm !i64-vec)) -> !i64-vec
-  (if (null opnds)
-    wm
+  (if (null opnds) wm
     (let ((vid (vec-ref (car opnds) 1)))
-      (if (and (numberp vid) (fx>= vid 0) (fx< vid (i64-vec-len wm)))
-        (xa-air-ra-wv-opnds (cdr opnds) delta (i64-vec-set wm vid (fx+ (i64-vec-ref wm vid) delta)))
-        (xa-air-ra-wv-opnds (cdr opnds) delta wm)))))
+      (xa-air-ra-wv-opnds (cdr opnds) delta
+        (if (and (numberp vid) (fx>= vid 0) (fx< vid (i64-vec-len wm)))
+          (i64-vec-set wm vid (fx+ (i64-vec-ref wm vid) delta)) wm)))))
 
 ;; Dense twin of xa-air-ra-w-vids.
 (def- xa-air-ra-wv-vids (vids delta (wm !i64-vec)) -> !i64-vec
-  (if (null vids)
-    wm
-    (xa-air-ra-wv-vids (cdr vids) delta (xa-air-ra-wv-add (car vids) delta wm))))
+  (if (null vids) wm (xa-air-ra-wv-vids (cdr vids) delta (xa-air-ra-wv-add (car vids) delta wm))))
 
 ;; Dense twin of xa-air-ra-w-ec-pairs (self-copies add nothing).
 (def- xa-air-ra-wv-ec-pairs (pairs delta (wm !i64-vec)) -> !i64-vec
-  (if (null pairs)
-    wm
+  (if (null pairs) wm
     (let ((p (car pairs)))
       (xa-air-ra-wv-ec-pairs (cdr pairs) delta
         (if (fx= (car p) (cdr p)) wm (xa-air-ra-wv-add (car p) delta (xa-air-ra-wv-add (cdr p) delta wm)))))))
@@ -962,12 +954,23 @@
 (def xa-air-ra-compute-weights-tgt (order blks vregs target) (xa-air-ra-compute-weights-impl order blks vregs target))
 ;; Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
 (def xa-air-ra-wv-depri-pwf (vregs (i i64) (n i64) (wm !i64-vec)) -> !i64-vec
-  (if (fx>= i n) wm
-    (let* ((vr (vec-ref vregs i)) (vid (vec-ref vr 0)) (nm (vec-ref vr 1)))
-      (xa-air-ra-wv-depri-pwf vregs (fx+ i 1) n
+  (if (fx>= i n)
+    wm
+    (let* ((vr (vec-ref vregs i))
+           (vid (vec-ref vr 0))
+           (nm (vec-ref vr 1)))
+      (xa-air-ra-wv-depri-pwf vregs
+        (fx+ i 1)
+        n
         (if (and (stringp nm) (fx>= (len nm) 4) (string-eq-at nm 0 "pwf_")
                  (numberp vid) (fx>= vid 0) (fx< vid (i64-vec-len wm)))
-          (let ((cur (i64-vec-ref wm vid))) (i64-vec-set wm vid (if (fx> cur 8) (fxshr cur 3) (if (fx> cur 0) 1 0))))
+          (let ((cur (i64-vec-ref wm vid)))
+            (i64-vec-set wm
+              vid
+              (cond
+                ((fx> cur 8) (fxshr cur 3))
+                ((fx> cur 0) 1)
+                (t 0))))
           wm)))))
 
 ;; Reads the accumulated spill weight for `vid` from a dense weight vector or map, defaulting to 0 when no weight
@@ -2593,7 +2596,7 @@
            (st (xa-air-ra-ls-run sorted-ivs
                  (xa-air-ra-lx-context target clob-map allow-gc-p allow-raw-root-p t nil sorted-ivs)
                  target nil))
-           (homes (xa-air-ra-lx-spill-homes st allow-gc-p)))
+           (homes (xa-air-ra-lx-spill-homes-opt st allow-gc-p (not (equal (xa-air-ra-tgt-name target) "aarch64")))))
       (xa-air-ra-finalize-frame-and-res-used
         'full mfn target order ivinfo ivs
         (vec-ref homes 0) (vec-ref homes 1) (vec-ref homes 2) (vec-ref homes 3) t need-moves-p (vec-ref st 4)))
@@ -2619,7 +2622,7 @@
                          sorted-ivs)
                        target order (vec-ref mfn 3) (xa-air-ra-ivinfo-blk-spans ivinfo) (vec-len (vec-ref mfn 2)) sorted-ivs)
                      target (vec 'lazy order (vec-ref mfn 3) (vec-ref mfn 2))))
-               (homes (xa-air-ra-lx-spill-homes st allow-gc-p)))
+               (homes (xa-air-ra-lx-spill-homes-opt st allow-gc-p (not (equal (xa-air-ra-tgt-name target) "aarch64")))))
           (xa-air-ra-finalize-frame-and-res-live
             'full mfn target order ivinfo ivs
             (vec-ref homes 0) (vec-ref homes 1) (vec-ref homes 2) (vec-ref homes 3) nil need-moves-p (vec-ref st 4)

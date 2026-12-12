@@ -98,8 +98,7 @@
            (cross1 (nth 0 ur))
            (sp-cross1 (nth 1 ur))
            (call-cross1 (nth 2 ur))
-           (fixed1 (nth 3 ur))
-           (spans1 (nth 4 ur))
+           (fixed1 (nth 3 ur)) (spans1 (nth 4 ur))
            (sp-cnt1 (if sp-p (fx+ sp-cnt 1) sp-cnt))
            (call-cnt1 (if call-p (fx+ call-cnt 1) call-cnt))
            (closing-rid (if (and aexit-p (pairp astk)) (car astk) nil))
@@ -107,24 +106,16 @@
            (def-rid (if (pairp astk-after-exit) (car astk-after-exit) nil))
            (dr (xa-air-ra-fast-scan-defs defs ipos bid sp-cnt1 call-cnt1 def-rid
                  def-blk cross1 def-sp-m def-call-m arena-m fixed1 spans1))
-           (def-blk1 (nth 0 dr))
-           (cross2 (nth 1 dr))
-           (def-sp1 (nth 2 dr))
-           (def-call1 (nth 3 dr))
-           (arena1 (nth 4 dr))
-           (fixed2 (nth 5 dr))
-           (spans2 (nth 6 dr))
+           (def-blk1 (nth 0 dr)) (cross2 (nth 1 dr)) (def-sp1 (nth 2 dr)) (def-call1 (nth 3 dr))
+           (arena1 (nth 4 dr)) (fixed2 (nth 5 dr)) (spans2 (nth 6 dr))
            (astk-next (if aenter-p
-                        (let* ((rid0 (get id-map (xa-air-ra-arena-id-key bid i)))
-                               (rid (if (null rid0) 1 rid0)))
-                          (cons rid astk-after-exit))
+                        (let ((rid0 (get id-map (xa-air-ra-arena-id-key bid i))))
+                          (cons (if (null rid0) 1 rid0) astk-after-exit))
                         astk-after-exit))
            (sp-acc1 (if sp-p (cons ipos sp-acc) sp-acc))
            (call-acc1 (if call-p (cons ipos call-acc) call-acc))
            (clob-acc1 (if (null clobs) clob-acc (cons (cons ipos clobs) clob-acc)))
-           (ae-acc1 (if aexit-p
-                      (cons (list ipos (xa-air-ra-liv-opnds-vids defs nil) closing-rid) ae-acc)
-                      ae-acc)))
+           (ae-acc1 (if aexit-p (cons (list ipos (xa-air-ra-liv-opnds-vids defs nil) closing-rid) ae-acc) ae-acc)))
       (xa-air-ra-fast-scan-insts
         minsts (fx+ i 1) n blk-start bid id-map sp-cnt1 call-cnt1 astk-next flag-open1
         def-blk1 cross2 sp-cross1 call-cross1 def-sp1 def-call1 arena1 fixed2 spans2
@@ -437,44 +428,44 @@
           (xa-air-ra-chk-ivs-loop
             (cdr ivs) loc-map target counted-p k-roots n-gc-slots saved-root-m saved-raw-m saved-fp-m clob-map buckets1 raw-sizes1 errs6))))))
 
-;; Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
-;; slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
-(def xa-air-ra-chk-bucket-sorted (sorted-ivs prev-iv loc adj-m ccm errs)
-  (if (null sorted-ivs)
-    errs
-    (let ((cur (car sorted-ivs)))
-      (if (and (not (null prev-iv))
-               (fx<= (vec-ref cur 2) (vec-ref prev-iv 3))
-               (not (and (fx= (vec-ref cur 2) (vec-ref prev-iv 3))
-                         (has adj-m (cons (vec-ref cur 0) (vec-ref prev-iv 0)))))
-               (not (and (not (null ccm))
-                         (fx= (xa-air-ra-chk-cls (vec-ref cur 0) ccm)
-                              (xa-air-ra-chk-cls (vec-ref prev-iv 0) ccm)))))
-        (xa-air-ra-chk-bucket-sorted
-          (cdr sorted-ivs)
-          (if (fx>= (vec-ref cur 3) (vec-ref prev-iv 3)) cur prev-iv)
-          loc
-          adj-m
-          ccm
-          (cons (cat "overlap at loc " (cat (format-sexp loc)
-                  (cat " between vregs " (cat (str (vec-ref prev-iv 0)) (cat " and " (str (vec-ref cur 0)))))))
-                errs))
-        (xa-air-ra-chk-bucket-sorted (cdr sorted-ivs)
-          (if (or (null prev-iv) (fx>= (vec-ref cur 3) (vec-ref prev-iv 3))) cur prev-iv)
-          loc adj-m ccm errs)))))
+;; Filters `act` down to intervals still unexpired at `s` (`end >= s`, order unimportant for set-wise checks).
+(def- xa-air-ra-chk-act-live (act (s i64) acc)
+  (cond
+    ((null act) acc)
+    ((fx>= (vec-ref (car act) 3) s) (xa-air-ra-chk-act-live (cdr act) s (cons (car act) acc)))
+    (t (xa-air-ra-chk-act-live (cdr act) s acc))))
+
+;; Checks `cur` (ranges `crs`) against every unexpired interval in `act` for exact range overlap on `loc`.
+(def- xa-air-ra-chk-act-errs (act cur crs loc adj-m ccm errs)
+  (if (null act) errs
+    (let* ((p (car act)) (ov (and (xa-air-ra-ranges-meet-p (xa-air-ra-iv-ranges p) crs)
+                                  (not (and (fx= (vec-ref cur 2) (vec-ref p 3))
+                                            (has adj-m (cons (vec-ref cur 0) (vec-ref p 0)))))
+                                  (not (and (not (null ccm))
+                                            (fx= (xa-air-ra-chk-cls (vec-ref cur 0) ccm)
+                                                 (xa-air-ra-chk-cls (vec-ref p 0) ccm)))))))
+      (xa-air-ra-chk-act-errs (cdr act) cur crs loc adj-m ccm
+        (if ov (cons (cat "overlap at loc " (cat (format-sexp loc)
+                       (cat " between vregs " (cat (str (vec-ref p 0)) (cat " and " (str (vec-ref cur 0))))))) errs)
+               errs)))))
+
+;; Checks a location's start-sorted interval list for exact live-range overlaps (tolerating edge-copy touches and copy classes).
+(def xa-air-ra-chk-bucket-sorted (sorted-ivs act loc adj-m ccm errs)
+  (if (null sorted-ivs) errs
+    (let* ((cur (car sorted-ivs))
+           (act1 (xa-air-ra-chk-act-live act (vec-ref cur 2) nil))
+           (errs1 (xa-air-ra-chk-act-errs act1 cur (xa-air-ra-iv-ranges cur) loc adj-m ccm errs)))
+      (xa-air-ra-chk-bucket-sorted (cdr sorted-ivs) (cons cur act1) loc adj-m ccm errs1))))
 
 ;; Collects `(param . source)` pairs of every block's edge copies (self-copies skipped).
 (def xa-air-ra-chk-adj-pairs (pairs m)
-  (cond
-    ((null pairs) m)
-    ((fx= (car (car pairs)) (cdr (car pairs))) (xa-air-ra-chk-adj-pairs (cdr pairs) m))
-    (t (xa-air-ra-chk-adj-pairs (cdr pairs) (put m (cons (car (car pairs)) (cdr (car pairs))) t)))))
+  (cond ((null pairs) m)
+        ((fx= (car (car pairs)) (cdr (car pairs))) (xa-air-ra-chk-adj-pairs (cdr pairs) m))
+        (t (xa-air-ra-chk-adj-pairs (cdr pairs) (put m (cons (car (car pairs)) (cdr (car pairs))) t)))))
 
 ;; Builds the `(param . source)` edge-copy pair set over all blocks.
 (def xa-air-ra-chk-adj-blks (blks i n m)
-  (if (fx>= i n)
-    m
-    (xa-air-ra-chk-adj-blks blks (fx+ i 1) n (xa-air-ra-chk-adj-ecs (vec-ref (vec-ref blks i) 6) m))))
+  (if (fx>= i n) m (xa-air-ra-chk-adj-blks blks (fx+ i 1) n (xa-air-ra-chk-adj-ecs (vec-ref (vec-ref blks i) 6) m))))
 
 ;; Adds one block's edge-copy lists to the pair set.
 (def xa-air-ra-chk-adj-ecs (ecs m)
@@ -482,13 +473,10 @@
 
 ;; Runs non-overlap verification across every physical register and stack slot bucket.
 (def xa-air-ra-chk-all-buckets (keys buckets adj-m ccm errs)
-  (if (null keys)
-    errs
-    (let* ((loc (car keys))
-           (ivs (get buckets loc))
-           (sorted (xa-air-ra-sort ivs 'iv-start))
-           (errs1 (xa-air-ra-chk-bucket-sorted sorted nil loc adj-m ccm errs)))
-      (xa-air-ra-chk-all-buckets (cdr keys) buckets adj-m ccm errs1))))
+  (if (null keys) errs
+    (let* ((loc (car keys)) (sorted (xa-air-ra-sort (get buckets loc) 'iv-start)))
+      (xa-air-ra-chk-all-buckets (cdr keys) buckets adj-m ccm
+        (xa-air-ra-chk-bucket-sorted sorted nil loc adj-m ccm errs)))))
 
 ;; Verifies that counted-frame `saved-roots` occupy contiguous GC slot indices `0..k-1` in order.
 (def xa-air-ra-chk-saved-root-slots-order (saved-roots idx errs)
@@ -2908,53 +2896,57 @@
 
 ;; Removes the occupancy entry for `vid` from `occ`.
 (def- xa-air-ra-occ-drop-vid (occ (vid i64) acc)
-  (cond
-    ((null occ) (reverse acc))
-    ((fx= (vec-ref (cdr (cdr (car occ))) 0) vid) (xa-rev-prepend acc (cdr occ)))
-    (t (xa-air-ra-occ-drop-vid (cdr occ) vid (cons (car occ) acc)))))
+  (cond ((null occ) (reverse acc))
+        ((fx= (vec-ref (cdr (cdr (car occ))) 0) vid) (xa-rev-prepend acc (cdr occ)))
+        (t (xa-air-ra-occ-drop-vid (cdr occ) vid (cons (car occ) acc)))))
 
 ;; True when any vreg in `ps` is currently assigned register name `reg-s` in `loc-map`.
 (def- xa-air-ra-recoal-has-reg-p (ps reg-s loc-map)
-  (cond
-    ((null ps) nil)
-    ((equal (get loc-map (car ps)) reg-s) t)
-    (t (xa-air-ra-recoal-has-reg-p (cdr ps) reg-s loc-map))))
+  (cond ((null ps) nil) ((equal (get loc-map (car ps)) reg-s) t) (t (xa-air-ra-recoal-has-reg-p (cdr ps) reg-s loc-map))))
 
-;; First already-used eligible register of an `eout` partner `ps` (distinct from `cur`) that fits `rs` without soft hit.
-(def- xa-air-ra-recoal-pick (ps (cur i64) elig occ rs softv (vid i64) loc-map idx-m)
-  (if (null ps)
-    -1
-    (let* ((l (get loc-map (car ps)))
-           (r (if (stringp l) (get idx-m l) nil)))
-      (if (and (not (null r)) (not (fx= r cur)) (not (fx= (fxand elig (fxshl 1 r)) 0))
-               (xa-air-ra-lx-fits-all-p (vec-ref occ r) rs)
+;; Looks up total edge weight of register index `r` in `(idx . w)` list `ws` (0 if absent).
+(def- xa-air-ra-recoal-reg-w (ws (r i64)) -> i64
+  (cond ((null ws) 0) ((fx= (car (car ws)) r) (cdr (car ws))) (t (xa-air-ra-recoal-reg-w (cdr ws) r))))
+
+;; Picks the heaviest register `r != cur` from `(idx . w)` list `ws` beating `best-w` that fits `rs` without soft hit.
+(def- xa-air-ra-recoal-best (ws (cur i64) occ rs softv (vid i64) (best i64) (best-w i64)) -> i64
+  (if (null ws) best
+    (let* ((r (car (car ws))) (w (cdr (car ws))))
+      (if (and (not (fx= r cur)) (fx> w best-w) (xa-air-ra-lx-fits-all-p (vec-ref occ r) rs)
                (or (null softv) (null (vec-ref softv r)) (not (xa-air-ra-soft-hit-p (vec-ref softv r) vid rs))))
-        r
-        (xa-air-ra-recoal-pick (cdr ps) cur elig occ rs softv vid loc-map idx-m)))))
+        (xa-air-ra-recoal-best (cdr ws) cur occ rs softv vid r w)
+        (xa-air-ra-recoal-best (cdr ws) cur occ rs softv vid best best-w)))))
 
-;; Post-eviction edge-copy re-coalescing: moves non-fixed, untied intervals into an already-used partner register that
-;; freed up after later eviction (or was allocated later in RPO), eliminating edge moves at zero extra callee-save cost.
+;; Post-scan weighted edge-copy re-coalescing: moves non-fixed intervals (whose tie hints are unsatisfied and have no
+;; coalesced tie-child) into an already-used `ein`/`eout` partner register strictly increasing total coalesced edge weight.
 (def xa-air-ra-lx-recoal-loop (ivs cx loc-map occ (used i64))
-  (if (null ivs)
-    loc-map
-    (let* ((iv (car ivs))
-           (vid (vec-ref iv 0))
-           (eout (xa-air-ra-iv-eout iv))
-           (cur-s (if (and (not (null eout)) (fx>= (vec-ref iv 2) 0) (null (vec-ref iv 6)) (null (vec-ref iv 7))
-                           (null (xa-air-ra-iv-tied2 iv)) (null (xa-air-ra-iv-croot iv)) (not (has (vec-ref cx 13) vid)))
-                    (get loc-map vid) nil)))
+  (if (null ivs) loc-map
+    (let* ((iv (car ivs)) (vid (vec-ref iv 0)) (ein (xa-air-ra-iv-ein iv)) (eout (xa-air-ra-iv-eout iv))
+           (ecw (if (fx> (vec-len cx) 14) (vec-ref cx 14) nil))
+           (cur-s (if (and (not (null ecw)) (or (not (null ein)) (not (null eout))) (fx>= (vec-ref iv 2) 0)
+                           (null (vec-ref iv 6)) (null (xa-air-ra-iv-croot iv)))
+                    (get loc-map vid) nil))
+           (t0 (vec-ref iv 7)) (t2 (xa-air-ra-iv-tied2 iv)))
       (if (or (not (stringp cur-s))
-              (xa-air-ra-recoal-has-reg-p (xa-air-ra-iv-ein iv) cur-s loc-map)
-              (xa-air-ra-recoal-has-reg-p eout cur-s loc-map)
+              (and (not (null t0)) (equal (get loc-map t0) cur-s))
+              (and (not (null t2)) (equal (get loc-map t2) cur-s))
               (and (fx> (vec-len cx) 16) (xa-air-ra-recoal-has-reg-p (get (vec-ref cx 16) vid) cur-s loc-map)))
         (xa-air-ra-lx-recoal-loop (cdr ivs) cx loc-map occ used)
-        (let* ((code (xa-air-ra-lx-cand-code iv (vec-ref cx 3)))
-               (cur (get (vec-ref cx 5) cur-s))
-               (rs (xa-air-ra-iv-ranges iv))
+        (let* ((code (xa-air-ra-lx-cand-code iv (vec-ref cx 3))) (cur (get (vec-ref cx 5) cur-s))
+               (pmask (vec-ref cx 7))
+               (cmask (cond ((null code) 0)
+                            ((and (fx= code 1) (has (vec-ref cx 13) (xa-air-ra-iv-class iv)))
+                             (xa-air-ra-bm-andnot (vec-ref pmask 1) (vec-ref pmask 0)))
+                            (t (vec-ref pmask code))))
                (elig (if (or (null code) (null cur)) 0
-                       (fxand (xa-air-ra-bm-andnot (vec-ref (vec-ref cx 7) code) (xa-air-ra-lx-clob-mask iv cx)) used)))
-               (r (if (fx= elig 0) -1
-                    (xa-air-ra-recoal-pick eout cur elig occ rs (vec-ref cx 11) vid loc-map (vec-ref cx 5)))))
+                       (fxand (xa-air-ra-bm-andnot cmask (xa-air-ra-lx-clob-mask iv cx)) used)))
+               (rs (xa-air-ra-iv-ranges iv))
+               (wmask (if (fx= elig 0) 0 (fxor elig (fxshl 1 cur))))
+               (ws (if (fx= elig 0) nil
+                     (xa-air-ra-pw-add eout vid nil loc-map (vec-ref cx 5) ecw wmask
+                       (xa-air-ra-pw-add ein vid t loc-map (vec-ref cx 5) ecw wmask nil))))
+               (cw (if (null ws) 0 (xa-air-ra-recoal-reg-w ws cur)))
+               (r (if (null ws) -1 (xa-air-ra-recoal-best ws cur occ rs (vec-ref cx 11) vid -1 cw))))
           (if (fx< r 0)
             (xa-air-ra-lx-recoal-loop (cdr ivs) cx loc-map occ used)
             (let* ((occ1 (vec-set occ cur (xa-air-ra-occ-drop-vid (vec-ref occ cur) vid nil)))

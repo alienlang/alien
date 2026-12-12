@@ -4301,30 +4301,42 @@ function xaAirRaLxConflicts(occ, rs, s, acc) {
   }
 }
 
-/** Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`. */
+/** Sums weight, hot active length from `s`, max span end, and `ptr`/safepoint-crossing flag across conflicts in `occ`. */
 // local
 /** @param {bigint} s @param {bigint} hotEnd @param {bigint} wsum @param {bigint} lsum @param {bigint} mend */
-function xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, wsum, lsum, mend) {
+function xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, wsum, lsum, mend, keep) {
   if ((occ === null)) {
-    return [wsum, lsum, mend];
+    return [wsum, lsum, mend, keep];
   } else if (((head(head(occ)) >= s) && al_truthy(xaAirRaRangesMeetP(head(tail(head(occ))), rs)))) {
     const ent = head(occ);
     const other = tail(tail(ent));
     const w = xaAirRaIvWeight(al_vec_ref(other, 0n), weightM);
     const rl = xaAirRaRangesLenHot(head(tail(ent)), s, hotEnd);
-    return xaAirRaEvictManyLoop(tail(occ), rs, s, hotEnd, weightM, al_wrap((wsum + w)), al_wrap((lsum + rl)), xaAirRaMax2(mend, head(ent)));
+    const k1 = (
+      al_truthy(keep)
+        ? keep
+        : al_or(
+          ((al_len(other) > 4n) ? al_vec_ref(other, 4n) : null),
+          () => (
+            al_equal(al_vec_ref(other, 1n), "ptr") ||
+            al_bool((!(al_eq(xaAirRaRepKind(al_vec_ref(other, 1n)), sym("raw-int")))))
+          )
+        )
+    );
+    return xaAirRaEvictManyLoop(tail(occ), rs, s, hotEnd, weightM, al_wrap((wsum + w)), al_wrap((lsum + rl)), xaAirRaMax2(mend, head(ent)), k1);
   } else {
-    return xaAirRaEvictManyLoop(tail(occ), rs, s, hotEnd, weightM, wsum, lsum, mend);
+    return xaAirRaEvictManyLoop(tail(occ), rs, s, hotEnd, weightM, wsum, lsum, mend, keep);
   }
 }
 
 /** Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil. */
 /** @param {bigint} s @param {bigint} hotEnd @param {bigint} ivD @param {bigint} ivW */
 function xaAirRaEvictMany(occ, rs, s, hotEnd, ivD, ivW, weightM) {
-  const sm = xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, 0n, 0n, -1n);
+  const sm = xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, 0n, 0n, -1n, null);
   const ws = al_vec_ref(sm, 0n);
   const ow = xaAirRaDensityLen(ws, al_vec_ref(sm, 1n));
-  if (((ws < ivW) && (ow < ivD))) {
+  if ((((ws < 100n) && (ivW >= 100n) && (!(al_truthy(al_vec_ref(sm, 3n))))) ||
+    ((ws < ivW) && (ow < ivD)))) {
     return cons(ow, al_vec_ref(sm, 2n));
   } else {
     return null;

@@ -3696,6 +3696,84 @@ private fun xaAirRtW1sLosRoutines(): Any? {
                     )
                 )
             )
+        ),
+        listOf(
+            "routine",
+            "rt_w1s_los_drop",
+            listOf(listOf("m", "i64")),
+            "->",
+            null,
+            listOf("attrs", "noguard", "no-tc"),
+            listOf(
+                "if",
+                listOf("!=", listOf("xadd", "i64", listOf("i64->ptr", "m"), 8L, -1L), 1L),
+                listOf("ret")
+            ),
+            listOf(
+                "let",
+                listOf(listOf("bytes", "i64", listOf("load", "i64", listOf("i64->ptr", "m"), 0L))),
+                listOf(
+                    "impl",
+                    listOf("apple", listOf("call-void", "rt_pal_munmap_raw", "m", "bytes")),
+                    listOf("portable", listOf("sys-void", "munmap", "m", "bytes"))
+                )
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_w1s_los_release_all_tc",
+            listOf(listOf("tc", "i64"), listOf("unmap_tab", "i64")),
+            "->",
+            null,
+            listOf("attrs", "noguard", "no-tc"),
+            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69704L)), 0L, 0L),
+            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69712L)), 0L, 0L),
+            listOf(
+                "let",
+                listOf(listOf("tab", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L))),
+                listOf("if", listOf("==", "tab", 0L), listOf("ret")),
+                listOf(
+                    "let",
+                    listOf(
+                        listOf("len", "i64", listOf("load", "i64", listOf("i64->ptr", "tab"), 8L)),
+                        listOf("cap", "i64", listOf("load", "i64", listOf("i64->ptr", "tab"), 0L)),
+                        listOf("ep", "i64", listOf("+", "tab", 16L)),
+                        listOf("i", "i64", 0L)
+                    ),
+                    listOf(
+                        "while",
+                        listOf("<", "i", "len"),
+                        listOf(
+                            "let",
+                            listOf(
+                                listOf(
+                                    "m",
+                                    "i64",
+                                    listOf("and", listOf("loadx", "i64", listOf("i64->ptr", "ep"), "i", 8L, 0L), -2L)
+                                )
+                            ),
+                            listOf("call-void", "rt_w1s_los_drop", "m")
+                        ),
+                        listOf("set!", "i", listOf("+", "i", 1L))
+                    ),
+                    listOf("store", "i64", listOf("i64->ptr", "tab"), 8L, 0L),
+                    listOf(
+                        "if",
+                        listOf("!=", "unmap_tab", 0L),
+                        listOf(
+                            "let",
+                            listOf(listOf("bytes", "i64", listOf("call", "rt_w1s_sbin_bytes", "cap"))),
+                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L, 0L),
+                            listOf(
+                                "impl",
+                                listOf("apple", listOf("call-void", "rt_pal_munmap_raw", "tab", "bytes")),
+                                listOf("portable", listOf("sys-void", "munmap", "tab", "bytes"))
+                            )
+                        ),
+                        listOf("if", listOf("!=", "len", 0L), listOf("call-void", "rt_w1s_sbin_reindex", "tab", 0L))
+                    )
+                )
+            )
         )
     )
 }

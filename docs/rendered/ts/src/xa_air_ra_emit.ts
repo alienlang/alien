@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 164 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -198,8 +198,7 @@ export function xaAirRaFastScanInsts(minsts: unknown, i: unknown, n: unknown, bl
       al_truthy(aenterP)
         ? (() => {
           const rid0 = (idMap.get(xaAirRaArenaIdKey(bid, i)) ?? null);
-          const rid = ((rid0 === null) ? 1n : rid0);
-          return cons(rid, astkAfterExit);
+          return cons(((rid0 === null) ? 1n : rid0), astkAfterExit);
         })()
         : astkAfterExit
     );
@@ -576,28 +575,55 @@ export function xaAirRaChkIvsLoop(ivs: unknown, locMap: unknown, target: unknown
   }
 }
 
-/**
- * Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
- * slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
- */
-export function xaAirRaChkBucketSorted(sortedIvs: unknown, prevIv: unknown, loc: unknown, adjM: unknown, ccm: unknown, errs: unknown): unknown {
+/** Filters `act` down to intervals still unexpired at `s` (`end >= s`, order unimportant for set-wise checks). */
+// local
+function xaAirRaChkActLive(act: unknown, s: bigint, acc: unknown): unknown {
+  if ((act === null)) {
+    return acc;
+  } else if ((al_vec_ref(head(act), 3n) >= s)) {
+    return xaAirRaChkActLive(tail(act), s, cons(head(act), acc));
+  } else {
+    return xaAirRaChkActLive(tail(act), s, acc);
+  }
+}
+
+/** Checks `cur` (ranges `crs`) against every unexpired interval in `act` for exact range overlap on `loc`. */
+// local
+function xaAirRaChkActErrs(act: unknown, cur: unknown, crs: unknown, loc: unknown, adjM: unknown, ccm: unknown, errs: unknown): unknown {
+  if ((act === null)) {
+    return errs;
+  } else {
+    const p = head(act);
+    const ov = (
+      al_truthy(xaAirRaRangesMeetP(xaAirRaIvRanges(p), crs))
+        ? (
+          al_bool((!((al_vec_ref(cur, 2n) === al_vec_ref(p, 3n)) &&
+            adjM.has(cons(al_vec_ref(cur, 0n), al_vec_ref(p, 0n)))))) &&
+          al_bool((!((!(ccm === null)) &&
+            (xaAirRaChkCls(al_vec_ref(cur, 0n), ccm) === xaAirRaChkCls(al_vec_ref(p, 0n), ccm)))))
+        )
+        : null
+    );
+    return xaAirRaChkActErrs(tail(act), cur, crs, loc, adjM, ccm, (
+      al_truthy(ov)
+        ? cons(
+          ("overlap at loc " + (formatSexp(loc) + (" between vregs " + (al_str(al_vec_ref(p, 0n)) + (" and " + al_str(al_vec_ref(cur, 0n))))))),
+          errs
+        )
+        : errs
+    ));
+  }
+}
+
+/** Checks a location's start-sorted interval list for exact live-range overlaps (tolerating edge-copy touches and copy classes). */
+export function xaAirRaChkBucketSorted(sortedIvs: unknown, act: unknown, loc: unknown, adjM: unknown, ccm: unknown, errs: unknown): unknown {
   if ((sortedIvs === null)) {
     return errs;
   } else {
     const cur = head(sortedIvs);
-    if (((!(prevIv === null)) &&
-      (al_vec_ref(cur, 2n) <= al_vec_ref(prevIv, 3n)) &&
-      (!((al_vec_ref(cur, 2n) === al_vec_ref(prevIv, 3n)) &&
-        adjM.has(cons(al_vec_ref(cur, 0n), al_vec_ref(prevIv, 0n))))) &&
-      (!((!(ccm === null)) &&
-        (xaAirRaChkCls(al_vec_ref(cur, 0n), ccm) === xaAirRaChkCls(al_vec_ref(prevIv, 0n), ccm)))))) {
-      return xaAirRaChkBucketSorted(tail(sortedIvs), ((al_vec_ref(cur, 3n) >= al_vec_ref(prevIv, 3n)) ? cur : prevIv), loc, adjM, ccm, cons(
-        ("overlap at loc " + (formatSexp(loc) + (" between vregs " + (al_str(al_vec_ref(prevIv, 0n)) + (" and " + al_str(al_vec_ref(cur, 0n))))))),
-        errs
-      ));
-    } else {
-      return xaAirRaChkBucketSorted(tail(sortedIvs), (((prevIv === null) || (al_vec_ref(cur, 3n) >= al_vec_ref(prevIv, 3n))) ? cur : prevIv), loc, adjM, ccm, errs);
-    }
+    const act1 = xaAirRaChkActLive(act, al_vec_ref(cur, 2n), null);
+    const errs1 = xaAirRaChkActErrs(act1, cur, xaAirRaIvRanges(cur), loc, adjM, ccm, errs);
+    return xaAirRaChkBucketSorted(tail(sortedIvs), cons(cur, act1), loc, adjM, ccm, errs1);
   }
 }
 
@@ -636,10 +662,8 @@ export function xaAirRaChkAllBuckets(keys: unknown, buckets: unknown, adjM: unkn
     return errs;
   } else {
     const loc = head(keys);
-    const ivs = (buckets.get(loc) ?? null);
-    const sorted = xaAirRaSort(ivs, sym("iv-start"));
-    const errs1 = xaAirRaChkBucketSorted(sorted, null, loc, adjM, ccm, errs);
-    return xaAirRaChkAllBuckets(tail(keys), buckets, adjM, ccm, errs1);
+    const sorted = xaAirRaSort((buckets.get(loc) ?? null), sym("iv-start"));
+    return xaAirRaChkAllBuckets(tail(keys), buckets, adjM, ccm, xaAirRaChkBucketSorted(sorted, null, loc, adjM, ccm, errs));
   }
 }
 
@@ -4533,31 +4557,42 @@ function xaAirRaRecoalHasRegP(ps: unknown, regS: unknown, locMap: unknown): unkn
   }
 }
 
-/** First already-used eligible register of an `eout` partner `ps` (distinct from `cur`) that fits `rs` without soft hit. */
+/** Looks up total edge weight of register index `r` in `(idx . w)` list `ws` (0 if absent). */
 // local
-function xaAirRaRecoalPick(ps: unknown, cur: bigint, elig: unknown, occ: unknown, rs: unknown, softv: unknown, vid: bigint, locMap: unknown, idxM: unknown): unknown {
-  if ((ps === null)) {
-    return -1n;
+function xaAirRaRecoalRegW(ws: unknown, r: bigint): bigint {
+  if ((ws === null)) {
+    return 0n;
+  } else if ((head(head(ws)) === r)) {
+    return tail(head(ws));
   } else {
-    const l = (locMap.get(head(ps)) ?? null);
-    const r = (stringp(l) ? (idxM.get(l) ?? null) : null);
-    if (((!(r === null)) &&
-      (!(r === cur)) &&
-      (!((elig & al_wrap((1n << (r & 63n)))) === 0n)) &&
+    return xaAirRaRecoalRegW(tail(ws), r);
+  }
+}
+
+/** Picks the heaviest register `r != cur` from `(idx . w)` list `ws` beating `best-w` that fits `rs` without soft hit. */
+// local
+function xaAirRaRecoalBest(ws: unknown, cur: bigint, occ: unknown, rs: unknown, softv: unknown, vid: bigint, best: bigint, bestW: bigint): bigint {
+  if ((ws === null)) {
+    return best;
+  } else {
+    const r = head(head(ws));
+    const w = tail(head(ws));
+    if (((!(r === cur)) &&
+      (w > bestW) &&
       al_truthy(xaAirRaLxFitsAllP(al_vec_ref(occ, r), rs)) &&
       ((softv === null) ||
         (al_vec_ref(softv, r) === null) ||
         (!(al_truthy(xaAirRaSoftHitP(al_vec_ref(softv, r), vid, rs))))))) {
-      return r;
+      return xaAirRaRecoalBest(tail(ws), cur, occ, rs, softv, vid, r, w);
     } else {
-      return xaAirRaRecoalPick(tail(ps), cur, elig, occ, rs, softv, vid, locMap, idxM);
+      return xaAirRaRecoalBest(tail(ws), cur, occ, rs, softv, vid, best, bestW);
     }
   }
 }
 
 /**
- * Post-eviction edge-copy re-coalescing: moves non-fixed, untied intervals into an already-used partner register that
- * freed up after later eviction (or was allocated later in RPO), eliminating edge moves at zero extra callee-save cost.
+ * Post-scan weighted edge-copy re-coalescing: moves non-fixed intervals (whose tie hints are unsatisfied and have no
+ * coalesced tie-child) into an already-used `ein`/`eout` partner register strictly increasing total coalesced edge weight.
  */
 export function xaAirRaLxRecoalLoop(ivs: unknown, cx: unknown, locMap: unknown, occ: unknown, used: bigint): unknown {
   if ((ivs === null)) {
@@ -4565,38 +4600,54 @@ export function xaAirRaLxRecoalLoop(ivs: unknown, cx: unknown, locMap: unknown, 
   } else {
     const iv = head(ivs);
     const vid = al_vec_ref(iv, 0n);
+    const ein = xaAirRaIvEin(iv);
     const eout = xaAirRaIvEout(iv);
+    const ecw = ((al_len(cx) > 14n) ? al_vec_ref(cx, 14n) : null);
     const curS = (
-      ((!(eout === null)) &&
+      ((!(ecw === null)) &&
+        ((!(ein === null)) || (!(eout === null))) &&
         (al_vec_ref(iv, 2n) >= 0n) &&
         (al_vec_ref(iv, 6n) === null) &&
-        (al_vec_ref(iv, 7n) === null) &&
-        (xaAirRaIvTied2(iv) === null) &&
-        (xaAirRaIvCroot(iv) === null) &&
-        (!((al_vec_ref(cx, 13n)).has(vid))))
+        (xaAirRaIvCroot(iv) === null))
         ? (locMap.get(vid) ?? null)
         : null
     );
+    const t0 = al_vec_ref(iv, 7n);
+    const t2 = xaAirRaIvTied2(iv);
     if (((!stringp(curS)) ||
-      al_truthy(xaAirRaRecoalHasRegP(xaAirRaIvEin(iv), curS, locMap)) ||
-      al_truthy(xaAirRaRecoalHasRegP(eout, curS, locMap)) ||
+      ((!(t0 === null)) && al_equal((locMap.get(t0) ?? null), curS)) ||
+      ((!(t2 === null)) && al_equal((locMap.get(t2) ?? null), curS)) ||
       ((al_len(cx) > 16n) &&
         al_truthy(xaAirRaRecoalHasRegP(((al_vec_ref(cx, 16n)).get(vid) ?? null), curS, locMap))))) {
       return xaAirRaLxRecoalLoop(tail(ivs), cx, locMap, occ, used);
     } else {
       const code = xaAirRaLxCandCode(iv, al_vec_ref(cx, 3n));
       const cur = ((al_vec_ref(cx, 5n)).get(curS) ?? null);
-      const rs = xaAirRaIvRanges(iv);
+      const pmask = al_vec_ref(cx, 7n);
+      const cmask = ((code === null) ? 0n : (((code === 1n) && (al_vec_ref(cx, 13n)).has(xaAirRaIvClass(iv))) ? xaAirRaBmAndnot(al_vec_ref(pmask, 1n), al_vec_ref(pmask, 0n)) : al_vec_ref(pmask, code)));
       const elig = (
         ((code === null) || (cur === null))
           ? 0n
-          : (xaAirRaBmAndnot(al_vec_ref(al_vec_ref(cx, 7n), code), xaAirRaLxClobMask(iv, cx)) & used)
+          : (xaAirRaBmAndnot(cmask, xaAirRaLxClobMask(iv, cx)) & used)
       );
-      const r = (
+      const rs = xaAirRaIvRanges(iv);
+      const wmask = ((elig === 0n) ? 0n : (elig | al_wrap((1n << (cur & 63n)))));
+      const ws = (
         (elig === 0n)
-          ? -1n
-          : xaAirRaRecoalPick(eout, cur, elig, occ, rs, al_vec_ref(cx, 11n), vid, locMap, al_vec_ref(cx, 5n))
+          ? null
+          : xaAirRaPwAdd(
+            eout,
+            vid,
+            null,
+            locMap,
+            al_vec_ref(cx, 5n),
+            ecw,
+            wmask,
+            xaAirRaPwAdd(ein, vid, true, locMap, al_vec_ref(cx, 5n), ecw, wmask, null)
+          )
       );
+      const cw = ((ws === null) ? 0n : xaAirRaRecoalRegW(ws, cur));
+      const r = ((ws === null) ? -1n : xaAirRaRecoalBest(ws, cur, occ, rs, al_vec_ref(cx, 11n), vid, -1n, cw));
       if ((r < 0n)) {
         return xaAirRaLxRecoalLoop(tail(ivs), cx, locMap, occ, used);
       } else {
