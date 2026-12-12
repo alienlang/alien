@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 154 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 156 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2605,8 +2605,11 @@ function xaBeX64LeafR11DeadP(xs, r, tails, seen) {
   return xaBeX64LeafR11DeadWl([xs], r, tails, seen);
 }
 
-/** Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject. */
-function xaBeX64LeafCompileClone(lfn, flbl, cSym, params, retTy, win64P, td) {
+/**
+ * Compile an unboxed, untagged, or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+ * When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `test r, 7`).
+ */
+function xaBeX64LeafCompileCloneOpts(lfn, flbl, cSym, params, retTy, win64P, td, untagP) {
   const raTgt = (al_truthy(win64P) ? xaBeX64LeafRaTgtWin64() : xaBeX64LeafRaTgtSysv());
   const fm = mapPut(new Map(), xaAirFnName(lfn), [flbl, ""]);
   const cr = xaBeX64CompileFnRaSvTdNhr(
@@ -2636,12 +2639,21 @@ function xaBeX64LeafCompileClone(lfn, flbl, cSym, params, retTy, win64P, td) {
         flbl,
         (".Lleaf_" + cSym),
         (".Llf_" + (cSym + "_")),
-        xaBeX64LeafFixRegsTd(params, (al_truthy(win64P) ? [1n, 2n, 8n, 9n] : [7n, 6n, 2n, 1n, 8n, 9n]), 0n, null),
+        (
+          al_truthy(untagP)
+            ? null
+            : xaBeX64LeafFixRegsTd(params, (al_truthy(win64P) ? [1n, 2n, 8n, 9n] : [7n, 6n, 2n, 1n, 8n, 9n]), 0n, null)
+        ),
         retTy,
         win64P
       );
     }
   }
+}
+
+/** Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject. */
+function xaBeX64LeafCompileClone(lfn, flbl, cSym, params, retTy, win64P, td) {
+  return xaBeX64LeafCompileCloneOpts(lfn, flbl, cSym, params, retTy, win64P, td, null);
 }
 
 /** AAPCS64 volatile-only RA target for compiling register-only `f64` leaf clones (zero x18..x30 or d8..d15). */
@@ -2724,8 +2736,11 @@ function xaBeA64LeafRaTgt() {
   );
 }
 
-/** Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection. */
-function xaBeA64LeafCompileClone(lfn, flbl, cSym, ps, rt) {
+/**
+ * Compile an unboxed or untagged AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+ * When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `tst xN, #7`).
+ */
+function xaBeA64LeafCompileCloneOpts(lfn, flbl, cSym, ps, rt, untagP) {
   const fm = mapPut(new Map(), xaAirFnName(lfn), [flbl, ""]);
   const cr = xaBeA64CompileFnWithTgtSvNhr(
     lfn,
@@ -2748,9 +2763,22 @@ function xaBeA64LeafCompileClone(lfn, flbl, cSym, ps, rt) {
     if ((!(xaCmodXcmdata(cmOut) === null))) {
       return null;
     } else {
-      return xaBeA64LeafCloneFp(ir, flbl, cSym, xaBeA64LeafFixRegs(ps, 0n, null), head(rc), tail(rc), rt);
+      return xaBeA64LeafCloneFp(
+        ir,
+        flbl,
+        cSym,
+        (al_truthy(untagP) ? null : xaBeA64LeafFixRegs(ps, 0n, null)),
+        head(rc),
+        tail(rc),
+        rt
+      );
     }
   }
+}
+
+/** Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection. */
+function xaBeA64LeafCompileClone(lfn, flbl, cSym, ps, rt) {
+  return xaBeA64LeafCompileCloneOpts(lfn, flbl, cSym, ps, rt, null);
 }
 
 /** True when every FFI parameter in `params` is a 61-bit range-checked `i64`/`int`. */
@@ -2989,18 +3017,16 @@ function xaBeLeafUtCmpBound(cn, wantT, fdef, pAl) {
       const rx = xaBeLeafUtRoot(xaAirVOpArg1(nth(0n, as)), fdef, pAl, 12n);
       if (((q === null) || (q < -1000000000n) || (q > 1000000000n))) {
         return null;
+      } else if (((al_truthy(wantT) && al_equal(op, "l.lt")) || ((!al_truthy(wantT)) && al_equal(op, "l.ge")))) {
+        return [rx, sym("hi"), (q - 1n)];
+      } else if (((al_truthy(wantT) && al_equal(op, "l.le")) || ((!al_truthy(wantT)) && al_equal(op, "l.gt")))) {
+        return [rx, sym("hi"), q];
+      } else if (((al_truthy(wantT) && al_equal(op, "l.gt")) || ((!al_truthy(wantT)) && al_equal(op, "l.le")))) {
+        return [rx, sym("lo"), (q + 1n)];
+      } else if (((al_truthy(wantT) && al_equal(op, "l.ge")) || ((!al_truthy(wantT)) && al_equal(op, "l.lt")))) {
+        return [rx, sym("lo"), q];
       } else {
-        if (((al_truthy(wantT) && al_equal(op, "l.lt")) || ((!al_truthy(wantT)) && al_equal(op, "l.ge")))) {
-          return [rx, sym("hi"), (q - 1n)];
-        } else if (((al_truthy(wantT) && al_equal(op, "l.le")) || ((!al_truthy(wantT)) && al_equal(op, "l.gt")))) {
-          return [rx, sym("hi"), q];
-        } else if (((al_truthy(wantT) && al_equal(op, "l.gt")) || ((!al_truthy(wantT)) && al_equal(op, "l.le")))) {
-          return [rx, sym("lo"), (q + 1n)];
-        } else if (((al_truthy(wantT) && al_equal(op, "l.ge")) || ((!al_truthy(wantT)) && al_equal(op, "l.lt")))) {
-          return [rx, sym("lo"), q];
-        } else {
-          return null;
-        }
+        return null;
       }
     }
   }
@@ -3898,7 +3924,7 @@ function xaBeX64LeafUntagCloneTry(d, flbl, idx, td) {
     if ((lfn === null)) {
       return null;
     } else {
-      return xaBeX64LeafCompileClone(lfn, flbl, cSym, params, "void", null, td);
+      return xaBeX64LeafCompileCloneOpts(lfn, flbl, cSym, params, "void", null, td, true);
     }
   } else {
     return null;
@@ -3918,7 +3944,7 @@ function xaBeA64LeafUntagCloneTry(d, flbl, idx) {
     if ((lfn === null)) {
       return null;
     } else {
-      return xaBeA64LeafCompileClone(lfn, flbl, cSym, params, "void");
+      return xaBeA64LeafCompileCloneOpts(lfn, flbl, cSym, params, "void", true);
     }
   } else {
     return null;
