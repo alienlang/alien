@@ -3200,7 +3200,10 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 		} else {
 			jr := xaGtypJoinList(ts, dyn1, alVecRef(state, 10))
 			if (alEqual(alHead(jr), "__het__") &&
-				(alTruthy(xaGtypTypeHasEffP(ts)) || alTruthy(xaGtypAnyNegP(ts, alHead(alTail(jr)))))) {
+				(alTruthy(alVecRef(state, 10)) ||
+					alTruthy(xaGtypTypeHasEffP(ts)) ||
+					alTruthy(xaGtypAnyNegP(ts, alHead(alTail(jr)))) ||
+					alTruthy(xaGtypAnyTypedPidP(ts, alHead(alTail(jr)))))) {
 				return alCons(xaGtypMkOr(xaGtypResolveList(ts, alHead(alTail(jr)), nil)), alTail(jr))
 			} else {
 				return alCons(func() any { if alEqual(alHead(jr), "__het__") { return xaGtypMkJa(xaGtypResolveList(ts, alHead(alTail(jr)), nil)) }; return alHead(jr) }(), alTail(jr))
@@ -3241,7 +3244,7 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 							return alCons(nil, dyn1)
 						}
 					} else {
-						return alCons(func() any { if pairp(lits) { return xaGtypMkJa(xaGtypResolveList(lits, alHead(dyn1), nil)) }; return nil }(), dyn1)
+						return xaGtypVecrefHetDyn(lits, state, dyn1)
 					}
 				}(),
 			)
@@ -3330,7 +3333,7 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 		return xaGtypEvalVecrefSlot(hn, arg0, idx, t0, arg_vals, env, st0, state, dyn)
 	} else {
 		dyn1 := xaGtypChkArgPairs(hn, []any{nth(1, arg_vals)}, []any{"i64"}, state, dyn)
-		return xaGtypVecrefNegChk(hn, t0, idx, state, xaGtypEvalVecrefPrim(t0, dyn1))
+		return xaGtypVecrefNomDyn(hn, t0, idx, state, dyn1)
 	}
 }
 
@@ -3681,7 +3684,7 @@ func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) a
 					nil,
 				), alTail(fr))
 			} else {
-				return alCons(xaGtypVecsetWiden(t0, tval, []any{"g", "vec", []any{nil}}, alHead(dyn1)), dyn1)
+				return xaGtypVecsetTupleDyn(t0, ts, tval, state, dyn1)
 			}
 		}
 	} else if (pairp(t0) &&

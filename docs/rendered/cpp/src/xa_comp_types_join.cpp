@@ -3871,8 +3871,10 @@ inline std::string al_string_downcase(std::string s) {
     } else {
       const auto jr = xa_gtyp_join_list(ts, dyn1, al_at_c<10>(state));
       if (al_equal(al_head(jr), "__het__") &&
-        (al_truthy(xa_gtyp_type_has_eff_p(ts)) ||
-          al_truthy(xa_gtyp_any_neg_p(ts, al_head(al_tail(jr)))))) {
+        (al_truthy(al_at_c<10>(state)) ||
+          al_truthy(xa_gtyp_type_has_eff_p(ts)) ||
+          al_truthy(xa_gtyp_any_neg_p(ts, al_head(al_tail(jr)))) ||
+          al_truthy(xa_gtyp_any_typed_pid_p(ts, al_head(al_tail(jr)))))) {
         return al_cons(xa_gtyp_mk_or(xa_gtyp_resolve_list(ts, al_head(al_tail(jr)), nullptr)), al_tail(jr));
       } else {
         return al_cons(al_if(al_equal(al_head(jr), "__het__"), [&]() { return xa_gtyp_mk_ja(xa_gtyp_resolve_list(ts, al_head(al_tail(jr)), nullptr)); }, [&]() { return al_head(jr); }), al_tail(jr));
@@ -3935,7 +3937,7 @@ inline std::string al_string_downcase(std::string s) {
               return al_cons(nullptr, dyn1);
             }
           } else {
-            return al_cons(al_if(al_is_pair(lits), [&]() { return xa_gtyp_mk_ja(xa_gtyp_resolve_list(lits, al_head(dyn1), nullptr)); }, [&]() { return nullptr; }), dyn1);
+            return xa_gtyp_vecref_het_dyn(lits, state, dyn1);
           }
         }()
       );
@@ -4074,7 +4076,7 @@ inline std::string al_string_downcase(std::string s) {
       state,
       dyn
     );
-    return xa_gtyp_vecref_neg_chk(hn, t0, idx, state, xa_gtyp_eval_vecref_prim(t0, dyn1));
+    return xa_gtyp_vecref_nom_dyn(hn, t0, idx, state, dyn1);
   }
 }
 
@@ -4490,7 +4492,7 @@ inline std::string al_string_downcase(std::string s) {
           nullptr
         ), al_tail(fr));
       } else {
-        return al_cons(xa_gtyp_vecset_widen(t0, tval, al_list("g", "vec", al_list(nullptr)), al_head(dyn1)), dyn1);
+        return xa_gtyp_vecset_tuple_dyn(t0, ts, tval, state, dyn1);
       }
     }
   } else if (al_is_pair(t0) &&

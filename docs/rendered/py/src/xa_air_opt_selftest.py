@@ -3038,12 +3038,36 @@ def xa_air_opt_r496_selftest():
         if al_truthy(xa_air_ptw_call_args_ok_p(pl2, [[sym("var"), "v0"], [sym("var"), "v1"]], pst, sym("f64")))
         else None
     )
+    s_rg = ("(air-module c3_sl_retguard\n" + "  (func lp_any ((x val) (n i64)) -> (val) (attrs (effects div) loop-opt)\n" + "    (block e ((x val) (n i64)) (jump (h x n)))\n" + "    (block h ((px val) (pn i64)) (attrs loop-header) (= (c b1) (l.le pn (i 0))) (br c d s))\n" + "    (block s () (= (nn i64) (l.sub pn (i 1))) (jump (h px nn)))\n" + "    (block d () (ret px)))\n" + "  (func caller ((v val) (n i64)) -> (val) (attrs (effects trap div) loop-opt)\n" + "    (block e ((v val) (n i64)) (tailcall (sym lp_any) v n (attr ret-guard \"fix\")))))\n")
+    p_rg = xa_air_parse_str(s_rg)
+    fns_rg = (
+        None
+        if al_truthy(xa_air_err_p(p_rg))
+        else xa_air_opt_l_inline_straight_mod(xa_air_mod_funcs(tail(p_rg)))
+    )
+    fc_rg = (None if (fns_rg is None) else xa_air_opt_st_find_fn_loop(fns_rg, "caller"))
+    vr_rg = (
+        None
+        if (fns_rg is None)
+        else xa_air_verify_mod(xa_air_mk_mod("c3_sl_retguard", None, fns_rg, None))
+    )
+    rg_ok = (
+        al_bool((not (fc_rg is None))) and
+        (
+            al_bool((not (vr_rg is None))) and
+            (
+                al_bool((not (head(vr_rg) is None))) and
+                al_bool(al_num_eq(xa_air_opt_st_count_callee(fc_rg, "lp_any"), 1))
+            )
+        )
+    )
     return append(
         xa_air_opt_licm_st_fails(
             [
                 xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
                 xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst"),
-                xa_air_opt_licm_st_check(ptw_prov_ok, "ptw-provenance-alias-guard")
+                xa_air_opt_licm_st_check(ptw_prov_ok, "ptw-provenance-alias-guard"),
+                xa_air_opt_licm_st_check(rg_ok, "c3-sl-loop-retguard-fix-kept")
             ],
             None
         ),
