@@ -2493,6 +2493,21 @@ def xav_a64_csp_step_raw(st: list[Any], ins: list[Any], j: int, cx: list[Any]) -
             return xav_a64_csp_gset(st, d, xav_a64_csp_csel_tok(a, sym("tag0"), al_at(cx, 6)))
         else:
             return xav_a64_csp_step_mem(st, ins, j, cx)
+    elif al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")):
+        a = xav_a64_csp_gtok(st, xav_i2(ins), None)
+        b = xav_a64_csp_gtok(st, xav_i3(ins), None)
+        if (pairp(b) and
+            al_eq(head(b), sym("k")) and
+            al_truthy(fixnump(tail(b))) and
+            (tail(b) >= -140737488355328) and
+            (tail(b) < 140737488355327)):
+            return xav_a64_csp_gset(st, d, xav_a64_csp_csel_tok(
+                a,
+                cons(sym("k"), (al_wrap((tail(b) + 1)) if al_eq(op, sym("csinc")) else (tail(b) ^ -1))),
+                al_at(cx, 6)
+            ))
+        else:
+            return xav_a64_csp_step_mem(st, ins, j, cx)
     elif al_equal(__xar_case_k, sym("orr-r-lsl")) or al_equal(__xar_case_k, sym("add-r-lsl")) or al_equal(__xar_case_k, sym("sub-r-lsl")) or al_equal(__xar_case_k, sym("eor-r-lsl")) or al_equal(__xar_case_k, sym("and-r-lsl")):
         a = xav_a64_csp_gtok(st, xav_i2(ins), None)
         b = xav_a64_csp_gtok(st, xav_i3(ins), None)

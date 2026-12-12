@@ -2662,6 +2662,18 @@ private func xavA64CspStepRaw(_ st: [Any], _ ins: [Any], _ j: Int64, _ cx: [Any]
         } else {
             return xavA64CspStepMem(st, ins, j, cx)
         }
+    case "csinc", "csinv":
+        let a = xavA64CspGtok(st, xavI2(ins), nil)
+        let b = xavA64CspGtok(st, xavI3(ins), nil)
+        if (pairp(b) &&
+            b.0 == "k" &&
+            fixnump(b.1) != nil &&
+            b.1 >= -140737488355328 &&
+            b.1 < 140737488355327) {
+            return xavA64CspGset(st, d, xavA64CspCselTok(a, ("k", (op == "csinc" ? b.1 + 1 : b.1 ^ -1)), cx[6]))
+        } else {
+            return xavA64CspStepMem(st, ins, j, cx)
+        }
     case "orr-r-lsl", "add-r-lsl", "sub-r-lsl", "eor-r-lsl", "and-r-lsl":
         let a = xavA64CspGtok(st, xavI2(ins), nil)
         let b = xavA64CspGtok(st, xavI3(ins), nil)

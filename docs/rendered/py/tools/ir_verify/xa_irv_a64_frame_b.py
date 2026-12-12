@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 152 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4455,6 +4455,34 @@ def xav_a64_gc_step_gpr_alu(ins: list[Any], st0: list[Any]) -> list[Any]:
             ncinv = (cinv0 if al_truthy(keep_gpr_ci) else -2)
             return xav_a64_gc_mk(al_at(st0, 0), al_at(st0, 1), al_at(st0, 2), al_at(st0, 3), (rr | wm), (nfx & (wm ^ -1)), (am & (wm ^ -1)), al_at(st0, 7), al_at(st0, 8), xav_a64_gc_del_mask(map_keys(cs), cs, wm), (al_at(st0, 10) | ((wm >> 19) & 15)), al_at(st0, 11), ncfxm, ncinv, (pfix & (wm ^ -1)), xav_a64_gc_orrm_kill(map_keys(om), om, wm))
 
+# Step `csinc`/`csinv` for AArch64 R1-R4 GC-root verification: proves a GC-safe tagged result only when `r2` holds an
+# exact tracked 48-bit constant whose transformed value (`v2 + 1` or `~v2`) passes `xav-a64-gc-const-tag-p` alongside tagged `r1`.
+# local
+def xav_a64_gc_step_csop(op: str, ins: list[Any], st0: list[Any]) -> list[Any]:
+    rd = xav_i1(ins)
+    r1 = xav_i2(ins)
+    r2 = xav_i3(ins)
+    if (not (al_truthy(fixnump(rd)) and al_truthy(fixnump(r1)) and al_truthy(fixnump(r2)))):
+        return st0
+    else:
+        cs = al_at(st0, 9)
+        v2 = (0 if al_num_eq(r2, 31) else (cs.get(r2) if (r2 in cs) else None))
+        v2p = (
+            (al_wrap((v2 + 1)) if al_eq(op, sym("csinc")) else (v2 ^ -1))
+            if (al_truthy(fixnump(v2)) and (v2 >= -140737488355328) and (v2 < 140737488355327))
+            else None
+        )
+        r2_tag = (xav_a64_gc_const_tag_p(v2p) if al_truthy(fixnump(v2p)) else None)
+        r2_fx = (al_bool(al_num_eq((v2p & 7), 0)) if al_truthy(fixnump(v2p)) else None)
+        is_tag = (r2_tag if al_truthy(xav_a64_gc_reg_tag_p(r1, al_at(st0, 4))) else None)
+        is_pf = (r2_fx if al_truthy(xav_a64_gc_reg_pfix_p(r1, al_at(st0, 14))) else None)
+        is_nfx = (
+            al_or(xav_a64_gc_reg_nfx_p(r1, al_at(st0, 5)), lambda: al_bool((not al_truthy(r2_fx))))
+            if al_truthy(is_tag)
+            else None
+        )
+        return xav_a64_gc_upd_gpr(st0, rd, is_tag, is_nfx, is_pf, None, None, 0, -2)
+
 # Step constant/move/select/immediate GPR updates for AArch64 R1-R4 value-kind verification.
 # local
 def xav_a64_gc_step_gpr(ins: list[Any], st0: list[Any]) -> list[Any]:
@@ -4589,6 +4617,8 @@ def xav_a64_gc_step_gpr(ins: list[Any], st0: list[Any]) -> list[Any]:
         else:
             is_pf = (xav_a64_gc_reg_pfix_p(r2, pfix) if al_truthy(xav_a64_gc_reg_pfix_p(r1, pfix)) else None)
             return xav_a64_gc_upd_gpr(st0, rd, is_pf, None, is_pf, None, None, 0, -2)
+    elif (al_eq(op, sym("csinc")) or al_eq(op, sym("csinv"))):
+        return xav_a64_gc_step_csop(op, ins, st0)
     elif al_eq(op, sym("adr-ldr-x")):
         if al_truthy(fixnump(xav_i1(ins))):
             return xav_a64_gc_upd_gpr(st0, xav_i1(ins), True, None, None, None, None, 0, -2)

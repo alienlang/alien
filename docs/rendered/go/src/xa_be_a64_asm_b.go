@@ -4861,8 +4861,12 @@ func xaBeA64PeepRunR6G6(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 			curC := func() any { if ((!alTruthy(hasMovk)) && (!(cval == nil)) && (d < 31) && (!(alHead(kt) == nil))) { return xaBeA64PeepAlGet(d, alHead(kt)) }; return nil }()
 			sig := func() any { if ((d < 31) && (!(d == 29))) { return []any{-1, op, imm, hw} }; return nil }()
 			cur := func() any { if ((sig == nil) || (andM == nil)) { return nil }; return xaBeA64PeepAlGet(d, andM) }()
-			if (((!(sig == nil)) && alEqual(cur, sig)) ||
-				((!alTruthy(hasMovk)) && (!(cval == nil)) && numberp(curC) && (curC == cval))) {
+			if ((!(alEq(op, alSym("movz")) &&
+					(d == 0) &&
+					pairp(r1) &&
+					alEqual(alHead(r1), []any{alSym("bl"), "rt_alloc"}))) &&
+				(((!(sig == nil)) && alEqual(cur, sig)) ||
+					((!alTruthy(hasMovk)) && (!(cval == nil)) && numberp(curC) && (curC == cval)))) {
 				return xaBeA64PeepRunR6(
 					r1,
 					cfg,

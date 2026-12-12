@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 152 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -5113,6 +5113,38 @@ function xavA64GcStepGprAlu(ins: readonly unknown[], st0: readonly unknown[]): r
   }
 }
 
+/**
+ * Step `csinc`/`csinv` for AArch64 R1-R4 GC-root verification: proves a GC-safe tagged result only when `r2` holds an
+ * exact tracked 48-bit constant whose transformed value (`v2 + 1` or `~v2`) passes `xav-a64-gc-const-tag-p` alongside tagged `r1`.
+ */
+// local
+function xavA64GcStepCsop(op: string, ins: readonly unknown[], st0: readonly unknown[]): readonly unknown[] {
+  const rd = xavI1(ins);
+  const r1 = xavI2(ins);
+  const r2 = xavI3(ins);
+  if ((!(al_truthy(fixnump(rd)) && al_truthy(fixnump(r1)) && al_truthy(fixnump(r2))))) {
+    return st0;
+  } else {
+    const cs = al_at(st0, 9n);
+    const v2 = ((r2 === 31n) ? 0n : (cs.has(r2) ? (cs.get(r2) ?? null) : null));
+    const v2p = (
+      (al_truthy(fixnump(v2)) && (v2 >= -140737488355328n) && (v2 < 140737488355327n))
+        ? (al_eq(op, sym("csinc")) ? al_wrap((v2 + 1n)) : (v2 ^ -1n))
+        : null
+    );
+    const r2Tag = (al_truthy(fixnump(v2p)) ? xavA64GcConstTagP(v2p) : null);
+    const r2Fx = (al_truthy(fixnump(v2p)) ? al_bool(((v2p & 7n) === 0n)) : null);
+    const isTag = (al_truthy(xavA64GcRegTagP(r1, al_at(st0, 4n))) ? r2Tag : null);
+    const isPf = (al_truthy(xavA64GcRegPfixP(r1, al_at(st0, 14n))) ? r2Fx : null);
+    const isNfx = (
+      al_truthy(isTag)
+        ? al_or(xavA64GcRegNfxP(r1, al_at(st0, 5n)), () => al_bool((!al_truthy(r2Fx))))
+        : null
+    );
+    return xavA64GcUpdGpr(st0, rd, isTag, isNfx, isPf, null, null, 0n, -2n);
+  }
+}
+
 /** Step constant/move/select/immediate GPR updates for AArch64 R1-R4 value-kind verification. */
 // local
 function xavA64GcStepGpr(ins: readonly unknown[], st0: readonly unknown[]): readonly unknown[] {
@@ -5236,6 +5268,8 @@ function xavA64GcStepGpr(ins: readonly unknown[], st0: readonly unknown[]): read
       const isPf = (al_truthy(xavA64GcRegPfixP(r1, pfix)) ? xavA64GcRegPfixP(r2, pfix) : null);
       return xavA64GcUpdGpr(st0, rd, isPf, null, isPf, null, null, 0n, -2n);
     }
+  } else if ((al_eq(op, sym("csinc")) || al_eq(op, sym("csinv")))) {
+    return xavA64GcStepCsop(op, ins, st0);
   } else if (al_eq(op, sym("adr-ldr-x"))) {
     if (al_truthy(fixnump(xavI1(ins)))) {
       return xavA64GcUpdGpr(st0, xavI1(ins), true, null, null, null, null, 0n, -2n);

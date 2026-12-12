@@ -2893,8 +2893,9 @@ fn xa_be_a64_peep_run_r6_g6(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             };
             let sig = (if ((d < 31) && (!(d == 29))) { vec![-1, op, imm, hw] } else { None });
             let cur = (if (sig.is_none() || and_m.is_none()) { None } else { xa_be_a64_peep_al_get(d, and_m) });
-            if (((!sig.is_none()) && (cur == sig)) ||
-                ((!al_truthy(&(has_movk))) && (!cval.is_none()) && numberp(cur_c) && (cur_c == cval))) {
+            if ((!(al_eq(op, sym("movz")) && (d == 0) && pairp(r1) && (head(r1) == vec![sym("bl"), "rt_alloc"]))) &&
+                (((!sig.is_none()) && (cur == sig)) ||
+                    ((!al_truthy(&(has_movk))) && (!cval.is_none()) && numberp(cur_c) && (cur_c == cval)))) {
                 xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
             } else {
                 let cm1 = if ((d < 31) && (!copy_m.is_none())) {

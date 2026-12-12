@@ -5174,11 +5174,15 @@ xa_be_a64_peep_run_r6_g6(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                     true -> nil;
                     false -> xa_be_a64_peep_al_get(D_1, AndM)
                 end,
-                case (((not (Sig =:= nil orelse Sig =:= [])) andalso (Cur =:= Sig)) orelse
-                    ((not al_truthy(HasMovk)) andalso
-                        (not (Cval =:= nil orelse Cval =:= [])) andalso
-                        is_number(CurC) andalso
-                        (CurC =:= Cval))) of
+                case ((not ((Op =:= movz) andalso
+                        (D_1 =:= 0) andalso
+                        (is_list(R1) andalso R1 =/= []) andalso
+                        (al_car(R1) =:= [bl, "rt_alloc"]))) andalso
+                    (((not (Sig =:= nil orelse Sig =:= [])) andalso (Cur =:= Sig)) orelse
+                        ((not al_truthy(HasMovk)) andalso
+                            (not (Cval =:= nil orelse Cval =:= [])) andalso
+                            is_number(CurC) andalso
+                            (CurC =:= Cval)))) of
                     true ->
                         xa_be_a64_peep_run_r6(
                             R1,
