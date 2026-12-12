@@ -407,16 +407,9 @@
                       (t 0))))
       (if (or (fx= elem-sz 0) (not (fx= (pqm/leaf-rep leaf) 0)) (not (chunk-proven-nonnull-p ch)))
         nil
-        ;; Fast Path A: Zero-Map streaming V1 PageHeader + direct Snappy/ZSTD PLAIN inflate (single INT64 lane pass!).
-        (let* ((ip (pff/dw-pq-fast-inflate-plain-page ty raw-s ch rows))
-               (zfast (if (null ip) nil
-                        (let ((buf (car ip)) (vstart (cdr ip)))
-                          (fast-chunk-checked
-                            (cond
-                              ((fx= pty 1) (c/ChunkI32 (bytes-to-i32-vec buf vstart rows) nil))
-                              ((fx= pty 2) (c/ChunkI64 (bytes-to-i64-vec buf vstart rows) nil))
-                              (t (c/ChunkF64 (bytes-to-f64-vec buf vstart rows) nil)))
-                            rows zlo zhi)))))
+        ;; Fast Path A: Zero-Map streaming V1 PageHeader + direct Snappy/ZSTD PLAIN decode (single- & multi-page!).
+        (let* ((c0 (pff/dw-pq-fast-decode-plain-chunk ty raw-s ch rows))
+               (zfast (if (null c0) nil (fast-chunk-checked c0 rows zlo zhi))))
           (if (not (null zfast))
             zfast
             (match (pqp/scan-chunk raw-s sh-ch bg)
@@ -1005,37 +998,12 @@
   ;; Direct-on-Plain-Page Zero-Copy Fused Aggregators (PQ3, PQ4, PQ5 -> 0 memcpy!)
   ;; ---------------------------------------------------------------------------
 
-  ;; Inflate one projected column ci of RG ri in WkTask directly into (str . value-offset), or nil to fall back.
-  (def- inflate-wk-plain ((sc s/DwSchema) (wt WkTask) (pos-map i64-vec) (n-cols i64) (ri i64) (ci i64)) -> (? (pair str i64))
+  ;; Fetch `(raw-str . Chunk)` for projected column `ci` of RG `ri` in `wt`, or nil if absent/empty.
+  (def- wk-raw-ch ((wt WkTask) (pos-map i64-vec) (n-cols i64) (ri i64) (ci i64)) -> (? (pair str pqm/Chunk))
     (let ((slot (i64-vec-ref pos-map ci)))
-      (if (fx< slot 0)
-        nil
-        (let* ((idx (fx+ (fx* ri n-cols) slot))
-               (raw-u (at (wktask-bufs wt) idx)))
-          (if (fx= (u8-vec-len raw-u) 0)
-            nil
-            (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci)))
-                  (ch (at (wktask-chunks wt) idx))
-                  (rows (i64-vec-ref (wktask-rg-rows wt) ri)))
-              (pff/dw-pq-fast-inflate-plain-page ty (u8->str raw-u) ch rows)))))))
-
-  ;; Inflate one projected i32 column ci of RG ri directly to i32-vec (0 DwColChunk/DwStripe/zone wrapper!), or nil.
-  (def- inflate-wk-i32 ((sc s/DwSchema) (wt WkTask) (pos-map i64-vec) (n-cols i64) (ri i64) (ci i64)) -> (? i32-vec)
-    (let ((ip (inflate-wk-plain sc wt pos-map n-cols ri ci)))
-      (if (null ip) nil (bytes-to-i32-vec (car ip) (cdr ip) (i64-vec-ref (wktask-rg-rows wt) ri)))))
-
-  ;; Inflate one projected f64 column ci of RG ri directly to f64-vec (0 DwColChunk/DwStripe/zone wrapper!), or nil.
-  (def- inflate-wk-f64 ((sc s/DwSchema) (wt WkTask) (pos-map i64-vec) (n-cols i64) (ri i64) (ci i64)) -> (? f64-vec)
-    (let ((ip (inflate-wk-plain sc wt pos-map n-cols ri ci)))
-      (if (null ip) nil (bytes-to-f64-vec (car ip) (cdr ip) (i64-vec-ref (wktask-rg-rows wt) ri)))))
-
-  ;; True iff every lane of i32-vec v lies in [lo, hi] (AVX2 i32-vec-mask-range + u8-vec-sum).
-  (def- i32v-in-range-p ((v i32-vec) (n i64) (lo i64) (hi i64)) -> bool
-    (or (fx<= n 0)
-        (and (fx<= lo -2147483648) (fx>= hi 2147483647))
-        (mask-full-p (i32-vec-mask-range v 0 n (if (fx< lo -2147483648) -2147483648 lo)
-                                         (if (fx> hi 2147483647) 2147483647 hi))
-                     n)))
+      (if (fx< slot 0) nil
+        (let* ((idx (fx+ (fx* ri n-cols) slot)) (raw-u (at (wktask-bufs wt) idx)))
+          (if (fx= (u8-vec-len raw-u) 0) nil (cons (u8->str raw-u) (at (wktask-chunks wt) idx)))))))
 
   ;; True iff column ci of RG ri was elided during read (empty u8-vec = interior RG proven all-matching).
   (def- wk-col-elided-p ((wt WkTask) (pos-map i64-vec) (n-cols i64) (ri i64) (ci i64)) -> bool
@@ -1213,62 +1181,6 @@
             (c# (f64+ (f64-vec-ref ,prices b42#) ,ch)))
        (f64-vec-set (f64-vec-set (f64-vec-set ,prices ,b4 e#) b41# d#) b42# c#)))
 
-  ;; Zero-based unfiltered Q1 inner loop over i32-vec/f64-vec (11 args, BCE-friendly, 0 per-row key bounds checks!).
-  (def- dq1-all-z0-lp ((vg0 i32-vec) (vg1 i32-vec) (vq i32-vec) (ve f64-vec) (vd f64-vec) (vt f64-vec)
-                       (sp1 i64) (i i64) (n i64)
-                       (cs !i64-vec) (prices !f64-vec)) -> DirectQ1Acc
-    (if (fx>= i n)
-      (make-directq1acc cs prices)
-      (let* ((sl (fx+ (fx* (i32-vec-ref vg0 i) sp1) (i32-vec-ref vg1 i)))
-             (b2 (fxshl sl 1))
-             (b4 (fxshl sl 2))
-             (q (i32-vec-ref vq i))
-             (ep (f64-vec-ref ve i))
-             (dc (f64-vec-ref vd i))
-             (dp (f64* ep (f64- 1.0 dc)))
-             (ch (f64* dp (f64+ 1.0 (f64-vec-ref vt i)))))
-        (dq1-all-z0-lp vg0 vg1 vq ve vd vt sp1 (fx+ i 1) n
-                       (dq1-add-cs cs b2 1 q)
-                       (dq1-add-prices prices b4 ep dp ch)))))
-
-  ;; General-offset unfiltered Q1 inner loop over i32-vec/f64-vec (non-zero min0/min1, keys pre-verified by AVX2).
-  (def- dq1-all-gen-lp ((vg0 i32-vec) (vg1 i32-vec) (vq i32-vec) (ve f64-vec) (vd f64-vec) (vt f64-vec)
-                        (lo0 i64) (lo1 i64) (sp1 i64) (i i64) (n i64)
-                        (cs !i64-vec) (prices !f64-vec)) -> DirectQ1Acc
-    (if (fx>= i n)
-      (make-directq1acc cs prices)
-      (let* ((sl (fx+ (fx* (fx- (i32-vec-ref vg0 i) lo0) sp1) (fx- (i32-vec-ref vg1 i) lo1)))
-             (b2 (fxshl sl 1)) (b4 (fxshl sl 2))
-             (q (i32-vec-ref vq i))
-             (ep (f64-vec-ref ve i))
-             (dc (f64-vec-ref vd i))
-             (dp (f64* ep (f64- 1.0 dc)))
-             (ch (f64* dp (f64+ 1.0 (f64-vec-ref vt i)))))
-        (dq1-all-gen-lp vg0 vg1 vq ve vd vt lo0 lo1 sp1 (fx+ i 1) n
-                        (dq1-add-cs cs b2 1 q)
-                        (dq1-add-prices prices b4 ep dp ch)))))
-
-  ;; Filtered Q1 inner loop over i32-vec/f64-vec (boundary RG; keys pre-verified by AVX2).
-  (def- dq1-filt-lp ((vf i32-vec) (flo i64) (fhi i64)
-                     (vg0 i32-vec) (vg1 i32-vec) (vq i32-vec) (ve f64-vec) (vd f64-vec) (vt f64-vec)
-                     (lo0 i64) (lo1 i64) (sp1 i64) (i i64) (n i64)
-                     (cs !i64-vec) (prices !f64-vec)) -> DirectQ1Acc
-    (if (fx>= i n)
-      (make-directq1acc cs prices)
-      (let ((fv (i32-vec-ref vf i)))
-        (if (or (fx< fv flo) (fx> fv fhi))
-          (dq1-filt-lp vf flo fhi vg0 vg1 vq ve vd vt lo0 lo1 sp1 (fx+ i 1) n cs prices)
-          (let* ((sl (fx+ (fx* (fx- (i32-vec-ref vg0 i) lo0) sp1) (fx- (i32-vec-ref vg1 i) lo1)))
-                 (b2 (fxshl sl 1)) (b4 (fxshl sl 2))
-                 (q (i32-vec-ref vq i))
-                 (ep (f64-vec-ref ve i))
-                 (dc (f64-vec-ref vd i))
-                 (dp (f64* ep (f64- 1.0 dc)))
-                 (ch (f64* dp (f64+ 1.0 (f64-vec-ref vt i)))))
-            (dq1-filt-lp vf flo fhi vg0 vg1 vq ve vd vt lo0 lo1 sp1 (fx+ i 1) n
-                         (dq1-add-cs cs b2 1 q)
-                         (dq1-add-prices prices b4 ep dp ch)))))))
-
   ;; Merge DirectQ1Acc list left-to-right into a single DirectQ1Acc (preserving exact FP reduction order).
   (def- dq1-merge-slot ((src DirectQ1Acc) (rest (list DirectQ1Acc)) (i i64) (sp i64)
                         (cs !i64-vec) (prices !f64-vec)) -> DirectQ1Acc
@@ -1289,40 +1201,25 @@
       ((null (cdr rs)) (car rs))
       (t (dq1-merge-slot (car rs) (cdr rs) 0 sp (i64-vec-make (fxshl sp 1) 0) (f64-vec-make (fxshl sp 2) 0.0)))))
 
-  ;; Run one RG ri directly on inflated i32-vec/f64-vec for DirectQ1Plan; returns nil on non-PLAIN or lying-footer hit.
-  (def- dq1-one-rg ((sc s/DwSchema) (dq DirectQ1Plan) (pos-map i64-vec) (n-cols i64) (wt WkTask) (ri i64)) -> (? DirectQ1Acc)
-    (let* ((rows (i64-vec-ref (wktask-rg-rows wt) ri))
-           (lo0 (directq1plan-min0 dq))
-           (sp0 (directq1plan-span0 dq))
-           (lo1 (directq1plan-min1 dq))
-           (sp1 (directq1plan-span1 dq))
-           (sp (fx* sp0 sp1))
-           (vg0 (inflate-wk-i32 sc wt pos-map n-cols ri (directq1plan-g0 dq)))
-           (vg1 (if (null vg0) nil (inflate-wk-i32 sc wt pos-map n-cols ri (directq1plan-g1 dq)))))
-      (if (or (null vg0) (null vg1)
-              (not (i32v-in-range-p vg0 rows lo0 (fx- (fx+ lo0 sp0) 1)))
-              (not (i32v-in-range-p vg1 rows lo1 (fx- (fx+ lo1 sp1) 1))))
-        nil
-        (let* ((vq (inflate-wk-i32 sc wt pos-map n-cols ri (directq1plan-c-qty dq)))
-               (ve (if (null vq) nil (inflate-wk-f64 sc wt pos-map n-cols ri (directq1plan-c-ep dq))))
-               (vd (if (null ve) nil (inflate-wk-f64 sc wt pos-map n-cols ri (directq1plan-c-disc dq))))
-               (vt (if (null vd) nil (inflate-wk-f64 sc wt pos-map n-cols ri (directq1plan-c-tax dq)))))
-          (if (or (null vq) (null ve) (null vd) (null vt))
-            nil
-            (let* ((fc (directq1plan-fcol dq))
-                   (need-f (and (fx>= fc 0) (not (wk-col-elided-p wt pos-map n-cols ri fc))))
-                   (vf (if need-f (inflate-wk-i32 sc wt pos-map n-cols ri fc) nil)))
-              (if (and need-f (null vf))
-                nil
-                (let (((cs !i64-vec) (i64-vec-make (fxshl sp 1) 0))
-                      ((prices !f64-vec) (f64-vec-make (fxshl sp 2) 0.0)))
-                  (cond
-                    ((not (null vf))
-                     (dq1-filt-lp vf (directq1plan-flo dq) (directq1plan-fhi dq) vg0 vg1 vq ve vd vt lo0 lo1 sp1 0 rows cs prices))
-                    ((and (fx= lo0 0) (fx= lo1 0))
-                     (dq1-all-z0-lp vg0 vg1 vq ve vd vt sp1 0 rows cs prices))
-                    (t
-                     (dq1-all-gen-lp vg0 vg1 vq ve vd vt lo0 lo1 sp1 0 rows cs prices)))))))))))
+  ;; Run one RG ri via zero-copy lockstep page-streaming Q1 (0 vec allocs); returns nil to fall back to D2Q1Plan.
+  (def- dq1-one-rg ((_sc s/DwSchema) (dq DirectQ1Plan) (pos-map i64-vec) (n-cols i64) (wt WkTask) (ri i64)) -> (? DirectQ1Acc)
+    (let* ((rows (i64-vec-ref (wktask-rg-rows wt) ri)) (fc (directq1plan-fcol dq))
+           (need-f (and (fx>= fc 0) (not (wk-col-elided-p wt pos-map n-cols ri fc))))
+           (pg0 (wk-raw-ch wt pos-map n-cols ri (directq1plan-g0 dq)))
+           (pg1 (if (null pg0) nil (wk-raw-ch wt pos-map n-cols ri (directq1plan-g1 dq))))
+           (pq (if (null pg1) nil (wk-raw-ch wt pos-map n-cols ri (directq1plan-c-qty dq))))
+           (pe (if (null pq) nil (wk-raw-ch wt pos-map n-cols ri (directq1plan-c-ep dq))))
+           (pd (if (null pe) nil (wk-raw-ch wt pos-map n-cols ri (directq1plan-c-disc dq))))
+           (pt (if (null pd) nil (wk-raw-ch wt pos-map n-cols ri (directq1plan-c-tax dq))))
+           (pf (if (or (null pt) (not need-f)) nil (wk-raw-ch wt pos-map n-cols ri fc))))
+      (if (or (null pg0) (null pg1) (null pq) (null pe) (null pd) (null pt) (and need-f (null pf))) nil
+        (let ((sr (pff/dw-pq-fast-stream-q1-rg rows (directq1plan-min0 dq) (directq1plan-span0 dq)
+                                               (directq1plan-min1 dq) (directq1plan-span1 dq)
+                                               (directq1plan-flo dq) (directq1plan-fhi dq)
+                                               (car pg0) (cdr pg0) (car pg1) (cdr pg1) (car pq) (cdr pq)
+                                               (car pe) (cdr pe) (car pd) (cdr pd) (car pt) (cdr pt)
+                                               (if (null pf) nil (car pf)) (if (null pf) nil (cdr pf)))))
+          (if (null sr) nil (make-directq1acc (car sr) (cdr sr)))))))
 
   ;; Worker loop for DirectQ1Plan folding each RG into one running DirectQ1Acc (O(1) RAM <= 384 KiB/worker!).
   (def- wk-direct-q1-lp ((sc s/DwSchema) (dq DirectQ1Plan) (pos-map i64-vec) (n-cols i64)
@@ -1467,84 +1364,46 @@
         ((and (fx= na 2) (not (null pp)))
          (let ((s0 (pvec-ref aggs 0)) (s1 (pvec-ref aggs 1)) (fr (match-i32-rng pp)))
            (if (or (null fr) (fx< (vec-ref fr 0) 0)
-                   (not (dw-i32-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (vec-ref fr 0))))))
+                   (not (dw-i32-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (vec-ref fr 0)))))
+                   (not (match (p/dwaggspec-op s0) (p/AggCountStar t) (_ nil)))
+                   (not (match (p/dwaggspec-op s1) (p/AggSum t) (_ nil))))
              nil
-             (let* ((is-cnt (match (p/dwaggspec-op s0) (p/AggCountStar t) (_ nil)))
-                    (ex1 (p/dwaggspec-expr s1))
-                    (dp (match (p/dwaggspec-op s1) (p/AggSum (if (null ex1) nil (match-dp-cols ex1))) (_ nil))))
-               (if (and is-cnt (not (null dp))
-                        (dw-f64-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (car dp))))
-                        (dw-f64-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (cdr dp)))))
-                 (make-directglobplan 1 (vec-ref fr 0) (vec-ref fr 1) (vec-ref fr 2) -1 0.0 0.0 -1 0 0 (car dp) (cdr dp))
-                 nil)))))
+             (let ((ex1 (p/dwaggspec-expr s1)) (c1 (p/dwaggspec-col s1)))
+               (cond
+                 ((and (null ex1) (fx>= c1 0) (dw-f64-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) c1))))
+                  (make-directglobplan 1 (vec-ref fr 0) (vec-ref fr 1) (vec-ref fr 2) -1 0.0 0.0 -1 0 0 c1 -1))
+                 ((not (null ex1))
+                  (let ((dp (match-dp-cols ex1)))
+                    (if (and (not (null dp)) (dw-f64-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (car dp))))
+                             (dw-f64-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (cdr dp)))))
+                      (make-directglobplan 1 (vec-ref fr 0) (vec-ref fr 1) (vec-ref fr 2) -1 0.0 0.0 -1 0 0 (car dp) (cdr dp)) nil)))
+                 (t nil))))))
         (t nil))))
 
-  ;; Fast interior-RG Q6 loop over i32-vec/f64-vec (10 args, BCE-friendly, short-circuits on disc -> qty -> ep).
-  (def- dglob-q6-all-lp ((vd f64-vec) (vq i32-vec) (ve f64-vec) (dlo f64) (dhi f64) (qhi i64)
-                         (i i64) (n i64) (acc f64) (cnt i64)) -> (pair f64 i64)
-    (if (fx>= i n) (cons acc cnt)
-      (let ((dc (f64-vec-ref vd i)))
-        (if (and (or (f64> dc dlo) (f64= dc dlo))
-                 (or (f64< dc dhi) (f64= dc dhi))
-                 (fx<= (i32-vec-ref vq i) qhi))
-          (dglob-q6-all-lp vd vq ve dlo dhi qhi (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref ve i) dc)) (fx+ cnt 1))
-          (dglob-q6-all-lp vd vq ve dlo dhi qhi (fx+ i 1) n acc cnt)))))
-
-  ;; Filtered Q6 loop over i32-vec/f64-vec (boundary RG; short-circuits shipdate -> disc -> qty -> ep).
-  (def- dglob-q6-filt-lp ((vf i32-vec) (lo0 i64) (hi0 i64)
-                          (vd f64-vec) (dlo f64) (dhi f64) (vq i32-vec) (qhi i64) (ve f64-vec)
-                          (i i64) (n i64) (acc f64) (cnt i64)) -> (pair f64 i64)
-    (if (fx>= i n) (cons acc cnt)
-      (let ((v (i32-vec-ref vf i)))
-        (if (or (fx< v lo0) (fx> v hi0))
-          (dglob-q6-filt-lp vf lo0 hi0 vd dlo dhi vq qhi ve (fx+ i 1) n acc cnt)
-          (let ((dc (f64-vec-ref vd i)))
-            (if (and (or (f64> dc dlo) (f64= dc dlo))
-                     (or (f64< dc dhi) (f64= dc dhi))
-                     (fx<= (i32-vec-ref vq i) qhi))
-              (dglob-q6-filt-lp vf lo0 hi0 vd dlo dhi vq qhi ve (fx+ i 1) n
-                                (f64+ acc (f64* (f64-vec-ref ve i) dc)) (fx+ cnt 1))
-              (dglob-q6-filt-lp vf lo0 hi0 vd dlo dhi vq qhi ve (fx+ i 1) n acc cnt)))))))
-
-  ;; Fast interior-RG Range+Count+M1M loop over f64-vec (5 args all in registers, BCE-friendly!).
-  (def- dglob-m1m-all-lp ((ve f64-vec) (vd f64-vec) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx>= i n) acc
-      (dglob-m1m-all-lp ve vd (fx+ i 1) n
-                        (f64+ acc (f64* (f64-vec-ref ve i) (f64- 1.0 (f64-vec-ref vd i)))))))
-
-  ;; Filtered Range+Count+M1M loop over i32-vec/f64-vec (boundary RG).
-  (def- dglob-m1m-filt-lp ((vf i32-vec) (lo0 i64) (hi0 i64) (ve f64-vec) (vd f64-vec)
-                           (i i64) (n i64) (acc f64) (cnt i64)) -> (pair f64 i64)
-    (if (fx>= i n) (cons acc cnt)
-      (let ((v (i32-vec-ref vf i)))
-        (if (or (fx< v lo0) (fx> v hi0))
-          (dglob-m1m-filt-lp vf lo0 hi0 ve vd (fx+ i 1) n acc cnt)
-          (dglob-m1m-filt-lp vf lo0 hi0 ve vd (fx+ i 1) n
-                             (f64+ acc (f64* (f64-vec-ref ve i) (f64- 1.0 (f64-vec-ref vd i)))) (fx+ cnt 1))))))
-
-  ;; Run one RG ri directly on inflated i32-vec/f64-vec for DirectGlobPlan; returns nil on any non-PLAIN hit.
-  (def- dglob-one-rg ((sc s/DwSchema) (dg DirectGlobPlan) (pos-map i64-vec) (n-cols i64) (wt WkTask) (ri i64)) -> (? (pair f64 i64))
-    (let* ((rows (i64-vec-ref (wktask-rg-rows wt) ri))
-           (fc0 (directglobplan-fc0 dg))
+  ;; Run one RG ri via zero-copy lockstep page-streaming for DirectGlobPlan (PQ2/PQ3/PQ5); returns nil to fall back.
+  (def- dglob-one-rg ((_sc s/DwSchema) (dg DirectGlobPlan) (pos-map i64-vec) (n-cols i64) (wt WkTask) (ri i64)) -> (? (pair f64 i64))
+    (let* ((rows (i64-vec-ref (wktask-rg-rows wt) ri)) (fc0 (directglobplan-fc0 dg))
            (need-f0 (and (fx>= fc0 0) (not (wk-col-elided-p wt pos-map n-cols ri fc0))))
-           (vf (if need-f0 (inflate-wk-i32 sc wt pos-map n-cols ri fc0) nil))
-           (ve (if (and need-f0 (null vf)) nil (inflate-wk-f64 sc wt pos-map n-cols ri (directglobplan-c-ep dg))))
-           (vd (if (null ve) nil (inflate-wk-f64 sc wt pos-map n-cols ri (directglobplan-c-disc dg)))))
+           (pf (if need-f0 (wk-raw-ch wt pos-map n-cols ri fc0) nil))
+           (pe (if (and need-f0 (null pf)) nil (wk-raw-ch wt pos-map n-cols ri (directglobplan-c-ep dg))))
+           (rf (if (null pf) nil (car pf))) (cf (if (null pf) nil (cdr pf)))
+           (lo0 (directglobplan-lo0 dg)) (hi0 (directglobplan-hi0 dg)) (cd (directglobplan-c-disc dg)))
       (cond
-        ((or (null ve) (null vd)) nil)
-        ((fx= (directglobplan-kind dg) 1)
-         (if (null vf)
-           (cons (dglob-m1m-all-lp ve vd 0 rows 0.0) rows)
-           (dglob-m1m-filt-lp vf (directglobplan-lo0 dg) (directglobplan-hi0 dg) ve vd 0 rows 0.0 0)))
+        ((null pe) nil)
+        ((and (fx= (directglobplan-kind dg) 1) (fx< cd 0))
+         (pff/dw-pq-fast-stream-glob-sum-rg rows lo0 hi0 (car pe) (cdr pe) rf cf))
         (t
-         (let ((vq (inflate-wk-i32 sc wt pos-map n-cols ri (directglobplan-fc2 dg))))
+         (let ((pd (wk-raw-ch wt pos-map n-cols ri cd)))
            (cond
-             ((null vq) nil)
-             ((null vf)
-              (dglob-q6-all-lp vd vq ve (directglobplan-dlo dg) (directglobplan-dhi dg) (directglobplan-qhi dg) 0 rows 0.0 0))
+             ((null pd) nil)
+             ((fx= (directglobplan-kind dg) 1)
+              (pff/dw-pq-fast-stream-glob-m1m-rg rows lo0 hi0 (car pe) (cdr pe) (car pd) (cdr pd) rf cf))
              (t
-              (dglob-q6-filt-lp vf (directglobplan-lo0 dg) (directglobplan-hi0 dg)
-                                vd (directglobplan-dlo dg) (directglobplan-dhi dg) vq (directglobplan-qhi dg) ve 0 rows 0.0 0))))))))
+              (let ((pq (wk-raw-ch wt pos-map n-cols ri (directglobplan-fc2 dg))))
+                (if (null pq) nil
+                  (pff/dw-pq-fast-stream-glob-q6-rg rows lo0 hi0 (directglobplan-dlo dg) (directglobplan-dhi dg)
+                                                    (directglobplan-qhi dg) (car pd) (cdr pd) (car pq) (cdr pq)
+                                                    (car pe) (cdr pe) rf cf))))))))))
 
   ;; Worker loop for DirectGlobPlan across assigned RGs [ri..nr), merging left-to-right.
   (def- wk-direct-glob-lp ((sc s/DwSchema) (dg DirectGlobPlan) (pos-map i64-vec) (n-cols i64)
