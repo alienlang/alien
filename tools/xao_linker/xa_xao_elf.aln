@@ -447,7 +447,7 @@
                                 um0)))
                     (put (put mst-tr 7 um1) 8 (fx+ ptok 1))))
                  ((and (fx= depth (fx+ bdepth 4)) is-sym
-                       (or (equal tok "!unique") (equal tok "!vec") (equal tok "!map")
+                       (or (equal tok "!unique") (equal tok "!vec") (equal tok "!map") (equal tok "!record")
                            (equal tok "!i64-vec") (equal tok "!f64-vec") (equal tok "!f32-vec")
                            (equal tok "!i32-vec") (equal tok "!u8-vec"))
                        (fx= (at mst-tr 8) 2))
@@ -599,7 +599,7 @@
 ;;; 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
 ;;; 11:bor-bin (Wave-T18 exported `&` borrow masks)
 ;; Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
-(def xal-sig-scanner-ver () -> str "xsg8-scan-v9")
+(def xal-sig-scanner-ver () -> str "xsg8-scan-v10")
 
 ;; Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 (def xal-sig-entry-hash ((src-hash16 str)) -> str
