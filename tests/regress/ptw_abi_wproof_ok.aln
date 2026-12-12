@@ -43,6 +43,30 @@
     v
     (fill-pt (i64-vec-set v i i) p (fx+ i 1) n)))
 
+;; Closed-world len-lin loop twin for large-constant join and post-PWF loop-splice wproof regressions.
+(def- wproof-diff-sum ((rp i64-vec) (y f64-vec) (i i64) (acc f64)) -> f64
+  (if (< i (len y))
+    (wproof-diff-sum rp y (+ i 1)
+      (f64+ acc (f64* (f64-vec-ref y i) (f64 (- (i64-vec-ref rp (+ i 1)) (i64-vec-ref rp i))))))
+    acc))
+
+;; Multi-caller pure-scalar loop spliced by `xa-air-opt-l-inline-straight-mod` after PWF.
+(def- wproof-scalar-sum ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (wproof-scalar-sum (fx- k 1) (fx+ acc k))))
+
+;; Caller exercising a join over large (> 2^28) integer constants in a `wproof-calls` function plus a post-PWF loop tailcall.
+(def wproof-large-const-caller (rp y flag k)
+  (let* ((big (if flag 1000000007 2000000033))
+         (tag (if (= big 1000000007) 1 2)))
+    (if (= (len rp) (+ (len y) 1))
+      (let ((d (wproof-diff-sum rp y 0 0.0)))
+        (wproof-scalar-sum k (fx+ tag (f64->int d))))
+      -1)))
+
+;; Second caller so `wproof-scalar-sum` takes the multi-caller tail-loop splice path.
+(def wproof-scalar-keep ((k i64)) -> i64
+  (wproof-scalar-sum k 0))
+
 ;; Proper-list walker must still trap at runtime on a dotted pair.
 (def- walk-dotted ((xs list) (acc i64)) -> i64
   (if (null xs) acc (walk-dotted (cdr xs) (fx+ acc (car xs)))))
@@ -60,6 +84,11 @@
          (r3 (ptw-v2-str (i64-vec-make 16 0) 0 16 1 2 3
                1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 "hello"))
          (r4 (i64-vec-ref (fill-pt (i64-vec-make 16 0) (make-Pt 10 20) 0 16) 15))
-         (r5 (try-tag (lambda () (walk-dotted (cons 1 2) 0)))))
+         (r5 (try-tag (lambda () (walk-dotted (cons 1 2) 0))))
+         (rp (i64-vec-from-list (list 0 2 5 9)))
+         (yv (f64-vec-from-list (list 1.5 2.0 0.5)))
+         (r6 (wproof-large-const-caller rp yv t 4))
+         (r7 (wproof-large-const-caller rp yv nil 4))
+         (r8 (wproof-scalar-keep 4)))
     (mv-let (vm acc) (ptw-mv (i64-vec-make 16 0) 0 16 0)
-      (list r1 r2 r3 r4 r5 (i64-vec-ref vm 15) acc))))
+      (list r1 r2 r3 r4 r5 (i64-vec-ref vm 15) acc r6 r7 r8))))
