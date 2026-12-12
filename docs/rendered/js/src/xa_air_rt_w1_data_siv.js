@@ -1537,6 +1537,59 @@ function xaAirRtW1dSslotBuiltins() {
     ],
     [
       sym("routine"),
+      "rt_b_secret_slot_from_ffi",
+      [[sym("pv"), sym("val")], [sym("nv"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [sym("tailcall"), "rt_ffi_sb_cap_val"]
+      ],
+      [
+        sym("let*"),
+        [
+          [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+          [sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("p"), 0n],
+          [
+            sym("progn"),
+            [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_null_ptr"]],
+            [sym("ret"), [null]]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("or"), [sym("<"), sym("n"), 1n], [sym(">"), sym("n"), 96n]],
+          [
+            sym("progn"),
+            [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_sslot_bad"]],
+            [sym("ret"), [null]]
+          ]
+        ],
+        [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")],
+        [
+          sym("let"),
+          [[sym("h"), sym("i64"), [sym("call"), "rt_w1d_sslot_alloc_copy", sym("p"), sym("n")]]],
+          [
+            sym("if"),
+            [sym("=="), sym("h"), 0n],
+            [
+              sym("progn"),
+              [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_sslot_bad"]],
+              [sym("ret"), [null]]
+            ]
+          ],
+          [sym("ret"), [sym("fix-word"), [sym("shl"), sym("h"), 3n]]]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_b_secret_slot_random",
       [[sym("nv"), sym("val")]],
       sym("->"),

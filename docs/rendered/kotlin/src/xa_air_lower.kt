@@ -4392,6 +4392,9 @@ fun xaAirLRtBuiltinHi(hn: Any?): Any? {
         hn == "secret-slot-random" -> {
             return listOf(1L, 1L, "rt_b_secret_slot_random", "fs-ro")
         }
+        hn == "secret-slot-from-ffi" -> {
+            return listOf(2L, 2L, "rt_b_secret_slot_from_ffi", "ffi")
+        }
         hn == "sys-fd-read-ptr" -> {
             return listOf(3L, 3L, "rt_b_sys_fd_read_ptr", "io+ffi")
         }

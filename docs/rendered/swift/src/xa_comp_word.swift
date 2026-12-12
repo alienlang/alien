@@ -74,6 +74,8 @@ func xaWordBuiltinInfo(_ name: Any?) -> Any? {
         return [4, "rt_b_bytes_aes256_gcm_siv_open", "rt_clo_bytes_aes256_gcm_siv_open"]
     } else if name == "secret-slot-from-bytes" {
         return [1, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes"]
+    } else if name == "secret-slot-from-ffi" {
+        return [2, "rt_b_secret_slot_from_ffi", "rt_clo_secret_slot_from_ffi"]
     } else if name == "secret-slot-random" {
         return [1, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"]
     } else if name == "secret-slot-len" {
@@ -385,7 +387,7 @@ func xaWordRetType(_ hn: Any?, _ argc: Any?) -> Any? {
     } else if (argc == 1 &&
         (xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len")) != nil) {
         return 1
-    } else if (argc == 2 && hn == "secret-slot-concat") {
+    } else if (argc == 2 && (xaStrIn(hn, "secret-slot-concat", "secret-slot-from-ffi")) != nil) {
         return 1
     } else if (argc == 3 && hn == "secret-slot-slice") {
         return 1
@@ -499,6 +501,8 @@ func xaWordArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         return "str"
     } else if (argc == 1 && hn == "secret-slot-from-bytes") {
         return "str"
+    } else if (argc == 2 && hn == "secret-slot-from-ffi") {
+        return "int"
     } else if (argc == 1 &&
         (xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!")) != nil) {
         return 1
@@ -765,6 +769,7 @@ func xaWordRtKind(_ rtn: Any?) -> Any? {
             "rt_b_adler32_update",
             "rt_b_adler32_combine",
             "rt_b_secret_slot_from_bytes",
+            "rt_b_secret_slot_from_ffi",
             "rt_b_secret_slot_random",
             "rt_b_secret_slot_len",
             "rt_b_secret_slot_slice",
@@ -947,6 +952,7 @@ func xaWordRtArity2P(_ rtn: Any?) -> Any? {
             "rt_b_secret_slot_aes128_ecb",
             "rt_b_secret_slot_ct_eq",
             "rt_b_secret_slot_concat",
+            "rt_b_secret_slot_from_ffi",
             "rt_ext_bytes_u8_at",
             "rt_ext_bytes_u16_at",
             "rt_ext_bytes_u32_at",

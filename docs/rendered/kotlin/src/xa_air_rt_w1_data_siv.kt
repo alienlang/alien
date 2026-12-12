@@ -1340,6 +1340,59 @@ private fun xaAirRtW1dSslotBuiltins(): Any? {
         ),
         listOf(
             "routine",
+            "rt_b_secret_slot_from_ffi",
+            listOf(listOf("pv", "val"), listOf("nv", "val")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "if",
+                listOf("==", listOf("tc-load", "sandbox"), 2L),
+                listOf("tailcall", "rt_ffi_sb_cap_val")
+            ),
+            listOf(
+                "let*",
+                listOf(
+                    listOf("p", "i64", listOf("call", "rt_ffi_val_to_u64", "pv")),
+                    listOf("n", "i64", listOf("call", "rt_ffi_val_to_i64", "nv"))
+                ),
+                listOf(
+                    "if",
+                    listOf("==", "p", 0L),
+                    listOf(
+                        "progn",
+                        listOf("call-void", "rt_ffi_trap_msg", listOf("data", "rt_d_ffi_null_ptr")),
+                        listOf("ret", listOf(null))
+                    )
+                ),
+                listOf(
+                    "if",
+                    listOf("or", listOf("<", "n", 1L), listOf(">", "n", 96L)),
+                    listOf(
+                        "progn",
+                        listOf("call-void", "rt_fatal_str", listOf("data", "rt_d_sslot_bad")),
+                        listOf("ret", listOf(null))
+                    )
+                ),
+                listOf("call", "rt_ffi_ptr_add_raw", "p", "n"),
+                listOf(
+                    "let",
+                    listOf(listOf("h", "i64", listOf("call", "rt_w1d_sslot_alloc_copy", "p", "n"))),
+                    listOf(
+                        "if",
+                        listOf("==", "h", 0L),
+                        listOf(
+                            "progn",
+                            listOf("call-void", "rt_fatal_str", listOf("data", "rt_d_sslot_bad")),
+                            listOf("ret", listOf(null))
+                        )
+                    ),
+                    listOf("ret", listOf("fix-word", listOf("shl", "h", 3L)))
+                )
+            )
+        ),
+        listOf(
+            "routine",
             "rt_b_secret_slot_random",
             listOf(listOf("nv", "val")),
             "->",

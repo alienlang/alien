@@ -2653,15 +2653,18 @@ xa_op_required_cap(Hname0) ->
                                     (Nm =:= "sys-random-bytes") orelse
                                     (Nm =:= "secret-slot-random")) of
                                     true -> "fs-ro";
-                                    false -> case ((Nm =:= "sys-mkdir") orelse (Nm =:= "sys-rename") orelse (Nm =:= "sys-unlink")) of
-                                        true -> "fs-rw";
-                                        false -> case (Nm =:= "sys-exec") of
-                                            true -> "exec";
-                                            false -> case ((Nm =:= "spawn") orelse (Nm =:= "self") orelse (Nm =:= "send")) of
-                                                true -> "actors";
-                                                false -> case ((Nm =:= "shm-ring-attach") orelse (Nm =:= "shm-ring-call") orelse (Nm =:= "shm-ring-close")) of
-                                                    true -> "net";
-                                                    false -> nil
+                                    false -> case (Nm =:= "secret-slot-from-ffi") of
+                                        true -> "ffi";
+                                        false -> case ((Nm =:= "sys-mkdir") orelse (Nm =:= "sys-rename") orelse (Nm =:= "sys-unlink")) of
+                                            true -> "fs-rw";
+                                            false -> case (Nm =:= "sys-exec") of
+                                                true -> "exec";
+                                                false -> case ((Nm =:= "spawn") orelse (Nm =:= "self") orelse (Nm =:= "send")) of
+                                                    true -> "actors";
+                                                    false -> case ((Nm =:= "shm-ring-attach") orelse (Nm =:= "shm-ring-call") orelse (Nm =:= "shm-ring-close")) of
+                                                        true -> "net";
+                                                        false -> nil
+                                                    end
                                                 end
                                             end
                                         end

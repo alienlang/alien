@@ -824,7 +824,8 @@ private fun xavAmirEffectfulBuiltinSuffixP(suf: String): Boolean {
                     (stringEqAt(suf, 0L, "send")) != null ||
                     (stringEqAt(suf, 0L, "self")) != null ||
                     (stringEqAt(suf, 0L, "sleep")) != null ||
-                    (stringEqAt(suf, 0L, "secret_slot_random")) != null)
+                    (stringEqAt(suf, 0L, "secret_slot_random")) != null ||
+                    (stringEqAt(suf, 0L, "secret_slot_from_ffi")) != null)
             }
             116L -> {
                 return ((stringEqAt(suf, 0L, "tcp_")) != null ||
@@ -1669,6 +1670,7 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                     nm == "rt_b_secret_slot_aes128_ecb" ||
                     nm == "rt_b_secret_slot_ct_eq" ||
                     nm == "rt_b_secret_slot_concat" ||
+                    nm == "rt_b_secret_slot_from_ffi" ||
                     (xavStrStartsWithP(nm, "rt_b_strbuf_push_")) != null) -> {
                     return 2L
                 }

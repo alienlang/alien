@@ -4123,6 +4123,8 @@ export function xaAirLRtBuiltinHi(hn: unknown): unknown {
     return [1n, 1n, "rt_b_sys_random_bytes", "fs-ro"];
   } else if (al_equal(hn, "secret-slot-random")) {
     return [1n, 1n, "rt_b_secret_slot_random", "fs-ro"];
+  } else if (al_equal(hn, "secret-slot-from-ffi")) {
+    return [2n, 2n, "rt_b_secret_slot_from_ffi", "ffi"];
   } else if (al_equal(hn, "sys-fd-read-ptr")) {
     return [3n, 3n, "rt_b_sys_fd_read_ptr", "io+ffi"];
   } else if (al_equal(hn, "sys-fd-read-exact-ptr")) {

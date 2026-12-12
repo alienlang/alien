@@ -707,7 +707,8 @@ private func xavAmirEffectfulBuiltinSuffixP(_ suf: String) -> Bool {
                 (stringEqAt(suf, 0, "send")) != nil ||
                 (stringEqAt(suf, 0, "self")) != nil ||
                 (stringEqAt(suf, 0, "sleep")) != nil ||
-                (stringEqAt(suf, 0, "secret_slot_random")) != nil)
+                (stringEqAt(suf, 0, "secret_slot_random")) != nil ||
+                (stringEqAt(suf, 0, "secret_slot_from_ffi")) != nil)
         case 116:
             return ((stringEqAt(suf, 0, "tcp_")) != nil ||
                 (stringEqAt(suf, 0, "tcp6_")) != nil ||
@@ -1395,6 +1396,7 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_secret_slot_aes128_ecb" ||
             nm == "rt_b_secret_slot_ct_eq" ||
             nm == "rt_b_secret_slot_concat" ||
+            nm == "rt_b_secret_slot_from_ffi" ||
             (xavStrStartsWithP(nm, "rt_b_strbuf_push_")) != nil) {
             return 2
         } else if (nm == "rt_b_symbolp" ||
