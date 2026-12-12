@@ -284,15 +284,22 @@
                 (parse-readelf-sections-loop (cdr lines) (put m nm (vec addr off sz)) alloc1)
                 (parse-readelf-sections-loop (cdr lines) m alloc1)))))))))
 
+;; Strip '_', '-' and '.' separators from a lowercased symbol for normalized denylist matching.
+(def- norm-sym ((sym str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all (string-downcase sym) "_" "") "-" "") "." ""))
+
 ;; Check whether a symbol name matches any forbidden T0-excluded subsystem pattern.
 (def- sym-forbidden-p ((sym str)) -> bool
-  (let ((lo (string-downcase sym)))
-    (or (and (s/contains lo "flash")
-             (or (s/contains lo "erase") (s/contains lo "prog") (s/contains lo "write")
-                 (s/contains lo "wr") (s/contains lo "mut") (s/contains lo "unlock")
-                 (s/contains lo "wren")))
-        (and (or (s/contains lo "spinor") (s/contains lo "spinand"))
-             (or (s/contains lo "program") (s/contains lo "erase") (s/contains lo "write")))
+  (let ((lo (string-downcase sym))
+        (ns (norm-sym sym)))
+    (or (and (s/contains ns "flash")
+             (or (s/contains ns "erase") (s/contains ns "prog") (s/contains ns "write")
+                 (s/contains ns "wr") (s/contains ns "mut") (s/contains ns "unlock")
+                 (s/contains ns "wren")))
+        (and (or (s/contains ns "spinor") (s/contains ns "spinand"))
+             (or (s/contains ns "prog") (s/contains ns "erase") (s/contains ns "write")
+                 (s/contains ns "wr") (s/contains ns "mut") (s/contains ns "unlock")
+                 (s/contains ns "wren")))
         (s/contains lo "i2c")
         (s/contains lo "dma_eng")
         (s/contains lo "rng")
@@ -407,6 +414,43 @@
       (equal mnem ".short") (equal mnem ".long") (equal mnem ".quad")
       (equal mnem "(bad)")))
 
+;; Return true iff AT&T x86-64 operand list contains a negative displacement off %rsp or %esp (red-zone access).
+(def- x64-neg-sp-ref-p ((clean str)) -> bool
+  (or (x64-neg-disp-before-p clean "(%rsp") (x64-neg-disp-before-p clean "(%esp")))
+
+;; Scan clean for a '-' immediately preceding hex/dec digits before needle (e.g. "-0x2000(%rsp").
+(def- x64-neg-disp-before-p ((s str) (needle str)) -> bool
+  (x64-neg-disp-scan s needle 0))
+
+;; Recursive scan helper for x64-neg-disp-before-p.
+(def- x64-neg-disp-scan ((s str) (needle str) (from i64)) -> bool
+  (let ((pos (string-find s needle from)))
+    (cond
+      ((fx< pos 0) nil)
+      ((x64-has-minus-before s (fx- pos 1)) t)
+      (t (x64-neg-disp-scan s needle (fx+ pos 1))))))
+
+;; Walk backward over hex/dec/x digits before '(' and return true iff preceded by '-'.
+(def- x64-has-minus-before ((s str) (i i64)) -> bool
+  (if (fx< i 0)
+    nil
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 45) t)
+        ((or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))
+             (and (fx>= c 65) (fx<= c 70)) (fx= c 120) (fx= c 88))
+         (x64-has-minus-before s (fx- i 1)))
+        (t nil)))))
+
+;; Return true iff mnem is an x86-64 conditional jump mnemonic (je/jne/jl/jg/ja/jb/js/jns/jcc...).
+(def- x64-cond-jmp-p ((mnem str)) -> bool
+  (and (s/starts-with mnem "j") (not (equal mnem "jmp")) (not (equal mnem "jmpq"))))
+
+;; Return true iff mnem is an AArch64 conditional branch mnemonic (b.eq/b.ne/cbz/cbnz/tbz/tbnz).
+(def- a64-cond-br-p ((mnem str)) -> bool
+  (or (s/starts-with mnem "b.") (equal mnem "cbz") (equal mnem "cbnz")
+      (equal mnem "tbz") (equal mnem "tbnz")))
+
 ;; Parse one x86-64 objdump instruction line into (vec ok err-msg delta-bytes callee-or-nil is-tail).
 (def- analyze-x64-insn ((mnem str) (ops str) (cur str)) -> (vec any)
   (let ((clean (strip-op-comment ops "x64")))
@@ -415,9 +459,11 @@
        (vec nil (cat "disassembly data/bad directive in .text: " mnem " " ops) 0 nil nil))
       ((or (equal mnem "enter") (equal mnem "enterq"))
        (vec nil (cat "forbidden x86-64 enter instruction: " mnem " " ops) 0 nil nil))
-      ((or (equal mnem "push") (equal mnem "pushq"))
+      ((x64-neg-sp-ref-p clean)
+       (vec nil (cat "forbidden below-%rsp red-zone access: " mnem " " ops) 0 nil nil))
+      ((s/starts-with mnem "push")
        (vec t "" 8 nil nil))
-      ((or (equal mnem "pop") (equal mnem "popq") (equal mnem "leave") (equal mnem "leaveq"))
+      ((or (s/starts-with mnem "pop") (equal mnem "leave") (equal mnem "leaveq"))
        (vec t "" 0 nil nil))
       ((and (or (equal mnem "sub") (equal mnem "subq")) (s/ends-with clean ",%rsp"))
        (if (not (s/starts-with clean "$"))
@@ -452,6 +498,11 @@
              ((fx= (len tgt) 0) (vec nil (cat "unresolved x86-64 jump target: " ops) 0 nil nil))
              ((not (equal tgt cur)) (vec t "" 0 tgt t))
              (t (vec t "" 0 nil nil))))))
+      ((x64-cond-jmp-p mnem)
+       (let ((tgt (extract-angle-sym ops)))
+         (if (and (fx> (len tgt) 0) (not (equal tgt cur)))
+           (vec t "" 0 tgt t)
+           (vec t "" 0 nil nil))))
       ((and (x64-dest-is-sp-p ops)
             (not (or (equal mnem "cmp") (equal mnem "cmpq") (equal mnem "test") (equal mnem "testq"))))
        (vec nil (cat "unmodelled x86-64 stack write: " mnem " " ops) 0 nil nil))
@@ -467,6 +518,8 @@
     (cond
       ((bad-disasm-mnem-p mnem)
        (vec nil (cat "disassembly data/bad directive in .text: " mnem " " ops) 0 nil nil))
+      ((and (s/contains clean "[sp, #-") (not (s/contains clean "]!")))
+       (vec nil (cat "forbidden below-sp negative-offset memory access: " mnem " " ops) 0 nil nil))
       ((and (equal mnem "sub") (s/starts-with clean "sp, sp, "))
        (let ((arg (s/trim (sub clean 8 (len clean)))))
          (if (not (s/starts-with arg "#"))
@@ -519,6 +572,11 @@
            ((fx= (len tgt) 0) (vec nil (cat "unresolved AArch64 b target: " ops) 0 nil nil))
            ((not (equal tgt cur)) (vec t "" 0 tgt t))
            (t (vec t "" 0 nil nil)))))
+      ((a64-cond-br-p mnem)
+       (let ((tgt (extract-angle-sym ops)))
+         (if (and (fx> (len tgt) 0) (not (equal tgt cur)))
+           (vec t "" 0 tgt t)
+           (vec t "" 0 nil nil))))
       ((and (equal dst "sp")
             (not (or (equal mnem "cmp") (equal mnem "cmn") (equal mnem "tst"))))
        (vec nil (cat "unmodelled AArch64 stack write: " mnem " " ops) 0 nil nil))
