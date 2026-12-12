@@ -226,10 +226,16 @@
     (and (fx= (km/kmeans-iterations m) 10)
          (same-ints? (km/kmeans-labels m) p 0))))
 
+;; Verifies deep fixed-budget Hamerly/Lloyd iterations stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- kmeans-deep-lloyd-ok? () -> bool
+  (let ((m (unwrap (km/kmeans-fit-fixed (f64-vec-from-list (list 0.0 0.1 10.0 10.1)) 4 1 2 6000 7 nil))))
+    (fx= (km/kmeans-iterations m) 6000)))
+
 ;; Runs exact search, clustering, regression, classification, and validation checks.
 (def main () -> str
   (cond ((not (and (kd-case 3) (kd-case 8) (kd-case 12) (kd-case 16) (kd-case 17) (kd-edges))) (error "KD tree"))
-    ((not (and (kmeans) (kmeans-large-k?))) (error "k-means++")) ((not (gbdt nil)) (error "GBDT regression"))
+    ((not (and (kmeans) (kmeans-large-k?) (kmeans-deep-lloyd-ok?))) (error "k-means++"))
+    ((not (gbdt nil)) (error "GBDT regression"))
     ((not (gbdt t)) (error "GBDT classification")) ((not (rejects)) (error "invalid inputs"))
     ((not (tied-histograms?)) (error "tied histogram gains"))
     ((not (settled-fit?)) (error "fixed-budget Lloyd fit"))
