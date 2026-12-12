@@ -179,7 +179,8 @@
 ;; Strips optional --out-json PATH from argv, returning (positional-args . out-json).
 (def- split-args ((xs (list str)) (pos (list str)) (out str)) -> (pair (list str) str)
   (cond ((null xs) (cons (reverse pos) out))
-        ((and (equal (car xs) "--out-json") (pairp (cdr xs))) (split-args (cddr xs) pos (cadr xs)))
+        ((equal (car xs) "--out-json")
+         (if (null (cdr xs)) (error "--out-json requires a path") (split-args (cddr xs) pos (cadr xs))))
         (t (split-args (cdr xs) (cons (car xs) pos) out))))
 
 ;; Accepts only decimal values in a small positive range for repeat and block counts.

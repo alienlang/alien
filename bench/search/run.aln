@@ -78,8 +78,9 @@
 (def- split-out-json ((args (list str)) (out str) (pos (list str))) -> (pair str (list str))
   (cond
     ((null args) (cons out (reverse pos)))
-    ((and (equal (car args) "--out-json") (pairp (cdr args)))
-     (split-out-json (cddr args) (cadr args) pos))
+    ((equal (car args) "--out-json")
+     (if (null (cdr args)) (error "--out-json requires a path")
+       (split-out-json (cddr args) (cadr args) pos)))
     (t (split-out-json (cdr args) out (cons (car args) pos)))))
 
 ;; Parses an f64 field or returns -1.0 if empty.
