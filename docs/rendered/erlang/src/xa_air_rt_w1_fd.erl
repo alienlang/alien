@@ -206,12 +206,26 @@ xa_air_rt_w1f_fd_pread_routine() ->
                     ]
                 ],
                 [
-                    'let',
-                    [[oo, i64, ['-', ['val->i64', out], 2]]],
-                    [store, i64, ['i64->ptr', oo], 8, done],
-                    [store, i8, ['i64->ptr', ['+', oo, 16]], done, [trunc, i8, 0]],
-                    [ret, out]
-                ]
+                    'if',
+                    ['<', done, rlen],
+                    [
+                        'if',
+                        ['==', done, 0],
+                        [ret, [data, "rt_d_empty"]],
+                        [
+                            'let',
+                            [[shrunk, val, [call, "rt_str_alloc", done]]],
+                            [
+                                memcpy,
+                                ['i64->ptr', ['+', ['-', ['val->i64', shrunk], 2], 16]],
+                                ['i64->ptr', ['+', ['-', ['val->i64', out], 2], 16]],
+                                done
+                            ],
+                            [ret, shrunk]
+                        ]
+                    ]
+                ],
+                [ret, out]
             ]
         ]
     ].
@@ -359,8 +373,32 @@ xa_air_rt_w1f_fd_pread_u8_routine() ->
                         ['set!', done, ['+', done, rc]]
                     ]
                 ],
-                [store, i64, ['i64->ptr', ['-', ['val->i64', u8v], 5]], 8, done],
-                [ret, u8v]
+                [
+                    'let*',
+                    [[obj0, i64, ['-', ['val->i64', u8v], 5]], [totb, i64, ['and', ['+', ['+', 16, done], 7], -8]]],
+                    [
+                        'if',
+                        ['!=', totb, [shr, [load, i64, ['i64->ptr', obj0], 0], 8]],
+                        [
+                            'let*',
+                            [[p, i64, [call, "rt_alloc", totb]], [pp, ptr, ['i64->ptr', p]]],
+                            [store, i64, pp, 0, ['or', [shl, totb, 8], 248]],
+                            [store, i64, pp, 8, done],
+                            [
+                                'if',
+                                ['>', done, 0],
+                                [
+                                    progn,
+                                    [store, i64, pp, ['-', totb, 8], 0],
+                                    [memcpy, ['i64->ptr', ['+', p, 16]], ['i64->ptr', ['+', ['-', ['val->i64', u8v], 5], 16]], done]
+                                ]
+                            ],
+                            [ret, ['i64->val', ['or', p, 5]]]
+                        ]
+                    ],
+                    [store, i64, ['i64->ptr', obj0], 8, done],
+                    [ret, u8v]
+                ]
             ]
         ]
     ].
@@ -1893,7 +1931,7 @@ xa_air_rt_w1f_u8_set_word_routine() ->
                                         'let',
                                         [[src, i64, ['-', ['val->i64', v], 5]]],
                                         [memcpy, ['i64->ptr', ['+', obj, 8]], ['i64->ptr', ['+', src, 8]], ['-', total, 8]],
-                                        [store, i64, ['i64->ptr', obj], 0, ['and', [load, i64, ['i64->ptr', src], 0], -5]]
+                                        [store, i64, ['i64->ptr', obj], 0, ['or', [shl, total, 8], 248]]
                                     ]
                                 ]
                             ],
@@ -2500,7 +2538,7 @@ xa_air_rt_w1f_u8_copy_slow_routine() ->
                     'let*',
                     [[obj, i64, [call, "rt_alloc", total]], [dsrc, i64, ['-', ['val->i64', dst], 5]]],
                     [memcpy, ['i64->ptr', ['+', obj, 8]], ['i64->ptr', ['+', dsrc, 8]], ['-', total, 8]],
-                    [store, i64, ['i64->ptr', obj], 0, ['and', [load, i64, ['i64->ptr', dsrc], 0], -5]],
+                    [store, i64, ['i64->ptr', obj], 0, ['or', [shl, total, 8], 248]],
                     [
                         memcpy,
                         ['i64->ptr', ['+', ['+', obj, 16], doff]],
@@ -2862,7 +2900,7 @@ xa_air_rt_w1f_u8_fill_routine() ->
                                 'let',
                                 [[dsrc, i64, ['-', ['val->i64', dst], 5]]],
                                 [memcpy, ['i64->ptr', ['+', obj, 8]], ['i64->ptr', ['+', dsrc, 8]], ['-', total, 8]],
-                                [store, i64, ['i64->ptr', obj], 0, ['and', [load, i64, ['i64->ptr', dsrc], 0], -5]]
+                                [store, i64, ['i64->ptr', obj], 0, ['or', [shl, total, 8], 248]]
                             ]
                         ]
                     ],

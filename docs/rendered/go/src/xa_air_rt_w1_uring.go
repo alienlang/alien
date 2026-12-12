@@ -2994,6 +2994,115 @@ func xaAirRtW1uPreadImplRoutine() any {
 											[]any{alSym("!="), alSym("use_mm"), 0},
 											[]any{alSym("sys-void"), alSym("munmap"), alSym("mm_ptr"), 24576},
 										},
+										[]any{
+											alSym("let"),
+											[]any{[]any{alSym("si"), alSym("i64"), 0}},
+											[]any{
+												alSym("while"),
+												[]any{alSym("<"), alSym("si"), alSym("ln")},
+												[]any{
+													alSym("let*"),
+													[]any{
+														[]any{
+															alSym("out_p3"),
+															alSym("i64"),
+															[]any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out_v")}, 5}, 16},
+														},
+														[]any{
+															alSym("u8v3"),
+															alSym("val"),
+															[]any{
+																alSym("load"),
+																alSym("val"),
+																[]any{alSym("i64->ptr"), alSym("out_p3")},
+																[]any{alSym("*"), alSym("si"), 8},
+															},
+														},
+														[]any{
+															alSym("obj3"),
+															alSym("i64"),
+															[]any{alSym("-"), []any{alSym("val->i64"), alSym("u8v3")}, 5},
+														},
+														[]any{
+															alSym("act"),
+															alSym("i64"),
+															[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj3")}, 8},
+														},
+														[]any{
+															alSym("totb"),
+															alSym("i64"),
+															[]any{alSym("and"), []any{alSym("+"), []any{alSym("+"), 16, alSym("act")}, 7}, -8},
+														},
+													},
+													[]any{
+														alSym("if"),
+														[]any{
+															alSym("!="),
+															alSym("totb"),
+															[]any{
+																alSym("shr"),
+																[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj3")}, 0},
+																8,
+															},
+														},
+														[]any{
+															alSym("let*"),
+															[]any{
+																[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_alloc", alSym("totb")}},
+																[]any{alSym("pp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("p")}},
+															},
+															[]any{
+																alSym("store"),
+																alSym("i64"),
+																alSym("pp"),
+																0,
+																[]any{alSym("or"), []any{alSym("shl"), alSym("totb"), 8}, 248},
+															},
+															[]any{alSym("store"), alSym("i64"), alSym("pp"), 8, alSym("act")},
+															[]any{
+																alSym("if"),
+																[]any{alSym(">"), alSym("act"), 0},
+																[]any{
+																	alSym("progn"),
+																	[]any{alSym("store"), alSym("i64"), alSym("pp"), []any{alSym("-"), alSym("totb"), 8}, 0},
+																	[]any{
+																		alSym("memcpy"),
+																		[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("p"), 16}},
+																		[]any{
+																			alSym("i64->ptr"),
+																			[]any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("u8v3")}, 5}, 16},
+																		},
+																		alSym("act"),
+																	},
+																},
+															},
+															[]any{
+																alSym("let"),
+																[]any{
+																	[]any{alSym("nv"), alSym("val"), []any{alSym("i64->val"), []any{alSym("or"), alSym("p"), 5}}},
+																	[]any{
+																		alSym("slot_addr"),
+																		alSym("i64"),
+																		[]any{
+																			alSym("+"),
+																			[]any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("out_v")}, 5}, 16},
+																			[]any{alSym("*"), alSym("si"), 8},
+																		},
+																	},
+																},
+																[]any{
+																	alSym("call-void"),
+																	"rt_rem_slot",
+																	alSym("slot_addr"),
+																	[]any{alSym("val->i64"), alSym("nv")},
+																},
+															},
+														},
+													},
+												},
+												[]any{alSym("set!"), alSym("si"), []any{alSym("+"), alSym("si"), 1}},
+											},
+										},
 										[]any{alSym("ret"), alSym("out_v")},
 									},
 								},

@@ -2164,6 +2164,76 @@ function xaAirRtW1uPreadImplRoutine() {
                       ]
                     ],
                     [sym("if"), [sym("!="), sym("use_mm"), 0n], [sym("sys-void"), sym("munmap"), sym("mm_ptr"), 24576n]],
+                    [
+                      sym("let"),
+                      [[sym("si"), sym("i64"), 0n]],
+                      [
+                        sym("while"),
+                        [sym("<"), sym("si"), sym("ln")],
+                        [
+                          sym("let*"),
+                          [
+                            [sym("out_p3"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out_v")], 5n], 16n]],
+                            [
+                              sym("u8v3"),
+                              sym("val"),
+                              [sym("load"), sym("val"), [sym("i64->ptr"), sym("out_p3")], [sym("*"), sym("si"), 8n]]
+                            ],
+                            [sym("obj3"), sym("i64"), [sym("-"), [sym("val->i64"), sym("u8v3")], 5n]],
+                            [sym("act"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj3")], 8n]],
+                            [sym("totb"), sym("i64"), [sym("and"), [sym("+"), [sym("+"), 16n, sym("act")], 7n], -8n]]
+                          ],
+                          [
+                            sym("if"),
+                            [
+                              sym("!="),
+                              sym("totb"),
+                              [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj3")], 0n], 8n]
+                            ],
+                            [
+                              sym("let*"),
+                              [
+                                [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
+                                [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
+                              ],
+                              [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 248n]],
+                              [sym("store"), sym("i64"), sym("pp"), 8n, sym("act")],
+                              [
+                                sym("if"),
+                                [sym(">"), sym("act"), 0n],
+                                [
+                                  sym("progn"),
+                                  [sym("store"), sym("i64"), sym("pp"), [sym("-"), sym("totb"), 8n], 0n],
+                                  [
+                                    sym("memcpy"),
+                                    [sym("i64->ptr"), [sym("+"), sym("p"), 16n]],
+                                    [sym("i64->ptr"), [sym("+"), [sym("-"), [sym("val->i64"), sym("u8v3")], 5n], 16n]],
+                                    sym("act")
+                                  ]
+                                ]
+                              ],
+                              [
+                                sym("let"),
+                                [
+                                  [sym("nv"), sym("val"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]],
+                                  [
+                                    sym("slot_addr"),
+                                    sym("i64"),
+                                    [
+                                      sym("+"),
+                                      [sym("+"), [sym("-"), [sym("val->i64"), sym("out_v")], 5n], 16n],
+                                      [sym("*"), sym("si"), 8n]
+                                    ]
+                                  ]
+                                ],
+                                [sym("call-void"), "rt_rem_slot", sym("slot_addr"), [sym("val->i64"), sym("nv")]]
+                              ]
+                            ]
+                          ]
+                        ],
+                        [sym("set!"), sym("si"), [sym("+"), sym("si"), 1n]]
+                      ]
+                    ],
                     [sym("ret"), sym("out_v")]
                   ]
                 ]
