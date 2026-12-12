@@ -919,9 +919,10 @@
         (fxor (fxshl (fxand raw 255) 8) (fxshr raw 8)))))
 
   ;; General zero-alloc EAPOL-Key parser handling M1, GTK-M1, variable key-data lengths (<= 64 B), and error cases.
+  ;; On error clears out[4..8) (desc_type/key_info) and out[97..99) (kd_len) so cls and kd-len read 0.
   (def- wpa3-parse-eapol-key-general! ((pdu &u8-vec) (n i64) (out !u8-vec)) -> !u8-vec
     (if (or (fx< n 99) (fx> n 163) (fx> n (u8-vec-len pdu)))
-      (u8-vec-set out 4 0)
+      (u8-vec-set-u16 (u8-vec-set-u32 out 4 0) 97 0)
       (let* ((kd-len (fx- n 99))
              (w0 (u8-vec-u32-at pdu 0))
              (ver (fxand w0 255))
@@ -944,13 +945,14 @@
                                       (fxor (u8-vec-u32-at pdu 57) (u8-vec-u32-at pdu 61)))
                                 (fxor (u8-vec-u32-at pdu 73) (u8-vec-u32-at pdu 77)))
                           0)))
-          (u8-vec-set out 4 0)
+          (u8-vec-set-u16 (u8-vec-set-u32 out 4 0) 97 0)
           (u8-vec-copy out 0 pdu 0 n)))))
 
   ;; Parse, validate, extract fields, and classify an EAPOL-Key frame in place without heap allocation.
   ;; Supports key-data up to 64 B (use wpa3-parse-eapol-key for larger frames). Returns out untouched if len < 164.
   ;; Checks desc_ver==0, kidx==0, err/req/smk/reserved==0, zero IV/ID, copies validated wire frame into out[0..n)
-  ;; via a single frameless u8-vec-copy (clearing out[4]=0 on error). Read class via wpa3-eapol-buf-cls.
+  ;; via a single frameless u8-vec-copy (clearing out[4..8) and out[97..99) on error). Callers must check
+  ;; (wpa3-eapol-buf-cls out) > 0 before reading payload offsets.
   (def wpa3-parse-eapol-key-buf! ((pdu &u8-vec) (n i64) (out !u8-vec)) -> !u8-vec
     (cond
       ((fx< (u8-vec-len out) 164) out)
