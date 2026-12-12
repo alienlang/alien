@@ -47,11 +47,11 @@
          (p (rp/path-cubic-to p c6x c6y c7x c7y x0 y0)))
     (rp/path-close p)))
 
-;; Renders shape i of 500 directly onto affine packed RGBA !i32-vec px (alternating solid, linear gradient, radial gradient + strokes).
-(def- render-shapes-loop ((i i64) (n i64) (st i64) (px !i32-vec) (clip sc/ClipRect)
-                          (lim rp/RasterLimits)) -> !i32-vec
-  (if (fx>= i n)
-    px
+;; Builds a chunk of FillOps for shapes [i .. end) to rasterize with one reused scanline delta buffer via px32-fill-ops.
+(def- build-ops-chunk ((i i64) (end i64) (st i64) (clip sc/ClipRect) (lim rp/RasterLimits)
+                       (acc (list sc/FillOp))) -> (values (list sc/FillOp) i64)
+  (if (fx>= i end)
+    (values (reverse acc) st)
     (let* ((s1 (lcg-next st))
            (s2 (lcg-next s1))
            (s3 (lcg-next s2))
@@ -81,20 +81,26 @@
                        (list (sc/grad-stop 0.0 (sc/rgba 255 255 255 ca))
                              (sc/grad-stop 1.0 (sc/rgba cr cg cb ca)))
                        'pad))))
-           ((px !i32-vec)
-            (match (rp/path-flatten-edges p 0.15 lim)
-              ((res/Err _) px)
-              ((res/Ok ed) (sc/px32-fill-edges px 1024 1024 clip ed 'nonzero paint))))
-           ((px !i32-vec)
-            (if (fx= (fxmod i 2) 0)
-              (let ((ss (rs/stroke-style 2.0 'round 'round 4.0 nil 0.0)))
-                (match (rs/stroke-path-edges p ss lim)
-                  ((res/Err _) px)
-                  ((res/Ok sed)
-                   (sc/px32-fill-edges px 1024 1024 clip sed 'nonzero
-                                       (sc/paint-solid (sc/rgba 15 23 42 180))))))
-              px)))
-      (render-shapes-loop (fx+ i 1) n s7 px clip lim))))
+           (acc1 (match (rp/path-flatten-edges p 0.15 lim)
+                   ((res/Err _) acc)
+                   ((res/Ok ed) (cons (sc/make-fillop ed 'nonzero paint clip) acc))))
+           (acc2 (if (fx= (fxmod i 2) 0)
+                   (let ((ss (rs/stroke-style 2.0 'round 'round 4.0 nil 0.0)))
+                     (match (rs/stroke-path-edges p ss lim)
+                       ((res/Err _) acc1)
+                       ((res/Ok sed)
+                        (cons (sc/make-fillop sed 'nonzero (sc/paint-solid (sc/rgba 15 23 42 180)) clip) acc1))))
+                   acc1)))
+      (build-ops-chunk (fx+ i 1) end s7 clip lim acc2))))
+
+;; Renders 500 shapes in 50-shape batches onto affine packed RGBA !i32-vec px using px32-fill-ops delta reuse.
+(def- render-shapes-loop ((i i64) (n i64) (st i64) (px !i32-vec) (clip sc/ClipRect)
+                          (lim rp/RasterLimits)) -> !i32-vec
+  (if (fx>= i n)
+    px
+    (let ((end (if (fx< (fx+ i 50) n) (fx+ i 50) n)))
+      (bind ((ops (list sc/FillOp)) (st2 i64)) (build-ops-chunk i end st clip lim nil)
+        (render-shapes-loop end n st2 (sc/px32-fill-ops px 1024 1024 ops) clip lim)))))
 
 ;; Lowercase hex digit byte for nibble 0..15.
 (def- hex-ch ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
