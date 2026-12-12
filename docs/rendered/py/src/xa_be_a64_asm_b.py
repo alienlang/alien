@@ -2532,11 +2532,15 @@ def xa_be_a64_peep_run_r6_g6(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, 
             )
             sig = ([-1, op, imm, hw] if ((d < 31) and (not al_num_eq(d, 29))) else None)
             cur = (None if ((sig is None) or (and_m is None)) else xa_be_a64_peep_al_get(d, and_m))
-            if (((not (sig is None)) and al_equal(cur, sig)) or
-                ((not al_truthy(has_movk)) and
-                    (not (cval is None)) and
-                    numberp(cur_c) and
-                    al_num_eq(cur_c, cval))):
+            if ((not (al_eq(op, sym("movz")) and
+                    al_num_eq(d, 0) and
+                    pairp(r1) and
+                    al_equal(head(r1), [sym("bl"), "rt_alloc"]))) and
+                (((not (sig is None)) and al_equal(cur, sig)) or
+                    ((not al_truthy(has_movk)) and
+                        (not (cval is None)) and
+                        numberp(cur_c) and
+                        al_num_eq(cur_c, cval)))):
                 return xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
             else:
                 cm1 = (

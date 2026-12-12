@@ -2988,6 +2988,22 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
         } else {
             xav_a64_csp_step_mem(st, ins, j, cx)
         }
+    } else if __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") {
+        let a = xav_a64_csp_gtok(st, xav_i2(ins), None);
+        let b = xav_a64_csp_gtok(st, xav_i3(ins), None);
+        if (pairp(b) &&
+            al_eq(head(b), sym("k")) &&
+            al_truthy(&(fixnump(tail(b)))) &&
+            (tail(b) >= -140737488355328) &&
+            (tail(b) < 140737488355327)) {
+            xav_a64_csp_gset(st, d, xav_a64_csp_csel_tok(
+                a,
+                cons(sym("k"), (if al_eq(op, sym("csinc")) { al_wrap((tail(b) + 1)) } else { (tail(b) ^ -1) })),
+                al_at(cx, 6)
+            ))
+        } else {
+            xav_a64_csp_step_mem(st, ins, j, cx)
+        }
     } else if __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("and-r-lsl") {
         let a = xav_a64_csp_gtok(st, xav_i2(ins), None);
         let b = xav_a64_csp_gtok(st, xav_i3(ins), None);
