@@ -4699,7 +4699,8 @@ def xa_air_opt_r2_post_fn(fn):
         f0 = xa_air_opt_r2_split_dom_eq_fn(f0b)
         f1 = xa_air_r2u_rounds(f0, 10)
         f1b = (f1 if al_eq(f1, f0) else xa_air_r2j_loop(f1, 64))
-        f2a = xa_air_opt_r2_post_dom_fn(xa_air_opt_l_fn_core(xa_air_opt_r1_sar3_fn(f1b)))
+        f1s = xa_air_opt_r1_sar3_fn(f1b)
+        f2a = xa_air_opt_r2_post_dom_fn((f1s if al_eq(f1s, fn) else xa_air_opt_l_fn_core(f1s)))
         f2 = (f2a if al_eq(f1b, f0) else xa_air_opt_r2_memfwd_fn(xa_air_opt_r2_slp2_fn(f2a)))
         f2u = xa_air_opt_r2_unswitch_leaf_fn(f2)
         f2u2 = (f2u if al_eq(f2u, f2) else xa_air_r2u_rounds(f2u, 4))
@@ -4708,10 +4709,11 @@ def xa_air_opt_r2_post_fn(fn):
         f3 = xa_air_opt_r2_const_hoist_fn(f2b)
         f3u = xa_air_opt_unbox_tag_iv_fn(f3)
         f4 = xa_air_opt_r2_unroll2_strided_fn(f3u)
-        if al_eq(f4, f3u):
-            return f4
+        f5 = (f4 if al_eq(f4, f3u) else xa_air_opt_r1_sar3_fn(f4))
+        if al_eq(f5, fn):
+            return f5
         else:
-            return xa_air_opt_r1_sar3_fn(f4)
+            return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(f5))
 
 def xa_air_opt_r2_post_mod(fns):
     return xa_air_opt_r2_post_mod_loop(fns, None)

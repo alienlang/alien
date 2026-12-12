@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 175 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5, xa_be_x64_parcopy_fpo/1, xa_be_x64_resolve_parcopy_fr/2, xa_be_x64_pp_ext_pass/1, xa_be_x64_framed_raw_opt/2, xa_be_x64_lv_fold_add_sib/4, xa_be_x64_lv_fold_shl_add/4, xa_be_x64_lv_fold_leasib/3, xa_be_x64_lv_shl_cmp_chain/9, xa_be_x64_peep_cold_clobs/3, xa_be_x64_peep_kill_mask/3, xa_be_x64_trap_call_only_p/1, xa_be_x64_peep_keep_call_trap/2, xa_be_x64_avx_v256_bin/4, xa_be_x64_avx_sc_bin/3, xa_be_x64_avx_v256_bcast/3, xa_be_x64_avx_v256_bcast_imm/4, xa_be_x64_avx_aff_half/1, xa_be_x64_avx_step2/5, xa_be_x64_avx_scale_y/3, xa_be_x64_avx_fn_ok_p/4, xa_be_x64_avx_match_latch/2, xa_be_x64_avx_aff_comb/3, xa_be_x64_avx_analyze/2, xa_be_x64_lf_count_refs/3, xa_be_x64_lf_analyze/5, xa_be_x64_chk_avx2_int_ok/2]).
+-export([xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5, xa_be_x64_parcopy_fpo/1, xa_be_x64_resolve_parcopy_fr/2, xa_be_x64_pp_ext_pass/1, xa_be_x64_framed_raw_opt/2, xa_be_x64_lv_fold_add_sib/4, xa_be_x64_lv_fold_shl_add/4, xa_be_x64_lv_fold_leasib/3, xa_be_x64_lv_shl_cmp_chain/9, xa_be_x64_peep_cold_clobs/3, xa_be_x64_peep_kill_mask/3, xa_be_x64_trap_call_only_p/1, xa_be_x64_peep_keep_call_trap/2, xa_be_x64_avx_v256_bin/4, xa_be_x64_avx_sc_bin/3, xa_be_x64_avx_v256_bcast/3, xa_be_x64_avx_v256_bcast_imm/4, xa_be_x64_avx_aff_half/1, xa_be_x64_avx_step2/5, xa_be_x64_avx_scale_y/3, xa_be_x64_avx_fn_ok_p/4, xa_be_x64_avx_match_latch/2, xa_be_x64_avx_aff_comb/3, xa_be_x64_avx_analyze/2, xa_be_x64_lf_count_refs/3, xa_be_x64_lf_analyze/5, xa_be_x64_chk_avx2_int_ok/2, xa_be_x64_st_analyze/6]).
 
 %% `(11 d k)` / `(12 d k)` add-ri/sub-ri arm.
 xa_be_x64_peep_arm_11_12(Ins, Op, R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, ConstM, LastFlags, BackM, EdgeCm, Acc) ->
@@ -3901,7 +3901,7 @@ xa_be_x64_avx_fn_prescan(Xs, Seen, HasBack) ->
                     true -> L = al_nth(1, Ins),
                     xa_be_x64_avx_fn_prescan(
                         al_cdr(Xs),
-                        case is_number(L) of
+                        case al_truthy(xa_be_x64_peep_local_lbl_p(L)) of
                             true -> al_put(Seen, L, true);
                             false -> Seen
                         end,
@@ -3915,7 +3915,11 @@ xa_be_x64_avx_fn_prescan(Xs, Seen, HasBack) ->
                             case HasBack of
                                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                 _ ->
-                                    (is_number(Tgt) andalso maps:is_key(Tgt, Seen))
+                                    case al_truthy(xa_be_x64_peep_local_lbl_p(Tgt)) of
+                                        true ->
+                                            maps:is_key(Tgt, Seen);
+                                        false -> nil
+                                    end
                             end
                         );
                         false -> case ((not (Op =:= 7)) andalso
@@ -5299,22 +5303,23 @@ xa_be_x64_lf_sink1(Ins, Xs, Cnt, Moved, Acc) ->
             end
     end.
 
-%% Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 256/32` with its adjacent `sar`/`187`/latch ops.
+%% Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 32/256` with adjacent `sar`/`187`/latch ops.
 % local
 xa_be_x64_lf_norm_leas(Xs, Cnt, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
         false ->
             Ins = al_car(Xs),
+            Op = al_car(Ins),
             R1 = al_cdr(Xs),
-            HoistP = case case (al_car(Ins) =:= 14) of
+            HoistP = case case (Op =:= 14) of
                 true ->
                     case (al_nth(2, Ins) =:= Cnt) of
                         true ->
                             begin
                                 D = al_nth(1, Ins),
                                 K = al_nth(3, Ins),
-                                (((D =:= Cnt) andalso (K =:= 256)) orelse
+                                (((D =:= Cnt) andalso ((K =:= 256) orelse (K =:= 32))) orelse
                                     ((not (D =:= Cnt)) andalso ((K =:= 64) orelse (K =:= 128) orelse (K =:= 192))))
                             end;
                         false -> nil
@@ -5323,8 +5328,9 @@ xa_be_x64_lf_norm_leas(Xs, Cnt, Acc) ->
             end of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    ((al_car(Ins) =:= 11) andalso
+                    ((Op =:= 11) andalso
                         (al_nth(1, Ins) =:= Cnt) andalso
+                        is_number(al_nth(2, Ins)) andalso
                         ((al_nth(2, Ins) =:= 256) orelse (al_nth(2, Ins) =:= 32)))
             end,
             case al_truthy(HoistP) of
@@ -5957,6 +5963,1069 @@ xa_be_x64_chk_avx2_int_ok(Op, Ins) ->
                 false -> nil
             end;
         false -> nil
+    end.
+
+%% Peel up to 2 trailing `cnt`-copy / `cnt>>3` setup ops from reversed latch tail `r`; returns `(list idx-r copy-r rem)`.
+% local
+% -spec xa_be_x64_st_peel_tail(any(), any(), any(), any(), integer()) -> any().
+xa_be_x64_st_peel_tail(R, Cnt, IdxR, CopyR, N) ->
+    case ((R =:= nil orelse R =:= []) orelse (N =< 0)) of
+        true -> [IdxR, CopyR, R];
+        false ->
+            I0 = al_car(R),
+            Op0 = al_car(I0),
+            case ((IdxR < 0) andalso
+                (Op0 =:= 36) andalso
+                (al_nth(2, I0) =:= 3) andalso
+                al_pairp(al_cdr(R)) andalso
+                al_truthy(begin
+                    P = al_car(al_cdr(R)),
+                    Ir = al_nth(1, I0),
+                    ((al_car(P) =:= 1) andalso
+                        (al_nth(1, P) =:= Ir) andalso
+                        (not (Ir =:= Cnt)) andalso
+                        (not (Ir =:= 4)) andalso
+                        (not (Ir =:= 5)) andalso
+                        (not (Ir =:= CopyR)) andalso
+                        ((al_nth(2, P) =:= Cnt) orelse ((CopyR >= 0) andalso (al_nth(2, P) =:= CopyR))))
+                end)) of
+                true -> xa_be_x64_st_peel_tail(al_cdr(al_cdr(R)), Cnt, al_nth(1, I0), CopyR, al_wrap((N - 1)));
+                false -> case ((CopyR < 0) andalso
+                    (Op0 =:= 1) andalso
+                    (al_nth(2, I0) =:= Cnt) andalso
+                    al_truthy(begin
+                        Cr = al_nth(1, I0),
+                        ((not (Cr =:= Cnt)) andalso
+                            (not (Cr =:= 4)) andalso
+                            (not (Cr =:= 5)) andalso
+                            (not (Cr =:= IdxR)))
+                    end)) of
+                    true -> xa_be_x64_st_peel_tail(al_cdr(R), Cnt, IdxR, al_nth(1, I0), al_wrap((N - 1)));
+                    false -> [IdxR, CopyR, R]
+                end
+            end
+    end.
+
+%% Verify reversed preheader `acc` immediately before `(0 lh)` defines `idx-r = cnt >> 3` and/or `copy-r = cnt`.
+% local
+xa_be_x64_st_pre_ok_p(Acc, Cnt, IdxR, CopyR, LimR) ->
+    case ((IdxR < 0) andalso (CopyR < 0)) of
+        true -> true;
+        false -> case (Acc =:= nil orelse Acc =:= []) of
+            true -> nil;
+            false -> I0 = al_car(Acc),
+            Op0 = al_car(I0),
+            case (al_truthy(case Op0 of
+                    AlCase_1 when AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 10; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 51; AlCase_1 =:= 191 -> true;
+                    _ -> nil
+                end) orelse
+                ((LimR >= 0) andalso (Op0 =:= 2) andalso (al_nth(1, I0) =:= LimR) andalso (al_nth(2, I0) =:= 5))) of
+                true -> xa_be_x64_st_pre_ok_p(al_cdr(Acc), Cnt, IdxR, CopyR, LimR);
+                false -> case ((IdxR >= 0) andalso
+                    (Op0 =:= 36) andalso
+                    (al_nth(1, I0) =:= IdxR) andalso
+                    (al_nth(2, I0) =:= 3) andalso
+                    al_pairp(al_cdr(Acc)) andalso
+                    al_truthy(begin
+                        P = al_car(al_cdr(Acc)),
+                        ((al_car(P) =:= 1) andalso
+                            (al_nth(1, P) =:= IdxR) andalso
+                            ((al_nth(2, P) =:= Cnt) orelse ((CopyR >= 0) andalso (al_nth(2, P) =:= CopyR))))
+                    end)) of
+                    true -> xa_be_x64_st_pre_ok_p(al_cdr(al_cdr(Acc)), Cnt, -1, CopyR, LimR);
+                    false -> case ((CopyR >= 0) andalso
+                        (Op0 =:= 1) andalso
+                        (al_nth(1, I0) =:= CopyR) andalso
+                        (al_nth(2, I0) =:= Cnt)) of
+                        true -> xa_be_x64_st_pre_ok_p(al_cdr(Acc), Cnt, IdxR, -1, LimR);
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Match a bottom-tested `jl-r`/`jl-m`/`jl-i` latch for Mode 5; returns `(list kind cnt lim idx-r copy-r body-fwd)` or nil.
+% local
+xa_be_x64_st_match_latch(OrigRev, Acc) ->
+    Jcc = al_car(OrigRev),
+    R0 = al_cdr(OrigRev),
+    case ((R0 =:= nil orelse R0 =:= []) orelse
+        (not (((al_car(Jcc) =:= 5) orelse (al_car(Jcc) =:= 6)) andalso (al_nth(1, Jcc) =:= "l")))) of
+        true -> nil;
+        false ->
+            Cmp = al_car(R0),
+            Cop = al_car(Cmp),
+            R1 = al_cdr(R0),
+            Cm = case ((Cop =:= 22) andalso
+                (not (al_nth(1, Cmp) =:= al_nth(2, Cmp))) andalso
+                (not (al_nth(1, Cmp) =:= 4)) andalso
+                (not (al_nth(1, Cmp) =:= 5)) andalso
+                (not (al_nth(2, Cmp) =:= 4)) andalso
+                (not (al_nth(2, Cmp) =:= 5))) of
+                true -> Cnt = al_nth(1, Cmp),
+                Lr = al_nth(2, Cmp),
+                case ((is_list(R1) andalso R1 =/= []) andalso
+                    (al_car(al_car(R1)) =:= 2) andalso
+                    (al_nth(1, al_car(R1)) =:= Lr) andalso
+                    (al_nth(2, al_car(R1)) =:= 5) andalso
+                    is_number(al_nth(3, al_car(R1))) andalso
+                    (al_nth(3, al_car(R1)) < 0) andalso
+                    (not (al_nth(3, al_car(R1)) =:= -8))) of
+                    true -> ['jl-m', Cnt, al_cons(al_nth(3, al_car(R1)), Lr), al_cdr(R1)];
+                    false -> ['jl-r', Cnt, Lr, R1]
+                end;
+                false -> case ((Cop =:= 10) andalso
+                    (not (al_nth(1, Cmp) =:= 4)) andalso
+                    (not (al_nth(1, Cmp) =:= 5)) andalso
+                    is_number(al_nth(2, Cmp)) andalso
+                    al_truthy(xa_be_x64_i32_fits(al_nth(2, Cmp)))) of
+                    true -> ['jl-i', al_nth(1, Cmp), al_nth(2, Cmp), R1];
+                    false -> nil
+                end
+            end,
+            case (Cm =:= nil orelse Cm =:= []) of
+                true -> nil;
+                false ->
+                    Kind = al_nth(0, Cm),
+                    Cnt_1 = al_nth(1, Cm),
+                    Lim = al_nth(2, Cm),
+                    LimR = case (Kind =:= 'jl-m') of
+                        true -> al_cdr(Lim);
+                        false -> -1
+                    end,
+                    Pt = xa_be_x64_st_peel_tail(al_nth(3, Cm), Cnt_1, -1, -1, 2),
+                    IdxR = al_nth(0, Pt),
+                    CopyR = al_nth(1, Pt),
+                    case (((LimR < 0) orelse ((not (LimR =:= IdxR)) andalso (not (LimR =:= CopyR)))) andalso
+                        al_truthy(xa_be_x64_st_pre_ok_p(Acc, Cnt_1, IdxR, CopyR, LimR))) of
+                        true -> [Kind, Cnt_1, Lim, IdxR, CopyR, lists:reverse(al_nth(2, Pt))];
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Fail-closed check proving raw scratch slot `off` is unconditionally overwritten in `xs` before any read/branch/call.
+% local
+% -spec xa_be_x64_st_slot_dead_p(any(), any(), integer()) -> any().
+xa_be_x64_st_slot_dead_p(Xs, Off, Fuel) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Fuel =< 0)) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case ((Op =:= 0) orelse (Op =:= 51) orelse (Op =:= 191)) of
+                true -> xa_be_x64_st_slot_dead_p(al_cdr(Xs), Off, al_wrap((Fuel - 1)));
+                false -> case (((Op =:= 3) orelse (Op =:= 142)) andalso
+                    (al_nth(1, Ins) =:= 5) andalso
+                    (al_nth(2, Ins) =:= Off)) of
+                    true -> true;
+                    false -> case ((Op =:= 2) andalso (al_nth(2, Ins) =:= 5) andalso (al_nth(3, Ins) =:= Off)) of
+                        true -> nil;
+                        false -> case al_truthy(case Op of
+                            AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 14; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 77; AlCase_1 =:= 142; AlCase_1 =:= 148; AlCase_1 =:= 163; AlCase_1 =:= 183 -> true;
+                            _ -> nil
+                        end) of
+                            true -> xa_be_x64_st_slot_dead_p(al_cdr(Xs), Off, al_wrap((Fuel - 1)));
+                            false -> nil
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Verify all scratch slots in `ws` are proven dead in `after`.
+% local
+xa_be_x64_st_slots_dead_p(Ws, After) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_be_x64_st_slot_dead_p(After, al_car(Ws), 12)) of
+            true -> xa_be_x64_st_slots_dead_p(al_cdr(Ws), After);
+            false -> nil
+        end
+    end.
+
+%% Copy length-`n` vector `v` into a fresh `vec`.
+% local
+xa_be_x64_avx_copy_vec(V, I, N, Acc) ->
+    case (I >= N) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false -> xa_be_x64_avx_copy_vec(V, al_wrap((I + 1)), N, al_cons(al_at(V, I), Acc))
+    end.
+
+%% Symbolically execute one body instruction for Mode 5; state `s` = `(vec env st def-m use-m base tagged loads mid-env senv wslots)`.
+% local
+xa_be_x64_st_sym_step(Ins, S, Cnt) ->
+    Op = al_car(Ins),
+    Env = al_at(S, 0),
+    St = al_at(S, 1),
+    Dm = al_at(S, 2),
+    Um = al_at(S, 3),
+    Base = al_at(S, 4),
+    Tgd = al_at(S, 5),
+    Lds = al_at(S, 6),
+    Menv = al_at(S, 7),
+    Senv = al_at(S, 8),
+    Wsl = al_at(S, 9),
+    Nodes = al_car(St),
+    Nn = al_car(al_cdr(St)),
+    case ((Op =:= 51) orelse (Op =:= 191)) of
+        true -> S;
+        false -> case (Op =:= 1) of
+            true -> D = al_nth(1, Ins),
+            Sr = al_nth(2, Ins),
+            case ((D =:= 4) orelse (D =:= 5) orelse (Sr =:= 4) orelse (Sr =:= 5)) of
+                true -> nil;
+                false ->
+                    al_vec([
+                        vec_set(Env, D, al_at(Env, Sr)),
+                        St,
+                        (Dm bor al_wrap((1 bsl (D band 63)))),
+                        xa_be_x64_avx_read_bit(Sr, Dm, Um),
+                        Base,
+                        Tgd,
+                        Lds,
+                        Menv,
+                        Senv,
+                        Wsl
+                    ])
+            end;
+            false -> case (Op =:= 3) of
+                true -> Off = al_nth(2, Ins),
+                Src = al_nth(3, Ins),
+                case ((not (al_nth(1, Ins) =:= 5)) orelse
+                    (Off >= 0) orelse
+                    (Off =:= -8) orelse
+                    (not ((Off band 7) =:= 0)) orelse
+                    (Src =:= 4) orelse
+                    (Src =:= 5)) of
+                    true -> nil;
+                    false ->
+                        al_vec([
+                            Env,
+                            St,
+                            Dm,
+                            xa_be_x64_avx_read_bit(Src, Dm, Um),
+                            Base,
+                            Tgd,
+                            Lds,
+                            Menv,
+                            al_put(Senv, Off, al_at(Env, Src)),
+                            case maps:is_key(Off, Senv) of
+                                true -> Wsl;
+                                false -> al_cons(Off, Wsl)
+                            end
+                        ])
+                end;
+                false -> case (Op =:= 2) of
+                    true -> D_1 = al_nth(1, Ins),
+                    Off_1 = al_nth(3, Ins),
+                    case ((not (al_nth(2, Ins) =:= 5)) orelse
+                        (D_1 =:= 4) orelse
+                        (D_1 =:= 5) orelse
+                        (not maps:is_key(Off_1, Senv))) of
+                        true -> nil;
+                        false ->
+                            al_vec([
+                                vec_set(Env, D_1, maps:get(Off_1, Senv, nil)),
+                                St,
+                                (Dm bor al_wrap((1 bsl (D_1 band 63)))),
+                                Um,
+                                Base,
+                                Tgd,
+                                Lds,
+                                Menv,
+                                Senv,
+                                Wsl
+                            ])
+                    end;
+                    false -> case (Op =:= 187) of
+                        true -> D_2 = al_nth(1, Ins),
+                        B = al_nth(2, Ins),
+                        Ix = al_nth(3, Ins),
+                        Nl = xa_list_len(Lds),
+                        Bsp = al_nth(al_wrap((al_wrap((Nn - 1)) - al_at(Env, B))), Nodes),
+                        Isp = al_nth(al_wrap((al_wrap((Nn - 1)) - al_at(Env, Ix))), Nodes),
+                        case ((Nl >= 8) orelse
+                            (D_2 =:= 4) orelse
+                            (D_2 =:= 5) orelse
+                            (B =:= 4) orelse
+                            (B =:= 5) orelse
+                            (B =:= Cnt) orelse
+                            (Ix =:= 4) orelse
+                            (Ix =:= 5) orelse
+                            (not (al_car(Bsp) =:= init)) orelse
+                            ((Base >= 0) andalso (not (Base =:= al_nth(1, Bsp)))) orelse
+                            (not ((al_car(Isp) =:= bidx) orelse (al_car(Isp) =:= cnt)))) of
+                            true -> nil;
+                            false ->
+                                IsT = (al_car(Isp) =:= bidx),
+                                case ((Nl > 0) andalso (not (IsT =:= Tgd))) of
+                                    true -> nil;
+                                    false ->
+                                        N = xa_be_x64_avx_intern([ld, Nl], St),
+                                        U1 = xa_be_x64_avx_read_bit(B, Dm, xa_be_x64_avx_read_bit(Ix, Dm, Um)),
+                                        al_vec([
+                                            vec_set(Env, D_2, al_car(N)),
+                                            al_cdr(N),
+                                            (Dm bor al_wrap((1 bsl (D_2 band 63)))),
+                                            U1,
+                                            al_nth(1, Bsp),
+                                            IsT,
+                                            al_cons(al_cons((al_nth(1, Isp) + xa_be_x64_avx_imm4(Ins)), al_car(N)), Lds),
+                                            case (Nl =:= 4) of
+                                                true -> xa_be_x64_avx_copy_vec(Env, 0, 16, nil);
+                                                false -> Menv
+                                            end,
+                                            Senv,
+                                            Wsl
+                                        ])
+                                end
+                        end;
+                        false -> case ((Op =:= 11) orelse (Op =:= 12) orelse (Op =:= 14)) of
+                            true -> D_3 = al_nth(1, Ins),
+                            Sr_1 = case (Op =:= 14) of
+                                true -> al_nth(2, Ins);
+                                false -> D_3
+                            end,
+                            K = case (Op =:= 14) of
+                                true -> al_nth(3, Ins);
+                                false -> al_nth(2, Ins)
+                            end,
+                            Ssp = case ((D_3 =:= 4) orelse
+                                (D_3 =:= 5) orelse
+                                (Sr_1 =:= 4) orelse
+                                (Sr_1 =:= 5) orelse
+                                (not is_number(K)) orelse
+                                is_float(K)) of
+                                true -> nil;
+                                false -> al_nth(al_wrap((al_wrap((Nn - 1)) - al_at(Env, Sr_1))), Nodes)
+                            end,
+                            case (Ssp =:= nil orelse Ssp =:= []) of
+                                true -> nil;
+                                false -> case ((al_car(Ssp) =:= cnt) orelse (al_car(Ssp) =:= bidx)) of
+                                    true -> Nc = (al_nth(1, Ssp) + case (Op =:= 12) of
+    true -> (0 - K);
+    false -> K
+end),
+                                    case (not al_truthy(xa_be_x64_i32_fits(Nc))) of
+                                        true -> nil;
+                                        false ->
+                                            N_1 = xa_be_x64_avx_intern([al_car(Ssp), Nc], St),
+                                            al_vec([
+                                                vec_set(Env, D_3, al_car(N_1)),
+                                                al_cdr(N_1),
+                                                (Dm bor al_wrap((1 bsl (D_3 band 63)))),
+                                                xa_be_x64_avx_read_bit(Sr_1, Dm, Um),
+                                                Base,
+                                                Tgd,
+                                                Lds,
+                                                Menv,
+                                                Senv,
+                                                Wsl
+                                            ])
+                                    end;
+                                    false -> case (D_3 =:= Cnt) of
+                                        true -> nil;
+                                        false -> R = xa_be_x64_avx_sym_step(Ins, Env, St, Dm, Um, -1, nil),
+                                        case (R =:= nil orelse R =:= []) of
+                                            true -> nil;
+                                            false -> al_vec([al_nth(0, R), al_nth(1, R), al_nth(2, R), al_nth(3, R), Base, Tgd, Lds, Menv, Senv, Wsl])
+                                        end
+                                    end
+                                end
+                            end;
+                            false -> case ((Op =:= 36) andalso
+                                (al_nth(2, Ins) =:= 3) andalso
+                                (not (al_nth(1, Ins) =:= 4)) andalso
+                                (not (al_nth(1, Ins) =:= 5)) andalso
+                                (not (al_nth(1, Ins) =:= Cnt))) of
+                                true -> D_4 = al_nth(1, Ins),
+                                Dsp = al_nth(al_wrap((al_wrap((Nn - 1)) - al_at(Env, D_4))), Nodes),
+                                case ((al_car(Dsp) =:= cnt) andalso ((al_nth(1, Dsp) band 7) =:= 0)) of
+                                    true ->
+                                        N_2 = xa_be_x64_avx_intern([bidx, (al_nth(1, Dsp) bsr 3)], St),
+                                        al_vec([
+                                            vec_set(Env, D_4, al_car(N_2)),
+                                            al_cdr(N_2),
+                                            (Dm bor al_wrap((1 bsl (D_4 band 63)))),
+                                            xa_be_x64_avx_read_bit(D_4, Dm, Um),
+                                            Base,
+                                            Tgd,
+                                            Lds,
+                                            Menv,
+                                            Senv,
+                                            Wsl
+                                        ]);
+                                    false -> nil
+                                end;
+                                false -> R_1 = xa_be_x64_avx_sym_step(Ins, Env, St, Dm, Um, Cnt, nil),
+                                case (R_1 =:= nil orelse R_1 =:= []) of
+                                    true -> nil;
+                                    false ->
+                                        al_vec([
+                                            al_nth(0, R_1),
+                                            al_nth(1, R_1),
+                                            al_nth(2, R_1),
+                                            al_nth(3, R_1),
+                                            Base,
+                                            Tgd,
+                                            Lds,
+                                            Menv,
+                                            Senv,
+                                            Wsl
+                                        ])
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Run symbolic execution over all Mode 5 body instructions `xs`.
+% local
+xa_be_x64_st_sym_loop(Xs, S, Cnt) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> S;
+        false -> case (al_car(al_cdr(al_at(S, 1))) > 240) of
+            true -> nil;
+            false -> S1 = xa_be_x64_st_sym_step(al_car(Xs), S, Cnt),
+            case (S1 =:= nil orelse S1 =:= []) of
+                true -> nil;
+                false -> xa_be_x64_st_sym_loop(al_cdr(Xs), S1, Cnt)
+            end
+        end
+    end.
+
+%% Verify load offsets equal `d0 + 8*k` for `k = 0..n-1` and split load node IDs into `(cons ld0 ld1)`.
+% local
+xa_be_x64_st_check_lds(Lds, D0, K, Ld0, Ld1) ->
+    case (Lds =:= nil orelse Lds =:= []) of
+        true -> al_cons(lists:reverse(Ld0), lists:reverse(Ld1));
+        false ->
+            P = al_car(Lds),
+            case (not (al_car(P) =:= (D0 + al_wrap((8 * K))))) of
+                true -> nil;
+                false ->
+                    xa_be_x64_st_check_lds(
+                        al_cdr(Lds),
+                        D0,
+                        al_wrap((K + 1)),
+                        case (K < 4) of
+                            true -> al_cons(al_cdr(P), Ld0);
+                            false -> Ld0
+                        end,
+                        case (K >= 4) of
+                            true -> al_cons(al_cdr(P), Ld1);
+                            false -> Ld1
+                        end
+                    )
+            end
+    end.
+
+%% Compute bottom-up `(reg-mask . ld-mask)` per node `0..n-1` (bit 16 of `reg-mask` marks `cnt`/`bidx` dependency).
+% local
+xa_be_x64_st_masks(Nodes, I, N, Acc) ->
+    case (I >= N) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            Sp = al_at(Nodes, I),
+            Op = al_car(Sp),
+            M = case Op of
+                init -> al_cons(al_wrap((1 bsl (al_nth(1, Sp) band 63))), 0);
+                AlCase_1 when AlCase_1 =:= cnt; AlCase_1 =:= bidx -> [65536 | 0];
+                const -> [0 | 0];
+                ld -> al_cons(0, al_wrap((1 bsl (al_nth(1, Sp) band 63))));
+                AlCase_2 when AlCase_2 =:= neg; AlCase_2 =:= 'not'; AlCase_2 =:= shl; AlCase_2 =:= shr; AlCase_2 =:= ror -> al_nth(al_wrap((al_wrap((I - 1)) - al_nth(1, Sp))), Acc);
+                _ -> A = al_nth(al_wrap((al_wrap((I - 1)) - al_nth(1, Sp))), Acc),
+                B = al_nth(al_wrap((al_wrap((I - 1)) - al_nth(2, Sp))), Acc),
+                al_cons((al_car(A) bor al_car(B)), (al_cdr(A) bor al_cdr(B)))
+            end,
+            xa_be_x64_st_masks(Nodes, al_wrap((I + 1)), N, al_cons(M, Acc))
+    end.
+
+%% Order 4 independent accumulators in `state-m` by lane load index `0..3`, or nil.
+% local
+xa_be_x64_st_order_accs(R, StateM, Env0, Masks, Vvec) ->
+    case (R >= 16) of
+        true -> case ((al_at(Vvec, 0) >= 0) andalso
+            (al_at(Vvec, 1) >= 0) andalso
+            (al_at(Vvec, 2) >= 0) andalso
+            (al_at(Vvec, 3) >= 0)) of
+            true -> [al_at(Vvec, 0), al_at(Vvec, 1), al_at(Vvec, 2), al_at(Vvec, 3)];
+            false -> nil
+        end;
+        false -> case ((StateM band al_wrap((1 bsl (R band 63)))) =:= 0) of
+            true -> xa_be_x64_st_order_accs(al_wrap((R + 1)), StateM, Env0, Masks, Vvec);
+            false -> M = al_at(Masks, al_at(Env0, R)),
+            K = xa_be_x64_lf_single_bit(al_cdr(M), 0),
+            case ((K >= 0) andalso
+                (K < 4) andalso
+                (al_at(Vvec, K) < 0) andalso
+                ((al_car(M) band 65536) =:= 0) andalso
+                ((al_car(M) band StateM) =:= al_wrap((1 bsl (R band 63))))) of
+                true -> xa_be_x64_st_order_accs(al_wrap((R + 1)), StateM, Env0, Masks, vec_set(Vvec, K, R));
+                false -> nil
+            end
+        end
+    end.
+
+%% Iterative worklist unifier for 4 parallel stripe lanes into `(list tdag inv-consts root-tid)` (node 0 = `'ld`, 1 = `'acc`).
+% local
+xa_be_x64_st_unify_wl(Stk, Memo, TdagRev, IcM, IcRev, Nodes, BadRm, Rts) ->
+    case (xa_list_len(TdagRev) > 64) of
+        true -> nil;
+        false -> case (Stk =:= nil orelse Stk =:= []) of
+            true -> [xa_air_list_to_vec(lists:reverse(TdagRev)), lists:reverse(IcRev), maps:get(Rts, Memo, nil)];
+            false -> Top = al_car(Stk),
+            Rest = al_cdr(Stk),
+            case (al_car(Top) =:= build) of
+                true ->
+                    B = al_cdr(Top),
+                    Ts = al_nth(0, B),
+                    Kind = al_nth(1, B),
+                    Op = al_nth(2, B),
+                    Tid = xa_list_len(TdagRev),
+                    Tn = case (Kind =:= un) of
+                        true -> [un, Op, maps:get(al_nth(4, B), Memo, nil)];
+                        false -> case (Kind =:= sh) of
+                            true -> [sh, Op, maps:get(al_nth(4, B), Memo, nil), al_nth(3, B)];
+                            false -> [bin, Op, maps:get(al_nth(4, B), Memo, nil), maps:get(al_nth(5, B), Memo, nil)]
+                        end
+                    end,
+                    xa_be_x64_st_unify_wl(
+                        Rest,
+                        case maps:is_key(Ts, Memo) of
+                            true -> Memo;
+                            false -> al_put(Memo, Ts, Tid)
+                        end,
+                        case maps:is_key(Ts, Memo) of
+                            true -> TdagRev;
+                            false -> al_cons(Tn, TdagRev)
+                        end,
+                        IcM,
+                        IcRev,
+                        Nodes,
+                        BadRm,
+                        Rts
+                    );
+                false ->
+                    Ts_1 = al_cdr(Top),
+                    case maps:is_key(Ts_1, Memo) of
+                        true -> xa_be_x64_st_unify_wl(Rest, Memo, TdagRev, IcM, IcRev, Nodes, BadRm, Rts);
+                        false ->
+                            Id0 = al_car(Ts_1),
+                            Sp0 = al_at(Nodes, Id0),
+                            Op0 = al_car(Sp0),
+                            Tid_1 = xa_list_len(TdagRev),
+                            case (al_truthy(xa_be_x64_avx_all_eq_p(al_cdr(Ts_1), Id0)) andalso
+                                ((Op0 =:= const) orelse
+                                    ((Op0 =:= init) andalso ((BadRm band al_wrap((1 bsl (al_nth(1, Sp0) band 63)))) =:= 0)))) of
+                                true -> Dd = xa_be_x64_avx_dedup_item(
+                                    al_cons(case (Op0 =:= init) of
+                                        true -> reg;
+                                        false -> imm
+                                    end, al_nth(1, Sp0)),
+                                    IcM,
+                                    IcRev
+                                ),
+                                xa_be_x64_st_unify_wl(
+                                    Rest,
+                                    al_put(Memo, Ts_1, Tid_1),
+                                    al_cons([inv, al_car(Dd)], TdagRev),
+                                    al_car(al_cdr(Dd)),
+                                    al_cdr(al_cdr(Dd)),
+                                    Nodes,
+                                    BadRm,
+                                    Rts
+                                );
+                                false -> case al_truthy(begin
+                                    IsSh = ((Op0 =:= shl) orelse (Op0 =:= shr) orelse (Op0 =:= ror)),
+                                    case (al_truthy(IsSh) orelse (Op0 =:= neg) orelse (Op0 =:= 'not')) of
+                                        true ->
+                                            xa_be_x64_avx_same_op_p(
+                                                al_cdr(Ts_1),
+                                                Op0,
+                                                case al_truthy(IsSh) of
+                                                    true -> al_nth(2, Sp0);
+                                                    false -> nil
+                                                end,
+                                                Nodes
+                                            );
+                                        false -> nil
+                                    end
+                                end) of
+                                    true -> IsSh_1 = ((Op0 =:= shl) orelse (Op0 =:= shr) orelse (Op0 =:= ror)),
+                                    C1 = xa_be_x64_avx_nth_child(Ts_1, 1, Nodes, nil),
+                                    xa_be_x64_st_unify_wl(
+                                        [al_cons(visit, C1) | al_cons([build | [
+                                            Ts_1,
+                                            case al_truthy(IsSh_1) of
+                                                true -> sh;
+                                                false -> un
+                                            end,
+                                            Op0,
+                                            case al_truthy(IsSh_1) of
+                                                true -> al_nth(2, Sp0);
+                                                false -> nil
+                                            end,
+                                            C1,
+                                            nil
+                                        ]], Rest)],
+                                        Memo,
+                                        TdagRev,
+                                        IcM,
+                                        IcRev,
+                                        Nodes,
+                                        BadRm,
+                                        Rts
+                                    );
+                                    false -> case (((Op0 =:= add) orelse
+                                            (Op0 =:= sub) orelse
+                                            (Op0 =:= 'xor') orelse
+                                            (Op0 =:= 'or') orelse
+                                            (Op0 =:= 'and') orelse
+                                            (Op0 =:= mul)) andalso
+                                        al_truthy(xa_be_x64_avx_same_op_p(al_cdr(Ts_1), Op0, nil, Nodes))) of
+                                        true -> Ch = xa_be_x64_avx_bin_children(Ts_1, (not (Op0 =:= sub)), Nodes),
+                                        xa_be_x64_st_unify_wl(
+                                            [al_cons(visit, al_car(Ch)) | [al_cons(visit, al_cdr(Ch)) | al_cons([build | [Ts_1, bin, Op0, nil, al_car(Ch), al_cdr(Ch)]], Rest)]],
+                                            Memo,
+                                            TdagRev,
+                                            IcM,
+                                            IcRev,
+                                            Nodes,
+                                            BadRm,
+                                            Rts
+                                        );
+                                        false -> nil
+                                    end
+                                end
+                            end
+                    end
+            end
+        end
+    end.
+
+%% Compute per-node `(has-acc . has-ld)` and `(acc-mul . ld-mul)` over unified `tdag`.
+% local
+xa_be_x64_st_dag_flags(Tdag, I, N, Ha, Hl, Am, Lm) ->
+    case (I >= N) of
+        true -> [Ha, Hl, Am, Lm];
+        false ->
+            Nd = al_at(Tdag, I),
+            Tag = al_car(Nd),
+            case ((Tag =:= ld) orelse (Tag =:= acc) orelse (Tag =:= inv)) of
+                true -> xa_be_x64_st_dag_flags(Tdag, al_wrap((I + 1)), N, Ha, Hl, Am, Lm);
+                false -> case ((Tag =:= un) orelse (Tag =:= sh)) of
+                    true -> A = al_nth(2, Nd),
+                    xa_be_x64_st_dag_flags(
+                        Tdag,
+                        al_wrap((I + 1)),
+                        N,
+                        vec_set(Ha, I, al_at(Ha, A)),
+                        vec_set(Hl, I, al_at(Hl, A)),
+                        Am,
+                        Lm
+                    );
+                    false -> A_1 = al_nth(2, Nd),
+                    B = al_nth(3, Nd),
+                    A1 = case al_at(Ha, A_1) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            al_at(Ha, B)
+                    end,
+                    L1 = case al_at(Hl, A_1) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            al_at(Hl, B)
+                    end,
+                    Mp = (al_nth(1, Nd) =:= mul),
+                    xa_be_x64_st_dag_flags(
+                        Tdag,
+                        al_wrap((I + 1)),
+                        N,
+                        vec_set(Ha, I, A1),
+                        vec_set(Hl, I, L1),
+                        case Am of
+                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            _ ->
+                                case al_truthy(Mp) of true -> A1; false -> nil end
+                        end,
+                        case Lm of
+                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                            _ ->
+                                case al_truthy(Mp) of
+                                    true ->
+                                        case (not al_truthy(A1)) of true -> L1; false -> nil end;
+                                    false -> nil
+                                end
+                        end
+                    )
+                end
+            end
+    end.
+
+%% Extract linear scalar fold ops from `acc` (node 1) to `root`, returning `(list k-tid fold-ops)` or nil.
+% local
+xa_be_x64_st_extract_fold(Tdag, Invs, Ha, Hl, I, N, Cur, KTid, Fops) ->
+    case (I >= N) of
+        true -> case ((KTid >= 0) andalso (is_list(Fops) andalso Fops =/= []) andalso (Cur =:= al_wrap((N - 1)))) of
+            true -> [KTid, lists:reverse(Fops)];
+            false -> nil
+        end;
+        false -> case (not al_truthy(al_at(Ha, I))) of
+            true -> xa_be_x64_st_extract_fold(Tdag, Invs, Ha, Hl, al_wrap((I + 1)), N, Cur, KTid, Fops);
+            false -> Nd = al_at(Tdag, I),
+            Tag = al_car(Nd),
+            case (((Tag =:= un) orelse (Tag =:= sh)) andalso (al_nth(2, Nd) =:= Cur)) of
+                true -> xa_be_x64_st_extract_fold(
+                    Tdag,
+                    Invs,
+                    Ha,
+                    Hl,
+                    al_wrap((I + 1)),
+                    N,
+                    I,
+                    KTid,
+                    al_cons([
+                        al_nth(1, Nd),
+                        case (Tag =:= sh) of
+                            true -> al_nth(3, Nd);
+                            false -> nil
+                        end
+                    ], Fops)
+                );
+                false -> case (Tag =:= bin) of
+                    true -> Op = al_nth(1, Nd),
+                    A = al_nth(2, Nd),
+                    B = al_nth(3, Nd),
+                    Other = case (A =:= Cur) of
+                        true -> B;
+                        false -> case ((B =:= Cur) andalso (not (Op =:= sub))) of
+                            true -> A;
+                            false -> -1
+                        end
+                    end,
+                    case (Other < 0) of
+                        true -> nil;
+                        false ->
+                            Ond = al_at(Tdag, Other),
+                            case ((al_car(Ond) =:= inv) andalso
+                                al_truthy(begin
+                                    Ck = al_nth(al_nth(1, Ond), Invs),
+                                    case (al_car(Ck) =:= reg) of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            case xa_be_x64_i32_fits(al_cdr(Ck)) of
+                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                _ ->
+                                                    (KTid >= 0)
+                                            end
+                                    end
+                                end)) of
+                                true -> xa_be_x64_st_extract_fold(
+                                    Tdag,
+                                    Invs,
+                                    Ha,
+                                    Hl,
+                                    al_wrap((I + 1)),
+                                    N,
+                                    I,
+                                    KTid,
+                                    al_cons([Op, al_nth(al_nth(1, Ond), Invs)], Fops)
+                                );
+                                false -> case (al_truthy(al_at(Hl, Other)) andalso (KTid < 0)) of
+                                    true -> xa_be_x64_st_extract_fold(Tdag, Invs, Ha, Hl, al_wrap((I + 1)), N, I, Other, al_cons([Op, k], Fops));
+                                    false -> nil
+                                end
+                            end
+                    end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Rebuild a compact `prep` sub-DAG from nodes `0..k-tid` containing only `(ld)`, prep ops, and prep-only invariants.
+% local
+xa_be_x64_st_prune_prep(Tdag, Invs, I, KTid, IdM, PRev, IcM, IcRev) ->
+    case (I > KTid) of
+        true -> [xa_air_list_to_vec(lists:reverse(PRev)), lists:reverse(IcRev), maps:get(KTid, IdM, nil)];
+        false ->
+            Nd = al_at(Tdag, I),
+            Tag = al_car(Nd),
+            Nid = xa_list_len(PRev),
+            case (Tag =:= ld) of
+                true -> xa_be_x64_st_prune_prep(
+                    Tdag,
+                    Invs,
+                    al_wrap((I + 1)),
+                    KTid,
+                    al_put(IdM, I, 0),
+                    al_cons(Nd, PRev),
+                    IcM,
+                    IcRev
+                );
+                false -> case (Tag =:= inv) of
+                    true -> Dd = xa_be_x64_avx_dedup_item(al_nth(al_nth(1, Nd), Invs), IcM, IcRev),
+                    xa_be_x64_st_prune_prep(
+                        Tdag,
+                        Invs,
+                        al_wrap((I + 1)),
+                        KTid,
+                        al_put(IdM, I, Nid),
+                        al_cons([inv, al_car(Dd)], PRev),
+                        al_car(al_cdr(Dd)),
+                        al_cdr(al_cdr(Dd))
+                    );
+                    false -> case (((Tag =:= un) orelse (Tag =:= sh)) andalso maps:is_key(al_nth(2, Nd), IdM)) of
+                        true -> xa_be_x64_st_prune_prep(
+                            Tdag,
+                            Invs,
+                            al_wrap((I + 1)),
+                            KTid,
+                            al_put(IdM, I, Nid),
+                            al_cons(case (Tag =:= un) of
+                                true -> [un, al_nth(1, Nd), maps:get(al_nth(2, Nd), IdM, nil)];
+                                false -> [sh, al_nth(1, Nd), maps:get(al_nth(2, Nd), IdM, nil), al_nth(3, Nd)]
+                            end, PRev),
+                            IcM,
+                            IcRev
+                        );
+                        false -> case ((Tag =:= bin) andalso maps:is_key(al_nth(2, Nd), IdM) andalso maps:is_key(al_nth(3, Nd), IdM)) of
+                            true -> xa_be_x64_st_prune_prep(
+                                Tdag,
+                                Invs,
+                                al_wrap((I + 1)),
+                                KTid,
+                                al_put(IdM, I, Nid),
+                                al_cons([bin, al_nth(1, Nd), maps:get(al_nth(2, Nd), IdM, nil), maps:get(al_nth(3, Nd), IdM, nil)], PRev),
+                                IcM,
+                                IcRev
+                            );
+                            false -> xa_be_x64_st_prune_prep(Tdag, Invs, al_wrap((I + 1)), KTid, IdM, PRev, IcM, IcRev)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Run Mode 5 symbolic execution over `body`, returning state vector `s` or nil.
+% local
+xa_be_x64_st_run_sym(Body, Cnt, IdxR, CopyR) ->
+    Init = xa_be_x64_avx_init_sym(0, nil, nil, #{}),
+    N16 = xa_be_x64_avx_intern([cnt, 0], al_nth(1, Init)),
+    N17 = xa_be_x64_avx_intern([bidx, 0], al_cdr(N16)),
+    E0 = vec_set(al_nth(0, Init), Cnt, al_car(N16)),
+    E1 = case (CopyR >= 0) of
+        true -> vec_set(E0, CopyR, al_car(N16));
+        false -> E0
+    end,
+    xa_be_x64_st_sym_loop(
+        Body,
+        al_vec([
+            case (IdxR >= 0) of
+                true -> vec_set(E1, IdxR, al_car(N17));
+                false -> E1
+            end,
+            al_cdr(N17),
+            0,
+            0,
+            -1,
+            nil,
+            nil,
+            nil,
+            #{},
+            nil
+        ]),
+        Cnt
+    ).
+
+%% Build final Mode 5 plan (`pure` 5P or `hyb` 5H) from unified `(tdag invs rtid)`, or nil.
+% local
+xa_be_x64_st_pick_mode(U0) ->
+    Tdag = al_nth(0, U0),
+    Invs = al_nth(1, U0),
+    Rtid = al_nth(2, U0),
+    Nt = al_len(Tdag),
+    Fl = xa_be_x64_st_dag_flags(
+        Tdag,
+        2,
+        Nt,
+        vec_set(xa_be_x64_avx_mkvec(Nt, nil, nil), 1, true),
+        vec_set(xa_be_x64_avx_mkvec(Nt, nil, nil), 0, true),
+        nil,
+        nil
+    ),
+    case ((not al_truthy(al_nth(2, Fl))) andalso (Nt >= 4)) of
+        true -> [pure, Tdag, Invs, Rtid];
+        false -> case al_truthy(al_nth(3, Fl)) of
+            true -> Ex = xa_be_x64_st_extract_fold(Tdag, Invs, al_nth(0, Fl), al_nth(1, Fl), 2, Nt, 1, -1, nil),
+            case (Ex =:= nil orelse Ex =:= []) of
+                true -> nil;
+                false ->
+                    Pr = xa_be_x64_st_prune_prep(Tdag, Invs, 0, al_nth(0, Ex), #{}, nil, #{}, nil),
+                    [hyb, al_nth(0, Pr), al_nth(1, Pr), al_nth(2, Pr), al_nth(1, Ex)]
+            end;
+            false -> nil
+        end
+    end.
+
+%% Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H); returns plan or nil.
+% -spec xa_be_x64_st_analyze(any(), any(), any(), any(), any(), integer()) -> any().
+xa_be_x64_st_analyze(OrigRev, AfterJcc, Acc, EntryLive, ExitLive, RefCnt) ->
+    Lm = case ((RefCnt =:= 1) andalso ((EntryLive band 65536) =:= 0) andalso ((ExitLive band 65536) =:= 0)) of
+        true -> xa_be_x64_st_match_latch(OrigRev, Acc);
+        false -> nil
+    end,
+    case (Lm =:= nil orelse Lm =:= []) of
+        true -> nil;
+        false ->
+            Kind = al_nth(0, Lm),
+            Cnt = al_nth(1, Lm),
+            Lim = al_nth(2, Lm),
+            IdxR = al_nth(3, Lm),
+            CopyR = al_nth(4, Lm),
+            S = xa_be_x64_st_run_sym(al_nth(5, Lm), Cnt, IdxR, CopyR),
+            case (S =:= nil orelse S =:= []) of
+                true -> nil;
+                false ->
+                    Env = al_at(S, 0),
+                    Nodes = xa_air_list_to_vec(lists:reverse(al_car(al_at(S, 1)))),
+                    Nn = al_len(Nodes),
+                    Dm = al_at(S, 2),
+                    Um = al_at(S, 3),
+                    Base = al_at(S, 4),
+                    Tgd = al_at(S, 5),
+                    Lds = lists:reverse(al_at(S, 6)),
+                    Nl = xa_list_len(Lds),
+                    Menv = al_at(S, 7),
+                    Csp = al_at(Nodes, al_at(Env, Cnt)),
+                    WantSt = al_wrap((case al_truthy(Tgd) of
+    true -> 64;
+    false -> 8
+end * Nl)),
+                    LimR = case (Kind =:= 'jl-r') of
+                        true -> Lim;
+                        false -> case (Kind =:= 'jl-m') of
+                            true -> al_cdr(Lim);
+                            false -> -1
+                        end
+                    end,
+                    SkipM = (48 bor (al_wrap((1 bsl (Cnt band 63))) bor (case (CopyR >= 0) of
+    true -> al_wrap((1 bsl (CopyR band 63)));
+    false -> 0
+end bor (case (IdxR >= 0) of
+    true -> al_wrap((1 bsl (IdxR band 63)));
+    false -> 0
+end bor case (LimR >= 0) of
+    true -> al_wrap((1 bsl (LimR band 63)));
+    false -> 0
+end)))),
+                    StM = ((Dm band (65535 bxor SkipM)) band (Um bor (ExitLive band 65535))),
+                    Ldp = case ((Nl =:= 4) orelse (Nl =:= 8)) of
+                        true -> xa_be_x64_st_check_lds(Lds, al_car(al_car(Lds)), 0, nil, nil);
+                        false -> nil
+                    end,
+                    case ((Ldp =:= nil orelse Ldp =:= []) orelse
+                        (not (al_car(Csp) =:= cnt)) orelse
+                        (not (al_nth(1, Csp) =:= WantSt)) orelse
+                        (Base < 0) orelse
+                        (not ((Dm band al_wrap((1 bsl (Base band 63)))) =:= 0)) orelse
+                        ((Kind =:= 'jl-r') andalso (not ((Dm band al_wrap((1 bsl (Lim band 63)))) =:= 0))) orelse
+                        ((Kind =:= 'jl-m') andalso (not ((Um band al_wrap((1 bsl (LimR band 63)))) =:= 0))) orelse
+                        (not al_truthy(xa_be_x64_i32_fits(al_car(al_car(Lds))))) orelse
+                        ((Nl =:= 8) andalso (not al_truthy(xa_be_x64_i32_fits((al_car(al_car(Lds)) + 32))))) orelse
+                        (not al_truthy(xa_be_x64_st_slots_dead_p(al_at(S, 9), AfterJcc))) orelse
+                        ((Kind =:= 'jl-m') andalso maps:is_key(al_car(Lim), al_at(S, 8)))) of
+                        true -> nil;
+                        false ->
+                            Vs = xa_be_x64_st_order_accs(
+                                0,
+                                StM,
+                                case (Nl =:= 8) of
+                                    true -> Menv;
+                                    false -> Env
+                                end,
+                                xa_be_x64_st_masks(Nodes, 0, Nn, nil),
+                                al_vec([-1, -1, -1, -1])
+                            ),
+                            case (Vs =:= nil orelse Vs =:= []) of
+                                true -> nil;
+                                false ->
+                                    Ef = case (Nl =:= 8) of
+                                        true -> Menv;
+                                        false -> Env
+                                    end,
+                                    BadRm = (Dm bor SkipM),
+                                    R0 = [
+                                        al_at(Ef, al_nth(0, Vs)),
+                                        al_at(Ef, al_nth(1, Vs)),
+                                        al_at(Ef, al_nth(2, Vs)),
+                                        al_at(Ef, al_nth(3, Vs))
+                                    ],
+                                    U0 = xa_be_x64_st_unify_wl(
+                                        [al_cons(visit, R0)],
+                                        al_put(al_put(#{}, al_car(Ldp), 0), Vs, 1),
+                                        [[acc], [ld]],
+                                        #{},
+                                        nil,
+                                        Nodes,
+                                        BadRm,
+                                        R0
+                                    ),
+                                    R1 = [
+                                        al_at(Env, al_nth(0, Vs)),
+                                        al_at(Env, al_nth(1, Vs)),
+                                        al_at(Env, al_nth(2, Vs)),
+                                        al_at(Env, al_nth(3, Vs))
+                                    ],
+                                    U1 = case ((U0 =:= nil orelse U0 =:= []) orelse (Nl =:= 4)) of
+                                        true -> U0;
+                                        false ->
+                                            xa_be_x64_st_unify_wl(
+                                                [al_cons(visit, R1)],
+                                                al_put(al_put(#{}, al_cdr(Ldp), 0), R0, 1),
+                                                [[acc], [ld]],
+                                                #{},
+                                                nil,
+                                                Nodes,
+                                                BadRm,
+                                                R1
+                                            )
+                                    end,
+                                    Mode = case ((not (U1 =:= nil orelse U1 =:= [])) andalso (U0 =:= U1)) of
+                                        true -> xa_be_x64_st_pick_mode(U0);
+                                        false -> nil
+                                    end,
+                                    case (Mode =:= nil orelse Mode =:= []) of
+                                        true -> nil;
+                                        false ->
+                                            [
+                                                Kind,
+                                                Cnt,
+                                                Lim,
+                                                IdxR,
+                                                CopyR,
+                                                WantSt,
+                                                Tgd,
+                                                case (Nl =:= 8) of
+                                                    true -> 2;
+                                                    false -> 1
+                                                end,
+                                                Base,
+                                                al_car(al_car(Lds)),
+                                                Vs,
+                                                Mode,
+                                                xa_be_x64_avx_inv_reg_mask(al_nth(1, U0), 0)
+                                            ]
+                                    end
+                            end
+                    end
+            end
     end.
 
 %% Alien semantics helpers

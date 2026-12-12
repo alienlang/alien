@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2232,7 +2232,16 @@ def xa_be_x64_liveness_opt_r3(ir_list, ref_m, cold_first, call_arity_m, safe_slo
             else:
                 nz_m = (xa_be_x64_lv_nz_lbls(blks, 0, nb, {}) if (nb > 1) else None)
                 out_ir = xa_be_x64_lv_emit_blks(blks, al_wrap((nb - 1)), nb, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_m, lslots, None)
-                return xa_be_x64_lv_sink_setcc_cold(out_ir, cold_first, lbl_to_bid, live_in_m)
+                s1 = xa_be_x64_lv_sink_setcc_cold(out_ir, cold_first, lbl_to_bid, live_in_m)
+                return xa_be_x64_lv_sink_rot_loops(
+                    s1,
+                    cold_first,
+                    safe_slot_min,
+                    lbl_to_bid,
+                    live_in_m,
+                    call_arity_m,
+                    ret_mask
+                )
 
 # Backwards-compatible 5-argument liveness pass entry point (`mv-ret-p` inferred from TC ops only).
 def xa_be_x64_liveness_opt_r2(ir_list, ref_m, cold_first, call_arity_m, safe_slot_min):
@@ -3106,7 +3115,10 @@ def xa_be_x64_avx_dag_info_loop(tdag, i, n, uses, iv_uses, flg, mul_inv):
         ones = nth(0, flg)
         zr = nth(1, flg)
         hmul = nth(2, flg)
-        if (al_eq(tag, sym("iv")) or al_eq(tag, sym("inv")) or al_eq(tag, sym("ld"))):
+        if (al_eq(tag, sym("iv")) or
+            al_eq(tag, sym("inv")) or
+            al_eq(tag, sym("ld")) or
+            al_eq(tag, sym("acc"))):
             return xa_be_x64_avx_dag_info_loop(tdag, al_wrap((i + 1)), n, uses, iv_uses, flg, mul_inv)
         elif al_eq(tag, sym("un")):
             op = nth(1, nd)
@@ -3403,7 +3415,7 @@ def xa_be_x64_avx_v256_dec(cid, keep_y, tdag, iv_vecs, rem, iv_rem, loc, iv_ys, 
             return [rem1, ivr1, free, cons([172, yiv, yiv, yd], acc)]
         else:
             return [rem1, ivr1, free, acc]
-    elif al_eq(tag, sym("inv")):
+    elif (al_eq(tag, sym("inv")) or al_eq(tag, sym("acc"))):
         return [rem1, iv_rem, free, acc]
     elif (al_num_eq(r1, 0) and (not al_num_eq(al_vec_ref(loc, cid), keep_y))):
         return [rem1, iv_rem, cons(al_vec_ref(loc, cid), free), acc]
@@ -3416,7 +3428,10 @@ def xa_be_x64_avx_temp_dies_p(cid, tdag, rem):
     tag = head(al_vec_ref(tdag, cid))
     return (
         al_bool((not al_eq(tag, sym("iv")))) and
-        (al_bool((not al_eq(tag, sym("inv")))) and al_bool(al_num_eq(al_vec_ref(rem, cid), 1)))
+        (
+            al_bool((not al_eq(tag, sym("inv")))) and
+            (al_bool((not al_eq(tag, sym("acc")))) and al_bool(al_num_eq(al_vec_ref(rem, cid), 1)))
+        )
     )
 
 # Emit first-class 256-bit AVX2 64-bit shift or rotate `(op ra k)` (4×64-bit lanes); returns `(list dst rem iv-rem free acc)` or nil.
@@ -4514,6 +4529,223 @@ def xa_be_x64_lf_build(lh, lf, entry_live, exit_live, orig_rev, cmod):
                 sc = cons([0, l_sc], xa_append_fast(xa_be_x64_avx_retarget_sc(orig_rev, l_sc), [[0, l_done]]))
                 return cons(xa_rev_prepend(e2, sc), cm1)
 
+# Emit scalar fold ops `fops` updating accumulator `v` using lane input `k-tmp`, prepended onto reversed `acc`.
+# local
+def xa_be_x64_st_emit_fold(v, k_tmp, fops, acc):
+    if (fops is None):
+        return acc
+    else:
+        f = head(fops)
+        op = nth(0, f)
+        arg = nth(1, f)
+        if (pairp(arg) and al_eq(head(arg), sym("imm")) and (not al_truthy(xa_be_x64_i32_fits(tail(arg))))):
+            return xa_be_x64_st_emit_fold(v, k_tmp, tail(fops), cons(xa_be_x64_avx_sc_bin(op, v, k_tmp), cons([4, k_tmp, tail(arg)], acc)))
+        else:
+            ins = ([62, v] if al_eq(op, sym("not")) else ([61, v] if al_eq(op, sym("neg")) else ([34, v, arg] if al_eq(op, sym("shl")) else ([35, v, arg] if al_eq(op, sym("shr")) else ([183, v, arg] if al_eq(op, sym("ror")) else (xa_be_x64_avx_sc_bin(op, v, k_tmp) if al_eq(arg, sym("k")) else (xa_be_x64_avx_sc_bin(op, v, tail(arg)) if al_eq(head(arg), sym("reg")) else ([77, v, v, tail(arg)] if al_eq(op, sym("mul")) else [
+                (lambda __xar_k: (11 if al_equal(__xar_k, sym("add")) else (12 if al_equal(__xar_k, sym("sub")) else (31 if al_equal(__xar_k, sym("and")) else (32 if al_equal(__xar_k, sym("or")) else 33)))))(op),
+                v,
+                tail(arg)
+            ]))))))))
+            return xa_be_x64_st_emit_fold(v, k_tmp, tail(fops), cons(ins, acc))
+
+# Emit Mode 5 preheader guards (trip-count, signed overflow, and `rt_has_avx2_fma`) using only `g-tmp`.
+# local
+def xa_be_x64_st_emit_guards(lh, kind, cnt, lim, step, g_tmp, l_sc):
+    a0 = [[0, lh]]
+    a1 = (cons(
+        [5, "o", l_sc],
+        cons(
+            [11, g_tmp, step],
+            cons([5, "ge", l_sc], cons([22, cnt, g_tmp], cons([2, g_tmp, 5, head(lim)], a0)))
+        )
+    ) if al_eq(kind, sym("jl-m")) else (cons(
+        [5, "o", l_sc],
+        cons([11, g_tmp, step], cons([1, g_tmp, lim], cons([5, "ge", l_sc], cons([22, cnt, lim], a0))))
+    ) if al_eq(kind, sym("jl-r")) else cons([5, "ge", l_sc], cons([10, cnt, lim], a0))))
+    a2 = cons(
+        [5, "l", l_sc],
+        cons(
+            [10, g_tmp, al_wrap((4 * step))],
+            cons(
+                [5, "o", l_sc],
+                cons(
+                    [24, g_tmp, cnt],
+                    cons(
+                        ([2, g_tmp, 5, head(lim)] if al_eq(kind, sym("jl-m")) else ([1, g_tmp, lim] if al_eq(kind, sym("jl-r")) else [4, g_tmp, lim])),
+                        a1
+                    )
+                )
+            )
+        )
+    )
+    return cons([5, "e", l_sc], cons([28, g_tmp, g_tmp], cons([16, g_tmp, "rt_has_avx2_fma"], a2)))
+
+# Emit 1 or 2 stripes of Mode 5H (hybrid AVX2 load-prep + 4-GPR scalar fold) onto reversed `acc`.
+# local
+def xa_be_x64_st_emit_hyb(base, u_idx, disp, ns: int, prep_rev, res_y, t_y, hi_y, k_tmp, vs, fops, acc):
+    b0 = xa_append_fast(prep_rev, cons([210, 0, base, u_idx, disp, 0, 3], acc))
+    b1 = xa_be_x64_st_emit_fold(nth(0, vs), k_tmp, fops, cons([260, k_tmp, res_y], cons([258, hi_y, res_y, 1], b0)))
+    b2 = xa_be_x64_st_emit_fold(nth(1, vs), k_tmp, fops, cons([260, k_tmp, t_y], cons([255, t_y, res_y, 238], b1)))
+    b3 = xa_be_x64_st_emit_fold(nth(2, vs), k_tmp, fops, cons([260, k_tmp, hi_y], b2))
+    b4 = xa_be_x64_st_emit_fold(nth(3, vs), k_tmp, fops, cons([260, k_tmp, t_y], cons([255, t_y, hi_y, 238], b3)))
+    if (ns <= 1):
+        return b4
+    else:
+        return xa_be_x64_st_emit_hyb(base, u_idx, (disp + 32), al_wrap((ns - 1)), prep_rev, res_y, t_y, hi_y, k_tmp, vs, fops, b4)
+
+# Emit 1 or 2 stripes of Mode 5P (pure 256-bit AVX2 4-lane stripe) onto reversed `acc`.
+# local
+def xa_be_x64_st_emit_pure(base, u_idx, disp, ns: int, dag_rev, res_y, ymm_v, acc):
+    b0 = xa_append_fast(dag_rev, cons([210, 0, base, u_idx, disp, 0, 3], acc))
+    b1 = (b0 if al_num_eq(res_y, ymm_v) else cons([174, ymm_v, res_y, res_y], b0))
+    if (ns <= 1):
+        return b1
+    else:
+        return xa_be_x64_st_emit_pure(base, u_idx, (disp + 32), al_wrap((ns - 1)), dag_rev, res_y, ymm_v, b1)
+
+# Build guarded Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H) loop IR.
+# local
+def xa_be_x64_st_build(lh, st, entry_live, exit_live, orig_rev, cmod):
+    kind = nth(0, st)
+    cnt = nth(1, st)
+    lim = nth(2, st)
+    idx_r = nth(3, st)
+    copy_r = nth(4, st)
+    step = nth(5, st)
+    tgd = nth(6, st)
+    ns = nth(7, st)
+    base = nth(8, st)
+    disp = nth(9, st)
+    vs = nth(10, st)
+    mode = nth(11, st)
+    inv_rm = nth(12, st)
+    pure_p = al_eq(head(mode), sym("pure"))
+    v_m = xa_be_x64_avx_reg_list_mask(vs, 0)
+    lim_r = (lim if al_eq(kind, sym("jl-r")) else (tail(lim) if al_eq(kind, sym("jl-m")) else -1))
+    ci_m = ((al_wrap((1 << (copy_r & 63))) if (copy_r >= 0) else 0) | (al_wrap((1 << (idx_r & 63))) if (idx_r >= 0) else 0))
+    core_m = (48 | (al_wrap((1 << (base & 63))) | (al_wrap((1 << (cnt & 63))) | (v_m | (inv_rm | (al_wrap((1 << (lim & 63))) if al_eq(kind, sym("jl-r")) else 0))))))
+    g_busy = (core_m | (entry_live | (exit_live | ci_m)))
+    g_cs = xa_be_x64_avx_free_gprs(g_busy, [11, 10, 9, 2, 8, 6, 7, 0, 1], None)
+    v_busy = (core_m | ((exit_live & (65535 ^ ci_m)) | (al_wrap((1 << (lim_r & 63))) if (lim_r >= 0) else 0)))
+    v_cs = xa_be_x64_avx_free_gprs(v_busy, [0, 2, 9, 10, 11, 8, 6, 7, 1], None)
+    lim_ok = (
+        (True if (not al_eq(kind, sym("jl-i"))) else xa_be_x64_i32_fits((lim + step)))
+        if al_truthy(xa_be_x64_i32_fits((4 * step)))
+        else None
+    )
+    if ((g_cs is None) or
+        (v_cs is None) or
+        ((not al_truthy(pure_p)) and (tail(v_cs) is None)) or
+        (not al_truthy(lim_ok))):
+        return None
+    else:
+        g_tmp = head(g_cs)
+        u_idx = head(v_cs)
+        k_tmp = (-1 if al_truthy(pure_p) else head(tail(v_cs)))
+        tdag = nth(1, mode)
+        invs = nth(2, mode)
+        rtid = nth(3, mode)
+        nt = al_len(tdag)
+        i0 = xa_be_x64_avx_dag_info_loop(tdag, 0, nt, ([0] * nt), ([0] * 1), [None, None, None], {})
+        u1 = i64_vec_set(nth(0, i0), rtid, al_wrap((al_vec_ref(nth(0, i0), rtid) + 1)))
+        r0 = xa_be_x64_avx_alloc_seq(invs, 2, None)
+        r1 = xa_be_x64_avx_alloc_map(map_keys(nth(5, i0)), nth(1, r0), {})
+        n0 = nth(1, r1)
+        oy = (n0 if al_truthy(nth(2, i0)) else -1)
+        n1 = (al_wrap((n0 + 1)) if al_truthy(nth(2, i0)) else n0)
+        zy = (n1 if al_truthy(nth(3, i0)) else -1)
+        n2 = (al_wrap((n1 + 1)) if al_truthy(nth(3, i0)) else n1)
+        if (n2 > (12 if al_truthy(pure_p) else 13)):
+            return None
+        else:
+            pins = [nth(0, r0), nth(0, r1), oy, zy, None, None, None, None, None, None]
+            ymm_v = (n2 if al_truthy(pure_p) else -1)
+            fys = tail(xa_be_x64_avx_free_list((al_wrap((n2 + 1)) if al_truthy(pure_p) else n2), None))
+            loc0 = (
+                lambda l:
+                    (i64_vec_set(l, 1, ymm_v) if al_truthy(pure_p) else l)
+            )(i64_vec_set(([-1] * nt), 0, 0))
+            dr = xa_be_x64_avx_emit_v256_loop((2 if al_truthy(pure_p) else 1), nt, tdag, None, u1, ([0] * 1), loc0, pins, None, None, fys, None)
+            if ((dr is None) or
+                ((not al_truthy(pure_p)) and ((nth(3, dr) is None) or (tail(nth(3, dr)) is None)))):
+                return None
+            else:
+                res_y = al_vec_ref(nth(0, dr), rtid)
+                al = xa_be_x64_avx_alloc_lbls(3, cmod, None)
+                ls = head(al)
+                cm1 = tail(al)
+                l_vec = nth(0, ls)
+                l_sc = nth(1, ls)
+                l_done = nth(2, ls)
+                p0 = xa_be_x64_st_emit_guards(lh, kind, cnt, lim, step, g_tmp, l_sc)
+                p1 = xa_be_x64_avx_emit_v256_masks(pins, xa_be_x64_avx_emit_consts(invs, 0, pins[0], pins[1], u_idx, p0))
+                p2 = (
+                    p1
+                    if (not al_truthy(pure_p))
+                    else cons(
+                        [257, ymm_v, ymm_v, 0, 1],
+                        cons(
+                            [252, 0, 0, 1],
+                            cons(
+                                [259, 1, nth(3, vs)],
+                                cons(
+                                    [259, 0, nth(2, vs)],
+                                    cons([252, ymm_v, ymm_v, 0], cons([259, 0, nth(1, vs)], cons([259, ymm_v, nth(0, vs)], p1)))
+                                )
+                            )
+                        )
+                    )
+                )
+                p3 = (cons([2, lim_r, 5, head(lim)], p2) if al_eq(kind, sym("jl-m")) else p2)
+                p4 = (
+                    cons([36, u_idx, 3], cons([1, u_idx, cnt], p3))
+                    if al_truthy(tgd)
+                    else cons([1, u_idx, cnt], p3)
+                )
+                b0 = cons([0, l_vec], cons([191], p4))
+                b1 = (
+                    xa_be_x64_st_emit_pure(base, u_idx, disp, ns, nth(4, dr), res_y, ymm_v, b0)
+                    if al_truthy(pure_p)
+                    else xa_be_x64_st_emit_hyb(base, u_idx, disp, ns, nth(4, dr), res_y, head(nth(3, dr)), head(tail(nth(3, dr))), k_tmp, vs, nth(4, mode), b0)
+                )
+                b2 = cons(
+                    [5, "l", l_vec],
+                    cons(
+                        ([10, cnt, lim] if al_eq(kind, sym("jl-i")) else [22, cnt, lim_r]),
+                        cons([11, cnt, step], cons([11, u_idx, al_wrap((32 * ns))], b1))
+                    )
+                )
+                e0 = (
+                    b2
+                    if (not al_truthy(pure_p))
+                    else cons(
+                        [260, nth(3, vs), 1],
+                        cons(
+                            [255, 1, 0, 238],
+                            cons(
+                                [260, nth(2, vs), 0],
+                                cons(
+                                    [260, nth(1, vs), 1],
+                                    cons([255, 1, ymm_v, 238], cons([260, nth(0, vs), ymm_v], cons([258, 0, ymm_v, 1], b2)))
+                                )
+                            )
+                        )
+                    )
+                )
+                e1 = cons([105], e0)
+                e2 = (
+                    cons([1, copy_r, cnt], e1)
+                    if ((copy_r >= 0) and (not al_num_eq((exit_live & al_wrap((1 << (copy_r & 63)))), 0)))
+                    else e1
+                )
+                e3 = (
+                    cons([36, idx_r, 3], cons([1, idx_r, cnt], e2))
+                    if ((idx_r >= 0) and (not al_num_eq((exit_live & al_wrap((1 << (idx_r & 63)))), 0)))
+                    else e2
+                )
+                sc = cons([0, l_sc], xa_append_fast(xa_be_x64_avx_retarget_sc(orig_rev, l_sc), [[0, l_done]]))
+                return cons(xa_rev_prepend(cons([7, l_done], e3), sc), cm1)
+
 # Walk IR `xs`, rewriting eligible single-block counted loops (up to `budget` loops per function).
 # local
 def xa_be_x64_avx_rewrite_ir(xs, ir_all, prev_lbl_p, blks, nb, lbl_to_bid, live_in_m, ret_mask, cmod, budget: int, chg, acc):
@@ -4526,7 +4758,7 @@ def xa_be_x64_avx_rewrite_ir(xs, ir_all, prev_lbl_p, blks, nb, lbl_to_bid, live_
         if (al_num_eq(op, 0) and
             (budget > 0) and
             (not al_truthy(prev_lbl_p)) and
-            numberp(nth(1, ins)) and
+            al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins))) and
             (not (pairp(r1) and al_num_eq(head(head(r1)), 0)))):
             lh = nth(1, ins)
             col = xa_be_x64_avx_collect_loop(r1, lh, 0, None)
@@ -4546,9 +4778,19 @@ def xa_be_x64_avx_rewrite_ir(xs, ir_all, prev_lbl_p, blks, nb, lbl_to_bid, live_
                 latch = (None if (exit_live < 0) else xa_be_x64_avx_match_latch(tail(orig_rev), head(orig_rev)))
                 plan = (None if (latch is None) else xa_be_x64_avx_analyze(latch, exit_live))
                 built = (xa_be_x64_avx_build_loop(lh, latch, plan, orig_rev, entry_live, exit_live, cmod) if (not (plan is None)) else (None if (exit_live < 0) else (
-                    lambda lf:
-                        (None if (lf is None) else xa_be_x64_lf_build(lh, lf, entry_live, exit_live, orig_rev, cmod))
-                )(xa_be_x64_lf_analyze(orig_rev, acc, entry_live, exit_live, xa_be_x64_lf_count_refs(ir_all, lh, 0)))))
+                    lambda rc:
+                        (
+                            lambda lf:
+                                (
+                                    xa_be_x64_lf_build(lh, lf, entry_live, exit_live, orig_rev, cmod)
+                                    if (not (lf is None))
+                                    else (
+                                        lambda st:
+                                            (None if (st is None) else xa_be_x64_st_build(lh, st, entry_live, exit_live, orig_rev, cmod))
+                                    )(xa_be_x64_st_analyze(orig_rev, after_jcc, acc, entry_live, exit_live, rc))
+                                )
+                        )(xa_be_x64_lf_analyze(orig_rev, acc, entry_live, exit_live, rc))
+                )(xa_be_x64_lf_count_refs(ir_all, lh, 0))))
                 if (built is None):
                     return xa_be_x64_avx_rewrite_ir(r1, ir_all, True, blks, nb, lbl_to_bid, live_in_m, ret_mask, cmod, budget, chg, cons(ins, acc))
                 else:

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 172 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 189 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5714,6 +5714,776 @@ func xaBeX64LvRwExtra(ins any, op any, rem any, o0 any, o0Op any, l0 any, out an
 		return xaBeX64LvFoldSextStore(ins, rem, o0, l0, out, outLives, lblToBid, liveInM, callArityM, retMask)
 	default:
 		return nil
+	}
+}
+
+// Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
+// proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
+// local
+func xaBeX64LrFnOk(xs any, gcLo any, safeMin any, slotOk any) any {
+	if (xs == nil) {
+		return alCons(true, slotOk)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (op == 60) {
+			return nil
+		} else if (!alTruthy(slotOk)) {
+			return xaBeX64LrFnOk(alTail(xs), gcLo, safeMin, nil)
+		} else if (((op == 2) || (op == 3) || (op == 142)) &&
+			(func() any { if (op == 2) { return nth(2, ins) }; return nth(1, ins) }() == 5)) {
+			off := func() any { if (op == 2) { return nth(3, ins) }; return nth(2, ins) }()
+			return xaBeX64LrFnOk(
+				alTail(xs),
+				gcLo,
+				safeMin,
+				((off >= gcLo) || ((off >= safeMin) && ((off & 7) == 0))),
+			)
+		} else if (alTruthy(func() any {
+				__xar_case_k := op
+				switch __xar_case_k {
+				case 54, 55, 243, 244:
+					return true
+				default:
+					return nil
+				}
+			}()) ||
+			((op == 14) && (nth(2, ins) == 5) && (nth(3, ins) < gcLo)) ||
+			(alTruthy(func() any {
+					__xar_case_k := op
+					switch __xar_case_k {
+					case 40, 42, 44, 120, 148, 187, 196, 197, 210, 246, 247:
+						return true
+					default:
+						return nil
+					}
+				}()) &&
+				((nth(2, ins) == 5) || (nth(3, ins) == 5))) ||
+			(alTruthy(func() any {
+					__xar_case_k := op
+					switch __xar_case_k {
+					case 41, 43, 45, 188, 190, 211, 248:
+						return true
+					default:
+						return nil
+					}
+				}()) &&
+				((nth(1, ins) == 5) || (nth(2, ins) == 5))) ||
+			(alTruthy(func() any {
+					__xar_case_k := op
+					switch __xar_case_k {
+					case 38, 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 135, 143, 171, 245:
+						return true
+					default:
+						return nil
+					}
+				}()) &&
+				(nth(2, ins) == 5)) ||
+			(alTruthy(func() any {
+					__xar_case_k := op
+					switch __xar_case_k {
+					case 39, 72, 73, 74, 96, 98, 107, 115, 122, 128, 136, 144, 151:
+						return true
+					default:
+						return nil
+					}
+				}()) &&
+				(nth(1, ins) == 5))) {
+			return xaBeX64LrFnOk(alTail(xs), gcLo, safeMin, nil)
+		} else {
+			return xaBeX64LrFnOk(alTail(xs), gcLo, safeMin, slotOk)
+		}
+	}
+}
+
+// True when GPR `r` is neither `rsp` (4) nor `rbp` (5).
+// local
+func xaBeX64LrGprP(r any) any {
+	return ((!(r == 4)) && (!(r == 5)))
+}
+
+// Classify one straight-line loop-header prefix instruction into `(list rmask wmask wflags rslot wslot sink-ok)`, or nil.
+// local
+func xaBeX64LrInsInfo(ins any, gcLo any, safeMin any, initBad any, slotOk any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 1, 14:
+		d := nth(1, ins)
+		s := nth(2, ins)
+		if (alTruthy(xaBeX64LrGprP(d)) && alTruthy(xaBeX64LrGprP(s))) {
+			return []any{alWrap(alShl(1, s)), alWrap(alShl(1, d)), nil, nil, nil, true}
+		} else {
+			return nil
+		}
+	case 4:
+		d := nth(1, ins)
+		if alTruthy(xaBeX64LrGprP(d)) {
+			return []any{0, alWrap(alShl(1, d)), nil, nil, nil, true}
+		} else {
+			return nil
+		}
+	case 163:
+		d := nth(1, ins)
+		if ((d == nth(2, ins)) && alTruthy(xaBeX64LrGprP(d))) {
+			return []any{0, alWrap(alShl(1, d)), true, nil, nil, true}
+		} else {
+			return nil
+		}
+	case 10, 13:
+		r := nth(1, ins)
+		if alTruthy(xaBeX64LrGprP(r)) {
+			return []any{alWrap(alShl(1, r)), 0, true, nil, nil, nil}
+		} else {
+			return nil
+		}
+	case 22, 28:
+		a := nth(1, ins)
+		b := nth(2, ins)
+		if (alTruthy(xaBeX64LrGprP(a)) && alTruthy(xaBeX64LrGprP(b))) {
+			return []any{(alWrap(alShl(1, a)) | alWrap(alShl(1, b))), 0, true, nil, nil, nil}
+		} else {
+			return nil
+		}
+	case 11, 12, 31, 32, 33, 61, 62:
+		d := nth(1, ins)
+		if alTruthy(xaBeX64LrGprP(d)) {
+			return []any{alWrap(alShl(1, d)), alWrap(alShl(1, d)), (!(op == 62)), nil, nil, true}
+		} else {
+			return nil
+		}
+	case 34, 35, 36, 183:
+		d := nth(1, ins)
+		k := nth(2, ins)
+		if (alTruthy(xaBeX64LrGprP(d)) && numberp(k)) {
+			return []any{alWrap(alShl(1, d)), alWrap(alShl(1, d)), (!((k & 63) == 0)), nil, nil, true}
+		} else {
+			return nil
+		}
+	case 23, 24, 25, 26, 27, 37:
+		d := nth(1, ins)
+		s := nth(2, ins)
+		if (alTruthy(xaBeX64LrGprP(d)) && alTruthy(xaBeX64LrGprP(s))) {
+			return []any{
+				func() any { if ((op == 27) && (d == s)) { return 0 }; return (alWrap(alShl(1, d)) | alWrap(alShl(1, s))) }(),
+				alWrap(alShl(1, d)),
+				true,
+				nil,
+				nil,
+				true,
+			}
+		} else {
+			return nil
+		}
+	case 77:
+		d := nth(1, ins)
+		s := nth(2, ins)
+		if (alTruthy(xaBeX64LrGprP(d)) && alTruthy(xaBeX64LrGprP(s))) {
+			return []any{alWrap(alShl(1, s)), alWrap(alShl(1, d)), true, nil, nil, true}
+		} else {
+			return nil
+		}
+	case 148:
+		d := nth(1, ins)
+		b := nth(2, ins)
+		x := nth(3, ins)
+		if (alTruthy(xaBeX64LrGprP(d)) && alTruthy(xaBeX64LrGprP(b)) && alTruthy(xaBeX64LrGprP(x))) {
+			return []any{(alWrap(alShl(1, b)) | alWrap(alShl(1, x))), alWrap(alShl(1, d)), nil, nil, nil, true}
+		} else {
+			return nil
+		}
+	case 2:
+		d := nth(1, ins)
+		off := nth(3, ins)
+		if (alTruthy(slotOk) &&
+			(nth(2, ins) == 5) &&
+			alTruthy(xaBeX64LrGprP(d)) &&
+			(off < -8) &&
+			(off >= safeMin) &&
+			((off & 7) == 0)) {
+			return []any{0, alWrap(alShl(1, d)), nil, off, nil, true}
+		} else {
+			return nil
+		}
+	case 3:
+		off := nth(2, ins)
+		s := nth(3, ins)
+		if (alTruthy(slotOk) &&
+			(nth(1, ins) == 5) &&
+			alTruthy(xaBeX64LrGprP(s)) &&
+			(off < gcLo) &&
+			(off >= safeMin) &&
+			((off & 7) == 0) &&
+			(!(alHas(initBad, off)))) {
+			return []any{alWrap(alShl(1, s)), 0, nil, nil, off, true}
+		} else {
+			return nil
+		}
+	default:
+		return nil
+	}
+}
+
+// Parse top-tested loop prefix up to `(5/6 cc L_exit)` (1..16 allowed prefix ops); returns `(list p-rev jcc rest)` or nil.
+// local
+func xaBeX64LrParseHdr(xs any, lh any, k any, gcLo any, safeMin any, initBad any, slotOk any, pRev any) any {
+	if ((xs == nil) || (k > 16)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (((op == 5) || (op == 6)) &&
+			(k > 0) &&
+			alTruthy(xaBeX64InvertibleCcP(nth(1, ins))) &&
+			alTruthy(xaBeX64PeepLocalLblP(nth(2, ins))) &&
+			(!(alEqual(nth(2, ins), lh)))) {
+			return []any{pRev, ins, alTail(xs)}
+		} else if (!(xaBeX64LrInsInfo(ins, gcLo, safeMin, initBad, slotOk) == nil)) {
+			return xaBeX64LrParseHdr(
+				alTail(xs),
+				lh,
+				alWrap((k + 1)),
+				gcLo,
+				safeMin,
+				initBad,
+				slotOk,
+				alCons(ins, pRev),
+			)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Collect a call-free single-block loop body up to `(7/8 lh)` (1..160 ops), tracking frame slots read-before-write.
+// local
+func xaBeX64LrScanBody(xs any, lh any, n any, coldFirst any, wslots any, rslots any, acc any) any {
+	if ((xs == nil) || (n > 160)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (pairp(coldFirst) && alEqual(ins, coldFirst)) {
+			return nil
+		} else if (((op == 7) || (op == 8)) && alEqual(nth(1, ins), lh) && (n > 0)) {
+			return []any{acc, rslots, alTail(xs)}
+		} else if alTruthy(func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case 0, 5, 6, 7, 8, 9, 21, 53, 59, 60, 75:
+				return true
+			default:
+				return nil
+			}
+		}()) {
+			return nil
+		} else if (((op == 3) || (op == 142)) && (nth(1, ins) == 5)) {
+			return xaBeX64LrScanBody(
+				alTail(xs),
+				lh,
+				alWrap((n + 1)),
+				coldFirst,
+				alPut(wslots, nth(2, ins), true),
+				rslots,
+				alCons(ins, acc),
+			)
+		} else if ((op == 2) && (nth(2, ins) == 5)) {
+			off := nth(3, ins)
+			return xaBeX64LrScanBody(
+				alTail(xs),
+				lh,
+				alWrap((n + 1)),
+				coldFirst,
+				wslots,
+				func() any { if alHas(wslots, off) { return rslots }; return alPut(rslots, off, true) }(),
+				alCons(ins, acc),
+			)
+		} else {
+			return xaBeX64LrScanBody(alTail(xs), lh, alWrap((n + 1)), coldFirst, wslots, rslots, alCons(ins, acc))
+		}
+	}
+}
+
+// Compute exact 17-bit liveness at entry of reversed body `b-rev` starting from `live-out`.
+// local
+func xaBeX64LrBodyLive(bRev any, live any, lblToBid any, liveInM any, callArityM any, retMask any) any {
+	if (bRev == nil) {
+		return live
+	} else {
+		return xaBeX64LrBodyLive(
+			alTail(bRev),
+			xaBeX64LvStep(alHead(bRev), live, lblToBid, liveInM, callArityM, retMask),
+			lblToBid,
+			liveInM,
+			callArityM,
+			retMask,
+		)
+	}
+}
+
+// Backward slice of reversed header prefix `p-rev` into `(cons p-loop-fwd p-exit-fwd)` given `(need-m, need-sl)`.
+// local
+func xaBeX64LrSlice(pRev any, gcLo any, safeMin any, initBad any, slotOk any, needM any, needSl any, kAcc any, eAcc any) any {
+	if (pRev == nil) {
+		return alCons(kAcc, eAcc)
+	} else {
+		ins := alHead(pRev)
+		inf := xaBeX64LrInsInfo(ins, gcLo, safeMin, initBad, slotOk)
+		rm := nth(0, inf)
+		wm := nth(1, inf)
+		wf := nth(2, inf)
+		rs := nth(3, inf)
+		ws := nth(4, inf)
+		if ((!(alTruthy(nth(5, inf)))) ||
+			(!((wm & needM) == 0)) ||
+			(alTruthy(wf) && (!((needM & 65536) == 0))) ||
+			((!(ws == nil)) && alHas(needSl, ws))) {
+			return xaBeX64LrSlice(
+				alTail(pRev),
+				gcLo,
+				safeMin,
+				initBad,
+				slotOk,
+				((needM & (131071 ^ (wm | func() any { if alTruthy(wf) { return 65536 }; return 0 }()))) | rm),
+				func() any {
+					ns0 := func() any { if (ws == nil) { return needSl }; return alDel(needSl, ws) }()
+					if (rs == nil) {
+						return ns0
+					} else {
+						return alPut(ns0, rs, true)
+					}
+				}(),
+				alCons(ins, kAcc),
+				eAcc,
+			)
+		} else {
+			return xaBeX64LrSlice(
+				alTail(pRev),
+				gcLo,
+				safeMin,
+				initBad,
+				slotOk,
+				needM,
+				needSl,
+				kAcc,
+				alCons(ins, eAcc),
+			)
+		}
+	}
+}
+
+// Fetch symbolic GPR value `r` from `reg-m` (defaulting to `(r <id>)`).
+// local
+func xaBeX64LrRg(regM any, r any) any {
+	if alHas(regM, r) {
+		return alGet(regM, r)
+	} else {
+		return []any{alSym("r"), r}
+	}
+}
+
+// Fetch symbolic frame-slot value `off` from `slot-m` (defaulting to `(s <off>)`).
+// local
+func xaBeX64LrSg(slotM any, off any) any {
+	if alHas(slotM, off) {
+		return alGet(slotM, off)
+	} else {
+		return []any{alSym("s"), off}
+	}
+}
+
+// Symbolically execute allowed prefix ops `xs` into `(list reg-m slot-m fl wslots)` for translation validation.
+// local
+func xaBeX64LrSymRun(xs any, regM any, slotM any, fl any, wsl any) any {
+	if (xs == nil) {
+		return []any{regM, slotM, fl, wsl}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 1:
+			return xaBeX64LrSymRun(
+				alTail(xs),
+				alPut(regM, nth(1, ins), xaBeX64LrRg(regM, nth(2, ins))),
+				slotM,
+				fl,
+				wsl,
+			)
+		case 4:
+			return xaBeX64LrSymRun(
+				alTail(xs),
+				alPut(regM, nth(1, ins), []any{alSym("k"), nth(2, ins)}),
+				slotM,
+				fl,
+				wsl,
+			)
+		case 163:
+			return xaBeX64LrSymRun(
+				alTail(xs),
+				alPut(regM, nth(1, ins), []any{alSym("k"), 0}),
+				slotM,
+				[]any{alSym("z")},
+				wsl,
+			)
+		case 14:
+			return xaBeX64LrSymRun(
+				alTail(xs),
+				alPut(regM, nth(1, ins), []any{14, xaBeX64LrRg(regM, nth(2, ins)), nth(3, ins)}),
+				slotM,
+				fl,
+				wsl,
+			)
+		case 10, 13:
+			return xaBeX64LrSymRun(
+				alTail(xs),
+				regM,
+				slotM,
+				[]any{op, xaBeX64LrRg(regM, nth(1, ins)), nth(2, ins)},
+				wsl,
+			)
+		case 22, 28:
+			return xaBeX64LrSymRun(
+				alTail(xs),
+				regM,
+				slotM,
+				[]any{op, xaBeX64LrRg(regM, nth(1, ins)), xaBeX64LrRg(regM, nth(2, ins))},
+				wsl,
+			)
+		case 11, 12, 31, 32, 33, 34, 35, 36, 183:
+			v := []any{op, xaBeX64LrRg(regM, nth(1, ins)), nth(2, ins)}
+			return xaBeX64LrSymRun(
+				alTail(xs),
+				alPut(regM, nth(1, ins), v),
+				slotM,
+				func() any {
+					if ((op >= 34) && ((nth(2, ins) & 63) == 0)) {
+						return fl
+					} else if (op == 183) {
+						return []any{alSym("f"), fl, v}
+					} else {
+						return v
+					}
+				}(),
+				wsl,
+			)
+		case 61, 62:
+			v := []any{op, xaBeX64LrRg(regM, nth(1, ins))}
+			return xaBeX64LrSymRun(
+				alTail(xs),
+				alPut(regM, nth(1, ins), v),
+				slotM,
+				func() any { if (op == 61) { return v }; return fl }(),
+				wsl,
+			)
+		case 23, 24, 25, 26, 27, 37:
+			d := nth(1, ins)
+			s := nth(2, ins)
+			v := func() any { if ((op == 27) && (d == s)) { return []any{alSym("k"), 0} }; return []any{op, xaBeX64LrRg(regM, d), xaBeX64LrRg(regM, s)} }()
+			return xaBeX64LrSymRun(alTail(xs), alPut(regM, d, v), slotM, v, wsl)
+		case 77:
+			v := []any{77, xaBeX64LrRg(regM, nth(2, ins)), nth(3, ins)}
+			return xaBeX64LrSymRun(alTail(xs), alPut(regM, nth(1, ins), v), slotM, v, wsl)
+		case 148:
+			return xaBeX64LrSymRun(
+				alTail(xs),
+				alPut(regM, nth(1, ins), []any{
+					148,
+					xaBeX64LrRg(regM, nth(2, ins)),
+					xaBeX64LrRg(regM, nth(3, ins)),
+					nth(4, ins),
+					nth(5, ins),
+				}),
+				slotM,
+				fl,
+				wsl,
+			)
+		case 2:
+			return xaBeX64LrSymRun(
+				alTail(xs),
+				alPut(regM, nth(1, ins), xaBeX64LrSg(slotM, nth(3, ins))),
+				slotM,
+				fl,
+				wsl,
+			)
+		case 3:
+			off := nth(2, ins)
+			return xaBeX64LrSymRun(
+				alTail(xs),
+				regM,
+				alPut(slotM, off, xaBeX64LrRg(regM, nth(3, ins))),
+				fl,
+				alPut(wsl, off, true),
+			)
+		default:
+			return nil
+		}
+	}
+}
+
+// Verify every GPR bit set in `mask` agrees between symbolic register maps `m1` and `m2`.
+// local
+func xaBeX64LrRegsEqP(r any, mask any, m1 any, m2 any) any {
+	if (r >= 16) {
+		return true
+	} else if (((mask & alWrap(alShl(1, r))) == 0) || alEqual(xaBeX64LrRg(m1, r), xaBeX64LrRg(m2, r))) {
+		return xaBeX64LrRegsEqP(alWrap((r + 1)), mask, m1, m2)
+	} else {
+		return nil
+	}
+}
+
+// Verify every frame offset in `offs` agrees between symbolic slot maps `s1` and `s2`.
+// local
+func xaBeX64LrSlotsEqP(offs any, s1 any, s2 any) any {
+	if (offs == nil) {
+		return true
+	} else if alEqual(xaBeX64LrSg(s1, alHead(offs)), xaBeX64LrSg(s2, alHead(offs))) {
+		return xaBeX64LrSlotsEqP(alTail(offs), s1, s2)
+	} else {
+		return nil
+	}
+}
+
+// Translation-validate both body path (`P == P_loop`) and exit path (`P == P_loop ++ P_exit`).
+// local
+func xaBeX64LrValidP(pFwd any, pLoop any, pExit any, liveB any, rslotsB any, liveExit any) any {
+	sOrig := xaBeX64LrSymRun(pFwd, map[any]any{}, map[any]any{}, alSym("init-fl"), map[any]any{})
+	sLoop := func() any { if (sOrig == nil) { return nil }; return xaBeX64LrSymRun(pLoop, map[any]any{}, map[any]any{}, alSym("init-fl"), map[any]any{}) }()
+	sExit := func() any { if (sLoop == nil) { return nil }; return xaBeX64LrSymRun(pExit, nth(0, sLoop), nth(1, sLoop), nth(2, sLoop), nth(3, sLoop)) }()
+	return alAnd(
+		(!(sExit == nil)),
+		func() any {
+			return alAnd(
+				(!(alEq(nth(2, sOrig), alSym("init-fl")))),
+				func() any {
+					return alAnd(
+						alEqual(nth(2, sOrig), nth(2, sLoop)),
+						func() any {
+							return alAnd(
+								xaBeX64LrRegsEqP(0, (liveB & 65535), nth(0, sOrig), nth(0, sLoop)),
+								func() any {
+									return alAnd(
+										xaBeX64LrSlotsEqP(mapKeys(rslotsB), nth(1, sOrig), nth(1, sLoop)),
+										func() any {
+											return alAnd(
+												xaBeX64LrRegsEqP(0, (liveExit & 65535), nth(0, sOrig), nth(0, sExit)),
+												func() any {
+													return xaBeX64LrSlotsEqP(mapKeys(nth(3, sOrig)), nth(1, sOrig), nth(1, sExit))
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Widen short branches `(6 -> 5, 8 -> 7)` across `xs` when loop inversion adds instructions.
+// local
+func xaBeX64LrWiden(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		return xaBeX64LrWiden(
+			alTail(xs),
+			alCons(func() any {
+				if (op == 6) {
+					return []any{5, nth(1, ins), nth(2, ins)}
+				} else if (op == 8) {
+					return []any{7, nth(1, ins)}
+				} else {
+					return ins
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Add every frame slot the header prefix loads to the body-path slot demand (the next iteration reads it again).
+// local
+func xaBeX64LrHdrRsl(p any, m any) any {
+	if (p == nil) {
+		return m
+	} else if (alHead(alHead(p)) == 2) {
+		return xaBeX64LrHdrRsl(alTail(p), alPut(m, nth(3, alHead(p)), true))
+	} else {
+		return xaBeX64LrHdrRsl(alTail(p), m)
+	}
+}
+
+// Walk hot IR before `cold-first` inverting top-tested single-block loops with exit-only prefix sinking.
+// local
+func xaBeX64LrWalk(xs any, coldFirst any, gcLo any, safeMin any, initBad any, slotOk any, lblToBid any, liveInM any, callArityM any, retMask any, chg any, acc any) any {
+	if (xs == nil) {
+		if alTruthy(chg) {
+			return xaBeX64LrWiden(reverse(acc), nil)
+		} else {
+			return nil
+		}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (pairp(coldFirst) && alEqual(ins, coldFirst)) {
+			if alTruthy(chg) {
+				return xaBeX64LrWiden(xaRevPrepend(acc, xs), nil)
+			} else {
+				return nil
+			}
+		} else if ((op == 0) && numberp(nth(1, ins))) {
+			lh := nth(1, ins)
+			hdr := xaBeX64LrParseHdr(alTail(xs), lh, 0, gcLo, safeMin, initBad, slotOk, nil)
+			bscan := func() any { if (hdr == nil) { return nil }; return xaBeX64LrScanBody(nth(2, hdr), lh, 0, coldFirst, map[any]any{}, map[any]any{}, nil) }()
+			hIn := func() any { if (bscan == nil) { return -1 }; return xaBeX64LvTgtIn(lh, lblToBid, liveInM) }()
+			eLbl := func() any { if (bscan == nil) { return nil }; return nth(2, nth(1, hdr)) }()
+			eIn := func() any { if (bscan == nil) { return -1 }; return xaBeX64LvTgtIn(eLbl, lblToBid, liveInM) }()
+			if ((bscan == nil) || (hIn < 0) || (eIn < 0) || (!((eIn & 65536) == 0))) {
+				return xaBeX64LrWalk(
+					alTail(xs),
+					coldFirst,
+					gcLo,
+					safeMin,
+					initBad,
+					slotOk,
+					lblToBid,
+					liveInM,
+					callArityM,
+					retMask,
+					chg,
+					alCons(ins, acc),
+				)
+			} else {
+				bRev := nth(0, bscan)
+				rslotsB := xaBeX64LrHdrRsl(nth(0, hdr), nth(1, bscan))
+				after := nth(2, bscan)
+				liveB := xaBeX64LrBodyLive(bRev, hIn, lblToBid, liveInM, callArityM, retMask)
+				sl := func() any {
+					if (!((liveB & 65536) == 0)) {
+						return nil
+					} else {
+						return xaBeX64LrSlice(
+							nth(0, hdr),
+							gcLo,
+							safeMin,
+							initBad,
+							slotOk,
+							((liveB & 65535) | 65536),
+							rslotsB,
+							nil,
+							nil,
+						)
+					}
+				}()
+				pLoop := func() any { if (sl == nil) { return nil }; return alHead(sl) }()
+				pExit := func() any { if (sl == nil) { return nil }; return alTail(sl) }()
+				blbl := alCat(".Llrb_", alStr(lh))
+				xlbl := alCat(".Llrx_", alStr(lh))
+				if (!((!(pLoop == nil)) &&
+					(!(alTruthy(xaBeX64ListLongerP(pLoop, 6)))) &&
+					(!(alHas(lblToBid, blbl))) &&
+					(!(alHas(lblToBid, xlbl))) &&
+					alTruthy(xaBeX64LrValidP(reverse(nth(0, hdr)), pLoop, pExit, liveB, rslotsB, eIn)))) {
+					return xaBeX64LrWalk(
+						alTail(xs),
+						coldFirst,
+						gcLo,
+						safeMin,
+						initBad,
+						slotOk,
+						lblToBid,
+						liveInM,
+						callArityM,
+						retMask,
+						chg,
+						alCons(ins, acc),
+					)
+				} else {
+					cc := nth(1, nth(1, hdr))
+					inv := xaBeX64InvertCc(cc)
+					hasEx := pairp(pExit)
+					a1 := alCons([]any{5, cc, func() any { if alTruthy(hasEx) { return xlbl }; return eLbl }()}, xaRevPrepend(pLoop, alCons(ins, acc)))
+					a2 := func() any { if alTruthy(xaBeX64ListLongerP(bRev, 64)) { return a1 }; return alCons([]any{51}, a1) }()
+					a3 := alCons([]any{5, inv, blbl}, xaRevPrepend(pLoop, xaAppendFast(bRev, alCons([]any{0, blbl}, a2))))
+					a4 := alCons([]any{7, eLbl}, func() any { if alTruthy(hasEx) { return xaRevPrepend(pExit, alCons([]any{0, xlbl}, a3)) }; return a3 }())
+					return xaBeX64LrWalk(
+						after,
+						coldFirst,
+						gcLo,
+						safeMin,
+						initBad,
+						slotOk,
+						lblToBid,
+						liveInM,
+						callArityM,
+						retMask,
+						true,
+						a4,
+					)
+				}
+			}
+		} else {
+			return xaBeX64LrWalk(
+				alTail(xs),
+				coldFirst,
+				gcLo,
+				safeMin,
+				initBad,
+				slotOk,
+				lblToBid,
+				liveInM,
+				callArityM,
+				retMask,
+				chg,
+				alCons(ins, acc),
+			)
+		}
+	}
+}
+
+// Sink exit-only instructions out of top-tested single-block loop headers and invert into bottom-tested loops
+// with exact symbolic translation validation over both loop-body and exit paths.
+func xaBeX64LvSinkRotLoops(irList any, coldFirst any, safeSlotMin any, lblToBid any, liveInM any, callArityM any, retMask any) any {
+	if ((irList == nil) || (lblToBid == nil) || (liveInM == nil)) {
+		return irList
+	} else {
+		pro := func() any { if ((!(safeSlotMin == nil)) && (safeSlotMin < 0)) { return xaBeX64LvProGcLo(irList, 16) }; return nil }()
+		gcLo := func() any { if (pairp(pro) && (alHead(pro) < 0)) { return alHead(pro) }; return nil }()
+		fnOk := xaBeX64LrFnOk(
+			irList,
+			gcLo,
+			func() any { if (safeSlotMin == nil) { return 0 }; return safeSlotMin }(),
+			(!(gcLo == nil)),
+		)
+		if (fnOk == nil) {
+			return irList
+		} else {
+			rw := xaBeX64LrWalk(
+				irList,
+				coldFirst,
+				func() any { if (gcLo == nil) { return 0 }; return gcLo }(),
+				func() any { if (safeSlotMin == nil) { return 0 }; return safeSlotMin }(),
+				func() any { if (gcLo == nil) { return map[any]any{} }; return alTail(pro) }(),
+				alTail(fnOk),
+				lblToBid,
+				liveInM,
+				callArityM,
+				retMask,
+				nil,
+				nil,
+			)
+			if (rw == nil) {
+				return irList
+			} else {
+				return rw
+			}
+		}
 	}
 }
 

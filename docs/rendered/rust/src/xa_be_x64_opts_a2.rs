@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 172 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 189 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5283,6 +5283,619 @@ pub fn xa_be_x64_lv_rw_extra(ins: Val, op: Val, rem: Val, o0: Val, o0_op: Val, l
         }
         _ => {
             None
+        }
+    }
+}
+
+/// Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
+/// proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
+// local
+fn xa_be_x64_lr_fn_ok(xs: Val, gc_lo: Val, safe_min: Val, slot_ok: Val) -> Val {
+    if xs.is_none() {
+        cons(true, slot_ok)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (op == 60) {
+            None
+        } else if (!al_truthy(&(slot_ok))) {
+            xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, None)
+        } else if (((op == 2) || (op == 3) || (op == 142)) &&
+            ((if (op == 2) { nth(2, ins) } else { nth(1, ins) }) == 5)) {
+            let off = (if (op == 2) { nth(3, ins) } else { nth(2, ins) });
+            xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, ((off >= gc_lo) || ((off >= safe_min) && ((off & 7) == 0))))
+        } else if (al_truthy(&({
+                match op {
+                    54 | 55 | 243 | 244 => {
+                        true
+                    }
+                    _ => {
+                        None
+                    }
+                }
+            })) ||
+            ((op == 14) && (nth(2, ins) == 5) && (nth(3, ins) < gc_lo)) ||
+            (al_truthy(&({
+                    match op {
+                        40 | 42 | 44 | 120 | 148 | 187 | 196 | 197 | 210 | 246 | 247 => {
+                            true
+                        }
+                        _ => {
+                            None
+                        }
+                    }
+                })) &&
+                ((nth(2, ins) == 5) || (nth(3, ins) == 5))) ||
+            (al_truthy(&({
+                    match op {
+                        41 | 43 | 45 | 188 | 190 | 211 | 248 => {
+                            true
+                        }
+                        _ => {
+                            None
+                        }
+                    }
+                })) &&
+                ((nth(1, ins) == 5) || (nth(2, ins) == 5))) ||
+            (al_truthy(&({
+                    match op {
+                        38 | 81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 135 | 143 | 171 | 245 => {
+                            true
+                        }
+                        _ => {
+                            None
+                        }
+                    }
+                })) &&
+                (nth(2, ins) == 5)) ||
+            (al_truthy(&({
+                    match op {
+                        39 | 72 | 73 | 74 | 96 | 98 | 107 | 115 | 122 | 128 | 136 | 144 | 151 => {
+                            true
+                        }
+                        _ => {
+                            None
+                        }
+                    }
+                })) &&
+                (nth(1, ins) == 5))) {
+            xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, None)
+        } else {
+            xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, slot_ok)
+        }
+    }
+}
+
+/// True when GPR `r` is neither `rsp` (4) nor `rbp` (5).
+// local
+fn xa_be_x64_lr_gpr_p(r: Val) -> Val {
+    ((!(r == 4)) && (!(r == 5)))
+}
+
+/// Classify one straight-line loop-header prefix instruction into `(list rmask wmask wflags rslot wslot sink-ok)`, or nil.
+// local
+fn xa_be_x64_lr_ins_info(ins: Val, gc_lo: Val, safe_min: Val, init_bad: Val, slot_ok: Val) -> Val {
+    let op = head(ins);
+    match op {
+        1 | 14 => {
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            if (al_truthy(&(xa_be_x64_lr_gpr_p(d))) && al_truthy(&(xa_be_x64_lr_gpr_p(s)))) {
+                vec![al_wrap((1 << (s & 63))), al_wrap((1 << (d & 63))), None, None, None, true]
+            } else {
+                None
+            }
+        }
+        4 => {
+            let d = nth(1, ins);
+            if al_truthy(&(xa_be_x64_lr_gpr_p(d))) {
+                vec![0, al_wrap((1 << (d & 63))), None, None, None, true]
+            } else {
+                None
+            }
+        }
+        163 => {
+            let d = nth(1, ins);
+            if ((d == nth(2, ins)) && al_truthy(&(xa_be_x64_lr_gpr_p(d)))) {
+                vec![0, al_wrap((1 << (d & 63))), true, None, None, true]
+            } else {
+                None
+            }
+        }
+        10 | 13 => {
+            let r = nth(1, ins);
+            if al_truthy(&(xa_be_x64_lr_gpr_p(r))) {
+                vec![al_wrap((1 << (r & 63))), 0, true, None, None, None]
+            } else {
+                None
+            }
+        }
+        22 | 28 => {
+            let a = nth(1, ins);
+            let b = nth(2, ins);
+            if (al_truthy(&(xa_be_x64_lr_gpr_p(a))) && al_truthy(&(xa_be_x64_lr_gpr_p(b)))) {
+                vec![(al_wrap((1 << (a & 63))) | al_wrap((1 << (b & 63)))), 0, true, None, None, None]
+            } else {
+                None
+            }
+        }
+        11 | 12 | 31 | 32 | 33 | 61 | 62 => {
+            let d = nth(1, ins);
+            if al_truthy(&(xa_be_x64_lr_gpr_p(d))) {
+                vec![al_wrap((1 << (d & 63))), al_wrap((1 << (d & 63))), (!(op == 62)), None, None, true]
+            } else {
+                None
+            }
+        }
+        34 | 35 | 36 | 183 => {
+            let d = nth(1, ins);
+            let k = nth(2, ins);
+            if (al_truthy(&(xa_be_x64_lr_gpr_p(d))) && numberp(k)) {
+                vec![al_wrap((1 << (d & 63))), al_wrap((1 << (d & 63))), (!((k & 63) == 0)), None, None, true]
+            } else {
+                None
+            }
+        }
+        23 | 24 | 25 | 26 | 27 | 37 => {
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            if (al_truthy(&(xa_be_x64_lr_gpr_p(d))) && al_truthy(&(xa_be_x64_lr_gpr_p(s)))) {
+                vec![
+                    if ((op == 27) && (d == s)) {
+                        0
+                    } else {
+                        (al_wrap((1 << (d & 63))) | al_wrap((1 << (s & 63))))
+                    },
+                    al_wrap((1 << (d & 63))),
+                    true,
+                    None,
+                    None,
+                    true
+                ]
+            } else {
+                None
+            }
+        }
+        77 => {
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            if (al_truthy(&(xa_be_x64_lr_gpr_p(d))) && al_truthy(&(xa_be_x64_lr_gpr_p(s)))) {
+                vec![al_wrap((1 << (s & 63))), al_wrap((1 << (d & 63))), true, None, None, true]
+            } else {
+                None
+            }
+        }
+        148 => {
+            let d = nth(1, ins);
+            let b = nth(2, ins);
+            let x = nth(3, ins);
+            if (al_truthy(&(xa_be_x64_lr_gpr_p(d))) &&
+                al_truthy(&(xa_be_x64_lr_gpr_p(b))) &&
+                al_truthy(&(xa_be_x64_lr_gpr_p(x)))) {
+                vec![
+                    (al_wrap((1 << (b & 63))) | al_wrap((1 << (x & 63)))),
+                    al_wrap((1 << (d & 63))),
+                    None,
+                    None,
+                    None,
+                    true
+                ]
+            } else {
+                None
+            }
+        }
+        2 => {
+            let d = nth(1, ins);
+            let off = nth(3, ins);
+            if (al_truthy(&(slot_ok)) &&
+                (nth(2, ins) == 5) &&
+                al_truthy(&(xa_be_x64_lr_gpr_p(d))) &&
+                (off < -8) &&
+                (off >= safe_min) &&
+                ((off & 7) == 0)) {
+                vec![0, al_wrap((1 << (d & 63))), None, off, None, true]
+            } else {
+                None
+            }
+        }
+        3 => {
+            let off = nth(2, ins);
+            let s = nth(3, ins);
+            if (al_truthy(&(slot_ok)) &&
+                (nth(1, ins) == 5) &&
+                al_truthy(&(xa_be_x64_lr_gpr_p(s))) &&
+                (off < gc_lo) &&
+                (off >= safe_min) &&
+                ((off & 7) == 0) &&
+                (!init_bad.contains_key(off))) {
+                vec![al_wrap((1 << (s & 63))), 0, None, None, off, true]
+            } else {
+                None
+            }
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Parse top-tested loop prefix up to `(5/6 cc L_exit)` (1..16 allowed prefix ops); returns `(list p-rev jcc rest)` or nil.
+// local
+fn xa_be_x64_lr_parse_hdr(xs: Val, lh: Val, k: Val, gc_lo: Val, safe_min: Val, init_bad: Val, slot_ok: Val, p_rev: Val) -> Val {
+    if (xs.is_none() || (k > 16)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (((op == 5) || (op == 6)) &&
+            (k > 0) &&
+            al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, ins)))) &&
+            al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(2, ins)))) &&
+            (!(nth(2, ins) == lh))) {
+            vec![p_rev, ins, tail(xs)]
+        } else if (!((xa_be_x64_lr_ins_info(ins, gc_lo, safe_min, init_bad, slot_ok)).is_none())) {
+            xa_be_x64_lr_parse_hdr(tail(xs), lh, al_wrap((k + 1)), gc_lo, safe_min, init_bad, slot_ok, cons(ins, p_rev))
+        } else {
+            None
+        }
+    }
+}
+
+/// Collect a call-free single-block loop body up to `(7/8 lh)` (1..160 ops), tracking frame slots read-before-write.
+// local
+fn xa_be_x64_lr_scan_body(xs: Val, lh: Val, n: Val, cold_first: Val, wslots: Val, rslots: Val, acc: Val) -> Val {
+    if (xs.is_none() || (n > 160)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (pairp(cold_first) && (ins == cold_first)) {
+            None
+        } else if (((op == 7) || (op == 8)) && (nth(1, ins) == lh) && (n > 0)) {
+            vec![acc, rslots, tail(xs)]
+        } else if al_truthy(&({
+            match op {
+                0 | 5 | 6 | 7 | 8 | 9 | 21 | 53 | 59 | 60 | 75 => {
+                    true
+                }
+                _ => {
+                    None
+                }
+            }
+        })) {
+            None
+        } else if (((op == 3) || (op == 142)) && (nth(1, ins) == 5)) {
+            xa_be_x64_lr_scan_body(tail(xs), lh, al_wrap((n + 1)), cold_first, map_put(wslots, nth(2, ins), true), rslots, cons(ins, acc))
+        } else if ((op == 2) && (nth(2, ins) == 5)) {
+            let off = nth(3, ins);
+            xa_be_x64_lr_scan_body(tail(xs), lh, al_wrap((n + 1)), cold_first, wslots, (if wslots.contains_key(off) { rslots } else { map_put(rslots, off, true) }), cons(ins, acc))
+        } else {
+            xa_be_x64_lr_scan_body(tail(xs), lh, al_wrap((n + 1)), cold_first, wslots, rslots, cons(ins, acc))
+        }
+    }
+}
+
+/// Compute exact 17-bit liveness at entry of reversed body `b-rev` starting from `live-out`.
+// local
+fn xa_be_x64_lr_body_live(b_rev: Val, live: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
+    if b_rev.is_none() {
+        live
+    } else {
+        xa_be_x64_lr_body_live(tail(b_rev), xa_be_x64_lv_step(head(b_rev), live, lbl_to_bid, live_in_m, call_arity_m, ret_mask), lbl_to_bid, live_in_m, call_arity_m, ret_mask)
+    }
+}
+
+/// Backward slice of reversed header prefix `p-rev` into `(cons p-loop-fwd p-exit-fwd)` given `(need-m, need-sl)`.
+// local
+fn xa_be_x64_lr_slice(p_rev: Val, gc_lo: Val, safe_min: Val, init_bad: Val, slot_ok: Val, need_m: Val, need_sl: Val, k_acc: Val, e_acc: Val) -> Val {
+    if p_rev.is_none() {
+        cons(k_acc, e_acc)
+    } else {
+        let ins = head(p_rev);
+        let inf = xa_be_x64_lr_ins_info(ins, gc_lo, safe_min, init_bad, slot_ok);
+        let rm = nth(0, inf);
+        let wm = nth(1, inf);
+        let wf = nth(2, inf);
+        let rs = nth(3, inf);
+        let ws = nth(4, inf);
+        if ((!(al_truthy(&(nth(5, inf))))) ||
+            (!((wm & need_m) == 0)) ||
+            (al_truthy(&(wf)) && (!((need_m & 65536) == 0))) ||
+            ((!ws.is_none()) && need_sl.contains_key(ws))) {
+            xa_be_x64_lr_slice(tail(p_rev), gc_lo, safe_min, init_bad, slot_ok, ((need_m & (131071 ^ (wm | (if al_truthy(&(wf)) { 65536 } else { 0 })))) | rm), {
+                let ns0 = (if ws.is_none() { need_sl } else { map_del(need_sl, ws) });
+                if rs.is_none() {
+                    ns0
+                } else {
+                    map_put(ns0, rs, true)
+                }
+            }, cons(ins, k_acc), e_acc)
+        } else {
+            xa_be_x64_lr_slice(tail(p_rev), gc_lo, safe_min, init_bad, slot_ok, need_m, need_sl, k_acc, cons(ins, e_acc))
+        }
+    }
+}
+
+/// Fetch symbolic GPR value `r` from `reg-m` (defaulting to `(r <id>)`).
+// local
+fn xa_be_x64_lr_rg(reg_m: Val, r: Val) -> Val {
+    if reg_m.contains_key(r) {
+        reg_m.get(r)
+    } else {
+        vec![sym("r"), r]
+    }
+}
+
+/// Fetch symbolic frame-slot value `off` from `slot-m` (defaulting to `(s <off>)`).
+// local
+fn xa_be_x64_lr_sg(slot_m: Val, off: Val) -> Val {
+    if slot_m.contains_key(off) {
+        slot_m.get(off)
+    } else {
+        vec![sym("s"), off]
+    }
+}
+
+/// Symbolically execute allowed prefix ops `xs` into `(list reg-m slot-m fl wslots)` for translation validation.
+// local
+fn xa_be_x64_lr_sym_run(xs: Val, reg_m: Val, slot_m: Val, fl: Val, wsl: Val) -> Val {
+    if xs.is_none() {
+        vec![reg_m, slot_m, fl, wsl]
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        match op {
+            1 => {
+                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), xa_be_x64_lr_rg(reg_m, nth(2, ins))), slot_m, fl, wsl)
+            }
+            4 => {
+                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), vec![sym("k"), nth(2, ins)]), slot_m, fl, wsl)
+            }
+            163 => {
+                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), vec![sym("k"), 0]), slot_m, vec![sym("z")], wsl)
+            }
+            14 => {
+                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), vec![14, xa_be_x64_lr_rg(reg_m, nth(2, ins)), nth(3, ins)]), slot_m, fl, wsl)
+            }
+            10 | 13 => {
+                xa_be_x64_lr_sym_run(tail(xs), reg_m, slot_m, vec![op, xa_be_x64_lr_rg(reg_m, nth(1, ins)), nth(2, ins)], wsl)
+            }
+            22 | 28 => {
+                xa_be_x64_lr_sym_run(tail(xs), reg_m, slot_m, vec![op, xa_be_x64_lr_rg(reg_m, nth(1, ins)), xa_be_x64_lr_rg(reg_m, nth(2, ins))], wsl)
+            }
+            11 | 12 | 31 | 32 | 33 | 34 | 35 | 36 | 183 => {
+                let v = vec![op, xa_be_x64_lr_rg(reg_m, nth(1, ins)), nth(2, ins)];
+                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), v), slot_m, (if ((op >= 34) && ((nth(2, ins) & 63) == 0)) { fl } else { (if (op == 183) { vec![sym("f"), fl, v] } else { v }) }), wsl)
+            }
+            61 | 62 => {
+                let v = vec![op, xa_be_x64_lr_rg(reg_m, nth(1, ins))];
+                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), v), slot_m, (if (op == 61) { v } else { fl }), wsl)
+            }
+            23 | 24 | 25 | 26 | 27 | 37 => {
+                let d = nth(1, ins);
+                let s = nth(2, ins);
+                let v = if ((op == 27) && (d == s)) {
+                    vec![sym("k"), 0]
+                } else {
+                    vec![op, xa_be_x64_lr_rg(reg_m, d), xa_be_x64_lr_rg(reg_m, s)]
+                };
+                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, d, v), slot_m, v, wsl)
+            }
+            77 => {
+                let v = vec![77, xa_be_x64_lr_rg(reg_m, nth(2, ins)), nth(3, ins)];
+                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), v), slot_m, v, wsl)
+            }
+            148 => {
+                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), vec![
+                    148,
+                    xa_be_x64_lr_rg(reg_m, nth(2, ins)),
+                    xa_be_x64_lr_rg(reg_m, nth(3, ins)),
+                    nth(4, ins),
+                    nth(5, ins)
+                ]), slot_m, fl, wsl)
+            }
+            2 => {
+                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), xa_be_x64_lr_sg(slot_m, nth(3, ins))), slot_m, fl, wsl)
+            }
+            3 => {
+                let off = nth(2, ins);
+                xa_be_x64_lr_sym_run(tail(xs), reg_m, map_put(slot_m, off, xa_be_x64_lr_rg(reg_m, nth(3, ins))), fl, map_put(wsl, off, true))
+            }
+            _ => {
+                None
+            }
+        }
+    }
+}
+
+/// Verify every GPR bit set in `mask` agrees between symbolic register maps `m1` and `m2`.
+// local
+fn xa_be_x64_lr_regs_eq_p(r: Val, mask: Val, m1: Val, m2: Val) -> Val {
+    if (r >= 16) {
+        true
+    } else if (((mask & al_wrap((1 << (r & 63)))) == 0) || (xa_be_x64_lr_rg(m1, r) == xa_be_x64_lr_rg(m2, r))) {
+        xa_be_x64_lr_regs_eq_p(al_wrap((r + 1)), mask, m1, m2)
+    } else {
+        None
+    }
+}
+
+/// Verify every frame offset in `offs` agrees between symbolic slot maps `s1` and `s2`.
+// local
+fn xa_be_x64_lr_slots_eq_p(offs: Val, s1: Val, s2: Val) -> Val {
+    if offs.is_none() {
+        true
+    } else if (xa_be_x64_lr_sg(s1, head(offs)) == xa_be_x64_lr_sg(s2, head(offs))) {
+        xa_be_x64_lr_slots_eq_p(tail(offs), s1, s2)
+    } else {
+        None
+    }
+}
+
+/// Translation-validate both body path (`P == P_loop`) and exit path (`P == P_loop ++ P_exit`).
+// local
+fn xa_be_x64_lr_valid_p(p_fwd: Val, p_loop: Val, p_exit: Val, live_b: Val, rslots_b: Val, live_exit: Val) -> Val {
+    let s_orig = xa_be_x64_lr_sym_run(p_fwd, HashMap::new(), HashMap::new(), sym("init-fl"), HashMap::new());
+    let s_loop = if s_orig.is_none() {
+        None
+    } else {
+        xa_be_x64_lr_sym_run(p_loop, HashMap::new(), HashMap::new(), sym("init-fl"), HashMap::new())
+    };
+    let s_exit = if s_loop.is_none() {
+        None
+    } else {
+        xa_be_x64_lr_sym_run(p_exit, nth(0, s_loop), nth(1, s_loop), nth(2, s_loop), nth(3, s_loop))
+    };
+    if (!s_exit.is_none()) {
+        if (!(al_eq(nth(2, s_orig), sym("init-fl")))) {
+            if (nth(2, s_orig) == nth(2, s_loop)) {
+                if al_truthy(&(xa_be_x64_lr_regs_eq_p(0, (live_b & 65535), nth(0, s_orig), nth(0, s_loop)))) {
+                    if al_truthy(&(xa_be_x64_lr_slots_eq_p(map_keys(rslots_b), nth(1, s_orig), nth(1, s_loop)))) {
+                        if al_truthy(&(xa_be_x64_lr_regs_eq_p(0, (live_exit & 65535), nth(0, s_orig), nth(0, s_exit)))) {
+                            xa_be_x64_lr_slots_eq_p(map_keys(nth(3, s_orig)), nth(1, s_orig), nth(1, s_exit))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Widen short branches `(6 -> 5, 8 -> 7)` across `xs` when loop inversion adds instructions.
+// local
+fn xa_be_x64_lr_widen(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        xa_be_x64_lr_widen(tail(xs), cons(
+            (if (op == 6) { vec![5, nth(1, ins), nth(2, ins)] } else { (if (op == 8) { vec![7, nth(1, ins)] } else { ins }) }),
+            acc
+        ))
+    }
+}
+
+/// Add every frame slot the header prefix loads to the body-path slot demand (the next iteration reads it again).
+// local
+fn xa_be_x64_lr_hdr_rsl(p: Val, m: Val) -> Val {
+    if p.is_none() {
+        m
+    } else if (head(head(p)) == 2) {
+        xa_be_x64_lr_hdr_rsl(tail(p), map_put(m, nth(3, head(p)), true))
+    } else {
+        xa_be_x64_lr_hdr_rsl(tail(p), m)
+    }
+}
+
+/// Walk hot IR before `cold-first` inverting top-tested single-block loops with exit-only prefix sinking.
+// local
+fn xa_be_x64_lr_walk(xs: Val, cold_first: Val, gc_lo: Val, safe_min: Val, init_bad: Val, slot_ok: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val, chg: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        if al_truthy(&(chg)) {
+            xa_be_x64_lr_widen(reverse(acc), None)
+        } else {
+            None
+        }
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (pairp(cold_first) && (ins == cold_first)) {
+            if al_truthy(&(chg)) {
+                xa_be_x64_lr_widen(xa_rev_prepend(acc, xs), None)
+            } else {
+                None
+            }
+        } else if ((op == 0) && numberp(nth(1, ins))) {
+            let lh = nth(1, ins);
+            let hdr = xa_be_x64_lr_parse_hdr(tail(xs), lh, 0, gc_lo, safe_min, init_bad, slot_ok, None);
+            let bscan = if hdr.is_none() {
+                None
+            } else {
+                xa_be_x64_lr_scan_body(nth(2, hdr), lh, 0, cold_first, HashMap::new(), HashMap::new(), None)
+            };
+            let h_in = (if bscan.is_none() { -1 } else { xa_be_x64_lv_tgt_in(lh, lbl_to_bid, live_in_m) });
+            let e_lbl = (if bscan.is_none() { None } else { nth(2, nth(1, hdr)) });
+            let e_in = (if bscan.is_none() { -1 } else { xa_be_x64_lv_tgt_in(e_lbl, lbl_to_bid, live_in_m) });
+            if (bscan.is_none() || (h_in < 0) || (e_in < 0) || (!((e_in & 65536) == 0))) {
+                xa_be_x64_lr_walk(tail(xs), cold_first, gc_lo, safe_min, init_bad, slot_ok, lbl_to_bid, live_in_m, call_arity_m, ret_mask, chg, cons(ins, acc))
+            } else {
+                let b_rev = nth(0, bscan);
+                let rslots_b = xa_be_x64_lr_hdr_rsl(nth(0, hdr), nth(1, bscan));
+                let after = nth(2, bscan);
+                let live_b = xa_be_x64_lr_body_live(b_rev, h_in, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
+                let sl = if (!((live_b & 65536) == 0)) {
+                    None
+                } else {
+                    xa_be_x64_lr_slice(nth(0, hdr), gc_lo, safe_min, init_bad, slot_ok, ((live_b & 65535) | 65536), rslots_b, None, None)
+                };
+                let p_loop = (if sl.is_none() { None } else { head(sl) });
+                let p_exit = (if sl.is_none() { None } else { tail(sl) });
+                let blbl = concat(".Llrb_", lh.to_string());
+                let xlbl = concat(".Llrx_", lh.to_string());
+                if (!((!p_loop.is_none()) &&
+                    (!(al_truthy(&(xa_be_x64_list_longer_p(p_loop, 6))))) &&
+                    (!lbl_to_bid.contains_key(blbl)) &&
+                    (!lbl_to_bid.contains_key(xlbl)) &&
+                    al_truthy(&(xa_be_x64_lr_valid_p(reverse(nth(0, hdr)), p_loop, p_exit, live_b, rslots_b, e_in))))) {
+                    xa_be_x64_lr_walk(tail(xs), cold_first, gc_lo, safe_min, init_bad, slot_ok, lbl_to_bid, live_in_m, call_arity_m, ret_mask, chg, cons(ins, acc))
+                } else {
+                    let cc = nth(1, nth(1, hdr));
+                    let inv = xa_be_x64_invert_cc(cc);
+                    let has_ex = pairp(p_exit);
+                    let a1 = cons(
+                        vec![5, cc, (if al_truthy(&(has_ex)) { xlbl } else { e_lbl })],
+                        xa_rev_prepend(p_loop, cons(ins, acc))
+                    );
+                    let a2 = (if al_truthy(&(xa_be_x64_list_longer_p(b_rev, 64))) { a1 } else { cons(vec![51], a1) });
+                    let a3 = cons(vec![5, inv, blbl], xa_rev_prepend(p_loop, xa_append_fast(b_rev, cons(vec![0, blbl], a2))));
+                    let a4 = cons(
+                        vec![7, e_lbl],
+                        (if al_truthy(&(has_ex)) { xa_rev_prepend(p_exit, cons(vec![0, xlbl], a3)) } else { a3 })
+                    );
+                    xa_be_x64_lr_walk(after, cold_first, gc_lo, safe_min, init_bad, slot_ok, lbl_to_bid, live_in_m, call_arity_m, ret_mask, true, a4)
+                }
+            }
+        } else {
+            xa_be_x64_lr_walk(tail(xs), cold_first, gc_lo, safe_min, init_bad, slot_ok, lbl_to_bid, live_in_m, call_arity_m, ret_mask, chg, cons(ins, acc))
+        }
+    }
+}
+
+/// Sink exit-only instructions out of top-tested single-block loop headers and invert into bottom-tested loops
+/// with exact symbolic translation validation over both loop-body and exit paths.
+pub fn xa_be_x64_lv_sink_rot_loops(ir_list: Val, cold_first: Val, safe_slot_min: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
+    if (ir_list.is_none() || lbl_to_bid.is_none() || live_in_m.is_none()) {
+        ir_list
+    } else {
+        let pro = if ((!safe_slot_min.is_none()) && (safe_slot_min < 0)) {
+            xa_be_x64_lv_pro_gc_lo(ir_list, 16)
+        } else {
+            None
+        };
+        let gc_lo = (if (pairp(pro) && (head(pro) < 0)) { head(pro) } else { None });
+        let fn_ok = xa_be_x64_lr_fn_ok(ir_list, gc_lo, (if safe_slot_min.is_none() { 0 } else { safe_slot_min }), (!gc_lo.is_none()));
+        if fn_ok.is_none() {
+            ir_list
+        } else {
+            let rw = xa_be_x64_lr_walk(ir_list, cold_first, (if gc_lo.is_none() { 0 } else { gc_lo }), (if safe_slot_min.is_none() { 0 } else { safe_slot_min }), (if gc_lo.is_none() { HashMap::new() } else { tail(pro) }), tail(fn_ok), lbl_to_bid, live_in_m, call_arity_m, ret_mask, None, None);
+            if rw.is_none() {
+                ir_list
+            } else {
+                rw
+            }
         }
     }
 }

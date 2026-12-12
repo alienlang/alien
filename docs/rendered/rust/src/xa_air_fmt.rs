@@ -5350,7 +5350,8 @@ pub fn xa_air_opt_r2_post_fn(fn_: Val) -> Val {
         let f0 = xa_air_opt_r2_split_dom_eq_fn(f0b);
         let f1 = xa_air_r2u_rounds(f0, 10);
         let f1b = (if al_eq(f1, f0) { f1 } else { xa_air_r2j_loop(f1, 64) });
-        let f2a = xa_air_opt_r2_post_dom_fn(xa_air_opt_l_fn_core(xa_air_opt_r1_sar3_fn(f1b)));
+        let f1s = xa_air_opt_r1_sar3_fn(f1b);
+        let f2a = xa_air_opt_r2_post_dom_fn((if al_eq(f1s, fn_) { f1s } else { xa_air_opt_l_fn_core(f1s) }));
         let f2 = (if al_eq(f1b, f0) { f2a } else { xa_air_opt_r2_memfwd_fn(xa_air_opt_r2_slp2_fn(f2a)) });
         let f2u = xa_air_opt_r2_unswitch_leaf_fn(f2);
         let f2u2 = (if al_eq(f2u, f2) { f2u } else { xa_air_r2u_rounds(f2u, 4) });
@@ -5359,10 +5360,11 @@ pub fn xa_air_opt_r2_post_fn(fn_: Val) -> Val {
         let f3 = xa_air_opt_r2_const_hoist_fn(f2b);
         let f3u = xa_air_opt_unbox_tag_iv_fn(f3);
         let f4 = xa_air_opt_r2_unroll2_strided_fn(f3u);
-        if al_eq(f4, f3u) {
-            f4
+        let f5 = (if al_eq(f4, f3u) { f4 } else { xa_air_opt_r1_sar3_fn(f4) });
+        if al_eq(f5, fn_) {
+            f5
         } else {
-            xa_air_opt_r1_sar3_fn(f4)
+            xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(f5))
         }
     }
 }
