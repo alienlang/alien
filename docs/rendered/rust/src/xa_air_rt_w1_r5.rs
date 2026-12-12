@@ -100,7 +100,7 @@ fn xa_air_rt_w1r5_clone_i64v_routine() -> Val {
                     sym("i64"),
                     vec![sym("i64->ptr"), sym("obj")],
                     0,
-                    vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("dsrc")], 0], -5]
+                    vec![sym("or"), vec![sym("shl"), sym("total"), 8], 136]
                 ],
                 vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("obj"), 5]]]
             ]

@@ -2430,6 +2430,64 @@ private fun xaAirRtW2pPoolPart10(): Any? {
         ),
         listOf(
             "routine",
+            "rt_w2p_pfold_take_err",
+            listOf(
+                listOf("res_arr", "i64"),
+                listOf("errj", "i64"),
+                listOf("nchunks", "i64"),
+                listOf("mbytes", "i64"),
+                listOf("job", "i64")
+            ),
+            "->",
+            listOf("val"),
+            listOf(
+                "let",
+                listOf(
+                    listOf("err_enc", "i64", listOf("loadx", "i64", listOf("i64->ptr", "res_arr"), "errj", 8L, 0L)),
+                    listOf("j", "i64", listOf("+", "errj", 1L))
+                ),
+                listOf("storex", "i64", listOf("i64->ptr", "res_arr"), "errj", 8L, 0L, 0L),
+                listOf(
+                    "while",
+                    listOf("<", "j", "nchunks"),
+                    listOf(
+                        "let",
+                        listOf(listOf("e", "i64", listOf("loadx", "i64", listOf("i64->ptr", "res_arr"), "j", 8L, 0L))),
+                        listOf(
+                            "if",
+                            listOf("or", listOf("==", listOf("and", "e", 7L), 1L), listOf("==", listOf("and", "e", 7L), 3L)),
+                            listOf("call-void", "rt_w2p_msg_free", listOf("and", "e", -8L))
+                        ),
+                        listOf("storex", "i64", listOf("i64->ptr", "res_arr"), "j", 8L, 0L, 0L)
+                    ),
+                    listOf("set!", "j", listOf("+", "j", 1L))
+                ),
+                listOf("if", listOf("!=", "mbytes", 0L), listOf("sys-void", "munmap", "job", "mbytes")),
+                listOf(
+                    "let",
+                    listOf(
+                        listOf("one", "i64", listOf("ptr->i64", listOf("alloca", 8L))),
+                        listOf("tcr", "i64", listOf("tc-load", "base"))
+                    ),
+                    listOf("store", "i64", listOf("i64->ptr", "one"), 0L, "err_enc"),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69656L)), 0L, 0L),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69664L)), 0L, 0L),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69672L)), 0L, "one"),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69680L)), 0L, 1L),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tcr", 69688L)), 0L, 0L)
+                ),
+                listOf(
+                    "let*",
+                    listOf(
+                        listOf("err_msg", "val", listOf("call", "rt_w2p_pool_dec_out", "err_enc", 0L)),
+                        listOf("_clr", "i64", listOf("call", "rt_w2p_pool_rec_clear"))
+                    ),
+                    listOf("ret", "err_msg")
+                )
+            )
+        ),
+        listOf(
+            "routine",
             "rt_w2p_pool_rec_clear",
             null,
             "->",
@@ -5583,7 +5641,8 @@ private fun xaAirRtW2pPfoldPiece1(): Any? {
                             listOf(
                                 listOf("cvec", "val", listOf("call", "rt_w2p_alloc_vec_nil", "nchunks")),
                                 listOf("ci", "i64", 0L),
-                                listOf("errj", "i64", -1L)
+                                listOf("errj", "i64", -1L),
+                                listOf("err_msg", "val", listOf(null))
                             ),
                             listOf(
                                 "while",
@@ -5649,13 +5708,14 @@ private fun xaAirRtW2pPfoldPiece1(): Any? {
                                     listOf("if", listOf("!=", "mbytes", 0L), listOf("sys-void", "munmap", "job", "mbytes")),
                                     listOf(
                                         "let",
-                                        listOf(listOf("tc1", "i64", listOf("tc-load", "base"))),
-                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69656L)), 0L, 0L),
-                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69664L)), 0L, 0L),
-                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69672L)), 0L, 0L),
-                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69680L)), 0L, 0L),
-                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc1", 69688L)), 0L, 0L)
+                                        listOf(listOf("_clr", "i64", listOf("call", "rt_w2p_pool_rec_clear"))),
+                                        listOf("set!", "_clr", 0L)
                                     )
+                                ),
+                                listOf(
+                                    "set!",
+                                    "err_msg",
+                                    listOf("call", "rt_w2p_pfold_take_err", "res_arr", "errj", "nchunks", "mbytes", "job")
                                 )
                             ),
                             listOf(
@@ -5703,21 +5763,21 @@ private fun xaAirRtW2pPfoldPiece1(): Any? {
                                     listOf(">=", "errj", 0L),
                                     listOf(
                                         "let",
-                                        listOf(listOf("tc2", "i64", listOf("tc-load", "base"))),
-                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc2", 69656L)), 0L, 0L),
-                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc2", 69664L)), 0L, 0L),
-                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc2", 69672L)), 0L, 0L),
-                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc2", 69680L)), 0L, 0L),
-                                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc2", 69688L)), 0L, 0L),
                                         listOf(
-                                            "call-void",
-                                            "rt_w2p_pool_check_traps",
-                                            "res_arr",
-                                            "nchunks",
-                                            listOf("if", listOf("!=", "mbytes", 0L), 1L, 0L),
-                                            "job",
-                                            0L
-                                        )
+                                            listOf(
+                                                "emsg",
+                                                "val",
+                                                listOf(
+                                                    "if",
+                                                    listOf("==", listOf("and", listOf("val->i64", "err_msg"), 7L), 2L),
+                                                    "err_msg",
+                                                    listOf("call", "rt_b_format_sexp", "err_msg")
+                                                )
+                                            ),
+                                            listOf("av", "ptr", listOf("alloca", 8L))
+                                        ),
+                                        listOf("store", "val", "av", 0L, "emsg"),
+                                        listOf("call-void", "rt_b_error", 1L, "av")
                                     )
                                 ),
                                 listOf("ret", "acc")
