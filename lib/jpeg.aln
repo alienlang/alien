@@ -1005,17 +1005,27 @@
   ;; Freezes affine !u8-vec into shared u8-vec.
   (def- freeze-u8-jpg ((v !u8-vec)) -> u8-vec v)
 
-  ;; True iff progressive SOF2 frame is eligible for R5 flt=19 fast path (3-comp 4:2:0 YCbCr, cw == (w+1)>>1).
-  (def- prog-r5-eligible? ((st JpegSt)) -> bool
+  ;; True iff progressive SOF2 frame geometry and colorspace satisfy R5 flt=19 fast-path invariants (pure, zero HW probe).
+  (def- prog-r5-frame-eligible? ((st JpegSt)) -> bool
     (let* ((w (jpegst-w st)) (nf (jpegst-ncomp st))
            (hs (jpegst-comp-h st)) (vs (jpegst-comp-v st))
+           (bw (jpegst-comp-bw st)) (bh (jpegst-comp-bh st))
+           (bw0 (i64-vec-ref bw 0)) (bh0 (i64-vec-ref bh 0))
+           (bw1 (i64-vec-ref bw 1)) (bh1 (i64-vec-ref bh 1))
            (cs (resolve-colorspace-fields nf (jpegst-comp-id st) (jpegst-saw-jfif st)
                                           (jpegst-saw-adobe st) (jpegst-adobe-transform st))))
       (and (fx= nf 3) (eq cs 'ycbcr) (fx= (jpegst-dri st) 0)
            (fx= (i64-vec-ref hs 0) 2) (fx= (i64-vec-ref vs 0) 2)
            (fx= (i64-vec-ref hs 1) 1) (fx= (i64-vec-ref vs 1) 1)
            (fx= (i64-vec-ref hs 2) 1) (fx= (i64-vec-ref vs 2) 1)
-           (fx= (fxshl (i64-vec-ref (jpegst-comp-bw st) 1) 3) (fxshr (fx+ w 1) 1)))))
+           (fx>= bw0 1) (fx<= bw0 4096) (fx>= bh0 1) (fx<= bh0 4096)
+           (fx>= bw1 1) (fx<= bw1 4096) (fx>= bh1 1) (fx<= bh1 4096)
+           (fx<= (fx* bw0 bh0) 2097151)
+           (fx= (fxshl bw1 3) (fxshr (fx+ w 1) 1)))))
+
+  ;; True iff progressive SOF2 frame is eligible for R5 flt=19 fast path (checked once per eligible SOF2).
+  (def- prog-r5-eligible? ((st JpegSt)) -> bool
+    (and (prog-r5-frame-eligible? st) (jcol/prog-idct-r5-hw-ok?)))
 
   ;; Scatters compact DC values (or ORs refinement bits when refine=t) into LE u16 at offset i*128 of !u8-vec coef.
   (def- scatter-dc16-u8! ((dc i32-vec) (coef !u8-vec) (i i64) (n i64) (refine bool)) -> !u8-vec
@@ -1034,11 +1044,23 @@
   (def- get-i64-jpg ((v &u8-vec) (o i64)) -> i64
     (fxor (u8-vec-u32-at v o) (fxshl (u8-vec-u32-at v (fx+ o 4)) 32)))
 
-  ;; Handles one progressive SOS scan on !u8-vec u0..u2 using R5 flt=19 for AC scans; falls back on any edge/HW-off.
-  (def- prog-r5-sos ((data str) (n i64) (off i64) (end i64) (st JpegSt) (lim img/ImageLimits)
-                     (u0 !u8-vec) (u1 !u8-vec) (u2 !u8-vec)) -> (res/Result ProgLoopOut str)
+  ;; True iff marker code mk is an unsupported SOF frame type rejected by marker-loop.
+  (def- prog-r5-bad-marker? ((mk i64)) -> bool
+    (or (fx= mk 216)
+        (fx= mk 195) (fx= mk 199) (fx= mk 203) (fx= mk 207)
+        (fx= mk 201) (fx= mk 202) (fx= mk 204)
+        (fx= mk 197) (fx= mk 198) (fx= mk 205) (fx= mk 206) (fx= mk 222)))
+
+  ;; Parsed progressive SOS scan descriptor for R5 flt=19 fast path.
+  (struct ProgR5SosPlan
+    (st1 JpegSt) (ctx jscan/ScanCtx) (sc-idx i64-vec) (sc-ta i64-vec)
+    (ns i64) (ss i64) (se i64) (ah i64) (al i64))
+
+  ;; Validates and parses one progressive SOS header for R5 flt=19 (enforcing the 256-scan security limit).
+  (def- prog-r5-parse-sos ((data str) (n i64) (off i64) (end i64) (st JpegSt)) -> (res/Result ProgR5SosPlan str)
     (let ((ns (if (fx< off end) (byte data off) 0)))
-      (if (or (fx< ns 1) (fx> ns 3) (not (fx= (fx- end off) (fx+ 4 (fxshl ns 1))))
+      (if (or (fx>= (jpegst-scan-count st) 256)
+              (fx< ns 1) (fx> ns 3) (not (fx= (fx- end off) (fx+ 4 (fxshl ns 1))))
               (not (fx= (jpegst-dri st) 0)))
         (res/Err "")
         (let* ((sc-end (fx+ (fx+ off 1) (fxshl ns 1)))
@@ -1066,47 +1088,10 @@
                                   (jpegst-comp-bw st1) (jpegst-comp-cbw st1) (jpegst-comp-cbh st1)
                                   (jpegst-mcu-cols st1) (jpegst-mcu-rows st1) 0
                                   ss se ah al (jpegst-qts st1) (jpegst-dc-tabs st1) (jpegst-ac-tabs st1))))
-                      (if (fx= ss 0)
-                        (let* ((bw (jpegst-comp-bw st)) (bh (jpegst-comp-bh st))
-                               (n0 (fx* (i64-vec-ref bw 0) (i64-vec-ref bh 0)))
-                               (n1 (fx* (i64-vec-ref bw 1) (i64-vec-ref bh 1)))
-                               (n2 (fx* (i64-vec-ref bw 2) (i64-vec-ref bh 2))))
-                          (match (jscan/decode-prog-dc-flat ctx end
-                                   (i32-vec-make n0 0) (i32-vec-make n1 0) (i32-vec-make n2 0) (i32-vec-make 0 0))
-                            ((res/Err _) (res/Err ""))
-                            ((res/Ok r)
-                             (let* ((dcs (jscan/progdcout-coefs r)) (ref (fx> ah 0))
-                                    ((v0 !u8-vec) (if (comp-in-scan? sc-idx ns 0 0) (scatter-dc16-u8! (vec-ref dcs 0) u0 0 n0 ref) u0))
-                                    ((v1 !u8-vec) (if (comp-in-scan? sc-idx ns 1 0) (scatter-dc16-u8! (vec-ref dcs 1) u1 0 n1 ref) u1))
-                                    ((v2 !u8-vec) (if (comp-in-scan? sc-idx ns 2 0) (scatter-dc16-u8! (vec-ref dcs 2) u2 0 n2 ref) u2)))
-                               (prog-r5-loop data n (jscan/progdcout-pos r) (jscan/progdcout-marker r) st1 lim v0 v1 v2)))))
-                        (let* ((ci (i64-vec-ref sc-idx 0))
-                               (ta (i64-vec-ref sc-ta 0))
-                               (ac (vec-ref (jpegst-ac-tabs st) ta))
-                               (bw (i64-vec-ref (jpegst-comp-bw st) ci))
-                               (cbw (i64-vec-ref (jpegst-comp-cbw st) ci))
-                               (nblks (fx* cbw (i64-vec-ref (jpegst-comp-cbh st) ci))))
-                          (cond
-                            ((fx= ci 0)
-                             (let* ((so (fx- (u8-vec-len u0) 64))
-                                    ((v0 !u8-vec) (jcol/prog-ac-r5-scan data n end ac ss se ah al bw cbw nblks so u0))
-                                    (sr (get-i64-jpg v0 (fx+ so 56))))
-                               (if (not (fx= sr 1)) (res/Err "")
-                                 (prog-r5-loop data n (get-i64-jpg v0 so) 0 st1 lim v0 u1 u2))))
-                            ((fx= ci 1)
-                             (let* ((so (fx- (u8-vec-len u1) 64))
-                                    ((v1 !u8-vec) (jcol/prog-ac-r5-scan data n end ac ss se ah al bw cbw nblks so u1))
-                                    (sr (get-i64-jpg v1 (fx+ so 56))))
-                               (if (not (fx= sr 1)) (res/Err "")
-                                 (prog-r5-loop data n (get-i64-jpg v1 so) 0 st1 lim u0 v1 u2))))
-                            (t
-                             (let* ((so (fx- (u8-vec-len u2) 64))
-                                    ((v2 !u8-vec) (jcol/prog-ac-r5-scan data n end ac ss se ah al bw cbw nblks so u2))
-                                    (sr (get-i64-jpg v2 (fx+ so 56))))
-                               (if (not (fx= sr 1)) (res/Err "")
-                                 (prog-r5-loop data n (get-i64-jpg v2 so) 0 st1 lim u0 u1 v2))))))))))))))))))
+                      (res/Ok (make-progr5sosplan st1 ctx sc-idx sc-ta ns ss se ah al)))))))))))))
 
   ;; Dedicated R5 flt=19 progressive SOF2 marker loop keeping !u8-vec coefficient planes u0..u2; falls back on any edge case.
+  ;; Strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- prog-r5-loop ((data str) (n i64) (pos i64) (pending-mk i64) (st JpegSt) (lim img/ImageLimits)
                       (u0 !u8-vec) (u1 !u8-vec) (u2 !u8-vec)) -> (res/Result ProgLoopOut str)
     (let* ((mp (if (fx> pending-mk 0)
@@ -1127,29 +1112,78 @@
                               (vec-ref qts 0) (vec-ref qts 1) (vec-ref qts 2)
                               (i64-vec-ref bw 0) (i64-vec-ref bh 0) (i64-vec-ref bw 1) (i64-vec-ref bh 1))))
                   (if (fx= (u8-vec-len rgb) 0) (res/Err "") (res/Ok (make-progloopout st -1 rgb)))))))))
-        ((or (fx= mk 216) (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
+        ((prog-r5-bad-marker? mk) (res/Err ""))
+        ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
          (prog-r5-loop data n p1 0 st lim u0 u1 u2))
         ((fx> (fx+ p1 2) n) (res/Err ""))
         (t (let ((seg-len (be16 data p1)))
              (if (or (fx< seg-len 2) (fx> (fx+ p1 seg-len) n))
                (res/Err "")
-               (let ((off (fx+ p1 2)) (end (fx+ p1 seg-len)))
+               (let ((off (fx+ p1 2)) (end (fx+ p1 seg-len))
+                     (st0 (if (and (fx= (jpegst-scan-count st) 0) (not (fx= mk 218)))
+                            (jpegst-with-pre-sos-segs st (fx+ (jpegst-pre-sos-segs st) 1))
+                            st)))
                  (cond
                    ((fx= mk 219)
-                    (match (parse-dqt data off end st)
+                    (match (parse-dqt data off end st0)
                       ((res/Err _) (res/Err ""))
                       ((res/Ok st1) (prog-r5-loop data n end 0 st1 lim u0 u1 u2))))
                    ((fx= mk 196)
-                    (match (parse-dht data off end st -1)
+                    (match (parse-dht data off end st0 -1)
                       ((res/Err _) (res/Err ""))
                       ((res/Ok pr) (prog-r5-loop data n end 0 (car pr) lim u0 u1 u2))))
                    ((fx= mk 221) (res/Err ""))
-                   ((fx= mk 218) (prog-r5-sos data n off end st lim u0 u1 u2))
+                   ((fx= mk 218)
+                    (match (prog-r5-parse-sos data n off end st0)
+                      ((res/Err _) (res/Err ""))
+                      ((res/Ok pl)
+                       (let ((st1 (progr5sosplan-st1 pl)) (ss (progr5sosplan-ss pl))
+                             (sc-idx (progr5sosplan-sc-idx pl)) (ns (progr5sosplan-ns pl)))
+                         (if (fx= ss 0)
+                           (let* ((bw (jpegst-comp-bw st0)) (bh (jpegst-comp-bh st0))
+                                  (n0 (fx* (i64-vec-ref bw 0) (i64-vec-ref bh 0)))
+                                  (n1 (fx* (i64-vec-ref bw 1) (i64-vec-ref bh 1)))
+                                  (n2 (fx* (i64-vec-ref bw 2) (i64-vec-ref bh 2))))
+                             (match (jscan/decode-prog-dc-flat (progr5sosplan-ctx pl) end
+                                      (i32-vec-make n0 0) (i32-vec-make n1 0) (i32-vec-make n2 0) (i32-vec-make 0 0))
+                               ((res/Err _) (res/Err ""))
+                               ((res/Ok r)
+                                (let* ((dcs (jscan/progdcout-coefs r)) (ref (fx> (progr5sosplan-ah pl) 0))
+                                       ((v0 !u8-vec) (if (comp-in-scan? sc-idx ns 0 0) (scatter-dc16-u8! (vec-ref dcs 0) u0 0 n0 ref) u0))
+                                       ((v1 !u8-vec) (if (comp-in-scan? sc-idx ns 1 0) (scatter-dc16-u8! (vec-ref dcs 1) u1 0 n1 ref) u1))
+                                       ((v2 !u8-vec) (if (comp-in-scan? sc-idx ns 2 0) (scatter-dc16-u8! (vec-ref dcs 2) u2 0 n2 ref) u2)))
+                                  (prog-r5-loop data n (jscan/progdcout-pos r) (jscan/progdcout-marker r) st1 lim v0 v1 v2)))))
+                           (let* ((ci (i64-vec-ref sc-idx 0))
+                                  (ac (vec-ref (jpegst-ac-tabs st0) (i64-vec-ref (progr5sosplan-sc-ta pl) 0)))
+                                  (bw (i64-vec-ref (jpegst-comp-bw st0) ci))
+                                  (cbw (i64-vec-ref (jpegst-comp-cbw st0) ci))
+                                  (nblks (fx* cbw (i64-vec-ref (jpegst-comp-cbh st0) ci)))
+                                  (se (progr5sosplan-se pl)) (ah (progr5sosplan-ah pl)) (al (progr5sosplan-al pl)))
+                             (cond
+                               ((fx= ci 0)
+                                (let* ((so (fx- (u8-vec-len u0) 64))
+                                       ((v0 !u8-vec) (jcol/prog-ac-r5-scan data n end ac ss se ah al bw cbw nblks so u0)))
+                                  (if (not (fx= (get-i64-jpg v0 (fx+ so 56)) 1)) (res/Err "")
+                                    (prog-r5-loop data n (get-i64-jpg v0 so) 0 st1 lim v0 u1 u2))))
+                               ((fx= ci 1)
+                                (let* ((so (fx- (u8-vec-len u1) 64))
+                                       ((v1 !u8-vec) (jcol/prog-ac-r5-scan data n end ac ss se ah al bw cbw nblks so u1)))
+                                  (if (not (fx= (get-i64-jpg v1 (fx+ so 56)) 1)) (res/Err "")
+                                    (prog-r5-loop data n (get-i64-jpg v1 so) 0 st1 lim u0 v1 u2))))
+                               (t
+                                (let* ((so (fx- (u8-vec-len u2) 64))
+                                       ((v2 !u8-vec) (jcol/prog-ac-r5-scan data n end ac ss se ah al bw cbw nblks so u2)))
+                                  (if (not (fx= (get-i64-jpg v2 (fx+ so 56)) 1)) (res/Err "")
+                                    (prog-r5-loop data n (get-i64-jpg v2 so) 0 st1 lim u0 u1 v2)))))))))))
                    ((and (fx>= mk 224) (fx<= mk 239))
-                    (let ((st1 (if (fx= (jpegst-scan-count st) 0) (parse-app mk data off end st) st)))
-                      (prog-r5-loop data n end 0 st1 lim u0 u1 u2)))
+                    (if (fx= (jpegst-scan-count st0) 0)
+                      (let ((st1 (parse-app mk data off end st0)))
+                        (if (not (prog-r5-frame-eligible? st1))
+                          (res/Err "")
+                          (prog-r5-loop data n end 0 st1 lim u0 u1 u2)))
+                      (prog-r5-loop data n end 0 st0 lim u0 u1 u2)))
                    ((or (fx= mk 192) (fx= mk 193) (fx= mk 194)) (res/Err ""))
-                   (t (prog-r5-loop data n end 0 st lim u0 u1 u2))))))))))
+                   (t (prog-r5-loop data n end 0 st0 lim u0 u1 u2))))))))))
 
   ;; Allocates !u8-vec coefficient buffers u0..u2 and enters prog-r5-loop right after SOF2.
   (def- prog-r5-start ((data str) (n i64) (pos i64) (st JpegSt) (lim img/ImageLimits)) -> (res/Result ProgLoopOut str)

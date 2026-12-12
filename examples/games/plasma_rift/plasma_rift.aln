@@ -17,7 +17,6 @@
   (def pr-game-id () -> str "plasma_rift")
   (def pr-fixed-dt-us () -> i64 16667)
 
-
   (def- u32->i32 ((v i64)) -> i64
     (let ((u (fxand v 4294967295)))
       (if (fx>= u 2147483648) (fx- u 4294967296) u)))
@@ -96,12 +95,30 @@
                     o 1.0) (fx+ o 1) cx) (fx+ o 2) cy) (fx+ o 3) vx) (fx+ o 4) vy) (fx+ o 5) rad) (fx+ o 6) (f64* (f64 i) 0.85)) (fx+ o 7) k)))
         (seed-crystals cr1 (fx+ i 1) s3 vw))))
 
+  ;; Saturating i32 addition bounded to [0, 2147483647] so i32-vec-set never traps on high counters.
+  (def- sat-i32-add ((a i64) (b i64)) -> i64
+    (let ((s (fx+ a b)))
+      (cond
+        ((fx> s 2147483647) 2147483647)
+        ((fx< s 0) 0)
+        (t s))))
+
   (def pr-init ((seed i64) (vw i64) (vh i64)) -> PlasmaState
-    (let* ((w (if (fx< vw 160) 360 vw))
-           (h (if (fx< vh 160) 640 vh))
-           (fvw (f64 w)) (fvh (f64 h))
+    (let* ((w
+             (cond
+               ((fx< vw 160) 360)
+               ((fx> vw 8192) 8192)
+               (t vw)))
+           (h
+             (cond
+               ((fx< vh 160) 640)
+               ((fx> vh 8192) 8192)
+               (t vh)))
+           (fvw (f64 w))
+           (fvh (f64 h))
            (s0 (if (fx= seed 0) 20261210 (fxand seed 2147483647)))
-           (px (f64* fvw 0.5)) (py (f64* fvh 0.78))
+           (px (f64* fvw 0.5))
+           (py (f64* fvh 0.78))
            (sc (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 24 0)
                  3 (u32->i32 s0)) 4 (u32->i32 s0)) 5 1) 8 90) 10 w) 11 h) 15 0))
            (sf (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16 0.0)
@@ -194,15 +211,22 @@
                         (fx+ i 1) dt vw))))))
 
   (def- step-crystals ((cr f64-vec) (i i64) (dt f64) (vw f64) (vh f64) (sm f64)) -> f64-vec
-    (if (fx>= i 24) cr
-      (let* ((o (fx* i 8)) (act (f64-vec-ref cr o)))
-        (if (not (f64> act 0.0)) (step-crystals cr (fx+ i 1) dt vw vh sm)
+    (if (fx>= i 24)
+      cr
+      (let* ((o (fx* i 8))
+             (act (f64-vec-ref cr o)))
+        (if (not (f64> act 0.0))
+          (step-crystals cr (fx+ i 1) dt vw vh sm)
           (let* ((vx0 (f64-vec-ref cr (fx+ o 3)))
                  (x (f64+ (f64-vec-ref cr (fx+ o 1)) (f64* (f64* vx0 sm) dt)))
                  (y (f64+ (f64-vec-ref cr (fx+ o 2)) (f64* (f64* (f64-vec-ref cr (fx+ o 4)) sm) dt)))
                  (rad (f64-vec-ref cr (fx+ o 5)))
-                 (vx (if (f64< x rad) (if (f64< vx0 0.0) (f64- 0.0 vx0) vx0)
-                       (if (f64> x (f64- vw rad)) (if (f64> vx0 0.0) (f64- 0.0 vx0) vx0) vx0)))
+                 (vx
+                   (cond
+                     ((f64< x rad) (if (f64< vx0 0.0) (f64- 0.0 vx0) vx0))
+                     ((f64> x (f64- vw rad))
+                      (if (f64> vx0 0.0) (f64- 0.0 vx0) vx0))
+                     (t vx0)))
                  (ang (f64+ (f64-vec-ref cr (fx+ o 6)) (f64* dt 2.2)))
                  (ok (f64< y (f64+ vh 36.0))))
             (step-crystals (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set cr
@@ -224,32 +248,35 @@
           (spawn-crystal cr (fx+ i 1) s vw)))))
 
   (def- resolve-hits ((st PlasmaState) (ci i64) (bi i64) (burst i64) (sh-amp f64) (sm f64)) -> PlasmaState
-    (if (fx>= ci 24) st
-      (let* ((cr (plasmastate-crys st)) (co (fx* ci 8)))
-        (if (not (f64> (f64-vec-ref cr co) 0.0))
-          (resolve-hits st (fx+ ci 1) 0 burst sh-amp sm)
-          (if (fx>= bi 32)
-            (resolve-hits st (fx+ ci 1) 0 burst sh-amp sm)
-            (let* ((bo (plasmastate-bolt st)) (bof (fx* bi 6)))
-              (if (not (f64> (f64-vec-ref bo bof) 0.0))
-                (resolve-hits st ci (fx+ bi 1) burst sh-amp sm)
-                (let* ((dx (f64- (f64-vec-ref cr (fx+ co 1)) (f64-vec-ref bo (fx+ bof 1))))
-                       (dy (f64- (f64-vec-ref cr (fx+ co 2)) (f64-vec-ref bo (fx+ bof 2))))
-                       (rr (f64+ (f64-vec-ref cr (fx+ co 5)) 8.0)))
-                  (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) (f64* rr rr))
-                    (let* ((cx (f64-vec-ref cr (fx+ co 1))) (cy (f64-vec-ref cr (fx+ co 2)))
-                           (hue (f64-vec-ref cr (fx+ co 7)))
-                           (sc (plasmastate-sc st)) (sf (plasmastate-sf st))
-                           (cr1 (f64-vec-set cr co 0.0)) (bo1 (f64-vec-set bo bof 0.0))
-                           (sp1 (spawn-burst (plasmastate-sprk st) 0 burst cx cy hue (u32-at sc 4)))
-                           (wv1 (spawn-wave (plasmastate-wave st) 0 cx cy 11.0 hue))
-                           (combo (fx+ (i32-vec-ref sc 5) 1))
-                           (pts (f64->int (f64* (f64 (fx* 25 (if (fx> combo 12) 12 combo))) sm)))
-                           (sc1 (i32-vec-set (i32-vec-set (i32-vec-set sc 1 (fx+ (i32-vec-ref sc 1) pts)) 5 combo) 9 2))
-                           (sf1 (f64-vec-set sf 4 (f64+ (f64-vec-ref sf 4) (f64* 3.2 sh-amp)))))
-                      (resolve-hits (make-plasmastate sc1 sf1 cr1 bo1 sp1 wv1 (plasmastate-trai st) (plasmastate-params st))
-                                    (fx+ ci 1) 0 burst sh-amp sm))
-                    (resolve-hits st ci (fx+ bi 1) burst sh-amp sm))))))))))
+    (if (fx>= ci 24)
+      st
+      (let* ((cr (plasmastate-crys st))
+             (co (fx* ci 8)))
+        (cond
+          ((not (f64> (f64-vec-ref cr co) 0.0))
+           (resolve-hits st (fx+ ci 1) 0 burst sh-amp sm))
+          ((fx>= bi 32) (resolve-hits st (fx+ ci 1) 0 burst sh-amp sm))
+          (t
+           (let* ((bo (plasmastate-bolt st)) (bof (fx* bi 6)))
+             (if (not (f64> (f64-vec-ref bo bof) 0.0))
+               (resolve-hits st ci (fx+ bi 1) burst sh-amp sm)
+               (let* ((dx (f64- (f64-vec-ref cr (fx+ co 1)) (f64-vec-ref bo (fx+ bof 1))))
+                      (dy (f64- (f64-vec-ref cr (fx+ co 2)) (f64-vec-ref bo (fx+ bof 2))))
+                      (rr (f64+ (f64-vec-ref cr (fx+ co 5)) 8.0)))
+                 (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) (f64* rr rr))
+                   (let* ((cx (f64-vec-ref cr (fx+ co 1))) (cy (f64-vec-ref cr (fx+ co 2)))
+                          (hue (f64-vec-ref cr (fx+ co 7)))
+                          (sc (plasmastate-sc st)) (sf (plasmastate-sf st))
+                          (cr1 (f64-vec-set cr co 0.0)) (bo1 (f64-vec-set bo bof 0.0))
+                          (sp1 (spawn-burst (plasmastate-sprk st) 0 burst cx cy hue (u32-at sc 4)))
+                          (wv1 (spawn-wave (plasmastate-wave st) 0 cx cy 11.0 hue))
+                          (combo (sat-i32-add (i32-vec-ref sc 5) 1))
+                          (pts (f64->int (f64* (f64 (fx* 25 (if (fx> combo 12) 12 combo))) sm)))
+                          (sc1 (i32-vec-set (i32-vec-set (i32-vec-set sc 1 (sat-i32-add (i32-vec-ref sc 1) pts)) 5 combo) 9 2))
+                          (sf1 (f64-vec-set sf 4 (f64+ (f64-vec-ref sf 4) (f64* 3.2 sh-amp)))))
+                     (resolve-hits (make-plasmastate sc1 sf1 cr1 bo1 sp1 wv1 (plasmastate-trai st) (plasmastate-params st))
+                                   (fx+ ci 1) 0 burst sh-amp sm))
+                   (resolve-hits st ci (fx+ bi 1) burst sh-amp sm))))))))))
 
   (def- step-one ((st PlasmaState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride))) -> PlasmaState
     (let* ((sc0 (plasmastate-sc st))
@@ -331,13 +358,25 @@
            ((r/Err rc) (cons rc st))
            ((r/Ok ov-opt) (cons 1 (step-one st in ov-opt))))))))
 
+  (def- safe-hue-idx ((h f64)) -> i64
+    (if (or (not (f64= (f64- h h) 0.0)) (f64< h -1.0e9) (f64> h 1.0e9))
+      0
+      (let ((k (fxmod (f64->int h) 3)))
+        (if (fx< k 0) (fx+ k 3) k))))
+
   (def- hue-color ((h f64)) -> i64
-    (let ((k (fxmod (f64->int h) 3)))
-      (if (fx= k 0) 584314623 (if (fx= k 1) 4101158655 886282751))))
+    (let ((k (safe-hue-idx h)))
+      (cond
+        ((fx= k 0) 584314623)
+        ((fx= k 1) 4101158655)
+        (t 886282751))))
 
   (def- hue-glow ((h f64)) -> i64
-    (let ((k (fxmod (f64->int h) 3)))
-      (if (fx= k 0) 951974075 (if (fx= k 1) 3900307899 280592827))))
+    (let ((k (safe-hue-idx h)))
+      (cond
+        ((fx= k 0) 951974075)
+        ((fx= k 1) 3900307899)
+        (t 280592827))))
 
   (def- emit-aurora ((db gdraw/AgDrawBuf) (i i64) (vw f64) (aur f64)) -> gdraw/AgDrawBuf
     (if (fx>= i 16) db
@@ -387,12 +426,20 @@
         (emit-boss-nodes d2 (fx+ k 1) bx by ang))))
 
   (def- emit-trail ((db gdraw/AgDrawBuf) (tr f64-vec) (i i64) (sx f64) (sy f64) (gs f64)) -> gdraw/AgDrawBuf
-    (if (fx>= i (fx- 14 1)) db
-      (let* ((o0 (fx* i 2)) (o1 (fx* (fx+ i 1) 2))
-             (x0 (f64+ (f64-vec-ref tr o0) sx)) (y0 (f64+ (f64-vec-ref tr (fx+ o0 1)) sy))
-             (x1 (f64+ (f64-vec-ref tr o1) sx)) (y1 (f64+ (f64-vec-ref tr (fx+ o1 1)) sy))
+    (if (fx>= i (fx- 14 1))
+      db
+      (let* ((o0 (fx* i 2))
+             (o1 (fx* (fx+ i 1) 2))
+             (x0 (f64+ (f64-vec-ref tr o0) sx))
+             (y0 (f64+ (f64-vec-ref tr (fx+ o0 1)) sy))
+             (x1 (f64+ (f64-vec-ref tr o1) sx))
+             (y1 (f64+ (f64-vec-ref tr (fx+ o1 1)) sy))
              (w (f64* (f64* (f64- 1.0 (f64/ (f64 i) (f64 14))) 8.5) gs))
-             (col (if (fx< i 5) 886282700 (if (fx< i 9) 584314521 2824206182))))
+             (col
+               (cond
+                 ((fx< i 5) 886282700)
+                 ((fx< i 9) 584314521)
+                 (t 2824206182))))
         (emit-trail (gdraw/agdl-line db 1 x0 y0 x1 y1 w col) tr (fx+ i 1) sx sy gs))))
 
   (def- emit-bolts ((db gdraw/AgDrawBuf) (bo f64-vec) (i i64) (bw f64) (sx f64) (sy f64)) -> gdraw/AgDrawBuf
@@ -436,19 +483,44 @@
       (gdraw/agdl-circle d5 1 px (f64- py 2.0) 4.8 886282751 0)))
 
   (def pr-render ((st PlasmaState)) -> str
-    (let* ((sc (plasmastate-sc st)) (sf (plasmastate-sf st)) (p (plasmastate-params st))
+    (let* ((sc (plasmastate-sc st))
+           (sf (plasmastate-sf st))
+           (p (plasmastate-params st))
            (tick (u32-at sc 0))
-           (vw-i (i32-vec-ref sc 10)) (vh-i (i32-vec-ref sc 11))
-           (vw (f64 vw-i)) (vh (f64 vh-i))
+           (vw-i (i32-vec-ref sc 10))
+           (vh-i (i32-vec-ref sc 11))
+           (vw (f64 vw-i))
+           (vh (f64 vh-i))
            (sh (f64-vec-ref sf 4))
            (sx (f64* (gcore/ag-sin (f64* (f64 tick) 1.9)) sh))
            (sy (f64* (gcore/ag-cos (f64* (f64 tick) 2.3)) sh))
            (sec (i32-vec-ref sc 2))
-           (bg-top (if (fx= sec 0) 84482559 (if (fx= sec 1) 319169791 (if (fx= sec 2) 436933887 68297471))))
-           (bg-bot (if (fx= sec 0) 169818367 (if (fx= sec 1) 638402559 (if (fx= sec 2) 856958207 153370879))))
-           (acc (if (fx= sec 0) 886282751 (if (fx= sec 1) 3900307967 (if (fx= sec 2) 4220665087 951974143))))
-           (glw (if (fx= sec 0) 584314623 (if (fx= sec 1) 3229940991 (if (fx= sec 2) 4101158655 886282751))))
-           (bx (f64+ (f64-vec-ref sf 6) sx)) (by (f64+ (f64-vec-ref sf 7) sy))
+           (bg-top
+             (cond
+               ((fx= sec 0) 84482559)
+               ((fx= sec 1) 319169791)
+               ((fx= sec 2) 436933887)
+               (t 68297471)))
+           (bg-bot
+             (cond
+               ((fx= sec 0) 169818367)
+               ((fx= sec 1) 638402559)
+               ((fx= sec 2) 856958207)
+               (t 153370879)))
+           (acc
+             (cond
+               ((fx= sec 0) 886282751)
+               ((fx= sec 1) 3900307967)
+               ((fx= sec 2) 4220665087)
+               (t 951974143)))
+           (glw
+             (cond
+               ((fx= sec 0) 584314623)
+               ((fx= sec 1) 3229940991)
+               ((fx= sec 2) 4101158655)
+               (t 886282751)))
+           (bx (f64+ (f64-vec-ref sf 6) sx))
+           (by (f64+ (f64-vec-ref sf 7) sy))
            (db0 (gdraw/agdl-begin vw-i vh-i 0 tick (u32-at sc 15) (u32-at sc 16) 16384))
            (db1 (gdraw/agdl-world-theme db0 sec 0 bg-top bg-bot acc glw))
            (db2 (gdraw/agdl-clear db1 bg-top))
@@ -527,8 +599,13 @@
                       (params (match ov-opt ((r/Some ov) (gcore/agoverride-params ov)) ((r/None) (gcore/ag-param-contract-defaults contract))))
                       (mgen (match ov-opt ((r/Some ov) (gcore/agoverride-gen ov)) ((r/None) 0)))
                       (vw (bytes-u32-at body 24)) (vh (bytes-u32-at body 28))
+                      (score (gcore/agsnapshotheader-score h))
+                      (combo (bytes-u32-at body 8)) (fcd (bytes-u32-at body 12))
+                      (scd (bytes-u32-at body 16)) (ncd (bytes-u32-at body 20))
                       (sec (gcore/agsnapshotheader-world-id h)))
-                 (if (or (fx< sec 0) (fx>= sec 4) (fx< vw 64) (fx> vw 8192) (fx< vh 64) (fx> vh 8192))
+                 (if (or (fx< sec 0) (fx>= sec 4) (fx< vw 64) (fx> vw 8192) (fx< vh 64) (fx> vh 8192)
+                         (fx> score 2147483647) (fx> combo 2147483647) (fx> fcd 2147483647)
+                         (fx> scd 2147483647) (fx> ncd 2147483647))
                    (r/Err (gcore/ag-err-bad-input))
                    (let ((o1 (fx+ 32 (fx* 16 8)))
                          (o2 (fx+ 32 (fx* (fx+ 16 nc) 8)))
@@ -573,5 +650,4 @@
                                                          15 (u32->i32 (gcore/agsnapshotheader-commit-seq h)))
                                                          16 (u32->i32 mgen))
                                                          17 (if has-agov 1 0))))
-                                         (r/Ok (make-plasmastate sc sf cr bo sp wv tr params)))))))))))))))))))))))))
-)
+                                         (r/Ok (make-plasmastate sc sf cr bo sp wv tr params))))))))))))))))))))))))))
