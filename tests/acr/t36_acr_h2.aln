@@ -1475,6 +1475,13 @@
     (check "h2 rejects content-length on 204 response"
       (not (equal (h2c/h2parsedheaders-err
                     (h2c/parse-header-block (list (cons ":status" "204") (cons "content-length" "0")) 1)) "")))
+    (check "h2 rejects :status 101 Switching Protocols"
+      (not (equal (h2c/h2parsedheaders-err
+                    (h2c/parse-header-block (list (cons ":status" "101")) 1)) "")))
+    (check "h2 rejects non-IP bracketed :authority"
+      (not (equal (h2c/h2parsedheaders-err
+                    (h2c/parse-header-block (list (cons ":method" "GET") (cons ":scheme" "https")
+                                                  (cons ":path" "/") (cons ":authority" "[not-an-ip]")) 0)) "")))
     t))
 
 ;; Regression: closed H2Client RPCs (reset, ping, request-async, await, double close) fast-fail instead of hanging.
