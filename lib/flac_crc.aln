@@ -140,7 +140,8 @@
           ((fx< i 48) (list 'fxxor b (list 'fxxor c d)))
           (t (list 'fxxor c (list 'fxor b (list 'fxxor d 4294967295))))))
 
-  ;; Unrolled let* bindings for the 64 steps; each binds the new word v<i> from the rotating registers.
+  ;; Unrolled let* bindings for the 64 steps; reassociates ((a + k) + w) + F(b, c, d) off the critical path
+  ;; and omits the redundant inner 32-bit mask inside the rotation (the outer sum masks to 32 bits).
   (def- md5-steps ((i i64) (ks (list i64)) (ss (list i64)) (regs (list sym)) (acc (list any))) -> (list any)
     (if (fx= i 64)
       (reverse acc)
@@ -148,10 +149,8 @@
              (w (sym (cat "w" (str (md5-g i)))))
              (s (car ss))
              (nv (sym (cat "v" (str i))))
-             (sum (list 'fxand (list 'fx+ (list 'fx+ a (md5-f i b c d)) (list 'fx+ w (car ks))) 4294967295))
-             (rot (list 'fxand (list 'fx+ b (list 'fxand (list 'fxor (list 'fxshl 'x s) (list 'fxshr 'x (fx- 32 s)))
-                                                  4294967295))
-                        4294967295)))
+             (sum (list 'fxand (list 'fx+ (list 'fx+ (list 'fx+ a (car ks)) w) (md5-f i b c d)) 4294967295))
+             (rot (list 'fxand (list 'fx+ b (list 'fxor (list 'fxshl 'x s) (list 'fxshr 'x (fx- 32 s)))) 4294967295)))
         (md5-steps (fx+ i 1) (cdr ks) (cdr ss) (list d nv b c) (cons (list nv (list 'let (list (list 'x sum)) rot)) acc)))))
 
   ;; Source form of message word j of the block at p: little-endian bytes of a string (nb 0), or packed signed
@@ -173,19 +172,20 @@
       (reverse acc)
       (md5-words nb (fx+ j 1) (cons (list (sym (cat "w" (str j))) (md5-word-form nb j)) acc))))
 
-  ;; Generates a block loop over whole 64-byte blocks of s[p .. n) returning the four chaining words: name runs
-  ;; over a string when nb is 0, else over an i64-vec of nb-byte samples (p and n then count samples).
+  ;; Generates a 6-param zero-TLS-spill block loop over whole 64-byte blocks of s[p .. n) where pn packs
+  ;; p (bits 0..29) and n (bits 30..59), returning (stop a b c d).
   (defmacro def-md5-run (name nb)
     (let ((step (if (fx= nb 0) 64 (fx/ 64 nb))))
-      (list 'def- name (list (list 's (if (fx= nb 0) 'str 'i64-vec)) (list 'p 'i64) (list 'n 'i64) (list 'a 'i64) (list 'b 'i64)
+      (list 'def- name (list (list 's (if (fx= nb 0) 'str 'i64-vec)) (list 'pn 'i64) (list 'a 'i64) (list 'b 'i64)
                              (list 'c 'i64) (list 'd 'i64))
             '-> 'i64-vec
-            (list 'if (list 'fx> (list 'fx+ 'p step) 'n)
-                  (list 'i64-vec-from-list (list 'list 'p 'a 'b 'c 'd))
-                  (list 'let* (append (md5-words nb 0 nil) (md5-steps 0 (md5-k) (md5-s) (list 'a 'b 'c 'd) nil))
-                        (list name 's (list 'fx+ 'p step) 'n
-                              (list 'fxand (list 'fx+ 'a 'v60) 4294967295) (list 'fxand (list 'fx+ 'b 'v63) 4294967295)
-                              (list 'fxand (list 'fx+ 'c 'v62) 4294967295) (list 'fxand (list 'fx+ 'd 'v61) 4294967295)))))))
+            (list 'let '((p (fxand pn 1073741823)) (n (fxshr pn 30)))
+                  (list 'if (list 'fx> (list 'fx+ 'p step) 'n)
+                        (list 'i64-vec-from-list (list 'list 'p 'a 'b 'c 'd))
+                        (list 'let* (append (md5-words nb 0 nil) (md5-steps 0 (md5-k) (md5-s) (list 'a 'b 'c 'd) nil))
+                              (list name 's (list 'fx+ 'pn step)
+                                    (list 'fxand (list 'fx+ 'a 'v60) 4294967295) (list 'fxand (list 'fx+ 'b 'v63) 4294967295)
+                                    (list 'fxand (list 'fx+ 'c 'v62) 4294967295) (list 'fxand (list 'fx+ 'd 'v61) 4294967295))))))))
 
   (def-md5-run md5-run 0)
   (def-md5-run md5-run-s1 1)
@@ -198,7 +198,7 @@
 
   ;; Runs the block loop over s[p .. n); the result holds the stop offset then the four chaining words.
   (def- md5-blocks ((m Md5) (s str) (p i64) (n i64)) -> i64-vec
-    (md5-run s p n (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
+    (md5-run s (fxor p (fxshl n 30)) (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
 
   ;; Absorbs s: completes the pending tail first, then whole blocks in place, then keeps the new tail.
   (def md5-update ((m Md5) (s str)) -> Md5
@@ -210,7 +210,7 @@
          (let* ((need (fx- 64 k))
                 (st (md5-blocks m (cat tl (sub s 0 need)) 0 64))
                 (whole (fx+ need (fxand (fx- n need) -64)))
-                (st2 (md5-run s need whole (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4))))
+                (st2 (md5-run s (fxor need (fxshl whole 30)) (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4))))
            (make-md5 (i64-vec-ref st2 1) (i64-vec-ref st2 2) (i64-vec-ref st2 3) (i64-vec-ref st2 4) total (sub s whole n))))
         (t
          (let* ((whole (fxand n -64)) (st (md5-blocks m s 0 whole)))
@@ -221,9 +221,10 @@
   (def md5-update-samples ((m Md5) (v i64-vec) (from i64) (to i64) (nb i64)) -> (pair Md5 i64)
     (if (or (fx> (len (md5-tail m)) 0) (not (or (fx= nb 1) (fx= nb 2) (fx= nb 4))) (fx< from 0) (fx> to (len v)))
       (cons m from)
-      (let* ((st (cond ((fx= nb 1) (md5-run-s1 v from to (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
-                       ((fx= nb 2) (md5-run-s2 v from to (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
-                       (t (md5-run-s4 v from to (md5-a m) (md5-b m) (md5-c m) (md5-d m)))))
+      (let* ((pn (fxor from (fxshl to 30)))
+             (st (cond ((fx= nb 1) (md5-run-s1 v pn (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
+                       ((fx= nb 2) (md5-run-s2 v pn (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
+                       (t (md5-run-s4 v pn (md5-a m) (md5-b m) (md5-c m) (md5-d m)))))
              (stop (i64-vec-ref st 0)))
         (cons (make-md5 (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4)
                         (fx+ (md5-total m) (fx* (fx- stop from) nb)) "")

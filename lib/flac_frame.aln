@@ -641,6 +641,9 @@
                      (res-start dc fr (make-sf (sf-ch sf) (sf-sbps sf) (sf-wasted sf) 3 (sf-order sf) sh cfs 4 1 (sf-psize sf))
                                 p2 b2 c2 out out-len))))))))))
 
+  ;; Cold per-partition state kept out of res-loop's inner register file.
+  (struct Rctx (dc Dctx) (fr FrameRec) (sf Sf) (mode i64) (p i64) (out-len i64) (fend8 i64))
+
   ;; Reads the residual coding header and launches the unified self-tail-recursive residual loop.
   (def- res-start ((dc Dctx) (fr FrameRec) (sf Sf) (pos i64) (bb i64) (bc i64) (out !i64-vec) (out-len i64)) -> !i64-vec
     (with-bits (dctx-src dc) pos bb bc 6 p1 b1 c1 h
@@ -649,45 +652,60 @@
           ((fx> method 1) (err-vec out-len 7))
           ((not (fx= (fxshl psize po) bs)) (err-vec out-len 8))
           ((fx< psize (sf-order sf)) (err-vec out-len 9))
-          (t (let ((sf2 (make-sf (sf-ch sf) (sf-sbps sf) (sf-wasted sf) (sf-kind sf) (sf-order sf) (sf-shift sf)
-                                 (sf-coefs sf) (fx+ method 4) (fxshl 1 po) psize)))
-               (res-loop (dctx-src dc) (dctx-lz dc) dc fr sf2 0 0 0 0 0 p1 b1 c1 out out-len (dctx-channels dc)
-                         (fx* 8 (fend dc fr)))))))))
+          (t (let* ((sf2 (make-sf (sf-ch sf) (sf-sbps sf) (sf-wasted sf) (sf-kind sf) (sf-order sf) (sf-shift sf)
+                                  (sf-coefs sf) (fx+ method 4) (fxshl 1 po) psize))
+                    (rc (make-rctx dc fr sf2 0 0 out-len (fx* 8 (fend dc fr)))))
+               (res-loop (dctx-src dc) (dctx-lz dc) rc out 0 0 0 -1 p1 b1 c1 (dctx-channels dc))))))))
 
-  ;; Unified self-tail-recursive residual loop (mode 0 = next partition header, 1 = Rice samples, 2 = escaped samples).
-  ;; Keeps O(1) Wasm32 --wasm-no-tail-call stack depth across 32768 partitions and all Rice parameters k = 0..30.
-  (def- res-loop ((s str) (lz u8-vec) (dc Dctx) (fr FrameRec) (sf Sf) (mode i64) (p i64) (l i64) (stop i64)
-                  (kw i64) (pos i64) (bb i64) (bc i64) (out !i64-vec) (out-len i64) (st i64) (fend8 i64)) -> !i64-vec
+  ;; Unified self-tail-recursive residual loop with cold fields in Rctx and precomputed mask = (1 << kw) - 1
+  ;; (mask >= 0 signals fast Rice mode with kw <= 17, saving 5 shifts/sample and keeping O(1) Wasm32 stack).
+  (def- res-loop ((s str) (lz u8-vec) (rc Rctx) (out !i64-vec) (l i64) (stop i64)
+                  (kw i64) (mask i64) (pos i64) (bb i64) (bc i64) (st i64)) -> !i64-vec
     (cond
-      ((fx= mode 1)
+      ((fx>= mask 0)
        (cond
-         ((fx>= l stop) (res-loop s lz dc fr sf 0 (fx+ p 1) 0 0 0 pos bb bc out out-len st fend8))
+         ((fx>= l stop)
+          (res-loop s lz (make-rctx (rctx-dc rc) (rctx-fr rc) (rctx-sf rc) 0 (fx+ (rctx-p rc) 1) (rctx-out-len rc) (rctx-fend8 rc))
+                    out 0 0 0 -1 pos bb bc st))
          ((fx<= bc 28)
-          (res-loop s lz dc fr sf 1 p l stop kw (fx+ pos 4)
+          (res-loop s lz rc out l stop kw mask (fx+ pos 4)
                     (fxor (fxshl (fxand bb (fx- (fxshl 1 bc) 1)) 32)
                           (if (fx<= (fx+ pos 4) (len s)) (bytes-u32be-at s pos) (load-tail s pos 0 0)))
-                    (fx+ bc 32) out out-len st fend8))
+                    (fx+ bc 32) st))
          (t
           (let ((q (u8-vec-ref lz (fxand (fxshr bb (fx- bc 12)) 4095))))
-            (if (and (fx< q 12) (fx<= kw 17))
+            (if (fx< q 12)
               (let* ((c2 (fx- (fx- bc (fx+ q 1)) kw))
-                     (u (fxor (fxshl q kw) (fxand (fxshr bb c2) (fx- (fxshl 1 kw) 1)))))
-                (res-loop s lz dc fr sf 1 p (fx+ l st) stop kw pos bb c2
-                          (i64-vec-set out l (fxxor (fxshr u 1) (fx- (fxand u 1)))) out-len st fend8))
-              (bind (u p1 b1 c1 er) (rice-one-val s lz pos bb bc kw fend8 0)
+                     (u (fxor (fxshl q kw) (fxand (fxshr bb c2) mask))))
+                (res-loop s lz rc (i64-vec-set out l (fxxor (fxshr u 1) (fx- (fxand u 1))))
+                          (fx+ l st) stop kw mask pos bb c2 st))
+              (bind (u p1 b1 c1 er) (rice-one-val s lz pos bb bc kw (rctx-fend8 rc) 0)
                 (if (not (fx= er 0))
-                  (err-vec out-len er)
-                  (res-loop s lz dc fr sf 1 p (fx+ l st) stop kw p1 b1 c1
-                            (i64-vec-set out l (fxxor (fxshr u 1) (fx- (fxand u 1)))) out-len st fend8))))))))
-      ((fx= mode 2)
+                  (err-vec (rctx-out-len rc) er)
+                  (res-loop s lz rc (i64-vec-set out l (fxxor (fxshr u 1) (fx- (fxand u 1))))
+                            (fx+ l st) stop kw mask p1 b1 c1 st))))))))
+      ((fx= (rctx-mode rc) 1)
+       (if (fx>= l stop)
+         (res-loop s lz (make-rctx (rctx-dc rc) (rctx-fr rc) (rctx-sf rc) 0 (fx+ (rctx-p rc) 1) (rctx-out-len rc) (rctx-fend8 rc))
+                   out 0 0 0 -1 pos bb bc st)
+         (bind (u p1 b1 c1 er) (rice-one-val s lz pos bb bc kw (rctx-fend8 rc) 0)
+           (if (not (fx= er 0))
+             (err-vec (rctx-out-len rc) er)
+             (res-loop s lz rc (i64-vec-set out l (fxxor (fxshr u 1) (fx- (fxand u 1))))
+                       (fx+ l st) stop kw -1 p1 b1 c1 st)))))
+      ((fx= (rctx-mode rc) 2)
        (if (or (fx>= l stop) (fx= kw 0))
-         (res-loop s lz dc fr sf 0 (fx+ p 1) 0 0 0 pos bb bc out out-len st fend8)
+         (res-loop s lz (make-rctx (rctx-dc rc) (rctx-fr rc) (rctx-sf rc) 0 (fx+ (rctx-p rc) 1) (rctx-out-len rc) (rctx-fend8 rc))
+                   out 0 0 0 -1 pos bb bc st)
          (with-sbits s pos bb bc kw p1 b1 c1 v
-           (res-loop s lz dc fr sf 2 p (fx+ l st) stop kw p1 b1 c1 (i64-vec-set out l v) out-len st fend8))))
-      ((fx> (consumed pos bc) (fx- fend8 16)) (err-vec out-len 10))
-      ((fx>= p (sf-np sf)) (sub-done dc fr sf pos bb bc out out-len))
+           (res-loop s lz rc (i64-vec-set out l v) (fx+ l st) stop kw -1 p1 b1 c1 st))))
+      ((fx> (consumed pos bc) (fx- (rctx-fend8 rc) 16)) (err-vec (rctx-out-len rc) 10))
+      ((fx>= (rctx-p rc) (sf-np (rctx-sf rc)))
+       (sub-done (rctx-dc rc) (rctx-fr rc) (rctx-sf rc) pos bb bc out (rctx-out-len rc)))
       (t
-       (let* ((l0 (lane0 dc fr (sf-ch sf)))
+       (let* ((dc (rctx-dc rc)) (fr (rctx-fr rc)) (sf (rctx-sf rc)) (p (rctx-p rc))
+              (out-len (rctx-out-len rc)) (fend8 (rctx-fend8 rc))
+              (l0 (lane0 dc fr (sf-ch sf)))
               (i0 (if (fx= p 0) (sf-order sf) (fx* p (sf-psize sf))))
               (i1 (fx* (fx+ p 1) (sf-psize sf)))
               (pb (sf-pbits sf))
@@ -696,8 +714,9 @@
          (with-bits s pos bb bc pb p1 b1 c1 k
            (if (fx= k (fx- (fxshl 1 pb) 1))
              (with-bits s p1 b1 c1 5 p2 b2 c2 w
-               (res-loop s lz dc fr sf 2 p ls le w p2 b2 c2 out out-len st fend8))
-             (res-loop s lz dc fr sf 1 p ls le k p1 b1 c1 out out-len st fend8)))))))
+               (res-loop s lz (make-rctx dc fr sf 2 p out-len fend8) out ls le w -1 p2 b2 c2 st))
+             (res-loop s lz (make-rctx dc fr sf 1 p out-len fend8) out ls le k
+                       (if (fx<= k 17) (fx- (fxshl 1 k) 1) -1) p1 b1 c1 st)))))))
 
   ;; Shifts every lane from i (step st) below stop left by k wasted bits, rejecting out-of-range samples.
   (def- shift-left-checked ((dc Dctx) (fr FrameRec) (ch i64) (pos i64) (bb i64) (bc i64)
