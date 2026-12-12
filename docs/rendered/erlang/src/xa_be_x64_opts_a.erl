@@ -6237,7 +6237,7 @@ end | [[11, Cnt, Step] | al_cons([11, UIdx, al_wrap((32 * Ns))], B1)]]],
             end,
             E1 = [[105] | al_cons([11, Cnt, Step], Ep0)],
             E1b = case ((Kind =:= 'jl-m') andalso (not ((ExitLive band al_wrap((1 bsl (LimR band 63)))) =:= 0))) of
-                true -> al_cons([11, LimR, Step], E1);
+                true -> al_cons([2, LimR, 5, al_car(Lim)], E1);
                 false -> E1
             end,
             E2 = case ((CopyR >= 0) andalso (not ((ExitLive band al_wrap((1 bsl (CopyR band 63)))) =:= 0))) of

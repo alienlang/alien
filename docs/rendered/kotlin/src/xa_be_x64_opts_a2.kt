@@ -5715,71 +5715,100 @@ fun xaBeX64LvRwExtra(ins: Any?, op: Any?, rem: Any?, o0: Any?, o0Op: Any?, l0: A
 }
 
 // Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
-// proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` escapes or aliasing ops.
+// proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp`/`rsp` escapes.
 fun xaBeX64LrFnOk(xs: Any?, gcLo: Any?, safeMin: Any?, slotOk: Any?): Any? {
     if (xs == null) {
         return Pair(true, slotOk)
     } else {
         val ins = xs.first
         val op = ins.first
+        val r1 = xs.second
         when {
             op == 60L -> {
                 return null
             }
             !(slotOk != null) -> {
-                return xaBeX64LrFnOk(xs.second, gcLo, safeMin, null)
-            }
-            ((run {
-                    when (op) {
-                        0L, 5L, 6L, 7L, 8L, 9L, 21L, 59L -> {
-                            true
-                        }
-                        else -> {
-                            null
-                        }
-                    }
-                }) != null ||
-                ins == listOf(18L, 5L) ||
-                ins == listOf(19L, 5L) ||
-                ins == listOf(1L, 5L, 4L) ||
-                ins == listOf(1L, 4L, 5L) ||
-                (ins == listOf(14L, 11L, 5L, 16L) && pairp(xs.second) && cadr(xs) == listOf(71L, 224L, 11L)) ||
-                (op == 14L &&
-                    nth(2L, ins) == 5L &&
-                    nth(3L, ins) >= gcLo &&
-                    pairp(xs.second) &&
-                    (cadr(xs).first == 9L ||
-                        (cadr(xs) == listOf(163L, 11L, 11L) &&
-                            pairp(cddr(xs)) &&
-                            nth(2L, xs) == listOf(71L, 224L, 11L) &&
-                            pairp(cddr(xs).second) &&
-                            (nth(3L, xs)).first == 9L)))) -> {
-                return xaBeX64LrFnOk(xs.second, gcLo, safeMin, slotOk)
+                return xaBeX64LrFnOk(r1, gcLo, safeMin, null)
             }
             ((op == 2L || op == 3L || op == 142L) &&
                 (if (op == 2L) nth(2L, ins) else nth(1L, ins)) == 5L &&
-                !(op == 3L && nth(3L, ins) == 5L) &&
-                !(op == 2L && nth(1L, ins) == 5L)) -> {
+                (op == 142L || (xaBeX64LrGprP(if (op == 2L) nth(1L, ins) else nth(3L, ins))) != null)) -> {
                 val off = if (op == 2L) nth(3L, ins) else nth(2L, ins)
-                return xaBeX64LrFnOk(xs.second, gcLo, safeMin, ((off and 7L) == 0L && (off >= gcLo || off >= safeMin)))
+                return xaBeX64LrFnOk(r1, gcLo, safeMin, ((off and 7L) == 0L && (off >= gcLo || off >= safeMin)))
             }
-            ((run {
-                    when (op) {
-                        54L, 55L, 243L, 244L -> {
-                            true
-                        }
-                        else -> {
-                            null
-                        }
+            (run {
+                when (op) {
+                    0L, 5L, 6L, 7L, 8L, 9L, 20L, 21L, 46L, 47L, 48L, 49L, 50L, 51L, 52L, 53L, 68L, 75L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 94L, 99L, 100L, 101L, 102L, 103L, 104L, 105L, 108L, 109L, 110L, 112L, 113L, 116L, 117L, 118L, 119L, 123L, 124L, 125L, 129L, 130L, 131L, 133L, 150L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 172L, 173L, 174L, 175L, 176L, 179L, 180L, 181L, 184L, 185L, 186L, 191L, 192L, 193L, 194L, 195L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L, 227L, 228L, 229L, 230L, 231L, 232L, 233L, 234L, 237L, 239L, 240L, 241L, 242L, 249L, 250L, 251L, 252L, 253L, 254L, 255L, 256L, 257L, 258L -> {
+                        null
                     }
-                }) != null ||
-                ((op == 2L || op == 3L || op == 142L) && (if (op == 2L) nth(2L, ins) else nth(1L, ins)) == 4L) ||
-                !((xaBeX64LvStep(ins, 0L, null, null, null, 0L) and 32L) == 0L) ||
-                (xaBeX64LvStep(ins, 131071L, null, null, null, 65535L) and 32L) == 0L) -> {
-                return xaBeX64LrFnOk(xs.second, gcLo, safeMin, null)
+                    54L, 55L, 243L, 244L -> {
+                        true
+                    }
+                    1L -> {
+                        (!(ins == listOf(1L, 5L, 4L)) &&
+                            !(ins == listOf(1L, 4L, 5L)) &&
+                            !((xaBeX64LrGprP(nth(1L, ins))) != null && (xaBeX64LrGprP(nth(2L, ins))) != null))
+                    }
+                    14L -> {
+                        !(((xaBeX64LrGprP(nth(1L, ins))) != null && (xaBeX64LrGprP(nth(2L, ins))) != null) ||
+                            ((ins == listOf(14L, 11L, 4L, 8L) || ins == listOf(14L, 11L, 5L, 16L)) &&
+                                pairp(r1) &&
+                                r1.first == listOf(71L, 224L, 11L)) ||
+                            (ins == listOf(14L, 9L, 5L, 16L) && pairp(r1) && r1.first == listOf(71L, 224L, 9L)) ||
+                            ((xaBeX64LrGprP(nth(1L, ins))) != null &&
+                                nth(2L, ins) == 5L &&
+                                nth(3L, ins) >= gcLo &&
+                                pairp(r1) &&
+                                (r1.first.first == 9L ||
+                                    (r1.first == listOf(163L, 11L, 11L) &&
+                                        pairp(r1.second) &&
+                                        cadr(r1) == listOf(71L, 224L, 11L) &&
+                                        pairp(cddr(r1)) &&
+                                        (nth(2L, r1)).first == 9L))))
+                    }
+                    18L -> {
+                        (nth(1L, ins) == 4L || (nth(1L, ins) == 5L && !(pairp(r1) && r1.first == listOf(1L, 5L, 4L))))
+                    }
+                    11L, 12L -> {
+                        nth(1L, ins) == 5L
+                    }
+                    19L -> {
+                        nth(1L, ins) == 4L
+                    }
+                    22L -> {
+                        (!(ins == listOf(22L, 4L, 11L)) &&
+                            !(ins == listOf(22L, 9L, 4L)) &&
+                            !((xaBeX64LrGprP(nth(1L, ins))) != null && (xaBeX64LrGprP(nth(2L, ins))) != null))
+                    }
+                    4L, 10L, 13L, 15L, 16L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 59L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 70L, 80L, 84L, 93L, 96L, 98L, 107L, 115L, 122L, 128L, 132L, 137L, 138L, 141L, 142L, 151L, 177L, 178L, 183L, 207L, 235L, 236L, 238L, 260L -> {
+                        !((xaBeX64LrGprP(nth(1L, ins))) != null)
+                    }
+                    17L, 71L, 79L, 81L, 92L, 95L, 97L, 106L, 111L, 114L, 121L, 126L, 127L, 134L, 140L, 171L, 259L -> {
+                        !((xaBeX64LrGprP(nth(2L, ins))) != null)
+                    }
+                    2L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 38L, 56L, 69L, 77L, 78L, 135L, 139L, 143L, 163L, 189L, 211L, 245L -> {
+                        !((xaBeX64LrGprP(nth(1L, ins))) != null && (xaBeX64LrGprP(nth(2L, ins))) != null)
+                    }
+                    3L, 39L, 72L, 73L, 74L, 136L, 144L -> {
+                        !((xaBeX64LrGprP(nth(1L, ins))) != null && (xaBeX64LrGprP(nth(3L, ins))) != null)
+                    }
+                    76L, 145L, 196L, 197L, 210L -> {
+                        !((xaBeX64LrGprP(nth(2L, ins))) != null && (xaBeX64LrGprP(nth(3L, ins))) != null)
+                    }
+                    40L, 41L, 42L, 43L, 44L, 45L, 120L, 148L, 187L, 188L, 190L, 246L, 247L, 248L -> {
+                        !((xaBeX64LrGprP(nth(1L, ins))) != null &&
+                            (xaBeX64LrGprP(nth(2L, ins))) != null &&
+                            (xaBeX64LrGprP(nth(3L, ins))) != null)
+                    }
+                    else -> {
+                        true
+                    }
+                }
+            }) != null -> {
+                return xaBeX64LrFnOk(r1, gcLo, safeMin, null)
             }
             else -> {
-                return xaBeX64LrFnOk(xs.second, gcLo, safeMin, slotOk)
+                return xaBeX64LrFnOk(r1, gcLo, safeMin, slotOk)
             }
         }
     }

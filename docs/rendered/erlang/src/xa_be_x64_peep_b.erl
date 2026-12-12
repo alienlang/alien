@@ -5133,7 +5133,7 @@ xa_be_x64_avx_analyze(Latch, ExitLive) ->
             end
     end.
 
-%% Count how many branches (`5/6/7/8/9`) in `ir` target label `lh`.
+%% Count how many branches or label references (`5/6/7/8/9/15/16/47`) in `ir` target label `lh`.
 % -spec xa_be_x64_lf_count_refs(any(), any(), integer()) -> integer().
 xa_be_x64_lf_count_refs(Ir, Lh, N) ->
     case (Ir =:= nil orelse Ir =:= []) of
@@ -5141,9 +5141,9 @@ xa_be_x64_lf_count_refs(Ir, Lh, N) ->
         false ->
             Ins = al_car(Ir),
             Op = al_car(Ins),
-            Hit = case ((Op =:= 5) orelse (Op =:= 6)) of
+            Hit = case ((Op =:= 5) orelse (Op =:= 6) orelse (Op =:= 15) orelse (Op =:= 16)) of
                 true -> (al_nth(2, Ins) =:= Lh);
-                false -> case ((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) of
+                false -> case ((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9) orelse (Op =:= 47)) of
                     true -> (al_nth(1, Ins) =:= Lh);
                     false -> nil
                 end

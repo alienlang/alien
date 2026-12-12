@@ -4764,7 +4764,7 @@ fun xaBeX64AvxAnalyze(latch: Any?, exitLive: Any?): Any? {
     }
 }
 
-// Count how many branches (`5/6/7/8/9`) in `ir` target label `lh`.
+// Count how many branches or label references (`5/6/7/8/9/15/16/47`) in `ir` target label `lh`.
 fun xaBeX64LfCountRefs(ir: Any?, lh: Any?, n: Long): Long {
     if (ir == null) {
         return n
@@ -4773,10 +4773,10 @@ fun xaBeX64LfCountRefs(ir: Any?, lh: Any?, n: Long): Long {
         val op = ins.first
         val hit = run {
             when {
-                (op == 5L || op == 6L) -> {
+                (op == 5L || op == 6L || op == 15L || op == 16L) -> {
                     nth(2L, ins) == lh
                 }
-                (op == 7L || op == 8L || op == 9L) -> {
+                (op == 7L || op == 8L || op == 9L || op == 47L) -> {
                     nth(1L, ins) == lh
                 }
                 else -> {

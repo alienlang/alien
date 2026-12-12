@@ -4697,7 +4697,7 @@ function xaBeX64AvxAnalyze(latch, exitLive) {
   }
 }
 
-/** Count how many branches (`5/6/7/8/9`) in `ir` target label `lh`. */
+/** Count how many branches or label references (`5/6/7/8/9/15/16/47`) in `ir` target label `lh`. */
 /** @param {bigint} n @returns {bigint} */
 function xaBeX64LfCountRefs(ir, lh, n) {
   if ((ir === null)) {
@@ -4705,7 +4705,7 @@ function xaBeX64LfCountRefs(ir, lh, n) {
   } else {
     const ins = head(ir);
     const op = head(ins);
-    const hit = (((op === 5n) || (op === 6n)) ? al_equal(nth(2n, ins), lh) : (((op === 7n) || (op === 8n) || (op === 9n)) ? al_equal(nth(1n, ins), lh) : null));
+    const hit = (((op === 5n) || (op === 6n) || (op === 15n) || (op === 16n)) ? al_equal(nth(2n, ins), lh) : (((op === 7n) || (op === 8n) || (op === 9n) || (op === 47n)) ? al_equal(nth(1n, ins), lh) : null));
     return xaBeX64LfCountRefs(tail(ir), lh, (al_truthy(hit) ? al_wrap((n + 1n)) : n));
   }
 }

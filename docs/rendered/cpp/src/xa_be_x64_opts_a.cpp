@@ -9536,7 +9536,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }();
     const auto e1 = al_cons(sexp(int64_t{105}), al_cons(al_list(int64_t{11}, cnt, step), ep0));
-    const auto e1b = al_if((al_eq(kind, al_sym("jl-m")) && (!((exit_live & al_shl(int64_t{1}, lim_r)) == int64_t{0}))), [&]() { return al_cons(al_list(int64_t{11}, lim_r, step), e1); }, [&]() { return e1; });
+    const auto e1b = al_if((al_eq(kind, al_sym("jl-m")) && (!((exit_live & al_shl(int64_t{1}, lim_r)) == int64_t{0}))), [&]() { return al_cons(al_list(int64_t{2}, lim_r, int64_t{5}, al_head(lim)), e1); }, [&]() { return e1; });
     const auto e2 = al_if(((copy_r >= int64_t{0}) && (!((exit_live & al_shl(int64_t{1}, copy_r)) == int64_t{0}))), [&]() { return al_cons(al_list(int64_t{1}, copy_r, cnt), e1b); }, [&]() { return e1b; });
     const auto e3 = al_if(((idx_r >= int64_t{0}) && (!((exit_live & al_shl(int64_t{1}, idx_r)) == int64_t{0}))), [&]() { return al_cons(al_list(int64_t{36}, idx_r, int64_t{3}), al_cons(al_list(int64_t{1}, idx_r, cnt), e2)); }, [&]() { return e2; });
     const auto sc = al_cons(al_list(int64_t{0}, l_sc), xa_append_fast(
