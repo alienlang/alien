@@ -872,7 +872,7 @@
 
 ;; True for the AIR call opcodes with a machine call per lowering path.
 (def- xav-a64-csp-call-op-p ((op any)) -> bool
-  (member op '("call" "call.u" "call.rt" "call.clo" "call.ext" "call.ext.raw")))
+  (member op '("call" "call.u" "call.rt" "call.clo" "h.mv.call" "call.ext" "call.ext.raw")))
 
 ;; Recomputed safepoint bit of AIR call `pi` (the verifier's copy of the MIR rules): `call.ext*` none; `call.rt` none
 ;; for a nogc routine or a pure `(nogc ...)` attribute without `safepoint`; `call` / `call.u` none for a no-heap-regs

@@ -2679,6 +2679,13 @@
     (let* ((old (get in-m bi)) (mrg (xav-a64-gc-merge old st)))
       (if (xav-a64-gc-st-eq-p old mrg) (values wl in-m) (values (cons bi wl) (put in-m bi mrg))))))
 
+;; Look up jump table `tlbl` in `jtbls` (`((jtbl-lbl . targets) ...)`), returning its target list or nil.
+(def- xav-a64-gc-find-jtbl ((jtbls list) (tlbl str)) -> list
+  (cond
+    ((null jtbls) nil)
+    ((and (pairp (car jtbls)) (equal (car (car jtbls)) tlbl)) (cdr (car jtbls)))
+    (t (xav-a64-gc-find-jtbl (cdr jtbls) tlbl))))
+
 ;; Enqueue all local jump-table target blocks of `jtbls` (`((jtbl-lbl . targets) ...)`) from `st`.
 (def- xav-a64-gc-push-jtbls ((jtbls list) (st vec) (l2b xai-str-int-map) (wl list) (in-m map)) -> (values list map)
   (if (null jtbls) (values wl in-m)
@@ -2724,8 +2731,13 @@
            ((or (eq top 'ret) (eq top 'brk))
             (xav-a64-gc-wl rest in-m bmap imap l2b jtbls meta-ngc sn ln lf fn-name (fx+ steps 1) lim))
            ((eq top 'br)
-            (bind (w1 m1) (xav-a64-gc-push-jtbls jtbls st1 l2b rest in-m)
-              (xav-a64-gc-wl w1 m1 bmap imap l2b jtbls meta-ngc sn ln lf fn-name (fx+ steps 1) lim)))
+            (bind (is-jt tlbl _jr) (xav-a64-match-jtbl-br imap s last-i (xav-i1 last-ins))
+              (let ((tgts (if (and is-jt (stringp tlbl)) (xav-a64-gc-find-jtbl jtbls tlbl) nil)))
+                (bind (w1 m1)
+                  (if (pairp tgts)
+                    (xav-a64-gc-push-lbls tgts st1 l2b rest in-m)
+                    (xav-a64-gc-push-jtbls jtbls st1 l2b rest in-m))
+                  (xav-a64-gc-wl w1 m1 bmap imap l2b jtbls meta-ngc sn ln lf fn-name (fx+ steps 1) lim)))))
            ((eq top 'b)
             (let ((ti (get-or l2b (xav-lbl-key (xav-i1 last-ins)) -1)))
               (if (fx>= ti 0)
