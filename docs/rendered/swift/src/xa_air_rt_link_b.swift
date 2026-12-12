@@ -375,8 +375,8 @@ func xaAirRtCompactObjAltsExt(_ uRefs: Any?, _ extraRoots: Any?, _ libP: Any?, _
             return xaAppendFast(
                 [
                     ("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
-                    ("rt_w2p_sbin_drop", "rt_lib_stop_threads_nopar"),
-                    ("rt_w2p_sbin_release_all_tc", "rt_lib_stop_threads_nopar"),
+                    ("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
+                    ("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
                     ("rt_w2p_sym_young_clear", "rt_lib_stop_threads_nopar")
                 ],
                 xaAppendFast(xaAirRtCompactNoparAlts(), a0)

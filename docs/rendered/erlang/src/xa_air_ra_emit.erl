@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 161 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 164 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/6, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/5, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_live_gen/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_list_drop/3, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_opnd_vids/2, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs/5, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_csp_insts/5, xa_air_ra_chk_csp_map/4, xa_air_ra_chk_gc_csp_p/2, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/9, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_chk_plan_map/2, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_chk_a64_csp_blks/6, xa_air_ra_chk_a64_csp_insts/4, xa_air_ra_chk_plan_has_gc_p/1, xa_air_ra_chk_ents_have_gc_p/1, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_cc_chain_insts/3, xa_air_ra_cc_chain_vregs/3, xa_air_ra_cc_chain_mfn/1, xa_air_ra_cc_chain_ok_p/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_spill_homes_test/0, xa_air_ra_mk_liv_test_vregs/3, xa_air_ra_liv_multi_ok_p/1, xa_air_ra_compact_crossing_test/1, xa_air_ra_ae_with_rid/2, xa_air_ra_ae_scrubs_p/3, xa_air_ra_ae_scrubs_locs_p/3, xa_air_ra_arena_edge_hnd/2, xa_air_ra_arena_edge_ret/1, xa_air_ra_arena_edge_mfn/3, xa_air_ra_arena_edge_fixture/1, xa_air_ra_arena_edge_air/1, xa_air_ra_arena_edge_refusal/1, xa_air_ra_arena_edge_air_blame/2, xa_air_ra_arena_edge_refused_p/2, xa_air_ra_arena_audit_tests/2, xa_air_ra_bs_remat_src/0, xa_air_ra_bs_remat_ok_p/4, xa_air_ra_bs_remat_src2/0, xa_air_ra_bs_remat_run/2, xa_air_ra_bs_remat/2, xa_air_ra_bench_suite/0, xa_air_ra_lx_recoal_loop/5, xa_air_ra_compute_weights_impl/4]).
 
@@ -242,11 +242,10 @@ xa_air_ra_fast_scan_insts(Minsts, I, N, BlkStart, Bid, IdMap, SpCnt, CallCnt, As
             AstkNext = case al_truthy(AenterP) of
                 true ->
                     Rid0 = maps:get(xa_air_ra_arena_id_key(Bid, I), IdMap, nil),
-                    Rid = case (Rid0 =:= nil orelse Rid0 =:= []) of
-                        true -> 1;
-                        false -> Rid0
-                    end,
-                    al_cons(Rid, AstkAfterExit);
+                    al_cons(case (Rid0 =:= nil orelse Rid0 =:= []) of
+    true -> 1;
+    false -> Rid0
+end, AstkAfterExit);
                 false -> AstkAfterExit
             end,
             SpAcc1 = case al_truthy(SpP) of
@@ -1000,44 +999,55 @@ xa_air_ra_chk_ivs_loop(Ivs, LocMap, Target, CountedP, KRoots, NGcSlots, SavedRoo
             end
     end.
 
-%% Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
-%% slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
-xa_air_ra_chk_bucket_sorted(SortedIvs, PrevIv, Loc, AdjM, Ccm, Errs) ->
+%% Filters `act` down to intervals still unexpired at `s` (`end >= s`, order unimportant for set-wise checks).
+% local
+% -spec xa_air_ra_chk_act_live(any(), integer(), any()) -> any().
+xa_air_ra_chk_act_live(Act, S, Acc) ->
+    case (Act =:= nil orelse Act =:= []) of
+        true -> Acc;
+        false -> case (al_at(al_car(Act), 3) >= S) of
+            true -> xa_air_ra_chk_act_live(al_cdr(Act), S, al_cons(al_car(Act), Acc));
+            false -> xa_air_ra_chk_act_live(al_cdr(Act), S, Acc)
+        end
+    end.
+
+%% Checks `cur` (ranges `crs`) against every unexpired interval in `act` for exact range overlap on `loc`.
+% local
+xa_air_ra_chk_act_errs(Act, Cur, Crs, Loc, AdjM, Ccm, Errs) ->
+    case (Act =:= nil orelse Act =:= []) of
+        true -> Errs;
+        false ->
+            P = al_car(Act),
+            Ov = case al_truthy(xa_air_ra_ranges_meet_p(xa_air_ra_iv_ranges(P), Crs)) of
+                true ->
+                    ((not ((al_at(Cur, 2) =:= al_at(P, 3)) andalso maps:is_key(al_cons(al_at(Cur, 0), al_at(P, 0)), AdjM))) andalso
+                        (not ((not (Ccm =:= nil orelse Ccm =:= [])) andalso
+                            (xa_air_ra_chk_cls(al_at(Cur, 0), Ccm) =:= xa_air_ra_chk_cls(al_at(P, 0), Ccm)))));
+                false -> nil
+            end,
+            xa_air_ra_chk_act_errs(
+                al_cdr(Act),
+                Cur,
+                Crs,
+                Loc,
+                AdjM,
+                Ccm,
+                case al_truthy(Ov) of
+                    true -> al_cons(("overlap at loc " ++ (format_sexp(Loc) ++ (" between vregs " ++ (al_str(al_at(P, 0)) ++ (" and " ++ al_str(al_at(Cur, 0))))))), Errs);
+                    false -> Errs
+                end
+            )
+    end.
+
+%% Checks a location's start-sorted interval list for exact live-range overlaps (tolerating edge-copy touches and copy classes).
+xa_air_ra_chk_bucket_sorted(SortedIvs, Act, Loc, AdjM, Ccm, Errs) ->
     case (SortedIvs =:= nil orelse SortedIvs =:= []) of
         true -> Errs;
         false ->
             Cur = al_car(SortedIvs),
-            case ((not (PrevIv =:= nil orelse PrevIv =:= [])) andalso
-                (al_at(Cur, 2) =< al_at(PrevIv, 3)) andalso
-                (not ((al_at(Cur, 2) =:= al_at(PrevIv, 3)) andalso
-                    maps:is_key(al_cons(al_at(Cur, 0), al_at(PrevIv, 0)), AdjM))) andalso
-                (not ((not (Ccm =:= nil orelse Ccm =:= [])) andalso
-                    (xa_air_ra_chk_cls(al_at(Cur, 0), Ccm) =:= xa_air_ra_chk_cls(al_at(PrevIv, 0), Ccm))))) of
-                true ->
-                    xa_air_ra_chk_bucket_sorted(
-                        al_cdr(SortedIvs),
-                        case (al_at(Cur, 3) >= al_at(PrevIv, 3)) of
-                            true -> Cur;
-                            false -> PrevIv
-                        end,
-                        Loc,
-                        AdjM,
-                        Ccm,
-                        al_cons(("overlap at loc " ++ (format_sexp(Loc) ++ (" between vregs " ++ (al_str(al_at(PrevIv, 0)) ++ (" and " ++ al_str(al_at(Cur, 0))))))), Errs)
-                    );
-                false ->
-                    xa_air_ra_chk_bucket_sorted(
-                        al_cdr(SortedIvs),
-                        case ((PrevIv =:= nil orelse PrevIv =:= []) orelse (al_at(Cur, 3) >= al_at(PrevIv, 3))) of
-                            true -> Cur;
-                            false -> PrevIv
-                        end,
-                        Loc,
-                        AdjM,
-                        Ccm,
-                        Errs
-                    )
-            end
+            Act1 = xa_air_ra_chk_act_live(Act, al_at(Cur, 2), nil),
+            Errs1 = xa_air_ra_chk_act_errs(Act1, Cur, xa_air_ra_iv_ranges(Cur), Loc, AdjM, Ccm, Errs),
+            xa_air_ra_chk_bucket_sorted(al_cdr(SortedIvs), al_cons(Cur, Act1), Loc, AdjM, Ccm, Errs1)
     end.
 
 %% Collects `(param . source)` pairs of every block's edge copies (self-copies skipped).
@@ -1079,10 +1089,14 @@ xa_air_ra_chk_all_buckets(Keys, Buckets, AdjM, Ccm, Errs) ->
         true -> Errs;
         false ->
             Loc = al_car(Keys),
-            Ivs = maps:get(Loc, Buckets, nil),
-            Sorted = xa_air_ra_sort(Ivs, 'iv-start'),
-            Errs1 = xa_air_ra_chk_bucket_sorted(Sorted, nil, Loc, AdjM, Ccm, Errs),
-            xa_air_ra_chk_all_buckets(al_cdr(Keys), Buckets, AdjM, Ccm, Errs1)
+            Sorted = xa_air_ra_sort(maps:get(Loc, Buckets, nil), 'iv-start'),
+            xa_air_ra_chk_all_buckets(
+                al_cdr(Keys),
+                Buckets,
+                AdjM,
+                Ccm,
+                xa_air_ra_chk_bucket_sorted(Sorted, nil, Loc, AdjM, Ccm, Errs)
+            )
     end.
 
 %% Verifies that counted-frame `saved-roots` occupy contiguous GC slot indices `0..k-1` in order.
@@ -5473,32 +5487,40 @@ xa_air_ra_recoal_has_reg_p(Ps, RegS, LocMap) ->
         end
     end.
 
-%% First already-used eligible register of an `eout` partner `ps` (distinct from `cur`) that fits `rs` without soft hit.
+%% Looks up total edge weight of register index `r` in `(idx . w)` list `ws` (0 if absent).
 % local
-% -spec xa_air_ra_recoal_pick(any(), integer(), any(), any(), any(), any(), integer(), any(), any()) -> any().
-xa_air_ra_recoal_pick(Ps, Cur, Elig, Occ, Rs, Softv, Vid, LocMap, IdxM) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> -1;
+% -spec xa_air_ra_recoal_reg_w(any(), integer()) -> integer().
+xa_air_ra_recoal_reg_w(Ws, R) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> 0;
+        false -> case (al_car(al_car(Ws)) =:= R) of
+            true -> al_cdr(al_car(Ws));
+            false -> xa_air_ra_recoal_reg_w(al_cdr(Ws), R)
+        end
+    end.
+
+%% Picks the heaviest register `r != cur` from `(idx . w)` list `ws` beating `best-w` that fits `rs` without soft hit.
+% local
+% -spec xa_air_ra_recoal_best(any(), integer(), any(), any(), any(), integer(), integer(), integer()) -> integer().
+xa_air_ra_recoal_best(Ws, Cur, Occ, Rs, Softv, Vid, Best, BestW) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> Best;
         false ->
-            L = maps:get(al_car(Ps), LocMap, nil),
-            R = case is_list(L) of
-                true -> maps:get(L, IdxM, nil);
-                false -> nil
-            end,
-            case ((not (R =:= nil orelse R =:= [])) andalso
-                (not (R =:= Cur)) andalso
-                (not ((Elig band al_wrap((1 bsl (R band 63)))) =:= 0)) andalso
+            R = al_car(al_car(Ws)),
+            W = al_cdr(al_car(Ws)),
+            case ((not (R =:= Cur)) andalso
+                (W > BestW) andalso
                 al_truthy(xa_air_ra_lx_fits_all_p(al_at(Occ, R), Rs)) andalso
                 ((Softv =:= nil orelse Softv =:= []) orelse
                     al_null(al_at(Softv, R)) orelse
                     (not al_truthy(xa_air_ra_soft_hit_p(al_at(Softv, R), Vid, Rs))))) of
-                true -> R;
-                false -> xa_air_ra_recoal_pick(al_cdr(Ps), Cur, Elig, Occ, Rs, Softv, Vid, LocMap, IdxM)
+                true -> xa_air_ra_recoal_best(al_cdr(Ws), Cur, Occ, Rs, Softv, Vid, R, W);
+                false -> xa_air_ra_recoal_best(al_cdr(Ws), Cur, Occ, Rs, Softv, Vid, Best, BestW)
             end
     end.
 
-%% Post-eviction edge-copy re-coalescing: moves non-fixed, untied intervals into an already-used partner register that
-%% freed up after later eviction (or was allocated later in RPO), eliminating edge moves at zero extra callee-save cost.
+%% Post-scan weighted edge-copy re-coalescing: moves non-fixed intervals (whose tie hints are unsatisfied and have no
+%% coalesced tie-child) into an already-used `ein`/`eout` partner register strictly increasing total coalesced edge weight.
 % -spec xa_air_ra_lx_recoal_loop(any(), any(), any(), any(), integer()) -> any().
 xa_air_ra_lx_recoal_loop(Ivs, Cx, LocMap, Occ, Used) ->
     case (Ivs =:= nil orelse Ivs =:= []) of
@@ -5506,34 +5528,69 @@ xa_air_ra_lx_recoal_loop(Ivs, Cx, LocMap, Occ, Used) ->
         false ->
             Iv = al_car(Ivs),
             Vid = al_at(Iv, 0),
+            Ein = xa_air_ra_iv_ein(Iv),
             Eout = xa_air_ra_iv_eout(Iv),
-            CurS = case ((not (Eout =:= nil orelse Eout =:= [])) andalso
+            Ecw = case (al_len(Cx) > 14) of
+                true -> al_at(Cx, 14);
+                false -> nil
+            end,
+            CurS = case ((not (Ecw =:= nil orelse Ecw =:= [])) andalso
+                ((not (Ein =:= nil orelse Ein =:= [])) orelse (not (Eout =:= nil orelse Eout =:= []))) andalso
                 (al_at(Iv, 2) >= 0) andalso
                 al_null(al_at(Iv, 6)) andalso
-                al_null(al_at(Iv, 7)) andalso
-                al_null(xa_air_ra_iv_tied2(Iv)) andalso
-                al_null(xa_air_ra_iv_croot(Iv)) andalso
-                (not maps:is_key(Vid, al_at(Cx, 13)))) of
+                al_null(xa_air_ra_iv_croot(Iv))) of
                 true -> maps:get(Vid, LocMap, nil);
                 false -> nil
             end,
+            T0 = al_at(Iv, 7),
+            T2 = xa_air_ra_iv_tied2(Iv),
             case ((not is_list(CurS)) orelse
-                al_truthy(xa_air_ra_recoal_has_reg_p(xa_air_ra_iv_ein(Iv), CurS, LocMap)) orelse
-                al_truthy(xa_air_ra_recoal_has_reg_p(Eout, CurS, LocMap)) orelse
+                ((not (T0 =:= nil orelse T0 =:= [])) andalso (maps:get(T0, LocMap, nil) =:= CurS)) orelse
+                ((not (T2 =:= nil orelse T2 =:= [])) andalso (maps:get(T2, LocMap, nil) =:= CurS)) orelse
                 ((al_len(Cx) > 16) andalso
                     al_truthy(xa_air_ra_recoal_has_reg_p(maps:get(Vid, al_at(Cx, 16), nil), CurS, LocMap)))) of
                 true -> xa_air_ra_lx_recoal_loop(al_cdr(Ivs), Cx, LocMap, Occ, Used);
                 false ->
                     Code = xa_air_ra_lx_cand_code(Iv, al_at(Cx, 3)),
                     Cur = maps:get(CurS, al_at(Cx, 5), nil),
-                    Rs = xa_air_ra_iv_ranges(Iv),
+                    Pmask = al_at(Cx, 7),
+                    Cmask = case (Code =:= nil orelse Code =:= []) of
+                        true -> 0;
+                        false -> case ((Code =:= 1) andalso maps:is_key(xa_air_ra_iv_class(Iv), al_at(Cx, 13))) of
+                            true -> xa_air_ra_bm_andnot(al_at(Pmask, 1), al_at(Pmask, 0));
+                            false -> al_at(Pmask, Code)
+                        end
+                    end,
                     Elig = case ((Code =:= nil orelse Code =:= []) orelse (Cur =:= nil orelse Cur =:= [])) of
                         true -> 0;
-                        false -> (xa_air_ra_bm_andnot(al_at(al_at(Cx, 7), Code), xa_air_ra_lx_clob_mask(Iv, Cx)) band Used)
+                        false -> (xa_air_ra_bm_andnot(Cmask, xa_air_ra_lx_clob_mask(Iv, Cx)) band Used)
                     end,
-                    R = case (Elig =:= 0) of
+                    Rs = xa_air_ra_iv_ranges(Iv),
+                    Wmask = case (Elig =:= 0) of
+                        true -> 0;
+                        false -> (Elig bor al_wrap((1 bsl (Cur band 63))))
+                    end,
+                    Ws = case (Elig =:= 0) of
+                        true -> nil;
+                        false ->
+                            xa_air_ra_pw_add(
+                                Eout,
+                                Vid,
+                                nil,
+                                LocMap,
+                                al_at(Cx, 5),
+                                Ecw,
+                                Wmask,
+                                xa_air_ra_pw_add(Ein, Vid, true, LocMap, al_at(Cx, 5), Ecw, Wmask, nil)
+                            )
+                    end,
+                    Cw = case (Ws =:= nil orelse Ws =:= []) of
+                        true -> 0;
+                        false -> xa_air_ra_recoal_reg_w(Ws, Cur)
+                    end,
+                    R = case (Ws =:= nil orelse Ws =:= []) of
                         true -> -1;
-                        false -> xa_air_ra_recoal_pick(Eout, Cur, Elig, Occ, Rs, al_at(Cx, 11), Vid, LocMap, al_at(Cx, 5))
+                        false -> xa_air_ra_recoal_best(Ws, Cur, Occ, Rs, al_at(Cx, 11), Vid, -1, Cw)
                     end,
                     case (R < 0) of
                         true -> xa_air_ra_lx_recoal_loop(al_cdr(Ivs), Cx, LocMap, Occ, Used);

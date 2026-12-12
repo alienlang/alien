@@ -4396,11 +4396,14 @@ private func xaAirRaLxRefillLoop(_ pairs: Any?, _ cx: Any?, _ locMap: Any?, _ oc
             let fi = xaAirRaLxCandIdx(iv[6], cx[5], elig1)
             let tl = (iv[7] == nil ? nil : locMap[iv[7]])
             let ti = (stringp(tl) ? xaAirRaLxCandIdx(tl, cx[5], elig1) : -1)
+            let pi = (elig1 == 0 ? -1 : xaAirRaLxPartnerW(iv, elig1, occ, rs, s, 0, locMap, cx[5], cx))
             let r0 = ({
                 if (fi >= 0 && (xaAirRaLxFitsAllP(occ[fi], rs)) != nil) {
                     return fi
                 } else if (ti >= 0 && (xaAirRaLxFitsAllP(occ[ti], rs)) != nil) {
                     return ti
+                } else if pi >= 0 {
+                    return pi
                 } else if !(elig1 == 0) {
                     return xaAirRaLxRefillPick(cands, elig1, occ, rs)
                 } else {
@@ -4734,13 +4737,20 @@ func xaAirRaDensityLen(_ w: Int64, _ rlen: Int64) -> Int64 {
 }
 
 /// Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-/// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
+/// too valuable: cold non-loop raw-int non-ptr victims (`w < 100`) yield to loop-live intervals (`iv-w >= 100`) by
+/// density `ow`; cheaper victims evict on lower density; heavier ones need >= 32x range & < 0.25x density.
 func xaAirRaEvictOneW(_ ent: Any?, _ s: Int64, _ hotEnd: Int64, _ ivLen: Int64, _ ivD: Int64, _ ivW: Int64, _ weightM: Any?) -> Int64 {
     let other = ent.1.1
     let w = xaAirRaIvWeight(other[0], weightM)
     let olen = xaAirRaRangesLenHot(ent.1.0, s, hotEnd)
     let ow = xaAirRaDensityLen(w, olen)
-    if (w < ivW && (ow < ivD || (olen >= ivLen && ow <= ivD))) {
+    if (w < 100 &&
+        ivW >= 100 &&
+        xaAirRaRepKind(other[1]) == "raw-int" &&
+        !(other[1] == "ptr") &&
+        !(Int64(other.count) > 4 && other[4] != nil)) {
+        return ow
+    } else if (w < ivW && (ow < ivD || (olen >= ivLen && ow <= ivD))) {
         return ow
     } else if (w <= (ivW * 2) && olen >= (ivLen * 32) && (ow * 4) < ivD) {
         return ow

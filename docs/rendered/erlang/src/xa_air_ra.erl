@@ -4989,13 +4989,20 @@ xa_air_ra_lx_refill_loop(Pairs, Cx, LocMap, Occ, Used, Rem) ->
                         true -> xa_air_ra_lx_cand_idx(Tl, al_at(Cx, 5), Elig1);
                         false -> -1
                     end,
+                    Pi = case (Elig1 =:= 0) of
+                        true -> -1;
+                        false -> xa_air_ra_lx_partner_w(Iv, Elig1, Occ, Rs, S, 0, LocMap, al_at(Cx, 5), Cx)
+                    end,
                     R0 = case ((Fi >= 0) andalso al_truthy(xa_air_ra_lx_fits_all_p(al_at(Occ, Fi), Rs))) of
                         true -> Fi;
                         false -> case ((Ti >= 0) andalso al_truthy(xa_air_ra_lx_fits_all_p(al_at(Occ, Ti), Rs))) of
                             true -> Ti;
-                            false -> case (not (Elig1 =:= 0)) of
-                                true -> xa_air_ra_lx_refill_pick(Cands, Elig1, Occ, Rs);
-                                false -> -1
+                            false -> case (Pi >= 0) of
+                                true -> Pi;
+                                false -> case (not (Elig1 =:= 0)) of
+                                    true -> xa_air_ra_lx_refill_pick(Cands, Elig1, Occ, Rs);
+                                    false -> -1
+                                end
                             end
                         end
                     end,
@@ -5468,20 +5475,28 @@ end))
     end.
 
 %% Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-%% too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
+%% too valuable: cold non-loop raw-int non-ptr victims (`w < 100`) yield to loop-live intervals (`iv-w >= 100`) by
+%% density `ow`; cheaper victims evict on lower density; heavier ones need >= 32x range & < 0.25x density.
 % -spec xa_air_ra_evict_one_w(any(), integer(), integer(), integer(), integer(), integer(), any()) -> integer().
 xa_air_ra_evict_one_w(Ent, S, HotEnd, IvLen, IvD, IvW, WeightM) ->
     Other = al_cdr(al_cdr(Ent)),
     W = xa_air_ra_iv_weight(al_at(Other, 0), WeightM),
     Olen = xa_air_ra_ranges_len_hot(al_car(al_cdr(Ent)), S, HotEnd),
     Ow = xa_air_ra_density_len(W, Olen),
-    case ((W < IvW) andalso ((Ow < IvD) orelse ((Olen >= IvLen) andalso (Ow =< IvD)))) of
+    case ((W < 100) andalso
+        (IvW >= 100) andalso
+        (xa_air_ra_rep_kind(al_at(Other, 1)) =:= 'raw-int') andalso
+        (not (al_at(Other, 1) =:= "ptr")) andalso
+        (not ((al_len(Other) > 4) andalso al_truthy(al_at(Other, 4))))) of
         true -> Ow;
-        false -> case ((W =< al_wrap((IvW * 2))) andalso
-            (Olen >= al_wrap((IvLen * 32))) andalso
-            (al_wrap((Ow * 4)) < IvD)) of
+        false -> case ((W < IvW) andalso ((Ow < IvD) orelse ((Olen >= IvLen) andalso (Ow =< IvD)))) of
             true -> Ow;
-            false -> -1
+            false -> case ((W =< al_wrap((IvW * 2))) andalso
+                (Olen >= al_wrap((IvLen * 32))) andalso
+                (al_wrap((Ow * 4)) < IvD)) of
+                true -> Ow;
+                false -> -1
+            end
         end
     end.
 

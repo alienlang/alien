@@ -566,8 +566,8 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
             xa_append_fast(
                 [
                     ["rt_w2p_poa_drop" | "rt_lib_stop_threads_nopar"],
-                    ["rt_w2p_sbin_drop" | "rt_lib_stop_threads_nopar"],
-                    ["rt_w2p_sbin_release_all_tc" | "rt_lib_stop_threads_nopar"],
+                    ["rt_w2p_sbin_drop" | "rt_w1s_los_drop"],
+                    ["rt_w2p_sbin_release_all_tc" | "rt_w1s_los_release_all_tc"],
                     ["rt_w2p_sym_young_clear" | "rt_lib_stop_threads_nopar"]
                 ],
                 xa_append_fast(xa_air_rt_compact_nopar_alts(), A0)

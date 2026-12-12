@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 188 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3202,7 +3202,29 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Bounded Leaf Inliner at AIR-H
-/// Rejects AIR-H candidates with instrumentation, a special entry ABI, or dynamic return arity.
+/// True when `fn` carries a wproof-pinned or finalized attribute that inlining must never inline or mutate.
+// local
+[[nodiscard]] AlVal xa_air_opt_h_inline_pinned_p(auto fn) {
+  const auto attrs = xa_air_fn_attrs(fn);
+  return al_or(
+    xa_air_v_has_attr_p(attrs, "wproof"),
+    [&]() -> AlVal {
+      return al_or(
+        xa_air_v_has_attr_p(attrs, "wproof-body"),
+        [&]() -> AlVal {
+          return al_or(
+            xa_air_v_has_attr_p(attrs, "wproof-calls"),
+            [&]() -> AlVal {
+              return xa_air_v_has_attr_p(attrs, "h-final");
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Rejects AIR-H candidates with instrumentation, special entry/wproof ABI, or dynamic return arity.
 [[nodiscard]] AlVal xa_air_opt_h_inline_fn_forbidden_attr_p(auto fn) {
   const auto attrs = xa_air_fn_attrs(fn);
   return al_or(
@@ -3223,7 +3245,12 @@ inline std::string al_string_downcase(std::string s) {
                       return al_or(
                         xa_air_v_has_attr_p(attrs, "noreturn"),
                         [&]() -> AlVal {
-                          return xa_air_v_has_attr_p(attrs, "var-results");
+                          return al_or(
+                            xa_air_v_has_attr_p(attrs, "var-results"),
+                            [&]() -> AlVal {
+                              return xa_air_opt_h_inline_pinned_p(fn);
+                            }
+                          );
                         }
                       );
                     }
@@ -3422,8 +3449,32 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// True when a `call.rt` is to a whitelisted leaf runtime (`xa-air-opt-sroa-inl-rt-p`) safe to clone in an inline (no
-/// `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
+/// Zero-alloc pure non-reentrant string/bytes/len runtime leaves safe to clone inside `-O2` multi-value (`mv-rt`) callees.
+// local
+[[nodiscard]] AlVal xa_air_opt_h_inline_o2_rt_p(auto rt_name, auto data_kinds) {
+  return ((!(al_is_null(al_get(data_kinds, al_sym("rt-ok"))))) &&
+    (!(al_is_null(al_get(data_kinds, al_sym("mv-rt"))))) &&
+    (al_equal(rt_name, "rt_b_len") ||
+      al_equal(rt_name, "rt_b_string_length") ||
+      al_equal(rt_name, "rt_b_vec_len") ||
+      al_equal(rt_name, "rt_b_i64_vec_len") ||
+      al_equal(rt_name, "rt_b_i32_vec_len") ||
+      al_equal(rt_name, "rt_b_u8_vec_len") ||
+      al_equal(rt_name, "rt_b_f64_vec_len") ||
+      al_equal(rt_name, "rt_b_f32_vec_len") ||
+      al_equal(rt_name, "rt_b_bytes_find_byte") ||
+      al_equal(rt_name, "rt_b_bytes_find_byte_in") ||
+      al_equal(rt_name, "rt_b_bytes_skip_ws") ||
+      al_equal(rt_name, "rt_b_bytes_find_json_special") ||
+      al_equal(rt_name, "rt_b_bytes_byte") ||
+      al_equal(rt_name, "rt_b_bytes_scan_atom") ||
+      al_equal(rt_name, "rt_b_char_code_at") ||
+      al_equal(rt_name, "rt_b_string_eq_at") ||
+      al_equal(rt_name, "rt_b_string_find")));
+}
+
+/// True when a `call.rt` is to a whitelisted leaf runtime safe to clone in an inline (no `unique`/`ret-guard`/
+/// `handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
 [[nodiscard]] AlVal xa_air_opt_h_inline_call_rt_ok_p([[maybe_unused]] auto ins, auto valtbl, auto data_kinds, auto args, auto attrs, auto facts, auto dsts) {
   return al_and(
     al_is_pair(args),
@@ -3432,7 +3483,15 @@ inline std::string al_string_downcase(std::string s) {
         al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")),
         [&]() -> AlVal {
           return al_and(
-            xa_air_opt_sroa_inl_rt_p(al_str(xa_air_v_op_arg1(al_head(args))), data_kinds),
+            [&]() -> AlVal {
+              const auto rtn = al_str(xa_air_v_op_arg1(al_head(args)));
+              return al_or(
+                xa_air_opt_sroa_inl_rt_p(rtn, data_kinds),
+                [&]() -> AlVal {
+                  return xa_air_opt_h_inline_o2_rt_p(rtn, data_kinds);
+                }
+              );
+            }(),
             [&]() -> AlVal {
               return al_and(
                 (!(al_truthy(xa_air_v_has_attr_p(attrs, "ret-guard")))),
@@ -3834,13 +3893,36 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
-/// `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
-/// with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees get `<= 180` whole-callee inst
-/// and `<= 36`-block windows (so `!ffi` helpers whose `(ffi-* ...)` ops each expand to one inline `l.tc.load` +
-/// `l.i64.to.ptr` + `l.load`/`l.store` + cold `call.rt` block pair at AIR-H still fit), subject to the existing
-/// cap-subset check (`xa-air-cap-allowed-p`) at the call site. Multi-value DAGs have their own 12-block, 64-instruction
-/// ceiling (pure) or 28-block, 160-instruction ceiling (impure).
+/// True when `insts[i..n)` has no heavy generic BigInt/box op (`h.div`, `h.mod`, `h.f64.box`).
+// local
+[[nodiscard]] bool xa_air_opt_h_mv_no_heavy_insts_p(auto insts, int64_t i, int64_t n) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto op = al_str(xa_air_inst_op(al_vec_ref(insts, i)));
+    if (al_equal(op, "h.div") || al_equal(op, "h.mod") || al_equal(op, "h.f64.box")) {
+      return false;
+    } else {
+      return xa_air_opt_h_mv_no_heavy_insts_p(insts, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// True when `blocks[b..nb)` has no heavy generic BigInt/box op (admits >12-block pure multi-value DAGs).
+// local
+[[nodiscard]] bool xa_air_opt_h_mv_no_heavy_p(auto blocks, int64_t b, int64_t nb) {
+  if (b >= nb) {
+    return true;
+  } else {
+    const auto is = xa_air_blk_insts(al_vec_ref(blocks, b));
+    return (xa_air_opt_h_mv_no_heavy_insts_p(is, int64_t{0}, al_len(is)) &&
+      xa_air_opt_h_mv_no_heavy_p(blocks, al_fx_add(b, int64_t{1}), nb));
+  }
+}
+
+/// Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. Pure
+/// (`caps == 0`) fast multi-value (`2..4` returns) DAGs get `<= 96` insts / `<= 28` blocks (other pure MV: `64` / `12`;
+/// impure MV: `160` / `28`), keeping `--opt-size`, `--wasm-compact`, and code size tightly bounded.
 [[nodiscard]] AlVal xa_air_opt_h_inline_callee_ok_p(auto fn, auto data_kinds) {
   if (al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn))) {
     return nullptr;
@@ -3857,6 +3939,12 @@ inline std::string al_string_downcase(std::string s) {
         return xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size");
       }
     );
+    const auto mv_fast = al_and(
+      pure_p,
+      [&]() -> AlVal {
+        return ((nrets > int64_t{1}) && xa_air_opt_h_mv_no_heavy_p(blocks, int64_t{0}, nb));
+      }
+    );
     const auto max_insts = [&]() -> AlVal {
       if (al_truthy(compact_p)) {
         return int64_t{10};
@@ -3864,7 +3952,11 @@ inline std::string al_string_downcase(std::string s) {
         return int64_t{12};
       } else if (al_truthy(pure_p)) {
         if (nrets > int64_t{1}) {
-          return int64_t{64};
+          if (al_truthy(mv_fast)) {
+            return int64_t{96};
+          } else {
+            return int64_t{64};
+          }
         } else {
           return int64_t{720};
         }
@@ -3874,11 +3966,18 @@ inline std::string al_string_downcase(std::string s) {
         return int64_t{180};
       }
     }();
+    const auto dk_fn = [&]() -> AlVal {
+      const auto d0 = xa_air_opt_sroa_inl_kinds(fn, data_kinds);
+      if (nrets > int64_t{1}) {
+        return al_put(d0, al_sym("mv-rt"), true);
+      } else {
+        return d0;
+      }
+    }();
     if (nb == int64_t{1}) {
       const auto blk0 = al_at_c<0>(blocks);
       const auto insts = xa_air_blk_insts(blk0);
       const auto term = xa_air_blk_term(blk0);
-      const auto dk1 = xa_air_opt_sroa_inl_kinds(fn, data_kinds);
       return al_and(
         (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler")))),
         [&]() -> AlVal {
@@ -3896,7 +3995,7 @@ inline std::string al_string_downcase(std::string s) {
             }()),
             [&]() -> AlVal {
               return al_and(
-                xa_air_opt_h_inline_term_ok_p(term, nrets, dk1, nullptr, xa_air_fn_name(fn)),
+                xa_air_opt_h_inline_term_ok_p(term, nrets, dk_fn, nullptr, xa_air_fn_name(fn)),
                 [&]() -> AlVal {
                   return al_and(
                     (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn))),
@@ -3909,7 +4008,7 @@ inline std::string al_string_downcase(std::string s) {
                             int64_t{0},
                             al_len(insts),
                             valtbl,
-                            dk1,
+                            dk_fn,
                             nullptr,
                             xa_air_fn_name(fn)
                           );
@@ -3930,7 +4029,17 @@ inline std::string al_string_downcase(std::string s) {
         if (al_truthy(compact_p)) {
           return (nb <= int64_t{3});
         } else if (al_truthy(pure_p)) {
-          return (nb <= ((nrets > int64_t{1}) ? int64_t{12} : int64_t{360}));
+          return (nb <= [&]() -> AlVal {
+            if (nrets > int64_t{1}) {
+              if (al_truthy(mv_fast)) {
+                return int64_t{28};
+              } else {
+                return int64_t{12};
+              }
+            } else {
+              return int64_t{360};
+            }
+          }());
         } else {
           return (nb <= ((nrets > int64_t{1}) ? int64_t{28} : int64_t{36}));
         }
@@ -3948,7 +4057,7 @@ inline std::string al_string_downcase(std::string s) {
               nrets,
               valtbl,
               blkidx,
-              xa_air_opt_sroa_inl_kinds(fn, data_kinds),
+              dk_fn,
               int64_t{0},
               int64_t{0},
               max_insts,
@@ -4165,8 +4274,6 @@ inline std::string al_string_downcase(std::string s) {
     } else if (al_equal(al_str(pty), "val")) {
       const auto fr = xa_air_opt_fresh_var(al_cat(pname, "_i"), cnt, used_names);
       const auto tname = al_head(fr);
-      const auto ncnt = al_tail(fr);
-      const auto nused = al_put(used_names, tname, true);
       const auto pf = xa_air_opt_h_def_proven_fact("h.const", al_list(carg));
       const auto nfacts = al_if(al_is_null(pf), [&]() { return nullptr; }, [&]() { return al_list(pf); });
       const auto cins = xa_air_mk_inst(
@@ -4177,16 +4284,14 @@ inline std::string al_string_downcase(std::string s) {
         src,
         nullptr
       );
-      const auto ncur_vt = al_put(cur_vt, tname, al_list(int64_t{-1}, "val", nfacts, int64_t{-1}, int64_t{-1}, "h.const"));
-      const auto nsubst = al_put(inl_subst, pname, al_list(al_sym("var"), tname));
       return xa_air_opt_h_inline_bind_params(
         al_tail(cparams),
         al_tail(cargs),
         src,
-        nused,
-        ncur_vt,
-        ncnt,
-        nsubst,
+        al_put(used_names, tname, true),
+        al_put(cur_vt, tname, al_list(int64_t{-1}, "val", nfacts, int64_t{-1}, int64_t{-1}, "h.const")),
+        al_tail(fr),
+        al_put(inl_subst, pname, al_list(al_sym("var"), tname)),
         al_cons(cins, acc),
         al_fx_add(emitted, int64_t{1})
       );
@@ -4940,7 +5045,7 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Translates per-slot fix booleans into a list of facts lists; each slot is `("fix")` when proven, else nil.
+/// Translates per-slot fix booleans into a list of facts lists; only `val`-typed slots get `("fix")` when proven.
 [[nodiscard]] AlVal xa_air_opt_h_inline_mv_slot_facts(auto fix_bs, auto dsts, auto acc) {
   if (al_is_null(dsts)) {
     return al_reverse(acc);
@@ -4948,7 +5053,15 @@ inline std::string al_string_downcase(std::string s) {
     return xa_air_opt_h_inline_mv_slot_facts(
       al_if(al_is_pair(fix_bs), [&]() { return al_tail(fix_bs); }, [&]() { return nullptr; }),
       al_tail(dsts),
-      al_cons(al_if((al_is_pair(fix_bs) && al_truthy(al_head(fix_bs))), [&]() { return al_list("fix"); }, [&]() { return nullptr; }), acc)
+      al_cons([&]() -> AlVal {
+        if (al_is_pair(fix_bs) &&
+          al_truthy(al_head(fix_bs)) &&
+          al_equal(al_str(xa_air_v_dst_type(al_head(dsts))), "val")) {
+          return al_list("fix");
+        } else {
+          return nullptr;
+        }
+      }(), acc)
     );
   }
 }
@@ -5454,6 +5567,7 @@ inline std::string al_string_downcase(std::string s) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
   if ((nb <= int64_t{0}) ||
+    al_truthy(xa_air_opt_h_inline_pinned_p(fn)) ||
     (!(al_truthy(xa_air_opt_h_inline_has_site_p(blocks, int64_t{0}, nb, cand_map, xa_air_fn_name(fn)))))) {
     return fn;
   } else {
@@ -5598,11 +5712,8 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// True when `callee` is a pure, single-return, non-forbidden acyclic LEAF callee whose tailcall we may
-/// devirtualize into a plain `call` + `ret` sequence (so the existing inliner can splice it into the
-/// caller's block). Multi-block pure DAG LEAF callees are allowed since `cand-map` already validates
-/// acyclicity and `<= 320` insts (within the 360-inst pure caller budget). Callsite additionally
-/// requires `(null attrs)` to preserve `ret-guard`.
+/// True when `callee` is a pure/ffi, non-forbidden acyclic LEAF callee (1..4 returns) whose tailcall may be
+/// devirtualized into `call` + `ret` so the inliner can splice it. Callsite still requires `(null attrs)` for guards.
 [[nodiscard]] AlVal xa_air_opt_h_tc_devirt_ok_p(auto callee, auto caller_caps) {
   return al_and(
     (!al_is_null(callee)),
@@ -5629,7 +5740,10 @@ inline std::string al_string_downcase(std::string s) {
             }(),
             [&]() -> AlVal {
               return al_and(
-                (xa_list_len(xa_air_fn_rets(callee)) == int64_t{1}),
+                [&]() -> AlVal {
+                  const auto nr = xa_list_len(xa_air_fn_rets(callee));
+                  return ((nr >= int64_t{1}) && (nr <= int64_t{4}));
+                }(),
                 [&]() -> AlVal {
                   return xa_air_opt_h_fn_leaf_only_p(callee);
                 }
@@ -5642,9 +5756,26 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a
-/// trailing `(= tcd_N val (call (sym <leaf>) args...))` instruction and a `(ret (var tcd_N))` terminator.
-/// Returns `(blk used-names cnt)`; unchanged when no eligible tailcall.
+/// Allocates fresh `tcd_N` destinations and `(var tcd_N)` operands matching `rets` for tailcall devirtualization.
+// local
+[[nodiscard]] AlVal xa_air_opt_h_tc_devirt_dsts(auto rets, auto used_names, auto cnt, auto dsts_acc, auto vars_acc) {
+  if (al_is_null(rets)) {
+    return al_list(al_reverse(dsts_acc), al_reverse(vars_acc), used_names, cnt);
+  } else {
+    const auto fr = xa_air_opt_fresh_var("tcd_", cnt, used_names);
+    const auto nm = al_head(fr);
+    return xa_air_opt_h_tc_devirt_dsts(
+      al_tail(rets),
+      al_put(used_names, nm, true),
+      al_tail(fr),
+      al_cons(al_list(nm, al_head(rets), nullptr), dsts_acc),
+      al_cons(al_list(al_sym("var"), nm), vars_acc)
+    );
+  }
+}
+
+/// Rewrites one eligible `(tailcall (sym <leaf>) args...)` (1..4 exact-matching returns) into a trailing `call`
+/// (carrying `(attr mv-exact t)` for 2..4 returns) plus `(ret tcd_0 ...)`. Returns `(blk used-names cnt)`.
 [[nodiscard]] AlVal xa_air_opt_h_tc_devirt_blk(auto blk, auto caller_name, auto caller_caps, auto caller_rets, auto cand_map, auto used_names, auto cnt) {
   const auto term = xa_air_blk_term(blk);
   if (al_is_null(term)) {
@@ -5664,6 +5795,7 @@ inline std::string al_string_downcase(std::string s) {
       }
     }();
     const auto callee = al_if((al_is_null(cnm) || al_equal(cnm, caller_name)), [&]() { return nullptr; }, [&]() { return al_get(cand_map, cnm); });
+    const auto nr = xa_list_len(caller_rets);
     const auto ok = al_and(
       (!al_is_null(callee)),
       [&]() -> AlVal {
@@ -5673,8 +5805,7 @@ inline std::string al_string_downcase(std::string s) {
             return al_and(
               xa_air_opt_h_tc_devirt_ok_p(callee, caller_caps),
               [&]() -> AlVal {
-                return (al_equal(xa_list_len(caller_rets), int64_t{1}) &&
-                  al_equal(al_head(caller_rets), al_head(xa_air_fn_rets(callee))));
+                return ((nr >= int64_t{1}) && (nr <= int64_t{4}) && al_equal(caller_rets, xa_air_fn_rets(callee)));
               }
             );
           }
@@ -5684,18 +5815,13 @@ inline std::string al_string_downcase(std::string s) {
     if (!al_truthy(ok)) {
       return al_list(blk, used_names, cnt);
     } else {
-      const auto dty = al_head(caller_rets);
       const auto tsrc = xa_air_term_src(term);
-      const auto fr = xa_air_opt_fresh_var("tcd_", cnt, used_names);
-      const auto dname = al_head(fr);
-      const auto ncnt = al_tail(fr);
-      const auto nused = al_put(used_names, dname, true);
-      const auto dst = al_list(dname, dty, nullptr);
-      const auto call_ins = xa_air_mk_inst(al_list(dst), "call", targs, nullptr, tsrc, nullptr);
+      const auto dr = xa_air_opt_h_tc_devirt_dsts(caller_rets, used_names, cnt, nullptr, nullptr);
+      const auto cattrs = al_if((nr >= int64_t{2}), [&]() { return al_list(al_list("mv-exact", true)); }, [&]() { return nullptr; });
+      const auto call_ins = xa_air_mk_inst(al_nth(int64_t{0}, dr), "call", targs, nullptr, tsrc, cattrs);
       const auto old_insts = xa_air_blk_insts(blk);
-      const auto ni = al_len(old_insts);
-      const auto new_insts = xa_air_list_to_vec(al_reverse(al_cons(call_ins, xa_air_opt_vec_to_rev_list(old_insts, int64_t{0}, ni, nullptr))));
-      const auto new_term = xa_air_mk_term("ret", al_list(al_list(al_sym("var"), dname)), tsrc, nullptr);
+      const auto new_insts = xa_air_list_to_vec(al_reverse(al_cons(call_ins, xa_air_opt_vec_to_rev_list(old_insts, int64_t{0}, al_len(old_insts), nullptr))));
+      const auto new_term = xa_air_mk_term("ret", al_nth(int64_t{1}, dr), tsrc, nullptr);
       const auto new_blk = xa_air_mk_blk(
         xa_air_blk_id(blk),
         xa_air_blk_name(blk),
@@ -5704,7 +5830,7 @@ inline std::string al_string_downcase(std::string s) {
         new_term,
         xa_air_blk_attrs(blk)
       );
-      return al_list(new_blk, nused, ncnt);
+      return al_list(new_blk, al_nth(int64_t{2}, dr), al_nth(int64_t{3}, dr));
     }
   }
 }
@@ -5725,8 +5851,6 @@ inline std::string al_string_downcase(std::string s) {
       cnt
     );
     const auto nb = al_nth(int64_t{0}, dr);
-    const auto nused = al_nth(int64_t{1}, dr);
-    const auto ncnt = al_nth(int64_t{2}, dr);
     return xa_air_opt_h_tc_devirt_fn_loop(
       blocks,
       al_fx_add(i, int64_t{1}),
@@ -5735,8 +5859,8 @@ inline std::string al_string_downcase(std::string s) {
       caller_caps,
       caller_rets,
       cand_map,
-      nused,
-      ncnt,
+      al_nth(int64_t{1}, dr),
+      al_nth(int64_t{2}, dr),
       al_cons(nb, acc),
       al_or(chg, [&]() -> AlVal { return (!(al_eq(nb, blk))); })
     );
@@ -5745,41 +5869,46 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Apply the tailcall-to-call+ret devirtualization across one caller's blocks and rebuild metadata if changed.
 [[nodiscard]] AlVal xa_air_opt_h_tc_devirt_fn(auto fn, auto cand_map) {
-  const auto blocks = xa_air_fn_blocks(fn);
-  const auto nb = al_len(blocks);
-  const auto cc = [&]() -> AlVal {
-    const auto c = xa_air_fn_caps(fn);
-    if (al_is_int(c)) {
-      return c;
-    } else {
-      return int64_t{0};
-    }
-  }();
-  const auto used = [&]() -> AlVal {
-    const auto v = xa_air_fn_valtbl(fn);
-    if (al_is_map(v)) {
-      return v;
-    } else {
-      return AlMap{};
-    }
-  }();
-  const auto dr = xa_air_opt_h_tc_devirt_fn_loop(
-    blocks,
-    int64_t{0},
-    nb,
-    xa_air_fn_name(fn),
-    cc,
-    xa_air_fn_rets(fn),
-    cand_map,
-    used,
-    int64_t{0},
-    nullptr,
-    nullptr
-  );
-  if (al_is_null(al_nth(int64_t{1}, dr))) {
+  if (al_truthy(xa_air_opt_h_inline_pinned_p(fn)) ||
+    al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "var-results"))) {
     return fn;
   } else {
-    return xa_air_opt_rebuild_fn(fn, al_nth(int64_t{0}, dr));
+    const auto blocks = xa_air_fn_blocks(fn);
+    const auto nb = al_len(blocks);
+    const auto cc = [&]() -> AlVal {
+      const auto c = xa_air_fn_caps(fn);
+      if (al_is_int(c)) {
+        return c;
+      } else {
+        return int64_t{0};
+      }
+    }();
+    const auto used = [&]() -> AlVal {
+      const auto v = xa_air_fn_valtbl(fn);
+      if (al_is_map(v)) {
+        return v;
+      } else {
+        return AlMap{};
+      }
+    }();
+    const auto dr = xa_air_opt_h_tc_devirt_fn_loop(
+      blocks,
+      int64_t{0},
+      nb,
+      xa_air_fn_name(fn),
+      cc,
+      xa_air_fn_rets(fn),
+      cand_map,
+      used,
+      int64_t{0},
+      nullptr,
+      nullptr
+    );
+    if (al_is_null(al_nth(int64_t{1}, dr))) {
+      return fn;
+    } else {
+      return xa_air_opt_rebuild_fn(fn, al_nth(int64_t{0}, dr));
+    }
   }
 }
 
@@ -6219,23 +6348,83 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
-/// This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
-/// Pass `data-kinds` into `xa-air-ipa-plist-mod` so module-data symbol escapes are respected.
+/// Collects 2..4-return multi-value inline candidates for the post-IPA-ret-SROA inlining round.
+// local
+[[nodiscard]] AlVal xa_air_opt_h_inline_mv_cands(auto fns, auto data_kinds, auto rets_map, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    const auto fn = al_head(fns);
+    const auto nr = xa_list_len(xa_air_fn_rets(fn));
+    const auto blks = xa_air_fn_blocks(fn);
+    const auto ok = al_and(
+      (nr >= int64_t{2}),
+      [&]() -> AlVal {
+        return al_and(
+          (nr <= int64_t{4}),
+          [&]() -> AlVal {
+            return al_and(
+              xa_air_opt_h_inline_callee_ok_p(fn, data_kinds),
+              [&]() -> AlVal {
+                return xa_air_opt_h_inline_tc_rets_match_p(
+                  blks,
+                  int64_t{0},
+                  al_len(blks),
+                  xa_air_fn_rets(fn),
+                  rets_map
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    return xa_air_opt_h_inline_mv_cands(
+      al_tail(fns),
+      data_kinds,
+      rets_map,
+      al_if(al_truthy(ok), [&]() { return al_put(acc, xa_air_fn_name(fn), fn); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Post-IPA-ret-SROA `-O2` pass: inlines newly created/eligible 2..4-return multi-value helpers before ABI promotion,
+/// under `keep-frames` (a ret-SROA clone calling its recursive owner must keep that frame in runtime backtraces).
+// local
+[[nodiscard]] AlVal xa_air_opt_h_inline_mv_post_fns(auto funcs, auto data_kinds) {
+  if (!al_truthy(xa_air_opt_par_any_loop_opt_p(funcs))) {
+    return funcs;
+  } else {
+    const auto dk = al_put(data_kinds, al_sym("keep-frames"), true);
+    const auto rets_map = xa_air_opt_h_inline_build_rets_map(funcs, AlMap{});
+    const auto cand_map = xa_air_opt_h_inline_mv_cands(funcs, dk, rets_map, AlMap{});
+    if (al_len(cand_map) == int64_t{0}) {
+      return funcs;
+    } else {
+      return xa_air_opt_h_inline_pass_loop(funcs, dk, rets_map, cand_map, int64_t{2});
+    }
+  }
+}
+
+/// Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, post-SROA MV inlining,
+/// and W13-B ABI promotion (x86-64 `-O2` M4b path; may clone non-tail direct calls).
 [[nodiscard]] AlVal xa_air_opt_h_inline_m4b_fns(auto funcs, auto data_kinds) {
   return xa_air_ipa_plist_mod(
     xa_air_opt_h_mv_stamp_fns_dk(
       xa_air_w13b_promote_mod(
-        xa_air_ipa_ret_sroa(
-          xa_air_opt_h_inline_leaf_loops_fns(
-            xa_air_ipa_spec_fixnum(
-              xa_air_opt_h_inline_local_fns(
-                xa_air_ipa_spec_hof(
-                  xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+        xa_air_opt_h_inline_mv_post_fns(
+          xa_air_ipa_ret_sroa(
+            xa_air_opt_h_inline_leaf_loops_fns(
+              xa_air_ipa_spec_fixnum(
+                xa_air_opt_h_inline_local_fns(
+                  xa_air_ipa_spec_hof(
+                    xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+                    data_kinds
+                  ),
                   data_kinds
-                ),
-                data_kinds
-              )
+                )
+              ),
+              data_kinds
             ),
             data_kinds
           ),
@@ -6249,9 +6438,6 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
-/// sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
-/// inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
 /// True when any function in `fns` carries the `wasm-compact` attribute.
 // local
 [[nodiscard]] AlVal xa_air_opt_h_any_compact_p(auto fns) {
@@ -6264,7 +6450,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Public AIR-H module inline entry (`--wasm-compact` skips code-bloating IPA/inline passes).
+/// Public AIR-H module inline entry (`keep-frames` preserves non-tail backtrace frames; `--wasm-compact` skips bloat).
 [[nodiscard]] AlVal xa_air_opt_h_inline_mod(auto hmod) {
   if (!(al_is_pair(hmod) && al_eq(al_head(hmod), al_sym("air-mod")))) {
     return hmod;
@@ -6279,13 +6465,16 @@ inline std::string al_string_downcase(std::string s) {
         return xa_air_ipa_plist_mod(
           xa_air_opt_h_mv_stamp_fns_dk(
             xa_air_w13b_promote_mod(
-              xa_air_ipa_ret_sroa(
-                xa_air_opt_h_inline_leaf_loops_fns(
-                  xa_air_ipa_spec_fixnum(
-                    xa_air_opt_h_inline_local_fns(
-                      xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
-                      data_kinds
-                    )
+              xa_air_opt_h_inline_mv_post_fns(
+                xa_air_ipa_ret_sroa(
+                  xa_air_opt_h_inline_leaf_loops_fns(
+                    xa_air_ipa_spec_fixnum(
+                      xa_air_opt_h_inline_local_fns(
+                        xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds),
+                        data_kinds
+                      )
+                    ),
+                    data_kinds
                   ),
                   data_kinds
                 ),

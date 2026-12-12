@@ -1271,6 +1271,8 @@ pub fn xa_gtyp_mk_nils(n: i64, acc: Vec<Val>) -> Vec<Val> {
 pub fn xa_gtyp_bi_ret_type(hn: Val, argc: Val) -> Val {
     if ((argc == 3) && (hn == "ffi-f64-dot-norm-ptr")) {
         vec!["values", vec!["f64", "f64"], true]
+    } else if ((argc == 2) && (hn == "mod")) {
+        "int"
     } else {
         xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc))
     }
