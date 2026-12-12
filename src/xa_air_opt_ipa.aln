@@ -2417,7 +2417,7 @@
         (if (fx= (car ins) 0) (put defs (nth 1 ins) t) defs)))))
 
 ;; True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
-(def- xa-be-x64-r11-ext-clobber-p (tgt defs)
+(def xa-be-x64-r11-ext-clobber-p (tgt defs)
   (and (stringp tgt)
        (not (has defs tgt))
        (not (equal tgt "rt_tail_guard"))
@@ -2703,7 +2703,7 @@
          (xa-be-x64-tc-ovf-find-slots (cdr xs) ref-lbls wr-cnt bad-slot (map) slot-m))))))
 
 ;; Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
-(def- xa-be-x64-tc-ovf-rewrite (xs slot-m defs acc)
+(def- xa-be-x64-tc-ovf-rewrite (xs slot-m lbl-m defs acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs))
@@ -2714,14 +2714,14 @@
               (pairp r1)
               (let ((n1 (car r1)))
                 (and (fx= (car n1) 3) (fx= (nth 1 n1) 5) (fx= (nth 3 n1) 11) (has slot-m (nth 2 n1))))
-              (xa-be-x64-r11-dead-at-p (cdr r1) defs))
-         (xa-be-x64-tc-ovf-rewrite (cdr r1) slot-m defs acc))
+              (or (xa-be-x64-r11-dead-at-p (cdr r1) defs) (xa-be-x64-r11-dead-cfg-p (cdr r1) lbl-m defs)))
+         (xa-be-x64-tc-ovf-rewrite (cdr r1) slot-m lbl-m defs acc))
         ((and (fx= op 3) (fx= (nth 1 ins) 5) (has slot-m (nth 2 ins)))
-         (xa-be-x64-tc-ovf-rewrite r1 slot-m defs acc))
+         (xa-be-x64-tc-ovf-rewrite r1 slot-m lbl-m defs acc))
         ((and (fx= op 2) (fx= (nth 2 ins) 5) (has slot-m (nth 3 ins)))
-         (xa-be-x64-tc-ovf-rewrite r1 slot-m defs (cons (list 70 (nth 1 ins) (get slot-m (nth 3 ins))) acc)))
+         (xa-be-x64-tc-ovf-rewrite r1 slot-m lbl-m defs (cons (list 70 (nth 1 ins) (get slot-m (nth 3 ins))) acc)))
         (t
-         (xa-be-x64-tc-ovf-rewrite r1 slot-m defs (cons ins acc)))))))
+         (xa-be-x64-tc-ovf-rewrite r1 slot-m lbl-m defs (cons ins acc)))))))
 
 ;; Eliminate eager `tc[512..] -> [rbp-k]` prologue/entry copies in acyclic call-free uncounted functions via direct `tc_load` (op 70).
 (def xa-be-x64-tc-ovf-leaf-fwd (ir)
@@ -2737,7 +2737,7 @@
             (let ((slot-m (xa-be-x64-tc-ovf-find-slots ir (nth 1 sc) (nth 2 sc) (nth 3 sc) (map) (map))))
               (if (fx= (map-len slot-m) 0)
                 ir
-                (xa-be-x64-tc-ovf-rewrite ir slot-m defs nil)))))))))
+                (xa-be-x64-tc-ovf-rewrite ir slot-m (xa-be-x64-tc-ovf-lbl-tails ir) defs nil)))))))))
 
 ;;; ---- Whole-Program IPA Known-Fixnum Specialization (`xa-air-ipa-spec-fixnum`) ----
 
