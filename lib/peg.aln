@@ -530,47 +530,46 @@
                 (strbuf-push-str! (esc-push! txt 0 0 tn (strbuf-push-str! sb1 " \"")) "\")")))
             (fmt-kids-rec! ch 0 nch (fx+ d 1) sb1))))))
 
-  ;; Iterative O(1)-stack fallback formatter using (ch . next-idx) frames for trees > 64 deep or > 64 MiB.
-  (def- fmt-enter-wl! ((nd PegNode) (frames (list (pair (vec PegNode) i64))) (sb !strbuf)) -> str
-    (let* ((rnm (syn/pegnode-rule nd))
-           (lbl (if (fx= (len rnm) 0) "_" rnm))
-           (room (fx- (fmt-ast-room) (strbuf-len sb))))
-      (if (fx> (fx+ (len lbl) 48) room)
-        (fmt-ast-trunc sb)
-        (let* (((sb1 !strbuf) (push-node-head! sb lbl (syn/pegnode-start nd) (syn/pegnode-end nd)))
-               (ch (syn/pegnode-children nd)))
-          (if (fx= (vec-len ch) 0)
-            (let* ((txt (syn/pegnode-text nd))
-                   (tn (len txt))
-                   (room1 (fx- (fmt-ast-room) (strbuf-len sb1))))
-              (if (and (fx> (fx+ (fx* 2 tn) 4) room1) (fx> (fx+ (esc-len txt 0 tn 2) 2) room1))
-                (fmt-ast-trunc sb1)
-                (fmt-walk-wl! frames (strbuf-push-str! (esc-push! txt 0 0 tn (strbuf-push-str! sb1 " \"")) "\")"))))
-            (fmt-walk-wl! (cons (cons ch 0) frames) sb1))))))
+  ;; Single-function iterative O(1)-stack fallback formatter using (ch . next-idx) frames for trees > 64 deep or > 64 MiB.
+  (def- fmt-walk-wl! ((cur (? PegNode)) (frames (list (pair (vec PegNode) i64))) (sb !strbuf)) -> str
+    (cond
+      ((not (null cur))
+       (let* ((rnm (syn/pegnode-rule cur))
+              (lbl (if (fx= (len rnm) 0) "_" rnm))
+              (room (fx- (fmt-ast-room) (strbuf-len sb))))
+         (if (fx> (fx+ (len lbl) 48) room)
+           (fmt-ast-trunc sb)
+           (let* (((sb1 !strbuf) (push-node-head! sb lbl (syn/pegnode-start cur) (syn/pegnode-end cur)))
+                  (ch (syn/pegnode-children cur)))
+             (if (fx= (vec-len ch) 0)
+               (let* ((txt (syn/pegnode-text cur))
+                      (tn (len txt))
+                      (room1 (fx- (fmt-ast-room) (strbuf-len sb1))))
+                 (if (and (fx> (fx+ (fx* 2 tn) 4) room1) (fx> (fx+ (esc-len txt 0 tn 2) 2) room1))
+                   (fmt-ast-trunc sb1)
+                   (fmt-walk-wl! nil frames (strbuf-push-str! (esc-push! txt 0 0 tn (strbuf-push-str! sb1 " \"")) "\")"))))
+               (fmt-walk-wl! nil (cons (cons ch 0) frames) sb1))))))
+      ((null frames) (strbuf-to-str sb))
+      (t
+       (let* ((fr (car frames))
+              (ch (car fr))
+              (idx (cdr fr)))
+         (cond
+           ((fx>= idx (vec-len ch))
+            (if (fx< (fx- (fmt-ast-room) (strbuf-len sb)) 1)
+              (fmt-ast-trunc sb)
+              (fmt-walk-wl! nil (cdr frames) (strbuf-push-byte! sb 41))))
+           ((fx< (fx- (fmt-ast-room) (strbuf-len sb)) 1) (fmt-ast-trunc sb))
+           (t
+            (fmt-walk-wl! (vec-ref ch idx) (cons (cons ch (fx+ idx 1)) (cdr frames)) (strbuf-push-byte! sb 32))))))))
 
-  ;; Walks explicit (children . next-idx) frames for O(1)-stack fallback formatting.
-  (def- fmt-walk-wl! ((frames (list (pair (vec PegNode) i64))) (sb !strbuf)) -> str
-    (if (null frames)
-      (strbuf-to-str sb)
-      (let* ((fr (car frames))
-             (ch (car fr))
-             (idx (cdr fr)))
-        (cond
-          ((fx>= idx (vec-len ch))
-           (if (fx< (fx- (fmt-ast-room) (strbuf-len sb)) 1)
-             (fmt-ast-trunc sb)
-             (fmt-walk-wl! (cdr frames) (strbuf-push-byte! sb 41))))
-          ((fx< (fx- (fmt-ast-room) (strbuf-len sb)) 1) (fmt-ast-trunc sb))
-          (t
-           (fmt-enter-wl! (vec-ref ch idx) (cons (cons ch (fx+ idx 1)) (cdr frames)) (strbuf-push-byte! sb 32)))))))
-
-  ;; Formats a PegNode tree as a compact canonical S-expression string (O(1) native stack, single !strbuf).
+  ;; Formats a PegNode tree as a compact canonical S-expression string (O(1) native/Wasm32 stack, single !strbuf).
   ;; A rendering that would pass 67,108,861 bytes is cut before that point and ends in "...".
   (def peg-format-ast ((nd PegNode)) -> str
     (let (((sb !strbuf) (fmt-node-rec! nd 0 (strbuf-new 256))))
       (if (fx> (strbuf-len sb) 0)
         (strbuf-to-str sb)
-        (fmt-enter-wl! nd nil (strbuf-new 256)))))
+        (fmt-walk-wl! nd nil (strbuf-new 256)))))
 
   ;; Mixes a 60-bit FNV-1a-style hash step cleanly within fixnum range.
   (def- fnv-step ((h i64) (v i64)) -> i64

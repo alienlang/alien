@@ -724,8 +724,29 @@
                        ((r/Err e) (fx> (peg/pegerror-line e) 1))
                        (_ nil))))
                   (_ nil))))
-         (ok-diff (diff-lr-loop 0 2000 20261206)))
-    (and ok-h1a ok-h1b ok-h1c ok-h4 ok-m1 ok-m2 ok-m3 ok-low ok-diff)))
+         (ok-diff (diff-lr-loop 0 2000 20261206))
+         ;; Wasm32 --wasm-no-tail-call O(1)-stack regressions: OP_LIT chain, find-all scan/commit, and deep peg-format-ast worklist.
+         (ok-wasm-o1
+           (and
+             (match (peg/peg-compile "S <- 'ab'+")
+               ((r/Ok g) (peg/peg-match? g (rep-str "ab" 5000)))
+               (_ nil))
+             (match (peg/peg-compile "W <- 'xy'")
+               ((r/Ok g)
+                (match (peg/peg-find-all g (cat (rep-str "z" 5000) (rep-str "xy" 2000)))
+                  ((r/Ok ms) (fx= (len ms) 2000))
+                  (_ nil)))
+               (_ nil))
+             (match (peg/peg-compile "P <- '(' P ')' / 'x'")
+               ((r/Ok g)
+                (let ((deep-in (cat (rep-str "(" 2000) "x" (rep-str ")" 2000))))
+                  (match (peg/peg-parse g deep-in)
+                    ((r/Ok ast)
+                     (let ((s (peg/peg-format-ast ast)))
+                       (and (fx> (len s) 20000) (string-eq-at s 0 "(P 0..4001"))))
+                    (_ nil))))
+               (_ nil)))))
+    (and ok-h1a ok-h1b ok-h1c ok-h4 ok-m1 ok-m2 ok-m3 ok-low ok-diff ok-wasm-o1)))
 
 ;; Main entrypoint verifying every suite and pinning a deterministic golden digest across all modes & targets.
 (def main () -> str

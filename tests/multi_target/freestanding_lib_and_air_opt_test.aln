@@ -454,6 +454,45 @@
       (progn (print "[PASS] AWFY opt soundness: vb-across-GC, s32x INT32_MIN, rngbr-fwd, mutual-splice, INT32_MAX trap, -1->0, readloop-ret (-O1==-O2)") 0)
       (progn (print-err (cat "[FAIL] AWFY opt soundness mismatch: r1=" (str (at r1 0)) " r2=" (str (at r2 0)) " o1=" (at x1 1) " o2=" (at x2 1) " err2=" (at x2 2))) 1))))
 
+;; Regression tests for R1-B/R1-E/R1-C/dedup leading `h.refine` prefix preservation and
+;; `xa-air-uiv-apply` non-empty preheader instruction order (under `-O1`, `-O2 --verify-ir`, and Wasm32 `-O2`).
+(def run-r1-uiv-refine-tests ((work str)) -> i64 (!io !fs !exec)
+  (let* ((f-aln (cat work "/r1_uiv_ref.aln"))
+         (f-o1  (cat work "/r1_uiv_ref_o1"))
+         (f-o2  (cat work "/r1_uiv_ref_o2"))
+         (f-w32 (cat work "/r1_uiv_ref.wasm"))
+         (src (cat
+                "(def- uiv-pre-loop ((d i64) (i i64) (acc f64)) -> f64\n"
+                "  (if (fx>= i 16)\n"
+                "    acc\n"
+                "    (let* ((scale (f64 (fxshl d 1)))\n"
+                "           (w (fx- 65536 (fxshl 2 i)))\n"
+                "           (term (f64/ (f64 w) scale)))\n"
+                "      (uiv-pre-loop d (fx+ i 1) (f64+ acc term)))))\n"
+                "(def- sink-into-refine ((xs (vec i64)) (flag bool) (k i64)) -> i64\n"
+                "  (let ((off (fx+ (fxshl k 1) 1)))\n"
+                "    (if flag\n"
+                "      (if (fx< off (vec-len xs)) (fx+ (vec-ref xs off) off) -1)\n"
+                "      (fx+ k 100))))\n"
+                "(let* ((a (uiv-pre-loop 5 0 0.0))\n"
+                "       (b (sink-into-refine (vec 10 20 30 40 50 60) t 2))\n"
+                "       (c (sink-into-refine (vec 10 20 30 40 50 60) nil 2)))\n"
+                "  (print (cat (str (int (f64* a 10.0))) \",\" (str b) \",\" (str c))))\n"))
+         (_ (write-file f-aln src))
+         (r1 (sh/exec-cmd (list "build/alien" "-O1" "--file" f-aln "--out-elf" f-o1) ""))
+         (r2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-aln "--out-elf" f-o2) ""))
+         (rw (sh/exec-cmd (list "build/alien" "-O2" "--target" "wasm32-wasi" "--wasm-no-tail-call" "--file" f-aln "--out-obj" f-w32) ""))
+         (x1 (if (fx= (at r1 0) 0) (sh/exec-cmd (list f-o1) "") r1))
+         (x2 (if (fx= (at r2 0) 0) (sh/exec-cmd (list f-o2) "") r2))
+         (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rw 0) 0)
+                  (fx= (at x1 0) 0) (fx= (at x2 0) 0)
+                  (equal (at x1 1) (at x2 1))
+                  (equal (s/trim (at x2 1)) "917505,65,102"))))
+    (if ok
+      (progn (print "[PASS] R1 h.refine prefix & UIV preheader order (-O1 == -O2 --verify-ir == wasm32 -O2)") 0)
+      (progn (print-err (cat "[FAIL] R1/UIV mismatch: r1=" (str (at r1 0)) " r2=" (str (at r2 0)) " rw=" (str (at rw 0))
+                             " o1=" (at x1 1) " o2=" (at x2 1) " e2=" (at r2 2) " ew=" (at rw 2))) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -469,7 +508,8 @@
          (rn (run-negative-tests work))
          (rc4 (run-c4-soundness-tests work))
          (raw (run-awfy-opt-soundness-tests work))
+         (rru (run-r1-uiv-refine-tests work))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) raw)))) 0)
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ raw rru))))) 0)
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))
