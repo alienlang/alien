@@ -66,7 +66,7 @@ func xaAirOptStCountCalleeInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ callee: A
             i + 1,
             n,
             callee,
-            ((xaAirOptStIsCalleeInsP(insts[i], callee)) != nil ? acc + 1 : acc)
+            (xaAirOptStIsCalleeInsP(insts[i], callee) != nil ? acc + 1 : acc)
         )
     }
 }
@@ -80,7 +80,7 @@ func xaAirOptStCountCalleeBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ callee: 
         let insts = xaAirBlkInsts(blk)
         let term = xaAirBlkTerm(blk)
         let ic = xaAirOptStCountCalleeInsts(insts, 0, Int64(insts.count), callee, acc)
-        let tc = ((xaAirOptStIsCalleeTermP(term, callee)) != nil ? ic + 1 : ic)
+        let tc = (xaAirOptStIsCalleeTermP(term, callee) != nil ? ic + 1 : ic)
         return xaAirOptStCountCalleeBlks(blocks, b + 1, nb, callee, tc)
     }
 }
@@ -194,7 +194,7 @@ func xaAirOptStHasConstBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ val: Any?) 
         return nil
     } else {
         let insts = xaAirBlkInsts(blocks[b])
-        if (xaAirOptStHasConstInsts(insts, 0, Int64(insts.count), val)) != nil {
+        if xaAirOptStHasConstInsts(insts, 0, Int64(insts.count), val) != nil {
             return true
         } else {
             return xaAirOptStHasConstBlks(blocks, b + 1, nb, val)
@@ -326,7 +326,7 @@ func xaAirOptStJtDom(_ fn: Any?, _ bn: Any?, _ on: Any?, _ sn: Any?, _ un: Any?,
     let pm = xaAirOptGvnPredsOpt(rr.0, blocks, blkidx, [:], true)
     let idom = xaAirOptJtIdom(rr.0, pm, rr.1, [:], 6)
     return ((idom != nil &&
-        (xaAirOptJtDomOkP(blkidx[bn], blkidx[on], blkidx[sn], [blkidx[un]], (idom, pm))) != nil), fuel)
+        xaAirOptJtDomOkP(blkidx[bn], blkidx[on], blkidx[sn], [blkidx[un]], (idom, pm)) != nil), fuel)
 }
 
 /// Self-test: a join fed by a 600-deep test chain threads its decided nil edge (the unused entry test only makes the
@@ -343,7 +343,7 @@ func xaAirOptStJtWideJoinP() -> Any? {
     return (pairp(dr) &&
         dr.0 == true &&
         dr.1 == 100 &&
-        (xaAirOptStFalseEdgeBypassedP(fn, "t" + String(n - 1), "t" + String(n), "none")) != nil)
+        xaAirOptStFalseEdgeBypassedP(fn, "t" + String(n - 1), "t" + String(n), "none") != nil)
 }
 
 /// Self-test: a decided edge is not threaded past a join whose parameter is used where the other successor's path
@@ -367,7 +367,7 @@ func xaAirOptStJtMergeUseP() -> Any? {
         m1 != nil &&
         d1 != nil &&
         xaAirOptStJumpTarget(m1, "notp") == "join" &&
-        (xaAirOptStFalseEdgeBypassedP(d1, "entry", "notp", "empty")) != nil)
+        xaAirOptStFalseEdgeBypassedP(d1, "entry", "notp", "empty") != nil)
 }
 
 /// Self-test: after jump threading leaves a join with one predecessor, the second fact round folds the type tests on
@@ -433,12 +433,12 @@ func xaAirOptStCascadeSrc(_ n: Int64) -> Any? {
 /// type test folds and its dead arm goes) fold every type test, for the two-stage reproducer and a 24-stage chain, so
 /// AIR-L verifies instead of rejecting a header load on a statically known pair.
 func xaAirOptStRefoldCascadeP() -> Any? {
-    return ((xaAirOptStSrcFoldsP(
+    return (xaAirOptStSrcFoldsP(
             "opt_refold2",
             "(def worker (x y z) (let ((v1 (if x nil (cons x x)))) (if (null v1) 0" + " (let ((v2 (if (i64-vecp v1) y (cons v1 z)))) (if (i64-vecp v2) 1 (if (pairp v2) (car v2) 3))))))" + " (worker nil 1 2)",
             "worker"
-        )) != nil &&
-        (xaAirOptStSrcFoldsP("opt_refold24", xaAirOptStCascadeSrc(24), "casc")) != nil)
+        ) != nil &&
+        xaAirOptStSrcFoldsP("opt_refold24", xaAirOptStCascadeSrc(24), "casc") != nil)
 }
 
 /// Self-test: one fact pass folds a type test that only a dead edge kept open. Entry's test on the pair `p` folds
@@ -586,7 +586,7 @@ func xaAirOptStShortcutsP(_ ops: Any?) -> Any? {
         let pure = xaAirOptDcePureFastP(op)
         return (info != nil &&
             xaAirOptGvnNonbarrierFastP(op) != nil &&
-            !((xaAirOptGvnBarrierP(op, ["test-metadata"])) != nil) &&
+            !(xaAirOptGvnBarrierP(op, ["test-metadata"]) != nil) &&
             (!(pure != nil) ||
                 (nth(4, info) == 0 && nth(5, info) == 0 && !(xaAirOptProtectedOpP(op) != nil))) &&
             xaAirOptStShortcutsP(ops.1) != nil)
@@ -712,7 +712,7 @@ func xaAirOptStFdChainP() -> Any? {
                 Int64(xaAirFnBlocks(f).count) == 4 &&
                 j != nil &&
                 xaAirBlkParams(xaAirFnBlocks(f)[j]) == [["a", "i64", nil], ["b", "i64", nil], ["r", "i64", nil]] &&
-                ((xaAirVerifyMod(xaAirMkMod("fd_chain", nil, [f], nil))).0) != nil)
+                (xaAirVerifyMod(xaAirMkMod("fd_chain", nil, [f], nil))).0 != nil)
         }()) != nil)
 }
 
@@ -791,20 +791,20 @@ private func xaAirOptStHChecks(_ hver: Any?, _ fnHf: Any?, _ fxInst: Any?, _ con
         xaAirOptStCheck((fnHf != nil && xaAirOptStCountOp(fnHf, "h.check") == 0), "h-check-elided"),
         xaAirOptStCheck((fnHf != nil && Int64(xaAirFnBlocks(fnHf).count) == 3), "h-dead-blk-pruned"),
         xaAirOptStCheck(
-            (fxInst != nil && (xaAirVHasFactP(xaAirInstFacts(fxInst), "fix")) != nil),
+            (fxInst != nil && xaAirVHasFactP(xaAirInstFacts(fxInst), "fix") != nil),
             "h-fact-fix"
         ),
         xaAirOptStCheck(
-            (consInst != nil && (xaAirOptListHasEqP(xaAirInstFacts(consInst), ["kind", "pair"])) != nil),
+            (consInst != nil && xaAirOptListHasEqP(xaAirInstFacts(consInst), ["kind", "pair"]) != nil),
             "h-fact-pair"
         ),
         xaAirOptStCheck(
-            (vecInst != nil && (xaAirOptListHasEqP(xaAirInstFacts(vecInst), ["kind", "vec"])) != nil),
+            (vecInst != nil && xaAirOptListHasEqP(xaAirInstFacts(vecInst), ["kind", "vec"]) != nil),
             "h-fact-vec"
         ),
         xaAirOptStCheck((fnHn != nil && xaAirOptStCountOp(fnHn, "h.check") == 1), "h-no-hoist-refine"),
         xaAirOptStCheck(
-            (fnHc != nil && (xaAirOptStHasConstIP(fnHc, -1152921504606846976)) != nil),
+            (fnHc != nil && xaAirOptStHasConstIP(fnHc, -1152921504606846976) != nil),
             "h-fx-wrap-fold"
         ),
         xaAirOptStCheck((fnHc != nil && xaAirOptStCountOp(fnHc, "h.add") == 1), "h-bigint-kept"),
@@ -818,16 +818,16 @@ private func xaAirOptStHChecks(_ hver: Any?, _ fnHf: Any?, _ fxInst: Any?, _ con
             (fnVs != nil &&
                 xaAirOptStCountOp(fnVs, "h.is") == 1 &&
                 (xaAirOptHFactsDisjointP([["kind", "vec"]], "raw-f64-struct")) == nil &&
-                (xaAirOptHFactsSatisfyP([["kind", "raw-f64-struct"]], "vec")) != nil &&
-                (xaAirOptHFactsSatisfyP(refinedFlist, "raw-f64-struct")) != nil &&
-                (xaAirOptHFactsDisjointP(refinedFlist, "raw-i64-struct")) != nil),
+                xaAirOptHFactsSatisfyP([["kind", "raw-f64-struct"]], "vec") != nil &&
+                xaAirOptHFactsSatisfyP(refinedFlist, "raw-f64-struct") != nil &&
+                xaAirOptHFactsDisjointP(refinedFlist, "raw-i64-struct") != nil),
             "h-vec-subkind-sym"
         ),
         xaAirOptStCheck(
             (fnEq != nil &&
                 eqInsts != nil &&
                 xaAirOptStCountOp(fnEq, "h.eq") == 2 &&
-                (xaAirOptStAllHeqTrueP(eqInsts, 0, Int64(eqInsts.count))) != nil),
+                xaAirOptStAllHeqTrueP(eqInsts, 0, Int64(eqInsts.count)) != nil),
             "h-eq-t-sym-fold"
         )
     ]
@@ -1012,7 +1012,7 @@ private func xaAirOptStEdgeChecks(_ fnGvh: Any?, _ fnGvf: Any?, _ fnGvg: Any?, _
             "l-gvn-immutable-load"
         ),
         xaAirOptStCheck(
-            ((xaAirOptStFalseEdgeBypassedP(fnJtj, "entry", "notp", "empty")) != nil &&
+            (xaAirOptStFalseEdgeBypassedP(fnJtj, "entry", "notp", "empty") != nil &&
                 xaAirOptStCountOp(fnJtj, "h.null?") == 1),
             "h-jt-decided-nil-edge"
         ),
@@ -1064,7 +1064,7 @@ private func xaAirOptStCfgChecks(_ fnZb: Any?, _ fnInvp: Any?, _ fnMch: Any?, _ 
         xaAirOptStCheck((fnMch != nil && Int64(xaAirFnBlocks(fnMch).count) == 1), "l-merge-chain-1blk"),
         xaAirOptStCheck((fnMcs != nil && xaAirFnBlkidx(fnMcs)["cold_dst"] != nil), "l-merge-cold-kept"),
         xaAirOptStCheck(
-            (lenofLd != nil && (xaAirOptListHasEqP(xaAirInstFacts(lenofLd), ["len-of", "x"])) != nil),
+            (lenofLd != nil && xaAirOptListHasEqP(xaAirInstFacts(lenofLd), ["len-of", "x"]) != nil),
             "l-sc-lenof-renamed"
         ),
         xaAirOptStCheck(xaAirOptStLongChainP(), "l-sc-chain68"),
@@ -1120,14 +1120,14 @@ private func xaAirOptStFfiTag0P() -> Any? {
 
 /// Run the same guard diamond with or without an intervening effect on one arm.
 private func xaAirOptStFfiSandboxP(_ cmp: Any?, _ arm: Any?, _ loads: Any?) -> Any? {
-    let p = xaAirParseStr("(air-module sb_guard " + (((stringEqAt(arm, 0, "(l.tc.store")) != nil ? "(attrs privileged) " : "")) + "(func f ((x i64) (flag b1) (ptr0 ptr)) -> (i64) " + "(attrs (effects read write alloc move hp trap div sync)) (block entry ((x i64) (flag b1) (ptr0 ptr)) " + "(= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (s b1) (l.eq sb (i 2))) (br s cold fast)) " + "(block fast () (= (p b1) (" + cmp + " x (i 0))) (br p split cold)) " + "(block split () (br flag dirty clean)) (block dirty () " + arm + " (jump join)) " + "(block clean () (jump join)) (block join () " + "(= (p2 b1) (" + cmp + " x (i 0))) (br p2 check cold)) " + "(block check () (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) " + "(= (s2 b1) (l.eq sb2 (i 2))) (br s2 cold done)) " + "(block cold () (ret (i 0))) (block done () (ret (i 1)))))")
+    let p = xaAirParseStr("(air-module sb_guard " + (stringEqAt(arm, 0, "(l.tc.store") != nil ? "(attrs privileged) " : "") + "(func f ((x i64) (flag b1) (ptr0 ptr)) -> (i64) " + "(attrs (effects read write alloc move hp trap div sync)) (block entry ((x i64) (flag b1) (ptr0 ptr)) " + "(= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (s b1) (l.eq sb (i 2))) (br s cold fast)) " + "(block fast () (= (p b1) (" + cmp + " x (i 0))) (br p split cold)) " + "(block split () (br flag dirty clean)) (block dirty () " + arm + " (jump join)) " + "(block clean () (jump join)) (block join () " + "(= (p2 b1) (" + cmp + " x (i 0))) (br p2 check cold)) " + "(block check () (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) " + "(= (s2 b1) (l.eq sb2 (i 2))) (br s2 cold done)) " + "(block cold () (ret (i 0))) (block done () (ret (i 1)))))")
     let r = (xaAirErrP(p) != nil ? p : xaAirOptLMod(p.1))
     let fn = (xaAirErrP(r) != nil ? nil : xaAirOptStFindFn(r.1, "f"))
     return (fn != nil &&
         xaAirOptStCountOp(fn, "l.tc.load") == loads &&
         xaAirOptStCountOp(fn, "l.eq") == loads &&
         (loads == 2 || xaAirOptStCountOp(fn, cmp) == 1) &&
-        ((xaAirVerifyModOpts(r.1, true)).0) != nil)
+        (xaAirVerifyModOpts(r.1, true)).0 != nil)
 }
 
 /// A catch handler and a loop header reached after a call both need a fresh sandbox read.
@@ -1144,7 +1144,7 @@ private func xaAirOptStFfiSandboxAbnormalP() -> Any? {
 
 /// Only the canonical one-slot access can share the sandbox key, never an explicit base or another slot/type.
 private func xaAirOptStFfiSandboxKeyP() -> Any? {
-    return ((xaAirOptGvnSandboxKey([["imm-type", "i64"], ["imm-sym", "sandbox"]], nil)) != nil &&
+    return (xaAirOptGvnSandboxKey([["imm-type", "i64"], ["imm-sym", "sandbox"]], nil) != nil &&
         (xaAirOptGvnSandboxKey([["imm-type", "i64"], ["imm-sym", "sandbox"], ["var", "p"]], nil)) == nil &&
         (xaAirOptGvnSandboxKey([["imm-type", "i32"], ["imm-sym", "sandbox"]], nil)) == nil &&
         (xaAirOptGvnSandboxKey([["imm-type", "i64"], ["imm-sym", "fuel"]], nil)) == nil)
@@ -1152,7 +1152,7 @@ private func xaAirOptStFfiSandboxKeyP() -> Any? {
 
 /// Check full result binding for valid calls and defensive rejection of malformed guard/arity shapes.
 private func xaAirOptStMvInlineP(_ rets: Any?, _ dests: Any?, _ `guard`: Any?, _ calls: Any?) -> Any? {
-    let p = xaAirParseStr("(air-module mv_inline (func callee ((c b1) (a val) (b val) (v val)) -> (" + rets + ") " + "(block entry ((c b1) (a val) (b val) (v val)) (br c lhs rhs)) " + "(block lhs () (ret a b" + ((rets == "val val" ? "" : " v")) + ")) " + "(block rhs () (ret b a" + ((rets == "val val" ? "" : " a")) + "))) " + "(func caller ((c b1) (a val) (b val) (v val)) -> (val val) " + "(attrs (effects read write alloc move hp trap div sync)) (block entry ((c b1) (a val) (b val) (v val)) " + "(= (" + dests + ") (call (sym callee) c a b v) " + `guard` + ") (ret r s))))")
+    let p = xaAirParseStr("(air-module mv_inline (func callee ((c b1) (a val) (b val) (v val)) -> (" + rets + ") " + "(block entry ((c b1) (a val) (b val) (v val)) (br c lhs rhs)) " + "(block lhs () (ret a b" + (rets == "val val" ? "" : " v") + ")) " + "(block rhs () (ret b a" + (rets == "val val" ? "" : " a") + "))) " + "(func caller ((c b1) (a val) (b val) (v val)) -> (val val) " + "(attrs (effects read write alloc move hp trap div sync)) (block entry ((c b1) (a val) (b val) (v val)) " + "(= (" + dests + ") (call (sym callee) c a b v) " + `guard` + ") (ret r s))))")
     let r = (xaAirErrP(p) != nil ? p : xaAirOptHMod(p.1))
     let fn = (xaAirErrP(r) != nil ? nil : xaAirOptStFindFn(r.1, "caller"))
     return (fn != nil &&
@@ -1212,7 +1212,7 @@ private func xaAirOptStW8aFnFixMapP() -> Any? {
         mixBs != nil &&
         fixBs == [true, true] &&
         mixBs == [true, nil] &&
-        (f0Bs == nil || !((nth(1, f0Bs)) != nil)))
+        (f0Bs == nil || !(nth(1, f0Bs) != nil)))
 }
 
 /// W8A regression: `xa-air-opt-l-sbpos-init-fix-v-params` seeds entry fix-v from (facts fix) params.
@@ -1273,7 +1273,7 @@ private func xaAirOptStW8aSbposParamFoldP() -> Any? {
     let p = xaAirParseStr(src)
     let r = (xaAirErrP(p) != nil ? p : xaAirOptLMod(p.1))
     let fn = (xaAirErrP(r) != nil ? nil : xaAirOptStFindFn(r.1, "f"))
-    return (fn != nil && xaAirOptStCountOp(fn, "l.gt") == 0 && ((xaAirVerifyModOpts(r.1, true)).0) != nil)
+    return (fn != nil && xaAirOptStCountOp(fn, "l.gt") == 0 && (xaAirVerifyModOpts(r.1, true)).0 != nil)
 }
 
 /// W9A: `l.store` + gated `call.rt` preserves both `sb-not2` and `nz`, folding second guards.
@@ -1313,7 +1313,7 @@ private func xaAirOptStW9aFixTagFoldP() -> Any? {
         gn != nil &&
         xaAirOptStCountOp(fn, "l.and") == 0 &&
         xaAirOptStCountOp(gn, "l.and") == 0 &&
-        ((xaAirVerifyModOpts(r.1, true)).0) != nil)
+        (xaAirVerifyModOpts(r.1, true)).0 != nil)
 }
 
 /// W9A: `(l.ne (l.and (l.val.bits v) 7) 0)` folds to false when v is known fix.
@@ -1322,7 +1322,7 @@ private func xaAirOptStW9aNfixTagFoldP() -> Any? {
     let p = xaAirParseStr(src)
     let r = (xaAirErrP(p) != nil ? p : xaAirOptLMod(p.1))
     let fn = (xaAirErrP(r) != nil ? nil : xaAirOptStFindFn(r.1, "f"))
-    return (fn != nil && xaAirOptStCountOp(fn, "l.ne") == 0 && ((xaAirVerifyModOpts(r.1, true)).0) != nil)
+    return (fn != nil && xaAirOptStCountOp(fn, "l.ne") == 0 && (xaAirVerifyModOpts(r.1, true)).0 != nil)
 }
 
 /// W9A negative: an unknown `val` param does NOT fold fixnum tag checks.
@@ -1331,7 +1331,7 @@ private func xaAirOptStW9aUnknownNoFoldP() -> Any? {
     let p = xaAirParseStr(src)
     let r = (xaAirErrP(p) != nil ? p : xaAirOptLMod(p.1))
     let fn = (xaAirErrP(r) != nil ? nil : xaAirOptStFindFn(r.1, "f"))
-    return (fn != nil && xaAirOptStCountOp(fn, "l.eq") == 1 && ((xaAirVerifyModOpts(r.1, true)).0) != nil)
+    return (fn != nil && xaAirOptStCountOp(fn, "l.eq") == 1 && (xaAirVerifyModOpts(r.1, true)).0 != nil)
 }
 
 /// W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
@@ -1344,7 +1344,7 @@ private func xaAirOptStW10bJoinDiamondP() -> Any? {
     return (fn != nil &&
         xaAirOptStCountOp(fn, "l.eq") == 0 &&
         Int64(xaAirFnBlocks(fn).count) == 1 &&
-        ((xaAirVerifyModOpts(r.1, true)).0) != nil)
+        (xaAirVerifyModOpts(r.1, true)).0 != nil)
 }
 
 /// W10B positive: loop header whose preheader passes a fixnum and whose backedges pass self-param or l.fix.word
@@ -1354,7 +1354,7 @@ private func xaAirOptStW10bJoinLoopP() -> Any? {
     let p = xaAirParseStr(src)
     let r = (xaAirErrP(p) != nil ? p : xaAirOptLMod(p.1))
     let fn = (xaAirErrP(r) != nil ? nil : xaAirOptStFindFn(r.1, "f"))
-    return (fn != nil && xaAirOptStCountOp(fn, "l.and") == 0 && ((xaAirVerifyModOpts(r.1, true)).0) != nil)
+    return (fn != nil && xaAirOptStCountOp(fn, "l.and") == 0 && (xaAirVerifyModOpts(r.1, true)).0 != nil)
 }
 
 /// W10B negative: a loop header with a fixnum preheader but an unproven backedge MUST keep its fixnum tag check
@@ -1364,7 +1364,7 @@ private func xaAirOptStW10bBadBackedgeP() -> Any? {
     let p = xaAirParseStr(src)
     let r = (xaAirErrP(p) != nil ? p : xaAirOptLMod(p.1))
     let fn = (xaAirErrP(r) != nil ? nil : xaAirOptStFindFn(r.1, "f"))
-    return (fn != nil && xaAirOptStCountOp(fn, "l.eq") == 1 && ((xaAirVerifyModOpts(r.1, true)).0) != nil)
+    return (fn != nil && xaAirOptStCountOp(fn, "l.eq") == 1 && (xaAirVerifyModOpts(r.1, true)).0 != nil)
 }
 
 /// W10B negative: a loop header with swapped params (p1, p0) from (fix, unknown) MUST keep its fixnum tag check.
@@ -1373,7 +1373,7 @@ private func xaAirOptStW10bSwapParamsP() -> Any? {
     let p = xaAirParseStr(src)
     let r = (xaAirErrP(p) != nil ? p : xaAirOptLMod(p.1))
     let fn = (xaAirErrP(r) != nil ? nil : xaAirOptStFindFn(r.1, "f"))
-    return (fn != nil && xaAirOptStCountOp(fn, "l.eq") == 1 && ((xaAirVerifyModOpts(r.1, true)).0) != nil)
+    return (fn != nil && xaAirOptStCountOp(fn, "l.eq") == 1 && (xaAirVerifyModOpts(r.1, true)).0 != nil)
 }
 
 /// Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
@@ -1692,7 +1692,7 @@ func xaAirOptStW8FdGatesP() -> Any? {
     return (pv.0 != nil &&
         !(xaAirErrP(lo) != nil) &&
         lv.0 != nil &&
-        (xaAirOptStW8FdJoinsKeptP(lo.1, names)) != nil)
+        xaAirOptStW8FdJoinsKeptP(lo.1, names) != nil)
 }
 
 /// Confirms each named function still owns its unfused `j1` join block after the AIR-L pipeline ran.
@@ -1721,7 +1721,7 @@ func xaAirOptStCollectFails(_ xs: Any?, _ acc: Any?) -> Any? {
 /// rp8c3 loop-pass fixture: a tagged-IV vector loop with a safepoint (`rt_b_cons`) whose limit `n` is `(fix)` when
 /// `nfix` holds and an unproven `val` (possibly a heap pointer) otherwise.
 func xaAirOptStLpGcbSrc(_ fname: Any?, _ nfix: Any?) -> Any? {
-    return "  (func " + fname + " ((v val ((kind i64-vec))) (i val (fix)) (n val" + ((nfix != nil ? " (fix)" : "")) + ") (acc val (fix))) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val" + ((nfix != nil ? " (fix)" : "")) + ") (acc val (fix)))\n" + "      (jump (hdr i acc)))\n" + "    (block hdr ((bi val (fix)) (ba val (fix))) (attrs loop-header)\n" + "      (= (x i64) (l.val.bits bi))\n" + "      (= (lim i64) (l.val.bits n))\n" + "      (= (c b1) (l.lt x lim))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (x8 i64) (l.add x (i 8)))\n" + "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n" + "      (= (ix i64) (l.sar x (i 3)))\n" + "      (= (ln i64) (l.load (type i64) v (i 3)))\n" + "      (= (ok b1) (l.ult ix ln))\n" + "      (br ok rd oob))\n" + "    (block rd ()\n" + "      (= (w i64) (l.loadx (type i64) v ix (i 8) (i 11)))\n" + "      (= (cc val) (call.rt (sym rt_b_cons) ba ba))\n" + "      (= (ws i64) (l.shl w (i 3)))\n" + "      (= (ab i64) (l.val.bits ba))\n" + "      (= (s i64) (l.add ab ws))\n" + "      (= (na val) (l.fix.word s) (attr tag0 t))\n" + "      (jump (hdr nx na)))\n" + "    (block oob () (attrs cold)\n" + "      (trap (sym bounds)))\n" + "    (block done ()\n" + "      (ret ba)))\n"
+    return "  (func " + fname + " ((v val ((kind i64-vec))) (i val (fix)) (n val" + (nfix != nil ? " (fix)" : "") + ") (acc val (fix))) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind i64-vec))) (i val (fix)) (n val" + (nfix != nil ? " (fix)" : "") + ") (acc val (fix)))\n" + "      (jump (hdr i acc)))\n" + "    (block hdr ((bi val (fix)) (ba val (fix))) (attrs loop-header)\n" + "      (= (x i64) (l.val.bits bi))\n" + "      (= (lim i64) (l.val.bits n))\n" + "      (= (c b1) (l.lt x lim))\n" + "      (br c body done))\n" + "    (block body ()\n" + "      (= (x8 i64) (l.add x (i 8)))\n" + "      (= (nx val) (l.fix.word x8) (attr tag0 t))\n" + "      (= (ix i64) (l.sar x (i 3)))\n" + "      (= (ln i64) (l.load (type i64) v (i 3)))\n" + "      (= (ok b1) (l.ult ix ln))\n" + "      (br ok rd oob))\n" + "    (block rd ()\n" + "      (= (w i64) (l.loadx (type i64) v ix (i 8) (i 11)))\n" + "      (= (cc val) (call.rt (sym rt_b_cons) ba ba))\n" + "      (= (ws i64) (l.shl w (i 3)))\n" + "      (= (ab i64) (l.val.bits ba))\n" + "      (= (s i64) (l.add ab ws))\n" + "      (= (na val) (l.fix.word s) (attr tag0 t))\n" + "      (jump (hdr nx na)))\n" + "    (block oob () (attrs cold)\n" + "      (trap (sym bounds)))\n" + "    (block done ()\n" + "      (ret ba)))\n"
 }
 
 /// rp8c3 loop-pass fixture: the header carries the vector `hv` and its length `hl` with a `(len-of hv)` fact, both
@@ -1771,7 +1771,7 @@ func xaAirOptStParamLenofOkP(_ fn: Any?) -> Any? {
 func xaAirOptStParamLenofBlks(_ blocks: Any?, _ i: Any?, _ n: Any?, _ vt: Any?) -> Any? {
     if i >= n {
         return true
-    } else if !((xaAirOptStParamLenofPs(xaAirBlkParams(blocks[i]), vt)) != nil) {
+    } else if !(xaAirOptStParamLenofPs(xaAirBlkParams(blocks[i]), vt) != nil) {
         return nil
     } else {
         return xaAirOptStParamLenofBlks(blocks, i + 1, n, vt)
@@ -1782,7 +1782,7 @@ func xaAirOptStParamLenofBlks(_ blocks: Any?, _ i: Any?, _ n: Any?, _ vt: Any?) 
 func xaAirOptStParamLenofPs(_ ps: Any?, _ vt: Any?) -> Any? {
     if ps == nil {
         return true
-    } else if (xaAirOptStDanglingLenofP(nth(2, ps.0), vt)) != nil {
+    } else if xaAirOptStDanglingLenofP(nth(2, ps.0), vt) != nil {
         return nil
     } else {
         return xaAirOptStParamLenofPs(ps.1, vt)
@@ -1813,10 +1813,10 @@ func xaAirOptStLoopRp8c3Checks() -> Any? {
     let fl = (m == nil ? nil : xaAirOptStFindFn(m, "lp_lenof"))
     return [
         xaAirOptStCheck(
-            (m0 != nil && ((xaAirVerifyModOpts(m0, true)).0) != nil),
+            (m0 != nil && (xaAirVerifyModOpts(m0, true)).0 != nil),
             "loop-rp8c3-fixture-verify"
         ),
-        xaAirOptStCheck((m != nil && ((xaAirVerifyModOpts(m, true)).0) != nil), "loop-rp8c3-out-verify"),
+        xaAirOptStCheck((m != nil && (xaAirVerifyModOpts(m, true)).0 != nil), "loop-rp8c3-out-verify"),
         xaAirOptStCheck(
             (fp != nil && fp == xaAirOptStFindFn(m0, "lp_gcb_ptr")),
             "loop-valbits-ptr-not-materialized"
@@ -1826,7 +1826,7 @@ func xaAirOptStLoopRp8c3Checks() -> Any? {
             "loop-valbits-fix-versioned"
         ),
         xaAirOptStCheck(
-            (m0 != nil && (xaAirOptStLpLenofDispP(xaAirOptStFindFn(m0, "lp_lenof"))) != nil),
+            (m0 != nil && xaAirOptStLpLenofDispP(xaAirOptStFindFn(m0, "lp_lenof")) != nil),
             "loop-disp-lenof-renamed"
         ),
         xaAirOptStCheck(
@@ -1868,7 +1868,7 @@ private func xaAirOptStW6cChecks() -> Any? {
     let fnPu = (m == nil ? nil : xaAirOptStFindFn(m, "l_jt_param_use_no"))
     let fnOk = (m == nil ? nil : xaAirOptStFindFn(m, "l_jt_param_ok"))
     return [
-        xaAirOptStCheck((m != nil && ((xaAirVerifyModOpts(m, true)).0) != nil), "w6c-sound-verify"),
+        xaAirOptStCheck((m != nil && (xaAirVerifyModOpts(m, true)).0 != nil), "w6c-sound-verify"),
         xaAirOptStCheck(
             (fnUlt != nil && xaAirOptStCountOp(fnUlt, "l.lt") == 1),
             "w6c-dp-ult-neg-no-fold"
@@ -1962,7 +1962,7 @@ private func xaAirSbbMatchCap(_ cblk: Any?, _ blkidx: Any?, _ valtbl: Any?, _ ne
             xaAirVOpTag(nth(2, a1)) == "imm-i" &&
             xaAirVOpArg1(nth(2, a1)) == 11 &&
             xaAirVOpArg1(nth(1, a0)) == xaAirVOpArg1(nth(1, a1)) &&
-            (!(needSbP != nil) || (xaAirSbbStrbufP(xaAirVOpArg1(nth(1, a0)), valtbl)) != nil) &&
+            (!(needSbP != nil) || xaAirSbbStrbufP(xaAirVOpArg1(nth(1, a0)), valtbl) != nil) &&
             xaAirVOpTag(nth(0, a2)) == "var" &&
             xaAirVOpArg1(nth(0, a2)) == xaAirVDstName(d0.0) &&
             xaAirVOpTag(nth(1, a2)) == "imm-i" &&
@@ -2051,7 +2051,7 @@ private func xaAirSbbMatchFast(_ fblk: Any?, _ cap: Any?, _ blkidx: Any?, _ valt
             xaAirVOpArg1(nth(3, sxa)) == 1 &&
             xaAirVOpTag(nth(4, sxa)) == "imm-i" &&
             xaAirVOpArg1(nth(4, sxa)) == 19 &&
-            (xaAirSbbUsesNoneP([nth(5, sxa)], forb)) != nil &&
+            xaAirSbbUsesNoneP([nth(5, sxa)], forb) != nil &&
             String(xaAirInstOp(ad)) == "l.add" &&
             pairp(add) &&
             xaListLen(ada) == 2 &&
@@ -2074,7 +2074,7 @@ private func xaAirSbbMatchFast(_ fblk: Any?, _ cap: Any?, _ blkidx: Any?, _ valt
             xaAirVOpTag(nth(0, jargs)) == "var" &&
             xaAirVOpArg1(nth(0, jargs)) == sb &&
             (jn == 1 || (xaAirVOpTag(nth(1, jargs)) == "imm-i" && xaAirVOpArg1(nth(1, jargs)) == 1)) &&
-            (xaAirSbbPureSliceP(insts, 0, n - 3, forb, valtbl)) != nil) {
+            xaAirSbbPureSliceP(insts, 0, n - 3, forb, valtbl) != nil) {
             return nil
         } else {
             let jid = blkidx[xaAirVOpArg1(jref)]
@@ -2127,14 +2127,14 @@ private func xaAirSbbPureSliceP(_ insts: [Any], _ i: Int64, _ n: Int64, _ forbid
                 pairp(`as`) &&
                 pairp(`as`.1) &&
                 xaAirVOpTag(nth(1, `as`)) == "var" &&
-                !((xaAirOptLicmTagP(xaAirInstAttrs(ins), "volatile")) != nil) &&
-                (xaAirSbbImmStrP(xaAirVOpArg1(nth(1, `as`)), valtbl)) != nil) {
+                !(xaAirOptLicmTagP(xaAirInstAttrs(ins), "volatile") != nil) &&
+                xaAirSbbImmStrP(xaAirVOpArg1(nth(1, `as`)), valtbl) != nil) {
                 return true
             } else {
                 return nil
             }
         }())
-        if (okOp != nil && (xaAirSbbUsesNoneP(`as`, forbid)) != nil) {
+        if (okOp != nil && xaAirSbbUsesNoneP(`as`, forbid) != nil) {
             return xaAirSbbPureSliceP(insts, i + 1, n, forbid, valtbl)
         } else {
             return nil
@@ -2178,7 +2178,7 @@ private func xaAirSbbMatchJoin(_ jblk: Any?, _ pwfP: Any?, _ blkidx: Any?, _ val
                 xaAirVOpArg1(nth(0, la)) == pwfNm &&
                 xaAirVOpTag(nth(1, la)) == "imm-i" &&
                 xaAirVOpArg1(nth(1, la)) == 0 &&
-                (xaAirSbbPureSliceP(insts, 0, n - 1, forb, valtbl)) != nil) {
+                xaAirSbbPureSliceP(insts, 0, n - 1, forb, valtbl) != nil) {
                 return [
                     xaAirBlkId(jblk),
                     sbP,
@@ -2194,7 +2194,7 @@ private func xaAirSbbMatchJoin(_ jblk: Any?, _ pwfP: Any?, _ blkidx: Any?, _ val
             xaListLen(tas) == 1 &&
             xaAirVOpTag(tas.0) == "blk-ref" &&
             xaAirVOpArg2(tas.0) == nil &&
-            (xaAirSbbPureSliceP(insts, 0, n, forb, valtbl)) != nil) {
+            xaAirSbbPureSliceP(insts, 0, n, forb, valtbl) != nil) {
             let c2id = blkidx[xaAirVOpArg1(tas.0)]
             if c2id == nil {
                 return nil
@@ -2454,7 +2454,7 @@ private func xaAirSbbScan(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ blkidx: An
             let lastJid = (nth(1, reverse(ch).0))[3]
             let sets = xaAirSbbChainSets(ch, blocks, blkidx, [:].merging([b: true]) { _, new in new }, [:], true)
             let bset = sets.0.filter { $0.key != lastJid }
-            if !((xaAirSbbNoEscapeP(blocks, 0, nb, bset, sets.1)) != nil) {
+            if !(xaAirSbbNoEscapeP(blocks, 0, nb, bset, sets.1) != nil) {
                 return xaAirSbbScan(blocks, b + 1, nb, blkidx, predCnt, valtbl, taken, skipM, edits, extra, seq)
             } else {
                 let c0 = nth(0, ch.0)
@@ -2549,7 +2549,7 @@ func xaAirOptSbBatchFn(_ fn: Any?) -> Any? {
     let attrs = xaAirFnAttrs(fn)
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
-    if (nb < 6 || (xaAirVHasAttrP(attrs, "opt-size")) != nil || !(xaAirOptLoopEnabledP(fn) != nil)) {
+    if (nb < 6 || xaAirVHasAttrP(attrs, "opt-size") != nil || !(xaAirOptLoopEnabledP(fn) != nil)) {
         return xaAirOptSar3CancelFn(fn)
     } else {
         let blkidx = xaAirFnBlkidx(fn)
@@ -2593,7 +2593,7 @@ private func xaAirOptR496InstsLenofOkP(_ insts: Any?, _ i: Any?, _ n: Any?, _ vt
         return true
     } else {
         let fs = xaAirInstFacts(insts[i])
-        if (xaAirOptR496FactsOkP(fs, vt, bad)) != nil {
+        if xaAirOptR496FactsOkP(fs, vt, bad) != nil {
             return xaAirOptR496InstsLenofOkP(insts, i + 1, n, vt, bad)
         } else {
             return nil
@@ -2633,24 +2633,31 @@ func xaAirOptR496Selftest() -> Any? {
     let pwOk = (fPw != nil &&
         p1Blk != nil &&
         Int64(xaAirBlkInsts(p1Blk).count) >= 4 &&
-        (xaAirOptR496InstLenofOkP([p1Blk], 0, 1, xaAirFnValtbl(fPw), "vj1")) != nil &&
+        xaAirOptR496InstLenofOkP([p1Blk], 0, 1, xaAirFnValtbl(fPw), "vj1") != nil &&
         vrPw != nil &&
         vrPw.0 != nil)
     let pst = ((([:].merging(["v0": ("f64", "p0")]) { _, new in new }).merging(["v1": ("f64", "p1")]) { _, new in new }).merging(["v2": ("f64", "p0")]) { _, new in new }).merging(["v3": ("f64", nil)]) { _, new in new }
     let pl2 = [(0, "a"), (1, "b")]
     let pl1 = [(0, "a")]
-    let ptwProvOk = ((xaAirPtwCallArgsOkP(pl2, [["var", "v0"], ["var", "v1"]], pst, "f64")) != nil &&
-        !((xaAirPtwCallArgsOkP(pl2, [["var", "v0"], ["var", "v2"]], pst, "f64")) != nil) &&
-        !((xaAirPtwCallArgsOkP(pl2, [["var", "v0"], ["var", "v3"]], pst, "f64")) != nil) &&
-        (xaAirPtwCallArgsOkP(pl1, [["var", "v3"]], pst, "f64")) != nil &&
+    let ptwProvOk = (xaAirPtwCallArgsOkP(pl2, [["var", "v0"], ["var", "v1"]], pst, "f64") != nil &&
+        !(xaAirPtwCallArgsOkP(pl2, [["var", "v0"], ["var", "v2"]], pst, "f64") != nil) &&
+        !(xaAirPtwCallArgsOkP(pl2, [["var", "v0"], ["var", "v3"]], pst, "f64") != nil) &&
+        xaAirPtwCallArgsOkP(pl1, [["var", "v3"]], pst, "f64") != nil &&
         xaAirPtwMeetVal(("f64", "p0"), ("f64", "p1")) == ("f64", nil) &&
         xaAirPtwMeetVal(("f64", "p0"), ("f64", "p0")) == ("f64", "p0"))
+    let sRg = "(air-module c3_sl_retguard\n" + "  (func lp_any ((x val) (n i64)) -> (val) (attrs (effects div) loop-opt)\n" + "    (block e ((x val) (n i64)) (jump (h x n)))\n" + "    (block h ((px val) (pn i64)) (attrs loop-header) (= (c b1) (l.le pn (i 0))) (br c d s))\n" + "    (block s () (= (nn i64) (l.sub pn (i 1))) (jump (h px nn)))\n" + "    (block d () (ret px)))\n" + "  (func caller ((v val) (n i64)) -> (val) (attrs (effects trap div) loop-opt)\n" + "    (block e ((v val) (n i64)) (tailcall (sym lp_any) v n (attr ret-guard \"fix\")))))\n"
+    let pRg = xaAirParseStr(sRg)
+    let fnsRg = (xaAirErrP(pRg) != nil ? nil : xaAirOptLInlineStraightMod(xaAirModFuncs(pRg.1)))
+    let fcRg = (fnsRg == nil ? nil : xaAirOptStFindFnLoop(fnsRg, "caller"))
+    let vrRg = (fnsRg == nil ? nil : xaAirVerifyMod(xaAirMkMod("c3_sl_retguard", nil, fnsRg, nil)))
+    let rgOk = (fcRg != nil && vrRg != nil && vrRg.0 != nil && xaAirOptStCountCallee(fcRg, "lp_any") == 1)
     return append(
         xaAirOptLicmStFails(
             [
                 xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
                 xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst"),
-                xaAirOptLicmStCheck(ptwProvOk, "ptw-provenance-alias-guard")
+                xaAirOptLicmStCheck(ptwProvOk, "ptw-provenance-alias-guard"),
+                xaAirOptLicmStCheck(rgOk, "c3-sl-loop-retguard-fix-kept")
             ],
             nil
         ),

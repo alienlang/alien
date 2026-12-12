@@ -3910,11 +3910,30 @@ xa_air_opt_r496_selftest() ->
             end;
         false -> nil
     end,
+    SRg = ("(air-module c3_sl_retguard\n" ++ "  (func lp_any ((x val) (n i64)) -> (val) (attrs (effects div) loop-opt)\n" ++ "    (block e ((x val) (n i64)) (jump (h x n)))\n" ++ "    (block h ((px val) (pn i64)) (attrs loop-header) (= (c b1) (l.le pn (i 0))) (br c d s))\n" ++ "    (block s () (= (nn i64) (l.sub pn (i 1))) (jump (h px nn)))\n" ++ "    (block d () (ret px)))\n" ++ "  (func caller ((v val) (n i64)) -> (val) (attrs (effects trap div) loop-opt)\n" ++ "    (block e ((v val) (n i64)) (tailcall (sym lp_any) v n (attr ret-guard \"fix\")))))\n"),
+    PRg = xa_air_parse_str(SRg),
+    FnsRg = case al_truthy(xa_air_err_p(PRg)) of
+        true -> nil;
+        false -> xa_air_opt_l_inline_straight_mod(xa_air_mod_funcs(al_cdr(PRg)))
+    end,
+    FcRg = case (FnsRg =:= nil orelse FnsRg =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn_loop(FnsRg, "caller")
+    end,
+    VrRg = case (FnsRg =:= nil orelse FnsRg =:= []) of
+        true -> nil;
+        false -> xa_air_verify_mod(xa_air_mk_mod("c3_sl_retguard", nil, FnsRg, nil))
+    end,
+    RgOk = ((not (FcRg =:= nil orelse FcRg =:= [])) andalso
+        (not (VrRg =:= nil orelse VrRg =:= [])) andalso
+        (not al_null(al_car(VrRg))) andalso
+        (xa_air_opt_st_count_callee(FcRg, "lp_any") =:= 1)),
     (xa_air_opt_licm_st_fails(
     [
         xa_air_opt_licm_st_check(DpOk, "r496-dp-raw-vec-set-no-vl-cse"),
         xa_air_opt_licm_st_check(PwOk, "r496-pwf-chain-lenof-fact-subst"),
-        xa_air_opt_licm_st_check(PtwProvOk, "ptw-provenance-alias-guard")
+        xa_air_opt_licm_st_check(PtwProvOk, "ptw-provenance-alias-guard"),
+        xa_air_opt_licm_st_check(RgOk, "c3-sl-loop-retguard-fix-kept")
     ],
     nil
 ) ++ xa_air_opt_l_c3_selftest()).

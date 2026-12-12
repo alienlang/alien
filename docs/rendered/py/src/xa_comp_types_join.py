@@ -2543,7 +2543,10 @@ def xa_gtyp_eval_vecref(hn, args_orig, arg_vals, env, state, dyn):
         else:
             jr = xa_gtyp_join_list(ts, dyn1, state[10])
             if (al_equal(head(jr), "__het__") and
-                (al_truthy(xa_gtyp_type_has_eff_p(ts)) or al_truthy(xa_gtyp_any_neg_p(ts, head(tail(jr)))))):
+                (al_truthy(state[10]) or
+                    al_truthy(xa_gtyp_type_has_eff_p(ts)) or
+                    al_truthy(xa_gtyp_any_neg_p(ts, head(tail(jr)))) or
+                    al_truthy(xa_gtyp_any_typed_pid_p(ts, head(tail(jr)))))):
                 return cons(xa_gtyp_mk_or(xa_gtyp_resolve_list(ts, head(tail(jr)), None)), tail(jr))
             else:
                 return cons(
@@ -2591,7 +2594,7 @@ def xa_gtyp_eval_vecref(hn, args_orig, arg_vals, env, state, dyn):
                             )(((n + idx) if (idx < 0) else idx))
                     )(xa_list_len(lits))
                     if (al_equal(nth(1, t0), "vec") and pairp(lits) and numberp(idx) and (not f64p(idx)))
-                    else cons((xa_gtyp_mk_ja(xa_gtyp_resolve_list(lits, head(dyn1), None)) if pairp(lits) else None), dyn1)
+                    else xa_gtyp_vecref_het_dyn(lits, state, dyn1)
                 )
             )
         else:
@@ -2675,7 +2678,7 @@ def xa_gtyp_eval_vecref(hn, args_orig, arg_vals, env, state, dyn):
         return xa_gtyp_eval_vecref_slot(hn, arg0, idx, t0, arg_vals, env, st0, state, dyn)
     else:
         dyn1 = xa_gtyp_chk_arg_pairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
-        return xa_gtyp_vecref_neg_chk(hn, t0, idx, state, xa_gtyp_eval_vecref_prim(t0, dyn1))
+        return xa_gtyp_vecref_nom_dyn(hn, t0, idx, state, dyn1)
 
 # Preserves a nominal struct only for a literal, in-bounds data slot and a value compatible with its field.
 # `vec any` carries no nominal type or field information, including for ADTs whose variant is unknown, and is also
@@ -2973,7 +2976,7 @@ def xa_gtyp_eval_vecset(hn, args_orig, arg_vals, state, dyn):
                     tail(fr)
                 )
             else:
-                return cons(xa_gtyp_vecset_widen(t0, tval, ["g", "vec", [None]], head(dyn1)), dyn1)
+                return xa_gtyp_vecset_tuple_dyn(t0, ts, tval, state, dyn1)
     elif (pairp(t0) and
         al_equal(head(t0), "g") and
         al_equal(xa_list_len(nth(2, t0)), 1) and

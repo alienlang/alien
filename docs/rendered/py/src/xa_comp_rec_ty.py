@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 238 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 239 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1089,35 +1089,81 @@ def xa_gtrec_merge_closed(as_, bs, dyn, acc):
         jr = xa_gtyp_join2_strict(nth(2, head(as_)), nth(2, head(bs)), dyn, True)
         return xa_gtrec_merge_closed(tail(as_), tail(bs), tail(jr), cons([head(head(as_)), nth(1, head(as_)), head(jr)], acc))
 
-# Types `(map-merge r1 r2)`: two closed records merge per key; anything else widens to `map`.
-def xa_gtrec_op_merge(t1, t2, dyn):
+# True when every optional key of `bs` is already declared in `as` (so merging closed `bs` onto open `as`
+# cannot expose an untyped extra key from `as` under an optional field of `bs`).
+def xa_gtrec_opt_in_fields_p(bs, as_):
+    if (bs is None):
+        return True
+    elif (al_truthy(nth(1, head(bs))) or (not (xa_gtrec_field(as_, head(head(bs))) is None))):
+        return xa_gtrec_opt_in_fields_p(tail(bs), as_)
+    else:
+        return None
+
+# Types `(map-merge r1 r2)`: two closed records merge per key; an open left record merged with a closed right
+# record (whose optional keys are all declared on the left) stays an open record; otherwise delegates to
+# `xa-gtrec-merge-widen`.
+def xa_gtrec_op_merge(t1, t2, state, dyn):
     d1 = xa_gtyp_deref(t1, head(dyn))
     d2 = xa_gtyp_deref(t2, head(dyn))
-    if (al_truthy(xa_gtrec_term_p(d1)) and
-        al_truthy(xa_gtrec_term_p(d2)) and
-        (xa_gtrec_f_open(xa_gtrec_flat(d1, head(dyn))) is None) and
-        (xa_gtrec_f_open(xa_gtrec_flat(d2, head(dyn))) is None)):
+    if (al_truthy(xa_gtrec_term_p(d1)) and al_truthy(xa_gtrec_term_p(d2))):
         f1 = xa_gtrec_flat(d1, head(dyn))
         f2 = xa_gtrec_flat(d2, head(dyn))
-        mr = xa_gtrec_merge_closed(xa_gtrec_f_fields(f1), xa_gtrec_f_fields(f2), dyn, None)
-        return cons(
-            xa_gtrec_mk(head(mr), None, None, (
-                xa_gtrec_rigid()
-                if (al_truthy(xa_gtrec_f_rigid_p(f1)) and al_truthy(xa_gtrec_f_rigid_p(f2)))
-                else xa_gtrec_lit()
-            )),
-            tail(mr)
-        )
+        o1 = xa_gtrec_f_open(f1)
+        o2 = xa_gtrec_f_open(f2)
+        if ((o1 is None) and (o2 is None)):
+            mr = xa_gtrec_merge_closed(xa_gtrec_f_fields(f1), xa_gtrec_f_fields(f2), dyn, None)
+            return cons(
+                xa_gtrec_mk(head(mr), None, None, (
+                    xa_gtrec_rigid()
+                    if (al_truthy(xa_gtrec_f_rigid_p(f1)) and al_truthy(xa_gtrec_f_rigid_p(f2)))
+                    else xa_gtrec_lit()
+                )),
+                tail(mr)
+            )
+        elif ((o2 is None) and
+            al_truthy(xa_gtrec_opt_in_fields_p(xa_gtrec_f_fields(f2), xa_gtrec_f_fields(f1)))):
+            mr = xa_gtrec_merge_closed(xa_gtrec_f_fields(f1), xa_gtrec_f_fields(f2), dyn, None)
+            return cons(xa_gtrec_mk(head(mr), True, None, xa_gtrec_rigid()), tail(mr))
+        else:
+            return xa_gtrec_merge_widen(d1, d2, state, dyn)
     else:
-        return xa_gtrec_merge_widen(d1, d2, dyn)
+        return xa_gtrec_merge_widen(d1, d2, state, dyn)
 
-# `map-merge` result that widens to `map`; a record operand whose fields make a negative effect claim refuses.
-def xa_gtrec_merge_widen(d1, d2, dyn):
+# `map-merge` fallback when operands are not a closed-record merge: merges a closed record with a typed/inferred
+# map cleanly, preserves negative-claim checks, and forbids widening records to untyped `map` under `--strict-types`.
+def xa_gtrec_merge_widen(d1, d2, state, dyn):
+    strict_p = state[10]
     if ((al_truthy(xa_gtrec_term_p(d1)) and
             al_truthy(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(xa_gtrec_flat(d1, head(dyn))), head(dyn)))) or
         (al_truthy(xa_gtrec_term_p(d2)) and
             al_truthy(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(xa_gtrec_flat(d2, head(dyn))), head(dyn))))):
         raise RuntimeError("Type error: a record whose fields make a negative effect claim cannot widen to a map")
+    elif (al_truthy(xa_gtrec_term_p(d1)) and
+        pairp(d2) and
+        al_truthy(xa_str_in(head(d2), "g", "m")) and
+        al_equal(nth(1, d2), "map") and
+        al_equal(xa_list_len(nth(2, d2)), 2)):
+        rm = xa_gtyp_rec_merge_map(d1, d2, dyn, strict_p)
+        if (not (rm is None)):
+            return rm
+        elif al_truthy(strict_p):
+            raise RuntimeError(("Type error in " + (state[0] + ": map-merge cannot widen open record to untyped map under --strict-types")))
+        else:
+            return cons("map", dyn)
+    elif (al_truthy(xa_gtrec_term_p(d2)) and
+        pairp(d1) and
+        al_truthy(xa_str_in(head(d1), "g", "m")) and
+        al_equal(nth(1, d1), "map") and
+        al_equal(xa_list_len(nth(2, d1)), 2)):
+        rm = xa_gtyp_rec_merge_map(d2, d1, dyn, strict_p)
+        if (not (rm is None)):
+            return rm
+        elif al_truthy(strict_p):
+            raise RuntimeError(("Type error in " + (state[0] + ": map-merge cannot widen open record to untyped map under --strict-types")))
+        else:
+            return cons("map", dyn)
+    elif al_truthy(strict_p):
+        raise RuntimeError(("Type error in " + (state[0] + ": map-merge cannot widen open record to untyped map under --strict-types")))
     else:
         return cons("map", dyn)
 
@@ -1143,7 +1189,7 @@ def xa_gtrec_op(hn, args_orig, arg_vals, state, dyn):
     op = xa_gtrec_op_name(xa_bi_name(hn))
     t0 = xa_gtyp_deref(head(arg_vals), head(dyn))
     if al_equal(op, "merge"):
-        return xa_gtrec_op_merge(nth(0, arg_vals), nth(1, arg_vals), dyn)
+        return xa_gtrec_op_merge(nth(0, arg_vals), nth(1, arg_vals), state, dyn)
     elif (al_equal(op, "put") and (xa_gtrec_term_p(t0) is None)):
         return cons(
             xa_gtrec_mk([

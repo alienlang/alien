@@ -4026,7 +4026,11 @@ xa_o2_cse_scope_has_ffi_p(Stk, Funs, Ctxinfo) ->
                                         end,
                                         xa_o2_cse_scope_has_ffi_p(al_cons(Scr, xa_o2_cse_case_exprs(Cls, Rem)), Funs, Ctxinfo);
                                         false -> case ((Hn =:= "lambda") orelse (Hn =:= "fn")) of
-                                            true -> xa_o2_cse_scope_has_ffi_p(Rem, Funs, Ctxinfo);
+                                            true -> Body_2 = case al_pairp(al_cdr(X)) of
+                                                true -> al_cdr(al_cdr(X));
+                                                false -> nil
+                                            end,
+                                            xa_o2_cse_scope_has_ffi_p(xa_rev_prepend(Body_2, Rem), Funs, Ctxinfo);
                                             false -> case (Hn =:= "set!") of
                                                 true -> Val = case (al_pairp(al_cdr(X)) andalso al_pairp(al_cdr(al_cdr(X)))) of
                                                     true -> al_nth(2, X);

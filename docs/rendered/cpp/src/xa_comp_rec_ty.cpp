@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 239 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -513,7 +513,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_gtrec_push_inside(auto xs, auto inside, auto rem);
 [[nodiscard]] AlVal xa_gtrec_top_any_p(auto stk, auto subst, auto what, auto n);
 [[nodiscard]] AlVal xa_gtrec_lit_names(auto ms, auto acc);
-[[nodiscard]] AlVal xa_gtrec_merge_widen(auto d1, auto d2, auto dyn);
+[[nodiscard]] AlVal xa_gtrec_merge_widen(auto d1, auto d2, auto state, auto dyn);
 [[nodiscard]] AlVal xa_gtrec_why_neg_extra(auto extra, auto subst);
 [[nodiscard]] AlVal xa_gtrec_why(auto ta, auto te, auto subst);
 [[nodiscard]] AlVal xa_air_brs_taken_params(auto ps, auto taken);
@@ -2063,35 +2063,87 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Types `(map-merge r1 r2)`: two closed records merge per key; anything else widens to `map`.
-[[nodiscard]] AlVal xa_gtrec_op_merge(auto t1, auto t2, auto dyn) {
-  const auto d1 = xa_gtyp_deref(t1, al_head(dyn));
-  const auto d2 = xa_gtyp_deref(t2, al_head(dyn));
-  if (al_truthy(xa_gtrec_term_p(d1)) &&
-    al_truthy(xa_gtrec_term_p(d2)) &&
-    al_is_null(xa_gtrec_f_open(xa_gtrec_flat(d1, al_head(dyn)))) &&
-    al_is_null(xa_gtrec_f_open(xa_gtrec_flat(d2, al_head(dyn))))) {
-    const auto f1 = xa_gtrec_flat(d1, al_head(dyn));
-    const auto f2 = xa_gtrec_flat(d2, al_head(dyn));
-    const auto mr = xa_gtrec_merge_closed(xa_gtrec_f_fields(f1), xa_gtrec_f_fields(f2), dyn, nullptr);
-    return al_cons(xa_gtrec_mk(
-      al_head(mr),
-      nullptr,
-      nullptr,
-      al_if((al_truthy(xa_gtrec_f_rigid_p(f1)) && al_truthy(xa_gtrec_f_rigid_p(f2))), [&]() { return xa_gtrec_rigid(); }, [&]() { return xa_gtrec_lit(); })
-    ), al_tail(mr));
+/// True when every optional key of `bs` is already declared in `as` (so merging closed `bs` onto open `as`
+/// cannot expose an untyped extra key from `as` under an optional field of `bs`).
+[[nodiscard]] AlVal xa_gtrec_opt_in_fields_p(auto bs, auto as) {
+  if (al_is_null(bs)) {
+    return true;
+  } else if (al_truthy(al_nth(int64_t{1}, al_head(bs))) ||
+    (!(al_is_null(xa_gtrec_field(as, al_head(al_head(bs))))))) {
+    return xa_gtrec_opt_in_fields_p(al_tail(bs), as);
   } else {
-    return xa_gtrec_merge_widen(d1, d2, dyn);
+    return nullptr;
   }
 }
 
-/// `map-merge` result that widens to `map`; a record operand whose fields make a negative effect claim refuses.
-[[nodiscard]] AlVal xa_gtrec_merge_widen(auto d1, auto d2, auto dyn) {
+/// Types `(map-merge r1 r2)`: two closed records merge per key; an open left record merged with a closed right
+/// record (whose optional keys are all declared on the left) stays an open record; otherwise delegates to
+/// `xa-gtrec-merge-widen`.
+[[nodiscard]] AlVal xa_gtrec_op_merge(auto t1, auto t2, auto state, auto dyn) {
+  const auto d1 = xa_gtyp_deref(t1, al_head(dyn));
+  const auto d2 = xa_gtyp_deref(t2, al_head(dyn));
+  if (al_truthy(xa_gtrec_term_p(d1)) && al_truthy(xa_gtrec_term_p(d2))) {
+    const auto f1 = xa_gtrec_flat(d1, al_head(dyn));
+    const auto f2 = xa_gtrec_flat(d2, al_head(dyn));
+    const auto o1 = xa_gtrec_f_open(f1);
+    const auto o2 = xa_gtrec_f_open(f2);
+    if (al_is_null(o1) && al_is_null(o2)) {
+      const auto mr = xa_gtrec_merge_closed(xa_gtrec_f_fields(f1), xa_gtrec_f_fields(f2), dyn, nullptr);
+      return al_cons(xa_gtrec_mk(
+        al_head(mr),
+        nullptr,
+        nullptr,
+        al_if((al_truthy(xa_gtrec_f_rigid_p(f1)) && al_truthy(xa_gtrec_f_rigid_p(f2))), [&]() { return xa_gtrec_rigid(); }, [&]() { return xa_gtrec_lit(); })
+      ), al_tail(mr));
+    } else if (al_is_null(o2) &&
+      al_truthy(xa_gtrec_opt_in_fields_p(xa_gtrec_f_fields(f2), xa_gtrec_f_fields(f1)))) {
+      const auto mr = xa_gtrec_merge_closed(xa_gtrec_f_fields(f1), xa_gtrec_f_fields(f2), dyn, nullptr);
+      return al_cons(xa_gtrec_mk(al_head(mr), true, nullptr, xa_gtrec_rigid()), al_tail(mr));
+    } else {
+      return xa_gtrec_merge_widen(d1, d2, state, dyn);
+    }
+  } else {
+    return xa_gtrec_merge_widen(d1, d2, state, dyn);
+  }
+}
+
+/// `map-merge` fallback when operands are not a closed-record merge: merges a closed record with a typed/inferred
+/// map cleanly, preserves negative-claim checks, and forbids widening records to untyped `map` under `--strict-types`.
+[[nodiscard]] AlVal xa_gtrec_merge_widen(auto d1, auto d2, auto state, auto dyn) {
+  const auto strict_p = al_at_c<10>(state);
   if ((al_truthy(xa_gtrec_term_p(d1)) &&
       al_truthy(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(xa_gtrec_flat(d1, al_head(dyn))), al_head(dyn)))) ||
     (al_truthy(xa_gtrec_term_p(d2)) &&
       al_truthy(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(xa_gtrec_flat(d2, al_head(dyn))), al_head(dyn))))) {
     throw std::runtime_error(al_str("Type error: a record whose fields make a negative effect claim cannot widen to a map"));
+  } else if (al_truthy(xa_gtrec_term_p(d1)) &&
+    al_is_pair(d2) &&
+    al_truthy(xa_str_in(al_head(d2), "g", "m")) &&
+    al_equal(al_nth(int64_t{1}, d2), "map") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, d2)), int64_t{2})) {
+    const auto rm = xa_gtyp_rec_merge_map(d1, d2, dyn, strict_p);
+    if (!al_is_null(rm)) {
+      return rm;
+    } else if (al_truthy(strict_p)) {
+      throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), ": map-merge cannot widen open record to untyped map under --strict-types"))));
+    } else {
+      return al_cons("map", dyn);
+    }
+  } else if (al_truthy(xa_gtrec_term_p(d2)) &&
+    al_is_pair(d1) &&
+    al_truthy(xa_str_in(al_head(d1), "g", "m")) &&
+    al_equal(al_nth(int64_t{1}, d1), "map") &&
+    al_equal(xa_list_len(al_nth(int64_t{2}, d1)), int64_t{2})) {
+    const auto rm = xa_gtyp_rec_merge_map(d2, d1, dyn, strict_p);
+    if (!al_is_null(rm)) {
+      return rm;
+    } else if (al_truthy(strict_p)) {
+      throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), ": map-merge cannot widen open record to untyped map under --strict-types"))));
+    } else {
+      return al_cons("map", dyn);
+    }
+  } else if (al_truthy(strict_p)) {
+    throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), ": map-merge cannot widen open record to untyped map under --strict-types"))));
   } else {
     return al_cons("map", dyn);
   }
@@ -2129,7 +2181,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto op = xa_gtrec_op_name(xa_bi_name(hn));
   const auto t0 = xa_gtyp_deref(al_head(arg_vals), al_head(dyn));
   if (al_equal(op, "merge")) {
-    return xa_gtrec_op_merge(al_nth(int64_t{0}, arg_vals), al_nth(int64_t{1}, arg_vals), dyn);
+    return xa_gtrec_op_merge(
+      al_nth(int64_t{0}, arg_vals),
+      al_nth(int64_t{1}, arg_vals),
+      state,
+      dyn
+    );
   } else if (al_equal(op, "put") && al_is_null(xa_gtrec_term_p(t0))) {
     return al_cons(xa_gtrec_mk(
       al_list(

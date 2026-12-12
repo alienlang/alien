@@ -164,9 +164,8 @@ func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, stat
 }
 
 // Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
-// enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it (an
-// unknown side keeps the other side's negative effect obligation, `xa-gtyp-fold-unk-join`; disagreeing sides make the
-// two-sided union `("u" init ret)`, which predicate narrowing filters member by member).
+// enforces callback effect bounds and `--strict-types` pid/record soundness, checks the second fold step with
+// `fn`'s return type, and joins `init` with it via `xa-gtyp-strict-fold-acc-join`.
 // local
 func xaGtypApplyMapFold(hn any, args_orig any, arg_vals any, env any, state any, dyn any) any {
 	gid := alTail(dyn)
@@ -180,19 +179,31 @@ func xaGtypApplyMapFold(hn any, args_orig any, arg_vals any, env any, state any,
 	isGmap := (pairp(tm) &&
 		(alEqual(alHead(tm), "g") || alEqual(alHead(tm), "m")) &&
 		alEqual(nth(1, tm), "map"))
-	isUnkM := alOr(
-		(tm == nil),
-		func() any {
-			return alOr(
-				alEqual(tm, "map"),
-				func() any {
-					return alOr((pairp(tm) && alEqual(alHead(tm), "uv")), func() any { return xaGtrecTermP(tm) })
-				},
-			)
-		},
-	)
+	isRec := xaGtrecTermP(tm)
+	isUnkM := ((tm == nil) || alEqual(tm, "map") || (pairp(tm) && alEqual(alHead(tm), "uv")))
 	dyn1 := func() any {
-		if alTruthy(isUnkM) {
+		if alTruthy(isRec) {
+			fv := xaGtrecFlat(tm, alHead(dyn0))
+			rr := xaGtypRecValType(tm, dyn0, alVecRef(state, 10))
+			rv := alHead(rr)
+			rdyn := alTail(rr)
+			if ((alEq(rv, alSym("open")) || alEq(rv, alSym("het"))) &&
+				alTruthy(xaGtrecNegClaimP(xaGtrecFFields(fv), alHead(rdyn)))) {
+				panic(alCat("Type error in ", alCat(alVecRef(state, 0), ": map-fold cannot widen a record whose fields make a negative effect claim to any")))
+			} else if alEq(rv, alSym("open")) {
+				if alTruthy(alVecRef(state, 10)) {
+					panic(alCat("Type error in ", alCat(alVecRef(state, 0), ": map-fold on an open record leaves extra keys untyped under --strict-types")))
+				} else {
+					return alCons(xaGtypAbsorbUnkDeep(uv, xaAvlPut(xaGtypUvKey(gid), "sym", alHead(rdyn))), alTail(rdyn))
+				}
+			} else if alEq(rv, alSym("empty")) {
+				return alCons(xaAvlPut(xaGtypUvKey(gid), "sym", alHead(rdyn)), alTail(rdyn))
+			} else if alEq(rv, alSym("het")) {
+				return alCons(xaGtypAbsorbUnkDeep(uv, xaAvlPut(xaGtypUvKey(gid), "sym", alHead(rdyn))), alTail(rdyn))
+			} else {
+				return alCons(xaAvlPut(xaGtypUvKey((gid + 1)), rv, xaAvlPut(xaGtypUvKey(gid), "sym", alHead(rdyn))), alTail(rdyn))
+			}
+		} else if alTruthy(isUnkM) {
 			return alCons(xaGtypAbsorbUnkDeep(uv, xaGtypAbsorbUnkDeep(uk, alHead(dyn0))), alTail(dyn0))
 		} else if (alTruthy(isGmap) || alEqual(tm, "__err__")) {
 			return dyn0
@@ -203,6 +214,7 @@ func xaGtypApplyMapFold(hn any, args_orig any, arg_vals any, env any, state any,
 	mexp := func() any { if alTruthy(isGmap) { return []any{"g", "map", []any{uk, uv}} }; return nil }()
 	exps := []any{fexp, uacc, mexp}
 	dyn2 := xaGtypChkArgPairs(hn, arg_vals, exps, state, dyn1)
+	_pe := xaGtypStrictPidChkErasure(hn, arg_vals, exps, state, dyn2)
 	_sl := xaGtypChkStrictLamArgs(args_orig, exps, state, dyn2)
 	dyn3 := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, exps, env, state, dyn2)
 	ft := xaGtypDeref(nth(0, arg_vals), alHead(dyn3))
@@ -227,31 +239,7 @@ func xaGtypApplyMapFold(hn any, args_orig any, arg_vals any, env any, state any,
 			return dyn3
 		}
 	}()
-	if alEqual(tinit, "__err__") {
-		return alCons(tret, dyn4)
-	} else if alEqual(tret, "__err__") {
-		return alCons(tinit, dyn4)
-	} else if ((tinit == nil) || alTruthy(xaGtypEaP(tinit)) || alTruthy(xaGtypJaP(tinit))) {
-		return alCons(xaGtypFoldUnkJoin(tinit, tret, alHead(dyn4)), dyn4)
-	} else if ((tret == nil) || alTruthy(xaGtypEaP(tret)) || alTruthy(xaGtypJaP(tret))) {
-		return alCons(xaGtypFoldUnkJoin(tret, tinit, alHead(dyn4)), dyn4)
-	} else if alTruthy(xaGtypJaWashP(tinit, tret, alHead(dyn4))) {
-		return xaGtypJoin2Strict(tinit, tret, dyn4, alVecRef(state, 10))
-	} else {
-		ur := xaGtypUnifyOne(tinit, tret, dyn4)
-		if alTruthy(alHead(ur)) {
-			dyn5 := alTail(ur)
-			return alCons(xaGtypBotKeep(tinit, tret, alHead(dyn5)), dyn5)
-		} else {
-			ur2 := xaGtypUnifyOne(tret, tinit, dyn4)
-			if alTruthy(alHead(ur2)) {
-				dyn5 := alTail(ur2)
-				return alCons(xaGtypBotKeep(tret, tinit, alHead(dyn5)), dyn5)
-			} else {
-				return alCons([]any{"u", tinit, tret}, dyn4)
-			}
-		}
-	}
+	return xaGtypStrictFoldAccJoin(tinit, tret, dyn4, alVecRef(state, 10))
 }
 
 // Type inference and checking for higher-order builtins (`funcall`, `apply`, `spawn`, `xa-try`, `pmap-vec`, `pmap`,
@@ -377,31 +365,7 @@ func xaGtypEvalHoBiCore(hn any, argc any, args_orig any, arg_vals any, env any, 
 				return dyn3
 			}
 		}()
-		if alEqual(tinit, "__err__") {
-			return alCons(tret, dyn4)
-		} else if alEqual(tret, "__err__") {
-			return alCons(tinit, dyn4)
-		} else if ((tinit == nil) || alTruthy(xaGtypEaP(tinit)) || alTruthy(xaGtypJaP(tinit))) {
-			return alCons(xaGtypFoldUnkJoin(tinit, tret, alHead(dyn4)), dyn4)
-		} else if ((tret == nil) || alTruthy(xaGtypEaP(tret)) || alTruthy(xaGtypJaP(tret))) {
-			return alCons(xaGtypFoldUnkJoin(tret, tinit, alHead(dyn4)), dyn4)
-		} else if alTruthy(xaGtypJaWashP(tinit, tret, alHead(dyn4))) {
-			return xaGtypJoin2Strict(tinit, tret, dyn4, alVecRef(state, 10))
-		} else {
-			ur := xaGtypUnifyOne(tinit, tret, dyn4)
-			if alTruthy(alHead(ur)) {
-				dyn5 := alTail(ur)
-				return alCons(xaGtypBotKeep(tinit, tret, alHead(dyn5)), dyn5)
-			} else {
-				ur2 := xaGtypUnifyOne(tret, tinit, dyn4)
-				if alTruthy(alHead(ur2)) {
-					dyn5 := alTail(ur2)
-					return alCons(xaGtypBotKeep(tret, tinit, alHead(dyn5)), dyn5)
-				} else {
-					return alCons([]any{"u", tinit, tret}, dyn4)
-				}
-			}
-		}
+		return xaGtypStrictFoldAccJoin(tinit, tret, dyn4, alVecRef(state, 10))
 	} else {
 		return nil
 	}

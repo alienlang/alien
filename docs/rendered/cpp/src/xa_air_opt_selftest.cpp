@@ -4254,11 +4254,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   );
+  const auto s_rg = al_cat("(air-module c3_sl_retguard\n", "  (func lp_any ((x val) (n i64)) -> (val) (attrs (effects div) loop-opt)\n", "    (block e ((x val) (n i64)) (jump (h x n)))\n", "    (block h ((px val) (pn i64)) (attrs loop-header) (= (c b1) (l.le pn (i 0))) (br c d s))\n", "    (block s () (= (nn i64) (l.sub pn (i 1))) (jump (h px nn)))\n", "    (block d () (ret px)))\n", "  (func caller ((v val) (n i64)) -> (val) (attrs (effects trap div) loop-opt)\n", "    (block e ((v val) (n i64)) (tailcall (sym lp_any) v n (attr ret-guard \"fix\")))))\n");
+  const auto p_rg = xa_air_parse_str(s_rg);
+  const auto fns_rg = al_if(al_truthy(xa_air_err_p(p_rg)), [&]() { return nullptr; }, [&]() { return xa_air_opt_l_inline_straight_mod(xa_air_mod_funcs(al_tail(p_rg))); });
+  const auto fc_rg = al_if(al_is_null(fns_rg), [&]() { return nullptr; }, [&]() { return xa_air_opt_st_find_fn_loop(fns_rg, "caller"); });
+  const auto vr_rg = al_if(al_is_null(fns_rg), [&]() { return nullptr; }, [&]() { return xa_air_verify_mod(xa_air_mk_mod("c3_sl_retguard", nullptr, fns_rg, nullptr)); });
+  const auto rg_ok = ((!al_is_null(fc_rg)) &&
+    (!al_is_null(vr_rg)) &&
+    (!al_is_null(al_head(vr_rg))) &&
+    (xa_air_opt_st_count_callee(fc_rg, "lp_any") == int64_t{1}));
   return al_append(xa_air_opt_licm_st_fails(
     al_list(
       xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
       xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst"),
-      xa_air_opt_licm_st_check(ptw_prov_ok, "ptw-provenance-alias-guard")
+      xa_air_opt_licm_st_check(ptw_prov_ok, "ptw-provenance-alias-guard"),
+      xa_air_opt_licm_st_check(rg_ok, "c3-sl-loop-retguard-fix-kept")
     ),
     nullptr
   ), xa_air_opt_l_c3_selftest());

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 70 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 77 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7,6 +7,7 @@ const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ??
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
   if (b === null || typeof b !== "object") return null;
@@ -1719,6 +1720,224 @@ export function xaGtypEvalApplyLike(hn: unknown, args_orig: unknown, arg_vals: u
     }
   } else {
     return null;
+  }
+}
+
+/**
+ * Joins a fold's initial accumulator type `tinit` and step-result type `tret`: preserves typed `(pid M)` protocols
+ * (including nested containers) under `--strict-types` instead of letting bare `pid` overwrite them via gradual
+ * unification.
+ */
+export function xaGtypStrictFoldAccJoin(tinit: unknown, tret: unknown, dyn: unknown, strictP: unknown): unknown {
+  if (al_equal(tinit, "__err__")) {
+    return cons(tret, dyn);
+  } else if (al_equal(tret, "__err__")) {
+    return cons(tinit, dyn);
+  } else if (((tinit === null) || al_truthy(xaGtypEaP(tinit)) || al_truthy(xaGtypJaP(tinit)))) {
+    return cons(xaGtypFoldUnkJoin(tinit, tret, head(dyn)), dyn);
+  } else if (((tret === null) || al_truthy(xaGtypEaP(tret)) || al_truthy(xaGtypJaP(tret)))) {
+    return cons(xaGtypFoldUnkJoin(tret, tinit, head(dyn)), dyn);
+  } else if (al_truthy(xaGtypJaWashP(tinit, tret, head(dyn)))) {
+    return xaGtypJoin2Strict(tinit, tret, dyn, strictP);
+  } else if ((al_truthy(strictP) && al_truthy(xaGtypPidGradualPairP(tinit, tret)))) {
+    return cons(xaGtypPidStrictJoin(tinit, tret), dyn);
+  } else {
+    const ur = xaGtypUnifyOne(tinit, tret, dyn);
+    if (al_truthy(head(ur))) {
+      const dyn5 = tail(ur);
+      return xaGtypStrictPidMerge2(tinit, tret, xaGtypBotKeep(tinit, tret, head(dyn5)), dyn5, strictP);
+    } else {
+      const ur2 = xaGtypUnifyOne(tret, tinit, dyn);
+      if (al_truthy(head(ur2))) {
+        const dyn5 = tail(ur2);
+        return xaGtypStrictPidMerge2(tret, tinit, xaGtypBotKeep(tret, tinit, head(dyn5)), dyn5, strictP);
+      } else {
+        return cons(["u", tinit, tret], dyn);
+      }
+    }
+  }
+}
+
+/**
+ * Summarizes the value type of a dereferenced record `tm` for map-level operations (`map-fold`, `map-merge`):
+ * returns `('open . dyn)` for open records, `('empty . dyn)` for empty closed records, `('het . dyn)` for plain
+ * non-effect heterogeneous records in gradual mode, or `(val-type . dyn)` (closed union when strict or carrying
+ * effects, negative obligations, or typed pids).
+ */
+export function xaGtypRecValType(tm: unknown, dyn: unknown, strictP: unknown): unknown {
+  const fv = xaGtrecFlat(tm, head(dyn));
+  const fs = xaGtrecFFields(fv);
+  if (al_truthy(xaGtrecFOpen(fv))) {
+    return cons(sym("open"), dyn);
+  } else {
+    const ftys = xaGtrecFieldTypes(fs, null);
+    if ((ftys === null)) {
+      return cons(sym("empty"), dyn);
+    } else {
+      const jr = xaGtypJoinList(ftys, dyn, strictP);
+      const jv = head(jr);
+      const dyn1 = tail(jr);
+      const sub = head(dyn1);
+      if (((jv === null) || al_equal(jv, "__het__") || al_truthy(xaGtypJaP(jv)))) {
+        if ((al_truthy(strictP) ||
+          al_truthy(xaGtypTypeHasEffP(ftys)) ||
+          al_truthy(xaGtypAnyNegP(ftys, sub)) ||
+          al_truthy(xaGtypAnyTypedPidP(ftys, sub)))) {
+          return cons(xaGtypMkOr(xaGtypResolveList(ftys, sub, null)), dyn1);
+        } else {
+          return cons(sym("het"), dyn1);
+        }
+      } else {
+        return cons(jv, dyn1);
+      }
+    }
+  }
+}
+
+/**
+ * Joins two map key/value slot types `a` and `b` for record/map merging: closes heterogeneous joins to `(or a b)`
+ * when `strict-p` or when either slot carries effects, negative obligations, or typed pids; returns `('wide . dyn)`
+ * only in plain gradual mode.
+ */
+export function xaGtypMergeSlotClosed(a: unknown, b: unknown, dyn: unknown, strictP: unknown): unknown {
+  const jr = xaGtypJoin2Strict(a, b, dyn, true);
+  const jv = head(jr);
+  const dyn1 = tail(jr);
+  const sub = head(dyn1);
+  if ((!((jv === null) || al_equal(jv, "__het__") || al_truthy(xaGtypJaP(jv))))) {
+    return cons(jv, dyn1);
+  } else {
+    const pairLs = [a, b];
+    if ((al_truthy(strictP) ||
+      al_truthy(xaGtypTypeHasEffP(pairLs)) ||
+      al_truthy(xaGtypAnyNegP(pairLs, sub)) ||
+      al_truthy(xaGtypAnyTypedPidP(pairLs, sub)))) {
+      return cons(xaGtypMkOr(xaGtypResolveList(pairLs, sub, null)), dyn1);
+    } else {
+      return cons(sym("wide"), dyn1);
+    }
+  }
+}
+
+/**
+ * Merges a closed record `rec-t` with a typed or inferred map `map-t` (`("g"|"m" "map" (K V))`): returns
+ * `(result-type . dyn)`, or `nil` when widening to bare `map` is required.
+ */
+export function xaGtypRecMergeMap(recT: unknown, mapT: unknown, dyn: unknown, strictP: unknown): unknown {
+  const rr = xaGtypRecValType(recT, dyn, strictP);
+  if (al_eq(head(rr), sym("empty"))) {
+    return cons(mapT, tail(rr));
+  } else if ((al_eq(head(rr), sym("open")) || al_eq(head(rr), sym("het")))) {
+    return null;
+  } else {
+    const rv = head(rr);
+    const dyn1 = tail(rr);
+    const mk = nth(0n, nth(2n, mapT));
+    const mv = nth(1n, nth(2n, mapT));
+    const rk = xaGtypMergeSlotClosed("sym", mk, dyn1, strictP);
+    if (al_eq(head(rk), sym("wide"))) {
+      return null;
+    } else {
+      const rv2 = xaGtypMergeSlotClosed(rv, mv, tail(rk), strictP);
+      if (al_eq(head(rv2), sym("wide"))) {
+        return null;
+      } else {
+        return cons(["g", "map", [head(rk), head(rv2)]], tail(rv2));
+      }
+    }
+  }
+}
+
+/**
+ * Widens a variable-index update `(vec-set|put tup idx val)` when `val` does not fit every slot of `tup`: under
+ * `--strict-types` (or whenever any slot/value carries positive effects or typed pids), produces
+ * `(vec <joined-or-union>)` instead of `(vec any)` so slot types, effects, and `(pid M)` protocols stay sound,
+ * while gradual negative-obligation cases keep `xa-gtyp-vecset-widen`.
+ */
+export function xaGtypVecsetTupleDyn(t0: unknown, ts: unknown, tval: unknown, state: unknown, dyn1: unknown): unknown {
+  const strictP = al_vec_ref(state, 10n);
+  const all = cons(tval, ts);
+  const sub = head(dyn1);
+  const mustClose = (
+    al_truthy(strictP)
+      ? strictP
+      : al_or(
+        xaGtypAnyTypedPidP(all, sub),
+        () => ((!(al_truthy(xaGtypAnyNegP(all, sub)))) ? xaGtypTypeHasEffP(all) : null)
+      )
+  );
+  if ((!al_truthy(mustClose))) {
+    return cons(xaGtypVecsetWiden(t0, tval, ["g", "vec", [null]], sub), dyn1);
+  } else {
+    const jr = xaGtypJoinList(all, dyn1, strictP);
+    const jt = head(jr);
+    const dyn2 = tail(jr);
+    const el = (
+      ((jt === null) || al_equal(jt, "__het__") || al_truthy(xaGtypJaP(jt)))
+        ? xaGtypMkOr(xaGtypResolveList(all, head(dyn2), null))
+        : jt
+    );
+    return cons(["g", "vec", [el]], dyn2);
+  }
+}
+
+/**
+ * Types a dynamic-index read of heterogeneous vector literal slots `lits`: closes to a union when any slot carries
+ * positive effects (without negative obligations) or typed pids so effects and `(pid M)` protocols never erase to
+ * `any`, while preserving gradual `ja` (and the documented `lib/result` dynamic-index coercion) for plain values.
+ */
+export function xaGtypVecrefHetDyn(lits: unknown, state: unknown, dyn1: unknown): unknown {
+  const sub = head(dyn1);
+  if ((!pairp(lits))) {
+    return cons(null, dyn1);
+  } else if ((al_truthy(xaGtypAnyTypedPidP(lits, sub)) ||
+    ((!(al_truthy(xaGtypAnyNegP(lits, sub)))) && al_truthy(xaGtypTypeHasEffP(lits))))) {
+    const jr = xaGtypJoinList(lits, dyn1, al_vec_ref(state, 10n));
+    const jt = head(jr);
+    const dyn2 = tail(jr);
+    const el = (
+      ((jt === null) || al_equal(jt, "__het__") || al_truthy(xaGtypJaP(jt)))
+        ? xaGtypMkOr(xaGtypResolveList(lits, head(dyn2), null))
+        : jt
+    );
+    return cons(el, dyn2);
+  } else {
+    return cons(xaGtypMkJa(xaGtypResolveList(lits, sub, null)), dyn1);
+  }
+}
+
+/**
+ * Types a dynamic-index or slot-0 `(vec-ref|at nom idx)` on a nominal struct/ADT `t0`: slot 0 yields its header
+ * type (`sym` for structs, `i64` for ADTs); a dynamic index under `--strict-types` (or when fields carry positive
+ * effects without negative obligations, or typed pids) closes to the union of the header and all field types.
+ */
+export function xaGtypVecrefNomDyn(hn: unknown, t0: unknown, idx: unknown, state: unknown, dyn1: unknown): unknown {
+  const st0 = al_vec_ref(state, 3n);
+  const nm = ((stringp(t0) && al_truthy(xaTypIsStructP(t0))) ? al_sub(t0, 7n, al_len(t0)) : ((pairp(t0) &&
+    al_equal(head(t0), "g") &&
+    (!(al_truthy(xaStrIn(nth(1n, t0), "vec", "list", "pvec", "map", "pair", "tuple", "pid", "future")))) &&
+    (xaGtrecNameP(nth(1n, t0)) === null)) ? nth(1n, t0) : null));
+  const tm = ((nm === null) ? null : xaSbGetVal((" ?typmeta:" + nm), st0));
+  if ((tm === null)) {
+    return xaGtypVecrefNegChk(hn, t0, idx, state, xaGtypEvalVecrefPrim(t0, dyn1));
+  } else {
+    const hdrTy = (al_truthy(nth(3n, tm)) ? "i64" : "sym");
+    if ((numberp(idx) && (!f64p(idx)) && al_equal(idx, 0n))) {
+      return cons(hdrTy, dyn1);
+    } else {
+      const tmap = (pairp(t0) ? xaGtypBindTmap(nth(1n, tm), nth(2n, t0), null) : xaGtypTmOwnTmap(tm));
+      const rawts = (al_truthy(nth(3n, tm)) ? xaDataVarsRawTypes(nth(2n, tm), null) : nth(2n, tm));
+      const ftys = xaGtypRawList(rawts, tmap, st0, null);
+      const all = cons(hdrTy, ftys);
+      const sub = head(dyn1);
+      if ((al_truthy(al_vec_ref(state, 10n)) ||
+        al_truthy(xaGtypAnyTypedPidP(all, sub)) ||
+        ((!(al_truthy(xaGtypAnyNegP(all, sub)))) && al_truthy(xaGtypTypeHasEffP(all))))) {
+        return cons(xaGtypMkOr(xaGtypResolveList(all, sub, null)), dyn1);
+      } else {
+        return xaGtypVecrefNegChk(hn, t0, idx, state, xaGtypEvalVecrefPrim(t0, dyn1));
+      }
+    }
   }
 }
 
