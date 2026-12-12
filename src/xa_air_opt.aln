@@ -2320,22 +2320,25 @@
     (let ((v (car ks)))
       (xa-air-opt-licm-ib-join (cdr ks) ge0 ltm (if (has ge0 v) (put acc v (get ltm v)) acc)))))
 
-;; Extract `idx-vname -> K` (`0 <= idx < K`) proven on the sole true-arm predecessor edge entering `pre`.
+;; Extract `idx-vname -> K` (`0 <= idx < K`) proven on the sole true-arm predecessor edge entering non-entry `pre`.
 (def- xa-air-opt-licm-cstr-ib-pre (pre preds-m blocks bm)
-  (if (not (numberp pre))
+  (if (not (and (numberp pre) (fx> pre 0)))
     nil
     (let ((ps (get preds-m pre)))
       (if (not (and (pairp ps) (null (cdr ps))))
         nil
         (let* ((dp (car ps))
+               (pre-nm (xa-air-blk-name (vec-ref blocks pre)))
                (dblk (vec-ref blocks dp))
                (term (xa-air-blk-term dblk))
                (targs (if (null term) nil (xa-air-term-args term))))
-          (if (not (and (not (null term))
+          (if (not (and (not (fx= dp pre))
+                        (not (null term))
                         (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br")
                         (fx= (xa-list-len targs) 3)
                         (xa-air-opt-licm-var-p (nth 0 targs))
-                        (equal (nth 1 (nth 1 targs)) (xa-air-blk-name (vec-ref blocks pre)))))
+                        (equal (nth 1 (nth 1 targs)) pre-nm)
+                        (not (equal (nth 1 (nth 2 targs)) pre-nm))))
             nil
             (let* ((dins (get bm dp))
                    (dmap (xa-air-opt-licm-blk-dmap dins 0 (vec-len dins) (map)))
@@ -2385,6 +2388,33 @@
           (let* ((slen (get (cdr ccx) (xa-air-opt-licm-resolve (nth 1 s) (vec-ref cx 8) 0)))
                  (k (get (car ccx) (xa-air-opt-licm-resolve (nth 1 ix) (vec-ref cx 8) 0))))
             (and (numberp slen) (numberp k) (fx> k 0) (fx<= k slen))))))))
+
+;; Immutable-string `l.loadx` LICM fixtures: guarded non-entry preheader (moves), both-arms `br ok pre pre` (stays),
+;; and block-0 entry preheader guarded only by a backedge (stays).
+(def xa-air-opt-licm-st-cstr-src ()
+  (cat
+    "  (func licm_cstr_ok ((o i64) (m i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n"
+    "    (block entry ((o i64) (m i64)) (= (ok b1) (l.ult o (i 8))) (br ok pre bail))\n"
+    "    (block pre () (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8)) (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body done))\n"
+    "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n"
+    "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n"
+    "    (block bail () (ret (i -1))) (block done () (ret acc)))\n"
+    "  (func licm_cstr_both ((o i64) (m i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n"
+    "    (block entry ((o i64) (m i64)) (= (ok b1) (l.ult o (i 8))) (br ok (pre (i 1)) (pre (i 2))))\n"
+    "    (block pre ((t0 i64)) (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8)) (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body done))\n"
+    "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n"
+    "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n"
+    "    (block done () (ret acc)))\n"
+    "  (func licm_cstr_pre0 ((o i64) (m i64) (k i64)) -> (i64) (attrs (effects read trap div) loop-opt)\n"
+    "    (block entry ((o i64) (m i64) (k i64)) (= (s val) (h.const (data licm_d)) (facts (kind string)) (attr slen 8))\n"
+    "      (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i m)) (br c body after))\n"
+    "    (block body () (= (b i8) (l.loadx (type i8) s o (i 1) (i 14))) (= (bi i64) (l.zext (type i64) b))\n"
+    "      (= (a2 i64) (l.add acc bi)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n"
+    "    (block after () (= (ok b1) (l.ult o (i 8))) (= (k2 i64) (l.sub k (i 1))) (br ok (entry o m k2) done))\n"
+    "    (block done () (ret acc)))\n"))
 
 ;; Box-sinking fixtures: a loop box read only by an error trap, a do-while box read only after the loop, a box read only
 ;; by a cold call, a box read only by an unboxing load (forwarded, then deleted), a loop memo box read only on a rare
@@ -2918,5 +2948,7 @@
   (if (or (pairp sites) (not (pairp (cdr vps))))
     (if (and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps pl0)
     (let ((sub (xa-air-ptw-filter-vps vps (xa-air-ptw-caller-used cs cands vps (map)) nil)))
-      (if (pairp sub) sub
-        (if (and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps pl0)))))
+      (cond
+        ((pairp sub) sub)
+        ((and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps)
+        (t pl0)))))
