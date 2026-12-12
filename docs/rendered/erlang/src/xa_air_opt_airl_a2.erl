@@ -3453,7 +3453,7 @@ xa_air_opt_dp_fast_sub(One, Op, Dty, Args, Facts, Attrs, Valtbl, PtrM, AddM0) ->
                             false -> al_cons(hit, Hit_1)
                         end
                 end;
-                false -> nil
+                false -> xa_air_opt_r2_dp_bw_mul_sub(Op, Args, Valtbl, AddM0)
             end
         end
     end.

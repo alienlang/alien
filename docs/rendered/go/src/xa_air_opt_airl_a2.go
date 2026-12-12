@@ -3421,7 +3421,7 @@ func xaAirOptDpFastSub(one any, op any, dty any, args any, facts any, attrs any,
 			}
 		}
 	} else {
-		return nil
+		return xaAirOptR2DpBwMulSub(op, args, valtbl, addM0)
 	}
 }
 

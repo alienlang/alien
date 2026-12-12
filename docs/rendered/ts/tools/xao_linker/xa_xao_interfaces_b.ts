@@ -1674,12 +1674,12 @@ export function xalPreludeMacroOwners(preTxt: string, nUnits: bigint, acc: Reado
  * Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
  * when some unit declares a trait.
  */
-/** @caps !fs-ro */
+/** @caps (!fs-ro !try) */
 export function xalMacroOwnerMap(paths: XalStrlist, i: bigint, acc: ReadonlyMap<string, bigint>): unknown {
   if ((paths === null)) {
     return acc;
   } else {
-    const src = readFile(head(paths));
+    const src = xalReadInput(head(paths));
     return xalMacroOwnerMap(tail(paths), al_wrap((i + 1n)), (stringp(src) ? xalPutOwner(xalSrcMacroNames(src), i, acc) : acc));
   }
 }

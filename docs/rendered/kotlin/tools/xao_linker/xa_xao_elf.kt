@@ -1648,14 +1648,14 @@ fun xalReadManifestLoop(text: String, pos: Long, n: Long, manDir: String, acc: X
             return xalReadManifestLoop(text, nxt, n, manDir, acc)
         } else {
             val line = sub(text, l0, l1)
-            if (xalStatQuiet(line) != null) {
+            if (xalRegStatP(xalStatQuiet(line)) != null) {
                 return xalReadManifestLoop(text, nxt, n, manDir, Pair(line, acc))
             } else {
                 val rel = xalPathJoin(manDir, line)
-                if (xalStatQuiet(rel) != null) {
+                if (xalRegStatP(xalStatQuiet(rel)) != null) {
                     return xalReadManifestLoop(text, nxt, n, manDir, Pair(rel, acc))
                 } else {
-                    return Pair(null, "Manifest entry not found: " + line)
+                    return Pair(null, "Manifest entry not found or not a regular file: " + line)
                 }
             }
         }
@@ -1702,17 +1702,22 @@ fun xalDupDefName(f: Any?): Any? {
 }
 
 // Parse and check a list of manifest source files for cross-file duplicate definitions.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 fun xalDupScanFiles(paths: XalStrlist, seen: Map<String, Pair<String, Any?>>, strict: Boolean): Any? {
     if (paths == null) {
         return null
     } else {
-        val pr = xalDupParse(readFile(paths.first))
-        val r = if (pr.first != null) xalDupMergeOne(xalDupExtractDefs(pr.second, null), paths.first, seen, strict) else seen
-        if (stringp(r)) {
-            return r
+        val src = xalReadInput(paths.first)
+        if (src == null) {
+            return "Cannot read source during duplicate check: " + paths.first
         } else {
-            return xalDupScanFiles(paths.second, r, strict)
+            val pr = xalDupParse(src)
+            val r = if (pr.first != null) xalDupMergeOne(xalDupExtractDefs(pr.second, null), paths.first, seen, strict) else seen
+            if (stringp(r)) {
+                return r
+            } else {
+                return xalDupScanFiles(paths.second, r, strict)
+            }
         }
     }
 }
@@ -2114,10 +2119,10 @@ fun xalManifestDupErrPar(paths: Any?, workers: Any?): Any? {
     }
 }
 
-// Read and resolve all source file paths from an Alien manifest file.
+// Read and resolve all source file paths from a regular Alien manifest file.
 // !caps: (!fs-ro !try)
 fun xalReadManifest(manifestPath: String): Any? {
-    val text = if (xalStatQuiet(manifestPath) == null) null else xalReadInput(manifestPath)
+    val text = xalReadRegular(manifestPath)
     if (text == null) {
         return Pair(null, "Manifest file not found or unreadable: " + manifestPath)
     } else {

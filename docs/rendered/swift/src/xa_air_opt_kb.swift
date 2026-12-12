@@ -1014,17 +1014,21 @@ func xaAirOptKbStepL(_ ins: Any?, _ opstr: Any?, _ valtbl: Any?, _ avM: Any?, _ 
                 return nil
             }
         } else if (dty == "i64" || dty == "val") {
-            let av = xaAirOptKbXfer(opstr, args, avM, foldM, slenM, valtbl)
-            if av == nil {
+            if xaAirOptR2HoistedVarP(dn) != nil {
                 return nil
             } else {
-                return [
-                    avM.merging([dn: av]) { _, new in new },
-                    foldM,
-                    slenM,
-                    specM,
-                    (cand != nil || (xaAirOptKbCandP(ins, opstr, av, avM)) != nil)
-                ]
+                let av = xaAirOptKbXfer(opstr, args, avM, foldM, slenM, valtbl)
+                if av == nil {
+                    return nil
+                } else {
+                    return [
+                        avM.merging([dn: av]) { _, new in new },
+                        foldM,
+                        slenM,
+                        specM,
+                        (cand != nil || (xaAirOptKbCandP(ins, opstr, av, avM)) != nil)
+                    ]
+                }
             }
         } else {
             return nil
@@ -1751,7 +1755,9 @@ func xaAirOptKbChainP(_ insts: [Any], _ i: Int64, _ args: Any?) -> Any? {
     let op = (d == nil ? "" : xaAirOptKbOpOf(d.1))
     let d2 = (op == "l.val.bits" ? xaAirOptKbNearIns(insts, d.0, xaAirInstArgs(d.1).0) : nil)
     let d3 = ((pairp(d2) && xaAirOptKbOpOf(d2.1) == "l.fix.word") ? xaAirOptKbNearIns(insts, d2.0, xaAirInstArgs(d2.1).0) : d)
-    return (pairp(d3) && (xaAirOptKbLinkShapeP(xaAirOptKbOpOf(d3.1), xaAirInstArgs(d3.1))) != nil)
+    return (pairp(d3) &&
+        ((xaAirOptKbLinkShapeP(xaAirOptKbOpOf(d3.1), xaAirInstArgs(d3.1))) != nil ||
+            xaAirOptKbOpOf(d3.1) == "l.mul"))
 }
 
 /// True for `(l.load (type i64) v (i 6))` reading the length word of an `h.const` string with a recorded length.
@@ -1867,6 +1873,8 @@ func xaAirOptKbDefAv(_ v: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
         if (op == "l.and" ||
             op == "l.shr" ||
             op == "l.sar" ||
+            op == "l.shl" ||
+            op == "l.mul" ||
             op == "l.zext" ||
             op == "l.sext" ||
             op == "call.rt") {
@@ -1941,6 +1949,7 @@ func xaAirOptKbScanInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?,
                 ((c2 == 97 || c2 == 115) &&
                     (xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins))) != nil &&
                     (xaAirOptKbChainP(insts, i, xaAirInstArgs(ins))) != nil) ||
+                (xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks)) != nil ||
                 ((xaAirOptKbCmpOpP(opstr, c2)) != nil &&
                     (xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks)) != nil))) {
             return xaAirOptKbScanInsts(insts, i + 1, n, valtbl, blocks, flags | 1)
@@ -2470,7 +2479,7 @@ func xaAirOptLEvalBin64(_ opstr: Any?, _ a: Any?, _ b: Any?) -> Any? {
     } else if opstr == "l.sar" {
         return (true, xaAirOptKbSar(a, xaAirOptKbShcount(b)))
     } else {
-        return nil
+        return xaAirOptR2EvalBin64Arith(opstr, a, b)
     }
 }
 
@@ -2543,7 +2552,7 @@ func xaAirOptLSrRecordBitDef(_ defM: Any?, _ d0: Any?, _ opstr: Any?, _ a0: Any?
         String(xaAirVOpType(a1, valtbl)) == "i64") {
         return defM.merging([d0: ["or", a0, a1]]) { _, new in new }
     } else {
-        return defM
+        return xaAirOptR2RecMulDef(defM, d0, opstr, a0, a1, ca, cb, valtbl)
     }
 }
 

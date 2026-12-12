@@ -1214,6 +1214,7 @@ xaire_tests_23_vred(Acc) ->
     FBig = xaire_parse_cli(["--fuel", "99999999999999999999999"], xaire_default_cfg()),
     FOvf = xaire_parse_cli(["--fuel", "1152921504606846976"], xaire_default_cfg()),
     FNeg = xaire_parse_cli(["--fuel", "-5"], xaire_default_cfg()),
+    FNegz = xaire_parse_cli(["--fuel", "-0"], xaire_default_cfg()),
     FOk = xaire_parse_cli(["--fuel", "1000"], xaire_default_cfg()),
     CliOk = case al_null(al_car(FBig)) of
         true ->
@@ -1221,9 +1222,13 @@ xaire_tests_23_vred(Acc) ->
                 true ->
                     case al_null(al_car(FNeg)) of
                         true ->
-                            case al_truthy(al_car(FOk)) of
+                            case al_null(al_car(FNegz)) of
                                 true ->
-                                    (maps:get("fuel", al_cdr(FOk), nil) =:= 1000);
+                                    case al_truthy(al_car(FOk)) of
+                                        true ->
+                                            (maps:get("fuel", al_cdr(FOk), nil) =:= 1000);
+                                        false -> nil
+                                    end;
                                 false -> nil
                             end;
                         false -> nil

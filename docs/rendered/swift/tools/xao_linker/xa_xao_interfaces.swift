@@ -14,22 +14,26 @@ func xalDispatchInit<A>(_ pids: [Any /* pid */], _ jobs: [A], _ pending: Int64) 
 }
 
 /// 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
-/// Read a source file under xa-try, returning nil on I/O error.
+/// Read a regular source file under xa-try, returning nil on missing, non-regular (dir/FIFO/device), or I/O error.
 // !caps: (!fs-ro !try)
 func xalReadInput(_ path: String) -> Any? {
-    let result = xaTry({ readFile(path) })
-    if result[0] == "ok" {
-        return result[1]
-    } else {
+    if !(xalRegStatP(xalStatQuiet(path)) != nil) {
         return nil
+    } else {
+        let result = xaTry({ readFile(path) })
+        if result[0] == "ok" {
+            return result[1]
+        } else {
+            return nil
+        }
     }
 }
 
-/// Stat and read a non-directory file without !try for worker actor contexts.
+/// Stat and read a regular file without !try for worker actor contexts (rejecting directories, FIFOs, and devices).
 // !caps: !fs-ro
 func xalReadInputNotry(_ path: String) -> Any? {
     let st = sysStat(path)
-    if (st == nil || (nth(3, st)) != nil) {
+    if !(xalRegStatP(st) != nil) {
         return nil
     } else {
         return readFile(path)
@@ -46,8 +50,8 @@ func xalHashBatchLoop(_ items: [XalIntstrpair], _ acc: XalVeclist) -> [Any] {
         let idx = it.0
         let p = it.1
         let st = xalStatQuiet(p)
-        if st == nil {
-            return ["err", "Source file not found or inaccessible: " + p]
+        if !(xalRegStatP(st) != nil) {
+            return ["err", "Source file not found or not a regular file: " + p]
         } else {
             let sz = st.0
             let mt = cadr(st)
@@ -164,8 +168,8 @@ func xalHashSeqFstatsSrcs(_ paths: XalStrlist, _ idx: Int64, _ acc: XalVeclist, 
     } else {
         let p = paths.0
         let st = xalStatQuiet(p)
-        if st == nil {
-            return (nil, nil, "Source file not found or inaccessible: " + p)
+        if !(xalRegStatP(st) != nil) {
+            return (nil, nil, "Source file not found or not a regular file: " + p)
         } else {
             let sz = st.0
             let mt = cadr(st)
@@ -195,7 +199,7 @@ private func xalHashSeqFstatsPre(_ psts: [Any], _ idx: Int64, _ acc: XalVeclist,
             return (nil, nil, "Cannot read source file: " + p)
         } else {
             let st = (Int64(src.count) == st0.0 ? st0 : xalStatQuiet(p))
-            if st == nil {
+            if !(xalRegStatP(st) != nil) {
                 return (nil, nil, "Cannot stat source file: " + p)
             } else {
                 let sz = st.0
@@ -216,7 +220,7 @@ private func xalSourceWorkCollect(_ paths: XalStrlist, _ remaining: Int64, _ acc
     } else {
         let p = paths.0
         let st = xalStatQuiet(p)
-        if (st == nil || st.0 >= remaining) {
+        if (!(xalRegStatP(st) != nil) || st.0 >= remaining) {
             return nil
         } else {
             return xalSourceWorkCollect(paths.1, remaining - st.0, ((p, st), acc))

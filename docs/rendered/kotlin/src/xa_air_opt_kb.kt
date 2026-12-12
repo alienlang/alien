@@ -1211,17 +1211,21 @@ fun xaAirOptKbStepL(ins: Any?, opstr: Any?, valtbl: Any?, avM: Any?, foldM: Any?
                 }
             }
             (dty == "i64" || dty == "val") -> {
-                val av = xaAirOptKbXfer(opstr, args, avM, foldM, slenM, valtbl)
-                if (av == null) {
+                if (xaAirOptR2HoistedVarP(dn) != null) {
                     return null
                 } else {
-                    return listOf(
-                        (avM + (dn to av)),
-                        foldM,
-                        slenM,
-                        specM,
-                        (cand != null || (xaAirOptKbCandP(ins, opstr, av, avM)) != null)
-                    )
+                    val av = xaAirOptKbXfer(opstr, args, avM, foldM, slenM, valtbl)
+                    if (av == null) {
+                        return null
+                    } else {
+                        return listOf(
+                            (avM + (dn to av)),
+                            foldM,
+                            slenM,
+                            specM,
+                            (cand != null || (xaAirOptKbCandP(ins, opstr, av, avM)) != null)
+                        )
+                    }
                 }
             }
             else -> {
@@ -2025,7 +2029,8 @@ fun xaAirOptKbChainP(insts: List<Any?>, i: Long, args: Any?): Any? {
     val d2 = if (op == "l.val.bits") xaAirOptKbNearIns(insts, d.first, xaAirInstArgs(d.second).first) else null
     val d3 = if (pairp(d2) && xaAirOptKbOpOf(d2.second) == "l.fix.word") xaAirOptKbNearIns(insts, d2.first, xaAirInstArgs(d2.second).first) else d
     return (pairp(d3) &&
-        (xaAirOptKbLinkShapeP(xaAirOptKbOpOf(d3.second), xaAirInstArgs(d3.second))) != null)
+        ((xaAirOptKbLinkShapeP(xaAirOptKbOpOf(d3.second), xaAirInstArgs(d3.second))) != null ||
+            xaAirOptKbOpOf(d3.second) == "l.mul"))
 }
 
 // True for `(l.load (type i64) v (i 6))` reading the length word of an `h.const` string with a recorded length.
@@ -2156,6 +2161,8 @@ fun xaAirOptKbDefAv(v: Any?, valtbl: Any?, blocks: Any?): Any? {
         if (op == "l.and" ||
             op == "l.shr" ||
             op == "l.sar" ||
+            op == "l.shl" ||
+            op == "l.mul" ||
             op == "l.zext" ||
             op == "l.sext" ||
             op == "call.rt") {
@@ -2237,6 +2244,7 @@ fun xaAirOptKbScanInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, block
                     ((c2 == 97L || c2 == 115L) &&
                         (xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins))) != null &&
                         (xaAirOptKbChainP(insts, i, xaAirInstArgs(ins))) != null) ||
+                    (xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks)) != null ||
                     ((xaAirOptKbCmpOpP(opstr, c2)) != null &&
                         (xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks)) != null))) -> {
                 return xaAirOptKbScanInsts(insts, i + 1L, n, valtbl, blocks, flags or 1L)
@@ -2823,7 +2831,7 @@ fun xaAirOptLEvalBin64(opstr: Any?, a: Any?, b: Any?): Any? {
             return Pair(true, xaAirOptKbSar(a, xaAirOptKbShcount(b)))
         }
         else -> {
-            return null
+            return xaAirOptR2EvalBin64Arith(opstr, a, b)
         }
     }
 }
@@ -2917,7 +2925,7 @@ fun xaAirOptLSrRecordBitDef(defM: Any?, d0: Any?, opstr: Any?, a0: Any?, a1: Any
             return (defM + (d0 to listOf("or", a0, a1)))
         }
         else -> {
-            return defM
+            return xaAirOptR2RecMulDef(defM, d0, opstr, a0, a1, ca, cb, valtbl)
         }
     }
 }
