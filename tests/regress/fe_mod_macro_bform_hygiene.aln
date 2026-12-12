@@ -1,0 +1,53 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Module macro hygiene for if-some, when-some, if-match, and when-match when local binders share names
+;; with module helpers (both quasiquote templates and programmatic macro output resolution).
+
+(module M
+  (export run-is run-ist run-ws run-im run-wm run-prog make-p make-b)
+  (struct P (a i64))
+  (data Box (Mk (v i64)))
+  (def make-b ((n i64)) -> Box (Mk n))
+  (def- x () -> i64 99)
+  (def- v () -> i64 88)
+  (def- inc ((n i64)) -> i64 (+ n 1))
+  (defmacro m-is (e)
+    `(if-some (x ,e) (inc x) (x)))
+  (defmacro m-ist (e)
+    `(if-some (((x P) ,e)) (p-a x) (x)))
+  (defmacro m-ws (e)
+    `(when-some ((x ,e) (y (+ x 1))) (inc y)))
+  (defmacro m-im (e)
+    `(if-match (Mk v) ,e (+ v 1) (v)))
+  (defmacro m-wm (e)
+    `(when-match (Mk v) ,e (+ v 10)))
+  (defmacro m-prog (e)
+    (let ((sx (sym "x")))
+      (list (sym "if-some") (list sx e) (list (sym "inc") sx) (list (sym "x")))))
+  ;; Invokes m-is over an optional integer.
+  (def run-is ((n (? i64))) -> i64 (m-is n))
+  ;; Invokes m-ist over an optional module struct.
+  (def run-ist ((p (? P))) -> i64 (m-ist p))
+  ;; Invokes m-ws over an optional integer.
+  (def run-ws ((n (? i64))) -> (? i64) (m-ws n))
+  ;; Invokes m-im over a module ADT value.
+  (def run-im ((b Box)) -> i64 (m-im b))
+  ;; Invokes m-wm over a module ADT value.
+  (def run-wm ((b Box)) -> (? i64) (m-wm b))
+  ;; Invokes m-prog over an optional integer.
+  (def run-prog ((n (? i64))) -> i64 (m-prog n)))
+
+(import M)
+
+;; Verifies every module-macro binding form keeps binders local while resolving module helpers.
+(def main () -> (list any)
+  (list
+    (M/run-is 10)
+    (M/run-is nil)
+    (M/run-ist (M/make-p 7))
+    (M/run-ist nil)
+    (M/run-ws 10)
+    (M/run-ws nil)
+    (M/run-im (M/make-b 20))
+    (M/run-wm (M/make-b 20))
+    (M/run-prog 30)
+    (M/run-prog nil)))

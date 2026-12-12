@@ -1644,7 +1644,7 @@
          ((> n 3) (error "if-some: expected at most 1 else expression"))
          (t (xa-mpat-if-some "if-some" (car args) (nth 1 args) (if (equal n 3) (nth 2 args) nil) gid))))
       ((equal hn "when-some")
-       (if (< n 1)
+       (if (< n 2)
          (error "when-some: expected (var expr) or ((var expr) ...) with valid variable symbols")
          (xa-mpat-if-some "when-some" (car args) (xa-mac-mk-progn (cdr args)) nil gid)))
       ((equal hn "if-match")
@@ -1654,7 +1654,7 @@
                  (list '__xa_msyn (if (equal n 4) (nth 3 args) nil)))
            gid)))
       (t
-       (if (< n 2)
+       (if (< n 3)
          (error "when-match: expected (when-match pattern expr body ...)")
          (cons (list 'match (nth 1 args) (list (car args) (xa-mac-mk-progn (cdr (cdr args)))) (list '__xa_msyn nil))
            gid))))))
