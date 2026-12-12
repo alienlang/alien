@@ -9244,6 +9244,7 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
     size_t ws_cap = fs->ws_cap_bytes ? fs->ws_cap_bytes : RT_FP4_LT_WORKSPACE_BYTES;
     if (ok && lt->heuristic(lt->handle, f.op, f.la, f.lb, f.lc, f.lc,
                             fs->pref, RT_FP4_LT_HEUR_MAX, hs, &cnt) == CUBLAS_STATUS_SUCCESS && cnt > 0) {
+        if (cnt > RT_FP4_LT_HEUR_MAX) cnt = RT_FP4_LT_HEUR_MAX;
         int best_i = -1;
         for (int i = 0; i < cnt; ++i) {
             if (hs[i].state == CUBLAS_STATUS_SUCCESS && hs[i].workspace_size <= ws_cap) {
@@ -9313,7 +9314,7 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
                             st->cu.cuEventRecord(fs->ev_stop, st->cu.stream) != CUDA_SUCCESS ||
                             st->cu.cuEventSynchronize(fs->ev_stop) != CUDA_SUCCESS ||
                             st->cu.cuEventElapsedTime(&p_ms, fs->ev_start, fs->ev_stop) != CUDA_SUCCESS ||
-                            p_ms <= 0.0f) continue;
+                            !(p_ms > 0.0f && isfinite(p_ms))) continue;
                         p_ms /= (float)probe_rep;
                         if (n_top < 4 || p_ms < top_ms[n_top - 1]) {
                             int pos = n_top < 4 ? n_top++ : 3;
@@ -9356,7 +9357,7 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
                                 st->cu.cuEventRecord(fs->ev_stop, st->cu.stream) != CUDA_SUCCESS ||
                                 st->cu.cuEventSynchronize(fs->ev_stop) != CUDA_SUCCESS ||
                                 st->cu.cuEventElapsedTime(&ms_s[s], fs->ev_start, fs->ev_stop) != CUDA_SUCCESS ||
-                                ms_s[s] <= 0.0f) {
+                                !(ms_s[s] > 0.0f && isfinite(ms_s[s]))) {
                                 ok_c = false; break;
                             }
                             ms_s[s] /= (float)n_rep;
@@ -9397,7 +9398,7 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
                             st->cu.cuEventRecord(fs->ev_stop, st->cu.stream) != CUDA_SUCCESS ||
                             st->cu.cuEventSynchronize(fs->ev_stop) != CUDA_SUCCESS ||
                             st->cu.cuEventElapsedTime(&ms, fs->ev_start, fs->ev_stop) != CUDA_SUCCESS ||
-                            ms <= 0.0f) continue;
+                            !(ms > 0.0f && isfinite(ms))) continue;
                         ms *= 0.5f;
                         if (n_top < 4 || ms < top_ms[n_top - 1]) {
                             int pos = n_top < 4 ? n_top++ : 3;
@@ -9434,7 +9435,7 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
                                 st->cu.cuEventRecord(fs->ev_stop, st->cu.stream) != CUDA_SUCCESS ||
                                 st->cu.cuEventSynchronize(fs->ev_stop) != CUDA_SUCCESS ||
                                 st->cu.cuEventElapsedTime(&ms_s[s], fs->ev_start, fs->ev_stop) != CUDA_SUCCESS ||
-                                ms_s[s] <= 0.0f) { ok_c = false; break; }
+                                !(ms_s[s] > 0.0f && isfinite(ms_s[s]))) { ok_c = false; break; }
                             ms_s[s] *= 0.5f;
                         }
                         if (!ok_c) continue;
