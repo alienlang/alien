@@ -2807,10 +2807,14 @@ def xa_air_rt_s_unroll_body_ok_p(wl, v, lim: int):
                         sym("load-u16"),
                         sym("load-u32"),
                         sym("load-u64"),
-                        sym("put-u8!"),
+                        sym("put!"),
                         sym("put-u16!"),
                         sym("put-u32!"),
-                        sym("put-u64!")
+                        sym("put-u64!"),
+                        sym("atomic-load-acq-u64"),
+                        sym("atomic-store-rel-u64!"),
+                        sym("atomic-xadd-u64!"),
+                        sym("atomic-cas-u64!")
                     ]
                 )) and
                 pairp(tail(f)) and
@@ -2837,10 +2841,14 @@ def xa_air_rt_s_subst_keep_n(hd):
             sym("load-u16"),
             sym("load-u32"),
             sym("load-u64"),
-            sym("put-u8!"),
+            sym("put!"),
             sym("put-u16!"),
             sym("put-u32!"),
-            sym("put-u64!")
+            sym("put-u64!"),
+            sym("atomic-load-acq-u64"),
+            sym("atomic-store-rel-u64!"),
+            sym("atomic-xadd-u64!"),
+            sym("atomic-cas-u64!")
         ]
     )):
         return 2
@@ -2868,7 +2876,7 @@ def xa_air_rt_s_push_tagged_rev(rxs, rest):
     else:
         return xa_air_rt_s_push_tagged_rev(tail(rxs), cons(head(rxs), rest))
 
-# Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+# Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
 # local
 def xa_air_rt_s_push_binds(binds, rest):
     return xa_air_rt_s_push_binds_rev(reverse(binds), cons(cons(sym("up"), xa_list_len(binds)), rest))
@@ -2881,7 +2889,10 @@ def xa_air_rt_s_push_binds_rev(rbs, rest):
     else:
         b = head(rbs)
         return xa_air_rt_s_push_binds_rev(tail(rbs), (
-            xa_air_rt_s_push_form(b, 1, cons(cons(sym("up"), xa_list_len(b)), rest))
+            (
+                lambda n:
+                    xa_air_rt_s_push_form(b, (2 if (n >= 3) else 1), cons(cons(sym("up"), n), rest))
+            )(xa_list_len(b))
             if (pairp(b) and pairp(tail(b)))
             else cons(cons(sym("lit"), b), rest)
         ))

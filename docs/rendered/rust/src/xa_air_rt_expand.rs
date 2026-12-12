@@ -3191,10 +3191,14 @@ fn xa_air_rt_s_unroll_body_ok_p(wl: Val, v: Val, lim: i64) -> Val {
                         sym("load-u16"),
                         sym("load-u32"),
                         sym("load-u64"),
-                        sym("put-u8!"),
+                        sym("put!"),
                         sym("put-u16!"),
                         sym("put-u32!"),
-                        sym("put-u64!")
+                        sym("put-u64!"),
+                        sym("atomic-load-acq-u64"),
+                        sym("atomic-store-rel-u64!"),
+                        sym("atomic-xadd-u64!"),
+                        sym("atomic-cas-u64!")
                     ]
                 ))) &&
                 pairp(tail(f)) &&
@@ -3225,10 +3229,14 @@ fn xa_air_rt_s_subst_keep_n(hd: Val) -> Val {
             sym("load-u16"),
             sym("load-u32"),
             sym("load-u64"),
-            sym("put-u8!"),
+            sym("put!"),
             sym("put-u16!"),
             sym("put-u32!"),
-            sym("put-u64!")
+            sym("put-u64!"),
+            sym("atomic-load-acq-u64"),
+            sym("atomic-store-rel-u64!"),
+            sym("atomic-xadd-u64!"),
+            sym("atomic-cas-u64!")
         ]
     ))) {
         2
@@ -3263,7 +3271,7 @@ fn xa_air_rt_s_push_tagged_rev(rxs: Val, rest: Val) -> Val {
     }
 }
 
-/// Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+/// Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
 // local
 fn xa_air_rt_s_push_binds(binds: Val, rest: Val) -> Val {
     xa_air_rt_s_push_binds_rev(reverse(binds), cons(cons(sym("up"), xa_list_len(binds)), rest))
@@ -3277,7 +3285,10 @@ fn xa_air_rt_s_push_binds_rev(rbs: Val, rest: Val) -> Val {
     } else {
         let b = head(rbs);
         xa_air_rt_s_push_binds_rev(tail(rbs), if (pairp(b) && pairp(tail(b))) {
-            xa_air_rt_s_push_form(b, 1, cons(cons(sym("up"), xa_list_len(b)), rest))
+            {
+                let n = xa_list_len(b);
+                xa_air_rt_s_push_form(b, (if (n >= 3) { 2 } else { 1 }), cons(cons(sym("up"), n), rest))
+            }
         } else {
             cons(cons(sym("lit"), b), rest)
         })
