@@ -26,20 +26,7 @@
         (fx- (fx* 3 (fxshr n 2))
              (if (fx= (byte s (fx- j 1)) 61) (if (fx= (byte s (fx- j 2)) 61) 2 1) 0)))))
 
-  ;; Checks a nonempty rank record before taking a Base64 slice.
-  (def- rank-line ((s str) (i i64) (end i64) (next i64) (l m/BpeLimits) (p pre/Pattern)
-                    (left i64) (budget i64) (entries (list (pair str i64)))) -> (res/Result m/BpeModel str)
-    (let* ((gap (if (fx<= end (fx+ i 1400)) (bytes-find-byte-in s i end 32) -1))
-           (count (if (and (fx> gap i) (fx< gap end)) (b64-size s i gap) -1))
-           (id (if (and (fx> count 0) (fx< (fx+ gap 1) end))
-                 (digits s (fx+ gap 1) end 0 (m/bpelimits-id l)) -1)))
-      (if (or (fx<= left 0) (fx<= count 0) (fx> count (m/bpelimits-token l)) (fx> count budget) (fx< id 0))
-        (res/Err "bpe: invalid tiktoken rank line or limit exceeded")
-        (match (crypto/base64-decode (sub s i gap))
-          ((res/Err _) (res/Err "bpe: invalid rank token Base64"))
-          ((res/Ok b) (rank-lines s next l p (fx- left 1) (fx- budget count) (cons (cons b id) entries)))))))
-
-  ;; Skips empty LF/CRLF lines, including at EOF, without spending any entry or byte budget.
+  ;; Parses nonempty LF/CRLF tiktoken rank lines in one self-tail-recursive loop (O(1) Wasm32 stack).
   (def- rank-lines ((s str) (i i64) (l m/BpeLimits) (p pre/Pattern) (left i64) (budget i64)
                     (entries (list (pair str i64)))) -> (res/Result m/BpeModel str)
     (if (fx= i (len s)) (m/build-model entries nil nil p 0 l)
@@ -47,7 +34,15 @@
              (end (if (and (fx> line i) (fx= (byte s (fx- line 1)) 13)) (fx- line 1) line))
              (after (if (fx< next 0) line (fx+ line 1))))
         (if (fx= i end) (rank-lines s after l p left budget entries)
-          (rank-line s i end after l p left budget entries)))))
+          (let* ((gap (if (fx<= end (fx+ i 1400)) (bytes-find-byte-in s i end 32) -1))
+                 (count (if (and (fx> gap i) (fx< gap end)) (b64-size s i gap) -1))
+                 (id (if (and (fx> count 0) (fx< (fx+ gap 1) end))
+                       (digits s (fx+ gap 1) end 0 (m/bpelimits-id l)) -1)))
+            (if (or (fx<= left 0) (fx<= count 0) (fx> count (m/bpelimits-token l)) (fx> count budget) (fx< id 0))
+              (res/Err "bpe: invalid tiktoken rank line or limit exceeded")
+              (match (crypto/base64-decode (sub s i gap))
+                ((res/Err _) (res/Err "bpe: invalid rank token Base64"))
+                ((res/Ok b) (rank-lines s after l p (fx- left 1) (fx- budget count) (cons (cons b id) entries))))))))))
 
   ;; Reads the standard padded Base64 and decimal-ID .tiktoken format.
   (def load-tiktoken ((s str) (p pre/Pattern) (l m/BpeLimits)) -> (res/Result m/BpeModel str)

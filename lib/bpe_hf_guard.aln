@@ -55,7 +55,16 @@
                      (cond ((fx>= z n) -1) ((fx= (byte s z) 93) (fx+ z 1))
                            ((fx= (byte s z) 44) (array-count s (fx+ z 1) n (fx- left 1))) (t -1)))))))))
 
-  ;; Enforces vocabulary entry count, rank, and cumulative mapped-byte budget without node allocation.
+  ;; Scans a bounded non-negative decimal rank starting at i, returning the index past its digits or -1.
+  (def- vocab-rank-end ((s str) (i i64) (n i64) (max-id i64) (acc i64) (seen bool)) -> i64
+    (if (fx>= i n) -1
+      (let* ((d (fx- (byte s i) 48)) (x (fx+ (fx* acc 10) d)))
+        (cond ((and (fx>= d 0) (fx<= d 9))
+               (if (fx> x max-id) -1 (vocab-rank-end s (fx+ i 1) n max-id x t)))
+              ((not seen) -1)
+              (t i)))))
+
+  ;; Enforces vocabulary entry count, rank, and cumulative mapped-byte budget in O(1) Wasm32 stack.
   (def- vocab-count ((s str) (i i64) (n i64) (left i64) (max-token i64) (total i64) (max-id i64)) -> i64
     (let ((j (bytes-skip-ws s i)))
       (cond ((fx>= j n) -1) ((fx= (byte s j) 125) (fx+ j 1))
@@ -64,19 +73,12 @@
                  (if (or (fx<= w 0) (fx> w total)) -1
                    (let ((colon (bytes-skip-ws s k)))
                      (if (or (fx>= colon n) (not (fx= (byte s colon) 58))) -1
-                       (vocab-rank s (bytes-skip-ws s (fx+ colon 1)) n left max-token (fx- total w) max-id 0 nil)))))))))
-
-  ;; Rejects huge/non-integral IDs without constructing a JSON number first.
-  (def- vocab-rank ((s str) (i i64) (n i64) (left i64) (max-token i64) (total i64) (max-id i64)
-                    (acc i64) (seen bool)) -> i64
-    (if (fx>= i n) -1
-      (let* ((d (fx- (byte s i) 48)) (x (fx+ (fx* acc 10) d)))
-        (cond ((and (fx>= d 0) (fx<= d 9))
-               (if (fx> x max-id) -1 (vocab-rank s (fx+ i 1) n left max-token total max-id x t)))
-              ((not seen) -1)
-              (t (let ((z (bytes-skip-ws s i)))
-                   (cond ((fx>= z n) -1) ((fx= (byte s z) 125) (fx+ z 1))
-                         ((fx= (byte s z) 44) (vocab-count s (fx+ z 1) n (fx- left 1) max-token total max-id)) (t -1))))))))
+                       (let ((re (vocab-rank-end s (bytes-skip-ws s (fx+ colon 1)) n max-id 0 nil)))
+                         (if (fx< re 0) -1
+                           (let ((z (bytes-skip-ws s re)))
+                             (cond ((fx>= z n) -1) ((fx= (byte s z) 125) (fx+ z 1))
+                                   ((fx= (byte s z) 44) (vocab-count s (fx+ z 1) n (fx- left 1) max-token (fx- total w) max-id))
+                                   (t -1)))))))))))))
 
   ;; Recognizes long-directory keys. An escaped spelling is decoded only if it could be one of these keys.
   (def- key-code ((s str) (i i64) (j i64) (model bool)) -> i64
@@ -87,7 +89,7 @@
                 (model (cond ((equal key "vocab") 2) ((equal key "merges") 3) (t 0)))
                 ((equal key "model") 1) ((equal key "added_tokens") 4) (t 0))))))
 
-  ;; Walks root/model objects and applies smaller budgets to their known long directories.
+  ;; Walks root/model objects in O(1) Wasm32 stack and applies smaller budgets to their known long directories.
   (def- fields ((s str) (i i64) (n i64) (l m/BpeLimits) (model bool)) -> i64
     (let ((j (bytes-skip-ws s i)))
       (cond ((fx>= j n) -1) ((fx= (byte s j) 125) (fx+ j 1)) ((not (fx= (byte s j) 34)) -1)
@@ -95,22 +97,20 @@
                  (if (fx< end 0) -1
                    (let ((colon (bytes-skip-ws s end)))
                      (if (or (fx>= colon n) (not (fx= (byte s colon) 58))) -1
-                       (field-value s (bytes-skip-ws s (fx+ colon 1)) n l model (key-code s j end model))))))))))
-
-  ;; Resumes the shallow object walk after one checked value.
-  (def- field-value ((s str) (i i64) (n i64) (l m/BpeLimits) (model bool) (kind i64)) -> i64
-    (if (fx>= i n) -1
-      (let* ((c (byte s i)) (j (fx+ i 1))
-             (end (cond ((and (fx= kind 1) (fx= c 123)) (fields s j n l t))
-                        ((and (fx= kind 2) (fx= c 123))
-                         (vocab-count s j n (m/bpelimits-entries l) (m/bpelimits-token l) (m/bpelimits-table l) (m/bpelimits-id l)))
-                        ((and (fx= kind 3) (fx= c 91)) (array-count s j n (m/bpelimits-entries l)))
-                        ((and (fx= kind 4) (fx= c 91)) (array-count s j n (m/bpelimits-specials l)))
-                        (t (value-end s i n)))))
-        (if (fx<= end i) -1
-          (let ((z (bytes-skip-ws s end)))
-            (cond ((fx>= z n) -1) ((fx= (byte s z) 125) (fx+ z 1))
-                  ((fx= (byte s z) 44) (fields s (fx+ z 1) n l model)) (t -1)))))))
+                       (let* ((vi (bytes-skip-ws s (fx+ colon 1)))
+                              (kind (key-code s j end model))
+                              (vend (if (fx>= vi n) -1
+                                      (let ((c (byte s vi)) (vn (fx+ vi 1)))
+                                        (cond ((and (fx= kind 1) (fx= c 123)) (fields s vn n l t))
+                                              ((and (fx= kind 2) (fx= c 123))
+                                               (vocab-count s vn n (m/bpelimits-entries l) (m/bpelimits-token l) (m/bpelimits-table l) (m/bpelimits-id l)))
+                                              ((and (fx= kind 3) (fx= c 91)) (array-count s vn n (m/bpelimits-entries l)))
+                                              ((and (fx= kind 4) (fx= c 91)) (array-count s vn n (m/bpelimits-specials l)))
+                                              (t (value-end s vi n)))))))
+                         (if (fx<= vend vi) -1
+                           (let ((z (bytes-skip-ws s vend)))
+                             (cond ((fx>= z n) -1) ((fx= (byte s z) 125) (fx+ z 1))
+                                   ((fx= (byte s z) 44) (fields s (fx+ z 1) n l model)) (t -1)))))))))))))
 
   ;; Rejects over-budget vocabulary/merge/added-token directories before allocating the full JSON AST.
   (def preflight ((s str) (l m/BpeLimits)) -> bool
