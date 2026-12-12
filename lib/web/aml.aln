@@ -98,19 +98,24 @@
         (t -1))))
 
   ;; Extract quality weight (0..1000, default 1000, -1 if malformed/ambiguous) across all media-range parameters.
-  ;; Scans every parameter so duplicate q= values cannot bypass an explicit q=0 rejection.
-  (def- params-q-loop ((ps (list str)) (seen-q i64)) -> i64
+  ;; Scans every parameter so duplicate or malformed q= values cannot bypass an explicit q=0 rejection.
+  (def- params-q-loop ((ps (list str)) (seen-q i64) (bad bool)) -> i64
     (if (null ps)
-      (if (< seen-q 0) 1000 seen-q)
+      (cond
+        ((= seen-q 0) 0)
+        (bad -1)
+        ((< seen-q 0) 1000)
+        (t seen-q))
       (let* ((p (trim-ows (car ps)))
              (n (len p)))
         (if (and (>= n 2) (or (= (byte p 0) 113) (= (byte p 0) 81)) (= (byte p 1) 61))
           (let ((qv (parse-qval (trim-ows (sub p 2 n)))))
             (cond
-              ((< qv 0) -1)
-              ((>= seen-q 0) (if (or (= seen-q 0) (= qv 0)) 0 -1))
-              (t (params-q-loop (cdr ps) qv))))
-          (params-q-loop (cdr ps) seen-q)))))
+              ((or (= seen-q 0) (= qv 0)) 0)
+              ((< qv 0) (params-q-loop (cdr ps) seen-q t))
+              ((>= seen-q 0) (params-q-loop (cdr ps) seen-q t))
+              (t (params-q-loop (cdr ps) qv bad))))
+          (params-q-loop (cdr ps) seen-q bad)))))
 
   ;; Parse exact quality weight (-1 unseen, -2 explicitly rejected via q=0, 1..1000 positive) for an exact media type
   ;; across Accept items. Wildcards (*/* and application/*) NEVER match AML media types.
@@ -119,7 +124,7 @@
       best
       (let* ((parts (split-ch-go (car items) 0 0 (len (car items)) 59 nil))
              (mtype (bytes-ascii-downcase (trim-ows (if (null parts) "" (car parts)))))
-             (q (if (null parts) -1 (params-q-loop (cdr parts) -1))))
+             (q (if (null parts) -1 (params-q-loop (cdr parts) -1 nil))))
         (if (and (equal mtype target-lo) (>= q 0))
           ;; Explicit q=0 latches rejection (-2) regardless of item order; highest valid q wins otherwise.
           (let ((next-best

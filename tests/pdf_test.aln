@@ -364,7 +364,16 @@
              (let* ((s (cat (rep "[" 1000) "1" (rep "]" 1000)))
                     (lim (po/limits-with-max-depth (po/default-limits) 1200)))
                (bind ((o po/Obj) (q i64)) (po/parse-value s 0 (len s) 0 lim)
-                 (and (fx= q (len s)) (not (po/err? o)) (fx= (len (po/serialize o)) 2001)))))))
+                 (and (fx= q (len s)) (not (po/err? o)) (fx= (len (po/serialize o)) 2001)))))
+        (chk "negative max-out fails closed across all PDF filters"
+             (let ((too-big? (lambda ((r (r/Result str str))) -> bool
+                               (match r ((r/Err msg) (equal msg "pdf: decoded stream exceeds limit")) (_ nil)))))
+               (and (funcall too-big? (pf/flate-decode "" -1))
+                    (funcall too-big? (pf/png-unpredict "" 1 1 8 -1))
+                    (funcall too-big? (pf/asciihex-decode "" -1))
+                    (funcall too-big? (pf/ascii85-decode "" -1))
+                    (funcall too-big? (pf/runlength-decode "" -1))
+                    (funcall too-big? (pf/lzw-decode "" 1 -1)))))))
 
 ;; Entry point: every check must pass.
 (def main () -> str
