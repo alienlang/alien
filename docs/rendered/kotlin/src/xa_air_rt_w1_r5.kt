@@ -3900,29 +3900,57 @@ private fun xaAirRtW1r5JpegEncRowExtRoutine(): Any? {
                         "if",
                         listOf("==", "is_opt", 0L),
                         listOf(
-                            "progn",
-                            listOf("set!", "k", 0L),
+                            "if",
+                            listOf("<", "plen", 14336L),
+                            listOf("set!", "ok", 0L),
                             listOf(
-                                "while",
-                                listOf("<", "k", 1024L),
+                                "progn",
+                                listOf("set!", "k", 0L),
                                 listOf(
-                                    "if",
+                                    "while",
+                                    listOf("<", "k", 1024L),
                                     listOf(
-                                        "u>",
+                                        "if",
                                         listOf(
-                                            "shr",
+                                            "u>",
                                             listOf(
-                                                "zext",
-                                                "i64",
-                                                listOf("load", "i32", listOf("i64->ptr", "pp"), listOf("+", 2048L, listOf("shl", "k", 2L)))
+                                                "shr",
+                                                listOf(
+                                                    "zext",
+                                                    "i64",
+                                                    listOf("load", "i32", listOf("i64->ptr", "pp"), listOf("+", 2048L, listOf("shl", "k", 2L)))
+                                                ),
+                                                16L
                                             ),
                                             16L
                                         ),
-                                        16L
+                                        listOf("set!", "ok", 0L)
                                     ),
-                                    listOf("set!", "ok", 0L)
+                                    listOf("set!", "k", listOf("+", "k", 1L))
                                 ),
-                                listOf("set!", "k", listOf("+", "k", 1L))
+                                listOf("set!", "k", 0L),
+                                listOf(
+                                    "while",
+                                    listOf("<", "k", 2048L),
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "u>",
+                                            listOf(
+                                                "shr",
+                                                listOf(
+                                                    "zext",
+                                                    "i64",
+                                                    listOf("load", "i32", listOf("i64->ptr", "pp"), listOf("+", 6144L, listOf("shl", "k", 2L)))
+                                                ),
+                                                16L
+                                            ),
+                                            10L
+                                        ),
+                                        listOf("set!", "ok", 0L)
+                                    ),
+                                    listOf("set!", "k", listOf("+", "k", 1L))
+                                )
                             )
                         )
                     ),
@@ -4103,7 +4131,7 @@ private fun xaAirRtW1r5JpegDecExtRoutine(): Any? {
                             listOf("u>", "st_off", "dlen"),
                             listOf("u<", listOf("-", "dlen", "st_off"), 64L),
                             listOf("<", "st_off", listOf("*", "pw", 24L)),
-                            listOf("<", "plen", 18944L)
+                            listOf("<", "plen", 19456L)
                         ),
                         listOf("tailcall", "rt_prim_oob_val")
                     ),
@@ -4158,15 +4186,29 @@ private fun xaAirRtW1r5JpegDecExtRoutine(): Any? {
                         listOf("store", "i64", listOf("i64->ptr", "dp"), listOf("+", "st_off", 56L), 0L),
                         listOf(
                             "while",
-                            listOf("<", "k", 64L),
+                            listOf("<", "k", 128L),
                             listOf(
-                                "if",
+                                "let",
                                 listOf(
-                                    ">",
-                                    listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", "pp"), listOf("+", 16640L, "k"))),
-                                    63L
+                                    listOf(
+                                        "bo",
+                                        "i64",
+                                        listOf(
+                                            "and",
+                                            listOf(
+                                                "zext",
+                                                "i64",
+                                                listOf("load", "i32", listOf("i64->ptr", "pp"), listOf("+", 16384L, listOf("shl", "k", 2L)))
+                                            ),
+                                            65535L
+                                        )
+                                    )
                                 ),
-                                listOf("set!", "ok", 0L)
+                                listOf(
+                                    "if",
+                                    listOf("or", listOf(">", "bo", 126L), listOf("!=", listOf("and", "bo", 1L), 0L)),
+                                    listOf("set!", "ok", 0L)
+                                )
                             ),
                             listOf("set!", "k", listOf("+", "k", 1L))
                         ),
@@ -5671,7 +5713,7 @@ private fun xaAirRtW1r5JpegProgExtRoutine(): Any? {
     )
 }
 
-// Whole-plane normal VP8 loop filter helper (flt=20 mode=7): 1 call for Y, 1 for U, 1 for V (replaces 130,560 Alien calls!).
+// Whole-plane (rb==0) or single-row sliding-window (rb==1 no-top, rb==2 has-top at slot 1) normal VP8 loop filter (flt=20 mode=7).
 private fun xaAirRtW1r5Vp8LpfPlaneRoutine(): Any? {
     return listOf(
         "routine",
@@ -5682,6 +5724,7 @@ private fun xaAirRtW1r5Vp8LpfPlaneRoutine(): Any? {
             listOf("raw", "val"),
             listOf("mbw", "i64"),
             listOf("mbh", "i64"),
+            listOf("rb", "i64"),
             listOf("affine", "i64")
         ),
         "->",
@@ -5709,25 +5752,29 @@ private fun xaAirRtW1r5Vp8LpfPlaneRoutine(): Any? {
                     listOf("sb", "i64", listOf("tc-load", "sandbox")),
                     listOf("sz", "i64", listOf("if", listOf("!=", "is_y", 0L), 16L, 8L)),
                     listOf("st", "i64", listOf("*", "mbw", "sz")),
-                    listOf("s4", "i64", listOf("shl", "st", 2L))
+                    listOf("s4", "i64", listOf("shl", "st", 2L)),
+                    listOf("sl_mode", "i64", listOf("if", listOf("!=", "rb", 0L), 1L, 0L)),
+                    listOf("rows", "i64", listOf("if", listOf("!=", "sl_mode", 0L), 1L, "mbh")),
+                    listOf("need_rows", "i64", listOf("if", listOf("!=", "sl_mode", 0L), 2L, "mbh"))
                 ),
                 listOf(
                     "if",
                     listOf(
                         "or",
+                        listOf("u>", "rb", 2L),
                         listOf("<", "mbw", 1L),
                         listOf("u>", "mbw", 1024L),
-                        listOf("<", "mbh", 1L),
-                        listOf("u>", "mbh", 1024L),
-                        listOf("u>", listOf("shl", listOf("*", "mbw", "mbh"), 2L), "rlen"),
-                        listOf("u>", listOf("*", listOf("*", "mbh", "sz"), "st"), "dlen")
+                        listOf("<", "rows", 1L),
+                        listOf("u>", "rows", 1024L),
+                        listOf("u>", listOf("shl", listOf("*", "mbw", "rows"), 2L), "rlen"),
+                        listOf("u>", listOf("*", listOf("*", "need_rows", "sz"), "st"), "dlen")
                     ),
                     listOf("tailcall", "rt_prim_oob_val")
                 ),
                 listOf(
                     "if",
                     listOf("==", "sb", 2L),
-                    listOf("call-void", "rt_w1d_sb_charge", listOf("+", 1L, listOf("*", "mbw", "mbh")))
+                    listOf("call-void", "rt_w1d_sb_charge", listOf("+", 1L, listOf("*", "mbw", "rows")))
                 ),
                 listOf(
                     "let*",
@@ -5797,13 +5844,64 @@ private fun xaAirRtW1r5Vp8LpfPlaneRoutine(): Any? {
                         )
                     ),
                     listOf(
+                        "if",
+                        listOf("and", listOf("==", "sl_mode", 0L), listOf("!=", "use_hw", 0L)),
+                        listOf(
+                            "impl",
+                            listOf("wasm32", listOf("progn")),
+                            listOf("windows", listOf("progn")),
+                            listOf("aarch64", listOf("progn")),
+                            listOf(
+                                "portable",
+                                listOf(
+                                    "let",
+                                    listOf(
+                                        listOf(
+                                            "cmd",
+                                            "i64",
+                                            listOf(
+                                                "or",
+                                                720896L,
+                                                listOf(
+                                                    "or",
+                                                    listOf("shl", listOf("if", listOf("!=", "is_y", 0L), 1L, 0L), 20L),
+                                                    listOf("or", listOf("shl", "mbw", 21L), listOf("shl", "mbh", 32L))
+                                                )
+                                            )
+                                        )
+                                    ),
+                                    listOf("call-void", "rt_r5_vp8_lpf_hw", "cmd", "dp_b", "st", "mp_b"),
+                                    listOf("ret", "out")
+                                )
+                            )
+                        )
+                    ),
+                    listOf(
                         "while",
-                        listOf("<", "mby", "mbh"),
+                        listOf("<", "mby", "rows"),
                         listOf(
                             "let",
                             listOf(
                                 listOf("mbx", "i64", 0L),
-                                listOf("row_p", "i64", listOf("+", "dp_b", listOf("*", listOf("*", "mby", "sz"), "st"))),
+                                listOf(
+                                    "row_p",
+                                    "i64",
+                                    listOf(
+                                        "+",
+                                        "dp_b",
+                                        listOf("*", listOf("*", listOf("if", listOf("!=", "sl_mode", 0L), 1L, "mby"), "sz"), "st")
+                                    )
+                                ),
+                                listOf(
+                                    "do_top",
+                                    "i64",
+                                    listOf(
+                                        "if",
+                                        listOf("!=", "sl_mode", 0L),
+                                        listOf("if", listOf("==", "rb", 2L), 1L, 0L),
+                                        listOf("if", listOf(">", "mby", 0L), 1L, 0L)
+                                    )
+                                ),
                                 listOf("hm", "i64", listOf("shl", "use_hw", 12L)),
                                 listOf("sc", "i64", listOf("shl", "sz", 4L))
                             ),
@@ -5915,7 +6013,7 @@ private fun xaAirRtW1r5Vp8LpfPlaneRoutine(): Any? {
                                                     ),
                                                     listOf(
                                                         "if",
-                                                        listOf(">", "mby", 0L),
+                                                        listOf("!=", "do_top", 0L),
                                                         listOf(
                                                             "call-void",
                                                             "rt_r5_vp8_lpf_hw",
@@ -5990,7 +6088,7 @@ private fun xaAirRtW1r5Vp8LpfPlaneRoutine(): Any? {
                                                     ),
                                                     listOf(
                                                         "if",
-                                                        listOf(">", "mby", 0L),
+                                                        listOf("!=", "do_top", 0L),
                                                         listOf("call-void", "rt_w1r5_vp8_lpf_sw", 0L, "p", "st", "sz", "mb_blh")
                                                     ),
                                                     listOf(
@@ -6329,7 +6427,10 @@ private fun xaAirRtW1r5Vp8ExtRoutine(): Any? {
                 listOf(
                     "if",
                     listOf("==", "mode", 7L),
-                    listOf("tailcall", "rt_w1r5_vp8_lpf_plane", "dst", "doff", "raw", "roff", "poff", "affine")
+                    listOf(
+                        "tailcall", "rt_w1r5_vp8_lpf_plane", "dst", "doff", "raw", "roff", "poff",
+                        "rb", "affine"
+                    )
                 ),
                 listOf(
                     "if",
