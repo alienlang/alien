@@ -1591,6 +1591,9 @@ func xaBeX64GuardSelftest(_ cmod0: Any?) -> Any? {
         nil,
         8208
     )
+    let okAl16 = xaBeX64CheckIrFull([[51], [0, "rt_al16"], [21]], nil, 0, true, 0)
+    let okAl32 = xaBeX64CheckIrFull([[191], [0, "rt_al32"], [21]], nil, 0, true, 0)
+    let badAl = xaBeX64CheckIrFull([[51], [21]], nil, 0, true, 0)
     let ok = (!(xaAirErrP(cr) != nil) &&
         pairp(bigIr) &&
         xaBeX64ChkGuardAtP(bigIr.1, 8208) != nil &&
@@ -1603,7 +1606,10 @@ func xaBeX64GuardSelftest(_ cmod0: Any?) -> Any? {
         badFast.0 == nil &&
         badSmall.0 == nil &&
         badSkip.0 == nil &&
-        okBig.0 != nil)
+        okBig.0 != nil &&
+        okAl16.0 != nil &&
+        okAl32.0 != nil &&
+        badAl.0 == nil)
     if ok != nil {
         return true
     } else {
