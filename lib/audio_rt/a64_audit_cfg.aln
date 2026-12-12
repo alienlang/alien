@@ -64,9 +64,12 @@
                (collect-fn-rels nm (cdr rels) fn-off fn-end is-elf rm (cons (cat nm ": non-zero addend at #" (str idx)) errs)))
               (t (collect-fn-rels nm (cdr rels) fn-off fn-end is-elf (map-put rm idx r) errs))))))))
 
-  ;; Strip Mach-O leading `_` from symbol name when `is-elf` is nil.
+  ;; Strip Mach-O leading `_` from symbol name when `is-elf` is nil; returns `""` if missing `_`.
   (def- norm-sym ((s str) (is-elf bool)) -> str
-    (if (and (not is-elf) (fx> (len s) 0) (fx= (byte s 0) 95)) (sub s 1 (len s)) s))
+    (cond
+      (is-elf s)
+      ((and (fx> (len s) 0) (fx= (byte s 0) 95)) (sub s 1 (len s)))
+      (t "")))
 
   ;; Verify every relocation inside the function pairs adjacent `(AIAdrp rd 0)` + `(AIAddSubImm 1 0 0 rd rd 0 0)`
   ;; targeting the exact same verified `.rodata` symbol index in `ro-idx`, and that every `AIAdrp` carries a relocation.
