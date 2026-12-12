@@ -550,43 +550,46 @@
         ((fx= la 2) (cmp-fx (bytes-u16be-at a 0) (bytes-u16be-at b 0)))
         ((fx= la 1) (cmp-fx (byte a 0) (byte b 0)))
         (t (cmp-bytes a b 0 la)))))
-  ;; Element-wise canonical order of two equally long lists; tail-calls on the last element.
-  (def- cmp-items ((xs (list CborVal)) (ys (list CborVal)) (semantic? bool)) -> i64
-    (cond ((or (null xs) (null ys)) 0)
-          ((and (null (cdr xs)) (null (cdr ys))) (cbor-cmp (car xs) (car ys) semantic?))
-          (t (let ((c (cbor-cmp (car xs) (car ys) semantic?))) (if (fx= c 0) (cmp-items (cdr xs) (cdr ys) semantic?) c)))))
-  ;; Entry-wise canonical order (key, then value) of two equally long entry lists; tail-calls on the last entry.
-  (def- cmp-entries ((xs (list (pair CborVal CborVal))) (ys (list (pair CborVal CborVal))) (semantic? bool)) -> i64
-    (cond ((or (null xs) (null ys)) 0)
-          ((and (null (cdr xs)) (null (cdr ys))) (cmp-entry (car xs) (car ys) semantic?))
-          (t (let ((c (cmp-entry (car xs) (car ys) semantic?))) (if (fx= c 0) (cmp-entries (cdr xs) (cdr ys) semantic?) c)))))
-  ;; Orders two entries by key, then by value.
+  ;; Explicit comparison work item for O(1)-stack canonical ordering up to depth 512 on Wasm32.
+  (data CmpW (CWPair (a CborVal) (b CborVal)) (CWItems (xs (list CborVal)) (ys (list CborVal))) (CWEntries (xs (list (pair CborVal CborVal))) (ys (list (pair CborVal CborVal)))))
+  ;; Self-tail-recursive canonical comparator over explicit worklist stk (O(1) Wasm32 stack).
+  (def- cmp-work ((w CmpW) (stk (list CmpW)) (sem bool)) -> i64
+    (match w
+      ((CWItems xs ys)
+       (cond ((or (null xs) (null ys)) (if (null stk) 0 (cmp-work (car stk) (cdr stk) sem)))
+             ((and (null (cdr xs)) (null (cdr ys))) (cmp-work (CWPair (car xs) (car ys)) stk sem))
+             (t (cmp-work (CWPair (car xs) (car ys)) (cons (CWItems (cdr xs) (cdr ys)) stk) sem))))
+      ((CWEntries xs ys)
+       (if (or (null xs) (null ys)) (if (null stk) 0 (cmp-work (car stk) (cdr stk) sem))
+         (let* ((a (car xs)) (b (car ys)) (s1 (if (and (null (cdr xs)) (null (cdr ys))) stk (cons (CWEntries (cdr xs) (cdr ys)) stk))))
+           (cmp-work (CWPair (car a) (car b)) (cons (CWPair (cdr a) (cdr b)) s1) sem))))
+      ((CWPair a b)
+       (let* ((ma (major-of a)) (mb (major-of b))
+              (c (cond ((fx< ma mb) -1) ((fx> ma mb) 1)
+                   (t (match a
+                        ((CUInt _ ah al) (match b ((CUInt _ bh bl) (cmp2 ah al bh bl)) (_ 0)))
+                        ((CNegInt _ ah al) (match b ((CNegInt _ bh bl) (cmp2 ah al bh bl)) (_ 0)))
+                        ((CBytes _ as) (match b ((CBytes _ bs) (cmp-strs as bs)) (_ 0)))
+                        ((CText _ as) (match b ((CText _ bs) (cmp-strs as bs)) (_ 0)))
+                        ((CArray _ _ na _ _) (match b ((CArray _ _ nb _ _) (cmp-fx na nb)) (_ 0)))
+                        ((CMap _ _ na _ _) (match b ((CMap _ _ nb _ _) (cmp-fx na nb)) (_ 0)))
+                        ((CTag _ ah al _ _ _) (match b ((CTag _ bh bl _ _ _) (cmp2 ah al bh bl)) (_ 0)))
+                        (_ (bind ((a1 i64) (a2 i64) (a3 i64)) (mt7-key a sem) (bind ((b1 i64) (b2 i64) (b3 i64)) (mt7-key b sem) (cmp3 a1 a2 a3 b1 b2 b3)))))))))
+         (if (not (fx= c 0)) c
+           (match a
+             ((CArray _ xs _ _ _) (match b ((CArray _ ys _ _ _) (cmp-work (CWItems xs ys) stk sem)) (_ 0)))
+             ((CMap _ xs _ _ _) (match b ((CMap _ ys _ _ _) (cmp-work (CWEntries xs ys) stk sem)) (_ 0)))
+             ((CTag _ _ _ ax _ _) (match b ((CTag _ _ _ bx _ _) (cmp-work (CWPair ax bx) stk sem)) (_ 0)))
+             (_ (if (null stk) 0 (cmp-work (car stk) (cdr stk) sem)))))))))
+  ;; Orders two entries by key, then by value, in O(1) Wasm32 stack.
   (def- cmp-entry ((a (pair CborVal CborVal)) (b (pair CborVal CborVal)) (semantic? bool)) -> i64
     (let ((c (cbor-cmp (car a) (car b) semantic?))) (if (fx= c 0) (cbor-cmp (cdr a) (cdr b) semantic?) c)))
-  ;; Full three-way canonical order for heterogeneous or non-text/uint items.
-  (def- cbor-cmp-slow ((a CborVal) (b CborVal) (semantic? bool)) -> i64
-    (let ((ma (major-of a)) (mb (major-of b)))
-      (cond
-        ((fx< ma mb) -1) ((fx> ma mb) 1)
-        (t (match a
-             ((CUInt _ ah al) (match b ((CUInt _ bh bl) (cmp2 ah al bh bl)) (_ 0)))
-             ((CNegInt _ ah al) (match b ((CNegInt _ bh bl) (cmp2 ah al bh bl)) (_ 0)))
-             ((CBytes _ as) (match b ((CBytes _ bs) (cmp-strs as bs)) (_ 0)))
-             ((CText _ as) (match b ((CText _ bs) (cmp-strs as bs)) (_ 0)))
-             ((CArray _ xs na _ _)
-              (match b ((CArray _ ys nb _ _) (let ((c (cmp-fx na nb))) (if (fx= c 0) (cmp-items xs ys semantic?) c))) (_ 0)))
-             ((CMap _ xs na _ _)
-              (match b ((CMap _ ys nb _ _) (let ((c (cmp-fx na nb))) (if (fx= c 0) (cmp-entries xs ys semantic?) c))) (_ 0)))
-             ((CTag _ ah al ax _ _)
-              (match b ((CTag _ bh bl bx _ _) (let ((c (cmp2 ah al bh bl))) (if (fx= c 0) (cbor-cmp ax bx semantic?) c))) (_ 0)))
-             (_ (bind ((a1 i64) (a2 i64) (a3 i64)) (mt7-key a semantic?)
-                  (bind ((b1 i64) (b2 i64) (b3 i64)) (mt7-key b semantic?) (cmp3 a1 a2 a3 b1 b2 b3)))))))))
   ;; Three-way canonical order with direct fast paths for text and unsigned integer keys.
   (def- cbor-cmp ((a CborVal) (b CborVal) (semantic? bool)) -> i64
     (match a
-      ((CText _ s) (match b ((CText _ u) (cmp-strs s u)) (_ (cbor-cmp-slow a b semantic?))))
-      ((CUInt _ h l) (match b ((CUInt _ g m) (cmp2 h l g m)) (_ (cbor-cmp-slow a b semantic?))))
-      (_ (cbor-cmp-slow a b semantic?))))
+      ((CText _ s) (match b ((CText _ u) (cmp-strs s u)) (_ (cmp-work (CWPair a b) nil semantic?))))
+      ((CUInt _ h l) (match b ((CUInt _ g m) (cmp2 h l g m)) (_ (cmp-work (CWPair a b) nil semantic?))))
+      (_ (cmp-work (CWPair a b) nil semantic?))))
   ;; Prepends the reversed rev onto tail without traversing tail.
   (def- (rev-onto a) ((rev (list a)) (tail (list a))) -> (list a) (if (null rev) tail (rev-onto (cdr rev) (cons (car rev) tail))))
   ;; Shifts sorted entries right in arr[0..j] to insert e with key k; returns empty vec on duplicate.
@@ -841,25 +844,35 @@
       (cond ((fx= n 0) (strbuf-push-byte! sb (fxshl mt 5)))
             ((fx< n 24) (strbuf-push-str! (strbuf-push-byte! sb (fxor (fxshl mt 5) n)) b))
             (t (let (((h !strbuf) (wire-head mt 0 n sb))) (strbuf-push-str! h b))))))
-  ;; Appends a prepared canonical item without allocating per-node wire fragments.
-  (def- emit ((v CborVal) (sb !strbuf)) -> !strbuf
-    (match v
-      ((CText _ s) (emit-str 3 s sb)) ((CUInt _ hi lo) (wire-head 0 hi lo sb))
-      ((CMap _ es n _ _) (emit-entries es (wire-head 5 0 n sb)))
-      ((CArray _ xs n _ _) (emit-list xs (wire-head 4 0 n sb)))
-      ((CFloat _ x _) (wire-float x sb)) ((CBool _ b) (strbuf-push-byte! sb (if b 245 244)))
-      ((CBytes _ b) (emit-str 2 b sb)) ((CNegInt _ hi lo) (wire-head 1 hi lo sb))
-      ((CTag _ hi lo x _ _) (emit x (wire-head 6 hi lo sb)))
-      ((CNull _) (strbuf-push-byte! sb 246)) ((CUndefined _) (strbuf-push-byte! sb 247))
-      ((CSimple _ n) (if (fx< n 24) (strbuf-push-byte! sb (fxor 224 n)) (strbuf-push-u16! sb (fxor 248 (fxshl n 8)))))))
-  ;; Emits already prepared array elements in output order.
-  (def- emit-list ((xs (list CborVal)) (sb !strbuf)) -> !strbuf (if (null xs) sb (emit-list (cdr xs) (emit (car xs) sb))))
-  ;; Emits map entries in their canonical bytewise key order.
-  (def- emit-entries ((es (list (pair CborVal CborVal))) (sb !strbuf)) -> !strbuf
-    (if (null es) sb (emit-entries (cdr es) (emit (cdr (car es)) (emit (car (car es)) sb)))))
+  ;; Explicit work item shared by O(1)-stack emit-work and large-work encoders on Wasm32.
+  (data EmitW (EWVal (v CborVal)) (EWList (xs (list CborVal))) (EWMap (es (list (pair CborVal CborVal)))))
+  ;; Appends prepared canonical items into sb in O(1) Wasm32 call stack.
+  (def- emit-work ((w EmitW) (stk (list EmitW)) (sb !strbuf)) -> !strbuf
+    (match w
+      ((EWList xs) (cond ((null xs) (if (null stk) sb (emit-work (car stk) (cdr stk) sb)))
+                         ((null (cdr xs)) (emit-work (EWVal (car xs)) stk sb))
+                         (t (emit-work (EWVal (car xs)) (cons (EWList (cdr xs)) stk) sb))))
+      ((EWMap es) (if (null es) (if (null stk) sb (emit-work (car stk) (cdr stk) sb))
+                    (let* ((e (car es)) (s1 (if (null (cdr es)) stk (cons (EWMap (cdr es)) stk))))
+                      (emit-work (EWVal (car e)) (cons (EWVal (cdr e)) s1) sb))))
+      ((EWVal v)
+       (match v
+         ((CMap _ es n _ _) (emit-work (EWMap es) stk (wire-head 5 0 n sb)))
+         ((CArray _ xs n _ _) (emit-work (EWList xs) stk (wire-head 4 0 n sb)))
+         ((CTag _ hi lo x _ _) (emit-work (EWVal x) stk (wire-head 6 hi lo sb)))
+         (_ (let (((s1 !strbuf)
+                   (match v
+                     ((CText _ s) (emit-str 3 s sb)) ((CUInt _ hi lo) (wire-head 0 hi lo sb))
+                     ((CFloat _ x _) (wire-float x sb)) ((CBool _ b) (strbuf-push-byte! sb (if b 245 244)))
+                     ((CBytes _ b) (emit-str 2 b sb)) ((CNegInt _ hi lo) (wire-head 1 hi lo sb))
+                     ((CNull _) (strbuf-push-byte! sb 246)) ((CUndefined _) (strbuf-push-byte! sb 247))
+                     ((CSimple _ n) (if (fx< n 24) (strbuf-push-byte! sb (fxor 224 n)) (strbuf-push-u16! sb (fxor 248 (fxshl n 8)))))
+                     (_ sb))))
+              (if (null stk) s1 (emit-work (car stk) (cdr stk) s1))))))))
   ;; Selects the affine builder for short output and borrowed-fragment concat above 4 MiB.
   (def- emit-output ((v CborVal) (n i64)) -> str
-    (if (fx<= n 4194304) (strbuf-to-str (emit v (strbuf-new n))) (bytes-concat (rev-onto (large-chunks v nil) nil))))
+    (if (fx<= n 4194304) (strbuf-to-str (emit-work (EWVal v) nil (strbuf-new n)))
+      (bytes-concat (rev-onto (large-work (EWVal v) nil nil) nil))))
   ;; Emits a network-order halfword without borrowing or changing any payload strings.
   (def- half-chunk ((v i64)) -> str (cat (bytes-byte (fxshr v 8)) (bytes-byte v)))
   ;; Encodes a small header fragment for the large-output path.
@@ -869,26 +882,31 @@
         (1 (bytes-byte (fxor ib lo))) (2 (half-chunk (fxor (fxshl (fxor ib 24) 8) lo)))
         (3 (cat (bytes-byte (fxor ib 25)) (half-chunk lo))) (5 (cat (bytes-byte (fxor ib 26)) (wire32 lo)))
         (else (cat (bytes-byte (fxor ib 27)) (wire32 hi) (wire32 lo))))))
-  ;; Keeps large payloads borrowed while producing only their wire-prefix fragments.
-  (def- large-chunks ((v CborVal) (acc (list str))) -> (list str)
-    (match v
-      ((CUInt _ hi lo) (cons (head-chunk 0 hi lo) acc)) ((CNegInt _ hi lo) (cons (head-chunk 1 hi lo) acc))
-      ((CBytes _ b) (cons b (cons (head-chunk 2 0 (len b)) acc))) ((CText _ s) (cons s (cons (head-chunk 3 0 (len s)) acc)))
-      ((CArray _ xs n _ _) (large-items xs (cons (head-chunk 4 0 n) acc)))
-      ((CMap _ es n _ _) (large-entries es (cons (head-chunk 5 0 n) acc)))
-      ((CTag _ hi lo x _ _) (large-chunks x (cons (head-chunk 6 hi lo) acc)))
-      ((CBool _ b) (cons (bytes-byte (if b 245 244)) acc)) ((CNull _) (cons (bytes-byte 246) acc))
-      ((CUndefined _) (cons (bytes-byte 247) acc))
-      ((CSimple _ n) (cons (if (fx< n 24) (bytes-byte (fxor 224 n)) (half-chunk (fxor 63488 n))) acc))
-      ((CFloat _ x _)
-       (cons (bind ((ai i64) (hi i64) (lo i64)) (float-canon x)
-               (case ai (25 (cat (bytes-byte 249) (half-chunk lo))) (26 (cat (bytes-byte 250) (wire32 lo)))
-                     (else (cat (bytes-byte 251) (wire32 hi) (wire32 lo))))) acc))))
-  ;; Keeps large array elements in reverse wire order until the single final copy.
-  (def- large-items ((xs (list CborVal)) (acc (list str))) -> (list str) (if (null xs) acc (large-items (cdr xs) (large-chunks (car xs) acc))))
-  ;; Keeps large map entries in reverse deterministic wire order until the final copy.
-  (def- large-entries ((es (list (pair CborVal CborVal))) (acc (list str))) -> (list str)
-    (if (null es) acc (large-entries (cdr es) (large-chunks (cdr (car es)) (large-chunks (car (car es)) acc)))))
+  ;; Keeps large payloads borrowed while producing wire-prefix fragments in O(1) Wasm32 call stack.
+  (def- large-work ((w EmitW) (stk (list EmitW)) (acc (list str))) -> (list str)
+    (match w
+      ((EWList xs) (cond ((null xs) (if (null stk) acc (large-work (car stk) (cdr stk) acc)))
+                         ((null (cdr xs)) (large-work (EWVal (car xs)) stk acc))
+                         (t (large-work (EWVal (car xs)) (cons (EWList (cdr xs)) stk) acc))))
+      ((EWMap es) (if (null es) (if (null stk) acc (large-work (car stk) (cdr stk) acc))
+                    (let* ((e (car es)) (s1 (if (null (cdr es)) stk (cons (EWMap (cdr es)) stk))))
+                      (large-work (EWVal (car e)) (cons (EWVal (cdr e)) s1) acc))))
+      ((EWVal v)
+       (match v
+         ((CArray _ xs n _ _) (large-work (EWList xs) stk (cons (head-chunk 4 0 n) acc)))
+         ((CMap _ es n _ _) (large-work (EWMap es) stk (cons (head-chunk 5 0 n) acc)))
+         ((CTag _ hi lo x _ _) (large-work (EWVal x) stk (cons (head-chunk 6 hi lo) acc)))
+         (_ (let ((a1 (match v
+                        ((CUInt _ hi lo) (cons (head-chunk 0 hi lo) acc)) ((CNegInt _ hi lo) (cons (head-chunk 1 hi lo) acc))
+                        ((CBytes _ b) (cons b (cons (head-chunk 2 0 (len b)) acc))) ((CText _ s) (cons s (cons (head-chunk 3 0 (len s)) acc)))
+                        ((CBool _ b) (cons (bytes-byte (if b 245 244)) acc)) ((CNull _) (cons (bytes-byte 246) acc))
+                        ((CUndefined _) (cons (bytes-byte 247) acc))
+                        ((CSimple _ n) (cons (if (fx< n 24) (bytes-byte (fxor 224 n)) (half-chunk (fxor 63488 n))) acc))
+                        ((CFloat _ x _) (cons (bind ((ai i64) (hi i64) (lo i64)) (float-canon x)
+                                                (case ai (25 (cat (bytes-byte 249) (half-chunk lo))) (26 (cat (bytes-byte 250) (wire32 lo)))
+                                                      (else (cat (bytes-byte 251) (wire32 hi) (wire32 lo))))) acc))
+                        (_ acc))))
+              (if (null stk) a1 (large-work (car stk) (cdr stk) a1))))))))
   ;; True when raw is a valid CText record (UTF-8 is checked once when emitting the key).
   (def- (text-key-shape? a) ((raw a)) -> bool
     (if (not (ctext-p raw)) nil
@@ -926,10 +944,10 @@
            (let* ((e (pfirst es)) ((s1 !strbuf) (fast-emit (pfirst e) depth maxd lim ic s0)))
              (if (fx= (strbuf-len s1) 0) s1 (fast-emit (prest e) depth maxd lim ic s1)))))
         (t (fast-txt-emit-asc es n nil depth maxd lim ic s0)))))
-  ;; Single-pass validate+emit directly into sb (zero tree cloning, one float-canon per float).
-  ;; Clears sb to length 0 to bail out to the general prepare+emit fallback on any error or non-text map key.
+  ;; Single-pass validate+emit directly into sb for depth <= 48 (zero tree cloning, one float-canon per float).
+  ;; Clears sb to length 0 to bail out to the O(1)-stack prepare+emit fallback on depth > 48, errors, or non-text map keys.
   (def- (fast-emit a) ((raw a) (depth i64) (maxd i64) (lim i64) (ic i64) (sb !strbuf)) -> !strbuf
-    (if (not (shape? raw))
+    (if (or (fx> depth 48) (not (shape? raw)))
       (strbuf-clear! sb)
       (match (narrow raw)
         ((CText _ s)
@@ -1144,10 +1162,11 @@
                       (det-pairs cx p2 (fx- left 1) depth k2 p p1 (cap-at (fx+ b (fx+ kb vb)) 67108865)
                                  (cap-at (fx+ nodes (fx+ kk vk)) 67108865) cnt (cons (cons key val) acc)
                                  (fxor fl (fxor (if kn0 3 0) (if vn0 1 0))))))))))))))
-  ;; Decodes one Core Deterministic CBOR item at i using a major-type jump table and inline ai < 24 fast paths.
+  ;; Decodes one Core Deterministic CBOR item at i for depth <= 48 (bails with -37 to O(1)-stack decode-std-item past 48).
   (def- decode-det-item ((cx Dctx) (i i64) (depth i64) (k i64)) -> (values CborVal i64 i64 bool)
     (let ((n (dctx-n cx)) (k1 (fx+ k 1)))
       (cond
+        ((fx> depth 48) (bad-det -37))
         ((fx>= i n) (bad-det -9))
         ((fx> k1 (dctx-max-items cx)) (bad-det -2))
         (t
@@ -1913,83 +1932,66 @@
                      (let (((o3 !strbuf) (diag-text-loop o2 s j n cap)))
                        (if (fx= (strbuf-len o3) 0) o3 (push-byte o3 34 cap)))))))))))))
   ;; Appends counted array elements separated by ", " and the closing "]"; tail-called from diag.
-  (def- (diag-arr a) ((sb !strbuf) (cur a) (rem i64) (first bool) (depth i64) (cap i64)) -> !strbuf
-    (cond
-      ((and (fx= rem 0) (null cur)) (push-byte sb 93 cap))
-      ((or (fx<= rem 0) (not (pairp cur)) (fx= (strbuf-len sb) 0)) (strbuf-clear! sb))
-      (t (let (((o1 !strbuf) (if first sb (push-u16w sb 8236 cap))))
-           (if (fx= (strbuf-len o1) 0) o1
-             (let (((o2 !strbuf) (diag o1 (pfirst cur) depth cap)))
-               (if (fx= (strbuf-len o2) 0) o2 (diag-arr o2 (prest cur) (fx- rem 1) nil depth cap))))))))
-  ;; Appends counted map entries separated by ", " and the closing "}"; tail-called from diag.
-  (def- (diag-map a) ((sb !strbuf) (cur a) (rem i64) (first bool) (depth i64) (cap i64)) -> !strbuf
-    (cond
-      ((and (fx= rem 0) (null cur)) (push-byte sb 125 cap))
-      ((or (fx<= rem 0) (not (pairp cur)) (not (pairp (pfirst cur))) (fx= (strbuf-len sb) 0)) (strbuf-clear! sb))
-      (t (let* ((e (pfirst cur)) ((o1 !strbuf) (if first sb (push-u16w sb 8236 cap))))
-           (if (fx= (strbuf-len o1) 0) o1
-             (let (((o2 !strbuf) (diag o1 (pfirst e) depth cap)))
-               (if (fx= (strbuf-len o2) 0) o2
-                 (let (((o3 !strbuf) (push-u16w o2 8250 cap)))
-                   (if (fx= (strbuf-len o3) 0) o3
-                     (let (((o4 !strbuf) (diag o3 (prest e) depth cap)))
-                       (if (fx= (strbuf-len o4) 0) o4 (diag-map o4 (prest cur) (fx- rem 1) nil depth cap))))))))))))
-  ;; Appends a tag payload and closing ")"; tail-called from diag so Wasm32 frames stay tiny.
-  (def- diag-tag ((sb !strbuf) (x CborVal) (depth i64) (cap i64)) -> !strbuf
-    (let (((o1 !strbuf) (diag sb x depth cap))) (if (fx= (strbuf-len o1) 0) o1 (push-byte o1 41 cap))))
-  ;; Single-pass shape/depth/UTF-8-validating diagnostic emitter; clears sb to length 0 on error or overflow.
-  (def- (diag a) ((sb !strbuf) (raw a) (depth i64) (cap i64)) -> !strbuf
-    (if (not (shape? raw))
-      (strbuf-clear! sb)
-      (match (narrow raw)
-        ((CText _ s) (diag-text sb s cap))
-        ((CUInt _ hi lo) (push-u64 sb hi lo cap))
-        ((CNegInt _ hi lo) (push-n64 sb hi lo cap))
-        ((CBytes _ b)
-         (let ((need (fx+ 3 (fx* 2 (len b)))))
-           (if (fx> (fx+ (strbuf-len sb) need) cap) (strbuf-clear! sb)
-             (strbuf-push-byte! (hex-loop (strbuf-push-u16! sb 10088) b 0 (len b) (hex-tbl)) 39))))
-        ((CArray _ xs n _ _)
-         (cond ((fx>= depth 512) (strbuf-clear! sb))
-               ((fx= n 0) (if (null xs) (push-u16w sb 23899 cap) (strbuf-clear! sb)))
-               (t (let (((o1 !strbuf) (push-byte sb 91 cap)))
-                    (if (fx= (strbuf-len o1) 0) o1 (diag-arr o1 xs n t (fx+ depth 1) cap))))))
-        ((CMap _ es n _ _)
-         (cond ((fx>= depth 512) (strbuf-clear! sb))
-               ((fx= n 0) (if (null es) (push-u16w sb 32123 cap) (strbuf-clear! sb)))
-               (t (let (((o1 !strbuf) (push-byte sb 123 cap)))
-                    (if (fx= (strbuf-len o1) 0) o1 (diag-map o1 es n t (fx+ depth 1) cap))))))
-        ((CTag _ hi lo x _ _)
-         (if (fx>= depth 512) (strbuf-clear! sb)
-           (let (((o1 !strbuf) (push-u64 sb hi lo cap)))
-             (if (fx= (strbuf-len o1) 0) o1
-               (let (((o2 !strbuf) (push-byte o1 40 cap)))
-                 (if (fx= (strbuf-len o2) 0) o2 (diag-tag o2 x (fx+ depth 1) cap)))))))
-        ((CBool _ b)
-          (cond
-            (b (push-u32w sb 1702195828 cap))
-            ((fx> (fx+ (strbuf-len sb) 5) cap) (strbuf-clear! sb))
-            (t (strbuf-push-byte! (strbuf-push-u32! sb 1936482662) 101))))
-        ((CNull _) (push-u32w sb 1819047278 cap))
-        ((CUndefined _) (push-str sb "undefined" cap))
-        ((CSimple _ n)
-         (if (fx> (fx+ (strbuf-len sb) 11) cap) (push-str sb (cat "simple(" (str n) ")") cap)
-           (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb "simple(") n) 41)))
-        ((CFloat _ x _) (push-diag-float sb x cap)))))
+  ;; Explicit work item for O(1)-stack RFC 8949 diagnostic notation up to depth 512 on Wasm32.
+  (data (DiagW a) (DWVal (raw a) (depth i64)) (DWArr (cur a) (rem i64) (first bool) (depth i64))
+    (DWMap (cur a) (rem i64) (first bool) (depth i64)) (DWMapV (val a) (depth i64)) (DWByte (b i64)))
+  ;; Single-pass O(1)-stack shape/depth/UTF-8-validating diagnostic emitter; clears sb to length 0 on error or overflow.
+  (def- (diag-work a) ((sb !strbuf) (w (DiagW a)) (stk (list (DiagW a))) (cap i64)) -> !strbuf
+    (match w
+      ((DWByte b) (let (((o1 !strbuf) (push-byte sb b cap))) (if (or (fx= (strbuf-len o1) 0) (null stk)) o1 (diag-work o1 (car stk) (cdr stk) cap))))
+      ((DWMapV val depth) (let (((o1 !strbuf) (push-u16w sb 8250 cap))) (if (fx= (strbuf-len o1) 0) o1 (diag-work o1 (DWVal val depth) stk cap))))
+      ((DWArr cur rem first depth)
+       (cond ((and (fx= rem 0) (null cur)) (diag-work sb (DWByte 93) stk cap))
+             ((or (fx<= rem 0) (not (pairp cur)) (fx= (strbuf-len sb) 0)) (strbuf-clear! sb))
+             (t (let (((o1 !strbuf) (if first sb (push-u16w sb 8236 cap))))
+                  (if (fx= (strbuf-len o1) 0) o1 (diag-work o1 (DWVal (pfirst cur) depth) (cons (DWArr (prest cur) (fx- rem 1) nil depth) stk) cap))))))
+      ((DWMap cur rem first depth)
+       (cond ((and (fx= rem 0) (null cur)) (diag-work sb (DWByte 125) stk cap))
+             ((or (fx<= rem 0) (not (pairp cur)) (not (pairp (pfirst cur))) (fx= (strbuf-len sb) 0)) (strbuf-clear! sb))
+             (t (let* ((e (pfirst cur)) ((o1 !strbuf) (if first sb (push-u16w sb 8236 cap))))
+                  (if (fx= (strbuf-len o1) 0) o1
+                    (diag-work o1 (DWVal (pfirst e) depth) (cons (DWMapV (prest e) depth) (cons (DWMap (prest cur) (fx- rem 1) nil depth) stk)) cap))))))
+      ((DWVal raw depth)
+       (if (not (shape? raw)) (strbuf-clear! sb)
+         (match (narrow raw)
+           ((CArray _ xs n _ _)
+            (cond ((fx>= depth 512) (strbuf-clear! sb))
+                  ((fx= n 0) (if (null xs) (let (((o1 !strbuf) (push-u16w sb 23899 cap))) (if (or (fx= (strbuf-len o1) 0) (null stk)) o1 (diag-work o1 (car stk) (cdr stk) cap))) (strbuf-clear! sb)))
+                  (t (let (((o1 !strbuf) (push-byte sb 91 cap))) (if (fx= (strbuf-len o1) 0) o1 (diag-work o1 (DWArr (narrow xs) n t (fx+ depth 1)) stk cap))))))
+           ((CMap _ es n _ _)
+            (cond ((fx>= depth 512) (strbuf-clear! sb))
+                  ((fx= n 0) (if (null es) (let (((o1 !strbuf) (push-u16w sb 32123 cap))) (if (or (fx= (strbuf-len o1) 0) (null stk)) o1 (diag-work o1 (car stk) (cdr stk) cap))) (strbuf-clear! sb)))
+                  (t (let (((o1 !strbuf) (push-byte sb 123 cap))) (if (fx= (strbuf-len o1) 0) o1 (diag-work o1 (DWMap (narrow es) n t (fx+ depth 1)) stk cap))))))
+           ((CTag _ hi lo x _ _)
+            (if (fx>= depth 512) (strbuf-clear! sb)
+              (let (((o1 !strbuf) (push-u64 sb hi lo cap)))
+                (if (fx= (strbuf-len o1) 0) o1
+                  (let (((o2 !strbuf) (push-byte o1 40 cap)))
+                    (if (fx= (strbuf-len o2) 0) o2 (diag-work o2 (DWVal (narrow x) (fx+ depth 1)) (cons (DWByte 41) stk) cap)))))))
+           (_ (let (((o1 !strbuf)
+                     (match (narrow raw)
+                       ((CText _ s) (diag-text sb s cap)) ((CUInt _ hi lo) (push-u64 sb hi lo cap)) ((CNegInt _ hi lo) (push-n64 sb hi lo cap))
+                       ((CBytes _ b) (if (fx> (fx+ (strbuf-len sb) (fx+ 3 (fx* 2 (len b)))) cap) (strbuf-clear! sb)
+                                       (strbuf-push-byte! (hex-loop (strbuf-push-u16! sb 10088) b 0 (len b) (hex-tbl)) 39)))
+                       ((CBool _ b) (cond (b (push-u32w sb 1702195828 cap)) ((fx> (fx+ (strbuf-len sb) 5) cap) (strbuf-clear! sb))
+                                          (t (strbuf-push-byte! (strbuf-push-u32! sb 1936482662) 101))))
+                       ((CNull _) (push-u32w sb 1819047278 cap)) ((CUndefined _) (push-str sb "undefined" cap))
+                       ((CSimple _ n) (if (fx> (fx+ (strbuf-len sb) 11) cap) (push-str sb (cat "simple(" (str n) ")") cap)
+                                        (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb "simple(") n) 41)))
+                       ((CFloat _ x _) (push-diag-float sb x cap)) (_ (strbuf-clear! sb)))))
+                (if (or (fx= (strbuf-len o1) 0) (null stk)) o1 (diag-work o1 (car stk) (cdr stk) cap)))))))))
   ;; General fallback for cbor-to-diag above 4 MiB or on validation errors, preserving exact prepare diagnostics.
   (def- (diag-fallback a) ((v a)) -> (res/Result str str)
     (bind ((checked CborVal) (rem i64) (_rk i64) (_fl i64)) (prepare v 0 512 67108864 67108864 0)
       (if (fx< rem 0) (res/Err (err-msg rem))
-        (let* ((est (fx* (fx- 67108864 rem) 2))
-               (init (cond ((fx< est 64) 64) ((fx> est 1048576) 1048576) (t est)))
-               ((out !strbuf) (diag (strbuf-new init) checked 0 67108864)))
+        (let* ((est (fx* (fx- 67108864 rem) 2)) (init (cond ((fx< est 64) 64) ((fx> est 1048576) 1048576) (t est)))
+               ((out !strbuf) (diag-work (strbuf-new init) (DWVal checked 0) nil 67108864)))
           (if (fx= (strbuf-len out) 0) (res/Err (err-msg -4)) (res/Ok (strbuf-to-str out)))))))
   ;; RFC 8949 Section 8 diagnostic notation of v; single-pass up to 4 MiB (guarantees wire <= 12 MiB < 64 MiB).
   (def (cbor-to-diag a) ((v a)) -> (res/Result str str)
     (if (not (shape? v)) (diag-fallback v)
       (bind ((cb i64) (_ck i64)) (summary (narrow v))
         (if (fx> cb 2097152) (diag-fallback v)
-          (let* ((est (fx* cb 2))
-                 (init (cond ((fx< est 64) 64) ((fx> est 1048576) 1048576) (t est)))
-                 ((out !strbuf) (diag (strbuf-new init) v 0 4194304)))
+          (let* ((est (fx* cb 2)) (init (cond ((fx< est 64) 64) ((fx> est 1048576) 1048576) (t est)))
+                 ((out !strbuf) (diag-work (strbuf-new init) (DWVal v 0) nil 4194304)))
             (if (fx= (strbuf-len out) 0) (diag-fallback v) (res/Ok (strbuf-to-str out)))))))))
