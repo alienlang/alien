@@ -6,6 +6,7 @@
 (import sh :as sh)
 (import str :as s)
 (import stats_num :as n)
+(import sjson :as sjson)
 
 ;; Keeps process setup out of the algorithms' own monotonic timing windows.
 (struct Arm (name str) (command (list str)) (alien bool))
@@ -22,43 +23,87 @@
     (if (fx= (at r 0) 0) (at r 1)
       (error (cat "benchmark process failed: " (car argv) " (" (str (at r 0)) "): " (at r 2))))))
 
+;; Resolves an explicitly configured binary across env overrides or tries the named executable on PATH.
+(def- optional-tool2 ((e1 str) (e2 str) (fallback str)) -> (? str) (!fs-ro !exec)
+  (let ((w1 (sh/getenv-or e1 "")) (w2 (if (equal e2 "") "" (sh/getenv-or e2 ""))))
+    (cond
+      ((and (fx> (len w1) 0) (sh/exec-p w1)) w1)
+      ((and (fx> (len w2) 0) (sh/exec-p w2)) w2)
+      (t (sh/which fallback)))))
+
 ;; Resolves an explicitly configured binary or tries the named executable on PATH.
 (def- optional-tool ((env str) (fallback str)) -> (? str) (!fs-ro !exec)
-  (let ((wanted (sh/getenv-or env "")))
-    (cond
-      ((equal wanted "") (sh/which fallback))
-      ((sh/exec-p wanted) wanted)
-      (t nil))))
+  (optional-tool2 env "" fallback))
+
+;; First line of a tool's version output without exposing local paths.
+(def- first-ver ((argv (list str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 15 nil argv "")))
+    (if (fx= (at r 0) 0) (s/trim (car (s/split-lines (at r 1)))) "unknown")))
+
+;; Clean Python and NumPy version string without internal build suffixes.
+(def- py-ver ((py str)) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 15 nil (list py "-c" "import sys,numpy;print('Python '+'.'.join(map(str,sys.version_info[:3]))+' / NumPy '+numpy.__version__)") "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "unknown")))
 
 ;; Compiles a native baseline if its optional toolchain is installed.
-(def- compile-arm ((compiler str) (name str) (path str) (flags (list str)) (env (list (pair str str))))
+(def- compile-arm ((exe (? str)) (label str) (name str) (path str) (flags (list str)) (env (list (pair str str))))
                   -> (list Arm) (!io !fs-ro !exec)
-  (let ((exe (sh/which compiler)))
-    (if (null exe) (progn (print (cat "[SKIP] " name ": " compiler " not found")) nil)
-      (progn
-        (checked (cons exe flags) env)
-        (list (make-arm name (list path) nil))))))
+  (if (null exe) (progn (print (cat "[SKIP] " name ": " label " not found")) nil)
+    (progn
+      (checked (cons exe flags) env)
+      (list (make-arm name (list path) nil)))))
+
+;; Runs the C baseline under ASan+UBSan+LSan across all four workloads; returns true when clean.
+(def- run-c-san ((tmp str) (taskset str) (cpu str)) -> bool (!io !fs-ro !exec)
+  (let ((san-cc (optional-tool "ALIEN_SANITIZER_CC" "clang")))
+    (if (null san-cc)
+      (progn (print "[SKIP] C ASan+UBSan+LSan: no sanitizer compiler found") nil)
+      (let* ((bin (sh/path-join tmp "c_san"))
+             (b (sh/exec-timeout 120 nil (list san-cc "-O1" "-g" "-fno-pie" "-no-pie" "-ffp-contract=off"
+                                           "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                           "-fno-omit-frame-pointer" "bench/stats_ml/baseline.c" "-lm" "-o" bin) "")))
+        (if (not (fx= (at b 0) 0))
+          (progn (print "[SKIP] C ASan+UBSan+LSan: sanitizer build unavailable") nil)
+          (san-workloads bin taskset cpu (list "kmeans" "kd" "gbdt" "lbfgs")))))))
+
+;; Verifies each stats_ml workload on the sanitized C binary with leak checking enabled.
+(def- san-workloads ((bin str) (taskset str) (cpu str) (ws (list str))) -> bool (!io !fs-ro !exec)
+  (if (null ws) (progn (print "[PASS] C ASan+UBSan+LSan: all 4 stats_ml workloads clean") t)
+    (let* ((w (car ws))
+           (env (append (single-thread-env) (list (cons "ASAN_OPTIONS" "detect_leaks=1:halt_on_error=1")
+                                                  (cons "UBSAN_OPTIONS" "halt_on_error=1"))))
+           (r (sh/exec-timeout 180 env (list taskset "-c" cpu bin w "verify") "")))
+      (if (and (fx= (at r 0) 0) (equal "" (s/trim (at r 2))))
+        (san-workloads bin taskset cpu (cdr ws))
+        (progn (print (cat "[FAIL] C ASan+UBSan+LSan " w ": " (at r 2))) nil)))))
 
 ;; Enables the NumPy arm only when the selected Python interpreter can import NumPy.
-(def- numpy-arm () -> (list Arm) (!io !fs-ro !exec)
+(def- numpy-arm () -> (pair (list Arm) (? str)) (!io !fs-ro !exec)
   (let ((python (optional-tool "ALIEN_PYTHON_BIN" "python3")))
-    (if (null python) (progn (print "[SKIP] NumPy: python3 not found") nil)
+    (if (null python) (progn (print "[SKIP] NumPy: python3 not found") (cons nil nil))
       (let ((p (sh/exec-timeout 30 (single-thread-env) (list python "-c" "import numpy") "")))
-        (if (fx= (at p 0) 0) (list (make-arm "NumPy" (list python "bench/stats_ml/baseline_numpy.py") nil))
-          (progn (print (cat "[SKIP] NumPy: import unavailable (exit " (str (at p 0)) ")")) nil))))))
+        (if (fx= (at p 0) 0) (cons (list (make-arm "NumPy" (list python "bench/stats_ml/baseline_numpy.py") nil)) python)
+          (progn (print (cat "[SKIP] NumPy: import unavailable (exit " (str (at p 0)) ")")) (cons nil nil)))))))
 
-;; Builds all enabled arms in a private directory; only the Alien executable links the new packages.
-(def- compile-arms ((alien str) (tmp str)) -> (list Arm) (!io !fs-ro !exec)
+;; Builds all enabled arms in a private directory and returns (arms . tool-versions-map).
+(def- compile-arms ((alien str) (tmp str)) -> (pair (list Arm) (map str any)) (!io !fs-ro !exec)
   (let* ((a (sh/path-join tmp "alien")) (c (sh/path-join tmp "c"))
          (r (sh/path-join tmp "rust")) (g (sh/path-join tmp "go"))
-         (ca (compile-arm "gcc" "C -O3" c
+         (cc (optional-tool2 "ALIEN_CC" "ALIEN_GCC" "gcc"))
+         (rs (optional-tool "ALIEN_RUSTC" "rustc"))
+         (go (optional-tool "ALIEN_GO" "go"))
+         (ca (compile-arm cc "gcc" "C -O3" c
                (list "-O3" "-march=native" "-ffp-contract=off" "bench/stats_ml/baseline.c" "-lm" "-o" c) nil))
-         (ra (compile-arm "rustc" "Rust -O" r
+         (ra (compile-arm rs "rustc" "Rust -O" r
                (list "--edition=2021" "-O" "-C" "target-cpu=native" "bench/stats_ml/baseline.rs" "-o" r) nil))
-         (ga (compile-arm "go" "Go" g (list "build" "-p" "6" "-o" g "bench/stats_ml/baseline.go")
-               (list (cons "CGO_ENABLED" "0") (cons "GO111MODULE" "off")))))
+         (ga (compile-arm go "go" "Go" g (list "build" "-p" "6" "-o" g "bench/stats_ml/baseline.go")
+               (list (cons "CGO_ENABLED" "0") (cons "GO111MODULE" "off"))))
+         (tv0 (map))
+         (tv1 (if (null cc) tv0 (put tv0 "c" (first-ver (list cc "--version")))))
+         (tv2 (if (null rs) tv1 (put tv1 "rust" (first-ver (list rs "--version")))))
+         (tv3 (if (null go) tv2 (put tv2 "go" (first-ver (list go "version"))))))
     (checked (list alien "-O2" "--caps" "io" "--strict-types" "--lib-dir" "lib" "--file" "bench/stats_ml/workloads.aln" "--bin" a) nil)
-    (cons (make-arm "Alien -O2" (list a) t) (append ca (append ra ga)))))
+    (cons (cons (make-arm "Alien -O2" (list a) t) (append ca (append ra ga))) tv3)))
 
 ;; Distinguishes Alien's --call wrapper from the native executable argument contract.
 (def- command ((arm Arm) (work str) (mode str) (taskset str) (cpu str)) -> (list str)
@@ -134,21 +179,29 @@
     (let ((v (car a)))
       (column (cdr a) name idx (if (equal (at v 0) name) (cons (if (fx= idx 1) (at v 1) (at v 2)) out) out)))))
 
-;; Prints a stable table from the seven measured samples for each of two timed regions.
-(def- summary ((a (list Arm)) (work str) (samples (list Sample))) -> bool !io
-  (if (null a) t
-    (let* ((name (arm-name (car a))) (first (s/median-f64 (column samples name 1 nil)))
-           (second (s/median-f64 (column samples name 2 nil))))
+;; Prints a stable table from the seven measured samples and returns the per-arm JSON map.
+(def- summary ((a (list Arm)) (work str) (samples (list Sample)) (out (map str any))) -> (map str any) !io
+  (if (null a) out
+    (let* ((name (arm-name (car a)))
+           (c1 (column samples name 1 nil)) (c2 (column samples name 2 nil))
+           (first (s/median-f64 c1)) (second (s/median-f64 c2))
+           (m0 (put (put (map) "fit_build_median_ms" (if (f64p first) first 0.0))
+                 "fit_build_samples_ms" (apply vec (reverse c1))))
+           (entry (if (or (equal work "kd") (equal work "gbdt"))
+                    (put (put m0 "query_infer_median_ms" (if (f64p second) second 0.0))
+                      "query_infer_samples_ms" (apply vec (reverse c2)))
+                    m0)))
       (print (cat "BENCH_MEDIAN " work " | " name " | " (str first) " | " (str second)))
-      (summary (cdr a) work samples))))
+      (summary (cdr a) work samples (put out name entry)))))
 
-;; Uses Alien as the element-by-element comparison point and independently verifies its record shape.
-(def- workload ((a (list Arm)) (work str) (taskset str) (cpu str)) -> bool (!io !fs-ro !exec)
+;; Uses Alien as the element-by-element comparison point, verifies every lane, and returns the workload JSON map.
+(def- workload ((a (list Arm)) (work str) (taskset str) (cpu str)) -> (map str any) (!io !fs-ro !exec)
   (let* ((z (car a)) (ref (launch z work "verify" taskset cpu))
          (self (parity work (arm-name z) ref ref 0 (record-length work) 0.0)))
     (print (cat "[PASS] " work " / " (arm-name z) " produced " (str (record-length work)) " verified values"))
     (verify-arms (cdr a) ref work taskset cpu)
-    (summary a work (rounds a work taskset cpu 1 nil))))
+    (let ((arms-json (summary a work (rounds a work taskset cpu 1 nil) (map))))
+      (put (put (map) "verified_lanes" (record-length work)) "arms" arms-json))))
 
 ;; Adds an optional prebuilt Alien arm, rejecting a configured but unusable path.
 (def- optional-alien-arm ((key str) (name str)) -> (list Arm) (!fs-ro !exec)
@@ -158,25 +211,40 @@
       (t (list (make-arm name (list path) t))))))
 
 ;; Optionally interleaves the unmodified Alien arm with the new one on the same CPU and compiler.
-(def- comparison-arms ((alien str) (tmp str)) -> (list Arm) (!io !fs-ro !exec)
-  (let* ((a (compile-arms alien tmp)) (before (optional-alien-arm "STATS_ML_BEFORE_BIN" "Alien -O2 (before)")))
-    (cons (car a) (append before (cdr a)))))
+(def- comparison-arms ((alien str) (tmp str)) -> (pair (list Arm) (map str any)) (!io !fs-ro !exec)
+  (let* ((built (compile-arms alien tmp)) (a (car built))
+         (before (optional-alien-arm "STATS_ML_BEFORE_BIN" "Alien -O2 (before)")))
+    (cons (cons (car a) (append before (cdr a))) (cdr built))))
 
-;; Builds and benchmarks all available language arms, preserving before/after host-load evidence.
-(def- run ((alien str) (tmp str) (taskset str) (cpu str) (uptime str)) -> i64 (!io !fs-ro !exec)
-  (let* ((a (comparison-arms alien tmp)) (py (numpy-arm))
-         (lb (optional-alien-arm "STATS_ML_BEFORE_LBFGS_BIN" "Alien -O2 (old solver, new callback)")))
+;; Builds and benchmarks all available language arms, preserving before/after host-load evidence and optionally writing JSON.
+(def- run ((alien str) (tmp str) (taskset str) (cpu str) (uptime str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((built (comparison-arms alien tmp)) (a (car built)) (tv0 (cdr built))
+         (py-pair (numpy-arm)) (py (car py-pair)) (py-bin (cdr py-pair))
+         (tv (if (null py-bin) tv0 (put tv0 "python" (py-ver py-bin))))
+         (san-ok (run-c-san tmp taskset cpu))
+         (lb (optional-alien-arm "STATS_ML_BEFORE_LBFGS_BIN" "Alien -O2 (old solver, new callback)"))
+         (up-before (s/rstrip-nl (checked (list uptime) nil))))
     (print (cat "Pinned CPU " cpu ", seven rotated rounds, fit/build and query/inference medians in ms"))
-    (print (cat "uptime before: " (s/rstrip-nl (checked (list uptime) nil))))
-    (workload (append a py) "kmeans" taskset cpu)
-    (workload a "kd" taskset cpu)
-    (workload a "gbdt" taskset cpu)
-    (workload (append a lb) "lbfgs" taskset cpu)
-    (print (cat "uptime after: " (s/rstrip-nl (checked (list uptime) nil))))
-    0))
+    (print (cat "uptime before: " up-before))
+    (let* ((wk (workload (append a py) "kmeans" taskset cpu))
+           (wd (workload a "kd" taskset cpu))
+           (wg (workload a "gbdt" taskset cpu))
+           (wl (workload (append a lb) "lbfgs" taskset cpu))
+           (up-after (s/rstrip-nl (checked (list uptime) nil)))
+           (out-json (sh/getenv-or "ALIEN_OUT_JSON" "")))
+      (print (cat "uptime after: " up-after))
+      (if (fx> (len out-json) 0)
+        (let* ((ws (put (put (put (put (map) "kmeans" wk) "kd" wd) "gbdt" wg) "lbfgs" wl))
+               (doc (put (put (put (put (put (put (put (put (map) "suite" "stats_ml") "cpu" (int cpu)) "rounds" 7)
+                                         "c_sanitizers" (sjson/json-bool san-ok))
+                                    "tool_versions" tv)
+                               "uptime_before" up-before) "uptime_after" up-after) "workloads" ws)))
+          (write-file out-json (cat (sjson/encode-pretty doc) "\n"))
+          0)
+        0))))
 
 ;; Preflights pinning, compiler and load tools before creating benchmark ELF files.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (sh/getenv-or "ALIEN_BIN" "build/alien")) (pin (sh/which "taskset"))
          (cpu (sh/getenv-or "STATS_ML_CPU" "0")) (up (sh/which "uptime")) (limit (sh/which "timeout")))
     (cond
