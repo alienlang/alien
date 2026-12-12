@@ -481,7 +481,7 @@
              (t "")))
          (admin-enabled (or (if (get opts "enable-admin") t nil) (fx> (len admin-token) 0)))
          (root-opt (get opts "bundle-root"))
-         (root-raw (if (fx> (len root-opt) 0) root-opt (sh/dirname bundle-dir-raw)))
+         (root-raw (if (fx> (len root-opt) 0) root-opt (sh/dirname bundle-dir)))
          (root-cr (sh/canonical-path root-raw))
          (bundle-root (if (eq (car root-cr) 'ok) (cdr root-cr) ""))
          (restart-p (equal daemon-recovery "restart"))
