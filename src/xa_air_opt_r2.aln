@@ -193,15 +193,16 @@
            (d1 (xa-air-opt-loop-dset (xa-air-blk-params blk) (xa-air-opt-loop-dset-insts iv 0 (vec-len iv) dset))))
       (xa-air-r2us-dset blocks (fx+ b 1) nb d1 (put bset-n (str (xa-air-blk-name blk)) t)))))
 
-;; Check whether `pop == "l.eq"` or (`pop == "l.ge"` and `pvar` came from `l.val.bits` with `(range _ hi)` where `pval == hi * 8`),
+;; Check whether `pvar` is `i64` and (`pop == "l.eq"` or `pop == "l.ge"` with `(range _ hi)` where `pval == hi * 8`),
 ;; proving `pvar == pval` identically on the true arm!
 (def- xa-air-r2us-exact-const-p (pop pvar (pval i64) b0 vt)
-  (cond
-    ((equal pop "l.eq") t)
-    ((equal pop "l.ge")
-     (let* ((iv (xa-air-blk-insts b0)) (n (vec-len iv)))
-       (xa-air-r2us-hi-match-p iv 0 n pvar pval vt)))
-    (t nil)))
+  (and (equal (str (xa-air-v-val-type pvar vt)) "i64")
+       (cond
+         ((equal pop "l.eq") t)
+         ((equal pop "l.ge")
+          (let* ((iv (xa-air-blk-insts b0)) (n (vec-len iv)))
+            (xa-air-r2us-hi-match-p iv 0 n pvar pval vt)))
+         (t nil))))
 
 (def- xa-air-r2us-hi-match-p ((insts vec) (i i64) (n i64) pvar (pval i64) vt)
   (if (fx>= i n) nil
