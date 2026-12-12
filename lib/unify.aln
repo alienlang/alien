@@ -175,9 +175,9 @@
            (r/None)))
         (_ (r/None)))))
 
-  ;; Decodes a ground Peano numeral term (up to 100,000 steps) into an Option i64.
+  ;; Decodes a ground Peano numeral term (up to s^100000(zero)) into an Option i64.
   (def t-peano-to-int ((tm Term)) -> (r/Option i64)
-    (t-peano-to-int-loop tm 0 100000))
+    (t-peano-to-int-loop tm 0 100001))
 
   ;; ---------------------------------------------------------------------------
   ;; Iterative term equality (identity fast path + step budget) and formatting

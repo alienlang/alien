@@ -360,17 +360,32 @@
            (y (cond ((fx= m 0) 0.0) ((fx= m 1) 1.0) ((fx= m 2) 0.0) (t 1.0))))
       (fill-dup-ring (f64-vec-set (f64-vec-set v k x) (fx+ k 1) y) (fx+ i 1) n))))
 
-;; Wasm32 --wasm-no-tail-call O(1)-stack regressions: 5,000-key GeoJSON object, near-cocircular Delaunay, and earcut split.
+;; Fills n deterministic boxes for O(1)-stack STR R-tree bulk-load regression (fanout=2 stresses many vertical slices).
+(def- fill-str-boxes ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((o (fxshl i 2))
+           (x (f64 (fxmod (fx* i 2654435761) 1000003)))
+           (y (f64 (fxmod (fx* i 1597334677) 1000003))))
+      (fill-str-boxes
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v o x) (fx+ o 1) y) (fx+ o 2) (f64+ x 1.0)) (fx+ o 3) (f64+ y 1.0))
+        (fx+ i 1) n))))
+
+;; Wasm32 --wasm-no-tail-call O(1)-stack regressions: 5,000-key GeoJSON object, near-cocircular Delaunay, earcut split,
+;; and 40,000-box fanout-2 STR R-tree bulk load.
 (def- check-wasm-stack () -> str
   (let* ((gj-ok (match (gx/geojson-parse (build-wide-geojson 0 5000 (list "{")))
                   ((r/Ok _) t) ((r/Err _) nil)))
          (del-ok (match (gt/delaunay-triangulate (fill-near-circ (f64-vec-make 8000 0.0) 0 4000))
                    ((r/Ok d) (fx> (gt/delaunay-triangle-count d) 3000)) ((r/Err _) nil)))
          (ear-ok (match (gt/triangulate-flat (fill-dup-ring (f64-vec-make 12000 0.0) 0 6000))
-                   ((r/Ok _) t) ((r/Err _) t))))
+                   ((r/Ok _) t) ((r/Err _) t)))
+         (rt-ok (match (rt/rtree-build-opts (fill-str-boxes (f64-vec-make 160000 0.0) 0 40000) 2 (rt/rtree-default-limits))
+                  ((r/Ok tr) (and (fx= (rt/rtree-count tr) 40000) (fx> (rt/rtree-height tr) 10)))
+                  ((r/Err _) nil))))
     (all-of (list (want gj-ok "5000-key GeoJSON object O(1) stack")
                   (want del-ok "4000-pt near-cocircular Delaunay O(1) stack")
-                  (want ear-ok "6000-vertex bow-tie earcut split O(1) stack")))))
+                  (want ear-ok "6000-vertex bow-tie earcut split O(1) stack")
+                  (want rt-ok "40000-box fanout-2 STR R-tree bulk load O(1) stack")))))
 
 ;; ---------------------------------------------------------------------------
 ;; Driver

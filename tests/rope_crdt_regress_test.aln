@@ -288,12 +288,23 @@
                   (t (cat pfx "1\n" pfx "2\n" pfx "3\n" pfx "4\n" pfx "T\n")))))
       (mk-m3-blocks n (fx+ i 1) mode (strbuf-push-str! sb blk)))))
 
-;; R11: crdt_wire read-ops and merge3 coalesce-clean run in O(1) stack on Wasm32 --wasm-no-tail-call.
+;; Builds n alternating-replica single-byte insert ops at origin 0 to exercise O(1)-stack index-meta-run page switches.
+(def- mk-alt-rep-ops ((i i64) (n i64) (acc (list rga/RgaOp))) -> (list rga/RgaOp)
+  (if (fx> i n) (reverse acc)
+    (mk-alt-rep-ops (fx+ i 1) n (cons (rga/RgaIns i 1 i 0 "x") acc))))
+
+;; R11: crdt_wire read-ops, rga index-meta-run page switches, and merge3 coalesce-clean run in O(1) stack on Wasm32.
 (def- t-r11-wasm-stack ((tl Tally)) -> Tally
   (let* ((ops-ok (match (cw/crdt-encode-ops (mk-wire-ops 5000 nil))
                    ((r/Ok bs)
                     (match (cw/crdt-decode-ops bs (rga/crdt-default-limits))
                       ((r/Ok ds) (fx= (len ds) 5000))
+                      (_ nil)))
+                   (_ nil)))
+         (rga-ok (match (rga/rga-new 0)
+                   ((r/Ok d0)
+                    (match (rga/rga-apply-ops d0 (mk-alt-rep-ops 1 64 nil))
+                      ((r/Ok d1) (and (fx= (rga/rga-len d1) 64) (null (rga/rga-check d1))))
                       (_ nil)))
                    (_ nil)))
          (b (mk-m3-blocks 3500 0 0 (strbuf-new 120000)))
@@ -304,6 +315,7 @@
                   (_ nil))))
     (->> tl
       (ckb "R11 crdt_wire decodes 5,000 ops in O(1) stack" ops-ok)
+      (ckb "R11 crdt_rga indexes 64 alternating-replica page switches in O(1) stack" rga-ok)
       (ckb "R11 merge3 coalesces 3,500 alternating clean+conflict runs in O(1) stack" m3-ok))))
 
 ;; Runs every regression group.

@@ -439,7 +439,7 @@
              ((pg !i32-vec) (if (null pg0) (i32-vec-make 32 -1) (copy-i32 pg0 (i32-vec-make 32 -1) 0))))
         (index-meta-run meta (fx+ j3 3) lim ser w pk (put pg (page-slot id) ser)))))
 
-  ;; Coalesces consecutive elements belonging to open page pk before committing one HAMT put.
+  ;; Coalesces consecutive elements belonging to open page pk before committing one HAMT put (strictly self-tail-recursive).
   (def- index-meta-run ((meta i64-vec) (j3 i64) (lim i64) (ser i64) (w (map i64 i32-vec)) (pk i64) (pg !i32-vec))
     -> (map i64 i32-vec)
     (if (fx>= j3 lim)
@@ -447,7 +447,9 @@
       (let* ((id (at meta j3)) (pk2 (page-key id)))
         (if (fx= pk2 pk)
           (index-meta-run meta (fx+ j3 3) lim ser w pk (put pg (page-slot id) ser))
-          (index-meta-start meta j3 lim ser (put w pk pg))))))
+          (let* ((w2 (put w pk pg)) (pg0 (get w2 pk2))
+                 ((pg2 !i32-vec) (if (null pg0) (i32-vec-make 32 -1) (copy-i32 pg0 (i32-vec-make 32 -1) 0))))
+            (index-meta-run meta (fx+ j3 3) lim ser w2 pk2 (put pg2 (page-slot id) ser)))))))
 
   ;; Ensures paged bpos has at least need pages of 64-entry i32-vecs.
   (def- bpos-ensure ((old (vec i32-vec)) (need i64)) -> (!vec i32-vec)

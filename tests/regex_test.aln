@@ -609,15 +609,22 @@
          (r-grp (rx/regex-compile "(a)(1)(b)(2)"))
          (r-skip (rx/regex-compile "a[0-9]b"))
          (r-long (rx/regex-compile (cat "(" lit980 ")")))
+         (r-op64 (rx/regex-compile "(a)bcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567"))
          (ok-fa (match r-grp ((r/Ok re) (fx= (len (rx/regex-find-all re hay)) 3000)) ((r/Err _) nil)))
          (ok-rp (match r-grp ((r/Ok re) (fx= (len (rx/regex-replace-all re hay "$1")) 18000)) ((r/Err _) nil)))
          (ok-sk (match r-skip ((r/Ok re) (not (rx/regex-match-p re skip-hay))) ((r/Err _) nil)))
-         (ok-lg (match r-long ((r/Ok re) (rx/regex-match-p re lit980)) ((r/Err _) nil))))
+         (ok-lg (match r-long ((r/Ok re) (rx/regex-match-p re lit980)) ((r/Err _) nil)))
+         (ok-op (match r-op64
+                  ((r/Ok re)
+                   (let ((m (rx/regex-find re "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567")))
+                     (and (not (null m)) (equal (rx/regex-group m 1) "a"))))
+                  ((r/Err _) nil))))
     (->> tl
       (ckb "wasm-stack find-all 3000 4-group matches" ok-fa)
       (ckb "wasm-stack replace-all 3000 backref matches" ok-rp)
       (ckb "wasm-stack dfa prefilter 5000-skip loop" ok-sk)
-      (ckb "wasm-stack 980-lit flat capture compile + match" ok-lg))))
+      (ckb "wasm-stack 980-lit flat capture compile + match" ok-lg)
+      (ckb "wasm-stack 64-state onepass capture DFA op-bfs" ok-op))))
 
 ;; Regression coverage for pure-literal compile fast path, rare-pair sub-slice prefilter, kind-3 follow/all-byte
 ;; prefilter, exact-start preservation on overlapping prefix bytes, and 7-byte SWAR \b\w+\b boundaries.
