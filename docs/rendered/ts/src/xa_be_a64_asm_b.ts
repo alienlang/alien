@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 115 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2896,6 +2896,36 @@ function xaBeA64PeepRunR6G5(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
   }
 }
 
+/** True when `(bl "rt_alloc_clo")` follows within `k` straight-line setup instructions (before any label, branch, or other call). */
+// local
+function xaBeA64PeepNearAllocCloP(xs: unknown, k: unknown): unknown {
+  if (((xs === null) || (k <= 0n))) {
+    return null;
+  } else if (al_equal(head(xs), [sym("bl"), "rt_alloc_clo"])) {
+    return true;
+  } else if (al_truthy(member(
+    head(head(xs)),
+    [
+      sym("lbl"),
+      sym("b"),
+      sym("bcond"),
+      sym("cbz"),
+      sym("cbnz"),
+      sym("tbz"),
+      sym("tbnz"),
+      sym("bl"),
+      sym("blr"),
+      sym("br"),
+      sym("ret"),
+      sym("brk")
+    ]
+  ))) {
+    return null;
+  } else {
+    return xaBeA64PeepNearAllocCloP(tail(xs), al_wrap((k - 1n)));
+  }
+}
+
 /**
  * Dispatch group 6 of `xa-be-a64-peep-run-r6` covering the `bcond-far cbz-far cbnz-far tbz-far tb...` through `add-r add-r-lsl` arms, split out to
  * respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g7`.
@@ -3135,6 +3165,9 @@ function xaBeA64PeepRunR6G6(cfg: unknown, safeSlotMin: unknown, fpdEnv: unknown,
             (d === 0n) &&
             pairp(r1) &&
             al_equal(head(r1), [sym("bl"), "rt_alloc"]))) &&
+          (!(al_eq(op, sym("movz")) &&
+            ((d === 1n) || (d === 2n)) &&
+            al_truthy(xaBeA64PeepNearAllocCloP(r1, 4n)))) &&
           (((!(sig === null)) && al_equal(cur, sig)) ||
             ((!al_truthy(hasMovk)) && (!(cval === null)) && numberp(curC) && (curC === cval))))) {
           return xaBeA64PeepRunR6(r1, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt, cmpSig, mvclrP, edgeM, acc);

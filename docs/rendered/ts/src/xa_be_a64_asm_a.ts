@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 164 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4406,23 +4406,62 @@ function xaBeA64PeepEpiConstLblP(lbl: unknown): unknown {
   );
 }
 
+/** True when instruction list `xs` publishes a multi-value return count to `[x28 + 216]`. */
+// local
+function xaBeA64PeepHasMvStoreP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const ins = head(xs);
+    return (
+      pairp(ins) &&
+      (
+        (al_eq(head(ins), sym("str-x")) || al_eq(head(ins), sym("stur-x"))) &&
+        (al_equal(nth(2n, ins), 28n) && al_equal(nth(3n, ins), 216n))
+      )
+    );
+  })())) {
+    return true;
+  } else {
+    return xaBeA64PeepHasMvStoreP(tail(xs));
+  }
+}
+
 /**
  * Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
  * returns `(list n has-clr key)` where `key` is `(cons term core-seq)` (`n >= 2` framed core insns ending in
- * `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or an `adr-ldr-x 0` return tail.
+ * `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`, or split from MV-publish
+ * epilogues preceded by `(str-x r 28 224)` (`r != 31`) when `has-mv` is true so single-value returns never merge into
+ * multi-value `(ret)` epilogues).
  */
 // local
-function xaBeA64PeepEpiMatch(term: unknown, revPref: unknown): unknown {
+function xaBeA64PeepEpiMatch(term: unknown, revPref: unknown, hasMv: unknown): unknown {
   if ((pairp(revPref) && al_equal(head(revPref), [sym("ldp-post"), 29n, 30n, 31n, 2n]))) {
     const tk = xaBeA64PeepEpiTake(revPref, null, 0n);
     const n = nth(0n, tk);
     const core = nth(1n, tk);
     const rem = nth(2n, tk);
     const hasClr = (pairp(rem) && al_equal(head(rem), [sym("str-x"), 31n, 28n, 224n]));
-    if ((n >= 2n)) {
-      return [n, hasClr, cons(term, core)];
-    } else {
+    const isMvPub = (
+      al_truthy(hasMv)
+        ? (
+          pairp(rem) &&
+          (
+            al_eq(head(head(rem)), sym("str-x")) &&
+            (
+              al_equal(nth(2n, head(rem)), 28n) &&
+              (al_equal(nth(3n, head(rem)), 224n) && al_bool((!(al_equal(nth(1n, head(rem)), 31n)))))
+            )
+          )
+        )
+        : null
+    );
+    if ((n < 2n)) {
       return null;
+    } else if (al_truthy(isMvPub)) {
+      return null;
+    } else {
+      return [n, hasClr, cons(term, core)];
     }
   } else if ((al_eq(head(term), sym("ret")) &&
     pairp(revPref) &&
@@ -4445,18 +4484,18 @@ function xaBeA64PeepEpiMatch(term: unknown, revPref: unknown): unknown {
 
 /** Scan `xs` to collect existing label names, per-core `(tot . clr)` occurrence counts, and deterministic key order. */
 // local
-function xaBeA64PeepEpiScan(xs: unknown, revPref: unknown, lblsM: unknown, cntM: unknown, order: unknown): unknown {
+function xaBeA64PeepEpiScan(xs: unknown, revPref: unknown, lblsM: unknown, cntM: unknown, order: unknown, hasMv: unknown): unknown {
   if ((xs === null)) {
     return [lblsM, cntM, reverse(order)];
   } else {
     const ins = head(xs);
     const op = head(ins);
     if (al_eq(op, sym("lbl"))) {
-      return xaBeA64PeepEpiScan(tail(xs), null, mapPut(lblsM, nth(1n, ins), true), cntM, order);
+      return xaBeA64PeepEpiScan(tail(xs), null, mapPut(lblsM, nth(1n, ins), true), cntM, order, hasMv);
     } else if (al_truthy(xaBeA64PeepEpiTermP(ins))) {
-      const mt = xaBeA64PeepEpiMatch(ins, revPref);
+      const mt = xaBeA64PeepEpiMatch(ins, revPref, hasMv);
       if ((mt === null)) {
-        return xaBeA64PeepEpiScan(tail(xs), null, lblsM, cntM, order);
+        return xaBeA64PeepEpiScan(tail(xs), null, lblsM, cntM, order, hasMv);
       } else {
         const hasClr = nth(1n, mt);
         const key = nth(2n, mt);
@@ -4464,10 +4503,10 @@ function xaBeA64PeepEpiScan(xs: unknown, revPref: unknown, lblsM: unknown, cntM:
         const tot = al_wrap((((prev === null) ? 0n : head(prev)) + 1n));
         const clr = al_wrap((((prev === null) ? 0n : tail(prev)) + (al_truthy(hasClr) ? 1n : 0n)));
         const ord1 = ((prev === null) ? cons(key, order) : order);
-        return xaBeA64PeepEpiScan(tail(xs), null, lblsM, mapPut(cntM, key, cons(tot, clr)), ord1);
+        return xaBeA64PeepEpiScan(tail(xs), null, lblsM, mapPut(cntM, key, cons(tot, clr)), ord1, hasMv);
       }
     } else {
-      return xaBeA64PeepEpiScan(tail(xs), cons(ins, revPref), lblsM, cntM, order);
+      return xaBeA64PeepEpiScan(tail(xs), cons(ins, revPref), lblsM, cntM, order, hasMv);
     }
   }
 }
@@ -4530,16 +4569,16 @@ function xaBeA64PeepDropN(xs: unknown, n: unknown): unknown {
  * and `rt_val_t` return tails using pre-assigned `plan-m`.
  */
 // local
-function xaBeA64PeepEpiRw(xs: unknown, planM: unknown, emittedM: unknown, acc: unknown, chg: unknown): unknown {
+function xaBeA64PeepEpiRw(xs: unknown, planM: unknown, emittedM: unknown, acc: unknown, chg: unknown, hasMv: unknown): unknown {
   if ((xs === null)) {
     return cons(chg, reverse(acc));
   } else {
     const ins = head(xs);
     if (al_truthy(xaBeA64PeepEpiTermP(ins))) {
-      const mt = xaBeA64PeepEpiMatch(ins, acc);
+      const mt = xaBeA64PeepEpiMatch(ins, acc, hasMv);
       const plan = ((mt === null) ? null : (planM.get(nth(2n, mt)) ?? null));
       if ((plan === null)) {
-        return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons(ins, acc), chg);
+        return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons(ins, acc), chg, hasMv);
       } else {
         const n = nth(0n, mt);
         const hasClr = nth(1n, mt);
@@ -4552,31 +4591,31 @@ function xaBeA64PeepEpiRw(xs: unknown, planM: unknown, emittedM: unknown, acc: u
         const done = al_bool(emittedM.has(key));
         if (al_eq(pk, sym("clr-only"))) {
           if (al_truthy(done)) {
-            return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons([sym("b"), l0], baseClr), true);
+            return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons([sym("b"), l0], baseClr), true, hasMv);
           } else {
             const acc1 = cons(ins, xaRevPrepend(seq, cons([sym("str-x"), 31n, 28n, 224n], cons([sym("lbl"), l0], baseClr))));
-            return xaBeA64PeepEpiRw(tail(xs), planM, mapPut(emittedM, key, true), acc1, true);
+            return xaBeA64PeepEpiRw(tail(xs), planM, mapPut(emittedM, key, true), acc1, true, hasMv);
           }
         } else if (al_eq(pk, sym("core-only"))) {
           if (al_truthy(done)) {
-            return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons([sym("b"), l0], baseCore), true);
+            return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons([sym("b"), l0], baseCore), true, hasMv);
           } else {
             const acc1 = cons(ins, xaRevPrepend(seq, cons([sym("lbl"), l0], baseCore)));
-            return xaBeA64PeepEpiRw(tail(xs), planM, mapPut(emittedM, key, true), acc1, true);
+            return xaBeA64PeepEpiRw(tail(xs), planM, mapPut(emittedM, key, true), acc1, true, hasMv);
           }
         } else if (al_eq(pk, sym("one-clr"))) {
           if (al_truthy(hasClr)) {
             const acc1 = cons(ins, xaRevPrepend(seq, cons([sym("lbl"), l0], baseCore)));
-            return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, acc1, true);
+            return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, acc1, true, hasMv);
           } else {
-            return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons([sym("b"), l0], baseCore), true);
+            return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons([sym("b"), l0], baseCore), true, hasMv);
           }
         } else {
           const l1 = nth(2n, plan);
           if ((!al_truthy(hasClr))) {
-            return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons([sym("b"), l1], baseCore), true);
+            return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons([sym("b"), l1], baseCore), true, hasMv);
           } else if (al_truthy(done)) {
-            return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons([sym("b"), l0], baseClr), true);
+            return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons([sym("b"), l0], baseClr), true, hasMv);
           } else {
             const acc1 = cons(
               ins,
@@ -4585,12 +4624,12 @@ function xaBeA64PeepEpiRw(xs: unknown, planM: unknown, emittedM: unknown, acc: u
                 cons([sym("lbl"), l1], cons([sym("str-x"), 31n, 28n, 224n], cons([sym("lbl"), l0], baseClr)))
               )
             );
-            return xaBeA64PeepEpiRw(tail(xs), planM, mapPut(emittedM, key, true), acc1, true);
+            return xaBeA64PeepEpiRw(tail(xs), planM, mapPut(emittedM, key, true), acc1, true, hasMv);
           }
         }
       }
     } else {
-      return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons(ins, acc), chg);
+      return xaBeA64PeepEpiRw(tail(xs), planM, emittedM, cons(ins, acc), chg, hasMv);
     }
   }
 }
@@ -4605,7 +4644,8 @@ function xaBeA64PeepMergeEpilogues(xs: unknown): unknown {
     al_truthy(xaBeA64StrPfxP(head(tail(head(xs))), "__xat_")))) {
     return xs;
   } else {
-    const sc = xaBeA64PeepEpiScan(xs, null, new Map(), new Map(), null);
+    const hasMv = xaBeA64PeepHasMvStoreP(xs);
+    const sc = xaBeA64PeepEpiScan(xs, null, new Map(), new Map(), null, hasMv);
     const lblsM = nth(0n, sc);
     const cntM = nth(1n, sc);
     const order = nth(2n, sc);
@@ -4617,7 +4657,7 @@ function xaBeA64PeepMergeEpilogues(xs: unknown): unknown {
       if ((al_len(planM) === 0n)) {
         return xs;
       } else {
-        const rw = xaBeA64PeepEpiRw(xs, planM, new Map(), null, null);
+        const rw = xaBeA64PeepEpiRw(xs, planM, new Map(), null, null, hasMv);
         if (al_truthy(head(rw))) {
           return xaBeA64PeepStripDeadBlks(xaBeA64PeepThreadJmps(tail(rw)));
         } else {

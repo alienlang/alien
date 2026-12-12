@@ -3032,14 +3032,13 @@ def xav_a64_step_clo(ins: list[Any], st: list[Any], wmask: int, nconsts: XaiIntI
     rbit = (xav_bit(rd) if ((rd >= 0) and (rd < 31) and (not al_num_eq((wmask & xav_bit(rd)), 0))) else 0)
     clo0 = (al_at(st, 11) & keep)
     clofn0 = (al_at(st, 12) & keep)
-    return ((
-        (clo0 | rbit)
-        if (al_eq(op, sym("mov-rr")) and
-            (rbit > 0) and
-            (xav_i2(ins) < 31) and
-            (not al_num_eq((al_at(st, 11) & xav_bit(xav_i2(ins))), 0)))
-        else clo0
-    ), (
+    return (((clo0 | rbit) if (al_eq(op, sym("mov-rr")) and
+        (rbit > 0) and
+        (xav_i2(ins) < 31) and
+        (not al_num_eq((al_at(st, 11) & xav_bit(xav_i2(ins))), 0))) else ((clo0 | rbit) if (al_eq(op, sym("adr-lbl-add")) and
+        (rbit > 0) and
+        al_truthy(xav_a64_clo_lbl_p(xav_i2(ins))) and
+        al_num_eq(xav_i3(ins), 4)) else clo0)), (
         (clofn0 | rbit)
         if (al_eq(op, sym("ldur-x")) and
             (rbit > 0) and
