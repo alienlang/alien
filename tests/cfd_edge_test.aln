@@ -94,10 +94,21 @@
       (if pass (cases (fx+ i 1) seed a b l0 (fx+ count (if valid 1 0)))
         (error (cat "CFD accepted malformed case or emitted nonfinite state: " (str i) "/" (str tag)))))))
 
+;; Verifies 32x32 400-step Cavity LBM and masked InletOutlet run in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- lbm-wasm-stack ((l0 c/CfdLimits)) -> bool
+  (let* ((st0 (ok (l/cfd-lbm-init 32 32 (l/Cavity 0.05) (l/BGK) 0.8 0.0 0.0 0.0 0.0 (r/None) l0)))
+         (st1 (ok (l/cfd-lbm-run st0 400 1)))
+         (m (u8-vec-set (u8-vec-set (u8-vec-make 256 0) 119 1) 120 1))
+         (ms0 (ok (l/cfd-lbm-init 16 16 (l/InletOutlet 0.03 1.0) (l/BGK) 0.8 0.0 0.0 0.0 0.0 (r/Some m) l0)))
+         (ms1 (ok (l/cfd-lbm-run ms0 200 1))))
+    (and (= (l/lbmstate-nx st1) 32) (= (l/lbmstate-nx ms1) 16))))
+
 ;; Test caps and wide integers through public APIs without any catch/raise capability.
 (def main () -> str
   (let* ((l0 (c/cfd-limits))
          (a (ok (l/cfd-lbm-init 4 4 (l/Periodic) (l/MRT) 0.75 0.0 0.0 0.023 -0.011 (r/None) l0)))
          (b (ok (n/cfd-ns-init 4 4 1.0 0.1 0.11 0.0 0.0 (n/Lid 0.04) (n/Central) l0)))
          (valid (cases 0 20261206 a b l0 0)))
-    (cat "CFD_EDGE_OK 56000 trials, zero raises, " (str valid) " finite valid cases")))
+    (if (lbm-wasm-stack l0)
+      (cat "CFD_EDGE_OK 56000 trials, zero raises, " (str valid) " finite valid cases")
+      (error "CFD LBM Wasm32 stack regression failed"))))

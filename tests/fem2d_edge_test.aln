@@ -100,9 +100,20 @@
          (reject (s/fem-solve-pcg invalid b 'jacobi 1.0e-13 50))
          (not (m/fem-mesh-valid-p forged)) (reject (m/fem-refine-marked forged (i64-vec-make 1 0) lim)))))
 
+;; Verifies 60x60 (3,721-node) fem-solve-pcg symmetry scan runs in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- wasm-sym-stack ((lim m/FemLimits)) -> bool
+  (let* ((mesh (ok (m/fem-mesh-rect 60 60 0.0 0.0 1.0 1.0 lim)))
+         (bcs (list (f/Dirichlet 1 f/fem-zero) (f/Dirichlet 2 f/fem-zero)
+                    (f/Dirichlet 3 f/fem-zero) (f/Dirichlet 4 f/fem-zero)))
+         (sys (ok (a/fem-assemble-poisson mesh lim f/fem-one bcs)))
+         (res (ok (s/fem-solve-pcg (car sys) (cdr sys) 'jacobi 1.0e-8 2000))))
+    (fx= (sp/solveresult-status res) 0)))
+
 ;; Runs the zero-capability regression and reports a marker only on completion of all trials.
 (def main () -> str
   (let* ((lim (m/fem-limits)) (mesh (ok (m/fem-mesh-rect 1 1 0.0 0.0 1.0 1.0 lim)))
          (bc (list (f/Dirichlet 1 f/fem-zero))) (sys (ok (a/fem-assemble-poisson mesh lim f/fem-one bc)))
          (v (make-fixture mesh lim sys (f64-vec-make (m/fem-node-count mesh) 0.0) bc)))
-    (if (and (structural mesh lim sys) (fuzz v 0 1771)) "FEM2D_EDGE_OK TRIALS=64000 RAISES=0" (error "FEM edge regression"))))
+    (if (and (structural mesh lim sys) (wasm-sym-stack lim) (fuzz v 0 1771))
+      "FEM2D_EDGE_OK TRIALS=64000 RAISES=0"
+      (error "FEM edge regression"))))
