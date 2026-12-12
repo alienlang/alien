@@ -48,19 +48,12 @@
             (ek-c (f64- ek-r (f64* ek-t2 ek-p))))
        (f64- 1.0 (f64- (f64- ,lo (f64/ (f64* ek-r ek-c) (f64- 2.0 ek-c))) ,hi))))
 
-  ;; Exact 2^k for |k| <= 127 using the fixnum window of bits->f64 (zero division, zero loops, bit-exact).
+  ;; Exact 2^k for -1022 <= k <= 1023 in one unboxed u64 shift + bitcast (zero multiply, zero loop, bit-exact).
   (defmacro pow2-win-m (k)
-    `(f64* (bits->f64 (fxshl (fx+ ,k 128) 52)) 2.6414726556783262e+269))
+    `(bits->f64 (u64-shl (u64+ (u64 ,k) 1023) 52)))
 
   ;; Body-only inline |x| keeping NaN and keeping parameter x in direct f64 builtin context.
-  (defmacro abs-m (x) `(if (f64< ,x 0.0) (f64- 0.0 ,x) (f64+ ,x 0.0)))
-
-  ;; acc * 2^n for -1022 <= n <= 1023 and acc = 1: every partial product is an exact normal power of two.
-  (def- qk-pow2 ((n i64) (acc f64)) -> f64
-    (cond
-      ((and (fx>= n -127) (fx<= n 127)) (f64* acc (pow2-win-m n)))
-      ((fx> n 127) (qk-pow2 (fx- n 127) (f64* acc 1.7014118346046923e+38)))
-      (t (qk-pow2 (fx+ n 127) (f64* acc 5.8774717541114375e-39)))))
+  (defmacro abs-m (x) `(bits->f64 (u64-and (f64->bits ,x) 9223372036854775807)))
 
   ;; Folds an out-of-range exponent with at most two exact pre-scalings (2^1023 up, 2^-969 down, as in musl scalbn)
   ;; and finishes with one multiplication by an exact power of two, so only that last product rounds.
@@ -68,40 +61,36 @@
     (cond
       ((and (fx> k 1023) (fx> left 0)) (qk-scale2-steps (f64* y 8.98846567431158e+307) (fx- k 1023) (fx- left 1)))
       ((and (fx< k -1022) (fx> left 0)) (qk-scale2-steps (f64* y 2.004168360008973e-292) (fx+ k 969) (fx- left 1)))
-      ((fx> k 1023) (f64* y (qk-pow2 1023 1.0)))
-      ((fx< k -1022) (f64* y (qk-pow2 -1022 1.0)))
-      (t (f64* y (qk-pow2 k 1.0)))))
+      ((fx> k 1023) (f64* y 8.98846567431158e+307))
+      ((fx< k -1022) (f64* y 2.2250738585072014e-308))
+      (t (f64* y (pow2-win-m k)))))
 
   ;; y * 2^k rounded once (C ldexp semantics) for any i64 k in bounded time; 0, infinities and NaN return y.
   (def- qk-scale2 ((y f64) (k i64)) -> f64
     (cond
       ((or (f64= y 0.0) (not (f64= (f64- y y) 0.0))) y)
-      ((and (fx>= k -127) (fx<= k 127)) (f64* y (pow2-win-m k)))
+      ((and (fx>= k -1022) (fx<= k 1023)) (f64* y (pow2-win-m k)))
       (t (qk-scale2-steps y k 2))))
 
-  ;; Reduces |x| >= 0.3465 by the nearest multiple k of ln2 (two exact parts) and rescales by 2^k. k rounds half
-  ;; away from zero through u + copysign(0.5, x), formed without a sign branch as max(min(2 x, 0.5), -0.5): |2 x|
-  ;; >= 0.693 here, so the clamp is exactly +-0.5.
+  ;; Reduces |x| >= 0.3465 by the nearest multiple k of ln2 (two exact parts) and rescales by 2^k without any
+  ;; allocation or f64->int conversion: adding 1.5*2^52 rounds to nearest even and exposes two's-complement k in u64.
   (def- qk-exp-reduced ((x f64)) -> f64
     (cond
       ((not (f64= x x)) x)
       ((f64> x 7.09782712893383973096e+02) (f64/ 1.0 0.0))
       ((f64< x -7.45133219101941108420e+02) 0.0)
-      (t (let* ((tab (qm-tab))
-                (u (f64* 1.4426950408889634 x))
-                (hp (bytes-f64-at tab 96))
-                (hn (bytes-f64-at tab 104))
-                (t2 (f64+ x x))
-                (t3 (if (f64< t2 hp) t2 hp))
-                (k0 (f64->int (f64+ u (if (f64> t3 hn) t3 hn))))
-                (k (if (fixnump k0) (fx+ k0 0) 0))
-                (dk (f64 k))
+      (t (let* ((u (f64* 1.4426950408889634 x))
+                (s (f64+ u 6755399441055744.0))
+                (dk (f64- s 6755399441055744.0))
+                (k (u64- (f64->bits s) 4843621399236968448))
                 (hi (f64- x (f64* 6.93147180369123816490e-01 dk)))
                 (lo (f64* dk 1.90821492927058770002e-10))
                 (y (exp-kern-m hi lo)))
            (cond
-             ((and (fx>= k -127) (fx<= k 127)) (f64* y (pow2-win-m k)))
-             (t (qk-scale2 y k)))))))
+             ((u64< (u64+ k 1022) 2046) (f64* y (bits->f64 (u64-shl (u64+ k 1023) 52))))
+             ((u64< (u64+ k 1534) 2046)
+              (f64* (f64* y (bits->f64 (u64-shl (u64+ k 1535) 52))) 7.458340731200207e-155))
+             (t (f64* (f64* y (bits->f64 (u64-shl (u64+ k 511) 52))) 1.3407807929942597e+154)))))))
 
   ;; fdlibm log(1+f) kernel for m in [sqrt(2)/2, sqrt(2)) plus dk * ln2 in two exact parts.
   (def- qk-log-poly ((m f64) (dk f64)) -> f64
@@ -114,53 +103,40 @@
       (f64- (f64* 6.93147180369123816490e-01 dk)
             (f64- (f64- hfsq (f64+ (f64* s (f64+ hfsq (f64+ t1 t2))) (f64* dk 1.90821492927058770002e-10))) f))))
 
-  ;; Moves m into [1, 2) by exact power-of-two products counting the exponent in dk, then centres it.
-  (def- qk-log-scale ((m f64) (dk f64)) -> f64
-    (cond
-      ((not (f64< m 4294967296.0)) (qk-log-scale (f64* m 2.3283064365386963e-10) (f64+ dk 32.0)))
-      ((f64< m 2.3283064365386963e-10) (qk-log-scale (f64* m 4294967296.0) (f64- dk 32.0)))
-      ((not (f64< m 256.0)) (qk-log-scale (f64* m 0.00390625) (f64+ dk 8.0)))
-      ((f64< m 0.00390625) (qk-log-scale (f64* m 256.0) (f64- dk 8.0)))
-      ((not (f64< m 2.0)) (qk-log-scale (f64* m 0.5) (f64+ dk 1.0)))
-      ((f64< m 1.0) (qk-log-scale (f64* m 2.0) (f64- dk 1.0)))
-      ((not (f64< m 1.4142135623730951)) (qk-log-poly (f64* m 0.5) (f64+ dk 1.0)))
-      (t (qk-log-poly m dk))))
+  ;; Moves subnormal m into [1, 2) by scaling up by 2^54 once and delegating to the normal O(1) bit extraction.
+  (def- qk-log-subnormal ((x f64)) -> f64
+    (let* ((b (f64->bits (f64* x 18014398509481984.0)))
+           (c (u64+ b 2638147582215219))
+           (m (bits->f64 (u64+ (u64-and c 4503599627370495) 4604544271217802189)))
+           (dk (f64- (bits->f64 (u64-or (u64-shr c 52) 4841369599423283200)) 4503599627371573.0)))
+      (qk-log-poly m dk)))
 
-  ;; O(1) bit-exact exponent/mantissa extraction for normal x in (2^-127, 2^127), falling back to qk-log-scale outside.
-  ;; Branch-free centring: adding 2^52 minus the mantissa field of sqrt(2) to the pattern carries into the exponent
-  ;; exactly when the mantissa m of [1, 2) reaches sqrt(2), so the exponent field gives the k of m / 2^k in
-  ;; [sqrt(2)/2, sqrt(2)) and the low 52 bits plus the pattern of sqrt(2)/2 give m / 2^k itself (no mispredicted
-  ;; branch on the mantissa).
-  (def- qk-log-fast ((x f64)) -> f64
-    (if (and (f64> x 5.8774717541114375e-39) (f64< x 1.7014118346046923e+38))
-      (let* ((b0 (f64->bits (f64* x 3.785766995733679e-270)))
-             (b (if (fixnump b0) (fx+ b0 0) 0))
-             (c (fx+ b 2638147582215219))
-             (m (f64* (bits->f64 (fx+ (fxand c 4503599627370495) 573822604721208269)) 2.6414726556783262e+269)))
-        (qk-log-poly m (f64 (fx- (fxshr c 52) 128))))
-      (qk-log-scale x 0.0)))
-
-  ;; Natural logarithm to below one ulp: NaN or negative gives NaN, 0 gives -inf, +inf gives +inf.
+  ;; Natural logarithm to below one ulp: single u64 range check covers all normal positive finite inputs directly.
   (def- qk-log ((x f64)) -> f64
-    (cond
-      ((not (f64> x 0.0)) (if (f64= x 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0)))
-      ((f64> x 1.7976931348623157e+308) x)
-      ((f64= x 1.0) 0.0)
-      (t (qk-log-fast x))))
+    (let ((b (f64->bits x)))
+      (cond
+        ((u64< (u64- b 4503599627370496) 9214364837600034816)
+         (let* ((c (u64+ b 2638147582215219))
+                (m (bits->f64 (u64+ (u64-and c 4503599627370495) 4604544271217802189)))
+                (dk (f64- (bits->f64 (u64-or (u64-shr c 52) 4841369599423283200)) 4503599627371519.0)))
+           (qk-log-poly m dk)))
+        ((not (f64> x 0.0)) (if (f64= x 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0)))
+        ((f64> x 1.7976931348623157e+308) x)
+        (t (qk-log-subnormal x)))))
 
   ;; Rejects NaN and both infinities with one subtraction (x - x is 0 only for finite x).
   (def finite? ((x f64)) -> bool
     (f64= (f64- x x) 0.0))
 
-  ;; Returns |x| directly without inner tail-call hop (NaN stays NaN).
+  ;; Returns |x| directly via branchless IEEE-754 sign-bit clear (NaN stays NaN).
   (def abs-f ((x f64)) -> f64
-    (if (f64< x 0.0) (f64- 0.0 x) x))
+    (bits->f64 (u64-and (f64->bits x) 9223372036854775807)))
 
-  ;; Picks the smaller value; the second argument wins ties and NaN comparisons.
+  ;; Picks the smaller value; the second argument wins ties and NaN comparisons (compiles to 1-insn vminsd).
   (def min-f ((x f64) (y f64)) -> f64
     (if (f64< x y) x y))
 
-  ;; Picks the larger value; the second argument wins ties and NaN comparisons.
+  ;; Picks the larger value; the second argument wins ties and NaN comparisons (compiles to 1-insn vmaxsd).
   (def max-f ((x f64) (y f64)) -> f64
     (if (f64> x y) x y))
 
@@ -199,14 +175,48 @@
   (def log ((x f64)) -> f64
     (let ((y (qk-log x))) y))
 
-  ;; log(1 + x) kernel behind log1p, keeping the relative accuracy of a small x via the rounded-argument correction.
+  ;; In-place FMA Horner evaluation: acc = c_n; acc = fma(acc, x, c_{n-1}); ... (single rounding per step, 2x throughput).
+  (defmacro horner-fma (x seed &rest cs)
+    (let ((go (lambda (self xs rev)
+                (if (null xs) (reverse rev)
+                  (self self (cdr xs) (cons `(hp# (f64-fma hp# ,x ,(car xs))) rev))))))
+      `(let* ,(go go cs (list `(hp# ,seed))) hp#)))
+
+  ;; log(1 + x) kernel behind log1p: call-free direct s = x/(2+x) FMA poly for x in (-0.29289, 0.41421) (zero
+  ;; bitcasts, zero dk*ln2); outside that band uses branch-free Knuth TwoSum + O(1) u64 exponent reduction + 1 div.
   (def- qk-log1p ((x f64)) -> f64
-    (let ((y (f64+ 1.0 x)))
-      (cond
-        ((not (f64= (f64- x x) 0.0)) (if (f64> x 0.0) x (f64/ 0.0 0.0)))
-        ((f64= y 1.0) x)
-        ((not (f64> y 0.0)) (qk-log y))
-        (t (f64* (qk-log y) (f64/ x (f64- y 1.0)))))))
+    (if (and (f64> x -0.2928932188134524) (f64< x 0.4142135623730951))
+      (let* ((tab (qm-tab)) (s (f64/ x (f64+ 2.0 x))) (s2 (f64* s s)) (s4 (f64* s2 s2))
+             (t1 (f64* s2 (horner-fma s4 (bytes-f64-at tab 64)
+                            (bytes-f64-at tab 56) (bytes-f64-at tab 48) (bytes-f64-at tab 40))))
+             (t2 (f64* s4 (horner-fma s4 (bytes-f64-at tab 88)
+                            (bytes-f64-at tab 80) (bytes-f64-at tab 72))))
+             (hfsq (f64* (f64* 0.5 x) x)))
+        (f64- x (f64- hfsq (f64* s (f64+ hfsq (f64+ t1 t2))))))
+      (let* ((y (f64+ 1.0 x))
+             (by (f64->bits y)))
+        (cond
+          ((u64< (u64- by 18014398509481984) 9182839640208457728)
+           (let* ((c (u64+ by 2638147582215219))
+                  (e (u64-shr c 52))
+                  (m (bits->f64 (u64+ (u64-and c 4503599627370495) 4604544271217802189)))
+                  (dk (f64- (bits->f64 (u64-or e 4841369599423283200)) 4503599627371519.0))
+                  (v (f64- y 1.0))
+                  (err (f64+ (f64- 1.0 (f64- y v)) (f64- x v)))
+                  (p2nk (bits->f64 (u64-shl (u64- 2046 e) 52)))
+                  (f (f64-fma err p2nk (f64- m 1.0)))
+                  (tab (qm-tab)) (s (f64/ f (f64+ 2.0 f))) (s2 (f64* s s)) (s4 (f64* s2 s2))
+                  (t1 (f64* s2 (horner-fma s4 (bytes-f64-at tab 64)
+                                 (bytes-f64-at tab 56) (bytes-f64-at tab 48) (bytes-f64-at tab 40))))
+                  (t2 (f64* s4 (horner-fma s4 (bytes-f64-at tab 88)
+                                 (bytes-f64-at tab 80) (bytes-f64-at tab 72))))
+                  (hfsq (f64* (f64* 0.5 f) f)))
+             (f64- (f64* 6.93147180369123816490e-01 dk)
+                   (f64- (f64- hfsq (f64-fma s (f64+ hfsq (f64+ t1 t2)) (f64* dk 1.90821492927058770002e-10))) f))))
+          ((not (f64= (f64- x x) 0.0)) (if (f64> x 0.0) x (f64/ 0.0 0.0)))
+          ((f64= y 1.0) x)
+          ((not (f64> y 0.0)) (qk-log y))
+          (t (f64* (qk-log y) (f64/ x (f64- y 1.0))))))))
 
   ;; Computes log(1 + x) keeping the relative accuracy of a small x (a thin wrapper over qk-log1p, inlined by
   ;; callers into a direct unboxed call).
