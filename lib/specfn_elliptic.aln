@@ -4,7 +4,9 @@
   (import ml.math_pure :as m)
   (import geo_ellipsoid :as g)
   (export specfn-carlson-rf specfn-carlson-rd specfn-carlson-rj specfn-carlson-rc
-    specfn-ellipk specfn-ellipe specfn-ellipkinc specfn-ellipeinc specfn-ellippi specfn-ellipj)
+    specfn-carlson-rf-f64 specfn-carlson-rd-f64 specfn-carlson-rj-f64
+    specfn-ellipk specfn-ellipe specfn-ellipkinc specfn-ellipeinc specfn-ellippi
+    specfn-ellipkinc-f64 specfn-ellipeinc-f64 specfn-ellipj specfn-ellipj-into)
 
   ;; Prefer a finite error over a plausible number when duplication cannot resolve an input.
   (def- invalid () -> f64 (f64/ 0.0 0.0))
@@ -342,6 +344,19 @@
             (let ((u (f64/ x s)) (v (f64/ y s)) (w (f64/ z s)) (q (f64/ p s)))
               (f64/ (f64/ (if (f64> q 0.0) (rj-dup u v w q 1.0 0.0 576) (rj-pv u v w q)) (f64sqrt s)) s)))))))
 
+  ;; Returns unboxed real RF (or NaN on domain/non-finite error) with zero heap allocation.
+  (def specfn-carlson-rf-f64 ((x f64) (y f64) (z f64)) -> f64
+    (if (xyz? x y z) (let ((v (rf x y z))) (if (finite? v) v (invalid))) (invalid)))
+
+  ;; Returns unboxed real RD (or NaN on domain/non-finite error) with zero heap allocation.
+  (def specfn-carlson-rd-f64 ((x f64) (y f64) (z f64)) -> f64
+    (if (and (xyz? x y z) (f64> z 0.0)) (let ((v (rd x y z))) (if (finite? v) v (invalid))) (invalid)))
+
+  ;; Returns unboxed real RJ (or NaN on domain/non-finite error) with zero heap allocation.
+  (def specfn-carlson-rj-f64 ((x f64) (y f64) (z f64) (p f64)) -> f64
+    (if (and (xyz? x y z) (finite? p) (not (f64= p 0.0)))
+      (let ((v (rj x y z p))) (if (finite? v) v (invalid))) (invalid)))
+
   ;; Returns real RF; at most one input can be zero.
   (def specfn-carlson-rf ((x f64) (y f64) (z f64)) -> (r/Result f64 str)
     (if (xyz? x y z) (finite-result (rf x y z)) (r/Err "RF: expected nonnegative arguments, at most one zero")))
@@ -446,6 +461,18 @@
                 (f64+ local (f64* (f64* 2.0 turns)
                               (cond ((fx= kind 0) (ellipk p)) ((fx= kind 1) (ellipe p)) (t (ellippi p h))))))))
       (if (f64< phi 0.0) (f64* -1.0 v) v)))
+
+  ;; Evaluates unboxed incomplete first-kind integral (or NaN on error) with zero heap allocation.
+  (def specfn-ellipkinc-f64 ((phi f64) (p f64)) -> f64
+    (if (and (finite? phi) (param? p))
+      (let ((v (if (f64= p 0.0) phi (legendre-inc phi p 0.0 0)))) (if (finite? v) v (invalid)))
+      (invalid)))
+
+  ;; Evaluates unboxed incomplete second-kind integral (or NaN on error) with zero heap allocation.
+  (def specfn-ellipeinc-f64 ((phi f64) (p f64)) -> f64
+    (if (and (finite? phi) (param? p))
+      (let ((v (if (f64= p 0.0) phi (legendre-inc phi p 0.0 1)))) (if (finite? v) v (invalid)))
+      (invalid)))
 
   ;; Evaluates the incomplete first-kind integral using a periodic reduction.
   (def specfn-ellipkinc ((phi f64) (p f64)) -> (r/Result f64 str)
@@ -561,6 +588,15 @@
                  (f64-vec-set (f64-vec-set o1 0 (f64/ sb d)) 1 (f64/ c d)) 2 (f64/ 1.0 d))
                3 (f64+ phi (g/geo-atan2 (f64* (f64- b 1.0) (f64* s c)) (f64+ (f64* c c) (f64* b (f64* s s))))))
              (f64-vec-set (f64-vec-set o1 2 d) 3 phi))))))
+
+  ;; Writes [sn, cn, dn, phi] into caller-owned out[0..3] (len >= 4) with zero heap allocations; sets NaN on error.
+  (def specfn-ellipj-into ((u f64) (p f64) (out !f64-vec)) -> !f64-vec
+    (if (not (and (fx>= (f64-vec-len out) 4) (finite? u) (param? p)))
+      (if (fx>= (f64-vec-len out) 4) (f64-vec-set out 0 (invalid)) out)
+      (let* (((o1 !f64-vec) (jacobi-kernel-into u p out))
+             (ok (and (finite? (f64-vec-ref o1 0)) (finite? (f64-vec-ref o1 1))
+                      (finite? (f64-vec-ref o1 2)) (finite? (f64-vec-ref o1 3)))))
+        (if ok o1 (f64-vec-set o1 0 (invalid))))))
 
   ;; Evaluates Jacobi functions and their continuous amplitude, including negative parameters.
   (def specfn-ellipj ((u f64) (p f64)) -> (r/Result f64-vec str)

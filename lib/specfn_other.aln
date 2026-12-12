@@ -5,6 +5,7 @@
   (import ml.math_pure :as m)
   (import linalg :as la)
   (export specfn-lambert-w0 specfn-lambert-wm1 specfn-erfcx specfn-dawson specfn-polygamma
+    specfn-lambert-w0-f64 specfn-lambert-wm1-f64 specfn-erfcx-f64 specfn-dawson-f64 specfn-zeta-f64
     specfn-zeta specfn-riemann-zeta specfn-legendre specfn-chebyshev-t specfn-chebyshev-u
     specfn-jacobi specfn-hermite specfn-laguerre specfn-gauss)
 
@@ -80,6 +81,18 @@
     (if (and (finite? x) (or (f64> x -0.36787944117144233) (f64= x -0.36787944117144233)) (or (not lower) (f64< x 0.0)))
       (finite-result (lambert-kernel x lower)) (r/Err "Lambert W: argument outside the selected real branch")))
 
+  ;; Evaluates unboxed principal Lambert W0 (or NaN on domain/non-finite error) with zero heap allocation.
+  (def specfn-lambert-w0-f64 ((x f64)) -> f64
+    (if (and (finite? x) (or (f64> x -0.36787944117144233) (f64= x -0.36787944117144233)))
+      (let ((v (lambert-kernel x nil))) (if (finite? v) v (f64/ 0.0 0.0)))
+      (f64/ 0.0 0.0)))
+
+  ;; Evaluates unboxed lower Lambert W-1 (or NaN on domain/non-finite error) with zero heap allocation.
+  (def specfn-lambert-wm1-f64 ((x f64)) -> f64
+    (if (and (finite? x) (or (f64> x -0.36787944117144233) (f64= x -0.36787944117144233)) (f64< x 0.0))
+      (let ((v (lambert-kernel x t))) (if (finite? v) v (f64/ 0.0 0.0)))
+      (f64/ 0.0 0.0)))
+
   ;; Evaluates the principal real Lambert branch, including zero and the branch point.
   (def specfn-lambert-w0 ((x f64)) -> (r/Result f64 str) (lambert x nil))
 
@@ -107,6 +120,12 @@
     (let* ((a (f64* x 134217729.0)) (h (f64- a (f64- a x))) (l (f64- x h)) (s (f64* x x))
            (se (f64+ (f64+ (f64- (f64* h h) s) (f64* (f64* 2.0 h) l)) (f64* l l))))
       (f64- (f64* (f64* 2.0 (m/exp se)) (m/exp s)) (erfcx-pos (f64* -1.0 x)))))
+
+  ;; Computes unboxed erfcx (or NaN on domain/non-finite error) with zero heap allocation.
+  (def specfn-erfcx-f64 ((x f64)) -> f64
+    (if (and (finite? x) (or (f64> x -26.62873571375149) (f64= x -26.62873571375149)))
+      (let ((v (if (f64< x 0.0) (erfcx-neg x) (erfcx-pos x)))) (if (finite? v) v (f64/ 0.0 0.0)))
+      (f64/ 0.0 0.0)))
 
   ;; Computes scaled erfc without constructing underflowed erfc or overflowing a positive square.
   (def specfn-erfcx ((x f64)) -> (r/Result f64 str)
@@ -141,6 +160,13 @@
       (let ((u (f64/ 0.5 x))) (f64* u (dawson-tail (f64/ u x) 1.0 1.0 1.0)))
       (let* ((jf (floor-nonneg x)) (k (f64->int jf)) (d (f64- x (f64+ jf 0.5))))
         (if (fx= k 0) (f64* x (dawson-zero (f64* x x))) (dawson-piece k d)))))
+
+  ;; Evaluates unboxed Dawson's integral (or NaN on non-finite error) with zero heap allocation.
+  (def specfn-dawson-f64 ((x f64)) -> f64
+    (if (finite? x)
+      (let ((v (if (f64< x 0.0) (f64* -1.0 (dawson-pos (f64* -1.0 x))) (dawson-pos x))))
+        (if (finite? v) v (f64/ 0.0 0.0)))
+      (f64/ 0.0 0.0)))
 
   ;; Evaluates Dawson's odd, real integral without squaring large arguments.
   (def specfn-dawson ((x f64)) -> (r/Result f64 str)
@@ -208,6 +234,12 @@
   ;; Integrates the monotone tail as soon as its Euler-Maclaurin correction is well conditioned.
   (def- zeta-sum ((s f64) (a f64) (k i64) (sum f64) (err f64)) -> f64
     (zeta-loop s (f64* -1.0 s) a k sum err))
+
+  ;; Computes unboxed Hurwitz zeta (or NaN on domain/non-finite error) with zero heap allocation.
+  (def specfn-zeta-f64 ((s f64) (a f64)) -> f64
+    (if (and (finite? s) (finite? a) (f64> s 1.0) (f64> a 0.0))
+      (let ((v (zeta-sum s a 0 0.0 0.0))) (if (finite? v) v (f64/ 0.0 0.0)))
+      (f64/ 0.0 0.0)))
 
   ;; Computes real Hurwitz zeta in its absolutely convergent domain.
   (def specfn-zeta ((s f64) (a f64)) -> (r/Result f64 str)
