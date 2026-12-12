@@ -363,6 +363,26 @@
                 (= (f64->bits (st/fptstats-mean-fpt ou4)) (f64->bits (st/ensemblestats-mean-fpt e1b))))
            "Wasm32 --wasm-no-tail-call O(1) stack (1D 8000 paths, 2D 200x100) and 4-way OU FPT parity")))
 
+;; Verifies OU first-passage scaling when t-max = steps * dt overflows to +Inf while all paths hit at finite fpt,
+;; plus bit-exact chunk4 vs scalar parity across odd half-split steps (201) and huge barriers where bar - 1e6 == bar.
+(def- test-ou-fpt-horizon-and-split ((lim st/StochLimits)) -> bool
+  (let* ((f-ovf (ok (st/stoch-ou-first-passage-par 0.0 1.0e-308 10.0 0.0 1.0 t 1.0e308 10 8 1 1 lim)))
+         (v-odd (ok (st/stoch-ou-first-passage-par 0.0 1.5 0.0 1.0 1.0 t 0.01 201 64 42 1 lim)))
+         (s-odd (ok (st/stoch-ou-first-passage-par 0.0 1.5 0.0 1.0 1.0 t 0.01 201 64 42 32 lim)))
+         (v-big (ok (st/stoch-ou-first-passage-par 9.999999999999999e19 1.0 1.0e20 1.0e19 1.0e20 t 0.01 300 64 7 1 lim)))
+         (s-big (ok (st/stoch-ou-first-passage-par 9.999999999999999e19 1.0 1.0e20 1.0e19 1.0e20 t 0.01 300 64 7 32 lim))))
+    (check (and (= (st/fptstats-hit-count f-ovf) 8)
+                (f64= (st/fptstats-mean-fpt f-ovf) 1.0e308)
+                (f64= (st/fptstats-fpt-variance f-ovf) 0.0)
+                (f64= (st/fptstats-mean-censored f-ovf) 1.0e308)
+                (f64= (st/fptstats-q50-fpt f-ovf) 1.0e308)
+                (= (st/fptstats-hit-count v-odd) (st/fptstats-hit-count s-odd))
+                (= (f64->bits (st/fptstats-mean-fpt v-odd)) (f64->bits (st/fptstats-mean-fpt s-odd)))
+                (= (f64->bits (st/fptstats-mean-censored v-odd)) (f64->bits (st/fptstats-mean-censored s-odd)))
+                (= (st/fptstats-hit-count v-big) (st/fptstats-hit-count s-big))
+                (= (f64->bits (st/fptstats-mean-fpt v-big)) (f64->bits (st/fptstats-mean-fpt s-big))))
+           "OU FPT overflowing t-max all-hit scaling and chunk4/scalar split parity")))
+
 ;; Runs all adversarial review regressions under --caps none.
 (def main () -> str
   (let ((lim (st/stoch-default-limits)))
@@ -385,4 +405,5 @@
     (test-r69-hill lim)
     (test-r69-fpt lim)
     (test-wasm-no-tail-call-stack lim)
+    (test-ou-fpt-horizon-and-split lim)
     "STOCH_REVIEW_OK H1=PASS M1=PASS M2=PASS M4=PASS L1=PASS L2=PASS"))
