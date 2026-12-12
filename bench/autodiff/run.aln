@@ -103,19 +103,27 @@
        (split-out-json (cddr args) (cadr args) rest)))
     (t (split-out-json (cdr args) out (cons (car args) rest)))))
 
+;; Strips any trailing parenthetical repo/build metadata from a compiler --version first line.
+(def- strip-paren ((line str)) -> str
+  (let ((i (s/index-of line " (")))
+    (s/trim (if (fx>= i 0) (sub line 0 i) line))))
+
 ;; Captures clean portable tool versions (zero paths or host suffixes) for results.json.
 (def- collect-versions ((repo str)) -> (map str any) (!fs-ro !exec)
-  (let* ((gcc (executable "ALIEN_CC" "gcc")) (rust (executable "ALIEN_RUSTC" "rustc"))
+  (let* ((gcc (executable "ALIEN_CC" "gcc"))
+         (san-cc (let ((e (executable "ALIEN_SANITIZER_CC" ""))) (if (equal e "") gcc e)))
+         (rust (executable "ALIEN_RUSTC" "rustc"))
          (go (executable "ALIEN_GO_BIN" "go")) (node (executable "ALIEN_NODE_BIN" "node"))
          (py (executable "ALIEN_PYTHON_BIN" "python3"))
          (cv (if (equal gcc "") "skip" (car (s/split-lines (s/trim (checked repo (list gcc "--version")))))))
+         (sv (if (equal san-cc "") "skip" (strip-paren (car (s/split-lines (s/trim (checked repo (list san-cc "--version"))))))))
          (rv (if (equal rust "") "skip" (s/trim (checked repo (list rust "--version")))))
          (gv (if (equal go "") "skip" (s/trim (checked repo (list go "version")))))
          (nv (if (equal node "") "skip" (cat "Node " (s/trim (checked repo (list node "--version"))))))
          (pr (if (equal py "") nil (sh/exec-in-dir repo nil
                (list py "-c" "import numpy,sys;print('Python '+'.'.join(map(str,sys.version_info[:3]))+' / NumPy '+numpy.__version__)") "")))
          (pv (if (and (not (null pr)) (fx= (at pr 0) 0)) (s/trim (at pr 1)) "skip")))
-    (put (put (put (put (put (map) "c" cv) "rust" rv) "go" gv) "node" nv) "python" pv)))
+    (put (put (put (put (put (put (map) "c" cv) "c_sanitizer" sv) "rust" rv) "go" gv) "node" nv) "python" pv)))
 
 ;; Builds and runs C ASan+UBSan+LSan verification across all three autodiff workloads.
 (def- verify-c-sanitizers ((repo str) (tmp str) (prefix (list str))) -> bool (!io !fs-ro !exec)

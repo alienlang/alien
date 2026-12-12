@@ -21,28 +21,38 @@
     (let* ((x (f64* (at v i) 100000.0)) (q (f64->int (f64+ x (if (f64< x 0.0) -0.5 0.5)))))
       (checksum v (fx+ i 1) (fx+ acc (fx* q (fx+ 1 (fxmod i 17))))))))
 
-;; Records the compact 5-node-per-term topology metadata for one Rosenbrock + sin sum in meta.
-(def- rosen-meta-loop ((meta !i64-vec) (i i64) (end i64) (n i64) (cap i64)) -> !i64-vec
-  (if (fx= i end) meta
-    (let* (((m1 !i64-vec) (rev/ad-tbuf-meta-put meta n i cap))
-           ((m2 !i64-vec) (rev/ad-tbuf-meta-put m1 (fx+ n 1) (fx+ i 1) n))
-           ((m3 !i64-vec) (rev/ad-tbuf-meta-put m2 (fx+ n 2) (fx+ n 1) cap))
-           ((m4 !i64-vec) (rev/ad-tbuf-meta-put m3 (fx+ n 3) i cap))
-           ((m5 !i64-vec) (rev/ad-tbuf-meta-put m4 (fx+ n 4) i cap)))
-      (rosen-meta-loop m5 (fx+ i 1) end (fx+ n 5) cap))))
-
-;; Records float primals/partials and seeds the sum output adjoints (1.0 per term summand) in buf.
-(def- rosen-buf-loop ((buf !f64-vec) (i i64) (end i64) (n i64) (cap i64)) -> !f64-vec
-  (if (fx= i end) buf
-    (let* (((b1 !f64-vec) (rev/ad-tbuf-val-sq buf n cap i))
-           ((b2 !f64-vec) (rev/ad-tbuf-val-sub b1 (fx+ n 1) cap (fx+ i 1) n))
-           ((b3 !f64-vec) (rev/ad-tbuf-val-scale-sq b2 (fx+ n 2) cap 100.0 (fx+ n 1)))
-           ((b4 !f64-vec) (rev/ad-tbuf-val-rsub-sq b3 (fx+ n 3) cap 1.0 i))
-           ((b5 !f64-vec) (rev/ad-tbuf-val-sin b4 (fx+ n 4) cap i))
-           ((b6 !f64-vec) (rev/ad-tbuf-seed-adj b5 cap (fx+ n 2) 1.0))
-           ((b7 !f64-vec) (rev/ad-tbuf-seed-adj b6 cap (fx+ n 3) 1.0))
-           ((b8 !f64-vec) (rev/ad-tbuf-seed-adj b7 cap (fx+ n 4) 1.0)))
-      (rosen-buf-loop b8 (fx+ i 1) end (fx+ n 5) cap))))
+;; Records one genuine Rosenbrock + sin pass into (meta, buf) sequentially, sweeps, and tail-calls gradients-loop.
+(def- rosen-pass-loop ((k i64) (passes i64) (chk i64) (x !f64-vec) (meta !i64-vec) (buf !f64-vec)
+                       (i i64) (end i64) (n i64) (acc i64) (cap i64)) -> i64
+  (if (fx= i end)
+    (let (((b2 !f64-vec) (rev/ad-tbuf-sweep buf meta acc cap 1000)))
+      (if (not (rev/ad-tbuf-ok? b2 cap)) (error "autodiff: nonfinite tape or adjoint")
+        (gradients-loop (fx+ k 1) passes (checksum-tbuf b2 cap 0 1000 chk) x meta b2 cap)))
+    (let* ((id0 n) (id1 (fx+ n 1)) (id2 (fx+ n 2)) (id3 (fx+ n 3)) (id4 (fx+ n 4))
+           (id5 (fx+ n 5)) (id6 (fx+ n 6)) (id7 (fx+ n 7)) (id8 (fx+ n 8)) (id9 (fx+ n 9))
+           ((m1 !i64-vec) (rev/ad-tbuf-meta-put meta id0 i cap))
+           ((b1 !f64-vec) (rev/ad-tbuf-val-sq buf id0 cap i))
+           ((m2 !i64-vec) (rev/ad-tbuf-meta-put m1 id1 (fx+ i 1) id0))
+           ((b2 !f64-vec) (rev/ad-tbuf-val-sub b1 id1 cap (fx+ i 1) id0))
+           ((m3 !i64-vec) (rev/ad-tbuf-meta-put m2 id2 id1 cap))
+           ((b3 !f64-vec) (rev/ad-tbuf-val-sq b2 id2 cap id1))
+           ((m4 !i64-vec) (rev/ad-tbuf-meta-put m3 id3 id2 cap))
+           ((b4 !f64-vec) (rev/ad-tbuf-val-scale b3 id3 cap 100.0 id2))
+           ((m5 !i64-vec) (rev/ad-tbuf-meta-put m4 id4 i cap))
+           ((b5 !f64-vec) (rev/ad-tbuf-val-rsub-const b4 id4 cap 1.0 i))
+           ((m6 !i64-vec) (rev/ad-tbuf-meta-put m5 id5 id4 cap))
+           ((b6 !f64-vec) (rev/ad-tbuf-val-sq b5 id5 cap id4))
+           ((m7 !i64-vec) (rev/ad-tbuf-meta-put m6 id6 id3 id5))
+           ((b7 !f64-vec) (rev/ad-tbuf-val-add b6 id6 cap id3 id5))
+           ((m8 !i64-vec) (rev/ad-tbuf-meta-put m7 id7 i cap))
+           ((b8 !f64-vec) (rev/ad-tbuf-val-sin b7 id7 cap i))
+           ((m9 !i64-vec) (rev/ad-tbuf-meta-put m8 id8 id6 id7))
+           ((b9 !f64-vec) (rev/ad-tbuf-val-add b8 id8 cap id6 id7)))
+      (if (fx< acc 0)
+        (rosen-pass-loop k passes chk x m9 b9 (fx+ i 1) end id9 id8 cap)
+        (let* (((m10 !i64-vec) (rev/ad-tbuf-meta-put m9 id9 acc id8))
+               ((b10 !f64-vec) (rev/ad-tbuf-val-add b9 id9 cap acc id8)))
+          (rosen-pass-loop k passes chk x m10 b10 (fx+ i 1) end (fx+ n 10) id9 cap))))))
 
 ;; Quantizes input adjoints [0..n) directly from the swept flat SoA tape.
 (def- checksum-tbuf ((buf &f64-vec) (cap i64) (i i64) (n i64) (acc i64)) -> i64
@@ -55,16 +65,12 @@
   (if (fx= k passes) acc
     (let* (((x1 !f64-vec) (point-loop 0 1000 k x))
            ((m0 !i64-vec) (rev/ad-tbuf-seed-meta meta 1000 cap))
-           ((m1 !i64-vec) (rosen-meta-loop m0 0 999 1000 cap))
-           ((b0 !f64-vec) (rev/ad-tbuf-seed-buf buf x1 cap))
-           ((b1 !f64-vec) (rosen-buf-loop b0 0 999 1000 cap))
-           ((b2 !f64-vec) (rev/ad-tbuf-sweep-seeded b1 m1 5994 cap 1000)))
-      (if (not (rev/ad-tbuf-ok? b2 cap)) (error "autodiff: nonfinite tape or adjoint")
-        (gradients-loop (fx+ k 1) passes (checksum-tbuf b2 cap 0 1000 acc) x1 m1 b2 cap)))))
+           ((b0 !f64-vec) (rev/ad-tbuf-seed-buf buf x1 cap)))
+      (rosen-pass-loop k passes acc x1 m0 b0 0 999 1000 -1 cap))))
 
 ;; Preallocates the flat SoA Wengert tape once and runs all gradient passes.
 (def- gradients ((k i64) (passes i64) (acc i64) (limits ad/AdLimits)) -> i64
-  (let ((cap 6144))
+  (let ((cap 11264))
     (gradients-loop k passes acc (f64-vec-make 1000 0.0)
       (rev/ad-tbuf-new-meta cap limits) (rev/ad-tbuf-new-buf cap limits) cap)))
 
