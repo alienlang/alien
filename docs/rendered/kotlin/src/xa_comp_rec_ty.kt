@@ -5965,6 +5965,7 @@ private fun xaAirR2tcMatch(fn: Any?): Any? {
         val tm0 = xaAirBlkTerm(b0)
         if (tm0 == null ||
             !(xaAirTermOp(tm0).toString() == "br") ||
+            xaAirTermAttrs(tm0) != null ||
             n0 < 2L ||
             n0 > 4L ||
             !((xaAirR2tcPurePrefixP(iv0, 0L, n0 - 1L)) != null)) {
@@ -5991,6 +5992,8 @@ private fun xaAirR2tcMatch(fn: Any?): Any? {
             val pset = xaAirOptLoopDset(xaAirBlkParams(b0), emptyMap())
             val tcOk = (bb != null &&
                 xaAirBlkInsts(bb).size == 0L &&
+                !((xaAirVHasAttrP(xaAirBlkAttrs(bb), "handler")) != null) &&
+                !((xaAirVHasAttrP(xaAirBlkAttrs(bb), "loop-header")) != null) &&
                 (tcop == "tailcall" || tcop == "tailcall.u") &&
                 pairp(xaAirTermArgs(tmb)) &&
                 xaAirVOpTag(xaAirTermArgs(tmb).first) == "imm-sym" &&
@@ -6013,19 +6016,21 @@ private fun xaAirR2tcMatch(fn: Any?): Any? {
     }
 }
 
-private fun xaAirR2tcFindCall(blocks: List<Any?>, b: Long, nb: Long, fname: Any?, np: Long, nret: Long, skipB: Long): Any? {
-    when {
-        b >= nb -> {
-            return null
-        }
-        (b == skipB || (xaAirVHasAttrP(xaAirBlkAttrs(blocks[b.toInt()]), "handler")) != null) -> {
-            return xaAirR2tcFindCall(blocks, b + 1L, nb, fname, np, nret, skipB)
-        }
-        else -> {
-            val iv = xaAirBlkInsts(blocks[b.toInt()])
+private fun xaAirR2tcFindCall(blocks: List<Any?>, b: Long, nb: Long, fname: Any?, np: Long, nret: Long, skipB: Long, instTgts: Any?): Any? {
+    if (b >= nb) {
+        return null
+    } else {
+        val blk = blocks[b.toInt()]
+        if (b == skipB ||
+            (xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != null ||
+            instTgts.containsKey(xaAirBlkName(blk).toString()) ||
+            !((xaAirR2rlNoRegP(xaAirBlkInsts(blk), 0L, xaAirBlkInsts(blk).size)) != null)) {
+            return xaAirR2tcFindCall(blocks, b + 1L, nb, fname, np, nret, skipB, instTgts)
+        } else {
+            val iv = xaAirBlkInsts(blk)
             val hit = xaAirR2tcFindInst(iv, 0L, iv.size, fname, np, nret)
             if (hit == null) {
-                return xaAirR2tcFindCall(blocks, b + 1L, nb, fname, np, nret, skipB)
+                return xaAirR2tcFindCall(blocks, b + 1L, nb, fname, np, nret, skipB, instTgts)
             } else {
                 return Pair(b, hit)
             }
@@ -6043,6 +6048,7 @@ private fun xaAirR2tcFindInst(insts: List<Any?>, i: Long, n: Long, fname: Any?, 
         val `as` = xaAirInstArgs(ins)
         if ((op == "call" || op == "call.u") &&
             xaListLen(ds) == nret &&
+            xaAirInstFacts(ins) == null &&
             pairp(`as`) &&
             xaAirVOpTag(`as`.first) == "imm-sym" &&
             xaAirVOpArg1(`as`.first).toString() == fname &&
@@ -6081,6 +6087,7 @@ fun xaAirOptR2RecTcPeelFn(fn: Any?): Any? {
         val nb = blocks.size
         val vt = xaAirFnValtbl(fn)
         val bi = xaAirFnBlkidx(fn)
+        val instTgts = xaAirDbpInstTgtsBlks(blocks, 0L, nb, emptyMap())
         val site = xaAirR2tcFindCall(
             blocks,
             1L,
@@ -6088,9 +6095,10 @@ fun xaAirOptR2RecTcPeelFn(fn: Any?): Any? {
             xaAirFnName(fn).toString(),
             xaListLen(xaAirFnParams(fn)),
             xaListLen(xaAirFnRets(fn)),
-            nth(4L, sp)
+            nth(4L, sp),
+            instTgts
         )
-        if (site == null) {
+        if (site == null || instTgts.containsKey((xaAirBlkName(blocks[(nth(4L, sp)).toInt()])).toString())) {
             return fn
         } else {
             val pidx = nth(0L, sp)
@@ -6107,102 +6115,106 @@ fun xaAirOptR2RecTcPeelFn(fn: Any?): Any? {
             val ni = iv.size
             val ps0 = xaAirBlkParams(blocks[0])
             val pmap = xaAirR2jBindParams(ps0, cargs, emptyMap())
-            val argk = nth(pidx, cargs)
-            val isVal = (xaAirVParamType(nth(pidx, ps0))).toString() == "val"
-            val vb = xaAirOptLoopFreshBlk("_tcb_", "", 0L, vt, emptyMap())
-            val cm = xaAirOptLoopFreshBlk("_tcc_", "", 0L, vt, (emptyMap() + (vb to true)))
-            val tk0 = ((emptyMap() + (vb to true)) + (cm to true))
-            val df = xaAirR2tcFreshDsts(cds, "_tcf_", 0L, vt, tk0, null, null)
-            val ds = xaAirR2tcFreshDsts(cds, "_tcs_", 0L, vt, nth(2L, df), null, null)
-            val fnm = xaAirOptLoopFreshBlk("tc_fast_", "", 0L, bi, emptyMap())
-            val snm = xaAirOptLoopFreshBlk("tc_slow_", "", 0L, bi, (emptyMap() + (fnm to true)))
-            val cnm = xaAirOptLoopFreshBlk("tc_cont_", "", 0L, bi, ((emptyMap() + (fnm to true)) + (snm to true)))
-            val preIs = reverse(xaAirOptGvnPrefix(iv, 0L, idx, null))
-            val chkIs = run {
-                if (isVal != null) {
-                    listOf(
-                        xaAirMkInst(listOf(listOf(vb, "i64")), "l.val.bits", listOf(argk), null, null, null),
-                        xaAirMkInst(
-                            listOf(listOf(cm, "b1")),
-                            "l.eq",
-                            listOf(listOf("var", vb), listOf("imm-i", kval)),
-                            null,
-                            null,
-                            null
+            if (!((xaAirR2uFactsCleanP(fn, blocks, pmap)) != null)) {
+                return fn
+            } else {
+                val argk = nth(pidx, cargs)
+                val isVal = (xaAirVParamType(nth(pidx, ps0))).toString() == "val"
+                val vb = xaAirOptLoopFreshBlk("_tcb_", "", 0L, vt, emptyMap())
+                val cm = xaAirOptLoopFreshBlk("_tcc_", "", 0L, vt, (emptyMap() + (vb to true)))
+                val tk0 = ((emptyMap() + (vb to true)) + (cm to true))
+                val df = xaAirR2tcFreshDsts(cds, "_tcf_", 0L, vt, tk0, null, null)
+                val ds = xaAirR2tcFreshDsts(cds, "_tcs_", 0L, vt, nth(2L, df), null, null)
+                val fnm = xaAirOptLoopFreshBlk("tc_fast_", "", 0L, bi, emptyMap())
+                val snm = xaAirOptLoopFreshBlk("tc_slow_", "", 0L, bi, (emptyMap() + (fnm to true)))
+                val cnm = xaAirOptLoopFreshBlk("tc_cont_", "", 0L, bi, ((emptyMap() + (fnm to true)) + (snm to true)))
+                val preIs = reverse(xaAirOptGvnPrefix(iv, 0L, idx, null))
+                val chkIs = run {
+                    if (isVal != null) {
+                        listOf(
+                            xaAirMkInst(listOf(listOf(vb, "i64")), "l.val.bits", listOf(argk), null, null, null),
+                            xaAirMkInst(
+                                listOf(listOf(cm, "b1")),
+                                "l.eq",
+                                listOf(listOf("var", vb), listOf("imm-i", kval)),
+                                null,
+                                null,
+                                null
+                            )
                         )
-                    )
-                } else {
-                    listOf(
-                        xaAirMkInst(
-                            listOf(listOf(cm, "b1")),
-                            "l.eq",
-                            listOf(argk, listOf("imm-i", kval)),
-                            null,
-                            null,
-                            null
+                    } else {
+                        listOf(
+                            xaAirMkInst(
+                                listOf(listOf(cm, "b1")),
+                                "l.eq",
+                                listOf(argk, listOf("imm-i", kval)),
+                                null,
+                                null,
+                                null
+                            )
                         )
-                    )
+                    }
                 }
-            }
-            val nbHd = xaAirMkBlk(
-                bid,
-                xaAirBlkName(blk),
-                xaAirBlkParams(blk),
-                xaAirListToVec(xaAppendFast(preIs, chkIs)),
-                xaAirMkTerm(
-                    "br",
-                    listOf(listOf("var", cm), listOf("blk-ref", fnm, null), listOf("blk-ref", snm, null)),
+                val nbHd = xaAirMkBlk(
+                    bid,
+                    xaAirBlkName(blk),
+                    xaAirBlkParams(blk),
+                    xaAirListToVec(xaAppendFast(preIs, chkIs)),
+                    xaAirMkTerm(
+                        "br",
+                        listOf(listOf("var", cm), listOf("blk-ref", fnm, null), listOf("blk-ref", snm, null)),
+                        null,
+                        null
+                    ),
+                    xaAirBlkAttrs(blk)
+                )
+                val fArgs = Pair(tcArgs.first, xaAirOptSubstOps(tcArgs.second, pmap, null))
+                val fAttrs = run {
+                    val mva = xaAirVGetAttr(xaAirInstAttrs(cins), "mv-exact")
+                    if (mva == null || (xaAirVGetAttr(tcAttrs, "mv-exact")) != null) {
+                        tcAttrs
+                    } else {
+                        Pair(listOf("mv-exact", mva), tcAttrs)
+                    }
+                }
+                val nbF = xaAirMkBlk(
+                    -1L,
+                    fnm,
                     null,
+                    xaAirListToVec(listOf(xaAirMkInst(nth(0L, df), nth(5L, sp), fArgs, null, xaAirInstSrc(cins), fAttrs))),
+                    xaAirMkTerm("jump", listOf(listOf("blk-ref", cnm, nth(1L, df))), null, null),
                     null
-                ),
-                xaAirBlkAttrs(blk)
-            )
-            val fArgs = Pair(tcArgs.first, xaAirOptSubstOps(tcArgs.second, pmap, null))
-            val fAttrs = run {
-                val mva = xaAirVGetAttr(xaAirInstAttrs(cins), "mv-exact")
-                if (mva == null) {
-                    tcAttrs
-                } else {
-                    Pair(listOf("mv-exact", mva), tcAttrs)
-                }
-            }
-            val nbF = xaAirMkBlk(
-                -1L,
-                fnm,
-                null,
-                xaAirListToVec(listOf(xaAirMkInst(nth(0L, df), nth(5L, sp), fArgs, null, xaAirInstSrc(cins), fAttrs))),
-                xaAirMkTerm("jump", listOf(listOf("blk-ref", cnm, nth(1L, df))), null, null),
-                null
-            )
-            val nbS = xaAirMkBlk(
-                -1L,
-                snm,
-                null,
-                xaAirListToVec(
-                    listOf(
-                        xaAirMkInst(
-                            nth(0L, ds),
-                            xaAirInstOp(cins),
-                            xaAirInstArgs(cins),
-                            xaAirInstFacts(cins),
-                            xaAirInstSrc(cins),
-                            xaAirInstAttrs(cins)
+                )
+                val nbS = xaAirMkBlk(
+                    -1L,
+                    snm,
+                    null,
+                    xaAirListToVec(
+                        listOf(
+                            xaAirMkInst(
+                                nth(0L, ds),
+                                xaAirInstOp(cins),
+                                xaAirInstArgs(cins),
+                                xaAirInstFacts(cins),
+                                xaAirInstSrc(cins),
+                                xaAirInstAttrs(cins)
+                            )
                         )
-                    )
-                ),
-                xaAirMkTerm("jump", listOf(listOf("blk-ref", cnm, nth(1L, ds))), null, null),
-                null
-            )
-            val nbC = xaAirMkBlk(
-                -1L,
-                cnm,
-                cds,
-                xaAirR1VecSlice(iv, idx + 1L, ni, null),
-                xaAirBlkTerm(blk),
-                xaAirR2uStripLh(xaAirBlkAttrs(blk), null)
-            )
-            val blks1 = xaAirR2ApplyEdits(blocks, 0L, nb, (emptyMap() + (bid to nbHd)), null)
-            return xaAirOptLFnCore(xaAirOptRebuildFn(fn, xaAirOptLAppendBlks(blks1, 0L, nb, listOf(nbF, nbS, nbC), null)))
+                    ),
+                    xaAirMkTerm("jump", listOf(listOf("blk-ref", cnm, nth(1L, ds))), null, null),
+                    null
+                )
+                val nbC = xaAirMkBlk(
+                    -1L,
+                    cnm,
+                    cds,
+                    xaAirR1VecSlice(iv, idx + 1L, ni, null),
+                    xaAirBlkTerm(blk),
+                    xaAirR2uStripLh(xaAirBlkAttrs(blk), null)
+                )
+                val blks1 = xaAirR2ApplyEdits(blocks, 0L, nb, (emptyMap() + (bid to nbHd)), null)
+                return xaAirOptLFnCore(xaAirOptRebuildFn(fn, xaAirOptLAppendBlks(blks1, 0L, nb, listOf(nbF, nbS, nbC), null)))
+            }
         }
     }
 }

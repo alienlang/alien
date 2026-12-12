@@ -3506,12 +3506,24 @@ def xa_air_r2u_emit(fn, blocks, hbid: int, pre_bid: int, lbids, lset, defset, tr
     need_hc = al_eq(head(ic), sym("range"))
     hc_nm = (xa_air_opt_loop_fresh_blk("_r2u_c", "", hbid, vt, {}) if al_truthy(need_hc) else None)
     pinsts = (
-        xa_air_list_to_vec(
-            xa_append_fast(
-                reverse(xa_air_opt_gvn_prefix(xa_air_blk_insts(pblk), 0, al_len(xa_air_blk_insts(pblk)), None)),
-                [xa_air_mk_inst([[hc_nm, "val"]], "h.const", [[sym("imm-i"), (tail(ic) >> 3)]], ["fix"], None, None)]
-            )
-        )
+        (
+            lambda kv:
+                xa_air_list_to_vec(
+                    xa_append_fast(
+                        reverse(xa_air_opt_gvn_prefix(xa_air_blk_insts(pblk), 0, al_len(xa_air_blk_insts(pblk)), None)),
+                        [
+                            xa_air_mk_inst(
+                                [[hc_nm, "val"]],
+                                "h.const",
+                                [[sym("imm-i"), kv]],
+                                ["fix", ["range", kv, kv]],
+                                None,
+                                None
+                            )
+                        ]
+                    )
+                )
+        )((tail(ic) >> 3))
         if al_truthy(need_hc)
         else xa_air_blk_insts(pblk)
     )
@@ -4105,7 +4117,6 @@ def xa_air_r2rl_param_of(vnm, ps, i0, ichk, i: int) -> int:
         else:
             return xa_air_r2rl_param_of(vnm, tail(ps), i0, ichk, al_wrap((i + 1)))
 
-# local
 def xa_air_r2rl_no_reg_p(iv: list[Any], i: int, n: int):
     if (i >= n):
         return True
@@ -4129,6 +4140,7 @@ def xa_air_r2rl_find_inst(insts: list[Any], i: int, n: int, fname, np: int):
         if ((al_equal(op, "call") or al_equal(op, "call.u")) and
             pairp(ds) and
             (tail(ds) is None) and
+            (xa_air_inst_facts(ins) is None) and
             pairp(as_) and
             al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) and
             al_equal(str(xa_air_v_op_arg1(head(as_))), fname) and
@@ -4664,7 +4676,7 @@ def xa_air_opt_r2_split_dom_eq_fn(fn):
             db = xa_air_r2eq_dset(rbids, blocks, {}, {})
             if ((not al_equal(str(xa_air_v_val_type(v, vt)), "i64")) or
                 (not al_truthy(xa_air_r2eq_no_tgts_p(map_keys(tail(db)), inst_tgts))) or
-                (not al_truthy(xa_air_r2u_facts_clean_p(fn, blocks, head(db))))):
+                (not al_truthy(xa_air_r2u_facts_clean_p(fn, blocks, map_put(head(db), v, True))))):
                 return fn
             else:
                 sfx = xa_air_r2_pick_sfx("_eq", map_keys(head(db)), map_keys(tail(db)), vt, bi, 1)

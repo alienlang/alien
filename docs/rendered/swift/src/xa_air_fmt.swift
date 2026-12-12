@@ -3776,10 +3776,11 @@ func xaAirR2uEmit(_ fn: Any?, _ blocks: Any?, _ hbid: Int64, _ preBid: Int64, _ 
     let hcNm = (needHc != nil ? xaAirOptLoopFreshBlk("_r2u_c", "", hbid, vt, [:]) : nil)
     let pinsts = ({
         if needHc != nil {
+            let kv = ic.1 >> 3
             return xaAirListToVec(
                 xaAppendFast(
                     reverse(xaAirOptGvnPrefix(xaAirBlkInsts(pblk), 0, Int64(xaAirBlkInsts(pblk).count), nil)),
-                    [xaAirMkInst([[hcNm, "val"]], "h.const", [["imm-i", ic.1 >> 3]], ["fix"], nil, nil)]
+                    [xaAirMkInst([[hcNm, "val"]], "h.const", [["imm-i", kv]], ["fix", ["range", kv, kv]], nil, nil)]
                 )
             )
         } else {
@@ -4361,7 +4362,7 @@ func xaAirR2rlParamOf(_ vnm: Any?, _ ps: Any?, _ i0: Any?, _ ichk: Any?, _ i: In
     }
 }
 
-private func xaAirR2rlNoRegP(_ iv: [Any], _ i: Int64, _ n: Int64) -> Any? {
+func xaAirR2rlNoRegP(_ iv: [Any], _ i: Int64, _ n: Int64) -> Any? {
     if i >= n {
         return true
     } else {
@@ -4386,6 +4387,7 @@ private func xaAirR2rlFindInst(_ insts: [Any], _ i: Int64, _ n: Int64, _ fname: 
         if ((op == "call" || op == "call.u") &&
             pairp(ds) &&
             ds.1 == nil &&
+            xaAirInstFacts(ins) == nil &&
             pairp(`as`) &&
             xaAirVOpTag(`as`.0) == "imm-sym" &&
             String(xaAirVOpArg1(`as`.0)) == fname &&
@@ -5008,7 +5010,7 @@ func xaAirOptR2SplitDomEqFn(_ fn: Any?) -> Any? {
             let db = xaAirR2eqDset(rbids, blocks, [:], [:])
             if (!(String(xaAirVValType(v, vt)) == "i64") ||
                 !((xaAirR2eqNoTgtsP(mapKeys(db.1), instTgts)) != nil) ||
-                !((xaAirR2uFactsCleanP(fn, blocks, db.0)) != nil)) {
+                !((xaAirR2uFactsCleanP(fn, blocks, db.0.merging([v: true]) { _, new in new })) != nil)) {
                 return fn
             } else {
                 let sfx = xaAirR2PickSfx("_eq", mapKeys(db.0), mapKeys(db.1), vt, bi, 1)

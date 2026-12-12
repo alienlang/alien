@@ -4672,9 +4672,26 @@ fun xaBeX64ColdCallWrap(ir: Any?, airLFn: Any?, fr: Any?, gcdColdM: Any?, cloSel
                     if (hs == null || (nth(2L, hs)).size == 0L) {
                         return Pair(ir, cmod)
                     } else {
-                        val usedM = nth(0L, hs)
+                        val usedM0 = nth(0L, hs)
                         val rawM = nth(1L, hs)
                         val hcM = nth(2L, hs)
+                        val rg = if (airLFn == null) 0L else xaBeX64RetGprCount(xaAirFnRets(airLFn), 0L)
+                        val usedM = usedM0 or run {
+                            when {
+                                rg >= 4L -> {
+                                    262L
+                                }
+                                rg == 3L -> {
+                                    6L
+                                }
+                                rg == 2L -> {
+                                    4L
+                                }
+                                else -> {
+                                    0L
+                                }
+                            }
+                        }
                         val entryArgM = xaBeX64CcwEntryMask(gcnt)
                         val ca = xaBeX64CcwAssignCs(csOffs, entryCopyM, usedM, entryArgM, 0L, emptyMap())
                         if (ca == null) {
@@ -5921,6 +5938,7 @@ private fun xaBeX64PpTryR2(ins: Any?, r1: Any?, ltM: Any?, singleRetP: Any?): An
     val op = ins.first
     when {
         (op == 5L &&
+            (xaBeX64InvertibleCcP(nth(1L, ins))) != null &&
             pairp(r1) &&
             r1.first.first == 7L &&
             (xaBeX64PeepLocalLblP(nth(1L, r1.first))) != null &&
@@ -5995,13 +6013,15 @@ private fun xaBeX64PpTryR2(ins: Any?, r1: Any?, ltM: Any?, singleRetP: Any?): An
                 ((cc == "ne" &&
                         (xaBeX64PpDeadAtLblP(nth(1L, ins), nth(2L, cddr(r1).first), ltM, singleRetP)) != null) ||
                     (cc == "e" &&
+                        (xaBeX64PpFlagsDeadP(cddr(r1).second, 16L)) != null &&
                         (xaBeX64PpOverwritesSoonSrP(nth(1L, ins), cddr(r1).second, ltM, 8L, singleRetP)) != null))
             }) != null) -> {
             return Pair(listOf(ins), r1.second)
         }
-        (op == 77L &&
+        (op == 140L &&
+            (xaBeX64InvertibleCcP(nth(1L, ins))) != null &&
             pairp(r1) &&
-            r1.first == listOf(141L, nth(2L, ins), nth(2L, ins)) &&
+            r1.first == listOf(141L, nth(2L, ins)) &&
             pairp(r1.second) &&
             cadr(r1) == listOf(28L, nth(2L, ins), nth(2L, ins))) -> {
             return xaBeX64PpTrySetccCmov(nth(1L, ins), nth(2L, ins), cddr(r1), ltM, singleRetP)
@@ -6042,7 +6062,7 @@ fun xaBeX64PpR2Pass(ir: Any?): Any? {
     }
 }
 
-// Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(77 cc c) (141 c c) (28 c c)` when `c` and
+// Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(140 cc c) (141 c) (28 c c)` when `c` and
 // post-cmov flags are dead; returns `(cons rev-emitted rest)` or nil.
 private fun xaBeX64PpTrySetccCmov(cc: Any?, c: Long, xs: Any?, ltM: Any?, singleRetP: Any?): Any? {
     return xaBeX64PpScmLoop(cc, c, xs, 0L, null, ltM, singleRetP)
