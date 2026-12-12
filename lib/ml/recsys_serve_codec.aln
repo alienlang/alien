@@ -6,9 +6,9 @@
 
 (module ml.recsys_serve_codec
   (import ml.num :as num)
-  (import ml.bin_codec :as bc)
   (import ml.recsys_serve_util)
-  (export unpack-f32-list-checked decode-bin-dense-rows decode-bin-all-sparse collect-item-sparse
+  (export f32-bits-fast f32-to-bits-fast f32-from-bits-fast
+          unpack-f32-list-checked decode-bin-dense-rows decode-bin-all-sparse collect-item-sparse
           scan-predict-binary-impl decode-predict-response-binary-impl sb-push-zeros sb-push-f32-vec
           sb-push-i64-list sb-push-f64-rne-list unpack-f32-loop
           wire-feature-pos sb-push-tbe-ids sb-push-tbe-offs)
@@ -332,7 +332,7 @@
 
   ;; Encodes an f32-rounded f64 into binary32 bits bit-identically to bc/f32-rounded-to-bits (canonical NaN
   ;; 0x7fc00000, signed zero, saturating infinity, truncated subnormals) with no boxing or allocation.
-  (def- f32-bits-fast ((r f64)) -> i64
+  (def f32-bits-fast ((r f64)) -> i64
     (cond
       ((not (f64= r r)) 2143289344)
       ((f64= r 0.0) (if (f64< (f64/ 1.0 r) 0.0) 2147483648 0))
@@ -346,6 +346,10 @@
                      (t (f32-mag-bits ax 0)))))
          (if neg (fxor mag 2147483648) mag)))))
 
+  ;; Rounds an arbitrary f64 to binary32 via IEEE-754 RNE and encodes its 32-bit pattern.
+  (def f32-to-bits-fast ((x f64)) -> i64
+    (f32-bits-fast (num/f32-round x)))
+
   ;; Scales x by exact 2^k through at most four exact power-of-two multiplications or divisions.
   (def- scale2-fast ((x f64) (k i64)) -> f64
     (cond
@@ -355,7 +359,7 @@
       (t (f64/ x (f64 (fxshl 1 (fx- 0 k)))))))
 
   ;; Decodes binary32 bits into an exact f64 bit-identically to bc/bits-to-f32 with no boxing on the finite path.
-  (def- f32-from-bits-fast ((u0 i64)) -> f64
+  (def f32-from-bits-fast ((u0 i64)) -> f64
     (let* ((u (fxand u0 4294967295))
            (neg (fx>= u 2147483648))
            (ef (fxand (fxshr u 23) 255))
@@ -400,7 +404,7 @@
   (def sb-push-f64-rne-list ((sb !strbuf) (xs (list f64))) -> !strbuf
     (if (null xs)
       sb
-      (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u32 (bc/f32-to-bits (car xs))))))
+      (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u32 (f32-to-bits-fast (car xs))))))
         (sb-push-f64-rne-list s1 (cdr xs)))))
 
   ;; Decodes binary32 values [0, i] of raw onto acc (descending, so the result is in order).

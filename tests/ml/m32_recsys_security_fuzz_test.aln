@@ -11,6 +11,7 @@
 (import ml.recsys_serve_bundle :as bundle)
 (import ml.recsys_dataloader :as dl)
 (import ml.recsys_serve_cli :as rsc)
+(import ml.serve_quant :as sq)
 (import ml.serve_pool :as sp)
 (import ml.recsys_serve_pool :as rsp)
 
@@ -333,9 +334,18 @@
                                        (fx+ (expect-true "safe-rel-reject-dotdot" (not (rsc/safe-manifest-rel-path-p "..")))
                                             (fx+ (expect-true "safe-rel-reject-abs" (not (rsc/safe-manifest-rel-path-p "/etc/passwd")))
                                                  (expect-true "safe-rel-reject-bslash" (not (rsc/safe-manifest-rel-path-p "sub\\evil.idx"))))))))))
+               (_wf (write-file (sh/path-join tmp "v1..idx") "idx-data"))
                (_w0 (write-file (sh/path-join tmp "manifest.json")
                                 "{\"recommend\":{\"ann_index\":\"v1..idx\",\"candidate_feature\":0}}"))
                (c0b (expect-ok "recommend-manifest-v1-double-dot-ok" (rsc/resolve-recommend! tmp "" -1 schema 8)))
+               (out-f (sh/path-join tmp "outside_target.idx"))
+               (bsub (sh/path-join tmp "bsub"))
+               (_mb (sh/mkdir-p bsub))
+               (_wo (write-file out-f "outside-data"))
+               (_ln (sh/exec-cmd (list "ln" "-s" out-f (sh/path-join bsub "sym.idx")) ""))
+               (_ws (write-file (sh/path-join bsub "manifest.json")
+                                "{\"recommend\":{\"ann_index\":\"sym.idx\",\"candidate_feature\":0}}"))
+               (c0s (expect-err "recommend-manifest-symlink-reject" (rsc/resolve-recommend! bsub "" -1 schema 8)))
                (_w1 (write-file (sh/path-join tmp "manifest.json")
                                 "{\"recommend\":{\"ann_index\":\"a/../b\",\"candidate_feature\":0}}"))
                (c1 (expect-err "recommend-manifest-dotdot-seg" (rsc/resolve-recommend! tmp "" -1 schema 8)))
@@ -345,7 +355,7 @@
                (_w3 (write-file (sh/path-join tmp "manifest.json")
                                 "{\"recommend\":{\"ann_index\":\"sub\\\\evil.idx\",\"candidate_feature\":0}}"))
                (c3 (expect-err "recommend-manifest-bslash" (rsc/resolve-recommend! tmp "" -1 schema 8))))
-          (fx+ c (fx+ c0 (fx+ c0b (fx+ c1 (fx+ c2 c3))))))))))
+          (fx+ c (fx+ c0 (fx+ c0b (fx+ c0s (fx+ c1 (fx+ c2 c3)))))))))))
 
 ;; Tests serve_pool two-phase hot-reload FSM edge cases and recsys_serve_pool LRU handle conservation.
 (def- test-pool-and-reload-fsm () -> i64
@@ -520,9 +530,12 @@
       "  (if (null fds) 0 (progn (net/acr-tcp-close (car fds)) (close-fds-loop (cdr fds)))))\n"
       "(def- repeat-s ((s str) (n i64) (acc (list str))) -> str\n"
       "  (if (fx<= n 0) (bytes-concat acc) (repeat-s s (fx- n 1) (cons s acc))))\n"
+      "(def- mk-post-auth ((path str) (body str) (auth str)) -> str\n"
+      "  (cat \"POST \" path \" HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\n\"\n"
+      "       (if (fx> (len auth) 0) (cat \"Authorization: \" auth \"\\r\\n\") \"\")\n"
+      "       \"Content-Length: \" (str (len body)) \"\\r\\nConnection: close\\r\\n\\r\\n\" body))\n"
       "(def- mk-post ((path str) (body str)) -> str\n"
-      "  (cat \"POST \" path \" HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: \"\n"
-      "       (str (len body)) \"\\r\\nConnection: close\\r\\n\\r\\n\" body))\n"
+      "  (mk-post-auth path body \"\"))\n"
       "(def- mk-get ((path str)) -> str\n"
       "  (cat \"GET \" path \" HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\"))\n"
       "(def- chk ((name str) (ok bool)) -> i64 !io\n"
@@ -558,6 +571,12 @@
       "      ((equal mode \"shutdown\")\n"
       "       (let ((st (send-raw port (mk-post \"/v1/shutdown\" \"{}\") 2000)))\n"
       "         (print (cat \"SHUTDOWN=\" (str st))) 0))\n"
+      "      ((equal mode \"post\")\n"
+      "       (let* ((path (nth 3 args))\n"
+      "              (body (nth 4 args))\n"
+      "              (auth (if (fx> (len args) 5) (nth 5 args) \"\"))\n"
+      "              (st (send-raw port (mk-post-auth path body auth) 2000)))\n"
+      "         (print (cat \"STATUS=\" (str st))) 0))\n"
       "      ((equal mode \"fd-burst\")\n"
       "       (let ((n (fd-loop port 0 54 good-body)))\n"
       "         (print (cat \"FD_BURST=\" (str n))) 0))\n"
@@ -655,6 +674,125 @@
              (v (strx/parse-int-strict (strx/trim (sub out start end)))))
         (if (null v) -1 v)))))
 
+;; Launches serve_recsys via shell PID printer, returning (list ph srv-pid port).
+(def- launch-serve-with! ((srv-bin str) (pfile str) (args (list str))) -> (list i64) (!fs !fs-ro !exec !try)
+  (if (sh/file-p pfile) (xa-try (lambda () (sys-unlink pfile))) nil)
+  (let* ((launch (append (list "/bin/sh" "-c" "printf '%s\\n' \"$$\"; exec \"$@\"" "serve_recsys"
+                               srv-bin "--port" "0" "--port-file" pfile) args))
+         (ph (proc-spawn launch))
+         (pid-line (strx/trim (proc-read-line ph)))
+         (srv-pid (let ((p (strx/parse-int-strict pid-line))) (if (null p) 0 p)))
+         (port (wait-port-file! pfile 200)))
+    (list ph srv-pid port)))
+
+;; Runs probe-bin in "post" mode and parses STATUS=<code>.
+(def- probe-post-status! ((probe-bin str) (port i64) (path str) (body str) (auth str)) -> i64 (!fs-ro !exec !try)
+  (let ((r (sh/exec-timeout 15 nil (list probe-bin (str port) "post" path body auth) "")))
+    (parse-prefixed-count (at r 1) "STATUS=")))
+
+;; Verifies default-disabled admin routes (403), Bearer token auth (401/403/200), and --bundle-root confinement (403).
+(def- test-admin-hardening! ((tmp str) (srv-bin str) (probe-bin str) (rt-bin str) (bdir str)) -> i64
+                            (!io !fs !fs-ro !exec !try)
+  (let* ((c 0)
+         (rel-ok (cat "{\"bundle_dir\":\"" bdir "\"}"))
+         (outside-dir (sh/path-join tmp "outside_bundle"))
+         (_mko (sh/mkdir-p outside-dir))
+         (rel-out (cat "{\"bundle_dir\":\"" outside-dir "\"}"))
+         ;; 1. Default server (no --enable-admin / no --admin-token): /v1/reload & /v1/shutdown -> 403
+         (pf1 (sh/path-join tmp "port_def.txt"))
+         (s1 (launch-serve-with! srv-bin pf1 (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "1")))
+         (ph1 (nth 0 s1)) (pid1 (nth 1 s1)) (port1 (nth 2 s1))
+         (r1 (xa-try
+               (lambda ()
+                 (let* ((k 0)
+                        (k (fx+ k (expect-true "default-server-bound" (fx> port1 0))))
+                        (k (fx+ k (expect-true "default-reload-403" (fx= (probe-post-status! probe-bin port1 "/v1/reload" rel-ok "") 403))))
+                        (k (fx+ k (expect-true "default-shutdown-403" (fx= (probe-post-status! probe-bin port1 "/v1/shutdown" "{}" "") 403)))))
+                   k))))
+         (_cl1 (xa-try (lambda () (proc-write ph1 nil))))
+         (_k1 (if (fx> pid1 0) (sh/exec-cmd (list "kill" "-9" (str pid1)) "") nil))
+         (_rp1 (reap-server-bounded! ph1 pid1 40))
+         (c (fx+ c (if (eq (at r1 0) 'ok) (at r1 1) (error (str (at r1 1))))))
+         ;; 2. Token-protected + --bundle-root confined server
+         (pf2 (sh/path-join tmp "port_tok.txt"))
+         (s2 (launch-serve-with! srv-bin pf2 (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "1"
+                                                   "--admin-token" "s3cr3t-tok" "--bundle-root" bdir)))
+         (ph2 (nth 0 s2)) (pid2 (nth 1 s2)) (port2 (nth 2 s2))
+         (r2 (xa-try
+               (lambda ()
+                 (let* ((k 0)
+                        (k (fx+ k (expect-true "tok-server-bound" (fx> port2 0))))
+                        (k (fx+ k (expect-true "tok-missing-401" (fx= (probe-post-status! probe-bin port2 "/v1/reload" rel-ok "") 401))))
+                        (k (fx+ k (expect-true "tok-wrong-403" (fx= (probe-post-status! probe-bin port2 "/v1/reload" rel-ok "Bearer wrong-tok") 403))))
+                        (k (fx+ k (expect-true "tok-xor-cancel-403" (fx= (probe-post-status! probe-bin port2 "/v1/reload" rel-ok "Bearer r2cr3t-tok") 403))))
+                        (k (fx+ k (expect-true "tok-outside-root-403" (fx= (probe-post-status! probe-bin port2 "/v1/reload" rel-out "Bearer s3cr3t-tok") 403))))
+                        (k (fx+ k (expect-true "tok-nonexistent-root-403" (fx= (probe-post-status! probe-bin port2 "/v1/reload" (cat "{\"bundle_dir\":\"" (sh/path-join bdir "nonexistent_sub") "\"}") "Bearer s3cr3t-tok") 403))))
+                        (k (fx+ k (expect-true "tok-ci-bearer-200" (fx= (probe-post-status! probe-bin port2 "/v1/reload" rel-ok "bearer s3cr3t-tok") 200))))
+                        (k (fx+ k (expect-true "tok-valid-reload-200" (fx= (probe-post-status! probe-bin port2 "/v1/reload" rel-ok "Bearer s3cr3t-tok") 200))))
+                        (k (fx+ k (expect-true "tok-valid-shutdown-200" (fx= (probe-post-status! probe-bin port2 "/v1/shutdown" "{}" "Bearer s3cr3t-tok") 200)))))
+                   k))))
+         (_cl2 (xa-try (lambda () (proc-write ph2 nil))))
+         (_rp2 (reap-server-bounded! ph2 pid2 60))
+         (c (fx+ c (if (eq (at r2 0) 'ok) (at r2 1) (error (str (at r2 1))))))
+         ;; 3. Explicit XOR-cancellation regression ("bbbb" vs "aaaa", "xyxy" vs "abab")
+         (pf3 (sh/path-join tmp "port_tok3.txt"))
+         (s3 (launch-serve-with! srv-bin pf3 (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "1"
+                                                   "--admin-token" "aaaa" "--bundle-root" bdir)))
+         (ph3 (nth 0 s3)) (pid3 (nth 1 s3)) (port3 (nth 2 s3))
+         (r3 (xa-try
+               (lambda ()
+                 (let* ((k 0)
+                        (k (fx+ k (expect-true "tok3-server-bound" (fx> port3 0))))
+                        (k (fx+ k (expect-true "tok-cancel-bbbb-vs-aaaa-403" (fx= (probe-post-status! probe-bin port3 "/v1/reload" rel-ok "Bearer bbbb") 403))))
+                        (k (fx+ k (expect-true "tok-cancel-abab-vs-aaaa-403" (fx= (probe-post-status! probe-bin port3 "/v1/reload" rel-ok "Bearer abab") 403))))
+                        (k (fx+ k (expect-true "tok-valid-aaaa-shutdown-200" (fx= (probe-post-status! probe-bin port3 "/v1/shutdown" "{}" "Bearer aaaa") 200)))))
+                   k))))
+         (_cl3 (xa-try (lambda () (proc-write ph3 nil))))
+         (_rp3 (reap-server-bounded! ph3 pid3 60))
+         (c (fx+ c (if (eq (at r3 0) 'ok) (at r3 1) (error (str (at r3 1))))))
+         (pf4 (sh/path-join tmp "port_tok4.txt"))
+         (s4 (launch-serve-with! srv-bin pf4 (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "1"
+                                                   "--admin-token" "abab" "--bundle-root" bdir)))
+         (ph4 (nth 0 s4)) (pid4 (nth 1 s4)) (port4 (nth 2 s4))
+         (r4 (xa-try
+               (lambda ()
+                 (let* ((k 0)
+                        (k (fx+ k (expect-true "tok4-server-bound" (fx> port4 0))))
+                        (k (fx+ k (expect-true "tok-cancel-xyxy-vs-abab-403" (fx= (probe-post-status! probe-bin port4 "/v1/reload" rel-ok "Bearer xyxy") 403))))
+                        (k (fx+ k (expect-true "tok-valid-abab-shutdown-200" (fx= (probe-post-status! probe-bin port4 "/v1/shutdown" "{}" "Bearer abab") 200)))))
+                   k))))
+         (_cl4 (xa-try (lambda () (proc-write ph4 nil))))
+         (_rp4 (reap-server-bounded! ph4 pid4 60))
+         (c (fx+ c (if (eq (at r4 0) 'ok) (at r4 1) (error (str (at r4 1)))))))
+    c))
+
+;; Verifies pre-materialization shard 1 unexpected dense key rejection BEFORE Phase-2 NaN scan or shard 2 open.
+(def- test-sharded-dense-failfast! ((tmp str)) -> i64 (!fs !fs-ro !try)
+  (let* ((sdir (sh/path-join tmp "sharded_rogue"))
+         (_mk (sh/mkdir-p sdir))
+         ;; Payload is IEEE-754 qNaN (0x7fc00000 LE): if Phase-2 ran, it would return "non-finite float weight".
+         (nan4 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 192) (bytes-byte 127)))
+         (h1 "{\"dense.rogue.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}")
+         (b1 (cat (bytes-u64 (len h1)) h1 nan4))
+         (sha1 (strx/bytes-to-hex (sha256 b1)))
+         (sha2 (strx/bytes-to-hex (sha256 "dummy")))
+         (man (cat "{\"format\":\"alien-infer-v1-sharded\",\"arch\":\"DLRM\",\"version\":1,"
+                   "\"config\":{\"num_dense_features\":1,\"embedding_dim\":1,\"table_names\":[\"t0\"],"
+                   "\"table_sizes\":[1],\"dense_arch_layers\":[1],\"over_arch_layers\":[1],\"pooling_mode\":\"sum\"},"
+                   "\"weights_shards\":[{\"file\":\"s1.safetensors\",\"sha256\":\"" sha1 "\"},"
+                   "{\"file\":\"missing_s2.safetensors\",\"sha256\":\"" sha2 "\"}]}"))
+         (_w1 (write-file (sh/path-join sdir "manifest.json") man))
+         (_w2 (write-file (sh/path-join sdir "s1.safetensors") b1))
+         (dummy-link (sq/make-rtlink
+                       (lambda ((cmd str) (tmo i64)) -> (pair sym any) (cons 'ok "active_bytes=0"))
+                       (lambda ((dt str) (n i64) (raw str)) -> (pair sym any) (cons 'ok 1))
+                       (lambda ((h i64)) -> (pair sym any) (cons 'ok ""))
+                       "cpu"))
+         (res (sq/load-model-bundle-with! dummy-link sdir 'fused)))
+    (expect-true (cat "sharded-rogue-dense-failfast-before-shard2: " (str res))
+                 (and (eq (car res) 'err)
+                      (strx/contains (str (cdr res)) "unexpected weight key: dense.rogue.w")))))
+
 ;; Runs live HTTP/1.1 loopback adversarial fuzzing and FD-leak regression against serve_recsys.
 (def- test-live-http-fuzz! () -> i64 (!io !fs !fs-ro !exec !try !dyn)
   (let ((rt-res (rsc/resolve-rt-bin! "")))
@@ -678,10 +816,13 @@
                  (c2 (sh/exec-timeout 120 nil (list "./build/alien" "--acr" "-O1" "--lib-dir" "lib"
                                                     "--file" probe-src "--bin" probe-bin) ""))
                  (_ok2 (expect-true (cat "compile-http-probe: " (at c2 2)) (fx= (at c2 0) 0)))
+                 (c-ff (test-sharded-dense-failfast! tmp))
+                 (c-adm (test-admin-hardening! tmp srv-bin probe-bin rt-bin bdir))
                  (pfile (sh/path-join tmp "port.txt"))
                  (launch (list "/bin/sh" "-c" "printf '%s\\n' \"$$\"; exec \"$@\"" "serve_recsys"
                                srv-bin "--port" "0" "--port-file" pfile "--bundle" bdir
-                               "--rt-bin" rt-bin "--workers" "1" "--max-batch" "8" "--max-wait-ms" "1"))
+                               "--rt-bin" rt-bin "--workers" "1" "--max-batch" "8" "--max-wait-ms" "1"
+                               "--enable-admin"))
                  (ph (proc-spawn launch))
                  (pid-line (strx/trim (proc-read-line ph)))
                  (srv-pid (let ((p (strx/parse-int-strict pid-line))) (if (null p) 0 p)))
@@ -710,7 +851,7 @@
                                   (c (fx+ c (expect-true (cat "live-http-fd-burst: " (at r-burst 1) (at r-burst 2)) (fx= (at r-burst 0) 0))))
                                   (c (fx+ c (expect-true (cat "live-http-no-fd-leak-burst base=" (str fd-base) " after=" (str fd-after-burst))
                                                          (or (fx< fd-base 0) (fx<= fd-after-burst (fx+ fd-base 4)))))))
-                             (fx+ c fuzz-n)))))
+                             (fx+ (fx+ c-ff c-adm) (fx+ c fuzz-n))))))
                      (_close (xa-try (lambda () (proc-write ph nil))))
                      (_reap (reap-server-bounded! ph srv-pid 60)))
                 (if (eq (at run-res 0) 'ok)

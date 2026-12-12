@@ -98,14 +98,21 @@
       ((not (tchar-p (byte s i))) nil)
       (t (valid-token-p s (fx+ i 1) end))))
 
-  ;; Returns t iff every byte in s[i..end) is printable ASCII without whitespace or CTL (33..126).
+  ;; Returns t iff every byte in s[i..end) is printable ASCII without whitespace/CTL (33..126) and valid %XX escapes.
   (def- valid-target-p ((s str) (i i64) (end i64)) -> bool
     (cond
       ((fx>= i end) t)
       (t (let ((b (byte s i)))
-           (if (and (fx>= b 33) (fx<= b 126))
-             (valid-target-p s (fx+ i 1) end)
-             nil)))))
+           (cond
+             ((fx= b 37)
+              (if (and (fx<= (fx+ i 3) end)
+                       (fx>= (hex-digit (byte s (fx+ i 1))) 0)
+                       (fx>= (hex-digit (byte s (fx+ i 2))) 0))
+                (valid-target-p s (fx+ i 3) end)
+                nil))
+             ((and (fx>= b 33) (fx<= b 126))
+              (valid-target-p s (fx+ i 1) end))
+             (t nil))))))
 
   ;; Returns t iff s[i..end) contains no NUL, CR, LF, or other forbidden CTL bytes (HTAB 9 allowed).
   (def- valid-hdr-val-p ((s str) (i i64) (end i64)) -> bool
@@ -302,7 +309,77 @@
             (if (fx> nxt 65535) nil (valid-port-loop s (fx+ i 1) end nxt)))
           nil))))
 
-  ;; Validates a non-empty RFC 9110 section 7.2 Host header value (reg-name[:port] or [IP-literal][:port]).
+  ;; Parses one IPv4 decimal octet (0..255, no leading zeros) at s[i..end), returning next index or -1.
+  (def- scan-ipv4-octet ((s str) (i i64) (end i64) (digits i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      (if (fx> digits 0) i -1)
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57))
+           (if (and (fx= digits 1) (fx= acc 0))
+             -1
+             (let ((nxt (fx+ (fx* acc 10) (fx- b 48))))
+               (if (or (fx>= digits 3) (fx> nxt 255))
+                 -1
+                 (scan-ipv4-octet s (fx+ i 1) end (fx+ digits 1) nxt)))))
+          ((fx> digits 0) i)
+          (t -1)))))
+
+  ;; Validates an RFC 3986 IPv4 dotted-quad literal on s[i..end).
+  (def- valid-ipv4-loop ((s str) (i i64) (end i64) (octs i64)) -> bool
+    (let ((nxt (scan-ipv4-octet s i end 0 0)))
+      (cond
+        ((fx< nxt 0) nil)
+        ((fx= octs 3) (fx= nxt end))
+        ((and (fx< nxt end) (fx= (byte s nxt) 46))
+         (valid-ipv4-loop s (fx+ nxt 1) end (fx+ octs 1)))
+        (t nil))))
+
+  ;; Scans up to 4 hex digits at s[i..end), returning (digits . next-idx).
+  (def- scan-hex-group ((s str) (i i64) (end i64) (digits i64)) -> (pair i64 i64)
+    (cond
+      ((or (fx>= i end) (fx>= digits 4)) (cons digits i))
+      ((fx>= (hex-digit (byte s i)) 0)
+       (scan-hex-group s (fx+ i 1) end (fx+ digits 1)))
+      (t (cons digits i))))
+
+  ;; Validates an RFC 3986 IPv6 address literal (with optional "::" compression and trailing IPv4) on s[i..end).
+  (def- valid-ipv6-loop ((s str) (i i64) (end i64) (groups i64) (seen-dc bool)) -> bool
+    (if (fx>= i end)
+      (if seen-dc (fx< groups 8) (fx= groups 8))
+      (let* ((hg (scan-hex-group s i end 0))
+             (d (car hg))
+             (nxt (cdr hg)))
+        (cond
+          ((fx= d 0) nil)
+          ((fx= nxt end)
+           (let ((g2 (fx+ groups 1)))
+             (if seen-dc (fx< g2 8) (fx= g2 8))))
+          ((fx= (byte s nxt) 46)
+           (and (valid-ipv4-loop s i end 0)
+                (let ((g2 (fx+ groups 2)))
+                  (if seen-dc (fx< g2 8) (fx= g2 8)))))
+          ((fx= (byte s nxt) 58)
+           (let ((g2 (fx+ groups 1)))
+             (cond
+               ((fx> g2 7) nil)
+               ((fx>= (fx+ nxt 1) end) nil)
+               ((fx= (byte s (fx+ nxt 1)) 58)
+                (if seen-dc nil (valid-ipv6-loop s (fx+ nxt 2) end g2 t)))
+               (t (valid-ipv6-loop s (fx+ nxt 1) end g2 seen-dc)))))
+          (t nil)))))
+
+  ;; Entry point for RFC 3986 IPv6 literal validation on s[start..end).
+  (def- valid-ipv6-p ((s str) (start i64) (end i64)) -> bool
+    (cond
+      ((fx>= start end) nil)
+      ((fx= (byte s start) 58)
+       (if (and (fx< (fx+ start 1) end) (fx= (byte s (fx+ start 1)) 58))
+         (valid-ipv6-loop s (fx+ start 2) end 0 t)
+         nil))
+      (t (valid-ipv6-loop s start end 0 nil))))
+
+  ;; Validates a non-empty RFC 9110 section 7.2 Host header value (reg-name[:port] or [IPv6][:port]).
   (def- valid-host-val-p ((s str)) -> bool
     (let ((n (len s)))
       (cond
@@ -311,7 +388,7 @@
          (let ((rb (find-byte s 1 n 93)))
            (cond
              ((fx<= rb 1) nil)
-             ((not (valid-host-chars-loop s 1 rb t)) nil)
+             ((not (valid-ipv6-p s 1 rb)) nil)
              ((fx= (fx+ rb 1) n) t)
              ((and (fx< (fx+ rb 2) n) (fx= (byte s (fx+ rb 1)) 58))
               (valid-port-loop s (fx+ rb 2) n 0))
@@ -346,7 +423,47 @@
   ;; Request-line & header-block parser (strict RFC 9112)
   ;; ---------------------------------------------------------------------------
 
-  ;; Parses "METHOD SP TARGET SP HTTP/1.x" strictly, returning (ok . (list method path query ver)) or (err . code).
+  ;; Finds the first '/' or '?' in s[i..end), returning end if absent.
+  (def- find-auth-end ((s str) (i i64) (end i64)) -> i64
+    (cond
+      ((fx>= i end) end)
+      ((or (fx= (byte s i) 47) (fx= (byte s i) 63)) i)
+      (t (find-auth-end s (fx+ i 1) end))))
+
+  ;; Parses an RFC 9112 request-target (origin-form, absolute-form http://..., or OPTIONS *).
+  ;; Returns (ok . (list path query abs-auth-lower)) or (err . 400).
+  (def- parse-request-target ((method str) (target str)) -> (pair sym any)
+    (let ((tlen (len target)))
+      (cond
+        ((or (fx= tlen 0) (fx>= (find-byte target 0 tlen 35) 0)) (cons 'err 400))
+        ((fx= (byte target 0) 47)
+         (let* ((qm (find-byte target 0 tlen 63))
+                (path (if (fx>= qm 0) (sub target 0 qm) target))
+                (query (if (fx>= qm 0) (sub target (fx+ qm 1) tlen) "")))
+           (cons 'ok (list path query ""))))
+        ((and (equal method "OPTIONS") (equal target "*"))
+         (cons 'ok (list "*" "" "")))
+        ((and (fx> tlen 7)
+              (equal (ascii-lower-loop target 0 7 nil) "http://"))
+         (let* ((aend (find-auth-end target 7 tlen))
+                (auth (sub target 7 aend)))
+           (if (or (fx= (len auth) 0)
+                   (fx>= (find-byte auth 0 (len auth) 64) 0)
+                   (not (valid-host-val-p auth)))
+             (cons 'err 400)
+             (let* ((auth-low (ascii-lower-loop auth 0 (len auth) nil))
+                    (pq (cond
+                          ((fx= aend tlen) (cons "/" ""))
+                          ((fx= (byte target aend) 63) (cons "/" (sub target (fx+ aend 1) tlen)))
+                          (t (let* ((raw (sub target aend tlen))
+                                    (qm (find-byte raw 0 (len raw) 63)))
+                               (if (fx>= qm 0)
+                                 (cons (sub raw 0 qm) (sub raw (fx+ qm 1) (len raw)))
+                                 (cons raw "")))))))
+               (cons 'ok (list (car pq) (cdr pq) auth-low))))))
+        (t (cons 'err 400)))))
+
+  ;; Parses "METHOD SP TARGET SP HTTP/1.x" strictly, returning (ok . (list method path query ver abs-auth)) or (err . code).
   (def- parse-request-line ((buf str) (end i64)) -> (pair sym any)
     (let ((sp1 (find-byte buf 0 end 32)))
       (if (fx<= sp1 0)
@@ -361,16 +478,11 @@
                 ((or (not m-ok) (not t-ok)) (cons 'err 400))
                 ((or (equal ver "HTTP/1.1") (equal ver "HTTP/1.0"))
                  (let* ((method (sub buf 0 sp1))
-                        (target (sub buf (fx+ sp1 1) sp2))
-                        (tlen (len target))
-                        (origin-ok (or (and (fx> tlen 0) (fx= (byte target 0) 47))
-                                       (and (equal method "OPTIONS") (equal target "*")))))
-                   (if (or (not origin-ok) (fx>= (find-byte target 0 tlen 35) 0))
-                     (cons 'err 400)
-                     (let* ((qm (find-byte target 0 tlen 63))
-                            (path (if (fx>= qm 0) (sub target 0 qm) target))
-                            (query (if (fx>= qm 0) (sub target (fx+ qm 1) tlen) "")))
-                       (cons 'ok (list method path query ver))))))
+                        (tr (parse-request-target method (sub buf (fx+ sp1 1) sp2))))
+                   (if (eq (car tr) 'err)
+                     tr
+                     (let ((ti (cdr tr)))
+                       (cons 'ok (list method (nth 0 ti) (nth 1 ti) ver (nth 2 ti)))))))
                 ((and (fx= (len ver) 8) (equal (sub ver 0 5) "HTTP/")
                       (fx= (byte ver 6) 46)
                       (fx>= (byte ver 5) 48) (fx<= (byte ver 5) 57)
@@ -467,7 +579,9 @@
                          (seen-host (nth 5 hinfo))
                          (has-exp (has hdrs "expect"))
                          (exp-raw (if has-exp (get hdrs "expect") ""))
-                         (exp-100 (and has-exp (equal (ascii-lower-loop exp-raw 0 (len exp-raw) nil) "100-continue"))))
+                         (exp-100 (and has-exp (equal (ascii-lower-loop exp-raw 0 (len exp-raw) nil) "100-continue")))
+                         (abs-auth (nth 4 rl-info))
+                         (eff-hdrs (if (fx> (len abs-auth) 0) (put hdrs "host" abs-auth) hdrs)))
                     (cond
                       ((and (equal ver "HTTP/1.0") seen-te) (cons 'err 400))
                       ((and (equal ver "HTTP/1.1") (not seen-host)) (cons 'err 400))
@@ -476,7 +590,7 @@
                                         ':path (nth 1 rl-info)
                                         ':query (nth 2 rl-info)
                                         ':version ver
-                                        ':headers hdrs
+                                        ':headers eff-hdrs
                                         ':body-start body-start
                                         ':seen-cl seen-cl
                                         ':cl-val cl-val
@@ -542,15 +656,19 @@
           (if (not (eq (car pr) 'need))
             (cons (car pr) (cons (cdr pr) buf))
             (let ((r (read-more-bounded! fd 8192 deadline-ns)))
-              (if (not (eq (car r) 'ok))
-                r
-                (let ((next-scan (if (fx> n 3) (fx- n 3) 0)))
-                  (read-head-loop! fd (cat buf (cdr r)) next-scan cfg deadline-ns))))))
+              (cond
+                ((eq (car r) 'ok)
+                 (let ((next-scan (if (fx> n 3) (fx- n 3) 0)))
+                   (read-head-loop! fd (cat buf (cdr r)) next-scan cfg deadline-ns)))
+                ((eq (car r) 'timeout) (cons 'timeout (cons 408 buf)))
+                (t r)))))
         (let ((r (read-more-bounded! fd 8192 deadline-ns)))
-          (if (not (eq (car r) 'ok))
-            r
-            (let ((next-scan (if (fx> n 3) (fx- n 3) 0)))
-              (read-head-loop! fd (cat buf (cdr r)) next-scan cfg deadline-ns)))))))
+          (cond
+            ((eq (car r) 'ok)
+             (let ((next-scan (if (fx> n 3) (fx- n 3) 0)))
+               (read-head-loop! fd (cat buf (cdr r)) next-scan cfg deadline-ns)))
+            ((eq (car r) 'timeout) (cons 'timeout (cons 408 buf)))
+            (t r))))))
 
   ;; Accumulates exactly need bytes starting from buf, returning (ok . (body . leftover)) or err/timeout/eof.
   (def- read-exact-loop! ((fd i64) (need i64) (have i64) (chunks (list str)) (deadline-ns i64)) -> (pair sym any) !io
@@ -606,59 +724,67 @@
                    (valid-hdr-val-p line (fx+ colon 1) n)
                    (not (forbidden-trailer-name-p (ascii-lower-loop line 0 colon nil))))))))))
 
-  ;; Consumes chunked trailer lines until an empty CRLF line, enforcing RFC 9112 syntax, count, and byte caps.
+  ;; Consumes chunked trailer lines until an empty CRLF line, enforcing RFC 9112 syntax, count, and framing budget.
   (def- read-trailers-loop! ((fd i64) (buf str) (count i64) (max-hdrs i64)
                              (meta-rem i64) (deadline-ns i64)) -> (pair sym any) !io
-    (let* ((lim (if (fx< meta-rem 4096) meta-rem 4096))
-           (lr (read-crlf-line! fd buf (if (fx< lim 0) 0 lim) 431 deadline-ns)))
-      (if (not (eq (car lr) 'ok))
-        lr
-        (let* ((line (car (cdr lr)))
-               (rest (cdr (cdr lr)))
-               (llen (len line)))
-          (cond
-            ((fx= llen 0) (cons 'ok rest))
-            ((fx>= count max-hdrs) (cons 'err 431))
-            ((fx> (fx+ llen 2) meta-rem) (cons 'err 431))
-            ((not (valid-trailer-line-p line)) (cons 'err 400))
-            (t (read-trailers-loop! fd rest (fx+ count 1) max-hdrs (fx- meta-rem (fx+ llen 2)) deadline-ns)))))))
+    (if (fx< meta-rem 2)
+      (cons 'err 431)
+      (let* ((lim0 (fx- meta-rem 2))
+             (lim (if (fx< lim0 4096) lim0 4096))
+             (lr (read-crlf-line! fd buf lim 431 deadline-ns)))
+        (if (not (eq (car lr) 'ok))
+          lr
+          (let* ((line (car (cdr lr)))
+                 (rest (cdr (cdr lr)))
+                 (llen (len line))
+                 (wire-len (fx+ llen 2)))
+            (cond
+              ((fx> wire-len meta-rem) (cons 'err 431))
+              ((fx= llen 0) (cons 'ok rest))
+              ((fx>= count max-hdrs) (cons 'err 431))
+              ((not (valid-trailer-line-p line)) (cons 'err 400))
+              (t (read-trailers-loop! fd rest (fx+ count 1) max-hdrs (fx- meta-rem wire-len) deadline-ns))))))))
 
-  ;; Decodes an RFC 9112 chunked transfer body with strict CRLF, hex, chunk-ext/trailer budget, and body caps.
+  ;; Decodes an RFC 9112 chunked transfer body, debiting every chunk-size line (with CRLF) and trailer from meta-rem.
   (def- read-chunked-loop! ((fd i64) (buf str) (acc (list str)) (total i64)
                             (chunks-n i64) (meta-rem i64)
                             (cfg Http1Cfg) (deadline-ns i64)) -> (pair sym any) !io
-    (let* ((line-lim (let ((m (fx+ meta-rem 16))) (if (fx< m 4096) m 4096)))
-           (lr (read-crlf-line! fd buf line-lim 400 deadline-ns)))
-      (if (not (eq (car lr) 'ok))
-        lr
-        (let* ((line (car (cdr lr)))
-               (rest (cdr (cdr lr)))
-               (cs (parse-chunk-size-line line)))
-          (if (eq (car cs) 'err)
-            cs
-            (let* ((sz (cdr cs))
-                   (semi (find-byte line 0 (len line) 59))
-                   (ext-len (if (fx>= semi 0) (fx- (len line) semi) 0)))
-              (cond
-                ((fx> ext-len meta-rem) (cons 'err 400))
-                ((fx= sz 0)
-                 (let ((tr (read-trailers-loop! fd rest 0 (http1cfg-max-headers cfg) (fx- meta-rem ext-len) deadline-ns)))
-                   (if (not (eq (car tr) 'ok))
-                     tr
-                     (cons 'ok (cons (bytes-concat (reverse acc)) (cdr tr))))))
-                ((fx>= chunks-n 16384) (cons 'err 400))
-                ((fx> sz (fx- (http1cfg-max-body-bytes cfg) total))
-                 (cons 'err 413))
-                (t
-                 (let ((er (read-exact-loop! fd (fx+ sz 2) (len rest) (list rest) deadline-ns)))
-                   (if (not (eq (car er) 'ok))
-                     er
-                     (let* ((chunk-crlf (car (cdr er)))
-                            (after (cdr (cdr er))))
-                       (if (and (fx= (byte chunk-crlf sz) 13) (fx= (byte chunk-crlf (fx+ sz 1)) 10))
-                         (read-chunked-loop! fd after (cons (sub chunk-crlf 0 sz) acc)
-                                             (fx+ total sz) (fx+ chunks-n 1) (fx- meta-rem ext-len) cfg deadline-ns)
-                         (cons 'err 400)))))))))))))
+    (if (fx< meta-rem 2)
+      (cons 'err 400)
+      (let* ((lim0 (fx- meta-rem 2))
+             (line-lim (if (fx< lim0 4096) lim0 4096))
+             (lr (read-crlf-line! fd buf line-lim 400 deadline-ns)))
+        (if (not (eq (car lr) 'ok))
+          lr
+          (let* ((line (car (cdr lr)))
+                 (rest (cdr (cdr lr)))
+                 (wire-len (fx+ (len line) 2))
+                 (cs (parse-chunk-size-line line)))
+            (cond
+              ((eq (car cs) 'err) cs)
+              ((fx> wire-len meta-rem) (cons 'err 400))
+              (t
+               (let ((sz (cdr cs))
+                     (meta-rem2 (fx- meta-rem wire-len)))
+                 (cond
+                   ((fx= sz 0)
+                    (let ((tr (read-trailers-loop! fd rest 0 (http1cfg-max-headers cfg) meta-rem2 deadline-ns)))
+                      (if (not (eq (car tr) 'ok))
+                        tr
+                        (cons 'ok (cons (bytes-concat (reverse acc)) (cdr tr))))))
+                   ((fx>= chunks-n 16384) (cons 'err 400))
+                   ((fx> sz (fx- (http1cfg-max-body-bytes cfg) total))
+                    (cons 'err 413))
+                   (t
+                    (let ((er (read-exact-loop! fd (fx+ sz 2) (len rest) (list rest) deadline-ns)))
+                      (if (not (eq (car er) 'ok))
+                        er
+                        (let* ((chunk-crlf (car (cdr er)))
+                               (after (cdr (cdr er))))
+                          (if (and (fx= (byte chunk-crlf sz) 13) (fx= (byte chunk-crlf (fx+ sz 1)) 10))
+                            (read-chunked-loop! fd after (cons (sub chunk-crlf 0 sz) acc)
+                                                (fx+ total sz) (fx+ chunks-n 1) meta-rem2 cfg deadline-ns)
+                            (cons 'err 400)))))))))))))))
 
   ;; Reads the request body according to parsed Content-Length / Transfer-Encoding framing.
   (def- read-body! ((fd i64) (head map) (rest str) (cfg Http1Cfg) (deadline-ns i64)) -> (pair sym any) !io
@@ -748,10 +874,10 @@
         t
         (linger-drain-loop! fd (fx+ (net/acr-monotonic-ns) 150000000) (fx- 262144 (len first))))))
 
-  ;; Sends an HTTP error response with Connection: close and bounded linger-drain on framing/size errors.
-  (def- send-error-close! ((fd i64) (code i64) (w-tmo i64)) -> bool !io
+  ;; Sends an HTTP error response with Connection: close (suppressing body for HEAD) and bounded linger-drain.
+  (def- send-error-close! ((fd i64) (method str) (code i64) (w-tmo i64)) -> bool !io
     (let* ((resp (http1-response code (map "content-type" "text/plain; charset=utf-8") (status-reason code)))
-           (wire (encode-response "GET" resp nil))
+           (wire (encode-response method resp nil))
            (w (net/acr-tcp-write-opt fd wire w-tmo))
            (ok (and (not (null w)) (fx= w (len wire)))))
       (if (and ok (or (fx= code 400) (fx= code 413) (fx= code 414) (fx= code 417) (fx= code 431)))
@@ -783,6 +909,35 @@
         (and (not (null w)) (fx= w 25)))
       t))
 
+  ;; Returns t iff the accumulated request buffer begins with the HTTP HEAD method token ("HEAD ").
+  (def- buf-is-head-p ((buf str)) -> bool
+    (and (fx>= (len buf) 5) (equal (sub buf 0 5) "HEAD ")))
+
+  ;; Returns t iff buf starts with a complete non-HEAD HTTP method token followed by SP.
+  (def- confirmed-non-head-method-p ((buf str)) -> bool
+    (let ((n (len buf)))
+      (or (and (fx>= n 4) (or (equal (sub buf 0 4) "GET ") (equal (sub buf 0 4) "PUT ")))
+          (and (fx>= n 5) (equal (sub buf 0 5) "POST "))
+          (and (fx>= n 6) (equal (sub buf 0 6) "PATCH "))
+          (and (fx>= n 7) (equal (sub buf 0 7) "DELETE "))
+          (and (fx>= n 8) (equal (sub buf 0 8) "OPTIONS ")))))
+
+  ;; Peeks up to 8 bytes within deadline-ns on an overloaded socket; defaults to bodyless ("HEAD") unless
+  ;; a complete non-HEAD method token ("GET ", "POST ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ") is confirmed.
+  (def- peek-overload-method-loop! ((fd i64) (buf str) (deadline-ns i64)) -> str !io
+    (let ((n (len buf)))
+      (cond
+        ((confirmed-non-head-method-p buf) "GET")
+        ((or (fx>= n 8) (buf-is-head-p buf)) "HEAD")
+        (t
+         (let ((rem (remaining-ms deadline-ns)))
+           (if (fx<= rem 0)
+             "HEAD"
+             (let ((c (net/acr-tcp-read-opt fd (fx- 8 n) rem)))
+               (if (or (null c) (fx= (len c) 0))
+                 "HEAD"
+                 (peek-overload-method-loop! fd (cat buf c) deadline-ns)))))))))
+
   ;; Serves persistent HTTP/1.1 requests on fd until EOF, timeout, protocol error, or close.
   (def- (conn-loop !e) ((fd i64) (buf str) (req-n i64)
                         (handler (fn (map) map !e)) (cfg Http1Cfg)) -> bool (!io !e !try)
@@ -798,14 +953,22 @@
                   (t (cons 'ok c)))))))
       (if (not (eq (car init-buf) 'ok))
         t
-        (let* ((deadline-ns (fx+ (net/acr-monotonic-ns) (fx* (http1cfg-read-timeout-ms cfg) 1000000)))
-               (hr (read-head-loop! fd (cdr init-buf) 0 cfg deadline-ns)))
+        (let* ((raw0 (cdr init-buf))
+               (deadline-ns (fx+ (net/acr-monotonic-ns) (fx* (http1cfg-read-timeout-ms cfg) 1000000)))
+               (hr (read-head-loop! fd raw0 0 cfg deadline-ns)))
           (cond
             ((eq (car hr) 'eof) t)
-            ((eq (car hr) 'timeout) (send-error-close! fd 408 (http1cfg-write-timeout-ms cfg)) t)
-            ((eq (car hr) 'err) (send-error-close! fd (car (cdr hr)) (http1cfg-write-timeout-ms cfg)) t)
+            ((eq (car hr) 'timeout)
+             (send-error-close! fd (if (buf-is-head-p (cdr (cdr hr))) "HEAD" "GET")
+                                408 (http1cfg-write-timeout-ms cfg))
+             t)
+            ((eq (car hr) 'err)
+             (send-error-close! fd (if (buf-is-head-p (cdr (cdr hr))) "HEAD" "GET")
+                                (car (cdr hr)) (http1cfg-write-timeout-ms cfg))
+             t)
             (t
              (let* ((head (car (cdr hr)))
+                    (method (get head ':method))
                     (full-buf (cdr (cdr hr)))
                     (bstart (get head ':body-start))
                     (rest0 (sub full-buf bstart (len full-buf))))
@@ -814,12 +977,11 @@
                  (let ((br (read-body! fd head rest0 cfg deadline-ns)))
                    (cond
                      ((eq (car br) 'eof) t)
-                     ((eq (car br) 'timeout) (send-error-close! fd 408 (http1cfg-write-timeout-ms cfg)) t)
-                     ((eq (car br) 'err) (send-error-close! fd (cdr br) (http1cfg-write-timeout-ms cfg)) t)
+                     ((eq (car br) 'timeout) (send-error-close! fd method 408 (http1cfg-write-timeout-ms cfg)) t)
+                     ((eq (car br) 'err) (send-error-close! fd method (cdr br) (http1cfg-write-timeout-ms cfg)) t)
                      (t
                       (let* ((body (car (cdr br)))
                              (leftover (cdr (cdr br)))
-                             (method (get head ':method))
                              (ver (get head ':version))
                              (rhdrs (get head ':headers))
                              (req (map ':method method
@@ -850,54 +1012,121 @@
     (send mgr (list 'closed (self)))
     'done)
 
-  ;; Kills remaining connection actors and closes their sockets during forced shutdown drain expiry.
-  (def- kill-remaining-conns! ((conns (map pid i64)) (ks (list pid))) -> bool (!io !actors)
-    (if (null ks)
-      t
-      (let* ((cpid (car ks))
-             (cfd (get conns cpid)))
-        (sup/exit-actor cpid 'kill)
-        (if (fx>= cfd 0) (net/acr-tcp-close cfd) nil)
-        (kill-remaining-conns! conns (cdr ks)))))
-
-  ;; Drains queued 'accept sockets (and waits briefly for 'acc-stopped) so no late accepted fd is orphaned.
-  (def- drain-late-accepts! ((acc-done bool) (deadline-ns i64)) -> bool (!io !actors)
-    (let* ((wait-ms (if acc-done 0 (remaining-ms deadline-ns)))
-           (got (if (and (not acc-done) (fx<= wait-ms 0)) nil (recv-timeout wait-ms))))
+  ;; Drains already-queued 'closed/'down/'accept/'acc-stopped/'stop messages before forced kill on drain-expired.
+  (def- drain-pending-closed! ((conns (map pid i64)) (acc-done bool) (waiters (list pid)))
+    -> (list any) (!io !actors)
+    (let ((got (recv-timeout 0)))
       (if (null got)
-        t
+        (list conns acc-done waiters)
         (let* ((msg (cdr got))
                (tag (if (pairp msg) (car msg) nil)))
           (cond
+            ((eq tag 'closed)
+             (let ((cpid (nth 1 msg)))
+               (drain-pending-closed! (if (has conns cpid) (del conns cpid) conns) acc-done waiters)))
+            ((eq tag 'down)
+             (let ((cpid (nth 1 msg)))
+               (if (has conns cpid)
+                 (let ((cfd (get conns cpid)))
+                   (if (and (not (eq (nth 2 msg) 'normal)) (fx>= cfd 0))
+                     (net/acr-tcp-close cfd)
+                     nil)
+                   (drain-pending-closed! (del conns cpid) acc-done waiters))
+                 (drain-pending-closed! conns acc-done waiters))))
             ((eq tag 'accept)
              (net/acr-tcp-close (nth 1 msg))
-             (drain-late-accepts! acc-done deadline-ns))
+             (drain-pending-closed! conns acc-done waiters))
             ((eq tag 'acc-stopped)
-             (drain-late-accepts! t deadline-ns))
-            (t (drain-late-accepts! acc-done deadline-ns)))))))
+             (drain-pending-closed! conns t waiters))
+            ((eq tag 'stop)
+             (drain-pending-closed! conns acc-done (cons (nth 1 msg) waiters)))
+            (t (drain-pending-closed! conns acc-done waiters)))))))
 
-  ;; Waits briefly for 'down from killed connection actors while closing any late 'accept sockets.
-  (def- await-downs-and-drain! ((conns (map pid i64)) (acc-done bool) (deadline-ns i64)) -> bool (!io !actors)
+  ;; Sends untrappable 'kill to remaining connection actors; sockets are closed solely on abnormal 'down.
+  (def- kill-remaining-conns! ((ks (list pid))) -> bool !actors
+    (if (null ks)
+      t
+      (progn
+        (sup/exit-actor (car ks) 'kill)
+        (kill-remaining-conns! (cdr ks)))))
+
+  ;; Blocks until 'acc-stopped has been received (closing any late 'accept sockets and tracking late 'closed/'down),
+  ;; then drains any remaining queued messages so no late accepted fd can ever be orphaned after manager exit.
+  (def- await-acc-stopped! ((conns (map pid i64)) (acc-done bool) (waiters (list pid)))
+    -> (pair (map pid i64) (list pid)) (!io !actors)
+    (let ((got (if acc-done (recv-timeout 0) (cons 'ok (recv)))))
+      (if (null got)
+        (cons conns waiters)
+        (let* ((msg (cdr got))
+               (tag (if (pairp msg) (car msg) nil)))
+          (cond
+            ((eq tag 'acc-stopped) (await-acc-stopped! conns t waiters))
+            ((eq tag 'accept)
+             (net/acr-tcp-close (nth 1 msg))
+             (await-acc-stopped! conns acc-done waiters))
+            ((eq tag 'stop)
+             (await-acc-stopped! conns acc-done (cons (nth 1 msg) waiters)))
+            ((eq tag 'closed)
+             (let ((cpid (nth 1 msg)))
+               (await-acc-stopped! (if (has conns cpid) (del conns cpid) conns) acc-done waiters)))
+            ((eq tag 'down)
+             (let ((cpid (nth 1 msg)))
+               (if (has conns cpid)
+                 (let ((cfd (get conns cpid)))
+                   (if (and (not (eq (nth 2 msg) 'normal)) (fx>= cfd 0))
+                     (net/acr-tcp-close cfd)
+                     nil)
+                   (await-acc-stopped! (del conns cpid) acc-done waiters))
+                 (await-acc-stopped! conns acc-done waiters))))
+            (t (await-acc-stopped! conns acc-done waiters)))))))
+
+  ;; Closes every remaining client TCP handle in conns when the forced-shutdown grace period expires.
+  (def- close-remaining-conns! ((conns (map pid i64)) (ks (list pid))) -> bool !io
+    (if (null ks)
+      t
+      (let ((cfd (get conns (car ks))))
+        (if (fx>= cfd 0) (net/acr-tcp-close cfd) nil)
+        (close-remaining-conns! conns (cdr ks)))))
+
+  ;; Waits briefly for 'down/'closed from killed connection actors, always awaiting 'acc-stopped before
+  ;; explicitly closing any remaining handles and returning the collected stop waiters.
+  (def- await-downs-and-drain! ((conns (map pid i64)) (acc-done bool) (waiters (list pid)) (deadline-ns i64))
+    -> (list pid) (!io !actors)
     (if (and (fx= (len conns) 0) acc-done)
-      (drain-late-accepts! t deadline-ns)
+      (cdr (await-acc-stopped! conns t waiters))
       (let ((rem (remaining-ms deadline-ns)))
         (if (fx<= rem 0)
-          (drain-late-accepts! t deadline-ns)
+          (let ((fin (await-acc-stopped! conns acc-done waiters)))
+            (close-remaining-conns! (car fin) (map-keys (car fin)))
+            (cdr fin))
           (let ((got (recv-timeout rem)))
             (if (null got)
-              t
+              (let ((fin (await-acc-stopped! conns acc-done waiters)))
+                (close-remaining-conns! (car fin) (map-keys (car fin)))
+                (cdr fin))
               (let* ((msg (cdr got))
                      (tag (if (pairp msg) (car msg) nil)))
                 (cond
+                  ((eq tag 'closed)
+                   (let ((cpid (nth 1 msg)))
+                     (await-downs-and-drain! (if (has conns cpid) (del conns cpid) conns) acc-done waiters deadline-ns)))
                   ((eq tag 'down)
                    (let ((cpid (nth 1 msg)))
-                     (await-downs-and-drain! (if (has conns cpid) (del conns cpid) conns) acc-done deadline-ns)))
+                     (if (has conns cpid)
+                       (let ((cfd (get conns cpid)))
+                         (if (and (not (eq (nth 2 msg) 'normal)) (fx>= cfd 0))
+                           (net/acr-tcp-close cfd)
+                           nil)
+                         (await-downs-and-drain! (del conns cpid) acc-done waiters deadline-ns))
+                       (await-downs-and-drain! conns acc-done waiters deadline-ns))))
                   ((eq tag 'accept)
                    (net/acr-tcp-close (nth 1 msg))
-                   (await-downs-and-drain! conns acc-done deadline-ns))
+                   (await-downs-and-drain! conns acc-done waiters deadline-ns))
                   ((eq tag 'acc-stopped)
-                   (await-downs-and-drain! conns t deadline-ns))
-                  (t (await-downs-and-drain! conns acc-done deadline-ns))))))))))
+                   (await-downs-and-drain! conns t waiters deadline-ns))
+                  ((eq tag 'stop)
+                   (await-downs-and-drain! conns acc-done (cons (nth 1 msg) waiters) deadline-ns))
+                  (t (await-downs-and-drain! conns acc-done waiters deadline-ns))))))))))
 
   ;; Notifies every pending http1-stop caller that the server manager has stopped.
   (def- notify-stop-waiters! ((ws (list pid))) -> bool !actors
@@ -935,7 +1164,9 @@
               (if (fx< rej-active 16)
                 (let ((me (self)))
                   (spawn (lambda ()
-                           (xa-try (lambda () (send-error-close! cfd 503 500)))
+                           (xa-try (lambda ()
+                                     (let ((m (peek-overload-method-loop! cfd "" (fx+ (net/acr-monotonic-ns) 50000000))))
+                                       (send-error-close! cfd m 503 500))))
                            (net/acr-tcp-close cfd)
                            (send me (list 'rej-done))
                            'rej)
@@ -960,34 +1191,40 @@
                     (conns2 (del conns cpid))
                     (act2 (fx- active 1)))
                (if (and stopping (fx<= act2 0))
-                 (progn
-                   (drain-late-accepts! acc-done (fx+ (net/acr-monotonic-ns) 200000000))
-                   (notify-stop-waiters! waiters)
+                 (let ((fin (await-acc-stopped! conns2 acc-done waiters)))
+                   (notify-stop-waiters! (cdr fin))
                    'stopped)
                  (mgr-loop handler cfg conns2 act2 rej-active stopping acc-done waiters drain-dl))))))
         ((eq tag 'stop)
          (let ((ws2 (cons (nth 1 msg) waiters)))
            (cond
              ((fx<= active 0)
-              (drain-late-accepts! acc-done (fx+ (net/acr-monotonic-ns) 200000000))
-              (notify-stop-waiters! ws2)
-              'stopped)
+              (let ((fin (await-acc-stopped! conns acc-done ws2)))
+                (notify-stop-waiters! (cdr fin))
+                'stopped))
              (stopping
               (mgr-loop handler cfg conns active rej-active t acc-done ws2 drain-dl))
              (t
               (mgr-loop handler cfg conns active rej-active t acc-done ws2 (fx+ (net/acr-monotonic-ns) 2000000000))))))
         ((eq tag 'drain-expired)
-         (kill-remaining-conns! conns (map-keys conns))
-         (await-downs-and-drain! conns acc-done (fx+ (net/acr-monotonic-ns) 250000000))
-         (notify-stop-waiters! waiters)
-         'stopped)
+         (let* ((dp (drain-pending-closed! conns acc-done waiters))
+                (conns2 (nth 0 dp))
+                (acc2 (nth 1 dp))
+                (ws2 (nth 2 dp)))
+           (kill-remaining-conns! (map-keys conns2))
+           (notify-stop-waiters!
+             (await-downs-and-drain! conns2 acc2 ws2 (fx+ (net/acr-monotonic-ns) 250000000)))
+           'stopped))
         (t (mgr-loop handler cfg conns active rej-active stopping acc-done waiters drain-dl)))))
 
-  ;; Acceptor actor polling lfd and forwarding accepted sockets to mgr until stopped.
+  ;; Acceptor actor polling lfd and forwarding accepted sockets to mgr; sole owner of closing lfd on 'stop.
   (def- accept-loop! ((lfd i64) (mgr pid)) -> sym (!io !actors)
     (let ((stop-p (recv-match ((list 'stop) t) ((:after 0) nil))))
       (if stop-p
-        (progn (send mgr (list 'acc-stopped)) 'stopped)
+        (progn
+          (net/acr-tcp-close lfd)
+          (send mgr (list 'acc-stopped))
+          'stopped)
         (let ((cfd (net/acr-tcp-accept-opt lfd 100)))
           (if (not (null cfd))
             (send mgr (list 'accept cfd))
@@ -1034,13 +1271,12 @@
       (error "http1-port: nil server handle")
       (http1server-port srv)))
 
-  ;; Gracefully stops the server, closing the listener and draining active connections.
+  ;; Gracefully stops the server, signaling accept-loop! to close lfd once and draining active connections.
   (def http1-stop ((srv (? Http1Server))) -> bool (!io !actors)
     (if (null srv)
       nil
       (let ((me (self)))
         (send (http1server-acc srv) (list 'stop))
-        (net/acr-tcp-close (http1server-lfd srv))
         (send (http1server-mgr srv) (list 'stop me))
         (recv-match
           ((list 'http1-stopped) t)

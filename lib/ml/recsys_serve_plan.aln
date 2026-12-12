@@ -6,7 +6,7 @@
 
 (module ml.recsys_serve_plan
   (import str :as strx)
-  (import ml.bin_codec :as bc)
+  (import ml.recsys_serve_codec :as rscod)
   (import ml.recsys_dlrm_cfg :as rec)
   (export plan-emit plan-concat2-reduce index-param-refs compile-dlrm-plan-spec-impl pref f32-hex-token
           plan-linear-epi plan-mlp-epi-loop quant-dense-names compile-dlrm-engine-plan-spec-impl col-slice-line
@@ -216,7 +216,7 @@
 
   ;; Formats an f64 epsilon as the exact f32 hex scalar token the daemon plan parser expects.
   (def f32-hex-token ((v f64)) -> str
-    (let ((bits (bc/f32-to-bits v)))
+    (let ((bits (rscod/f32-to-bits-fast v)))
       (cat "0x" (hex8-loop bits 7 ""))))
 
   ;; Renders the low 32 bits of v as 8 lowercase hex digits, most significant nibble first.
