@@ -663,9 +663,11 @@
           (t (strbuf-new 0))))))
 
   ;; Fast run-coalescing Snappy block inflator with exact fallback to `snappy/decompress-range`.
+  ;; Rejects impossible >32x expansion or >64 MiB string-limit claims before allocating strbuf.
   (def- snappy-inflate-fast ((s str) (q i64) (e i64) (raw i64)) -> (? (pair str i64))
     (bind ((p i64) (n i64)) (rd-uvar32 s q e 0 0)
-      (if (or (fx< p 0) (not (fx= n raw)) (fx<= n 0) (fx>= p e))
+      (if (or (fx< p 0) (not (fx= n raw)) (fx<= n 0) (fx>= p e)
+              (fx> n 67108832) (fx> n (fx* 32 (fx- e p))))
         (match (snappy/decompress-range s q e raw)
           ((r/Ok out) (if (fx= (len out) raw) (cons out 0) nil))
           ((r/Err _) nil))
