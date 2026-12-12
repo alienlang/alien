@@ -1,0 +1,140 @@
+;; regress: modes=o1,o2,gc64k,eval
+;;; Regression test for Round R1 general-purpose AIR-L & x86-64 MIR passes:
+;;; - R1-A: signed-width sar3/shl3/cmp cancellation & loadx/storex disp folding
+;;; - R1-B/E: cold-only & LCA-dominator branch sinking (preserving fused movslq)
+;;; - R1-C: const-ult & different-fallback (x <u len && x+d <u len) BCE merge
+;;; - R1-D: derived block-param elimination & coupled loop-header fixnum unboxing
+;;; - R1-F: exact ult-guarded (sar (add (shl x 3) 8*K) 3) -> (add x K) on 2^60-1
+;;; - R1-G/H: multi-use untagged-mirror rewrite & speculative 2-load window fusion
+;;; - x86-64 MIR: dead movslq before i32-vec store (op 188) & zero-reg test fold
+
+;; 1. Packed 4-word node walk covering dedup-phi, unbox-lh, ult-add, bce-win C2,
+;;    sar3-deep (sub 32768 + and 268435455), and dead movslq before i32-vec store.
+(def walk-cover ((m !i32-vec) (c i64) (i i64) (k i64)) -> !i32-vec
+  (if (fx= k i) m
+    (let* ((rc (i32-vec-ref m k))
+           (rr (fxand rc 32767))
+           (up (i32-vec-ref m (fx+ k 2)))
+           (dn (i32-vec-ref m (fx+ k 3)))
+           ((m !i32-vec) (put (put m (fx+ dn 2) up) (fx+ up 3) dn)))
+      (if (fx< rc 0)
+        (walk-cover m c i rr)
+        (let* ((cc (fxshr rc 15))
+               (hw (i32-vec-ref m cc))
+               ((m !i32-vec) (put m cc (fxand (fx- hw 32768) 268435455))))
+          (walk-cover m c i rr))))))
+
+;; 2. Mirror walk starting at k+1..k+3 (tests s3a-m shifted offset + bce-win C2 on k+1/k+3 + ult-add).
+(def walk-uncover ((m !i32-vec) (c i64) (i i64) (k i64)) -> !i32-vec
+  (if (fx= k i) m
+    (let* ((lc (i32-vec-ref m (fx+ k 1)))
+           (ll (fxand lc 32767))
+           (up (i32-vec-ref m (fx+ k 2)))
+           (dn (i32-vec-ref m (fx+ k 3)))
+           ((m !i32-vec) (put (put m (fx+ dn 2) (fxand k 268435455)) (fx+ up 3) (fxand k 268435455))))
+      (if (fx< lc 0)
+        (walk-uncover m c i ll)
+        (let* ((cc (fxshr lc 15))
+               (hw (i32-vec-ref m cc))
+               ((m !i32-vec) (put m cc (fxand (fx+ hw 32768) 268435455))))
+          (walk-uncover m c i ll))))))
+
+;; 3. Coupled loop-header fixnum param group (i passes into best slot).
+(def find-min-col ((m &i32-vec) (i i64) (best i64) (sz15 i64)) -> i64
+  (if (fx= i 4) best
+    (let* ((hw (i32-vec-ref m i))
+           (rr (fxand hw 32767)))
+      (if (fx< hw sz15)
+        (if (fx< hw 65536) i (find-min-col m rr i (fxand hw 268402688)))
+        (find-min-col m rr best sz15)))))
+
+;; 4. Speculative 2-load window + multi-use untag-use + zero-test back-edge loop.
+(def scan-pairs ((m !i32-vec) (e i64) (end i64) (k i64) (fl i64) (acc i64)) -> i64
+  (if (fx= k 0)
+    (if (fx>= e end) acc
+      (let* ((c (i32-vec-ref m e))
+             (l0 (i32-vec-ref m c))
+             (l1 (i32-vec-ref m (fx+ c 1)))
+             (other (fx- (fx+ l0 l1) fl))
+             (o-mask (fxand other 268435455))
+             (o-flip (fxxor other 1))
+             (o-even (fxshl (fxand other -2) 1))
+             (v (i32-vec-ref m o-mask)))
+        (if (fx= v 1)
+          (scan-pairs m (fx+ e 1) end 0 fl (fx+ acc (fx+ o-mask (fx+ o-flip o-even))))
+          (scan-pairs (put m o-mask 1) (fx+ e 1) end 0 fl (fx+ acc (fx+ o-mask o-flip))))))
+    (scan-pairs m e end (fx- k 1) fl (fx+ acc k))))
+
+;; 5. Boundary probe for R1-F ult-add at extreme 61-bit fixnums (2^60-1, 2^60-2, -1, -2).
+(def probe-add1 ((m i32-vec) (x i64)) -> i64
+  (i32-vec-ref m (fx+ x 1)))
+
+(def probe-add1-safe ((m i32-vec) (x i64)) -> int !try
+  (let ((r (xa-try (lambda () (probe-add1 m x)))))
+    (if (eq (at r 0) 'ok) (at r 1) -999)))
+
+;; 6. Boundary probe for R1-H load2-win on boundary c = len-1, negative c = -2, c = -1, and len = 1.
+(def probe-pair2 ((m i32-vec) (c i64)) -> i64
+  (let* ((a (i32-vec-ref m c))
+         (b (i32-vec-ref m (fx+ c 1))))
+    (fx+ (fx* a 100) b)))
+
+(def probe-pair2-safe ((m i32-vec) (c i64)) -> int !try
+  (let ((r (xa-try (lambda () (probe-pair2 m c)))))
+    (if (eq (at r 0) 'ok) (at r 1) -777)))
+
+(def build-torus () -> !i32-vec
+  (let* (((m !i32-vec) (i32-vec-make 24 0))
+         ((m !i32-vec) (put (put (put (put m 4 (fxor 65536 8)) 5 8) 6 12) 7 12))
+         ((m !i32-vec) (put (put (put (put m 8 (fxor 32768 4)) 9 4) 10 16) 11 16))
+         ((m !i32-vec) (put (put (put (put m 12 (fxor 131072 16)) 13 (fxor 131072 16)) 14 4) 15 4))
+         ((m !i32-vec) (put (put (put (put m 16 (fx- (fxor 262144 12) 2147483648)) 17 (fx- (fxor 262144 12) 2147483648)) 18 8) 19 8)))
+    m))
+
+(def build-pairs () -> !i32-vec
+  (let* (((m !i32-vec) (i32-vec-make 16 0))
+         ((m !i32-vec) (put (put m 0 2) 1 4))
+         ((m !i32-vec) (put (put m 2 3) 3 6))
+         ((m !i32-vec) (put (put m 4 5) 5 7))
+         ((m !i32-vec) (put (put m 7 0) 10 1)))
+    m))
+
+;; 7. 8-param rotating loop (7 fixnums + 1 list) verifying unbox-lh closure fixpoint fails closed cleanly.
+(def rot8-loop ((m i32-vec) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (xs (list int))) -> i64
+  (if (fx<= n 0)
+    (fx+ (fx+ a b) (fx+ (fx+ c d) (fx+ (fx+ e f) (fx+ g (len xs)))))
+    (let ((v (i32-vec-ref m (fxand a 1))))
+      (rot8-loop m (fx- n 1) b c d e f g (fx+ v 1) (cons a xs)))))
+
+;; 8. Depth-4 guarded-add + 3-XOR chain (verifies emit3 matches plan3 depth) & negative i32->i64 store parity.
+(def depth4-xor-idx ((m i32-vec) (i i64)) -> i64
+  (let* ((v0 (i32-vec-ref m i))
+         (x1 (fxxor (fxxor (fxxor (fx+ i 1) 1) 2) 4)))
+    (fx+ v0 x1)))
+
+(def neg-i32-to-i64 ((src i32-vec) (dst !i64-vec) (i i64)) -> i64
+  (let* ((v (i32-vec-ref src i))
+         ((d1 !i64-vec) (put dst i v)))
+    (i64-vec-ref d1 i)))
+
+(def main () !try
+  (let* (((t0 !i32-vec) (build-torus))
+         (minc (find-min-col t0 8 4 65536))
+         ((t1 !i32-vec) (walk-cover t0 4 12 16))
+         (after-cov (fx+ (i32-vec-ref t1 4) (fx+ (i32-vec-ref t1 10) (i32-vec-ref t1 11))))
+         ((t2 !i32-vec) (walk-uncover t1 4 12 16))
+         (after-unc (fx+ (i32-vec-ref t2 4) (fx+ (i32-vec-ref t2 10) (i32-vec-ref t2 11))))
+         ((p0 !i32-vec) (build-pairs))
+         (s1 (scan-pairs p0 0 2 0 2 0))
+         ((p1 !i32-vec) (build-pairs))
+         (s2 (scan-pairs p1 0 2 3 2 0))
+         (small (put (put (put (i32-vec-make 3 0) 0 11) 1 22) 2 33))
+         (r-add1 (list (probe-add1-safe small 0) (probe-add1-safe small -2) (probe-add1-safe small 2)
+                       (probe-add1-safe small 1152921504606846975) (probe-add1-safe small 1152921504606846974)))
+         (r-pair2 (list (probe-pair2-safe small 0) (probe-pair2-safe small 1) (probe-pair2-safe small 2)
+                        (probe-pair2-safe small -2) (probe-pair2-safe small -1)))
+         (r-rot8 (rot8-loop small 10 0 1 2 3 4 5 6 nil))
+         (r-d4 (depth4-xor-idx small 1))
+         (negv (put (i32-vec-make 2 0) 0 -1))
+         (r-neg64 (neg-i32-to-i64 negv (i64-vec-make 2 0) 0)))
+    (list minc after-cov after-unc s1 s2 r-add1 r-pair2 r-rot8 r-d4 r-neg64)))
