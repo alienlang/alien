@@ -1,10 +1,10 @@
 {
   "schema": "alien_games_benchmarks_v1",
-  "timestamp_utc": "2026-12-11T21:44:37.916Z",
+  "timestamp_utc": "2026-12-12T04:00:19.875Z",
   "comparators_skipped": {
-    "c11_wasm32": "[SKIP] wasm-ld not installed on host",
-    "rust_wasm32": "[SKIP] rust wasm32-unknown-unknown std target not installed on host",
-    "real_browser_raf": "[SKIP] playwright-core / Chromium not installed on host"
+    "c11_wasm32": "[SKIP] c11_wasm32 comparator not run by this harness",
+    "rust_wasm32": "[SKIP] rust_wasm32 comparator not run by this harness",
+    "real_browser_raf": "[SKIP] browser requestAnimationFrame harness not run by this script"
   },
   "g1_swarm_5k_kernel": {
     "entities_per_tick": {
@@ -17,50 +17,55 @@
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 8.069,
-        "us_per_tick": 26.9,
-        "min_ms": 8.028,
-        "max_ms": 9.635,
-        "checksum": 6801931.0691
+        "median_ms": 8.928,
+        "us_per_tick": 29.76,
+        "min_ms": 8.287,
+        "max_ms": 11.291,
+        "checksum": 6801931.0691,
+        "checksum_raw": 6801931.069121755
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 11.172,
-        "us_per_tick": 37.24,
-        "min_ms": 10.974,
-        "max_ms": 12.894,
-        "checksum": 6801931.0691
+        "median_ms": 11.506,
+        "us_per_tick": 38.35,
+        "min_ms": 11.23,
+        "max_ms": 13.819,
+        "checksum": 6801931.0691,
+        "checksum_raw": 6801931.069121756
       },
-      "speedup_alien_vs_js": 1.38
+      "speedup_alien_vs_js": 1.29
     },
     "bun_jsc": {
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 8.685,
-        "us_per_tick": 28.95,
-        "min_ms": 8.498,
-        "max_ms": 12.771,
-        "checksum": 6801931.0691
+        "median_ms": 8.753,
+        "us_per_tick": 29.18,
+        "min_ms": 8.536,
+        "max_ms": 14.097,
+        "checksum": 6801931.0691,
+        "checksum_raw": 6801931.069121755
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 11.24,
-        "us_per_tick": 37.47,
-        "min_ms": 10.699,
-        "max_ms": 12.654,
-        "checksum": 6801931.0691
+        "median_ms": 11.301,
+        "us_per_tick": 37.67,
+        "min_ms": 10.706,
+        "max_ms": 12.702,
+        "checksum": 6801931.0691,
+        "checksum_raw": 6801931.069121756
       },
       "speedup_alien_vs_js": 1.29
     },
     "go_wasm_gc_divider": {
       "ticks": 300,
       "runs": 7,
-      "median_ms": 13.57,
-      "us_per_tick": 45.23,
-      "checksum": 6801931.0691
+      "median_ms": 13.81,
+      "us_per_tick": 46.03,
+      "checksum": 6801931.0691,
+      "checksum_raw": 6801931.069121718
     }
   },
   "g2a_collide_200": {
@@ -69,89 +74,94 @@
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 10.162,
-        "us_per_tick": 33.87,
-        "min_ms": 10.139,
-        "max_ms": 10.826,
-        "checksum": 335502.0419
+        "median_ms": 10.61,
+        "us_per_tick": 35.37,
+        "min_ms": 10.377,
+        "max_ms": 15.917,
+        "checksum": 335502.0419,
+        "checksum_raw": 335502.04191720847
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 13.68,
-        "us_per_tick": 45.6,
-        "min_ms": 11.82,
-        "max_ms": 28.798,
-        "checksum": 335502.0419
+        "median_ms": 14.184,
+        "us_per_tick": 47.28,
+        "min_ms": 13.934,
+        "max_ms": 29.76,
+        "checksum": 335502.0419,
+        "checksum_raw": 335502.04191720847
       },
-      "speedup_alien_vs_js": 1.35
+      "speedup_alien_vs_js": 1.34
     },
     "bun_jsc": {
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 10.223,
-        "us_per_tick": 34.08,
-        "min_ms": 10.182,
-        "max_ms": 13.007,
-        "checksum": 335502.0419
+        "median_ms": 10.356,
+        "us_per_tick": 34.52,
+        "min_ms": 10.339,
+        "max_ms": 13.381,
+        "checksum": 335502.0419,
+        "checksum_raw": 335502.04191720847
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 10.845,
-        "us_per_tick": 36.15,
-        "min_ms": 10.629,
-        "max_ms": 15.287,
-        "checksum": 335502.0419
+        "median_ms": 11.291,
+        "us_per_tick": 37.64,
+        "min_ms": 10.989,
+        "max_ms": 15.682,
+        "checksum": 335502.0419,
+        "checksum_raw": 335502.04191720847
       },
-      "speedup_alien_vs_js": 1.06
+      "speedup_alien_vs_js": 1.09
     },
     "go_wasm_gc_divider": {
       "ticks": 300,
       "runs": 7,
-      "median_ms": 17.591,
-      "us_per_tick": 58.64,
-      "checksum": 335502.0419
+      "median_ms": 18.141,
+      "us_per_tick": 60.47,
+      "checksum": 335502.0419,
+      "checksum_raw": 335502.04191720847
     },
-    "compiler_ceiling_note": "4/4 = 100% #1 across Node V8 & Bun JSC vs JS Float64Array and Go Wasm via Wasm32 SIMD128 f64x2 distance pre-loop, 2-param PTW + ro-fns PWF, and polymorphic lpres/return-range/Cousot-threshold IPA (Node V8 10.16 ms 1.35x JS; Bun JSC 10.22 ms 1.06x JS)."
+    "compiler_ceiling_note": "4/4 #1 vs measured JS Float64Array & Node V8 Go Wasm (c11/rust Wasm not run by this harness): Node G2A 10.61 ms (1.34x JS); Bun G2A 10.36 ms (1.09x JS)."
   },
   "g3_payload_footprint": {
     "plasma_rift_wasm": {
-      "raw_bytes": 109898,
-      "gzip9_bytes": 41000
+      "raw_bytes": 100717,
+      "gzip9_bytes": 37914
     },
     "hyperion_3d_wasm": {
-      "raw_bytes": 118585,
-      "gzip9_bytes": 43508
+      "raw_bytes": 109375,
+      "gzip9_bytes": 40384
     },
     "aether_drift_3d_wasm": {
-      "raw_bytes": 118469,
-      "gzip9_bytes": 42485
+      "raw_bytes": 108230,
+      "gzip9_bytes": 39338
     },
     "void_sentinel_3d_wasm": {
-      "raw_bytes": 110976,
-      "gzip9_bytes": 37124
+      "raw_bytes": 101458,
+      "gzip9_bytes": 34549
     },
     "saucer_breaker_wasm": {
-      "raw_bytes": 119587,
-      "gzip9_bytes": 45638
+      "raw_bytes": 108999,
+      "gzip9_bytes": 42452
     },
     "nebula_drop_wasm": {
-      "raw_bytes": 118690,
-      "gzip9_bytes": 44419
+      "raw_bytes": 107845,
+      "gzip9_bytes": 41324
     },
     "swarm_gliese_wasm": {
-      "raw_bytes": 115136,
-      "gzip9_bytes": 44420
+      "raw_bytes": 104916,
+      "gzip9_bytes": 41145
     },
     "kepler_dash_wasm": {
-      "raw_bytes": 107609,
-      "gzip9_bytes": 41795
+      "raw_bytes": 98776,
+      "gzip9_bytes": 38777
     },
     "titan_defense_wasm": {
-      "raw_bytes": 115005,
-      "gzip9_bytes": 43804
+      "raw_bytes": 105825,
+      "gzip9_bytes": 40579
     },
     "web_host_mjs": {
       "raw_bytes": 39325,
@@ -166,37 +176,37 @@
       "gzip9_bytes": 3760
     },
     "lazy_agmp_livec_wasm": {
-      "raw_bytes": 97288,
-      "gzip9_bytes": 33773
+      "raw_bytes": 81747,
+      "gzip9_bytes": 29713
     },
     "alien_bench_kernels_wasm": {
-      "raw_bytes": 61306,
-      "gzip9_bytes": 22230
+      "raw_bytes": 64312,
+      "gzip9_bytes": 22463
     },
     "go_wasm_comparator": {
       "raw_bytes": 2024575,
       "gzip9_bytes": 597156
     },
-    "size_ratio_go_vs_alien_kernel_gz9": 26.86
+    "size_ratio_go_vs_alien_kernel_gz9": 26.58
   },
   "g4_compile_and_live_mutation": {
     "g4a_saucer_breaker_o1": {
       "opt": "-O1",
       "runs": 5,
-      "median_ms": 430.96,
-      "min_ms": 415.37,
-      "max_ms": 440.57,
-      "raw_bytes": 118996,
-      "gzip9_bytes": 45415
+      "median_ms": 592.95,
+      "min_ms": 506.94,
+      "max_ms": 641.66,
+      "raw_bytes": 108755,
+      "gzip9_bytes": 42383
     },
     "g4a_saucer_breaker_o2": {
       "opt": "-O2",
       "runs": 5,
-      "median_ms": 677.28,
-      "min_ms": 644.88,
-      "max_ms": 684.85,
-      "raw_bytes": 141715,
-      "gzip9_bytes": 53419
+      "median_ms": 1052.32,
+      "min_ms": 865.1,
+      "max_ms": 1118.13,
+      "raw_bytes": 137360,
+      "gzip9_bytes": 51614
     },
     "g4b_agmp_live_mutation": {
       "obs_window_ms": 250,
@@ -204,16 +214,16 @@
       "applied_within_250ms": 100,
       "never_applied_count": 0,
       "applied_fraction_16_67ms_all_submitted": 1,
-      "applied_fraction_16_67ms_cutoff_cohort": 1,
+      "applied_fraction_16_67ms_cutoff_cohort": null,
       "applied_fraction_25ms_all_submitted": 1,
       "applied_fraction_250ms_all_submitted": 1,
-      "p50_ms": 1.722,
-      "p95_ms": 2.237,
-      "p99_ms": 2.403,
-      "max_applied_ms": 3.067,
-      "livec_compile_p50_ms": 0.278,
-      "livec_wasm_bytes": 97288,
-      "livec_wasm_gzip9_bytes": 33773
+      "p50_ms": 1.573,
+      "p95_ms": 2.24,
+      "p99_ms": 2.532,
+      "max_applied_ms": 2.923,
+      "livec_compile_p50_ms": 0.241,
+      "livec_wasm_bytes": 81747,
+      "livec_wasm_gzip9_bytes": 29713
     }
   }
 }

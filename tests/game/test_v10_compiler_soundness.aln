@@ -11,6 +11,14 @@
         (find-hit xs ys (fx+ j 1) n xi yi)))
     n))
 
+;; Fixed-length-9 early-exit 2D distance search so IPA proves (len-is 9) and Wasm32 SIMD128 f64x2 pre-loop fires.
+(def- find-hit-9 ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64)) -> i64
+  (if (fx< j n)
+    (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi)))
+      (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j
+        (find-hit-9 xs ys (fx+ j 1) n xi yi)))
+    n))
+
 ;; Polymorphic length-preserving filler called on two distinct lengths (5 and 20).
 (def- fill-far ((v !f64-vec) (i i64) (n i64) (val f64)) -> !f64-vec
   (if (fx>= i n) v (fill-far (f64-vec-set v i val) (fx+ i 1) n val)))
@@ -39,6 +47,22 @@
 ;; Non-inlined length observer catching unsound lpres `(len-is 100)` stamping on `swap-vec-len`.
 (def- observe-len ((w &f64-vec) (k i64)) -> i64
   (if (fx<= k 0) (f64-vec-len w) (fx+ (f64-vec-len w) (observe-len w (fx- k 1)))))
+
+;; Rejected SIMD shape: computes dx*dx+dy*dy < 784.0 in b1, but branches on an independent invariant flag `force`.
+(def- find-hit-non-fcmp-br ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64) (force bool)) -> i64
+  (if (fx< j n)
+    (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi))
+           (c (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0)))
+      (if force (if c j (fx+ j 100))
+        (find-hit-non-fcmp-br xs ys (fx+ j 1) n xi yi force)))
+    n))
+
+;; Unknown-length vec vs constant return-range regression: MUST NOT fold return range to `[1, 1]`.
+(def- len-or-one ((flag bool) (v &f64-vec)) -> i64
+  (if flag 1 (f64-vec-len v)))
+
+(def- mk-dyn-vec ((k i64)) -> !f64-vec
+  (f64-vec-make (if (fx> k 0) k 5) 0.0))
 
 ;; Non-tag-5 param 0 (string) + packed-vec param 1: 2-param PTW must skip string param 0 (no `ptw_hd` offset -5).
 (def- str-mut-i32 ((s str) (v !i32-vec) (i i64) (n i64)) -> !i32-vec
@@ -80,31 +104,31 @@
          (y9 (fill-far (f64-vec-make 9 100.0) 0 9 100.0))
          ;; Lane 0 hit at idx 2
          (x-l0 (f64-vec-set x9 2 0.0)) (y-l0 (f64-vec-set y9 2 0.0))
-         (h-l0 (find-hit x-l0 y-l0 0 9 0.0 0.0))
+         (h-l0 (find-hit-9 x-l0 y-l0 0 9 0.0 0.0))
          ;; Lane 1 hit at idx 3
          (x-l1 (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 3 0.0))
          (y-l1 (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 3 0.0))
-         (h-l1 (find-hit x-l1 y-l1 0 9 0.0 0.0))
+         (h-l1 (find-hit-9 x-l1 y-l1 0 9 0.0 0.0))
          ;; Both lanes 4 and 5 hit -> must return 4
          (x-b (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 4 0.0) 5 0.0))
          (y-b (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 4 0.0) 5 0.0))
-         (h-both (find-hit x-b y-b 0 9 0.0 0.0))
+         (h-both (find-hit-9 x-b y-b 0 9 0.0 0.0))
          ;; Odd scalar tail hit at idx 8
          (x-od (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 8 0.0))
          (y-od (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 8 0.0))
-         (h-odd (find-hit x-od y-od 0 9 0.0 0.0))
+         (h-odd (find-hit-9 x-od y-od 0 9 0.0 0.0))
          ;; Exact boundary dx=28.0, dy=0.0 => d2=784.0 (NOT < 784.0) at idx 2, real hit at idx 5
          (x-eq (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 2 28.0) 5 0.0))
          (y-eq (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 2 0.0) 5 0.0))
-         (h-eq (find-hit x-eq y-eq 0 9 0.0 0.0))
+         (h-eq (find-hit-9 x-eq y-eq 0 9 0.0 0.0))
          ;; NaN in lane 0 (idx 2), valid hit in lane 1 (idx 3)
          (nan (f64/ 0.0 0.0))
          (x-nan (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 2 nan) 3 0.0))
          (y-nan (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 9 100.0) 0 9 100.0) 2 0.0) 3 0.0))
-         (h-nan (find-hit x-nan y-nan 0 9 0.0 0.0))
+         (h-nan (find-hit-9 x-nan y-nan 0 9 0.0 0.0))
          ;; Empty & non-zero start j
-         (h-empty (find-hit x-l0 y-l0 9 9 0.0 0.0))
-         (h-miss (find-hit x-l0 y-l0 3 9 0.0 0.0))
+         (h-empty (find-hit-9 x-l0 y-l0 9 9 0.0 0.0))
+         (h-miss (find-hit-9 x-l0 y-l0 3 9 0.0 0.0))
          ;; Test 2: polymorphic lpres with lengths 5 and 20
          (v5 (fill-far (f64-vec-make 5 0.0) 0 5 100.0))
          (v20 (fill-far (f64-vec-make 20 0.0) 0 20 100.0))
@@ -117,11 +141,20 @@
                 (f64-vec-set (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 20 100.0) 0 20 100.0) 1 0.0) 4 0.0) 17 0.0)
                 (f64-vec-set (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 20 100.0) 0 20 100.0) 1 0.0) 4 0.0) 17 0.0)
                 0 20 0.0 0.0 0))
-         ;; Shared-vector non-corruption check
+         ;; Shared-vector non-corruption check (distinct and same-vector aliased `(bump-shared v v ...)`!)
          (sy0 (f64-vec-set (fill-far (f64-vec-make 5 100.0) 0 5 100.0) 2 0.0))
          (sx0 (f64-vec-set (fill-far (f64-vec-make 5 100.0) 0 5 100.0) 2 0.0))
          (sr (bump-shared sx0 sy0 0 5 0.0 0.0 0))
-         (shared-ok (and (fx= (cdr sr) 1) (f64= (f64-vec-ref sy0 2) 0.0) (f64= (f64-vec-ref (car sr) 2) 888.0)))
+         (sa0 (f64-vec-set (fill-far (f64-vec-make 5 100.0) 0 5 100.0) 2 0.0))
+         (sra (bump-shared sa0 sa0 0 5 0.0 0.0 0))
+         (shared-ok (and (fx= (cdr sr) 1) (f64= (f64-vec-ref sy0 2) 0.0) (f64= (f64-vec-ref (car sr) 2) 888.0)
+                         (fx= (cdr sra) 1) (f64= (f64-vec-ref sa0 2) 0.0) (f64= (f64-vec-ref (car sra) 2) 888.0)))
+         ;; Rejected SIMD shape (non-fcmp branch cond) & unknown-length return-range check
+         (rej-t (find-hit-non-fcmp-br x9 y9 0 9 0.0 0.0 t))
+         (rej-f (find-hit-non-fcmp-br x-l0 y-l0 0 9 0.0 0.0 nil))
+         (rr1 (len-or-one t (mk-dyn-vec 20)))
+         (rr20 (len-or-one nil (mk-dyn-vec 20)))
+         (extra-ok (and (fx= rej-t 100) (fx= rej-f 9) (fx= rr1 1) (fx= rr20 20)))
          ;; Test 3b: PTW non-tag-5 param 0 (str/fix) + packed-vec param 1, and external tailcall caller isolation
          (sv3 (str-mut-i32 "abc" (i32-vec-make 4 0) 0 4))
          (fv3 (fix-mut-f64 7 (f64-vec-make 4 0.0) 0 4))
@@ -132,7 +165,7 @@
          (big-ok (fx= big-c 1575000)))
     (if (and (fx= h-l0 2) (fx= h-l1 3) (fx= h-both 4) (fx= h-odd 8)
              (fx= h-eq 5) (fx= h-nan 3) (fx= h-empty 9) (fx= h-miss 9)
-             lp-ok sw-ok (fx= cnt 3) shared-ok ptw-edge-ok big-ok)
+             lp-ok sw-ok (fx= cnt 3) shared-ok extra-ok ptw-edge-ok big-ok)
       1 0)))
 
 (def main () -> i64
