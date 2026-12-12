@@ -361,10 +361,11 @@ def xac_mc_publish_hit(opts: XacOpts, art_hit: str, bpair: Any, t0: int) -> int:
             )(xac_path_join(tmp_dir, "out.bin"))
         )
 
-# Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact.
+# Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass (reusing `pre-src` when non-nil),
+# compile, and publish Layer-3 artifact.
 # local
 # !caps: (!io !fs !net !exec !try)
-def xac_compile_staged_miss(eff_opts: XacOpts, compiler: str, self_dir: str, t0: int, mc_dir: Any, comp_fp: Any, art_key: Any, art_path: Any, eff_work_path: str, bpair: Any, direct_stage: Any) -> int:
+def xac_compile_staged_miss(eff_opts: XacOpts, compiler: str, self_dir: str, t0: int, mc_dir: Any, comp_fp: Any, art_key: Any, art_path: Any, eff_work_path: str, bpair: Any, direct_stage: Any, pre_src: Any) -> int:
     opts_mc = (
         map_put(map_put(eff_opts, "_mc-dir", mc_dir), "_mc-comp-fp", comp_fp)
         if (stringp(mc_dir) and stringp(comp_fp))
@@ -377,7 +378,7 @@ def xac_compile_staged_miss(eff_opts: XacOpts, compiler: str, self_dir: str, t0:
             sym("expanded"),
             mac_path,
             mpair,
-            xac_macro_source_input(opts_w, cons(None, compiler), eff_work_path, bpair, True),
+            xac_macro_source_input_src(opts_w, cons(None, compiler), eff_work_path, bpair, True, pre_src),
             xac_let_ok_with(
                 e((xac_cleanup_mac(mpair), xac_cleanup_source_stage(direct_stage), xac_cleanup_bundle(bpair), xac_err_opts(opts_w, "opt", e, 1, t0))[-1]),
                 (opt_pair(xac_run_egraph_opt(opts_w, self_dir, mac_path)))(),
@@ -400,7 +401,7 @@ def xac_compile_staged_miss(eff_opts: XacOpts, compiler: str, self_dir: str, t0:
                                 )(xac_do_compile_with(run_opts, compiler, self_dir, t0))
                         )((map_put(opts_w, "file", tail(mpair)) if al_truthy(mpair) else opts_w))
                 )((tail(mac) if al_eq(head(mac), sym("expanded")) else None))
-        )(xac_macro_compile_input(opts_w, cons(None, compiler), eff_work_path, bpair))
+        )(xac_macro_compile_input_src(opts_w, cons(None, compiler), eff_work_path, bpair, pre_src))
     )
     if (al_num_eq(rc, 0) and stringp(art_path) and stringp(art_key) and stringp(mc_dir)):
         out_p = al_or(eff_opts.get("out-obj"), lambda: eff_opts.get("bin"))
@@ -428,7 +429,7 @@ def xac_do_compile_bundled(eff_opts: XacOpts, file_p: str, compiler: str, self_d
             else cons(sym("off"), None)
         )
         art_elig = ((xac_mc_art_eligible_p(eff_opts) if stringp(comp_fp) else None) if stringp(self_fp) else None)
-        bres = xac_prepare_bundle_src_ex(
+        bres = xac_prepare_bundle_src_opt(
             eff_opts,
             file_p,
             lib_ok,
@@ -436,7 +437,8 @@ def xac_do_compile_bundled(eff_opts: XacOpts, file_p: str, compiler: str, self_d
             cons(None, compiler),
             pre_mc,
             comp_rec,
-            al_bool((not al_truthy(art_elig)))
+            al_bool((not al_truthy(art_elig))),
+            True
         )
         if al_eq(head(bres), sym("err")):
             return xac_err_opts(eff_opts, "compile", tail(bres), 1, t0)
@@ -481,12 +483,14 @@ def xac_do_compile_bundled(eff_opts: XacOpts, file_p: str, compiler: str, self_d
                     )
                     direct_stage = (st_pair if al_truthy(is_dir) else None)
                     eff_work_path = (tail(st_pair) if al_truthy(st_pair) else head(tail(bres)))
-                    return xac_compile_staged_miss(eff_opts, compiler, self_dir, t0, mc_dir, comp_fp, art_key, art_path, eff_work_path, bpair, direct_stage)
+                    return xac_compile_staged_miss(eff_opts, compiler, self_dir, t0, mc_dir, comp_fp, art_key, art_path, eff_work_path, bpair, direct_stage, (raw_src if al_truthy(is_dir) else work_src))
+        elif al_eq(head(bres), sym("direct-fast")):
+            return xac_compile_staged_miss(eff_opts, compiler, self_dir, t0, mc_dir, comp_fp, None, None, head(tail(bres)), None, None, tail(tail(bres)))
         else:
             is_b = al_eq(head(bres), sym("bundled"))
             bpair = (tail(bres) if al_truthy(is_b) else None)
             work_path = (tail(bpair) if al_truthy(is_b) else tail(bres))
-            return xac_compile_staged_miss(eff_opts, compiler, self_dir, t0, mc_dir, comp_fp, None, None, work_path, bpair, None)
+            return xac_compile_staged_miss(eff_opts, compiler, self_dir, t0, mc_dir, comp_fp, None, None, work_path, bpair, None, None)
 
 # Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 # local
