@@ -1442,12 +1442,17 @@
       (ck "fuzz-rng-cutoffs-h1-8" (fuzz-rng-cutoffs 1))
       (ck "fuzz-brownout-root23-all8" (fuzz-brownout 0 xn-pf)))))
 
+;; Build n ordered (lo . hi) intervals for O(1)-stack time-auth-k-hull stress testing.
+(def- mk-many-hull-ivs ((i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= i n) acc (mk-many-hull-ivs (fx+ i 1) n (cons (cons i (fx+ i 10000)) acc))))
+
 ;; Section 6b: Boundary hardening regressions across Roughtime, k-hull, os_rng quota bounds, and os_power_xn.
 (def- test-boundary-hardening () -> (list (pair str bool))
   (let* ((req (res/ok-val (ta/rt-build-request (fill-bytes 32 82 (strbuf-new 32)))))
          (path32 (fill-bytes 1024 80 (strbuf-new 1024)))
          (merkle-ovf (ta/rt-merkle-root req 4294967296 path32))
          (kh-inv (ta/time-auth-k-hull (list (cons 10 200) (cons 100 50)) 1))
+         (kh-big (ta/time-auth-k-hull (mk-many-hull-ivs 0 3000 nil) 10))
          (u32-oob (ta/rt-u32-le-dec "AB" 0))
          (u32-neg (ta/rt-u32-le-dec "ABCD" -1))
          (u64-oob (ta/rt-u64-le-dec "ABCDEF" 0))
@@ -1478,6 +1483,8 @@
     (list
       (ck "rt-merkle-root-depth32-indx-2p32-rejected" (res/err-p merkle-ovf))
       (ck "k-hull-inverted-interval-rejected" (res/none-p kh-inv))
+      (ck "k-hull-3000-intervals-o1-stack"
+          (match kh-big ((res/Some p) (and (fx= (car p) 9) (fx= (cdr p) 12990))) (_ nil)))
       (ck "rt-u32-u64-oob-returns-neg1" (and (fx= u32-oob -1) (fx= u32-neg -1) (fx= u64-oob -1)))
       (ck "rng-release-52bit-quota-bounds" (and rng-bad-q rng-ok-max52))
       (ck "rng-release-52bit-time-bounds" rng-bad-t)

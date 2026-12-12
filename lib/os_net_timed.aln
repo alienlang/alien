@@ -159,17 +159,21 @@
 
   ;; Mathematical floor division a / d for d > 0 (conservative lower bound for outward rounding).
   (def timed-floor-div ((a i64) (d i64)) -> i64
-    (if (fx>= a 0)
-      (fx/ a d)
-      (let* ((q (fx/ a d))
-             (r (fx- a (fx* q d))))
-        (if (fx= r 0) q (fx- q 1)))))
+    (cond
+      ((fx<= d 0) 0)
+      ((fx>= a 0) (fx/ a d))
+      (t
+       (let* ((q (fx/ a d))
+              (r (fx- a (fx* q d))))
+         (if (fx= r 0) q (fx- q 1))))))
 
-  ;; Mathematical ceiling division a / d for d > 0 (conservative upper bound for outward rounding).
+  ;; Mathematical ceiling division a / d for d > 0 (overflow-free conservative upper bound for outward rounding).
   (def timed-ceil-div ((a i64) (d i64)) -> i64
-    (if (fx>= a 0)
-      (fx/ (fx+ a (fx- d 1)) d)
-      (fx/ a d)))
+    (cond
+      ((fx<= d 0) 0)
+      ((fx= a 0) 0)
+      ((fx> a 0) (fx+ (fx/ (fx- a 1) d) 1))
+      (t (fx/ a d))))
 
   ;; Checked drift bound ceil(dt_us * ppm_hi / 1_000_000) without 61-bit overflow.
   (def- checked-drift-us ((dt-us i64) (ppm-hi i64)) -> (res/Result i64 str)

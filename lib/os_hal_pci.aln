@@ -195,9 +195,10 @@
   (def- inr ((x i64) (lo i64) (hi i64)) -> bool
     (and (fx>= x lo) (fx<= x hi)))
 
-  ;; True iff [a, a + la) and [b, b + lb) overlap.
+  ;; True iff non-negative half-open ranges [a, a + la) and [b, b + lb) overlap (61-bit overflow-safe).
   (def- ranges-overlap-p ((a i64) (la i64) (b i64) (lb i64)) -> bool
-    (and (fx> la 0) (fx> lb 0) (fx< a (fx+ b lb)) (fx< b (fx+ a la))))
+    (and (fx>= a 0) (fx>= b 0) (fx> la 0) (fx> lb 0)
+         (or (fx>= a b) (fx> la (fx- b a))) (or (fx>= b a) (fx> lb (fx- a b)))))
 
   ;; True iff [base, base + size) fits wholly inside some permitted range in rs.
   (def- in-any-range-p ((base i64) (size i64) (rs (list PciRange))) -> bool
@@ -635,10 +636,10 @@
           ((not (and (inr tsz 1 2048) (inr tbir 0 5) (inr pbir 0 5) (fx>= toff 0) (fx>= poff 0)
                      (fx= (fxand toff 7) 0) (fx= (fxand poff 7) 0)))
            (res/Err "ERR_CORRUPT"))
-          ((or (pcibar-is-io tbar) (fx= (pcibar-size tbar) 0)
+          ((or (pcibar-is-io tbar) (fx<= (pcibar-size tbar) 0) (fx> (pcibar-size tbar) (fx+ (PCI-MAX-ADDR) 1))
                (fx> tbytes (pcibar-size tbar)) (fx> toff (fx- (pcibar-size tbar) tbytes)))
            (res/Err "ERR_CORRUPT"))
-          ((or (pcibar-is-io pbar) (fx= (pcibar-size pbar) 0)
+          ((or (pcibar-is-io pbar) (fx<= (pcibar-size pbar) 0) (fx> (pcibar-size pbar) (fx+ (PCI-MAX-ADDR) 1))
                (fx> pbytes (pcibar-size pbar)) (fx> poff (fx- (pcibar-size pbar) pbytes)))
            (res/Err "ERR_CORRUPT"))
           ((and (fx= tbir pbir) (fx< toff (fx+ poff pbytes)) (fx< poff (fx+ toff tbytes)))
