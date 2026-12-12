@@ -1056,21 +1056,39 @@ private fun xaAcrRtSchedDeliveryLocalFast(): Any? {
                                 listOf(
                                     "if",
                                     listOf(
-                                        "or",
-                                        listOf("<=", "cdep1", 1L),
-                                        listOf("==", listOf("and", listOf("+", "cdep1", 1L), 255L), 0L),
+                                        "and",
                                         listOf(
                                             "!=",
-                                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
+                                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_steal_enabled")), 0L),
                                             0L
                                         ),
                                         listOf(
-                                            "<=",
-                                            listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_live_actors")), 0L),
-                                            256L
+                                            ">",
+                                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nworkers")), 0L),
+                                            1L
                                         )
                                     ),
-                                    listOf("call-void", "rt_acr_wake_sleeping_peer", "cur_w")
+                                    listOf(
+                                        "progn",
+                                        listOf("fence"),
+                                        listOf(
+                                            "if",
+                                            listOf(
+                                                "and",
+                                                listOf(
+                                                    "==",
+                                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_nappers")), 0L),
+                                                    0L
+                                                ),
+                                                listOf(
+                                                    "!=",
+                                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
+                                                    0L
+                                                )
+                                            ),
+                                            listOf("call-void", "rt_acr_signal_sleeping_peer", "cur_w")
+                                        )
+                                    )
                                 ),
                                 listOf("ret", 1L)
                             )
@@ -3065,6 +3083,7 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                 listOf("wseq_s", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 32L)),
                 listOf("smode", "i64", 1L)
             ),
+            listOf("set!", "ran", 0L),
             listOf(
                 "impl",
                 listOf("acr-no-reactor", listOf("progn")),
@@ -3473,7 +3492,6 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                                     )
                                 )
                             ),
-                            listOf("set!", "ran", 0L),
                             xaAcrRtSchedWorkerSleep()
                         )
                     )
@@ -4091,22 +4109,30 @@ private fun xaAcrRtSchedWorkerLoop(): Any? {
                         ),
                         xaAcrRtSchedWorkerSpin(),
                         xaAcrRtSchedWorkerIdle(),
-                        listOf("set!", "ran", 1L),
                         listOf(
                             "if",
-                            listOf("!=", "probing", 0L),
+                            listOf("or", listOf("==", "ran", 0L), listOf("!=", "probing", 0L)),
                             listOf(
-                                "progn",
+                                "let*",
+                                listOf(
+                                    listOf("np", "ptr", listOf("i64->ptr", listOf("sym-addr", "acr_idle_nappers"))),
+                                    listOf(
+                                        "left",
+                                        "i64",
+                                        listOf(
+                                            "if",
+                                            listOf("!=", "probing", 0L),
+                                            listOf("-", listOf("xadd", "i64", "np", 0L, -1L), 1L),
+                                            listOf("load-acq", "i64", "np", 0L)
+                                        )
+                                    )
+                                ),
                                 listOf("set!", "probing", 0L),
                                 listOf(
                                     "if",
                                     listOf(
                                         "and",
-                                        listOf(
-                                            "==",
-                                            listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_nappers")), 0L, -1L),
-                                            1L
-                                        ),
+                                        listOf("==", "left", 0L),
                                         listOf(
                                             "!=",
                                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
@@ -4118,6 +4144,7 @@ private fun xaAcrRtSchedWorkerLoop(): Any? {
                                 )
                             )
                         ),
+                        listOf("set!", "ran", 1L),
                         listOf(
                             "if",
                             listOf(
