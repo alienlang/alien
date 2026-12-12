@@ -198,6 +198,43 @@
     (require (fx= (len ps) 1) "large negative box angle broadphase missed overlapping body-aabb pair")
     t))
 
+;; Steps a world n times and returns the final state, failing immediately if any step errors.
+(def- step-n ((w p/World) (dt f64) (i i64) (n i64)) -> p/World
+  (if (fx>= i n) w (step-n (world! (p/world-step w dt)) dt (fx+ i 1) n)))
+
+;; Verifies static-A / centered-B joint pass guards coincident rod anchors (len0 == 0 after an earlier pin).
+(def- w4e-h1-pin-rod-coincident () -> bool
+  (let* ((a (p/make-body (g/Circle 0.000001) (xy 0.0 0.0) 0.0 (xy 0.0 0.0) 0.0 0.0 0.0 0.3 0.5))
+         (b (p/make-body (g/Circle 0.000001) (xy 0.3 0.4) 0.0 (xy 0.0 0.0) 0.0 1.0 1.0 0.3 0.5))
+         (pin (p/revolute-joint 0 1 (xy 0.0 0.0) (xy 0.0 0.0)))
+         (r1 (p/distance-joint 0 1 (xy 0.0 0.0) (xy 0.0 0.0) 0.5))
+         (r2 (p/distance-joint 0 1 (xy 0.0 0.0) (xy 0.0 0.0) 1.0e-200))
+         (w1 (step-n (world! (p/world-new (vec a b) (vec pin r1) (xy 0.0 0.0) (p/default-limits))) 0.01 0 100))
+         (w2 (step-n (world! (p/world-new (vec a b) (vec pin r2) (xy 0.0 -9.8) (p/default-limits))) 0.01 0 100)))
+    (require (f64< (g/norm2 (p/body-position (pvec-ref (p/world-bodies w1) 1))) 1.0) "H1: pin+rod(0.5) diverged")
+    (require (f64< (g/norm2 (p/body-position (pvec-ref (p/world-bodies w2) 1))) 1.0) "H1: pin+rod(1e-200) diverged")
+    t))
+
+;; Steps two approaching circles once and returns body A's post-step speed squared.
+(def- touch-dd ((ra f64) (rb f64) (bx f64) (by f64)) -> f64
+  (let* ((a (p/make-body (g/Circle ra) (xy 0.0 0.0) 0.0 (xy 0.0 0.0) 0.0 1.0 1.0 0.5 0.0))
+         (b (p/make-body (g/Circle rb) (xy bx by) 0.0 (xy (f64- 0.0 bx) (f64- 0.0 by)) 0.0 1.0 1.0 0.5 0.0))
+         (w (world! (p/world-step (world! (p/world-new (vec a b) (vec) (xy 0.0 0.0) (p/default-limits))) 0.001))))
+    (g/norm2 (p/body-velocity (pvec-ref (p/world-bodies w) 0)))))
+
+;; Verifies IEEE-754 boundary rounding in Disk-Disk and Box-Disk early-out guards never drops touching contacts.
+(def- w4e-m1-touch-rounding () -> bool
+  (let* ((a1 (touch-dd 0.25 0.1 0.27614645295950874 -0.21504217381221252))
+         (a2 (touch-dd 0.25 2.5 2.4904010738455242 1.166362932962575))
+         (box (p/make-body (g/Box 1.0 1.0) (xy 0.0 0.0) 0.0 (xy 0.0 0.0) 0.0 0.0 0.0 0.5 0.0))
+         (dsk (p/make-body (g/Circle 0.3) (xy 1.24 1.18) 0.0 (xy -1.0 -1.0) 0.0 1.0 1.0 0.5 0.0))
+         (wbd (world! (p/world-step (world! (p/world-new (vec box dsk) (vec) (xy 0.0 0.0) (p/default-limits))) 0.001)))
+         (vbd (p/body-velocity (pvec-ref (p/world-bodies wbd) 1))))
+    (require (f64> a1 1.0e-4) "M1: touching Disk-Disk case 1 tunneled")
+    (require (f64> a2 1.0e-4) "M1: touching Disk-Disk case 2 tunneled")
+    (require (f64> (g/Vec2-x vbd) -0.99) "M1: touching Box-Disk corner tunneled")
+    t))
+
 ;; Named entrypoints are also callable separately when replaying against the original branch.
 (def main () -> str
   (h1-face)
@@ -210,5 +247,7 @@
   (pos-sb-joint-rot-parity)
   (rod-sb-coincident-parity)
   (neg-large-angle-broadphase-ok)
+  (w4e-h1-pin-rod-coincident)
+  (w4e-m1-touch-rounding)
   (cat "APEX_60_DRIFT=" (f64->str (m3-apex-60)) " APEX_240_DRIFT=" (f64->str (m3-apex-240))
     " MAX_TUMBLE_LOSS=" (f64->str (m4-tumble)) " PHYSICS2D_REVIEW_OK"))
