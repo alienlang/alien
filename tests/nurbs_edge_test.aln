@@ -105,6 +105,28 @@
   (if (or (fx= i 64000) (not (trial f x i))) i
     (fuzz f (fx+ i 1) (fxand (fx+ (fx* x 1664525) 1013904223) 2147483647))))
 
+;; Populates n alternating endpoint parameters [0.0, 1.0, 0.0, 1.0, ...] for O(1) Wasm32 batch eval stack tests.
+(def- fill-alt-params ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-alt-params (f64-vec-set v i (if (fx= (fxand i 1) 0) 0.0 1.0)) (fx+ i 1) n)))
+
+;; Verifies nurbs-curve-eval-many stays O(1)-stack on Wasm32 --wasm-no-tail-call across alternating endpoint params.
+(def- eval-many-alt-ok? ((lim b/NurbsLimits)) -> bool
+  (let* ((knots (f64-vec-from-list (list 0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0)))
+         (ctrl (f64-vec-from-list (list 0.0 0.0 0.0 1.0 1.0 1.0 0.0 1.0 2.0 1.0 0.0 1.0 3.0 0.0 0.0 1.0)))
+         (us (fill-alt-params (f64-vec-make 16000 0.0) 0 16000)))
+    (match (b/nurbs-axis 3 4 knots lim)
+      ((r/Err _) nil)
+      ((r/Ok ax)
+       (match (c/nurbs-curve ax ctrl)
+         ((r/Err _) nil)
+         ((r/Ok cv)
+          (match (c/nurbs-curve-eval-many cv us)
+            ((r/Err _) nil)
+            ((r/Ok out)
+             (and (fx= (f64-vec-len out) 48000) (m/f64-vec-all-finite? out)
+                  (f64= (f64-vec-ref out 0) 0.0) (f64= (f64-vec-ref out 3) 3.0))))))))))
+
 ;; No try capability is present: a runtime raise fails the process instead of passing the gate.
 (def main () -> str
   (let ((lim (b/nurbs-default-limits)))
@@ -114,6 +136,7 @@
        (match (s/nurbs-sphere 2.0 lim)
          ((r/Err e) e)
          ((r/Ok surf)
-          (let ((n (fuzz (make-fixtures lim (c/nurbscurve-axis curve) curve surf) 0 102413)))
-            (if (fx= n 64000) "NURBS_EDGE_OK 64000 trials (48000 Err, 16000 finite pairs), zero raises"
+          (let ((n (fuzz (make-fixtures lim (c/nurbscurve-axis curve) curve surf) 0 102413))
+                (ok-alt (eval-many-alt-ok? lim)))
+            (if (and ok-alt (fx= n 64000)) "NURBS_EDGE_OK 64000 trials (48000 Err, 16000 finite pairs), zero raises"
               (cat "NURBS_EDGE_FAILED trial " (str n))))))))))
