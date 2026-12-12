@@ -4332,8 +4332,7 @@ function xaAirRaRpoSortHot(ss: unknown, al: unknown, acc: unknown): unknown {
 }
 
 /** Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`. */
-// local
-function xaAirRaLxRefillOcc(ivs: unknown, locMap: unknown, idxM: unknown, occ: unknown): unknown {
+export function xaAirRaLxRefillOcc(ivs: unknown, locMap: unknown, idxM: unknown, occ: unknown): unknown {
   if ((ivs === null)) {
     return occ;
   } else {
@@ -4419,18 +4418,24 @@ function xaAirRaLxRefillLoop(pairs: unknown, cx: unknown, locMap: unknown, occ: 
 }
 
 /**
- * Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
- * fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+ * Post-scan spill refill and edge-copy recoalescing: refills spills freed by eviction and recoalesces edge-copy
+ * intervals into already-used partner registers (running recoalesce-only when eviction did not run and edges exist).
  */
 export function xaAirRaLxRefillSpills(sortedIvs: unknown, cx: unknown, st: unknown): unknown {
   const spills = al_vec_ref(st, 2n);
   const wm = al_vec_ref(st, 3n);
   if (((spills === null) || vecp(wm))) {
-    return st;
+    if ((al_len(cx) > 16n)) {
+      return xaAirRaLxRecoalOnly(sortedIvs, cx, st);
+    } else {
+      return st;
+    }
   } else {
     const n = al_len(al_vec_ref(cx, 4n));
     const occ = xaAirRaLxRefillOcc(sortedIvs, al_vec_ref(st, 0n), al_vec_ref(cx, 5n), xaAirListToVec(xaAirRaLxNils(n, null)));
-    const res = xaAirRaLxRefillLoop(xaAirRaLxRefillTag(spills, wm, null), cx, al_vec_ref(st, 0n), occ, al_vec_ref(st, 4n), null);
+    const hk = xaAirRaLxRefillSplit(xaAirRaLxRefillTag(spills, wm, null), 256n, null);
+    const res0 = xaAirRaLxRefillLoop(head(hk), cx, al_vec_ref(st, 0n), occ, al_vec_ref(st, 4n), null);
+    const res = [nth(0n, res0), xaAirRaLxRefillRest(tail(hk), nth(1n, res0)), nth(2n, res0), nth(3n, res0)];
     const lm1 = xaAirRaLxRecoalLoop(sortedIvs, cx, nth(0n, res), nth(3n, res), nth(2n, res));
     return [lm1, al_vec_ref(st, 1n), nth(1n, res), wm, nth(2n, res), al_vec_ref(st, 5n)];
   }
@@ -4808,34 +4813,9 @@ export function xaAirRaDensityLen(w: bigint, rlen: bigint): bigint {
   }
 }
 
-/** Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs. */
-/** @unique wm: !i64-vec, -> !i64-vec */
-export function xaAirRaWvDepriPwf(vregs: unknown, i: bigint, n: bigint, wm: bigint[]): bigint[] {
-  if ((i >= n)) {
-    return wm;
-  } else {
-    const vr = al_vec_ref(vregs, i);
-    const vid = al_vec_ref(vr, 0n);
-    const nm = al_vec_ref(vr, 1n);
-    return xaAirRaWvDepriPwf(vregs, al_wrap((i + 1n)), n, (
-      (stringp(nm) &&
-        (al_len(nm) >= 4n) &&
-        al_truthy(stringEqAt(nm, 0n, "pwf_")) &&
-        numberp(vid) &&
-        (vid >= 0n) &&
-        (vid < al_len(wm)))
-        ? (() => {
-          const cur = al_vec_ref(wm, vid);
-          return i64VecSet(wm, vid, ((cur > 8n) ? (cur >> 3n) : ((cur > 0n) ? 1n : 0n)));
-        })()
-        : wm
-    ));
-  }
-}
-
 /**
  * Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
- * too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.
+ * too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
  */
 export function xaAirRaEvictOneW(ent: unknown, s: bigint, hotEnd: bigint, ivLen: bigint, ivD: bigint, ivW: bigint, weightM: unknown): bigint {
   const other = tail(tail(ent));
@@ -4844,10 +4824,67 @@ export function xaAirRaEvictOneW(ent: unknown, s: bigint, hotEnd: bigint, ivLen:
   const ow = xaAirRaDensityLen(w, olen);
   if (((w < ivW) && ((ow < ivD) || ((olen >= ivLen) && (ow <= ivD))))) {
     return ow;
-  } else if (((w <= al_wrap((ivW * 2n))) && (olen > ivLen) && (al_wrap((ow * 2n)) < ivD))) {
+  } else if (((w <= al_wrap((ivW * 2n))) && (olen >= al_wrap((ivLen * 32n))) && (al_wrap((ow * 4n)) < ivD))) {
     return ow;
   } else {
     return -1n;
   }
+}
+
+/** Direct unit checks for fused-b1 zeroing, pwf_ ordering, x86-64 l.add const decay, and 32x/0.25x eviction bounds. */
+export function xaAirRaWeightEvictSelftest(): unknown {
+  const m0 = [
+    ["l.add", null, [[sym("def"), 0n, sym("any")]], null, 0n],
+    ["l.ult", [[sym("use"), 0n, sym("any")]], [[sym("def"), 1n, sym("any")]], null, 0n],
+    ["br", [[sym("use"), 1n, sym("any")]], null, null, 0n]
+  ];
+  const m1 = [
+    [
+      "l.add",
+      [[sym("use"), 0n, sym("any")], [sym("use"), 2n, sym("any")]],
+      [[sym("def"), 3n, sym("any")]],
+      null,
+      0n
+    ]
+  ];
+  const m2 = [
+    [
+      "l.add",
+      [
+        [sym("use"), 2n, sym("any")],
+        [sym("use"), 2n, sym("any")],
+        [sym("use"), 2n, sym("any")],
+        [sym("use"), 2n, sym("any")]
+      ],
+      null,
+      null,
+      0n
+    ],
+    ["l.eq", [[sym("use"), 0n, sym("any")]], [[sym("def"), 2n, sym("any")]], null, 0n],
+    ["br", [[sym("use"), 2n, sym("any")]], null, null, 0n]
+  ];
+  const blks = [
+    [0n, "e", null, null, m0, [1n], null, null],
+    [1n, "l", null, null, m1, [1n, 2n], null, null],
+    [2n, "x", null, null, m2, null, null, null]
+  ];
+  const vrs = [[0n, "c0", "i64"], [1n, "b0", "b1"], [2n, "pwf_0", "b1"], [3n, "t", "i64"]];
+  const wx = xaAirRaComputeWeightsTgt([0n, 1n, 2n], blks, vrs, [sym("ra-target"), "x86-64"]);
+  const wa = xaAirRaComputeWeights([0n, 1n, 2n], blks, vrs);
+  const wm300 = mapPut(new Map(), 0n, 300n);
+  const wm500 = mapPut(new Map(), 0n, 500n);
+  const e200 = cons(209n, cons([cons(10n, 209n)], [0n, "i64", 10n, 209n]));
+  const e400 = cons(409n, cons([cons(10n, 409n)], [0n, "i64", 10n, 409n]));
+  return [
+    al_bool((al_vec_ref(wx, 0n) === 8n)),
+    al_bool((al_vec_ref(wa, 0n) === 130n)),
+    al_bool((al_vec_ref(wx, 1n) === 0n)),
+    al_bool((al_vec_ref(wa, 1n) === 0n)),
+    al_bool((al_vec_ref(wx, 2n) === 20n)),
+    al_bool((xaAirRaEvictOneW(e200, 10n, 500n, 10n, 7876n, 200n, wm300) === -1n)),
+    al_bool((xaAirRaEvictOneW(e400, 10n, 500n, 10n, 7876n, 200n, wm300) === 738n)),
+    al_bool((xaAirRaEvictOneW(e400, 10n, 500n, 10n, 7876n, 200n, wm500) === -1n)),
+    al_bool((xaAirRaEvictOneW(e400, 10n, 500n, 10n, 2000n, 200n, wm300) === -1n))
+  ];
 }
 

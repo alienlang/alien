@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 161 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4602,6 +4602,126 @@ function xaAirRaLxRecoalLoop(ivs, cx, locMap, occ, used) {
         return xaAirRaLxRecoalLoop(tail(ivs), cx, mapPut(locMap, vid, al_vec_ref(al_vec_ref(cx, 4n), r)), occ2, used);
       }
     }
+  }
+}
+
+/** True when MIR instruction `mi` defines `cv` as a branch-fusible compare, fcmp, or overflow/carry flag. */
+// local
+/** @param {bigint} cv @returns {boolean} */
+function xaAirRaFusedCmpDefP(mi, cv) {
+  const op = al_vec_ref(mi, 0n);
+  const ds = al_vec_ref(mi, 2n);
+  if ((pairp(ds) && (tail(ds) === null) && (al_vec_ref(head(ds), 1n) === cv))) {
+    return (
+      al_equal(op, "l.ult") ||
+      (
+        al_equal(op, "l.lt") ||
+        (
+          al_equal(op, "l.eq") ||
+          (
+            al_equal(op, "l.ne") ||
+            (
+              al_equal(op, "l.gt") ||
+              (
+                al_equal(op, "l.ge") ||
+                (
+                  al_equal(op, "l.le") ||
+                  (
+                    al_equal(op, "l.ule") ||
+                    (al_equal(op, "l.ugt") || (al_equal(op, "l.uge") || al_equal(op, "l.fcmp")))
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+  } else if ((pairp(ds) && pairp(tail(ds)) && (al_vec_ref(head(tail(ds)), 1n) === cv))) {
+    return (
+      al_equal(op, "l.add.ovf") ||
+      (
+        al_equal(op, "l.sub.ovf") ||
+        (al_equal(op, "l.mul.ovf") || (al_equal(op, "l.add.c") || al_equal(op, "l.sub.c")))
+      )
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Discounts pure-immediate x86-64 `l.add` constants (`uses == nil`, weight <= 450) so live loop values beat remat constants. */
+// local
+/** @param {bigint} i @param {bigint} n @param {bigint[]} wm @unique wm: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaWvConstInsts(minsts, i, n, wm) {
+  if ((i >= n)) {
+    return wm;
+  } else {
+    const mi = al_vec_ref(minsts, i);
+    const ds = al_vec_ref(mi, 2n);
+    const v = (
+      ((al_vec_ref(mi, 1n) === null) &&
+        pairp(ds) &&
+        (tail(ds) === null) &&
+        al_equal(al_vec_ref(mi, 0n), "l.add"))
+        ? al_vec_ref(head(ds), 1n)
+        : -1n
+    );
+    const c = ((numberp(v) && (v >= 0n) && (v < al_len(wm))) ? al_vec_ref(wm, v) : 0n);
+    return xaAirRaWvConstInsts(minsts, al_wrap((i + 1n)), n, (((c > 0n) && (c <= 450n)) ? i64VecSet(wm, v, xaAirRaMax2(1n, (c >> 4n))) : wm));
+  }
+}
+
+/** Zeros spill weight for single-use branch-fused `b1` flags (`cmp/fcmp/ovf + br`) and discounts x86-64 `l.add` constants. */
+// local
+/** @param {bigint[]} wm @unique wm: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaWvPostBlks(ord, blks, dv, x64P, wm) {
+  if ((ord === null)) {
+    return wm;
+  } else {
+    const bid = head(ord);
+    const blk = al_vec_ref(blks, bid);
+    const ms = al_vec_ref(blk, 4n);
+    const nm = al_len(ms);
+    const bw = xaAirRaWBlkBw(blk, bid, dv);
+    const w1 = (al_truthy(x64P) ? xaAirRaWvConstInsts(ms, 0n, nm, wm) : wm); // !unique
+    const tm = ((nm >= 2n) ? al_vec_ref(ms, al_wrap((nm - 1n))) : null);
+    const tus = (((!(tm === null)) && al_equal(al_vec_ref(tm, 0n), "br")) ? al_vec_ref(tm, 1n) : null);
+    const cv = ((pairp(tus) && (tail(tus) === null)) ? al_vec_ref(head(tus), 1n) : -1n);
+    const zeroP = (
+      numberp(cv)
+        ? (
+          (cv >= 0n)
+            ? (
+              (cv < al_len(w1))
+                ? (
+                  (al_vec_ref(w1, cv) === al_wrap((bw * 2n)))
+                    ? xaAirRaFusedCmpDefP(al_vec_ref(ms, al_wrap((nm - 2n))), cv)
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xaAirRaWvPostBlks(tail(ord), blks, dv, x64P, (al_truthy(zeroP) ? i64VecSet(w1, cv, 0n) : w1));
+  }
+}
+
+/** Computes target-aware loop-depth spill weights (fused-`b1` zeroing and x86-64 const decay before `pwf_` downweight). */
+function xaAirRaComputeWeightsImpl(order, blks, vregs, target) {
+  const dv = xaAirRaLoopDepths(order, blks);
+  const n = (vecp(vregs) ? xaAirRaWDenseLen(vregs, 0n, al_len(vregs), 0n) : -1n);
+  if ((n < 0n)) {
+    return xaAirRaWBlks(order, blks, dv, new Map());
+  } else {
+    return xaAirRaWvDepriPwf(
+      vregs,
+      0n,
+      al_len(vregs),
+      xaAirRaWvPostBlks(order, blks, dv, (al_bool((!(target === null))) && al_equal(xaAirRaTgtName(target), "x86-64")), xaAirRaWvBlks(order, blks, dv, new Array(al_idx(n)).fill(0n)))
+    );
   }
 }
 
