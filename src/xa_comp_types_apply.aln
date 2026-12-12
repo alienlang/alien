@@ -1042,6 +1042,8 @@
               ((xa-str-in hn "+" "-" "*" "/")
                (let ((dyn2 (xa-gtyp-chk-num-ops hn arg_vals state dyn1)))
                  (cons (if (> argc 0) (xa-gtyp-num-res-type arg_vals (car dyn2) "i64") "i64") dyn2)))
+              ((and (equal hn "mod") (equal argc 2))
+               (cons (xa-gtyp-num-res-type arg_vals (car dyn1) "i64") dyn1))
               ((xa-str-in hn "<" "<=" ">" ">=" "=")
                (let ((dyn2 (xa-gtyp-chk-num-ops hn arg_vals state dyn1)))
                  (cons "bool" dyn2)))
