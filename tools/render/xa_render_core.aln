@@ -170,6 +170,16 @@
     (and (not (null st))
          (not (nth 3 st)))))
 
+;; Return true if a path exists on disk and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES).
+(def xar-try-regular-file-p ((path str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-stat path)))))
+    (if (not (and (vecp r) (eq (at r 0) 'ok)))
+      nil
+      (let ((st (at r 1)))
+        (and (not (null st))
+             (not (nth 3 st))
+             (fx= (fxand (nth 2 st) 61440) 32768))))))
+
 ;; Unlink a temporary file only if the path is non-nil and refers to an existing regular file.
 (def xar-safe-unlink (path) !fs
   (if (and (not (null path)) (xar-regular-file-p path))

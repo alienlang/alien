@@ -10,10 +10,16 @@
 (import str :as s)
 (import sjson :as sj)
 
+;; Parse a strictly positive bounded decimal integer (<= hi), returning def-val on non-digits, BigInt, or out-of-range.
+(def- parse-pos-bounded ((raw str) (hi i64) (def-val i64)) -> i64
+  (if (or (fx= (len raw) 0) (fx> (len raw) 18) (not (s/digits-p raw)))
+    def-val
+    (let ((v (s/parse-uint raw)))
+      (if (and (fixnump v) (fx> v 0) (fx<= v hi)) v def-val))))
+
 ;; Seconds a child job may run before its scope (or timeout process group) is killed (MT_SWARM_JOB_TIMEOUT may lower it).
 (def job-timeout-sec () -> i64 !exec
-  (let ((v (int (env-or "MT_SWARM_JOB_TIMEOUT" "300"))))
-    (if (and (numberp v) (fx> v 0) (fx<= v 300)) v 300)))
+  (parse-pos-bounded (env-or "MT_SWARM_JOB_TIMEOUT" "300") 300 300))
 
 ;; Maximum number of frozen repro bundles and kept failed-run scratch dirs.
 (def repro-ring-max () -> i64 50)
@@ -737,7 +743,17 @@
                    (and (job-cmdline-timeout-p (cat "/usr/bin/timeout" (bytes-byte 0) "-k" (bytes-byte 0) "10"))
                         (job-cmdline-timeout-p (cat "timeout" (bytes-byte 0) "10"))
                         (not (job-cmdline-timeout-p (cat "/usr/bin/sleep" (bytes-byte 0) "--timeout" (bytes-byte 0) "10")))
-                        (not (job-cmdline-timeout-p (cat "/usr/bin/my-timeout-daemon" (bytes-byte 0) "1"))))))))
+                        (not (job-cmdline-timeout-p (cat "/usr/bin/my-timeout-daemon" (bytes-byte 0) "1")))))
+         (st-check "parse-pos-bounded & parse-interval reject BigInt/non-digit/out-of-range without raising"
+                   (and (fx= (parse-pos-bounded "120" 300 300) 120)
+                        (fx= (parse-pos-bounded "301" 300 300) 300)
+                        (fx= (parse-pos-bounded "0" 300 300) 300)
+                        (fx= (parse-pos-bounded "-5" 300 300) 300)
+                        (fx= (parse-pos-bounded "abc" 300 300) 300)
+                        (fx= (parse-pos-bounded "999999999999999999999999" 300 300) 300)
+                        (fx= (parse-interval (list "--interval" "999999999999999999999999") 60) 60)
+                        (fx= (parse-interval (list "--interval" "abc") 60) 60)
+                        (fx= (parse-interval (list "--interval" "90") 60) 90))))))
 
 ;; Root and lock checks: symlinked root refused; forged lock naming an unrelated live process is not signalled.
 (def st-lock ((tmp str) (uid str)) -> i64 (!io !fs-ro !fs !exec !try)
@@ -833,9 +849,7 @@
   (cond
     ((null args) def-val)
     ((and (equal (car args) "--interval") (pairp (cdr args)))
-     (let* ((raw (car (cdr args)))
-            (v (if (fx> (len raw) 9) nil (int raw))))
-       (if (and (fixnump v) (fx> v 0)) v def-val)))
+     (parse-pos-bounded (car (cdr args)) 999999999 def-val))
     (t (parse-interval (cdr args) def-val))))
 
 ;; True iff flag appears in args.

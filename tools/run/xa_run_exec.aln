@@ -794,6 +794,24 @@
         (cons nil (cat "invalid --caps value: " (car rest)
                        " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try)"))))))
 
+;; Accumulate ASCII decimal digits in [0, 4294967296] without 61-bit fixnum wraparound or BigInt allocation.
+(def- xar-gc-size-loop ((s str) (i i64) (n i64) (acc i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (at s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (let ((d (fx- c 48)))
+          (if (or (fx> acc 429496729)
+                  (and (fx= acc 429496729) (fx> d 6)))
+            nil
+            (xar-gc-size-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))
+        nil))))
+
+;; Return true when `s` is a non-empty unsigned decimal integer in 0..4294967296 (matching alien-runner and alien).
+(def- xar-gc-size-ok-p ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx> n 0) (xar-gc-size-loop s 0 n 0))))
+
 ;; Parse alien-run options up to '--' or the first positional <script.aln>, forwarding all subsequent args verbatim.
 (def xar-parse-args-loop ((args xar-StrList) (opts xar-Opts)) -> xar-Result
   (if (null args)
@@ -838,8 +856,8 @@
         ((or (equal a "--gc-size") (equal a "--gc-thresh"))
          (cond
            ((null rest) (cons nil (cat "missing value for " a)))
-           ((not (xar-uint-str-p (car rest)))
-            (cons nil (cat "invalid integer for " a ": " (car rest))))
+           ((not (xar-gc-size-ok-p (car rest)))
+            (cons nil (cat "invalid integer for " a " (expected 0..4294967296): " (car rest))))
            (t
             (xar-parse-args-loop (cdr rest) (put opts "gc-size" (car rest))))))
         ((xar-starts-with-dash-p a)
@@ -1475,10 +1493,16 @@
                    (xar-st-exec (list bin7 "direct" "--ok"))
                    (vec 1 "" "" 0)))
              (bad7 (xar-m-st-run base "--build-only" "--no-cache" args-script))
+             (gc-ok (and (car (xar-parse-args-loop (list "--gc-size" "4294967296" args-script) (xar-default-opts)))
+                         (car (xar-parse-args-loop (list "--gc-size" "0" args-script) (xar-default-opts)))
+                         (null (car (xar-parse-args-loop (list "--gc-size" "4294967297" args-script) (xar-default-opts))))
+                         (null (car (xar-parse-args-loop (list "--gc-size" "2305843009213693953" args-script) (xar-default-opts))))
+                         (null (car (xar-parse-args-loop (list "--gc-thresh" "999999999999999999999999" args-script) (xar-default-opts))))))
              (ok7 (and (xar-m-rc0 b7)
                        (xar-m-ok-out d7 "(\"direct\" \"--ok\")\n")
-                       (fx= (vec-get-or bad7 0 0) 2)))
-             (st7 (xar-st-record ok7 "--build-only direct exec + --no-cache conflict (rc=2)"
+                       (fx= (vec-get-or bad7 0 0) 2)
+                       gc-ok))
+             (st7 (xar-st-record ok7 "--build-only direct exec, --no-cache conflict & --gc-size 0..4294967296 bound"
                                  (if ok7 "verified" (cat "rc=" (xar-m-rc-str b7) "/" (xar-m-rc-str d7) "/" (xar-m-rc-str bad7)))
                                  st6))
              ;; Test 8: --no-cache & ALIEN_SCRIPT_NO_CACHE=1 clean up temp dirs without populating cache

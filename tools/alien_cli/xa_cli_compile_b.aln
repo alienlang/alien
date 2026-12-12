@@ -367,9 +367,11 @@
               (t (xac-output-alias-sts-p output out-st file-p file-st)))
             (xac-output-alias-st-p output out-st manifest)
             (and manifest
-                 (xac-manifest-output-alias-loop
-                   (read-file manifest) 0 output out-st
-                   (if (get opts "xao-cache") (xac-dirname manifest) nil)))))))))
+                 (let ((mr (xac-try-read-file manifest)))
+                   (and (car mr)
+                        (xac-manifest-output-alias-loop
+                          (cdr mr) 0 output out-st
+                          (if (get opts "xao-cache") (xac-dirname manifest) nil)))))))))))
 
 ;; Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
 (def xac-build-output-alias-p ((opts xac-Opts) (output any) (compiler str)) -> bool (!exec !fs-ro !try)
@@ -416,12 +418,15 @@
              strict))))))
 
 ;; Parse and check a list of manifest files for duplicate top-level definitions across files.
-(def xac-dup-scan-files ((paths xac-StrList) (seen xac-DupSeenMap) (strict bool)) -> any !fs-ro
+(def xac-dup-scan-files ((paths xac-StrList) (seen xac-DupSeenMap) (strict bool)) -> any (!fs-ro !try)
   (if (null paths)
     nil
-    (let* ((pr (xac-parse-lisp (read-file (car paths))))
-           (r (if (car pr) (xac-dup-scan-forms (cdr pr) (car paths) seen strict) seen)))
-      (if (stringp r) r (xac-dup-scan-files (cdr paths) r strict)))))
+    (let ((rd (xac-try-read-file (car paths))))
+      (if (null (car rd))
+        (cdr rd)
+        (let* ((pr (xac-parse-lisp (cdr rd)))
+               (r (if (car pr) (xac-dup-scan-forms (cdr pr) (car paths) seen strict) seen)))
+          (if (stringp r) r (xac-dup-scan-files (cdr paths) r strict)))))))
 
 ;; Resolve non-comment regular file paths listed in a manifest for cross-file duplicate checking.
 (def xac-manifest-dup-paths ((text str) (pos i64) (man-dir str) (acc xac-StrList)) -> xac-StrList (!fs-ro !try)
@@ -440,9 +445,12 @@
 
 ;; Run cross-file duplicate definition validation over all files referenced by a manifest.
 (def xac-manifest-dup-err ((manifest str) (strict bool)) -> any (!fs-ro !try)
-  (xac-dup-scan-files
-    (xac-manifest-dup-paths (read-file manifest) 0 (xac-dirname manifest) nil)
-    (map) strict))
+  (let ((rd (xac-try-read-file manifest)))
+    (if (null (car rd))
+      (cdr rd)
+      (xac-dup-scan-files
+        (xac-manifest-dup-paths (cdr rd) 0 (xac-dirname manifest) nil)
+        (map) strict))))
 
 ;; Name defined by a top-level `def`/`defun`/`def-`/`defun-local` form (plain or generic `(name tp ...)` header), or nil.
 (def xac-top-def-name ((f any)) -> any
