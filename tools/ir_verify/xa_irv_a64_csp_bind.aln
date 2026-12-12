@@ -604,7 +604,7 @@
       st)))
 
 ;; Refine GPR `r` in `st` to a proven tag-000 word: named tokens upgrade losslessly to `(f0 . ns)` across every GPR
-;; holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
+;; and stack slot holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
 (def- xav-a64-csp-refine-tag0 ((st vec) (r i64) (gcs map)) -> vec
   (if (or (fx< r 0) (fx>= r 31))
     st
@@ -612,8 +612,11 @@
       (cond
         ((or (xav-a64-csp-frame-tok-p cur) (eq cur 'clob) (eq cur 'stale)) st)
         ((pairp (xav-a64-csp-tnames cur))
-         (let ((nw (cons 'f0 (cdr cur))))
-           (xav-a64-csp-st-map-regs st 0 (lambda (x) -> any (if (equal x cur) nw x)))))
+         (let* ((nw (cons 'f0 (cdr cur)))
+                (s1 (xav-a64-csp-st-map-regs st 0 (lambda (x) -> any (if (equal x cur) nw x))))
+                (sm (at s1 64))
+                (sm1 (map-fold (lambda ((m map) (k i64) v) -> map (if (equal v cur) (put m k nw) m)) sm sm)))
+           (put s1 64 sm1)))
         ((xav-a64-csp-tag0-p cur gcs) st)
         (t (put st r 'tag0))))))
 
@@ -2632,7 +2635,7 @@
       (t
        (let* ((afp (xav-a64-fp-caller-union fp0 fp1 fph))
               (tr-raw (if (fx>= (vec-len sv) 8) (at sv 7) 8589934591))
-              (tcrd (fxand tr-raw 8589934591))
+              (tcrd (fxor (fxand tr-raw 8589934591) (fxshl (fxand (fxshr tr-raw 51) 255) 51)))
               (tsink (xav-a64-sa-tsink-mask tr-raw)))
          (bind (atc ptcr) (xav-a64-sa-tc-arg-for tc tcrd 0 0 tc-probe)
            (bind (atc-st _ps) (if (fx= tsink tcrd) (values atc ptcr) (xav-a64-sa-tc-arg-for tc tsink 0 0 tc-probe))
@@ -2752,12 +2755,13 @@
                   (map) a)))
          (if (fx= (map-len m) 0) nil m)))))
 
-;; Extract the effective 33-bit TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set
-;; and probed `tsink[8..15]` when bit 50 is set, falling back to raw `tcrd` bits otherwise).
+;; Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
+;; probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
 (def xav-a64-sa-tsink-mask ((tr i64)) -> i64
   (let ((lo (if (not (fx= (fxand tr 2199023255552) 0)) (fxand (fxshr tr 33) 255) (fxand tr 255)))
-        (hi (if (not (fx= (fxand tr 1125899906842624) 0)) (fxshl (fxand (fxshr tr 42) 255) 8) (fxand tr 65280))))
-    (fxor lo (fxor hi (fxand tr 8589869056)))))
+        (hi (if (not (fx= (fxand tr 1125899906842624) 0)) (fxshl (fxand (fxshr tr 42) 255) 8) (fxand tr 65280)))
+        (hn (fxshl (fxand (fxshr tr 51) 255) 51)))
+    (fxor lo (fxor hi (fxor hn (fxand tr 8589869056))))))
 
 ;; Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
 ;; the spilled register actually carries `gen` (bit 10) AND `nt5` in `tcm`.

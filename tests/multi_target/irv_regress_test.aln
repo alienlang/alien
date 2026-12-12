@@ -961,6 +961,49 @@
            (here (irvr-check (cat "air-soundness reject: " (at c 0)) ok)))
       (and (irvr-air-soundness-lane (cdr cases) tmp (fx+ i 1)) here))))
 
+;; Build a 36-fn `-O2` module exercising small-module `xa-air-m4b-opt-hmod-par-small` (`24 <= n < 64`) PWF + len-ret parity.
+(def- irvr-r672-small-o2-src ((k i64) (acc str)) -> str
+  (if (fx> k 15)
+    (cat acc "(def- mk () (let ((v (i32-vec-make 8 0))) (i32-vec-set v 0 42)))\n"
+             "(def- f0 (v) (let ((v2 (i32-vec-set v 1 9))) (+ (i32-vec-len v2) (i32-vec-ref v2 0))))\n"
+             "(def main () -> i64 (!io) (print (str (+ (f0 (mk)) (f1 (mk)) (f15 (mk))))) 0)\n")
+    (let ((ks (str k)))
+      (irvr-r672-small-o2-src (fx+ k 1)
+        (cat acc "(def- f" ks " (v) (let ((v2 (i32-vec-set v 2 " ks "))) (+ (i32-vec-len v2) (i32-vec-ref v2 2))))\n")))))
+
+;; Run R672 regressions: small-module `-O2` bit-identical ELF (Bug A1) and AArch64 `-O2` raw `l.val.bits` safepoint + shrink-wrap.
+(def- irvr-r672-lane ((tmp str)) -> bool (!io !fs !exec)
+  (let* ((p1 (cat tmp "/r672_small_o2.aln"))
+         (e1 (cat tmp "/r672_s_def.elf"))
+         (e2 (cat tmp "/r672_s_ver.elf"))
+         (e3 (cat tmp "/r672_s_w1.elf"))
+         (_ (write-file p1 (irvr-r672-small-o2-src 1 "")))
+         (r1 (sh/exec-cmd (list "./build/alien" "--file" p1 "-O2" "--bin" e1) ""))
+         (r2 (sh/exec-cmd (list "./build/alien" "--file" p1 "-O2" "--verify-ir" "--bin" e2) ""))
+         (r3 (sh/exec-cmd (list "env" "ALIEN_PAR_WORKERS=1" "./build/alien" "--file" p1 "-O2" "--bin" e3) ""))
+         (ok-a1 (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
+                     (equal (read-file e1) (read-file e2))
+                     (equal (read-file e1) (read-file e3))))
+         (c1 (irvr-check "R672 small-module -O2 bit-identical ELF (default == --verify-ir == workers=1)" ok-a1))
+         (p2 (cat tmp "/r672_a64_o2.aln"))
+         (_ (write-file p2
+              (cat "(def- snap-put (m k v)\n"
+                   "  (let* ((old (get-or m k nil)) (m1 (put m k v)))\n"
+                   "    (if (null old) (cons m1 1) (cons m1 0))))\n"
+                   "(def- valid-nonce (s)\n"
+                   "  (if (not (stringp s)) nil\n"
+                   "    (let ((n (len s)))\n"
+                   "      (if (<= n 0) nil\n"
+                   "        (let ((p (cons (= (byte s 0) 65) nil)))\n"
+                   "          (and (>= n 64) (<= n 128) (car p) (null (cdr p))))))))\n"
+                   "(def main () -> i64 (!io)\n"
+                   "  (let ((r (snap-put (map) \"a\" 1)))\n"
+                   "    (print (str (cdr r))) (print (if (valid-nonce \"A\") \"t\" \"f\")) 0))\n")))
+         (r4 (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" p2) ""))
+         (c2 (irvr-check "R672 AArch64 -O1/-O2 IR-verify on l.val.bits-across-safepoint + shrink-wrap valid-nonce"
+                         (fx= (at r4 0) 0))))
+    (and c1 c2)))
+
 ;; Runs every lane; exit status 0 when all pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (if (not (sh/exec-p "./build/alien-ir-verify"))
@@ -975,6 +1018,7 @@
                            (null miss)))
            (r4 (irvr-src-lane (irvr-src-cases) tmp 0))
            (r5 (irvr-frame-lane (irvr-frame-cases) tmp 0))
-           (r6 (irvr-air-soundness-lane (irvr-air-soundness-cases) tmp 0)))
+           (r6 (irvr-air-soundness-lane (irvr-air-soundness-cases) tmp 0))
+           (r7 (irvr-r672-lane tmp)))
       (sh/rm-rf tmp)
-      (if (and r1 r2 r3 r4 r5 r6) (progn (print "IRV_REGRESS_TESTS_PASSED") 0) 1))))
+      (if (and r1 r2 r3 r4 r5 r6 r7) (progn (print "IRV_REGRESS_TESTS_PASSED") 0) 1))))
