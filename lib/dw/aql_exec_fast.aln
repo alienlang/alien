@@ -28,6 +28,8 @@
     dw-fast-band-merge-topn-cs
     dw-fast-direct1-cnt-slice
     dw-fast-direct1-cs-slice
+    dw-fast-match-q6-mul2
+    dw-fast-q6-mul2-slice
     dw-fast-direct-stripes-cs
     dw-fast-f64-range-m1m-slice
     dw-fast-col-nonnull-p
@@ -813,6 +815,130 @@
   (def dw-fast-f64-range-m1m-slice ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
                                     (lo-i i64) (hi-i i64) (ac i64) (bc i64)) -> (res/Result (pair f64 i64) s/DwErr)
     (m1m-mixed-lp sc work lo-i hi-i ac bc 0.0 0))
+
+  ;; 1-pass zero-SelVec Q6 fused filter (lo0 <= c0 <= hi0, dlo <= bc <= dhi, c2 <= qhi) + SUM(ac * bc)!
+  (struct Q6Mul2Plan
+    (c0 i64) (lo0 i64) (hi0 i64)
+    (dlo f64) (dhi f64)
+    (c2 i64) (qhi i64)
+    (ac i64) (bc i64))
+
+  (def- q6-i32-ty-p ((ty s/DwType)) -> bool (match ty (s/DwI32 t) (s/DwDate32 t) (_ nil)))
+
+  (def- q6-val->f64 ((v s/DwVal)) -> (? f64)
+    (match v ((s/DwValF64 x) x) ((s/DwValI64 x) (f64 x)) ((s/DwValI32 x) (f64 x)) (_ nil)))
+
+  (def- q6-flat-and ((pr p/DwPred) (acc (list p/DwPred))) -> (list p/DwPred)
+    (match pr ((p/PredAnd l r) (q6-flat-and l (q6-flat-and r acc))) (_ (cons pr acc))))
+
+  (def- q6-match-ps ((sc s/DwSchema) (ps (list p/DwPred)) (ac i64) (bc i64)
+                     (c0 i64) (lo0 i64) (hi0 i64) (dlo f64) (dhi f64) (hdlo bool) (hdhi bool)
+                     (c2 i64) (qhi i64)) -> (? Q6Mul2Plan)
+    (if (null ps)
+      (if (and (fx>= c0 0) (fx>= c2 0) (not (fx= c0 c2)) hdlo hdhi (fx<= lo0 hi0) (or (f64< dlo dhi) (f64= dlo dhi)))
+        (make-q6mul2plan c0 lo0 hi0 dlo dhi c2 qhi ac bc) nil)
+      (match (car ps)
+        ((p/PredCmp p/CmpGe (p/ExprCol c) (p/ExprLit v))
+         (let ((fv (if (fx= c bc) (q6-val->f64 v) nil)))
+           (cond
+             ((not (null fv))
+              (if (not (f64= fv fv)) nil
+                (q6-match-ps sc (cdr ps) ac bc c0 lo0 hi0 (if (and hdlo (f64> dlo fv)) dlo fv) dhi t hdhi c2 qhi)))
+             ((and (q6-i32-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) c)))
+                   (match v ((s/DwValI32 _) t) ((s/DwValI64 _) t) (_ nil)))
+              (let ((x (match v ((s/DwValI32 z) z) ((s/DwValI64 z) z) (_ 0))))
+                (if (or (fx< c0 0) (fx= c0 c))
+                  (q6-match-ps sc (cdr ps) ac bc c (if (fx> x lo0) x lo0) hi0 dlo dhi hdlo hdhi c2 qhi) nil)))
+             (t nil))))
+        ((p/PredCmp p/CmpLe (p/ExprCol c) (p/ExprLit v))
+         (let ((fv (if (fx= c bc) (q6-val->f64 v) nil)))
+           (cond
+             ((not (null fv))
+              (if (not (f64= fv fv)) nil
+                (q6-match-ps sc (cdr ps) ac bc c0 lo0 hi0 dlo (if (and hdhi (f64< dhi fv)) dhi fv) hdlo t c2 qhi)))
+             ((and (q6-i32-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) c)))
+                   (match v ((s/DwValI32 _) t) ((s/DwValI64 _) t) (_ nil)))
+              (let ((x (match v ((s/DwValI32 z) z) ((s/DwValI64 z) z) (_ 0))))
+                (if (or (fx< c0 0) (fx= c0 c))
+                  (q6-match-ps sc (cdr ps) ac bc c lo0 (if (fx< x hi0) x hi0) dlo dhi hdlo hdhi c2 qhi) nil)))
+             (t nil))))
+        ((p/PredCmp p/CmpLt (p/ExprCol c) (p/ExprLit v))
+         (if (and (q6-i32-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) c)))
+                  (match v ((s/DwValI32 _) t) ((s/DwValI64 _) t) (_ nil)))
+           (let ((rx (match v ((s/DwValI32 z) z) ((s/DwValI64 z) z) (_ 0))))
+             (if (fx<= rx (s/DW-I61-MIN)) nil
+               (let ((x (fx- rx 1)))
+                 (cond
+                   ((fx= c0 c) (q6-match-ps sc (cdr ps) ac bc c0 lo0 (if (fx< x hi0) x hi0) dlo dhi hdlo hdhi c2 qhi))
+                   ((or (fx< c2 0) (fx= c2 c))
+                    (q6-match-ps sc (cdr ps) ac bc c0 lo0 hi0 dlo dhi hdlo hdhi c (if (fx< x qhi) x qhi)))
+                   (t nil)))))
+           nil))
+        (_ nil))))
+
+  (def- q6-chk-nn ((chs (pvec c/DwChunk)) (col i64) (j i64) (nc i64) (sts (pvec c/DwStripe)) (i i64) (ns i64)) -> bool
+    (cond
+      ((fx>= j nc) (q6-col-nn-p sts col (fx+ i 1) ns))
+      ((match (pvec-ref (c/dwchunk-cols (pvec-ref chs j)) col)
+         ((c/ChunkI32 _ bm) (null bm))
+         ((c/ChunkF64 _ bm) (null bm))
+         (_ nil))
+       (q6-chk-nn chs col (fx+ j 1) nc sts i ns))
+      (t nil)))
+
+  (def- q6-col-nn-p ((sts (pvec c/DwStripe)) (col i64) (i i64) (ns i64)) -> bool
+    (if (fx>= i ns) t
+      (let* ((chs (c/dwstripe-chunks (pvec-ref sts i))) (nc (pvec-len chs)))
+        (q6-chk-nn chs col 0 nc sts i ns))))
+
+  ;; Match Q6-shaped SUM(a*b) over non-null i32/f64 range conjuncts; returns Q6Mul2Plan or nil.
+  (def dw-fast-match-q6-mul2 ((sc s/DwSchema) (sts (pvec c/DwStripe)) (pr p/DwPred) (ac i64) (bc i64)) -> (? Q6Mul2Plan)
+    (let ((qp (q6-match-ps sc (q6-flat-and pr nil) ac bc -1 (s/DW-I61-MIN) (s/DW-I61-MAX) 0.0 0.0 nil nil -1 (s/DW-I61-MAX))))
+      (if (null qp) nil
+        (let ((ns (pvec-len sts)))
+          (if (and (q6-col-nn-p sts (q6mul2plan-c0 qp) 0 ns)
+                   (q6-col-nn-p sts (q6mul2plan-c2 qp) 0 ns)
+                   (q6-col-nn-p sts ac 0 ns)
+                   (q6-col-nn-p sts bc 0 ns))
+            qp nil)))))
+
+  ;; Hot 1-pass zero-SelVec Q6 inner loop: filters c0 (14.6%) -> bc (4%) -> c2 (1.8%) -> lazy ac load!
+  (def- q6-mul2-row ((v0 i32-vec) (vb f64-vec) (v2 i32-vec) (va f64-vec)
+                     (lo0 i64) (hi0 i64) (dlo f64) (dhi f64) (qhi i64)
+                     (i i64) (n i64) (acc f64) (cnt i64)) -> (values f64 i64)
+    (if (fx>= i n) (values acc cnt)
+      (let ((s0 (i32-vec-ref v0 i)))
+        (if (and (fx>= s0 lo0) (fx<= s0 hi0))
+          (let ((d (f64-vec-ref vb i)))
+            (if (and (or (f64> d dlo) (f64= d dlo)) (or (f64< d dhi) (f64= d dhi)) (fx<= (i32-vec-ref v2 i) qhi))
+              (q6-mul2-row v0 vb v2 va lo0 hi0 dlo dhi qhi (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref va i) d)) (fx+ cnt 1))
+              (q6-mul2-row v0 vb v2 va lo0 hi0 dlo dhi qhi (fx+ i 1) n acc cnt)))
+          (q6-mul2-row v0 vb v2 va lo0 hi0 dlo dhi qhi (fx+ i 1) n acc cnt)))))
+
+  (def- q6-mul2-lp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo-i i64) (hi-i i64) (qp Q6Mul2Plan)
+                    (acc f64) (cnt i64)) -> (res/Result (pair f64 i64) s/DwErr)
+    (if (fx>= lo-i hi-i) (res/Ok (cons acc cnt))
+      (let* ((ch (car (pvec-ref work lo-i))) (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch)))
+        (match (pvec-ref cols (q6mul2plan-c0 qp))
+          ((c/ChunkI32 v0 _)
+           (match (pvec-ref cols (q6mul2plan-bc qp))
+             ((c/ChunkF64 vb _)
+              (match (pvec-ref cols (q6mul2plan-c2 qp))
+                ((c/ChunkI32 v2 _)
+                 (match (pvec-ref cols (q6mul2plan-ac qp))
+                   ((c/ChunkF64 va _)
+                    (bind ((acc2 f64) (cnt2 i64))
+                      (q6-mul2-row v0 vb v2 va (q6mul2plan-lo0 qp) (q6mul2plan-hi0 qp)
+                                   (q6mul2plan-dlo qp) (q6mul2plan-dhi qp) (q6mul2plan-qhi qp) 0 nr acc cnt)
+                      (q6-mul2-lp work (fx+ lo-i 1) hi-i qp acc2 cnt2)))
+                   (_ (res/Ok (cons acc cnt)))))
+                (_ (res/Ok (cons acc cnt)))))
+             (_ (res/Ok (cons acc cnt)))))
+          (_ (res/Ok (cons acc cnt)))))))
+
+  (def dw-fast-q6-mul2-slice ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo-i i64) (hi-i i64) (qp Q6Mul2Plan))
+                             -> (res/Result (pair f64 i64) s/DwErr)
+    (q6-mul2-lp work lo-i hi-i qp 0.0 0))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Zero-SelVec Dict-LUT Filter + Count/Group & Identity-Dict Group-By (W8A)
