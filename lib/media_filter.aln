@@ -363,30 +363,27 @@
         (grain-row4! b0 (fx+ pi 4) amt ys-hash (fx+ x 1) w))))
 
   ;; Runs a prebuilt 256-byte brightness/contrast LUT stage across band rows via R4 u8-vec-lut256.
-  (def- lut-stage-rows! ((lut u8-vec) (rest (list FilterStage)) (vtabs (list i32-vec)) (ltabs (list u8-vec))
-                         (buf !u8-vec) (in-p !u8-vec) (out-p !u8-vec) (yrow !u8-vec)
-                         (offs !i64-vec) (spec !i64-vec)
-                         (off i64) (stride i64) (w i64) (full-h i64) (y0 i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
+  (def- lut-stage-rows! ((lut u8-vec) (buf !u8-vec) (in-p !u8-vec)
+                         (off i64) (stride i64) (w i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
     (if (fx>= r rows)
-      (apply-stages-go! rest vtabs ltabs buf in-p out-p yrow offs spec off stride w full-h y0 rows ch)
+      buf
       (let ((roff (mg/plane-row-offset off stride r)))
         (if (fx= ch 3)
           (let (((b1 !u8-vec) (u8-vec-lut256 buf roff buf roff lut (fx* w 3))))
-            (lut-stage-rows! lut rest vtabs ltabs b1 in-p out-p yrow offs spec off stride w full-h y0 (fx+ r 1) rows ch))
+            (lut-stage-rows! lut b1 in-p off stride w (fx+ r 1) rows ch))
           (let* (((p0 !u8-vec) (u8-vec-deinterleave in-p 0 w buf roff 4 w))
                  ((p1 !u8-vec) (u8-vec-lut256 p0 0 p0 0 lut w))
                  ((p2 !u8-vec) (u8-vec-lut256 p1 w p1 w lut w))
                  ((p3 !u8-vec) (u8-vec-lut256 p2 (fxshl w 1) p2 (fxshl w 1) lut w))
                  ((b1 !u8-vec) (u8-vec-interleave buf roff p3 0 w 4 w)))
-            (lut-stage-rows! lut rest vtabs ltabs b1 p3 out-p yrow offs spec off stride w full-h y0 (fx+ r 1) rows ch))))))
+            (lut-stage-rows! lut b1 p3 off stride w (fx+ r 1) rows ch))))))
 
   ;; Runs FilterSaturation across band rows via R4 deinterleave + macc-u8 + interleave.
-  (def- sat-stage-rows! ((sat i64) (rest (list FilterStage)) (vtabs (list i32-vec)) (ltabs (list u8-vec))
-                         (buf !u8-vec) (in-p !u8-vec) (out-p !u8-vec) (yrow !u8-vec)
+  (def- sat-stage-rows! ((sat i64) (buf !u8-vec) (in-p !u8-vec) (out-p !u8-vec) (yrow !u8-vec)
                          (offs !i64-vec) (spec !i64-vec)
-                         (off i64) (stride i64) (w i64) (full-h i64) (y0 i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
+                         (off i64) (stride i64) (w i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
     (if (fx>= r rows)
-      (apply-stages-go! rest vtabs ltabs buf in-p out-p yrow offs spec off stride w full-h y0 rows ch)
+      buf
       (let* ((roff (mg/plane-row-offset off stride r))
              (w2 (fxshl w 1))
              ((ip !u8-vec) (u8-vec-deinterleave in-p 0 w buf roff ch w))
@@ -410,7 +407,7 @@
              ((op2 !u8-vec) (u8-vec-macc-u8 op1 w2 ip yr yr yr o5 s7))
              ((op3 !u8-vec) (if (fx= ch 4) (u8-vec-copy op2 (fx* 3 w) ip (fx* 3 w) w) op2))
              ((b1 !u8-vec) (u8-vec-interleave buf roff op3 0 w ch w)))
-        (sat-stage-rows! sat rest vtabs ltabs b1 ip op3 yr o5 s7 off stride w full-h y0 (fx+ r 1) rows ch))))
+        (sat-stage-rows! sat b1 ip op3 yr o5 s7 off stride w (fx+ r 1) rows ch))))
 
   ;; Configures 3-coeff + bias color matrix spec row from m[mi..mi+3].
   (def- set-mat-spec! ((spec !i64-vec) (m i64-vec) (mi i64)) -> !i64-vec
@@ -420,12 +417,11 @@
       (i64-vec-set s2 10 (fx+ (i64-vec-ref m (fx+ mi 3)) 128))))
 
   ;; Runs FilterColorMatrix across band rows via R4 deinterleave + macc-u8 + interleave.
-  (def- mat-stage-rows! ((m i64-vec) (rest (list FilterStage)) (vtabs (list i32-vec)) (ltabs (list u8-vec))
-                         (buf !u8-vec) (in-p !u8-vec) (out-p !u8-vec) (yrow !u8-vec)
+  (def- mat-stage-rows! ((m i64-vec) (buf !u8-vec) (in-p !u8-vec) (out-p !u8-vec)
                          (offs !i64-vec) (spec !i64-vec)
-                         (off i64) (stride i64) (w i64) (full-h i64) (y0 i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
+                         (off i64) (stride i64) (w i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
     (if (fx>= r rows)
-      (apply-stages-go! rest vtabs ltabs buf in-p out-p yrow offs spec off stride w full-h y0 rows ch)
+      buf
       (let* ((roff (mg/plane-row-offset off stride r))
              (w2 (fxshl w 1))
              ((ip !u8-vec) (u8-vec-deinterleave in-p 0 w buf roff ch w))
@@ -437,37 +433,30 @@
              ((op2 !u8-vec) (u8-vec-macc-u8 op1 w2 ip ip ip ip offs s11))
              ((op3 !u8-vec) (if (fx= ch 4) (u8-vec-copy op2 (fx* 3 w) ip (fx* 3 w) w) op2))
              ((b1 !u8-vec) (u8-vec-interleave buf roff op3 0 w ch w)))
-        (mat-stage-rows! m rest vtabs ltabs b1 ip op3 yrow offs s11 off stride w full-h y0 (fx+ r 1) rows ch))))
+        (mat-stage-rows! m b1 ip op3 offs s11 off stride w (fx+ r 1) rows ch))))
 
   ;; Runs FilterVignette across band rows with precomputed max-r2, half-r2, and dx0.
   (def- vig-stage-rows! ((gtab i32-vec) (max-r2 i64) (half-r2 i64) (dx0 i64)
-                         (rest (list FilterStage)) (vtabs (list i32-vec)) (ltabs (list u8-vec))
-                         (buf !u8-vec) (in-p !u8-vec) (out-p !u8-vec) (yrow !u8-vec)
-                         (offs !i64-vec) (spec !i64-vec)
-                         (off i64) (stride i64) (w i64) (full-h i64) (y0 i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
+                         (buf !u8-vec) (off i64) (stride i64) (w i64) (full-h i64) (y0 i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
     (if (fx>= r rows)
-      (apply-stages-go! rest vtabs ltabs buf in-p out-p yrow offs spec off stride w full-h y0 rows ch)
+      buf
       (let* ((roff (mg/plane-row-offset off stride r))
              (dy2 (fx- (fx+ (fxshl (fx+ y0 r) 1) 1) full-h))
              ((b1 !u8-vec) (vig-row-fast! buf roff w ch gtab (fx* dy2 dy2) max-r2 half-r2 dx0)))
-        (vig-stage-rows! gtab max-r2 half-r2 dx0 rest vtabs ltabs b1 in-p out-p yrow offs spec
-                         off stride w full-h y0 (fx+ r 1) rows ch))))
+        (vig-stage-rows! gtab max-r2 half-r2 dx0 b1 off stride w full-h y0 (fx+ r 1) rows ch))))
 
   ;; Runs FilterGrain across band rows.
-  (def- grain-stage-rows! ((amt i64) (seed i64) (rest (list FilterStage)) (vtabs (list i32-vec)) (ltabs (list u8-vec))
-                           (buf !u8-vec) (in-p !u8-vec) (out-p !u8-vec) (yrow !u8-vec)
-                           (offs !i64-vec) (spec !i64-vec)
-                           (off i64) (stride i64) (w i64) (full-h i64) (y0 i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
+  (def- grain-stage-rows! ((amt i64) (seed i64) (buf !u8-vec)
+                           (off i64) (stride i64) (w i64) (y0 i64) (r i64) (rows i64) (ch i64)) -> !u8-vec
     (if (fx>= r rows)
-      (apply-stages-go! rest vtabs ltabs buf in-p out-p yrow offs spec off stride w full-h y0 rows ch)
+      buf
       (let* ((roff (mg/plane-row-offset off stride r))
              (ysh (fxand (fx+ (mul32 (fx+ y0 r) 668265263) (mul32 seed 2654435761)) 4294967295))
              ((b1 !u8-vec)
               (if (fx= ch 4)
                 (grain-row4! buf roff amt ysh 0 w)
                 (grain-row! buf roff amt ysh 0 w))))
-        (grain-stage-rows! amt seed rest vtabs ltabs b1 in-p out-p yrow offs spec
-                           off stride w full-h y0 (fx+ r 1) rows ch))))
+        (grain-stage-rows! amt seed b1 off stride w y0 (fx+ r 1) rows ch))))
 
   ;; Initializes constant fields of the 12-entry R4 macc spec vector for planar filter stages.
   (def- init-planar-spec! ((spec !i64-vec) (w i64) (nl i64)) -> !i64-vec
@@ -481,42 +470,45 @@
            ((s7 !i64-vec) (i64-vec-set s6 10 128)))
       (i64-vec-set s7 11 8)))
 
-  ;; Walks stages in order, mutating band buffer in place while reusing planar scratch across all stages.
+  ;; Walks stages in order (strictly self-tail-recursive for O(1) Wasm32 --wasm-no-tail-call stack).
   (def- apply-stages-go! ((xs (list FilterStage)) (vtabs (list i32-vec)) (ltabs (list u8-vec))
-                          (buf !u8-vec) (in-p !u8-vec) (out-p !u8-vec) (yrow !u8-vec)
-                          (offs !i64-vec) (spec !i64-vec)
-                          (off i64) (stride i64) (w i64) (full-h i64) (y0 i64) (rows i64) (ch i64)) -> !u8-vec
+                          (buf !u8-vec) (off i64) (stride i64) (w i64) (full-h i64) (y0 i64) (rows i64) (ch i64)) -> !u8-vec
     (if (null xs)
       buf
       (let ((st (car xs))
             (rest (cdr xs)))
         (match st
           ((FilterBrightness _)
-           (lut-stage-rows! (car ltabs) rest vtabs (cdr ltabs) buf in-p out-p yrow offs spec
-                            off stride w full-h y0 0 rows ch))
+           (let (((b1 !u8-vec) (lut-stage-rows! (car ltabs) buf (u8-vec-make (if (fx= ch 4) (fx* w 4) 0) 0)
+                                                off stride w 0 rows ch)))
+             (apply-stages-go! rest vtabs (cdr ltabs) b1 off stride w full-h y0 rows ch)))
           ((FilterContrast _)
-           (lut-stage-rows! (car ltabs) rest vtabs (cdr ltabs) buf in-p out-p yrow offs spec
-                            off stride w full-h y0 0 rows ch))
+           (let (((b1 !u8-vec) (lut-stage-rows! (car ltabs) buf (u8-vec-make (if (fx= ch 4) (fx* w 4) 0) 0)
+                                                off stride w 0 rows ch)))
+             (apply-stages-go! rest vtabs (cdr ltabs) b1 off stride w full-h y0 rows ch)))
           ((FilterSaturation sat)
-           (let (((sp !i64-vec) (init-planar-spec! spec w 3)))
-             (sat-stage-rows! sat rest vtabs ltabs buf in-p out-p yrow offs sp
-                              off stride w full-h y0 0 rows ch)))
+           (let* ((plen (fx* w ch))
+                  ((b1 !u8-vec) (sat-stage-rows! sat buf (u8-vec-make plen 0) (u8-vec-make plen 0)
+                                                 (u8-vec-make w 0) (i64-vec-make 4 0)
+                                                 (init-planar-spec! (i64-vec-make 12 0) w 3)
+                                                 off stride w 0 rows ch)))
+             (apply-stages-go! rest vtabs ltabs b1 off stride w full-h y0 rows ch)))
           ((FilterColorMatrix m)
-           (let* (((o0 !i64-vec) (i64-vec-set offs 0 0))
-                  ((o1 !i64-vec) (i64-vec-set o0 1 w))
-                  ((o2 !i64-vec) (i64-vec-set o1 2 (fxshl w 1)))
-                  ((sp !i64-vec) (init-planar-spec! spec w 3)))
-             (mat-stage-rows! m rest vtabs ltabs buf in-p out-p yrow o2 sp
-                              off stride w full-h y0 0 rows ch)))
+           (let* ((plen (fx* w ch))
+                  ((o2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 0) 1 w) 2 (fxshl w 1)))
+                  ((b1 !u8-vec) (mat-stage-rows! m buf (u8-vec-make plen 0) (u8-vec-make plen 0)
+                                                 o2 (init-planar-spec! (i64-vec-make 12 0) w 3)
+                                                 off stride w 0 rows ch)))
+             (apply-stages-go! rest vtabs ltabs b1 off stride w full-h y0 rows ch)))
           ((FilterVignette _ _ _)
            (let* ((mr2-raw (fx+ (fx* (fx- w 1) (fx- w 1)) (fx* (fx- full-h 1) (fx- full-h 1))))
-                  (max-r2 (if (fx< mr2-raw 1) 1 mr2-raw)))
-             (vig-stage-rows! (car vtabs) max-r2 (fxshr max-r2 1) (fx- 1 w)
-                              rest (cdr vtabs) ltabs buf in-p out-p yrow offs spec
-                              off stride w full-h y0 0 rows ch)))
+                  (max-r2 (if (fx< mr2-raw 1) 1 mr2-raw))
+                  ((b1 !u8-vec) (vig-stage-rows! (car vtabs) max-r2 (fxshr max-r2 1) (fx- 1 w)
+                                                 buf off stride w full-h y0 0 rows ch)))
+             (apply-stages-go! rest (cdr vtabs) ltabs b1 off stride w full-h y0 rows ch)))
           ((FilterGrain amt seed)
-           (grain-stage-rows! amt seed rest vtabs ltabs buf in-p out-p yrow offs spec
-                              off stride w full-h y0 0 rows ch))))))
+           (let (((b1 !u8-vec) (grain-stage-rows! amt seed buf off stride w y0 0 rows ch)))
+             (apply-stages-go! rest vtabs ltabs b1 off stride w full-h y0 rows ch)))))))
 
   ;; Applies all stages in plan in place across rows [y0, y0 + rows) of an rgb8 or rgba8 buffer (totality-guarded, wrap-safe).
   (def filter-apply-band! ((plan FilterPlan) (buf !u8-vec) (off i64) (stride i64)
@@ -526,17 +518,8 @@
             (fx< y0 0) (fx> y0 full-h) (fx< rows 1) (fx> rows (fx- full-h y0))
             (not (mg/plane-in-bounds? (u8-vec-len buf) off rows stride (fx* w ch) 8589934592)))
       buf
-      (let* ((stages (filterplan-stages plan))
-             (need-p? (stages-need-planar? stages ch))
-             (plen (if need-p? (fx* w ch) 0))
-             (ylen (if need-p? w 0))
-             ((in-p !u8-vec) (u8-vec-make plen 0))
-             ((out-p !u8-vec) (u8-vec-make plen 0))
-             ((yrow !u8-vec) (u8-vec-make ylen 0))
-             ((offs !i64-vec) (i64-vec-make (if need-p? 4 0) 0))
-             ((spec !i64-vec) (i64-vec-make (if need-p? 12 0) 0)))
-        (apply-stages-go! stages (filterplan-vig-tabs plan) (filterplan-lut-tabs plan)
-                          buf in-p out-p yrow offs spec off stride w full-h y0 rows ch))))
+      (apply-stages-go! (filterplan-stages plan) (filterplan-vig-tabs plan) (filterplan-lut-tabs plan)
+                        buf off stride w full-h y0 rows ch)))
 
   ;; Applies a list of FilterStages to a straight-alpha rgba8 or rgb8 Frame under limits (checks working-bytes before preflight alloc).
   (def filter-frame ((src mf/Frame) (stages (list FilterStage))
