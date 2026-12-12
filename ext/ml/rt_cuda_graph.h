@@ -86,8 +86,11 @@ static CUresult rt_cuda_upload_bytes_cap_safe(RtState *st, CUdeviceptr dst,
 static bool rt_cgraph_pin(RtState *st, int gid, CUdeviceptr p, size_t alloc_bytes) {
     RtCudaGraph *cg = &st->cgraphs[gid];
     if (cg->n_pinned_pool >= cg->cap_pinned_pool) {
+        if (cg->cap_pinned_pool < 0 || cg->cap_pinned_pool > INT_MAX / 2) return false;
         int ncap = cg->cap_pinned_pool ? cg->cap_pinned_pool * 2 : 16;
-        CudaPoolEntry *np = (CudaPoolEntry *)realloc(cg->pinned_pool, (size_t)ncap * sizeof(CudaPoolEntry));
+        size_t pbytes = 0;
+        if (__builtin_mul_overflow((size_t)ncap, sizeof(CudaPoolEntry), &pbytes)) return false;
+        CudaPoolEntry *np = (CudaPoolEntry *)realloc(cg->pinned_pool, pbytes);
         if (!np) return false;
         cg->pinned_pool = np;
         cg->cap_pinned_pool = ncap;
@@ -136,8 +139,11 @@ static _Atomic uint64_t g_rt_cgraph_seq = 0;
 static bool rt_cgraph_add_ref(RtState *st, int h, CUdeviceptr p) {
     RtCudaGraph *cg = &st->cgraphs[h];
     if (cg->n_owned >= cg->cap_owned) {
+        if (cg->cap_owned < 0 || cg->cap_owned > INT_MAX / 2) return false;
         int ncap = cg->cap_owned ? cg->cap_owned * 2 : 32;
-        CUdeviceptr *no = (CUdeviceptr *)realloc(cg->owned, (size_t)ncap * sizeof(CUdeviceptr));
+        size_t obytes = 0;
+        if (__builtin_mul_overflow((size_t)ncap, sizeof(CUdeviceptr), &obytes)) return false;
+        CUdeviceptr *no = (CUdeviceptr *)realloc(cg->owned, obytes);
         if (!no) return false;
         cg->owned = no;
         cg->cap_owned = ncap;
@@ -154,8 +160,11 @@ static bool rt_cgraph_reserve_owned(RtState *st) {
     if (gid <= 0 || gid >= RT_MAX_CGRAPHS) return true;
     RtCudaGraph *cg = &st->cgraphs[gid];
     if (cg->n_owned < cg->cap_owned) return true;
+    if (cg->cap_owned < 0 || cg->cap_owned > INT_MAX / 2) return false;
     int ncap = cg->cap_owned ? cg->cap_owned * 2 : 32;
-    CUdeviceptr *no = (CUdeviceptr *)realloc(cg->owned, (size_t)ncap * sizeof(CUdeviceptr));
+    size_t obytes = 0;
+    if (__builtin_mul_overflow((size_t)ncap, sizeof(CUdeviceptr), &obytes)) return false;
+    CUdeviceptr *no = (CUdeviceptr *)realloc(cg->owned, obytes);
     if (!no) return false;
     cg->owned = no;
     cg->cap_owned = ncap;

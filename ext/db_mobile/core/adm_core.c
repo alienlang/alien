@@ -8316,7 +8316,10 @@ static bool read_all_fd_exact(int fd, uint8_t *buf, size_t len) {
         off += (size_t)r;
     }
     uint8_t extra = 0u;
-    ssize_t er = read(fd, &extra, 1u);
+    ssize_t er;
+    do {
+        er = read(fd, &extra, 1u);
+    } while (er < 0 && errno == EINTR);
     return (er == 0);
 }
 
