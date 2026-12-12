@@ -7,6 +7,7 @@
 ;;; and hostile/edge input rejection with zero raises.
 
 (import fft :as fft)
+(import fft_core :as fc)
 (import fft_plan :as fp)
 (import ml.math_pure :as mp)
 (import result :as r)
@@ -405,7 +406,15 @@
     (let* ((v2 (f64* 1.3407807929942597e154 281474976710656.0))
            (re17 (f64-vec-set (f64-vec-make 17 0.0) 0 v2))
            (out17 (ok-cv (fft/fft (ok-cv (fft/complex-vec-from-real re17) "cvec 17")) "fft 17")))
-      (assert-true (f64= (f64-vec-ref (fft/complexvec-re out17) 0) v2) "bluestein n=17 exact 2^560 prescale"))))
+      (assert-true (f64= (f64-vec-ref (fft/complexvec-re out17) 0) v2) "bluestein n=17 exact 2^560 prescale"))
+    ;; Wasm32 --wasm-no-tail-call O(1)-stack regression: 4096 tiled passes (2 x 131072, tile=32) in flat Stockham.
+    (let* ((tw2 (fp/build-twiddles 2))
+           (re2 (f64-vec-make 262144 1.0))
+           (im2 (f64-vec-make 262144 0.0))
+           (p (fc/fft2-flat-pass re2 im2 (car tw2) (cdr tw2) 2 131072 32)))
+      (assert-true (and (f64= (f64-vec-ref (car p) 0) 2.0) (f64= (f64-vec-ref (car p) 1) 0.0)
+                        (f64= (f64-vec-ref (car p) 262142) 2.0) (f64= (f64-vec-ref (car p) 262143) 0.0))
+        "fft2-flat-pass 4096 tiles O(1) stack"))))
 
 ;; Runs all fft tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
