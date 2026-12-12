@@ -3,6 +3,7 @@
 ;;; Run from the checkout with build/ on PATH: bench/automata/run.aln --cpu N [--rounds 3].
 (import sh :as sh)
 (import str :as s)
+(import sjson :as json)
 (import san_probe :as sp)
 
 ;; Arm prefixes end immediately before the workload and scratch directory arguments.
@@ -48,13 +49,20 @@
       (make-arm "Python" (list py "-I" (cat src "/baseline.py")))
       (make-arm "C-sanitizers" (list "/usr/bin/env" "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:hard_rss_limit_mb=2048" "UBSAN_OPTIONS=halt_on_error=1" san)))))
 
-;; Prints software versions outside all timed regions.
-(def- versions () -> i64 (!io !fs-ro !exec)
-  (let ((gcc (env-or-path "CC" "/usr/bin/gcc")) (py (env-or-path "ALIEN_PYTHON_BIN" "/usr/bin/python3")))
-    (print (car (s/split-lines (checked (list gcc "--version") "gcc version"))))
-    (print (checked (list "/usr/bin/go" "version") "Go version"))
-    (print (cat "Node " (checked (list "/usr/bin/node" "--version") "Node version")))
-    (print (checked (list py "--version") "Python version")) 0))
+;; Strips SemVer/PEP-440 local "+..." build metadata and newlines from a live tool version string.
+(def- clean-ver ((raw str)) -> str
+  (let* ((l (s/trim (car (s/split-lines raw)))) (p (string-find l "+" 0)))
+    (if (fx< p 0) l (sub l 0 p))))
+
+;; Collects and prints sanitized tool versions outside all timed regions.
+(def- probe-versions () -> (map str str) (!io !fs-ro !exec)
+  (let* ((gcc (env-or-path "CC" "/usr/bin/gcc")) (py (env-or-path "ALIEN_PYTHON_BIN" "/usr/bin/python3"))
+         (vg (clean-ver (checked (list gcc "--version") "gcc version")))
+         (vgo (clean-ver (checked (list "/usr/bin/go" "version") "Go version")))
+         (vn (clean-ver (checked (list "/usr/bin/node" "--version") "Node version")))
+         (vp (clean-ver (checked (list py "--version") "Python version"))))
+    (print vg) (print vgo) (print (cat "Node " vn)) (print vp)
+    (map "alien" "-O2 --strict-types" "c" vg "go" vgo "node" vn "python" vp)))
 
 ;; Pins the entire process tree and requires exact parity on every measured sample and sanitizer gate.
 (def- sample ((a Arm) (work str) (pin str) (tmp str) (hash str)) -> i64 !exec
@@ -85,56 +93,76 @@
   (if (fx= i n) out
     (rounds arms (fx+ i 1) n work cpu tmp hash (run-round arms i 0 work cpu tmp hash out))))
 
-;; Reports the median kernel duration in integer nanoseconds, plus the observed range.
-(def- summarize ((arms (list Arm)) (work str) (hash str) (out (map str (list i64)))) -> i64 !io
-  (if (null arms) 0
-    (let* ((name (arm-name (car arms))) (v (get-or out name nil)) (n (len v)))
-      (print (cat "median_ns " work " " name " " (str (nth (fxshr n 1) v)) " " (str (car v))
-               " " (str (nth (fx- n 1) v)) " " hash))
-      (summarize (cdr arms) work hash out))))
+;; Reports the median kernel duration in integer nanoseconds, plus the observed range, and builds the JSON arms map.
+(def- summarize ((arms (list Arm)) (work str) (hash str) (out (map str (list i64)))
+                 (acc (map str any))) -> (map str any) !io
+  (if (null arms) acc
+    (let* ((name (arm-name (car arms))) (v (get-or out name nil)) (n (len v))
+           (med (nth (fxshr n 1) v)) (lo (car v)) (hi (nth (fx- n 1) v))
+           (row (map "median_ns" med "median_ms" (f64/ (f64 med) 1000000.0)
+                     "min_ns" lo "max_ns" hi "samples_ns" (apply vec v))))
+      (print (cat "median_ns " work " " name " " (str med) " " (str lo) " " (str hi) " " hash))
+      (summarize (cdr arms) work hash out (put acc (bytes-ascii-downcase name) row)))))
 
 ;; All fixtures have independently pinned checksums, including suffix order, LCP and hit order.
-(def- workloads ((todo (list (pair str str))) (arms (list Arm)) (san Arm) (cpu str) (tmp str) (n i64)) -> i64 (!io !exec)
-  (if (null todo) 0
+(def- workloads ((todo (list (pair str str))) (arms (list Arm)) (san Arm) (cpu str) (tmp str) (n i64)
+                 (acc (map str any))) -> (map str any) (!io !exec)
+  (if (null todo) acc
     (let* ((w (car (car todo))) (hash (cdr (car todo))) (_ns (sample san w cpu tmp hash)))
       (print (cat "[PASS] " w " C ASan+UBSan+LSan; checksum " hash))
-      (summarize arms w hash (rounds arms 0 n w cpu tmp hash (map)))
-      (workloads (cdr todo) arms san cpu tmp n))))
+      (let* ((measured (rounds arms 0 n w cpu tmp hash (map)))
+             (arms-j (summarize arms w hash measured (map)))
+             (w-j (map "checksum" hash "arms" arms-j)))
+        (workloads (cdr todo) arms san cpu tmp n (put acc w w-j))))))
 
-;; Runs from one private directory and writes no generated files into the checkout.
-(def- perform ((root str) (src str) (tmp str) (cpu str) (n i64) (san-cc str)) -> i64 (!io !fs-ro !exec)
-  (let* ((all (build-arms root src tmp san-cc)) (arm (car all)) (san (nth 5 all)) (timed (list arm (nth 1 all) (nth 2 all) (nth 3 all) (nth 4 all))))
+;; Runs from one private directory and writes optional reproducible JSON when --out-json or ALIEN_OUT_JSON is set.
+(def- perform ((root str) (src str) (tmp str) (cpu str) (n i64) (out-json str) (san-cc str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((all (build-arms root src tmp san-cc)) (arm (car all)) (san (nth 5 all))
+         (timed (list arm (nth 1 all) (nth 2 all) (nth 3 all) (nth 4 all))))
     (checked (append (arm-argv arm) (list "prepare" tmp)) "fixture generation")
-    (versions)
-    (print (cat "CPU=" cpu " rounds=" (str n)))
-    (print (cat "uptime before: " (checked (list "uptime") "uptime")))
-    (workloads (list (cons "sa" "1741430071") (cons "fm" "1153655766")
-                 (cons "ac" "1282945994") (cons "fst" "1241733528")) timed san cpu tmp n)
-    (print (cat "uptime after: " (checked (list "uptime") "uptime")))
-    (print "ALL_BENCHMARKS_PASSED") 0))
+    (let* ((vers (probe-versions))
+           (up0 (checked (list "uptime") "uptime")))
+      (print (cat "CPU=" cpu " rounds=" (str n)))
+      (print (cat "uptime before: " up0))
+      (let* ((wls (workloads (list (cons "sa" "1741430071") (cons "fm" "1153655766")
+                                   (cons "ac" "1282945994") (cons "fst" "1241733528"))
+                             timed san cpu tmp n (map)))
+             (up1 (checked (list "uptime") "uptime")))
+        (print (cat "uptime after: " up1))
+        (if (fx> (len out-json) 0)
+          (let ((doc (map "suite" "automata" "cpu" (int cpu) "rounds" n "c_sanitizers" "pass"
+                          "tool_versions" vers "uptime_before" up0 "uptime_after" up1 "workloads" wls)))
+            (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
+              (error (cat "failed to write " out-json))
+              (print (cat "[OK] Wrote " out-json))))
+          nil)
+        (print "ALL_BENCHMARKS_PASSED") 0))))
 
-;; Requires one explicit CPU and an odd number of sample rounds.
-(def- parse ((xs (list str)) (cpu str) (n i64)) -> (pair str i64)
-  (cond ((null xs) (if (equal cpu "") (error "usage: run.aln --cpu N [--rounds 3]") (cons cpu n)))
+;; Parses --cpu N [--rounds R] [--out-json PATH] into #(cpu rounds out-json).
+(def- parse ((xs (list str)) (cpu str) (n i64) (out str)) -> (tuple str i64 str)
+  (cond ((null xs) (if (equal cpu "") (error "usage: run.aln --cpu N [--rounds 3] [--out-json PATH]") (vec cpu n out)))
         ((null (cdr xs)) (error "missing option value"))
         ((equal (car xs) "--cpu")
          (let* ((value (cadr xs)) (i (int value)))
-           (if (and (fixnump i) (fx>= i 0) (equal (str i) value)) (parse (cddr xs) value n) (error "invalid CPU"))))
+           (if (and (fixnump i) (fx>= i 0) (equal (str i) value)) (parse (cddr xs) value n out) (error "invalid CPU"))))
         ((equal (car xs) "--rounds")
          (let ((i (s/parse-pos-int (cadr xs))))
-           (if (and (fixnump i) (fx>= i 3) (fx<= i 11) (fx= (fxand i 1) 1)) (parse (cddr xs) cpu i)
+           (if (and (fixnump i) (fx>= i 3) (fx<= i 11) (fx= (fxand i 1) 1)) (parse (cddr xs) cpu i out)
              (error "rounds must be odd and between 3 and 11"))))
+        ((equal (car xs) "--out-json") (parse (cddr xs) cpu n (cadr xs)))
         (t (error (cat "unknown option " (car xs))))))
 
 ;; Preflights local tool dependencies before building or invoking any benchmark arm.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec)
-  (let* ((cfg (parse (cdr (sys-argv)) "" 3)) (src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((env-out (let ((v (sh/getenv "ALIEN_OUT_JSON"))) (if (stringp v) v "")))
+         (cfg (parse (cdr (sys-argv)) "" 3 env-out))
+         (src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
          (root (sh/dirname (sh/dirname src))))
     (if (not (available (list (cat root "/build/alien") "/usr/bin/gcc" "/usr/bin/go" "/usr/bin/node" "/usr/bin/python3"
                           "taskset" "timeout" "uptime" "mktemp" "chmod" "rm"))) 77
       (let* ((p (sp/probe-sanitizer-flags (sanitizer-flags) nil))
-             (cc (if (eq (car p) 'ok) (cdr p) (sh/which "clang.par"))))
+             (cc (if (eq (car p) 'ok) (cdr p) (sh/which "clang"))))
         (if (not (stringp cc)) (progn (print (cat "[SKIP] C sanitizer build: " (cdr p))) 77)
           (let ((tmp (sh/mktemp-dir "alien-automata-bench")))
             (if (not (stringp tmp)) (error "failed to make private scratch directory")
-              (let ((rc (perform root src tmp (car cfg) (cdr cfg) cc))) (sh/rm-rf tmp) rc))))))))
+              (let ((rc (perform root src tmp (at cfg 0) (at cfg 1) (at cfg 2) cc))) (sh/rm-rf tmp) rc))))))))

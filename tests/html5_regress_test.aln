@@ -250,8 +250,28 @@
                ((res/Err _) nil)))
             ((res/Err _) nil)))))))
 
+;; H1-sentinel: exercises scan1-pure, scan1-tag, scan1, and scan selector lists across distinct custom tag names.
+(def- build-custom-tags ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((nm (cat "xt" (str i)))
+           ((s1 !strbuf) (strbuf-push-str! sb (cat "<" nm (if (fx= i (fx- n 1)) " class=\"k\"" "") "></" nm ">"))))
+      (build-custom-tags (fx+ i 1) n s1))))
+
+;; Verifies exact tag matching for distinct custom tags across all four css_selector scan paths.
+(def- custom-tag-scans ((fails (list str))) -> (list str) !try
+  (let ((doc (doc-of (h/html-parse (cat "<!DOCTYPE html><body>" (build-custom-tags 0 512 (strbuf-new 8192)) "</body>")))))
+    (->> fails
+      (probe "custom tag scan1-pure exact match"
+        (lambda () -> bool (equal (map-tags doc (ids (css/css-query-all doc "xt511")) nil) (list "xt511"))))
+      (probe "custom tag scan1-tag exact match"
+        (lambda () -> bool (equal (map-tags doc (ids (css/css-query-all doc "body > xt511")) nil) (list "xt511"))))
+      (probe "custom tag scan1 tag+class exact match"
+        (lambda () -> bool (equal (map-tags doc (ids (css/css-query-all doc "xt511.k")) nil) (list "xt511"))))
+      (probe "custom tag scan selector-list exact match"
+        (lambda () -> bool (equal (map-tags doc (ids (css/css-query-all doc "xt510, xt511")) nil) (list "xt510" "xt511")))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
-  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety)))))
+  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety) (custom-tag-scans)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

@@ -3,6 +3,8 @@
 ;;; Optional dependencies and pinned versions are in README.md. Run from the repo root.
 (import sh :as sh)
 (import str :as s)
+(import bench :as stat)
+(import sjson :as json)
 
 ;; Associates an external executable with its fixed command prefix.
 (struct Arm (name str) (argv (list str)))
@@ -37,31 +39,73 @@
 (def- references () -> (list (pair str str))
   (list (cons "rs.enc" "rs.clean") (cons "rs.dec" "rs.msg") (cons "qr.enc" "qr.clean") (cons "qr.dec" "qr.msg")))
 
+;; Strips SemVer/PEP-440 local "+..." build metadata and newlines from a live tool version string.
+(def- clean-ver ((raw str)) -> str
+  (let* ((l (s/trim (car (s/split-lines raw)))) (p (string-find l "+" 0)))
+    (if (fx< p 0) l (sub l 0 p))))
+
+;; Stores per-arm raw nanosecond samples across all 4 workloads plus verified digests.
+(struct EccRec (samples (map str (list i64))) (shas (map str str)) (up0 str) (up1 str))
+
+;; Appends one parsed nanosecond sample to the map under key k.
+(def- rec-add ((m (map str (list i64))) (k str) (v i64)) -> (map str (list i64))
+  (put m k (cons v (map-get-or m k nil))))
+
 ;; Pins every arm to exactly the same logical CPU and verifies before publishing its sample.
-(def- sample ((a Arm) (root str) (cpu str) (round i64) (blocks str) (sha str) (pin str) (timeout str)) -> bool (!io !exec)
+(def- sample ((a Arm) (root str) (cpu str) (round i64) (blocks str) (sha str) (pin str) (timeout str)
+              (rec EccRec)) -> EccRec (!io !exec)
   (let* ((name (arm-name a)) (out (cat root "/" name))
          (args (if (equal name "alien") (list "--call" "main" "--args" (str (list root out blocks))) (list root out blocks)))
          (ms (step "." (list (cons "GOMAXPROCS" "1"))
                    (append (list timeout "--kill-after=5" "600" pin "-c" cpu) (append (arm-argv a) args))))
          (hashes (verify sha root out (references)))
-         (text (if (and (fx>= (len ms) 2) (fx= (byte ms 0) 34)) (sub ms 1 (fx- (len ms) 1)) ms)))
+         (text (if (and (fx>= (len ms) 2) (fx= (byte ms 0) 34)) (sub ms 1 (fx- (len ms) 1)) ms))
+         (nums (s/split-char text 32))
+         (hs (s/split-char (s/trim hashes) 32)))
     (print (cat (str round) " " name " " text " SHA256" hashes))
-    t))
+    (let* ((m0 (eccrec-samples rec))
+           (m1 (rec-add m0 (cat "rs_encode:" name) (s/parse-pos-int (nth 0 nums))))
+           (m2 (rec-add m1 (cat "rs_decode:" name) (s/parse-pos-int (nth 1 nums))))
+           (m3 (rec-add m2 (cat "qr_encode:" name) (s/parse-pos-int (nth 2 nums))))
+           (m4 (rec-add m3 (cat "qr_decode:" name) (s/parse-pos-int (nth 3 nums))))
+           (sh (map "rs_encode" (nth 0 hs) "rs_decode" (nth 1 hs) "qr_encode" (nth 2 hs) "qr_decode" (nth 3 hs))))
+      (make-eccrec m4 sh (eccrec-up0 rec) (eccrec-up1 rec)))))
 
 ;; Runs all contenders sequentially in the current round's order.
-(def- samples ((arms (list Arm)) (root str) (cpu str) (i i64) (blocks str) (sha str) (pin str) (timeout str)) -> bool (!io !exec)
-  (or (null arms)
-      (and (sample (car arms) root cpu i blocks sha pin timeout)
-           (samples (cdr arms) root cpu i blocks sha pin timeout))))
+(def- samples ((arms (list Arm)) (root str) (cpu str) (i i64) (blocks str) (sha str) (pin str) (timeout str)
+               (rec EccRec)) -> EccRec (!io !exec)
+  (if (null arms) rec
+    (samples (cdr arms) root cpu i blocks sha pin timeout
+             (sample (car arms) root cpu i blocks sha pin timeout rec))))
 
 ;; Cycles starting order between rounds and records load around every pass.
-(def- rounds ((arms (list Arm)) (root str) (cpu str) (i i64) (n i64) (blocks str) (sha str) (pin str) (timeout str) (uptime str)) -> bool (!io !exec)
-  (if (fx> i n) t
-    (progn
-      (print (cat "uptime before round " (str i) ": " (step "." nil (list uptime))))
-      (samples arms root cpu i blocks sha pin timeout)
-      (print (cat "uptime after round " (str i) ": " (step "." nil (list uptime))))
-      (rounds (append (cdr arms) (list (car arms))) root cpu (fx+ i 1) n blocks sha pin timeout uptime))))
+(def- rounds ((arms (list Arm)) (root str) (cpu str) (i i64) (n i64) (blocks str) (sha str) (pin str) (timeout str)
+              (uptime str) (rec EccRec)) -> EccRec (!io !exec)
+  (if (fx> i n) rec
+    (let* ((u0 (step "." nil (list uptime)))
+           (r0 (make-eccrec (eccrec-samples rec) (eccrec-shas rec) (if (equal (eccrec-up0 rec) "") u0 (eccrec-up0 rec)) u0)))
+      (print (cat "uptime before round " (str i) ": " u0))
+      (let* ((r1 (samples arms root cpu i blocks sha pin timeout r0))
+             (u1 (step "." nil (list uptime)))
+             (r2 (make-eccrec (eccrec-samples r1) (eccrec-shas r1) (eccrec-up0 r1) u1)))
+        (print (cat "uptime after round " (str i) ": " u1))
+        (rounds (append (cdr arms) (list (car arms))) root cpu (fx+ i 1) n blocks sha pin timeout uptime r2)))))
+
+;; Builds the arms sub-map for one ecc_qr workload with medians and raw nanosecond samples.
+(def- wl-arms-json ((wl str) (names (list str)) (samps (map str (list i64))) (acc (map str any))) -> (map str any)
+  (if (null names) acc
+    (let* ((a (car names)) (xs (reverse (map-get-or samps (cat wl ":" a) nil)))
+           (med (stat/median-i64 xs))
+           (row (map "median_ns" med "median_ms" (f64/ (f64 med) 1000000.0) "samples_ns" (apply vec xs))))
+      (wl-arms-json wl (cdr names) samps (put acc a row)))))
+
+;; Builds the full workloads JSON map for rs_encode, rs_decode, qr_encode, and qr_decode.
+(def- ecc-workloads-json ((wls (list str)) (names (list str)) (rec EccRec) (acc (map str any))) -> (map str any)
+  (if (null wls) acc
+    (let ((w (car wls)))
+      (ecc-workloads-json (cdr wls) names rec
+        (put acc w (map "sha256" (map-get-or (eccrec-shas rec) w "")
+                        "arms" (wl-arms-json w names (eccrec-samples rec) (map))))))))
 
 ;; Builds references in the private run directory; sanitizer instrumentation covers the C dependencies too.
 (def- build-c ((root str) (src str) (cc str) (sancc str)) -> bool !exec
@@ -81,14 +125,19 @@
   (let ((v (sh/getenv env-name)))
     (if (and (stringp v) (fx> (len v) 0) (sh/exec-p v)) v (require-tool name))))
 
-;; Preflights dependencies and executes the locally controlled, five-language comparison.
-(def- run ((root str) (src str) (cpu str) (n i64) (blocks str)) -> bool (!io !fs-ro !exec)
+;; Preflights dependencies and executes the locally controlled, five-language comparison with optional JSON output.
+(def- run ((root str) (src str) (cpu str) (n i64) (blocks str) (out-json str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((pin (require-tool "taskset")) (sha (require-tool "sha256sum")) (up (require-tool "uptime"))
          (timeout (require-tool "timeout")) (cc (require-env-tool "CC" "gcc")) (go (require-tool "go"))
          (node (require-env-tool "ALIEN_NODE_BIN" "node")) (python (require-env-tool "ALIEN_PYTHON_BIN" "python3"))
          (alien (alien-bin))
          (san (sh/getenv "ECCQR_SAN_CC")) (sancc (if (or (null san) (equal san "")) cc san))
-         (c (cat root "/c-arm")) (g (cat root "/go-arm")) (a (cat root "/alien-arm")))
+         (c (cat root "/c-arm")) (g (cat root "/go-arm")) (a (cat root "/alien-arm"))
+         (vers (map "alien" "-O2 --strict-types"
+                    "c" (cat (clean-ver (step "." nil (list cc "--version"))) " -O3 -march=native (libfec, qrcodegen 1.8.0, quirc 1.2)")
+                    "go" (cat (clean-ver (step "." nil (list go "version"))) " (gozxing 0.1.1)")
+                    "node" (cat (clean-ver (step "." nil (list node "--version"))) " (qrcode 1.5.4, @zxing/library 0.21.3)")
+                    "python" (cat (clean-ver (step "." nil (list python "--version"))) " (reedsolo 1.7.0, qrcode 8.2)"))))
     (step "." nil (list pin "-c" cpu up))
     (step "." nil (list node "-e" "if (require('qrcode/package.json').version !== '1.5.4' || require('@zxing/library/package.json').version !== '0.21.3') process.exit(1)"))
     (step "." nil (list python "-c" "from importlib.metadata import version; assert version('reedsolo') == '1.7.0' and version('qrcode') == '8.2'"))
@@ -103,10 +152,28 @@
     (print "C ASan+UBSan+LSan: pass")
     (print (cat "scratch=" root " cpu=" cpu " RS_blocks=" blocks " QR_symbols=200"))
     (print "round arm rs-encode-ns rs-decode-ns qr-encode-ns qr-decode-ns SHA256 (same order)")
-    (rounds (list (make-arm "alien" (list a)) (make-arm "c" (list c)) (make-arm "go" (list g))
-                  (make-arm "node" (list node "bench/ecc_qr/baseline.cjs"))
-                  (make-arm "python" (list python "bench/ecc_qr/baseline.py")))
-            root cpu 1 n blocks sha pin timeout up)))
+    (let* ((names (list "alien" "c" "go" "node" "python"))
+           (rec (rounds (list (make-arm "alien" (list a)) (make-arm "c" (list c)) (make-arm "go" (list g))
+                              (make-arm "node" (list node "bench/ecc_qr/baseline.cjs"))
+                              (make-arm "python" (list python "bench/ecc_qr/baseline.py")))
+                        root cpu 1 n blocks sha pin timeout up (make-eccrec (map) (map) "" ""))))
+      (if (fx> (len out-json) 0)
+        (let ((doc (map "suite" "ecc_qr" "cpu" (int cpu) "rounds" n "rs_blocks" (int blocks)
+                        "qr_symbols" 200 "c_sanitizers" "pass" "tool_versions" vers
+                        "uptime_before" (eccrec-up0 rec) "uptime_after" (eccrec-up1 rec)
+                        "workloads" (ecc-workloads-json (list "rs_encode" "rs_decode" "qr_encode" "qr_decode")
+                                                        names rec (map)))))
+          (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
+            (error (cat "failed to write " out-json))
+            (print (cat "[OK] Wrote " out-json))))
+        nil)
+      t)))
+
+;; Strips optional --out-json PATH from argv, returning (positional-args . out-json).
+(def- split-args ((xs (list str)) (pos (list str)) (out str)) -> (pair (list str) str)
+  (cond ((null xs) (cons (reverse pos) out))
+        ((and (equal (car xs) "--out-json") (pairp (cdr xs))) (split-args (cddr xs) pos (cadr xs)))
+        (t (split-args (cdr xs) (cons (car xs) pos) out))))
 
 ;; Accepts only decimal values in a small positive range for repeat and block counts.
 (def- positive ((text str) (max i64)) -> i64
@@ -114,14 +181,16 @@
     (if (and (not (null n)) (fx> n 0) (fx<= n max)) n 0)))
 
 ;; Uses a fresh subdirectory under the caller's scratch parent; never overwrites arbitrary files.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec)
-  (let ((args (cdr (sys-argv))))
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((env-out (let ((v (sh/getenv "ALIEN_OUT_JSON"))) (if (stringp v) v "")))
+         (parsed (split-args (cdr (sys-argv)) nil env-out))
+         (args (car parsed)) (out-json (cdr parsed)))
     (if (or (fx< (len args) 3) (fx> (len args) 5))
-      (progn (print "usage: ./bench/ecc_qr/run.aln <scratch-parent> <C-source-dir> <cpu> [rounds] [RS-blocks]") 2)
+      (progn (print "usage: ./bench/ecc_qr/run.aln <scratch-parent> <C-source-dir> <cpu> [rounds] [RS-blocks] [--out-json PATH]") 2)
       (let* ((parent (sh/realpath-existing (nth 0 args))) (src (sh/realpath-existing (nth 1 args)))
              (repeat (if (fx>= (len args) 4) (positive (nth 3 args) 20) 2))
              (blocks (if (fx= (len args) 5) (positive (nth 4 args) 47022) 47022)))
         (if (or (null parent) (null src) (fx= repeat 0) (fx= blocks 0))
           (progn (print "ecc_qr: invalid directory, round count, or block count") 2)
           (let ((root (step "." nil (list (require-tool "mktemp") "-d" "--" (cat parent "/eccqr.XXXXXX")))))
-            (if (run root src (nth 2 args) repeat (str blocks)) 0 1)))))))
+            (if (run root src (nth 2 args) repeat (str blocks) out-json) 0 1)))))))

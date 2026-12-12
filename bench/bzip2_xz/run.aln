@@ -4,6 +4,7 @@
 (import sh :as sh)
 (import str :as s)
 (import bench :as bench)
+(import sjson :as json)
 (import compress_bytes :as b)
 (import crypto :as crypto)
 (import result :as res)
@@ -83,18 +84,30 @@
       ((res/Err e) (res/Err e))
       ((res/Ok next) (rounds (append (cdr xs) (list (car xs))) t (fx- n 1) next)))))
 
-;; Prints median microseconds, throughput in payload MiB/s and the verified output byte count.
-(def- print-table ((xs (list Arm)) (d CodecMeasurements)) -> bool !io
-  (if (null xs) t
-    (let* ((a (car xs)) (k (key a)) (ns (bench/median-i64 (get (codecmeasurements-times d) k)))
-           (mbps (fx/ 2000000000 ns)))
-      (print (cat "| " k " | " (str (fx/ ns 1000)) " | " (str mbps) " | " (str (get (codecmeasurements-sizes d) k)) " |"))
-      (print-table (cdr xs) d))))
+;; Prints median microseconds, throughput in payload MiB/s and verified output bytes, returning JSON rows.
+(def- print-table ((xs (list Arm)) (d CodecMeasurements) (acc (list any))) -> (list any) !io
+  (if (null xs) (reverse acc)
+    (let* ((a (car xs)) (k (key a)) (samps (reverse (get (codecmeasurements-times d) k)))
+           (ns (bench/median-i64 samps)) (us (fx/ ns 1000)) (mbps (fx/ 2000000000 ns))
+           (sz (get (codecmeasurements-sizes d) k))
+           (row (map "format" (arm-codec a) "implementation" (arm-name a) "operation" (arm-op a)
+                     "median_ns" ns "median_us" us "median_ms" (f64/ (f64 ns) 1000000.0)
+                     "mib_s" mbps "output_bytes" sz "samples_ns" (apply vec samps))))
+      (print (cat "| " k " | " (str us) " | " (str mbps) " | " (str sz) " |"))
+      (print-table (cdr xs) d (cons row acc)))))
 
-;; Logs host load to identify results from a noisy time window.
-(def- uptime ((exe str)) -> bool (!io !fs-ro !exec)
+;; Logs host load and returns the trimmed uptime line for JSON provenance.
+(def- uptime ((exe str)) -> str (!io !fs-ro !exec)
   (let ((r (sh/exec-cmd (list exe) "")))
-    (if (fx= (at r 0) 0) (progn (print (s/trim (at r 1))) t) nil)))
+    (if (fx= (at r 0) 0) (let ((u (s/trim (at r 1)))) (print u) u) "")))
+
+;; Returns a sanitized single-line version string from an external command (stripping "+..." build metadata).
+(def- probe-ver ((argv (list str))) -> str !exec
+  (let* ((r (sh/exec-cmd argv ""))
+         (raw (if (fx> (len (s/trim (at r 1))) 0) (at r 1) (at r 2)))
+         (l (s/trim (car (s/split-lines raw))))
+         (p (string-find l "+" 0)))
+    (if (fx< p 0) l (sub l 0 p))))
 
 ;; A CPU-only, stdlib-only Go baseline is compiled once outside all measured samples.
 (def- go-arm ((dir str) (in str) (out str)) -> (list Arm) (!io !fs-ro !exec)
@@ -116,8 +129,8 @@
   (let ((r (sh/exec-timeout 90 nil argv "")))
     (if (fx= (at r 0) 0) t (progn (print (cat "[FAIL] setup: " (at r 1) (at r 2))) nil))))
 
-;; Prepares the exact 2 MiB source corpus and both reference inputs, then measures the interleaved runs.
-(def- run ((dir str) (cpu str) (n i64) (pin str) (up str) (bz str) (xz str)) -> i64 (!io !fs !fs-ro !exec)
+;; Prepares the exact 2 MiB source corpus and both reference inputs, measures interleaved runs, and writes optional JSON.
+(def- run ((dir str) (cpu str) (n i64) (out-json str) (pin str) (up str) (bz str) (xz str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((worker (sh/path-join dir "alien-codec")) (src (sh/path-join dir "source")) (out (sh/path-join dir "output"))
          (bzref (cat src ".bz2")) (xzref (cat src ".xz"))
          (data (b/repeat-pattern (read-file "src/xa_air_rt_w1_data.aln") 2097152))
@@ -131,24 +144,49 @@
                   (setup (arm-argv (tool-arm "CLI" "xz" "enc" xz src xzref xzref))))) 1
       (let* ((go (go-arm dir bzref out))
              (all (append (arms "bzip2" src bzref out worker bz py) (append go (arms "xz" src xzref out worker xz py))))
-             (t (make-trial pin cpu out src bz xz digest)))
+             (t (make-trial pin cpu out src bz xz digest))
+             (hex (crypto/hex-encode digest))
+             (gobin (sh/which "go"))
+             (vers (map "alien" "-O2 --strict-types"
+                        "bzip2" (probe-ver (list bz "--help"))
+                        "xz" (probe-ver (list xz "--version"))
+                        "go" (if (null gobin) "unavailable" (probe-ver (list gobin "version")))
+                        "python" (if (null py) "unavailable" (probe-ver (list py "--version"))))))
         (print "Go stdlib provides Bzip2 decode only; it has no XZ or Bzip2 encode arm.")
-        (print (cat "2 MiB input SHA-256: " (crypto/hex-encode digest) "; CPU " cpu "; " (str n) " rounds"))
-        (uptime up)
-        (match (rounds all t n (make-codecmeasurements (map) (map)))
-          ((res/Err e) (progn (print (cat "[FAIL] " e)) 1))
-          ((res/Ok measured)
-           (uptime up)
-           (print "| Format | Implementation | Operation | Median us | MiB/s | Output bytes |")
-           (print "|---|---|---|---:|---:|---:|")
-           (print-table all measured)
-           (if (and (null go) (not (null (sh/which "go")))) 1 0)))))))
+        (print (cat "2 MiB input SHA-256: " hex "; CPU " cpu "; " (str n) " rounds"))
+        (let ((up0 (uptime up)))
+          (match (rounds all t n (make-codecmeasurements (map) (map)))
+            ((res/Err e) (progn (print (cat "[FAIL] " e)) 1))
+            ((res/Ok measured)
+             (let ((up1 (uptime up)))
+               (print "| Format | Implementation | Operation | Median us | MiB/s | Output bytes |")
+               (print "|---|---|---|---:|---:|---:|")
+               (let ((rows (print-table all measured nil)))
+                 (if (fx> (len out-json) 0)
+                   (let ((doc (map "suite" "bzip2_xz" "cpu" (int cpu) "rounds" n "input_bytes" 2097152
+                                   "input_sha256" hex "c_sanitizers" "n/a (system bzip2/xz CLI)"
+                                   "tool_versions" vers "uptime_before" up0 "uptime_after" up1
+                                   "results" (apply vec rows))))
+                     (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
+                       (error (cat "failed to write " out-json))
+                       (print (cat "[OK] Wrote " out-json))))
+                   nil)
+                 (if (and (null go) (not (null gobin))) 1 0))))))))))
+
+;; Strips optional --out-json PATH from argv, returning (positional-args . out-json).
+(def- split-args ((xs (list str)) (pos (list str)) (out str)) -> (pair (list str) str)
+  (cond ((null xs) (cons (reverse pos) out))
+        ((and (equal (car xs) "--out-json") (pairp (cdr xs))) (split-args (cddr xs) pos (cadr xs)))
+        (t (split-args (cdr xs) (cons (car xs) pos) out))))
 
 ;; Uses only an explicit scratch directory and a caller-selected allowed CPU.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((args (cdr (sys-argv))) (bz (sh/which "bzip2")) (xz (sh/which "xz"))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env-out (let ((v (sh/getenv "ALIEN_OUT_JSON"))) (if (stringp v) v "")))
+         (parsed (split-args (cdr (sys-argv)) nil env-out))
+         (args (car parsed)) (out-json (cdr parsed))
+         (bz (sh/which "bzip2")) (xz (sh/which "xz"))
          (pin (sh/which "taskset")) (up (sh/which "uptime")))
-    (cond ((or (fx< (len args) 2) (fx> (len args) 3)) (progn (print "usage: run.aln SCRATCH CPU [ROUNDS]") 2))
+    (cond ((or (fx< (len args) 2) (fx> (len args) 3)) (progn (print "usage: run.aln SCRATCH CPU [ROUNDS] [--out-json PATH]") 2))
           ((null bz) (progn (print "[SKIP] Bzip2/XZ benchmark: bzip2 not found") 0))
           ((null xz) (progn (print "[SKIP] Bzip2/XZ benchmark: xz not found") 0))
           ((null pin) (progn (print "[SKIP] Bzip2/XZ benchmark: taskset not found") 0))
@@ -156,5 +194,5 @@
           (t (let* ((dir (sh/abs-path (car args))) (cpu (nth 1 args))
                     (n (if (fx= (len args) 3) (s/parse-int-strict (nth 2 args)) 7)))
                (if (and (numberp n) (fx>= n 1) (fx<= n 31) (sh/dir-p dir) (s/digits-p cpu))
-                 (run dir cpu n pin up bz xz)
+                 (run dir cpu n out-json pin up bz xz)
                  (progn (print "[FAIL] invalid scratch directory, CPU, or round count") 2)))))))

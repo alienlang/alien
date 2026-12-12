@@ -38,6 +38,10 @@ MsgPack and CBOR emit outputs at or below 4 MiB directly into sized affine build
 
 Every arm must match the pinned full SHA-256 of the output before it is timed. The `cbor` input and output digests differ. The timed processes still materialize the entire output but check only a 64-byte sample, so neither full hashing nor writing multi-megabyte files dominates the timing. Reported wall, user+system CPU and peak RSS are process-level medians from the shared Linux `wait4` adapter. They include process startup, fixture read and any schema initialization. `ALLOC_BYTES` is an Alien GC counter collected in a separate invocation, not a comparable cross-runtime heap statistic. Missing allocation counters for other arms are intentional.
 
+## Open Compiler Optimization Opportunities (Active WIP)
+
+- **Protobuf, MsgPack, CBOR, and CBOR-det (Active WIP vs C, Rust, and Go):** Alien beats Node V8 (6x-15x) and Python (8x-13x) across all four binary wire formats, while trailing the fixture-subset preorder-tape comparators in C, Rust, and Go. Closing the remaining gap requires compiler-level arena/scalar-replacement optimization over immutable decoded node trees (`PbMsg`, `MsgPackVal`, `CborVal`) and reducing process startup + whole-file I/O overhead on sub-15 ms CLI runs. Set `ALIEN_OUT_JSON=bench/wire/results.json` to regenerate [`results.json`](results.json) directly from `./bench/wire/run.aln`.
+
 ## Byte-for-byte regression
 
 The [differential corpus](../../tests/wire_diff_test.aln) emits exact Result diagnostics, decoded values and re-encoded bytes. It exercises 5,200 distinct framed inputs and their unframed variants per format, plus BigInt constructor cases. It includes short and overlong varints, malformed group ends, incompatible packing, UTF-8 boundaries, reserved tags, non-preferred float widths, indefinite CBOR, duplicate keys, and nesting and size caps.

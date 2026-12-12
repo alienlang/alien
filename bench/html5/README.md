@@ -26,28 +26,28 @@ PATH="$PWD/build:$PATH" ./bench/html5/run.aln /tmp/html5-bench [cpu] [rounds]
 Three interleaved rounds on pinned logical CPU 48 (`gcc 15.2.1 -O3`, `go1.27.3`, Node `v24.19.0`, Python `3.14.10`; see [`results.json`](results.json)). SHA-256 digests were identical across all five arms: parse `20701ec18413344b7465b67b7129e003bfa89d8dba2cd383f5f537de2ed371d2`, query `ae2290a71cc79887ff28419584b532cb6e5ab93601bfd740b491dd9ac4a207f1`, sanitize `6823c0f49bafe12b774e1a5ebba722dfbeb4e49689011480c59812228577e5f8`.
 
 - **Parse (2 MiB document, median ms):**
-  - **Alien `-O2`:** **37.2**
+  - **Alien `-O2`:** **36.5**
   - **C `-O3` (ASan/UBSan/LSan clean):** 6.2
-  - **Go:** 14.9
-  - **Node.js (V8):** 53.3
-  - **Python 3.14:** 483.1
+  - **Go:** 16.4
+  - **Node.js (V8):** 53.7
+  - **Python 3.14:** 488.6
 - **200 `querySelectorAll` queries (median ms):**
-  - **Alien `-O2`:** **96.3**
-  - **C `-O3` (ASan/UBSan/LSan clean):** 90.7
-  - **Go:** 181.4
-  - **Node.js (V8):** 263.6
-  - **Python 3.14:** 4,723.4
+  - **Alien `-O2`:** **137.6**
+  - **C `-O3` (ASan/UBSan/LSan clean):** 100.2
+  - **Go:** 211.4
+  - **Node.js (V8):** 313.9
+  - **Python 3.14:** 4,635.2
 - **Sanitize + serialize (median ms):**
-  - **Alien `-O2`:** **43.6**
+  - **Alien `-O2`:** **43.7**
   - **C `-O3` (ASan/UBSan/LSan clean):** 14.1
-  - **Go:** 22.0
-  - **Node.js (V8):** 113.9
-  - **Python 3.14:** 567.8
+  - **Go:** 23.8
+  - **Node.js (V8):** 114.7
+  - **Python 3.14:** 567.1
 
-Alien runs the complete WHATWG algorithms yet beats Node.js (1.43x on parse, 2.74x on queries, 2.61x on sanitize), Python 3 (13.0x, 49.0x, 13.0x), and Go on queries (1.88x faster than Go, within 1.06x of C `-O3`).
+Alien runs the complete WHATWG algorithms yet beats Node.js (1.47x on parse, 2.28x on queries, 2.62x on sanitize), Python 3 (13.4x, 33.7x, 13.0x), and Go on queries (1.54x faster than Go).
 
-## Open Compiler Optimization Opportunities
+## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Parse**: the tokenizer and spec tree-construction steps dispatch per token through the insertion-mode machine, reading and writing the `i64-vec` arena while passing attributes as lists. The profile-limited C and Go ports skip full WHATWG scope walks, active formatting reconstruction, and foster-parenting checks.
-- **Query**: right-to-left matching with an L2-compact packed `[id<<20|tag, cls, anc]` element index and ancestor bloom prefilter brings Alien within 1.06x of C `-O3`; remaining time is in attribute/class string scans and An+B sibling walks.
-- **Sanitize**: one fragment parse plus a single serialization pass that writes allowlisted elements and attributes straight from source slices.
+- **Parse (Active WIP vs C and Go):** the tokenizer and spec tree-construction steps dispatch per token through the insertion-mode machine, reading and writing the `i64-vec` arena while passing attributes as lists. The profile-limited C and Go ports skip full WHATWG scope walks, active formatting reconstruction, and foster-parenting checks.
+- **Query (Active WIP vs C):** right-to-left matching with an L2-compact packed `[id<<20|tag, cls, anc]` element index and ancestor bloom prefilter beats Go by 1.54x and Node by 2.28x; remaining time vs C `-O3` is in attribute/class string scans and An+B sibling walks.
+- **Sanitize (Active WIP vs C and Go):** one fragment parse plus a single serialization pass that writes allowlisted elements and attributes straight from source slices. Pass `--out-json bench/html5/results.json` (or set `ALIEN_OUT_JSON`) to regenerate [`results.json`](results.json) directly from `./bench/html5/run.aln`.
