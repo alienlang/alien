@@ -3083,7 +3083,16 @@ private func xaAcrRtAbiSpawnPublish() -> Any? {
                         [
                             "and",
                             ["or", [">", "ql", 1], ["==", "wake", 0]],
-                            ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0]
+                            [
+                                "or",
+                                ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0],
+                                [
+                                    "if",
+                                    [">", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_live_actors"]], 0], 256],
+                                    ["or", ["<=", "ql", 2], ["==", ["and", "ql", 255], 0]],
+                                    ["or", ["<=", "ql", 4], ["==", ["and", "ql", 15], 0]]
+                                ]
+                            ]
                         ],
                         ["call-void", "rt_acr_wake_sleeping_peer", "w"]
                     ]

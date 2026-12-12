@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 78 fns, 0 structs | 14 effectful]
+# [Alien pure view (python) | 81 fns, 0 structs | 14 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2915,10 +2915,50 @@ def xa_acr_selftest_x64_android():
     else:
         return "acr-x64-android-selftest ok (tc-r15 switch + poll, zero %gs / arch_prctl / blocked syscalls)"
 
+# True when nested S-expression `form` contains a sublist equal to `needle` (bounded worklist scan, Stage-0 safe).
+# local
+def xa_acr_c_form_has_sub_p(wl, needle):
+    if (wl is None):
+        return None
+    elif al_equal(head(wl), needle):
+        return True
+    elif pairp(head(wl)):
+        return xa_acr_c_form_has_sub_p(cons(head(head(wl)), cons(tail(head(wl)), tail(wl))), needle)
+    else:
+        return xa_acr_c_form_has_sub_p(tail(wl), needle)
+
+# Find named `(routine name ...)` form in `forms`, or nil.
+# local
+def xa_acr_c_find_routine(forms, name):
+    if (forms is None):
+        return None
+    elif (pairp(head(forms)) and
+        al_equal(str(head(head(forms))), "routine") and
+        al_equal(nth(1, head(forms)), name)):
+        return head(forms)
+    else:
+        return xa_acr_c_find_routine(tail(forms), name)
+
+# Verify rt_acr_spawn and rt_acr_deliver_msg preserve the ql <= 2 Dekker StoreLoad + napping-peer wake trigger.
+# local
+def xa_acr_c_check_dekker_peer_wake():
+    rforms = xa_acr_man_rt_forms(xa_acr_rt_manifest())
+    sp = xa_acr_c_find_routine(rforms, "rt_acr_spawn")
+    dl = xa_acr_c_find_routine(rforms, "rt_acr_deliver_msg")
+    ql_pat = [sym("<="), sym("ql"), 2]
+    if (not ((not (sp is None)) and
+        (not (dl is None)) and
+        al_truthy(xa_acr_c_form_has_sub_p([sp], ql_pat)) and
+        al_truthy(xa_acr_c_form_has_sub_p([dl], ql_pat)))):
+        raise RuntimeError("acr-selftest: rt_acr_spawn or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate")
+    else:
+        return True
+
 # Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
 # par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 # !caps: (!jit !io !try)
 def xa_acr_selftest_all():
+    _dk = xa_acr_c_check_dekker_peer_wake()
     r1 = xa_acr_selftest_manifest()
     _1 = xa_acr_c_show_selftest(r1)
     r2 = xa_acr_selftest_asm_signature()
