@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 95 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 113 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1595,7 +1595,18 @@ def xav_amir_call_post_st(ins: list[Any], prev_ins, st: XaiAmirSt, fn_name: str,
     keep = ((wcall ^ 65535) & 65535)
     naux_fx = (
         lambda cs_fx:
-            ((cs_fx | 1) if al_truthy(xav_rt_fx_ret_p(tgt)) else cs_fx)
+            (
+                (cs_fx | 1)
+                if (al_truthy(xav_rt_fx_ret_p(tgt)) or
+                    (al_truthy(writes_rax) and
+                        (not al_truthy(is_f64abi_tgt)) and
+                        stringp(tgt) and
+                        al_truthy((
+                            lambda fxm:
+                                (al_bool((not (fxm is None))) and al_bool((xav_norm_callee_fn(tgt) in fxm)))
+                        )(xav_rt_tbl(rt_tbls, 22, None)))))
+                else cs_fx
+            )
     )(((aux1 >> 16) & 49160))
     naux = xav_amir_pack_aux(0, naux_fx, 0)
     nnfx0 = (nfx & keep)
@@ -2822,8 +2833,26 @@ def xav_amir_block_succs(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, lli
     succs, is_jtbl, err, disp, _jlidx = xav_amir_block_succs_site(b, nb, bmap, imap, llist, l2b, fn_name, has_jtbl_meta, jtbl_map)
     return (succs, is_jtbl, err, disp)
 
+# Refine each rbp slot offset in `slots` to `'fx` when it currently holds a tagged Alien value (`nil`, `'nfx`, `'nfx-nil`, `'fx`).
+# local
+def xav_amir_refine_fx_slots(slots: XaiIntList, rs: XaiRslotsMap) -> XaiRslotsMap:
+    if (slots is None):
+        return rs
+    else:
+        off = head(slots)
+        rtag = xav_rs_get(rs, off)
+        rs1 = (
+            xav_rs_put(rs, off, sym("fx"))
+            if ((rtag is None) or
+                al_eq(rtag, sym("nfx")) or
+                al_eq(rtag, sym("nfx-nil")) or
+                al_eq(rtag, sym("fx")))
+            else rs
+        )
+        return xav_amir_refine_fx_slots(tail(slots), rs1)
+
 # Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance, `nfx`, value kinds and the re-tested frame
-# slot `fx-slot` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
+# slots `fx-slots` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
 # / `mv-marker-ok` (4096) along `fall-blk`.
 def xav_amir_make_edges_fx(succs: XaiIntList, st: XaiAmirSt, fall_blk: int, fx_blk: int, fx_mask: int, fx_slot, z_blk: int, z_mask: int, catch_fall_p: bool, mv_fall_p: bool, acc: XaiEdgeList) -> XaiEdgeList:
     if (succs is None):
@@ -2859,53 +2888,42 @@ def xav_amir_make_edges_fx(succs: XaiIntList, st: XaiAmirSt, fall_blk: int, fx_b
                                                                             (
                                                                                 lambda nvk:
                                                                                     (
-                                                                                        lambda rtag:
+                                                                                        lambda nrs:
                                                                                             (
-                                                                                                lambda nrs:
+                                                                                                lambda ncd0:
                                                                                                     (
-                                                                                                        lambda ncd0:
-                                                                                                            (
-                                                                                                                lambda ncd:
-                                                                                                                    xav_amir_st_cfi_of(
-                                                                                                                        xav_amir_mk_st(
-                                                                                                                            al_at(st, 0),
-                                                                                                                            al_at(st, 1),
-                                                                                                                            nfl,
-                                                                                                                            al_at(st, 3),
-                                                                                                                            al_at(st, 4),
-                                                                                                                            nvk,
-                                                                                                                            nrs,
-                                                                                                                            al_at(st, 7),
-                                                                                                                            naux,
-                                                                                                                            nnfx,
-                                                                                                                            al_at(st, 10),
-                                                                                                                            al_at(st, 11),
-                                                                                                                            al_at(st, 12),
-                                                                                                                            ncd
-                                                                                                                        ),
-                                                                                                                        st
-                                                                                                                    )
-                                                                                                            )((xav_cd_clr_ptr60(ncd0, fvm) if al_truthy(do_fx) else ncd0))
-                                                                                                    )((
-                                                                                                            lambda cd:
-                                                                                                                ((cd & (262 ^ -1)) if (al_truthy(do_mv) and (not al_num_eq((cd & 262), 0))) else cd)
-                                                                                                        )(al_at(st, 13)))
+                                                                                                        lambda ncd:
+                                                                                                            xav_amir_st_cfi_of(
+                                                                                                                xav_amir_mk_st(
+                                                                                                                    al_at(st, 0),
+                                                                                                                    al_at(st, 1),
+                                                                                                                    nfl,
+                                                                                                                    al_at(st, 3),
+                                                                                                                    al_at(st, 4),
+                                                                                                                    nvk,
+                                                                                                                    nrs,
+                                                                                                                    al_at(st, 7),
+                                                                                                                    naux,
+                                                                                                                    nnfx,
+                                                                                                                    al_at(st, 10),
+                                                                                                                    al_at(st, 11),
+                                                                                                                    al_at(st, 12),
+                                                                                                                    ncd
+                                                                                                                ),
+                                                                                                                st
+                                                                                                            )
+                                                                                                    )((xav_cd_clr_ptr60(ncd0, fvm) if al_truthy(do_fx) else ncd0))
                                                                                             )((
-                                                                                                    xav_rs_put(al_at(st, 6), fx_slot, sym("fx"))
-                                                                                                    if (al_truthy(do_fx1) and
-                                                                                                        (not al_num_eq(fvm, 0)) and
-                                                                                                        (not (fx_slot is None)) and
-                                                                                                        al_truthy(xav_flag_pm(fl0, 1)) and
-                                                                                                        ((rtag is None) or
-                                                                                                            al_eq(rtag, sym("nfx")) or
-                                                                                                            al_eq(rtag, sym("nfx-nil")) or
-                                                                                                            al_eq(rtag, sym("fx"))))
-                                                                                                    else al_at(st, 6)
-                                                                                                ))
+                                                                                                    lambda cd:
+                                                                                                        ((cd & (262 ^ -1)) if (al_truthy(do_mv) and (not al_num_eq((cd & 262), 0))) else cd)
+                                                                                                )(al_at(st, 13)))
                                                                                     )((
-                                                                                            xav_rs_get(al_at(st, 6), fx_slot)
-                                                                                            if (al_truthy(do_fx1) and (not al_num_eq(fvm, 0)) and (not (fx_slot is None)))
-                                                                                            else True
+                                                                                            xav_amir_refine_fx_slots((fx_slot if pairp(fx_slot) else [fx_slot]), al_at(st, 6))
+                                                                                            if (al_truthy(do_fx1) and
+                                                                                                (not al_num_eq(fvm, 0)) and
+                                                                                                (not (fx_slot is None)) and
+                                                                                                al_truthy(xav_flag_pm(fl0, 1)))
+                                                                                            else al_at(st, 6)
                                                                                         ))
                                                                             )((xav_vk_fx_mask_loop(al_at(st, 5), fvm, 0) if al_truthy(do_fx) else al_at(st, 5)))
                                                                     )(((al_at(st, 9) & nfxm) if al_truthy(do_fx) else al_at(st, 9)))
@@ -3423,7 +3441,7 @@ def xav_amir_wl_run(nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist: list[Any]
 # runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
 # with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
 # (xav-cfe-en-p; only a reader's self transfers consult it).
-# Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 22-slot vec `rt-tbls`.
+# Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 23-slot vec `rt-tbls` (slot 22 = `fn-fxret`).
 # local
 def xav_amir_fn_rt_tbls(rt_tbls: Any, fn_name: str) -> list[Any]:
     mnhr = xav_rt_tbl(rt_tbls, 5, None)
@@ -3434,6 +3452,7 @@ def xav_amir_fn_rt_tbls(rt_tbls: Any, fn_name: str) -> list[Any]:
     t2b = (t2m.get(fn_name) if ((not (t2m is None)) and (fn_name in t2m)) else 0)
     mip = xav_rt_tbl(rt_tbls, 13, None)
     in_ip = (al_bool((not (mip is None))) and al_bool((fn_name in mip)))
+    fxr = xav_rt_tbl(rt_tbls, 22, None)
     if (vecp(rt_tbls) and (al_len(rt_tbls) >= 22)):
         return [
             al_at(rt_tbls, 0),
@@ -3457,7 +3476,8 @@ def xav_amir_fn_rt_tbls(rt_tbls: Any, fn_name: str) -> list[Any]:
             in_nhr,
             in_rm,
             t2b,
-            in_ip
+            in_ip,
+            fxr
         ]
     else:
         return [
@@ -3482,7 +3502,8 @@ def xav_amir_fn_rt_tbls(rt_tbls: Any, fn_name: str) -> list[Any]:
             in_nhr,
             in_rm,
             t2b,
-            in_ip
+            in_ip,
+            fxr
         ]
 
 # Verify one x86-64 AIR MIR function entry (stack balance, R1-R4, jump tables, CFI, and closure-environment roots).
@@ -3794,6 +3815,11 @@ def xav_verify_air_form_rt(form, rt_tbls: Any):
                             if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
                             else {}
                         )
+                        fn_fxret = (
+                            xav_amir_compute_fxret(mir_fns, icache)
+                            if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
+                            else {}
+                        )
                         dump_no_tc = (
                             xav_amir_dump_no_tc_p(mir_fns)
                             if ((not (mir_fns is None)) and (dup_err is None) and (b_err is None))
@@ -3821,7 +3847,8 @@ def xav_verify_air_form_rt(form, rt_tbls: Any):
                             None,
                             None,
                             0,
-                            None
+                            None,
+                            fn_fxret
                         ]
                         ok_m, msg_m, m_fns, m_insts = ((True, "OK", 0, 0) if (mir_fns is None) else ((None, dup_err, 0, 0) if (not (dup_err is None)) else ((None, b_err, 0, 0) if (not (b_err is None)) else xav_amir_verify_fns_loop(mir_fns, fn_entries, tbls, code_lbls, 0, 0))))
                         if (ok_m is None):
@@ -3913,4 +3940,396 @@ def xav_verify_lisp_air_rt(comp: str, lisp_path: str, td: str, tag: str, m4b_p: 
         return (None, msg_d, 0, 0, 0)
     else:
         return xav_verify_air_file_rt(ap, rt_tbls)
+
+# True when `v` is an exact integer (never f64) whose low 3 bits are zero (a tagged fixnum / 8-byte aligned offset).
+# local
+def xav_fxret_imm8_p(v) -> bool:
+    return (numberp(v) and (al_bool((not f64p(v))) and al_equal((v % 8), 0)))
+
+# True when GPR `r` (0..15) is marked proven low-3-bits-zero in 16-bit mask `fxm`.
+# local
+def xav_fxret_has_p(fxm: int, r) -> bool:
+    return (
+        (al_bool((r >= 0)) and (al_bool((r < 16)) and al_bool((not al_num_eq((fxm & xav_bitm(r)), 0)))))
+        if al_truthy(fixnump(r))
+        else None
+    )
+
+# Set GPR `r`'s bit in `fxm`, never marking rsp (4) or rbp (5) as fixnums.
+# local
+def xav_fxret_set(fxm: int, r) -> int:
+    if (al_truthy(fixnump(r)) and
+        (r >= 0) and
+        (r < 16) and
+        (not al_num_eq(r, 4)) and
+        (not al_num_eq(r, 5))):
+        return (fxm | xav_bitm(r))
+    else:
+        return fxm
+
+# Step `fxm` across one non-call MIR instruction (fail closed via xav-gpr-write-superset on every unmodeled opcode).
+# local
+def xav_fxret_step_noncall(ins: list[Any], fxm: int) -> int:
+    op = head(ins)
+    base = (fxm & ((xav_gpr_write_superset(ins) ^ 65535) & 65535))
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 1):
+        if al_truthy(xav_fxret_has_p(fxm, xav_i2(ins))):
+            return xav_fxret_set(base, xav_i1(ins))
+        else:
+            return base
+    elif al_equal(__xar_case_k, 4):
+        if al_truthy(xav_fxret_imm8_p(xav_i2(ins))):
+            return xav_fxret_set(base, xav_i1(ins))
+        else:
+            return base
+    elif al_equal(__xar_case_k, 163):
+        d = xav_i1(ins)
+        s = xav_i2(ins)
+        if (al_equal(d, s) or (al_truthy(xav_fxret_has_p(fxm, d)) and al_truthy(xav_fxret_has_p(fxm, s)))):
+            return xav_fxret_set(base, d)
+        else:
+            return base
+    elif al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25):
+        if (al_truthy(xav_fxret_has_p(fxm, xav_i1(ins))) and al_truthy(xav_fxret_has_p(fxm, xav_i2(ins)))):
+            return xav_fxret_set(base, xav_i1(ins))
+        else:
+            return base
+    elif al_equal(__xar_case_k, 26):
+        if (al_truthy(xav_fxret_has_p(fxm, xav_i1(ins))) or al_truthy(xav_fxret_has_p(fxm, xav_i2(ins)))):
+            return xav_fxret_set(base, xav_i1(ins))
+        else:
+            return base
+    elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33):
+        if (al_truthy(xav_fxret_has_p(fxm, xav_i1(ins))) and al_truthy(xav_fxret_imm8_p(xav_i2(ins)))):
+            return xav_fxret_set(base, xav_i1(ins))
+        else:
+            return base
+    elif al_equal(__xar_case_k, 31):
+        if (al_truthy(xav_fxret_has_p(fxm, xav_i1(ins))) or al_truthy(xav_fxret_imm8_p(xav_i2(ins)))):
+            return xav_fxret_set(base, xav_i1(ins))
+        else:
+            return base
+    elif al_equal(__xar_case_k, 34):
+        sh = xav_i2(ins)
+        if (al_truthy(xav_fxret_has_p(fxm, xav_i1(ins))) or (al_truthy(fixnump(sh)) and ((sh & 63) >= 3))):
+            return xav_fxret_set(base, xav_i1(ins))
+        else:
+            return base
+    elif al_equal(__xar_case_k, 56):
+        if al_truthy(xav_fxret_has_p(fxm, xav_i1(ins))):
+            return xav_fxret_set(base, xav_i1(ins))
+        else:
+            return base
+    elif al_equal(__xar_case_k, 76):
+        if (al_truthy(xav_fxret_has_p(fxm, xav_i2(ins))) and al_truthy(xav_fxret_has_p(fxm, xav_i3(ins)))):
+            return xav_fxret_set(base, xav_i2(ins))
+        else:
+            return base
+    elif al_equal(__xar_case_k, 77):
+        if (al_truthy(xav_fxret_has_p(fxm, xav_i2(ins))) or al_truthy(xav_fxret_imm8_p(xav_i3(ins)))):
+            return xav_fxret_set(base, xav_i1(ins))
+        else:
+            return base
+    elif al_equal(__xar_case_k, 14):
+        if (al_truthy(xav_fxret_has_p(fxm, xav_i2(ins))) and al_truthy(xav_fxret_imm8_p(xav_i3(ins)))):
+            return xav_fxret_set(base, xav_i1(ins))
+        else:
+            return base
+    elif al_equal(__xar_case_k, 148):
+        sc = xav_i4(ins)
+        if (al_truthy(xav_fxret_has_p(fxm, xav_i2(ins))) and
+            al_truthy(xav_fxret_imm8_p(xav_i5(ins))) and
+            al_truthy(fixnump(sc)) and
+            ((sc >= 3) or al_truthy(xav_fxret_has_p(fxm, xav_i3(ins))))):
+            return xav_fxret_set(base, xav_i1(ins))
+        else:
+            return base
+    else:
+        return base
+
+# Execute basic block `[i, e)` under candidate fixnum-return set `fxset`: `(values trap-p fxm-out deps)`.
+# local
+def xav_fxret_exec_blk(i: int, e: int, imap: XaiInstVec, fxm: int, fxset: XaiStrSet, deps: list[Any]) -> tuple[bool, int, list[Any]]:
+    if (i >= e):
+        return (None, fxm, deps)
+    else:
+        ins = al_at(imap, i)
+        op = head(ins)
+        if al_num_eq(op, 9):
+            tgt = xav_i1(ins)
+            if al_truthy(xav_trap_label_p(tgt)):
+                return (True, 0, deps)
+            elif al_truthy(xav_rt_fx_ret_p(tgt)):
+                return xav_fxret_exec_blk(al_wrap((i + 1)), e, imap, ((fxm & 49160) | 1), fxset, deps)
+            elif (stringp(tgt) and
+                (not al_truthy(xav_str_ends_with_p(tgt, "$f64"))) and
+                (not al_truthy(xav_str_starts_with_p(tgt, "rt_"))) and
+                (xav_norm_callee_fn(tgt) in fxset)):
+                nt = xav_norm_callee_fn(tgt)
+                return xav_fxret_exec_blk(al_wrap((i + 1)), e, imap, ((fxm & 49160) | 1), fxset, cons(nt, deps))
+            else:
+                return xav_fxret_exec_blk(al_wrap((i + 1)), e, imap, (fxm & 49160), fxset, deps)
+        elif al_num_eq(op, 59):
+            return xav_fxret_exec_blk(al_wrap((i + 1)), e, imap, (fxm & 49160), fxset, deps)
+        else:
+            return xav_fxret_exec_blk(al_wrap((i + 1)), e, imap, xav_fxret_step_noncall(ins, fxm), fxset, deps)
+
+# Detect `[(25 r r2)] (13|31 r 7) [(140 cc f) (141 f)] (5|6 "e"|"ne" tgt)` at end of `[s, e)`: `(values zf-blk add-m)`.
+# local
+def xav_fxret_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall: int, nb: int) -> tuple[int, int]:
+    i0 = al_wrap((e - 1))
+    if (i0 <= s):
+        return (-1, 0)
+    else:
+        last = al_at(imap, i0)
+        lop = head(last)
+        if (not (al_num_eq(lop, 5) or al_num_eq(lop, 6))):
+            return (-1, 0)
+        else:
+            cc = xav_i1(last)
+            tgt = xav_i2(last)
+            zf_blk = (al_map_get_or(l2b, xav_lbl_key(tgt), -1) if al_equal(cc, "e") else ((fall if (fall < nb) else -1) if al_equal(cc, "ne") else -1))
+            if (zf_blk < 0):
+                return (-1, 0)
+            else:
+                k, kill_m = xav_fx_guard_pre_jcc(imap, s, i0)
+                if (k < s):
+                    return (-1, 0)
+                else:
+                    ins1 = al_at(imap, k)
+                    op1 = head(ins1)
+                    r = (
+                        xav_i1(ins1)
+                        if ((al_num_eq(op1, 13) or al_num_eq(op1, 31)) and al_equal(xav_i2(ins1), 7))
+                        else -1
+                    )
+                    if (r < 0):
+                        return (-1, 0)
+                    else:
+                        m0 = xav_fxret_set(0, r)
+                        m1 = (
+                            xav_fxret_set(m0, xav_i2(al_at(imap, al_wrap((k - 1)))))
+                            if ((k > s) and
+                                al_truthy((
+                                    lambda p:
+                                        (al_bool(al_num_eq(head(p), 25)) and al_equal(xav_i1(p), r))
+                                )(al_at(imap, al_wrap((k - 1))))))
+                            else m0
+                        )
+                        return (zf_blk, (m1 & ((kill_m ^ 65535) & 65535)))
+
+# Join outgoing mask `fm` into block `sb` of `inm`, enqueueing `sb` onto `wl` when its MUST-mask changes.
+# local
+def xav_fxret_push(sb: int, fm: int, inm: list[Any], wl: XaiIntList) -> tuple[list[Any], XaiIntList]:
+    old = al_at(inm, sb)
+    if (old is None):
+        return (map_put(inm, sb, fm), cons(sb, wl))
+    else:
+        j = (old & fm)
+        if al_num_eq(j, old):
+            return (inm, wl)
+        else:
+            return (map_put(inm, sb, j), cons(sb, wl))
+
+# Enqueue all local jump-table successors `succs` with mask `fm`.
+# local
+def xav_fxret_push_all(succs: XaiIntList, fm: int, inm: list[Any], wl: XaiIntList) -> tuple[list[Any], XaiIntList]:
+    if (succs is None):
+        return (inm, wl)
+    else:
+        inm1, wl1 = xav_fxret_push(head(succs), fm, inm, wl)
+        return xav_fxret_push_all(tail(succs), fm, inm1, wl1)
+
+# Check whether a non-local tail transfer target `tgt` is a trap, proven fx runtime helper, or user fn in `fxset`.
+# local
+def xav_fxret_tail_ok(tgt, fxset: XaiStrSet, deps: list[Any]) -> tuple[bool, list[Any]]:
+    if (al_truthy(xav_trap_label_p(tgt)) or al_truthy(xav_rt_fx_ret_p(tgt))):
+        return (True, deps)
+    elif (stringp(tgt) and
+        (not al_truthy(xav_str_ends_with_p(tgt, "$f64"))) and
+        (not al_truthy(xav_str_starts_with_p(tgt, "rt_"))) and
+        (xav_norm_callee_fn(tgt) in fxset)):
+        return (True, cons(xav_norm_callee_fn(tgt), deps))
+    else:
+        return (None, deps)
+
+# Bounded forward MUST-dataflow worklist proving every reachable return/tail-call of one function returns a fixnum.
+# local
+def xav_fxret_wl(wl: XaiIntList, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist: list[Any], l2b: XaiStrIntMap, fn_name: str, has_jt: bool, jmap: XaiJtblMap, fxset: XaiStrSet, inm: list[Any], deps: list[Any], steps: int) -> tuple[bool, list[Any]]:
+    if (wl is None):
+        return (True, deps)
+    elif (steps <= 0):
+        return (None, None)
+    else:
+        b = head(wl)
+        rem = tail(wl)
+        rng = al_at(bmap, b)
+        s = head(rng)
+        e = tail(rng)
+        fm0 = al_at(inm, b)
+        if (s >= e):
+            if (al_wrap((b + 1)) >= nb):
+                return (None, None)
+            else:
+                inm1, wl1 = xav_fxret_push(al_wrap((b + 1)), fm0, inm, rem)
+                return xav_fxret_wl(wl1, nb, bmap, imap, llist, l2b, fn_name, has_jt, jmap, fxset, inm1, deps, al_wrap((steps - 1)))
+        else:
+            trap_p, fm, deps1 = xav_fxret_exec_blk(s, e, imap, fm0, fxset, deps)
+            if al_truthy(trap_p):
+                return xav_fxret_wl(rem, nb, bmap, imap, llist, l2b, fn_name, has_jt, jmap, fxset, inm, deps1, al_wrap((steps - 1)))
+            else:
+                last = al_at(imap, al_wrap((e - 1)))
+                lop = head(last)
+                if al_num_eq(lop, 21):
+                    if al_truthy(xav_fxret_has_p(fm, 0)):
+                        return xav_fxret_wl(rem, nb, bmap, imap, llist, l2b, fn_name, has_jt, jmap, fxset, inm, deps1, al_wrap((steps - 1)))
+                    else:
+                        return (None, None)
+                elif (al_num_eq(lop, 7) or al_num_eq(lop, 8)):
+                    tgt = xav_i1(last)
+                    tk = xav_lbl_key(tgt)
+                    if (tk in l2b):
+                        inm1, wl1 = xav_fxret_push(l2b.get(tk), fm, inm, rem)
+                        return xav_fxret_wl(wl1, nb, bmap, imap, llist, l2b, fn_name, has_jt, jmap, fxset, inm1, deps1, al_wrap((steps - 1)))
+                    else:
+                        tok, deps2 = xav_fxret_tail_ok(tgt, fxset, deps1)
+                        if al_truthy(tok):
+                            return xav_fxret_wl(rem, nb, bmap, imap, llist, l2b, fn_name, has_jt, jmap, fxset, inm, deps2, al_wrap((steps - 1)))
+                        else:
+                            return (None, None)
+                elif (al_num_eq(lop, 5) or al_num_eq(lop, 6)):
+                    tgt = xav_i2(last)
+                    tk = xav_lbl_key(tgt)
+                    fall = al_wrap((b + 1))
+                    if (fall >= nb):
+                        return (None, None)
+                    else:
+                        zf_blk, add_m = xav_fxret_guard_edge(imap, s, e, l2b, fall, nb)
+                        fm_fall = ((fm | add_m) if al_num_eq(fall, zf_blk) else fm)
+                        inm1, wl1 = xav_fxret_push(fall, fm_fall, inm, rem)
+                        if (tk in l2b):
+                            tb = l2b.get(tk)
+                            fm_t = ((fm | add_m) if al_num_eq(tb, zf_blk) else fm)
+                            inm2, wl2 = xav_fxret_push(tb, fm_t, inm1, wl1)
+                            return xav_fxret_wl(wl2, nb, bmap, imap, llist, l2b, fn_name, has_jt, jmap, fxset, inm2, deps1, al_wrap((steps - 1)))
+                        else:
+                            tok, deps2 = xav_fxret_tail_ok(tgt, fxset, deps1)
+                            if al_truthy(tok):
+                                return xav_fxret_wl(wl1, nb, bmap, imap, llist, l2b, fn_name, has_jt, jmap, fxset, inm1, deps2, al_wrap((steps - 1)))
+                            else:
+                                return (None, None)
+                elif al_num_eq(lop, 60):
+                    succs, is_jt, jerr, _d = xav_amir_block_succs(b, nb, bmap, imap, llist, l2b, fn_name, has_jt, jmap)
+                    if (al_truthy(is_jt) and (jerr is None)):
+                        inm1, wl1 = xav_fxret_push_all(succs, fm, inm, rem)
+                        return xav_fxret_wl(wl1, nb, bmap, imap, llist, l2b, fn_name, has_jt, jmap, fxset, inm1, deps1, al_wrap((steps - 1)))
+                    else:
+                        return (None, None)
+                else:
+                    if (al_wrap((b + 1)) >= nb):
+                        return (None, None)
+                    else:
+                        inm1, wl1 = xav_fxret_push(al_wrap((b + 1)), fm, inm, rem)
+                        return xav_fxret_wl(wl1, nb, bmap, imap, llist, l2b, fn_name, has_jt, jmap, fxset, inm1, deps1, al_wrap((steps - 1)))
+
+# Seed worklist root blocks `ks` (entry block 0 and all address-taken handler blocks) with conservative mask 0.
+# local
+def xav_fxret_seed_roots(ks: XaiIntList, inm: list[Any]) -> list[Any]:
+    if (ks is None):
+        return inm
+    else:
+        return xav_fxret_seed_roots(tail(ks), map_put(inm, head(ks), 0))
+
+# Verify whether one MIR function entry `fe` always returns a fixnum under `fxset`: `(values ok deps)`.
+# local
+def xav_fxret_check_fn(fe, icache: dict[Any, Any], fxset: XaiStrSet) -> tuple[bool, list[Any]]:
+    fn_name = str(nth(0, fe))
+    idx_res = (icache.get(fn_name) if (fn_name in icache) else xav_index_fn(nth(4, fe)))
+    n = nth(0, idx_res)
+    imap = nth(1, idx_res)
+    bmap = nth(2, idx_res)
+    nb = nth(3, idx_res)
+    l2b = nth(4, idx_res)
+    llist = nth(5, idx_res)
+    if ((nb <= 0) or al_truthy(xav_str_ends_with_p(fn_name, "$f64"))):
+        return (None, None)
+    else:
+        has_jt = al_bool(al_num_eq(xav_list_len(fe), 6))
+        jmap = (
+            (
+                lambda jok, _je, jm, _cl:
+                    (jm if al_truthy(jok) else {})
+            )(*(xav_amir_build_jtbl_map(nth(5, fe), l2b, fn_name, {}, {})))
+            if al_truthy(has_jt)
+            else {}
+        )
+        roots = cons(0, map_keys(xav_eq_addr_blks(imap, 0, n, l2b, {})))
+        inm = xav_fxret_seed_roots(roots, ([None] * nb))
+        return xav_fxret_wl(roots, nb, bmap, imap, llist, l2b, fn_name, has_jt, jmap, fxset, inm, None, al_wrap((1000 + al_wrap((64 * nb)))))
+
+# Seed the initial greatest-fixed-point candidate set with every non-$f64 user function entry in `fents`.
+# local
+def xav_fxret_init_set(fents: list[Any], acc: XaiStrSet) -> XaiStrSet:
+    if (not pairp(fents)):
+        return acc
+    elif (not pairp(head(fents))):
+        return xav_fxret_init_set(tail(fents), acc)
+    else:
+        nm = str(nth(0, head(fents)))
+        return xav_fxret_init_set(tail(fents), (
+            acc
+            if (al_truthy(xav_str_ends_with_p(nm, "$f64")) or al_truthy(xav_str_starts_with_p(nm, "rt_")))
+            else map_put(acc, nm, True)
+        ))
+
+# True when every callee recorded in `deps` remains in `fxset`.
+# local
+def xav_fxret_deps_ok_p(deps: list[Any], fxset: XaiStrSet) -> bool:
+    if (deps is None):
+        return True
+    elif (not (head(deps) in fxset)):
+        return None
+    else:
+        return xav_fxret_deps_ok_p(tail(deps), fxset)
+
+# One pruning pass of `fn-fx-ret`, re-checking only functions on pass 1 or whose recorded callee deps shrank.
+# local
+def xav_fxret_pass(fents: list[Any], icache: dict[Any, Any], fxset: XaiStrSet, depm: dict[Any, Any], first_p: bool, chg: bool) -> tuple[XaiStrSet, dict[Any, Any], bool]:
+    if (not pairp(fents)):
+        return (fxset, depm, chg)
+    else:
+        fe = head(fents)
+        nm = (str(nth(0, fe)) if pairp(fe) else "")
+        if ((not pairp(fe)) or
+            (not (nm in fxset)) or
+            ((not al_truthy(first_p)) and
+                al_truthy(xav_fxret_deps_ok_p(al_map_get_or(depm, nm, None), fxset)))):
+            return xav_fxret_pass(tail(fents), icache, fxset, depm, first_p, chg)
+        else:
+            ok, deps = xav_fxret_check_fn(fe, icache, fxset)
+            if al_truthy(ok):
+                return xav_fxret_pass(tail(fents), icache, fxset, map_put(depm, nm, deps), first_p, chg)
+            else:
+                return xav_fxret_pass(tail(fents), icache, map_del(fxset, nm), map_del(depm, nm), first_p, True)
+
+# Iterate greatest-fixed-point `fn-fx-ret` pruning to convergence (fail closed to empty map if unconverged).
+# local
+def xav_fxret_fix(fents: list[Any], icache: dict[Any, Any], fxset: XaiStrSet, depm: dict[Any, Any], first_p: bool, steps: int) -> XaiStrSet:
+    if (steps <= 0):
+        return {}
+    else:
+        fx1, dm1, chg = xav_fxret_pass(fents, icache, fxset, depm, first_p, None)
+        if al_truthy(chg):
+            return xav_fxret_fix(fents, icache, fx1, dm1, None, al_wrap((steps - 1)))
+        else:
+            return fx1
+
+# Compute the sound greatest-fixed-point map of user functions in `fents` proven to always return a tagged fixnum.
+def xav_amir_compute_fxret(fents: list[Any], icache: dict[Any, Any]) -> XaiStrSet:
+    s0 = xav_fxret_init_set(fents, {})
+    if al_num_eq(al_len(s0), 0):
+        return s0
+    else:
+        return xav_fxret_fix(fents, icache, s0, {}, True, 32)
 
