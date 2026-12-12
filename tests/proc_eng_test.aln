@@ -181,20 +181,22 @@
                     (_ 1.0)))
         (_ 1.0)))))
 
-;; Exercise cancellation-free limits, stage inversion, and the two asymptotic Ergun terms.
+;; Exercise cancellation-free limits, stage inversion, subnormal Ergun guard, and the two asymptotic Ergun terms.
 (def- packed () -> str
   (let ((eps 0.5) (ar (fluidization 0 1e-6 0.0)) (a (f64+ 1.0 1e-14)) (b (f64- 1.0 1e-14)))
     (match (list (p/proc-ergun-drop eps 1.0 1.0 1.0 1e-20 1.0) (p/proc-ergun-drop eps 1.0 1.0 1.0 1e20 1.0)
+             (p/proc-ergun-drop 1e-8 1e-290 1e-300 1e-300 1.0 1.0)
              (p/proc-kremser-stages a 4) (p/proc-kremser-stages b 4) (p/proc-kremser-inverse 1.2 0.9)
              (p/proc-packed-height a 0.5 2.0) (p/proc-packed-height b 0.5 2.0) (p/proc-wen-yu 1e-6)
              (p/proc-eckert-flood (p/proc-default-limits) (fv (0.125 4.0 0.5 1.0)) 0.25 2.0 1.0 1.0 1.0 1.0))
-      ((list (r/Ok l) (r/Ok h) (r/Ok ra) (r/Ok rb) (r/Ok n) (r/Ok za) (r/Ok zb) (r/Ok re) (r/Ok gp))
-       (if (and (close (f64/ l 3e-18) 1.0 1e-14) (close (f64/ h 7e40) 1.0 1e-14) (f64< ar 1e-13)
+      ((list (r/Ok l) (r/Ok h) (r/Ok esub) (r/Ok ra) (r/Ok rb) (r/Ok n) (r/Ok za) (r/Ok zb) (r/Ok re) (r/Ok gp))
+       (if (and (close (f64/ l 3e-18) 1.0 1e-14) (close (f64/ h 7e40) 1.0 1e-14)
+             (close (f64/ esub 1.49999997e306) 1.0 1e-12) (f64< ar 1e-13)
              (close ra 0.8 1e-14) (close rb 0.8 1e-14) (close n 5.025685102665476 1e-13)
              (close (car za) 1.0 1e-14) (close (car zb) 1.0 1e-14) (close gp 1.6817928305074292 1e-14)
              (close (f64/ re 6.053412462853644e-10) 1.0 1e-13))
-         (cat "ok packed " (str (list ar l h ra rb n za zb re gp)))
-         (cat "packed oracle failed: " (str (list ar l h ra rb n za zb re gp)))))
+         (cat "ok packed " (str (list ar l h esub ra rb n za zb re gp)))
+         (cat "packed oracle failed: " (str (list ar l h esub ra rb n za zb re gp)))))
       (_ "packed results missing"))))
 
 ;; Keep the success marker gated on all numerical results, not just on a build or process return code.
