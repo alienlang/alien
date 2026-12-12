@@ -357,9 +357,40 @@
            (u2 (if (null tm) u1 (xa-air-r3sd-mark-ops (xa-air-term-args tm) b idom u1))))
       (xa-air-r3sd-ublks blocks (fx+ b 1) nb idom u2))))
 
+;; Mark every SSA var referenced in a pinned op's operands or `imm-fact` payload as un-sinkable (`-1`).
+(def- xa-air-r3sd-pin-fact (stk um)
+  (if (null stk)
+    um
+    (let ((x (car stk))
+          (tl (cdr stk)))
+      (cond
+        ((pairp x) (xa-air-r3sd-pin-fact (cons (car x) (cons (cdr x) tl)) um))
+        ((stringp x) (xa-air-r3sd-pin-fact tl (put um x -1)))
+        ((symbolp x) (xa-air-r3sd-pin-fact tl (put um (str x) -1)))
+        (t (xa-air-r3sd-pin-fact tl um))))))
+
+;; Mark all operands of a pinned instruction (`h.refine`) as un-sinkable (`-1`) so defs never sink past it.
+(def- xa-air-r3sd-pin-ops (ops um)
+  (if (null ops)
+    um
+    (let* ((o (car ops))
+           (tg (xa-air-v-op-tag o)))
+      (cond
+        ((eq tg 'var) (xa-air-r3sd-pin-ops (cdr ops) (put um (xa-air-v-op-arg1 o) -1)))
+        ((eq tg 'imm-fact) (xa-air-r3sd-pin-ops (cdr ops) (xa-air-r3sd-pin-fact (list (xa-air-v-op-arg1 o)) um)))
+        (t (xa-air-r3sd-pin-ops (cdr ops) um))))))
+
 (def- xa-air-r3sd-uinsts ((iv vec) (i i64) (n i64) (b i64) idom um)
-  (if (fx>= i n) um
-    (xa-air-r3sd-uinsts iv (fx+ i 1) n b idom (xa-air-r3sd-mark-ops (xa-air-inst-args (vec-ref iv i)) b idom um))))
+  (if (fx>= i n)
+    um
+    (let* ((ins (vec-ref iv i))
+           (op (str (xa-air-inst-op ins)))
+           (info (xa-air-op-info op))
+           (pinned (or (equal op "h.refine") (and (not (null info)) (not (fx= (fxand (nth 5 info) 4) 0)))))
+           (u1 (if pinned
+                 (xa-air-r3sd-pin-ops (xa-air-inst-args ins) um)
+                 (xa-air-r3sd-mark-ops (xa-air-inst-args ins) b idom um))))
+      (xa-air-r3sd-uinsts iv (fx+ i 1) n b idom u1))))
 
 (def- xa-air-r3sd-path-ok ((cur i64) (src i64) blocks idom inst-tgts (fuel i64))
   (cond ((fx= cur src) t)
@@ -399,6 +430,15 @@
                (bchg (not (fx= (vec-len (car r)) (vec-len iv)))))
           (xa-air-r3sd-pass (cdr rpo) blocks idom inst-tgts um frefs
             (if bchg (put strip-m b (car r)) strip-m) (cdr r) (or chg bchg)))))))
+
+;; True when no block in `blocks[b..nb)` contains an arena/catch region op (prevents sinking across `h.arena.exit`).
+(def- xa-air-r3sd-no-reg-blks ((blocks vec) (b i64) (nb i64))
+  (if (fx>= b nb)
+    t
+    (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
+      (if (xa-air-r2rl-no-reg-p iv 0 (vec-len iv))
+        (xa-air-r3sd-no-reg-blks blocks (fx+ b 1) nb)
+        nil))))
 
 (def- xa-air-r3sd-rebuild ((blocks vec) (b i64) (nb i64) strip-m moved-m acc)
   (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
@@ -646,7 +686,9 @@
     (xa-air-opt-r2-post-mod-loop (cdr fns) (cons (xa-air-opt-r2-post-fn (car fns)) acc))))
 
 (def xa-air-opt-r3-sink-dom-fn (fn)
-  (if (or (not (xa-air-opt-loop-enabled-p fn)) (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "ffi-export")) fn
+  (if (or (not (xa-air-opt-loop-enabled-p fn)) (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "ffi-export")
+          (let ((blks (xa-air-fn-blocks fn))) (not (xa-air-r3sd-no-reg-blks blks 0 (vec-len blks)))))
+    fn
     (xa-air-r3sd-rounds fn 3)))
 
 ;; R3-W5A: Dominating `l.ule x K` Short-Circuit Join Splitting (`and_5 -> els_3` where `0 <= x <= K` is proven!).
@@ -2352,8 +2394,9 @@
           (if (and b-avail l-avail)
             (let ((b-dom (or (null bp) (and (not (fx= (car bp) b0)) (xa-air-r1-dom-p (car bp) b0 idom nb))))
                   (l-dom (or (not (eq (xa-air-v-op-tag lim) 'var)) (null lp)
-                             (and (not (fx= (car lp) b0)) (xa-air-r1-dom-p (car lp) b0 idom nb)))))
-              (list (if (and b-dom l-dom) 0 i) base lim lk))
+                             (and (not (fx= (car lp) b0)) (xa-air-r1-dom-p (car lp) b0 idom nb))))
+                  (pfx (xa-air-opt-licm-sink-pfx iv 0 n)))
+              (list (if (and b-dom l-dom) pfx i) base lim lk))
             (xa-air-r3wg-b0-ult iv (fx+ i 1) n b0 dpos-m idom nb def-m len-m)))))))
 
 ;; Find best candidate `(list b0 sp base lim lk kmin kmax dset cnt)` in RPO order (`cnt >= 3`, or `cnt >= 2` for const `L` / `span <= 8`).
