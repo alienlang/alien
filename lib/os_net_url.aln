@@ -329,9 +329,13 @@
   (def- make-zeros ((k i64) (acc (list i64))) -> (list i64)
     (if (fx<= k 0) acc (make-zeros (fx- k 1) (cons 0 acc))))
 
-  ;; Append two i64 lists.
+  ;; Reverse-prepend i64 list rev onto tail in O(1) stack.
+  (def- rev-app-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
+    (if (null rev) tail (rev-app-i64 (cdr rev) (cons (car rev) tail))))
+
+  ;; Append two i64 lists in O(1) stack.
   (def- append-i64 ((a (list i64)) (b (list i64))) -> (list i64)
-    (if (null a) b (cons (car a) (append-i64 (cdr a) b))))
+    (rev-app-i64 (reverse a) b))
 
   ;; Format one hextet 0..65535 as minimal lowercase hex string.
   (def- format-hextet ((v i64)) -> str

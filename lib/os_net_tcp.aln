@@ -1032,13 +1032,21 @@
           t
           (ooo-overlaps-p (cdr segs) seq slen)))))
 
+  ;; Reverse-prepend OOO segments rev onto tail in O(1) stack.
+  (def- rev-app-ooo ((rev (list TcpOooSeg)) (tail (list TcpOooSeg))) -> (list TcpOooSeg)
+    (if (null rev) tail (rev-app-ooo (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive sorted insertion of OOO segment item (O(1) stack).
+  (def- ooo-insert-sorted-loop ((segs (list TcpOooSeg)) (item TcpOooSeg) (pre (list TcpOooSeg))) -> (list TcpOooSeg)
+    (cond
+      ((null segs) (rev-app-ooo pre (list item)))
+      ((ta/os-net-tcp-seq-lt (tcpoooseg-seq item) (tcpoooseg-seq (car segs)))
+       (rev-app-ooo pre (cons item segs)))
+      (t (ooo-insert-sorted-loop (cdr segs) item (cons (car segs) pre)))))
+
   ;; Insert non-overlapping OOO segment in ascending sequence order.
   (def- ooo-insert-sorted ((segs (list TcpOooSeg)) (item TcpOooSeg)) -> (list TcpOooSeg)
-    (cond
-      ((null segs) (list item))
-      ((ta/os-net-tcp-seq-lt (tcpoooseg-seq item) (tcpoooseg-seq (car segs)))
-       (cons item segs))
-      (t (cons (car segs) (ooo-insert-sorted (cdr segs) item)))))
+    (ooo-insert-sorted-loop segs item nil))
 
   ;; Walk the ENTIRE sorted OOO list after rcv-nxt advances: drop fully covered segments,
   ;; trim partially covered segments, accumulate exact freed byte credit, and coalesce contiguous bytes (H3).

@@ -374,7 +374,39 @@
   (def- reqs-in-p ((all (list bc/ServiceSpec)) (rs (list i64)) (self i64)) -> bool
     (or (null rs) (and (not (fx= (car rs) self)) (not (null (svc-of all (car rs)))) (reqs-in-p all (cdr rs) self))))
 
-  ;; Memoized longest ready_deadline_ms sum along a requires chain from dom d (-1 on cycle/missing).
+  ;; Explicit DFS frame for O(1)-stack longest ready_deadline_ms traversal: (dom . (remaining-reqs . best-so-far)).
+  ;; True when dom d appears as an active frame on frames (cycle detection).
+  (def- lp-on-stack-p ((d i64) (frames (list (pair i64 (pair (list i64) i64))))) -> bool
+    (and (not (null frames)) (or (fx= (car (car frames)) d) (lp-on-stack-p d (cdr frames)))))
+
+  ;; Strictly self-tail-recursive explicit-stack DFS behind lp (O(1) stack, exact cycle & memo parity).
+  (def- lp-iter ((all (list bc/ServiceSpec)) (frames (list (pair i64 (pair (list i64) i64))))
+                 (memo (list (pair i64 i64)))) -> (pair i64 (list (pair i64 i64)))
+    (let* ((f (car frames)) (d (car f)) (rs (car (cdr f))) (best (cdr (cdr f))) (rest (cdr frames)))
+      (if (null rs)
+        (let ((v (svc-of all d)))
+          (if (null v) (cons -1 memo)
+            (let* ((val (fx+ best (bc/servicespec-ready-deadline-ms v)))
+                   (m2 (cons (cons d val) memo)))
+              (if (null rest)
+                (cons val m2)
+                (let* ((pf (car rest)) (pb (cdr (cdr pf)))
+                       (nb (if (fx> val pb) val pb)))
+                  (lp-iter all (cons (cons (car pf) (cons (car (cdr pf)) nb)) (cdr rest)) m2))))))
+        (let* ((c (car rs)) (hit (memo-get memo c)))
+          (cond
+            ((fx>= hit 0)
+             (let ((nb (if (fx> hit best) hit best)))
+               (lp-iter all (cons (cons d (cons (cdr rs) nb)) rest) memo)))
+            ((lp-on-stack-p c frames) (cons -1 memo))
+            (t (let ((cv (svc-of all c)))
+                 (if (null cv) (cons -1 memo)
+                   (lp-iter all
+                            (cons (cons c (cons (bc/servicespec-requires cv) 0))
+                                  (cons (cons d (cons (cdr rs) best)) rest))
+                            memo)))))))))
+
+  ;; Memoized longest ready_deadline_ms sum along a requires chain from dom d (-1 on cycle/missing) in O(1) stack.
   (def- lp ((all (list bc/ServiceSpec)) (d i64) (stack (list i64)) (memo (list (pair i64 i64))))
     -> (pair i64 (list (pair i64 i64)))
     (let ((hit (memo-get memo d)))
@@ -383,17 +415,7 @@
         ((mem-int-p d stack) (cons -1 memo))
         (t (let ((v (svc-of all d)))
              (if (null v) (cons -1 memo)
-               (let ((r (lp-reqs all (bc/servicespec-requires v) (cons d stack) memo 0)))
-                 (if (fx< (car r) 0) r
-                   (let ((val (fx+ (car r) (bc/servicespec-ready-deadline-ms v))))
-                     (cons val (cons (cons d val) (cdr r))))))))))))
-
-  ;; Largest lp over rs.
-  (def- lp-reqs ((all (list bc/ServiceSpec)) (rs (list i64)) (stack (list i64))
-                 (memo (list (pair i64 i64))) (best i64)) -> (pair i64 (list (pair i64 i64)))
-    (if (null rs) (cons best memo)
-      (let ((r (lp all (car rs) stack memo)))
-        (if (fx< (car r) 0) r (lp-reqs all (cdr rs) stack (cdr r) (if (fx> (car r) best) (car r) best))))))
+               (lp-iter all (list (cons d (cons (bc/servicespec-requires v) 0))) memo)))))))
 
   ;; Memoized lookup of d, or -1.
   (def- memo-get ((memo (list (pair i64 i64))) (d i64)) -> i64
@@ -483,9 +505,19 @@
           (and (not (null t1)) (mem-int-p (bc/servicespec-dom-id t1) reqs)
                (ipc-match-p vs (cdr is) (remove-int (bc/servicespec-dom-id t1) reqs))))))
 
+  ;; Reverse-prepend i64 list rev onto tail in O(1) stack.
+  (def- rev-app-int ((rev (list i64)) (tail (list i64))) -> (list i64)
+    (if (null rev) tail (rev-app-int (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive loop removing first occurrence of d from reqs (O(1) stack).
+  (def- remove-int-loop ((d i64) (reqs (list i64)) (pre (list i64))) -> (list i64)
+    (cond ((null reqs) (reverse pre))
+          ((fx= (car reqs) d) (rev-app-int pre (cdr reqs)))
+          (t (remove-int-loop d (cdr reqs) (cons (car reqs) pre)))))
+
   ;; reqs without its first occurrence of d.
   (def- remove-int ((d i64) (reqs (list i64))) -> (list i64)
-    (cond ((null reqs) nil) ((fx= (car reqs) d) (cdr reqs)) (t (cons (car reqs) (remove-int d (cdr reqs))))))
+    (remove-int-loop d reqs nil))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Cross-policy companion validators & Section 5.2 projections

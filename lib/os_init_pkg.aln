@@ -115,7 +115,7 @@
   ;; Read exact payload slice [off, off+rlen) from BundleSource src translating by base-off >= 0 with pre-read bounds verification.
   (def- src-read ((src BundleSource) (off i64) (rlen i64)) -> (res/Result str str)
     (let* ((bo (bundlesource-base-off src)) (ro (fx- off bo)) (rl (bundlesource-region-len src)))
-      (if (or (fx< bo 0) (fx< ro 0) (fx< rlen 0) (fx> ro rl) (fx> rlen (fx- rl ro)))
+      (if (or (fx< bo 0) (fx< off bo) (fx< ro 0) (fx< rlen 0) (fx> ro rl) (fx> rlen (fx- rl ro)))
           (res/Err (sys/os-err "ERR_CORRUPT" "BundleSource slice out of bounds"))
         (let ((r (funcall (bundlesource-read-slice src) ro rlen)))
           (cond

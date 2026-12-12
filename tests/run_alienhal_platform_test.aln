@@ -5023,11 +5023,15 @@
          ;; Unaligned Table offset (4097) or PBA offset (8196) must fail closed (PCIe 8-byte alignment).
          (m-ut (pci/make-pcimsixinfo t 4 0 4097 0 8192))
          (m-up (pci/make-pcimsixinfo t 4 0 4096 0 8196))
+         ;; 61-bit page-up wrap on oversized forged BAR size (2^60 - 1) must fail closed.
+         (bars-big (vec (pci/make-pcibar 0 0 1152921504606846975 nil t nil)))
+         (m-wrap (pci/make-pcimsixinfo t 1 0 1152921504606846952 0 0))
          (st1 (chk st (and (res/err-p (pci/pci-msix-validate-and-hull m-ovl bars 0))
                            (res/ok-p (pci/pci-msix-validate-and-hull m-adj bars 0))
                            (res/err-p (pci/pci-msix-validate-and-hull m-ut bars 0))
-                           (res/err-p (pci/pci-msix-validate-and-hull m-up bars 0)))
-                   "pci: MSI-X rejects Table/PBA overlap and unaligned offsets while accepting adjacent ranges"))
+                           (res/err-p (pci/pci-msix-validate-and-hull m-up bars 0))
+                           (res/err-p (pci/pci-msix-validate-and-hull m-wrap bars-big 0)))
+                   "pci: MSI-X rejects Table/PBA overlap, unaligned offsets & 61-bit page-up wrap while accepting adjacent ranges"))
          (vc (mk-vtd-caps t t 256))
          (tp (mk-tpool))
          ((c0 iom/IommuExecCtx) (iom/iommu-vtd-cold-bringup 1 0 vc nil nil nil tp 4096 8192 12288 16384 (iom/iommu-exec-ctx-init)))

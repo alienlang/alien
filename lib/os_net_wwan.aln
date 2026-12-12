@@ -602,22 +602,19 @@
           t
           (region-overlaps-p start end (cdr regions))))))
 
-  ;; Parse datagram entries within a single validated NDP until its (0, 0) terminator, then continue chain.
-  (def- deframe-ndp-entries ((p NtbParams) (session-id i64) (ntb str) (block-len i64) (hdr-len i64)
+  ;; Parse datagram entries within a single validated NDP until its (0, 0) terminator, returning updated
+  ;; (regions . (dgrams . dgram-count)) so deframe-ndp-chain stays strictly self-tail-recursive (O(1) stack).
+  (def- deframe-ndp-entries ((p NtbParams) (ntb str) (block-len i64) (hdr-len i64)
                              (allowed-families i64) (is16 bool) (stride i64) (pos i64) (ndp-end i64)
-                             (next-ndp i64) (next-ndp-cnt i64)
                              (regions (list (pair i64 i64))) (dgrams (list str)) (dgram-count i64))
-      -> (res/Result (list str) str)
+      -> (res/Result (pair (list (pair i64 i64)) (pair (list str) i64)) str)
     (if (fx> (fx+ pos stride) ndp-end)
       (res/Err "ERR_NET_PROTO: NDP missing (0, 0) datagram terminator")
       (let ((off (if is16 (bytes-u16-at ntb pos) (bytes-u32-at ntb pos)))
             (dlen (if is16 (bytes-u16-at ntb (fx+ pos 2)) (bytes-u32-at ntb (fx+ pos 4)))))
         (cond
           ((and (fx= off 0) (fx= dlen 0))
-           (if (fx= next-ndp 0)
-             (res/Ok (reverse dgrams))
-             (deframe-ndp-chain p session-id ntb block-len hdr-len allowed-families
-                                next-ndp next-ndp-cnt regions dgrams dgram-count)))
+           (res/Ok (cons regions (cons dgrams dgram-count))))
           ((or (fx= off 0) (fx= dlen 0))
            (res/Err "ERR_NET_PROTO: malformed half-zero NTB datagram entry"))
           ((fx>= dgram-count (NTB-MAX-DATAGRAMS))
@@ -634,13 +631,13 @@
            (res/Err "ERR_RIGHTS: inbound NTB datagram IP version not permitted"))
           (t
            (let ((end (fx+ off dlen)))
-             (deframe-ndp-entries p session-id ntb block-len hdr-len allowed-families
-                                  is16 stride (fx+ pos stride) ndp-end next-ndp next-ndp-cnt
+             (deframe-ndp-entries p ntb block-len hdr-len allowed-families
+                                  is16 stride (fx+ pos stride) ndp-end
                                   (cons (cons off end) regions)
                                   (cons (sub ntb off end) dgrams)
                                   (fx+ dgram-count 1))))))))
 
-  ;; Walk chained NDPs in an inbound NTB, enforcing count, alignment, signature, bounds, and non-overlap.
+  ;; Walk chained NDPs in an inbound NTB in strictly self-tail-recursive O(1) stack.
   (def- deframe-ndp-chain ((p NtbParams) (session-id i64) (ntb str) (block-len i64) (hdr-len i64)
                            (allowed-families i64) (ndp-idx i64) (ndp-cnt i64)
                            (regions (list (pair i64 i64))) (dgrams (list str)) (dgram-count i64))
@@ -673,11 +670,15 @@
                ((region-overlaps-p ndp-idx (fx+ ndp-idx ndp-len) regions)
                 (res/Err "ERR_CORRUPT: inbound NDP overlaps NTH, prior NDP, or datagram"))
                (t
-                (deframe-ndp-entries p session-id ntb block-len hdr-len allowed-families
-                                     is16 (if is16 4 8) (fx+ ndp-idx ndp-hdr) (fx+ ndp-idx ndp-len)
-                                     next-ndp (fx+ ndp-cnt 1)
-                                     (cons (cons ndp-idx (fx+ ndp-idx ndp-len)) regions)
-                                     dgrams dgram-count)))))))))
+                (match (deframe-ndp-entries p ntb block-len hdr-len allowed-families
+                                            is16 (if is16 4 8) (fx+ ndp-idx ndp-hdr) (fx+ ndp-idx ndp-len)
+                                            (cons (cons ndp-idx (fx+ ndp-idx ndp-len)) regions)
+                                            dgrams dgram-count)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok st)
+                   (deframe-ndp-chain p session-id ntb block-len hdr-len allowed-families
+                                      next-ndp (fx+ ndp-cnt 1)
+                                      (car st) (car (cdr st)) (cdr (cdr st)))))))))))))
 
   ;; Deframe an inbound NTB16 or NTB32 blob under committed NtbParams, session-id, and allowed-families.
   (def wwan-ntb-deframe ((p NtbParams) (session-id i64) (ntb str)
