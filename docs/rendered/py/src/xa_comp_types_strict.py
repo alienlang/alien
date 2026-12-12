@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 70 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 77 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -11,6 +11,10 @@ def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
@@ -1492,4 +1496,184 @@ def xa_gtyp_eval_apply_like(hn, args_orig, arg_vals, env, state, dyn):
             return r
     else:
         return None
+
+# Joins a fold's initial accumulator type `tinit` and step-result type `tret`: preserves typed `(pid M)` protocols
+# (including nested containers) under `--strict-types` instead of letting bare `pid` overwrite them via gradual
+# unification.
+def xa_gtyp_strict_fold_acc_join(tinit, tret, dyn, strict_p):
+    if al_equal(tinit, "__err__"):
+        return cons(tret, dyn)
+    elif al_equal(tret, "__err__"):
+        return cons(tinit, dyn)
+    elif ((tinit is None) or al_truthy(xa_gtyp_ea_p(tinit)) or al_truthy(xa_gtyp_ja_p(tinit))):
+        return cons(xa_gtyp_fold_unk_join(tinit, tret, head(dyn)), dyn)
+    elif ((tret is None) or al_truthy(xa_gtyp_ea_p(tret)) or al_truthy(xa_gtyp_ja_p(tret))):
+        return cons(xa_gtyp_fold_unk_join(tret, tinit, head(dyn)), dyn)
+    elif al_truthy(xa_gtyp_ja_wash_p(tinit, tret, head(dyn))):
+        return xa_gtyp_join2_strict(tinit, tret, dyn, strict_p)
+    elif (al_truthy(strict_p) and al_truthy(xa_gtyp_pid_gradual_pair_p(tinit, tret))):
+        return cons(xa_gtyp_pid_strict_join(tinit, tret), dyn)
+    else:
+        ur = xa_gtyp_unify_one(tinit, tret, dyn)
+        if al_truthy(head(ur)):
+            dyn5 = tail(ur)
+            return xa_gtyp_strict_pid_merge2(tinit, tret, xa_gtyp_bot_keep(tinit, tret, head(dyn5)), dyn5, strict_p)
+        else:
+            ur2 = xa_gtyp_unify_one(tret, tinit, dyn)
+            if al_truthy(head(ur2)):
+                dyn5 = tail(ur2)
+                return xa_gtyp_strict_pid_merge2(tret, tinit, xa_gtyp_bot_keep(tret, tinit, head(dyn5)), dyn5, strict_p)
+            else:
+                return cons(["u", tinit, tret], dyn)
+
+# Summarizes the value type of a dereferenced record `tm` for map-level operations (`map-fold`, `map-merge`):
+# returns `('open . dyn)` for open records, `('empty . dyn)` for empty closed records, `('het . dyn)` for plain
+# non-effect heterogeneous records in gradual mode, or `(val-type . dyn)` (closed union when strict or carrying
+# effects, negative obligations, or typed pids).
+def xa_gtyp_rec_val_type(tm, dyn, strict_p):
+    fv = xa_gtrec_flat(tm, head(dyn))
+    fs = xa_gtrec_f_fields(fv)
+    if al_truthy(xa_gtrec_f_open(fv)):
+        return cons(sym("open"), dyn)
+    else:
+        ftys = xa_gtrec_field_types(fs, None)
+        if (ftys is None):
+            return cons(sym("empty"), dyn)
+        else:
+            jr = xa_gtyp_join_list(ftys, dyn, strict_p)
+            jv = head(jr)
+            dyn1 = tail(jr)
+            sub = head(dyn1)
+            if ((jv is None) or al_equal(jv, "__het__") or al_truthy(xa_gtyp_ja_p(jv))):
+                if (al_truthy(strict_p) or
+                    al_truthy(xa_gtyp_type_has_eff_p(ftys)) or
+                    al_truthy(xa_gtyp_any_neg_p(ftys, sub)) or
+                    al_truthy(xa_gtyp_any_typed_pid_p(ftys, sub))):
+                    return cons(xa_gtyp_mk_or(xa_gtyp_resolve_list(ftys, sub, None)), dyn1)
+                else:
+                    return cons(sym("het"), dyn1)
+            else:
+                return cons(jv, dyn1)
+
+# Joins two map key/value slot types `a` and `b` for record/map merging: closes heterogeneous joins to `(or a b)`
+# when `strict-p` or when either slot carries effects, negative obligations, or typed pids; returns `('wide . dyn)`
+# only in plain gradual mode.
+def xa_gtyp_merge_slot_closed(a, b, dyn, strict_p):
+    jr = xa_gtyp_join2_strict(a, b, dyn, True)
+    jv = head(jr)
+    dyn1 = tail(jr)
+    sub = head(dyn1)
+    if (not ((jv is None) or al_equal(jv, "__het__") or al_truthy(xa_gtyp_ja_p(jv)))):
+        return cons(jv, dyn1)
+    else:
+        pair_ls = [a, b]
+        if (al_truthy(strict_p) or
+            al_truthy(xa_gtyp_type_has_eff_p(pair_ls)) or
+            al_truthy(xa_gtyp_any_neg_p(pair_ls, sub)) or
+            al_truthy(xa_gtyp_any_typed_pid_p(pair_ls, sub))):
+            return cons(xa_gtyp_mk_or(xa_gtyp_resolve_list(pair_ls, sub, None)), dyn1)
+        else:
+            return cons(sym("wide"), dyn1)
+
+# Merges a closed record `rec-t` with a typed or inferred map `map-t` (`("g"|"m" "map" (K V))`): returns
+# `(result-type . dyn)`, or `nil` when widening to bare `map` is required.
+def xa_gtyp_rec_merge_map(rec_t, map_t, dyn, strict_p):
+    rr = xa_gtyp_rec_val_type(rec_t, dyn, strict_p)
+    if al_eq(head(rr), sym("empty")):
+        return cons(map_t, tail(rr))
+    elif (al_eq(head(rr), sym("open")) or al_eq(head(rr), sym("het"))):
+        return None
+    else:
+        rv = head(rr)
+        dyn1 = tail(rr)
+        mk = nth(0, nth(2, map_t))
+        mv = nth(1, nth(2, map_t))
+        rk = xa_gtyp_merge_slot_closed("sym", mk, dyn1, strict_p)
+        if al_eq(head(rk), sym("wide")):
+            return None
+        else:
+            rv2 = xa_gtyp_merge_slot_closed(rv, mv, tail(rk), strict_p)
+            if al_eq(head(rv2), sym("wide")):
+                return None
+            else:
+                return cons(["g", "map", [head(rk), head(rv2)]], tail(rv2))
+
+# Widens a variable-index update `(vec-set|put tup idx val)` when `val` does not fit every slot of `tup`: under
+# `--strict-types` (or whenever any slot/value carries positive effects or typed pids), produces
+# `(vec <joined-or-union>)` instead of `(vec any)` so slot types, effects, and `(pid M)` protocols stay sound,
+# while gradual negative-obligation cases keep `xa-gtyp-vecset-widen`.
+def xa_gtyp_vecset_tuple_dyn(t0, ts, tval, state, dyn1):
+    strict_p = state[10]
+    all = cons(tval, ts)
+    sub = head(dyn1)
+    must_close = (
+        strict_p
+        if al_truthy(strict_p)
+        else al_or(
+            xa_gtyp_any_typed_pid_p(all, sub),
+            lambda: (xa_gtyp_type_has_eff_p(all) if (not al_truthy(xa_gtyp_any_neg_p(all, sub))) else None)
+        )
+    )
+    if (not al_truthy(must_close)):
+        return cons(xa_gtyp_vecset_widen(t0, tval, ["g", "vec", [None]], sub), dyn1)
+    else:
+        jr = xa_gtyp_join_list(all, dyn1, strict_p)
+        jt = head(jr)
+        dyn2 = tail(jr)
+        el = (
+            xa_gtyp_mk_or(xa_gtyp_resolve_list(all, head(dyn2), None))
+            if ((jt is None) or al_equal(jt, "__het__") or al_truthy(xa_gtyp_ja_p(jt)))
+            else jt
+        )
+        return cons(["g", "vec", [el]], dyn2)
+
+# Types a dynamic-index read of heterogeneous vector literal slots `lits`: closes to a union when any slot carries
+# positive effects (without negative obligations) or typed pids so effects and `(pid M)` protocols never erase to
+# `any`, while preserving gradual `ja` (and the documented `lib/result` dynamic-index coercion) for plain values.
+def xa_gtyp_vecref_het_dyn(lits, state, dyn1):
+    sub = head(dyn1)
+    if (not pairp(lits)):
+        return cons(None, dyn1)
+    elif (al_truthy(xa_gtyp_any_typed_pid_p(lits, sub)) or
+        ((not al_truthy(xa_gtyp_any_neg_p(lits, sub))) and al_truthy(xa_gtyp_type_has_eff_p(lits)))):
+        jr = xa_gtyp_join_list(lits, dyn1, state[10])
+        jt = head(jr)
+        dyn2 = tail(jr)
+        el = (
+            xa_gtyp_mk_or(xa_gtyp_resolve_list(lits, head(dyn2), None))
+            if ((jt is None) or al_equal(jt, "__het__") or al_truthy(xa_gtyp_ja_p(jt)))
+            else jt
+        )
+        return cons(el, dyn2)
+    else:
+        return cons(xa_gtyp_mk_ja(xa_gtyp_resolve_list(lits, sub, None)), dyn1)
+
+# Types a dynamic-index or slot-0 `(vec-ref|at nom idx)` on a nominal struct/ADT `t0`: slot 0 yields its header
+# type (`sym` for structs, `i64` for ADTs); a dynamic index under `--strict-types` (or when fields carry positive
+# effects without negative obligations, or typed pids) closes to the union of the header and all field types.
+def xa_gtyp_vecref_nom_dyn(hn, t0, idx, state, dyn1):
+    st0 = state[3]
+    nm = (al_sub(t0, 7, al_len(t0)) if (stringp(t0) and al_truthy(xa_typ_is_struct_p(t0))) else (nth(1, t0) if (pairp(t0) and
+        al_equal(head(t0), "g") and
+        (not al_truthy(xa_str_in(nth(1, t0), "vec", "list", "pvec", "map", "pair", "tuple", "pid", "future"))) and
+        (xa_gtrec_name_p(nth(1, t0)) is None)) else None))
+    tm = (None if (nm is None) else xa_sb_get_val((" ?typmeta:" + nm), st0))
+    if (tm is None):
+        return xa_gtyp_vecref_neg_chk(hn, t0, idx, state, xa_gtyp_eval_vecref_prim(t0, dyn1))
+    else:
+        hdr_ty = ("i64" if al_truthy(nth(3, tm)) else "sym")
+        if (numberp(idx) and (not f64p(idx)) and al_equal(idx, 0)):
+            return cons(hdr_ty, dyn1)
+        else:
+            tmap = (xa_gtyp_bind_tmap(nth(1, tm), nth(2, t0), None) if pairp(t0) else xa_gtyp_tm_own_tmap(tm))
+            rawts = (xa_data_vars_raw_types(nth(2, tm), None) if al_truthy(nth(3, tm)) else nth(2, tm))
+            ftys = xa_gtyp_raw_list(rawts, tmap, st0, None)
+            all = cons(hdr_ty, ftys)
+            sub = head(dyn1)
+            if (al_truthy(state[10]) or
+                al_truthy(xa_gtyp_any_typed_pid_p(all, sub)) or
+                ((not al_truthy(xa_gtyp_any_neg_p(all, sub))) and al_truthy(xa_gtyp_type_has_eff_p(all)))):
+                return cons(xa_gtyp_mk_or(xa_gtyp_resolve_list(all, sub, None)), dyn1)
+            else:
+                return xa_gtyp_vecref_neg_chk(hn, t0, idx, state, xa_gtyp_eval_vecref_prim(t0, dyn1))
 

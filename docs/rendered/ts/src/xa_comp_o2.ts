@@ -3225,7 +3225,8 @@ function xaO2CseScopeHasFfiP(stk: unknown, funs: unknown, ctxinfo: unknown): unk
         const cls = (pairp(tail(x)) ? tail(tail(x)) : null);
         return xaO2CseScopeHasFfiP(cons(scr, xaO2CseCaseExprs(cls, rem)), funs, ctxinfo);
       } else if ((al_equal(hn, "lambda") || al_equal(hn, "fn"))) {
-        return xaO2CseScopeHasFfiP(rem, funs, ctxinfo);
+        const body = (pairp(tail(x)) ? tail(tail(x)) : null);
+        return xaO2CseScopeHasFfiP(xaRevPrepend(body, rem), funs, ctxinfo);
       } else if (al_equal(hn, "set!")) {
         const val = ((pairp(tail(x)) && pairp(tail(tail(x)))) ? nth(2n, x) : null);
         return xaO2CseScopeHasFfiP(cons(val, rem), funs, ctxinfo);

@@ -43,9 +43,8 @@ def xa_gtyp_eval_ho_bi(hn, argc, args_orig, arg_vals, env, state, dyn):
     return xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, xa_gtyp_chk_apply_unk_callee(hn, arg_vals, args_orig, env, state, dyn))
 
 # Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
-# enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it (an
-# unknown side keeps the other side's negative effect obligation, `xa-gtyp-fold-unk-join`; disagreeing sides make the
-# two-sided union `("u" init ret)`, which predicate narrowing filters member by member).
+# enforces callback effect bounds and `--strict-types` pid/record soundness, checks the second fold step with
+# `fn`'s return type, and joins `init` with it via `xa-gtyp-strict-fold-acc-join`.
 # local
 def xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn):
     gid = tail(dyn)
@@ -60,19 +59,33 @@ def xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn):
         pairp(tm) and
         ((al_equal(head(tm), "g") or al_equal(head(tm), "m")) and al_equal(nth(1, tm), "map"))
     )
-    is_unk_m = (
-        True
-        if (tm is None)
-        else (
-            True
-            if al_equal(tm, "map")
-            else (True if (pairp(tm) and al_equal(head(tm), "uv")) else xa_gtrec_term_p(tm))
-        )
-    )
-    dyn1 = (cons(xa_gtyp_absorb_unk_deep(uv, xa_gtyp_absorb_unk_deep(uk, head(dyn0))), tail(dyn0)) if al_truthy(is_unk_m) else (dyn0 if (al_truthy(is_gmap) or al_equal(tm, "__err__")) else raise_err(("Type error in " + (state[0] + (": argument to map-fold expected map, got " + xa_gtyp_fmt_eval(tm, head(dyn0), None)))))))
+    is_rec = xa_gtrec_term_p(tm)
+    is_unk_m = (al_bool((tm is None)) or (al_equal(tm, "map") or (pairp(tm) and al_equal(head(tm), "uv"))))
+    dyn1 = ((
+        lambda fv:
+            (
+                lambda rr:
+                    (
+                        lambda rv:
+                            (
+                                lambda rdyn:
+                                    (raise_err(("Type error in " + (state[0] + ": map-fold cannot widen a record whose fields make a negative effect claim to any"))) if ((al_eq(rv, sym("open")) or al_eq(rv, sym("het"))) and
+                                        al_truthy(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(fv), head(rdyn)))) else ((
+                                        raise_err(("Type error in " + (state[0] + ": map-fold on an open record leaves extra keys untyped under --strict-types")))
+                                        if al_truthy(state[10])
+                                        else cons(xa_gtyp_absorb_unk_deep(uv, xa_avl_put(xa_gtyp_uv_key(gid), "sym", head(rdyn))), tail(rdyn))
+                                    ) if al_eq(rv, sym("open")) else (cons(xa_avl_put(xa_gtyp_uv_key(gid), "sym", head(rdyn)), tail(rdyn)) if al_eq(rv, sym("empty")) else (cons(xa_gtyp_absorb_unk_deep(uv, xa_avl_put(xa_gtyp_uv_key(gid), "sym", head(rdyn))), tail(rdyn)) if al_eq(rv, sym("het")) else cons(
+                                        xa_avl_put(xa_gtyp_uv_key((gid + 1)), rv, xa_avl_put(xa_gtyp_uv_key(gid), "sym", head(rdyn))),
+                                        tail(rdyn)
+                                    )))))
+                            )(tail(rr))
+                    )(head(rr))
+            )(xa_gtyp_rec_val_type(tm, dyn0, state[10]))
+    )(xa_gtrec_flat(tm, head(dyn0))) if al_truthy(is_rec) else (cons(xa_gtyp_absorb_unk_deep(uv, xa_gtyp_absorb_unk_deep(uk, head(dyn0))), tail(dyn0)) if al_truthy(is_unk_m) else (dyn0 if (al_truthy(is_gmap) or al_equal(tm, "__err__")) else raise_err(("Type error in " + (state[0] + (": argument to map-fold expected map, got " + xa_gtyp_fmt_eval(tm, head(dyn0), None))))))))
     mexp = (["g", "map", [uk, uv]] if al_truthy(is_gmap) else None)
     exps = [fexp, uacc, mexp]
     dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, exps, state, dyn1)
+    _pe = xa_gtyp_strict_pid_chk_erasure(hn, arg_vals, exps, state, dyn2)
     _sl = xa_gtyp_chk_strict_lam_args(args_orig, exps, state, dyn2)
     dyn3 = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, exps, env, state, dyn2)
     ft = xa_gtyp_deref(nth(0, arg_vals), head(dyn3))
@@ -113,28 +126,7 @@ def xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn):
         if ((not (tret is None)) and (not al_equal(tret, "__err__")))
         else dyn3
     )
-    if al_equal(tinit, "__err__"):
-        return cons(tret, dyn4)
-    elif al_equal(tret, "__err__"):
-        return cons(tinit, dyn4)
-    elif ((tinit is None) or al_truthy(xa_gtyp_ea_p(tinit)) or al_truthy(xa_gtyp_ja_p(tinit))):
-        return cons(xa_gtyp_fold_unk_join(tinit, tret, head(dyn4)), dyn4)
-    elif ((tret is None) or al_truthy(xa_gtyp_ea_p(tret)) or al_truthy(xa_gtyp_ja_p(tret))):
-        return cons(xa_gtyp_fold_unk_join(tret, tinit, head(dyn4)), dyn4)
-    elif al_truthy(xa_gtyp_ja_wash_p(tinit, tret, head(dyn4))):
-        return xa_gtyp_join2_strict(tinit, tret, dyn4, state[10])
-    else:
-        ur = xa_gtyp_unify_one(tinit, tret, dyn4)
-        if al_truthy(head(ur)):
-            dyn5 = tail(ur)
-            return cons(xa_gtyp_bot_keep(tinit, tret, head(dyn5)), dyn5)
-        else:
-            ur2 = xa_gtyp_unify_one(tret, tinit, dyn4)
-            if al_truthy(head(ur2)):
-                dyn5 = tail(ur2)
-                return cons(xa_gtyp_bot_keep(tret, tinit, head(dyn5)), dyn5)
-            else:
-                return cons(["u", tinit, tret], dyn4)
+    return xa_gtyp_strict_fold_acc_join(tinit, tret, dyn4, state[10])
 
 # Type inference and checking for higher-order builtins (`funcall`, `apply`, `spawn`, `xa-try`, `pmap-vec`, `pmap`,
 # `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and `spawn` route through `xa-gtyp-eval-apply-like` in
@@ -245,28 +237,7 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
             if ((not (tret is None)) and (not al_equal(tret, "__err__")))
             else dyn3
         )
-        if al_equal(tinit, "__err__"):
-            return cons(tret, dyn4)
-        elif al_equal(tret, "__err__"):
-            return cons(tinit, dyn4)
-        elif ((tinit is None) or al_truthy(xa_gtyp_ea_p(tinit)) or al_truthy(xa_gtyp_ja_p(tinit))):
-            return cons(xa_gtyp_fold_unk_join(tinit, tret, head(dyn4)), dyn4)
-        elif ((tret is None) or al_truthy(xa_gtyp_ea_p(tret)) or al_truthy(xa_gtyp_ja_p(tret))):
-            return cons(xa_gtyp_fold_unk_join(tret, tinit, head(dyn4)), dyn4)
-        elif al_truthy(xa_gtyp_ja_wash_p(tinit, tret, head(dyn4))):
-            return xa_gtyp_join2_strict(tinit, tret, dyn4, state[10])
-        else:
-            ur = xa_gtyp_unify_one(tinit, tret, dyn4)
-            if al_truthy(head(ur)):
-                dyn5 = tail(ur)
-                return cons(xa_gtyp_bot_keep(tinit, tret, head(dyn5)), dyn5)
-            else:
-                ur2 = xa_gtyp_unify_one(tret, tinit, dyn4)
-                if al_truthy(head(ur2)):
-                    dyn5 = tail(ur2)
-                    return cons(xa_gtyp_bot_keep(tret, tinit, head(dyn5)), dyn5)
-                else:
-                    return cons(["u", tinit, tret], dyn4)
+        return xa_gtyp_strict_fold_acc_join(tinit, tret, dyn4, state[10])
     else:
         return None
 

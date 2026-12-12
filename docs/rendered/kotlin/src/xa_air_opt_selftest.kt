@@ -70,7 +70,7 @@ fun xaAirOptStCountCalleeInsts(insts: Any?, i: Any?, n: Any?, callee: Any?, acc:
             i + 1L,
             n,
             callee,
-            if ((xaAirOptStIsCalleeInsP(insts[i.toInt()], callee)) != null) acc + 1L else acc
+            if (xaAirOptStIsCalleeInsP(insts[i.toInt()], callee) != null) acc + 1L else acc
         )
     }
 }
@@ -84,7 +84,7 @@ fun xaAirOptStCountCalleeBlks(blocks: Any?, b: Any?, nb: Any?, callee: Any?, acc
         val insts = xaAirBlkInsts(blk)
         val term = xaAirBlkTerm(blk)
         val ic = xaAirOptStCountCalleeInsts(insts, 0L, insts.size, callee, acc)
-        val tc = if ((xaAirOptStIsCalleeTermP(term, callee)) != null) ic + 1L else ic
+        val tc = if (xaAirOptStIsCalleeTermP(term, callee) != null) ic + 1L else ic
         return xaAirOptStCountCalleeBlks(blocks, b + 1L, nb, callee, tc)
     }
 }
@@ -198,7 +198,7 @@ fun xaAirOptStHasConstBlks(blocks: Any?, b: Any?, nb: Any?, `val`: Any?): Any? {
         return null
     } else {
         val insts = xaAirBlkInsts(blocks[b.toInt()])
-        if ((xaAirOptStHasConstInsts(insts, 0L, insts.size, `val`)) != null) {
+        if (xaAirOptStHasConstInsts(insts, 0L, insts.size, `val`) != null) {
             return true
         } else {
             return xaAirOptStHasConstBlks(blocks, b + 1L, nb, `val`)
@@ -267,14 +267,14 @@ private fun xaAirOptStFalseEdgeBypassedP(fn: Any?, from: Any?, bypassed: Any?, t
         val b = idx[from]
         return (b != null &&
             !idx.containsKey(bypassed) &&
-            (run {
+            run {
                 val term = xaAirBlkTerm(xaAirFnBlocks(fn)[b.toInt()])
                 (xaAirTermOp(term) == "br" &&
                     run {
                         val edge = nth(2L, xaAirTermArgs(term))
                         (xaAirVOpTag(edge) == "blk-ref" && xaAirVOpArg1(edge) == target)
                     })
-            }) != null)
+            } != null)
     }
 }
 
@@ -337,7 +337,7 @@ fun xaAirOptStJtDom(fn: Any?, bn: Any?, on: Any?, sn: Any?, un: Any?, fuel: Long
     val pm = xaAirOptGvnPredsOpt(rr.first, blocks, blkidx, emptyMap(), true)
     val idom = xaAirOptJtIdom(rr.first, pm, rr.second, emptyMap(), 6L)
     return Pair((idom != null &&
-        (xaAirOptJtDomOkP(blkidx[bn], blkidx[on], blkidx[sn], listOf(blkidx[un]), Pair(idom, pm))) != null), fuel)
+        xaAirOptJtDomOkP(blkidx[bn], blkidx[on], blkidx[sn], listOf(blkidx[un]), Pair(idom, pm)) != null), fuel)
 }
 
 // Self-test: a join fed by a 600-deep test chain threads its decided nil edge (the unused entry test only makes the
@@ -354,7 +354,7 @@ fun xaAirOptStJtWideJoinP(): Any? {
     return (pairp(dr) &&
         dr.first == true &&
         dr.second == 100L &&
-        (xaAirOptStFalseEdgeBypassedP(fn, "t" + (n - 1L).toString(), "t" + n.toString(), "none")) != null)
+        xaAirOptStFalseEdgeBypassedP(fn, "t" + (n - 1L).toString(), "t" + n.toString(), "none") != null)
 }
 
 // Self-test: a decided edge is not threaded past a join whose parameter is used where the other successor's path
@@ -378,7 +378,7 @@ fun xaAirOptStJtMergeUseP(): Any? {
         m1 != null &&
         d1 != null &&
         xaAirOptStJumpTarget(m1, "notp") == "join" &&
-        (xaAirOptStFalseEdgeBypassedP(d1, "entry", "notp", "empty")) != null)
+        xaAirOptStFalseEdgeBypassedP(d1, "entry", "notp", "empty") != null)
 }
 
 // Self-test: after jump threading leaves a join with one predecessor, the second fact round folds the type tests on
@@ -444,12 +444,12 @@ fun xaAirOptStCascadeSrc(n: Long): Any? {
 // type test folds and its dead arm goes) fold every type test, for the two-stage reproducer and a 24-stage chain, so
 // AIR-L verifies instead of rejecting a header load on a statically known pair.
 fun xaAirOptStRefoldCascadeP(): Any? {
-    return ((xaAirOptStSrcFoldsP(
+    return (xaAirOptStSrcFoldsP(
             "opt_refold2",
             "(def worker (x y z) (let ((v1 (if x nil (cons x x)))) (if (null v1) 0" + " (let ((v2 (if (i64-vecp v1) y (cons v1 z)))) (if (i64-vecp v2) 1 (if (pairp v2) (car v2) 3))))))" + " (worker nil 1 2)",
             "worker"
-        )) != null &&
-        (xaAirOptStSrcFoldsP("opt_refold24", xaAirOptStCascadeSrc(24L), "casc")) != null)
+        ) != null &&
+        xaAirOptStSrcFoldsP("opt_refold24", xaAirOptStCascadeSrc(24L), "casc") != null)
 }
 
 // Self-test: one fact pass folds a type test that only a dead edge kept open. Entry's test on the pair `p` folds
@@ -627,7 +627,7 @@ fun xaAirOptStShortcutsP(ops: Any?): Any? {
         val pure = xaAirOptDcePureFastP(op)
         return (info != null &&
             xaAirOptGvnNonbarrierFastP(op) != null &&
-            !((xaAirOptGvnBarrierP(op, listOf("test-metadata"))) != null) &&
+            !(xaAirOptGvnBarrierP(op, listOf("test-metadata")) != null) &&
             (!(pure != null) ||
                 (nth(4L, info) == 0L && nth(5L, info) == 0L && !(xaAirOptProtectedOpP(op) != null))) &&
             xaAirOptStShortcutsP(ops.second) != null)
@@ -692,7 +692,7 @@ fun xaAirOptStFdChainP(): Any? {
     val fn = if (m == null) null else xaAirOptStFindFn(m, "f")
     return (fn != null &&
         xaAirVerifyMod(m).first != null &&
-        (run {
+        run {
             val idx = xaAirFnBlkidx(fn)
             val fd = xaAirOptLFuseDiamondsCore(xaAirFnBlocks(fn), idx, null, null)
             val p = xaAirOptPruneUnreachableCore(fd.first, idx)
@@ -702,8 +702,8 @@ fun xaAirOptStFdChainP(): Any? {
                 xaAirFnBlocks(f).size == 4L &&
                 j != null &&
                 xaAirBlkParams(xaAirFnBlocks(f)[j.toInt()]) == listOf(listOf("a", "i64", null), listOf("b", "i64", null), listOf("r", "i64", null)) &&
-                ((xaAirVerifyMod(xaAirMkMod("fd_chain", null, listOf(f), null))).first) != null)
-        }) != null)
+                (xaAirVerifyMod(xaAirMkMod("fd_chain", null, listOf(f), null))).first != null)
+        } != null)
 }
 
 // Supply AIR-H cases for propagation, branch-local refinements, and join threading.
@@ -781,22 +781,21 @@ private fun xaAirOptStHChecks(hver: Any?, fnHf: Any?, fxInst: Any?, consInst: An
         xaAirOptStCheck((fnHf != null && xaAirOptStCountOp(fnHf, "h.check") == 0L), "h-check-elided"),
         xaAirOptStCheck((fnHf != null && xaAirFnBlocks(fnHf).size == 3L), "h-dead-blk-pruned"),
         xaAirOptStCheck(
-            (fxInst != null && (xaAirVHasFactP(xaAirInstFacts(fxInst), "fix")) != null),
+            (fxInst != null && xaAirVHasFactP(xaAirInstFacts(fxInst), "fix") != null),
             "h-fact-fix"
         ),
         xaAirOptStCheck(
             (consInst != null &&
-                (xaAirOptListHasEqP(xaAirInstFacts(consInst), listOf("kind", "pair"))) != null),
+                xaAirOptListHasEqP(xaAirInstFacts(consInst), listOf("kind", "pair")) != null),
             "h-fact-pair"
         ),
         xaAirOptStCheck(
-            (vecInst != null &&
-                (xaAirOptListHasEqP(xaAirInstFacts(vecInst), listOf("kind", "vec"))) != null),
+            (vecInst != null && xaAirOptListHasEqP(xaAirInstFacts(vecInst), listOf("kind", "vec")) != null),
             "h-fact-vec"
         ),
         xaAirOptStCheck((fnHn != null && xaAirOptStCountOp(fnHn, "h.check") == 1L), "h-no-hoist-refine"),
         xaAirOptStCheck(
-            (fnHc != null && (xaAirOptStHasConstIP(fnHc, -1152921504606846976L)) != null),
+            (fnHc != null && xaAirOptStHasConstIP(fnHc, -1152921504606846976L) != null),
             "h-fx-wrap-fold"
         ),
         xaAirOptStCheck((fnHc != null && xaAirOptStCountOp(fnHc, "h.add") == 1L), "h-bigint-kept"),
@@ -810,16 +809,16 @@ private fun xaAirOptStHChecks(hver: Any?, fnHf: Any?, fxInst: Any?, consInst: An
             (fnVs != null &&
                 xaAirOptStCountOp(fnVs, "h.is") == 1L &&
                 (xaAirOptHFactsDisjointP(listOf(listOf("kind", "vec")), "raw-f64-struct")) == null &&
-                (xaAirOptHFactsSatisfyP(listOf(listOf("kind", "raw-f64-struct")), "vec")) != null &&
-                (xaAirOptHFactsSatisfyP(refinedFlist, "raw-f64-struct")) != null &&
-                (xaAirOptHFactsDisjointP(refinedFlist, "raw-i64-struct")) != null),
+                xaAirOptHFactsSatisfyP(listOf(listOf("kind", "raw-f64-struct")), "vec") != null &&
+                xaAirOptHFactsSatisfyP(refinedFlist, "raw-f64-struct") != null &&
+                xaAirOptHFactsDisjointP(refinedFlist, "raw-i64-struct") != null),
             "h-vec-subkind-sym"
         ),
         xaAirOptStCheck(
             (fnEq != null &&
                 eqInsts != null &&
                 xaAirOptStCountOp(fnEq, "h.eq") == 2L &&
-                (xaAirOptStAllHeqTrueP(eqInsts, 0L, eqInsts.size)) != null),
+                xaAirOptStAllHeqTrueP(eqInsts, 0L, eqInsts.size) != null),
             "h-eq-t-sym-fold"
         )
     )
@@ -1018,7 +1017,7 @@ private fun xaAirOptStEdgeChecks(fnGvh: Any?, fnGvf: Any?, fnGvg: Any?, fnGvs: A
             "l-gvn-immutable-load"
         ),
         xaAirOptStCheck(
-            ((xaAirOptStFalseEdgeBypassedP(fnJtj, "entry", "notp", "empty")) != null &&
+            (xaAirOptStFalseEdgeBypassedP(fnJtj, "entry", "notp", "empty") != null &&
                 xaAirOptStCountOp(fnJtj, "h.null?") == 1L),
             "h-jt-decided-nil-edge"
         ),
@@ -1075,8 +1074,7 @@ private fun xaAirOptStCfgChecks(fnZb: Any?, fnInvp: Any?, fnMch: Any?, fnMcs: An
             "l-merge-cold-kept"
         ),
         xaAirOptStCheck(
-            (lenofLd != null &&
-                (xaAirOptListHasEqP(xaAirInstFacts(lenofLd), listOf("len-of", "x"))) != null),
+            (lenofLd != null && xaAirOptListHasEqP(xaAirInstFacts(lenofLd), listOf("len-of", "x")) != null),
             "l-sc-lenof-renamed"
         ),
         xaAirOptStCheck(xaAirOptStLongChainP(), "l-sc-chain68"),
@@ -1132,14 +1130,14 @@ private fun xaAirOptStFfiTag0P(): Any? {
 
 // Run the same guard diamond with or without an intervening effect on one arm.
 private fun xaAirOptStFfiSandboxP(cmp: Any?, arm: Any?, loads: Any?): Any? {
-    val p = xaAirParseStr("(air-module sb_guard " + (if ((stringEqAt(arm, 0L, "(l.tc.store")) != null) "(attrs privileged) " else "") + "(func f ((x i64) (flag b1) (ptr0 ptr)) -> (i64) " + "(attrs (effects read write alloc move hp trap div sync)) (block entry ((x i64) (flag b1) (ptr0 ptr)) " + "(= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (s b1) (l.eq sb (i 2))) (br s cold fast)) " + "(block fast () (= (p b1) (" + cmp + " x (i 0))) (br p split cold)) " + "(block split () (br flag dirty clean)) (block dirty () " + arm + " (jump join)) " + "(block clean () (jump join)) (block join () " + "(= (p2 b1) (" + cmp + " x (i 0))) (br p2 check cold)) " + "(block check () (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) " + "(= (s2 b1) (l.eq sb2 (i 2))) (br s2 cold done)) " + "(block cold () (ret (i 0))) (block done () (ret (i 1)))))")
+    val p = xaAirParseStr("(air-module sb_guard " + (if (stringEqAt(arm, 0L, "(l.tc.store") != null) "(attrs privileged) " else "") + "(func f ((x i64) (flag b1) (ptr0 ptr)) -> (i64) " + "(attrs (effects read write alloc move hp trap div sync)) (block entry ((x i64) (flag b1) (ptr0 ptr)) " + "(= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (s b1) (l.eq sb (i 2))) (br s cold fast)) " + "(block fast () (= (p b1) (" + cmp + " x (i 0))) (br p split cold)) " + "(block split () (br flag dirty clean)) (block dirty () " + arm + " (jump join)) " + "(block clean () (jump join)) (block join () " + "(= (p2 b1) (" + cmp + " x (i 0))) (br p2 check cold)) " + "(block check () (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) " + "(= (s2 b1) (l.eq sb2 (i 2))) (br s2 cold done)) " + "(block cold () (ret (i 0))) (block done () (ret (i 1)))))")
     val r = if (xaAirErrP(p) != null) p else xaAirOptLMod(p.second)
     val fn = if (xaAirErrP(r) != null) null else xaAirOptStFindFn(r.second, "f")
     return (fn != null &&
         xaAirOptStCountOp(fn, "l.tc.load") == loads &&
         xaAirOptStCountOp(fn, "l.eq") == loads &&
         (loads == 2L || xaAirOptStCountOp(fn, cmp) == 1L) &&
-        ((xaAirVerifyModOpts(r.second, true)).first) != null)
+        (xaAirVerifyModOpts(r.second, true)).first != null)
 }
 
 // A catch handler and a loop header reached after a call both need a fresh sandbox read.
@@ -1156,7 +1154,7 @@ private fun xaAirOptStFfiSandboxAbnormalP(): Any? {
 
 // Only the canonical one-slot access can share the sandbox key, never an explicit base or another slot/type.
 private fun xaAirOptStFfiSandboxKeyP(): Any? {
-    return ((xaAirOptGvnSandboxKey(listOf(listOf("imm-type", "i64"), listOf("imm-sym", "sandbox")), null)) != null &&
+    return (xaAirOptGvnSandboxKey(listOf(listOf("imm-type", "i64"), listOf("imm-sym", "sandbox")), null) != null &&
         (xaAirOptGvnSandboxKey(
             listOf(listOf("imm-type", "i64"), listOf("imm-sym", "sandbox"), listOf("var", "p")),
             null
@@ -1236,7 +1234,7 @@ private fun xaAirOptStW8aFnFixMapP(): Any? {
         mixBs != null &&
         fixBs == listOf(true, true) &&
         mixBs == listOf(true, null) &&
-        (f0Bs == null || !((nth(1L, f0Bs)) != null)))
+        (f0Bs == null || !(nth(1L, f0Bs) != null)))
 }
 
 // W8A regression: `xa-air-opt-l-sbpos-init-fix-v-params` seeds entry fix-v from (facts fix) params.
@@ -1303,7 +1301,7 @@ private fun xaAirOptStW8aSbposParamFoldP(): Any? {
     val fn = if (xaAirErrP(r) != null) null else xaAirOptStFindFn(r.second, "f")
     return (fn != null &&
         xaAirOptStCountOp(fn, "l.gt") == 0L &&
-        ((xaAirVerifyModOpts(r.second, true)).first) != null)
+        (xaAirVerifyModOpts(r.second, true)).first != null)
 }
 
 // W9A: `l.store` + gated `call.rt` preserves both `sb-not2` and `nz`, folding second guards.
@@ -1345,7 +1343,7 @@ private fun xaAirOptStW9aFixTagFoldP(): Any? {
         gn != null &&
         xaAirOptStCountOp(fn, "l.and") == 0L &&
         xaAirOptStCountOp(gn, "l.and") == 0L &&
-        ((xaAirVerifyModOpts(r.second, true)).first) != null)
+        (xaAirVerifyModOpts(r.second, true)).first != null)
 }
 
 // W9A: `(l.ne (l.and (l.val.bits v) 7) 0)` folds to false when v is known fix.
@@ -1356,7 +1354,7 @@ private fun xaAirOptStW9aNfixTagFoldP(): Any? {
     val fn = if (xaAirErrP(r) != null) null else xaAirOptStFindFn(r.second, "f")
     return (fn != null &&
         xaAirOptStCountOp(fn, "l.ne") == 0L &&
-        ((xaAirVerifyModOpts(r.second, true)).first) != null)
+        (xaAirVerifyModOpts(r.second, true)).first != null)
 }
 
 // W9A negative: an unknown `val` param does NOT fold fixnum tag checks.
@@ -1367,7 +1365,7 @@ private fun xaAirOptStW9aUnknownNoFoldP(): Any? {
     val fn = if (xaAirErrP(r) != null) null else xaAirOptStFindFn(r.second, "f")
     return (fn != null &&
         xaAirOptStCountOp(fn, "l.eq") == 1L &&
-        ((xaAirVerifyModOpts(r.second, true)).first) != null)
+        (xaAirVerifyModOpts(r.second, true)).first != null)
 }
 
 // W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
@@ -1380,7 +1378,7 @@ private fun xaAirOptStW10bJoinDiamondP(): Any? {
     return (fn != null &&
         xaAirOptStCountOp(fn, "l.eq") == 0L &&
         xaAirFnBlocks(fn).size == 1L &&
-        ((xaAirVerifyModOpts(r.second, true)).first) != null)
+        (xaAirVerifyModOpts(r.second, true)).first != null)
 }
 
 // W10B positive: loop header whose preheader passes a fixnum and whose backedges pass self-param or l.fix.word
@@ -1392,7 +1390,7 @@ private fun xaAirOptStW10bJoinLoopP(): Any? {
     val fn = if (xaAirErrP(r) != null) null else xaAirOptStFindFn(r.second, "f")
     return (fn != null &&
         xaAirOptStCountOp(fn, "l.and") == 0L &&
-        ((xaAirVerifyModOpts(r.second, true)).first) != null)
+        (xaAirVerifyModOpts(r.second, true)).first != null)
 }
 
 // W10B negative: a loop header with a fixnum preheader but an unproven backedge MUST keep its fixnum tag check
@@ -1404,7 +1402,7 @@ private fun xaAirOptStW10bBadBackedgeP(): Any? {
     val fn = if (xaAirErrP(r) != null) null else xaAirOptStFindFn(r.second, "f")
     return (fn != null &&
         xaAirOptStCountOp(fn, "l.eq") == 1L &&
-        ((xaAirVerifyModOpts(r.second, true)).first) != null)
+        (xaAirVerifyModOpts(r.second, true)).first != null)
 }
 
 // W10B negative: a loop header with swapped params (p1, p0) from (fix, unknown) MUST keep its fixnum tag check.
@@ -1415,7 +1413,7 @@ private fun xaAirOptStW10bSwapParamsP(): Any? {
     val fn = if (xaAirErrP(r) != null) null else xaAirOptStFindFn(r.second, "f")
     return (fn != null &&
         xaAirOptStCountOp(fn, "l.eq") == 1L &&
-        ((xaAirVerifyModOpts(r.second, true)).first) != null)
+        (xaAirVerifyModOpts(r.second, true)).first != null)
 }
 
 // Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
@@ -1694,7 +1692,7 @@ fun xaAirOptStW8FdGatesP(): Any? {
     return (pv.first != null &&
         !(xaAirErrP(lo) != null) &&
         lv.first != null &&
-        (xaAirOptStW8FdJoinsKeptP(lo.second, names)) != null)
+        xaAirOptStW8FdJoinsKeptP(lo.second, names) != null)
 }
 
 // Confirms each named function still owns its unfused `j1` join block after the AIR-L pipeline ran.
@@ -1777,7 +1775,7 @@ fun xaAirOptStParamLenofBlks(blocks: Any?, i: Any?, n: Any?, vt: Any?): Any? {
         i >= n -> {
             return true
         }
-        !((xaAirOptStParamLenofPs(xaAirBlkParams(blocks[i.toInt()]), vt)) != null) -> {
+        !(xaAirOptStParamLenofPs(xaAirBlkParams(blocks[i.toInt()]), vt) != null) -> {
             return null
         }
         else -> {
@@ -1792,7 +1790,7 @@ fun xaAirOptStParamLenofPs(ps: Any?, vt: Any?): Any? {
         ps == null -> {
             return true
         }
-        (xaAirOptStDanglingLenofP(nth(2L, ps.first), vt)) != null -> {
+        xaAirOptStDanglingLenofP(nth(2L, ps.first), vt) != null -> {
             return null
         }
         else -> {
@@ -1829,11 +1827,11 @@ fun xaAirOptStLoopRp8c3Checks(): Any? {
     val fl = if (m == null) null else xaAirOptStFindFn(m, "lp_lenof")
     return listOf(
         xaAirOptStCheck(
-            (m0 != null && ((xaAirVerifyModOpts(m0, true)).first) != null),
+            (m0 != null && (xaAirVerifyModOpts(m0, true)).first != null),
             "loop-rp8c3-fixture-verify"
         ),
         xaAirOptStCheck(
-            (m != null && ((xaAirVerifyModOpts(m, true)).first) != null),
+            (m != null && (xaAirVerifyModOpts(m, true)).first != null),
             "loop-rp8c3-out-verify"
         ),
         xaAirOptStCheck(
@@ -1845,7 +1843,7 @@ fun xaAirOptStLoopRp8c3Checks(): Any? {
             "loop-valbits-fix-versioned"
         ),
         xaAirOptStCheck(
-            (m0 != null && (xaAirOptStLpLenofDispP(xaAirOptStFindFn(m0, "lp_lenof"))) != null),
+            (m0 != null && xaAirOptStLpLenofDispP(xaAirOptStFindFn(m0, "lp_lenof")) != null),
             "loop-disp-lenof-renamed"
         ),
         xaAirOptStCheck(
@@ -1889,10 +1887,7 @@ private fun xaAirOptStW6cChecks(): Any? {
     val fnPu = if (m == null) null else xaAirOptStFindFn(m, "l_jt_param_use_no")
     val fnOk = if (m == null) null else xaAirOptStFindFn(m, "l_jt_param_ok")
     return listOf(
-        xaAirOptStCheck(
-            (m != null && ((xaAirVerifyModOpts(m, true)).first) != null),
-            "w6c-sound-verify"
-        ),
+        xaAirOptStCheck((m != null && (xaAirVerifyModOpts(m, true)).first != null), "w6c-sound-verify"),
         xaAirOptStCheck(
             (fnUlt != null && xaAirOptStCountOp(fnUlt, "l.lt") == 1L),
             "w6c-dp-ult-neg-no-fold"
@@ -1993,7 +1988,7 @@ private fun xaAirSbbMatchCap(cblk: Any?, blkidx: Any?, valtbl: Any?, needSbP: An
             xaAirVOpTag(nth(2L, a1)) == "imm-i" &&
             xaAirVOpArg1(nth(2L, a1)) == 11L &&
             xaAirVOpArg1(nth(1L, a0)) == xaAirVOpArg1(nth(1L, a1)) &&
-            (!(needSbP != null) || (xaAirSbbStrbufP(xaAirVOpArg1(nth(1L, a0)), valtbl)) != null) &&
+            (!(needSbP != null) || xaAirSbbStrbufP(xaAirVOpArg1(nth(1L, a0)), valtbl) != null) &&
             xaAirVOpTag(nth(0L, a2)) == "var" &&
             xaAirVOpArg1(nth(0L, a2)) == xaAirVDstName(d0.first) &&
             xaAirVOpTag(nth(1L, a2)) == "imm-i" &&
@@ -2086,7 +2081,7 @@ private fun xaAirSbbMatchFast(fblk: Any?, cap: Any?, blkidx: Any?, valtbl: Any?,
             xaAirVOpArg1(nth(3L, sxa)) == 1L &&
             xaAirVOpTag(nth(4L, sxa)) == "imm-i" &&
             xaAirVOpArg1(nth(4L, sxa)) == 19L &&
-            (xaAirSbbUsesNoneP(listOf(nth(5L, sxa)), forb)) != null &&
+            xaAirSbbUsesNoneP(listOf(nth(5L, sxa)), forb) != null &&
             xaAirInstOp(ad).toString() == "l.add" &&
             pairp(add) &&
             xaListLen(ada) == 2L &&
@@ -2109,7 +2104,7 @@ private fun xaAirSbbMatchFast(fblk: Any?, cap: Any?, blkidx: Any?, valtbl: Any?,
             xaAirVOpTag(nth(0L, jargs)) == "var" &&
             xaAirVOpArg1(nth(0L, jargs)) == sb &&
             (jn == 1L || (xaAirVOpTag(nth(1L, jargs)) == "imm-i" && xaAirVOpArg1(nth(1L, jargs)) == 1L)) &&
-            (xaAirSbbPureSliceP(insts, 0L, n - 3L, forb, valtbl)) != null)) {
+            xaAirSbbPureSliceP(insts, 0L, n - 3L, forb, valtbl) != null)) {
             return null
         } else {
             val jid = blkidx[xaAirVOpArg1(jref)]
@@ -2164,8 +2159,8 @@ private fun xaAirSbbPureSliceP(insts: List<Any?>, i: Long, n: Long, forbid: Any?
                     pairp(`as`) &&
                     pairp(`as`.second) &&
                     xaAirVOpTag(nth(1L, `as`)) == "var" &&
-                    !((xaAirOptLicmTagP(xaAirInstAttrs(ins), "volatile")) != null) &&
-                    (xaAirSbbImmStrP(xaAirVOpArg1(nth(1L, `as`)), valtbl)) != null) -> {
+                    !(xaAirOptLicmTagP(xaAirInstAttrs(ins), "volatile") != null) &&
+                    xaAirSbbImmStrP(xaAirVOpArg1(nth(1L, `as`)), valtbl) != null) -> {
                     true
                 }
                 else -> {
@@ -2173,7 +2168,7 @@ private fun xaAirSbbPureSliceP(insts: List<Any?>, i: Long, n: Long, forbid: Any?
                 }
             }
         }
-        if (okOp != null && (xaAirSbbUsesNoneP(`as`, forbid)) != null) {
+        if (okOp != null && xaAirSbbUsesNoneP(`as`, forbid) != null) {
             return xaAirSbbPureSliceP(insts, i + 1L, n, forbid, valtbl)
         } else {
             return null
@@ -2218,7 +2213,7 @@ private fun xaAirSbbMatchJoin(jblk: Any?, pwfP: Any?, blkidx: Any?, valtbl: Any?
                     xaAirVOpArg1(nth(0L, la)) == pwfNm &&
                     xaAirVOpTag(nth(1L, la)) == "imm-i" &&
                     xaAirVOpArg1(nth(1L, la)) == 0L &&
-                    (xaAirSbbPureSliceP(insts, 0L, n - 1L, forb, valtbl)) != null) {
+                    xaAirSbbPureSliceP(insts, 0L, n - 1L, forb, valtbl) != null) {
                     return listOf(
                         xaAirBlkId(jblk),
                         sbP,
@@ -2235,7 +2230,7 @@ private fun xaAirSbbMatchJoin(jblk: Any?, pwfP: Any?, blkidx: Any?, valtbl: Any?
                 xaListLen(tas) == 1L &&
                 xaAirVOpTag(tas.first) == "blk-ref" &&
                 xaAirVOpArg2(tas.first) == null &&
-                (xaAirSbbPureSliceP(insts, 0L, n, forb, valtbl)) != null) -> {
+                xaAirSbbPureSliceP(insts, 0L, n, forb, valtbl) != null) -> {
                 val c2id = blkidx[xaAirVOpArg1(tas.first)]
                 if (c2id == null) {
                     return null
@@ -2522,7 +2517,7 @@ private fun xaAirSbbScan(blocks: List<Any?>, b: Long, nb: Long, blkidx: Any?, pr
                 val lastJid = (nth(1L, reverse(ch).first))[3]
                 val sets = xaAirSbbChainSets(ch, blocks, blkidx, (emptyMap() + (b to true)), emptyMap(), true)
                 val bset = (sets.first - lastJid)
-                if (!((xaAirSbbNoEscapeP(blocks, 0L, nb, bset, sets.second)) != null)) {
+                if (!(xaAirSbbNoEscapeP(blocks, 0L, nb, bset, sets.second) != null)) {
                     return xaAirSbbScan(blocks, b + 1L, nb, blkidx, predCnt, valtbl, taken, skipM, edits, extra, seq)
                 } else {
                     val c0 = nth(0L, ch.first)
@@ -2650,7 +2645,7 @@ fun xaAirOptSbBatchFn(fn: Any?): Any? {
     val attrs = xaAirFnAttrs(fn)
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
-    if (nb < 6L || (xaAirVHasAttrP(attrs, "opt-size")) != null || !(xaAirOptLoopEnabledP(fn) != null)) {
+    if (nb < 6L || xaAirVHasAttrP(attrs, "opt-size") != null || !(xaAirOptLoopEnabledP(fn) != null)) {
         return xaAirOptSar3CancelFn(fn)
     } else {
         val blkidx = xaAirFnBlkidx(fn)
@@ -2706,7 +2701,7 @@ private fun xaAirOptR496InstsLenofOkP(insts: Any?, i: Any?, n: Any?, vt: Any?, b
         return true
     } else {
         val fs = xaAirInstFacts(insts[i.toInt()])
-        if ((xaAirOptR496FactsOkP(fs, vt, bad)) != null) {
+        if (xaAirOptR496FactsOkP(fs, vt, bad) != null) {
             return xaAirOptR496InstsLenofOkP(insts, i + 1L, n, vt, bad)
         } else {
             return null
@@ -2750,24 +2745,34 @@ fun xaAirOptR496Selftest(): Any? {
     val pwOk = (fPw != null &&
         p1Blk != null &&
         xaAirBlkInsts(p1Blk).size >= 4L &&
-        (xaAirOptR496InstLenofOkP(listOf(p1Blk), 0L, 1L, xaAirFnValtbl(fPw), "vj1")) != null &&
+        xaAirOptR496InstLenofOkP(listOf(p1Blk), 0L, 1L, xaAirFnValtbl(fPw), "vj1") != null &&
         vrPw != null &&
         vrPw.first != null)
     val pst = ((((emptyMap() + ("v0" to Pair("f64", "p0"))) + ("v1" to Pair("f64", "p1"))) + ("v2" to Pair("f64", "p0"))) + ("v3" to Pair("f64", null)))
     val pl2 = listOf(Pair(0L, "a"), Pair(1L, "b"))
     val pl1 = listOf(Pair(0L, "a"))
-    val ptwProvOk = ((xaAirPtwCallArgsOkP(pl2, listOf(listOf("var", "v0"), listOf("var", "v1")), pst, "f64")) != null &&
-        !((xaAirPtwCallArgsOkP(pl2, listOf(listOf("var", "v0"), listOf("var", "v2")), pst, "f64")) != null) &&
-        !((xaAirPtwCallArgsOkP(pl2, listOf(listOf("var", "v0"), listOf("var", "v3")), pst, "f64")) != null) &&
-        (xaAirPtwCallArgsOkP(pl1, listOf(listOf("var", "v3")), pst, "f64")) != null &&
+    val ptwProvOk = (xaAirPtwCallArgsOkP(pl2, listOf(listOf("var", "v0"), listOf("var", "v1")), pst, "f64") != null &&
+        !(xaAirPtwCallArgsOkP(pl2, listOf(listOf("var", "v0"), listOf("var", "v2")), pst, "f64") != null) &&
+        !(xaAirPtwCallArgsOkP(pl2, listOf(listOf("var", "v0"), listOf("var", "v3")), pst, "f64") != null) &&
+        xaAirPtwCallArgsOkP(pl1, listOf(listOf("var", "v3")), pst, "f64") != null &&
         xaAirPtwMeetVal(Pair("f64", "p0"), Pair("f64", "p1")) == Pair("f64", null) &&
         xaAirPtwMeetVal(Pair("f64", "p0"), Pair("f64", "p0")) == Pair("f64", "p0"))
+    val sRg = "(air-module c3_sl_retguard\n" + "  (func lp_any ((x val) (n i64)) -> (val) (attrs (effects div) loop-opt)\n" + "    (block e ((x val) (n i64)) (jump (h x n)))\n" + "    (block h ((px val) (pn i64)) (attrs loop-header) (= (c b1) (l.le pn (i 0))) (br c d s))\n" + "    (block s () (= (nn i64) (l.sub pn (i 1))) (jump (h px nn)))\n" + "    (block d () (ret px)))\n" + "  (func caller ((v val) (n i64)) -> (val) (attrs (effects trap div) loop-opt)\n" + "    (block e ((v val) (n i64)) (tailcall (sym lp_any) v n (attr ret-guard \"fix\")))))\n"
+    val pRg = xaAirParseStr(sRg)
+    val fnsRg = if (xaAirErrP(pRg) != null) null else xaAirOptLInlineStraightMod(xaAirModFuncs(pRg.second))
+    val fcRg = if (fnsRg == null) null else xaAirOptStFindFnLoop(fnsRg, "caller")
+    val vrRg = if (fnsRg == null) null else xaAirVerifyMod(xaAirMkMod("c3_sl_retguard", null, fnsRg, null))
+    val rgOk = (fcRg != null &&
+        vrRg != null &&
+        vrRg.first != null &&
+        xaAirOptStCountCallee(fcRg, "lp_any") == 1L)
     return append(
         xaAirOptLicmStFails(
             listOf(
                 xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
                 xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst"),
-                xaAirOptLicmStCheck(ptwProvOk, "ptw-provenance-alias-guard")
+                xaAirOptLicmStCheck(ptwProvOk, "ptw-provenance-alias-guard"),
+                xaAirOptLicmStCheck(rgOk, "c3-sl-loop-retguard-fix-kept")
             ),
             null
         ),

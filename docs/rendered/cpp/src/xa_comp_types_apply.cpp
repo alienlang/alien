@@ -430,7 +430,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_gtyp_apcv_fast_bi(auto hn, auto argc, auto arg_vals, auto state);
 [[nodiscard]] AlVal xa_gtyp_apcv_bi_slow(auto hn, auto args_orig, auto arg_vals, auto env, auto state, auto dyn, auto argc);
 [[nodiscard]] AlVal xa_gtyp_never_nil_all_p(auto ms);
-[[nodiscard]] AlVal xa_gtyp_ja_wash_p(auto t1, auto t2, auto subst);
 [[nodiscard]] AlVal xa_gtyp_join_cond_arms(auto arms, auto tacc, auto exhaustive, auto env, auto kstk, auto state, auto dyn);
 [[nodiscard]] AlVal xa_gtyp_last_elt(auto xs);
 [[nodiscard]] AlVal xa_gtyp_push_clause_tails(auto cls, auto rem);
@@ -451,9 +450,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
-/// enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it (an
-/// unknown side keeps the other side's negative effect obligation, `xa-gtyp-fold-unk-join`; disagreeing sides make the
-/// two-sided union `("u" init ret)`, which predicate narrowing filters member by member).
+/// enforces callback effect bounds and `--strict-types` pid/record soundness, checks the second fold step with
+/// `fn`'s return type, and joins `init` with it via `xa-gtyp-strict-fold-acc-join`.
 // local
 [[nodiscard]] AlVal xa_gtyp_apply_map_fold(auto hn, auto args_orig, auto arg_vals, auto env, auto state, auto dyn) {
   const auto gid = al_tail(dyn);
@@ -467,24 +465,35 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto is_gmap = (al_is_pair(tm) &&
     (al_equal(al_head(tm), "g") || al_equal(al_head(tm), "m")) &&
     al_equal(al_nth(int64_t{1}, tm), "map"));
-  const auto is_unk_m = al_or(
-    al_is_null(tm),
-    [&]() -> AlVal {
-      return al_or(
-        al_equal(tm, "map"),
-        [&]() -> AlVal {
-          return al_or(
-            (al_is_pair(tm) && al_equal(al_head(tm), "uv")),
-            [&]() -> AlVal {
-              return xa_gtrec_term_p(tm);
-            }
-          );
-        }
-      );
-    }
-  );
+  const auto is_rec = xa_gtrec_term_p(tm);
+  const auto is_unk_m = (al_is_null(tm) || al_equal(tm, "map") || (al_is_pair(tm) && al_equal(al_head(tm), "uv")));
   const auto dyn1 = [&]() -> AlVal {
-    if (al_truthy(is_unk_m)) {
+    if (al_truthy(is_rec)) {
+      const auto fv = xa_gtrec_flat(tm, al_head(dyn0));
+      const auto rr = xa_gtyp_rec_val_type(tm, dyn0, al_at_c<10>(state));
+      const auto rv = al_head(rr);
+      const auto rdyn = al_tail(rr);
+      if ((al_eq(rv, al_sym("open")) || al_eq(rv, al_sym("het"))) &&
+        al_truthy(xa_gtrec_neg_claim_p(xa_gtrec_f_fields(fv), al_head(rdyn)))) {
+        throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), ": map-fold cannot widen a record whose fields make a negative effect claim to any"))));
+      } else if (al_eq(rv, al_sym("open"))) {
+        if (al_truthy(al_at_c<10>(state))) {
+          throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), ": map-fold on an open record leaves extra keys untyped under --strict-types"))));
+        } else {
+          return al_cons(xa_gtyp_absorb_unk_deep(uv, xa_avl_put(xa_gtyp_uv_key(gid), "sym", al_head(rdyn))), al_tail(rdyn));
+        }
+      } else if (al_eq(rv, al_sym("empty"))) {
+        return al_cons(xa_avl_put(xa_gtyp_uv_key(gid), "sym", al_head(rdyn)), al_tail(rdyn));
+      } else if (al_eq(rv, al_sym("het"))) {
+        return al_cons(xa_gtyp_absorb_unk_deep(uv, xa_avl_put(xa_gtyp_uv_key(gid), "sym", al_head(rdyn))), al_tail(rdyn));
+      } else {
+        return al_cons(xa_avl_put(
+          xa_gtyp_uv_key((gid + int64_t{1})),
+          rv,
+          xa_avl_put(xa_gtyp_uv_key(gid), "sym", al_head(rdyn))
+        ), al_tail(rdyn));
+      }
+    } else if (al_truthy(is_unk_m)) {
       return al_cons(xa_gtyp_absorb_unk_deep(uv, xa_gtyp_absorb_unk_deep(uk, al_head(dyn0))), al_tail(dyn0));
     } else if (al_truthy(is_gmap) || al_equal(tm, "__err__")) {
       return dyn0;
@@ -495,6 +504,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto mexp = al_if(al_truthy(is_gmap), [&]() { return al_list("g", "map", al_list(uk, uv)); }, [&]() { return nullptr; });
   const auto exps = al_list(fexp, uacc, mexp);
   const auto dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, exps, state, dyn1);
+  [[maybe_unused]] const auto _pe = xa_gtyp_strict_pid_chk_erasure(hn, arg_vals, exps, state, dyn2);
   [[maybe_unused]] const auto _sl = xa_gtyp_chk_strict_lam_args(args_orig, exps, state, dyn2);
   const auto dyn3 = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, exps, env, state, dyn2);
   const auto ft = xa_gtyp_deref(al_nth(int64_t{0}, arg_vals), al_head(dyn3));
@@ -539,31 +549,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return dyn3;
     }
   }();
-  if (al_equal(tinit, "__err__")) {
-    return al_cons(tret, dyn4);
-  } else if (al_equal(tret, "__err__")) {
-    return al_cons(tinit, dyn4);
-  } else if (al_is_null(tinit) || al_truthy(xa_gtyp_ea_p(tinit)) || al_truthy(xa_gtyp_ja_p(tinit))) {
-    return al_cons(xa_gtyp_fold_unk_join(tinit, tret, al_head(dyn4)), dyn4);
-  } else if (al_is_null(tret) || al_truthy(xa_gtyp_ea_p(tret)) || al_truthy(xa_gtyp_ja_p(tret))) {
-    return al_cons(xa_gtyp_fold_unk_join(tret, tinit, al_head(dyn4)), dyn4);
-  } else if (al_truthy(xa_gtyp_ja_wash_p(tinit, tret, al_head(dyn4)))) {
-    return xa_gtyp_join2_strict(tinit, tret, dyn4, al_at_c<10>(state));
-  } else {
-    const auto ur = xa_gtyp_unify_one(tinit, tret, dyn4);
-    if (al_truthy(al_head(ur))) {
-      const auto dyn5 = al_tail(ur);
-      return al_cons(xa_gtyp_bot_keep(tinit, tret, al_head(dyn5)), dyn5);
-    } else {
-      const auto ur2 = xa_gtyp_unify_one(tret, tinit, dyn4);
-      if (al_truthy(al_head(ur2))) {
-        const auto dyn5 = al_tail(ur2);
-        return al_cons(xa_gtyp_bot_keep(tret, tinit, al_head(dyn5)), dyn5);
-      } else {
-        return al_cons(al_list("u", tinit, tret), dyn4);
-      }
-    }
-  }
+  return xa_gtyp_strict_fold_acc_join(tinit, tret, dyn4, al_at_c<10>(state));
 }
 
 /// Type inference and checking for higher-order builtins (`funcall`, `apply`, `spawn`, `xa-try`, `pmap-vec`, `pmap`,
@@ -728,31 +714,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return dyn3;
       }
     }();
-    if (al_equal(tinit, "__err__")) {
-      return al_cons(tret, dyn4);
-    } else if (al_equal(tret, "__err__")) {
-      return al_cons(tinit, dyn4);
-    } else if (al_is_null(tinit) || al_truthy(xa_gtyp_ea_p(tinit)) || al_truthy(xa_gtyp_ja_p(tinit))) {
-      return al_cons(xa_gtyp_fold_unk_join(tinit, tret, al_head(dyn4)), dyn4);
-    } else if (al_is_null(tret) || al_truthy(xa_gtyp_ea_p(tret)) || al_truthy(xa_gtyp_ja_p(tret))) {
-      return al_cons(xa_gtyp_fold_unk_join(tret, tinit, al_head(dyn4)), dyn4);
-    } else if (al_truthy(xa_gtyp_ja_wash_p(tinit, tret, al_head(dyn4)))) {
-      return xa_gtyp_join2_strict(tinit, tret, dyn4, al_at_c<10>(state));
-    } else {
-      const auto ur = xa_gtyp_unify_one(tinit, tret, dyn4);
-      if (al_truthy(al_head(ur))) {
-        const auto dyn5 = al_tail(ur);
-        return al_cons(xa_gtyp_bot_keep(tinit, tret, al_head(dyn5)), dyn5);
-      } else {
-        const auto ur2 = xa_gtyp_unify_one(tret, tinit, dyn4);
-        if (al_truthy(al_head(ur2))) {
-          const auto dyn5 = al_tail(ur2);
-          return al_cons(xa_gtyp_bot_keep(tret, tinit, al_head(dyn5)), dyn5);
-        } else {
-          return al_cons(al_list("u", tinit, tret), dyn4);
-        }
-      }
-    }
+    return xa_gtyp_strict_fold_acc_join(tinit, tret, dyn4, al_at_c<10>(state));
   } else {
     return nullptr;
   }

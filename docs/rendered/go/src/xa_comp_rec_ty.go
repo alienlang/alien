@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 239 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1529,35 +1529,85 @@ func xaGtrecMergeClosed(as any, bs any, dyn any, acc any) any {
 	}
 }
 
-// Types `(map-merge r1 r2)`: two closed records merge per key; anything else widens to `map`.
-func xaGtrecOpMerge(t1 any, t2 any, dyn any) any {
-	d1 := xaGtypDeref(t1, alHead(dyn))
-	d2 := xaGtypDeref(t2, alHead(dyn))
-	if (alTruthy(xaGtrecTermP(d1)) &&
-		alTruthy(xaGtrecTermP(d2)) &&
-		(xaGtrecFOpen(xaGtrecFlat(d1, alHead(dyn))) == nil) &&
-		(xaGtrecFOpen(xaGtrecFlat(d2, alHead(dyn))) == nil)) {
-		f1 := xaGtrecFlat(d1, alHead(dyn))
-		f2 := xaGtrecFlat(d2, alHead(dyn))
-		mr := xaGtrecMergeClosed(xaGtrecFFields(f1), xaGtrecFFields(f2), dyn, nil)
-		return alCons(xaGtrecMk(
-			alHead(mr),
-			nil,
-			nil,
-			func() any { if (alTruthy(xaGtrecFRigidP(f1)) && alTruthy(xaGtrecFRigidP(f2))) { return xaGtrecRigid() }; return xaGtrecLit() }(),
-		), alTail(mr))
+// True when every optional key of `bs` is already declared in `as` (so merging closed `bs` onto open `as`
+// cannot expose an untyped extra key from `as` under an optional field of `bs`).
+func xaGtrecOptInFieldsP(bs any, as any) any {
+	if (bs == nil) {
+		return true
+	} else if (alTruthy(nth(1, alHead(bs))) || (!(xaGtrecField(as, alHead(alHead(bs))) == nil))) {
+		return xaGtrecOptInFieldsP(alTail(bs), as)
 	} else {
-		return xaGtrecMergeWiden(d1, d2, dyn)
+		return nil
 	}
 }
 
-// `map-merge` result that widens to `map`; a record operand whose fields make a negative effect claim refuses.
-func xaGtrecMergeWiden(d1 any, d2 any, dyn any) any {
+// Types `(map-merge r1 r2)`: two closed records merge per key; an open left record merged with a closed right
+// record (whose optional keys are all declared on the left) stays an open record; otherwise delegates to
+// `xa-gtrec-merge-widen`.
+func xaGtrecOpMerge(t1 any, t2 any, state any, dyn any) any {
+	d1 := xaGtypDeref(t1, alHead(dyn))
+	d2 := xaGtypDeref(t2, alHead(dyn))
+	if (alTruthy(xaGtrecTermP(d1)) && alTruthy(xaGtrecTermP(d2))) {
+		f1 := xaGtrecFlat(d1, alHead(dyn))
+		f2 := xaGtrecFlat(d2, alHead(dyn))
+		o1 := xaGtrecFOpen(f1)
+		o2 := xaGtrecFOpen(f2)
+		if ((o1 == nil) && (o2 == nil)) {
+			mr := xaGtrecMergeClosed(xaGtrecFFields(f1), xaGtrecFFields(f2), dyn, nil)
+			return alCons(xaGtrecMk(
+				alHead(mr),
+				nil,
+				nil,
+				func() any { if (alTruthy(xaGtrecFRigidP(f1)) && alTruthy(xaGtrecFRigidP(f2))) { return xaGtrecRigid() }; return xaGtrecLit() }(),
+			), alTail(mr))
+		} else if ((o2 == nil) && alTruthy(xaGtrecOptInFieldsP(xaGtrecFFields(f2), xaGtrecFFields(f1)))) {
+			mr := xaGtrecMergeClosed(xaGtrecFFields(f1), xaGtrecFFields(f2), dyn, nil)
+			return alCons(xaGtrecMk(alHead(mr), true, nil, xaGtrecRigid()), alTail(mr))
+		} else {
+			return xaGtrecMergeWiden(d1, d2, state, dyn)
+		}
+	} else {
+		return xaGtrecMergeWiden(d1, d2, state, dyn)
+	}
+}
+
+// `map-merge` fallback when operands are not a closed-record merge: merges a closed record with a typed/inferred
+// map cleanly, preserves negative-claim checks, and forbids widening records to untyped `map` under `--strict-types`.
+func xaGtrecMergeWiden(d1 any, d2 any, state any, dyn any) any {
+	strictP := alVecRef(state, 10)
 	if ((alTruthy(xaGtrecTermP(d1)) &&
 			alTruthy(xaGtrecNegClaimP(xaGtrecFFields(xaGtrecFlat(d1, alHead(dyn))), alHead(dyn)))) ||
 		(alTruthy(xaGtrecTermP(d2)) &&
 			alTruthy(xaGtrecNegClaimP(xaGtrecFFields(xaGtrecFlat(d2, alHead(dyn))), alHead(dyn))))) {
 		panic("Type error: a record whose fields make a negative effect claim cannot widen to a map")
+	} else if (alTruthy(xaGtrecTermP(d1)) &&
+		pairp(d2) &&
+		alTruthy(xaStrIn(alHead(d2), "g", "m")) &&
+		alEqual(nth(1, d2), "map") &&
+		alEqual(xaListLen(nth(2, d2)), 2)) {
+		rm := xaGtypRecMergeMap(d1, d2, dyn, strictP)
+		if (!(rm == nil)) {
+			return rm
+		} else if alTruthy(strictP) {
+			panic(alCat("Type error in ", alCat(alVecRef(state, 0), ": map-merge cannot widen open record to untyped map under --strict-types")))
+		} else {
+			return alCons("map", dyn)
+		}
+	} else if (alTruthy(xaGtrecTermP(d2)) &&
+		pairp(d1) &&
+		alTruthy(xaStrIn(alHead(d1), "g", "m")) &&
+		alEqual(nth(1, d1), "map") &&
+		alEqual(xaListLen(nth(2, d1)), 2)) {
+		rm := xaGtypRecMergeMap(d2, d1, dyn, strictP)
+		if (!(rm == nil)) {
+			return rm
+		} else if alTruthy(strictP) {
+			panic(alCat("Type error in ", alCat(alVecRef(state, 0), ": map-merge cannot widen open record to untyped map under --strict-types")))
+		} else {
+			return alCons("map", dyn)
+		}
+	} else if alTruthy(strictP) {
+		panic(alCat("Type error in ", alCat(alVecRef(state, 0), ": map-merge cannot widen open record to untyped map under --strict-types")))
 	} else {
 		return alCons("map", dyn)
 	}
@@ -1592,7 +1642,7 @@ func xaGtrecOp(hn any, args_orig any, arg_vals any, state any, dyn any) any {
 	op := xaGtrecOpName(xaBiName(hn))
 	t0 := xaGtypDeref(alHead(arg_vals), alHead(dyn))
 	if alEqual(op, "merge") {
-		return xaGtrecOpMerge(nth(0, arg_vals), nth(1, arg_vals), dyn)
+		return xaGtrecOpMerge(nth(0, arg_vals), nth(1, arg_vals), state, dyn)
 	} else if (alEqual(op, "put") && (xaGtrecTermP(t0) == nil)) {
 		return alCons(xaGtrecMk(
 			[]any{
@@ -2912,7 +2962,15 @@ func xaAirUsvFindHdrCmp(fi []any, i int64, n int64, ivx any, valtbl any, eps any
 					return alSym("no")
 				}
 			}()
-			lo := func() any { if alEq(sw, alSym("no")) { return nil }; return func() any { if alTruthy(sw) { return a0 }; return a1 }() }()
+			lo := func() any {
+				if alEq(sw, alSym("no")) {
+					return nil
+				} else if alTruthy(sw) {
+					return a0
+				} else {
+					return a1
+				}
+			}()
 			if alEq(sw, alSym("no")) {
 				return xaAirUsvFindHdrCmp(fi, alWrap((i + 1)), n, ivx, valtbl, eps)
 			} else if (alEq(xaAirVOpTag(lo), alSym("imm-i")) &&

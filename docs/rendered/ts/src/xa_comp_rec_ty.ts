@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 239 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1316,37 +1316,93 @@ export function xaGtrecMergeClosed(as: unknown, bs: unknown, dyn: unknown, acc: 
   }
 }
 
-/** Types `(map-merge r1 r2)`: two closed records merge per key; anything else widens to `map`. */
-export function xaGtrecOpMerge(t1: unknown, t2: unknown, dyn: unknown): unknown {
-  const d1 = xaGtypDeref(t1, head(dyn));
-  const d2 = xaGtypDeref(t2, head(dyn));
-  if ((al_truthy(xaGtrecTermP(d1)) &&
-    al_truthy(xaGtrecTermP(d2)) &&
-    (xaGtrecFOpen(xaGtrecFlat(d1, head(dyn))) === null) &&
-    (xaGtrecFOpen(xaGtrecFlat(d2, head(dyn))) === null))) {
-    const f1 = xaGtrecFlat(d1, head(dyn));
-    const f2 = xaGtrecFlat(d2, head(dyn));
-    const mr = xaGtrecMergeClosed(xaGtrecFFields(f1), xaGtrecFFields(f2), dyn, null);
-    return cons(
-      xaGtrecMk(head(mr), null, null, (
-        (al_truthy(xaGtrecFRigidP(f1)) && al_truthy(xaGtrecFRigidP(f2)))
-          ? xaGtrecRigid()
-          : xaGtrecLit()
-      )),
-      tail(mr)
-    );
+/**
+ * True when every optional key of `bs` is already declared in `as` (so merging closed `bs` onto open `as`
+ * cannot expose an untyped extra key from `as` under an optional field of `bs`).
+ */
+export function xaGtrecOptInFieldsP(bs: unknown, as: unknown): unknown {
+  if ((bs === null)) {
+    return true;
+  } else if ((al_truthy(nth(1n, head(bs))) || (!(xaGtrecField(as, head(head(bs))) === null)))) {
+    return xaGtrecOptInFieldsP(tail(bs), as);
   } else {
-    return xaGtrecMergeWiden(d1, d2, dyn);
+    return null;
   }
 }
 
-/** `map-merge` result that widens to `map`; a record operand whose fields make a negative effect claim refuses. */
-export function xaGtrecMergeWiden(d1: unknown, d2: unknown, dyn: unknown): unknown {
+/**
+ * Types `(map-merge r1 r2)`: two closed records merge per key; an open left record merged with a closed right
+ * record (whose optional keys are all declared on the left) stays an open record; otherwise delegates to
+ * `xa-gtrec-merge-widen`.
+ */
+export function xaGtrecOpMerge(t1: unknown, t2: unknown, state: unknown, dyn: unknown): unknown {
+  const d1 = xaGtypDeref(t1, head(dyn));
+  const d2 = xaGtypDeref(t2, head(dyn));
+  if ((al_truthy(xaGtrecTermP(d1)) && al_truthy(xaGtrecTermP(d2)))) {
+    const f1 = xaGtrecFlat(d1, head(dyn));
+    const f2 = xaGtrecFlat(d2, head(dyn));
+    const o1 = xaGtrecFOpen(f1);
+    const o2 = xaGtrecFOpen(f2);
+    if (((o1 === null) && (o2 === null))) {
+      const mr = xaGtrecMergeClosed(xaGtrecFFields(f1), xaGtrecFFields(f2), dyn, null);
+      return cons(
+        xaGtrecMk(head(mr), null, null, (
+          (al_truthy(xaGtrecFRigidP(f1)) && al_truthy(xaGtrecFRigidP(f2)))
+            ? xaGtrecRigid()
+            : xaGtrecLit()
+        )),
+        tail(mr)
+      );
+    } else if (((o2 === null) && al_truthy(xaGtrecOptInFieldsP(xaGtrecFFields(f2), xaGtrecFFields(f1))))) {
+      const mr = xaGtrecMergeClosed(xaGtrecFFields(f1), xaGtrecFFields(f2), dyn, null);
+      return cons(xaGtrecMk(head(mr), true, null, xaGtrecRigid()), tail(mr));
+    } else {
+      return xaGtrecMergeWiden(d1, d2, state, dyn);
+    }
+  } else {
+    return xaGtrecMergeWiden(d1, d2, state, dyn);
+  }
+}
+
+/**
+ * `map-merge` fallback when operands are not a closed-record merge: merges a closed record with a typed/inferred
+ * map cleanly, preserves negative-claim checks, and forbids widening records to untyped `map` under `--strict-types`.
+ */
+export function xaGtrecMergeWiden(d1: unknown, d2: unknown, state: unknown, dyn: unknown): unknown {
+  const strictP = al_vec_ref(state, 10n);
   if (((al_truthy(xaGtrecTermP(d1)) &&
       al_truthy(xaGtrecNegClaimP(xaGtrecFFields(xaGtrecFlat(d1, head(dyn))), head(dyn)))) ||
     (al_truthy(xaGtrecTermP(d2)) &&
       al_truthy(xaGtrecNegClaimP(xaGtrecFFields(xaGtrecFlat(d2, head(dyn))), head(dyn)))))) {
     throw new Error("Type error: a record whose fields make a negative effect claim cannot widen to a map");
+  } else if ((al_truthy(xaGtrecTermP(d1)) &&
+    pairp(d2) &&
+    al_truthy(xaStrIn(head(d2), "g", "m")) &&
+    al_equal(nth(1n, d2), "map") &&
+    al_equal(xaListLen(nth(2n, d2)), 2n))) {
+    const rm = xaGtypRecMergeMap(d1, d2, dyn, strictP);
+    if ((!(rm === null))) {
+      return rm;
+    } else if (al_truthy(strictP)) {
+      throw new Error(("Type error in " + (al_vec_ref(state, 0n) + ": map-merge cannot widen open record to untyped map under --strict-types")));
+    } else {
+      return cons("map", dyn);
+    }
+  } else if ((al_truthy(xaGtrecTermP(d2)) &&
+    pairp(d1) &&
+    al_truthy(xaStrIn(head(d1), "g", "m")) &&
+    al_equal(nth(1n, d1), "map") &&
+    al_equal(xaListLen(nth(2n, d1)), 2n))) {
+    const rm = xaGtypRecMergeMap(d2, d1, dyn, strictP);
+    if ((!(rm === null))) {
+      return rm;
+    } else if (al_truthy(strictP)) {
+      throw new Error(("Type error in " + (al_vec_ref(state, 0n) + ": map-merge cannot widen open record to untyped map under --strict-types")));
+    } else {
+      return cons("map", dyn);
+    }
+  } else if (al_truthy(strictP)) {
+    throw new Error(("Type error in " + (al_vec_ref(state, 0n) + ": map-merge cannot widen open record to untyped map under --strict-types")));
   } else {
     return cons("map", dyn);
   }
@@ -1381,7 +1437,7 @@ export function xaGtrecOp(hn: unknown, args_orig: unknown, arg_vals: unknown, st
   const op = xaGtrecOpName(xaBiName(hn));
   const t0 = xaGtypDeref(head(arg_vals), head(dyn));
   if (al_equal(op, "merge")) {
-    return xaGtrecOpMerge(nth(0n, arg_vals), nth(1n, arg_vals), dyn);
+    return xaGtrecOpMerge(nth(0n, arg_vals), nth(1n, arg_vals), state, dyn);
   } else if ((al_equal(op, "put") && (xaGtrecTermP(t0) === null))) {
     return cons(
       xaGtrecMk([[xaGtrecKeyLit(nth(1n, arg_vals), head(dyn)), true, xaGtypPrimaryType(nth(2n, arg_vals), head(dyn))]], null, null, xaGtrecLit()),

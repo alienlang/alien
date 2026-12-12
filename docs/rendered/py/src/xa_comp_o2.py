@@ -2769,7 +2769,8 @@ def xa_o2_cse_scope_has_ffi_p(stk, funs, ctxinfo):
                 cls = (tail(tail(x)) if pairp(tail(x)) else None)
                 return xa_o2_cse_scope_has_ffi_p(cons(scr, xa_o2_cse_case_exprs(cls, rem)), funs, ctxinfo)
             elif (al_equal(hn, "lambda") or al_equal(hn, "fn")):
-                return xa_o2_cse_scope_has_ffi_p(rem, funs, ctxinfo)
+                body = (tail(tail(x)) if pairp(tail(x)) else None)
+                return xa_o2_cse_scope_has_ffi_p(xa_rev_prepend(body, rem), funs, ctxinfo)
             elif al_equal(hn, "set!"):
                 val = (nth(2, x) if (pairp(tail(x)) and pairp(tail(tail(x)))) else None)
                 return xa_o2_cse_scope_has_ffi_p(cons(val, rem), funs, ctxinfo)

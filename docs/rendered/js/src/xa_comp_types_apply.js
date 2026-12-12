@@ -57,9 +57,8 @@ function xaGtypEvalHoBi(hn, argc, args_orig, arg_vals, env, state, dyn) {
 
 /**
  * Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
- * enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it (an
- * unknown side keeps the other side's negative effect obligation, `xa-gtyp-fold-unk-join`; disagreeing sides make the
- * two-sided union `("u" init ret)`, which predicate narrowing filters member by member).
+ * enforces callback effect bounds and `--strict-types` pid/record soundness, checks the second fold step with
+ * `fn`'s return type, and joins `init` with it via `xa-gtyp-strict-fold-acc-join`.
  */
 // local
 function xaGtypApplyMapFold(hn, args_orig, arg_vals, env, state, dyn) {
@@ -75,19 +74,37 @@ function xaGtypApplyMapFold(hn, args_orig, arg_vals, env, state, dyn) {
     pairp(tm) &&
     ((al_equal(head(tm), "g") || al_equal(head(tm), "m")) && al_equal(nth(1n, tm), "map"))
   );
-  const isUnkM = (
-    (tm === null)
-      ? true
-      : (
-        al_equal(tm, "map")
-          ? true
-          : ((pairp(tm) && al_equal(head(tm), "uv")) ? true : xaGtrecTermP(tm))
-      )
-  );
-  const dyn1 = (al_truthy(isUnkM) ? cons(xaGtypAbsorbUnkDeep(uv, xaGtypAbsorbUnkDeep(uk, head(dyn0))), tail(dyn0)) : ((al_truthy(isGmap) || al_equal(tm, "__err__")) ? dyn0 : (() => { throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": argument to map-fold expected map, got " + xaGtypFmtEval(tm, head(dyn0), null))))); })()));
+  const isRec = xaGtrecTermP(tm);
+  const isUnkM = (al_bool((tm === null)) || (al_equal(tm, "map") || (pairp(tm) && al_equal(head(tm), "uv"))));
+  const dyn1 = (al_truthy(isRec) ? (() => {
+    const fv = xaGtrecFlat(tm, head(dyn0));
+    const rr = xaGtypRecValType(tm, dyn0, al_vec_ref(state, 10n));
+    const rv = head(rr);
+    const rdyn = tail(rr);
+    if (((al_eq(rv, sym("open")) || al_eq(rv, sym("het"))) &&
+      al_truthy(xaGtrecNegClaimP(xaGtrecFFields(fv), head(rdyn))))) {
+      throw new Error(("Type error in " + (al_vec_ref(state, 0n) + ": map-fold cannot widen a record whose fields make a negative effect claim to any")));
+    } else if (al_eq(rv, sym("open"))) {
+      if (al_truthy(al_vec_ref(state, 10n))) {
+        throw new Error(("Type error in " + (al_vec_ref(state, 0n) + ": map-fold on an open record leaves extra keys untyped under --strict-types")));
+      } else {
+        return cons(xaGtypAbsorbUnkDeep(uv, xaAvlPut(xaGtypUvKey(gid), "sym", head(rdyn))), tail(rdyn));
+      }
+    } else if (al_eq(rv, sym("empty"))) {
+      return cons(xaAvlPut(xaGtypUvKey(gid), "sym", head(rdyn)), tail(rdyn));
+    } else if (al_eq(rv, sym("het"))) {
+      return cons(xaGtypAbsorbUnkDeep(uv, xaAvlPut(xaGtypUvKey(gid), "sym", head(rdyn))), tail(rdyn));
+    } else {
+      return cons(
+        xaAvlPut(xaGtypUvKey((gid + 1n)), rv, xaAvlPut(xaGtypUvKey(gid), "sym", head(rdyn))),
+        tail(rdyn)
+      );
+    }
+  })() : (al_truthy(isUnkM) ? cons(xaGtypAbsorbUnkDeep(uv, xaGtypAbsorbUnkDeep(uk, head(dyn0))), tail(dyn0)) : ((al_truthy(isGmap) || al_equal(tm, "__err__")) ? dyn0 : (() => { throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": argument to map-fold expected map, got " + xaGtypFmtEval(tm, head(dyn0), null))))); })())));
   const mexp = (al_truthy(isGmap) ? ["g", "map", [uk, uv]] : null);
   const exps = [fexp, uacc, mexp];
   const dyn2 = xaGtypChkArgPairs(hn, arg_vals, exps, state, dyn1);
+  const _pe = xaGtypStrictPidChkErasure(hn, arg_vals, exps, state, dyn2);
   const _sl = xaGtypChkStrictLamArgs(args_orig, exps, state, dyn2);
   const dyn3 = xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, exps, env, state, dyn2);
   const ft = xaGtypDeref(nth(0n, arg_vals), head(dyn3));
@@ -116,31 +133,7 @@ function xaGtypApplyMapFold(hn, args_orig, arg_vals, env, state, dyn) {
       })()
       : dyn3
   );
-  if (al_equal(tinit, "__err__")) {
-    return cons(tret, dyn4);
-  } else if (al_equal(tret, "__err__")) {
-    return cons(tinit, dyn4);
-  } else if (((tinit === null) || al_truthy(xaGtypEaP(tinit)) || al_truthy(xaGtypJaP(tinit)))) {
-    return cons(xaGtypFoldUnkJoin(tinit, tret, head(dyn4)), dyn4);
-  } else if (((tret === null) || al_truthy(xaGtypEaP(tret)) || al_truthy(xaGtypJaP(tret)))) {
-    return cons(xaGtypFoldUnkJoin(tret, tinit, head(dyn4)), dyn4);
-  } else if (al_truthy(xaGtypJaWashP(tinit, tret, head(dyn4)))) {
-    return xaGtypJoin2Strict(tinit, tret, dyn4, al_vec_ref(state, 10n));
-  } else {
-    const ur = xaGtypUnifyOne(tinit, tret, dyn4);
-    if (al_truthy(head(ur))) {
-      const dyn5 = tail(ur);
-      return cons(xaGtypBotKeep(tinit, tret, head(dyn5)), dyn5);
-    } else {
-      const ur2 = xaGtypUnifyOne(tret, tinit, dyn4);
-      if (al_truthy(head(ur2))) {
-        const dyn5 = tail(ur2);
-        return cons(xaGtypBotKeep(tret, tinit, head(dyn5)), dyn5);
-      } else {
-        return cons(["u", tinit, tret], dyn4);
-      }
-    }
-  }
+  return xaGtypStrictFoldAccJoin(tinit, tret, dyn4, al_vec_ref(state, 10n));
 }
 
 /**
@@ -244,31 +237,7 @@ function xaGtypEvalHoBiCore(hn, argc, args_orig, arg_vals, env, state, dyn) {
         })()
         : dyn3
     );
-    if (al_equal(tinit, "__err__")) {
-      return cons(tret, dyn4);
-    } else if (al_equal(tret, "__err__")) {
-      return cons(tinit, dyn4);
-    } else if (((tinit === null) || al_truthy(xaGtypEaP(tinit)) || al_truthy(xaGtypJaP(tinit)))) {
-      return cons(xaGtypFoldUnkJoin(tinit, tret, head(dyn4)), dyn4);
-    } else if (((tret === null) || al_truthy(xaGtypEaP(tret)) || al_truthy(xaGtypJaP(tret)))) {
-      return cons(xaGtypFoldUnkJoin(tret, tinit, head(dyn4)), dyn4);
-    } else if (al_truthy(xaGtypJaWashP(tinit, tret, head(dyn4)))) {
-      return xaGtypJoin2Strict(tinit, tret, dyn4, al_vec_ref(state, 10n));
-    } else {
-      const ur = xaGtypUnifyOne(tinit, tret, dyn4);
-      if (al_truthy(head(ur))) {
-        const dyn5 = tail(ur);
-        return cons(xaGtypBotKeep(tinit, tret, head(dyn5)), dyn5);
-      } else {
-        const ur2 = xaGtypUnifyOne(tret, tinit, dyn4);
-        if (al_truthy(head(ur2))) {
-          const dyn5 = tail(ur2);
-          return cons(xaGtypBotKeep(tret, tinit, head(dyn5)), dyn5);
-        } else {
-          return cons(["u", tinit, tret], dyn4);
-        }
-      }
-    }
+    return xaGtypStrictFoldAccJoin(tinit, tret, dyn4, al_vec_ref(state, 10n));
   } else {
     return null;
   }
