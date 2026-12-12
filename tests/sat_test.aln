@@ -632,7 +632,49 @@
          ((m !i32-vec) (kc/cdcl-resume-mut m (kc/make-cdcllimits 2000000 2000000 1000000000 134217724) (i32-vec-make 0 0))))
     (and (fx= pk0 1) (fx= (i32-vec-ref m (a/h-packed)) 0) (fx= (kc/cdcl-exit-status m) st) (flat-certified cnf st))))
 
-;; Packed boundary/upgrade pins (forwarded reasons, exact n bound, cap clamp, packed odd-length DRAT deletion).
+;; Pins relayout extra-c=0 fallback ccap2 <= old-ccap so tight-cap watch growth never spuriously OOMs when cused is high.
+(def- test-relayout-tight-extra-c-zero () -> bool
+  (let* ((cnf (mk-near-limit 1)) (lits (d/flatcnf-lits cnf)) (norm (a/arena-normalize lits (len lits) 200))
+         ((m !i32-vec) (kc/cdcl-init norm 200 134217724))
+         (fixed (i32-vec-ref m (a/h-cb)))
+         (old-ccap (fx- (i32-vec-ref m (a/h-ce)) fixed))
+         ;; Tight cap that fits fixed + wcap2 + old-ccap, but NOT old-ccap + 60000 (what unclamped ccap-min would ask).
+         (tight (fx+ fixed (fx+ old-ccap 300000)))
+         ((m !i32-vec) (put m (a/h-cap) tight))
+         ((m !i32-vec) (a/relayout m 1024 0 0)))
+    (and (fx= (i32-vec-ref m (a/h-oom)) 0)
+         (fx= (i32-vec-ref m (a/h-packed)) 1)
+         (fx<= (fx- (i32-vec-ref m (a/h-ce)) (i32-vec-ref m (a/h-cb))) old-ccap))))
+
+;; Builds a single nv-literal clause (1..nv) plus negative units (-1..-u) to stress huge odd/even clauses across n=1917..1919.
+(def- mk-range-cl ((i i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx> i hi) (reverse acc) (mk-range-cl (fx+ i 1) hi (cons i acc))))
+
+;; Appends negative unit clauses (-i..-hi) to acc.
+(def- mk-neg-unit-cls ((i i64) (hi i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx> i hi) acc (mk-neg-unit-cls (fx+ i 1) hi (cons (list (fx- 0 i)) acc))))
+
+;; Tests huge odd/even clauses at packed/unpacked boundary with full model/DRUP certification.
+(def- test-huge-boundary-clause ((nv i64) (unsat bool)) -> bool
+  (let ((cnf (flat nv (cons (mk-range-cl 1 nv nil) (mk-neg-unit-cls 1 (if unsat nv (fx- nv 1)) nil)))))
+    (flat-certified cnf (if unsat 20 10))))
+
+;; Tests incremental cdcl-resume-mut with assumptions before and after a live 1->0 upgrade.
+(def- test-inc-assumptions-across-upgrade () -> bool
+  (let* ((cnf (flat 20 (pigeon 4))) (lits (d/flatcnf-lits cnf)) (norm (a/arena-normalize lits (len lits) 20))
+         ((m !i32-vec) (kc/cdcl-init norm 20 4000000))
+         (lim (kc/make-cdcllimits 200000 200000 20000000 4000000))
+         (as1 (put (put (i32-vec-make 2 0) 0 2) 1 4))
+         (as2 (put (put (i32-vec-make 2 0) 0 2) 1 3))
+         ((m !i32-vec) (kc/cdcl-resume-mut m lim as1))
+         (st1 (kc/cdcl-exit-status m))
+         ((m !i32-vec) (a/relayout m 0 262000 0))
+         (pk1 (i32-vec-ref m (a/h-packed)))
+         ((m !i32-vec) (kc/cdcl-resume-mut m lim as2))
+         (st2 (kc/cdcl-exit-status m)))
+    (and (fx= st1 20) (fx= pk1 0) (fx= st2 20))))
+
+;; Packed boundary/upgrade pins (forwarded reasons, exact n bound, cap clamp, tight relayout, huge clauses, DRAT deletion).
 (def- pin-tests () -> (list str)
   (let ((f8 (flat 3 (list (list 1 2 3) (list 1 2 -3) (list 1 -2 3) (list 1 -2 -3) (list -1 2 3) (list -1 2 -3)
                           (list -1 -2 3) (list -1 -2 -3)))))
@@ -642,6 +684,11 @@
           (test (flat-certified (flat 1920 (mk-chain-3 1 1920 nil)) 10) "cdcl: n=1920 SAT certified")
           (test (test-near-limit-live-upgrade (mk-near-limit 1) 20) "cdcl: live mid-search 1->0 upgrade near the cap (UNSAT)")
           (test (test-near-limit-live-upgrade (mk-near-limit 6) 10) "cdcl: live mid-search 1->0 upgrade near the cap (SAT)")
+          (test (test-relayout-tight-extra-c-zero) "cdcl: tight relayout extra-c=0 keeps ccap2 <= old-ccap")
+          (test (test-huge-boundary-clause 1917 t) "cdcl: huge packed odd 1917-lit clause UNSAT certified")
+          (test (test-huge-boundary-clause 1918 nil) "cdcl: huge packed even 1918-lit clause SAT certified")
+          (test (test-huge-boundary-clause 1919 t) "cdcl: huge unpacked odd 1919-lit clause UNSAT certified")
+          (test (test-inc-assumptions-across-upgrade) "cdcl: incremental assumptions across live 1->0 upgrade")
           (test (sat/sat-check-drat f8 "1 2 0\n1 0\n2 0\n0\n") "drat: packed 3-clause refutation")
           (test (not (sat/sat-check-drat f8 "d 3 2 1 0\n1 2 0\n1 0\n2 0\n0\n"))
                 "drat: packed odd-length deletion leaves propagation"))))
