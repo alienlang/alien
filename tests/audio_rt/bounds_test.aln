@@ -184,6 +184,20 @@
        (match (bd/kernel-access-sites (kern (list (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SFor "i" 2 (list (ir/SFor "i" 2 (list (ir/SOut 0 (ld (ir/TF32) "tab" (ir/IConst 0))))))))))))
          ((res/Err _) t) (_ nil))))
 
+;; Builds n flat SLet statements for O(1)-stack Wasm32 bounds and site-collection verification.
+(def- mk-deep-bounds-stmts ((n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx<= n 0) acc
+    (mk-deep-bounds-stmts (fx- n 1) (cons (ir/SLet (cat "b" (str n)) (ir/TF32) (ld (ir/TF32) "tab" (ir/IConst 0))) acc))))
+
+;; Group 9: deep flat statement lists (4000 stmts) stay O(1)-stack in kernel-bounds-violations and kernel-access-sites.
+(def- t-deep-o1-stack () -> bool
+  (let* ((ss (mk-deep-bounds-stmts 4000 nil))
+         (k (kern (list (ir/make-step "n" (ir/SKFrame) 1 1 ss)))))
+    (and (fx= (len (bd/kernel-bounds-violations k)) 0)
+         (match (bd/kernel-access-sites k)
+           ((res/Ok xs) (fx= (len xs) 4000))
+           ((res/Err _) nil)))))
+
 ;; Return the 1-based index of the first false result, or 0 when all are true.
 (def- first-fail ((rs (list bool)) (i i64)) -> i64
   (cond ((null rs) 0)
@@ -192,4 +206,4 @@
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-exact) (t-modular) (t-align) (t-access) (t-data) (t-elem) (t-block-loops) (t-straddle)) 1))
+  (first-fail (list (t-exact) (t-modular) (t-align) (t-access) (t-data) (t-elem) (t-block-loops) (t-straddle) (t-deep-o1-stack)) 1))
