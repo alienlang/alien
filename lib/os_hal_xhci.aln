@@ -961,14 +961,29 @@
                              (boot-hid (and (fx= cls 3) (fx= sc 1) (or (fx= pr 1) (fx= pr 2)))))
                         (walk-cfg-desc buf (fx+ off blen) total cfg-val boot-hid
                                        (byte buf (fx+ off 2)) sc pr found)))
-                     ((and in-boot-hid (match found ((res/None) t) (_ nil)) (fx= btype 5)
-                           (fx= (fxand (byte buf (fx+ off 3)) 3) 3)
-                           (not (fx= (fxand (byte buf (fx+ off 2)) 128) 0))
-                           (fx> (read-u16-le buf (fx+ off 4)) 0))
-                      (walk-cfg-desc buf (fx+ off blen) total cfg-val in-boot-hid ifc-num subcls proto
-                                     (res/Some (make-xhcihidifc cfg-val ifc-num subcls proto
-                                                                (byte buf (fx+ off 2)) (read-u16-le buf (fx+ off 4))
-                                                                (byte buf (fx+ off 6))))))
+                     ((fx= btype 5)
+                      (let* ((ep-addr (byte buf (fx+ off 2)))
+                             (bm-attr (byte buf (fx+ off 3)))
+                             (raw-mps (read-u16-le buf (fx+ off 4)))
+                             (b-int (byte buf (fx+ off 6)))
+                             (ep-num (fxand ep-addr 15))
+                             (mps (fxand raw-mps 2047))
+                             (add-tx (fxand (fxshr raw-mps 11) 3)))
+                        (cond
+                          ((or (fx= ep-num 0)
+                               (not (fx= (fxand ep-addr 112) 0))
+                               (not (fx= (fxand raw-mps 57344) 0))
+                               (fx> add-tx 2)
+                               (fx<= mps 0) (fx> mps 1024)
+                               (and (fx= (fxand bm-attr 3) 3) (fx= b-int 0)))
+                           (res/Err "ERR_CORRUPT"))
+                          ((and in-boot-hid (match found ((res/None) t) (_ nil))
+                                (fx= (fxand bm-attr 3) 3)
+                                (not (fx= (fxand ep-addr 128) 0)))
+                           (walk-cfg-desc buf (fx+ off blen) total cfg-val in-boot-hid ifc-num subcls proto
+                                          (res/Some (make-xhcihidifc cfg-val ifc-num subcls proto
+                                                                     ep-addr mps b-int))))
+                          (t (walk-cfg-desc buf (fx+ off blen) total cfg-val in-boot-hid ifc-num subcls proto found)))))
                      (t (walk-cfg-desc buf (fx+ off blen) total cfg-val in-boot-hid ifc-num subcls proto found)))))))
 
   ;; Parse a bounded USB Configuration Descriptor (wTotalLength <= 4096, full chain bLength validated).
