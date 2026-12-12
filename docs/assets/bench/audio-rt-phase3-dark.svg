@@ -42,10 +42,10 @@
   <text x="228" y="395" font-size="14.5" fill="#8b949e">xiph C: 80.00 us</text>
   <text x="16" y="431" font-size="15.0" font-weight="700" fill="#f0f6fc">Opus SILK 16k Resamp</text>
   <rect x="246" y="415" width="128" height="22" rx="11" fill="#1f3d2b"/>
-  <text x="310" y="430" text-anchor="middle" font-size="13.5" font-weight="700" fill="#56d364">5.96x libopus</text>
+  <text x="310" y="430" text-anchor="middle" font-size="13.5" font-weight="700" fill="#56d364">6.14x libopus</text>
   <rect x="16" y="440" width="204" height="18" rx="4" fill="#21262d"/>
-  <rect x="16" y="440" width="31" height="18" rx="4" fill="#3fb950"/>
-  <text x="228" y="454" font-size="14.5" font-weight="700" fill="#f0f6fc">x64: 0.67 us</text>
+  <rect x="16" y="440" width="30" height="18" rx="4" fill="#3fb950"/>
+  <text x="228" y="454" font-size="14.5" font-weight="700" fill="#f0f6fc">x64: 0.65 us</text>
   <rect x="16" y="464" width="204" height="16" rx="4" fill="#21262d"/>
   <rect x="16" y="464" width="185" height="16" rx="4" fill="#58a6ff"/>
   <text x="228" y="477" font-size="14.5" fill="#8b949e">libopus: 3.99 us</text>
