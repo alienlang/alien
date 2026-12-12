@@ -2822,18 +2822,41 @@
         (print (cat (if ok "  [PASS] " "[FAIL] ") "indent-normalize-one-reader-backstop"))
         ok))))
 
-;; Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
+;; Regression: directory/missing/FIFO/ELOOP/EACCES file reads fail cleanly without hanging or throwing a backtrace,
 ;; and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
-(def- xaf-st-io-errors () (!io !fs-ro !try)
+(def- xaf-st-io-errors () (!io !fs !exec !try)
   (bind (ok-dir msg-dir) (xaf-read-source-safe "/tmp")
     (bind (ok-miss msg-miss) (xaf-read-source-safe "/tmp/xaf_nonexistent_r440_probe.aln")
-      (let* ((sp120k (xaf-st-repeat 12000 "          " nil))
+      (let* ((td-ex (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; umask 077; d=$(mktemp -d \"${TMPDIR:-/tmp}/xaf_io_st.XXXXXX\") && printf %s \"$d\"") ""))
+             (td (if (fx= (nth 0 td-ex) 0) (nth 1 td-ex) ""))
+             (fifo-p (cat td "/p.fifo"))
+             (loop-a (cat td "/loop_a"))
+             (loop-b (cat td "/loop_b"))
+             (nr-p (cat td "/no_read.aln"))
+             (_s1 (if (fx> (len td) 0)
+                    (sys-exec (list "/bin/sh" "-c"
+                                    "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\" && printf '(def f () 1)\\n' > \"$4\" && chmod 000 \"$4\""
+                                    "_" fifo-p loop-a loop-b nr-p)
+                              "")
+                    (list 1 "" "")))
+             (io-hard-ok
+               (if (fx= (len td) 0)
+                 nil
+                 (bind (ok-fifo msg-fifo) (xaf-read-source-safe fifo-p)
+                   (bind (ok-loop msg-loop) (xaf-read-source-safe loop-a)
+                     (bind (ok-nr _msg-nr) (xaf-read-source-safe nr-p)
+                       (and (null ok-fifo) (fx>= (string-find msg-fifo "not a regular file" 0) 0)
+                            (null ok-loop) (fx>= (string-find msg-loop "cannot stat" 0) 0)
+                            (null ok-nr)))))))
+             (_cl (if (fx> (len td) 0) (sys-exec (list "/bin/sh" "-c" "chmod 644 \"$1\" 2>/dev/null; rm -rf -- \"$2\"" "_" nr-p td) "") nil))
+             (sp120k (xaf-st-repeat 12000 "          " nil))
              (src-sp (cat "(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" sp120k "b))))\n"))
              (src-crlf "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n"))
         (bind (ok-f _chg fmt-sp) (xaf-format-source src-sp (vec t t t t nil nil))
           (bind (ok-cr _ccr fmt-cr) (xaf-format-source src-crlf (vec t t t t nil nil))
             (let ((ok (and (null ok-dir) (fx>= (string-find msg-dir "directory" 0) 0)
                            (null ok-miss) (fx>= (string-find msg-miss "not found" 0) 0)
+                           io-hard-ok
                            ok-f (fx>= (string-find fmt-sp "(let* ((a 1)" 0) 0)
                            ok-cr (fx>= (string-find fmt-cr "(list\r\n\r\n" 0) 0)
                            (fx< (string-find fmt-cr " \r\n" 0) 0))))
