@@ -2555,7 +2555,7 @@
       (t nil))))
 
 ;; True when `val (fix)` var `q` is provably in `[-2^58, 2^58 - 1]` (via `(range)` fact or join of `l.fix.word(w60)` edges).
-(def- xa-air-opt-sf-vfix60-p (q blocks nb valtbl)
+(def- xa-air-opt-sf-vfix60-p (q blocks nb valtbl inst-tgts)
   (let ((rg (xa-air-opt-kb-param-rng (xa-air-v-val-facts q valtbl))))
     (if (and (pairp rg) (>= (car rg) -288230376151711744) (<= (cdr rg) 288230376151711743)) t
       (let ((st (xa-air-opt-licm-site q valtbl blocks)))
@@ -2565,8 +2565,10 @@
                  (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.fix.word") (pairp as) (eq (xa-air-v-op-tag (car as)) 'var)
                       (xa-air-opt-sf-w60-p (xa-air-v-op-arg1 (car as)) blocks valtbl))))
               ((fx> (nth 0 st) 0)
-               (let* ((blk (vec-ref blocks (nth 0 st))) (pos (xa-air-opt-sf-param-pos (xa-air-blk-params blk) q 0))
-                      (eds (if (fx>= pos 0) (xa-air-uiv2-edges blocks 0 nb (str (xa-air-blk-name blk)) pos nil) nil)))
+               (let* ((blk (vec-ref blocks (nth 0 st))) (bn (str (xa-air-blk-name blk)))
+                      (bad (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") (has inst-tgts bn)))
+                      (pos (if bad -1 (xa-air-opt-sf-param-pos (xa-air-blk-params blk) q 0)))
+                      (eds (if (fx>= pos 0) (xa-air-uiv2-edges blocks 0 nb bn pos nil) nil)))
                  (and (pairp eds) (xa-air-opt-sf-vfix60-eds-ok eds q blocks valtbl))))
               (t nil))))))
 
@@ -2590,21 +2592,21 @@
                  (and ok (xa-air-opt-sf-vfix60-eds-ok (cdr eds) q blocks valtbl))))))))
 
 ;; Check whether every incoming edge arg to `(bn, pos)` (ignoring self-id `pn`) is `fit61` (`mode=0`) or `fit60` (`mode=1`).
-(def- xa-air-opt-sf-bp-fit-p (bn (pos i64) pn (blocks vec) (nb i64) valtbl (mode i64))
+(def- xa-air-opt-sf-bp-fit-p (bn (pos i64) pn (blocks vec) (nb i64) valtbl inst-tgts (mode i64))
   (let ((eds (xa-air-uiv2-edges blocks 0 nb bn pos nil)))
-    (and (pairp eds) (xa-air-opt-sf-bp-eds-ok eds pn blocks nb valtbl mode))))
+    (and (pairp eds) (xa-air-opt-sf-bp-eds-ok eds pn blocks nb valtbl inst-tgts mode))))
 
 ;; Verifies every non-self incoming edge of an `i64` block param satisfies `fit61` (`mode=0`) or `fit60` (`mode=1`).
-(def- xa-air-opt-sf-bp-eds-ok (eds pn blocks (nb i64) valtbl (mode i64))
+(def- xa-air-opt-sf-bp-eds-ok (eds pn blocks (nb i64) valtbl inst-tgts (mode i64))
   (if (null eds) t
     (let* ((a (cdr (car eds))) (tg (xa-air-v-op-tag a)))
-      (cond ((and (eq tg 'var) (equal (xa-air-v-op-arg1 a) pn)) (xa-air-opt-sf-bp-eds-ok (cdr eds) pn blocks nb valtbl mode))
+      (cond ((and (eq tg 'var) (equal (xa-air-v-op-arg1 a) pn)) (xa-air-opt-sf-bp-eds-ok (cdr eds) pn blocks nb valtbl inst-tgts mode))
             ((eq tg 'imm-i)
              (let ((k (xa-air-v-op-arg1 a)))
                (and (xa-air-opt-kb-word-p k)
                     (if (fx= mode 0) (and (>= k -1152921504606846976) (<= k 1152921504606846975))
                       (and (>= k -288230376151711744) (<= k 288230376151711743)))
-                    (xa-air-opt-sf-bp-eds-ok (cdr eds) pn blocks nb valtbl mode))))
+                    (xa-air-opt-sf-bp-eds-ok (cdr eds) pn blocks nb valtbl inst-tgts mode))))
             ((eq tg 'var)
              (let* ((st (xa-air-opt-licm-site (xa-air-v-op-arg1 a) valtbl blocks))
                     (ins (if (pairp st) (nth 1 st) nil))
@@ -2623,23 +2625,23 @@
                                                         (a2 (if (null i2) nil (xa-air-inst-args i2))))
                                                    (or (xa-air-opt-sf-w60-p wn blocks valtbl)
                                                        (and (equal op2 "l.val.bits") (pairp a2) (eq (xa-air-v-op-tag (car a2)) 'var)
-                                                            (xa-air-opt-sf-vfix60-p (xa-air-v-op-arg1 (car a2)) blocks nb valtbl))))))))))
+                                                            (xa-air-opt-sf-vfix60-p (xa-air-v-op-arg1 (car a2)) blocks nb valtbl inst-tgts))))))))))
                               ((xa-air-opt-sf-narrow-ext-p op as valtbl) t)
                               ((and (equal op "l.and") (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
                                (let ((m (xa-air-v-op-arg1 (nth 1 as))))
                                  (and (xa-air-opt-kb-word-p m) (>= m 0)
                                       (<= m (if (fx= mode 0) 1152921504606846975 288230376151711743)))))
                               (t nil))))
-               (and ok (xa-air-opt-sf-bp-eds-ok (cdr eds) pn blocks nb valtbl mode))))
+               (and ok (xa-air-opt-sf-bp-eds-ok (cdr eds) pn blocks nb valtbl inst-tgts mode))))
             (t nil)))))
 
 ;; Seed `fit61-m` and `fit60-m` for `i64` block params of block `blk`.
-(def- xa-air-opt-sf-seed-bps (bn bps (j i64) blocks nb valtbl f61 f60)
+(def- xa-air-opt-sf-seed-bps (bn bps (j i64) blocks nb valtbl inst-tgts f61 f60)
   (if (null bps) (cons f61 f60)
     (let* ((p (car bps)) (pn (xa-air-v-param-name p)) (pty (str (xa-air-v-param-type p)))
-           (ok61 (and (equal pty "i64") (xa-air-opt-sf-bp-fit-p bn j pn blocks nb valtbl 0)))
-           (ok60 (and ok61 (xa-air-opt-sf-bp-fit-p bn j pn blocks nb valtbl 1))))
-      (xa-air-opt-sf-seed-bps bn (cdr bps) (fx+ j 1) blocks nb valtbl
+           (ok61 (and (equal pty "i64") (xa-air-opt-sf-bp-fit-p bn j pn blocks nb valtbl inst-tgts 0)))
+           (ok60 (and ok61 (xa-air-opt-sf-bp-fit-p bn j pn blocks nb valtbl inst-tgts 1))))
+      (xa-air-opt-sf-seed-bps bn (cdr bps) (fx+ j 1) blocks nb valtbl inst-tgts
         (if ok61 (put f61 pn t) f61) (if ok60 (put f60 pn t) f60)))))
 
 ;; Factors `(l.shl _ k)` through `l.or`/`l.and`/`l.xor`/`l.add`/`l.sub`, cancels `(l.sar (l.shl fit61 3) 3)`, and untags `shl3` cmps.
@@ -2679,7 +2681,7 @@
                     (x-op (if (eq mk 'imm-l) (list 'imm-i (nth 1 m)) (nth 1 m)))
                     (y-op (if (eq mk 'imm-r) (list 'imm-i (nth 2 m)) (nth 2 m))) (k (nth 3 m))
                     (fp2 (xa-air-opt-sf-track-fit61 tv op (list x-op y-op) valtbl fit1 fit01 lt-m ge0-m))
-                    (need-f61 (and (not (eq mk 'both)) (fx= k 3) (or (equal op "l.add") (equal op "l.sub")))))
+                    (need-f61 (and (fx= k 3) (or (equal op "l.add") (equal op "l.sub")))))
                (if (and need-f61 (not (has (car fp2) tv)))
                  (xa-air-opt-sf-insts insts (fx+ i 1) n valtbl uses-m sar3-m shl0 fit1 fit01 lt-m ge0-m cm-m len1 ak1 subst tid kacc schg)
                  (let* ((src (xa-air-inst-src ins))
@@ -2745,10 +2747,11 @@
         (t (cons lt-m ge0-m))))))
 
 ;; Dominator-tree RPO walk applying cross-block shift factoring and collecting edits + deferred substitutions.
-(def- xa-air-opt-sf-rpo (rpo (blocks vec) blkidx idom pred-cnt valtbl uses-m sar3-m f60-seed nomv st-em edge-m subst (tid i64) edits)
+(def- xa-air-opt-sf-rpo (rpo (blocks vec) blkidx idom pred-cnt valtbl uses-m sar3-m f60-seed nomv inst-tgts st-em edge-m subst (tid i64) edits)
   (if (null rpo) (list edits subst)
     (let* ((b (car rpo)) (blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (nb (vec-len blocks))
-           (hnd (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+           (bn (str (xa-air-blk-name blk)))
+           (hnd (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") (has inst-tgts bn)))
            (d (if (and (fx> b 0) (not hnd)) (get idom b) nil))
            (inh (cond (hnd nil) ((has edge-m b) (get edge-m b)) ((not (null d)) (get st-em d)) (t nil)))
            (shl-ok (or nomv (equal (get pred-cnt b) 1)))
@@ -2758,7 +2761,7 @@
            (lt0 (if (pairp inh) (nth 3 inh) (map))) (ge0 (if (pairp inh) (nth 4 inh) (map)))
            (len0 (if (pairp inh) (nth 5 inh) (map))) (ak0 (if (pairp inh) (nth 6 inh) (map)))
            (bf (if (and (fx> b 0) (not hnd) (pairp (xa-air-blk-params blk)))
-                 (xa-air-opt-sf-seed-bps (str (xa-air-blk-name blk)) (xa-air-blk-params blk) 0 blocks nb valtbl f61a f60a)
+                 (xa-air-opt-sf-seed-bps bn (xa-air-blk-params blk) 0 blocks nb valtbl inst-tgts f61a f60a)
                  (cons f61a f60a)))
            (r (xa-air-opt-sf-insts iv 0 (vec-len iv) valtbl uses-m sar3-m shl0 (car bf) (cdr bf) lt0 ge0 (map) len0 ak0 subst tid nil nil))
            (nsubst (nth 1 r)) (tm0 (xa-air-blk-term blk))
@@ -2786,7 +2789,7 @@
                     (if (and (not (null fbi)) (equal (get pred-cnt fbi) 1))
                       (put e1 fbi (list (nth 4 r) (nth 5 r) (nth 6 r) (car pf) (cdr pf) (nth 10 r) (nth 11 r))) e1))
                   edge-m)))
-      (xa-air-opt-sf-rpo (cdr rpo) blocks blkidx idom pred-cnt valtbl uses-m sar3-m f60-seed nomv (put st-em b ex) em1 nsubst (nth 2 r) ned))))
+      (xa-air-opt-sf-rpo (cdr rpo) blocks blkidx idom pred-cnt valtbl uses-m sar3-m f60-seed nomv inst-tgts (put st-em b ex) em1 nsubst (nth 2 r) ned))))
 
 ;; Core cross-block shift-factoring pass with explicit `f60-seed` map (proven `[-2^58, 2^58 - 1]` unboxed params).
 (def xa-air-opt-l-shl-factor-core-ex (fn f60-seed)
@@ -2799,7 +2802,8 @@
              (pred-cnt (xa-air-opt-l-dp-pred-counts blocks 0 nb blkidx (map)))
              (uses-m (xa-air-opt-count-uses-blks blocks 0 nb (map)))
              (sar3-m (xa-air-opt-sf-sar3-uses (reverse rpo) blocks (map)))
-             (r (xa-air-opt-sf-rpo rpo blocks blkidx idom pred-cnt valtbl uses-m sar3-m f60-seed nomv (map) (map) (map) 0 (map)))
+             (it (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
+             (r (xa-air-opt-sf-rpo rpo blocks blkidx idom pred-cnt valtbl uses-m sar3-m f60-seed nomv it (map) (map) (map) 0 (map)))
              (ed (nth 0 r)) (sub (nth 1 r)))
         (if (fx= (map-len ed) 0) fn
           (let* ((b0 (xa-air-opt-h-merge-blks blocks 0 nb ed nil))
