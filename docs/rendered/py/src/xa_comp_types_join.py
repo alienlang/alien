@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -39,6 +39,16 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+# Joins opaque `"__unk__"` with `other`, preserving closed union only when `other` carries a negative effect obligation or typed pid.
+def xa_gtyp_join_unk(d1, d2, subst):
+    if (al_truthy(xa_gtyp_eff_claim_neg_p(d1, subst)) or
+        al_truthy(xa_gtyp_eff_claim_neg_p(d2, subst)) or
+        al_truthy(xa_gtyp_type_has_typed_pid_p(d1, subst)) or
+        al_truthy(xa_gtyp_type_has_typed_pid_p(d2, subst))):
+        return xa_gtyp_mk_or_in([d1, d2], subst)
+    else:
+        return "__unk__"
+
 # Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`,
 # preserves explicit `(? T)`, joins `"nil"` via `xa-gtyp-join-nil-with`, joins `"values"`, `"g"`, `"fn"` and same-length
 # heterogeneous vector literal slots element-wise, unifies `"uv"`s, rejects two differing nominal effect arguments outright
@@ -54,6 +64,8 @@ def xa_gtyp_join_eval(t1, t2, kstk, dyn, n, strict_p):
         return xa_gtyp_join_cont(d2, kstk, dyn, n1, strict_p)
     elif al_equal(d2, "__err__"):
         return xa_gtyp_join_cont(d1, kstk, dyn, n1, strict_p)
+    elif (al_equal(d1, "__unk__") or al_equal(d2, "__unk__")):
+        return xa_gtyp_join_cont(xa_gtyp_join_unk(d1, d2, subst), kstk, dyn, n1, strict_p)
     elif (((d1 is None) or al_truthy(xa_gtyp_ea_p(d1))) and pairp(d2) and al_equal(head(d2), "eff")):
         return xa_gtyp_join_cont(d2, kstk, dyn, n1, strict_p)
     elif (((d2 is None) or al_truthy(xa_gtyp_ea_p(d2))) and pairp(d1) and al_equal(head(d1), "eff")):
@@ -885,10 +897,17 @@ def xa_gtyp_narrow_struct_type(base, cur, truth, strict, boxed, subst, st0):
                 return cons(True, ["tp", nth(1, inner), sstr])
             else:
                 return None
-        elif al_truthy(xa_gtyp_nom_claim_p(("struct:" + base), subst)):
+        elif (al_truthy(xa_gtyp_nom_claim_p(("struct:" + base), subst)) or
+            al_truthy(xa_gtyp_nom_negclaim_p(("struct:" + base), subst))):
+            return None
+        elif (al_truthy(boxed) and
+            (not (strict is None)) and
+            al_truthy(xa_gtyp_subst_strict_p(subst)) and
+            (not al_equal(inner, "__err__"))):
             return None
         elif ((strict is None) or
             (inner is None) or
+            ((boxed is None) and al_equal(inner, "__unk__")) or
             al_equal(inner, "vec") or
             al_equal(inner, "__err__") or
             (pairp(inner) and (al_equal(head(inner), "uv") or al_equal(head(inner), "u")))):
@@ -900,7 +919,7 @@ def xa_gtyp_narrow_struct_type(base, cur, truth, strict, boxed, subst, st0):
     else:
         return None
 
-# Reports whether `inner` is unknown (`any`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing.
+# Reports whether `inner` is unknown (`any`/`__unk__`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing.
 def xa_gtyp_narrow_scalar_ok_p(inner, target):
     return (
         al_bool((inner is None)) or
@@ -908,7 +927,10 @@ def xa_gtyp_narrow_scalar_ok_p(inner, target):
             al_equal(inner, target) or
             (
                 al_equal(inner, "__err__") or
-                (pairp(inner) and (al_equal(head(inner), "uv") or al_equal(head(inner), "u")))
+                (
+                    al_equal(inner, "__unk__") or
+                    (pairp(inner) and (al_equal(head(inner), "uv") or al_equal(head(inner), "u")))
+                )
             )
         )
     )
@@ -1022,7 +1044,7 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth, st0):
                 (al_equal(bn, "f64p") and al_equal(inner, "f64")) or
                 (al_equal(bn, "numberp") and (al_equal(inner, "i64") or al_equal(inner, "int"))) or
                 (al_equal(bn, "integerp") and (al_equal(inner, "i64") or al_equal(inner, "int"))) or
-                (al_equal(bn, "symbolp") and al_equal(inner, "sym")) or
+                (al_equal(bn, "symbolp") and (al_equal(inner, "sym") or al_truthy(xa_sym_lit_p(inner)))) or
                 (al_equal(bn, "slicep") and al_equal(inner, "slice")) or
                 (al_equal(bn, "strbufp") and al_equal(inner, "strbuf")) or
                 (al_equal(bn, "ext-bytes-p") and al_equal(inner, "ext-bytes")) or
@@ -1058,6 +1080,7 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth, st0):
                         (pairp(inner) and al_equal(head(inner), "h") and al_equal(nth(1, inner), "vec")) or
                         (pairp(inner) and
                             al_equal(head(inner), "g") and
+                            (not al_truthy(xa_gtrec_name_p(nth(1, inner)))) and
                             (not al_truthy(xa_str_in(nth(1, inner), "list", "pair", "map", "pvec", "future", "pid")))))))):
             return cons(True, "nil")
         else:
@@ -1080,6 +1103,8 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth, st0):
     elif al_equal(bn, "numberp"):
         if al_truthy(xa_str_in(inner, "i64", "int", "num", "f64")):
             return cons(True, inner)
+        elif al_equal(inner, "__unk__"):
+            return cons(True, "int")
         else:
             return None
     elif al_equal(bn, "integerp"):
@@ -1100,6 +1125,8 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth, st0):
     elif al_equal(bn, "symbolp"):
         if (al_equal(inner, "bool") or al_equal(inner, "nil")):
             return None
+        elif al_truthy(xa_sym_lit_p(inner)):
+            return cons(True, inner)
         elif al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "sym")):
             return cons(True, "sym")
         else:
@@ -1120,7 +1147,9 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth, st0):
         else:
             return cons(True, "__err__")
     elif al_equal(bn, "pidp"):
-        if (pairp(inner) and al_equal(head(inner), "g") and al_equal(nth(1, inner), "pid")):
+        if al_equal(inner, "__unk__"):
+            return cons(True, "__unk__")
+        elif (pairp(inner) and al_equal(head(inner), "g") and al_equal(nth(1, inner), "pid")):
             return cons(True, inner)
         elif al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "pid")):
             return cons(True, "pid")
@@ -1152,7 +1181,9 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth, st0):
         else:
             return cons(True, "__err__")
     elif al_equal(bn, "pvecp"):
-        if (al_equal(inner, "pvec") or
+        if al_equal(inner, "__unk__"):
+            return cons(True, ["g", "pvec", ["__unk__"]])
+        elif (al_equal(inner, "pvec") or
             (pairp(inner) and al_equal(head(inner), "g") and al_equal(nth(1, inner), "pvec"))):
             return cons(True, inner)
         elif (inner0 is None):
@@ -1160,7 +1191,9 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth, st0):
         else:
             return cons(True, "pvec")
     elif al_equal(bn, "mapp"):
-        if (al_equal(inner, "map") or
+        if al_equal(inner, "__unk__"):
+            return cons(True, ["g", "map", ["__unk__", "__unk__"]])
+        elif (al_equal(inner, "map") or
             al_truthy(xa_gtrec_term_p(inner)) or
             (pairp(inner) and
                 (al_equal(head(inner), "g") or al_equal(head(inner), "m")) and
@@ -1171,7 +1204,9 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth, st0):
         else:
             return cons(True, "map")
     elif al_equal(bn, "pairp"):
-        if (al_equal(inner, "pair") or
+        if al_equal(inner, "__unk__"):
+            return cons(True, ["g", "pair", ["__unk__", "__unk__"]])
+        elif (al_equal(inner, "pair") or
             al_equal(inner, "list") or
             (pairp(inner) and
                 (al_equal(head(inner), "g") or al_equal(head(inner), "h")) and
@@ -1182,14 +1217,18 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth, st0):
         else:
             return cons(True, "pair")
     elif al_equal(bn, "functionp"):
-        if (al_equal(inner, "fn") or (pairp(inner) and al_equal(head(inner), "fn"))):
+        if al_equal(inner, "__unk__"):
+            return cons(True, "__unk__")
+        elif (al_equal(inner, "fn") or (pairp(inner) and al_equal(head(inner), "fn"))):
             return cons(True, inner)
         elif (inner0 is None):
             return None
         else:
             return cons(True, "fn")
     elif al_equal(bn, "futurep"):
-        if (al_equal(inner, "future") or
+        if al_equal(inner, "__unk__"):
+            return cons(True, ["g", "future", ["__unk__"]])
+        elif (al_equal(inner, "future") or
             (pairp(inner) and al_equal(head(inner), "g") and al_equal(nth(1, inner), "future"))):
             return cons(True, inner)
         elif (inner0 is None):
@@ -1197,12 +1236,15 @@ def xa_gtyp_narrow_pred_type(bn, cur, truth, st0):
         else:
             return cons(True, "future")
     elif (al_equal(bn, "vecp") or al_equal(bn, "__xa_plain_vec_p")):
-        if (al_equal(inner, "vec") or
+        if al_equal(inner, "__unk__"):
+            return cons(True, ["g", "vec", ["__unk__"]])
+        elif (al_equal(inner, "vec") or
             al_equal(inner, "pvec") or
             (stringp(inner) and al_truthy(xa_typ_is_struct_p(inner))) or
             (pairp(inner) and al_equal(head(inner), "h") and al_equal(nth(1, inner), "vec")) or
             (pairp(inner) and
                 al_equal(head(inner), "g") and
+                (not al_truthy(xa_gtrec_name_p(nth(1, inner)))) and
                 (not al_truthy(xa_str_in(nth(1, inner), "list", "pair", "map", "future", "pid"))))):
             return cons(True, inner)
         elif (inner0 is None):
