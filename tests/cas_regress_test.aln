@@ -301,7 +301,19 @@
                        (r/ok-p (q/rat-pow rl64 q3 134))
                        (r/err-p (q/rat-pow rl64 q3 135))
                        (r/ok-p (q/rat-pow rl64 q3 -134))
-                       (r/err-p (q/rat-pow rl64 q3 -135))))))))
+                       (r/err-p (q/rat-pow rl64 q3 -135)))))
+          (cons "dec-to-plain enforces exact max-chars for negative, e=0, and -e==n decimals"
+                (let ((lim64 (d/dec-limits 28 100 64)))
+                  (and (match (d/dec-parse-exact dl "-1e63")
+                         ((r/Ok v) (r/err-p (d/dec-to-plain lim64 v))) ((r/Err _e) nil))
+                       (match (d/dec-parse-exact dl "-1e-62")
+                         ((r/Ok v) (r/err-p (d/dec-to-plain lim64 v))) ((r/Err _e) nil))
+                       (match (d/dec-parse-exact dl (cat "-0." (rep "1" 62)))
+                         ((r/Ok v) (r/err-p (d/dec-to-plain lim64 v))) ((r/Err _e) nil))
+                       (match (d/dec-parse-exact dl (rep "1" 64))
+                         ((r/Ok v) (match (d/dec-to-plain lim64 v) ((r/Ok s) (fx= (len s) 64)) ((r/Err _e) nil))) ((r/Err _e) nil))
+                       (match (d/dec-parse-exact dl (cat "0." (rep "1" 62)))
+                         ((r/Ok v) (match (d/dec-to-plain lim64 v) ((r/Ok s) (fx= (len s) 64)) ((r/Err _e) nil))) ((r/Err _e) nil))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Driver
