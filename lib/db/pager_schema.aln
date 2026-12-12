@@ -187,7 +187,15 @@
            (n (len vs)))
       (strbuf-to-str (enc-vals (strbuf-push-u16! (strbuf-push-u64! (strbuf-new 64) (dbt/dbrow-pk row)) n) vs 0 n))))
 
-  ;; Decode k more values from s[o..end) (acc newest first), or nil when the bytes do not hold exactly k values.
+  ;; Decode one 8-byte i64 (tag 1, fixnum) or finite f64 (tag 2) value at o, or nil when invalid.
+  (def- dec-word-val ((s str) (o i64) (tag i64)) -> (? dbt/DbVal)
+    (if (fx= tag 2)
+      (let ((r (bytes-f64-at s (fx+ o 1))))
+        (if (dbt/db-f64-finite-p r) (dbt/DbReal r) nil))
+      (let ((x (bytes-i64-at s (fx+ o 1))))
+        (if (fixnump x) (dbt/DbInt x) nil))))
+
+  ;; Decode k more values from s[o..end) (acc newest first), strictly self-tail-recursive (O(1) Wasm32 stack).
   (def- dec-vals ((s str) (o i64) (end i64) (k i64) (acc (list dbt/DbVal))) -> (? (list dbt/DbVal))
     (cond
       ((fx= k 0) (if (fx= o end) (reverse acc) nil))
@@ -198,31 +206,19 @@
            ((fx= tag 0) (dec-vals s (fx+ o 1) end (fx- k 1) (cons (dbt/DbNull) acc)))
            ((fx= tag 4) (dec-vals s (fx+ o 1) end (fx- k 1) (cons (dbt/DbBool nil) acc)))
            ((fx= tag 5) (dec-vals s (fx+ o 1) end (fx- k 1) (cons (dbt/DbBool t) acc)))
-           ((or (fx= tag 1) (fx= tag 2)) (dec-word s o end k acc tag))
-           ((or (fx= tag 3) (fx= tag 6)) (dec-bytes s o end k acc tag))
+           ((or (fx= tag 1) (fx= tag 2))
+            (if (fx> (fx+ o 9) end) nil
+              (let ((v (dec-word-val s o tag)))
+                (if (null v) nil (dec-vals s (fx+ o 9) end (fx- k 1) (cons v acc))))))
+           ((or (fx= tag 3) (fx= tag 6))
+            (if (fx> (fx+ o 5) end) nil
+              (let* ((l (bytes-u32-at s (fx+ o 1)))
+                     (e (fx+ (fx+ o 5) l)))
+                (cond
+                  ((fx> e end) nil)
+                  ((fx= tag 3) (dec-vals s e end (fx- k 1) (cons (dbt/DbText (sub s (fx+ o 5) e)) acc)))
+                  (t (dec-vals s e end (fx- k 1) (cons (dbt/DbBytes (sub s (fx+ o 5) e)) acc)))))))
            (t nil))))))
-
-  ;; Decode the 8-byte i64 (tag 1, which must be a fixnum) or finite f64 (tag 2) value at o.
-  (def- dec-word ((s str) (o i64) (end i64) (k i64) (acc (list dbt/DbVal)) (tag i64)) -> (? (list dbt/DbVal))
-    (cond
-      ((fx> (fx+ o 9) end) nil)
-      ((fx= tag 2)
-       (let ((r (bytes-f64-at s (fx+ o 1))))
-         (if (dbt/db-f64-finite-p r) (dec-vals s (fx+ o 9) end (fx- k 1) (cons (dbt/DbReal r) acc)) nil)))
-      (t
-       (let ((x (bytes-i64-at s (fx+ o 1))))
-         (if (fixnump x) (dec-vals s (fx+ o 9) end (fx- k 1) (cons (dbt/DbInt x) acc)) nil)))))
-
-  ;; Decode the u32-length-prefixed str (tag 3) or jsonb (tag 6) value at o.
-  (def- dec-bytes ((s str) (o i64) (end i64) (k i64) (acc (list dbt/DbVal)) (tag i64)) -> (? (list dbt/DbVal))
-    (if (fx> (fx+ o 5) end)
-      nil
-      (let* ((l (bytes-u32-at s (fx+ o 1)))
-             (e (fx+ (fx+ o 5) l)))
-        (cond
-          ((fx> e end) nil)
-          ((fx= tag 3) (dec-vals s e end (fx- k 1) (cons (dbt/DbText (sub s (fx+ o 5) e)) acc)))
-          (t (dec-vals s e end (fx- k 1) (cons (dbt/DbBytes (sub s (fx+ o 5) e)) acc)))))))
 
   ;; Decode and check the record read at loc for pk (its first len + 8 bytes; a mapped read may carry a few trailing
   ;; bytes): its length word and CRC32C must match and the payload must decode to exactly its value count. nil on any

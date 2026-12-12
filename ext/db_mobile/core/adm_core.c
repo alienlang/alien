@@ -4022,6 +4022,12 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
                 st = ADM_ERR_BAD_RECORD;
                 goto fail_open;
             }
+            if (obs_cnt > 32768u || obs_cnt > UINT32_MAX - open_obs_cnt ||
+                (size_t)obs_cnt > cur.len - cur.pos) {
+                free(resp);
+                st = ADM_ERR_BAD_RECORD;
+                goto fail_open;
+            }
             if (obs_cnt > 0u) {
                 char (*no)[64] = (char (*)[64])realloc(open_obs_files, (size_t)(open_obs_cnt + obs_cnt) * 64u);
                 if (no == NULL) {
@@ -5031,6 +5037,10 @@ static bool adm_exec_raw_is_vec_lifecycle_act(const uint8_t *req_buf, size_t req
     return false;
 }
 
+static uint64_t abi_short_buf_need(int64_t rc) {
+    return (uint64_t)(-(rc + 1)) + 1u - (uint64_t)ADM_ABI_SHORT_BUF_BIAS;
+}
+
 int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, uint8_t *resp_buf,
                         size_t resp_cap, size_t *out_resp_len) {
     if (h == NULL || h->shell == NULL || req_buf == NULL || req_len < ADM_ADMP_MIN_BYTES ||
@@ -5078,8 +5088,8 @@ int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, 
             return st;
         }
         if (got < -ADM_ABI_SHORT_BUF_BIAS) {
-            size_t need = (size_t)(-got - ADM_ABI_SHORT_BUF_BIAS);
-            *out_resp_len = (need > ADM_ADMR_MAX_BYTES) ? 0u : need;
+            uint64_t need = abi_short_buf_need(got);
+            *out_resp_len = (need > ADM_ADMR_MAX_BYTES) ? 0u : (size_t)need;
             return ADM_ERR_CAPACITY_EXCEEDED;
         }
         if (got < 0) {
@@ -5146,8 +5156,8 @@ int32_t adm_db_get_pk(AdmDbHandle *h, int64_t tid, int64_t pk, uint8_t *out_buf,
                                           out_buf, (int64_t)eff_cap, tid, pk, 0, 0, &got);
         if (st != ADM_OK) return st;
         if (got < -ADM_ABI_SHORT_BUF_BIAS) {
-            size_t need = (size_t)(-got - ADM_ABI_SHORT_BUF_BIAS);
-            *out_len = (need > ADM_ADMR_MAX_BYTES) ? 0u : need;
+            uint64_t need = abi_short_buf_need(got);
+            *out_len = (need > ADM_ADMR_MAX_BYTES) ? 0u : (size_t)need;
             return ADM_ERR_CAPACITY_EXCEEDED;
         }
         if (got < 0) return map_abi_error(got);
@@ -5215,8 +5225,8 @@ int32_t adm_db_get_pk(AdmDbHandle *h, int64_t tid, int64_t pk, uint8_t *out_buf,
             return ADM_ERR_UNKNOWN_OUTCOME;
         }
         if (got < -ADM_ABI_SHORT_BUF_BIAS) {
-            size_t need = (size_t)(-got - ADM_ABI_SHORT_BUF_BIAS);
-            *out_len = (need > ADM_ADMR_MAX_BYTES) ? 0u : need;
+            uint64_t need = abi_short_buf_need(got);
+            *out_len = (need > ADM_ADMR_MAX_BYTES) ? 0u : (size_t)need;
             return ADM_ERR_CAPACITY_EXCEEDED;
         }
         if (got < 0) {
@@ -5257,8 +5267,8 @@ int32_t adm_db_range_pk(AdmDbHandle *h, int64_t tid, int64_t lo, int64_t hi, int
                                           out_buf, (int64_t)eff_cap, tid, lo, hi, limit, &got);
         if (st != ADM_OK) return st;
         if (got < -ADM_ABI_SHORT_BUF_BIAS) {
-            size_t need = (size_t)(-got - ADM_ABI_SHORT_BUF_BIAS);
-            *out_len = (need > ADM_ADMR_MAX_BYTES) ? 0u : need;
+            uint64_t need = abi_short_buf_need(got);
+            *out_len = (need > ADM_ADMR_MAX_BYTES) ? 0u : (size_t)need;
             return ADM_ERR_CAPACITY_EXCEEDED;
         }
         if (got < 0) return map_abi_error(got);
@@ -5328,8 +5338,8 @@ int32_t adm_db_range_pk(AdmDbHandle *h, int64_t tid, int64_t lo, int64_t hi, int
             return ADM_ERR_UNKNOWN_OUTCOME;
         }
         if (got < -ADM_ABI_SHORT_BUF_BIAS) {
-            size_t need = (size_t)(-got - ADM_ABI_SHORT_BUF_BIAS);
-            *out_len = (need > ADM_ADMR_MAX_BYTES) ? 0u : need;
+            uint64_t need = abi_short_buf_need(got);
+            *out_len = (need > ADM_ADMR_MAX_BYTES) ? 0u : (size_t)need;
             return ADM_ERR_CAPACITY_EXCEEDED;
         }
         if (got < 0) {
@@ -5411,10 +5421,11 @@ static int32_t engine_exec_and_read_scratch(AdmDbHandle *db, const uint8_t *req,
             return st;
         }
         if (got < -ADM_ABI_SHORT_BUF_BIAS) {
-            size_t need = (size_t)(-got - ADM_ABI_SHORT_BUF_BIAS);
-            if (need > ADM_ADMR_MAX_BYTES) {
+            uint64_t need64 = abi_short_buf_need(got);
+            if (need64 == 0u || need64 > ADM_ADMR_MAX_BYTES) {
                 return ADM_ERR_BAD_RECORD;
             }
+            size_t need = (size_t)need64;
             if (db->scratch_sensitive) {
                 uint8_t *nbuf = (uint8_t *)malloc(need);
                 if (nbuf == NULL) {
@@ -8985,14 +8996,15 @@ int32_t adm_db_vec_export_file(AdmDbHandle *h, int64_t sid, const char *out_path
                                    earg.dst, (int64_t)earg.cap, NULL, 0, sid, &earg.out_rc);
     }
     if (cst == ADM_OK && earg.out_rc < -ADM_ABI_SHORT_BUF_BIAS) {
-        size_t need = (size_t)(-earg.out_rc - ADM_ABI_SHORT_BUF_BIAS);
-        if (need == 0u || need > ADM_ADMH_MAX_FILE_BYTES) {
+        uint64_t need64 = abi_short_buf_need(earg.out_rc);
+        if (need64 == 0u || need64 > ADM_ADMH_MAX_FILE_BYTES) {
             free(buf);
             admit_release(sh, 0u, res_cap);
             close(pfd);
             pthread_mutex_unlock(&h->op_mu);
             return ADM_ERR_CAPACITY_EXCEEDED;
         }
+        size_t need = (size_t)need64;
         if ((uint64_t)need > res_cap) {
             uint64_t extra = (uint64_t)need - res_cap;
             if (admit_reserve(sh, 0u, extra, extra, true) != ADM_OK) {
