@@ -2735,11 +2735,37 @@ theorem t2 : True := trivial
          (_c8 (r13-assert (not (fx= (nth 0 r-br) 0))
                 "gen-brotli-dict fails closed on symlinked output"
                 (cat (nth 1 r-br) (nth 2 r-br))))
-         ;; 7. split-file --self-test passes (incl. flag-like --source-rev refusal).
+         ;; 7. split-file --self-test passes (incl. flag-like --source-rev and FIFO/ELOOP refusal).
          (r-sf (r13-exec (list runner (cat root "/tools/scripts/split-file.aln") "--self-test")))
          (_c9 (r13-assert (fx= (nth 0 r-sf) 0)
                 "split-file --self-test passes"
-                (cat (nth 1 r-sf) (nth 2 r-sf)))))
+                (cat (nth 1 r-sf) (nth 2 r-sf))))
+         ;; 8. Hostile FIFO/ELOOP probes across update-bench-docs, render-src, build-android-aar, and build-xcframework.
+         (h-fifo (cat base "/hostile.fifo"))
+         (h-eloop (cat base "/hostile.loop"))
+         (_hmf (r13-exec (list "mkfifo" h-fifo)))
+         (_hml (r13-exec (list "ln" "-s" h-eloop h-eloop)))
+         (r-ub1 (r13-exec (list runner (cat root "/tools/scripts/update-bench-docs.aln") "--check" "--results" h-fifo)))
+         (r-ub2 (r13-exec (list runner (cat root "/tools/scripts/update-bench-docs.aln") "--check" "--results" h-eloop)))
+         (r-ub3 (r13-exec (list runner (cat root "/tools/scripts/update-bench-docs.aln") "--check" "--verify-results" h-eloop)))
+         (_c10 (r13-assert (and (fx= (nth 0 r-ub1) 1) (fx= (nth 0 r-ub2) 1) (fx= (nth 0 r-ub3) 1)
+                                (not (r13-contains (nth 2 r-ub2) "LispError"))
+                                (not (r13-contains (nth 2 r-ub3) "LispError")))
+                 "update-bench-docs fails closed on FIFO/ELOOP without uncaught stat trap"
+                 (cat (nth 2 r-ub1) " | " (nth 2 r-ub2) " | " (nth 2 r-ub3))))
+         (r-rs1 (r13-exec (list runner (cat root "/tools/scripts/render-src.aln") "--render-bin" h-fifo "--out-dir" (cat base "/rs_o") "--stamp-dir" (cat base "/rs_s"))))
+         (r-rs2 (r13-exec (list runner (cat root "/tools/scripts/render-src.aln") "--render-bin" h-eloop "--out-dir" (cat base "/rs_o") "--stamp-dir" (cat base "/rs_s"))))
+         (_c11 (r13-assert (and (fx= (nth 0 r-rs1) 1) (fx= (nth 0 r-rs2) 1)
+                                (not (r13-contains (nth 2 r-rs2) "LispError")))
+                 "render-src fails closed on FIFO/ELOOP --render-bin without trapping"
+                 (cat (nth 2 r-rs1) " | " (nth 2 r-rs2))))
+         (r-aar3 (r13-exec (list runner (cat root "/tools/scripts/build-android-aar.aln") "--plan-only" "--file" h-eloop "--name" "Demo" "--package" "com.example.demo" "--out" (cat base "/d2.aar"))))
+         (r-xc4 (r13-exec (list runner (cat root "/tools/scripts/build-xcframework.aln") "--plan-only" "--file" h-eloop "--name" "Demo" "--out" (cat base "/xc_ok2"))))
+         (_c12 (r13-assert (and (fx= (nth 0 r-aar3) 2) (fx= (nth 0 r-xc4) 2)
+                                (not (r13-contains (nth 2 r-aar3) "LispError"))
+                                (not (r13-contains (nth 2 r-xc4) "LispError")))
+                 "build-android-aar and build-xcframework fail closed on ELOOP --file without trapping"
+                 (cat (nth 2 r-aar3) " | " (nth 2 r-xc4)))))
     t))
 
 ;; Run all R13 script, setup-deps, and ML-runner regression checks inside a private scratch dir and return marker.
