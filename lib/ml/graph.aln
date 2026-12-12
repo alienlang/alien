@@ -139,65 +139,77 @@
                             (cons node nodes-rev)
                             (put id->idx tid i))))))
 
-  ;; Visits a list of input Tensors during capture DFS, collecting their node indices.
-  (def- capture-visit-list ((ts (list ten/Tensor)) (nodes-rev (list MlNode))
-                            (id->idx any) (next-idx i64) (idxs-rev (list i64))) -> (pair sym any)
-    (if (null ts)
-      (cons 'ok (list (reverse idxs-rev) nodes-rev id->idx next-idx))
-      (let ((res (capture-visit (car ts) nodes-rev id->idx next-idx)))
-        (if (eq (car res) 'err)
-          res
-          (let* ((st (cdr res))
-                 (idx (car st))
-                 (nr (car (cdr st)))
-                 (im (car (cdr (cdr st))))
-                 (ni (car (cdr (cdr (cdr st))))))
-            (capture-visit-list (cdr ts) nr im ni (cons idx idxs-rev)))))))
+  ;; Prepends ('enter . t) frames onto stk from reversed rev-ts so elements visit left-to-right.
+  (def- push-enter-frames ((rev-ts (list ten/Tensor)) (stk (list any))) -> (list any)
+    (if (null rev-ts)
+      stk
+      (push-enter-frames (cdr rev-ts) (cons (cons 'enter (car rev-ts)) stk))))
 
-  ;; Captures a single Tensor into topological MlNodes with 120-bit ID CSE.
-  (def- capture-visit ((raw-t ten/Tensor) (nodes-rev (list MlNode))
-                       (id->idx any) (next-idx i64)) -> (pair sym any)
-    (let* ((x (unwrap-tag-leaf raw-t)))
-      (if (ten/tensor-is-rt-p x)
-        (cons 'err "ml-compile: captured realized handle must be passed as explicit input")
-        (let* ((nd (ten/tensor-node x))
-               (tid (ten/tensor-id x))
-               (is-coll (and (pairp nd)
-                             (or (eq (car nd) 'collective)
-                                 (and (eq (car nd) 'op) (collective-op-p (car (cdr nd))))))))
-          (cond
-            ((has id->idx tid)
-             (cons 'ok (list (get id->idx tid) nodes-rev id->idx next-idx)))
-            ((and (pairp nd) (or (eq (car nd) 'op) (eq (car nd) 'collective)))
-             (let* ((op-sym (car (cdr nd)))
-                    (in-ts (car (cdr (cdr nd))))
-                    (attrs (car (cdr (cdr (cdr nd)))))
-                    (kind (if is-coll 'collective 'op))
-                    (in-res (capture-visit-list in-ts nodes-rev id->idx next-idx '())))
-               (if (eq (car in-res) 'err)
-                 in-res
-                 (let* ((st (cdr in-res))
-                        (in-idxs (car st))
-                        (nr (car (cdr st)))
-                        (im (car (cdr (cdr st))))
-                        (ni (car (cdr (cdr (cdr st)))))
-                        (node (make-mlnode ni (car tid) (cdr tid) kind op-sym
-                                           (ten/tensor-dtype x) (ten/tensor-shape x)
-                                           (ten/tensor-strides x) (ten/tensor-offset x)
-                                           in-idxs attrs nil))
-                        (im2 (put im tid ni)))
-                   (cons 'ok (list ni (cons node nr) im2 (fx+ ni 1)))))))
-            ((ten/tensor-is-pure-p x)
-             (let* ((node (make-mlnode next-idx (car tid) (cdr tid) 'const 'const
+  ;; Pops n child node indices from vals into left-to-right order, returning (in-idxs . rest-vals).
+  (def- pop-n-idxs ((vals (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
+    (if (fx<= n 0)
+      (cons acc vals)
+      (pop-n-idxs (cdr vals) (fx- n 1) (cons (car vals) acc))))
+
+  ;; Self-tail-recursive explicit-stack DFS capturing Tensors into topological MlNodes with 120-bit ID CSE.
+  (def- capture-dfs-loop ((stk (list any)) (vals (list i64)) (nodes-rev (list MlNode))
+                          (id->idx any) (next-idx i64)) -> (pair sym any)
+    (if (null stk)
+      (cons 'ok (list (reverse vals) nodes-rev id->idx next-idx))
+      (let ((frame (car stk))
+            (rest (cdr stk)))
+        (if (eq (car frame) 'finish)
+          (let* ((x (nth 1 frame))
+                 (tid (nth 2 frame))
+                 (kind (nth 3 frame))
+                 (op-sym (nth 4 frame))
+                 (attrs (nth 5 frame))
+                 (popped (pop-n-idxs vals (nth 6 frame) nil))
+                 (in-idxs (car popped))
+                 (vals2 (cdr popped)))
+            (if (has id->idx tid)
+              (capture-dfs-loop rest (cons (get id->idx tid) vals2) nodes-rev id->idx next-idx)
+              (let ((node (make-mlnode next-idx (car tid) (cdr tid) kind op-sym
                                        (ten/tensor-dtype x) (ten/tensor-shape x)
                                        (ten/tensor-strides x) (ten/tensor-offset x)
-                                       '() '() x))
-                    (im2 (put id->idx tid next-idx)))
-               (cons 'ok (list next-idx (cons node nodes-rev) im2 (fx+ next-idx 1)))))
-            ((ten/tensor-is-symbolic-p x)
-             (cons 'err "ml-capture: unbound symbolic tensor"))
-            (t
-             (cons 'err "ml-capture: unsupported tensor node")))))))
+                                       in-idxs attrs nil)))
+                (capture-dfs-loop rest (cons next-idx vals2) (cons node nodes-rev)
+                                  (put id->idx tid next-idx) (fx+ next-idx 1)))))
+          (let ((x (unwrap-tag-leaf (cdr frame))))
+            (if (ten/tensor-is-rt-p x)
+              (cons 'err "ml-compile: captured realized handle must be passed as explicit input")
+              (let* ((nd (ten/tensor-node x))
+                     (tid (ten/tensor-id x))
+                     (is-coll (and (pairp nd)
+                                   (or (eq (car nd) 'collective)
+                                       (and (eq (car nd) 'op) (collective-op-p (car (cdr nd))))))))
+                (cond
+                  ((has id->idx tid)
+                   (capture-dfs-loop rest (cons (get id->idx tid) vals) nodes-rev id->idx next-idx))
+                  ((and (pairp nd) (or (eq (car nd) 'op) (eq (car nd) 'collective)))
+                   (let* ((op-sym (car (cdr nd)))
+                          (in-ts (car (cdr (cdr nd))))
+                          (attrs (car (cdr (cdr (cdr nd)))))
+                          (kind (if is-coll 'collective 'op))
+                          (fin (list 'finish x tid kind op-sym attrs (length in-ts)))
+                          (stk2 (push-enter-frames (reverse in-ts) (cons fin rest))))
+                     (capture-dfs-loop stk2 vals nodes-rev id->idx next-idx)))
+                  ((ten/tensor-is-pure-p x)
+                   (let ((node (make-mlnode next-idx (car tid) (cdr tid) 'const 'const
+                                            (ten/tensor-dtype x) (ten/tensor-shape x)
+                                            (ten/tensor-strides x) (ten/tensor-offset x)
+                                            '() '() x)))
+                     (capture-dfs-loop rest (cons next-idx vals) (cons node nodes-rev)
+                                       (put id->idx tid next-idx) (fx+ next-idx 1))))
+                  ((ten/tensor-is-symbolic-p x)
+                   (cons 'err "ml-capture: unbound symbolic tensor"))
+                  (t
+                   (cons 'err "ml-capture: unsupported tensor node"))))))))))
+
+  ;; Visits a list of input Tensors during capture DFS in O(1) call stack, collecting their node indices.
+  (def- capture-visit-list ((ts (list ten/Tensor)) (nodes-rev (list MlNode))
+                            (id->idx any) (next-idx i64) (idxs-rev (list i64))) -> (pair sym any)
+    (capture-dfs-loop (push-enter-frames (reverse ts) nil) idxs-rev nodes-rev id->idx next-idx))
 
   ;; Captures a function over symbolic input specs into an MlGraph, propagating its effects.
   (def (ml-capture !e) ((name str) (version i64) (f (fn (any) any !e)) (input-specs (list any)) (fast-math-p bool)) -> (pair sym any) !e
@@ -229,11 +241,15 @@
   ;; Sound algebraic rewrites and dead-node pruning
   ;; ---------------------------------------------------------------------------
 
+  ;; Tail-recursively remaps a list of node indices through remap map.
+  (def- remap-idxs-loop ((idxs (list i64)) (remap any) (acc (list i64))) -> (list i64)
+    (if (null idxs)
+      (reverse acc)
+      (remap-idxs-loop (cdr idxs) remap (cons (get remap (car idxs)) acc))))
+
   ;; Remaps a list of node indices through remap map.
   (def- remap-idxs ((idxs (list i64)) (remap any)) -> (list i64)
-    (if (null idxs)
-      '()
-      (cons (get remap (car idxs)) (remap-idxs (cdr idxs) remap))))
+    (remap-idxs-loop idxs remap '()))
 
   ;; Normalizes a possibly-negative dimension index against rank.
   (def- norm-dim ((d i64) (rank i64)) -> i64
@@ -486,19 +502,20 @@
             (rewrite-pass-loop (cdr nodes) (pvec-push nodes-pv updated)
                                (put remap old-idx new-idx) fast-math-p))))))
 
-  ;; Marks a node index and all of its transitive inputs as live in the live map.
-  (def- mark-live-dfs ((idx i64) (nodes-pv any) (live any)) -> any
-    (if (has live idx)
-      live
-      (let* ((live1 (put live idx t))
-             (nd (pvec-ref nodes-pv idx)))
-        (mark-live-list (mlnode-input-idxs nd) nodes-pv live1))))
+  ;; Prepends node indices xs onto worklist stk.
+  (def- push-idxs ((xs (list i64)) (stk (list i64))) -> (list i64)
+    (if (null xs) stk (push-idxs (cdr xs) (cons (car xs) stk))))
 
-  ;; Marks a list of node indices and their transitive inputs as live.
-  (def- mark-live-list ((idxs (list i64)) (nodes-pv any) (live any)) -> any
-    (if (null idxs)
+  ;; Marks every index in worklist stk and all of its transitive inputs as live in O(1) call stack.
+  (def- mark-live-list ((stk (list i64)) (nodes-pv any) (live any)) -> any
+    (if (null stk)
       live
-      (mark-live-list (cdr idxs) nodes-pv (mark-live-dfs (car idxs) nodes-pv live))))
+      (let ((idx (car stk))
+            (rest (cdr stk)))
+        (if (has live idx)
+          (mark-live-list rest nodes-pv live)
+          (mark-live-list (push-idxs (mlnode-input-idxs (pvec-ref nodes-pv idx)) rest)
+                          nodes-pv (put live idx t))))))
 
   ;; Marks all 'collective nodes in nodes-pv as live so they are never pruned.
   (def- mark-collectives-loop ((i i64) (n i64) (nodes-pv any) (live any)) -> any
@@ -506,7 +523,7 @@
       live
       (let ((nd (pvec-ref nodes-pv i)))
         (if (eq (mlnode-kind nd) 'collective)
-          (mark-collectives-loop (fx+ i 1) n nodes-pv (mark-live-dfs i nodes-pv live))
+          (mark-collectives-loop (fx+ i 1) n nodes-pv (mark-live-list (list i) nodes-pv live))
           (mark-collectives-loop (fx+ i 1) n nodes-pv live)))))
 
   ;; Compacts live nodes from nodes-pv into a tightly re-indexed list and index remap.
