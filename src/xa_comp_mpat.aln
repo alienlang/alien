@@ -1675,12 +1675,13 @@
 (def xa-mpat-push-items (ritems rem)
   (if (null ritems) rem (xa-mpat-push-items (cdr ritems) (cons (cons (car ritems) "f") rem))))
 
-;; Slot of one record field item: a default `("D" e)`, a pun `("B" sym)` in full mode, or nil after pushing the
-;; field's sub-pattern; returns `(slot . stk)`.
+;; Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
+;; `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
 (def xa-mpat-pslot-item (it rem full)
   (cond
     ((null (xa-proper-list-p it)) (cons nil rem))
-    ((equal (xa-list-len it) 4) (cons (list "D" (nth 3 it)) rem))
+    ((equal (xa-list-len it) 4)
+     (cons (list "D" (nth 3 it)) (if full (cons (cons (nth 2 it) "p") rem) rem)))
     ((equal (xa-list-len it) 3) (cons nil (cons (cons (nth 2 it) "p") rem)))
     ((equal (xa-list-len it) 2) (cons nil (cons (cons (nth 1 it) "p") rem)))
     ((and full (equal (xa-list-len it) 1) (xa-rec-kw-name (car it)))
@@ -1718,12 +1719,16 @@
 (def xa-mpat-pslots-full (p)
   (xa-mpat-pslots-loop (list (cons p "p")) nil t))
 
-;; Rebuilds a record field item, taking a new default (or a pun slot in full mode) from `vals` or rebuilding its
-;; sub-pattern; returns `(item . vals)`.
+;; Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
+;; mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
 (def xa-mpat-pfill-item (it vals full)
   (cond
     ((null (xa-proper-list-p it)) (cons it vals))
-    ((equal (xa-list-len it) 4) (cons (list (nth 0 it) (nth 1 it) (nth 2 it) (car vals)) (cdr vals)))
+    ((equal (xa-list-len it) 4)
+     (if full
+       (let ((r (xa-mpat-pfill-eval (nth 2 it) (cdr vals) nil full)))
+         (cons (list (nth 0 it) (nth 1 it) (car r) (car vals)) (cdr r)))
+       (cons (list (nth 0 it) (nth 1 it) (nth 2 it) (car vals)) (cdr vals))))
     ((equal (xa-list-len it) 3)
      (let ((r (xa-mpat-pfill-eval (nth 2 it) vals nil full))) (cons (list (nth 0 it) (nth 1 it) (car r)) (cdr r))))
     ((equal (xa-list-len it) 2)
