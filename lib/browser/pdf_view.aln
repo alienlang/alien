@@ -156,10 +156,11 @@
         (emit-pdf-pages (cdr txts) (fx+ pidx 1) (fx+ (fx+ y-q4 card-h) 256) w-q4 pal a4))))
 
   ;; Build compositor-validated DisplayList frame for a PdfViewDoc inside a zero-cap tab viewport.
+  ;; Rejects non-positive or oversized (> 16384 px) viewport dimensions so Q4 `(fxshl dim 4)` never wraps 61-bit i64.
   (def pdf-render-frame ((pdoc PdfViewDoc) (w-px i64) (h-px i64) (dark-mode bool)
                          (limits lim/BrowserLimits)) -> (res/Result pt/ValidatedFrame str)
-    (if (or (fx<= w-px 0) (fx<= h-px 0))
-      (res/Err "ERR_PDF_VIEWPORT: viewport dimensions must be positive")
+    (if (or (fx<= w-px 0) (fx<= h-px 0) (fx> w-px 16384) (fx> h-px 16384))
+      (res/Err "ERR_PDF_VIEWPORT: viewport dimensions must be in 1..16384 px")
       (let* ((pal (if dark-mode (ga/theme-dark) (ga/theme-light)))
              (vp (lay/make-rectq4 0 0 (fxshl w-px 4) (fxshl h-px 4)))
              (hdr (list (pt/DFillRect vp (ga/themepalette-bg pal))
