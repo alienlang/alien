@@ -72,9 +72,22 @@
   ;; Most capture groups a pattern may define.
   (def max-groups () -> i64 (sx/max-groups))
 
+  ;; Static 256-byte ASCII word-byte lookup table ([A-Za-z0-9_] = 1, else 0).
+  (defmacro make-word-lut ()
+    (let ((go (lambda (me i acc)
+                (if (= i 256) (bytes-concat (reverse acc))
+                  (let ((w (or (and (>= i 97) (<= i 122)) (and (>= i 65) (<= i 90))
+                               (and (>= i 48) (<= i 57)) (= i 95))))
+                    (me me (+ i 1) (cons (bytes-byte (if w 1 0)) acc)))))))
+      (go go 0 nil)))
+
+  ;; Returns the static 256-byte ASCII word lookup table.
+  (def- word-lut () -> str
+    (make-word-lut))
+
   ;; True for an ASCII word byte.
   (def- word-byte-p ((c i64)) -> bool
-    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
+    (fx= (byte (word-lut) c) 1))
 
   ;; ---------------------------------------------------------------------------
   ;; Pike VM
@@ -298,12 +311,17 @@
                             (t (bytes-find-byte s need (sx/pfspec-b1 pfs))))))
                   (if (fx< j 0) -1 (let ((q0 (fx- j (sx/pfspec-max pfs)))) (if (fx> q0 pos) q0 pos)))))))
            ((and (fx= kind 3) (not idle))
-            (let ((need (fx+ pos (sx/pfspec-min pfs))))
+            (let* ((mn (sx/pfspec-min pfs))
+                   (need (fx+ pos mn)))
               (if (fx>= need n)
                 -1
-                (let* ((pl (sx/pfspec-lit pfs))
-                       (j (if (fx>= (len pl) 2) (string-find s pl need) (bytes-find-byte s need (sx/pfspec-b1 pfs)))))
-                  (if (fx< j 0) -1 (pf-back-prefix s (sx/pfspec-pre pfs) j pos))))))
+                (let* ((pre (sx/pfspec-pre pfs))
+                       (j (dfa/dfa-find-kind3 s (sx/pfspec-lit pfs) (sx/pfspec-b1 pfs) pre need n mn
+                                              (sx/pfspec-b2 pfs) (sx/pfspec-d2 pfs))))
+                  (cond
+                    ((fx< j 0) -1)
+                    ((fx= (len pre) 0) pos)
+                    (t (pf-back-prefix s pre j pos)))))))
            ((fx>= (len sb) 2) (pf-find-sb s pos sb))
            ((fx>= (len lit) 2) (string-find s lit pos))
            ((fx>= pf1 0) (bytes-find-byte s pos pf1))
@@ -692,6 +710,12 @@
                       (gv (put (put (i64-vec-make 2 0) 0 g0) 1 g1)))
                  (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
                                 (cons (make-regexmatch st e (sub s st e) gv s) acc))))
+              ((fx= k 6)
+               (let* ((g0 (at mem1 (fx+ best 2))) (g1 (at mem1 (fx+ best 3)))
+                      (g2 (at mem1 (fx+ best 4))) (g3 (at mem1 (fx+ best 5)))
+                      (gv (put (put (put (put (i64-vec-make 4 0) 0 g0) 1 g1) 2 g2) 3 g3)))
+                 (find-all-loop sr mem1 s n best k empty-g e (if (fx= st e) e -1)
+                                (cons (make-regexmatch st e (sub s st e) gv s) acc))))
               ((fx= k 8)
                (let* ((g0 (at mem1 (fx+ best 2))) (g1 (at mem1 (fx+ best 3)))
                       (g2 (at mem1 (fx+ best 4))) (g3 (at mem1 (fx+ best 5)))
@@ -959,19 +983,46 @@
        -2)
       (t -1)))
 
-  ;; First offset >= i in s[0..n) that is an ASCII word byte, or n.
-  (def- word-skip-out ((s str) (i i64) (n i64)) -> i64
+  ;; First offset >= i in s[0..n) that is an ASCII word byte, or n (single LUT load per byte).
+  (def- word-skip-out-l ((s str) (i i64) (n i64) (lut str)) -> i64
     (cond
       ((fx>= i n) n)
-      ((word-byte-p (byte s i)) i)
-      (t (word-skip-out s (fx+ i 1) n))))
+      ((fx= (byte lut (byte s i)) 1) i)
+      (t (word-skip-out-l s (fx+ i 1) n lut))))
+
+  ;; First offset >= i in s[0..n) that is an ASCII word byte, or n.
+  (def- word-skip-out ((s str) (i i64) (n i64)) -> i64
+    (word-skip-out-l s i n (word-lut)))
+
+  ;; First offset >= i in s[0..n) that is NOT an ASCII word byte, or n, by one word-LUT load per byte.
+  (def- word-skip-in-lut ((s str) (i i64) (n i64) (lut str)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte lut (byte s i)) 1) (word-skip-in-lut s (fx+ i 1) n lut))
+      (t i)))
+
+  ;; First offset >= i in s[0..n) that is NOT an ASCII word byte, or n: uses borrow-free 7-byte SWAR for lowercase
+  ;; ASCII runs [a-z]; once a run reaches an uppercase, digit or underscore byte (or a word with non-ASCII bytes
+  ;; near it) it finishes on the word LUT instead of restarting the SWAR window at every such byte.
+  (def- word-skip-in-l ((s str) (i i64) (n i64) (lut str)) -> i64
+    (cond
+      ((fx<= (fx+ i 7) n)
+       (let* ((w (bytes-u56-at s i))
+              (m7 36170086419038336)
+              (hi (fxand w m7))
+              (bad (fxor hi (fxor (fxand (fx+ w 1412894000743685) m7)
+                                  (fxand (fxxor (fx- (fxor w m7) 27410143614427489) m7) m7)))))
+         (if (fx= bad 0)
+           (word-skip-in-l s (fx+ i 7) n lut)
+           (let ((j (if (fx= hi 0) (fx+ i (fxshr (i64-ctz bad) 3)) i)))
+             (if (fx= (byte lut (byte s j)) 1) (word-skip-in-lut s (fx+ j 1) n lut) j)))))
+      ((fx>= i n) n)
+      ((fx= (byte lut (byte s i)) 1) (word-skip-in-l s (fx+ i 1) n lut))
+      (t i)))
 
   ;; First offset >= i in s[0..n) that is NOT an ASCII word byte, or n.
   (def- word-skip-in ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((word-byte-p (byte s i)) (word-skip-in s (fx+ i 1) n))
-      (t i)))
+    (word-skip-in-l s i n (word-lut)))
 
   ;; First offset >= i in s[0..n) belonging to class table ctab[off..off+256), or n.
   (def- cls-skip-out ((ctab str) (off i64) (s str) (i i64) (n i64)) -> i64
@@ -990,23 +1041,24 @@
   ;; First match start >= pos for cls-plus tag cp (-2 = \b\w+\b, >= 0 = C+ at ctab[cp]), or n if none.
   (def- cls-next-start ((ctab str) (cp i64) (s str) (pos i64) (n i64)) -> i64
     (if (fx= cp -2)
-      (let ((p0 (if (and (fx> pos 0) (fx< pos n) (word-byte-p (byte s (fx- pos 1))))
-                  (word-skip-in s pos n)
-                  pos)))
-        (word-skip-out s p0 n))
+      (let* ((lut (word-lut))
+             (p0 (if (and (fx> pos 0) (fx< pos n) (fx= (byte lut (byte s (fx- pos 1))) 1))
+                   (word-skip-in-l s pos n lut)
+                   pos)))
+        (word-skip-out-l s p0 n lut))
       (cls-skip-out ctab cp s pos n)))
 
   ;; End of a cls-plus run starting at st < n.
   (def- cls-run-end ((ctab str) (cp i64) (s str) (st i64) (n i64)) -> i64
-    (if (fx= cp -2) (word-skip-in s (fx+ st 1) n) (cls-skip-in ctab cp s (fx+ st 1) n)))
+    (if (fx= cp -2) (word-skip-in-l s (fx+ st 1) n (word-lut)) (cls-skip-in ctab cp s (fx+ st 1) n)))
 
-  ;; Collects all maximal word runs for \b\w+\b in one tight leaf scan (zero DFA / i32-vec allocation).
-  (def- word-find-all ((s str) (pos i64) (n i64) (empty-g i64-vec) (acc (list RegexMatch))) -> (list RegexMatch)
-    (let ((st (word-skip-out s pos n)))
+  ;; Collects all maximal word runs for \b\w+\b in one tight leaf scan (preloads LUT once, inlines single-delimiter hop).
+  (def- word-find-all ((s str) (pos i64) (n i64) (lut str) (empty-g i64-vec) (acc (list RegexMatch))) -> (list RegexMatch)
+    (let ((st (if (and (fx< pos n) (fx= (byte lut (byte s pos)) 1)) pos (word-skip-out-l s pos n lut))))
       (if (fx>= st n)
         (reverse acc)
-        (let ((e (word-skip-in s (fx+ st 1) n)))
-          (word-find-all s (fx+ e 1) n empty-g (cons (make-regexmatch st e (sub s st e) empty-g s) acc))))))
+        (let ((e (word-skip-in-l s (fx+ st 1) n lut)))
+          (word-find-all s (fx+ e 1) n lut empty-g (cons (make-regexmatch st e (sub s st e) empty-g s) acc))))))
 
   ;; Collects all maximal C+ runs for ctab[off] in one tight leaf scan (zero DFA / i32-vec allocation).
   (def- cls-find-all ((ctab str) (off i64) (s str) (pos i64) (n i64) (empty-g i64-vec)
@@ -1032,26 +1084,45 @@
   ;; Public API
   ;; ---------------------------------------------------------------------------
 
+  ;; True when pattern[i..n) contains zero top-level regex syntax bytes ( ( ) | [ . ^ $ \ * + ? { ).
+  (def- pure-lit-pat? ((p str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte p i)))
+        (if (if (fx<= c 63)
+              (and (fx>= c 36) (fx= (fxand (fxshr 134218993 (fx- c 36)) 1) 1))
+              (or (fx= c 91) (fx= c 92) (fx= c 94) (fx= c 123) (fx= c 124)))
+          nil
+          (pure-lit-pat? p (fx+ i 1) n)))))
+
   ;; Compiles pattern, or returns an error message for malformed, unsupported or oversized patterns.
+  ;; Fast-paths pure non-empty literal patterns (1..64 bytes, zero regex metacharacters) without building NFA/DFA tables.
   (def regex-compile ((pattern str)) -> (r/Result Regex str)
-    (match (sx/compile-pattern pattern)
-      ((r/Err e) (r/Err e))
-      ((r/Ok c)
-       (let* ((fw (sx/compiled-fwd c))
-              (d (dfa/dfa-of c))
-              (ng (sx/compiled-ngroups c))
-              (elit (sx/compiled-exact-lit c))
-              (pfs (sx/compiled-pf c))
-              (pfk (sx/pfspec-kind pfs))
-              (alts (extract-alt-lits (sx/prog-code fw) (sx/prog-m fw) ng elit))
-              (cp (detect-cls-plus (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) ng elit))
-              (pfsb (extract-pf-sb (sx/prog-pf fw) pfk (sx/prog-anch fw)))
-              (raw-fcaps (sx/compiled-fixed-caps c))
-              (fcaps (if (all-fixed-caps? raw-fcaps 0 (len raw-fcaps)) raw-fcaps (i64-vec-make 0 0)))
-              (op (if (and (fx> ng 0) (fx= (len fcaps) 0)) (dfa/onepass-compile d (sx/prog-m fw) ng) nil)))
-         (r/Ok (make-regex pattern (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) ng
-                           (sx/prog-pf fw) (sx/prog-pf1 fw) (sx/prog-anch fw) (sx/prog-lit fw)
-                           (sx/compiled-fixed-len c) elit alts cp pfsb pfs fcaps pfk op d))))))
+    (let ((pn (len pattern)))
+      (if (and (fx>= pn 1) (fx<= pn 64) (pure-lit-pat? pattern 0 pn))
+        (let* ((ev (i64-vec-make 0 0))
+               (b0 (byte pattern 0))
+               (pfs (sx/make-pfspec 1 pattern b0 0 0 -1 0 "")))
+          (r/Ok (make-regex pattern ev "" (fx+ pn 3) 0 "" b0 nil pattern pn pattern (vec) -1 ev pfs ev 1 nil
+                            (dfa/dfa-empty))))
+        (match (sx/compile-pattern pattern)
+          ((r/Err e) (r/Err e))
+          ((r/Ok c)
+           (let* ((fw (sx/compiled-fwd c))
+                  (d (dfa/dfa-of c))
+                  (ng (sx/compiled-ngroups c))
+                  (elit (sx/compiled-exact-lit c))
+                  (pfs (sx/compiled-pf c))
+                  (pfk (sx/pfspec-kind pfs))
+                  (alts (extract-alt-lits (sx/prog-code fw) (sx/prog-m fw) ng elit))
+                  (cp (detect-cls-plus (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) ng elit))
+                  (pfsb (extract-pf-sb (sx/prog-pf fw) pfk (sx/prog-anch fw)))
+                  (raw-fcaps (sx/compiled-fixed-caps c))
+                  (fcaps (if (all-fixed-caps? raw-fcaps 0 (len raw-fcaps)) raw-fcaps (i64-vec-make 0 0)))
+                  (op (if (and (fx> ng 0) (fx= (len fcaps) 0)) (dfa/onepass-compile d (sx/prog-m fw) ng) nil)))
+             (r/Ok (make-regex pattern (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-m fw) ng
+                               (sx/prog-pf fw) (sx/prog-pf1 fw) (sx/prog-anch fw) (sx/prog-lit fw)
+                               (sx/compiled-fixed-len c) elit alts cp pfsb pfs fcaps pfk op d))))))))
 
   ;; Zero-allocation full-match precheck before allocating Pike VM or DFA memory.
   (def- full-match-possible-p ((re Regex) (s str) (n i64)) -> bool
@@ -1154,7 +1225,7 @@
         ((fx> (len alts) 0)
          (let ((k (len alts)))
            (alt-find-all-loop s alts k (alt-init-posv s alts 0 0 k (i64-vec-make (fx+ k 2) -1)) 0 empty-g nil)))
-        ((fx= cp -2) (word-find-all s 0 n empty-g nil))
+        ((fx= cp -2) (word-find-all s 0 n (word-lut) empty-g nil))
         ((fx>= cp 0) (cls-find-all (regex-ctab re) cp s 0 n empty-g nil))
         (t
          (let ((q (prefilter-pos re s 0 n)))

@@ -45,7 +45,7 @@
     (d/set-reg (d/set-reg m quirks 1) mode (d/md before-html)))
 
   ;; The initial insertion mode (13.2.6.4.1); for DOCTYPE tokens t0 is the computed document mode.
-  (def initial-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64) (b i64))
+  (def initial-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64) (b i64))
     -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (ws-prefix m s strs src a b nil initial-else))
@@ -53,9 +53,9 @@
       ((fx= k (d/tt doctype)) (d/set-reg (d/set-reg (insert-doctype m src a b) quirks t0) mode (d/md before-html)))
       (t (d/set-redo (initial-else m)))))
 
-  ;; Creates the root html element for a token (or with no attributes) under the Document and pushes it.
-  (def- make-root ((m !i64-vec) (s str) (strs (pvec str)) (attrs (list i64))) -> !i64-vec
-    (let* (((m1 !i64-vec) (d/create-element m s strs (tg/tag html) 0 attrs (d/acount attrs)))
+  ;; Creates the root html element for a token (or with no attributes when use-attrs? is nil) under Document and pushes it.
+  (def- make-root ((m !i64-vec) (s str) (strs (pvec str)) (use-attrs? bool)) -> !i64-vec
+    (let* (((m1 !i64-vec) (d/create-element m s strs (tg/tag html) 0 use-attrs?))
            (e (d/reg m1 tmp0)) (doc (d/reg m1 doc))
            ((m2 !i64-vec) (d/push-open (d/append-child m1 doc e) e)))
       (d/set-reg m2 mode (d/md before-head))))
@@ -65,21 +65,22 @@
     (make-root m "" (pvec-empty) nil))
 
   ;; The before html insertion mode (13.2.6.4.2).
-  (def before-html-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64)
+  (def before-html-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
                          (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (ws-prefix m s strs src a b nil before-html-else))
       ((fx= k (d/tt comment)) (let ((doc (d/reg m doc))) (d/insert-comment m src a b doc)))
       ((fx= k (d/tt doctype)) m)
-      ((and (fx= k (d/tt start)) (fx= t0 (tg/tag html))) (make-root m s strs attrs))
+      ((and (fx= k (d/tt start)) (fx= t0 (tg/tag html))) (make-root m s strs t))
       ((and (fx= k (d/tt end)) (not (or (fx= t0 (tg/tag head)) (fx= t0 (tg/tag body)) (fx= t0 (tg/tag html))
                                         (fx= t0 (tg/tag br)))))
        m)
       (t (d/set-redo (before-html-else m)))))
 
-  ;; Inserts the head element (from a token or implied) and switches to in head.
-  (def- make-head ((m !i64-vec) (s str) (strs (pvec str)) (attrs (list i64))) -> !i64-vec
-    (let* (((m1 !i64-vec) (bd/ins m s strs (tg/tag head) attrs)) (e (d/reg m1 tmp0)))
+  ;; Inserts the head element (from a token or implied when use-attrs? is nil) and switches to in head.
+  (def- make-head ((m !i64-vec) (s str) (strs (pvec str)) (use-attrs? bool)) -> !i64-vec
+    (let* (((m1 !i64-vec) (if use-attrs? (bd/ins m s strs (tg/tag head)) (bd/ins-empty m s strs (tg/tag head))))
+           (e (d/reg m1 tmp0)))
       (d/set-reg (d/set-reg m1 head e) mode (d/md in-head))))
 
   ;; Before head "anything else": an implied head.
@@ -87,14 +88,14 @@
     (make-head m "" (pvec-empty) nil))
 
   ;; The before head insertion mode (13.2.6.4.3).
-  (def before-head-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64)
+  (def before-head-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
                          (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (ws-prefix m s strs src a b nil before-head-else))
       ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
       ((fx= k (d/tt doctype)) m)
       ((and (fx= k (d/tt start)) (fx= t0 (tg/tag html))) (d/set-use m (d/md in-body)))
-      ((and (fx= k (d/tt start)) (fx= t0 (tg/tag head))) (make-head m s strs attrs))
+      ((and (fx= k (d/tt start)) (fx= t0 (tg/tag head))) (make-head m s strs t))
       ((and (fx= k (d/tt end)) (not (or (fx= t0 (tg/tag head)) (fx= t0 (tg/tag body)) (fx= t0 (tg/tag html))
                                         (fx= t0 (tg/tag br)))))
        m)
@@ -105,31 +106,31 @@
     (d/set-reg (d/pop-open m) mode (d/md after-head)))
 
   ;; Start tag template in head: a template element with a formatting marker and template mode.
-  (def- start-template ((m !i64-vec) (s str) (strs (pvec str)) (attrs (list i64))) -> !i64-vec
-    (let* (((m1 !i64-vec) (d/afl-push-marker (bd/ins m s strs (tg/tag template) attrs))))
+  (def- start-template ((m !i64-vec) (s str) (strs (pvec str))) -> !i64-vec
+    (let* (((m1 !i64-vec) (d/afl-push-marker (bd/ins m s strs (tg/tag template)))))
       (tms-push (d/set-reg (d/set-reg m1 fsok 0) mode (d/md in-template)) (d/md in-template))))
 
   ;; Start tags in head.
-  (def- in-head-start ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (attrs (list i64))) -> !i64-vec
+  (def- in-head-start ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64)) -> !i64-vec
     (tg/tag-case t0
       ((html) (d/set-use m (d/md in-body)))
-      ((base basefont bgsound link meta) (d/pop-open (bd/ins m s strs t0 attrs)))
-      ((title) (bd/raw-text m s strs t0 attrs 1))
-      ((noframes style) (bd/raw-text m s strs t0 attrs 2))
-      ((noscript) (d/set-reg (bd/ins m s strs t0 attrs) mode (d/md in-head-noscript)))
-      ((script) (bd/raw-text m s strs t0 attrs 3))
-      ((template) (start-template m s strs attrs))
+      ((base basefont bgsound link meta) (d/pop-open (bd/ins m s strs t0)))
+      ((title) (bd/raw-text m s strs t0 1))
+      ((noframes style) (bd/raw-text m s strs t0 2))
+      ((noscript) (d/set-reg (bd/ins m s strs t0) mode (d/md in-head-noscript)))
+      ((script) (bd/raw-text m s strs t0 3))
+      ((template) (start-template m s strs))
       ((head) m)
       (else (d/set-redo (in-head-else m)))))
 
   ;; The in head insertion mode (13.2.6.4.4).
-  (def in-head-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64)
+  (def in-head-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
                      (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (ws-prefix m s strs src a b t in-head-else))
       ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
       ((fx= k (d/tt doctype)) m)
-      ((fx= k (d/tt start)) (in-head-start m s strs t0 attrs))
+      ((fx= k (d/tt start)) (in-head-start m s strs t0))
       ((fx= k (d/tt end))
        (cond ((fx= t0 (tg/tag head)) (in-head-else m))
              ((or (fx= t0 (tg/tag body)) (fx= t0 (tg/tag html)) (fx= t0 (tg/tag br))) (d/set-redo (in-head-else m)))
@@ -142,7 +143,7 @@
     (d/set-reg (d/pop-open m) mode (d/md in-head)))
 
   ;; The in head noscript insertion mode (13.2.6.4.5), used because scripting is disabled.
-  (def in-head-noscript-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64)
+  (def in-head-noscript-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64)
                               (a i64) (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (ws-prefix m s strs src a b t noscript-else))
@@ -162,17 +163,17 @@
 
   ;; After head "anything else": an implied body, with frameset-ok reset to "ok" (a template in head clears it).
   (def- after-head-else ((m !i64-vec)) -> !i64-vec
-    (d/set-reg (d/set-reg (bd/ins m "" (pvec-empty) (tg/tag body) nil) fsok 1) mode (d/md in-body)))
+    (d/set-reg (d/set-reg (bd/ins-empty m "" (pvec-empty) (tg/tag body)) fsok 1) mode (d/md in-body)))
 
   ;; Head-content start tags after head: reopen the head element around the in head rules (13.2.6.4.6).
-  (def- after-head-in-head ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (attrs (list i64))) -> !i64-vec
+  (def- after-head-in-head ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64)) -> !i64-vec
     (let* ((h (d/reg m head))
            ((m1 !i64-vec) (d/push-open m h))
-           ((m2 !i64-vec) (in-head-start m1 s strs t0 attrs)))
+           ((m2 !i64-vec) (in-head-start m1 s strs t0)))
       (d/remove-from-stack m2 h)))
 
   ;; The after head insertion mode (13.2.6.4.6).
-  (def after-head-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64)
+  (def after-head-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
                         (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (ws-prefix m s strs src a b t after-head-else))
@@ -181,9 +182,9 @@
       ((fx= k (d/tt start))
        (tg/tag-case t0
          ((html) (d/set-use m (d/md in-body)))
-         ((body) (d/set-reg (d/set-reg (bd/ins m s strs t0 attrs) fsok 0) mode (d/md in-body)))
-         ((frameset) (d/set-reg (bd/ins m s strs t0 attrs) mode (d/md in-frameset)))
-         ((base basefont bgsound link meta noframes script style template title) (after-head-in-head m s strs t0 attrs))
+         ((body) (d/set-reg (d/set-reg (bd/ins m s strs t0) fsok 0) mode (d/md in-body)))
+         ((frameset) (d/set-reg (bd/ins m s strs t0) mode (d/md in-frameset)))
+         ((base basefont bgsound link meta noframes script style template title) (after-head-in-head m s strs t0))
          ((head) m)
          (else (d/set-redo (after-head-else m)))))
       ((fx= k (d/tt end))
@@ -193,7 +194,7 @@
       (t (d/set-redo (after-head-else m)))))
 
   ;; The text insertion mode (13.2.6.4.8): raw text runs until its end tag or end of file.
-  (def text-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64) (b i64))
+  (def text-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64) (b i64))
     -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (d/insert-chars m src a b))
@@ -203,7 +204,7 @@
       (t m)))
 
   ;; The after body insertion mode (13.2.6.4.19).
-  (def after-body-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64)
+  (def after-body-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
                         (b i64)) -> !i64-vec
     (cond
       ((and (fx= k (d/tt chars)) (d/ws-only? s strs src a b)) (d/set-use m (d/md in-body)))
@@ -216,7 +217,7 @@
       (t (d/set-redo (d/set-reg m mode (d/md in-body))))))
 
   ;; The in frameset insertion mode (13.2.6.4.20).
-  (def in-frameset-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64)
+  (def in-frameset-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
                          (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (d/insert-ws-runs m s strs src a b))
@@ -224,8 +225,8 @@
       ((fx= k (d/tt start))
        (tg/tag-case t0
          ((html) (d/set-use m (d/md in-body)))
-         ((frameset) (bd/ins m s strs t0 attrs))
-         ((frame) (d/pop-open (bd/ins m s strs t0 attrs)))
+         ((frameset) (bd/ins m s strs t0))
+         ((frame) (d/pop-open (bd/ins m s strs t0)))
          ((noframes) (d/set-use m (d/md in-head)))
          (else m)))
       ((and (fx= k (d/tt end)) (fx= t0 (tg/tag frameset)))
@@ -237,7 +238,7 @@
       (t m)))
 
   ;; The after frameset insertion mode (13.2.6.4.21).
-  (def after-frameset-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64)
+  (def after-frameset-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64)
                             (a i64) (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (d/insert-ws-runs m s strs src a b))
@@ -249,7 +250,7 @@
       (t m)))
 
   ;; The after after body insertion mode (13.2.6.4.22).
-  (def after-after-body-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64)
+  (def after-after-body-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64)
                               (a i64) (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt comment)) (let ((doc (d/reg m doc))) (d/insert-comment m src a b doc)))
@@ -260,7 +261,7 @@
       (t (d/set-redo (d/set-reg m mode (d/md in-body))))))
 
   ;; The after after frameset insertion mode (13.2.6.4.23).
-  (def after-after-frameset-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64)
+  (def after-after-frameset-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64)
                                   (a i64) (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt comment)) (let ((doc (d/reg m doc))) (d/insert-comment m src a b doc)))
@@ -284,7 +285,7 @@
           (d/set-redo (d/reset-mode (tms-pop (d/afl-clear-to-marker m2))))))))
 
   ;; The in template insertion mode (13.2.6.4.18).
-  (def in-template-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64)
+  (def in-template-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
                          (b i64)) -> !i64-vec
     (cond
       ((or (fx= k (d/tt chars)) (fx= k (d/tt nul)) (fx= k (d/tt comment)) (fx= k (d/tt doctype)))
@@ -327,16 +328,16 @@
 
   ;; Start tags in foreign content: breakout tags (and font with color, face or size) leave foreign content; others
   ;; become foreign elements in the adjusted current node's namespace.
-  (def- foreign-start ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (attrs (list i64)) (self i64) (ns i64)) -> !i64-vec
-    (if (or (fx= (fxand (tg/html-tag-props t0) (tg/pbit breakout)) (tg/pbit breakout))
+  (def- foreign-start ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (self i64) (ns i64)) -> !i64-vec
+    (if (or (fx= (fxand (tg/html-tag-props-i64 t0) (tg/pbit breakout)) (tg/pbit breakout))
             (and (fx= t0 (tg/tag font))
-                 (or (d/tattr-value s strs attrs "color") (d/tattr-value s strs attrs "face") (d/tattr-value s strs attrs "size"))))
+                 (or (d/tattr-value m s strs "color") (d/tattr-value m s strs "face") (d/tattr-value m s strs "size"))))
       (breakout m)
-      (let (((m1 !i64-vec) (d/insert-element m s strs t0 ns attrs (d/acount attrs))))
+      (let (((m1 !i64-vec) (d/insert-element m s strs t0 ns t)))
         (if (fx= self 1) (d/pop-open m1) m1))))
 
   ;; The rules for parsing tokens in foreign content (13.2.6.5); ns is the adjusted current node's namespace.
-  (def foreign-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64)
+  (def foreign-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
                      (b i64) (ns i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars))
@@ -344,7 +345,7 @@
          (if (d/ws-only? s strs src a b) m1 (d/set-reg m1 fsok 0))))
       ((fx= k (d/tt nul)) (d/insert-chars m src a b))
       ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
-      ((fx= k (d/tt start)) (foreign-start m s strs t0 attrs src ns))
+      ((fx= k (d/tt start)) (foreign-start m s strs t0 src ns))
       ((fx= k (d/tt end))
        (if (or (fx= t0 (tg/tag br)) (fx= t0 (tg/tag p))) (breakout m)
          (let ((top (fx- (d/reg m sp) 1))) (foreign-end m t0 top))))
