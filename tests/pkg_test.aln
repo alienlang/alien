@@ -589,6 +589,18 @@
                 (cons t (list (cons 4 2) (cons 1 1)))
                 (jsonl/fold-lines "1\n\n  \n2\n" nil fold-record))
   (assert-equal "fold-lines reports parse-lines errors" (jsonl/parse-lines "1\n[x]\n") (jsonl/fold-lines "1\n[x]\n" nil fold-record))
+  (assert-equal "filter-encode-lines empty input" (cons t "") (jsonl/filter-encode-lines "" (lambda (_v _ln) t)))
+  (assert-equal "filter-encode-lines streams kept records across blank lines and shape changes"
+                (cons t "{\"b\":1,\"c\":2}\n{\"a\":3,\"b\":4}\n[1,2]\n")
+                (jsonl/filter-encode-lines "{\"b\":1,\"c\":2}\n\n  \n{\"x\":9}\n{\"a\":3,\"b\":4}\n[1,2]\n"
+                  (lambda (v ln) (not (fx= ln 4)))))
+  (assert-equal "filter-encode-lines reports parse-lines errors" (jsonl/parse-lines "1\n[x]\n")
+                (jsonl/filter-encode-lines "1\n[x]\n" (lambda (_v _ln) t)))
+  (let* ((sh (json/stringify-shape (put (put (map) "b" 1) "a" 2)))
+         (sb (json/stringify-line-into (put (put (map) "a" 4) "b" 3) sh
+               (json/stringify-line-into (put (put (map) "b" 1) "a" 2) sh (strbuf-new 64)))))
+    (assert-equal "stringify-line-into emits sorted compact JSON lines"
+                  "{\"a\":2,\"b\":1}\n{\"a\":4,\"b\":3}\n" (strbuf-to-str sb)))
   (assert-equal "stringify-lines writes one line per value" "1\n\"a\"\n{\"k\":[]}\n"
                 (json/stringify-lines (list (parsed "1") (parsed "\"a\"") (parsed "{\"k\":[]}"))))
   (assert-equal "stringify-lines of nothing is empty" "" (json/stringify-lines nil))

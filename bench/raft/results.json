@@ -1,0 +1,88 @@
+{
+  "arms": [
+    {
+      "arm": "alien",
+      "cpu_us_median": 567038,
+      "entries_per_sec": 536009,
+      "kernel_ns_best": 185816900,
+      "kernel_ns_median": 186563831,
+      "max_rss_kib_median": 100832,
+      "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
+      "runs": 5,
+      "version": "-O2",
+      "wall_ns_median": 572401384
+    },
+    {
+      "arm": "c",
+      "cpu_us_median": 261727,
+      "entries_per_sec": 1139135,
+      "kernel_ns_best": 87478102,
+      "kernel_ns_median": 87785896,
+      "max_rss_kib_median": 12464,
+      "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
+      "runs": 5,
+      "version": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+      "wall_ns_median": 264260919
+    },
+    {
+      "arm": "rust",
+      "cpu_us_median": 323229,
+      "entries_per_sec": 961995,
+      "kernel_ns_best": 103642810,
+      "kernel_ns_median": 103950593,
+      "max_rss_kib_median": 24156,
+      "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
+      "runs": 5,
+      "version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "wall_ns_median": 325903134
+    },
+    {
+      "arm": "go",
+      "cpu_us_median": 251445,
+      "entries_per_sec": 1211820,
+      "kernel_ns_best": 82263380,
+      "kernel_ns_median": 82520490,
+      "max_rss_kib_median": 45864,
+      "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
+      "runs": 5,
+      "version": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+      "wall_ns_median": 254234019
+    },
+    {
+      "arm": "node",
+      "cpu_us_median": 1741465,
+      "entries_per_sec": 190400,
+      "kernel_ns_best": 511623965,
+      "kernel_ns_median": 525209077,
+      "max_rss_kib_median": 300512,
+      "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
+      "runs": 5,
+      "version": "v24.19.0",
+      "wall_ns_median": 1755255120
+    },
+    {
+      "arm": "python",
+      "cpu_us_median": 1924640,
+      "entries_per_sec": 52018,
+      "kernel_ns_best": 1881040031,
+      "kernel_ns_median": 1922395349,
+      "max_rss_kib_median": 66552,
+      "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
+      "runs": 5,
+      "version": "Python 3.9.25",
+      "wall_ns_median": 1938776005
+    }
+  ],
+  "cpu": "AMD EPYC-Genoa Processor",
+  "cpu_pin": "72",
+  "entries": 100000,
+  "output_sha256": "e22dbfd7a616f341188b42e6ac2d58701a9936110ba2a9bddf4cca12a3f82e54",
+  "reps": 3,
+  "rounds": 5,
+  "schema": 1,
+  "skips": [],
+  "timing_method": "wait4 + in-process best kernel",
+  "uptime_end": "23:30:50 up 2 days, 12:23,  0 users,  load average: 18.43, 20.35, 20.78",
+  "uptime_start": "23:30:21 up 2 days, 12:23,  0 users,  load average: 18.40, 20.55, 20.86",
+  "workload": "3-node-raft-commit-100k"
+}

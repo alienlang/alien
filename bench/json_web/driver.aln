@@ -33,14 +33,13 @@
         (lat (if (mapp rec) (get rec "latency_ms") nil)))
     (or (equal level "warn") (equal level "error") (fx>= status 500) (and (f64p lat) (not (f64< lat 950.0))))))
 
-;; Keeps one decoded record on the newest-first list when the filter accepts it.
-(def- keep-step ((acc (list any)) (rec any) (line i64)) -> (list any)
-  (if (keep-log-p rec) (cons rec acc) acc))
+;; Keeps one decoded record when the filter accepts it.
+(def- keep-pred ((rec any) (_line i64)) -> bool (keep-log-p rec))
 
-;; jsonl streaming fold over every line with the filter, then one JSONL encode of the kept records.
+;; jsonl streaming filter-encode over every line directly into one shared output builder.
 (def- jsonl-filter ((input str)) -> str
-  (let ((r (jsonl/fold-lines input nil keep-step)))
-    (if (car r) (jsonl/encode-lines (reverse (cdr r))) (error "jsonl parse failed"))))
+  (let ((r (jsonl/filter-encode-lines input keep-pred)))
+    (if (car r) (cdr r) (error "jsonl parse failed"))))
 
 ;; Sums a params array of fixnums.
 (def- sum-params ((p (vec any)) (i i64) (acc i64)) -> i64
