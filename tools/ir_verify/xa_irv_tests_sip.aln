@@ -2299,7 +2299,7 @@
                                          (str-x 16 28 224) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
                 (list "xfn_jws" 0 32 t ltm-sink)))
         "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"))
-      (xav-a64-neg-r536-cases ltm-sink))))
+      (append (xav-a64-neg-r536-cases ltm-sink) (xav-a64-neg-r672-sip-cases)))))
 
 ;; Negative AArch64 fixtures (R536): pin `393` join disagreement, `.Ltm` x0/x1 rewrites, Err1/Ok/Err2 order, and `390`.
 (def xav-a64-neg-r536-cases ((ltm-sink list)) -> list
@@ -2430,6 +2430,18 @@
               (list "xfn_jws" 0 32 t ltm-sink)))
       "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)")))
 
+;; R672 negative SIP fixtures: high TC slot `TCB+768` (`k=32`) exact pass-through.
+(def- xav-a64-neg-r672-sip-cases () -> list
+  (list
+    (list "a64-neg-r672-hi-tc-slot-exact" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_r672tcnc" 0 32 t '((lbl "xfn_r672tcnc") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                            (adr-lbl-add 1 "xstr_7" 2) (str-x 1 28 768) (bl "xfn_r672tcng")
+                                            (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_r672tcng" 0 32 t '((lbl "xfn_r672tcng") (ldr-x 2 28 768) (movz 5 7 0) (stur-x 5 2 3)
+                                            (movz 0 7 0) (ret)))))
+      "xfn_r672tcnc@5: forbidden static code/data label address passed in tc to xfn_r672tcng")))
+
 ;; Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, and `-O2` `.Ltm` MV epilogue.
 (def xav-a64-r191h-pos-cases () -> list
   (list
@@ -2525,4 +2537,12 @@
                                           (lbl ".Lok") (movz 0 12096 0) (movk 0 341 1) (mov-rr 1 19)
                                           (lbl ".Ltm") (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0)
                                           (str-x 16 28 224) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-              (list "xfn_r581qs" 0 32 t '((lbl "xfn_r581qs") (movz 5 7 0) (stur-x 5 0 3) (movz 0 7 0) (ret))))))))
+              (list "xfn_r581qs" 0 32 t '((lbl "xfn_r581qs") (movz 5 7 0) (stur-x 5 0 3) (movz 0 7 0) (ret))))))
+    ;; R672 positive: callee reading high TC slot `TCB+768` (`k=32`, `hi-n=1`) does NOT false-positive on caller's `TCB+512`.
+    (list "a64-pos-r672-hi-tc-slot-exact" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_r672tcpc" 0 32 t '((lbl "xfn_r672tcpc") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                            (adr-lbl-add 1 "xstr_7" 2) (str-x 1 28 512) (movz 2 7 0) (str-x 2 28 768)
+                                            (bl "xfn_r672tcpg") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_r672tcpg" 0 32 t '((lbl "xfn_r672tcpg") (ldr-x 2 28 768) (movz 5 7 0) (stur-x 5 2 3)
+                                            (movz 0 7 0) (ret))))))))
