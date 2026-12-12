@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 109 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 111 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2196,11 +2196,51 @@ def xa_be_x64_leaf_chk_loop_td(params, pos, gi, win64_p, use_bias, acc):
             else:
                 return xa_be_x64_leaf_chk_loop_td(tail(params), al_wrap((pos + 1)), al_wrap((gi + 1)), win64_p, use_bias, acc)
 
+# Count total non-f64 (GPR) parameters in `params`.
+# local
+def xa_be_x64_leaf_cnt_gpr(params, n):
+    if (params is None):
+        return n
+    else:
+        return xa_be_x64_leaf_cnt_gpr(tail(params), (n if al_equal(xa_be_x64_param_fty(head(params)), "f64") else al_wrap((n + 1))))
+
+# Fast SysV path for 2..5 GPR params with >=2 `i64`/`int` args: accumulate `(arg + 2^60)` via OR into `rax`
+# (using unused volatile `r9`) and perform ONE `shr rax, 61; or r11, rax` instead of N serial shifts.
+# local
+def xa_be_x64_leaf_chk_i64_or_loop(params, gi, seen_i64, acc):
+    if (params is None):
+        if al_truthy(seen_i64):
+            return cons([25, 11, 0], cons([35, 0, 61], acc))
+        else:
+            return acc
+    else:
+        fty = xa_be_x64_param_fty(head(params))
+        if al_equal(fty, "f64"):
+            return xa_be_x64_leaf_chk_i64_or_loop(tail(params), gi, seen_i64, acc)
+        else:
+            reg = nth(gi, [7, 6, 2, 1, 8, 9])
+            if (al_equal(fty, "i64") or al_equal(fty, "int")):
+                a1 = (
+                    cons([25, 0, 9], cons([148, 9, reg, 10, 0, 0], acc))
+                    if al_truthy(seen_i64)
+                    else cons([148, 0, reg, 10, 0, 0], acc)
+                )
+                return xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), True, a1)
+            elif (al_equal(fty, "u64") or al_equal(fty, "c-ptr")):
+                a1 = cons([25, 11, 9], cons([35, 9, 60], cons([1, 9, reg], acc)))
+                return xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), seen_i64, a1)
+            else:
+                return xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), seen_i64, acc)
+
 # Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
 def xa_be_x64_leaf_chk_args_td(params, win64_p, acc):
-    use_bias = al_bool((xa_be_x64_leaf_cnt_i64(params, 0) >= 2))
+    ni64 = xa_be_x64_leaf_cnt_i64(params, 0)
+    use_bias = al_bool((ni64 >= 2))
     a0 = (cons([4, 10, 1152921504606846976], acc) if al_truthy(use_bias) else acc)
-    return xa_be_x64_leaf_chk_loop_td(params, 0, 0, win64_p, use_bias, a0)
+    if (al_truthy(use_bias) and (not al_truthy(win64_p)) and (xa_be_x64_leaf_cnt_gpr(params, 0) <= 5)):
+        return xa_be_x64_leaf_chk_i64_or_loop(params, 0, None, a0)
+    else:
+        return xa_be_x64_leaf_chk_loop_td(params, 0, 0, win64_p, use_bias, a0)
 
 # Pack Win64 positional arguments (`pos -> gi` for GPRs, `pos -> fi` for XMMs; always `gi <= pos` and `fi <= pos` so
 # ascending order is cycle-free) and tag integer/bool scalars in place for both SysV and Win64 leaf entries.

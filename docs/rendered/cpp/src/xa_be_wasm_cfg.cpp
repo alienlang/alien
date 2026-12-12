@@ -4510,7 +4510,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Fail closed at compile time if `nslots` startup shadow slots exceed usable Wasm32 shadow-stack capacity.
 [[nodiscard]] AlVal xa_be_wasm_q_check_cap(auto nslots, auto mc) {
   const auto need = al_fx_mul(int64_t{8}, al_fx_add(nslots, int64_t{2}));
-  const auto avail = al_fx_sub(al_fx_sub(xa_be_wasm_shadow_hi(mc), xa_be_wasm_shadow_soft()), int64_t{16384});
+  const auto avail = al_fx_sub(al_fx_sub(xa_be_wasm_shadow_hi(mc), xa_be_wasm_shadow_soft_mc(mc)), int64_t{16384});
   if (need > avail) {
     throw std::runtime_error(al_str(al_cat("unsupported on wasm32: quoted literal requires ", al_str(nslots), " startup shadow slots (exceeds shadow stack capacity)")));
   } else {

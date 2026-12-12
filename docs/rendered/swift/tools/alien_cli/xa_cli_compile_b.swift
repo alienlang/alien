@@ -95,6 +95,7 @@ private func xacMcHashedOptKeys() -> XacStrlist {
         "check-contracts",
         "lib",
         "lib-prefix",
+        "freestanding",
         "minos",
         "sdk-version",
         "android-api",

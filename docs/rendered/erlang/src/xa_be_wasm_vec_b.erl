@@ -554,8 +554,8 @@ xa_be_wasm_slot_fidx_map(Pfx, K, Lim, Mc, M) ->
 % local
 xa_be_wasm_pro_nat_body(Ng, Mc) ->
     Lim = case al_truthy(Ng) of
-        true -> xa_be_wasm_shadow_lo();
-        false -> xa_be_wasm_shadow_soft()
+        true -> xa_be_wasm_shadow_lo_mc(Mc);
+        false -> xa_be_wasm_shadow_soft_mc(Mc)
     end,
     Err = case (al_truthy(Ng) orelse al_null(xa_be_wasm_fn_info("rt_sb_stack_err", Mc))) of
         true -> "rt_wasm_stack_trap";
@@ -582,8 +582,8 @@ xa_be_wasm_pro_nat_body(Ng, Mc) ->
 % local
 xa_be_wasm_pro_ssp384_body(Ng, Mc) ->
     Lim = case al_truthy(Ng) of
-        true -> xa_be_wasm_shadow_lo();
-        false -> xa_be_wasm_shadow_soft()
+        true -> xa_be_wasm_shadow_lo_mc(Mc);
+        false -> xa_be_wasm_shadow_soft_mc(Mc)
     end,
     Err = case (al_truthy(Ng) orelse al_null(xa_be_wasm_fn_info("rt_sb_stack_err", Mc))) of
         true -> "rt_wasm_stack_trap";
@@ -5522,13 +5522,13 @@ xa_be_wasm_v_shadow_fns_mc(Fns, MaxSlots, AvailBytes, Mc) ->
 xa_be_wasm_v_shadow_fns(Fns, MaxSlots) ->
     xa_be_wasm_v_shadow_fns_mc(Fns, MaxSlots, 0, nil).
 
-%% Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190).
+%% Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190; MCU 1,534).
 xa_be_wasm_v_max_slots(Mc) ->
-    al_wrap(((al_wrap((xa_be_wasm_shadow_hi(Mc) - xa_be_wasm_shadow_soft())) bsr 4) - 2)).
+    al_wrap(((al_wrap((xa_be_wasm_shadow_hi(Mc) - xa_be_wasm_shadow_soft_mc(Mc))) bsr 4) - 2)).
 
 %% Compute the usable shadow-stack byte cap (leaving 16 KiB headroom above `shadow-soft`, matching `xa-be-wasm-q-check-cap`).
 xa_be_wasm_v_avail_bytes(Mc) ->
-    al_wrap((al_wrap((xa_be_wasm_shadow_hi(Mc) - xa_be_wasm_shadow_soft())) - 16384)).
+    al_wrap((al_wrap((xa_be_wasm_shadow_hi(Mc) - xa_be_wasm_shadow_soft_mc(Mc))) - 16384)).
 
 %% Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames (roots + staging +
 %% alloca + native reserve) against the target's actual shadow stack and independently verifies emitted `.wasm` binary

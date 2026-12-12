@@ -2462,7 +2462,7 @@ def xa_air_opt_l_o2_post(fn):
     if (not al_truthy(xa_air_opt_loop_enabled_p(fn))):
         return fn
     else:
-        return xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(xa_air_opt_l_shl_factor_fn(xa_air_opt_l_norm_idx_fn(fn))))
+        return xa_air_opt_l_demanded_mask_fn(xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(xa_air_opt_l_shl_factor_fn(xa_air_opt_l_norm_idx_fn(fn)))))
 
 # Extracts a single verified scalar/container fact ("fix" or (kind K)) from a `ret` operand, else nil.
 # local

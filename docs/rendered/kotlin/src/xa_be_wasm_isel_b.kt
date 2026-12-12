@@ -374,7 +374,7 @@ fun xaBeWasmPro(fx: Any?, mc: Any?, acc: Any?): Any? {
             }
             else -> {
                 val ta = fx["ta"]
-                val lim = if (ng != null) xaBeWasmShadowLo() else xaBeWasmShadowSoft()
+                val lim = if (ng != null) xaBeWasmShadowLoMc(mc) else xaBeWasmShadowSoftMc(mc)
                 val err = xaBeWasmFidx(if (ng != null) "rt_wasm_stack_trap" else "rt_sb_stack_err", mc)
                 val a0 = xaBeWasmAsm(
                     acc,

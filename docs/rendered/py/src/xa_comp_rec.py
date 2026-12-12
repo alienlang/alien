@@ -4357,7 +4357,7 @@ def xa_air_ptw_post_fns_data(fns, mod_data):
     fns1b = xa_air_opt_l_inline_ro_loop_fns(fns1)
     fns2 = xa_air_ipa_svnm_promote_x64(fns1b)
     ro_fns = xa_air_pwf_ro_fns(fns2, {})
-    return xa_air_ptw_post_fns_ro(fns2, ro_fns, None)
+    return xa_air_opt_l_inline_straight_mod(xa_air_ptw_post_fns_ro(fns2, ro_fns, None))
 
 def xa_air_ptw_post_fns_ro(fns, ro_fns, acc):
     if (fns is None):

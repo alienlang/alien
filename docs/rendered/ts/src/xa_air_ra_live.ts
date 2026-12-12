@@ -4377,7 +4377,7 @@ export function xaAirRaLxRelocFixed(fi: bigint, rs: unknown, s: bigint, cx: unkn
     return null;
   } else {
     const v = tail(tail(ent));
-    if (((al_vec_ref(v, 2n) < 0n) ||
+    if (((al_vec_ref(v, 2n) <= 0n) ||
       (!(al_vec_ref(v, 6n) === null)) ||
       (!(xaAirRaIvEin(v) === null)) ||
       (!(xaAirRaIvEout(v) === null)) ||

@@ -2177,7 +2177,8 @@ pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String)
     let r_tc = xac_push_opt_flag(r_base, "--strict-types", opts.get("strict-types"));
     let r0 = append(vec![obj_path, "--out-obj", xac_target_name(opts), "--target", "--"], r_tc);
     let r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
-    let r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"));
+    let r1f = xac_push_opt_flag(r1, "--freestanding", opts.get("freestanding"));
+    let r2 = xac_push_opt_kv(r1f, "--lib-prefix", opts.get("lib-prefix"));
     let r2a = xac_push_opt_kv(r2, "--gc-size", opts.get("gc-size"));
     let r2b = xac_push_opt_kv(r2a, "--emit-header", opts.get("emit-header"));
     let r2c = xac_push_opt_kv(r2b, "--emit-modulemap", opts.get("emit-modulemap"));
@@ -2217,7 +2218,8 @@ pub fn xac_stock_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: Str
         ]
     );
     let r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
-    let r2 = xac_push_opt_kv(r1, "--lib-prefix", opts.get("lib-prefix"));
+    let r1f = xac_push_opt_flag(r1, "--freestanding", opts.get("freestanding"));
+    let r2 = xac_push_opt_kv(r1f, "--lib-prefix", opts.get("lib-prefix"));
     let r3a = xac_push_opt_kv(r2, "--emit-header", opts.get("emit-header"));
     let r3 = xac_push_opt_kv(r3a, "--emit-modulemap", opts.get("emit-modulemap"));
     let r4 = xac_push_opt_kv(r3, "--minos", opts.get("minos"));

@@ -3524,7 +3524,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     i64(xa_be_wasm_host_rec_size()),
     op(int64_t{125}),
     ltee(ta),
-    i64(xa_be_wasm_shadow_soft()),
+    i64(xa_be_wasm_shadow_soft_mc(mc)),
     op(int64_t{83}),
     trap_if("rt_sb_stack_err", mc),
     lget(ta),

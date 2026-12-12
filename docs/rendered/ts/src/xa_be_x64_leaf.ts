@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 221 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1254,8 +1254,8 @@ export function xaBeX64LeafIndex(funcs: unknown, irs: unknown, m: unknown): unkn
   }
 }
 
-/** Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline. */
-export function xaBeX64LeafTrampTry(d: unknown, flbl: unknown, idx: unknown, td: unknown): unknown {
+/** Build the verified register-only leaf body clone of export d (target label flbl) from idx for td, or nil. */
+export function xaBeX64LeafCloneTry(d: unknown, flbl: unknown, idx: unknown, td: unknown): unknown {
   const params = xaFfiExpParams(d);
   const retTy = al_str(xaFfiExpRet(d));
   const cSym = xaFfiExpCSym(d);
@@ -1271,18 +1271,37 @@ export function xaBeX64LeafTrampTry(d: unknown, flbl: unknown, idx: unknown, td:
       )
       : null
   );
-  const clone = ((!al_truthy(nameOk)) ? null : ((al_truthy(hasF64) || al_truthy(win64P)) ? (() => {
+  if ((!al_truthy(nameOk))) {
+    return null;
+  } else if ((al_truthy(hasF64) || al_truthy(win64P))) {
     const lfn = (al_truthy(hasF64) ? xaBeLeafUnboxAir(head(hit), params, retTy) : (al_truthy(xaBeX64LeafAirOkP(head(hit), params, retTy)) ? head(hit) : null));
     if ((lfn === null)) {
       return null;
     } else {
       return xaBeX64LeafCompileClone(lfn, flbl, cSym, params, retTy, win64P, td);
     }
-  })() : (al_truthy(xaBeX64LeafAirOkP(head(hit), params, retTy)) ? xaBeX64LeafCloneIrOpts(tail(hit), flbl, (".Lleaf_" + cSym), (".Llf_" + (cSym + "_")), xaBeX64LeafFixRegs(params, 0n, null), retTy, null) : null)));
+  } else if (al_truthy(xaBeX64LeafAirOkP(head(hit), params, retTy))) {
+    return xaBeX64LeafCloneIrOpts(tail(hit), flbl, (".Lleaf_" + cSym), (".Llf_" + (cSym + "_")), xaBeX64LeafFixRegs(params, 0n, null), retTy, null);
+  } else {
+    return null;
+  }
+}
+
+/** Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline. */
+export function xaBeX64LeafTrampTry(d: unknown, flbl: unknown, idx: unknown, td: unknown): unknown {
+  const clone = xaBeX64LeafCloneTry(d, flbl, idx, td);
   if ((clone === null)) {
     return null;
   } else {
-    return xaBeX64LeafEmitTrampTd(cSym, flbl, params, retTy, xaFfiExpOnError(d), clone, td);
+    return xaBeX64LeafEmitTrampTd(
+      xaFfiExpCSym(d),
+      flbl,
+      xaFfiExpParams(d),
+      al_str(xaFfiExpRet(d)),
+      xaFfiExpOnError(d),
+      clone,
+      td
+    );
   }
 }
 

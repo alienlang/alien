@@ -476,7 +476,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_wasm_eb_zb_loop(auto nms, auto base_fmap, auto ovrmap, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_has_str_p(auto xs, auto s);
 [[nodiscard]] AlVal xa_be_wasm_find_fn(auto nm, auto fns);
-[[nodiscard]] AlVal xa_be_wasm_build_rt_general(auto td, auto cmod, auto roots, auto own_base, auto bclo_refs0, auto bclo_tbl, auto caps0, auto ffi_fix_p);
+[[nodiscard]] AlVal xa_be_wasm_build_rt_general(auto td, auto cmod, auto roots, auto own_base, auto bclo_refs0, auto bclo_tbl, auto caps0, auto ffi_fix_p, auto mcu_p);
 [[nodiscard]] AlVal xa_be_wasm_insts_has_ps_p(auto insts, auto i, auto n);
 [[nodiscard]] AlVal xa_be_wasm_blk_tag0_var(auto insts, auto i, auto n, auto cond_nm, auto bm, auto am, auto em);
 [[nodiscard]] AlVal xa_be_wasm_insts_has_f64_p(auto insts, auto i, auto n);
@@ -2174,167 +2174,177 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil
-/// and skips unused nursery mmap when `uses-heap` is nil.
+/// Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil,
+/// skips unused nursery mmap when `uses-heap` is nil, and skips high-TC (>4 KiB) FFI slots in 1-page MCU mode.
 // local
-[[nodiscard]] AlVal xa_be_wasm_diet_init_tc_routine(auto uses_syms, auto uses_heap) {
-  return al_list(
-    al_sym("routine"),
-    "rt_init_main_tc",
-    sexp(
-      sexp(al_sym("argc"), al_sym("i64")),
-      sexp(al_sym("argv"), al_sym("i64")),
-      sexp(al_sym("nursery_bytes"), al_sym("i64"))
-    ),
-    al_sym("->"),
-    nullptr,
-    sexp(al_sym("attrs"), al_sym("noguard")),
-    [&]() -> AlVal {
-      if (al_truthy(uses_heap)) {
-        return sexp(
-          al_sym("let"),
-          sexp(
-            sexp(
-              al_sym("nur"),
-              al_sym("i64"),
-              sexp(al_sym("call"), "rt_pal_mmap_anon_raw", al_sym("nursery_bytes"))
-            )
-          ),
-          sexp(
-            al_sym("if"),
-            sexp(
-              al_sym("or"),
-              sexp(al_sym("<="), al_sym("nur"), int64_t{0}),
-              sexp(al_sym("u>"), al_sym("nur"), int64_t{-4096})
-            ),
-            sexp(al_sym("call-void"), "rt_pal_exit", int64_t{1})
-          ),
-          sexp(
-            al_sym("store"),
-            al_sym("i64"),
-            sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_semi_size")),
-            int64_t{0},
-            al_sym("nursery_bytes")
-          ),
-          sexp(
+[[nodiscard]] AlVal xa_be_wasm_diet_init_tc_routine(auto uses_syms, auto uses_heap, auto mcu_p) {
+  return xa_append_fast(
+    al_list(
+      al_sym("routine"),
+      "rt_init_main_tc",
+      sexp(
+        sexp(al_sym("argc"), al_sym("i64")),
+        sexp(al_sym("argv"), al_sym("i64")),
+        sexp(al_sym("nursery_bytes"), al_sym("i64"))
+      ),
+      al_sym("->"),
+      nullptr,
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      [&]() -> AlVal {
+        if (al_truthy(uses_heap)) {
+          return sexp(
             al_sym("let"),
             sexp(
               sexp(
-                al_sym("end"),
+                al_sym("nur"),
                 al_sym("i64"),
-                sexp(al_sym("+"), al_sym("nur"), al_sym("nursery_bytes"))
-              )
-            ),
-            sexp(al_sym("tc-store"), al_sym("nursery-start"), al_sym("nur")),
-            sexp(al_sym("tc-store"), al_sym("nursery-end"), al_sym("end")),
-            sexp(al_sym("tc-store"), al_sym("nursery-size"), al_sym("nursery_bytes")),
-            sexp(al_sym("tc-store"), al_sym("semi-size"), al_sym("nursery_bytes")),
-            sexp(al_sym("tc-store"), al_sym("ffi-saved-hp"), al_sym("nur")),
-            sexp(al_sym("tc-store"), al_sym("ffi-saved-hl"), al_sym("end")),
-            sexp(al_sym("hp-set"), al_sym("nur")),
-            sexp(al_sym("hl-set"), al_sym("end"))
-          )
-        );
-      } else {
-        return sexp(
-          al_sym("store"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_semi_size")),
-          int64_t{0},
-          al_sym("nursery_bytes")
-        );
-      }
-    }(),
-    sexp(
-      al_sym("store"),
-      al_sym("i64"),
-      sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_hash_seed")),
-      int64_t{0},
-      int64_t{-7046029254386353131LL}
-    ),
-    sexp(
-      al_sym("store"),
-      al_sym("i64"),
-      sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_val_empty_str")),
-      int64_t{0},
-      sexp(al_sym("+"), sexp(al_sym("sym-addr"), "rt_str_empty"), int64_t{2})
-    ),
-    [&]() -> AlVal {
-      if (al_truthy(uses_syms)) {
-        return sexp(
-          al_sym("progn"),
-          sexp(
-            al_sym("let"),
-            sexp(
-              sexp(
-                al_sym("tab"),
-                al_sym("i64"),
-                sexp(al_sym("call"), "rt_pal_mmap_anon_raw", int64_t{135168})
+                sexp(al_sym("call"), "rt_pal_mmap_anon_raw", al_sym("nursery_bytes"))
               )
             ),
             sexp(
               al_sym("if"),
               sexp(
                 al_sym("or"),
-                sexp(al_sym("<="), al_sym("tab"), int64_t{0}),
-                sexp(al_sym("u>"), al_sym("tab"), int64_t{-4096})
+                sexp(al_sym("<="), al_sym("nur"), int64_t{0}),
+                sexp(al_sym("u>"), al_sym("nur"), int64_t{-4096})
               ),
               sexp(al_sym("call-void"), "rt_pal_exit", int64_t{1})
             ),
             sexp(
               al_sym("store"),
               al_sym("i64"),
-              sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_sym_buckets")),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_semi_size")),
               int64_t{0},
-              al_sym("tab")
-            )
-          ),
-          sexp(
-            al_sym("let"),
+              al_sym("nursery_bytes")
+            ),
             sexp(
+              al_sym("let"),
               sexp(
-                al_sym("tv"),
-                al_sym("val"),
                 sexp(
-                  al_sym("call"),
-                  "rt_intern_buf_ptr",
-                  sexp(al_sym("+"), sexp(al_sym("sym-addr"), "rt_wasm_static_str_t"), int64_t{16}),
-                  int64_t{1}
+                  al_sym("end"),
+                  al_sym("i64"),
+                  sexp(al_sym("+"), al_sym("nur"), al_sym("nursery_bytes"))
                 )
+              ),
+              sexp(al_sym("tc-store"), al_sym("nursery-start"), al_sym("nur")),
+              sexp(al_sym("tc-store"), al_sym("nursery-end"), al_sym("end")),
+              sexp(al_sym("tc-store"), al_sym("nursery-size"), al_sym("nursery_bytes")),
+              sexp(al_sym("tc-store"), al_sym("semi-size"), al_sym("nursery_bytes")),
+              sexp(al_sym("tc-store"), al_sym("ffi-saved-hp"), al_sym("nur")),
+              sexp(al_sym("tc-store"), al_sym("ffi-saved-hl"), al_sym("end")),
+              sexp(al_sym("hp-set"), al_sym("nur")),
+              sexp(al_sym("hl-set"), al_sym("end"))
+            )
+          );
+        } else {
+          return sexp(
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_semi_size")),
+            int64_t{0},
+            al_sym("nursery_bytes")
+          );
+        }
+      }(),
+      sexp(
+        al_sym("store"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_hash_seed")),
+        int64_t{0},
+        int64_t{-7046029254386353131LL}
+      ),
+      sexp(
+        al_sym("store"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_val_empty_str")),
+        int64_t{0},
+        sexp(al_sym("+"), sexp(al_sym("sym-addr"), "rt_str_empty"), int64_t{2})
+      ),
+      [&]() -> AlVal {
+        if (al_truthy(uses_syms)) {
+          return sexp(
+            al_sym("progn"),
+            sexp(
+              al_sym("let"),
+              sexp(
+                sexp(
+                  al_sym("tab"),
+                  al_sym("i64"),
+                  sexp(al_sym("call"), "rt_pal_mmap_anon_raw", int64_t{135168})
+                )
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(
+                  al_sym("or"),
+                  sexp(al_sym("<="), al_sym("tab"), int64_t{0}),
+                  sexp(al_sym("u>"), al_sym("tab"), int64_t{-4096})
+                ),
+                sexp(al_sym("call-void"), "rt_pal_exit", int64_t{1})
+              ),
+              sexp(
+                al_sym("store"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_sym_buckets")),
+                int64_t{0},
+                al_sym("tab")
               )
             ),
             sexp(
+              al_sym("let"),
+              sexp(
+                sexp(
+                  al_sym("tv"),
+                  al_sym("val"),
+                  sexp(
+                    al_sym("call"),
+                    "rt_intern_buf_ptr",
+                    sexp(al_sym("+"), sexp(al_sym("sym-addr"), "rt_wasm_static_str_t"), int64_t{16}),
+                    int64_t{1}
+                  )
+                )
+              ),
+              sexp(
+                al_sym("store"),
+                al_sym("val"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_val_t")),
+                int64_t{0},
+                al_sym("tv")
+              )
+            )
+          );
+        } else {
+          return sexp(
+            al_sym("progn"),
+            sexp(
               al_sym("store"),
-              al_sym("val"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_wasm_static_sym_t")),
+              int64_t{8},
+              sexp(al_sym("+"), sexp(al_sym("sym-addr"), "rt_wasm_static_str_t"), int64_t{2})
+            ),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
               sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_val_t")),
               int64_t{0},
-              al_sym("tv")
+              sexp(al_sym("+"), sexp(al_sym("sym-addr"), "rt_wasm_static_sym_t"), int64_t{3})
             )
-          )
-        );
+          );
+        }
+      }()
+    ),
+    [&]() -> AlVal {
+      if (al_truthy(mcu_p)) {
+        return nullptr;
       } else {
         return sexp(
-          al_sym("progn"),
-          sexp(
-            al_sym("store"),
-            al_sym("i64"),
-            sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_wasm_static_sym_t")),
-            int64_t{8},
-            sexp(al_sym("+"), sexp(al_sym("sym-addr"), "rt_wasm_static_str_t"), int64_t{2})
-          ),
-          sexp(
-            al_sym("store"),
-            al_sym("i64"),
-            sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_val_t")),
-            int64_t{0},
-            sexp(al_sym("+"), sexp(al_sym("sym-addr"), "rt_wasm_static_sym_t"), int64_t{3})
-          )
+          sexp(al_sym("tc-store"), al_sym("ffi-saved-hp"), sexp(al_sym("hp-get"))),
+          sexp(al_sym("tc-store"), al_sym("ffi-saved-hl"), sexp(al_sym("hl-get"))),
+          sexp(al_sym("tc-store"), al_sym("ffi-tramp-prev"), int64_t{1})
         );
       }
-    }(),
-    sexp(al_sym("tc-store"), al_sym("ffi-saved-hp"), sexp(al_sym("hp-get"))),
-    sexp(al_sym("tc-store"), al_sym("ffi-saved-hl"), sexp(al_sym("hl-get"))),
-    sexp(al_sym("tc-store"), al_sym("ffi-tramp-prev"), int64_t{1})
+    }()
   );
 }
 
@@ -11472,7 +11482,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 // local
-[[nodiscard]] AlVal xa_be_wasm_rt_diet_overrides_for(auto caps, auto rt_set, auto compact_p, auto ffi_fix_p) {
+[[nodiscard]] AlVal xa_be_wasm_rt_diet_overrides_for(auto caps, auto rt_set, auto compact_p, auto ffi_fix_p, auto mcu_p) {
   const auto uses_syms = (!(al_is_null(al_get(caps, "uses-syms"))));
   const auto uses_heap = (!(al_is_null(al_get(caps, "uses-heap"))));
   const auto has_big = (!(al_is_null(al_get(caps, "has-big"))));
@@ -11488,7 +11498,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     nullptr,
     sexp(al_sym("attrs"), al_sym("noguard")),
     sexp(al_sym("ret"))
-  ), al_cons(xa_be_wasm_diet_init_tc_routine(uses_syms, uses_heap), xa_append_fast(
+  ), al_cons(xa_be_wasm_diet_init_tc_routine(uses_syms, uses_heap, mcu_p), xa_append_fast(
     xa_be_wasm_diet_gc_hooks(uses_syms, rt_set, compact_p),
     xa_append_fast(
       xa_be_wasm_diet_eq_routines(caps, has_flt, compact_p),
@@ -12390,14 +12400,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
 // local
-[[nodiscard]] AlVal xa_be_wasm_rt_fixpoint(auto rem, auto caps, auto vis, auto st0, auto rt_full_set, auto own_base, auto base_roots, auto td, auto bclo_tbl, auto compact_p, auto eb_fmap, auto ffi_fix_p) {
+[[nodiscard]] AlVal xa_be_wasm_rt_fixpoint(auto rem, auto caps, auto vis, auto st0, auto rt_full_set, auto own_base, auto base_roots, auto td, auto bclo_tbl, auto compact_p, auto eb_fmap, auto ffi_fix_p, auto mcu_p) {
   const auto ovrs0 = xa_append_fast(
     own_base,
     xa_append_fast(
       xa_be_wasm_rt_override_routines(),
       xa_append_fast(
         xa_be_wasm_bulk_rt_overrides(),
-        xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p, ffi_fix_p)
+        xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p, ffi_fix_p, mcu_p)
       )
     )
   );
@@ -12434,7 +12444,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       bclo_tbl,
       compact_p,
       eb_fmap,
-      ffi_fix_p
+      ffi_fix_p,
+      mcu_p
     );
   }
 }
@@ -12667,21 +12678,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
-/// Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
-[[nodiscard]] AlVal xa_be_wasm_build_rt(auto td, auto lmod, auto cmod, auto dm, auto bclo_flbls, auto bclo_refs0, auto exps, auto exts, auto caps0) {
+/// Build and tree-shake the Wasm runtime with optional MCU zero-pointer-FFI shaking (`allow-mcu`).
+[[nodiscard]] AlVal xa_be_wasm_build_rt_mode(auto td, auto lmod, auto cmod, auto dm, auto bclo_flbls, auto bclo_refs0, auto exps, auto exts, auto caps0, auto lib_p, auto allow_mcu) {
   const auto bclo_tbl = xa_air_rt_bclo_table();
   const auto ufns = xa_air_mod_funcs(lmod);
   const auto ffi_fix_p = al_and(al_is_pair(exps), [&]() -> AlVal { return xa_be_wasm_exps_fix_p(exps, ufns); });
   const auto caps_in = al_if(al_truthy(ffi_fix_p), [&]() { return xa_be_wasm_analyze_caps(lmod, dm, nullptr, exts, bclo_flbls); }, [&]() { return caps0; });
-  const auto r0 = xa_be_wasm_root_fns(
-    ufns,
-    dm,
-    xa_append_fast(
-      bclo_flbls,
-      sexp("rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free")
-    )
+  const auto mcu_p = al_and(
+    allow_mcu,
+    [&]() -> AlVal {
+      return xa_be_wasm_mcu_cand_p(td, lib_p, caps_in, exps, exts, bclo_flbls, ufns);
+    }
   );
+  const auto seed_rt = al_if(al_truthy(mcu_p), [&]() { return sexp("rt_init_main_tc"); }, [&]() { return sexp("rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"); });
+  const auto r0 = xa_be_wasm_root_fns(ufns, dm, xa_append_fast(bclo_flbls, seed_rt));
   const auto r1 = al_if(al_is_pair(bclo_flbls), [&]() { return al_cons("rt_err_arity_clo", r0); }, [&]() { return r0; });
   const auto r2 = al_if(al_is_pair(exps), [&]() { return xa_be_wasm_exp_roots(exps, r1); }, [&]() { return r1; });
   const auto r3a = al_if((al_is_pair(exts) || al_truthy(al_get(caps_in, "uses-ffi-cleanup"))), [&]() { return al_cons("rt_ffi_cleanup_unwind", r2); }, [&]() { return r2; });
@@ -12724,7 +12734,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_is_null(bclo_flbls));
   const auto fast_forms = [&]() -> AlVal {
     if (al_truthy(fast_try)) {
-      return al_cons(xa_be_wasm_diet_init_tc_routine(nullptr, nullptr), al_cons(sexp(
+      return al_cons(xa_be_wasm_diet_init_tc_routine(nullptr, nullptr, nullptr), al_cons(sexp(
         al_sym("routine"),
         "rt_restore_heap_regs",
         nullptr,
@@ -12789,7 +12799,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       nullptr
     );
     const auto ofns = xa_air_rt_lower_routines(ofrms, td, al_nth(int64_t{2}, fst));
-    return al_list(nullptr, ofns, AlMap{}, AlMap{}, nullptr, caps_in, bclo_refs0);
+    return al_list(nullptr, ofns, AlMap{}, AlMap{}, nullptr, caps_in, bclo_refs0, nullptr);
   } else {
     return xa_be_wasm_build_rt_general(
       td,
@@ -12799,14 +12809,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       bclo_refs0,
       bclo_tbl,
       caps_in,
-      ffi_fix_p
+      ffi_fix_p,
+      mcu_p
     );
   }
 }
 
 /// General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
 // local
-[[nodiscard]] AlVal xa_be_wasm_build_rt_general(auto td, auto cmod, auto roots, auto own_base, auto bclo_refs0, auto bclo_tbl, auto caps0, auto ffi_fix_p) {
+[[nodiscard]] AlVal xa_be_wasm_build_rt_general(auto td, auto cmod, auto roots, auto own_base, auto bclo_refs0, auto bclo_tbl, auto caps0, auto ffi_fix_p, auto mcu_p) {
   const auto wo = al_nth(int64_t{8}, td);
   const auto compact_p = ((!al_is_null(wo)) && (!(al_is_null(al_get(wo, "compact")))));
   const auto forms = xa_air_rt_full_merged_forms_for(td);
@@ -12854,7 +12865,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     bclo_tbl,
     compact_p,
     eb_fmap,
-    ffi_fix_p
+    ffi_fix_p,
+    mcu_p
   );
   const auto caps = al_nth(int64_t{0}, fp);
   const auto vis = al_nth(int64_t{1}, fp);
@@ -12880,7 +12892,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod));
   const auto rt_dm = xa_air_build_data_map_loop(rt_mod_data, AlMap{});
   const auto rt_lbl_map = xa_air_rt_add_tramp_lbls(al_nth(int64_t{3}, st));
-  return al_list(rfns, own_fns, rt_dm, rt_lbl_map, rt_mod_data, caps, bclo_refs1);
+  return al_list(rfns, own_fns, rt_dm, rt_lbl_map, rt_mod_data, caps, bclo_refs1, mcu_p);
 }
 
 /// Return the first missing runtime dependency name for stub `nm` in `mc`, or nil when all required helpers exist.

@@ -3054,7 +3054,7 @@ export function xaBeWasmQVecFill(revElems: unknown, d: unknown, i: unknown, rest
 /** Fail closed at compile time if `nslots` startup shadow slots exceed usable Wasm32 shadow-stack capacity. */
 export function xaBeWasmQCheckCap(nslots: unknown, mc: unknown): unknown {
   const need = al_wrap((8n * al_wrap((nslots + 2n))));
-  const avail = al_wrap((al_wrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft())) - 16384n));
+  const avail = al_wrap((al_wrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc))) - 16384n));
   if ((need > avail)) {
     throw new Error(("unsupported on wasm32: quoted literal requires " + al_str(nslots) + " startup shadow slots (exceeds shadow stack capacity)"));
   } else {

@@ -3237,7 +3237,7 @@ func xaBeWasmQVecFill(_ revElems: Any?, _ d: Any?, _ i: Any?, _ rest: Any?) -> A
 /// Fail closed at compile time if `nslots` startup shadow slots exceed usable Wasm32 shadow-stack capacity.
 func xaBeWasmQCheckCap(_ nslots: Any?, _ mc: Any?) -> Any? {
     let need = 8 * (nslots + 2)
-    let avail = (xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft()) - 16384
+    let avail = (xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc)) - 16384
     if need > avail {
         fatalError("unsupported on wasm32: quoted literal requires " + String(nslots) + " startup shadow slots (exceeds shadow stack capacity)")
     } else {

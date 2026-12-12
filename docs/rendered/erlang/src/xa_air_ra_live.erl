@@ -6152,7 +6152,7 @@ xa_air_ra_lx_reloc_fixed(Fi, Rs, S, Cx, Active, Pm, Used) ->
         true -> nil;
         false ->
             V = al_cdr(al_cdr(Ent)),
-            case ((al_at(V, 2) < 0) orelse
+            case ((al_at(V, 2) =< 0) orelse
                 (not al_null(al_at(V, 6))) orelse
                 (not al_null(xa_air_ra_iv_ein(V))) orelse
                 (not al_null(xa_air_ra_iv_eout(V))) orelse

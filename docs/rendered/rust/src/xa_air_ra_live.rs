@@ -4180,7 +4180,7 @@ pub fn xa_air_ra_lx_reloc_fixed(fi: i64, rs: Val, s: i64, cx: Val, active: Val, 
         None
     } else {
         let v = tail(tail(ent));
-        if ((v[2] < 0) ||
+        if ((v[2] <= 0) ||
             (!v[6].is_none()) ||
             (!xa_air_ra_iv_ein(v).is_none()) ||
             (!xa_air_ra_iv_eout(v).is_none()) ||
