@@ -95,38 +95,35 @@
       (let ((best (f64-vec-ref sc slot)) (at (start-of (f64-vec-ref sc (fx+ slot 1)))))
         (score-list (score1 sc st dp (i64-vec-ref act i) best at slot) st dp act (fx+ i 1) size slot))))
 
-  ;; First pass over interior starts [a, stop) of a contiguous run of a tame series with a plain mean cost (a > 0, at
-  ;; least two samples): stores each start's Welford mean and M2 and, in its raw lane, its chosen SSE. Indices are
-  ;; affine in a (q = 3, q2 = 2, tw lane a + off), so -O2 versions the loop with zero spills on the fast path.
-  (def- moments ((sc !f64-vec) (xs f64-vec) (pre f64-vec) (tw f64-vec) (a i64) (stop i64) (q i64) (q2 i64) (off i64)
-                 (count f64) (xe f64) (bs f64) (bq f64) (tc f64) (one f64)) -> !f64-vec
-    (if (fx>= a stop) sc
-      (let* ((j (fx* q a)) (k (fx* q2 a)))
-        (with-segment sc xs pre j k a count (f64-vec-ref tw (fx+ a off)) xe bs bq
-          (let ((sse (if (f64> (absf e) (f64* tc m22)) m22 direct)))
-            (moments (f64-vec-set (f64-vec-set (f64-vec-set sc j sse) (fx+ j 1) mu2) (fx+ j 2) m22)
-              xs pre tw (fx+ a 1) stop q q2 off (f64- count one) xe bs bq tc one))))))
-
-  ;; Second pass over the same starts: raw = dp[a] + sse replaces the stored SSE, cost = raw + beta folds into the
-  ;; running best (strictly smaller costs win, in start order) using a single compare, and rmax tracks largest raw.
-  (def- costs ((sc !f64-vec) (dp &f64-vec) (a i64) (stop i64) (q i64) (beta f64) (best f64) (at i64) (rmax f64)
-               (slot i64)) -> !f64-vec
+  ;; Single-pass interior scorer over [a, stop) of a contiguous run of a tame series with a plain mean cost (a > 0,
+  ;; at least two samples): updates Welford mean/M2 in O(1) per start (unconditionally free of prefix cancellation,
+  ;; 1 division per candidate instead of 2), stores raw = dp[a] + m22, and folds cost = raw + beta (beta read from
+  ;; immutable dp[0], hoisted by LICM) into (best, at, rmax) using exactly 6 unboxed f64 params.
+  (def- score-moments ((sc !f64-vec) (xs f64-vec) (tw f64-vec) (dp &f64-vec)
+                       (a i64) (stop i64) (q i64) (off i64) (at i64) (slot i64)
+                       (count f64) (xe f64) (best f64) (rmax f64)) -> !f64-vec
     (if (fx>= a stop) (park-max sc slot best at rmax)
-      (let* ((j (fx* q a)) (raw (f64+ (f64-vec-ref dp a) (f64-vec-ref sc j))) (cost (f64+ raw beta))
+      (let* ((j (fx* q a))
+             (mu (f64-vec-ref sc (fx+ j 1)))
+             (delta (f64- (f64- xe (f64-vec-ref xs a)) mu))
+             (mu2 (f64+ mu (f64/ delta count)))
+             (m22 (f64+ (f64-vec-ref sc (fx+ j 2)) (f64* delta (f64* delta (f64-vec-ref tw (fx+ a off))))))
+             (raw (f64+ (f64-vec-ref dp a) m22))
+             (cost (f64+ raw (f64-vec-ref dp 0)))
              (imp (f64< cost best)))
-        (costs (f64-vec-set sc j raw) dp (fx+ a 1) stop q beta (if imp cost best) (if imp a at)
-          (if (f64> raw rmax) raw rmax) slot))))
+        (score-moments (f64-vec-set (f64-vec-set (f64-vec-set sc j raw) (fx+ j 1) mu2) (fx+ j 2) m22)
+          xs tw dp (fx+ a 1) stop q off (if imp a at) slot
+          (f64- count 1.0) xe (if imp cost best) (if (f64> raw rmax) raw rmax)))))
 
   ;; Scores the contiguous active run [lo, end) of a tame series with a plain mean cost: the first and last starts
-  ;; through score1, the interior in two passes. Parks the best, its start and the largest raw cost.
+  ;; through score1, the interior in one fused pass. Parks the best, its start and the largest raw cost.
   (def- score-range ((sc !f64-vec) (st Step) (dp &f64-vec) (lo i64) (slot i64)) -> !f64-vec
     (let* ((end (step-end st)) ((s1 !f64-vec) (score1 sc st dp lo 0.0 -1 slot)) (r1 (f64-vec-ref s1 (fx* lo 3))))
       (if (fx>= (fx+ lo 1) end) (f64-vec-set s1 (fx+ slot 2) r1)
         (let* ((tw (step-tw st)) (a (fx+ lo 1)) (stop (fx- end 1)) (b1 (f64-vec-ref s1 slot))
                (a1 (start-of (f64-vec-ref s1 (fx+ slot 1))))
-               ((s2 !f64-vec) (moments s1 (step-xs st) (step-pre st) tw a stop 3 2 (fx- (f64-vec-len tw) end)
-                                (f64 (fx- end a)) (step-xe st) (step-bs st) (step-bq st) 1e-14 1.0))
-               ((s3 !f64-vec) (costs s2 dp a stop 3 (step-beta st) b1 a1 r1 slot))
+               ((s3 !f64-vec) (score-moments s1 (step-xs st) tw dp a stop 3 (fx- (f64-vec-len tw) end)
+                                a1 slot (f64 (fx- end a)) (step-xe st) b1 r1))
                (best (f64-vec-ref s3 slot)) (at (start-of (f64-vec-ref s3 (fx+ slot 1)))) (r3 (f64-vec-ref s3 (fx+ slot 2)))
                ((s4 !f64-vec) (score1 s3 st dp stop best at slot)) (r4 (f64-vec-ref s4 (fx* stop 3))))
           (f64-vec-set s4 (fx+ slot 2) (if (f64> r4 r3) r4 r3))))))
@@ -235,7 +232,7 @@
            (k (if mbic (num/min-f 0.0 (math/log (f64/ 4.0 (f64 n)))) 0.0)))
       (if (not (num/finite-vector? v)) (res/Err "pelt: prefix overflow")
         (solve (make-problem xs v beta floor gaussian mbic k (tame? xs (f64-vec-ref xs 0) 0)) n 1 (i64-vec-make size 0) 1
-          (f64-vec-make size 0.0) (i64-vec-make size 0) (f64-vec-make (fx* size 3) 0.0) 0
+          (f64-vec-set (f64-vec-make size 0.0) 0 beta) (i64-vec-make size 0) (f64-vec-make (fx* size 3) 0.0) 0
           (core/tslimits-max-work lim) (weights (f64-vec-make size 0.0) 0 size) -1))))
 
   ;; Finds the global minimum of segment costs plus penalty per change. Returns Err on budget exhaustion.
