@@ -400,11 +400,26 @@
                 (r/err-p (sk/bloom-contains-batch (put b 5 -1) ks)))
       "batch and range query APIs match single-key lookups and reject forged states")))
 
+;; Fill a high-total Count-Min sketch (> 2^31-1 total) for cms-sum-range overflow checks.
+(def- cms-fill-big ((c i64-vec) (k i64) (n i64)) -> i64-vec
+  (if (fx>= k n) c (cms-fill-big (ok (sk/cms-add c k 100000000000000)) (fx+ k 1) n)))
+
+;; Verify cms-sum-range fails closed on 61-bit fixnum overflow instead of wrapping negative or back to positive.
+(def- cms-sum-range-overflow-checks () -> bool
+  (let* ((s1 (cms-fill-big (ok (sk/cms-new 0.5 0.3 42)) 0 32))
+         (r-ok (sk/cms-sum-range s1 0 1000))
+         (r-neg (sk/cms-sum-range s1 0 5000))
+         (r-pos (sk/cms-sum-range s1 0 6000)))
+    (check (and (match r-ok ((r/Ok v) (fx= v (cms-ref-sum s1 0 1000 0))) (_ nil))
+                (match r-neg ((r/Err msg) (equal msg "cms: range sum overflow")) (_ nil))
+                (match r-pos ((r/Err msg) (equal msg "cms: range sum overflow")) (_ nil)))
+      "cms-sum-range rejects 61-bit fixnum wraparound cleanly")))
+
 ;; Exactly one marker is returned only after every zero-capability assertion succeeds.
 (def main () -> str
   (if (and (hash-checks) (hll-checks) (cms-checks) (bloom-checks) (batch-checks) (td-checks) (rv-checks)
            (hostile-checks) (corrupt-checks) (wide-candidate-checks) (small-bloom-checks)
            (td-exact-merge-checks) (td-capacity-checks) (rv-boundary-checks) (untouched-checks)
            (td-streaming-accuracy-checks) (td-singleton-cdf-checks) (packed-boundaries)
-           (hll-high-precision-checks) (batch-query-checks))
+           (hll-high-precision-checks) (batch-query-checks) (cms-sum-range-overflow-checks))
     "ALL_TESTS_PASSED" "sketch suite failed"))
