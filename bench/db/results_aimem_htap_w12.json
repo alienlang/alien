@@ -1,1 +1,47 @@
-{"ai_memory":{"rows":20000,"dimensions":8,"queries":128,"candidate_pool":128,"build_ns":334940168,"qps":3294.0263347111627,"p50_ns":302368,"p99_ns":370110,"flat_mean_ns":1471154,"recall_at_10":1.0,"fork_mean_ns":12.88779},"dw_live_bridge":{"base_rows":100000,"samples_per_batch":5,"locality":"two contiguous PK ranges, mixed put/delete","batches":[{"mutations":100,"incremental_median_ns":299523,"full_snapshot_median_ns":164339435,"speedup":548.6705027660647,"layout_rebuild_median_ns":30000810,"layout_speedup":100.16195751244479},{"mutations":1000,"incremental_median_ns":675092,"full_snapshot_median_ns":161373318,"speedup":239.03900209156677,"layout_rebuild_median_ns":30521699,"layout_speedup":45.21116973686549},{"mutations":5000,"incremental_median_ns":2460601,"full_snapshot_median_ns":176681159,"speedup":71.80406697388159,"layout_rebuild_median_ns":30783855,"layout_speedup":12.510705717830724}]}}
+{
+  "ai_memory": {
+    "rows": 20000,
+    "dimensions": 8,
+    "queries": 128,
+    "candidate_pool": 128,
+    "build_ns": 400123160,
+    "qps": 2754.347059005043,
+    "p50_ns": 360125,
+    "p99_ns": 412343,
+    "flat_mean_ns": 1690802,
+    "recall_at_10": 1.0,
+    "fork_mean_ns": 15.19751
+  },
+  "dw_live_bridge": {
+    "base_rows": 100000,
+    "samples_per_batch": 5,
+    "locality": "two contiguous PK ranges, mixed put/delete",
+    "batches": [
+      {
+        "mutations": 100,
+        "incremental_median_ns": 336018,
+        "full_snapshot_median_ns": 226281366,
+        "speedup": 673.4203703373033,
+        "layout_rebuild_median_ns": 33330826,
+        "layout_speedup": 99.19357296335315
+      },
+      {
+        "mutations": 1000,
+        "incremental_median_ns": 811959,
+        "full_snapshot_median_ns": 219994610,
+        "speedup": 270.94300327972223,
+        "layout_rebuild_median_ns": 32275370,
+        "layout_speedup": 39.74999969210268
+      },
+      {
+        "mutations": 5000,
+        "incremental_median_ns": 2146940,
+        "full_snapshot_median_ns": 202968595,
+        "speedup": 94.53855021565577,
+        "layout_rebuild_median_ns": 32810950,
+        "layout_speedup": 15.282658108750129
+      }
+    ]
+  },
+  "git_sha": "b2eb3a29"
+}
