@@ -3565,14 +3565,11 @@ fn xav_cfi_src_bits(a: i64, r: i64) -> i64 {
     ((if al_truthy(&(xav_cfi_has_p(a, 0, r))) { 1 } else { 0 }) | (if al_truthy(&(xav_cfi_has_p(a, 16, r))) { 2 } else { 0 }))
 }
 
-/// F/S bits a qword store records for an immediate: forged when its low 3 bits are the closure tag 4.
+/// F/S bits a qword store records for an immediate: forged (1) when its low 3 bits are the closure tag 4, and
+/// static-derived (2) when it may be an absolute mapped address (>= 64 KiB, xav-cfi-abs-imm-p).
 // local
 fn xav_cfi_imm_bits(imm: Val) -> i64 {
-    if (numberp(imm) && (!f64p(imm)) && (al_mod(imm, 8) == 4)) {
-        1
-    } else {
-        0
-    }
+    ((if (numberp(imm) && (!f64p(imm)) && (al_mod(imm, 8) == 4)) { 1 } else { 0 }) | (if al_truthy(&(xav_cfi_abs_imm_p(imm))) { 2 } else { 0 }))
 }
 
 /// True when immediate `imm` may be an absolute address of mapped memory: at least 64 KiB (Linux never maps the pages
@@ -3758,7 +3755,7 @@ pub fn xav_amir_cfi_regs(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, fxp: i64, 
             (xav_cfa_put(a0, d, (!((bits & 1) == 0)), (!((bits & 2) == 0)), None), xav_cfb_put(b0, d, None, None, (off == 328), None))
         }
         4 => {
-            (xav_cfa_put(a0, d, (xav_cfi_imm_bits(xav_i2(ins)) == 1), xav_cfi_abs_imm_p(xav_i2(ins)), None), b0)
+            (xav_cfa_put(a0, d, (!((xav_cfi_imm_bits(xav_i2(ins)) & 1) == 0)), xav_cfi_abs_imm_p(xav_i2(ins)), None), b0)
         }
         148 => {
             (xav_cfa_put(a0, d, (!al_truthy(&(dfx))), xav_cfi_has_p(a, 16, xav_i2(ins)), None), b0)
@@ -3805,8 +3802,8 @@ fn xav_amir_cfi_tag_a(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, a: i64, a0: i
         a0
     } else if al_truthy(&(xav_amir_static_tag_p(prev_ins, base, k, code_lbls))) {
         xav_cfa_put(a0, d, None, true, None)
-    } else if ((!((al_at(st, 3) & xav_bit(base)) == 0)) && (!((k & 7) == 0))) {
-        xav_cfa_put(a0, d, ((k & 7) == 4), None, None)
+    } else if ((!((al_at(st, 3) & xav_bit(base)) == 0)) && (k >= 1) && (k <= 6)) {
+        xav_cfa_put(a0, d, (k == 4), None, None)
     } else if ((op == 14) && (k == 0)) {
         xav_cfa_put(a0, d, (if (!al_truthy(&(dfx))) { xav_cfi_has_p(a, 0, base) } else { None }), xav_cfi_has_p(a, 16, base), xav_cfi_has_p(a, 32, base))
     } else {
