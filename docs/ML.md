@@ -24,7 +24,7 @@ Modern ML stacks are split across Python (model authoring and orchestration), C+
 
 - **Zero Core Bloat**: All Alien code lives under `lib/ml/*.aln` (resolved via existing `--lib-dir lib` module lookup, e.g. `(import ml.tensor)` -> `lib/ml/tensor.aln`). Core `src/xa_*.aln`, `tools/*`, embedded stdlib, Stage-2 == Stage-3 fixed point, and `0 sorry` Lean 4 proofs are untouched. Extension modules do not need Stage-0 compliance.
 - **Permitted Extension Dependencies**:
-  - `cc` (C11 compiler with `-lm -ldl -pthread`) to build `ext/ml/alien-ml-rt` and compiled CPU kernels.
+  - `cc` (C11 compiler with `-lm -ldl -pthread`) to build `ext/ml/build/alien-ml-rt` and compiled CPU kernels.
   - Runtime `dlopen` (zero compile-time CUDA/NCCL SDK dependency) of `libcuda.so.1`, optional `libcublas.so.13`/`.12`, and optional `libnccl.so.2` on GPU hosts.
   - NVIDIA `ptxas` / `nvdisasm` for PTX-to-SASS verification gates.
   - Python 3 + PyTorch 2.5.1 + NumPy + `decimal`/`mpmath` strictly for generating and checking differential golden fixtures in `tests/ml/` (never required at runtime).
