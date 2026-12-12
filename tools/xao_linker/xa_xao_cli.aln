@@ -136,14 +136,14 @@
          ((equal flag "--workers")
           (if (null rem)
             (values nil "Missing value for --workers")
-            (bind (w ok) (xal-parse-int-slice (car rem) 0 (len (car rem)))
+            (bind (w ok) (xal-parse-uint-slice (car rem) 0 (len (car rem)))
               (if (and ok (fx>= w 0) (fx<= w 64))
                 (xal-parse-cli (cdr rem) (put opts 4 w))
                 (values nil (cat "Invalid --workers (must be 0..64): " (car rem)))))))
          ((equal flag "--bss-size")
           (if (null rem)
             (values nil "Missing value for --bss-size")
-            (bind (b ok) (xal-parse-int-slice (car rem) 0 (len (car rem)))
+            (bind (b ok) (xal-parse-uint-slice (car rem) 0 (len (car rem)))
               (if (and ok (fx>= b 0) (fx<= b 268435456))
                 (xal-parse-cli (cdr rem) (put opts 5 b))
                 (values nil (cat "Invalid --bss-size (must be 0..268435456): " (car rem)))))))
@@ -1538,12 +1538,12 @@
   (xal-st-xif-build-on comp label sources want bad '("x86_64-linux") ""))
 
 ;; First executable regular file `nm` in `dirs` (the system bin dirs `sys-exec` resolves bare names in), or "".
-(def xal-st-which-in ((nm str) (dirs xal-StrList)) -> str !fs-ro
+(def xal-st-which-in ((nm str) (dirs xal-StrList)) -> str (!fs-ro !try)
   (if (null dirs)
     ""
     (let* ((p (cat (car dirs) "/" nm))
-           (st (sys-stat p)))
-      (if (and st (not (nth 3 st)) (not (fx= (fxand (nth 2 st) 73) 0)))
+           (st (xal-stat-quiet p)))
+      (if (and (xal-reg-stat-p st) (not (fx= (fxand (nth 2 st) 73) 0)))
         p
         (xal-st-which-in nm (cdr dirs))))))
 
@@ -1555,12 +1555,12 @@
     (if (fx= (car ex) 0) (cadr ex) "")))
 
 ;; Absolute path of optional tool `nm` in the system bin dirs, else a safe `$HOME/.local/bin` entry; "" when absent.
-(def xal-st-which ((nm str)) -> str (!fs-ro !exec)
+(def xal-st-which ((nm str)) -> str (!fs-ro !exec !try)
   (let ((p (xal-st-which-in nm '("/usr/bin" "/bin" "/usr/local/bin"))))
     (if (equal p "") (xal-st-which-local nm) p)))
 
 ;; Locate qemu-aarch64 (else qemu-aarch64-static) to run the AArch64 XIF self-test binaries; "" when absent.
-(def xal-st-find-qemu () -> str (!fs-ro !exec)
+(def xal-st-find-qemu () -> str (!fs-ro !exec !try)
   (let ((q (xal-st-which "qemu-aarch64")))
     (if (equal q "") (xal-st-which "qemu-aarch64-static") q)))
 
@@ -1773,6 +1773,38 @@
         "(#(1480489 #(1480745 #(1480681))) #(1480553 #(1480617 #(1480552))) #(1480618 #(1480680 #(1480488))) #(1480744) other (g2 t) other (b2 t) (b3 t) other (i2 t) nil nil nil nil deep)"
         nil tgts qemu))))
 
+;; Reject -0 on unsigned CLI flags (--workers, --bss-size) and fail closed without blocking on FIFO/ELOOP/dir manifests and sources.
+(def- xal-st-hostile-cli-io () -> (? str) (!fs !exec !try)
+  (let* ((ew0 (xal-err-of (xal-parse-cli '("--workers" "-0") (xal-default-cli-opts))))
+         (eb0 (xal-err-of (xal-parse-cli '("--bss-size" "-0") (xal-default-cli-opts)))))
+    (if (or (null ew0) (null eb0))
+      "CLI accepted -0 for --workers or --bss-size"
+      (bind (td terr) (xal-mktemp-dir "xa_hostile_io")
+        (if terr
+          terr
+          (let* ((fifo (xal-path-join td "p.fifo"))
+                 (eloop (xal-path-join td "loop"))
+                 (subd (xal-path-join td "subd"))
+                 (man-f (xal-path-join td "fifo_entry.manifest"))
+                 (man-d (xal-path-join td "dir_entry.manifest"))
+                 (_mk (sys-exec (list "mkfifo" fifo) ""))
+                 (_ln (sys-exec (list "ln" "-s" eloop eloop) ""))
+                 (_md (sys-mkdir subd))
+                 (_wf (bytes-write-file (cat fifo "\n") man-f 384))
+                 (_wd (bytes-write-file (cat subd "\n") man-d 384))
+                 (r-fifo-in (xal-read-input fifo))
+                 (r-fifo-reg (xal-read-regular fifo))
+                 (r-eloop-in (xal-read-input eloop))
+                 (e-mf (xal-err-of (xal-read-manifest fifo)))
+                 (e-me (xal-err-of (xal-read-manifest eloop)))
+                 (e-md (xal-err-of (xal-read-manifest subd)))
+                 (e-ef (xal-err-of (xal-read-manifest man-f)))
+                 (e-ed (xal-err-of (xal-read-manifest man-d))))
+            (xal-rm-temp-dir td)
+            (if (and (null r-fifo-in) (null r-fifo-reg) (null r-eloop-in) e-mf e-me e-md e-ef e-ed)
+              nil
+              "FIFO/ELOOP/dir hostile manifest or source read unexpectedly succeeded")))))))
+
 ;; Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement.
 (def xal-st-r16-malformed () (!io !fs !exec !actors !try)
   (let* ((e1 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nTEXT_LEN 4\nTEXT_HEX 90909090\nTEXT_REL32 -1 foo\nEND\n")))
@@ -1799,7 +1831,7 @@
          (efp (xal-err-of (xal-xif-refine-fp 4 4 (map) (map) (vec) nil nil nil nil nil "" "" "" "" nil (map) 1))))
     (if (and e1 e2 e3 e4 e5 e6 e7 e8 e9 ex1 ex2 ex3 ei1 ei2 ei3 ei4 ei5 ei6 ei7 ei8 ei9
              efp (fx>= (string-find efp "did not converge" 0) 0))
-      nil
+      (xal-st-hostile-cli-io)
       "malformed XAO1/XAO7/XIF1/refine-cap check unexpectedly succeeded")))
 
 ;; Build the `m0..m<hops-1>` module-alias chain units followed by `mw` (`(struct W (x T<hops-1>))`) and `main-src`.
