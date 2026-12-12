@@ -3952,9 +3952,11 @@ pub fn xa_be_x64_cold_call_wrap(ir: Val, air_l_fn: Val, fr: Val, gcd_cold_m: Val
                     if (hs.is_none() || ((nth(2, hs)).len() == 0)) {
                         cons(ir, cmod)
                     } else {
-                        let used_m = nth(0, hs);
+                        let used_m0 = nth(0, hs);
                         let raw_m = nth(1, hs);
                         let hc_m = nth(2, hs);
+                        let rg = (if air_l_fn.is_none() { 0 } else { xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) });
+                        let used_m = (used_m0 | (if (rg >= 4) { 262 } else { (if (rg == 3) { 6 } else { (if (rg == 2) { 4 } else { 0 }) }) }));
                         let entry_arg_m = xa_be_x64_ccw_entry_mask(gcnt);
                         let ca = xa_be_x64_ccw_assign_cs(cs_offs, entry_copy_m, used_m, entry_arg_m, 0, HashMap::new());
                         if ca.is_none() {
@@ -5107,6 +5109,7 @@ fn xa_be_x64_pp_lead_lbl_p(xs: Val, tgt: Val) -> Val {
 fn xa_be_x64_pp_try_r2(ins: Val, r1: Val, lt_m: Val, single_ret_p: Val) -> Val {
     let op = head(ins);
     if ((op == 5) &&
+        al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, ins)))) &&
         pairp(r1) &&
         (head(head(r1)) == 7) &&
         al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, head(r1))))) &&
@@ -5180,16 +5183,21 @@ fn xa_be_x64_pp_try_r2(ins: Val, r1: Val, lt_m: Val, single_ret_p: Val) -> Val {
                     None
                 },
                 || if (cc == "e") {
-                    xa_be_x64_pp_overwrites_soon_sr_p(nth(1, ins), tail(tail(tail(r1))), lt_m, 8, single_ret_p)
+                    if al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(tail(tail(r1))), 16))) {
+                        xa_be_x64_pp_overwrites_soon_sr_p(nth(1, ins), tail(tail(tail(r1))), lt_m, 8, single_ret_p)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             )
         }))) {
         cons(vec![ins], tail(r1))
-    } else if ((op == 77) &&
+    } else if ((op == 140) &&
+        al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, ins)))) &&
         pairp(r1) &&
-        (head(r1) == vec![141, nth(2, ins), nth(2, ins)]) &&
+        (head(r1) == vec![141, nth(2, ins)]) &&
         pairp(tail(r1)) &&
         (head(tail(r1)) == vec![28, nth(2, ins), nth(2, ins)])) {
         xa_be_x64_pp_try_setcc_cmov(nth(1, ins), nth(2, ins), tail(tail(r1)), lt_m, single_ret_p)
@@ -5228,7 +5236,7 @@ pub fn xa_be_x64_pp_r2_pass(ir: Val) -> Val {
     }
 }
 
-/// Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(77 cc c) (141 c c) (28 c c)` when `c` and
+/// Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(140 cc c) (141 c) (28 c c)` when `c` and
 /// post-cmov flags are dead; returns `(cons rev-emitted rest)` or nil.
 // local
 fn xa_be_x64_pp_try_setcc_cmov(cc: Val, c: i64, xs: Val, lt_m: Val, single_ret_p: Val) -> Val {

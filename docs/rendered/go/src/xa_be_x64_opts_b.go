@@ -4717,9 +4717,21 @@ func xaBeX64ColdCallWrap(ir any, airLFn any, fr any, gcdColdM any, cloSelfVids a
 					if ((hs == nil) || (alLen(nth(2, hs)) == 0)) {
 						return alCons(ir, cmod)
 					} else {
-						usedM := nth(0, hs)
+						usedM0 := nth(0, hs)
 						rawM := nth(1, hs)
 						hcM := nth(2, hs)
+						rg := func() any { if (airLFn == nil) { return 0 }; return xaBeX64RetGprCount(xaAirFnRets(airLFn), 0) }()
+						usedM := (usedM0 | func() any {
+							if (rg >= 4) {
+								return 262
+							} else if (rg == 3) {
+								return 6
+							} else if (rg == 2) {
+								return 4
+							} else {
+								return 0
+							}
+						}())
 						entryArgM := xaBeX64CcwEntryMask(gcnt)
 						ca := xaBeX64CcwAssignCs(csOffs, entryCopyM, usedM, entryArgM, 0, map[any]any{})
 						if (ca == nil) {
@@ -5991,6 +6003,7 @@ func xaBeX64PpLeadLblP(xs any, tgt any) any {
 func xaBeX64PpTryR2(ins any, r1 any, ltM any, singleRetP any) any {
 	op := alHead(ins)
 	if ((op == 5) &&
+		alTruthy(xaBeX64InvertibleCcP(nth(1, ins))) &&
 		pairp(r1) &&
 		(alHead(alHead(r1)) == 7) &&
 		alTruthy(xaBeX64PeepLocalLblP(nth(1, alHead(r1)))) &&
@@ -6069,16 +6082,22 @@ func xaBeX64PpTryR2(ins any, r1 any, ltM any, singleRetP any) any {
 					return alAnd(
 						alEqual(cc, "e"),
 						func() any {
-							return xaBeX64PpOverwritesSoonSrP(nth(1, ins), alTail(alTail(alTail(r1))), ltM, 8, singleRetP)
+							return alAnd(
+								xaBeX64PpFlagsDeadP(alTail(alTail(alTail(r1))), 16),
+								func() any {
+									return xaBeX64PpOverwritesSoonSrP(nth(1, ins), alTail(alTail(alTail(r1))), ltM, 8, singleRetP)
+								},
+							)
 						},
 					)
 				},
 			)
 		}())) {
 		return alCons([]any{ins}, alTail(r1))
-	} else if ((op == 77) &&
+	} else if ((op == 140) &&
+		alTruthy(xaBeX64InvertibleCcP(nth(1, ins))) &&
 		pairp(r1) &&
-		alEqual(alHead(r1), []any{141, nth(2, ins), nth(2, ins)}) &&
+		alEqual(alHead(r1), []any{141, nth(2, ins)}) &&
 		pairp(alTail(r1)) &&
 		alEqual(alHead(alTail(r1)), []any{28, nth(2, ins), nth(2, ins)})) {
 		return xaBeX64PpTrySetccCmov(nth(1, ins), nth(2, ins), alTail(alTail(r1)), ltM, singleRetP)
@@ -6117,7 +6136,7 @@ func xaBeX64PpR2Pass(ir any) any {
 	}
 }
 
-// Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(77 cc c) (141 c c) (28 c c)` when `c` and
+// Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(140 cc c) (141 c) (28 c c)` when `c` and
 // post-cmov flags are dead; returns `(cons rev-emitted rest)` or nil.
 // local
 func xaBeX64PpTrySetccCmov(cc any, c int64, xs any, ltM any, singleRetP any) any {

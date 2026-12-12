@@ -5263,7 +5263,11 @@ fun xaAirR2uNoEsc(blocks: List<Any?>, b: Long, nb: Long, lset: Any?, defset: Any
 // Resolve constant initial `i64` (raw) or tagged `val` (`* 8`) value for `opnd`, returning `(cons is-val val-bits)` or nil.
 private fun xaAirR2uInitConst(opnd: Any?, isVal: Any?, defM: Any?, vt: Any?): Any? {
     when {
-        (!(isVal != null) && xaAirVOpTag(opnd) == "imm-i" && xaAirS3FixnumP(xaAirVOpArg1(opnd)) != null) -> {
+        (!(isVal != null) &&
+            xaAirVOpTag(opnd) == "imm-i" &&
+            xaAirS3FixnumP(xaAirVOpArg1(opnd)) != null &&
+            xaAirVOpArg1(opnd) >= -1000000000000L &&
+            xaAirVOpArg1(opnd) <= 1000000000000L) -> {
             return Pair(null, xaAirVOpArg1(opnd))
         }
         (!(isVal != null) && xaAirVOpTag(opnd) == "var") -> {
@@ -5274,6 +5278,8 @@ private fun xaAirR2uInitConst(opnd: Any?, isVal: Any?, defM: Any?, vt: Any?): An
                 xaAirVOpTag(nth(0L, xaAirInstArgs(ins))) == "imm-i" &&
                 xaAirVOpTag(nth(1L, xaAirInstArgs(ins))) == "imm-i" &&
                 (xaAirS3FixnumP(xaAirVOpArg1(nth(0L, xaAirInstArgs(ins))))) != null &&
+                xaAirVOpArg1(nth(0L, xaAirInstArgs(ins))) >= -1000000000000L &&
+                xaAirVOpArg1(nth(0L, xaAirInstArgs(ins))) <= 1000000000000L &&
                 xaAirVOpArg1(nth(1L, xaAirInstArgs(ins))) == 3L) {
                 return Pair(null, xaAirVOpArg1(nth(0L, xaAirInstArgs(ins))) shr 3L)
             } else {
@@ -5290,14 +5296,18 @@ private fun xaAirR2uInitConst(opnd: Any?, isVal: Any?, defM: Any?, vt: Any?): An
                     xaAirInstOp(ins).toString() == "h.const" &&
                     pairp(xaAirInstArgs(ins)) &&
                     xaAirVOpTag(xaAirInstArgs(ins).first) == "imm-i" &&
-                    xaAirS3FixnumP(xaAirVOpArg1(xaAirInstArgs(ins).first)) != null) -> {
+                    xaAirS3FixnumP(xaAirVOpArg1(xaAirInstArgs(ins).first)) != null &&
+                    xaAirVOpArg1(xaAirInstArgs(ins).first) >= -100000000000L &&
+                    xaAirVOpArg1(xaAirInstArgs(ins).first) <= 100000000000L) -> {
                     return Pair(true, xaAirVOpArg1(xaAirInstArgs(ins).first) * 8L)
                 }
                 (ins != null &&
                     xaAirInstOp(ins).toString() == "l.fix.word" &&
                     pairp(xaAirInstArgs(ins)) &&
                     xaAirVOpTag(xaAirInstArgs(ins).first) == "imm-i" &&
-                    xaAirS3FixnumP(xaAirVOpArg1(xaAirInstArgs(ins).first)) != null) -> {
+                    xaAirS3FixnumP(xaAirVOpArg1(xaAirInstArgs(ins).first)) != null &&
+                    xaAirVOpArg1(xaAirInstArgs(ins).first) >= -1000000000000L &&
+                    xaAirVOpArg1(xaAirInstArgs(ins).first) <= 1000000000000L) -> {
                     return Pair(true, xaAirVOpArg1(xaAirInstArgs(ins).first))
                 }
                 (rg != null &&
@@ -5465,7 +5475,10 @@ private fun xaAirR2uSimTrip(cur: Long, step: Long, op: Any?, lim: Long, exitOnTr
         k >= maxT -> {
             return -1L
         }
-        (cur < -1000000000000L || cur > 1000000000000L) -> {
+        (cur < -1000000000000L ||
+            cur > 1000000000000L ||
+            step < -1000000000000L ||
+            step > 1000000000000L) -> {
             return -1L
         }
         else -> {

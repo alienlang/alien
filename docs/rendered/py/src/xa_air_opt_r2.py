@@ -480,18 +480,18 @@ def xa_air_r2us_dset(blocks: list[Any], b: int, nb: int, dset, bset_n):
         d1 = xa_air_opt_loop_dset(xa_air_blk_params(blk), xa_air_opt_loop_dset_insts(iv, 0, al_len(iv), dset))
         return xa_air_r2us_dset(blocks, al_wrap((b + 1)), nb, d1, map_put(bset_n, str(xa_air_blk_name(blk)), True))
 
-# Check whether `pop == "l.eq"` or (`pop == "l.ge"` and `pvar` came from `l.val.bits` with `(range _ hi)` where `pval == hi * 8`),
+# Check whether `pvar` is `i64` and (`pop == "l.eq"` or `pop == "l.ge"` with `(range _ hi)` where `pval == hi * 8`),
 # proving `pvar == pval` identically on the true arm!
 # local
 def xa_air_r2us_exact_const_p(pop, pvar, pval: int, b0, vt):
-    if al_equal(pop, "l.eq"):
-        return True
-    elif al_equal(pop, "l.ge"):
-        iv = xa_air_blk_insts(b0)
-        n = al_len(iv)
-        return xa_air_r2us_hi_match_p(iv, 0, n, pvar, pval, vt)
-    else:
-        return None
+    return (
+        (True if al_equal(pop, "l.eq") else ((
+            lambda iv:
+                (lambda n: xa_air_r2us_hi_match_p(iv, 0, n, pvar, pval, vt))(al_len(iv))
+        )(xa_air_blk_insts(b0)) if al_equal(pop, "l.ge") else None))
+        if al_equal(str(xa_air_v_val_type(pvar, vt)), "i64")
+        else None
+    )
 
 # local
 def xa_air_r2us_hi_match_p(insts: list[Any], i: int, n: int, pvar, pval: int, vt):

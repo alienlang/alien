@@ -540,20 +540,20 @@ function xaAirR2usDset(blocks: readonly unknown[], b: bigint, nb: bigint, dset: 
 }
 
 /**
- * Check whether `pop == "l.eq"` or (`pop == "l.ge"` and `pvar` came from `l.val.bits` with `(range _ hi)` where `pval == hi * 8`),
+ * Check whether `pvar` is `i64` and (`pop == "l.eq"` or `pop == "l.ge"` with `(range _ hi)` where `pval == hi * 8`),
  * proving `pvar == pval` identically on the true arm!
  */
 // local
 function xaAirR2usExactConstP(pop: unknown, pvar: unknown, pval: bigint, b0: unknown, vt: unknown): unknown {
-  if (al_equal(pop, "l.eq")) {
-    return true;
-  } else if (al_equal(pop, "l.ge")) {
-    const iv = xaAirBlkInsts(b0);
-    const n = al_len(iv);
-    return xaAirR2usHiMatchP(iv, 0n, n, pvar, pval, vt);
-  } else {
-    return null;
-  }
+  return (
+    al_equal(al_str(xaAirVValType(pvar, vt)), "i64")
+      ? (al_equal(pop, "l.eq") ? true : (al_equal(pop, "l.ge") ? (() => {
+        const iv = xaAirBlkInsts(b0);
+        const n = al_len(iv);
+        return xaAirR2usHiMatchP(iv, 0n, n, pvar, pval, vt);
+      })() : null))
+      : null
+  );
 }
 
 // local
