@@ -264,13 +264,19 @@
 (def- review-case ((name str) (v Report)) -> Report
   (cons (car v) (cat (if (car v) "PASS " "FAIL ") name "\n" (cdr v))))
 
+;; Deep shallow-waveguide bounce fan (4,000 steps) must stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- review-bounce-stack ((b ray/SonarBottom) (l ssp/SonarLimits)) -> Report
+  (expect ((v (ray/sonar-ray-fan (packed 0.0 1500.0 10.0 1505.0) b 5.0 (packed 0.7) 40000.0 4000 l)))
+    (cons (and (fx= (len v) 10) (f64> (at v 6) 0.0)) "4,000-step shallow waveguide bounce fan\n")))
+
 ;; Tag each numerical review condition independently, including both eigenray subcases.
 (def- review ((b ray/SonarBottom) (l ssp/SonarLimits)) -> Report
   (reports (list (review-case "review/1 Del Grosso cubic" (review-del))
                  (review-case "review/2a long-range eigenray" (review-long b l))
                  (review-case "review/2b shadow gap" (review-shadow b l))
                  (review-case "review/3 boundary grazing" (review-grazing b l))
-                 (review-case "review/4 low-density Pekeris" (review-density l)))))
+                 (review-case "review/4 low-density Pekeris" (review-density l))
+                 (review-case "review/5 deep bounce stack" (review-bounce-stack b l)))))
 
 ;; Print a deterministic report only after every independent numerical gate passes.
 (def main () -> str
