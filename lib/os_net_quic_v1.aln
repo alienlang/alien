@@ -173,6 +173,8 @@
   ;; Bounded protocol caps (Section 5.2-5.3).
   (def QUIC-CRYPTO-SPACE-CAP () -> i64 16384)
   (def QUIC-MAX-ACTIVE-CIDS () -> i64 4)
+  ;; Hard cap on total stored CID records (active + unpruned retired + watermark) preventing rpt=0 DoS.
+  (def QUIC-MAX-TOTAL-CIDS () -> i64 16)
   (def QUIC-PATH-RESP-RATE-CAP () -> i64 4)
   (def QUIC-CONSEC-AEAD-FAIL-CAP () -> i64 8)
 
@@ -922,22 +924,30 @@
            (prune-cids-below (cdr cids) rpt acc))
           (t (prune-cids-below (cdr cids) rpt (cons e acc)))))))
 
-  ;; Retire one peer CID matching seq (revoking its stateless reset token immediately).
-  (def- retire-cid-seq ((cids (list QuicCidEntry)) (seq i64)) -> (list QuicCidEntry)
-    (if (null cids) nil
+  ;; Tail-recursive loop for retire-cid-seq (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- retire-cid-seq-loop ((cids (list QuicCidEntry)) (seq i64) (acc (list QuicCidEntry))) -> (list QuicCidEntry)
+    (if (null cids) (reverse acc)
       (let* ((e (car cids))
              (is-wm (and (quiccidentry-retired e) (fx= (len (quiccidentry-cid e)) 0)))
              (e2 (if (and (not is-wm) (fx= (quiccidentry-seq e) seq))
                    (make-quiccidentry (quiccidentry-seq e) (quiccidentry-cid e) "" t) e)))
-        (cons e2 (retire-cid-seq (cdr cids) seq)))))
+        (retire-cid-seq-loop (cdr cids) seq (cons e2 acc)))))
+
+  ;; Retire one peer CID matching seq (revoking its stateless reset token immediately).
+  (def- retire-cid-seq ((cids (list QuicCidEntry)) (seq i64)) -> (list QuicCidEntry)
+    (retire-cid-seq-loop cids seq nil))
+
+  ;; Tail-recursive loop for count-active-cids (O(1) stack).
+  (def- count-active-cids-loop ((cids (list QuicCidEntry)) (acc i64)) -> i64
+    (if (null cids) acc
+      (count-active-cids-loop (cdr cids) (fx+ acc (if (quiccidentry-retired (car cids)) 0 1)))))
 
   ;; Count non-retired active peer CIDs.
   (def- count-active-cids ((cids (list QuicCidEntry))) -> i64
-    (if (null cids) 0
-      (fx+ (if (quiccidentry-retired (car cids)) 0 1) (count-active-cids (cdr cids)))))
+    (count-active-cids-loop cids 0))
 
   ;; Apply NEW_CONNECTION_ID enforcing RFC 9000 Section 19.15 (rpt <= seq, duplicate/conflict check,
-  ;; zero token resurrection below retire_prior_to, bounded O(1) CID list, active <= 4).
+  ;; zero token resurrection below retire_prior_to, bounded O(1) CID list, active <= 4, total <= 16).
   (def- apply-new-conn-id-frame ((c QuicConn) (seq i64) (rpt i64) (cid str)
                                  (tok str)) -> (res/Result QuicConn str)
     (if (or (fx< seq 0) (fx< rpt 0) (fx> rpt seq)
@@ -961,7 +971,8 @@
           (t
            (let* ((pruned (prune-cids-below cids0 eff-rpt nil))
                   (cids2 (cons (make-quiccidentry seq cid tok nil) pruned)))
-             (if (fx> (count-active-cids cids2) (QUIC-MAX-ACTIVE-CIDS))
+             (if (or (fx> (count-active-cids cids2) (QUIC-MAX-ACTIVE-CIDS))
+                     (fx> (len cids2) (QUIC-MAX-TOTAL-CIDS)))
                (res/Err (abi/net-err-proto))
                (res/Ok (conn-set-cids c cids2)))))))))
 

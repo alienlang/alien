@@ -637,9 +637,12 @@
   (def- frozen-loop ((xs (list (vec i64))) (dom i64) (gen i64)) -> bool
     (cond ((null xs) nil) ((and (fx= (at (car xs) 0) dom) (fx= (at (car xs) 1) gen)) t) (t (frozen-loop (cdr xs) dom gen))))
 
+  ;; Tail-recursive loop behind drop-i64 (O(1) stack).
+  (def- drop-i64-loop ((xs (list i64)) (x i64) (acc (list i64))) -> (list i64)
+    (cond ((null xs) (reverse acc)) ((fx= (car xs) x) (append (reverse acc) (cdr xs)))
+          (t (drop-i64-loop (cdr xs) x (cons (car xs) acc)))))
   ;; xs without x.
-  (def- drop-i64 ((xs (list i64)) (x i64)) -> (list i64)
-    (cond ((null xs) nil) ((fx= (car xs) x) (cdr xs)) (t (cons (car xs) (drop-i64 (cdr xs) x)))))
+  (def- drop-i64 ((xs (list i64)) (x i64)) -> (list i64) (drop-i64-loop xs x nil))
 
   ;; True iff x is in xs.
   (def- has-i64 ((xs (list i64)) (x i64)) -> bool
@@ -969,11 +972,12 @@
                (ok (put-group g g2) nil)))
             (t (no g "ERR_STATE")))))
 
+  ;; Tail-recursive loop behind hold-retiring (O(1) stack).
+  (def- hold-retiring-loop ((rs (list HalRetire)) (grp i64) (acc (list HalRetire))) -> (list HalRetire)
+    (if (null rs) (reverse acc)
+      (let ((r (car rs))) (hold-retiring-loop (cdr rs) grp (cons (if (fx= (halretire-group r) grp) (halretire-with-held r t) r) acc)))))
   ;; Mark every pending retirement of group grp held by the teardown until hal-teardown-complete.
-  (def- hold-retiring ((rs (list HalRetire)) (grp i64)) -> (list HalRetire)
-    (if (null rs) nil
-      (let ((r (car rs)))
-        (cons (if (fx= (halretire-group r) grp) (halretire-with-held r t) r) (hold-retiring (cdr rs) grp)))))
+  (def- hold-retiring ((rs (list HalRetire)) (grp i64)) -> (list HalRetire) (hold-retiring-loop rs grp nil))
 
   ;; Winning CAS of a quarantine latch: allocates globally monotonic fence-id from HalReg.seq, bumps fault-gen.
   (def- latch ((g HalReg) (gr HalGroup) (owner i64) (cause i64)) -> HalRes
@@ -1661,10 +1665,12 @@
           (sweep-loop g (cdr es) ks kinds held kept (cons (entry-act g e) acts) (cons e gone))
           (sweep-loop g (cdr es) ks kinds held (cons e kept) acts gone)))))
 
+  ;; Tail-recursive loop behind drop-rings (O(1) stack).
+  (def- drop-rings-loop ((rs (list (vec i64))) (ks (list i64)) (acc (list (vec i64)))) -> (list (vec i64))
+    (if (null rs) (reverse acc)
+      (drop-rings-loop (cdr rs) ks (if (member (at (car rs) 0) ks) acc (cons (car rs) acc)))))
   ;; rs without rings of slots in ks.
-  (def- drop-rings ((rs (list (vec i64))) (ks (list i64))) -> (list (vec i64))
-    (cond ((null rs) nil) ((member (at (car rs) 0) ks) (drop-rings (cdr rs) ks))
-          (t (cons (car rs) (drop-rings (cdr rs) ks)))))
+  (def- drop-rings ((rs (list (vec i64))) (ks (list i64))) -> (list (vec i64)) (drop-rings-loop rs ks nil))
 
   ;; True iff some entry of es has kind k.
   (def- has-kind ((es (list DevInstalled)) (k i64)) -> bool
@@ -1682,11 +1688,13 @@
             ((fx= k 2) (act (ACT-UNMAP-IOVA) grp sid b (devinstalled-len e)))
             (t (act (ACT-UNMAP-ALIAS) grp (devinstalled-target-dom e) b (devinstalled-len e))))))
 
+  ;; Tail-recursive loop behind drop-vbind (O(1) stack).
+  (def- drop-vbind-loop ((vs (list (vec i64))) (dev i64) (idx i64) (acc (list (vec i64)))) -> (list (vec i64))
+    (cond ((null vs) (reverse acc))
+          ((and (fx= (at (car vs) 0) dev) (fx= (at (car vs) 1) idx)) (append (reverse acc) (cdr vs)))
+          (t (drop-vbind-loop (cdr vs) dev idx (cons (car vs) acc)))))
   ;; vs without the binding of (dev, idx).
-  (def- drop-vbind ((vs (list (vec i64))) (dev i64) (idx i64)) -> (list (vec i64))
-    (cond ((null vs) nil)
-          ((and (fx= (at (car vs) 0) dev) (fx= (at (car vs) 1) idx)) (cdr vs))
-          (t (cons (car vs) (drop-vbind (cdr vs) dev idx)))))
+  (def- drop-vbind ((vs (list (vec i64))) (dev i64) (idx i64)) -> (list (vec i64)) (drop-vbind-loop vs dev idx nil))
 
   ;; Retire a swept vector entry e: its binding ends and its physical vector is retired until platform reset.
   (def- retire-vector ((g HalReg) (e DevInstalled)) -> HalReg
@@ -1724,11 +1732,13 @@
           ((and (fx= (halretire-slot-id (car rs)) sid) (fx= (halretire-slot-epoch (car rs)) ep)) (car rs))
           (t (find-retire (cdr rs) sid ep))))
 
+  ;; Tail-recursive loop behind drop-retire (O(1) stack).
+  (def- drop-retire-loop ((rs (list HalRetire)) (sid i64) (ep i64) (acc (list HalRetire))) -> (list HalRetire)
+    (cond ((null rs) (reverse acc))
+          ((and (fx= (halretire-slot-id (car rs)) sid) (fx= (halretire-slot-epoch (car rs)) ep)) (append (reverse acc) (cdr rs)))
+          (t (drop-retire-loop (cdr rs) sid ep (cons (car rs) acc)))))
   ;; rs without the record of (sid, ep).
-  (def- drop-retire ((rs (list HalRetire)) (sid i64) (ep i64)) -> (list HalRetire)
-    (cond ((null rs) nil)
-          ((and (fx= (halretire-slot-id (car rs)) sid) (fx= (halretire-slot-epoch (car rs)) ep)) (cdr rs))
-          (t (cons (car rs) (drop-retire (cdr rs) sid ep)))))
+  (def- drop-retire ((rs (list HalRetire)) (sid i64) (ep i64)) -> (list HalRetire) (drop-retire-loop rs sid ep nil))
 
   ;; True iff record r has nothing left to wait for: no alias, the barrier done when it has IOVAs, not held.
   (def- retire-done-p ((r HalRetire)) -> bool
@@ -1796,11 +1806,13 @@
           ((and (fx= (devinstalled-target-dom (car es)) tdom) (fx= (devinstalled-base (car es)) base)) (car es))
           (t (find-alias (cdr es) tdom base))))
 
+  ;; Tail-recursive loop behind drop-alias (O(1) stack).
+  (def- drop-alias-loop ((es (list DevInstalled)) (tdom i64) (base i64) (acc (list DevInstalled))) -> (list DevInstalled)
+    (cond ((null es) (reverse acc))
+          ((and (fx= (devinstalled-target-dom (car es)) tdom) (fx= (devinstalled-base (car es)) base)) (append (reverse acc) (cdr es)))
+          (t (drop-alias-loop (cdr es) tdom base (cons (car es) acc)))))
   ;; es without the alias of target-dom at base.
-  (def- drop-alias ((es (list DevInstalled)) (tdom i64) (base i64)) -> (list DevInstalled)
-    (cond ((null es) nil)
-          ((and (fx= (devinstalled-target-dom (car es)) tdom) (fx= (devinstalled-base (car es)) base)) (cdr es))
-          (t (cons (car es) (drop-alias (cdr es) tdom base)))))
+  (def- drop-alias ((es (list DevInstalled)) (tdom i64) (base i64)) -> (list DevInstalled) (drop-alias-loop es tdom base nil))
 
   ;; True iff some record of rs in group grp waits on IOTLB ticket tk.
   (def- ticket-live-p ((rs (list HalRetire)) (grp i64) (tk i64)) -> bool
