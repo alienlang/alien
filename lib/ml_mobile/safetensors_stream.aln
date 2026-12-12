@@ -534,17 +534,21 @@
   (def- roundf ((v f64)) -> i64
     (let ((a (f64->int (num/f64-floor (f64+ (abs32 v) 0.5))))) (if (f64< v 0.0) (fx- 0 a) a)))
 
-  ;; Largest |x| over 32 binary32 values at byte offset i.
+  ;; Largest |x| over 32 binary32 values at byte offset i, propagating any NaN immediately.
   (def- amax32 ((s str) (i i64) (k i64) (acc f64)) -> f64
-    (if (fx>= k 32) acc (amax32 s (fx+ i 4) (fx+ k 1) (rn/fmax32 acc (abs32 (rn/f32-from-bits (ad/u32 s i)))))))
+    (if (fx>= k 32)
+      acc
+      (let ((x (rn/f32-from-bits (ad/u32 s i))))
+        (if (not (f64= x x))
+          x
+          (amax32 s (fx+ i 4) (fx+ k 1) (rn/fmax32 acc (abs32 x)))))))
 
-  ;; roundf(v) clamped to [-127, 127]; a non-finite product (only for blocks whose amax is below 127 * 2^-128,
-  ;; where 1 / d overflows) maps to +-127 by sign and NaN to 0, so degenerate blocks stay deterministic.
+  ;; roundf(v) clamped to [-127, 127] before integer conversion; NaN maps to 0 and out-of-range values to +-127.
   (def- q8-one ((v f64)) -> i64
-    (cond ((num/f64-finite-p v) (let ((q (roundf v))) (cond ((fx> q 127) 127) ((fx< q -127) -127) (t q))))
-          ((f64> v 0.0) 127)
-          ((f64< v 0.0) -127)
-          (t 0)))
+    (cond ((not (f64= v v)) 0)
+          ((not (f64< v 127.0)) 127)
+          ((not (f64> v -127.0)) -127)
+          (t (roundf v))))
 
   ;; The 32 quants of one block as int8 bytes: roundf(x * id).
   (def- q8-quants ((s str) (i i64) (k i64) (id f64) (acc (list str))) -> str

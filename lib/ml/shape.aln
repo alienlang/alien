@@ -284,8 +284,15 @@
   (def shape-contiguous-strides ((shape (list i64))) -> (list i64)
     (contiguous-strides-rev (rev-ints shape '()) 1 '()))
 
-  ;; Verify row-major contiguous strides from reversed shape and stride lists.
-  (def- is-contiguous-rev ((rev-shape (list i64)) (rev-strides (list i64)) (expected i64)) -> bool
+  ;; Return true when any dimension in shape is zero without multiplying extents.
+  (def- shape-has-zero-dim-p ((xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((= (car xs) 0) t)
+      (t (shape-has-zero-dim-p (cdr xs)))))
+
+  ;; Verify row-major contiguous strides from reversed shape and stride lists using exact integer products.
+  (def- is-contiguous-rev ((rev-shape (list i64)) (rev-strides (list i64)) (expected int)) -> bool
     (if (null rev-shape)
       t
       (let ((d (car rev-shape))
@@ -301,7 +308,7 @@
   (def shape-is-contiguous-p ((shape (list i64)) (strides (list i64))) -> bool
     (cond
       ((not (= (length shape) (length strides))) nil)
-      ((= (shape-numel shape) 0) t)
+      ((shape-has-zero-dim-p shape) t)
       (t (is-contiguous-rev (rev-ints shape '()) (rev-ints strides '()) 1))))
 
   ;; Return true if any dimension of size > 1 has a zero stride (broadcast view).
