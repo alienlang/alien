@@ -559,12 +559,18 @@
   (def- nval-err ((tv TomlVal) (t-msg str) (v-msg str)) -> str
     (match tv ((TTable _) t-msg) (_ v-msg)))
 
+  ;; Fast linear lookup in a small pair list, filtering by byte length and first byte before calling equal.
+  (def- pairs-get-fast ((ps (list (pair str Node))) (k str) (kl i64) (kb0 i64)) -> (? Node)
+    (if (null ps) nil
+      (let* ((kv (car ps)) (k0 (car kv)))
+        (if (and (fx= (len k0) kl) (or (fx= kl 0) (and (fx= (byte k0 0) kb0) (equal k0 k))))
+          (cdr kv)
+          (pairs-get-fast (cdr ps) k kl kb0)))))
+
   ;; Linear lookup in a small pair list.
   (def- pairs-get ((ps (list (pair str Node))) (k str)) -> (? Node)
-    (cond
-      ((null ps) nil)
-      ((equal (car (car ps)) k) (cdr (car ps)))
-      (t (pairs-get (cdr ps) k))))
+    (let ((kl (len k)))
+      (pairs-get-fast ps k kl (if (fx> kl 0) (byte k 0) -1))))
 
   ;; Looks up key k in tab, returning the Node or nil when absent.
   (def- ntab-get ((tab NTab) (k str)) -> (? Node)
@@ -768,21 +774,42 @@
     (CTab (key str) (rem (list (pair str Node))) (ents (? (map str Node))) (acc (list (pair str TomlVal))))
     (CAot (rem (list NTab)) (acc (list TomlVal))))
 
+  ;; Tight 2-param leaf table converter when ents is nil: stays in registers while entries are NVal, returning (values acc rem).
+  (def- conv-leaf ((ps (list (pair str Node))) (pacc (list (pair str TomlVal)))) -> (values (list (pair str TomlVal)) (list (pair str Node)))
+    (if (null ps) (values pacc nil)
+      (let ((kv (car ps)))
+        (match (cdr kv)
+          ((NVal value) (conv-leaf (cdr ps) (cons (cons (car kv) value) pacc)))
+          (_ (values pacc ps))))))
+
   ;; Self-tail-recursive NTab-to-TomlVal converter (mode 0=pairs, 1=aot, 2=resume; O(1) Wasm32 stack).
   (def- conv-run ((mode i64) (ps (list (pair str Node))) (ents (? (map str Node))) (pacc (list (pair str TomlVal)))
                   (ts (list NTab)) (aacc (list TomlVal)) (res TomlVal) (fs (list ConvFrame))) -> TomlVal
     (cond
       ((fx= mode 0)
-       (if (null ps)
-         (conv-run 2 nil nil nil nil nil (TTable pacc) fs)
-         (let* ((kv (car ps)) (k (car kv)) (nd (if (null ents) (cdr kv) (get ents k))))
-           (match nd
-             ((NVal value) (conv-run 0 (cdr ps) ents (cons (cons k value) pacc) nil nil res fs))
-             ((NTable sub)
-              (let ((se (ntab-entries sub)))
-                (conv-run 0 (ntab-pairs sub) (if (and (ntab-dirty sub) (not (null se))) se nil) nil nil nil res
-                          (cons (CTab k (cdr ps) ents pacc) fs))))
-             ((NAot sub-ts) (conv-run 1 nil nil nil sub-ts nil res (cons (CTab k (cdr ps) ents pacc) fs)))))))
+       (cond
+         ((null ents)
+          (bind (acc1 rem1) (conv-leaf ps pacc)
+            (if (null rem1)
+              (conv-run 2 nil nil nil nil nil (TTable acc1) fs)
+              (let* ((kv (car rem1)) (k (car kv)))
+                (match (cdr kv)
+                  ((NTable sub)
+                   (let ((se (ntab-entries sub)))
+                     (conv-run 0 (ntab-pairs sub) (if (and (ntab-dirty sub) (not (null se))) se nil) nil nil nil res
+                               (cons (CTab k (cdr rem1) nil acc1) fs))))
+                  ((NAot sub-ts) (conv-run 1 nil nil nil sub-ts nil res (cons (CTab k (cdr rem1) nil acc1) fs)))
+                  ((NVal value) (conv-run 0 (cdr rem1) nil (cons (cons k value) acc1) nil nil res fs)))))))
+         ((null ps) (conv-run 2 nil nil nil nil nil (TTable pacc) fs))
+         (t
+          (let* ((kv (car ps)) (k (car kv)) (nd (get ents k)))
+            (match nd
+              ((NVal value) (conv-run 0 (cdr ps) ents (cons (cons k value) pacc) nil nil res fs))
+              ((NTable sub)
+               (let ((se (ntab-entries sub)))
+                 (conv-run 0 (ntab-pairs sub) (if (and (ntab-dirty sub) (not (null se))) se nil) nil nil nil res
+                           (cons (CTab k (cdr ps) ents pacc) fs))))
+              ((NAot sub-ts) (conv-run 1 nil nil nil sub-ts nil res (cons (CTab k (cdr ps) ents pacc) fs))))))))
       ((fx= mode 1)
        (if (null ts)
          (conv-run 2 nil nil nil nil nil (TArray aacc) fs)
