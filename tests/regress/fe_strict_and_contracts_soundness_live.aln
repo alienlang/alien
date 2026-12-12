@@ -27,6 +27,93 @@
          (fx>= (len out) (len sfx))
          (equal (sub out (fx- (len out) (len sfx)) (len out)) sfx))))
 
+;; Checks strict-types soundness for record map-fold/map-merge, fold/pfold pid joins, and dynamic tuple/hetvec/struct reads/writes.
+(def- strict-rec-tuple-cases () -> (list bool) (!io !fs !exec)
+  (let ((mf-rec-ty
+          "(def- pick ((a a) (k b) (v c)) -> c v)
+           (def- ns ((s str)) -> i64 (len s))
+           (def- f ((r (record (:x i64)))) -> i64 (ns (map-fold pick \"a\" r)))
+           (def main () -> i64 (f (map ':x 42)))\n")
+        (mf-rec-open
+          "(def- f ((r (record (:x i64) &open))) -> i64 (map-fold (lambda ((a i64) (k sym) (v i64)) -> i64 a) 0 r))
+           (def main () -> i64 0)\n")
+        (mf-pid-join
+          "(def- f ((p (pid i64)) (m (map sym i64))) -> i64 !actors
+             (let ((q (map-fold (lambda ((a (pid i64)) (k sym) (v i64)) (self)) p m)))
+               (send q \"WRONG\") 0))
+           (def main () -> i64 0)\n")
+        (pf-pid-join
+          "(def- f ((p (pid i64)) (xs (vec i64))) -> i64 !actors
+             (let* ((b (self))
+                    (q (pfold (lambda ((x i64)) -> i64 x) (lambda ((a (pid i64)) (x i64)) b) p xs)))
+               (send q \"WRONG\") 0))
+           (def main () -> i64 0)\n")
+        (mm-rec-map-pid
+          "(def- f ((r (record (:p (pid i64)))) (m (map sym i64))) -> i64 !actors
+             (let* ((m2 (map-merge r m)) (q (get m2 ':p)))
+               (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (mm-rec-map-getor
+          "(def- ns ((s str)) -> i64 (len s))
+           (def- f ((r (record (:x i64))) (m (map sym str))) -> i64
+             (ns (get-or (map-merge m r) ':x \"ok\")))
+           (def main () -> i64 (f (map ':x 42) (make-map)))\n")
+        (mm-open-closed
+          "(def- ns ((s str)) -> i64 (len s))
+           (def- f ((r1 (record (:x i64) &open)) (r2 (record (:y str)))) -> i64
+             (ns (get (map-merge r1 r2) ':x)))
+           (def main () -> i64 0)\n")
+        (tup-vset-dyn
+          "(def- ns ((s str)) -> i64 (len s))
+           (def- f ((t (tuple str i64)) (i i64)) -> i64 (ns (vec-ref (vec-set t i 42) 0)))
+           (def main () -> i64 (f (vec \"hi\" 1) 0))\n")
+        (tup-vset-pid
+          "(def- f ((t (tuple (pid i64) (pid str))) (i i64)) -> i64 !actors
+             (let ((t2 (vec-set t i (vec-ref t 1)))) (send (vec-ref t2 0) 123) 0))
+           (def main () -> i64 0)\n")
+        (tup-vref-dyn
+          "(def- ns ((s str)) -> i64 (len s))
+           (def- f ((t (tuple str i64)) (i i64)) -> i64 (ns (vec-ref t i)))
+           (def main () -> i64 (f (vec \"hi\" 42) 1))\n")
+        (het-vref-pid
+          "(def- f ((p (pid i64)) (i i64)) -> i64 !actors
+             (let ((q (vec-ref (vec \"hi\" p) i))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (st-vref-dyn
+          "(struct Box (x i64))
+           (def- ns ((s str)) -> i64 (len s))
+           (def- f ((b Box) (i i64)) -> i64 (ns (vec-ref b i)))
+           (def main () -> i64 (f (make-Box 42) 1))\n")
+        (st-vref-pid
+          "(struct PBox (p (pid i64)))
+           (def- f ((b PBox) (i i64)) -> i64 !actors
+             (let ((q (vec-ref b i))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (strict-ok
+          "(struct Box (x i64))
+           (def- f ((t (tuple str i64)) (b Box) (i i64)) -> i64
+             (let* ((r (map ':a 10 ':b 20))
+                    (s (map-fold (lambda ((acc i64) (k sym) (v i64)) -> i64 (+ acc v)) 0 r))
+                    (x (vec-ref t i))
+                    (y (vec-ref b i)))
+               (+ s (+ (if (numberp x) x 0) (if (numberp y) y 0)))))
+           (def main () -> i64 (f (vec \"hi\" 5) (make-Box 7) 1))\n"))
+    (list
+      (rejects-p "mfrec" mf-rec-ty (list "--strict-types") "Type error" "")
+      (rejects-p "mfopen" mf-rec-open (list "--strict-types") "open record" "")
+      (rejects-p "mfpid" mf-pid-join (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "pfpid" pf-pid-join (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "mmpid" mm-rec-map-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "mmgetor" mm-rec-map-getor (list "--strict-types") "expected str, got (or" "")
+      (rejects-p "mmopen" mm-open-closed (list "--strict-types") "expected str, got i64" "")
+      (rejects-p "tvset" tup-vset-dyn (list "--strict-types") "expected str, got (or" "")
+      (rejects-p "tvpid" tup-vset-pid (list "--strict-types") "expected str, got i64" "")
+      (rejects-p "tvref" tup-vref-dyn (list "--strict-types") "expected str, got (or" "")
+      (rejects-p "hvref" het-vref-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "svref" st-vref-dyn (list "--strict-types") "expected str, got (or" "")
+      (rejects-p "svpid" st-vref-pid (list "--strict-types") "expected i64, got str" "")
+      (runs-ok-p "srecok" strict-ok (list "--strict-types") "42"))))
+
 ;; Runs all strict-types, contracts, and positive-control frontend soundness checks.
 (def main () -> (list bool) (!io !fs !exec)
   (let ((strict-rec-pid
@@ -95,17 +182,19 @@
         (nt-vector-len
           "(newtype (V n) (vector i64 n))
            (def main () -> i64 0)\n"))
-    (list
-      (rejects-p "srec" strict-rec-pid (list "--strict-types") "expected i64, got str" "")
-      (rejects-p "swid" strict-widen-pid (list "--strict-types") "expected i64, got str" "")
-      (rejects-p "smap" strict-map-pid (list "--strict-types") "expected i64, got str" "")
-      (runs-ok-p "smapok" strict-map-pid-ok (list "--strict-types") "7")
-      (rejects-p "snt" strict-nested-nt-apply (list "--strict-types") "argument to apply" "")
-      (rejects-p "vnlet" vn-let-erase nil "Type error" "LIVE-IO-IN-PURE")
-      (rejects-p "dany" dflt-any-rej nil "cannot cast an untyped value into (record ...) at a record pattern default" "")
-      (runs-ok-p "drecok" dflt-rec-ok nil "7")
-      (rejects-p "rpush" ref-push-bad (list "--check-contracts") "Contract violation: vec-push" "")
-      (rejects-p "rappr" ref-append-bad-r (list "--check-contracts") "Contract violation: vec-append" "")
-      (rejects-p "rappl" ref-append-bad-l (list "--check-contracts") "Contract violation: vec-append" "")
-      (runs-ok-p "rok" ref-push-append-ok (list "--check-contracts") "3")
-      (rejects-p "ntv" nt-vector-len nil "newtype: length parameter n is not supported in a newtype header" ""))))
+    (append
+      (list
+        (rejects-p "srec" strict-rec-pid (list "--strict-types") "expected i64, got str" "")
+        (rejects-p "swid" strict-widen-pid (list "--strict-types") "expected i64, got str" "")
+        (rejects-p "smap" strict-map-pid (list "--strict-types") "expected i64, got str" "")
+        (runs-ok-p "smapok" strict-map-pid-ok (list "--strict-types") "7")
+        (rejects-p "snt" strict-nested-nt-apply (list "--strict-types") "argument to apply" "")
+        (rejects-p "vnlet" vn-let-erase nil "Type error" "LIVE-IO-IN-PURE")
+        (rejects-p "dany" dflt-any-rej nil "cannot cast an untyped value into (record ...) at a record pattern default" "")
+        (runs-ok-p "drecok" dflt-rec-ok nil "7")
+        (rejects-p "rpush" ref-push-bad (list "--check-contracts") "Contract violation: vec-push" "")
+        (rejects-p "rappr" ref-append-bad-r (list "--check-contracts") "Contract violation: vec-append" "")
+        (rejects-p "rappl" ref-append-bad-l (list "--check-contracts") "Contract violation: vec-append" "")
+        (runs-ok-p "rok" ref-push-append-ok (list "--check-contracts") "3")
+        (rejects-p "ntv" nt-vector-len nil "newtype: length parameter n is not supported in a newtype header" ""))
+      (strict-rec-tuple-cases))))

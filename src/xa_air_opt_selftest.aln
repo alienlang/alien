@@ -2972,11 +2972,25 @@
                            (not (xa-air-ptw-call-args-ok-p pl2 (list (list 'var "v0") (list 'var "v3")) pst 'f64))
                            (xa-air-ptw-call-args-ok-p pl1 (list (list 'var "v3")) pst 'f64)
                            (equal (xa-air-ptw-meet-val (cons 'f64 "p0") (cons 'f64 "p1")) (cons 'f64 nil))
-                           (equal (xa-air-ptw-meet-val (cons 'f64 "p0") (cons 'f64 "p0")) (cons 'f64 "p0")))))
+                           (equal (xa-air-ptw-meet-val (cons 'f64 "p0") (cons 'f64 "p0")) (cons 'f64 "p0"))))
+         (s-rg (cat "(air-module c3_sl_retguard\n"
+                    "  (func lp_any ((x val) (n i64)) -> (val) (attrs (effects div) loop-opt)\n"
+                    "    (block e ((x val) (n i64)) (jump (h x n)))\n"
+                    "    (block h ((px val) (pn i64)) (attrs loop-header) (= (c b1) (l.le pn (i 0))) (br c d s))\n"
+                    "    (block s () (= (nn i64) (l.sub pn (i 1))) (jump (h px nn)))\n"
+                    "    (block d () (ret px)))\n"
+                    "  (func caller ((v val) (n i64)) -> (val) (attrs (effects trap div) loop-opt)\n"
+                    "    (block e ((v val) (n i64)) (tailcall (sym lp_any) v n (attr ret-guard \"fix\")))))\n"))
+         (p-rg (xa-air-parse-str s-rg))
+         (fns-rg (if (xa-air-err-p p-rg) nil (xa-air-opt-l-inline-straight-mod (xa-air-mod-funcs (cdr p-rg)))))
+         (fc-rg (if (null fns-rg) nil (xa-air-opt-st-find-fn-loop fns-rg "caller")))
+         (vr-rg (if (null fns-rg) nil (xa-air-verify-mod (xa-air-mk-mod "c3_sl_retguard" nil fns-rg nil))))
+         (rg-ok (and (not (null fc-rg)) (not (null vr-rg)) (not (null (car vr-rg))) (fx= (xa-air-opt-st-count-callee fc-rg "lp_any") 1))))
     (append
       (xa-air-opt-licm-st-fails
         (list (xa-air-opt-licm-st-check dp-ok "r496-dp-raw-vec-set-no-vl-cse")
               (xa-air-opt-licm-st-check pw-ok "r496-pwf-chain-lenof-fact-subst")
-              (xa-air-opt-licm-st-check ptw-prov-ok "ptw-provenance-alias-guard"))
+              (xa-air-opt-licm-st-check ptw-prov-ok "ptw-provenance-alias-guard")
+              (xa-air-opt-licm-st-check rg-ok "c3-sl-loop-retguard-fix-kept"))
         nil)
       (xa-air-opt-l-c3-selftest))))
