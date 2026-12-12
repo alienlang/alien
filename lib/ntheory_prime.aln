@@ -304,13 +304,19 @@
       (if (or (fx< j 0) (fx>= j end)) out
         (base-fill v (fx+ j 1) end (fx+ k 1) (i32-vec-set out k (fx+ (fx* 2 j) 1))))))
 
+  ;; Counts unmarked odd lanes in v[i..end) for prefix prime extraction when n < full sieve limit.
+  (def- count-odd-zeros ((v u8-vec) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc (count-odd-zeros v (fx+ i 1) end (fx+ acc (fx- 1 (u8-vec-ref v i))))))
+
   ;; The packed array is no larger than the already validated base domain. Lanes 1..end-1 hold the odd candidates
   ;; (lane 0 is 1 and never marked); only an even n has one more lane, past n.
   (def- base-primes ((v u8-vec) (n i64)) -> i32-vec
     (if (fx< n 2) (i32-vec-make 0 0)
-      (let* ((end (fx/ (fx+ n 1) 2)) (len (u8-vec-len v))
-             (marked (fx- (ix (u8-vec-sum v)) (if (fx> len end) (u8-vec-ref v (fx- len 1)) 0))))
-        (base-fill v 1 end 1 (i32-vec-make (fx- end marked) 2)))))
+      (let* ((end (fx/ (fx+ n 1) 2)) (vlen (u8-vec-len v))
+             (cnt (if (fx>= (fx+ end 1) vlen)
+                    (fx- end (fx- (ix (u8-vec-sum v)) (if (fx> vlen end) (u8-vec-ref v (fx- vlen 1)) 0)))
+                    (fx+ 1 (count-odd-zeros v 1 end 0)))))
+        (base-fill v 1 end 1 (i32-vec-make cnt 2)))))
 
   ;; The eight residues coprime to 30, in their bit order.
   (def- residue ((k i64)) -> i64 (at #(1 7 11 13 17 19 23 29) k))
@@ -624,97 +630,133 @@
     (ntheory-sieve-range lim 2 n))
 
   ;; Pi lookup state is private and only built after the complete table sizing check.
-  (struct LehmerTables (primes i32-vec) (pi i32-vec) (phi i32-vec))
+  ;; pi stores odd-indexed prefix counts pi(2i+1) for i in [1, (bound+1)/2), halving memory and build passes.
+  (struct LehmerTables (primes i32-vec) (pi i32-vec) (phi i32-vec) (bound i64))
+
+  ;; Lookup pi(x) for 0 <= x <= bound from the half-sized odd-indexed prefix table.
+  (defmacro pi-tbl (pi x)
+    `(let ((x# ,x)) (if (fx< x# 3) (if (fx= x# 2) 1 0) (i32-vec-ref ,pi (fxshr (fx- x# 1) 1)))))
 
   ;; pi(2i+1) for i in [i, end): c is one more than the count through the previous odd lane (2 included), so each
   ;; unmarked lane keeps it and each marked lane takes one back. One store per trip keeps the loop versioned.
-  (def- pi-odd ((out !i32-vec) (v u8-vec) (i i64) (end i64) (c i64)) -> !i32-vec
+  (def- pi-odd ((out !i32-vec) (v u8-vec) (i i64) (end i64) (c i64)) -> i32-vec
     (if (fx>= i end) out
       (let ((c2 (fx- c (u8-vec-ref v i))))
-        (pi-odd (i32-vec-set out (fx+ (fx* 2 i) 1) (fxand c2 2147483647)) v (fx+ i 1) end (fx+ c2 1)))))
+        (pi-odd (i32-vec-set out i (fxand c2 2147483647)) v (fx+ i 1) end (fx+ c2 1)))))
 
-  ;; pi(2i+2) = pi(2i+1) for i in [i, end): no even number above 2 is prime.
-  (def- pi-even ((out !i32-vec) (i i64) (end i64)) -> !i32-vec
-    (if (fx>= i end) out
-      (let ((c (i32-vec-ref out (fx+ (fx* 2 i) 1))))
-        (pi-even (i32-vec-set out (fx+ (fx* 2 i) 2) c) (fx+ i 1) end))))
-
-  ;; Prefix counts pi(x) for x in [0, bound] straight from the odd sieve lanes (bound >= 2).
+  ;; Prefix counts pi(2i+1) for i in [1, (bound+1)/2) straight from the odd sieve lanes (bound >= 2).
   (def- pi-fill ((out !i32-vec) (v u8-vec) (bound i64)) -> i32-vec
-    (pi-even (pi-odd (i32-vec-set out 2 1) v 1 (fx/ (fx+ bound 1) 2) 2) 1 (fx/ bound 2)))
+    (pi-odd out v 1 (fx/ (fx+ bound 1) 2) 2))
 
-  ;; Lane x of a row counts 1..x coprime to the primes marked in dead so far: a running count of the unmarked lanes
-  ;; (lane 0 is marked, as 0 is not counted).
-  (def- phi-row ((out !i32-vec) (dead &u8-vec) (x i64) (b i64) (c i64)) -> !i32-vec
-    (if (fx>= x 30030) out
+  ;; Lane x of a row counts 1..x coprime to the primes marked in dead so far over exact period `lim`.
+  (def- phi-row ((out !i32-vec) (dead &u8-vec) (x i64) (lim i64) (b i64) (c i64)) -> !i32-vec
+    (if (fx>= x lim) out
       (let ((c2 (fx- c (u8-vec-ref dead x))))
-        (phi-row (i32-vec-set out (fx+ b x) (fxand c2 2147483647)) dead (fx+ x 1) b (fx+ c2 1)))))
+        (phi-row (i32-vec-set out (fx+ b x) (fxand c2 2147483647)) dead (fx+ x 1) lim b (fx+ c2 1)))))
 
-  ;; Row a (lanes 30030a + x) is phi(x, a) on the 30030-integer period for the first six primes: fill it, then mark the
-  ;; multiples of the next prime for row a + 1. No division is needed, unlike the Legendre recurrence.
-  (def- phi-rows ((out !i32-vec) (dead !u8-vec) (ps i32-vec) (a i64)) -> i32-vec
-    (let (((o2 !i32-vec) (phi-row out dead 0 (fx* a 30030) 1)))
-      (if (fx= a 6) o2 (phi-rows o2 (mark-run dead 0 30030 (i32-vec-ref ps a)) ps (fx+ a 1)))))
+  ;; Builds compact exact-period phi tables for a=3 (30), a=4 (210), a=5 (2310), a=6 (30030) packed into 32580 lanes.
+  (def- build-phi-compact () -> i32-vec
+    (let* (((d0 !u8-vec) (u8-vec-set (u8-vec-make 30030 0) 0 1))
+           ((d1 !u8-vec) (mark-run (mark-run (mark-run d0 0 30030 2) 0 30030 3) 0 30030 5))
+           ((o0 !i32-vec) (phi-row (i32-vec-make 32580 0) d1 0 30 0 1))
+           ((d2 !u8-vec) (mark-run d1 0 30030 7))
+           ((o1 !i32-vec) (phi-row o0 d2 0 210 30 1))
+           ((d3 !u8-vec) (mark-run d2 0 30030 11))
+           ((o2 !i32-vec) (phi-row o1 d3 0 2310 240 1))
+           ((d4 !u8-vec) (mark-run d3 0 30030 13)))
+      (phi-row o2 d4 0 30030 2550 1)))
 
-  ;; Build once so nth-prime binary search can reuse both tables.
+  ;; Build once so nth-prime binary search can reuse both tables; only extract primes up to max(sqrt(n), 17).
   (def- pi-tables ((n i64) (bound i64)) -> LehmerTables
-    (let* ((v (odd-marks bound)) (ps (base-primes v bound))
-           (pi (pi-fill (i32-vec-make (fx+ bound 1) 0) v bound))
-           (phi (if (fx<= n bound) (i32-vec-make 0 0)
-                  (phi-rows (i32-vec-make 210210 0) (u8-vec-set (u8-vec-make 30030 0) 0 1) ps 0))))
-      (make-lehmertables ps pi phi)))
+    (let* ((v (odd-marks bound))
+           (r0 (if (fx<= n bound) 17 (let ((r (fsqrt n))) (if (fx< r 17) 17 r))))
+           (pmax (if (fx< r0 bound) r0 bound))
+           (ps (base-primes v pmax))
+           (pi (pi-fill (i32-vec-make (fx+ (fx/ (fx+ bound 1) 2) 1) 0) v bound))
+           (phi (if (fx<= n bound) (i32-vec-make 0 0) (build-phi-compact))))
+      (make-lehmertables ps pi phi bound)))
 
-  ;; phi(x, a) for a <= 6 from the period table.
+  ;; phi(x, a) for 0 <= a <= 6 using closed forms (a<=2) and exact-period tables (a=3..6) with single-div remainders.
   (def- phi6 ((x i64) (a i64) (ph i32-vec)) -> i64
-    (let ((b (fx* a 30030)))
-      (fx+ (i32-vec-ref ph (fx+ b (fxmod x 30030))) (fx* (fx/ x 30030) (i32-vec-ref ph (fx+ b 30029))))))
+    (cond
+      ((fx= a 6)
+       (if (fx< x 30030) (i32-vec-ref ph (fx+ 2550 x))
+         (let ((q (fx/ x 30030))) (fx+ (i32-vec-ref ph (fx+ 2550 (fx- x (fx* q 30030)))) (fx* q 5760)))))
+      ((fx= a 5)
+       (if (fx< x 2310) (i32-vec-ref ph (fx+ 240 x))
+         (let ((q (fx/ x 2310))) (fx+ (i32-vec-ref ph (fx+ 240 (fx- x (fx* q 2310)))) (fx* q 480)))))
+      ((fx= a 4)
+       (if (fx< x 210) (i32-vec-ref ph (fx+ 30 x))
+         (let ((q (fx/ x 210))) (fx+ (i32-vec-ref ph (fx+ 30 (fx- x (fx* q 210)))) (fx* q 48)))))
+      ((fx= a 3)
+       (if (fx< x 30) (i32-vec-ref ph x)
+         (let ((q (fx/ x 30))) (fx+ (i32-vec-ref ph (fx- x (fx* q 30))) (fx* q 8)))))
+      ((fx= a 2)
+       (let* ((q (fx/ x 6))
+              (r (fx- x (fx* q 6))))
+         (fx+ (fx* q 2)
+           (cond
+             ((fx= r 0) 0)
+             ((fx< r 5) 1)
+             (t 2)))))
+      ((fx= a 1) (fxshr (fx+ x 1) 1))
+      (t x)))
 
   ;; After sieving by a primes, only 1 and primes greater than p[a-1] survive below p[a-1]^2. Past both cutoffs of
   ;; level a they fail at every lower level too, so the first Legendre term unrolls into a loop (phi-sum).
-  (def- phi ((x i64) (a i64) (ps i32-vec) (pi i32-vec) (ph i32-vec)) -> i64
+  (def- phi ((x i64) (a i64) (ps i32-vec) (pi i32-vec) (ph i32-vec) (bound i64)) -> i64
     (cond ((or (fx<= x 1) (fx= a 0)) x)
       ((fx<= a 6) (phi6 x a ph))
       (t (let ((p (i32-vec-ref ps (fx- a 1))))
            (cond ((fx<= x p) 1)
-             ((and (fx< x (i32-vec-len pi)) (fx< x (fx* p p))) (fx+ (fx- (i32-vec-ref pi x) a) 1))
-             (t (phi-sum x a ps pi ph (phi6 x 6 ph))))))))
+             ((and (fx<= x bound) (fx< x (fx* p p))) (fx+ (fx- (pi-tbl pi x) a) 1))
+             (t (phi-sum x a ps pi ph bound (phi6 x 6 ph))))))))
 
-  ;; phi(x, a) = phi(x, 6) - sum over b = a down to 7 of phi(x / p[b-1], b - 1), in exact integers.
-  (def- phi-sum ((x i64) (b i64) (ps i32-vec) (pi i32-vec) (ph i32-vec) (acc i64)) -> i64
+  ;; phi(x, a) = phi(x, 6) - sum over b = a down to 7 of phi(x / p[b-1], b - 1), inlining base cases to cut calls.
+  (def- phi-sum ((x i64) (b i64) (ps i32-vec) (pi i32-vec) (ph i32-vec) (bound i64) (acc i64)) -> i64
     (if (fx<= b 6) acc
-      (phi-sum x (fx- b 1) ps pi ph (fx- acc (phi (fx/ x (i32-vec-ref ps (fx- b 1))) (fx- b 1) ps pi ph)))))
+      (let* ((b1 (fx- b 1)) (y (fx/ x (i32-vec-ref ps b1))))
+        (cond
+          ((fx<= y 1) (phi-sum x b1 ps pi ph bound (fx- acc y)))
+          ((fx= b1 6) (phi-sum x 6 ps pi ph bound (fx- acc (phi6 y 6 ph))))
+          (t (let ((p2 (i32-vec-ref ps (fx- b1 1))))
+               (cond
+                 ((fx<= y p2) (phi-sum x b1 ps pi ph bound (fx- acc 1)))
+                 ((and (fx<= y bound) (fx< y (fx* p2 p2)))
+                  (phi-sum x b1 ps pi ph bound (fx- acc (fx+ (fx- (pi-tbl pi y) b1) 1))))
+                 (t (phi-sum x b1 ps pi ph bound (fx- acc (phi-sum y b1 ps pi ph bound (phi6 y 6 ph))))))))))))
 
   ;; pi(x) by table lookup below the prefix bound, else by Lehmer's formula.
-  (defmacro pi-of (x ps pi ph)
-    `(let ((x# ,x)) (if (fx< x# (i32-vec-len ,pi)) (i32-vec-ref ,pi x#) (lehmer x# ,ps ,pi ,ph))))
+  (defmacro pi-of (x ps pi ph bound)
+    `(let ((x# ,x)) (if (fx<= x# ,bound) (pi-tbl ,pi x#) (lehmer x# ,ps ,pi ,ph ,bound))))
 
-  ;; Subtract the second-prime contribution of one ordered pair of prime factors.
-  (def- lehmer-inner ((w i64) (j i64) (stop i64) (sum i64) (ps i32-vec) (pi i32-vec) (ph i32-vec)) -> i64
+  ;; Subtract the second-prime contribution of one ordered pair of prime factors (w / ps[j] < sqrt(x) <= bound).
+  (def- lehmer-inner ((w i64) (j i64) (stop i64) (sum i64) (ps i32-vec) (pi i32-vec)) -> i64
     (if (fx>= j stop) sum
-      (lehmer-inner w (fx+ j 1) stop (fx- sum (fx- (pi-of (fx/ w (i32-vec-ref ps j)) ps pi ph) j)) ps pi ph)))
+      (lehmer-inner w (fx+ j 1) stop (fx- sum (fx- (pi-tbl pi (fx/ w (i32-vec-ref ps j))) j)) ps pi)))
 
   ;; Count products whose smallest prime lies between x^1/4 and sqrt(x).
-  (def- lehmer-outer ((x i64) (i i64) (b i64) (c i64) (sum i64) (ps i32-vec) (pi i32-vec) (ph i32-vec)) -> i64
+  (def- lehmer-outer ((x i64) (i i64) (b i64) (c i64) (sum i64) (ps i32-vec) (pi i32-vec) (ph i32-vec) (bound i64)) -> i64
     (if (fx>= i b) sum
-      (let* ((w (fx/ x (i32-vec-ref ps i))) (s (fx- sum (pi-of w ps pi ph))))
+      (let* ((w (fx/ x (i32-vec-ref ps i))) (s (fx- sum (pi-of w ps pi ph bound))))
         (lehmer-outer x (fx+ i 1) b c
-          (if (fx< i c) (lehmer-inner w i (pi-of (fsqrt w) ps pi ph) s ps pi ph) s) ps pi ph))))
+          (if (fx< i c) (lehmer-inner w i (pi-tbl pi (fsqrt w)) s ps pi) s) ps pi ph bound))))
 
   ;; Lehmer's exact decomposition uses integer roots for every combinatorial cut.
-  (def- lehmer ((x i64) (ps i32-vec) (pi i32-vec) (ph i32-vec)) -> i64
-    (if (fx< x (i32-vec-len pi)) (i32-vec-ref pi x)
-      (let* ((root (fsqrt x)) (a (i32-vec-ref pi (fsqrt root))) (b (i32-vec-ref pi root))
-             (c (i32-vec-ref pi (ix (int-root x 3))))
+  (def- lehmer ((x i64) (ps i32-vec) (pi i32-vec) (ph i32-vec) (bound i64)) -> i64
+    (if (fx<= x bound) (pi-tbl pi x)
+      (let* ((root (fsqrt x)) (a (pi-tbl pi (fsqrt root))) (b (pi-tbl pi root))
+             (c (pi-tbl pi (ix (int-root x 3))))
              (tri (fx/ (fx* (fx- (fx+ b a) 2) (fx+ (fx- b a) 1)) 2)))
-        (lehmer-outer x a b c (fx+ (phi x a ps pi ph) tri) ps pi ph))))
+        (lehmer-outer x a b c (fx+ (phi x a ps pi ph bound) tri) ps pi ph bound))))
 
   ;; Lehmer's count with the tables of one pi-tables build.
   (def- lehmer-count ((x i64) (tab LehmerTables)) -> i64
-    (lehmer x (lehmertables-primes tab) (lehmertables-pi tab) (lehmertables-phi tab)))
+    (lehmer x (lehmertables-primes tab) (lehmertables-pi tab) (lehmertables-phi tab) (lehmertables-bound tab)))
 
   ;; A dense prefix makes recursive Lehmer lookups cheap. It must cover at least sqrt(n).
   (def- pi-bound ((n i64) (cap i64)) -> i64
-    (let* ((root (fsqrt n)) (hi (if (fx> root 500000) root 500000))
+    (let* ((root (fsqrt n)) (hi (if (fx> root 262144) root 262144))
            (a (if (fx< n hi) n hi)) (b (if (fx< cap (fx+ a 1)) (fx- cap 1) a)))
       (if (or (fx< b root) (and (fx< b n) (or (fx< cap 210210) (fx< b 13)))) -1 b)))
 
