@@ -573,7 +573,34 @@
             ((res/Ok f)
              (match (svg/svg-render-opts nest-svg 16 16 (svg/svg-default-limits) f)
                ((res/Ok _) t)
-               ((res/Err _) nil)))))))))
+               ((res/Err _) nil))))))
+      (no-raise! "raster_path extreme finite arc radii stay finite (no rx^2*ry^2 NaN)"
+        (lambda () -> bool
+          (let* ((lim (rp/raster-default-limits))
+                 (p-tiny (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e-160 1.0e-160 0.0 nil t 10.0 0.0))
+                 (p-huge (rp/path-arc-to (rp/path-move-to (rp/path-empty) 0.0 0.0) 1.0e100 1.0e100 0.0 nil t 10.0 0.0)))
+            (and (res/ok-p (rp/path-flatten-edges p-tiny 0.5 lim))
+                 (res/ok-p (rp/path-flatten-edges p-huge 0.5 lim))))))
+      (no-raise! "ttf rejects overlong/surrogate UTF-8 and extreme px-size cleanly"
+        (lambda () -> bool
+          (match (ttf/ttf-parse (seed-ttf))
+            ((res/Err _) nil)
+            ((res/Ok f)
+             (let* ((ov3 (cat (bytes-byte 224) (bytes-byte 129) (bytes-byte 129)))
+                    (ov4 (cat (bytes-byte 240) (bytes-byte 128) (bytes-byte 129) (bytes-byte 129)))
+                    (sur (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+                    (hi4 (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))
+                    (pa (ttf/ttf-text-path f "A" 0.0 10.0 12.0))
+                    (p3 (ttf/ttf-text-path f ov3 0.0 10.0 12.0))
+                    (p4 (ttf/ttf-text-path f ov4 0.0 10.0 12.0))
+                    (ps (ttf/ttf-text-path f sur 0.0 10.0 12.0))
+                    (ph (ttf/ttf-text-path f hi4 0.0 10.0 12.0)))
+               (and (res/ok-p pa) (res/ok-p p3) (res/ok-p p4) (res/ok-p ps) (res/ok-p ph)
+                    ;; Overlong sequences decode as 3/4 U+FFFD bytes, not single ASCII 'A' (so command counts differ or 0-gid).
+                    (not (equal (ttf/ttf-measure-text f ov3 12.0) (ttf/ttf-measure-text f "A" 12.0)))
+                    (not (equal (ttf/ttf-measure-text f ov4 12.0) (ttf/ttf-measure-text f "A" 12.0)))
+                    (is-err? (ttf/ttf-glyph-path f 1 0.0 0.0 1.0e308))
+                    (is-err? (ttf/ttf-text-path-bounded f "A" 0.0 0.0 1.0e308 1000)))))))))))
 
 ;; Default test entry point: crafted hostile cases + adversarial review regressions + 4,000 mutants.
 (def main () -> str (!io !try)
