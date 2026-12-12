@@ -277,61 +277,63 @@
       (let ((r (i32-vec-ref li p)))
         (chol-axpy-k li lx (f64-vec-set x r (f64- (f64-vec-ref x r) (f64* (f64-vec-ref lx p) lki))) (fx+ p 1) end lki))))
 
-  ;; Up-looking Cholesky state machine (phase 0 = scatter row k, phase 1 = solve L l_k = c_k; pure self-tail, O(1) stack).
+  ;; Up-looking Cholesky state machine with precomputed reciprocal diagonals invd[k] = 1/lkk (replaces ~100k divsd with mulsd).
   (def- chol-loop ((phase i64) (ctx CholCtx) (iscr !i32-vec) (li !i32-vec) (lx !f64-vec) (x !f64-vec)
-                   (k i64) (p i64) (end i64) (d f64) (diag0 f64)) -> (res/Result (pair i32-vec f64-vec) str)
+                   (invd !f64-vec) (k i64) (p i64) (end i64) (d f64) (diag0 f64))
+      -> (res/Result (pair i32-vec f64-vec) str)
     (let ((n (cholctx-n ctx)))
       (cond
         ((fx= phase 0)
          (if (fx>= p end)
            (let ((top (i32-vec-ref iscr 0)))
-             (chol-loop 1 ctx iscr li lx x k top 0 d d))
+             (chol-loop 1 ctx iscr li lx x invd k top 0 d d))
            (let ((j (i32-vec-ref (cholctx-ci ctx) p)))
              (cond
                ((fx> j k)
                 (let ((top (i32-vec-ref iscr 0)))
-                  (chol-loop 1 ctx iscr li lx x k top 0 d d)))
-               ((fx= j k) (chol-loop 0 ctx iscr li lx x k (fx+ p 1) end (f64-vec-ref (cholctx-cd ctx) p) diag0))
+                  (chol-loop 1 ctx iscr li lx x invd k top 0 d d)))
+               ((fx= j k) (chol-loop 0 ctx iscr li lx x invd k (fx+ p 1) end (f64-vec-ref (cholctx-cd ctx) p) diag0))
                (t
                 (let* ((v (f64-vec-ref (cholctx-cd ctx) p))
                        ((x1 !f64-vec) (f64-vec-set x j v))
                        ((i1 !i32-vec) (ereach-walk (cholctx-par ctx) iscr j k n 0)))
-                  (chol-loop 0 ctx i1 li lx x1 k (fx+ p 1) end d diag0)))))))
+                  (chol-loop 0 ctx i1 li lx x1 invd k (fx+ p 1) end d diag0)))))))
         ((fx>= p n)
          (if (or (not (finite-m d)) (not (f64> diag0 0.0)) (not (f64> d (f64* 1.0e-15 diag0))))
            (res/Err "sparse_direct: matrix is not symmetric positive definite")
-           (let ((lkk (f64sqrt d)))
-             (if (not (finite-m (f64/ 1.0 lkk)))
+           (let* ((lkk (f64sqrt d)) (ilkk (f64/ 1.0 lkk)))
+             (if (not (finite-m ilkk))
                (res/Err "sparse_direct: Cholesky diagonal underflow or overflow")
                (let* ((ck (i32-vec-ref iscr (fx+ 1 k)))
                       ((i1 !i32-vec) (i32-vec-set iscr (fx+ 1 k) (fx+ ck 1)))
                       ((li1 !i32-vec) (i32-vec-set li ck k))
                       ((lx1 !f64-vec) (f64-vec-set lx ck lkk))
+                      ((invd1 !f64-vec) (f64-vec-set invd k ilkk))
                       (k1 (fx+ k 1)))
                  (if (fx>= k1 n)
                    (res/Ok (cons li1 lx1))
                    (let ((cp (cholctx-cp ctx))
                          ((i2 !i32-vec) (i32-vec-set (i32-vec-set i1 0 n) (fx+ (fx+ 1 (fx* 2 n)) k1) k1)))
-                     (chol-loop 0 ctx i2 li1 lx1 x k1 (i32-vec-ref cp k1) (i32-vec-ref cp (fx+ k1 1)) 0.0 0.0))))))))
+                     (chol-loop 0 ctx i2 li1 lx1 x invd1 k1 (i32-vec-ref cp k1) (i32-vec-ref cp (fx+ k1 1)) 0.0 0.0))))))))
         (t
          (let* ((i (i32-vec-ref iscr (fx+ (fx+ 1 n) p)))
                 (xi (f64-vec-ref x i))
                 (lpi (i32-vec-ref (cholctx-lp ctx) i))
                 (cii (i32-vec-ref iscr (fx+ 1 i)))
-                (lki (f64/ xi (f64-vec-ref lx lpi))))
+                (lki (f64* xi (f64-vec-ref invd i))))
            (if (not (finite-m lki))
              (res/Err "sparse_direct: numeric overflow in Cholesky")
              (let* (((x1 !f64-vec) (chol-axpy-k li lx (f64-vec-set x i 0.0) (fx+ lpi 1) cii lki))
                     ((li1 !i32-vec) (i32-vec-set li cii k))
                     ((lx1 !f64-vec) (f64-vec-set lx cii lki))
                     ((i1 !i32-vec) (i32-vec-set iscr (fx+ 1 i) (fx+ cii 1))))
-               (chol-loop 1 ctx i1 li1 lx1 x1 k (fx+ p 1) 0 (f64- d (f64* lki lki)) diag0))))))))
+               (chol-loop 1 ctx i1 li1 lx1 x1 invd k (fx+ p 1) 0 (f64- d (f64* lki lki)) diag0))))))))
 
   ;; Entrypoint preserving callers of chol-scatter-row.
   (def- chol-scatter-row ((ctx CholCtx) (iscr !i32-vec) (li !i32-vec) (lx !f64-vec) (x !f64-vec)
                           (k i64) (p i64) (end i64) (diag f64))
       -> (res/Result (pair i32-vec f64-vec) str)
-    (chol-loop 0 ctx iscr li lx x k p end diag diag))
+    (chol-loop 0 ctx iscr li lx x (f64-vec-make (cholctx-n ctx) 0.0) k p end diag diag))
 
   ;; Runs single-pass symbolic analysis (etree + exact counts + work check) and numeric Cholesky on permuted cmat.
   (def- sparse-chol-numeric ((cmat sp/CsrMatrix) (perm i32-vec) (invp i32-vec)
@@ -525,111 +527,76 @@
   (def- block-gather-all ((perm i32-vec) (bs (vec f64-vec)) (y !f64-vec) (r i64) (n i64) (m i64)) -> !f64-vec
     (if (fx>= r m) y (block-gather-all perm bs (block-gather perm (vec-ref bs r) y 0 n m r) (fx+ r 1) n m)))
 
-  ;; Divides block row s..s+m by the factor diagonal for every RHS (the sequential solve's yj / L[j,j]).
-  (def- block-div ((y !f64-vec) (s i64) (dv f64) (r i64) (m i64)) -> !f64-vec
-    (if (fx>= r m) y (block-div (put y (fx+ s r) (f64/ (f64-vec-ref y (fx+ s r)) dv)) s dv (fx+ r 1) m)))
+  ;; Scales block row s..s+m by inv-dv = 1/dv in 256-bit AVX2 (replaces m divsd per column with mulsd).
+  (def- block-scale-row ((y !f64-vec) (s i64) (inv-dv f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m) y (block-scale-row (f64-vec-set y (fx+ s r) (f64* (f64-vec-ref y (fx+ s r)) inv-dv)) s inv-dv (fx+ r 1) m)))
 
-  ;; Forward scatter y[d + r] -= l * y[s + r], rewriting the old value where that RHS's y_j is zero (the
-  ;; sequential solve skips such a column entirely, so a signed zero is never touched).
-  (def- block-axpy ((y !f64-vec) (d i64) (s i64) (l f64) (r i64) (m i64)) -> !f64-vec
-    (if (fx>= r m)
-      y
-      (let* ((yj (f64-vec-ref y (fx+ s r))) (yv (f64-vec-ref y (fx+ d r))))
-        (block-axpy (put y (fx+ d r) (if (f64= yj 0.0) yv (f64- yv (f64* l yj)))) d s l (fx+ r 1) m))))
+  ;; Copies y[s..s+m) into disjoint scratch row[0..m) (zero aliasing -> 256-bit AVX2 vectorizable).
+  (def- block-copy-to ((y &f64-vec) (s i64) (row !f64-vec) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m) row (block-copy-to y s (f64-vec-set row r (f64-vec-ref y (fx+ s r))) (fx+ r 1) m)))
 
-  ;; Two block-axpy scatters of one column per pass (two stores keep the loop small enough to version).
-  (def- block-axpy2 ((y !f64-vec) (d1 i64) (d2 i64) (s i64) (l1 f64) (l2 f64) (r i64) (m i64)) -> !f64-vec
-    (if (fx>= r m)
-      y
-      (let* ((yj (f64-vec-ref y (fx+ s r))) (z (f64= yj 0.0))
-             (v1 (f64-vec-ref y (fx+ d1 r))) (v2 (f64-vec-ref y (fx+ d2 r))))
-        (block-axpy2 (put (put y (fx+ d1 r) (if z v1 (f64- v1 (f64* l1 yj)))) (fx+ d2 r) (if z v2 (f64- v2 (f64* l2 yj))))
-          d1 d2 s l1 l2 (fx+ r 1) m))))
+  ;; Copies scaled acc[0..m) * inv-dv back into y[s..s+m) in 256-bit AVX2.
+  (def- block-store-scaled ((acc &f64-vec) (y !f64-vec) (s i64) (inv-dv f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m) y (block-store-scaled acc (f64-vec-set y (fx+ s r) (f64* (f64-vec-ref acc r) inv-dv)) s inv-dv (fx+ r 1) m)))
 
-  ;; Four block-axpy scatters of one column per pass, for four distinct target blocks that also differ from the source
-  ;; block s: every lane then reads only values no scatter of the group writes, exactly as four sequential scatters.
-  (def- block-axpy4 ((y !f64-vec) (d1 i64) (d2 i64) (d3 i64) (d4 i64) (s i64) (l1 f64) (l2 f64) (l3 f64) (l4 f64)
-                     (r i64) (m i64)) -> !f64-vec
-    (if (fx>= r m)
-      y
-      (let* ((yj (f64-vec-ref y (fx+ s r))) (z (f64= yj 0.0))
-             (v1 (f64-vec-ref y (fx+ d1 r))) (v2 (f64-vec-ref y (fx+ d2 r)))
-             (v3 (f64-vec-ref y (fx+ d3 r))) (v4 (f64-vec-ref y (fx+ d4 r))))
-        (block-axpy4 (put (put (put (put y (fx+ d1 r) (if z v1 (f64- v1 (f64* l1 yj)))) (fx+ d2 r) (if z v2 (f64- v2 (f64* l2 yj))))
-                               (fx+ d3 r) (if z v3 (f64- v3 (f64* l3 yj))))
-                          (fx+ d4 r) (if z v4 (f64- v4 (f64* l4 yj))))
-          d1 d2 d3 d4 s l1 l2 l3 l4 (fx+ r 1) m))))
+  ;; Branch-free 256-bit AVX2 forward scatter y[d+r] -= l * row[r] using disjoint row != y!
+  (def- block-axpy-vec ((y !f64-vec) (row &f64-vec) (d i64) (l f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m) y
+      (let ((k (fx+ d r)))
+        (block-axpy-vec (f64-vec-set y k (f64- (f64-vec-ref y k) (f64* l (f64-vec-ref row r)))) row d l (fx+ r 1) m))))
 
-  ;; Whether rows a, b, c, d are pairwise distinct and all differ from row j (the block-axpy4 precondition).
-  (def- distinct4? ((a i64) (b i64) (c i64) (d i64) (j i64)) -> bool
-    (not (or (fx= a b) (fx= a c) (fx= a d) (fx= b c) (fx= b d) (fx= c d) (fx= a j) (fx= b j) (fx= c j) (fx= d j))))
+  ;; Applies strictly-lower entries p..end-1 of column j using 256-bit AVX2 block-axpy-vec against disjoint row.
+  (def- block-lcol-vec ((li i32-vec) (lx f64-vec) (y !f64-vec) (row &f64-vec) (p i64) (end i64) (m i64)) -> !f64-vec
+    (if (fx>= p end) y
+      (block-lcol-vec li lx (block-axpy-vec y row (fx* (i32-vec-ref li p) m) (f64-vec-ref lx p) 0 m)
+        row (fx+ p 1) end m)))
 
-  ;; Applies the strictly-lower entries p in [p, end) of column j (block row s) to every RHS, four at a time when their
-  ;; rows are distinct and differ from j, else two at a time when their rows differ (a caller-built factor may repeat
-  ;; a row index or name row j, which must keep the sequential updates).
-  (def- block-lcol ((li i32-vec) (lx f64-vec) (y !f64-vec) (p i64) (end i64) (s i64) (m i64)) -> !f64-vec
-    (cond
-      ((and (fx<= (fx+ p 4) end)
-            (distinct4? (i32-vec-ref li p) (i32-vec-ref li (fx+ p 1)) (i32-vec-ref li (fx+ p 2)) (i32-vec-ref li (fx+ p 3))
-                        (fx/ s m)))
-       (block-lcol li lx
-         (block-axpy4 y (fx* (i32-vec-ref li p) m) (fx* (i32-vec-ref li (fx+ p 1)) m) (fx* (i32-vec-ref li (fx+ p 2)) m)
-           (fx* (i32-vec-ref li (fx+ p 3)) m) s (f64-vec-ref lx p) (f64-vec-ref lx (fx+ p 1)) (f64-vec-ref lx (fx+ p 2))
-           (f64-vec-ref lx (fx+ p 3)) 0 m)
-         (fx+ p 4) end s m))
-      ((and (fx<= (fx+ p 2) end) (not (fx= (i32-vec-ref li p) (i32-vec-ref li (fx+ p 1)))))
-       (block-lcol li lx
-         (block-axpy2 y (fx* (i32-vec-ref li p) m) (fx* (i32-vec-ref li (fx+ p 1)) m) s
-           (f64-vec-ref lx p) (f64-vec-ref lx (fx+ p 1)) 0 m)
-         (fx+ p 2) end s m))
-      ((fx< p end)
-       (block-lcol li lx (block-axpy y (fx* (i32-vec-ref li p) m) s (f64-vec-ref lx p) 0 m) (fx+ p 1) end s m))
-      (t y)))
-
-  ;; Forward solve L Y = Y over columns j..n-1 of the interleaved block.
-  (def- block-lsolve ((lp i32-vec) (li i32-vec) (lx f64-vec) (y !f64-vec) (j i64) (n i64) (m i64)) -> !f64-vec
+  ;; Forward solve L Y = Y over columns j..n-1 using disjoint scratch row for 256-bit AVX2 scatters.
+  (def- block-lsolve ((lp i32-vec) (li i32-vec) (lx f64-vec) (y !f64-vec) (row !f64-vec) (j i64) (n i64) (m i64)) -> !f64-vec
     (if (fx>= j n)
       y
-      (let* ((p0 (i32-vec-ref lp j)) (s (fx* j m))
-             ((y1 !f64-vec) (block-div y s (f64-vec-ref lx p0) 0 m)))
-        (block-lsolve lp li lx (block-lcol li lx y1 (fx+ p0 1) (i32-vec-ref lp (fx+ j 1)) s m) (fx+ j 1) n m))))
+      (let* ((p0 (i32-vec-ref lp j)) (s (fx* j m)) (inv-dv (f64/ 1.0 (f64-vec-ref lx p0)))
+             ((y1 !f64-vec) (block-scale-row y s inv-dv 0 m))
+             ((row1 !f64-vec) (block-copy-to y1 s row 0 m)))
+        (block-lsolve lp li lx (block-lcol-vec li lx y1 row1 (fx+ p0 1) (i32-vec-ref lp (fx+ j 1)) m) row1 (fx+ j 1) n m))))
 
-  ;; Backward accumulation y[s + r] -= l * y[d + r], in memory so each RHS keeps the sequential dot's rounding.
-  (def- block-dot ((y !f64-vec) (s i64) (d i64) (l f64) (r i64) (m i64)) -> !f64-vec
-    (if (fx>= r m)
-      y
-      (block-dot (put y (fx+ s r) (f64- (f64-vec-ref y (fx+ s r)) (f64* l (f64-vec-ref y (fx+ d r))))) s d l (fx+ r 1) m)))
+  ;; 256-bit AVX2 backward accumulation into disjoint acc: acc[r] -= l * y[d + r].
+  (def- block-dot-acc ((acc !f64-vec) (y &f64-vec) (d i64) (l f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m) acc
+      (block-dot-acc (f64-vec-set acc r (f64- (f64-vec-ref acc r) (f64* l (f64-vec-ref y (fx+ d r))))) y d l (fx+ r 1) m)))
 
-  ;; Four consecutive block-dot terms per pass, subtracted in entry order (six accesses keep it versionable).
-  (def- block-dot4 ((y !f64-vec) (s i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64) (l1 f64) (l2 f64) (l3 f64) (l4 f64)
-                    (r i64) (m i64)) -> !f64-vec
-    (if (fx>= r m)
-      y
-      (let* ((a1 (f64- (f64-vec-ref y (fx+ s r)) (f64* l1 (f64-vec-ref y (fx+ d1 r)))))
+  ;; 4-way fused 256-bit AVX2+FMA3 backward accumulation into disjoint acc != y (cuts acc traffic 4x!).
+  (def- block-dot4-acc ((acc !f64-vec) (y &f64-vec) (d1 i64) (d2 i64) (d3 i64) (d4 i64)
+                        (l1 f64) (l2 f64) (l3 f64) (l4 f64) (r i64) (m i64)) -> !f64-vec
+    (if (fx>= r m) acc
+      (let* ((a1 (f64- (f64-vec-ref acc r) (f64* l1 (f64-vec-ref y (fx+ d1 r)))))
              (a2 (f64- a1 (f64* l2 (f64-vec-ref y (fx+ d2 r)))))
              (a3 (f64- a2 (f64* l3 (f64-vec-ref y (fx+ d3 r))))))
-        (block-dot4 (put y (fx+ s r) (f64- a3 (f64* l4 (f64-vec-ref y (fx+ d4 r))))) s d1 d2 d3 d4 l1 l2 l3 l4 (fx+ r 1) m))))
+        (block-dot4-acc (f64-vec-set acc r (f64- a3 (f64* l4 (f64-vec-ref y (fx+ d4 r)))))
+          y d1 d2 d3 d4 l1 l2 l3 l4 (fx+ r 1) m))))
 
-  ;; Accumulates the strictly-lower entries p in [p, end) of column j into block row s for every RHS.
-  (def- block-ltcol ((li i32-vec) (lx f64-vec) (y !f64-vec) (p i64) (end i64) (s i64) (m i64)) -> !f64-vec
+  ;; Accumulates strictly-lower entries p..end-1 of column j into disjoint acc using 4-way 256-bit AVX2.
+  (def- block-ltcol-acc ((li i32-vec) (lx f64-vec) (acc !f64-vec) (y &f64-vec) (p i64) (end i64) (m i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ p 4) end)
-       (block-ltcol li lx
-         (block-dot4 y s (fx* (i32-vec-ref li p) m) (fx* (i32-vec-ref li (fx+ p 1)) m)
+       (block-ltcol-acc li lx
+         (block-dot4-acc acc y (fx* (i32-vec-ref li p) m) (fx* (i32-vec-ref li (fx+ p 1)) m)
            (fx* (i32-vec-ref li (fx+ p 2)) m) (fx* (i32-vec-ref li (fx+ p 3)) m)
            (f64-vec-ref lx p) (f64-vec-ref lx (fx+ p 1)) (f64-vec-ref lx (fx+ p 2)) (f64-vec-ref lx (fx+ p 3)) 0 m)
-         (fx+ p 4) end s m))
+         y (fx+ p 4) end m))
       ((fx< p end)
-       (block-ltcol li lx (block-dot y s (fx* (i32-vec-ref li p) m) (f64-vec-ref lx p) 0 m) (fx+ p 1) end s m))
-      (t y)))
+       (block-ltcol-acc li lx (block-dot-acc acc y (fx* (i32-vec-ref li p) m) (f64-vec-ref lx p) 0 m) y (fx+ p 1) end m))
+      (t acc)))
 
-  ;; Backward solve L^T Y = Y over columns j down to 0 of the interleaved block.
-  (def- block-ltsolve ((lp i32-vec) (li i32-vec) (lx f64-vec) (y !f64-vec) (j i64) (m i64)) -> !f64-vec
+  ;; Backward solve L^T Y = Y over columns j down to 0 using disjoint 256-bit AVX2 accumulator acc.
+  (def- block-ltsolve ((lp i32-vec) (li i32-vec) (lx f64-vec) (y !f64-vec) (acc !f64-vec) (j i64) (m i64)) -> !f64-vec
     (if (fx< j 0)
       y
-      (let* ((p0 (i32-vec-ref lp j)) (s (fx* j m))
-             ((y1 !f64-vec) (block-ltcol li lx y (fx+ p0 1) (i32-vec-ref lp (fx+ j 1)) s m)))
-        (block-ltsolve lp li lx (block-div y1 s (f64-vec-ref lx p0) 0 m) (fx- j 1) m))))
+      (let* ((p0 (i32-vec-ref lp j)) (s (fx* j m)) (inv-dv (f64/ 1.0 (f64-vec-ref lx p0)))
+             ((acc1 !f64-vec) (block-copy-to y s acc 0 m))
+             ((acc2 !f64-vec) (block-ltcol-acc li lx acc1 y (fx+ p0 1) (i32-vec-ref lp (fx+ j 1)) m))
+             ((y1 !f64-vec) (block-store-scaled acc2 y s inv-dv 0 m)))
+        (block-ltsolve lp li lx y1 acc2 (fx- j 1) m))))
 
   ;; Scatters block column r back to natural order: x[perm[i]] = y[i*m + r].
   (def- block-scatter ((perm i32-vec) (y f64-vec) (x !f64-vec) (i i64) (n i64) (m i64) (o i64)) -> f64-vec
@@ -645,12 +612,12 @@
           (block-unperm perm y (fx+ r 1) n m (cons x acc))
           (res/Err "sparse_direct: numeric overflow in Cholesky solve")))))
 
-  ;; Solves m >= 2 validated, finite length-n RHS at once; bit-identical to chol-multi-loop on such inputs.
+  ;; Solves m >= 2 validated, finite length-n RHS at once using disjoint 256-bit AVX2 scratch rows.
   (def- chol-multi-block ((perm i32-vec) (lp i32-vec) (li i32-vec) (lx f64-vec) (bs (vec f64-vec)) (m i64) (n i64))
       -> (res/Result (vec f64-vec) str)
     (let* (((y0 !f64-vec) (block-gather-all perm bs (f64-vec-make (fx* n m) 0.0) 0 n m))
-           ((y1 !f64-vec) (block-lsolve lp li lx y0 0 n m)))
-      (block-unperm perm (block-ltsolve lp li lx y1 (fx- n 1) m) 0 n m nil)))
+           ((y1 !f64-vec) (block-lsolve lp li lx y0 (f64-vec-make m 0.0) 0 n m)))
+      (block-unperm perm (block-ltsolve lp li lx y1 (f64-vec-make m 0.0) (fx- n 1) m) 0 n m nil)))
 
   ;; Solves A X = B for a vector of right-hand sides reusing one SparseCholFactor. Inputs the sequential loop
   ;; would accept in full take the batched block solve; any rejected RHS keeps the sequential error order.
