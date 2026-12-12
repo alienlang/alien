@@ -1624,7 +1624,7 @@ private func xaBeA64PpGap1Safe(_ xs: Any?, _ safeMin: Any?) -> Any? {
         let q = (okAlign != nil ? lo / 8 : 999)
         let lb = nth(2, i1)
         let lo1 = nth(3, i1)
-        let disjA = (!(b == 29) && lb == 29 && lo1 >= safeMin && lo1 < -8 && (!(b == 28) || lo >= 232))
+        let disjA = (b < 29 && lb == 29 && lo1 >= safeMin && lo1 < -8 && (!(b == 28) || lo >= 232))
         let disjB = (b == 29 && lo >= safeMin && lo < -16 && lb < 29 && !(lb == 16) && !(lb == 17))
         let okBase = (okAlign != nil &&
             q >= -64 &&
@@ -2589,8 +2589,8 @@ private func xaBeA64PpFwdFpLoop(_ xs: Any?, _ refl: Any?, _ safeMin: Any?, _ fm:
         } else if ((op == "stur-x" || op == "str-x") && nth(2, ins) == 29) {
             let rv = nth(1, ins)
             let off = nth(3, ins)
-            let fm1 = fm.filter { $0.key != off }
-            let fm2 = ((off >= safeMin && off < -8 && rv < 29 && !(rv == 16) && !(rv == 17)) ? fm1.merging([off: rv]) { _, new in new } : fm1)
+            let fm1 = (!((off & 7) == 0) ? [:] : fm.filter { $0.key != off })
+            let fm2 = (((off & 7) == 0 && off >= safeMin && off < -8 && rv < 29 && !(rv == 16) && !(rv == 17)) ? fm1.merging([off: rv]) { _, new in new } : fm1)
             return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm2, (ins, acc), chg)
         } else if (op == "stp-off" && nth(3, ins) == 29) {
             let rt1 = nth(1, ins)
@@ -2613,22 +2613,22 @@ private func xaBeA64PpFwdFpLoop(_ xs: Any?, _ refl: Any?, _ safeMin: Any?, _ fm:
             return xaBeA64PpFwdFpLoop(r1, refl, safeMin, fm3, (ins, acc), chg)
         } else if ((({
                     switch op {
-                    case "stur-w", "str-w", "stur-h", "str-h", "stur-b", "str-b", "stur-d", "str-d", "stur-s", "str-s", "stur-q", "str-q", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq", "stlr-x", "stlr-w", "stlr-h", "stlr-b":
+                    case "stur-x", "str-x", "stur-w", "str-w", "stur-h", "str-h", "stur-b", "str-b", "stur-d", "str-d", "stur-s", "str-s", "stur-q", "str-q", "str-rx", "str-rw", "str-rh", "str-rb", "str-rd", "str-rs", "str-rq", "stlr-x", "stlr-w", "stlr-h", "stlr-b":
                         return true
                     default:
                         return nil
                     }
                 }()) != nil &&
-                nth(2, ins) == 29) ||
+                (nth(2, ins) == 29 || nth(2, ins) == 31)) ||
             (({
                     switch op {
-                    case "stp-d-off", "stp-q-off", "stp-pre", "ldp-post":
+                    case "stp-off", "stp-d-off", "stp-q-off", "stp-pre", "ldp-post":
                         return true
                     default:
                         return nil
                     }
                 }()) != nil &&
-                nth(3, ins) == 29) ||
+                (nth(3, ins) == 29 || nth(3, ins) == 31)) ||
             ({
                 switch op {
                 case "stlxr-x", "stlxr-w", "stlxr-h", "stlxr-b", "casal-x", "casal-w", "casal-h", "casal-b", "ldaddal-x", "ldaddal-w", "ldaddal-h", "ldaddal-b", "swpal-x", "swpal-w", "swpal-h", "swpal-b", "ldsetal-x", "ldsetal-w", "ldclral-x", "ldclral-w", "adr-str-x":

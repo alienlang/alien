@@ -2269,7 +2269,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto q = al_if(al_truthy(ok_align), [&]() { return al_div(lo, int64_t{8}); }, [&]() { return int64_t{999}; });
     const auto lb = al_nth(int64_t{2}, i1);
     const auto lo1 = al_nth(int64_t{3}, i1);
-    const auto disj_a = ((!(b == int64_t{29})) &&
+    const auto disj_a = ((b < int64_t{29}) &&
       (lb == int64_t{29}) &&
       (lo1 >= safe_min) &&
       (lo1 < int64_t{-8}) &&
@@ -3586,9 +3586,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (al_nth(int64_t{2}, ins) == int64_t{29})) {
       const auto rv = al_nth(int64_t{1}, ins);
       const auto off = al_nth(int64_t{3}, ins);
-      const auto fm1 = al_del(fm, off);
+      const auto fm1 = al_if((!((off & int64_t{7}) == int64_t{0})), [&]() { return AlMap{}; }, [&]() { return al_del(fm, off); });
       const auto fm2 = [&]() -> AlVal {
-        if ((off >= safe_min) &&
+        if (((off & int64_t{7}) == int64_t{0}) &&
+          (off >= safe_min) &&
           (off < int64_t{-8}) &&
           (rv < int64_t{29}) &&
           (!(rv == int64_t{16})) &&
@@ -3660,22 +3661,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm3, al_cons(ins, acc), chg);
     } else if ((al_truthy([&]() -> AlVal {
           const auto xar_case_k = op;
-          if (al_equal(xar_case_k, al_sym("stur-w")) || al_equal(xar_case_k, al_sym("str-w")) || al_equal(xar_case_k, al_sym("stur-h")) || al_equal(xar_case_k, al_sym("str-h")) || al_equal(xar_case_k, al_sym("stur-b")) || al_equal(xar_case_k, al_sym("str-b")) || al_equal(xar_case_k, al_sym("stur-d")) || al_equal(xar_case_k, al_sym("str-d")) || al_equal(xar_case_k, al_sym("stur-s")) || al_equal(xar_case_k, al_sym("str-s")) || al_equal(xar_case_k, al_sym("stur-q")) || al_equal(xar_case_k, al_sym("str-q")) || al_equal(xar_case_k, al_sym("str-rx")) || al_equal(xar_case_k, al_sym("str-rw")) || al_equal(xar_case_k, al_sym("str-rh")) || al_equal(xar_case_k, al_sym("str-rb")) || al_equal(xar_case_k, al_sym("str-rd")) || al_equal(xar_case_k, al_sym("str-rs")) || al_equal(xar_case_k, al_sym("str-rq")) || al_equal(xar_case_k, al_sym("stlr-x")) || al_equal(xar_case_k, al_sym("stlr-w")) || al_equal(xar_case_k, al_sym("stlr-h")) || al_equal(xar_case_k, al_sym("stlr-b"))) {
+          if (al_equal(xar_case_k, al_sym("stur-x")) || al_equal(xar_case_k, al_sym("str-x")) || al_equal(xar_case_k, al_sym("stur-w")) || al_equal(xar_case_k, al_sym("str-w")) || al_equal(xar_case_k, al_sym("stur-h")) || al_equal(xar_case_k, al_sym("str-h")) || al_equal(xar_case_k, al_sym("stur-b")) || al_equal(xar_case_k, al_sym("str-b")) || al_equal(xar_case_k, al_sym("stur-d")) || al_equal(xar_case_k, al_sym("str-d")) || al_equal(xar_case_k, al_sym("stur-s")) || al_equal(xar_case_k, al_sym("str-s")) || al_equal(xar_case_k, al_sym("stur-q")) || al_equal(xar_case_k, al_sym("str-q")) || al_equal(xar_case_k, al_sym("str-rx")) || al_equal(xar_case_k, al_sym("str-rw")) || al_equal(xar_case_k, al_sym("str-rh")) || al_equal(xar_case_k, al_sym("str-rb")) || al_equal(xar_case_k, al_sym("str-rd")) || al_equal(xar_case_k, al_sym("str-rs")) || al_equal(xar_case_k, al_sym("str-rq")) || al_equal(xar_case_k, al_sym("stlr-x")) || al_equal(xar_case_k, al_sym("stlr-w")) || al_equal(xar_case_k, al_sym("stlr-h")) || al_equal(xar_case_k, al_sym("stlr-b"))) {
             return true;
           } else {
             return nullptr;
           }
         }()) &&
-        (al_nth(int64_t{2}, ins) == int64_t{29})) ||
+        ((al_nth(int64_t{2}, ins) == int64_t{29}) || (al_nth(int64_t{2}, ins) == int64_t{31}))) ||
       (al_truthy([&]() -> AlVal {
           const auto xar_case_k = op;
-          if (al_equal(xar_case_k, al_sym("stp-d-off")) || al_equal(xar_case_k, al_sym("stp-q-off")) || al_equal(xar_case_k, al_sym("stp-pre")) || al_equal(xar_case_k, al_sym("ldp-post"))) {
+          if (al_equal(xar_case_k, al_sym("stp-off")) || al_equal(xar_case_k, al_sym("stp-d-off")) || al_equal(xar_case_k, al_sym("stp-q-off")) || al_equal(xar_case_k, al_sym("stp-pre")) || al_equal(xar_case_k, al_sym("ldp-post"))) {
             return true;
           } else {
             return nullptr;
           }
         }()) &&
-        (al_nth(int64_t{3}, ins) == int64_t{29})) ||
+        ((al_nth(int64_t{3}, ins) == int64_t{29}) || (al_nth(int64_t{3}, ins) == int64_t{31}))) ||
       al_truthy([&]() -> AlVal {
         const auto xar_case_k = op;
         if (al_equal(xar_case_k, al_sym("stlxr-x")) || al_equal(xar_case_k, al_sym("stlxr-w")) || al_equal(xar_case_k, al_sym("stlxr-h")) || al_equal(xar_case_k, al_sym("stlxr-b")) || al_equal(xar_case_k, al_sym("casal-x")) || al_equal(xar_case_k, al_sym("casal-w")) || al_equal(xar_case_k, al_sym("casal-h")) || al_equal(xar_case_k, al_sym("casal-b")) || al_equal(xar_case_k, al_sym("ldaddal-x")) || al_equal(xar_case_k, al_sym("ldaddal-w")) || al_equal(xar_case_k, al_sym("ldaddal-h")) || al_equal(xar_case_k, al_sym("ldaddal-b")) || al_equal(xar_case_k, al_sym("swpal-x")) || al_equal(xar_case_k, al_sym("swpal-w")) || al_equal(xar_case_k, al_sym("swpal-h")) || al_equal(xar_case_k, al_sym("swpal-b")) || al_equal(xar_case_k, al_sym("ldsetal-x")) || al_equal(xar_case_k, al_sym("ldsetal-w")) || al_equal(xar_case_k, al_sym("ldclral-x")) || al_equal(xar_case_k, al_sym("ldclral-w")) || al_equal(xar_case_k, al_sym("adr-str-x"))) {

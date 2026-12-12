@@ -1160,24 +1160,28 @@ pub fn xa_be_a64_pp_gap1_load(xs: Val, fp_only: Val, safe_min: Val) -> Val {
                             if (!(r0 == r2)) {
                                 if (r0 < 29) {
                                     if (r2 < 29) {
-                                        if (!(b == 16)) {
-                                            if (!(b == 17)) {
-                                                if (!(r0 == b)) {
-                                                    if (!(r2 == b)) {
-                                                        al_or(
-                                                            xa_be_a64_peep_pure_reg_mid_p(i1),
-                                                            || if (b == 29) {
-                                                                if (lo >= safe_min) {
-                                                                    if (lo < -16) {
-                                                                        if al_truthy(&({
-                                                                                let __xar_case_k = head(i1);
-                                                                                if __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-b") {
-                                                                                    true
-                                                                                } else {
-                                                                                    None
-                                                                                }
-                                                                            })) {
-                                                                            ((nth(2, i1) < 29) && ((!(nth(2, i1) == 16)) && (!(nth(2, i1) == 17))))
+                                        if (b < 30) {
+                                            if (!(b == 16)) {
+                                                if (!(b == 17)) {
+                                                    if (!(r0 == b)) {
+                                                        if (!(r2 == b)) {
+                                                            al_or(
+                                                                xa_be_a64_peep_pure_reg_mid_p(i1),
+                                                                || if (b == 29) {
+                                                                    if (lo >= safe_min) {
+                                                                        if (lo < -16) {
+                                                                            if al_truthy(&({
+                                                                                    let __xar_case_k = head(i1);
+                                                                                    if __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-b") {
+                                                                                        true
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                })) {
+                                                                                ((nth(2, i1) < 29) && ((!(nth(2, i1) == 16)) && (!(nth(2, i1) == 17))))
+                                                                            } else {
+                                                                                None
+                                                                            }
                                                                         } else {
                                                                             None
                                                                         }
@@ -1187,10 +1191,10 @@ pub fn xa_be_a64_pp_gap1_load(xs: Val, fp_only: Val, safe_min: Val) -> Val {
                                                                 } else {
                                                                     None
                                                                 }
-                                                            } else {
-                                                                None
-                                                            }
-                                                        )
+                                                            )
+                                                        } else {
+                                                            None
+                                                        }
                                                     } else {
                                                         None
                                                     }
@@ -1264,7 +1268,9 @@ fn xa_be_a64_dfp_scan(xs: Val, o1: Val, o2: Val, wmask: Val, seen: Val, rem: Val
         if ((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) && (nth(2, ins) == 29)) {
             let rv = nth(1, ins);
             let off = nth(3, ins);
-            if (((off == o1) || (off == o2)) &&
+            if (!((off & 7) == 0)) {
+                None
+            } else if (((off == o1) || (off == o2)) &&
                 seen.get(off).is_none() &&
                 (rv < 29) &&
                 (!(rv == 16)) &&
@@ -1992,6 +1998,26 @@ fn xa_be_a64_wave2_selftest_a() -> Val {
         None,
         -128
     );
+    let gl_lr = xa_be_a64_pp_re_pair(
+        vec![
+            vec![sym("ldr-x"), 1, 30, 0],
+            vec![sym("add-i"), 30, 30, 8],
+            vec![sym("ldr-x"), 2, 30, 8],
+            vec![sym("ret")]
+        ],
+        None,
+        -128
+    );
+    let gs_sp = xa_be_a64_pp_re_pair(
+        vec![
+            vec![sym("str-x"), 1, 31, 0],
+            vec![sym("ldur-x"), 2, 29, -32],
+            vec![sym("str-x"), 2, 31, 8],
+            vec![sym("ret")]
+        ],
+        None,
+        -128
+    );
     let rm_ok = xa_be_a64_pp_clean_rev_mov(vec![
         vec![sym("mov-rr"), 1, 2],
         vec![sym("mov-rr"), 2, 1],
@@ -2013,6 +2039,44 @@ fn xa_be_a64_wave2_selftest_a() -> Val {
         vec![sym("stur-x"), 3, 29, -32],
         vec![sym("ret")]
     ], -128);
+    let df_ua = xa_be_a64_pp_fold_dead_fp_st(vec![
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("stp-off"), 16, 19, 29, -6],
+        vec![sym("stur-x"), 5, 29, -44],
+        vec![sym("stur-x"), 0, 29, -48],
+        vec![sym("ret")]
+    ], -128);
+    let fp_sp = xa_be_a64_pp_fwd_fp_reloads(
+        vec![
+            vec![sym("lbl"), "f"],
+            vec![sym("stur-x"), 1, 29, -32],
+            vec![sym("str-x"), 2, 31, 0],
+            vec![sym("ldur-x"), 3, 29, -32],
+            vec![sym("ret")]
+        ],
+        -128
+    );
+    let fp_sp2 = xa_be_a64_pp_fwd_fp_reloads(
+        vec![
+            vec![sym("lbl"), "f"],
+            vec![sym("stur-x"), 1, 29, -32],
+            vec![sym("stp-off"), 2, 4, 31, 0],
+            vec![sym("ldur-x"), 3, 29, -32],
+            vec![sym("ret")]
+        ],
+        -128
+    );
+    let fp_ua = xa_be_a64_pp_fwd_fp_reloads(
+        vec![
+            vec![sym("lbl"), "f"],
+            vec![sym("stur-x"), 1, 29, -32],
+            vec![sym("stur-x"), 2, 29, -28],
+            vec![sym("ldur-x"), 3, 29, -32],
+            vec![sym("ret")]
+        ],
+        -128
+    );
     if al_truthy(&(xa_be_a64_ir_has_op_p(sc_ok, sym("cmp-r-lsl")))) {
         if (!(al_truthy(&(xa_be_a64_ir_has_op_p(sc_mi, sym("cmp-r-lsl")))))) {
             if (!(al_truthy(&(xa_be_a64_ir_has_op_p(sc_lv, sym("cmp-r-lsl")))))) {
@@ -2028,9 +2092,33 @@ fn xa_be_a64_wave2_selftest_a() -> Val {
                                                     if al_truthy(&(xa_be_a64_ir_has_exact_op_p(gl_ok, vec![sym("ldp-off"), 1, 2, 3, 0]))) {
                                                         if (!(al_truthy(&(xa_be_a64_ir_has_op_p(gl_mk, sym("ldp-off")))))) {
                                                             if (!(al_truthy(&(xa_be_a64_ir_has_op_p(gl_eq, sym("ldp-off")))))) {
-                                                                if (rm_ok == vec![vec![sym("mov-rr"), 1, 2], vec![sym("ret")]]) {
-                                                                    if al_truthy(&(xa_be_a64_ir_has_exact_op_p(df_ok, vec![sym("stp-off"), 0, 19, 29, -6]))) {
-                                                                        xa_be_a64_ir_has_exact_op_p(df_ac, vec![sym("stp-off"), 16, 2, 29, -4])
+                                                                if (!(al_truthy(&(xa_be_a64_ir_has_op_p(gl_lr, sym("ldp-off")))))) {
+                                                                    if (!(al_truthy(&(xa_be_a64_ir_has_op_p(gs_sp, sym("stp-off")))))) {
+                                                                        if (rm_ok == vec![vec![sym("mov-rr"), 1, 2], vec![sym("ret")]]) {
+                                                                            if al_truthy(&(xa_be_a64_ir_has_exact_op_p(df_ok, vec![sym("stp-off"), 0, 19, 29, -6]))) {
+                                                                                if al_truthy(&(xa_be_a64_ir_has_exact_op_p(df_ac, vec![sym("stp-off"), 16, 2, 29, -4]))) {
+                                                                                    if al_truthy(&(xa_be_a64_ir_has_exact_op_p(df_ua, vec![sym("stp-off"), 16, 19, 29, -6]))) {
+                                                                                        if al_truthy(&(xa_be_a64_ir_has_exact_op_p(fp_sp, vec![sym("ldur-x"), 3, 29, -32]))) {
+                                                                                            if al_truthy(&(xa_be_a64_ir_has_exact_op_p(fp_sp2, vec![sym("ldur-x"), 3, 29, -32]))) {
+                                                                                                xa_be_a64_ir_has_exact_op_p(fp_ua, vec![sym("ldur-x"), 3, 29, -32])
+                                                                                            } else {
+                                                                                                None
+                                                                                            }
+                                                                                        } else {
+                                                                                            None
+                                                                                        }
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
                                                                     } else {
                                                                         None
                                                                     }

@@ -988,6 +988,7 @@ func xaBeA64PpGap1Load(_ xs: Any?, _ fpOnly: Any?, _ safeMin: Any?) -> Any? {
                 !(r0 == r2) &&
                 r0 < 29 &&
                 r2 < 29 &&
+                b < 30 &&
                 !(b == 16) &&
                 !(b == 17) &&
                 !(r0 == b) &&
@@ -1040,7 +1041,9 @@ private func xaBeA64DfpScan(_ xs: Any?, _ o1: Any?, _ o2: Any?, _ wmask: Any?, _
         if ((op == "stur-x" || op == "str-x") && nth(2, ins) == 29) {
             let rv = nth(1, ins)
             let off = nth(3, ins)
-            if ((off == o1 || off == o2) &&
+            if !((off & 7) == 0) {
+                return nil
+            } else if ((off == o1 || off == o2) &&
                 seen[off] == nil &&
                 rv < 29 &&
                 !(rv == 16) &&
@@ -1775,6 +1778,16 @@ private func xaBeA64Wave2SelftestA() -> Any? {
         -128
     )
     let glEq = xaBeA64PpRePair([["ldr-x", 1, 3, 0], ["movz", 5, 7, 0], ["ldr-x", 1, 3, 8], ["ret"]], nil, -128)
+    let glLr = xaBeA64PpRePair(
+        [["ldr-x", 1, 30, 0], ["add-i", 30, 30, 8], ["ldr-x", 2, 30, 8], ["ret"]],
+        nil,
+        -128
+    )
+    let gsSp = xaBeA64PpRePair(
+        [["str-x", 1, 31, 0], ["ldur-x", 2, 29, -32], ["str-x", 2, 31, 8], ["ret"]],
+        nil,
+        -128
+    )
     let rmOk = xaBeA64PpCleanRevMov([["mov-rr", 1, 2], ["mov-rr", 2, 1], ["mov-rr", 3, 3], ["ret"]])
     let dfOk = xaBeA64PpFoldDeadFpSt(
         [
@@ -1797,6 +1810,35 @@ private func xaBeA64Wave2SelftestA() -> Any? {
         ],
         -128
     )
+    let dfUa = xaBeA64PpFoldDeadFpSt(
+        [
+            ["stp-pre", 29, 30, 31, -2],
+            ["mov-rr", 29, 31],
+            ["stp-off", 16, 19, 29, -6],
+            ["stur-x", 5, 29, -44],
+            ["stur-x", 0, 29, -48],
+            ["ret"]
+        ],
+        -128
+    )
+    let fpSp = xaBeA64PpFwdFpReloads(
+        [["lbl", "f"], ["stur-x", 1, 29, -32], ["str-x", 2, 31, 0], ["ldur-x", 3, 29, -32], ["ret"]],
+        -128
+    )
+    let fpSp2 = xaBeA64PpFwdFpReloads(
+        [
+            ["lbl", "f"],
+            ["stur-x", 1, 29, -32],
+            ["stp-off", 2, 4, 31, 0],
+            ["ldur-x", 3, 29, -32],
+            ["ret"]
+        ],
+        -128
+    )
+    let fpUa = xaBeA64PpFwdFpReloads(
+        [["lbl", "f"], ["stur-x", 1, 29, -32], ["stur-x", 2, 29, -28], ["ldur-x", 3, 29, -32], ["ret"]],
+        -128
+    )
     return ((xaBeA64IrHasOpP(scOk, "cmp-r-lsl")) != nil &&
         !((xaBeA64IrHasOpP(scMi, "cmp-r-lsl")) != nil) &&
         !((xaBeA64IrHasOpP(scLv, "cmp-r-lsl")) != nil) &&
@@ -1812,9 +1854,15 @@ private func xaBeA64Wave2SelftestA() -> Any? {
         (xaBeA64IrHasExactOpP(glOk, ["ldp-off", 1, 2, 3, 0])) != nil &&
         !((xaBeA64IrHasOpP(glMk, "ldp-off")) != nil) &&
         !((xaBeA64IrHasOpP(glEq, "ldp-off")) != nil) &&
+        !((xaBeA64IrHasOpP(glLr, "ldp-off")) != nil) &&
+        !((xaBeA64IrHasOpP(gsSp, "stp-off")) != nil) &&
         rmOk == [["mov-rr", 1, 2], ["ret"]] &&
         (xaBeA64IrHasExactOpP(dfOk, ["stp-off", 0, 19, 29, -6])) != nil &&
-        (xaBeA64IrHasExactOpP(dfAc, ["stp-off", 16, 2, 29, -4])) != nil)
+        (xaBeA64IrHasExactOpP(dfAc, ["stp-off", 16, 2, 29, -4])) != nil &&
+        (xaBeA64IrHasExactOpP(dfUa, ["stp-off", 16, 19, 29, -6])) != nil &&
+        (xaBeA64IrHasExactOpP(fpSp, ["ldur-x", 3, 29, -32])) != nil &&
+        (xaBeA64IrHasExactOpP(fpSp2, ["ldur-x", 3, 29, -32])) != nil &&
+        (xaBeA64IrHasExactOpP(fpUa, ["ldur-x", 3, 29, -32])) != nil)
 }
 
 /// Wave-2 Track B unit selftest part 2: cold-diamond segment and loop base hoisting (positive + hostile-negative).

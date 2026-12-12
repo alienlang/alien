@@ -1699,7 +1699,7 @@ fn xa_be_a64_pp_gap1_safe(xs: Val, safe_min: Val) -> Val {
         let lb = nth(2, i1);
         let lo1 = nth(3, i1);
         let disj_a = (
-            (!(b == 29)) &&
+            (b < 29) &&
             ((lb == 29) && ((lo1 >= safe_min) && ((lo1 < -8) && ((!(b == 28)) || (lo >= 232)))))
         );
         let disj_b = (
@@ -2789,8 +2789,13 @@ fn xa_be_a64_pp_fwd_fp_loop(xs: Val, refl: Val, safe_min: Val, fm: Val, acc: Val
         } else if ((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) && (nth(2, ins) == 29)) {
             let rv = nth(1, ins);
             let off = nth(3, ins);
-            let fm1 = map_del(fm, off);
-            let fm2 = if ((off >= safe_min) && (off < -8) && (rv < 29) && (!(rv == 16)) && (!(rv == 17))) {
+            let fm1 = (if (!((off & 7) == 0)) { HashMap::new() } else { map_del(fm, off) });
+            let fm2 = if (((off & 7) == 0) &&
+                    (off >= safe_min) &&
+                    (off < -8) &&
+                    (rv < 29) &&
+                    (!(rv == 16)) &&
+                    (!(rv == 17))) {
                 map_put(fm1, off, rv)
             } else {
                 fm1
@@ -2837,22 +2842,22 @@ fn xa_be_a64_pp_fwd_fp_loop(xs: Val, refl: Val, safe_min: Val, fm: Val, acc: Val
             xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm3, cons(ins, acc), chg)
         } else if ((al_truthy(&({
                     let __xar_case_k = op;
-                    if __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("str-d") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("str-s") || __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-q") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") {
+                    if __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("str-d") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("str-s") || __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-q") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") {
                         true
                     } else {
                         None
                     }
                 })) &&
-                (nth(2, ins) == 29)) ||
+                ((nth(2, ins) == 29) || (nth(2, ins) == 31))) ||
             (al_truthy(&({
                     let __xar_case_k = op;
-                    if __xar_case_k == sym("stp-d-off") || __xar_case_k == sym("stp-q-off") || __xar_case_k == sym("stp-pre") || __xar_case_k == sym("ldp-post") {
+                    if __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-d-off") || __xar_case_k == sym("stp-q-off") || __xar_case_k == sym("stp-pre") || __xar_case_k == sym("ldp-post") {
                         true
                     } else {
                         None
                     }
                 })) &&
-                (nth(3, ins) == 29)) ||
+                ((nth(3, ins) == 29) || (nth(3, ins) == 31))) ||
             al_truthy(&({
                 let __xar_case_k = op;
                 if __xar_case_k == sym("stlxr-x") || __xar_case_k == sym("stlxr-w") || __xar_case_k == sym("stlxr-h") || __xar_case_k == sym("stlxr-b") || __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") || __xar_case_k == sym("ldaddal-x") || __xar_case_k == sym("ldaddal-w") || __xar_case_k == sym("ldaddal-h") || __xar_case_k == sym("ldaddal-b") || __xar_case_k == sym("swpal-x") || __xar_case_k == sym("swpal-w") || __xar_case_k == sym("swpal-h") || __xar_case_k == sym("swpal-b") || __xar_case_k == sym("ldsetal-x") || __xar_case_k == sym("ldsetal-w") || __xar_case_k == sym("ldclral-x") || __xar_case_k == sym("ldclral-w") || __xar_case_k == sym("adr-str-x") {
