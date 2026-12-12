@@ -537,9 +537,29 @@
                                     ((2) " is not greater than the exclusive minimum of ") (else " is not less than the exclusive maximum of "))
                       (show lim)))))
 
-  ;; True when the number inst satisfies bound op against lim (exact comparison).
+  ;; True when the number inst satisfies bound op against lim (inline fast path for JInt/JFloat, exact fallback).
   (def- num-ok? ((op i64) (lim jp/JVal) (inst jp/JVal)) -> bool
-    (let ((c (jpt/json-compare inst lim)))
+    (let ((c (match inst
+               ((jp/JInt x)
+                (match lim
+                  ((jp/JInt y) (cond ((fx< x y) -1) ((fx> x y) 1) (t 0)))
+                  ((jp/JFloat y)
+                   (if (and (fx>= x -9007199254740992) (fx<= x 9007199254740992) (f64= y y))
+                     (let ((fx (f64 x))) (cond ((f64< fx y) -1) ((f64> fx y) 1) (t 0)))
+                     (jpt/json-compare inst lim)))
+                  (_ (jpt/json-compare inst lim))))
+               ((jp/JFloat x)
+                (match lim
+                  ((jp/JFloat y)
+                   (if (and (f64= x x) (f64= y y))
+                     (cond ((f64< x y) -1) ((f64> x y) 1) (t 0))
+                     (jpt/json-compare inst lim)))
+                  ((jp/JInt y)
+                   (if (and (fx>= y -9007199254740992) (fx<= y 9007199254740992) (f64= x x))
+                     (let ((fy (f64 y))) (cond ((f64< x fy) -1) ((f64> x fy) 1) (t 0)))
+                     (jpt/json-compare inst lim)))
+                  (_ (jpt/json-compare inst lim))))
+               (_ (jpt/json-compare inst lim)))))
       (case op
         ((0) (or (fx= c 0) (fx= c 1)))
         ((1) (or (fx= c 0) (fx= c -1)))
@@ -1108,17 +1128,15 @@
   ;; fewer arguments and one packed result per call, the same check order and the same step charges as the flag pass
   ;; of the full validator, so both reach the same verdicts and stop at the same limits.
 
-  ;; Packs steps left (at least 0) with a code: 0 valid, 1 invalid, 2 stopped by a limit.
-  (def- pk ((steps i64) (code i64)) -> i64
-    (fx+ (fx* (if (fx< steps 0) 0 steps) 4) code))
+  ;; Packs steps left (at least 0) with a code: 0 valid, 1 invalid, 2 stopped by a limit (inline macro).
+  (defmacro pk (steps code)
+    `(let ((pk-s ,steps)) (fxor (fxshl (if (fx< pk-s 0) 0 pk-s) 2) ,code)))
 
-  ;; Code of a packed result.
-  (def- pk-code ((r i64)) -> i64
-    (fxand r 3))
+  ;; Code of a packed result (inline macro).
+  (defmacro pk-code (r) `(fxand ,r 3))
 
-  ;; Steps left in a packed result.
-  (def- pk-steps ((r i64)) -> i64
-    (fxshr r 2))
+  ;; Steps left in a packed result (inline macro).
+  (defmacro pk-steps (r) `(fxshr ,r 2))
 
   ;; True when no node uses unevaluated* or $dynamicRef (the fast validator then applies).
   (def- fast-ok? ((nodes (vec sc/Node)) (i i64)) -> bool
@@ -1225,9 +1243,212 @@
       (t (bind (nt ni nd nr ns nk) (fv-node-step cx tag inst depth refs steps ks)
            (fv-run cx nt ni nd nr ns nk)))))
 
-  ;; Fast twin of vnode; refs are the $ref targets entered at this instance location.
+  ;; Fast twin of vnode; runs zero-alloc direct recursion for depth <= 48, delegating deeper nesting to fv-run.
   (def- fv ((cx FCx) (id i64) (inst jp/JVal) (depth i64) (refs (list i64)) (steps i64) (ks (list FK))) -> i64
-    (fv-run cx id inst depth refs steps ks))
+    (if (null ks)
+      (fd-node cx id inst depth refs steps)
+      (fv-run cx id inst depth refs steps ks)))
+
+  ;; Direct-style zero-allocation fast validator returning packed (steps<<2 | code) for depth <= 48.
+  (def- fd-node ((cx FCx) (id i64) (inst jp/JVal) (depth i64) (refs (list i64)) (steps i64)) -> i64
+    (cond
+      ((fx> depth 48) (fv-run cx id inst depth refs steps nil))
+      ((or (fx<= steps 0) (fx> depth (fcx-max-depth cx))) 2)
+      (t
+       (let* ((nd (at (fcx-nodes cx) id)) (k (fnode-kind nd)) (s1 (fx- steps 1)))
+         (cond
+           ((fx= k 1) (pk s1 0))
+           ((fx= k 0) (pk s1 1))
+           (t
+            (let* ((cks (fnode-for nd inst)) (nc (len cks)))
+              (cond
+                ((fx= nc 0) (pk s1 0))
+                ((fx= nc 1) (fd-ck cx id (at cks 0) inst depth refs s1))
+                (t (fd-list cx id cks 0 nc inst depth refs s1))))))))))
+
+  ;; Direct-style check list loop returning on first failure without allocating FKList frames.
+  (def- fd-list ((cx FCx) (nid i64) (cks (vec sc/Check)) (i i64) (n i64) (inst jp/JVal) (depth i64)
+                 (refs (list i64)) (steps i64)) -> i64
+    (if (fx>= i n)
+      (pk steps 0)
+      (let ((r (fd-ck cx nid (at cks i) inst depth refs steps)))
+        (if (fx> (pk-code r) 0) r (fd-list cx nid cks (fx+ i 1) n inst depth refs (pk-steps r))))))
+
+  ;; Direct-style single check returning packed (steps<<2 | code) with zero FK/FStep heap allocations.
+  (def- fd-ck ((cx FCx) (nid i64) (ck sc/Check) (inst jp/JVal) (depth i64) (refs (list i64)) (steps i64)) -> i64
+    (match ck
+      ((sc/KType mask) (pk steps (if (type-ok? mask inst) 0 1)))
+      ((sc/KObjReq props names pats addl reqm req)
+       (match inst ((jp/JObj m) (fd-objreq cx (at (fcx-pids cx) nid) props names pats addl reqm req m depth steps)) (_ (pk steps 0))))
+      ((sc/KObj props names pats addl)
+       (match inst ((jp/JObj m) (fd-obj cx (at (fcx-pids cx) nid) props names pats addl m depth steps)) (_ (pk steps 0))))
+      ((sc/KRequired names) (match inst ((jp/JObj m) (fv-req names 0 m (fx- steps (len names)))) (_ (pk steps 0))))
+      ((sc/KPattern _ re) (match inst ((jp/JStr x) (pk (fx- steps (fx+ 1 (fxshr (len x) 4))) (if (pd/pat-search re x) 0 1))) (_ (pk steps 0))))
+      ((sc/KLen op n) (match inst ((jp/JStr x) (pk (fx- steps (fx+ 1 (fxshr (len x) 6))) (if (len-ok? op n x) 0 1))) (_ (pk steps 0))))
+      ((sc/KNum op lim) (pk steps (if (num-ok? op lim inst) 0 1)))
+      ((sc/KEnum vals keys strs) (if (enum-ok? vals keys strs inst) (pk (fx- steps (len vals)) 0) (pk steps 1)))
+      ((sc/KConst v) (if (jpt/json-equal? v inst) (pk (fx- steps 1) 0) (pk steps 1)))
+      ((sc/KMult _ mant ex) (if (mult-ok? inst mant ex) (pk (fx- steps 1) 0) (pk steps 1)))
+      ((sc/KFormat name) (match inst ((jp/JStr x) (pk (fx- steps (fx+ 1 (fxshr (len x) 4))) (if (fmt/format-check name x) 0 1))) (_ (pk steps 0))))
+      ((sc/KCount op n) (pk steps (if (count-ok? op n (count-of inst)) 0 1)))
+      ((sc/KUnique) (fv-unique inst steps))
+      ((sc/KArr prefix rest _ _)
+       (match inst
+         ((jp/JArr xs)
+          (if (fx= (len prefix) 0)
+            (if (fx< rest 0) (pk steps 0) (fd-items-rest cx rest xs 0 (len xs) (fx+ depth 1) steps))
+            (fd-items cx prefix rest xs 0 (len xs) (fx+ depth 1) steps)))
+         (_ (pk steps 0))))
+      ((sc/KContains id lo hi) (match inst ((jp/JArr xs) (fd-contains cx id lo hi xs 0 (len xs) (fx+ depth 1) steps 0)) (_ (pk steps 0))))
+      ((sc/KPropNames id) (match inst ((jp/JObj m) (fd-names cx id (map-keys m) (fx+ depth 1) steps)) (_ (pk steps 0))))
+      ((sc/KDepReq keys reqs) (match inst ((jp/JObj m) (fv-depreq keys reqs 0 m steps)) (_ (pk steps 0))))
+      ((sc/KDepSch keys ids) (match inst ((jp/JObj m) (fd-depsch cx keys ids 0 (len keys) m inst (fx+ depth 1) refs steps)) (_ (pk steps 0))))
+      ((sc/KAll ids) (fd-all cx ids 0 (len ids) inst (fx+ depth 1) refs steps))
+      ((sc/KAny ids) (fd-some cx ids 0 (len ids) inst (fx+ depth 1) refs steps 1 0))
+      ((sc/KOne ids) (fd-some cx ids 0 (len ids) inst (fx+ depth 1) refs steps 2 0))
+      ((sc/KNot id)
+       (let ((r (fd-node cx id inst (fx+ depth 1) refs steps)))
+         (if (fx= (pk-code r) 2) 2 (pk (pk-steps r) (if (fx= (pk-code r) 0) 1 0)))))
+      ((sc/KIf c th el)
+       (let ((r (fd-node cx c inst (fx+ depth 1) refs steps)))
+         (if (fx= (pk-code r) 2) 2
+           (let ((next (if (fx= (pk-code r) 0) th el)))
+             (if (fx< next 0) (pk (pk-steps r) 0) (fd-node cx next inst (fx+ depth 1) refs (pk-steps r)))))))
+      ((sc/KRef id) (if (member id refs) 2 (fd-node cx id inst (fx+ depth 1) (cons id refs) steps)))
+      (_ 2)))
+
+  ;; Direct-style homogeneous array items loop (zero FKItemsRest allocations).
+  (def- fd-items-rest ((cx FCx) (id i64) (xs (vec jp/JVal)) (i i64) (n i64) (d1 i64) (steps i64)) -> i64
+    (if (fx>= i n) (pk steps 0)
+      (let ((r (fd-node cx id (at xs i) d1 nil steps)))
+        (if (fx> (pk-code r) 0) r (fd-items-rest cx id xs (fx+ i 1) n d1 (pk-steps r))))))
+
+  ;; Direct-style prefixItems + items loop.
+  (def- fd-items ((cx FCx) (prefix (vec i64)) (rest i64) (xs (vec jp/JVal)) (i i64) (n i64) (d1 i64) (steps i64)) -> i64
+    (let ((id (if (fx< i (len prefix)) (at prefix i) rest)))
+      (if (or (fx>= i n) (fx< id 0)) (pk steps 0)
+        (let ((r (fd-node cx id (at xs i) d1 nil steps)))
+          (if (fx> (pk-code r) 0) r (fd-items cx prefix rest xs (fx+ i 1) n d1 (pk-steps r)))))))
+
+  ;; Direct-style contains loop.
+  (def- fd-contains ((cx FCx) (id i64) (lo i64) (hi i64) (xs (vec jp/JVal)) (i i64) (n i64) (d1 i64) (steps i64) (cnt i64)) -> i64
+    (if (or (fx>= i n) (and (fx< hi 0) (fx>= cnt lo)) (and (fx>= hi 0) (fx> cnt hi)))
+      (pk steps (if (or (fx< cnt lo) (and (fx>= hi 0) (fx> cnt hi))) 1 0))
+      (let ((r (fd-node cx id (at xs i) d1 nil steps)))
+        (if (fx= (pk-code r) 2) 2
+          (fd-contains cx id lo hi xs (fx+ i 1) n d1 (pk-steps r) (if (fx= (pk-code r) 0) (fx+ cnt 1) cnt))))))
+
+  ;; Direct-style extra-properties handler with O(1) boolean additionalProperties fast paths.
+  (def- fd-finish-extra ((cx FCx) (props (map str i64)) (addl i64) (m (map str jp/JVal)) (found i64) (depth i64) (steps i64)) -> i64
+    (let ((extra (fx- (len m) found)))
+      (if (or (fx< addl 0) (fx<= extra 0)) (pk steps 0)
+        (let ((akind (fnode-kind (at (fcx-nodes cx) addl))))
+          (cond
+            ((fx= akind 0) (if (or (fx<= steps 0) (fx> (fx+ depth 1) (fcx-max-depth cx))) 2 (pk (fx- steps 1) 1)))
+            ((fx= akind 1) (if (or (fx< steps extra) (fx> (fx+ depth 1) (fcx-max-depth cx))) 2 (pk (fx- steps extra) 0)))
+            (t (fd-extra cx props addl m (map-keys m) (fx+ depth 1) steps)))))))
+
+  ;; Direct-style undeclared extra property validator.
+  (def- fd-extra ((cx FCx) (props (map str i64)) (addl i64) (m (map str jp/JVal)) (mks (list str)) (d1 i64) (steps i64)) -> i64
+    (cond
+      ((null mks) (pk steps 0))
+      ((has props (car mks)) (fd-extra cx props addl m (cdr mks) d1 steps))
+      (t (let ((r (fd-node cx addl (get m (car mks)) d1 nil steps)))
+           (if (fx> (pk-code r) 0) r (fd-extra cx props addl m (cdr mks) d1 (pk-steps r)))))))
+
+  ;; Direct-style object validator dispatching declared-property or member-scan loop.
+  (def- fd-obj ((cx FCx) (pids (? i64-vec)) (props (map str i64)) (names (vec str)) (pats (vec sc/PatProp)) (addl i64)
+                (m (map str jp/JVal)) (depth i64) (steps i64)) -> i64
+    (if (and (fx= (len pats) 0) (fx<= (len names) (fx+ (fx* 2 (len m)) 8)))
+      (fd-decl cx pids props names addl m 0 (len names) depth steps 0)
+      (fd-members cx props pats addl m (map-keys m) (fx+ depth 1) steps)))
+
+  ;; Direct-style declared-properties loop (zero FKDecl allocations).
+  (def- fd-decl ((cx FCx) (pids (? i64-vec)) (props (map str i64)) (names (vec str)) (addl i64)
+                 (m (map str jp/JVal)) (i i64) (n i64) (depth i64) (steps i64) (found i64)) -> i64
+    (if (fx>= i n)
+      (fd-finish-extra cx props addl m found depth steps)
+      (let* ((k (at names i)) (x (obj-member m k)))
+        (if (null x)
+          (fd-decl cx pids props names addl m (fx+ i 1) n depth (fx- steps 1) found)
+          (let* ((pid (if (null pids) (get props k) (i64-vec-ref pids i)))
+                 (r (fd-node cx pid x (fx+ depth 1) nil steps)))
+            (if (fx> (pk-code r) 0) r (fd-decl cx pids props names addl m (fx+ i 1) n depth (pk-steps r) (fx+ found 1))))))))
+
+  ;; Direct-style fused properties + required validator.
+  (def- fd-objreq ((cx FCx) (pids (? i64-vec)) (props (map str i64)) (names (vec str)) (pats (vec sc/PatProp)) (addl i64)
+                   (reqm str) (req (vec str)) (m (map str jp/JVal)) (depth i64) (steps i64)) -> i64
+    (if (fx<= (len names) (fx+ (fx* 2 (len m)) 8))
+      (fd-decl-req cx pids props names addl reqm (fxor (fxshl (len req) 32) (ones reqm 0 0)) m 0 (len names) depth steps 0)
+      (let ((r (fd-members cx props pats addl m (map-keys m) (fx+ depth 1) steps)))
+        (if (fx> (pk-code r) 0) r (fv-req req 0 m (fx- (pk-steps r) (len req)))))))
+
+  ;; Direct-style fused declared-properties + required counter loop (zero FKDeclReq allocations).
+  (def- fd-decl-req ((cx FCx) (pids (? i64-vec)) (props (map str i64)) (names (vec str)) (addl i64) (reqm str) (nreq i64)
+                     (m (map str jp/JVal)) (i i64) (n i64) (depth i64) (steps i64) (cnt i64)) -> i64
+    (if (fx>= i n)
+      (let ((r (fd-finish-extra cx props addl m (fxand cnt 4294967295) depth steps)))
+        (if (fx> (pk-code r) 0) r
+          (pk (fx- (pk-steps r) (fxshr nreq 32)) (if (fx= (fxshr cnt 32) (fxand nreq 4294967295)) 0 1))))
+      (let* ((k (at names i)) (x (obj-member m k)))
+        (if (null x)
+          (fd-decl-req cx pids props names addl reqm nreq m (fx+ i 1) n depth (fx- steps 1) cnt)
+          (let* ((pid (if (null pids) (get props k) (i64-vec-ref pids i)))
+                 (r (fd-node cx pid x (fx+ depth 1) nil steps)))
+            (if (fx> (pk-code r) 0) r
+              (fd-decl-req cx pids props names addl reqm nreq m (fx+ i 1) n depth (pk-steps r)
+                           (fx+ cnt (fx+ 1 (fxshl (byte reqm i) 32))))))))))
+
+  ;; Direct-style member scan with patternProperties and additionalProperties.
+  (def- fd-members ((cx FCx) (props (map str i64)) (pats (vec sc/PatProp)) (addl i64) (m (map str jp/JVal))
+                    (mks (list str)) (d1 i64) (steps i64)) -> i64
+    (if (null mks) (pk steps 0)
+      (let* ((k (car mks)) (x (get m k)) (pid (get-or props k -1))
+             (r0 (if (fx>= pid 0) (fd-node cx pid x d1 nil steps) (pk steps 0))))
+        (if (fx> (pk-code r0) 0) r0
+          (let ((r1 (fd-mem-pats cx pats addl k x 0 (fx>= pid 0) d1 (pk-steps r0))))
+            (if (fx> (pk-code r1) 0) r1 (fd-members cx props pats addl m (cdr mks) d1 (pk-steps r1))))))))
+
+  ;; Direct-style patternProperties + additionalProperties checks for a single member key k.
+  (def- fd-mem-pats ((cx FCx) (pats (vec sc/PatProp)) (addl i64) (k str) (x jp/JVal) (pi i64) (hit bool)
+                     (d1 i64) (steps i64)) -> i64
+    (bind (mi s1) (find-pat-match pats k pi steps)
+      (cond
+        ((fx>= mi 0)
+         (let ((r (fd-node cx (sc/patprop-id (at pats mi)) x d1 nil s1)))
+           (if (fx> (pk-code r) 0) r (fd-mem-pats cx pats addl k x (fx+ mi 1) t d1 (pk-steps r)))))
+        ((or hit (fx< addl 0)) (pk s1 0))
+        (t (fd-node cx addl x d1 nil s1)))))
+
+  ;; Direct-style propertyNames loop.
+  (def- fd-names ((cx FCx) (id i64) (mks (list str)) (d1 i64) (steps i64)) -> i64
+    (if (null mks) (pk steps 0)
+      (let ((r (fd-node cx id (jp/JStr (car mks)) d1 nil steps)))
+        (if (fx> (pk-code r) 0) r (fd-names cx id (cdr mks) d1 (pk-steps r))))))
+
+  ;; Direct-style dependentSchemas loop.
+  (def- fd-depsch ((cx FCx) (keys (vec str)) (ids (vec i64)) (i i64) (n i64) (m (map str jp/JVal))
+                   (inst jp/JVal) (d1 i64) (refs (list i64)) (steps i64)) -> i64
+    (cond
+      ((fx>= i n) (pk steps 0))
+      ((not (has m (at keys i))) (fd-depsch cx keys ids (fx+ i 1) n m inst d1 refs steps))
+      (t (let ((r (fd-node cx (at ids i) inst d1 refs steps)))
+           (if (fx> (pk-code r) 0) r (fd-depsch cx keys ids (fx+ i 1) n m inst d1 refs (pk-steps r)))))))
+
+  ;; Direct-style allOf loop.
+  (def- fd-all ((cx FCx) (ids (vec i64)) (i i64) (n i64) (inst jp/JVal) (d1 i64) (refs (list i64)) (steps i64)) -> i64
+    (if (fx>= i n) (pk steps 0)
+      (let ((r (fd-node cx (at ids i) inst d1 refs steps)))
+        (if (fx> (pk-code r) 0) r (fd-all cx ids (fx+ i 1) n inst d1 refs (pk-steps r))))))
+
+  ;; Direct-style anyOf (limit 1) / oneOf (limit 2) loop.
+  (def- fd-some ((cx FCx) (ids (vec i64)) (i i64) (n i64) (inst jp/JVal) (d1 i64) (refs (list i64))
+                 (steps i64) (limit i64) (cnt i64)) -> i64
+    (if (or (fx>= i n) (fx>= cnt limit))
+      (pk steps (if (if (fx= limit 1) (fx> cnt 0) (fx= cnt 1)) 0 1))
+      (let ((r (fd-node cx (at ids i) inst d1 refs steps)))
+        (if (fx= (pk-code r) 2) 2
+          (fd-some cx ids (fx+ i 1) n inst d1 refs (pk-steps r) limit (if (fx= (pk-code r) 0) (fx+ cnt 1) cnt))))))
 
   ;; The checks a fast node runs for inst's type.
   (def- fnode-for ((nd FNode) (inst jp/JVal)) -> (vec sc/Check)

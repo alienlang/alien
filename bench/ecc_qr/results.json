@@ -1,0 +1,199 @@
+{
+  "c_sanitizers": "pass",
+  "cpu": 48,
+  "qr_symbols": 200,
+  "rounds": 2,
+  "rs_blocks": 47022,
+  "suite": "ecc_qr",
+  "tools": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc 15.2.1 -O3 -march=native (libfec, qrcodegen 1.8.0, quirc 1.2)",
+    "go": "go1.27.3 gozxing 0.1.1",
+    "node": "v24.19.0 qrcode 1.5.4 @zxing/library 0.21.3",
+    "python": "Python 3.14.10 reedsolo 1.7.0 qrcode 8.2"
+  },
+  "uptime_after": "23:51:15 up 2 days, 12:44,  0 users,  load average: 13.59, 20.96, 22.92",
+  "uptime_before": "23:43:00 up 2 days, 12:36,  0 users,  load average: 25.07, 24.73, 23.57",
+  "workloads": {
+    "qr_decode": {
+      "arms": {
+        "alien": {
+          "median_ms": 29.779,
+          "median_ns": 29778758,
+          "samples_ns": [
+            29745454,
+            29812063
+          ]
+        },
+        "c": {
+          "median_ms": 61.2,
+          "median_ns": 61200062,
+          "samples_ns": [
+            61015515,
+            61384610
+          ]
+        },
+        "go": {
+          "median_ms": 88.313,
+          "median_ns": 88312842,
+          "samples_ns": [
+            88303504,
+            88322180
+          ]
+        },
+        "node": {
+          "median_ms": 182.194,
+          "median_ns": 182193680,
+          "samples_ns": [
+            182336863,
+            182050498
+          ]
+        },
+        "python": {
+          "median_ms": 1526.36,
+          "median_ns": 1526360424,
+          "samples_ns": [
+            1532810344,
+            1519910504
+          ]
+        }
+      },
+      "sha256": "78a22ddef2aadc56292afce996ecad2ccf45f7625e8654c285c153011b8c9841"
+    },
+    "qr_encode": {
+      "arms": {
+        "alien": {
+          "median_ms": 26.437,
+          "median_ns": 26437068,
+          "samples_ns": [
+            26221994,
+            26652142
+          ]
+        },
+        "c": {
+          "median_ms": 40.972,
+          "median_ns": 40972274,
+          "samples_ns": [
+            40374409,
+            41570140
+          ]
+        },
+        "go": {
+          "median_ms": 176.182,
+          "median_ns": 176181842,
+          "samples_ns": [
+            173310722,
+            179052962
+          ]
+        },
+        "node": {
+          "median_ms": 138.022,
+          "median_ns": 138021534,
+          "samples_ns": [
+            140667212,
+            135375855
+          ]
+        },
+        "python": {
+          "median_ms": 1566.616,
+          "median_ns": 1566615832,
+          "samples_ns": [
+            1570704784,
+            1562526881
+          ]
+        }
+      },
+      "sha256": "75f8fc9959c7e8b302a0be7003812a65154959723ba1dbac3efc09683e3ac434"
+    },
+    "rs_decode": {
+      "arms": {
+        "alien": {
+          "median_ms": 1199.391,
+          "median_ns": 1199391491,
+          "samples_ns": [
+            1198479048,
+            1200303934
+          ]
+        },
+        "c": {
+          "median_ms": 1446.006,
+          "median_ns": 1446006368,
+          "samples_ns": [
+            1431483874,
+            1460528863
+          ]
+        },
+        "go": {
+          "median_ms": 4465.066,
+          "median_ns": 4465065645,
+          "samples_ns": [
+            4457058301,
+            4473072989
+          ]
+        },
+        "node": {
+          "median_ms": 8628.189,
+          "median_ns": 8628188526,
+          "samples_ns": [
+            8738402587,
+            8517974464
+          ]
+        },
+        "python": {
+          "median_ms": 140127.766,
+          "median_ns": 140127766036,
+          "samples_ns": [
+            140521148730,
+            139734383342
+          ]
+        }
+      },
+      "sha256": "84e19dead32b3e4d8239213447c9130540c385d6548f8a0f8cd14b41b9eb2e43"
+    },
+    "rs_encode": {
+      "arms": {
+        "alien": {
+          "median_ms": 73.033,
+          "median_ns": 73032928,
+          "samples_ns": [
+            73383481,
+            72682374
+          ]
+        },
+        "c": {
+          "median_ms": 622.703,
+          "median_ns": 622703050,
+          "samples_ns": [
+            610581635,
+            634824465
+          ]
+        },
+        "go": {
+          "median_ms": 12712.96,
+          "median_ns": 12712959827,
+          "samples_ns": [
+            12672939250,
+            12752980404
+          ]
+        },
+        "node": {
+          "median_ms": 42231.615,
+          "median_ns": 42231614826,
+          "samples_ns": [
+            43721988378,
+            40741241274
+          ]
+        },
+        "python": {
+          "median_ms": 30854.199,
+          "median_ns": 30854199364,
+          "samples_ns": [
+            31505115813,
+            30203282914
+          ]
+        }
+      },
+      "sha256": "41705f08c3c8821f50af69cb1ff82f8734af093beedf14f3ea2911aaf75d4694"
+    }
+  }
+}
