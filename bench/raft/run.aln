@@ -59,9 +59,11 @@
     (if (sh/exec-p tool) tool "")
     (let ((p (sh/which tool))) (if (stringp p) p ""))))
 
-;; First line of a tool's version output.
+;; First line of a tool's version output without build suffixes.
 (def- probe-version ((bin str) (args (list str))) -> str !exec
-  (car (s/split-char (checked (cons bin args) "version probe") 10)))
+  (let* ((ln (car (s/split-char (checked (cons bin args) "version probe") 10)))
+         (i (string-find ln "+" 0)))
+    (if (fx>= i 0) (sub ln 0 i) ln)))
 
 ;; Build the Linux wait4 timing adapter from timer.c.
 (def- build-timer ((src str) (dir str)) -> str (!fs-ro !exec)
@@ -103,8 +105,8 @@
           (compiled-arm "c" (sh/getenv-or "ALIEN_CC" "gcc") (cat src "/raft_c.c") dir)
           (compiled-arm "rust" "rustc" (cat src "/raft_rs.rs") dir)
           (compiled-arm "go" "go" (cat src "/raft_go.go") dir)
-          (interp-arm "node" "/usr/bin/node" nil (cat src "/raft_js.js") 1)
-          (interp-arm "python" "/usr/bin/python3" (list "-I") (cat src "/raft_py.py") 3))))
+          (interp-arm "node" (sh/getenv-or "ALIEN_NODE_BIN" "/usr/bin/node") nil (cat src "/raft_js.js") 1)
+          (interp-arm "python" (sh/getenv-or "ALIEN_PYTHON_BIN" "/usr/bin/python3") (list "-I") (cat src "/raft_py.py") 3))))
 
 ;; Build the taskset-pinned command for one arm invocation.
 (def- arm-cmd ((a Arm) (n i64) (k i64) (verify str) (o Options) (timer (list str))) -> (list str)
