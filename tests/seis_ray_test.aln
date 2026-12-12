@@ -317,9 +317,28 @@
                   (join (report "matrix p*w=2 seam continuity" (gap ms0 ms1 0 32 0.0) 1e-11)
                     (join (digest "evanescent 1e8" z1) (digest "evanescent 1e16" z3))))))))))))
 
+;; Exact critical slowness p = 1/vp2 (all 60) and p = 1/vs2 (when vs2 > vp1) must yield exact 0.0 transmitted flux.
+(def- critical-slowness-loop ((k i64) (worst f64)) -> f64
+  (if (fx= k 60) worst
+    (let* ((v2 (f64+ 4.0 (f64* 0.0371 (f64 k)))) (w2 (f64+ 2.1 (f64* 0.0173 (f64 k))))
+           (pc (f64/ 1.0 v2)) (w2f (f64+ 3.5 (f64* 0.0173 (f64 k)))) (ps (f64/ 1.0 w2f)))
+      (match (ray/seis-zoeppritz-p 3.1 1.7 2.2 v2 w2 2.6 pc)
+        ((r/Err _) 1.0)
+        ((r/Ok zp)
+         (match (ray/seis-zoeppritz-p 3.1 1.7 2.2 6.0 w2f 2.6 ps)
+           ((r/Err _) 1.0)
+           ((r/Ok zs)
+            (critical-slowness-loop (fx+ k 1)
+              (max2 worst (max2 (abs (at zp 10)) (max2 (abs (at zs 10)) (abs (at zs 11)))))))))))))
+
+;; Verifies exact zero transmitted energy at critical slowness p = 1/vp2 and p = 1/vs2 across 60 interfaces.
+(def- critical-slowness () -> Report
+  (report "critical slowness zero flux" (critical-slowness-loop 0 0.0) 1e-300))
+
 ;; Run all checked oracles and emit the exact transcript only when all acceptance criteria pass.
 (def main () -> str
-  (let* ((base (join (join (join (travel) (spherical)) (join (scattering) (join (scattering-matrix) (evanescent-scattering))))
+  (let* ((base (join (join (join (travel) (spherical))
+                           (join (scattering) (join (scattering-matrix) (join (evanescent-scattering) (critical-slowness)))))
                      (join (join (love) (rayleigh)) (join (location) (focal)))))
          (dispersion (join (lvz-group t) (join (lvz-group nil) (join (lvz-phase) (steep-basin-group)))))
          (x (join base (join dispersion (join (join (noisy-location nil) (noisy-location t)) (reflection-endpoint))))))
