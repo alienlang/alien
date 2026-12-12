@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 176 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 174 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -511,7 +511,6 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_air_opt_lv_flt_mm_exit(auto ve_nm, auto lp, auto dps, auto spec, auto vty, auto fx, auto taken);
 [[nodiscard]] AlVal xa_air_opt_lv_mmt_ref_p(auto refs, auto jn);
 [[nodiscard]] AlVal xa_air_opt_lv_mmt_fwd_ok_p(auto ta, auto jn, auto lp, auto fx);
-[[nodiscard]] AlVal xa_air_opt_lv_mmt_i32_dm(auto dm, int64_t d, auto lp, auto iv, auto fx);
 [[nodiscard]] AlVal xa_air_opt_lv_mmt_flt_node(auto vop, auto args, auto ety, auto kind, int64_t sc, int64_t d, auto lp, auto iv, auto fx);
 [[nodiscard]] AlVal xa_air_opt_lv_mmt_leaves(auto node, auto k, auto acc);
 [[nodiscard]] AlVal xa_air_opt_lv_mmt_leaves_stk(auto stk, auto k, auto acc);
@@ -6848,69 +6847,6 @@ inline std::string al_string_downcase(std::string s) {
       (xa_list_len(xa_air_opt_lv_mmt_preds(al_at_c<2>(lp), al_at_c<0>(fx), al_nth(int64_t{1}, r2), nullptr)) == int64_t{1})));
 }
 
-/// Resolves tagged `i32` operand b: `(l.val.bits P)` of a diamond join parameter P becomes `('mm vop A B)` over the
-/// tagged compare operands (depth d left; integer min/max is exact in either operand order), else an i32 map leaf.
-[[nodiscard]] AlVal xa_air_opt_lv_mmt_i32(auto b, int64_t d, auto lp, auto iv, auto fx) {
-  const auto pa = al_if(al_equal(xa_air_opt_loop_def_op(b, fx), "l.val.bits"), [&]() { return al_head(xa_air_opt_loop_def_args(b, fx)); }, [&]() { return nullptr; });
-  const auto hit = [&]() -> AlVal {
-    if ((d > int64_t{0}) && al_truthy(xa_air_opt_licm_var_p(pa))) {
-      return xa_air_opt_lv_find_bparam(
-        al_at_c<2>(lp),
-        al_at_c<0>(lp),
-        al_at_c<0>(fx),
-        al_nth(int64_t{1}, pa)
-      );
-    } else {
-      return nullptr;
-    }
-  }();
-  const auto dm = al_if(al_is_null(hit), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_mmt_dmd(al_head(hit), lp, fx); });
-  if (al_is_null(hit)) {
-    return xa_air_opt_lv_map_leaf(b, "i32", "i32-vec", int64_t{4}, true, lp, iv, fx);
-  } else if (al_is_null(dm)) {
-    return nullptr;
-  } else {
-    return xa_air_opt_lv_mmt_i32_dm(dm, d, lp, iv, fx);
-  }
-}
-
-/// `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil.
-[[nodiscard]] AlVal xa_air_opt_lv_mmt_i32_dm(auto dm, int64_t d, auto lp, auto iv, auto fx) {
-  const auto ct = xa_air_opt_lv_mmt_corr(
-    al_nth(int64_t{3}, dm),
-    al_nth(int64_t{1}, dm),
-    al_nth(int64_t{2}, dm),
-    fx
-  );
-  const auto cf = xa_air_opt_lv_mmt_corr(
-    al_nth(int64_t{4}, dm),
-    al_nth(int64_t{1}, dm),
-    al_nth(int64_t{2}, dm),
-    fx
-  );
-  const auto dir = [&]() -> AlVal {
-    if (al_is_null(ct) || al_is_null(cf) || al_equal(ct, cf)) {
-      return nullptr;
-    } else {
-      return xa_air_opt_lv_mm_dir(
-        al_nth(int64_t{0}, dm),
-        al_nth(int64_t{1}, dm),
-        al_nth(int64_t{2}, dm),
-        ct,
-        cf,
-        true
-      );
-    }
-  }();
-  const auto na = al_if(al_is_null(dir), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_mmt_i32(ct, al_fx_sub(d, int64_t{1}), lp, iv, fx); });
-  const auto nb = al_if(al_is_null(na), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_mmt_i32(cf, al_fx_sub(d, int64_t{1}), lp, iv, fx); });
-  if (al_is_null(nb)) {
-    return nullptr;
-  } else {
-    return al_list(al_sym("mm"), al_head(dir), na, nb);
-  }
-}
-
 /// Resolves a float operand: `l.fmin`/`l.fmax`, or a diamond join on `olt`/`ogt` (`(T < F) ? T : F` is exactly
 /// `v.min T F`), becomes `('mm vop A B)` (depth d left), else a float map leaf. An `f32` node needs a load or node
 /// first and an (exact-f32, so non-NaN) scalar second, so no NaN lane is ever selected.
@@ -7052,10 +6988,12 @@ inline std::string al_string_downcase(std::string s) {
   }();
   const auto tree = [&]() -> AlVal {
     if (al_equal(ety, "i32")) {
-      if (al_is_null(tb)) {
-        return nullptr;
+      if (!al_is_null(tb)) {
+        return xa_air_opt_lv_mmt_i32(tb, int64_t{2}, true, lp, iv, fx);
+      } else if (!al_is_null(tr)) {
+        return xa_air_opt_lv_mmt_i32(tr, int64_t{2}, nullptr, lp, iv, fx);
       } else {
-        return xa_air_opt_lv_mmt_i32(tb, int64_t{2}, lp, iv, fx);
+        return nullptr;
       }
     } else if (al_equal(ety, "f32")) {
       if (al_truthy(cv_p)) {
