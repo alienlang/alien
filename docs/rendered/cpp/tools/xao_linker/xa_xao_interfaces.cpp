@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 128 fns, 0 structs | 41 effectful]
+// [Alien pure view (cpp) | 130 fns, 0 structs | 41 effectful]
 // effects: sys-exec=5, spawn=3
 
 #include <any>
@@ -644,6 +644,7 @@ template <typename A = AlVal>
     if (!al_truthy(xal_reg_stat_p(st))) {
       return std::vector<AlVal>{
         al_sym("err"),
+        idx,
         al_cat("Source file not found or not a regular file: ", p),
       };
     } else {
@@ -651,7 +652,7 @@ template <typename A = AlVal>
       const auto mt = al_head(al_tail(st));
       const auto src = xal_read_input(p);
       if (al_is_null(src)) {
-        return std::vector<AlVal>{al_sym("err"), al_cat("Cannot read source file: ", p)};
+        return std::vector<AlVal>{al_sym("err"), idx, al_cat("Cannot read source file: ", p)};
       } else {
         return xal_hash_batch_loop(
           al_tail(items),
@@ -727,36 +728,39 @@ template <typename A = AlVal>
   }
 }
 
-/// Collect results from all spawned hashing workers, preserving the first I/O error if any.
+/// Collect results from all spawned hashing workers, preserving the lowest-index I/O error if any.
 // effects: !actors
-[[nodiscard]] std::tuple<AlVal, AlVal> xal_recv_hash_batches(int64_t rem, XalIdxvecmap hmap, auto first_err) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_recv_hash_batches(int64_t rem, XalIdxvecmap hmap, int64_t best_idx, auto first_err) {
   if (rem <= int64_t{0}) {
     return std::make_tuple(hmap, first_err);
   } else {
     const auto res = [&]() -> AlVal {
       const auto xar_msg = al_recv(); // recv-match
-      if (al_is_vec(xar_msg) && (al_len(xar_msg) == int64_t{2}) && al_eq(al_at_c<0>(xar_msg), al_sym("err")) && true) {
-        const auto msg = al_at_c<1>(xar_msg);
-        return al_cons(nullptr, msg);
+      if (al_is_vec(xar_msg) && (al_len(xar_msg) == int64_t{3}) && al_eq(al_at_c<0>(xar_msg), al_sym("err")) && true && true) {
+        const auto idx = al_at_c<1>(xar_msg);
+        const auto msg = al_at_c<2>(xar_msg);
+        return std::vector<AlVal>{nullptr, idx, msg};
       }
       if (al_is_vec(xar_msg) && (al_len(xar_msg) == int64_t{2}) && al_eq(al_at_c<0>(xar_msg), al_sym("ok")) && true) {
         const auto items = al_at_c<1>(xar_msg);
-        return al_cons(true, items);
+        return std::vector<AlVal>{true, int64_t{-1}, items};
       }
       return nullptr;
     }();
-    if (al_truthy(al_head(res))) {
+    if (al_truthy(al_at_c<0>(res))) {
       return xal_recv_hash_batches(
         al_fx_sub(rem, int64_t{1}),
-        xal_insert_hash_batch(al_tail(res), hmap),
+        xal_insert_hash_batch(al_at_c<2>(res), hmap),
+        best_idx,
         first_err
       );
     } else {
-      return xal_recv_hash_batches(
-        al_fx_sub(rem, int64_t{1}),
-        hmap,
-        al_or(first_err, [&]() -> AlVal { return al_tail(res); })
-      );
+      const auto eidx = al_at_c<1>(res);
+      if ((best_idx < int64_t{0}) || (eidx < best_idx)) {
+        return xal_recv_hash_batches(al_fx_sub(rem, int64_t{1}), hmap, eidx, al_at_c<2>(res));
+      } else {
+        return xal_recv_hash_batches(al_fx_sub(rem, int64_t{1}), hmap, best_idx, first_err);
+      }
     }
   }
 }
@@ -875,7 +879,7 @@ template <typename A = AlVal>
       const auto nw = xal_min2(workers, n);
       const auto bvec = xal_split_batches_loop(paths, int64_t{0}, nw, xal_make_nil_vec_loop(nw, {}));
       (void)(xal_spawn_hash_batches(bvec, int64_t{0}, nw, al_self()));
-      const auto [hmap, err] = xal_recv_hash_batches(nw, AlMap{}, nullptr);
+      const auto [hmap, err] = xal_recv_hash_batches(nw, AlMap{}, int64_t{-1}, nullptr);
       if (al_truthy(err)) {
         return std::make_tuple(nullptr, nullptr, err);
       } else {
@@ -886,7 +890,7 @@ template <typename A = AlVal>
     const auto nw = xal_min2(workers, n);
     const auto bvec = xal_split_batches_loop(paths, int64_t{0}, nw, xal_make_nil_vec_loop(nw, {}));
     (void)(xal_spawn_hash_batches(bvec, int64_t{0}, nw, al_self()));
-    const auto [hmap, err] = xal_recv_hash_batches(nw, AlMap{}, nullptr);
+    const auto [hmap, err] = xal_recv_hash_batches(nw, AlMap{}, int64_t{-1}, nullptr);
     if (al_truthy(err)) {
       return std::make_tuple(nullptr, nullptr, err);
     } else {
@@ -1670,7 +1674,43 @@ template <typename A = AlVal>
   }
 }
 
-/// Actor worker loop executing compile/iface/mexp jobs under xa-try and reporting ok/err until nil shutdown.
+/// Tag each compile job with its manifest-order index and size for LPT scheduling with deterministic error reporting.
+[[nodiscard]] XalVeclist xal_tag_comp_jobs(XalVeclist jobs, int64_t idx, XalVeclist acc) {
+  if (al_is_null(jobs)) {
+    return al_reverse(acc);
+  } else {
+    const auto j = al_head(jobs);
+    return xal_tag_comp_jobs(
+      al_tail(jobs),
+      al_fx_add(idx, int64_t{1}),
+      al_cons(std::vector<AlVal>{idx, j, al_at_c<6>(j)}, acc)
+    );
+  }
+}
+
+/// Extract the lowest-index queued job strictly before `limit`, dropping all queued jobs at or after `limit`.
+[[nodiscard]] std::pair<std::optional<std::vector<AlVal>>, XalVeclist> xal_comp_take_earliest(XalVeclist xs, int64_t limit, auto best, XalVeclist rest_rev) {
+  if (al_is_null(xs)) {
+    return std::pair<std::optional<std::vector<AlVal>>, XalVeclist>{best, al_reverse(rest_rev)};
+  } else {
+    const auto it = al_head(xs);
+    const auto idx = al_at_c<0>(it);
+    if (idx >= limit) {
+      return xal_comp_take_earliest(al_tail(xs), limit, best, rest_rev);
+    } else if (al_is_null(best) || (idx < al_at_c<0>(best))) {
+      return xal_comp_take_earliest(
+        al_tail(xs),
+        limit,
+        it,
+        al_if(al_is_null(best), [&]() { return rest_rev; }, [&]() { return al_cons(best, rest_rev); })
+      );
+    } else {
+      return xal_comp_take_earliest(al_tail(xs), limit, best, al_cons(it, rest_rev));
+    }
+  }
+}
+
+/// Actor worker loop executing indexed compile/iface/mexp jobs under xa-try and reporting ok/err with job index until nil shutdown.
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] AlVal xal_comp_worker_loop(AlPid<> parent) {
   const auto cont = [&]() -> AlVal {
@@ -1678,7 +1718,9 @@ template <typename A = AlVal>
     if (al_is_null(xar_msg)) {
       return nullptr;
     }
-    const auto job = xar_msg;
+    const auto item = xar_msg;
+    const auto idx = al_at_c<0>(item);
+    const auto job = al_at_c<1>(item);
     const auto ts = al_str(al_sys_time_ns());
     const auto tr = al_try([=]() -> AlVal {
       return xal_exec_compile_job_nt(job, ts);
@@ -1692,9 +1734,9 @@ template <typename A = AlVal>
       }
     }();
     if (al_truthy(err)) {
-      (void)(al_send(parent, std::vector<AlVal>{al_sym("err"), al_self(), err}));
+      (void)(al_send(parent, std::vector<AlVal>{al_sym("err"), al_self(), idx, err}));
     } else {
-      (void)(al_send(parent, std::vector<AlVal>{al_sym("ok"), al_self(), nullptr}));
+      (void)(al_send(parent, std::vector<AlVal>{al_sym("ok"), al_self(), idx}));
     }
     return true;
   }();
@@ -1705,34 +1747,50 @@ template <typename A = AlVal>
   }
 }
 
-/// Coordinator loop feeding compile jobs to workers and stopping dispatch on the first error while draining in-flight jobs.
+/// Coordinator loop feeding indexed compile jobs to workers and reporting the lowest-index failing job deterministically.
 // effects: !actors
-[[nodiscard]] AlVal xal_comp_pool_loop(XalVeclist rem_jobs, int64_t pending, auto first_err) {
+[[nodiscard]] AlVal xal_comp_pool_loop(XalVeclist rem_jobs, int64_t pending, int64_t best_idx, auto best_err) {
   if (pending <= int64_t{0}) {
-    return first_err;
+    return best_err;
   } else {
     const auto msg = [&]() -> AlVal {
       const auto xar_msg = al_recv(); // recv-match
-      if (al_is_vec(xar_msg) && (al_len(xar_msg) == int64_t{3}) && al_eq(al_at_c<0>(xar_msg), al_sym("err")) && true && true) {
+      if (al_is_vec(xar_msg) && (al_len(xar_msg) == int64_t{4}) && al_eq(al_at_c<0>(xar_msg), al_sym("err")) && true && true && true) {
         const auto wpid = al_at_c<1>(xar_msg);
-        const auto err = al_at_c<2>(xar_msg);
-        return al_cons(wpid, err);
+        const auto idx = al_at_c<2>(xar_msg);
+        const auto err = al_at_c<3>(xar_msg);
+        return std::vector<AlVal>{wpid, idx, err};
       }
       if (al_is_vec(xar_msg) && (al_len(xar_msg) == int64_t{3}) && al_eq(al_at_c<0>(xar_msg), al_sym("ok")) && true && true) {
         const auto wpid = al_at_c<1>(xar_msg);
-        [[maybe_unused]] const auto _ok = al_at_c<2>(xar_msg);
-        return al_cons(wpid, nullptr);
+        const auto idx = al_at_c<2>(xar_msg);
+        return std::vector<AlVal>{wpid, idx, nullptr};
       }
       return nullptr;
     }();
-    const auto wpid = al_head(msg);
-    const auto nerr = al_if((al_truthy(al_tail(msg)) && al_is_null(first_err)), [&]() { return al_tail(msg); }, [&]() { return first_err; });
-    if (al_is_null(rem_jobs) || al_truthy(nerr)) {
+    const auto wpid = al_at_c<0>(msg);
+    const auto idx = al_at_c<1>(msg);
+    const auto err = al_at_c<2>(msg);
+    const auto better = ((!al_is_null(err)) && ((best_idx < int64_t{0}) || (idx < best_idx)));
+    const auto nbest_idx = al_if(al_truthy(better), [&]() { return idx; }, [&]() { return best_idx; });
+    const auto nbest_err = al_if(al_truthy(better), [&]() { return err; }, [&]() { return best_err; });
+    if (al_is_null(rem_jobs) || (nbest_idx == int64_t{0})) {
       (void)(al_send(wpid, nullptr));
-      return xal_comp_pool_loop(rem_jobs, al_fx_sub(pending, int64_t{1}), nerr);
-    } else {
+      return xal_comp_pool_loop(nullptr, al_fx_sub(pending, int64_t{1}), nbest_idx, nbest_err);
+    } else if (nbest_idx < int64_t{0}) {
       (void)(al_send(wpid, al_head(rem_jobs)));
-      return xal_comp_pool_loop(al_tail(rem_jobs), pending, nerr);
+      return xal_comp_pool_loop(al_tail(rem_jobs), pending, nbest_idx, nbest_err);
+    } else {
+      const auto pick = xal_comp_take_earliest(rem_jobs, nbest_idx, nullptr, nullptr);
+      const auto nxt = al_head(pick);
+      const auto nrem = al_tail(pick);
+      if (al_is_null(nxt)) {
+        (void)(al_send(wpid, nullptr));
+        return xal_comp_pool_loop(nullptr, al_fx_sub(pending, int64_t{1}), nbest_idx, nbest_err);
+      } else {
+        (void)(al_send(wpid, nxt));
+        return xal_comp_pool_loop(nrem, pending, nbest_idx, nbest_err);
+      }
     }
   }
 }
@@ -1766,7 +1824,7 @@ template <typename A = AlVal>
   }
 }
 
-/// Run compile jobs sequentially or across an LPT-sorted multicore actor pool.
+/// Run compile jobs sequentially or across an LPT-sorted multicore actor pool, reporting the lowest-index error deterministically.
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] AlVal xal_run_compile_jobs(XalVeclist jobs, int64_t workers) {
   if (al_is_null(jobs)) {
@@ -1774,11 +1832,11 @@ template <typename A = AlVal>
   } else if ((workers <= int64_t{1}) || al_is_null(al_tail(jobs))) {
     return xal_run_compile_seq(jobs);
   } else {
-    const auto sorted = xal_sort_vdesc(jobs, int64_t{6});
+    const auto sorted = xal_sort_vdesc(xal_tag_comp_jobs(jobs, int64_t{0}, nullptr), int64_t{2});
     const auto nw = xal_min2(workers, xal_list_len(sorted));
     const auto pids = xal_spawn_comp_workers(al_self(), nw, {});
     const auto [rem, pend] = xal_dispatch_init(pids, sorted, int64_t{0});
-    return xal_comp_pool_loop(rem, pend, nullptr);
+    return xal_comp_pool_loop(rem, pend, int64_t{-1}, nullptr);
   }
 }
 

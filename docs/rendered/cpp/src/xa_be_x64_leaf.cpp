@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 222 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7092,6 +7092,20 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   return p;
 }
 
+/// Re-coalesce newly split block fragments `cur` back to `prev` so no alloc-batch span crosses an FPX split/call.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_fix_batches(auto cur, auto prev, auto acc) {
+  if (al_eq(cur, prev)) {
+    return xa_rev_prepend(acc, prev);
+  } else {
+    return xa_be_x64_fpx_fix_batches(
+      al_tail(cur),
+      prev,
+      al_cons(al_head(xa_air_opt_l_coalesce_blk(al_head(cur))), acc)
+    );
+  }
+}
+
 /// Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
 // local
 [[nodiscard]] AlVal xa_be_x64_fpx_rewrite_blocks(auto bs, auto b, auto fn, auto flags, auto n, auto rev) {
@@ -7101,13 +7115,23 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     const auto blk = xa_air_v_blk_at(bs, b);
     const auto is = xa_air_blk_insts(blk);
     const auto r = xa_be_x64_fpx_rewrite(xa_be_x64_vec_to_list(is), fn, blk, flags, n, nullptr, rev);
+    const auto rev1 = al_at_c<1>(r);
+    const auto rev2 = [&]() -> AlVal {
+      if (al_is_pair(rev1) &&
+        (!(al_eq(al_tail(rev1), rev))) &&
+        al_truthy(xa_air_opt_l_has_batch_attr_p(is, int64_t{0}, al_len(is)))) {
+        return xa_be_x64_fpx_fix_batches(rev1, rev, nullptr);
+      } else {
+        return rev1;
+      }
+    }();
     return xa_be_x64_fpx_rewrite_blocks(
       bs,
       al_fx_add(b, int64_t{1}),
       fn,
       flags,
       al_at_c<0>(r),
-      al_at_c<1>(r)
+      rev2
     );
   }
 }

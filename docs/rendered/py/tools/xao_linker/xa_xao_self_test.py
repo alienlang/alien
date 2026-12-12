@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 48 fns, 0 structs | 12 effectful]
+# [Alien pure view (python) | 49 fns, 0 structs | 13 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2126,6 +2126,42 @@ def xal_st_cgroup_workers() -> str | None:
         (dw < 1) or
         (dw > 12)):
         return "cgroup-workers self-test: xal-compute-default-workers or live xal-default-workers failed"
+    else:
+        return None
+
+# Verify parallel compile jobs always report the lowest-index failing unit even when LPT dispatches larger later units first.
+# !caps: (!io !fs !exec !actors !try)
+def xal_st_comp_err_order() -> str | None:
+    mk_job = (lambda idx, nm, sz: [
+        sym("user"),
+        "",
+        ("/nonexistent/xal_st_" + nm),
+        ("o" + str(idx) + "_"),
+        [nm, "", "/tmp", idx, "0000000000000000", nm, "x86_64-linux", ""],
+        "/tmp/xal_st_unused.xao2",
+        sz,
+        ""
+    ])
+    jobs = [
+        mk_job(0, "u0.aln", 10),
+        mk_job(1, "u1.aln", 50),
+        mk_job(2, "u2.aln", 200),
+        mk_job(3, "u3.aln", 500)
+    ]
+    tagged = xal_tag_comp_jobs(jobs, 0, None)
+    pick = xal_comp_take_earliest(reverse(tagged), 3, None, None)
+    p0 = head(pick)
+    err2 = xal_run_compile_jobs(jobs, 2)
+    err4 = xal_run_compile_jobs(jobs, 4)
+    want = "Source changed during XAO build: u0.aln"
+    if ((p0 is None) or
+        (not al_num_eq(al_at(p0, 0), 0)) or
+        (not al_num_eq(xal_list_len(tail(pick)), 2))):
+        return "comp-err-order self-test: xal-comp-take-earliest failed to pick lowest index and prune >= limit"
+    elif (not al_equal(err2, want)):
+        return ("comp-err-order self-test (--workers 2): expected " + want + ", got " + (err2 if al_truthy(err2) else "nil"))
+    elif (not al_equal(err4, want)):
+        return ("comp-err-order self-test (--workers 4): expected " + want + ", got " + (err4 if al_truthy(err4) else "nil"))
     else:
         return None
 

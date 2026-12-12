@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 48 fns, 0 structs | 12 effectful]
+// [Alien pure view (go) | 49 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -2724,6 +2724,44 @@ func xalStCgroupWorkers() *string {
 		(dw < 1) ||
 		(dw > 12)) {
 		return "cgroup-workers self-test: xal-compute-default-workers or live xal-default-workers failed"
+	} else {
+		return nil
+	}
+}
+
+// Verify parallel compile jobs always report the lowest-index failing unit even when LPT dispatches larger later units first.
+// !caps: (!io !fs !exec !actors !try)
+func xalStCompErrOrder() *string {
+	mkJob := func(idx int64, nm string, sz int64) any {
+		return []any{
+			alSym("user"),
+			"",
+			alCat("/nonexistent/xal_st_", nm),
+			alCat("o", alStr(idx), "_"),
+			[]any{nm, "", "/tmp", idx, "0000000000000000", nm, "x86_64-linux", ""},
+			"/tmp/xal_st_unused.xao2",
+			sz,
+			"",
+		}
+	}
+	jobs := []any{
+		mkJob(0, "u0.aln", 10),
+		mkJob(1, "u1.aln", 50),
+		mkJob(2, "u2.aln", 200),
+		mkJob(3, "u3.aln", 500),
+	}
+	tagged := xalTagCompJobs(jobs, 0, nil)
+	pick := xalCompTakeEarliest(reverse(tagged), 3, nil, nil)
+	p0 := alHead(pick)
+	err2 := xalRunCompileJobs(jobs, 2)
+	err4 := xalRunCompileJobs(jobs, 4)
+	want := "Source changed during XAO build: u0.aln"
+	if ((p0 == nil) || (!(alAt(p0, 0) == 0)) || (!(xalListLen(alTail(pick)) == 2))) {
+		return "comp-err-order self-test: xal-comp-take-earliest failed to pick lowest index and prune >= limit"
+	} else if (!(alEqual(err2, want))) {
+		return alCat("comp-err-order self-test (--workers 2): expected ", want, ", got ", alOr(err2, func() any { return "nil" }))
+	} else if (!(alEqual(err4, want))) {
+		return alCat("comp-err-order self-test (--workers 4): expected ", want, ", got ", alOr(err4, func() any { return "nil" }))
 	} else {
 		return nil
 	}

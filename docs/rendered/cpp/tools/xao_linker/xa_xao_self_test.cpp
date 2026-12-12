@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 48 fns, 0 structs | 12 effectful]
+// [Alien pure view (cpp) | 49 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -3364,6 +3364,46 @@ inline AlVal al_sys_stat(const std::string&) { return nullptr; }
     (dw < int64_t{1}) ||
     (dw > int64_t{12})) {
     return "cgroup-workers self-test: xal-compute-default-workers or live xal-default-workers failed";
+  } else {
+    return std::nullopt;
+  }
+}
+
+/// Verify parallel compile jobs always report the lowest-index failing unit even when LPT dispatches larger later units first.
+// effects: (!io !fs !exec !actors !try)
+[[nodiscard]] std::optional<std::string> xal_st_comp_err_order() {
+  const auto mk_job = [=](int64_t idx, std::string nm, int64_t sz) -> AlVal {
+    return std::vector<AlVal>{
+      al_sym("user"),
+      "",
+      al_cat("/nonexistent/xal_st_", nm),
+      al_cat("o", al_str(idx), "_"),
+      std::vector<AlVal>{nm, "", "/tmp", idx, "0000000000000000", nm, "x86_64-linux", ""},
+      "/tmp/xal_st_unused.xao2",
+      sz,
+      "",
+    };
+  };
+  const auto jobs = al_list(
+    mk_job(int64_t{0}, "u0.aln", int64_t{10}),
+    mk_job(int64_t{1}, "u1.aln", int64_t{50}),
+    mk_job(int64_t{2}, "u2.aln", int64_t{200}),
+    mk_job(int64_t{3}, "u3.aln", int64_t{500})
+  );
+  const auto tagged = xal_tag_comp_jobs(jobs, int64_t{0}, nullptr);
+  const auto pick = xal_comp_take_earliest(al_reverse(tagged), int64_t{3}, nullptr, nullptr);
+  const auto p0 = al_head(pick);
+  const auto err2 = xal_run_compile_jobs(jobs, int64_t{2});
+  const auto err4 = xal_run_compile_jobs(jobs, int64_t{4});
+  const auto want = "Source changed during XAO build: u0.aln";
+  if (al_is_null(p0) ||
+    (!(al_at_c<0>(p0) == int64_t{0})) ||
+    (!(xal_list_len(al_tail(pick)) == int64_t{2}))) {
+    return "comp-err-order self-test: xal-comp-take-earliest failed to pick lowest index and prune >= limit";
+  } else if (!(al_equal(err2, want))) {
+    return al_cat("comp-err-order self-test (--workers 2): expected ", want, ", got ", al_or(err2, [&]() -> AlVal { return "nil"; }));
+  } else if (!(al_equal(err4, want))) {
+    return al_cat("comp-err-order self-test (--workers 4): expected ", want, ", got ", al_or(err4, [&]() -> AlVal { return "nil"; }));
   } else {
     return std::nullopt;
   }

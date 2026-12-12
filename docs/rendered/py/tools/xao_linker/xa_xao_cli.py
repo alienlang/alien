@@ -3007,7 +3007,13 @@ def xal_run_self_test_all(comp: str):
             xal_st_name_escape(),
             lambda: al_or(
                 xal_st_cache_checks(),
-                lambda: al_or(xal_st_a64_tests(), lambda: al_or(xal_st_dbg_parity(), lambda: xal_st_cgroup_workers()))
+                lambda: al_or(
+                    xal_st_a64_tests(),
+                    lambda: al_or(
+                        xal_st_dbg_parity(),
+                        lambda: al_or(xal_st_cgroup_workers(), lambda: xal_st_comp_err_order())
+                    )
+                )
             )
         )
     )

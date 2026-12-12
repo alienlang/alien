@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 48 fns, 0 structs | 12 effectful]
+// [Alien pure view (js) | 49 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2370,6 +2370,44 @@ function xalStCgroupWorkers() {
     (dw < 1n) ||
     (dw > 12n))) {
     return "cgroup-workers self-test: xal-compute-default-workers or live xal-default-workers failed";
+  } else {
+    return null;
+  }
+}
+
+/** Verify parallel compile jobs always report the lowest-index failing unit even when LPT dispatches larger later units first. */
+/** @caps (!io !fs !exec !actors !try) @returns {(string | null)} */
+function xalStCompErrOrder() {
+  const mkJob = ((idx, nm, sz) => {
+    return [
+      sym("user"),
+      "",
+      ("/nonexistent/xal_st_" + nm),
+      ("o" + al_str(idx) + "_"),
+      [nm, "", "/tmp", idx, "0000000000000000", nm, "x86_64-linux", ""],
+      "/tmp/xal_st_unused.xao2",
+      sz,
+      ""
+    ];
+  });
+  const jobs = [
+    mkJob(0n, "u0.aln", 10n),
+    mkJob(1n, "u1.aln", 50n),
+    mkJob(2n, "u2.aln", 200n),
+    mkJob(3n, "u3.aln", 500n)
+  ];
+  const tagged = xalTagCompJobs(jobs, 0n, null);
+  const pick = xalCompTakeEarliest(reverse(tagged), 3n, null, null);
+  const p0 = head(pick);
+  const err2 = xalRunCompileJobs(jobs, 2n);
+  const err4 = xalRunCompileJobs(jobs, 4n);
+  const want = "Source changed during XAO build: u0.aln";
+  if (((p0 === null) || (!(al_at(p0, 0n) === 0n)) || (!(xalListLen(tail(pick)) === 2n)))) {
+    return "comp-err-order self-test: xal-comp-take-earliest failed to pick lowest index and prune >= limit";
+  } else if ((!(al_equal(err2, want)))) {
+    return ("comp-err-order self-test (--workers 2): expected " + want + ", got " + (al_truthy(err2) ? err2 : "nil"));
+  } else if ((!(al_equal(err4, want)))) {
+    return ("comp-err-order self-test (--workers 4): expected " + want + ", got " + (al_truthy(err4) ? err4 : "nil"));
   } else {
     return null;
   }

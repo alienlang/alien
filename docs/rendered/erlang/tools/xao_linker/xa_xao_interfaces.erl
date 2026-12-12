@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 128 fns, 0 structs | 41 effectful]
+% [Alien pure view (erlang) | 130 fns, 0 structs | 41 effectful]
 % effects: sys-exec=5, spawn=3
 -module(alien_mod).
--export([xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats_srcs/5, xal_hash_all_sources_with_srcs/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source_with/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq_with/3, xal_spawn_scan_workers/3, xal_run_scan_misses_with/3, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/3, xal_compile_one_xao_nt/7, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_compiler_build_mode/3, xal_compiler_build_mode_lse/2, xal_compiler_build_mode_dp/2, xal_verify_ir_mode_p/1, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq_map/5, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_cache_format_ver/0, xal_compiler_cache_key/2, xal_compiler_cache_key_tc/3, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_try_load_plan_par/5, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_str_list_p/1, xal_xif_typ_list_p/1, xal_xif_trait_params_p/1, xal_xif_trait_ctrs_p/1, xal_xif_trait_methods_p/1, xal_xif_trait_method_shape_p/1, xal_xif_trait_supers_p/1, xal_xif_impl_constraints_p/1, xal_xif_impl_methods_p/1, xal_xif_valid_meta_p/1, xal_xif_sym_list_p/1, xal_xif_hdr_tparam_p/1, xal_xif_hdr_tparam_list_p/1, xal_xif_proper_list_p/1, xal_xif_param_count/2, xal_xif_valid_stub_ar_p/3, xal_xif_records_ok_p/2, xal_xif_push_elems/2, xal_xif_stub_param_types/2, xal_xif_rec_head_p/1, xal_xif_rec_kw_p/1]).
+-export([xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/4, xal_collect_ordered_fstats/4, xal_hash_seq_fstats_srcs/5, xal_hash_all_sources_with_srcs/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source_with/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq_with/3, xal_spawn_scan_workers/3, xal_run_scan_misses_with/3, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/3, xal_compile_one_xao_nt/7, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_compiler_build_mode/3, xal_compiler_build_mode_lse/2, xal_compiler_build_mode_dp/2, xal_verify_ir_mode_p/1, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_tag_comp_jobs/3, xal_comp_take_earliest/4, xal_comp_worker_loop/1, xal_comp_pool_loop/4, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq_map/5, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_cache_format_ver/0, xal_compiler_cache_key/2, xal_compiler_cache_key_tc/3, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_try_load_plan_par/5, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_str_list_p/1, xal_xif_typ_list_p/1, xal_xif_trait_params_p/1, xal_xif_trait_ctrs_p/1, xal_xif_trait_methods_p/1, xal_xif_trait_method_shape_p/1, xal_xif_trait_supers_p/1, xal_xif_impl_constraints_p/1, xal_xif_impl_methods_p/1, xal_xif_valid_meta_p/1, xal_xif_sym_list_p/1, xal_xif_hdr_tparam_p/1, xal_xif_hdr_tparam_list_p/1, xal_xif_proper_list_p/1, xal_xif_param_count/2, xal_xif_valid_stub_ar_p/3, xal_xif_records_ok_p/2, xal_xif_push_elems/2, xal_xif_stub_param_types/2, xal_xif_rec_head_p/1, xal_xif_rec_kw_p/1]).
 
 %% Send one initial job to each spawned actor worker and return remaining queued jobs plus active count.
 % !caps: !actors
@@ -51,13 +51,13 @@ xal_hash_batch_loop(Items, Acc) ->
             P = al_cdr(It),
             St = xal_stat_quiet(P),
             case (not al_truthy(xal_reg_stat_p(St))) of
-                true -> al_vec([err, ("Source file not found or not a regular file: " ++ P)]);
+                true -> al_vec([err, Idx, ("Source file not found or not a regular file: " ++ P)]);
                 false ->
                     Sz = al_car(St),
                     Mt = al_car(al_cdr(St)),
                     Src = xal_read_input(P),
                     case (Src =:= nil orelse Src =:= []) of
-                        true -> al_vec([err, ("Cannot read source file: " ++ P)]);
+                        true -> al_vec([err, Idx, ("Cannot read source file: " ++ P)]);
                         false -> xal_hash_batch_loop(al_cdr(Items), al_cons(al_vec([Idx, P, Sz, Mt, xal_hash16(Src)]), Acc))
                     end
             end
@@ -122,25 +122,31 @@ xal_insert_hash_batch(Ents, Hmap) ->
             xal_insert_hash_batch(al_cdr(Ents), al_put(Hmap, al_at(E, 0), E))
     end.
 
-%% Collect results from all spawned hashing workers, preserving the first I/O error if any.
+%% Collect results from all spawned hashing workers, preserving the lowest-index I/O error if any.
 % !caps: !actors
-% -spec xal_recv_hash_batches(integer(), xal_idxvecmap(), any()) -> any().
-xal_recv_hash_batches(Rem, Hmap, FirstErr) ->
+% -spec xal_recv_hash_batches(integer(), xal_idxvecmap(), integer(), any()) -> any().
+xal_recv_hash_batches(Rem, Hmap, BestIdx, FirstErr) ->
     case (Rem =< 0) of
         true -> {values, Hmap, FirstErr};
         false ->
             Res = receive
-                {al_vec, [err, Msg]} -> al_cons(nil, Msg);
-                {al_vec, [ok, Items]} -> al_cons(true, Items)
+                {al_vec, [err, Idx, Msg]} -> al_vec([nil, Idx, Msg]);
+                {al_vec, [ok, Items]} -> al_vec([true, -1, Items])
             end,
-            case al_truthy(al_car(Res)) of
-                true -> xal_recv_hash_batches(al_wrap((Rem - 1)), xal_insert_hash_batch(al_cdr(Res), Hmap), FirstErr);
-                false ->
+            case al_truthy(al_at(Res, 0)) of
+                true ->
                     xal_recv_hash_batches(
                         al_wrap((Rem - 1)),
-                        Hmap,
-                        case FirstErr of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_cdr(Res) end
-                    )
+                        xal_insert_hash_batch(al_at(Res, 2), Hmap),
+                        BestIdx,
+                        FirstErr
+                    );
+                false ->
+                    Eidx = al_at(Res, 1),
+                    case ((BestIdx < 0) orelse (Eidx < BestIdx)) of
+                        true -> xal_recv_hash_batches(al_wrap((Rem - 1)), Hmap, Eidx, al_at(Res, 2));
+                        false -> xal_recv_hash_batches(al_wrap((Rem - 1)), Hmap, BestIdx, FirstErr)
+                    end
             end
     end.
 
@@ -262,7 +268,7 @@ xal_hash_all_sources_with_srcs(Paths, Workers) ->
                     Nw = xal_min2(Workers, N),
                     Bvec = xal_split_batches_loop(Paths, 0, Nw, xal_make_nil_vec_loop(Nw, nil)),
                     xal_spawn_hash_batches(Bvec, 0, Nw, self()),
-                    {values, Hmap, Err} = xal_recv_hash_batches(Nw, #{}, nil),
+                    {values, Hmap, Err} = xal_recv_hash_batches(Nw, #{}, -1, nil),
                     case al_truthy(Err) of
                         true -> {values, nil, nil, Err};
                         false -> {values, xal_collect_ordered_fstats(Hmap, 0, N, nil), nil, nil}
@@ -271,7 +277,7 @@ xal_hash_all_sources_with_srcs(Paths, Workers) ->
             false -> Nw_1 = xal_min2(Workers, N),
             Bvec_1 = xal_split_batches_loop(Paths, 0, Nw_1, xal_make_nil_vec_loop(Nw_1, nil)),
             xal_spawn_hash_batches(Bvec_1, 0, Nw_1, self()),
-            {values, Hmap_1, Err_1} = xal_recv_hash_batches(Nw_1, #{}, nil),
+            {values, Hmap_1, Err_1} = xal_recv_hash_batches(Nw_1, #{}, -1, nil),
             case al_truthy(Err_1) of
                 true -> {values, nil, nil, Err_1};
                 false -> {values, xal_collect_ordered_fstats(Hmap_1, 0, N, nil), nil, nil}
@@ -1043,13 +1049,50 @@ xal_exec_compile_job(Job) ->
             al_at(Tr, 1)
     end.
 
-%% Actor worker loop executing compile/iface/mexp jobs under xa-try and reporting ok/err until nil shutdown.
+%% Tag each compile job with its manifest-order index and size for LPT scheduling with deterministic error reporting.
+% -spec xal_tag_comp_jobs(xal_veclist(), integer(), xal_veclist()) -> xal_veclist().
+xal_tag_comp_jobs(Jobs, Idx, Acc) ->
+    case (Jobs =:= nil orelse Jobs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            J = al_car(Jobs),
+            xal_tag_comp_jobs(al_cdr(Jobs), al_wrap((Idx + 1)), al_cons(al_vec([Idx, J, al_at(J, 6)]), Acc))
+    end.
+
+%% Extract the lowest-index queued job strictly before `limit`, dropping all queued jobs at or after `limit`.
+% -spec xal_comp_take_earliest(xal_veclist(), integer(), any(), xal_veclist()) -> {list() | nil, xal_veclist()}.
+xal_comp_take_earliest(Xs, Limit, Best, RestRev) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(Best, lists:reverse(RestRev));
+        false ->
+            It = al_car(Xs),
+            Idx = al_at(It, 0),
+            case (Idx >= Limit) of
+                true -> xal_comp_take_earliest(al_cdr(Xs), Limit, Best, RestRev);
+                false -> case ((Best =:= nil orelse Best =:= []) orelse (Idx < al_at(Best, 0))) of
+                    true -> xal_comp_take_earliest(
+                        al_cdr(Xs),
+                        Limit,
+                        It,
+                        case (Best =:= nil orelse Best =:= []) of
+                            true -> RestRev;
+                            false -> al_cons(Best, RestRev)
+                        end
+                    );
+                    false -> xal_comp_take_earliest(al_cdr(Xs), Limit, Best, al_cons(It, RestRev))
+                end
+            end
+    end.
+
+%% Actor worker loop executing indexed compile/iface/mexp jobs under xa-try and reporting ok/err with job index until nil shutdown.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xal_comp_worker_loop(pid()) -> any().
 xal_comp_worker_loop(Parent) ->
     Cont = receive
         nil -> nil;
-        Job -> Ts = al_str(sys_time_ns()),
+        Item -> Idx = al_at(Item, 0),
+        Job = al_at(Item, 1),
+        Ts = al_str(sys_time_ns()),
         Tr = al_try(fun() -> xal_exec_compile_job_nt(Job, Ts) end),
         Err = case (al_at(Tr, 0) =:= ok) of
             true -> al_at(Tr, 1);
@@ -1058,8 +1101,8 @@ xal_comp_worker_loop(Parent) ->
                 al_at(Tr, 1)
         end,
         case al_truthy(Err) of
-            true -> (Parent ! al_vec([err, self(), Err]));
-            false -> (Parent ! al_vec([ok, self(), nil]))
+            true -> (Parent ! al_vec([err, self(), Idx, Err]));
+            false -> (Parent ! al_vec([ok, self(), Idx]))
         end,
         true
     end,
@@ -1068,29 +1111,47 @@ xal_comp_worker_loop(Parent) ->
         false -> nil
     end.
 
-%% Coordinator loop feeding compile jobs to workers and stopping dispatch on the first error while draining in-flight jobs.
+%% Coordinator loop feeding indexed compile jobs to workers and reporting the lowest-index failing job deterministically.
 % !caps: !actors
-% -spec xal_comp_pool_loop(xal_veclist(), integer(), any()) -> any().
-xal_comp_pool_loop(RemJobs, Pending, FirstErr) ->
+% -spec xal_comp_pool_loop(xal_veclist(), integer(), integer(), any()) -> any().
+xal_comp_pool_loop(RemJobs, Pending, BestIdx, BestErr) ->
     case (Pending =< 0) of
-        true -> FirstErr;
+        true -> BestErr;
         false ->
             Msg = receive
-                {al_vec, [err, Wpid, Err]} -> al_cons(Wpid, Err);
-                {al_vec, [ok, Wpid_1, _Ok]} -> [Wpid_1]
+                {al_vec, [err, Wpid, Idx, Err]} -> al_vec([Wpid, Idx, Err]);
+                {al_vec, [ok, Wpid_1, Idx_1]} -> al_vec([Wpid_1, Idx_1, nil])
             end,
-            Wpid_2 = al_car(Msg),
-            Nerr = case (al_truthy(al_cdr(Msg)) andalso (FirstErr =:= nil orelse FirstErr =:= [])) of
-                true -> al_cdr(Msg);
-                false -> FirstErr
+            Wpid_2 = al_at(Msg, 0),
+            Idx_2 = al_at(Msg, 1),
+            Err_1 = al_at(Msg, 2),
+            Better = ((not (Err_1 =:= nil orelse Err_1 =:= [])) andalso ((BestIdx < 0) orelse (Idx_2 < BestIdx))),
+            NbestIdx = case al_truthy(Better) of
+                true -> Idx_2;
+                false -> BestIdx
             end,
-            case ((RemJobs =:= nil orelse RemJobs =:= []) orelse al_truthy(Nerr)) of
-                true ->
-                    (Wpid_2 ! nil),
-                    xal_comp_pool_loop(RemJobs, al_wrap((Pending - 1)), Nerr);
-                false ->
-                    (Wpid_2 ! al_car(RemJobs)),
-                    xal_comp_pool_loop(al_cdr(RemJobs), Pending, Nerr)
+            NbestErr = case al_truthy(Better) of
+                true -> Err_1;
+                false -> BestErr
+            end,
+            case ((RemJobs =:= nil orelse RemJobs =:= []) orelse (NbestIdx =:= 0)) of
+                true -> (Wpid_2 ! nil),
+                xal_comp_pool_loop(nil, al_wrap((Pending - 1)), NbestIdx, NbestErr);
+                false -> case (NbestIdx < 0) of
+                    true -> (Wpid_2 ! al_car(RemJobs)),
+                    xal_comp_pool_loop(al_cdr(RemJobs), Pending, NbestIdx, NbestErr);
+                    false -> Pick = xal_comp_take_earliest(RemJobs, NbestIdx, nil, nil),
+                    Nxt = al_car(Pick),
+                    Nrem = al_cdr(Pick),
+                    case (Nxt =:= nil orelse Nxt =:= []) of
+                        true ->
+                            (Wpid_2 ! nil),
+                            xal_comp_pool_loop(nil, al_wrap((Pending - 1)), NbestIdx, NbestErr);
+                        false ->
+                            (Wpid_2 ! Nxt),
+                            xal_comp_pool_loop(Nrem, Pending, NbestIdx, NbestErr)
+                    end
+                end
             end
     end.
 
@@ -1122,7 +1183,7 @@ xal_spawn_comp_workers(Parent, N, Acc) ->
             )
     end.
 
-%% Run compile jobs sequentially or across an LPT-sorted multicore actor pool.
+%% Run compile jobs sequentially or across an LPT-sorted multicore actor pool, reporting the lowest-index error deterministically.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xal_run_compile_jobs(xal_veclist(), integer()) -> any().
 xal_run_compile_jobs(Jobs, Workers) ->
@@ -1130,11 +1191,11 @@ xal_run_compile_jobs(Jobs, Workers) ->
         true -> nil;
         false -> case ((Workers =< 1) orelse al_null(al_cdr(Jobs))) of
             true -> xal_run_compile_seq(Jobs);
-            false -> Sorted = xal_sort_vdesc(Jobs, 6),
+            false -> Sorted = xal_sort_vdesc(xal_tag_comp_jobs(Jobs, 0, nil), 2),
             Nw = xal_min2(Workers, xal_list_len(Sorted)),
             Pids = xal_spawn_comp_workers(self(), Nw, nil),
             {values, Rem, Pend} = xal_dispatch_init(Pids, Sorted, 0),
-            xal_comp_pool_loop(Rem, Pend, nil)
+            xal_comp_pool_loop(Rem, Pend, -1, nil)
         end
     end.
 

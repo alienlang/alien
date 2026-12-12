@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 48 fns, 0 structs | 12 effectful]
+// [Alien pure view (rust) | 49 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2275,6 +2275,44 @@ pub fn xal_st_cgroup_workers() -> Option<String> {
         (dw < 1) ||
         (dw > 12)) {
         "cgroup-workers self-test: xal-compute-default-workers or live xal-default-workers failed"
+    } else {
+        None
+    }
+}
+
+/// Verify parallel compile jobs always report the lowest-index failing unit even when LPT dispatches larger later units first.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_st_comp_err_order() -> Option<String> {
+    let mk_job = (|idx: i64, nm: String, sz: i64| {
+        vec![
+            sym("user"),
+            "",
+            concat("/nonexistent/xal_st_", nm),
+            concat("o", idx.to_string(), "_"),
+            vec![nm, "", "/tmp", idx, "0000000000000000", nm, "x86_64-linux", ""],
+            "/tmp/xal_st_unused.xao2",
+            sz,
+            ""
+        ]
+    });
+    let jobs = vec![
+        mk_job(0, "u0.aln", 10),
+        mk_job(1, "u1.aln", 50),
+        mk_job(2, "u2.aln", 200),
+        mk_job(3, "u3.aln", 500)
+    ];
+    let tagged = xal_tag_comp_jobs(jobs, 0, None);
+    let pick = xal_comp_take_earliest(reverse(tagged), 3, None, None);
+    let p0 = head(pick);
+    let err2 = xal_run_compile_jobs(jobs, 2);
+    let err4 = xal_run_compile_jobs(jobs, 4);
+    let want = "Source changed during XAO build: u0.aln";
+    if (p0.is_none() || (!(al_at(p0, 0) == 0)) || (!(xal_list_len(tail(pick)) == 2))) {
+        "comp-err-order self-test: xal-comp-take-earliest failed to pick lowest index and prune >= limit"
+    } else if (!(err2 == want)) {
+        concat("comp-err-order self-test (--workers 2): expected ", want, ", got ", (if al_truthy(&(err2)) { err2 } else { "nil" }))
+    } else if (!(err4 == want)) {
+        concat("comp-err-order self-test (--workers 4): expected ", want, ", got ", (if al_truthy(&(err4)) { err4 } else { "nil" }))
     } else {
         None
     }
