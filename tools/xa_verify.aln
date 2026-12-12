@@ -85,6 +85,13 @@
            (xan-parse-args (cdr rest) (put opts "equiv-orig" (car rest)))))
         (t (xan-err-cat "unknown argument: " a))))))
 
+;; Read a regular file under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`.
+(def- xan-safe-read-file ((fp str)) -> xan-ResPair (!fs-ro !try)
+  (let ((rd (xa-try (lambda () (read-file fp)))))
+    (if (and (vecp rd) (eq (at rd 0) 'ok))
+      (cons t (at rd 1))
+      (cons nil (cat "cannot read input file: " fp)))))
+
 ;; Exported CLI entrypoint dispatching help, self-test, single-file verification, and --equiv-orig equivalence modes.
 (def xa-cli-main () (!io !fs-ro !try)
   (let* ((t0 (sys-time-ns))
@@ -108,9 +115,9 @@
                    ((and (not (null orig-fp)) (not (xan-regular-file-p orig-fp)))
                     (xan-err (cat "original file not found: " orig-fp)))
                    ((not (null orig-fp))
-                    (let* ((orig-src (read-file orig-fp))
-                           (opt-src (read-file fp))
-                           (er (xan-verify-opt-equiv orig-src opt-src))
+                    (let* ((rd-orig (xan-safe-read-file orig-fp))
+                           (rd-opt (if (car rd-orig) (xan-safe-read-file fp) rd-orig))
+                           (er (if (car rd-opt) (xan-verify-opt-equiv (cdr rd-orig) (cdr rd-opt)) rd-opt))
                            (ms (xan-format-ms (- (sys-time-ns) t0))))
                       (if (null (car er))
                         (if (get opts "json")
@@ -136,8 +143,8 @@
                                         " kernel_certs=" (str ccnt) " ms=" ms)))
                           0))))
                    (t
-                    (let* ((src (read-file fp))
-                           (vr (xan-verify-source src))
+                    (let* ((rd (xan-safe-read-file fp))
+                           (vr (if (car rd) (xan-verify-source (cdr rd)) rd))
                            (ms (xan-format-ms (- (sys-time-ns) t0))))
                       (if (null (car vr))
                         (if (get opts "json")

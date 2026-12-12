@@ -515,9 +515,12 @@ Environment: ALIEN_BIN, ALIEN_FMT (tool paths), ALIEN_LSP_REPO (repository with 
              (t1 (check tally (equal (read-capped real-f) "(def f () 1)\n") "read-capped reads real file" ""))
              (t2 (check t1 (same-on-disk real-f "(def f () 1)\n") "same-on-disk matches real file" ""))
              (t3 (check t2 (null (read-capped link-f)) "read-capped refuses symlinked ancestor" ""))
-             (t4 (check t3 (not (same-on-disk link-f "(def f () 1)\n")) "same-on-disk refuses symlinked ancestor" "")))
+             (t4 (check t3 (not (same-on-disk link-f "(def f () 1)\n")) "same-on-disk refuses symlinked ancestor" ""))
+             (bad-ex (sys-exec (list (car (sys-argv)) "--self-test" "--bogus") ""))
+             (t5 (check t4 (= (car bad-ex) 2) "CLI rejects extra unknown argument with exit 2"
+                        (cat "rc=" (str (car bad-ex))))))
         (sh/rm-rf tmp)
-        t4))))
+        t5))))
 
 ;; Self-test entry: pure session, then a live stdio session (compiler diagnostics, formatting) against this binary.
 (def- self-test ((env Env)) -> i64 (!io !fs !exec !try)
@@ -536,11 +539,12 @@ Environment: ALIEN_BIN, ALIEN_FMT (tool paths), ALIEN_LSP_REPO (repository with 
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((args (cdr (sys-argv))))
     (cond
-      ((or (null args) (equal (car args) "--stdio")) (serve (discover) nil))
-      ((or (equal (car args) "--help") (equal (car args) "-h")) (progn (print (usage)) 0))
-      ((and (equal (car args) "--replay") (pairp (cdr args)))
+      ((or (null args) (and (equal (car args) "--stdio") (null (cdr args)))) (serve (discover) nil))
+      ((and (or (equal (car args) "--help") (equal (car args) "-h")) (null (cdr args))) (progn (print (usage)) 0))
+      ((and (equal (car args) "--replay") (pairp (cdr args)) (null (cddr args)))
        (let ((text (read-regular-capped (cadr args) (* 2 (lsp/max-body-bytes)))))
          (if (stringp text) (serve (discover) text) (progn (warn (cat "cannot read " (cadr args))) 1))))
-      ((and (equal (car args) "--oneshot-index") (pairp (cdr args))) (oneshot (discover) (cadr args)))
-      ((equal (car args) "--self-test") (self-test (discover)))
+      ((and (equal (car args) "--oneshot-index") (pairp (cdr args)) (null (cddr args)))
+       (oneshot (discover) (cadr args)))
+      ((and (equal (car args) "--self-test") (null (cdr args))) (self-test (discover)))
       (t (progn (print-err (usage)) 2)))))

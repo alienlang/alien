@@ -411,9 +411,21 @@
          (_wb (write-file badlet-p "(def f () (let (x) x))\n"))
          (ex-bl (xal-as-exec-self (list "--file" badlet-p)))
          (bl-ok (and (not (fx= (nth 0 ex-bl) 0)) (not (xal-str-contains-p (nth 2 ex-bl) "Backtrace"))))
+         (sym-tgt (cat as-dir "/sym_tgt.txt"))
+         (sym-out (cat as-dir "/sym.out"))
+         (_wtgt (write-file sym-tgt "KEEP"))
+         (_wln (sys-exec (list "/bin/ln" "-s" sym-tgt sym-out) ""))
+         (ex-sym (xal-as-exec-self (list "--file" pure-p "--out" sym-out)))
+         (sym-ok (and (not (fx= (nth 0 ex-sym) 0)) (equal (read-file sym-tgt) "KEEP")))
+         (ex-ali (xal-as-exec-self (list "--file" pure-p "--out" pure-p)))
+         (ali-ok (and (not (fx= (nth 0 ex-ali) 0)) (xal-str-contains-p (read-file pure-p) "(def f")))
+         (ex-dir (xal-as-exec-self (list "--file" pure-p "--out" as-dir)))
+         (dir-ok (and (not (fx= (nth 0 ex-dir) 0)) (not (xal-str-contains-p (nth 2 ex-dir) "Backtrace"))))
+         (ex-dd (xal-as-exec-self (list "--file" pure-p "--" "--bogus")))
+         (dd-ok (not (fx= (nth 0 ex-dd) 0)))
          (ok (and gen-ok (fx= (nth 0 ex-ok) 0)
                   (not (fx= (nth 0 ex-bad) 0)) (not (fx= (nth 0 ex-m) 0)) (not (fx= (nth 0 ex-p) 0))
-                  (not (fx= (nth 0 ex-pm) 0)) bl-ok)))
+                  (not (fx= (nth 0 ex-pm) 0)) bl-ok sym-ok ali-ok dir-ok dd-ok)))
     (xal-st-report "alien-s-cli-check-and-flags" ok
       (if ok
         "real CLI --check match=0, 1-byte tamper!=0, bad --module/--prelude-module rejected"

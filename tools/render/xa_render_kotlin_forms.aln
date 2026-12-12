@@ -2,21 +2,11 @@
 
 ;; ---- Kotlin Statements & Control Flow ----
 
-;; Strip one redundant outer `(...)` pair around a Kotlin `if (...)` condition when those parens match across the whole string.
-(def- xar-kt-strip-outer-parens-loop ((s str) (i i64) (n i64) (d i64)) -> bool
-  (cond
-    ((fx>= i (fx- n 1)) (fx= d 1))
-    ((fx= (at s i) 40) (xar-kt-strip-outer-parens-loop s (fx+ i 1) n (fx+ d 1)))
-    ((fx= (at s i) 41) (if (fx<= d 1) nil (xar-kt-strip-outer-parens-loop s (fx+ i 1) n (fx- d 1))))
-    (t (xar-kt-strip-outer-parens-loop s (fx+ i 1) n d))))
-
-;; Remove one layer of wrapping parentheses around a Kotlin condition string when safe.
+;; Remove one layer of wrapping parentheses around a Kotlin condition string when safe (string-aware balanced check).
 (def- xar-kt-strip-outer-parens ((s str)) -> str
-  (let ((n (len s)))
-    (if (and (fx>= n 2) (fx= (at s 0) 40) (fx= (at s (fx- n 1)) 41)
-             (xar-kt-strip-outer-parens-loop s 1 n 1))
-      (sub s 1 (fx- n 1))
-      s)))
+  (if (xar-balanced-wrap-p s 40 41)
+    (sub s 1 (fx- (len s) 1))
+    s))
 
 ;; Emit a rendered Kotlin expression as a `return` statement, a tail expression (in `run`/lambda), or a bare statement.
 (def- xar-kt-emit-ret-str ((s str) (mode str) (lvl i64)) -> str
