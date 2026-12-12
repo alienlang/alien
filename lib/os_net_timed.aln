@@ -183,24 +183,26 @@
   ;; 3. Roughtime Message Wire Codec & Draft-12 Request Builder
   ;; ---------------------------------------------------------------------------
 
-  ;; Insert RtTagVal sorted strictly ascending by tag.
-  (def- rt-insert-sorted ((xs (list RtTagVal)) (item RtTagVal)) -> (res/Result (list RtTagVal) str)
+  ;; Prepend reversed prefix rev onto tail in O(1) stack.
+  (def- rt-rev-onto ((rev (list RtTagVal)) (tail (list RtTagVal))) -> (list RtTagVal)
+    (if (null rev) tail (rt-rev-onto (cdr rev) (cons (car rev) tail))))
+
+  ;; Insert RtTagVal sorted strictly ascending by tag in O(1) stack.
+  (def- rt-insert-sorted ((xs (list RtTagVal)) (item RtTagVal) (rev (list RtTagVal)))
+    -> (res/Result (list RtTagVal) str)
     (if (null xs)
-      (res/Ok (list item))
+      (res/Ok (rt-rev-onto rev (list item)))
       (let ((h (car xs)))
         (cond
           ((fx= (rttagval-tag item) (rttagval-tag h)) (res/Err "ERR_NET_PROTO"))
-          ((fx< (rttagval-tag item) (rttagval-tag h)) (res/Ok (cons item xs)))
-          (t
-           (match (rt-insert-sorted (cdr xs) item)
-             ((res/Err e) (res/Err e))
-             ((res/Ok rest) (res/Ok (cons h rest)))))))))
+          ((fx< (rttagval-tag item) (rttagval-tag h)) (res/Ok (rt-rev-onto rev (cons item xs))))
+          (t (rt-insert-sorted (cdr xs) item (cons h rev)))))))
 
   ;; Sort RtTagVal pairs strictly ascending by tag, rejecting duplicates.
   (def- rt-sort-pairs ((xs (list RtTagVal)) (acc (list RtTagVal))) -> (res/Result (list RtTagVal) str)
     (if (null xs)
       (res/Ok acc)
-      (match (rt-insert-sorted acc (car xs))
+      (match (rt-insert-sorted acc (car xs) nil)
         ((res/Err e) (res/Err e))
         ((res/Ok acc2) (rt-sort-pairs (cdr xs) acc2)))))
 
