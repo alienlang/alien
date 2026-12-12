@@ -1244,6 +1244,32 @@
                     (progn (print "[SKIP] llvm-dwarfdump --verify (lambda-name program): llvm-dwarfdump not found") 0)
                     (check "llvm-dwarfdump --verify: no errors in the lambda-name program" (fx= (car vr) 0) (cdr vr)))))))))
 
+;; Verify `xa-dwc-step-frame` keeps unknown `sp = -1` unknown across signed `add rsp, -16` (`48 83 c4 f0`).
+(def check-cfi-neg-add-rsp ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src-p (sh/path-join work "cfi_neg_add.aln"))
+         (bin-p (sh/path-join work "cfi_neg_add"))
+         (tail (join-lines
+                 (list "(def main () !io"
+                       "  (let* ((code (bytes-concat (list (bytes-byte 72) (bytes-byte 131) (bytes-byte 196) (bytes-byte 240))))"
+                       "         (pk (xa-dwc-decode code 0 4))"
+                       "         (st-u (xa-dwc-step-frame (xa-dwc-st -1 16 16) pk nil))"
+                       "         (st-k (xa-dwc-step-frame (xa-dwc-st 16 16 16) pk nil)))"
+                       "    (print (list (xa-dwc-pk-kind pk) (xa-dwc-pk-arg pk) (xa-dwc-st-sp st-u) (xa-dwc-st-sp st-k)))))"
+                       "(main)")
+                 nil))
+         (stubs (cat "(def xa-dwa-decode (s i e) 0)\n"
+                     "(def xa-dwa-mark-call-brackets (a b c d) a)\n"
+                     "(def xa-dwa-cs-scan (a b c d e) nil)\n"
+                     "(def xa-dwa-cs-mark (a b c) a)\n"))
+         (_w (write-file src-p (cat stubs (read-file "src/xa_dwarf_cfi.aln") "\n" tail "\n")))
+         (cr (run (list cli "--file" src-p "--bin" bin-p))))
+    (if (not (fx= (car cr) 0))
+      (check "CFI unit: compile xa_dwarf_cfi add-rsp-neg test" nil (cdr cr))
+      (let ((rr (run (list bin-p))))
+        (check "CFI unit: add rsp, -16 preserves unknown sp=-1 and advances known sp=16 to 32"
+               (and (fx= (car rr) 0) (equal (cdr rr) "(4 -16 -1 32)\n"))
+               (cdr rr))))))
+
 ;; Compile `src-path` with and without -g, run both and check the -g image and the unsupported modes.
 (def run-checks ((cli str) (work str) (src-path str) (src str)) -> i64 (!io !fs !exec)
   (let* ((plain-p (sh/path-join work "plain"))
@@ -1268,7 +1294,10 @@
                             (fx+ (fx+ (check-ffi-gdb cli work) (check-repro cli work src))
                                  (fx+ (fx+ (check-modes cli src-path) (check-dwarfdump work))
                                       (fx+ (fx+ (check-m1 cli work) (check-review cli work))
-                                           (fx+ (check-tail cli work) (fx+ (check-lam cli work) (check-eq-dir cli work src))))))))))))))
+                                           (fx+ (check-tail cli work)
+                                                (fx+ (check-lam cli work)
+                                                     (fx+ (check-eq-dir cli work src)
+                                                          (check-cfi-neg-add-rsp cli work)))))))))))))))
 
 ;; Entry point: write the program to the work directory and run every check; exit status 1 on any failure.
 (def xa-cli-main () (!io !fs !exec)
