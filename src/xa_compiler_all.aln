@@ -311818,22 +311818,25 @@ RH U2 ^ !RH0 xA8w
     ((null bs) (reverse acc))
     ((null (pairp bs)) (xa-rev-prepend acc bs))
     ((xa-nt-typed-bind-p (car bs))
-     (let ((b (car bs)))
+     (let* ((b (car bs))
+            (lhs (car b)))
        (xa-nt-rw-binds (cdr bs) stbl
-         (cons (cons (list (car (car b)) (xa-nt-rw-type (nth 1 (car b)) stbl)) (xa-nt-rw-list (cdr b) stbl nil)) acc))))
+         (cons (cons (cons (car lhs) (cons (xa-nt-rw-type (nth 1 lhs) stbl) (xa-nt-rw-list (cdr (cdr lhs)) stbl nil)))
+                 (xa-nt-rw-list (cdr b) stbl nil))
+           acc))))
     ((and (pairp (car bs)) (xa-proper-list-p (car bs)) (equal (xa-list-len (car bs)) 3))
      (let ((b (car bs)))
        (xa-nt-rw-binds (cdr bs) stbl (cons (list (car b) (xa-nt-rw-type (nth 1 b) stbl) (xa-nt-rw-expr (nth 2 b) stbl)) acc))))
     ((pairp (car bs)) (xa-nt-rw-binds (cdr bs) stbl (cons (xa-nt-rw-list (car bs) stbl nil) acc)))
     (t (xa-nt-rw-binds (cdr bs) stbl (cons (car bs) acc)))))
 
-;; True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`.
+;; True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`.
 (def xa-nt-typed-bind-p (b)
   (and (pairp b) (xa-proper-list-p b) (equal (xa-list-len b) 2)
-    (pairp (car b)) (xa-proper-list-p (car b)) (equal (xa-list-len (car b)) 2)
+    (pairp (car b)) (xa-proper-list-p (car b)) (>= (xa-list-len (car b)) 2)
     (symbolp (car (car b))) (not (null (car (car b))))))
 
-;; Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten.
+;; Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten.
 (def xa-nt-rw-expr (e stbl)
   (let ((hn (xa-nt-head-name e)))
     (cond
@@ -311843,8 +311846,10 @@ RH U2 ^ !RH0 xA8w
        (cons (car e) (cons (nth 1 e) (cons (xa-nt-rw-params (nth 2 e) stbl nil) (xa-nt-rw-tail (cdr (cdr (cdr e))) stbl)))))
       ((and (equal hn "lambda") (pairp (cdr e)) (xa-proper-list-p (nth 1 e)))
        (cons (car e) (cons (xa-nt-rw-params (nth 1 e) stbl nil) (xa-nt-rw-tail (cdr (cdr e)) stbl))))
-      ((and (xa-str-in hn "let" "let*") (pairp (cdr e)))
+      ((and (xa-str-in hn "let" "let*" "par-let") (pairp (cdr e)))
        (cons (car e) (cons (xa-nt-rw-binds (nth 1 e) stbl nil) (xa-nt-rw-list (cdr (cdr e)) stbl nil))))
+      ((and (xa-str-in hn "bind" "mv-let") (pairp (cdr e)))
+       (cons (car e) (cons (xa-nt-rw-params (nth 1 e) stbl nil) (xa-nt-rw-list (cdr (cdr e)) stbl nil))))
       ((and (xa-str-in hn "struct" "defstruct") (pairp (cdr e)) (null (xa-nt-carrier-p e)))
        (cons (car e) (cons (nth 1 e) (xa-nt-rw-params (cdr (cdr e)) stbl nil))))
       ((and (xa-str-in hn "data" "defdata") (pairp (cdr e)) (xa-proper-list-p e))
@@ -334171,19 +334176,24 @@ RH U2 ^ !RH0 xA8w
     (if (xa-tr-abs-p tps)
       (let* ((_en (xa-tr-chk-entail cps tyargs tps ctx hn))
              (_mu (xa-trmp-chk-gcons mu eqs benv tps ctx hn))
+             (econs (xa-nth-safe 14 g))
+             (esig (if (null econs) nil (xa-tref-gen-sigma econs benv tps ctx nil)))
+             (rty1 (if (or (null rty) (null esig)) rty (xa-tref-subst rty esig)))
              (call (xa-tref-wrap-charge (xa-tref-gen-charge g benv tps ctx) (cons (sym (xa-tr-chk-name hn)) args)))
-             (need-ty (and rty (nth 3 g)
-                        (not (and (pairp rty) (symbolp (car rty)) (equal (string-downcase (str (car rty))) "values")))
-                        (xa-trmp-skolems-bound-p (list rty) tps)
+             (need-ty (and rty1 (nth 3 g)
+                        (not (and (pairp rty1) (symbolp (car rty1)) (equal (string-downcase (str (car rty1))) "values")))
+                        (xa-trmp-skolems-bound-p (list rty1) tps)
                         (or (xa-trat-has-proj-p (nth 4 g) ctx)
                           (not (null (xa-trmp-ret-only-set (nth 10 g) (xa-trmp-ptys ps nil) ctx nil)))))))
-        (list (if need-ty (list '__xa_uniq nil call (list 'quote rty)) call) rty st))
+        (list (if need-ty (list '__xa_uniq nil call (list 'quote rty1)) call) rty1 st))
       (let* ((idents (xa-tr-cp-idents tyargs cps hn nil))
              (_im (xa-tr-chk-impls cps tyargs ctx))
              (_mu (xa-trmp-chk-gcons mu eqs benv tps ctx hn))
+             (effenv (xa-tref-spec-effenv (xa-nth-safe 14 g) (xa-tref-bang-names (nth 11 g) nil) (xa-trmp-spec-env tyenv ctx) hn ctx))
+             (rty1 (if (or (null rty) (null effenv)) rty (xa-tref-subst rty effenv)))
              (spec (xa-tr-spec-name hn (xa-tr-cp-comps tyargs cps hn nil)))
              (st1 (xa-tr-enqueue hn spec idents tyargs nil (xa-trxu-gen-owner hn ctx) st)))
-        (list (cons (sym spec) args) rty st1)))))
+        (list (cons (sym spec) args) rty1 st1)))))
 
 ;; Type parameters no parameter type mentions (return-only), as an AVL set: the only ones the expected type may
 ;; fix for a generic whose constraints are all single-parameter (Section 2.6.1 N = 1 parity).
@@ -337562,20 +337572,36 @@ RH U2 ^ !RH0 xA8w
     (xa-tref-subst-body (nth 7 g) effenv)))
 
 ;; Substitutes determined effects inside a body's type positions only: lambda headers (parameter types, result
-;; type and effect clause) and typed `let` / `let*` binders. Expressions are walked but never rewritten, so a
-;; variable that happens to be spelled `!e` keeps its name.
+;; type and effect clause), `pack-dyn` specs, and typed `let`/`let*`/`par-let`/`bind`/`mv-let` binders.
+;; Expressions are walked but never rewritten, so a variable that happens to be spelled `!e` keeps its name.
 (def xa-tref-subst-body (x sigma)
   (cond
     ((or (null sigma) (null (pairp x))) x)
     ((xa-trdyn-head-p x "quote") x)
+    ((and (xa-trdyn-head-p x "pack-dyn") (pairp (cdr x)) (xa-proper-list-p x))
+     (cons (car x) (cons (xa-tref-subst (nth 1 x) sigma) (xa-tref-subst-body-elems (cdr (cdr x)) sigma nil))))
     ((and (xa-trdyn-head-p x "lambda") (pairp (cdr x)) (xa-proper-list-p x))
      (let* ((body (nth 4 (xa-parse-lambda-hdr (cdr x))))
             (nh (- (xa-list-len x) (xa-list-len body))))
        (xa-tref-drop-pure-clause
          (xa-append-fast (xa-tref-subst (xa-tref-take x nh nil) sigma) (xa-tref-subst-body-elems body sigma nil)) nil)))
-    ((and (or (xa-trdyn-head-p x "let") (xa-trdyn-head-p x "let*")) (pairp (cdr x)) (xa-proper-list-p (nth 1 x)))
+    ((and (or (xa-trdyn-head-p x "let") (xa-trdyn-head-p x "let*") (xa-trdyn-head-p x "par-let"))
+       (pairp (cdr x)) (xa-proper-list-p (nth 1 x)))
      (cons (car x) (cons (xa-tref-subst-bnds (nth 1 x) sigma nil) (xa-tref-subst-body-elems (cdr (cdr x)) sigma nil))))
+    ((and (or (xa-trdyn-head-p x "bind") (xa-trdyn-head-p x "mv-let")) (pairp (cdr x)) (xa-proper-list-p (nth 1 x)))
+     (cons (car x) (cons (xa-tref-subst-params (nth 1 x) sigma nil) (xa-tref-subst-body-elems (cdr (cdr x)) sigma nil))))
     (t (xa-tref-subst-body-elems x sigma nil))))
+
+;; Typed `bind` / `mv-let` parameter entries `(name T ...)` with `T` substituted and refinement predicates walked.
+(def xa-tref-subst-params (ps sigma acc)
+  (if (null (pairp ps))
+    (xa-rev-prepend acc ps)
+    (let ((p (car ps)))
+      (xa-tref-subst-params (cdr ps) sigma
+        (cons (if (and (pairp p) (pairp (cdr p)))
+                (cons (car p) (cons (xa-tref-subst (nth 1 p) sigma) (xa-tref-subst-body-elems (cdr (cdr p)) sigma nil)))
+                p)
+          acc)))))
 
 ;; `xa-tref-subst-body` over each element of a list (a dotted tail kept as written).
 (def xa-tref-subst-body-elems (xs sigma acc)
@@ -339494,13 +339520,13 @@ RH U2 ^ !RH0 xA8w
     ((and (pairp t0) (equal (car t0) "g") (pairp (cdr t0)) (xa-trdyn-name-p (nth 1 t0))) (nth 1 t0))
     (t nil)))
 
-;; Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, two-sided joins
-;; `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
+;; Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
+;; `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
 (def xa-trdyn-cty-find (stk n)
   (cond
     ((or (null stk) (> n 256)) nil)
     ((not (null (xa-trdyn-cty-name (car stk)))) (xa-trdyn-cty-name (car stk)))
-    ((and (pairp (car stk)) (equal (car (car stk)) "or") (pairp (cdr (car stk))) (pairp (nth 1 (car stk))))
+    ((and (pairp (car stk)) (xa-str-in (car (car stk)) "or" "ja") (pairp (cdr (car stk))) (pairp (nth 1 (car stk))))
      (xa-trdyn-cty-find (xa-append-fast (nth 1 (car stk)) (cdr stk)) (+ n 1)))
     ((and (pairp (car stk)) (xa-str-in (car (car stk)) "u" "?")) (xa-trdyn-cty-find (xa-append-fast (cdr (car stk)) (cdr stk)) (+ n 1)))
     (t (xa-trdyn-cty-find (cdr stk) (+ n 1)))))
@@ -339519,10 +339545,22 @@ RH U2 ^ !RH0 xA8w
 (def xa-trdyn-bi-opaque (hn arg-vals state dyn)
   (cond
     ((xa-str-in hn "at" "vec-ref" "elt" "nth" "len" "vec-len" "length" "equal" "eq" "=" "hash" "vec->list" "vec-slice"
+       "vec-sub" "vec-append" "vec-take" "vec-drop" "vec-tail" "vec-copy" "vec-concat"
+       "pvec-ref" "pvec-get" "pvec-get-or" "pvec-len"
        "slice" "sub" "car" "cdr" "first" "rest" "reverse" "string-length" "aref")
      (xa-trdyn-opaque-args hn arg-vals state dyn 0 1000))
     ((xa-str-in hn "put" "get" "get-or" "map-get" "map-get-or" "map-put" "has" "map-has" "del" "map-del" "vec-set" "vec-get-or")
      (xa-trdyn-opaque-args hn arg-vals state dyn 0 2))
+    ((xa-str-in hn "vec-push" "pvec-push" "pvec-set")
+     (xa-trdyn-opaque-args hn arg-vals state dyn 0 1))
+    ((equal hn "pmap-vec")
+     (if (and (pairp arg-vals) (pairp (cdr arg-vals)))
+       (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (nth 1 arg-vals) (car dyn)) state)
+       t))
+    ((equal hn "pfold")
+     (if (and (pairp arg-vals) (pairp (cdr arg-vals)) (pairp (cdr (cdr arg-vals))) (pairp (cdr (cdr (cdr arg-vals)))))
+       (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (nth 3 arg-vals) (car dyn)) state)
+       t))
     ((equal hn "map") (xa-trdyn-opaque-keys hn arg-vals state dyn))
     (t t)))
 
@@ -339530,14 +339568,14 @@ RH U2 ^ !RH0 xA8w
 (def xa-trdyn-opaque-args (hn vals state dyn i lim)
   (cond
     ((or (null (pairp vals)) (>= i lim)) t)
-    (t (let ((_c (xa-trdyn-opaque-chk hn (xa-gtyp-deref (car vals) (car dyn)) state)))
+    (t (let ((_c (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (car vals) (car dyn)) state)))
          (xa-trdyn-opaque-args hn (cdr vals) state dyn (+ i 1) lim)))))
 
 ;; Opacity check of the key positions (even indices) of a `map` literal.
 (def xa-trdyn-opaque-keys (hn vals state dyn)
   (cond
     ((null (pairp vals)) t)
-    (t (let ((_c (xa-trdyn-opaque-chk hn (xa-gtyp-deref (car vals) (car dyn)) state)))
+    (t (let ((_c (xa-trdyn-opaque-chk hn (xa-gtyp-deref-raw (car vals) (car dyn)) state)))
          (xa-trdyn-opaque-keys hn (if (pairp (cdr vals)) (cdr (cdr vals)) nil) state dyn)))))
 
 ;; `equal` / `eq` over two argument types: fails on a dyn operand, else answers the builtin's `bool`.
@@ -345313,8 +345351,8 @@ RH U2 ^ !RH0 xA8w
       ((not (null (xa-gtyp-num-join-base s1 s2))) (xa-gtyp-num-join-base s1 s2))
       ((or (and (equal s1 "pair") (equal s2 "list"))
            (and (equal s2 "pair") (equal s1 "list"))) "list")
-      ((or (and (equal s1 "vec") (xa-typ-is-struct-p s2))
-           (and (equal s2 "vec") (xa-typ-is-struct-p s1))) "vec")
+      ((or (and (equal s1 "vec") (xa-typ-is-struct-p s2) (null (xa-trdyn-cty-name s2)))
+           (and (equal s2 "vec") (xa-typ-is-struct-p s1) (null (xa-trdyn-cty-name s1)))) "vec")
       (t nil))))
 
 ;; Join arm for two `(tp ...)` type parameters: identical name keeps matching refined kind, otherwise closes
@@ -367052,7 +367090,7 @@ RH U2 ^ !RH0 xA8w
                   (and (null (xa-fncap-lam-has-eff-param-p (nth 0 lh)))
                     (xa-fncap-var-direct-loop (xa-push-exprs-with nil nil body) nm))))
             (let* ((lh (xa-parse-lambda-hdr (cdr rhs)))
-                   (lbnd (xa-fncap-bind-lam-params (nth 0 lh) obnd))
+                   (lbnd (xa-fncap-bind-lam-params (nth 0 lh) (xa-fncap-noret obnd effctx)))
                    (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
                    (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8)))
                    (stk1 (xa-push-exprs-with lbnd stk (nth 4 lh))))
@@ -367080,7 +367118,7 @@ RH U2 ^ !RH0 xA8w
                     (let ((s0 (xa-fncap-direct-push-letstar tail body nm nil nil)))
                       (and (not (eq s0 'bad)) (xa-fncap-var-direct-loop s0 nm))))))
             (let* ((lh (xa-parse-lambda-hdr (cdr rhs)))
-                   (lbnd (xa-fncap-bind-lam-params (nth 0 lh) cbnd))
+                   (lbnd (xa-fncap-bind-lam-params (nth 0 lh) (xa-fncap-noret cbnd effctx)))
                    (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
                    (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8)))
                    (stk1 (xa-push-exprs-with lbnd stk (nth 4 lh))))
@@ -367088,6 +367126,46 @@ RH U2 ^ !RH0 xA8w
             (xa-fncap-scan-letstar-bnds tail body
               (xa-fncap-put-bnd nm (xa-fncap-let-bnd-val b rhs cbnd funs effctx) cbnd)
               funs st (cons (cons rhs (xa-fncap-noret cbnd effctx)) stk) effctx)))))))
+
+;; Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`).
+(def xa-fncap-push-seq (bnd stk exprs effctx)
+  (if (or (null (xa-nth-safe 4 effctx)) (xa-sb-has-p " ?noret" bnd))
+    (xa-push-exprs-with bnd stk exprs)
+    (xa-fncap-push-body-loop bnd (xa-fncap-noret bnd effctx) exprs stk)))
+
+;; Pushes `cond` clauses onto `stk`: a body-less clause `(test)` returns `test` (keeps `bnd`); otherwise `test` and
+;; non-final body expressions are marked outside return position (`?noret`).
+(def xa-fncap-push-cond-ret (cls bnd stk effctx)
+  (if (null (pairp cls))
+    stk
+    (let* ((cl (car cls))
+           (s1 (if (pairp cl)
+                 (if (null (cdr cl))
+                   (cons (cons (car cl) bnd) stk)
+                   (cons (cons (car cl) (xa-fncap-noret bnd effctx))
+                     (xa-fncap-push-seq bnd stk (cdr cl) effctx)))
+                 stk)))
+      (xa-fncap-push-cond-ret (cdr cls) bnd s1 effctx))))
+
+;; Pushes `case` clause bodies onto `stk`, marking non-final body expressions outside return position (`?noret`).
+(def xa-fncap-push-case-ret (cls bnd stk effctx)
+  (if (null (pairp cls))
+    stk
+    (let* ((cl (car cls))
+           (s1 (if (pairp cl) (xa-fncap-push-seq bnd stk (cdr cl) effctx) stk)))
+      (xa-fncap-push-case-ret (cdr cls) bnd s1 effctx))))
+
+;; Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches.
+(def xa-fncap-push-if-ret (args bnd stk effctx)
+  (if (null (pairp args))
+    stk
+    (let ((skip-test (and (symbolp (car args))
+                       (xa-sb-has-p " ?has_eff_bnd" bnd)
+                       (not (null (xa-fncap-bnd-peff (str (car args)) bnd))))))
+      (if skip-test
+        (xa-fncap-push-exprs bnd stk (cdr args))
+        (cons (cons (car args) (xa-fncap-noret bnd effctx))
+          (xa-fncap-push-exprs bnd stk (cdr args)))))))
 
 ;; Component types of a declared `(values T0 T1 ...)` return type, or `nil` for any other return type.
 (def xa-fncap-values-comps (rawret)
@@ -367176,13 +367254,13 @@ RH U2 ^ !RH0 xA8w
                   (let* ((bnds (car args))
                          (body (cdr args))
                          (lr (xa-fncap-scan-let-bnds bnds bnds body bnd bnd funs st rem effctx)))
-                    (xa-fncap-scan-loop (xa-push-exprs-with (nth 0 lr) (nth 2 lr) body) funs (nth 1 lr) effctx))))
+                    (xa-fncap-scan-loop (xa-fncap-push-seq (nth 0 lr) (nth 2 lr) body effctx) funs (nth 1 lr) effctx))))
                (let*
                 (if (or (null (pairp args)) (null (pairp (cdr args))))
                   (xa-fncap-scan-loop rem funs st effctx)
                   (let* ((body (cdr args))
                          (lr (xa-fncap-scan-letstar-bnds (car args) body bnd funs st rem effctx)))
-                    (xa-fncap-scan-loop (xa-push-exprs-with (nth 0 lr) (nth 2 lr) body) funs (nth 1 lr) effctx))))
+                    (xa-fncap-scan-loop (xa-fncap-push-seq (nth 0 lr) (nth 2 lr) body effctx) funs (nth 1 lr) effctx))))
                ((mv-let bind)
                 (if (or (null (pairp args))
                       (null (pairp (cdr args)))
@@ -367192,7 +367270,8 @@ RH U2 ^ !RH0 xA8w
                          (_nvok (xa-chk-binder-not-values-loop (car args)))
                          (nbnd (xa-sym-set-add-list (xa-pure-param-names (car args) nil) bnd))
                          (st1 (if (xa-pure-typed-binder-p (car args)) (xa-fncap-st-uniq-bit st 10) st))
-                         (s1 (cons (cons (nth 1 args) (xa-fncap-noret bnd effctx)) (xa-push-exprs-with nbnd rem (cdr (cdr args))))))
+                         (s1 (cons (cons (nth 1 args) (xa-fncap-noret bnd effctx))
+                               (xa-fncap-push-seq nbnd rem (cdr (cdr args)) effctx))))
                     (xa-fncap-scan-loop s1 funs st1 effctx))))
                (lambda
                 (if (null (pairp args))
@@ -367207,32 +367286,31 @@ RH U2 ^ !RH0 xA8w
                          (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8))))
                     (xa-fncap-scan-loop rem funs (xa-fncap-st-esclam st2 nbnd (nth 4 lh)) effctx))))
                (cond
-                (xa-fncap-scan-loop (xa-fncap-push-cond args bnd rem) funs st effctx))
+                (xa-fncap-scan-loop (xa-fncap-push-cond-ret args bnd rem effctx) funs st effctx))
                (case
                 (if (null (pairp args))
                   (xa-fncap-scan-loop rem funs st effctx)
-                  (let ((s1 (cons (cons (car args) bnd) rem)))
-                    (xa-fncap-scan-loop (xa-fncap-push-case (cdr args) bnd s1) funs st effctx))))
+                  (let ((s1 (cons (cons (car args) (xa-fncap-noret bnd effctx)) rem)))
+                    (xa-fncap-scan-loop (xa-fncap-push-case-ret (cdr args) bnd s1 effctx) funs st effctx))))
                (if
-                (let ((s1 (if (and (pairp args) (symbolp (car args))
-                                   (xa-sb-has-p " ?has_eff_bnd" bnd)
-                                   (not (null (xa-fncap-bnd-peff (str (car args)) bnd))))
-                            (xa-fncap-push-exprs bnd rem (cdr args))
-                            (xa-fncap-push-exprs bnd rem args))))
-                  (xa-fncap-scan-loop s1 funs st effctx)))
-               ((and or progn catch-return return-val)
+                (xa-fncap-scan-loop (xa-fncap-push-if-ret args bnd rem effctx) funs st effctx))
+               ((and progn catch-return)
+                (xa-fncap-scan-loop (xa-fncap-push-seq bnd rem args effctx) funs st effctx))
+               (or
                 (xa-fncap-scan-loop (xa-fncap-push-exprs bnd rem args) funs st effctx))
+               (return-val
+                (xa-fncap-scan-loop (xa-fncap-push-exprs (xa-fncap-noret bnd effctx) rem args) funs st effctx))
                (values
                 (xa-fncap-scan-loop (xa-fncap-push-values args bnd rem effctx) funs st effctx))
                (with-arena
-                (xa-fncap-scan-loop (xa-push-exprs-with bnd rem args) funs (xa-fncap-st-uniq st) effctx))
+                (xa-fncap-scan-loop (xa-fncap-push-seq bnd rem args effctx) funs (xa-fncap-st-uniq st) effctx))
                (else
                 (let ((hn (str hd)))
                   (if (and (fx> (len hn) 0) (fx= (at hn 0) 95))
                     (cond
                       ((equal hn "__xa_vec_lit") (xa-fncap-scan-loop rem funs st effctx))
                       ((equal hn "__xa_setq")
-                       (let ((s1 (if (pairp (cdr args)) (cons (cons (nth 1 args) bnd) rem) rem)))
+                       (let ((s1 (if (pairp (cdr args)) (cons (cons (nth 1 args) (xa-fncap-noret bnd effctx)) rem) rem)))
                          (xa-fncap-scan-loop s1 funs (xa-fncap-st-uniq-bit st 4) effctx)))
                       ((and (xa-nt-cast-head-p hn) (pairp (cdr args)))
                        (xa-fncap-scan-loop (cons (cons (nth 1 args) bnd) rem) funs st effctx))
@@ -367244,7 +367322,7 @@ RH U2 ^ !RH0 xA8w
                               (st1 (xa-fncap-st-uniq-bit st bits)))
                          (xa-fncap-scan-loop s1 funs st1 effctx)))
                       ((equal hn "__xa_while")
-                       (xa-fncap-scan-loop (xa-push-exprs-with bnd rem args) funs st effctx))
+                       (xa-fncap-scan-loop (xa-push-exprs-with (xa-fncap-noret bnd effctx) rem args) funs st effctx))
                       (t (xa-fncap-scan-call hn args bnd rem funs st effctx)))
                     (xa-fncap-scan-call hn args bnd rem funs st effctx))))))))))))
 
@@ -383707,6 +383785,7 @@ RH U2 ^ !RH0 xA8w
     ((equal cls "ANY") nil)
     ((null (xa-mty-tm-may-p tm m cls cx)) nil)
     ((equal cls "R") (xa-mty-sub-p m tm cx))
+    ((and (equal cls "SYM") (xa-sym-lit-p tm)) nil)
     ((and (equal cls "VEC") (not (null (xa-mty-nom tm)))) nil)
     ((and (equal cls "MAP") (pairp tm) (equal (car tm) "g") (xa-gtrec-name-p (nth 1 tm))) nil)
     (t (or (and ex (null (xa-mty-nt-member-p m (nth 1 cx)))) (xa-mty-sub-p m tm cx)))))
