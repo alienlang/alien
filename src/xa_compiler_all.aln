@@ -191674,6 +191674,33 @@ RH U2 ^ !RH0 xA8w
 (def xa-air-opt-kd-collect-seeds (fns data)
   (xa-air-opt-kd-scan-fns fns (xa-air-opt-kd-scan-data-stk data (map)) (map)))
 
+;; Stamp `"fix"` onto any `val` param whose closed-world KD seed is a singleton tagged-fixnum constant `(w . w)` with `(w & 7) == 0`.
+(def- xa-air-opt-kd-stamp-fix-ps (ps tup acc chg)
+  (if (or (null ps) (null tup))
+    (cons (reverse acc) chg)
+    (let* ((p (car ps)) (iv (car tup)) (fs (xa-air-v-param-facts p))
+           (add-p (and (pairp iv) (equal (str (xa-air-v-param-type p)) "val")
+                       (= (car iv) (cdr iv)) (= (xa-air-opt-kb-and (car iv) 7) 0)
+                       (not (xa-air-v-has-fact-p fs "fix"))))
+           (np (if add-p (list (xa-air-v-param-name p) (xa-air-v-param-type p) (cons "fix" fs)) p)))
+      (xa-air-opt-kd-stamp-fix-ps (cdr ps) (cdr tup) (cons np acc) (or chg add-p)))))
+
+;; Sync proven singleton-fixnum KD entry seeds onto `fn` and entry-block params when entry has no internal predecessors.
+(def- xa-air-opt-kd-stamp-fix-fn (fn tup)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
+    (if (or (fx= nb 0) (xa-air-opt-h-inline-entry-has-pred-p blks 0 nb (xa-air-fn-blkidx fn)))
+      fn
+      (let* ((b0 (vec-ref blks 0))
+             (fp (xa-air-opt-kd-stamp-fix-ps (xa-air-fn-params fn) tup nil nil))
+             (bp (xa-air-opt-kd-stamp-fix-ps (xa-air-blk-params b0) tup nil nil)))
+        (if (and (not (cdr fp)) (not (cdr bp)))
+          fn
+          (let* ((nb0 (xa-air-mk-blk 0 (xa-air-blk-name b0) (car bp) (xa-air-blk-insts b0) (xa-air-blk-term b0) (xa-air-blk-attrs b0)))
+                 (nblks (xa-air-opt-h-merge-blks blks 0 nb (put (map) 0 nb0) nil))
+                 (fn1 (xa-air-mk-fn (xa-air-fn-name fn) (car fp) (xa-air-fn-rets fn)
+                        (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblks (map) nil (map) (xa-air-fn-attrs fn))))
+            (xa-air-opt-rebuild-fn fn1 nblks)))))))
+
 ;; Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`.
 (def xa-air-opt-kd-apply-one (fn kd-ctx)
   (if (or (null kd-ctx) (fx= (map-len (cdr kd-ctx)) 0)) fn
@@ -191681,7 +191708,9 @@ RH U2 ^ !RH0 xA8w
            (tup (if (and (xa-air-opt-kd-mod-local-ok-p fn) (not (has (car kd-ctx) nm)) (has (cdr kd-ctx) nm))
                   (get (cdr kd-ctx) nm) nil))
            (ok (and (pairp tup) (fx= (xa-list-len tup) (xa-list-len (xa-air-fn-params fn))) (xa-air-opt-kd-has-nonnil-p tup))))
-      (if ok (xa-air-opt-kd-fn-seeded fn tup) fn))))
+      (if (not ok) fn
+        (let ((fn1 (xa-air-opt-kd-fn-seeded fn tup)))
+          (if (eq fn1 fn) fn (xa-air-opt-kd-stamp-fix-fn fn1 tup)))))))
 
 ;; Module-level pass: propagate closed-world external call-site constant ranges into non-escaping `mod-local` functions.
 (def xa-air-opt-kd-mod-pass (fns data)
@@ -262896,14 +262925,13 @@ RH U2 ^ !RH0 xA8w
                (op-f (nth 2 args))
                (dg (xa-be-a64-op-gpr-id d0-xloc))
                (dx (xa-be-a64-op-fpr-id d0-xloc))
-               (kt (if (fx>= dg 0) (xa-be-a64-sel-arm-kind op-t loc-map vmap fr) nil))
-               (kf (if (fx>= dg 0) (xa-be-a64-sel-arm-kind op-f loc-map vmap fr) nil)))
+               (gpr-ok (not (xa-be-a64-rep-fp-simd-p (xa-air-ra-norm-rep d0-ty))))
+               (kt (if gpr-ok (xa-be-a64-sel-arm-kind op-t loc-map vmap fr) nil))
+               (kf (if gpr-ok (xa-be-a64-sel-arm-kind op-f loc-map vmap fr) nil)))
           (cond
             ((equal op-t op-f)
              (xa-be-a64-move-op-to-xloc d0-xloc op-t loc-map vmap fr nil data-map st))
-            ((and (fx>= dg 0)
-                  (not (xa-air-v-float-type-p d0-ty))
-                  (not (and (eq (car kt) 'mem) (eq (car kf) 'mem))))
+            ((and gpr-ok (not (and (eq (car kt) 'mem) (eq (car kf) 'mem))))
              (let* ((cg (if (eq (xa-air-v-op-tag op-c) 'var)
                           (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-c) loc-map vmap fr))
                           -1))
@@ -262911,8 +262939,10 @@ RH U2 ^ !RH0 xA8w
                            (xa-be-a64-emit (list 'cmp-i cg 0) st)
                            (->> st
                              (xa-be-a64-load-op-gpr op-c 16 loc-map vmap fr nil data-map)
-                             (xa-be-a64-emit (list 'cmp-i 16 0))))))
-               (xa-be-a64-emit-select-csel dg "ne" kt kf op-t op-f loc-map vmap fr data-map st1)))
+                             (xa-be-a64-emit (list 'cmp-i 16 0)))))
+                    (r-d (if (fx>= dg 0) dg 16))
+                    (st2 (xa-be-a64-emit-select-csel r-d "ne" kt kf op-t op-f loc-map vmap fr data-map st1)))
+               (if (fx>= dg 0) st2 (xa-be-a64-store-gpr d0-xloc 16 st2))))
             ((and (fx>= dx 0) (equal (str d0-ty) "f64"))
              (let* ((cg (if (eq (xa-air-v-op-tag op-c) 'var)
                           (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-c) loc-map vmap fr))

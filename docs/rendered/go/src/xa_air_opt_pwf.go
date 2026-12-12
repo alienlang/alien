@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 268 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 270 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5508,6 +5508,70 @@ func xaAirOptKdCollectSeeds(fns any, data any) any {
 	return xaAirOptKdScanFns(fns, xaAirOptKdScanDataStk(data, map[any]any{}), map[any]any{})
 }
 
+// Stamp `"fix"` onto any `val` param whose closed-world KD seed is a singleton tagged-fixnum constant `(w . w)` with `(w & 7) == 0`.
+// local
+func xaAirOptKdStampFixPs(ps any, tup any, acc any, chg any) any {
+	if ((ps == nil) || (tup == nil)) {
+		return alCons(reverse(acc), chg)
+	} else {
+		p := alHead(ps)
+		iv := alHead(tup)
+		fs := xaAirVParamFacts(p)
+		addP := (pairp(iv) &&
+			alEqual(alStr(xaAirVParamType(p)), "val") &&
+			(alHead(iv) == alTail(iv)) &&
+			(xaAirOptKbAnd(alHead(iv), 7) == 0) &&
+			(!(alTruthy(xaAirVHasFactP(fs, "fix")))))
+		np := func() any { if alTruthy(addP) { return []any{xaAirVParamName(p), xaAirVParamType(p), alCons("fix", fs)} }; return p }()
+		return xaAirOptKdStampFixPs(
+			alTail(ps),
+			alTail(tup),
+			alCons(np, acc),
+			alOr(chg, func() any { return addP }),
+		)
+	}
+}
+
+// Sync proven singleton-fixnum KD entry seeds onto `fn` and entry-block params when entry has no internal predecessors.
+// local
+func xaAirOptKdStampFixFn(fn any, tup any) any {
+	blks := xaAirFnBlocks(fn)
+	nb := alLen(blks)
+	if ((nb == 0) || alTruthy(xaAirOptHInlineEntryHasPredP(blks, 0, nb, xaAirFnBlkidx(fn)))) {
+		return fn
+	} else {
+		b0 := alVecRef(blks, 0)
+		fp := xaAirOptKdStampFixPs(xaAirFnParams(fn), tup, nil, nil)
+		bp := xaAirOptKdStampFixPs(xaAirBlkParams(b0), tup, nil, nil)
+		if ((!alTruthy(alTail(fp))) && (!alTruthy(alTail(bp)))) {
+			return fn
+		} else {
+			nb0 := xaAirMkBlk(
+				0,
+				xaAirBlkName(b0),
+				alHead(bp),
+				xaAirBlkInsts(b0),
+				xaAirBlkTerm(b0),
+				xaAirBlkAttrs(b0),
+			)
+			nblks := xaAirOptHMergeBlks(blks, 0, nb, alPut(map[any]any{}, 0, nb0), nil)
+			fn1 := xaAirMkFn(
+				xaAirFnName(fn),
+				alHead(fp),
+				xaAirFnRets(fn),
+				xaAirFnEffects(fn),
+				xaAirFnCaps(fn),
+				nblks,
+				map[any]any{},
+				nil,
+				map[any]any{},
+				xaAirFnAttrs(fn),
+			)
+			return xaAirOptRebuildFn(fn1, nblks)
+		}
+	}
+}
+
 // Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`.
 func xaAirOptKdApplyOne(fn any, kdCtx any) any {
 	if ((kdCtx == nil) || (alLen(alTail(kdCtx)) == 0)) {
@@ -5534,10 +5598,15 @@ func xaAirOptKdApplyOne(fn any, kdCtx any) any {
 				)
 			},
 		)
-		if alTruthy(ok) {
-			return xaAirOptKdFnSeeded(fn, tup)
-		} else {
+		if (!alTruthy(ok)) {
 			return fn
+		} else {
+			fn1 := xaAirOptKdFnSeeded(fn, tup)
+			if alEq(fn1, fn) {
+				return fn
+			} else {
+				return xaAirOptKdStampFixFn(fn1, tup)
+			}
 		}
 	}
 }
