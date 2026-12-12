@@ -891,11 +891,19 @@ static ReadState read_file_bounded(AdmStore *store, int dirfd, const char *name,
             close(fd);
             return READ_UNREADABLE;
         }
-        if ((size_t)n <= want) {
-            got = (size_t)n;
+        got = (size_t)n;
+        if (got > 0u && got < want) {
+            size_t more = 0u;
+            if (pread_all(fd, buf + got, probe - got, (uint64_t)got, &more, &rerr) < 0) {
+                close(fd);
+                return READ_UNREADABLE;
+            }
+            got += more;
+        }
+        if (got <= want) {
+            /* EOF reached at got <= want */
         } else {
             /* File grew after fstat; read remainder up to max_len + 1 to preserve exact oversized detection. */
-            got = (size_t)n;
             size_t more = 0u;
             if (got < max_len && pread_all(fd, buf + got, max_len - got, (uint64_t)got, &more, &rerr) < 0) {
                 close(fd);
@@ -1338,14 +1346,15 @@ static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const c
                        (need_ev_scan || (uint64_t)lst.st_size == ADM_ADME_LOG_HEADER_BYTES)) {
                 bool sealed_hdr_only = false;
                 if ((uint64_t)lst.st_size == ADM_ADME_LOG_HEADER_BYTES) {
-                    uint8_t head6[6];
+                    uint8_t lhdr[ADM_ADME_LOG_HEADER_BYTES];
                     size_t hlen = 0u;
-                    ReadState rs_lh = read_file_bounded(store, ed_fd, "log-1.adml", head6, sizeof(head6), &hlen);
+                    ReadState rs_lh = read_file_bounded(store, ed_fd, "log-1.adml", lhdr, sizeof(lhdr), &hlen);
                     if (rs_lh == READ_UNREADABLE) {
                         ev_unreadable = true;
-                    } else if (rs_lh == READ_OK && hlen == sizeof(head6) &&
-                               memcmp(head6, "ADME", 4u) == 0 && head6[4] == 1u &&
-                               head6[5] == ADM_ADME_ROLE_LOG) {
+                    } else if (rs_lh == READ_OK && hlen == sizeof(lhdr) &&
+                               memcmp(lhdr, "ADME", 4u) == 0 && lhdr[4] == 1u &&
+                               lhdr[5] == ADM_ADME_ROLE_LOG && lhdr[6] == 1u && lhdr[7] == 0u &&
+                               adm_get_le32(lhdr + 96u) == adm_crc32c(lhdr, 96u)) {
                         sealed_hdr_only = true;
                     }
                 }
@@ -1689,8 +1698,9 @@ static AdmStatus list_edition_dirs(AdmStore *store, int name_fd, char dirs[][ADM
         while (pos + 19u <= (size_t)nread) {
             uint16_t reclen = 0u;
             memcpy(&reclen, dbuf + pos + 16u, sizeof(reclen));
-            if (reclen < 19u || pos + (size_t)reclen > (size_t)nread) break;
+            if (reclen <= 19u || pos + (size_t)reclen > (size_t)nread) break;
             const char *dname = (const char *)(dbuf + pos + 19u);
+            if (memchr(dname, '\0', (size_t)reclen - 19u) == NULL) break;
             if (!(dname[0] == '.' && (dname[1] == '\0' || (dname[1] == '.' && dname[2] == '\0'))) &&
                 adm_edition_dir_valid(dname)) {
                 if (*out_count >= cap) return ADM_ERR_CAPACITY_EXCEEDED;
@@ -2373,23 +2383,43 @@ AdmStatus adm_store_open_edition(AdmStore *store, const char *raw_name, const Ad
 
     /* Open pinned manifest and active-log descriptors on writable opens (read-only opens never mutate them). */
     if (out->writable) {
-        int mflags = O_RDWR | O_CLOEXEC | O_NOFOLLOW;
+        int mflags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+        struct stat mst;
         out->m0_fd = openat(out->ed_fd, "manifest.0", mflags);
+        if (out->m0_fd >= 0) {
+            if (fstat(out->m0_fd, &mst) != 0 || !S_ISREG(mst.st_mode)) {
+                close(out->m0_fd);
+                out->m0_fd = -1;
+                st = ADM_ERR_CORRUPT;
+                goto fail;
+            }
+        }
         out->m1_fd = openat(out->ed_fd, "manifest.1", mflags);
+        if (out->m1_fd >= 0) {
+            if (fstat(out->m1_fd, &mst) != 0 || !S_ISREG(mst.st_mode)) {
+                close(out->m1_fd);
+                out->m1_fd = -1;
+                st = ADM_ERR_CORRUPT;
+                goto fail;
+            }
+        }
         if (out->m0_fd < 0 && out->m1_fd < 0) {
             st = ADM_ERR_CORRUPT;
             goto fail;
         }
         int lfd = openat(out->ed_fd, "log-1.adml", mflags);
         if (lfd >= 0) {
+            struct stat lst;
+            if (fstat(lfd, &lst) != 0 || !S_ISREG(lst.st_mode)) {
+                close(lfd);
+                st = ADM_ERR_CORRUPT;
+                goto fail;
+            }
             out->active_log_fd = lfd;
             out->active_log_seq = 1u;
-            struct stat lst;
-            if (fstat(lfd, &lst) == 0) {
-                out->logs[0].active = true;
-                out->logs[0].log_seq = 1u;
-                out->logs[0].end_offset = (uint64_t)lst.st_size;
-            }
+            out->logs[0].active = true;
+            out->logs[0].log_seq = 1u;
+            out->logs[0].end_offset = (uint64_t)lst.st_size;
         }
     }
     return ADM_OK;
@@ -3127,6 +3157,15 @@ AdmStatus adm_store_handle_write_manifest_slot(AdmStoreHandle *h, int slot_idx,
         h->poisoned = true;
         return errno_to_write_status(werr);
     }
+    int tr_rc = 0;
+    do {
+        tr_rc = ftruncate(fd, (off_t)ADM_ADMN_SLOT_BYTES);
+    } while (tr_rc < 0 && errno == EINTR);
+    if (tr_rc < 0) {
+        int terr = errno;
+        h->poisoned = true;
+        return errno_to_write_status(terr);
+    }
     if (h->dur_mode != ADM_DUR_MODE_NONE) {
         if (flush_file_fd(h->store, fd, fname, NULL) < 0) {
             h->poisoned = true;
@@ -3143,6 +3182,17 @@ AdmStatus adm_store_handle_write_manifest_slot(AdmStoreHandle *h, int slot_idx,
         }
     }
     return ADM_OK;
+}
+
+void adm_store_handle_set_active_log(AdmStoreHandle *h, uint64_t log_seq) {
+    if (h == NULL || log_seq == 0u) {
+        return;
+    }
+    if (h->active_log_fd >= 0 && h->active_log_seq != log_seq) {
+        (void)close(h->active_log_fd);
+        h->active_log_fd = -1;
+    }
+    h->active_log_seq = log_seq;
 }
 
 AdmStatus adm_store_handle_delete_file(AdmStoreHandle *h, const char *fname) {
@@ -3205,8 +3255,9 @@ AdmStatus adm_store_handle_list_engine_files(AdmStoreHandle *h, char names[][64]
         while (pos + 19u <= (size_t)nread) {
             uint16_t reclen = 0u;
             memcpy(&reclen, dbuf + pos + 16u, sizeof(reclen));
-            if (reclen < 19u || pos + (size_t)reclen > (size_t)nread) break;
+            if (reclen <= 19u || pos + (size_t)reclen > (size_t)nread) break;
             const char *dname = (const char *)(dbuf + pos + 19u);
+            if (memchr(dname, '\0', (size_t)reclen - 19u) == NULL) break;
             if (adm_engine_file_name_valid(dname)) {
                 if (*out_count >= cap) return ADM_ERR_CAPACITY_EXCEEDED;
                 size_t dn = strlen(dname);

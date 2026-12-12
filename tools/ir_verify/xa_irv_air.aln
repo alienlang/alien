@@ -1019,7 +1019,7 @@
     "map-put" "mapp" "member" "mmap-file" "mod" "monitor" "node-connect" "node-listen" "not" "nth" "null"
     "number-to-string" "numberp" "pairp" "parse-lisp" "pfold" "pidp" "pmap" "pmap-vec" "print" "print-err"
     "proc-read-line" "proc-spawn" "proc-wait" "proc-write" "put" "read-file" "read-line" "recv" "recv-timeout"
-    "reverse" "self" "send" "sha256" "shm-ring-attach" "shm-ring-call" "shm-ring-close" "slice" "slice-eq" "slice-len"
+    "reverse" "secret-slot-from-ffi" "self" "send" "sha256" "shm-ring-attach" "shm-ring-call" "shm-ring-close" "slice" "slice-eq" "slice-len"
     "slice-ref" "slice-to-string" "slice-to-symbol" "slicep" "spawn" "str" "strbuf-clear!" "strbuf-len" "strbuf-new"
     "strbuf-push-backref!" "strbuf-push-byte!" "strbuf-push-f32!" "strbuf-push-f64!" "strbuf-push-i64!" "strbuf-push-slice!"
     "strbuf-push-str!" "strbuf-push-u16!" "strbuf-push-u32!" "strbuf-push-u56!" "strbuf-push-u64!" "strbuf-to-str" "strbufp"

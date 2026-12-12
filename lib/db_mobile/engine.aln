@@ -23,7 +23,7 @@
     StagedEntry PubUnflushed stagedentry-snap pubunflushed-snap engine-storage-ledger engine-stage-state engine-heap-ledger
     engine-active-log-seq engine-listed-logs engine-listed-segs engine-log-sizes
     engine-v2 engine-feat-flags engine-listed-seg-vers engine-seg-format engine-vcache
-    eng-with-vcache eng-with-v2-meta eng-set-seg-format
+    eng-with-vcache eng-with-v2-meta eng-set-seg-format eng-with-sync-bytes
     CreateResult createresult-engine createresult-genesis-bytes createresult-log1-header createresult-manifest-bytes
     StageResult stageresult-engine stageresult-lsn stageresult-frame-bytes stageresult-flush-before-publish
     stageresult-dropped-pks
@@ -181,6 +181,17 @@
                  (engine-next-lsn eng) (engine-pub-snap eng) (engine-dur-snap eng) (engine-staged-head-snap eng)
                  (engine-staged eng) (engine-pub-unflushed eng) (engine-log-sizes eng) (engine-storage-ledger eng)
                  (engine-stage-state eng) (engine-heap-ledger eng) v2))
+  ;; Return a copy of eng with updated sync-replica heap bytes in HeapLedger.
+  (def eng-with-sync-bytes ((eng Engine) (sb i64)) -> Engine
+    (let* ((hl (engine-heap-ledger eng))
+           (hl1 (ad/make-heapledger (ad/heapledger-budget hl) (ad/heapledger-gc-headroom hl)
+                                    (ad/heapledger-live-bytes hl) (ad/heapledger-retained-snap-bytes hl)
+                                    (ad/heapledger-shard-peak-bytes hl) (ad/heapledger-query-transient-bytes hl)
+                                    sb (ad/heapledger-exchange-bytes hl))))
+      (eng-upd-run eng (engine-rebuild-fence-lsn eng) (engine-published-lsn eng) (engine-durable-frontier eng)
+                   (engine-next-lsn eng) (engine-pub-snap eng) (engine-dur-snap eng) (engine-staged-head-snap eng)
+                   (engine-staged eng) (engine-pub-unflushed eng) (engine-log-sizes eng) (engine-storage-ledger eng)
+                   (engine-stage-state eng) hl1 (engine-v2 eng))))
 
   ;; Helper replacing Engine staging/commit/ledger/v2 fields while preserving immutable config & layout.
   (def- eng-upd-run ((e Engine) (flsn i64) (plsn i64) (dlsn i64) (nlsn i64) (ps DbSnap) (ds DbSnap) (hs DbSnap)
@@ -1946,12 +1957,12 @@
          ((res/Ok ops) (replay-ops-frame eng ops lsn (len payload) confirm-durable))))
       ((fx= op (lg/ADML-OP-SYNC-MERGE))
        (let ((plen (len payload)))
-         (if (or (fx< plen 24) (not (string-eq-at payload 0 "ADSM")) (not (fx= (bytes-u32-at payload 4) 1)))
-           (res/Err (EngBadPayload))
-           (let ((al (bytes-u32-at payload 16))
-                 (cl (bytes-u32-at payload 20)))
+         (if (or (fx< plen 24) (not (string-eq-at payload 0 "ADSM"))) (res/Err (EngBadPayload))
+           (let ((ver (bytes-u32-at payload 4)) (al (bytes-u32-at payload 16)) (cl (bytes-u32-at payload 20)))
              (cond
-               ((not (fx= (fx+ 24 (fx+ al cl)) plen)) (res/Err (EngBadPayload)))
+               ((or (and (fx= ver 1) (not (fx= (fx+ 24 (fx+ al cl)) plen)))
+                    (and (fx= ver 2) (or (fx<= cl 0) (fx> cl 4096) (fx> (fx+ 24 al) plen) (not (cd/adsm-v2-chunks-valid-p payload (fx+ 24 al) plen cl))))
+                    (and (not (fx= ver 1)) (not (fx= ver 2)))) (res/Err (EngBadPayload)))
                ((fx= al 0) (replay-ops-frame eng nil lsn plen confirm-durable))
                (t (match (cd/admw-decode (sub payload 24 (fx+ 24 al)))
                     ((res/Err e) (res/Err (map-codec-err e)))

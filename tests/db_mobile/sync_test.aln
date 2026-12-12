@@ -20,6 +20,7 @@
 (import db_mobile.registers :as rg)
 (import db_mobile.sync_tree :as ft)
 (import db_mobile.sync :as sy)
+(import db_mobile.sync_persist :as sp)
 
 ;; Fail-closed assertion helper.
 (def- chk ((_name str) (ok bool)) -> bool ok)
@@ -1244,6 +1245,71 @@
                          (_ nil))))
                     (_ nil))))))))))
 
+;; Group 10: 3-LLM audit hardening regressions (ceiling-boundary HLC rejection even in quarantine mode,
+;; sync-respond-budget tombstone flood RespCapacityExceeded, and O(n log n) sort).
+(def- mk-tomb-push ((i i64) (n i64) (acc (list sy/SyncRow))) -> (list sy/SyncRow)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((v (rg/make-regver (fxshl 1000 16) 7777)))
+      (mk-tomb-push (fx+ i 1) n (cons (sy/SyncRowGran (rg/make-rowgranrow (fx+ 100000 i) v (rg/RowRegDeleted))) acc)))))
+
+(def- mk-tomb-pairs ((i i64) (n i64) (acc (list (pair i64 sy/SyncRow)))) -> (list (pair i64 sy/SyncRow))
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((v (rg/make-regver (fxshl 1000 16) 7777)))
+      (mk-tomb-pairs (fx+ i 1) n
+                     (cons (cons 2 (sy/SyncRowGran (rg/make-rowgranrow (fx+ 200000 i) v (rg/RowRegDeleted)))) acc)))))
+
+(def- g-audit-hardening () -> bool
+  (let* ((tbls (list (mk-cell-tbl) (mk-row-tbl)))
+         (ra (mk-bound-rep 7001 888 tbls nil)))
+    (if (null ra)
+      nil
+      (let* ((ceil-hlc (fxor (fxshl (fx- (rg/HLC-CEILING-MS) 1) 16) 65535))
+             (ceil-row (sy/SyncRowGran (rg/make-rowgranrow 42 (rg/make-regver ceil-hlc 9999) (rg/RowRegDeleted))))
+             (hdr (sy/make-syncmsghdr 1 888 (sy/syncreplica-schema-fp ra) 1 1))
+             (req-ceil (sy/make-syncreq hdr (list (sy/ReqPush 2 (list ceil-row)))))
+             (rsp-ceil (sy/sync-respond ra req-ceil 5000 100))
+             ;; Tombstone flood of 200 keys (~32 KiB+ charge) rejected under 4 KiB budget with RespCapacityExceeded!
+             (req-flood (sy/make-syncreq hdr (list (sy/ReqPush 2 (mk-tomb-push 0 200 nil)))))
+             (rsp-flood (sy/sync-respond-budget ra req-flood 5000 100 4096))
+             ;; 4,200 rows (> 4,096 SYNC-MAX-FP-KEYS!) round-trip cleanly through ADSM v2 and ADRG v2!
+             (rows-4200 (mk-tomb-push 0 4200 nil))
+             (pairs-4200 (mk-tomb-pairs 0 4200 nil))
+             (adsm-ok (match (sp/adsm-encode 5000 "" pairs-4200 (sy/syncreplica-schema-fp ra))
+                        ((res/Ok b)
+                         (match (sp/adsm-decode b)
+                           ((res/Ok smf) (and (fx= (bytes-u32-at b 4) 2)
+                                              (fx= (len (sp/syncmergeframe-rows smf)) 4200)))
+                           (_ nil)))
+                        (_ nil)))
+             (adrg-ok (match (sy/sync-replica-merge-rows ra 2 rows-4200 5000)
+                        ((res/Ok mr)
+                         (match (sp/adrg-encode (sy/syncmergeresult-replica mr))
+                           ((res/Ok rb)
+                            (let ((bad-pad (cat (sub rb 0 9) (bytes-byte 255) (sub rb 10 (len rb)))))
+                              (and (fx= (bytes-u32-at rb 4) 2)
+                                   (match (sp/adrg-decode rb)
+                                     ((res/Ok rcp) (fx= (len (sp/regckptpayload-rows rcp)) 4200))
+                                     (_ nil))
+                                   (match (sp/adrg-decode bad-pad) ((res/Err _) t) (_ nil)))))
+                           (_ nil)))
+                        (_ nil))))
+        (and (chk "ceiling-boundary HLC (C-1, 0xFFFF) rejected with RespClockSkew on peer ingress even when strict-clock=nil"
+                  (and (not (sy/respondresult-changed rsp-ceil))
+                       (let ((r (sy/respondresult-resp rsp-ceil)))
+                         (and (not (null r)) (fx= (sy/sync-resp-status-code (sy/syncresp-status r)) 7)))
+                       ;; Local ADRG/ADSM restore path (sync-replica-merge-rows) still accepts valid persisted < C stamps!
+                       (match (sy/sync-replica-merge-rows ra 2 (list (sy/SyncRowGran (rg/make-rowgranrow 43 (rg/make-regver (fxshl (fx- (rg/HLC-CEILING-MS) 1) 16) 9999) (rg/RowRegDeleted)))) 5000)
+                         ((res/Ok _) t) (_ nil))))
+             (chk "sync-respond-budget rejects remote tombstone flood with RespCapacityExceeded and zero state change"
+                  (and (not (sy/respondresult-changed rsp-flood))
+                       (let ((r (sy/respondresult-resp rsp-flood)))
+                         (and (not (null r)) (fx= (sy/sync-resp-status-code (sy/syncresp-status r)) 9)))
+                       (fx= (map-len (sy/synctable-row-rows (get (sy/syncreplica-tables (sy/respondresult-replica rsp-flood)) 2))) 0)))
+             (chk "ADSM v2 & ADRG v2 scale past 4,096 rows (4,200 rows) and reject non-zero ADRG padding"
+                  (and adsm-ok adrg-ok)))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -1256,4 +1322,5 @@
     ((not (g-mutation-killers-a)) 7)
     ((not (g-mutation-killers-b)) 8)
     ((not (g-d16-and-final-roots)) 9)
+    ((not (g-audit-hardening)) 10)
     (t 0)))
