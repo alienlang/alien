@@ -77,86 +77,11 @@
          (if (and (fx>= b 0) (fx>= c0 0) (fx>= d 0)) (F64SubMul a b c0 d) (F64Other))))
       (_ (F64Other))))
 
-  ;; 2. O(stripes) Metadata-Only Global Aggregation Fast Path
+  ;; 2. O(stripes) Metadata-Only Global Aggregation Fast Path (implemented in dw.aql_exec_util)
   ;; ---------------------------------------------------------------------------
-  (def- stripe-col-zone-lp ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64) (acc (? c/DwZoneMap))) -> (? c/DwZoneMap)
-    (if (fx>= si ns) acc
-      (let ((zm (pvec-ref (c/dwstripe-zones (pvec-ref sts si)) ci)))
-        (stripe-col-zone-lp sts ci (fx+ si 1) ns (if (null acc) zm (c/dw-zone-merge acc zm))))))
-  ;; One aggregate answered from merged zone maps alone, or nil when the zones cannot answer it exactly: COUNT(col)
-  ;; is rows minus NULLs, and MIN/MAX decline on possible +/-Inf, NaN (MAX) or an unknown string bound.
-  (def- meta-agg-one ((tbl c/DwTable) (sp p/DwAggSpec)) -> (? s/DwVal)
-    (let ((sc (c/dwtable-schema tbl))
-          (sts (c/dwtable-stripes tbl))
-          (ci (p/dwaggspec-col sp))
-          (ex (p/dwaggspec-expr sp)))
-      (match (p/dwaggspec-op sp)
-        (p/AggCountStar (s/DwValI64 (c/dwtable-total-rows tbl)))
-        (p/AggCount
-         (if (or (not (null ex)) (fx< ci 0)) nil
-           (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))))
-             (match ty
-               ((s/DwFixedF32 _) nil) (s/DwListI64 nil)
-               (_ (let ((zm (stripe-col-zone-lp sts ci 0 (pvec-len sts) nil)))
-                    (if (null zm) (s/DwValI64 0)
-                      (match zm
-                        ((c/IntZone _ _ nn _ _) (s/DwValI64 nn))
-                        ((c/FltZone _ _ _ nl _ _) (s/DwValI64 (fx- (c/dwtable-total-rows tbl) nl)))
-                        ((c/StrZone _ _ _ _ _ nn _ _) (s/DwValI64 nn))))))))))
-        (p/AggMin
-         (if (or (not (null ex)) (fx< ci 0)) nil
-           (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci)))
-                 (zm (stripe-col-zone-lp sts ci 0 (pvec-len sts) nil)))
-             (if (null zm) (s/DwValNull)
-               (match ty
-                 ((s/DwDec64 _) nil) (s/DwBool nil) ((s/DwFixedF32 _) nil) (s/DwListI64 nil)
-                 (_ (match zm
-                      ((c/IntZone mn mx nn _ _)
-                       (cond ((fx= nn 0) (s/DwValNull))
-                             ((or (fx= mn (s/DW-I61-MIN)) (fx= mx (s/DW-I61-MAX))) nil)
-                             (t (match ty (s/DwI32 (s/DwValI32 mn)) (s/DwDate32 (s/DwValI32 mn)) (_ (s/DwValI64 mn))))))
-                      ((c/FltZone mn _ fc _ nanc fl)
-                       (cond ((c/dw-zone-flt-inf-p fl) nil) ((and (fx= fc 0) (fx= nanc 0)) (s/DwValNull))
-                             ((or (fx= fc 0) (fx> nanc 0)) nil)
-                             (t (let ((cmn (s/dw-f64-canon mn)))
-                                  (match ty (s/DwF32 (s/DwValF32 cmn)) (_ (s/DwValF64 cmn)))))))
-                      ;; StrZone bounds truncate strings > 64 bytes (sound for pruning only, not exact MIN).
-                      ((c/StrZone _ _ _ _ _ nn _ _)
-                       (if (fx= nn 0) (s/DwValNull) nil)))))))))
-        (p/AggMax
-          (if (or (not (null ex)) (fx< ci 0))
-            nil
-            (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci)))
-                  (zm (stripe-col-zone-lp sts ci 0 (pvec-len sts) nil)))
-              (if (null zm)
-                (s/DwValNull)
-                (match ty
-                  ((s/DwDec64 _) nil)
-                  (s/DwBool nil)
-                  ((s/DwFixedF32 _) nil)
-                  (s/DwListI64 nil)
-                  (_
-                    (match zm
-                      ((c/IntZone mn mx nn _ _)
-                       (cond ((fx= nn 0) (s/DwValNull))
-                             ((or (fx= mn (s/DW-I61-MIN)) (fx= mx (s/DW-I61-MAX))) nil)
-                             (t (match ty (s/DwI32 (s/DwValI32 mx)) (s/DwDate32 (s/DwValI32 mx)) (_ (s/DwValI64 mx))))))
-                      ((c/FltZone _ mx fc _ nanc fl)
-                       (cond ((c/dw-zone-flt-inf-p fl) nil) ((and (fx= fc 0) (fx= nanc 0)) (s/DwValNull)) ((fx> nanc 0) nil)
-                             (t (let ((cmx (s/dw-f64-canon mx)))
-                                  (match ty (s/DwF32 (s/DwValF32 cmx)) (_ (s/DwValF64 cmx)))))))
-                      ;; StrZone bounds truncate/increment strings > 64 bytes (sound for pruning only, not exact MAX).
-                      ((c/StrZone _ _ _ _ _ nn _ _)
-                       (if (fx= nn 0) (s/DwValNull) nil)))))))))
-        (_ nil))))
-  (def- meta-agg-lp ((tbl c/DwTable) (aggs (pvec p/DwAggSpec)) (i i64) (n i64) (acc (pvec s/DwVal)))
-                    -> (? (list (pvec s/DwVal)))
-    (if (fx>= i n) (list acc)
-      (let ((v (meta-agg-one tbl (pvec-ref aggs i))))
-        (if (null v) nil (meta-agg-lp tbl aggs (fx+ i 1) n (pvec-push acc v))))))
-
+  ;; Answer unfiltered COUNT(*), COUNT(col), MIN(col), MAX(col) directly from stripe zone maps when exact.
   (def dw-vec-try-meta-global-agg ((tbl c/DwTable) (aggs (pvec p/DwAggSpec))) -> (? (list (pvec s/DwVal)))
-    (meta-agg-lp tbl aggs 0 (pvec-len aggs) (pvec-empty)))
+    (au/dw-vec-try-meta-global-agg tbl aggs))
 
   ;; Validate every column referenced by F64ExprKind is statically numeric (prevents suppressing CAST(str AS f64) errors!).
   (def- col-numeric-p ((sc s/DwSchema) (ci i64)) -> bool
@@ -665,7 +590,7 @@
       (s/DwI32 t)
       (s/DwI64
        (let* ((sts (c/dwtable-stripes tbl))
-              (zm (stripe-col-zone-lp sts ci 0 (pvec-len sts) nil)))
+              (zm (au/dw-stripe-col-zone-lp sts ci 0 (pvec-len sts) nil)))
          (if (null zm) t
            (match zm ((c/IntZone mn mx _ _ _) (and (fx>= mn -1000000000) (fx<= mx 1000000000))) (_ nil)))))
       (_ nil)))
@@ -705,7 +630,7 @@
             (build-grp-meta tbl sc specs (fx+ i 1) n (i64-vec-set ks i k) (i64-vec-set cs i ci)
                             (pvec-push fks fk) (pvec-push tys ty)))))))
   (def- dense-int-dom ((tbl c/DwTable) (ci i64) (max-span i64)) -> (? (pair i64 i64))
-    (let* ((sts (c/dwtable-stripes tbl)) (zm (stripe-col-zone-lp sts ci 0 (pvec-len sts) nil)))
+    (let* ((sts (c/dwtable-stripes tbl)) (zm (au/dw-stripe-col-zone-lp sts ci 0 (pvec-len sts) nil)))
       (if (null zm) nil
         (match zm
           ((c/IntZone mn mx nn _ _)

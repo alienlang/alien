@@ -244,17 +244,14 @@
   (def- read-i32-bulk ((s str) (off i64) (n i64)) -> i32-vec
     (if (fx<= n 0) (i32-vec-make 0 0) (bytes-to-i32-vec s off n)))
 
-  ;; Marks upper-layer slots [slot..slot+cnt) in used bitmap, rejecting overlaps, then resumes validate-levels.
-  (def- mark-up-slots ((nl i32-vec) (uoff i32-vec) (next-i i64) (n i64) (max-l i64) (us i64)
-                       (slot i64) (cnt i64) (used !u8-vec)) -> (res/Result bool str)
+  ;; Marks upper-layer slots [slot..slot+cnt) in used[0..us), setting used[us]=1 on overlap (strictly self-tail).
+  (def- mark-up-slots ((slot i64) (cnt i64) (us i64) (used !u8-vec)) -> !u8-vec
     (cond
-      ((fx<= cnt 0) (validate-levels nl uoff next-i n max-l us used))
-      ((not (fx= (u8-vec-ref used slot) 0))
-       (res/Err "hnsw: overlapping upper-layer slot offsets"))
-      (t
-       (mark-up-slots nl uoff next-i n max-l us (fx+ slot 1) (fx- cnt 1) (u8-vec-set used slot 1)))))
+      ((fx<= cnt 0) used)
+      ((not (fx= (u8-vec-ref used slot) 0)) (u8-vec-set used us 1))
+      (t (mark-up-slots (fx+ slot 1) (fx- cnt 1) us (u8-vec-set used slot 1)))))
 
-  ;; Validates node-level and up-off ranges and disjoint upper-layer slot ownership.
+  ;; Validates node-level and up-off ranges and disjoint upper-layer slot ownership (strictly self-tail, O(1) Wasm32 stack).
   (def- validate-levels ((nl i32-vec) (uoff i32-vec) (i i64) (n i64) (max-l i64) (us i64)
                          (used !u8-vec)) -> (res/Result bool str)
     (if (fx>= i n)
@@ -270,7 +267,10 @@
           ((or (fx< uo 0) (fx> lv (fx- us uo)))
            (res/Err "hnsw: upper-layer offset out of bounds"))
           (t
-           (mark-up-slots nl uoff (fx+ i 1) n max-l us uo lv used))))))
+           (let (((u1 !u8-vec) (mark-up-slots uo lv us used)))
+             (if (not (fx= (u8-vec-ref u1 us) 0))
+               (res/Err "hnsw: overlapping upper-layer slot offsets")
+               (validate-levels nl uoff (fx+ i 1) n max-l us u1))))))))
 
   ;; Validates one adjacency list in O(deg) using generation-stamped seen[0..n); sets seen[n] to error code (1..4).
   (def- validate-adj-stamped ((adj i32-vec) (nl i32-vec) (u i64) (n i64) (base i64) (deg i64)
@@ -348,7 +348,7 @@
         ((and (fx> n 0) (not (fx= (i32-vec-ref nl ep) max-l)))
          (res/Err "hnsw: entry-point level does not match max-layer"))
         (t
-         (match (validate-levels nl uoff 0 n max-l us (u8-vec-make us 0))
+         (match (validate-levels nl uoff 0 n max-l us (u8-vec-make (fx+ us 1) 0))
            ((res/Err e) (res/Err e))
            ((res/Ok _)
             (let ((l0 (read-i32-bulk data off-l0 (fx* n (fx+ m0 1))))

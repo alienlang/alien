@@ -295,10 +295,76 @@
     (and gb-no-col i61-max-ok i61-min-ok ovf-pos ovf-neg ovf-wrap ovf-lim
          bad-op1 bad-op2 bad-op3 bad-semi1 bad-semi2 bad-star1 bad-star2)))
 
+;; Group 4: Regressions for reversed JOIN ON, SQL '' quote escapes, decimal real literals, and real NULL 3VL.
+(def- g4-sql-join-lit-regress () -> bool
+  (let* ((icols (list (dbt/make-coldef "id" 'i64 nil "")
+                      (dbt/make-coldef "name" 'str nil "")
+                      (dbt/make-coldef "score" 'f64 t "")))
+         (isc (dbt/make-tableschema 1 "items" 1 "id" icols nil 'local))
+         (it (val/make-mobiletable isc (vec 1 2 3)
+               (vec (val/col-limit-none) (val/col-limit-bytes 64) (val/col-limit-none))
+               (val/SyncLocal) nil 0))
+         (tcols (list (dbt/make-coldef "tid" 'i64 nil "")
+                      (dbt/make-coldef "score" 'f64 t "")))
+         (tsc (dbt/make-tableschema 2 "tags" 1 "tid" tcols nil 'local))
+         (tt (val/make-mobiletable tsc (vec 1 2)
+               (vec (val/col-limit-none) (val/col-limit-none))
+               (val/SyncLocal) nil 0))
+         (e1 (match (en/eng-create (list it tt) 1 2 2 16777216 0 7 "SALT0004")
+               ((res/Ok r) (en/createresult-engine r))
+               ((res/Err _) (error "eng-create g4"))))
+         (e2 (commit-ops e1
+               (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "O'Reilly") (dbt/DbReal 1.5))))
+                     (cd/OpPut 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "plain") (dbt/DbReal -0.25))))
+                     (cd/OpPut 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbText "null-item") (dbt/DbNull))))
+                     (cd/OpPut 2 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbReal 1.5))))
+                     (cd/OpPut 2 (dbt/make-dbrow 11 (vec (dbt/DbInt 11) (dbt/DbNull)))))))
+         (snap (en/engine-pub-snap e2))
+         ;; 1. NULL never joins with NULL; finite score=1.5 joins -> 1 row.
+         (join-ok (match (sm/sql-exec-snap snap "SELECT id, tid FROM items JOIN tags ON items.score = tags.score" 1000)
+                    ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 1))
+                    ((res/Err _) nil)))
+         ;; 2. Reversed JOIN ON table order (tags.score = items.score) resolves cleanly.
+         (join-rev-on (match (sm/sql-exec-snap snap "SELECT id, tid FROM items JOIN tags ON tags.score = items.score" 1000)
+                        ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 1))
+                        ((res/Err _) nil)))
+         ;; 3. Decimal real comparisons in WHERE respect 3-valued NULL semantics.
+         (real-lt (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score < 10.0" 1000)
+                    ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 2))
+                    ((res/Err _) nil)))
+         (real-gt (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score > -10.0" 1000)
+                    ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 2))
+                    ((res/Err _) nil)))
+         (real-ne (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score != 1.5" 1000)
+                    ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 1))
+                    ((res/Err _) nil)))
+         (real-is-null (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score IS NULL" 1000)
+                         ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 1))
+                         ((res/Err _) nil)))
+         ;; 4. SQL '' escaped single quotes inside '...' string literals.
+         (esc-quote (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE name = 'O''Reilly'" 1000)
+                      ((res/Ok sr) (and (fx= (len (sm/sqlresult-rows sr)) 1)
+                                        (equal (vec-ref (car (sm/sqlresult-rows sr)) 0) (dbt/DbInt 1))))
+                      ((res/Err _) nil)))
+         ;; 5. Negative/positive decimal float literals in WHERE; malformed floats fail closed with SqlBadExpr (5).
+         (neg-real (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score = -0.25" 1000)
+                     ((res/Ok sr) (and (fx= (len (sm/sqlresult-rows sr)) 1)
+                                       (equal (vec-ref (car (sm/sqlresult-rows sr)) 0) (dbt/DbInt 2))))
+                     ((res/Err _) nil)))
+         (bad-real1 (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score = 1.2.3" 1000)
+                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (bad-real2 (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score = .5" 1000)
+                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (bad-real3 (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score = 1." 1000)
+                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil))))
+    (and join-ok join-rev-on real-lt real-gt real-ne real-is-null esc-quote neg-real
+         bad-real1 bad-real2 bad-real3)))
+
 ;; Run all test groups; return 0 on pass else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-migrations)) 1)
     ((not (g2-sql-join-groupby)) 2)
     ((not (g3-sql-hardening)) 3)
+    ((not (g4-sql-join-lit-regress)) 4)
     (t 0)))
