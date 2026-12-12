@@ -2719,7 +2719,7 @@
       (attrs noguard)
       (let* ((j i64 j_in) (nk i64 (load i64 ctx 0)) (ns i64 (load i64 ctx 8))
              (mask i64 (load i64 ctx 16)) (salt i64 (load i64 ctx 24))
-             (used i64 (load i64 ctx 32)) (lim i64 (+ (shr mask 1) 1)))
+             (used i64 (load i64 ctx 32)) (lim i64 (if (== mask 33554431) (+ mask 2) (+ (shr mask 1) 1))))
         (while (< j ns)
           (let ((r i64 (sext i64 (loadx i32 sp j 4 0))))
             (if (u>= r nk) (ret -1))
@@ -2761,9 +2761,9 @@
                               (i64->ptr (+ (val->i64 sel) 11)) (i64->ptr (+ (val->i64 hk) 11)) j (i64->ptr ctx_i)))
                 (if (< j 0) (tailcall "rt_prim_oob_val"))
                 (set! used (load i64 (i64->ptr ctx_i) 32))
-                (if (and (< j ns) (>= (shl used 1) cap))
-                  ;; Grow 4x when the distinct count extrapolated from the j rows seen exceeds cap (bounded rehashes).
-                  (let ((ncap i64 (if (> (udiv (* used ns) j) cap) (shl cap 2) (shl cap 1))))
+                (if (and (< j ns) (< cap 33554432) (>= (shl used 1) cap))
+                  ;; Grow 4x when the distinct count extrapolated from the j rows seen exceeds cap (clamped to i64-vec max 2^25).
+                  (let ((ncap i64 (if (and (< cap 16777216) (> (udiv (* used ns) j) cap)) (shl cap 2) (shl cap 1))))
                     (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr ncap 3))))
                     (let* ((nmask i64 (- ncap 1))
                            (nhk val (call "rt_b_i64_vec_make" (fix-word (shl ncap 3)) (fix-word 0)))
@@ -2791,7 +2791,7 @@
       ((kp ptr) (vp ptr) (hkp ptr) (hsp ptr) (i_in i64) (ctx ptr)) -> (i64)
       (attrs noguard)
       (let* ((i i64 i_in) (hi i64 (load i64 ctx 0)) (mask i64 (load i64 ctx 8))
-             (salt i64 (load i64 ctx 16)) (used i64 (load i64 ctx 24)) (lim i64 (+ (shr mask 1) 1)))
+             (salt i64 (load i64 ctx 16)) (used i64 (load i64 ctx 24)) (lim i64 (if (== mask 33554431) (+ mask 2) (+ (shr mask 1) 1))))
         (while (< i hi)
           (let ((k i64 (loadx i64 kp i 8 0)) (xv f64 (loadx f64 vp i 8 0)))
             (if (== k 0)
@@ -2840,9 +2840,9 @@
                                   (i64->ptr (+ (val->i64 hk) 11)) (i64->ptr (+ (val->i64 hs) 11))
                                   i (i64->ptr ctx_i)))
                     (set! used (load i64 (i64->ptr ctx_i) 24))
-                    (if (and (< i hi) (>= (shl used 1) cap))
-                      ;; Grow 4x when the distinct count extrapolated from the rows seen exceeds cap (bounded rehashes).
-                      (let ((ncap i64 (if (> (udiv (* used n) (- i lo)) cap) (shl cap 2) (shl cap 1))))
+                    (if (and (< i hi) (< cap 33554432) (>= (shl used 1) cap))
+                      ;; Grow 4x when the distinct count extrapolated from the rows seen exceeds cap (clamped to i64-vec max 2^25).
+                      (let ((ncap i64 (if (and (< cap 16777216) (> (udiv (* used n) (- i lo)) cap)) (shl cap 2) (shl cap 1))))
                         (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr ncap 3))))
                         (let* ((nmask i64 (- ncap 1))
                                (nhk val (call "rt_b_i64_vec_make" (fix-word (shl ncap 3)) (fix-word 0)))
