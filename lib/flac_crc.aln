@@ -196,9 +196,20 @@
   (def md5-new () -> Md5
     (make-md5 1732584193 4023233417 2562383102 271733878 0 ""))
 
+  ;; Runs the block loop over s[p .. n) in slices below 2^30 bytes so the 30-bit packed offset pn never overflows.
+  (def- md5-run-safe ((s str) (p i64) (n i64) (a i64) (b i64) (c i64) (d i64)) -> i64-vec
+    (if (fx< n 1073741824)
+      (md5-run s (fxor p (fxshl n 30)) a b c d)
+      (let* ((chunk (fxand (fx- n p) -64))
+             (take (if (fx> chunk 536870912) 536870912 chunk)))
+        (if (fx<= take 0)
+          (i64-vec-from-list (list p a b c d))
+          (let ((st (md5-run (sub s p (fx+ p take)) (fxshl take 30) a b c d)))
+            (md5-run-safe s (fx+ p take) n (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4)))))))
+
   ;; Runs the block loop over s[p .. n); the result holds the stop offset then the four chaining words.
   (def- md5-blocks ((m Md5) (s str) (p i64) (n i64)) -> i64-vec
-    (md5-run s (fxor p (fxshl n 30)) (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
+    (md5-run-safe s p n (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
 
   ;; Absorbs s: completes the pending tail first, then whole blocks in place, then keeps the new tail.
   (def md5-update ((m Md5) (s str)) -> Md5
@@ -210,7 +221,7 @@
          (let* ((need (fx- 64 k))
                 (st (md5-blocks m (cat tl (sub s 0 need)) 0 64))
                 (whole (fx+ need (fxand (fx- n need) -64)))
-                (st2 (md5-run s (fxor need (fxshl whole 30)) (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4))))
+                (st2 (md5-run-safe s need whole (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4))))
            (make-md5 (i64-vec-ref st2 1) (i64-vec-ref st2 2) (i64-vec-ref st2 3) (i64-vec-ref st2 4) total (sub s whole n))))
         (t
          (let* ((whole (fxand n -64)) (st (md5-blocks m s 0 whole)))
@@ -219,7 +230,8 @@
   ;; Absorbs whole blocks of samples v[from .. to) of nb (1, 2 or 4) bytes each straight from the vector when the
   ;; context has no pending tail; returns the context and the first sample not absorbed (callers pack the rest).
   (def md5-update-samples ((m Md5) (v i64-vec) (from i64) (to i64) (nb i64)) -> (pair Md5 i64)
-    (if (or (fx> (len (md5-tail m)) 0) (not (or (fx= nb 1) (fx= nb 2) (fx= nb 4))) (fx< from 0) (fx> to (len v)))
+    (if (or (fx> (len (md5-tail m)) 0) (not (or (fx= nb 1) (fx= nb 2) (fx= nb 4)))
+            (fx< from 0) (fx> to (len v)) (fx>= to 1073741824))
       (cons m from)
       (let* ((pn (fxor from (fxshl to 30)))
              (st (cond ((fx= nb 1) (md5-run-s1 v pn (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
