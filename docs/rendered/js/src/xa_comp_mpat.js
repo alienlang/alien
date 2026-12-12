@@ -2558,7 +2558,7 @@ function xaMpatBindingForm(hn, args, gid) {
       return xaMpatIfSome("if-some", head(args), nth(1n, args), (al_equal(n, 3n) ? nth(2n, args) : null), gid);
     }
   } else if (al_equal(hn, "when-some")) {
-    if ((n < 1n)) {
+    if ((n < 2n)) {
       throw new Error("when-some: expected (var expr) or ((var expr) ...) with valid variable symbols");
     } else {
       return xaMpatIfSome("when-some", head(args), xaMacMkProgn(tail(args)), null, gid);
@@ -2578,7 +2578,7 @@ function xaMpatBindingForm(hn, args, gid) {
       );
     }
   } else {
-    if ((n < 2n)) {
+    if ((n < 3n)) {
       throw new Error("when-match: expected (when-match pattern expr body ...)");
     } else {
       return cons(

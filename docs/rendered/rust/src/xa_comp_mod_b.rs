@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 11 effectful]
+// [Alien pure view (rust) | 127 fns, 0 structs | 11 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1483,6 +1483,98 @@ fn xa_umac_fmr_clr(rcls: Val, sc: Val, mode: Val, wk: Val) -> Val {
     }
 }
 
+/// Queue `if-some`/`when-some` sequential bindings and branches for module-output resolution.
+// local
+fn xa_umac_fmr_sbn(bs: Val, osc: Val, nsc: Val, racc: Val, nb: Val, rest: Val, isif: Val, lenx: Val, wk: Val) -> Val {
+    if bs.is_none() {
+        xa_rev_prepend(
+            racc,
+            cons(
+                vec![2, nb, None],
+                if (al_truthy(&(isif)) && pairp(rest)) {
+                    cons(vec![0, head(rest), nsc], xa_umac_fmr_xs(tail(rest), osc, cons(vec![2, lenx, None], wk)))
+                } else {
+                    xa_umac_fmr_xs(rest, nsc, cons(vec![2, lenx, None], wk))
+                }
+            )
+        )
+    } else {
+        let b = head(bs);
+        if (pairp(b) && (xa_umac_fw_len(b, 0) == 2)) {
+            xa_umac_fmr_sbn(tail(bs), osc, xa_umac_fw_bind_one(head(b), nsc), cons(vec![2, 2, None], cons(vec![0, nth(1, b), nsc], cons(vec![1, head(b)], racc))), al_wrap((nb + 1)), rest, isif, lenx, wk)
+        } else {
+            xa_umac_fmr_sbn(tail(bs), osc, xa_umac_fw_bind_one(b, nsc), cons(vec![1, b], racc), al_wrap((nb + 1)), rest, isif, lenx, wk)
+        }
+    }
+}
+
+/// Queue `if-some`/`when-some` onto the module-output resolution stack.
+// local
+fn xa_umac_fmr_some(x: Val, isif: Val, sc: Val, wk: Val) -> Val {
+    let lx = xa_umac_fw_len(x, 0);
+    if ((lx < 3) || (pairp(nth(1, x))).is_none()) {
+        cons(vec![1, x], wk)
+    } else {
+        let sp = nth(1, x);
+        let rest = tail(tail(x));
+        if (symbolp(head(sp)) && (xa_umac_fw_len(sp, 0) == 2)) {
+            let bsc = xa_umac_fw_bind_one(head(sp), sc);
+            cons(
+                vec![1, head(x)],
+                cons(
+                    vec![1, head(sp)],
+                    cons(
+                        vec![0, nth(1, sp), sc],
+                        cons(
+                            vec![2, 2, None],
+                            if (al_truthy(&(isif)) && pairp(rest)) {
+                                cons(vec![0, head(rest), bsc], xa_umac_fmr_xs(tail(rest), sc, cons(vec![2, lx, None], wk)))
+                            } else {
+                                xa_umac_fmr_xs(rest, bsc, cons(vec![2, lx, None], wk))
+                            }
+                        )
+                    )
+                )
+            )
+        } else if (xa_umac_fw_len(sp, 0) >= 0) {
+            xa_umac_fmr_sbn(sp, sc, sc, vec![vec![1, head(x)]], 0, rest, isif, lx, wk)
+        } else {
+            cons(vec![1, x], wk)
+        }
+    }
+}
+
+/// Queue `if-match`/`when-match` onto the module-output resolution stack; returns `nil` on `record` patterns.
+// local
+fn xa_umac_fmr_ifm(x: Val, isif: Val, sc: Val, wk: Val) -> Val {
+    let lx = xa_umac_fw_len(x, 0);
+    if (lx < 4) {
+        cons(vec![1, x], wk)
+    } else {
+        let pat = nth(1, x);
+        let psc = xa_umac_fw_pat_lex(nth(1, x), sc);
+        let rest = tail(tail(tail(x)));
+        if psc.is_none() {
+            None
+        } else {
+            cons(
+                vec![1, head(x)],
+                cons(
+                    vec![1, pat],
+                    cons(
+                        vec![0, nth(2, x), sc],
+                        if (al_truthy(&(isif)) && pairp(rest)) {
+                            cons(vec![0, head(rest), psc], xa_umac_fmr_xs(tail(rest), sc, cons(vec![2, lx, None], wk)))
+                        } else {
+                            xa_umac_fmr_xs(rest, psc, cons(vec![2, lx, None], wk))
+                        }
+                    )
+                )
+            )
+        }
+    }
+}
+
 /// Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct.
 // local
 fn xa_umac_fmr_form(x: Val, hn: Val, sc: Val, wk: Val) -> Val {
@@ -1556,6 +1648,10 @@ fn xa_umac_fmr_form(x: Val, hn: Val, sc: Val, wk: Val) -> Val {
         } else {
             cons(vec![1, x], wk)
         }
+    } else if ((hn == "if-some") || (hn == "when-some")) {
+        xa_umac_fmr_some(x, (hn == "if-some"), sc, wk)
+    } else if ((hn == "if-match") || (hn == "when-match")) {
+        xa_umac_fmr_ifm(x, (hn == "if-match"), sc, wk)
     } else if ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) {
         None
     } else if (hn == "cond") {

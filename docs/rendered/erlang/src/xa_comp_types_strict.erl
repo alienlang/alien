@@ -1838,7 +1838,10 @@ xa_gtyp_apply_args(Ft, RemVals, RemOrig, Env, State, Dyn) ->
                             end;
                             false -> case ((Npre > 0) andalso (Npre =< Want)) of
                                 true -> [xa_append_fast(Pvals, xa_gtyp_drop_n(Npre, Fps)), nil, Dyn, nil];
-                                false -> [Fps, nil, Dyn, nil]
+                                false -> case (al_truthy(Sp) andalso (Npre > Want)) of
+                                    true -> [Pvals, Porig, Dyn, true];
+                                    false -> [Fps, nil, Dyn, nil]
+                                end
                             end
                         end
                     end
@@ -1902,7 +1905,8 @@ xa_gtyp_apply_known_empty_p(RemVals, RemOrig, Env, State, Subst) ->
 %% Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
 %% `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
 %% obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
-%% `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
+%% `--strict-types`, reconstructs positional arg types under `--strict-types` (when typed pids participate or the
+%% callee parameters are concrete), and checks claims/effects.
 xa_gtyp_eval_apply_like(Hn, ArgsOrig, ArgVals, Env, State, Dyn) ->
     Ft0 = xa_gtyp_deref(al_car(ArgVals), al_car(Dyn)),
     case ((is_list(Ft0) andalso Ft0 =/= []) andalso (al_car(Ft0) =:= "tp")) of
@@ -1941,7 +1945,8 @@ end, Dyn)
             al_truthy(xa_gtyp_any_typed_pid_p(al_cdr(ArgVals), al_car(Dyn)))) of
             true -> error(("Type error in " ++ (al_at(State, 0) ++ (": cannot " ++ (Hn ++ " untyped callable to typed (pid ...) argument under --strict-types")))));
             false -> case ((is_list(Ft0) andalso Ft0 =/= []) andalso (al_car(Ft0) =:= "fn")) of
-                true -> StrictPidArgs = case al_truthy(al_at(State, 10)) of
+                true -> Sp = al_at(State, 10),
+                StrictPidArgs = case al_truthy(Sp) of
                     true ->
                         xa_gtyp_any_typed_pid_p(al_cdr(ArgVals), al_car(Dyn));
                     false -> nil
@@ -1949,19 +1954,31 @@ end, Dyn)
                 StrictPid = case StrictPidArgs of
                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                     _ ->
-                        case case al_truthy(al_at(State, 10)) of
+                        case case al_truthy(Sp) of
                             true ->
                                 xa_gtyp_any_typed_pid_p(al_nth(1, Ft0), al_car(Dyn));
                             false -> nil
                         end of
                             AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                             _ ->
-                                case al_truthy(al_at(State, 10)) of
+                                case al_truthy(Sp) of
                                     true ->
                                         xa_gtyp_type_has_tp_p(["values", al_nth(1, Ft0)], al_car(Dyn));
                                     false -> nil
                                 end
                         end
+                end,
+                HasVn = xa_vlu_type_has_vn_p(Ft0, al_car(Dyn)),
+                IsRest = ((is_list(ArgsOrig) andalso ArgsOrig =/= []) andalso
+                    is_atom(al_car(ArgsOrig)) andalso
+                    (not al_null(al_car(ArgsOrig))) andalso
+                    (not al_null(xa_sb_get((" ?rest:" ++ al_str(al_car(ArgsOrig))), al_at(State, 3))))),
+                StrictMono = case al_truthy(Sp) of
+                    true ->
+                        ((HasVn =:= nil orelse HasVn =:= []) andalso
+                            (IsRest =:= nil orelse IsRest =:= []) andalso
+                            al_null(xa_gtyp_has_uv_ge_p(al_nth(1, Ft0), 0, al_car(Dyn))));
+                    false -> nil
                 end,
                 _Pe = case (al_truthy(StrictPidArgs) andalso
                     al_truthy(xa_gtyp_type_has_bare_pid_p(["values", al_nth(1, Ft0)], al_car(Dyn)))) of
@@ -1982,19 +1999,26 @@ end, Dyn)
                         true -> xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap), al_nth(1, Ap), Env, State, al_nth(2, Ap));
                         false ->
                             Tl = xa_gtyp_deref(al_cdr(xa_gtyp_split_last(al_cdr(ArgVals), nil)), al_car(Dyn)),
-                            _Rt = case (al_truthy(al_at(State, 10)) andalso
-                                (is_list(Tl) andalso Tl =/= []) andalso
-                                (al_car(Tl) =:= "tp")) of
+                            _Rt = case (al_truthy(Sp) andalso (is_list(Tl) andalso Tl =/= []) andalso (al_car(Tl) =:= "tp")) of
                                 true -> error(("Type error in " ++ (al_at(State, 0) ++ (": " ++ (Hn ++ (" spread argument must be a typed list under --strict-types, got " ++ xa_gtyp_fmt_eval(Tl, al_car(Dyn), nil)))))));
                                 false -> true
                             end,
                             Dyn1 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, al_nth(2, Ap)),
                             xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap), al_nth(1, Ap), Env, State, Dyn1)
                     end;
-                    false -> case al_truthy(xa_vlu_type_has_vn_p(Ft0, al_car(Dyn))) of
+                    false -> case al_truthy(HasVn) of
                         true -> xa_vlu_apply_vn(Hn, Ft0, ArgsOrig, ArgVals, Env, State, Dyn);
-                        false -> Dyn1_1 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, Dyn),
-                        xa_gtyp_call_fn_type(Hn, Ft0, al_nth(1, Ft0), nil, Env, State, Dyn1_1)
+                        false -> case al_truthy(StrictMono) of
+                            true -> Ap_1 = xa_gtyp_apply_args(Ft0, al_cdr(ArgVals), RemOrig, Env, State, Dyn),
+                            case al_truthy(al_nth(3, Ap_1)) of
+                                true -> xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap_1), al_nth(1, Ap_1), Env, State, al_nth(2, Ap_1));
+                                false ->
+                                    Dyn1_1 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, al_nth(2, Ap_1)),
+                                    xa_gtyp_call_fn_type(Hn, Ft0, al_nth(0, Ap_1), al_nth(1, Ap_1), Env, State, Dyn1_1)
+                            end;
+                            false -> Dyn1_2 = xa_gtyp_chk_apply_claims(Hn, al_cdr(ArgVals), RemOrig, al_nth(1, Ft0), Env, State, Dyn),
+                            xa_gtyp_call_fn_type(Hn, Ft0, al_nth(1, Ft0), nil, Env, State, Dyn1_2)
+                        end
                     end
                 end,
                 case (Hn =:= "spawn") of

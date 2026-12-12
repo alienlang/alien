@@ -1472,6 +1472,8 @@ func xaGtypApplyArgs(_ ft: Any?, _ remVals: Any?, _ remOrig: Any?, _ env: Any?, 
             }
         } else if (npre > 0 && npre <= want) {
             return [xaAppendFast(pvals, xaGtypDropN(npre, fps)), nil, dyn, nil]
+        } else if (sp != nil && npre > want) {
+            return [pvals, porig, dyn, true]
         } else {
             return [fps, nil, dyn, nil]
         }
@@ -1502,7 +1504,8 @@ func xaGtypApplyKnownEmptyP(_ remVals: Any?, _ remOrig: Any?, _ env: Any?, _ sta
 /// Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
 /// `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
 /// obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
-/// `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
+/// `--strict-types`, reconstructs positional arg types under `--strict-types` (when typed pids participate or the
+/// callee parameters are concrete), and checks claims/effects.
 func xaGtypEvalApplyLike(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     let ft0 = xaGtypDeref(arg_vals.0, dyn.0)
     if (pairp(ft0) && ft0.0 == "tp") {
@@ -1531,10 +1534,17 @@ func xaGtypEvalApplyLike(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env:
         xaGtypAnyTypedPidP(arg_vals.1, dyn.0) != nil) {
         fatalError("Type error in " + state[0] + ": cannot " + hn + " untyped callable to typed (pid ...) argument under --strict-types")
     } else if (pairp(ft0) && ft0.0 == "fn") {
-        let strictPidArgs = (state[10] != nil && xaGtypAnyTypedPidP(arg_vals.1, dyn.0) != nil)
+        let sp = state[10]
+        let strictPidArgs = (sp != nil && xaGtypAnyTypedPidP(arg_vals.1, dyn.0) != nil)
         let strictPid = (strictPidArgs != nil ||
-            (state[10] != nil && xaGtypAnyTypedPidP(nth(1, ft0), dyn.0) != nil) ||
-            (state[10] != nil && xaGtypTypeHasTpP(["values", nth(1, ft0)], dyn.0) != nil))
+            (sp != nil && xaGtypAnyTypedPidP(nth(1, ft0), dyn.0) != nil) ||
+            (sp != nil && xaGtypTypeHasTpP(["values", nth(1, ft0)], dyn.0) != nil))
+        let hasVn = xaVluTypeHasVnP(ft0, dyn.0)
+        let isRest = (pairp(args_orig) &&
+            symbolp(args_orig.0) &&
+            args_orig.0 != nil &&
+            (xaSbGet(" ?rest:" + String(args_orig.0), state[3])) != nil)
+        let strictMono = (sp != nil && hasVn == nil && isRest == nil && (xaGtypHasUvGeP(nth(1, ft0), 0, dyn.0)) == nil)
         let _pe = ((strictPidArgs != nil && xaGtypTypeHasBarePidP(["values", nth(1, ft0)], dyn.0) != nil) ? fatalError("Type error in " + state[0] + ": argument to " + hn + " cannot pass typed (pid ...) to bare pid function " + xaGtypFmtEval(ft0, dyn.0, nil)) : true)
         let _sl0 = (pairp(args_orig) ? xaGtypChkStrictLamArgs([args_orig.0], nil, state, dyn) : true)
         let remOrig = (pairp(args_orig) ? args_orig.1 : nil)
@@ -1545,12 +1555,20 @@ func xaGtypEvalApplyLike(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _ env:
                     return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
                 } else {
                     let tl = xaGtypDeref((xaGtypSplitLast(arg_vals.1, nil)).1, dyn.0)
-                    let _rt = ((state[10] != nil && pairp(tl) && tl.0 == "tp") ? fatalError("Type error in " + state[0] + ": " + hn + " spread argument must be a typed list under --strict-types, got " + xaGtypFmtEval(tl, dyn.0, nil)) : true)
+                    let _rt = ((sp != nil && pairp(tl) && tl.0 == "tp") ? fatalError("Type error in " + state[0] + ": " + hn + " spread argument must be a typed list under --strict-types, got " + xaGtypFmtEval(tl, dyn.0, nil)) : true)
                     let dyn1 = xaGtypChkApplyClaims(hn, arg_vals.1, remOrig, nth(1, ft0), env, state, nth(2, ap))
                     return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
                 }
-            } else if xaVluTypeHasVnP(ft0, dyn.0) != nil {
+            } else if hasVn != nil {
                 return xaVluApplyVn(hn, ft0, args_orig, arg_vals, env, state, dyn)
+            } else if strictMono != nil {
+                let ap = xaGtypApplyArgs(ft0, arg_vals.1, remOrig, env, state, dyn)
+                if nth(3, ap) != nil {
+                    return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+                } else {
+                    let dyn1 = xaGtypChkApplyClaims(hn, arg_vals.1, remOrig, nth(1, ft0), env, state, nth(2, ap))
+                    return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
+                }
             } else {
                 let dyn1 = xaGtypChkApplyClaims(hn, arg_vals.1, remOrig, nth(1, ft0), env, state, dyn)
                 return xaGtypCallFnType(hn, ft0, nth(1, ft0), nil, env, state, dyn1)

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 249 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -831,6 +831,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "par-let",
     "bind",
     "mv-let",
+    "if-some",
+    "when-some",
     "case",
     "match",
     "recv-match",
@@ -1101,6 +1103,33 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       true,
       tn,
       xa_ref_fv_push_inits_seq(bs, sc, xa_ref_fv_push_body(al_tail(al_tail(e)), nsc, rem))
+    );
+  } else if (al_equal(hs, "if-some") || al_equal(hs, "when-some")) {
+    const auto sbs = al_if((al_is_pair(bs) && al_is_sym(al_head(bs))), [&]() { return al_list(bs); }, [&]() { return bs; });
+    const auto snsc = xa_ref_fv_add_names(sbs, sc);
+    const auto rest = al_tail(al_tail(e));
+    const auto then_es = [&]() -> AlVal {
+      if (al_equal(hs, "if-some")) {
+        if (al_is_pair(rest)) {
+          return al_list(al_head(rest));
+        } else {
+          return nullptr;
+        }
+      } else {
+        return rest;
+      }
+    }();
+    const auto else_es = al_if((al_equal(hs, "if-some") && al_is_pair(rest)), [&]() { return al_tail(rest); }, [&]() { return nullptr; });
+    return xa_ref_fv_push_bnd_specs(
+      sbs,
+      sc,
+      true,
+      tn,
+      xa_ref_fv_push_inits_seq(
+        sbs,
+        sc,
+        xa_ref_fv_push_body(then_es, snsc, xa_ref_fv_push_body(else_es, sc, rem))
+      )
     );
   } else if (al_equal(hs, "bind") || al_equal(hs, "mv-let")) {
     return xa_ref_fv_push_var_specs(
@@ -2034,6 +2063,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
   } else if (al_equal(hs, "let*")) {
     return xa_ref_hy_chk_seq_bnds(xa_nth_safe(int64_t{1}, x), al_head(env), rtab, tn, al_tail(env));
+  } else if (al_truthy(xa_str_in(hs, "if-some", "when-some"))) {
+    const auto bs = xa_nth_safe(int64_t{1}, x);
+    if (al_is_pair(bs) && al_is_pair(al_head(bs))) {
+      return xa_ref_hy_chk_seq_bnds(bs, al_head(env), rtab, tn, al_tail(env));
+    } else {
+      return true;
+    }
   } else if (al_truthy(xa_str_in(hs, "bind", "mv-let"))) {
     return xa_ref_hy_chk_vars(
       xa_nth_safe(int64_t{1}, x),
@@ -2051,8 +2087,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Rejects a typed binder or `lambda` signature whose refinement spec binds a name of the generic type parameters `tps`,
 /// with the arity diagnostic of the type application the compiler reads it as (`xa-ref-spec-kind`): a `lambda`'s
 /// parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
-/// binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check (`xae-t12-sc-chk-node`), and
-/// inside a generic record alias's field spec nothing else did until a use expanded it.
+/// / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
+/// (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
 [[nodiscard]] AlVal xa_ref_tp_chk_node(auto x, auto hs, auto tps, auto rtab, auto tn) {
   if (al_equal(hs, "lambda") && al_truthy(xa_ref_lam_form_p(x))) {
     const auto sig = xa_split_defun_sig(al_tail(al_tail(x)));
@@ -2069,6 +2105,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
   } else if (al_truthy(xa_str_in(hs, "let", "let*", "par-let"))) {
     return xa_ref_tp_chk_bnds(xa_nth_safe(int64_t{1}, x), tps, rtab, tn);
+  } else if (al_truthy(xa_str_in(hs, "if-some", "when-some"))) {
+    const auto bs = xa_nth_safe(int64_t{1}, x);
+    if (al_is_pair(bs) && al_is_pair(al_head(bs))) {
+      return xa_ref_tp_chk_bnds(bs, tps, rtab, tn);
+    } else {
+      return true;
+    }
   } else if (al_truthy(xa_str_in(hs, "bind", "mv-let"))) {
     return xa_ref_tp_chk_specs(xa_nth_safe(int64_t{1}, x), tps, rtab, tn);
   } else {
@@ -2374,6 +2417,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       true,
       tn,
       xa_ref_hy_push_seq(xa_nth_safe(int64_t{1}, x), env, xa_ref_tail(int64_t{2}, x), stk)
+    );
+  } else if (al_truthy(xa_str_in(hs, "if-some", "when-some"))) {
+    const auto bs0 = xa_nth_safe(int64_t{1}, x);
+    const auto sbs = al_if((al_is_pair(bs0) && al_is_sym(al_head(bs0))), [&]() { return al_list(bs0); }, [&]() { return bs0; });
+    const auto rest = xa_ref_tail(int64_t{2}, x);
+    const auto then_es = [&]() -> AlVal {
+      if (al_equal(hs, "if-some")) {
+        if (al_is_pair(rest)) {
+          return al_list(al_head(rest));
+        } else {
+          return nullptr;
+        }
+      } else {
+        return rest;
+      }
+    }();
+    const auto else_es = al_if((al_equal(hs, "if-some") && al_is_pair(rest)), [&]() { return al_tail(rest); }, [&]() { return nullptr; });
+    return xa_ref_hy_push_bnd_specs(
+      sbs,
+      env,
+      true,
+      tn,
+      xa_ref_hy_push_seq(sbs, env, then_es, xa_ref_hy_push_list(else_es, env, stk))
     );
   } else if (al_equal(hs, "lambda")) {
     return xa_ref_hy_push_lam(x, env, tn, stk);
@@ -3757,8 +3823,77 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
-/// own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
+/// Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
+/// still short-circuits to `else` and later initializers never see an unvalidated value.
+[[nodiscard]] AlVal xa_ref_rw_some_bnds(auto bnds, auto who, auto rtab, auto tnames, auto tps, auto bacc, auto chg) {
+  if (al_is_null(al_is_pair(bnds))) {
+    return al_cons(al_reverse(bacc), chg);
+  } else {
+    const auto b = al_head(bnds);
+    if (al_is_pair(b) &&
+      al_truthy(xa_proper_list_p(b)) &&
+      al_equal(xa_list_len(b), int64_t{2}) &&
+      al_is_pair(al_head(b)) &&
+      al_truthy(xa_proper_list_p(al_head(b))) &&
+      al_equal(xa_list_len(al_head(b)), int64_t{2}) &&
+      al_is_sym(al_head(al_head(b))) &&
+      (!al_is_null(al_head(al_head(b))))) {
+      const auto nm = al_head(al_head(b));
+      const auto r = xa_ref_type_pred(al_nth(int64_t{1}, al_head(b)), nm, rtab, tnames, tps, who);
+      if (al_is_null(r)) {
+        return xa_ref_rw_some_bnds(al_tail(bnds), who, rtab, tnames, tps, al_cons(b, bacc), chg);
+      } else {
+        const auto wrapped = al_list(
+          al_sym("let"),
+          al_list(al_list(al_sym("__xa_sv"), al_nth(int64_t{1}, b))),
+          al_list(
+            al_sym("if"),
+            al_list(al_sym("__xa_b_null"), al_sym("__xa_sv")),
+            nullptr,
+            al_list(
+              al_sym("let"),
+              al_list(al_list(al_list(nm, al_head(r)), al_sym("__xa_sv"))),
+              xa_ref_mk_assert(al_tail(r), who, nm),
+              nm
+            )
+          )
+        );
+        return xa_ref_rw_some_bnds(
+          al_tail(bnds),
+          who,
+          rtab,
+          tnames,
+          tps,
+          al_cons(al_list(al_list(nm, al_head(r)), wrapped), bacc),
+          true
+        );
+      }
+    } else {
+      return xa_ref_rw_some_bnds(al_tail(bnds), who, rtab, tnames, tps, al_cons(b, bacc), chg);
+    }
+  }
+}
+
+/// Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim.
+[[nodiscard]] AlVal xa_ref_rw_some_form(auto node, auto hn, auto rtab, auto tnames, auto tps) {
+  if (al_is_null(xa_proper_list_p(node)) ||
+    (xa_list_len(node) < int64_t{3}) ||
+    al_is_null(al_is_pair(al_nth(int64_t{1}, node))) ||
+    al_is_null(xa_proper_list_p(al_nth(int64_t{1}, node))) ||
+    al_is_null(al_is_pair(al_head(al_nth(int64_t{1}, node))))) {
+    return node;
+  } else {
+    const auto r = xa_ref_rw_some_bnds(al_nth(int64_t{1}, node), hn, rtab, tnames, tps, nullptr, nullptr);
+    if (al_is_null(al_tail(r))) {
+      return node;
+    } else {
+      return al_cons(al_head(node), al_cons(al_head(r), al_tail(al_tail(node))));
+    }
+  }
+}
+
+/// Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`if-some`/`when-some`/`bind`/`mv-let`,
+/// after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
 /// parameters in scope, which a binder's type names as the parameter, never as a refined alias.
 [[nodiscard]] AlVal xa_ref_lam_fix(auto node, auto rtab, auto tnames, auto tps) {
   if (al_truthy(xa_ref_lam_form_p(node))) {
@@ -3767,6 +3902,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto hn = xa_ref_low(al_head(node));
     if (al_truthy(xa_str_in(hn, "let", "let*", "par-let"))) {
       return xa_ref_rw_let_form(node, hn, rtab, tnames, tps);
+    } else if (al_truthy(xa_str_in(hn, "if-some", "when-some"))) {
+      return xa_ref_rw_some_form(node, hn, rtab, tnames, tps);
     } else if (al_truthy(xa_str_in(hn, "bind", "mv-let"))) {
       return xa_ref_rw_bind_form(node, hn, rtab, tnames, tps);
     } else {
@@ -4234,7 +4371,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
-/// 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 0 other.
+/// 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
 [[nodiscard]] AlVal xa_ref_lam_head_kind(auto c) {
   if (al_is_null(c) || (!al_is_sym(c))) {
     return int64_t{0};
@@ -4246,6 +4383,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return int64_t{3};
   } else if (al_eq(c, al_sym("bind")) || al_eq(c, al_sym("mv-let"))) {
     return int64_t{4};
+  } else if (al_eq(c, al_sym("if-some")) || al_eq(c, al_sym("when-some"))) {
+    return int64_t{5};
   } else {
     const auto s = al_str(c);
     const auto n = al_len(s);
@@ -4259,6 +4398,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return int64_t{3};
       } else if (al_truthy(xa_str_in(hs, "bind", "mv-let"))) {
         return int64_t{4};
+      } else if (al_truthy(xa_str_in(hs, "if-some", "when-some"))) {
+        return int64_t{5};
       } else {
         return int64_t{0};
       }
@@ -4349,6 +4490,23 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_is_pair(al_tail(al_tail(al_tail(x)))),
           [&]() -> AlVal {
             return xa_ref_binders_refined_p(al_nth(int64_t{1}, x));
+          }
+        );
+      }
+    );
+  } else if (hk == int64_t{5}) {
+    return al_and(
+      al_is_pair(al_tail(al_tail(x))),
+      [&]() -> AlVal {
+        return al_and(
+          al_is_pair(al_nth(int64_t{1}, x)),
+          [&]() -> AlVal {
+            return al_and(
+              al_is_pair(al_head(al_nth(int64_t{1}, x))),
+              [&]() -> AlVal {
+                return xa_ref_bnds_refined_p(al_nth(int64_t{1}, x));
+              }
+            );
           }
         );
       }

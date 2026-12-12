@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 173 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 175 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mod_alpha_p/1, xa_mod_rest_p/1, xa_mod_valid_seg_loop/3, xa_mod_valid_seg_p/1, xa_mod_valid_name_loop/5, xa_mod_valid_name_p/1, xa_mod_last_slash/3, xa_mod_has_forms_p/1, xa_mod_check_no_slash_sym/2, xa_mod_trait_decl_name/2, xa_mod_trait_def_entry_p/1, xa_mod_trait_method_names/3, xa_mod_add_trait_defs/2, xa_mod_trait_exp_map/3, xa_mod_add_trait_exports/3, xa_mod_add_struct_defs/3, xa_mod_add_data_var_defs/3, xa_mod_add_data_vars/5, xa_mod_add_exports_loop/3, xa_mod_prescan_types/2, xa_mod_chk_type_name/2, xa_mod_sym_list_len/2, xa_mod_try_type_hdr/1, xa_mod_prescan_types_safe/2, xa_mod_prescan_exp_syms/2, xa_mod_prescan_mod_exports/2, xa_mod_filter_exp_types/4, xa_mod_prescan_mod_exptyps/2, xa_mod_scan_imp_opts/4, xa_mod_put_imp_tdecls/5, xa_mod_scan_imp_decls/3, xa_mod_scan_body/8, xa_mod_verify_exports/4, xa_mod_macro_names/2, xa_mod_collect_loop/7, xa_mod_parse_only_list/4, xa_mod_parse_imp_opts/6, xa_mod_bind_unqual_keys/7, xa_mod_avl_union/2, xa_mod_parse_deferred_imp_opts/4, xa_mod_process_import/7, xa_mod_is_exported_type_p/3, xa_mod_exported_type_arity/3, xa_mod_is_nullary_adt_p/2, xa_mod_is_adt_ctor_p/3, xa_mod_rw_sym/4, xa_mod_rw_type_list/4, xa_mod_rw_type_eval/4, xa_mod_rw_dyn_spec/3, xa_mod_rw_type_cont/4, xa_mod_rw_type/3, xa_mod_rw_type_lex/4, xa_mod_ctr_type_p/2, xa_mod_ctr_spec_p/3, xa_mod_spec_leaf_p/4, xa_mod_rw_rec_items/5, xa_mod_rspec_shape_p/1, xa_mod_rw_rtype/4, xa_mod_rspec_kind/3, xa_mod_merge_arities/3, xa_mod_field_lex/1, xa_mod_rw_field_tail/2, xa_mtp_rtype/5, xa_mtp_hole_items/6, xa_mtp_rec_items/6, xa_mod_wrap_type_p/1, xa_mod_rw_wrap_types/5, xa_mtp_wrap_types/6, xa_mtp_no_hole_tail_p/1, xa_mod_pat_eval/5, xa_mod_pat_rich/4, xa_mod_pat_rich_slots/5, xa_mod_rw_bform/5, xa_list_head_n/2, xa_list_head_n_acc/3, xa_mod_rw_some_spec/3, xa_mod_rw_some_ents/4, xa_mod_pat_list/4, xa_mod_pat_cont/4, xa_mod_rw_bnd_pair/4, xa_mod_rw_expr_list/4, xa_mod_lex_add_bnds/2, xa_mod_bnds_pair_list_p/1, xa_mod_proper_list_p/1, xa_mod_all_proper_pairs_p/1, xa_mfl_consume_p/1, xa_mfl_derive_p/1, xa_mfl_lookup_p/1, xa_mfl_memq/2, xa_mfl_name_in_p/2, xa_mfl_names_in_p/2, xa_mfl_quote_form_p/1, xa_mfl_definer_quote_p/1, xa_mfl_sub/4, xa_mfl_list/4, xa_mfl_call_form_p/1, xa_mfl_any_quote_p/1, xa_mfl_lookup_args_in/5, xa_mfl_lookup_args/4, xa_mfl_list_args/3, xa_mfl_qq_loop/4, xa_mfl_clauses/4, xa_mfl_body_clauses/4, xa_mfl_let_bnds/3, xa_mfl_call/7, xa_mfl_expr/4, xa_mfl_body_loop/3, xa_mfl_specs/2, xa_mfl_has_macro_p/1, xa_mfl_pass/3, xa_mfl_grow/2, xa_mfl_nodes/2, xa_mfl_fix/2, xa_mfl_module/1, xa_mtp_hole_p/1, xa_mtp_hole/3, xa_mtp_opaque/3, xa_mtp_sym/3, xa_mtp_bind/2, xa_mtp_rev_onto/2, xa_mtp_sub/5, xa_mtp_list_loop/6, xa_mtp_list/5, xa_mtp_params_ok/1, xa_mtp_type_sym/3, xa_mtp_type_eval/5, xa_mtp_type_cont/5, xa_mtp_type/4, xa_mtp_params_scope/2, xa_mtp_params_loop/6, xa_mtp_params/5, xa_mtp_lambda/5, xa_mtp_def_hdr_ok/1, xa_mtp_syms_p/1, xa_mtp_mentions_result_p/1, xa_mtp_ret_refined_p/3, xa_mtp_type_call_p/3, xa_mtp_ret/5, xa_mtp_contracts_body/6, xa_mtp_def/5, xa_mtp_tparam_names/2, xa_mtp_bnds_ok/1, xa_mtp_bnds_loop/8, xa_mtp_let/5, xa_mtp_bind_form/5, xa_mtp_cond_cls/6, xa_mtp_case_cls/6, xa_mtp_pat_has_hole/1, xa_mtp_pat_syms/2, xa_mtp_match_cls/7, xa_mtp_call_head/3, xa_mtp_expr_tp/5, xa_mtp_expr/4, xa_mtp_def_names/2, xa_mod_tpl_root/3, xa_mod_rw_qq_vec/5, xa_mod_rw_qq_eval/5, xa_mod_rw_qq_cont/4, xa_mod_rw_csym/4, xa_mod_rw_expr_eval/4, xa_mod_rw_expr_cond/4, xa_mod_rw_expr_casecls/4, xa_mod_rw_expr_matchcls/5, xa_mod_rw_expr_cont/4, xa_mod_rw_expr/3, xa_mod_rw_exprs/3, xa_mod_rw_exprs_loop/4, xa_mod_param_lex_loop/2, xa_mod_rw_params_loop/4, xa_mod_rw_param_spec/3, xa_mod_rw_params/3, xa_mod_rw_contracts_body/4, xa_mod_rw_exprs_rev/4]).
+-export([xa_mod_alpha_p/1, xa_mod_rest_p/1, xa_mod_valid_seg_loop/3, xa_mod_valid_seg_p/1, xa_mod_valid_name_loop/5, xa_mod_valid_name_p/1, xa_mod_last_slash/3, xa_mod_has_forms_p/1, xa_mod_check_no_slash_sym/2, xa_mod_trait_decl_name/2, xa_mod_trait_def_entry_p/1, xa_mod_trait_method_names/3, xa_mod_add_trait_defs/2, xa_mod_trait_exp_map/3, xa_mod_add_trait_exports/3, xa_mod_add_struct_defs/3, xa_mod_add_data_var_defs/3, xa_mod_add_data_vars/5, xa_mod_add_exports_loop/3, xa_mod_prescan_types/2, xa_mod_chk_type_name/2, xa_mod_sym_list_len/2, xa_mod_try_type_hdr/1, xa_mod_prescan_types_safe/2, xa_mod_prescan_exp_syms/2, xa_mod_prescan_mod_exports/2, xa_mod_filter_exp_types/4, xa_mod_prescan_mod_exptyps/2, xa_mod_scan_imp_opts/4, xa_mod_put_imp_tdecls/5, xa_mod_scan_imp_decls/3, xa_mod_scan_body/8, xa_mod_verify_exports/4, xa_mod_macro_names/2, xa_mod_collect_loop/7, xa_mod_parse_only_list/4, xa_mod_parse_imp_opts/6, xa_mod_bind_unqual_keys/7, xa_mod_avl_union/2, xa_mod_parse_deferred_imp_opts/4, xa_mod_process_import/7, xa_mod_is_exported_type_p/3, xa_mod_exported_type_arity/3, xa_mod_is_nullary_adt_p/2, xa_mod_is_adt_ctor_p/3, xa_mod_rw_sym/4, xa_mod_rw_type_list/4, xa_mod_rw_type_eval/4, xa_mod_rw_dyn_spec/3, xa_mod_rw_type_cont/4, xa_mod_rw_type/3, xa_mod_rw_type_lex/4, xa_mod_ctr_type_p/2, xa_mod_ctr_spec_p/3, xa_mod_spec_leaf_p/4, xa_mod_rw_rec_items/5, xa_mod_rspec_shape_p/1, xa_mod_rw_rtype/4, xa_mod_rspec_kind/3, xa_mod_merge_arities/3, xa_mod_field_lex/1, xa_mod_rw_field_tail/2, xa_mtp_rtype/5, xa_mtp_hole_items/6, xa_mtp_rec_items/6, xa_mod_wrap_type_p/1, xa_mod_rw_wrap_types/5, xa_mtp_wrap_types/6, xa_mtp_no_hole_tail_p/1, xa_mod_pat_eval/5, xa_mod_pat_rich/4, xa_mod_pat_rich_slots/5, xa_mod_rw_bform/5, xa_list_head_n/2, xa_list_head_n_acc/3, xa_mod_rw_some_spec/3, xa_mod_rw_some_ents/4, xa_mod_pat_list/4, xa_mod_pat_cont/4, xa_mod_rw_bnd_pair/4, xa_mod_rw_expr_list/4, xa_mod_lex_add_bnds/2, xa_mod_bnds_pair_list_p/1, xa_mod_proper_list_p/1, xa_mod_all_proper_pairs_p/1, xa_mfl_consume_p/1, xa_mfl_derive_p/1, xa_mfl_lookup_p/1, xa_mfl_memq/2, xa_mfl_name_in_p/2, xa_mfl_names_in_p/2, xa_mfl_quote_form_p/1, xa_mfl_definer_quote_p/1, xa_mfl_sub/4, xa_mfl_list/4, xa_mfl_call_form_p/1, xa_mfl_any_quote_p/1, xa_mfl_lookup_args_in/5, xa_mfl_lookup_args/4, xa_mfl_list_args/3, xa_mfl_qq_loop/4, xa_mfl_clauses/4, xa_mfl_body_clauses/4, xa_mfl_let_bnds/3, xa_mfl_call/7, xa_mfl_expr/4, xa_mfl_body_loop/3, xa_mfl_specs/2, xa_mfl_has_macro_p/1, xa_mfl_pass/3, xa_mfl_grow/2, xa_mfl_nodes/2, xa_mfl_fix/2, xa_mfl_module/1, xa_mtp_hole_p/1, xa_mtp_hole/3, xa_mtp_opaque/3, xa_mtp_sym/3, xa_mtp_bind/2, xa_mtp_rev_onto/2, xa_mtp_sub/5, xa_mtp_list_loop/6, xa_mtp_list/5, xa_mtp_params_ok/1, xa_mtp_type_sym/3, xa_mtp_type_eval/5, xa_mtp_type_cont/5, xa_mtp_type/4, xa_mtp_params_scope/2, xa_mtp_params_loop/6, xa_mtp_params/5, xa_mtp_lambda/5, xa_mtp_def_hdr_ok/1, xa_mtp_syms_p/1, xa_mtp_mentions_result_p/1, xa_mtp_ret_refined_p/3, xa_mtp_type_call_p/3, xa_mtp_ret/5, xa_mtp_contracts_body/6, xa_mtp_def/5, xa_mtp_tparam_names/2, xa_mtp_bnds_ok/1, xa_mtp_bnds_loop/8, xa_mtp_let/5, xa_mtp_bind_form/5, xa_mtp_cond_cls/6, xa_mtp_case_cls/6, xa_mtp_pat_has_hole/1, xa_mtp_pat_syms/2, xa_mtp_match_cls/7, xa_mtp_call_head/3, xa_mtp_some_form/6, xa_mtp_ifmatch_form/6, xa_mtp_expr_tp/5, xa_mtp_expr/4, xa_mtp_def_names/2, xa_mod_tpl_root/3, xa_mod_rw_qq_vec/5, xa_mod_rw_qq_eval/5, xa_mod_rw_qq_cont/4, xa_mod_rw_csym/4, xa_mod_rw_expr_eval/4, xa_mod_rw_expr_cond/4, xa_mod_rw_expr_casecls/4, xa_mod_rw_expr_matchcls/5, xa_mod_rw_expr_cont/4, xa_mod_rw_expr/3, xa_mod_rw_exprs/3, xa_mod_rw_exprs_loop/4, xa_mod_param_lex_loop/2, xa_mod_rw_params_loop/4, xa_mod_rw_param_spec/3, xa_mod_rw_params/3, xa_mod_rw_contracts_body/4, xa_mod_rw_exprs_rev/4]).
 
 %% Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
 xa_mod_alpha_p(C) ->
@@ -1803,10 +1803,7 @@ xa_mod_rw_some_ents(Bs, Lex, Env, Acc) ->
                 true -> al_car(Lhs);
                 false -> Lhs
             end,
-            Nlhs = case ((is_list(Lhs) andalso Lhs =/= []) andalso al_pairp(al_cdr(Lhs))) of
-                true -> [al_car(Lhs), xa_mod_rw_type(al_nth(1, Lhs), xa_nth_safe(11, Env), Env)];
-                false -> Lhs
-            end,
+            Nlhs = xa_mod_rw_bnd_pair(B, Lex, nil, Env),
             Nb = case (is_list(B) andalso B =/= []) of
                 true -> al_cons(Nlhs, xa_mod_rw_exprs(al_cdr(B), Lex, Env));
                 false -> B
@@ -3278,6 +3275,59 @@ xa_mtp_call_head(S, Sc, Env) ->
         false -> R
     end.
 
+%% Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
+xa_mtp_some_form(F, IsIf, Sc, Mlex, Env, Tpset) ->
+    case al_null(al_pairp(al_cdr(F))) of
+        true -> xa_mtp_opaque(F, Mlex, Env);
+        false ->
+            Spec = al_nth(1, F),
+            Rest = al_cdr(al_cdr(F)),
+            case al_truthy(xa_mtp_hole_p(Spec)) of
+                true -> [al_car(F) | al_cons(xa_mtp_hole(Spec, Mlex, Env), xa_mtp_list(Rest, Sc, Mlex, Env, Tpset))];
+                false -> case ((is_list(Spec) andalso Spec =/= []) andalso
+                    (is_atom(al_car(Spec)) orelse al_truthy(xa_mtp_hole_p(al_car(Spec)))) andalso
+                    al_truthy(xa_proper_list_p(Spec)) andalso
+                    (xa_list_len(Spec) =:= 2)) of
+                    true -> Br = xa_mtp_bnds_loop([Spec], Sc, true, Sc, Mlex, Env, Tpset, nil),
+                    Nspec = al_car(al_car(Br)),
+                    Bsc = al_cdr(Br),
+                    case (al_truthy(IsIf) andalso (is_list(Rest) andalso Rest =/= [])) of
+                        true -> [al_car(F) | [Nspec | al_cons(xa_mtp_sub(al_car(Rest), Bsc, Mlex, Env, Tpset), xa_mtp_list(al_cdr(Rest), Sc, Mlex, Env, Tpset))]];
+                        false -> [al_car(F) | al_cons(Nspec, xa_mtp_list(Rest, Bsc, Mlex, Env, Tpset))]
+                    end;
+                    false -> case ((is_list(Spec) andalso Spec =/= []) andalso al_truthy(xa_mtp_bnds_ok(Spec))) of
+                        true -> Br_1 = xa_mtp_bnds_loop(Spec, Sc, true, Sc, Mlex, Env, Tpset, nil),
+                        Bsc_1 = al_cdr(Br_1),
+                        case (al_truthy(IsIf) andalso (is_list(Rest) andalso Rest =/= [])) of
+                            true -> [al_car(F) | [al_car(Br_1) | al_cons(xa_mtp_sub(al_car(Rest), Bsc_1, Mlex, Env, Tpset), xa_mtp_list(al_cdr(Rest), Sc, Mlex, Env, Tpset))]];
+                            false -> [al_car(F) | al_cons(al_car(Br_1), xa_mtp_list(Rest, Bsc_1, Mlex, Env, Tpset))]
+                        end;
+                        false -> xa_mtp_opaque(F, Mlex, Env)
+                    end
+                end
+            end
+    end.
+
+%% Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`).
+xa_mtp_ifmatch_form(F, IsIf, Sc, Mlex, Env, Tpset) ->
+    case (al_null(al_pairp(al_cdr(F))) orelse al_null(al_pairp(al_cdr(al_cdr(F))))) of
+        true -> xa_mtp_opaque(F, Mlex, Env);
+        false ->
+            Pat = al_nth(1, F),
+            Nscrut = xa_mtp_sub(al_nth(2, F), Sc, Mlex, Env, Tpset),
+            Rest = al_cdr(al_cdr(al_cdr(F))),
+            Pr = case al_truthy(xa_mtp_pat_has_hole([Pat])) of
+                true -> al_cons(xa_mtp_opaque(Pat, Mlex, Env), xa_mtp_pat_syms([Pat], Sc));
+                false -> xa_mod_pat_eval(Pat, nil, Env, Sc, nil)
+            end,
+            Npat = al_car(Pr),
+            Psc = al_cdr(Pr),
+            case (al_truthy(IsIf) andalso (is_list(Rest) andalso Rest =/= [])) of
+                true -> [al_car(F) | [Npat | [Nscrut | al_cons(xa_mtp_sub(al_car(Rest), Psc, Mlex, Env, Tpset), xa_mtp_list(al_cdr(Rest), Sc, Mlex, Env, Tpset))]]];
+                false -> [al_car(F) | [Npat | al_cons(Nscrut, xa_mtp_list(Rest, Psc, Mlex, Env, Tpset))]]
+            end
+    end.
+
 %% Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
 %% type annotations and leaving binders, quotes, and decls intact.
 xa_mtp_expr_tp(F, Sc, Mlex, Env, Tpset) ->
@@ -3312,39 +3362,45 @@ xa_mtp_expr_tp(F, Sc, Mlex, Env, Tpset) ->
                                 true -> xa_mtp_lambda(F, Sc, Mlex, Env, Tpset);
                                 false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
                                     true -> xa_mtp_bind_form(F, Sc, Mlex, Env, Tpset);
-                                    false -> case ((Hn =:= "def") orelse
-                                        (Hn =:= "defun") orelse
-                                        (Hn =:= "def-") orelse
-                                        (Hn =:= "defun-local") orelse
-                                        (Hn =:= "defmacro")) of
-                                        true -> xa_mtp_def(F, Sc, Mlex, Env, Tpset);
-                                        false -> case (Hn =:= "cond") of
-                                            true -> al_cons(al_car(F), xa_mtp_cond_cls(al_cdr(F), Sc, Mlex, Env, Tpset, nil));
-                                            false -> case (Hn =:= "case") of
-                                                true -> case al_pairp(al_cdr(F)) of
-                                                    true -> [al_car(F) | al_cons(xa_mtp_sub(al_nth(1, F), Sc, Mlex, Env, Tpset), xa_mtp_case_cls(al_cdr(al_cdr(F)), Sc, Mlex, Env, Tpset, nil))];
-                                                    false -> F
-                                                end;
-                                                false -> case (Hn =:= "match") of
-                                                    true -> case al_pairp(al_cdr(F)) of
-                                                        true -> [al_car(F) | al_cons(xa_mtp_sub(al_nth(1, F), Sc, Mlex, Env, Tpset), xa_mtp_match_cls(al_cdr(al_cdr(F)), nil, Sc, Mlex, Env, Tpset, nil))];
-                                                        false -> F
-                                                    end;
-                                                    false -> case (Hn =:= "recv-match") of
-                                                        true -> al_cons(al_car(F), xa_mtp_match_cls(al_cdr(F), true, Sc, Mlex, Env, Tpset, nil));
-                                                        false -> case ((Hn =:= "if") orelse
-                                                            (Hn =:= "and") orelse
-                                                            (Hn =:= "or") orelse
-                                                            (Hn =:= "progn") orelse
-                                                            (Hn =:= "__xa_while") orelse
-                                                            (Hn =:= "catch-return") orelse
-                                                            (Hn =:= "return-val") orelse
-                                                            (Hn =:= "values") orelse
-                                                            (Hn =:= "with-arena") orelse
-                                                            (Hn =:= "future") orelse
-                                                            (Hn =:= "->>")) of
-                                                            true -> al_cons(al_car(F), xa_mtp_list(al_cdr(F), Sc, Mlex, Env, Tpset));
-                                                            false -> al_cons(xa_mtp_call_head(al_car(F), Sc, Env), xa_mtp_list(al_cdr(F), Sc, Mlex, Env, Tpset))
+                                    false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
+                                        true -> xa_mtp_some_form(F, (Hn =:= "if-some"), Sc, Mlex, Env, Tpset);
+                                        false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
+                                            true -> xa_mtp_ifmatch_form(F, (Hn =:= "if-match"), Sc, Mlex, Env, Tpset);
+                                            false -> case ((Hn =:= "def") orelse
+                                                (Hn =:= "defun") orelse
+                                                (Hn =:= "def-") orelse
+                                                (Hn =:= "defun-local") orelse
+                                                (Hn =:= "defmacro")) of
+                                                true -> xa_mtp_def(F, Sc, Mlex, Env, Tpset);
+                                                false -> case (Hn =:= "cond") of
+                                                    true -> al_cons(al_car(F), xa_mtp_cond_cls(al_cdr(F), Sc, Mlex, Env, Tpset, nil));
+                                                    false -> case (Hn =:= "case") of
+                                                        true -> case al_pairp(al_cdr(F)) of
+                                                            true -> [al_car(F) | al_cons(xa_mtp_sub(al_nth(1, F), Sc, Mlex, Env, Tpset), xa_mtp_case_cls(al_cdr(al_cdr(F)), Sc, Mlex, Env, Tpset, nil))];
+                                                            false -> F
+                                                        end;
+                                                        false -> case (Hn =:= "match") of
+                                                            true -> case al_pairp(al_cdr(F)) of
+                                                                true -> [al_car(F) | al_cons(xa_mtp_sub(al_nth(1, F), Sc, Mlex, Env, Tpset), xa_mtp_match_cls(al_cdr(al_cdr(F)), nil, Sc, Mlex, Env, Tpset, nil))];
+                                                                false -> F
+                                                            end;
+                                                            false -> case (Hn =:= "recv-match") of
+                                                                true -> al_cons(al_car(F), xa_mtp_match_cls(al_cdr(F), true, Sc, Mlex, Env, Tpset, nil));
+                                                                false -> case ((Hn =:= "if") orelse
+                                                                    (Hn =:= "and") orelse
+                                                                    (Hn =:= "or") orelse
+                                                                    (Hn =:= "progn") orelse
+                                                                    (Hn =:= "__xa_while") orelse
+                                                                    (Hn =:= "catch-return") orelse
+                                                                    (Hn =:= "return-val") orelse
+                                                                    (Hn =:= "values") orelse
+                                                                    (Hn =:= "with-arena") orelse
+                                                                    (Hn =:= "future") orelse
+                                                                    (Hn =:= "->>")) of
+                                                                    true -> al_cons(al_car(F), xa_mtp_list(al_cdr(F), Sc, Mlex, Env, Tpset));
+                                                                    false -> al_cons(xa_mtp_call_head(al_car(F), Sc, Env), xa_mtp_list(al_cdr(F), Sc, Mlex, Env, Tpset))
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end

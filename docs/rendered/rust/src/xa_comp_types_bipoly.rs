@@ -2894,6 +2894,13 @@ pub fn xa_gtyp_bind_mvlet_slots(vars: Val, ts: Val, env: Val, state: Val, dyn_: 
             if (declt.is_none() || (st == "__err__")) {
                 xa_gtyp_bind_mvlet_slots(tail(vars), rts, xa_gtyp_env_put(nm, declt, env), state, dyn_)
             } else {
+                let dst = xa_gtyp_deref(st, head(dyn_));
+                let _sa = if (al_truthy(&(state[10])) && dst.is_none() && xa_gtyp_ea_p(declt).is_none()) {
+                    panic!("{}", concat("Type error in ", concat(state[0], concat(": bind variable ", concat(nm, concat(" expected ", concat(xa_gtyp_fmt_eval(declt, head(dyn_), None), ", got any")))))))
+                } else {
+                    true
+                };
+                let _pe = xa_gtyp_strict_pid_chk_erasure(concat("bind ", nm), vec![st], vec![declt], state, dyn_);
                 let _bc = xa_gtrec_chk_binder_cast(st, declt, head(dyn_), "bind binder");
                 let _nt = xa_nt_gchk_refined(st, declt, state, dyn_);
                 let ur = xa_gtyp_unify_one(st, declt, dyn_);
@@ -2916,7 +2923,8 @@ pub fn xa_gtyp_bind_mvlet_slots(vars: Val, ts: Val, env: Val, state: Val, dyn_: 
 
 /// Binds `mv-let`/`bind` variables when the producer type `prod` is unknown (`any`/`"__err__"`/`"uv"`), validating
 /// any explicit annotations and binding unannotated variables to `nil`. Effects are erased at runtime, so a binder
-/// annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type.
+/// annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type; under
+/// `--strict-types`, no typed binder accepts an `any` producer.
 pub fn xa_gtyp_bind_mvlet_any(vars: Val, prod: Val, env: Val, state: Val, dyn_: Val) -> Val {
     if vars.is_none() {
         cons(env, dyn_)
@@ -2934,14 +2942,24 @@ pub fn xa_gtyp_bind_mvlet_any(vars: Val, prod: Val, env: Val, state: Val, dyn_: 
                 xa_gtrec_chk_binder_cast(None, declt, head(dyn_), "bind binder")
             };
             let _nt = (if (prod == "__err__") { true } else { xa_nt_gchk_refined(None, declt, state, dyn_) });
-            let _c = if ((!(prod == "__err__")) && al_truthy(&(xa_gtyp_eff_cast_bad_p(declt, head(dyn_))))) {
+            let _c = if ((!(prod == "__err__")) &&
+                    (al_truthy(&(xa_gtyp_eff_cast_bad_p(declt, head(dyn_)))) ||
+                        (al_truthy(&(state[10])) && (!declt.is_none()) && xa_gtyp_ea_p(declt).is_none()))) {
                 panic!("{}", concat("Type error in ", concat(state[0], concat(": bind/mv-let binder ", concat(nm, concat(" expected ", concat(xa_gtyp_fmt_eval(declt, head(dyn_), None), ", got any")))))))
             } else {
                 true
             };
             xa_gtyp_bind_mvlet_any(tail(vars), prod, xa_gtyp_env_put(nm, declt, env), state, dyn_)
         } else {
-            xa_gtyp_bind_mvlet_any(tail(vars), prod, xa_gtyp_env_put(nm, None, env), state, dyn_)
+            xa_gtyp_bind_mvlet_any(tail(vars), prod, xa_gtyp_env_put(
+                nm,
+                if (al_truthy(&(state[10])) && prod.is_none() && xa_gtyp_curfn_untyped_p(state).is_none()) {
+                    "__unk__"
+                } else {
+                    None
+                },
+                env
+            ), state, dyn_)
         }
     }
 }
