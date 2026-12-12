@@ -2350,3 +2350,15 @@
                   (xa-be-x64-ir-has-exact-op-p out-def (list 3 5 -96 1))
                   (xa-be-x64-ir-has-exact-op-p out-def (list 2 1 5 -96)))))
     (if ok t (error "x64 noop-tmpsave selftest failed"))))
+
+;; Verify `xa-be-x64-avx-exit-live` steps to the exact first backedge in a multi-backedge block and fails closed on mismatch.
+(def xa-be-x64-avx-exit-live-selftest ()
+  (let* ((rev '((21) (5 "g" 9) (12 7 1) (4 6 0) (23 0 6) (5 "l" 9) (10 3 8000) (11 3 8)))
+         (l2b (put (map) 9 0))
+         (lim (i64-vec-make 1 1))
+         (el (xa-be-x64-avx-exit-live rev 5 1 '(5 "l" 9) l2b lim 1))
+         (mis (xa-be-x64-avx-exit-live rev 1 1 '(5 "l" 9) l2b lim 1))
+         (neg (xa-be-x64-avx-exit-live rev -1 1 '(5 "l" 9) l2b lim 1)))
+    (if (and (not (fx= (fxand el 64) 0)) (not (fx= (fxand el 128) 0)) (fx= mis -1) (fx= neg -1))
+      t
+      (error "x64 avx-exit-live selftest failed"))))
