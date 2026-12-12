@@ -2707,7 +2707,7 @@
     (cond
       ((and isopt (pairp in) (equal (car in) "?")) (xa-gtyp-f64p-kind in subst))
       ((xa-mty-nt-member-p in (xa-sb-get-val " ?st0" subst)) 'keep)
-      ((or (null in) (equal in 0) (xa-str-in in "f64" "float" "any" "__err__" "num")) 'f64)
+      ((or (null in) (equal in 0) (xa-str-in in "f64" "float" "any" "__err__" "__unk__" "num")) 'f64)
       ((and (pairp in) (equal (car in) "uv")) (if isopt 'f64 'keep))
       ((pairp in) (if (xa-str-in (car in) "g" "fn" "h" "values") 'dead 'keep))
       (t 'dead))))
