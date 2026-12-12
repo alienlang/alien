@@ -1388,11 +1388,19 @@
     (add-ri 14 32) (add-ri 3 4)
     (label lbl-ok)))
 
-;; Branchless-cmov + branchless-bsr MSB-aligned VP8 Boolean bit decode (prob in rax(0)):
-;; Zero branch mispredicts AND zero norm256 L1 memory load (`bsr rcx, r13; xor rcx, 7` = exact norm for 1..255)!
-(def- xa-r5v-bit-j0 (acc lbl-zero _lbl-pfx)
-  (xa-asm (xa-r5v-bool-val acc "")
-    (cmp-ri 2 0) (jcc "e" lbl-zero)))
+;; Direct single-branch MSB-aligned VP8 Boolean bit decode (11 instrs/path vs 24 instrs cmov+branch!):
+;; r13 = range (128..255), prob in rax(0): branches ONCE on (r12 >= bigsplit) -> ZERO wasted cmov/cmp!
+(def- xa-r5v-bit-j0 (acc lbl-zero lbl-one)
+  (xa-asm acc
+    (mov-rr 6 13) (sub-ri 6 1) (imul-rr 6 0) (shr-ri 6 8) (add-ri 6 1)
+    (mov-rr 2 6) (shl-ri 2 56)
+    (cmp-rr 12 2) (jcc "ae" lbl-one)
+    (mov-rr 13 6)
+    (bsr-rr 1 13) (xor-ri 1 7) (shl-rcl 13) (shl-rcl 12) (sub-rr 14 1)
+    (jmp lbl-zero)
+    (label lbl-one)
+    (sub-rr 13 6) (sub-rr 12 2)
+    (bsr-rr 1 13) (xor-ri 1 7) (shl-rcl 13) (shl-rcl 12) (sub-rr 14 1)))
 
 ;; Branchless cmov + branchless bsr MSB-aligned VP8 Boolean bit decode returning bit (0 or 1) in rdx(2); prob in rax(0).
 (def- xa-r5v-bool-val (acc _pfx)
@@ -1870,6 +1878,10 @@
 ;; All string labels end in a letter [a-z] for template-generator safety!
 ;; ---------------------------------------------------------------------------
 
+;; Direct single-branch range (128..255) bit decode for Lr5v_vp8_row_res (`p[0]`, `p[1]`, `p[2]`) — 11 instrs/path!
+(def- xa-r5v-bit-rm1-j0 (acc lbl-zero lbl-one)
+  (xa-r5v-bit-j0 acc lbl-zero lbl-one))
+
 ;; Emit inline WHT4x4 from [rsp+128..159] -> [r5 + 128 + k*32] (16 Y DCs) for Lr5v_vp8_row_res.
 (def- xa-r5v-row-wht-onto (acc)
   (let* ((a0 (xa-asm acc
@@ -1913,10 +1925,6 @@
   (let* ((a0 (xa-asm acc
                (label "Lr5v_vp8_row_res")
                (push 5) (push 3) (push 12) (push 13) (push 14) (push 15) (sub-ri 4 320)
-               ;; Frame: [0]=s_base, [8..39]=mb_snap(src,val,rng,bits), [48]=s_end_m4, [56]=bidx,
-               ;; [64]=tbase, [72]=first, [80]=dst_ptr, [88]=dq_dc, [96]=dq_ac, [104]=ctx, [112..127]=cat,
-               ;; [128..159]=Y2, [160..223]=WHT, [224]=nt_snap, [232]=nl_snap,
-               ;; [240]=row_res, [248]=mb_w, [256]=mb_x, [264]=mb_base, [272]=cur_meta, [280]=cur_dq, [288]=nt, [296]=nl, [304]=is_i4.
                (mov-mr 4 240 6) (mov-mr 4 0 2) (mov-rr 15 1)
                (mov-rr 0 11) (add-rr 0 2) (sub-ri 0 4) (mov-mr 4 48 0)
                (mov-rm 3 6 0) (add-rr 3 2) (mov-rm 12 6 8) (mov-rm 13 6 16) (mov-rm 14 6 24)
@@ -2467,6 +2475,50 @@
                (mov-ri 0 1) (ret))))
     (xa-r5v-pred4x4-onto (xa-r5v-pred-sq-onto a0))))
 
+;; Emit `Lr5j_prog_safe` (flt 15 bpp=10, invoked via flt 19 mode 5):
+;; Exact wrap-free AVX2 check of Neon's `prog-plane-safe?`: for every non-DC-only block in [rp .. rp+nblks*128),
+;; verifies `-1024 <= s16(c[k]) * s16(q[k]) <= 1023` via vpmulhw/vpmullw/vpsraw-15/vpaddw-1024/vpand-(-2048)!
+;; Entry: rsi=dp(1B+ status out: 1=safe, 2=unsafe), rdx=rp(coef u8), rcx=pp(q s16[64]), r8=nblks.
+(def xa-r5x-jpeg-prog-safe-onto (acc)
+  (let* ((chk16-clean (lambda (a rc rq)
+                        (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a
+                          1 0 1 rc 229 8 rq -1)
+                          1 0 1 rc 213 9 rq -1)
+                          1 0 1 10 113 4 9 15)
+                          1 0 1 8 239 8 10 -1)
+                          1 0 1 9 253 9 13 -1)
+                          1 0 1 9 219 9 14 -1)
+                          1 0 1 12 235 12 8 -1)
+                          1 0 1 12 235 12 9 -1)))
+         (a0 (xa-r5x-vex (xa-r5x-vex (xa-asm acc
+               (label "Lr5j_prog_safe")
+               ;; Load q[0..63] into ymm4..7, splat 1024 -> ymm13, -2048 -> ymm14, zero -> ymm15, bad -> ymm12!
+               (vmovdqu-ym 4 1 0) (vmovdqu-ym 5 1 32) (vmovdqu-ym 6 1 64) (vmovdqu-ym 7 1 96)
+               (vpxor-yyy 15 15 15) (vpxor-yyy 12 12 12)
+               (mov-ri 0 67109888))
+               1 0 0 0 110 13 0 -1) 2 0 1 0 88 13 13 -1))
+         (a1 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-asm a0 (mov-ri 0 -134154240))
+               1 0 0 0 110 14 0 -1) 2 0 1 0 88 14 14 -1)
+               (label "Lr5jps_lp")
+               (cmp-ri 8 0) (jcc "e" "Lr5jps_end")
+               (vmovdqu-ym 0 2 0) (vmovdqu-ym 1 2 32) (vmovdqu-ym 2 2 64) (vmovdqu-ym 3 2 96)))
+         ;; Skip DC-only blocks (exact match to prog-plane-safe?): if ymm1|ymm2|ymm3 == 0 && ymm0[1..15] == 0, skip!
+         (a2 (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex (xa-r5x-vex a1
+               1 0 1 1 235 8 2 -1) 1 0 1 8 235 8 3 -1)
+               1 0 1 8 117 8 15 -1) 1 0 1 0 215 0 8 -1) 1 0 1 0 117 9 15 -1)
+               (movsx-rr 32 0 0) (cmp-ri 0 -1) (jcc "ne" "Lr5jps_chk")))
+         (a3 (xa-asm (xa-r5x-vex a2 1 0 1 0 215 0 9 -1)
+               (or-ri 0 3) (movsx-rr 32 0 0) (cmp-ri 0 -1) (jcc "e" "Lr5jps_nx")
+               (label "Lr5jps_chk")))
+         (a4 (funcall chk16-clean (funcall chk16-clean (funcall chk16-clean (funcall chk16-clean a3 0 4) 1 5) 2 6) 3 7)))
+    (xa-asm (xa-r5x-vex (xa-r5x-vex (xa-asm a4
+              (label "Lr5jps_nx") (add-ri 2 128) (sub-ri 8 1) (jmp "Lr5jps_lp")
+              (label "Lr5jps_end"))
+              1 0 1 12 117 12 15 -1) 1 0 1 0 215 0 12 -1)
+      (movsx-rr 32 0 0) (mov-ri 1 1) (cmp-ri 0 -1) (jcc "e" "Lr5jps_ok") (mov-ri 1 2)
+      (label "Lr5jps_ok")
+      (mov-mr8 6 0 1) (vzeroupper) (mov-ri 0 1) (jmp 29))))
+
 ;; Single-block token decoder for Lr5v_vp8_row_res (100% branchless cmov bool update; jumps to Lr5vr_eof / Lr5vr_blk_ret).
 (def- xa-r5v-row-dec-blk-onto (acc)
   (let* ((refill (lambda (a lbl)
@@ -2488,8 +2540,7 @@
          (a2 (xa-asm a1
                (mov-rr 7 8) (add-rr 7 15) (movzx-rm8 7 7 1328) (add-rr 7 9) (add-rr 7 10)
                (movzx-rm8 0 7 0)))
-         (a3 (xa-asm (xa-r5v-bit-j0 a2 "Lr5vr_blk_ret" "Lr5vr_pza")
-               ;; Lazy 32B block zeroing on FIRST nonzero p[0]==1 (when r8 == first): preserves WHT dc iff first==1 && y2_nz==1!
+         (a3 (xa-asm (xa-r5v-bit-rm1-j0 a2 "Lr5vr_blk_ret" "Lr5vr_pza")
                (mov-rm 0 4 72) (cmp-rr 8 0) (jcc "ne" "Lr5vr_cbpa")
                (mov-rm 1 4 80) (pxor-xx 0 0)
                (cmp-ri 0 0) (jcc "e" "Lr5vr_lza")
@@ -2505,9 +2556,9 @@
                 (mov-rr 7 8) (add-rr 7 15) (movzx-rm8 7 7 1328) (add-rr 7 10)
                 (label "Lr5vr_cbpa")
                 (movzx-rm8 0 7 1)))
-         (a4 (xa-asm (xa-r5v-bit-j0 a3c "Lr5vr_cbz" "Lr5vr_pzb")
+         (a4 (xa-asm (xa-r5v-bit-rm1-j0 a3c "Lr5vr_cbz" "Lr5vr_pzb")
                (movzx-rm8 0 7 2)))
-         (a5 (xa-asm (xa-r5v-bit-j0 a4 "Lr5vr_cbone" "Lr5vr_pzc")
+         (a5 (xa-asm (xa-r5v-bit-rm1-j0 a4 "Lr5vr_cbone" "Lr5vr_pzc")
                (mov-ri 9 22) (movzx-rm8 0 7 3) (jmp "Lr5vr_cbgea")
                (label "Lr5vr_cbz") (xor-rr 9 9) (add-ri 8 1) (jmp "Lr5vr_noeob")
                (label "Lr5vr_cbone") (mov-ri 11 1) (mov-ri 9 11) (jmp "Lr5vr_cbsign")
@@ -2547,6 +2598,7 @@
                 (label "Lr5vr_ctdn") (mov-rm 6 4 120) (add-rr 11 6)
                 (label "Lr5vr_cbsign")))
          (a19 (funcall refill a18 "Lr5vr_rfd"))
+         ;; Exact sign bit (prob=128) for range (128..255): split = (r13+1)>>1 (note if r13==255, split=128 -> bsr handles shift=0!).
          (a20 (xa-asm a19
                 (mov-rr 6 13) (add-ri 6 1) (shr-ri 6 1)
                 (mov-rr 0 13) (sub-rr 0 6)
@@ -2555,7 +2607,7 @@
                 (mov-rr 7 11) (neg-r 7)
                 (cmp-rr 12 6)
                 (cmovcc "ae" 13 0) (cmovcc "ae" 12 1) (cmovcc "ae" 11 7)
-                (shl-ri 13 1) (shl-ri 12 1) (sub-ri 14 1)
+                (bsr-rr 1 13) (xor-ri 1 7) (shl-rcl 13) (shl-rcl 12) (sub-rr 14 1)
                 (mov-rm 0 4 88) (cmp-ri 8 0) (jcc "e" "Lr5vr_sgm") (mov-rm 0 4 96)
                 (label "Lr5vr_sgm")
                 (imul-rr 11 0)
@@ -2563,3 +2615,137 @@
                 (shl-ri 6 1) (mov-rm 2 4 80) (add-rr 6 2) (mov-mr16 6 0 11)
                 (add-ri 8 1) (jmp "Lr5vr_cblp"))))
     a20))
+
+;; Emit `Lr5v_vp8_p0_row` (bit16=1, bit17=0, bit18=0, bit19=1 in rt_r5_vp8_lpf_hw):
+;; Whole-row Partition 0 intra-mode bool-decoder writing [seg,skip,is_i4,uv_m,ym/bmode[0..15]] DIRECTLY into v8tab[1456..]!
+;; Eliminates vp8-parse-intra-row-step! AND pack-v8-row-meta! (-3.0 ms!). All labels end in [a-z]!
+;; Entry: r11=send, rsi=dp(v8tab), rdx=rp(s base), rcx=p0_off (inside v8tab: [0..63]=state, [64..963]=bm_probs(900), [964..981]=bm_tree(18 s8), [984..]=top_bmode[mb_w*4]).
+;; State at [v8tab+p0_off]: +0=pos, +8=val, +16=rng, +24=bits, +32=flags(b0=seg_upd,b1=skip_on,b8..15=skip_p,b16..23=sp0,b24..31=sp1,b32..39=sp2), +40=mb_w, +48=b_left(4B), +56=status.
+(def xa-r5x-vp8-p0-row-onto (acc)
+  (let* ((refill (lambda (a lbl)
+                   (xa-asm a
+                     (cmp-ri 14 21) (jcc "ge" lbl)
+                     (mov-rm 0 4 48) (cmp-rr 3 0) (jcc "a" "Lr5vp_eof")
+                     (mov-rm32 0 3 0) (bswap32 0)
+                     (mov-ri 1 24) (sub-rr 1 14) (shl-rcl 0) (or-rr 12 0)
+                     (add-ri 14 32) (add-ri 3 4)
+                     (label lbl))))
+         (a0 (xa-asm acc
+               (label "Lr5v_vp8_p0_row")
+               (push 5) (push 3) (push 12) (push 13) (push 14) (push 15) (sub-ri 4 128)
+               ;; Frame: [0]=s_base, [8]=v8tab, [16]=p0_ptr, [24]=flags, [32]=mb_w, [40]=mb_x, [48]=s_end_m4,
+               ;; [56..87]=row_snap(r3,r12,r13,r14), [88]=cur_meta, [96]=cur_top_copy(4B, never mutates top_bmode until Lr5vp_ok!), [104]=b_left(4B), [112]=bi, [120]=pbase.
+               (mov-mr 4 0 2) (mov-mr 4 8 6) (add-rr 1 6) (mov-mr 4 16 1) (mov-rr 15 1)
+               (mov-rr 0 11) (add-rr 0 2) (sub-ri 0 4) (mov-mr 4 48 0)
+               (mov-rm 3 15 0) (add-rr 3 2) (mov-rm 12 15 8) (mov-rm 13 15 16) (mov-rm 14 15 24)
+               (cmp-ri 14 0) (jcc "ge" "Lr5vp_shi") (xor-rr 12 12) (jmp "Lr5vp_shd")
+               (label "Lr5vp_shi") (mov-ri 1 56) (sub-rr 1 14) (shl-rcl 12)
+               (label "Lr5vp_shd")
+               (mov-mr 4 56 3) (mov-mr 4 64 12) (mov-mr 4 72 13) (mov-mr 4 80 14)
+               (mov-rm 0 15 32) (mov-mr 4 24 0)
+               (mov-rm 0 15 40) (mov-mr 4 32 0)
+               (xor-rr 0 0) (mov-mr 4 104 0) (mov-mr 4 40 0)
+               (label "Lr5vp_mlp")
+               (mov-rm 0 4 40) (mov-rm 1 4 32) (cmp-rr 0 1) (jcc "ae" "Lr5vp_ok")
+               (mov-rr 5 0) (shl-ri 5 2) (add-rr 5 0) (shl-ri 5 2) (mov-rm 6 4 8) (add-rr 5 6) (add-ri 5 1456) (mov-mr 4 88 5)
+               (mov-rr 6 0) (shl-ri 6 2) (add-rr 6 15) (mov-rm32 6 6 984) (mov-mr32 4 96 6)))
+         (a1 (funcall refill a0 "Lr5vp_rfa"))
+         ;; 1. Segment id (if flags & 1): 2-bit tree using sp0(b16), sp1(b24), sp2(b32)!
+         (a2 (xa-asm a1
+               (xor-rr 2 2) (mov-rm 7 4 24) (mov-rr 0 7) (and-ri 0 1) (cmp-ri 0 0) (jcc "e" "Lr5vp_segd")
+               (mov-rr 0 7) (shr-ri 0 16) (and-ri 0 255)))
+         (a3 (xa-asm (xa-r5v-bool-val a2 "")
+               (mov-rm 7 4 24) (cmp-ri 2 0) (jcc "ne" "Lr5vp_segb")
+               (mov-rr 0 7) (shr-ri 0 24) (and-ri 0 255)))
+         (a4 (xa-asm (xa-r5v-bool-val a3 "") (jmp "Lr5vp_segd")
+               (label "Lr5vp_segb") (mov-rr 0 7) (shr-ri 0 32) (and-ri 0 255)))
+         (a5 (xa-asm (xa-r5v-bool-val a4 "") (add-ri 2 2)
+               (label "Lr5vp_segd") (mov-mr8 5 0 2)
+               ;; 2. Skip flag (if flags & 2): prob = (flags >> 8) & 255!
+               (xor-rr 2 2) (mov-rm 7 4 24) (mov-rr 0 7) (and-ri 0 2) (cmp-ri 0 0) (jcc "e" "Lr5vp_skd")
+               (mov-rr 0 7) (shr-ri 0 8) (and-ri 0 255)))
+         (a6 (xa-asm (xa-r5v-bool-val a5 "")
+               (label "Lr5vp_skd") (mov-mr8 5 1 2)
+               ;; 3. Y mode: prob=145 -> bit==0 means I4x4 (is_i4=1), bit==1 means I16x16 (is_i4=0)!
+               (mov-ri 0 145)))
+         (a7 (xa-asm (xa-r5v-bool-val a6 "")
+               (cmp-ri 2 0) (jcc "e" "Lr5vp_i4")
+               ;; --- I16x16 (is_i4 = 0): 2 bits (156 -> 163/128) -> ym in {0,1,2,3} ---
+               (xor-rr 0 0) (mov-mr8 5 2 0) (mov-ri 0 156)))
+         (a8 (xa-asm (xa-r5v-bool-val a7 "")
+               (mov-rr 8 2) (mov-ri 0 163) (cmp-ri 8 0) (jcc "e" "Lr5vp_yma") (mov-ri 0 128)
+               (label "Lr5vp_yma")))
+         (a9 (xa-asm (xa-r5v-bool-val a8 "")
+               (cmp-ri 8 0) (jcc "ne" "Lr5vp_ymb")
+               (shl-ri 2 1) (jmp "Lr5vp_ymst")
+               (label "Lr5vp_ymb")
+               (mov-ri 0 3) (cmp-ri 2 1) (jcc "ne" "Lr5vp_ymc") (mov-ri 0 1)
+               (label "Lr5vp_ymc") (mov-rr 2 0)
+               (label "Lr5vp_ymst")
+               (mov-mr8 5 4 2)
+               ;; Fill local b_left[0..3] with ym (4 identical bytes); top_bmode is committed atomically at Lr5vp_ok!
+               (mov-rr 0 2) (shl-ri 0 8) (or-rr 2 0) (mov-rr 0 2) (shl-ri 0 16) (or-rr 2 0)
+               (mov-mr32 4 104 2) (jmp "Lr5vp_uv")
+               (label "Lr5vp_i4")
+               (mov-ri 0 1) (mov-mr8 5 2 0) (xor-rr 0 0) (mov-mr 4 112 0)
+               (label "Lr5vp_blp")
+               (mov-rm 8 4 112) (cmp-ri 8 16) (jcc "ae" "Lr5vp_uv")
+               (mov-rr 0 8) (and-ri 0 3) (mov-rr 6 4) (add-rr 6 0) (movzx-rm8 7 6 96)
+               (cmp-ri 0 0) (jcc "ne" "Lr5vp_lmok")
+               (mov-rr 1 8) (shr-ri 1 2) (add-rr 1 4) (movzx-rm8 9 1 104)
+               (label "Lr5vp_lmok")
+               (mov-rr 0 7) (shl-ri 0 2) (add-rr 0 7) (shl-ri 0 1) (add-rr 0 9)
+               (mov-rr 1 0) (shl-ri 1 3) (add-rr 0 1) (mov-mr 4 120 0)
+               (xor-rr 10 10)
+               ;; Tree walk for one 4x4 subblock (node in r10, pbase in [rsp+120]):
+               (label "Lr5vp_tlp")))
+         (a10 (funcall refill a9 "Lr5vp_rfb"))
+         (a11 (xa-asm a10
+                (mov-rm 0 4 120) (add-rr 0 10) (add-rr 0 15) (movzx-rm8 0 0 64)))
+         (a12 (xa-asm (xa-r5v-bool-val a11 "")
+                (shl-ri 10 1) (add-rr 10 2) (add-rr 10 15) (movzx-rm8 10 10 964)
+                (movsx-rr 8 10 10) (cmp-ri 10 0) (jcc "g" "Lr5vp_tlp")
+                (neg-r 10) (mov-rr 9 10)
+                ;; Store m=r9 to cur_meta[4+bi], local cur_top_copy[sub_x], and if sub_x==3 to b_left[sub_y]!
+                (mov-rm 8 4 112) (mov-rr 6 5) (add-rr 6 8) (mov-mr8 6 4 9)
+                (mov-rr 0 8) (and-ri 0 3) (mov-rr 6 4) (add-rr 6 0) (mov-mr8 6 96 9)
+                (cmp-ri 0 3) (jcc "ne" "Lr5vp_bnx")
+                (mov-rr 1 8) (shr-ri 1 2) (add-rr 1 4) (mov-mr8 1 104 9)
+                (label "Lr5vp_bnx") (add-ri 8 1) (mov-mr 4 112 8) (jmp "Lr5vp_blp")
+                ;; 4. UV intra mode (142 -> 114 -> 183):
+                (label "Lr5vp_uv")))
+         (a13 (funcall refill a12 "Lr5vp_rfc"))
+         (a14 (xa-asm (xa-r5v-bool-val (xa-asm a13 (mov-ri 0 142)) "")
+                (cmp-ri 2 0) (jcc "e" "Lr5vp_uvst") (mov-ri 0 114)))
+         (a15 (xa-asm (xa-r5v-bool-val a14 "")
+                (cmp-ri 2 0) (jcc "ne" "Lr5vp_uvb") (mov-ri 2 2) (jmp "Lr5vp_uvst")
+                (label "Lr5vp_uvb") (mov-ri 0 183)))
+         (a16 (xa-asm (xa-r5v-bool-val a15 "")
+                (mov-ri 0 3) (cmp-ri 2 1) (jcc "ne" "Lr5vp_uvc") (mov-ri 0 1)
+                (label "Lr5vp_uvc") (mov-rr 2 0)
+                (label "Lr5vp_uvst")
+                (mov-mr8 5 3 2)
+                (mov-rm 0 4 40) (add-ri 0 1) (mov-mr 4 40 0) (jmp "Lr5vp_mlp")
+                ;; Rollback entire row on near-EOF (status=2) so Alien handles exact EOF cleanly!
+                (label "Lr5vp_eof")
+                (mov-rm 3 4 56) (mov-rm 12 4 64) (mov-rm 13 4 72) (mov-rm 14 4 80)
+                (mov-ri 7 2) (jmp "Lr5vp_fin")
+                ;; Atomic commit of top_bmode[0..mb_w*4) ONLY after entire row succeeds (100% rollback-safe on EOF!).
+                (label "Lr5vp_ok")
+                (xor-rr 0 0) (mov-rm 1 4 32) (mov-rm 5 4 8) (add-ri 5 1456) (mov-rr 6 15) (add-ri 6 984)
+                (label "Lr5vp_cmtlp") (cmp-rr 0 1) (jcc "ae" "Lr5vp_cmtdn")
+                (movzx-rm8 2 5 2) (cmp-ri 2 0) (jcc "ne" "Lr5vp_cmti")
+                (movzx-rm8 2 5 4) (mov-rr 7 2) (shl-ri 7 8) (or-rr 2 7) (mov-rr 7 2) (shl-ri 7 16) (or-rr 2 7) (jmp "Lr5vp_cmtst")
+                (label "Lr5vp_cmti") (mov-rm32 2 5 16)
+                (label "Lr5vp_cmtst") (mov-mr32 6 0 2) (add-ri 5 20) (add-ri 6 4) (add-ri 0 1) (jmp "Lr5vp_cmtlp")
+                (label "Lr5vp_cmtdn") (mov-ri 7 1)
+                (label "Lr5vp_fin")
+                (cmp-ri 14 0) (jcc "ge" "Lr5vp_sho") (xor-rr 12 12) (jmp "Lr5vp_shod")
+                (label "Lr5vp_sho") (mov-ri 1 56) (sub-rr 1 14) (shr-rcl 12)
+                (label "Lr5vp_shod")
+                (mov-rm 15 4 16) (mov-rm 2 4 0) (sub-rr 3 2)
+                (mov-mr 15 0 3) (mov-mr 15 8 12) (mov-mr 15 16 13) (mov-mr 15 24 14)
+                (mov-mr 15 56 7)
+                (add-ri 4 128) (pop 15) (pop 14) (pop 13) (pop 12) (pop 3) (pop 5)
+                (mov-ri 0 1) (ret))))
+    a16))
