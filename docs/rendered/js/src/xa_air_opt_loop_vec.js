@@ -3979,7 +3979,7 @@ function xaAirOptLvFmm2S2(la, pn, lp, iv, fx) {
 /** @param {bigint} k */
 function xaAirOptLvFindFmm2All(hps, k, step2P, cmap, lp, iv, fx, ety, items, cidxs) {
   if ((hps === null)) {
-    if ((pairp(items) && (xaListLen(items) <= 4n))) {
+    if ((pairp(items) && (xaListLen(items) <= 4n) && al_truthy(xaAirOptLvFmmCidxsOkP(cidxs, items)))) {
       return [ety, reverse(items), reverse(cidxs), (al_truthy(step2P) ? 1n : (al_equal(ety, "f32") ? 4n : 2n))];
     } else {
       return null;
@@ -3990,7 +3990,7 @@ function xaAirOptLvFindFmm2All(hps, k, step2P, cmap, lp, iv, fx, ety, items, cid
     const la = nth(k, al_vec_ref(lp, 6n));
     if (((k === al_vec_ref(iv, 0n)) || al_equal(la, [sym("var"), pn]))) {
       return xaAirOptLvFindFmm2All(tail(hps), al_wrap((k + 1n)), step2P, cmap, lp, iv, fx, ety, items, cidxs);
-    } else if ((cmap.has(k) && al_truthy(xaAirOptLvFrCacheLaOkP(la, pn, fx)))) {
+    } else if ((cmap.has(k) && al_truthy(xaAirOptLvFmmCacheLaOkP(la, pn, (cmap.get(k) ?? null), lp, fx)))) {
       return xaAirOptLvFindFmm2All(tail(hps), al_wrap((k + 1n)), step2P, cmap, lp, iv, fx, ety, items, cons(cons(k, (cmap.get(k) ?? null)), cidxs));
     } else if ((!(al_equal(nth(1n, p), "f64")))) {
       return null;
@@ -5770,37 +5770,14 @@ function xaAirOptLvFrScan(wl, lds, scs, hasLd, nops) {
   }
 }
 
-/** True when latch arg `la` of cache param `cnm` only keeps `cnm` or resets it to `nil` (directly or via `l.select`). */
+/** True when latch arg `la` unconditionally resets cache param `cnm` to `nil` and `cnm` has no in-loop uses (2 exit uses). */
 function xaAirOptLvFrCacheLaOkP(la, cnm, fx) {
-  const op = xaAirOptLoopDefOp(la, fx);
-  const as = xaAirOptLoopDefArgs(la, fx);
-  const cv = [sym("var"), cnm];
+  const blocks = al_vec_ref(fx, 0n);
   return (
-    al_equal(la, cv) ||
+    al_equal(xaAirOptLoopDefOp(la, fx), "h.const") &&
     (
-      (al_equal(op, "h.const") && al_equal(as, [[sym("imm-nil")]])) ||
-      (
-        al_equal(op, "l.select") &&
-        (
-          al_bool((xaListLen(as) === 3n)) &&
-          (
-            (
-              al_equal(nth(2n, as), cv) &&
-              (
-                al_equal(xaAirOptLoopDefOp(nth(1n, as), fx), "h.const") &&
-                al_equal(xaAirOptLoopDefArgs(nth(1n, as), fx), [[sym("imm-nil")]])
-              )
-            ) ||
-            (
-              al_equal(nth(1n, as), cv) &&
-              (
-                al_equal(xaAirOptLoopDefOp(nth(2n, as), fx), "h.const") &&
-                al_equal(xaAirOptLoopDefArgs(nth(2n, as), fx), [[sym("imm-nil")]])
-              )
-            )
-          )
-        )
-      )
+      al_equal(xaAirOptLoopDefArgs(la, fx), [[sym("imm-nil")]]) &&
+      al_bool((xaAirOptLvVarUses(blocks, 0n, al_len(blocks), [sym("var"), cnm], 0n) === 2n))
     )
   );
 }

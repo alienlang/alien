@@ -175176,7 +175176,7 @@ RH U2 ^ !RH0 xA8w
 ;; Scan 2-block header params for 1..4 element-first `f64`/`f32` `min`/`max` accumulators (and proven caches): spec or nil.
 (def- xa-air-opt-lv-find-fmm2-all (hps (k i64) step2-p cmap lp iv fx ety items cidxs)
   (if (null hps)
-    (if (and (pairp items) (fx<= (xa-list-len items) 4))
+    (if (and (pairp items) (fx<= (xa-list-len items) 4) (xa-air-opt-lv-fmm-cidxs-ok-p cidxs items))
       (vec ety
         (reverse items)
         (reverse cidxs)
@@ -175189,7 +175189,7 @@ RH U2 ^ !RH0 xA8w
       (cond
         ((or (fx= k (vec-ref iv 0)) (equal la (list 'var pn)))
          (xa-air-opt-lv-find-fmm2-all (cdr hps) (fx+ k 1) step2-p cmap lp iv fx ety items cidxs))
-        ((and (has cmap k) (xa-air-opt-lv-fr-cache-la-ok-p la pn fx))
+        ((and (has cmap k) (xa-air-opt-lv-fmm-cache-la-ok-p la pn (get cmap k) lp fx))
          (xa-air-opt-lv-find-fmm2-all (cdr hps) (fx+ k 1) step2-p cmap lp iv fx ety items (cons (cons k (get cmap k)) cidxs)))
         ((not (equal (nth 1 p) "f64")) nil)
         (step2-p
@@ -176117,16 +176117,12 @@ RH U2 ^ !RH0 xA8w
          (xa-air-opt-lv-fr-scan (cons (nth 1 nd) (cons (nth 2 nd) (cons (nth 3 nd) (cdr wl)))) lds scs has-ld (fx+ nops 1)))
         (t (xa-air-opt-lv-fr-scan (cdr wl) lds scs has-ld nops))))))
 
-;; True when latch arg `la` of cache param `cnm` only keeps `cnm` or resets it to `nil` (directly or via `l.select`).
+;; True when latch arg `la` unconditionally resets cache param `cnm` to `nil` and `cnm` has no in-loop uses (2 exit uses).
 (def xa-air-opt-lv-fr-cache-la-ok-p (la cnm fx)
-  (let* ((op (xa-air-opt-loop-def-op la fx)) (as (xa-air-opt-loop-def-args la fx)) (cv (list 'var cnm)))
-    (or (equal la cv)
-        (and (equal op "h.const") (equal as (list (list 'imm-nil))))
-        (and (equal op "l.select") (fx= (xa-list-len as) 3)
-             (or (and (equal (nth 2 as) cv) (equal (xa-air-opt-loop-def-op (nth 1 as) fx) "h.const")
-                      (equal (xa-air-opt-loop-def-args (nth 1 as) fx) (list (list 'imm-nil))))
-                 (and (equal (nth 1 as) cv) (equal (xa-air-opt-loop-def-op (nth 2 as) fx) "h.const")
-                      (equal (xa-air-opt-loop-def-args (nth 2 as) fx) (list (list 'imm-nil)))))))))
+  (let ((blocks (vec-ref fx 0)))
+    (and (equal (xa-air-opt-loop-def-op la fx) "h.const")
+         (equal (xa-air-opt-loop-def-args la fx) (list (list 'imm-nil)))
+         (fx= (xa-air-opt-lv-var-uses blocks 0 (vec-len blocks) (list 'var cnm) 0) 2))))
 
 ;; Classify header params `hps[k..]`: returns `(accs . cidxs)` when every param is IV, invariant, proven cache, or `f64` acc.
 (def xa-air-opt-lv-fr-params (hps (k i64) iv lp cmap fx accs cidxs)
@@ -179005,7 +179001,9 @@ RH U2 ^ !RH0 xA8w
            (bt (if ok0 (xa-air-opt-lv-box-triple rnm lp fx) nil))
            (lds (if (null bt) nil (xa-air-opt-lv-f64-lds blocks 0 nb bp (map))))
            (rb (if (null lds) -2 (xa-air-opt-lv-unbox-find-ret blocks 0 nb (vec-ref lp 1) bp -1)))
-           (rb-ok (or (fx< rb 0) (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks (vec-ref lp 0))) "lv-bce-fh")))
+           (rb-ok (or (fx< rb 0)
+                      (and (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks (vec-ref lp 0))) "lv-bce-fh")
+                           (xa-air-opt-lv-closed-or-trap-p (vec-ref lp 2) (vec-ref lp 0) (vec-ref lp 1) blocks (vec-ref fx 1)))))
            (ok (and (not (null lds)) (fx> (map-len lds) 0) (not (fx= rb -2)) rb-ok
                     (fx= (fx+ (map-len lds) (if (fx>= rb 0) 1 0)) (xa-air-opt-lv-var-uses blocks 0 nb (list 'var bp) 0))
                     (equal (xa-air-opt-licm-type-of (nth 1 (nth 1 bt)) (vec-ref fx 2)) "f64")
@@ -179030,38 +179028,41 @@ RH U2 ^ !RH0 xA8w
   (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
     (xa-air-opt-lv-unbox-1a-blks blocks (fx+ b 1) nb info (cons (xa-air-opt-lv-unbox-1a-blk (vec-ref blocks b) b info) acc))))
 
-;; Count `(l.select _ rnm cnm)` / `(l.select _ cnm rnm)` uses of `rnm` feeding proven caches in `cmap` inside `lp`.
-(def- xa-air-opt-lv-1b-sel-cnt (blocks (b i64) (nb i64) rnm cset lset (cnt i64))
+;; Count `(l.select c rnm cnm)` uses of `rnm = box(fv)` matching `unm`'s update in `lset`.
+(def- xa-air-opt-lv-1b-sel-cnt (blocks (b i64) (nb i64) rnm fv lset fx (cnt i64))
   (if (fx>= b nb) cnt
     (let* ((iv (xa-air-blk-insts (vec-ref blocks b)))
-           (c1 (xa-air-opt-lv-1b-sel-i iv 0 (vec-len iv) rnm cset lset cnt)))
-      (xa-air-opt-lv-1b-sel-cnt blocks (fx+ b 1) nb rnm cset lset c1))))
+           (c1 (xa-air-opt-lv-1b-sel-i iv 0 (vec-len iv) rnm fv lset fx cnt)))
+      (xa-air-opt-lv-1b-sel-cnt blocks (fx+ b 1) nb rnm fv lset fx c1))))
 
-;; Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and arms are `(rnm, c in cset)`.
-(def- xa-air-opt-lv-1b-sel-i (iv (i i64) (n i64) rnm cset lset (cnt i64))
+;; Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and whose condition/value match `unm`'s latch arg.
+(def- xa-air-opt-lv-1b-sel-i (iv (i i64) (n i64) rnm fv lset fx (cnt i64))
   (if (fx>= i n) cnt
     (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
            (dn (if (and (pairp ds) (null (cdr ds))) (nth 0 (car ds)) nil))
-           (hit (and (not (null dn)) (has lset dn) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.select")
-                     (fx= (xa-list-len as) 3) (not (equal (nth 1 as) (nth 2 as)))
-                     (or (and (equal (nth 1 as) (list 'var rnm)) (xa-air-opt-licm-var-p (nth 2 as)) (has cset (nth 1 (nth 2 as))))
-                         (and (equal (nth 2 as) (list 'var rnm)) (xa-air-opt-licm-var-p (nth 1 as)) (has cset (nth 1 (nth 1 as))))))))
-      (xa-air-opt-lv-1b-sel-i iv (fx+ i 1) n rnm cset lset (if hit (fx+ cnt 1) cnt)))))
+           (ent (if (and (not (null dn)) (has lset dn) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.select")
+                         (fx= (xa-list-len as) 3)) (get lset dn) nil))
+           (rt (and (pairp ent) (equal (nth 1 as) (list 'var rnm)) (equal (nth 2 as) (list 'var (nth 0 ent)))))
+           (rf (and (pairp ent) (equal (nth 2 as) (list 'var rnm)) (equal (nth 1 as) (list 'var (nth 0 ent)))))
+           (hit (and (or rt rf) (xa-air-opt-lv-cache-sel-match-p (nth 0 as) rt fv (nth 1 ent) (nth 2 ent) fx))))
+      (xa-air-opt-lv-1b-sel-i iv (fx+ i 1) n rnm fv lset fx (if hit (fx+ cnt 1) cnt)))))
 
-;; Build `(cset . lset)` of proven cache param names and their latch arg var names (when single-use).
-(def- xa-air-opt-lv-1b-sets (cks hps lp blocks nb cset lset)
-  (if (null cks) (cons cset lset)
-    (let* ((ci (car cks)) (cnm (nth 0 (nth ci hps))) (la (nth ci (vec-ref lp 6)))
+;; Build map `lnm -> (cnm unm ula)` of single-use cache latch vars whose cache param `cnm` has only 3 total uses.
+(def- xa-air-opt-lv-1b-sets (cks cm hps lp blocks nb lset)
+  (if (null cks) lset
+    (let* ((ci (car cks)) (cnm (nth 0 (nth ci hps))) (ui (get cm ci)) (la (nth ci (vec-ref lp 6)))
            (lnm (if (xa-air-opt-licm-var-p la) (nth 1 la) nil))
-           (l1 (if (and (not (null lnm)) (fx= (xa-air-opt-lv-var-uses blocks 0 nb la 0) 1)) (put lset lnm t) lset)))
-      (xa-air-opt-lv-1b-sets (cdr cks) hps lp blocks nb (put cset cnm t) l1))))
+           (l1 (if (and (not (null lnm)) (fx= (xa-air-opt-lv-var-uses blocks 0 nb la 0) 1)
+                        (fx= (xa-air-opt-lv-var-uses blocks 0 nb (list 'var cnm) 0) 3))
+                 (put lset lnm (list cnm (nth 0 (nth ui hps)) (nth ui (vec-ref lp 6)))) lset)))
+      (xa-air-opt-lv-1b-sets (cdr cks) cm hps lp blocks nb l1))))
 
 ;; Try Pattern 1B lazy-cache `l.alloc` elimination on body blocks `bids` of loop `lp`: returns rewritten `fn` or nil.
-(def- xa-air-opt-lv-unbox-1b-bids (bids fn fx lp cset lset)
+(def- xa-air-opt-lv-unbox-1b-bids (bids fn fx lp lset)
   (if (null bids) nil
     (let* ((bid (car bids)) (blk (vec-ref (vec-ref fx 0) bid))
-           (hit (xa-air-opt-lv-unbox-1b-scan (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) lp fx cset lset)))
-      (if (null hit) (xa-air-opt-lv-unbox-1b-bids (cdr bids) fn fx lp cset lset)
+           (hit (xa-air-opt-lv-unbox-1b-scan (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) lp fx lset)))
+      (if (null hit) (xa-air-opt-lv-unbox-1b-bids (cdr bids) fn fx lp lset)
         (let* ((pnm (nth 0 hit)) (rnm (nth 1 hit)) (blocks (vec-ref fx 0)) (nb (vec-len blocks))
                (nln (xa-air-opt-licm-fresh "lv_cn" "_" 0 (vec-ref fx 2) (map))) (dd (put (put (map) pnm t) rnm t))
                (blks1 (xa-air-opt-lv-unbox-1b-blks blocks 0 nb bid nln dd pnm nil))
@@ -179069,19 +179070,19 @@ RH U2 ^ !RH0 xA8w
                (nfn (xa-air-opt-rebuild-fn fn blks2)))
           (if (xa-air-opt-loop-fn-ok-p nfn) nfn nil))))))
 
-;; Find a fresh `f64` box `rnm` in `iv[i..n)` used only in cache-update `l.select`s: `(list pnm rnm)` or nil.
-(def- xa-air-opt-lv-unbox-1b-scan (iv (i i64) (n i64) lp fx cset lset)
+;; Find a fresh `f64` box `rnm` in `iv[i..n)` used only in a matching cache-update `l.select`: `(list pnm rnm)` or nil.
+(def- xa-air-opt-lv-unbox-1b-scan (iv (i i64) (n i64) lp fx lset)
   (if (fx>= i n) nil
     (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins))
            (rnm (if (and (pairp ds) (null (cdr ds)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.tag"))
                   (nth 0 (car ds)) nil))
            (bt (if (null rnm) nil (xa-air-opt-lv-box-triple rnm lp fx))) (blocks (vec-ref fx 0)) (nb (vec-len blocks))
            (tu (if (null bt) 0 (xa-air-opt-lv-var-uses blocks 0 nb (list 'var rnm) 0)))
-           (su (if (fx> tu 0) (xa-air-opt-lv-1b-sel-cnt blocks 0 nb rnm cset lset 0) -1)))
+           (su (if (fx= tu 1) (xa-air-opt-lv-1b-sel-cnt blocks 0 nb rnm (nth 1 bt) lset fx 0) -1)))
       (if (and (fx= tu 1) (fx= tu su)
                (xa-air-opt-lv-facts-clean-p blocks 0 nb (put (put (map) (nth 0 bt) t) rnm t)))
         (list (nth 0 bt) rnm)
-        (xa-air-opt-lv-unbox-1b-scan iv (fx+ i 1) n lp fx cset lset)))))
+        (xa-air-opt-lv-unbox-1b-scan iv (fx+ i 1) n lp fx lset)))))
 
 ;; Drop dead box triple and prepend `(= (nln val) (h.const nil))` into block `tbid` across `blocks[b..nb)`.
 (def- xa-air-opt-lv-unbox-1b-blks (blocks (b i64) (nb i64) (tbid i64) nln dd pnm acc)
@@ -179108,9 +179109,9 @@ RH U2 ^ !RH0 xA8w
            (r1 (if (null lp) nil (xa-air-opt-lv-unbox-1a-param fn fx lp hps 0))))
       (if (not (null r1)) r1
         (let* ((cm (if (null lp) (map) (xa-air-opt-lv-mv-cache-map lp iv fx)))
-               (cs (if (fx= (map-len cm) 0) nil
-                     (xa-air-opt-lv-1b-sets (map-keys cm) hps lp (vec-ref fx 0) (vec-len (vec-ref fx 0)) (map) (map))))
-               (r2 (if (null cs) nil (xa-air-opt-lv-unbox-1b-bids (vec-ref lp 2) fn fx lp (car cs) (cdr cs)))))
+               (lset (if (fx= (map-len cm) 0) nil
+                       (xa-air-opt-lv-1b-sets (map-keys cm) cm hps lp (vec-ref fx 0) (vec-len (vec-ref fx 0)) (map))))
+               (r2 (if (or (null lset) (fx= (map-len lset) 0)) nil (xa-air-opt-lv-unbox-1b-bids (vec-ref lp 2) fn fx lp lset))))
           (if (not (null r2)) r2 (xa-air-opt-lv-unbox-hdrs (cdr hdrs) fn fx)))))))
 
 ;; Unbox loop-carried boxed-`f64` accumulators (Pattern 1A) and `raw-mv` lazy-cache boxes (Pattern 1B), up to `rem` rounds.
@@ -181601,7 +181602,8 @@ RH U2 ^ !RH0 xA8w
                                            (fx= (xa-air-opt-loop-st-n m "lv_mw2" 'lv-wfh) 2))
               "lv-mw2-slp")
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_mw2") "lv-mw2-unforce")
-            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-mbce-ok) "lv-mbce-merged-latch-ovf-tramp"))
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-mbce-ok) "lv-mbce-merged-latch-ovf-tramp")
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-cache-ok) "lv-cache-cond-soundness"))
           (xa-air-opt-bw-selftest))))))
 
 ;;; ============================================================================
@@ -182116,6 +182118,58 @@ RH U2 ^ !RH0 xA8w
              (if (and (pairp sc) (fx> (fx+ nlds (nth 3 sc)) (fx+ noffs nacc))
                       (fx>= nlds 1) (fx<= nlds 5) (fx<= (xa-list-len (nth 1 sc)) 4))
                (xa-air-opt-lv-fr-emit fn fx lp iv 'b bs (cdr pr) (nth 0 sc) (nth 1 sc) nacc) nil))))))))
+
+;; True when a cache `l.select` with condition `cond-op` and new/nil on true arm iff `arm-t` matches `ula` of `unm`.
+(def xa-air-opt-lv-cache-sel-match-p (cond-op arm-t fv-or-nil unm ula fx)
+  (let* ((uop (xa-air-opt-loop-def-op ula fx)) (uas (xa-air-opt-loop-def-args ula fx)) (uv (list 'var unm)))
+    (cond
+      ((and (equal uop "l.select") (fx= (xa-list-len uas) 3) (equal (nth 0 uas) cond-op))
+       (if arm-t
+         (and (equal (nth 2 uas) uv) (or (null fv-or-nil) (equal (nth 1 uas) fv-or-nil)))
+         (and (equal (nth 1 uas) uv) (or (null fv-or-nil) (equal (nth 2 uas) fv-or-nil)))))
+      ((and (or (equal uop "l.fmin") (equal uop "l.fmax")) (fx= (xa-list-len uas) 2) (equal (nth 1 uas) uv)
+            (or (null fv-or-nil) (equal (nth 0 uas) fv-or-nil))
+            (equal (xa-air-opt-loop-def-op cond-op fx) "l.fcmp"))
+       (let* ((fa (xa-air-opt-loop-def-args cond-op fx))
+              (cc (if (and (fx= (xa-list-len fa) 3) (pairp (nth 0 fa)) (eq (car (nth 0 fa)) 'imm-sym)) (str (nth 1 (nth 0 fa))) nil))
+              (vop (if (equal uop "l.fmin") "v.min" "v.max")))
+         (and (or (equal cc "olt") (equal cc "ogt"))
+              (equal (xa-air-opt-lv-mm-dir cc (nth 1 fa) (nth 2 fa) (nth 0 uas) uv arm-t) (cons vop nil)))))
+      (t nil))))
+
+;; True when `la` resets cache `cnm` (3 total uses) to `nil` on the exact min/max update condition of `uidx`.
+(def xa-air-opt-lv-fmm-cache-la-ok-p (la cnm (uidx i64) lp fx)
+  (let* ((blocks (vec-ref fx 0)) (hps (xa-air-blk-params (vec-ref blocks (vec-ref lp 0))))
+         (as (if (equal (xa-air-opt-loop-def-op la fx) "l.select") (xa-air-opt-loop-def-args la fx) nil))
+         (cv (list 'var cnm)) (nl-t (and (fx= (xa-list-len as) 3) (equal (nth 2 as) cv)
+                                         (equal (xa-air-opt-loop-def-op (nth 1 as) fx) "h.const")
+                                         (equal (xa-air-opt-loop-def-args (nth 1 as) fx) (list (list 'imm-nil)))))
+         (nl-f (and (fx= (xa-list-len as) 3) (equal (nth 1 as) cv)
+                    (equal (xa-air-opt-loop-def-op (nth 2 as) fx) "h.const")
+                    (equal (xa-air-opt-loop-def-args (nth 2 as) fx) (list (list 'imm-nil))))))
+    (and (or nl-t nl-f) (fx= (xa-air-opt-lv-var-uses blocks 0 (vec-len blocks) cv 0) 3)
+         (xa-air-opt-lv-cache-sel-match-p (nth 0 as) nl-t nil (nth 0 (nth uidx hps)) (nth uidx (vec-ref lp 6)) fx))))
+
+;; True when every `(cidx . uidx)` pair in `cidxs` targets a matched accumulator `uidx` in `items`.
+(def xa-air-opt-lv-fmm-cidxs-ok-p (cidxs items)
+  (or (null cidxs)
+      (and (xa-air-opt-lv-fmm-has-uidx-p (cdr (car cidxs)) items) (xa-air-opt-lv-fmm-cidxs-ok-p (cdr cidxs) items))))
+
+;; True when accumulator index `uidx` appears in Family 5 `items`.
+(def- xa-air-opt-lv-fmm-has-uidx-p ((uidx i64) items)
+  (and (pairp items) (or (fx= (nth 2 (car items)) uidx) (xa-air-opt-lv-fmm-has-uidx-p uidx (cdr items)))))
+
+;; Regression pin: mismatched nullable-val `l.select` updates must not be dropped by Pattern 1B or vectorized by Mode B / Family 5.
+(def- xa-air-opt-lv-st-cache-ok ()
+  (let* ((ex "(block ex () (= (cb i64) (l.val.bits c)) (= (zn b1) (l.eq cb (i 7))) (br zn bx rt))(block bx () (= (bp ptr) (l.alloc (i 16) (i 4312))) (l.store (type f64) bp (i 8) u) (= (bt val) (l.tag bp (i 5))) (ret bt))(block rt () (ret c)))\n")
+         (src (cat "(air-module lv_cc (attrs privileged)\n"
+                "  (func c1a ((v val ((kind f64-vec))) (n i64)) -> (val) (attrs (effects read write alloc move hp div) loop-opt) (block e ((v val ((kind f64-vec))) (n i64)) (= (u0 f64) (l.bitcast (type f64) (i 0))) (= (c0 val) (h.const nil)) (jump h (i 0) u0 c0)) (block h ((i i64) (u f64) (c val)) (attrs loop-header) (= (k b1) (l.lt i n)) (br k b ex)) (block b () (= (x f64) (l.loadx (type f64) v i (i 8) (i 11))) (= (k1 f64) (l.bitcast (type f64) (i 4636737291354636288))) (= (xp f64) (l.fadd x k1)) (= (p ptr) (l.alloc (i 16) (i 4312))) (l.store (type f64) p (i 8) xp) (= (bx val) (l.tag p (i 5))) (= (z0 f64) (l.bitcast (type f64) (i 0))) (= (ng b1) (l.fcmp (sym olt) x z0)) (= (c1 val) (l.select ng bx c)) (= (u1 f64) (l.fadd u x)) (= (i1 i64) (l.add i (i 1))) (jump h i1 u1 c1)) " ex
+                "  (func c1b ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) -> (val) (attrs (effects read write alloc move hp div) loop-opt) (block e ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) (= (u0 f64) (l.load (type f64) a0 (i 3))) (= (w0 f64) (l.bitcast (type f64) (i 0))) (jump h (i 0) u0 w0 a0)) (block h ((i i64) (u f64) (w f64) (c val)) (attrs loop-header) (= (k b1) (l.lt i n)) (br k b ex)) (block b () (= (x f64) (l.loadx (type f64) a i (i 8) (i 11))) (= (y f64) (l.loadx (type f64) b i (i 8) (i 11))) (= (xy f64) (l.fmul x y)) (= (xx f64) (l.fmul x x)) (= (yy f64) (l.fmul y y)) (= (df f64) (l.fsub xx yy)) (= (u1 f64) (l.fadd u xy)) (= (w1 f64) (l.fadd w df)) (= (km f64) (l.bitcast (type f64) (i -4571364728013586432))) (= (cd b1) (l.fcmp (sym olt) x km)) (= (nl val) (h.const nil)) (= (c1 val) (l.select cd nl c)) (= (i1 i64) (l.add i (i 1))) (jump h i1 u1 w1 c1)) " ex
+                "  (func c1c ((v val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) -> (val) (attrs (effects read write alloc move hp div) loop-opt) (block e ((v val ((kind f64-vec))) (n i64) (a0 val ((kind f64)))) (= (u0 f64) (l.load (type f64) a0 (i 3))) (jump h (i 0) u0 a0)) (block h ((i i64) (u f64) (c val)) (attrs loop-header) (= (k b1) (l.lt i n)) (br k b ex)) (block b () (= (x f64) (l.loadx (type f64) v i (i 8) (i 11))) (= (u1 f64) (l.fmin x u)) (= (km f64) (l.bitcast (type f64) (i -4571364728013586432))) (= (cd b1) (l.fcmp (sym olt) x km)) (= (nl val) (h.const nil)) (= (c1 val) (l.select cd nl c)) (= (i1 i64) (l.add i (i 1))) (jump h i1 u1 c1)) " ex ")\n"))
+         (pr (xa-air-parse-str src)) (m (if (xa-air-err-p pr) nil (xa-air-opt-loop-mod (cdr pr)))))
+    (and (not (null m)) (not (null (car (xa-air-verify-mod-opts m t))))
+         (fx>= (xa-air-opt-loop-st-n m "c1a" "l.alloc") 2)
+         (fx= (xa-air-opt-loop-st-n m "c1b" "v.load") 0) (fx= (xa-air-opt-loop-st-n m "c1c" "v.min") 0))))
 
 ;;; xa_air_opt_loop_bw.aln -- AIR-L straight-line bounds-check window coalescing (Stage-0)
 ;;; Pure vanilla Stage-0 ALIEN dialect: def, let, let*, cond, if, ->>

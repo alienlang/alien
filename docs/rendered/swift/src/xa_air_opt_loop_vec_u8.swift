@@ -5652,7 +5652,9 @@ private func xaAirOptLvUnbox1aParam(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ hps: A
         let bt = (ok0 != nil ? xaAirOptLvBoxTriple(rnm, lp, fx) : nil)
         let lds = (bt == nil ? nil : xaAirOptLvF64Lds(blocks, 0, nb, bp, [:]))
         let rb = (lds == nil ? -2 : xaAirOptLvUnboxFindRet(blocks, 0, nb, lp[1], bp, -1))
-        let rbOk = (rb < 0 || (xaAirOptLicmTagP(xaAirBlkAttrs(blocks[lp[0]]), "lv-bce-fh")) != nil)
+        let rbOk = (rb < 0 ||
+            ((xaAirOptLicmTagP(xaAirBlkAttrs(blocks[lp[0]]), "lv-bce-fh")) != nil &&
+                (xaAirOptLvClosedOrTrapP(lp[2], lp[0], lp[1], blocks, fx[1])) != nil))
         let ok = (lds != nil &&
             Int64(lds.count) > 0 &&
             !(rb == -2) &&
@@ -5708,19 +5710,19 @@ private func xaAirOptLvUnbox1aBlks(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ in
     }
 }
 
-/// Count `(l.select _ rnm cnm)` / `(l.select _ cnm rnm)` uses of `rnm` feeding proven caches in `cmap` inside `lp`.
-private func xaAirOptLv1bSelCnt(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ rnm: Any?, _ cset: Any?, _ lset: Any?, _ cnt: Int64) -> Any? {
+/// Count `(l.select c rnm cnm)` uses of `rnm = box(fv)` matching `unm`'s update in `lset`.
+private func xaAirOptLv1bSelCnt(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ rnm: Any?, _ fv: Any?, _ lset: Any?, _ fx: Any?, _ cnt: Int64) -> Any? {
     if b >= nb {
         return cnt
     } else {
         let iv = xaAirBlkInsts(blocks[b])
-        let c1 = xaAirOptLv1bSelI(iv, 0, Int64(iv.count), rnm, cset, lset, cnt)
-        return xaAirOptLv1bSelCnt(blocks, b + 1, nb, rnm, cset, lset, c1)
+        let c1 = xaAirOptLv1bSelI(iv, 0, Int64(iv.count), rnm, fv, lset, fx, cnt)
+        return xaAirOptLv1bSelCnt(blocks, b + 1, nb, rnm, fv, lset, fx, c1)
     }
 }
 
-/// Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and arms are `(rnm, c in cset)`.
-private func xaAirOptLv1bSelI(_ iv: Any?, _ i: Int64, _ n: Int64, _ rnm: Any?, _ cset: Any?, _ lset: Any?, _ cnt: Int64) -> Any? {
+/// Scan `iv[i..n)` for `l.select` instructions whose dst is in `lset` and whose condition/value match `unm`'s latch arg.
+private func xaAirOptLv1bSelI(_ iv: Any?, _ i: Int64, _ n: Int64, _ rnm: Any?, _ fv: Any?, _ lset: Any?, _ fx: Any?, _ cnt: Int64) -> Any? {
     if i >= n {
         return cnt
     } else {
@@ -5728,53 +5730,57 @@ private func xaAirOptLv1bSelI(_ iv: Any?, _ i: Int64, _ n: Int64, _ rnm: Any?, _
         let ds = xaAirInstDsts(ins)
         let `as` = xaAirInstArgs(ins)
         let dn = ((pairp(ds) && ds.1 == nil) ? nth(0, ds.0) : nil)
-        let hit = (dn != nil &&
-            (lset.index(forKey: dn) != nil) &&
-            xaAirOptLicmOpstr(xaAirInstOp(ins)) == "l.select" &&
-            xaListLen(`as`) == 3 &&
-            !(nth(1, `as`) == nth(2, `as`)) &&
-            ((nth(1, `as`) == ["var", rnm] &&
-                    (xaAirOptLicmVarP(nth(2, `as`))) != nil &&
-                    (cset.index(forKey: nth(1, nth(2, `as`))) != nil)) ||
-                (nth(2, `as`) == ["var", rnm] &&
-                    (xaAirOptLicmVarP(nth(1, `as`))) != nil &&
-                    (cset.index(forKey: nth(1, nth(1, `as`))) != nil))))
-        return xaAirOptLv1bSelI(iv, i + 1, n, rnm, cset, lset, (hit != nil ? cnt + 1 : cnt))
+        let ent = ({
+            if (dn != nil &&
+                (lset.index(forKey: dn) != nil) &&
+                xaAirOptLicmOpstr(xaAirInstOp(ins)) == "l.select" &&
+                xaListLen(`as`) == 3) {
+                return lset[dn]
+            } else {
+                return nil
+            }
+        }())
+        let rt = (pairp(ent) && nth(1, `as`) == ["var", rnm] && nth(2, `as`) == ["var", nth(0, ent)])
+        let rf = (pairp(ent) && nth(2, `as`) == ["var", rnm] && nth(1, `as`) == ["var", nth(0, ent)])
+        let hit = ((rt != nil || rf != nil) &&
+            (xaAirOptLvCacheSelMatchP(nth(0, `as`), rt, fv, nth(1, ent), nth(2, ent), fx)) != nil)
+        return xaAirOptLv1bSelI(iv, i + 1, n, rnm, fv, lset, fx, (hit != nil ? cnt + 1 : cnt))
     }
 }
 
-/// Build `(cset . lset)` of proven cache param names and their latch arg var names (when single-use).
-private func xaAirOptLv1bSets(_ cks: Any?, _ hps: Any?, _ lp: Any?, _ blocks: Any?, _ nb: Any?, _ cset: Any?, _ lset: Any?) -> Any? {
+/// Build map `lnm -> (cnm unm ula)` of single-use cache latch vars whose cache param `cnm` has only 3 total uses.
+private func xaAirOptLv1bSets(_ cks: Any?, _ cm: Any?, _ hps: Any?, _ lp: Any?, _ blocks: Any?, _ nb: Any?, _ lset: Any?) -> Any? {
     if cks == nil {
-        return (cset, lset)
+        return lset
     } else {
         let ci = cks.0
         let cnm = nth(0, nth(ci, hps))
+        let ui = cm[ci]
         let la = nth(ci, lp[6])
         let lnm = (xaAirOptLicmVarP(la) != nil ? nth(1, la) : nil)
-        let l1 = ((lnm != nil && xaAirOptLvVarUses(blocks, 0, nb, la, 0) == 1) ? lset.merging([lnm: true]) { _, new in new } : lset)
-        return xaAirOptLv1bSets(cks.1, hps, lp, blocks, nb, cset.merging([cnm: true]) { _, new in new }, l1)
+        let l1 = ({
+            if (lnm != nil &&
+                xaAirOptLvVarUses(blocks, 0, nb, la, 0) == 1 &&
+                xaAirOptLvVarUses(blocks, 0, nb, ["var", cnm], 0) == 3) {
+                return lset.merging([lnm: [cnm, nth(0, nth(ui, hps)), nth(ui, lp[6])]]) { _, new in new }
+            } else {
+                return lset
+            }
+        }())
+        return xaAirOptLv1bSets(cks.1, cm, hps, lp, blocks, nb, l1)
     }
 }
 
 /// Try Pattern 1B lazy-cache `l.alloc` elimination on body blocks `bids` of loop `lp`: returns rewritten `fn` or nil.
-private func xaAirOptLvUnbox1bBids(_ bids: Any?, _ fn: Any?, _ fx: Any?, _ lp: Any?, _ cset: Any?, _ lset: Any?) -> Any? {
+private func xaAirOptLvUnbox1bBids(_ bids: Any?, _ fn: Any?, _ fx: Any?, _ lp: Any?, _ lset: Any?) -> Any? {
     if bids == nil {
         return nil
     } else {
         let bid = bids.0
         let blk = fx[0][bid]
-        let hit = xaAirOptLvUnbox1bScan(
-            xaAirBlkInsts(blk),
-            0,
-            Int64(xaAirBlkInsts(blk).count),
-            lp,
-            fx,
-            cset,
-            lset
-        )
+        let hit = xaAirOptLvUnbox1bScan(xaAirBlkInsts(blk), 0, Int64(xaAirBlkInsts(blk).count), lp, fx, lset)
         if hit == nil {
-            return xaAirOptLvUnbox1bBids(bids.1, fn, fx, lp, cset, lset)
+            return xaAirOptLvUnbox1bBids(bids.1, fn, fx, lp, lset)
         } else {
             let pnm = nth(0, hit)
             let rnm = nth(1, hit)
@@ -5794,8 +5800,8 @@ private func xaAirOptLvUnbox1bBids(_ bids: Any?, _ fn: Any?, _ fx: Any?, _ lp: A
     }
 }
 
-/// Find a fresh `f64` box `rnm` in `iv[i..n)` used only in cache-update `l.select`s: `(list pnm rnm)` or nil.
-private func xaAirOptLvUnbox1bScan(_ iv: Any?, _ i: Int64, _ n: Int64, _ lp: Any?, _ fx: Any?, _ cset: Any?, _ lset: Any?) -> Any? {
+/// Find a fresh `f64` box `rnm` in `iv[i..n)` used only in a matching cache-update `l.select`: `(list pnm rnm)` or nil.
+private func xaAirOptLvUnbox1bScan(_ iv: Any?, _ i: Int64, _ n: Int64, _ lp: Any?, _ fx: Any?, _ lset: Any?) -> Any? {
     if i >= n {
         return nil
     } else {
@@ -5806,7 +5812,7 @@ private func xaAirOptLvUnbox1bScan(_ iv: Any?, _ i: Int64, _ n: Int64, _ lp: Any
         let blocks = fx[0]
         let nb = Int64(blocks.count)
         let tu = (bt == nil ? 0 : xaAirOptLvVarUses(blocks, 0, nb, ["var", rnm], 0))
-        let su = (tu > 0 ? xaAirOptLv1bSelCnt(blocks, 0, nb, rnm, cset, lset, 0) : -1)
+        let su = (tu == 1 ? xaAirOptLv1bSelCnt(blocks, 0, nb, rnm, nth(1, bt), lset, fx, 0) : -1)
         if (tu == 1 &&
             tu == su &&
             (xaAirOptLvFactsCleanP(
@@ -5817,7 +5823,7 @@ private func xaAirOptLvUnbox1bScan(_ iv: Any?, _ i: Int64, _ n: Int64, _ lp: Any
             )) != nil) {
             return [nth(0, bt), rnm]
         } else {
-            return xaAirOptLvUnbox1bScan(iv, i + 1, n, lp, fx, cset, lset)
+            return xaAirOptLvUnbox1bScan(iv, i + 1, n, lp, fx, lset)
         }
     }
 }
@@ -5865,8 +5871,8 @@ private func xaAirOptLvUnboxHdrs(_ hdrs: Any?, _ fn: Any?, _ fx: Any?) -> Any? {
             return r1
         } else {
             let cm = (lp == nil ? [:] : xaAirOptLvMvCacheMap(lp, iv, fx))
-            let cs = (Int64(cm.count) == 0 ? nil : xaAirOptLv1bSets(mapKeys(cm), hps, lp, fx[0], Int64(fx[0].count), [:], [:]))
-            let r2 = (cs == nil ? nil : xaAirOptLvUnbox1bBids(lp[2], fn, fx, lp, cs.0, cs.1))
+            let lset = (Int64(cm.count) == 0 ? nil : xaAirOptLv1bSets(mapKeys(cm), cm, hps, lp, fx[0], Int64(fx[0].count), [:]))
+            let r2 = ((lset == nil || Int64(lset.count) == 0) ? nil : xaAirOptLvUnbox1bBids(lp[2], fn, fx, lp, lset))
             if r2 != nil {
                 return r2
             } else {
