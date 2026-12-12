@@ -15,7 +15,7 @@
     ;; 2. Row predicates & fused aggs
     DwRowPred DwFusedAgg FaSumF64Profit dw-fj-compile-pred dw-fj-compile-aggs
     ;; 3. Fused 1-way join+agg & base-table agg
-    DwFjState dwfjstate-fv dwfjstate-iv dwfjstate-cv dwfjstate-used dwfjstate-nslots dwfjstate-na
+    DwFjState make-dwfjstate dwfjstate-fv dwfjstate-iv dwfjstate-cv dwfjstate-used dwfjstate-nslots dwfjstate-na
     dw-fj1-global-slice dw-fj1-direct1-slice dw-fj1-rowid-slice dw-fj1-rowid-disjoint-topn-slice
     dw-fj-match-m1m-cols dw-fj-unwrap-topn-parts dw-fj-band-merge-d1-topn dw-fj-list->pvec-fjs
     dw-fj-base-slice dw-fj-base-state->table dw-fj-state-merge dw-fj-unwrap-states dw-fj-unwrap-opt-states dw-fj-all-true
