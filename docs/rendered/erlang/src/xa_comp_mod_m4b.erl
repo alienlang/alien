@@ -3043,15 +3043,19 @@ xa_air_lpt_assign_u(Witems, Loads, Bmap, K) ->
             xa_air_lpt_scan_u(Witems, Loads, Bmap, 1, K, 0, V0)
     end.
 
-%% Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
+%% Partition weighted items into up to `nchunks` (clamped >= 1) deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 xa_air_lpt_partition(Witems, Nchunks) ->
     case (Witems =:= nil orelse Witems =:= []) of
         true -> nil;
         false ->
             N = xa_list_len(Witems),
-            K = case (N < Nchunks) of
-                true -> N;
+            Nc = case (Nchunks < 1) of
+                true -> 1;
                 false -> Nchunks
+            end,
+            K = case (N < Nc) of
+                true -> N;
+                false -> Nc
             end,
             Sorted = xa_air_wsort_desc(Witems),
             Loads = al_vec(lists:duplicate(K, 0)),

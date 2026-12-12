@@ -2525,13 +2525,14 @@ fn xa_air_lpt_assign_u(witems: Val, loads: Vec<i64>, bmap: HashMap<Val, Val>, k:
     }
 }
 
-/// Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
+/// Partition weighted items into up to `nchunks` (clamped >= 1) deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 pub fn xa_air_lpt_partition(witems: Val, nchunks: Val) -> Val {
     if witems.is_none() {
         None
     } else {
         let n = xa_list_len(witems);
-        let k = (if (n < nchunks) { n } else { nchunks });
+        let nc = (if (nchunks < 1) { 1 } else { nchunks });
+        let k = (if (n < nc) { n } else { nc });
         let sorted = xa_air_wsort_desc(witems);
         let loads: Vec<i64> = vec![0; (k) as usize]; // !unique
         let bmap: HashMap<Val, Val> = HashMap::new(); // !unique

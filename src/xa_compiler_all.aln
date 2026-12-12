@@ -422392,12 +422392,13 @@ RH U2 ^ !RH0 xA8w
     (let ((v0 (i64-vec-ref loads 0)))
       (xa-air-lpt-scan-u witems loads bmap 1 k 0 v0))))
 
-;; Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
+;; Partition weighted items into up to `nchunks` (clamped >= 1) deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 (def xa-air-lpt-partition (witems nchunks)
   (if (null witems)
     nil
     (let* ((n (xa-list-len witems))
-           (k (if (fx< n nchunks) n nchunks))
+           (nc (if (fx< nchunks 1) 1 nchunks))
+           (k (if (fx< n nc) n nc))
            (sorted (xa-air-wsort-desc witems))
            ((loads !i64-vec) (i64-vec-make k 0))
            ((bmap !map) (map))
@@ -424635,18 +424636,21 @@ RH U2 ^ !RH0 xA8w
   (if (fx= (map-len tc) 0)
     nil
     (let ((room (fx/ (fx* 6 (fx+ (xa-air-m4b-fns-insts fns 0) rt-est)) 100)))
-      (if (fx< (xa-list-len fns) 64)
-        (let* ((p1 (xa-air-m4b-thin-pass fns tc thin t room nil nil))
-               (p2 (xa-air-m4b-thin-pass (nth 0 p1) tc thin nil (nth 1 p1) (nth 2 p1) nil)))
-          (if (nth 2 p2) (nth 0 p2) nil))
-        (let* ((bks (xa-air-lpt-partition (xa-air-m4b-inl-weight-idx fns 0 nil) 16))
-               (rv (pmap-vec xa-air-m4b-air-inl-worker (xa-air-m4b-air-inl-tasks bks tc thin nil)))
-               (emap (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map))))
-          (if (fx= (map-len emap) 0)
-            nil
-            (let* ((p1 (xa-air-m4b-thin-pick fns 0 emap t room nil nil))
-                   (p2 (xa-air-m4b-thin-pick (nth 0 p1) 0 emap nil (nth 1 p1) (nth 2 p1) nil)))
-              (if (nth 2 p2) (nth 0 p2) nil))))))))
+      (cond
+        ((fx<= room 0) nil)
+        ((fx< (xa-list-len fns) 64)
+         (let* ((p1 (xa-air-m4b-thin-pass fns tc thin t room nil nil))
+                (p2 (xa-air-m4b-thin-pass (nth 0 p1) tc thin nil (nth 1 p1) (nth 2 p1) nil)))
+           (if (nth 2 p2) (nth 0 p2) nil)))
+        (t
+         (let* ((bks (xa-air-lpt-partition (xa-air-m4b-inl-weight-idx fns 0 nil) 16))
+                (rv (pmap-vec xa-air-m4b-air-inl-worker (xa-air-m4b-air-inl-tasks bks tc thin nil)))
+                (emap (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map))))
+           (if (fx= (map-len emap) 0)
+             nil
+             (let* ((p1 (xa-air-m4b-thin-pick fns 0 emap t room nil nil))
+                    (p2 (xa-air-m4b-thin-pick (nth 0 p1) 0 emap nil (nth 1 p1) (nth 2 p1) nil)))
+               (if (nth 2 p2) (nth 0 p2) nil)))))))))
 
 ;; Pre-plist stages of `xa-air-opt-h-inline-m4b-fns` using parallel local inlining: everything through `mv-stamp`,
 ;; stopping before `xa-air-ipa-plist-mod` (which only stamps `(kind list)` facts and never changes AIR instruction count).

@@ -1856,7 +1856,9 @@ def xa_air_m4b_inline_thin_phase(fns, tc, thin, rt_est):
         return None
     else:
         room = al_wrap((al_wrap((6 * al_wrap((xa_air_m4b_fns_insts(fns, 0) + rt_est)))) // 100))
-        if (xa_list_len(fns) < 64):
+        if (room <= 0):
+            return None
+        elif (xa_list_len(fns) < 64):
             p1 = xa_air_m4b_thin_pass(fns, tc, thin, True, room, None, None)
             p2 = xa_air_m4b_thin_pass(nth(0, p1), tc, thin, None, nth(1, p1), nth(2, p1), None)
             if al_truthy(nth(2, p2)):
