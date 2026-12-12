@@ -270,22 +270,26 @@
                  (let* ((work (sv/dw-vec-collect-stripe-work tbl pred))
                         (nw0 (pvec-len work))
                         (w (au/dw-clamp-workers nw nw0)))
-                   (if (fx<= w 1)
-                     (match (sv/dw-vec-filter-work-slice sc work pred 0 nw0)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok items) (av/dw-vec-grp-finalize (av/dw-vec-grp-slice gpl items 0 (pvec-len items)))))
-                     (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
-                            (wres (pmap (lambda ((rg (pair i64 i64)))
-                                          (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
-                                            ((res/Err e) (res/Err e))
-                                            ((res/Ok items) (res/Ok (av/dw-vec-grp-slice gpl items 0 (pvec-len items))))))
-                                        ranges)))
-                       (match (fj/dw-fj-unwrap-grp wres nil)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok gs)
-                          (if (null gs)
-                            (res/Ok nil)
-                            (av/dw-vec-grp-finalize (par-merge-grps w gpl gs))))))))))))))))
+                   (cond
+                     ((fx<= (av/dwgrpplan-cap0 gpl) 256)
+                      (pex/dw-par-grp-small-blks w sc work pred gpl))
+                     ((fx<= w 1)
+                      (match (sv/dw-vec-filter-work-slice sc work pred 0 nw0)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok items) (av/dw-vec-grp-finalize (av/dw-vec-grp-slice gpl items 0 (pvec-len items))))))
+                     (t
+                      (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
+                             (wres (pmap (lambda ((rg (pair i64 i64)))
+                                           (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
+                                             ((res/Err e) (res/Err e))
+                                             ((res/Ok items) (res/Ok (av/dw-vec-grp-slice gpl items 0 (pvec-len items))))))
+                                         ranges)))
+                        (match (fj/dw-fj-unwrap-grp wres nil)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok gs)
+                           (if (null gs)
+                             (res/Ok nil)
+                             (av/dw-vec-grp-finalize (par-merge-grps w gpl gs)))))))))))))))))
 
   ;; Helper: build range-pruned stripe worklist for probe side using build HT [bmin..bmax] (100% sound for INNER/SEMI!).
   (def- probe-range-work ((ltbl c/DwTable) (lpred (? p/DwPred)) (lk i64) (bmin i64) (bmax i64) (use-rng bool))
@@ -1734,64 +1738,60 @@
          ((res/Err e) (res/Err e))
          ((res/Ok mtbl) (if (null mtbl) (sv/dw-vec-eval-plan cfg tables pl) (par-agg-on-table nw cfg tables inp mtbl nil gcs aggs)))))))
 
-  ;; Unwrap optional PlanFilter around a multi-way join spine -> (inner-plan . pred-or-nil).
-  (def- mp-unwrap-filter ((inp p/DwPlan)) -> (pair p/DwPlan (? p/DwPred))
-    (match inp ((p/PlanFilter jn fp) (cons jn fp)) (_ (cons inp nil))))
+  ;; Evaluate a PlanWith CTE at nw=1 preserving both max-steps enforcement on joins (via sv/dw-vec-eval-table first!)
+  ;; and DwValI32 + fixed-block T=1==T=W parity on PlanHashAgg / PlanLimit(PlanHashAgg) CTEs.
+  (def- eval-serial-cte ((cfg s/DwExecConfig) (tables (map str c/DwTable)) (nm str) (cns (pvec str)) (cte p/DwPlan))
+                        -> (res/Result c/DwTable s/DwErr) !actors
+    (match (sv/dw-vec-eval-table cfg tables cte)
+      ((res/Err e) (res/Err e))
+      ((res/Ok mct)
+       (if (not (null mct))
+         (res/Ok (sv/dw-vec-rename-table mct nm cns))
+         (match cte
+           ((p/PlanHashAgg _ _ _)
+            (match (par-eval-table 1 cfg tables cte)
+              ((res/Err e) (res/Err e))
+              ((res/Ok mct2)
+               (if (not (null mct2))
+                 (res/Ok (sv/dw-vec-rename-table mct2 nm cns))
+                 (match (try-serial-mp cfg tables cte)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok crs) (res/Ok (re/dw-rows->table nm cns crs))))))))
+           ((p/PlanLimit (p/PlanHashAgg (p/PlanScan tn proj pred) gcs aggs) lim off)
+            (if (not (map-has tables tn))
+              (res/Err (s/DwErrNotFound (cat "table not found: " tn)))
+              (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
+                     (tbl (map-get-or tables tn (c/dw-table-from-stripes empty-sc (pvec-empty)))))
+                (if (sv/dw-vec-identity-proj-p proj (s/dw-schema-col-count (c/dwtable-schema tbl)))
+                  (match (par-agg-on-table 1 cfg tables (p/PlanScan tn proj pred) tbl pred gcs aggs)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok rs) (res/Ok (re/dw-rows->table nm cns (au/dw-slice-rows rs off lim nil)))))
+                  (match (try-serial-mp cfg tables cte)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok crs) (res/Ok (re/dw-rows->table nm cns crs))))))))
+           (_
+            (match (try-serial-mp cfg tables cte)
+              ((res/Err e) (res/Err e))
+              ((res/Ok crs) (res/Ok (re/dw-rows->table nm cns crs))))))))))
 
-  ;; True iff `inp` (after optional PlanFilter) is a >= 2-join multi-probe spine (never matches a bare PlanScan!).
-  (def- mp-spine-2p ((inp p/DwPlan)) -> bool
-    (let ((sp (au/dw-mp-spine (car (mp-unwrap-filter inp)) nil)))
-      (and (not (null sp)) (not (null (cdr sp))) (not (null (cdr (cdr sp)))))))
-
-  ;; True iff `inp` is a filtered PlanScan eligible for global Q6 fixed-block reduction.
-  (def- scan-filt-p ((inp p/DwPlan)) -> bool
-    (match inp ((p/PlanScan _ _ pp) (not (null pp))) (_ nil)))
-
-  ;; True iff `pl` has a >= 2-join spine or filtered global Scan agg (Q6) at its leaf; keeps PlanLimit(PlanScan)
-  ;; and grouped fused Top-K shapes on sv/dw-vec-eval-plan so serial early-termination and fused Top-K are preserved!
-  (def- serial-mp-or-q6-p ((pl p/DwPlan)) -> bool
-    (match pl
-      ((p/PlanWith _ _ _ body) (serial-mp-or-q6-p body))
-      ((p/PlanProject inp _ _) (serial-mp-or-q6-p inp))
-      ((p/PlanLimit inp _ _) (serial-mp-or-q6-p inp))
-      ((p/PlanFilter inp _) (serial-mp-or-q6-p inp))
-      ((p/PlanDistinct inp) (serial-mp-or-q6-p inp))
-      ((p/PlanWindow inp _) (serial-mp-or-q6-p inp))
-      ((p/PlanSort inp _) (serial-mp-or-q6-p inp))
-      ((p/PlanTopN inp _ _ _) (serial-mp-or-q6-p inp))
-      ((p/PlanHashAgg inp gcs _) (or (and (fx= (pvec-len gcs) 0) (scan-filt-p inp)) (mp-spine-2p inp)))
-      (_ nil)))
-
-  ;; Evaluate a filtered global PlanScan agg at nw=1 via fixed data-block reduction (or fall back to sv/dw-vec-eval-plan).
-  (def- try-serial-scan-glob ((cfg s/DwExecConfig) (tables (map str c/DwTable)) (tn str) (proj (pvec i64)) (pred (? p/DwPred))
-                              (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)) (orig p/DwPlan))
-                             -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
-    (if (and (fx= (pvec-len gcs) 0) (not (null pred)) (map-has tables tn))
-      (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
-             (tbl (map-get-or tables tn (c/dw-table-from-stripes empty-sc (pvec-empty))))
-             (sc (c/dwtable-schema tbl)))
-        (if (sv/dw-vec-identity-proj-p proj (s/dw-schema-col-count sc))
-          (pex/dw-par-glob-filt-agg 1 cfg tables (p/PlanScan tn proj pred) tbl sc (c/dwtable-stripes tbl) pred gcs aggs)
-          (sv/dw-vec-eval-plan cfg tables orig)))
-      (sv/dw-vec-eval-plan cfg tables orig)))
-
-  ;; Run Q6 & >= 2-way unique-key join+agg at nw=1 through the same fixed data-block reduction trees as nw>1.
-  ;; Always evaluates PlanWith CTEs via par-eval-table 1 first so scan & aggregate CTEs preserve DwValI32 types
-  ;; even when the outer query is a simple projection; leaves non-Q5/Q6 LIMIT/Top-K plans on sv/dw-vec-eval-plan.
+  ;; Run Q6, PlanWith CTEs, PlanSetOp branches & >= 2-way unique-key join+agg at nw=1 with exact T=1 == T=W parity,
+  ;; preserving max-steps join enforcement and leaving non-Q5/Q6 LIMIT/Top-K plans on sv/dw-vec-eval-plan.
   (def- try-serial-mp ((cfg s/DwExecConfig) (tables (map str c/DwTable)) (pl p/DwPlan))
                       -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
     (match pl
       ((p/PlanWith nm cns cte body)
-       (match (par-eval-table 1 cfg tables cte)
+       (match (eval-serial-cte cfg tables nm cns cte)
          ((res/Err e) (res/Err e))
-         ((res/Ok mct)
-          (if (not (null mct))
-            (try-serial-mp cfg (map-put tables nm (sv/dw-vec-rename-table mct nm cns)) body)
-            (match (sv/dw-vec-eval-plan cfg tables cte)
-              ((res/Err e) (res/Err e))
-              ((res/Ok crs) (try-serial-mp cfg (map-put tables nm (re/dw-rows->table nm cns crs)) body)))))))
+         ((res/Ok ctbl) (try-serial-mp cfg (map-put tables nm ctbl) body))))
+      ((p/PlanSetOp op l r)
+       (match (try-serial-mp cfg tables l)
+         ((res/Err e) (res/Err e))
+         ((res/Ok lrs)
+          (match (try-serial-mp cfg tables r)
+            ((res/Err e) (res/Err e))
+            ((res/Ok rrs) (res/Ok (re/dw-exec-setop-rows op lrs rrs)))))))
       (_
-       (if (not (serial-mp-or-q6-p pl))
+       (if (not (pex/dw-serial-mp-or-q6-p pl))
          (sv/dw-vec-eval-plan cfg tables pl)
          (match pl
            ((p/PlanProject inp es _)
@@ -1816,9 +1816,9 @@
             (match (try-serial-mp cfg tables inp)
               ((res/Err e) (res/Err e)) ((res/Ok rs) (res/Ok (sv/dw-vec-topn-rows rs keys lim off)))))
            ((p/PlanHashAgg (p/PlanScan tn proj pred) gcs aggs)
-            (try-serial-scan-glob cfg tables tn proj pred gcs aggs pl))
+            (pex/dw-try-serial-scan-glob cfg tables tn proj pred gcs aggs pl))
            ((p/PlanHashAgg inp gcs aggs)
-            (let ((uf (mp-unwrap-filter inp)))
+            (let ((uf (pex/dw-mp-unwrap-filter inp)))
               (match (try-par-fj-mp-agg 1 cfg tables (car uf) (cdr uf) gcs aggs nil 0 0)
                 ((res/Err e) (res/Err e))
                 ((res/Ok pr) (if (car pr) (res/Ok (cdr pr)) (sv/dw-vec-eval-plan cfg tables pl))))))
