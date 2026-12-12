@@ -124,6 +124,14 @@
              (mu2 (f64+ mu (f64/ d (f64 (fx+ i 1))))))
         (welford-scaled x (fx+ i 1) n mu2 (f64+ m2 (f64* d (f64- xi mu2))) inv))))
 
+  ;; Direct-division Welford fallback when big is subnormal and 1.0 / big overflows to +Inf.
+  (def- welford-div ((x f64-vec) (i i64) (n i64) (mu f64) (m2 f64) (big f64)) -> (pair f64 f64)
+    (if (fx>= i n) (cons mu m2)
+      (let* ((xi (f64/ (f64-vec-ref x i) big))
+             (d (f64- xi mu))
+             (mu2 (f64+ mu (f64/ d (f64 (fx+ i 1))))))
+        (welford-div x (fx+ i 1) n mu2 (f64+ m2 (f64* d (f64- xi mu2))) big))))
+
   ;; Fused 4x-unrolled max(|x|) and sum(x) in one pass with #505 BCE (identical across x86-64 and AArch64).
   (def- max-abs-and-sum ((x f64-vec) (i i64) (end4 i64) (n i64) (mx f64) (sm f64)) -> (pair f64 f64)
     (if (fx>= i end4)
@@ -183,7 +191,8 @@
            (need-scale (or (f64> big 1e140) (and (f64> big 0.0) (f64< big 1e-140))))
            (z (sb/norm-inv-cdf alpha)))
       (if need-scale
-        (let* ((w (welford-scaled pnl 0 n 0.0 0.0 (f64/ 1.0 big)))
+        (let* ((inv (f64/ 1.0 big))
+               (w (if (fin-m inv) (welford-scaled pnl 0 n 0.0 0.0 inv) (welford-div pnl 0 n 0.0 0.0 big)))
                (mu (f64* big (car w)))
                (sd (f64* big (f64sqrt (f64/ (cdr w) (f64 (fx- n 1)))))))
           (make-riskmeasure (f64+ (f64- 0.0 mu) (f64* sd z))

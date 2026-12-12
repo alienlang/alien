@@ -380,14 +380,21 @@
 (def- pnl-sample ((v !f64-vec) (i i64) (n i64)) -> f64-vec
   (if (fx>= i n) v (pnl-sample (put v i (f64- (f64* 10.0 (f64/ (f64 (fxmod (fx* i 7919) 1000)) 1000.0)) 5.5)) (fx+ i 1) n)))
 
-;; Historical and Gaussian VaR/CVaR against values computed independently with NumPy and SciPy.
+;; Historical, Gaussian, and subnormal-scale Gaussian VaR/CVaR regressions.
 (def- risk-pin ((pnl f64-vec)) -> bool
   (match (qt/risk-var-cvar pnl 0.99 'historical)
     ((res/Ok h)
      (match (qt/risk-var-cvar pnl 0.99 'parametric)
-       ((res/Ok g) (and (near "historical VaR" (qt/riskmeasure-var h) 5.41 1e-12) (near "historical CVaR" (qt/riskmeasure-cvar h) 5.455 1e-12)
-                        (near "Gaussian VaR" (qt/riskmeasure-var g) 7.22394481143021 1e-12)
-                        (near "Gaussian CVaR" (qt/riskmeasure-cvar g) 8.202656681946486 1e-12)))
+       ((res/Ok g)
+        (match (qt/risk-var-cvar (f64-vec-from-list '(1e-310 2e-310 3e-310 4e-310)) 0.95 'parametric)
+          ((res/Ok gs)
+           (and (near "historical VaR" (qt/riskmeasure-var h) 5.41 1e-12)
+                (near "historical CVaR" (qt/riskmeasure-cvar h) 5.455 1e-12)
+                (near "Gaussian VaR" (qt/riskmeasure-var g) 7.22394481143021 1e-12)
+                (near "Gaussian CVaR" (qt/riskmeasure-cvar g) 8.202656681946486 1e-12)
+                (near "subnormal Gaussian VaR" (f64/ (qt/riskmeasure-var gs) 1e-310) -0.3765031015072578 1e-8)
+                (near "subnormal Gaussian CVaR" (f64/ (qt/riskmeasure-cvar gs) 1e-310) 0.16295078382869382 1e-8)))
+          ((res/Err e) (error e))))
        ((res/Err e) (error e))))
     ((res/Err e) (error e))))
 

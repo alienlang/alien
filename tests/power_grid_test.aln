@@ -476,6 +476,42 @@
       (cat "seq=" (str (num/max-f (num/max-f e3p eslg) (num/max-f ell edlg))) ",ffv=ok")
       (error "fault-seq-and-ffv failed"))))
 
+;; Builds a diagonally dominant n x n complex sequence admittance matrix for trampoline inversion tests.
+(def- diag-dom-y ((v !f64-vec) (r i64) (c i64) (n i64)) -> f64-vec
+  (cond
+    ((fx>= r n) v)
+    ((fx>= c n) (diag-dom-y v (fx+ r 1) 0 n))
+    (t (let* ((k (fxshl (fx+ (fx* r n) c) 1))
+              (re (cond ((fx= r c) 4.0) ((or (fx= (fx- r c) 1) (fx= (fx- c r) 1)) -0.5) (t 0.0)))
+              (im (cond ((fx= r c) -12.0) ((or (fx= (fx- r c) 1) (fx= (fx- c r) 1)) 2.0) (t 0.0))))
+         (diag-dom-y (f64-vec-set (f64-vec-set v k re) (fx+ k 1) im) r (fx+ c 1) n)))))
+
+;; Computes (Y * Z)[i, j] for general n x n complex row-major matrices.
+(def- mat-mul-ij ((a f64-vec) (b f64-vec) (n i64) (i i64) (j i64) (k i64) (re f64) (im f64)) -> (values f64 f64)
+  (if (fx>= k n) (values re im)
+    (let* ((ia (fxshl (fx+ (fx* i n) k) 1)) (ib (fxshl (fx+ (fx* k n) j) 1))
+           (ar (f64-vec-ref a ia)) (ai (f64-vec-ref a (fx+ ia 1)))
+           (br (f64-vec-ref b ib)) (bi (f64-vec-ref b (fx+ ib 1))))
+      (mat-mul-ij a b n i j (fx+ k 1)
+        (f64+ re (f64- (f64* ar br) (f64* ai bi)))
+        (f64+ im (f64+ (f64* ar bi) (f64* ai br)))))))
+
+;; Computes max |Y * Z - I| across all n*n entries for general n.
+(def- inverse-check-n ((a f64-vec) (b f64-vec) (n i64) (i i64) (j i64) (err f64)) -> f64
+  (cond
+    ((fx>= i n) err)
+    ((fx>= j n) (inverse-check-n a b n (fx+ i 1) 0 err))
+    (t (bind ((re f64) (im f64)) (mat-mul-ij a b n i j 0 0.0 0.0)
+         (let ((dr (num/abs (f64- re (if (fx= i j) 1.0 0.0)))) (di (num/abs im)))
+           (inverse-check-n a b n i (fx+ j 1) (num/max-f err (num/max-f dr di))))))))
+
+;; Verifies n=36 sequence-zbus inversion crosses the Wasm32 trampoline boundary accurately (||Y*Z - I|| <= 1e-13).
+(def- fault-trampoline-check ((lim c/PowerLimits)) -> f64
+  (let* ((n 36) (y (diag-dom-y (f64-vec-make (fx* 2 (fx* n n)) 0.0) 0 0 n))
+         (z (ok (sc/power-sequence-zbus n (f64-vec-scale y 0.6) y (f64-vec-scale y 0.9) lim)))
+         (zp (sc/powersequence-pos z)) (err (inverse-check-n y zp n 0 0 0.0)))
+    (if (f64< err 1e-13) err (error (cat "trampoline YZ error too large: " (str err))))))
+
 ;; Reports deterministic error evidence and the actual step counts for both IEEE cases.
 (def main () -> str
   (let ((lim (c/power-default-limits)))
@@ -483,4 +519,4 @@
       (ieee (vec 2 1 1 0 0 0 0 0 0) (bus9) (ends9) (line9) lim) " "
       (ieee (vec 2 1 1 0 0 1 0 1 0 0 0 0 0 0) (bus14) (ends14) (line14) lim) " "
       (sensitivities lim) " " (opf3 lim) " " (opf14 lim) " " (opf14-linear lim) " "
-      (faults lim) " " (fault-seq-and-ffv lim) " ALL_TESTS_PASSED")))
+      (faults lim) " " (fault-seq-and-ffv lim) " tramp=" (str (fault-trampoline-check lim)) " ALL_TESTS_PASSED")))
