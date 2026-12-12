@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 95 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 113 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2360,7 +2360,14 @@ func xavAmirCallPostSt(ins []any, prevIns any, st XaiAmirSt, fnName string, tgt 
 	keep := ((wcall ^ 65535) & 65535)
 	nauxFx := func() any {
 		csFx := (alShr(aux1, 16) & 49160)
-		if alTruthy(xavRtFxRetP(tgt)) {
+		if (alTruthy(xavRtFxRetP(tgt)) ||
+			(alTruthy(writesRax) &&
+				(!alTruthy(isF64abiTgt)) &&
+				stringp(tgt) &&
+				alTruthy(func() any {
+					fxm := xavRtTbl(rtTbls, 22, nil)
+					return ((!(fxm == nil)) && alHas(fxm, xavNormCalleeFn(tgt)))
+				}()))) {
 			return (csFx | 1)
 		} else {
 			return csFx
@@ -3854,8 +3861,30 @@ func xavAmirBlockSuccs(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist
 	return succs, isJtbl, err, disp
 }
 
+// Refine each rbp slot offset in `slots` to `'fx` when it currently holds a tagged Alien value (`nil`, `'nfx`, `'nfx-nil`, `'fx`).
+// local
+func xavAmirRefineFxSlots(slots XaiIntList, rs XaiRslotsMap) XaiRslotsMap {
+	if (slots == nil) {
+		return rs
+	} else {
+		off := alHead(slots)
+		rtag := xavRsGet(rs, off)
+		rs1 := func() any {
+			if ((rtag == nil) ||
+				alEq(rtag, alSym("nfx")) ||
+				alEq(rtag, alSym("nfx-nil")) ||
+				alEq(rtag, alSym("fx"))) {
+				return xavRsPut(rs, off, alSym("fx"))
+			} else {
+				return rs
+			}
+		}()
+		return xavAmirRefineFxSlots(alTail(slots), rs1)
+	}
+}
+
 // Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance, `nfx`, value kinds and the re-tested frame
-// slot `fx-slot` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
+// slots `fx-slots` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
 // / `mv-marker-ok` (4096) along `fall-blk`.
 func xavAmirMakeEdgesFx(succs XaiIntList, st XaiAmirSt, fallBlk int64, fxBlk int64, fxMask int64, fxSlot any, zBlk int64, zMask int64, catchFallP bool, mvFallP bool, acc XaiEdgeList) XaiEdgeList {
 	if (succs == nil) {
@@ -3897,17 +3926,12 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st XaiAmirSt, fallBlk int64, fxBlk int
 				}()
 				nnfx := func() any { if alTruthy(doFx) { return (alAt(st, 9) & nfxm) }; return alAt(st, 9) }()
 				nvk := func() any { if alTruthy(doFx) { return xavVkFxMaskLoop(alAt(st, 5), fvm, 0) }; return alAt(st, 5) }()
-				rtag := func() any { if (alTruthy(doFx1) && (!(fvm == 0)) && (!(fxSlot == nil))) { return xavRsGet(alAt(st, 6), fxSlot) }; return true }()
 				nrs := func() any {
-					if (alTruthy(doFx1) &&
-						(!(fvm == 0)) &&
-						(!(fxSlot == nil)) &&
-						alTruthy(xavFlagPm(fl0, 1)) &&
-						((rtag == nil) ||
-							alEq(rtag, alSym("nfx")) ||
-							alEq(rtag, alSym("nfx-nil")) ||
-							alEq(rtag, alSym("fx")))) {
-						return xavRsPut(alAt(st, 6), fxSlot, alSym("fx"))
+					if (alTruthy(doFx1) && (!(fvm == 0)) && (!(fxSlot == nil)) && alTruthy(xavFlagPm(fl0, 1))) {
+						return xavAmirRefineFxSlots(
+							func() any { if pairp(fxSlot) { return fxSlot }; return []any{fxSlot} }(),
+							alAt(st, 6),
+						)
 					} else {
 						return alAt(st, 6)
 					}
@@ -4626,7 +4650,7 @@ func xavAmirWlRun(nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []any, l2b Xa
 // runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
 // with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
 // (xav-cfe-en-p; only a reader's self transfers consult it).
-// Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 22-slot vec `rt-tbls`.
+// Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 23-slot vec `rt-tbls` (slot 22 = `fn-fxret`).
 // local
 func xavAmirFnRtTbls(rtTbls any, fnName string) []any {
 	mnhr := xavRtTbl(rtTbls, 5, nil)
@@ -4637,6 +4661,7 @@ func xavAmirFnRtTbls(rtTbls any, fnName string) []any {
 	t2b := func() any { if ((!(t2m == nil)) && alHas(t2m, fnName)) { return alGet(t2m, fnName) }; return 0 }()
 	mip := xavRtTbl(rtTbls, 13, nil)
 	inIp := ((!(mip == nil)) && alHas(mip, fnName))
+	fxr := xavRtTbl(rtTbls, 22, nil)
 	if (vecp(rtTbls) && (alLen(rtTbls) >= 22)) {
 		return []any{
 			alAt(rtTbls, 0),
@@ -4661,6 +4686,7 @@ func xavAmirFnRtTbls(rtTbls any, fnName string) []any {
 			inRm,
 			t2b,
 			inIp,
+			fxr,
 		}
 	} else {
 		return []any{
@@ -4686,6 +4712,7 @@ func xavAmirFnRtTbls(rtTbls any, fnName string) []any {
 			inRm,
 			t2b,
 			inIp,
+			fxr,
 		}
 	}
 }
@@ -5063,6 +5090,7 @@ func xavVerifyAirFormRt(form any, rtTbls any) any {
 						fnMvmin1 := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavT2SeedRawMvMvmin(nth(4, form), lmod, fnMvmin, icache) }; return fnMvmin }()
 						mirNhr := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirComputeNhrSet(mirFns, xavRtTbl(rtTbls, 0, map[any]any{}), icache) }; return map[any]any{} }()
 						mirIpra := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirComputeIpra(mirFns, mirNhr, icache) }; return map[any]any{} }()
+						fnFxret := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirComputeFxret(mirFns, icache) }; return map[any]any{} }()
 						dumpNoTc := func() any { if ((!(mirFns == nil)) && (dupErr == nil) && (bErr == nil)) { return xavAmirDumpNoTcP(mirFns) }; return nil }()
 						tbls := []any{
 							xavRtTbl(rtTbls, 0, map[any]any{}),
@@ -5087,6 +5115,7 @@ func xavVerifyAirFormRt(form any, rtTbls any) any {
 							nil,
 							0,
 							nil,
+							fnFxret,
 						}
 						okM, msgM, mFns, mInsts := func() any {
 	if (mirFns == nil) {
@@ -5215,6 +5244,610 @@ func xavVerifyLispAirRt(comp string, lispPath string, td string, tag string, m4b
 		return nil, msgD, 0, 0, 0
 	} else {
 		return xavVerifyAirFileRt(ap, rtTbls)
+	}
+}
+
+// True when `v` is an exact integer (never f64) whose low 3 bits are zero (a tagged fixnum / 8-byte aligned offset).
+// local
+func xavFxretImm8P(v any) bool {
+	return (numberp(v) && (!f64p(v)) && alEqual(alMod(v, 8), 0))
+}
+
+// True when GPR `r` (0..15) is marked proven low-3-bits-zero in 16-bit mask `fxm`.
+// local
+func xavFxretHasP(fxm int64, r any) bool {
+	return (alTruthy(fixnump(r)) && (r >= 0) && (r < 16) && (!((fxm & xavBitm(r)) == 0)))
+}
+
+// Set GPR `r`'s bit in `fxm`, never marking rsp (4) or rbp (5) as fixnums.
+// local
+func xavFxretSet(fxm int64, r any) int64 {
+	if (alTruthy(fixnump(r)) && (r >= 0) && (r < 16) && (!(r == 4)) && (!(r == 5))) {
+		return (fxm | xavBitm(r))
+	} else {
+		return fxm
+	}
+}
+
+// Step `fxm` across one non-call MIR instruction (fail closed via xav-gpr-write-superset on every unmodeled opcode).
+// local
+func xavFxretStepNoncall(ins []any, fxm int64) int64 {
+	op := alHead(ins)
+	base := (fxm & ((xavGprWriteSuperset(ins) ^ 65535) & 65535))
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 1:
+		if alTruthy(xavFxretHasP(fxm, xavI2(ins))) {
+			return xavFxretSet(base, xavI1(ins))
+		} else {
+			return base
+		}
+	case 4:
+		if alTruthy(xavFxretImm8P(xavI2(ins))) {
+			return xavFxretSet(base, xavI1(ins))
+		} else {
+			return base
+		}
+	case 163:
+		d := xavI1(ins)
+		s := xavI2(ins)
+		if (alEqual(d, s) || (alTruthy(xavFxretHasP(fxm, d)) && alTruthy(xavFxretHasP(fxm, s)))) {
+			return xavFxretSet(base, d)
+		} else {
+			return base
+		}
+	case 23, 24, 25:
+		if (alTruthy(xavFxretHasP(fxm, xavI1(ins))) && alTruthy(xavFxretHasP(fxm, xavI2(ins)))) {
+			return xavFxretSet(base, xavI1(ins))
+		} else {
+			return base
+		}
+	case 26:
+		if (alTruthy(xavFxretHasP(fxm, xavI1(ins))) || alTruthy(xavFxretHasP(fxm, xavI2(ins)))) {
+			return xavFxretSet(base, xavI1(ins))
+		} else {
+			return base
+		}
+	case 11, 12, 32, 33:
+		if (alTruthy(xavFxretHasP(fxm, xavI1(ins))) && alTruthy(xavFxretImm8P(xavI2(ins)))) {
+			return xavFxretSet(base, xavI1(ins))
+		} else {
+			return base
+		}
+	case 31:
+		if (alTruthy(xavFxretHasP(fxm, xavI1(ins))) || alTruthy(xavFxretImm8P(xavI2(ins)))) {
+			return xavFxretSet(base, xavI1(ins))
+		} else {
+			return base
+		}
+	case 34:
+		sh := xavI2(ins)
+		if (alTruthy(xavFxretHasP(fxm, xavI1(ins))) || (alTruthy(fixnump(sh)) && ((sh & 63) >= 3))) {
+			return xavFxretSet(base, xavI1(ins))
+		} else {
+			return base
+		}
+	case 56:
+		if alTruthy(xavFxretHasP(fxm, xavI1(ins))) {
+			return xavFxretSet(base, xavI1(ins))
+		} else {
+			return base
+		}
+	case 76:
+		if (alTruthy(xavFxretHasP(fxm, xavI2(ins))) && alTruthy(xavFxretHasP(fxm, xavI3(ins)))) {
+			return xavFxretSet(base, xavI2(ins))
+		} else {
+			return base
+		}
+	case 77:
+		if (alTruthy(xavFxretHasP(fxm, xavI2(ins))) || alTruthy(xavFxretImm8P(xavI3(ins)))) {
+			return xavFxretSet(base, xavI1(ins))
+		} else {
+			return base
+		}
+	case 14:
+		if (alTruthy(xavFxretHasP(fxm, xavI2(ins))) && alTruthy(xavFxretImm8P(xavI3(ins)))) {
+			return xavFxretSet(base, xavI1(ins))
+		} else {
+			return base
+		}
+	case 148:
+		sc := xavI4(ins)
+		if (alTruthy(xavFxretHasP(fxm, xavI2(ins))) &&
+			alTruthy(xavFxretImm8P(xavI5(ins))) &&
+			alTruthy(fixnump(sc)) &&
+			((sc >= 3) || alTruthy(xavFxretHasP(fxm, xavI3(ins))))) {
+			return xavFxretSet(base, xavI1(ins))
+		} else {
+			return base
+		}
+	default:
+		return base
+	}
+}
+
+// Execute basic block `[i, e)` under candidate fixnum-return set `fxset`: `(values trap-p fxm-out deps)`.
+// local
+func xavFxretExecBlk(i int64, e int64, imap XaiInstVec, fxm int64, fxset XaiStrSet, deps []any) (bool, int64, []any) {
+	if (i >= e) {
+		return nil, fxm, deps
+	} else {
+		ins := alAt(imap, i)
+		op := alHead(ins)
+		if (op == 9) {
+			tgt := xavI1(ins)
+			if alTruthy(xavTrapLabelP(tgt)) {
+				return true, 0, deps
+			} else if alTruthy(xavRtFxRetP(tgt)) {
+				return xavFxretExecBlk(alWrap((i + 1)), e, imap, ((fxm & 49160) | 1), fxset, deps)
+			} else if (stringp(tgt) &&
+				(!(alTruthy(xavStrEndsWithP(tgt, "$f64")))) &&
+				(!(alTruthy(xavStrStartsWithP(tgt, "rt_")))) &&
+				alHas(fxset, xavNormCalleeFn(tgt))) {
+				nt := xavNormCalleeFn(tgt)
+				return xavFxretExecBlk(alWrap((i + 1)), e, imap, ((fxm & 49160) | 1), fxset, alCons(nt, deps))
+			} else {
+				return xavFxretExecBlk(alWrap((i + 1)), e, imap, (fxm & 49160), fxset, deps)
+			}
+		} else if (op == 59) {
+			return xavFxretExecBlk(alWrap((i + 1)), e, imap, (fxm & 49160), fxset, deps)
+		} else {
+			return xavFxretExecBlk(alWrap((i + 1)), e, imap, xavFxretStepNoncall(ins, fxm), fxset, deps)
+		}
+	}
+}
+
+// Detect `[(25 r r2)] (13|31 r 7) [(140 cc f) (141 f)] (5|6 "e"|"ne" tgt)` at end of `[s, e)`: `(values zf-blk add-m)`.
+// local
+func xavFxretGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fall int64, nb int64) (int64, int64) {
+	i0 := alWrap((e - 1))
+	if (i0 <= s) {
+		return -1, 0
+	} else {
+		last := alAt(imap, i0)
+		lop := alHead(last)
+		if (!((lop == 5) || (lop == 6))) {
+			return -1, 0
+		} else {
+			cc := xavI1(last)
+			tgt := xavI2(last)
+			zfBlk := func() any {
+				if alEqual(cc, "e") {
+					return alMapGetOr(l2b, xavLblKey(tgt), -1)
+				} else if alEqual(cc, "ne") {
+					if (fall < nb) {
+						return fall
+					} else {
+						return -1
+					}
+				} else {
+					return -1
+				}
+			}()
+			if (zfBlk < 0) {
+				return -1, 0
+			} else {
+				k, killM := xavFxGuardPreJcc(imap, s, i0)
+				if (k < s) {
+					return -1, 0
+				} else {
+					ins1 := alAt(imap, k)
+					op1 := alHead(ins1)
+					r := func() any { if (((op1 == 13) || (op1 == 31)) && alEqual(xavI2(ins1), 7)) { return xavI1(ins1) }; return -1 }()
+					if (r < 0) {
+						return -1, 0
+					} else {
+						m0 := xavFxretSet(0, r)
+						m1 := func() any {
+							if ((k > s) &&
+								alTruthy(func() any {
+									p := alAt(imap, alWrap((k - 1)))
+									return ((alHead(p) == 25) && alEqual(xavI1(p), r))
+								}())) {
+								return xavFxretSet(m0, xavI2(alAt(imap, alWrap((k - 1)))))
+							} else {
+								return m0
+							}
+						}()
+						return zfBlk, (m1 & ((killM ^ 65535) & 65535))
+					}
+				}
+			}
+		}
+	}
+}
+
+// Join outgoing mask `fm` into block `sb` of `inm`, enqueueing `sb` onto `wl` when its MUST-mask changes.
+// local
+func xavFxretPush(sb int64, fm int64, inm []any, wl XaiIntList) ([]any, XaiIntList) {
+	old := alAt(inm, sb)
+	if (old == nil) {
+		return alPut(inm, sb, fm), alCons(sb, wl)
+	} else {
+		j := (old & fm)
+		if (j == old) {
+			return inm, wl
+		} else {
+			return alPut(inm, sb, j), alCons(sb, wl)
+		}
+	}
+}
+
+// Enqueue all local jump-table successors `succs` with mask `fm`.
+// local
+func xavFxretPushAll(succs XaiIntList, fm int64, inm []any, wl XaiIntList) ([]any, XaiIntList) {
+	if (succs == nil) {
+		return inm, wl
+	} else {
+		inm1, wl1 := xavFxretPush(alHead(succs), fm, inm, wl)
+		return xavFxretPushAll(alTail(succs), fm, inm1, wl1)
+	}
+}
+
+// Check whether a non-local tail transfer target `tgt` is a trap, proven fx runtime helper, or user fn in `fxset`.
+// local
+func xavFxretTailOk(tgt any, fxset XaiStrSet, deps []any) (bool, []any) {
+	if (alTruthy(xavTrapLabelP(tgt)) || alTruthy(xavRtFxRetP(tgt))) {
+		return true, deps
+	} else if (stringp(tgt) &&
+		(!(alTruthy(xavStrEndsWithP(tgt, "$f64")))) &&
+		(!(alTruthy(xavStrStartsWithP(tgt, "rt_")))) &&
+		alHas(fxset, xavNormCalleeFn(tgt))) {
+		return true, alCons(xavNormCalleeFn(tgt), deps)
+	} else {
+		return nil, deps
+	}
+}
+
+// Bounded forward MUST-dataflow worklist proving every reachable return/tail-call of one function returns a fixnum.
+// local
+func xavFxretWl(wl XaiIntList, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string, hasJt bool, jmap XaiJtblMap, fxset XaiStrSet, inm []any, deps []any, steps int64) (bool, []any) {
+	if (wl == nil) {
+		return true, deps
+	} else if (steps <= 0) {
+		return nil, nil
+	} else {
+		b := alHead(wl)
+		rem := alTail(wl)
+		rng := alAt(bmap, b)
+		s := alHead(rng)
+		e := alTail(rng)
+		fm0 := alAt(inm, b)
+		if (s >= e) {
+			if (alWrap((b + 1)) >= nb) {
+				return nil, nil
+			} else {
+				inm1, wl1 := xavFxretPush(alWrap((b + 1)), fm0, inm, rem)
+				return xavFxretWl(
+					wl1,
+					nb,
+					bmap,
+					imap,
+					llist,
+					l2b,
+					fnName,
+					hasJt,
+					jmap,
+					fxset,
+					inm1,
+					deps,
+					alWrap((steps - 1)),
+				)
+			}
+		} else {
+			trapP, fm, deps1 := xavFxretExecBlk(s, e, imap, fm0, fxset, deps)
+			if alTruthy(trapP) {
+				return xavFxretWl(
+					rem,
+					nb,
+					bmap,
+					imap,
+					llist,
+					l2b,
+					fnName,
+					hasJt,
+					jmap,
+					fxset,
+					inm,
+					deps1,
+					alWrap((steps - 1)),
+				)
+			} else {
+				last := alAt(imap, alWrap((e - 1)))
+				lop := alHead(last)
+				if (lop == 21) {
+					if alTruthy(xavFxretHasP(fm, 0)) {
+						return xavFxretWl(
+							rem,
+							nb,
+							bmap,
+							imap,
+							llist,
+							l2b,
+							fnName,
+							hasJt,
+							jmap,
+							fxset,
+							inm,
+							deps1,
+							alWrap((steps - 1)),
+						)
+					} else {
+						return nil, nil
+					}
+				} else if ((lop == 7) || (lop == 8)) {
+					tgt := xavI1(last)
+					tk := xavLblKey(tgt)
+					if alHas(l2b, tk) {
+						inm1, wl1 := xavFxretPush(alGet(l2b, tk), fm, inm, rem)
+						return xavFxretWl(
+							wl1,
+							nb,
+							bmap,
+							imap,
+							llist,
+							l2b,
+							fnName,
+							hasJt,
+							jmap,
+							fxset,
+							inm1,
+							deps1,
+							alWrap((steps - 1)),
+						)
+					} else {
+						tok, deps2 := xavFxretTailOk(tgt, fxset, deps1)
+						if alTruthy(tok) {
+							return xavFxretWl(
+								rem,
+								nb,
+								bmap,
+								imap,
+								llist,
+								l2b,
+								fnName,
+								hasJt,
+								jmap,
+								fxset,
+								inm,
+								deps2,
+								alWrap((steps - 1)),
+							)
+						} else {
+							return nil, nil
+						}
+					}
+				} else if ((lop == 5) || (lop == 6)) {
+					tgt := xavI2(last)
+					tk := xavLblKey(tgt)
+					fall := alWrap((b + 1))
+					if (fall >= nb) {
+						return nil, nil
+					} else {
+						zfBlk, addM := xavFxretGuardEdge(imap, s, e, l2b, fall, nb)
+						fmFall := func() any { if (fall == zfBlk) { return (fm | addM) }; return fm }()
+						inm1, wl1 := xavFxretPush(fall, fmFall, inm, rem)
+						if alHas(l2b, tk) {
+							tb := alGet(l2b, tk)
+							fmT := func() any { if (tb == zfBlk) { return (fm | addM) }; return fm }()
+							inm2, wl2 := xavFxretPush(tb, fmT, inm1, wl1)
+							return xavFxretWl(
+								wl2,
+								nb,
+								bmap,
+								imap,
+								llist,
+								l2b,
+								fnName,
+								hasJt,
+								jmap,
+								fxset,
+								inm2,
+								deps1,
+								alWrap((steps - 1)),
+							)
+						} else {
+							tok, deps2 := xavFxretTailOk(tgt, fxset, deps1)
+							if alTruthy(tok) {
+								return xavFxretWl(
+									wl1,
+									nb,
+									bmap,
+									imap,
+									llist,
+									l2b,
+									fnName,
+									hasJt,
+									jmap,
+									fxset,
+									inm1,
+									deps2,
+									alWrap((steps - 1)),
+								)
+							} else {
+								return nil, nil
+							}
+						}
+					}
+				} else if (lop == 60) {
+					succs, isJt, jerr, _ := xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJt, jmap)
+					if (alTruthy(isJt) && (jerr == nil)) {
+						inm1, wl1 := xavFxretPushAll(succs, fm, inm, rem)
+						return xavFxretWl(
+							wl1,
+							nb,
+							bmap,
+							imap,
+							llist,
+							l2b,
+							fnName,
+							hasJt,
+							jmap,
+							fxset,
+							inm1,
+							deps1,
+							alWrap((steps - 1)),
+						)
+					} else {
+						return nil, nil
+					}
+				} else {
+					if (alWrap((b + 1)) >= nb) {
+						return nil, nil
+					} else {
+						inm1, wl1 := xavFxretPush(alWrap((b + 1)), fm, inm, rem)
+						return xavFxretWl(
+							wl1,
+							nb,
+							bmap,
+							imap,
+							llist,
+							l2b,
+							fnName,
+							hasJt,
+							jmap,
+							fxset,
+							inm1,
+							deps1,
+							alWrap((steps - 1)),
+						)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Seed worklist root blocks `ks` (entry block 0 and all address-taken handler blocks) with conservative mask 0.
+// local
+func xavFxretSeedRoots(ks XaiIntList, inm []any) []any {
+	if (ks == nil) {
+		return inm
+	} else {
+		return xavFxretSeedRoots(alTail(ks), alPut(inm, alHead(ks), 0))
+	}
+}
+
+// Verify whether one MIR function entry `fe` always returns a fixnum under `fxset`: `(values ok deps)`.
+// local
+func xavFxretCheckFn(fe any, icache map[any]any, fxset XaiStrSet) (bool, []any) {
+	fnName := alStr(nth(0, fe))
+	idxRes := func() any { if alHas(icache, fnName) { return alGet(icache, fnName) }; return xavIndexFn(nth(4, fe)) }()
+	n := nth(0, idxRes)
+	imap := nth(1, idxRes)
+	bmap := nth(2, idxRes)
+	nb := nth(3, idxRes)
+	l2b := nth(4, idxRes)
+	llist := nth(5, idxRes)
+	if ((nb <= 0) || alTruthy(xavStrEndsWithP(fnName, "$f64"))) {
+		return nil, nil
+	} else {
+		hasJt := (xavListLen(fe) == 6)
+		jmap := func() any {
+			if alTruthy(hasJt) {
+				jok, _, jm, _ := xavAmirBuildJtblMap(nth(5, fe), l2b, fnName, map[any]any{}, map[any]any{})
+				if alTruthy(jok) {
+					return jm
+				} else {
+					return map[any]any{}
+				}
+			} else {
+				return map[any]any{}
+			}
+		}()
+		roots := alCons(0, mapKeys(xavEqAddrBlks(imap, 0, n, l2b, map[any]any{})))
+		inm := xavFxretSeedRoots(roots, vecMake(nb, nil))
+		return xavFxretWl(
+			roots,
+			nb,
+			bmap,
+			imap,
+			llist,
+			l2b,
+			fnName,
+			hasJt,
+			jmap,
+			fxset,
+			inm,
+			nil,
+			alWrap((1000 + alWrap((64 * nb)))),
+		)
+	}
+}
+
+// Seed the initial greatest-fixed-point candidate set with every non-$f64 user function entry in `fents`.
+// local
+func xavFxretInitSet(fents []any, acc XaiStrSet) XaiStrSet {
+	if (!pairp(fents)) {
+		return acc
+	} else if (!pairp(alHead(fents))) {
+		return xavFxretInitSet(alTail(fents), acc)
+	} else {
+		nm := alStr(nth(0, alHead(fents)))
+		return xavFxretInitSet(
+			alTail(fents),
+			func() any { if (alTruthy(xavStrEndsWithP(nm, "$f64")) || alTruthy(xavStrStartsWithP(nm, "rt_"))) { return acc }; return alPut(acc, nm, true) }(),
+		)
+	}
+}
+
+// True when every callee recorded in `deps` remains in `fxset`.
+// local
+func xavFxretDepsOkP(deps []any, fxset XaiStrSet) bool {
+	if (deps == nil) {
+		return true
+	} else if (!(alHas(fxset, alHead(deps)))) {
+		return nil
+	} else {
+		return xavFxretDepsOkP(alTail(deps), fxset)
+	}
+}
+
+// One pruning pass of `fn-fx-ret`, re-checking only functions on pass 1 or whose recorded callee deps shrank.
+// local
+func xavFxretPass(fents []any, icache map[any]any, fxset XaiStrSet, depm map[any]any, firstP bool, chg bool) (XaiStrSet, map[any]any, bool) {
+	if (!pairp(fents)) {
+		return fxset, depm, chg
+	} else {
+		fe := alHead(fents)
+		nm := func() any { if pairp(fe) { return alStr(nth(0, fe)) }; return "" }()
+		if ((!pairp(fe)) ||
+			(!(alHas(fxset, nm))) ||
+			((!alTruthy(firstP)) && alTruthy(xavFxretDepsOkP(alMapGetOr(depm, nm, nil), fxset)))) {
+			return xavFxretPass(alTail(fents), icache, fxset, depm, firstP, chg)
+		} else {
+			ok, deps := xavFxretCheckFn(fe, icache, fxset)
+			if alTruthy(ok) {
+				return xavFxretPass(alTail(fents), icache, fxset, alPut(depm, nm, deps), firstP, chg)
+			} else {
+				return xavFxretPass(alTail(fents), icache, alDel(fxset, nm), alDel(depm, nm), firstP, true)
+			}
+		}
+	}
+}
+
+// Iterate greatest-fixed-point `fn-fx-ret` pruning to convergence (fail closed to empty map if unconverged).
+// local
+func xavFxretFix(fents []any, icache map[any]any, fxset XaiStrSet, depm map[any]any, firstP bool, steps int64) XaiStrSet {
+	if (steps <= 0) {
+		return map[any]any{}
+	} else {
+		fx1, dm1, chg := xavFxretPass(fents, icache, fxset, depm, firstP, nil)
+		if alTruthy(chg) {
+			return xavFxretFix(fents, icache, fx1, dm1, nil, alWrap((steps - 1)))
+		} else {
+			return fx1
+		}
+	}
+}
+
+// Compute the sound greatest-fixed-point map of user functions in `fents` proven to always return a tagged fixnum.
+func xavAmirComputeFxret(fents []any, icache map[any]any) XaiStrSet {
+	s0 := xavFxretInitSet(fents, map[any]any{})
+	if (alLen(s0) == 0) {
+		return s0
+	} else {
+		return xavFxretFix(fents, icache, s0, map[any]any{}, true, 32)
 	}
 }
 
