@@ -1,8 +1,9 @@
 /* CPU dispatch test (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.1 and 10.2). Checks the tier that
  * detection plus selection picks for the running CPU against the expected name (under qemu-aarch64:
  * cortex-a53 -> neon, cortex-a76 -> dotprod, max -> i8mm), checks forced hwcap masks including I8MM
- * without DotProd (-> neon), checks every compiled-in tier table slot, and runs all 13 entry points
- * of the detected tier bit-for-bit against scalar. Usage: dispatch_test EXPECTED_TIER [DOTPROD I8MM] */
+ * without DotProd (-> neon), checks every compiled-in tier table slot, and runs every active entry
+ * point of the detected tier bit-for-bit against scalar (including batched n_rg={9,16}, m={1,4,5,8},
+ * Layout-0/Layout-3 strides, -128*-128, -0.0 scales, and Q6_K extremes). Usage: dispatch_test EXPECTED_TIER [DOTPROD I8MM] */
 #include "harness_io.h"
 
 #include "ampk_kernels.h"
@@ -81,12 +82,13 @@ static int check_tables(void) {
            w->dot_q8_0 != ampk_dot_q8_0_a8_32_wasm || w->dot_q4_0 != ampk_dot_q4_0_a8_32_wasm ||
            w->dot_q8_0_l1 != ampk_dot_q8_0_l1_a8_32_wasm || w->dot_q8_0_l1_mt != ampk_dot_q8_0_l1_mt_a8_32_wasm ||
            w->dot_q4_0_l1 != ampk_dot_q4_0_l1_a8_32_wasm || w->dot_q4_0_l1_mt != ampk_dot_q4_0_l1_mt_a8_32_wasm ||
-           w->dot_q8_0_l2 != ampk_dot_q8_0_l2_a8_32_wasm || w->dot_q8_0_l2_rg != NULL || w->dot_q4_0_l2 != ampk_dot_q4_0_l2_a8_32_wasm ||
+           w->dot_q8_0_l2 != ampk_dot_q8_0_l2_a8_32_wasm || w->dot_q8_0_l2_rg != ampk_dot_q8_0_l2_rg_a8_32_wasm ||
+           w->dot_q4_0_l2 != ampk_dot_q4_0_l2_a8_32_wasm ||
            w->dot_q4_k != ampk_dot_q4_k_a8_256_wasm || w->dot_q4_k_l3 != ampk_dot_q4_k_l3_a8_256_wasm ||
            w->dot_q4_k_mt != ampk_dot_q4_k_mt_a8_256_wasm ||
            w->dot_q6_k != ampk_dot_q6_k_a8_256_wasm || w->dot_q6_k_l3 != ampk_dot_q6_k_l3_a8_256_wasm ||
            w->dot_q6_k_mt != ampk_dot_q6_k_mt_a8_256_wasm ||
-           w->dot_q4_k_4r != NULL || w->dot_q6_k_4r != NULL ||
+           w->dot_q4_k_4r != ampk_dot_q4_k_4r_a8_256_wasm || w->dot_q6_k_4r != ampk_dot_q6_k_4r_a8_256_wasm ||
            w->dot_f32 != ampk_dot_f32_wasm;
 #if defined(__wasm_relaxed_simd__) || defined(AMPK_WASM_RELAXED_BUILD)
     const ampk_tier *r = &ampk_tier_wasm_relaxed;
@@ -94,12 +96,13 @@ static int check_tables(void) {
            r->dot_q8_0 != ampk_dot_q8_0_a8_32_wasm || r->dot_q4_0 != ampk_dot_q4_0_a8_32_wasm_relaxed ||
            r->dot_q8_0_l1 != ampk_dot_q8_0_l1_a8_32_wasm || r->dot_q8_0_l1_mt != ampk_dot_q8_0_l1_mt_a8_32_wasm ||
            r->dot_q4_0_l1 != ampk_dot_q4_0_l1_a8_32_wasm_relaxed || r->dot_q4_0_l1_mt != ampk_dot_q4_0_l1_mt_a8_32_wasm_relaxed ||
-           r->dot_q8_0_l2 != ampk_dot_q8_0_l2_a8_32_wasm || r->dot_q8_0_l2_rg != NULL || r->dot_q4_0_l2 != ampk_dot_q4_0_l2_a8_32_wasm_relaxed ||
+           r->dot_q8_0_l2 != ampk_dot_q8_0_l2_a8_32_wasm || r->dot_q8_0_l2_rg != ampk_dot_q8_0_l2_rg_a8_32_wasm ||
+           r->dot_q4_0_l2 != ampk_dot_q4_0_l2_a8_32_wasm_relaxed ||
            r->dot_q4_k != ampk_dot_q4_k_a8_256_wasm_relaxed || r->dot_q4_k_l3 != ampk_dot_q4_k_l3_a8_256_wasm_relaxed ||
            r->dot_q4_k_mt != ampk_dot_q4_k_mt_a8_256_wasm_relaxed ||
            r->dot_q6_k != ampk_dot_q6_k_a8_256_wasm || r->dot_q6_k_l3 != ampk_dot_q6_k_l3_a8_256_wasm ||
            r->dot_q6_k_mt != ampk_dot_q6_k_mt_a8_256_wasm ||
-           r->dot_q4_k_4r != NULL || r->dot_q6_k_4r != NULL ||
+           r->dot_q4_k_4r != ampk_dot_q4_k_4r_a8_256_wasm_relaxed || r->dot_q6_k_4r != ampk_dot_q6_k_4r_a8_256_wasm ||
            r->dot_f32 != ampk_dot_f32_wasm;
 #endif
 #endif
@@ -107,7 +110,159 @@ static int check_tables(void) {
     return bad;
 }
 
-/* Run all 13 entry points of tier t on fixed inputs and compare bit-for-bit with scalar. */
+/* Batched Q8_0 Layout-2 row-group parity (n_rg={9,16}, m={1,4,5,8}, -128*-128, -0.0 scales, zero-size). */
+static int run_tier_batch_q8(const ampk_tier *t, const ampk_tier *ref) {
+    if (!t->dot_q8_0_l2_rg) return 0;
+    int bad = 0;
+    static uint8_t l2q8_16[16 * 3 * 256], l2s_16[16 * 3 * 16];
+    static uint8_t qa_ext[8][3 * AMPK_A8_32_BYTES];
+    const uint8_t *ap8[8];
+    static float rg_got[16 * 8 * 8], rg_ref[8 * 8];
+    for (size_t tk = 0; tk < 8; tk++) {
+        ap8[tk] = qa_ext[tk];
+        for (size_t b = 0; b < 3; b++) {
+            uint8_t *ab = qa_ext[tk] + b * AMPK_A8_32_BYTES;
+            ab[0] = (tk == 7u && b == 0u) ? 0x00u : (uint8_t)(tk * 13u + b * 7u);
+            ab[1] = (tk == 7u && b == 0u) ? 0x80u : 0x38u; /* -0.0 f16 on tk=7, b=0 */
+            int16_t s32 = 0;
+            for (int i = 0; i < 32; i++) {
+                int8_t v = (tk == 6u) ? (int8_t)-128 : (int8_t)(((int)(tk * 19u + b * 11u + (size_t)i * 23u) % 255) - 127);
+                ab[4 + i] = (uint8_t)v;
+                s32 = (int16_t)(s32 + v);
+            }
+            ab[2] = (uint8_t)((uint16_t)s32 & 0xFFu); ab[3] = (uint8_t)(((uint16_t)s32 >> 8) & 0xFFu);
+        }
+    }
+    for (size_t i = 0; i < sizeof(l2q8_16); i++) {
+        l2q8_16[i] = (i < 3 * 256) ? (uint8_t)0x80u : (uint8_t)((i * 19u + 7u) ^ (i >> 5));
+    }
+    for (size_t i = 0; i < sizeof(l2s_16); i += 2) {
+        l2s_16[i] = (i == 0u) ? 0x00u : (uint8_t)(i & 0x7Fu);
+        l2s_16[i + 1] = (i == 0u) ? 0x80u : (0x34u | (uint8_t)((i >> 3) & 3u));
+    }
+    size_t ms[4] = {1u, 4u, 5u, 8u}, rgs[2] = {9u, 16u};
+    for (size_t ri = 0; ri < 2u; ri++) {
+        size_t nrg = rgs[ri];
+        for (size_t mi = 0; mi < 4u; mi++) {
+            size_t mc = ms[mi];
+            t->dot_q8_0_l2_rg(l2q8_16, l2s_16, 3 * 256, 3 * 16, nrg, ap8, mc, 3, rg_got);
+            for (size_t rg = 0; rg < nrg; rg++) {
+                ref->dot_q8_0_l2(l2q8_16 + rg * 3 * 256, l2s_16 + rg * 3 * 16, ap8, mc, 3, rg_ref);
+                for (size_t i = 0; i < mc * 8; i++) if (ampk_f32_bits(rg_got[rg * mc * 8 + i]) != ampk_f32_bits(rg_ref[i])) bad++;
+            }
+        }
+    }
+    float c8[8]; for (int i = 0; i < 8; i++) c8[i] = ampk_bits_f32(0x5A5A5A5Au);
+    t->dot_q8_0_l2_rg(0, 0, 0, 0, 0, ap8, 1, 2, c8);
+    t->dot_q8_0_l2_rg(0, 0, 0, 0, 1, 0, 0, 2, c8);
+    for (int i = 0; i < 8; i++) if (ampk_f32_bits(c8[i]) != 0x5A5A5A5Au) bad++;
+    t->dot_q8_0_l2_rg(0, 0, 0, 0, 1, ap8, 1, 0, c8);
+    for (int i = 0; i < 8; i++) if (ampk_f32_bits(c8[i]) != 0u) bad++;
+    return bad;
+}
+
+/* Batched 4-row & multi-token Q4_K/Q6_K parity (n_rg={9,16}, m={1,4,5,8}, Layout-0 & Layout-3, -128/-0.0/Q6_K extremes). */
+static int run_tier_batch_qk(const ampk_tier *t, const ampk_tier *ref) {
+    int bad = 0;
+    static uint8_t qa256_8[8][3 * AMPK_A8_256_BYTES];
+    const uint8_t *ap8[8];
+    for (size_t tk = 0; tk < 8; tk++) {
+        ap8[tk] = qa256_8[tk];
+        float xv[768];
+        for (int i = 0; i < 768; i++) xv[i] = (float)(((i * (int)(13 + tk * 4) + (int)tk * 9) % 29) - 14) * 0.19f;
+        ref->quant_a8_256(xv, 768, qa256_8[tk]);
+    }
+    for (int i = 0; i < 256; i++) qa256_8[6][20 + i] = (uint8_t)0x80u;
+    for (int g = 0; g < 8; g++) {
+        int16_t bs = (int16_t)(-128 * 32);
+        qa256_8[6][4 + g * 2] = (uint8_t)((uint16_t)bs & 0xFFu);
+        qa256_8[6][5 + g * 2] = (uint8_t)(((uint16_t)bs >> 8) & 0xFFu);
+    }
+    qa256_8[7][0] = 0u; qa256_8[7][1] = 0u; qa256_8[7][2] = 0u; qa256_8[7][3] = 0x80u;
+    static uint8_t h4[64 * 3 * AMPK_Q4_K_HDR_BYTES], q4[64 * 3 * AMPK_Q4_K_Q_BYTES];
+    static uint8_t h6[64 * 3 * AMPK_Q6_K_HDR_BYTES], q6[64 * 3 * AMPK_Q6_K_Q_BYTES];
+    static uint8_t l0_q4[8 * 3 * AMPK_Q4_K_BYTES], l0_q6[8 * 3 * AMPK_Q6_K_BYTES];
+    for (size_t r = 0; r < 64; r++) {
+        for (size_t b = 0; b < 3; b++) {
+            uint8_t *hb4 = h4 + (r * 3 + b) * AMPK_Q4_K_HDR_BYTES;
+            hb4[0] = (r == 0u && b == 0u) ? 0x00u : (uint8_t)(r * 7u);
+            hb4[1] = (r == 0u && b == 0u) ? 0x80u : 0x34u;
+            hb4[2] = (uint8_t)(b * 11u); hb4[3] = 0x30u;
+            for (int i = 4; i < 16; i++) hb4[i] = (uint8_t)(r * 23u + b * 17u + (size_t)i * 41u);
+            uint8_t *qb4 = q4 + (r * 3 + b) * AMPK_Q4_K_Q_BYTES;
+            for (int i = 0; i < 128; i++) qb4[i] = (r == 1u) ? 0xFFu : (uint8_t)(r * 31u + b * 13u + (size_t)i * 19u);
+            uint8_t *hb6 = h6 + (r * 3 + b) * AMPK_Q6_K_HDR_BYTES;
+            for (int i = 0; i < 16; i++) hb6[i] = (r == 0u) ? 0x80u : ((r == 1u) ? 0x7Fu : (uint8_t)(r * 17u + b * 29u + (size_t)i * 37u));
+            hb6[16] = (r == 2u && b == 0u) ? 0x00u : (uint8_t)(r * 5u);
+            hb6[17] = (r == 2u && b == 0u) ? 0x80u : 0x34u;
+            uint8_t *qb6 = q6 + (r * 3 + b) * AMPK_Q6_K_Q_BYTES;
+            for (int i = 0; i < 192; i++) qb6[i] = (r == 0u) ? 0x00u : ((r == 1u) ? 0xFFu : (uint8_t)(r * 43u + b * 7u + (size_t)i * 23u));
+            if (r < 8u) {
+                uint8_t *p4 = l0_q4 + (r * 3 + b) * AMPK_Q4_K_BYTES, *p6 = l0_q6 + (r * 3 + b) * AMPK_Q6_K_BYTES;
+                AMPK_MEMCPY(p4, hb4, AMPK_Q4_K_HDR_BYTES); AMPK_MEMCPY(p4 + AMPK_Q4_K_HDR_BYTES, qb4, AMPK_Q4_K_Q_BYTES);
+                AMPK_MEMCPY(p6, qb6, AMPK_Q6_K_Q_BYTES); AMPK_MEMCPY(p6 + AMPK_Q6_K_Q_BYTES, hb6, AMPK_Q6_K_HDR_BYTES);
+            }
+        }
+    }
+    float mt_got[5], mt_ref[5], c4[4];
+    t->dot_q4_k_mt(h4, AMPK_Q4_K_HDR_BYTES, q4, AMPK_Q4_K_Q_BYTES, ap8, 5, 3, mt_got);
+    ref->dot_q4_k_mt(h4, AMPK_Q4_K_HDR_BYTES, q4, AMPK_Q4_K_Q_BYTES, ap8, 5, 3, mt_ref);
+    for (size_t tk = 0; tk < 5; tk++) if (ampk_f32_bits(mt_got[tk]) != ampk_f32_bits(mt_ref[tk])) bad++;
+    t->dot_q6_k_mt(h6, AMPK_Q6_K_HDR_BYTES, q6, AMPK_Q6_K_Q_BYTES, ap8, 5, 3, mt_got);
+    ref->dot_q6_k_mt(h6, AMPK_Q6_K_HDR_BYTES, q6, AMPK_Q6_K_Q_BYTES, ap8, 5, 3, mt_ref);
+    for (size_t tk = 0; tk < 5; tk++) if (ampk_f32_bits(mt_got[tk]) != ampk_f32_bits(mt_ref[tk])) bad++;
+    if (!t->dot_q4_k_4r && !t->dot_q6_k_4r) return bad;
+    static float out4[16 * 8 * 4];
+    size_t ms[4] = {1u, 4u, 5u, 8u}, rgs[2] = {9u, 16u};
+    for (size_t ri = 0; ri < 2u; ri++) {
+        size_t nrg = rgs[ri];
+        for (size_t mi = 0; mi < 4u; mi++) {
+            size_t mc = ms[mi];
+            if (t->dot_q4_k_4r) {
+                t->dot_q4_k_4r(h4, AMPK_Q4_K_HDR_BYTES, 3 * AMPK_Q4_K_HDR_BYTES, q4, AMPK_Q4_K_Q_BYTES, 3 * AMPK_Q4_K_Q_BYTES, nrg, ap8, mc, 3, out4);
+                for (size_t rg = 0; rg < nrg; rg++) for (size_t tk = 0; tk < mc; tk++) for (size_t k = 0; k < 4; k++) {
+                    size_t row = rg * 4 + k;
+                    if (ampk_f32_bits(out4[(rg * mc + tk) * 4 + k]) != ampk_f32_bits(ref->dot_q4_k_l3(q4 + row * 3 * AMPK_Q4_K_Q_BYTES, h4 + row * 3 * AMPK_Q4_K_HDR_BYTES, ap8[tk], 3))) bad++;
+                }
+            }
+            if (t->dot_q6_k_4r) {
+                t->dot_q6_k_4r(h6, AMPK_Q6_K_HDR_BYTES, 3 * AMPK_Q6_K_HDR_BYTES, q6, AMPK_Q6_K_Q_BYTES, 3 * AMPK_Q6_K_Q_BYTES, nrg, ap8, mc, 3, out4);
+                for (size_t rg = 0; rg < nrg; rg++) for (size_t tk = 0; tk < mc; tk++) for (size_t k = 0; k < 4; k++) {
+                    size_t row = rg * 4 + k;
+                    if (ampk_f32_bits(out4[(rg * mc + tk) * 4 + k]) != ampk_f32_bits(ref->dot_q6_k_l3(q6 + row * 3 * AMPK_Q6_K_Q_BYTES, h6 + row * 3 * AMPK_Q6_K_HDR_BYTES, ap8[tk], 3))) bad++;
+                }
+            }
+        }
+    }
+    if (t->dot_q4_k_4r) {
+        t->dot_q4_k_4r(l0_q4, AMPK_Q4_K_BYTES, 3 * AMPK_Q4_K_BYTES, l0_q4 + 16, AMPK_Q4_K_BYTES, 3 * AMPK_Q4_K_BYTES, 2, ap8, 8, 3, out4);
+        for (size_t rg = 0; rg < 2; rg++) for (size_t tk = 0; tk < 8; tk++) for (size_t k = 0; k < 4; k++) {
+            if (ampk_f32_bits(out4[(rg * 8 + tk) * 4 + k]) != ampk_f32_bits(ref->dot_q4_k(l0_q4 + (rg * 4 + k) * 3 * AMPK_Q4_K_BYTES, ap8[tk], 3))) bad++;
+        }
+    }
+    if (t->dot_q6_k_4r) {
+        t->dot_q6_k_4r(l0_q6 + 192, AMPK_Q6_K_BYTES, 3 * AMPK_Q6_K_BYTES, l0_q6, AMPK_Q6_K_BYTES, 3 * AMPK_Q6_K_BYTES, 2, ap8, 8, 3, out4);
+        for (size_t rg = 0; rg < 2; rg++) for (size_t tk = 0; tk < 8; tk++) for (size_t k = 0; k < 4; k++) {
+            if (ampk_f32_bits(out4[(rg * 8 + tk) * 4 + k]) != ampk_f32_bits(ref->dot_q6_k(l0_q6 + (rg * 4 + k) * 3 * AMPK_Q6_K_BYTES, ap8[tk], 3))) bad++;
+        }
+    }
+    for (int i = 0; i < 4; i++) c4[i] = ampk_bits_f32(0x5A5A5A5Au);
+    if (t->dot_q4_k_4r) {
+        t->dot_q4_k_4r(0, 0, 0, 0, 0, 0, 0, ap8, 1, 2, c4); t->dot_q4_k_4r(0, 0, 0, 0, 0, 0, 1, 0, 0, 2, c4);
+        for (int i = 0; i < 4; i++) if (ampk_f32_bits(c4[i]) != 0x5A5A5A5Au) bad++;
+        t->dot_q4_k_4r(0, 0, 0, 0, 0, 0, 1, ap8, 1, 0, c4);
+        for (int i = 0; i < 4; i++) { if (ampk_f32_bits(c4[i]) != 0u) bad++; c4[i] = ampk_bits_f32(0x5A5A5A5Au); }
+    }
+    if (t->dot_q6_k_4r) {
+        t->dot_q6_k_4r(0, 0, 0, 0, 0, 0, 0, ap8, 1, 2, c4); t->dot_q6_k_4r(0, 0, 0, 0, 0, 0, 1, 0, 0, 2, c4);
+        for (int i = 0; i < 4; i++) if (ampk_f32_bits(c4[i]) != 0x5A5A5A5Au) bad++;
+        t->dot_q6_k_4r(0, 0, 0, 0, 0, 0, 1, ap8, 1, 0, c4);
+        for (int i = 0; i < 4; i++) if (ampk_f32_bits(c4[i]) != 0u) bad++;
+    }
+    return bad;
+}
+
+/* Run all active entry points of tier t on fixed, batched, Layout-0/3, and boundary inputs; compare bit-for-bit with scalar. */
 static int run_tier(const ampk_tier *t) {
     static float x[512], y[512];
     static uint8_t qa[3][2 * AMPK_A8_32_BYTES], qs[2 * AMPK_A8_32_BYTES];
@@ -180,18 +335,8 @@ static int run_tier(const ampk_tier *t) {
             if (ampk_f32_bits(p4t[i]) != ampk_f32_bits(p4r[i])) bad++;
         }
     }
-    if (t->dot_q8_0_l2_rg) {
-        static uint8_t l2q8_2[2 * 2 * 256], l2s_2[2 * 2 * 16];
-        const uint8_t *ap4[4] = {qa[0], qa[1], qa[2], qa[0]};
-        float rg_got[2 * 4 * 8], rg_ref[4 * 8];
-        for (size_t i = 0; i < sizeof(l2q8_2); i++) l2q8_2[i] = l2q8[i % sizeof(l2q8)];
-        for (size_t i = 0; i < sizeof(l2s_2); i++) l2s_2[i] = l2s[i % sizeof(l2s)];
-        t->dot_q8_0_l2_rg(l2q8_2, l2s_2, 2 * 256, 2 * 16, 2, ap4, 4, 2, rg_got);
-        for (size_t rg = 0; rg < 2; rg++) {
-            ref->dot_q8_0_l2(l2q8_2 + rg * 2 * 256, l2s_2 + rg * 2 * 16, ap4, 4, 2, rg_ref);
-            for (size_t i = 0; i < 32; i++) if (ampk_f32_bits(rg_got[rg * 32 + i]) != ampk_f32_bits(rg_ref[i])) bad++;
-        }
-    }
+    bad += run_tier_batch_q8(t, ref);
+    bad += run_tier_batch_qk(t, ref);
     if (ampk_f32_bits(t->dot_f32(x, y, 64)) != ampk_f32_bits(ref->dot_f32(x, y, 64))) bad++;
     if (ampk_f32_bits(t->dot_f32(x, y, 61)) != ampk_f32_bits(ref->dot_f32(x, y, 61))) bad++;
     /* Zero-size contracts (nb == 0, n == 0, m == 0): +0.0f outputs and untouched canary on m == 0. */

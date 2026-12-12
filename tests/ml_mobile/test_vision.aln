@@ -1158,28 +1158,32 @@
   (if (null us)
     (cons (reverse acc) nil)
     (let* ((src (car (car us))) (o (cat dir (cat "/" (cat pfx (cat (sh/basename src) ".o")))))
-           (c (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-msimd128")
-                                                                      (append (cdr (car us)) (list "-c" src "-o" o))))) "")))
+           (c (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "--target=wasm32-unknown-unknown" "-ffreestanding"
+                                                                          "-ffunction-sections" "-fdata-sections" "-msimd128")
+                                                                    (append (cdr (car us)) (list "-c" src "-o" o))))) "")))
       (if (fx= (at c 0) 0) (wasm-objs cl (cdr us) dir pfx (cons o acc)) (cons nil c)))))
 
-;; Wasm text-profile units with their optimization flags and extra defines.
+;; Wasm text-profile units in exact size_report.aln link order (matching SHA-256 byte-for-byte).
 (def- wasm-text-units ((defs (list str))) -> (list (pair str (list str)))
-  (list (cons "ext/ml_mobile/ampk_tier_scalar.c" (list "-O2")) (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-O2"))
-        (cons "ext/ml_mobile/ampk_tiers.c" (cons "-O2" defs)) (cons "ext/ml_mobile/ampk_cpu.c" (cons "-O2" defs))
-        (cons "ext/ml_mobile/ampk_ops_text.c" (list "-O2")) (cons "ext/ml_mobile/ampk_fenv.c" (list "-O2"))
-        (cons "ext/ml_mobile/ampk_validate.c" (list "-Os")) (cons "ext/ml_mobile/ampk_plan.c" (list "-Os"))
-        (cons "ext/ml_mobile/ampk_plan_ops.c" (list "-Os")) (cons "ext/ml_mobile/ampk_sample.c" (list "-Os"))
-        (cons "ext/ml_mobile/ampk_tok.c" (list "-Os")) (cons "ext/ml_mobile/ampk_wasm.c" (list "-Os"))))
+  (list (cons "ext/ml_mobile/ampk_tier_scalar.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-Os"))
+        (cons "ext/ml_mobile/ampk_tiers.c" (cons "-Oz" defs)) (cons "ext/ml_mobile/ampk_cpu.c" (cons "-Oz" defs))
+        (cons "ext/ml_mobile/ampk_ops_text.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_validate.c" (list "-Oz"))
+        (cons "ext/ml_mobile/ampk_plan.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_plan_ops.c" (list "-Oz"))
+        (cons "ext/ml_mobile/ampk_run.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_wasm.c" (list "-Oz"))
+        (cons "ext/ml_mobile/ampk_fenv.c" (list "-O2")) (cons "ext/ml_mobile/ampk_sample.c" (list "-Oz"))
+        (cons "ext/ml_mobile/ampk_tok.c" (list "-Oz"))))
 
 ;; Exports of a wasm module: the text set, plus the speech entry points when speech is linked and image embedding
 ;; when vision is.
 (def- wasm-exports ((speech bool) (vision bool)) -> (list str)
-  (append (list "--no-entry" "--strip-all" "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage" "--export=ampk_wasm_image_ingress"
+  (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"
+                "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage" "--export=ampk_wasm_image_ingress"
                 "--export=ampk_wasm_open_write" "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"
                 "--export=ampk_wasm_initial_extent" "--export=ampk_wasm_retained_bytes" "--export=ampk_wasm_ctl_buf"
                 "--export=ampk_wasm_budget_prefix" "--export=ampk_budget" "--export=ampk_open_reader" "--export=ampk_close"
                 "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample" "--export=ampk_decode" "--export=ampk_reset"
-                "--export=ampk_logits" "--export=ampk_tokenize" "--export=ampk_token_bytes" "--export=ampk_verify_hash")
+                "--export=ampk_logits" "--export=ampk_tokenize" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
+                "--export=ampk_metal_active_profile")
           (append (if speech (list "--export=ampk_audio_encode" "--export=ampk_vad_step" "--export=ampk_vad_reset") nil)
                   (if vision (list "--export=ampk_image_embed") nil))))
 
@@ -1192,16 +1196,14 @@
 ;; vision), full attention, speech + Whisper, vision, the relaxed tier and the WASI glue; nil when one fails.
 (def- wasm-obj-sets ((cl str) (dir str)) -> (? (list (list str))) (!io !fs-ro !exec)
   (let ((rs (list (wasm-objs cl (wasm-text-units nil) dir "wt_" nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Os"))) dir "wt_" nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Os" "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"))) dir "wf_" nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Os" "-DAMPK_VISION_STRONG=1"))) dir "wv_" nil)
+                  (wasm-objs cl (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" (list "-Os" "-mrelaxed-simd"))
+                                      (wasm-text-units (list "-DAMPK_WASM_RELAXED_BUILD"))) dir "wr_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Oz" "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"))) dir "wf_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Oz" "-DAMPK_VISION_STRONG=1"))) dir "wv_" nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_full_attn.c" (list "-O2"))) dir "wf_" nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_speech.c" (list "-O2")) (cons "ext/ml_mobile/ampk_whisper.c" (list "-Os"))) dir "wf_" nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_vision.c" (list "-O2"))) dir "wf_" nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" (list "-O2" "-mrelaxed-simd"))
-                                      (cons "ext/ml_mobile/ampk_tiers.c" (list "-O2" "-DAMPK_WASM_RELAXED_BUILD"))
-                                      (cons "ext/ml_mobile/ampk_cpu.c" (list "-O2" "-DAMPK_WASM_RELAXED_BUILD"))) dir "wr_" nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_wasi.c" (list "-Os" "-DAMPK_WASI"))) dir "ww_" nil))))
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_speech.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_whisper.c" (list "-Oz"))) dir "wf_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_vision.c" (list "-Oz"))) dir "wf_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_wasi.c" (list "-Oz" "-DAMPK_WASI"))) dir "ww_" nil))))
     (if (all-objs-p rs) (car-objs rs nil) nil)))
 
 ;; Every wasm-objs result compiled.
@@ -1211,34 +1213,49 @@
 (def- car-objs ((rs (list (pair (list str) (? (vec any))))) (acc (list (list str)))) -> (list (list str))
   (if (null rs) (reverse acc) (car-objs (cdr rs) (cons (car (car rs)) acc))))
 
-;; Build the five wasm modules (full simd128, full relaxed, full WASI, text, standalone vision simd128) and check the
-;; weak/strong pruning: the text module links 0 bytes of lazily offered full-attention, speech and vision objects
-;; (--start-lib), the standalone vision module 0 bytes of lazily offered speech objects, while the full and vision
-;; ampk_run.o builds pull what they need. Returns (paths . failures) with paths (simd relaxed wasi text vision).
+;; Replace ampk_run.c.o in a base object list with a STRONG-defined ampk_run.o (for weak/strong pruning audit only).
+(def- swap-run ((os (list str)) (r-o str)) -> (list str)
+  (cond ((null os) nil)
+        ((s/ends-with (car os) "ampk_run.c.o") (cons r-o (cdr os)))
+        (t (cons (car os) (swap-run (cdr os) r-o)))))
+
+;; Build the shipped wasm modules (full simd128/relaxed/WASI, text, standalone vision simd128/relaxed/WASI in exact
+;; size_report.aln object order for byte-exact SHA-256 identity) plus check weak/strong pruning.
 (def- build-wasm ((cl str) (wld str) (dir str)) -> (pair (list str) i64) (!io !fs-ro !exec)
   (let ((os (wasm-obj-sets cl dir)))
     (if (null os)
       (progn (print-err "[FAIL] vision wasm32 compile") (cons nil 1))
-      (let* ((bo (at-l os 0)) (run-t (at-l os 1)) (run-f (at-l os 2)) (run-v (at-l os 3)) (ao (at-l os 4)) (so (at-l os 5)) (vo (at-l os 6))
-             (full (append bo (append run-f (append ao (append so vo)))))
-             (rel-objs (append (at-l os 7) (append (drop-tiers bo) (append run-f (append ao (append so vo))))))
+      (let* ((bo (at-l os 0)) (ro (at-l os 1)) (run-f (car (at-l os 2))) (run-v (car (at-l os 3)))
+             (ao (at-l os 4)) (so (at-l os 5)) (vo (at-l os 6)) (wo (at-l os 7))
+             (full (append bo (append ao (append so vo))))
+             (rel-full (append ro (append ao (append so vo))))
+             (vis-s (append bo (append ao vo)))
+             (vis-r (append ro (append ao vo)))
+             (wasi-ex (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8"))
              (p-s (cat dir "/ampk_full_simd128.wasm")) (p-r (cat dir "/ampk_full_relaxed.wasm"))
-             (p-w (cat dir "/ampk_full_wasi.wasm")) (p-t (cat dir "/ampk_text_simd128.wasm")) (p-v (cat dir "/ampk_vision_simd128.wasm"))
-             (z1 (wasm-link wld full t t nil p-s)) (z2 (wasm-link wld rel-objs t t nil p-r))
-             (z3 (wasm-link wld (append full (at-l os 8)) t t (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8") p-w))
-             (zt (wasm-link wld (append bo run-t) nil nil nil p-t))
-             (zv (wasm-link wld (append bo (append run-v (append ao vo))) nil t nil p-v))
-             (zta (wasm-link wld (append bo (append run-t (lazy-objs (append ao (append so vo))))) nil nil nil (cat dir "/ampk_text_lazy.wasm")))
-             (zfl (wasm-link wld (append bo (append run-f (append ao (append so (lazy-objs vo))))) t t nil (cat dir "/ampk_full_lazy.wasm")))
-             (zvl (wasm-link wld (append bo (append run-v (append ao (append vo (lazy-objs so))))) nil t nil (cat dir "/ampk_vision_lazy.wasm")))
-             (prune-ok (and (fx> zt 0) (fx= zta zt) (fx= zfl z1) (fx= zvl zv) (fx> zv zt) (fx< zv z1))))
+             (p-w (cat dir "/ampk_full_wasi.wasm")) (p-t (cat dir "/ampk_text_simd128.wasm"))
+             (p-v (cat dir "/ampk_vision_simd128.wasm")) (p-vr (cat dir "/ampk_vision_relaxed.wasm")) (p-vw (cat dir "/ampk_vision_wasi.wasm"))
+             (z1 (wasm-link wld full t t nil p-s)) (z2 (wasm-link wld rel-full t t nil p-r))
+             (z3 (wasm-link wld (append full wo) t t wasi-ex p-w))
+             (zt (wasm-link wld bo nil nil nil p-t))
+             (zv (wasm-link wld vis-s nil t nil p-v))
+             (zvr (wasm-link wld vis-r nil t nil p-vr))
+             (zvw (wasm-link wld (append vis-s wo) nil t wasi-ex p-vw))
+             (bo-f (swap-run bo run-f)) (bo-v (swap-run bo run-v))
+             (z1s (wasm-link wld (append bo-f (append ao (append so vo))) t t nil (cat dir "/ampk_full_strong.wasm")))
+             (zvs (wasm-link wld (append bo-v (append ao vo)) nil t nil (cat dir "/ampk_vision_strong.wasm")))
+             (zta (wasm-link wld (append bo (lazy-objs (append ao (append so vo)))) nil nil nil (cat dir "/ampk_text_lazy.wasm")))
+             (zfl (wasm-link wld (append bo-f (append ao (append so (lazy-objs vo)))) t t nil (cat dir "/ampk_full_lazy.wasm")))
+             (zvl (wasm-link wld (append bo-v (append ao (append vo (lazy-objs so)))) nil t nil (cat dir "/ampk_vision_lazy.wasm")))
+             (prune-ok (and (fx> zt 0) (fx= zta zt) (fx= zfl z1s) (fx= zvl zvs) (fx> zv zt) (fx< zv z1))))
         (if prune-ok
           (print (bytes-concat (list "[PASS] vision weak/strong pruning: the text module links 0 bytes of full attention, speech and vision ("
-                                     (str zt) " B with them offered lazily), the standalone vision module 0 bytes of speech (" (str zv)
-                                     " B with speech offered lazily) and the full ampk_run.o pulls vision (" (str z1) " B)")))
-          (print-err (bytes-concat (list "[FAIL] vision weak/strong pruning: text " (str zt) " B, text+lazy " (str zta) " B, vision " (str zv)
-                                         " B, vision+lazy speech " (str zvl) " B, full " (str z1) " B, full lazy " (str zfl) " B"))))
-        (cons (list p-s p-r p-w p-t p-v) (fx+ (if (and (fx> z1 0) (fx> z2 0) (fx> z3 0) (fx> zt 0) (fx> zv 0)) 0 1) (if prune-ok 0 1)))))))
+                                     (str zt) " B with them offered lazily), the standalone vision module 0 bytes of speech (" (str zvs)
+                                     " B with speech offered lazily) and the full ampk_run.o pulls vision (" (str z1s) " B)")))
+          (print-err (bytes-concat (list "[FAIL] vision weak/strong pruning: text " (str zt) " B, text+lazy " (str zta) " B, vision " (str zvs)
+                                         " B, vision+lazy speech " (str zvl) " B, full " (str z1s) " B, full lazy " (str zfl) " B"))))
+        (cons (list p-s p-r p-w p-t p-v p-vr p-vw)
+              (fx+ (if (and (fx> z1 0) (fx> z2 0) (fx> z3 0) (fx> zt 0) (fx> zv 0) (fx> zvr 0) (fx> zvw 0)) 0 1) (if prune-ok 0 1)))))))
 
 ;; Objects offered lazily to wasm-ld (linked only when referenced).
 (def- lazy-objs ((os (list str))) -> (list str) (cons "--start-lib" (append os (list "--end-lib"))))
@@ -1289,7 +1306,7 @@
   (bytes-concat
     (list "import fs from 'node:fs'; import path from 'node:path'; import { createRequire } from 'node:module';\n"
           "const req = createRequire(import.meta.url);\n"
-          "const [ld, simdP, relP, wasiP, textP, visP, sigP, clipP, vadP, sigFa, clipFa, sigFe, clipFe, clipFf] = process.argv.slice(2);\n"
+          "const [ld, simdP, relP, wasiP, textP, visP, visRelP, visWasiP, sigP, clipP, vadP, sigFa, clipFa, sigFe, clipFe, clipFf] = process.argv.slice(2);\n"
           "const A = req(path.resolve(ld)); const rd = (p) => new Uint8Array(fs.readFileSync(p));\n"
           "const CEIL = 256 * 1024 * 1024;\n"
           "function fail(m) { console.error('[FAIL] wasm_vision: ' + m); process.exit(1); }\n"
@@ -1327,28 +1344,31 @@
           "await browser(rd(simdP), 'simd128', true);\n"
           "await browser(rd(visP), 'simd128', false);\n"
           "let relMsg = 'relaxed skipped (engine lacks relaxed SIMD)';\n"
-          "if (A.detectWasmTier() === 'relaxed') { await browser(rd(relP), 'relaxed', true); relMsg = 'relaxed'; } else console.log('[SKIP] wasm_vision relaxed: engine lacks WebAssembly relaxed SIMD');\n"
+          "if (A.detectWasmTier() === 'relaxed') { await browser(rd(relP), 'relaxed', true); await browser(rd(visRelP), 'relaxed', false); relMsg = 'relaxed+vision-relaxed'; } else console.log('[SKIP] wasm_vision relaxed: engine lacks WebAssembly relaxed SIMD');\n"
           "{ const rt = await A.instantiate({ simd128: rd(textP) }, { forceModule: 'simd128', memoryCeiling: CEIL }); await rt.open(rd(sigP), { memoryCeiling: CEIL });\n"
           "  if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 4 || code(() => rt.imageEmbed(100, 0, 0, 0)) !== 4) fail('text-only module must fail UNSUPPORTED'); rt.close(); }\n"
-          "{ const fds = new Map(); let mem = null;\n"
+          "for (const wpW of [wasiP, visWasiP]) { const fds = new Map(); let mem = null;\n"
           "  const imp = { wasi_snapshot_preview1: {\n"
           "    fd_filestat_get: (fd, b) => { const d = fds.get(fd); if (!d) return 8; const dv = new DataView(mem.buffer); new Uint8Array(mem.buffer, b, 64).fill(0); dv.setUint8(b + 16, 4); dv.setBigUint64(b + 32, BigInt(d.length), true); return 0; },\n"
           "    fd_pread: (fd, iov, n, off, np) => { const d = fds.get(fd); if (!d) return 8; const dv = new DataView(mem.buffer); let o = Number(off), tot = 0;\n"
           "      for (let i = 0; i < n; i++) { const bp = dv.getUint32(iov + 8 * i, true), bl = dv.getUint32(iov + 8 * i + 4, true); const a = Math.max(0, Math.min(bl, d.length - o));\n"
           "        if (a > 0) new Uint8Array(mem.buffer, bp, a).set(d.subarray(o, o + a)); o += a; tot += a; } dv.setUint32(np, tot, true); return 0; } } };\n"
-          "  const rt = await A.instantiate({ simd128: rd(wasiP) }, { forceModule: 'simd128', memoryCeiling: CEIL, imports: imp }); mem = rt.e.memory;\n"
-          "  const e = rt.e, ctl = rt._ctl, ep = ctl + 64, mp = ctl + 228; fds.set(3, rd(clipP));\n"
-          "  if (e.ampk_wasi_open_fd(3, rt._writeOpts({ maxInput: 4096 }, CEIL), mp, ep) !== 0) fail('WASI open: ' + rt._errMsg()); const m = rt._dv().getUint32(mp, true); const m0 = rt.memoryBytes();\n"
+          "  const rt = await A.instantiate({ simd128: rd(wpW) }, { forceModule: 'simd128', memoryCeiling: CEIL, imports: imp }); mem = rt.e.memory;\n"
+          "  const e = rt.e, ctl = rt._ctl, ep = ctl + 64, mp = ctl + 228;\n"
           "  function rgbFile(src, w, h, st) { const f = new Uint8Array(16 + w * h * 3); f.set(new TextEncoder().encode('AMPKRGB8'), 0); new DataView(f.buffer).setUint32(8, w, true); new DataView(f.buffer).setUint32(12, h, true);\n"
           "    for (let y = 0; y < h; y++) f.set(src.subarray(y * st, y * st + 3 * w), 16 + y * 3 * w); return f; }\n"
-          "  function wasiEmbed(fd, w, h) { const wp = ctl + 260, hp = ctl + 264; if (e.ampk_wasi_load_image_rgb8(fd, m, wp, hp, ep) !== 0) fail('WASI RGB8 load: ' + rt._errMsg());\n"
+          "  function wasiEmbed(m, fd, w, h) { const wp = ctl + 260, hp = ctl + 264; if (e.ampk_wasi_load_image_rgb8(fd, m, wp, hp, ep) !== 0) fail('WASI RGB8 load: ' + rt._errMsg());\n"
           "    const cp = ctl + 268, ing = e.ampk_wasm_image_ingress(cp), op = ctl + 256, dp = ctl + 272;\n"
           "    if (e.ampk_image_embed(m, ing, w * h * 3, w, h, 3 * w, op, dp, ep) !== 0) fail('WASI embed: ' + rt._errMsg());\n"
           "    const dv = rt._dv(); return new Float32Array(e.memory.buffer, dv.getUint32(op, true), dv.getInt32(dp, true)).slice(); }\n"
-          "  fds.set(4, rgbFile(imgA, 97, 61, 296)); const emb = wasiEmbed(4, 97, 61);\n"
-          "  if (fnv(emb) !== clipFa) fail('WASI parity ' + fnv(emb) + ' != ' + clipFa);\n"
-          "  fds.set(5, rgbFile(detRgb(4096, 4096, 12288, 6), 4096, 4096, 12288)); const embF = wasiEmbed(5, 4096, 4096);\n"
-          "  if (fnv(embF) !== clipFf) fail('WASI 4096x4096 parity ' + fnv(embF) + ' != ' + clipFf);\n"
+          "  fds.set(4, rgbFile(imgA, 97, 61, 296)); fds.set(5, rgbFile(detRgb(4096, 4096, 12288, 6), 4096, 4096, 12288));\n"
+          "  fds.set(6, rd(sigP)); if (e.ampk_wasi_open_fd(6, rt._writeOpts({}, CEIL), mp, ep) !== 0) fail('WASI SigLIP open: ' + rt._errMsg());\n"
+          "  const ms = rt._dv().getUint32(mp, true), ms0 = rt.memoryBytes();\n"
+          "  if (fnv(wasiEmbed(ms, 4, 97, 61)) !== sigFa || rt.memoryBytes() !== ms0) fail('WASI SigLIP parity/grow'); e.ampk_close(ms);\n"
+          "  fds.set(3, rd(clipP)); if (e.ampk_wasi_open_fd(3, rt._writeOpts({ maxInput: 4096 }, CEIL), mp, ep) !== 0) fail('WASI open: ' + rt._errMsg());\n"
+          "  const m = rt._dv().getUint32(mp, true), m0 = rt.memoryBytes();\n"
+          "  if (fnv(wasiEmbed(m, 4, 97, 61)) !== clipFa) fail('WASI CLIP parity');\n"
+          "  if (fnv(wasiEmbed(m, 5, 4096, 4096)) !== clipFf) fail('WASI 4096x4096 parity');\n"
           "  if (rt.memoryBytes() !== m0) fail('WASI memory.grow after open'); e.ampk_close(m); }\n"
           "console.log('[PASS] wasm_vision full simd128 + standalone vision simd128 + ' + relMsg + ' + wasi SigLIP/CLIP bit-exact (97x61, 2048x2048 default and 4096x4096 opt-in max_input), ' + nBad + ' invalid imageEmbed calls -> ARG with the ingress buffer untouched, closed -> ARG, text-only and non-vision UNSUPPORTED first, 0 memory.grow after open');\n")))
 

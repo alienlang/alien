@@ -1530,19 +1530,20 @@
 ;; Static Section 7.5 audit of the speech wasm module: exactly one memory.grow (llvm-objdump when present, otherwise
 ;; the built-in decoder of mlm_test_common).
 (def- check-speech-wasm-grow ((wasm-p str)) -> i64 (!io !fs-ro !exec)
-  (let ((od (let ((env (sh/getenv "LLVM_OBJDUMP")))
+  (let ((bn (sh/basename wasm-p))
+        (od (let ((env (sh/getenv "LLVM_OBJDUMP")))
               (cond ((and (stringp env) (sh/exec-p env)) env) (t (sh/which "llvm-objdump"))))))
     (if (null od)
       (let ((c (tc/wasm-mem-grow-count (read-file wasm-p))))
         (if (fx= c 1)
-          (progn (print "[PASS] speech wasm single memory.grow audit (built-in decoder, no llvm-objdump): ampk_speech_simd128.wasm = 1") 0)
-          (progn (print-err (cat "[FAIL] speech wasm single memory.grow audit (built-in decoder): " (str c))) 1)))
+          (progn (print (cat "[PASS] speech wasm single memory.grow audit (built-in decoder, no llvm-objdump): " (cat bn " = 1"))) 0)
+          (progn (print-err (cat "[FAIL] speech wasm single memory.grow audit (built-in decoder) " (cat bn (cat ": " (str c))))) 1)))
       (let* ((d (sh/exec-cmd (list od "-d" wasm-p) ""))
              (c (if (fx= (at d 0) 0) (count-mem-grow (s/split-lines (at d 1)) 0) -1)))
         (cond
-          ((fx= c 1) (progn (print "[PASS] speech wasm single memory.grow audit: ampk_speech_simd128.wasm = 1") 0))
+          ((fx= c 1) (progn (print (cat "[PASS] speech wasm single memory.grow audit: " (cat bn " = 1"))) 0))
           ((fx< c 0) (tc/skip "speech wasm single memory.grow audit: llvm-objdump cannot disassemble wasm32"))
-          (t (progn (print-err (cat "[FAIL] speech wasm single memory.grow audit: " (str c))) 1)))))))
+          (t (progn (print-err (cat "[FAIL] speech wasm single memory.grow audit " (cat bn (cat ": " (str c))))) 1)))))))
 
 ;; ---- Native, AArch64, and WebAssembly builders & runners ----
 
@@ -1666,8 +1667,9 @@
     (let* ((src (car (car us))) (opt (cdr (car us)))
            (o (cat dir (cat "/wsp_" (cat (sh/basename src) ".o"))))
            (c (sh/exec-cmd (cons cl (append (tc/base-flags)
-                                            (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt "-msimd128"
-                                                  "-DAMPK_SPEECH_STRONG=1" "-c" src "-o" o))) "")))
+                                            (list "--target=wasm32-unknown-unknown" "-ffreestanding"
+                                                  "-ffunction-sections" "-fdata-sections" opt "-msimd128"
+                                                  "-c" src "-o" o))) "")))
       (if (fx= (at c 0) 0) (wasm-speech-objs cl (cdr us) dir (cons o acc)) (cons nil c)))))
 
 ;; Emit matching [SKIP] lines for both manifest-required wasm speech checks when wasm32 tools are absent.
@@ -1683,19 +1685,19 @@
       ((null cl) (skip-wasm-speech "no clang with wasm32 target (set WASM_CC)"))
       ((null wld) (skip-wasm-speech "wasm-ld not found (set WASM_LD)"))
       ((and (null nd) (null bn)) (skip-wasm-speech "neither node nor bun found"))
-      (t (let* ((us (list (cons "ext/ml_mobile/ampk_tier_scalar.c" "-O2") (cons "ext/ml_mobile/ampk_tier_wasm.c" "-O2")
-                          (cons "ext/ml_mobile/ampk_tiers.c" "-O2") (cons "ext/ml_mobile/ampk_cpu.c" "-O2")
-                          (cons "ext/ml_mobile/ampk_ops_text.c" "-O2") (cons "ext/ml_mobile/ampk_ops_full_attn.c" "-O2")
-                          (cons "ext/ml_mobile/ampk_ops_speech.c" "-O2")
-                          (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_validate.c" "-Os")
-                          (cons "ext/ml_mobile/ampk_plan.c" "-Os") (cons "ext/ml_mobile/ampk_plan_ops.c" "-Os")
-                          (cons "ext/ml_mobile/ampk_run.c" "-Os") (cons "ext/ml_mobile/ampk_sample.c" "-Os")
-                          (cons "ext/ml_mobile/ampk_tok.c" "-Os") (cons "ext/ml_mobile/ampk_wasm.c" "-Os")
-                          (cons "ext/ml_mobile/ampk_whisper.c" "-Os")))
+      (t (let* ((us (list (cons "ext/ml_mobile/ampk_tier_scalar.c" "-Oz") (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
+                          (cons "ext/ml_mobile/ampk_tiers.c" "-Oz") (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
+                          (cons "ext/ml_mobile/ampk_ops_text.c" "-Oz") (cons "ext/ml_mobile/ampk_validate.c" "-Oz")
+                          (cons "ext/ml_mobile/ampk_plan.c" "-Oz") (cons "ext/ml_mobile/ampk_plan_ops.c" "-Oz")
+                          (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")
+                          (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_sample.c" "-Oz")
+                          (cons "ext/ml_mobile/ampk_tok.c" "-Oz") (cons "ext/ml_mobile/ampk_ops_full_attn.c" "-O2")
+                          (cons "ext/ml_mobile/ampk_ops_speech.c" "-Oz") (cons "ext/ml_mobile/ampk_whisper.c" "-Oz")))
                 (co (wasm-speech-objs cl us dir nil))
                 (cerr (cdr co))
                 (wasm-p (cat dir "/ampk_speech_simd128.wasm"))
-                (exps (list "--no-entry" "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage"
+                (exps (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"
+                            "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage"
                             "--export=ampk_wasm_image_ingress" "--export=ampk_wasm_open_write"
                             "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"
                             "--export=ampk_wasm_initial_extent" "--export=ampk_wasm_retained_bytes"
@@ -1704,59 +1706,133 @@
                             "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample"
                             "--export=ampk_decode" "--export=ampk_reset" "--export=ampk_logits"
                             "--export=ampk_tokenize" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
+                            "--export=ampk_metal_active_profile"
                             "--export=ampk_audio_encode" "--export=ampk_vad_step" "--export=ampk_vad_reset"))
-                (lk (if (null cerr) (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-p) (car co)))) "") cerr)))
-           (if (not (fx= (at lk 0) 0))
-             (progn (print-err (cat "[FAIL] speech wasm32 link: " (at lk 2))) 1)
+                (r-us (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os") us))
+                (rco (if (null cerr) (wasm-speech-rel-objs cl r-us dir nil) co))
+                (wco (let ((re (cdr rco)))
+                       (if (null re)
+                         (sh/exec-cmd (cons cl (append (tc/base-flags)
+                                                       (list "--target=wasm32-unknown-unknown" "-ffreestanding"
+                                                             "-ffunction-sections" "-fdata-sections" "-Oz" "-msimd128"
+                                                             "-DAMPK_WASI" "-c" "ext/ml_mobile/ampk_wasi.c"
+                                                             "-o" (cat dir "/wsp_wasi.o")))) "")
+                         re)))
+                (wasm-r (cat dir "/ampk_speech_relaxed.wasm"))
+                (wasm-w (cat dir "/ampk_speech_wasi.wasm"))
+                (lk (if (fx= (at wco 0) 0) (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-p) (car co)))) "") wco))
+                (lkr (if (fx= (at lk 0) 0)
+                       (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-r) (car rco)))) "")
+                       lk))
+                (lkw (if (fx= (at lkr 0) 0)
+                       (sh/exec-cmd (cons wld (append (append exps (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8"))
+                                                      (append (list "-o" wasm-w) (append (car co) (list (cat dir "/wsp_wasi.o")))))) "")
+                       lkr)))
+           (if (not (fx= (at lkw 0) 0))
+             (progn (print-err (cat "[FAIL] speech wasm32 link: " (at lkw 2))) 1)
              (let* ((drv (cat dir "/wasm_speech_e2e.mjs"))
                     (_ (write-file drv (wasm-speech-driver-js)))
-                    (args (list drv (input-of "loader") wasm-p (cat dir "/whisper_en_f16kv.ampk")
+                    (args (list drv (input-of "loader") wasm-p wasm-r wasm-w (cat dir "/whisper_en_f16kv.ampk")
                                 (cat dir "/whisper_multi_q8kv.ampk") (cat dir "/vad_biased.ampk")
                                 en-fnv en-dec mu-fnv mu-dec vad-fnv)))
-               (fx+ (check-speech-wasm-grow wasm-p) (fx+ (run-wasm-js "node" nd args) (run-wasm-js "bun" bn args))))))))))
+               (fx+ (fx+ (check-speech-wasm-grow wasm-p) (fx+ (check-speech-wasm-grow wasm-r) (check-speech-wasm-grow wasm-w)))
+                    (fx+ (run-wasm-js "node" nd args) (run-wasm-js "bun" bn args))))))))))
+
+;; Compile speech Relaxed-SIMD objects in exact size_report.aln order (-mrelaxed-simd on relaxed tier; -DAMPK_WASM_RELAXED_BUILD on tiers/cpu).
+(def- wasm-speech-rel-objs ((cl str) (us (list (pair str str))) (dir str) (acc (list str)))
+  -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
+  (if (null us)
+    (cons (reverse acc) nil)
+    (let* ((src (car (car us))) (opt (cdr (car us)))
+           (o (cat dir (cat "/wspr_" (cat (sh/basename src) ".o"))))
+           (xfl (cond ((s/contains src "relaxed") (list "-mrelaxed-simd"))
+                      ((or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")) (list "-DAMPK_WASM_RELAXED_BUILD"))
+                      (t nil)))
+           (c (sh/exec-cmd (cons cl (append (tc/base-flags)
+                                            (append (list "--target=wasm32-unknown-unknown" "-ffreestanding"
+                                                          "-ffunction-sections" "-fdata-sections" opt "-msimd128")
+                                                    (append xfl (list "-c" src "-o" o))))) "")))
+      (if (fx= (at c 0) 0) (wasm-speech-rel-objs cl (cdr us) dir (cons o acc)) (cons nil c)))))
+
+;; Report JS driver lines, forwarding [SKIP] lines as speech skips and printing [PASS] under engine name.
+(def- report-sp-js-lines ((name str) (ls (list str)) (acc i64)) -> i64 !io
+  (cond ((null ls) acc)
+        ((s/starts-with (car ls) "[SKIP] ")
+         (report-sp-js-lines name (cdr ls) (fx+ acc (tc/skip (cat "speech wasm32 under " (cat name (cat ": " (sub (car ls) 7 (len (car ls))))))))))
+        ((s/starts-with (car ls) "[PASS] ")
+         (progn (print (cat "[PASS] speech wasm32 E2E under " (cat name (cat ": " (sub (car ls) 7 (len (car ls))))))) (report-sp-js-lines name (cdr ls) acc)))
+        (t (report-sp-js-lines name (cdr ls) acc))))
 
 ;; Execute the WebAssembly speech driver under one JS engine (node or bun).
 (def- run-wasm-js ((name str) (eng (? str)) (args (list str))) -> i64 (!io !exec)
   (if (null eng)
     (tc/skip (cat "speech wasm32 E2E under " (cat name (cat ": " (cat name " not found")))))
     (let ((r (run-pass (cat "speech wasm32 " name) (cons eng args))))
-      (if (car r) (progn (print (cat "[PASS] speech wasm32 E2E under " (cat name (cat ": " (cdr r))))) 0) 1))))
+      (if (car r) (report-sp-js-lines name (s/split-lines (cdr r)) 0) 1))))
 
-;; Emit minimal zero-dependency Node/Bun driver for Whisper + Silero VAD WebAssembly SIMD128 E2E.
+;; Emit minimal zero-dependency Node/Bun driver for Whisper + Silero VAD WebAssembly SIMD128, Relaxed-SIMD & WASI E2E.
 (def- wasm-speech-driver-js () -> str
   (bytes-concat
     (list "import fs from 'node:fs'; import path from 'node:path'; import { createRequire } from 'node:module';\n"
           "const req = createRequire(import.meta.url);\n"
-          "const [ld, wm, wen, wmu, vbp, enFnv, enDec, muFnv, muDec, vadFnv] = process.argv.slice(2);\n"
+          "const [ld, wm, wmr, wmw, wen, wmu, vbp, enFnv, enDec, muFnv, muDec, vadFnv] = process.argv.slice(2);\n"
           "const AmpkWasm = req(path.resolve(ld));\n"
-          "const wBytes = new Uint8Array(fs.readFileSync(wm));\n"
           "function pcm(n, seed) { const f = new Float32Array(n); let s = seed >>> 0;\n"
           "  for (let i = 0; i < n; i++) { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; f[i] = (((s >>> 16) & 1023) - 512) * 0.00125; } return f; }\n"
           "function fnvU32s(u32) { let h = 14695981039346656037n, P = 1099511628211n, M = (1n << 64n) - 1n;\n"
           "  for (let i = 0; i < u32.length; i++) { h = ((h ^ BigInt(u32[i])) * P) & M; } return h.toString(16).padStart(16, '0'); }\n"
           "function fail(m) { console.error('[FAIL] wasm_speech: ' + m); process.exit(1); }\n"
-          "const rt = await AmpkWasm.instantiate({ simd128: wBytes }, { forceModule: 'simd128', memoryCeiling: 128 * 1024 * 1024 });\n"
-          "for (const [p, hdr, wFnv, wDec] of [[wen, [191], enFnv, enDec], [wmu, [187, 188, 191], muFnv, muDec]]) {\n"
-          "  await rt.open(new Uint8Array(fs.readFileSync(p)), { memoryCeiling: 128 * 1024 * 1024 });\n"
-          "  const m0 = rt.memoryBytes();\n"
-          "  rt.audioEncode(pcm(1600, 0x13579BDF)); rt.prefill(hdr);\n"
-          "  const lg = rt.logits(); const gotFnv = fnvU32s(new Uint32Array(lg.buffer, lg.byteOffset, lg.length));\n"
-          "  const dec = []; for (let i = 0; i < 4; i++) dec.push(rt.decode({ temperature: 0 }));\n"
-          "  for (const id of dec) { if (rt.tokenBytes(id).length === 0) fail('empty tokenBytes'); }\n"
-          "  let tokOk = false; try { rt.tokenize('hi', false); } catch (e) { tokOk = (e && e.code === 4); }\n"
-          "  if (!tokOk) fail('tokenize on Whisper must fail UNSUPPORTED (4)');\n"
-          "  if (rt.memoryBytes() !== m0) fail('memory.grow occurred during Whisper inference');\n"
-          "  if (gotFnv !== wFnv || dec.join(',') !== wDec) fail('Whisper parity mismatch: ' + gotFnv + ' ' + dec.join(','));\n"
+          "async function runSpeech(wPath, tier) {\n"
+          "  const wBytes = new Uint8Array(fs.readFileSync(wPath));\n"
+          "  const rt = await AmpkWasm.instantiate({ [tier]: wBytes, simd128: wBytes }, { forceModule: tier, memoryCeiling: 128 * 1024 * 1024 });\n"
+          "  for (const [p, hdr, wFnv, wDec] of [[wen, [191], enFnv, enDec], [wmu, [187, 188, 191], muFnv, muDec]]) {\n"
+          "    await rt.open(new Uint8Array(fs.readFileSync(p)), { memoryCeiling: 128 * 1024 * 1024 });\n"
+          "    const m0 = rt.memoryBytes();\n"
+          "    rt.audioEncode(pcm(1600, 0x13579BDF)); rt.prefill(hdr);\n"
+          "    const lg = rt.logits(); const gotFnv = fnvU32s(new Uint32Array(lg.buffer, lg.byteOffset, lg.length));\n"
+          "    const dec = []; for (let i = 0; i < 4; i++) dec.push(rt.decode({ temperature: 0 }));\n"
+          "    for (const id of dec) { if (rt.tokenBytes(id).length === 0) fail(tier + ' empty tokenBytes'); }\n"
+          "    let tokOk = false; try { rt.tokenize('hi', false); } catch (e) { tokOk = (e && e.code === 4); }\n"
+          "    if (!tokOk) fail(tier + ' tokenize on Whisper must fail UNSUPPORTED (4)');\n"
+          "    if (rt.memoryBytes() !== m0) fail(tier + ' memory.grow occurred during Whisper inference');\n"
+          "    if (gotFnv !== wFnv || dec.join(',') !== wDec) fail(tier + ' Whisper parity mismatch: ' + gotFnv + ' ' + dec.join(','));\n"
+          "    rt.close();\n"
+          "  }\n"
+          "  await rt.open(new Uint8Array(fs.readFileSync(vbp)), { memoryCeiling: 128 * 1024 * 1024 });\n"
+          "  const mv0 = rt.memoryBytes(); const f32 = new Float32Array(1); const u32 = new Uint32Array(f32.buffer);\n"
+          "  function run100() { const out = new Uint32Array(100); for (let i = 0; i < 100; i++) {\n"
+          "    f32[0] = rt.vadStep(pcm(512, (0x9E3779B9 + Math.imul(i, 7919)) >>> 0)); out[i] = u32[0]; } return fnvU32s(out); }\n"
+          "  const vh1 = run100(); rt.vadReset(); const vh2 = run100();\n"
+          "  if (rt.memoryBytes() !== mv0) fail(tier + ' memory.grow occurred during VAD inference');\n"
+          "  if (vh1 !== vh2 || vh1 !== vadFnv) fail(tier + ' VAD parity mismatch: ' + vh1 + ' vs ' + vadFnv);\n"
           "  rt.close();\n"
           "}\n"
-          "await rt.open(new Uint8Array(fs.readFileSync(vbp)), { memoryCeiling: 128 * 1024 * 1024 });\n"
-          "const mv0 = rt.memoryBytes(); const f32 = new Float32Array(1); const u32 = new Uint32Array(f32.buffer);\n"
-          "function run100() { const out = new Uint32Array(100); for (let i = 0; i < 100; i++) {\n"
-          "  f32[0] = rt.vadStep(pcm(512, (0x9E3779B9 + Math.imul(i, 7919)) >>> 0)); out[i] = u32[0]; } return fnvU32s(out); }\n"
-          "const vh1 = run100(); rt.vadReset(); const vh2 = run100();\n"
-          "if (rt.memoryBytes() !== mv0) fail('memory.grow occurred during VAD inference');\n"
-          "if (vh1 !== vh2 || vh1 !== vadFnv) fail('VAD parity mismatch: ' + vh1 + ' vs ' + vadFnv);\n"
-          "rt.close(); console.log('[PASS] wasm_speech Whisper (en+multi) + Silero VAD bit-exact, 0 memory.grow after open');\n")))
+          "await runSpeech(wm, 'simd128');\n"
+          "let relTag = 'relaxed skipped (engine lacks relaxed SIMD)';\n"
+          "if (AmpkWasm.detectWasmTier() === 'relaxed') { await runSpeech(wmr, 'relaxed'); relTag = 'relaxed'; } else console.log('[SKIP] wasm_speech relaxed: engine lacks WebAssembly relaxed SIMD');\n"
+          "{ const fds = new Map(); let mem = null;\n"
+          "  const imp = { wasi_snapshot_preview1: {\n"
+          "    fd_filestat_get: (fd, b) => { const d = fds.get(fd); if (!d) return 8; const dv = new DataView(mem.buffer); new Uint8Array(mem.buffer, b, 64).fill(0); dv.setUint8(b + 16, 4); dv.setBigUint64(b + 32, BigInt(d.length), true); return 0; },\n"
+          "    fd_pread: (fd, iov, n, off, np) => { const d = fds.get(fd); if (!d) return 8; const dv = new DataView(mem.buffer); let o = Number(off), tot = 0;\n"
+          "      for (let i = 0; i < n; i++) { const bp = dv.getUint32(iov + 8 * i, true), bl = dv.getUint32(iov + 8 * i + 4, true); const a = Math.max(0, Math.min(bl, d.length - o));\n"
+          "        if (a > 0) new Uint8Array(mem.buffer, bp, a).set(d.subarray(o, o + a)); o += a; tot += a; } dv.setUint32(np, tot, true); return 0; } } };\n"
+          "  const rt = await AmpkWasm.instantiate({ simd128: new Uint8Array(fs.readFileSync(wmw)) }, { forceModule: 'simd128', memoryCeiling: 128 * 1024 * 1024, imports: imp }); mem = rt.e.memory;\n"
+          "  const e = rt.e, ctl = rt._ctl, ep = ctl + 64, mp = ctl + 228;\n"
+          "  for (const [fd, p, hdr, wFnv, wDec] of [[3, wen, [191], enFnv, enDec], [4, wmu, [187, 188, 191], muFnv, muDec]]) {\n"
+          "    fds.set(fd, new Uint8Array(fs.readFileSync(p)));\n"
+          "    if (e.ampk_wasi_open_fd(fd, rt._writeOpts({}, 128 * 1024 * 1024), mp, ep) !== 0) fail('WASI Whisper open: ' + rt._errMsg());\n"
+          "    rt._m = rt._dv().getUint32(mp, true); const m0 = rt.memoryBytes();\n"
+          "    rt.audioEncode(pcm(1600, 0x13579BDF)); rt.prefill(hdr);\n"
+          "    const lg = rt.logits(); const gotFnv = fnvU32s(new Uint32Array(lg.buffer, lg.byteOffset, lg.length));\n"
+          "    const dec = []; for (let i = 0; i < 4; i++) dec.push(rt.decode({ temperature: 0 }));\n"
+          "    if (rt.memoryBytes() !== m0 || gotFnv !== wFnv || dec.join(',') !== wDec) fail('WASI Whisper parity/grow failed'); rt.close();\n"
+          "  }\n"
+          "  fds.set(5, new Uint8Array(fs.readFileSync(vbp)));\n"
+          "  if (e.ampk_wasi_open_fd(5, rt._writeOpts({}, 128 * 1024 * 1024), mp, ep) !== 0) fail('WASI speech open: ' + rt._errMsg());\n"
+          "  rt._m = rt._dv().getUint32(mp, true); const mv0 = rt.memoryBytes(); const f32 = new Float32Array(1); const u32 = new Uint32Array(f32.buffer);\n"
+          "  const out = new Uint32Array(100); for (let i = 0; i < 100; i++) { f32[0] = rt.vadStep(pcm(512, (0x9E3779B9 + Math.imul(i, 7919)) >>> 0)); out[i] = u32[0]; }\n"
+          "  if (rt.memoryBytes() !== mv0 || fnvU32s(out) !== vadFnv) fail('WASI speech VAD parity/grow failed'); rt.close(); }\n"
+          "console.log('[PASS] wasm_speech simd128 + ' + relTag + ' + wasi Whisper (en+multi) + Silero VAD bit-exact, 0 memory.grow after open');\n")))
 
 ;; Run Whisper E2E across threads 1/2/4, GCC, UBSan, and (in --full) opt levels; returns failures + skip marks.
 (def- run-whisper-matrix ((dir str) (bin str) (ubin str) (gbin str) (has-gcc bool) (full bool) (cl str) (is-linux bool))

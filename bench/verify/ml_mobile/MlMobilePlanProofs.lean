@@ -1341,4 +1341,550 @@ theorem qk_mt_tile_index_bound (m t0 tk : Nat) (ht0 : t0 < m)
     1 <= min 4 (m - t0) /\ min 4 (m - t0) <= 4 /\ t0 + tk < m := by
   omega
 
+/-- Call-graph tier classification for `ext/ml_mobile/ampk_tier_i8mm.c` including external DotProd
+    fallbacks (`ampk_dot_*_dotprod` called from wrappers and `i8mm_dot_q8_0_l2_single` at
+    `ampk_tier_i8mm.c:193,508,603`, mutually exclusive with `*_core` frames). -/
+inductive I8mmTier where
+  | wrapper -- Level 1: entry points (`ampk_dot_*_i8mm` except `q4_0`)
+  | single  -- Level 2: `i8mm_dot_q8_0_l2_single`
+  | core    -- Level 3: `*_core` and `ampk_dot_q4_0_l2_a8_32_i8mm` (large static frames)
+  | dotprod -- External DotProd fallback (`ampk_dot_*_dotprod`; audited `<= 4,096 B` total)
+  | helper  -- Level 0: in-file pack/term/store helpers
+  | leaf    -- 0-byte runtime primitives (`ampk_load_u32`, `__stack_chk_fail`, `OUTLINED_FUNCTION_*`)
+  deriving DecidableEq
+
+/-- Strict topological rank decreasing along every allowed call edge in the I8MM DAG. -/
+def i8mmTierRank : I8mmTier -> Nat
+  | .wrapper => 5
+  | .single  => 4
+  | .core    => 3
+  | .dotprod => 2
+  | .helper  => 1
+  | .leaf    => 0
+
+/-- Legal direct call edge in the I8MM call DAG (matching `count-asm-stack-bad` in
+    `tests/ml_mobile/test_kernel_builds.aln`): wrappers/single may call cores, dotprod fallbacks,
+    helpers, or leaves; cores call only helpers or leaves (never dotprod); dotprod fallbacks call
+    only leaves (never I8MM cores/helpers); helpers call only leaves. -/
+def i8mmEdgeOk : I8mmTier -> I8mmTier -> Prop
+  | .wrapper, .single  => True
+  | .wrapper, .core    => True
+  | .wrapper, .dotprod => True
+  | .wrapper, .helper  => True
+  | .wrapper, .leaf    => True
+  | .single,  .core    => True
+  | .single,  .dotprod => True
+  | .single,  .helper  => True
+  | .single,  .leaf    => True
+  | .core,    .helper  => True
+  | .core,    .leaf    => True
+  | .dotprod, .leaf    => True
+  | .helper,  .leaf    => True
+  | _,        _        => False
+
+private theorem i8mmEdgeOk_rank_lt {u v : I8mmTier} (h : i8mmEdgeOk u v) :
+    i8mmTierRank v < i8mmTierRank u := by
+  cases u <;> cases v <;> simp [i8mmEdgeOk, i8mmTierRank] at h ⊢
+
+/-- A valid call path `p` where every adjacent pair `(u, v)` satisfies `i8mmEdgeOk`. -/
+def i8mmValidPath : List I8mmTier -> Prop
+  | [] => True
+  | [_] => True
+  | u :: v :: rest => i8mmEdgeOk u v /\ i8mmValidPath (v :: rest)
+
+/-- Number of `core` frames active along a call path. -/
+def i8mmCountCores : List I8mmTier -> Nat
+  | [] => 0
+  | .core :: rest => 1 + i8mmCountCores rest
+  | _ :: rest => i8mmCountCores rest
+
+/-- Total static stack frame bytes active along a call path under frame-size assignment `frame`. -/
+def i8mmPathStack (frame : I8mmTier -> Nat) : List I8mmTier -> Nat
+  | [] => 0
+  | u :: rest => frame u + i8mmPathStack frame rest
+
+private theorem i8mm_path_head_gt_all (u : I8mmTier) (rest : List I8mmTier)
+    (hv : i8mmValidPath (u :: rest)) :
+    forall w, w ∈ rest -> i8mmTierRank w < i8mmTierRank u := by
+  induction rest generalizing u with
+  | nil => intro w hw; cases hw
+  | cons v rs ih =>
+    intro w hw
+    have hedge : i8mmTierRank v < i8mmTierRank u := i8mmEdgeOk_rank_lt hv.1
+    cases hw with
+    | head => exact hedge
+    | tail _ hmem =>
+      have hlt := ih v hv.2 w hmem
+      omega
+
+/-- R1-P1 [M]: Strict acyclicity of the I8MM call DAG (including external DotProd fallbacks):
+    every valid call edge strictly decreases rank, so no function can reach itself or repeat a
+    tier (zero direct or mutual recursion, sealing `rg_core -> single -> rg_core`). -/
+theorem i8mm_dag_acyclic_no_self_or_cycle (u : I8mmTier) (rest : List I8mmTier)
+    (hv : i8mmValidPath (u :: rest)) :
+    ¬ (u ∈ rest) /\ rest.length <= i8mmTierRank u := by
+  constructor
+  · intro hmem
+    have hlt := i8mm_path_head_gt_all u rest hv u hmem
+    omega
+  · induction rest generalizing u with
+    | nil => simp
+    | cons v rs ih =>
+      have h1 : i8mmTierRank v < i8mmTierRank u := i8mmEdgeOk_rank_lt hv.1
+      have h2 := ih v hv.2
+      simp only [List.length_cons]
+      omega
+
+/-- R1-P2 [M]: Core-frame mutual exclusion in the I8MM call DAG: every valid call path activates
+    at most ONE `core` frame (`i8mmCountCores p <= 1`), proving the 6.7 KiB batched `*_core`
+    frames can never stack on top of one another. -/
+theorem i8mm_dag_at_most_one_core (p : List I8mmTier) (hv : i8mmValidPath p) :
+    i8mmCountCores p <= 1 := by
+  induction p with
+  | nil => simp [i8mmCountCores]
+  | cons u rest ih =>
+    cases u with
+    | core =>
+      have hno : ∀ w, w ∈ rest -> w ≠ .core := by
+        intro w hw heq
+        subst heq
+        have hlt := i8mm_path_head_gt_all .core rest hv .core hw
+        simp [i8mmTierRank] at hlt
+      have hzero : i8mmCountCores rest = 0 := by
+        clear ih hv
+        induction rest with
+        | nil => rfl
+        | cons x xs ihx =>
+          have hx : x ≠ .core := hno x (List.Mem.head xs)
+          have hxs : i8mmCountCores xs = 0 := ihx (fun w hw => hno w (List.Mem.tail x hw))
+          cases x <;> simp [i8mmCountCores, hxs] at hx ⊢
+      simp [i8mmCountCores, hzero]
+    | wrapper | single | dotprod | helper | leaf =>
+      cases rest with
+      | nil => simp [i8mmCountCores]
+      | cons v rs =>
+        have h1 := ih hv.2
+        simp [i8mmCountCores, h1]
+
+private theorem i8mm_core_no_dotprod (rest : List I8mmTier) (hv : i8mmValidPath (.core :: rest)) :
+    ¬ (.dotprod ∈ rest) := by
+  cases rest with
+  | nil => intro h; cases h
+  | cons v rs =>
+    have he : i8mmEdgeOk .core v := hv.1
+    cases v <;> simp [i8mmEdgeOk] at he
+    · intro hm
+      cases hm with
+      | tail _ h2 =>
+        have hlt := i8mm_path_head_gt_all .helper rs hv.2 .dotprod h2
+        simp [i8mmTierRank] at hlt
+    · intro hm
+      cases hm with
+      | tail _ h2 =>
+        have hlt := i8mm_path_head_gt_all .leaf rs hv.2 .dotprod h2
+        simp [i8mmTierRank] at hlt
+
+/-- R1-P4 [M]: Mutual exclusion between batched I8MM `core` frames and external `dotprod` fallback
+    frames: NO valid call path in the I8MM DAG can simultaneously activate both `.core` and
+    `.dotprod` (even when `i8mm_dot_q8_0_l2_single` calls `core` on `m=4` chunks and then calls
+    `dotprod` sequentially on the remainder token `m=1`, their stack frames never overlap). -/
+theorem i8mm_dag_core_and_dotprod_exclusive (p : List I8mmTier) (hv : i8mmValidPath p) :
+    ¬ (.core ∈ p /\ .dotprod ∈ p) := by
+  induction p with
+  | nil => intro ⟨hc, _⟩; cases hc
+  | cons u rest ih =>
+    intro ⟨hc, hd⟩
+    cases hc with
+    | head =>
+      cases hd with
+      | tail _ h2 => exact i8mm_core_no_dotprod rest hv h2
+    | tail _ hc2 =>
+      cases hd with
+      | head =>
+        have hlt := i8mm_path_head_gt_all .dotprod rest hv .core hc2
+        simp [i8mmTierRank] at hlt
+      | tail _ hd2 =>
+        cases rest with
+        | nil => cases hc2
+        | cons v rs => exact ih hv.2 ⟨hc2, hd2⟩
+
+private theorem i8mm_path_stack_bound_core_or_dp (frame : I8mmTier -> Nat) (p : List I8mmTier)
+    (hv : i8mmValidPath p) (hleaf : frame .leaf = 0) :
+    i8mmPathStack frame p <=
+      frame .wrapper + frame .single + max (frame .core + frame .helper) (frame .dotprod) := by
+  cases p with
+  | nil => simp [i8mmPathStack]
+  | cons u0 r0 =>
+    have hfrom_leaf : forall rs, i8mmValidPath (.leaf :: rs) -> i8mmPathStack frame (.leaf :: rs) = 0 := by
+      intro rs hv0
+      cases rs with
+      | nil => simp [i8mmPathStack, hleaf]
+      | cons y _ => have := i8mmEdgeOk_rank_lt hv0.1; simp [i8mmTierRank] at this
+    have hfrom_helper : forall rs, i8mmValidPath (.helper :: rs) ->
+        i8mmPathStack frame (.helper :: rs) <= frame .helper := by
+      intro rs hv0
+      cases rs with
+      | nil => simp [i8mmPathStack]
+      | cons y ys =>
+        have he := hv0.1; cases y <;> simp [i8mmEdgeOk] at he
+        have h0 := hfrom_leaf ys hv0.2
+        change frame .helper + i8mmPathStack frame (.leaf :: ys) <= frame .helper
+        omega
+    have hfrom_dp : forall rs, i8mmValidPath (.dotprod :: rs) ->
+        i8mmPathStack frame (.dotprod :: rs) <= frame .dotprod := by
+      intro rs hv0
+      cases rs with
+      | nil => simp [i8mmPathStack]
+      | cons y ys =>
+        have he := hv0.1; cases y <;> simp [i8mmEdgeOk] at he
+        have h0 := hfrom_leaf ys hv0.2
+        change frame .dotprod + i8mmPathStack frame (.leaf :: ys) <= frame .dotprod
+        omega
+    have hfrom_core : forall rs, i8mmValidPath (.core :: rs) ->
+        i8mmPathStack frame (.core :: rs) <= frame .core + frame .helper := by
+      intro rs hv0
+      cases rs with
+      | nil => simp [i8mmPathStack]
+      | cons y ys =>
+        have he := hv0.1; cases y <;> simp [i8mmEdgeOk] at he
+        · have h0 := hfrom_helper ys hv0.2
+          change frame .core + i8mmPathStack frame (.helper :: ys) <= frame .core + frame .helper
+          omega
+        · have h0 := hfrom_leaf ys hv0.2
+          change frame .core + i8mmPathStack frame (.leaf :: ys) <= frame .core + frame .helper
+          omega
+    have hfrom_single : forall rs, i8mmValidPath (.single :: rs) ->
+        i8mmPathStack frame (.single :: rs) <= frame .single + max (frame .core + frame .helper) (frame .dotprod) := by
+      intro rs hv0
+      cases rs with
+      | nil => simp [i8mmPathStack]
+      | cons y ys =>
+        have he := hv0.1; cases y <;> simp [i8mmEdgeOk] at he
+        · have h0 := hfrom_core ys hv0.2
+          change frame .single + i8mmPathStack frame (.core :: ys) <= _
+          omega
+        · have h0 := hfrom_dp ys hv0.2
+          change frame .single + i8mmPathStack frame (.dotprod :: ys) <= _
+          omega
+        · have h0 := hfrom_helper ys hv0.2
+          change frame .single + i8mmPathStack frame (.helper :: ys) <= _
+          omega
+        · have h0 := hfrom_leaf ys hv0.2
+          change frame .single + i8mmPathStack frame (.leaf :: ys) <= _
+          omega
+    cases u0 with
+    | leaf => have := hfrom_leaf r0 hv; omega
+    | helper => have := hfrom_helper r0 hv; omega
+    | dotprod => have := hfrom_dp r0 hv; omega
+    | core => have := hfrom_core r0 hv; omega
+    | single => have := hfrom_single r0 hv; omega
+    | wrapper =>
+      cases r0 with
+      | nil => simp [i8mmPathStack]; omega
+      | cons y ys =>
+        have he := hv.1; cases y <;> simp [i8mmEdgeOk] at he
+        · have h0 := hfrom_single ys hv.2
+          change frame .wrapper + i8mmPathStack frame (.single :: ys) <= _
+          omega
+        · have h0 := hfrom_core ys hv.2
+          change frame .wrapper + i8mmPathStack frame (.core :: ys) <= _
+          omega
+        · have h0 := hfrom_dp ys hv.2
+          change frame .wrapper + i8mmPathStack frame (.dotprod :: ys) <= _
+          omega
+        · have h0 := hfrom_helper ys hv.2
+          change frame .wrapper + i8mmPathStack frame (.helper :: ys) <= _
+          omega
+        · have h0 := hfrom_leaf ys hv.2
+          change frame .wrapper + i8mmPathStack frame (.leaf :: ys) <= _
+          omega
+
+/-- R1-P3 [M]: Complete call-chain stack ceiling theorem matching `check-su-file` + `count-asm-stack-bad`
+    in `tests/ml_mobile/test_kernel_builds.aln` across BOTH I8MM core paths AND external DotProd
+    fallback paths: `check-su-file` directly enforces `maxCore + nonCore <= 8,192` AND `nonCore <= 4,096`
+    on `ampk_tier_i8mm.su`, plus `dotprod <= 4,096` on `ampk_tier_dotprod.su`, so `wrap + single + dotprod
+    <= 4,096 + 4,096 = 8,192` holds unconditionally and EVERY valid call path `p` uses `<= 8,192 B`. -/
+theorem i8mm_dag_call_chain_stack_bound (frame : I8mmTier -> Nat) (maxCore : Nat)
+    (hleaf : frame .leaf = 0)
+    (hcore : frame .core <= maxCore)
+    (hcoreChain : maxCore + frame .wrapper + frame .single + frame .helper <= 8192)
+    (hdpChain : frame .dotprod + frame .wrapper + frame .single <= 8192)
+    (p : List I8mmTier) (hv : i8mmValidPath p) :
+    i8mmPathStack frame p <= 8192 := by
+  have hle := i8mm_path_stack_bound_core_or_dp frame p hv hleaf
+  omega
+
+/-- Saturating stack-probe subtraction matching `matmul_probe_sp` in `ext/ml_mobile/ampk_ops_text.c`. -/
+def matmulProbeSp (sp reserve : Nat) : Nat :=
+  if reserve < sp then sp - reserve else 0
+
+/-- R1-P5 [M]: Underflow-free soundness and monotonicity of `matmul_probe_sp` with
+    `reserve = AMPK_BATCH_KERNEL_STACK_BOUND = 8,192`: `matmulProbeSp` never wraps around 0,
+    satisfies `probeSp(lo) <= lo`, and guarantees reported depth `hi - probeSp(lo)` covers the
+    caller depth `hi - lo` plus `min(lo, 8192)` bytes of batched leaf stack. -/
+theorem matmul_probe_sp_saturating_sound (hi lo : Nat) (hle : lo <= hi) :
+    matmulProbeSp lo 8192 <= lo /\
+    matmulProbeSp lo 8192 <= hi /\
+    hi - matmulProbeSp lo 8192 = (hi - lo) + min lo 8192 := by
+  unfold matmulProbeSp
+  split <;> omega
+
+/-- Strict earliest-index argmax step on two candidate indices. -/
+def pickBest (logits : Nat -> Int) (b i : Nat) : Nat :=
+  if logits b < logits i then i else b
+
+/-- Pure recursive model of masked single-pass greedy argmax (`sample_greedy` in
+    `ext/ml_mobile/ampk_sample.c:46-105`, temperature == 0.0) over finite post-penalty effective
+    scores `logits : Nat -> Int` (equal to raw logits when `repetition_penalty == 1.0`, or adjusted
+    scores after line 90) with optional mask `allow : Nat -> Bool` and strict earliest-index
+    tie-breaking. Returns `none` iff no token `< n` is allowed. -/
+def maskedArgmaxLoop (logits : Nat -> Int) (allow : Nat -> Bool) (n i : Nat) (best : Option Nat) : Option Nat :=
+  if i >= n then best
+  else
+    let best' :=
+      if allow i then
+        match best with
+        | none => some i
+        | some b => some (pickBest logits b i)
+      else best
+    maskedArgmaxLoop logits allow n (i + 1) best'
+termination_by n - i
+
+def maskedArgmax (logits : Nat -> Int) (allow : Nat -> Bool) (n : Nat) : Option Nat :=
+  maskedArgmaxLoop logits allow n 0 none
+
+private theorem maskedArgmaxLoop_spec (logits : Nat -> Int) (allow : Nat -> Bool) (n i : Nat)
+    (best : Option Nat) (hi : i <= n)
+    (hinv : match best with
+      | none => forall j, j < i -> allow j = false
+      | some b => b < i /\ allow b = true /\
+          (forall j, j < i -> allow j = true -> logits j <= logits b) /\
+          (forall j, j < i -> allow j = true -> logits j = logits b -> b <= j)) :
+    match maskedArgmaxLoop logits allow n i best with
+    | none => forall j, j < n -> allow j = false
+    | some r => r < n /\ allow r = true /\
+        (forall j, j < n -> allow j = true -> logits j <= logits r) /\
+        (forall j, j < n -> allow j = true -> logits j = logits r -> r <= j) := by
+  by_cases hge : i >= n
+  · have hin : i = n := by omega
+    subst hin
+    unfold maskedArgmaxLoop
+    simp only [hge, ↓reduceIte]
+    exact hinv
+  · have hlt : i < n := by omega
+    rw [maskedArgmaxLoop.eq_def]
+    simp only [hge, ↓reduceIte]
+    apply maskedArgmaxLoop_spec logits allow n (i + 1) _ (by omega)
+    by_cases hal : allow i = true
+    · simp only [hal, ↓reduceIte]
+      cases best with
+      | none =>
+        refine ⟨by omega, hal, ?_, ?_⟩
+        · intro j hj haj
+          by_cases hji : j < i
+          · have hfalse := hinv j hji; rw [hfalse] at haj; cases haj
+          · have hje : j = i := by omega
+            rw [hje]; exact Int.le_refl _
+        · intro j hj haj _
+          by_cases hji : j < i
+          · have hfalse := hinv j hji; rw [hfalse] at haj; cases haj
+          · omega
+      | some b =>
+        rcases hinv with ⟨hbi, hab, hopt, htie⟩
+        unfold pickBest
+        by_cases hgt : logits b < logits i
+        · simp only [hgt, ↓reduceIte]
+          refine ⟨by omega, hal, ?_, ?_⟩
+          · intro j hj haj
+            by_cases hji : j < i
+            · have := hopt j hji haj; omega
+            · have hje : j = i := by omega
+              rw [hje]; exact Int.le_refl _
+          · intro j hj haj heq
+            by_cases hji : j < i
+            · have := hopt j hji haj; omega
+            · omega
+        · simp only [hgt, ↓reduceIte]
+          refine ⟨by omega, hab, ?_, ?_⟩
+          · intro j hj haj
+            by_cases hji : j < i
+            · exact hopt j hji haj
+            · have hje : j = i := by omega
+              rw [hje]; omega
+          · intro j hj haj heq
+            by_cases hji : j < i
+            · exact htie j hji haj heq
+            · omega
+    · have hfalse : allow i = false := by cases h : allow i <;> simp_all
+      simp only [hfalse, Bool.false_eq_true, ↓reduceIte]
+      cases best with
+      | none =>
+        intro j hj
+        by_cases hji : j < i
+        · exact hinv j hji
+        · have hje : j = i := by omega
+          rw [hje]; exact hfalse
+      | some b =>
+        rcases hinv with ⟨hbi, hab, hopt, htie⟩
+        refine ⟨by omega, hab, ?_, ?_⟩
+        · intro j hj haj
+          by_cases hji : j < i
+          · exact hopt j hji haj
+          · have hje : j = i := by omega
+            rw [hje] at haj; rw [hfalse] at haj; cases haj
+        · intro j hj haj heq
+          by_cases hji : j < i
+          · exact htie j hji haj heq
+          · have hje : j = i := by omega
+            rw [hje] at haj; rw [hfalse] at haj; cases haj
+termination_by n - i
+
+/-- R1-P6 [M]: Masked single-pass `sample_greedy` optimality and earliest-index
+    tie-breaking (`ext/ml_mobile/ampk_sample.c:46-105`) over finite post-penalty effective scores
+    `logits` (raw logits when `repetition_penalty == 1.0`, or post-penalty adjusted scores): skips
+    all disallowed tokens (`allow j = false`), and whenever any token `k < n` is allowed returns
+    `some r` with `r < n`, `allow r = true`, `forall j < n, allow j = true -> logits j <= logits r`,
+    and earliest-index tiebreak. -/
+theorem greedy_masked_argmax_optimal_and_tiebreak (logits : Nat -> Int) (allow : Nat -> Bool)
+    (n k : Nat) (hk : k < n) (hak : allow k = true) :
+    exists r, maskedArgmax logits allow n = some r /\
+      r < n /\ allow r = true /\
+      (forall j, j < n -> allow j = true -> logits j <= logits r) /\
+      (forall j, j < n -> allow j = true -> logits j = logits r -> r <= j) := by
+  have hspec := maskedArgmaxLoop_spec logits allow n 0 none (by omega) (fun j hj => by omega)
+  unfold maskedArgmax
+  cases hm : maskedArgmaxLoop logits allow n 0 none with
+  | none =>
+    rw [hm] at hspec
+    have hfk := hspec k hk
+    rw [hfk] at hak; cases hak
+  | some r =>
+    rw [hm] at hspec
+    exact ⟨r, rfl, hspec⟩
+
+/-- Unmasked 4-wide block + scalar tail argmax model matching the NEON 4-wide `vmaxvq_f32` fast
+    path structure in `ext/ml_mobile/ampk_sample.c:49-75` (used when `!mask && rp == 1.0` on finite
+    logits): selects the earliest max within each 4-lane block and updates the running `best` across
+    blocks, then finishes `< 4` tail elements. -/
+def block4Best (logits : Nat -> Int) (i : Nat) : Nat :=
+  pickBest logits (pickBest logits (pickBest logits i (i + 1)) (i + 2)) (i + 3)
+
+def greedyChunk4Blocks (logits : Nat -> Int) (n i best : Nat) : Nat :=
+  if i + 4 <= n then
+    let blkBest := block4Best logits i
+    greedyChunk4Blocks logits n (i + 4) (pickBest logits best blkBest)
+  else
+    (maskedArgmaxLoop logits (fun _ => true) n i (some best)).getD best
+termination_by n - i
+
+def greedyChunk4 (logits : Nat -> Int) (n : Nat) : Nat :=
+  if n <= 1 then 0 else greedyChunk4Blocks logits n 0 0
+
+private theorem pickBest_assoc (logits : Nat -> Int) (a b c : Nat) :
+    pickBest logits (pickBest logits a b) c = pickBest logits a (pickBest logits b c) := by
+  unfold pickBest
+  by_cases h1 : logits a < logits b
+  · by_cases h2 : logits b < logits c
+    · have h3 : logits a < logits c := by omega
+      simp only [h1, h2, h3, ↓reduceIte]
+    · simp only [h1, h2, ↓reduceIte]
+  · by_cases h2 : logits b < logits c
+    · by_cases h3 : logits a < logits c
+      · simp only [h1, h2, h3, ↓reduceIte]
+      · simp only [h1, h2, h3, ↓reduceIte]
+    · have h3 : ¬ (logits a < logits c) := by omega
+      simp only [h1, h2, h3, ↓reduceIte]
+
+private theorem maskedLoop_all_step (logits : Nat -> Int) (n i best : Nat) (hlt : i < n) :
+    maskedArgmaxLoop logits (fun _ => true) n i (some best) =
+      maskedArgmaxLoop logits (fun _ => true) n (i + 1) (some (pickBest logits best i)) := by
+  rw [maskedArgmaxLoop]
+  have hge : ¬ (i >= n) := by omega
+  simp only [hge, ↓reduceIte]
+
+private theorem maskedLoop_all_isSome (logits : Nat -> Int) (n i best : Nat) :
+    exists r, maskedArgmaxLoop logits (fun _ => true) n i (some best) = some r := by
+  by_cases hge : i >= n
+  · rw [maskedArgmaxLoop]; simp only [hge, ↓reduceIte]; exact ⟨best, rfl⟩
+  · rw [maskedLoop_all_step logits n i best (by omega)]
+    exact maskedLoop_all_isSome logits n (i + 1) (pickBest logits best i)
+termination_by n - i
+
+private theorem greedyChunk4Blocks_eq_scalar (logits : Nat -> Int) (n i best : Nat) :
+    some (greedyChunk4Blocks logits n i best) =
+      maskedArgmaxLoop logits (fun _ => true) n i (some best) := by
+  by_cases h4 : i + 4 <= n
+  · rw [greedyChunk4Blocks]; simp only [h4, ↓reduceIte]
+    have ih := greedyChunk4Blocks_eq_scalar logits n (i + 4) (pickBest logits best (block4Best logits i))
+    rw [ih]
+    rw [maskedLoop_all_step logits n i best (by omega),
+        maskedLoop_all_step logits n (i + 1) _ (by omega),
+        maskedLoop_all_step logits n (i + 2) _ (by omega),
+        maskedLoop_all_step logits n (i + 3) _ (by omega)]
+    have hidx : i + 1 + 1 + 1 + 1 = i + 4 := by omega
+    have h2 : i + 1 + 1 = i + 2 := by omega
+    have h3 : i + 1 + 1 + 1 = i + 3 := by omega
+    rw [hidx, h2, h3]
+    unfold block4Best
+    simp only [pickBest_assoc]
+  · rw [greedyChunk4Blocks]; simp only [h4, ↓reduceIte]
+    obtain ⟨r, hr⟩ := maskedLoop_all_isSome logits n i best
+    rw [hr]
+    rfl
+termination_by n - i
+
+/-- R1-P7 [M]: Structural equivalence between 4-wide block + scalar tail argmax (`greedyChunk4`,
+    modeling the NEON 4-wide scan structure in `ampk_sample.c:49-75` when `!mask && rp == 1.0`) and
+    1-by-1 scalar argmax (`maskedArgmax` with all tokens allowed) on finite effective scores: for
+    EVERY `n >= 1` and EVERY `logits : Nat -> Int`,
+    `some (greedyChunk4 logits n) = maskedArgmax logits (fun _ => true) n`. -/
+theorem greedy_chunk4_equiv_scalar (logits : Nat -> Int) (n : Nat) (hn : 1 <= n) :
+    some (greedyChunk4 logits n) = maskedArgmax logits (fun _ => true) n := by
+  unfold greedyChunk4 maskedArgmax
+  by_cases h1 : n <= 1
+  · have hn1 : n = 1 := by omega
+    subst hn1
+    simp only [h1, ↓reduceIte]
+    rw [maskedArgmaxLoop]; simp only [show ¬ (0 >= 1) by decide, ↓reduceIte]
+    rw [maskedArgmaxLoop]; simp
+  · simp only [h1, ↓reduceIte]
+    rw [greedyChunk4Blocks_eq_scalar]
+    rw [maskedLoop_all_step logits n 0 0 (by omega)]
+    have h0 : pickBest logits 0 0 = 0 := by unfold pickBest; simp
+    rw [h0]
+    rw [maskedArgmaxLoop]
+    have hge : ¬ (0 >= n) := by omega
+    simp only [hge, ↓reduceIte]
+
+/-- Model of masked finiteness scanning (`ampk_sample.c:87-90`): skips disallowed tokens (`allow k = false`)
+    and requires every allowed token (`allow k = true`) to be finite (`finite k = true`). -/
+def allAllowedFinite (allow finite : Nat -> Bool) : Nat -> Bool
+  | 0 => true
+  | k + 1 => allAllowedFinite allow finite k && (if allow k then finite k else true)
+
+/-- R1-P8 [M]: Soundness and completeness of masked finiteness rejection in `sample_greedy`:
+    `allAllowedFinite` accepts (`true`) if and only if every **allowed** logit (`i < n` with
+    `allow i = true`) is finite, accurately matching `ampk_sample.c:87-90` which skips masked-out tokens. -/
+theorem greedy_masked_nan_rejects (allow finite : Nat -> Bool) (n : Nat) :
+    allAllowedFinite allow finite n = true <-> (forall i, i < n -> allow i = true -> finite i = true) := by
+  induction n with
+  | zero =>
+    simp [allAllowedFinite]
+  | succ k ih =>
+    simp only [allAllowedFinite, Bool.and_eq_true, ih]
+    constructor
+    · intro ⟨hk, hlast⟩ i hi hai
+      by_cases hlt : i < k
+      · exact hk i hlt hai
+      · have heq : i = k := by omega
+        subst heq
+        simp only [hai, ↓reduceIte] at hlast
+        exact hlast
+    · intro hall
+      refine ⟨fun i hi hai => hall i (by omega) hai, ?_⟩
+      by_cases hak : allow k = true
+      · simp only [hak, ↓reduceIte]
+        exact hall k (by omega) hak
+      · simp [hak]
+
 end MlMobilePlanProofs
