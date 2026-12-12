@@ -2220,7 +2220,7 @@ private fun xaFsX64PeepMul10(xs: Any?, acc: Any?): Any? {
         }
         (((xs.first.first == 28L && nth(1L, xs.first) == nth(2L, xs.first)) ||
                 (xs.first.first == 10L && nth(2L, xs.first) == 0L)) &&
-            xaListLen(xs) >= 7L &&
+            xaListLen(xs) >= 8L &&
             run {
                 val r = nth(1L, xs.first)
                 val i1 = nth(1L, xs)
@@ -2229,6 +2229,8 @@ private fun xaFsX64PeepMul10(xs: Any?, acc: Any?): Any? {
                 val i4 = nth(4L, xs)
                 val i5 = nth(5L, xs)
                 val i6 = nth(6L, xs)
+                val tail7 = xs.second.second.second.second.second.second.second
+                val i7 = tail7.first
                 (i1.first == 140L &&
                     (nth(1L, i1) == "ne" || nth(1L, i1) == "nz") &&
                     nth(2L, i1) == r &&
@@ -2243,8 +2245,12 @@ private fun xaFsX64PeepMul10(xs: Any?, acc: Any?): Any? {
                         (i5.first == 10L && nth(1L, i5) == r && nth(2L, i5) == 0L)) &&
                     i6.first == 1L &&
                     nth(1L, i6) == r &&
-                    !(nth(2L, i6) == r))
-            }) -> {
+                    !(nth(2L, i6) == r) &&
+                    pairp(i7) &&
+                    (i7.first == 5L || i7.first == 6L || i7.first == 76L) &&
+                    (nth(1L, i7) == "e" || nth(1L, i7) == "ne" || nth(1L, i7) == "z" || nth(1L, i7) == "nz") &&
+                    xaFsX64FlagsDeadP(xaFsX64NextReal(tail7.second)) != null)
+            } != null) -> {
             return xaFsX64PeepMul10(xs.second.second.second, acc)
         }
         (xs.first.first == 31L &&

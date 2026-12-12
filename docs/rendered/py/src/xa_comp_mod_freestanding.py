@@ -1852,56 +1852,107 @@ def xa_fs_x64_peep_mul10(xs, acc):
         return xa_fs_x64_peep_mul10(tail(tail(xs)), cons([148, r, r, r, 0, -1], acc))
     elif (((al_num_eq(head(head(xs)), 28) and al_num_eq(nth(1, head(xs)), nth(2, head(xs)))) or
             (al_num_eq(head(head(xs)), 10) and al_num_eq(nth(2, head(xs)), 0))) and
-        (xa_list_len(xs) >= 7) and
+        (xa_list_len(xs) >= 8) and
         al_truthy((
-            lambda r, i1, i2, i3, i4, i5, i6:
+            lambda r:
                 (
-                    al_bool(al_num_eq(head(i1), 140)) and
-                    (
-                        (al_equal(nth(1, i1), "ne") or al_equal(nth(1, i1), "nz")) and
+                    lambda i1:
                         (
-                            al_bool(al_num_eq(nth(2, i1), r)) and
-                            (
-                                al_bool(al_num_eq(head(i2), 141)) and
+                            lambda i2:
                                 (
-                                    al_bool(al_num_eq(nth(1, i2), r)) and
-                                    (
-                                        al_bool(al_num_eq(head(i3), 1)) and
+                                    lambda i3:
                                         (
-                                            al_bool((not al_num_eq(nth(1, i3), r))) and
-                                            (
-                                                al_bool((not al_num_eq(nth(2, i3), r))) and
+                                            lambda i4:
                                                 (
-                                                    al_bool(al_num_eq(head(i4), 61)) and
-                                                    (
-                                                        al_bool(al_num_eq(nth(1, i4), nth(1, i3))) and
+                                                    lambda i5:
                                                         (
-                                                            (
+                                                            lambda i6:
                                                                 (
-                                                                    al_bool(al_num_eq(head(i5), 28)) and
-                                                                    (al_bool(al_num_eq(nth(1, i5), r)) and al_bool(al_num_eq(nth(2, i5), r)))
-                                                                ) or
-                                                                (
-                                                                    al_bool(al_num_eq(head(i5), 10)) and
-                                                                    (al_bool(al_num_eq(nth(1, i5), r)) and al_bool(al_num_eq(nth(2, i5), 0)))
-                                                                )
-                                                            ) and
-                                                            (
-                                                                al_bool(al_num_eq(head(i6), 1)) and
-                                                                (al_bool(al_num_eq(nth(1, i6), r)) and al_bool((not al_num_eq(nth(2, i6), r))))
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-        )(nth(1, head(xs)), nth(1, xs), nth(2, xs), nth(3, xs), nth(4, xs), nth(5, xs), nth(6, xs)))):
+                                                                    lambda tail7:
+                                                                        (
+                                                                            lambda i7:
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            (
+                                                                                                (
+                                                                                                    (
+                                                                                                        (
+                                                                                                            (
+                                                                                                                (
+                                                                                                                    (
+                                                                                                                        (
+                                                                                                                            (
+                                                                                                                                (
+                                                                                                                                    (
+                                                                                                                                        (
+                                                                                                                                            (
+                                                                                                                                                (
+                                                                                                                                                    xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(tail(tail7)))
+                                                                                                                                                    if (al_equal(nth(1, i7), "e") or
+                                                                                                                                                        al_equal(nth(1, i7), "ne") or
+                                                                                                                                                        al_equal(nth(1, i7), "z") or
+                                                                                                                                                        al_equal(nth(1, i7), "nz"))
+                                                                                                                                                    else None
+                                                                                                                                                )
+                                                                                                                                                if (al_num_eq(head(i7), 5) or al_num_eq(head(i7), 6) or al_num_eq(head(i7), 76))
+                                                                                                                                                else None
+                                                                                                                                            )
+                                                                                                                                            if pairp(i7)
+                                                                                                                                            else None
+                                                                                                                                        )
+                                                                                                                                        if (not al_num_eq(nth(2, i6), r))
+                                                                                                                                        else None
+                                                                                                                                    )
+                                                                                                                                    if al_num_eq(nth(1, i6), r)
+                                                                                                                                    else None
+                                                                                                                                )
+                                                                                                                                if al_num_eq(head(i6), 1)
+                                                                                                                                else None
+                                                                                                                            )
+                                                                                                                            if ((al_num_eq(head(i5), 28) and al_num_eq(nth(1, i5), r) and al_num_eq(nth(2, i5), r)) or
+                                                                                                                                (al_num_eq(head(i5), 10) and al_num_eq(nth(1, i5), r) and al_num_eq(nth(2, i5), 0)))
+                                                                                                                            else None
+                                                                                                                        )
+                                                                                                                        if al_num_eq(nth(1, i4), nth(1, i3))
+                                                                                                                        else None
+                                                                                                                    )
+                                                                                                                    if al_num_eq(head(i4), 61)
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if (not al_num_eq(nth(2, i3), r))
+                                                                                                                else None
+                                                                                                            )
+                                                                                                            if (not al_num_eq(nth(1, i3), r))
+                                                                                                            else None
+                                                                                                        )
+                                                                                                        if al_num_eq(head(i3), 1)
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if al_num_eq(nth(1, i2), r)
+                                                                                                    else None
+                                                                                                )
+                                                                                                if al_num_eq(head(i2), 141)
+                                                                                                else None
+                                                                                            )
+                                                                                            if al_num_eq(nth(2, i1), r)
+                                                                                            else None
+                                                                                        )
+                                                                                        if (al_equal(nth(1, i1), "ne") or al_equal(nth(1, i1), "nz"))
+                                                                                        else None
+                                                                                    )
+                                                                                    if al_num_eq(head(i1), 140)
+                                                                                    else None
+                                                                                )
+                                                                        )(head(tail7))
+                                                                )(tail(tail(tail(tail(tail(tail(tail(xs))))))))
+                                                        )(nth(6, xs))
+                                                )(nth(5, xs))
+                                        )(nth(4, xs))
+                                )(nth(3, xs))
+                        )(nth(2, xs))
+                )(nth(1, xs))
+        )(nth(1, head(xs))))):
         return xa_fs_x64_peep_mul10(tail(tail(tail(xs))), acc)
     elif (al_num_eq(head(head(xs)), 31) and
         al_num_eq(nth(2, head(xs)), 255) and

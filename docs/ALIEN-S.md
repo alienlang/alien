@@ -186,7 +186,7 @@ Typed Alien-S closes the gap with `gcc -O3` without disabling safety checks by c
 - **Bottom-tested inversion & 2x read-only scan unrolling (`xa-air-rt-s-try-invert-versioned`, `xa-air-rt-s-try-unroll-2x`):** Eligible loops starting at `0` with non-wrapping `<= bound - K` (`1 <= K <= 4096`) invert into a single pre-entry guard plus a bottom-tested loop. Small pure read-only early-exit stride-8 scans on module leaves additionally unroll 2x (`stride = 16`, strictly allowlisted against calls, writes, MMIO, atomics, and ISA intrinsics) before falling into the 1x cleanup loop.
 - **Constant-trip & GF(2) LFSR/CRC unrolling:** Constant-bound `<= 8` loop counters seed relevance automatically so fixed-trip bit loops unroll cleanly; 1-bit shift-xor LFSR/CRC loops compose over GF(2) into a single parallel 2-accumulator XOR tree.
 - **Range fusion, 1-bit case-fold, and branchless conditions:** Adjacent signed range checks `(or (< e 0) (> e K))` / `(and (>= e 0) (<= e K))` fuse bit-exactly into `(u> e K)` / `(u<= e K)` for `0 <= K <= 2^31 - 1`, 1-bit-differing constant equalities (such as `'e'`/`'E'`) fuse into a single masked compare, `(if c (- 0 x) x)` lowers to branchless `select` (`cmov`), and eager `{0, 2^k}`, `{-1, 1}`, and 3-way `(-1, 1, 0)` conditionals lower branch-free.
-- **Freestanding `-O2` AIR-L optimization & constant hoisting:** Freestanding `-O2` leaves run `xa-air-opt-l-mod` (with `"loop-opt"` and `"no-loop-vec"`), hoist non-imm32 `i64` constants out of call-free natural loops and across dominating blocks, fold `mul 10 + add` into 2-cycle `lea` pairs, and tail-merge duplicate return stubs.
+- **Freestanding `-O2` AIR-L optimization & constant hoisting:** Freestanding `-O2` leaves run `xa-air-opt-l-mod` (with `"loop-opt"` and `"no-loop-vec"`), hoist non-imm32 `i64` constants out of call-free natural loops and across dominating blocks, fold `mul 10 + add` into 2-cycle `lea` pairs, thread 1-2-instruction `jmp` trampolines, invert top-tested loop preheaders into fallthrough entry guards, and tail-merge duplicate return stubs.
 
 ### Backend Leaf Optimizations
 
@@ -316,11 +316,11 @@ Typed Alien-S powers real production data-plane and bare-metal OS leaves across 
 ### Checked-In Benchmarks vs C11 `-O3`, Clang `-O3`, and Rust `#![no_std]` `-O3` (`AMD EPYC Genoa`, x86-64)
 
 - **Canonical bare-metal byte-slice suite ([`bench/alien_s/results.json`](../bench/alien_s/results.json), [`bench/alien_s/README.md`](../bench/alien_s/README.md), 5/5 bit-exact parity, `--verify-ir`):**
-  - `cmp_bytes` (256 B): **15.93 ns** (`16.07 GB/s`) vs Clang `16.54 ns`, GCC `17.97 ns`, Rust `21.71 ns` (**1.04x to 1.36x** faster).
-  - `eq_bytes` (256 B): **11.08 ns** (`23.11 GB/s`) vs Clang `15.31 ns`, GCC `15.84 ns`, Rust `20.13 ns` (**1.37x to 1.82x** faster).
-  - `find_byte` (256 B): **22.34 ns** (`11.46 GB/s`) vs Clang `27.68 ns`, GCC `27.77 ns`, Rust `29.30 ns` (**1.19x to 1.31x** faster).
-  - `scan_dec_exp` (10 B batch): **5.44 ns** (`183.89 Mcalls/s`) vs GCC `6.04 ns` (**1.11x** faster), Clang `6.96 ns` (**1.22x** faster), Rust `6.97 ns` (**1.28x** faster).
-  - `crc32c_sw` (256 B, zero LUT): **1,302.56 ns** (`196.54 MB/s`) vs Rust `1,480.98 ns` (**1.14x** faster), Clang `1,580.30 ns` (**1.21x** faster), GCC `2,969.79 ns` (**2.24x** faster).
+  - `cmp_bytes` (256 B): **14.02 ns** (`18.26 GB/s`) vs GCC `15.84 ns`, Clang `16.75 ns`, Rust `20.22 ns` (**1.02x to 1.44x** faster).
+  - `eq_bytes` (256 B): **11.43 ns** (`22.40 GB/s`) vs Clang `15.37 ns`, GCC `16.30 ns`, Rust `20.62 ns` (**1.35x to 1.80x** faster).
+  - `find_byte` (256 B): **23.01 ns** (`11.13 GB/s`) vs GCC `28.91 ns`, Clang `29.75 ns`, Rust `31.36 ns` (**1.26x to 1.36x** faster).
+  - `scan_dec_exp` (10 B batch): **5.48 ns** (`182.42 Mcalls/s`) vs GCC `6.04 ns` (**1.10x** faster), Clang `6.80 ns` (**1.21x** faster), Rust `7.32 ns` (**1.34x** faster).
+  - `crc32c_sw` (256 B, zero LUT): **1,313.38 ns** (`194.92 MB/s`) vs Rust `1,497.19 ns` (**1.14x** faster), Clang `1,616.85 ns` (**1.21x** faster), GCC `2,986.60 ns` (**2.27x** faster).
   - **Compiled `.text` footprint:** **1,295 B** on `x86-64-none -O2` (`0` undefined symbols, 60 B smaller than Rust `no_std -O3` `1,355 B` which pulls `2` panic relocations) and **1,340 B** on `aarch64-none -O2`; GCC `-O3` `1,243 B`, Clang `-O3` `995 B`.
 - **Ring-0 KVM microkernel syscalls ([`bench/alien_os/kvm/results.json`](../bench/alien_os/kvm/results.json)):**
   - Beats bare-metal GCC `-O3` on all 5 functional Ring-0 workloads: `cap_check` (**49.12** vs `53.63 cyc`), `pte_map` (**48.72** vs `52.24 cyc`), `ipc_send_recv` (**97.10** vs `101.83 cyc`), `frame_alloc_free` (**109.63** vs `115.37 cyc`), and `cap_mint_check_revoke` (**140.75** vs `143.70 cyc`); the `null` round-trip control is at parity (`55.73` vs `55.78 cyc`).

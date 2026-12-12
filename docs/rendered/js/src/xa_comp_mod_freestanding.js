@@ -2972,7 +2972,7 @@ function xaFsX64PeepMul10(xs, acc) {
     return xaFsX64PeepMul10(tail(tail(xs)), cons([148n, r, r, r, 0n, -1n], acc));
   } else if (((((head(head(xs)) === 28n) && (nth(1n, head(xs)) === nth(2n, head(xs)))) ||
       ((head(head(xs)) === 10n) && (nth(2n, head(xs)) === 0n))) &&
-    (xaListLen(xs) >= 7n) &&
+    (xaListLen(xs) >= 8n) &&
     al_truthy((() => {
       const r = nth(1n, head(xs));
       const i1 = nth(1n, xs);
@@ -2981,45 +2981,80 @@ function xaFsX64PeepMul10(xs, acc) {
       const i4 = nth(4n, xs);
       const i5 = nth(5n, xs);
       const i6 = nth(6n, xs);
+      const tail7 = tail(tail(tail(tail(tail(tail(tail(xs)))))));
+      const i7 = head(tail7);
       return (
-        al_bool((head(i1) === 140n)) &&
-        (
-          (al_equal(nth(1n, i1), "ne") || al_equal(nth(1n, i1), "nz")) &&
-          (
-            al_bool((nth(2n, i1) === r)) &&
-            (
-              al_bool((head(i2) === 141n)) &&
-              (
-                al_bool((nth(1n, i2) === r)) &&
-                (
-                  al_bool((head(i3) === 1n)) &&
-                  (
-                    al_bool((!(nth(1n, i3) === r))) &&
-                    (
-                      al_bool((!(nth(2n, i3) === r))) &&
-                      (
-                        al_bool((head(i4) === 61n)) &&
-                        (
-                          al_bool((nth(1n, i4) === nth(1n, i3))) &&
-                          (
-                            (
-                              (al_bool((head(i5) === 28n)) && (al_bool((nth(1n, i5) === r)) && al_bool((nth(2n, i5) === r)))) ||
-                              (al_bool((head(i5) === 10n)) && (al_bool((nth(1n, i5) === r)) && al_bool((nth(2n, i5) === 0n))))
-                            ) &&
-                            (
-                              al_bool((head(i6) === 1n)) &&
-                              (al_bool((nth(1n, i6) === r)) && al_bool((!(nth(2n, i6) === r))))
-                            )
+        (head(i1) === 140n)
+          ? (
+            (al_equal(nth(1n, i1), "ne") || al_equal(nth(1n, i1), "nz"))
+              ? (
+                (nth(2n, i1) === r)
+                  ? (
+                    (head(i2) === 141n)
+                      ? (
+                        (nth(1n, i2) === r)
+                          ? (
+                            (head(i3) === 1n)
+                              ? (
+                                (!(nth(1n, i3) === r))
+                                  ? (
+                                    (!(nth(2n, i3) === r))
+                                      ? (
+                                        (head(i4) === 61n)
+                                          ? (
+                                            (nth(1n, i4) === nth(1n, i3))
+                                              ? (
+                                                (((head(i5) === 28n) && (nth(1n, i5) === r) && (nth(2n, i5) === r)) ||
+                                                  ((head(i5) === 10n) && (nth(1n, i5) === r) && (nth(2n, i5) === 0n)))
+                                                  ? (
+                                                    (head(i6) === 1n)
+                                                      ? (
+                                                        (nth(1n, i6) === r)
+                                                          ? (
+                                                            (!(nth(2n, i6) === r))
+                                                              ? (
+                                                                pairp(i7)
+                                                                  ? (
+                                                                    ((head(i7) === 5n) || (head(i7) === 6n) || (head(i7) === 76n))
+                                                                      ? (
+                                                                        (al_equal(nth(1n, i7), "e") ||
+                                                                          al_equal(nth(1n, i7), "ne") ||
+                                                                          al_equal(nth(1n, i7), "z") ||
+                                                                          al_equal(nth(1n, i7), "nz"))
+                                                                          ? xaFsX64FlagsDeadP(xaFsX64NextReal(tail(tail7)))
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
                           )
-                        )
+                          : null
                       )
-                    )
+                      : null
                   )
-                )
+                  : null
               )
-            )
+              : null
           )
-        )
+          : null
       );
     })()))) {
     return xaFsX64PeepMul10(tail(tail(tail(xs))), acc);

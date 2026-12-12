@@ -2448,7 +2448,7 @@ func xaFsX64PeepMul10(xs any, acc any) any {
 		return xaFsX64PeepMul10(alTail(alTail(xs)), alCons([]any{148, r, r, r, 0, -1}, acc))
 	} else if ((((alHead(alHead(xs)) == 28) && (nth(1, alHead(xs)) == nth(2, alHead(xs)))) ||
 			((alHead(alHead(xs)) == 10) && (nth(2, alHead(xs)) == 0))) &&
-		(xaListLen(xs) >= 7) &&
+		(xaListLen(xs) >= 8) &&
 		alTruthy(func() any {
 			r := nth(1, alHead(xs))
 			i1 := nth(1, xs)
@@ -2457,21 +2457,98 @@ func xaFsX64PeepMul10(xs any, acc any) any {
 			i4 := nth(4, xs)
 			i5 := nth(5, xs)
 			i6 := nth(6, xs)
-			return ((alHead(i1) == 140) &&
-				(alEqual(nth(1, i1), "ne") || alEqual(nth(1, i1), "nz")) &&
-				(nth(2, i1) == r) &&
-				(alHead(i2) == 141) &&
-				(nth(1, i2) == r) &&
-				(alHead(i3) == 1) &&
-				(!(nth(1, i3) == r)) &&
-				(!(nth(2, i3) == r)) &&
-				(alHead(i4) == 61) &&
-				(nth(1, i4) == nth(1, i3)) &&
-				(((alHead(i5) == 28) && (nth(1, i5) == r) && (nth(2, i5) == r)) ||
-					((alHead(i5) == 10) && (nth(1, i5) == r) && (nth(2, i5) == 0))) &&
-				(alHead(i6) == 1) &&
-				(nth(1, i6) == r) &&
-				(!(nth(2, i6) == r)))
+			tail7 := alTail(alTail(alTail(alTail(alTail(alTail(alTail(xs)))))))
+			i7 := alHead(tail7)
+			return alAnd(
+				(alHead(i1) == 140),
+				func() any {
+					return alAnd(
+						(alEqual(nth(1, i1), "ne") || alEqual(nth(1, i1), "nz")),
+						func() any {
+							return alAnd(
+								(nth(2, i1) == r),
+								func() any {
+									return alAnd(
+										(alHead(i2) == 141),
+										func() any {
+											return alAnd(
+												(nth(1, i2) == r),
+												func() any {
+													return alAnd(
+														(alHead(i3) == 1),
+														func() any {
+															return alAnd(
+																(!(nth(1, i3) == r)),
+																func() any {
+																	return alAnd(
+																		(!(nth(2, i3) == r)),
+																		func() any {
+																			return alAnd(
+																				(alHead(i4) == 61),
+																				func() any {
+																					return alAnd(
+																						(nth(1, i4) == nth(1, i3)),
+																						func() any {
+																							return alAnd(
+																								(((alHead(i5) == 28) && (nth(1, i5) == r) && (nth(2, i5) == r)) ||
+																									((alHead(i5) == 10) && (nth(1, i5) == r) && (nth(2, i5) == 0))),
+																								func() any {
+																									return alAnd(
+																										(alHead(i6) == 1),
+																										func() any {
+																											return alAnd(
+																												(nth(1, i6) == r),
+																												func() any {
+																													return alAnd(
+																														(!(nth(2, i6) == r)),
+																														func() any {
+																															return alAnd(
+																																pairp(i7),
+																																func() any {
+																																	return alAnd(
+																																		((alHead(i7) == 5) || (alHead(i7) == 6) || (alHead(i7) == 76)),
+																																		func() any {
+																																			return alAnd(
+																																				(alEqual(nth(1, i7), "e") ||
+																																					alEqual(nth(1, i7), "ne") ||
+																																					alEqual(nth(1, i7), "z") ||
+																																					alEqual(nth(1, i7), "nz")),
+																																				func() any {
+																																					return xaFsX64FlagsDeadP(xaFsX64NextReal(alTail(tail7)))
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
 		}())) {
 		return xaFsX64PeepMul10(alTail(alTail(alTail(xs))), acc)
 	} else if ((alHead(alHead(xs)) == 31) &&

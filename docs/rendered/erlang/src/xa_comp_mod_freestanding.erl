@@ -2302,7 +2302,7 @@ xa_fs_x64_peep_mul10(Xs, Acc) ->
                         xa_fs_x64_peep_mul10(al_cdr(al_cdr(Xs)), al_cons([148, R_2, R_2, R_2, 0, -1], Acc));
                         false -> case ((((al_car(al_car(Xs)) =:= 28) andalso (al_nth(1, al_car(Xs)) =:= al_nth(2, al_car(Xs)))) orelse
                                 ((al_car(al_car(Xs)) =:= 10) andalso (al_nth(2, al_car(Xs)) =:= 0))) andalso
-                            (xa_list_len(Xs) >= 7) andalso
+                            (xa_list_len(Xs) >= 8) andalso
                             al_truthy(begin
                                 R_3 = al_nth(1, al_car(Xs)),
                                 I1_6 = al_nth(1, Xs),
@@ -2311,21 +2311,81 @@ xa_fs_x64_peep_mul10(Xs, Acc) ->
                                 I4 = al_nth(4, Xs),
                                 I5 = al_nth(5, Xs),
                                 I6 = al_nth(6, Xs),
-                                ((al_car(I1_6) =:= 140) andalso
-                                    ((al_nth(1, I1_6) =:= "ne") orelse (al_nth(1, I1_6) =:= "nz")) andalso
-                                    (al_nth(2, I1_6) =:= R_3) andalso
-                                    (al_car(I2_2) =:= 141) andalso
-                                    (al_nth(1, I2_2) =:= R_3) andalso
-                                    (al_car(I3) =:= 1) andalso
-                                    (not (al_nth(1, I3) =:= R_3)) andalso
-                                    (not (al_nth(2, I3) =:= R_3)) andalso
-                                    (al_car(I4) =:= 61) andalso
-                                    (al_nth(1, I4) =:= al_nth(1, I3)) andalso
-                                    (((al_car(I5) =:= 28) andalso (al_nth(1, I5) =:= R_3) andalso (al_nth(2, I5) =:= R_3)) orelse
-                                        ((al_car(I5) =:= 10) andalso (al_nth(1, I5) =:= R_3) andalso (al_nth(2, I5) =:= 0))) andalso
-                                    (al_car(I6) =:= 1) andalso
-                                    (al_nth(1, I6) =:= R_3) andalso
-                                    (not (al_nth(2, I6) =:= R_3)))
+                                Tail7 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Xs))))))),
+                                I7 = al_car(Tail7),
+                                case (al_car(I1_6) =:= 140) of
+                                    true ->
+                                        case ((al_nth(1, I1_6) =:= "ne") orelse (al_nth(1, I1_6) =:= "nz")) of
+                                            true ->
+                                                case (al_nth(2, I1_6) =:= R_3) of
+                                                    true ->
+                                                        case (al_car(I2_2) =:= 141) of
+                                                            true ->
+                                                                case (al_nth(1, I2_2) =:= R_3) of
+                                                                    true ->
+                                                                        case (al_car(I3) =:= 1) of
+                                                                            true ->
+                                                                                case (not (al_nth(1, I3) =:= R_3)) of
+                                                                                    true ->
+                                                                                        case (not (al_nth(2, I3) =:= R_3)) of
+                                                                                            true ->
+                                                                                                case (al_car(I4) =:= 61) of
+                                                                                                    true ->
+                                                                                                        case (al_nth(1, I4) =:= al_nth(1, I3)) of
+                                                                                                            true ->
+                                                                                                                case (((al_car(I5) =:= 28) andalso (al_nth(1, I5) =:= R_3) andalso (al_nth(2, I5) =:= R_3)) orelse
+                                                                                                                    ((al_car(I5) =:= 10) andalso (al_nth(1, I5) =:= R_3) andalso (al_nth(2, I5) =:= 0))) of
+                                                                                                                    true ->
+                                                                                                                        case (al_car(I6) =:= 1) of
+                                                                                                                            true ->
+                                                                                                                                case (al_nth(1, I6) =:= R_3) of
+                                                                                                                                    true ->
+                                                                                                                                        case (not (al_nth(2, I6) =:= R_3)) of
+                                                                                                                                            true ->
+                                                                                                                                                case (is_list(I7) andalso I7 =/= []) of
+                                                                                                                                                    true ->
+                                                                                                                                                        case ((al_car(I7) =:= 5) orelse (al_car(I7) =:= 6) orelse (al_car(I7) =:= 76)) of
+                                                                                                                                                            true ->
+                                                                                                                                                                case ((al_nth(1, I7) =:= "e") orelse
+                                                                                                                                                                    (al_nth(1, I7) =:= "ne") orelse
+                                                                                                                                                                    (al_nth(1, I7) =:= "z") orelse
+                                                                                                                                                                    (al_nth(1, I7) =:= "nz")) of
+                                                                                                                                                                    true ->
+                                                                                                                                                                        xa_fs_x64_flags_dead_p(xa_fs_x64_next_real(al_cdr(Tail7)));
+                                                                                                                                                                    false -> nil
+                                                                                                                                                                end;
+                                                                                                                                                            false -> nil
+                                                                                                                                                        end;
+                                                                                                                                                    false -> nil
+                                                                                                                                                end;
+                                                                                                                                            false -> nil
+                                                                                                                                        end;
+                                                                                                                                    false -> nil
+                                                                                                                                end;
+                                                                                                                            false -> nil
+                                                                                                                        end;
+                                                                                                                    false -> nil
+                                                                                                                end;
+                                                                                                            false -> nil
+                                                                                                        end;
+                                                                                                    false -> nil
+                                                                                                end;
+                                                                                            false -> nil
+                                                                                        end;
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end
                             end)) of
                             true -> xa_fs_x64_peep_mul10(al_cdr(al_cdr(al_cdr(Xs))), Acc);
                             false -> case ((al_car(al_car(Xs)) =:= 31) andalso

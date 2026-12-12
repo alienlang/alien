@@ -3725,17 +3725,18 @@ function xaAirRtSRoSmallP(wl, lim) {
   }
 }
 
-/** True when every `(name ty init)` binding in `bs` has a pure read-only `init` within `lim` nodes. */
+/** True when every `(name ty init)` binding in `bs` does not shadow `iv` and has a pure `init` within `lim` nodes. */
 // local
 /** @param {bigint} lim */
-function xaAirRtSRoBindsP(bs, lim) {
+function xaAirRtSRoBindsP(bs, iv, lim) {
   if ((bs === null)) {
     return true;
   } else if ((pairp(bs) &&
     al_truthy(xaAirRtSFormP(head(bs), 3n)) &&
     symbolp(head(head(bs))) &&
+    (!(al_eq(head(head(bs)), iv))) &&
     al_truthy(xaAirRtSRoSmallP([nth(2n, head(bs))], lim)))) {
-    return xaAirRtSRoBindsP(tail(bs), lim);
+    return xaAirRtSRoBindsP(tail(bs), iv, lim);
   } else {
     return null;
   }
@@ -3876,12 +3877,38 @@ function xaAirRtSExitStmtP(s) {
 }
 
 /**
- * Rewrites a read-only single-statement early-exit scan `prefix` (`(if c <exit>)` or `(let* bs (if c <exit>))`)
- * into `(cons direct-p rewritten-step)` where `direct-p` is true for tiny `(return lit)` exits (no 1x loop needed on exit).
+ * Rewrites a read-only single-statement early-exit scan `body` ending literally in `(set! i (+ i k))` (or `(+ k i)`)
+ * into `(cons direct-p rewritten-step)`, or `nil` when ineligible.
  */
 // local
-function xaAirRtSScanToBreak(prefix) {
-  if (((prefix === null) || (!(tail(prefix) === null)))) {
+function xaAirRtSScanToBreak(body, iSym, k) {
+  const sp = xaAirRtSSplitLast(body, null);
+  const prefix = head(sp);
+  const last = tail(sp);
+  const stepOk = (
+    al_truthy(xaAirRtSFormP(last, 3n))
+      ? (
+        al_eq(head(last), sym("set!"))
+          ? (
+            al_eq(nth(1n, last), iSym)
+              ? (
+                al_truthy(xaAirRtSFormP(nth(2n, last), 3n))
+                  ? (
+                    al_eq(head(nth(2n, last)), sym("+")) &&
+                    (
+                      (al_eq(nth(1n, nth(2n, last)), iSym) && al_equal(nth(2n, nth(2n, last)), k)) ||
+                      (al_equal(nth(1n, nth(2n, last)), k) && al_eq(nth(2n, nth(2n, last)), iSym))
+                    )
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  if (((!al_truthy(stepOk)) || (prefix === null) || (!(tail(prefix) === null)))) {
     return null;
   } else {
     const s = head(prefix);
@@ -3901,7 +3928,7 @@ function xaAirRtSScanToBreak(prefix) {
       al_truthy(xaAirRtSFormP(nth(2n, s), 3n)) &&
       al_eq(head(nth(2n, s)), sym("if")) &&
       al_truthy(xaAirRtSExitStmtP(nth(2n, nth(2n, s)))) &&
-      al_truthy(xaAirRtSRoBindsP(nth(1n, s), 30n)) &&
+      al_truthy(xaAirRtSRoBindsP(nth(1n, s), iSym, 30n)) &&
       al_truthy(xaAirRtSRoSmallP([nth(1n, nth(2n, s))], 25n)))) {
       return cons(null, [[head(s), nth(1n, s), [sym("if"), nth(1n, nth(2n, s)), [sym("break")]]]]);
     } else {
@@ -3911,53 +3938,53 @@ function xaAirRtSScanToBreak(prefix) {
 }
 
 /**
- * Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `prefix` is a small read-only early-exit scan
- * and `i` is the sole loop-mutated local, or returns `nil` when ineligible.
+ * Builds a 2x-unrolled stride-`2*k` pre-loop before the 1x cleanup when `body` is a small read-only early-exit scan
+ * ending strictly in `(set! i (+ i k))` and `i` is the sole loop-mutated local, else `nil`.
  */
 // local
 function xaAirRtSTryUnroll2x(iSym, k, bForm, bExp, bAtom, body, env, env2, fs, assigned, depth, r1) {
-  if ((!((!(xaSbGet("xa-s-fns", env) === null)) &&
-    al_equal(assigned, [symbolToString(iSym)]) &&
-    pairp(body) &&
-    pairp(tail(body))))) {
+  const sb = (
+    ((!(xaSbGet("xa-s-fns", env) === null)) &&
+      al_equal(assigned, [symbolToString(iSym)]) &&
+      pairp(body) &&
+      pairp(tail(body)))
+      ? xaAirRtSScanToBreak(body, iSym, k)
+      : null
+  );
+  if ((sb === null)) {
     return null;
   } else {
-    const sb = xaAirRtSScanToBreak(head(xaAirRtSSplitLast(body, null)));
-    if ((sb === null)) {
+    const ub = xaAirRtSU2Build(iSym, k, bForm, bAtom, tail(sb), env2, fs, assigned, depth);
+    if ((ub === null)) {
       return null;
     } else {
-      const ub = xaAirRtSU2Build(iSym, k, bForm, bAtom, tail(sb), env2, fs, assigned, depth);
-      if ((ub === null)) {
-        return null;
-      } else {
-        const inv2 = head(ub);
-        const bot2 = tail(ub);
-        const k2 = al_wrap((k * 2n));
-        const inv1 = stringToSymbol(("xa-s-inv-" + al_str(depth) + "-0"));
-        const wrapE = (((k & al_wrap((k - 1n))) === 0n) ? [sym("+"), bExp, k] : [sym("+"), iSym, k]);
-        const r1Body = tail(tail(head(r1)));
-        const tail1 = (
-          al_truthy(head(sb))
-            ? [sym("if"), [sym("<="), iSym, inv1], cons(sym("progn"), r1Body)]
-            : cons(sym("while"), cons([sym("<="), iSym, inv1], r1Body))
-        );
-        const u2If = [sym("if"), [sym(">="), bExp, k2], [sym("let"), [[inv2, sym("i64"), [sym("-"), inv1, k]]], bot2]];
-        return [
-          sym("if"),
-          [sym(">="), bExp, k],
+      const inv2 = head(ub);
+      const bot2 = tail(ub);
+      const k2 = al_wrap((k * 2n));
+      const inv1 = stringToSymbol(("xa-s-inv-" + al_str(depth) + "-0"));
+      const wrapE = (((k & al_wrap((k - 1n))) === 0n) ? [sym("+"), bExp, k] : [sym("+"), iSym, k]);
+      const r1Body = tail(tail(head(r1)));
+      const tail1 = (
+        al_truthy(head(sb))
+          ? [sym("if"), [sym("<="), iSym, inv1], cons(sym("progn"), r1Body)]
+          : cons(sym("while"), cons([sym("<="), iSym, inv1], r1Body))
+      );
+      const u2If = [sym("if"), [sym(">="), bExp, k2], [sym("let"), [[inv2, sym("i64"), [sym("-"), inv1, k]]], bot2]];
+      return [
+        sym("if"),
+        [sym(">="), bExp, k],
+        [
+          sym("let"),
+          [[inv1, sym("i64"), [sym("-"), bExp, k]]],
+          u2If,
+          tail1,
           [
-            sym("let"),
-            [[inv1, sym("i64"), [sym("-"), bExp, k]]],
-            u2If,
-            tail1,
-            [
-              sym("if"),
-              [sym("and"), [sym(">"), iSym, inv1], [sym("<"), wrapE, 0n]],
-              [sym("trap"), sym("bounds")]
-            ]
+            sym("if"),
+            [sym("and"), [sym(">"), iSym, inv1], [sym("<"), wrapE, 0n]],
+            [sym("trap"), sym("bounds")]
           ]
-        ];
-      }
+        ]
+      ];
     }
   }
 }
@@ -4153,47 +4180,47 @@ function xaAirRtSWhileVersion(x, env, env2, fs, assigned, depth, brk, r1, g1, le
 function xaAirRtSTryUnroll2xG0(x, env, env2, fs, assigned, depth, r1) {
   const c = nth(1n, x);
   const body = tail(tail(x));
-  if ((!((!(xaSbGet("xa-s-fns", env) === null)) &&
-    (xaSbGet("xa-s-nover", env) === null) &&
-    al_truthy(xaAirRtSFormP(c, 3n)) &&
-    (al_eq(head(c), sym("<")) || al_eq(head(c), sym("<="))) &&
-    symbolp(nth(1n, c)) &&
-    symbolp(nth(2n, c)) &&
-    al_equal(assigned, [symbolToString(nth(1n, c))]) &&
-    (!(al_truthy(xaAirRtInListP(symbolToString(nth(2n, c)), assigned)))) &&
-    al_eq(xaAirRtSBinding(nth(1n, c), env), sym("i64")) &&
-    al_eq(xaAirRtSBinding(nth(2n, c), env), sym("i64")) &&
-    al_truthy(xaAirRtSProve(fs, xaAirRtSZero(), symbolToString(nth(1n, c)), 0n)) &&
-    (!al_truthy(xaAirRtSHasContinueP(body))) &&
-    pairp(body) &&
-    pairp(tail(body)) &&
-    al_truthy(xaAirRtSStepWalk(body, nth(1n, c), 8n, null))))) {
+  const sb = (
+    ((!(xaSbGet("xa-s-fns", env) === null)) &&
+      (xaSbGet("xa-s-nover", env) === null) &&
+      al_truthy(xaAirRtSFormP(c, 3n)) &&
+      (al_eq(head(c), sym("<")) || al_eq(head(c), sym("<="))) &&
+      symbolp(nth(1n, c)) &&
+      symbolp(nth(2n, c)) &&
+      al_equal(assigned, [symbolToString(nth(1n, c))]) &&
+      (!(al_truthy(xaAirRtInListP(symbolToString(nth(2n, c)), assigned)))) &&
+      al_eq(xaAirRtSBinding(nth(1n, c), env), sym("i64")) &&
+      al_eq(xaAirRtSBinding(nth(2n, c), env), sym("i64")) &&
+      al_truthy(xaAirRtSProve(fs, xaAirRtSZero(), symbolToString(nth(1n, c)), 0n)) &&
+      (!al_truthy(xaAirRtSHasContinueP(body))) &&
+      pairp(body) &&
+      pairp(tail(body)) &&
+      al_truthy(xaAirRtSStepWalk(body, nth(1n, c), 8n, null)))
+      ? xaAirRtSScanToBreak(body, nth(1n, c), 8n)
+      : null
+  );
+  if ((sb === null)) {
     return null;
   } else {
-    const sb = xaAirRtSScanToBreak(head(xaAirRtSSplitLast(body, null)));
-    if ((sb === null)) {
+    const iSym = nth(1n, c);
+    const bSym = nth(2n, c);
+    const ub = xaAirRtSU2Build(iSym, 8n, bSym, symbolToString(bSym), tail(sb), env2, fs, assigned, depth);
+    if ((ub === null)) {
       return null;
     } else {
-      const iSym = nth(1n, c);
-      const bSym = nth(2n, c);
-      const ub = xaAirRtSU2Build(iSym, 8n, bSym, symbolToString(bSym), tail(sb), env2, fs, assigned, depth);
-      if ((ub === null)) {
-        return null;
-      } else {
-        return [
-          sym("progn"),
+      return [
+        sym("progn"),
+        [
+          sym("if"),
+          [sym(">="), bSym, 16n],
           [
-            sym("if"),
-            [sym(">="), bSym, 16n],
-            [
-              sym("let"),
-              [[head(ub), sym("i64"), [sym("-"), bSym, 16n]]],
-              [sym("if"), [sym("<="), iSym, head(ub)], tail(ub)]
-            ]
-          ],
-          xaAirRtSHoistWhile(head(r1), assigned, depth)
-        ];
-      }
+            sym("let"),
+            [[head(ub), sym("i64"), [sym("-"), bSym, 16n]]],
+            [sym("if"), [sym("<="), iSym, head(ub)], tail(ub)]
+          ]
+        ],
+        xaAirRtSHoistWhile(head(r1), assigned, depth)
+      ];
     }
   }
 }
