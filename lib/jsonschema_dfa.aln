@@ -10,19 +10,27 @@
 ;;; agrees with code-point matching. Every other pattern keeps the linear-time regex program.
 
 (module jsonschema_dfa
-  (export Pat PRe PDfa pattern-compile pat-search pat-dfa?)
+  (export Pat PRe PDfa PFixed PClassRun PSeg3 pattern-compile pat-search pat-search-n pat-dfa?)
   (import result :as res)
   (import regex :as rx)
   (import jsonschema_format :as fmt)
 
-  ;; A compiled byte DFA: start state, whether `$` anchors the end, the row-major transition table with 256 entries
-  ;; per state (one byte each, 255 is the dead state) and one accept flag byte per state.
-  (struct Dfa (start i64) (anch-end bool) (trans str) (acc str))
+  ;; A compiled byte DFA: start state, dead state (self-looping row in trans), whether `$` anchors the end,
+  ;; minimum/maximum matched byte length (max-len -1 = unbounded), the row-major transition table with 256 entries
+  ;; per state (including the dead row) and one accept flag byte per state.
+  (struct Dfa (start i64) (dead i64) (anch-end bool) (min-len i64) (max-len i64) (trans str) (acc str))
 
-  ;; A compiled pattern: the regex program, or the DFA when the pattern is a simple sequence.
+  ;; A compiled 3-segment delimited anchored pattern ^C1{lo1,hi1} b1 C2{lo2,hi2} b2 C3{lo3,hi3}$ (b1 not in C1, b2 not in C3).
+  (struct Seg3 (b1 i64) (b2 i64) (lo1 i64) (hi1 i64) (lo2 i64) (hi2 i64) (lo3 i64) (hi3 i64)
+    (bad1 str) (bad2 str) (bad3 str))
+
+  ;; A compiled pattern: general regex, byte DFA, fixed-length sequence, prefix + single class run, or 3-segment delimited run.
   (data Pat
     (PRe (re rx/Regex))
-    (PDfa (d Dfa)))
+    (PDfa (d Dfa))
+    (PFixed (n i64) (plen i64) (pref str) (ok str))
+    (PClassRun (plen i64) (pref str) (lo i64) (hi i64) (bad str))
+    (PSeg3 (g Seg3)))
 
   ;; One parsed item: a 128-byte membership string (byte 1 = member), and its repetition bounds (max -1 = unbounded).
   (struct Item (cls str) (lo i64) (hi i64))
@@ -30,65 +38,245 @@
   ;; Most automaton positions (bit 0 is the start; fixnums hold 61 bits).
   (def- max-pos () -> i64 56)
 
-  ;; Most DFA states (byte 255 is reserved for the dead state).
+  ;; Most non-dead DFA states (state dead = nstates <= 254 occupies the last row).
   (def- max-states () -> i64 254)
 
   ;; ---------------------------------------------------------------------------
   ;; Entry points
   ;; ---------------------------------------------------------------------------
 
-  ;; Compiles an ECMA-262 pattern, preferring a DFA of at most budget table bytes: (pattern . bytes used). Err only for
-  ;; patterns the ECMA translation rejects.
+  ;; Compiles an ECMA-262 pattern, preferring a fast matcher or DFA within budget table bytes: (pattern . bytes).
+  ;; The ECMA-262 translation validates every pattern first, so its size, repetition and class caps still decide
+  ;; which patterns compile and build never scans an oversized pattern; Err only for patterns it rejects.
   (def pattern-compile ((src str) (budget i64)) -> (res/Result (pair Pat i64) str)
     (match (fmt/ecma-to-regex src)
       ((res/Err e) (res/Err e))
       ((res/Ok re)
-       (let ((d (if (fx> budget 0) (build src budget) nil)))
-         (if (null d) (res/Ok (cons (PRe re) 0)) (res/Ok (cons (PDfa d) (len (dfa-trans d)))))))))
+       (let ((r (if (fx> budget 0) (build src budget) nil)))
+         (if (null r) (res/Ok (cons (PRe re) 0)) (res/Ok r))))))
 
   ;; True when the pattern matches somewhere in s (ECMA-262 search semantics).
   (def pat-search ((p Pat) (s str)) -> bool
-    (match p
-      ((PRe re) (rx/regex-match-p re s))
-      ((PDfa d) (if (dfa-anch-end d)
-                  (run-end (dfa-trans d) (dfa-acc d) s 0 (len s) (dfa-start d))
-                  (run-any (dfa-trans d) (dfa-acc d) s 0 (len s) (dfa-start d))))))
+    (pat-search-n p s (len s)))
 
-  ;; True when the pattern compiled to a DFA (exposed for tests).
+  ;; Like pat-search when the caller already has n = (len s); inlines PClassRun/PFixed checks with precomputed plen.
+  (def pat-search-n ((p Pat) (s str) (n i64)) -> bool
+    (match p
+      ((PClassRun plen pref lo hi bad)
+       (let ((rem (fx- n plen)))
+         (and (fx>= rem lo)
+              (or (fx< hi 0) (fx<= rem hi))
+              (or (fx= plen 0) (string-eq-at s 0 pref))
+              (run-class bad s plen n))))
+      ((PFixed flen plen pref ok)
+       (and (fx= n flen)
+            (or (fx= plen 0) (string-eq-at s 0 pref))
+            (run-fixed ok s plen n 0)))
+      ((PSeg3 g) (search-seg3 g s n))
+      ((PDfa d) (search-dfa d s n))
+      ((PRe re) (rx/regex-match-p re s))))
+
+  ;; True when the pattern compiled to a fast matcher or DFA (exposed for tests).
   (def pat-dfa? ((p Pat)) -> bool
     (match p
-      ((PDfa _) t)
-      (_ nil)))
+      ((PRe _) nil)
+      (_ t)))
 
-  ;; Runs a `$`-anchored DFA over s[i, n) from state st: accepts when the state at the end accepts.
-  (def- run-end ((trans str) (acc str) (s str) (i i64) (n i64) (st i64)) -> bool
+  ;; Verifies every byte of s[i..n) has bad[b] == 0, checking 4 independent bytes per iteration.
+  (def- run-class ((bad str) (s str) (i i64) (n i64)) -> bool
     (cond
-      ((fx= st 255) nil)
-      ((fx>= i n) (fx= (byte acc st) 1))
-      (t (run-end trans acc s (fx+ i 1) n (byte trans (fxor (fxshl st 8) (byte s i)))))))
+      ((fx<= (fx+ i 4) n)
+       (if (fx= (fxor (fxor (byte bad (byte s i)) (byte bad (byte s (fx+ i 1))))
+                      (fxor (byte bad (byte s (fx+ i 2))) (byte bad (byte s (fx+ i 3)))))
+                0)
+         (run-class bad s (fx+ i 4) n)
+         nil))
+      ((fx< i n) (if (fx= (byte bad (byte s i)) 0) (run-class bad s (fx+ i 1) n) nil))
+      (t t)))
+
+  ;; Checks s[i..n) against per-position 256-byte validity rows ok[off..] (0 = valid, 1 = invalid), 4 bytes per step.
+  (def- run-fixed ((ok str) (s str) (i i64) (n i64) (off i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (if (fx= (fxor (fxor (byte ok (fx+ off (byte s i)))
+                            (byte ok (fx+ (fx+ off 256) (byte s (fx+ i 1)))))
+                      (fxor (byte ok (fx+ (fx+ off 512) (byte s (fx+ i 2))))
+                            (byte ok (fx+ (fx+ off 768) (byte s (fx+ i 3))))))
+                0)
+         (run-fixed ok s (fx+ i 4) n (fx+ off 1024))
+         nil))
+      ((fx< i n)
+       (if (fx= (byte ok (fx+ off (byte s i))) 0)
+         (run-fixed ok s (fx+ i 1) n (fx+ off 256))
+         nil))
+      (t t)))
+
+  ;; Scans backwards from i down to lo while s[i] is valid in bad3, returning the index of the first byte not in bad3 (or lo - 1).
+  (def- scan-back-class ((bad3 str) (s str) (i i64) (lo i64)) -> i64
+    (cond
+      ((fx< i lo) (fx- lo 1))
+      ((fx= (byte bad3 (byte s i)) 0) (scan-back-class bad3 s (fx- i 1) lo))
+      (t i)))
+
+  ;; Matches ^C1{lo1,hi1} b1 C2{lo2,hi2} b2 C3{lo3,hi3}$ (b1 not in C1, b2 not in C3) via SIMD find + unrolled scans.
+  (def- search-seg3 ((g Seg3) (s str) (n i64)) -> bool
+    (let ((p1 (bytes-find-byte s 0 (seg3-b1 g))))
+      (if (or (fx< p1 (seg3-lo1 g)) (and (fx>= (seg3-hi1 g) 0) (fx> p1 (seg3-hi1 g))))
+        nil
+        (let* ((p2 (scan-back-class (seg3-bad3 g) s (fx- n 1) (fx+ p1 1)))
+               (n3 (fx- (fx- n 1) p2))
+               (n2 (fx- (fx- p2 p1) 1)))
+          (and (fx> p2 p1)
+               (fx= (byte s p2) (seg3-b2 g))
+               (fx>= n3 (seg3-lo3 g))
+               (or (fx< (seg3-hi3 g) 0) (fx<= n3 (seg3-hi3 g)))
+               (fx>= n2 (seg3-lo2 g))
+               (or (fx< (seg3-hi2 g) 0) (fx<= n2 (seg3-hi2 g)))
+               (run-class (seg3-bad1 g) s 0 p1)
+               (run-class (seg3-bad2 g) s (fx+ p1 1) p2))))))
+
+  ;; Runs a compiled byte DFA with min/max length pre-filtering.
+  (def- search-dfa ((d Dfa) (s str) (n i64)) -> bool
+    (let ((mx (dfa-max-len d)))
+      (cond
+        ((fx< n (dfa-min-len d)) nil)
+        ((and (fx>= mx 0) (fx> n mx)) nil)
+        ((dfa-anch-end d) (run-end (dfa-trans d) (dfa-acc d) s 0 n (dfa-start d) (dfa-dead d)))
+        (t (run-any (dfa-trans d) (dfa-acc d) s 0 n (dfa-start d) (dfa-dead d))))))
+
+  ;; Runs a `$`-anchored DFA over s[i, n) with a self-looping dead state, unrolled 4 bytes per dead-state check.
+  (def- run-end ((trans str) (acc str) (s str) (i i64) (n i64) (st i64) (dead i64)) -> bool
+    (cond
+      ((fx= st dead) nil)
+      ((fx<= (fx+ i 4) n)
+       (let* ((s1 (byte trans (fx+ (fxshl st 8) (byte s i))))
+              (s2 (byte trans (fx+ (fxshl s1 8) (byte s (fx+ i 1)))))
+              (s3 (byte trans (fx+ (fxshl s2 8) (byte s (fx+ i 2)))))
+              (s4 (byte trans (fx+ (fxshl s3 8) (byte s (fx+ i 3))))))
+         (run-end trans acc s (fx+ i 4) n s4 dead)))
+      ((fx< i n) (run-end trans acc s (fx+ i 1) n (byte trans (fx+ (fxshl st 8) (byte s i))) dead))
+      (t (fx= (byte acc st) 1))))
 
   ;; Runs an unanchored-end DFA over s[i, n): accepts at the first accepting state.
-  (def- run-any ((trans str) (acc str) (s str) (i i64) (n i64) (st i64)) -> bool
+  (def- run-any ((trans str) (acc str) (s str) (i i64) (n i64) (st i64) (dead i64)) -> bool
     (cond
-      ((fx= st 255) nil)
+      ((fx= st dead) nil)
       ((fx= (byte acc st) 1) t)
       ((fx>= i n) nil)
-      (t (run-any trans acc s (fx+ i 1) n (byte trans (fxor (fxshl st 8) (byte s i)))))))
+      (t (run-any trans acc s (fx+ i 1) n (byte trans (fx+ (fxshl st 8) (byte s i))) dead))))
 
   ;; ---------------------------------------------------------------------------
   ;; Parsing the simple subset
   ;; ---------------------------------------------------------------------------
 
-  ;; The DFA for src within budget table bytes, or nil when src is outside the simple subset or too large.
-  (def- build ((src str) (budget i64)) -> (? Dfa)
+  ;; Builds a fast matcher or DFA for src within budget table bytes, returning (Pat . bytes) or nil when unsupported.
+  (def- build ((src str) (budget i64)) -> (? (pair Pat i64))
     (let* ((n (len src))
            (a0 (and (fx> n 0) (fx= (byte src 0) 94)))
            (a1 (and (fx> n (if a0 1 0)) (fx= (byte src (fx- n 1)) 36) (not (escaped-at? src (fx- n 1)))))
            (items (parse-items src (if a0 1 0) (if a1 (fx- n 1) n) nil)))
       (if (null items)
         nil
-        (let ((ps (expand (car items) nil 0)))
-          (if (null ps) nil (subset ps (not a0) a1 budget))))))
+        (let* ((its (car items))
+               (fast (if (and a0 a1) (build-anchored-fast its budget) nil)))
+          (if (not (null fast))
+            fast
+            (let ((ps (expand its nil 0)))
+              (if (null ps)
+                nil
+                (let* ((minl (items-min-len its 0))
+                       (maxl (if (and a0 a1) (items-max-len its 0) -1))
+                       (d (subset ps (not a0) a1 minl maxl budget)))
+                  (if (null d) nil (cons (PDfa d) (len (dfa-trans d))))))))))))
+
+  ;; Minimum matched byte length across items.
+  (def- items-min-len ((its (list Item)) (acc i64)) -> i64
+    (if (null its) acc (items-min-len (cdr its) (fx+ acc (item-lo (car its))))))
+
+  ;; Maximum matched byte length across items, or -1 if any item is unbounded.
+  (def- items-max-len ((its (list Item)) (acc i64)) -> i64
+    (cond
+      ((null its) acc)
+      ((fx< (item-hi (car its)) 0) -1)
+      (t (items-max-len (cdr its) (fx+ acc (item-hi (car its)))))))
+
+  ;; Splits leading fixed single-byte literal items (up to 64 bytes) into a prefix string, returning (pref . rest).
+  (def- split-lit-prefix ((its (list Item)) (out !strbuf) (plen i64)) -> (pair str (list Item))
+    (if (null its)
+      (cons (strbuf-to-str out) nil)
+      (let* ((it (car its))
+             (lo (item-lo it))
+             (hi (item-hi it))
+             (b (if (fx= lo hi) (single (item-cls it)) -1)))
+        (if (and (fx>= b 0) (fx<= (fx+ plen lo) 64))
+          (split-lit-prefix (cdr its) (fill out lo b) (fx+ plen lo))
+          (cons (strbuf-to-str out) its)))))
+
+  ;; Converts a 128-byte class membership string into a 256-byte bad-byte table (0 = valid ASCII member, 1 = invalid).
+  (def- cls-bad-row ((cls str) (i i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((fx>= i 256) out)
+      ((fx< i 128) (cls-bad-row cls (fx+ i 1) (strbuf-push-byte! out (if (fx= (byte cls i) 1) 0 1))))
+      (t (cls-bad-row cls (fx+ i 1) (strbuf-push-byte! out 1)))))
+
+  ;; Total fixed length of items if every item has lo == hi and total <= max-pos, else -1.
+  (def- fixed-len-of ((its (list Item)) (acc i64)) -> i64
+    (cond
+      ((null its) acc)
+      ((not (fx= (item-lo (car its)) (item-hi (car its)))) -1)
+      ((fx> (fx+ acc (item-lo (car its))) (max-pos)) -1)
+      (t (fixed-len-of (cdr its) (fx+ acc (item-lo (car its)))))))
+
+  ;; Appends lo copies of cls's 256-byte bad-row into out.
+  (def- push-fixed-item ((cls str) (k i64) (out !strbuf)) -> !strbuf
+    (if (fx<= k 0) out (push-fixed-item cls (fx- k 1) (cls-bad-row cls 0 out))))
+
+  ;; Builds the rem * 256-byte validity table for a fixed-length item sequence.
+  (def- build-fixed-tbl ((its (list Item)) (out !strbuf)) -> str
+    (if (null its)
+      (strbuf-to-str out)
+      (build-fixed-tbl (cdr its) (push-fixed-item (item-cls (car its)) (item-lo (car its)) out))))
+
+  ;; Attempts to match a 5-item anchored list [C1, Lit(b1), C2, Lit(b2), C3] where b1 not in C1 and b2 not in C3.
+  (def- try-seg3 ((its (list Item)) (budget i64)) -> (? (pair Pat i64))
+    (if (or (fx< budget 768) (null its) (null (cdr its)) (null (cddr its))
+            (null (cdr (cddr its))) (null (cddr (cddr its))) (not (null (cdr (cddr (cddr its))))))
+      nil
+      (let* ((i1 (car its))
+             (s1 (cadr its))
+             (i2 (car (cddr its)))
+             (s2 (cadr (cddr its)))
+             (i3 (car (cddr (cddr its))))
+             (b1 (if (and (fx= (item-lo s1) 1) (fx= (item-hi s1) 1)) (single (item-cls s1)) -1))
+             (b2 (if (and (fx= (item-lo s2) 1) (fx= (item-hi s2) 1)) (single (item-cls s2)) -1)))
+        (if (or (fx< b1 0) (fx< b2 0) (fx= (byte (item-cls i1) b1) 1) (fx= (byte (item-cls i3) b2) 1))
+          nil
+          (let ((bad1 (strbuf-to-str (cls-bad-row (item-cls i1) 0 (strbuf-new 256))))
+                (bad2 (strbuf-to-str (cls-bad-row (item-cls i2) 0 (strbuf-new 256))))
+                (bad3 (strbuf-to-str (cls-bad-row (item-cls i3) 0 (strbuf-new 256)))))
+            (cons (PSeg3 (make-seg3 b1 b2 (item-lo i1) (item-hi i1) (item-lo i2) (item-hi i2)
+                                    (item-lo i3) (item-hi i3) bad1 bad2 bad3))
+                  768))))))
+
+  ;; Specializes anchored ^...$ patterns into PClassRun, PFixed, or PSeg3 within budget.
+  (def- build-anchored-fast ((its (list Item)) (budget i64)) -> (? (pair Pat i64))
+    (let* ((pr (split-lit-prefix its (strbuf-new 16) 0))
+           (pref (car pr))
+           (plen (len pref))
+           (rest (cdr pr)))
+      (cond
+        ((null rest) (cons (PFixed plen plen pref "") 0))
+        ((null (cdr rest))
+         (let ((it (car rest)))
+           (if (fx< budget 256)
+             nil
+             (cons (PClassRun plen pref (item-lo it) (item-hi it) (strbuf-to-str (cls-bad-row (item-cls it) 0 (strbuf-new 256)))) 256))))
+        (t
+         (let ((rem (fixed-len-of rest 0)))
+           (if (and (fx>= rem 0) (fx<= (fx* rem 256) budget))
+             (let ((tbl (build-fixed-tbl rest (strbuf-new (fx* rem 256)))))
+               (cons (PFixed (fx+ plen rem) plen pref tbl) (len tbl)))
+             (try-seg3 its budget)))))))
 
   ;; True when the byte at j is preceded by an odd number of backslashes.
   (def- escaped-at? ((s str) (j i64)) -> bool
@@ -353,27 +541,39 @@
       (sig-of ps b (fx+ p 1) k (if (fx= (byte (at (at ps (fx- p 1)) 0) b) 1) (fxor acc (fxshl 1 p)) acc))))
 
   ;; Builds the DFA from positions ps; restart re-enters the start at every byte (no ^), anch-end requires $.
-  (def- subset ((ps (vec (vec str))) (restart bool) (anch-end bool) (budget i64)) -> (? Dfa)
-    (let* ((k (len ps))
-           (nx (nexts ps 0 k nil))
-           (fin (finals ps k k 0))
-           (sg (sigs ps 0 nil))
-           (colmap (columns sg 0 (map) nil))
-           (cols-of (car colmap))
-           (col-sigs (cdr colmap)))
-      (bind ((states (map i64 i64)) (rows (list str)) (ok bool)) (explore nx col-sigs restart (map 0 1) (map 1 0) 0 nil (fxshr budget 8))
-        (if (not ok)
-          nil
-          (make-dfa 0 anch-end (widen (reverse rows) (byte-cols sg cols-of 0 (strbuf-new 256)) (strbuf-new (fx* 256 (length rows))))
-                    (acc-flags states fin 0 (strbuf-new (len states))))))))
+  ;; Reserves one extra 256-byte row at state dead = nstates that self-loops on every byte.
+  (def- subset ((ps (vec (vec str))) (restart bool) (anch-end bool) (minl i64) (maxl i64) (budget i64)) -> (? Dfa)
+    (let ((cap (fx- (fxshr budget 8) 1)))
+      (if (fx< cap 1)
+        nil
+        (let* ((k (len ps))
+               (nx (nexts ps 0 k nil))
+               (fin (finals ps k k 0))
+               (sg (sigs ps 0 nil))
+               (colmap (columns sg 0 (map) nil))
+               (cols-of (car colmap))
+               (col-sigs (cdr colmap)))
+          (bind ((states (map i64 i64)) (rows (list str)) (ok bool)) (explore nx col-sigs restart (map 0 1) (map 1 0) 0 nil cap)
+            (if (not ok)
+              nil
+              (let ((dead (len states)))
+                (make-dfa 0 dead anch-end minl maxl
+                          (widen (reverse rows) (byte-cols sg cols-of 0 (strbuf-new 256)) dead
+                                 (strbuf-new (fx* 256 (fx+ dead 1))))
+                          (acc-flags states fin 0 (strbuf-new (fx+ dead 1)))))))))))
 
-  ;; Expands rows of per-column entries to 256 entries per state through the byte-to-column map.
-  (def- widen ((rows (list str)) (cols str) (out !strbuf)) -> str
-    (if (null rows) (strbuf-to-str out) (widen (cdr rows) cols (widen-row (car rows) cols 0 out))))
+  ;; Expands rows of per-column entries to 256 entries per state (remapping sentinel 255 to dead) plus the dead row.
+  (def- widen ((rows (list str)) (cols str) (dead i64) (out !strbuf)) -> str
+    (if (null rows)
+      (strbuf-to-str (fill out 256 dead))
+      (widen (cdr rows) cols dead (widen-row (car rows) cols dead 0 out))))
 
-  ;; Appends one state's 256 entries.
-  (def- widen-row ((row str) (cols str) (b i64) (out !strbuf)) -> !strbuf
-    (if (fx>= b 256) out (widen-row row cols (fx+ b 1) (strbuf-push-byte! out (byte row (byte cols b))))))
+  ;; Appends one state's 256 entries, remapping sentinel 255 to dead.
+  (def- widen-row ((row str) (cols str) (dead i64) (b i64) (out !strbuf)) -> !strbuf
+    (if (fx>= b 256)
+      out
+      (let ((ns (byte row (byte cols b))))
+        (widen-row row cols dead (fx+ b 1) (strbuf-push-byte! out (if (fx= ns 255) dead ns))))))
 
   ;; Distinct signatures in first-seen order (signature 0 always present for non-ASCII bytes): (sig->col . sigs).
   (def- columns ((sg (vec i64)) (b i64) (m (map i64 i64)) (acc (list i64))) -> (pair (map i64 i64) (vec i64))
@@ -421,8 +621,8 @@
           (t (row-of nx cs restart nmask (fx+ c 1) (put states (len states) t2) (put idx t2 (len states))
                      (strbuf-push-byte! out (fxand (len states) 255))))))))
 
-  ;; One accept flag byte per state.
+  ;; One accept flag byte per state, plus 0 for the trailing dead state.
   (def- acc-flags ((states (map i64 i64)) (fin i64) (i i64) (out !strbuf)) -> str
     (if (fx>= i (len states))
-      (strbuf-to-str out)
+      (strbuf-to-str (strbuf-push-byte! out 0))
       (acc-flags states fin (fx+ i 1) (strbuf-push-byte! out (if (fx= (fxand (get states i) fin) 0) 0 1))))))
