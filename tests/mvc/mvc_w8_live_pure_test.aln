@@ -823,7 +823,15 @@
       (let ((n (incremental (cat "incremental pair " (str i)) old (gen-tree seed) 262144)))
         (incremental-generated (fx+ i 1) (lcg seed) (car n)))))
 
+;; Malformed markup inputs to DOM model helpers fail closed without OOB slices or negative tag depth.
+(def- test-malformed-dom-helpers () -> bool
+  (and (chk "live-element-key: unclosed quote returns empty" (equal (ld/live-element-key "<div id=\"u-lv-abc>") ""))
+       (chk "live-element-key: quote past '>' returns empty" (equal (ld/live-element-key "<div id=\"u-lv-abc>\"tail\"") ""))
+       (chk "live-element-key: valid id still extracts key" (equal (ld/live-element-key "<div id=\"u-lv-k1\">x</div>") "k1"))
+       (chk "live-html-children: stray leading close tag fails closed" (null (ld/live-html-children "</div><br>")))))
+
 ;; Run the incremental validation and exact patch regressions beside the original DOM oracle.
 (def- test-incremental () -> bool
   (and (test-incremental-moves) (test-incremental-shell) (test-incremental-claims) (test-incremental-limits)
-       (test-incremental-root) (test-incremental-input-shapes) (incremental-generated 0 12345 (lc/live-snap-empty))))
+       (test-incremental-root) (test-incremental-input-shapes) (test-malformed-dom-helpers)
+       (incremental-generated 0 12345 (lc/live-snap-empty))))

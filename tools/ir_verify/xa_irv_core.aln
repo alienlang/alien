@@ -345,19 +345,23 @@
       ((fx= (at dir (fx- n 1)) 47) (cat dir name))
       (t (cat dir "/" name)))))
 
-;; Return true if a filesystem path exists according to sys-stat.
-(def xav-file-exists-p ((path str)) -> bool !fs-ro
-  (not (null (sys-stat path))))
-
-;; Return true if path is an existing non-directory file with any execute bit set.
-(def xav-executable-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
+;; Return true if path exists and is a regular file (S_IFREG) under guarded sys-stat (failing closed on EACCES/ELOOP/FIFO).
+(def xav-file-exists-p ((path str)) -> bool (!fs-ro !try)
+  (let* ((sr (xa-try (lambda () (sys-stat path))))
+         (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
     (and (not (null st))
-         (not (nth 3 st))
+         (fx= (fxand (nth 2 st) 61440) 32768))))
+
+;; Return true if path is an existing regular file (S_IFREG) with any execute bit set, failing closed on stat errors.
+(def xav-executable-p ((path str)) -> bool (!fs-ro !try)
+  (let* ((sr (xa-try (lambda () (sys-stat path))))
+         (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
+    (and (not (null st))
+         (fx= (fxand (nth 2 st) 61440) 32768)
          (not (fx= (fxand (nth 2 st) 73) 0)))))
 
 ;; Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
-(def xav-resolve-tool ((name str)) -> (? str) (!fs-ro !exec)
+(def xav-resolve-tool ((name str)) -> (? str) (!fs-ro !exec !try)
   (cond
     ((xav-executable-p (cat "/usr/bin/" name)) (cat "/usr/bin/" name))
     ((xav-executable-p (cat "/bin/" name)) (cat "/bin/" name))

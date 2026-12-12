@@ -55,39 +55,42 @@
     (print val)
     (print (xae-format-sexp val))))
 
-;; Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
+;; Loads and evaluates a regular source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
 (def xae-cli-eval-file (path call-fn args-str raw-flag (contracts bool)) (!io !fs !net !exec !actors !jit !try)
-  (let* ((st-r (xa-try (lambda () (sys-stat path))))
-         (st (if (and (vecp st-r) (eq (at st-r 0) 'ok)) (at st-r 1) nil)))
-    (cond
-      ((null st) (progn (print "Error: file not found:" path) 1))
-      ((nth 3 st) (progn (print "Error: cannot read file:" path) 1))
-      (t
-       (let ((rd (xa-try (lambda () (read-file path)))))
-         (if (not (and (vecp rd) (eq (at rd 0) 'ok)))
-           (progn (print "Error: cannot read file:" path) 1)
-           (let ((src (at rd 1))
-                 (env (put (if contracts (xae-make-env-ct) (xae-make-env)) 17 'check-maps)))
-             (bind (load-ok load-val env1) (xae-try-run-ex src env)
-               (cond
-                 ((not load-ok) (progn (print "LispError:" load-val) 1))
-                 ((null call-fn) (progn (xae-print-result load-val raw-flag) 0))
-                 ;; Like a compiled binary: a program defining the CLI entry xa-cli-main runs it whatever --call names, prints
-                 ;; nothing itself and exits with the low 8 bits of a fixnum result (0 for any other result).
-                 ((has (xae-genv-bindings env1) 'xa-cli-main)
-                  (let ((call-r (xae-try-call env1 "xa-cli-main" nil)))
-                    (if (not (car call-r))
-                      (progn (print "LispError:" (cdr call-r)) 1)
-                      (let ((v (cdr call-r)))
-                        (if (and (numberp v) (>= v -1152921504606846976) (<= v 1152921504606846975)) (fxand v 255) 0)))))
-                 (t
-                  (let ((parsed-a (if (null args-str) (cons t nil) (xae-try-parse-args args-str))))
-                    (if (not (car parsed-a))
-                      (progn (print "LispError:" (cdr parsed-a)) 1)
-                      (let ((call-r (xae-try-call env1 call-fn (cdr parsed-a))))
+  (let ((st-r (xa-try (lambda () (sys-stat path)))))
+    (if (not (and (vecp st-r) (eq (at st-r 0) 'ok)))
+      (progn (print "Error: cannot read file:" path) 1)
+      (let ((st (at st-r 1)))
+        (cond
+          ((null st) (progn (print "Error: file not found:" path) 1))
+          ((or (nth 3 st) (not (fx= (fxand (nth 2 st) 61440) 32768)))
+           (progn (print "Error: cannot read file:" path) 1))
+          (t
+           (let ((rd (xa-try (lambda () (read-file path)))))
+             (if (not (and (vecp rd) (eq (at rd 0) 'ok)))
+               (progn (print "Error: cannot read file:" path) 1)
+               (let ((src (at rd 1))
+                     (env (put (if contracts (xae-make-env-ct) (xae-make-env)) 17 'check-maps)))
+                 (bind (load-ok load-val env1) (xae-try-run-ex src env)
+                   (cond
+                     ((not load-ok) (progn (print "LispError:" load-val) 1))
+                     ((null call-fn) (progn (xae-print-result load-val raw-flag) 0))
+                     ;; Like a compiled binary: a program defining the CLI entry xa-cli-main runs it whatever --call names, prints
+                     ;; nothing itself and exits with the low 8 bits of a fixnum result (0 for any other result).
+                     ((has (xae-genv-bindings env1) 'xa-cli-main)
+                      (let ((call-r (xae-try-call env1 "xa-cli-main" nil)))
                         (if (not (car call-r))
                           (progn (print "LispError:" (cdr call-r)) 1)
-                          (progn (xae-print-result (cdr call-r) raw-flag) 0)))))))))))))))
+                          (let ((v (cdr call-r)))
+                            (if (fixnump v) (fxand v 255) 0)))))
+                     (t
+                      (let ((parsed-a (if (null args-str) (cons t nil) (xae-try-parse-args args-str))))
+                        (if (not (car parsed-a))
+                          (progn (print "LispError:" (cdr parsed-a)) 1)
+                          (let ((call-r (xae-try-call env1 call-fn (cdr parsed-a))))
+                            (if (not (car call-r))
+                              (progn (print "LispError:" (cdr call-r)) 1)
+                              (progn (xae-print-result (cdr call-r) raw-flag) 0)))))))))))))))))
 
 ;; Evaluates an inline --eval expression string (honoring --check-contracts and --raw) and returns a process exit code.
 (def xae-cli-eval-expr (src raw-flag (contracts bool)) (!io !fs !net !exec !actors !jit !try)
