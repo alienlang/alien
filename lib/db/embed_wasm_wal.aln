@@ -231,7 +231,8 @@
                                  (pack-tree s1 rows tree cols nil nil))))
             (if (fx= (strbuf-len s2) 0) s2 (pack-all-tables s2 tables (cdr ids))))))))
 
-  ;; Single-buffer fast path for fixed-width integer checkpoints: zero bytes-concat and zero intermediate copies.
+  ;; Single-buffer fast path for fixed-width integer checkpoints: avoids per-table intermediate string
+  ;; concatenations (one final freeze + 4-byte CRC suffix).
   (def- try-fast-checkpoint ((snap st/DbSnap) (schema i64) (generation i64) (ids (list i64))) -> (? str)
     (let* ((tables (st/dbsnap-tables snap))
            (plan (fast-packed-plan tables ids 4 0))
