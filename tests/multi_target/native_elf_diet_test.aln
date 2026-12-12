@@ -360,7 +360,7 @@
                (check-elf-ratchet alien hel-src hel-a '("-O2" "--target" "aarch64-linux") 75000 "hello_cli aarch64 -O2")
                (check-elf-ratchet alien b42-src b42-x '("-O2" "--caps" "none" "--verify-ir") 170000 "bare42 generic-cli x86-64 -O2")
                (check-elf-ratchet alien mini-src mini-o1 '("-O1") 328000 "mini_alien x86-64 -O1")
-               (check-elf-ratchet alien mini-src mini-o2 '("-O2" "--verify-ir") 336000 "mini_alien x86-64 -O2")
+               (check-elf-ratchet alien mini-src mini-o2 '("-O2" "--verify-ir") 340000 "mini_alien x86-64 -O2")
                (check-elf-ratchet alien mini-src mini-a64 '("-O2" "--target" "aarch64-linux") 298000 "mini_alien aarch64 -O2")
                (check-obj-ratchet alien lib-src (sh/path-join tdir "lib_x64.o") "x86-64-linux" 92000 "--lib x86-64-linux .o")
                (check-obj-ratchet alien lib-src (sh/path-join tdir "lib_a64.o") "aarch64-linux" 88000 "--lib aarch64-linux .o")

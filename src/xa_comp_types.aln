@@ -678,7 +678,7 @@
          ((and (equal hn "int") (equal argc 1))
           (xa-typ-eval (car args) env (cons (list 8) kstk) state))
          ((and (equal argc 2)
-            (or (equal hn "+") (equal hn "-") (equal hn "*") (equal hn "/")))
+            (or (equal hn "+") (equal hn "-") (equal hn "*") (equal hn "/") (equal hn "mod")))
           (xa-typ-eval (car args) env (cons (list 9 (nth 1 args) env) kstk) state))
          ((xa-vlu-bi-p hn argc)
           (xa-typ-eval (car args) env

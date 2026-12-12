@@ -1494,6 +1494,8 @@
                     ((and (equal op 96) (fx= width 8) (fx>= (xav-list-len ins) 4) (fixnump (nth 3 ins)))
                      (let ((sk (cat "f:" (str (nth 3 ins)))))
                        (put td (cat "m:" (str lo)) (if (has tmap sk) (get tmap sk) (cat "inst:" (str idx))))))
+                    ((and (equal op 142) (fx= width 8) (fx>= (xav-list-len ins) 4) (fixnump (nth 3 ins)))
+                     (put td (cat "m:" (str lo)) (cat "imm:" (str (nth 3 ins)))))
                     (t td))))
                ((and (not (fx= mkind 7)) (or (fx= base 4) (fx= base 5)))
                 (xav-t2-drop-all-mem (map-keys tmap) tmap))
