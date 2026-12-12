@@ -582,7 +582,7 @@
                       (let ((uf (get fns hd)))
                         (match (bind-params (userfn-params uf) (car apr) (map))
                           ((res/Err e) (res/Err e))
-                          ((res/Ok fenv) (eval-expr (userfn-body uf) fenv fns ctx (cdr apr) depth))))
+                          ((res/Ok fenv) (eval-expr (userfn-body uf) fenv fns ctx (cdr apr) (fx+ depth 1)))))
                       (match (eval-builtin hd (car apr) ctx)
                         ((res/Err e) (res/Err e))
                         ((res/Ok v) (res/Ok (cons v (cdr apr)))))))))))))))))

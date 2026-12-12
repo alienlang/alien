@@ -420,17 +420,44 @@
         ((SStr v) (bind-in-vals (cdr xs) (pvec-push acc (s/DwValStr v))))
         (_ (res/Err (s/DwErrCorrupt "IN expects literal values"))))))
 
-  (def- bind-and-list ((env ColEnv) (xs (list AqlSexp)) (acc (? p/DwPred))) -> (res/Result p/DwPred s/DwErr)
-    (if (null xs) (res/Ok (if (null acc) (p/PredTrue) acc))
+  ;; Collect flat predicate list into a pvec and build a balanced binary tree preserving left-to-right order (O(log N) depth).
+  (def- collect-pred-list ((env ColEnv) (xs (list AqlSexp)) (acc (pvec p/DwPred))) -> (res/Result (pvec p/DwPred) s/DwErr)
+    (if (null xs) (res/Ok acc)
       (match (bind-pred env (car xs))
         ((res/Err e) (res/Err e))
-        ((res/Ok p1) (bind-and-list env (cdr xs) (if (null acc) p1 (p/PredAnd acc p1)))))))
+        ((res/Ok p1) (collect-pred-list env (cdr xs) (pvec-push acc p1))))))
 
-  (def- bind-or-list ((env ColEnv) (xs (list AqlSexp)) (acc (? p/DwPred))) -> (res/Result p/DwPred s/DwErr)
-    (if (null xs) (res/Ok (if (null acc) (p/PredFalse) acc))
-      (match (bind-pred env (car xs))
-        ((res/Err e) (res/Err e))
-        ((res/Ok p1) (bind-or-list env (cdr xs) (if (null acc) p1 (p/PredOr acc p1)))))))
+  ;; Fold predicates [lo..hi) into a balanced binary PredAnd tree preserving left-to-right order.
+  (def- fold-balanced-and ((ps (pvec p/DwPred)) (lo i64) (hi i64)) -> p/DwPred
+    (if (fx<= (fx- hi lo) 1)
+      (pvec-ref ps lo)
+      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+        (p/PredAnd (fold-balanced-and ps lo mid) (fold-balanced-and ps mid hi)))))
+
+  ;; Fold predicates [lo..hi) into a balanced binary PredOr tree preserving left-to-right order.
+  (def- fold-balanced-or ((ps (pvec p/DwPred)) (lo i64) (hi i64)) -> p/DwPred
+    (if (fx<= (fx- hi lo) 1)
+      (pvec-ref ps lo)
+      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+        (p/PredOr (fold-balanced-or ps lo mid) (fold-balanced-or ps mid hi)))))
+
+  ;; Bind an AQL (and p1 p2 ...) list into a balanced PredAnd tree.
+  (def- bind-and-list ((env ColEnv) (xs (list AqlSexp))) -> (res/Result p/DwPred s/DwErr)
+    (match (collect-pred-list env xs (pvec-empty))
+      ((res/Err e) (res/Err e))
+      ((res/Ok ps)
+       (if (fx= (pvec-len ps) 0)
+         (res/Ok (p/PredTrue))
+         (res/Ok (fold-balanced-and ps 0 (pvec-len ps)))))))
+
+  ;; Bind an AQL (or p1 p2 ...) list into a balanced PredOr tree.
+  (def- bind-or-list ((env ColEnv) (xs (list AqlSexp))) -> (res/Result p/DwPred s/DwErr)
+    (match (collect-pred-list env xs (pvec-empty))
+      ((res/Err e) (res/Err e))
+      ((res/Ok ps)
+       (if (fx= (pvec-len ps) 0)
+         (res/Ok (p/PredFalse))
+         (res/Ok (fold-balanced-or ps 0 (pvec-len ps)))))))
 
   (def- bind-pred ((env ColEnv) (sx AqlSexp)) -> (res/Result p/DwPred s/DwErr)
     (match sx
@@ -444,8 +471,8 @@
          (let ((op (string-downcase (let ((t0 (atom-text (car xs)))) (if (null t0) "" t0))))
                (args (cdr xs)))
            (cond
-             ((equal op "and") (bind-and-list env args nil))
-             ((equal op "or") (bind-or-list env args nil))
+             ((equal op "and") (bind-and-list env args))
+             ((equal op "or") (bind-or-list env args))
              ((and (equal op "not") (fx= (len args) 1))
               (match (bind-pred env (car args)) ((res/Err e) (res/Err e)) ((res/Ok p1) (res/Ok (p/PredNot p1)))))
              ((and (equal op "is-null") (fx= (len args) 1))
