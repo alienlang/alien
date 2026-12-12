@@ -155006,15 +155006,6 @@ RH U2 ^ !RH0 xA8w
                     (not (has frefs pn)) (not (has valtbl (cat "uiv2_" pn))) (not (has valtbl (cat "uiv2s_" pn))))))
       (xa-air-uiv2-cand-pos (cdr ps) (fx+ j 1) frefs valtbl (if ok (put m j t) m)))))
 
-;; If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
-(def- xa-air-uiv2-fixword-src (av (b i64) valtbl blocks idom)
-  (let ((st (xa-air-opt-licm-site av valtbl blocks)))
-    (if (or (null st) (null (nth 1 st)) (not (xa-air-v-dom-p (nth 0 st) b idom))) nil
-      (let* ((ins (nth 1 st)) (as (xa-air-inst-args ins)))
-        (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.fix.word")
-                 (pairp as) (null (cdr as)) (eq (xa-air-v-op-tag (car as)) 'var))
-          (xa-air-v-op-arg1 (car as)) nil)))))
-
 ;; Rewrites all incoming edges targeting `hname` to pass untagged `i64` values and records edge pre-insts.
 (def- xa-air-uiv2-rw-edges ((blocks vec) (b i64) (nb i64) hname sel-pos sel-nm valtbl idom (tid i64) add-m tm-m)
   (if (fx>= b nb) (list add-m tm-m tid)
@@ -155046,7 +155037,7 @@ RH U2 ^ !RH0 xA8w
                  (cons (list 'sw-arm (nth 1 op) (nth 0 r)) acc) (nth 1 r) (or chg (nth 3 r)))))
             (t (xa-air-uiv2-rw-tops (cdr ops) b hname sel-pos sel-nm valtbl blocks idom tid (cons op acc) adds chg))))))
 
-;; Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or untagging `val`.
+;; Rewrites one edge's argument list, bypassing `(l.fix.word w)` when dominating `b` or reusing existing `l.sar 3`.
 (def- xa-air-uiv2-rw-ea (ea (j i64) (b i64) sel-pos sel-nm valtbl blocks idom (tid i64) acc adds)
   (if (null ea) (list (reverse acc) adds tid)
     (let ((a (car ea)) (sp (get sel-pos j)))
@@ -155054,17 +155045,24 @@ RH U2 ^ !RH0 xA8w
         (let* ((av (xa-air-v-op-arg1 a)) (hit-u (get sel-nm av)))
           (if (not (null hit-u))
             (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid (cons (list 'var hit-u) acc) adds)
-            (let ((fw (xa-air-uiv2-fixword-src av b valtbl blocks idom)))
-              (if (not (null fw))
-                (let* ((fr (xa-air-opt-fresh-var "uiv2e_" tid valtbl)) (un (car fr))
-                       (i1 (xa-air-mk-inst (list (list un "i64")) "l.sar" (list (list 'var fw) '(imm-i 3)) nil nil nil)))
-                  (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr) (cons (list 'var un) acc) (cons i1 adds)))
-                (let* ((fr1 (xa-air-opt-fresh-var "uiv2b_" tid valtbl)) (bn (car fr1))
-                       (fr2 (xa-air-opt-fresh-var "uiv2e_" (cdr fr1) valtbl)) (un (car fr2))
-                       (i1 (xa-air-mk-inst (list (list bn "i64")) "l.val.bits" (list a) nil nil nil))
-                       (i2 (xa-air-mk-inst (list (list un "i64")) "l.sar" (list (list 'var bn) '(imm-i 3)) nil nil nil)))
-                  (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr2)
-                    (cons (list 'var un) acc) (cons i2 (cons i1 adds))))))))))))
+            (let* ((iv (xa-air-blk-insts (vec-ref blocks b))) (ni (vec-len iv))
+                   (fw (xa-air-uiv2-fixword-src av b valtbl blocks idom))
+                   (vb (if (null fw) (if (eq (xa-air-v-op-tag a) 'var) (xa-air-uiv-find-vbits iv 0 ni av) nil) fw))
+                   (hs (if (null vb) nil (xa-air-uiv2-find-sar3 iv 0 ni vb))))
+              (cond
+                ((not (null hs))
+                 (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid (cons (list 'var hs) acc) adds))
+                ((not (null vb))
+                 (let* ((fr (xa-air-opt-fresh-var "uiv2e_" tid valtbl)) (un (car fr))
+                        (i1 (xa-air-mk-inst (list (list un "i64")) "l.sar" (list (list 'var vb) '(imm-i 3)) nil nil nil)))
+                   (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr) (cons (list 'var un) acc) (cons i1 adds))))
+                (t
+                 (let* ((fr1 (xa-air-opt-fresh-var "uiv2b_" tid valtbl)) (bn (car fr1))
+                        (fr2 (xa-air-opt-fresh-var "uiv2e_" (cdr fr1) valtbl)) (un (car fr2))
+                        (i1 (xa-air-mk-inst (list (list bn "i64")) "l.val.bits" (list a) nil nil nil))
+                        (i2 (xa-air-mk-inst (list (list un "i64")) "l.sar" (list (list 'var bn) '(imm-i 3)) nil nil nil)))
+                   (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr2)
+                     (cons (list 'var un) acc) (cons i2 (cons i1 adds)))))))))))))
 
 ;; Rewrite header params, prepend `l.shl`, drop `(l.val.bits p)` into `subst`, materialize `val` re-tags ONLY inside
 ;; exit/cold blocks that actually use `p` directly (never in the hot loop header!), and hoist invariant `l.val.bits(fix)` in `H`.
@@ -173056,8 +173054,8 @@ RH U2 ^ !RH0 xA8w
            (key (cat (str kind) (cat ":" hn)))
            (bce (or (eq kind 'bce) (eq kind 'mbce)))
            (skip (or (has done key)
-                     (and bce (or (has bi (cat hn "_lf0")) (has bi (cat hn "_lvd0")) (has bi (cat hn "_lve0"))))
-                     (and (eq kind 'unroll) (or (has bi (cat hn "_lu0")) (has bi (cat hn "_lvd0"))))))
+                     (and bce (or (has bi (cat hn "_lf0")) (has bi (cat hn "_lve0"))))
+                     (and (eq kind 'unroll) (has bi (cat hn "_lu0")))))
            (ls (get (vec-ref fx 6) h))
            (lp (if skip nil (xa-air-opt-loop-rec-n h fx (if bce 128 24))))
            (iv (if (null lp) nil (xa-air-opt-loop-iv-x lp fx (cond (bce 2) ((eq kind 'lsr) 1) (t 0))))))
@@ -228283,7 +228281,8 @@ RH U2 ^ !RH0 xA8w
   (if (null acc) nil
     (let* ((ins (car acc)) (op (car ins)))
       (cond
-        ((or (fx= op 51) (fx= op 191) (fx= op 5) (fx= op 6) (fx= op 10) (fx= op 22) (fx= op 28))
+        ((or (fx= op 51) (fx= op 191) (fx= op 5) (fx= op 6) (fx= op 10) (fx= op 22) (fx= op 28)
+             (and (or (fx= op 1) (fx= op 4)) (not (fx= (nth 1 ins) idx-r)) (not (fx= (nth 1 ins) cnt))))
          (xa-be-x64-lf-pre-idx-ok-p (cdr acc) cnt idx-r))
         ((and (fx= op 36) (fx= (nth 1 ins) idx-r) (fx= (nth 2 ins) 3) (pairp (cdr acc)))
          (let ((p (car (cdr acc))))
@@ -228389,6 +228388,8 @@ RH U2 ^ !RH0 xA8w
 ;; Match the header load of lane `j` (`0..3`) at the front of `xs`, returning `(list dst base disp ix rest)` or nil.
 (def- xa-be-x64-lf-lane-hdr (xs (j i64) (step i64) cnt idx-r)
   (cond
+    ((and (pairp xs) (or (fx= (car (car xs)) 51) (fx= (car (car xs)) 191)))
+     (xa-be-x64-lf-lane-hdr (cdr xs) j step cnt idx-r))
     ((fx= step 32)
      (if (null xs) nil
        (let ((i0 (car xs)))
@@ -333501,12 +333502,13 @@ RH U2 ^ !RH0 xA8w
 (def xa-mpat-push-items (ritems rem)
   (if (null ritems) rem (xa-mpat-push-items (cdr ritems) (cons (cons (car ritems) "f") rem))))
 
-;; Slot of one record field item: a default `("D" e)`, a pun `("B" sym)` in full mode, or nil after pushing the
-;; field's sub-pattern; returns `(slot . stk)`.
+;; Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
+;; `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
 (def xa-mpat-pslot-item (it rem full)
   (cond
     ((null (xa-proper-list-p it)) (cons nil rem))
-    ((equal (xa-list-len it) 4) (cons (list "D" (nth 3 it)) rem))
+    ((equal (xa-list-len it) 4)
+     (cons (list "D" (nth 3 it)) (if full (cons (cons (nth 2 it) "p") rem) rem)))
     ((equal (xa-list-len it) 3) (cons nil (cons (cons (nth 2 it) "p") rem)))
     ((equal (xa-list-len it) 2) (cons nil (cons (cons (nth 1 it) "p") rem)))
     ((and full (equal (xa-list-len it) 1) (xa-rec-kw-name (car it)))
@@ -333544,12 +333546,16 @@ RH U2 ^ !RH0 xA8w
 (def xa-mpat-pslots-full (p)
   (xa-mpat-pslots-loop (list (cons p "p")) nil t))
 
-;; Rebuilds a record field item, taking a new default (or a pun slot in full mode) from `vals` or rebuilding its
-;; sub-pattern; returns `(item . vals)`.
+;; Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
+;; mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
 (def xa-mpat-pfill-item (it vals full)
   (cond
     ((null (xa-proper-list-p it)) (cons it vals))
-    ((equal (xa-list-len it) 4) (cons (list (nth 0 it) (nth 1 it) (nth 2 it) (car vals)) (cdr vals)))
+    ((equal (xa-list-len it) 4)
+     (if full
+       (let ((r (xa-mpat-pfill-eval (nth 2 it) (cdr vals) nil full)))
+         (cons (list (nth 0 it) (nth 1 it) (car r) (car vals)) (cdr r)))
+       (cons (list (nth 0 it) (nth 1 it) (nth 2 it) (car vals)) (cdr vals))))
     ((equal (xa-list-len it) 3)
      (let ((r (xa-mpat-pfill-eval (nth 2 it) vals nil full))) (cons (list (nth 0 it) (nth 1 it) (car r)) (cdr r))))
     ((equal (xa-list-len it) 2)
@@ -384434,6 +384440,24 @@ RH U2 ^ !RH0 xA8w
          (v2 (if (null f2) nil (xa-air-verify-mod (xa-air-mk-mod "r3_ref" nil (list f2) nil)))))
     (and (not (null v1)) (not (null (car v1))) (not (null v2)) (not (null (car v2))))))
 
+;; If `av` is defined by `(l.fix.word (var w))` in a block dominating `b`, return `w`, else nil.
+(def xa-air-uiv2-fixword-src (av (b i64) valtbl blocks idom)
+  (let ((st (xa-air-opt-licm-site av valtbl blocks)))
+    (if (or (null st) (null (nth 1 st)) (not (xa-air-v-dom-p (nth 0 st) b idom))) nil
+      (let* ((ins (nth 1 st)) (as (xa-air-inst-args ins)))
+        (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.fix.word")
+                 (pairp as) (null (cdr as)) (eq (xa-air-v-op-tag (car as)) 'var))
+          (xa-air-v-op-arg1 (car as)) nil)))))
+
+;; Find an existing `(= (dn i64) (l.sar (var bn) (i 3)))` in instruction vector `iv[i..n)`, else nil.
+(def xa-air-uiv2-find-sar3 ((iv vec) (i i64) (n i64) bn)
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref iv i)) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
+      (if (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.sar") (pairp ds) (pairp as) (pairp (cdr as))
+               (eq (xa-air-v-op-tag (car as)) 'var) (equal (xa-air-v-op-arg1 (car as)) bn)
+               (eq (xa-air-v-op-tag (cadr as)) 'imm-i) (equal (xa-air-v-op-arg1 (cadr as)) 3))
+        (xa-air-v-dst-name (car ds)) (xa-air-uiv2-find-sar3 iv (fx+ i 1) n bn)))))
+
 ;;; ============================================================================
 ;;; Post-MATURE R3 General-Purpose AIR-L Optimization Passes
 ;;; (mbe-iv unbox, dom-NCA sinking, latch ordering, pwf inlining, dom-ule split,
@@ -394024,16 +394048,6 @@ RH U2 ^ !RH0 xA8w
     (cons (reverse acc) args)
     (xa-rstl-split (cdr args) (- k 1) (cons (car args) acc))))
 
-;; Builds `(nth i tmp)` accessors for the fixed arguments an `apply` rest list still has to supply.
-(def xa-rstl-nths (tmp i n acc)
-  (if (>= i n)
-    (reverse acc)
-    (xa-rstl-nths tmp (+ i 1) n (cons (list '__xa_b_nth i tmp) acc))))
-
-;; Builds `(cdr (cdr ... tmp))` dropping the `n` leading elements an `apply` rest list spends on fixed arguments.
-(def xa-rstl-cdrs (e n)
-  (if (<= n 0) e (xa-rstl-cdrs (list '__xa_b_cdr e) (- n 1))))
-
 ;; Rebuilds a variadic call from its final argument list: `("d" . hd)` is a direct call and
 ;; `("f" hd . callee)` a `funcall`/`apply` head whose callee expression is already rewritten.
 (def xa-rstl-rebuild (shape args)
@@ -394098,37 +394112,54 @@ RH U2 ^ !RH0 xA8w
     (reverse acc)
     (xa-rstl-apply-names (cdr lead) (+ i 1) (cons (xa-rstl-tmp-sym i) acc))))
 
+;; Temporary symbol holding the i-th tail cursor (`__xa_rest_apply_tail` for 0, `__xa_rest_apply_t<i>` for i > 0).
+(def xa-rstl-tail-sym (i)
+  (if (= i 0) '__xa_rest_apply_tail (string-to-symbol (cat "__xa_rest_apply_t" (str i)))))
+
+;; Builds the fixed-argument extractions `(__xa_b_car t_0) ... (__xa_b_car t_{n-1})` from the narrowed tail cursors.
+(def xa-rstl-step-cars (i n acc)
+  (if (>= i n)
+    (reverse acc)
+    (xa-rstl-step-cars (+ i 1) n (cons (list '__xa_b_car (xa-rstl-tail-sym i)) acc))))
+
 ;; Diagnostic for an `apply` whose rest list is too short to cover the callee's fixed parameters, worded
 ;; exactly as the evaluator and the runtime's own arity errors word it, trailing newline included, so an
-;; `xa-try` sees the same message in every mode. A tail that is not a proper list never reaches here:
-;; `xa-rstl-apply-guard` has already raised `apply`'s own diagnostic for it.
-(def xa-rstl-apply-err (shape k nlead)
+;; `xa-try` sees the same message in every mode. Using the constant count `got` avoids emitting a `len` call
+;; on an un-narrowed non-list tail inside dead branches.
+(def xa-rstl-apply-err-n (shape k got)
   (list '__xa_b_error
-    (list '__xa_b_cat
-      (list '__xa_b_cat
-        (cat "Arity mismatch: "
-          (cat (if (equal (car shape) "d") (str (cdr shape)) "function")
-            (cat " expects at least "
-              (cat (str k) (if (equal k 1) " argument, got " " arguments, got ")))))
-        (list '__xa_b_number-to-string
-          (list '__xa_b_fx+ nlead (list '__xa_b_len '__xa_rest_apply_tail))))
-      "\n")))
+    (cat "Arity mismatch: "
+      (cat (if (equal (car shape) "d") (str (cdr shape)) "function")
+        (cat " expects at least "
+          (cat (str k)
+            (cat (if (equal k 1) " argument, got " " arguments, got ")
+              (cat (str got) "\n"))))))))
+
+;; Tail-recursively builds the nested `let` + `pairp` ladder from `i = need - 1` down to `0` so each cursor
+;; variable is narrowed to `pair` before its `car`/`cdr` and short proper lists report exact constant count `nlead + i`.
+(def xa-rstl-apply-short-loop (shape k nlead i acc)
+  (if (< i 0)
+    acc
+    (let* ((ti (xa-rstl-tail-sym i))
+           (chk (list 'if (list '__xa_b_pairp ti) acc (xa-rstl-apply-err-n shape k (+ nlead i))))
+           (step (if (> i 0)
+                   (list 'let (list (list ti (list '__xa_b_cdr (xa-rstl-tail-sym (- i 1))))) chk)
+                   chk)))
+      (xa-rstl-apply-short-loop shape k nlead (- i 1) step))))
 
 ;; Rewrites `(apply f a1 ... an L)` when `L` still has to supply `need` fixed arguments: temporaries bind
-;; the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a second
-;; guard rejects a list too short to cover the fixed parameters, and the remaining elements of `L` become
-;; the missing fixed arguments plus the packed rest list.
+;; the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a nested
+;; `pairp` ladder narrows each cursor and rejects a short list, and each cursor supplies one fixed argument
+;; plus the final packed rest list.
 (def xa-rstl-apply-narrow (shape lead need tail proper)
   (let* ((nlead (xa-list-len lead))
          (bnds (xa-append-fast (xa-rstl-apply-bnds lead 0 nil)
                  (list (list '__xa_rest_apply_tail tail))))
          (call (xa-rstl-rebuild shape
                  (xa-append-fast (xa-rstl-apply-names lead 0 nil)
-                   (xa-append-fast (xa-rstl-nths '__xa_rest_apply_tail 0 need nil)
-                     (list (xa-rstl-cdrs '__xa_rest_apply_tail need))))))
-         (short (list 'if (list '__xa_b_pairp (xa-rstl-cdrs '__xa_rest_apply_tail (- need 1)))
-                  call
-                  (xa-rstl-apply-err shape (+ nlead need) nlead))))
+                   (xa-append-fast (xa-rstl-step-cars 0 need nil)
+                     (list (list '__xa_b_cdr (xa-rstl-tail-sym (- need 1))))))))
+         (short (xa-rstl-apply-short-loop shape (+ nlead need) nlead (- need 1) call)))
     (list 'let* bnds (xa-rstl-apply-guard short proper))))
 
 ;; Rewrites one `apply` argument list `(a1 ... an L)` against a variadic callee with `k` fixed parameters.
@@ -399677,7 +399708,8 @@ RH U2 ^ !RH0 xA8w
 ;; Binding and clause special forms the free-variable scan models exactly: their binders extend the scope and only
 ;; their expression positions are scanned (a `case` key and a `match` pattern are data, never references).
 (def xa-ref-fv-binder-head-p (s)
-  (xa-str-in s "let" "let*" "lambda" "par-let" "bind" "mv-let" "if-some" "when-some" "case" "match" "recv-match" "cond"))
+  (xa-str-in s "let" "let*" "lambda" "par-let" "bind" "mv-let" "if-some" "when-some"
+    "if-match" "when-match" "case" "match" "recv-match" "cond"))
 
 ;; Heads whose sub-expression the free-variable scan skips: `quote` and a vector literal, whose data are not
 ;; expressions at all (a `quasiquote` template is data too, but its holes are code: `xa-ref-qq-code`). Every other form,
@@ -399833,6 +399865,16 @@ RH U2 ^ !RH0 xA8w
          (xa-ref-fv-push-bnd-specs sbs sc t tn
            (xa-ref-fv-push-inits-seq sbs sc
              (xa-ref-fv-push-body then-es snsc (xa-ref-fv-push-body else-es sc rem))))))
+      ((or (equal hs "if-match") (equal hs "when-match"))
+       (let* ((pat (xa-nth-safe 1 e))
+              (scrut (xa-nth-safe 2 e))
+              (rest (xa-ref-tail 3 e))
+              (psc (xa-ref-clause-binds pat tn sc))
+              (then-es (if (equal hs "if-match") (if (pairp rest) (list (car rest)) nil) rest))
+              (else-es (if (and (equal hs "if-match") (pairp rest)) (cdr rest) nil)))
+         (xa-ref-fv-push-pat-code pat sc tn
+           (cons (cons scrut sc)
+             (xa-ref-fv-push-body then-es psc (xa-ref-fv-push-body else-es sc rem))))))
       ;; `(bind (vars) producer body...)`: the producer sees the outer scope, the body the binders as well.
       ((or (equal hs "bind") (equal hs "mv-let"))
        (xa-ref-fv-push-var-specs bs nsc tn
@@ -399935,9 +399977,43 @@ RH U2 ^ !RH0 xA8w
        (xa-ref-fv-push-param-refs (cdr ps) sc tn (if (pairp (cdr (cdr p))) (cons (cons (nth 2 p) sc) s1) s1))))
     (t (xa-ref-fv-push-param-refs (cdr ps) sc tn stk))))
 
+;; Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer scope `sc`.
+(def xa-ref-fv-push-pat-slots (slots sc tn stk)
+  (if (null slots)
+    stk
+    (let ((s (car slots)))
+      (xa-ref-fv-push-pat-slots (cdr slots) sc tn
+        (cond
+          ((equal (car s) "D") (cons (cons (nth 1 s) sc) stk))
+          ((equal (car s) "T") (xa-ref-fv-push-spec (nth 1 s) sc tn stk))
+          (t stk))))))
+
+;; Pushes record default expressions and inline type-pattern specs of `pat` under outer scope `sc`.
+(def xa-ref-fv-push-pat-code (pat sc tn stk)
+  (if (null (xa-mpat-pslots-p pat))
+    stk
+    (xa-ref-fv-push-pat-slots (xa-mpat-pslots pat) sc tn stk)))
+
+;; Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping
+;; `&open`, keyword keys, `:opt` markers, and default expressions.
+(def xa-ref-fv-push-rec-items (its stk)
+  (if (null (pairp its))
+    stk
+    (let ((it (car its)))
+      (if (or (null (pairp it)) (null (xa-proper-list-p it)))
+        (xa-ref-fv-push-rec-items (cdr its) stk)
+        (let ((n (xa-list-len it)))
+          (cond
+            ((and (equal n 1) (xa-rec-kw-name (car it)))
+             (let ((kw (xa-rec-kw-name (car it))))
+               (xa-ref-fv-push-rec-items (cdr its) (cons (string-to-symbol (sub kw 1 (len kw))) stk))))
+            ((equal n 2) (xa-ref-fv-push-rec-items (cdr its) (cons (nth 1 it) stk)))
+            ((or (equal n 3) (equal n 4)) (xa-ref-fv-push-rec-items (cdr its) (cons (nth 2 it) stk)))
+            (t (xa-ref-fv-push-rec-items (cdr its) stk))))))))
+
 ;; Pushes the expression positions of `cond` (mode 0: test and body), `case` (1: body only, the keys are datums) and
-;; `match` / `recv-match` (2: guard and body under the scope extended with the variables the clause pattern binds; an
-;; `(:after ms)` clause binds nothing) clauses.
+;; `match` / `recv-match` (2: pattern default/spec code under `sc`, plus guard and body under the scope extended with
+;; the variables the clause pattern binds; an `(:after ms)` clause binds nothing) clauses.
 (def xa-ref-fv-push-clauses (cls sc mode tn stk)
   (cond
     ((null (pairp cls)) stk)
@@ -399950,7 +400026,8 @@ RH U2 ^ !RH0 xA8w
      (xa-ref-fv-push-clauses (cdr cls) sc mode tn (xa-ref-fv-push-body (cdr (car (car cls))) sc
                                                     (xa-ref-fv-push-body (cdr (car cls)) sc stk))))
     (t (xa-ref-fv-push-clauses (cdr cls) sc mode tn
-         (xa-ref-fv-push-body (cdr (car cls)) (xa-ref-clause-binds (car (car cls)) tn sc) stk)))))
+         (xa-ref-fv-push-pat-code (car (car cls)) sc tn
+           (xa-ref-fv-push-body (cdr (car cls)) (xa-ref-clause-binds (car (car cls)) tn sc) stk))))))
 
 ;; True for the `(:after ms)` head of a `recv-match` timeout clause, which matches no message and binds nothing.
 (def xa-ref-recv-after-p (c0)
@@ -399962,26 +400039,33 @@ RH U2 ^ !RH0 xA8w
   (if (and (symbolp pat) (equal (xa-ref-low2 pat) "else")) sc (xa-ref-fv-pat-names (list pat) tn sc)))
 
 ;; Adds the variables a `match` pattern binds to the scope set, modelling `xa-mac-pat-flat-vars-loop`: a quoted or
-;; vector-literal datum binds nothing, a list pattern binds only in its arguments (its head names a constructor,
-;; `or`, `cons`, `list` or `vec`), and a bare symbol binds unless it is `_`, `t`, `nil`, a qualified name or an ADT
-;; variant. Counting every symbol as bound let `'y` or a nullary `Y` pattern hide a free `y` in the arm body.
+;; vector-literal datum binds nothing, `record` binds only its field sub-patterns and puns (never keys or defaults),
+;; `(: pat T)` binds only `pat` (never `T`), other list patterns bind in their arguments, and a bare symbol binds
+;; unless it is `_`, `t`, `nil`, a keyword, a qualified name or an ADT variant.
 (def xa-ref-fv-pat-names (stk tn sc)
   (cond
     ((null stk) sc)
     ((pairp (car stk))
-     (let ((p (car stk)))
-       (if (or (null (symbolp (car p))) (xa-str-in (xa-ref-low (car p)) "quote" "__xa_vec_lit"))
-         (xa-ref-fv-pat-names (cdr stk) tn sc)
-         (xa-ref-fv-pat-names (xa-ref-push-elems (cdr p) (cdr stk)) tn sc))))
+     (let* ((p (car stk))
+            (hn (if (symbolp (car p)) (xa-ref-low (car p)) "")))
+       (cond
+         ((or (equal hn "") (xa-str-in hn "quote" "__xa_vec_lit"))
+          (xa-ref-fv-pat-names (cdr stk) tn sc))
+         ((equal hn "record")
+          (xa-ref-fv-pat-names (xa-ref-fv-push-rec-items (cdr p) (cdr stk)) tn sc))
+         ((and (equal hn ":") (xa-proper-list-p p) (equal (xa-list-len p) 3))
+          (xa-ref-fv-pat-names (cons (nth 1 p) (cdr stk)) tn sc))
+         (t (xa-ref-fv-pat-names (xa-ref-push-elems (cdr p) (cdr stk)) tn sc)))))
     ((xa-ref-pat-var-p (car stk) tn) (xa-ref-fv-pat-names (cdr stk) tn (xa-avl-put (xa-ref-low (car stk)) t sc)))
     (t (xa-ref-fv-pat-names (cdr stk) tn sc))))
 
-;; True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, no qualified constructor name, and no
-;; variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
+;; True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, not a keyword, no qualified constructor
+;; name, and no variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
 (def xa-ref-pat-var-p (x tn)
   (and (symbolp x) (not (null x)) (not (eq x t))
     (let ((s (xa-ref-low x)))
       (and (not (xa-str-in s "_" "t" "nil"))
+        (or (= (len s) 0) (not (equal (at s 0) 58)))
         (< (string-find s "/" 0) 0)
         (null (xa-sb-has-p (cat "__data_var:" s) tn))))))
 
@@ -400476,6 +400560,16 @@ RH U2 ^ !RH0 xA8w
      (let ((benv (xa-ref-hy-env-add (xa-nth-safe 1 x) env)))
        (xa-ref-hy-push-var-specs (xa-nth-safe 1 x) benv tn
          (cons (cons (xa-nth-safe 2 x) env) (xa-ref-hy-push-list (xa-ref-tail 3 x) benv stk)))))
+    ((xa-str-in hs "if-match" "when-match")
+     (let* ((pat (xa-nth-safe 1 x))
+            (scrut (xa-nth-safe 2 x))
+            (rest (xa-ref-tail 3 x))
+            (penv (cons (xa-ref-clause-binds pat tn (car env)) (cdr env)))
+            (then-es (if (equal hs "if-match") (if (pairp rest) (list (car rest)) nil) rest))
+            (else-es (if (and (equal hs "if-match") (pairp rest)) (cdr rest) nil)))
+       (xa-ref-hy-push-pat-code pat env tn
+         (cons (cons scrut env)
+           (xa-ref-hy-push-list then-es penv (xa-ref-hy-push-list else-es env stk))))))
     ((equal hs "match") (cons (cons (xa-nth-safe 1 x) env) (xa-ref-hy-push-cls (xa-ref-tail 2 x) env tn stk)))
     ((equal hs "recv-match") (xa-ref-hy-push-cls (cdr x) env tn stk))
     ((equal hs "case") (cons (cons (xa-nth-safe 1 x) env) (xa-ref-hy-push-case (xa-ref-tail 2 x) env stk)))
@@ -400746,8 +400840,25 @@ RH U2 ^ !RH0 xA8w
     (xa-ref-hy-push-seq (cdr bs) (xa-ref-hy-env-add (list (car bs)) env) body
       (if (pairp (car bs)) (xa-ref-hy-push-list (cdr (car bs)) env stk) stk))))
 
-;; Pushes `match` / `recv-match` clauses: a guard and body under the variables the pattern binds, an `(:after ms)`
-;; timeout clause under the outer scope. The pattern itself is data.
+;; Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer hygiene scope `env`.
+(def xa-ref-hy-push-pat-slots (slots env tn stk)
+  (if (null slots)
+    stk
+    (let ((s (car slots)))
+      (xa-ref-hy-push-pat-slots (cdr slots) env tn
+        (cond
+          ((equal (car s) "D") (cons (cons (nth 1 s) env) stk))
+          ((equal (car s) "T") (xa-ref-hy-push-spec (nth 1 s) env tn stk))
+          (t stk))))))
+
+;; Pushes record default expressions and inline type-pattern specs of `pat` under outer hygiene scope `env`.
+(def xa-ref-hy-push-pat-code (pat env tn stk)
+  (if (null (xa-mpat-pslots-p pat))
+    stk
+    (xa-ref-hy-push-pat-slots (xa-mpat-pslots pat) env tn stk)))
+
+;; Pushes `match` / `recv-match` clauses: pattern default/spec code under `env`, guard and body under the variables
+;; the pattern binds, and an `(:after ms)` timeout clause under the outer scope.
 (def xa-ref-hy-push-cls (cls env tn stk)
   (cond
     ((null (pairp cls)) stk)
@@ -400755,7 +400866,8 @@ RH U2 ^ !RH0 xA8w
     ((xa-ref-recv-after-p (car (car cls)))
      (xa-ref-hy-push-cls (cdr cls) env tn (xa-ref-hy-push-list (car cls) env stk)))
     (t (xa-ref-hy-push-cls (cdr cls) env tn
-         (xa-ref-hy-push-list (cdr (car cls)) (cons (xa-ref-clause-binds (car (car cls)) tn (car env)) (cdr env)) stk)))))
+         (xa-ref-hy-push-pat-code (car (car cls)) env tn
+           (xa-ref-hy-push-list (cdr (car cls)) (cons (xa-ref-clause-binds (car (car cls)) tn (car env)) (cdr env)) stk))))))
 
 ;; Pushes the bodies of `case` clauses under the outer scope, skipping their datum keys.
 (def xa-ref-hy-push-case (cls env stk)
@@ -402647,12 +402759,20 @@ RH U2 ^ !RH0 xA8w
     env
     (xa-ref-wr-env-adds (xa-ref-wr-env-add env (xa-ref-wr-bnd (car bs) let-p)) (cdr bs) let-p)))
 
-;; Shadows every symbol of a pattern (a `match` / `recv-match` clause head or a loop spec): conservative, since
-;; a pattern binds names in shapes this pass does not model.
+;; Shadows every variable a pattern (a `match`/`recv-match`/`if-match`/`when-match` pattern or loop spec) binds,
+;; handling `record` puns/sub-patterns and `(: pat T)` type patterns without shadowing default expressions or types.
 (def xa-ref-wr-env-shadow (stk env)
   (cond
     ((null stk) env)
-    ((pairp (car stk)) (xa-ref-wr-env-shadow (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) env))
+    ((pairp (car stk))
+     (let* ((p (car stk))
+            (hn (if (symbolp (car p)) (xa-ref-low (car p)) "")))
+       (cond
+         ((xa-str-in hn "quote" "__xa_vec_lit") (xa-ref-wr-env-shadow (cdr stk) env))
+         ((equal hn "record") (xa-ref-wr-env-shadow (xa-ref-fv-push-rec-items (cdr p) (cdr stk)) env))
+         ((and (equal hn ":") (xa-proper-list-p p) (equal (xa-list-len p) 3))
+          (xa-ref-wr-env-shadow (cons (nth 1 p) (cdr stk)) env))
+         (t (xa-ref-wr-env-shadow (cons (car p) (cons (cdr p) (cdr stk))) env)))))
     ((and (symbolp (car stk)) (not (null (car stk))))
      (xa-ref-wr-env-shadow (cdr stk) (xa-avl-put (xa-ref-low (car stk)) " ?sh" env)))
     (t (xa-ref-wr-env-shadow (cdr stk) env))))
@@ -402685,16 +402805,17 @@ RH U2 ^ !RH0 xA8w
        (cons (list 's (list (cons 'r (car (car bs))) (list 'e (nth 1 (car bs)) env))) acc)))
     (t (xa-ref-wr-letstar-items (cdr bs) (xa-ref-wr-env-add env (xa-ref-wr-bnd (car bs) t)) (cons (cons 'r (car bs)) acc)))))
 
-;; Plan items of `match` / `case` / `recv-match` clauses: a clause head stays verbatim and its body is walked,
-;; under a scope where every pattern symbol is shadowed when `pat-p`.
+;; Plan items of `match` / `case` / `recv-match` clauses: a `match`/`recv-match` pattern walks record default
+;; expressions under `env` and shadows its bound variables for the guard and body; `case` keys stay verbatim.
 (def xa-ref-wr-clause-items (cls env pat-p acc)
   (cond
     ((null cls) (reverse acc))
     ((null (pairp cls)) (xa-rev-prepend acc (list (cons 'tail cls))))
     ((and (pairp (car cls)) (xa-proper-list-p (car cls)))
-     (let ((cenv (if pat-p (xa-ref-wr-env-shadow (list (car (car cls))) env) env)))
+     (let ((cenv (if pat-p (xa-ref-wr-env-shadow (list (car (car cls))) env) env))
+           (hitem (if pat-p (list 'p (car (car cls)) env) (cons 'r (car (car cls))))))
        (xa-ref-wr-clause-items (cdr cls) env pat-p
-         (cons (list 's (cons (cons 'r (car (car cls))) (xa-ref-wr-items (cdr (car cls)) cenv nil))) acc))))
+         (cons (list 's (cons hitem (xa-ref-wr-items (cdr (car cls)) cenv nil))) acc))))
     (t (xa-ref-wr-clause-items (cdr cls) env pat-p (cons (cons 'r (car cls)) acc)))))
 
 ;; Plan items of `cond` clauses: every element of a clause (test and body) is walked as an expression, but the
@@ -402735,8 +402856,44 @@ RH U2 ^ !RH0 xA8w
          (cons (list 'e (nth 2 x) env)
            (xa-ref-wr-items (cdr (cdr (cdr x))) (xa-ref-wr-env-adds env (nth 1 x) nil) nil)))))))
 
-;; Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `s` a nested
-;; list of items, `tail` an improper tail). Quoted data is never walked; binding forms extend the scope.
+;; Plan of `if-some` / `when-some` for the write-check walk: tracks typed refined-container bindings in the
+;; then-branch while keeping the else-branch under the outer scope `env`.
+(def xa-ref-wr-plan-some (x hs env)
+  (let* ((bs0 (nth 1 x))
+         (rest (cdr (cdr x)))
+         (is-if (equal hs "if-some"))
+         (then-es (if is-if (if (pairp rest) (list (car rest)) nil) rest))
+         (else-es (if (and is-if (pairp rest)) (cdr rest) nil)))
+    (cond
+      ((and (pairp bs0) (symbolp (car bs0)) (xa-proper-list-p bs0) (equal (xa-list-len bs0) 2))
+       (let ((benv (xa-ref-wr-env-add env (xa-ref-wr-let-bnd bs0 env))))
+         (cons (cons 'r (car x))
+           (cons (list 's (list (cons 'r (car bs0)) (list 'e (nth 1 bs0) env)))
+             (xa-append-fast (xa-ref-wr-items then-es benv nil) (xa-ref-wr-items else-es env nil))))))
+      ((pairp bs0)
+       (let ((r (xa-ref-wr-letstar-items bs0 env nil)))
+         (cons (cons 'r (car x))
+           (cons (list 's (car r))
+             (xa-append-fast (xa-ref-wr-items then-es (cdr r) nil) (xa-ref-wr-items else-es env nil))))))
+      (t (xa-ref-wr-items x env nil)))))
+
+;; Plan of `if-match` / `when-match` for the write-check walk: walks record pattern defaults and the scrutinee
+;; under `env`, shadows pattern binders in the then-branch, and keeps any else-branch under `env`.
+(def xa-ref-wr-plan-ifm (x hs env)
+  (let* ((pat (nth 1 x))
+         (scrut (nth 2 x))
+         (rest (cdr (cdr (cdr x))))
+         (is-if (equal hs "if-match"))
+         (penv (xa-ref-wr-env-shadow (list pat) env))
+         (then-es (if is-if (if (pairp rest) (list (car rest)) nil) rest))
+         (else-es (if (and is-if (pairp rest)) (cdr rest) nil)))
+    (cons (cons 'r (car x))
+      (cons (list 'p pat env)
+        (cons (list 'e scrut env)
+          (xa-append-fast (xa-ref-wr-items then-es penv nil) (xa-ref-wr-items else-es env nil)))))))
+
+;; Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `p` pattern
+;; walked for record defaults, `s` a nested list of items, `tail` an improper tail). Quoted data is never walked.
 (def xa-ref-wr-plan (x env)
   (let ((hs (if (symbolp (car x)) (xa-ref-low (car x)) "")))
     (cond
@@ -402745,6 +402902,8 @@ RH U2 ^ !RH0 xA8w
       ((and (xa-str-in hs "let" "let*" "par-let" "lambda") (pairp (cdr x)) (pairp (cdr (cdr x))))
        (xa-ref-wr-plan-bind x hs env))
       ((and (xa-str-in hs "bind" "mv-let") (>= (xa-list-len x) 3)) (xa-ref-wr-plan-bind x hs env))
+      ((and (xa-str-in hs "if-some" "when-some") (>= (xa-list-len x) 3)) (xa-ref-wr-plan-some x hs env))
+      ((and (xa-str-in hs "if-match" "when-match") (>= (xa-list-len x) 4)) (xa-ref-wr-plan-ifm x hs env))
       ((and (xa-str-in hs "match" "case") (pairp (cdr x)))
        (cons (cons 'r (car x)) (cons (list 'e (nth 1 x) env) (xa-ref-wr-clause-items (cdr (cdr x)) env (equal hs "match") nil))))
       ((equal hs "recv-match") (cons (cons 'r (car x)) (xa-ref-wr-clause-items (cdr x) env t nil)))
@@ -402843,6 +403002,47 @@ RH U2 ^ !RH0 xA8w
     ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote")) (xa-ref-wr-cont x cx kstk))
     (t (xa-ref-wr-step cx (cons (list 'n (xa-ref-wr-plan x env) nil env nil) kstk)))))
 
+;; Plan items walking sub-patterns of a compound pattern for nested record default expressions.
+(def xa-ref-wr-pat-items (xs env acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xa-rev-prepend acc (list (cons 'tail xs))))
+    (t (xa-ref-wr-pat-items (cdr xs) env (cons (list 'p (car xs) env) acc)))))
+
+;; Plan items walking `(record ...)` field items: default expressions (`n = 4`) are walked as code under `env`,
+;; nested sub-patterns (`n = 2` / `n = 3`) are walked as patterns, and keys/puns/`&open` stay verbatim.
+(def xa-ref-wr-pat-rec-items (its env acc)
+  (cond
+    ((null its) (reverse acc))
+    ((null (pairp its)) (xa-rev-prepend acc (list (cons 'tail its))))
+    ((or (null (pairp (car its))) (null (xa-proper-list-p (car its))))
+     (xa-ref-wr-pat-rec-items (cdr its) env (cons (cons 'r (car its)) acc)))
+    (t
+     (let* ((it (car its))
+            (n (xa-list-len it))
+            (item (cond
+                    ((equal n 4)
+                     (list 's (list (cons 'r (nth 0 it)) (cons 'r (nth 1 it)) (cons 'r (nth 2 it)) (list 'e (nth 3 it) env))))
+                    ((equal n 3)
+                     (list 's (list (cons 'r (nth 0 it)) (cons 'r (nth 1 it)) (list 'p (nth 2 it) env))))
+                    ((equal n 2)
+                     (list 's (list (cons 'r (nth 0 it)) (list 'p (nth 1 it) env))))
+                    (t (cons 'r it)))))
+       (xa-ref-wr-pat-rec-items (cdr its) env (cons item acc))))))
+
+;; Walks a pattern `p` for record default expressions under `env`, skipping patterns with no record/type slots.
+(def xa-ref-wr-pat (p env cx kstk)
+  (if (or (null (pairp p)) (null (xa-mpat-pslots-p p)))
+    (xa-ref-wr-cont p cx kstk)
+    (let ((hn (xa-mpat-hn p)))
+      (cond
+        ((equal hn "record")
+         (xa-ref-wr-step cx (cons (list 's (cons (cons 'r (car p)) (xa-ref-wr-pat-rec-items (cdr p) env nil)) nil nil nil) kstk)))
+        ((and (equal hn ":") (xa-proper-list-p p) (equal (xa-list-len p) 3))
+         (xa-ref-wr-step cx (cons (list 's (list (cons 'r (car p)) (list 'p (nth 1 p) env) (cons 'r (nth 2 p))) nil nil nil) kstk)))
+        (t
+         (xa-ref-wr-step cx (cons (list 's (cons (cons 'r (car p)) (xa-ref-wr-pat-items (cdr p) env nil)) nil nil nil) kstk)))))))
+
 ;; Advances the top frame by one plan item; a finished node frame is rebuilt and passed through
 ;; `xa-ref-wr-fix`, a finished nested list frame is rebuilt as is.
 (def xa-ref-wr-step (cx kstk)
@@ -402859,6 +403059,7 @@ RH U2 ^ !RH0 xA8w
           ((eq (car it) 'r) (xa-ref-wr-step cx (cons (list (car fr) (cdr items) (cons (cdr it) acc) (nth 3 fr) (nth 4 fr)) rem)))
           ((eq (car it) 'tail) (xa-ref-wr-step cx (cons (list (car fr) (cdr items) acc (nth 3 fr) (cdr it)) rem)))
           ((eq (car it) 's) (xa-ref-wr-step cx (cons (list 's (nth 1 it) nil nil nil) (cons nfr rem))))
+          ((eq (car it) 'p) (xa-ref-wr-pat (nth 1 it) (nth 2 it) cx (cons nfr rem)))
           (t (xa-ref-wr-eval (nth 1 it) (nth 2 it) cx (cons nfr rem))))))))
 
 ;; Hands a finished value to the frame below it (or returns it when the stack is empty).
@@ -402876,7 +403077,7 @@ RH U2 ^ !RH0 xA8w
     (t (xa-ref-wr-any-ctr-p (cdr ps) rtab tnames))))
 
 ;; True when a body mentions a lambda or typed binder that may declare a container (a cheap textual gate: any
-;; `lambda`, `let`, `let*`, `par-let`, `bind` or `mv-let` head outside quoted data).
+;; `lambda`, `let`, `let*`, `par-let`, `bind`, `mv-let`, `if-some` or `when-some` head outside quoted data).
 (def xa-ref-wr-binders-p (stk n)
   (cond
     ((or (null stk) (> n 200000)) (> n 200000))
@@ -402884,7 +403085,7 @@ RH U2 ^ !RH0 xA8w
      (let ((x (car stk)))
        (cond
          ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "quote" "quasiquote")) (xa-ref-wr-binders-p (cdr stk) (+ n 1)))
-         ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "lambda" "let" "let*" "par-let" "bind" "mv-let")) t)
+         ((and (symbolp (car x)) (xa-str-in (xa-ref-low (car x)) "lambda" "let" "let*" "par-let" "bind" "mv-let" "if-some" "when-some")) t)
          (t (xa-ref-wr-binders-p (cons (car x) (cons (cdr x) (cdr stk))) (+ n 1))))))
     (t (xa-ref-wr-binders-p (cdr stk) (+ n 1)))))
 
