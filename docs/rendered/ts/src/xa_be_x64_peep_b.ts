@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -3518,6 +3519,67 @@ function xaBeX64AvxFnPrescan(xs: unknown, seen: unknown, hasBack: unknown): unkn
   }
 }
 
+/** True when normalized rep string `rep` lives in an XMM/YMM register (`'fp` or `'simd`). */
+// local
+function xaBeX64AvxXmmRepP(rep: unknown): unknown {
+  if ((rep === null)) {
+    return null;
+  } else {
+    const rk = xaAirRaRepKind(rep);
+    return (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
+  }
+}
+
+/** True when any entry in rep vector `v[i..n)` lives in an XMM/YMM register. */
+// local
+function xaBeX64AvxVrepVecXmmP(v: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xaBeX64AvxXmmRepP(al_vec_ref(v, i)))) {
+    return true;
+  } else {
+    return xaBeX64AvxVrepVecXmmP(v, al_wrap((i + 1n)), n);
+  }
+}
+
+/** True when any key in `ks` maps to an XMM/YMM rep in `m`. */
+// local
+function xaBeX64AvxVrepMapXmmP(m: unknown, ks: unknown): unknown {
+  if ((ks === null)) {
+    return null;
+  } else if (al_truthy(xaBeX64AvxXmmRepP((m.get(head(ks)) ?? null)))) {
+    return true;
+  } else {
+    return xaBeX64AvxVrepMapXmmP(m, tail(ks));
+  }
+}
+
+/** True when any return type in `rets` lives in an XMM/YMM register. */
+// local
+function xaBeX64AvxRetsXmmP(rets: unknown): unknown {
+  if ((rets === null)) {
+    return null;
+  } else if (al_truthy(xaBeX64AvxXmmRepP(xaAirRaNormRep(head(rets))))) {
+    return true;
+  } else {
+    return xaBeX64AvxRetsXmmP(tail(rets));
+  }
+}
+
+/** True when `air-fn` or `fr` carries any FP/SIMD parameter, return, or vreg that could stay live in XMM with zero XMM ops. */
+// local
+function xaBeX64AvxFnHasXmmP(airFn: unknown, fr: unknown): unknown {
+  const vm = ((fr === null) ? null : xaBeX64FrVrepM(fr));
+  return (
+    (tail(xaBeX64CountParamsKinds(xaAirFnParams(airFn), 0n, 0n)) > 0n)
+      ? true
+      : al_or(
+        xaBeX64AvxRetsXmmP(xaAirFnRets(airFn)),
+        () => ((vm === null) ? null : (vecp(vm) ? xaBeX64AvxVrepVecXmmP(vm, 0n, al_len(vm)) : xaBeX64AvxVrepMapXmmP(vm, mapKeys(vm))))
+      )
+  );
+}
+
 /** True when `ir` is an eligible SysV non-runtime user function safe for Hybrid Scalar + SSE2/SSSE3 loop vectorization. */
 export function xaBeX64AvxFnOkP(ir: unknown, airFn: unknown, fr: unknown, cmod: unknown): unknown {
   if (((ir === null) ||
@@ -3526,6 +3588,7 @@ export function xaBeX64AvxFnOkP(ir: unknown, airFn: unknown, fr: unknown, cmod: 
     al_truthy(xaCmodSandboxP(cmod)) ||
     al_truthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod))) ||
     al_truthy(xaBeX64FrHasSimd(fr)) ||
+    al_truthy(xaBeX64AvxFnHasXmmP(airFn, fr)) ||
     al_truthy(xaDwsIrMarkedP(ir)))) {
     return null;
   } else {
