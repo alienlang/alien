@@ -621,7 +621,12 @@
              (is-err (redis/redis-pipeline conn (list (list "PING") nil))))
            (check "redis healthy after empty cmd"
              (equal (redis/redis-cmd conn (list "PING")) (Ok (redis/RespSimple "PONG"))))
-           (check "redis-close" (redis/redis-close conn))))
+           (check "redis-close" (redis/redis-close conn))
+           ;; Regression: post-close RPCs on exited connection actor fast-fail instead of hanging 2*timeout+1s.
+           (let ((tc0 (sys-time-ns)))
+             (check "redis post-close cmd -> Err" (is-err (redis/redis-cmd conn (list "PING"))))
+             (check "redis post-close close -> nil" (not (redis/redis-close conn)))
+             (check "redis post-close fast-fail (< 1000 ms)" (fx< (elapsed-ms tc0) 1000)))))
         ;; Regression (#10): the connection timeout-ms bounds each request end to end
         (check "redis-connect timeout 0 rejected" (is-err (redis/redis-connect "127.0.0.1" port 0)))
         (match (redis/redis-connect "127.0.0.1" port 300)
@@ -653,7 +658,14 @@
              (check "pool BADFRAME -> Err" (is-err (redis/redis-pool-cmd pool (list "BADFRAME"))))
              (check "pool recovers after drop"
                (equal (redis/redis-pool-cmd pool (list "PING")) (Ok (redis/RespSimple "PONG"))))
-             (check "redis-pool-stop" (redis/redis-pool-stop pool)))))
+             (check "redis-pool-stop" (redis/redis-pool-stop pool))
+             ;; Wait briefly for pool actor reap, then verify operations on the dead pool fast-fail (< 1 s).
+             (recv-match ((:after 25) t))
+             (let ((tp0 (sys-time-ns)))
+               (check "stopped pool checkout -> Err" (is-err (redis/redis-pool-checkout pool 30000)))
+               (check "stopped pool stats -> nil" (null (redis/redis-pool-stats pool)))
+               (check "stopped pool second stop -> nil" (not (redis/redis-pool-stop pool)))
+               (check "stopped pool fast-fail (< 1000 ms)" (fx< (elapsed-ms tp0) 1000))))))
         (test-redis-pool-lifecycle port)
         (test-redis-pool-reconnect kv)
         (test-redis-16m-pipeline)
@@ -1325,7 +1337,12 @@
              ((Err emsg) (check "pg COPY -> CopyFail -> 57014" (fx>= (string-find emsg "57014" 0) 0))))
            (check "pg NUL in SQL rejected" (is-err (pg/pg-query conn (cat "SELECT 1" (bytes-byte 0) "; DROP"))))
            (check "pg after COPY + NUL still healthy" (is-ok (pg/pg-query conn "SELECT 1")))
-           (check "pg-close ok" (pg/pg-close conn))))
+           (check "pg-close ok" (pg/pg-close conn))
+           ;; Regression: post-close pg-query / pg-close fast-fail instead of hanging 2*timeout+1s.
+           (let ((tpg0 (sys-time-ns)))
+             (check "pg post-close query -> Err" (is-err (pg/pg-query conn "SELECT 1")))
+             (check "pg post-close close -> nil" (not (pg/pg-close conn)))
+             (check "pg post-close fast-fail (< 1000 ms)" (fx< (elapsed-ms tpg0) 1000)))))
         (test-pg-hostile-queries port1)
         (send srv1 (MockSrvStop)))))
   ;; 3d. Live mock Postgres server: AuthenticationCleartextPassword (fail + pass)

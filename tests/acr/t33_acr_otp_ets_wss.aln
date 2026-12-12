@@ -119,6 +119,18 @@
       (let ((r (require-val "gs-after-timeout" (otp/gen-call slow-srv "get" 5000))))
         (assert-ok "gs-no-stale-reply" (equal r "get")))
       (otp/gen-stop slow-srv 5000))
+    ;; 10. Regression: a failed proxy send (e.g. unserializable request) must neither kill the shared
+    ;;     gen-server through a link nor deadlock an infinite-timeout caller.
+    (let* ((iso-srv (otp/gen-start 0
+                      (lambda ((st i64) (_q (list (fn () i64)))) -> (pair i64 i64) (cons (fx+ st 1) st))
+                      (lambda ((st i64) (_k i64)) -> i64 st)))
+           (r0 (otp/gen-call iso-srv nil 5000))
+           (bad (otp/gen-call iso-srv (list (lambda () 1)) -1))
+           (r1 (otp/gen-call iso-srv nil 5000)))
+      (assert-ok "gs-send-fail-before" (equal r0 0))
+      (assert-ok "gs-send-fail-nil" (null bad))
+      (assert-ok "gs-send-fail-srv-alive" (equal r1 1))
+      (otp/gen-stop iso-srv 5000))
     1000))
 
 ;; ---------------------------------------------------------------------------
@@ -168,6 +180,23 @@
     ((eq (car (car children)) target) (cdr (car children)))
     (t (dsup-find-child-pid (cdr children) target))))
 
+;; Stress immediate kill right after dyn-sup-start-child to verify link installation never races.
+(def- dsup-immediate-kill-loop ((sup-pid (pid (otp/DynSupCmd DsupChildMsg))) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (let* ((cid (sym (cat "racek" (str i))))
+           (p (otp/dyn-sup-start-child sup-pid cid)))
+      (assert-ok "dsup-race-start" (not (null p)))
+      (if (null p)
+        nil
+        (progn
+          (sup/exit-actor p 'kill)
+          (recv-match ((:after 15) t))
+          (let ((cur (dsup-find-child-pid (otp/dyn-sup-which-children sup-pid) cid)))
+            (assert-ok "dsup-race-restarted" (and (not (null cur)) (not (equal cur p))))
+            (otp/dyn-sup-terminate-child sup-pid cid)
+            (dsup-immediate-kill-loop sup-pid (fx+ i 1) n)))))))
+
 ;; Run dynamic-supervisor test: add, crash/auto-restart, terminate, stop.
 (def- run-phase-2-dyn-sup () -> i64 (!io !actors)
   (let* (((me (pid DsupPong)) (self))
@@ -214,6 +243,11 @@
       (assert-ok "dsup-1001-children" (fx= (len (otp/dyn-sup-which-children sup-pid)) 1001))
       ;; 9. Stop supervisor
       (assert-ok "dsup-stop" (otp/dyn-sup-stop sup-pid)))
+    ;; 10. Regression: killing a child immediately after dyn-sup-start-child must always trigger restart
+    ;;     (link is confirmed before start-child returns, so no dead ghost child can linger).
+    (let ((race-sup (otp/dyn-sup-start 50 60 (lambda ((id sym)) (dsup-child-body id)))))
+      (assert-ok "dsup-immediate-kill-race" (dsup-immediate-kill-loop race-sup 0 20))
+      (assert-ok "dsup-race-stop" (otp/dyn-sup-stop race-sup)))
     6))
 
 ;; ---------------------------------------------------------------------------
