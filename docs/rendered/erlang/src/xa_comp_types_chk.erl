@@ -2605,17 +2605,20 @@ xa_gtyp_check_mod_lim(Names, Funs, Tops, Ft2, St0, Msets, Wlim) ->
         false -> xa_gtyp_build_ft2_norm(maps:keys(Ft2), Ft2, Gidx, HasGen, St1, #{})
     end,
     St0a = al_put(al_put(al_put(al_put(al_put(al_put(al_put(St1, " ?gfn-index", Gidx), " ?gfntp-index", Tpidx), " ?gfneff-index", Efidx), " ?gfn-mono", Midx), " ?ft2-norm", Fnidx), " ?has-user-std", HasUstd), " ?has-struct-data", HasSd),
-    St0b = case al_truthy(HasGen) of
-        true ->
-            xa_gtyp_with_fn_noms(
-                Keys,
-                xa_gtyp_with_pid_noms(
+    St0b = xa_gtyp_with_nt_noms(
+        Keys,
+        case al_truthy(HasGen) of
+            true ->
+                xa_gtyp_with_fn_noms(
                     Keys,
-                    xa_gtyp_with_claim_noms(Keys, xa_gtyp_with_tvar_noms(Keys, al_put(St0a, " ?gtyp-msets", Msets)))
-                )
-            );
-        false -> St0a
-    end,
+                    xa_gtyp_with_pid_noms(
+                        Keys,
+                        xa_gtyp_with_claim_noms(Keys, xa_gtyp_with_tvar_noms(Keys, al_put(St0a, " ?gtyp-msets", Msets)))
+                    )
+                );
+            false -> St0a
+        end
+    ),
     Evtbl = case al_truthy(HasGen) of
         true -> xa_gtyp_effvar_tbl(Keys, St0b);
         false -> nil
@@ -4388,17 +4391,20 @@ xa_gtyp_check_mod_lim_sub(Names, ChkNames, Funs, Tops, Ft2, St0, Msets, Wlim) ->
         false -> xa_gtyp_build_ft2_norm(maps:keys(Ft2), Ft2, Gidx, HasGen, St1, #{})
     end,
     St0a = al_put(al_put(al_put(al_put(al_put(al_put(al_put(St1, " ?gfn-index", Gidx), " ?gfntp-index", Tpidx), " ?gfneff-index", Efidx), " ?gfn-mono", Midx), " ?ft2-norm", Fnidx), " ?has-user-std", HasUstd), " ?has-struct-data", HasSd),
-    St0b = case al_truthy(HasGen) of
-        true ->
-            xa_gtyp_with_fn_noms(
-                Keys,
-                xa_gtyp_with_pid_noms(
+    St0b = xa_gtyp_with_nt_noms(
+        Keys,
+        case al_truthy(HasGen) of
+            true ->
+                xa_gtyp_with_fn_noms(
                     Keys,
-                    xa_gtyp_with_claim_noms(Keys, xa_gtyp_with_tvar_noms(Keys, al_put(St0a, " ?gtyp-msets", Msets)))
-                )
-            );
-        false -> St0a
-    end,
+                    xa_gtyp_with_pid_noms(
+                        Keys,
+                        xa_gtyp_with_claim_noms(Keys, xa_gtyp_with_tvar_noms(Keys, al_put(St0a, " ?gtyp-msets", Msets)))
+                    )
+                );
+            false -> St0a
+        end
+    ),
     Evtbl = case al_truthy(HasGen) of
         true -> xa_gtyp_effvar_tbl(Keys, St0b);
         false -> nil

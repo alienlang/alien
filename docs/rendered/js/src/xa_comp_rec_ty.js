@@ -1026,14 +1026,14 @@ function xaGtrecReadType(f) {
 }
 
 /** Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`. */
-function xaGtrecJoinAll(fields, acc, dyn) {
+function xaGtrecJoinAll(fields, acc, dyn, strictP) {
   if ((fields === null)) {
     return cons((al_eq(acc, sym("none")) ? "nil" : acc), dyn);
   } else if (al_eq(acc, sym("none"))) {
-    return xaGtrecJoinAll(tail(fields), nth(2n, head(fields)), dyn);
+    return xaGtrecJoinAll(tail(fields), nth(2n, head(fields)), dyn, strictP);
   } else {
-    const jr = xaGtypJoin2Strict(acc, nth(2n, head(fields)), dyn, null);
-    return xaGtrecJoinAll(tail(fields), head(jr), tail(jr));
+    const jr = xaGtypJoin2Strict(acc, nth(2n, head(fields)), dyn, strictP);
+    return xaGtrecJoinAll(tail(fields), head(jr), tail(jr), strictP);
   }
 }
 
@@ -1093,7 +1093,7 @@ function xaGtrecOpGet(fv, kt, state, dyn) {
   } else if (al_truthy(xaGtrecFOpen(fv))) {
     return cons(null, dyn);
   } else {
-    const jr = xaGtrecJoinAll(fs, sym("none"), dyn);
+    const jr = xaGtrecJoinAll(fs, sym("none"), dyn, al_vec_ref(state, 10n));
     return cons(xaGtypMkOpt(head(jr)), tail(jr));
   }
 }
@@ -1133,13 +1133,14 @@ function xaGtrecOpGetOr(fv, kt, dt, state, dyn) {
   const k = xaGtrecKeyLit(kt, head(dyn));
   const fs = xaGtrecFFields(fv);
   const dd = xaGtypDeref(dt, head(dyn));
-  if (((k === null) && al_truthy(xaGtrecFOpen(fv)) && al_truthy(al_vec_ref(state, 10n)))) {
+  const sp = al_vec_ref(state, 10n);
+  if (((k === null) && al_truthy(xaGtrecFOpen(fv)) && al_truthy(sp))) {
     return xaGtrecErr(state, "dynamic-key read of an open record is any, rejected under --strict-types");
   } else if ((k === null)) {
     if (al_truthy(xaGtrecFOpen(fv))) {
       return cons(null, dyn);
     } else {
-      return xaGtrecJoinAll(fs, dt, dyn);
+      return xaGtrecJoinAll(fs, dt, dyn, sp);
     }
   } else if ((xaGtrecField(fs, k) === null)) {
     if (al_truthy(xaGtrecFRigidP(fv))) {
@@ -1152,9 +1153,9 @@ function xaGtrecOpGetOr(fv, kt, dt, state, dyn) {
     const ft = nth(2n, f);
     const fit = (al_equal(dd, "nil") ? dyn : xaGtrecFits(dt, ft, dyn));
     if (((nth(1n, f) === null) && al_truthy(xaGtypJaWashP(dt, ft, head(dyn))))) {
-      return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, null);
+      return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, sp);
     } else if (((fit === null) && (xaGtrecFRigidP(fv) === null) && (xaGtypEffCastBadP(ft, head(dyn)) === null))) {
-      return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, null);
+      return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, sp);
     } else if ((fit === null)) {
       return xaGtrecErr(state, ("default for record key " + (k + (" expects " + (xaGtypFmtEval(ft, head(dyn), null) + (", got " + xaGtypFmtEval(dt, head(dyn), null)))))));
     } else if ((al_equal(dd, "nil") && (nth(1n, f) === null))) {
@@ -1190,15 +1191,15 @@ function xaGtrecPutRigidKeys(ks, fv, vt, state, dyn) {
 }
 
 /** Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`. */
-function xaGtrecWidenMap(fs, kt, vt, dyn) {
+function xaGtrecWidenMap(fs, kt, vt, dyn, strictP) {
   if (al_truthy(xaGtrecNegClaimP(fs, head(dyn)))) {
     throw new Error("Type error: a record whose fields make a negative effect claim cannot widen to a map");
   } else {
-    const jk = xaGtypJoin2Strict(kt, "sym", dyn, null);
+    const jk = xaGtypJoin2Strict(kt, "sym", dyn, strictP);
     const jv = (
       al_eq(vt, sym("none"))
-        ? xaGtrecJoinAll(fs, sym("none"), tail(jk))
-        : xaGtrecJoinAll(fs, vt, tail(jk))
+        ? xaGtrecJoinAll(fs, sym("none"), tail(jk), strictP)
+        : xaGtrecJoinAll(fs, vt, tail(jk), strictP)
     );
     return cons(["g", "map", [head(jk), head(jv)]], tail(jv));
   }
@@ -1224,7 +1225,7 @@ function xaGtrecOpPut(t0, fv, kt, vt, state, dyn) {
       dyn
     );
   } else {
-    return xaGtrecWidenMap(xaGtrecFFields(fv), kt, pv, dyn);
+    return xaGtrecWidenMap(xaGtrecFFields(fv), kt, pv, dyn, al_vec_ref(state, 10n));
   }
 }
 
@@ -1239,7 +1240,7 @@ function xaGtrecOpDel(t0, fv, kt, state, dyn) {
   if (((k === null) && al_truthy(xaGtrecFRigidP(fv)))) {
     return xaGtrecErr(state, ("del on a record needs a declared key, got " + xaGtypFmtEval(kt, head(dyn), null)));
   } else if ((k === null)) {
-    return xaGtrecWidenMap(fs, kt, sym("none"), dyn);
+    return xaGtrecWidenMap(fs, kt, sym("none"), dyn, al_vec_ref(state, 10n));
   } else if (((f === null) && al_truthy(xaGtrecFRigidP(fv)))) {
     return xaGtrecNoKey(state, k, fs);
   } else if ((f === null)) {

@@ -847,14 +847,14 @@ def xa_gtrec_read_type(f):
         return xa_gtyp_mk_opt(nth(2, f))
 
 # Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`.
-def xa_gtrec_join_all(fields, acc, dyn):
+def xa_gtrec_join_all(fields, acc, dyn, strict_p):
     if (fields is None):
         return cons(("nil" if al_eq(acc, sym("none")) else acc), dyn)
     elif al_eq(acc, sym("none")):
-        return xa_gtrec_join_all(tail(fields), nth(2, head(fields)), dyn)
+        return xa_gtrec_join_all(tail(fields), nth(2, head(fields)), dyn, strict_p)
     else:
-        jr = xa_gtyp_join2_strict(acc, nth(2, head(fields)), dyn, None)
-        return xa_gtrec_join_all(tail(fields), head(jr), tail(jr))
+        jr = xa_gtyp_join2_strict(acc, nth(2, head(fields)), dyn, strict_p)
+        return xa_gtrec_join_all(tail(fields), head(jr), tail(jr), strict_p)
 
 # Keyword names of a closed union of keyword singletons (`(or ':a ':b)`), else nil.
 def xa_gtrec_key_union(kt, subst):
@@ -903,7 +903,7 @@ def xa_gtrec_op_get(fv, kt, state, dyn):
     elif al_truthy(xa_gtrec_f_open(fv)):
         return cons(None, dyn)
     else:
-        jr = xa_gtrec_join_all(fs, sym("none"), dyn)
+        jr = xa_gtrec_join_all(fs, sym("none"), dyn, state[10])
         return cons(xa_gtyp_mk_opt(head(jr)), tail(jr))
 
 # Checks that a value of type `vt` fits field type `ft`, returning the updated dyn or nil. `put` and `get-or` carry
@@ -934,13 +934,14 @@ def xa_gtrec_op_get_or(fv, kt, dt, state, dyn):
     k = xa_gtrec_key_lit(kt, head(dyn))
     fs = xa_gtrec_f_fields(fv)
     dd = xa_gtyp_deref(dt, head(dyn))
-    if ((k is None) and al_truthy(xa_gtrec_f_open(fv)) and al_truthy(state[10])):
+    sp = state[10]
+    if ((k is None) and al_truthy(xa_gtrec_f_open(fv)) and al_truthy(sp)):
         return xa_gtrec_err(state, "dynamic-key read of an open record is any, rejected under --strict-types")
     elif (k is None):
         if al_truthy(xa_gtrec_f_open(fv)):
             return cons(None, dyn)
         else:
-            return xa_gtrec_join_all(fs, dt, dyn)
+            return xa_gtrec_join_all(fs, dt, dyn, sp)
     elif (xa_gtrec_field(fs, k) is None):
         if al_truthy(xa_gtrec_f_rigid_p(fv)):
             return xa_gtrec_no_key(state, k, fs)
@@ -951,11 +952,11 @@ def xa_gtrec_op_get_or(fv, kt, dt, state, dyn):
         ft = nth(2, f)
         fit = (dyn if al_equal(dd, "nil") else xa_gtrec_fits(dt, ft, dyn))
         if ((nth(1, f) is None) and al_truthy(xa_gtyp_ja_wash_p(dt, ft, head(dyn)))):
-            return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, None)
+            return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, sp)
         elif ((fit is None) and
             (xa_gtrec_f_rigid_p(fv) is None) and
             (xa_gtyp_eff_cast_bad_p(ft, head(dyn)) is None)):
-            return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, None)
+            return xa_gtyp_join2_strict(xa_gtrec_read_type(f), dt, dyn, sp)
         elif (fit is None):
             return xa_gtrec_err(state, ("default for record key " + (k + (" expects " + (xa_gtyp_fmt_eval(ft, head(dyn), None) + (", got " + xa_gtyp_fmt_eval(dt, head(dyn), None)))))))
         elif (al_equal(dd, "nil") and (nth(1, f) is None)):
@@ -983,15 +984,15 @@ def xa_gtrec_put_rigid_keys(ks, fv, vt, state, dyn):
                 return xa_gtrec_put_rigid_keys(tail(ks), fv, vt, state, d1)
 
 # Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`.
-def xa_gtrec_widen_map(fs, kt, vt, dyn):
+def xa_gtrec_widen_map(fs, kt, vt, dyn, strict_p):
     if al_truthy(xa_gtrec_neg_claim_p(fs, head(dyn))):
         raise RuntimeError("Type error: a record whose fields make a negative effect claim cannot widen to a map")
     else:
-        jk = xa_gtyp_join2_strict(kt, "sym", dyn, None)
+        jk = xa_gtyp_join2_strict(kt, "sym", dyn, strict_p)
         jv = (
-            xa_gtrec_join_all(fs, sym("none"), tail(jk))
+            xa_gtrec_join_all(fs, sym("none"), tail(jk), strict_p)
             if al_eq(vt, sym("none"))
-            else xa_gtrec_join_all(fs, vt, tail(jk))
+            else xa_gtrec_join_all(fs, vt, tail(jk), strict_p)
         )
         return cons(["g", "map", [head(jk), head(jv)]], tail(jv))
 
@@ -1012,7 +1013,7 @@ def xa_gtrec_op_put(t0, fv, kt, vt, state, dyn):
             dyn
         )
     else:
-        return xa_gtrec_widen_map(xa_gtrec_f_fields(fv), kt, pv, dyn)
+        return xa_gtrec_widen_map(xa_gtrec_f_fields(fv), kt, pv, dyn, state[10])
 
 # Types `(del r k)` (Section 4.4): a rigid record may drop only an optional declared key; a literal record removes
 # the field functionally.
@@ -1023,7 +1024,7 @@ def xa_gtrec_op_del(t0, fv, kt, state, dyn):
     if ((k is None) and al_truthy(xa_gtrec_f_rigid_p(fv))):
         return xa_gtrec_err(state, ("del on a record needs a declared key, got " + xa_gtyp_fmt_eval(kt, head(dyn), None)))
     elif (k is None):
-        return xa_gtrec_widen_map(fs, kt, sym("none"), dyn)
+        return xa_gtrec_widen_map(fs, kt, sym("none"), dyn, state[10])
     elif ((f is None) and al_truthy(xa_gtrec_f_rigid_p(fv))):
         return xa_gtrec_no_key(state, k, fs)
     elif (f is None):

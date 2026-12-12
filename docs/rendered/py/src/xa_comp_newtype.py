@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -375,7 +375,7 @@ def xa_nt_chk_field(rest):
     else:
         return xa_nt_err("expected (newtype Name BaseType [field-name])")
 
-# Length slot symbols of a vector type application (`(vec T N)` or a packed `(f64-vec N)`), else nil.
+# Length slot expression of a vector type application (`(vec T N)`, `(vector T N)` or a packed `(f64-vec N)`), else nil.
 def xa_nt_len_slot(t0):
     hn0 = xa_nt_head_name(t0)
     hn = (
@@ -385,13 +385,26 @@ def xa_nt_len_slot(t0):
     )
     if (hn is None):
         return None
-    elif (al_equal(hn, "vec") and al_equal(xa_list_len(t0), 3)):
+    elif (al_truthy(xa_str_in(hn, "vec", "vector")) and al_equal(xa_list_len(t0), 3)):
         return nth(2, t0)
     elif (al_truthy(xa_str_in(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec")) and
         al_equal(xa_list_len(t0), 2)):
         return nth(1, t0)
     else:
         return None
+
+# Explicit-stack walk rejecting any symbol inside a vector length expression that names a header parameter (message 17).
+def xa_nt_chk_len_expr(stk, tps):
+    if (stk is None):
+        return True
+    else:
+        e = head(stk)
+        if (symbolp(e) and (not (e is None)) and al_truthy(member(string_downcase(str(e)), tps))):
+            return xa_nt_err(("length parameter " + (format_sexp(e) + " is not supported in a newtype header")))
+        elif pairp(e):
+            return xa_nt_chk_len_expr(cons(head(e), cons(tail(e), tail(stk))), tps)
+        else:
+            return xa_nt_chk_len_expr(tail(stk), tps)
 
 # Explicit-stack walk rejecting a header parameter used as a vector length anywhere in the base (message 17).
 def xa_nt_chk_no_len_param(stk, tps):
@@ -400,9 +413,8 @@ def xa_nt_chk_no_len_param(stk, tps):
     else:
         t0 = head(stk)
         ls = xa_nt_len_slot(t0)
-        if (symbolp(ls) and (not (ls is None)) and al_truthy(member(string_downcase(str(ls)), tps))):
-            return xa_nt_err(("length parameter " + (format_sexp(ls) + " is not supported in a newtype header")))
-        elif (pairp(t0) and al_truthy(xa_proper_list_p(t0))):
+        _l = (True if (ls is None) else xa_nt_chk_len_expr([ls], tps))
+        if (pairp(t0) and al_truthy(xa_proper_list_p(t0))):
             return xa_nt_chk_no_len_param(xa_rev_prepend(t0, tail(stk)), tps)
         else:
             return xa_nt_chk_no_len_param(tail(stk), tps)

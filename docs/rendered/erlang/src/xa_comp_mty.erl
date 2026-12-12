@@ -2597,8 +2597,8 @@ xa_mty_msrc(Sdxs, Env, State, Dyn, Acc) ->
             xa_mty_msrc(al_cdr(Sdxs), Env, State, al_cdr(R), al_cons(al_car(R), Acc))
     end.
 
-%% Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
-%% default never binds as a refined newtype); returns `(type . dyn)`.
+%% Types a defaulted field's default against the field type (rule 5 default diagnostic, unguarded record-cast ban,
+%% and message 18: an `any` default never binds as a refined newtype); returns `(type . dyn)`.
 xa_mty_eval_dflt(Spec, E, Env, State, Dyn) ->
     Mr = xa_mty_sync(al_nth(1, Spec), Env, State, Dyn),
     Fr = xa_mty_field_type(
@@ -2611,6 +2611,10 @@ xa_mty_eval_dflt(Spec, E, Env, State, Dyn) ->
     ),
     Exp = al_car(Fr),
     Dr = xa_mty_sync(E, Env, State, al_cdr(Fr)),
+    _Bc = case ((Exp =:= nil orelse Exp =:= []) orelse (al_car(Dr) =:= "__err__")) of
+        true -> true;
+        false -> xa_gtrec_chk_binder_cast(al_car(Dr), Exp, al_car(al_cdr(Dr)), "record pattern default")
+    end,
     _Nt = case (Exp =:= nil orelse Exp =:= []) of
         true -> true;
         false -> xa_nt_gchk_refined(al_car(Dr), Exp, State, al_cdr(Dr))
