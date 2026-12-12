@@ -370,6 +370,24 @@ const ddlRes = JSON.parse((await engine2.request({
 assert.equal(ddlRes.ok, true);
 assert(ddlRes.rendered_sql.includes("CREATE TABLE"), "render-ddl must render CREATE TABLE DDL via db.sql_render");
 
+// Wasm32 stack-safety regressions: wide 2,000-clause AQL (and ...) and non-tail recursive backend.aln must never trap.
+const wideAndAql = `(query :from posts :select (id) :where (and${" (= id 99)".repeat(2000)}))`;
+const wideRes = JSON.parse((await engine2.request({
+  method: "POST",
+  path: "/api/aql",
+  body: JSON.stringify({ aql: wideAndAql }),
+})).body);
+assert.equal(wideRes.ok, true, "Wide 2000-clause AQL (and ...) must succeed in O(1) Wasm32 stack");
+assert.equal(wideRes.rows.length, 1);
+
+const savedBackend = presets.auth_route.backend;
+const recChk = engine2.setBackendSrc('(def f () (+ 1 (f))) (route "GET" "/api/deep-rec" (f))');
+assert.equal(recChk.ok, true);
+const recResp = await engine2.request({ method: "GET", path: "/api/deep-rec" });
+assert(recResp.status >= 400, "Deep non-tail recursion in backend.aln must fail closed without Wasm32 stack trap");
+assert(recResp.body.includes("depth limit"), `Expected recursion depth error, got: ${recResp.body}`);
+engine2.setBackendSrc(savedBackend);
+
 const delRes = JSON.parse((await engine2.request({
   method: "POST",
   path: "/api/aql",

@@ -837,6 +837,25 @@
                 (cons t (list "ok" nil))
                 (sse/parse-openai-stream "data: {\"choices\":[{\"delta\":{\"\\u0063ontent\":\"ok\"}}]}\n\ndata: [DONE]\n\n")))
 
+;; Helper building n repeated fragments into sb for O(1)-stack SSE tests.
+(def- sse-rep-sb! ((sb !strbuf) (frag str) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (sse-rep-sb! (strbuf-push-str! sb frag) frag (fx- n 1))))
+
+;; Wasm32 --wasm-no-tail-call O(1)-stack regression: 3,000 events and 3,000 JSON keys per nesting level must not overflow.
+(def test-openai-stream-stack-safety ()
+  (let* ((ev3000 (strbuf-to-str (strbuf-push-str!
+                                  (sse-rep-sb! (strbuf-new 200000) "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n" 3000)
+                                  "data: [DONE]\n\n")))
+         (r-ev (sse/parse-openai-stream ev3000))
+         (ks (strbuf-to-str (sse-rep-sb! (strbuf-new 32000) "\"k\":1," 3000)))
+         (r-top (sse/parse-openai-stream (cat "data: {" ks "\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n")))
+         (r-ch (sse/parse-openai-stream (cat "data: {\"choices\":[{" ks "\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n")))
+         (r-dl (sse/parse-openai-stream (cat "data: {\"choices\":[{\"delta\":{" ks "\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n"))))
+    (assert-true "wasm32 3000-event OpenAI stream ok" (and (car r-ev) (fx= (len (car (cdr r-ev))) 3000)))
+    (assert-equal "wasm32 3000 top-level keys ok" (cons t (list "x" nil)) r-top)
+    (assert-equal "wasm32 3000 choice keys ok" (cons t (list "x" nil)) r-ch)
+    (assert-equal "wasm32 3000 delta keys ok" (cons t (list "x" nil)) r-dl)))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -854,4 +873,5 @@
     (test-a2-streaming-bounded-memory)
     (test-a5-chunk-flush)
     (test-exp11-and-exp14)
+    (test-openai-stream-stack-safety)
     "ALL_TESTS_PASSED"))
