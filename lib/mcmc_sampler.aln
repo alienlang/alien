@@ -223,7 +223,10 @@
     (if (fx= i n) out
       (store! x base (fx+ i 1) n (f64-vec-set out (fx+ base i) (f64-vec-ref x i)))))
 
-  ;; Runs warmup and then fixed-kernel sampling, retaining only post-warmup draws.
+  ;; Packs loop-invariant HMC chain configuration so hot chain/leapfrog loops stay register-compact.
+  (struct HmcCfg (target Target) (n i64) (warm i64) (end i64) (leaps i64) (adapt bool))
+
+  ;; Runs warmup and then fixed-kernel sampling for MH, retaining only post-warmup draws.
   (def- chain! ((advance (fn (Point f64 rng/PropRng) (pair Move rng/PropRng))) (cur Point) (seed rng/PropRng)
                 (n i64) (i i64) (warm i64) (end i64) (eps f64) (adapt bool) (state Adapt)
                 (yes i64) (bad i64) (out !f64-vec)) -> McmcChain
@@ -236,17 +239,109 @@
             (fx+ yes (if (move-accepted mv) 1 0)) (fx+ bad (if (move-divergent mv) 1 0))
             (store! (point-q next) (fx* (fx- i warm) n) 0 n out))))))
 
+  ;; Fused momentum refresh, initial kinetic energy, and opening half-step kick in one pass over 0..n.
+  ;; Returns (values ke0 h_end l_end ok) while populating v in place; preserves exact left-to-right kinetic sum.
+  (def- refresh-kick! ((h i64) (l i64) (g f64-vec) (heps f64) (i i64) (n i64) (ke0 f64)
+                       (v !f64-vec)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set v n ke0)
+      (sm-next h l sh sl
+        (sm-next sh sl th tl
+          (let* ((radius (f64sqrt (f64* -2.0 (m/log (sm-unit sh sl)))))
+                 (angle (f64* 6.283185307179586 (sm-unit th tl)))
+                 (z (f64* radius (m/cos angle)))
+                 (nv (f64+ z (f64* heps (f64-vec-ref g i)))))
+            (if (fin-p nv)
+              (refresh-kick! th tl g heps (fx+ i 1) n (f64+ ke0 (f64* (f64* 0.5 z) z)) (f64-vec-set v i nv))
+              (f64-vec-set (f64-vec-set v 0 nv) n (f64/ 0.0 0.0))))))))
+
+  ;; Zero-TLS-spill inner leapfrog integrator (5 GPR + 1 XMM: 0 spills): runs `left` steps, mutating v in place.
+  ;; Returns (values ok q nlp g ke1) in registers with zero Point/Move/cons allocations.
+  (def- leap-inner! ((target Target) (xq f64-vec) (n i64) (left i64) (eps f64) (v !f64-vec))
+      -> (values bool f64-vec f64 f64-vec f64)
+    (let ((q (drift-loop! xq v eps 0 n (f64-vec-make n 0.0))))
+      (if (not (fin-p (f64-vec-ref q 0))) (values nil xq 0.0 xq 0.0)
+        (let ((ev (funcall target q)))
+          (if (not (and (fin-p (car ev)) (fx= n (f64-vec-len (cdr ev))))) (values nil xq 0.0 xq 0.0)
+            (let* ((nlp (car ev)) (ng (cdr ev))
+                   (keps (if (fx= left 1) (f64* 0.5 eps) eps))
+                   ((v1 !f64-vec) (kick-loop! v ng keps 0 n)))
+              (cond
+                ((not (fin-p (f64-vec-ref v1 0))) (values nil xq 0.0 xq 0.0))
+                ((fx= left 1) (values t q nlp ng (kinetic v1 0 n 0.0)))
+                (t (leap-inner! target q n (fx- left 1) eps v1)))))))))
+
+  ;; Carries HMC chain state across 256-draw thread-local arena chunks (zero GC pauses on 4-core pmap-vec!).
+  (struct HmcChunk (cq f64-vec) (clp f64) (cg f64-vec) (h i64) (l i64)
+                   (i i64) (eps f64) (state Adapt) (yes i64) (bad i64))
+
+  ;; Runs up to `stop` HMC transitions inside one thread-local arena, reusing momentum buffer v.
+  (def- hmc-chunk! ((cfg HmcCfg) (cq f64-vec) (clp f64) (cg f64-vec) (h i64) (l i64)
+                    (i i64) (stop i64) (base-d i64) (eps f64) (state Adapt)
+                    (yes i64) (bad i64) (out !f64-vec)) -> (pair HmcChunk f64-vec)
+    (if (fx>= i stop)
+      (cons (make-HmcChunk cq clp cg h l i eps state yes bad) out)
+      (let* ((n (hmccfg-n cfg)) (warm (hmccfg-warm cfg)) (j (fx+ i 1))
+             ((v0 !f64-vec) (refresh-kick! h l cg (f64* 0.5 eps) 0 n 0.0 (f64-vec-make (fx+ n 1) 0.0)))
+             (ke0 (f64-vec-ref v0 n)))
+        (sm-skip h l (fx* 2 n) h1 l1
+          (sm-next h1 l1 nh nl
+            (if (not (fin-p ke0))
+              (hmc-advance! cfg cq clp cg (p/log-zero) nil t nh nl i j stop base-d eps state yes bad out)
+              (bind (ok q nlp ng ke1) (leap-inner! (hmccfg-target cfg) cq n (hmccfg-leaps cfg) eps v0)
+                (if (not ok)
+                  (hmc-advance! cfg cq clp cg (p/log-zero) nil t nh nl i j stop base-d eps state yes bad out)
+                  (let ((ratio (f64+ (f64- nlp clp) (f64- ke0 ke1))))
+                    (if (not (fin-p ratio))
+                      (hmc-advance! cfg cq clp cg (p/log-zero) nil t nh nl i j stop base-d eps state yes bad out)
+                      (let* ((good (not (f64< ratio 0.0)))
+                             (yes1 (or good (f64< (m/log (sm-unit nh nl)) ratio))))
+                        (hmc-advance! cfg (if yes1 q cq) (if yes1 nlp clp) (if yes1 ng cg)
+                          (if good 0.0 ratio) yes1 nil nh nl i j stop base-d eps state yes bad out))))))))))))
+
+  ;; Records warmup adaptation or post-warmup draw inside the chunk arena, then loops to the next transition.
+  (def- hmc-advance! ((cfg HmcCfg) (nq f64-vec) (nlp f64) (ng f64-vec) (la f64) (acc bool) (div bool)
+                      (nh i64) (nl i64) (i i64) (j i64) (stop i64) (base-d i64)
+                      (eps f64) (state Adapt) (yes i64) (bad i64) (out !f64-vec)) -> (pair HmcChunk f64-vec)
+    (let ((warm (hmccfg-warm cfg)) (n (hmccfg-n cfg)))
+      (if (fx< i warm)
+        (if (hmccfg-adapt cfg)
+          (let ((up (adapt-step state (m/exp la) j (fx= j warm))))
+            (hmc-chunk! cfg nq nlp ng nh nl j stop base-d (cdr up) (car up) yes bad out))
+          (hmc-chunk! cfg nq nlp ng nh nl j stop base-d eps state yes bad out))
+        (hmc-chunk! cfg nq nlp ng nh nl j stop base-d eps state
+          (fx+ yes (if acc 1 0)) (fx+ bad (if div 1 0))
+          (store! nq (fx* (fx- i base-d) n) 0 n out)))))
+
+  ;; Outer arena-chunked HMC chain driver: 256 draws per thread-local arena (zero GC pauses on pmap-vec!).
+  (def- hmc-chain! ((cfg HmcCfg) (st HmcChunk) (out !f64-vec)) -> McmcChain
+    (let ((i (hmcchunk-i st)) (end (hmccfg-end cfg)))
+      (if (fx>= i end)
+        (make-McmcChain out (hmcchunk-yes st) (hmcchunk-bad st) (hmcchunk-eps st))
+        (let* ((stop0 (fx+ i 256)) (stop (if (fx> stop0 end) end stop0))
+               (warm (hmccfg-warm cfg)) (n (hmccfg-n cfg))
+               (base-d (if (fx> i warm) i warm))
+               (nd (if (fx> stop base-d) (fx- stop base-d) 0))
+               (res (with-arena
+                      (hmc-chunk! cfg (hmcchunk-cq st) (hmcchunk-clp st) (hmcchunk-cg st)
+                        (hmcchunk-h st) (hmcchunk-l st) i stop base-d (hmcchunk-eps st) (hmcchunk-state st)
+                        (hmcchunk-yes st) (hmcchunk-bad st) (f64-vec-make (fx* n nd) 0.0))))
+               (st1 (car res)) (draws (cdr res))
+               ((out1 !f64-vec) (if (fx= nd 0) out (store! draws (fx* (fx- base-d warm) n) 0 (fx* n nd) out))))
+          (hmc-chain! cfg st1 out1)))))
+
   ;; Handles validated HMC options and derives a fresh chain-local SplitMix stream.
   (def- run-hmc ((target Target) (x f64-vec) (o HmcOptions) (seed i64) (id i64)) -> (r/Result McmcChain str)
     (let* ((n (f64-vec-len x)) (warm (hmcoptions-warmup o)) (draws (hmcoptions-draws o))
            (eps (hmcoptions-step-size o)) (leaps (hmcoptions-leapfrog-steps o)) (log-eps (m/log eps))
            (initial (make-Adapt (f64+ 2.302585092994046 log-eps) 0.0 (clamp-log log-eps)))
-           (advance (lambda ((q Point) (e f64) (s rng/PropRng)) -> (pair Move rng/PropRng) (hmc-move target q e n leaps s))))
+           (cfg (make-HmcCfg target n warm (fx+ draws warm) leaps (hmcoptions-adapt o)))
+           (st (rng/rng-fold (rng/rng-from-seed seed) id)))
       (match (evaluate target x n)
         ((r/None) (r/Err "mcmc: nonfinite initial density, coordinates, or invalid gradient"))
-        ((r/Some cur) (r/Ok (chain! advance cur (rng/rng-fold (rng/rng-from-seed seed) id)
-                             n 0 warm (fx+ draws warm) eps (hmcoptions-adapt o) initial 0 0
-                             (f64-vec-make (fx* n draws) 0.0)))))))
+        ((r/Some cur)
+         (let ((ch0 (make-HmcChunk (point-q cur) (point-logp cur) (point-grad cur)
+                      (rng/proprng-hi st) (rng/proprng-lo st) 0 eps initial 0 0)))
+           (r/Ok (hmc-chain! cfg ch0 (f64-vec-make (fx* n draws) 0.0))))))))
 
   ;; Runs one HMC chain; the same seed and chain ID reproduce its parallel result.
   (def hmc ((target Target) (x f64-vec) (o HmcOptions) (seed i64) (id i64) (l p/ProbLimits)) -> (r/Result McmcChain str)

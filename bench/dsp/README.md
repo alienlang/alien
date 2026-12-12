@@ -26,41 +26,41 @@ Tools come from `$ALIEN_CC` (else `cc`, `gcc`, `clang`), `$ALIEN_SANITIZER_CC` (
 
 ## Results
 
-Measured on an AMD EPYC-Genoa host (`rounds = 5`, `reps = 3`, 1-core arms pinned to CPU 24, 8-core arms pinned to CPUs 24-31, load average `26.85 -> 26.39`, [`results.json`](results.json)). Tools: GCC 15.2.1, rustc 1.100.1, Go 1.27.3, Node 24.19.0, Python 3.14 with NumPy 2.5.5 and SciPy 1.18.1. Ratios are each language's median time over Alien's (above 1.00x means Alien is faster).
+Measured on an AMD EPYC-Genoa host (`rounds = 5`, `reps = 3`, 1-core arms pinned to CPU 48, 8-core arms pinned to CPUs 48-55, load average `9.81 -> 12.35`, [`results.json`](results.json)). Tools: GCC 15.2.1, rustc 1.100.1, Go 1.27.3, Node 24.19.0, Python 3.14 with NumPy 2.5.5 and SciPy 1.18.1. Ratios are each language's median time over Alien's (above 1.00x means Alien is faster).
 
 - **`iir` (median ms, Alien #1):**
-  - **Alien:** 8.89
-  - **C:** 17.95 (2.02x)
-  - **Rust:** 17.99 (2.02x)
-  - **Go:** 20.67 (2.32x)
-  - **Node:** 20.08 (2.26x)
-  - **Python:** 11.23 (1.26x)
+  - **Alien:** 8.80
+  - **C:** 17.90 (2.03x)
+  - **Rust:** 18.05 (2.05x)
+  - **Go:** 20.60 (2.34x)
+  - **Node:** 20.14 (2.29x)
+  - **Python:** 11.15 (1.27x)
 - **`fir` (median ms, Alien #1):**
-  - **Alien:** 17.68
-  - **C:** 26.30 (1.49x)
-  - **Rust:** 73.64 (4.16x)
-  - **Go:** 78.04 (4.41x)
-  - **Node:** 151.32 (8.56x)
-  - **Python:** 22.42 (1.27x)
-- **`fftconv` (median ms, Alien #1):**
-  - **Alien:** 27.97
-  - **C:** 52.31 (1.87x)
-  - **Rust:** 60.50 (2.16x)
-  - **Go:** 69.86 (2.50x)
-  - **Node:** 92.84 (3.32x)
-  - **Python:** 29.83 (1.07x)
+  - **Alien:** 17.69
+  - **C:** 77.33 (4.37x)
+  - **Rust:** 73.41 (4.15x)
+  - **Go:** 77.97 (4.41x)
+  - **Node:** 151.50 (8.56x)
+  - **Python:** 25.00 (1.41x)
+- **`fftconv` (median ms, Active WIP vs SciPy PocketFFT):**
+  - **Alien:** 28.73
+  - **C:** 56.63 (1.97x)
+  - **Rust:** 57.98 (2.02x)
+  - **Go:** 68.89 (2.40x)
+  - **Node:** 90.61 (3.15x)
+  - **Python:** 27.59 (0.96x)
 - **`resmel` (median ms, Alien #1):**
-  - **Alien:** 58.29
-  - **C:** 61.66 (1.06x)
-  - **Rust:** 87.87 (1.51x)
-  - **Go:** 101.48 (1.74x)
-  - **Node:** 197.41 (3.39x)
-  - **Python:** 161.17 (2.76x)
-- **`resmel8` (median ms, Alien #2 behind C):**
-  - **Alien:** 26.70
-  - **C:** 18.87 (0.71x)
-  - **Rust:** 29.98 (1.12x)
-  - **Go:** 39.46 (1.48x)
+  - **Alien:** 58.98
+  - **C:** 97.99 (1.66x)
+  - **Rust:** 87.42 (1.48x)
+  - **Go:** 101.32 (1.72x)
+  - **Node:** 198.13 (3.36x)
+  - **Python:** 157.32 (2.67x)
+- **`resmel8` (median ms, Active WIP vs C):**
+  - **Alien:** 21.40
+  - **C:** 19.66 (0.92x)
+  - **Rust:** 21.46 (1.00x)
+  - **Go:** 29.31 (1.37x)
   - **Node:** n/a
   - **Python:** n/a
 
@@ -68,7 +68,7 @@ Parity: the `iir` and `fir` outputs of Alien, C, Rust, Go and Node are bit-ident
 
 ## Open Compiler Optimization Opportunities
 
-Alien leads all four single-core workloads (`iir`, `fir`, `fftconv`, `resmel`) and beats Rust and Go on `resmel8`, while trailing C pthreads on `resmel8` (`26.70 ms` vs `18.87 ms`):
+Alien leads `iir`, `fir`, and `resmel` and beats all compiled rivals on `fftconv` and Rust/Go on `resmel8`, while trailing SciPy PocketFFT slightly on `fftconv` (`28.73 ms` vs `27.59 ms`) and C pthreads on `resmel8` (`21.40 ms` vs `19.66 ms`, both Active WIP):
 
 - **8-core `pmap-vec` return-value cloning and GC pressure (`resmel8`)**: each parallel worker allocates and clones its resampled/mel output slice back into the main heap, adding stop-the-world GC pause overhead on 8-core runs that C pthreads avoid by writing disjoint spans of a shared output buffer.
 - **Scalar `f64` dot-product reductions and 4x4 transpose (`resmel`, `resmel8`, `fftconv`)**: `poly-dot4x4-64` (64-tap polyphase dot product) and `trans-tile4-row` (4x4 tile transpose) currently compile to scalar loops in `-O2`; horizontal AVX2 `f64` reduction vectorization and 4x4 SLP transpose would further reduce both 1-core and 8-core `resmel` and `fftconv` times.
