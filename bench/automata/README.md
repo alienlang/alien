@@ -23,4 +23,8 @@ Choose an allowed, idle logical CPU, preferably with an idle SMT sibling. The ru
 
 All five arms consume identical fixture files. Input I/O and index builds for `fm`, `ac` and `fst` are outside the timed regions, as are the output digests for `sa` and `ac`. This is an application-level comparison, not a line-for-line port: for example, the reference FM arms use 32-row occurrence masks, and Python's fuzzy search uses a positional three-chunk filter followed by exact distance checks. Alien uses its general-purpose library APIs, which also accept arbitrary bytes and variable-length keys and patterns.
 
-A sample is accepted only if its checksum matches the independent fixed-workload checksum. The C reference also runs every workload with AddressSanitizer, UndefinedBehaviorSanitizer and LeakSanitizer; those runs are excluded from timing. For exact per-result oracles and malformed-input tests, run `./tests/run_pkg_test.aln automata`.
+A sample is accepted only if its checksum matches the independent fixed-workload checksum. The C reference also runs every workload with AddressSanitizer, UndefinedBehaviorSanitizer and LeakSanitizer; those runs are excluded from timing. Pass `--out-json bench/automata/results.json` (or set `ALIEN_OUT_JSON`) to write structured medians, raw per-round nanosecond samples, sanitized tool versions, and load averages. For exact per-result oracles and malformed-input tests, run `./tests/run_pkg_test.aln automata`.
+
+## Methodology Notes
+
+- **`fst` comparator note:** Alien runs its compiled minimal FST with parametric Levenshtein automaton intersection, whereas `baseline.c` walks the flat key array with weaker prefix pruning (roughly matching Python's positional chunk filter). The 6x speedup on `fst` reflects both the FST data structure and the simpler C comparator rather than a tuned C FST implementation.

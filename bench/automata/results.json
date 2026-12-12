@@ -3,155 +3,255 @@
   "cpu": 48,
   "rounds": 3,
   "suite": "automata",
-  "tools": {
+  "tool_versions": {
     "alien": "-O2 --strict-types",
-    "c": "gcc 15.2.1 -O3 -march=native",
-    "go": "go1.27.3",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
     "node": "v24.19.0",
     "python": "Python 3.14.10"
   },
-  "uptime_after": "23:35:56 up 2 days, 12:29,  0 users,  load average: 34.60, 28.10, 23.68",
-  "uptime_before": "23:35:00 up 2 days, 12:28,  0 users,  load average: 39.16, 27.50, 23.23",
+  "uptime_after": "00:53:38 up 2 days, 13:46,  0 users,  load average: 10.85, 13.81, 15.13",
+  "uptime_before": "00:52:45 up 2 days, 13:45,  0 users,  load average: 14.55, 14.87, 15.53",
   "workloads": {
     "ac": {
       "arms": {
         "alien": {
-          "max_ns": 11879842,
-          "median_ms": 11.695,
-          "median_ns": 11695264,
-          "min_ns": 11378497
+          "max_ns": 11204098,
+          "median_ms": 11.064046,
+          "median_ns": 11064046,
+          "min_ns": 10956344,
+          "samples_ns": [
+            10956344,
+            11064046,
+            11204098
+          ]
         },
         "c": {
-          "max_ns": 15893400,
-          "median_ms": 15.85,
-          "median_ns": 15849613,
-          "min_ns": 15822452
+          "max_ns": 15697216,
+          "median_ms": 15.632577,
+          "median_ns": 15632577,
+          "min_ns": 15610004,
+          "samples_ns": [
+            15610004,
+            15632577,
+            15697216
+          ]
         },
         "go": {
-          "max_ns": 20074411,
-          "median_ms": 19.115,
-          "median_ns": 19115344,
-          "min_ns": 19068613
+          "max_ns": 19423179,
+          "median_ms": 18.84693,
+          "median_ns": 18846930,
+          "min_ns": 18676222,
+          "samples_ns": [
+            18676222,
+            18846930,
+            19423179
+          ]
         },
         "node": {
-          "max_ns": 27869336,
-          "median_ms": 27.791,
-          "median_ns": 27790908,
-          "min_ns": 24502402
+          "max_ns": 27366243,
+          "median_ms": 25.541443,
+          "median_ns": 25541443,
+          "min_ns": 24921430,
+          "samples_ns": [
+            24921430,
+            25541443,
+            27366243
+          ]
         },
         "python": {
-          "max_ns": 244600236,
-          "median_ms": 236.398,
-          "median_ns": 236398205,
-          "min_ns": 212267012
+          "max_ns": 224145630,
+          "median_ms": 209.631236,
+          "median_ns": 209631236,
+          "min_ns": 209483644,
+          "samples_ns": [
+            209483644,
+            209631236,
+            224145630
+          ]
         }
       },
-      "checksum": 1282945994
+      "checksum": "1282945994"
     },
     "fm": {
       "arms": {
         "alien": {
-          "max_ns": 12900460,
-          "median_ms": 5.412,
-          "median_ns": 5411945,
-          "min_ns": 4971621
+          "max_ns": 7659668,
+          "median_ms": 7.570674,
+          "median_ns": 7570674,
+          "min_ns": 6583918,
+          "samples_ns": [
+            6583918,
+            7570674,
+            7659668
+          ]
         },
         "c": {
-          "max_ns": 14202402,
-          "median_ms": 7.844,
-          "median_ns": 7844009,
-          "min_ns": 6621096
+          "max_ns": 7489713,
+          "median_ms": 6.516646,
+          "median_ns": 6516646,
+          "min_ns": 5567356,
+          "samples_ns": [
+            5567356,
+            6516646,
+            7489713
+          ]
         },
         "go": {
-          "max_ns": 12590412,
-          "median_ms": 9.155,
-          "median_ns": 9154655,
-          "min_ns": 7601375
+          "max_ns": 14114270,
+          "median_ms": 11.567716,
+          "median_ns": 11567716,
+          "min_ns": 10025082,
+          "samples_ns": [
+            10025082,
+            11567716,
+            14114270
+          ]
         },
         "node": {
-          "max_ns": 19098339,
-          "median_ms": 18.376,
-          "median_ns": 18375660,
-          "min_ns": 16483970
+          "max_ns": 20350165,
+          "median_ms": 20.068831,
+          "median_ns": 20068831,
+          "min_ns": 18687220,
+          "samples_ns": [
+            18687220,
+            20068831,
+            20350165
+          ]
         },
         "python": {
-          "max_ns": 219220370,
-          "median_ms": 206.239,
-          "median_ns": 206239000,
-          "min_ns": 203292960
+          "max_ns": 210398702,
+          "median_ms": 204.877104,
+          "median_ns": 204877104,
+          "min_ns": 204581860,
+          "samples_ns": [
+            204581860,
+            204877104,
+            210398702
+          ]
         }
       },
-      "checksum": 1153655766
+      "checksum": "1153655766"
     },
     "fst": {
       "arms": {
         "alien": {
-          "max_ns": 242624128,
-          "median_ms": 198.326,
-          "median_ns": 198325835,
-          "min_ns": 198178683
+          "max_ns": 196765256,
+          "median_ms": 196.72208,
+          "median_ns": 196722080,
+          "min_ns": 195969638,
+          "samples_ns": [
+            195969638,
+            196722080,
+            196765256
+          ]
         },
         "c": {
-          "max_ns": 1237403839,
-          "median_ms": 1231.436,
-          "median_ns": 1231435606,
-          "min_ns": 1230368627
+          "max_ns": 1238105497,
+          "median_ms": 1226.494718,
+          "median_ns": 1226494718,
+          "min_ns": 1222797118,
+          "samples_ns": [
+            1222797118,
+            1226494718,
+            1238105497
+          ]
         },
         "go": {
-          "max_ns": 1379782036,
-          "median_ms": 1371.829,
-          "median_ns": 1371828731,
-          "min_ns": 1366535314
+          "max_ns": 1381858288,
+          "median_ms": 1377.731552,
+          "median_ns": 1377731552,
+          "min_ns": 1373987962,
+          "samples_ns": [
+            1373987962,
+            1377731552,
+            1381858288
+          ]
         },
         "node": {
-          "max_ns": 2458304228,
-          "median_ms": 2012.835,
-          "median_ns": 2012835346,
-          "min_ns": 2010606127
+          "max_ns": 2442209166,
+          "median_ms": 2435.918261,
+          "median_ns": 2435918261,
+          "min_ns": 2430061629,
+          "samples_ns": [
+            2430061629,
+            2435918261,
+            2442209166
+          ]
         },
         "python": {
-          "max_ns": 1226338254,
-          "median_ms": 1225.963,
-          "median_ns": 1225963008,
-          "min_ns": 1222014578
+          "max_ns": 1227919955,
+          "median_ms": 1224.477819,
+          "median_ns": 1224477819,
+          "min_ns": 1221784152,
+          "samples_ns": [
+            1221784152,
+            1224477819,
+            1227919955
+          ]
         }
       },
-      "checksum": 1241733528
+      "checksum": "1241733528"
     },
     "sa": {
       "arms": {
         "alien": {
-          "max_ns": 125852495,
-          "median_ms": 120.245,
-          "median_ns": 120244906,
-          "min_ns": 114448001
+          "max_ns": 111736733,
+          "median_ms": 110.03477,
+          "median_ns": 110034770,
+          "min_ns": 109081473,
+          "samples_ns": [
+            109081473,
+            110034770,
+            111736733
+          ]
         },
         "c": {
-          "max_ns": 126748265,
-          "median_ms": 121.097,
-          "median_ns": 121097391,
-          "min_ns": 97183044
+          "max_ns": 97112053,
+          "median_ms": 89.218204,
+          "median_ns": 89218204,
+          "min_ns": 86525506,
+          "samples_ns": [
+            86525506,
+            89218204,
+            97112053
+          ]
         },
         "go": {
-          "max_ns": 219309134,
-          "median_ms": 184.926,
-          "median_ns": 184925983,
-          "min_ns": 151614665
+          "max_ns": 134460453,
+          "median_ms": 134.339912,
+          "median_ns": 134339912,
+          "min_ns": 132980574,
+          "samples_ns": [
+            132980574,
+            134339912,
+            134460453
+          ]
         },
         "node": {
-          "max_ns": 361123683,
-          "median_ms": 360.514,
-          "median_ns": 360514014,
-          "min_ns": 342040878
+          "max_ns": 252983709,
+          "median_ms": 246.974399,
+          "median_ns": 246974399,
+          "min_ns": 235807356,
+          "samples_ns": [
+            235807356,
+            246974399,
+            252983709
+          ]
         },
         "python": {
-          "max_ns": 5226979269,
-          "median_ms": 4811.148,
-          "median_ns": 4811147808,
-          "min_ns": 4764690993
+          "max_ns": 4380984330,
+          "median_ms": 4179.36964,
+          "median_ns": 4179369640,
+          "min_ns": 4073980278,
+          "samples_ns": [
+            4073980278,
+            4179369640,
+            4380984330
+          ]
         }
       },
-      "checksum": 1741430071
+      "checksum": "1741430071"
     }
   }
 }

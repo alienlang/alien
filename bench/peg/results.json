@@ -4,42 +4,72 @@
   "reps": 3,
   "rounds": 3,
   "suite": "peg",
-  "tools": {
+  "tool_versions": {
     "alien": "-O2 --strict-types",
-    "c": "gcc 15.2.1 -O3",
-    "go": "go1.27.3",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
     "node": "v24.19.0",
     "python": "Python 3.14.10",
-    "rust": "rustc 1.100.1 -O"
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)"
   },
-  "uptime_after": "23:37:47 up 2 days, 12:30,  0 users,  load average: 28.20, 27.10, 23.77",
-  "uptime_before": "23:36:57 up 2 days, 12:30,  0 users,  load average: 24.74, 26.35, 23.35",
+  "uptime_after": "00:57:01 up 2 days, 13:50,  0 users,  load average: 11.46, 12.79, 14.46",
+  "uptime_before": "00:56:06 up 2 days, 13:49,  0 users,  load average: 11.75, 13.04, 14.64",
   "workloads": {
     "arith_500k": {
       "arms": {
         "alien": {
-          "median_ms": 57.1,
-          "mib_s": 8.6
+          "median_ms": 58.862521,
+          "mib_s": 8.296303372428333,
+          "samples_ms": [
+            66.583971,
+            56.707253,
+            58.862521
+          ]
         },
         "c": {
-          "median_ms": 20.0,
-          "mib_s": 24.4
+          "median_ms": 19.336968,
+          "mib_s": 25.254286581119317,
+          "samples_ms": [
+            19.143207,
+            19.336968,
+            20.110184
+          ]
         },
         "go": {
-          "median_ms": 80.5,
-          "mib_s": 6.1
+          "median_ms": 59.21447,
+          "mib_s": 8.246993200849955,
+          "samples_ms": [
+            61.90935,
+            57.974001,
+            59.21447
+          ]
         },
         "node": {
-          "median_ms": 123.5,
-          "mib_s": 4.0
+          "median_ms": 104.425725,
+          "mib_s": 4.676446646474646,
+          "samples_ms": [
+            114.131597,
+            104.425725,
+            98.995034
+          ]
         },
         "python": {
-          "median_ms": 2096.2,
-          "mib_s": 0.2
+          "median_ms": 1967.624054,
+          "mib_s": 0.2481883317543208,
+          "samples_ms": [
+            1987.771524,
+            1967.624054,
+            1925.645428
+          ]
         },
         "rust": {
-          "median_ms": 42.1,
-          "mib_s": 11.6
+          "median_ms": 36.147832,
+          "mib_s": 13.50956072502311,
+          "samples_ms": [
+            36.530048,
+            36.147832,
+            36.146941
+          ]
         }
       },
       "bytes": 512063,
@@ -49,28 +79,58 @@
     "json_2m": {
       "arms": {
         "alien": {
-          "median_ms": 100.8,
-          "mib_s": 19.8
+          "median_ms": 94.1388,
+          "mib_s": 21.246147012313656,
+          "samples_ms": [
+            94.1388,
+            94.751913,
+            93.648102
+          ]
         },
         "c": {
-          "median_ms": 28.2,
-          "mib_s": 71.0
+          "median_ms": 29.233357,
+          "mib_s": 68.41796459991895,
+          "samples_ms": [
+            29.233357,
+            27.877245,
+            31.371478
+          ]
         },
         "go": {
-          "median_ms": 111.3,
-          "mib_s": 18.0
+          "median_ms": 120.166478,
+          "mib_s": 16.644298956342826,
+          "samples_ms": [
+            105.934408,
+            120.166478,
+            121.33663
+          ]
         },
         "node": {
-          "median_ms": 217.1,
-          "mib_s": 9.2
+          "median_ms": 207.226464,
+          "mib_s": 9.65169576199878,
+          "samples_ms": [
+            206.67384,
+            213.519012,
+            207.226464
+          ]
         },
         "python": {
-          "median_ms": 2970.7,
-          "mib_s": 0.7
+          "median_ms": 2863.837438,
+          "mib_s": 0.6983939653221312,
+          "samples_ms": [
+            2865.705131,
+            2863.837438,
+            2855.105856
+          ]
         },
         "rust": {
-          "median_ms": 70.1,
-          "mib_s": 28.5
+          "median_ms": 72.056615,
+          "mib_s": 27.757157123780978,
+          "samples_ms": [
+            70.279639,
+            72.056615,
+            73.009761
+          ]
         }
       },
       "bytes": 2097243,
