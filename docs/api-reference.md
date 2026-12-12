@@ -2843,7 +2843,7 @@ Pure WHATWG Server-Sent Events (SSE) parser and OpenAI Chat Completions streamin
   - **Signature:** `(accumulate-openai-event state data-str)`
   - **Cap:** `pure`
   - **Description:** Pure incremental state fold over one OpenAI SSE `data:` payload, returning `(cons t (list next-state delta-str))` or `(cons nil err-msg)`. Handles `[DONE]`, in-stream `{"error": ...}`, malformed JSON, immediate content deltas, and sparse/split `tool_calls`.
-- **[`parse-openai-stream`](../lib/sse.aln#L1456):**
+- **[`parse-openai-stream`](../lib/sse.aln#L1473):**
   - **Signature:** `(parse-openai-stream raw-sse)`
   - **Cap:** `pure`
   - **Description:** Full-stream helper over `parse-events` + `accumulate-openai-event`, returning `(cons t (list content tool-calls))` or `(cons nil err-msg)`, rejecting premature streams missing `[DONE]`.
