@@ -3963,7 +3963,7 @@ function xaAirRtSTryUnroll2x(iSym: unknown, k: unknown, bForm: unknown, bExp: un
       const bot2 = tail(ub);
       const k2 = al_wrap((k * 2n));
       const inv1 = stringToSymbol(("xa-s-inv-" + al_str(depth) + "-0"));
-      const wrapE = (((k & al_wrap((k - 1n))) === 0n) ? [sym("+"), bExp, k] : [sym("+"), iSym, k]);
+      const wrapE = [sym("+"), iSym, k];
       const r1Body = tail(tail(head(r1)));
       const tail1 = (
         al_truthy(head(sb))
@@ -4034,8 +4034,7 @@ function xaAirRtSTryZeroSlowAdd(x: unknown, env: unknown, env2: unknown, fs: unk
             return [u2, xaAirRtSJoin(fs, nth(1n, r2)), null, brk];
           } else {
             const invSym = stringToSymbol(("xa-s-inv-" + al_str(depth) + "-0"));
-            const pow2P = al_bool(((k & al_wrap((k - 1n))) === 0n));
-            const wrapE = (al_truthy(pow2P) ? [sym("+"), bExp, k] : [sym("+"), iSym, k]);
+            const wrapE = [sym("+"), iSym, k];
             const exitChk = [
               sym("if"),
               [sym(">"), iSym, invSym],

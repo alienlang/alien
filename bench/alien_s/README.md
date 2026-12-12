@@ -31,7 +31,7 @@ Measured with `15` interleaved rounds pinned to one CPU (`taskset -c 0`), `5/5` 
 - **Alien-S `x86-64-none -O2 --verify-ir` (`--leaf-align 16`):**
   - **Total `.text`:** **1,295 B** (`1,264 B` leaves sum, `0` undefined symbols; smaller than Rust `no_std -O3` while 2x-unrolling the 8-byte word scans and unrolling `crc32c_sw` over GF(2))
   - **Per leaf:** `cmp_bytes` 309 B, `eq_bytes` 274 B, `find_byte` 270 B, `scan_dec_exp` 172 B, `crc32c_sw` 239 B
-  - **Note on `-O1` / 1x size vs `-O2` speed:** At `-O2`, 2x stride-16 unrolling and GF(2) CRC-32C expansion trade ~300 B of `.text` for up to 2.35x faster execution against Clang/GCC/Rust `-O3`.
+  - **Code size vs speed note:** Checked 2x stride-16 scan unrolling and GF(2) CRC-32C expansion trade ~300 B of `.text` relative to Clang's 1x unchecked loops for up to 2.35x faster execution while staying 60 B smaller than Rust `no_std -O3` with zero undefined symbols.
 - **Alien-S `aarch64-none -O2 --verify-ir` (`--leaf-align 16`):**
   - **Total `.text`:** **1,340 B** (`1,304 B` leaves sum, `0` undefined symbols)
   - **Per leaf:** `cmp_bytes` 328 B, `eq_bytes` 324 B, `find_byte` 228 B, `scan_dec_exp` 220 B, `crc32c_sw` 204 B
