@@ -1397,7 +1397,7 @@ def xa_gtyp_apcv_bi_slow(hn, args_orig, arg_vals, env, state, dyn, argc):
                     state
                 )
             else:
-                return cons(xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc)), dyn1)
+                return cons(xa_gtyp_bi_ret_type(hn, argc), dyn1)
 
 # Builds `(arm-progn . refined-arm-env)` work items for every `case` clause using `xa-gtyp-case-arm-env`.
 def xa_gtyp_push_case_items(scrut, cls, env, state, dyn, acc):

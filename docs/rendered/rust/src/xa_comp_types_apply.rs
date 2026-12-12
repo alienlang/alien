@@ -122,7 +122,7 @@ pub fn xa_gtyp_eval_ho_bi_core(hn: Val, argc: Val, args_orig: Val, arg_vals: Val
         )
     } else if ((hn == "apply") &&
         (argc == 2) &&
-        (!(xa_gtyp_apply_vec_elem(args_orig, arg_vals, env, state, head(dyn_))).is_none())) {
+        (!((xa_gtyp_apply_vec_elem(args_orig, arg_vals, env, state, head(dyn_))).is_none()))) {
         cons(
             vec!["g", "vec", vec![head(xa_gtyp_apply_vec_elem(args_orig, arg_vals, env, state, head(dyn_)))]],
             dyn_
@@ -935,7 +935,7 @@ pub fn xa_gtyp_apply_call_val(hn: Val, args_orig: Val, arg_vals0: Val, env: Val,
             let ghit = xa_gtyp_raw_signature(hn, state);
             let is_sp = xa_gtyp_std_poly_p(hn);
             let ustd = if al_truthy(&(is_sp)) {
-                ((!state[13].is_none()) && (!(xa_sb_get_val(concat(" ?user_std:", hn), st0)).is_none()))
+                ((!state[13].is_none()) && (!((xa_sb_get_val(concat(" ?user_std:", hn), st0)).is_none())))
             } else {
                 None
             };
@@ -1487,7 +1487,7 @@ fn xa_gtyp_apcv_bi_slow(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state:
                     state
                 )
             } else {
-                cons(xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc)), dyn1)
+                cons(xa_gtyp_bi_ret_type(hn, argc), dyn1)
             }
         }
     }
@@ -1958,7 +1958,7 @@ pub fn xa_gtyp_mfld_spec(args: Val) -> Val {
 /// instead of `any`. A matched union holding a newtype over the ADT is refused (`xa-mty-chk-nom-member`): the variant
 /// test passes the newtype's erased values too.
 pub fn xa_gtyp_eval_mfld(rhs: Val, spec: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Val {
-    let vs = if (pairp(rhs) && pairp(tail(rhs)) && symbolp(nth(1, rhs)) && (!(nth(1, rhs)).is_none())) {
+    let vs = if (pairp(rhs) && pairp(tail(rhs)) && symbolp(nth(1, rhs)) && (!((nth(1, rhs)).is_none()))) {
         nth(1, rhs)
     } else {
         None
@@ -1971,7 +1971,7 @@ pub fn xa_gtyp_eval_mfld(rhs: Val, spec: Val, env: Val, kstk: Val, state: Val, d
         (stringp(vt) && (vt == concat("struct:", tname))) ||
         (pairp(vt) && ((head(vt) == "g") && (nth(1, vt) == tname)))
     );
-    let shad = (!(xa_avl_get(acc, head(env))).is_none());
+    let shad = (!((xa_avl_get(acc, head(env))).is_none()));
     let strict_p = state[10];
     let _nt = if (al_truthy(&(adt_p)) || vt.is_none()) {
         true

@@ -1760,7 +1760,7 @@ func xaGtypApcvBiSlow(hn any, args_orig any, arg_vals any, env any, state any, d
 			} else if alTruthy(xaStrIn(hn, "assoc", "member")) {
 				return xaGtypUpdKeepNeg(hn, arg_vals, alCons(xaGtypNormBase(xaTypBuiltinRet(hn, argc)), dyn1), state)
 			} else {
-				return alCons(xaGtypNormBase(xaTypBuiltinRet(hn, argc)), dyn1)
+				return alCons(xaGtypBiRetType(hn, argc), dyn1)
 			}
 		}
 	}

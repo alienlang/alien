@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 152 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 153 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2570,19 +2570,37 @@ def xa_be_wasm_gd_adt_cmp_br_p(blk, op, lhs, imm, ok, err, uc):
             else None
         )
 
-# Verify a 0-param non-handler 3-inst BigInt compare block (`call.rt rnm a0 a1; l.val.bits; l.ne 7; br ok err`).
+# Return dst name when `ins` is a single-use `(= (d val) (h.const (i k)))`, else nil.
 # local
-def xa_be_wasm_gd_adt_rt_br_p(blk, rnm, a0, a1, ok, err, uc):
+def xa_be_wasm_gd_hconst_i(ins, k, uc):
+    hd = xa_be_wasm_gd_dst(ins)
+    ha = xa_air_inst_args(ins)
+    if (al_truthy(hd) and
+        al_equal(uc.get(hd), 1) and
+        al_equal(str(xa_air_inst_op(ins)), "h.const") and
+        al_num_eq(xa_list_len(ha), 1) and
+        al_eq(xa_air_v_op_tag(head(ha)), sym("imm-i")) and
+        al_equal(xa_air_v_op_arg1(head(ha)), k)):
+        return hd
+    else:
+        return None
+
+# Verify a 0-param non-handler BigInt compare block (`[h.const k-imm]; call.rt rnm a0 a1; l.val.bits; l.ne 7; br ok err`).
+# local
+def xa_be_wasm_gd_adt_rt_br_p(blk, rnm, a0, a1, k_imm, ok, err, uc):
+    is_ = (None if (blk is None) else xa_air_blk_insts(blk))
+    ni = (0 if (is_ is None) else xa_air_v_ninsts(is_))
+    off = (1 if (a1 is None) else 0)
     if ((blk is None) or
         pairp(xa_air_blk_params(blk)) or
         al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")) or
-        (not al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(blk)), 3))):
+        (not al_num_eq(ni, al_wrap((3 + off))))):
         return None
     else:
-        is_ = xa_air_blk_insts(blk)
-        i0 = xa_air_v_inst_at(is_, 0)
-        i1 = xa_air_v_inst_at(is_, 1)
-        i2 = xa_air_v_inst_at(is_, 2)
+        kv = (a1 if al_num_eq(off, 0) else xa_be_wasm_gd_hconst_i(xa_air_v_inst_at(is_, 0), k_imm, uc))
+        i0 = xa_air_v_inst_at(is_, off)
+        i1 = xa_air_v_inst_at(is_, al_wrap((off + 1)))
+        i2 = xa_air_v_inst_at(is_, al_wrap((off + 2)))
         r = xa_be_wasm_gd_dst(i0)
         w = xa_be_wasm_gd_dst(i1)
         c = xa_be_wasm_gd_dst(i2)
@@ -2599,58 +2617,60 @@ def xa_be_wasm_gd_adt_rt_br_p(blk, rnm, a0, a1, ok, err, uc):
             (
                 (
                     (
-                        al_equal(uc.get(r), 1) and
                         (
-                            al_equal(uc.get(w), 1) and
+                            al_equal(uc.get(r), 1) and
                             (
-                                al_equal(uc.get(c), 1) and
+                                al_equal(uc.get(w), 1) and
                                 (
-                                    al_equal(str(xa_air_inst_op(i0)), "call.rt") and
+                                    al_equal(uc.get(c), 1) and
                                     (
-                                        al_bool(al_num_eq(xa_list_len(g0), 3)) and
+                                        al_equal(str(xa_air_inst_op(i0)), "call.rt") and
                                         (
-                                            al_eq(xa_air_v_op_tag(nth(0, g0)), sym("imm-sym")) and
+                                            al_bool(al_num_eq(xa_list_len(g0), 3)) and
                                             (
-                                                al_equal(str(xa_air_v_op_arg1(nth(0, g0))), rnm) and
+                                                al_eq(xa_air_v_op_tag(nth(0, g0)), sym("imm-sym")) and
                                                 (
-                                                    al_eq(xa_air_v_op_tag(nth(1, g0)), sym("var")) and
+                                                    al_equal(str(xa_air_v_op_arg1(nth(0, g0))), rnm) and
                                                     (
-                                                        al_equal(xa_air_v_op_arg1(nth(1, g0)), a0) and
+                                                        al_eq(xa_air_v_op_tag(nth(1, g0)), sym("var")) and
                                                         (
-                                                            al_eq(xa_air_v_op_tag(nth(2, g0)), sym("var")) and
+                                                            al_equal(xa_air_v_op_arg1(nth(1, g0)), a0) and
                                                             (
-                                                                al_equal(xa_air_v_op_arg1(nth(2, g0)), a1) and
+                                                                al_eq(xa_air_v_op_tag(nth(2, g0)), sym("var")) and
                                                                 (
-                                                                    al_equal(str(xa_air_inst_op(i1)), "l.val.bits") and
+                                                                    al_equal(xa_air_v_op_arg1(nth(2, g0)), kv) and
                                                                     (
-                                                                        al_bool(al_num_eq(xa_list_len(g1), 1)) and
+                                                                        al_equal(str(xa_air_inst_op(i1)), "l.val.bits") and
                                                                         (
-                                                                            al_eq(xa_air_v_op_tag(head(g1)), sym("var")) and
+                                                                            al_bool(al_num_eq(xa_list_len(g1), 1)) and
                                                                             (
-                                                                                al_equal(xa_air_v_op_arg1(head(g1)), r) and
+                                                                                al_eq(xa_air_v_op_tag(head(g1)), sym("var")) and
                                                                                 (
-                                                                                    al_equal(str(xa_air_inst_op(i2)), "l.ne") and
+                                                                                    al_equal(xa_air_v_op_arg1(head(g1)), r) and
                                                                                     (
-                                                                                        al_bool(al_num_eq(xa_list_len(g2), 2)) and
+                                                                                        al_equal(str(xa_air_inst_op(i2)), "l.ne") and
                                                                                         (
-                                                                                            al_eq(xa_air_v_op_tag(nth(0, g2)), sym("var")) and
+                                                                                            al_bool(al_num_eq(xa_list_len(g2), 2)) and
                                                                                             (
-                                                                                                al_equal(xa_air_v_op_arg1(nth(0, g2)), w) and
+                                                                                                al_eq(xa_air_v_op_tag(nth(0, g2)), sym("var")) and
                                                                                                 (
-                                                                                                    al_eq(xa_air_v_op_tag(nth(1, g2)), sym("imm-i")) and
+                                                                                                    al_equal(xa_air_v_op_arg1(nth(0, g2)), w) and
                                                                                                     (
-                                                                                                        al_equal(xa_air_v_op_arg1(nth(1, g2)), 7) and
+                                                                                                        al_eq(xa_air_v_op_tag(nth(1, g2)), sym("imm-i")) and
                                                                                                         (
-                                                                                                            al_bool(al_num_eq(xa_list_len(ta), 3)) and
+                                                                                                            al_equal(xa_air_v_op_arg1(nth(1, g2)), 7) and
                                                                                                             (
-                                                                                                                al_eq(xa_air_v_op_tag(nth(0, ta)), sym("var")) and
+                                                                                                                al_bool(al_num_eq(xa_list_len(ta), 3)) and
                                                                                                                 (
-                                                                                                                    al_equal(xa_air_v_op_arg1(nth(0, ta)), c) and
+                                                                                                                    al_eq(xa_air_v_op_tag(nth(0, ta)), sym("var")) and
                                                                                                                     (
-                                                                                                                        al_equal(nth(1, nth(1, ta)), ok) and
+                                                                                                                        al_equal(xa_air_v_op_arg1(nth(0, ta)), c) and
                                                                                                                         (
-                                                                                                                            al_bool((nth(2, nth(1, ta)) is None)) and
-                                                                                                                            (al_equal(nth(1, nth(2, ta)), err) and al_bool((nth(2, nth(2, ta)) is None)))
+                                                                                                                            al_equal(nth(1, nth(1, ta)), ok) and
+                                                                                                                            (
+                                                                                                                                al_bool((nth(2, nth(1, ta)) is None)) and
+                                                                                                                                (al_equal(nth(1, nth(2, ta)), err) and al_bool((nth(2, nth(2, ta)) is None)))
+                                                                                                                            )
                                                                                                                         )
                                                                                                                     )
                                                                                                                 )
@@ -2676,36 +2696,39 @@ def xa_be_wasm_gd_adt_rt_br_p(blk, rnm, a0, a1, ok, err, uc):
                                 )
                             )
                         )
+                        if al_truthy(c)
+                        else None
                     )
-                    if al_truthy(c)
+                    if al_truthy(w)
                     else None
                 )
-                if al_truthy(w)
+                if al_truthy(r)
                 else None
             )
-            if al_truthy(r)
+            if al_truthy(kv)
             else None
         )
 
-# Verify upper-bound tail `b14 -> {b15, blt} -> {ok, err}` of the ADT slow BigInt range check.
+# Verify upper-bound tail `b14 -> {b15, blt} -> {ok, err}` of the ADT slow BigInt range check (sunk or unsunk `h.const`).
 # local
 def xa_be_wasm_gd_adt_hi_ok_p(b14, tv, hi_w, ok, err, bmap, uc):
+    ni = (-1 if (b14 is None) else xa_air_v_ninsts(xa_air_blk_insts(b14)))
     if ((b14 is None) or
         pairp(xa_air_blk_params(b14)) or
         al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b14), "handler")) or
-        (not al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(b14)), 4))):
+        ((not al_num_eq(ni, 4)) and (not al_num_eq(ni, 3)))):
         return None
     else:
         is_ = xa_air_blk_insts(b14)
-        n0 = xa_air_v_inst_at(is_, 0)
-        n1 = xa_air_v_inst_at(is_, 1)
-        n2 = xa_air_v_inst_at(is_, 2)
-        n3 = xa_air_v_inst_at(is_, 3)
-        v21 = xa_be_wasm_gd_dst(n0)
+        off = (1 if al_num_eq(ni, 4) else 0)
+        hi_k = (hi_w >> 3)
+        v21 = (None if al_num_eq(off, 0) else xa_be_wasm_gd_hconst_i(xa_air_v_inst_at(is_, 0), hi_k, uc))
+        n1 = xa_air_v_inst_at(is_, off)
+        n2 = xa_air_v_inst_at(is_, al_wrap((off + 1)))
+        n3 = xa_air_v_inst_at(is_, al_wrap((off + 2)))
         w14 = xa_be_wasm_gd_dst(n1)
         t14 = xa_be_wasm_gd_dst(n2)
         c14 = xa_be_wasm_gd_dst(n3)
-        a0 = xa_air_inst_args(n0)
         a1 = xa_air_inst_args(n1)
         a2 = xa_air_inst_args(n2)
         a3 = xa_air_inst_args(n3)
@@ -2744,100 +2767,80 @@ def xa_be_wasm_gd_adt_hi_ok_p(b14, tv, hi_w, ok, err, bmap, uc):
                                                                                                                 (
                                                                                                                     (
                                                                                                                         (
-                                                                                                                            (
-                                                                                                                                (
-                                                                                                                                    (
-                                                                                                                                        (
-                                                                                                                                            (
-                                                                                                                                                xa_be_wasm_gd_adt_rt_br_p(bmap.get(nth(1, nth(2, ta))), "rt_b_lt", tv, v21, ok, err, uc)
-                                                                                                                                                if al_truthy(xa_be_wasm_gd_adt_cmp_br_p(bmap.get(nth(1, nth(1, ta))), "l.lt", w14, hi_w, ok, err, uc))
-                                                                                                                                                else None
-                                                                                                                                            )
-                                                                                                                                            if (nth(2, nth(2, ta)) is None)
-                                                                                                                                            else None
-                                                                                                                                        )
-                                                                                                                                        if (nth(2, nth(1, ta)) is None)
-                                                                                                                                        else None
-                                                                                                                                    )
-                                                                                                                                    if al_equal(xa_air_v_op_arg1(nth(0, ta)), c14)
-                                                                                                                                    else None
-                                                                                                                                )
-                                                                                                                                if al_eq(xa_air_v_op_tag(nth(0, ta)), sym("var"))
-                                                                                                                                else None
-                                                                                                                            )
-                                                                                                                            if al_num_eq(xa_list_len(ta), 3)
+                                                                                                                            xa_be_wasm_gd_adt_rt_br_p(bmap.get(nth(1, nth(2, ta))), "rt_b_lt", tv, v21, hi_k, ok, err, uc)
+                                                                                                                            if al_truthy(xa_be_wasm_gd_adt_cmp_br_p(bmap.get(nth(1, nth(1, ta))), "l.lt", w14, hi_w, ok, err, uc))
                                                                                                                             else None
                                                                                                                         )
-                                                                                                                        if al_equal(xa_air_v_op_arg1(nth(1, a3)), 0)
+                                                                                                                        if (nth(2, nth(2, ta)) is None)
                                                                                                                         else None
                                                                                                                     )
-                                                                                                                    if al_eq(xa_air_v_op_tag(nth(1, a3)), sym("imm-i"))
+                                                                                                                    if (nth(2, nth(1, ta)) is None)
                                                                                                                     else None
                                                                                                                 )
-                                                                                                                if al_equal(xa_air_v_op_arg1(nth(0, a3)), t14)
+                                                                                                                if al_equal(xa_air_v_op_arg1(nth(0, ta)), c14)
                                                                                                                 else None
                                                                                                             )
-                                                                                                            if al_eq(xa_air_v_op_tag(nth(0, a3)), sym("var"))
+                                                                                                            if al_eq(xa_air_v_op_tag(nth(0, ta)), sym("var"))
                                                                                                             else None
                                                                                                         )
-                                                                                                        if al_num_eq(xa_list_len(a3), 2)
+                                                                                                        if al_num_eq(xa_list_len(ta), 3)
                                                                                                         else None
                                                                                                     )
-                                                                                                    if al_equal(str(xa_air_inst_op(n3)), "l.eq")
+                                                                                                    if al_equal(xa_air_v_op_arg1(nth(1, a3)), 0)
                                                                                                     else None
                                                                                                 )
-                                                                                                if al_equal(xa_air_v_op_arg1(nth(1, a2)), 7)
+                                                                                                if al_eq(xa_air_v_op_tag(nth(1, a3)), sym("imm-i"))
                                                                                                 else None
                                                                                             )
-                                                                                            if al_eq(xa_air_v_op_tag(nth(1, a2)), sym("imm-i"))
+                                                                                            if al_equal(xa_air_v_op_arg1(nth(0, a3)), t14)
                                                                                             else None
                                                                                         )
-                                                                                        if al_equal(xa_air_v_op_arg1(nth(0, a2)), w14)
+                                                                                        if al_eq(xa_air_v_op_tag(nth(0, a3)), sym("var"))
                                                                                         else None
                                                                                     )
-                                                                                    if al_eq(xa_air_v_op_tag(nth(0, a2)), sym("var"))
+                                                                                    if al_num_eq(xa_list_len(a3), 2)
                                                                                     else None
                                                                                 )
-                                                                                if al_num_eq(xa_list_len(a2), 2)
+                                                                                if al_equal(str(xa_air_inst_op(n3)), "l.eq")
                                                                                 else None
                                                                             )
-                                                                            if al_equal(str(xa_air_inst_op(n2)), "l.and")
+                                                                            if al_equal(xa_air_v_op_arg1(nth(1, a2)), 7)
                                                                             else None
                                                                         )
-                                                                        if al_equal(xa_air_v_op_arg1(head(a1)), tv)
+                                                                        if al_eq(xa_air_v_op_tag(nth(1, a2)), sym("imm-i"))
                                                                         else None
                                                                     )
-                                                                    if al_eq(xa_air_v_op_tag(head(a1)), sym("var"))
+                                                                    if al_equal(xa_air_v_op_arg1(nth(0, a2)), w14)
                                                                     else None
                                                                 )
-                                                                if al_num_eq(xa_list_len(a1), 1)
+                                                                if al_eq(xa_air_v_op_tag(nth(0, a2)), sym("var"))
                                                                 else None
                                                             )
-                                                            if al_equal(str(xa_air_inst_op(n1)), "l.val.bits")
+                                                            if al_num_eq(xa_list_len(a2), 2)
                                                             else None
                                                         )
-                                                        if al_equal(xa_air_v_op_arg1(head(a0)), (hi_w >> 3))
+                                                        if al_equal(str(xa_air_inst_op(n2)), "l.and")
                                                         else None
                                                     )
-                                                    if al_eq(xa_air_v_op_tag(head(a0)), sym("imm-i"))
+                                                    if al_equal(xa_air_v_op_arg1(head(a1)), tv)
                                                     else None
                                                 )
-                                                if al_num_eq(xa_list_len(a0), 1)
+                                                if al_eq(xa_air_v_op_tag(head(a1)), sym("var"))
                                                 else None
                                             )
-                                            if al_equal(str(xa_air_inst_op(n0)), "h.const")
+                                            if al_num_eq(xa_list_len(a1), 1)
                                             else None
                                         )
-                                        if al_equal(uc.get(c14), 1)
+                                        if al_equal(str(xa_air_inst_op(n1)), "l.val.bits")
                                         else None
                                     )
-                                    if al_equal(uc.get(t14), 1)
+                                    if al_equal(uc.get(c14), 1)
                                     else None
                                 )
-                                if al_equal(uc.get(w14), 2)
+                                if al_equal(uc.get(t14), 1)
                                 else None
                             )
-                            if al_equal(uc.get(v21), 1)
+                            if al_equal(uc.get(w14), 2)
                             else None
                         )
                         if al_truthy(c14)
@@ -2849,24 +2852,25 @@ def xa_be_wasm_gd_adt_hi_ok_p(b14, tv, hi_w, ok, err, bmap, uc):
                 if al_truthy(w14)
                 else None
             )
-            if al_truthy(v21)
+            if al_truthy((True if al_num_eq(off, 0) else v21))
             else None
         )
 
-# Verify `b_a13 -> {b12, bge} -> b14 -> {b15, blt}` tail of ADT slow BigInt range check (`cse-ct` = 1-inst `ct0` vs 2-inst `l.eq ta 0`).
+# Verify `b_a13 -> {b12, bge} -> b14 -> {b15, blt}` tail of ADT slow BigInt range check (sunk or unsunk `h.const`).
 # local
 def xa_be_wasm_gd_adt_a13_ok_p(b_a13, cse_ct, tv, tb, ta, ct0, lo_w, hi_w, ok, err, bmap, uc):
     ni = (-1 if (b_a13 is None) else xa_air_v_ninsts(xa_air_blk_insts(b_a13)))
+    base = (0 if al_truthy(cse_ct) else 1)
+    sunk = al_bool(al_num_eq(ni, base))
     if ((b_a13 is None) or
         pairp(xa_air_blk_params(b_a13)) or
         al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b_a13), "handler")) or
-        (not al_num_eq(ni, (1 if al_truthy(cse_ct) else 2)))):
+        ((not al_truthy(sunk)) and (not al_num_eq(ni, al_wrap((base + 1)))))):
         return None
     else:
         is_ = xa_air_blk_insts(b_a13)
-        k0 = xa_air_v_inst_at(is_, 0)
-        v19 = xa_be_wasm_gd_dst(k0)
-        ka0 = xa_air_inst_args(k0)
+        lo_k = (lo_w >> 3)
+        v19 = (None if al_truthy(sunk) else xa_be_wasm_gd_hconst_i(xa_air_v_inst_at(is_, 0), lo_k, uc))
         tm3 = xa_air_blk_term(b_a13)
         t3a = (
             xa_air_term_args(tm3)
@@ -2922,15 +2926,10 @@ def xa_be_wasm_gd_adt_a13_ok_p(b_a13, cse_ct, tv, tb, ta, ct0, lo_w, hi_w, ok, e
                                     )
                             )(xa_air_inst_args(k1))
                     )(xa_be_wasm_gd_dst(k1))
-            )(xa_air_v_inst_at(is_, 1))
+            )(xa_air_v_inst_at(is_, (0 if al_truthy(sunk) else 1)))
         )
         if (al_truthy(bc_ok) and
-            al_truthy(v19) and
-            al_equal(uc.get(v19), 1) and
-            al_equal(str(xa_air_inst_op(k0)), "h.const") and
-            al_num_eq(xa_list_len(ka0), 1) and
-            al_eq(xa_air_v_op_tag(head(ka0)), sym("imm-i")) and
-            al_equal(xa_air_v_op_arg1(head(ka0)), (lo_w >> 3)) and
+            (al_truthy(sunk) or al_truthy(v19)) and
             (nth(2, nth(1, t3a)) is None) and
             (nth(2, nth(2, t3a)) is None)):
             b12 = bmap.get(nth(1, nth(1, t3a)))
@@ -2947,7 +2946,7 @@ def xa_be_wasm_gd_adt_a13_ok_p(b_a13, cse_ct, tv, tb, ta, ct0, lo_w, hi_w, ok, e
                 (
                     (
                         xa_be_wasm_gd_adt_hi_ok_p(bmap.get(b14_nm), tv, hi_w, ok, err, bmap, uc)
-                        if al_truthy(xa_be_wasm_gd_adt_rt_br_p(bge, "rt_b_ge", tv, v19, b14_nm, err, uc))
+                        if al_truthy(xa_be_wasm_gd_adt_rt_br_p(bge, "rt_b_ge", tv, v19, lo_k, b14_nm, err, uc))
                         else None
                     )
                     if al_truthy(xa_be_wasm_gd_adt_cmp_br_p(b12, "l.ge", tb, lo_w, b14_nm, err, uc))
@@ -2999,11 +2998,7 @@ def xa_be_wasm_gd_adt_slow_ok_p(b_big, b_j, bj_nm, tv, tb, ta, ct0, lo_w, hi_w, 
             else None
         ) if al_truthy(cse_ct) else ((
             lambda m1:
-                (
-                    cons(nth(1, m1), 4)
-                    if ((not (m1 is None)) and al_equal(nth(2, m1), xa_air_blk_name(b_big)))
-                    else None
-                )
+                (None if (m1 is None) else (cons(nth(1, m1), 4) if al_equal(nth(2, m1), xa_air_blk_name(b_big)) else cons(bj_nm, 3)))
         )(xa_be_wasm_dm_eq_br(b_j, ta, 0, uc)) if ((bjp is None) and al_num_eq(bjni, 1)) else (cons(bj_nm, 3) if ((bjp is None) and al_num_eq(bjni, 2)) else None)))
         a13_nm = (None if (j_res is None) else head(j_res))
         tm1_ok = (
@@ -3157,15 +3152,19 @@ def xa_be_wasm_dm_load_jump(blk, uc):
         else:
             return None
 
-# Match a 0-param 1-inst non-handler jump block `(= (r val) (call.rt (sym rnm) args...)) ; (jump j r [(i 0)])` with `uc[r]==1`.
+# Match a 0-param non-handler jump block `(= (r val) (call.rt (sym rnm) args...)) ; (jump j r [(i 0)])` with `uc[r]==1`,
+# allowing a cold-sunk single-use `(= (kv val) (h.const (i 1)))` prefix feeding `rt_b_vec_ref` (dropped by `rt_wasm_vref1`).
 def xa_be_wasm_dm_rt_jump(blk, uc):
+    is_ = (None if (blk is None) else xa_air_blk_insts(blk))
+    ni = (0 if (is_ is None) else xa_air_v_ninsts(is_))
+    h1 = (xa_be_wasm_gd_hconst_i(xa_air_v_inst_at(is_, 0), 1, uc) if al_num_eq(ni, 2) else None)
     if ((blk is None) or
         pairp(xa_air_blk_params(blk)) or
         al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")) or
-        (not al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(blk)), 1))):
+        ((not al_num_eq(ni, 1)) and (not al_truthy(h1)))):
         return None
     else:
-        i0 = xa_air_v_inst_at(xa_air_blk_insts(blk), 0)
+        i0 = xa_air_v_inst_at(is_, (1 if al_truthy(h1) else 0))
         dn = xa_be_wasm_gd_dst(i0)
         a0 = xa_air_inst_args(i0)
         tm = xa_air_blk_term(blk)
@@ -3185,6 +3184,11 @@ def xa_be_wasm_dm_rt_jump(blk, uc):
             al_equal(str(xa_air_inst_op(i0)), "call.rt") and
             pairp(a0) and
             al_eq(xa_air_v_op_tag(head(a0)), sym("imm-sym")) and
+            ((not al_truthy(h1)) or
+                (al_equal(str(xa_air_v_op_arg1(head(a0))), "rt_b_vec_ref") and
+                    al_num_eq(xa_list_len(a0), 3) and
+                    al_eq(xa_air_v_op_tag(nth(2, a0)), sym("var")) and
+                    al_equal(xa_air_v_op_arg1(nth(2, a0)), h1))) and
             pairp(ja) and
             al_eq(xa_air_v_op_tag(head(ja)), sym("var")) and
             al_equal(xa_air_v_op_arg1(head(ja)), dn) and
