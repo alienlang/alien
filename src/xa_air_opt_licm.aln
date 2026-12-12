@@ -2256,8 +2256,8 @@
     "      (= (yq i64) (l.add k (i 7)) (facts (len-of lq)))\n"
     "      (= (a2 i64) (l.add acc yq))\n"
     "      (jump (c0)))\n"
-    (xa-air-opt-licm-st-chain 0 33 "")
-    "    (block c33 ()\n"
+    (xa-air-opt-licm-st-chain 0 65 "")
+    "    (block c65 ()\n"
     "      (= (i2 i64) (l.add i (i 1)))\n"
     "      (jump (hdr i2 a2)))\n"
     "    (block done ()\n"
@@ -2299,7 +2299,8 @@
     "      (= (i2 i64) (l.add i (i 1)))\n"
     "      (jump (hdr i2 q0 q1 q2 q3 q4 q5 q6 q7 q8)))\n"
     "    (block done ()\n"
-    "      (ret p8)))\n"))
+    "      (ret p8)))\n"
+    (xa-air-opt-licm-st-cstr-src)))
 
 ;; Round-4 checks over the transformed module `m`.
 (def xa-air-opt-licm-st-r4-checks (m)
@@ -2308,7 +2309,10 @@
     (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_press_lenof" "y" "body") "licm-press-lenof-fact")
     (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_big_lenof" "lq" "body") "licm-big-lenof-stays")
     (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_big_lenof" "yq" "body") "licm-big-lenof-fact")
-    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_fdup" "fa" "entry") "licm-fdup-merged-need")))
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_fdup" "fa" "entry") "licm-fdup-merged-need")
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_cstr_ok" "b" "pre") "licm-cstr-ok-hoists")
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_cstr_both" "b" "body") "licm-cstr-both-arms-stays")
+    (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_cstr_pre0" "b" "body") "licm-cstr-pre0-stays")))
 
 ;; AIR-L GVN fixtures for arithmetic: a duplicate untag in one block, a dominating add reused by a later block, a
 ;; duplicate kept across a call (raw bits die at a barrier), a pre-loop untag recomputed inside a loop and an untag a
