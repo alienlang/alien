@@ -2693,9 +2693,12 @@
 
 ;; Run post-emission structural verification on a compiled x86-64 IR function with an explicit minimum guard size.
 (def xa-be-x64-check-ir-full (x86-ir-list counted-p n-gc-slots noguard-p min-frame)
-  (if (or (null x86-ir-list) (not (pairp (car x86-ir-list))) (not (equal (car (car x86-ir-list)) 0)))
-    (cons nil (list "x86-ir-list must start with (0 fn-lbl)"))
-    (let* ((sr (xa-be-x64-chk-scan-loop x86-ir-list 0 nil nil nil nil nil (map) nil nil min-frame))
+  (let ((body (if (and (pairp x86-ir-list) (pairp (car x86-ir-list))
+                       (or (equal (car (car x86-ir-list)) 51) (equal (car (car x86-ir-list)) 191)))
+                (cdr x86-ir-list) x86-ir-list)))
+    (if (or (null body) (not (pairp (car body))) (not (equal (car (car body)) 0)))
+      (cons nil (list "x86-ir-list must start with (0 fn-lbl)"))
+      (let* ((sr (xa-be-x64-chk-scan-loop body 0 nil nil nil nil nil (map) nil nil min-frame))
            (has-guard (nth 0 sr))
            (has-push (nth 1 sr))
            (has-mov (nth 2 sr))
@@ -2718,7 +2721,7 @@
                  e1b))
            (e3 (xa-be-x64-chk-local-refs ref-lbls def-lbls e2))
            (final-errs (reverse e3)))
-      (cons (null final-errs) final-errs))))
+      (cons (null final-errs) final-errs)))))
 
 ;; Run post-emission structural verification on a compiled x86-64 IR function (entry label,
 ;; stack guard, frameless safety, counted frame header >= n-gc-slots, and resolved local labels).
