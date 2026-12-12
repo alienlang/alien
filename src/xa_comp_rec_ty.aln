@@ -784,26 +784,63 @@
        (xa-gtrec-merge-closed (cdr as) (cdr bs) (cdr jr)
          (cons (list (car (car as)) (nth 1 (car as)) (car jr)) acc))))))
 
-;; Types `(map-merge r1 r2)`: two closed records merge per key; anything else widens to `map`.
-(def xa-gtrec-op-merge (t1 t2 dyn)
+;; True when every optional key of `bs` is already declared in `as` (so merging closed `bs` onto open `as`
+;; cannot expose an untyped extra key from `as` under an optional field of `bs`).
+(def xa-gtrec-opt-in-fields-p (bs as)
+  (cond
+    ((null bs) t)
+    ((or (nth 1 (car bs)) (not (null (xa-gtrec-field as (car (car bs))))))
+     (xa-gtrec-opt-in-fields-p (cdr bs) as))
+    (t nil)))
+
+;; Types `(map-merge r1 r2)`: two closed records merge per key; an open left record merged with a closed right
+;; record (whose optional keys are all declared on the left) stays an open record; otherwise delegates to
+;; `xa-gtrec-merge-widen`.
+(def xa-gtrec-op-merge (t1 t2 state dyn)
   (let ((d1 (xa-gtyp-deref t1 (car dyn)))
         (d2 (xa-gtyp-deref t2 (car dyn))))
-    (if (and (xa-gtrec-term-p d1) (xa-gtrec-term-p d2)
-             (null (xa-gtrec-f-open (xa-gtrec-flat d1 (car dyn)))) (null (xa-gtrec-f-open (xa-gtrec-flat d2 (car dyn)))))
+    (if (and (xa-gtrec-term-p d1) (xa-gtrec-term-p d2))
       (let* ((f1 (xa-gtrec-flat d1 (car dyn)))
              (f2 (xa-gtrec-flat d2 (car dyn)))
-             (mr (xa-gtrec-merge-closed (xa-gtrec-f-fields f1) (xa-gtrec-f-fields f2) dyn nil)))
-        (cons (xa-gtrec-mk (car mr) nil nil
-                (if (and (xa-gtrec-f-rigid-p f1) (xa-gtrec-f-rigid-p f2)) (xa-gtrec-rigid) (xa-gtrec-lit)))
-          (cdr mr)))
-      (xa-gtrec-merge-widen d1 d2 dyn))))
+             (o1 (xa-gtrec-f-open f1))
+             (o2 (xa-gtrec-f-open f2)))
+        (cond
+          ((and (null o1) (null o2))
+           (let ((mr (xa-gtrec-merge-closed (xa-gtrec-f-fields f1) (xa-gtrec-f-fields f2) dyn nil)))
+             (cons (xa-gtrec-mk (car mr) nil nil
+                     (if (and (xa-gtrec-f-rigid-p f1) (xa-gtrec-f-rigid-p f2)) (xa-gtrec-rigid) (xa-gtrec-lit)))
+               (cdr mr))))
+          ((and (null o2) (xa-gtrec-opt-in-fields-p (xa-gtrec-f-fields f2) (xa-gtrec-f-fields f1)))
+           (let ((mr (xa-gtrec-merge-closed (xa-gtrec-f-fields f1) (xa-gtrec-f-fields f2) dyn nil)))
+             (cons (xa-gtrec-mk (car mr) t nil (xa-gtrec-rigid)) (cdr mr))))
+          (t (xa-gtrec-merge-widen d1 d2 state dyn))))
+      (xa-gtrec-merge-widen d1 d2 state dyn))))
 
-;; `map-merge` result that widens to `map`; a record operand whose fields make a negative effect claim refuses.
-(def xa-gtrec-merge-widen (d1 d2 dyn)
-  (if (or (and (xa-gtrec-term-p d1) (xa-gtrec-neg-claim-p (xa-gtrec-f-fields (xa-gtrec-flat d1 (car dyn))) (car dyn)))
-          (and (xa-gtrec-term-p d2) (xa-gtrec-neg-claim-p (xa-gtrec-f-fields (xa-gtrec-flat d2 (car dyn))) (car dyn))))
-    (error "Type error: a record whose fields make a negative effect claim cannot widen to a map")
-    (cons "map" dyn)))
+;; `map-merge` fallback when operands are not a closed-record merge: merges a closed record with a typed/inferred
+;; map cleanly, preserves negative-claim checks, and forbids widening records to untyped `map` under `--strict-types`.
+(def xa-gtrec-merge-widen (d1 d2 state dyn)
+  (let ((strict-p (vec-ref state 10)))
+    (cond
+      ((or (and (xa-gtrec-term-p d1) (xa-gtrec-neg-claim-p (xa-gtrec-f-fields (xa-gtrec-flat d1 (car dyn))) (car dyn)))
+           (and (xa-gtrec-term-p d2) (xa-gtrec-neg-claim-p (xa-gtrec-f-fields (xa-gtrec-flat d2 (car dyn))) (car dyn))))
+       (error "Type error: a record whose fields make a negative effect claim cannot widen to a map"))
+      ((and (xa-gtrec-term-p d1) (pairp d2) (xa-str-in (car d2) "g" "m") (equal (nth 1 d2) "map") (equal (xa-list-len (nth 2 d2)) 2))
+       (let ((rm (xa-gtyp-rec-merge-map d1 d2 dyn strict-p)))
+         (cond
+           ((not (null rm)) rm)
+           (strict-p
+            (error (cat "Type error in " (cat (vec-ref state 0) ": map-merge cannot widen open record to untyped map under --strict-types"))))
+           (t (cons "map" dyn)))))
+      ((and (xa-gtrec-term-p d2) (pairp d1) (xa-str-in (car d1) "g" "m") (equal (nth 1 d1) "map") (equal (xa-list-len (nth 2 d1)) 2))
+       (let ((rm (xa-gtyp-rec-merge-map d2 d1 dyn strict-p)))
+         (cond
+           ((not (null rm)) rm)
+           (strict-p
+            (error (cat "Type error in " (cat (vec-ref state 0) ": map-merge cannot widen open record to untyped map under --strict-types"))))
+           (t (cons "map" dyn)))))
+      (strict-p
+       (error (cat "Type error in " (cat (vec-ref state 0) ": map-merge cannot widen open record to untyped map under --strict-types"))))
+      (t (cons "map" dyn)))))
 
 ;; Type a unification variable binds to for actual `t1`: a closed literal record (inferred from `(map ':k v ...)`)
 ;; widens to `(map sym V)` like the map literal it replaces, so generic code over keyword maps (`(pick (map ':a 1)
@@ -823,7 +860,7 @@
   (let* ((op (xa-gtrec-op-name (xa-bi-name hn)))
          (t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
     (cond
-      ((equal op "merge") (xa-gtrec-op-merge (nth 0 arg_vals) (nth 1 arg_vals) dyn))
+      ((equal op "merge") (xa-gtrec-op-merge (nth 0 arg_vals) (nth 1 arg_vals) state dyn))
       ((and (equal op "put") (null (xa-gtrec-term-p t0)))
        (cons (xa-gtrec-mk (list (list (xa-gtrec-key-lit (nth 1 arg_vals) (car dyn)) t
                                   (xa-gtyp-primary-type (nth 2 arg_vals) (car dyn))))
@@ -1441,15 +1478,24 @@
 
 ;; Find `(l.ge|gt|lt|le ivx lim)` in header `fi` where `lim` is `(i 8*K)` or `(l.val.bits lim_src)` with `lim_src` entry fix param.
 (def- xa-air-usv-find-hdr-cmp ((fi vec) (i i64) (n i64) ivx valtbl eps)
-  (if (fx>= i n) nil
-    (let* ((ins (vec-ref fi i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
+  (if (fx>= i n)
+    nil
+    (let* ((ins (vec-ref fi i))
+           (op (str (xa-air-inst-op ins)))
+           (as (xa-air-inst-args ins))
+           (ds (xa-air-inst-dsts ins)))
       (if (and (or (equal op "l.ge") (equal op "l.gt") (equal op "l.lt") (equal op "l.le"))
                (pairp ds) (null (cdr ds)) (fx= (xa-list-len as) 2))
-        (let* ((a0 (nth 0 as)) (a1 (nth 1 as))
+        (let* ((a0 (nth 0 as))
+               (a1 (nth 1 as))
                (sw (cond ((and (eq (xa-air-v-op-tag a0) 'var) (equal (xa-air-v-op-arg1 a0) ivx)) nil)
                          ((and (eq (xa-air-v-op-tag a1) 'var) (equal (xa-air-v-op-arg1 a1) ivx)) t)
                          (t 'no)))
-               (lo (if (eq sw 'no) nil (if sw a0 a1))))
+               (lo
+                 (cond
+                   ((eq sw 'no) nil)
+                   (sw a0)
+                   (t a1))))
           (cond
             ((eq sw 'no) (xa-air-usv-find-hdr-cmp fi (fx+ i 1) n ivx valtbl eps))
             ((and (eq (xa-air-v-op-tag lo) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 lo)) (fx= (fxand (xa-air-v-op-arg1 lo) 7) 0))
@@ -1599,15 +1645,19 @@
 ;; `loop-header` block carrying `(ivp val (fix))` with a hoisted `sar0 = (l.sar (l.val.bits ivp) 3)` and single
 ;; dominating entry edge (e.g. BCE fast clone `entry_lf0`), unboxing `(ivp val)` -> `(sar0 i64)` with zero dead-block interference.
 (def- xa-air-usv-collect-preds ((blocks vec) (b i64) (nb i64) hnm ent-acc back-acc)
-  (if (fx>= b nb) (cons ent-acc back-acc)
-    (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk))
+  (if (fx>= b nb)
+    (cons ent-acc back-acc)
+    (let* ((blk (vec-ref blocks b))
+           (tm (xa-air-blk-term blk))
            (tas (if (null tm) nil (xa-air-term-args tm)))
            (hits (xa-air-usv-brefs-to tas hnm 0 nil)))
-      (if (null hits)
-        (xa-air-usv-collect-preds blocks (fx+ b 1) nb hnm ent-acc back-acc)
-        (if (and (equal (str (xa-air-term-op tm)) "jump") (fx= (xa-list-len hits) 1))
-          (xa-air-usv-collect-preds blocks (fx+ b 1) nb hnm ent-acc (cons (cons b (car hits)) back-acc))
-          (xa-air-usv-collect-preds blocks (fx+ b 1) nb hnm (cons (cons b hits) ent-acc) back-acc))))))
+      (cond
+        ((null hits)
+         (xa-air-usv-collect-preds blocks (fx+ b 1) nb hnm ent-acc back-acc))
+        ((and (equal (str (xa-air-term-op tm)) "jump") (fx= (xa-list-len hits) 1))
+         (xa-air-usv-collect-preds blocks (fx+ b 1) nb hnm ent-acc (cons (cons b (car hits)) back-acc)))
+        (t
+         (xa-air-usv-collect-preds blocks (fx+ b 1) nb hnm (cons (cons b hits) ent-acc) back-acc))))))
 
 ;; Collect all incoming edges targeting `hnm`, including nested `sw-arm` targets (which mark `'sw` so the pass rejects).
 (def- xa-air-usv-brefs-to (tas hnm (idx i64) acc)
@@ -1917,18 +1967,20 @@
 
 (def- xa-air-s3-try-op1 (opnd def-m uw-m valtbl)
   (let ((r0 (xa-air-s3-try-op0 opnd def-m uw-m valtbl)))
-    (if (not (null r0)) r0
-      (if (not (eq (xa-air-v-op-tag opnd) 'var)) nil
-        (let ((ins (get def-m (xa-air-v-op-arg1 opnd))))
-          (if (null ins) nil
-            (let ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
-              (if (and (or (equal op "l.or") (equal op "l.and") (equal op "l.xor"))
-                       (pairp as) (pairp (cdr as)) (null (cdr (cdr as))))
-                (let ((ra (xa-air-s3-try-op0 (nth 0 as) def-m uw-m valtbl)))
-                  (if (null ra) nil
-                    (let ((rb (xa-air-s3-try-op0 (nth 1 as) def-m uw-m valtbl)))
-                      (if (null rb) nil (list 'bw op ra rb)))))
-                nil))))))))
+    (cond
+      ((not (null r0)) r0)
+      ((not (eq (xa-air-v-op-tag opnd) 'var)) nil)
+      (t
+       (let ((ins (get def-m (xa-air-v-op-arg1 opnd))))
+         (if (null ins) nil
+           (let ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+             (if (and (or (equal op "l.or") (equal op "l.and") (equal op "l.xor"))
+                      (pairp as) (pairp (cdr as)) (null (cdr (cdr as))))
+               (let ((ra (xa-air-s3-try-op0 (nth 0 as) def-m uw-m valtbl)))
+                 (if (null ra) nil
+                   (let ((rb (xa-air-s3-try-op0 (nth 1 as) def-m uw-m valtbl)))
+                     (if (null rb) nil (list 'bw op ra rb)))))
+               nil))))))))
 
 ;; Depth-2 non-recursive `(l.sar opnd (i 3))` rewriter.
 (def xa-air-s3-try-op (opnd def-m uw-m valtbl (depth i64))
@@ -2445,8 +2497,11 @@
     ((eq (xa-air-v-op-tag opnd) 'imm-i)
      (let ((k (xa-air-v-op-arg1 opnd))) (if (xa-air-s3-fixnum-p k) (list 'imm (fxshr k 3)) nil)))
     ((eq (xa-air-v-op-tag opnd) 'var)
-     (let* ((v (xa-air-v-op-arg1 opnd)) (def-m (vec-ref ctx 0)) (sw-m (vec-ref ctx 1))
-            (ins (get def-m v)) (op (if (null ins) "" (str (xa-air-inst-op ins))))
+     (let* ((v (xa-air-v-op-arg1 opnd))
+            (def-m (vec-ref ctx 0))
+            (sw-m (vec-ref ctx 1))
+            (ins (get def-m v))
+            (op (if (null ins) "" (str (xa-air-inst-op ins))))
             (as (if (null ins) nil (xa-air-inst-args ins))))
        (cond
          ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
@@ -2462,12 +2517,16 @@
                (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as)))
                (fx= (fxand (xa-air-v-op-arg1 (nth 1 as)) 7) 0)
                (fx>= (xa-air-v-op-arg1 (nth 1 as)) -8388608) (fx<= (xa-air-v-op-arg1 (nth 1 as)) 8388608))
-          (let* ((bv (xa-air-v-op-arg1 (nth 0 as))) (k (fxshr (xa-air-v-op-arg1 (nth 1 as)) 3))
+          (let* ((bv (xa-air-v-op-arg1 (nth 0 as)))
+                 (k (fxshr (xa-air-v-op-arg1 (nth 1 as)) 3))
                  (s (xa-air-r1-dom-s3 bv b idx self-dn ctx)))
-            (if (and (not (null s)) (xa-air-r1-ult-dom-p s b (vec-ref ctx 5) (vec-ref ctx 4) (vec-ref ctx 6)))
-              (list 'bin op (list 'var s) (list 'imm k))
+            (cond
+              ((and (not (null s)) (xa-air-r1-ult-dom-p s b (vec-ref ctx 5) (vec-ref ctx 4) (vec-ref ctx 6)))
+               (list 'bin op (list 'var s) (list 'imm k)))
               ;; Also handle `s1 = (l.sar (l.add bv 8*K1) 3)` proven `<u obj_len` => `(l.sar (l.add bv 8*K2) 3) == s1 + (K2 - K1)`!
-              (if (equal op "l.add") (xa-air-r1-dom-s3a-list (get (vec-ref ctx 10) bv) k b idx self-dn ctx) nil))))
+              ((equal op "l.add")
+               (xa-air-r1-dom-s3a-list (get (vec-ref ctx 10) bv) k b idx self-dn ctx))
+              (t nil))))
          ((fx= allow-dom 1)
           (let ((s (xa-air-r1-dom-s3 v b idx self-dn ctx)))
             (if (null s) nil (list 'var s))))

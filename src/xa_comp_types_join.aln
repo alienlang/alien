@@ -1831,7 +1831,9 @@
                          (cat " out of bounds for " (cat (str n) "-tuple")))))))
                (cons (xa-gtyp-resolve-eval (nth ridx ts) (car dyn1) nil) dyn1)))
            (let ((jr (xa-gtyp-join-list ts dyn1 (vec-ref state 10))))
-             (if (and (equal (car jr) "__het__") (or (xa-gtyp-type-has-eff-p ts) (xa-gtyp-any-neg-p ts (car (cdr jr)))))
+             (if (and (equal (car jr) "__het__")
+                      (or (vec-ref state 10) (xa-gtyp-type-has-eff-p ts)
+                          (xa-gtyp-any-neg-p ts (car (cdr jr))) (xa-gtyp-any-typed-pid-p ts (car (cdr jr)))))
                (cons (xa-gtyp-mk-or (xa-gtyp-resolve-list ts (car (cdr jr)) nil)) (cdr jr))
                (cons (if (equal (car jr) "__het__") (xa-gtyp-mk-ja (xa-gtyp-resolve-list ts (car (cdr jr)) nil)) (car jr)) (cdr jr)))))))
       ((and (pairp t0)
@@ -1863,7 +1865,7 @@
                  (if (and (>= ridx 0) (< ridx n))
                    (cons (xa-gtyp-resolve-eval (nth ridx lits) (car dyn1) nil) dyn1)
                    (cons nil dyn1)))
-               (cons (if (pairp lits) (xa-gtyp-mk-ja (xa-gtyp-resolve-list lits (car dyn1) nil)) nil) dyn1))))
+               (xa-gtyp-vecref-het-dyn lits state dyn1))))
          (error
            (cat "Type error in "
              (cat (vec-ref state 0)
@@ -1929,7 +1931,7 @@
        (xa-gtyp-eval-vecref-slot hn arg0 idx t0 arg_vals env st0 state dyn))
       (t
        (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list "i64") state dyn)))
-         (xa-gtyp-vecref-neg-chk hn t0 idx state (xa-gtyp-eval-vecref-prim t0 dyn1)))))))
+         (xa-gtyp-vecref-nom-dyn hn t0 idx state dyn1))))))
 
 ;; Preserves a nominal struct only for a literal, in-bounds data slot and a value compatible with its field.
 ;; `vec any` carries no nominal type or field information, including for ADTs whose variant is unknown, and is also
@@ -2185,7 +2187,7 @@
                (cons (xa-gtyp-resolve-eval (list "g" "tuple" (xa-gtyp-bot-keep-slots ts tval nil 0 (car (cdr fr)) nil))
                        (car (cdr fr)) nil)
                  (cdr fr))
-               (cons (xa-gtyp-vecset-widen t0 tval (list "g" "vec" (list nil)) (car dyn1)) dyn1))))))
+               (xa-gtyp-vecset-tuple-dyn t0 ts tval state dyn1))))))
       ((and (pairp t0)
          (equal (car t0) "g")
          (equal (xa-list-len (nth 2 t0)) 1)
