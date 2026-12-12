@@ -305322,7 +305322,7 @@ RH U2 ^ !RH0 xA8w
     (xa-be-wasm-mput "uses-heap" t) (xa-be-wasm-mput "has-f64" t) (xa-be-wasm-mput "has-f32v" t) (xa-be-wasm-mput "has-f64v" t)
     (xa-be-wasm-mput "has-i32v" t) (xa-be-wasm-mput "has-i64v" t) (xa-be-wasm-mput "has-u8v" t) (xa-be-wasm-mput "has-f64s" t)
     (xa-be-wasm-mput "has-i64s" t) (xa-be-wasm-mput "has-slice" t) (xa-be-wasm-mput "has-map" t) (xa-be-wasm-mput "has-vec" t)
-    (xa-be-wasm-mput "has-big" t) (xa-be-wasm-mput "has-pid" t)))
+    (xa-be-wasm-mput "has-big" t) (xa-be-wasm-mput "has-pid" t) (xa-be-wasm-mput "has-ext-bytes" t)))
 
 ;; Update capability flags from an immediate `l.alloc` / `l.alloc.fill` header word.
 (def- xa-be-wasm-caps-alloc-hdr (op-h m)
@@ -305331,6 +305331,7 @@ RH U2 ^ !RH0 xA8w
     (let ((sub (fxand (xa-air-v-op-arg1 op-h) 248)))
       (cond
         ((fx= sub 24) (put (put m "uses-heap" t) "uses-syms" t))
+        ((fx= sub 48) (put (put m "uses-heap" t) "has-big" t))
         ((fx= sub 56) (put (put m "uses-heap" t) "has-f64v" t))
         ((fx= sub 72) (put (put m "uses-heap" t) "has-pid" t))
         ((fx= sub 88) (put (put m "uses-heap" t) "has-f32v" t))
@@ -305368,10 +305369,13 @@ RH U2 ^ !RH0 xA8w
                        (xa-be-wasm-str-has-p nm "wire_dec"))
                  (put m3 "has-f64" t) m3))
            (m5 (if (or (xa-be-wasm-str-has-p nm "f32_vec") (xa-be-wasm-str-has-p nm "ext_bytes_f32")) (put m4 "has-f32v" t) m4))
-           (m6 (if (or (xa-be-wasm-str-has-p nm "f64_vec") (xa-be-wasm-str-has-p nm "ext_bytes_f32_dot_batch") (xa-be-wasm-str-has-p nm "ext_bytes_f32_beam_search")) (put m5 "has-f64v" t) m5))
+           (m6 (if (or (xa-be-wasm-str-has-p nm "f64_vec") (xa-be-wasm-str-has-p nm "ext_bytes_f32_dot_batch")
+                       (xa-be-wasm-str-has-p nm "ext_bytes_f32_beam_search")
+                       (equal nm "rt_b_f32_vec_dot_batch") (equal nm "rt_b_f32_vec_dot_rows"))
+                 (put m5 "has-f64v" t) m5))
            (m7 (if (or (xa-be-wasm-str-has-p nm "i32_vec") (xa-be-wasm-str-has-p nm "ext_bytes_f32_dot_batch")) (put m6 "has-i32v" t) m6))
            (m8 (if (or (xa-be-wasm-str-has-p nm "i64_vec") (xa-be-wasm-str-has-p nm "ext_bytes_f32_beam_search")) (put m7 "has-i64v" t) m7))
-           (m9 (if (or (xa-be-wasm-str-has-p nm "u8_vec") (equal nm "rt_b_bytes_from_tvec"))
+           (m9 (if (or (xa-be-wasm-str-has-p nm "u8_vec") (equal nm "rt_b_bytes_from_tvec") (equal nm "rt_b_fd_pread_u8"))
                  (put m8 "has-u8v" t) m8))
            (m10 (if (xa-be-wasm-str-has-p nm "slice") (put m9 "has-slice" t) m9))
            (m10b (if (xa-be-wasm-str-has-p nm "ext_bytes") (put m10 "has-ext-bytes" t) m10))
@@ -305386,15 +305390,17 @@ RH U2 ^ !RH0 xA8w
            (m13 (if (xa-be-wasm-str-has-p nm "wire_dec") (xa-be-wasm-caps-all-subtypes m12b) m12b)))
       (if (or (xa-be-wasm-str-has-p nm "big") (equal nm "rt_cstr_to_num") (equal nm "rt_i64_to_val")
               (equal nm "rt_u64_to_val") (equal nm "rt_w1d_u64_to_val") (equal nm "rt_w1d_i64_to_val")
-              (xa-be-wasm-str-has-p nm "rt_b_u64") (equal nm "rt_w1d_raws_at")
+              (equal nm "rt_w1d_i128_to_val") (xa-be-wasm-str-has-p nm "rt_b_u64") (equal nm "rt_w1d_raws_at")
               (equal nm "rt_add2") (equal nm "rt_sub2") (equal nm "rt_mul2") (equal nm "rt_div2") (equal nm "rt_mod2")
+              (equal nm "rt_add2_fold") (equal nm "rt_sub2_fold") (equal nm "rt_mul2_fold") (equal nm "rt_neg")
               (equal nm "rt_b_add") (equal nm "rt_b_sub") (equal nm "rt_b_mul") (equal nm "rt_b_int")
               (equal nm "rt_b_string_to_number") (equal nm "rt_b_f64_to_int") (equal nm "rt_b_f64_to_bits")
               (equal nm "rt_b_sys_time_ns") (equal nm "rt_b_bytes_u64_at") (equal nm "rt_b_bytes_i64_at")
-              (equal nm "rt_ext_bytes_u64_at") (equal nm "rt_ext_bytes_i64_at")
+              (equal nm "rt_b_bytes_xxh64") (equal nm "rt_b_i32_vec_sum") (equal nm "rt_b_i32_vec_dot")
+              (equal nm "rt_vref_i64s") (equal nm "rt_ext_bytes_u64_at") (equal nm "rt_ext_bytes_i64_at")
               (xa-be-wasm-str-has-p nm "parse_lisp") (xa-be-wasm-str-has-p nm "wire_dec")
               (equal nm "rt_ffi_i64_to_val") (equal nm "rt_ffi_u64_to_val") (equal nm "rt_ffi_read_i64")
-              (xa-be-wasm-str-has-p nm "i64_vec"))
+              (equal nm "rt_ffi_read_u64_be") (xa-be-wasm-str-has-p nm "i64_vec"))
         (put m13 "has-big" t) m13))))
 
 ;; Push vector elements `0..i` of `v` onto worklist `wl`.
@@ -305422,6 +305428,10 @@ RH U2 ^ !RH0 xA8w
         ((symbolp x)
          (xa-be-wasm-caps-scan-qval rem
            (if (equal (string-downcase (str x)) "t") m (put (put m "uses-syms" t) "uses-heap" t))))
+        ((and (pairp x) (eq (car x) '__xa_vec_lit))
+         (xa-be-wasm-caps-scan-qval (cons (cdr x) rem) (put (put m "has-vec" t) "uses-heap" t)))
+        ((and (pairp x) (eq (car x) '__xa_map_lit))
+         (xa-be-wasm-caps-scan-qval (cons (cdr x) rem) (put (put m "has-map" t) "uses-heap" t)))
         ((pairp x)
          (xa-be-wasm-caps-scan-qval (cons (car x) (cons (cdr x) rem)) (put m "uses-heap" t)))
         ((vecp x)
@@ -305520,7 +305530,7 @@ RH U2 ^ !RH0 xA8w
            (m1 (cond
                  ((or (equal ty "f64") (equal ty "f32")) (put (put m "has-f64" t) "uses-heap" t))
                  ((or (equal ty "i64") (equal ty "u64") (equal ty "int")) (put (put m "has-big" t) "uses-heap" t))
-                 ((equal ty "c-str") (put m "uses-heap" t))
+                 ((or (equal ty "c-str") (equal ty "c-bytes")) (put m "uses-heap" t))
                  (t m))))
       (xa-be-wasm-caps-exp-params (cdr ps) m1))))
 
@@ -306394,7 +306404,11 @@ RH U2 ^ !RH0 xA8w
 (def- xa-be-wasm-dt-walk (wl scrut blks blkidx ic fdef vt ublk dref arms keys seen)
   (if (null wl)
     (if (null dref) nil (list arms dref seen))
-    (let* ((it (car wl)) (rest (cdr wl)) (nid (nth 0 it)) (lo (nth 1 it)) (hi (nth 2 it)))
+    (let* ((it (car wl))
+           (rest (cdr wl))
+           (nid (nth 0 it))
+           (lo (nth 1 it))
+           (hi (nth 2 it)))
       (if (or (fx= nid 0) (has seen nid) (not (fx= (get ic nid) 1))
               (and (not (null lo)) (not (null hi)) (> lo hi)))
         nil
@@ -306420,21 +306434,25 @@ RH U2 ^ !RH0 xA8w
                              (xa-be-wasm-dt-walk (cons (list lid lo l-hi) (cons (list rid r-lo hi) rest))
                                scrut blks blkidx ic fdef vt ublk dref arms keys seen1))))
                         (t
-                         (let ((kv (nth 2 m)) (aref (nth 3 m)) (eref (nth 4 m)))
+                         (let ((kv (nth 2 m))
+                               (aref (nth 3 m))
+                               (eref (nth 4 m)))
                            (if (or (has keys kv)
                                    (and (not (null lo)) (< kv lo))
                                    (and (not (null hi)) (> kv hi)))
                              nil
-                             (let ((arms1 (cons (cons kv aref) arms)) (keys1 (put keys kv t)))
-                               (if (and (null (nth 2 eref))
-                                        (let ((eid (get blkidx (nth 1 eref))))
-                                          (and (not (null eid)) (fx= (get ic eid) 1) (not (has seen1 eid))
-                                               (not (null (xa-be-wasm-dt-match-blk (vec-ref blks eid) eid scrut fdef vt t))))))
-                                 (xa-be-wasm-dt-walk (cons (list (get blkidx (nth 1 eref)) lo hi) rest)
-                                   scrut blks blkidx ic fdef vt ublk dref arms1 keys1 seen1)
-                                 (if (or (null dref) (equal dref eref))
-                                   (xa-be-wasm-dt-walk rest scrut blks blkidx ic fdef vt ublk eref arms1 keys1 seen1)
-                                   nil))))))))))))))))))
+                             (let ((arms1 (cons (cons kv aref) arms))
+                                   (keys1 (put keys kv t)))
+                               (cond
+                                 ((and (null (nth 2 eref))
+                                       (let ((eid (get blkidx (nth 1 eref))))
+                                         (and (not (null eid)) (fx= (get ic eid) 1) (not (has seen1 eid))
+                                              (not (null (xa-be-wasm-dt-match-blk (vec-ref blks eid) eid scrut fdef vt t))))))
+                                  (xa-be-wasm-dt-walk (cons (list (get blkidx (nth 1 eref)) lo hi) rest)
+                                    scrut blks blkidx ic fdef vt ublk dref arms1 keys1 seen1))
+                                 ((or (null dref) (equal dref eref))
+                                  (xa-be-wasm-dt-walk rest scrut blks blkidx ic fdef vt ublk eref arms1 keys1 seen1))
+                                 (t nil))))))))))))))))))
 
 ;; Check whether all keys in `arms` are multiples of 8 (and find `lo, hi` bounds).
 (def- xa-be-wasm-dt-keys-info (arms all8 lo hi)
@@ -306602,12 +306620,12 @@ RH U2 ^ !RH0 xA8w
         (xa-be-wasm-leaf-i64-or (cdr ps) (fx+ i 1) seen acc)))))
 
 (def- xa-be-wasm-leaf-u64-or (ps i has-i32 acc)
-  (if (null ps)
-    (cons has-i32 acc)
-    (if (equal (str (cdr (car ps))) "u64")
-      (let ((a1 (xa-be-wasm-asm acc (lget i) (i64 60) (op 136) (i64 0) (op 82))))
-        (xa-be-wasm-leaf-u64-or (cdr ps) (fx+ i 1) t (if has-i32 (cons 114 a1) a1)))
-      (xa-be-wasm-leaf-u64-or (cdr ps) (fx+ i 1) has-i32 acc))))
+  (cond
+    ((null ps) (cons has-i32 acc))
+    ((equal (str (cdr (car ps))) "u64")
+     (let ((a1 (xa-be-wasm-asm acc (lget i) (i64 60) (op 136) (i64 0) (op 82))))
+       (xa-be-wasm-leaf-u64-or (cdr ps) (fx+ i 1) t (if has-i32 (cons 114 a1) a1))))
+    (t (xa-be-wasm-leaf-u64-or (cdr ps) (fx+ i 1) has-i32 acc))))
 
 (def- xa-be-wasm-leaf-ovf-i32 (ps acc)
   (let* ((r1 (xa-be-wasm-leaf-i64-or ps 0 nil acc)))
@@ -311080,11 +311098,13 @@ RH U2 ^ !RH0 xA8w
 (def- xa-be-wasm-refine-caps-raw (caps0 visited body-m td bclo-tbl)
   (let* ((c1 (xa-be-wasm-cap-or-rt caps0 "has-big"
                '("rt_alloc_big" "rt_w1n_alloc_big_raw" "rt_i64_to_val" "rt_u64_to_val"
-                 "rt_w1d_i64_to_val" "rt_big_norm" "rt_cstr_to_num")
+                 "rt_w1d_i64_to_val" "rt_w1d_u64_to_val" "rt_w1d_alloc_big2" "rt_w1d_i128_to_val"
+                 "rt_big_norm" "rt_cstr_to_num")
                visited))
          (c2 (xa-be-wasm-cap-or-rt c1 "has-u8v"
                '("rt_b_u8_vec_make" "rt_b_u8_vec_from_list" "rt_w1d_u8_vec_make_slow"
-                 "rt_b_f64_vec_mask_filter" "rt_b_i32_vec_mask_range" "rt_b_sys_fd_read_bytes" "rt_ffi_read_bytes")
+                 "rt_b_f64_vec_mask_filter" "rt_b_i32_vec_mask_range" "rt_b_sys_fd_read_bytes"
+                 "rt_b_fd_pread_u8" "rt_ffi_read_bytes")
                visited))
          (c3 (xa-be-wasm-cap-or-rt c2 "has-i32v"
                '("rt_b_i32_vec_make" "rt_b_i32_vec_from_list" "rt_w1d_i32_vec_make_slow"
@@ -311101,12 +311121,16 @@ RH U2 ^ !RH0 xA8w
                visited))
          (c6 (xa-be-wasm-cap-or-rt c5 "has-f64v"
                '("rt_b_f64_vec_make" "rt_b_f64_vec_from_list" "rt_w1d_f64_vec_make_slow"
+                 "rt_b_f32_vec_dot_batch" "rt_b_f32_vec_dot_rows"
                  "rt_b_i64_vec_hash_sum" "rt_b_i64_vec_radix_part8" "rt_ffi_read_f64_vec"
                  "rt_b_fd_mmap_read_f64_vec")
                visited))
          (c7 (xa-be-wasm-cap-or-rt c6 "has-slice" '("rt_b_slice" "rt_w1d_slice_alloc_slow") visited))
          (c7b (xa-be-wasm-cap-or-rt c7 "has-pid" '("rt_b_spawn" "rt_b_self" "rt_b_make_pid") visited))
-         (c8 (xa-be-wasm-cap-or-rt c7b "uses-syms"
+         (c7c (xa-be-wasm-cap-or-rt c7b "has-ext-bytes"
+                '("rt_ext_bytes_from_str" "rt_ext_bytes_slice" "rt_ffi_ext_bytes_wrap")
+                visited))
+         (c8 (xa-be-wasm-cap-or-rt c7c "uses-syms"
                '("rt_intern_buf" "rt_intern_buf_ptr" "rt_b_string_to_symbol" "rt_str_range_to_sym" "rt_init_syms_wasm")
                visited))
          (c9 (xa-be-wasm-cap-or-rt c8 "uses-arena"
