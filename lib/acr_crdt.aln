@@ -138,9 +138,11 @@
   (def- sort-strings ((xs (list str))) -> (list str)
     (msort-str-all (msort-str-init xs nil)))
 
-  ;; Join a reversed list of string chunks into one string.
+  ;; Join a reversed list of string chunks into one string in O(N) total time via bytes-concat.
   (def- join-chunks ((chunks (list str)) (acc str)) -> str
-    (if (null chunks) acc (join-chunks (cdr chunks) (cat (car chunks) acc))))
+    (if (fx= (len acc) 0)
+      (bytes-concat (reverse chunks))
+      (bytes-concat (reverse (cons acc chunks)))))
 
   ;; Pointwise maximum merge of keys from ks in src into dst (keeping only positive entries).
   (def- merge-i64-map-keys ((ks (list str)) (src (map str i64)) (dst (map str i64))) -> (map str i64)

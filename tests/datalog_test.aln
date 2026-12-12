@@ -1017,6 +1017,16 @@
         (match (u/subst-lookup s4b 0) ((r/Some tm) (u/term-eq tm (u/t-atom "first"))) (_ nil)) "first")
       (check-err "rev_l6_sld_rename_steps" r-ren-lim "max-steps"))))
 
+;; Repeats s n times into sb for O(1)-stack escaped string parsing regression.
+(def- rep-dl-s ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-dl-s s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Verifies Datalog string literals with 5,000 escapes parse in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- suite-wasm-stack ((acc TestAcc)) -> TestAcc
+  (let* ((src (cat "p(\"" (rep-dl-s "\\n" 5000 (strbuf-new 10000)) "\")."))
+         (ok (match (dl/dl-parse src) ((r/Ok _) t) ((r/Err _) nil))))
+    (check acc "wasm_string_5000_escapes" ok "ok")))
+
 ;; Main pure entrypoint returning canonical status string + SHA-256 parity digest.
 (def main () -> str
   (let* ((acc0 (make-testacc 0 0 "" nil))
@@ -1029,7 +1039,8 @@
          (acc7 (suite-unify acc6))
          (acc8 (suite-sld acc7))
          (acc9 (suite-rev-dl acc8))
-         (accf (suite-rev-unify acc9))
+         (acc10 (suite-rev-unify acc9))
+         (accf (suite-wasm-stack acc10))
          (digest (ast/dl-bytes-hex (sha256 (string-join (reverse (testacc-log accf)) "")))))
     (if (fx= (testacc-failed accf) 0)
       (cat "ALL_TESTS_PASSED " (str (testacc-passed accf)) " checks DIGEST=" digest)
