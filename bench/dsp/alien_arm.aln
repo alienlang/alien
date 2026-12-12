@@ -103,13 +103,12 @@
      (dsp/dsp-frames-data (okm (dsp/dsp-mel-spectrogram-par (okv (dsp/dsp-resample-poly-par x 160 147 8)) 48000.0 2048 512 128 0.0 24000.0 nil 8))))
     (t (error (cat "unknown workload " wl)))))
 
-;; Times reps runs (after the warm-up already done by the caller), collecting milliseconds.
-(def- time-loop ((wl str) (x f64-vec) (ir f64-vec) (s dsp/Sos) (h f64-vec) (k i64) (acc (list f64)) (last f64-vec))
+;; Times reps runs (k >= 1), releasing each prior result before the next timed call so GC matches C/Rust.
+(def- time-loop ((wl str) (x f64-vec) (ir f64-vec) (s dsp/Sos) (h f64-vec) (k i64) (acc (list f64)))
     -> (pair (list f64) f64-vec) !io
-  (if (fx<= k 0)
-    (cons acc last)
-    (let* ((t0 (sys-time-ns)) (y (run-once wl x ir s h)) (t1 (sys-time-ns)))
-      (time-loop wl x ir s h (fx- k 1) (cons (f64/ (f64 (fx- t1 t0)) 1000000.0) acc) y))))
+  (let* ((t0 (sys-time-ns)) (y (run-once wl x ir s h)) (t1 (sys-time-ns))
+         (acc1 (cons (f64/ (f64 (fx- t1 t0)) 1000000.0) acc)))
+    (if (fx<= k 1) (cons acc1 y) (time-loop wl x ir s h (fx- k 1) acc1))))
 
 ;; Inserts v into ascending xs.
 (def- ins ((v f64) (xs (list f64))) -> (list f64)
@@ -121,8 +120,8 @@
 ;; Times workload wl reps times after one warm-up; prints RESULT and writes out_alien_<wl>.bin.
 (def bench ((wl str) (dir str) (reps i64)) -> str (!io !fs)
   (let* ((x (rd dir "x.bin")) (ir (rd dir "ir.bin")) (s (iir-sos)) (h (fir-taps))
-         (warm (run-once wl x ir s h))
-         (r (time-loop wl x ir s h (if (fx< reps 1) 1 reps) nil warm))
+         (_warm (f64-vec-len (run-once wl x ir s h)))
+         (r (time-loop wl x ir s h (if (fx< reps 1) 1 reps) nil))
          (ts (sorted (car r) nil))
          (med (nth (fx/ (len ts) 2) ts)))
     (wr dir (cat "out_alien_" (cat wl ".bin")) (cdr r))
