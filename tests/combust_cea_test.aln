@@ -155,10 +155,35 @@
              (mass-action x q (if uv (f64/ q (f64* 10.52 298.15)) (f64/ 1.0 total))))
       (f64- q 0.0) (error "unreachable closure assertion"))))
 
+;; Compares 24 standard-state lanes written at offset off against combust-standard-state.
+(def- std-at-eq ((ref f64-vec) (ws f64-vec) (off i64) (i i64)) -> bool
+  (if (fx>= i 24) t
+    (and (near (f64-vec-ref ws (fx+ off i)) (f64-vec-ref ref i) 1e-14 "standard-state-at! lane")
+         (std-at-eq ref ws off (fx+ i 1)))))
+
+;; Exercises combust-standard-state-at! parity (low/high T), invalid T, bad offset, overlap, and out-of-range status-idx.
+(def- standard-state-at-checks () -> bool
+  (let* ((ref500 (ok (n/combust-standard-state 500.0)))
+         (ws500 (n/combust-standard-state-at! 500.0 4 30 (f64-vec-make 32 -1.0)))
+         (ref2000 (ok (n/combust-standard-state 2000.0)))
+         (ws2000 (n/combust-standard-state-at! 2000.0 0 24 (f64-vec-make 25 -1.0)))
+         (ws-badt (n/combust-standard-state-at! 100.0 0 24 (f64-vec-make 25 -1.0)))
+         (ws-nan (n/combust-standard-state-at! (f64/ 0.0 0.0) 0 24 (f64-vec-make 25 -1.0)))
+         (ws-badoff (n/combust-standard-state-at! 500.0 10 24 (f64-vec-make 25 -1.0)))
+         (ws-ovl (n/combust-standard-state-at! 500.0 4 10 (f64-vec-make 32 -1.0)))
+         (ws-oob (n/combust-standard-state-at! 500.0 0 99 (f64-vec-make 25 7.0))))
+    (and (f64= (f64-vec-ref ws500 30) 0.0) (std-at-eq ref500 ws500 4 0)
+         (f64= (f64-vec-ref ws2000 24) 0.0) (std-at-eq ref2000 ws2000 0 0)
+         (f64= (f64-vec-ref ws-badt 24) 1.0)
+         (f64= (f64-vec-ref ws-nan 24) 1.0)
+         (f64= (f64-vec-ref ws-badoff 24) 1.0)
+         (f64= (f64-vec-ref ws-ovl 10) 1.0)
+         (f64= (f64-vec-ref ws-oob 0) 7.0))))
+
 ;; Reports an exact transcript only after every thermochemical assertion passed.
 (def main () -> str
   (let ((lim (f/combust-default-limits)))
-    (if (and (all-species 0) (formation) (mixing) (inverses 0) (stoich)
+    (if (and (all-species 0) (formation) (mixing) (inverses 0) (stoich) (standard-state-at-checks)
              (wgs 320.0 lim) (wgs 947.0 lim) (wgs 2400.0 lim))
       (let* ((hp (closure (ok (f/combust-flame-hp 'ch4 1.0 298.15 101325.0 3.76 lim)) nil))
              (uv (closure (ok (f/combust-flame-uv 'ch4 1.0 298.15 101325.0 3.76 lim)) t))
