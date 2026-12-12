@@ -12,12 +12,18 @@
 
 (module interp_quad
   (export QuadResult quadresult-p quadresult-value quadresult-abserr quadresult-neval quadresult-nsub quadresult-status
-          QuadFn quad gk15 quad-status-name)
+          QuadFn QuadVecFn quad quad-vec gk15 gk15-vec quad-status-name
+          gk15-nodes16 gk15-val-at gk15-err-at
+          quad-hdr-sift-down quad-hdr-sift-up quad-hdr-resum-val quad-hdr-resum-err
+          quad-hdr-ensure-cap quad-hdr-result quad-validate-args define-quad-avx)
 
   (import result :as res)
 
   ;; Scalar integrand.
   (type QuadFn (fn (f64) f64))
+
+  ;; Vectorized batch integrand: evaluates f at every lane of xs, returning a same-length f64-vec of values.
+  (type QuadVecFn (fn (f64-vec) f64-vec))
 
   ;; Quadrature outcome: estimate, error estimate, integrand calls, subintervals and status (0 converged,
   ;; 1 subinterval cap reached, 2 bisection stalled at roundoff level, 3 non-finite integrand value).
@@ -37,29 +43,80 @@
       ((fx= status 3) "integrand returned a non-finite value")
       (t "unknown")))
 
-  ;; Returns t iff x is neither NaN nor an infinity.
-  (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; Returns t iff x is neither NaN nor an infinity (inlined to avoid boxing).
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
 
-  ;; Magnitude of x (single-f64 def- keeps callers unboxed in H->L lowering).
-  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Branchless magnitude via vmaxsd (preserves NaN; compiles to l.fmax with zero branches).
+  (defmacro absf-m (x) `(let* ((v# ,x) (n# (f64- 0.0 v#))) (if (f64> v# n#) v# n#)))
 
-  ;; QUADPACK error estimate from the Kronrod / Gauss difference err0, resasc and resabs.
-  (def- qk-err ((err0 f64) (resasc f64) (resabs f64)) -> f64
-    (let* ((e1 (if (and (not (f64= resasc 0.0)) (not (f64= err0 0.0)))
-                 (let ((q (f64/ (f64* 200.0 err0) resasc)))
-                   (f64* resasc (if (f64< q 1.0) (f64* q (f64sqrt q)) 1.0)))
-                 err0))
-           (fl (f64* (f64* 50.0 2.220446049250313e-16) resabs)))
-      (if (and (f64> resabs (f64/ 2.2250738585072014e-308 (f64* 50.0 2.220446049250313e-16))) (f64> fl e1)) fl e1)))
+  ;; QUADPACK error estimate from Kronrod/Gauss difference err0, resasc and resabs (inlined, zero boxing).
+  (defmacro qk-err-m (err0 resasc resabs)
+    `(let* ((e0# ,err0) (ra# ,resasc) (rb# ,resabs)
+            (e1# (if (and (not (f64= ra# 0.0)) (not (f64= e0# 0.0)))
+                   (let ((q# (f64/ (f64* 200.0 e0#) ra#)))
+                     (f64* ra# (if (f64< q# 1.0) (f64* q# (f64sqrt q#)) 1.0)))
+                   e0#))
+            (fl# (f64* (f64* 50.0 2.220446049250313e-16) rb#)))
+       (if (and (f64> rb# (f64/ 2.2250738585072014e-308 (f64* 50.0 2.220446049250313e-16))) (f64> fl# e1#)) fl# e1#)))
 
-  ;; Weighted |f - mean| of one node pair (single-f64 def- keeps all partial sums unboxed).
-  (def- dev2 ((w f64) (f1 f64) (f2 f64) (mean f64)) -> f64
-    (f64* w (f64+ (absf (f64- f1 mean)) (absf (f64- f2 mean)))))
+  ;; Weighted |f - mean| of one node pair (inlined, branchless, zero boxing).
+  (defmacro dev2-m (w f1 f2 mean)
+    `(let ((m# ,mean)) (f64* ,w (f64+ (absf-m (f64- ,f1 m#)) (absf-m (f64- ,f2 m#))))))
+
+  ;; Accumulates the 15-point GK15 value and QUADPACK error from 15 unboxed sample values into heap record dst,
+  ;; writing directly into h so loops hoist writability via pwf and using balanced trees to hide FP add latency.
+  (defmacro gk15-finish! (h dst a b hw dh fc a0 b0 a1 b1 a2 b2 a3 b3 a4 b4 a5 b5 a6 b6)
+    `(let* ((resk# (f64+ (f64+ (f64+ (f64* ,fc 0.209482141084727828012999174891714)
+                                     (f64* 0.022935322010529224963732008058970 (f64+ ,a0 ,b0)))
+                               (f64+ (f64* 0.063092092629978553290700663189204 (f64+ ,a1 ,b1))
+                                     (f64* 0.104790010322250183839876322541518 (f64+ ,a2 ,b2))))
+                         (f64+ (f64+ (f64* 0.140653259715525918745189590510238 (f64+ ,a3 ,b3))
+                                     (f64* 0.169004726639267902826583426598550 (f64+ ,a4 ,b4)))
+                               (f64+ (f64* 0.190350578064785409913256402421014 (f64+ ,a5 ,b5))
+                                     (f64* 0.204432940075298892414161999234649 (f64+ ,a6 ,b6))))))
+            (resg# (f64+ (f64+ (f64* ,fc 0.417959183673469387755102040816327)
+                               (f64* 0.129484966168869693270611432679082 (f64+ ,a1 ,b1)))
+                         (f64+ (f64* 0.279705391489276667901467771423780 (f64+ ,a3 ,b3))
+                               (f64* 0.381830050505118944950369775488975 (f64+ ,a5 ,b5)))))
+            (resabs# (f64+ (f64+ (f64+ (absf-m (f64* ,fc 0.209482141084727828012999174891714))
+                                       (f64* 0.022935322010529224963732008058970 (f64+ (absf-m ,a0) (absf-m ,b0))))
+                                 (f64+ (f64* 0.063092092629978553290700663189204 (f64+ (absf-m ,a1) (absf-m ,b1)))
+                                       (f64* 0.104790010322250183839876322541518 (f64+ (absf-m ,a2) (absf-m ,b2)))))
+                           (f64+ (f64+ (f64* 0.140653259715525918745189590510238 (f64+ (absf-m ,a3) (absf-m ,b3)))
+                                       (f64* 0.169004726639267902826583426598550 (f64+ (absf-m ,a4) (absf-m ,b4))))
+                                 (f64+ (f64* 0.190350578064785409913256402421014 (f64+ (absf-m ,a5) (absf-m ,b5)))
+                                       (f64* 0.204432940075298892414161999234649 (f64+ (absf-m ,a6) (absf-m ,b6)))))))
+            (mean# (f64* resk# 0.5))
+            (asc# (f64+ (f64+ (f64+ (f64* 0.209482141084727828012999174891714 (absf-m (f64- ,fc mean#)))
+                                    (dev2-m 0.022935322010529224963732008058970 ,a0 ,b0 mean#))
+                              (f64+ (dev2-m 0.063092092629978553290700663189204 ,a1 ,b1 mean#)
+                                    (dev2-m 0.104790010322250183839876322541518 ,a2 ,b2 mean#)))
+                        (f64+ (f64+ (dev2-m 0.140653259715525918745189590510238 ,a3 ,b3 mean#)
+                                    (dev2-m 0.169004726639267902826583426598550 ,a4 ,b4 mean#))
+                              (f64+ (dev2-m 0.190350578064785409913256402421014 ,a5 ,b5 mean#)
+                                    (dev2-m 0.204432940075298892414161999234649 ,a6 ,b6 mean#)))))
+            (k# (fxshl ,dst 2)))
+       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,h k# ,a) (fx+ k# 1) ,b)
+                                 (fx+ k# 2) (f64* resk# ,hw))
+                    (fx+ k# 3) (qk-err-m (absf-m (f64* (f64- resk# resg#) ,hw)) (f64* ,dh asc#) (f64* ,dh resabs#)))))
+
+  ;; Inline 15-point GK15 reduction from ys[off..off+14] directly into h[dst] (hoists pwf in enclosing loop).
+  (defmacro gk15-from-ys-inline! (ys off a b h dst)
+    `(let* ((hw# (f64- (f64* 0.5 ,b) (f64* 0.5 ,a))) (dh# (absf-m hw#))
+            (fc# (f64-vec-ref ,ys ,off))
+            (a0# (f64-vec-ref ,ys (fx+ ,off 1))) (b0# (f64-vec-ref ,ys (fx+ ,off 2)))
+            (a1# (f64-vec-ref ,ys (fx+ ,off 3))) (b1# (f64-vec-ref ,ys (fx+ ,off 4)))
+            (a2# (f64-vec-ref ,ys (fx+ ,off 5))) (b2# (f64-vec-ref ,ys (fx+ ,off 6)))
+            (a3# (f64-vec-ref ,ys (fx+ ,off 7))) (b3# (f64-vec-ref ,ys (fx+ ,off 8)))
+            (a4# (f64-vec-ref ,ys (fx+ ,off 9))) (b4# (f64-vec-ref ,ys (fx+ ,off 10)))
+            (a5# (f64-vec-ref ,ys (fx+ ,off 11))) (b5# (f64-vec-ref ,ys (fx+ ,off 12)))
+            (a6# (f64-vec-ref ,ys (fx+ ,off 13))) (b6# (f64-vec-ref ,ys (fx+ ,off 14))))
+       (gk15-finish! ,h ,dst ,a ,b hw# dh# fc# a0# b0# a1# b1# a2# b2# a3# b3# a4# b4# a5# b5# a6# b6#)))
 
   ;; One 15-point Gauss-Kronrod panel on [a, b], writing (a, b, value, error) directly into heap record `dst`
-  ;; (zero Seg allocation, zero (values f64 f64) boxing, unboxed f64 parameters).
+  ;; (zero Seg allocation, zero (values f64 f64) boxing, all arithmetic unboxed).
   (def- gk15-into! ((f QuadFn) (a f64) (b f64) (h !f64-vec) (dst i64)) -> !f64-vec
-    (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b))) (hw (f64- (f64* 0.5 b) (f64* 0.5 a))) (dh (absf hw)) (fc (f c))
+    (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b))) (hw (f64- (f64* 0.5 b) (f64* 0.5 a))) (dh (absf-m hw)) (fc (f c))
            (u0 (f64* hw 0.991455371120812639206854697526329)) (u1 (f64* hw 0.949107912342758524526189684047851))
            (u2 (f64* hw 0.864864423359769072789712788640926)) (u3 (f64* hw 0.741531185599394439863864773280788))
            (u4 (f64* hw 0.586087235467691130294144845693013)) (u5 (f64* hw 0.405845151377397166906606412076961))
@@ -67,29 +124,34 @@
            (a0 (f (f64- c u0))) (b0 (f (f64+ c u0))) (a1 (f (f64- c u1))) (b1 (f (f64+ c u1)))
            (a2 (f (f64- c u2))) (b2 (f (f64+ c u2))) (a3 (f (f64- c u3))) (b3 (f (f64+ c u3)))
            (a4 (f (f64- c u4))) (b4 (f (f64+ c u4))) (a5 (f (f64- c u5))) (b5 (f (f64+ c u5)))
-           (a6 (f (f64- c u6))) (b6 (f (f64+ c u6)))
-           (resk (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64* fc 0.209482141084727828012999174891714) (f64* 0.022935322010529224963732008058970 (f64+ a0 b0))) (f64* 0.063092092629978553290700663189204 (f64+ a1 b1)))
-                                                (f64* 0.104790010322250183839876322541518 (f64+ a2 b2))) (f64* 0.140653259715525918745189590510238 (f64+ a3 b3)))
-                                    (f64* 0.169004726639267902826583426598550 (f64+ a4 b4))) (f64* 0.190350578064785409913256402421014 (f64+ a5 b5)))
-                       (f64* 0.204432940075298892414161999234649 (f64+ a6 b6))))
-           (resg (f64+ (f64+ (f64+ (f64* fc 0.417959183673469387755102040816327) (f64* 0.129484966168869693270611432679082 (f64+ a1 b1))) (f64* 0.279705391489276667901467771423780 (f64+ a3 b3))) (f64* 0.381830050505118944950369775488975 (f64+ a5 b5))))
-           (resabs (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (absf (f64* fc 0.209482141084727828012999174891714)) (f64* 0.022935322010529224963732008058970 (f64+ (absf a0) (absf b0))))
-                                                       (f64* 0.063092092629978553290700663189204 (f64+ (absf a1) (absf b1))))
-                                                 (f64* 0.104790010322250183839876322541518 (f64+ (absf a2) (absf b2))))
-                                           (f64* 0.140653259715525918745189590510238 (f64+ (absf a3) (absf b3))))
-                                     (f64* 0.169004726639267902826583426598550 (f64+ (absf a4) (absf b4))))
-                               (f64* 0.190350578064785409913256402421014 (f64+ (absf a5) (absf b5))))
-                         (f64* 0.204432940075298892414161999234649 (f64+ (absf a6) (absf b6)))))
-           (mean (f64* resk 0.5))
-           (asc (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64* 0.209482141084727828012999174891714 (absf (f64- fc mean))) (dev2 0.022935322010529224963732008058970 a0 b0 mean))
-                                                    (dev2 0.063092092629978553290700663189204 a1 b1 mean)) (dev2 0.104790010322250183839876322541518 a2 b2 mean))
-                                        (dev2 0.140653259715525918745189590510238 a3 b3 mean)) (dev2 0.169004726639267902826583426598550 a4 b4 mean))
-                            (dev2 0.190350578064785409913256402421014 a5 b5 mean)) (dev2 0.204432940075298892414161999234649 a6 b6 mean))))
-      (hset h dst a b (f64* resk hw) (qk-err (absf (f64* (f64- resk resg) hw)) (f64* dh asc) (f64* dh resabs)))))
+           (a6 (f (f64- c u6))) (b6 (f (f64+ c u6))))
+      (gk15-finish! h dst a b hw dh fc a0 b0 a1 b1 a2 b2 a3 b3 a4 b4 a5 b5 a6 b6)))
+
+  ;; Pure single-store affine loop writing 15 abscissas c + hw * sgn_xgk[k] into xs[off + k] (auto-vectorizes to AVX2!).
+  (def- fill-xs-avx! ((qtol &f64-vec) (c f64) (hw f64) (xs !f64-vec) (off i64) (k i64)) -> !f64-vec
+    (if (fx>= k 15) xs
+      (fill-xs-avx! qtol c hw (f64-vec-set xs (fx+ off k) (f64+ c (f64* hw (f64-vec-ref qtol (fx+ k 3))))) off (fx+ k 1))))
+
+  ;; Evaluates a 15-point GK15 panel from ys[off..off+14] into heap record dst.
+  (def- gk15-from-ys-at! ((ys &f64-vec) (off i64) (a f64) (b f64) (h !f64-vec) (dst i64)) -> !f64-vec
+    (if (fx< (f64-vec-len ys) (fx+ off 15))
+      (hset h dst a b (f64/ 0.0 0.0) (f64/ 0.0 0.0))
+      (gk15-from-ys-inline! ys off a b h dst)))
 
   ;; One 15-point Gauss-Kronrod panel on [a, b]: (value . QUADPACK error estimate); NaN when f is not finite.
   (def gk15 ((f QuadFn) (a f64) (b f64)) -> (pair f64 f64)
     (let (((tmp !f64-vec) (gk15-into! f a b (f64-vec-make 4 0.0) 0)))
+      (cons (f64-vec-ref tmp 2) (f64-vec-ref tmp 3))))
+
+  ;; One vectorized 15-point Gauss-Kronrod panel on [a, b]: (value . QUADPACK error estimate); NaN on non-finite/wrong len.
+  (def gk15-vec ((f QuadVecFn) (a f64) (b f64)) -> (pair f64 f64)
+    (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b))) (hw (f64- (f64* 0.5 b) (f64* 0.5 a)))
+           (qtol (make-qtol 0.0 0.0 1))
+           (xs (fill-xs-avx! qtol c hw (f64-vec-make 15 0.0) 0 0))
+           (ys (f xs))
+           ((tmp !f64-vec) (if (fx= (f64-vec-len ys) 15)
+                             (gk15-from-ys-at! ys 0 a b (f64-vec-make 4 0.0) 0)
+                             (hset (f64-vec-make 4 0.0) 0 a b (f64/ 0.0 0.0) (f64/ 0.0 0.0)))))
       (cons (f64-vec-ref tmp 2) (f64-vec-ref tmp 3))))
 
   ;; Writes subinterval record i (bounds, value, error) into the flat heap (4 lanes per record).
@@ -134,75 +196,153 @@
         (let* ((lim1 (fx+ limit 1)) (c2 (fxshl cap 1)) (ncap (if (fx< c2 lim1) c2 lim1)))
           (hcopy! (f64-vec-make (fxshl ncap 2) 0.0) h 0 (fxshl n 2))))))
 
-  ;; Problem constants of one adaptive run: the (transformed) integrand, tolerances and the subinterval cap.
-  (struct QuadCfg
-    (g QuadFn)
-    (epsabs f64)
-    (epsrel f64)
-    (limit i64))
-
   ;; Result for n subintervals (every bisection evaluates two 15-point panels, so neval = 15 (2 n - 1)).
   (def- result-of ((val f64) (err f64) (n i64) (status i64)) -> QuadResult
     (make-quadresult val err (fx* 15 (fx- (fxshl n 1) 1)) n status))
 
-  ;; Tolerance max(epsabs, epsrel * |val|).
-  (def- tol-of ((cfg QuadCfg) (val f64)) -> f64
-    (let ((rt (f64* (quadcfg-epsrel cfg) (absf val))))
-      (if (f64> rt (quadcfg-epsabs cfg)) rt (quadcfg-epsabs cfg))))
+  ;; Tolerance max(epsabs, epsrel * |val|) (inlined, zero boxing).
+  (defmacro tol-m (epsabs epsrel val)
+    `(let ((rt# (f64* ,epsrel (absf-m ,val)))) (if (f64> rt# ,epsabs) rt# ,epsabs)))
 
-  ;; Sums exact record values and errors over borrowed heap records [i, n) (self-tail, O(1) Wasm32 stack).
-  (def- resum-totals ((h &f64-vec) (i i64) (n i64) (val f64) (err f64)) -> (pair f64 f64)
-    (if (fx< i n)
-      (let* ((k (fxshl i 2)) (v (f64-vec-ref h (fx+ k 2))) (e (f64-vec-ref h (fx+ k 3))))
-        (resum-totals h (fx+ i 1) n (f64+ val v) (f64+ err e)))
-      (cons val err)))
+  ;; Sums exact record values over borrowed heap records [i, n) (unboxed f64 return, O(1) stack).
+  (def- resum-val ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx< i n) (resum-val h (fx+ i 1) n (f64+ acc (f64-vec-ref h (fx+ (fxshl i 2) 2)))) acc))
 
-  ;; Exact totals for a bisection that stalled at roundoff level (status 2).
-  (def- stall ((h &f64-vec) (i i64) (n i64) (val f64) (err f64)) -> QuadResult
-    (let ((pr (resum-totals h i n val err))) (result-of (car pr) (cdr pr) n 2)))
+  ;; Sums exact record errors over borrowed heap records [i, n) (unboxed f64 return, O(1) stack).
+  (def- resum-err ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx< i n) (resum-err h (fx+ i 1) n (f64+ acc (f64-vec-ref h (fx+ (fxshl i 2) 3)))) acc))
 
-  ;; Adaptive subdivision loop using pure self-tail recursion (O(1) Wasm32 stack).
-  (def- adapt ((cfg QuadCfg) (h !f64-vec) (n i64) (val f64) (err f64)) -> QuadResult
-    (let* ((need-resum (or (not (and (finite-p val) (finite-p err))) (not (f64> err (tol-of cfg val)))
-                           (fx>= n (quadcfg-limit cfg))))
-           (pr (if need-resum (resum-totals h 0 n 0.0 0.0) (cons val err)))
-           (v0 (car pr)) (e0 (cdr pr)))
+  ;; Packs invariant tolerances and signed 15-point GK15 nodes [epsabs epsrel limit 0 -x0 +x0 ... -x6 +x6].
+  (def- make-qtol ((epsabs f64) (epsrel f64) (limit i64)) -> f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 18 0.0)
+          0 epsabs) 1 epsrel) 2 (f64 limit)) 3 0.0)
+          4 -0.991455371120812639206854697526329) 5 0.991455371120812639206854697526329)
+          6 -0.949107912342758524526189684047851) 7 0.949107912342758524526189684047851)
+          8 -0.864864423359769072789712788640926) 9 0.864864423359769072789712788640926)
+          10 -0.741531185599394439863864773280788) 11 0.741531185599394439863864773280788)
+          12 -0.586087235467691130294144845693013) 13 0.586087235467691130294144845693013)
+          14 -0.405845151377397166906606412076961) 15 0.405845151377397166906606412076961)
+          16 -0.207784955007898467600689403773245) 17 0.207784955007898467600689403773245))
+
+  ;; Inline fast-guard before sift-down: skips function call when root already dominates both children.
+  (defmacro maybe-sift-down (h n le)
+    `(let (((h# !f64-vec) ,h) (n# ,n) (le# ,le))
+       (if (and (fx> n# 1)
+                (or (f64> (f64-vec-ref h# 7) le#)
+                    (and (fx> n# 2) (f64> (f64-vec-ref h# 11) le#))))
+         (sift-down h# 0 n#) h#)))
+
+  ;; Inline fast-guard before sift-up: skips function call when leaf error does not exceed its parent.
+  (defmacro maybe-sift-up (h n re)
+    `(let (((h# !f64-vec) ,h) (n# ,n) (re# ,re))
+       (if (f64> re# (f64-vec-ref h# (fx+ (fxshl (fxshr (fx- n# 1) 1) 2) 3)))
+         (sift-up h# n#) h#)))
+
+  ;; Adaptive subdivision loop for scalar integrand (6 params -> val and err stay unboxed f64 in XMM registers).
+  (def- adapt ((g QuadFn) (qtol f64-vec) (h !f64-vec) (n i64) (val f64) (err f64)) -> QuadResult
+    (let* ((epsabs (f64-vec-ref qtol 0)) (epsrel (f64-vec-ref qtol 1)) (limit (f64->int (f64-vec-ref qtol 2)))
+           (need-resum (or (not (and (fin? val) (fin? err))) (not (f64> err (tol-m epsabs epsrel val))) (fx>= n limit)))
+           (v0 (if need-resum (resum-val h 0 n 0.0) val))
+           (e0 (if need-resum (resum-err h 0 n 0.0) err)))
       (cond
-        ((and need-resum (not (and (finite-p v0) (finite-p e0)))) (result-of v0 e0 n 3))
-        ((and need-resum (not (f64> e0 (tol-of cfg v0)))) (result-of v0 e0 n 0))
-        ((and need-resum (fx>= n (quadcfg-limit cfg))) (result-of v0 e0 n 1))
+        ((and need-resum (not (and (fin? v0) (fin? e0)))) (result-of v0 e0 n 3))
+        ((and need-resum (not (f64> e0 (tol-m epsabs epsrel v0)))) (result-of v0 e0 n 0))
+        ((and need-resum (fx>= n limit)) (result-of v0 e0 n 1))
         (t
          (let* ((a (f64-vec-ref h 0)) (b (f64-vec-ref h 1))
                 (wv (f64-vec-ref h 2)) (we (f64-vec-ref h 3))
                 (mid (f64+ (f64* 0.5 a) (f64* 0.5 b))))
            (if (or (not (f64> mid a)) (not (f64< mid b)) (f64= we 0.0))
-             (stall h 0 n 0.0 0.0)
-             (let* ((g (quadcfg-g cfg))
-                    ((h0 !f64-vec) (ensure-cap h n (quadcfg-limit cfg)))
+             (result-of (resum-val h 0 n 0.0) (resum-err h 0 n 0.0) n 2)
+             (let* (((h0 !f64-vec) (ensure-cap h n limit))
                     ((h1 !f64-vec) (gk15-into! g a mid h0 0))
                     (lv (f64-vec-ref h1 2)) (le (f64-vec-ref h1 3))
-                    ((h2 !f64-vec) (gk15-into! g mid b (sift-down h1 0 n) n))
+                    ((h1s !f64-vec) (maybe-sift-down h1 n le))
+                    ((h2 !f64-vec) (gk15-into! g mid b h1s n))
                     (kn (fxshl n 2)) (rv (f64-vec-ref h2 (fx+ kn 2))) (re (f64-vec-ref h2 (fx+ kn 3)))
-                    ((h3 !f64-vec) (sift-up h2 n))
-                    (n1 (fx+ n 1)))
-               (if (f64> we (f64* 0.25 e0))
-                 (let* ((pr2 (resum-totals h3 0 n1 0.0 0.0)) (v1 (car pr2)) (e1 (cdr pr2)))
-                   (cond
-                     ((not (and (finite-p v1) (finite-p e1))) (result-of v1 e1 n1 3))
-                     ((not (f64> e1 (tol-of cfg v1))) (result-of v1 e1 n1 0))
-                     ((fx>= n1 (quadcfg-limit cfg)) (result-of v1 e1 n1 1))
-                     (t (adapt cfg h3 n1 v1 e1))))
-                 (adapt cfg h3 n1 (f64+ (f64- v0 wv) (f64+ lv rv))
-                        (f64+ (f64- e0 we) (f64+ le re)))))))))))
+                    ((h3 !f64-vec) (maybe-sift-up h2 n re))
+                    (n1 (fx+ n 1))
+                    (v1 (f64+ (f64- v0 wv) (f64+ lv rv)))
+                    (e1 (if (f64> we (f64* 0.25 e0)) (resum-err h3 0 n1 0.0) (f64+ (f64- e0 we) (f64+ le re)))))
+               (adapt g qtol h3 n1 v1 e1))))))))
 
-  ;; Integrates f over [a, b] (either bound may be infinite, b < a flips the sign) to max(epsabs, epsrel * |I|)
+  ;; Adaptive subdivision loop for vectorized batch integrand (6 params -> val and err stay unboxed f64;
+  ;; evaluates both child panels = 30 nodes in ONE vectorized call, zero per-node boxing).
+  (def- adapt-vec ((g QuadVecFn) (qtol f64-vec) (h !f64-vec) (n i64) (val f64) (err f64)) -> QuadResult
+    (let* ((epsabs (f64-vec-ref qtol 0)) (epsrel (f64-vec-ref qtol 1)) (limit (f64->int (f64-vec-ref qtol 2)))
+           (need-resum (or (not (and (fin? val) (fin? err))) (not (f64> err (tol-m epsabs epsrel val))) (fx>= n limit)))
+           (v0 (if need-resum (resum-val h 0 n 0.0) val))
+           (e0 (if need-resum (resum-err h 0 n 0.0) err)))
+      (cond
+        ((and need-resum (not (and (fin? v0) (fin? e0)))) (result-of v0 e0 n 3))
+        ((and need-resum (not (f64> e0 (tol-m epsabs epsrel v0)))) (result-of v0 e0 n 0))
+        ((and need-resum (fx>= n limit)) (result-of v0 e0 n 1))
+        (t
+         (let* ((a (f64-vec-ref h 0)) (b (f64-vec-ref h 1))
+                (wv (f64-vec-ref h 2)) (we (f64-vec-ref h 3))
+                (mid (f64+ (f64* 0.5 a) (f64* 0.5 b))))
+           (if (or (not (f64> mid a)) (not (f64< mid b)) (f64= we 0.0))
+             (result-of (resum-val h 0 n 0.0) (resum-err h 0 n 0.0) n 2)
+             (let* (((h0 !f64-vec) (ensure-cap h n limit))
+                    (cl (f64+ (f64* 0.5 a) (f64* 0.5 mid))) (hwl (f64- (f64* 0.5 mid) (f64* 0.5 a)))
+                    (cr (f64+ (f64* 0.5 mid) (f64* 0.5 b))) (hwr (f64- (f64* 0.5 b) (f64* 0.5 mid)))
+                    (xs (fill-xs-avx! qtol cr hwr (fill-xs-avx! qtol cl hwl (f64-vec-make 30 0.0) 0 0) 15 0))
+                    (ys (g xs))
+                    (ok-len (fx= (f64-vec-len ys) 30))
+                    ((h1 !f64-vec) (if ok-len (gk15-from-ys-inline! ys 0 a mid h0 0)
+                                              (hset h0 0 a mid (f64/ 0.0 0.0) (f64/ 0.0 0.0))))
+                    (lv (f64-vec-ref h1 2)) (le (f64-vec-ref h1 3))
+                    ((h1s !f64-vec) (maybe-sift-down h1 n le))
+                    ((h2 !f64-vec) (if ok-len (gk15-from-ys-inline! ys 15 mid b h1s n)
+                                              (hset h1s n mid b (f64/ 0.0 0.0) (f64/ 0.0 0.0))))
+                    (kn (fxshl n 2)) (rv (f64-vec-ref h2 (fx+ kn 2))) (re (f64-vec-ref h2 (fx+ kn 3)))
+                    ((h3 !f64-vec) (maybe-sift-up h2 n re))
+                    (n1 (fx+ n 1))
+                    (v1 (f64+ (f64- v0 wv) (f64+ lv rv)))
+                    (e1 (if (f64> we (f64* 0.25 e0)) (resum-err h3 0 n1 0.0) (f64+ (f64- e0 we) (f64+ le re)))))
+               (adapt-vec g qtol h3 n1 v1 e1))))))))
+
+  ;; Maps u in (0, 1] -> x = a + (1-u)/u into out for semi-infinite [a, +Inf).
+  (def- map-inf-hi! ((us &f64-vec) (xs !f64-vec) (a f64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) xs
+      (let ((u (f64-vec-ref us i)))
+        (map-inf-hi! us (f64-vec-set xs i (if (f64> u 0.0) (f64+ a (f64/ (f64- 1.0 u) u)) 0.0)) a (fx+ i 1) n))))
+
+  ;; Maps u in (0, 1] -> x = b - (1-u)/u into out for semi-infinite (-Inf, b].
+  (def- map-inf-lo! ((us &f64-vec) (xs !f64-vec) (b f64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) xs
+      (let ((u (f64-vec-ref us i)))
+        (map-inf-lo! us (f64-vec-set xs i (if (f64> u 0.0) (f64- b (f64/ (f64- 1.0 u) u)) 0.0)) b (fx+ i 1) n))))
+
+  ;; Maps u in (0, 1] -> x = +/-(1-u)/u into out (sgn = +1 or -1) for doubly-infinite (-Inf, +Inf).
+  (def- map-inf-both! ((us &f64-vec) (xs !f64-vec) (sgn f64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) xs
+      (let ((u (f64-vec-ref us i)))
+        (map-inf-both! us (f64-vec-set xs i (if (f64> u 0.0) (f64* sgn (f64/ (f64- 1.0 u) u)) 0.0)) sgn (fx+ i 1) n))))
+
+  ;; Scales ys[i] /= u[i]^2 (0 when u <= 0) into out for semi-infinite Jacobian.
+  (def- scale-inf-jac! ((us &f64-vec) (ys &f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((u (f64-vec-ref us i)))
+        (scale-inf-jac! us ys (f64-vec-set out i (if (f64> u 0.0) (f64/ (f64/ (f64-vec-ref ys i) u) u) 0.0)) (fx+ i 1) n))))
+
+  ;; Combines (yp[i] + ym[i]) / u[i]^2 into out for doubly-infinite Jacobian.
+  (def- scale-inf-both! ((us &f64-vec) (yp &f64-vec) (ym &f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((u (f64-vec-ref us i)))
+        (scale-inf-both! us yp ym (f64-vec-set out i (if (f64> u 0.0) (f64/ (f64/ (f64+ (f64-vec-ref yp i) (f64-vec-ref ym i)) u) u) 0.0))
+                         (fx+ i 1) n))))
+
+  ;; Integrates scalar f over [a, b] (either bound may be infinite, b < a flips the sign) to max(epsabs, epsrel * |I|)
   ;; with at most `limit` subintervals; Err only for invalid bounds or tolerances.
   (def quad ((f QuadFn) (a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64)) -> (res/Result QuadResult str)
     (let* ((inf (f64/ 1.0 0.0))
            (ninf (f64- 0.0 inf)))
       (cond
         ((or (not (f64= a a)) (not (f64= b b))) (res/Err "quad: bounds must not be NaN"))
-        ((not (and (finite-p epsabs) (finite-p epsrel))) (res/Err "quad: tolerances must be finite"))
+        ((not (and (fin? epsabs) (fin? epsrel))) (res/Err "quad: tolerances must be finite"))
         ((or (f64< epsabs 0.0) (f64< epsrel 0.0)) (res/Err "quad: tolerances must be non-negative"))
         ((and (not (f64> epsabs 0.0)) (f64< epsrel 1.1102230246251565e-14))
          (res/Err "quad: need epsabs > 0 or epsrel >= 50 * machine epsilon"))
@@ -230,10 +370,354 @@
                 (lim1 (fx+ limit 1)) (init-cap (if (fx< 16 lim1) 16 lim1))
                 ((h0 !f64-vec) (gk15-into! g lo hi (f64-vec-make (fxshl init-cap 2) 0.0) 0))
                 (v0 (f64-vec-ref h0 2)) (e0 (f64-vec-ref h0 3))
-                (rt (f64* epsrel (absf v0))) (tol (if (f64> rt epsabs) rt epsabs)))
+                (tol (tol-m epsabs epsrel v0)))
            (cond
-             ((not (and (finite-p v0) (finite-p e0))) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 3)))
+             ((not (and (fin? v0) (fin? e0))) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 3)))
              ((not (f64> e0 tol)) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 0)))
              ((fx<= limit 1) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 1)))
-             (t (res/Ok (adapt (make-quadcfg g epsabs epsrel limit) h0 1 v0 e0)))))))))
+             (t (res/Ok (adapt g (make-qtol epsabs epsrel limit) h0 1 v0 e0)))))))))
+
+  ;; Adaptive GK15 quadrature for a vectorized batch integrand f(xs) -> ys (evaluates 15 initial / 30 child nodes
+  ;; per call with zero per-node f64 boxing; bit-identical semantics and error rules to `quad`).
+  (def quad-vec ((f QuadVecFn) (a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64)) -> (res/Result QuadResult str)
+    (let* ((inf (f64/ 1.0 0.0)) (ninf (f64- 0.0 inf)))
+      (cond
+        ((or (not (f64= a a)) (not (f64= b b))) (res/Err "quad: bounds must not be NaN"))
+        ((not (and (fin? epsabs) (fin? epsrel))) (res/Err "quad: tolerances must be finite"))
+        ((or (f64< epsabs 0.0) (f64< epsrel 0.0)) (res/Err "quad: tolerances must be non-negative"))
+        ((and (not (f64> epsabs 0.0)) (f64< epsrel 1.1102230246251565e-14))
+         (res/Err "quad: need epsabs > 0 or epsrel >= 50 * machine epsilon"))
+        ((or (fx< limit 1) (fx> limit 10000)) (res/Err "quad: limit must be in [1, 10000]"))
+        ((f64= a b) (res/Ok (make-quadresult 0.0 0.0 0 0 0)))
+        ((f64< b a)
+         (match (quad-vec f b a epsabs epsrel limit)
+           ((res/Err e) (res/Err e))
+           ((res/Ok q) (res/Ok (make-quadresult (f64- 0.0 (quadresult-value q)) (quadresult-abserr q) (quadresult-neval q)
+                                                (quadresult-nsub q) (quadresult-status q))))))
+        (t
+         (let* ((g (cond
+                     ((and (f64= a ninf) (f64= b inf))
+                      (lambda ((us f64-vec)) -> f64-vec
+                        (let* ((n (f64-vec-len us))
+                               (yp (f (map-inf-both! us (f64-vec-make n 0.0) 1.0 0 n)))
+                               (ym (f (map-inf-both! us (f64-vec-make n 0.0) -1.0 0 n))))
+                          (if (and (fx= (f64-vec-len yp) n) (fx= (f64-vec-len ym) n))
+                            (scale-inf-both! us yp ym (f64-vec-make n 0.0) 0 n)
+                            (f64-vec-make 0 0.0)))))
+                     ((f64= b inf)
+                      (lambda ((us f64-vec)) -> f64-vec
+                        (let* ((n (f64-vec-len us))
+                               (yp (f (map-inf-hi! us (f64-vec-make n 0.0) a 0 n))))
+                          (if (fx= (f64-vec-len yp) n)
+                            (scale-inf-jac! us yp (f64-vec-make n 0.0) 0 n)
+                            (f64-vec-make 0 0.0)))))
+                     ((f64= a ninf)
+                      (lambda ((us f64-vec)) -> f64-vec
+                        (let* ((n (f64-vec-len us))
+                               (yp (f (map-inf-lo! us (f64-vec-make n 0.0) b 0 n))))
+                          (if (fx= (f64-vec-len yp) n)
+                            (scale-inf-jac! us yp (f64-vec-make n 0.0) 0 n)
+                            (f64-vec-make 0 0.0)))))
+                     (t f)))
+                (lo (if (or (f64= a ninf) (f64= b inf)) 0.0 a))
+                (hi (if (or (f64= a ninf) (f64= b inf)) 1.0 b))
+                (lim1 (fx+ limit 1)) (init-cap (if (fx< 32 lim1) 32 lim1))
+                (qtol (make-qtol epsabs epsrel limit))
+                (c0 (f64+ (f64* 0.5 lo) (f64* 0.5 hi))) (hw0 (f64- (f64* 0.5 hi) (f64* 0.5 lo)))
+                (xs0 (fill-xs-avx! qtol c0 hw0 (f64-vec-make 15 0.0) 0 0))
+                (ys0 (g xs0))
+                ((h0 !f64-vec) (if (fx= (f64-vec-len ys0) 15)
+                                 (gk15-from-ys-at! ys0 0 lo hi (f64-vec-make (fxshl init-cap 2) 0.0) 0)
+                                 (hset (f64-vec-make (fxshl init-cap 2) 0.0) 0 lo hi (f64/ 0.0 0.0) (f64/ 0.0 0.0))))
+                (v0 (f64-vec-ref h0 2)) (e0 (f64-vec-ref h0 3))
+                (tol (tol-m epsabs epsrel v0)))
+           (cond
+             ((not (and (fin? v0) (fin? e0))) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 3)))
+             ((not (f64> e0 tol)) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 0)))
+             ((fx<= limit 1) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 1)))
+             (t (res/Ok (adapt-vec g qtol h0 1 v0 e0)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared AVX2 GK15 helpers & compile-time specialization macro `define-quad-avx`
+  ;; ---------------------------------------------------------------------------
+
+  ;; 16-lane GK15 signed abscissa table [0, -x0, +x0, ..., -x6, +x6, 0] for length-indexed AVX2 evaluation.
+  (def gk15-nodes16 () -> (f64-vec 16)
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+        (f64-vec-make 16 0.0)
+        1 -0.991455371120812639206854697526329) 2 0.991455371120812639206854697526329)
+        3 -0.949107912342758524526189684047851) 4 0.949107912342758524526189684047851)
+        5 -0.864864423359769072789712788640926) 6 0.864864423359769072789712788640926)
+        7 -0.741531185599394439863864773280788) 8 0.741531185599394439863864773280788)
+        9 -0.586087235467691130294144845693013) 10 0.586087235467691130294144845693013)
+        11 -0.405845151377397166906606412076961) 12 0.405845151377397166906606412076961)
+        13 -0.207784955007898467600689403773245) 14 0.207784955007898467600689403773245))
+
+  ;; Weighted |ys[i] - mean| + |ys[j] - mean| (zero-spill, branchless vmaxsd).
+  (defmacro dev2-at (w ys i j mean)
+    `(let ((m# ,mean)) (f64* ,w (f64+ (absf-m (f64- (f64-vec-ref ,ys ,i) m#)) (absf-m (f64- (f64-vec-ref ,ys ,j) m#))))))
+
+  ;; Weighted |ys[i]| + |ys[j]| (zero-spill, branchless vmaxsd).
+  (defmacro abs2-at (w ys i j)
+    `(f64* ,w (f64+ (absf-m (f64-vec-ref ,ys ,i)) (absf-m (f64-vec-ref ,ys ,j)))))
+
+  ;; Computes unscaled 15-point Kronrod rule sum resk from ys[off..off+14] (zero vec writes, unboxed f64 return).
+  (def gk15-val-at ((ys &f64-vec) (off i64)) -> f64
+    (let* ((fc (f64-vec-ref ys off))
+           (s1 (f64+ (f64-vec-ref ys (fx+ off 3)) (f64-vec-ref ys (fx+ off 4))))
+           (s3 (f64+ (f64-vec-ref ys (fx+ off 7)) (f64-vec-ref ys (fx+ off 8))))
+           (s5 (f64+ (f64-vec-ref ys (fx+ off 11)) (f64-vec-ref ys (fx+ off 12)))))
+      (f64+ (f64+ (f64+ (f64* fc 0.209482141084727828012999174891714)
+                        (f64* 0.022935322010529224963732008058970 (f64+ (f64-vec-ref ys (fx+ off 1)) (f64-vec-ref ys (fx+ off 2)))))
+                  (f64+ (f64* 0.063092092629978553290700663189204 s1)
+                        (f64* 0.104790010322250183839876322541518 (f64+ (f64-vec-ref ys (fx+ off 5)) (f64-vec-ref ys (fx+ off 6))))))
+            (f64+ (f64+ (f64* 0.140653259715525918745189590510238 s3)
+                        (f64* 0.169004726639267902826583426598550 (f64+ (f64-vec-ref ys (fx+ off 9)) (f64-vec-ref ys (fx+ off 10)))))
+                  (f64+ (f64* 0.190350578064785409913256402421014 s5)
+                        (f64* 0.204432940075298892414161999234649 (f64+ (f64-vec-ref ys (fx+ off 13)) (f64-vec-ref ys (fx+ off 14)))))))))
+
+  ;; Computes exact QUADPACK QK15 error estimate from ys[off..off+14], resk, and dh = |hw| (skips resabs via exact
+  ;; triangle-inequality bound whenever 50*eps*(resasc + |val|) <= e1; zero vec writes, unboxed f64 return).
+  (def gk15-err-at ((ys &f64-vec) (off i64) (resk f64) (dh f64)) -> f64
+    (let* ((fc (f64-vec-ref ys off))
+           (resg (f64+ (f64+ (f64* fc 0.417959183673469387755102040816327)
+                             (f64* 0.129484966168869693270611432679082 (f64+ (f64-vec-ref ys (fx+ off 3)) (f64-vec-ref ys (fx+ off 4)))))
+                       (f64+ (f64* 0.279705391489276667901467771423780 (f64+ (f64-vec-ref ys (fx+ off 7)) (f64-vec-ref ys (fx+ off 8))))
+                             (f64* 0.381830050505118944950369775488975 (f64+ (f64-vec-ref ys (fx+ off 11)) (f64-vec-ref ys (fx+ off 12)))))))
+           (mean (f64* resk 0.5))
+           (asc (f64+ (f64+ (f64+ (f64* 0.209482141084727828012999174891714 (absf-m (f64- fc mean)))
+                                  (dev2-at 0.022935322010529224963732008058970 ys (fx+ off 1) (fx+ off 2) mean))
+                            (f64+ (dev2-at 0.063092092629978553290700663189204 ys (fx+ off 3) (fx+ off 4) mean)
+                                  (dev2-at 0.104790010322250183839876322541518 ys (fx+ off 5) (fx+ off 6) mean)))
+                      (f64+ (f64+ (dev2-at 0.140653259715525918745189590510238 ys (fx+ off 7) (fx+ off 8) mean)
+                                  (dev2-at 0.169004726639267902826583426598550 ys (fx+ off 9) (fx+ off 10) mean))
+                            (f64+ (dev2-at 0.190350578064785409913256402421014 ys (fx+ off 11) (fx+ off 12) mean)
+                                  (dev2-at 0.204432940075298892414161999234649 ys (fx+ off 13) (fx+ off 14) mean)))))
+           (e0 (absf-m (f64- resk resg)))
+           (e1r (if (and (not (f64= asc 0.0)) (not (f64= e0 0.0)))
+                  (let ((e200 (f64* 200.0 e0)))
+                    (if (f64< e200 asc) (let ((q (f64/ e200 asc))) (f64* e200 (f64sqrt q))) asc))
+                  e0))
+           (e1 (f64* dh e1r))
+           (ub (f64* 1.01 (f64* dh (f64+ asc (absf-m resk))))))
+      (if (and (fin? ub) (not (f64> (f64* 1.1102230246251565e-14 ub) e1)))
+        e1
+        (let* ((ra (f64+ (f64+ (f64+ (absf-m (f64* fc 0.209482141084727828012999174891714))
+                                     (abs2-at 0.022935322010529224963732008058970 ys (fx+ off 1) (fx+ off 2)))
+                               (f64+ (abs2-at 0.063092092629978553290700663189204 ys (fx+ off 3) (fx+ off 4))
+                                     (abs2-at 0.104790010322250183839876322541518 ys (fx+ off 5) (fx+ off 6))))
+                         (f64+ (f64+ (abs2-at 0.140653259715525918745189590510238 ys (fx+ off 7) (fx+ off 8))
+                                     (abs2-at 0.169004726639267902826583426598550 ys (fx+ off 9) (fx+ off 10)))
+                               (f64+ (abs2-at 0.190350578064785409913256402421014 ys (fx+ off 11) (fx+ off 12))
+                                     (abs2-at 0.204432940075298892414161999234649 ys (fx+ off 13) (fx+ off 14))))))
+               (resabs (f64* dh ra))
+               (fl (f64* 1.1102230246251565e-14 resabs)))
+          (if (and (f64> resabs 2.004168360008973e-294) (f64> fl e1)) fl e1)))))
+
+  ;; Swaps headered-heap records i and j (records start at lane 8: k = 8 + 4*i).
+  (def- hdr-swap ((h !f64-vec) (i i64) (j i64)) -> !f64-vec
+    (let* ((ki (fx+ 8 (fxshl i 2))) (kj (fx+ 8 (fxshl j 2)))
+           (a0 (f64-vec-ref h ki)) (a1 (f64-vec-ref h (fx+ ki 1))) (a2 (f64-vec-ref h (fx+ ki 2))) (a3 (f64-vec-ref h (fx+ ki 3)))
+           (b0 (f64-vec-ref h kj)) (b1 (f64-vec-ref h (fx+ kj 1))) (b2 (f64-vec-ref h (fx+ kj 2))) (b3 (f64-vec-ref h (fx+ kj 3))))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h ki b0) (fx+ ki 1) b1) (fx+ ki 2) b2) (fx+ ki 3) b3)
+        kj a0) (fx+ kj 1) a1) (fx+ kj 2) a2) (fx+ kj 3) a3)))
+
+  ;; Restores max-error heap order upward from record i in an 8-lane-headered heap.
+  (def quad-hdr-sift-up ((h !f64-vec) (i i64)) -> !f64-vec
+    (if (fx<= i 0) h
+      (let ((pa (fxshr (fx- i 1) 1)))
+        (if (f64< (f64-vec-ref h (fx+ 11 (fxshl pa 2))) (f64-vec-ref h (fx+ 11 (fxshl i 2))))
+          (quad-hdr-sift-up (hdr-swap h i pa) pa) h))))
+
+  ;; Restores max-error heap order downward from record i among n records in an 8-lane-headered heap.
+  (def quad-hdr-sift-down ((h !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (let* ((l (fx+ (fxshl i 1) 1)) (r (fx+ l 1))
+           (c (if (and (fx< r n) (f64> (f64-vec-ref h (fx+ 11 (fxshl r 2))) (f64-vec-ref h (fx+ 11 (fxshl l 2))))) r l)))
+      (if (and (fx< c n) (f64> (f64-vec-ref h (fx+ 11 (fxshl c 2))) (f64-vec-ref h (fx+ 11 (fxshl i 2)))))
+        (quad-hdr-sift-down (hdr-swap h i c) c n) h)))
+
+  ;; Exact sum of record values in an 8-lane-headered heap [i, n).
+  (def quad-hdr-resum-val ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx< i n) (quad-hdr-resum-val h (fx+ i 1) n (f64+ acc (f64-vec-ref h (fx+ 10 (fxshl i 2))))) acc))
+
+  ;; Exact sum of record errors in an 8-lane-headered heap [i, n).
+  (def quad-hdr-resum-err ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx< i n) (quad-hdr-resum-err h (fx+ i 1) n (f64+ acc (f64-vec-ref h (fx+ 11 (fxshl i 2))))) acc))
+
+  ;; Grows an 8-lane-headered heap on demand so record n fits (doubles capacity up to limit + 1).
+  (def quad-hdr-ensure-cap ((h !f64-vec) (n i64) (limit i64)) -> !f64-vec
+    (let ((cap (fxshr (fx- (f64-vec-len h) 8) 2)))
+      (if (fx< n cap) h
+        (let* ((lim1 (fx+ limit 1)) (c2 (fxshl (if (fx< cap 16) 16 cap) 1)) (ncap (if (fx< c2 lim1) c2 lim1)))
+          (hcopy! (f64-vec-make (fx+ 8 (fxshl ncap 2)) 0.0) h 0 (fx+ 8 (fxshl n 2)))))))
+
+  ;; Validates finite bounds, tolerances and limit for specialized quadrature; returns "" on success.
+  (def quad-validate-args ((a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64)) -> str
+    (cond
+      ((or (not (fin? a)) (not (fin? b))) "quad: bounds must be finite")
+      ((not (and (fin? epsabs) (fin? epsrel))) "quad: tolerances must be finite")
+      ((or (f64< epsabs 0.0) (f64< epsrel 0.0)) "quad: tolerances must be non-negative")
+      ((and (not (f64> epsabs 0.0)) (f64< epsrel 1.1102230246251565e-14))
+       "quad: need epsabs > 0 or epsrel >= 50 * machine epsilon")
+      ((or (fx< limit 1) (fx> limit 10000)) "quad: limit must be in [1, 10000]")
+      (t "")))
+
+  ;; Builds a QuadResult from the output header slots h[4..7] = [val, err, nsub, status].
+  (def quad-hdr-result ((h &f64-vec)) -> QuadResult
+    (let ((n (f64->int (f64-vec-ref h 6))) (st (f64->int (f64-vec-ref h 7))))
+      (make-quadresult (f64-vec-ref h 4) (f64-vec-ref h 5) (if (fx= n 0) 0 (fx* 15 (fx- (fxshl n 1) 1))) n st)))
+
+  ;; Compile-time specialized adaptive GK15 generator (Alien equivalent of Rust's generic `quad<F: Fn(f64)->f64>`).
+  ;; Defines `(name ctx a b epsabs epsrel limit) -> (res/Result QuadResult str)` and reusable-workspace
+  ;; `(into-name ctx tab a b epsabs epsrel limit h) -> !f64-vec` using 256-bit AVX2 integrand evaluation,
+  ;; local unboxed GK15 helpers, hoisted pwf heap writes, and bit-exact QUADPACK error/resum semantics.
+  (defmacro define-quad-avx (name into-name eval-lo eval-hi adapt-fn ctx-var x-var expr)
+    (let ((gv (sym (cat (str name) "-gk-val")))
+          (ge (sym (cat (str name) "-gk-err")))
+          (re (sym (cat (str name) "-resum-err")))
+          (rv (sym (cat (str name) "-resum-val")))
+          (grow-fn (sym (cat (str name) "-grow"))))
+      `(progn
+         (def- ,gv ((ys &f64-vec) (off i64)) -> f64
+           (let* ((fc (f64-vec-ref ys off))
+                  (s1 (f64+ (f64-vec-ref ys (fx+ off 3)) (f64-vec-ref ys (fx+ off 4))))
+                  (s3 (f64+ (f64-vec-ref ys (fx+ off 7)) (f64-vec-ref ys (fx+ off 8))))
+                  (s5 (f64+ (f64-vec-ref ys (fx+ off 11)) (f64-vec-ref ys (fx+ off 12)))))
+             (f64+ (f64+ (f64+ (f64* fc 0.209482141084727828012999174891714)
+                               (f64* 0.022935322010529224963732008058970 (f64+ (f64-vec-ref ys (fx+ off 1)) (f64-vec-ref ys (fx+ off 2)))))
+                         (f64+ (f64* 0.063092092629978553290700663189204 s1)
+                               (f64* 0.104790010322250183839876322541518 (f64+ (f64-vec-ref ys (fx+ off 5)) (f64-vec-ref ys (fx+ off 6))))))
+                   (f64+ (f64+ (f64* 0.140653259715525918745189590510238 s3)
+                               (f64* 0.169004726639267902826583426598550 (f64+ (f64-vec-ref ys (fx+ off 9)) (f64-vec-ref ys (fx+ off 10)))))
+                         (f64+ (f64* 0.190350578064785409913256402421014 s5)
+                               (f64* 0.204432940075298892414161999234649 (f64+ (f64-vec-ref ys (fx+ off 13)) (f64-vec-ref ys (fx+ off 14)))))))))
+         (def- ,ge ((ys &f64-vec) (off i64) (resk f64) (dh f64)) -> f64
+           (let* ((fc (f64-vec-ref ys off))
+                  (resg (f64+ (f64+ (f64* fc 0.417959183673469387755102040816327)
+                                    (f64* 0.129484966168869693270611432679082 (f64+ (f64-vec-ref ys (fx+ off 3)) (f64-vec-ref ys (fx+ off 4)))))
+                              (f64+ (f64* 0.279705391489276667901467771423780 (f64+ (f64-vec-ref ys (fx+ off 7)) (f64-vec-ref ys (fx+ off 8))))
+                                    (f64* 0.381830050505118944950369775488975 (f64+ (f64-vec-ref ys (fx+ off 11)) (f64-vec-ref ys (fx+ off 12)))))))
+                  (mean (f64* resk 0.5))
+                  (asc (f64+ (f64+ (f64+ (f64* 0.209482141084727828012999174891714 (let* ((d (f64- fc mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd)))
+                                         (f64* 0.022935322010529224963732008058970 (f64+ (let* ((d (f64- (f64-vec-ref ys (fx+ off 1)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd)) (let* ((d (f64- (f64-vec-ref ys (fx+ off 2)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd)))))
+                                   (f64+ (f64* 0.063092092629978553290700663189204 (f64+ (let* ((d (f64- (f64-vec-ref ys (fx+ off 3)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd)) (let* ((d (f64- (f64-vec-ref ys (fx+ off 4)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd))))
+                                         (f64* 0.104790010322250183839876322541518 (f64+ (let* ((d (f64- (f64-vec-ref ys (fx+ off 5)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd)) (let* ((d (f64- (f64-vec-ref ys (fx+ off 6)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd))))))
+                             (f64+ (f64+ (f64* 0.140653259715525918745189590510238 (f64+ (let* ((d (f64- (f64-vec-ref ys (fx+ off 7)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd)) (let* ((d (f64- (f64-vec-ref ys (fx+ off 8)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd))))
+                                         (f64* 0.169004726639267902826583426598550 (f64+ (let* ((d (f64- (f64-vec-ref ys (fx+ off 9)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd)) (let* ((d (f64- (f64-vec-ref ys (fx+ off 10)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd)))))
+                                   (f64+ (f64* 0.190350578064785409913256402421014 (f64+ (let* ((d (f64- (f64-vec-ref ys (fx+ off 11)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd)) (let* ((d (f64- (f64-vec-ref ys (fx+ off 12)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd))))
+                                         (f64* 0.204432940075298892414161999234649 (f64+ (let* ((d (f64- (f64-vec-ref ys (fx+ off 13)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd)) (let* ((d (f64- (f64-vec-ref ys (fx+ off 14)) mean)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd))))))))
+                  (e0 (let* ((d (f64- resk resg)) (nd (f64- 0.0 d))) (if (f64> d nd) d nd)))
+                  (e1r (if (and (not (f64= asc 0.0)) (not (f64= e0 0.0)))
+                         (let ((e200 (f64* 200.0 e0)))
+                           (if (f64< e200 asc) (let ((q (f64/ e200 asc))) (f64* e200 (f64sqrt q))) asc))
+                         e0))
+                  (e1 (f64* dh e1r))
+                  (ark (let ((n (f64- 0.0 resk))) (if (f64> resk n) resk n)))
+                  (ub (f64* 1.01 (f64* dh (f64+ asc ark)))))
+             (if (and (f64= (f64- ub ub) 0.0) (not (f64> (f64* 1.1102230246251565e-14 ub) e1)))
+               e1
+               (let* ((ra (f64+ (f64+ (f64+ (let* ((v (f64* fc 0.209482141084727828012999174891714)) (nv (f64- 0.0 v))) (if (f64> v nv) v nv))
+                                            (f64* 0.022935322010529224963732008058970 (f64+ (let* ((v (f64-vec-ref ys (fx+ off 1))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv)) (let* ((v (f64-vec-ref ys (fx+ off 2))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv)))))
+                                      (f64+ (f64* 0.063092092629978553290700663189204 (f64+ (let* ((v (f64-vec-ref ys (fx+ off 3))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv)) (let* ((v (f64-vec-ref ys (fx+ off 4))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv))))
+                                            (f64* 0.104790010322250183839876322541518 (f64+ (let* ((v (f64-vec-ref ys (fx+ off 5))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv)) (let* ((v (f64-vec-ref ys (fx+ off 6))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv))))))
+                                (f64+ (f64+ (f64* 0.140653259715525918745189590510238 (f64+ (let* ((v (f64-vec-ref ys (fx+ off 7))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv)) (let* ((v (f64-vec-ref ys (fx+ off 8))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv))))
+                                            (f64* 0.169004726639267902826583426598550 (f64+ (let* ((v (f64-vec-ref ys (fx+ off 9))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv)) (let* ((v (f64-vec-ref ys (fx+ off 10))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv)))))
+                                      (f64+ (f64* 0.190350578064785409913256402421014 (f64+ (let* ((v (f64-vec-ref ys (fx+ off 11))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv)) (let* ((v (f64-vec-ref ys (fx+ off 12))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv))))
+                                            (f64* 0.204432940075298892414161999234649 (f64+ (let* ((v (f64-vec-ref ys (fx+ off 13))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv)) (let* ((v (f64-vec-ref ys (fx+ off 14))) (nv (f64- 0.0 v))) (if (f64> v nv) v nv))))))))
+                      (resabs (f64* dh ra))
+                      (fl (f64* 1.1102230246251565e-14 resabs)))
+                 (if (and (f64> resabs 2.004168360008973e-294) (f64> fl e1)) fl e1)))))
+         (def- ,rv ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+           (if (fx< i n) (,rv h (fx+ i 1) n (f64+ acc (f64-vec-ref h (fx+ 10 (fxshl i 2))))) acc))
+         (def- ,re ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+           (if (fx< i n) (,re h (fx+ i 1) n (f64+ acc (f64-vec-ref h (fx+ 11 (fxshl i 2))))) acc))
+         (def- ,eval-lo ((,ctx-var f64) (tab# (f64-vec 16)) (c# f64) (hw# f64) (ys# !f64-vec) (i# i64)) -> !f64-vec
+           (if (fx>= i# 16) ys#
+             (let ((,x-var (f64+ c# (f64* hw# (f64-vec-ref tab# i#)))))
+               (,eval-lo ,ctx-var tab# c# hw# (f64-vec-set ys# i# ,expr) (fx+ i# 1)))))
+         (def- ,eval-hi ((,ctx-var f64) (tab# (f64-vec 16)) (c# f64) (hw# f64) (ys# !f64-vec) (i# i64)) -> !f64-vec
+           (if (fx>= i# 16) ys#
+             (let ((,x-var (f64+ c# (f64* hw# (f64-vec-ref tab# i#)))))
+               (,eval-hi ,ctx-var tab# c# hw# (f64-vec-set ys# (fx+ i# 16) ,expr) (fx+ i# 1)))))
+         (def- ,adapt-fn ((tab (f64-vec 16)) (ys !f64-vec) (h !f64-vec) (n i64) (val f64) (err f64)) -> !f64-vec
+           (let* ((ea (f64-vec-ref h 1)) (er (f64-vec-ref h 2)) (lim (f64->int (f64-vec-ref h 3)))
+                  (av (let ((nv (f64- 0.0 val))) (if (f64> val nv) val nv)))
+                  (rt (f64* er av)) (tol (if (f64> rt ea) rt ea))
+                  (done (or (not (and (f64= (f64- val val) 0.0) (f64= (f64- err err) 0.0)))
+                            (not (f64> err tol)) (fx>= n lim))))
+             (if done
+               (let* ((v0 (,rv h 0 n 0.0)) (e0 (,re h 0 n 0.0))
+                      (av0 (let ((nv (f64- 0.0 v0))) (if (f64> v0 nv) v0 nv)))
+                      (rt0 (f64* er av0)) (tol0 (if (f64> rt0 ea) rt0 ea))
+                      (st (cond ((not (and (f64= (f64- v0 v0) 0.0) (f64= (f64- e0 e0) 0.0))) 3)
+                                ((not (f64> e0 tol0)) 0) ((fx>= n lim) 1) (t -1))))
+                 (if (fx>= st 0)
+                   (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h 4 v0) 5 e0) 6 (f64 n)) 7 (f64 st))
+                   (,adapt-fn tab ys h n v0 e0)))
+               (let* ((a (f64-vec-ref h 8)) (b (f64-vec-ref h 9)) (wv (f64-vec-ref h 10)) (we (f64-vec-ref h 11))
+                      (mid (f64+ (f64* 0.5 a) (f64* 0.5 b))))
+                 (if (or (not (f64> mid a)) (not (f64< mid b)) (f64= we 0.0))
+                   (let ((v0 (,rv h 0 n 0.0)) (e0 (,re h 0 n 0.0)))
+                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h 4 v0) 5 e0) 6 (f64 n)) 7 2.0))
+                   (let* ((ctx (f64-vec-ref h 0))
+                          (cl (f64+ (f64* 0.5 a) (f64* 0.5 mid))) (hw (f64- (f64* 0.5 mid) (f64* 0.5 a)))
+                          (dh (let ((nh (f64- 0.0 hw))) (if (f64> hw nh) hw nh)))
+                          (cr (f64+ (f64* 0.5 mid) (f64* 0.5 b)))
+                          ((ys1 !f64-vec) (,eval-lo ctx tab cl hw ys 0))
+                          ((ys2 !f64-vec) (,eval-hi ctx tab cr hw ys1 0))
+                          (rkl (,gv ys2 0)) (lv (f64* rkl hw)) (le (,ge ys2 0 rkl dh))
+                          (rkr (,gv ys2 16)) (rv (f64* rkr hw)) (re (,ge ys2 16 rkr dh))
+                          (kn (fx+ 8 (fxshl n 2))) (n1 (fx+ n 1))
+                          (v1 (f64+ (f64- val wv) (f64+ lv rv))))
+                     (if (and (fx>= n 32) (fx>= n (fxshr (fx- (f64-vec-len h) 8) 2)))
+                       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h 4 val) 5 err) 6 (f64 n)) 7 -2.0)
+                       (let* (((h1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h
+                                               9 mid) 10 lv) 11 le) kn mid) (fx+ kn 1) b) (fx+ kn 2) rv) (fx+ kn 3) re))
+                              (need-sd (and (fx> n 1) (or (f64> (f64-vec-ref h1 15) le) (and (fx> n 2) (f64> (f64-vec-ref h1 19) le)))))
+                              (need-su (f64> re (f64-vec-ref h1 (fx+ 11 (fxshl (fxshr (fx- n 1) 1) 2))))))
+                         (if (or need-sd need-su)
+                           (let* (((h2 !f64-vec) (if need-sd (quad-hdr-sift-down h1 0 n) h1))
+                                  ((h3 !f64-vec) (if (f64> re (f64-vec-ref h2 (fx+ 11 (fxshl (fxshr (fx- n 1) 1) 2)))) (quad-hdr-sift-up h2 n) h2))
+                                  (e1 (if (f64> we (f64* 0.25 err)) (,re h3 0 n1 0.0) (f64+ (f64- err we) (f64+ le re)))))
+                             (,adapt-fn tab ys2 h3 n1 v1 e1))
+                           (let ((e1 (if (f64> we (f64* 0.25 err)) (,re h1 0 n1 0.0) (f64+ (f64- err we) (f64+ le re)))))
+                             (,adapt-fn tab ys2 h1 n1 v1 e1)))))))))))
+         (def- ,grow-fn ((tab (f64-vec 16)) (h !f64-vec) (lim i64)) -> !f64-vec
+           (if (f64= (f64-vec-ref h 7) -2.0)
+             (let* ((n (f64->int (f64-vec-ref h 6))) (v (f64-vec-ref h 4)) (e (f64-vec-ref h 5))
+                    ((hg !f64-vec) (quad-hdr-ensure-cap h n lim))
+                    ((h1 !f64-vec) (,adapt-fn tab (f64-vec-make 32 0.0) hg n v e)))
+               (,grow-fn tab h1 lim))
+             h))
+         (def- ,into-name ((ctx f64) (tab (f64-vec 16)) (a f64) (b f64) (ea f64) (er f64) (lim i64) (h !f64-vec)) -> !f64-vec
+           (if (f64= a b)
+             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h 4 0.0) 5 0.0) 6 0.0) 7 0.0)
+             (let* ((flip (f64< b a)) (lo (if flip b a)) (hi (if flip a b))
+                    (c0 (f64+ (f64* 0.5 lo) (f64* 0.5 hi))) (hw0 (f64- (f64* 0.5 hi) (f64* 0.5 lo)))
+                    (dh0 (let ((nh (f64- 0.0 hw0))) (if (f64> hw0 nh) hw0 nh)))
+                    ((ys0 !f64-vec) (,eval-lo ctx tab c0 hw0 (f64-vec-make 32 0.0) 0))
+                    (rk0 (,gv ys0 0)) (v0 (f64* rk0 hw0)) (e0 (,ge ys0 0 rk0 dh0))
+                    (av0 (let ((nv (f64- 0.0 v0))) (if (f64> v0 nv) v0 nv)))
+                    (rt0 (f64* er av0)) (tol0 (if (f64> rt0 ea) rt0 ea))
+                    ((h0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h
+                                       0 ctx) 1 ea) 2 er) 3 (f64 lim)) 8 lo) 9 hi) 10 v0) 11 e0))
+                    ((h1 !f64-vec) (cond
+                                     ((not (and (f64= (f64- v0 v0) 0.0) (f64= (f64- e0 e0) 0.0)))
+                                      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h0 4 v0) 5 e0) 6 1.0) 7 3.0))
+                                     ((not (f64> e0 tol0))
+                                      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h0 4 v0) 5 e0) 6 1.0) 7 0.0))
+                                     ((fx<= lim 1)
+                                      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h0 4 v0) 5 e0) 6 1.0) 7 1.0))
+                                     (t (,grow-fn tab (,adapt-fn tab ys0 h0 1 v0 e0) lim)))))
+               (if flip (f64-vec-set h1 4 (f64- 0.0 (f64-vec-ref h1 4))) h1))))
+         (def- ,name ((ctx f64) (a f64) (b f64) (ea f64) (er f64) (lim i64)) -> (res/Result QuadResult str)
+           (let ((err-msg (quad-validate-args a b ea er lim)))
+             (if (fx> (len err-msg) 0)
+               (res/Err err-msg)
+               (let* ((lim1 (fx+ lim 1)) (cap (if (fx< 32 lim1) 32 lim1))
+                      ((h1 !f64-vec) (,into-name ctx (gk15-nodes16) a b ea er lim (f64-vec-make (fx+ 8 (fxshl cap 2)) 0.0))))
+                 (res/Ok (quad-hdr-result h1)))))))))
 )
