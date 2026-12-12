@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 32 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 33 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1866,9 +1866,23 @@ def xa_be_x64_lower_inst_op_h(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, d
         __th_1 = st
         __th_2 = xa_be_x64_emit([70, 11, 208], __th_1)
         __th_3 = xa_be_x64_emit([2, 11, 11, 0], __th_2)
-        return xa_be_x64_emit([71, 208, 11], __th_3)
+        __th_4 = xa_be_x64_emit([71, 208, 11], __th_3)
+        return xa_be_x64_emit([163, 11, 11], __th_4)
     else:
         raise RuntimeError(("Unsupported AIR-L instruction in xa_be_x64: " + opstr))
+
+# Emit zero-scrubs for caller-saved MV regs rcx(1)/rdx(2)/r8(8) not holding any live handler param in `xlocs`.
+def xa_be_x64_scrub_unused_mv_regs(xlocs, lives, mask, st):
+    if (xlocs is None):
+        st1 = (xa_be_x64_emit([163, 1, 1], st) if al_num_eq((mask & 2), 0) else st)
+        st2 = (xa_be_x64_emit([163, 2, 2], st1) if al_num_eq((mask & 4), 0) else st1)
+        if al_num_eq((mask & 256), 0):
+            return xa_be_x64_emit([163, 8, 8], st2)
+        else:
+            return st2
+    else:
+        g = (xa_be_x64_op_gpr_id(head(xlocs)) if al_truthy(head(lives)) else -1)
+        return xa_be_x64_scrub_unused_mv_regs(tail(xlocs), tail(lives), ((mask | al_wrap((1 << (g & 63)))) if (g >= 0) else mask), st)
 
 # `c` dispatch arm extracted from `xa-be-x64-lower-inst-op` (argument setup, call, results; see
 # `xa-be-x64-lower-inst-op-c` for the cold-block save plan around it).

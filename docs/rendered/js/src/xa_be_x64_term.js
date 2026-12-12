@@ -2458,8 +2458,8 @@ function xaBeX64CollectHandlerParams(params, locMap, vmap, fr, raAcc, xlAcc, liv
 }
 
 /**
- * Emit catch-handler landing-pad prologue: restore callee-saved roots from the counted frame
- * and receive single- or multi-value caught payloads while clearing the MV marker.
+ * Emit catch-handler landing-pad prologue: restore callee-saved roots, scrub non-payload caller-saved regs
+ * (TC catch pointers and dead thrower regs), and receive caught payloads while clearing the MV marker.
  */
 function xaBeX64EmitHandlerEntry(blk, ctx, st) {
   const fr = al_at(ctx, 4n);
@@ -2467,18 +2467,21 @@ function xaBeX64EmitHandlerEntry(blk, ctx, st) {
   const vmap = al_at(ctx, 3n);
   const params = xaAirBlkParams(blk);
   const np = xaListLen(params);
-  const st1 = xaBeX64RestoreRootsCounted(xaBeX64FrSavedRoots(fr), 0n, st);
+  const st0 = xaBeX64RestoreRootsCounted(xaBeX64FrSavedRoots(fr), 0n, st);
+  const st1 = xaBeX64EmitSeq([[163n, 6n, 6n], [163n, 7n, 7n], [163n, 9n, 9n], [163n, 10n, 10n]], st0);
   if ((np === 0n)) {
-    return xaBeX64Emit([150n, 224n, 0n], st1);
+    return xaBeX64EmitSeq([[163n, 1n, 1n], [163n, 2n, 2n], [163n, 8n, 8n], [150n, 224n, 0n]], st1);
   } else if ((np === 1n)) {
     const p0 = head(params);
     const pname = xaAirVParamName(p0);
     const live0 = xaBeX64VnameLiveP(pname, vmap, xaBeX64FrLiveM(fr));
-    const st2 = (al_truthy(live0) ? xaBeX64StoreGpr(xaBeX64VregLoc(pname, locMap, vmap, fr), 0n, st1) : st1);
+    const st1b = xaBeX64EmitSeq([[163n, 1n, 1n], [163n, 2n, 2n], [163n, 8n, 8n]], st1);
+    const st2 = (al_truthy(live0) ? xaBeX64StoreGpr(xaBeX64VregLoc(pname, locMap, vmap, fr), 0n, st1b) : st1b);
     return xaBeX64Emit([150n, 224n, 0n], st2);
   } else {
     const hp = xaBeX64CollectHandlerParams(params, locMap, vmap, fr, null, null, null);
-    return xaBeX64EmitMvGprRecvCore(nth(0n, hp), nth(1n, hp), nth(2n, hp), fr, null, st1);
+    const st2 = xaBeX64EmitMvGprRecvCore(nth(0n, hp), nth(1n, hp), nth(2n, hp), fr, null, st1);
+    return xaBeX64ScrubUnusedMvRegs(nth(1n, hp), nth(2n, hp), 0n, st2);
   }
 }
 

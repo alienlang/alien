@@ -5841,7 +5841,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return (al_eq(al_head(m), al_sym("bl")) &&
       (!al_truthy(cold_p)) &&
       al_equal(al_nth(int64_t{1}, m), xa_air_v_callee_name(xa_air_inst_args(ins))));
-  } else if (al_equal(op, "call.clo")) {
+  } else if (al_equal(op, "call.clo") || al_equal(op, "h.mv.call")) {
     if (al_eq(al_head(m), al_sym("blr"))) {
       return (!al_truthy(cold_p));
     } else {
@@ -6659,6 +6659,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(op, "call.u") ||
     al_equal(op, "call.rt") ||
     al_equal(op, "call.clo") ||
+    al_equal(op, "h.mv.call") ||
     al_equal(op, "call.ext") ||
     al_equal(op, "call.ext.raw"));
 }

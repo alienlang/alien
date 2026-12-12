@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 33 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -59,6 +59,7 @@ func alEqual(a, b any) bool { // structural equality
 }
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -2265,9 +2266,31 @@ func xaBeX64LowerInstOpH(ins any, ipos any, airFn any, ctx any, st any, opstr an
 		__th_1 := st
 		__th_2 := xaBeX64Emit([]any{70, 11, 208}, __th_1)
 		__th_3 := xaBeX64Emit([]any{2, 11, 11, 0}, __th_2)
-		return xaBeX64Emit([]any{71, 208, 11}, __th_3)
+		__th_4 := xaBeX64Emit([]any{71, 208, 11}, __th_3)
+		return xaBeX64Emit([]any{163, 11, 11}, __th_4)
 	} else {
 		panic(alCat("Unsupported AIR-L instruction in xa_be_x64: ", opstr))
+	}
+}
+
+// Emit zero-scrubs for caller-saved MV regs rcx(1)/rdx(2)/r8(8) not holding any live handler param in `xlocs`.
+func xaBeX64ScrubUnusedMvRegs(xlocs any, lives any, mask any, st any) any {
+	if (xlocs == nil) {
+		st1 := func() any { if ((mask & 2) == 0) { return xaBeX64Emit([]any{163, 1, 1}, st) }; return st }()
+		st2 := func() any { if ((mask & 4) == 0) { return xaBeX64Emit([]any{163, 2, 2}, st1) }; return st1 }()
+		if ((mask & 256) == 0) {
+			return xaBeX64Emit([]any{163, 8, 8}, st2)
+		} else {
+			return st2
+		}
+	} else {
+		g := func() any { if alTruthy(alHead(lives)) { return xaBeX64OpGprId(alHead(xlocs)) }; return -1 }()
+		return xaBeX64ScrubUnusedMvRegs(
+			alTail(xlocs),
+			alTail(lives),
+			func() any { if (g >= 0) { return (mask | alWrap(alShl(1, g))) }; return mask }(),
+			st,
+		)
 	}
 }
 

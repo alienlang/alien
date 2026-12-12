@@ -548,6 +548,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto arity = al_if(al_is_null(call_arity_m), [&]() { return nullptr; }, [&]() { return al_get(call_arity_m, tgt); });
   if (al_equal(tgt, "rt_tail_guard_chk") || al_equal(tgt, "rt_tail_guard")) {
     return int64_t{65535};
+  } else if (al_equal(tgt, "rt_call_clo") || al_equal(tgt, "rt_call_clo_vec")) {
+    return int64_t{13556};
   } else if (!al_is_null(arity)) {
     return xa_be_x64_lv_arity_use_mask(arity);
   } else if (al_is_str(tgt) && (al_len(tgt) >= int64_t{4}) && al_string_eq_at(tgt, int64_t{0}, "rt_")) {

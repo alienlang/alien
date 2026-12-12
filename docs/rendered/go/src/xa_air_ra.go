@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 302 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 303 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5584,6 +5584,48 @@ func xaAirRaDensityLen(w int64, rlen int64) int64 {
 		return 0
 	} else {
 		return alWrap(alDiv(alWrap((w * 1024)), func() any { if (rlen > 0) { return alWrap((16 + rlen)) }; return 16 }()))
+	}
+}
+
+// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+// !unique: wm: !i64-vec, -> !i64-vec
+func xaAirRaWvDepriPwf(vregs any, i int64, n int64, wm []int64) []int64 {
+	if (i >= n) {
+		return wm
+	} else {
+		vr := alVecRef(vregs, i)
+		vid := alVecRef(vr, 0)
+		nm := alVecRef(vr, 1)
+		return xaAirRaWvDepriPwf(
+			vregs,
+			alWrap((i + 1)),
+			n,
+			func() any {
+				if (stringp(nm) &&
+					(alLen(nm) >= 4) &&
+					alTruthy(stringEqAt(nm, 0, "pwf_")) &&
+					numberp(vid) &&
+					(vid >= 0) &&
+					(vid < alLen(wm))) {
+					cur := alVecRef(wm, vid)
+					return i64VecSet(
+						wm,
+						vid,
+						func() any {
+							if (cur > 8) {
+								return alShr(cur, 3)
+							} else if (cur > 0) {
+								return 1
+							} else {
+								return 0
+							}
+						}(),
+					)
+				} else {
+					return wm
+				}
+			}(),
+		)
 	}
 }
 
