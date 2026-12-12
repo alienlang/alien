@@ -394,18 +394,21 @@
       (res/Err "SecurityError: storage denied (opaque origin)")
       (let* ((ps (storagemanagerv18-parts mgr))
              (pkey (v18-storage-part-key-str pk))
-             (cur (if (has ps pkey) (get ps pkey)
-                    (v18-storage-new (storagepartkeyv18-top-site pk) (storagepartkeyv18-origin pk)
-                                     (storagepartkeyv18-private pk) (storagepartkeyv18-session pk))))
-             (old-pb (storageisov18-bytes cur)))
-        (match (v18-storage-set-for cur pk k v)
-          ((res/Err e) (res/Err e))
-          ((res/Ok nxt)
-           (let* ((delta (fx- (storageisov18-bytes nxt) old-pb))
-                  (tot1 (fx+ (storagemanagerv18-total-bytes mgr) delta)))
-             (if (or (fx< tot1 0) (fx> tot1 (V18-STORAGE-QUOTA-BYTES)))
-               (res/Err "QuotaExceededError: 4 MiB global storage quota exceeded")
-               (res/Ok (make-storagemanagerv18 (put ps pkey nxt) tot1)))))))))
+             (had-part? (has ps pkey)))
+        (if (and (not had-part?) (fx>= (len (map-keys ps)) 256))
+          (res/Err "QuotaExceededError: max 256 active storage partitions exceeded")
+          (let* ((cur (if had-part? (get ps pkey)
+                        (v18-storage-new (storagepartkeyv18-top-site pk) (storagepartkeyv18-origin pk)
+                                         (storagepartkeyv18-private pk) (storagepartkeyv18-session pk))))
+                 (old-pb (storageisov18-bytes cur)))
+            (match (v18-storage-set-for cur pk k v)
+              ((res/Err e) (res/Err e))
+              ((res/Ok nxt)
+               (let* ((delta (fx- (storageisov18-bytes nxt) old-pb))
+                      (tot1 (fx+ (storagemanagerv18-total-bytes mgr) delta)))
+                 (if (or (fx< tot1 0) (fx> tot1 (V18-STORAGE-QUOTA-BYTES)))
+                   (res/Err "QuotaExceededError: 4 MiB global storage quota exceeded")
+                   (res/Ok (make-storagemanagerv18 (put ps pkey nxt) tot1)))))))))))
 
   (def v18-storage-mgr-get ((mgr StorageManagerV18) (pk StoragePartKeyV18) (k str)) -> (? str)
     (if (v18-storage-opaque-key? pk) nil
@@ -419,8 +422,9 @@
         (let* ((cur (get ps pkey))
                (nxt (v18-storage-remove cur k))
                (delta (fx- (storageisov18-bytes cur) (storageisov18-bytes nxt)))
-               (tot1 (let ((d (fx- (storagemanagerv18-total-bytes mgr) delta))) (if (fx< d 0) 0 d))))
-          (make-storagemanagerv18 (put ps pkey nxt) tot1)))))
+               (tot1 (let ((d (fx- (storagemanagerv18-total-bytes mgr) delta))) (if (fx< d 0) 0 d)))
+               (ps1 (if (fx= (storageisov18-bytes nxt) 0) (del ps pkey) (put ps pkey nxt))))
+          (make-storagemanagerv18 ps1 tot1)))))
 
   (def v18-storage-mgr-clear ((mgr StorageManagerV18) (pk StoragePartKeyV18)) -> StorageManagerV18
     (let ((ps (storagemanagerv18-parts mgr)) (pkey (v18-storage-part-key-str pk)))
@@ -428,7 +432,7 @@
         mgr
         (let* ((cur (get ps pkey))
                (tot1 (let ((d (fx- (storagemanagerv18-total-bytes mgr) (storageisov18-bytes cur)))) (if (fx< d 0) 0 d))))
-          (make-storagemanagerv18 (put ps pkey (v18-storage-clear cur)) tot1)))))
+          (make-storagemanagerv18 (del ps pkey) tot1)))))
 
   ;; --- MutationObserver (bounded <= 16 observers, <= 256 queued records per observer) ---
 
