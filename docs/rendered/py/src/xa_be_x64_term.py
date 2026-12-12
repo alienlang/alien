@@ -4048,12 +4048,17 @@ def xa_be_x64_chk_local_refs(refs, defined_lbls, errs):
 
 # Run post-emission structural verification on a compiled x86-64 IR function with an explicit minimum guard size.
 def xa_be_x64_check_ir_full(x86_ir_list, counted_p, n_gc_slots, noguard_p, min_frame):
-    if ((x86_ir_list is None) or
-        (not pairp(head(x86_ir_list))) or
-        (not al_equal(head(head(x86_ir_list)), 0))):
+    body = (
+        tail(x86_ir_list)
+        if (pairp(x86_ir_list) and
+            pairp(head(x86_ir_list)) and
+            (al_equal(head(head(x86_ir_list)), 51) or al_equal(head(head(x86_ir_list)), 191)))
+        else x86_ir_list
+    )
+    if ((body is None) or (not pairp(head(body))) or (not al_equal(head(head(body)), 0))):
         return cons(None, ["x86-ir-list must start with (0 fn-lbl)"])
     else:
-        sr = xa_be_x64_chk_scan_loop(x86_ir_list, 0, None, None, None, None, None, {}, None, None, min_frame)
+        sr = xa_be_x64_chk_scan_loop(body, 0, None, None, None, None, None, {}, None, None, min_frame)
         has_guard = nth(0, sr)
         has_push = nth(1, sr)
         has_mov = nth(2, sr)

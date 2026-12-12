@@ -2545,6 +2545,27 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     nullptr,
     int64_t{8208}
   );
+  const auto ok_al16 = xa_be_x64_check_ir_full(
+    al_list(al_list(int64_t{51}), al_list(int64_t{0}, "rt_al16"), al_list(int64_t{21})),
+    nullptr,
+    int64_t{0},
+    true,
+    int64_t{0}
+  );
+  const auto ok_al32 = xa_be_x64_check_ir_full(
+    al_list(al_list(int64_t{191}), al_list(int64_t{0}, "rt_al32"), al_list(int64_t{21})),
+    nullptr,
+    int64_t{0},
+    true,
+    int64_t{0}
+  );
+  const auto bad_al = xa_be_x64_check_ir_full(
+    al_list(al_list(int64_t{51}), al_list(int64_t{21})),
+    nullptr,
+    int64_t{0},
+    true,
+    int64_t{0}
+  );
   const auto ok = al_and(
     (!al_truthy(xa_air_err_p(cr))),
     [&]() -> AlVal {
@@ -2578,7 +2599,22 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
                                           return al_and(
                                             al_is_null(al_head(bad_small)),
                                             [&]() -> AlVal {
-                                              return al_and(al_is_null(al_head(bad_skip)), [&]() -> AlVal { return al_head(ok_big); });
+                                              return al_and(
+                                                al_is_null(al_head(bad_skip)),
+                                                [&]() -> AlVal {
+                                                  return al_and(
+                                                    al_head(ok_big),
+                                                    [&]() -> AlVal {
+                                                      return al_and(
+                                                        al_head(ok_al16),
+                                                        [&]() -> AlVal {
+                                                          return al_and(al_head(ok_al32), [&]() -> AlVal { return al_is_null(al_head(bad_al)); });
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
+                                              );
                                             }
                                           );
                                         }

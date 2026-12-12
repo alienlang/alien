@@ -1864,6 +1864,9 @@ def xa_be_x64_guard_selftest(cmod0):
         None,
         8208
     )
+    ok_al16 = xa_be_x64_check_ir_full([[51], [0, "rt_al16"], [21]], None, 0, True, 0)
+    ok_al32 = xa_be_x64_check_ir_full([[191], [0, "rt_al32"], [21]], None, 0, True, 0)
+    bad_al = xa_be_x64_check_ir_full([[51], [21]], None, 0, True, 0)
     ok = (
         (
             (
@@ -1874,7 +1877,23 @@ def xa_be_x64_guard_selftest(cmod0):
                                 (
                                     (
                                         (
-                                            ((head(ok_big) if (head(bad_skip) is None) else None) if (head(bad_small) is None) else None)
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (al_bool((head(bad_al) is None)) if al_truthy(head(ok_al32)) else None)
+                                                            if al_truthy(head(ok_al16))
+                                                            else None
+                                                        )
+                                                        if al_truthy(head(ok_big))
+                                                        else None
+                                                    )
+                                                    if (head(bad_skip) is None)
+                                                    else None
+                                                )
+                                                if (head(bad_small) is None)
+                                                else None
+                                            )
                                             if (head(bad_fast) is None)
                                             else None
                                         )
