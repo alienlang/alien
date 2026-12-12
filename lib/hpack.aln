@@ -476,17 +476,25 @@
         ((and (fx> i 61) (fx< (fx- i 62) (htable-count tb))) (tb-get tb (fx- i 62)))
         (t nil))))
 
+  ;; A malformed-block HpackError value.
+  (def- bad-err ((msg str)) -> HpackError
+    (make-hpackerror 1 (cat "hpack: " msg)))
+
+  ;; A limit HpackError value.
+  (def- over-err ((msg str)) -> HpackError
+    (make-hpackerror 2 (cat "hpack: " msg)))
+
   ;; A malformed-block error result.
   (def- bad ((msg str)) -> (res/Result (pair HpackDecoder (list HpackField)) HpackError)
-    (res/Err (make-hpackerror 1 (cat "hpack: " msg))))
+    (res/Err (bad-err msg)))
 
   ;; A limit error result.
   (def- over ((msg str)) -> (res/Result (pair HpackDecoder (list HpackField)) HpackError)
-    (res/Err (make-hpackerror 2 (cat "hpack: " msg))))
+    (res/Err (over-err msg)))
 
-  ;; Error result for a read-int failure code.
-  (def- int-bad ((v i64)) -> (res/Result (pair HpackDecoder (list HpackField)) HpackError)
-    (if (fx= v -1) (bad "truncated integer") (bad "integer exceeds 2^31-1 or 5 continuation octets")))
+  ;; Error value for a read-int failure code.
+  (def- int-bad-err ((v i64)) -> HpackError
+    (if (fx= v -1) (bad-err "truncated integer") (bad-err "integer exceeds 2^31-1 or 5 continuation octets")))
 
   ;; Field for a 1-based index, or nil when the index is 0 or past the dynamic table.
   (def- lookup ((d HpackDecoder) (tb HTable) (ix i64)) -> (? HpackField)
@@ -512,13 +520,13 @@
                    (values "" q e)
                    (values txt (fx+ q n) 0)))))))))
 
-  ;; Error result for a read-str failure code.
-  (def- str-bad ((code i64) (what str)) -> (res/Result (pair HpackDecoder (list HpackField)) HpackError)
+  ;; Error value for a read-str failure code.
+  (def- str-bad-err ((code i64) (what str)) -> HpackError
     (cond
-      ((fx< code 0) (int-bad code))
-      ((fx= code 4) (over (cat what " exceeds the header list or string size limit")))
-      ((fx= code 6) (bad (cat what " length exceeds the header block")))
-      (t (bad (cat what ": " (hf/huff-err-text code))))))
+      ((fx< code 0) (int-bad-err code))
+      ((fx= code 4) (over-err (cat what " exceeds the header list or string size limit")))
+      ((fx= code 6) (bad-err (cat what " length exceeds the header block")))
+      (t (bad-err (cat what ": " (hf/huff-err-text code))))))
 
   ;; Byte budget left for one string given the header list bytes used so far and the octets already committed.
   (def- budget ((lim HpackLimits) (used i64) (extra i64)) -> i64
@@ -535,99 +543,109 @@
                                        (hpackdecoder-limits d))
                     (reverse acc)))))
 
-  ;; Appends one decoded field after the list byte and field count checks, then continues the block.
-  (def- dec-emit ((d HpackDecoder) (tb HTable) (s str) (p i64) (end i64) (need bool) (f HpackField)
-                  (acc (list HpackField)) (used i64) (nf i64)) -> (res/Result (pair HpackDecoder (list HpackField)) HpackError)
-    (let ((u2 (fx+ used (field-size f)))
-          (lim (hpackdecoder-limits d)))
-      (cond
-        ((fx> u2 (hpacklimits-max-list-bytes lim)) (over "header list exceeds max-list-bytes"))
-        ((fx>= nf (hpacklimits-max-fields lim)) (over "header block exceeds max-fields"))
-        (t (dec-loop d tb s p end nil 2 need (cons f acc) u2 (fx+ nf 1))))))
-
-  ;; Section 6.3 dynamic table size update: only before the first field, at most two, never above the protocol limit.
-  (def- dec-size-update ((d HpackDecoder) (tb HTable) (s str) (p i64) (end i64) (first bool) (nupd i64)
-                         (acc (list HpackField)) (used i64) (nf i64)) -> (res/Result (pair HpackDecoder (list HpackField)) HpackError)
+  ;; Section 6.3 dynamic table size update step: returns (values next-tb next-pos err-or-nil).
+  (def- dec-size-update-step ((d HpackDecoder) (tb HTable) (s str) (p i64) (end i64) (first bool) (nupd i64))
+    -> (values HTable i64 (? HpackError))
     (bind ((v i64) (q i64)) (read-int s p end 5)
       (cond
-        ((fx< v 0) (int-bad v))
-        ((not first) (bad "dynamic table size update after the first field of a header block"))
-        ((fx>= nupd 2) (bad "more than two dynamic table size updates in one header block"))
-        ((fx> v (hpackdecoder-max-capacity d)) (bad "dynamic table size update exceeds SETTINGS_HEADER_TABLE_SIZE"))
-        (t (dec-loop d (tb-set-capacity tb v) s q end t (fx+ nupd 1) nil acc used nf)))))
+        ((fx< v 0) (values tb q (int-bad-err v)))
+        ((not first) (values tb q (bad-err "dynamic table size update after the first field of a header block")))
+        ((fx>= nupd 2) (values tb q (bad-err "more than two dynamic table size updates in one header block")))
+        ((fx> v (hpackdecoder-max-capacity d))
+         (values tb q (bad-err "dynamic table size update exceeds SETTINGS_HEADER_TABLE_SIZE")))
+        (t (values (tb-set-capacity tb v) q nil)))))
 
-  ;; Section 6.1 indexed field.
-  (def- dec-indexed ((d HpackDecoder) (tb HTable) (s str) (p i64) (end i64) (need bool) (acc (list HpackField))
-                     (used i64) (nf i64)) -> (res/Result (pair HpackDecoder (list HpackField)) HpackError)
+  ;; Section 6.1 indexed field step: returns (values field-or-nil next-pos err-or-nil).
+  (def- dec-indexed-step ((d HpackDecoder) (tb HTable) (s str) (p i64) (end i64)) -> (values (? HpackField) i64 (? HpackError))
     (bind ((ix i64) (q i64)) (read-int s p end 7)
       (if (fx< ix 0)
-        (int-bad ix)
+        (values nil q (int-bad-err ix))
         (let ((f (lookup d tb ix)))
           (if (null f)
-            (bad (cat "invalid table index " (str ix)))
-            (dec-emit d tb s q end need f acc used nf))))))
+            (values nil q (bad-err (cat "invalid table index " (str ix))))
+            (values f q nil))))))
 
-  ;; Section 6.1 indexed field whose index fits the 7-bit prefix (1..126), already read: the common case, without the
-  ;; generic integer reader.
-  (def- dec-indexed1 ((d HpackDecoder) (tb HTable) (s str) (p i64) (end i64) (ix i64) (acc (list HpackField)) (used i64)
-                      (nf i64)) -> (res/Result (pair HpackDecoder (list HpackField)) HpackError)
-    (cond
-      ((fx<= ix 61) (dec-emit d tb s p end nil (at (hpackdecoder-statics d) (fx- ix 1)) acc used nf))
-      ((fx< (fx- ix 62) (htable-count tb)) (dec-emit d tb s p end nil (tb-get tb (fx- ix 62)) acc used nf))
-      (t (bad (cat "invalid table index " (str ix))))))
-
-  ;; Value half of a literal field whose name is already known; rep 1 also inserts the field into the table.
-  (def- dec-value ((d HpackDecoder) (tb HTable) (s str) (q i64) (end i64) (need bool) (name str) (rep i64)
-                   (acc (list HpackField)) (used i64) (nf i64)) -> (res/Result (pair HpackDecoder (list HpackField)) HpackError)
+  ;; Value half of a literal field whose name is already known; returns (values next-tb field-or-nil next-pos err-or-nil).
+  (def- dec-value-step ((d HpackDecoder) (tb HTable) (s str) (q i64) (end i64) (name str) (rep i64) (used i64))
+    -> (values HTable (? HpackField) i64 (? HpackError))
     (let ((lim (budget (hpackdecoder-limits d) used (fx+ (len name) 32))))
       (if (fx< lim 0)
-        (over "header list exceeds max-list-bytes")
+        (values tb nil q (over-err "header list exceeds max-list-bytes"))
         (bind ((value str) (q2 i64) (code i64)) (read-str (hpackdecoder-lut d) s q end lim)
           (cond
-            ((not (fx= code 0)) (str-bad code "field value"))
+            ((not (fx= code 0)) (values tb nil q2 (str-bad-err code "field value")))
             ((fx= rep 1)
-             (dec-emit d (tb-insert tb (make-hpackfield name value 0) (hpack-entry-size name value)) s q2 end need
-                       (make-hpackfield name value 1) acc used nf))
-            (t (dec-emit d tb s q2 end need (make-hpackfield name value rep) acc used nf)))))))
+             (values (tb-insert tb (make-hpackfield name value 0) (hpack-entry-size name value))
+                     (make-hpackfield name value 1) q2 nil))
+            (t (values tb (make-hpackfield name value rep) q2 nil)))))))
 
-  ;; Section 6.2 literal field (rep 1 incremental, 2 without indexing, 3 never indexed) with an n-bit name index.
-  (def- dec-literal ((d HpackDecoder) (tb HTable) (s str) (p i64) (end i64) (need bool) (rep i64) (n i64)
-                     (acc (list HpackField)) (used i64) (nf i64)) -> (res/Result (pair HpackDecoder (list HpackField)) HpackError)
+  ;; Section 6.2 literal field step (rep 1 incremental, 2 without indexing, 3 never indexed) with an n-bit name index.
+  (def- dec-literal-step ((d HpackDecoder) (tb HTable) (s str) (p i64) (end i64) (rep i64) (n i64) (used i64))
+    -> (values HTable (? HpackField) i64 (? HpackError))
     (bind ((ix i64) (q i64)) (read-int s p end n)
       (cond
-        ((fx< ix 0) (int-bad ix))
+        ((fx< ix 0) (values tb nil q (int-bad-err ix)))
         ((fx> ix 0)
          (let ((f (lookup d tb ix)))
            (if (null f)
-             (bad (cat "invalid name index " (str ix)))
-             (dec-value d tb s q end need (hpackfield-name f) rep acc used nf))))
+             (values tb nil q (bad-err (cat "invalid name index " (str ix))))
+             (dec-value-step d tb s q end (hpackfield-name f) rep used))))
         (t (let ((lim (budget (hpackdecoder-limits d) used 32)))
              (if (fx< lim 0)
-               (over "header list exceeds max-list-bytes")
+               (values tb nil q (over-err "header list exceeds max-list-bytes"))
                (bind ((name str) (q2 i64) (code i64)) (read-str (hpackdecoder-lut d) s q end lim)
                  (if (fx= code 0)
-                   (dec-value d tb s q2 end need name rep acc used nf)
-                   (str-bad code "field name")))))))))
+                   (dec-value-step d tb s q2 end name rep used)
+                   (values tb nil q2 (str-bad-err code "field name"))))))))))
 
-  ;; Decodes representations from s[p..end); first is true until the first field, nupd counts leading size updates,
-  ;; need is true while a required size update is still missing.
+  ;; Decodes representations from s[p..end) in a single self-tail-recursive loop (O(1) Wasm32 stack); first is true
+  ;; until the first field, nupd counts leading size updates, need is true while a required size update is missing.
   (def- dec-loop ((d HpackDecoder) (tb HTable) (s str) (p i64) (end i64) (first bool) (nupd i64) (need bool)
                   (acc (list HpackField)) (used i64) (nf i64)) -> (res/Result (pair HpackDecoder (list HpackField)) HpackError)
     (if (fx>= p end)
       (dec-finish d tb need acc)
-      (let ((b (byte s p)))
+      (let ((b (byte s p))
+            (lim (hpackdecoder-limits d)))
         (cond
-          ((fx>= b 128)
-           (cond
-             (need (bad "header block must start with a dynamic table size update"))
-             ((and (fx> b 128) (fx< b 255)) (dec-indexed1 d tb s (fx+ p 1) end (fxand b 127) acc used nf))
-             (t (dec-indexed d tb s p end need acc used nf))))
-          ((fx>= b 64) (if need (bad "header block must start with a dynamic table size update")
-                         (dec-literal d tb s p end need 1 6 acc used nf)))
-          ((fx>= b 32) (dec-size-update d tb s p end first nupd acc used nf))
+          ((and (fx>= b 32) (fx< b 64))
+           (bind ((tb2 HTable) (q i64) (err (? HpackError))) (dec-size-update-step d tb s p end first nupd)
+             (if (not (null err))
+               (res/Err err)
+               (dec-loop d tb2 s q end t (fx+ nupd 1) nil acc used nf))))
           (need (bad "header block must start with a dynamic table size update"))
-          ((fx>= b 16) (dec-literal d tb s p end need 3 4 acc used nf))
-          (t (dec-literal d tb s p end need 2 4 acc used nf))))))
+          ((and (fx> b 128) (fx< b 255))
+           (let* ((ix (fxand b 127))
+                  (f (cond
+                       ((fx<= ix 61) (at (hpackdecoder-statics d) (fx- ix 1)))
+                       ((fx< (fx- ix 62) (htable-count tb)) (tb-get tb (fx- ix 62)))
+                       (t nil))))
+             (if (null f)
+               (bad (cat "invalid table index " (str ix)))
+               (let ((u2 (fx+ used (field-size f))))
+                 (cond
+                   ((fx> u2 (hpacklimits-max-list-bytes lim)) (over "header list exceeds max-list-bytes"))
+                   ((fx>= nf (hpacklimits-max-fields lim)) (over "header block exceeds max-fields"))
+                   (t (dec-loop d tb s (fx+ p 1) end nil 2 nil (cons f acc) u2 (fx+ nf 1))))))))
+          ((fx>= b 128)
+           (bind ((f (? HpackField)) (q i64) (err (? HpackError))) (dec-indexed-step d tb s p end)
+             (if (or (not (null err)) (null f))
+               (res/Err (if (null err) (bad-err "invalid table index") err))
+               (let ((u2 (fx+ used (field-size f))))
+                 (cond
+                   ((fx> u2 (hpacklimits-max-list-bytes lim)) (over "header list exceeds max-list-bytes"))
+                   ((fx>= nf (hpacklimits-max-fields lim)) (over "header block exceeds max-fields"))
+                   (t (dec-loop d tb s q end nil 2 nil (cons f acc) u2 (fx+ nf 1))))))))
+          (t
+           (let ((rep (cond ((fx>= b 64) 1) ((fx>= b 16) 3) (t 2)))
+                 (nb (if (fx>= b 64) 6 4)))
+             (bind ((tb2 HTable) (f (? HpackField)) (q i64) (err (? HpackError))) (dec-literal-step d tb s p end rep nb used)
+               (if (or (not (null err)) (null f))
+                 (res/Err (if (null err) (bad-err "invalid literal field") err))
+                 (let ((u2 (fx+ used (field-size f))))
+                   (cond
+                     ((fx> u2 (hpacklimits-max-list-bytes lim)) (over "header list exceeds max-list-bytes"))
+                     ((fx>= nf (hpacklimits-max-fields lim)) (over "header block exceeds max-fields"))
+                     (t (dec-loop d tb2 s q end nil 2 nil (cons f acc) u2 (fx+ nf 1)))))))))))))
 
   ;; Decodes one complete header block into fields, returning the updated decoder; every failure is a res/Err with
   ;; an HpackError and leaves the caller's decoder unusable for further blocks (HTTP/2 treats it as a connection
@@ -749,7 +767,11 @@
                        (fxand (fx- (etable-inserted src) k) (etable-mask src)))
         ((EncEntry en ev _ enh eph _ _)
          (let ((esz (fx+ (fx+ (len en) (len ev)) 32)))
-           (et-rebase-loop src (fx- k 1) (et-insert dst en ev enh eph esz nil)))))))
+           (et-rebase-loop src (fx- k 1)
+                           (et-evict-and-insert (etable-ring dst) (etable-cshift dst) (etable-cmask dst) (etable-mask dst)
+                                                (etable-inserted dst) (etable-count dst) (etable-size dst) (etable-capacity dst)
+                                                (etable-nheads dst) (etable-pheads dst) (fx- (etable-capacity dst) esz)
+                                                en ev enh eph esz nil)))))))
 
   ;; Evicts to target then inserts (nm, v) in one ETable allocation.
   (def- et-evict-and-insert ((ring (vec (vec EncEntry))) (cs i64) (cm i64) (mask i64) (ins i64)

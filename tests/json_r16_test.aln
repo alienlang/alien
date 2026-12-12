@@ -222,7 +222,16 @@
           (a100 (build-seq-json 0 100 (strbuf-push-byte! (strbuf-new 512) 91))))
       (assert-equal "array len 7 roundtrip" a7 (json/stringify (cdr (json/parse a7))))
       (assert-equal "array len 12 roundtrip" a12 (json/stringify (cdr (json/parse a12))))
-      (assert-equal "array len 100 roundtrip" a100 (json/stringify (cdr (json/parse a100)))))))
+      (assert-equal "array len 100 roundtrip" a100 (json/stringify (cdr (json/parse a100)))))
+    ;; Wasm32 O(1)-stack regression: sjson decodes thousands of \uXXXX & surrogate escapes without mutual recursion.
+    (let* ((u4k (cat "\"" (rep "\\u0041" 4000) "\""))
+           (sp1500 (cat "\"" (rep "\\uD83D\\uDE00" 1500) "\""))
+           (r-u4k (sjson/decode u4k))
+           (r-sp (sjson/decode sp1500)))
+      (assert-equal "sjson 4000 \\uXXXX ok" 'ok (car r-u4k))
+      (assert-equal "sjson 4000 \\uXXXX value" (rep "A" 4000) (cdr r-u4k))
+      (assert-equal "sjson 1500 surrogate pairs ok" 'ok (car r-sp))
+      (assert-equal "sjson 1500 surrogate pairs len" 6000 (len (cdr r-sp))))))
 
 ;; Runs every regression and returns the success marker.
 (def main () (!io !try)
