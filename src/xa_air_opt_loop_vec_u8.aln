@@ -2965,3 +2965,28 @@
                           (xa-air-opt-apply-subst-blks blks1 0 nb sm nil))))
             (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn-bi fn blks2 (xa-air-fn-blkidx fn)))))))))
 
+;; Match an `i32` min/max `l.select` node (`tag-p = nil`, untagged `i64`), returning `('mm vop A B)` or nil.
+(def xa-air-opt-lv-mmt-i32-sel (b (d i64) lp iv fx)
+  (let* ((sa (if (and (fx> d 0) (equal (xa-air-opt-loop-def-op b fx) "l.select")) (xa-air-opt-loop-def-args b fx) nil))
+         (cm (if (fx= (xa-list-len sa) 3) (xa-air-opt-lv-mmt-cmp (nth 0 sa) fx) nil))
+         (c0 (if (null cm) nil (nth 1 cm))) (c1 (if (null cm) nil (nth 2 cm)))
+         (ta (if (null cm) nil (nth 1 sa))) (fa (if (null cm) nil (nth 2 sa)))
+         (ct (cond ((null cm) nil) ((xa-air-opt-lv-mmt-sel-same-p ta c0 lp fx) c0)
+                   ((xa-air-opt-lv-mmt-sel-same-p ta c1 lp fx) c1) (t nil)))
+         (cf (cond ((null ct) nil) ((xa-air-opt-lv-mmt-sel-same-p fa c0 lp fx) c0)
+                   ((xa-air-opt-lv-mmt-sel-same-p fa c1 lp fx) c1) (t nil)))
+         (dir (if (or (null cf) (equal ct cf)) nil (xa-air-opt-lv-mm-dir (nth 0 cm) c0 c1 ct cf t)))
+         (na (if (null dir) nil (xa-air-opt-lv-mmt-i32 ta (fx- d 1) nil lp iv fx)))
+         (nb (if (null na) nil (xa-air-opt-lv-mmt-i32 fa (fx- d 1) nil lp iv fx))))
+    (if (null nb) nil (list 'mm (car dir) na nb))))
+
+;; `('mm vop A B)` of an `i32` diamond dm (children resolved by xa-air-opt-lv-mmt-i32 at depth d - 1), or nil.
+(def xa-air-opt-lv-mmt-i32-dm (dm (d i64) lp iv fx)
+  (let* ((ct (xa-air-opt-lv-mmt-corr (nth 3 dm) (nth 1 dm) (nth 2 dm) fx))
+         (cf (xa-air-opt-lv-mmt-corr (nth 4 dm) (nth 1 dm) (nth 2 dm) fx))
+         (dir (if (or (null ct) (null cf) (equal ct cf)) nil
+                (xa-air-opt-lv-mm-dir (nth 0 dm) (nth 1 dm) (nth 2 dm) ct cf t)))
+         (na (if (null dir) nil (xa-air-opt-lv-mmt-i32 ct (fx- d 1) t lp iv fx)))
+         (nb (if (null na) nil (xa-air-opt-lv-mmt-i32 cf (fx- d 1) t lp iv fx))))
+    (if (null nb) nil (list 'mm (car dir) na nb))))
+
