@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 249 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 254 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -294,6 +294,8 @@ def xa_ref_fv_binder_head_p(s):
         "mv-let",
         "if-some",
         "when-some",
+        "if-match",
+        "when-match",
         "case",
         "match",
         "recv-match",
@@ -496,6 +498,14 @@ def xa_ref_fv_push_binder(e, sc, tn, rem):
         then_es = (([head(rest)] if pairp(rest) else None) if al_equal(hs, "if-some") else rest)
         else_es = (tail(rest) if (al_equal(hs, "if-some") and pairp(rest)) else None)
         return xa_ref_fv_push_bnd_specs(sbs, sc, True, tn, xa_ref_fv_push_inits_seq(sbs, sc, xa_ref_fv_push_body(then_es, snsc, xa_ref_fv_push_body(else_es, sc, rem))))
+    elif (al_equal(hs, "if-match") or al_equal(hs, "when-match")):
+        pat = xa_nth_safe(1, e)
+        scrut = xa_nth_safe(2, e)
+        rest = xa_ref_tail(3, e)
+        psc = xa_ref_clause_binds(pat, tn, sc)
+        then_es = (([head(rest)] if pairp(rest) else None) if al_equal(hs, "if-match") else rest)
+        else_es = (tail(rest) if (al_equal(hs, "if-match") and pairp(rest)) else None)
+        return xa_ref_fv_push_pat_code(pat, sc, tn, cons(cons(scrut, sc), xa_ref_fv_push_body(then_es, psc, xa_ref_fv_push_body(else_es, sc, rem))))
     elif (al_equal(hs, "bind") or al_equal(hs, "mv-let")):
         return xa_ref_fv_push_var_specs(bs, nsc, tn, cons(cons(xa_nth_safe(2, e), sc), xa_ref_fv_push_body(tail(tail(tail(e))), nsc, rem)))
     elif al_equal(hs, "cond"):
@@ -619,9 +629,45 @@ def xa_ref_fv_push_param_refs(ps, sc, tn, stk):
     else:
         return xa_ref_fv_push_param_refs(tail(ps), sc, tn, stk)
 
+# Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer scope `sc`.
+def xa_ref_fv_push_pat_slots(slots, sc, tn, stk):
+    if (slots is None):
+        return stk
+    else:
+        s = head(slots)
+        return xa_ref_fv_push_pat_slots(tail(slots), sc, tn, (cons(cons(nth(1, s), sc), stk) if al_equal(head(s), "D") else (xa_ref_fv_push_spec(nth(1, s), sc, tn, stk) if al_equal(head(s), "T") else stk)))
+
+# Pushes record default expressions and inline type-pattern specs of `pat` under outer scope `sc`.
+def xa_ref_fv_push_pat_code(pat, sc, tn, stk):
+    if (xa_mpat_pslots_p(pat) is None):
+        return stk
+    else:
+        return xa_ref_fv_push_pat_slots(xa_mpat_pslots(pat), sc, tn, stk)
+
+# Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping
+# `&open`, keyword keys, `:opt` markers, and default expressions.
+def xa_ref_fv_push_rec_items(its, stk):
+    if (pairp(its) is None):
+        return stk
+    else:
+        it = head(its)
+        if ((pairp(it) is None) or (xa_proper_list_p(it) is None)):
+            return xa_ref_fv_push_rec_items(tail(its), stk)
+        else:
+            n = xa_list_len(it)
+            if (al_equal(n, 1) and al_truthy(xa_rec_kw_name(head(it)))):
+                kw = xa_rec_kw_name(head(it))
+                return xa_ref_fv_push_rec_items(tail(its), cons(string_to_symbol(al_sub(kw, 1, al_len(kw))), stk))
+            elif al_equal(n, 2):
+                return xa_ref_fv_push_rec_items(tail(its), cons(nth(1, it), stk))
+            elif (al_equal(n, 3) or al_equal(n, 4)):
+                return xa_ref_fv_push_rec_items(tail(its), cons(nth(2, it), stk))
+            else:
+                return xa_ref_fv_push_rec_items(tail(its), stk)
+
 # Pushes the expression positions of `cond` (mode 0: test and body), `case` (1: body only, the keys are datums) and
-# `match` / `recv-match` (2: guard and body under the scope extended with the variables the clause pattern binds; an
-# `(:after ms)` clause binds nothing) clauses.
+# `match` / `recv-match` (2: pattern default/spec code under `sc`, plus guard and body under the scope extended with
+# the variables the clause pattern binds; an `(:after ms)` clause binds nothing) clauses.
 def xa_ref_fv_push_clauses(cls, sc, mode, tn, stk):
     if (pairp(cls) is None):
         return stk
@@ -634,7 +680,7 @@ def xa_ref_fv_push_clauses(cls, sc, mode, tn, stk):
     elif al_truthy(xa_ref_recv_after_p(head(head(cls)))):
         return xa_ref_fv_push_clauses(tail(cls), sc, mode, tn, xa_ref_fv_push_body(tail(head(head(cls))), sc, xa_ref_fv_push_body(tail(head(cls)), sc, stk)))
     else:
-        return xa_ref_fv_push_clauses(tail(cls), sc, mode, tn, xa_ref_fv_push_body(tail(head(cls)), xa_ref_clause_binds(head(head(cls)), tn, sc), stk))
+        return xa_ref_fv_push_clauses(tail(cls), sc, mode, tn, xa_ref_fv_push_pat_code(head(head(cls)), sc, tn, xa_ref_fv_push_body(tail(head(cls)), xa_ref_clause_binds(head(head(cls)), tn, sc), stk)))
 
 # True for the `(:after ms)` head of a `recv-match` timeout clause, which matches no message and binds nothing.
 def xa_ref_recv_after_p(c0):
@@ -649,17 +695,21 @@ def xa_ref_clause_binds(pat, tn, sc):
         return xa_ref_fv_pat_names([pat], tn, sc)
 
 # Adds the variables a `match` pattern binds to the scope set, modelling `xa-mac-pat-flat-vars-loop`: a quoted or
-# vector-literal datum binds nothing, a list pattern binds only in its arguments (its head names a constructor,
-# `or`, `cons`, `list` or `vec`), and a bare symbol binds unless it is `_`, `t`, `nil`, a qualified name or an ADT
-# variant. Counting every symbol as bound let `'y` or a nullary `Y` pattern hide a free `y` in the arm body.
+# vector-literal datum binds nothing, `record` binds only its field sub-patterns and puns (never keys or defaults),
+# `(: pat T)` binds only `pat` (never `T`), other list patterns bind in their arguments, and a bare symbol binds
+# unless it is `_`, `t`, `nil`, a keyword, a qualified name or an ADT variant.
 def xa_ref_fv_pat_names(stk, tn, sc):
     if (stk is None):
         return sc
     elif pairp(head(stk)):
         p = head(stk)
-        if ((symbolp(head(p)) is None) or
-            al_truthy(xa_str_in(xa_ref_low(head(p)), "quote", "__xa_vec_lit"))):
+        hn = (xa_ref_low(head(p)) if symbolp(head(p)) else "")
+        if (al_equal(hn, "") or al_truthy(xa_str_in(hn, "quote", "__xa_vec_lit"))):
             return xa_ref_fv_pat_names(tail(stk), tn, sc)
+        elif al_equal(hn, "record"):
+            return xa_ref_fv_pat_names(xa_ref_fv_push_rec_items(tail(p), tail(stk)), tn, sc)
+        elif (al_equal(hn, ":") and al_truthy(xa_proper_list_p(p)) and al_equal(xa_list_len(p), 3)):
+            return xa_ref_fv_pat_names(cons(nth(1, p), tail(stk)), tn, sc)
         else:
             return xa_ref_fv_pat_names(xa_ref_push_elems(tail(p), tail(stk)), tn, sc)
     elif al_truthy(xa_ref_pat_var_p(head(stk), tn)):
@@ -667,8 +717,8 @@ def xa_ref_fv_pat_names(stk, tn, sc):
     else:
         return xa_ref_fv_pat_names(tail(stk), tn, sc)
 
-# True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, no qualified constructor name, and no
-# variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
+# True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, not a keyword, no qualified constructor
+# name, and no variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
 def xa_ref_pat_var_p(x, tn):
     return (
         (
@@ -678,8 +728,11 @@ def xa_ref_pat_var_p(x, tn):
                         (
                             al_bool((not al_truthy(xa_str_in(s, "_", "t", "nil")))) and
                             (
-                                al_bool((string_find(s, "/", 0) < 0)) and
-                                al_bool((xa_sb_has_p(("__data_var:" + s), tn) is None))
+                                (al_bool(al_num_eq(al_len(s), 0)) or al_bool((not al_equal(al_at(s, 0), 58)))) and
+                                (
+                                    al_bool((string_find(s, "/", 0) < 0)) and
+                                    al_bool((xa_sb_has_p(("__data_var:" + s), tn) is None))
+                                )
                             )
                         )
                 )(xa_ref_low(x))
@@ -1332,6 +1385,14 @@ def xa_ref_hy_push(x, hs, env, tn, stk):
     elif al_truthy(xa_str_in(hs, "bind", "mv-let")):
         benv = xa_ref_hy_env_add(xa_nth_safe(1, x), env)
         return xa_ref_hy_push_var_specs(xa_nth_safe(1, x), benv, tn, cons(cons(xa_nth_safe(2, x), env), xa_ref_hy_push_list(xa_ref_tail(3, x), benv, stk)))
+    elif al_truthy(xa_str_in(hs, "if-match", "when-match")):
+        pat = xa_nth_safe(1, x)
+        scrut = xa_nth_safe(2, x)
+        rest = xa_ref_tail(3, x)
+        penv = cons(xa_ref_clause_binds(pat, tn, head(env)), tail(env))
+        then_es = (([head(rest)] if pairp(rest) else None) if al_equal(hs, "if-match") else rest)
+        else_es = (tail(rest) if (al_equal(hs, "if-match") and pairp(rest)) else None)
+        return xa_ref_hy_push_pat_code(pat, env, tn, cons(cons(scrut, env), xa_ref_hy_push_list(then_es, penv, xa_ref_hy_push_list(else_es, env, stk))))
     elif al_equal(hs, "match"):
         return cons(cons(xa_nth_safe(1, x), env), xa_ref_hy_push_cls(xa_ref_tail(2, x), env, tn, stk))
     elif al_equal(hs, "recv-match"):
@@ -1689,8 +1750,23 @@ def xa_ref_hy_push_seq(bs, env, body, stk):
     else:
         return xa_ref_hy_push_seq(tail(bs), xa_ref_hy_env_add([head(bs)], env), body, (xa_ref_hy_push_list(tail(head(bs)), env, stk) if pairp(head(bs)) else stk))
 
-# Pushes `match` / `recv-match` clauses: a guard and body under the variables the pattern binds, an `(:after ms)`
-# timeout clause under the outer scope. The pattern itself is data.
+# Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer hygiene scope `env`.
+def xa_ref_hy_push_pat_slots(slots, env, tn, stk):
+    if (slots is None):
+        return stk
+    else:
+        s = head(slots)
+        return xa_ref_hy_push_pat_slots(tail(slots), env, tn, (cons(cons(nth(1, s), env), stk) if al_equal(head(s), "D") else (xa_ref_hy_push_spec(nth(1, s), env, tn, stk) if al_equal(head(s), "T") else stk)))
+
+# Pushes record default expressions and inline type-pattern specs of `pat` under outer hygiene scope `env`.
+def xa_ref_hy_push_pat_code(pat, env, tn, stk):
+    if (xa_mpat_pslots_p(pat) is None):
+        return stk
+    else:
+        return xa_ref_hy_push_pat_slots(xa_mpat_pslots(pat), env, tn, stk)
+
+# Pushes `match` / `recv-match` clauses: pattern default/spec code under `env`, guard and body under the variables
+# the pattern binds, and an `(:after ms)` timeout clause under the outer scope.
 def xa_ref_hy_push_cls(cls, env, tn, stk):
     if (pairp(cls) is None):
         return stk
@@ -1699,7 +1775,7 @@ def xa_ref_hy_push_cls(cls, env, tn, stk):
     elif al_truthy(xa_ref_recv_after_p(head(head(cls)))):
         return xa_ref_hy_push_cls(tail(cls), env, tn, xa_ref_hy_push_list(head(cls), env, stk))
     else:
-        return xa_ref_hy_push_cls(tail(cls), env, tn, xa_ref_hy_push_list(tail(head(cls)), cons(xa_ref_clause_binds(head(head(cls)), tn, head(env)), tail(env)), stk))
+        return xa_ref_hy_push_cls(tail(cls), env, tn, xa_ref_hy_push_pat_code(head(head(cls)), env, tn, xa_ref_hy_push_list(tail(head(cls)), cons(xa_ref_clause_binds(head(head(cls)), tn, head(env)), tail(env)), stk)))
 
 # Pushes the bodies of `case` clauses under the outer scope, skipping their datum keys.
 def xa_ref_hy_push_case(cls, env, stk):

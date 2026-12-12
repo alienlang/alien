@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 168 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2765,24 +2765,6 @@ export function xaRstlSplit(args: unknown, k: unknown, acc: unknown): unknown {
   }
 }
 
-/** Builds `(nth i tmp)` accessors for the fixed arguments an `apply` rest list still has to supply. */
-export function xaRstlNths(tmp: unknown, i: unknown, n: unknown, acc: unknown): unknown {
-  if ((i >= n)) {
-    return reverse(acc);
-  } else {
-    return xaRstlNths(tmp, (i + 1n), n, cons([sym("__xa_b_nth"), i, tmp], acc));
-  }
-}
-
-/** Builds `(cdr (cdr ... tmp))` dropping the `n` leading elements an `apply` rest list spends on fixed arguments. */
-export function xaRstlCdrs(e: unknown, n: unknown): unknown {
-  if ((n <= 0n)) {
-    return e;
-  } else {
-    return xaRstlCdrs([sym("__xa_b_cdr"), e], (n - 1n));
-  }
-}
-
 /**
  * Rebuilds a variadic call from its final argument list: `("d" . hd)` is a direct call and
  * `("f" hd . callee)` a `funcall`/`apply` head whose callee expression is already rewritten.
@@ -2883,52 +2865,66 @@ export function xaRstlApplyNames(lead: unknown, i: unknown, acc: unknown): unkno
   }
 }
 
+/** Temporary symbol holding the i-th tail cursor (`__xa_rest_apply_tail` for 0, `__xa_rest_apply_t<i>` for i > 0). */
+export function xaRstlTailSym(i: unknown): unknown {
+  if ((i === 0n)) {
+    return sym("__xa_rest_apply_tail");
+  } else {
+    return stringToSymbol(("__xa_rest_apply_t" + al_str(i)));
+  }
+}
+
+/** Builds the fixed-argument extractions `(__xa_b_car t_0) ... (__xa_b_car t_{n-1})` from the narrowed tail cursors. */
+export function xaRstlStepCars(i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    return xaRstlStepCars((i + 1n), n, cons([sym("__xa_b_car"), xaRstlTailSym(i)], acc));
+  }
+}
+
 /**
  * Diagnostic for an `apply` whose rest list is too short to cover the callee's fixed parameters, worded
  * exactly as the evaluator and the runtime's own arity errors word it, trailing newline included, so an
- * `xa-try` sees the same message in every mode. A tail that is not a proper list never reaches here:
- * `xa-rstl-apply-guard` has already raised `apply`'s own diagnostic for it.
+ * `xa-try` sees the same message in every mode. Using the constant count `got` avoids emitting a `len` call
+ * on an un-narrowed non-list tail inside dead branches.
  */
-export function xaRstlApplyErr(shape: unknown, k: unknown, nlead: unknown): unknown {
+export function xaRstlApplyErrN(shape: unknown, k: unknown, got: unknown): unknown {
   return [
     sym("__xa_b_error"),
-    [
-      sym("__xa_b_cat"),
-      [
-        sym("__xa_b_cat"),
-        ("Arity mismatch: " + ((al_equal(head(shape), "d") ? al_str(tail(shape)) : "function") + (" expects at least " + (al_str(k) + (al_equal(k, 1n) ? " argument, got " : " arguments, got "))))),
-        [
-          sym("__xa_b_number-to-string"),
-          [sym("__xa_b_fx+"), nlead, [sym("__xa_b_len"), sym("__xa_rest_apply_tail")]]
-        ]
-      ],
-      "\n"
-    ]
+    ("Arity mismatch: " + ((al_equal(head(shape), "d") ? al_str(tail(shape)) : "function") + (" expects at least " + (al_str(k) + ((al_equal(k, 1n) ? " argument, got " : " arguments, got ") + (al_str(got) + "\n"))))))
   ];
 }
 
 /**
+ * Tail-recursively builds the nested `let` + `pairp` ladder from `i = need - 1` down to `0` so each cursor
+ * variable is narrowed to `pair` before its `car`/`cdr` and short proper lists report exact constant count `nlead + i`.
+ */
+export function xaRstlApplyShortLoop(shape: unknown, k: unknown, nlead: unknown, i: unknown, acc: unknown): unknown {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    const ti = xaRstlTailSym(i);
+    const chk = [sym("if"), [sym("__xa_b_pairp"), ti], acc, xaRstlApplyErrN(shape, k, (nlead + i))];
+    const step = ((i > 0n) ? [sym("let"), [[ti, [sym("__xa_b_cdr"), xaRstlTailSym((i - 1n))]]], chk] : chk);
+    return xaRstlApplyShortLoop(shape, k, nlead, (i - 1n), step);
+  }
+}
+
+/**
  * Rewrites `(apply f a1 ... an L)` when `L` still has to supply `need` fixed arguments: temporaries bind
- * the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a second
- * guard rejects a list too short to cover the fixed parameters, and the remaining elements of `L` become
- * the missing fixed arguments plus the packed rest list.
+ * the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a nested
+ * `pairp` ladder narrows each cursor and rejects a short list, and each cursor supplies one fixed argument
+ * plus the final packed rest list.
  */
 export function xaRstlApplyNarrow(shape: unknown, lead: unknown, need: unknown, tail_2: unknown, proper: unknown): unknown {
   const nlead = xaListLen(lead);
   const bnds = xaAppendFast(xaRstlApplyBnds(lead, 0n, null), [[sym("__xa_rest_apply_tail"), tail_2]]);
   const call = xaRstlRebuild(shape, xaAppendFast(
     xaRstlApplyNames(lead, 0n, null),
-    xaAppendFast(
-      xaRstlNths(sym("__xa_rest_apply_tail"), 0n, need, null),
-      [xaRstlCdrs(sym("__xa_rest_apply_tail"), need)]
-    )
+    xaAppendFast(xaRstlStepCars(0n, need, null), [[sym("__xa_b_cdr"), xaRstlTailSym((need - 1n))]])
   ));
-  const short = [
-    sym("if"),
-    [sym("__xa_b_pairp"), xaRstlCdrs(sym("__xa_rest_apply_tail"), (need - 1n))],
-    call,
-    xaRstlApplyErr(shape, (nlead + need), nlead)
-  ];
+  const short = xaRstlApplyShortLoop(shape, (nlead + need), nlead, (need - 1n), call);
   return [sym("let*"), bnds, xaRstlApplyGuard(short, proper)];
 }
 

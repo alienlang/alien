@@ -1791,7 +1791,13 @@ pub fn xae_t12_fv_binder_head_p(s: String) -> bool {
                                 (s == "if-some") ||
                                 (
                                     (s == "when-some") ||
-                                    ((s == "case") || ((s == "match") || ((s == "recv-match") || (s == "cond"))))
+                                    (
+                                        (s == "if-match") ||
+                                        (
+                                            (s == "when-match") ||
+                                            ((s == "case") || ((s == "match") || ((s == "recv-match") || (s == "cond"))))
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -2085,10 +2091,13 @@ pub fn xae_t12_fv_pat_var_p(x: Val, smap: Val) -> bool {
                             (
                                 (!(s == "nil")) &&
                                 (
-                                    (string_find(s, "/", 0) < 0) &&
+                                    ((s.len() == 0) || (!(al_at(s, 0) == 58))) &&
                                     (
-                                        (xae_dvar_lookup(x, smap)).is_none() &&
-                                        (smap.get(string_to_symbol(concat("__t12var:", s)))).is_none()
+                                        (string_find(s, "/", 0) < 0) &&
+                                        (
+                                            (xae_dvar_lookup(x, smap)).is_none() &&
+                                            (smap.get(string_to_symbol(concat("__t12var:", s)))).is_none()
+                                        )
                                     )
                                 )
                             )
@@ -2145,20 +2154,24 @@ pub fn xae_t12_put_vars(vs: Val, smap: Val) -> Val {
     }
 }
 
-/// Adds the variables a `match` pattern binds to the scope map: a quoted or vector-literal datum binds nothing, a list
-/// pattern binds only in its arguments (its head names a constructor, `or`, `cons`, `list` or `vec`), and a bare symbol
-/// binds unless it is `_`, `t`, `nil`, qualified or an ADT variant, so `'y` or a nullary `Y` leave a body's `y` free.
+/// Adds the variables a `match` pattern binds to the scope map, handling `record` puns/sub-patterns and `(: pat T)`
+/// type patterns without treating keys, default expressions, or types as binders.
 pub fn xae_t12_fv_pat_names(stk: Val, smap: Val, sc: Val) -> Val {
     if (!pairp(stk)) {
         sc
     } else if pairp(head(stk)) {
         let p = head(stk);
-        if ((!(symbolp(head(p)) && (!head(p).is_none()))) ||
-            al_truthy(&({
-                let hs = string_downcase(head(p).to_string());
-                ((hs == "quote") || (hs == "__xa_vec_lit"))
-            }))) {
+        let hs = if (symbolp(head(p)) && (!head(p).is_none())) {
+            string_downcase(head(p).to_string())
+        } else {
+            ""
+        };
+        if ((hs == "") || (hs == "quote") || (hs == "__xa_vec_lit")) {
             xae_t12_fv_pat_names(tail(stk), smap, sc)
+        } else if (hs == "record") {
+            xae_t12_fv_pat_names(xae_t12e_pat_rec_items(tail(p), tail(stk)), smap, sc)
+        } else if ((hs == ":") && al_truthy(&(xae_proper_list_p(p))) && (xae_proper_list_len_loop(p, 0) == 3)) {
+            xae_t12_fv_pat_names(cons(nth(1, p), tail(stk)), smap, sc)
         } else {
             xae_t12_fv_pat_names(xae_t12_push_elems(tail(p), tail(stk)), smap, sc)
         }
@@ -2219,7 +2232,12 @@ pub fn xae_t12_fv_push_clauses(cls: Val, sc: Val, mode: i64, smap: Val, stk: Val
     } else if al_truthy(&(xae_t12_recv_after_p(head(head(cls))))) {
         xae_t12_fv_push_clauses(tail(cls), sc, mode, smap, xae_t12_fv_push_body(tail(head(head(cls))), sc, xae_t12_fv_push_body(tail(head(cls)), sc, stk)))
     } else {
-        xae_t12_fv_push_clauses(tail(cls), sc, mode, smap, xae_t12_fv_push_body(tail(head(cls)), xae_t12_clause_binds(head(head(cls)), smap, sc), stk))
+        xae_t12_fv_push_clauses(tail(cls), sc, mode, smap, xae_t12e_fv_push_pat_code(
+            head(head(cls)),
+            sc,
+            smap,
+            xae_t12_fv_push_body(tail(head(cls)), xae_t12_clause_binds(head(head(cls)), smap, sc), stk)
+        ))
     }
 }
 
@@ -2489,6 +2507,19 @@ pub fn xae_t12_fv_push_binder(e: Val, sc: Val, smap: Val, rem: Val) -> Val {
         let then_es = (if (hs == "if-some") { (if pairp(rest) { vec![head(rest)] } else { None }) } else { rest });
         let else_es = (if ((hs == "if-some") && pairp(rest)) { tail(rest) } else { None });
         xae_t12_fv_push_bnd_specs(sbs, sc, true, smap, xae_t12_fv_push_inits_seq(sbs, sc, xae_t12_fv_push_body(then_es, snsc, xae_t12_fv_push_body(else_es, sc, rem))))
+    } else if ((hs == "if-match") || (hs == "when-match")) {
+        let pat = xae_t12_nth_or(1, e);
+        let scrut = xae_t12_nth_or(2, e);
+        let rest = xae_t12_tail(3, e);
+        let psc = xae_t12_clause_binds(pat, smap, sc);
+        let then_es = (if (hs == "if-match") { (if pairp(rest) { vec![head(rest)] } else { None }) } else { rest });
+        let else_es = (if ((hs == "if-match") && pairp(rest)) { tail(rest) } else { None });
+        xae_t12e_fv_push_pat_code(
+            pat,
+            sc,
+            smap,
+            cons(cons(scrut, sc), xae_t12_fv_push_body(then_es, psc, xae_t12_fv_push_body(else_es, sc, rem)))
+        )
     } else if ((hs == "bind") || (hs == "mv-let")) {
         xae_t12_fv_push_var_specs(bs, nsc, smap, cons(
             cons((if pairp(tail(tail(e))) { head(tail(tail(e))) } else { None }), sc),
@@ -3748,6 +3779,19 @@ pub fn xae_t12_sc_push(x: Val, hs: String, env: Val, stk: Val, smap: Val) -> Val
     } else if ((hs == "bind") || (hs == "mv-let")) {
         let benv = xae_t12_sc_env_add(xae_t12_nth_or(1, x), env);
         xae_t12_sc_push_var_specs(xae_t12_nth_or(1, x), benv, cons(cons(xae_t12_nth_or(2, x), env), xae_t12_sc_push_list(xae_t12_tail(3, x), benv, stk)), smap)
+    } else if ((hs == "if-match") || (hs == "when-match")) {
+        let pat = xae_t12_nth_or(1, x);
+        let scrut = xae_t12_nth_or(2, x);
+        let rest = xae_t12_tail(3, x);
+        let penv = cons(xae_t12_clause_binds(pat, smap, head(env)), tail(env));
+        let then_es = (if (hs == "if-match") { (if pairp(rest) { vec![head(rest)] } else { None }) } else { rest });
+        let else_es = (if ((hs == "if-match") && pairp(rest)) { tail(rest) } else { None });
+        xae_t12e_sc_push_pat_code(
+            pat,
+            env,
+            smap,
+            cons(cons(scrut, env), xae_t12_sc_push_list(then_es, penv, xae_t12_sc_push_list(else_es, env, stk)))
+        )
     } else if (hs == "match") {
         cons(cons(xae_t12_nth_or(1, x), env), xae_t12_sc_push_cls(xae_t12_tail(2, x), env, stk, smap))
     } else if (hs == "recv-match") {
@@ -4012,7 +4056,12 @@ pub fn xae_t12_sc_push_cls(cls: Val, env: Val, stk: Val, smap: Val) -> Val {
     } else if al_truthy(&(xae_t12_recv_after_p(head(head(cls))))) {
         xae_t12_sc_push_cls(tail(cls), env, xae_t12_sc_push_list(head(cls), env, stk), smap)
     } else {
-        xae_t12_sc_push_cls(tail(cls), env, xae_t12_sc_push_list(tail(head(cls)), cons(xae_t12_clause_binds(head(head(cls)), smap, head(env)), tail(env)), stk), smap)
+        xae_t12_sc_push_cls(tail(cls), env, xae_t12e_sc_push_pat_code(
+            head(head(cls)),
+            env,
+            smap,
+            xae_t12_sc_push_list(tail(head(cls)), cons(xae_t12_clause_binds(head(head(cls)), smap, head(env)), tail(env)), stk)
+        ), smap)
     }
 }
 

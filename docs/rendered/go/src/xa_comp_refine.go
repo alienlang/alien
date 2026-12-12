@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 249 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 254 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -454,6 +454,8 @@ func xaRefFvBinderHeadP(s any) any {
 		"mv-let",
 		"if-some",
 		"when-some",
+		"if-match",
+		"when-match",
 		"case",
 		"match",
 		"recv-match",
@@ -707,6 +709,19 @@ func xaRefFvPushBinder(e any, sc any, tn any, rem any) any {
 			tn,
 			xaRefFvPushInitsSeq(sbs, sc, xaRefFvPushBody(thenEs, snsc, xaRefFvPushBody(elseEs, sc, rem))),
 		)
+	} else if (alEqual(hs, "if-match") || alEqual(hs, "when-match")) {
+		pat := xaNthSafe(1, e)
+		scrut := xaNthSafe(2, e)
+		rest := xaRefTail(3, e)
+		psc := xaRefClauseBinds(pat, tn, sc)
+		thenEs := func() any { if alEqual(hs, "if-match") { return func() any { if pairp(rest) { return []any{alHead(rest)} }; return nil }() }; return rest }()
+		elseEs := func() any { if (alEqual(hs, "if-match") && pairp(rest)) { return alTail(rest) }; return nil }()
+		return xaRefFvPushPatCode(
+			pat,
+			sc,
+			tn,
+			alCons(alCons(scrut, sc), xaRefFvPushBody(thenEs, psc, xaRefFvPushBody(elseEs, sc, rem))),
+		)
 	} else if (alEqual(hs, "bind") || alEqual(hs, "mv-let")) {
 		return xaRefFvPushVarSpecs(
 			bs,
@@ -872,9 +887,66 @@ func xaRefFvPushParamRefs(ps any, sc any, tn any, stk any) any {
 	}
 }
 
+// Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer scope `sc`.
+func xaRefFvPushPatSlots(slots any, sc any, tn any, stk any) any {
+	if (slots == nil) {
+		return stk
+	} else {
+		s := alHead(slots)
+		return xaRefFvPushPatSlots(
+			alTail(slots),
+			sc,
+			tn,
+			func() any {
+				if alEqual(alHead(s), "D") {
+					return alCons(alCons(nth(1, s), sc), stk)
+				} else if alEqual(alHead(s), "T") {
+					return xaRefFvPushSpec(nth(1, s), sc, tn, stk)
+				} else {
+					return stk
+				}
+			}(),
+		)
+	}
+}
+
+// Pushes record default expressions and inline type-pattern specs of `pat` under outer scope `sc`.
+func xaRefFvPushPatCode(pat any, sc any, tn any, stk any) any {
+	if (xaMpatPslotsP(pat) == nil) {
+		return stk
+	} else {
+		return xaRefFvPushPatSlots(xaMpatPslots(pat), sc, tn, stk)
+	}
+}
+
+// Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping
+// `&open`, keyword keys, `:opt` markers, and default expressions.
+func xaRefFvPushRecItems(its any, stk any) any {
+	if (pairp(its) == nil) {
+		return stk
+	} else {
+		it := alHead(its)
+		if ((pairp(it) == nil) || (xaProperListP(it) == nil)) {
+			return xaRefFvPushRecItems(alTail(its), stk)
+		} else {
+			n := xaListLen(it)
+			if (alEqual(n, 1) && alTruthy(xaRecKwName(alHead(it)))) {
+				kw := xaRecKwName(alHead(it))
+				return xaRefFvPushRecItems(alTail(its), alCons(alSym(alSub(kw, 1, alLen(kw))), stk))
+			} else if alEqual(n, 2) {
+				return xaRefFvPushRecItems(alTail(its), alCons(nth(1, it), stk))
+			} else if (alEqual(n, 3) || alEqual(n, 4)) {
+				return xaRefFvPushRecItems(alTail(its), alCons(nth(2, it), stk))
+			} else {
+				return xaRefFvPushRecItems(alTail(its), stk)
+			}
+		}
+	}
+}
+
 // Pushes the expression positions of `cond` (mode 0: test and body), `case` (1: body only, the keys are datums) and
-// `match` / `recv-match` (2: guard and body under the scope extended with the variables the clause pattern binds; an
-// `(:after ms)` clause binds nothing) clauses.
+// `match` / `recv-match` (2: pattern default/spec code under `sc`, plus guard and body under the scope extended with
+// the variables the clause pattern binds; an `(:after ms)` clause binds nothing) clauses.
 func xaRefFvPushClauses(cls any, sc any, mode any, tn any, stk any) any {
 	if (pairp(cls) == nil) {
 		return stk
@@ -908,7 +980,12 @@ func xaRefFvPushClauses(cls any, sc any, mode any, tn any, stk any) any {
 			sc,
 			mode,
 			tn,
-			xaRefFvPushBody(alTail(alHead(cls)), xaRefClauseBinds(alHead(alHead(cls)), tn, sc), stk),
+			xaRefFvPushPatCode(
+				alHead(alHead(cls)),
+				sc,
+				tn,
+				xaRefFvPushBody(alTail(alHead(cls)), xaRefClauseBinds(alHead(alHead(cls)), tn, sc), stk),
+			),
 		)
 	}
 }
@@ -929,16 +1006,21 @@ func xaRefClauseBinds(pat any, tn any, sc any) any {
 }
 
 // Adds the variables a `match` pattern binds to the scope set, modelling `xa-mac-pat-flat-vars-loop`: a quoted or
-// vector-literal datum binds nothing, a list pattern binds only in its arguments (its head names a constructor,
-// `or`, `cons`, `list` or `vec`), and a bare symbol binds unless it is `_`, `t`, `nil`, a qualified name or an ADT
-// variant. Counting every symbol as bound let `'y` or a nullary `Y` pattern hide a free `y` in the arm body.
+// vector-literal datum binds nothing, `record` binds only its field sub-patterns and puns (never keys or defaults),
+// `(: pat T)` binds only `pat` (never `T`), other list patterns bind in their arguments, and a bare symbol binds
+// unless it is `_`, `t`, `nil`, a keyword, a qualified name or an ADT variant.
 func xaRefFvPatNames(stk any, tn any, sc any) any {
 	if (stk == nil) {
 		return sc
 	} else if pairp(alHead(stk)) {
 		p := alHead(stk)
-		if ((symbolp(alHead(p)) == nil) || alTruthy(xaStrIn(xaRefLow(alHead(p)), "quote", "__xa_vec_lit"))) {
+		hn := func() any { if symbolp(alHead(p)) { return xaRefLow(alHead(p)) }; return "" }()
+		if (alEqual(hn, "") || alTruthy(xaStrIn(hn, "quote", "__xa_vec_lit"))) {
 			return xaRefFvPatNames(alTail(stk), tn, sc)
+		} else if alEqual(hn, "record") {
+			return xaRefFvPatNames(xaRefFvPushRecItems(alTail(p), alTail(stk)), tn, sc)
+		} else if (alEqual(hn, ":") && alTruthy(xaProperListP(p)) && alEqual(xaListLen(p), 3)) {
+			return xaRefFvPatNames(alCons(nth(1, p), alTail(stk)), tn, sc)
 		} else {
 			return xaRefFvPatNames(xaRefPushElems(alTail(p), alTail(stk)), tn, sc)
 		}
@@ -949,8 +1031,8 @@ func xaRefFvPatNames(stk any, tn any, sc any) any {
 	}
 }
 
-// True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, no qualified constructor name, and no
-// variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
+// True when a bare pattern symbol binds a variable: not `_`, `t` or `nil`, not a keyword, no qualified constructor
+// name, and no variant of the unit's `data` declarations (`tn` carries those under `__data_var:`, as the macro table does).
 func xaRefPatVarP(x any, tn any) any {
 	return alAnd(
 		symbolp(x),
@@ -964,6 +1046,7 @@ func xaRefPatVarP(x any, tn any) any {
 							return func() any {
 								s := xaRefLow(x)
 								return ((!(alTruthy(xaStrIn(s, "_", "t", "nil")))) &&
+									((alLen(s) == 0) || (!(alEqual(alAt(s, 0), 58)))) &&
 									(stringFind(s, "/", 0) < 0) &&
 									(xaSbHasP(alCat("__data_var:", s), tn) == nil))
 							}()
@@ -1826,6 +1909,19 @@ func xaRefHyPush(x any, hs any, env any, tn any, stk any) any {
 			tn,
 			alCons(alCons(xaNthSafe(2, x), env), xaRefHyPushList(xaRefTail(3, x), benv, stk)),
 		)
+	} else if alTruthy(xaStrIn(hs, "if-match", "when-match")) {
+		pat := xaNthSafe(1, x)
+		scrut := xaNthSafe(2, x)
+		rest := xaRefTail(3, x)
+		penv := alCons(xaRefClauseBinds(pat, tn, alHead(env)), alTail(env))
+		thenEs := func() any { if alEqual(hs, "if-match") { return func() any { if pairp(rest) { return []any{alHead(rest)} }; return nil }() }; return rest }()
+		elseEs := func() any { if (alEqual(hs, "if-match") && pairp(rest)) { return alTail(rest) }; return nil }()
+		return xaRefHyPushPatCode(
+			pat,
+			env,
+			tn,
+			alCons(alCons(scrut, env), xaRefHyPushList(thenEs, penv, xaRefHyPushList(elseEs, env, stk))),
+		)
 	} else if alEqual(hs, "match") {
 		return alCons(alCons(xaNthSafe(1, x), env), xaRefHyPushCls(xaRefTail(2, x), env, tn, stk))
 	} else if alEqual(hs, "recv-match") {
@@ -2267,8 +2363,40 @@ func xaRefHyPushSeq(bs any, env any, body any, stk any) any {
 	}
 }
 
-// Pushes `match` / `recv-match` clauses: a guard and body under the variables the pattern binds, an `(:after ms)`
-// timeout clause under the outer scope. The pattern itself is data.
+// Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer hygiene scope `env`.
+func xaRefHyPushPatSlots(slots any, env any, tn any, stk any) any {
+	if (slots == nil) {
+		return stk
+	} else {
+		s := alHead(slots)
+		return xaRefHyPushPatSlots(
+			alTail(slots),
+			env,
+			tn,
+			func() any {
+				if alEqual(alHead(s), "D") {
+					return alCons(alCons(nth(1, s), env), stk)
+				} else if alEqual(alHead(s), "T") {
+					return xaRefHyPushSpec(nth(1, s), env, tn, stk)
+				} else {
+					return stk
+				}
+			}(),
+		)
+	}
+}
+
+// Pushes record default expressions and inline type-pattern specs of `pat` under outer hygiene scope `env`.
+func xaRefHyPushPatCode(pat any, env any, tn any, stk any) any {
+	if (xaMpatPslotsP(pat) == nil) {
+		return stk
+	} else {
+		return xaRefHyPushPatSlots(xaMpatPslots(pat), env, tn, stk)
+	}
+}
+
+// Pushes `match` / `recv-match` clauses: pattern default/spec code under `env`, guard and body under the variables
+// the pattern binds, and an `(:after ms)` timeout clause under the outer scope.
 func xaRefHyPushCls(cls any, env any, tn any, stk any) any {
 	if (pairp(cls) == nil) {
 		return stk
@@ -2281,10 +2409,15 @@ func xaRefHyPushCls(cls any, env any, tn any, stk any) any {
 			alTail(cls),
 			env,
 			tn,
-			xaRefHyPushList(
-				alTail(alHead(cls)),
-				alCons(xaRefClauseBinds(alHead(alHead(cls)), tn, alHead(env)), alTail(env)),
-				stk,
+			xaRefHyPushPatCode(
+				alHead(alHead(cls)),
+				env,
+				tn,
+				xaRefHyPushList(
+					alTail(alHead(cls)),
+					alCons(xaRefClauseBinds(alHead(alHead(cls)), tn, alHead(env)), alTail(env)),
+					stk,
+				),
 			),
 		)
 	}

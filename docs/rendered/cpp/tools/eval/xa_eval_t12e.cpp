@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 95 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 107 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -481,6 +481,12 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xae_t12e_pseudo_params(auto ftys, auto acc);
 [[nodiscard]] AlVal xae_t12e_butlast(auto xs, auto acc);
 [[nodiscard]] AlVal xae_t12e_ctr_preds_for(auto texpr, auto smap, auto tpset, auto to, auto seen);
+[[nodiscard]] AlVal xae_t12e_pat_slots_rec(auto its, auto rem, auto acc);
+[[nodiscard]] AlVal xae_t12e_fv_push_slots(auto slots, auto sc, auto smap, auto stk);
+[[nodiscard]] AlVal xae_t12e_sc_push_slots(auto slots, auto env, auto smap, auto stk);
+[[nodiscard]] AlVal xae_t12e_wr_shadow_stk(auto stk, auto env);
+[[nodiscard]] AlVal xae_t12e_wr_pat_list(auto ps, auto env, auto smap, auto tpset, auto acc);
+[[nodiscard]] AlVal xae_t12e_wr_pat_rec(auto its, auto env, auto smap, auto tpset, auto acc);
 [[nodiscard]] AlVal xae_t12e_wr_expr(auto e, auto env, auto smap, auto tpset);
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_t12e_wr_split_ctrs(auto xs, auto acc);
 [[nodiscard]] AlVal xae_t12e_wr_program(auto forms, auto smap);
@@ -2191,14 +2197,278 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Shadows every variable symbol of a pattern in write-check scope `env`.
+/// Extracts the keyword name `:k` of a record pattern key symbol, or nil.
+// local
+[[nodiscard]] AlVal xae_t12e_kw_name(auto x) {
+  if (al_is_sym(x) && (!al_is_null(x)) && (!(al_eq(x, true)))) {
+    const auto s = al_str(x);
+    if ((al_len(s) >= int64_t{2}) && (al_at_c<0>(s) == int64_t{58})) {
+      return s;
+    } else {
+      return nullptr;
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping keys and defaults.
+[[nodiscard]] AlVal xae_t12e_pat_rec_items(auto its, auto stk) {
+  if (!al_is_pair(its)) {
+    return stk;
+  } else {
+    const auto it = al_head(its);
+    if (!(al_is_pair(it) && al_truthy(xae_proper_list_p(it)))) {
+      return xae_t12e_pat_rec_items(al_tail(its), stk);
+    } else {
+      const auto n = xae_proper_list_len_loop(it, int64_t{0});
+      if ((n == int64_t{1}) && al_truthy(xae_t12e_kw_name(al_head(it)))) {
+        const auto kw = xae_t12e_kw_name(al_head(it));
+        return xae_t12e_pat_rec_items(
+          al_tail(its),
+          al_cons(al_sym(al_sub(kw, int64_t{1}, al_len(kw))), stk)
+        );
+      } else if (n == int64_t{2}) {
+        return xae_t12e_pat_rec_items(al_tail(its), al_cons(al_nth(int64_t{1}, it), stk));
+      } else if ((n == int64_t{3}) || (n == int64_t{4})) {
+        return xae_t12e_pat_rec_items(al_tail(its), al_cons(al_nth(int64_t{2}, it), stk));
+      } else {
+        return xae_t12e_pat_rec_items(al_tail(its), stk);
+      }
+    }
+  }
+}
+
+/// Collects record default expressions `("D" expr)` and type pattern annotations `("T" texpr)` from a pattern stack.
+// local
+[[nodiscard]] AlVal xae_t12e_pat_slots_l(auto stk, auto acc) {
+  if (!al_is_pair(stk)) {
+    return al_reverse(acc);
+  } else {
+    const auto p = al_head(stk);
+    const auto rem = al_tail(stk);
+    if (!(al_is_pair(p) &&
+      al_is_sym(al_head(p)) &&
+      (!al_is_null(al_head(p))) &&
+      al_truthy(xae_proper_list_p(p)))) {
+      return xae_t12e_pat_slots_l(rem, acc);
+    } else {
+      const auto hs = al_string_downcase(al_str(al_head(p)));
+      if (al_equal(hs, "quote") || al_equal(hs, "__xa_vec_lit")) {
+        return xae_t12e_pat_slots_l(rem, acc);
+      } else if (al_equal(hs, ":") && (xae_proper_list_len_loop(p, int64_t{0}) == int64_t{3})) {
+        return xae_t12e_pat_slots_l(
+          al_cons(al_nth(int64_t{1}, p), rem),
+          al_cons(al_list("T", al_nth(int64_t{2}, p)), acc)
+        );
+      } else if (al_equal(hs, "record")) {
+        return xae_t12e_pat_slots_rec(al_tail(p), rem, acc);
+      } else {
+        return xae_t12e_pat_slots_l(xae_t12_push_elems(al_tail(p), rem), acc);
+      }
+    }
+  }
+}
+
+/// Steps through `(record ...)` items collecting default expressions and pushing nested sub-patterns for `xae-t12e-pat-slots-l`.
+// local
+[[nodiscard]] AlVal xae_t12e_pat_slots_rec(auto its, auto rem, auto acc) {
+  if (!al_is_pair(its)) {
+    return xae_t12e_pat_slots_l(rem, acc);
+  } else {
+    const auto it = al_head(its);
+    if (!(al_is_pair(it) && al_truthy(xae_proper_list_p(it)))) {
+      return xae_t12e_pat_slots_rec(al_tail(its), rem, acc);
+    } else {
+      const auto n = xae_proper_list_len_loop(it, int64_t{0});
+      if (n == int64_t{4}) {
+        return xae_t12e_pat_slots_rec(
+          al_tail(its),
+          rem,
+          al_cons(al_list("D", al_nth(int64_t{3}, it)), acc)
+        );
+      } else if (n == int64_t{3}) {
+        return xae_t12e_pat_slots_rec(al_tail(its), al_cons(al_nth(int64_t{2}, it), rem), acc);
+      } else if (n == int64_t{2}) {
+        return xae_t12e_pat_slots_rec(al_tail(its), al_cons(al_nth(int64_t{1}, it), rem), acc);
+      } else {
+        return xae_t12e_pat_slots_rec(al_tail(its), rem, acc);
+      }
+    }
+  }
+}
+
+/// Pushes record default expressions and inline type-pattern specs of `pat` onto the free-variable scan worklist under `sc`.
+[[nodiscard]] AlVal xae_t12e_fv_push_pat_code(auto pat, auto sc, auto smap, auto stk) {
+  return xae_t12e_fv_push_slots(xae_t12e_pat_slots_l(al_list(pat), nullptr), sc, smap, stk);
+}
+
+/// Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-fv-push-pat-code`.
+// local
+[[nodiscard]] AlVal xae_t12e_fv_push_slots(auto slots, auto sc, auto smap, auto stk) {
+  if (!al_is_pair(slots)) {
+    return stk;
+  } else {
+    const auto s = al_head(slots);
+    return xae_t12e_fv_push_slots(
+      al_tail(slots),
+      sc,
+      smap,
+      [&]() -> AlVal {
+        if (al_equal(al_head(s), "D")) {
+          return al_cons(al_cons(al_nth(int64_t{1}, s), sc), stk);
+        } else if (al_equal(al_head(s), "T")) {
+          return xae_t12_fv_push_spec(al_nth(int64_t{1}, s), sc, smap, stk);
+        } else {
+          return stk;
+        }
+      }()
+    );
+  }
+}
+
+/// Pushes record default expressions and inline type-pattern specs of `pat` onto the hygiene scan worklist under `env`.
+[[nodiscard]] AlVal xae_t12e_sc_push_pat_code(auto pat, auto env, auto smap, auto stk) {
+  return xae_t12e_sc_push_slots(xae_t12e_pat_slots_l(al_list(pat), nullptr), env, smap, stk);
+}
+
+/// Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-sc-push-pat-code`.
+// local
+[[nodiscard]] AlVal xae_t12e_sc_push_slots(auto slots, auto env, auto smap, auto stk) {
+  if (!al_is_pair(slots)) {
+    return stk;
+  } else {
+    const auto s = al_head(slots);
+    return xae_t12e_sc_push_slots(
+      al_tail(slots),
+      env,
+      smap,
+      [&]() -> AlVal {
+        if (al_equal(al_head(s), "D")) {
+          return al_cons(al_cons(al_nth(int64_t{1}, s), env), stk);
+        } else if (al_equal(al_head(s), "T")) {
+          return xae_t12_sc_push_spec(al_nth(int64_t{1}, s), env, stk, smap);
+        } else {
+          return stk;
+        }
+      }()
+    );
+  }
+}
+
+/// Shadows every variable bound by a pattern (handling `record` puns/sub-patterns and `(: pat T)` without shadowing defaults).
 // local
 [[nodiscard]] AlVal xae_t12e_wr_shadow_pat(auto pat, auto env) {
-  if (al_is_sym(pat) && (!al_is_null(pat))) {
-    return al_put(env, al_string_downcase(al_str(pat)), al_sym("shadow"));
-  } else if (al_is_pair(pat)) {
-    return xae_t12e_wr_shadow_pat(al_tail(pat), xae_t12e_wr_shadow_pat(al_head(pat), env));
-  } else {
+  return xae_t12e_wr_shadow_stk(al_list(pat), env);
+}
+
+/// Explicit-stack worker for `xae-t12e-wr-shadow-pat`.
+// local
+[[nodiscard]] AlVal xae_t12e_wr_shadow_stk(auto stk, auto env) {
+  if (!al_is_pair(stk)) {
     return env;
+  } else if (al_is_pair(al_head(stk))) {
+    const auto p = al_head(stk);
+    const auto hs = al_if((al_is_sym(al_head(p)) && (!al_is_null(al_head(p)))), [&]() { return al_string_downcase(al_str(al_head(p))); }, [&]() { return ""; });
+    if (al_equal(hs, "quote") || al_equal(hs, "__xa_vec_lit")) {
+      return xae_t12e_wr_shadow_stk(al_tail(stk), env);
+    } else if (al_equal(hs, "record")) {
+      return xae_t12e_wr_shadow_stk(xae_t12e_pat_rec_items(al_tail(p), al_tail(stk)), env);
+    } else if (al_equal(hs, ":") &&
+      al_truthy(xae_proper_list_p(p)) &&
+      (xae_proper_list_len_loop(p, int64_t{0}) == int64_t{3})) {
+      return xae_t12e_wr_shadow_stk(al_cons(al_nth(int64_t{1}, p), al_tail(stk)), env);
+    } else {
+      return xae_t12e_wr_shadow_stk(al_cons(al_head(p), al_cons(al_tail(p), al_tail(stk))), env);
+    }
+  } else if (al_is_sym(al_head(stk)) && (!al_is_null(al_head(stk)))) {
+    return xae_t12e_wr_shadow_stk(
+      al_tail(stk),
+      al_put(env, al_string_downcase(al_str(al_head(stk))), al_sym("shadow"))
+    );
+  } else {
+    return xae_t12e_wr_shadow_stk(al_tail(stk), env);
+  }
+}
+
+/// Rewrites record default expressions inside a pattern under outer scope `env`.
+// local
+[[nodiscard]] AlVal xae_t12e_wr_pat(auto pat, auto env, auto smap, auto tpset) {
+  if (!(al_is_pair(pat) &&
+    al_is_sym(al_head(pat)) &&
+    (!al_is_null(al_head(pat))) &&
+    al_truthy(xae_proper_list_p(pat)))) {
+    return pat;
+  } else {
+    const auto hs = al_string_downcase(al_str(al_head(pat)));
+    if (al_equal(hs, "quote") || al_equal(hs, "__xa_vec_lit")) {
+      return pat;
+    } else if (al_equal(hs, "record")) {
+      return al_cons(al_head(pat), xae_t12e_wr_pat_rec(al_tail(pat), env, smap, tpset, nullptr));
+    } else if (al_equal(hs, ":") && (xae_proper_list_len_loop(pat, int64_t{0}) == int64_t{3})) {
+      return al_list(
+        al_head(pat),
+        xae_t12e_wr_pat(al_nth(int64_t{1}, pat), env, smap, tpset),
+        al_nth(int64_t{2}, pat)
+      );
+    } else {
+      return al_cons(al_head(pat), xae_t12e_wr_pat_list(al_tail(pat), env, smap, tpset, nullptr));
+    }
+  }
+}
+
+/// Rewrites sub-patterns of a compound pattern for `xae-t12e-wr-pat`.
+// local
+[[nodiscard]] AlVal xae_t12e_wr_pat_list(auto ps, auto env, auto smap, auto tpset, auto acc) {
+  if (!al_is_pair(ps)) {
+    return xae_rev_onto(acc, ps);
+  } else {
+    return xae_t12e_wr_pat_list(
+      al_tail(ps),
+      env,
+      smap,
+      tpset,
+      al_cons(xae_t12e_wr_pat(al_head(ps), env, smap, tpset), acc)
+    );
+  }
+}
+
+/// Rewrites record field items inside a pattern, applying write-checks to `(:k :opt b dflt)` default expressions.
+// local
+[[nodiscard]] AlVal xae_t12e_wr_pat_rec(auto its, auto env, auto smap, auto tpset, auto acc) {
+  if (!al_is_pair(its)) {
+    return xae_rev_onto(acc, its);
+  } else {
+    const auto it = al_head(its);
+    if (!(al_is_pair(it) && al_truthy(xae_proper_list_p(it)))) {
+      return xae_t12e_wr_pat_rec(al_tail(its), env, smap, tpset, al_cons(it, acc));
+    } else {
+      const auto n = xae_proper_list_len_loop(it, int64_t{0});
+      const auto nit = [&]() -> AlVal {
+        if (n == int64_t{4}) {
+          return al_list(
+            al_nth(int64_t{0}, it),
+            al_nth(int64_t{1}, it),
+            al_nth(int64_t{2}, it),
+            xae_t12e_wr_expr(al_nth(int64_t{3}, it), env, smap, tpset)
+          );
+        } else if (n == int64_t{3}) {
+          return al_list(
+            al_nth(int64_t{0}, it),
+            al_nth(int64_t{1}, it),
+            xae_t12e_wr_pat(al_nth(int64_t{2}, it), env, smap, tpset)
+          );
+        } else if (n == int64_t{2}) {
+          return al_list(
+            al_nth(int64_t{0}, it),
+            xae_t12e_wr_pat(al_nth(int64_t{1}, it), env, smap, tpset)
+          );
+        } else {
+          return it;
+        }
+      }();
+      return xae_t12e_wr_pat_rec(al_tail(its), env, smap, tpset, al_cons(nit, acc));
+    }
   }
 }
 
@@ -2272,7 +2542,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Rewrites `case`/`match`/`recv-match` clauses, leaving clause heads verbatim and shadowing pattern vars when `pat-p`.
+/// Rewrites `case`/`match`/`recv-match` clauses, rewriting record pattern defaults and shadowing pattern vars when `pat-p`.
 // local
 [[nodiscard]] AlVal xae_t12e_wr_cls(auto cls, auto env, bool pat_p, auto smap, auto tpset, auto acc) {
   if (!al_is_pair(cls)) {
@@ -2280,6 +2550,7 @@ inline std::string al_string_downcase(std::string s) {
   } else {
     const auto cl = al_head(cls);
     if (al_is_pair(cl)) {
+      const auto npat = al_if(pat_p, [&]() { return xae_t12e_wr_pat(al_head(cl), env, smap, tpset); }, [&]() { return al_head(cl); });
       const auto cenv = al_if(pat_p, [&]() { return xae_t12e_wr_shadow_pat(al_head(cl), env); }, [&]() { return env; });
       return xae_t12e_wr_cls(
         al_tail(cls),
@@ -2287,7 +2558,7 @@ inline std::string al_string_downcase(std::string s) {
         pat_p,
         smap,
         tpset,
-        al_cons(al_cons(al_head(cl), xae_t12e_wr_exprs(al_tail(cl), cenv, smap, tpset, nullptr)), acc)
+        al_cons(al_cons(npat, xae_t12e_wr_exprs(al_tail(cl), cenv, smap, tpset, nullptr)), acc)
       );
     } else {
       return xae_t12e_wr_cls(al_tail(cls), env, pat_p, smap, tpset, al_cons(cl, acc));
@@ -2388,27 +2659,23 @@ inline std::string al_string_downcase(std::string s) {
       al_is_pair(args) &&
       al_is_pair(al_tail(args)) &&
       al_is_pair(al_tail(al_tail(args)))) {
+      const auto npat = xae_t12e_wr_pat(al_head(args), env, smap, tpset);
       const auto benv = xae_t12e_wr_shadow_pat(al_head(args), env);
       const auto ne = xae_t12e_wr_expr(al_head(al_tail(args)), env, smap, tpset);
       if (al_equal(hs, "if-match")) {
         if (al_is_pair(al_tail(al_tail(al_tail(args))))) {
           return al_list(
             hd,
-            al_head(args),
+            npat,
             ne,
             xae_t12e_wr_expr(al_nth(int64_t{2}, args), benv, smap, tpset),
             xae_t12e_wr_expr(al_nth(int64_t{3}, args), env, smap, tpset)
           );
         } else {
-          return al_list(
-            hd,
-            al_head(args),
-            ne,
-            xae_t12e_wr_expr(al_nth(int64_t{2}, args), benv, smap, tpset)
-          );
+          return al_list(hd, npat, ne, xae_t12e_wr_expr(al_nth(int64_t{2}, args), benv, smap, tpset));
         }
       } else {
-        return al_cons(hd, al_cons(al_head(args), al_cons(ne, xae_t12e_wr_exprs(al_tail(al_tail(args)), benv, smap, tpset, nullptr))));
+        return al_cons(hd, al_cons(npat, al_cons(ne, xae_t12e_wr_exprs(al_tail(al_tail(args)), benv, smap, tpset, nullptr))));
       }
     } else {
       return xae_t12e_wr_fix(xae_t12e_wr_exprs(e, env, smap, tpset, nullptr), env, smap, tpset);

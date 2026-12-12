@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 168 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 
 #include <any>
@@ -4259,29 +4259,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Builds `(nth i tmp)` accessors for the fixed arguments an `apply` rest list still has to supply.
-[[nodiscard]] AlVal xa_rstl_nths(auto tmp, auto i, auto n, auto acc) {
-  if (i >= n) {
-    return al_reverse(acc);
-  } else {
-    return xa_rstl_nths(
-      tmp,
-      (i + int64_t{1}),
-      n,
-      al_cons(al_list(al_sym("__xa_b_nth"), i, tmp), acc)
-    );
-  }
-}
-
-/// Builds `(cdr (cdr ... tmp))` dropping the `n` leading elements an `apply` rest list spends on fixed arguments.
-[[nodiscard]] AlVal xa_rstl_cdrs(auto e, auto n) {
-  if (n <= int64_t{0}) {
-    return e;
-  } else {
-    return xa_rstl_cdrs(al_list(al_sym("__xa_b_cdr"), e), (n - int64_t{1}));
-  }
-}
-
 /// Rebuilds a variadic call from its final argument list: `("d" . hd)` is a direct call and
 /// `("f" hd . callee)` a `funcall`/`apply` head whose callee expression is already rewritten.
 [[nodiscard]] AlVal xa_rstl_rebuild(auto shape, auto args) {
@@ -4389,36 +4366,71 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Temporary symbol holding the i-th tail cursor (`__xa_rest_apply_tail` for 0, `__xa_rest_apply_t<i>` for i > 0).
+[[nodiscard]] AlVal xa_rstl_tail_sym(auto i) {
+  if (i == int64_t{0}) {
+    return al_sym("__xa_rest_apply_tail");
+  } else {
+    return al_sym(al_cat("__xa_rest_apply_t", al_str(i)));
+  }
+}
+
+/// Builds the fixed-argument extractions `(__xa_b_car t_0) ... (__xa_b_car t_{n-1})` from the narrowed tail cursors.
+[[nodiscard]] AlVal xa_rstl_step_cars(auto i, auto n, auto acc) {
+  if (i >= n) {
+    return al_reverse(acc);
+  } else {
+    return xa_rstl_step_cars(
+      (i + int64_t{1}),
+      n,
+      al_cons(al_list(al_sym("__xa_b_car"), xa_rstl_tail_sym(i)), acc)
+    );
+  }
+}
+
 /// Diagnostic for an `apply` whose rest list is too short to cover the callee's fixed parameters, worded
 /// exactly as the evaluator and the runtime's own arity errors word it, trailing newline included, so an
-/// `xa-try` sees the same message in every mode. A tail that is not a proper list never reaches here:
-/// `xa-rstl-apply-guard` has already raised `apply`'s own diagnostic for it.
-[[nodiscard]] AlVal xa_rstl_apply_err(auto shape, auto k, auto nlead) {
+/// `xa-try` sees the same message in every mode. Using the constant count `got` avoids emitting a `len` call
+/// on an un-narrowed non-list tail inside dead branches.
+[[nodiscard]] AlVal xa_rstl_apply_err_n(auto shape, auto k, auto got) {
   return al_list(
     al_sym("__xa_b_error"),
-    al_list(
-      al_sym("__xa_b_cat"),
-      al_list(
-        al_sym("__xa_b_cat"),
-        al_cat("Arity mismatch: ", al_cat(al_if(al_equal(al_head(shape), "d"), [&]() { return al_str(al_tail(shape)); }, [&]() { return "function"; }), al_cat(" expects at least ", al_cat(al_str(k), (al_equal(k, int64_t{1}) ? " argument, got " : " arguments, got "))))),
-        al_list(
-          al_sym("__xa_b_number-to-string"),
-          al_list(
-            al_sym("__xa_b_fx+"),
-            nlead,
-            al_list(al_sym("__xa_b_len"), al_sym("__xa_rest_apply_tail"))
-          )
-        )
-      ),
-      "\n"
-    )
+    al_cat("Arity mismatch: ", al_cat(al_if(al_equal(al_head(shape), "d"), [&]() { return al_str(al_tail(shape)); }, [&]() { return "function"; }), al_cat(" expects at least ", al_cat(al_str(k), al_cat((al_equal(k, int64_t{1}) ? " argument, got " : " arguments, got "), al_cat(al_str(got), "\n"))))))
   );
 }
 
+/// Tail-recursively builds the nested `let` + `pairp` ladder from `i = need - 1` down to `0` so each cursor
+/// variable is narrowed to `pair` before its `car`/`cdr` and short proper lists report exact constant count `nlead + i`.
+[[nodiscard]] AlVal xa_rstl_apply_short_loop(auto shape, auto k, auto nlead, auto i, auto acc) {
+  if (i < int64_t{0}) {
+    return acc;
+  } else {
+    const auto ti = xa_rstl_tail_sym(i);
+    const auto chk = al_list(
+      al_sym("if"),
+      al_list(al_sym("__xa_b_pairp"), ti),
+      acc,
+      xa_rstl_apply_err_n(shape, k, (nlead + i))
+    );
+    const auto step = [&]() -> AlVal {
+      if (i > int64_t{0}) {
+        return al_list(
+          al_sym("let"),
+          al_list(al_list(ti, al_list(al_sym("__xa_b_cdr"), xa_rstl_tail_sym((i - int64_t{1}))))),
+          chk
+        );
+      } else {
+        return chk;
+      }
+    }();
+    return xa_rstl_apply_short_loop(shape, k, nlead, (i - int64_t{1}), step);
+  }
+}
+
 /// Rewrites `(apply f a1 ... an L)` when `L` still has to supply `need` fixed arguments: temporaries bind
-/// the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a second
-/// guard rejects a list too short to cover the fixed parameters, and the remaining elements of `L` become
-/// the missing fixed arguments plus the packed rest list.
+/// the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a nested
+/// `pairp` ladder narrows each cursor and rejects a short list, and each cursor supplies one fixed argument
+/// plus the final packed rest list.
 [[nodiscard]] AlVal xa_rstl_apply_narrow(auto shape, auto lead, auto need, auto tail, auto proper) {
   const auto nlead = xa_list_len(lead);
   const auto bnds = xa_append_fast(
@@ -4430,20 +4442,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     xa_append_fast(
       xa_rstl_apply_names(lead, int64_t{0}, nullptr),
       xa_append_fast(
-        xa_rstl_nths(al_sym("__xa_rest_apply_tail"), int64_t{0}, need, nullptr),
-        al_list(xa_rstl_cdrs(al_sym("__xa_rest_apply_tail"), need))
+        xa_rstl_step_cars(int64_t{0}, need, nullptr),
+        al_list(al_list(al_sym("__xa_b_cdr"), xa_rstl_tail_sym((need - int64_t{1}))))
       )
     )
   );
-  const auto short_ = al_list(
-    al_sym("if"),
-    al_list(
-      al_sym("__xa_b_pairp"),
-      xa_rstl_cdrs(al_sym("__xa_rest_apply_tail"), (need - int64_t{1}))
-    ),
-    call,
-    xa_rstl_apply_err(shape, (nlead + need), nlead)
-  );
+  const auto short_ = xa_rstl_apply_short_loop(shape, (nlead + need), nlead, (need - int64_t{1}), call);
   return al_list(al_sym("let*"), bnds, xa_rstl_apply_guard(short_, proper));
 }
 
