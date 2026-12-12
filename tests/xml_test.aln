@@ -226,6 +226,24 @@
     ((not (err-has (xml/xml-parse (cat "<a>" (repeat-str "<b/>" 500000) "</a>")) "max-nodes")) "FAIL: XML hard node cap")
     (t "XML_CAPS_OK")))
 
+;; Repeats a path tag n times into a list for deep xml-find-path verification.
+(def- rep-tag ((tag str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (rep-tag tag (fx- n 1) (cons tag acc))))
+
+;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety across parse, format, resolve-ns, equal?, text,
+;; find-all, and find-path at the full default max-depth ceiling of 256.
+(def- wasm-stack-tests () -> bool
+  (let ((s (cat (repeat-str "<a xmlns:p=\"http://u\" p:x=\"1\">" 256) "HELLO" (repeat-str "</a>" 256))))
+    (match (xml/xml-parse s)
+      ((res/Err _) nil)
+      ((res/Ok doc)
+       (and (canonical-is doc s)
+         (res/ok-p (xml/xml-resolve-ns doc))
+         (xml/xml-equal? doc doc)
+         (equal (xml/xml-text (xml/xmldoc-root doc)) "HELLO")
+         (fx= (len (xml/xml-find-all doc "a")) 256)
+         (fx= (len (xml/xml-find-path doc (rep-tag "a" 256 nil))) 1))))))
+
 ;; Return a distinct failing group to keep the pure suite easy to diagnose.
 (def main () -> str
   (cond ((not (dom-tests)) "FAIL: XML DOM and canonical spelling")
@@ -237,4 +255,5 @@
     ((not (ns-error-tests)) "FAIL: XML namespace rejection")
     ((not (limit-tests)) "FAIL: XML parser limits")
     ((not (format-limit-tests)) "FAIL: XML serializer preflight")
+    ((not (wasm-stack-tests)) "FAIL: XML Wasm32 --wasm-no-tail-call depth-256 stack safety")
     (t "ALL_TESTS_PASSED")))
