@@ -405,10 +405,82 @@
          (e (fault-oracle '(three-phase slg ll dlg) z y (f64-vec-from-list '(1.04 0.06 0.99 -0.03)) lim 0.0)))
     (cat "Fortescue=" (str roundtrip) ",YZ=" (str (num/max-f d2 (num/max-f d0 d1))) ",fault=" (str e))))
 
+;; Generic identity used solely to construct hostile raw-vector forgery tests under --strict-types.
+(def- (launder a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+;; Checks that a Result is an Err, raising if a hostile call unexpectedly succeeds.
+(def- (must-err a) ((res (r/Result a str)) (label str)) -> bool
+  (match res ((r/Err _) t) ((r/Ok _) (error (cat "expected Err for " label)))))
+
+;; Tests fast-finite-vec? on empty, lengths 1..15, and NaN/+Inf/-Inf planted at every lane index.
+(def- check-ffv-bad ((n i64) (pos i64) (bad f64)) -> bool
+  (if (fx>= pos n) t
+    (let ((v (f64-vec-set (f64-vec-make n 1.0) pos bad)))
+      (if (c/fast-finite-vec? v) (error "fast-finite-vec? missed nonfinite lane")
+        (check-ffv-bad n (fx+ pos 1) bad)))))
+
+;; Sweeps fast-finite-vec? over vector lengths 0..16 for finite and nonfinite inputs.
+(def- check-ffv-lens ((n i64)) -> bool
+  (if (fx> n 16) t
+    (let ((nan (f64/ 0.0 0.0)) (pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0)))
+      (if (and (c/fast-finite-vec? (f64-vec-make n 3.25))
+               (check-ffv-bad n 0 nan) (check-ffv-bad n 0 pinf) (check-ffv-bad n 0 ninf))
+        (check-ffv-lens (fx+ n 1))
+        (error "fast-finite-vec? failed finite check")))))
+
+;; Hostile closure attempting to forge a module-private SeqTok as a raw vector.
+(def- (fake-tok-fn a) ((k a) (a0 f64-vec) (b0 f64-vec) (c0 f64-vec) (m i64)) -> (vec i64)
+  (launder (vec '__struct_power_fault/seqtok 918273645)))
+
+;; Verifies power-fault-solve-seq parity across all 4 modes and rejects every PowerSequence forgery attempt.
+(def- fault-seq-and-ffv ((lim c/PowerLimits)) -> str
+  (let* ((y (grounded)) (y0 (f64-vec-scale y 0.5)) (y2 (f64-vec-scale y 1.2))
+         (z (ok (sc/power-sequence-zbus 2 y0 y y2 lim)))
+         (p (f64-vec-from-list '(1.04 0.06 0.99 -0.03)))
+         (e3p (vclose (sc/powerfault-voltage (ok (sc/power-fault-solve-seq 'three-phase 1 z p 0.07 0.03 lim)))
+                      (sc/powerfault-voltage (ok (sc/power-fault-solve 'three-phase 1 (sc/powersequence-zero z)
+                                                   (sc/powersequence-pos z) (sc/powersequence-neg z) p 0.07 0.03 lim)))
+                      1e-14 0 0.0 "seq 3ph"))
+         (eslg (vclose (sc/powerfault-voltage (ok (sc/power-fault-solve-seq 'slg 1 z p 0.07 0.03 lim)))
+                       (sc/powerfault-voltage (ok (sc/power-fault-solve 'slg 1 (sc/powersequence-zero z)
+                                                    (sc/powersequence-pos z) (sc/powersequence-neg z) p 0.07 0.03 lim)))
+                       1e-14 0 0.0 "seq slg"))
+         (ell (vclose (sc/powerfault-voltage (ok (sc/power-fault-solve-seq 'll 0 z p 0.07 0.03 lim)))
+                      (sc/powerfault-voltage (ok (sc/power-fault-solve 'll 0 (sc/powersequence-zero z)
+                                                   (sc/powersequence-pos z) (sc/powersequence-neg z) p 0.07 0.03 lim)))
+                      1e-14 0 0.0 "seq ll"))
+         (edlg (vclose (sc/powerfault-voltage (ok (sc/power-fault-solve-seq 'dlg 1 z p 0.07 0.03 lim)))
+                       (sc/powerfault-voltage (ok (sc/power-fault-solve 'dlg 1 (sc/powersequence-zero z)
+                                                    (sc/powersequence-pos z) (sc/powersequence-neg z) p 0.07 0.03 lim)))
+                       1e-14 0 0.0 "seq dlg"))
+         ;; H2 forgery regressions: forged raw vectors, mismatched bus count, forged SeqTok, transplanted seal, non-vec.
+         (seal-old (lambda ((ch i64) (a f64-vec) (b f64-vec) (cc f64-vec) (m i64)) -> i64
+                     (fxxor (fx* ch 16777619) 1357924681)))
+         (tiny (f64-vec-from-list '(1.0 2.0)))
+         (nanv (f64-vec-from-list (list (f64/ 0.0 0.0) 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (y3 (f64-vec-from-list '(0.9 -6.0 -0.3 2.0 0.0 0.0  -0.3 2.0 0.7 -5.0 -0.2 1.0  0.0 0.0 -0.2 1.0 0.5 -4.0)))
+         (z3 (ok (sc/power-sequence-zbus 3 (f64-vec-scale y3 0.5) y3 (f64-vec-scale y3 1.2) lim)))
+         (zraw (launder z)) (smeta (at zraw 4)) (sseal (at zraw 5))
+         (f1 (launder (vec '__struct_power_fault/powersequence tiny tiny tiny 2 seal-old)))
+         (f2 (launder (vec '__struct_power_fault/powersequence nanv nanv nanv 2 seal-old)))
+         (f3 (launder (vec '__struct_power_fault/powersequence (sc/powersequence-zero z3) (sc/powersequence-pos z3) (sc/powersequence-neg z3) 2 seal-old)))
+         (f4 (launder (vec '__struct_power_fault/powersequence tiny tiny tiny smeta fake-tok-fn)))
+         (f5 (launder (vec '__struct_power_fault/powersequence tiny tiny tiny smeta sseal))))
+    (if (and (check-ffv-lens 0)
+             (must-err (sc/power-fault-solve-seq 'three-phase 1 f1 p 0.0 0.0 lim) "forge tiny")
+             (must-err (sc/power-fault-solve-seq 'slg 1 f2 p 0.0 0.0 lim) "forge nan")
+             (must-err (sc/power-fault-solve-seq 'slg 1 f3 p 0.0 0.0 lim) "forge n-mismatch")
+             (must-err (sc/power-fault-solve-seq 'three-phase 1 f4 p 0.0 0.0 lim) "forge raw seqtok")
+             (must-err (sc/power-fault-solve-seq 'three-phase 1 f5 p 0.0 0.0 lim) "forge transplant")
+             (must-err (sc/power-fault-solve-seq 'slg 1 42 p 0.0 0.0 lim) "non-vec seq"))
+      (cat "seq=" (str (num/max-f (num/max-f e3p eslg) (num/max-f ell edlg))) ",ffv=ok")
+      (error "fault-seq-and-ffv failed"))))
+
 ;; Reports deterministic error evidence and the actual step counts for both IEEE cases.
 (def main () -> str
   (let ((lim (c/power-default-limits)))
     (cat "POWER_GRID_OK " (two-bus lim) " "
       (ieee (vec 2 1 1 0 0 0 0 0 0) (bus9) (ends9) (line9) lim) " "
       (ieee (vec 2 1 1 0 0 1 0 1 0 0 0 0 0 0) (bus14) (ends14) (line14) lim) " "
-      (sensitivities lim) " " (opf3 lim) " " (opf14 lim) " " (opf14-linear lim) " " (faults lim) " ALL_TESTS_PASSED")))
+      (sensitivities lim) " " (opf3 lim) " " (opf14 lim) " " (opf14-linear lim) " "
+      (faults lim) " " (fault-seq-and-ffv lim) " ALL_TESTS_PASSED")))
