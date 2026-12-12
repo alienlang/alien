@@ -11,7 +11,6 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
-func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
@@ -369,7 +368,7 @@ func xaoOutSymlinkHitLoop(p string, i int64, n int64) any {
 	}
 }
 
-// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, and directories.
+// Validate an output path (`--out` or `--emit-lean-proof`) against control bytes, symlinks, directories, and non-regular files (e.g. FIFOs).
 // local
 // !caps: (!fs-ro !try)
 func xaoValidateOutPath(flag string, outPath any) any {
@@ -386,18 +385,22 @@ func xaoValidateOutPath(flag string, outPath any) any {
 		)
 		if (!(shit == nil)) {
 			return alCat("Security error: refusing symlinked ", flag, " path: ", shit)
-		} else if alTruthy(func() any {
+		} else {
 			sr := xaTry(
 				func() any {
 					return sysStat(outPath)
 				},
 			)
 			st := func() any { if (vecp(sr) && alEq(alAt(sr, 0), alSym("ok"))) { return alAt(sr, 1) }; return nil }()
-			return alAnd((!(st == nil)), func() any { return nth(3, st) })
-		}()) {
-			return alCat(flag, " path is a directory: ", outPath)
-		} else {
-			return nil
+			if (st == nil) {
+				return nil
+			} else if alTruthy(nth(3, st)) {
+				return alCat(flag, " path is a directory: ", outPath)
+			} else if ((!((nth(2, st) & 61440) == 32768)) && (!(alEqual(outPath, "/dev/null")))) {
+				return alCat(flag, " path is not a regular file: ", outPath)
+			} else {
+				return nil
+			}
 		}
 	}
 }
