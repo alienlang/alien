@@ -688,11 +688,16 @@ static void rt_free_slot_idx(RtState *st, int slot) {
             }
             if (st->is_inproc) {
                 if (st->n_ext_defers >= st->cap_ext_defers) {
-                    int ncap = st->cap_ext_defers ? st->cap_ext_defers * 2 : 8;
-                    RtExtDefer *nd = (RtExtDefer *)realloc(st->ext_defers, (size_t)ncap * sizeof(RtExtDefer));
-                    if (nd) {
-                        st->ext_defers = nd;
-                        st->cap_ext_defers = ncap;
+                    if (st->cap_ext_defers >= 0 && st->cap_ext_defers <= INT_MAX / 2) {
+                        int ncap = st->cap_ext_defers ? st->cap_ext_defers * 2 : 8;
+                        size_t dbytes = 0;
+                        if (!__builtin_mul_overflow((size_t)ncap, sizeof(RtExtDefer), &dbytes)) {
+                            RtExtDefer *nd = (RtExtDefer *)realloc(st->ext_defers, dbytes);
+                            if (nd) {
+                                st->ext_defers = nd;
+                                st->cap_ext_defers = ncap;
+                            }
+                        }
                     }
                 }
                 if (st->n_ext_defers < st->cap_ext_defers) {
@@ -826,8 +831,14 @@ static void rt_sweep_stale_dirs(const char *base_dir) {
             close(dfd);
             continue;
         }
-        int lfd = openat(dfd, ".lock", O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        int lfd = openat(dfd, ".lock", O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (lfd < 0) {
+            close(dfd);
+            continue;
+        }
+        struct stat lsb;
+        if (fstat(lfd, &lsb) != 0 || !S_ISREG(lsb.st_mode)) {
+            close(lfd);
             close(dfd);
             continue;
         }

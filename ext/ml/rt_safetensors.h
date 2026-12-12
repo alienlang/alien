@@ -1406,9 +1406,15 @@ static bool rt_st_string(RtStLex *lx, char **out, uint32_t *out_len) {
         }
         if (out && n + tl > RT_ST_MAX_NAME) { rt_st_fail(lx, "string too long"); break; }
         if (buf) {
-            if (n + tl + 1 > cap) {
-                size_t ncap = cap * 2;
-                while (ncap < n + tl + 1) ncap *= 2;
+            size_t need = 0;
+            if (__builtin_add_overflow(n, tl, &need) || __builtin_add_overflow(need, (size_t)1u, &need) ||
+                need > (size_t)PTRDIFF_MAX) {
+                rt_st_fail(lx, "string size overflow");
+                break;
+            }
+            if (need > cap) {
+                size_t ncap = cap ? cap : 64u;
+                while (ncap < need) ncap = (ncap > (size_t)PTRDIFF_MAX / 2u) ? need : ncap * 2u;
                 uint8_t *nb = (uint8_t *)realloc(buf, ncap);
                 if (!nb) { rt_st_fail(lx, "out of memory"); break; }
                 buf = nb;
@@ -2961,10 +2967,15 @@ static bool rt_st_writer_find(const RtStWriter *w, const char *name, uint32_t n)
 
 /* Appends a JSON string literal for (s, n) to buf. */
 static bool rt_st_json_str(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
-    size_t need = *len + n * 6 + 3;
+    if (!buf || !len || !cap || (n > 0u && !s)) return false;
+    size_t esc = 0, need = 0;
+    if (__builtin_mul_overflow(n, (size_t)6u, &esc) ||
+        __builtin_add_overflow(esc, (size_t)3u, &esc) ||
+        __builtin_add_overflow(*len, esc, &need) ||
+        need > (size_t)PTRDIFF_MAX) return false;
     if (need > *cap) {
-        size_t nc = *cap ? *cap : 4096;
-        while (nc < need) nc *= 2;
+        size_t nc = *cap ? *cap : 4096u;
+        while (nc < need) nc = (nc > (size_t)PTRDIFF_MAX / 2u) ? need : nc * 2u;
         char *nb = (char *)realloc(*buf, nc);
         if (!nb) return false;
         *buf = nb;
@@ -2975,7 +2986,7 @@ static bool rt_st_json_str(char **buf, size_t *len, size_t *cap, const char *s, 
     for (size_t i = 0; i < n; ++i) {
         unsigned char c = (unsigned char)s[i];
         if (c == '"' || c == '\\') { *o++ = '\\'; *o++ = (char)c; }
-        else if (c < 0x20) { o += sprintf(o, "\\u%04x", c); }
+        else if (c < 0x20) { o += snprintf(o, 7u, "\\u%04x", c); }
         else *o++ = (char)c;
     }
     *o++ = '"';
@@ -2985,15 +2996,20 @@ static bool rt_st_json_str(char **buf, size_t *len, size_t *cap, const char *s, 
 
 static bool rt_st_appendf(char **buf, size_t *len, size_t *cap, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
 static bool rt_st_appendf(char **buf, size_t *len, size_t *cap, const char *fmt, ...) {
+    if (!buf || !len || !cap || !fmt) return false;
     char tmp[512];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
     if (n < 0 || (size_t)n >= sizeof(tmp)) return false;
-    if (*len + (size_t)n + 1 > *cap) {
-        size_t nc = *cap ? *cap : 4096;
-        while (nc < *len + (size_t)n + 1) nc *= 2;
+    size_t need = 0;
+    if (__builtin_add_overflow(*len, (size_t)n, &need) ||
+        __builtin_add_overflow(need, (size_t)1u, &need) ||
+        need > (size_t)PTRDIFF_MAX) return false;
+    if (need > *cap) {
+        size_t nc = *cap ? *cap : 4096u;
+        while (nc < need) nc = (nc > (size_t)PTRDIFF_MAX / 2u) ? need : nc * 2u;
         char *nb = (char *)realloc(*buf, nc);
         if (!nb) return false;
         *buf = nb;
@@ -3382,9 +3398,13 @@ RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, const char *ver
             RT_ST_ERR("ERR_PARSE", "SAFETENSORS_LIST expects fid start max");
             return -1;
         }
-        size_t pos = (size_t)snprintf(payload, psz, "%u ", f->n);
-        size_t next_pos = pos + 24; /* reserve room for the "next" field */
-        if (next_pos >= psz) { RT_ST_ERR("ERR_INTERNAL", "payload too small"); return -1; }
+        int p0 = snprintf(payload, psz, "%u ", f->n);
+        if (p0 < 0 || (size_t)p0 >= psz || psz - (size_t)p0 <= 24u) {
+            RT_ST_ERR("ERR_INTERNAL", "payload too small");
+            return -1;
+        }
+        size_t pos = (size_t)p0;
+        size_t next_pos = pos + 24u; /* reserve room for the "next" field */
         char *body = payload + next_pos;
         size_t bsz = psz - next_pos, bp = 0;
         body[0] = '\0';
@@ -3394,17 +3414,31 @@ RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, const char *ver
             size_t save = bp;
             char tmp[256];
             int nlen = snprintf(tmp, sizeof(tmp), "%s%" PRIu64 ":", bp ? " " : "", i);
-            bool ok = nlen > 0 && bp + (size_t)nlen + 1 < bsz;
+            bool ok = nlen > 0 && (size_t)nlen < sizeof(tmp) && bp + (size_t)nlen + 1u < bsz;
             if (ok) { memcpy(body + bp, tmp, (size_t)nlen); bp += (size_t)nlen; body[bp] = '\0'; }
             ok = ok && rt_st_pct_encode(body, bsz, &bp, t->name, t->name_len);
             if (ok) {
-                int m = snprintf(tmp, sizeof(tmp), ":%s:", rt_st_dtypes[t->dtype].name);
-                for (uint8_t d = 0; d < t->rank && m > 0 && (size_t)m < sizeof(tmp) - 24; ++d)
-                    m += snprintf(tmp + m, sizeof(tmp) - (size_t)m, "%s%" PRIu64, d ? "x" : "", t->shape[d]);
-                if (t->rank == 0) m += snprintf(tmp + m, sizeof(tmp) - (size_t)m, "s");
-                m += snprintf(tmp + m, sizeof(tmp) - (size_t)m, ":%" PRIu64, t->end - t->begin);
-                ok = m > 0 && bp + (size_t)m + 1 < bsz;
-                if (ok) { memcpy(body + bp, tmp, (size_t)m); bp += (size_t)m; body[bp] = '\0'; }
+                int w = snprintf(tmp, sizeof(tmp), ":%s:", rt_st_dtypes[t->dtype].name);
+                size_t m = 0;
+                ok = w > 0 && (size_t)w < sizeof(tmp);
+                if (ok) m = (size_t)w;
+                for (uint8_t d = 0; ok && d < t->rank; ++d) {
+                    w = snprintf(tmp + m, sizeof(tmp) - m, "%s%" PRIu64, d ? "x" : "", t->shape[d]);
+                    if (w < 0 || (size_t)w >= sizeof(tmp) - m) { ok = false; break; }
+                    m += (size_t)w;
+                }
+                if (ok && t->rank == 0) {
+                    w = snprintf(tmp + m, sizeof(tmp) - m, "s");
+                    if (w < 0 || (size_t)w >= sizeof(tmp) - m) ok = false;
+                    else m += (size_t)w;
+                }
+                if (ok) {
+                    w = snprintf(tmp + m, sizeof(tmp) - m, ":%" PRIu64, t->end - t->begin);
+                    if (w < 0 || (size_t)w >= sizeof(tmp) - m) ok = false;
+                    else m += (size_t)w;
+                }
+                ok = ok && m > 0u && m < sizeof(tmp) && bp + m + 1u < bsz;
+                if (ok) { memcpy(body + bp, tmp, m); bp += m; body[bp] = '\0'; }
             }
             if (!ok) {
                 bp = save;
@@ -3418,7 +3452,11 @@ RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, const char *ver
         }
         char nexts[24];
         int nl = snprintf(nexts, sizeof(nexts), "%" PRIu64, i);
-        memmove(payload + pos + (size_t)nl + (bp ? 1 : 0), body, bp + 1);
+        if (nl <= 0 || (size_t)nl >= sizeof(nexts)) {
+            RT_ST_ERR("ERR_INTERNAL", "SAFETENSORS_LIST: next index formatting failed");
+            return -1;
+        }
+        memmove(payload + pos + (size_t)nl + (bp ? 1u : 0u), body, bp + 1u);
         memcpy(payload + pos, nexts, (size_t)nl);
         if (bp) payload[pos + (size_t)nl] = ' ';
         return 1;
