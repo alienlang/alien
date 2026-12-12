@@ -2624,19 +2624,41 @@
                   (let ((nv (fxand v 15))) (if (fx= nv 0) (del m k) (put m k nv)))))
       tcf tcf)))
 
-;; True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = any other);
-;; respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
+;; Join two packed TC-read masks `a` and `b`: bitwise OR on bits 0..50 and `max` on the 8-bit `hi-n` slot count (bits 51..58).
+(def xav-a64-sa-tr-or ((a i64) (b i64)) -> i64
+  (let* ((ha (fxand (fxshr a 51) 255))
+         (hb (fxand (fxshr b 51) 255))
+         (hm (if (fx> ha hb) ha hb)))
+    (fxor (fxor (fxand a 2251799813685247) (fxand b 2251799813685247)) (fxshl hm 51))))
+
+;; True when `tcf` has static-label taint on any high TC extra-arg slot `k` in `[k, end)` (`[512+8*k]`).
+(def- xav-a64-tcf-hits-hi-p ((tcf xai-int-int-map) (k i64) (end i64)) -> bool
+  (if (fx>= k end)
+    nil
+    (let* ((lo (fx+ 512 (fx* k 8)))
+           (v (get-or tcf lo 0)))
+      (if (or (not (fx= (fxand v 2) 0)) (and (has tcf -16) (fx= (fxand v 16) 0)))
+        t
+        (xav-a64-tcf-hits-hi-p tcf (fx+ k 1) end)))))
+
+;; True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = wildcard,
+;; bits 51..58 = high slots `32..32+hi-n-1`); respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
 (def xav-a64-tcf-hits-rd-p ((tcf xai-int-int-map) (tcrd i64)) -> bool
-  (cond
-    ((or (fx= tcrd 0) (fx= (map-len tcf) 0)) nil)
-    ((not (fx= (fxand tcrd 4294967296) 0)) (xav-a64-tcf-has-sa-p tcf))
-    (t (let* ((k (xav-a64-first-bit tcrd 0))
-              (lo (fx+ 512 (fx* k 8)))
-              (v (get-or tcf lo 0)))
-         (if (or (not (fx= (fxand v 2) 0))
-                 (and (has tcf -16) (fx= (fxand v 16) 0)))
-           t
-           (xav-a64-tcf-hits-rd-p tcf (fxand tcrd (fx- tcrd 1))))))))
+  (let ((hn (fxand (fxshr tcrd 51) 255)))
+    (cond
+      ((or (fx= tcrd 0) (fx= (map-len tcf) 0)) nil)
+      ((not (fx= (fxand tcrd 4294967296) 0)) (xav-a64-tcf-has-sa-p tcf))
+      ((and (fx> hn 0) (xav-a64-tcf-hits-hi-p tcf 32 (fx+ 32 hn))) t)
+      (t (let ((lo32 (fxand tcrd 4294967295)))
+           (if (fx= lo32 0)
+             nil
+             (let* ((k (xav-a64-first-bit lo32 0))
+                    (lo (fx+ 512 (fx* k 8)))
+                    (v (get-or tcf lo 0)))
+               (if (or (not (fx= (fxand v 2) 0))
+                       (and (has tcf -16) (fx= (fxand v 16) 0)))
+                 t
+                 (xav-a64-tcf-hits-rd-p tcf (fxand lo32 (fx- lo32 1)))))))))))
 
 ;; Read the 12-bit provenance mask of GPR `r` (0..29) from packed 60-bit words `p0..p5` (5 regs per word).
 ;; Extract 12-bit provenance of GPR `r` (0..29) from packed 60-bit words `p0..p5` (5 lanes per word) via balanced split.
@@ -2834,27 +2856,42 @@
     ((not (xav-a64-tc-wr-overlap-p lo (fx+ lo w))) 0)
     ((and (fx= lo 216) (fx= w 8)) 0)
     ((and (fx= w 8) (fx>= lo 512) (fx< lo 768) (fx= (fxand lo 7) 0)) (xav-bit (fxshr (fx- lo 512) 3)))
+    ((and (fx= w 8) (fx>= lo 768) (fx< lo 2808) (fx= (fxand lo 7) 0)) (fxshl (fx- (fxshr (fx- lo 512) 3) 31) 51))
     (t 4294967296)))
+
+;; Fold high TC extra-arg slots `k` in `[k, end)` (`lo = 512 + 8*k >= 768`) against caller TC state `tc`.
+(def- xav-a64-sa-tc-arg-hi (tc (k i64) (end i64) (acc-v i64) (acc-r i64)) -> (values i64 i64)
+  (if (fx>= k end)
+    (values acc-v acc-r)
+    (let ((lo (fx+ 512 (fx* k 8))))
+      (if (and (not (null tc)) (has (car tc) lo))
+        (xav-a64-sa-tc-arg-hi tc (fx+ k 1) end (fxor acc-v (fxor (get (car tc) lo) (cdr tc))) acc-r)
+        (xav-a64-sa-tc-arg-hi tc (fx+ k 1) end (fxor acc-v (fxor 512 (if (null tc) 0 (cdr tc))))
+          (xav-a64-sa-tr-or acc-r (fxshl (fx- k 31) 51)))))))
 
 ;; Compute `(values atc pass-tcrd)` for a callee reading TC slot mask `tcrd` under caller TC state `tc`: slots
 ;; overwritten in `tc` pass their stored provenance (not `tc-in`), while unwritten slots pass `512` (or exact slot bit
 ;; `1 << k` when `tc-probe` is set for `k < 8`) and propagate upward.
 (def xav-a64-sa-tc-arg-for (tc (tcrd i64) (acc-v i64) (acc-r i64) (tc-probe i64)) -> (values i64 i64)
-  (cond
-    ((fx= tcrd 0) (values acc-v acc-r))
-    ((not (fx= (fxand tcrd 4294967296) 0))
-     (values (fxor acc-v (fxor 512 (xav-a64-sa-tc-out tc))) (fxor acc-r 4294967296)))
-    (t
-     (let* ((k (xav-a64-first-bit tcrd 0))
-            (lo (fx+ 512 (fx* k 8)))
-            (rest (fxand tcrd (fx- tcrd 1)))
-            (ib (cond
-                  ((and (fx= tc-probe 1) (fx< k 8)) (xav-bit k))
-                  ((and (fx= tc-probe 2) (fx>= k 8) (fx< k 16)) (xav-bit (fx- k 8)))
-                  (t 512))))
-       (if (and (not (null tc)) (has (car tc) lo))
-         (xav-a64-sa-tc-arg-for tc rest (fxor acc-v (fxor (get (car tc) lo) (cdr tc))) acc-r tc-probe)
-         (xav-a64-sa-tc-arg-for tc rest (fxor acc-v (fxor ib (if (null tc) 0 (cdr tc)))) (fxor acc-r (xav-bit k)) tc-probe))))))
+  (let ((hn (fxand (fxshr tcrd 51) 255)))
+    (cond
+      ((fx= tcrd 0) (values acc-v acc-r))
+      ((not (fx= (fxand tcrd 4294967296) 0))
+       (values (fxor acc-v (fxor 512 (xav-a64-sa-tc-out tc))) (xav-a64-sa-tr-or acc-r 4294967296)))
+      ((fx> hn 0)
+       (bind (av1 ar1) (xav-a64-sa-tc-arg-hi tc 32 (fx+ 32 hn) acc-v acc-r)
+         (xav-a64-sa-tc-arg-for tc (fxand tcrd 4294967295) av1 ar1 tc-probe)))
+      (t
+       (let* ((k (xav-a64-first-bit tcrd 0))
+              (lo (fx+ 512 (fx* k 8)))
+              (rest (fxand tcrd (fx- tcrd 1)))
+              (ib (cond
+                    ((and (fx= tc-probe 1) (fx< k 8)) (xav-bit k))
+                    ((and (fx= tc-probe 2) (fx>= k 8) (fx< k 16)) (xav-bit (fx- k 8)))
+                    (t 512))))
+         (if (and (not (null tc)) (has (car tc) lo))
+           (xav-a64-sa-tc-arg-for tc rest (fxor acc-v (fxor (get (car tc) lo) (cdr tc))) acc-r tc-probe)
+           (xav-a64-sa-tc-arg-for tc rest (fxor acc-v (fxor ib (if (null tc) 0 (cdr tc)))) (xav-a64-sa-tr-or acc-r (xav-bit k)) tc-probe)))))))
 
 ;; Read `(values prov rd-bit)` for TC bytes `[lo, lo + w)` under `tc`: overwritten exact slots yield their stored
 ;; provenance and `rd-bit = 0`, `[216, 224)` yields lazy bit 11 (`2048`), and other untouched writable slots yield `512`
