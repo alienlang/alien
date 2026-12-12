@@ -6,21 +6,21 @@
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">W8a: HTTP + 10k KV (req/s)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">64 clients x 500 lookups · Higher is better</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#f0f6fc">AlienWeb</text>
-  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">580.7k req/s</text>
+  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">457.2k req/s</text>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#94a3b8">C (-O3 epoll)</text>
-  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">509.8k req/s</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">454.7k req/s</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="117.0" width="310.8" height="11.0" rx="4" fill="#94a3b8"/>
+  <rect x="16.0" y="117.0" width="352.0" height="11.0" rx="4" fill="#94a3b8"/>
   <text x="16.0" y="148.0" font-size="14.5" font-weight="600" fill="#94a3b8">Go</text>
-  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">237.0k req/s</text>
+  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">183.1k req/s</text>
   <rect x="16.0" y="155.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="155.0" width="144.5" height="11.0" rx="4" fill="#38bdf8"/>
+  <rect x="16.0" y="155.0" width="141.7" height="11.0" rx="4" fill="#38bdf8"/>
   <text x="16.0" y="186.0" font-size="14.5" font-weight="600" fill="#94a3b8">Node.js</text>
-  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">147.5k req/s</text>
+  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">123.7k req/s</text>
   <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="193.0" width="89.9" height="11.0" rx="4" fill="#4ade80"/>
+  <rect x="16.0" y="193.0" width="95.8" height="11.0" rx="4" fill="#4ade80"/>
   <rect x="16.0" y="235.0" width="354.0" height="30.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
-  <text x="193.0" y="254.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">2.45x Go · 3.94x Node.js · 114% of C</text>
+  <text x="193.0" y="254.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">2.50x Go · 3.70x Node.js · 101% of C</text>
 </svg>
