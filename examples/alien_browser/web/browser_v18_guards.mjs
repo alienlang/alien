@@ -35,7 +35,7 @@ export function validateWasmMemoryCeiling(buf, maxPages = 1024, requireNoEh = tr
   const b = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   if (b[0] !== 0x00 || b[1] !== 0x61 || b[2] !== 0x73 || b[3] !== 0x6d ||
       b[4] !== 0x01 || b[5] !== 0x00 || b[6] !== 0x00 || b[7] !== 0x00) return false;
-  let p = 8, memCount = 0, memMax = -1, hasTag = false, seenMemSec = false;
+  let p = 8, memCount = 0, memMax = -1, hasTag = false, seenImpSec = false, seenMemSec = false;
   const u = (lim) => {
     let r = 0, mult = 1;
     for (let i = 0; i < 5; i++) {
@@ -55,6 +55,8 @@ export function validateWasmMemoryCeiling(buf, maxPages = 1024, requireNoEh = tr
     const end = p + sz;
     if (id === 13) hasTag = true;
     if (id === 2) {
+      if (seenImpSec) return false;
+      seenImpSec = true;
       const cnt = u(end);
       if (cnt < 0) return false;
       for (let i = 0; i < cnt; i++) {
@@ -68,9 +70,9 @@ export function validateWasmMemoryCeiling(buf, maxPages = 1024, requireNoEh = tr
         const kind = b[p++];
         if (kind === 2) return false; // imported memory bypass forbidden
         if (kind === 0) { if (u(end) < 0) return false; }
-        else if (kind === 1) { if (p >= end) return false; p++; const fl = u(end); if (fl < 0 || (fl & 4) !== 0 || u(end) < 0) return false; if (fl & 1) { if (u(end) < 0) return false; } }
+        else if (kind === 1) { if (p >= end) return false; p++; const fl = u(end); if ((fl !== 0 && fl !== 1) || u(end) < 0) return false; if (fl & 1) { if (u(end) < 0) return false; } }
         else if (kind === 3) { if (p + 2 > end) return false; p += 2; }
-        else if (kind === 4) { if (p >= end) return false; p++; if (u(end) < 0) return false; }
+        else if (kind === 4) { hasTag = true; if (p >= end) return false; p++; if (u(end) < 0) return false; }
         else return false;
       }
       if (p !== end) return false;
