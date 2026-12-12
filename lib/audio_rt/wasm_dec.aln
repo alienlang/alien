@@ -225,8 +225,10 @@
          (bind ((al i64) (off i64) (p2 i64)) (rd-memarg s p1 end)
            (if (fx< p2 0) (values (WiUnknown b) p2) (values (WiMemStore b al off (mem-op-width b)) p2))))
         ((or (fx= b 63) (fx= b 64))
-         (if (fx>= p1 end) (values (WiUnknown b) -1)
-           (values (if (fx= b 63) (WiMemSize) (WiMemGrow)) (fx+ p1 1))))
+         (cond
+           ((fx>= p1 end) (values (WiUnknown b) -1))
+           ((not (fx= (byte s p1) 0)) (values (WiUnknown b) -7))
+           (t (values (if (fx= b 63) (WiMemSize) (WiMemGrow)) (fx+ p1 1)))))
         ((fx= b 65)
          (bind ((u i64) (p2 i64)) (wb/rd-s32 s p1 end) (values (WiI32Const (u32-to-s32 u) u) p2)))
         ((fx= b 66)
