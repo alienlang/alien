@@ -1,0 +1,593 @@
+;;; examples/alien_os/hal/t0_freestanding_leaves.aln -- Bare-metal T0 (embedded-min) HW-HAL leaves.
+;;;
+;;; Freestanding Typed Alien-S driver and proven-policy leaves for x86-64-none and aarch64-none:
+;;;   - UART (16550 + PL011), GPIO (PL061), Monotonic Time / PL031 RTC / AOSTP1 TimePage seqlock,
+;;;     SBSA Watchdog / single-owner Quarantine CAS latch, Read-only Boot-Slot SPI (PL022),
+;;;     and 15 exact T0 scalar policy mirrors of Lean-proven lib/os_dev_access.aln roots.
+;;; Zero heap, zero GC, zero recursion, zero indirect calls; 100% --strict-unpriv MIR verified.
+
+;; ---------------------------------------------------------------------------
+;; 1. UART (16550 + PL011)
+;; ---------------------------------------------------------------------------
+
+;; Initializes a 16550 UART register block to 8N1 with FIFO enabled and DTR/RTS asserted.
+;; Returns 0 on success, -2 on zero baud divisor, or -1 on short regs slice or out-of-range byte.
+(def hal_t0_uart_16550_init ((regs (slice u8 mut)) (div_lo i64) (div_hi i64)) -> i64
+  (if (or (< (len regs) 8) (< div_lo 0) (> div_lo 255) (< div_hi 0) (> div_hi 255))
+    (return -1))
+  (if (= (bit-or (bit-and div_lo 255) (bit-and div_hi 255)) 0)
+    (return -2))
+  (mmio-put-u8! regs 1 0)
+  (mmio-put-u8! regs 3 128)
+  (mmio-put-u8! regs 0 div_lo)
+  (mmio-put-u8! regs 1 div_hi)
+  (mmio-put-u8! regs 3 3)
+  (mmio-put-u8! regs 2 7)
+  (mmio-put-u8! regs 4 3)
+  (fence-rel)
+  (return 0))
+
+;; Transmits one byte to a 16550 UART if LSR bit 5 (THRE) is set.
+;; Returns 0 on transmit, -2 if busy, or -1 on short slice or invalid byte.
+(def hal_t0_uart_16550_tx ((regs (slice u8 mut)) (ch i64)) -> i64
+  (if (or (< (len regs) 8) (< ch 0) (> ch 255)) (return -1))
+  (if (= (bit-and (mmio-load-u8 regs 5) 32) 0) (return -2))
+  (mmio-put-u8! regs 0 ch)
+  (fence-rel)
+  (return 0))
+
+;; Receives one byte from a 16550 UART if LSR bit 0 (DR) is set.
+;; Returns byte 0..255 on read, -2 if empty, or -1 on short slice.
+(def hal_t0_uart_16550_rx ((regs (slice u8))) -> i64
+  (if (< (len regs) 8) (return -1))
+  (if (= (bit-and (mmio-load-u8 regs 5) 1) 0) (return -2))
+  (return (bit-and (mmio-load-u8 regs 0) 255)))
+
+;; Initializes an ARM PL011 UART to 8N1 FIFO mode with given integer and fractional baud divisors.
+;; Returns 0 on success or -1 on short slice (< 0x48 B) or out-of-range divisors.
+(def hal_t0_uart_pl011_init ((regs (slice u8 mut)) (ibrd i64) (fbrd i64)) -> i64
+  (if (or (< (len regs) 72) (< ibrd 0) (> ibrd 65535) (< fbrd 0) (> fbrd 63))
+    (return -1))
+  (mmio-put-u32! regs 48 0)
+  (fence-rel)
+  (mmio-put-u32! regs 36 ibrd)
+  (mmio-put-u32! regs 40 fbrd)
+  (mmio-put-u32! regs 44 112)
+  (fence-rel)
+  (mmio-put-u32! regs 48 769)
+  (fence-seq)
+  (return 0))
+
+;; Transmits one byte to a PL011 UART if FR bit 5 (TXFF) is clear.
+;; Returns 0 on transmit, -2 if FIFO full, or -1 on short slice or invalid byte.
+(def hal_t0_uart_pl011_tx ((regs (slice u8 mut)) (ch i64)) -> i64
+  (if (or (< (len regs) 72) (< ch 0) (> ch 255)) (return -1))
+  (if (!= (bit-and (mmio-load-u32 regs 24) 32) 0) (return -2))
+  (mmio-put-u32! regs 0 ch)
+  (fence-rel)
+  (return 0))
+
+;; Receives one byte from a PL011 UART if FR bit 4 (RXFE) is clear.
+;; Returns byte 0..255 on read, -2 if FIFO empty, or -1 on short slice.
+(def hal_t0_uart_pl011_rx ((regs (slice u8))) -> i64
+  (if (< (len regs) 72) (return -1))
+  (if (!= (bit-and (mmio-load-u32 regs 24) 16) 0) (return -2))
+  (return (bit-and (mmio-load-u32 regs 0) 255)))
+
+;; ---------------------------------------------------------------------------
+;; 2. GPIO (PL061)
+;; ---------------------------------------------------------------------------
+
+;; Updates PL061 GPIODIR at 0x400 for pins selected by mask with direction bits out_bits.
+;; Returns the new 8-bit direction register value, or -1 on short slice (< 0x420 B).
+(def hal_t0_gpio_pl061_set_dir ((regs (slice u8 mut)) (mask i64) (out_bits i64)) -> i64
+  (if (< (len regs) 1056) (return -1))
+  (let* ((m i64 (bit-and mask 255))
+         (cur i64 (bit-and (mmio-load-u32 regs 1024) 255))
+         (nxt i64 (bit-or (bit-and cur (bit-and (bit-not m) 255)) (bit-and out_bits m))))
+    (mmio-put-u32! regs 1024 nxt)
+    (fence-rel)
+    (return nxt)))
+
+;; Reads PL061 GPIODATA through the hardware bit-masked address window (mask << 2).
+;; Returns masked 8-bit pin values, or -1 on short slice.
+(def hal_t0_gpio_pl061_read ((regs (slice u8)) (mask i64)) -> i64
+  (if (< (len regs) 1056) (return -1))
+  (let ((off i64 (shl (bit-and mask 255) 2)))
+    (return (bit-and (mmio-load-u32 regs off) 255))))
+
+;; Writes PL061 GPIODATA atomically through the hardware bit-masked window (mask << 2).
+;; Returns 0 on success, or -1 on short slice.
+(def hal_t0_gpio_pl061_write ((regs (slice u8 mut)) (mask i64) (val i64)) -> i64
+  (if (< (len regs) 1056) (return -1))
+  (let ((off i64 (shl (bit-and mask 255) 2)))
+    (mmio-put-u32! regs off (bit-and val 255))
+    (fence-rel)
+    (return 0)))
+
+;; Acknowledges PL061 GPIO interrupts by writing mask to GPIOIC at 0x41C.
+;; Returns 0 on success, or -1 on short slice.
+(def hal_t0_gpio_pl061_irq_ack ((regs (slice u8 mut)) (mask i64)) -> i64
+  (if (< (len regs) 1056) (return -1))
+  (mmio-put-u32! regs 1052 (bit-and mask 255))
+  (fence-rel)
+  (return 0))
+
+;; ---------------------------------------------------------------------------
+;; 3. Monotonic Time, PL031 RTC & AOSTP1 TimePage Seqlock
+;; ---------------------------------------------------------------------------
+
+;; Computes overflow-safe base_us + (((cnt - base_cnt) * mult) >> shift) using 128-bit umulh.
+;; Returns monotonic microseconds in [0, 2^52 - 1], or -1 on negative/wrapped counters or overflow.
+(def hal_t0_time_mono_us ((cnt i64) (base_cnt i64) (mult i64) (shift i64) (base_us i64)) -> i64
+  (if (or (< cnt 0) (< base_cnt 0) (< cnt base_cnt)
+          (< mult 0) (< shift 0) (> shift 63) (< base_us 0) (> base_us 4503599627370495))
+    (return -1))
+  (let ((delta i64 (- cnt base_cnt)))
+    (if (< delta 0) (return -1))
+    (let* ((lo i64 (* delta mult))
+           (hi i64 (umulh delta mult))
+           (us_delta i64 0))
+      (if (= shift 0)
+        (progn
+          (if (!= hi 0) (return -1))
+          (set! us_delta lo))
+        (progn
+          (if (u>= hi (shl 1 shift)) (return -1))
+          (set! us_delta (bit-or (shr lo shift) (shl hi (- 64 shift))))))
+      (if (or (< us_delta 0) (> us_delta (- 4503599627370495 base_us)))
+        (return -1))
+      (return (+ base_us us_delta)))))
+
+;; Reads the 32-bit Unix seconds counter from PL031 RTCDR at offset 0.
+;; Returns seconds in [0, 2^32 - 1], or -1 on short slice (< 4 B).
+(def hal_t0_time_pl031_read_s ((regs (slice u8))) -> i64
+  (if (< (len regs) 4) (return -1))
+  (return (mmio-load-u32 regs 0)))
+
+;; Converts an 8-bit x86-64 CMOS RTC BCD byte to binary [0, 99].
+;; Returns 10*hi + lo when both nibbles are <= 9, or -1 on invalid BCD input.
+(def hal_t0_rtc_cmos_bcd_to_bin ((bcd i64)) -> i64
+  (if (or (< bcd 0) (> bcd 255)) (return -1))
+  (let ((lo i64 (bit-and bcd 15))
+        (hi i64 (shr bcd 4)))
+    (if (or (> lo 9) (> hi 9)) (return -1))
+    (return (+ (* hi 10) lo))))
+
+;; Reads and validates a 120-byte AOSTP1 v2 TimePage via portable acquire-fenced seqlock.
+;; Returns utc_lo_ms if seq is even and stable, header is AOST v2, fresh, lo <= hi, and floor > 0; else -1.
+(def hal_t0_time_page_read ((pg (slice u8)) (now_us i64)) -> i64
+  (if (or (< (len pg) 120) (< now_us 0)) (return -1))
+  (let ((s1 i64 (atomic-load-acq-u64 pg 8)))
+    (if (!= (bit-and s1 1) 0) (return -1))
+    (let* ((hdr i64 (load-u64 pg 0))
+           (lo i64 (load-u64 pg 56))
+           (hi i64 (load-u64 pg 64))
+           (fl i64 (load-u64 pg 72))
+           (vu i64 (load-u64 pg 96)))
+      (fence-acq)
+      (let ((s2 i64 (atomic-load-acq-u64 pg 8)))
+        (if (or (!= s1 s2) (!= hdr 10004680513) (> now_us vu) (< lo 0) (> lo hi) (<= fl 0))
+          (return -1))
+        (return lo)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Watchdog, Power/Reset Policy & Single-Owner Quarantine Latch
+;; ---------------------------------------------------------------------------
+
+;; Refreshes an SBSA Generic Watchdog by programming WOR (0x08) and triggering WRR (0x00).
+;; Returns 0 on success, or -1 on short ctrl/refr slice or out-of-range 32-bit WOR value.
+(def hal_t0_wdt_sbsa_refresh ((ctrl (slice u8 mut)) (refr (slice u8 mut)) (wor i64)) -> i64
+  (if (or (< (len ctrl) 16) (< (len refr) 4) (< wor 0) (> wor 4294967295))
+    (return -1))
+  (mmio-put-u32! ctrl 8 wor)
+  (fence-seq)
+  (mmio-put-u32! refr 0 0)
+  (fence-seq)
+  (return 0))
+
+;; Validates a T0 power/reset conduit code (arch 1 = x86-64 CF9, arch 2 = AArch64 PSCI).
+;; Admits only x86 CF9 6/14 or PSCI SYSTEM_OFF (0x84000008) / SYSTEM_RESET (0x84000009); else 0.
+(def hal_t0_power_reset_fid_ok ((conduit_arch i64) (code i64)) -> i64
+  (if (= conduit_arch 1)
+    (if (or (= code 6) (= code 14)) (return 1) (return 0)))
+  (if (= conduit_arch 2)
+    (if (or (= code 2214592520) (= code 2214592521)) (return 1) (return 0)))
+  (return 0))
+
+;; Performs a single-owner atomic 0 -> 1 transition on an 8-byte quarantine latch.
+;; Returns 1 if this caller latched quarantine, 0 if already set, or -1 on short slice.
+(def hal_t0_quarantine_enter ((latch (slice u8 mut))) -> i64
+  (if (< (len latch) 8) (return -1))
+  (if (= (atomic-cas-u64! latch 0 0 1) 0) (return 1))
+  (return 0))
+
+;; Reads an 8-byte quarantine latch with acquire semantics.
+;; Returns 1 if quarantined, 0 if clear, or -1 on short slice.
+(def hal_t0_quarantine_is_set ((latch (slice u8))) -> i64
+  (if (< (len latch) 8) (return -1))
+  (if (!= (atomic-load-acq-u64 latch 0) 0) (return 1))
+  (return 0))
+
+;; ---------------------------------------------------------------------------
+;; 5. Read-Only Boot-Slot SPI & SPI-NOR/SPI-NAND
+;; ---------------------------------------------------------------------------
+
+;; Checks whether op is in the T0 strictly read-only SPI-NOR/SPI-NAND opcode allowlist.
+;; Permits only 0x03, 0x0B, 0x9F, 0x13, 0x0F; rejects all program/erase opcodes with 0.
+(def hal_t0_spi_ro_opcode_ok ((op i64)) -> i64
+  (if (or (= op 3) (= op 11) (= op 159) (= op 19) (= op 15)) (return 1))
+  (return 0))
+
+;; Clocks n bytes full-duplex in place through PL022 SSPDR/SSPSR after enforcing read-only op.
+;; Requires n >= 1 and buf[0] == op before touching SSPDR; returns -2 on forbidden/mismatched op.
+(def hal_t0_spi_pl022_xfer_ro ((regs (slice u8 mut)) (op i64) (buf (slice u8 mut)) (n i64)) -> i64
+  (if (!= (call-leaf hal_t0_spi_ro_opcode_ok op) 1) (return -2))
+  (if (or (< (len regs) 16) (< n 1) (> n (len buf))) (return -1))
+  (if (!= (at buf 0) op) (return -2))
+  (let ((i i64 0))
+    (while (< i n)
+      (let ((s1 i64 0) (ok1 i64 0))
+        (while (and (< s1 100000) (= ok1 0))
+          (if (!= (bit-and (mmio-load-u32 regs 12) 2) 0)
+            (set! ok1 1)
+            (set! s1 (+ s1 1))))
+        (if (= ok1 0) (return -3)))
+      (mmio-put-u32! regs 8 (at buf i))
+      (let ((s2 i64 0) (ok2 i64 0))
+        (while (and (< s2 100000) (= ok2 0))
+          (if (!= (bit-and (mmio-load-u32 regs 12) 4) 0)
+            (set! ok2 1)
+            (set! s2 (+ s2 1))))
+        (if (= ok2 0) (return -3)))
+      (put! buf i (bit-and (mmio-load-u32 regs 8) 255))
+      (set! i (+ i 1))))
+  (fence-acq)
+  (return n))
+
+;; Validates a read-only boot-slot read [req_off, req_off+req_len) inside [slot_off, slot_off+slot_len).
+;; Returns 1 if overflow-free and within chip_bytes, else 0.
+(def hal_t0_boot_slot_read_check ((slot_off i64) (slot_len i64) (req_off i64) (req_len i64) (chip_bytes i64)) -> i64
+  (if (or (< chip_bytes 1) (> chip_bytes 4503599627370495)
+          (< slot_off 0) (> slot_off chip_bytes)
+          (< slot_len 1) (> slot_len (- chip_bytes slot_off))
+          (< req_off 0) (> req_off slot_len)
+          (< req_len 1) (> req_len (- slot_len req_off)))
+    (return 0))
+  (return 1))
+
+;; ---------------------------------------------------------------------------
+;; 6. T0 Proven Device Access Scalar Policy Helpers (mirrors lib/os_dev_access.aln)
+;; ---------------------------------------------------------------------------
+
+;; Checks positive 52-bit identifier range 1 <= x <= 2^52 - 1 (matches id-p).
+(def hal_t0_acc_id_p ((x i64)) -> i64
+  (if (and (>= x 1) (<= x 4503599627370495)) (return 1))
+  (return 0))
+
+;; Checks non-negative 52-bit counter/timestamp range 0 <= x <= 2^52 - 1 (matches nat-p).
+(def hal_t0_acc_nat_p ((x i64)) -> i64
+  (if (and (>= x 0) (<= x 4503599627370495)) (return 1))
+  (return 0))
+
+;; Checks closed 0/1 flag bit (matches bit-p).
+(def hal_t0_acc_bit_p ((x i64)) -> i64
+  (if (or (= x 0) (= x 1)) (return 1))
+  (return 0))
+
+;; Checks positive power-of-two integer (matches pow2-p).
+(def hal_t0_acc_pow2_p ((x i64)) -> i64
+  (if (and (>= x 1) (= (bit-and x (- x 1)) 0)) (return 1))
+  (return 0))
+
+;; Checks lease rule: lease_exp == 0 (boot lifetime) or 1 <= now_ms <= lease_exp (matches lease-ok).
+(def hal_t0_acc_lease_ok ((now_ms i64) (lease_exp i64)) -> i64
+  (if (or (= (call-leaf hal_t0_acc_nat_p now_ms) 0) (= (call-leaf hal_t0_acc_nat_p lease_exp) 0))
+    (return 0))
+  (if (or (= lease_exp 0) (and (>= now_ms 1) (<= now_ms lease_exp))) (return 1))
+  (return 0))
+
+;; Checks one ancestor hop: 31 when i < depth, 0 when i >= depth (matches hop-ok).
+(def hal_t0_acc_hop_ok ((depth i64) (i i64) (h i64)) -> i64
+  (if (or (< h 0) (> h 31)) (return 0))
+  (if (< i depth)
+    (if (= h 31) (return 1) (return 0)))
+  (if (= h 0) (return 1) (return 0)))
+
+;; Computes exact ceil(el * ppm / 10^6) for 0 <= el <= 2^42, 0 <= ppm <= 1000 (matches drift-ms).
+(def hal_t0_acc_drift_ms ((el i64) (ppm i64)) -> i64
+  (let ((prod i64 (+ (* el ppm) 999999)))
+    (return (shr (umulh prod 4835703278458516699) 18))))
+
+;; Validates flash partition geometry and WP-disjoint range placement (matches flash-geom-ok).
+(def hal_t0_acc_flash_geom_ok ((req (slice u8))) -> i64
+  (if (< (len req) 80) (return 0))
+  (let* ((off i64 (load-u64 req 8))
+         (rlen i64 (load-u64 req 16))
+         (eblk i64 (load-u64 req 24))
+         (pu i64 (load-u64 req 32))
+         (pp i64 (load-u64 req 40))
+         (psize i64 (load-u64 req 48))
+         (poff i64 (load-u64 req 56))
+         (wplo i64 (load-u64 req 64))
+         (wphi i64 (load-u64 req 72)))
+    (if (or (= (call-leaf hal_t0_acc_pow2_p eblk) 0) (< eblk 4096)
+            (= (call-leaf hal_t0_acc_pow2_p pu) 0) (= (call-leaf hal_t0_acc_pow2_p pp) 0)
+            (> pu pp) (> pp eblk))
+      (return 0))
+    (if (or (< psize eblk) (> psize 4503599627370495) (!= (bit-and psize (- eblk 1)) 0)
+            (= (call-leaf hal_t0_acc_nat_p poff) 0) (!= (bit-and poff (- eblk 1)) 0)
+            (> poff (- 4503599627370495 psize)))
+      (return 0))
+    (if (or (= (call-leaf hal_t0_acc_nat_p wplo) 0) (= (call-leaf hal_t0_acc_nat_p wphi) 0)
+            (> wplo wphi) (< rlen 1) (< off 0) (> rlen psize) (> off (- psize rlen)))
+      (return 0))
+    (let ((abs_off i64 (+ poff off)))
+      (if (or (= wplo wphi) (<= (+ abs_off rlen) wplo) (>= abs_off wphi)) (return 1)))
+    (return 0)))
+
+;; ---------------------------------------------------------------------------
+;; 7. T0 Proven Device Access Roots (15 exact mirrors of lib/os_dev_access.aln)
+;; ---------------------------------------------------------------------------
+
+;; Root 1: depth-8 ancestor chain liveness over hops[0..64) (mirrors os-dev-chain-alive).
+(def hal_t0_acc_chain_alive ((depth i64) (hops (slice u8))) -> i64
+  (if (or (< depth 0) (> depth 8) (< (len hops) 64)) (return 0))
+  (let ((i i64 0))
+    (while (< i 8)
+      (if (= (call-leaf hal_t0_acc_hop_ok depth i (load-u64 hops (* i 8))) 0)
+        (return 0))
+      (set! i (+ i 1))))
+  (return 1))
+
+;; Root 2: live device capability lifecycle over 15 x i64 in req[0..120) (mirrors os-dev-lifecycle-ok).
+(def hal_t0_acc_lifecycle_ok ((req (slice u8))) -> i64
+  (if (< (len req) 120) (return 0))
+  (let* ((cap_act i64 (load-u64 req 0))
+         (anc i64 (load-u64 req 8))
+         (cboot i64 (load-u64 req 16))
+         (lboot i64 (load-u64 req 24))
+         (cown i64 (load-u64 req 32))
+         (cdom i64 (load-u64 req 40))
+         (cgen i64 (load-u64 req 48))
+         (dgen i64 (load-u64 req 56))
+         (cdep i64 (load-u64 req 64))
+         (ldep i64 (load-u64 req 72))
+         (csep i64 (load-u64 req 80))
+         (lsep i64 (load-u64 req 88))
+         (now i64 (load-u64 req 96))
+         (lexp i64 (load-u64 req 104))
+         (quar i64 (load-u64 req 112)))
+    (if (or (!= cap_act 1) (!= anc 1) (!= quar 0)) (return 0))
+    (if (or (= (call-leaf hal_t0_acc_id_p cboot) 0) (!= cboot lboot)
+            (= (call-leaf hal_t0_acc_id_p cown) 0) (!= cown cdom)
+            (= (call-leaf hal_t0_acc_id_p cgen) 0) (!= cgen dgen)
+            (= (call-leaf hal_t0_acc_id_p cdep) 0) (!= cdep ldep)
+            (= (call-leaf hal_t0_acc_id_p csep) 0) (!= csep lsep))
+      (return 0))
+    (return (call-leaf hal_t0_acc_lease_ok now lexp))))
+
+;; Root 3: BAR MMIO page mapping check over 24 x i64 in req[0..192) (mirrors os-dev-mmio-map-ok).
+(def hal_t0_acc_mmio_map_ok ((req (slice u8))) -> i64
+  (if (< (len req) 192) (return 0))
+  (if (= (call-leaf hal_t0_acc_lifecycle_ok req) 0) (return 0))
+  (let* ((lexp i64 (load-u64 req 104))
+         (kind i64 (load-u64 req 120))
+         (ops i64 (load-u64 req 128))
+         (perm i64 (load-u64 req 136))
+         (woff i64 (load-u64 req 144))
+         (wlen i64 (load-u64 req 152))
+         (moff i64 (load-u64 req 160))
+         (mlen i64 (load-u64 req 168))
+         (mlo i64 (load-u64 req 176))
+         (mhi i64 (load-u64 req 184)))
+    (if (or (!= lexp 0) (!= kind 0) (< ops 0) (> ops 63)
+            (and (!= perm 1) (!= perm 3)) (!= (bit-and ops perm) perm))
+      (return 0))
+    (if (or (= (call-leaf hal_t0_acc_nat_p woff) 0) (!= (bit-and woff 4095) 0)
+            (< wlen 4096) (> wlen 4503599627370495) (!= (bit-and wlen 4095) 0)
+            (> woff (- 4503599627370495 wlen)))
+      (return 0))
+    (if (or (= (call-leaf hal_t0_acc_nat_p moff) 0) (!= (bit-and moff 4095) 0)
+            (< mlen 4096) (> mlen 4503599627370495) (!= (bit-and mlen 4095) 0)
+            (< moff woff) (> mlen wlen) (> (- moff woff) (- wlen mlen)))
+      (return 0))
+    (if (or (= (call-leaf hal_t0_acc_nat_p mlo) 0) (= (call-leaf hal_t0_acc_nat_p mhi) 0)
+            (> mlo mhi) (!= (bit-and mlo 4095) 0) (!= (bit-and mhi 4095) 0))
+      (return 0))
+    (if (or (= mlo mhi) (<= (+ moff mlen) mlo) (>= moff mhi)) (return 1))
+    (return 0)))
+
+;; Root 7: block LBA range check inside [lo, hi) <= ns (mirrors os-dev-blk-range-ok).
+(def hal_t0_acc_blk_range_ok ((lo i64) (hi i64) (lba i64) (cnt i64) (ns i64)) -> i64
+  (if (or (= (call-leaf hal_t0_acc_nat_p lo) 0) (= (call-leaf hal_t0_acc_nat_p hi) 0)
+          (= (call-leaf hal_t0_acc_nat_p ns) 0) (= (call-leaf hal_t0_acc_nat_p lba) 0)
+          (>= lo hi) (> hi ns) (< cnt 1) (> cnt 65536)
+          (< lba lo) (> lba hi) (> cnt (- hi lba)))
+    (return 0))
+  (return 1))
+
+;; Root 9: wall-time sample admission over 8 x i64 in req[0..64) (mirrors os-time-sample-ok).
+(def hal_t0_acc_time_sample_ok ((req (slice u8))) -> i64
+  (if (< (len req) 64) (return 0))
+  (let* ((cq i64 (load-u64 req 0))
+         (clo i64 (load-u64 req 8))
+         (chi i64 (load-u64 req 16))
+         (fl i64 (load-u64 req 24))
+         (sq i64 (load-u64 req 32))
+         (slo i64 (load-u64 req 40))
+         (shi i64 (load-u64 req 48))
+         (qok i64 (load-u64 req 56)))
+    (if (or (< cq 0) (> cq 3) (= (call-leaf hal_t0_acc_nat_p fl) 0)
+            (= (call-leaf hal_t0_acc_nat_p clo) 0) (= (call-leaf hal_t0_acc_nat_p chi) 0)
+            (> clo chi) (> fl chi))
+      (return 0))
+    (if (or (< sq 1) (> sq 3) (= (call-leaf hal_t0_acc_nat_p slo) 0)
+            (= (call-leaf hal_t0_acc_nat_p shi) 0) (> slo shi) (< shi fl)
+            (= (call-leaf hal_t0_acc_bit_p qok) 0)
+            (and (= sq 3) (!= qok 1)) (< sq cq))
+      (return 0))
+    (if (> sq cq) (return 1))
+    (let* ((m1 i64 (if (>= clo slo) clo slo))
+           (mlo i64 (if (>= m1 fl) m1 fl))
+           (mhi i64 (if (<= chi shi) chi shi)))
+      (if (<= mlo mhi) (return 1))
+      (return 0))))
+
+;; Root 10: merged lower bound after accepted sample, or -1 on invalid/downgrade (mirrors os-time-merge-lo).
+(def hal_t0_acc_time_merge_lo ((q i64) (lo i64) (sq i64) (slo i64) (fl i64)) -> i64
+  (if (or (< q 0) (> q 3) (< sq 1) (> sq 3)
+          (= (call-leaf hal_t0_acc_nat_p lo) 0)
+          (= (call-leaf hal_t0_acc_nat_p slo) 0)
+          (= (call-leaf hal_t0_acc_nat_p fl) 0))
+    (return -1))
+  (if (> sq q) (return (if (>= slo fl) slo fl)))
+  (if (= sq q)
+    (let ((m1 i64 (if (>= lo slo) lo slo)))
+      (return (if (>= m1 fl) m1 fl))))
+  (return -1))
+
+;; Root 11: merged upper bound after accepted sample, or -1 on invalid/downgrade (mirrors os-time-merge-hi).
+(def hal_t0_acc_time_merge_hi ((q i64) (hi i64) (sq i64) (shi i64)) -> i64
+  (if (or (< q 0) (> q 3) (< sq 1) (> sq 3)
+          (= (call-leaf hal_t0_acc_nat_p hi) 0)
+          (= (call-leaf hal_t0_acc_nat_p shi) 0))
+    (return -1))
+  (if (> sq q) (return shi))
+  (if (= sq q) (return (if (<= hi shi) hi shi)))
+  (return -1))
+
+;; Root 12: drift-widened lower bound clamped to floor, or -1 on out-of-range (mirrors os-time-lo-at).
+(def hal_t0_acc_time_lo_at ((lo i64) (el i64) (ppm i64) (fl i64)) -> i64
+  (if (or (= (call-leaf hal_t0_acc_nat_p lo) 0) (= (call-leaf hal_t0_acc_nat_p fl) 0)
+          (< el 0) (> el 4398046511104) (< ppm 0) (> ppm 1000))
+    (return -1))
+  (let ((v i64 (- (+ lo el) (call-leaf hal_t0_acc_drift_ms el ppm))))
+    (if (> v 4503599627370495) (return -1))
+    (return (if (>= v fl) v fl))))
+
+;; Root 13: drift-widened upper bound, or -1 on out-of-range (mirrors os-time-hi-at).
+(def hal_t0_acc_time_hi_at ((hi i64) (el i64) (ppm i64)) -> i64
+  (if (or (= (call-leaf hal_t0_acc_nat_p hi) 0)
+          (< el 0) (> el 4398046511104) (< ppm 0) (> ppm 1000))
+    (return -1))
+  (let ((v i64 (+ (+ hi el) (call-leaf hal_t0_acc_drift_ms el ppm))))
+    (if (> v 4503599627370495) (return -1))
+    (return v)))
+
+;; Root 18: watchdog client liveness check within period + grace (mirrors os-wdt-client-alive).
+(def hal_t0_acc_wdt_client_alive ((now i64) (hb i64) (per i64) (gr i64)) -> i64
+  (if (or (= (call-leaf hal_t0_acc_nat_p now) 0) (= (call-leaf hal_t0_acc_nat_p hb) 0)
+          (> hb now) (< per 1) (> per 86400000) (< gr 0) (> gr 86400000))
+    (return 0))
+  (if (<= (- now hb) (+ per gr)) (return 1))
+  (return 0))
+
+;; Root 19: hardware watchdog pet admission over 8 x i64 in req[0..64) (mirrors os-wdt-pet-ok).
+(def hal_t0_acc_wdt_pet_ok ((req (slice u8))) -> i64
+  (if (< (len req) 64) (return 0))
+  (let* ((ctot i64 (load-u64 req 0))
+         (calive i64 (load-u64 req 8))
+         (tadv i64 (load-u64 req 16))
+         (palive i64 (load-u64 req 24))
+         (xpend i64 (load-u64 req 32))
+         (quar i64 (load-u64 req 40))
+         (tpend i64 (load-u64 req 48))
+         (tprog i64 (load-u64 req 56)))
+    (if (or (< ctot 0) (> ctot 4096) (< calive 0) (> calive ctot) (!= calive ctot)
+            (!= tadv 1) (!= xpend 0) (!= quar 0)
+            (= (call-leaf hal_t0_acc_bit_p palive) 0)
+            (= (call-leaf hal_t0_acc_bit_p tpend) 0)
+            (= (call-leaf hal_t0_acc_bit_p tprog) 0))
+      (return 0))
+    (if (= tpend 1)
+      (if (= tprog 1) (return 1) (return 0)))
+    (if (= palive 1) (return 1) (return 0))))
+
+;; Root 20: power transition admission over 13 x i64 in req[0..104) (mirrors os-power-admit-ok).
+(def hal_t0_acc_power_admit_ok ((req (slice u8))) -> i64
+  (if (< (len req) 104) (return 0))
+  (let* ((cact i64 (load-u64 req 0))
+         (cown i64 (load-u64 req 8))
+         (cdom i64 (load-u64 req 16))
+         (cgen i64 (load-u64 req 24))
+         (dgen i64 (load-u64 req 32))
+         (cboot i64 (load-u64 req 40))
+         (lboot i64 (load-u64 req 48))
+         (kind i64 (load-u64 req 56))
+         (kmask i64 (load-u64 req 64))
+         (oreq i64 (load-u64 req 72))
+         (cone i64 (load-u64 req 80))
+         (bok i64 (load-u64 req 88))
+         (xpend i64 (load-u64 req 96)))
+    (if (or (!= cact 1)
+            (= (call-leaf hal_t0_acc_id_p cown) 0) (!= cown cdom)
+            (= (call-leaf hal_t0_acc_id_p cgen) 0) (!= cgen dgen)
+            (= (call-leaf hal_t0_acc_id_p cboot) 0) (!= cboot lboot)
+            (and (!= kind 1) (!= kind 2)) (< kmask 0) (> kmask 3) (!= (bit-and kmask kind) kind)
+            (= (call-leaf hal_t0_acc_bit_p oreq) 0)
+            (= (call-leaf hal_t0_acc_bit_p cone) 0)
+            (= (call-leaf hal_t0_acc_bit_p bok) 0)
+            (!= xpend 0))
+      (return 0))
+    (if (or (= oreq 0) (and (= cone 1) (= bok 1))) (return 1))
+    (return 0)))
+
+;; Root 21: power transition commit over 7 x i64 in req[0..56) (mirrors os-power-commit-ok).
+(def hal_t0_acc_power_commit_ok ((req (slice u8))) -> i64
+  (if (< (len req) 56) (return 0))
+  (let* ((kind i64 (load-u64 req 0))
+         (fsq i64 (load-u64 req 8))
+         (devq i64 (load-u64 req 16))
+         (netq i64 (load-u64 req 24))
+         (frc i64 (load-u64 req 32))
+         (cdom i64 (load-u64 req 40))
+         (dl i64 (load-u64 req 48)))
+    (if (or (and (!= kind 1) (!= kind 2))
+            (= (call-leaf hal_t0_acc_bit_p fsq) 0)
+            (= (call-leaf hal_t0_acc_bit_p devq) 0)
+            (= (call-leaf hal_t0_acc_bit_p netq) 0)
+            (= (call-leaf hal_t0_acc_bit_p frc) 0)
+            (= (call-leaf hal_t0_acc_bit_p dl) 0)
+            (= (call-leaf hal_t0_acc_id_p cdom) 0))
+      (return 0))
+    (if (or (and (= fsq 1) (= devq 1) (= netq 1))
+            (and (= frc 1) (= cdom 1) (= dl 1)))
+      (return 1))
+    (return 0)))
+
+;; Root 22 (T0 read-only subset): rejects any op != 1 and mirrors os-flash-op-ok for op == 1.
+(def hal_t0_acc_flash_ro_op_ok ((req (slice u8))) -> i64
+  (if (< (len req) 136) (return 0))
+  (if (!= (load-u64 req 0) 1) (return 0))
+  (if (= (call-leaf hal_t0_acc_flash_geom_ok req) 0) (return 0))
+  (let ((i i64 80))
+    (while (< i 136)
+      (if (= (call-leaf hal_t0_acc_bit_p (load-u64 req i)) 0) (return 0))
+      (set! i (+ i 8))))
+  (return 1))
+
+;; Root 23: flash whole-operation outcome over 7 x i64 in req[0..56) (mirrors os-flash-outcome).
+(def hal_t0_acc_flash_outcome ((req (slice u8))) -> i64
+  (if (< (len req) 56) (return -1))
+  (let* ((op i64 (load-u64 req 0))
+         (st i64 (load-u64 req 8))
+         (ok i64 (load-u64 req 16))
+         (jd i64 (load-u64 req 24))
+         (du i64 (load-u64 req 32))
+         (ec i64 (load-u64 req 40))
+         (to i64 (load-u64 req 48)))
+    (if (or (< op 1) (> op 4)
+            (= (call-leaf hal_t0_acc_bit_p st) 0)
+            (= (call-leaf hal_t0_acc_bit_p ok) 0)
+            (= (call-leaf hal_t0_acc_bit_p jd) 0)
+            (= (call-leaf hal_t0_acc_bit_p du) 0)
+            (= (call-leaf hal_t0_acc_bit_p ec) 0)
+            (= (call-leaf hal_t0_acc_bit_p to) 0))
+      (return -1))
+    (if (and (= ok 1) (or (!= st 1) (!= to 0) (!= ec 0))) (return -1))
+    (if (and (= ec 1) (or (!= op 1) (!= st 1))) (return -1))
+    (if (= ok 1) (return 0))
+    (if (and (= st 0) (= jd 0) (= du 0)) (return 1))
+    (if (= ec 1) (return 3))
+    (return 2)))
