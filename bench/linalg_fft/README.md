@@ -7,131 +7,150 @@ The C (`gcc -O3 -mavx2 -mfma`), Rust (`rustc -O -C target-feature=+avx2,+fma`), 
 ## Results
 
 Seven interleaved rounds on an AMD EPYC Genoa host, pinned to CPU 0 (1c) or CPUs 0-7 (8c).
-Times are medians in milliseconds. The Before arm uses the previous library implementation built with the same
-compiler binary. Exact raw timings and uptime lines are recorded in [results.json](results.json).
+Times are medians in milliseconds. The Before arm is built from revision `98184a454` with the same
+compiler binary. Exact raw timings, tool versions, revisions, and uptime lines are recorded in [results.json](results.json).
 
 ```text
-start: 19:24:33 up 2 days,  8:17,  0 users,  load average: 25.77, 23.04, 17.88
-end:   19:25:55 up 2 days,  8:19,  0 users,  load average: 24.36, 23.35, 18.42
+start: 19:58:16 up 2 days,  8:51,  0 users,  load average: 54.41, 44.36, 38.70
+end:   19:59:38 up 2 days,  8:52,  0 users,  load average: 33.37, 39.91, 37.62
 ```
 
 - **`fft_64k`:**
-  - **Alien before:** 3.73
-  - **Alien after:** 2.61
-  - **C -O3 AVX2:** 2.50
-  - **Rust -O AVX2:** 2.71
-  - **Go:** 2.89
-  - **Node:** 3.91
-  - **NumPy:** 1.75
+  - **Alien before:** 4.08
+  - **Alien after:** 2.74
+  - **C -O3 AVX2:** 2.55
+  - **Rust -O AVX2:** 2.81
+  - **Go:** 2.96
+  - **Node:** 4.02
+  - **NumPy:** 1.77
 - **`fft_1m`:**
-  - **Alien before:** 94.44
-  - **Alien after:** 73.44
-  - **C -O3 AVX2:** 106.07
-  - **Rust -O AVX2:** 109.97
-  - **Go:** 112.53
-  - **Node:** 137.57
-  - **NumPy:** 42.11
+  - **Alien before:** 96.74
+  - **Alien after:** 69.19
+  - **C -O3 AVX2:** 106.87
+  - **Rust -O AVX2:** 108.05
+  - **Go:** 115.55
+  - **Node:** 139.81
+  - **NumPy:** 42.09
 - **`rfft_1m`:**
-  - **Alien before:** 42.58
-  - **Alien after:** 40.31
-  - **C -O3 AVX2:** 38.04
-  - **Rust -O AVX2:** 42.86
-  - **Go:** 49.44
-  - **Node:** 67.37
-  - **NumPy:** 23.72
+  - **Alien before:** 43.13
+  - **Alien after:** 38.28
+  - **C -O3 AVX2:** 39.32
+  - **Rust -O AVX2:** 40.54
+  - **Go:** 47.26
+  - **Node:** 59.50
+  - **NumPy:** 23.30
 - **`fft2_512`:**
-  - **Alien before:** 22.63
-  - **Alien after:** 11.47
-  - **C -O3 AVX2:** 9.05
-  - **Rust -O AVX2:** 11.34
-  - **Go:** 17.04
-  - **Node:** 22.31
-  - **NumPy:** 5.48
+  - **Alien before:** 20.00
+  - **Alien after:** 10.82
+  - **C -O3 AVX2:** 8.70
+  - **Rust -O AVX2:** 10.98
+  - **Go:** 16.29
+  - **Node:** 21.58
+  - **NumPy:** 5.33
 - **`fft2_512_8c`:**
-  - **Alien before:** 10.53
-  - **Alien after:** 7.32
+  - **Alien before:** 11.59
+  - **Alien after:** 7.50
   - **C -O3 AVX2:** --
   - **Rust -O AVX2:** --
   - **Go:** --
   - **Node:** --
   - **NumPy:** --
 - **`gemm_256_1c`:**
-  - **Alien before:** 3.50
-  - **Alien after:** 2.18
-  - **C -O3 AVX2:** 5.13
-  - **Rust -O AVX2:** 9.16
-  - **Go:** 11.46
-  - **Node:** 28.71
-  - **NumPy:** 1.04
+  - **Alien before:** 3.37
+  - **Alien after:** 2.12
+  - **C -O3 AVX2:** 5.09
+  - **Rust -O AVX2:** 9.00
+  - **Go:** 11.25
+  - **Node:** 30.28
+  - **NumPy:** 1.00
 - **`gemm_256_8c`:**
-  - **Alien before:** 1.61
-  - **Alien after:** 0.89
-  - **C -O3 AVX2:** 1.19
-  - **Rust -O AVX2:** 1.84
-  - **Go:** 2.66
+  - **Alien before:** 1.49
+  - **Alien after:** 0.79
+  - **C -O3 AVX2:** 1.14
+  - **Rust -O AVX2:** 1.72
+  - **Go:** 2.61
   - **Node:** --
-  - **NumPy:** 0.33
+  - **NumPy:** 0.31
 - **`gemm_512_1c`:**
-  - **Alien before:** 23.28
-  - **Alien after:** 17.62
-  - **C -O3 AVX2:** 45.93
-  - **Rust -O AVX2:** 76.06
-  - **Go:** 90.41
-  - **Node:** 221.29
-  - **NumPy:** 7.88
+  - **Alien before:** 23.53
+  - **Alien after:** 15.04
+  - **C -O3 AVX2:** 46.04
+  - **Rust -O AVX2:** 74.88
+  - **Go:** 90.11
+  - **Node:** 227.68
+  - **NumPy:** 7.89
 - **`gemm_512_8c`:**
-  - **Alien before:** 7.17
-  - **Alien after:** 5.25
-  - **C -O3 AVX2:** 8.54
-  - **Rust -O AVX2:** 13.07
-  - **Go:** 19.91
+  - **Alien before:** 7.26
+  - **Alien after:** 4.75
+  - **C -O3 AVX2:** 8.51
+  - **Rust -O AVX2:** 12.98
+  - **Go:** 19.96
   - **Node:** --
-  - **NumPy:** 2.16
+  - **NumPy:** 2.15
 - **`lu_solve_256`:**
-  - **Alien before:** 2.87
-  - **Alien after:** 1.70
-  - **C -O3 AVX2:** 1.39
-  - **Rust -O AVX2:** 1.23
-  - **Go:** 4.90
-  - **Node:** 10.38
-  - **NumPy:** 0.84
+  - **Alien before:** 2.89
+  - **Alien after:** 1.72
+  - **C -O3 AVX2:** 1.42
+  - **Rust -O AVX2:** 1.25
+  - **Go:** 5.28
+  - **Node:** 10.41
+  - **NumPy:** 0.85
 - **`chol_256`:**
-  - **Alien before:** 1.40
-  - **Alien after:** 0.75
-  - **C -O3 AVX2:** 2.03
-  - **Rust -O AVX2:** 2.67
-  - **Go:** 2.79
-  - **Node:** 4.10
-  - **NumPy:** 0.83
+  - **Alien before:** 1.41
+  - **Alien after:** 0.76
+  - **C -O3 AVX2:** 2.04
+  - **Rust -O AVX2:** 2.71
+  - **Go:** 2.81
+  - **Node:** 4.12
+  - **NumPy:** 0.84
 - **`qr_256`:**
-  - **Alien before:** 8.25
-  - **Alien after:** 5.46
-  - **C -O3 AVX2:** 11.70
-  - **Rust -O AVX2:** 12.80
-  - **Go:** 25.18
-  - **Node:** 41.44
-  - **NumPy:** 4.60
+  - **Alien before:** 8.35
+  - **Alien after:** 5.55
+  - **C -O3 AVX2:** 11.74
+  - **Rust -O AVX2:** 12.79
+  - **Go:** 25.60
+  - **Node:** 42.82
+  - **NumPy:** 4.80
 
-## Key Architecture Highlights & Disassembly-Verified Compiler Ceilings
+## Implementation Highlights
 
-- **`gemm_256_1c` / `gemm_512_1c` / `gemm_256_8c` / `gemm_512_8c`:** Replaced BLAS-1 `f64-vec-dot` GEMM with a 2x3 register-tiled 256-bit AVX2+FMA3 SLP micro-kernel (`gemm-2x3-j` emitting zero-spill `vfmadd231pd ymm`) and even-aligned `pmap-vec` row strips (bit-identical sequential and parallel output). All four GEMM arms beat C `-O3 -mavx2 -mfma`, Rust `-O`, Go, and Node by 1.34x to 4.32x. Remaining gap to NumPy/OpenBLAS (`0.99 ms` / `7.88 ms`) is two verified compiler/ISA ceilings: (1) OpenBLAS uses 512-bit AVX-512 `zmm` micro-kernels (Alien x86-64 backend currently caps at 256-bit `ymm`), and (2) `xa_air_opt_loop_slp.aln` requires contiguous memory stores per iteration (`f64` reduction accumulators cannot stay register-resident across `k` loops without an `f64` vector-accumulator pass) plus per-call `rt_w1d_vec_writable` + `vzeroupper` overhead.
-- **`chol_256`:** Replaced BLAS-1 left-looking Cholesky with single-buffer zero-alloc right-looking `bs=4` Cholesky (`chol-step4` + 256-bit `chol-axpy4-b!`). Achieves `0.75 ms`, taking #1 overall ahead of NumPy/OpenBLAS (`0.83 ms`), C (`2.03 ms`), and Rust (`2.67 ms`).
-- **`lu_solve_256`:** Replaced left-looking column LU (which processed structural zeros via 32K runtime `f64-vec-axpy` calls) with zero-alloc blocked right-looking row-major LU (`bs=4`, reused 4-row scratch, 256-bit `chol-axpy4-b!` trailing update, cache-sequential row-major singularity check). Improves 1.69x (`2.87 ms` to `1.70 ms`). Remaining gap to C/Rust/NumPy is from `lu-panel-upd` scalar 3-column updates (same-vector alias blocks SLP) and per-row `rt_w1d_vec_writable` + `vzeroupper` dispatch on short trailing widths.
-- **`qr_256`:** Replaced unblocked column Householder QR (131K BLAS-1 runtime calls) with blocked compact WY Householder QR (`bs=32`, `I + Y * T * Y^T`, 256-bit `wy-wt-2x3-j` GEMM and `flat-axpy4!` updates inside scoped arenas). Improves 1.51x (`8.25 ms` to `5.46 ms`), beating C (`11.70 ms`) by 2.14x and Rust (`12.80 ms`) by 2.34x, within 1.19x of NumPy/OpenBLAS (`4.60 ms`).
-- **`fft_64k`, `fft_1m`, `rfft_1m`, `fft2_512`, `fft2_512_8c`:** Replaced 24-call/18-alloc `f64-vec-*` Stockham butterflies with zero-alloc flat ping-pong 256-bit AVX2+FMA3 Stockham (`stockham-flat-fwd` + reused tile buffers + balanced `nr x nc` four-step splits + 256-bit packed twiddle multiply + 64x16 stride-1 transpose), L1d-tiled 256-bit `rfft-unpack`, and in-place FMA Radix-4 Cooley-Tukey for `N <= 65536`. `fft2_512` improves 1.97x (`22.63 ms` to `11.47 ms`), `fft_64k` improves 1.43x (`3.73 ms` to `2.61 ms`), and `fft_1m` improves 1.29x (`94.44 ms` to `73.44 ms`). Remaining gap to NumPy (`pocketfft` C++ with hand-tuned mixed-radix SIMD + zero-overhead in-place complex-interleaved butterflies) comes from Alien's `xa_air_opt_loop_slp.aln` 1-to-4 distinct-dst restriction (requiring 14 separate 1-output passes per flat Radix-4 butterfly with per-call `rt_w1d_vec_writable` + `vzeroupper` instead of a single fused 8-output Radix-4 SIMD loop) and scalar strided-load transpose.
+- **`gemm_256_1c` / `gemm_512_1c` / `gemm_256_8c` / `gemm_512_8c`:** Replaced BLAS-1 `f64-vec-dot` GEMM with a 2x3 register-tiled 256-bit AVX2+FMA3 SLP micro-kernel (`gemm-2x3-j` / `gemm-blk-2x3-j` emitting zero-spill `vfmadd231pd ymm`), 2-level L2 cache blocking (`jb=256`, `kb=192` multiple of 3 for `n > 256` or `k > 256`), and even-aligned `pmap-vec` row strips (bit-identical sequential and parallel output). All four GEMM workloads improve 1.53x to 1.90x over `Alien before` and beat C `-O3 -mavx2 -mfma` by 1.45x to 3.06x, Rust `-O` by 2.18x to 4.98x, Go by 3.30x to 5.99x, and Node by 14.28x to 15.14x. Large single-core GEMM also speeds up over `98184a454` (`N=1536`: 712 ms to 419 ms, 1.70x; `N=2048`: 1565 ms to 1008 ms, 1.55x on CPU 0).
+- **`chol_256`:** Replaced BLAS-1 left-looking Cholesky with single-buffer zero-alloc right-looking `bs=4` Cholesky (`chol-step4` + 256-bit `chol-axpy4-b!`). Achieves `0.76 ms` (1.86x over `Alien before`), taking #1 overall ahead of NumPy/OpenBLAS (`0.84 ms`), C (`2.04 ms`, 2.70x), and Rust (`2.71 ms`, 3.58x).
+- **`lu_solve_256`:** Replaced left-looking column LU with zero-alloc blocked right-looking row-major LU (`bs=4`, reused 4-row scratch, 256-bit `chol-axpy4-b!` trailing update, cache-sequential row-major singularity check). Improves 1.68x (`2.89 ms` to `1.72 ms`), beating Go (`5.28 ms`, 3.07x) and Node (`10.41 ms`, 6.05x).
+- **`qr_256`:** Replaced unblocked column Householder QR with blocked compact WY Householder QR (`bs=32`, `I + Y * T * Y^T`, 256-bit `wy-wt-2x3-j` GEMM and `flat-axpy4!` updates inside scoped arenas). Improves 1.50x (`8.35 ms` to `5.55 ms`), beating C (`11.74 ms`, 2.12x) and Rust (`12.79 ms`, 2.30x), within 1.16x of NumPy/OpenBLAS (`4.80 ms`).
+- **`fft_64k`, `fft_1m`, `rfft_1m`, `fft2_512`, `fft2_512_8c`:** Replaced 24-call/18-alloc `f64-vec-*` Stockham butterflies with zero-alloc flat ping-pong 256-bit AVX2+FMA3 Stockham (`stockham-flat-fwd` + reused tile buffers + balanced `nr x nc` four-step splits + 256-bit packed twiddle multiply + 64x16 stride-1 transpose), single-pass symmetric FMA `rfft-unpack`, and in-place FMA Radix-4 Cooley-Tukey for `N <= 65536`. All five FFT workloads improve 1.13x to 1.85x over `Alien before`; `fft_1m` beats C by 1.54x and Rust by 1.56x, `rfft_1m` beats C (`39.32 ms`) and Rust (`40.54 ms`), and `fft_64k` and `fft2_512` beat Rust, Go, and Node.
+
+## Open Compiler Optimization Opportunities
+
+Disassembly inspection (`objdump -d` and `--emit-air-l`) confirmed zero-spill 256-bit AVX2+FMA3 loops on all hot library kernels, while isolating four general-purpose compiler opportunities needed to close the remaining gap to OpenBLAS/pocketfft (NumPy) and C/Rust:
+
+- **Register-resident vector accumulators across `k` loops and AVX-512 codegen:** `xa_air_opt_loop_slp.aln` currently requires contiguous memory stores per iteration (so GEMM reloads/stores C every 3 k-steps instead of holding a register-resident C tile across `k`), and the x86-64 backend caps at 256-bit `ymm` while OpenBLAS uses 512-bit AVX-512 `zmm` micro-kernels on Genoa.
+- **256-bit register-allocation headroom and spill tolerance:** Dual-width `lv-avx2` arms currently strip back to 128-bit whenever x86-64 RA would spill any 256-bit value (`xa_be_x64_api_b.aln`), restricting SLP micro-kernels to 6 scalar broadcasts (`2x3` rather than `4x4`) and capping multi-output fused loops at 11 GPRs.
+- **Multi-output SLP and disjoint-slice alias analysis:** `xa_air_opt_loop_slp.aln` currently forbids multiple store groups into the same `!f64-vec` and in-place same-vector read+write at distinct offsets, preventing SLP vectorization of `lu-panel-upd` and requiring 14 separate 1-output passes (each paying `rt_w1d_vec_writable` + `vzeroupper`) per flat Radix-4 Stockham butterfly.
+- **SIMD in-register transpose and hoistable writability checks:** Cache-blocked transposes currently execute scalar strided loads (no `vunpcklpd`/`vunpckhpd`/`vperm2f128` 4x4 transpose lowering), and short inner-loop calls repeat per-call `rt_w1d_vec_writable` + `vzeroupper` prologues/epilogues.
 
 ## Reproduction
 
+Use a built toolchain. `ALIEN_BEFORE_BIN` is optional; build it from the comparison revision to report both Alien arms
+in every round. `ALIEN_BENCH_CPU_BASE` defaults to `0`; choose eight consecutive physical cores on your host.
+`ALIEN_PYTHON_BIN` selects a NumPy-enabled interpreter if the one on `PATH` has no NumPy.
+
 ```bash
+scratch=$(mktemp -d)
+git archive 98184a454 lib bench/linalg_fft | tar -x -C "$scratch"
+build/alien -O2 --strict-types --lib-dir "$scratch/lib" \
+  --file "$scratch/bench/linalg_fft/alien_arm.aln" --bin "$scratch/alien-before"
 export ALIEN_BENCH_CPU_BASE=0
-PATH="$PWD/build:$PATH" ./bench/linalg_fft/run_bench.aln --rounds 7 --out-json bench/linalg_fft/results.json
+PATH="$PWD/build:$PATH" ALIEN_BEFORE_BIN="$scratch/alien-before" \
+  ./bench/linalg_fft/run_bench.aln --rounds 7 --out-json bench/linalg_fft/results.json
 ```
 
 The runner reverses arm order on odd rounds, sets BLAS/OpenMP thread counts for NumPy, records uptime, and
 checks every sample against the Alien checksum (`1e-5` relative tolerance) and residual (`1e-9` maximum).
 
-[The zero-capability edge test](edge_cases.aln) checks IEEE-bit equality for parallel FFT2 and nonuniform GEMM bands,
-QR at `1e-200` and `1e200` across a panel boundary, and Cholesky with a partial final panel:
+[The zero-capability edge test](edge_cases.aln) checks IEEE-bit equality for parallel FFT2 and both fast-path and
+L2-blocked nonuniform GEMM strips, QR at `1e-200` and `1e200` across a panel boundary, and Cholesky with a partial
+final panel:
 
 ```bash
 build/alien -O2 --strict-types --caps none --lib-dir lib \
