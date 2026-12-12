@@ -20,6 +20,7 @@
   (import audio_rt.obj_macho :as om)
   (import audio_rt.a64_regalloc :as ra)
   (import audio_rt.emit_a64_expr :as ex)
+  (import audio_rt.emit_a64_vec :as vec)
   (import audio_rt.emit_a64_rt :as rt)
   (import audio_rt.emit_a64_xf :as xf)
   (import audio_rt.a64_audit :as au)
@@ -152,10 +153,14 @@
       ((fx<= edep 4) 23)
       (t 20)))
 
+  ;; Safe GPR pool limit (`10` = `x9..x14, x7..x4` when no crossfade banks; `eval-iop`/`eval-op` never touch `x4..x7`).
+  (def- glim-of-prog ((p sc/Program)) -> i64
+    (if (null (sc/program-banks p)) 10 6))
+
   ;; Emit segment-hoisted `SLet`s FIRST, then promote eligible `KState` slots strictly within remaining free NEON
   ;; and GPR registers (with copy-propagation and post-promotion `stmts-peak-regs` spill-free verification!).
   (def- emit-seg-hoist ((b buf/A64Buf) (p sc/Program) (sts (list ir/Step)) (si i64) (rem-b i64)
-                        (post-vlim i64) (eval-base i64) (loc-base i64) (out-base i64)
+                        (post-vlim i64) (post-glim i64) (eval-base i64) (loc-base i64) (out-base i64)
                         (out-map (map i64 i64)) (dmap (map str i64)) (lp ex/LocPool)
                         (plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (list str))))))))
       -> (pair buf/A64Buf (pair ex/LocPool (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (list str))))))))
@@ -170,9 +175,13 @@
                   (rem1 (fx- rem-b (fx- cap (cdr spr))))
                   (body0 (ex/fold-mul2-body (car sp) (cdr sp)))
                   (ctx (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map nil dmap))
-                  (hr (ex/emit-hoist-stmts-for b ctx lp (car sp) body0))
+                  (bpk (car (ra/stmts-peak-regs body0)))
+                  (resv (if (fx> bpk 6) bpk 6))
+                  (hcap0 (fx- post-vlim resv))
+                  (hcap (cond ((fx< hcap0 0) 0) ((fx> hcap0 (ra/lp-vlim lp)) (ra/lp-vlim lp)) (t hcap0)))
+                  (hr (ex/emit-hoist-stmts-cap b ctx lp (car sp) body0 hcap))
                   (b1 (car hr))
-                  (lp1 (ex/lp-with-vlim (car (cdr hr)) post-vlim))
+                  (lp1 (ex/lp-with-lims (car (cdr hr)) post-vlim post-glim))
                   (henv1 (cdr (cdr hr)))
                   (free-v (ra/lp-free-vregs lp1))
                   (free-g (ra/lp-free-gregs lp1))
@@ -198,9 +207,9 @@
                         (cons b1 (cons lp1 henv1))
                         (ex/emit-stmts b1 ctx lp1 henv1 kpre)))
                   (b2 (car kr)) (lp2 (car (cdr kr))) (henv2 (cdr (cdr kr))))
-             (emit-seg-hoist b2 p (cdr sts) (fx+ si 1) rem1 post-vlim eval-base loc-base out-base out-map dmap lp2
+             (emit-seg-hoist b2 p (cdr sts) (fx+ si 1) rem1 post-vlim post-glim eval-base loc-base out-base out-map dmap lp2
                              (cons (cons si (cons body1 (cons henv2 (cons flushes fv)))) plans))))
-          (_ (emit-seg-hoist b p (cdr sts) (fx+ si 1) rem-b post-vlim eval-base loc-base out-base out-map dmap lp plans))))))
+          (_ (emit-seg-hoist b p (cdr sts) (fx+ si 1) rem-b post-vlim post-glim eval-base loc-base out-base out-map dmap lp plans))))))
 
   ;; Lookup `(body . (hoist-env . (flush-stmts . fin-vars)))` for step `si`.
   (def- find-plan ((plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (list str))))))) (si i64))
@@ -567,11 +576,13 @@
                                     (enc/CC-CC) l-sk))
                  (rns (find-blk-rns (sc/program-block-bufs p) si))
                  (ctx (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map rns dmap))
-                 (rb (ex/emit-step-body b3 ctx lp (map) (ir/step-body st)))
+                 (sedep (ex/stmts-eval-depth (ir/step-body st) 0))
+                 (lp-st (ex/lp-with-lims lp (vlim-of-edep p sedep) (glim-of-prog p)))
+                 (rb (ex/emit-step-body b3 ctx lp-st (map) (ir/step-body st)))
                  (b4 (buf/b-str-mem (car rb) 0 (enc/REG-ZR) 19 coff 16)))
             (emit-phase2-per (buf/buf-def-lbl b4 l-sk) p (cdr sts) (fx+ si 1)
                              (if is-blk (fx+ bi 1) bi) (if is-blk ci (fx+ ci 1)) nb
-                             eval-base loc-base out-base out-map dmap (cdr rb)))))))
+                             eval-base loc-base out-base out-map dmap (ex/lp-reset-to lp (cdr rb))))))))
 
   ;; ---- Due-event application at `seg_start` (`w23 = seg_start`, `w26 = staged`, `w27 = ev_idx`) ----
 
@@ -771,7 +782,7 @@
            (out-base 224)
            (eval-base (fx+ out-base (align16 (fx* n-outs 4))))
            (max-dep (max-prog-eval-depth p sts 2048 1))
-           (eval-bytes (fx* max-dep 16))
+           (eval-bytes (fx* (fx+ max-dep 2) 16))
            (loc-base (fx+ eval-base eval-bytes))
            (ctx-io (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map nil dmap))
            (lp0 (ex/lp-new))
@@ -1485,13 +1496,17 @@
       (vlim-of-edep p (max-body-eval-depth p sts ubudget 0))
       (vlim-of-edep p (max-prog-eval-depth p sts ubudget 0))))
 
+  ;; Safe expanded GPR pool size (`6..10`) for post-hoist promotion and frame loop.
+  (def- a64-seg-glim ((p sc/Program)) -> i64 (glim-of-prog p))
+
   ;; Emit general (non-interchanged) segment body with LICM, KState promo, out-reg/direct-out/io-ptr hoisting, and constant pinning.
   (def- emit-a64-gen-seg ((b buf/A64Buf) (p sc/Program) (sts (list ir/Step)) (nb i64) (ubudget i64)
                           (eval-base i64) (loc-base i64) (out-base i64)
                           (out-map (map i64 i64)) (xf-map (map i64 i64)) (dmap (map str i64))
                           (ctx-io ex/StepCtx) (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
     (let* ((post-vlim (a64-seg-vlim p sts ubudget))
-           (hr (emit-seg-hoist b p sts 0 ubudget post-vlim eval-base loc-base out-base out-map dmap lp nil))
+           (post-glim (a64-seg-glim p))
+           (hr (emit-seg-hoist b p sts 0 ubudget post-vlim post-glim eval-base loc-base out-base out-map dmap lp nil))
            (b28a (car hr)) (lp-ha (car (cdr hr))) (plans (cdr (cdr hr)))
            (all-b (all-plan-bodies plans nil))
            (pks (max-plan-peaks plans 0 0))
@@ -1593,9 +1608,10 @@
            (nb (count-blocks sts 0))
            (b26 (emit-seg-min-per b25 p sts 0 0 nb))
            (b27 (xf/emit-seg-min-xf b26 p (sc/program-banks p)))
-           ;; 3+4. Either exact 0-ULP interchanged (`sfi` or `cascade`) segment OR general hoisted + frame-loop segment
+           ;; 3+4. Exact 0-ULP interchanged (`sfi` or `cascade`), bulk NEON readout, OR general hoisted + frame-loop segment
            (sfi-hit (a64-try-sfi p))
            (cas-hit (if (null sfi-hit) (a64-try-cascade p) nil))
+           (ro-hit (if (and (null sfi-hit) (null cas-hit)) (vec/try-bulk-readout p) nil))
            (rseg
              (cond
                ((not (null sfi-hit))
@@ -1613,6 +1629,10 @@
                                                   ctx-io (ex/lp-reset-to (cdr rev) (cdr rfast)))))
                     (cons (buf/buf-def-lbl (car rslow) l-sdone) (cdr rslow)))
                   (emit-a64-cas-seg b27 p cas-hit eval-base loc-base out-base out-map dmap (cdr rev))))
+               ((not (null ro-hit))
+                (let* ((bro (vec/emit-a64-bulk-readout b27 p ro-hit))
+                       (bper (vec/emit-a64-bulk-periodic bro p sts (sc/program-step-wires p) 0 0 0 nb)))
+                  (cons bper (cdr rev))))
                (t (emit-a64-gen-seg b27 p sts nb 2048 eval-base loc-base out-base out-map xf-map dmap ctx-io (cdr rev)))))
            (b38 (car rseg))
            ;; 5. Phase 2: crossfade retirement FIRST (matching Lean `AdspModel.lean.in`), then periodic steps!
