@@ -320,8 +320,11 @@ static void rt_cublaslt_on_stream_free(RtState *st, CUstream stream) {
             return;
         }
         if (lt->n_retired == lt->cap_retired) {
+            if (lt->cap_retired < 0 || lt->cap_retired > INT_MAX / 2) return;
             int cap = lt->cap_retired ? lt->cap_retired * 2 : 8;
-            RtLtStreamBufs *grown = (RtLtStreamBufs *)realloc(lt->retired, (size_t)cap * sizeof(*grown));
+            size_t rbytes = 0;
+            if (__builtin_mul_overflow((size_t)cap, sizeof(RtLtStreamBufs), &rbytes)) return;
+            RtLtStreamBufs *grown = (RtLtStreamBufs *)realloc(lt->retired, rbytes);
             if (!grown) return; /* Leak rather than free VRAM a live graph may still use. */
             lt->retired = grown;
             lt->cap_retired = cap;
@@ -572,7 +575,10 @@ static bool rt_lt_prepare_transpose(RtState *st, RtLtStreamBufs *bufs, size_t ne
         return false;
     }
     size_t capacity = bufs->scratch ? bufs->scratch->bytes : 256;
-    while (capacity < needed) capacity *= 2;
+    while (capacity < needed) {
+        if (capacity > SIZE_MAX / 2u) { capacity = needed; break; }
+        capacity *= 2u;
+    }
     CUresult result = st->cu.cuMemAlloc_v2(&scratch->ptr, capacity);
     if (result != CUDA_SUCCESS) {
         snprintf(errbuf, errsz, "cuBLASLt transpose allocation failed: CUDA status=%d", result);
