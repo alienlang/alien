@@ -185,8 +185,123 @@ static void extent_cases(RtState *st) {
     rt_free_slot_idx(st, rt_handle_slot(hidx));
 }
 
+/* Native hardening regressions for rt_cuda_flux.h, rt_cuda_video_dit.h, rt_cuda_llama3_tp4.h,
+ * rt_cuda_kernels.h, rt_cuda_sampling.h, and rt_dist_oneshot.h. */
+static void native_hardening_cases(void) {
+    uint8_t rgb12[12] = {255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0};
+    size_t out_len = 0;
+
+    /* 1. rt_flx_png_encode: NULL, zero dims, 32-bit 3*w+1 wrap, and IDAT > 2^31-1 rejected; valid 2x2 succeeds. */
+    CHECK(rt_flx_png_encode(NULL, 2u, 2u, &out_len) == NULL);
+    CHECK(rt_flx_png_encode(rgb12, 2u, 2u, NULL) == NULL);
+    CHECK(rt_flx_png_encode(rgb12, 0u, 2u, &out_len) == NULL);
+    CHECK(rt_flx_png_encode(rgb12, 2u, 0u, &out_len) == NULL);
+    CHECK(rt_flx_png_encode(rgb12, 0x55555556u, 1u, &out_len) == NULL);
+    CHECK(rt_flx_png_encode(rgb12, 0x55555555u, 1u, &out_len) == NULL);
+    CHECK(rt_flx_png_encode(rgb12, 32768u, 32768u, &out_len) == NULL);
+    uint8_t *png = rt_flx_png_encode(rgb12, 2u, 2u, &out_len);
+    CHECK(png != NULL && out_len > 33u && png[0] == 0x89u && png[1] == 'P' && png[2] == 'N' && png[3] == 'G');
+    free(png);
+
+    /* 2. rt_vd_gif_encode: NULL, zero dims (no 1B OOB read on idx[0]), >65535 dims, and overflow rejected. */
+    CHECK(rt_vd_gif_encode(NULL, 1u, 2u, 2u, 10u, &out_len) == NULL);
+    CHECK(rt_vd_gif_encode(rgb12, 1u, 2u, 2u, 10u, NULL) == NULL);
+    CHECK(rt_vd_gif_encode(rgb12, 0u, 2u, 2u, 10u, &out_len) == NULL);
+    CHECK(rt_vd_gif_encode(rgb12, 1u, 0u, 2u, 10u, &out_len) == NULL);
+    CHECK(rt_vd_gif_encode(rgb12, 1u, 2u, 0u, 10u, &out_len) == NULL);
+    CHECK(rt_vd_gif_encode(rgb12, 1u, 65536u, 1u, 10u, &out_len) == NULL);
+    CHECK(rt_vd_gif_encode(rgb12, 1u, 1u, 65536u, 10u, &out_len) == NULL);
+    uint8_t *gif = rt_vd_gif_encode(rgb12, 1u, 2u, 2u, 10u, &out_len);
+    CHECK(gif != NULL && out_len > 20u && memcmp(gif, "GIF89a", 6) == 0 && gif[out_len - 1u] == 0x3Bu);
+    free(gif);
+
+    /* 3. rt_llama3_conf_value & rt_sha256_file / rt_verify_cached_so: FIFO non-blocking reject, vsz=0, overlong key/comment. */
+    char dir_tmpl[] = "/tmp/m14_harden_XXXXXX";
+    char *tdir = mkdtemp(dir_tmpl);
+    CHECK(tdir != NULL);
+    if (tdir) {
+        char fpath[256], cpath[256];
+        snprintf(fpath, sizeof(fpath), "%s/pipe.fifo", tdir);
+        snprintf(cpath, sizeof(cpath), "%s/nccl.conf", tdir);
+        CHECK(mkfifo(fpath, 0600) == 0);
+
+        char val[32] = {0};
+        CHECK(!rt_llama3_conf_value(fpath, "NCCL_SHM_DISABLE", val, sizeof(val)));
+        CHECK(!rt_llama3_conf_value(tdir, "NCCL_SHM_DISABLE", val, sizeof(val)));
+        CHECK(!rt_llama3_conf_value(NULL, "NCCL_SHM_DISABLE", val, sizeof(val)));
+
+        char hex[65] = {0};
+        CHECK(!rt_sha256_file(fpath, hex));
+        CHECK(!rt_sha256_file(tdir, hex));
+        CHECK(!rt_verify_cached_so(fpath, fpath));
+
+        FILE *cf = fopen(cpath, "w");
+        CHECK(cf != NULL);
+        if (cf) {
+            /* Long comment (> 1024 B) containing KEY=999 must not spoof a real line; real line follows. */
+            fputc('#', cf);
+            for (int i = 0; i < 1040; ++i) fputc('x', cf);
+            fprintf(cf, "NCCL_SHM_DISABLE=999\nNCCL_SHM_DISABLE=1\r\n");
+            fclose(cf);
+        }
+        CHECK(!rt_llama3_conf_value(cpath, "NCCL_SHM_DISABLE", val, 0u));
+        CHECK(!rt_llama3_conf_value(cpath, "NCCL_SHM_DISABLE", NULL, sizeof(val)));
+        char huge_key[1040];
+        memset(huge_key, 'A', sizeof(huge_key) - 1u);
+        huge_key[sizeof(huge_key) - 1u] = '\0';
+        CHECK(!rt_llama3_conf_value(cpath, huge_key, val, sizeof(val)));
+        CHECK(rt_llama3_conf_value(cpath, "NCCL_SHM_DISABLE", val, sizeof(val)) && strcmp(val, "1") == 0);
+
+        unlink(fpath);
+        unlink(cpath);
+        rmdir(tdir);
+    }
+
+    /* 4. rt_smp_grave_reserve: rejects signed int overflow cleanly without UB. */
+    {
+        RtCudaSamplingCtx cx;
+        memset(&cx, 0, sizeof(cx));
+        cx.n_grave = INT_MAX;
+        cx.cap_grave = INT_MAX;
+        CHECK(!rt_smp_grave_reserve(&cx, 1));
+        cx.n_grave = INT_MAX - 1;
+        cx.cap_grave = INT_MAX - 1;
+        CHECK(!rt_smp_grave_reserve(&cx, 2));
+        cx.n_grave = 0;
+        cx.cap_grave = 0;
+        CHECK(rt_smp_grave_reserve(&cx, 2) && cx.cap_grave >= 2 && cx.grave != NULL && cx.grave_uses != NULL);
+        free(cx.grave);
+        free(cx.grave_uses);
+    }
+
+    /* 5. rt_os_open (host SHM): rejects embedded '/' traversal and non-0600 SHM mode. */
+    {
+        RtOsChan oc;
+        RtOsRec recs[2];
+        memset(&oc, 0, sizeof(oc));
+        memset(recs, 0, sizeof(recs));
+        oc.W = 2;
+        oc.shm_bytes = 4096u;
+        snprintf(recs[0].shm_name, sizeof(recs[0].shm_name), "/bad/traversal");
+        CHECK(!rt_os_open(&oc, RT_OS_T_HOST, recs, 1));
+        char sname[64];
+        snprintf(sname, sizeof(sname), "/alien-r667-mode-%d", (int)getpid());
+        shm_unlink(sname);
+        int sfd = shm_open(sname, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (sfd >= 0) {
+            bool prep = ftruncate(sfd, 4096) == 0 && fchmod(sfd, 0644) == 0;
+            close(sfd);
+            if (prep) {
+                snprintf(recs[0].shm_name, sizeof(recs[0].shm_name), "%s", sname);
+                CHECK(!rt_os_open(&oc, RT_OS_T_HOST, recs, 1));
+            }
+            shm_unlink(sname);
+        }
+    }
+}
+
 /* Runs every case group (or only the one named in argv[1]: scale-zero, reference, fp16-inf, nonfinite, rne,
- * extent) with FP traps armed; prints the pass marker and exits 0 on success. */
+ * extent, native) with FP traps armed; prints the pass marker and exits 0 on success. */
 int main(int argc, char **argv) {
     const char *only = argc > 1 ? argv[1] : "";
     RtState *st = calloc(1, sizeof(*st));
@@ -202,6 +317,7 @@ int main(int argc, char **argv) {
     if (!*only || strcmp(only, "rne") == 0) rne_cases();
     if (!*only || strcmp(only, "extent") == 0) extent_cases(st);
     fedisableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);
+    if (!*only || strcmp(only, "native") == 0) native_hardening_cases();
     CHECK(st->active_handles == 0);
     rt_qd_scratch_free(st);
     rt_pool_destroy(&st->pool);
