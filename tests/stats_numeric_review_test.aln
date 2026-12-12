@@ -126,6 +126,45 @@
                       (f64= (f64-vec-ref (tml/kmeans-centers m) 0) 3.0)))
       ((res/Err _) nil))))
 
+;; Checks large-k Poisson and large-n Binomial PMFs where naive lgamma subtraction suffers catastrophic cancellation.
+(def review-poisson-binomial-large () -> bool
+  (let ((q-dyadic 1.7763568394002505e-15))
+    (and (relative (s/poisson-pmf 10000000000 1.0e10) 3.989422803981078e-6 1e-13)
+         (relative (s/poisson-pmf 1000000000000000 1.0e15) 1.2615662610100792e-8 1e-13)
+         (relative (s/poisson-pmf 1000000000000000 1.00000001e15) 1.2000389488301474e-8 1e-13)
+         (relative (s/binomial-pmf 500000000000000 1000000000000000 0.5) 2.523132522020154e-8 1e-13)
+         (relative (s/binomial-pmf 2 1000000000000000 2.0e-15) 0.27067056647322535 1e-13)
+         (relative (s/binomial-pmf 999999999999998 1000000000000000 (f64- 1.0 q-dyadic)) 0.2670351650322572 1e-13)
+         (relative (s/binomial-pmf 1000000000 3000000000 (f64/ 1.0 3.0)) 1.545096807942542e-5 1e-13))))
+
+;; Computes 2^k as f64 for small non-negative integer k.
+(def- km-pow2 ((k i64) (acc f64)) -> f64
+  (if (fx<= k 0) acc (km-pow2 (fx- k 1) (f64* acc 2.0))))
+
+;; Fills Klee-Minty row i entries A[i, j] = 2^(i - j + 1) for j < i and 1.0 at j = i.
+(def- km-row ((a !f64-vec) (d i64) (i i64) (j i64)) -> !f64-vec
+  (cond
+    ((fx> j i) a)
+    ((fx= j i) (f64-vec-set a (fx+ (fx* i d) j) 1.0))
+    (t (km-row (f64-vec-set a (fx+ (fx* i d) j) (km-pow2 (fx+ (fx- i j) 1) 1.0)) d i (fx+ j 1)))))
+
+;; Builds d-dimensional Klee-Minty A, b[i] = 5^(i+1), c[j] = 2^(d-1-j) for deep simplex O(1)-stack testing.
+(def- km-build ((a !f64-vec) (b !f64-vec) (c !f64-vec) (d i64) (i i64) (p5 f64)) -> (tuple f64-vec f64-vec f64-vec)
+  (if (fx>= i d)
+    (vec a b c)
+    (km-build (km-row a d i 0) (f64-vec-set b i p5) (f64-vec-set c i (km-pow2 (fx- (fx- d 1) i) 1.0))
+              d (fx+ i 1) (f64* p5 5.0))))
+
+;; Verifies O(1) Wasm32 --wasm-no-tail-call stack on a 10-var Klee-Minty LP (> 1,000 simplex pivots) and 1,001-lane median.
+(def review-lp-select-deep-stack () -> bool
+  (let* ((d 10)
+         (km (km-build (n/fresh-f64 (fx* d d)) (n/fresh-f64 d) (n/fresh-f64 d) d 0 5.0))
+         (lp-ok (match (o/lp-simplex (at km 0) (at km 1) (at km 2) 1e-8 5000)
+                  ((res/Err _) nil)
+                  ((res/Ok sol) (relative (res/Ok (o/lpsolution-value sol)) 9765625.0 1e-11))))
+         (med-ok (within (s/median (alternating (n/fresh-f64 500) 0 42.0)) 42.0 1e-12)))
+    (and lp-ok med-ok)))
+
 ;; Runs each independently reproducible numerical regression within the package matrix.
 (def main () -> str
   (cond ((not (review-student-tail)) (error "Student-t small tail cancellation"))
@@ -138,4 +177,6 @@
     ((not (review-radius-underflow)) (error "KD radius underflow"))
     ((not (review-kmeans-budget)) (error "k-means iteration budget"))
     ((not (review-kmeans-early)) (error "k-means stable-label early exit"))
+    ((not (review-poisson-binomial-large)) (error "Poisson/Binomial large-scale cancellation"))
+    ((not (review-lp-select-deep-stack)) (error "LP/select O(1) Wasm32 stack regression"))
     (t "ALL_TESTS_PASSED")))
