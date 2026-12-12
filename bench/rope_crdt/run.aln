@@ -11,6 +11,7 @@
 ;;; Usage: ./bench/rope_crdt/run.aln [--reps N] [--cpu K] [--only rope|rga]
 
 (import sh :as sh)
+(import sjson :as json)
 (import str :as s)
 
 ;; One timed sample: wall ms, kernel ms (printed by the arm), CPU ms (user+sys), peak RSS KiB, exit code and SHA-256.
@@ -122,19 +123,42 @@
 (def- first-line ((path str)) -> str !fs-ro
   (if (sh/file-p path) (car (s/split-lines (read-file path))) "?"))
 
-;; Runs one workload over the arms and prints its table; true when every SHA-256 matches the Alien arm's.
-(def- workload ((arms (list Arm)) (wl str) (title str) (reps i64) (cpu i64)) -> bool (!io !fs-ro !exec)
-  (let* ((_h (print (cat "=== " title " (reps=" (str reps) ", cpu=" (str cpu) ", loadavg=" (first-line "/proc/loadavg") ") ===")))
+;; Converts all arms of one workload into JSON arm maps with raw samples and medians.
+(def- json-rows ((arms (list Arm)) (res (map str (list Sample))) (alien-ms f64) (ref str) (acc (list any))) -> (list any)
+  (if (null arms) (reverse acc)
+    (let* ((a (car arms))
+           (xs (get-or res (arm-label a) nil))
+           (k (median (field xs 0 nil)))
+           (w (median (field xs 1 nil)))
+           (c (median (field xs 2 nil)))
+           (r (f64/ (median (field xs 3 nil)) 1024.0))
+           (sha (if (null xs) "" (sample-sha (car xs))))
+           (ok (and (fx= (len sha) 64) (equal sha ref) (all-same-sha xs ref))))
+      (json-rows (cdr arms) res alien-ms ref
+                 (cons (map "arm" (arm-label a)
+                            "kernel_ms_samples" (apply vec (reverse (field xs 0 nil)))
+                            "wall_ms_samples" (apply vec (reverse (field xs 1 nil)))
+                            "kernel_ms" k "wall_ms" w "cpu_ms" c "peak_rss_mib" r
+                            "vs_alien" (if (f64> alien-ms 0.0) (cat (fmt2 (f64/ k alien-ms)) "x") "-")
+                            "sha256" sha "sha256_check" (if ok "EXACT" "MISMATCH")) acc)))))
+
+;; Runs one workload over the arms, prints its table, and returns (ok . json-workload-map).
+(def- workload ((arms (list Arm)) (wl str) (title str) (reps i64) (cpu i64)) -> (pair bool (map str any)) (!io !fs-ro !exec)
+  (let* ((lb (first-line "/proc/loadavg"))
+         (_h (print (cat "=== " title " (reps=" (str reps) ", cpu=" (str cpu) ", loadavg=" lb ") ===")))
          (res (run-rounds arms wl cpu 0 reps (make-map)))
          (axs (get-or res "Alien -O2" nil))
          (ams (median (field axs 0 nil)))
          (ref (if (null axs) "" (sample-sha (car axs))))
          (_t1 (print "| Arm | Kernel ms | Wall ms | CPU ms | Peak RSS MiB | vs Alien (kernel) | SHA-256 |"))
          (_t2 (print "|---|---|---|---|---|---|---|"))
-         (ok (print-rows arms res ams ref t)))
-    (print (cat "loadavg after: " (first-line "/proc/loadavg")))
+         (ok (print-rows arms res ams ref t))
+         (la (first-line "/proc/loadavg")))
+    (print (cat "loadavg after: " la))
     (print "")
-    ok))
+    (cons ok (map "workload" wl "description" title "sha256" ref
+                  "load_before" lb "load_after" la
+                  "arms" (apply vec (json-rows arms res ams ref nil))))))
 
 ;; A compiler (absolute path) that links and runs a sanitizer probe in dir, or nil.
 (def- sanitizer-cc ((cands (list (? str))) (dir str)) -> (? str) (!fs !exec)
@@ -147,35 +171,75 @@
                           (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
          (if built (car cands) (sanitizer-cc (cdr cands) dir))))))
 
-;; Builds the C arm under ASan+UBSan and runs both workloads with leak detection; prints CLEAN, FAILED or [SKIP].
-(def- c-sanitizer ((td str)) -> bool (!io !fs !exec)
+;; Builds the C arm under ASan+UBSan and runs both workloads with leak detection; returns (ok . status-str).
+(def- c-sanitizer ((td str)) -> (pair bool str) (!io !fs !exec)
   (let ((cc (sanitizer-cc (list (sh/getenv "ALIEN_SANITIZER_CC") (sh/which "clang") (sh/which "cc") (sh/which "gcc")) td)))
     (if (null cc)
-      (progn (print "[SKIP] C arm under ASan+UBSan+LSan: no compiler links -fsanitize=address,undefined (set ALIEN_SANITIZER_CC)") t)
+      (progn (print "[SKIP] C arm under ASan+UBSan+LSan: no compiler links -fsanitize=address,undefined (set ALIEN_SANITIZER_CC)")
+             (cons t "SKIP (no sanitizer compiler)"))
       (let* ((bin (sh/path-join td "wl_c_san"))
              (b (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-fsanitize=address,undefined"
                                    "-fno-sanitize-recover=undefined" "-o" bin "bench/rope_crdt/workload.c") ""))
              (env (list (cons "ASAN_OPTIONS" "detect_leaks=1") (cons "UBSAN_OPTIONS" "halt_on_error=1")))
              (r1 (if (fx= (at b 0) 0) (sh/exec-env env (list bin "rope") "") (vec 1 "" (at b 2))))
              (r2 (if (fx= (at b 0) 0) (sh/exec-env env (list bin "rga") "") (vec 1 "" (at b 2))))
-             (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))))
-        (print (cat "C arm under ASan+UBSan+LSan (detect_leaks=1): " (if ok "CLEAN (rope + rga, exit 0)" (cat "FAILED: " (at r1 2) (at r2 2)))))
-        ok))))
+             (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)))
+             (st (if ok "CLEAN (rope + rga, exit 0)" (cat "FAILED: " (at r1 2) (at r2 2)))))
+        (print (cat "C arm under ASan+UBSan+LSan (detect_leaks=1): " st))
+        (cons ok st)))))
 
 ;; Value after flag name in args, or defv.
 (def- cli-opt ((args (list str)) (name str) (defv str)) -> str
   (cond ((or (null args) (null (cdr args))) defv) ((equal (car args) name) (car (cdr args))) (t (cli-opt (cdr args) name defv))))
+
+;; Strips any "+tag" local build suffix from a version string for portable JSON provenance.
+(def- clean-ver ((v str)) -> str
+  (let ((p (string-find v "+" 0)))
+    (if (fx< p 0) v
+      (let ((sp (bytes-find-byte v p 32)))
+        (if (fx< sp 0) (sub v 0 p) (cat (sub v 0 p) (sub v sp (len v))))))))
+
+;; Probes first line of tool version output, returning "unknown" on failure.
+(def- probe-ver ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (clean-ver (car (s/split-char (s/trim (at r 1)) 10))) "unknown")))
+
+;; Finds a /proc/cpuinfo field value.
+(def- proc-field ((lines (list str)) (key str)) -> str
+  (cond ((null lines) "unknown")
+        ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58))))
+        (t (proc-field (cdr lines) key))))
+
+;; Resolves C compiler from ALIEN_CC, ALIEN_GCC, or PATH.
+(def- find-gcc () -> (? str) (!fs-ro !exec)
+  (let ((c1 (sh/getenv "ALIEN_CC")) (c2 (sh/getenv "ALIEN_GCC")))
+    (cond
+      ((and (stringp c1) (fx> (len c1) 0) (sh/exec-p c1)) c1)
+      ((and (stringp c2) (fx> (len c2) 0) (sh/exec-p c2)) c2)
+      (t (sh/which "gcc")))))
 
 ;; Python interpreter: ALIEN_PYTHON_BIN, /usr/bin/python3, then python3 on PATH.
 (def- find-python () -> (? str) (!fs-ro !exec)
   (let ((e (sh/getenv "ALIEN_PYTHON_BIN")))
     (cond ((and (stringp e) (fx> (len e) 0) (sh/exec-p e)) e) ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3") (t (sh/which "python3")))))
 
+;; Collects portable tool versions across all active arms.
+(def- collect-versions () -> (map str str) (!fs-ro !exec)
+  (let* ((gcc (find-gcc)) (go (sh/which "go"))
+         (node (if (sh/exec-p "/usr/bin/node") "/usr/bin/node" (sh/which "node")))
+         (py (find-python))
+         (m0 (map "alien" "-O2 --strict-types"))
+         (m1 (if (null gcc) m0 (put m0 "c" (probe-ver (list gcc "--version")))))
+         (m2 (if (null go) m1 (put m1 "go" (probe-ver (list go "version")))))
+         (m3 (if (null node) m2 (put m2 "node" (probe-ver (list node "--version")))))
+         (m4 (if (null py) m3 (put m3 "python" (probe-ver (list py "--version"))))))
+    m4))
+
 ;; Builds every available arm in td ([SKIP] lines for missing toolchains).
 (def- build-arms ((alien str) (td str)) -> (list Arm) (!io !fs !exec)
   (let* ((aln (sh/path-join td "wl_aln")) (cb (sh/path-join td "wl_c")) (gb (sh/path-join td "wl_go"))
          (_a (sh/exec-cmd (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" "bench/rope_crdt/workload.aln" "--bin" aln) ""))
-         (gcc (sh/which "gcc"))
+         (gcc (find-gcc))
          (_c (if (null gcc) nil (sh/exec-cmd (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror" "-o" cb "bench/rope_crdt/workload.c") "")))
          (go (sh/which "go"))
          (_g (if (null go) nil (sh/exec-env (list (cons "GO111MODULE" "off")) (list go "build" "-o" gb "bench/rope_crdt/workload.go") "")))
@@ -188,28 +252,47 @@
          (a4 (if (null py) (progn (print "[SKIP] Python arm: python3 not found") a3) (append a3 (list (make-arm "Python" (list py "bench/rope_crdt/workload.py")))))))
     a4))
 
-;; Builds the arms, checks the C sanitizer build, runs the selected workloads and prints the tables.
-(def- run-all ((alien str) (reps i64) (cpu i64) (only str)) -> i64 (!io !fs !exec)
+;; Builds the arms, checks the C sanitizer build, runs the selected workloads, prints tables, and writes JSON.
+(def- run-all ((alien str) (reps i64) (cpu i64) (only str) (out-json str)) -> i64 (!io !fs !exec !try)
   (let ((td (sh/mktemp-dir "rope_crdt_bench")))
     (if (null td)
       (progn (print "Error: failed to create temp dir") 1)
       (let* ((arms (build-arms alien td))
-             (_u (print (cat "uptime: " (s/trim (at (sh/exec-cmd (list "/usr/bin/uptime") "") 1)))))
-             (san (c-sanitizer td))
-             (ok1 (if (equal only "rga") t (workload arms "rope" "Workload 1: 100,000 random edits on a ~1 MiB UTF-8 document (persistent rope)" reps cpu)))
-             (ok2 (if (equal only "rope") t (workload arms "rga" "Workload 2: 50,000 collaborative edits, 3 RGA replicas, out-of-order delivery" reps cpu)))
+             (up (s/trim (at (sh/exec-cmd (list "/usr/bin/uptime") "") 1)))
+             (_u (print (cat "uptime: " up)))
+             (sanp (c-sanitizer td))
+             (r1 (if (equal only "rga") (cons t (make-map))
+                   (workload arms "rope" "Workload 1: 100,000 random edits on a ~1 MiB UTF-8 document (persistent rope)" reps cpu)))
+             (r2 (if (equal only "rope") (cons t (make-map))
+                   (workload arms "rga" "Workload 2: 50,000 collaborative edits, 3 RGA replicas, out-of-order delivery" reps cpu)))
+             (wls (append (if (equal only "rga") nil (list (cdr r1))) (if (equal only "rope") nil (list (cdr r2)))))
+             (ok (and (car r1) (car r2) (car sanp)))
              (_rm (sh/rm-rf td)))
-        (if (and ok1 ok2 san) 0 (progn (print "ERROR: SHA-256 parity mismatch or sanitizer failure") 1))))))
+        (cond
+          ((and ok (fx> (len out-json) 0))
+           (let ((doc (map "schema" 1 "suite" "rope_crdt"
+                           "timing_method" "in-process kernel ms + GNU time wall/CPU/RSS (rotated interleaved rounds)"
+                           "cpu" (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name")
+                           "cpu_pin" (str cpu) "reps" reps "uptime" up
+                           "c_sanitizer" (cdr sanp) "tool_versions" (collect-versions)
+                           "workloads" (apply vec wls))))
+             (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
+               (progn (print (cat "ERROR: failed to write " out-json)) 1)
+               (progn (print (cat "[OK] wrote " out-json)) 0))))
+          (ok 0)
+          (t
+           (progn (print "ERROR: SHA-256 parity mismatch or sanitizer failure") 1)))))))
 
 ;; CLI entry point.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
          (reps (int (cli-opt args "--reps" "3")))
          (cpu (int (cli-opt args "--cpu" "7")))
          (only (cli-opt args "--only" "all"))
+         (out-json (cli-opt args "--out-json" (sh/getenv-or "ALIEN_OUT_JSON" "")))
          (alien (if (sh/file-p "build/alien") "build/alien" (sh/which "alien")))
          (pin (if (sh/file-p "/usr/bin/taskset") cpu -1)))
     (cond
       ((null alien) (progn (print "[SKIP] rope_crdt bench: alien binary not found") 0))
       ((not (sh/file-p "/usr/bin/time")) (progn (print "[SKIP] rope_crdt bench: /usr/bin/time not found") 0))
-      (t (run-all alien reps pin only)))))
+      (t (run-all alien reps pin only out-json)))))

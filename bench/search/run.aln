@@ -12,6 +12,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import sjson :as json)
 
 ;; Extracts value of key=... from a RESULT line, or "" if absent.
 (def- field-of ((line str) (key str)) -> str
@@ -46,6 +47,40 @@
 (def- find-python () -> (? str) (!fs-ro !exec)
   (let ((p (env-opt "ALIEN_PYTHON_BIN")))
     (if (not (null p)) p (sh/which "python3"))))
+
+;; Resolves C compiler from ALIEN_CC, ALIEN_GCC, or PATH.
+(def- find-gcc () -> (? str) (!fs-ro !exec)
+  (let ((c1 (env-opt "ALIEN_CC")) (c2 (env-opt "ALIEN_GCC")))
+    (cond
+      ((and (not (null c1)) (sh/exec-p c1)) c1)
+      ((and (not (null c2)) (sh/exec-p c2)) c2)
+      (t (sh/which "gcc")))))
+
+;; Strips any "+tag" local build suffix from a version string for portable JSON provenance.
+(def- clean-ver ((v str)) -> str
+  (let ((p (string-find v "+" 0)))
+    (if (fx< p 0) v
+      (let ((sp (bytes-find-byte v p 32)))
+        (if (fx< sp 0) (sub v 0 p) (cat (sub v 0 p) (sub v sp (len v))))))))
+
+;; Probes first line of tool version output, returning "unknown" on failure.
+(def- probe-ver ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (clean-ver (car (s/split-char (s/trim (at r 1)) 10))) "unknown")))
+
+;; Finds the first /proc line starting with key and returns the text after ':'.
+(def- proc-field ((lines (list str)) (key str)) -> str
+  (cond ((null lines) "unknown")
+        ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58))))
+        (t (proc-field (cdr lines) key))))
+
+;; Extracts --out-json <path> from args, returning (out-json . remaining-positional-args).
+(def- split-out-json ((args (list str)) (out str) (pos (list str))) -> (pair str (list str))
+  (cond
+    ((null args) (cons out (reverse pos)))
+    ((and (equal (car args) "--out-json") (pairp (cdr args)))
+     (split-out-json (cddr args) (cadr args) pos))
+    (t (split-out-json (cdr args) out (cons (car args) pos)))))
 
 ;; Parses an f64 field or returns -1.0 if empty.
 (def- parse-f ((x str)) -> f64
@@ -271,10 +306,95 @@
                 (fx= (at (sh/exec-cmd (list (cat dir "/hnsw_alien") "--call" "main" "--" "gen" dir) "") 0) 0))))
     (and ok1 ok2)))
 
+;; Converts BM25 arm results into JSON-ready maps with raw samples and medians.
+(def- bm25-json-rows ((arms (list Arm)) (res-map (map str (list str))) (acc (list any))) -> (list any)
+  (if (null arms) (reverse acc)
+    (let* ((nm (arm-name (car arms)))
+           (rs (map-get-or res-map nm nil))
+           (chk (if (null rs) "" (field-of (car rs) "checksum")))
+           (hits (if (null rs) 0 (int (field-of (car rs) "hits")))))
+      (bm25-json-rows (cdr arms) res-map
+                      (cons (map "arm" nm "runs" (len rs)
+                                 "build_ms_samples" (apply vec (reverse (collect-field rs "build_ms" nil)))
+                                 "query_ms_samples" (apply vec (reverse (collect-field rs "query_ms" nil)))
+                                 "qps_samples" (apply vec (reverse (collect-field rs "qps" nil)))
+                                 "build_ms_median" (median-field rs "build_ms")
+                                 "query_ms_median" (median-field rs "query_ms")
+                                 "qps_median" (median-field rs "qps")
+                                 "hits" hits "checksum" chk) acc)))))
+
+;; Converts HNSW arm results into JSON-ready maps with raw samples and medians.
+(def- hnsw-json-rows ((arms (list Arm)) (res-map (map str (list str))) (acc (list any))) -> (list any)
+  (if (null arms) (reverse acc)
+    (let* ((nm (arm-name (car arms)))
+           (rs (map-get-or res-map nm nil))
+           (chk (if (null rs) "" (field-of (car rs) "checksum"))))
+      (hnsw-json-rows (cdr arms) res-map
+                      (cons (map "arm" nm "runs" (len rs)
+                                 "build_ms_samples" (apply vec (reverse (collect-field rs "build_ms" nil)))
+                                 "query_ms_samples" (apply vec (reverse (collect-field rs "query_ms" nil)))
+                                 "qps_samples" (apply vec (reverse (collect-field rs "qps" nil)))
+                                 "build_ms_median" (median-field rs "build_ms")
+                                 "query_ms_median" (median-field rs "query_ms")
+                                 "qps_median" (median-field rs "qps")
+                                 "recall10" (median-field rs "recall10")
+                                 "checksum" chk) acc)))))
+
+;; Runs C HNSW baseline under ASan+UBSan+LSan when a sanitizer-capable compiler is available.
+(def- probe-c-san ((repo str) (dir str) (gcc (? str))) -> str (!fs !exec)
+  (let* ((c1 (env-opt "ALIEN_SANITIZER_CC"))
+         (cc (cond ((and (not (null c1)) (sh/exec-p c1)) c1)
+                   ((not (null (sh/which "clang"))) (sh/which "clang"))
+                   (t gcc))))
+    (if (null cc)
+      "skip: no sanitizer compiler"
+      (let* ((bin (cat dir "/hnsw_c_san"))
+             (b (sh/exec-cmd (list cc "-std=gnu11" "-O1" "-g" "-fsanitize=address,undefined"
+                                   "-fno-sanitize-recover=undefined"
+                                   (cat repo "/bench/search/hnsw_c.c") "-lm" "-o" bin) "")))
+        (if (not (fx= (at b 0) 0))
+          "skip: compiler lacks sanitizer runtime"
+          (let* ((env (list (cons "ASAN_OPTIONS" "detect_leaks=1") (cons "UBSAN_OPTIONS" "halt_on_error=1")))
+                 (r (sh/exec-env env (list bin dir) "")))
+            (if (fx= (at r 0) 0) "CLEAN (hnsw_c, exit 0)" "FAILED")))))))
+
+;; Collects portable tool versions for the search benchmark arms.
+(def- collect-versions ((gcc (? str)) (rustc (? str)) (go-bin (? str)) (py (? str))) -> (map str str) !exec
+  (let* ((m0 (map "alien" "-O2 --strict-types"))
+         (m1 (if (null gcc) m0 (put m0 "c" (probe-ver (list gcc "--version")))))
+         (m2 (if (null rustc) m1 (put m1 "rust" (probe-ver (list rustc "--version")))))
+         (m3 (if (null go-bin) m2 (put m2 "go" (probe-ver (list go-bin "version")))))
+         (m4 (if (null py) m3
+               (put (put m3 "python" (probe-ver (list py "--version")))
+                    "numpy" (probe-ver (list py "-c" "import numpy; print(numpy.__version__)"))))))
+    m4))
+
+;; Writes the search suite JSON report atomically when out-json is non-empty.
+(def- write-json ((out-json str) (rounds i64) (c1 str) (c8 str) (lb str) (la str) (san str)
+                  (tv (map str str)) (barms (list Arm)) (bres (map str (list str)))
+                  (harms (list Arm)) (hres (map str (list str)))) -> bool (!io !fs-ro !fs !try)
+  (if (fx= (len out-json) 0)
+    t
+    (let* ((wls (vec (map "workload" "bm25" "docs" 50000 "queries" 1000 "top_k" 10
+                          "arms" (apply vec (bm25-json-rows barms bres nil)))
+                     (map "workload" "hnsw" "vectors" 20000 "dim" 128 "M" 16 "ef_c" 128 "ef_s" 64
+                          "queries" 1000 "top_k" 10
+                          "arms" (apply vec (hnsw-json-rows harms hres nil)))))
+           (doc (map "schema" 1 "suite" "search"
+                     "timing_method" "interleaved pinned rounds via taskset"
+                     "cpu" (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name")
+                     "cpu_pin_1c" c1 "cpu_pin_8c" c8 "rounds" rounds
+                     "load_before" lb "load_after" la
+                     "c_sanitizer" san "tool_versions" tv
+                     "workloads" wls)))
+      (if (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil)
+        (progn (print (cat "[OK] wrote " out-json)) t)
+        (progn (print-err (cat "Error: failed to write " out-json)) nil)))))
+
 ;; Runs the complete verified cross-language benchmark suite and prints Markdown tables.
-(def- run-suite ((repo str) (dir str) (rounds i64) (c1 str) (c8 str)) -> i64 (!io !fs !exec)
+(def- run-suite ((repo str) (dir str) (rounds i64) (c1 str) (c8 str) (out-json str)) -> i64 (!io !fs !exec !try)
   (let* ((alien (cat repo "/build/alien"))
-         (gcc (sh/which "gcc"))
+         (gcc (find-gcc))
          (rustc (sh/which "rustc"))
          (go-bin (sh/which "go"))
          (py (find-python))
@@ -284,8 +404,9 @@
          (harms (build-hnsw-arms repo dir alien gcc rustc go-bin py c1 c8)))
     (if (not (ensure-datasets dir))
       (progn (print-err "Error: failed to generate benchmark datasets") 1)
-      (progn
-        (print (cat "load before: " (host-load) "  rounds=" (str rounds) "  pin1=" c1 "  pin8=" c8))
+      (let* ((san (probe-c-san repo dir gcc))
+             (lb (host-load)))
+        (print (cat "load before: " lb "  rounds=" (str rounds) "  pin1=" c1 "  pin8=" c8 "  c_san=" san))
         (print "")
         (print "=== Pre-Timing Verification ===")
         (let ((v1 (verify-bm25 barms taskset ""))
@@ -295,7 +416,8 @@
             (let* ((bres (run-interleaved barms taskset 0 rounds (map)))
                    (hres (run-interleaved harms taskset 0 rounds (map)))
                    (ab-q (median-field (map-get-or bres "Alien -O2 (bm25)" nil) "query_ms"))
-                   (ah-q (median-field (map-get-or hres "Alien -O2 (1-core)" nil) "query_ms")))
+                   (ah-q (median-field (map-get-or hres "Alien -O2 (1-core)" nil) "query_ms"))
+                   (la (host-load)))
               (print "")
               (print "=== BM25 (50,000 docs, 1,000 multi-term queries, top-10, median of interleaved rounds) ===")
               (print "| Arm | Build ms | Query 1k ms | QPS | vs Alien query |")
@@ -307,12 +429,14 @@
               (print "|---|---:|---:|---:|---:|---:|")
               (print-hnsw-rows harms hres ah-q)
               (print "")
-              (print (cat "load after: " (host-load)))
-              0)))))))
+              (print (cat "load after: " la))
+              (if (write-json out-json rounds c1 c8 lb la san (collect-versions gcc rustc go-bin py) barms bres harms hres) 0 1))))))))
 
-;; CLI entry point parsing optional [data-dir [rounds [core1 [cores8]]]].
-(def xa-cli-main () (!io !fs !exec)
-  (let* ((args (cdr (sys-argv)))
+;; CLI entry point parsing optional [--out-json FILE] [data-dir [rounds [core1 [cores8]]]].
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((sp (split-out-json (cdr (sys-argv)) (sh/getenv-or "ALIEN_OUT_JSON" "") nil))
+         (out-json (car sp))
+         (args (cdr sp))
          (dir (if (fx> (len args) 0) (nth 0 args) "/tmp/alien_search_bench"))
          (rounds (if (fx> (len args) 1) (int (nth 1 args)) 7))
          (c1 (if (fx> (len args) 2) (nth 2 args) "8"))
@@ -320,4 +444,4 @@
          (repo (sh/cwd)))
     (if (null repo)
       (progn (print-err "Error: unable to determine cwd") 1)
-      (run-suite repo dir rounds c1 c8))))
+      (run-suite repo dir rounds c1 c8 out-json))))

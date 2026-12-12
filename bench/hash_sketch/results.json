@@ -1,192 +1,539 @@
 {
-  "schema": 1,
-  "suite": "hash_sketch",
-  "timing_method": "in-process monotonic ns (1 warmup + 7 rotated interleaved rounds)",
+  "c_sanitizer": "skip: compiler lacks sanitizer runtime",
   "cpu": "AMD EPYC-Genoa Processor",
   "cpu_pin": "80",
+  "load_after": "11.84 15.10 15.71 10/27463 379864",
+  "load_before": "13.00 16.18 16.07 9/27403 366498",
   "reps": 7,
-  "baselines": {
+  "schema": 1,
+  "suite": "hash_sketch",
+  "timing_method": "in-process monotonic ns (1 warmup + rotated interleaved rounds)",
+  "tool_versions": {
     "alien": "-O2",
-    "c": "gcc 15.2.1 -O3 + xxHash v0.8.3 + OpenSSL",
-    "rust": "rustc 1.100.1 --release",
-    "go": "go 1.27.3",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
     "node": "v24.19.0",
-    "python": "python3"
+    "python": "Python 3.14.10",
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)"
   },
-  "skips": [
-    "[SKIP] Node/xxh32,xxh64: pinned package not found",
-    "[SKIP] Python/xxh32,xxh64: pinned package not found"
-  ],
   "workloads": [
     {
-      "workload": "xxh32",
+      "arms": [
+        {
+          "alloc_bytes": 10625840,
+          "arm": "alien",
+          "median_ms": 1.826289,
+          "median_ns": 1826289,
+          "samples_ns": [
+            1826289,
+            1830597,
+            1827391,
+            1822854,
+            1815574,
+            1844538,
+            1805618
+          ]
+        },
+        {
+          "arm": "C",
+          "median_ms": 1.826009,
+          "median_ns": 1826009,
+          "samples_ns": [
+            1823076,
+            1859740,
+            1826009,
+            1835283,
+            1867883,
+            1822644,
+            1802183
+          ]
+        },
+        {
+          "arm": "Rust",
+          "median_ms": 1.831008,
+          "median_ns": 1831008,
+          "samples_ns": [
+            1855453,
+            1817316,
+            1904808,
+            1819059,
+            1831008,
+            1829254,
+            1905780
+          ]
+        },
+        {
+          "arm": "Go",
+          "median_ms": 1.831989,
+          "median_ns": 1831989,
+          "samples_ns": [
+            2113432,
+            1803134,
+            1830087,
+            2018409,
+            1831989,
+            1870846,
+            1823174
+          ]
+        },
+        {
+          "arm": "Python",
+          "median_ms": 1.844899,
+          "median_ns": 1844899,
+          "samples_ns": [
+            1832720,
+            1844899,
+            1849766,
+            1862003,
+            1845178,
+            1839209,
+            1839069
+          ]
+        }
+      ],
       "sha256": "5635aa999dced5571cb9afac586f70ba9f2fdc09ce8fbe1b0a24ff2e7b568d0f",
-      "arms": [
-        {
-          "arm": "alien",
-          "median_ms": 1.850449,
-          "alloc_bytes": 10625856
-        },
-        {
-          "arm": "c",
-          "median_ms": 1.826261
-        },
-        {
-          "arm": "rust",
-          "median_ms": 1.834514
-        },
-        {
-          "arm": "go",
-          "median_ms": 1.891049
-        }
-      ]
+      "workload": "xxh32"
     },
     {
-      "workload": "xxh64",
+      "arms": [
+        {
+          "alloc_bytes": 10625880,
+          "arm": "alien",
+          "median_ms": 0.916249,
+          "median_ns": 916249,
+          "samples_ns": [
+            916249,
+            919565,
+            923552,
+            913685,
+            918653,
+            912564,
+            914788
+          ]
+        },
+        {
+          "arm": "C",
+          "median_ms": 1.25497,
+          "median_ns": 1254970,
+          "samples_ns": [
+            1257283,
+            1248370,
+            1245245,
+            1245535,
+            1259758,
+            1282872,
+            1254970
+          ]
+        },
+        {
+          "arm": "Rust",
+          "median_ms": 0.914036,
+          "median_ns": 914036,
+          "samples_ns": [
+            913886,
+            913496,
+            916440,
+            914036,
+            918634,
+            913185,
+            972264
+          ]
+        },
+        {
+          "arm": "Go",
+          "median_ms": 1.317974,
+          "median_ns": 1317974,
+          "samples_ns": [
+            1307498,
+            1320869,
+            1317974,
+            1373468,
+            1305957,
+            1309602,
+            1520649
+          ]
+        },
+        {
+          "arm": "Python",
+          "median_ms": 1.261219,
+          "median_ns": 1261219,
+          "samples_ns": [
+            1272305,
+            1261219,
+            1260588,
+            1275921,
+            1260448,
+            1259085,
+            1290292
+          ]
+        }
+      ],
       "sha256": "2e383ed78b6a79ae9a8b7cb23cc6a6e0930088dc47c46032e973ba2a0abe1b21",
-      "arms": [
-        {
-          "arm": "alien",
-          "median_ms": 0.974878,
-          "alloc_bytes": 10625896
-        },
-        {
-          "arm": "c",
-          "median_ms": 1.347531
-        },
-        {
-          "arm": "rust",
-          "median_ms": 0.958684
-        },
-        {
-          "arm": "go",
-          "median_ms": 1.347561
-        }
-      ]
+      "workload": "xxh64"
     },
     {
-      "workload": "sha256",
+      "arms": [
+        {
+          "alloc_bytes": 10625872,
+          "arm": "alien",
+          "median_ms": 7.334173,
+          "median_ns": 7334173,
+          "samples_ns": [
+            7329106,
+            7343005,
+            7329736,
+            7326342,
+            7356687,
+            7334173,
+            7435004
+          ]
+        },
+        {
+          "arm": "C",
+          "median_ms": 8.261038,
+          "median_ns": 8261038,
+          "samples_ns": [
+            8273657,
+            8257193,
+            8389191,
+            8279806,
+            8251354,
+            8261038,
+            8247488
+          ]
+        },
+        {
+          "arm": "Rust",
+          "median_ms": 7.734005,
+          "median_ns": 7734005,
+          "samples_ns": [
+            7825593,
+            7716759,
+            7720926,
+            7773094,
+            7765752,
+            7734005,
+            7733374
+          ]
+        },
+        {
+          "arm": "Go",
+          "median_ms": 7.838162,
+          "median_ns": 7838162,
+          "samples_ns": [
+            7849798,
+            7838162,
+            7829838,
+            7819644,
+            7920506,
+            7866414,
+            7835387
+          ]
+        },
+        {
+          "arm": "Node",
+          "median_ms": 7.809809,
+          "median_ns": 7809809,
+          "samples_ns": [
+            7801546,
+            7775928,
+            7819533,
+            7837500,
+            7809609,
+            7809809,
+            7845322
+          ]
+        },
+        {
+          "arm": "Python",
+          "median_ms": 7.321654,
+          "median_ns": 7321654,
+          "samples_ns": [
+            7324779,
+            7320893,
+            7321654,
+            7316816,
+            7355034,
+            7311810,
+            7365390
+          ]
+        }
+      ],
       "sha256": "bfb1ccf5ce0ed39474c4f92c2f520c78eecf4a5372411862f3d42efa52632e21",
-      "arms": [
-        {
-          "arm": "alien",
-          "median_ms": 7.436487,
-          "alloc_bytes": 10625888
-        },
-        {
-          "arm": "c",
-          "median_ms": 8.375872
-        },
-        {
-          "arm": "rust",
-          "median_ms": 7.892604
-        },
-        {
-          "arm": "go",
-          "median_ms": 7.937621
-        },
-        {
-          "arm": "node",
-          "median_ms": 8.076431
-        },
-        {
-          "arm": "python",
-          "median_ms": 7.45241
-        }
-      ]
+      "workload": "sha256"
     },
     {
-      "workload": "bloom",
+      "arms": [
+        {
+          "alloc_bytes": 21320040,
+          "arm": "alien",
+          "median_ms": 103.592204,
+          "median_ns": 103592204,
+          "samples_ns": [
+            103329249,
+            103635039,
+            103250619,
+            102472908,
+            103737874,
+            103592204,
+            103934941
+          ]
+        },
+        {
+          "arm": "C",
+          "median_ms": 30.939125,
+          "median_ns": 30939125,
+          "samples_ns": [
+            30939125,
+            31154128,
+            30677430,
+            32505872,
+            30915317,
+            30738651,
+            31149952
+          ]
+        },
+        {
+          "arm": "Rust",
+          "median_ms": 33.258406,
+          "median_ns": 33258406,
+          "samples_ns": [
+            33385667,
+            33346478,
+            33258406,
+            33207890,
+            33236512,
+            33221691,
+            33310294
+          ]
+        },
+        {
+          "arm": "Go",
+          "median_ms": 76.296957,
+          "median_ns": 76296957,
+          "samples_ns": [
+            78143466,
+            75425895,
+            76296957,
+            75947831,
+            77130070,
+            74386580,
+            76731542
+          ]
+        },
+        {
+          "arm": "Node",
+          "median_ms": 991.713179,
+          "median_ns": 991713179,
+          "samples_ns": [
+            991667350,
+            993335911,
+            1025011244,
+            986453640,
+            990272950,
+            1004881776,
+            991713179
+          ]
+        },
+        {
+          "arm": "Python",
+          "median_ms": 4026.109145,
+          "median_ns": 4026109145,
+          "samples_ns": [
+            4026246172,
+            4026109145,
+            3988785978,
+            3978331148,
+            4039382909,
+            3994925503,
+            4026386773
+          ]
+        }
+      ],
       "sha256": "20a4ae9eb76148f6d38859435abaa30d5ae380cd9048b91af8ed7a1efb847464",
-      "arms": [
-        {
-          "arm": "alien",
-          "median_ms": 102.927588,
-          "alloc_bytes": 21320056
-        },
-        {
-          "arm": "c",
-          "median_ms": 30.311946
-        },
-        {
-          "arm": "rust",
-          "median_ms": 33.647374
-        },
-        {
-          "arm": "go",
-          "median_ms": 77.325666
-        },
-        {
-          "arm": "node",
-          "median_ms": 1007.500961
-        },
-        {
-          "arm": "python",
-          "median_ms": 4946.18834
-        }
-      ]
+      "workload": "bloom"
     },
     {
-      "workload": "cms",
+      "arms": [
+        {
+          "alloc_bytes": 179552,
+          "arm": "alien",
+          "median_ms": 44.854816,
+          "median_ns": 44854816,
+          "samples_ns": [
+            44854816,
+            44578299,
+            44719933,
+            45658848,
+            45410513,
+            44767704,
+            45411864
+          ]
+        },
+        {
+          "arm": "C",
+          "median_ms": 14.553883,
+          "median_ns": 14553883,
+          "samples_ns": [
+            14536598,
+            14669538,
+            14414123,
+            14646492,
+            14553883,
+            14739614,
+            14415424
+          ]
+        },
+        {
+          "arm": "Rust",
+          "median_ms": 16.468867,
+          "median_ns": 16468867,
+          "samples_ns": [
+            16382798,
+            16500526,
+            16468867,
+            16430350,
+            16516869,
+            16454466,
+            16519945
+          ]
+        },
+        {
+          "arm": "Go",
+          "median_ms": 34.230372,
+          "median_ns": 34230372,
+          "samples_ns": [
+            34340618,
+            34204584,
+            34223261,
+            34230372,
+            34849004,
+            34196191,
+            34253987
+          ]
+        },
+        {
+          "arm": "Node",
+          "median_ms": 895.073553,
+          "median_ns": 895073553,
+          "samples_ns": [
+            913301521,
+            895073553,
+            892209028,
+            896296896,
+            894471485,
+            895812946,
+            892694358
+          ]
+        },
+        {
+          "arm": "Python",
+          "median_ms": 4762.794021,
+          "median_ns": 4762794021,
+          "samples_ns": [
+            4707424222,
+            4766206942,
+            4747214984,
+            4785883611,
+            4779125581,
+            4762794021,
+            4726231505
+          ]
+        }
+      ],
       "sha256": "cedaba0f4e2eeedb975c9d3fde4d9d79202ebab8aa473496180177cdf3d1fd01",
-      "arms": [
-        {
-          "arm": "alien",
-          "median_ms": 45.129126,
-          "alloc_bytes": 179568
-        },
-        {
-          "arm": "c",
-          "median_ms": 15.192524
-        },
-        {
-          "arm": "rust",
-          "median_ms": 16.675579
-        },
-        {
-          "arm": "go",
-          "median_ms": 34.705488
-        },
-        {
-          "arm": "node",
-          "median_ms": 897.500453
-        },
-        {
-          "arm": "python",
-          "median_ms": 5021.436933
-        }
-      ]
+      "workload": "cms"
     },
     {
-      "workload": "hll",
-      "sha256": "bfc1f39cf2eec164226a2df0358756e9f8798dea00248c258bcffed559b8e8dc",
       "arms": [
         {
+          "alloc_bytes": 1108520,
           "arm": "alien",
-          "median_ms": 6.704955,
-          "alloc_bytes": 1108536
+          "median_ms": 6.893022,
+          "median_ns": 6893022,
+          "samples_ns": [
+            6921055,
+            6893022,
+            6890560,
+            6911180,
+            6905752,
+            6878661,
+            6880223
+          ]
         },
         {
-          "arm": "c",
-          "median_ms": 4.049613
+          "arm": "C",
+          "median_ms": 3.52451,
+          "median_ns": 3524510,
+          "samples_ns": [
+            3613182,
+            3501024,
+            3473953,
+            3524510,
+            3481454,
+            3536657,
+            3623078
+          ]
         },
         {
-          "arm": "rust",
-          "median_ms": 3.631613
+          "arm": "Rust",
+          "median_ms": 3.612922,
+          "median_ns": 3612922,
+          "samples_ns": [
+            3553874,
+            3612922,
+            3564740,
+            3669307,
+            3621045,
+            3672282,
+            3587133
+          ]
         },
         {
-          "arm": "go",
-          "median_ms": 6.182487
+          "arm": "Go",
+          "median_ms": 6.196224,
+          "median_ns": 6196224,
+          "samples_ns": [
+            6153809,
+            6158778,
+            6205717,
+            6196224,
+            6335153,
+            6196033,
+            6240301
+          ]
         },
         {
-          "arm": "node",
-          "median_ms": 429.619494
+          "arm": "Node",
+          "median_ms": 427.441196,
+          "median_ns": 427441196,
+          "samples_ns": [
+            422514145,
+            427773446,
+            425047310,
+            426514539,
+            427590191,
+            427441196,
+            428227661
+          ]
         },
         {
-          "arm": "python",
-          "median_ms": 882.650556
+          "arm": "Python",
+          "median_ms": 830.85636,
+          "median_ns": 830856360,
+          "samples_ns": [
+            830856360,
+            828226260,
+            871487965,
+            832538996,
+            835424321,
+            827156588,
+            829291724
+          ]
         }
-      ]
+      ],
+      "sha256": "bfc1f39cf2eec164226a2df0358756e9f8798dea00248c258bcffed559b8e8dc",
+      "workload": "hll"
     }
   ]
 }

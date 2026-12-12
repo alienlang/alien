@@ -41,13 +41,25 @@ library speedups:
 ```sh
 export PATH="$PWD/build:$PATH"
 export HASH_SKETCH_XXHASH_DIR=/path/to/pinned-header-directory
-before=$(alien-run -O2 --lib-dir /path/to/baseline/lib --build-only bench/hash_sketch/driver.aln)
-./bench/hash_sketch/run.aln --cpu 2 --against "$before"
+./bench/hash_sketch/run.aln --cpu 80 --reps 7 --out-json bench/hash_sketch/results.json
 ```
 
-Choose an allowed, idle CPU on your host. Omit `--cpu` to use the first allowed
-CPU, or `--against` to omit the comparison revision. Missing optional
-interpreters or XXH packages are printed as skips, not as results.
+Optional overrides: `ALIEN_CC` / `ALIEN_GCC`, `ALIEN_SANITIZER_CC`, `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`, `--against <driver>`. Choose an allowed, idle CPU on your host. Omit `--cpu` to use the first allowed CPU. Missing optional interpreters or XXH packages are printed as skips, not as results.
+
+## Latest Verified Results (`bench/hash_sketch/results.json`, pinned 1-core)
+
+- **Hashing (10 MiB, exact SHA-256 parity vs C oracle):**
+  - `xxh32`: Alien **1.826 ms** (tied #1 with C 1.826 ms; faster than Rust 1.831 ms, Go 1.832 ms, Python 1.845 ms)
+  - `xxh64`: Alien **0.916 ms** (1.37x faster than C 1.255 ms and 1.44x faster than Go 1.318 ms; tied with Rust 0.914 ms)
+  - `sha256`: Alien **7.334 ms** (faster than Rust 7.734 ms, Node 7.810 ms, Go 7.838 ms, C OpenSSL 8.261 ms; Python 7.322 ms)
+- **Streaming sketches (1M inserts + merge + query/cardinality, exact full-state SHA-256 parity):**
+  - `hll`: Alien **6.893 ms** (vs C 3.525 ms, Rust 3.613 ms, Go 6.196 ms, Node 427.44 ms, Python 830.86 ms)
+  - `cms`: Alien **44.855 ms** (vs C 14.554 ms, Rust 16.469 ms, Go 34.230 ms, Node 895.07 ms, Python 4762.79 ms)
+  - `bloom`: Alien **103.592 ms** (vs C 30.939 ms, Rust 33.258 ms, Go 76.297 ms, Node 991.71 ms, Python 4026.11 ms)
+
+## Open Compiler Optimization Opportunities (Active WIP)
+
+- **Sketch trailing gaps (`bloom`, `cms`, `hll` vs C/Rust/Go)**: Alien's public sketch API validates the untrusted header/bounds on every individual query call across 1M queries, runs HLL sparse-to-dense startup conversion, and stores Bloom words in 8-byte `i64-vec` lanes (doubling working set above the 1 MiB L2 cache on Genoa). Inter-procedural header-check hoisting and narrow packed bitset/u32-counter vector support are Active WIP.
 
 ## Independent checksum corpus
 

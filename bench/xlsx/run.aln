@@ -9,6 +9,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import sjson :as json)
 
 ;; Extract value of key=... from a RESULT line, or "".
 (def- field-of ((line str) (key str)) -> str
@@ -117,6 +118,47 @@
         (and (check-all-sha lbl rs exp-sha)
              (verify-group-sha (cdr arms) (cdr res-lists) exp-sha))))))
 
+;; Strips any "+tag" local build suffix from a version string for portable JSON provenance.
+(def- clean-ver ((v str)) -> str
+  (let ((p (string-find v "+" 0)))
+    (if (fx< p 0) v
+      (let ((sp (bytes-find-byte v p 32)))
+        (if (fx< sp 0) (sub v 0 p) (cat (sub v 0 p) (sub v sp (len v))))))))
+
+;; Finds the first /proc line starting with key and returns the text after ':'.
+(def- proc-field ((lines (list str)) (key str)) -> str
+  (cond ((null lines) "unknown")
+        ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58))))
+        (t (proc-field (cdr lines) key))))
+
+;; Probes one line of tool version output, returning "unknown" on failure.
+(def- probe-ver ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (clean-ver (car (s/split-char (s/trim (at r 1)) 10))) "unknown")))
+
+;; Converts a group's arms and RESULT lists into JSON arm maps.
+(def- group-arms-json ((arms (list (pair str (list str)))) (res-lists (list (list str))) (base-ms f64) (acc (list any))) -> (list any)
+  (if (null arms) (reverse acc)
+    (let* ((lbl (car (car arms))) (rs (car res-lists))
+           (wall (med-field rs "ms")) (rss (med-field rs "rss_kb")) (sz (med-field rs "bytes"))
+           (sha (if (null rs) "" (field-of (car rs) "sha256"))))
+      (group-arms-json (cdr arms) (cdr res-lists) base-ms
+                       (cons (map "arm" lbl
+                                  "samples_ms" (apply vec (reverse (map-field rs "ms" nil)))
+                                  "median_wall_ms" wall
+                                  "speedup_vs_baseline" (fmt-speedup base-ms wall)
+                                  "peak_rss_mib" (if (f64< rss 0.0) -1.0 (f64/ rss 1024.0))
+                                  "file_size_mib" (if (f64< sz 0.0) -1.0 (f64/ sz 1048576.0))
+                                  "sha256" sha) acc)))))
+
+;; Extracts --out-json <path> from args, returning (out-json . remaining-positional-args).
+(def- split-out-json ((args (list str)) (out str) (pos (list str))) -> (pair str (list str))
+  (cond
+    ((null args) (cons out (reverse pos)))
+    ((and (equal (car args) "--out-json") (pairp (cdr args)))
+     (split-out-json (cddr args) (cadr args) pos))
+    (t (split-out-json (cdr args) out (cons (car args) pos)))))
+
 ;; Resolve python3 binary (prefer ALIEN_PYTHON_BIN, then /usr/bin/python3, then python3 on PATH).
 (def- resolve-python () -> (? str) (!fs-ro !exec)
   (let ((env-py (sh/getenv "ALIEN_PYTHON_BIN")))
@@ -126,7 +168,7 @@
       (t (sh/which "python3")))))
 
 ;; Run the complete head-to-head Write, Read, and Formula-Eval benchmark suite.
-(def- run-bench ((repo str) (dir str) (rounds-n i64) (nrows-s str) (cores str) (py str)) -> i64 (!io !fs !exec)
+(def- run-bench ((repo str) (dir str) (rounds-n i64) (nrows-s str) (cores str) (py str) (out-json str)) -> i64 (!io !fs !exec !try)
   (let* ((_mk (sh/exec-cmd (list "mkdir" "-p" dir) ""))
          (alien-bin (sh/path-join repo "build/alien"))
          (worker-src (sh/path-join repo "bench/xlsx/worker.aln"))
@@ -140,8 +182,9 @@
              (f-aln6 (sh/path-join dir "alien_l6.xlsx"))
              (f-py (sh/path-join dir "py_default.xlsx"))
              (f-pywo (sh/path-join dir "py_writeonly.xlsx"))
-             (_up0 (print (cat "uptime before: " (read-uptime))))
-             (_cfg (print (cat "config: rows=" nrows-s " cols=12 (+header+summary) rounds=" (str rounds-n) " cores=" cores " python=" py)))
+             (up0 (read-uptime))
+             (_up0 (print (cat "uptime before: " up0)))
+             (_cfg (print (cat "config: rows=" nrows-s " cols=12 (+header+summary) rounds=" (str rounds-n) " cores=" cores)))
              ;; Warmup + reference digests
              (ref-eval-line (run-pinned cores (list py py-script "eval-ref" f-aln1 nrows-s)))
              (exp-eval-sha (field-of ref-eval-line "sha256"))
@@ -179,20 +222,47 @@
              (e-arms (list (cons "Alien -O2 DAG formula eval (100,006 formulas)" (list worker-bin "--call" "main" "--" "eval" f-aln1 nrows-s))))
              (e-res (run-interleaved cores rounds-n e-arms (empty-accs 1 nil)))
              (e-ok (verify-group-sha e-arms e-res exp-eval-sha))
+             (e-base (med-field (car e-res) "ms"))
              (_e-hdr (progn
                        (print "")
                        (print "### Formula DAG Evaluation (100,006 formulas: 50k x 2 row formulas + 6 x 50k-row aggregates)")
                        (print "| Implementation | Median Wall (ms) | Relative | Peak RSS (MiB) | Input (MiB) | Eval SHA-256 |")
                        (print "|---|---:|---:|---:|---:|---|")))
-             (_e-tbl (print-rows e-arms e-res (med-field (car e-res) "ms")))
-             (_up1 (print (cat "\nuptime after: " (read-uptime)))))
+             (_e-tbl (print-rows e-arms e-res e-base))
+             (up1 (read-uptime))
+             (_up1 (print (cat "\nuptime after: " up1))))
         (if (and w-ok r-ok e-ok)
-          (progn (print (cat "XLSX_BENCH_OK read_sha256=" exp-read-sha " eval_sha256=" exp-eval-sha)) 0)
+          (progn
+            (if (fx> (len out-json) 0)
+              (let* ((tv (map "alien" "-O2 --strict-types"
+                              "python" (probe-ver (list py "--version"))
+                              "openpyxl" (probe-ver (list py "-c" "import openpyxl; print(openpyxl.__version__)"))))
+                     (wls (vec (map "workload" "write" "description" "50,000 rows x 12 cols = 600,018 cells"
+                                    "arms" (apply vec (group-arms-json w-arms w-res w-py-base nil)))
+                               (map "workload" "read" "description" "50,000 rows x 12 cols = 600,018 cells"
+                                    "arms" (apply vec (group-arms-json r-arms r-res r-py-base nil)))
+                               (map "workload" "formula_eval" "description" "100,006 formulas (50k x 2 row formulas + 6 x 50k-row aggregates)"
+                                    "arms" (apply vec (group-arms-json e-arms e-res e-base nil)))))
+                     (doc (map "schema" 1 "suite" "xlsx"
+                               "timing_method" "interleaved rounds pinned via taskset"
+                               "cpu" (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name")
+                               "cpu_pin" cores "rounds" rounds-n "rows" (int nrows-s)
+                               "uptime_before" up0 "uptime_after" up1
+                               "read_sha256" exp-read-sha "eval_sha256" exp-eval-sha
+                               "tool_versions" tv "workloads" wls)))
+                (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
+                  (error (cat "failed to write " out-json))
+                  (print (cat "[OK] wrote " out-json))))
+              nil)
+            (print (cat "XLSX_BENCH_OK read_sha256=" exp-read-sha " eval_sha256=" exp-eval-sha))
+            0)
           1)))))
 
 ;; Entry point: parse args, check openpyxl availability, and run the interleaved benchmark.
-(def xa-cli-main () (!io !fs !exec)
-  (let* ((args (cdr (sys-argv)))
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((sp (split-out-json (cdr (sys-argv)) (sh/getenv-or "ALIEN_OUT_JSON" "") nil))
+         (out-json (car sp))
+         (args (cdr sp))
          (dir (if (pairp args) (car args) "/tmp/alien_xlsx_bench"))
          (rounds-n (if (fx> (len args) 1) (int (nth 1 args)) 7))
          (nrows-s (if (fx> (len args) 2) (nth 2 args) "50000"))
@@ -204,4 +274,4 @@
        (progn (print "[SKIP] xlsx bench: python3 or repo not found") 0))
       ((not (fx= (at (sh/exec-cmd (list py "-c" "import openpyxl") "") 0) 0))
        (progn (print "[SKIP] xlsx bench: openpyxl not importable") 0))
-      (t (run-bench repo dir rounds-n nrows-s cores py)))))
+      (t (run-bench repo dir rounds-n nrows-s cores py out-json)))))

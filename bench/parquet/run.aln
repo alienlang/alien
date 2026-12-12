@@ -2,6 +2,7 @@
 ;;; Pinned, interleaved benchmark for the pure parquet reader and independent Parquet decoders.
 (import bench :as bench)
 (import sh :as sh)
+(import sjson :as json)
 (import str :as s)
 
 ;; A timed worker, its CPU count, and whether it uses Alien's --call convention.
@@ -22,17 +23,17 @@
                  "--file" (cat src "/driver.aln") "--bin" out))
   out)
 
-;; Runs either the sequential reader or the row-group/column parallel reader.
-(def- alien-arms ((which str) (exe str)) -> (list Arm)
+;; Runs either the sequential reader or the row-group/column parallel reader with par-cores workers.
+(def- alien-arms ((which str) (exe str) (par-cores i64)) -> (list Arm)
   (list (make-arm (cat which "-1c") (list exe) 1 t)
-        (make-arm (cat which "-16c") (list exe) 16 t)))
+        (make-arm (cat which "-" (str par-cores) "c") (list exe) par-cores t)))
 
 ;; PyArrow is optional if the generated fixtures and golden checksums are already available.
-(def- python-arms ((py str) (src str)) -> (list Arm) (!exec !io !fs-ro)
+(def- python-arms ((py str) (src str) (par-cores i64)) -> (list Arm) (!exec !io !fs-ro)
   (if (and (sh/exec-p py)
            (= (at (sh/exec-cmd (list py "-c" "import numpy, pyarrow, pyarrow.dataset") "") 0) 0))
     (let ((argv (list py (cat src "/baseline.py") "read")))
-      (list (make-arm "pyarrow-1c" argv 1 nil) (make-arm "pyarrow-16c" argv 16 nil)))
+      (list (make-arm "pyarrow-1c" argv 1 nil) (make-arm (cat "pyarrow-" (str par-cores) "c") argv par-cores nil)))
     (progn (print "[SKIP] PyArrow: compatible Python, NumPy and PyArrow not available") nil)))
 
 ;; The Go implementation is single-threaded and uses an independent typed row representation.
@@ -41,10 +42,10 @@
         ((sh/exec-p exe) (list (make-arm "parquet-go-1c" (list exe) 1 nil)))
         (t (error "supplied parquet-go worker is not executable"))))
 
-;; A 16-CPU mask changes both scheduler affinity and the worker's reader settings.
+;; A multi-CPU mask changes both scheduler affinity and the worker's reader settings.
 (def- sample ((a Arm) (file str) (col str) (gold str) (cpu i64) (prefix (list str))) -> i64 !exec
   (let* ((n (arm-cores a))
-         (mask (if (= n 1) (str cpu) (cat (str cpu) "-" (str (+ cpu 15)))))
+         (mask (if (= n 1) (str cpu) (cat (str cpu) "-" (str (+ cpu (- n 1))))))
          (args (if (arm-alien a)
                    (list "--call" "main" "--args" (format-sexp (list file col n)))
                    (list file col (str n))))
@@ -68,49 +69,116 @@
     (rounds (append (cdr arms) (list (car arms))) file col gold cpu pin (- left 1)
             (round arms file col gold cpu pin samples))))
 
-;; Reports median and spread in ns, plus the matched SHA so full-output verification is reproducible.
-(def- report ((ws Work) (arms (list Arm)) (samples (map str (list i64))) (gold str)) -> i64 !io
-  (if (null arms) 0
-    (let* ((label (arm-label (car arms))) (xs (get samples label)))
-      (print (string-join (list (work-fixture ws) (work-col ws) label (str (bench/median-i64 xs))
-                                (str (bench/min-i64 xs)) (str (bench/max-i64 xs)) gold) "\t"))
-      (report ws (cdr arms) samples gold))))
+;; Reports median and spread in ns, plus the matched SHA, returning JSON arm maps.
+(def- report ((ws Work) (arms (list Arm)) (samples (map str (list i64))) (gold str) (acc (list any))) -> (list any) !io
+  (if (null arms) (reverse acc)
+    (let* ((label (arm-label (car arms))) (xs (get samples label))
+           (med (bench/median-i64 xs)) (mn (bench/min-i64 xs)) (mx (bench/max-i64 xs)))
+      (print (string-join (list (work-fixture ws) (work-col ws) label (str med)
+                                (str mn) (str mx) gold) "\t"))
+      (report ws (cdr arms) samples gold
+              (cons (map "arm" label "samples_ns" (apply vec (reverse xs))
+                         "median_ns" med "median_ms" (f64/ (f64 med) 1000000.0)
+                         "min_ns" mn "max_ns" mx) acc)))))
 
 ;; Measures the dense projections independently, then all columns of each encoded fixture.
-(def- suite ((ws (list Work)) (arms (list Arm)) (fixtures str) (cpu i64) (pin (list str)) (reps i64))
-  -> i64 (!io !exec !fs-ro)
-  (if (null ws) 0
+(def- suite ((ws (list Work)) (arms (list Arm)) (fixtures str) (cpu i64) (pin (list str)) (reps i64) (acc (list any)))
+  -> (list any) (!io !exec !fs-ro)
+  (if (null ws) (reverse acc)
     (let* ((w (car ws)) (file (cat fixtures "/" (work-fixture w) ".parquet")) (col (work-col w))
            (gold (s/trim (read-file (cat fixtures "/" col ".sha256")))))
       (if (not (= (len gold) 64)) (error "invalid fixture SHA-256")
-        (progn (report w arms (rounds arms file col gold cpu pin reps (map)) gold)
-               (suite (cdr ws) arms fixtures cpu pin reps))))))
+        (let ((arm-rows (report w arms (rounds arms file col gold cpu pin reps (map)) gold nil)))
+          (suite (cdr ws) arms fixtures cpu pin reps
+                 (cons (map "fixture" (work-fixture w) "column" col "sha256" gold "arms" (apply vec arm-rows)) acc)))))))
+
+;; Strips any "+tag" local build suffix from a version string for portable JSON provenance.
+(def- clean-ver ((v str)) -> str
+  (let ((p (string-find v "+" 0)))
+    (if (fx< p 0) v
+      (let ((sp (bytes-find-byte v p 32)))
+        (if (fx< sp 0) (sub v 0 p) (cat (sub v 0 p) (sub v sp (len v))))))))
+
+;; Finds the first /proc line starting with key and returns the text after ':'.
+(def- proc-field ((lines (list str)) (key str)) -> str
+  (cond ((null lines) "unknown")
+        ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58))))
+        (t (proc-field (cdr lines) key))))
+
+;; Probes one line of tool version output, returning "" on failure.
+(def- probe-ver ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (clean-ver (car (s/split-char (s/trim (at r 1)) 10))) "")))
+
+;; Collects portable tool versions for the active Parquet arms.
+(def- tool-versions ((py str) (go-exe str)) -> (map str str) (!fs-ro !exec)
+  (let* ((m0 (map "alien" "-O2 --strict-types"))
+         (m1 (if (and (not (equal py "-")) (sh/exec-p py))
+               (let ((pv (probe-ver (list py "--version")))
+                     (av (probe-ver (list py "-c" "import pyarrow; print(pyarrow.__version__)"))))
+                 (put (put m0 "python" pv) "pyarrow" av))
+               m0))
+         (go-bin (sh/which "go"))
+         (m2 (if (and (not (equal go-exe "-")) (stringp go-bin))
+               (put m1 "go" (probe-ver (list go-bin "version")))
+               m1)))
+    m2))
+
+;; Extracts --out-json <path> from args, returning (out-json . remaining-positional-args).
+(def- split-out-json ((args (list str)) (out str) (pos (list str))) -> (pair str (list str))
+  (cond
+    ((null args) (cons out (reverse pos)))
+    ((and (equal (car args) "--out-json") (pairp (cdr args)))
+     (split-out-json (cddr args) (cadr args) pos))
+    (t (split-out-json (cdr args) out (cons (car args) pos)))))
 
 ;; Only caller-owned scratch receives binaries; fixtures are never written by the benchmark.
-(def- run ((src str) (fixtures str) (dir str) (cpu i64) (base str) (py str) (go str) (reps i64))
-  -> i64 (!io !exec !fs-ro)
+(def- run ((src str) (fixtures str) (dir str) (cpu i64) (par-cores i64) (base str) (py str) (go str) (reps i64) (out-json str))
+  -> i64 (!io !exec !fs-ro !fs !try)
   (let* ((root (sh/dirname (sh/dirname src))) (alien (cat root "/build/alien"))
          (limit (sh/which "timeout")) (pin (sh/which "taskset")))
     (cond ((not (sh/exec-p alien)) (print "[SKIP] bench/parquet: build/alien not found") 77)
           ((not (stringp limit)) (print "[SKIP] bench/parquet: timeout not found") 77)
           ((not (stringp pin)) (print "[SKIP] bench/parquet: taskset not found") 77)
           (t (let* ((before (if (equal base "-") nil
-                              (alien-arms "alien-before" (compile-worker alien src base (cat dir "/alien-before")))))
-                    (after (alien-arms "alien-after" (compile-worker alien src (cat root "/lib") (cat dir "/alien-after"))))
-                    (arms (append before after (python-arms py src) (go-arms go)))
+                              (alien-arms "alien-before" (compile-worker alien src base (cat dir "/alien-before")) par-cores)))
+                    (after (alien-arms "alien-after" (compile-worker alien src (cat root "/lib") (cat dir "/alien-after")) par-cores))
+                    (arms (append before after (python-arms py src par-cores) (go-arms go)))
                     (ws (list (make-work "plain" "i") (make-work "plain" "d") (make-work "plain" "j")
                               (make-work "plain" "s") (make-work "plain" "all")
                               (make-work "snappy" "i") (make-work "zstd" "i") (make-work "dict" "i")
-                              (make-work "snappy" "all") (make-work "zstd" "all") (make-work "dict" "all"))))
-               (print (cat "# cpu=" (str cpu) " cpu16=" (str cpu) "-" (str (+ cpu 15)) " reps=" (str reps)))
+                              (make-work "snappy" "all") (make-work "zstd" "all") (make-work "dict" "all")))
+                    (par-mask (cat (str cpu) "-" (str (+ cpu (- par-cores 1)))))
+                    (lb (s/trim (read-file "/proc/loadavg"))))
+               (print (cat "# cpu=" (str cpu) " par=" par-mask " reps=" (str reps) " load_before=" lb))
                (print "fixture\tcolumn\tarm\tmedian_ns\tmin_ns\tmax_ns\tsha256")
-               (suite ws arms fixtures cpu (list limit "-k" "2" "120" pin) reps))))))
+               (let* ((wrows (suite ws arms fixtures cpu (list limit "-k" "2" "120" pin) reps nil))
+                      (la (s/trim (read-file "/proc/loadavg"))))
+                 (print (cat "# load_after=" la))
+                 (if (fx> (len out-json) 0)
+                   (let ((doc (map "schema" 1 "suite" "parquet"
+                                   "timing_method" "in-process monotonic ns (1 warmup + rotated interleaved rounds)"
+                                   "cpu" (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name")
+                                   "cpu_pin_1c" (str cpu) "cpu_pin_par" par-mask "par_cores" par-cores "reps" reps
+                                   "rows" 2800000 "row_groups" 16
+                                   "load_before" lb "load_after" la
+                                   "tool_versions" (tool-versions py go)
+                                   "workloads" (apply vec wrows))))
+                     (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
+                       (error (cat "failed to write " out-json))
+                       (print (cat "[OK] wrote " out-json))))
+                   nil)
+                 0))))))
 
 ;; Usage: run.aln reuses the same absolute fixtures for all arms and requires an explicit pin.
-(def xa-cli-main () -> i64 (!io !exec !fs-ro)
-  (let* ((args (cdr (sys-argv))) (src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs !try)
+  (let* ((sp (split-out-json (cdr (sys-argv)) (sh/getenv-or "ALIEN_OUT_JSON" "") nil))
+         (out-json (car sp)) (args (cdr sp))
+         (src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
          (cpu (if (= (len args) 7) (s/parse-uint (nth 2 args)) nil))
-         (n (if (= (len args) 7) (s/parse-uint (nth 6 args)) nil)))
+         (n (if (= (len args) 7) (s/parse-uint (nth 6 args)) nil))
+         (pc-env (s/parse-pos-int (sh/getenv-or "ALIEN_PARQUET_CORES" "")))
+         (par-cores (if (and (numberp pc-env) (fx>= pc-env 1) (fx<= pc-env 64)) pc-env 16)))
     (if (and (numberp cpu) (numberp n) (>= n 3) (<= n 101) (sh/dir-p (car args)) (sh/dir-p (nth 1 args)))
-      (run src (sh/abs-path (car args)) (sh/abs-path (nth 1 args)) cpu (nth 3 args) (nth 4 args) (nth 5 args) n)
-      (progn (print "usage: run.aln FIXTURES SCRATCH FIRST_CPU BEFORE_LIB_OR_- PYTHON_OR_- GO_BIN_OR_- REPS_3_TO_101") 2))))
+      (run src (sh/abs-path (car args)) (sh/abs-path (nth 1 args)) cpu par-cores (nth 3 args) (nth 4 args) (nth 5 args) n out-json)
+      (progn (print "usage: run.aln [--out-json FILE] FIXTURES SCRATCH FIRST_CPU BEFORE_LIB_OR_- PYTHON_OR_- GO_BIN_OR_- REPS_3_TO_101") 2))))

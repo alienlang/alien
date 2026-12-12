@@ -1,120 +1,277 @@
 {
-  "schema": 1,
-  "suite": "rope_crdt",
-  "timing_method": "in-process kernel ms + GNU time wall/CPU/RSS (5 rotated interleaved rounds)",
+  "c_sanitizer": "CLEAN (rope + rga, exit 0)",
   "cpu": "AMD EPYC-Genoa Processor",
   "cpu_pin": "80",
   "reps": 5,
-  "c_sanitizer": "CLEAN (rope + rga, exit 0)",
-  "baselines": {
+  "schema": 1,
+  "suite": "rope_crdt",
+  "timing_method": "in-process kernel ms + GNU time wall/CPU/RSS (rotated interleaved rounds)",
+  "tool_versions": {
     "alien": "-O2 --strict-types",
-    "c": "gcc 15.2.1 -O3 -march=native",
-    "go": "go 1.27.3",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
     "node": "v24.19.0",
-    "python": "python 3.14"
+    "python": "Python 3.14.10"
   },
+  "uptime": "00:35:29 up 2 days, 13:28,  0 users,  load average: 14.30, 15.30, 16.85",
   "workloads": [
     {
-      "workload": "rope",
-      "description": "100,000 random edits on a ~1 MiB UTF-8 document (persistent rope)",
       "arms": [
         {
           "arm": "Alien -O2",
-          "kernel_ms": 85.9,
-          "wall_ms": 96.1,
           "cpu_ms": 80.0,
-          "peak_rss_mib": 50.6,
+          "kernel_ms": 84.511301,
+          "kernel_ms_samples": [
+            84.344179,
+            84.511301,
+            84.380373,
+            84.651533,
+            90.024826
+          ],
+          "peak_rss_mib": 50.578125,
+          "sha256": "d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985",
+          "sha256_check": "EXACT",
           "vs_alien": "1.00x",
-          "sha256_check": "EXACT (d35111ea7c75)"
+          "wall_ms": 95.493555,
+          "wall_ms_samples": [
+            95.493555,
+            96.004266,
+            95.070598,
+            95.190098,
+            101.255326
+          ]
         },
         {
           "arm": "C -O3 -march=native",
-          "kernel_ms": 133.4,
-          "wall_ms": 148.5,
-          "cpu_ms": 130.0,
-          "peak_rss_mib": 15.6,
-          "vs_alien": "1.55x",
-          "sha256_check": "EXACT (d35111ea7c75)"
+          "cpu_ms": 140.0,
+          "kernel_ms": 143.558,
+          "kernel_ms_samples": [
+            143.457,
+            143.815,
+            144.208,
+            143.098,
+            143.558
+          ],
+          "peak_rss_mib": 15.60546875,
+          "sha256": "d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985",
+          "sha256_check": "EXACT",
+          "vs_alien": "1.70x",
+          "wall_ms": 158.184692,
+          "wall_ms_samples": [
+            158.170612,
+            158.819129,
+            158.791167,
+            157.541383,
+            158.184692
+          ]
         },
         {
           "arm": "Go",
-          "kernel_ms": 218.8,
-          "wall_ms": 231.2,
-          "cpu_ms": 220.0,
-          "peak_rss_mib": 36.3,
-          "vs_alien": "2.55x",
-          "sha256_check": "EXACT (d35111ea7c75)"
+          "cpu_ms": 200.0,
+          "kernel_ms": 211.994,
+          "kernel_ms_samples": [
+            217.053,
+            210.769,
+            211.576,
+            215.506,
+            211.994
+          ],
+          "peak_rss_mib": 35.015625,
+          "sha256": "d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985",
+          "sha256_check": "EXACT",
+          "vs_alien": "2.51x",
+          "wall_ms": 223.213262,
+          "wall_ms_samples": [
+            227.643647,
+            221.511908,
+            222.633288,
+            227.397215,
+            223.213262
+          ]
         },
         {
           "arm": "Node.js",
-          "kernel_ms": 455.0,
-          "wall_ms": 538.0,
-          "cpu_ms": 520.0,
-          "peak_rss_mib": 133.0,
-          "vs_alien": "5.30x",
-          "sha256_check": "EXACT (d35111ea7c75)"
+          "cpu_ms": 490.0,
+          "kernel_ms": 436.374,
+          "kernel_ms_samples": [
+            434.83,
+            439.213,
+            436.374,
+            440.027,
+            435.009
+          ],
+          "peak_rss_mib": 133.8125,
+          "sha256": "d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985",
+          "sha256_check": "EXACT",
+          "vs_alien": "5.16x",
+          "wall_ms": 509.028377,
+          "wall_ms_samples": [
+            501.391341,
+            518.173163,
+            502.327972,
+            516.92945,
+            509.028377
+          ]
         },
         {
           "arm": "Python",
-          "kernel_ms": 1461.4,
-          "wall_ms": 1594.2,
-          "cpu_ms": 1570.0,
-          "peak_rss_mib": 35.2,
-          "vs_alien": "17.02x",
-          "sha256_check": "EXACT (d35111ea7c75)"
+          "cpu_ms": 1560.0,
+          "kernel_ms": 1449.909,
+          "kernel_ms_samples": [
+            1443.506,
+            1453.579,
+            1449.909,
+            1453.087,
+            1449.119
+          ],
+          "peak_rss_mib": 35.24609375,
+          "sha256": "d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985",
+          "sha256_check": "EXACT",
+          "vs_alien": "17.16x",
+          "wall_ms": 1580.925102,
+          "wall_ms_samples": [
+            1574.412851,
+            1586.906263,
+            1580.925102,
+            1584.028317,
+            1580.259058
+          ]
         }
-      ]
+      ],
+      "description": "Workload 1: 100,000 random edits on a ~1 MiB UTF-8 document (persistent rope)",
+      "load_after": "12.90 14.95 16.71 15/28463 4002139",
+      "load_before": "13.87 15.20 16.81 9/28409 4000067",
+      "sha256": "d35111ea7c7594b41cccd945ba74a36d4ba358371987366462c4d08ca4147985",
+      "workload": "rope"
     },
     {
-      "workload": "rga",
-      "description": "50,000 collaborative edits, 3 RGA replicas, out-of-order delivery",
       "arms": [
         {
           "arm": "Alien -O2",
-          "kernel_ms": 330.0,
-          "wall_ms": 336.5,
-          "cpu_ms": 320.0,
-          "peak_rss_mib": 72.6,
+          "cpu_ms": 270.0,
+          "kernel_ms": 278.545752,
+          "kernel_ms_samples": [
+            278.545752,
+            281.524491,
+            258.845343,
+            266.965597,
+            279.232067
+          ],
+          "peak_rss_mib": 72.625,
+          "sha256": "606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4",
+          "sha256_check": "EXACT",
           "vs_alien": "1.00x",
-          "sha256_check": "EXACT (606cd37a8cec)"
+          "wall_ms": 285.235912,
+          "wall_ms_samples": [
+            285.235912,
+            288.763467,
+            265.525968,
+            273.816298,
+            286.279825
+          ]
         },
         {
           "arm": "C -O3 -march=native",
-          "kernel_ms": 78.2,
-          "wall_ms": 82.9,
-          "cpu_ms": 70.0,
-          "peak_rss_mib": 13.0,
+          "cpu_ms": 60.0,
+          "kernel_ms": 66.603,
+          "kernel_ms_samples": [
+            68.523,
+            76.807,
+            66.096,
+            64.567,
+            66.603
+          ],
+          "peak_rss_mib": 13.01171875,
+          "sha256": "606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4",
+          "sha256_check": "EXACT",
           "vs_alien": "0.24x",
-          "sha256_check": "EXACT (606cd37a8cec)"
+          "wall_ms": 71.618998,
+          "wall_ms_samples": [
+            73.452009,
+            81.881208,
+            70.436817,
+            69.326593,
+            71.618998
+          ]
         },
         {
           "arm": "Go",
-          "kernel_ms": 423.9,
-          "wall_ms": 431.0,
-          "cpu_ms": 410.0,
-          "peak_rss_mib": 33.7,
-          "vs_alien": "1.28x",
-          "sha256_check": "EXACT (606cd37a8cec)"
+          "cpu_ms": 350.00000000000006,
+          "kernel_ms": 349.312,
+          "kernel_ms_samples": [
+            401.315,
+            413.726,
+            349.141,
+            349.312,
+            347.871
+          ],
+          "peak_rss_mib": 33.71875,
+          "sha256": "606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4",
+          "sha256_check": "EXACT",
+          "vs_alien": "1.25x",
+          "wall_ms": 357.390706,
+          "wall_ms_samples": [
+            408.983014,
+            420.968129,
+            356.361977,
+            357.390706,
+            355.099325
+          ]
         },
         {
           "arm": "Node.js",
-          "kernel_ms": 818.8,
-          "wall_ms": 916.4,
-          "cpu_ms": 900.0,
-          "peak_rss_mib": 236.6,
-          "vs_alien": "2.48x",
-          "sha256_check": "EXACT (606cd37a8cec)"
+          "cpu_ms": 790.0,
+          "kernel_ms": 739.809,
+          "kernel_ms_samples": [
+            752.959,
+            796.778,
+            694.586,
+            739.809,
+            685.058
+          ],
+          "peak_rss_mib": 209.12109375,
+          "sha256": "606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4",
+          "sha256_check": "EXACT",
+          "vs_alien": "2.66x",
+          "wall_ms": 803.750229,
+          "wall_ms_samples": [
+            846.187934,
+            861.174753,
+            778.823587,
+            803.750229,
+            775.081679
+          ]
         },
         {
           "arm": "Python",
-          "kernel_ms": 2811.3,
-          "wall_ms": 2914.0,
-          "cpu_ms": 2880.0,
-          "peak_rss_mib": 54.7,
-          "vs_alien": "8.52x",
-          "sha256_check": "EXACT (606cd37a8cec)"
+          "cpu_ms": 2250.0,
+          "kernel_ms": 2191.165,
+          "kernel_ms_samples": [
+            2481.519,
+            2191.165,
+            2321.412,
+            2110.777,
+            2078.588
+          ],
+          "peak_rss_mib": 54.70703125,
+          "sha256": "606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4",
+          "sha256_check": "EXACT",
+          "vs_alien": "7.87x",
+          "wall_ms": 2283.920017,
+          "wall_ms_samples": [
+            2577.131416,
+            2283.920017,
+            2410.028187,
+            2193.194126,
+            2163.860043
+          ]
         }
-      ]
+      ],
+      "description": "Workload 2: 50,000 collaborative edits, 3 RGA replicas, out-of-order delivery",
+      "load_after": "13.98 15.04 16.70 13/28836 4011497",
+      "load_before": "12.90 14.95 16.71 13/28463 4002139",
+      "sha256": "606cd37a8cecfb037e76926ab22b507bbb802dd3e25dd8e3ca00ff868450a2b4",
+      "workload": "rga"
     }
   ]
 }
