@@ -27,7 +27,7 @@ Every game is split into a pure deterministic simulation core and a thin frozen 
   - `games_studio.html` (`/games/studio/`): Interactive zero-server `.aln` live-mod studio across all 9 games (including *Aether Drift 3D* and *Void Sentinel 3D*) with `AGMP v2` reactive presets (`when`/`cond`/`pulse`/`lerp`/named `(tel ...)`), auto-parsed numeric sliders, live `AudioWorklet` synth patching, `FramePacer` telemetry, 1-tap `?agmp=` share links, and a browser-side procedural Chaos Director.
   - `manifest.webmanifest` + `sw.js`: Zero-dependency offline-first Mobile PWA caching all 9 Wasm32 games, WebGL2 Z-buffer renderer, `AudioWorklet`, and `AGMP v2` compiler for instant offline iOS/Android play.
   - `game_store.mjs`: Lazy `db_mobile`-aligned high-score store probing OPFS + WebLocks + Wasm tail calls, falling back cleanly to `localStorage` and in-memory storage on missing APIs or quota errors.
-  - `game_mutator_worker.mjs` + `alien_games_livec.wasm` (`33.0 KiB` gzip-9, 0 imports): Sandboxed Web Worker that compiles `.aln` mutator expressions (`AGMP v1`/`v2`) in-browser directly into audited, fuel-metered Wasm 1.0 binaries in under `2 ms`.
+  - `game_mutator_worker.mjs` + `alien_games_livec.wasm` (`29.0 KiB` gzip-9, 0 imports): Sandboxed Web Worker that compiles `.aln` mutator expressions (`AGMP v1`/`v2`) directly into audited, fuel-metered Wasm 1.0 binaries (`1.57 ms` p50 headless Node compile-to-frame latency).
 
 ## Playable Showcase Games
 
