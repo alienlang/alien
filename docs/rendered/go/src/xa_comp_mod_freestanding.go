@@ -2506,7 +2506,7 @@ func xaFsX64PeepMul10(xs any, acc any) any {
 																																pairp(i7),
 																																func() any {
 																																	return alAnd(
-																																		((alHead(i7) == 5) || (alHead(i7) == 6) || (alHead(i7) == 76)),
+																																		(alHead(i7) == 76),
 																																		func() any {
 																																			return alAnd(
 																																				(alEqual(nth(1, i7), "e") ||
@@ -5090,6 +5090,7 @@ func xaFsHlPreDefs(iv any, i any, n any, m any) any {
 		k := func() any {
 			if (alEqual(op, "l.add") &&
 				pairp(dsts) &&
+				alEqual(alStr(xaAirVDstType(alHead(dsts))), "i64") &&
 				pairp(args) &&
 				pairp(alTail(args)) &&
 				alEqual(nth(1, args), []any{alSym("imm-i"), 0}) &&
@@ -5121,14 +5122,15 @@ func xaFsHlPickBest(ks any, cntM any, taken any, bestK any, bestW any) any {
 }
 
 // Select up to `rem` constants to hoist into preheader, reusing preheader defs in `pre-m` when present.
+// Returns `(list km pins-km pins id)` where `pins-km` holds only newly prepended constants (dominating all of `pre`).
 // local
-func xaFsHlPickN(ks any, cntM any, preM any, valtbl any, rem any, id any, km any, insAcc any) any {
+func xaFsHlPickN(ks any, cntM any, preM any, valtbl any, rem any, id any, km any, pkm any, insAcc any) any {
 	if (rem <= 0) {
-		return []any{km, reverse(insAcc), id}
+		return []any{km, pkm, reverse(insAcc), id}
 	} else {
 		bk := xaFsHlPickBest(ks, cntM, km, nil, 0)
 		if (bk == nil) {
-			return []any{km, reverse(insAcc), id}
+			return []any{km, pkm, reverse(insAcc), id}
 		} else if alHas(preM, bk) {
 			return xaFsHlPickN(
 				ks,
@@ -5138,6 +5140,7 @@ func xaFsHlPickN(ks any, cntM any, preM any, valtbl any, rem any, id any, km any
 				alWrap((rem - 1)),
 				id,
 				alPut(km, bk, alGet(preM, bk)),
+				pkm,
 				insAcc,
 			)
 		} else {
@@ -5159,6 +5162,7 @@ func xaFsHlPickN(ks any, cntM any, preM any, valtbl any, rem any, id any, km any
 				alWrap((rem - 1)),
 				alTail(fr),
 				alPut(km, bk, vn),
+				alPut(pkm, bk, vn),
 				alCons(mi, insAcc),
 			)
 		}
@@ -5266,19 +5270,25 @@ func xaFsHlLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any, blki
 			)
 		} else {
 			cr := xaFsHlCountBlks(bids, bm, isX64, map[any]any{}, nil)
-			e0 := alGet(bm, 0)
-			pm0 := xaFsHlPreDefs(e0, 0, alLen(e0), map[any]any{})
 			preM := func() any {
-				if (numberp(pre) && (!(pre == 0))) {
-					pv0 := alGet(bm, pre)
-					return xaFsHlPreDefs(pv0, 0, alLen(pv0), pm0)
+				if alEq(pre, alSym("entry")) {
+					return map[any]any{}
 				} else {
-					return pm0
+					e0 := alGet(bm, 0)
+					pm0 := xaFsHlPreDefs(e0, 0, alLen(e0), map[any]any{})
+					if (numberp(pre) && (!(pre == 0))) {
+						pv0 := alGet(bm, pre)
+						return xaFsHlPreDefs(pv0, 0, alLen(pv0), pm0)
+					} else {
+						return pm0
+					}
 				}
 			}()
-			pr := xaFsHlPickN(alTail(cr), alHead(cr), preM, valtbl, 4, id, map[any]any{}, nil)
+			pr := xaFsHlPickN(alTail(cr), alHead(cr), preM, valtbl, 4, id, map[any]any{}, map[any]any{}, nil)
 			km := nth(0, pr)
-			pins := nth(1, pr)
+			pkm := nth(1, pr)
+			pins := nth(2, pr)
+			nid := nth(3, pr)
 			if (alLen(km) == 0) {
 				return xaFsHlLoops(
 					alTail(hdrs),
@@ -5291,7 +5301,7 @@ func xaFsHlLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any, blki
 					valtbl,
 					bm,
 					entryIns,
-					nth(2, pr),
+					nid,
 					isX64,
 					chg,
 				)
@@ -5309,7 +5319,7 @@ func xaFsHlLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any, blki
 						valtbl,
 						bm1,
 						entryIns,
-						nth(2, pr),
+						nid,
 						isX64,
 						true,
 					)
@@ -5325,13 +5335,13 @@ func xaFsHlLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any, blki
 						valtbl,
 						bm1,
 						xaAppendFast(entryIns, pins),
-						nth(2, pr),
+						nid,
 						isX64,
 						true,
 					)
 				} else {
 					pv := alGet(bm1, pre)
-					pvRw := xaFsHlRwInsts(pv, 0, alLen(pv), isX64, km, nil, nil)
+					pvRw := xaFsHlRwInsts(pv, 0, alLen(pv), isX64, pkm, nil, nil)
 					pv2 := func() any { if (pvRw == nil) { return pv }; return pvRw }()
 					npv := xaFsHlVecPrepend(pins, pv2, 0, alLen(pv2), nil)
 					return xaFsHlLoops(
@@ -5345,7 +5355,7 @@ func xaFsHlLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any, blki
 						valtbl,
 						alPut(bm1, pre, npv),
 						entryIns,
-						nth(2, pr),
+						nid,
 						isX64,
 						true,
 					)
@@ -5377,11 +5387,13 @@ func xaFsHlLca(a any, b any, idom any, rn any) any {
 	}
 }
 
-// Collect per-constant `(lca-blk . use-count)` across all blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
+// Collect per-constant `(lca-blk . use-count)` across reachable blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
 // local
 func xaFsHlScanConstBlks(bm any, b any, nb any, isX64 any, idom any, rn any, lcaM any, cntM any, ks any) any {
 	if (b >= nb) {
 		return []any{lcaM, cntM, ks}
+	} else if (!(alHas(rn, b))) {
+		return xaFsHlScanConstBlks(bm, alWrap((b + 1)), nb, isX64, idom, rn, lcaM, cntM, ks)
 	} else {
 		iv := alGet(bm, b)
 		cm := alHead(xaFsHlCountInsts(iv, 0, alLen(iv), isX64, map[any]any{}, nil))
@@ -5463,6 +5475,7 @@ func xaFsHlDropDups(iv any, i any, n any, km any, acc any, subst any) any {
 		k := func() any {
 			if (alEqual(op, "l.add") &&
 				pairp(dsts) &&
+				alEqual(alStr(xaAirVDstType(alHead(dsts))), "i64") &&
 				pairp(args) &&
 				pairp(alTail(args)) &&
 				alEqual(nth(1, args), []any{alSym("imm-i"), 0}) &&

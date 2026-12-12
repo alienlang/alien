@@ -3042,10 +3042,14 @@ private func xaAirRtSUnrollBodyOkP(_ wl: Any?, _ v: Any?, _ lim: Int64) -> Any? 
                         "load-u16",
                         "load-u32",
                         "load-u64",
-                        "put-u8!",
+                        "put!",
                         "put-u16!",
                         "put-u32!",
-                        "put-u64!"
+                        "put-u64!",
+                        "atomic-load-acq-u64",
+                        "atomic-store-rel-u64!",
+                        "atomic-xadd-u64!",
+                        "atomic-cas-u64!"
                     ]
                 ) != nil &&
                 pairp(f.1) &&
@@ -3075,10 +3079,14 @@ private func xaAirRtSSubstKeepN(_ hd: Any?) -> Any? {
             "load-u16",
             "load-u32",
             "load-u64",
-            "put-u8!",
+            "put!",
             "put-u16!",
             "put-u32!",
-            "put-u64!"
+            "put-u64!",
+            "atomic-load-acq-u64",
+            "atomic-store-rel-u64!",
+            "atomic-xadd-u64!",
+            "atomic-cas-u64!"
         ]
     ) != nil {
         return 2
@@ -3110,7 +3118,7 @@ private func xaAirRtSPushTaggedRev(_ rxs: Any?, _ rest: Any?) -> Any? {
     }
 }
 
-/// Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+/// Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
 private func xaAirRtSPushBinds(_ binds: Any?, _ rest: Any?) -> Any? {
     return xaAirRtSPushBindsRev(reverse(binds), (("up", xaListLen(binds)), rest))
 }
@@ -3123,7 +3131,14 @@ private func xaAirRtSPushBindsRev(_ rbs: Any?, _ rest: Any?) -> Any? {
         let b = rbs.0
         return xaAirRtSPushBindsRev(
             rbs.1,
-            ((pairp(b) && pairp(b.1)) ? xaAirRtSPushForm(b, 1, (("up", xaListLen(b)), rest)) : (("lit", b), rest))
+            ({
+                if (pairp(b) && pairp(b.1)) {
+                    let n = xaListLen(b)
+                    return xaAirRtSPushForm(b, (n >= 3 ? 2 : 1), (("up", n), rest))
+                } else {
+                    return (("lit", b), rest)
+                }
+            }())
         )
     }
 }

@@ -4536,10 +4536,14 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
             al_sym("load-u16"),
             al_sym("load-u32"),
             al_sym("load-u64"),
-            al_sym("put-u8!"),
+            al_sym("put!"),
             al_sym("put-u16!"),
             al_sym("put-u32!"),
-            al_sym("put-u64!")
+            al_sym("put-u64!"),
+            al_sym("atomic-load-acq-u64"),
+            al_sym("atomic-store-rel-u64!"),
+            al_sym("atomic-xadd-u64!"),
+            al_sym("atomic-cas-u64!")
           )
         )) &&
         al_is_pair(al_tail(f)) &&
@@ -4578,10 +4582,14 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       al_sym("load-u16"),
       al_sym("load-u32"),
       al_sym("load-u64"),
-      al_sym("put-u8!"),
+      al_sym("put!"),
       al_sym("put-u16!"),
       al_sym("put-u32!"),
-      al_sym("put-u64!")
+      al_sym("put-u64!"),
+      al_sym("atomic-load-acq-u64"),
+      al_sym("atomic-store-rel-u64!"),
+      al_sym("atomic-xadd-u64!"),
+      al_sym("atomic-cas-u64!")
     )
   ))) {
     return int64_t{2};
@@ -4620,7 +4628,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`.
+/// Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`.
 // local
 [[nodiscard]] AlVal xa_air_rt_s_push_binds(auto binds, auto rest) {
   return xa_air_rt_s_push_binds_rev(
@@ -4640,10 +4648,11 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       al_tail(rbs),
       [&]() -> AlVal {
         if (al_is_pair(b) && al_is_pair(al_tail(b))) {
+          const auto n = xa_list_len(b);
           return xa_air_rt_s_push_form(
             b,
-            int64_t{1},
-            al_cons(al_cons(al_sym("up"), xa_list_len(b)), rest)
+            ((n >= int64_t{3}) ? int64_t{2} : int64_t{1}),
+            al_cons(al_cons(al_sym("up"), n), rest)
           );
         } else {
           return al_cons(al_cons(al_sym("lit"), b), rest);
