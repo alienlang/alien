@@ -120,17 +120,32 @@
                                      (res/Ok (sv/dw-vec-topn-rows (au/dw-concat-row-lists rls nil) keys lim off)))))))))))))))))))
       (_ (res/Ok nil))))
 
-  ;; True iff any entry in hash-table next-chain `nxt[i..n)` is > 0 (indicates duplicate build keys).
+  ;; True iff any entry in 1-based next-chain `nxt[i..n)` is > 0 (DwVecHashTable duplicate build key).
   (def- ht-dups-p ((nxt i32-vec) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) nil) ((fx> (i32-vec-ref nxt i) 0) t) (t (ht-dups-p nxt (fx+ i 1) n))))
 
-  ;; Sound max-steps bound matching dw.exec_join: unique right -> pairs <= ltot; dup right -> pairs <= ltot * rtot.
+  ;; True iff any entry in 0-based next-chain `nxt[i..n)` is >= 0 (Dw2KeyHT duplicate build key; sentinel is -1).
+  (def- ht-dups-0based-p ((nxt i32-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((fx>= (i32-vec-ref nxt i) 0) t) (t (ht-dups-0based-p nxt (fx+ i 1) n))))
+
+  ;; Sound max-steps bound matching dw.exec_join: nonpositive ms delegates non-empty joins to dw.exec_join;
+  ;; unique right -> pairs <= ltot; duplicate right -> pairs <= ltot * rtot (overflow-safe).
   (def- join-step-ok-p ((cfg s/DwExecConfig) (ltot i64) (rtot i64) (unique-r bool)) -> bool
     (let ((ms (s/dwexecconfig-max-steps cfg)))
-      (or (fx<= ms 0)
-          (if unique-r
-            (fx<= ltot ms)
-            (and (fx<= ltot ms) (or (fx<= ltot 0) (fx<= rtot (fx/ ms ltot))))))))
+      (cond
+        ((fx<= ltot 0) t)
+        ((fx<= ms 0) nil)
+        (unique-r (fx<= ltot ms))
+        (t (and (fx<= ltot ms) (fx<= rtot (fx/ ms ltot)))))))
+
+  ;; Sound max-steps bound for flipped INNER join (unique left -> misses + matches <= ltot + rtot).
+  (def- flip-step-ok-p ((cfg s/DwExecConfig) (ltot i64) (rtot i64) (unique-l bool)) -> bool
+    (let ((ms (s/dwexecconfig-max-steps cfg)))
+      (cond
+        ((fx<= ltot 0) t)
+        ((fx<= ms 0) nil)
+        (unique-l (and (fx<= ltot ms) (fx<= rtot (fx- ms ltot))))
+        (t (and (fx<= ltot ms) (fx<= rtot (fx/ ms ltot)))))))
 
   ;; Fused Parallel LEFT JOIN + GROUP BY left_key COUNT(right_col) -> 2-column DwTable (Q13: 100x speedup!).
   (def- try-par-left-join-cnt-table ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
@@ -191,28 +206,7 @@
            (work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0))
            (gcol (pvec-ref gcs 0))
            (dfcol (if (null pred) -2 (fj/dw-fj-match-dict-pred-col sc sts pred))))
-      (cond
-        ((and cnt-only (or (null pred) (fx>= dfcol 0)) (fx> w 1))
-         (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
-                (ds (pmap (lambda ((rg (pair i64 i64)))
-                            (sf/dw-fast-dict-like-grp-slice work (car rg) (cdr rg) gcol dfcol pred 4096))
-                          ranges)))
-           (res/Ok (sf/dw-fast-dict-cnt-finalize (sf/dw-fast-dict-grp-merge ds 4096)))))
-        ((fx<= w 1)
-         (sv/dw-vec-eval-plan cfg tables (p/PlanHashAgg inp gcs aggs)))
-        (t
-         (let* ((acol (if cnt-only -1 cs-fcol)) (ranges (au/dw-make-ranges 0 w nw0 nil))
-                (wres (pmap (lambda ((rg (pair i64 i64)))
-                              (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok items) (res/Ok (sf/dw-fast-dict-grp-slice items 0 (pvec-len items) gcol acol 4096)))))
-                            ranges)))
-           (match (fj/dw-fj-unwrap-dict wres nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok ds)
-              (if (null ds) (res/Ok nil)
-                (let ((mg (sf/dw-fast-dict-grp-merge ds 4096)))
-                  (res/Ok (if cnt-only (sf/dw-fast-dict-cnt-finalize mg) (sf/dw-fast-dict-grp-finalize mg))))))))))))
+      (pex/dw-par-dict-grp-blks w sc work pred gcol dfcol cnt-only cs-fcol)))
 
   ;; Parallel filtered scan + aggregation on a base DwTable across W workers!
   (def- par-agg-on-table ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (inp p/DwPlan)
@@ -252,11 +246,7 @@
         (let ((d2q (sf/dw-fast-plan-d2-q1 tbl pred gcs aggs)))
           (if (not (null d2q))
             (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0)))
-              (if (fx<= w 1)
-                (res/Ok (sf/dw-fast-d2-q1-finalize d2q (sf/dw-fast-d2-q1-slice d2q work 0 nw0)))
-                (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
-                       (accs (pmap (lambda ((rg (pair i64 i64))) (sf/dw-fast-d2-q1-slice d2q work (car rg) (cdr rg))) ranges)))
-                  (res/Ok (sf/dw-fast-d2-q1-finalize d2q (sf/dw-fast-d2-q1-merge d2q accs))))))
+              (res/Ok (pex/dw-par-d2-q1-blks w d2q work)))
             (let ((gpl (av/dw-vec-plan-grp tbl gcs aggs))
                   (cs-fcol (au/dw-match-cs-f64-aggs sc aggs))
                   (cnt-only (au/dw-match-cnt-star-only-p aggs)))
@@ -335,7 +325,7 @@
                    ((res/Ok jchs) (res/Ok (pex/dw-par-chunks->table nw (sv/dw-vec-make-join-schema lsc rsc kind) jchs)))))))))
         (flip-ok
          (let ((ht (sv/dw-vec-build-ht ltbl lk)))
-           (if (not (join-step-ok-p cfg rtot ltot (not (ht-dups-p (sv/dwvechashtable-ht-next ht) 0 (sv/dwvechashtable-nrows ht)))))
+           (if (not (flip-step-ok-p cfg ltot rtot (not (ht-dups-p (sv/dwvechashtable-ht-next ht) 0 (sv/dwvechashtable-nrows ht)))))
              (res/Ok nil)
              (let* ((use-rng (fx> (sv/dwvechashtable-nrows ht) 0))
                     (rwork (probe-range-work mrtbl nil rk (sv/dwvechashtable-bmin ht) (sv/dwvechashtable-bmax ht) use-rng))
@@ -879,40 +869,23 @@
                 (cnt-only (au/dw-match-cnt-star-only-p aggs)))
             (cond
               ((null gpl) (res/Ok nil))
-              ;; Fast parallel ChunkStrDict DirectArray for TopN (ClickBench Q11, Q21 -> 0 SelVec, 0 hashing!).
+              ;; Fast parallel ChunkStrDict DirectArray for TopN (ClickBench Q11, Q21 -> fixed-block T=1 == T=W!).
               ((and (fx= (pvec-len gcs) 1) cnt-only
                     (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (pvec-ref gcs 0))) (s/DwStrDict t) (_ nil))
                     (col-nonnull-st-p (c/dwtable-stripes tbl) (pvec-ref gcs 0) 0 (pvec-len (c/dwtable-stripes tbl))))
                (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0))
                       (gcol (pvec-ref gcs 0))
                       (dfcol (if (null pred) -2 (fj/dw-fj-match-dict-pred-col sc (c/dwtable-stripes tbl) pred))))
-                 (cond
-                   ((fx<= w 1) (res/Ok nil))
-                   ((or (null pred) (fx>= dfcol 0))
-                    (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
-                           (ds (pmap (lambda ((rg (pair i64 i64)))
-                                       (sf/dw-fast-dict-like-grp-slice work (car rg) (cdr rg) gcol dfcol pred 4096))
-                                     ranges)))
-                      (res/Ok (sv/dw-vec-topn-rows (sf/dw-fast-dict-cnt-finalize (sf/dw-fast-dict-grp-merge ds 4096)) keys lim off))))
-                   (t
-                    (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
-                           (wres (pmap (lambda ((rg (pair i64 i64)))
-                                         (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
-                                           ((res/Err e) (res/Err e))
-                                           ((res/Ok items) (res/Ok (sf/dw-fast-dict-grp-slice items 0 (pvec-len items) gcol -1 4096)))))
-                                       ranges)))
-                      (match (fj/dw-fj-unwrap-dict wres nil)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok ds)
-                         (if (null ds) (res/Ok nil)
-                           (res/Ok (sv/dw-vec-topn-rows (sf/dw-fast-dict-cnt-finalize (sf/dw-fast-dict-grp-merge ds 4096)) keys lim off))))))))))
-              ;; Compact Direct1 Top-K: SIMD merge for COUNT(*), band-local merge for (COUNT, SUM).
+                 (match (pex/dw-par-dict-grp-blks w sc work pred gcol dfcol t -1)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok rs) (res/Ok (if (null rs) nil (sv/dw-vec-topn-rows rs keys lim off)))))))
+              ;; Compact Direct1 Top-K: SIMD merge for COUNT(*), fixed-block band-local merge for (COUNT, SUM).
               (t
                (let* ((work (sv/dw-vec-collect-stripe-work tbl pred))
                       (nw0 (pvec-len work))
                       (w (au/dw-clamp-workers nw nw0))
                       (sts (c/dwtable-stripes tbl))
-                      (d1-ok (and (null pred) (fx> w 1) (fx= (av/dwgrpplan-mode gpl) 0) (fx>= (av/dwgrpplan-cap0 gpl) 2048)
+                      (d1-ok (and (null pred) (fx> nw0 0) (fx= (av/dwgrpplan-mode gpl) 0) (fx>= (av/dwgrpplan-cap0 gpl) 2048)
                                   (fx= (pvec-len keys) 1) (not (p/dwsortkey-nulls-first (pvec-ref keys 0)))
                                   (fx> lim 0) (fx<= lim 64) (fx>= off 0) (fx<= off 64) (fx<= (fx+ off lim) 64)
                                   (col-nonnull-st-p sts (pvec-ref gcs 0) 0 (pvec-len sts)))))
@@ -920,10 +893,11 @@
                    ((and d1-ok (fx= (av/dwgrpplan-na gpl) 1) (fx= (i64-vec-ref (av/dwgrpplan-kinds gpl) 0) 0)
                          (fx= (p/dwsortkey-col (pvec-ref keys 0)) 1) (fx< (c/dwtable-total-rows tbl) 2147483647))
                     (let* ((cap0 (av/dwgrpplan-cap0 gpl)) (min0 (av/dwgrpplan-min0 gpl)) (gcol (pvec-ref gcs 0))
-                           (ranges (au/dw-make-ranges 0 w nw0 nil))
-                           (vs (pmap (lambda ((rg (pair i64 i64)))
-                                       (sf/dw-fast-direct1-cnt-slice work (car rg) (cdr rg) gcol min0 cap0))
-                                     ranges))
+                           (vs (if (fx<= w 1)
+                                 (list (sf/dw-fast-direct1-cnt-slice work 0 nw0 gcol min0 cap0))
+                                 (pmap (lambda ((rg (pair i64 i64)))
+                                         (sf/dw-fast-direct1-cnt-slice work (car rg) (cdr rg) gcol min0 cap0))
+                                       (au/dw-make-ranges 0 w nw0 nil))))
                            (kcap (fx+ off lim)) (desc (p/dwsortkey-desc (pvec-ref keys 0)))
                            (cs (sf/dw-fast-topn-cnt vs kcap desc)))
                       (res/Ok (sf/dw-fast-emit-topn-cnt cs min0 (av/dwgrpplan-gty0 gpl) lim off))))
@@ -934,17 +908,8 @@
                          (col-nonnull-st-p sts (i64-vec-ref (av/dwgrpplan-acols gpl) 1) 0 (pvec-len sts)))
                     (let* ((cap0 (av/dwgrpplan-cap0 gpl)) (min0 (av/dwgrpplan-min0 gpl))
                            (gcol (pvec-ref gcs 0)) (fcol (i64-vec-ref (av/dwgrpplan-acols gpl) 1))
-                           (ranges (au/dw-make-ranges 0 w nw0 nil))
-                           (ps (pmap (lambda ((rg (pair i64 i64)))
-                                       (sf/dw-fast-direct1-cs-slice work (car rg) (cdr rg) gcol fcol min0 cap0))
-                                     ranges))
-                           (ppv (au/dw-list->pvec-cspair ps (pvec-empty)))
-                           (kcap (fx+ off lim)) (desc (p/dwsortkey-desc (pvec-ref keys 0)))
-                           (brgs (au/dw-make-ranges 0 (au/dw-clamp-workers w cap0) cap0 nil))
-                           (clists (pmap (lambda ((rg (pair i64 i64)))
-                                           (sf/dw-fast-band-merge-topn-cs ppv (car rg) (cdr rg) kcap desc))
-                                         brgs)))
-                      (res/Ok (sf/dw-fast-merge-topn-cands clists min0 (av/dwgrpplan-gty0 gpl) desc lim off))))
+                           (desc (p/dwsortkey-desc (pvec-ref keys 0))))
+                      (res/Ok (pex/dw-par-d1-cs-blks w work gcol fcol min0 cap0 (av/dwgrpplan-gty0 gpl) desc lim off))))
                    (t
                     (match (pex/dw-par-grp-blks-merged w sc work pred gpl)
                       ((res/Err e) (res/Err e))
@@ -1345,12 +1310,40 @@
                         ((res/Ok chs) (res/Ok (pex/dw-par-chunks->table nw jsc chs)))))))))))
           (_ (res/Ok nil))))))
 
+  ;; True iff pushing a post-join filter into PlanHashJoin(JoinInner, l, r) cannot mask a DwErrStepLimit
+  ;; that the unpushed join would hit in dw.ref_eval: either ltot*rtot <= max-steps, or raw r is unique on rks[0]
+  ;; with ltot <= max-steps (preserving full TPC-H PK pushdown speed!).
+  (def- push-join-step-safe-p ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
+                               (l p/DwPlan) (r p/DwPlan) (rks (pvec i64))) -> bool !actors
+    (match l
+      ((p/PlanScan ltn _ _)
+       (match r
+         ((p/PlanScan rtn rproj _)
+          (if (not (and (map-has tables ltn) (map-has tables rtn))) nil
+            (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
+                   (ltbl (map-get-or tables ltn (c/dw-table-from-stripes empty-sc (pvec-empty))))
+                   (rtbl (map-get-or tables rtn (c/dw-table-from-stripes empty-sc (pvec-empty))))
+                   (ltot (c/dwtable-total-rows ltbl)) (rtot (c/dwtable-total-rows rtbl)))
+              (cond
+                ((join-step-ok-p cfg ltot rtot nil) t)
+                ((and (fx= (pvec-len rks) 1) (join-step-ok-p cfg ltot 0 t))
+                 (let* ((rsc (c/dwtable-schema rtbl)) (rk0 (pvec-ref rks 0))
+                        (id-p (sv/dw-vec-identity-proj-p rproj (s/dw-schema-col-count rsc)))
+                        (rk (cond (id-p rk0) ((and (fx>= rk0 0) (fx< rk0 (pvec-len rproj))) (pvec-ref rproj rk0)) (t -1))))
+                   (if (or (fx< rk 0) (not (sj/dw-semi-int-key-p rsc rk))) nil
+                     (or (not (null (par-fj-id-idx nw rtbl rk)))
+                         (and (fx<= rtot 262144) (not (null (sj/dw-mp-build rtbl 0 rk))))))))
+                (t nil)))))
+         (_ nil)))
+      (_ nil)))
+
   ;; Parallel columnar PlanFilter with sound disjunctive/conjunctive side-predicate pushdown and fused multi-join (Q5, Q7, Q19!).
   (def- par-eval-filter-table ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
                                (pl p/DwPlan) (inp p/DwPlan) (pred p/DwPred)) -> (res/Result (? c/DwTable) s/DwErr) !actors
     (let ((inp2 (match inp
                   ((p/PlanHashJoin p/JoinInner l r lks rks nil bloom)
-                   (if (match l ((p/PlanHashJoin p/JoinInner _ _ _ _ nil _) t) (_ nil))
+                   (if (or (match l ((p/PlanHashJoin p/JoinInner _ _ _ _ nil _) t) (_ nil))
+                           (not (push-join-step-safe-p nw cfg tables l r rks)))
                      inp
                      (let ((ln (au/dw-plan-col-count tables l)) (rn (au/dw-plan-col-count tables r)))
                        (if (or (fx< ln 0) (fx< rn 0)) inp
@@ -1507,7 +1500,10 @@
                      ((null lp) lpred)
                      ((null lpred) lp)
                      (t (p/PredAnd lpred lp))))
-                 (r2 (if (null rp) r (au/dw-push-pred-plan tables r rp))))
+                 (r2 (if (or (null rp)
+                             (not (push-join-step-safe-p nw cfg tables (p/PlanScan ltn lproj lpred) r (pvec-push (pvec-empty) rk))))
+                       r
+                       (au/dw-push-pred-plan tables r rp))))
             (match (par-eval-table nw cfg tables r2)
               ((res/Err e) (res/Err e))
               ((res/Ok mrtbl)
@@ -1647,7 +1643,7 @@
                               (b2 (if (null ht) nil (sj/dw-mp-build r2tbl lk2 rk2))))
                          (if (or (null rng) (null ht) (null b2)
                                  (not (join-step-ok-p cfg (c/dwtable-total-rows ltbl) (c/dwtable-total-rows r1tbl)
-                                                      (not (ht-dups-p (fj/dw2keyht-next ht) 0 (fj/dw2keyht-nrows ht))))))
+                                                      (not (ht-dups-0based-p (fj/dw2keyht-next ht) 0 (fj/dw2keyht-nrows ht))))))
                            (res/Ok (cons nil nil))
                            (let* ((work (sv/dw-vec-collect-stripe-work ltbl nil)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0))
                                   (faggs (pvec-push (pvec-empty) (fj/FaSumF64Profit (vec-ref pl 0) (vec-ref pl 1) (vec-ref pl 2) (vec-ref pl 3))))
@@ -1723,8 +1719,8 @@
          ((res/Ok mtbl) (if (null mtbl) (sv/dw-vec-eval-plan cfg tables pl) (par-agg-on-table nw cfg tables inp mtbl nil gcs aggs)))))))
 
   ;; Top-level unified W-thread morsel physical evaluator for ALL nw >= 1: shares CTE evaluation, sound max-steps
-  ;; guards on all join fast-paths, and worker-independent fixed-block trees for Q6, Q5/multi-way joins, and DwGrpPlan
-  ;; (skipping pmap when w <= 1).
+  ;; guards on all join & pushdown paths, and worker-independent fixed-block trees for Q6, Q5/multi-way joins,
+  ;; Direct2 Q1, Direct1/Dict grouped Top-N, and DwGrpPlan (skipping pmap when w <= 1).
   (def dw-par-eval-plan ((nw0 i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (pl p/DwPlan))
                         -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
     (let ((nw (if (fx< nw0 1) 1 nw0)))
