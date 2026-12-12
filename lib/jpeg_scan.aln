@@ -207,6 +207,14 @@
              (refill-slow data end pos bm bc))))
         (t (refill-slow data end pos bm bc)))))
 
+  ;; Typed 4-value wrapper over jrefill-fast for --strict-types mvlet checking (refills when bc < need and mk == 0).
+  (def- jrefill-lt ((data str) (end i64) (pos i64) (bb i64) (bc i64) (mk i64) (need i64)) -> (values i64 i64 i64 i64)
+    (jrefill-lt data end pos bb bc mk need))
+
+  ;; Typed 4-value wrapper over jrefill-fast when mk == 0 regardless of bc.
+  (def- jrefill-nomk ((data str) (end i64) (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64)
+    (jrefill-nomk data end pos bb bc mk))
+
   ;; Stores register bit-reader state (pos, masked bb, bc, mk) and error code err into st[0..3, 5].
   (def- save-bits-err ((st !i64-vec) (pos i64) (bb i64) (bc i64) (mk i64) (err i64)) -> !i64-vec
     (let* ((bm (if (fx<= bc 0) 0 (fxand bb (fx- (fxshl 1 bc) 1))))
@@ -327,7 +335,7 @@
              (save-bits-err (i64-vec-set st 13 nw) pos bb bc mk 2)
              (let ((nk (fx+ k r)))
                (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
-                     (if (and (fx< bc sz) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
+                     (jrefill-lt data end pos bb bc mk sz)
                  (if (fx< c3 sz)
                    (save-bits-err (i64-vec-set st 13 nw) p3 b3 c3 m3 1)
                    (let* ((c4 (fx- c3 sz))
@@ -344,7 +352,7 @@
                       (k i64) (max-k i64) (nw i64) (pos i64) (bb i64) (bc i64) (mk i64)
                       (st !i64-vec)) -> !i64-vec
     (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-      (if (and (fx< bc 16) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
+      (jrefill-lt data end pos bb bc mk 16)
       (if (fx<= c1 0)
         (save-bits-err (i64-vec-set st 13 nw) p1 b1 c1 m1 1)
         (let* ((pk (if (fx>= c1 10) (fxand (fxshr b1 (fx- c1 10)) 1023) (fxand (fxshl b1 (fx- 10 c1)) 1023)))
@@ -429,7 +437,7 @@
       ((fx> cat 11) (save-bits-err st0 pos bb bc mk 2))
       ((fx= cat 0) (base-after-dc data end bd ac-fast qzz ci 0 pos bb bc mk st0))
       (t (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
-               (if (and (fx< bc cat) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
+               (jrefill-lt data end pos bb bc mk cat)
            (if (fx< c3 cat)
              (save-bits-err st0 p3 b3 c3 m3 1)
              (let* ((c4 (fx- c3 cat))
@@ -438,7 +446,7 @@
 
   ;; Refills bit buffer via jrefill-fast when bc0 < 16 and no marker is pending (typed 4-value wrapper for --strict-types).
   (def- jrefill-if-needed ((data str) (end i64) (pos0 i64) (bb0 i64) (bc0 i64) (mk0 i64)) -> (values i64 i64 i64 i64)
-    (if (and (fx< bc0 16) (fx= mk0 0)) (jrefill-fast data end pos0 bb0 bc0) (values pos0 bb0 bc0 mk0)))
+    (jrefill-lt data end pos0 bb0 bc0 mk0 16))
 
   ;; Decodes one baseline 8x8 block using hoisted BlkDec (unpacked once at block entry) and runs IDCT Pass 1.
   (def- base-decode-blk ((bd BlkDec) (ci i64) (st !i64-vec)) -> !i64-vec
@@ -924,7 +932,7 @@
            (bc0 (i64-vec-ref st 2))
            (mk0 (i64-vec-ref st 3)))
       (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-        (if (and (fx< bc0 16) (fx= mk0 0)) (jrefill-fast data end pos0 bb0 bc0) (values pos0 bb0 bc0 mk0))
+        (jrefill-lt data end pos0 bb0 bc0 mk0 16)
         (cond
           ((fx> ah 0)
            (if (fx< c1 1)
@@ -953,7 +961,7 @@
                    ((fx> cat 11) (save-bits-err st p1 b1 c1 m1 2))
                    (t (let ((c2 (fx- c1 l2)))
                         (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
-                              (if (and (fx< c2 cat) (fx= m1 0)) (jrefill-fast data end p1 b1 c2) (values p1 b1 c2 m1))
+                              (jrefill-lt data end p1 b1 c2 m1 cat)
                           (if (fx< c3 cat)
                             (save-bits-err st p3 b3 c3 m3 1)
                             (let* ((c4 (fx- c3 cat))
@@ -1083,7 +1091,7 @@
              (values 2 0 2 pos bb bc mk)
              (values 0 (fx+ k 16) 0 pos bb bc mk))
            (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
-                 (if (and (fx< bc r) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
+                 (jrefill-lt data end pos bb bc mk r)
              (if (fx< c3 r)
                (values 2 0 1 p3 b3 c3 m3)
                (let* ((c4 (fx- c3 r))
@@ -1094,7 +1102,7 @@
         ((not (mg/jpeg-ac-step-ok k r se nil)) (values 2 0 2 pos bb bc mk))
         (t (let ((nk (fx+ k r)))
              (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
-                   (if (and (fx< bc sz) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
+                   (jrefill-lt data end pos bb bc mk sz)
                (if (fx< c3 sz)
                  (values 2 0 1 p3 b3 c3 m3)
                  (let* ((c4 (fx- c3 sz))
@@ -1128,7 +1136,7 @@
                    (t (pac-save! coef p2 b2 c2 m2 0 v)))))))))
       (t
        (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-         (if (fx= mk 0) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
+         (jrefill-nomk data end pos bb bc mk)
          (if (fx<= c1 0)
            (pac-save! coef p1 b1 c1 m1 0 1)
            (let* ((pk (if (fx>= c1 10) (fxand (fxshr b1 (fx- c1 10)) 1023) (fxand (fxshl b1 (fx- 10 c1)) 1023)))
@@ -1173,7 +1181,7 @@
             (if (fx= c 0)
               (pac-ref-tail-blk data end bidx32 (fx+ k 1) se p1v pos bb bc mk next-eb coef)
               (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-                    (if (and (fx< bc 1) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
+                    (jrefill-lt data end pos bb bc mk 1)
                 (if (fx< c1 1)
                   (pac-save! coef p1 b1 c1 m1 0 1)
                   (let* ((c2 (fx- c1 1))
@@ -1204,7 +1212,7 @@
             (cond
               ((not (fx= c 0))
                (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-                     (if (and (fx< bc 1) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
+                     (jrefill-lt data end pos bb bc mk 1)
                  (if (fx< c1 1)
                    (pac-save! coef p1 b1 c1 m1 0 1)
                    (let* ((c2 (fx- c1 1))
@@ -1226,7 +1234,7 @@
       ((fx> eb 0) (pac-ref-tail-blk data end bidx32 k se p1v pos bb bc mk (fx- eb 1) coef))
       ((fx> k se) (pac-save! coef pos bb bc mk 0 0))
       (t (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-               (if (and (fx< bc 16) (fx= mk 0)) (jrefill-fast data end pos bb bc) (values pos bb bc mk))
+               (jrefill-lt data end pos bb bc mk 16)
            (if (fx<= c1 0)
              (pac-save! coef p1 b1 c1 m1 0 1)
              (let* ((pk (if (fx>= c1 10) (fxand (fxshr b1 (fx- c1 10)) 1023) (fxand (fxshl b1 (fx- 10 c1)) 1023)))
@@ -1244,7 +1252,7 @@
                        (cond
                          ((fx= sz 1)
                           (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
-                                (if (and (fx< c2 1) (fx= m1 0)) (jrefill-fast data end p1 b1 c2) (values p1 b1 c2 m1))
+                                (jrefill-lt data end p1 b1 c2 m1 1)
                             (if (fx< c3 1)
                               (pac-save! coef p3 b3 c3 m3 0 1)
                               (let* ((c4 (fx- c3 1))
@@ -1282,7 +1290,7 @@
                                     (pac-save! cf1 np nbb nbc nmk 0 0)
                                     (pac-ref-blk data end ac-tab bidx32 nk se p1v np nbb nbc nmk 0 cf1)))))
                             (bind ((p3 i64) (b3 i64) (c3 i64) (m3 i64))
-                                  (if (and (fx< c2 r) (fx= m1 0)) (jrefill-fast data end p1 b1 c2) (values p1 b1 c2 m1))
+                                  (jrefill-lt data end p1 b1 c2 m1 r)
                               (if (fx< c3 r)
                                 (pac-save! coef p3 b3 c3 m3 0 1)
                                 (let* ((c4 (fx- c3 r))
