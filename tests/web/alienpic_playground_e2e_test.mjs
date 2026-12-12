@@ -149,14 +149,34 @@ for (const jsFile of fs.readdirSync(DIST).filter((n) => n.startsWith("playground
   const src = fs.readFileSync(path.join(DIST, jsFile), "utf8");
   assert(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), `${jsFile} must never use DOM HTML sink APIs`);
 }
+function countWasmCustomSections(bytes) {
+  let p = 8;
+  let customCount = 0;
+  while (p < bytes.length) {
+    const id = bytes[p++];
+    let sz = 0, shift = 0;
+    while (p < bytes.length) {
+      const b = bytes[p++];
+      sz |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) break;
+      shift += 7;
+    }
+    if (id === 0) customCount++;
+    p += sz;
+  }
+  assert.equal(p, bytes.length, "Wasm section walker must terminate at exact EOF");
+  return customCount;
+}
 for (const wasmFile of [
   "alien_touch_vm_dev.wasm", "alien_touch_compiler.wasm", "alienpic_backend.wasm",
   "alienpic_warehouse.wasm", "alienpic_ml.wasm", "alienpic_llm.wasm", "alien_os.wasm",
 ]) {
-  const m = new WebAssembly.Module(fs.readFileSync(path.join(DIST, wasmFile)));
+  const wb = fs.readFileSync(path.join(DIST, wasmFile));
+  const m = new WebAssembly.Module(wb);
   assert.equal(WebAssembly.Module.imports(m).length, 0, `${wasmFile} must have 0 host imports`);
+  assert.equal(countWasmCustomSections(wb), 0, `${wasmFile} must have 0 custom sections (id === 0)`);
 }
-console.log("[PASS] 1. Static bundle completeness, Profile B + Trusted Types CSP, 0-import Wasm & zero-innerHTML hygiene");
+console.log("[PASS] 1. Static bundle completeness, Profile B + Trusted Types CSP, 0-import & 0-custom-section Wasm & zero-innerHTML hygiene");
 
 // 2. Import built ES modules from DIST and instantiate all 3 Wasm modules.
 const { createPlaygroundEngine } = await import(pathToFileURL(path.join(DIST, "playground_engine.mjs")).href);
@@ -386,6 +406,11 @@ assert.equal(recChk.ok, true);
 const recResp = await engine2.request({ method: "GET", path: "/api/deep-rec" });
 assert(recResp.status >= 400, "Deep non-tail recursion in backend.aln must fail closed without Wasm32 stack trap");
 assert(recResp.body.includes("depth limit"), `Expected recursion depth error, got: ${recResp.body}`);
+// Zero-arg tail-recursive user function must ALSO hit depth limit (never bypass depth cap under --wasm-no-tail-call!).
+assert.equal(engine2.setBackendSrc('(def loop0 () (loop0)) (route "GET" "/api/tail-rec" (loop0))').ok, true);
+const tailRecResp = await engine2.request({ method: "GET", path: "/api/tail-rec" });
+assert(tailRecResp.status >= 400, "Zero-arg tail recursion in backend.aln must hit depth limit");
+assert(tailRecResp.body.includes("depth limit"), `Expected depth limit on tail recursion, got: ${tailRecResp.body}`);
 engine2.setBackendSrc(savedBackend);
 
 const delRes = JSON.parse((await engine2.request({
@@ -842,6 +867,25 @@ assert.equal(whClient.getState().deltaCount, 1);
 // (1) Timeout terminates hung worker, respawns, re-hydrates catalog+deltas, and returns updated row count (1501)!
 const qAfterRespawn = await whClient.queryAql("(query :from engagement_events :select ((as (count *) n)))");
 assert.equal(qAfterRespawn.ok, true);
+
+// M9 & M14 regressions: wide balanced (and ...) succeeds, >512-node AST fails pre-binding, and float overflow serializes as valid JSON null!
+const whWideOk = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: `(query :from engagement_events :where (and${" (>= engaged 0)".repeat(40)}) :select ((as (count *) n)))`,
+})));
+assert.equal(whWideOk.ok, true, "Balanced wide 40-clause Warehouse (and ...) must succeed");
+const whTooWide = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: `(query :from engagement_events :where (and${" (>= engaged 0)".repeat(200)}) :select ((as (count *) n)))`,
+})));
+assert.equal(whTooWide.ok, false, ">512 AST node Warehouse predicate must fail closed before binding");
+assert(/complexity|512/i.test(whTooWide.error || ""), `Expected AST node cap error, got: ${whTooWide.error}`);
+const whFloatOvf = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+  users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+  aql: "(query :from engagement_events :select ((as (* 1e200 1e200) inf_v)) :limit 1)",
+})));
+assert.equal(whFloatOvf.ok, true, "Float overflow to Inf must serialize as valid JSON (null) without JSON.parse failure");
+assert.equal(whFloatOvf.rows[0][0], null, "Non-finite f64 must serialize as JSON null");
 assert.equal(qAfterRespawn.rows[0][0], 1501, "Respawned worker must preserve live OLTP delta rows");
 assert.equal(whSpawnCount, 2, "Watchdog must have terminated hung worker #1 and respawned #2");
 
@@ -1005,11 +1049,100 @@ if (fs.existsSync(gateBAlienRun) && fs.existsSync(gateBOracle)) {
       if (opt === "sgd") gateBMaxSgdW = Math.max(gateBMaxSgdW, resB.max_weight_diff);
       else gateBMaxAdamW = Math.max(gateBMaxAdamW, resB.max_weight_diff);
     }
+    // M15: 3-step stateful AdamW parity (threading opt_state_b64 across 3 distinct mini-batches vs native ml.optim/adamw-step!)
+    {
+      const initM = mlCall("ml_init_pack", TE2.encode(JSON.stringify({
+        model_src: '(ml-model (:arch "dcnv2") (:cross-layers 1) (:hidden-dims (12 6)))', seed: 77,
+      })));
+      assert.equal(initM.ok, true);
+      const b0 = mlSplit.train.slice(0, 16);
+      const b1 = mlSplit.train.slice(16, 32);
+      const b2 = mlSplit.train.slice(32, 48);
+      const s1 = mlCall("ml_train_step", TE2.encode(JSON.stringify({ pack_b64: initM.pack_b64, batch: b0, lr: 0.035, optimizer: "adamw" })));
+      assert.equal(s1.ok, true); assert.equal(s1.step, 1); assert(s1.opt_state_b64.length > 20);
+      const s2 = mlCall("ml_train_step", TE2.encode(JSON.stringify({ pack_b64: s1.pack_b64, opt_state_b64: s1.opt_state_b64, batch: b1, lr: 0.035, optimizer: "adamw" })));
+      assert.equal(s2.ok, true); assert.equal(s2.step, 2);
+      const s3 = mlCall("ml_train_step", TE2.encode(JSON.stringify({ pack_b64: s2.pack_b64, opt_state_b64: s2.opt_state_b64, batch: b2, lr: 0.035, optimizer: "adamw" })));
+      assert.equal(s3.ok, true); assert.equal(s3.step, 3);
+      const pkP = path.join(gateBTmpDir, "pk_multi.alnm");
+      const reqP = path.join(gateBTmpDir, "req_multi.json");
+      const stP = path.join(gateBTmpDir, "steps_multi.json");
+      fs.writeFileSync(pkP, Buffer.from(initM.pack_b64, "base64"));
+      fs.writeFileSync(reqP, JSON.stringify({ batches: [b0, b1, b2], lr: 0.035, optimizer: "adamw" }));
+      fs.writeFileSync(stP, JSON.stringify([s1, s2, s3]));
+      const multiOut = JSON.parse(execFileSync(
+        gateBAlienRun,
+        ["--lib-dir", path.join(REPO_ROOT, "lib"), gateBOracle, "--ml-parity", pkP, reqP, stP],
+        { encoding: "utf8", timeout: 30000 }
+      ).trim());
+      assert.equal(multiOut.ok, true);
+      assert.equal(multiOut.steps, 3);
+      assert(multiOut.max_loss_diff < 1e-6, `Stateful 3-step AdamW loss diff: ${multiOut.max_loss_diff}`);
+      assert(multiOut.max_weight_diff < 5e-4, `Stateful 3-step AdamW weight diff: ${multiOut.max_weight_diff}`);
+      gateBMaxAdamW = Math.max(gateBMaxAdamW, multiOut.max_weight_diff);
+    }
   } finally {
     fs.rmSync(gateBTmpDir, { recursive: true, force: true });
   }
 } else {
   console.log("[SKIP] Gate B native ML parity: build/alien-run not found");
+}
+
+// M20, M21, M22, L2 negative & boundary regressions for ml_wasm & alnm_codec:
+assert.equal(mlCall("ml_init_pack", TE2.encode(JSON.stringify({ model_src: '(ml-model (:arch "linear") (:hidden-dims ()))', world_priors_json: "{" }))).ok, false, "Malformed world_priors_json must fail closed");
+assert.equal(mlCall("ml_init_pack", TE2.encode(JSON.stringify({ model_src: '(ml-model (:arch "linear") (:hidden-dims ()))', world_priors_json: 17 }))).ok, false, "Wrong-type numeric world_priors_json must fail closed");
+// M5: Requesting max_train=480 from 1500-row starter pack must yield exact 480 train rows (no stride-rounding drop to 375!)
+const mlSplit480 = whCall("wh_extract_ml_split", TE2.encode(JSON.stringify({
+  engagement_events_b64: e1500B64, max_train: 480, max_val: 160,
+})), 524288);
+assert.equal(mlSplit480.ok, true);
+assert.equal(mlSplit480.train.length, 480, `Expected exact 480 train rows, got ${mlSplit480.train.length}`);
+assert.equal(mlCall("ml_check_config", TE2.encode('(ml-model (:arch "linear") (:hidden-dims ())) (unknown)')).ok, false, "Trailing forms in model.aln must fail closed");
+assert.equal(mlCall("ml_check_config", TE2.encode('(ml-model (:lr 0.01) (:lr 0.05))')).ok, false, "Duplicate directive in model.aln must fail closed");
+assert.equal(mlCall("ml_check_config", TE2.encode('(ml-model (:lr 1e-39))')).ok, true, "Positive sub-1e-38 scientific lr (1e-39) must parse cleanly");
+assert.equal(mlCall("ml_train_step", TE2.encode(JSON.stringify({
+  pack_b64: recB64, batch: [[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 2, 0, 0]], lr: 0.035, optimizer: "adamw",
+}))).ok, false, "Non-binary label (2) must fail closed in ml_train_step");
+assert.equal(mlCall("ml_train_step", TE2.encode(JSON.stringify({
+  pack_b64: recB64, batch: mlSplit.train.slice(0, 4), lr: 0.035, optimizer: "adamw", opt_state_b64: 12345,
+}))).ok, false, "Non-string opt_state_b64 must fail closed instead of silently resetting AdamW");
+// Overflowing forward logits (+Inf with y=1) must fail closed instead of yielding zero loss/grad!
+assert.equal(mlCall("ml_train_step", TE2.encode(JSON.stringify({
+  pack_b64: recB64, batch: [[1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 1, 1, 1]], lr: 0.035, optimizer: "adamw",
+}))).ok, false, "Forward f32 logit overflow must fail closed in ml_train_step");
+assert.equal(mlCall("ml_eval_split", TE2.encode(JSON.stringify({
+  pack_b64: recB64, rows: [[1e40, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1, 0, 0]],
+}))).ok, false, "Out-of-f32-range feature (1e40) must fail closed before narrowing");
+// M21: Tampered metadata (eng_cfg.in_dim = 9 or malformed feat_mask) with valid CRC must be rejected by alnm_codec!
+{
+  const crcTbl = (() => {
+    const t = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0x82f63b78 ^ (c >>> 1)) : (c >>> 1);
+      t[i] = c >>> 0;
+    }
+    return t;
+  })();
+  const crc32c = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTbl[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const rewriteMeta = (origBuf, mutFn) => {
+    const mlen = origBuf.readUInt32LE(20);
+    const meta = JSON.parse(origBuf.subarray(44, 44 + mlen).toString("utf8"));
+    mutFn(meta);
+    const newMeta = Buffer.from(JSON.stringify(meta), "utf8");
+    const out = Buffer.concat([origBuf.subarray(0, 44), newMeta, origBuf.subarray(44 + mlen)]);
+    out.writeUInt32LE(newMeta.length, 20);
+    out.writeUInt32LE(crc32c(out.subarray(0, out.length - 4)), out.length - 4);
+    return out;
+  };
+  const badInDim = rewriteMeta(Buffer.from(packBytes.recsys_pretrained), (m) => { m.eng_cfg.in_dim = 9; });
+  assert.equal(mlCall("ml_validate_pack", badInDim).ok, false, "Contradictory eng_cfg.in_dim=9 must fail validation");
+  const badMask = rewriteMeta(Buffer.from(packBytes.recsys_pretrained), (m) => { m.feat_mask = [2, 1, 1, 1, 1, 1, 1, 1]; });
+  assert.equal(mlCall("ml_validate_pack", badMask).ok, false, "Non-binary feat_mask must fail validation");
 }
 
 // Pinned 10-candidate feature & score parity + GET /api/feed?candidates=1 canonical raw caption_len check!
@@ -1351,7 +1484,97 @@ osUiTest.setWorkspaceMode("split");
 osUiTest.refresh();
 assert(fakeOsIds.get("pg-os-tick-badge").textContent.includes("AlienOS b2"), "AlienOS top bar badge must render live boot_id");
 assert.equal(fakeOsIds.get("pg-os-health-strip").children.length, 5, "Domain health strip must render all 5 live pills");
-console.log("[PASS] 14. AlienOS stateful kernel governance, CAS VFS, AI one-shot caps, op_revoked, framed_ro sticky reboot & UI verified");
+
+// H1 & H2 regressions: per-domain DB capability gating (alienai / alienpic-ui) & boot-bound AI Confirm invalidation across reboot!
+{
+  const osGatedEng = await createPlaygroundEngine({
+    compilerWasmBytes: compBytes,
+    backendWasmBytes: backBytes,
+    storage: new Map(),
+    osGate: {
+      getBootId: () => osHost.getBootId(),
+      checkDbRead: (label, dom = "workbench") => osHost.checkDbRead(label, dom),
+      checkDbWrite: (label, dom = "workbench") => osHost.checkDbWrite(label, dom),
+      authorizeConfirmedLike: (rec) => osHost.authorizeConfirmedLike(rec),
+      authorizeConfirmedDraft: (rec) => osHost.authorizeConfirmedDraft(rec),
+    },
+  });
+  await osGatedEng.init(backendSrc);
+  const aiSlot = osHost.findSlot("alienai", "o_db", 1);
+  assert(aiSlot, "alienai must initially hold o_db R slot");
+  assert.equal((await osGatedEng.request({ method: "GET", path: "/api/feed", callerDomain: "alienai" })).status, 200);
+  // Read-only POST /api/aql under dom:alienai is classified as read-only and succeeds with alienai's o_db R slot!
+  assert.equal((await osGatedEng.request({
+    method: "POST", path: "/api/aql", body: JSON.stringify({ aql: "(tables)" }), callerDomain: "alienai",
+  })).status, 200, "Read-only AQL under dom:alienai must succeed with o_db R slot");
+  assert.equal(osHost.revokeSlot(aiSlot).ok, true);
+  assert.equal((await osGatedEng.request({ method: "GET", path: "/api/feed", callerDomain: "alienai" })).status, 403, "Revoking alienai o_db R slot must deny alienai DB reads");
+  assert.equal((await osGatedEng.request({
+    method: "POST", path: "/api/aql", body: JSON.stringify({ aql: "(tables)" }), callerDomain: "alienai",
+  })).status, 403, "Revoking alienai o_db R slot must deny alienai AQL reads");
+  assert.equal((await osGatedEng.request({ method: "GET", path: "/api/feed", callerDomain: "workbench" })).status, 200, "Workbench DB read must remain unaffected");
+  assert.equal((await osGatedEng.request({ method: "GET", path: "/api/feed", callerDomain: "typo_domain" })).status, 403, "Explicit unknown callerDomain must fail closed with 403 (never fall back to workbench)");
+
+  // H1 Warehouse path: revoking alienai's o_dw R slot must deny alienai Warehouse queries while workbench queries still succeed!
+  const osGatedWh = createWarehouseClient({
+    deltaStore: mockDeltaStore,
+    osCheckOp: (op, meta = {}) => {
+      const dom = meta && Object.prototype.hasOwnProperty.call(meta, "callerDomain") ? meta.callerDomain : "workbench";
+      return osHost.checkDwRead(op, dom);
+    },
+    createWorker: (gen) => {
+      let dead = false;
+      let wEpoch = 1, wRev = 0;
+      const w = {
+        onmessage: null, onerror: null, terminate() { dead = true; },
+        postMessage(msg) {
+          if (dead) return;
+          setTimeout(() => {
+            if (dead) return;
+            if (msg.type === "INIT" || msg.type === "LOAD_CATALOG") {
+              wEpoch = msg.resetEpoch; wRev = msg.catalogRev;
+            }
+            w.onmessage?.({ data: { id: msg.id, type: msg.type, workerGen: gen, resetEpoch: wEpoch, catalogRev: wRev, ok: true, data: { ok: true, rows: [[1]] }, ms: 1 } });
+          }, 2);
+        },
+      };
+      return w;
+    },
+  });
+  await osGatedWh.init({ usersBytes: packBytes.users_dim_200, accountBytes: packBytes.account_events_500, engagementBytes: packBytes.engagement_events_1500 });
+  const aiDwSlot = osHost.findSlot("alienai", "o_dw", 1);
+  assert(aiDwSlot, "alienai must initially hold o_dw R slot");
+  assert.equal((await osGatedWh.queryAql("(tables)", { callerDomain: "alienai" })).ok, true);
+  assert.equal(osHost.revokeSlot(aiDwSlot).ok, true);
+  await assert.rejects(() => osGatedWh.queryAql("(tables)", { callerDomain: "alienai" }), /ERR_REVOKED/i, "Revoking alienai o_dw R slot must deny alienai Warehouse queries");
+  await assert.rejects(() => osGatedWh.queryAql("(tables)", { callerDomain: "" }), /ERR_UNKNOWN_DOMAIN/i, "Explicit empty callerDomain must fail closed (never default to workbench)");
+  await assert.rejects(() => osGatedWh.queryAql("(tables)", { callerDomain: null }), /ERR_UNKNOWN_DOMAIN/i, "Explicit null callerDomain must fail closed (never default to workbench)");
+  await assert.rejects(() => osGatedWh.queryAql("(tables)", { callerDomain: "bogus_dom" }), /ERR_UNKNOWN_DOMAIN/i, "Explicit unknown callerDomain must fail closed");
+  await assert.rejects(() => osGatedWh.queryAql("(tables)", { callerDomain: "constructor" }), /ERR_UNKNOWN_DOMAIN/i, "Inherited Object.prototype property name must fail closed with ERR_UNKNOWN_DOMAIN");
+  assert.equal((await osGatedWh.queryAql("(tables)", { callerDomain: "workbench" })).ok, true, "Workbench Warehouse queries must remain unaffected");
+  osGatedWh.close();
+  const uiSlot = osHost.findSlot("alienpic-ui", "o_db", 2);
+  assert(uiSlot, "alienpic-ui must initially hold o_db W slot");
+  assert.equal(osHost.revokeSlot(uiSlot).ok, true);
+  assert.equal((await osGatedEng.request({ method: "POST", path: "/api/posts/24/like", callerDomain: "alienpic-ui" })).status, 403, "Revoking alienpic-ui o_db W slot must deny UI likes");
+  assert.equal(osHost.restoreDefaults().ok, true);
+
+  // H2: Pending AI Confirm token created before OS reboot MUST be rejected after reboot even if DB state is unchanged!
+  const preBootTok = osGatedEng.createPendingConfirmToken({
+    action: "like_post", normalizedArgs: { post_id: 24 }, llmGenId: 9, osBootId: osHost.getBootId(),
+  });
+  const preDraftTok = osGatedEng.createPendingConfirmToken({
+    action: "draft_caption", normalizedArgs: { world: "Europa", caption: "hi" }, llmGenId: 9, osBootId: osHost.getBootId(),
+  });
+  const rb = osHost.rebootOs();
+  assert.equal(rb.ok, true);
+  const postBootLike = await osGatedEng.executeConfirmedLike(preBootTok.nonce, { postId: 24, llmGenId: 9 });
+  assert.equal(postBootLike.ok, false, "Pending like_post approval must NOT survive an AlienOS reboot");
+  const postBootDraft = osGatedEng.executeConfirmedDraft(preDraftTok.nonce, { world: "Europa", caption: "hi", llmGenId: 9 });
+  assert.equal(postBootDraft.ok, false, "Pending draft_caption approval must NOT survive an AlienOS reboot");
+  osGatedEng.close();
+}
+console.log("[PASS] 14. AlienOS stateful kernel governance, CAS VFS, AI one-shot caps, per-domain gating, boot-bound approvals, op_revoked, framed_ro sticky reboot & UI verified");
 
 // 15. AlienOS 2-Phase Staged Linear IPC (ERR_MOVED) & Live Multi-Domain Crash/Supervisor Respawn.
 // 15a. Built-in use-after-move proof inside alien_os.wasm
@@ -1604,7 +1827,7 @@ const {
     '{"ok":true,"principals":{"init":{"dom":"init","gen":1,"tok":"t1"},"shell":{"dom":"shell","gen":1,"tok":"t2"}}}'
   );
   const okReadJson = new TextEncoder().encode(
-    '{"ok":true,"output":{"items":[],"next_cursor":"","truncated":false,"tick":1,"framed_ro":true},"effects":[]}'
+    '{"ok":true,"output":{"obj":"o_sysinfo","valid":true,"rights":33,"rows":[],"items":[],"next_cursor":"","truncated":false,"tick":1,"framed_ro":true},"effects":[]}'
   );
   function uleb(v) {
     const out = [];
@@ -1771,6 +1994,75 @@ const {
       assert.equal(r3.faulted, false);
       assert.equal(revTrapHost.getWasmStats().kernelFaulted, false);
       assert.equal(revTrapHost.checkDbWrite("after_trap").ok, false, "o_db must stay revoked after trap recovery");
+
+      // (f5) H3: Individually revoked durable slot (revokeSlot) MUST remain revoked across real alien_os.wasm trap recovery!
+      const slotTrapHost = await createAlienOsHost({ osWasmBytes, framedReadOnly: false });
+      const wbDbSlot = slotTrapHost.findSlot("workbench", "o_db", 2);
+      assert(wbDbSlot, "workbench must initially hold o_db W slot");
+      assert.equal(slotTrapHost.revokeSlot(wbDbSlot).ok, true);
+      assert.equal(slotTrapHost.checkDbWrite("before_slot_trap").ok, false, "Revoked workbench o_db slot must deny writes");
+      trapNextExec = true;
+      const r5 = slotTrapHost.execAs("shell", "clock_ns", []);
+      assert.equal(r5.ok, false);
+      assert.equal(r5.recovered, true, "Trap recovery with opRevokedSlots must succeed cleanly");
+      assert.equal(slotTrapHost.checkDbWrite("after_slot_trap").ok, false, "Individually revoked workbench o_db slot MUST remain revoked after trap recovery");
+      // Explicit operator reboot intentionally clears revocations while keeping framed_ro sticky (Lean M24 parity!)
+      assert.equal(slotTrapHost.rebootOs().ok, true);
+      assert.equal(slotTrapHost.checkDbWrite("after_explicit_reboot").ok, true, "Explicit operator reboot restores clean default caps");
+      // (f6) Codex M3: Deriving a duplicate grant & revoking ONLY the derived slot must NOT revoke the surviving default grant across trap recovery!
+      const initDbG = slotTrapHost.findSlot("init", "o_db", 32);
+      const dupDer = slotTrapHost.execAs("init", "cap_derive", [initDbG, "workbench", 35, 0, "", "/dev/db"]);
+      assert.equal(dupDer.ok, true);
+      assert.equal(slotTrapHost.revokeSlot(dupDer.output).ok, true);
+      trapNextExec = true;
+      const r6 = slotTrapHost.execAs("shell", "clock_ns", []);
+      assert.equal(r6.recovered, true);
+      assert.equal(slotTrapHost.checkDbWrite("surviving_default_after_dup_revoke").ok, true, "Surviving default grant must remain usable after revoking a duplicate derived slot");
+      // (f6b) Opus V23 M1: Respawned domain's re-minted default slot revoked via revokeSlot() MUST stay revoked across a subsequent trap recovery!
+      assert.equal((await slotTrapHost.crashDomain("alienai")).ok, true);
+      const aiRespawnedDb = slotTrapHost.findSlot("alienai", "o_db", 1);
+      assert(aiRespawnedDb, "respawned alienai must hold re-minted default o_db R slot");
+      assert.equal(slotTrapHost.revokeSlot(aiRespawnedDb).ok, true);
+      trapNextExec = true;
+      const r6b = slotTrapHost.execAs("shell", "clock_ns", []);
+      assert.equal(r6b.recovered, true);
+      assert.equal(slotTrapHost.checkDbRead("after_respawn_revoke_trap", "alienai").ok, false, "Revoked default slot on respawned domain MUST stay revoked across trap recovery");
+      // (f7) Codex H1: Trap occurring inside revokeSlot()'s post-revoke snapshot AFTER cap_revoke succeeds MUST preserve revocation!
+      {
+        let trapAfterRevoke = false;
+        let sawCapRevoke = false;
+        const origInst2 = WebAssembly.Instance;
+        WebAssembly.Instance = function WrappedInst2(mod, imports) {
+          const real = new origInst2(mod, imports);
+          const wrap = {};
+          for (const k of Object.keys(real.exports)) wrap[k] = real.exports[k];
+          const origExec2 = wrap.os_k_exec;
+          wrap.os_k_exec = function (inp, inl) {
+            const txt = new TextDecoder().decode(new Uint8Array(wrap.memory.buffer, inp, Number(inl)));
+            if (trapAfterRevoke && sawCapRevoke) {
+              trapAfterRevoke = false;
+              sawCapRevoke = false;
+              throw new WebAssembly.RuntimeError("simulated trap during post-revoke snapshot");
+            }
+            const rc = origExec2(inp, inl);
+            if (trapAfterRevoke && txt.includes('"cap_revoke"')) sawCapRevoke = true;
+            return rc;
+          };
+          return { exports: wrap };
+        };
+        try {
+          const midTrapHost = await createAlienOsHost({ osWasmBytes, framedReadOnly: false });
+          const wbSlot = midTrapHost.findSlot("workbench", "o_db", 2);
+          assert(wbSlot);
+          trapAfterRevoke = true;
+          const rvMid = midTrapHost.revokeSlot(wbSlot);
+          assert.equal(rvMid.ok, true, `revokeSlot with post-revoke trap recovery must verify & hold revocation: ${rvMid.error}`);
+          assert.equal(midTrapHost.getBootId(), 2, "Post-revoke trap must have recovered onto boot 2");
+          assert.equal(midTrapHost.checkDbWrite("after_mid_revoke_trap").ok, false, "Revoked default slot MUST stay revoked when trap fires during post-revoke refreshSnapshot");
+        } finally {
+          WebAssembly.Instance = origInst2;
+        }
+      }
       assert.equal(revTrapHost.vfsRead("shell", "/etc/motd").ok, true, "Unrevoked o_vfs must stay usable after trap recovery");
 
       // (f4) opRevokedObjs + sticky framed_ro latched afterwards
@@ -2013,7 +2305,12 @@ console.log("[PASS] 16. Uniform Wasm32 host hardening (pointer bounds/overlap/re
   await assert.rejects(() => decodeShareHash("#pg1=a"), /Invalid base64url/i);
   const uiSnap = { tab: "ui", ws: "playground", ui: ";; custom ui share test\n" };
   assert.deepEqual(await decodeShareHash(await encodeShareHash(uiSnap)), { v: 1, ...uiSnap });
-  // Zip-bomb DoS test: compress 64 KiB of zeros (tiny compressed size, >16 KiB decompressed) -> MUST reject!
+  // M2: Verify the ACTUAL shipped 20.7 KiB alienpic_live.aln file round-trips cleanly via encodeShareHash/decodeShareHash!
+  const shippedUiSnap = { tab: "ui", ws: "playground", ui: uiSrc };
+  const shippedUiHash = await encodeShareHash(shippedUiSnap);
+  assert(shippedUiHash.startsWith("#pg1z=") && shippedUiHash.length <= 24576, `Shipped UI share hash must fit cap (got ${shippedUiHash.length} chars)`);
+  assert.deepEqual(await decodeShareHash(shippedUiHash), { v: 1, ...shippedUiSnap }, "Actual shipped alienpic_live.aln must roundtrip cleanly");
+  // Zip-bomb DoS test: compress >32 KiB of zeros (tiny compressed size, >SHARE_MAX_DECODED_BYTES decompressed) -> MUST reject!
   if (typeof CompressionStream === "function") {
     const bigZeros = new TextEncoder().encode(JSON.stringify({ v: 1, tab: "ui", ui: "a".repeat(SHARE_MAX_DECODED_BYTES + 8192) }));
     const cs = new CompressionStream("deflate-raw");
@@ -2028,7 +2325,7 @@ console.log("[PASS] 16. Uniform Wasm32 host hardening (pointer bounds/overlap/re
     let bin = ""; for (let i = 0; i < zBuf.length; i++) bin += String.fromCharCode(zBuf[i]);
     const bombHash = "#pg1z=" + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
     assert(bombHash.length < 256, "Zip-bomb test payload should be small on the wire");
-    await assert.rejects(() => decodeShareHash(bombHash), /exceeds 16384 B cap/i);
+    await assert.rejects(() => decodeShareHash(bombHash), /exceeds 32768 B cap/i);
   }
   assert(html.includes('id="pg-share-btn"'), "index.html must expose zero-server Share button");
   assert(html.includes('aria-live="polite"'), "index.html status bar must expose aria-live=polite");

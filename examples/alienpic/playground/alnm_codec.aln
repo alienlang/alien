@@ -124,7 +124,7 @@
              (sc (if (f64> amax 1e-12) (f64/ amax 127.0) 1e-7))
              (inv (f64/ 1.0 sc))
              ((q1 !strbuf) (q8-row-pack v base 0 cols inv qsb))
-             ((s1 !strbuf) (strbuf-push-str! ssb (enc-u32 (bc/f32-rounded-to-bits sc)))))
+             ((s1 !strbuf) (strbuf-push-str! ssb (enc-u32 (bc/f32-to-bits sc)))))
         (q8-mat-loop v (fx+ r 1) rows cols q1 s1))))
 
   ;; Quantize a rank-2 [rows, cols] f32-vec matrix using symmetric per-row q8_row.
@@ -368,20 +368,47 @@
              nil))
           (t nil)))))
 
-  ;; Validate kind=1 (recsys_bundle) metadata.
+  ;; Validate optional 8-element binary feat_mask (every entry strictly fixnum 0 or 1).
+  (def- check-feat-mask ((fm any) (i i64)) -> bool
+    (cond
+      ((fx>= i 8) t)
+      ((not (fixnump (at fm i))) nil)
+      ((or (fx= (at fm i) 0) (fx= (at fm i) 1)) (check-feat-mask fm (fx+ i 1)))
+      (t nil)))
+
+  ;; Validate kind=1 (recsys_bundle) metadata strictly against implemented model architecture, dims, structure, and mask.
   (def- validate-recsys-meta ((meta (map str any))) -> (res/Result bool str)
     (let* ((ecfg (get-or meta "eng_cfg" nil))
            (vcfg (get-or meta "vir_cfg" nil))
-           (wp (get-or meta "world_priors" nil)))
+           (wp (get-or meta "world_priors" nil))
+           (fm (get-or meta "feat_mask" nil)))
       (if (or (not (mapp ecfg)) (not (mapp vcfg)))
         (res/Err "alnm: recsys_bundle requires eng_cfg and vir_cfg objects")
         (let* ((arch (json/json-get-str ecfg "arch" ""))
                (edims (get-or ecfg "hidden_dims" nil))
                (vdims (get-or vcfg "hidden_dims" nil))
-               (xl (json/json-get-int ecfg "cross_layers" 0)))
+               (xl (json/json-get-int ecfg "cross_layers" 0))
+               (ein (get-or ecfg "in_dim" 8))
+               (eout (get-or ecfg "out_dim" 1))
+               (estruc (get-or ecfg "structure" "parallel"))
+               (varch (get-or vcfg "arch" "mlp"))
+               (vin (get-or vcfg "in_dim" 8))
+               (vout (get-or vcfg "out_dim" 2)))
           (cond
             ((not (or (equal arch "dcnv2") (equal arch "mlp") (equal arch "linear")))
              (res/Err "alnm: invalid eng_cfg.arch"))
+            ((not (and (fixnump ein) (fx= ein 8)))
+             (res/Err "alnm: eng_cfg.in_dim must be 8"))
+            ((not (and (fixnump eout) (fx= eout 1)))
+             (res/Err "alnm: eng_cfg.out_dim must be 1"))
+            ((and (equal arch "dcnv2") (not (and (stringp estruc) (equal estruc "parallel"))))
+             (res/Err "alnm: dcnv2 eng_cfg.structure must be \"parallel\""))
+            ((not (and (stringp varch) (equal varch "mlp")))
+             (res/Err "alnm: vir_cfg.arch must be \"mlp\""))
+            ((not (and (fixnump vin) (fx= vin 8)))
+             (res/Err "alnm: vir_cfg.in_dim must be 8"))
+            ((not (and (fixnump vout) (fx= vout 2)))
+             (res/Err "alnm: vir_cfg.out_dim must be 2"))
             ((and (equal arch "dcnv2") (or (fx< xl 1) (fx> xl 2)))
              (res/Err "alnm: dcnv2 cross_layers must be 1..2"))
             ((and (or (equal arch "dcnv2") (equal arch "mlp"))
@@ -395,6 +422,8 @@
              (res/Err "alnm: vir_cfg.hidden_dims must have 1..4 layers in 1..32"))
             ((and (not (null wp)) (or (not (mapp wp)) (not (check-world-priors-loop (map-keys wp) wp))))
              (res/Err "alnm: world_priors must map world names to finite numbers in [0, 1]"))
+            ((and (not (null fm)) (or (not (vecp fm)) (not (fx= (len fm) 8)) (not (check-feat-mask fm 0))))
+             (res/Err "alnm: feat_mask must be an 8-element binary array of 0/1"))
             (t (res/Ok t)))))))
 
   ;; Extract f64 number from JSON map (accepting both f64 and i64 literals).
