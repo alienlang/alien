@@ -273,6 +273,12 @@
            ((r/Ok _) 1.0)
            ((r/Err msg0) (if (equal msg0 "sharm: invalid wavefront samples or fit budget") 0.0 1.0))))))))
 
+;; Verifies atan precision near tan(pi/8) via Brewster angle atan(1 + sqrt(2)) = 3*pi/8 and atan(sqrt(2) - 1) = pi/8.
+(def- brewster-atan-error () -> f64
+  (let ((a (ok (o/optics-brewster-angle 1.0 2.414213562373095)))
+        (b (ok (o/optics-brewster-angle 2.414213562373095 1.0))))
+    (num/max-f (num/abs (f64- a 1.1780972450961724)) (num/abs (f64- b 0.39269908169872414)))))
+
 ;; Supports individual baseline reproductions and also runs as part of the cross-target transcript.
 (def review-residual ((id i64)) -> f64
   (case id
@@ -280,16 +286,17 @@
     ((1) (opaque-error (otto-te) 0.5 1.0))
     ((2) (tunnel-error 1.8e-6))
     ((3) (tunnel-error 2e-6))
-    (t (fit-cap-error))))
+    ((4) (fit-cap-error))
+    (t (brewster-atan-error))))
 
 ;; Fails an individual review regression so each is independently reproducible on the old implementation.
 (def main-review ((id i64)) -> f64
-  (check (cat "sharm/optics review case " (str id)) (review-residual id) 1e-13))
+  (check (cat "sharm/optics review case " (str id)) (review-residual id) (if (fx= id 5) 1e-15 1e-13)))
 
-;; Checks all Otto branches and both sides of the fitting mode cap during transcript parity.
+;; Checks all Otto branches, fitting cap, and Brewster atan precision during transcript parity.
 (def- review-regressions () -> f64
   (num/max-f (num/max-f (main-review 0) (main-review 1))
-    (num/max-f (main-review 2) (num/max-f (main-review 3) (main-review 4)))))
+    (num/max-f (main-review 2) (num/max-f (main-review 3) (num/max-f (main-review 4) (main-review 5))))))
 
 ;; Records the full IEEE coefficient and optics transcript, separate from rounded residual reporting.
 (def main () -> str

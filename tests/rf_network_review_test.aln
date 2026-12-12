@@ -71,6 +71,45 @@
              (r/err-p (net/rf-touchstone-parse "# R -1 RI\n1 0 0" 1 lim)))
       "RF_OPTIONS_REVIEW_OK" (error "Touchstone option value or validation mismatch"))))
 
-;; All four independent probes also run as one transcript in the library package gate.
+;; Deterministic LCG step matching the close-impedance 4-port renormalization regression.
+(def- renorm-nx ((s i64)) -> i64
+  (fxand (fx+ (fx* (fxand s 2147483647) 1103515245) 12345) 2147483647))
+
+;; Fills a passive-scale 4-port S-matrix with 32 deterministic lanes in [-0.45, 0.45].
+(def- renorm-mat ((s i64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 32) out
+    (let ((s1 (renorm-nx s)))
+      (renorm-mat s1 (fx+ i 1)
+        (f64-vec-set out i (f64* 0.45 (f64- (f64* 2.0 (f64/ (f64 s1) 2147483648.0)) 1.0)))))))
+
+;; Returns max absolute lane difference between two 32-lane 4-port matrices.
+(def- max-diff32 ((a f64-vec) (b f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx= i 32) acc
+    (let ((d (num/abs (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))
+      (max-diff32 a b (fx+ i 1) (if (f64> d acc) d acc)))))
+
+;; Verifies close-impedance 4-port rf-renorm-s (eps ~ 1e-4) against S->Z->S at <= 1e-14 (catches D^-1 cancellation).
+(def- check-renorm-loop ((k i64) (s i64) (lim net/RfLimits)) -> bool
+  (if (fx= k 40) t
+    (let* ((s1 (renorm-nx s)) (s2 (renorm-nx s1))
+           (eps (f64* 1.0001e-4 (f64+ 1.0 (f64* 0.02 (f64 (fxmod k 5))))))
+           (m (renorm-mat s1 0 (f64-vec-make 32 0.0)))
+           (o (f64+ 20.0 (f64* 80.0 (f64/ (f64 s2) 2147483648.0))))
+           (old (f64-vec-from-list (list o o o o)))
+           (new (f64-vec-from-list (list (f64* o (f64+ 1.0 eps)) (f64* o (f64- 1.0 eps))
+                                         (f64* o (f64+ 1.0 (f64* 3.0 eps))) (f64* o (f64- 1.0 (f64* 2.0 eps))))))
+           (direct (ok (net/rf-renorm-s m 4 old new lim)))
+           (via-z (ok (net/rf-z-to-s (ok (net/rf-s-to-z m 4 old lim)) 4 new lim)))
+           (back (ok (net/rf-renorm-s direct 4 new old lim))))
+      (and (f64< (max-diff32 direct via-z 0 0.0) 1e-14)
+           (f64< (max-diff32 back m 0 0.0) 1e-14)
+           (check-renorm-loop (fx+ k 1) s2 lim)))))
+
+;; Checks 4-port renormalization accuracy when old and new impedances differ by ~1e-4.
+(def check-renorm-close () -> str
+  (if (check-renorm-loop 0 4242 (net/rf-default-limits))
+    "RF_RENORM_CLOSE_OK" (error "close-impedance 4-port rf-renorm-s lost precision")))
+
+;; All five independent probes also run as one transcript in the library package gate.
 (def main () -> str
-  (cat (check-deembed) " " (check-line) " " (check-rank) " " (check-options) " ALL_TESTS_PASSED"))
+  (cat (check-deembed) " " (check-line) " " (check-rank) " " (check-options) " " (check-renorm-close) " ALL_TESTS_PASSED"))
