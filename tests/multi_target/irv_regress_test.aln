@@ -832,7 +832,16 @@
                "       (if (fx= left 3) (u8-vec-set r0 (fx+ dst 2) (u8-vec-ref r0 (fx+ src 2))) r0)))\n"
                "    ((fx= left 1) (u8-vec-set ring dst (u8-vec-ref ring src)))\n"
                "    (t ring)))\n"
-               "(def main () -> i64 (u8-vec-ref (copy-u32 (u8-vec-make 32 7) 0 8 11) 18))\n"))))
+               "(def main () -> i64 (u8-vec-ref (copy-u32 (u8-vec-make 32 7) 0 8 11) 18))\n"))
+    (cons "x64 fpx block split re-coalesces alloc-batch across l.fma / l.f16 (r12 headroom)"
+          (cat "(def- fma-box-batch ((a f64) (b f64) (c f64) (h i64)) -> (list any)\n"
+               "  (let* ((x0 (f64-fma a b c)) (b0 (cons x0 nil))\n"
+               "         (x1 (f64-fma x0 b a)) (b1 (cons x1 b0))\n"
+               "         (x2 (f32-fma x1 a c)) (b2 (cons x2 b1))\n"
+               "         (x3 (f16-bits->f32 h)) (b3 (cons x3 b2))\n"
+               "         (x4 (f64-fma x2 x3 c)))\n"
+               "    (cons x4 b3)))\n"
+               "(def main () (fma-box-batch 1.5 2.25 0.5 15360))\n"))))
 
 ;; `alien-ir-verify --file` (plus `--arch aarch64`) accepts each inline source of `cases`, written into `tmp`.
 (def- irvr-src-lane ((cases (list (pair str str))) (tmp str) (i i64)) -> bool (!io !fs !exec)
