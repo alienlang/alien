@@ -2453,20 +2453,18 @@ fun xaGtypLamArgProvisional(e: Any?, ta: Any?, tk: Any?, dyn: Any?): Any? {
 }
 
 // Unifies builtin call arguments, skipping unconstrained actuals before consulting the signature table.
-// `symbol-to-string` also accepts the bool and nil singletons alongside symbols.
+// `symbol-to-string` also accepts the bool and nil singletons alongside symbols, and open unification
+// variables stay unbound against widening numeric supertypes (`int`/`num`) so they are not over-widened.
 fun xaGtypChkBiArgs(hn: Any?, argc: Any?, args: Any?, idx: Any?, state: Any?, dyn: Any?): Any? {
     if (args == null) {
         return dyn
     } else {
         val ta = args.first
         val tk = if (ta == null) null else xaGtypNormBase(xaTypBuiltinArgType(hn, argc, idx))
+        val da = if (tk == null) null else xaGtypDeref(ta, dyn.first)
         if (tk == null ||
-            (hn == "symbol-to-string" &&
-                argc == 1L &&
-                run {
-                    val da = xaGtypDeref(ta, dyn.first)
-                    (da == "bool" || da == "nil")
-                })) {
+            ((tk == "int" || tk == "num") && pairp(da) && da.first == "uv") ||
+            (hn == "symbol-to-string" && argc == 1L && (da == "bool" || da == "nil"))) {
             return xaGtypChkBiArgs(hn, argc, args.second, idx + 1L, state, dyn)
         } else {
             val ur = xaGtypCompatOne(ta, tk, dyn)

@@ -2032,20 +2032,18 @@ func xaGtypLamArgProvisional(_ e: Any?, _ ta: Any?, _ tk: Any?, _ dyn: Any?) -> 
 }
 
 /// Unifies builtin call arguments, skipping unconstrained actuals before consulting the signature table.
-/// `symbol-to-string` also accepts the bool and nil singletons alongside symbols.
+/// `symbol-to-string` also accepts the bool and nil singletons alongside symbols, and open unification
+/// variables stay unbound against widening numeric supertypes (`int`/`num`) so they are not over-widened.
 func xaGtypChkBiArgs(_ hn: Any?, _ argc: Any?, _ args: Any?, _ idx: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     if args == nil {
         return dyn
     } else {
         let ta = args.0
         let tk = (ta == nil ? nil : xaGtypNormBase(xaTypBuiltinArgType(hn, argc, idx)))
+        let da = (tk == nil ? nil : xaGtypDeref(ta, dyn.0))
         if (tk == nil ||
-            (hn == "symbol-to-string" &&
-                argc == 1 &&
-                ({
-                    let da = xaGtypDeref(ta, dyn.0)
-                    return (da == "bool" || da == "nil")
-                }()))) {
+            ((tk == "int" || tk == "num") && pairp(da) && da.0 == "uv") ||
+            (hn == "symbol-to-string" && argc == 1 && (da == "bool" || da == "nil"))) {
             return xaGtypChkBiArgs(hn, argc, args.1, idx + 1, state, dyn)
         } else {
             let ur = xaGtypCompatOne(ta, tk, dyn)
