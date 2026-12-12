@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 100 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 101 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1711,16 +1711,27 @@ func xaDwsMerge(xs any, m any, acc any) any {
 	}
 }
 
+// Split leading `(51)`/`(191)` alignment ops off `insts`, returning `(rev-lead . rest)`.
+func xaDwsSplitAlignPrefix(insts any, acc any) any {
+	if (pairp(insts) &&
+		pairp(alHead(insts)) &&
+		(alEqual(alHead(insts), []any{51}) || alEqual(alHead(insts), []any{191}))) {
+		return xaDwsSplitAlignPrefix(alTail(insts), alCons(alHead(insts), acc))
+	} else {
+		return alCons(acc, insts)
+	}
+}
+
 // The `-O2` (`o2` true) or `-O1` production peephole of marked IR `insts`, statement labels kept in place.
 func xaDwsPeep(insts any, o2 any) any {
-	sp := xaDwsSplit(alTail(alTail(insts)), nil, nil, map[any]any{})
-	plain := alCons(alHead(insts), alHead(sp))
+	ap := xaDwsSplitAlignPrefix(insts, nil)
+	lead := alHead(ap)
+	body := alTail(ap)
+	sp := xaDwsSplit(alTail(alTail(body)), nil, nil, map[any]any{})
+	plain := alCons(alHead(body), alHead(sp))
 	res := func() any { if alTruthy(o2) { return xaPeepholeO2(plain) }; return xaPeephole(plain) }()
-	if pairp(res) {
-		return alCons(alHead(res), alCons(alHead(alTail(insts)), xaDwsMerge(alTail(res), alTail(sp), nil)))
-	} else {
-		return res
-	}
+	out := func() any { if pairp(res) { return alCons(alHead(res), alCons(alHead(alTail(body)), xaDwsMerge(alTail(res), alTail(sp), nil))) }; return res }()
+	return xaRevPrepend(lead, out)
 }
 
 // Checkpoint at the end of an AArch64 block's separately lowered instructions: the first instruction fused into the
