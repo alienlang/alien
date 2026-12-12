@@ -29,15 +29,15 @@
   (def finite-result ((x f64)) -> (res/Result f64 str)
     (if (finite? x) (res/Ok x) (res/Err "non-finite numerical result")))
 
-  ;; Computes the magnitude of a finite value.
+  ;; Computes the magnitude of a finite value with zero branches via IEEE-754 sign-bit clear.
   (def abs ((x f64)) -> f64
-    (if (f64< x 0.0) (f64- 0.0 x) x))
+    (bits->f64 (u64-and (f64->bits x) 9223372036854775807)))
 
-  ;; Chooses the smaller finite candidate without a generic numeric dispatch.
+  ;; Chooses the smaller finite candidate without a generic numeric dispatch (compiles to 1-insn vminsd).
   (def min-f ((x f64) (y f64)) -> f64
     (if (f64< x y) x y))
 
-  ;; Chooses the larger finite candidate without a generic numeric dispatch.
+  ;; Chooses the larger finite candidate without a generic numeric dispatch (compiles to 1-insn vmaxsd).
   (def max-f ((x f64) (y f64)) -> f64
     (if (f64> x y) x y))
 
@@ -50,9 +50,9 @@
     (let ((n (f64-vec-len v)))
       (and (fx> rows 0) (fx> cols 0) (fx= (fxmod n cols) 0) (fx= (fx/ n cols) rows))))
 
-  ;; Updates running max magnitude with one lane inline.
+  ;; Updates running max magnitude with one lane inline (branchless IEEE-754 sign-bit clear).
   (defmacro max-abs-lane (v i best)
-    `(let* ((_x (f64-vec-ref ,v ,i)) (_a (if (f64< _x 0.0) (f64- 0.0 _x) _x)))
+    `(let* ((_x (f64-vec-ref ,v ,i)) (_a (bits->f64 (u64-and (f64->bits _x) 9223372036854775807))))
        (if (f64> _a ,best) _a ,best)))
 
   ;; Finds the largest lane magnitude 4-wide (NaN lanes are skipped; callers validate finiteness separately).
@@ -69,47 +69,37 @@
   (def max-abs ((v f64-vec)) -> f64
     (max-abs-loop v 0 (f64-vec-len v) 0.0))
 
-  ;; Accumulates exact power-of-two steps moving v into [1, 2) while keeping |log2 s| <= 1000.
-  (def- unit-scale-loop ((v f64) (s f64) (e i64)) -> f64
-    (cond
-      ((and (f64> v 4294967296.0) (fx> e -968))
-       (unit-scale-loop (f64* v 2.3283064365386963e-10) (f64* s 2.3283064365386963e-10) (fx- e 32)))
-      ((and (f64< v 2.3283064365386963e-10) (fx< e 968))
-       (unit-scale-loop (f64* v 4294967296.0) (f64* s 4294967296.0) (fx+ e 32)))
-      ((and (not (f64< v 2.0)) (fx> e -1000)) (unit-scale-loop (f64* v 0.5) (f64* s 0.5) (fx- e 1)))
-      ((and (f64< v 1.0) (fx< e 1000)) (unit-scale-loop (f64* v 2.0) (f64* s 2.0) (fx+ e 1)))
-      (t s)))
-
   ;; Returns an exact power of two s with s * m near [1, 2) when the finite magnitude m lies outside
-  ;; [1e-100, 1e100], else 1.0; scale-free statistics multiply their data by s before squaring deviations.
+  ;; [1e-100, 1e100], else 1.0; O(1) IEEE-754 exponent extraction with |log2 s| clamped to 1000.
   (def unit-scale ((m f64)) -> f64
-    (if (and (finite? m) (f64> m 0.0) (or (f64< m 1e-100) (f64> m 1e100))) (unit-scale-loop m 1.0 0) 1.0))
-
-  ;; Steps s into [1, 2) by exact powers of two, counting the exponent.
-  (def- pow2-exp-loop ((s f64) (e i64)) -> i64
-    (cond
-      ((not (f64< s 4294967296.0)) (pow2-exp-loop (f64* s 2.3283064365386963e-10) (fx+ e 32)))
-      ((f64< s 2.3283064365386963e-10) (pow2-exp-loop (f64* s 4294967296.0) (fx- e 32)))
-      ((not (f64< s 2.0)) (pow2-exp-loop (f64* s 0.5) (fx+ e 1)))
-      ((f64< s 1.0) (pow2-exp-loop (f64* s 2.0) (fx- e 1)))
-      (t e)))
+    (if (and (finite? m) (f64> m 0.0) (or (f64< m 1e-100) (f64> m 1e100)))
+      (let* ((eb (u64-shr (f64->bits m) 52))
+             (t0
+               (cond
+                 ((u64> eb 2023) 23)
+                 ((u64< eb 23) 2023)
+                 (t (u64- 2046 eb)))))
+        (bits->f64 (u64-shl t0 52)))
+      1.0))
 
   ;; Returns floor(log2 s) for a finite s at or above the smallest normal (so the exact e of a unit-scale result
-  ;; s = 2^e), or 0 for any other s.
+  ;; s = 2^e), or 0 for any other s, in O(1) via IEEE-754 exponent extraction.
   (def pow2-exp ((s f64)) -> i64
-    (if (and (finite? s) (not (f64< s 2.2250738585072014e-308))) (pow2-exp-loop s 0) 0))
+    (if (and (finite? s) (not (f64< s 2.2250738585072014e-308)))
+      (let ((e (u64->i64 (u64-shr (f64->bits s) 52))))
+        (if (fixnump e) (fx- e 1023) 0))
+      0))
 
-  ;; Applies the remaining exponent d to v in exact steps of at most 2^32.
-  (def- scale2-loop ((v f64) (d i64)) -> f64
+  ;; Applies an out-of-range binary exponent in at most three exact normal power-of-two products.
+  (def- scale2-wide ((v f64) (d i64)) -> f64
     (cond
-      ((fx> d 32) (scale2-loop (f64* v 4294967296.0) (fx- d 32)))
-      ((fx< d -32) (scale2-loop (f64* v 2.3283064365386963e-10) (fx+ d 32)))
-      ((fx> d 0) (scale2-loop (f64* v 2.0) (fx- d 1)))
-      ((fx< d 0) (scale2-loop (f64* v 0.5) (fx+ d 1)))
-      (t v)))
+      ((fx> d 1023) (scale2-wide (f64* v 8.98846567431158e+307) (fx- d 1023)))
+      ((fx< d -1022) (scale2-wide (f64* v 2.004168360008973e-292) (fx+ d 969)))
+      (t (f64* v (bits->f64 (u64-shl (u64+ (u64 d) 1023) 52))))))
 
-  ;; Multiplies v by 2^d in power-of-two steps, so d may span more than one f64 exponent range; the result is
-  ;; exact unless it leaves the normal range (infinity, or a subnormal or zero). Any |d| > 2200 already
-  ;; saturates every finite v, so d is clamped there to bound the work.
+  ;; Multiplies v by 2^d in O(1) via IEEE-754 exponent construction; exact unless the result leaves the normal
+  ;; range (infinity, subnormal, or zero). Any |d| > 2200 already saturates every finite v.
   (def scale2 ((v f64) (d i64)) -> f64
-    (scale2-loop v (if (fx> d 2200) 2200 (if (fx< d -2200) -2200 d)))))
+    (if (and (fx>= d -1022) (fx<= d 1023))
+      (f64* v (bits->f64 (u64-shl (u64+ (u64 d) 1023) 52)))
+      (scale2-wide v (if (fx> d 2200) 2200 (if (fx< d -2200) -2200 d))))))
