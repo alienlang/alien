@@ -4266,6 +4266,7 @@ fun xaAirR2uEmit(fn: Any?, blocks: Any?, hbid: Long, preBid: Long, lbids: Any?, 
     val hcNm = if (needHc != null) xaAirOptLoopFreshBlk("_r2u_c", "", hbid, vt, emptyMap()) else null
     val pinsts = run {
         if (needHc != null) {
+            val kv = ic.second shr 3L
             xaAirListToVec(
                 xaAppendFast(
                     reverse(xaAirOptGvnPrefix(xaAirBlkInsts(pblk), 0L, xaAirBlkInsts(pblk).size, null)),
@@ -4273,8 +4274,8 @@ fun xaAirR2uEmit(fn: Any?, blocks: Any?, hbid: Long, preBid: Long, lbids: Any?, 
                         xaAirMkInst(
                             listOf(listOf(hcNm, "val")),
                             "h.const",
-                            listOf(listOf("imm-i", ic.second shr 3L)),
-                            listOf("fix"),
+                            listOf(listOf("imm-i", kv)),
+                            listOf("fix", listOf("range", kv, kv)),
                             null,
                             null
                         )
@@ -4891,7 +4892,7 @@ fun xaAirR2rlParamOf(vnm: Any?, ps: Any?, i0: Any?, ichk: Any?, i: Long): Long {
     }
 }
 
-private fun xaAirR2rlNoRegP(iv: List<Any?>, i: Long, n: Long): Any? {
+fun xaAirR2rlNoRegP(iv: List<Any?>, i: Long, n: Long): Any? {
     if (i >= n) {
         return true
     } else {
@@ -4916,6 +4917,7 @@ private fun xaAirR2rlFindInst(insts: List<Any?>, i: Long, n: Long, fname: Any?, 
         if ((op == "call" || op == "call.u") &&
             pairp(ds) &&
             ds.second == null &&
+            xaAirInstFacts(ins) == null &&
             pairp(`as`) &&
             xaAirVOpTag(`as`.first) == "imm-sym" &&
             xaAirVOpArg1(`as`.first).toString() == fname &&
@@ -5558,7 +5560,7 @@ fun xaAirOptR2SplitDomEqFn(fn: Any?): Any? {
             val db = xaAirR2eqDset(rbids, blocks, emptyMap(), emptyMap())
             if (!((xaAirVValType(v, vt)).toString() == "i64") ||
                 !((xaAirR2eqNoTgtsP(mapKeys(db.second), instTgts)) != null) ||
-                !((xaAirR2uFactsCleanP(fn, blocks, db.first)) != null)) {
+                !((xaAirR2uFactsCleanP(fn, blocks, (db.first + (v to true)))) != null)) {
                 return fn
             } else {
                 val sfx = xaAirR2PickSfx("_eq", mapKeys(db.first), mapKeys(db.second), vt, bi, 1L)

@@ -1091,19 +1091,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Check whether `pop == "l.eq"` or (`pop == "l.ge"` and `pvar` came from `l.val.bits` with `(range _ hi)` where `pval == hi * 8`),
+/// Check whether `pvar` is `i64` and (`pop == "l.eq"` or `pop == "l.ge"` with `(range _ hi)` where `pval == hi * 8`),
 /// proving `pvar == pval` identically on the true arm!
 // local
 [[nodiscard]] AlVal xa_air_r2us_exact_const_p(auto pop, auto pvar, int64_t pval, auto b0, auto vt) {
-  if (al_equal(pop, "l.eq")) {
-    return true;
-  } else if (al_equal(pop, "l.ge")) {
-    const auto iv = xa_air_blk_insts(b0);
-    const auto n = al_len(iv);
-    return xa_air_r2us_hi_match_p(iv, int64_t{0}, n, pvar, pval, vt);
-  } else {
-    return nullptr;
-  }
+  return al_and(
+    al_equal(al_str(xa_air_v_val_type(pvar, vt)), "i64"),
+    [&]() -> AlVal {
+      return [&]() -> AlVal {
+        if (al_equal(pop, "l.eq")) {
+          return true;
+        } else if (al_equal(pop, "l.ge")) {
+          const auto iv = xa_air_blk_insts(b0);
+          const auto n = al_len(iv);
+          return xa_air_r2us_hi_match_p(iv, int64_t{0}, n, pvar, pval, vt);
+        } else {
+          return nullptr;
+        }
+      }();
+    }
+  );
 }
 
 // local

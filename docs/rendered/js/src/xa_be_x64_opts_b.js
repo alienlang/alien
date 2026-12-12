@@ -4924,9 +4924,11 @@ function xaBeX64ColdCallWrap(ir, airLFn, fr, gcdColdM, cloSelfVids, hasJtblP, ha
           if (((hs === null) || (al_len(nth(2n, hs)) === 0n))) {
             return cons(ir, cmod);
           } else {
-            const usedM = nth(0n, hs);
+            const usedM0 = nth(0n, hs);
             const rawM = nth(1n, hs);
             const hcM = nth(2n, hs);
+            const rg = ((airLFn === null) ? 0n : xaBeX64RetGprCount(xaAirFnRets(airLFn), 0n));
+            const usedM = (usedM0 | ((rg >= 4n) ? 262n : ((rg === 3n) ? 6n : ((rg === 2n) ? 4n : 0n))));
             const entryArgM = xaBeX64CcwEntryMask(gcnt);
             const ca = xaBeX64CcwAssignCs(csOffs, entryCopyM, usedM, entryArgM, 0n, new Map());
             if ((ca === null)) {
@@ -6252,6 +6254,7 @@ function xaBeX64PpLeadLblP(xs, tgt) {
 function xaBeX64PpTryR2(ins, r1, ltM, singleRetP) {
   const op = head(ins);
   if (((op === 5n) &&
+    al_truthy(xaBeX64InvertibleCcP(nth(1n, ins))) &&
     pairp(r1) &&
     (head(head(r1)) === 7n) &&
     al_truthy(xaBeX64PeepLocalLblP(nth(1n, head(r1)))) &&
@@ -6335,15 +6338,20 @@ function xaBeX64PpTryR2(ins, r1, ltM, singleRetP) {
         ),
         () => (
           al_equal(cc, "e")
-            ? xaBeX64PpOverwritesSoonSrP(nth(1n, ins), tail(tail(tail(r1))), ltM, 8n, singleRetP)
+            ? (
+              al_truthy(xaBeX64PpFlagsDeadP(tail(tail(tail(r1))), 16n))
+                ? xaBeX64PpOverwritesSoonSrP(nth(1n, ins), tail(tail(tail(r1))), ltM, 8n, singleRetP)
+                : null
+            )
             : null
         )
       );
     })()))) {
     return cons([ins], tail(r1));
-  } else if (((op === 77n) &&
+  } else if (((op === 140n) &&
+    al_truthy(xaBeX64InvertibleCcP(nth(1n, ins))) &&
     pairp(r1) &&
-    al_equal(head(r1), [141n, nth(2n, ins), nth(2n, ins)]) &&
+    al_equal(head(r1), [141n, nth(2n, ins)]) &&
     pairp(tail(r1)) &&
     al_equal(head(tail(r1)), [28n, nth(2n, ins), nth(2n, ins)]))) {
     return xaBeX64PpTrySetccCmov(nth(1n, ins), nth(2n, ins), tail(tail(r1)), ltM, singleRetP);
@@ -6383,7 +6391,7 @@ function xaBeX64PpR2Pass(ir) {
 }
 
 /**
- * Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(77 cc c) (141 c c) (28 c c)` when `c` and
+ * Match `[0..2 non-flag mov-rr/non-zero mov-ri] + (76 "ne"|"e" dst src)` after `(140 cc c) (141 c) (28 c c)` when `c` and
  * post-cmov flags are dead; returns `(cons rev-emitted rest)` or nil.
  */
 // local

@@ -579,19 +579,23 @@ xa_air_r2us_dset(Blocks, B, Nb, Dset, BsetN) ->
             )
     end.
 
-%% Check whether `pop == "l.eq"` or (`pop == "l.ge"` and `pvar` came from `l.val.bits` with `(range _ hi)` where `pval == hi * 8`),
+%% Check whether `pvar` is `i64` and (`pop == "l.eq"` or `pop == "l.ge"` with `(range _ hi)` where `pval == hi * 8`),
 %% proving `pvar == pval` identically on the true arm!
 % local
 % -spec xa_air_r2us_exact_const_p(any(), any(), integer(), any(), any()) -> any().
 xa_air_r2us_exact_const_p(Pop, Pvar, Pval, B0, Vt) ->
-    case (Pop =:= "l.eq") of
-        true -> true;
-        false -> case (Pop =:= "l.ge") of
-            true -> Iv = xa_air_blk_insts(B0),
-            N = al_len(Iv),
-            xa_air_r2us_hi_match_p(Iv, 0, N, Pvar, Pval, Vt);
-            false -> nil
-        end
+    case (al_str(xa_air_v_val_type(Pvar, Vt)) =:= "i64") of
+        true ->
+            case (Pop =:= "l.eq") of
+                true -> true;
+                false -> case (Pop =:= "l.ge") of
+                    true -> Iv = xa_air_blk_insts(B0),
+                    N = al_len(Iv),
+                    xa_air_r2us_hi_match_p(Iv, 0, N, Pvar, Pval, Vt);
+                    false -> nil
+                end
+            end;
+        false -> nil
     end.
 
 % local

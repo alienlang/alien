@@ -1161,15 +1161,15 @@ function xaAirRaAllocSlot(actHeap, freeHeap, nextIdx, s, e) {
 
 /**
  * Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
- * (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
- * in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
+ * (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
+ * and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
  */
 // local
 function xaAirRaSpillCcKey(iv, allowGcP) {
   const rk = xaAirRaRepKind(al_vec_ref(iv, 1n));
   if ((al_eq(rk, sym("simd")) || (al_len(iv) < 6n))) {
     return null;
-  } else if ((al_truthy(allowGcP) && (al_truthy(al_vec_ref(iv, 4n)) || al_eq(xaAirRaIvXp(iv), sym("csp"))))) {
+  } else if ((al_truthy(al_vec_ref(iv, 4n)) || al_eq(xaAirRaIvXp(iv), sym("csp")))) {
     return null;
   } else {
     return cons(xaAirRaIvClass(iv), ((al_truthy(allowGcP) && al_eq(rk, sym("val"))) ? sym("gc") : sym("raw")));
