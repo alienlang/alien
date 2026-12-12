@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -121,6 +121,16 @@ func alLen(v any) int64 {
 		return n
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string {
@@ -1385,19 +1395,22 @@ func xaAirM4bAnyFullRtUntilP(cur any, stop any) any {
 }
 
 // Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
-// collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
+// collecting runtime-shaker refs, builtin-closure refs (or raw `"rt_clo_*"` candidates when `bclo-tbl` is `'raw`),
+// optional `hrel` param metadata (`meta`), and JIT usage. Returns `(list lfuncs jit bseen bacc rt-acc meta)`.
 // local
-func xaAirM4bParFusedLowerLoop(hfuncs any, dataKinds any, bcloTbl any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any, acc any) any {
+func xaAirM4bParFusedLowerLoop(hfuncs any, dataKinds any, bcloTbl any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any, meta any, acc any) any {
 	if (hfuncs == nil) {
-		return []any{reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc}
+		return []any{reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc, meta}
 	} else {
 		it := alHead(hfuncs)
-		afn3 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirOptLFnPost(xaAirOptKdApplyOne(alTail(it), kdCtx)) }; return xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx)) }()
+		afn2 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirOptKdApplyOne(alTail(it), kdCtx) }; return xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx) }()
+		meta1 := func() any { if (meta == nil) { return nil }; return xaAirM4bHrelMetaPush(afn2, kdCtx, meta) }()
+		afn3 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirM4bOptLFnPostRo(afn2, nil) }; return xaAirM4bOptLFn(afn2) }()
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
 		blks := xaAirFnBlocks(afn3)
 		nb := xaAirVNblks(blks)
 		fnRefs := func() any { if alTruthy(jitP) { return nil }; return xaAirRtShakeScanBlks(blks, 0, nb, nil) }()
-		br := func() any { if alTruthy(jitP) { return alCons(bcloSeen, bcloAcc) }; return xaAirRtCollectBlksBclos(blks, 0, nb, bcloTbl, bcloSeen, bcloAcc) }()
+		br := func() any { if alTruthy(jitP) { return alCons(bcloSeen, bcloAcc) }; return xaAirM4bCollectBlksBclos(blks, nb, bcloTbl, bcloSeen, bcloAcc) }()
 		nbSeen := alHead(br)
 		nbAcc := alTail(br)
 		jit1 := alOr(
@@ -1428,6 +1441,7 @@ func xaAirM4bParFusedLowerLoop(hfuncs any, dataKinds any, bcloTbl any, jitP any,
 			alTail(rr),
 			pctx,
 			kdCtx,
+			meta1,
 			alCons(afn4, acc),
 		)
 	}
@@ -1479,22 +1493,31 @@ func xaAirM4bParFusedBeLoop(lfuncs any, fnLblMap any, dataMap any, mod any, sst 
 	}
 }
 
-// Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true), skipping dead
+// Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true, `meta` nil), skipping dead
 // runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
 // local
 func xaAirM4bParFusedStreamJitLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, mod any, sst any, sdefs any, target any, ptwNogc any, nhrCtx any, bcloSeen any, bcloAcc any, rtAcc any, pctx any, kdCtx any) any {
 	if (hfuncs == nil) {
-		return []any{mod, sst, sdefs, true, bcloSeen, bcloAcc, rtAcc}
+		return []any{mod, sst, sdefs, true, bcloSeen, bcloAcc, rtAcc, nil}
 	} else {
 		it := alHead(hfuncs)
-		afn3 := func() any {
+		afn2 := func() any {
 			if alEq(alHead(it), alSym("ptw-l")) {
-				return xaAirOptLFnPost(func() any { if (kdCtx == nil) { return alTail(it) }; return xaAirOptKdApplyOne(alTail(it), kdCtx) }())
+				if (kdCtx == nil) {
+					return alTail(it)
+				} else {
+					return xaAirOptKdApplyOne(alTail(it), kdCtx)
+				}
 			} else {
 				l0 := xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds)
-				return xaAirOptLFn(func() any { if (kdCtx == nil) { return l0 }; return xaAirOptKdApplyOne(l0, kdCtx) }())
+				if (kdCtx == nil) {
+					return l0
+				} else {
+					return xaAirOptKdApplyOne(l0, kdCtx)
+				}
 			}
 		}()
+		afn3 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirM4bOptLFnPostRo(afn2, nil) }; return xaAirM4bOptLFn(afn2) }()
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
 		res := xaBeX64CompileFnWithFactsNhr(
 			afn4,
@@ -1543,10 +1566,10 @@ func xaAirM4bParFusedStreamJitLoop(hfuncs any, dataKinds any, fnLblMap any, data
 // Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
 // codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
 // local
-func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, ptwNogc any, nhrCtx any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any) any {
+func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, ptwNogc any, nhrCtx any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any, meta any) any {
 	if (hfuncs == nil) {
-		return []any{mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc}
-	} else if alTruthy(jitP) {
+		return []any{mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc, meta}
+	} else if (alTruthy(jitP) && (meta == nil)) {
 		return xaAirM4bParFusedStreamJitLoop(
 			hfuncs,
 			dataKinds,
@@ -1566,21 +1589,28 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 		)
 	} else {
 		it := alHead(hfuncs)
-		afn3 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirOptLFnPost(xaAirOptKdApplyOne(alTail(it), kdCtx)) }; return xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx)) }()
+		afn2 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirOptKdApplyOne(alTail(it), kdCtx) }; return xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx) }()
+		meta1 := func() any { if (meta == nil) { return nil }; return xaAirM4bHrelMetaPush(afn2, kdCtx, meta) }()
+		afn3 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirM4bOptLFnPostRo(afn2, nil) }; return xaAirM4bOptLFn(afn2) }()
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
 		blks := xaAirFnBlocks(afn3)
 		nb := xaAirVNblks(blks)
-		fnRefs := xaAirRtShakeScanBlks(blks, 0, nb, nil)
-		br := xaAirRtCollectBlksBclos(blks, 0, nb, bcloTbl, bcloSeen, bcloAcc)
+		fnRefs := func() any { if alTruthy(jitP) { return nil }; return xaAirRtShakeScanBlks(blks, 0, nb, nil) }()
+		br := func() any { if alTruthy(jitP) { return alCons(bcloSeen, bcloAcc) }; return xaAirM4bCollectBlksBclos(blks, nb, bcloTbl, bcloSeen, bcloAcc) }()
 		nbSeen := alHead(br)
 		nbAcc := alTail(br)
 		jit1 := alOr(
-			xaAirRtJitFnNameP(xaAirFnName(afn3)),
+			jitP,
 			func() any {
 				return alOr(
-					xaAirM4bAnyFullRuntimeRefP(fnRefs),
+					xaAirRtJitFnNameP(xaAirFnName(afn3)),
 					func() any {
-						return xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc)
+						return alOr(
+							xaAirM4bAnyFullRuntimeRefP(fnRefs),
+							func() any {
+								return xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc)
+							},
+						)
 					},
 				)
 			},
@@ -1628,6 +1658,7 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 				alTail(rr),
 				pctx,
 				kdCtx,
+				meta1,
 			)
 		}
 	}
@@ -1666,10 +1697,11 @@ func xaAirM4bMergeNhrCtx(nhrCtx any, ptwNhr any, target any) any {
 	}
 }
 
-// Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
-func xaAirM4bParFusedChunkLoopEx(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any, ptwFacts any) any {
+// Fused M4b worker inner loop with optional precomputed whole-PTW facts and optional `hrel` metadata capture (`want-meta`).
+func xaAirM4bParFusedChunkLoopMeta(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any, ptwFacts any, wantMeta any) any {
 	ptwNogc := func() any { if pairp(ptwFacts) { return alHead(ptwFacts) }; return nil }()
 	ptwNhr := func() any { if pairp(ptwFacts) { return alTail(ptwFacts) }; return nil }()
+	meta0 := func() any { if alTruthy(wantMeta) { return []any{alSym("meta")} }; return nil }()
 	if (xaListLen(hfuncs) > 128) {
 		return xaAirM4bParFusedStreamLoop(
 			hfuncs,
@@ -1690,6 +1722,7 @@ func xaAirM4bParFusedChunkLoopEx(hfuncs any, dataKinds any, fnLblMap any, dataMa
 			rtAcc,
 			pctx,
 			kdCtx,
+			meta0,
 		)
 	} else {
 		lr := xaAirM4bParFusedLowerLoop(
@@ -1703,14 +1736,48 @@ func xaAirM4bParFusedChunkLoopEx(hfuncs any, dataKinds any, fnLblMap any, dataMa
 			rtAcc,
 			pctx,
 			kdCtx,
+			meta0,
 			nil,
 		)
 		lfuncs := nth(0, lr)
 		nogcFns := xaAirM4bUnionSets(xaBeX64ComputeNogcFns(lfuncs), ptwNogc)
 		nhrCtx := xaAirM4bMergeNhrCtx(xaBeX64MkNhrCtx(lfuncs, target), ptwNhr, target)
 		br := xaAirM4bParFusedBeLoop(lfuncs, fnLblMap, dataMap, mod, sst, sdefs, target, nogcFns, nhrCtx)
-		return []any{nth(0, br), nth(1, br), nth(2, br), nth(1, lr), nth(2, lr), nth(3, lr), nth(4, lr)}
+		return []any{
+			nth(0, br),
+			nth(1, br),
+			nth(2, br),
+			nth(1, lr),
+			nth(2, lr),
+			nth(3, lr),
+			nth(4, lr),
+			nth(5, lr),
+		}
 	}
+}
+
+// Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
+func xaAirM4bParFusedChunkLoopEx(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any, ptwFacts any) any {
+	return xaAirM4bParFusedChunkLoopMeta(
+		hfuncs,
+		dataKinds,
+		fnLblMap,
+		dataMap,
+		bcloTbl,
+		mod,
+		sst,
+		sdefs,
+		target,
+		jitP,
+		bcloSeen,
+		bcloAcc,
+		rtSeen,
+		rtAcc,
+		pctx,
+		kdCtx,
+		ptwFacts,
+		nil,
+	)
 }
 
 // Fused M4b worker inner loop (wrapper without precomputed PTW facts).
@@ -3347,11 +3414,11 @@ func xaAirM4bParFusedChunk(task any) any {
 		bseen0 := nth(4, res)
 		bacc0 := nth(5, res)
 		rtRefs := nth(6, res)
-		b1 := func() any { if (alTruthy(jit0) || (chunkData == nil)) { return alCons(bseen0, bacc0) }; return xaAirRtScanSexpBclos(chunkData, bcloTbl, bseen0, bacc0) }()
+		b1 := func() any { if (alTruthy(jit0) || (chunkData == nil)) { return alCons(bseen0, bacc0) }; return xaAirM4bScanSexpBclos(chunkData, bcloTbl, bseen0, bacc0) }()
 		mfd := xaCmodXcmdata(mf)
 		mfq := xaCmodXcmquos(mf)
-		b2 := func() any { if (alTruthy(jit0) || (mfd == nil)) { return b1 }; return xaAirRtScanSexpBclos(mfd, bcloTbl, alHead(b1), alTail(b1)) }()
-		b3 := func() any { if (alTruthy(jit0) || (mfq == nil)) { return b2 }; return xaAirRtScanSexpBclos(mfq, bcloTbl, alHead(b2), alTail(b2)) }()
+		b2 := func() any { if (alTruthy(jit0) || (mfd == nil)) { return b1 }; return xaAirM4bScanSexpBclos(mfd, bcloTbl, alHead(b1), alTail(b1)) }()
+		b3 := func() any { if (alTruthy(jit0) || (mfq == nil)) { return b2 }; return xaAirM4bScanSexpBclos(mfq, bcloTbl, alHead(b2), alTail(b2)) }()
 		bclos := func() any { if alTruthy(jit0) { return nil }; return reverse(alTail(b3)) }()
 		jitF := alOr(jit0, func() any { return xaAirM4bAnyFullRuntimeRefP(bclos) })
 		cpos0 := alHead(csst)
@@ -5283,5 +5350,492 @@ func xaAirM4bO1ChunkOpt(hfuncs any, o1Ctx any, dataKinds any) any {
 	} else {
 		return h1
 	}
+}
+
+// True when `lbl` is an unseen `"rt_clo_*"` candidate string (zero `bclo-tbl` lookup inside parallel workers).
+// local
+func xaAirM4bRawBcloP(lbl any, seen any) any {
+	return alAnd(
+		(alLen(lbl) >= 7),
+		func() any {
+			return alAnd(
+				(alAt(lbl, 0) == 114),
+				func() any {
+					return alAnd(stringEqAt(lbl, 0, "rt_clo_"), func() any { return (!(alTruthy(xaSbHasP(lbl, seen)))) })
+				},
+			)
+		},
+	)
+}
+
+// Iteratively collect unseen `"rt_clo_*"` candidate strings from S-expression worklist `xs`/`stk` without `bclo-tbl`.
+// local
+func xaAirM4bScanListRawBclos(xs any, stk any, seen any, acc any) any {
+	if (xs == nil) {
+		if (stk == nil) {
+			return alCons(seen, acc)
+		} else {
+			return xaAirM4bScanListRawBclos(alHead(stk), alTail(stk), seen, acc)
+		}
+	} else if pairp(xs) {
+		hd := alHead(xs)
+		tl := alTail(xs)
+		if pairp(hd) {
+			h1 := alHead(hd)
+			h2 := alTail(hd)
+			if (pairp(h2) && (alTail(h2) == nil) && symbolp(h1) && alTruthy(xaAirRtAirTagSymP(h1))) {
+				v := alHead(h2)
+				if stringp(v) {
+					if alTruthy(xaAirM4bRawBcloP(v, seen)) {
+						return xaAirM4bScanListRawBclos(tl, stk, xaSbPut(v, true, seen), alCons(v, acc))
+					} else {
+						return xaAirM4bScanListRawBclos(tl, stk, seen, acc)
+					}
+				} else if (numberp(v) || (v == nil) || f64p(v)) {
+					return xaAirM4bScanListRawBclos(tl, stk, seen, acc)
+				} else {
+					return xaAirM4bScanListRawBclos(
+						h2,
+						func() any { if (tl == nil) { return stk }; return alCons(tl, stk) }(),
+						seen,
+						acc,
+					)
+				}
+			} else {
+				return xaAirM4bScanListRawBclos(
+					hd,
+					func() any { if (tl == nil) { return stk }; return alCons(tl, stk) }(),
+					seen,
+					acc,
+				)
+			}
+		} else if stringp(hd) {
+			if alTruthy(xaAirM4bRawBcloP(hd, seen)) {
+				return xaAirM4bScanListRawBclos(tl, stk, xaSbPut(hd, true, seen), alCons(hd, acc))
+			} else {
+				return xaAirM4bScanListRawBclos(tl, stk, seen, acc)
+			}
+		} else if symbolp(hd) {
+			if alTruthy(xaAirRtAirTagSymP(hd)) {
+				return xaAirM4bScanListRawBclos(tl, stk, seen, acc)
+			} else {
+				s := alStr(hd)
+				if alTruthy(xaAirM4bRawBcloP(s, seen)) {
+					return xaAirM4bScanListRawBclos(tl, stk, xaSbPut(s, true, seen), alCons(s, acc))
+				} else {
+					return xaAirM4bScanListRawBclos(tl, stk, seen, acc)
+				}
+			}
+		} else if vecp(hd) {
+			return xaAirM4bScanListRawBclos(
+				xaAirRtPushVecElems(hd, 0, alLen(hd), nil),
+				func() any { if (tl == nil) { return stk }; return alCons(tl, stk) }(),
+				seen,
+				acc,
+			)
+		} else {
+			return xaAirM4bScanListRawBclos(tl, stk, seen, acc)
+		}
+	} else if (stringp(xs) || symbolp(xs) || vecp(xs)) {
+		return xaAirM4bScanListRawBclos([]any{xs}, stk, seen, acc)
+	} else {
+		return xaAirM4bScanListRawBclos(nil, stk, seen, acc)
+	}
+}
+
+// Collect unseen `"rt_clo_*"` candidates from block instructions `insts[i..n)` (including `h.clo.new` callees).
+// local
+func xaAirM4bCollectInstsRawBclos(insts any, i any, n any, seen any, acc any) any {
+	if (i >= n) {
+		return alCons(seen, acc)
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op0 := xaAirInstOp(ins)
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		args := xaAirInstArgs(ins)
+		res1 := func() any {
+			if ((alLen(op) == 9) && alEqual(op, "h.clo.new")) {
+				lbl := xaAirRtResolveCloLbl(xaAirVCalleeName(args))
+				if (stringp(lbl) && alTruthy(xaAirM4bRawBcloP(lbl, seen))) {
+					return xaAirM4bScanListRawBclos(args, nil, xaSbPut(lbl, true, seen), alCons(lbl, acc))
+				} else {
+					return xaAirM4bScanListRawBclos(args, nil, seen, acc)
+				}
+			} else {
+				return xaAirM4bScanListRawBclos(args, nil, seen, acc)
+			}
+		}()
+		return xaAirM4bCollectInstsRawBclos(insts, alWrap((i + 1)), n, alHead(res1), alTail(res1))
+	}
+}
+
+// Collect unseen `"rt_clo_*"` candidates across all blocks and terminators `blks[b..nb)` without `bclo-tbl`.
+// local
+func xaAirM4bCollectBlksRawBclos(blks any, b any, nb any, seen any, acc any) any {
+	if (b >= nb) {
+		return alCons(seen, acc)
+	} else {
+		blk := xaAirVBlkAt(blks, b)
+		insts := xaAirBlkInsts(blk)
+		r0 := xaAirM4bCollectInstsRawBclos(insts, 0, xaAirVNinsts(insts), seen, acc)
+		tm := xaAirBlkTerm(blk)
+		r1 := func() any { if (tm == nil) { return r0 }; return xaAirM4bScanListRawBclos(xaAirTermArgs(tm), nil, alHead(r0), alTail(r0)) }()
+		return xaAirM4bCollectBlksRawBclos(blks, alWrap((b + 1)), nb, alHead(r1), alTail(r1))
+	}
+}
+
+// Dispatch S-expression bclo scanning to raw `"rt_clo_*"` collection when `tbl` is `'raw`, else `xa-air-rt-scan-sexp-bclos`.
+func xaAirM4bScanSexpBclos(stk any, tbl any, seen any, acc any) any {
+	if alEq(tbl, alSym("raw")) {
+		return xaAirM4bScanListRawBclos(stk, nil, seen, acc)
+	} else {
+		return xaAirRtScanSexpBclos(stk, tbl, seen, acc)
+	}
+}
+
+// Dispatch AIR block bclo scanning to raw `"rt_clo_*"` collection when `tbl` is `'raw`, else `xa-air-rt-collect-blks-bclos`.
+func xaAirM4bCollectBlksBclos(blks any, nb any, tbl any, seen any, acc any) any {
+	if alEq(tbl, alSym("raw")) {
+		return xaAirM4bCollectBlksRawBclos(blks, 0, nb, seen, acc)
+	} else {
+		return xaAirRtCollectBlksBclos(blks, 0, nb, tbl, seen, acc)
+	}
+}
+
+// Filter worker raw `"rt_clo_*"` candidate list `xs` against parent `bclo-tbl` while preserving order.
+func xaAirM4bFilterBclos(xs any, tbl any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		x := alHead(xs)
+		return xaAirM4bFilterBclos(
+			alTail(xs),
+			tbl,
+			func() any { if alTruthy(xaSbHasP(x, tbl)) { return alCons(x, acc) }; return acc }(),
+		)
+	}
+}
+
+// Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world key.
+func xaAirM4bBaseNm(nm any) any {
+	n := alLen(nm)
+	if ((n > 5) && alTruthy(stringEqAt(nm, alWrap((n - 5)), "__pwf"))) {
+		return alSub(nm, 0, alWrap((n - 5)))
+	} else {
+		return nm
+	}
+}
+
+// True when `fn` is an eligible non-entry, non-FFI `mod-local` candidate for closed-world KD/`hrel` seeding.
+func xaAirM4bModLocalOkP(fn any) any {
+	a := xaAirFnAttrs(fn)
+	return alAnd(
+		xaAirVHasAttrP(a, "mod-local"),
+		func() any {
+			return ((!(alTruthy(xaAirVHasAttrP(a, "entry")))) && (!(alTruthy(xaAirVHasAttrP(a, "ffi-export")))))
+		},
+	)
+}
+
+// Capture minimal `(nm fn-params b0-params)` metadata for post-wave `hrel` hit validation when `fn` is eligible.
+// local
+func xaAirM4bHrelMetaPush(fn any, kdCtx any, meta any) any {
+	nm := alStr(xaAirFnName(fn))
+	bnm := xaAirM4bBaseNm(nm)
+	blks := xaAirFnBlocks(fn)
+	nb := func() any { if vecp(blks) { return alLen(blks) }; return 0 }()
+	if ((nb > 0) &&
+		alTruthy(xaAirOptLoopEnabledP(fn)) &&
+		((kdCtx == nil) || ((!(alHas(alHead(kdCtx), nm))) && (!(alHas(alHead(kdCtx), bnm))))) &&
+		(alTruthy(xaAirM4bModLocalOkP(fn)) || (!(alEqual(nm, bnm))))) {
+		return alCons([]any{nm, xaAirFnParams(fn), xaAirBlkParams(alVecRef(blks, 0))}, meta)
+	} else {
+		return meta
+	}
+}
+
+// Collect block-index successor list from terminator operands `args` (`blk-ref` and `sw-arm` targets).
+// local
+func xaAirM4bTermSuccs(args any, blkidx any, acc any) any {
+	if (args == nil) {
+		return acc
+	} else {
+		a := alHead(args)
+		tg := xaAirVOpTag(a)
+		bref := func() any {
+			if alEq(tg, alSym("blk-ref")) {
+				return a
+			} else if alEq(tg, alSym("sw-arm")) {
+				return nth(2, a)
+			} else {
+				return nil
+			}
+		}()
+		tid := func() any { if (pairp(bref) && alEq(alHead(bref), alSym("blk-ref"))) { return alGet(blkidx, xaAirVOpArg1(bref)) }; return nil }()
+		return xaAirM4bTermSuccs(
+			alTail(args),
+			blkidx,
+			func() any { if numberp(tid) { return alCons(tid, acc) }; return acc }(),
+		)
+	}
+}
+
+// True when any instruction in `insts[i..n)` is `h.case` or references a block (`blk-ref`) via an abnormal edge.
+// local
+func xaAirM4bInstsAbnP(insts []any, i int64, n int64) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		if (alEqual(op, "h.case") || alEqual(op, "h.catch.enter")) {
+			return true
+		} else {
+			return xaAirM4bInstsAbnP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Iterative 3-color DFS over `!i64-vec` `color` (0=white, 1=gray, 2=black) detecting any cycle reachable from block 0.
+// local
+// !unique: color: !i64-vec
+func xaAirM4bDfsCycle(stk any, color []int64, blocks []any, blkidx any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		top := alHead(stk)
+		u := alHead(top)
+		ss := alTail(top)
+		if (ss == nil) {
+			return xaAirM4bDfsCycle(alTail(stk), i64VecSet(color, u, 2), blocks, blkidx)
+		} else {
+			v := alHead(ss)
+			rem := alTail(ss)
+			cv := alVecRef(color, v)
+			if (cv == 1) {
+				return true
+			} else if (cv == 2) {
+				return xaAirM4bDfsCycle(alCons(alCons(u, rem), alTail(stk)), color, blocks, blkidx)
+			} else {
+				vblk := alVecRef(blocks, v)
+				viv := xaAirBlkInsts(vblk)
+				if alTruthy(xaAirM4bInstsAbnP(viv, 0, alLen(viv))) {
+					return true
+				} else {
+					vtm := xaAirBlkTerm(vblk)
+					vss := func() any { if (vtm == nil) { return nil }; return xaAirM4bTermSuccs(xaAirTermArgs(vtm), blkidx, nil) }()
+					return xaAirM4bDfsCycle(
+						alCons(alCons(v, vss), alCons(alCons(u, rem), alTail(stk))),
+						i64VecSet(color, v, 1),
+						blocks,
+						blkidx,
+					)
+				}
+			}
+		}
+	}
+}
+
+// True when `blocks` contains any reachable cycle or abnormal block-target op (`h.case`/`h.catch.enter`) from block 0.
+// Uses `xa-air-opt-licm-has-retreat-p` first so forward-ordered DAGs return `nil` with zero `!i64-vec` allocations.
+func xaAirM4bBlksHasCycleP(blocks []any, blkidx any) any {
+	nb := func() any { if vecp(blocks) { return alLen(blocks) }; return 0 }()
+	if ((nb <= 0) || (blkidx == nil) || (!(alTruthy(xaAirOptLicmHasRetreatP(blocks, 0, nb, blkidx))))) {
+		return nil
+	} else {
+		b0 := alVecRef(blocks, 0)
+		iv0 := xaAirBlkInsts(b0)
+		if alTruthy(xaAirM4bInstsAbnP(iv0, 0, alLen(iv0))) {
+			return true
+		} else {
+			tm0 := xaAirBlkTerm(b0)
+			s0 := func() any { if (tm0 == nil) { return nil }; return xaAirM4bTermSuccs(xaAirTermArgs(tm0), blkidx, nil) }()
+			return xaAirM4bDfsCycle([]any{alCons(0, s0)}, i64VecSet(i64VecMake(nb, 0), 0, 1), blocks, blkidx)
+		}
+	}
+}
+
+// Scan instructions `insts[i..n)` setting feature bits: 4=l.sar, 8=l.ult, 16=l.loadx, 32=f64, 64=l.sdiv/udiv, 128=l.load, 256=or/xor/trunc.
+// local
+func xaAirM4bLOpMaskInsts(insts []any, i int64, n int64, m int64) int64 {
+	if ((i >= n) || ((m & 508) == 508)) {
+		return m
+	} else {
+		op := alStr(xaAirInstOp(alVecRef(insts, i)))
+		bit := func() any {
+			if alEqual(op, "l.sar") {
+				return 4
+			} else if alEqual(op, "l.ult") {
+				return 8
+			} else if alEqual(op, "l.loadx") {
+				return 16
+			} else if alEqual(op, "l.load") {
+				return 128
+			} else if (alEqual(op, "l.or") || alEqual(op, "l.xor") || alEqual(op, "l.trunc")) {
+				return 256
+			} else if (alEqual(op, "l.sdiv") || alEqual(op, "l.udiv")) {
+				return 64
+			} else if (alEqual(op, "l.fcmp") ||
+				alEqual(op, "l.fmin") ||
+				alEqual(op, "l.fmax") ||
+				alEqual(op, "l.fsub") ||
+				alEqual(op, "l.fneg") ||
+				alEqual(op, "l.fabs") ||
+				alEqual(op, "l.fadd") ||
+				alEqual(op, "l.fmul") ||
+				alEqual(op, "l.fdiv") ||
+				alEqual(op, "h.f64.box") ||
+				alEqual(op, "h.f64.unbox")) {
+				return 32
+			} else {
+				return 0
+			}
+		}()
+		return xaAirM4bLOpMaskInsts(insts, alWrap((i + 1)), n, (m | bit))
+	}
+}
+
+// Single-pass O(insts) feature bitmask across `blocks[b..nb)` (bit 1=cold/pwf-cold, 2=loop-header, 4..256=opcodes).
+// local
+func xaAirM4bLScanMaskLoop(blocks []any, b int64, nb int64, m int64) int64 {
+	if ((b >= nb) || (m == 511)) {
+		return m
+	} else {
+		blk := alVecRef(blocks, b)
+		ba := xaAirBlkAttrs(blk)
+		m1 := func() any { if (alTruthy(xaAirVHasAttrP(ba, "cold")) || alTruthy(xaAirVHasAttrP(ba, "pwf-cold"))) { return (m | 1) }; return m }()
+		m2 := func() any { if alTruthy(xaAirVHasAttrP(ba, "loop-header")) { return (m1 | 2) }; return m1 }()
+		iv := xaAirBlkInsts(blk)
+		return xaAirM4bLScanMaskLoop(blocks, alWrap((b + 1)), nb, xaAirM4bLOpMaskInsts(iv, 0, alLen(iv), m2))
+	}
+}
+
+// Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-pre`: skips provably no-op loop/f64/bswap/str-bypass/O2 passes.
+func xaAirM4bOptLFnPre(fn0 any) any {
+	f00 := xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))
+	b00 := xaAirFnBlocks(f00)
+	nb0 := func() any { if vecp(b00) { return alLen(b00) }; return 0 }()
+	loopP := xaAirOptLoopEnabledP(f00)
+	pm := func() any { if (nb0 >= func() any { if alTruthy(loopP) { return 12 }; return 32 }()) { return xaAirM4bLScanMaskLoop(b00, 0, nb0, 0) }; return 511 }()
+	if (!alTruthy(loopP)) {
+		fa1 := func() any { if ((pm & 260) == 0) { return f00 }; return xaAirOptLBswapFn(f00) }()
+		fa2 := xaAirOptLUnswitchFn(fa1)
+		f0a := func() any { if (alEq(fa2, f00) && ((pm & 32) == 0)) { return fa2 }; return xaAirOptLFminmaxFn(fa2) }()
+		cyc := xaAirM4bBlksHasCycleP(xaAirFnBlocks(f0a), xaAirFnBlkidx(f0a))
+		f1 := func() any { if alTruthy(cyc) { return xaAirOptLicmFn(xaAirOptLicmVsumFn(f0a)) }; return f0a }()
+		caps1 := xaAirFnCaps(f1)
+		f2 := func() any {
+			if ((!(alEq(f1, f0a))) &&
+				numberp(caps1) &&
+				(!((caps1 & 512) == 0)) &&
+				(!(alLen(xaAirFnBlocks(f1)) == alLen(xaAirFnBlocks(f0a))))) {
+				return xaAirOptLFnCore(f1)
+			} else {
+				return f1
+			}
+		}()
+		f2a := func() any { if alTruthy(cyc) { return xaAirOptLHoistImm64Fn(xaAirOptLUnrollScanFn(f2)) }; return f2 }()
+		return xaAirOptLCseImm64Fn(f2a)
+	} else {
+		fa1 := func() any { if ((pm & 260) == 0) { return f00 }; return xaAirOptLBswapFn(f00) }()
+		fa2 := xaAirOptLicmSinkFn(fa1)
+		fa3 := xaAirOptLUnswitchFn(fa2)
+		fa4 := func() any { if (alEq(fa3, f00) && (((pm & 8) == 0) || ((pm & 128) == 0))) { return fa3 }; return xaAirOptLStrBypassFn(fa3) }()
+		fa5 := func() any { if (alEq(fa4, f00) && ((pm & 32) == 0)) { return fa4 }; return xaAirOptLFminmaxFn(fa4) }()
+		f0 := xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(fa5))
+		cyc := xaAirM4bBlksHasCycleP(xaAirFnBlocks(f0), xaAirFnBlkidx(f0))
+		f1 := func() any { if alTruthy(cyc) { return xaAirOptLicmFn(xaAirOptLicmVsumFn(f0)) }; return f0 }()
+		caps1 := xaAirFnCaps(f1)
+		f2 := func() any {
+			if ((!(alEq(f1, f0))) &&
+				numberp(caps1) &&
+				(!((caps1 & 512) == 0)) &&
+				(!(alLen(xaAirFnBlocks(f1)) == alLen(xaAirFnBlocks(f0))))) {
+				return xaAirOptLFnCore(f1)
+			} else {
+				return f1
+			}
+		}()
+		if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) {
+			return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(func() any { if alTruthy(cyc) { return xaAirOptLHoistImm64Fn(xaAirOptLO2Pre(f2)) }; return xaAirOptLO2Pre(f2) }()))
+		} else if alTruthy(cyc) {
+			return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+		} else {
+			f2p := func() any { if (alEq(f2, f00) && ((pm & 40) == 0)) { return f2 }; return xaAirOptLO2Pre(f2) }()
+			f2b := func() any { if (alEq(f2p, f00) && ((pm & 8) == 0)) { return f2p }; return xaAirOptBwFn(f2p) }()
+			return xaAirOptLO2PostPre(xaAirOptLCseImm64Fn(f2b))
+		}
+	}
+}
+
+// Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`: skips provably no-op DAG `uiv2` rollback loops
+// (`c-base == 0`), `-O1`-only skips, and idempotent `r1-sar3` / `r1-sink-br` re-runs.
+func xaAirM4bOptLFnPostRo(fn any, roFns any) any {
+	nm := alStr(xaAirFnName(fn))
+	bnm := xaAirM4bBaseNm(nm)
+	if (!(alEqual(nm, bnm))) {
+		return xaAirOptLFnPostRo(fn, roFns)
+	} else {
+		loopP := xaAirOptLoopEnabledP(fn)
+		blks := xaAirFnBlocks(fn)
+		nb := func() any { if vecp(blks) { return alLen(blks) }; return 0 }()
+		probeP := alAnd((nb >= 4), func() any { return xaAirPwfAnyProbeP(blks, 0, nb) })
+		cyc := func() any { if (alTruthy(loopP) && (!alTruthy(probeP))) { return xaAirM4bBlksHasCycleP(blks, xaAirFnBlkidx(fn)) }; return true }()
+		q1 := func() any {
+			if alTruthy(probeP) {
+				return xaAirOptPwfFnRo(fn, roFns)
+			} else if (!alTruthy(loopP)) {
+				return fn
+			} else if alTruthy(cyc) {
+				return xaAirOptLShlFactorFn(fn)
+			} else {
+				fb0 := xaAirOptLShlFactorCore(fn)
+				fb1 := xaAirOptLColdSinkFn(fb0)
+				if (alEq(fb0, fn) && alEq(fb1, fb0)) {
+					return fb1
+				} else {
+					return xaAirOptLShlFactorCore(fb1)
+				}
+			}
+		}()
+		if (!alTruthy(loopP)) {
+			q5 := xaAirOptBrSelectFn(xaAirOptSbBatchFn(q1))
+			if (xaAirWproofCallsOf(q5) == nil) {
+				return q5
+			} else {
+				return xaAirWproofLCheck(q5)
+			}
+		} else {
+			q6 := xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(q1))))
+			qblks := xaAirFnBlocks(q6)
+			qnb := alLen(qblks)
+			qm := func() any { if (qnb >= 16) { return xaAirM4bLScanMaskLoop(qblks, 0, qnb, 0) }; return 511 }()
+			q7 := xaAirOptR1Sar3Fn(q6)
+			s3f1 := alEq(q7, q6)
+			q8 := func() any { if ((qm & 2) == 0) { return q7 }; return xaAirOptR1UnboxLhFn(q7) }()
+			q9 := func() any { if (alEq(q8, q7) && (((qm & 4) == 0) || ((qm & 8) == 0))) { return q8 }; return xaAirOptR1UltAddFn(q8) }()
+			skip10 := alAnd(s3f1, func() any { return (alEq(q8, q7) && alEq(q9, q8)) })
+			q10 := func() any { if alTruthy(skip10) { return q9 }; return xaAirOptR1Sar3Fn(q9) }()
+			s3f2 := func() any { if alTruthy(skip10) { return true }; return alEq(q10, q9) }()
+			q11 := func() any { if (alEq(q10, q6) && ((qm & 8) == 0)) { return q10 }; return xaAirOptR1BceWinFn(q10) }()
+			q12 := func() any { if (alEq(q11, q6) && ((qm & 4) == 0)) { return q11 }; return xaAirOptR1UntagUseFn(q11) }()
+			q13 := func() any { if (alTruthy(s3f2) && alEq(q11, q10) && alEq(q12, q11)) { return q12 }; return xaAirOptR1Sar3Fn(q12) }()
+			q14 := xaAirOptR2PostDomFn(q13)
+			q15 := xaAirOptR1SinkBrFn(q14)
+			q16 := func() any { if (alEq(q15, q6) && ((qm & 16) == 0)) { return q15 }; return xaAirOptR1Load2WinFn(q15) }()
+			q17 := func() any { if (alEq(q15, q14) && alEq(q16, q15)) { return q16 }; return xaAirOptR1SinkBrFn(q16) }()
+			q18 := xaAirOptR1SinkColdFn(q17)
+			if (xaAirWproofCallsOf(q18) == nil) {
+				return q18
+			} else {
+				return xaAirWproofLCheck(q18)
+			}
+		}
+	}
+}
+
+// Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
+func xaAirM4bOptLFn(fn0 any) any {
+	return xaAirM4bOptLFnPostRo(xaAirM4bOptLFnPre(fn0), nil)
 }
 

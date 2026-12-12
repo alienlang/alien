@@ -291,9 +291,10 @@ private fun xacMcPublishHit(opts: XacOpts, artHit: String, bpair: Any?, t0: Long
     }
 }
 
-// Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact.
+// Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass (reusing `pre-src` when non-nil),
+// compile, and publish Layer-3 artifact.
 // !caps: (!io !fs !net !exec !try)
-private fun xacCompileStagedMiss(effOpts: XacOpts, compiler: String, selfDir: String, t0: Long, mcDir: Any?, compFp: Any?, artKey: Any?, artPath: Any?, effWorkPath: String, bpair: Any?, directStage: Any?): Long {
+private fun xacCompileStagedMiss(effOpts: XacOpts, compiler: String, selfDir: String, t0: Long, mcDir: Any?, compFp: Any?, artKey: Any?, artPath: Any?, effWorkPath: String, bpair: Any?, directStage: Any?, preSrc: Any?): Long {
     val optsMc = if (stringp(mcDir) && stringp(compFp)) ((effOpts + ("_mc-dir" to mcDir)) + ("_mc-comp-fp" to compFp)) else effOpts
     val optsW = ((optsMc + ("orig-file" to xacOrigLabel(effOpts, "file"))) + ("file" to effWorkPath))
     val rc = run {
@@ -309,7 +310,7 @@ private fun xacCompileStagedMiss(effOpts: XacOpts, compiler: String, selfDir: St
                 "expanded",
                 macPath,
                 mpair,
-                xacMacroSourceInput(optsW, Pair(null, compiler), effWorkPath, bpair, true),
+                xacMacroSourceInputSrc(optsW, Pair(null, compiler), effWorkPath, bpair, true, preSrc),
                 xacLetOkWith(
                     e(
                         run {
@@ -331,7 +332,7 @@ private fun xacCompileStagedMiss(effOpts: XacOpts, compiler: String, selfDir: St
                 )
             )
         } else {
-            val mac = xacMacroCompileInput(optsW, Pair(null, compiler), effWorkPath, bpair)
+            val mac = xacMacroCompileInputSrc(optsW, Pair(null, compiler), effWorkPath, bpair, preSrc)
             val mpair = if (mac.first == "expanded") mac.second else null
             val runOpts = if (mpair != null) (optsW + ("file" to mpair.second)) else optsW
             val r2 = xacDoCompileWith(runOpts, compiler, selfDir, t0)
@@ -365,7 +366,7 @@ private fun xacDoCompileBundled(effOpts: XacOpts, fileP: String, compiler: Strin
         val selfFp = if (fps != null) fps[1] else null
         val preMc = if (stringp(mcDir) && stringp(selfFp)) Pair("ok", Pair(mcDir, selfFp)) else Pair("off", null)
         val artElig = (stringp(selfFp) && stringp(compFp) && xacMcArtEligibleP(effOpts))
-        val bres = xacPrepareBundleSrcEx(
+        val bres = xacPrepareBundleSrcOpt(
             effOpts,
             fileP,
             libOk,
@@ -373,7 +374,8 @@ private fun xacDoCompileBundled(effOpts: XacOpts, fileP: String, compiler: Strin
             Pair(null, compiler),
             preMc,
             compRec,
-            !(artElig != null)
+            !(artElig != null),
+            true
         )
         when {
             bres.first == "err" -> {
@@ -406,11 +408,27 @@ private fun xacDoCompileBundled(effOpts: XacOpts, fileP: String, compiler: Strin
                         val directStage = if (isDir != null) stPair else null
                         val effWorkPath = if (stPair != null) stPair.second else bres.second.first
                         return xacCompileStagedMiss(
-                            effOpts, compiler, selfDir, t0, mcDir, compFp, artKey, artPath, effWorkPath,
-                            bpair, directStage
+                            effOpts,
+                            compiler,
+                            selfDir,
+                            t0,
+                            mcDir,
+                            compFp,
+                            artKey,
+                            artPath,
+                            effWorkPath,
+                            bpair,
+                            directStage,
+                            if (isDir != null) rawSrc else workSrc
                         )
                     }
                 }
+            }
+            bres.first == "direct-fast" -> {
+                return xacCompileStagedMiss(
+                    effOpts, compiler, selfDir, t0, mcDir, compFp, null, null,
+                    bres.second.first, null, null, bres.second.second
+                )
             }
             else -> {
                 val isB = bres.first == "bundled"
@@ -418,7 +436,7 @@ private fun xacDoCompileBundled(effOpts: XacOpts, fileP: String, compiler: Strin
                 val workPath = if (isB != null) bpair.second else bres.second
                 return xacCompileStagedMiss(
                     effOpts, compiler, selfDir, t0, mcDir, compFp, null, null, workPath, bpair,
-                    null
+                    null, null
                 )
             }
         }

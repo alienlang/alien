@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 216 fns, 0 structs | 89 effectful]
+// [Alien pure view (cpp) | 222 fns, 0 structs | 95 effectful]
 // effects: sys-exec=5, io=2
 
 #include <any>
@@ -574,6 +574,8 @@ inline int64_t al_sys_time_ns() { return 0; }
 inline int64_t al_sys_unlink(const std::string&) { return 0; }
 
 [[nodiscard]] XacStrlist xac_t2_filter_macs(AlVal syms, XacStrset mset, XacStrlist acc);
+[[nodiscard]] AlVal xac_read_proc_env();
+[[nodiscard]] AlVal xac_env_in_buf(AlVal buf, std::string name);
 [[nodiscard]] AlVal xac_getenv(std::string name);
 [[nodiscard]] bool xac_has_dot_seg_p(XacStrlist segs);
 [[nodiscard]] AlVal xac_path_symlink_hit(AlVal path);
@@ -748,21 +750,28 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 [[nodiscard]] bool xac_may_have_defmacro_p(AlVal s) {
   if (al_is_null(s)) {
     return false;
+  } else if ((al_bytes_find_byte(s, int64_t{0}, int64_t{124}) < int64_t{0}) &&
+    (al_string_find(al_string_downcase(s), "defmacro", int64_t{0}) < int64_t{0})) {
+    return false;
   } else {
     const auto n = al_len(s);
     return xac_may_have_defmacro_loop(s, xac_skip_shebang(s, n), n, true);
   }
 }
 
-/// Check the CLI and environment bypasses before looking at the cache filesystem.
+/// Check the CLI and environment bypasses using a single /proc/self/environ read before looking at the cache filesystem.
 // local
 // effects: (!fs-ro !exec !try)
 [[nodiscard]] bool xac_macro_cache_enabled_p(XacOpts opts) {
-  return ((!(al_truthy(al_get(opts, "no-macro-cache")))) &&
-    (!(al_equal(xac_getenv("NO_CACHE"), "1"))) &&
-    (!(al_equal(xac_getenv("ALIEN_NO_MACRO_CACHE"), "1"))) &&
-    (!(al_equal(xac_getenv("ALIEN_NO_DERIVED_CACHE"), "1"))) &&
-    (!(al_equal(xac_getenv("ALIEN_SCRIPT_NO_CACHE"), "1"))));
+  if (al_truthy(al_get(opts, "no-macro-cache"))) {
+    return false;
+  } else {
+    const auto eb = xac_read_proc_env();
+    return ((!(al_equal(xac_env_in_buf(eb, "NO_CACHE"), "1"))) &&
+      (!(al_equal(xac_env_in_buf(eb, "ALIEN_NO_MACRO_CACHE"), "1"))) &&
+      (!(al_equal(xac_env_in_buf(eb, "ALIEN_NO_DERIVED_CACHE"), "1"))) &&
+      (!(al_equal(xac_env_in_buf(eb, "ALIEN_SCRIPT_NO_CACHE"), "1"))));
+  }
 }
 
 /// Treat an empty override as unset so cache directory precedence is unambiguous.
@@ -1886,33 +1895,51 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Skip expansion when the source has no macro token, reusing pre-read text `pre-src` when non-nil.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] XacTagged<AlVal> xac_macro_source_input_src(XacOpts opts, AlVal runner, std::string src_path, AlVal bundle, bool required, AlVal pre_src) {
+  const auto src = al_if(al_is_str(pre_src), [&]() { return pre_src; }, [&]() { return nullptr; });
+  if (al_is_str(src)) {
+    if (xac_may_have_defmacro_p(src)) {
+      return xac_expand_macro_input(opts, runner, src_path, src, bundle, required);
+    } else {
+      return al_cons(al_sym("direct"), src_path);
+    }
+  } else {
+    const auto r = al_try([=]() -> AlVal {
+      return al_read_file(src_path);
+    });
+    if (!(al_eq(al_at_c<0>(r), al_sym("ok")))) {
+      if (required) {
+        return al_cons(al_sym("err"), al_format_sexp(al_at_c<1>(r)));
+      } else {
+        return al_cons(al_sym("direct"), src_path);
+      }
+    } else if (xac_may_have_defmacro_p(al_at_c<1>(r))) {
+      return xac_expand_macro_input(opts, runner, src_path, al_at_c<1>(r), bundle, required);
+    } else {
+      return al_cons(al_sym("direct"), src_path);
+    }
+  }
+}
+
 /// Skip expansion when the source has no macro token. Report required reads as tagged errors so callers can clean up.
 // local
 // effects: (!fs !exec !try)
 [[nodiscard]] XacTagged<AlVal> xac_macro_source_input(XacOpts opts, AlVal runner, std::string src_path, AlVal bundle, bool required) {
-  const auto r = al_try([=]() -> AlVal {
-    return al_read_file(src_path);
-  });
-  if (!(al_eq(al_at_c<0>(r), al_sym("ok")))) {
-    if (required) {
-      return al_cons(al_sym("err"), al_format_sexp(al_at_c<1>(r)));
-    } else {
-      return al_cons(al_sym("direct"), src_path);
-    }
-  } else if (xac_may_have_defmacro_p(al_at_c<1>(r))) {
-    return xac_expand_macro_input(opts, runner, src_path, al_at_c<1>(r), bundle, required);
-  } else {
-    return al_cons(al_sym("direct"), src_path);
-  }
+  return xac_macro_source_input_src(opts, runner, src_path, bundle, required, nullptr);
 }
 
-/// Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe.
+/// Opportunistically expand for compile/JIT using pre-read `pre-src` when available, avoiding env/file I/O on macro-free files.
 // local
 // effects: (!fs !exec !try)
-[[nodiscard]] XacTagged<AlVal> xac_macro_compile_input(XacOpts opts, AlVal runner, std::string src_path, AlVal bundle) {
-  if (xac_macro_cache_enabled_p(opts)) {
+[[nodiscard]] XacTagged<AlVal> xac_macro_compile_input_src(XacOpts opts, AlVal runner, std::string src_path, AlVal bundle, AlVal pre_src) {
+  if (al_is_str(pre_src) && (!xac_may_have_defmacro_p(pre_src))) {
+    return al_cons(al_sym("direct"), src_path);
+  } else if (xac_macro_cache_enabled_p(opts)) {
     const auto r = al_try([=]() -> AlVal {
-      return xac_macro_source_input(opts, runner, src_path, bundle, false);
+      return xac_macro_source_input_src(opts, runner, src_path, bundle, false, pre_src);
     });
     if (al_eq(al_at_c<0>(r), al_sym("ok"))) {
       return al_at_c<1>(r);
@@ -1922,6 +1949,13 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   } else {
     return al_cons(al_sym("direct"), src_path);
   }
+}
+
+/// Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] XacTagged<AlVal> xac_macro_compile_input(XacOpts opts, AlVal runner, std::string src_path, AlVal bundle) {
+  return xac_macro_compile_input_src(opts, runner, src_path, bundle, nullptr);
 }
 
 /// Find the first active CLI option key in ks rejected by a mode's allowed-key predicate.
@@ -2539,6 +2573,36 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Read /proc/self/environ once into a reusable buffer (or nil when procfs is absent).
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xac_read_proc_env() {
+  const auto pr = al_try([=]() -> AlVal {
+    return al_read_file("/proc/self/environ");
+  });
+  if (al_eq(al_at_c<0>(pr), al_sym("ok"))) {
+    return al_at_c<1>(pr);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Look up an environment variable in a pre-read /proc/self/environ buffer, falling back to xac-getenv when nil.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] AlVal xac_env_in_buf(AlVal buf, std::string name) {
+  if (al_is_str(buf)) {
+    const auto hit = xac_proc_env_find_loop(buf, int64_t{0}, al_len(buf), name, al_len(name));
+    if (al_is_null(hit)) {
+      return nullptr;
+    } else {
+      return al_tail(hit);
+    }
+  } else {
+    return xac_getenv(name);
+  }
+}
+
 /// Look up an environment variable via /proc/self/environ without forking, falling back to /bin/sh if procfs is absent.
 // effects: (!fs-ro !exec !try)
 [[nodiscard]] AlVal xac_getenv(std::string name) {
@@ -2971,14 +3035,21 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Return true when `--mod-cache` is not disabled by global or script cache bypass env vars in `eb`.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] bool xac_mc_enabled_buf_p(AlVal eb) {
+  return ((!(al_equal(xac_env_in_buf(eb, "NO_CACHE"), "1"))) &&
+    (!(al_equal(xac_env_in_buf(eb, "ALIEN_NO_MOD_CACHE"), "1"))) &&
+    (!(al_equal(xac_env_in_buf(eb, "ALIEN_NO_DERIVED_CACHE"), "1"))) &&
+    (!(al_equal(xac_env_in_buf(eb, "ALIEN_SCRIPT_NO_CACHE"), "1"))));
+}
+
 /// Return true when `--mod-cache` is not disabled by global or script cache bypass env vars.
 // local
 // effects: (!fs-ro !exec !try)
 [[nodiscard]] bool xac_mc_enabled_p() {
-  return ((!(al_equal(xac_getenv("NO_CACHE"), "1"))) &&
-    (!(al_equal(xac_getenv("ALIEN_NO_MOD_CACHE"), "1"))) &&
-    (!(al_equal(xac_getenv("ALIEN_NO_DERIVED_CACHE"), "1"))) &&
-    (!(al_equal(xac_getenv("ALIEN_SCRIPT_NO_CACHE"), "1"))));
+  return xac_mc_enabled_buf_p(xac_read_proc_env());
 }
 
 /// Build private user-owned candidate roots for bare `--mod-cache` (never falling back to world-shared `/tmp`).
@@ -3065,46 +3136,51 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
-/// Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks.
+/// Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks using one env read.
 /// Returns `('ok . abs-dir)`, `('off . nil)` when disabled/unavailable, or `('err . msg)` on unsafe explicit `--mod-cache`.
 // effects: (!fs !exec !try)
 [[nodiscard]] XacTagged<AlVal> xac_mc_resolve_dir_checked(XacOpts opts) {
-  if (!xac_mc_enabled_p()) {
-    return al_cons(al_sym("off"), nullptr);
-  } else {
-    const auto opt_v = al_get(opts, "mod-cache");
-    if (al_is_str(opt_v) && (al_len(opt_v) > int64_t{0})) {
-      if (!(al_truthy(al_head(xac_mc_clean_segs(xac_split_path_segs(opt_v), nullptr))))) {
-        return al_cons(al_sym("err"), al_cat("unsafe --mod-cache directory: ", opt_v, " (--mod-cache path must not contain '..')"));
+  const auto opt_v = al_get(opts, "mod-cache");
+  const auto eb = xac_read_proc_env();
+  if (!al_is_str(opt_v)) {
+    const auto env_v = xac_env_in_buf(eb, "ALIEN_MOD_CACHE");
+    if (al_is_null(env_v) ||
+      (al_len(env_v) == int64_t{0}) ||
+      (!al_truthy(xac_abs_path_p(env_v))) ||
+      (!xac_mc_enabled_buf_p(eb))) {
+      return al_cons(al_sym("off"), nullptr);
+    } else {
+      const auto ready = al_if(xac_macro_cache_dac_p(), [&]() { return xac_macro_try_roots(std::vector<AlVal>{al_cons(env_v, nullptr)}); }, [&]() { return nullptr; });
+      if (al_is_str(ready)) {
+        return al_cons(al_sym("ok"), ready);
       } else {
-        const auto norm = al_if(xac_macro_cache_dac_p(), [&]() { return xac_mc_norm_abs(opt_v); }, [&]() { return nullptr; });
-        if (al_is_null(norm)) {
-          return al_cons(al_sym("err"), al_cat("unsafe --mod-cache directory: ", opt_v, " (must be a private mode-0700 non-symlink directory)"));
+        return al_cons(al_sym("off"), nullptr);
+      }
+    }
+  } else if (!xac_mc_enabled_buf_p(eb)) {
+    return al_cons(al_sym("off"), nullptr);
+  } else if (al_len(opt_v) > int64_t{0}) {
+    if (!(al_truthy(al_head(xac_mc_clean_segs(xac_split_path_segs(opt_v), nullptr))))) {
+      return al_cons(al_sym("err"), al_cat("unsafe --mod-cache directory: ", opt_v, " (--mod-cache path must not contain '..')"));
+    } else {
+      const auto norm = al_if(xac_macro_cache_dac_p(), [&]() { return xac_mc_norm_abs(opt_v); }, [&]() { return nullptr; });
+      if (al_is_null(norm)) {
+        return al_cons(al_sym("err"), al_cat("unsafe --mod-cache directory: ", opt_v, " (must be a private mode-0700 non-symlink directory)"));
+      } else {
+        const auto ready = xac_macro_ensure_dir(al_head(norm), al_tail(norm), false);
+        if (al_is_str(ready)) {
+          return al_cons(al_sym("ok"), ready);
         } else {
-          const auto ready = xac_macro_ensure_dir(al_head(norm), al_tail(norm), false);
-          if (al_is_str(ready)) {
-            return al_cons(al_sym("ok"), ready);
-          } else {
-            return al_cons(al_sym("err"), al_cat("unsafe --mod-cache directory: ", opt_v, " (must be a private mode-0700 non-symlink directory)"));
-          }
+          return al_cons(al_sym("err"), al_cat("unsafe --mod-cache directory: ", opt_v, " (must be a private mode-0700 non-symlink directory)"));
         }
       }
-    } else if (al_is_str(opt_v)) {
-      const auto ready = al_if(xac_macro_cache_dac_p(), [&]() { return xac_macro_try_roots(xac_mc_default_roots()); }, [&]() { return nullptr; });
-      if (al_is_str(ready)) {
-        return al_cons(al_sym("ok"), ready);
-      } else {
-        return al_cons(al_sym("off"), nullptr);
-      }
+    }
+  } else {
+    const auto ready = al_if(xac_macro_cache_dac_p(), [&]() { return xac_macro_try_roots(xac_mc_default_roots()); }, [&]() { return nullptr; });
+    if (al_is_str(ready)) {
+      return al_cons(al_sym("ok"), ready);
     } else {
-      const auto env_v = xac_macro_cache_env("ALIEN_MOD_CACHE");
-      const auto roots = al_if((al_truthy(env_v) && al_truthy(xac_abs_path_p(env_v))), [&]() { return al_list(al_cons(env_v, nullptr)); }, [&]() { return nullptr; });
-      const auto ready = al_if(((!al_list_empty(roots)) && xac_macro_cache_dac_p()), [&]() { return xac_macro_try_roots(roots); }, [&]() { return nullptr; });
-      if (al_is_str(ready)) {
-        return al_cons(al_sym("ok"), ready);
-      } else {
-        return al_cons(al_sym("off"), nullptr);
-      }
+      return al_cons(al_sym("off"), nullptr);
     }
   }
 }
@@ -5875,18 +5951,21 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 }
 
 /// Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
-/// and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
+/// `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))`), and `keep-direct-src`
+/// (when true, returns `('direct-fast . (entry-path . src))` for standalone files so callers avoid re-reading `entry-path`).
 // local
 // effects: (!fs !exec !try)
-[[nodiscard]] XacTagged<AlVal> xac_prepare_bundle_src_ex(XacOpts opts, std::string entry_path, bool lib_ok, std::string self_dir, AlVal runner, AlVal pre_mc, AlVal pre_comp, bool stage_p) {
+[[nodiscard]] XacTagged<AlVal> xac_prepare_bundle_src_opt(XacOpts opts, std::string entry_path, bool lib_ok, std::string self_dir, AlVal runner, AlVal pre_mc, AlVal pre_comp, bool stage_p, bool keep_direct_src) {
   const auto dres = xac_resolve_entry_deps_info_mc(opts, entry_path, lib_ok, pre_mc);
   if (al_eq(al_head(dres), al_sym("err"))) {
     return dres;
   } else if (al_eq(al_head(dres), al_sym("direct"))) {
-    if (stage_p) {
-      return al_cons(al_sym("direct"), entry_path);
-    } else {
+    if (!stage_p) {
       return al_cons(al_sym("direct-src"), al_tail(dres));
+    } else if (keep_direct_src) {
+      return al_cons(al_sym("direct-fast"), al_tail(dres));
+    } else {
+      return al_cons(al_sym("direct"), entry_path);
     }
   } else {
     const auto resolved = al_tail(dres);
@@ -5902,6 +5981,24 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       );
     }
   }
+}
+
+/// Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
+/// and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] XacTagged<AlVal> xac_prepare_bundle_src_ex(XacOpts opts, std::string entry_path, bool lib_ok, std::string self_dir, AlVal runner, AlVal pre_mc, AlVal pre_comp, bool stage_p) {
+  return xac_prepare_bundle_src_opt(
+    opts,
+    entry_path,
+    lib_ok,
+    self_dir,
+    runner,
+    pre_mc,
+    pre_comp,
+    stage_p,
+    false
+  );
 }
 
 /// Materialize imports and carry one cache context through both expansion tiers. The bundle record is

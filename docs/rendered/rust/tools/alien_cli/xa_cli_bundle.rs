@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 216 fns, 0 structs | 89 effectful]
+// [Alien pure view (rust) | 222 fns, 0 structs | 95 effectful]
 // effects: sys-exec=5, io=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -186,29 +186,33 @@ pub fn xac_skip_shebang(s: String, n: i64) -> i64 {
 pub fn xac_may_have_defmacro_p(s: Val) -> bool {
     if s.is_none() {
         None
+    } else if ((bytes_find_byte(s, 0, 124) < 0) && (string_find(string_downcase(s), "defmacro", 0) < 0)) {
+        None
     } else {
         let n = s.len();
         xac_may_have_defmacro_loop(s, xac_skip_shebang(s, n), n, true)
     }
 }
 
-/// Check the CLI and environment bypasses before looking at the cache filesystem.
+/// Check the CLI and environment bypasses using a single /proc/self/environ read before looking at the cache filesystem.
 // local
 // !caps: (!fs-ro !exec !try)
 fn xac_macro_cache_enabled_p(opts: XacOpts) -> bool {
-    (
-        (!al_truthy(&(opts.get("no-macro-cache")))) &&
+    if al_truthy(&(opts.get("no-macro-cache"))) {
+        None
+    } else {
+        let eb = xac_read_proc_env();
         (
-            (!(xac_getenv("NO_CACHE") == "1")) &&
+            (!(xac_env_in_buf(eb, "NO_CACHE") == "1")) &&
             (
-                (!(xac_getenv("ALIEN_NO_MACRO_CACHE") == "1")) &&
+                (!(xac_env_in_buf(eb, "ALIEN_NO_MACRO_CACHE") == "1")) &&
                 (
-                    (!(xac_getenv("ALIEN_NO_DERIVED_CACHE") == "1")) &&
-                    (!(xac_getenv("ALIEN_SCRIPT_NO_CACHE") == "1"))
+                    (!(xac_env_in_buf(eb, "ALIEN_NO_DERIVED_CACHE") == "1")) &&
+                    (!(xac_env_in_buf(eb, "ALIEN_SCRIPT_NO_CACHE") == "1"))
                 )
             )
         )
-    )
+    }
 }
 
 /// Treat an empty override as unset so cache directory precedence is unambiguous.
@@ -1266,36 +1270,54 @@ pub fn xac_maybe_expand_macros(opts: XacOpts, self_dir: String, src_path: String
     }
 }
 
+/// Skip expansion when the source has no macro token, reusing pre-read text `pre-src` when non-nil.
+// local
+// !caps: (!fs !exec !try)
+fn xac_macro_source_input_src(opts: XacOpts, runner: Val, src_path: String, bundle: Val, required: bool, pre_src: Val) -> XacTagged<Val> {
+    let src = (if stringp(pre_src) { pre_src } else { None });
+    if stringp(src) {
+        if al_truthy(&(xac_may_have_defmacro_p(src))) {
+            xac_expand_macro_input(opts, runner, src_path, src, bundle, required)
+        } else {
+            cons(sym("direct"), src_path)
+        }
+    } else {
+        let r = xa_try(
+            (|| {
+                read_file(src_path)
+            })
+        );
+        if (!(al_eq(al_at(r, 0), sym("ok")))) {
+            if al_truthy(&(required)) {
+                cons(sym("err"), format_sexp(al_at(r, 1)))
+            } else {
+                cons(sym("direct"), src_path)
+            }
+        } else if al_truthy(&(xac_may_have_defmacro_p(al_at(r, 1)))) {
+            xac_expand_macro_input(opts, runner, src_path, al_at(r, 1), bundle, required)
+        } else {
+            cons(sym("direct"), src_path)
+        }
+    }
+}
+
 /// Skip expansion when the source has no macro token. Report required reads as tagged errors so callers can clean up.
 // local
 // !caps: (!fs !exec !try)
 fn xac_macro_source_input(opts: XacOpts, runner: Val, src_path: String, bundle: Val, required: bool) -> XacTagged<Val> {
-    let r = xa_try(
-        (|| {
-            read_file(src_path)
-        })
-    );
-    if (!(al_eq(al_at(r, 0), sym("ok")))) {
-        if al_truthy(&(required)) {
-            cons(sym("err"), format_sexp(al_at(r, 1)))
-        } else {
-            cons(sym("direct"), src_path)
-        }
-    } else if al_truthy(&(xac_may_have_defmacro_p(al_at(r, 1)))) {
-        xac_expand_macro_input(opts, runner, src_path, al_at(r, 1), bundle, required)
-    } else {
-        cons(sym("direct"), src_path)
-    }
+    xac_macro_source_input_src(opts, runner, src_path, bundle, required, None)
 }
 
-/// Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe.
+/// Opportunistically expand for compile/JIT using pre-read `pre-src` when available, avoiding env/file I/O on macro-free files.
 // local
 // !caps: (!fs !exec !try)
-fn xac_macro_compile_input(opts: XacOpts, runner: Val, src_path: String, bundle: Val) -> XacTagged<Val> {
-    if al_truthy(&(xac_macro_cache_enabled_p(opts))) {
+fn xac_macro_compile_input_src(opts: XacOpts, runner: Val, src_path: String, bundle: Val, pre_src: Val) -> XacTagged<Val> {
+    if (stringp(pre_src) && (!al_truthy(&(xac_may_have_defmacro_p(pre_src))))) {
+        cons(sym("direct"), src_path)
+    } else if al_truthy(&(xac_macro_cache_enabled_p(opts))) {
         let r = xa_try(
             (|| {
-                xac_macro_source_input(opts, runner, src_path, bundle, None)
+                xac_macro_source_input_src(opts, runner, src_path, bundle, None, pre_src)
             })
         );
         if al_eq(al_at(r, 0), sym("ok")) {
@@ -1306,6 +1328,13 @@ fn xac_macro_compile_input(opts: XacOpts, runner: Val, src_path: String, bundle:
     } else {
         cons(sym("direct"), src_path)
     }
+}
+
+/// Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe.
+// local
+// !caps: (!fs !exec !try)
+fn xac_macro_compile_input(opts: XacOpts, runner: Val, src_path: String, bundle: Val) -> XacTagged<Val> {
+    xac_macro_compile_input_src(opts, runner, src_path, bundle, None)
 }
 
 /// Find the first active CLI option key in ks rejected by a mode's allowed-key predicate.
@@ -1943,6 +1972,38 @@ pub fn xac_proc_env_find_loop(buf: String, pos: i64, n: i64, name: String, nlen:
     }
 }
 
+/// Read /proc/self/environ once into a reusable buffer (or nil when procfs is absent).
+// local
+// !caps: (!fs-ro !try)
+fn xac_read_proc_env() -> Val {
+    let pr = xa_try(
+        (|| {
+            read_file("/proc/self/environ")
+        })
+    );
+    if al_eq(al_at(pr, 0), sym("ok")) {
+        al_at(pr, 1)
+    } else {
+        None
+    }
+}
+
+/// Look up an environment variable in a pre-read /proc/self/environ buffer, falling back to xac-getenv when nil.
+// local
+// !caps: (!fs-ro !exec !try)
+fn xac_env_in_buf(buf: Val, name: String) -> Val {
+    if stringp(buf) {
+        let hit = xac_proc_env_find_loop(buf, 0, buf.len(), name, name.len());
+        if hit.is_none() {
+            None
+        } else {
+            tail(hit)
+        }
+    } else {
+        xac_getenv(name)
+    }
+}
+
 /// Look up an environment variable via /proc/self/environ without forking, falling back to /bin/sh if procfs is absent.
 // !caps: (!fs-ro !exec !try)
 pub fn xac_getenv(name: String) -> Val {
@@ -2373,20 +2434,27 @@ pub fn xac_push_visit_frames(imps: XacStrlist, depth: i64, stack: Vec<Val>) -> V
     }
 }
 
+/// Return true when `--mod-cache` is not disabled by global or script cache bypass env vars in `eb`.
+// local
+// !caps: (!fs-ro !exec !try)
+fn xac_mc_enabled_buf_p(eb: Val) -> bool {
+    (
+        (!(xac_env_in_buf(eb, "NO_CACHE") == "1")) &&
+        (
+            (!(xac_env_in_buf(eb, "ALIEN_NO_MOD_CACHE") == "1")) &&
+            (
+                (!(xac_env_in_buf(eb, "ALIEN_NO_DERIVED_CACHE") == "1")) &&
+                (!(xac_env_in_buf(eb, "ALIEN_SCRIPT_NO_CACHE") == "1"))
+            )
+        )
+    )
+}
+
 /// Return true when `--mod-cache` is not disabled by global or script cache bypass env vars.
 // local
 // !caps: (!fs-ro !exec !try)
 fn xac_mc_enabled_p() -> bool {
-    (
-        (!(xac_getenv("NO_CACHE") == "1")) &&
-        (
-            (!(xac_getenv("ALIEN_NO_MOD_CACHE") == "1")) &&
-            (
-                (!(xac_getenv("ALIEN_NO_DERIVED_CACHE") == "1")) &&
-                (!(xac_getenv("ALIEN_SCRIPT_NO_CACHE") == "1"))
-            )
-        )
-    )
+    xac_mc_enabled_buf_p(xac_read_proc_env())
 }
 
 /// Build private user-owned candidate roots for bare `--mod-cache` (never falling back to world-shared `/tmp`).
@@ -2482,67 +2550,68 @@ fn xac_mc_norm_abs(raw: String) -> Val {
     }
 }
 
-/// Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks.
+/// Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks using one env read.
 /// Returns `('ok . abs-dir)`, `('off . nil)` when disabled/unavailable, or `('err . msg)` on unsafe explicit `--mod-cache`.
 // !caps: (!fs !exec !try)
 pub fn xac_mc_resolve_dir_checked(opts: XacOpts) -> XacTagged<Val> {
-    if (!al_truthy(&(xac_mc_enabled_p()))) {
+    let opt_v = opts.get("mod-cache");
+    let eb = xac_read_proc_env();
+    if (!stringp(opt_v)) {
+        let env_v = xac_env_in_buf(eb, "ALIEN_MOD_CACHE");
+        if (env_v.is_none() ||
+            (env_v.len() == 0) ||
+            (!al_truthy(&(xac_abs_path_p(env_v)))) ||
+            (!al_truthy(&(xac_mc_enabled_buf_p(eb))))) {
+            cons(sym("off"), None)
+        } else {
+            let ready = if al_truthy(&(xac_macro_cache_dac_p())) {
+                xac_macro_try_roots(vec![cons(env_v, None)])
+            } else {
+                None
+            };
+            if stringp(ready) {
+                cons(sym("ok"), ready)
+            } else {
+                cons(sym("off"), None)
+            }
+        }
+    } else if (!al_truthy(&(xac_mc_enabled_buf_p(eb)))) {
         cons(sym("off"), None)
-    } else {
-        let opt_v = opts.get("mod-cache");
-        if (stringp(opt_v) && (opt_v.len() > 0)) {
-            if (!(al_truthy(&(head(xac_mc_clean_segs(xac_split_path_segs(opt_v), None)))))) {
+    } else if (opt_v.len() > 0) {
+        if (!(al_truthy(&(head(xac_mc_clean_segs(xac_split_path_segs(opt_v), None)))))) {
+            cons(
+                sym("err"),
+                concat("unsafe --mod-cache directory: ", opt_v, " (--mod-cache path must not contain '..')")
+            )
+        } else {
+            let norm = (if al_truthy(&(xac_macro_cache_dac_p())) { xac_mc_norm_abs(opt_v) } else { None });
+            if norm.is_none() {
                 cons(
                     sym("err"),
-                    concat("unsafe --mod-cache directory: ", opt_v, " (--mod-cache path must not contain '..')")
+                    concat("unsafe --mod-cache directory: ", opt_v, " (must be a private mode-0700 non-symlink directory)")
                 )
             } else {
-                let norm = (if al_truthy(&(xac_macro_cache_dac_p())) { xac_mc_norm_abs(opt_v) } else { None });
-                if norm.is_none() {
+                let ready = xac_macro_ensure_dir(head(norm), tail(norm), None);
+                if stringp(ready) {
+                    cons(sym("ok"), ready)
+                } else {
                     cons(
                         sym("err"),
                         concat("unsafe --mod-cache directory: ", opt_v, " (must be a private mode-0700 non-symlink directory)")
                     )
-                } else {
-                    let ready = xac_macro_ensure_dir(head(norm), tail(norm), None);
-                    if stringp(ready) {
-                        cons(sym("ok"), ready)
-                    } else {
-                        cons(
-                            sym("err"),
-                            concat("unsafe --mod-cache directory: ", opt_v, " (must be a private mode-0700 non-symlink directory)")
-                        )
-                    }
                 }
             }
-        } else if stringp(opt_v) {
-            let ready = if al_truthy(&(xac_macro_cache_dac_p())) {
-                xac_macro_try_roots(xac_mc_default_roots())
-            } else {
-                None
-            };
-            if stringp(ready) {
-                cons(sym("ok"), ready)
-            } else {
-                cons(sym("off"), None)
-            }
+        }
+    } else {
+        let ready = if al_truthy(&(xac_macro_cache_dac_p())) {
+            xac_macro_try_roots(xac_mc_default_roots())
         } else {
-            let env_v = xac_macro_cache_env("ALIEN_MOD_CACHE");
-            let roots = if (al_truthy(&(env_v)) && al_truthy(&(xac_abs_path_p(env_v)))) {
-                vec![cons(env_v, None)]
-            } else {
-                None
-            };
-            let ready = if (al_truthy(&(roots)) && al_truthy(&(xac_macro_cache_dac_p()))) {
-                xac_macro_try_roots(roots)
-            } else {
-                None
-            };
-            if stringp(ready) {
-                cons(sym("ok"), ready)
-            } else {
-                cons(sym("off"), None)
-            }
+            None
+        };
+        if stringp(ready) {
+            cons(sym("ok"), ready)
+        } else {
+            cons(sym("off"), None)
         }
     }
 }
@@ -4823,18 +4892,21 @@ fn xac_finish_bundle_macros(opts: XacOpts, self_dir: String, runner: Val, pre_co
 }
 
 /// Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
-/// and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
+/// `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))`), and `keep-direct-src`
+/// (when true, returns `('direct-fast . (entry-path . src))` for standalone files so callers avoid re-reading `entry-path`).
 // local
 // !caps: (!fs !exec !try)
-fn xac_prepare_bundle_src_ex(opts: XacOpts, entry_path: String, lib_ok: bool, self_dir: String, runner: Val, pre_mc: Val, pre_comp: Val, stage_p: bool) -> XacTagged<Val> {
+fn xac_prepare_bundle_src_opt(opts: XacOpts, entry_path: String, lib_ok: bool, self_dir: String, runner: Val, pre_mc: Val, pre_comp: Val, stage_p: bool, keep_direct_src: bool) -> XacTagged<Val> {
     let dres = xac_resolve_entry_deps_info_mc(opts, entry_path, lib_ok, pre_mc);
     if al_eq(head(dres), sym("err")) {
         dres
     } else if al_eq(head(dres), sym("direct")) {
-        if al_truthy(&(stage_p)) {
-            cons(sym("direct"), entry_path)
-        } else {
+        if (!al_truthy(&(stage_p))) {
             cons(sym("direct-src"), tail(dres))
+        } else if al_truthy(&(keep_direct_src)) {
+            cons(sym("direct-fast"), tail(dres))
+        } else {
+            cons(sym("direct"), entry_path)
         }
     } else {
         let resolved = tail(dres);
@@ -4850,6 +4922,14 @@ fn xac_prepare_bundle_src_ex(opts: XacOpts, entry_path: String, lib_ok: bool, se
             )
         }
     }
+}
+
+/// Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
+/// and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
+// local
+// !caps: (!fs !exec !try)
+fn xac_prepare_bundle_src_ex(opts: XacOpts, entry_path: String, lib_ok: bool, self_dir: String, runner: Val, pre_mc: Val, pre_comp: Val, stage_p: bool) -> XacTagged<Val> {
+    xac_prepare_bundle_src_opt(opts, entry_path, lib_ok, self_dir, runner, pre_mc, pre_comp, stage_p, None)
 }
 
 /// Materialize imports and carry one cache context through both expansion tiers. The bundle record is
