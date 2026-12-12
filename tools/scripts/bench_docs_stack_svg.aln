@@ -548,7 +548,7 @@
            (has-any (or (rows-have-pos-p r1) (rows-have-pos-p r3) (rows-have-pos-p r4) (rows-have-pos-p r5)))
            (mdot-sep (cat " " (u-mdot) " "))
            (proof-tag (if (pos-int-p proofs-v) (cat (str proofs-v) " Lean 4 optimizer proofs") nil))
-           (n-tag (cat "p50 ms (N=" (s/fmt-commas rows-n) (if chk-ok ", bit-exact parity)" ")")))
+           (n-tag (cat "p50 ms (N=" (s/fmt-commas rows-n) (if chk-ok ", verified parity)" ")")))
            (sub-txt (if has-any
                       (string-join (keep-some (list "Lower is better" "Linear scale" n-tag proof-tag)) mdot-sep)
                       "Data warehouse benchmark data unavailable (populate bench/dw/results.json)"))

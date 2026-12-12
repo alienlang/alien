@@ -6,7 +6,7 @@
   </style>
   <rect x="0.5" y="0.5" width="819" height="581" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
   <text x="22" y="29" font-size="15.0" font-weight="700" fill="#1f2328">AlienDW vs. DuckDB, Polars, DataFusion &amp; SQLite (1M Rows, ms)</text>
-  <text x="22" y="46" font-size="10.6" fill="#57606a">Lower is better · Linear scale · p50 ms (N=1,000,000, bit-exact parity) · 150 Lean 4 optimizer proofs</text>
+  <text x="22" y="46" font-size="10.6" fill="#57606a">Lower is better · Linear scale · p50 ms (N=1,000,000, verified parity) · 150 Lean 4 optimizer proofs</text>
   <rect x="22.0" y="56.5" width="10" height="10" rx="2" fill="#0f766e"/>
   <text x="36.0" y="65.0" font-size="10.0" font-weight="700" fill="#1f2328">AlienDW (-O2)</text>
   <rect x="154.0" y="56.5" width="10" height="10" rx="2" fill="#0284c7"/>
