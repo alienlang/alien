@@ -4,14 +4,16 @@
   (import kalman_num :as k)
   (import ml.math_pure :as math)
   (import geo_ellipsoid :as geo)
-  (export NfiltLimits NfiltBudget NfiltState NfiltSigma NfiltFrame NfiltMap NfiltDiff NfiltTrace
+  (export NfiltLimits NfiltBudget NfiltState NfiltSigma NfiltFrame NfiltEkfModel NfiltMap NfiltDiff NfiltTrace
     nfilt-limits nfilt-default-limits nfilt-budget nfilt-state nfilt-state-data nfilt-covariance
-    nfilt-sigma nfilt-subtract nfilt-wrap-pi nfilt-frame-data nfilt-spd-ok?
-    nfilt-ekf-step nfilt-ekf-step-pre nfilt-ekf-run nfilt-srukf-step nfilt-srukf-run nfilt-urts-smooth)
+    nfilt-sigma nfilt-subtract nfilt-wrap-pi nfilt-frame-data nfilt-ekf-prepare
+    nfilt-ekf-step nfilt-ekf-step-model nfilt-ekf-run nfilt-srukf-step nfilt-srukf-run nfilt-urts-smooth)
 
   ;; Independently caps dense allocations, state/observation order, time steps and particle count.
   (struct NfiltLimits (cells int) (order int) (steps int) (particles int))
   (type NfiltBudget (tuple i64 i64 i64 i64))
+  ;; Validated constant EKF covariances and budget; constructed solely by nfilt-ekf-prepare.
+  (struct NfiltEkfModel (q f64-vec) (r f64-vec) (nq i64) (mr i64) (budget NfiltBudget))
   ;; A Gaussian state retains the lower triangular square root, not a rounded reconstruction of P.
   (struct NfiltState (x f64-vec) (l f64-vec))
   ;; A raw-f64 record avoids reader-vector spoofing; its numeric invariants are still checked.
@@ -698,23 +700,34 @@
                 (let ((cross (trans-sq! w2 n 0 0 (f64-vec-make nn 0.0))))
                   (ekf-condition-ws (make-NfiltState xp lp) pp w2 cross d j r0))
                 (r/Err "nfilt: invalid innovation"))))))))
-  ;; Public SPD matrix predicate for callers (e.g. nfilt_imm) that pre-validate constant Q/R covariances once.
-  (def nfilt-spd-ok? ((a f64-vec) (n i64)) -> bool (spd-matrix? a n))
-  ;; Fast EKF step with pre-validated budget, Q (size nq x nq) and R (size mr x mr): zero per-step Q/R Cholesky.
-  (def (nfilt-ekf-step-pre a) ((initial a) (y f64-vec) (q f64-vec) (r0 f64-vec) (nq i64) (mr i64)
-                               (f NfiltMap) (h NfiltMap) (df (? NfiltMap)) (dh (? NfiltMap))
-                               (dx NfiltDiff) (dy NfiltDiff) (budget NfiltBudget)) -> (r/Result NfiltFrame str)
-    (match (state-view initial budget)
+  ;; Integer square root of a validated perfect square length (returns -1 if not a positive square <= cap).
+  (def- sq-dim ((n i64) (k i64) (cap i64)) -> i64
+    (cond ((fx> k cap) -1) ((fx= (fx* k k) n) k) ((fx> (fx* k k) n) -1) (t (sq-dim n (fx+ k 1) cap))))
+  ;; Validates limits, square Q/R dimensions (within cells & order caps), and SPD structure once for repeated EKF steps.
+  (def (nfilt-ekf-prepare z) ((q f64-vec) (r0 f64-vec) (limits z)) -> (r/Result NfiltEkfModel str)
+    (match (nfilt-budget limits)
       ((r/Err e) (r/Err e))
-      ((r/Ok data)
-        (let ((n (len (car data)))
-              (m (len y)))
-          (cond
-            ((and (fx= n nq) (fx= m mr) (fin-vec? y))
-             (ekf-core data y q r0 f h df dh dx dy))
-            ((and (order? m budget) (fin-vec? y))
-             (r/Err "nfilt: Q and R must be SPD"))
-            (t (r/Err "nfilt: invalid or excessive observation dimension")))))))
+      ((r/Ok budget)
+       (let* ((ord (at budget 1))
+              (nq (sq-dim (len q) 1 ord)) (mr (sq-dim (len r0) 1 ord)))
+         (if (and (fx> nq 0) (fx> mr 0) (order? nq budget) (order? mr budget)
+                  (spd-matrix? q nq) (spd-matrix? r0 mr))
+           (r/Ok (make-NfiltEkfModel q r0 nq mr budget))
+           (r/Err "nfilt: Q and R must be SPD"))))))
+  ;; Performs one EKF step against a validated NfiltEkfModel, enforcing full state and observation budget checks.
+  (def (nfilt-ekf-step-model a) ((initial a) (y f64-vec) (model NfiltEkfModel)
+                                 (f NfiltMap) (h NfiltMap) (df (? NfiltMap)) (dh (? NfiltMap))
+                                 (dx NfiltDiff) (dy NfiltDiff)) -> (r/Result NfiltFrame str)
+    (let ((budget (nfiltekfmodel-budget model)))
+      (match (state-view initial budget)
+        ((r/Err e) (r/Err e))
+        ((r/Ok data)
+         (let ((n (len (car data))) (m (len y)))
+           (if (and (order? m budget) (fin-vec? y))
+             (if (and (fx= n (nfiltekfmodel-nq model)) (fx= m (nfiltekfmodel-mr model)))
+               (ekf-core data y (nfiltekfmodel-q model) (nfiltekfmodel-r model) f h df dh dx dy)
+               (r/Err "nfilt: Q and R must be SPD"))
+             (r/Err "nfilt: invalid or excessive observation dimension")))))))
   ;; Performs one predict/condition cycle, validating covariance and workspace bounds before allocation.
   (def (nfilt-ekf-step a z) ((initial a) (y f64-vec) (q f64-vec) (r0 f64-vec) (f NfiltMap) (h NfiltMap)
                             (df (? NfiltMap)) (dh (? NfiltMap)) (dx NfiltDiff) (dy NfiltDiff) (limits z)) -> (r/Result NfiltFrame str)
@@ -980,7 +993,7 @@
            (let ((r0
                    (cond
                      ((f64< sgn 0.0)
-                      (if (and (f64< d 1.0e150) (f64> d 1.0e-150))
+                      (if (and (f64< d 1.0e150) (f64> d 1.0e-100))
                         (f64sqrt (f64* (f64- d mag) (f64+ d mag)))
                         (f64* (f64sqrt (f64- d mag)) (f64* (f64sqrt d) (f64sqrt (f64+ 1.0 (f64/ mag d)))))))
                      ((and (f64< d 1.0e150) (f64< mag 1.0e150) (or (f64> d 1.0e-150) (f64> mag 1.0e-150)))

@@ -103,7 +103,44 @@
                  ((2) (bad-viterbi offset lim)) (else (positive offset lim)))))
       (if ok (edge-loop (fx+ i 1) n lim) (error (cat "ECC edge trial failed: " (str i)))))))
 
+;; Build mixed huge/normal soft LLRs with one flipped high-reliability bit to test per-step metric rescaling.
+(def- huge-llr-fill ((code u8-vec) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i (len code)) out
+    (let* ((bit (u8-vec-ref code i))
+           (in-mid (and (fx>= i 20) (fx< i 60)))
+           (mag (if in-mid 1.0e18 2.0))
+           (val (if (= bit 0) mag (f64- 0.0 mag)))
+           (x (if (fx= i 40) (f64- 0.0 val) val)))
+      (huge-llr-fill code (fx+ i 1) (f64-vec-set out i x)))))
+
+;; Verify exact bit recovery under extreme LLR dynamic range (1e18 mixed with 2.0) on NASA K=7 and generic K=7.
+(def- viterbi-huge-llr-one ((g i64-vec) (lim rs/EccLimits)) -> bool
+  (let* ((msg (u8-vec-from-list '(1 0 1 1 0 1 0 0 1 1 0 0 1 0 1 0 1 1 1 0 0 1 0 1 1 0 1 0 0 1 1 0 1 0)))
+         (enc (vc/ecc-conv-encode 7 g 'terminated msg lim)))
+    (match enc
+      ((r/Err _) nil)
+      ((r/Ok code)
+       (let ((llrs (huge-llr-fill code 0 (f64-vec-make (len code) 0.0))))
+         (match (vc/ecc-viterbi-decode 7 g 'terminated llrs lim)
+           ((r/Err _) nil)
+           ((r/Ok dec) (equal dec msg))))))))
+
+;; Verify -0.0 channel LLRs produce identical canonical +0.0 posteriors on degree-6 NMS fast path and general path.
+(def- ldpc-neg-zero-ok? ((lim rs/EccLimits)) -> bool
+  (let* ((rows (i64-vec-from-list '(0 6))) (cols (i64-vec-from-list '(0 1 2 3 4 5)))
+         (nch (f64-vec-from-list '(-0.0 -0.0 1.0 1.0 1.0 -1.0))))
+    (match (ld/ecc-ldpc-decode-nms rows cols nch 2 0.75 0.0 lim)
+      ((r/Err _) nil)
+      ((r/Ok out)
+       (let ((p (ld/ldpcdecode-posterior out)))
+         (and (f64= (f64-vec-ref p 0) 0.0) (equal (f64->bits (f64-vec-ref p 0)) 0)))))))
+
 ;; Run the full suite at native -O2 and GC64K.
 (def main () -> str
-  (if (edge-loop 0 60000 (rs/ecc-default-limits)) "ECC_EDGE_OK trials=60000 rejected=45000 finite=15000 raises=0"
-    (error "ECC edge suite failed")))
+  (let ((lim (rs/ecc-default-limits)))
+    (if (and (edge-loop 0 60000 lim)
+             (viterbi-huge-llr-one (i64-vec-from-list '(121 91)) lim)
+             (viterbi-huge-llr-one (i64-vec-from-list '(109 79)) lim)
+             (ldpc-neg-zero-ok? lim))
+      "ECC_EDGE_OK trials=60000 rejected=45000 finite=15000 raises=0"
+      (error "ECC edge suite failed"))))

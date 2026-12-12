@@ -657,13 +657,20 @@
                 (let ((res (resample bank (cdr (car bank)) 0.0 n 0 (cdr weighted) (unit s) (uniform-log n) s1 cfg nil)))
                   (if (null (car res)) (r/Err "nfilt-pf: nonfinite regularized draw")
                     (frame (new-state d n tick (cdr res) (car res)) post m ess incr t))))))))))
+  ;; Exponentiates raw centered log weights exp(score(lanes, i, anchor) - peak) into ws[0..n-1].
+  (def- proposal-ws! ((lanes f64-vec) (i i64) (n i64) (anchor f64) (peak f64) (ws !f64-vec)) -> !f64-vec
+    (if (fx>= i n) ws
+      (proposal-ws! lanes (fx+ i 1) n anchor peak
+        (f64-vec-set ws i (math/exp (f64- (score lanes i anchor) peak))))))
   ;; Computes log evidence, ESS and weighted moments before discarding any unlikely particles.
   (def- summarize ((ev Evolution) (n i64) (d i64) (tick i64) (o NfiltPfOptions)) -> (r/Result NfiltPfFrame str)
     (let* ((rev (at ev 0)) (lanes (at ev 1)) (anchor (at ev 3)) (last (fx- n 1)) (peak (proposal-peak lanes last anchor (neg-inf)))
-           (s (proposal-sums lanes last anchor peak 0.0 0.0 0.0 0.0)) (z (car s)) (raw-ess (f64/ (f64* z z) (cdr s)))
+           ((ws0 !f64-vec) (proposal-ws! lanes 0 n anchor peak (f64-vec-make n 0.0)))
+           (s (sums-rev ws0 last 0.0 0.0 0.0 0.0)) (z (car s)) (raw-ess (f64/ (f64* z z) (cdr s)))
            (ess (cond ((f64> raw-ess (f64 n)) (f64 n)) ((f64< raw-ess 1.0) 1.0) (t raw-ess)))
            (c (math/log z)) (incr (f64+ anchor (f64+ peak c))) (xs (normalized rev lanes last anchor peak c nil))
-           (ws (weights! xs 0 (f64-vec-make n 0.0))) (m (moments xs ws d)))
+           (ws (if (and (fin? z) (f64> z 0.0)) (div-ws! ws0 z 0 n) ws0))
+           (m (moments xs ws d)))
       (if (and (fin? incr) (fin? ess) (fin-vec? (car m)) (fin-vec? (cdr m)))
         (maybe-resample xs ws (at ev 2) ess incr m n tick o)
         (r/Err "nfilt-pf: nonfinite evidence or posterior moments"))))
@@ -812,11 +819,11 @@
             (evolve-chunk! xs lws xs2 lanes y tick d p0 0 cnt f observe peak
               inb4 mid3 out6 lws2 ws pidx pw ctx))))))
 
-  ;; Scales already-exponentiated relative weights ws[0..n-1] in place by inv-z = 1/z (eliminates 2nd exp pass!).
-  (def- scale-ws! ((ws !f64-vec) (inv-z f64) (i i64) (n i64)) -> !f64-vec
+  ;; Normalizes already-exponentiated relative weights ws[0..n-1] in place by exact division w / z (shared by step & run).
+  (def- div-ws! ((ws !f64-vec) (z f64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) ws
-      (scale-ws! (f64-vec-set ws i (f64* (f64-vec-ref ws i) inv-z)) inv-z (fx+ i 1) n)))
-  ;; Vectorized exp(score(lanes, i, anchor) - peak) into ws[0..n-1] in 256-lane chunks, then normalizes ws by 1/z.
+      (div-ws! (f64-vec-set ws i (f64/ (f64-vec-ref ws i) z)) z (fx+ i 1) n)))
+  ;; Vectorized exp(score(lanes, i, anchor) - peak) into ws[0..n-1] in 256-lane chunks, then normalizes ws by w / z.
   (def- exp-scores-cps! ((lanes !f64-vec) (anchor f64) (peak f64) (off i64) (n i64) (inb !f64-vec) (ws !f64-vec)
                           (xs (!vec f64-vec)) (lws !f64-vec) (xs2 (!vec f64-vec)) (lws2 !f64-vec)
                           (pidx !i64-vec) (pw !f64-vec) (midb !f64-vec) (outb !f64-vec)
@@ -828,7 +835,7 @@
              (ess (cond ((f64> raw-ess (f64 n)) (f64 n)) ((f64< raw-ess 1.0) 1.0) (t raw-ess)))
              (c (math/log z)) (incr (f64+ anchor (f64+ peak c)))
              ((lws2b !f64-vec) (norm-lws! lanes anchor peak c 0 n lws2))
-             ((wsn !f64-vec) (if (and (fin? z) (f64> z 0.0)) (scale-ws! ws (f64/ 1.0 z) 0 n) ws)))
+             ((wsn !f64-vec) (if (and (fin? z) (f64> z 0.0)) (div-ws! ws z 0 n) ws)))
         (summarize-flat xs lws xs2 lws2b lanes wsn pidx pw inb midb outb
           ys yi m n d tick h l f observe o ess incr sum trace))
       (let* ((left (fx- n off)) (chunk (if (fx>= left 256) 256 left))
