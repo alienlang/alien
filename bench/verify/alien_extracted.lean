@@ -365,6 +365,47 @@ abbrev aFxHalf   : Int := 1152921504606846976
 @[simp] def aFxDivInt (a b : Int) : Int :=
   let b' := aFxWrap b
   if b' == 0 then 0 else aFxWrap (Int.fdiv (aFxWrap a) b')
+private theorem aFxWrap_of_bounds {n : Int} (h1 : -aFxHalf ≤ n) (h2 : n < aFxHalf) : aFxWrap n = n := by
+  simp only [aFxWrap, aFxModVal, aFxHalf] at *
+  by_cases hn : 0 ≤ n
+  · have hm : Int.emod n 2305843009213693952 = n := Int.emod_eq_of_lt hn (by omega)
+    rw [hm]; split <;> omega
+  · have hm : Int.emod n 2305843009213693952 = n + 2305843009213693952 := by
+      have h1 : Int.emod (n + 2305843009213693952) 2305843009213693952 = Int.emod n 2305843009213693952 :=
+        Int.add_emod_right n 2305843009213693952
+      rw [← h1]; exact Int.emod_eq_of_lt (by omega) (by omega)
+    rw [hm]; split <;> omega
+private theorem aFxWrap_bound_lo (n : Int) : -aFxHalf ≤ aFxWrap n := by
+  simp only [aFxWrap, aFxModVal, aFxHalf]
+  have h0 : 0 ≤ Int.emod n 2305843009213693952 := Int.emod_nonneg n (by omega)
+  have h1 : Int.emod n 2305843009213693952 < 2305843009213693952 := Int.emod_lt_of_pos n (by omega)
+  split <;> omega
+private theorem aFxWrap_bound_hi (n : Int) : aFxWrap n < aFxHalf := by
+  simp only [aFxWrap, aFxModVal, aFxHalf]
+  have h0 : 0 ≤ Int.emod n 2305843009213693952 := Int.emod_nonneg n (by omega)
+  have h1 : Int.emod n 2305843009213693952 < 2305843009213693952 := Int.emod_lt_of_pos n (by omega)
+  split <;> omega
+private theorem aFxWrap_idem (n : Int) : aFxWrap (aFxWrap n) = aFxWrap n :=
+  aFxWrap_of_bounds (aFxWrap_bound_lo n) (aFxWrap_bound_hi n)
+private theorem aFxWrap_aFxAddInt (a b : Int) : aFxWrap (aFxAddInt a b) = aFxAddInt a b := aFxWrap_idem _
+private theorem aFxWrap_aFxSubInt (a b : Int) : aFxWrap (aFxSubInt a b) = aFxSubInt a b := aFxWrap_idem _
+private theorem aFxWrap_aFxMulInt (a b : Int) : aFxWrap (aFxMulInt a b) = aFxMulInt a b := aFxWrap_idem _
+private theorem aFxWrap_aFxDivInt (a b : Int) : aFxWrap (aFxDivInt a b) = aFxDivInt a b := by
+  simp only [aFxDivInt]; split
+  · exact aFxWrap_of_bounds (by simp only [aFxHalf]; omega) (by simp only [aFxHalf]; omega)
+  · exact aFxWrap_idem _
+private theorem aFxMulInt_of_small {a b : Int} (ha0 : -1000000000 ≤ a) (ha1 : a ≤ 1000000000) (hb0 : -1000000000 ≤ b) (hb1 : b ≤ 1000000000) : aFxMulInt a b = a * b := by
+  have hwa : aFxWrap a = a := aFxWrap_of_bounds (by simp only [aFxHalf]; omega) (by simp only [aFxHalf]; omega)
+  have hwb : aFxWrap b = b := aFxWrap_of_bounds (by simp only [aFxHalf]; omega) (by simp only [aFxHalf]; omega)
+  have h1 : 0 ≤ (1000000000 + a) * (1000000000 - b) := Int.mul_nonneg (by omega) (by omega)
+  have h2 : 0 ≤ (1000000000 - a) * (1000000000 + b) := Int.mul_nonneg (by omega) (by omega)
+  have h3 : (1000000000 + a) * (1000000000 - b) + (1000000000 - a) * (1000000000 + b) = 2000000000000000000 - 2 * (a * b) := by grind
+  have h4 : 0 ≤ (1000000000 + a) * (1000000000 + b) := Int.mul_nonneg (by omega) (by omega)
+  have h5 : 0 ≤ (1000000000 - a) * (1000000000 - b) := Int.mul_nonneg (by omega) (by omega)
+  have h6 : (1000000000 + a) * (1000000000 + b) + (1000000000 - a) * (1000000000 - b) = 2000000000000000000 + 2 * (a * b) := by grind
+  have hp1 : -aFxHalf ≤ a * b := by simp only [aFxHalf]; omega
+  have hp2 : a * b < aFxHalf := by simp only [aFxHalf]; omega
+  simp only [aFxMulInt, hwa, hwb, aFxWrap_of_bounds hp1 hp2]
 @[simp] def aFxModInt (a b : Int) : Int :=
   let b' := aFxWrap b
   if b' == 0 then 0 else aFxWrap (Int.fmod (aFxWrap a) b')
