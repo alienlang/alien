@@ -489,12 +489,20 @@
       ((ir/XInsert (ir/TF32x4) 3 (ir/XInsert (ir/TF32x4) 2 (ir/XInsert (ir/TF32x4) 1 (ir/XInsert (ir/TF32x4) 0 _ _) _) _) _) t)
       (_ nil)))
 
-  ;; True when `e` is a 4-lane `XInsert` pack, optionally wrapped in `safe-v4` (`FFlush(XGuard(pack4, zero))`).
+  ;; True when `e` is a 4-lane `XInsert` pack, optionally wrapped in `safe-v4` (`FFlush(XGuard(pack4, const-splat))`).
   (def- pack4-xinsert-p ((e ir/Expr)) -> bool
     (if (bare-pack4-p e) t
       (match e
-        ((ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) inner _)) (bare-pack4-p inner))
+        ((ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) inner (ir/XSplat (ir/TF32x4) (ir/XF32 _))))
+         (bare-pack4-p inner))
         (_ nil))))
+
+  ;; Collect pending pack `SLet` names from `pkb` into a boolean map.
+  (def- pkb-names-map ((pkb (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
+    (if (null pkb) acc
+      (match (car pkb)
+        ((ir/SLet nm _ _) (pkb-names-map (cdr pkb) (map-put acc nm t)))
+        (_ (pkb-names-map (cdr pkb) acc)))))
 
   ;; Emit `hi` or `lo` copy of scalar `SLet` batch `ss` into `acc` (reversed).
   (def- emit-sc-half ((ss (list ir/Stmt)) (vn str) (sc (map str bool)) (wrs (list str)) (hi bool)
@@ -623,10 +631,15 @@
                       (if (not (car r1)) nil
                         (rewrite-lut-loop (cdr ss) vn osc wrs (map-put all-sc nm t) (list (car ss)) nil nil (cdr r1)))))))))
             ((and (equal ty (ir/TF32x4)) (pack4-xinsert-p e))
-             (if (expr-uses-any-p e osc) nil
-               (let ((r0 (flush-lut-acc accb vn all-sc wrs out)))
-                 (if (not (car r0)) nil
-                   (rewrite-lut-loop (cdr ss) vn osc wrs all-sc scb (cons (car ss) pkb) nil (cdr r0))))))
+             (let ((pns (pkb-names-map pkb (map))))
+               (if (or (expr-uses-any-p e osc)
+                     (expr-uses-any-p e pns)
+                     (map-get pns nm)
+                     nil)
+                 nil
+                 (let ((r0 (flush-lut-acc accb vn all-sc wrs out)))
+                   (if (not (car r0)) nil
+                     (rewrite-lut-loop (cdr ss) vn osc wrs all-sc scb (cons (car ss) pkb) nil (cdr r0)))))))
             ((or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))
              (let ((r0 (flush-lut-sc scb pkb vn all-sc wrs out)))
                (if (not (car r0)) nil
@@ -658,31 +671,127 @@
                (rewrite-lut-loop (cdr ss) vn osc wrs all-sc nil nil (cons (car ss) accb) (cdr r0))))))
         (_ nil))))
 
+  ;; True when `e` contains no vector-typed (`TF32x4`/`TMask4`/`TF64x2`/`TMask2`) IR nodes.
+  (def- expr-scalar-only-lut-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XF32 _) t)
+      ((ir/XF64 _) t)
+      ((ir/XInt _ _) t)
+      ((ir/XVar _) t)
+      ((ir/XIdx _) t)
+      ((ir/XIn _) t)
+      ((ir/XBlockIn _ _) t)
+      ((ir/XDelayRead _ d) (expr-scalar-only-lut-p d))
+      ((ir/XLoad ty _ _) (not (ir/ty-vector-p ty)))
+      ((ir/XFBin _ ty a b) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b)))
+      ((ir/XFUn _ ty a) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a)))
+      ((ir/XFma ty a b c)
+       (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b) (expr-scalar-only-lut-p c)))
+      ((ir/XFCmp _ ty a b) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b)))
+      ((ir/XIBin _ ty a b) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b)))
+      ((ir/XIUn _ ty a) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a)))
+      ((ir/XICmp _ ty a b) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b)))
+      ((ir/XSelect ty m a b)
+       (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p m) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p b)))
+      ((ir/XGuard ty a r) (and (not (ir/ty-vector-p ty)) (expr-scalar-only-lut-p a) (expr-scalar-only-lut-p r)))
+      ((ir/XCvt _ fr to a) (and (not (ir/ty-vector-p fr)) (not (ir/ty-vector-p to)) (expr-scalar-only-lut-p a)))
+      (_ nil)))
+
+  ;; Collect every `IVar` name referenced inside `ix`.
+  (def- collect-ix-ids ((ix ir/IExpr) (acc (map str bool))) -> (map str bool)
+    (match ix
+      ((ir/IVar nm) (map-put acc nm t))
+      ((ir/IAdd a b) (collect-ix-ids b (collect-ix-ids a acc)))
+      ((ir/IMulc _ a) (collect-ix-ids a acc))
+      ((ir/IMask _ a) (collect-ix-ids a acc))
+      ((ir/IClamp _ _ a) (collect-ix-ids a acc))
+      (_ acc)))
+
+  ;; Collect every `XVar` and `IVar` name referenced inside `e`.
+  (def- collect-expr-ids ((e ir/Expr) (acc (map str bool))) -> (map str bool)
+    (match e
+      ((ir/XVar nm) (map-put acc nm t))
+      ((ir/XIdx ix) (collect-ix-ids ix acc))
+      ((ir/XLoad _ _ ix) (collect-ix-ids ix acc))
+      ((ir/XBlockIn _ ix) (collect-ix-ids ix acc))
+      ((ir/XDelayRead _ d) (collect-expr-ids d acc))
+      ((ir/XFBin _ _ a b) (collect-expr-ids b (collect-expr-ids a acc)))
+      ((ir/XFUn _ _ a) (collect-expr-ids a acc))
+      ((ir/XFma _ a b c) (collect-expr-ids c (collect-expr-ids b (collect-expr-ids a acc))))
+      ((ir/XFCmp _ _ a b) (collect-expr-ids b (collect-expr-ids a acc)))
+      ((ir/XIBin _ _ a b) (collect-expr-ids b (collect-expr-ids a acc)))
+      ((ir/XIUn _ _ a) (collect-expr-ids a acc))
+      ((ir/XICmp _ _ a b) (collect-expr-ids b (collect-expr-ids a acc)))
+      ((ir/XSelect _ m a b) (collect-expr-ids b (collect-expr-ids a (collect-expr-ids m acc))))
+      ((ir/XGuard _ a r) (collect-expr-ids r (collect-expr-ids a acc)))
+      ((ir/XCvt _ _ _ a) (collect-expr-ids a acc))
+      ((ir/XSplat _ a) (collect-expr-ids a acc))
+      ((ir/XExtract _ _ a) (collect-expr-ids a acc))
+      ((ir/XInsert _ _ a v) (collect-expr-ids v (collect-expr-ids a acc)))
+      ((ir/XHadd _ a) (collect-expr-ids a acc))
+      (_ acc)))
+
+  ;; Collect every variable name bound or referenced anywhere in statement list `ss`.
+  (def- collect-stmts-ids ((ss (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
+    (if (null ss) acc
+      (let ((a1 (match (car ss)
+                  ((ir/SLet nm _ e) (collect-expr-ids e (map-put acc nm t)))
+                  ((ir/SSet nm e) (collect-expr-ids e (map-put acc nm t)))
+                  ((ir/SStore _ _ ix v) (collect-expr-ids v (collect-ix-ids ix acc)))
+                  ((ir/SOut _ e) (collect-expr-ids e acc))
+                  ((ir/SDelayWrite _ v) (collect-expr-ids v acc))
+                  ((ir/SIf c th el) (collect-stmts-ids el (collect-stmts-ids th (collect-expr-ids c acc))))
+                  ((ir/SFor vn _ body) (collect-stmts-ids body (map-put acc vn t)))
+                  ((ir/SLoopExit vn _ test body)
+                   (collect-stmts-ids body (collect-expr-ids test (map-put acc vn t)))))))
+        (collect-stmts-ids (cdr ss) a1))))
+
+  ;; Verify no synthetic `nm__hi`/`nm__lo` name generated by `rewrite-lut-loop` collides with `all-ids`.
+  (def- lut-synth-names-ok-p ((ss (list ir/Stmt)) (all-ids (map str bool))) -> bool
+    (if (null ss) t
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (cond
+           ((or (equal ty (ir/TF32)) (equal ty (ir/TI32)))
+            (let ((hi (cat nm "__hi")))
+              (if (or (map-get all-ids hi) nil) nil (lut-synth-names-ok-p (cdr ss) (map-put all-ids hi t)))))
+           ((and (equal ty (ir/TF32x4)) (pack4-xinsert-p e))
+            (let ((lo (cat nm "__lo")) (hi (cat nm "__hi")))
+              (if (or (map-get all-ids lo) nil (map-get all-ids hi) nil) nil
+                (lut-synth-names-ok-p (cdr ss) (map-put (map-put all-ids lo t) hi t)))))
+           (t (lut-synth-names-ok-p (cdr ss) all-ids))))
+        (_ (lut-synth-names-ok-p (cdr ss) all-ids)))))
+
   ;; Collect outer scalar `TF32` `SLet` names from `pre` and verify `pre` is YMM-safe (scalar ops or uniform splat `TF32x4`).
   (def- pre-lut-v8-scan ((ss (list ir/Stmt)) (osc (map str bool))) -> (? (map str bool))
     (if (null ss) osc
       (match (car ss)
         ((ir/SLet nm ty e)
          (cond
-           ((equal ty (ir/TF32)) (pre-lut-v8-scan (cdr ss) (map-put osc nm t)))
-           ((equal ty (ir/TI32)) (pre-lut-v8-scan (cdr ss) osc))
+           ((equal ty (ir/TF32))
+            (if (expr-scalar-only-lut-p e) (pre-lut-v8-scan (cdr ss) (map-put osc nm t)) nil))
+           ((equal ty (ir/TI32))
+            (if (expr-scalar-only-lut-p e) (pre-lut-v8-scan (cdr ss) osc) nil))
            ((or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))
             (let ((ok (match e
-                        ((ir/XSplat (ir/TF32x4) _) t)
+                        ((ir/XSplat (ir/TF32x4) inner) (expr-scalar-only-lut-p inner))
                         (_ (not (null (rewrite-vec8-expr e "" (map))))))))
               (if ok (pre-lut-v8-scan (cdr ss) osc) nil)))
            (t nil)))
-        ((ir/SStore ty _ _ _)
-         (if (or (equal ty (ir/TF32)) (equal ty (ir/TI32))) (pre-lut-v8-scan (cdr ss) osc) nil))
+        ((ir/SStore ty _ _ v)
+         (if (and (or (equal ty (ir/TF32)) (equal ty (ir/TI32))) (expr-scalar-only-lut-p v))
+           (pre-lut-v8-scan (cdr ss) osc) nil))
         (_ nil))))
 
   ;; Verify `post` statements after widened LUT `SFor` are scalar-only (`SOut`/`SLet TF32`/`SStore TF32`).
   (def- post-lut-v8-ok-p ((ss (list ir/Stmt))) -> bool
     (if (null ss) t
       (match (car ss)
-        ((ir/SOut _ _) (post-lut-v8-ok-p (cdr ss)))
-        ((ir/SLet _ ty _) (and (or (equal ty (ir/TF32)) (equal ty (ir/TI32))) (post-lut-v8-ok-p (cdr ss))))
-        ((ir/SStore ty _ _ _) (and (or (equal ty (ir/TF32)) (equal ty (ir/TI32))) (post-lut-v8-ok-p (cdr ss))))
+        ((ir/SOut _ e) (and (expr-scalar-only-lut-p e) (post-lut-v8-ok-p (cdr ss))))
+        ((ir/SLet _ ty e)
+         (and (or (equal ty (ir/TF32)) (equal ty (ir/TI32))) (expr-scalar-only-lut-p e) (post-lut-v8-ok-p (cdr ss))))
+        ((ir/SStore ty _ _ v)
+         (and (or (equal ty (ir/TF32)) (equal ty (ir/TI32))) (expr-scalar-only-lut-p v) (post-lut-v8-ok-p (cdr ss))))
         (_ nil))))
 
   ;; Extract list of region names written by `SStore` in `wrs`.
@@ -692,8 +801,10 @@
   ;; Try widening a single-`SFor` `SKFrame` step with scalar LUT packs + scalar accums (`fm4_synth`, `wt_synth`).
   (def- try-widen-lut-step ((st ir/Step) (pre (list ir/Stmt)) (vn str) (n i64)
                             (lbody (list ir/Stmt)) (post (list ir/Stmt))) -> (? (pair ir/Step (map str bool)))
-    (let ((mem (collect-stmts-mem lbody vn nil nil)))
+    (let ((mem (collect-stmts-mem lbody vn nil nil))
+          (all-ids (collect-stmts-ids (ir/step-body st) (map))))
       (if (or (fx< n 2) (not (fx= (fxand n 1) 0)) (not (post-lut-v8-ok-p post))
+              (not (lut-synth-names-ok-p lbody all-ids))
               (not (mem-dep-free-p (car mem) (cdr mem) (fx* 4 n))))
         nil
         (if-some (osc (pre-lut-v8-scan pre (map)))
