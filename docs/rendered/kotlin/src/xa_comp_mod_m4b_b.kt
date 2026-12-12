@@ -3334,6 +3334,7 @@ fun xaAirPwfPtwApplyCargs(fns: Any?, esc: Any?, cam: Any?, acc: Any?): Any? {
         val blks = if (!esc.containsKey(nm)) xaAirFnBlocks(fn) else null
         val nb = if (vecp(blks)) blks.size else 0L
         val ok = (nb >= 1L &&
+            !(xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final") != null) &&
             xaAirPwfPtwNoSelfCallP(blks, 0L, nb, nm) != null &&
             !xaAirFnBlkidx(fn).containsKey("ptwc_pre0") &&
             !(xaAirPwfPtwHasPtwcP(mapKeys(xaAirFnValtbl(fn))) != null))

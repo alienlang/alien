@@ -3020,6 +3020,7 @@ func xaAirPwfPtwApplyCargs(_ fns: Any?, _ esc: Any?, _ cam: Any?, _ acc: Any?) -
         let blks = (!(esc.index(forKey: nm) != nil) ? xaAirFnBlocks(fn) : nil)
         let nb = (vecp(blks) ? Int64(blks.count) : 0)
         let ok = (nb >= 1 &&
+            !(xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final") != nil) &&
             xaAirPwfPtwNoSelfCallP(blks, 0, nb, nm) != nil &&
             !(xaAirFnBlkidx(fn).index(forKey: "ptwc_pre0") != nil) &&
             !(xaAirPwfPtwHasPtwcP(mapKeys(xaAirFnValtbl(fn))) != nil))
