@@ -784,8 +784,33 @@
   ;; Buffered TCP Framing Readers (!io)
   ;; ---------------------------------------------------------------------------
 
-  ;; Finds the delimiter from a pipeline cursor without copying the head. The returned start belongs
-  ;; to the returned buffer: a split read compacts the unread suffix before appending new bytes.
+  ;; Gather loop for read-header-range: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n\r\n".
+  (def- read-header-range-gather ((fd i64) (parts (list str)) (pending i64) (tail str) (max-bytes i64)
+                                  (timeout-ms i64)) -> (tuple sym str i64 i64) !io
+    (if (fx>= pending (fx+ max-bytes 4))
+      (vec 'too-large "header too large" 0 0)
+      (let* ((rem (fx- (fx+ max-bytes 4) pending))
+             (want (if (fx< rem 4096) rem 4096))
+             (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
+        (cond
+          ((null chunk) (vec 'timeout "header read timeout" 0 0))
+          ((fx= (len chunk) 0)
+           (if (fx= pending 0) (vec 'eof "clean eof" 0 0)
+             (vec 'eof-partial "unexpected eof in headers" 0 0)))
+          (t
+           (let* ((probe (if (fx= (len tail) 0) chunk (cat tail chunk)))
+                  (k (string-find probe "\r\n\r\n" 0))
+                  (next-parts (cons chunk parts))
+                  (next-pending (fx+ pending (len chunk))))
+             (if (fx>= k 0)
+               (let ((idx (fx+ (fx- pending (len tail)) k)))
+                 (if (fx> idx max-bytes)
+                   (vec 'too-large "header too large" 0 0)
+                   (vec 'ok (dl-join next-parts) idx 0)))
+               (read-header-range-gather fd next-parts next-pending (tls-tail probe 3) max-bytes timeout-ms))))))))
+
+  ;; Finds the delimiter from a pipeline cursor without copying the head. Multi-chunk reads accumulate
+  ;; linearly via chunk lists and join once when "\r\n\r\n" arrives.
   (def- read-header-range ((fd i64) (buf str) (start i64) (max-bytes i64) (timeout-ms i64) (scan-from i64))
                           -> (tuple sym str i64 i64) !io
     (let* ((blen (len buf))
@@ -798,20 +823,11 @@
            (vec 'ok buf idx start)))
         ((fx>= pending (fx+ max-bytes 4))
          (vec 'too-large "header too large" 0 0))
+        ((fx= pending 0)
+         (read-header-range-gather fd nil 0 "" max-bytes timeout-ms))
         (t
-         (let* ((rem (fx- (fx+ max-bytes 4) pending))
-                (want (if (fx< rem 4096) rem 4096))
-                (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
-           (cond
-             ((null chunk) (vec 'timeout "header read timeout" 0 0))
-             ((fx= (len chunk) 0)
-              (if (fx= pending 0) (vec 'eof "clean eof" 0 0)
-                (vec 'eof-partial "unexpected eof in headers" 0 0)))
-             ((fx= pending 0) (read-header-range fd chunk 0 max-bytes timeout-ms 0))
-             (t
-              (let ((next-buf (cat (if (fx= start 0) buf (sub buf start blen)) chunk))
-                    (next-scan (if (fx> pending 3) (fx- pending 3) 0)))
-                (read-header-range fd next-buf 0 max-bytes timeout-ms next-scan)))))))))
+         (let ((head (if (fx= start 0) buf (sub buf start blen))))
+           (read-header-range-gather fd (list head) pending (tls-tail head 3) max-bytes timeout-ms))))))
 
   ;; Extracts the body or pipeline bytes after the delimiter, sharing the empty string when possible.
   (def- after-header ((buf str) (idx i64)) -> str
@@ -848,6 +864,28 @@
         (t
          (read-exact-loop fd want blen timeout-ms (list buf))))))
 
+  ;; Gather loop for read-line-crlf: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n".
+  (def- read-line-crlf-gather ((fd i64) (parts (list str)) (total i64) (tail str) (max-line i64)
+                               (timeout-ms i64)) -> RdRes !io
+    (if (fx>= total (fx+ max-line 2))
+      (vec 'err "line too long" "")
+      (let* ((rem (fx- (fx+ max-line 2) total))
+             (want (if (fx< rem 1024) rem 1024))
+             (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
+        (if (or (null chunk) (fx= (len chunk) 0))
+          (vec 'err "unexpected eof or timeout reading line" "")
+          (let* ((probe (if (fx= (len tail) 0) chunk (cat tail chunk)))
+                 (k (string-find probe "\r\n" 0))
+                 (next-parts (cons chunk parts))
+                 (next-total (fx+ total (len chunk))))
+            (if (fx>= k 0)
+              (let ((idx (fx+ (fx- total (len tail)) k)))
+                (if (fx> idx max-line)
+                  (vec 'err "line too long" "")
+                  (let ((joined (dl-join next-parts)))
+                    (vec 'ok (sub joined 0 idx) (sub joined (fx+ idx 2) (len joined))))))
+              (read-line-crlf-gather fd next-parts next-total (tls-tail probe 1) max-line timeout-ms)))))))
+
   ;; Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail "").
   (def- read-line-crlf ((fd i64) (buf str) (max-line i64) (timeout-ms i64) (scan-from i64)) -> RdRes !io
     (let ((idx (string-find buf "\r\n" scan-from)))
@@ -856,16 +894,10 @@
           (vec 'err "line too long" "")
           (vec 'ok (sub buf 0 idx) (sub buf (fx+ idx 2) (len buf))))
         (let ((blen (len buf)))
-          (if (fx>= blen (fx+ max-line 2))
-            (vec 'err "line too long" "")
-            (let* ((rem (fx- (fx+ max-line 2) blen))
-                   (want (if (fx< rem 1024) rem 1024))
-                   (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
-              (if (or (null chunk) (fx= (len chunk) 0))
-                (vec 'err "unexpected eof or timeout reading line" "")
-                (let ((next-buf (if (fx= blen 0) chunk (cat buf chunk)))
-                      (next-scan (if (fx> blen 1) (fx- blen 1) 0)))
-                  (read-line-crlf fd next-buf max-line timeout-ms next-scan)))))))))
+          (cond
+            ((fx>= blen (fx+ max-line 2)) (vec 'err "line too long" ""))
+            ((fx= blen 0) (read-line-crlf-gather fd nil 0 "" max-line timeout-ms))
+            (t (read-line-crlf-gather fd (list buf) blen (tls-tail buf 1) max-line timeout-ms)))))))
 
   ;; Validates one non-empty chunked trailer line (RFC 9112 7.1.2): token name before ':',
   ;; no CTL bytes in value, and no forbidden framing/routing fields (Content-Length, Transfer-Encoding, Host).

@@ -612,6 +612,10 @@
     (ck "repro: :authority with empty host rejected" (not (req-ok (req3 "https" "/" ":443") nil)))
     (ck "repro: :authority with empty port rejected" (not (req-ok (req3 "https" "/" "example.com:") nil)))
     (ck "control: :authority with valid IPv6 and port accepted" (req-ok (req3 "https" "/" "[::1]:8443") nil))
+    (ck "repro: :authority with non-IP bracketed literal rejected" (not (req-ok (req3 "https" "/" "[not-an-ip]") nil)))
+    (ck "repro: :authority with malformed double-:: IPv6 rejected" (not (req-ok (req3 "https" "/" "[::1::2]") nil)))
+    (ck "control: :authority with IPv4-embedded IPv6 accepted" (req-ok (req3 "https" "/" "[::ffff:192.0.2.128]") nil))
+    (ck "control: :authority with valid IPvFuture accepted" (req-ok (req3 "https" "/" "[v1.a,b]") nil))
     (ck "repro: Host header with path rejected"
         (not (req-ok (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/")
                            (cons "host" "evil.com/admin")) nil)))

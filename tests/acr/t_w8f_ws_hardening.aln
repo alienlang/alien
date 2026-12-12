@@ -17,6 +17,7 @@
 
 (import acr_net :as net)
 (import acr_ws :as ws)
+(import acr_ws_wire :as wire)
 (import acr_tls :as tls)
 
 ;; Abort with a diagnostic message if ok is nil.
@@ -632,6 +633,18 @@
           (fx>= (string-find (ws-raw-upgrade-status port "::1:8080") "400" 0) 0))
         (ws/acr-ws-stop srv))
       nil))
+
+  ;; D. parse-headers-loop must never read past slice bound n and must join duplicates in O(N) wire order.
+  (let* ((wire-buf "Host: a\r\nUpgrade: websocket\r\n\r\nSMUGGLED: yes\r\n")
+         (m-ok (wire/parse-headers-loop wire-buf 0 7 (map)))
+         (m-trunc (wire/parse-headers-loop wire-buf 0 15 (map)))
+         (m-dup (wire/parse-headers-loop "X-A: 1\r\nX-A: 2\r\nX-A: 3" 0 22 (map))))
+    (check "ws wire parse-headers-loop respects exact bound n"
+      (and (not (null m-ok)) (equal (get m-ok "host") "a") (not (has m-ok "upgrade"))))
+    (check "ws wire parse-headers-loop rejects truncated line without reading past n"
+      (null m-trunc))
+    (check "ws wire parse-headers-loop joins duplicate headers in wire order"
+      (and (not (null m-dup)) (equal (get m-dup "x-a") "1, 2, 3"))))
   t)
 
 (test-ws-ping-timeout-deadline)
