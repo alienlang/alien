@@ -1066,7 +1066,11 @@ func xaDwcStepFrame(st any, pk any, a64 any) any {
 	case 3:
 		return xaDwcSt(func() any { if (sp < 0) { return -1 }; return alWrap((sp + a)) }(), fp, sv)
 	case 4:
-		return xaDwcSt(func() any { if (sp < a) { return -1 }; return alWrap((sp - a)) }(), fp, sv)
+		return xaDwcSt(
+			func() any { if ((sp < 0) || (sp < a)) { return -1 }; return alWrap((sp - a)) }(),
+			fp,
+			sv,
+		)
 	case 5:
 		return xaDwcSt(sp, sp, lost)
 	case 6:

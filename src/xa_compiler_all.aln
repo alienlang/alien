@@ -425535,7 +425535,7 @@ RH U2 ^ !RH0 xA8w
       (21 (if a64 st (xa-dwc-st-push sp fp sv a)))
       (2 (xa-dwc-st-pop sp fp sv a))
       (3 (xa-dwc-st (if (fx< sp 0) -1 (fx+ sp a)) fp sv))
-      (4 (xa-dwc-st (if (fx< sp a) -1 (fx- sp a)) fp sv))
+      (4 (xa-dwc-st (if (or (fx< sp 0) (fx< sp a)) -1 (fx- sp a)) fp sv))
       (5 (xa-dwc-st sp sp lost))
       (6 (xa-dwc-st fp fp sv))
       (7 (xa-dwc-st-pop fp fp sv 5))
