@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 172 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 173 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2495,10 +2495,21 @@ def xav_fx_slot_skip_p(ins: list[Any], tr: int) -> bool:
     else:
         return None
 
-# Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
-# instructions that write neither `tr` nor `rbp`.
+# True when integer `x` appears in integer list `xs`.
 # local
-def xav_fx_guard_slot_scan(imap: XaiInstVec, s: int, j: int, tr: int):
+def xav_fx_slot_memq(x: int, xs: XaiIntList) -> bool:
+    if (xs is None):
+        return None
+    elif al_num_eq(head(xs), x):
+        return True
+    else:
+        return xav_fx_slot_memq(x, tail(xs))
+
+# Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
+# instructions that write neither `tr` nor `rbp` and aligned 8-byte rbp stores to other slots (recording every
+# overwritten slot in `killed` so a later store to `off` always blocks refining `off`).
+# local
+def xav_fx_guard_slot_scan(imap: XaiInstVec, s: int, j: int, tr: int, killed: XaiIntList):
     if (j < s):
         return None
     else:
@@ -2506,29 +2517,39 @@ def xav_fx_guard_slot_scan(imap: XaiInstVec, s: int, j: int, tr: int):
         op = head(ins)
         if (al_num_eq(op, 2) and al_num_eq(nth(1, ins), tr) and al_num_eq(nth(2, ins), 5)):
             off = nth(3, ins)
-            if (numberp(off) and al_num_eq((off & 7), 0) and (off <= -16)):
+            if (numberp(off) and
+                al_num_eq((off & 7), 0) and
+                (off <= -16) and
+                (not al_truthy(xav_fx_slot_memq(off, killed)))):
                 return off
             else:
                 return None
-        elif (al_num_eq(op, 3) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(3, ins), tr)):
+        elif (al_num_eq(op, 3) and al_num_eq(nth(1, ins), 5)):
+            off = nth(2, ins)
+            if (not (numberp(off) and al_num_eq((off & 7), 0) and (off <= -16))):
+                return None
+            elif (al_num_eq(nth(3, ins), tr) and (not al_truthy(xav_fx_slot_memq(off, killed)))):
+                return off
+            else:
+                return xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), tr, cons(off, killed))
+        elif (al_num_eq(op, 142) and al_num_eq(nth(1, ins), 5)):
             off = nth(2, ins)
             if (numberp(off) and al_num_eq((off & 7), 0) and (off <= -16)):
-                return off
+                return xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), tr, cons(off, killed))
             else:
                 return None
         elif (al_num_eq(op, 1) and
             al_num_eq(nth(1, ins), tr) and
             numberp(nth(2, ins)) and
             (not al_num_eq(nth(2, ins), 5))):
-            return xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), nth(2, ins))
+            return xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), nth(2, ins), killed)
         elif al_truthy(xav_fx_slot_skip_p(ins, tr)):
-            return xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), tr)
+            return xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), tr, killed)
         else:
             return None
 
 # Step `i0 - 1` back past an optional flag-preserving `(140 cc f) (141 f)` pair right before the jcc at `i0`,
 # returning `(values k kill-mask)` where `k` is the flag-setting instruction index and `kill-mask` masks out `f`.
-# local
 def xav_fx_guard_pre_jcc(imap: XaiInstVec, s: int, i0: int) -> tuple[int, int]:
     k1 = al_wrap((i0 - 1))
     if (al_wrap((i0 - 3)) >= s):
@@ -2546,11 +2567,11 @@ def xav_fx_guard_pre_jcc(imap: XaiInstVec, s: int, i0: int) -> tuple[int, int]:
     else:
         return (k1, 0)
 
-# rbp offset of the frame slot that a fixnum guard tests after reloading or spilling it, `(2 tr 5 off) ... (13 tr 7)
-# [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` ending block `[s, e)`:
-# on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a slot holding a tagged
-# value, so raw or uninitialized words stay raw). Nil otherwise.
-def xav_fx_guard_slot(imap: XaiInstVec, s: int, e: int):
+# List of 0..2 rbp offsets of frame slots that a fixnum guard tests after reloading or spilling them, `(2 tr 5 off)
+# ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) ...` (and both operands of a fused
+# `(25 tr r2) (13 tr 7)` check, since `(a | b) & 7 == 0` iff `a & 7 == 0` and `b & 7 == 0`) ending block `[s, e)`:
+# on the guard's ZF=1 edge each slot holds a proven fixnum (applied only to slots already holding tagged values).
+def xav_fx_guard_slot(imap: XaiInstVec, s: int, e: int) -> XaiIntList:
     i0 = al_wrap((e - 1))
     if (al_wrap((i0 - 2)) < s):
         return None
@@ -2567,15 +2588,26 @@ def xav_fx_guard_slot(imap: XaiInstVec, s: int, e: int):
                 prev = al_at(imap, al_wrap((k - 1)))
                 if (al_num_eq(head(prev), 25) and al_num_eq(nth(1, prev), tr) and (al_wrap((k - 2)) >= s)):
                     r2 = nth(2, prev)
-                    s1 = xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), tr)
-                    if (not (s1 is None)):
-                        return s1
-                    elif (numberp(r2) and (not al_num_eq(r2, 5))):
-                        return xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), r2)
+                    s1 = xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), tr, None)
+                    s2 = (
+                        xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), r2, None)
+                        if (numberp(r2) and (not al_num_eq(r2, 5)) and (not al_num_eq(r2, tr)))
+                        else None
+                    )
+                    if ((not (s1 is None)) and (not (s2 is None)) and (not al_num_eq(s1, s2))):
+                        return [s1, s2]
+                    elif (not (s1 is None)):
+                        return [s1]
+                    elif (not (s2 is None)):
+                        return [s2]
                     else:
                         return None
                 else:
-                    return xav_fx_guard_slot_scan(imap, s, al_wrap((k - 1)), tr)
+                    s1 = xav_fx_guard_slot_scan(imap, s, al_wrap((k - 1)), tr, None)
+                    if (s1 is None):
+                        return None
+                    else:
+                        return [s1]
 
 # Compute the proven fixnum register bitmask for an `and`/`test` guard at index `k` (with optional preceding
 # `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).

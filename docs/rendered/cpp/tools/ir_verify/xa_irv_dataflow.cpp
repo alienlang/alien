@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 172 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 173 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4725,10 +4725,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return false;
 }
 
-/// Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
-/// instructions that write neither `tr` nor `rbp`.
+/// True when integer `x` appears in integer list `xs`.
 // local
-[[nodiscard]] AlVal xav_fx_guard_slot_scan(XaiInstVec imap, int64_t s, int64_t j, int64_t tr) {
+[[nodiscard]] bool xav_fx_slot_memq(int64_t x, XaiIntList xs) {
+  if (al_is_null(xs)) {
+    return false;
+  } else if (al_head(xs) == x) {
+    return true;
+  } else {
+    return xav_fx_slot_memq(x, al_tail(xs));
+  }
+}
+
+/// Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
+/// instructions that write neither `tr` nor `rbp` and aligned 8-byte rbp stores to other slots (recording every
+/// overwritten slot in `killed` so a later store to `off` always blocks refining `off`).
+// local
+[[nodiscard]] AlVal xav_fx_guard_slot_scan(XaiInstVec imap, int64_t s, int64_t j, int64_t tr, XaiIntList killed) {
   if (j < s) {
     return nullptr;
   } else {
@@ -4738,17 +4751,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (al_nth(int64_t{1}, ins) == tr) &&
       (al_nth(int64_t{2}, ins) == int64_t{5})) {
       const auto off = al_nth(int64_t{3}, ins);
-      if (al_is_int(off) && ((off & int64_t{7}) == int64_t{0}) && (off <= int64_t{-16})) {
+      if (al_is_int(off) &&
+        ((off & int64_t{7}) == int64_t{0}) &&
+        (off <= int64_t{-16}) &&
+        (!(xav_fx_slot_memq(off, killed)))) {
         return off;
       } else {
         return nullptr;
       }
-    } else if ((op == int64_t{3}) &&
-      (al_nth(int64_t{1}, ins) == int64_t{5}) &&
-      (al_nth(int64_t{3}, ins) == tr)) {
+    } else if ((op == int64_t{3}) && (al_nth(int64_t{1}, ins) == int64_t{5})) {
+      const auto off = al_nth(int64_t{2}, ins);
+      if (!(al_is_int(off) && ((off & int64_t{7}) == int64_t{0}) && (off <= int64_t{-16}))) {
+        return nullptr;
+      } else if ((al_nth(int64_t{3}, ins) == tr) && (!(xav_fx_slot_memq(off, killed)))) {
+        return off;
+      } else {
+        return xav_fx_guard_slot_scan(imap, s, al_fx_sub(j, int64_t{1}), tr, al_cons(off, killed));
+      }
+    } else if ((op == int64_t{142}) && (al_nth(int64_t{1}, ins) == int64_t{5})) {
       const auto off = al_nth(int64_t{2}, ins);
       if (al_is_int(off) && ((off & int64_t{7}) == int64_t{0}) && (off <= int64_t{-16})) {
-        return off;
+        return xav_fx_guard_slot_scan(imap, s, al_fx_sub(j, int64_t{1}), tr, al_cons(off, killed));
       } else {
         return nullptr;
       }
@@ -4756,9 +4779,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (al_nth(int64_t{1}, ins) == tr) &&
       al_is_int(al_nth(int64_t{2}, ins)) &&
       (!(al_nth(int64_t{2}, ins) == int64_t{5}))) {
-      return xav_fx_guard_slot_scan(imap, s, al_fx_sub(j, int64_t{1}), al_nth(int64_t{2}, ins));
+      return xav_fx_guard_slot_scan(
+        imap,
+        s,
+        al_fx_sub(j, int64_t{1}),
+        al_nth(int64_t{2}, ins),
+        killed
+      );
     } else if (xav_fx_slot_skip_p(ins, tr)) {
-      return xav_fx_guard_slot_scan(imap, s, al_fx_sub(j, int64_t{1}), tr);
+      return xav_fx_guard_slot_scan(imap, s, al_fx_sub(j, int64_t{1}), tr, killed);
     } else {
       return nullptr;
     }
@@ -4767,7 +4796,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Step `i0 - 1` back past an optional flag-preserving `(140 cc f) (141 f)` pair right before the jcc at `i0`,
 /// returning `(values k kill-mask)` where `k` is the flag-setting instruction index and `kill-mask` masks out `f`.
-// local
 [[nodiscard]] std::tuple<int64_t, int64_t> xav_fx_guard_pre_jcc(XaiInstVec imap, int64_t s, int64_t i0) {
   const auto k1 = al_fx_sub(i0, int64_t{1});
   if (al_fx_sub(i0, int64_t{3}) >= s) {
@@ -4788,11 +4816,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// rbp offset of the frame slot that a fixnum guard tests after reloading or spilling it, `(2 tr 5 off) ... (13 tr 7)
-/// [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` ending block `[s, e)`:
-/// on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a slot holding a tagged
-/// value, so raw or uninitialized words stay raw). Nil otherwise.
-[[nodiscard]] AlVal xav_fx_guard_slot(XaiInstVec imap, int64_t s, int64_t e) {
+/// List of 0..2 rbp offsets of frame slots that a fixnum guard tests after reloading or spilling them, `(2 tr 5 off)
+/// ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) ...` (and both operands of a fused
+/// `(25 tr r2) (13 tr 7)` check, since `(a | b) & 7 == 0` iff `a & 7 == 0` and `b & 7 == 0`) ending block `[s, e)`:
+/// on the guard's ZF=1 edge each slot holds a proven fixnum (applied only to slots already holding tagged values).
+[[nodiscard]] XaiIntList xav_fx_guard_slot(XaiInstVec imap, int64_t s, int64_t e) {
   const auto i0 = al_fx_sub(e, int64_t{1});
   if (al_fx_sub(i0, int64_t{2}) < s) {
     return nullptr;
@@ -4811,16 +4839,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
           (al_nth(int64_t{1}, prev) == tr) &&
           (al_fx_sub(k, int64_t{2}) >= s)) {
           const auto r2 = al_nth(int64_t{2}, prev);
-          const auto s1 = xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{2}), tr);
-          if (!al_is_null(s1)) {
-            return s1;
-          } else if (al_is_int(r2) && (!(r2 == int64_t{5}))) {
-            return xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{2}), r2);
+          const auto s1 = xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{2}), tr, nullptr);
+          const auto s2 = al_if((al_is_int(r2) && (!(r2 == int64_t{5})) && (!(r2 == tr))), [&]() { return xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{2}), r2, nullptr); }, [&]() { return nullptr; });
+          if ((!al_is_null(s1)) && (!al_is_null(s2)) && (!(s1 == s2))) {
+            return al_list(s1, s2);
+          } else if (!al_is_null(s1)) {
+            return al_list(s1);
+          } else if (!al_is_null(s2)) {
+            return al_list(s2);
           } else {
             return nullptr;
           }
         } else {
-          return xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{1}), tr);
+          const auto s1 = xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{1}), tr, nullptr);
+          if (al_is_null(s1)) {
+            return nullptr;
+          } else {
+            return al_list(s1);
+          }
         }
       }
     }

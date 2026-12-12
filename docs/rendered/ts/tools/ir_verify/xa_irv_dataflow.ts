@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 172 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 173 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -3888,12 +3888,25 @@ function xavFxSlotSkipP(ins: readonly unknown[], tr: bigint): boolean {
   }
 }
 
+/** True when integer `x` appears in integer list `xs`. */
+// local
+function xavFxSlotMemq(x: bigint, xs: XaiIntList): boolean {
+  if ((xs === null)) {
+    return null;
+  } else if ((head(xs) === x)) {
+    return true;
+  } else {
+    return xavFxSlotMemq(x, tail(xs));
+  }
+}
+
 /**
  * Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
- * instructions that write neither `tr` nor `rbp`.
+ * instructions that write neither `tr` nor `rbp` and aligned 8-byte rbp stores to other slots (recording every
+ * overwritten slot in `killed` so a later store to `off` always blocks refining `off`).
  */
 // local
-function xavFxGuardSlotScan(imap: XaiInstVec, s: bigint, j: bigint, tr: bigint): unknown {
+function xavFxGuardSlotScan(imap: XaiInstVec, s: bigint, j: bigint, tr: bigint, killed: XaiIntList): unknown {
   if ((j < s)) {
     return null;
   } else {
@@ -3901,22 +3914,34 @@ function xavFxGuardSlotScan(imap: XaiInstVec, s: bigint, j: bigint, tr: bigint):
     const op = head(ins);
     if (((op === 2n) && (nth(1n, ins) === tr) && (nth(2n, ins) === 5n))) {
       const off = nth(3n, ins);
-      if ((numberp(off) && ((off & 7n) === 0n) && (off <= -16n))) {
+      if ((numberp(off) &&
+        ((off & 7n) === 0n) &&
+        (off <= -16n) &&
+        (!(al_truthy(xavFxSlotMemq(off, killed)))))) {
         return off;
       } else {
         return null;
       }
-    } else if (((op === 3n) && (nth(1n, ins) === 5n) && (nth(3n, ins) === tr))) {
+    } else if (((op === 3n) && (nth(1n, ins) === 5n))) {
+      const off = nth(2n, ins);
+      if ((!(numberp(off) && ((off & 7n) === 0n) && (off <= -16n)))) {
+        return null;
+      } else if (((nth(3n, ins) === tr) && (!(al_truthy(xavFxSlotMemq(off, killed)))))) {
+        return off;
+      } else {
+        return xavFxGuardSlotScan(imap, s, al_wrap((j - 1n)), tr, cons(off, killed));
+      }
+    } else if (((op === 142n) && (nth(1n, ins) === 5n))) {
       const off = nth(2n, ins);
       if ((numberp(off) && ((off & 7n) === 0n) && (off <= -16n))) {
-        return off;
+        return xavFxGuardSlotScan(imap, s, al_wrap((j - 1n)), tr, cons(off, killed));
       } else {
         return null;
       }
     } else if (((op === 1n) && (nth(1n, ins) === tr) && numberp(nth(2n, ins)) && (!(nth(2n, ins) === 5n)))) {
-      return xavFxGuardSlotScan(imap, s, al_wrap((j - 1n)), nth(2n, ins));
+      return xavFxGuardSlotScan(imap, s, al_wrap((j - 1n)), nth(2n, ins), killed);
     } else if (al_truthy(xavFxSlotSkipP(ins, tr))) {
-      return xavFxGuardSlotScan(imap, s, al_wrap((j - 1n)), tr);
+      return xavFxGuardSlotScan(imap, s, al_wrap((j - 1n)), tr, killed);
     } else {
       return null;
     }
@@ -3927,8 +3952,7 @@ function xavFxGuardSlotScan(imap: XaiInstVec, s: bigint, j: bigint, tr: bigint):
  * Step `i0 - 1` back past an optional flag-preserving `(140 cc f) (141 f)` pair right before the jcc at `i0`,
  * returning `(values k kill-mask)` where `k` is the flag-setting instruction index and `kill-mask` masks out `f`.
  */
-// local
-function xavFxGuardPreJcc(imap: XaiInstVec, s: bigint, i0: bigint): [bigint, bigint] {
+export function xavFxGuardPreJcc(imap: XaiInstVec, s: bigint, i0: bigint): [bigint, bigint] {
   const k1 = al_wrap((i0 - 1n));
   if ((al_wrap((i0 - 3n)) >= s)) {
     const a = al_at(imap, k1);
@@ -3949,12 +3973,12 @@ function xavFxGuardPreJcc(imap: XaiInstVec, s: bigint, i0: bigint): [bigint, big
 }
 
 /**
- * rbp offset of the frame slot that a fixnum guard tests after reloading or spilling it, `(2 tr 5 off) ... (13 tr 7)
- * [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` ending block `[s, e)`:
- * on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a slot holding a tagged
- * value, so raw or uninitialized words stay raw). Nil otherwise.
+ * List of 0..2 rbp offsets of frame slots that a fixnum guard tests after reloading or spilling them, `(2 tr 5 off)
+ * ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) ...` (and both operands of a fused
+ * `(25 tr r2) (13 tr 7)` check, since `(a | b) & 7 == 0` iff `a & 7 == 0` and `b & 7 == 0`) ending block `[s, e)`:
+ * on the guard's ZF=1 edge each slot holds a proven fixnum (applied only to slots already holding tagged values).
  */
-export function xavFxGuardSlot(imap: XaiInstVec, s: bigint, e: bigint): unknown {
+export function xavFxGuardSlot(imap: XaiInstVec, s: bigint, e: bigint): XaiIntList {
   const i0 = al_wrap((e - 1n));
   if ((al_wrap((i0 - 2n)) < s)) {
     return null;
@@ -3971,16 +3995,28 @@ export function xavFxGuardSlot(imap: XaiInstVec, s: bigint, e: bigint): unknown 
         const prev = al_at(imap, al_wrap((k - 1n)));
         if (((head(prev) === 25n) && (nth(1n, prev) === tr) && (al_wrap((k - 2n)) >= s))) {
           const r2 = nth(2n, prev);
-          const s1 = xavFxGuardSlotScan(imap, s, al_wrap((k - 2n)), tr);
-          if ((!(s1 === null))) {
-            return s1;
-          } else if ((numberp(r2) && (!(r2 === 5n)))) {
-            return xavFxGuardSlotScan(imap, s, al_wrap((k - 2n)), r2);
+          const s1 = xavFxGuardSlotScan(imap, s, al_wrap((k - 2n)), tr, null);
+          const s2 = (
+            (numberp(r2) && (!(r2 === 5n)) && (!(r2 === tr)))
+              ? xavFxGuardSlotScan(imap, s, al_wrap((k - 2n)), r2, null)
+              : null
+          );
+          if (((!(s1 === null)) && (!(s2 === null)) && (!(s1 === s2)))) {
+            return [s1, s2];
+          } else if ((!(s1 === null))) {
+            return [s1];
+          } else if ((!(s2 === null))) {
+            return [s2];
           } else {
             return null;
           }
         } else {
-          return xavFxGuardSlotScan(imap, s, al_wrap((k - 1n)), tr);
+          const s1 = xavFxGuardSlotScan(imap, s, al_wrap((k - 1n)), tr, null);
+          if ((s1 === null)) {
+            return null;
+          } else {
+            return [s1];
+          }
         }
       }
     }
