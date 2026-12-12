@@ -126,8 +126,41 @@
     (and (not (rejected? (lap/ddg-cotan-laplacian m lim)))
          (rejected? (param/ddg-harmonic-uv m 'tutte lim)))))
 
+;; Perturbs vertex positions deterministically with a small amplitude so hot and cold faces mix on a closed torus.
+(def- perturb-pos ((p !f64-vec) (i i64) (n i64) (s i64) (amp f64)) -> !f64-vec
+  (if (fx>= i n) p
+    (let* ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+           (u (f64/ (f64 (fxand (fxshr s1 8) 1048575)) 1048576.0)))
+      (perturb-pos (f64-vec-set p i (f64+ (f64-vec-ref p i) (f64* amp (f64- u 0.5)))) (fx+ i 1) n s1 amp))))
+
+;; Computes closed-mesh direct sum 0.5 * sum(|e|) over every half-edge to independently verify mean-edge.
+(def- closed-edge-sum ((p f64-vec) (tr i32-vec) (j i64) (nt i64) (acc f64)) -> f64
+  (if (fx>= j nt) acc
+    (let* ((r (fxmod j 3)) (a (i32-vec-ref tr j)) (b (i32-vec-ref tr (if (fx= r 2) (fx- j 2) (fx+ j 1))))
+           (ja (fx* a 3)) (jb (fx* b 3))
+           (dx (f64- (f64-vec-ref p ja) (f64-vec-ref p jb)))
+           (dy (f64- (f64-vec-ref p (fx+ ja 1)) (f64-vec-ref p (fx+ jb 1))))
+           (dz (f64- (f64-vec-ref p (fx+ ja 2)) (f64-vec-ref p (fx+ jb 2)))))
+      (closed-edge-sum p tr (fx+ j 1) nt
+                       (f64+ acc (f64* 0.5 (f64sqrt (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)))))))))
+
+;; Verifies closed-mesh mean-edge stays exact across mixed acute/obtuse hot+cold face boundaries (perturbed 48x24 torus).
+(def- perturbed-torus-mean-edge? ((lim lap/DdgLimits)) -> bool
+  (let* ((tor (gen/mesh-torus 0.0 0.0 0.0 1.0 0.3 48 24))
+         (p0 (mesh/mesh-positions tor)) (tr (mesh/mesh-tris tor))
+         (p1 (perturb-pos (vec-sub p0 0 (f64-vec-len p0)) 0 (f64-vec-len p0) 7 0.05))
+         (m1 (raw p1 tr))
+         (ref (f64/ (closed-edge-sum p1 tr 0 (i32-vec-len tr) 0.0) (f64 (fx/ (i32-vec-len tr) 2)))))
+    (match (lap/ddg-cotan-laplacian m1 lim)
+      ((res/Err _) nil)
+      ((res/Ok o)
+       (let* ((got (lap/ddgoperators-mean-edge o)) (diff (f64- got ref))
+              (adiff (if (f64< diff 0.0) (f64- 0.0 diff) diff)))
+         (f64< adiff (f64* 1.0e-12 ref)))))))
+
 ;; Emits the marker only if every case completed without a raise or an unexpected value.
 (def main () -> str
   (let* ((lim (lap/ddg-default-limits)) (done (fuzz 0 1729 lim)))
-    (if (and (fx= done 60000) (fixed-wide 0 lim) (winding-rejected? lim)) "DDG_EDGE_OK 60000 trials ALL_TESTS_PASSED"
+    (if (and (fx= done 60000) (fixed-wide 0 lim) (winding-rejected? lim) (perturbed-torus-mean-edge? lim))
+      "DDG_EDGE_OK 60000 trials ALL_TESTS_PASSED"
       (cat "DDG_EDGE_FAILED at trial " (str done)))))

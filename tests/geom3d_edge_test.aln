@@ -1,5 +1,6 @@
 ;;; Deterministic malformed inputs and resource-gate checks for public geom3d APIs.
 (import geom3d_core :as g)
+(import geom3d_cube :as cube)
 (import geom3d_hull :as h)
 (import geom3d_mesh :as m)
 (import geom3d_sdf :as s)
@@ -134,10 +135,34 @@
            ((r/Ok ms) (fx= (mesh/mesh-tri-count ms) 2500))
            ((r/Err _) nil)))))
 
+;; Verifies relative-resolution vertex-snap rejection (H1) and topology work-limit enforcement on fast-path grids (M1).
+(def- mc-scale-and-workcap ((f Fixtures)) -> bool
+  (let* ((l (fixtures-lim f))
+         (b 1000000.0) (h2 2.0e-8) (d 1.0e-9)
+         (sf (s/SdfTranslate (g/make-point3 b b b) (s/SdfSphere 1.3e-8)))
+         (lo (g/make-point3 (f64- b h2) (f64- b h2) (f64- b h2)))
+         (hi (g/make-point3 (f64+ b h2) (f64+ b h2) (f64+ b h2)))
+         (g1 (cube/grid-prepare (g/make-point3 b b b)
+                                (g/make-point3 (f64+ b (f64* 2.0 d)) (f64+ b (f64* 2.0 d)) (f64+ b (f64* 2.0 d)))
+                                3 3 3 1 l))
+         (g0 (cube/grid-prepare (g/make-point3 -1.0 -1.0 -1.0) (g/make-point3 1.0 1.0 1.0) 3 3 3 1 l))
+         (lw (match (g/geom3d-limits 1048576 2097152 4194304 20) ((r/Ok x) x) ((r/Err e) (error e))))
+         (s-col (f64-vec-set (f64-vec-make 27 1.0) 13 -0.001))
+         (s-ok (f64-vec-set (f64-vec-make 27 1.0) 13 -1.0)))
+    (and (r/err-p (s/geom3d-marching-cubes sf lo hi 21 21 21 l))
+         (not (null g1))
+         (match (cube/extract-samples s-col g1 l)
+           ((r/Err e) (equal e "geom3d: invalid or degenerate triangle"))
+           ((r/Ok _) nil))
+         (not (null g0))
+         (match (cube/extract-samples s-ok g0 lw)
+           ((r/Err e) (equal e "geom3d: topology work limit"))
+           ((r/Ok _) nil)))))
+
 ;; Compiled test entry, not a shell script.
 (def main () -> str
   (let ((f (fixtures)))
     (if (and (sentinels (list 1152921504606846976 4611686018427387904 -9223372036854775808) f)
-             (zero-area f) (bs-tiny-underflow f) (mesh-stack-safety) (fuzz 51200 799983 f))
+             (zero-area f) (bs-tiny-underflow f) (mc-scale-and-workcap f) (mesh-stack-safety) (fuzz 51200 799983 f))
       "geom3d: 51,200 malformed inputs, zero raises ALL_TESTS_PASSED"
       (error "geom3d incomplete edge run"))))
