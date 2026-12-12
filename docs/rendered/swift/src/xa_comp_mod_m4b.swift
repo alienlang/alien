@@ -2536,13 +2536,14 @@ private func xaAirLptAssignU(_ witems: Any?, _ loads: [Int64], _ bmap: [AnyHasha
     }
 }
 
-/// Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
+/// Partition weighted items into up to `nchunks` (clamped >= 1) deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 func xaAirLptPartition(_ witems: Any?, _ nchunks: Any?) -> Any? {
     if witems == nil {
         return nil
     } else {
         let n = xaListLen(witems)
-        let k = (n < nchunks ? n : nchunks)
+        let nc = (nchunks < 1 ? 1 : nchunks)
+        let k = (n < nc ? n : nc)
         let sorted = xaAirWsortDesc(witems)
         let loads: [Int64] = i64VecMake(k, 0) // !unique
         let bmap: [AnyHashable: Any] = [:] // !unique

@@ -1920,7 +1920,9 @@ function xaAirM4bInlineThinPhase(fns: unknown, tc: unknown, thin: unknown, rtEst
     return null;
   } else {
     const room = al_wrap(al_div(al_wrap((6n * al_wrap((xaAirM4bFnsInsts(fns, 0n) + rtEst)))), 100n));
-    if ((xaListLen(fns) < 64n)) {
+    if ((room <= 0n)) {
+      return null;
+    } else if ((xaListLen(fns) < 64n)) {
       const p1 = xaAirM4bThinPass(fns, tc, thin, true, room, null, null);
       const p2 = xaAirM4bThinPass(nth(0n, p1), tc, thin, null, nth(1n, p1), nth(2n, p1), null);
       if (al_truthy(nth(2n, p2))) {
