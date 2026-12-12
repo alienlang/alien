@@ -117,12 +117,16 @@
     "              (cat \" \" (number-to-string s-match)))))))))))))))\n"
     "(def (m-tp a) ((x a)) -> i64 (match x ((: n i64) (+ n 1)) (_ 0)))\n"
     "(def (m-or-tp a) ((x (or a str))) -> i64 (match x ((: s str) (len s)) (_ 99)))\n"
+    "(def mod-big-fix ((a int) (b i64)) -> i64 (mod a b))\n"
+    "(def mod-i64-fix ((a i64) (b i64)) -> i64 (mod a b))\n"
     "(def match-and-apply () -> str\n"
     "  (cat (number-to-string (m-tp 41))\n"
     "    (cat \" \" (cat (number-to-string (m-tp \"hi\"))\n"
     "      (cat \" \" (cat (number-to-string (m-or-tp \"abc\"))\n"
     "        (cat \" \" (cat (number-to-string (m-or-tp 5))\n"
-    "          (cat \" \" (number-to-string (apply take-order (list (make-orderid 77)))))))))))))\n"
+    "          (cat \" \" (cat (number-to-string (apply take-order (list (make-orderid 77))))\n"
+    "            (cat \" \" (cat (number-to-string (mod-big-fix 1000000000000000000000000000000 7))\n"
+    "              (cat \" \" (number-to-string (mod-i64-fix -5 3)))))))))))))))\n"
     "(def run-all () -> str\n"
     "  (cat (dyn-positions) (cat \" | \" (cat (qq-hygiene) (cat \" | \" (cat (map-hygiene-and-shadow) (cat \" | \" (match-and-apply))))))))\n"
     "(def main () -> i64 !io (print (run-all)) 0)\n"
@@ -130,7 +134,24 @@
 
 ;; Expected printed line of the positive parity corpus.
 (def- want-line () -> str
-  "7 42 42 hit 10 | (a 99) (a . 99) (1 2 b) #(a 99) | 1,2,0 7 200 11 30 55 9 | 42 0 3 99 77")
+  "7 42 42 hit 10 | (a 99) (a . 99) (1 2 b) #(a 99) | 1,2,0 7 200 11 30 55 9 | 42 0 3 99 77 1 1")
+
+;; Compiled gradual/open-uv `mod` and `number-to-string` lambda inference check (`pmv-chunked` regression).
+(def- mod-uv-src () -> str
+  (cat
+    "(def take-i64 ((x i64)) -> i64 x)\n"
+    "(def mod-big-min ((a int)) -> i64 (mod a -1152921504606846976))\n"
+    "(def pmv-gradual ((n i64)) (!actors)\n"
+    "  (let ((v1 (pmap-vec (lambda (k) (take-i64 (+ n (mod k 3)))) (apply vec (list 1 2 3))))\n"
+    "        (v2 (pmap-vec (lambda (k) (take-i64 (mod 100 k))) (apply vec (list 7 9)))))\n"
+    "    (list (at v1 0) (at v1 2) (at v2 0) (at v2 1))))\n"
+    "(def pmv-typed () -> (vec i64) (!actors)\n"
+    "  (pmap-vec (lambda (k) (let ((_s (number-to-string k)) (r (mod k 3))) (+ (fx+ k 1) r))) (vec 10 20 30)))\n"
+    "(def run-uv () -> str (!actors)\n"
+    "  (let ((g (pmv-gradual 10)) (tv (pmv-typed)) (bm (mod-big-min 1000000000000000000000000000000)))\n"
+    "    (cat (format-sexp g) (cat \" \" (cat (format-sexp tv) (cat \" \" (number-to-string bm)))))))\n"
+    "(def main () -> i64 (!io !actors) (print (run-uv)) 0)\n"
+    "(print (run-uv))\n"))
 
 ;; Compiled-only expected-type propagation check through shadow-proof __xa_b_map-put / __xa_b_list.
 (def- want-ctor-src () -> str
@@ -216,7 +237,12 @@
                         "(def main () -> i64 (apply take-box (list (make-box (make-userid 42)))))\n"))
          (s-nt-any (cat "(newtype OrderId i64)\n"
                         "(def take-order ((o OrderId)) -> i64 (orderid-val o))\n"
-                        "(def main () -> i64 (apply take-order (list (car (parse-lisp \"42\")))))\n")))
+                        "(def main () -> i64 (apply take-order (list (car (parse-lisp \"42\")))))\n"))
+         (s-mod-i64-int "(def bad ((a i64) (b int)) -> i64 (mod a b))\n(def main () -> i64 (bad -5 7))\n")
+         (s-mod-int-int "(def bad ((a int) (b int)) -> i64 (mod a b))\n(def main () -> i64 (bad 10 7))\n")
+         (s-mod-lam-f64 "(def bad () -> (vec i64) (!actors) (pmap-vec (lambda (k) (mod k 3)) (vec 1.5 2.5)))\n(def main () -> i64 (!actors) (len (bad)))\n")
+         (s-nts-lam-str "(def bad () -> (vec str) (!actors) (pmap-vec (lambda (k) (number-to-string k)) (vec \"a\" \"b\")))\n(def main () -> i64 (!actors) (len (bad)))\n")
+         (s-mod-f64-i64 "(def bad ((a f64) (b i64)) -> i64 (mod a b))\n(def main () -> i64 (bad 1.5 3))\n"))
     (fx+ (check-reject alien work 1 "rej: defmacro dyn reserved" '("-O2") s-dyn-mac "reserved name: dyn")
       (fx+ (check-reject alien work 2 "rej: (: d (dyn Show)) type pattern still untestable" '("-O2") s-dyn-pat "cannot test (dyn show)")
         (fx+ (check-reject alien work 3 "rej: non-exhaustive typed match on rigid a (-O2)" '("-O2") s-mty-tp "non-exhaustive match on a: missing a")
@@ -227,7 +253,12 @@
                   (fx+ (check-reject alien work 8 "rej: apply OrderId <- UserId (--strict-types)" '("-O2" "--strict-types") s-nt-uid "expected orderid, got userid")
                     (fx+ (check-reject alien work 9 "rej: apply OrderId <- raw i64 (-O2)" '("-O2") s-nt-raw "expected orderid, got i64")
                       (fx+ (check-reject alien work 10 "rej: apply (Box OrderId) <- (Box UserId) (-O2)" '("-O2") s-nt-box "expected (box orderid), got (box userid)")
-                        (check-reject alien work 11 "rej: apply OrderId <- any (--strict-types)" '("-O2" "--strict-types") s-nt-any "expected orderid, got any")))))))))))))
+                        (fx+ (check-reject alien work 11 "rej: apply OrderId <- any (--strict-types)" '("-O2" "--strict-types") s-nt-any "expected orderid, got any")
+                          (fx+ (check-reject alien work 12 "rej: (mod i64 int) -> i64 (-O2)" '("-O2") s-mod-i64-int "expected i64, got int")
+                            (fx+ (check-reject alien work 13 "rej: (mod int int) -> i64 (--strict-types)" '("-O2" "--strict-types") s-mod-int-int "expected i64, got int")
+                              (fx+ (check-reject alien work 14 "rej: pmap-vec untyped lambda (mod k 3) over (vec f64)" '("-O2") s-mod-lam-f64 "expected int, got f64")
+                                (fx+ (check-reject alien work 15 "rej: pmap-vec untyped lambda (number-to-string k) over (vec str)" '("-O2") s-nts-lam-str "expected int, got str")
+                                  (check-reject alien work 16 "rej: (mod f64 i64) -> i64 (-O2)" '("-O2") s-mod-f64-i64 "expected int, got f64"))))))))))))))))))
 
 ;; Entry point: run positive multi-target parity matrix and negative rejection matrix in an isolated temp dir.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -235,9 +266,11 @@
     (lambda ((work str)) -> i64
       (let* ((src (jpath work "corpus.aln"))
              (wsrc (jpath work "want_ctor.aln"))
+             (uvsrc (jpath work "mod_uv.aln"))
              (js (jpath work "wasi.mjs"))
              (_w1 (write-file src (corpus-src)))
              (_w1b (write-file wsrc (want-ctor-src)))
+             (_w1c (write-file uvsrc (mod-uv-src)))
              (_w2 (write-file js (harness-js)))
              (alien "build/alien")
              (eval-bin "build/alien-eval")
@@ -246,8 +279,13 @@
              (f1 (check-positive-matrix alien eval-bin qemu node src js work))
              (wc-got (run-mode alien (list "-O2" "--verify-ir" "--bin") wsrc (jpath work "wc") nil nil))
              (f1b (report (equal wc-got "9 (\"1\" \"2\")") "x86-64 -O2 --verify-ir want-ctor via __xa_b_map-put/__xa_b_list" wc-got))
+             (uv-want "(11 10 2 1) #(12 23 31) -687663252728971264")
+             (uv1 (run-mode alien (list "-O1" "--bin") uvsrc (jpath work "uv1") nil nil))
+             (uv2 (run-mode alien (list "-O2" "--verify-ir" "--bin") uvsrc (jpath work "uv2") nil nil))
+             (f1c (fx+ (report (equal uv1 uv-want) "x86-64 -O1 mod/number-to-string open-uv lambda inference" uv1)
+                       (report (equal uv2 uv-want) "x86-64 -O2 --verify-ir mod/number-to-string open-uv lambda inference" uv2)))
              (f2 (check-negative-matrix alien work))
-             (tot (fx+ f1 (fx+ f1b f2))))
+             (tot (fx+ f1 (fx+ f1b (fx+ f1c f2)))))
         (if (fx= tot 0)
           (progn (print "ALL R434 FRONT-END SOUNDNESS & HYGIENE CHECKS PASSED") 0)
           (progn (print (cat "R434 FRONT-END CHECKS FAILED: " (str tot))) 1))))))

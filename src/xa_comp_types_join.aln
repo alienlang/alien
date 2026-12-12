@@ -1334,16 +1334,17 @@
       (cons ta dyn))))
 
 ;; Unifies builtin call arguments, skipping unconstrained actuals before consulting the signature table.
-;; `symbol-to-string` also accepts the bool and nil singletons alongside symbols.
+;; `symbol-to-string` also accepts the bool and nil singletons alongside symbols, and open unification
+;; variables stay unbound against widening numeric supertypes (`int`/`num`) so they are not over-widened.
 (def xa-gtyp-chk-bi-args (hn argc args idx state dyn)
   (if (null args)
     dyn
     (let* ((ta (car args))
-           (tk (if (null ta) nil (xa-gtyp-norm-base (xa-typ-builtin-arg-type hn argc idx)))))
+           (tk (if (null ta) nil (xa-gtyp-norm-base (xa-typ-builtin-arg-type hn argc idx))))
+           (da (if (null tk) nil (xa-gtyp-deref ta (car dyn)))))
       (if (or (null tk)
-            (and (equal hn "symbol-to-string") (equal argc 1)
-              (let ((da (xa-gtyp-deref ta (car dyn))))
-                (or (equal da "bool") (equal da "nil")))))
+            (and (or (equal tk "int") (equal tk "num")) (pairp da) (equal (car da) "uv"))
+            (and (equal hn "symbol-to-string") (equal argc 1) (or (equal da "bool") (equal da "nil"))))
         (xa-gtyp-chk-bi-args hn argc (cdr args) (+ idx 1) state dyn)
         (let ((ur (xa-gtyp-compat-one ta tk dyn)))
           (if (car ur)
