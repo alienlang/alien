@@ -115,13 +115,13 @@
 
   ;; ---- Intra-Function Branches & Basic Block Construction ----
 
-  ;; Extract branch target index (or `-1` if not a branch) and whether instruction falls through.
-  (def- insn-branch-tgt ((ins dec/A64Insn) (i i64)) -> i64
+  ;; Extract branch target index (or `nil` if not a branch).
+  (def- insn-branch-tgt ((ins dec/A64Insn) (i i64)) -> (? i64)
     (match ins
       ((dec/AIB wd) (fx+ i wd))
       ((dec/AIBCond _ wd) (fx+ i wd))
       ((dec/AICbz _ _ _ wd) (fx+ i wd))
-      (_ -1)))
+      (_ nil)))
 
   ;; True when `ins` is a CFG terminator (`b`, `b.<cc>`, `cbz`/`cbnz`, `ret`).
   (def- insn-term-p ((ins dec/A64Insn)) -> bool
@@ -140,13 +140,13 @@
                      (cons (cat nm ": function falls off end without ret/b") errs) errs)))
         (cons ldr (reverse e-end)))
       (let* ((ins (at v i))
-             (tgt (insn-branch-tgt ins i))
              (ldr1 (if (and (insn-term-p ins) (fx< (fx+ i 1) n)) (vec-set ldr (fx+ i 1) t) ldr)))
-        (if (and (not (fx= tgt -1)) (or (fx< tgt 0) (fx>= tgt n)))
-          (mark-leaders nm v (fx+ i 1) n ldr1
-                        (cons (cat nm ": cross-function branch at #" (str i) " -> #" (str tgt)) errs))
-          (let ((ldr2 (if (fx>= tgt 0) (vec-set ldr1 tgt t) ldr1)))
-            (mark-leaders nm v (fx+ i 1) n ldr2 errs))))))
+        (if-some (tgt (insn-branch-tgt ins i))
+          (if (or (fx< tgt 0) (fx>= tgt n))
+            (mark-leaders nm v (fx+ i 1) n ldr1
+                          (cons (cat nm ": cross-function branch at #" (str i) " -> #" (str tgt)) errs))
+            (mark-leaders nm v (fx+ i 1) n (vec-set ldr1 tgt t) errs))
+          (mark-leaders nm v (fx+ i 1) n ldr1 errs)))))
 
   ;; Collect basic-block start indices from `ldr[0..n)`.
   (def- collect-bb-starts ((ldr (vec bool)) (i i64) (n i64) (acc (list i64))) -> (list i64)
@@ -173,14 +173,20 @@
 
   ;; Populate `succs` and `preds` across basic blocks `0 .. nbb - 1`.
   (def- build-edges ((v (vec dec/A64Insn)) (ben (vec i64)) (pbb (vec i64)) (b i64) (nbb i64) (n i64)
-                     (succs (vec (list i64))) (preds (vec (list i64))))
-      -> (pair (vec (list i64)) (vec (list i64)))
-    (if (fx>= b nbb) (cons succs preds)
+                     (succs (vec (list i64))) (preds (vec (list i64)))) -> (pair (vec (list i64)) (vec (list i64)))
+    (if (fx>= b nbb)
+      (cons succs preds)
       (let* ((last (fx- (at ben b) 1))
              (ins (at v last))
-             (tgt (insn-branch-tgt ins last))
-             (s1 (if (and (fx>= tgt 0) (fx< tgt n)) (add-edge succs b (at pbb tgt)) succs))
-             (p1 (if (and (fx>= tgt 0) (fx< tgt n)) (add-edge preds (at pbb tgt) b) preds))
+             (tgt-opt (insn-branch-tgt ins last))
+             (s1
+               (if-some (tgt tgt-opt)
+                 (if (and (fx>= tgt 0) (fx< tgt n)) (add-edge succs b (at pbb tgt)) succs)
+                 succs))
+             (p1
+               (if-some (tgt tgt-opt)
+                 (if (and (fx>= tgt 0) (fx< tgt n)) (add-edge preds (at pbb tgt) b) preds)
+                 preds))
              (fok (and (insn-fall-p ins) (fx< (fx+ last 1) n)))
              (s2 (if fok (add-edge s1 b (at pbb (fx+ last 1))) s1))
              (p2 (if fok (add-edge p1 (at pbb (fx+ last 1)) b) p1)))
@@ -659,11 +665,12 @@
   (def- check-split-relocs ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (relmap (map i64 str))
                             (errs (list str))) -> (list str)
     (if (fx>= i n) (reverse errs)
-      (let ((tgt (insn-branch-tgt (at v i) i)))
+      (if-some (tgt (insn-branch-tgt (at v i) i))
         (if (and (fx>= tgt 0) (not (null (map-get relmap tgt))))
           (check-split-relocs nm v (fx+ i 1) n relmap
                               (cons (cat nm ": branch splits adrp/add relocation pair at #" (str i) " -> #" (str tgt)) errs))
-          (check-split-relocs nm v (fx+ i 1) n relmap errs)))))
+          (check-split-relocs nm v (fx+ i 1) n relmap errs))
+        (check-split-relocs nm v (fx+ i 1) n relmap errs))))
 
   ;; Check body instructions `[prol-end, ep-start)` never modify `sp`, `x29`, `x30`, or `AIPair`, and every `ret`
   ;; has a valid matching epilogue!
@@ -721,7 +728,7 @@
   (def- check-prol-ep-branches ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (prol-end i64)
                                 (ep-spans (list (pair i64 i64))) (errs (list str))) -> (list str)
     (if (fx>= i n) (reverse errs)
-      (let ((tgt (insn-branch-tgt (at v i) i)))
+      (if-some (tgt (insn-branch-tgt (at v i) i))
         (cond
           ((fx< tgt 0) (check-prol-ep-branches nm v (fx+ i 1) n prol-end ep-spans errs))
           ((and (fx>= tgt 0) (fx< tgt prol-end))
@@ -730,7 +737,8 @@
           ((in-any-span tgt ep-spans)
            (check-prol-ep-branches nm v (fx+ i 1) n prol-end ep-spans
                                    (cons (cat nm ": branch jumps into epilogue interior (skipping restores) at #" (str i) " -> #" (str tgt)) errs)))
-          (t (check-prol-ep-branches nm v (fx+ i 1) n prol-end ep-spans errs))))))
+          (t (check-prol-ep-branches nm v (fx+ i 1) n prol-end ep-spans errs)))
+        (check-prol-ep-branches nm v (fx+ i 1) n prol-end ep-spans errs))))
 
   ;; Audit AAPCS64 frame/prologue/epilogue/callee-saved rules, returning `(pair (pair frame-sz prol-end) errs)`.
   (def- audit-frame ((nm str) (role str) (v (vec dec/A64Insn)) (n i64)) -> (pair (pair i64 i64) (list str))

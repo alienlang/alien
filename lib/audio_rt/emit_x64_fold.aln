@@ -173,10 +173,10 @@
   (def ib-prune-sums-for ((ib (map str (pair i64 i64))) (nm str)) -> (map str (pair i64 i64))
     (prune-sums-loop (map-keys ib) ib nm))
 
-  ;; Bind user variable `nm -> bd` in `ib` (pruning stale `"__sum_*"` entries for `nm`), ignoring reserved `"__"` names.
+  ;; Bind user variable `nm -> bd` in `ib` (pruning stale `"__sum_*"` and `"__fb_*"` entries for `nm`), ignoring reserved `"__"` names.
   (def ib-put-var ((ib (map str (pair i64 i64))) (nm str) (bd (pair i64 i64))) -> (map str (pair i64 i64))
     (if (ops/reserved-ib-name-p nm) ib
-      (map-put (ib-prune-sums-for ib nm) nm bd)))
+      (map-put (map-del (ib-prune-sums-for ib nm) (cat "__fb_" nm)) nm bd)))
 
   ;; Extract variable name from `XVar nm` or `XIdx (IVar nm)`, or `nil`.
   (def- match-i32-var ((e ir/Expr)) -> (? str)

@@ -480,6 +480,7 @@ void _start(void) {
   const float *oii[1] = {oin960}; float *oio[1] = {oout960};
   const float *oii7[1] = {oin960 + 7}; float *oio7[1] = {oout960 + 7};
   CHECK(call_s((const void *)adsp_opus_celt_imdct_960_process, (uint64_t)s_oi, (uint64_t)oii, (uint64_t)oio, 960u, 0.0, 142) == 0, 143);
+  for (uint32_t k = 0u; k < 960u; k++) oout960[k] = -999.0f;
   CHECK(call_s((const void *)adsp_opus_celt_imdct_960_process, (uint64_t)s_oi, (uint64_t)oii, (uint64_t)oio, 7u, 0.0, 160) == 0, 161);
   CHECK(call_s((const void *)adsp_opus_celt_imdct_960_process, (uint64_t)s_oi, (uint64_t)oii7, (uint64_t)oio7, 953u, 0.0, 162) == 0, 163);
   {
@@ -494,6 +495,7 @@ void _start(void) {
   CHECK(s_om != NULL && call_s((const void *)adsp_opus_celt_mdct_960_init, (uint64_t)s_om, 48000u, 0, 0, 0.0, 144) == 0, 145);
   fill_clean(oin960, 960u, 7u);
   CHECK(call_s((const void *)adsp_opus_celt_mdct_960_process, (uint64_t)s_om, (uint64_t)oii, (uint64_t)oio, 960u, 0.0, 146) == 0, 147);
+  for (uint32_t k = 0u; k < 960u; k++) oout960[k] = -999.0f;
   CHECK(call_s((const void *)adsp_opus_celt_mdct_960_process, (uint64_t)s_om, (uint64_t)oii, (uint64_t)oio, 7u, 0.0, 164) == 0, 165);
   CHECK(call_s((const void *)adsp_opus_celt_mdct_960_process, (uint64_t)s_om, (uint64_t)oii7, (uint64_t)oio7, 953u, 0.0, 166) == 0, 167);
   {
@@ -508,6 +510,7 @@ void _start(void) {
   CHECK(s_or != NULL && call_s((const void *)adsp_opus_silk_resamp_16_to_48k_init, (uint64_t)s_or, 48000u, 0, 0, 0.0, 148) == 0, 149);
   fill_clean(oin960, 480u, 11u);
   CHECK(call_s((const void *)adsp_opus_silk_resamp_16_to_48k_process, (uint64_t)s_or, (uint64_t)oii, (uint64_t)oio, 480u, 0.0, 150) == 0, 151);
+  for (uint32_t k = 0u; k < 480u; k++) oout960[k] = -999.0f;
   CHECK(call_s((const void *)adsp_opus_silk_resamp_16_to_48k_process, (uint64_t)s_or, (uint64_t)oii, (uint64_t)oio, 7u, 0.0, 168) == 0, 169);
   CHECK(call_s((const void *)adsp_opus_silk_resamp_16_to_48k_process, (uint64_t)s_or, (uint64_t)oii7, (uint64_t)oio7, 473u, 0.0, 170) == 0, 171);
   {
@@ -526,6 +529,7 @@ void _start(void) {
   const float *pxi[2] = {oin960, px1};
   const float *pxi7[2] = {oin960 + 7, px1 + 7};
   CHECK(call_s((const void *)adsp_opus_pitch_xcorr_process, (uint64_t)s_opx, (uint64_t)pxi, (uint64_t)oio, 256u, 0.0, 154) == 0, 155);
+  for (uint32_t k = 0u; k < 256u; k++) oout960[k] = -999.0f;
   CHECK(call_s((const void *)adsp_opus_pitch_xcorr_process, (uint64_t)s_opx, (uint64_t)pxi, (uint64_t)oio, 7u, 0.0, 172) == 0, 173);
   CHECK(call_s((const void *)adsp_opus_pitch_xcorr_process, (uint64_t)s_opx, (uint64_t)pxi7, (uint64_t)oio7, 249u, 0.0, 174) == 0, 175);
   {

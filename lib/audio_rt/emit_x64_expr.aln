@@ -1719,7 +1719,7 @@
                    (wrote (list str)) (pf (map i64 (list ra/LocSlot))) (splats (map str bool))
                    (vn str) (n i64) (body (list ir/Stmt)))
       -> (pair enc/X64Buf (pair ra/LocPool (pair (map str ra/LocSlot) (pair (map str bool) (pair (list str) (map i64 (list ra/LocSlot)))))))
-    (if (and (fx= n 1) (not (ops/stmts-uses-xvar-p body vn)))
+    (if (and (fx= n 1) (not (ops/reserved-ib-name-p vn)) (not (ops/stmts-uses-xvar-p body vn)))
       (let* ((ib1 (fold/ib-put-var (ctx-ib ctx) vn (cons 0 0)))
              (ixc0 (fold/drop-rdi-ixc (ops/prune-ixc (map-keys (ctx-ixc ctx)) (ctx-ixc ctx) (ops/iexpr-var-tok vn) (map))))
              (ctx1 (stepctx-for ctx vn ib1 (ctx-kregs ctx) ixc0))
