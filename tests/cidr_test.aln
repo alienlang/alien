@@ -306,8 +306,32 @@
         (and (fx= (c/lpm-flat-lookup-v6 flat (c/ipaddr-w0 a6) (c/ipaddr-w1 a6) (c/ipaddr-w2 a6) (c/ipaddr-w3 a6)) 60)
              (fx= (c/lpm-flat-lookup-v6 flat (c/ipaddr-w0 a6m) (c/ipaddr-w1 a6m) (c/ipaddr-w2 a6m) (c/ipaddr-w3 a6m)) -1))))))
 
+;; Builds a 129-route nested IPv6 LPM trie (::/0 .. ::/128) for O(1)-stack Wasm32 coverage.
+(def- build-v6-chain ((p i64) (tbl (c/LpmTrie i64))) -> (c/LpmTrie i64)
+  (if (fx> p 128) tbl
+    (build-v6-chain (fx+ p 1) (c/lpm-insert tbl (net (cat "::/" (str p))) p))))
+
+;; Exercises 61-bit span wraparound guards and 128-level IPv6 O(1)-stack LPM insert/compile/delete/exclude.
+(def- wrap-and-wasm-stack-tests ((fails (list str))) -> (list str)
+  (let* ((mx 1152921504606846975)
+         (hi-wrap (fx- 6 (fx+ mx 1)))
+         (raw-w (bind (rw _0 _1 _2 _3 _4) (c/cidr-parse-span-raw "10.0.0.1/24" mx hi-wrap) (fx= rw -1)))
+         (into-w (fx= (at (c/cidr-parse-span-into! (i64-vec-make 10 0) "10.0.0.1/24" mx hi-wrap) 0) -1))
+         (t128 (build-v6-chain 0 (c/lpm-empty)))
+         (f128 (c/lpm-compile-i64 t128 -1))
+         (t127 (c/lpm-delete t128 (net "::/128")))
+         (excl (c/cidr-exclude (net "::/0") (net "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"))))
+    (->> fails
+      (check "cidr-parse-span 61-bit wraparound rejected" (and raw-w into-w))
+      (check "128-level IPv6 LPM insert/compile/lookup/delete O(1) stack"
+        (and (fx= (c/lpm-size t128) 129)
+             (fx= (c/lpm-flat-lookup-v6 f128 0 0 0 0) 128)
+             (fx= (c/lpm-flat-lookup-v6 f128 0 0 0 1) 127)
+             (fx= (c/lpm-size t127) 128)))
+      (check "128-level IPv6 cidr-exclude O(1) stack" (fx= (len excl) 128)))))
+
 ;; Return a unique success marker or all failing assertion labels to the runner.
 (def main () -> str
   (let ((failures (->> nil (address-tests) (numeric-tests) (prefix-tests) (trie-tests) (policy-tests)
-                    (t12-type-tests) (flat-lpm-tests))))
+                    (t12-type-tests) (flat-lpm-tests) (wrap-and-wasm-stack-tests))))
     (if (null failures) "ALL_TESTS_PASSED" (string-join (reverse failures) "\n"))))

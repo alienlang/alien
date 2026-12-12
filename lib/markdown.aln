@@ -1415,7 +1415,7 @@
   (def- items-plain-loop ((items (list MdListItem)) (sb !strbuf) (first bool) (depth i64)) -> !strbuf
     (if (or (null items) (fx> depth (hard-max-depth))) sb
       (let* (((sb !strbuf) (if first sb (strbuf-push-byte! sb 10)))
-             ((sb !strbuf) (blocks-plain-loop (mdlistitem-blocks (car items)) sb t (fx+ depth 1))))
+             ((sb !strbuf) (blocks-plain-loop (mdlistitem-blocks (car items)) sb t depth)))
         (items-plain-loop (cdr items) sb nil depth))))
 
   ;; Appends plain text of block nodes separated by newlines into sb.
@@ -1443,7 +1443,7 @@
   (def- extract-headings-items ((items (list MdListItem)) (used (map str i64)) (acc (list MdHeadingInfo)) (depth i64))
     -> (values (list MdHeadingInfo) (map str i64))
     (if (or (null items) (fx> depth (hard-max-depth))) (values acc used)
-      (bind (a1 u1) (extract-headings-loop (mdlistitem-blocks (car items)) used acc (fx+ depth 1))
+      (bind (a1 u1) (extract-headings-loop (mdlistitem-blocks (car items)) used acc depth)
         (extract-headings-items (cdr items) u1 a1 depth))))
 
   ;; Walks blocks extracting headings in document order with deduplicated slugs.
