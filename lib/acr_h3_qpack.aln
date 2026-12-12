@@ -619,35 +619,43 @@
   (def qpack-encode-field-section-static ((fields (list (pair str str)))) -> str
     (cat (bytes-byte 0) (bytes-byte 0) (enc-fields-static fields nil)))
 
-  ;; Decode one static-only field line at off (rejecting dynamic refs and Huffman literals).
-  (def- dec-field-static ((s str) (off i64)) -> (? (pair (pair str str) i64))
-    (let ((b (byte s off)))
-      (cond
-        ((fx= (fxand b 192) 192)
-         (let ((r (qpack-decode-int s off 6)))
-           (if (or (null r) (fx< (car r) 0) (fx>= (car r) 99)) nil
-             (cons (cons (qpack-static-name (car r)) (qpack-static-val (car r))) (cdr r)))))
-        ((fx= (fxand b 208) 80)
-         (let ((r (qpack-decode-int s off 4)))
-           (if (or (null r) (fx< (car r) 0) (fx>= (car r) 99)) nil
-             (let ((v (qpack-decode-str s (cdr r) 7 nil nil (max-field-section-size))))
-               (if (null v) nil (cons (cons (qpack-static-name (car r)) (car v)) (cdr v)))))))
-        ((fx= (fxand b 224) 32)
-         (let ((nm (qpack-decode-str s off 3 nil nil (max-field-section-size))))
-           (if (null nm) nil
-             (let ((v (qpack-decode-str s (cdr nm) 7 nil nil (max-field-section-size))))
-               (if (null v) nil (cons (cons (car nm) (car v)) (cdr v)))))))
-        (t nil))))
+  ;; Decode one static-only field line at off (rejecting dynamic refs and Huffman literals), bounded by rem bytes.
+  (def- dec-field-static ((s str) (off i64) (rem i64)) -> (? (pair (pair str str) i64))
+    (if (fx< rem 0) nil
+      (let ((b (byte s off)))
+        (cond
+          ((fx= (fxand b 192) 192)
+           (let ((r (qpack-decode-int s off 6)))
+             (if (or (null r) (fx< (car r) 0) (fx>= (car r) 99)) nil
+               (cons (cons (qpack-static-name (car r)) (qpack-static-val (car r))) (cdr r)))))
+          ((fx= (fxand b 208) 80)
+           (let ((r (qpack-decode-int s off 4)))
+             (if (or (null r) (fx< (car r) 0) (fx>= (car r) 99)) nil
+               (let* ((nm (qpack-static-name (car r)))
+                      (vbud (fx- rem (len nm))))
+                 (if (fx< vbud 0) nil
+                   (let ((v (qpack-decode-str s (cdr r) 7 nil nil vbud)))
+                     (if (null v) nil (cons (cons nm (car v)) (cdr v)))))))))
+          ((fx= (fxand b 224) 32)
+           (let ((nm (qpack-decode-str s off 3 nil nil rem)))
+             (if (null nm) nil
+               (let ((vbud (fx- rem (len (car nm)))))
+                 (if (fx< vbud 0) nil
+                   (let ((v (qpack-decode-str s (cdr nm) 7 nil nil vbud)))
+                     (if (null v) nil (cons (cons (car nm) (car v)) (cdr v)))))))))
+          (t nil)))))
 
-  ;; Decode static-only field lines enforcing RFC 9114 field section size and line limits.
-  (def- dec-fields-static ((s str) (off i64) (size i64) (n i64) (acc (list (pair str str))))
-    -> (? (list (pair str str)))
-    (if (fx>= off (len s)) (reverse acc)
-      (let ((r (dec-field-static s off)))
-        (if (null r) nil
-          (let ((sz (fx+ size (fx+ 32 (fx+ (len (car (car r))) (len (cdr (car r))))))))
-            (if (or (fx> sz (max-field-section-size)) (fx>= n (max-field-lines))) nil
-              (dec-fields-static s (cdr r) sz (fx+ n 1) (cons (car r) acc))))))))
+  ;; Decode static-only field lines enforcing RFC 9114 field section size and line limits before allocating literals.
+  (def- dec-fields-static ((s str) (off i64) (size i64) (n i64) (acc (list (pair str str)))) -> (? (list (pair str str)))
+    (cond
+      ((fx>= off (len s)) (reverse acc))
+      ((fx>= n (max-field-lines)) nil)
+      (t
+       (let ((r (dec-field-static s off (fx- (fx- (max-field-section-size) size) 32))))
+         (if (null r) nil
+           (let ((sz (fx+ size (fx+ 32 (fx+ (len (car (car r))) (len (cdr (car r))))))))
+             (if (fx> sz (max-field-section-size)) nil
+               (dec-fields-static s (cdr r) sz (fx+ n 1) (cons (car r) acc)))))))))
 
   ;; Decode a static-only field section (zero RIC, non-negative base, no dynamic refs or Huffman).
   (def qpack-decode-field-section-static ((s str)) -> (? (list (pair str str)))
@@ -804,66 +812,72 @@
   (def- dyn-checked ((tbl QpackTable) (abs i64) (ric i64)) -> (? QpackEntry)
     (if (or (fx< abs 0) (fx>= abs ric)) nil (qpack-table-get-abs tbl abs)))
 
-  ;; Decode one dynamic-capable RFC 9204 Section 4.5 field line at off.
-  (def- dec-field-dyn ((tbl QpackTable) (base i64) (ric i64) (s str) (off i64)) -> (? (pair (pair str str) i64))
-    (let ((b (byte s off))
-          (ht (qpacktable-huff tbl))
-          (lim (max-field-section-size)))
-      (cond
-        ((fx= (fxand b 128) 128)
-         (let ((is-st (fx= (fxand b 64) 64))
-               (r (qpack-decode-int s off 6)))
-           (cond
-             ((null r) nil)
-             (is-st
-              (if (or (fx< (car r) 0) (fx>= (car r) 99)) nil
-                (cons (cons (qpack-static-name (car r)) (qpack-static-val (car r))) (cdr r))))
-             (t
-              (let ((e (dyn-checked tbl (fx- (fx- base 1) (car r)) ric)))
-                (if (null e) nil (cons (cons (qpackentry-name e) (qpackentry-value e)) (cdr r))))))))
-        ((fx= (fxand b 240) 16)
-         (let ((r (qpack-decode-int s off 4)))
-           (if (null r) nil
-             (let ((e (dyn-checked tbl (fx+ base (car r)) ric)))
-               (if (null e) nil (cons (cons (qpackentry-name e) (qpackentry-value e)) (cdr r)))))))
-        ((fx= (fxand b 192) 64)
-         (let ((is-st (fx= (fxand b 16) 16))
-               (r (qpack-decode-int s off 4)))
-           (if (null r)
-             nil
-             (let ((v (qpack-decode-str s (cdr r) 7 t ht lim)))
-               (cond
-                 ((null v) nil)
-                 (is-st
-                  (if (or (fx< (car r) 0) (fx>= (car r) 99)) nil
-                    (cons (cons (qpack-static-name (car r)) (car v)) (cdr v))))
-                 (t
-                  (let ((e (dyn-checked tbl (fx- (fx- base 1) (car r)) ric)))
-                    (if (null e) nil (cons (cons (qpackentry-name e) (car v)) (cdr v))))))))))
-        ((fx= (fxand b 224) 32)
-         (let ((nm (qpack-decode-str s off 3 t ht lim)))
-           (if (null nm) nil
-             (let ((v (qpack-decode-str s (cdr nm) 7 t ht lim)))
-               (if (null v) nil (cons (cons (car nm) (car v)) (cdr v)))))))
-        ((fx= (fxand b 240) 0)
-         (let ((r (qpack-decode-int s off 3)))
-           (if (null r) nil
-             (let ((e (dyn-checked tbl (fx+ base (car r)) ric)))
-               (if (null e) nil
-                 (let ((v (qpack-decode-str s (cdr r) 7 t ht lim)))
-                   (if (null v) nil (cons (cons (qpackentry-name e) (car v)) (cdr v)))))))))
-        (t nil))))
+  ;; Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
+  (def- dec-field-dyn ((tbl QpackTable) (base i64) (ric i64) (s str) (off i64) (rem i64)) -> (? (pair (pair str str) i64))
+    (if (fx< rem 0) nil
+      (let ((b (byte s off))
+            (ht (qpacktable-huff tbl)))
+        (cond
+          ((fx= (fxand b 128) 128)
+           (let ((is-st (fx= (fxand b 64) 64))
+                 (r (qpack-decode-int s off 6)))
+             (cond
+               ((null r) nil)
+               (is-st
+                (if (or (fx< (car r) 0) (fx>= (car r) 99)) nil
+                  (cons (cons (qpack-static-name (car r)) (qpack-static-val (car r))) (cdr r))))
+               (t
+                (let ((e (dyn-checked tbl (fx- (fx- base 1) (car r)) ric)))
+                  (if (null e) nil (cons (cons (qpackentry-name e) (qpackentry-value e)) (cdr r))))))))
+          ((fx= (fxand b 240) 16)
+           (let ((r (qpack-decode-int s off 4)))
+             (if (null r) nil
+               (let ((e (dyn-checked tbl (fx+ base (car r)) ric)))
+                 (if (null e) nil (cons (cons (qpackentry-name e) (qpackentry-value e)) (cdr r)))))))
+          ((fx= (fxand b 192) 64)
+           (let ((is-st (fx= (fxand b 16) 16))
+                 (r (qpack-decode-int s off 4)))
+             (if (null r) nil
+               (let ((nm (if is-st
+                           (if (or (fx< (car r) 0) (fx>= (car r) 99)) nil (qpack-static-name (car r)))
+                           (let ((e (dyn-checked tbl (fx- (fx- base 1) (car r)) ric)))
+                             (if (null e) nil (qpackentry-name e))))))
+                 (if (null nm) nil
+                   (let ((vbud (fx- rem (len nm))))
+                     (if (fx< vbud 0) nil
+                       (let ((v (qpack-decode-str s (cdr r) 7 t ht vbud)))
+                         (if (null v) nil (cons (cons nm (car v)) (cdr v)))))))))))
+          ((fx= (fxand b 224) 32)
+           (let ((nm (qpack-decode-str s off 3 t ht rem)))
+             (if (null nm) nil
+               (let ((vbud (fx- rem (len (car nm)))))
+                 (if (fx< vbud 0) nil
+                   (let ((v (qpack-decode-str s (cdr nm) 7 t ht vbud)))
+                     (if (null v) nil (cons (cons (car nm) (car v)) (cdr v)))))))))
+          ((fx= (fxand b 240) 0)
+           (let ((r (qpack-decode-int s off 3)))
+             (if (null r) nil
+               (let ((e (dyn-checked tbl (fx+ base (car r)) ric)))
+                 (if (null e) nil
+                   (let ((vbud (fx- rem (len (qpackentry-name e)))))
+                     (if (fx< vbud 0) nil
+                       (let ((v (qpack-decode-str s (cdr r) 7 t ht vbud)))
+                         (if (null v) nil (cons (cons (qpackentry-name e) (car v)) (cdr v)))))))))))
+          (t nil)))))
 
-  ;; Decode dynamic field lines until end of section, enforcing size and line-count limits.
+  ;; Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals.
   (def- dec-fields-dyn-loop ((tbl QpackTable) (base i64) (ric i64) (s str) (off i64) (size i64) (n i64)
                              (acc (list (pair str str)))) -> QpackDecRes
-    (if (fx>= off (len s)) (make-qpackdecres 0 (reverse acc) ric 0)
-      (let ((r (dec-field-dyn tbl base ric s off)))
-        (if (null r) (make-qpackdecres 2 nil 0 512)
-          (let ((sz (fx+ size (fx+ 32 (fx+ (len (car (car r))) (len (cdr (car r))))))))
-            (if (or (fx> sz (max-field-section-size)) (fx>= n (max-field-lines)))
-              (make-qpackdecres 2 nil 0 512)
-              (dec-fields-dyn-loop tbl base ric s (cdr r) sz (fx+ n 1) (cons (car r) acc))))))))
+    (cond
+      ((fx>= off (len s)) (make-qpackdecres 0 (reverse acc) ric 0))
+      ((fx>= n (max-field-lines)) (make-qpackdecres 2 nil 0 512))
+      (t
+       (let ((r (dec-field-dyn tbl base ric s off (fx- (fx- (max-field-section-size) size) 32))))
+         (if (null r) (make-qpackdecres 2 nil 0 512)
+           (let ((sz (fx+ size (fx+ 32 (fx+ (len (car (car r))) (len (cdr (car r))))))))
+             (if (fx> sz (max-field-section-size))
+               (make-qpackdecres 2 nil 0 512)
+               (dec-fields-dyn-loop tbl base ric s (cdr r) sz (fx+ n 1) (cons (car r) acc)))))))))
 
   ;; Decode a QPACK field section against dynamic table tbl: returns status 0 (ok), 1 (blocked on ric),
   ;; or 2 (QPACK_DECOMPRESSION_FAILED = 512).
