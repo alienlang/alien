@@ -130,6 +130,22 @@
 (def m4-tumble () -> f64
   (tumble (elastic-scene (p/make-body (g/Box 0.5 0.25) (xy 0.0 2.0) 0.3 (xy 1.5 -3.0) 7.0 1.0 9.6 1.0 0.0)) 0 0.0))
 
+;; Builds n slightly overlapping boxes on a common x/y band to generate O(n^2) box-box broadphase pairs.
+(def- cluster-boxes ((i i64) (n i64) (acc (list p/Body))) -> (vec p/Body)
+  (if (fx>= i n) (apply vec (reverse acc))
+    (let ((x (f64* (f64 i) 0.004)) (y (f64* (f64 (fxand i 7)) 0.004)))
+      (cluster-boxes (fx+ i 1) n
+        (cons (p/make-body (g/Box 0.5 0.5) (xy x y) 0.1 (xy 0.0 0.0) 0.0 1.0 1.0 0.2 0.2) acc)))))
+
+;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety in narrow across 4,950 box-box broadphase pairs.
+(def- r536-narrow-stack () -> bool
+  (let* ((bs (cluster-boxes 0 100 nil))
+         (lim (p/make-physicslimits 128 0 16384 32768 4 4))
+         (w0 (world! (p/world-new bs (vec) (xy 0.0 0.0) lim)))
+         (w1 (world! (p/world-step w0 (f64/ 1.0 60.0)))))
+    (require (fx= (pvec-len (p/world-bodies w1)) 100) "R536: clustered box narrow-phase step failed")
+    t))
+
 ;; Named entrypoints are also callable separately when replaying against the original branch.
 (def main () -> str
   (h1-face)
@@ -137,5 +153,6 @@
   (h1-unit)
   (m2-thin)
   (m4-corner-switch)
+  (r536-narrow-stack)
   (cat "APEX_60_DRIFT=" (f64->str (m3-apex-60)) " APEX_240_DRIFT=" (f64->str (m3-apex-240))
     " MAX_TUMBLE_LOSS=" (f64->str (m4-tumble)) " PHYSICS2D_REVIEW_OK"))
